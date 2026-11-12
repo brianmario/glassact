@@ -626,7 +626,7 @@ extension HybridEncoderTests {
         let encoder = try AV1HybridEncoder(device: device)
         encoder.tiling = (1, 1)
         encoder.interFrames = true
-        encoder.motionProbe = AV1HybridEncoder.MotionProbe(threshold: 0.1, period: 4, sticky: 0)
+        encoder.motionProbe = AV1HybridEncoder.MotionProbe(threshold: 0.1, period: 4, lookback: 1, sticky: 0)
         let base = PartitionTests.Picture(width: width, height: height)
         var rng = SplitMix64(seed: 0x9e0_be5)
         var pictures: [AV1HybridEncoder.Picture] = []
@@ -639,7 +639,12 @@ extension HybridEncoderTests {
                 for k in y.indices { y[k] = levels[k % width] }
                 stripes = y
             } else if (11..<13).contains(i) {
-                y = stripes  // (unchanged: every 64×64 copied, nothing to search)
+                // the stripes, with new noise in four 64×64s of the top row (more than 1/16 of
+                // them), in neither frame's sample (the lattice (c + 3r + 5i) % 4 == 0): nothing to probe
+                y = stripes
+                for c in [2, 3, 6, 7] {
+                    for r in 0..<64 { for k in 0..<64 { y[r * width + c * 64 + k] = UInt8(rng.int(0..<256)) } }
+                }
             } else {
                 // the photo: a smooth texture, moved (3, 1) and brightened by 2 a picture
                 for r in 100..<300 {
@@ -676,7 +681,8 @@ extension HybridEncoderTests {
             }
         })
         // frames 1–6 search (the photo moving, then the first stripes, decided from it); 5 and 6
-        // find under 10 % of the picture, so 7–10 probe; 11 and 12 copy everything; 13 (the
+        // find under 10 % of the picture, so 7–10 probe; 11 and 12 code only 64×64s outside
+        // their samples, so skip; 13 (the
         // photo against stripes) probes and finds little, 14 probes and finds the photo moving
         // (38 %), so 16 searches all (no sticky 64×64s here: the sample alone)
         let s = String(kinds) + " found " + found.joined(separator: " ")

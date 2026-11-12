@@ -36,7 +36,7 @@ let av1SeqCommand = Command(
         .bool("inter", "inter frames after the first: 64x64s that are exact copies of the previous picture (unchanged, scrolled, dragged) as skip inter blocks, the rest intra or motion-searched"),
         .bool("no-motion-search", "with --inter: copies only, no motion search in the coded 64x64s"),
         .string("motion-skip", "<share>,<every>[,<k>]", "with --inter: an inter frame skips the motion search (as --no-motion-search) when the last k frames that searched (default 2) each found motion in less than this share of what they coded; every <every>th frame searches anyway (AV1HybridEncoder.motionSkip; default the encoder's, 0.2,8); off: every inter frame searches"),
-        .string("motion-probe", "<share>[,<period>[,<k>[,<sticky>[,<sticky-min>[,<dilate 0|1>]]]]]", "with --inter, in place of --motion-skip: full motion searches while the last k frames that searched (default 1) found motion in at least this share of the picture; else probe 1 in <period> 64x64s (default 8) and those where motion was found in the last <sticky> frames (default 8; in at least <sticky-min> of the 64x64, default 0.25; with their neighbours unless dilate is 0) (AV1HybridEncoder.motionProbe)"),
+        .string("motion-probe", "<share>[,<period>[,<k>[,<sticky>[,<sticky-min>[,<dilate 0|1>[,<all-up-to>]]]]]]", "with --inter, in place of --motion-skip: full motion searches while the last k frames that searched (default 2) found motion in at least this share of the picture; else probe 1 in <period> 64x64s (default 8) and those where motion was found in the last <sticky> frames (default 8; in at least <sticky-min> of the 64x64, default 0.25; with their neighbours unless dilate is 0); a frame coding at most <all-up-to> of its 64x64s (default 1/16) searches them all (AV1HybridEncoder.motionProbe)"),
         .bool("no-subpel", "with --inter: whole-sample motion vectors only in the motion search"),
         .string("inter-preset", "<name>", "with --inter: the inter frames' analysis preset (default: --preset's)"),
         .string("new-shapes", "<hex>", "with --inter: inter frames coding most of their 64x64s analyze only these shapes (GpParams.shapeMask bits, e.g. 13CF: no 8x16 or 16x8; 124F: squares, 4x8 and 8x4; 1249: squares, the default; off: every shape)"),
@@ -272,7 +272,7 @@ func cmdAV1Seq(_ reader: ScapReader, traceName: String, opts: Options) throws {
     }
     if let v = opts.string("motion-probe") {
         let parts = v.split(separator: ",").map { Double($0) }
-        guard (1...6).contains(parts.count), parts.allSatisfy({ $0 != nil }), let share = parts[0], (0...1).contains(share)
+        guard (1...7).contains(parts.count), parts.allSatisfy({ $0 != nil }), let share = parts[0], (0...1).contains(share)
         else { throw BenchError("--motion-probe \(v): <share 0-1>[,<period>[,<k>[,<sticky>[,<sticky-min>[,<dilate>]]]]]") }
         var p = AV1HybridEncoder.MotionProbe(threshold: share)
         if parts.count > 1 { p.period = max(1, Int(parts[1]!)) }
@@ -280,6 +280,7 @@ func cmdAV1Seq(_ reader: ScapReader, traceName: String, opts: Options) throws {
         if parts.count > 3 { p.sticky = max(0, Int(parts[3]!)) }
         if parts.count > 4 { p.stickyMin = parts[4]! }
         if parts.count > 5 { p.dilate = parts[5]! != 0 }
+        if parts.count > 6 { p.searchAllUpTo = parts[6]! }
         encoder.motionProbe = p
     }
     encoder.carriesCDFs = !opts.has("no-cdf-carry")
@@ -472,10 +473,11 @@ func cmdAV1Seq(_ reader: ScapReader, traceName: String, opts: Options) throws {
             let shares = rest.map { f -> String in
                 guard f.timing.searchedMotion else { return "-" }
                 let s = f.timing.motionPictureShare < 0 ? "?" : String(format: "%.1f", f.timing.motionPictureShare * 100)
-                return f.timing.probed < 1 ? "p\(s)(\(Int((f.timing.probed * 100).rounded())))" : s
+                let e = f.timing.motionSampleShare < 0 ? "" : String(format: "/%.1f", f.timing.motionSampleShare * 100)
+                return f.timing.probed < 1 ? "p\(s)(\(Int((f.timing.probed * 100).rounded())))" : s + e
             }
-            print(String(format: "             motion probe %.3g,%d,%d,%d,%.2g,%d: %d of %d inter frames searched all, %d probed (%.1f %% of their coded 64x64s), %d skipped · GPU analysis %@ ms searched, %@ probed, %@ skipped · found (%% of the picture; pN(s): probed s %% of coded, -: skipped) %@",
-                         probe.threshold, probe.period, probe.lookback, probe.sticky, probe.stickyMin, probe.dilate ? 1 : 0,
+            print(String(format: "             motion probe %.3g,%d,%d,%d,%.2g,%d,%.3g: %d of %d inter frames searched all, %d probed (%.1f %% of their coded 64x64s), %d skipped · GPU analysis %@ ms searched, %@ probed, %@ skipped · found (%% of the picture[/a probe's estimate]; pN(s): probed s %% of coded, -: skipped) %@",
+                         probe.threshold, probe.period, probe.lookback, probe.sticky, probe.stickyMin, probe.dilate ? 1 : 0, probe.searchAllUpTo,
                          full.count, rest.count, probed.count, probed.map(\.timing.probed).reduce(0, +) / Double(max(1, probed.count)) * 100,
                          skipped.count, gpu(full), gpu(probed), gpu(skipped), shares.joined(separator: " ")))
         } else if encoder.motionSkip != nil || opts.has("motion-shares") {

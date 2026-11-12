@@ -85,6 +85,9 @@ public final class AV1HybridEncoder: @unchecked Sendable {
         /// blocks the analysis predicts by motion (a probed frame: estimated from its sample's
         /// 64×64s); -1 otherwise.
         public var motionPictureShare = -1.0
+        /// Inter frames that searched all their coded 64×64s, with `motionProbe`: what a probe's
+        /// sample would have estimated `motionPictureShare` at (its 64×64s' share alone); -1 otherwise.
+        public var motionSampleShare = -1.0
         /// Inter frames searched for motion: the share of the coded 64×64s searched (1: all;
         /// less: a probe, `motionProbe`).
         public var probed = 0.0
@@ -309,11 +312,15 @@ public final class AV1HybridEncoder: @unchecked Sendable {
         public var sticky: Int
         public var stickyMin: Double
         public var dilate: Bool
+        /// A frame that codes at most this share of its 64×64s searches them all (a search that
+        /// costs little: typing, a cursor, scrolling's edges).
+        public var searchAllUpTo: Double
         /// A measurement: every inter frame probes (as if recent searches found nothing).
         public var forced = false
-        public init(threshold: Double, period: Int = 8, lookback: Int = 1, sticky: Int = 8, stickyMin: Double = 0.25, dilate: Bool = true) {
-            (self.threshold, self.period, self.lookback, self.sticky, self.stickyMin, self.dilate)
-                = (threshold, period, lookback, sticky, stickyMin, dilate)
+        public init(threshold: Double, period: Int = 8, lookback: Int = 2, sticky: Int = 8, stickyMin: Double = 0.25, dilate: Bool = true,
+                    searchAllUpTo: Double = 1.0 / 16) {
+            (self.threshold, self.period, self.lookback, self.sticky, self.stickyMin, self.dilate, self.searchAllUpTo)
+                = (threshold, period, lookback, sticky, stickyMin, dilate, searchAllUpTo)
         }
     }
 
@@ -526,11 +533,9 @@ public final class AV1HybridEncoder: @unchecked Sendable {
                 return
             }
             guard copies.candidates != nil, let skip = copies.skip, skip.count == nsb else { return }
-            // (nothing coded: nothing to search)
-            guard skip.contains(0) else { copies.candidates = nil; return }
             let quiet = probe.forced || probe.lookback > 0 && found.count >= probe.lookback && found.suffix(probe.lookback).allSatisfy { $0 < probe.threshold }
             defer { for k in age.indices where age[k] > 0 { age[k] -= 1 } }
-            guard quiet else { return }
+            guard quiet, Double(skip.count(where: { $0 == 0 })) > probe.searchAllUpTo * Double(nsb) else { return }
             var mask = [UInt8](repeating: 0, count: nsb)
             var any = false, all = true
             let rows = nsb / cols
@@ -554,9 +559,9 @@ public final class AV1HybridEncoder: @unchecked Sendable {
         /// `motionProbe`: what picture `index` found where it searched (`searchMask`: nil, all its
         /// coded 64×64s), as the share of the picture (-1: not searched).
         mutating func recordProbe(_ index: Int, _ partition: AV1MetalEncoder.Partition, motion: [Int32]?, searchMask: [UInt8]?,
-                                  rule probe: MotionProbe) -> Double {
+                                  rule probe: MotionProbe) -> (share: Double, sample: Double) {
             guard let motion, !partition.inter.isEmpty, partition.inter.count == partition.blocks.count,
-                  sbCols > 0, motion.count == 3 * age.count else { return -1 }
+                  sbCols > 0, motion.count == 3 * age.count else { return (-1, -1) }
             let nsb = age.count
             if area.count != nsb { area = [Int32](repeating: 0, count: nsb) } else { for k in area.indices { area[k] = 0 } }
             for (b, i) in zip(partition.blocks, partition.inter) where i.is_inter != 0 {
@@ -566,14 +571,15 @@ public final class AV1HybridEncoder: @unchecked Sendable {
             }
             let min = Int32(probe.stickyMin * 4096)
             var share = 0.0
+            // the sample's 64×64s (coded or copied: the picture's share), searched
+            var n = 0, inSample = 0
+            for sb in 0..<nsb where Self.sampled(sb, index, cols: sbCols, period: max(1, probe.period)) {
+                n += 1
+                if searchMask.map({ $0[sb] != 0 }) ?? true { inSample += Int(area[sb]) }
+            }
+            let sample = n > 0 ? Double(inSample) / Double(n * 4096) : 0
             if let searchMask {
-                // the sample's 64×64s (coded or copied: the picture's share), searched
-                var n = 0, total = 0
-                for sb in 0..<nsb where Self.sampled(sb, index, cols: sbCols, period: max(1, probe.period)) {
-                    n += 1
-                    if searchMask[sb] != 0 { total += Int(area[sb]) }
-                }
-                share = n > 0 ? Double(total) / Double(n * 4096) : 0
+                share = sample
                 for sb in 0..<nsb where searchMask[sb] != 0 && area[sb] >= max(1, min) { age[sb] = UInt8(clamping: probe.sticky) }
             } else {
                 var total = 0
@@ -587,7 +593,7 @@ public final class AV1HybridEncoder: @unchecked Sendable {
                 found.append(share)
                 if found.count > 8 { found.removeFirst() }
             }
-            return share
+            return (share, searchMask == nil ? sample : -1)
         }
 
         /// Picture `index`'s copies, before its analysis begins: its search dropped when the rule
@@ -725,11 +731,10 @@ public final class AV1HybridEncoder: @unchecked Sendable {
                 if pending.read != nil { metal.keepSource(partition.source) }
                 Self.trace("partition \(i)")
                 let found = Self.motionFound(partition, motion: pending.motion)
-                var pictureShare = -1.0
-                if let motionProbe {
-                    pictureShare = pending.searchesMotion
-                        ? rule.recordProbe(i, partition, motion: pending.motion, searchMask: pending.searchMask, rule: motionProbe) : -1
-                } else {
+                var pictureShare = (share: -1.0, sample: -1.0)
+                if let motionProbe, pending.searchesMotion {
+                    pictureShare = rule.recordProbe(i, partition, motion: pending.motion, searchMask: pending.searchMask, rule: motionProbe)
+                } else if motionProbe == nil {
                     rule.record(i, found)
                 }
                 // picture i + 2's analysis, set up after picture i + 1's (two at most are set up and not
@@ -756,11 +761,11 @@ public final class AV1HybridEncoder: @unchecked Sendable {
                 timing.kept = Double(pending.partition.keptSuperblocks) / Double(max(1, sbs))
                 timing.motion = pending.motionSeconds
                 timing.motionFound = found
-                timing.motionPictureShare = pictureShare
+                (timing.motionPictureShare, timing.motionSampleShare) = pictureShare
                 if pending.searchesMotion, let m = pending.motion {
                     let coded = stride(from: 0, to: m.count, by: 3).filter { m[$0] == 0 }.count
                     let searched = pending.searchMask.map { s in stride(from: 0, to: m.count, by: 3).filter { m[$0] == 0 && s[$0 / 3] != 0 }.count } ?? coded
-                    timing.probed = coded > 0 ? Double(searched) / Double(coded) : 0
+                    timing.probed = coded > 0 ? Double(searched) / Double(coded) : 1
                 }
                 let motion = pending.motion
                 // picture i - 1's write runs beside this closed loop; finish takes it back before
