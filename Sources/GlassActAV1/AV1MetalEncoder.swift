@@ -866,12 +866,15 @@ public final class AV1MetalEncoder: @unchecked Sendable {
     /// `motion` (an inter frame's shift candidates, (dx, dy) pairs): search for motion
     /// from the last picture waited on, of the same size (its source); the partition
     /// then mixes inter blocks with intra ones (`Partition.inter`).
+    /// `searchMask` (with `motion`; per 64×64, raster): search only the analyzed SBs where it's
+    /// nonzero; the rest find no inter candidate (nil: every analyzed SB searches).
     /// `after` (nonzero): the analysis's GPU work also waits until `gate` reaches it.
     public func beginPartition(y: UnsafePointer<UInt8>, u: UnsafePointer<UInt8>, v: UnsafePointer<UInt8>,
                                width: Int, height: Int, qindex: Int, skip: [UInt8]? = nil,
-                               motion: [Int32]? = nil, sbQindex: [UInt8]? = nil, after gateValue: UInt64 = 0) throws -> PendingPartition {
+                               motion: [Int32]? = nil, searchMask: [UInt8]? = nil, sbQindex: [UInt8]? = nil,
+                               after gateValue: UInt64 = 0) throws -> PendingPartition {
         let run = try Run(encoder: self, y: y, u: u, v: v, width: width, height: height, qindex: qindex, closedLoop: false,
-                          skip: skip, motion: motion, sbQindex: sbQindex)
+                          skip: skip, motion: motion, searchMask: searchMask, sbQindex: sbQindex)
         run.gateValue = gateValue
         return PendingPartition(run: run, commands: try run.execute(closedLoop: false, wait: false))
     }
@@ -912,6 +915,8 @@ public final class AV1MetalEncoder: @unchecked Sendable {
         let keptSuperblocks: Int
         /// With `reusesAnalysis`, the superblocks to analyze (the rest are kept).
         let staleSuperblocks: Int?
+        /// With `searchMask`: the analyzed superblocks searched for motion (`GpBatch.meList`).
+        var searchedSuperblocks: Int?
         /// The list of every SB's leaves and the leaf kernels' indirect dispatches (k_leaf_small's,
         /// then k_leaf's), and the leaves k_leaf_small leaves to k_leaf.
         let leafOffsets: any MTLBuffer, leafDispatch: any MTLBuffer, leafRest: any MTLBuffer
@@ -944,7 +949,7 @@ public final class AV1MetalEncoder: @unchecked Sendable {
         /// maps, contexts, outputs, scratch) are left out: a partition needs none.
         init(encoder: AV1MetalEncoder, y: UnsafePointer<UInt8>, u: UnsafePointer<UInt8>, v: UnsafePointer<UInt8>,
              width: Int, height: Int, qindex: Int, closedLoop: Bool = true, skip: [UInt8]? = nil,
-             motion: [Int32]? = nil, sbQindex: [UInt8]? = nil) throws {
+             motion: [Int32]? = nil, searchMask: [UInt8]? = nil, sbQindex: [UInt8]? = nil) throws {
             self.encoder = encoder
             encoder.runCount += 1
             seq = encoder.runCount
@@ -1205,6 +1210,25 @@ public final class AV1MetalEncoder: @unchecked Sendable {
             batch.sbList = sbList.flatMap { AV1MetalEncoder.address($0) }
             batch.nSbList = UInt32(staleSuperblocks ?? 0)
             batch.inter = meBest != nil ? AV1MetalEncoder.address(interResults) : nil
+            if meBest != nil, let searchMask, searchMask.count == nSb {
+                // the analyzed SBs searched, in the analysis's order, and the rest's flags
+                let list = try make(4 * nSb), off = try make(nSb)
+                let l = list.contents().assumingMemoryBound(to: UInt32.self), o = off.contents().assumingMemoryBound(to: UInt8.self)
+                var n = 0
+                func visit(_ sb: Int) {
+                    if searchMask[sb] != 0 { l[n] = UInt32(sb); n += 1 } else { o[sb] = 1 }
+                }
+                if let stale = sbList, let count = staleSuperblocks {
+                    let s = stale.contents().assumingMemoryBound(to: UInt32.self)
+                    for k in 0..<count { visit(Int(s[k])) }
+                } else {
+                    for sb in 0..<nSb { visit(sb) }
+                }
+                searchedSuperblocks = n
+                batch.meList = AV1MetalEncoder.address(list)
+                batch.nMeList = UInt32(n)
+                batch.meOff = AV1MetalEncoder.address(off)
+            }
             if let counts = mlCounts {
                 let list = try kept(4, Int(max(blkTotal, 1)) * 4)
                 mlListBuffer = list
@@ -1304,10 +1328,12 @@ public final class AV1MetalEncoder: @unchecked Sendable {
                 return n > 0 && !takesSIMDGroup(size, n)
             }
             let analyzed = staleSuperblocks ?? (sbCols * sbRows)
-            if isInter, analyzed > 0 {  // long-range motion per SB, then per 16x16, alongside the analysis
+            // (with a search mask, the SBs searched: GpBatch.meList)
+            let searched = searchedSuperblocks ?? analyzed
+            if isInter, searched > 0 {  // long-range motion per SB, then per 16x16, alongside the analysis
                 // the previous picture's strips summed once, where enough SBs search that neighbours'
                 // ranges overlap (a search reads ~20 SBs' strips; the same sums either way)
-                let table = analyzed * AV1MetalEncoder.projectionTableShare >= sbCols * sbRows
+                let table = searched * AV1MetalEncoder.projectionTableShare >= sbCols * sbRows
                     ? try encoder.projectionTable(superblocks: sbCols * sbRows) : nil
                 if let table {
                     e.setComputePipelineState(encoder.projectionSums)
@@ -1316,22 +1342,22 @@ public final class AV1MetalEncoder: @unchecked Sendable {
                                            threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
                     e.memoryBarrier(scope: .buffers)
                 }
-                var sbs = UInt32(analyzed), useTable: UInt32 = table != nil ? 1 : 0
+                var sbs = UInt32(searched), useTable: UInt32 = table != nil ? 1 : 0
                 e.setComputePipelineState(encoder.projectionSearch)
                 e.setBytes(&sbs, length: 4, index: 2)
                 if let table { e.setBuffer(table, offset: 0, index: 3) } else { e.setBytes(&useTable, length: 4, index: 3) }
                 e.setBytes(&useTable, length: 4, index: 4)
-                e.dispatchThreadgroups(MTLSize(width: analyzed, height: 1, depth: 1),
+                e.dispatchThreadgroups(MTLSize(width: searched, height: 1, depth: 1),
                                        threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
                 e.memoryBarrier(scope: .buffers)
-                var cells = UInt32(analyzed * 16)
+                var cells = UInt32(searched * 16)
                 e.setComputePipelineState(encoder.motionSearch)
                 e.setBytes(&cells, length: 4, index: 2)
                 e.dispatchThreadgroups(MTLSize(width: (Int(cells) + 3) / 4, height: 1, depth: 1),
                                        threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
                 e.memoryBarrier(scope: .buffers)
                 e.setComputePipelineState(encoder.candidateSAD)  // the SB's candidates, its 8x8s' SADs
-                e.dispatchThreadgroups(MTLSize(width: analyzed, height: 1, depth: 1),
+                e.dispatchThreadgroups(MTLSize(width: searched, height: 1, depth: 1),
                                        threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
                 if profiling {
                     stages.motionSearch = try close()

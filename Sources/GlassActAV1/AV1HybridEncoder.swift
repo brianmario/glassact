@@ -81,6 +81,13 @@ public final class AV1HybridEncoder: @unchecked Sendable {
         /// blocks the analysis predicts by motion (`motionSkip`'s signal); -1 otherwise, or with
         /// nothing coded.
         public var motionFound = -1.0
+        /// Inter frames searched for motion: `motionProbe`'s signal, the share of the picture in
+        /// blocks the analysis predicts by motion (a probed frame: estimated from its sample's
+        /// 64×64s); -1 otherwise.
+        public var motionPictureShare = -1.0
+        /// Inter frames searched for motion: the share of the coded 64×64s searched (1: all;
+        /// less: a probe, `motionProbe`).
+        public var probed = 0.0
         /// Key frames with `intraBlockCopy`: the share of the picture in blocks that copy the frame itself.
         public var intraCopied = 0.0
         /// From the picture's partition being ready to its bitstream.
@@ -287,6 +294,37 @@ public final class AV1HybridEncoder: @unchecked Sendable {
     /// threshold (2).
     public var motionSkipLookback = 2
 
+    /// `motionProbe`'s settings.
+    public struct MotionProbe: Sendable {
+        /// Full searches stop when the last `lookback` frames that searched each found motion in
+        /// less than this share of the picture (`Timing.motionPictureShare`).
+        public var threshold: Double
+        /// The frames after that probe: they search 1 in `period` of the picture's 64×64s (a
+        /// lattice that moves each frame, so `period` frames cover every 64×64), and the share of
+        /// motion found in the sample estimates the picture's.
+        public var period: Int
+        public var lookback: Int
+        /// A 64×64 whose search found motion in at least `stickyMin` of its area keeps searching
+        /// for the next `sticky` frames (0: none), with its 8 neighbours when `dilate`.
+        public var sticky: Int
+        public var stickyMin: Double
+        public var dilate: Bool
+        /// A measurement: every inter frame probes (as if recent searches found nothing).
+        public var forced = false
+        public init(threshold: Double, period: Int = 8, lookback: Int = 1, sticky: Int = 8, stickyMin: Double = 0.25, dilate: Bool = true) {
+            (self.threshold, self.period, self.lookback, self.sticky, self.stickyMin, self.dilate)
+                = (threshold, period, lookback, sticky, stickyMin, dilate)
+        }
+    }
+
+    /// With `searchesMotion`, in `encode(count:)`, in place of `motionSkip` when set: an inter
+    /// frame searches all its coded 64×64s for motion while recent searches found motion in at
+    /// least `threshold` of the picture; otherwise it probes, searching only a moving sample of
+    /// them and those where motion was recently found (`MotionProbe`), and with nothing to
+    /// probe it skips the search. The signal is refreshed every frame, so motion returning is
+    /// seen two frames later (the lag of `motionSkip`). Nil: `motionSkip`'s rule.
+    public var motionProbe: MotionProbe?
+
     /// With `interFrames`: an inter frame starts from the CDFs its reference frame
     /// saved instead of the defaults (on), so a picture that hardly changed costs
     /// few bits. Loss-safe as long as the reference is a frame the decoder has.
@@ -459,12 +497,98 @@ public final class AV1HybridEncoder: @unchecked Sendable {
     }
 
     /// `motionSkip`'s state in a stream: what the searched frames found, newest last, and the
-    /// frames skipped in a row.
+    /// frames skipped in a row; and `motionProbe`'s.
     private struct MotionRule {
         var found: [Double] = []
         var skipped = 0
         /// The last key frame decided (frames before it don't count).
         var key = 0
+        /// `motionProbe`: per 64×64, the frames it keeps searching for (motion found there), and
+        /// the picture's 64×64 columns; scratch: a searched frame's inter area per 64×64.
+        var age: [UInt8] = []
+        var sbCols = 0
+        var area: [Int32] = []
+
+        /// `motionProbe`'s sample: 64×64 `sb` in picture `index`'s.
+        static func sampled(_ sb: Int, _ index: Int, cols: Int, period: Int) -> Bool {
+            let r = sb / cols, c = sb % cols
+            return (c + 3 * r + 5 * index) % period == 0
+        }
+
+        /// `motionProbe`: picture `index`'s copies, before its analysis begins: all its coded
+        /// 64×64s searched, some (`searchMask`), or none.
+        mutating func probe(_ index: Int, _ copies: inout Copies, rule probe: MotionProbe, width: Int, height: Int) {
+            let cols = (width + 63) / 64, nsb = cols * ((height + 63) / 64)
+            if age.count != nsb || sbCols != cols { (age, sbCols, found) = ([UInt8](repeating: 0, count: nsb), cols, []) }
+            guard copies.motion != nil else {  // a key frame
+                (found, key) = ([], index)
+                for k in age.indices { age[k] = 0 }
+                return
+            }
+            guard copies.candidates != nil, let skip = copies.skip, skip.count == nsb else { return }
+            // (nothing coded: nothing to search)
+            guard skip.contains(0) else { copies.candidates = nil; return }
+            let quiet = probe.forced || probe.lookback > 0 && found.count >= probe.lookback && found.suffix(probe.lookback).allSatisfy { $0 < probe.threshold }
+            defer { for k in age.indices where age[k] > 0 { age[k] -= 1 } }
+            guard quiet else { return }
+            var mask = [UInt8](repeating: 0, count: nsb)
+            var any = false, all = true
+            let rows = nsb / cols
+            for sb in 0..<nsb where skip[sb] == 0 {
+                var on = Self.sampled(sb, index, cols: cols, period: max(1, probe.period)) || age[sb] > 0
+                if !on && probe.dilate {
+                    let r = sb / cols, c = sb % cols
+                    for dr in -1...1 where !on && r + dr >= 0 && r + dr < rows {
+                        for dc in -1...1 where c + dc >= 0 && c + dc < cols && age[(r + dr) * cols + c + dc] > 0 { on = true }
+                    }
+                }
+                if on { mask[sb] = 1; any = true } else { all = false }
+            }
+            if !any {
+                copies.candidates = nil
+            } else if !all {
+                copies.searchMask = mask
+            }
+        }
+
+        /// `motionProbe`: what picture `index` found where it searched (`searchMask`: nil, all its
+        /// coded 64×64s), as the share of the picture (-1: not searched).
+        mutating func recordProbe(_ index: Int, _ partition: AV1MetalEncoder.Partition, motion: [Int32]?, searchMask: [UInt8]?,
+                                  rule probe: MotionProbe) -> Double {
+            guard let motion, !partition.inter.isEmpty, partition.inter.count == partition.blocks.count,
+                  sbCols > 0, motion.count == 3 * age.count else { return -1 }
+            let nsb = age.count
+            if area.count != nsb { area = [Int32](repeating: 0, count: nsb) } else { for k in area.indices { area[k] = 0 } }
+            for (b, i) in zip(partition.blocks, partition.inter) where i.is_inter != 0 {
+                let size = AV1MetalEncoder.blockSizes[Int(b.bsize)]
+                let sb = (Int(b.mi_row) >> 4) * sbCols + (Int(b.mi_col) >> 4)
+                if sb < nsb { area[sb] += Int32(size.w * size.h) }
+            }
+            let min = Int32(probe.stickyMin * 4096)
+            var share = 0.0
+            if let searchMask {
+                // the sample's 64×64s (coded or copied: the picture's share), searched
+                var n = 0, total = 0
+                for sb in 0..<nsb where Self.sampled(sb, index, cols: sbCols, period: max(1, probe.period)) {
+                    n += 1
+                    if searchMask[sb] != 0 { total += Int(area[sb]) }
+                }
+                share = n > 0 ? Double(total) / Double(n * 4096) : 0
+                for sb in 0..<nsb where searchMask[sb] != 0 && area[sb] >= max(1, min) { age[sb] = UInt8(clamping: probe.sticky) }
+            } else {
+                var total = 0
+                for sb in 0..<nsb {
+                    total += Int(area[sb])
+                    if motion[3 * sb] == 0 && area[sb] >= max(1, min) { age[sb] = UInt8(clamping: probe.sticky) }
+                }
+                share = Double(total) / Double(nsb * 4096)
+            }
+            if index > key {
+                found.append(share)
+                if found.count > 8 { found.removeFirst() }
+            }
+            return share
+        }
 
         /// Picture `index`'s copies, before its analysis begins: its search dropped when the rule
         /// says so.
@@ -556,6 +680,13 @@ public final class AV1HybridEncoder: @unchecked Sendable {
         }
         // `motionSkip`: picture i + 2's search is decided once picture i's analysis is read
         var rule = MotionRule()
+        func decide(_ index: Int, _ copies: inout Copies, _ p: Picture) {
+            if let motionProbe {
+                rule.probe(index, &copies, rule: motionProbe, width: p.width, height: p.height)
+            } else {
+                rule.decide(index, &copies, rule: motionSkip, lookback: motionSkipLookback)
+            }
+        }
         // picture i's qindex: a key frame's for the first, or every one without inter frames
         let keyQindex = keyFrameQindex(qindex)
         func qindexOf(_ i: Int) -> Int { interFrames && i > 0 ? qindex : keyQindex }
@@ -572,7 +703,7 @@ public final class AV1HybridEncoder: @unchecked Sendable {
         if let next {
             if interFrames { copyFinder.start(next, after: current, searchesMotion: searchesMotion) }
             var copies = interFrames ? copyFinder.wait() : Copies()
-            if interFrames { rule.decide(1, &copies, rule: motionSkip, lookback: motionSkipLookback) }
+            if interFrames { decide(1, &copies, next) }
             let q = qindexOf(1)
             let first = pending.read
             starting = Later { [copies] in
@@ -594,13 +725,19 @@ public final class AV1HybridEncoder: @unchecked Sendable {
                 if pending.read != nil { metal.keepSource(partition.source) }
                 Self.trace("partition \(i)")
                 let found = Self.motionFound(partition, motion: pending.motion)
-                rule.record(i, found)
+                var pictureShare = -1.0
+                if let motionProbe {
+                    pictureShare = pending.searchesMotion
+                        ? rule.recordProbe(i, partition, motion: pending.motion, searchMask: pending.searchMask, rule: motionProbe) : -1
+                } else {
+                    rule.record(i, found)
+                }
                 // picture i + 2's analysis, set up after picture i + 1's (two at most are set up and not
                 // yet read: their kept-analysis buffers alternate)
                 let afterNext = upcoming
                 if let up = upcoming {
                     var copies = interFrames ? copyFinder.wait() : Copies()
-                    if interFrames { rule.decide(i + 2, &copies, rule: motionSkip, lookback: motionSkipLookback) }
+                    if interFrames { decide(i + 2, &copies, up) }
                     let before = starting
                     let q = qindexOf(i + 2), g = gate(i + 2)
                     following = Later { [copies] in
@@ -619,6 +756,12 @@ public final class AV1HybridEncoder: @unchecked Sendable {
                 timing.kept = Double(pending.partition.keptSuperblocks) / Double(max(1, sbs))
                 timing.motion = pending.motionSeconds
                 timing.motionFound = found
+                timing.motionPictureShare = pictureShare
+                if pending.searchesMotion, let m = pending.motion {
+                    let coded = stride(from: 0, to: m.count, by: 3).filter { m[$0] == 0 }.count
+                    let searched = pending.searchMask.map { s in stride(from: 0, to: m.count, by: 3).filter { m[$0] == 0 && s[$0 / 3] != 0 }.count } ?? coded
+                    timing.probed = coded > 0 ? Double(searched) / Double(coded) : 0
+                }
                 let motion = pending.motion
                 // picture i - 1's write runs beside this closed loop; finish takes it back before
                 // picture i's write begins (until then `writing` holds it, for the defer)
@@ -848,6 +991,8 @@ public final class AV1HybridEncoder: @unchecked Sendable {
         /// An inter frame's coded 64×64s are searched for motion (its copies had candidates): the
         /// header's mv_precision follows.
         var searchesMotion = false
+        /// With `motionProbe`: the 64×64s searched (nil: every coded one).
+        var searchMask: [UInt8]? = nil
         var motionSeconds = 0.0
         /// The picture's qindex per 64×64 (`sbQindex`'s), or nil.
         var qmap: [UInt8]? = nil
@@ -1019,6 +1164,8 @@ public final class AV1HybridEncoder: @unchecked Sendable {
         var skip: [UInt8]?
         /// The frame's shift candidates for the motion search (nil: no motion search).
         var candidates: [Int32]?
+        /// With `candidates`: the 64×64s searched (`motionProbe`; nil: every coded one).
+        var searchMask: [UInt8]?
         var seconds = 0.0
         /// The frame's reference slots.
         var refs: Refs?
@@ -1096,7 +1243,8 @@ public final class AV1HybridEncoder: @unchecked Sendable {
                 try p.v.withUnsafeBufferPointer { v in
                     try metal.beginPartition(y: y.baseAddress!, u: u.baseAddress!, v: v.baseAddress!,
                                              width: p.width, height: p.height, qindex: qindex, skip: copies.skip,
-                                             motion: copies.candidates, sbQindex: qmap, after: gateValue)
+                                             motion: copies.candidates, searchMask: copies.candidates != nil ? copies.searchMask : nil,
+                                             sbQindex: qmap, after: gateValue)
                 }
             }
         }
@@ -1108,7 +1256,7 @@ public final class AV1HybridEncoder: @unchecked Sendable {
             hashes = h
         }
         return Pending(partition: partition, motion: copies.motion, searchesMotion: copies.candidates != nil,
-                       motionSeconds: copies.seconds, qmap: qmap, hashes: hashes, refs: copies.refs)
+                       searchMask: copies.candidates != nil ? copies.searchMask : nil, motionSeconds: copies.seconds, qmap: qmap, hashes: hashes, refs: copies.refs)
     }
 
     private func finish(_ p: Picture, partition: AV1MetalEncoder.Partition, applied pre: Applied? = nil, motion sbMotionIn: [Int32]?,

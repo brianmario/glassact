@@ -79,7 +79,7 @@ kernel void k_proj(constant GpBatch &B [[buffer(0)]], constant GpParams &P [[buf
     threadgroup uint sadOf[4];
     if (tg >= nSbs) return;
     device const GpImage &I = B.img[0];
-    const uint32_t sb = B.sbList ? B.sbList[tg] : tg;
+    const uint32_t sb = B.meList ? B.meList[tg] : B.sbList ? B.sbList[tg] : tg;
     const int x = (int)(sb % I.sbCols) * 64, y = (int)(sb / I.sbCols) * 64, sp = I.spitch[0];
     const int big = I.W >= 3840 ? 2 : 1, ry = GA_PROJ_RY * big, rx = GA_PROJ_RX * big;
     device const uint8_t *src = I.src[0], *ref = I.ref;
@@ -208,7 +208,7 @@ kernel void k_me(constant GpBatch &B [[buffer(0)]], constant GpParams &P [[buffe
     const uint32_t g = tg * GA_ME_NW + warp;
     if (g >= nCells) return;
     device const GpImage &I = B.img[0];
-    const uint32_t sb = B.sbList ? B.sbList[g / 16] : g / 16, k = g % 16;
+    const uint32_t sb = B.meList ? B.meList[g / 16] : B.sbList ? B.sbList[g / 16] : g / 16, k = g % 16;
     const int x = (int)(sb % I.sbCols) * 64 + (int)(k % 4) * 16, y = (int)(sb / I.sbCols) * 64 + (int)(k / 4) * 16;
     const int sp = I.spitch[0];
     device const uint8_t *src = I.src[0] + (size_t)y * sp + x;
@@ -319,7 +319,7 @@ kernel void k_inter_sad(constant GpBatch &B [[buffer(0)]], constant GpParams &P 
     threadgroup int16_t u[2 * GP_ME_U];
     threadgroup int nu;
     device const GpImage &I = B.img[0];
-    const uint32_t sb = B.sbList ? B.sbList[tg] : tg;
+    const uint32_t sb = B.meList ? B.meList[tg] : B.sbList ? B.sbList[tg] : tg;
     const int sbx = (int)(sb % I.sbCols) * 64, sby = (int)(sb / I.sbCols) * 64;
     device GpMeU &U = I.meU[sb];
     if (tid == 0) {
@@ -400,6 +400,10 @@ kernel void k_inter(constant GpBatch &B [[buffer(0)]], constant GpParams &P [[bu
             continue;
         }
         if (B.sbKeep && B.sbKeep[I.sbBase + (y >> 6) * I.sbCols + (x >> 6)]) continue;
+        if (B.meOff && B.meOff[(y >> 6) * I.sbCols + (x >> 6)]) {  // (an SB not searched: no inter candidate)
+            if (lane == 0) { ir.isInter = 0; ir.zero = 0; ir.J = GP_INF; }
+            continue;
+        }
         const int sp = I.spitch[0];
         device const uint8_t *src = I.src[0] + (size_t)y * sp + x;
         const int qidx = sb_qindex(I, x, y);

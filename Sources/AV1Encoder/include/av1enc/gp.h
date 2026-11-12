@@ -268,6 +268,13 @@ struct GpBatch {
     // counts [GP_NSHAPES]. NULL: every block.
     GP_DEV uint32_t *mlList;
     GP_DEV const uint32_t *mlCount;
+    // Glass Act: an inter frame that searches only some of its analyzed SBs for motion: the motion
+    // kernels (k_proj, k_me, k_inter_sad) visit these SBs (raster), nMeList of them, instead of
+    // sbList's; and per SB (raster) 1 where k_inter finds no inter candidate (not searched).
+    // NULL: every analyzed SB searches.
+    GP_DEV const uint32_t *meList;
+    uint32_t nMeList;
+    GP_DEV const uint8_t *meOff;
 };
 #define GP_DP_DEBUG 171  // 2 * 85 + 1
 

@@ -614,6 +614,79 @@ extension HybridEncoderTests {
         #expect(longest <= 2, "skipped \(longest) frames in a row")
     }
 
+    /// `motionProbe`: a stream mixes frames that search all their coded 64×64s, frames that
+    /// search a sample of them (the analysis's motion kernels over a list of their own; the rest
+    /// find no inter candidate) and frames that skip the search, and libaom decodes every one to
+    /// the encoder's picture. Motion returning after a quiet stretch is found by a probe and
+    /// searched in full two frames later.
+    @available(macOS 27, *)
+    @Test func motionProbeMixesSearchedProbedAndSkippedFramesExactly() throws {
+        let device = try #require(MTLCreateSystemDefaultDevice())
+        let (width, height) = (640, 384)
+        let encoder = try AV1HybridEncoder(device: device)
+        encoder.tiling = (1, 1)
+        encoder.interFrames = true
+        encoder.motionProbe = AV1HybridEncoder.MotionProbe(threshold: 0.1, period: 4, sticky: 0)
+        let base = PartitionTests.Picture(width: width, height: height)
+        var rng = SplitMix64(seed: 0x9e0_be5)
+        var pictures: [AV1HybridEncoder.Picture] = []
+        var stripes = base.y
+        for i in 0..<18 {
+            var y = base.y
+            if (5..<11).contains(i) {
+                // stripes of random levels, new each picture: intra predicts them, the last picture doesn't
+                let levels = (0..<width).map { _ in UInt8(rng.int(0..<256)) }
+                for k in y.indices { y[k] = levels[k % width] }
+                stripes = y
+            } else if (11..<13).contains(i) {
+                y = stripes  // (unchanged: every 64×64 copied, nothing to search)
+            } else {
+                // the photo: a smooth texture, moved (3, 1) and brightened by 2 a picture
+                for r in 100..<300 {
+                    for c in 64..<448 {
+                        let (u0, v0) = (c + 3 * i, r + i)
+                        y[r * width + c] = UInt8(clamping: 60 + 2 * i + (u0 * 7 + v0 * 3) % 50 + ((u0 / 9 + v0 / 7) % 3) * 20)
+                    }
+                }
+            }
+            pictures.append(AV1HybridEncoder.Picture(y: y, u: base.u, v: base.v, width: width, height: height))
+        }
+        let decoder = try #require(glassact_aom_dec_create(1))
+        defer { glassact_aom_dec_destroy(decoder) }
+        var kinds: [Character] = []  // per inter frame: F searched all, P probed, - skipped
+        var found: [String] = []
+        try encoder.encode(count: pictures.count, qindex: 100, picture: { pictures[$0] }, output: { i, f in
+            if i > 0 {
+                let t = f.timing
+                kinds.append(!t.searchedMotion ? "-" : t.probed < 1 ? "P" : "F")
+                found.append(String(format: "%.3f", t.motionPictureShare))
+                #expect(f.params.mv_precision == (t.searchedMotion ? 1 : 0), "frame \(i): mv_precision \(f.params.mv_precision)")
+                if !t.searchedMotion { #expect(t.searched == 0, "frame \(i): blocks predicted without a motion search") }
+                if t.searchedMotion, t.probed < 1 { #expect(t.probed > 0, "frame \(i): probed nothing") }
+            }
+            var frame = glassact_aom_frame()
+            try #require(glassact_aom_dec_decode(decoder, f.obu, f.obu.count, &frame) == 0, "libaom rejected frame \(i)")
+            let sizes = [(width, height), ((width + 1) / 2, (height + 1) / 2), ((width + 1) / 2, (height + 1) / 2)]
+            for p in 0..<3 {
+                let (w, h) = sizes[p]
+                let theirs = try #require(frame.planesTuple(p))
+                let stride = Int(frame.stridesTuple(p))
+                let rows = (0..<h).filter { r in (0..<w).contains { f.planes[p][r * w + $0] != theirs[r * stride + $0] } }
+                #expect(rows.isEmpty, "frame \(i) plane \(p) differs from libaom on \(rows.count) rows")
+            }
+        })
+        // frames 1–6 search (the photo moving, then the first stripes, decided from it); 5 and 6
+        // find under 10 % of the picture, so 7–10 probe; 11 and 12 copy everything; 13 (the
+        // photo against stripes) probes and finds little, 14 probes and finds the photo moving
+        // (38 %), so 16 searches all (no sticky 64×64s here: the sample alone)
+        let s = String(kinds) + " found " + found.joined(separator: " ")
+        #expect(s.prefix(6) == "FFFFFF", "frames 1–6: \(s)")
+        #expect(Array(kinds[6..<10]) == ["P", "P", "P", "P"], "frames 7–10 probe: \(s)")
+        #expect(kinds[10] == "-" && kinds[11] == "-", "frames 11 and 12 skip: \(s)")
+        #expect(kinds[12] == "P" && kinds[13] == "P", "frames 13 and 14 probe: \(s)")
+        #expect(kinds[15] == "F" && kinds[16] == "F", "frames 16 and 17 search all: \(s)")
+    }
+
     /// A stream coded without its pictures handed back (`returnsPlanes` off: the closed loop reads
     /// its reference where the filters left it, on the GPU) has the bytes of the same stream coded
     /// with them, which the tests above decode. At qindex 32 and under there's no CDEF, so the
