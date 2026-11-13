@@ -191,6 +191,7 @@ the numbers and the reasoning.
 | AV1 quantizer ceiling 60 on thin links | measured, not acted on | 2M scroll-win 408 frames · 369 ms queue p95 vs HEVC's 170 · 651, but motion SSIMULACRA2 56 vs 72 (photos −1 vs 42) | [entry](#live-av1-encoders-and-a-looser-av1-ceiling-on-thin-links-2026-10-27) |
 | AV1 ceiling 60 with a higher rate aim (60–100 % of the cap) | aim 60 kept for smooth motion; 80 and 100 rejected | aim 100 matches HEVC 34 on scrolling (74 vs 72) but delivers fewer frames than HEVC 38; aim 60 keeps more frames than HEVC 38 on all but one run, with motion 64 / 75 / 10 (scroll / drag / photos) against HEVC 38's 70 / 72 / 32 | [entry](#av1-at-ceiling-60-a-higher-rate-aim-2026-10-28) |
 | Prefer smooth motion on AV1 (opt-in): AV1 allowed on a thin link, at quantizer ceiling 60 aiming at 60 % | kept, opt-in | against HEVC 38: 2M scroll-win 227 → 358 frames, 3M photos 60 → 271; 6M cursor-drag 411 → 382 | [entry](#prefer-smooth-motion-runs-av1-on-a-thin-link-2026-10-28) |
+| An embedded lossy-to-lossless code that refines the video layer's picture into the exact tiles | measured, not pursued | settles are 24 % of bytes uncapped, 38 % at 6 Mbit/s, 54 % at 2 (cold start excluded), but the tile coded against the decoded HEVC costs 105–160 % of the tile alone: the video is worth nothing towards it; the lever is the settle's timing and extent | [entry](#the-video-layers-double-payment-what-settles-cost-and-what-the-video-is-worth-towards-them-2026-11-12) |
 | VT low-latency rate control | rejected | overshoots 20–100 % (9× on photos), no latency gain | [entry](#video-layer-quality-low-latency-rc-and-half-res-encode-measured-2026-09-29) |
 | Half-resolution encode, upscaled | rejected | text tops out near SSIM 0.93; full res passes it at 1 Mbit/s | [entry](#video-layer-quality-low-latency-rc-and-half-res-encode-measured-2026-09-29) |
 | VT constant quality factor (macOS 27) | rejected | byte-identical while a bitrate is set; Apple's preset adds ~130 ms of lookahead | [entry](#macos-27-videotoolbox-constant-quality-and-super-resolution--neither-usable-2026-10-10) |
@@ -258,6 +259,68 @@ answered; each result stays in the log.
 Newest first. Entries keep the names and numbers of their day: a later
 entry may supersede an earlier one, and the decisions table above says
 which.
+
+### The video layer's double payment: what settles cost, and what the video is worth towards them (2026-11-12)
+
+A region that moves is sent as video and, when it stops, sent again as lossless tiles. A codec
+whose lossy stream is the start of its lossless one would pay once. How much is there to win?
+`glassact-bench replay --doublepay` (`DoublePayLedger`, off unless the bench sets it; the bytes
+sent are unchanged: every stat equal on typing and dragging) follows each tile from the video
+frame that claims it until it is confirmed lossless. A P-frame's bytes are split over the tiles
+it claims, a sync frame's over the region's by detail; a settle is a tile's lossless bytes after
+it left video (resends included; a REVEAL is free); cold start is the first region's tiles that
+never changed in video. Per-tile video bytes are estimates: a frame has no per-tile sizes.
+
+`--video vt` (hardware HEVC, the product without the AV1 opt-in). Links: no cap with the
+standard faults; 6 Mbit/s (500 ms buffer, 30–40 ms); 2 Mbit/s (2 s buffer, 75–100 ms, 1 % drop).
+The four August traces whole, the seven of November capped at 1,200 frames (25–36 s). Every run
+ended byte-identical. Tests (`GLASSACT_FAST=1`): 578.
+
+| no cap | total MB | video MB | settle MB (cold / motion) | settles ÷ total, all / without cold | time in video, median |
+|---|---|---|---|---|---|
+| typing | 8.86 | 0.69 | 8.09 (8.06 / 0.03) | 91.4 % / 0.4 % | 2.0 s |
+| scrolling | 18.92 | 14.26 | 4.66 (0.06 / 4.60) | 24.6 / 24.3 | 35 s |
+| photos | 43.65 | 34.67 | 8.98 (0 / 8.98) | 20.6 / 20.6 | 34 s |
+| dragging | 16.18 | 5.61 | 10.06 (7.85 / 2.21) | 62.2 / 13.7 | 17 s |
+| video | 42.87 | 33.81 | 9.05 (0 / 9.05) | 21.1 / 21.1 | 31 s |
+| app switching | 20.13 | 6.51 | 12.64 (0.38 / 12.26) | 62.8 / 60.9 | 6.6 s |
+| tabs | 11.53 | 7.01 | 4.52 (0.17 / 4.35) | 39.2 / 37.8 | 25 s |
+| windows opening and closing | 12.28 | 6.61 | 5.67 (0.14 / 5.53) | 46.2 / 45.1 | 25 s |
+| an IDE | 8.63 | 6.82 | 1.81 (0.19 / 1.63) | 21.0 / 18.8 | 34 s |
+| maps | 17.45 | 14.28 | 3.17 (0.41 / 2.76) | 18.2 / 15.8 | 25 s |
+| scrolling images | 67.11 | 53.23 | 13.88 (1.15 / 12.73) | 20.7 / 19.0 | 25 s |
+| **all** | 267.6 | 183.5 | 82.6 (18.4 / 64.1) | **30.8 % / 24.0 %** | |
+
+| all traces | total MB | video MB | settle MB (cold / motion) | settles ÷ total, all / without cold |
+|---|---|---|---|---|
+| 6 Mbit/s | 165.2 | 90.4 | 74.8 (11.8 / 63.0) | 45.2 % / 38.1 % |
+| 2 Mbit/s | 108.9 | 41.6 | 67.2 (8.3 / 58.9) | 61.7 % / 54.1 % |
+
+- **The settle is a screenful, once a region's life.** In 10 of the 11 traces the first region
+  stays up for the whole trace and settles in the final dissolve; only app switching settles
+  inside (6,899 tiles, 60 % of its bytes). 98 % of the video's bytes went to tiles that then
+  settled. The tiles still in video at the end had been still for a median 1.4–26 s: the record
+  handoff runs only while the region is otherwise idle. The settle doesn't shrink with the link
+  as the video does, so its share grows on thin links (per trace at 2 Mbit/s: 34 % on an IDE to
+  64–77 % on dragging, app switching and scrolling images).
+- **What an embedded code could win at most:** the settles' share (24 % uncapped, 38–54 %
+  capped) if every video byte counted fully. Bounded by min(a stay's video bytes, its settle's)
+  it is 13.7 % (16–18 % capped); counting only the video bytes that coded a tile's final
+  content, 0.8 % (1.3–2.0 % capped).
+- **What today's video is worth towards the exact tile: nothing.** On every 20th settle (160–190
+  tiles a trace) the residual, tile minus the decoded HEVC the Viewer showed, coded with the
+  tile path's codecs (the best of RAW, LZ4, LZBITMAP and VP8L), cost 105–160 % of the tile coded
+  alone, on every trace and link; choosing the smaller per tile saved 0–0.9 %. The decoded
+  video was 34–49 dB with 0–55 % of its samples exact (video and scrolling images in motion
+  14–20 dB). By order-0 entropy the video beats a left-neighbour predictor only on photos
+  (−13 %). Screen content at QP ≤ 34 leaves noise that costs more than the clean tile.
+
+So refining HEVC-quality video into the exact picture is not worth designing for: the bytes are
+in repainting the screen at each settle, not in the video before it. The lever is the settle
+itself: when it happens, how much of the screen it re-sends, and the first picture (typing's
+8 MB cold start is 91 % of its trace). An embedded code would have to be the lossless codec's
+own progressive form, not a refinement of a video frame; that is unmeasured. The traces are
+25–37 s: in a session where a region lives minutes the settles' share should be smaller.
 
 ### The trace recorder: raw to disk, compressed afterwards (2026-11-03)
 
