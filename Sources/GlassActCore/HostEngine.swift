@@ -379,6 +379,10 @@ public final class HostEngine: @unchecked Sendable {
     /// Per-tile handoff inside live regions (default on). Off only for
     /// bench comparisons: every frame then claims the whole region.
     public var overlayHandoff = true
+    /// Measurement only (bench): attributes video and lossless bytes to
+    /// tiles' stays in video (`DoublePayLedger`). Nil = off; it never
+    /// changes what is sent.
+    public var doublePay: DoublePayLedger?
     var handoffActive: Bool { overlayHandoff }
     static let handoffHashesPerTick = 256
     /// Reclaimed within this of a record handoff → that tile's record
@@ -1558,6 +1562,7 @@ public final class HostEngine: @unchecked Sendable {
                 lastDgram = dgramIdx
                 offset += fragLen
             }
+            if let doublePay { doublePay.packed(idx, logicalBytes: logicalLen + fragCnt * 8) }
 
             batches[slot].tiles.append(BatchTile(tileIdx: UInt16(idx), hash: hash,
                                                  firstDgram: firstDgram, lastDgram: lastDgram,
@@ -1608,6 +1613,7 @@ public final class HostEngine: @unchecked Sendable {
         outgoingDatagrams.removeAll(keepingCapacity: true)
 
         governor.settle(batchBytes: batchBytes, tilesSent: qualified)
+        doublePay?.finishBatch(bytes: batchBytes)
 
         batches[slot].active = true
         batches[slot].frameSeq = frameSeq

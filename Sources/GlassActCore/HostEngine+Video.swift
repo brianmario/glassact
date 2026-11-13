@@ -280,10 +280,12 @@ extension HostEngine {
                     videoShown[idx] = false
                     handoffDue[idx] = false
                     revealed += 1
+                    doublePay?.reveal(idx, nowUS: nowUS)
                 } else if recordsAllowed && !handoffDue[idx],
                           nowUS &- regionTileChangedUS[idx] >= max(handoffStillUS, handoffBackoffUS[idx]) {
                     handoffDue[idx] = true
                     ledger.scheduleRepaint(idx)
+                    doublePay?.leave(idx, nowUS: nowUS)
                 }
             }
         }
@@ -303,6 +305,7 @@ extension HostEngine {
             stats.overlayHandoffRecords += 1
         }
         handoffDue[idx] = false // still owed? the next handoff pass re-decides
+        doublePay?.committed(idx, nowUS: lastEncodeNowUS)
     }
 
     /// A re-sharpening keyframe is owed: the region has been quiet for a
@@ -749,6 +752,9 @@ extension HostEngine {
             dissolveRegion()
             return
         }
+        if let doublePay {
+            attributeFrame(doublePay, bytes: data.count, sync: sync, claimAll: claimAll, claimed: claimed)
+        }
         stats.videoFramesSent += 1
         noteUpdateSent(nowUS: clock?() ?? lastEncodeNowUS)
         if sync { stats.videoSyncBytesSent += data.count }
@@ -841,6 +847,13 @@ extension HostEngine {
                 inRegion[idx] = false
                 videoShown[idx] = false
                 handoffDue[idx] = false
+                if let doublePay {
+                    if reveal && revealBits[idx >> 3] & (1 << UInt8(idx & 7)) != 0 {
+                        doublePay.reveal(idx, nowUS: lastEncodeNowUS)
+                    } else {
+                        doublePay.leave(idx, nowUS: lastEncodeNowUS)
+                    }
+                }
                 if reveal {
                     if revealBits[idx >> 3] & (1 << UInt8(idx & 7)) == 0 {
                         // Changed under the video. A pre-formation send
@@ -873,6 +886,86 @@ extension HostEngine {
         traceDrag("region dissolve tick=\(videoTickCounter) quietLimit=\(regionQuietLimit) bytesOut=\(stats.bytesOut)")
         stats.videoRegionsDissolved += 1
         onVideoCodecChanged?(nil)
+    }
+
+    /// Measurement (`doublePay`): this delivered frame's bytes, per tile.
+    /// A P-frame's go evenly to the tiles it claims; a sync frame's to every
+    /// region tile, weighted by spatial activity (`syncActivity`).
+    func attributeFrame(_ dp: DoublePayLedger, bytes: Int, sync: Bool, claimAll: Bool,
+                        claimed: ContiguousArray<Int32>?) {
+        dp.beginFrame(bytes: bytes, sync: sync)
+        let (c0, r0, c1, r1) = regionTileBox
+        let now = lastEncodeNowUS
+        let coldStart = claimAll && stats.videoRegionsFormed == 1 && stats.keyframesSent == 0 // the session's first picture
+        guard sync || claimAll || !handoffActive else {
+            if let claimed, !claimed.isEmpty {
+                let share = Double(bytes) / Double(claimed.count)
+                for t in claimed {
+                    dp.claim(Int(t), share: share, formation: false, coldStart: false, nowUS: now)
+                }
+            } else {
+                dp.noteUnattributed(bytes: Double(bytes))
+            }
+            return
+        }
+        var total = 0.0
+        for row in r0...r1 {
+            for col in c0...c1 {
+                let idx = row * grid.cols + col
+                let w = syncActivity(idx)
+                dp.weights[idx] = w
+                total += w
+            }
+        }
+        let scale = total > 0 ? Double(bytes) / total : 0
+        let all = claimAll || !handoffActive
+        if !all, let claimed {
+            for t in claimed {
+                let idx = Int(t)
+                dp.claim(idx, share: dp.weights[idx] * scale, formation: false, coldStart: false, nowUS: now)
+            }
+        }
+        for row in r0...r1 {
+            for col in c0...c1 {
+                let idx = row * grid.cols + col
+                let share = dp.weights[idx] * scale
+                if all {
+                    dp.claim(idx, share: share, formation: claimAll, coldStart: coldStart, nowUS: now)
+                } else if !dp.claimedThisFrame(idx) {
+                    dp.syncShare(idx, share: share, showsVideo: videoShown[idx])
+                }
+            }
+        }
+    }
+
+    /// Measurement weight of a region tile in an intra-coded frame: the
+    /// summed absolute horizontal and vertical neighbour differences of its
+    /// pixels in the last region frame (every other row and column), plus a
+    /// floor for per-block overhead. An intra frame's bits follow detail.
+    func syncActivity(_ idx: Int) -> Double {
+        guard let pixels = regionPixels else { return 1 }
+        let r = regionPixelRect
+        let (x, y, tw, th) = grid.rect(of: idx)
+        let stride = r.w * 4
+        let base = pixels.baseAddress!.assumingMemoryBound(to: UInt8.self)
+        var sum = 0
+        var yy = 1
+        while yy < th {
+            let row = base + (y - r.y + yy) * stride + (x - r.x) * 4
+            let above = row - stride
+            var xx = 1
+            while xx < tw {
+                let p = row + xx * 4
+                let l = p - 4
+                let u = above + xx * 4
+                sum += abs(Int(p[0]) - Int(l[0])) + abs(Int(p[0]) - Int(u[0]))
+                sum += abs(Int(p[1]) - Int(l[1])) + abs(Int(p[1]) - Int(u[1]))
+                sum += abs(Int(p[2]) - Int(l[2])) + abs(Int(p[2]) - Int(u[2]))
+                xx += 2
+            }
+            yy += 2
+        }
+        return Double(sum) + Double(tw * th) * 0.25
     }
 
     /// The viewer will show video on `idx` from the frame stamped `stamp`.

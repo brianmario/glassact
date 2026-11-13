@@ -6,7 +6,7 @@ import GlassActCodec
 
 /// Flags that only mean something in `--mode loop`.
 private let loopOnlyFlags = ["drop", "dup", "reorder", "latency", "seed", "video", "golden", "av1-vbr", "av1-target-pct", "no-fresh-queue", "no-link-reports", "av1-qmax", "max-qp", "settle-s", "min-encoder-cap", "prefer-smoothness",
-                             "link-mbit", "link-buffer-ms"]
+                             "link-mbit", "link-buffer-ms", "doublepay", "doublepay-residual", "doublepay-events", "max-frames"]
 
 let replayCommand = Command(
     name: "replay",
@@ -32,7 +32,11 @@ let replayCommand = Command(
         .int("av1-qmax", "<0-63>", 0...63, "loop experiment, --video av1: libaom's quantizer ceiling (default: HEVC's frame-QP floor mapped, 42)"),
         .int("av1-target-pct", "<n>", 10...100, "loop experiment, --video av1: aim at n % of the target and the link cap (default 40, as in the product)"),
         .bool("prefer-smoothness", "loop: the Viewer prefers smooth motion (QUALITY preference 2), as its Moving content setting sends it"),
-        .bool("no-handoff", "loop experiment: video frames claim the whole region (no per-tile handoff)"),
+        .bool("doublepay", "loop measurement: video bytes for tiles later re-sent losslessly when they settle (DoublePayLedger)"),
+        .int("doublepay-residual", "<n>", 1...1_000_000, "loop measurement, with --doublepay: on every n-th settle send, code tile − decoded video losslessly against the tile itself"),
+        .string("doublepay-events", "<path>", "loop measurement, with --doublepay: write one CSV line per stay in video"),
+        .int("max-frames", "<n>", 1...1_000_000, "loop: replay only the trace's first n frames"),
+        .bool("no-handoff","loop experiment: video frames claim the whole region (no per-tile handoff)"),
         .bool("timeline", "loop: print engine state once per virtual second (video coverage, handoffs, tiles, repaint debt)"),
         .int("handoff-ms", "<n>", 50...60_000, "loop experiment: how long a region tile must be still before it goes back to exact (default 1000)"),
         .int("limit-mbit", "<n>", 1...100_000, "cap the tile send rate at n Mbit/s (default: auto)"),

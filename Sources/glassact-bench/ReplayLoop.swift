@@ -108,6 +108,10 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
     if opts.has("keyframe-effort") { host.keyframeEffort = Int32(opts.int("keyframe-effort", 4)) }
     let viewer = ViewerEngine(transport: link.b, videoDecoderFactory: decoderFactory,
                               supportedVideoCodecs: viewerCodecs)
+    let doublePay = opts.has("doublepay") ? DoublePayLedger(tileCount: TileGrid(width: width, height: height).count) : nil
+    host.doublePay = doublePay
+    let residual = opts.has("doublepay-residual") && doublePay != nil
+        ? ResidualSampler(every: opts.int("doublepay-residual", 50), width: width, height: height) : nil
     var viewerFailure: String?
     viewer.onFailed = { reason in
         viewerFailure = reason
@@ -195,6 +199,14 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
 
     let frameBuf = UnsafeMutableRawBufferPointer.allocate(byteCount: width * height * 4, alignment: 64)
     defer { frameBuf.deallocate() }
+    if let residual, let doublePay {
+        // frameBuf holds the frame the host is encoding: the exact content.
+        doublePay.onSettleSend = { [unowned doublePay] tile, logicalBytes in
+            residual.sample(tile: tile, actualBytes: logicalBytes, coldStart: doublePay.stayIsColdStart(tile),
+                            frame: UnsafeRawBufferPointer(frameBuf), viewer: viewer)
+        }
+    }
+    let maxFrames = opts.has("max-frames") ? opts.int("max-frames", 0) : Int.max
     var lastFrame = [UInt8](repeating: 0, count: width * height * 4)
     var rects: [DirtyRect] = []
     var baseTS: UInt64?
@@ -237,7 +249,7 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
     }
     var lastFeedUS = link.nowUS
 
-    while let meta = try reader.readFrame(rects: &rects, into: frameBuf) {
+    while frames < maxFrames, let meta = try reader.readFrame(rects: &rects, into: frameBuf) {
         let base = baseTS ?? meta.timestampUS
         baseTS = base
         driveStill(since: lastFeedUS, untilUS: replayStartUS + (meta.timestampUS &- base))
@@ -405,6 +417,11 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
         print("  \(videoMode!): \(vtPipeline.submits) submits took \(ms(vtPipeline.submitNS)) of host encode  "
               + "waited \(ms(vtPipeline.waitNS)) for output (max \(ms(vtPipeline.maxWaitNS)) at one step)  "
               + "stalls \(vtPipeline.stalls)")
+    }
+    if let doublePay {
+        printDoublePay(doublePay, host: host, lastFrameUS: lastFeedUS)
+        if let path = opts.string("doublepay-events") { writeDoublePayEvents(doublePay, to: path, lastFrameUS: lastFeedUS) }
+        residual?.report()
     }
     if opts.has("golden") && !(settled && identical) {
         throw BenchError("golden check FAILED" + (viewerFailure.map { " (viewer failed: \($0))" } ?? ""))
