@@ -354,7 +354,7 @@ the numbers and the reasoning.
 | Auto-scale on a thin measured video drain | kept | plane Wi-Fi: capture halved 45 s after connect; the video rule fires after 5 s of evidence | [entry](#auto-scale-from-the-video-drain-too-2026-10-22) |
 | Tile records over QUIC streams | prototype removed 2026-10-13; issue #10 | no round converged within 30 s at 1–3 % loss | [entry](#prototype-tile-records-over-quic-streams-2026-09-27) |
 | `NetworkConnection<QUIC>` (one tunnel) | not adopted 2026-09, again 2026-11 on macOS 27.2; issue #10 | no batch or idempotent datagram send: 3–4× the Host CPU per datagram (23.4–26.0 vs 6.3–7.3 µs idle; ~5× on a busy Mac) | [2026-09](#networkconnectionquic-spike--not-adopted-2026-09-27), [2026-11](#one-quic-tunnel-spike-on-macos-27-2026-11-26) |
-| One tunnel on the group API: datagrams advertised on the stream group, a datagram flow extracted at each end | works, not adopted as is, 2026-11; issue #10 | one connection carried control, video and 12,000/12,000 datagrams a round at today's CPU; under 1–3 % emulated loss its datagrams held control pings at a 2–3 s median, against 27–29 ms on two tunnels; content priorities and an in-flight cap showed no effect, and paced under capacity control's p95 stayed 3–21× two tunnels' (loopback re-timed idle; the VM cells at load 6–23, rough); macOS 27.2 only | [entry](#one-quic-tunnel-spike-on-macos-27-2026-11-26) |
+| One tunnel on the group API: datagrams advertised on the stream group, a datagram flow extracted at each end | works, not adopted as is, 2026-11; issue #10 | one connection carried control, video and 12,000/12,000 datagrams a round at today's CPU; under 1–3 % emulated loss its datagrams held control pings at a 1.4–6.7 s median, against 22–43 ms on two tunnels (VM host, 2026-11-28); content priorities and an in-flight cap showed no effect, and paced under capacity control's p95 stayed 3–21× two tunnels' (loopback re-timed idle; the VM cells re-run at Mac load 3–8); macOS 27.2 only | [entry](#one-quic-tunnel-spike-on-macos-27-2026-11-26) |
 
 **Engine and build**
 
@@ -11138,7 +11138,8 @@ in the repo, with in-memory self-signed identities. The Mac was busy with an
 unrelated job (load average 10–13) for the first runs. On 2026-11-27 the
 CPU comparisons and the priorities matrix (both on loopback) were re-timed
 on an idle Mac (load 2–4, 7 at the very end), and are noted where they
-appear. The VM cells, the 2 MB/s runs, the in-flight cap and the fan-outs
+appear. On 2026-11-28 the VM cells were re-run on a quieter Mac (load
+3–8; below). The 2 MB/s runs, the in-flight cap and the fan-outs
 weren't re-run, so those stay rough.
 
 **`NetworkConnection<QUIC>`: still not adopted.**
@@ -11311,7 +11312,7 @@ Below what 1 % loss leaves the controller (1,000 datagrams at 500 and
 - The video stream delivered 8 MiB in 10–15 s in most rounds, about what
   the loss-limited controller carries (0.6–0.8 MB/s).
 - The VM cells (host in the 27.2 VM) didn't run: the Mac was locked, so the
-  VM couldn't resume.
+  VM couldn't resume. They ran on 2026-11-28 (below).
 
 Re-timed on an idle Mac (2026-11-27, load 3.2–3.7 for the 50 MB/s runs,
 rising to 7.1 by the last under-capacity cell), the same matrix:
@@ -11331,13 +11332,58 @@ rising to 7.1 by the last under-capacity cell), the same matrix:
 | two tunnels, 250 kB/s | 31, 36 ms | 40 ms, 1.0 s |
 
 - Idle, the 50 MB/s stall was about a third shorter, but still seconds. The
-  matrix has no two-tunnel cell at 50 MB/s, so the 27–29 ms comparison is
-  the VM table's.
+  matrix has no two-tunnel cell at 50 MB/s, so the comparison with two
+  tunnels is the VM tables' (22–43 ms re-run, below).
 - Priorities still showed no effect: their spread overlaps the baseline's.
 - Under capacity, one connection's control p95 with datagrams alone was
   3–21× two tunnels'. Medians were 20–23 ms in every cell.
 - The video stream delivered its 8 MiB in 2 of 8 runs at 50 MB/s, and in
   most runs under capacity (9–13 s).
+
+The VM cells, re-run on 2026-11-28 with the same harness as the idle
+loopback matrix. The host ran in the 27.2 VM, booted fresh. Each cell ran
+twice, one connection and two tunnels in turn, with two rounds a run (the
+first right after connecting). Load: the Mac's was 3.0–3.7 for the first
+two no-loss cells and 4.4–8.0 for the rest (6.3 and 8.0 for the last two
+one-connection cells); the VM's was 0.6–1.6. The harness now counts
+datagrams that arrive in a later round apart from those on time, and the
+2026-11-26 table had one round a run, so the two tables differ in more
+than load.
+
+| VM host, 50 MB/s, datagrams alone | control median, 1st round · 2nd (runs a, b) | p95, 1st · 2nd | datagrams on time, 1st · 2nd |
+|---|---|---|---|
+| one connection, no loss | 24, 25 · 25, 24 ms | 287, 311 · 29, 29 ms | 100 % |
+| two tunnels, no loss | 24, 24 · 25, 25 ms | 133, 75 · 32, 29 ms | 100 % |
+| one connection, 1 % | 5.6, 5.5 · 6.7, 1.4 s | 6.0, 5.8 · 7.1, 1.8 s | 99.0–99.1 % |
+| two tunnels, 1 % | 26, 28 · 22, 23 ms | 52, 53 · 52, 108 ms | 10, 11 · 0, 99 % |
+| one connection, 3 % | 2.2, 2.3 · 4.8, 3.2 s | 2.6, 2.7 · 5.1, 3.6 s | 96.8–97.2 % |
+| two tunnels, 3 % | 43, 25 · 23, — ms | 496, 47 · 43, — ms | 84, 4 · 0, — % |
+
+- No loss: the 2026-11-26 run's 112 ms median on one connection didn't
+  reproduce. Both modes had a 24–25 ms median (the 20 ms path plus the VM).
+  The first round after connecting still had a p95 of 287–311 ms on one
+  connection and 75–133 ms on two tunnels; the second round's was 29–32 ms
+  in both.
+- Under loss the verdict holds. One connection held control at a median of
+  1.4–6.7 s at 1 % and 2.2–4.8 s at 3 %, against 22–43 ms on two tunnels.
+  The stall's size varies widely between rounds and runs: the 2026-11-26
+  run's 2.0–3.0 s falls inside that spread, so it isn't a trend.
+- With two tunnels, the datagram tunnel's own controller held its backlog:
+  most lossy rounds had 0–11 % of their datagrams on time (84 % and 99 %
+  once each), and the next round counted the rest arriving late (up to
+  11,900). So a second round under loss isn't a warm repeat: it starts behind
+  the first round's backlog.
+- With the video stream: on one connection, control's median was 0.16–37 s,
+  and video delivered at most 5.1 MiB of 8 in its round (1.7 MiB or less in
+  the others). On two tunnels, control's median was 35–43 ms, and video
+  delivered 3.1–8 MiB.
+- One two-tunnel run at 3 % (run b) lost its datagram tunnel 9 s in. The
+  viewer's end failed with ECONNABORTED and the host's with ENOTCONN at the
+  same moment, while control went on. That run's later rounds are left
+  out above.
+  Of the spike's other runs, one other connection failed: a one-connection
+  run at 500 kB/s with priorities, whose datagram flow timed out
+  (ETIMEDOUT) and took its group down.
 
 **One port, two connections:** a group listener whose options advertise
 datagrams also accepts a datagram-only connection (today's second tunnel)
@@ -11355,8 +11401,10 @@ effect within the connection, and the app can't see the connection's
 datagram backlog through send completions, so one tunnel would leave
 control's latency to the Host's own pacing. Paced well under capacity at
 1 % loss with datagrams alone, control's p95 was still 4–11× two tunnels'
-(3–21× re-timed on an idle Mac). Still open: older macOS, a real link, and
-the VM cells on an idle Mac.
+(3–21× re-timed on an idle Mac). Re-run in the VM on 2026-11-28 (Mac load
+3–8), the gap held: one connection's control median was 1.4–6.7 s under
+1–3 % loss, against 22–43 ms on two tunnels. Still open: older macOS and a
+real link.
 
 ### `NetworkConnection<QUIC>` spike — not adopted (2026-09-27)
 
