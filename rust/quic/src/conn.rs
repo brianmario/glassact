@@ -30,8 +30,8 @@ pub const MAX_DATAGRAM: usize = 1400;
 pub const CONTROL: u64 = 1;
 pub const VIDEO: u64 = 3;
 
-/// ACK every this many ack-eliciting packets, or after `ACK_DELAY_US`; stream data and gaps are
-/// acknowledged at once.
+/// ACK every this many ack-eliciting packets, or after `ACK_DELAY_US`; control-stream data and
+/// gaps are acknowledged at once.
 pub const ACK_EVERY: u32 = 8;
 pub const ACK_DELAY_US: u64 = 5_000;
 /// Advertised max_ack_delay: what a peer adds to its PTO for our delayed ACKs.
@@ -297,7 +297,9 @@ impl<C: Controller> Connection<C> {
                 }
                 Frame::Stream { id, offset, data, fin } => {
                     eliciting = true;
-                    urgent = true;
+                    // Control is acknowledged at once, so its losses are found in a round trip; video
+                    // waits for the every-ACK_EVERY rule like datagrams.
+                    urgent |= id == CONTROL;
                     if let Some(i) = stream_index(id) {
                         self.recv[i].insert(offset, data, fin);
                     }
