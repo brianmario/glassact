@@ -18,3 +18,4 @@ Apps/Signing.local.xcconfig
 *.scap
 *.xcarchive
 rust/av1/target/
+rust/quic/target/

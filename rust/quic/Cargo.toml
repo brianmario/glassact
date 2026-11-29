@@ -1,0 +1,22 @@
+[package]
+name = "glassact-quic"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "MIT"
+description = "Glass Act's own QUIC v1 transport (exploratory, branch rust-quic): std only"
+
+[lib]
+name = "glassact_quic"
+crate-type = ["rlib"]
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+
+[profile.test]
+opt-level = 3
