@@ -37,18 +37,33 @@ Each gate is a go/no-go; the next starts only if this one passes.
    first, then video, and drops a datagram that doesn't fit the window. A standalone binary in the
    harness, never reachable from the apps.
 3. **The relay matrix** (`spikes/ncspike-2026-11-26`, `run-pair.sh` / `vm-matrix.sh`), interleaved
-   with two tunnels, on an idle Mac. Win, at 1 % and 3 % loss, 10 ms each way, 50 MB/s offered:
-   - control median within 2× of two tunnels' (≤ ~50 ms), p95 ≤ 150 ms;
-   - datagrams on time no worse than two tunnels' (so control doesn't win by starving pixels);
-   - the video stream's 8 MiB completes;
-   - Host CPU per datagram no worse than gate 1's.
+   with two tunnels, on an idle Mac, 10 ms each way. Criteria, fixed before any gate 2 numbers:
+   - **Control**, at 1 % and 3 % loss with 50 MB/s offered: median within 2× of two tunnels'
+     (22–43 ms in the VM cells), p95 ≤ 150 ms.
+   - **Datagram delivery, counted against a fixed deadline** (the round's send time plus 500 ms
+     after its first datagram), in both harnesses. The harness's old "on time" count closed when the
+     viewer read `Q` on the control stream, so it rewarded a slow control stream: Apple's one
+     connection scored 99 % with `Q` seconds late, two tunnels 0–84 % with `Q` prompt.
+   - **At 50 MB/s under random loss, low delivery is expected.** The relay drops at random with no
+     rate limit, and a loss-based controller reads every drop as congestion. Mathis's estimate for
+     NewReno at ~22 ms: 1200 B / 22 ms × 1.22 / √p ≈ 0.67 MB/s at 1 % and 0.38 MB/s at 3 %, so
+     1.3 % and 0.8 % of what's offered. That's a finding for the owner, not something to tune away.
+   - **Under capacity** (the 250 and 500 kB/s cells of `matrix-prio-under.sh`, 1 % loss), where
+     delivery is comparable: delivery no worse than two tunnels', control p95 within 2× of theirs
+     (24–36 ms).
+   - The video stream's 8 MiB completes.
+   - **Host CPU per datagram** no worse than today's datagram tunnel (6.3–7.3 µs), timed
+     interleaved. (Gate 1 has no ACKs or receive path on the Host, so it isn't the bar.)
 4. **Only if gate 3 wins:** the TLS 1.3 handshake (mutual, P-256, the self-signed certificates and
    SPKI key IDs of §13), Apple's QUIC as the interop oracle both ways, then `GlassActTransport`
    wiring, and how a one-connection session is negotiated (a new ALPN, or a caps bit: the owner's
    sign-off first, AGENTS.md).
+   - **Key update is required here** (RFC 9001 §6.1, §6.6). AES-GCM's confidentiality limit is 2^23
+     packets per key, about 3 minutes at 50 MB/s of 1150 B datagrams.
 
-Left out until gate 4 at least: Retry, connection migration, key update, PMTU discovery, 0-RTT,
-version negotiation beyond v1.
+Left out until gate 4 at least: Retry, connection migration, PMTU discovery, 0-RTT, version
+negotiation beyond v1. The spike also skips flow-control frames (fixed large limits) and connection
+ID management.
 
 ## Rules
 
