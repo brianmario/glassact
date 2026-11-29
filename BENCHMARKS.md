@@ -355,6 +355,7 @@ the numbers and the reasoning.
 | Tile records over QUIC streams | prototype removed 2026-10-13; issue #10 | no round converged within 30 s at 1–3 % loss | [entry](#prototype-tile-records-over-quic-streams-2026-09-27) |
 | `NetworkConnection<QUIC>` (one tunnel) | not adopted 2026-09, again 2026-11 on macOS 27.2; issue #10 | no batch or idempotent datagram send: 3–4× the Host CPU per datagram (23.4–26.0 vs 6.3–7.3 µs idle; ~5× on a busy Mac) | [2026-09](#networkconnectionquic-spike--not-adopted-2026-09-27), [2026-11](#one-quic-tunnel-spike-on-macos-27-2026-11-26) |
 | One tunnel on the group API: datagrams advertised on the stream group, a datagram flow extracted at each end | works, not adopted as is, 2026-11; issue #10 | one connection carried control, video and 12,000/12,000 datagrams a round at today's CPU; under 1–3 % emulated loss its datagrams held control pings at a 1.4–6.7 s median, against 22–43 ms on two tunnels (VM host, 2026-11-28); content priorities and an in-flight cap showed no effect, and paced under capacity control's p95 stayed 3–21× two tunnels' (loopback re-timed idle; the VM cells re-run at Mac load 3–8); macOS 27.2 only | [entry](#one-quic-tunnel-spike-on-macos-27-2026-11-26) |
+| Std-only Rust QUIC transport (`rust/quic`, branch `rust-quic`; issue #10) | gates 1–3 measured; awaiting owner's call on `DeliveryRate` vs NewReno and gate 4 | gate 1 (idle): send 3.31–4.15 vs legacy's 5.7–6.8 µs/datagram, recv 2.57–3.06 vs 10.9–12.6, AEAD 0.52–0.53 µs; gate 3 (relay 10 ms each way, warm): `DeliveryRate` holds control median 20.4–20.8 ms (p95 21–48 ms), 99.0–99.1 % / 96.9–97.3 % delivery at 1–3 % loss, 8 MiB video in 81–142 ms, and less Host CPU than interleaved two tunnels; NewReno holds control at 20.5–21.4 ms (p95 22–60 ms) but stalls video and datagrams under random loss | [entry](#std-only-rust-quic-transport-spike-gates-1-and-3-2026-11-29) |
 
 **Engine and build**
 
@@ -396,6 +397,108 @@ answered; each result stays in the log.
 Newest first. Entries keep the names and numbers of their day: a later
 entry may supersede an earlier one, and the decisions table above says
 which.
+
+### Std-only Rust QUIC transport spike: gates 1 and 3 (2026-11-29)
+
+Question (issue #10 follow-up): can a std-only Rust QUIC v1 transport of our own (`rust/quic`,
+branch `rust-quic`, not linked into the package or apps) carry control, video and pixel datagrams
+on one connection without datagrams starving control, and within today's Host CPU?
+
+Scope: gates 1–3 of `rust/quic/README.md` on the M4 Pro (fixed test keys, no TLS handshake yet;
+hardware AES-128-GCM + header protection; 1-RTT packets, RFC 9002 recovery, control and video
+streams, DATAGRAM frames, and a strict control > video > datagrams scheduler that keeps a small
+window reserve for control and drops datagrams that don't fit at send time). Two congestion
+controllers were measured: RFC 9002 `NewReno` (what gate 3's criteria were written for) and
+`DeliveryRate` (exploratory, BBRv1-style startup and steady 2×BDP window bounded by measured
+delivery rate, ignoring random loss; no pacing or probe cycles).
+
+**Gate 1 — floor test (idle, load1 2.25–2.59, load5 4.05–4.30).** `examples/floor.rs`
+(`floor-bc7a22d`, plain `UdpSocket` loop with AES-128-GCM + header protection, no ACKs or receive
+path on the Host) alternated three times with `ncspike`'s `legacy-host`/`legacy-viewer`
+(datagram-only `NWConnection`, batched idempotent sends), separate processes on loopback,
+12,000 × 1150 B datagrams paced at 50 MB/s (5 rounds/run for Rust; 3 paced rounds/run for legacy,
+with #3 following an unpaced burst).
+
+| gate 1, 50 MB/s paced (×3 interleaved) | Host CPU / datagram | Viewer CPU / datagram |
+|---|---|---|
+| legacy `NWConnection`, rounds #1–#2 (all 3 incl. #3) | 6.5–6.6 µs (5.7–6.8) | 11.9–12.6 µs (10.9–12.6) |
+| Rust `floor` (15 rounds, 0 send errors, 100 % recv) | 3.31–4.15 µs | 2.57–3.06 µs |
+| Rust `floor` unpaced (5 rounds, 301–387 MB/s, 100 % recv) | 2.96–3.82 µs | 2.24–2.61 µs |
+
+AEAD + header protection alone (`floor seal`, 1164 B packet including a 1.5 KB copy): protect
+0.521–0.527 µs (2.21–2.23 GB/s), unprotect 0.559–0.562 µs. Gate 1 passes without `sendmsg_x`
+batching (~40 % less Host CPU and ~4× less Viewer CPU than legacy).
+
+**Gate 3 — relay matrix (load1 2.18–6.65, load5 3.57–4.83).** `examples/pair.rs` (`pair-8083b7e`,
+`DeliveryRate` and `NewReno`) alternated twice (runs `a`, `b`) with Swift `two-tunnels` (`ncspike`,
+updated to count datagrams within the fixed deadline: send time + 500 ms after the round's first
+datagram) through the userspace UDP relay on loopback (10 ms each way, seeded i.i.d. loss both
+ways, 1452 B max UDP, zero relay send errors or ring overflows). Mac load started idle
+(load1 2.32, load5 4.60), ranged 2.18–4.85 during rep `a` and 3.73–6.65 during rep `b`
+(load5 3.57–4.83). Each run executes `dg`, `mixed` (plus 8 MiB video), `dg`, `mixed`, `up`; the
+warm (second) rounds are below.
+
+50 MB/s offered (12,000 × 1150 B), warm round 2 (runs `a, b`):
+
+| 50 MB/s, warm (`a, b`) | `dg` deadline | `dg` ctl med · p95 (ms) | `dg` Host CPU | `mixed` deadline | `mixed` ctl med · p95 (ms) | `mixed` video (8 MiB) |
+|---|---|---|---|---|---|---|
+| 0 %, two tunnels | 100, 100 % | 21.0, 20.7 · 22.0, 21.6 | 148, 138 ms (12.4, 11.5 µs) | 100, 100 % | 21.1, 20.7 · 27.8, 29.2 | 133, 131 ms |
+| 0 %, Rust `DeliveryRate` | 100, 100 % | 20.4, 20.4 · 21.1, 21.1 | 115, 124 ms (9.6, 10.3 µs) | 100, 100 % | 20.4, 20.5 · 21.0, 21.5 | 81, 84 ms |
+| 0 %, Rust `NewReno` | 100, 100 % | 20.4, 20.3 · 21.1, 20.8 | 121, 117 ms (10.1, 9.7 µs) | 100, 100 % | 20.6, 20.5 · 22.3, 21.1 | 87, 89 ms |
+| 1 %, two tunnels | 58.2, 71.7 % | 367, 20.8 · 806, 205 | 889, 305 ms (74.1, 25.4 µs) | 99.1, 4.1 % | 35.8, 35.1 · 98.4, 252 | inc (7.2, 7.6 MiB) |
+| 1 %, Rust `DeliveryRate` | 99.0, 99.0 % | 20.4, 20.5 · 21.3, 34.4 | 117, 122 ms (9.8, 10.2 µs) | 99.1, 99.1 % | 20.4, 20.4 · 40.3, 35.1 | 105, 104 ms |
+| 1 %, Rust `NewReno` | 0.0, 0.0 %\* | 20.6, 20.7 · 22.1, 34.3 | 45, 59 ms (0 sent) | 0.0, 0.0 % | 20.6, 20.6 · 41.0, 37.0 | inc (4.7, 5.5 MiB) |
+| 3 %, two tunnels | 0.0, 0.0 %† | 21.1, 21.0 · 49.7, 47.9 | 118, 92 ms | 97.0, 0.0 %† | 40.3, 43.3 · 1584, 1235 | inc (4.3, 3.6 MiB) |
+| 3 %, Rust `DeliveryRate` | 97.3, 97.1 % | 20.7, 20.6 · 47.9, 46.8 | 123, 124 ms (10.3, 10.3 µs) | 96.9, 97.0 % | 20.6, 20.8 · 47.3, 47.2 | 114, 142 ms |
+| 3 %, Rust `NewReno` | 0.0, 0.0 %\* | 20.7, 21.4 · 59.5, 53.6 | 11, 34 ms (0 sent) | 0.0, 0.0 % | 21.1, 21.0 · 55.4, 52.2 | inc (2.8, 2.4 MiB) |
+
+Under capacity, 1 % loss (1,000 × 1150 B), warm round 2 (runs `a, b`):
+
+| under capacity, 1 %, warm (`a, b`) | `dg` deadline | `dg` ctl med · p95 (ms) | `dg` Host CPU | `mixed` deadline | `mixed` ctl med · p95 (ms) | `mixed` video (8 MiB) |
+|---|---|---|---|---|---|---|
+| 250 kB/s, two tunnels | 98.8, 98.9 % | 20.7, 20.7 · 29.5, 37.3 | 473, 458 ms | 99.3, 99.6 % | 33.4, 32.6 · 49.0, 46.1 | 10.4, 10.2 s |
+| 250 kB/s, Rust `DeliveryRate` | 99.2, 98.8 % | 20.5, 20.6 · 36.0, 35.2 | 238, 280 ms | 98.5, 99.4 % | 20.4, 20.6 · 31.0, 29.8 | 99, 101 ms |
+| 250 kB/s, Rust `NewReno` | 74.1, 33.7 %\* | 20.6, 20.5 · 36.6, 38.0 | 263, 236 ms | 0.0, 0.0 % | 20.7, 20.5 · 41.1, 39.6 | inc (7.4, 7.3 MiB) |
+| 500 kB/s, two tunnels | 99.1, 98.7 % | 20.6, 20.5 · 29.6, 25.3 | 235, 227 ms | 98.7, 99.0 % | 33.7, 32.3 · 47.2, 44.2 | 9.8, 10.3 s |
+| 500 kB/s, Rust `DeliveryRate` | 98.9, 98.8 % | 20.6, 20.4 · 35.7, 38.2 | 178, 114 ms | 99.5, 99.3 % | 20.5, 20.3 · 30.6, 30.5 | 100, 104 ms |
+| 500 kB/s, Rust `NewReno` | 0.0, 0.0 %\* | 20.8, 20.5 · 42.1, 43.7 | 165, 146 ms | 0.0, 0.0 % | 20.6, 20.5 · 35.7, 37.0 | inc (7.2, 7.7 MiB) |
+
+- **\* Why NewReno dropped warm `dg` datagrams under loss:** not a congestion-controller bug
+  (`cwnd` was active at 3–31 KB, not stuck at its floor). `pair.rs` writes 8 MiB to one persistent
+  video stream and does not reset it between rounds (unlike `Pair.swift`'s `video?.cancel()`).
+  Under 1–3 % random loss NewReno is Mathis-limited (~0.5 MB/s at 1 %, ~0.23 MB/s at 3 %), so
+  round 1 `mixed` timed out at 10 s with 0.56–5.57 MiB still queued on the video stream. Because
+  `poll_transmit` strictly schedules video ahead of datagrams above the same `cwnd − reserve` floor,
+  that leftover video filled the window into round 2 `dg`, dropping all datagrams at 50 MB/s and
+  500 kB/s (`dg_max_wait_us == 0`) and starving the first 1.2 / 3.0 s of the 4.6 s 250 kB/s round
+  (leaving 74.1 / 33.7 %). Clean round 1 `dg` (before any `mixed` round) matched the simulator:
+  2.3–2.6 % at 1 % 50 MB/s, 1.4–1.6 % at 3 % 50 MB/s, 91.6–92.5 % at 250 kB/s and 77.7–80.7 % at
+  500 kB/s. Even without leftover video, NewReno fails round 1 `mixed` (0.0 % datagrams, video
+  incomplete) and trails two tunnels under capacity (78–92 % vs 99 %).
+- **† Two-tunnels at 3 % loss:** run `b`'s datagram tunnel failed 4.3 s in
+  (`ECONNABORTED`/`ENOTCONN`), matching the 2026-11-28 VM failure. Run `a`'s round 2 `dg` datagrams
+  arrived during round 2 `mixed` (11,641 stale).
+- **Host CPU:** `pair` times the whole round including the 800 ms settle, ~180–950 pings and 1 ms
+  poll wakeups, so both stacks read higher per datagram than `legacy`'s 272 ms burst (6.3–7.3 µs).
+  Interleaved in the same harness, Rust `DeliveryRate` beats two tunnels in every cell: 9.6–10.3 vs
+  11.5–12.4 µs/datagram at 0 % loss, flat at 9.8–10.3 µs/datagram across 1–3 % loss (two tunnels
+  25.4–74.1 µs/datagram at 1 %), and 35–50 % less Host CPU under capacity.
+- **Known gaps and tradeoffs:**
+  - `DeliveryRate` passes every gate-3 criterion, but it is exploratory (the pre-set criteria were
+    written for NewReno). Because it ignores random loss and holds a steady gain of 2×BDP with no
+    probe-down cycles, at a rate bottleneck (5 MB/s, 1 BDP buffer in `src/sim.rs`) it keeps up to
+    one BDP queued (control p95 38–60 ms, vs NewReno's 20 ms).
+  - `up` round (4,000 datagrams viewer → host): Rust delivers 3.8–5.4 % (`DeliveryRate`) and
+    0.1–2.0 % (`NewReno`), because the viewer's outbound window starts cold (10×MDS ≈ 14.5 KB) when
+    the 90 ms burst begins.
+  - Cold-start round 1 at 50 MB/s: ~46–52 % in round 1 `dg` and ~84–90 % in round 1 `mixed` while
+    slow-starting from 14.5 KB, reaching 97–100 % once warm.
+
+Verdict: gate 1 passes. At gate 3, `DeliveryRate` passes every criterion (control near the 20 ms
+round trip, 97–99 % datagram delivery, 8 MiB video in ~100–140 ms, lower Host CPU than interleaved
+two tunnels) while `NewReno` keeps control near 20 ms but fails video completion and under-capacity
+delivery under random loss. Awaiting the owner's call on `DeliveryRate` vs `NewReno`, and whether to
+start gate 4 (TLS 1.3 handshake, Apple QUIC interop, key update at 2^23 packets ≈ 3 min).
 
 ### Apple Screen Sharing's High Performance mode at 5K: frame rate, bitrate and quality beside Glass Act's AV1 (2026-11-23)
 
