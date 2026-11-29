@@ -21,7 +21,7 @@ fn main() {
     for seed in 1..=seeds {
         let r = run(&Config { seed, ..cfg });
         println!(
-            "{:?} loss {} rate {} wait {} seed {seed}: control median {} p95 {} ms; on time {}/{} ({:.1} %); dropped at send {}, lost {}; ptos {}; cwnd {}",
+            "{:?} loss {} rate {} wait {} seed {seed}: control median {} p95 {} ms; on time {}/{} ({:.1} %); dropped at send {}, lost {}; ptos {}; cwnd {} {}",
             cfg.cc,
             cfg.loss,
             cfg.rate_bytes_s,
@@ -34,7 +34,8 @@ fn main() {
             r.host_round.datagrams_dropped_send,
             r.host_round.datagrams_lost,
             r.host_round.ptos,
-            r.final_cwnd
+            r.final_cwnd,
+            r.cc_state
         );
     }
 }

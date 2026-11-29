@@ -65,6 +65,7 @@ pub struct Report {
     pub host_round: Stats,
     pub viewer: Stats,
     pub final_cwnd: u64,
+    pub cc_state: String,
     pub srtt_us: u64,
 }
 
@@ -290,6 +291,7 @@ fn run_with<C: Controller>(cfg: &Config, cc: impl Fn() -> C) -> Report {
     report.host = host.stats;
     report.viewer = viewer.stats;
     report.final_cwnd = host.rec.cc.window();
+    report.cc_state = host.rec.cc.describe();
     report.srtt_us = host.rec.smoothed_rtt;
     report
 }
@@ -392,6 +394,39 @@ mod tests {
             ..Config::default()
         });
         assert!(r.on_time < 1200, "{}", summary(&r));
+    }
+
+    /// A thin link: 5 MB/s with one bandwidth-delay product of buffer (100 KB at 20 ms), 50 MB/s
+    /// offered. The window must settle near the path's capacity, not fill the buffer with seconds
+    /// of datagrams ahead of control.
+    #[test]
+    fn bottleneck_keeps_control_near_the_round_trip() {
+        for cc in [Cc::NewReno, Cc::DeliveryRate] {
+            for loss in [0.0, 0.01] {
+                let r = run(&Config {
+                    cc,
+                    loss,
+                    warm: true,
+                    bottleneck: Some((5_000_000, 100_000)),
+                    ..Config::default()
+                });
+                eprintln!("bottleneck {cc:?} loss {loss}: {} {}", summary(&r), r.cc_state);
+                // Sending control first can't skip a queue inside the link: DeliveryRate's gain of 2
+                // keeps up to one BDP (20 ms) queued there (BBR's probe cycles, left out, would drain
+                // it), and a lost control packet costs a round trip more. So: two round trips plus
+                // the queue.
+                assert!(r.rtt_percentile(0.95).unwrap() < 80_000, "{}", summary(&r));
+                // While the round sends (~0.28 s), the link carries ~1,200 datagrams. NewReno gets half
+                // of that with no loss and, as Mathis predicts, little with random loss.
+                if cc == Cc::DeliveryRate || loss == 0.0 {
+                    assert!(r.on_time > 500, "{}", summary(&r));
+                }
+                if cc == Cc::DeliveryRate {
+                    // At most 2 × BDP plus the startup gain's slack.
+                    assert!(r.final_cwnd < 300_000, "{}", summary(&r));
+                }
+            }
+        }
     }
 
     #[test]

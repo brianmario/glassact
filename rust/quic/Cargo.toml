@@ -10,6 +10,20 @@ description = "Glass Act's own QUIC v1 transport (exploratory, branch rust-quic)
 name = "glassact_quic"
 crate-type = ["rlib"]
 
+[features]
+default = ["sim"]
+# The seeded link and its fixed test keys, for tests and the examples. Anything that links this crate
+# for real turns default features off.
+sim = []
+
+[[example]]
+name = "pair"
+required-features = ["sim"]
+
+[[example]]
+name = "sim"
+required-features = ["sim"]
+
 [dependencies]
 
 [profile.release]

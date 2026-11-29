@@ -36,6 +36,17 @@ Each gate is a go/no-go; the next starts only if this one passes.
    (RFC 9002), the control and video streams, DATAGRAM frames, and a scheduler that sends control
    first, then video, and drops a datagram that doesn't fit the window. A standalone binary in the
    harness, never reachable from the apps.
+   - **Added after NewReno's simulator numbers, so exploratory:** a second controller,
+     `DeliveryRate`, after BBRv1's startup and steady window (no pacing, no probe cycles). It
+     doesn't shrink the window on random loss. The criteria below were set for NewReno; the
+     `DeliveryRate` arm is measured beside it, and which one to keep is the owner's call.
+   - In the simulator, warm, NewReno delivers 0.3–1.3 % of a 50 MB/s flood at 1–3 % loss and
+     80–88 % at 250–500 kB/s; `DeliveryRate` 97–99 % and 98.5–99.2 %. Control: median 20 ms,
+     p95 27–45 ms, either way.
+   - Through a 5 MB/s bottleneck with one BDP of buffer, `DeliveryRate` settles at 2 × BDP and
+     delivers the link's capacity, but its gain of 2 keeps up to a BDP queued, so control's p95 is
+     38–60 ms there. NewReno keeps control at 20 ms and delivers half the capacity, or almost
+     nothing at 1 % loss.
 3. **The relay matrix** (`spikes/ncspike-2026-11-26`, `run-pair.sh` / `vm-matrix.sh`), interleaved
    with two tunnels, on an idle Mac, 10 ms each way. Criteria, fixed before any gate 2 numbers:
    - **Control**, at 1 % and 3 % loss with 50 MB/s offered: median within 2× of two tunnels'

@@ -92,6 +92,10 @@ pub trait Controller {
     /// One loss event: the largest lost packet's send time.
     fn on_congestion(&mut self, now: u64, sent_time: u64);
     fn on_rate_sample(&mut self, _now: u64, _s: &RateSample) {}
+    /// The controller's state, for logs.
+    fn describe(&self) -> String {
+        String::new()
+    }
 }
 
 /// NewReno (RFC 9002 §7, Appendix B).
@@ -151,17 +155,24 @@ impl Controller for NewReno {
     }
 }
 
-/// A window from measured delivery rate, in the spirit of BBRv1 (no pacing, no probe cycles): it
-/// starts like slow start, and once the delivery rate stops growing 25 % a round for 3 rounds, the
-/// window is twice the bandwidth-delay product, from the largest rate in the last 10 rounds and
-/// the smallest RTT. Random loss doesn't shrink it.
+/// A window from measured delivery rate, after BBRv1's startup and its steady window, without its
+/// pacing or probing cycles (exploratory, README gate 2):
+/// - the window grows on ACKs only while it's below `gain` × bandwidth × min RTT, so it tracks the
+///   estimate instead of growing without bound;
+/// - the gain is 2.89 in startup, then 2 once the rate stopped growing 25 % a round for 3
+///   window-limited rounds;
+/// - the bandwidth is the largest sample over the last 10 window-limited rounds: rounds where the
+///   application, not the window, limited the rate don't age it, so an idle spell keeps it;
+/// - loss doesn't shrink the window (BBRv1 also ignores random loss).
 pub struct DeliveryRate {
     mds: u64,
     cwnd: u64,
-    /// The largest rate per round, for the last 10 rounds: (round, bytes/s).
+    initial: u64,
+    /// The largest rate per window-limited round, for the last 10: (round, bytes/s).
     bw: [(u64, u64); 10],
-    round: u64,
+    bw_round: u64,
     next_round_delivered: u64,
+    delivered: u64,
     full_bw: u64,
     full_bw_rounds: u32,
     filled: bool,
@@ -171,12 +182,15 @@ pub struct DeliveryRate {
 impl DeliveryRate {
     pub fn new(max_datagram_size: u64) -> Self {
         let mds = max_datagram_size;
+        let initial = (10 * mds).min(14720.max(2 * mds));
         DeliveryRate {
             mds,
-            cwnd: (10 * mds).min(14720.max(2 * mds)),
+            cwnd: initial,
+            initial,
             bw: [(0, 0); 10],
-            round: 0,
+            bw_round: 0,
             next_round_delivered: 0,
+            delivered: 0,
             full_bw: 0,
             full_bw_rounds: 0,
             filled: false,
@@ -184,17 +198,23 @@ impl DeliveryRate {
         }
     }
 
+    pub fn filled(&self) -> bool {
+        self.filled
+    }
+
     pub fn max_bw(&self) -> u64 {
         self.bw
             .iter()
-            .filter(|&&(r, _)| r + 10 > self.round)
+            .filter(|&&(r, _)| r + 10 > self.bw_round)
             .map(|&(_, b)| b)
             .max()
             .unwrap_or(0)
     }
 
-    fn target(&self) -> u64 {
-        (2 * self.max_bw() * self.min_rtt / 1_000_000).max(4 * self.mds)
+    pub fn target(&self) -> u64 {
+        // Gains as fractions: 2.89 ≈ 2/ln 2 in startup, 2 after.
+        let (num, den) = if self.filled { (2, 1) } else { (289, 100) };
+        (self.max_bw() * self.min_rtt / 1_000_000 * num / den).max(4 * self.mds)
     }
 }
 
@@ -204,12 +224,30 @@ impl Controller for DeliveryRate {
     }
 
     fn on_acked(&mut self, _now: u64, p: &SentPacket) {
-        if !self.filled && p.cwnd_limited {
-            self.cwnd += p.size as u64; // slow start until the pipe is full
+        if p.size == 0 {
+            return;
         }
+        self.delivered += p.size as u64;
+        let target = self.target();
+        if self.filled {
+            self.cwnd = (self.cwnd + p.size as u64).min(target);
+        } else if self.cwnd < target || self.delivered < self.initial {
+            self.cwnd += p.size as u64;
+        }
+        self.cwnd = self.cwnd.max(4 * self.mds);
     }
 
     fn on_congestion(&mut self, _now: u64, _sent_time: u64) {}
+
+    fn describe(&self) -> String {
+        format!(
+            "filled {} max_bw {} B/s min_rtt {} µs target {}",
+            self.filled,
+            self.max_bw(),
+            self.min_rtt,
+            self.target()
+        )
+    }
 
     fn on_rate_sample(&mut self, _now: u64, s: &RateSample) {
         self.min_rtt = if self.min_rtt == 0 {
@@ -220,13 +258,15 @@ impl Controller for DeliveryRate {
         let new_round = s.prior_delivered >= self.next_round_delivered;
         if new_round {
             self.next_round_delivered = s.delivered;
-            self.round += 1;
+            if !s.app_limited {
+                self.bw_round += 1;
+            }
         }
         // An application-limited sample only counts if it raises the estimate.
         if !s.app_limited || s.bytes_per_s > self.max_bw() {
-            let slot = &mut self.bw[(self.round % 10) as usize];
-            if slot.0 != self.round {
-                *slot = (self.round, 0);
+            let slot = &mut self.bw[(self.bw_round % 10) as usize];
+            if slot.0 != self.bw_round {
+                *slot = (self.bw_round, 0);
             }
             slot.1 = slot.1.max(s.bytes_per_s);
         }
@@ -239,9 +279,6 @@ impl Controller for DeliveryRate {
                 self.full_bw_rounds += 1;
                 self.filled = self.full_bw_rounds >= 3;
             }
-        }
-        if self.filled {
-            self.cwnd = self.target();
         }
     }
 }
@@ -451,7 +488,10 @@ impl<C: Controller> Recovery<C> {
                     self.ack_eliciting_in_flight -= 1;
                 }
                 self.lost_packets += 1;
-                lost_largest_time = Some(p.time);
+                if p.size > 0 {
+                    // Only in-flight packets make a loss event (§B.8); a lost ACK-only packet doesn't.
+                    lost_largest_time = Some(p.time);
+                }
                 ev.lost(&p);
             } else {
                 let t = p.time + delay;
