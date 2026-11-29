@@ -7,4 +7,4 @@ pub mod hkdf;
 pub mod sha256;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

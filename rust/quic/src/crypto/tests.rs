@@ -21,7 +21,7 @@ fn arr<const N: usize>(s: &str) -> [u8; N] {
 }
 
 /// SplitMix64, as the spikes' relay uses.
-pub(crate) struct Rng(u64);
+pub(crate) struct Rng(pub(crate) u64);
 
 impl Rng {
     pub(crate) fn next(&mut self) -> u64 {
