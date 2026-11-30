@@ -9,7 +9,7 @@ description = "Glass Act's AV1 CPU code: the DecisionRecord writer with exact re
 
 [lib]
 name = "glassact_av1"
-crate-type = ["staticlib", "rlib"]
+crate-type = ["rlib"]
 
 [features]
 default = ["capi"]

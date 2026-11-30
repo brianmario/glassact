@@ -77,19 +77,29 @@ let package = Package(
         ),
         // The AV1 CPU code's C API (a port of av1gpu, BSD-2, Sources/AV1Core/LICENSE):
         // the DecisionRecord, the bitstream writer with the exact reconstruction,
-        // the post-filters, the decoder. It's implemented in Rust (rust/av1), built
-        // by scripts/build-rust into .build/rust/libglassact_av1.a (`just` runs it; the
-        // apps' Xcode targets run it too), and linked here. The Mac's is found in .build/rust;
-        // iPadOS's and its Simulator's (both arm64, so not one universal file) are in
-        // .build/rust/iphoneos and iphonesimulator, and the iPad app's LIBRARY_SEARCH_PATHS
-        // picks one by PLATFORM_NAME (SwiftPM refuses build-setting macros in unsafeFlags).
-        // include/av1g also holds the decoder-mirroring DSP headers the Metal kernels compile.
+        // the post-filters, the decoder. Implemented in Rust (rust/av1) and linked via
+        // the umbrella static library .build/rust/libglassact_rust.a (rust/native, built
+        // by scripts/build-rust; `just` and the apps' Xcode targets run it). The Mac's is
+        // found in .build/rust; iPadOS's and its Simulator's (both arm64, so not one
+        // universal file) are in .build/rust/iphoneos and iphonesimulator, and the iPad
+        // app's LIBRARY_SEARCH_PATHS picks one by PLATFORM_NAME (SwiftPM refuses
+        // build-setting macros in unsafeFlags). include/av1g also holds the
+        // decoder-mirroring DSP headers the Metal kernels compile.
         .target(
             name: "AV1Core",
             exclude: ["LICENSE", "THIRD_PARTY_NOTICES.md"],
             linkerSettings: [
                 .unsafeFlags(["-L", Context.packageDirectory + "/.build/rust"], .when(platforms: [.macOS])),
-                .linkedLibrary("glassact_av1"),
+                .linkedLibrary("glassact_rust"),
+            ]
+        ),
+        // Glass Act's own QUIC v1 transport C API (rust/quic, linked via the same
+        // umbrella static library libglassact_rust.a so one Rust std is shared).
+        .target(
+            name: "GlassActQUICC",
+            linkerSettings: [
+                .unsafeFlags(["-L", Context.packageDirectory + "/.build/rust"], .when(platforms: [.macOS])),
+                .linkedLibrary("glassact_rust"),
             ]
         ),
         // The host half of the Metal encoder and the hybrid encoder's CPU closed
@@ -141,7 +151,7 @@ let package = Package(
         ),
         .target(name: "GlassActCore", dependencies: ["GlassActWire", "GlassActCodec", "GlassActTransport", "GlassActSync", "libaom"],
                 swiftSettings: strictLibrary),
-        .target(name: "GlassActTransport", dependencies: ["GlassActWire", "GlassActSync"], swiftSettings: strictLibrary),
+        .target(name: "GlassActTransport", dependencies: ["GlassActWire", "GlassActSync", "GlassActQUICC"], swiftSettings: strictLibrary),
         // Mutex and Atomic for the macOS 14.4 floor (Synchronization's need 15).
         .target(name: "GlassActSync", dependencies: ["GlassActSyncC"], swiftSettings: strictLibrary),
         .target(name: "GlassActSyncC"),

@@ -28,8 +28,8 @@ results.
 ## Building and testing
 
 ```sh
-scripts/build-rust                  # .build/rust/libglassact_av1.a, which the package links (just runs it;
-                                    # --xcode in the apps' build phases, --universal for x86_64 too)
+scripts/build-rust                  # .build/rust/libglassact_rust.a (umbrella staticlib with rust/quic;
+                                    # just runs it; --xcode in the apps' build phases, --universal for x86_64 too)
 just test-rust                      # the crate's tests (cargo test --release)
 cargo test --release -- --ignored --nocapture bench            # micro-benchmarks
 ```
