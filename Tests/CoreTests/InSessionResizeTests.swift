@@ -167,4 +167,41 @@ import GlassActTestSupport
         #expect(h.settle())
         #expect(h.canvasMatchesFrame())
     }
+
+    /// An in-session rebuild at the *same* pixel dimensions (e.g. picking a
+    /// fullscreen/display-sized window after unlocking, or switching between two
+    /// identical displays) must still reconfigure, fire `onGeometryChanged`,
+    /// reset `hasCurrentPicture` until real frames of the new target land (so no
+    /// stale Lock Screen frame flashes), and settle byte-exact.
+    @Test func sameDimensionReconfigureFiresGeometryChangedAndResetsCurrentPicture() {
+        var rng = SplitMix64(seed: 77)
+        let h = Harness(width: 320, height: 240)
+        #expect(!h.viewer.hasCurrentPicture)
+        h.frame.fillRandom(&rng)
+        h.encodeFrame()
+        #expect(h.settle())
+        #expect(h.viewer.hasCurrentPicture)
+        let initialFirstContent = h.viewer.milestones.firstContentUS
+        #expect(initialFirstContent > 0)
+
+        var geometryEvents: [(Int, Int)] = []
+        var pictureDuringCallback: Bool?
+        h.viewer.onGeometryChanged = { [viewer = h.viewer] w, h in
+            geometryEvents.append((w, h))
+            pictureDuringCallback = viewer.hasCurrentPicture
+        }
+
+        h.reconfigure(width: 320, height: 240)
+        #expect(geometryEvents.count == 1 && geometryEvents[0] == (320, 240))
+        #expect(pictureDuringCallback == false, "hasCurrentPicture resets on reconfigure until fresh content lands")
+        #expect(!h.viewer.hasCurrentPicture, "still false before the new engine sends any frame")
+        #expect(h.viewer.milestones.firstContentUS == initialFirstContent,
+                "session-wide connect milestone stays intact across reconfigure")
+
+        h.frame.fillRandom(&rng)
+        h.encodeFrame()
+        #expect(h.settle())
+        #expect(h.viewer.hasCurrentPicture, "becomes true once the new target's picture arrives")
+        #expect(h.canvasMatchesFrame(), "byte-exact at the same dimensions after target switch")
+    }
 }

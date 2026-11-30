@@ -18,6 +18,24 @@ import GlassActTransport
 ///   • pan  — the canvas at 1:1 with an edge-driven pan viewport (Native,
 ///            where the canvas is larger than the window). Apple-style: the
 ///            viewport scrolls as the pointer nears an edge.
+enum CanvasNoticePlacement: Equatable {
+    /// Centered over a frozen picture (`HostNotice.sessionOffScreen`).
+    case center
+    /// Non-blocking banner near the top, clear of macOS's Lock Screen password field.
+    case topBanner
+}
+
+struct CanvasNotice: Equatable {
+    var text: String
+    var placement: CanvasNoticePlacement
+}
+
+/// Visual-effect HUD that never intercepts pointer events, so clicks and hover
+/// pass straight through to the remote Mac's canvas beneath it.
+private final class NoticeOverlayView: NSVisualEffectView {
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
+
 final class CanvasView: NSView {
     private let controller: ViewerController
     private var grid: TileGrid
@@ -93,40 +111,70 @@ final class CanvasView: NSView {
     required init?(coder: NSCoder) { fatalError("not used") }
 
     /// A message over the picture (the host's HOST_NOTICE); nil hides it.
-    private var noticeView: NSVisualEffectView?
-    func showNotice(_ text: String?) {
-        guard let text else {
+    private var noticeView: NoticeOverlayView?
+    private var noticeLabel: NSTextField?
+    private var noticePlacement: CanvasNoticePlacement?
+    func showNotice(_ notice: CanvasNotice?) {
+        guard let notice else {
             noticeView?.removeFromSuperview()
             noticeView = nil
+            noticeLabel = nil
+            noticePlacement = nil
             return
         }
-        if noticeView == nil {
-            let box = NSVisualEffectView()
+        if noticeView == nil || noticePlacement != notice.placement {
+            noticeView?.removeFromSuperview()
+            let box = NoticeOverlayView()
             box.material = .hudWindow
             box.blendingMode = .withinWindow
             box.state = .active
             box.wantsLayer = true
-            box.layer?.cornerRadius = 12
+            box.layer?.cornerRadius = notice.placement == .topBanner ? 10 : 12
             box.translatesAutoresizingMaskIntoConstraints = false
             let label = NSTextField(wrappingLabelWithString: "")
-            label.alignment = .center
-            label.font = .systemFont(ofSize: 14, weight: .medium)
-            label.preferredMaxLayoutWidth = 380
+            label.alignment = notice.placement == .topBanner ? .natural : .center
+            label.font = .systemFont(ofSize: notice.placement == .topBanner ? 13 : 14, weight: .medium)
+            label.preferredMaxLayoutWidth = notice.placement == .topBanner ? 460 : 380
             label.translatesAutoresizingMaskIntoConstraints = false
-            box.addSubview(label)
+            let hPad: CGFloat = notice.placement == .topBanner ? 14 : 20
+            let vPad: CGFloat = notice.placement == .topBanner ? 9 : 14
+            let content: NSView
+            if notice.placement == .topBanner,
+               let iconImage = NSImage(systemSymbolName: "lock.fill", accessibilityDescription: nil) {
+                let icon = NSImageView(image: iconImage)
+                icon.contentTintColor = .secondaryLabelColor
+                icon.symbolConfiguration = .init(pointSize: 13, weight: .medium)
+                let stack = NSStackView(views: [icon, label])
+                stack.orientation = .horizontal
+                stack.alignment = .centerY
+                stack.spacing = 8
+                stack.translatesAutoresizingMaskIntoConstraints = false
+                content = stack
+            } else {
+                content = label
+            }
+            box.addSubview(content)
             addSubview(box)
-            NSLayoutConstraint.activate([
-                label.leadingAnchor.constraint(equalTo: box.leadingAnchor, constant: 20),
-                label.trailingAnchor.constraint(equalTo: box.trailingAnchor, constant: -20),
-                label.topAnchor.constraint(equalTo: box.topAnchor, constant: 14),
-                label.bottomAnchor.constraint(equalTo: box.bottomAnchor, constant: -14),
+            var constraints: [NSLayoutConstraint] = [
+                content.leadingAnchor.constraint(equalTo: box.leadingAnchor, constant: hPad),
+                content.trailingAnchor.constraint(equalTo: box.trailingAnchor, constant: -hPad),
+                content.topAnchor.constraint(equalTo: box.topAnchor, constant: vPad),
+                content.bottomAnchor.constraint(equalTo: box.bottomAnchor, constant: -vPad),
                 box.centerXAnchor.constraint(equalTo: centerXAnchor),
-                box.centerYAnchor.constraint(equalTo: centerYAnchor),
                 box.widthAnchor.constraint(lessThanOrEqualTo: widthAnchor, constant: -32),
-            ])
+            ]
+            switch notice.placement {
+            case .center:
+                constraints.append(box.centerYAnchor.constraint(equalTo: centerYAnchor))
+            case .topBanner:
+                constraints.append(box.topAnchor.constraint(equalTo: topAnchor, constant: 14))
+            }
+            NSLayoutConstraint.activate(constraints)
             noticeView = box
+            noticeLabel = label
+            noticePlacement = notice.placement
         }
-        (noticeView?.subviews.first as? NSTextField)?.stringValue = text
+        noticeLabel?.stringValue = notice.text
     }
 
     /// In-session resize (§4.10): adopt a new canvas grid IN PLACE — fresh flip

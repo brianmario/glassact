@@ -58,6 +58,8 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     /// window (`presentOnFirstPicture`).
     private var picturePoll: Timer?
     private var picturePollInFlight = false
+    private var picturePollGeneration = 0
+    private var picturePollSharedWindow = false
     /// The scheduled automatic redial, cancellable from the connect window.
     private var pendingRedial: DispatchWorkItem?
     /// When this run of approval-wait redials began (nil when not waiting).
@@ -91,9 +93,10 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     private var noPause = false
     private var cursorMetadata = true
     private var reconnect = ReconnectPolicy()
-    // Single-window mode
-    private var singleWindowMode = false
-    private var selectedWindowID: UInt32 = 0
+    // Single-window mode + Host screen-lock flow (§4.10)
+    private var singleWindowFlow = SingleWindowFlow()
+    private var singleWindowMode: Bool { singleWindowFlow.sharingSingleWindow }
+    private var selectedWindowID: UInt32 { singleWindowFlow.selectedWindowID }
     private var selectedWindowTitle = ""
     private var windowPicker: WindowPicker?
     /// Display choice (§4.10): the title bar's Displays pull-down and View ▸ Displays.
@@ -101,9 +104,6 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     /// The picture's grid now: the window's first, then each in-session change (a display
     /// pick, a refit), for the live subtitle's size.
     private var shownGrid: TileGrid?
-    /// The app asked for the host's window list (the picker opens for those
-    /// answers only — an agent's list_windows mustn't pop UI at the person).
-    private var windowListRequested = false
     // Agents (Settings › Agents): the socket other programs on this Mac use
     // to drive this session, and whether one is driving right now.
     private let agentTarget = AgentTarget()
@@ -481,7 +481,7 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             SessionLog.shared.text("status", text)
             Self.log.notice("\(text, privacy: .public)")
         }
-        hostNoticeText = nil
+        canvasNotice = nil
         controller.onHostNotice = { [weak self, weak controller] code in
             guard let self, let controller, self.controller === controller else { return }
             self.hostNoticeChanged(code)
@@ -496,9 +496,9 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             guard let self, let controller, self.controller === controller else { return }
             self.handleHostKeyChanged(expected: expected, presented: presented)
         }
-        controller.onWindowList = { [weak self] windows in
-            guard let self, self.windowListRequested else { return }
-            self.windowListRequested = false
+        controller.onWindowList = { [weak self, weak controller] windows in
+            guard let self, let controller, self.controller === controller,
+                  self.singleWindowFlow.receivedWindowList() else { return }
             self.showWindowPicker(windows)
         }
         controller.onHostEndedSession = { [weak self, weak controller] reason in
@@ -509,13 +509,16 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             guard let self, let controller, self.controller === controller else { return }
             self.handleIncompatibleHost(version)
         }
-        controller.onGeometryChanged = { [weak self] w, h in self?.handleGeometryChanged(w, h) }
+        controller.onGeometryChanged = { [weak self, weak controller] w, h in
+            guard let self, let controller, self.controller === controller else { return }
+            self.handleGeometryChanged(w, h)
+        }
         controller.onDisplayPickerChanged = { [weak self, weak controller] in
             guard let self, let controller, self.controller === controller else { return }
             self.displaysMenu.update(controller.displayPicker)
         }
-        singleWindowMode = model.shareMode == .window
-        controller.singleWindow = singleWindowMode
+        singleWindowFlow.beginSession(singleWindow: model.shareMode == .window)
+        controller.singleWindow = singleWindowFlow.userChoseSingleWindow
         controller.setQualityPrefs(floor: settings.qualityFloor, motionPreference: settings.motionPreference)
         self.controller = controller
         updateAgentSharing() // a new dial gets a new driver; agents keep their socket
@@ -529,7 +532,7 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         // the host holds pixels until settled — no data at a rejected size.
         // Single-window mode skips this: the canvas is the window's own pixels,
         // so there's no display resolution to negotiate.
-        if !singleWindowMode, let screen = NSScreen.main {
+        if !singleWindowFlow.userChoseSingleWindow, let screen = NSScreen.main {
             let mode = model.resolution.rawValue + 1 // 1=ClientRes 2=Scale 3=Native 4=Virtual
             let scale = Int(screen.backingScaleFactor)
             // frame, not visibleFrame: display MODES are full-screen sizes.
@@ -576,26 +579,20 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         configurePoll = nil
         approvalWaitStarted = nil
         rememberHostKeyIfNew()
-        if singleWindowMode && selectedWindowID == 0 {
-            // Connected, but no window chosen yet: ask the host for its
-            // window list and wait for the picker instead of presenting the
-            // (full-display) canvas.
-            if controller?.hostSupportsWindowList() == true {
-                note("loading window list…")
-                model.phase = .choosingWindow
-                windowListRequested = true
-                controller?.requestWindowList()
-            } else {
-                note("host can't share a single window (needs Screen Recording) — showing full display")
-                singleWindowMode = false
-                controller?.singleWindow = false
-                openCanvasWindow(grid: grid, sharedWindow: false)
-            }
-        } else {
-            // Full display, or reconnecting after a pick → present the window
-            // once there's a picture to show.
-            presentOnFirstPicture(sharedWindow: singleWindowMode)
+        let supportsWindowList = controller?.hostSupportsWindowList() == true
+        if singleWindowFlow.userChoseSingleWindow && singleWindowFlow.selectedWindowID == 0
+            && !supportsWindowList && singleWindowFlow.hostNotice != HostNotice.screenLocked {
+            note("host did not offer window list — showing full display")
         }
+        let actions = singleWindowFlow.sessionConfigured(hostSupportsWindowList: supportsWindowList)
+        applySingleWindowActions(actions)
+    }
+
+    private func stopPicturePoll() {
+        picturePoll?.invalidate()
+        picturePoll = nil
+        picturePollInFlight = false
+        picturePollGeneration += 1
     }
 
     /// Show the session window only once the canvas has content: on a slow
@@ -604,24 +601,29 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     /// what's happening until then. Uses the canvas as configured when the
     /// picture arrives (an in-session resize before it only changes the size).
     private func presentOnFirstPicture(sharedWindow: Bool) {
-        picturePoll?.invalidate()
+        if picturePoll != nil && picturePollSharedWindow == sharedWindow { return }
+        stopPicturePoll()
+        picturePollSharedWindow = sharedWindow
+        let generation = picturePollGeneration
         model.phase = .loadingPicture
         picturePoll = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated { self?.picturePollFired(sharedWindow: sharedWindow) }
+            MainActor.assumeIsolated {
+                self?.picturePollFired(sharedWindow: sharedWindow, generation: generation)
+            }
         }
     }
 
-    private func picturePollFired(sharedWindow: Bool) {
+    private func picturePollFired(sharedWindow: Bool, generation: Int) {
         guard !picturePollInFlight, let controller else { return }
         picturePollInFlight = true
         controller.hasPicture { [weak self] ready in
-            guard let self else { return }
+            guard let self, self.picturePollGeneration == generation else { return }
             self.picturePollInFlight = false
             guard ready, self.controller === controller, self.picturePoll != nil,
                   let grid = controller.configuredGrid() else { return }
-            self.picturePoll?.invalidate()
-            self.picturePoll = nil
+            self.stopPicturePoll()
             self.openCanvasWindow(grid: grid, sharedWindow: sharedWindow)
+            if sharedWindow { self.maybeRequestHostFit(grid: grid) }
         }
     }
 
@@ -729,7 +731,7 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     private func endSession() {
         pendingRedial?.cancel(); pendingRedial = nil
         configurePoll?.invalidate(); configurePoll = nil
-        picturePoll?.invalidate(); picturePoll = nil
+        stopPicturePoll()
         windowPicker?.close(); windowPicker = nil
         teardownCanvasWindow()
         controller?.agentDriver?.endAgentSession()
@@ -744,8 +746,9 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         model.signInBusy = false
         model.signInHostKey = nil
         model.connectHint = nil
-        selectedWindowID = 0 // the next Connect re-picks a window
-        singleWindowMode = false
+        singleWindowFlow.reset() // the next Connect re-picks a window
+        selectedWindowTitle = ""
+        canvasNotice = nil
         model.phase = .idle
         showConnectWindow()
     }
@@ -753,39 +756,43 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     /// The host sent its shareable-window list → show the picker. On pick, tell
     /// the host to swap its capture to that window: the host reconfigures in
     /// place (no reconnect) and re-HELLOs at the window's dimensions, which
-    /// arrives as onGeometryChanged and opens the presentation window.
+    /// arrives as onGeometryChanged and waits for the picked window's first
+    /// frame before opening the presentation window.
     private func showWindowPicker(_ windows: [WireWindow]) {
         let picker = WindowPicker()
         windowPicker = picker
         picker.show(windows: windows, hostName: sessionName, onPick: { [weak self] id in
             guard let self else { return }
             self.windowPicker = nil
-            self.selectedWindowID = id
+            self.singleWindowFlow.pickedWindow(id)
+            self.syncSingleWindowControllerFlag()
             self.selectedWindowTitle = windows.first { $0.windowID == id }.map {
                 [$0.appName, $0.title].filter { !$0.isEmpty }.joined(separator: " — ")
             } ?? "Shared window"
             self.note("sharing \(self.selectedWindowTitle)…")
-            self.model.phase = .connecting
+            self.model.phase = .loadingPicture
             self.controller?.selectWindow(id)
         }, onCancel: { [weak self] in
             guard let self else { return }
             self.windowPicker = nil
+            self.singleWindowFlow.cancelledPicker()
             self.cancelConnecting()
         })
     }
 
     /// In-session geometry change (§4.10; window pick / resize / fullscreen /
-    /// revert): the canvas was reconfigured on the live connection. Open the
-    /// presentation window the first time (after a pick, when the picker was
-    /// showing and no canvas is up yet); otherwise rebuild its present surfaces
-    /// to the new grid in place — no reconnect, no window recreation.
+    /// revert): the canvas was reconfigured on the live connection. After a
+    /// pick (when no canvas is up yet), wait for the picked window's first
+    /// real frame so no stale Lock Screen frame flashes; otherwise rebuild its
+    /// present surfaces to the new grid in place — no reconnect, no window
+    /// recreation.
     private func handleGeometryChanged(_ width: Int, _ height: Int) {
         guard let grid = controller?.configuredGrid() else { return }
         note("geometry \(width)×\(height)")
         if canvasWindow == nil {
-            guard picturePoll == nil else { return } // opens at the first picture, at the size then
-            openCanvasWindow(grid: grid, sharedWindow: singleWindowMode)
-            if singleWindowMode { maybeRequestHostFit(grid: grid) }
+            if let action = singleWindowFlow.receivedGeometryChanged(canvasOpen: false) {
+                applySingleWindowActions([action])
+            }
         } else {
             shownGrid = grid
             rebuildCanvasContent(grid: grid)
@@ -889,10 +896,11 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         let reason = failed.lastFailureReason
         configurePoll?.invalidate()
         configurePoll = nil
-        picturePoll?.invalidate()
-        picturePoll = nil
+        stopPicturePoll()
         windowPicker?.close()
         windowPicker = nil
+        singleWindowFlow.connectionLost()
+        canvasNotice = nil
         teardownCanvasWindow()
         failed.stop()
         controller = nil
@@ -1084,6 +1092,7 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             self.occlusionObserver = nil
         }
         (canvasWindow?.contentView as? CanvasView)?.stopPresenting()
+        canvasWindow?.delegate = nil
         canvasWindow?.orderOut(nil)
         canvasWindow = nil
         displaysMenu.attach(to: nil)
@@ -1153,21 +1162,80 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     }
 
     /// What the host's HOST_NOTICE asks this window to show (nil: nothing).
-    private var hostNoticeText: String?
+    private var canvasNotice: CanvasNotice?
+
+    private func syncSingleWindowControllerFlag() {
+        controller?.singleWindow = singleWindowFlow.sharingSingleWindow || singleWindowFlow.awaitingUnlockForPicker
+    }
+
+    private func applyCanvasBanner(_ banner: SingleWindowFlow.CanvasBanner?) {
+        switch banner {
+        case .sessionOffScreen?:
+            canvasNotice = CanvasNotice(
+                text: "This Mac switched to another user, so its screen can't be shared right now. "
+                    + "Switch back at the Mac, or use Screen Sharing to reach its login window.",
+                placement: .center)
+        case .unlockToChooseWindow?:
+            canvasNotice = CanvasNotice(
+                text: "This Mac is locked — unlock it to choose a window.",
+                placement: .topBanner)
+        case nil:
+            canvasNotice = nil
+        }
+        (canvasWindow?.contentView as? CanvasView)?.showNotice(canvasNotice)
+    }
+
+    private func applySingleWindowActions(_ actions: [SingleWindowFlow.Action]) {
+        syncSingleWindowControllerFlag()
+        for action in actions {
+            switch action {
+            case let .updateBanner(banner):
+                applyCanvasBanner(banner)
+            case .closeWindowPicker:
+                windowPicker?.close()
+                windowPicker = nil
+            case let .requestWindowList(closeTemporaryCanvas):
+                stopPicturePoll()
+                if closeTemporaryCanvas {
+                    teardownCanvasWindow()
+                    controller?.windowVisibilityChanged(visible: true)
+                    showConnectWindow()
+                }
+                note("loading window list…")
+                model.phase = .choosingWindow
+                controller?.requestWindowList()
+            case let .presentFullDisplay(closeExistingCanvas):
+                if closeExistingCanvas {
+                    stopPicturePoll()
+                    teardownCanvasWindow()
+                    controller?.windowVisibilityChanged(visible: true)
+                    showConnectWindow()
+                }
+                presentOnFirstPicture(sharedWindow: false)
+            case .presentPickedWindow:
+                presentOnFirstPicture(sharedWindow: true)
+            }
+        }
+    }
 
     private func hostNoticeChanged(_ code: UInt8) {
+        let previous = singleWindowFlow.hostNotice
         switch code {
         case HostNotice.sessionOffScreen:
-            note("the host's session went off the screen (another user)")
-            hostNoticeText = "This Mac switched to another user, so its screen can't be shared right now. "
-                + "Switch back at the Mac, or use Screen Sharing to reach its login window."
+            if previous != code { note("the host's session went off the screen (another user)") }
+        case HostNotice.screenLocked:
+            if previous != code { note("the host's screen is locked") }
         case HostNotice.none:
-            if hostNoticeText != nil { note("the host's session is back on the screen") }
-            hostNoticeText = nil
+            if previous == HostNotice.sessionOffScreen {
+                note("the host's session is back on the screen")
+            } else if previous == HostNotice.screenLocked {
+                note("the host's screen unlocked")
+            }
         default:
             return // a newer host's notice this viewer doesn't know
         }
-        (canvasWindow?.contentView as? CanvasView)?.showNotice(hostNoticeText)
+        let actions = singleWindowFlow.receivedHostNotice(code, canvasOpen: canvasWindow != nil)
+        applySingleWindowActions(actions)
     }
 
     private func agentActiveChanged(_ active: Bool) {
@@ -1222,14 +1290,18 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         // (pan is for a full display that exceeds the screen at 1:1). We also
         // ask the host to shrink the real window to fit (see maybeRequestHostFit),
         // so the fit-scale is transient and it settles crisp at native pixels.
-        var panMode = model.resolution == .native
+        // A temporary full-display Lock Screen while waiting to pick a window
+        // also fit-scales cleanly (no pan viewport, no virtual-display resize).
+        let temporaryLockDisplay = !sharedWindow && singleWindowFlow.userChoseSingleWindow
+        var panMode = !temporaryLockDisplay && model.resolution == .native
             && (natural.width > visible.width || natural.height > visible.height)
         // Virtual Display: the canvas IS the window's size (1:1), never a
         // pan viewport; the window's size drives the host display's.
-        virtualMode = !sharedWindow && model.resolution.rawValue + 1 == Int(GeometryMode.virtualDisplay)
+        virtualMode = !sharedWindow && !temporaryLockDisplay
+            && model.resolution.rawValue + 1 == Int(GeometryMode.virtualDisplay)
             && controller.hostSupportsVirtualDisplay()
         lastVirtualRequest = virtualMode ? (Int(natural.width.rounded()), Int(natural.height.rounded())) : nil
-        if sharedWindow || virtualMode { panMode = false }
+        if sharedWindow || virtualMode || temporaryLockDisplay { panMode = false }
         canvasPanMode = panMode
         var size = natural
         if virtualMode {
@@ -1288,11 +1360,11 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         canvas.autoresizingMask = [.width, .height]
         if virtualMode {
             canvas.onSizeSettled = { [weak self] _ in self?.scheduleVirtualDisplayResize() }
-        } else if !sharedWindow && !panMode && model.resolution == .scaleToFit {
+        } else if !sharedWindow && !temporaryLockDisplay && !panMode && model.resolution == .scaleToFit {
             canvas.onSizeSettled = { [weak self] _ in self?.scheduleScaleRefit() }
         }
         window.contentView = canvas
-        canvas.showNotice(hostNoticeText)
+        canvas.showNotice(canvasNotice)
         window.makeKeyAndOrderFront(nil)
         window.makeFirstResponder(canvas) // keyboard/mouse capture
         window.acceptsMouseMovedEvents = true
@@ -1420,7 +1492,8 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     /// Resolution. Not Native ("every pixel at full size"), Fit to Window
     /// (it already follows the window) or a single shared window.
     private func reshapeHostForFullScreen(_ window: NSWindow) {
-        guard settings.fullScreenReshapesHost, !virtualMode, !singleWindowMode, !canvasPanMode,
+        guard settings.fullScreenReshapesHost, !virtualMode, !singleWindowMode,
+              !singleWindowFlow.userChoseSingleWindow, !canvasPanMode,
               model.resolution != .native, let controller, let screen = window.screen,
               let grid = controller.configuredGrid() else { return }
         let screenSize = screen.frame.size

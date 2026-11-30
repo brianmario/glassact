@@ -187,6 +187,17 @@ public enum HostNotice {
     /// login window, has it): the host can't capture, so the picture stays
     /// frozen until it comes back.
     public static let sessionOffScreen: UInt8 = 1
+    /// The host's screen is locked: single-window sharing and window/UI-tree
+    /// inspection are refused until the screen is unlocked.
+    public static let screenLocked: UInt8 = 2
+
+    /// Effective notice to advertise: `sessionOffScreen` takes precedence over
+    /// `screenLocked`, which takes precedence over `none`.
+    public static func effective(sessionOffScreen: Bool, screenLocked: Bool) -> UInt8 {
+        if sessionOffScreen { return self.sessionOffScreen }
+        if screenLocked { return self.screenLocked }
+        return none
+    }
 }
 
 /// VIEWER_BYE reasons (§3.5): why the viewer is closing the session.

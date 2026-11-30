@@ -291,7 +291,7 @@ TileLedger / batches ◄────── QUIC control ─── ACK, NACKs, SC
 | 0x1A | VIEWER_INFO | V→H | UTF-8 machine name, 1–64 B |
 | 0x1B | SYNC_REQUEST | V→H | region u8, generation u32. The viewer can't decode that region and asks for a sync frame (§4.6, §5) |
 | 0x1C | RECEIVED | V→H | bytes u64, tUS u64: datagram and video-stream bytes received this session, at the viewer's clock. Sent only to a host advertising `deliveryReports` (§3.8), at most every 250 ms, and only when the count changed (§4.9) |
-| 0x1D | HOST_NOTICE | H→V | code u8 (`HostNotice`: 0 none, 1 the host's session is off the screen). Sent on a change, and at the handshake while one is in force. Viewers ignore codes they don't know |
+| 0x1D | HOST_NOTICE | H→V | code u8 (`HostNotice`: 0 none, 1 the host's session is off the screen, 2 the host's screen is locked). Sent on a change, and at the handshake while one is in force. Viewers ignore codes they don't know |
 | 0x1E | VIEWER_BYE | V→H | reason u8 (`ViewerBye`: 1 its user disconnected or closed the window, 2 its user quit, 3 nothing from the host, redialing, 4 the session failed at the viewer, redialing). The control stream's last message: the viewer then ends the stream and gives the host 1 s to hang up before closing (a quitting Viewer waits that long). Hosts treat codes they don't know as no goodbye |
 | 0x1F | HOST_DISPLAY | H→V | width u16, height u16: the pixel size of the display the host shares, its current mode's. Sent at the handshake and on a change, only to a viewer whose HELLO_OK carries `hostDisplaySize` (§3.8), never in single-window mode. The viewer shows it beside its picture's size where they differ (Scale Down, a halved capture). Display only |
 | 0x60 | DISPLAY_LIST | H→V | count u8, then each display: id u32, name (varint length + UTF-8), x i32, y i32 (global points), width u16, height u16 (points), pixelsPerPoint×100 u16, rotation u16 (degrees), flags u8 (1 main, 2 shown now), thumbFormat u8 (as WINDOW_LIST's, ≤ 2), thumbWidth u16, thumbHeight u16, thumb (varint length + bytes). Sent on DISPLAY_SELECT 0 and again when displays change, to a viewer that asked (§4.10 display choice) |
@@ -1112,6 +1112,27 @@ session never redials.
 - WINDOW_LIST and WINDOW_SELECT rebuild the SCK filter around one window.
 - WINDOW_CONTROL drives the window's chrome.
 - If the shared window closes, the session ends without a redial.
+- **Behind the lock screen:** `SCContentFilter(desktopIndependentWindow:)` can
+  capture a window even while macOS's Lock Screen is up, so the Host gates
+  single-window sharing whenever the session's screen is locked (tracked via
+  `com.apple.screenIsLocked` / `com.apple.screenIsUnlocked` and
+  `CGSessionCopyCurrentDictionary`):
+  - `WireCaps.windowList` is omitted from `HELLO` while locked (so older
+    Viewers fall back directly to the full-display Lock Screen instead of an
+    empty picker), and `HOST_NOTICE` carries `HostNotice.screenLocked` (2;
+    `sessionOffScreen` takes precedence over `screenLocked`).
+  - While locked, `WINDOW_SELECT` (0 returns `[]` with no enumeration or
+    thumbnails; non-zero is refused), `UI_TREE_REQUEST` (`refused`),
+    `WINDOW_CONTROL` resize/fullscreen, and outbound clipboard sync are
+    blocked.
+  - Locking mid-session while sharing a single window clears the enumerated
+    list and reverts capture in session to the full display (the Lock Screen).
+  - A Mac Viewer connecting in single-window mode to a locked Host (or locked
+    while picking or viewing a window) presents the full-display Lock Screen
+    with a non-blocking top banner; on `HOST_NOTICE(none)` after unlock it
+    immediately closes that temporary canvas, requests `WINDOW_SELECT(0)`,
+    opens the window picker, and waits for the picked window's first frame
+    before presenting it.
 
 **Display choice:** a host with several displays lists them and shares the
 one the viewer picks, in session, as a resize does (re-HELLO, no reconnect).

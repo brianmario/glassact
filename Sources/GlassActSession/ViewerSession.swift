@@ -439,11 +439,12 @@ public final class ViewerSession: @unchecked Sendable {
         }
     }
 
-    /// Main-thread poll: true once anything has reached the canvas (a tile, a
-    /// keyframe or a video frame), so a window shown now isn't black.
+    /// Main-thread poll: true once real content (a tile, keyframe or video
+    /// frame) has reached the current canvas grid, so a window shown now isn't
+    /// black or a stale placeholder from before an in-session reconfigure.
     public func hasPicture(_ done: @escaping @MainActor (Bool) -> Void) {
         queue.async { [engine] in
-            let ready = engine.milestones.firstContentUS != 0
+            let ready = engine.hasCurrentPicture
             DispatchQueue.main.async { MainActor.assumeIsolated { done(ready) } }
         }
     }
