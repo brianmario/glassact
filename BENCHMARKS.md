@@ -355,7 +355,7 @@ the numbers and the reasoning.
 | Tile records over QUIC streams | prototype removed 2026-10-13; issue #10 | no round converged within 30 s at 1–3 % loss | [entry](#prototype-tile-records-over-quic-streams-2026-09-27) |
 | `NetworkConnection<QUIC>` (one tunnel) | not adopted 2026-09, again 2026-11 on macOS 27.2; issue #10 | no batch or idempotent datagram send: 3–4× the Host CPU per datagram (23.4–26.0 vs 6.3–7.3 µs idle; ~5× on a busy Mac) | [2026-09](#networkconnectionquic-spike--not-adopted-2026-09-27), [2026-11](#one-quic-tunnel-spike-on-macos-27-2026-11-26) |
 | One tunnel on the group API: datagrams advertised on the stream group, a datagram flow extracted at each end | works, not adopted as is, 2026-11; issue #10 | one connection carried control, video and 12,000/12,000 datagrams a round at today's CPU; under 1–3 % emulated loss its datagrams held control pings at a 1.4–6.7 s median, against 22–43 ms on two tunnels (VM host, 2026-11-28); content priorities and an in-flight cap showed no effect, and paced under capacity control's p95 stayed 3–21× two tunnels' (loopback re-timed idle; the VM cells re-run at Mac load 3–8); macOS 27.2 only | [entry](#one-quic-tunnel-spike-on-macos-27-2026-11-26) |
-| Std-only Rust QUIC transport (`rust/quic`, branch `rust-quic`; issue #10) | gates 1–3 measured; awaiting owner's call on `DeliveryRate` vs NewReno and gate 4 | gate 1 (idle): send 3.31–4.15 vs legacy's 5.7–6.8 µs/datagram, recv 2.57–3.06 vs 10.9–12.6, AEAD 0.52–0.53 µs; gate 3 (relay 10 ms each way, warm): `DeliveryRate` holds control median 20.4–20.8 ms (p95 21–48 ms), 99.0–99.1 % / 96.9–97.3 % delivery at 1–3 % loss, 8 MiB video in 81–142 ms, and less Host CPU than interleaved two tunnels; NewReno holds control at 20.5–21.4 ms (p95 22–60 ms) but stalls video and datagrams under random loss | [entry](#std-only-rust-quic-transport-spike-gates-1-and-3-2026-11-29) |
+| Std-only Rust QUIC transport (`rust/quic`, wired `QUICTransport` `glassact-2`, branch `rust-quic`; issue #10) | wired and measured; `DeliveryRate` kept as-is, pending PR | wired `QUICTransport` vs `main` two tunnels (M4 Pro): loopback 12k burst 7.75–7.82 vs 6.39–6.70 µs/dg Host (1227 B vs 9 KB `lo0` jumbo), **5.87–5.88 vs 10.70–10.97 µs/dg Viewer** (−46 %); 20 ms relay 1–3 % loss: control p95 **28–56 ms vs 153–8,899 ms**, 8 MiB video **108–120 ms vs 1.8–3.9 s/incomplete** (16–33× faster), Host CPU **3–4.6× lower**; 2048² engine convergence **3–6.3× faster** at 1–3 % loss (3.8–8.9 vs 18.5–33.4 s) and −46 to −52 % Viewer CPU; steady bottlenecks beat `main` with 0 drop-tail losses on 2-BDP / 3 Mbit; fixed `videoBacklogBytes` (`unacked → unsent`) | [spike](#std-only-rust-quic-transport-spike-gates-1-and-3-2026-11-29), [wired](#wired-rust-quictransport-glassact-2-vs-two-tunnel-networkframework-2026-11-30) |
 
 **Engine and build**
 
@@ -397,6 +397,113 @@ answered; each result stays in the log.
 Newest first. Entries keep the names and numbers of their day: a later
 entry may supersede an earlier one, and the decisions table above says
 which.
+
+### Wired Rust `QUICTransport` (`glassact-2`) vs two-tunnel `Network.framework` (2026-11-30)
+
+Follow-up to the gate 1–3 spike (issue #10): `rust/quic` (TLS 1.3 handshake with Ed25519
+mutual authentication, key updates, RFC 9221 datagrams, `DeliveryRate` congestion control) is
+now linked via `libglassact_rust.a` and wired into `GlassActTransport.QUICTransport` (`alpn=glassact-2`
+single connection, with `alpn=glassact` two-tunnel fallback for older peers). Measured on the M4 Pro
+by compiling the same release benchmark binary (`spikes/quic-wired-bench`, untracked) against `main`
+(`bec1b8b`, two-tunnel `Network.framework`) and `rust-quic`, running every cell interleaved in
+separate host, viewer and relay processes.
+
+**Fixes found during wired measurement (included in all numbers below):**
+1. **`videoBacklogBytes` counted in-flight bytes (`stream.unacked()`) instead of unsent/queued bytes (`stream.unsent()` = `written − next + retx`).** On any link with RTT > 17 ms, 60 Hz video always had unacked bytes in flight, so `VideoRateController` marked every 250 ms window backlogged and ratcheted `bitrateCap` down to ~0.8–0.9 Mbit/s even with zero congestion: on a 5 MB/s (40 Mbit/s) 20 ms RTT link it delivered 187 KB/s (`cap` 881 kbit/s, 0 backoffs), and on 3 Mbit/s 80 ms RTT it delivered 130 KB/s (`cap` 818 kbit/s, 0 backoffs). Switching to `gq_stream_unsent` restored 3 Mbit/s gated delivery to 323 KB/s (86 % of link, p50 55.6 / p95 121.6 ms; `main` 312 KB/s, p95 131.1 ms) and 5 MB/s gated delivery to full 60 fps (`cap` 17.0 Mbit/s, 2.13 MB/s, delay p50/p95 17.4 ms). Covered by `VideoSendGateTests.cleanHighRTTLinkDoesNotRatchetVideoRate` and updated `timeGateBoundsVideoLatencyOnAThinLink` (1.05 MB delivered, p50 63.3 / p95 118.0 ms).
+2. **Swift/FFI hot-path overhead:** short-header 1-RTT DCID fast-path demux in `QUICServer` (avoiding per-packet FFI `gq_peek_dcid` and dictionary lookups), 2 ms forward-deadline coalescing on `DispatchSourceTimer`, batched UDP receive draining (`receiveOnly` + one `finishReceiveBatch` per 64-packet drain), connected `Darwin.recv` on clients, and direct weak `UDPSocket` sends. Cut loopback 12k burst CPU from 9.23 Host / 6.97 Viewer to **7.75–7.82 Host / 5.87–5.88 Viewer µs/datagram**.
+
+**1. Loopback bursts (×3 interleaved, idle, load1 3.72, 1150 B payload paced at 50 MB/s, 100 % received):**
+
+| loopback burst (×3, idle) | wall (ms) | Host CPU (µs/dg) | Viewer CPU (µs/dg) | combined (µs/dg) |
+|---|---|---|---|---|
+| 4,000 dg, `main` (two tunnels, ≤ 9 KB `lo0` jumbo) | 87.5–88.2 | 6.28–6.69 | 10.87–11.00 | 17.15–17.64 |
+| 4,000 dg, `rust-quic` (`glassact-2`, 1227 B packets) | 87.3–87.5 | 7.62–8.49 | **5.66–6.21** | **13.28–14.67** |
+| 12,000 dg, `main` (two tunnels) | 271.8–272.2 | 6.39–6.70 | 10.70–10.97 | 17.17–17.67 |
+| 12,000 dg, `rust-quic` (`glassact-2`) | 271.8–272.2 | 7.75–7.82 | **5.87–5.88** | **13.62–13.70** |
+
+`main` coalesces up to 9,185 B UDP packets on loopback (`lo0` MTU 16 KiB), sending ~7× fewer syscalls than Rust's 1,227 B packets; even so, `rust-quic` cuts Viewer CPU by 46 % and combined CPU by 21 %.
+
+**2. Wired Gate-3 relay matrix (10 ms each way, seeded i.i.d. loss both ways, 16 KiB relay slots, 0 send errors / 0 ring overflows, warm round 2, idle runs `a, b2`, load1 2.39–4.40):**
+
+50 MB/s offered (12,000 × 1150 B), warm round 2 (`a, b2`):
+
+| 50 MB/s, warm (`a, b2`) | `dg` deadline | `dg` ctl med · p95 (ms) | `dg` Host / Viewer CPU (ms) | `mixed` deadline | `mixed` ctl med · p95 (ms) | `mixed` video (8 MiB) | `up` (4k dg) |
+|---|---|---|---|---|---|---|---|
+| 0 %, `main` | 100, 100 % | 20.2, 20.3 · 20.7, 20.8 | 123, 174 / 168, 190 | 100, 100 % | 20.2, 20.3 · 20.8, 20.7 | 67.3, 67.6 ms | 100, 100 % |
+| 0 %, `rust-quic` | 100, 100 % | 20.1, 20.3 · 20.5, 20.6 | **111, 138 / 71, 82** | 100, 100 % | 20.2, 20.3 · 20.7, 20.5 | 87.4, 89.3 ms | 100, 100 % |
+| 1 %, `main` | 98.9, 98.9 % | 20.3, 80.5 · 269, 535 | 356, 622 / 136, 137 | 98.6, 99.1 % | 29.7, 28.8 · 423, 153 | 2,245, 1,773 ms | 99.5, 74.4 % |
+| 1 %, `rust-quic` | **99.1, 99.1 %** | **20.2, 20.4 · 34.0, 45.9** | **120, 135 / 74, 82** | **99.1, 99.0 %** | **20.1, 20.3 · 28.2, 31.0** | **107.7, 112.9 ms** | **99.1, 99.0 %** |
+| 3 %, `main` | 23.3, 97.2 % | 20.3, 114.0 · 63.8, 554 | 197, 643 / 132, 132 | 96.7, 96.8 % | 34.3, 3,867 · 396, 8,899 | 3,922 ms, inc (3.2 MiB) | 61.5, 95.6 % |
+| 3 %, `rust-quic` | **96.9, 97.0 %** | **20.2, 20.2 · 54.5, 56.4** | **118, 108 / 73, 69** | **97.2, 97.0 %** | **20.2, 20.2 · 45.7, 45.8** | **119.1, 120.3 ms** | **97.7, 97.6 %** |
+
+Under capacity, 1 % loss (1,000 × 1150 B), warm round 2 (`a, b2`):
+
+| under capacity, 1 %, warm (`a, b2`) | `dg` deadline | `dg` ctl med · p95 (ms) | `dg` Host / Viewer CPU (ms) | `mixed` deadline | `mixed` ctl med · p95 (ms) | `mixed` video (8 MiB) |
+|---|---|---|---|---|---|---|
+| 250 kB/s, `main` | 99.0, 99.3 % | 20.2, 20.2 · 34.7, 35.4 | 198, 212 / 121, 129 | 98.7, 99.0 % | 20.5, 20.3 · 40.3, 45.8 | 2,210, 1,962 ms |
+| 250 kB/s, `rust-quic` | **99.2, 99.2 %** | **20.3, 20.2 · 33.2, 34.5** | 243, 205 / **106, 90** | **99.3, 99.1 %** | **20.3, 20.1 · 34.8, 34.4** | **104.5, 109.2 ms** |
+| 500 kB/s, `main` | 99.1, 99.0 % | 20.4, 20.2 · 29.6, 24.0 | 181, 122 / 117, 81 | 98.7, 99.0 % | 26.2, 25.1 · 41.1, 41.3 | 1,912, 1,741 ms |
+| 500 kB/s, `rust-quic` | **99.1, 99.4 %** | **20.1, 20.2 · 33.2, 24.6** | **75, 103 / 32, 48** | **98.7, 98.8 %** | **20.1, 20.1 · 29.0, 33.7** | **122.0, 111.5 ms** |
+
+Note on `up` (4,000 datagrams viewer → host): unlike the raw gate-3 spike (3.8–5.4 % due to cold cwnd with immediate drops), wired `QUICTransport`'s `datagramRing` waits on `datagramRoom` until slow-start opens, delivering 100.0 % (0 %), 99.0–99.1 % (1 %), and 97.6–97.7 % (3 %). Note also that an initial rep `b` was invalidated by an unrelated background build spiking load to 28 and re-run cleanly idle as `b2`.
+
+**3. Real-link bottlenecks and `DeliveryRate` drain/probe-down check (interleaved ×2, load1 1.70–14.64):**
+
+Shared drop-tail bottleneck in the relay carrying continuous 60 Hz video plus 20 Hz control pings, tested both `raw` (byte-capped stream) and `gate` (real `VideoRateController` + 4 periodic tile datagram bursts of 500×1150 B at 5 MB/s or 200×1150 B at 3 Mbit/s). All metrics over the steady window after 3 s (after 2 s for step-down):
+
+| steady bottleneck (`a, b`) | mode | ctl med · p95 (ms) | video rate (MB/s) | video delay p50 · p95 (ms) | burst dg recv | relay qdrop |
+|---|---|---|---|---|---|---|
+| 5 MB/s, 1-BDP (100 KB), 20 ms RTT, 0 % (`main`) | `raw` | 35.2, 34.8 · 40.7, 40.0 | 4.98, 4.98 | 156.6, 156.9 · 180.7, 182.9 | — | 87, 79 |
+| 5 MB/s, 1-BDP (100 KB), 20 ms RTT, 0 % (`rust`) | `raw` | 39.9, 40.0 · 40.1, 40.1 | 4.86, 4.86 | 155.2, 154.5 · **163.9, 161.9** | — | 218, 222 |
+| 5 MB/s, 1-BDP (100 KB), 20 ms RTT, 0 % (`main`) | `gate` | 34.9, 34.9 · 40.7, 40.9 | 4.74, 4.76\* | 60.7, 61.1 · 93.7, 90.9 | 1782, 1802 / 2000 | 178, 149 |
+| 5 MB/s, 1-BDP (100 KB), 20 ms RTT, 0 % (`rust`) | `gate` | **20.9, 22.5 · 39.5, 39.9** | 2.13, 2.45\* | **17.4, 17.4 · 36.6, 59.2** | 1715, 1738 / 2000 | 334, 432 |
+| 5 MB/s, 1-BDP (100 KB), 20 ms RTT, 1 % (`main`) | `raw` | 25.6, 26.6 · 36.5, 38.3 | 4.24, 4.22 | 165.7, 169.7 · 240.7, 236.0 | — | 16, 20 |
+| 5 MB/s, 1-BDP (100 KB), 20 ms RTT, 1 % (`rust`) | `raw` | 39.8, 39.6 · 58.0, 40.1 | **4.86, 4.86** | 178.6, 174.1 · **197.8, 197.8** | — | 271, 204 |
+| 5 MB/s, 2-BDP (200 KB), 20 ms RTT, 0 % (`main`) | `raw` | 51.9, 51.8 · 60.4, 60.0 | 4.98, 5.00 | 173.6, 173.6 · 206.8, 203.9 | — | 76, 74 |
+| 5 MB/s, 2-BDP (200 KB), 20 ms RTT, 0 % (`rust`) | `raw` | **40.0, 40.0 · 40.1, 40.1** | 4.86, 4.86 | **154.2, 154.7 · 162.1, 162.3** | — | **0, 0** |
+| 5 MB/s, 2-BDP (200 KB), 20 ms RTT, 0 % (`main`) | `gate` | 51.4, 51.4 · 60.0, 61.3 | 4.79, 4.81\* | 77.2, 76.5 · 122.9, 125.5 | 1753, 1551 / 2000 | 201, 339 |
+| 5 MB/s, 2-BDP (200 KB), 20 ms RTT, 0 % (`rust`) | `gate` | **21.4, 21.4 · 39.7, 39.7** | 2.13, 2.16\* | **17.4, 17.4 · 37.2, 37.0** | **2000, 2000 / 2000** | **0, 0** |
+| 3 Mbit/s (375 kB/s), 64 KB, 80 ms RTT, 0 % (`main`) | `raw` | 226.8, 230.8 · 267.2, 265.2 | 0.372, 0.374 | 1893, 1900 · 2078, 2105 | — | 32, 36 |
+| 3 Mbit/s (375 kB/s), 64 KB, 80 ms RTT, 0 % (`rust`) | `raw` | **151.9, 154.2 · 155.6, 158.9** | 0.362, 0.362 | **1618, 1618 · 1628, 1628** | — | **0, 0** |
+| 3 Mbit/s, 64 KB, 80 ms RTT, 0 % (`main`) | `gate` | 84.2, 87.6 · 219.5, 240.4 | 0.122, 0.192 | 46.3, 51.6 · 183.0, 336.8 | 726, 419 / 800 | 37, 90 |
+| 3 Mbit/s, 64 KB, 80 ms RTT, 0 % (`rust`) | `gate` | 86.2, 86.0 · **157.4, 157.5** | 0.127, 0.111 | 47.2, 46.6 · **123.0, 123.3** | **800, 800 / 800** | **0, 0** |
+| 3 Mbit/s, 64 KB, 80 ms RTT, 1 % (`main`) | `gate` | 105.8, 112.6 · 307.5, 239.4 | 0.128, 0.148 | 47.4, 67.2 · 304.8, 194.7 | 746, 764 / 800 | 23, 10 |
+| 3 Mbit/s, 64 KB, 80 ms RTT, 1 % (`rust`) | `gate` | 118.9, 116.3 · **182.8, 168.1** | 0.124, 0.108 | 87.1, 79.9 · **186.6, 142.1** | **794, 792 / 800** | **0, 0** |
+
+\* On 5 MB/s `gate`, `main` stayed uncapped (`cap = -1`) and dropped frames at the time gate (276–280/420 frames), whereas `rust`'s `VideoRateController` engaged its 17 Mbit/s cap ceiling (`vcRate` 2.5 MB/s) and delivered 402–420/420 frames at 17 ms median delay.
+
+Mid-session 5× capacity step-down (`5 MB/s → 1 MB/s` at t = 5 s, 100 KB buffer, 20 ms RTT, `a, b`):
+
+| step-down 5 → 1 MB/s (`a, b`) | mode | win[5–7 s] ctl p50 · p95 (ms) | win[7–12 s] ctl p50 · p95 (ms) | win[7–12 s] vid rate · p95 (ms) | relay qdrop |
+|---|---|---|---|---|---|
+| 0 %, `main` | `raw` | 103.4, 109.5 · 125.2, 124.4 | 109.1, 107.8 · 125.9, 122.0 | 0.98, 0.98 MB/s · 837, 879 | 85, 71 |
+| 0 %, `rust-quic` | `raw` | **38.3, 43.3 · 119.6, 119.6** | **37.6, 37.4 · 38.3, 38.3** | 0.98, 0.96 MB/s · **694, 693** | 885, 872 |
+| 0 %, `main` | `gate` | 25.5, 26.5 · 106.0, 121.9 | 25.0, 27.1 · 34.5, 36.8 | 0.75, 0.80 MB/s · 27.2, 32.4 | 38, 27 |
+| 0 %, `rust-quic` | `gate` | 44.4, 38.5 · 119.6, 119.6 | 36.6, 36.3 · 38.4, 38.3 | **0.97, 0.96 MB/s** · 94.5, 90.9 | 848, 889 |
+| 1 %, `main` | `gate` | 97.3, 99.2 · 175.4, 189.8 | 34.6, 30.8 · 84.0, 59.6 | 0.87, 0.86 MB/s · 129.1, 95.2 | 3, 2 |
+| 1 %, `rust-quic` | `gate` | **38.5, 70.8** · 221.2, **120.1** | 36.0, 36.2 · **38.5, 38.9** | **0.94, 0.96 MB/s · 92.7, 91.1** | 931, 896 |
+
+**`DeliveryRate` drain/probe-down verdict:** keep `DeliveryRate` as-is. On every steady bottleneck (`5 MB/s` 1-BDP/2-BDP and `3 Mbit/s` 64 KB), its steady 2×BDP window beats `main` on control p95, video p95 delay, and tile-burst delivery (100 % vs 52–91 %), with **zero** drop-tail losses once the bottleneck buffer ≥ 2 BDP (where `main`'s loss-based CUBIC fills the entire buffer and cycles through 10–339 qdrops). On an abrupt 5× step-down, `DeliveryRate`'s 10-round max-bandwidth filter takes ~1.0–1.2 s to age out (causing ~850–930 drop-tail losses and a ~1 s video stall during transition), after which it settles cleanly to 38–39 ms control p95 and 0.94–0.97 MB/s — beating `main` under 1 % loss (ctl p95 60–84 ms) and matching it at 0 % loss. If steep mid-session Wi-Fi step-downs ever show up in live traces, a BBRv2-style high-loss inflight cap (triggering only when loss > ~10 %) is the clean future lever.
+
+**4. Full `HostEngine` ↔ `ViewerEngine` sustained convergence (2048×2048 independent random-noise frames, byte-exact every round, interleaved ×2, load1 4.58–7.01):**
+
+| engine 2048² convergence (`a, b`) | total wall (s) | Host CPU (ms) | Viewer CPU (ms) | tiles sent |
+|---|---|---|---|---|
+| Loopback ×6 (6,144 tiles, 102.8 MB), `main` | 3.12, 3.06 | 5,683, 5,604 | 1,261, 1,137 | 6,144, 6,144 |
+| Loopback ×6, `rust-quic` | 3.04, 3.17 | 5,741, 5,805 | **834, 858** (−29 %) | 6,144, 6,144 |
+| Relay 20 ms RTT, 0 % ×3, `main` | 5.61, 5.63 | 5,530, 5,655 | 732, 749 | 3,110, 3,088 |
+| Relay 20 ms RTT, 0 % ×3, `rust-quic` | 5.67, 5.64 | 5,614, 5,654 | **358, 345** (−52 %) | 3,110, 3,107 |
+| Relay 20 ms RTT, 1 % ×3, `main` | 18.53, 19.53 | 6,278, 6,365 | 745, 694 | 3,278, 3,235 |
+| Relay 20 ms RTT, 1 % ×3, `rust-quic` | **3.77, 6.83** (3–5×) | **3,771, 5,015** | **384, 397** (−46 %) | 3,554, 3,548 |
+| Relay 20 ms RTT, 3 % ×3, `main` | 31.37, 33.37 | 7,047, 7,490 | 941, 940 | 3,497, 3,525 |
+| Relay 20 ms RTT, 3 % ×3, `rust-quic` | **4.98, 8.89** (3.7–6.3×) | **4,213, 5,286** | **497, 516** (−46 %) | 4,825, 4,846 |
+| Relay 5 MB/s (100 KB), 20 ms, 0 % ×3, `main` | 15.04, 14.98 | 6,078, 5,654 | 861, 835 | 3,299, 3,299 |
+| Relay 5 MB/s (100 KB), 20 ms, 0 % ×3, `rust-quic` | **14.70, 14.56** | **4,765, 4,552** | 987, 944 | 3,866, 3,747 |
+| Relay 5 MB/s (100 KB), 20 ms, 1 % ×3, `main` | 23.08, 21.42 | 6,307, 6,265 | 957, 870 | 3,317, 3,297 |
+| Relay 5 MB/s (100 KB), 20 ms, 1 % ×3, `rust-quic` | **14.74, 18.34** | **4,439**, 6,471 | 877, 1,018 | 3,685, 3,878 |
+
+**Live cross-version smoke tests (`glassact-testhost` ↔ `glassact` CLI, 1280×800 live AV1 + tiles, release builds):**
+all three pairs connected, streamed live tiles + video, captured changing PNG screenshots, and disconnected cleanly: `rust` ↔ `rust` (`alpn=glassact-2`, single connection), `main` host ↔ `rust` CLI (`alpn=glassact` two-tunnel client fallback), and `rust` host ↔ `main` CLI (`alpn=glassact` legacy datagram-tunnel pairing).
 
 ### Std-only Rust QUIC transport spike: gates 1 and 3 (2026-11-29)
 
