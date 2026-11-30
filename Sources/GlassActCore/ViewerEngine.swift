@@ -282,6 +282,11 @@ public final class ViewerEngine: @unchecked Sendable {
     public var onHostDisplay: ((_ width: Int, _ height: Int) -> Void)?
     /// Connect milestones (see SessionMilestones). Engine-queue.
     public private(set) var milestones = SessionMilestones()
+    /// True once real content (a tile, keyframe or video frame) has arrived
+    /// for the *current* canvas grid (reset to false on every `configure` /
+    /// `reconfigure`, unlike `milestones` which records connect-to-first-picture
+    /// once per session). Engine-queue confined.
+    public private(set) var hasCurrentPicture = false
     /// `nowUS` of the datagram being applied (tile milestones).
     private var rxNowUS: UInt64 = 0
     private var videoDeframer = VideoDeframer()
@@ -399,10 +404,13 @@ public final class ViewerEngine: @unchecked Sendable {
                         enterFailed("in-session HELLO rejected (\(width)×\(height), ver \(ver))")
                         return
                     }
-                    if Int(width) != grid?.width || Int(height) != grid?.height {
-                        reconfigure(width: Int(width), height: Int(height))
-                        onGeometryChanged?(Int(width), Int(height))
-                    }
+                    // Every in-session HELLO comes from a freshly built HostEngine
+                    // (even when the new target — e.g. a fullscreen window or a second
+                    // identical display — has the same pixel dimensions as before).
+                    // Reconfigure unconditionally so decoders, cache and picture-ready
+                    // state reset with the host, and onGeometryChanged always fires.
+                    reconfigure(width: Int(width), height: Int(height))
+                    onGeometryChanged?(Int(width), Int(height))
                     // Accept unconditionally in-session (geoMode 0): window mode
                     // is host-authoritative — no geometry to negotiate.
                     sendControl(.helloOK(ver: WireVersion.current,
@@ -559,8 +567,11 @@ public final class ViewerEngine: @unchecked Sendable {
                 let painted = stats.keyframesApplied + stats.lossyPaintsApplied
                 applyKeyframe(seq: seq, x: Int(x), y: Int(y), w: Int(w), h: Int(h),
                               codec: codec, stripes: stripes)
-                if milestones.firstKeyframeUS == 0, stats.keyframesApplied + stats.lossyPaintsApplied > painted {
-                    milestones.firstKeyframeUS = max(nowUS, 1)
+                if stats.keyframesApplied + stats.lossyPaintsApplied > painted {
+                    hasCurrentPicture = true
+                    if milestones.firstKeyframeUS == 0 {
+                        milestones.firstKeyframeUS = max(nowUS, 1)
+                    }
                 }
             }
         }
@@ -640,8 +651,11 @@ public final class ViewerEngine: @unchecked Sendable {
             stats.videoDropped += 1
             return
         }
-        if result.blits > 0 && milestones.firstVideoAppliedUS == 0 {
-            milestones.firstVideoAppliedUS = max(nowUS, 1)
+        if result.blits > 0 {
+            hasCurrentPicture = true
+            if milestones.firstVideoAppliedUS == 0 {
+                milestones.firstVideoAppliedUS = max(nowUS, 1)
+            }
         }
         for _ in 0..<result.blits {
             stats.videoFramesApplied += 1
@@ -708,6 +722,7 @@ public final class ViewerEngine: @unchecked Sendable {
         scrollSkipped.removeAll(keepingCapacity: true)
         scrollSkipped.reserveCapacity(g.count)
         tileCache.reset()
+        hasCurrentPicture = false
     }
 
     /// In-session canvas resize (re-HELLO on the live connection, §4.10). Frees
@@ -1095,6 +1110,7 @@ public final class ViewerEngine: @unchecked Sendable {
             appliedCaptureTS.append(captureTimestampUS)
         }
         stats.recordsApplied += 1
+        hasCurrentPicture = true
         if milestones.firstTileUS == 0 { milestones.firstTileUS = max(rxNowUS, 1) }
     }
 

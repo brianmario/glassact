@@ -487,11 +487,35 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     private let logInbox = ViewerLogInbox(directory: AppPaths.logsDirectory.appendingPathComponent("from-viewer"))
 
     private var displayWatchRegistered = false
+    /// Guards `sessionOffScreen` and `screenLock`, which are mutated on main
+    /// and read on `encodeQueue` (`makeEngine`, window/UI-tree/window-control
+    /// handlers).
+    private let lockStateLock = NSLock()
     /// This login session is off the screen (fast user switching: another
     /// user, or the login window for one, has it). Capture can't see the
     /// screen meanwhile, so the viewer is told why its picture froze
-    /// (HOST_NOTICE). Main thread.
+    /// (HOST_NOTICE). Guarded by `lockStateLock`; mutated on main.
     private var sessionOffScreen = false
+    /// Live macOS screen-lock state (distributed notifications backed up by
+    /// `CGSessionCopyCurrentDictionary`). Guarded by `lockStateLock`; mutated
+    /// on main.
+    private var screenLock = ScreenLockState(systemLocked: HostController.screenIsLocked)
+    /// Main thread: short re-poll after `com.apple.screenIsUnlocked` if
+    /// `CGSessionCopyCurrentDictionary` briefly still reports locked.
+    private var unlockRecheckWork: DispatchWorkItem?
+
+    /// Any thread: true whenever either our live lock tracker or
+    /// `CGSessionCopyCurrentDictionary` reports the screen locked.
+    private var isScreenLockedNow: Bool {
+        lockStateLock.withLock { screenLock.isLocked } || Self.screenIsLocked
+    }
+
+    /// Any thread: `sessionOffScreen` > `screenLocked` > `none`.
+    private func effectiveHostNotice(locked: Bool? = nil) -> UInt8 {
+        let (offScreen, trackedLocked) = lockStateLock.withLock { (sessionOffScreen, screenLock.isLocked) }
+        return HostNotice.effective(sessionOffScreen: offScreen,
+                                    screenLocked: locked ?? (trackedLocked || Self.screenIsLocked))
+    }
 
     /// The physical display the Host shares: the one capture started on,
     /// or the main display before that (main-thread).
@@ -505,6 +529,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     private func watchDisplayReconfiguration() {
         guard !displayWatchRegistered else { return }
         displayWatchRegistered = true
+        refreshScreenLockState()
         CGDisplayRegisterReconfigurationCallback({ display, flags, info in
             guard let info, !flags.contains(.beginConfigurationFlag) else { return }
             let controller = Unmanaged<HostController>.fromOpaque(info).takeUnretainedValue()
@@ -514,7 +539,10 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main
         ) { [weak self] _ in
-            MainActor.assumeIsolated { self?.capture.displayMayBeBack() }
+            MainActor.assumeIsolated {
+                self?.refreshScreenLockState()
+                self?.capture.displayMayBeBack()
+            }
         }
         for (name, offScreen) in [(NSWorkspace.sessionDidResignActiveNotification, true),
                                   (NSWorkspace.sessionDidBecomeActiveNotification, false)] {
@@ -522,18 +550,109 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
                 MainActor.assumeIsolated { self?.sessionOffScreenChanged(offScreen) }
             }
         }
+        let distributed = DistributedNotificationCenter.default()
+        for (name, locked) in [(NSNotification.Name("com.apple.screenIsLocked"), true),
+                               (NSNotification.Name("com.apple.screenIsUnlocked"), false)] {
+            distributed.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.screenLockNotification(locked: locked) }
+            }
+        }
     }
 
     /// Main thread. Fast user switching took this session off the screen, or
     /// gave it back.
     private func sessionOffScreenChanged(_ offScreen: Bool) {
-        guard offScreen != sessionOffScreen else { return }
-        sessionOffScreen = offScreen
+        let changed = lockStateLock.withLock { () -> Bool in
+            guard offScreen != sessionOffScreen else { return false }
+            sessionOffScreen = offScreen
+            return true
+        }
+        guard changed else { return }
         onStatus(offScreen ? "this session went off the screen (another user) — telling the viewer"
                            : "this session is back on the screen")
-        if !offScreen { capture.displayMayBeBack() }
-        let code = offScreen ? HostNotice.sessionOffScreen : HostNotice.none
-        encodeQueue.async { self.engine?.setHostNotice(code) }
+        if !offScreen {
+            refreshScreenLockState()
+            capture.displayMayBeBack()
+        }
+        let code = effectiveHostNotice()
+        encodeQueue.async { [weak self] in self?.engine?.setHostNotice(code) }
+    }
+
+    /// Main thread. `com.apple.screenIsLocked` / `com.apple.screenIsUnlocked`.
+    private func screenLockNotification(locked: Bool) {
+        let systemLocked = Self.screenIsLocked
+        if locked {
+            unlockRecheckWork?.cancel()
+            unlockRecheckWork = nil
+            let changed = lockStateLock.withLock {
+                screenLock.noteLockNotification(systemLocked: systemLocked, nowUS: MonotonicClock.nowUS)
+            }
+            if changed { handleScreenLockChanged(locked: true) }
+        } else {
+            let result = lockStateLock.withLock {
+                screenLock.noteUnlockNotification(systemLocked: systemLocked)
+            }
+            if result.changed {
+                unlockRecheckWork?.cancel()
+                unlockRecheckWork = nil
+                handleScreenLockChanged(locked: false)
+            } else if result.needsRecheck {
+                scheduleUnlockRecheck(remaining: 20)
+            }
+        }
+    }
+
+    /// Main thread: briefly re-poll `Self.screenIsLocked` after
+    /// `com.apple.screenIsUnlocked` until WindowServer clears
+    /// `CGSSessionScreenIsLocked`, so `HOST_NOTICE(none)` doesn't race a
+    /// follow-up `WINDOW_SELECT(0)` that still sees locked.
+    private func scheduleUnlockRecheck(remaining: Int) {
+        unlockRecheckWork?.cancel()
+        unlockRecheckWork = nil
+        guard remaining > 0 else { return }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.unlockRecheckWork = nil
+            self.refreshScreenLockState()
+            if self.lockStateLock.withLock({ self.screenLock.isLocked }) {
+                self.scheduleUnlockRecheck(remaining: remaining - 1)
+            }
+        }
+        unlockRecheckWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1, execute: work)
+    }
+
+    /// Main thread: reconcile `screenLock` against `CGSessionCopyCurrentDictionary`.
+    private func refreshScreenLockState() {
+        let systemLocked = Self.screenIsLocked
+        let nowUS = MonotonicClock.nowUS
+        let (changed, nowLocked) = lockStateLock.withLock { () -> (Bool, Bool) in
+            let changed = screenLock.sync(systemLocked: systemLocked, nowUS: nowUS)
+            return (changed, screenLock.isLocked)
+        }
+        guard changed else { return }
+        if !nowLocked {
+            unlockRecheckWork?.cancel()
+            unlockRecheckWork = nil
+        }
+        handleScreenLockChanged(locked: nowLocked)
+    }
+
+    /// Main thread. The screen locked or unlocked: tell the viewer, drop any
+    /// cached window list and revert single-window capture on lock, and sync
+    /// the pasteboard counter on unlock.
+    private func handleScreenLockChanged(locked: Bool) {
+        onStatus(locked ? "screen locked" : "screen unlocked")
+        let notice = effectiveHostNotice(locked: locked)
+        encodeQueue.async { [weak self] in self?.engine?.setHostNotice(notice) }
+        if locked {
+            enumeratedWindows.removeAll()
+            if singleWindowID != 0 {
+                revertToDisplay(reason: "screen locked while sharing a single window — reverting to full display")
+            }
+        } else {
+            clipboardChangeCount = NSPasteboard.general.changeCount
+        }
     }
 
     /// Main thread. One display's reconfiguration finished.
@@ -908,6 +1027,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
 
     /// Main thread, 1 Hz (`ScreenCapture.checkHealth`).
     func checkCaptureHealth() {
+        refreshScreenLockState()
         capture.checkHealth()
     }
 
@@ -943,6 +1063,8 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         viewerConnectedAt = nil
         pendingLock?.cancel() // stopped locally: someone is at the Mac
         pendingLock = nil
+        unlockRecheckWork?.cancel()
+        unlockRecheckWork = nil
         pendingDisplayRestore?.cancel() // a queued restore would restart capture
         pendingDisplayRestore = nil
         lastFilter = nil
@@ -1071,6 +1193,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         clipboardTimer?.invalidate()
         clipboardTimer = Timer.scheduledTimer(withTimeInterval: 0.4, repeats: true) { [weak self] _ in
             guard let self else { return }
+            guard !self.isScreenLockedNow else { return }
             let pb = NSPasteboard.general
             guard pb.changeCount != self.clipboardChangeCount else { return }
             self.clipboardChangeCount = pb.changeCount
@@ -1555,6 +1678,17 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     /// the capture filter to that one window.
     private func handleWindowSelect(_ id: UInt32) {
         guard isRunning else { return }
+        refreshScreenLockState()
+        if isScreenLockedNow {
+            enumeratedWindows.removeAll()
+            if id == 0 {
+                onStatus("window list refused: the screen is locked")
+                encodeQueue.async { [weak self] in self?.engine?.sendWindowList([]) }
+            } else {
+                onStatus("window select \(id) refused: the screen is locked")
+            }
+            return
+        }
         if id == 0 {
             enumerateAndSendWindows()
         } else if let window = enumeratedWindows.first(where: { $0.windowID == id }) {
@@ -1570,6 +1704,12 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     /// a window whose thumbnail fails ships with no image, still pickable by
     /// name.
     private func enumerateAndSendWindows() {
+        if isScreenLockedNow {
+            enumeratedWindows.removeAll()
+            onStatus("window list refused: the screen is locked")
+            encodeQueue.async { [weak self] in self?.engine?.sendWindowList([]) }
+            return
+        }
         guard CGPreflightScreenCaptureAccess() else {
             // Not granted (and a grant takes effect on relaunch). Send an
             // empty list so the viewer's picker gives feedback instead of
@@ -1583,6 +1723,15 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
             do {
                 let content = try await SCShareableContent.excludingDesktopWindows(
                     true, onScreenWindowsOnly: false)
+                guard !self.isScreenLockedNow else {
+                    await MainActor.run {
+                        self.enumeratedWindows.removeAll()
+                        self.refreshScreenLockState()
+                    }
+                    self.onStatus("window list discarded: screen locked during enumeration")
+                    self.encodeQueue.async { self.engine?.sendWindowList([]) }
+                    return
+                }
                 let ownPID = ProcessInfo.processInfo.processIdentifier
                 let candidates = content.windows.filter { w in
                     guard let app = w.owningApplication else { return false }
@@ -1600,10 +1749,10 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
                     return $0.frame.width * $0.frame.height > $1.frame.width * $1.frame.height
                 }
                 let capped = Array(candidates.prefix(24)) // bounds the TLV under maxBodyLength
-                self.enumeratedWindows = capped
                 var wire: [WireWindow] = []
                 wire.reserveCapacity(capped.count)
                 for w in capped {
+                    guard !self.isScreenLockedNow else { break }
                     let thumb = (try? await self.thumbnail(for: w)) ?? nil
                     wire.append(WireWindow(
                         windowID: w.windowID,
@@ -1613,6 +1762,21 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
                         thumbWidth: UInt16(clamping: thumb?.width ?? 0),
                         thumbHeight: UInt16(clamping: thumb?.height ?? 0),
                         thumb: thumb?.bytes ?? []))
+                }
+                let boxed = UnsafeSendableBox(capped)
+                let accepted = await MainActor.run { () -> Bool in
+                    self.refreshScreenLockState()
+                    guard self.isRunning, !self.isScreenLockedNow else {
+                        self.enumeratedWindows.removeAll()
+                        return false
+                    }
+                    self.enumeratedWindows = boxed.value
+                    return true
+                }
+                guard accepted else {
+                    self.onStatus("window list discarded: screen locked during enumeration")
+                    self.encodeQueue.async { self.engine?.sendWindowList([]) }
+                    return
                 }
                 self.encodeQueue.async { [wire] in self.engine?.sendWindowList(wire) }
                 self.onStatus("sent \(wire.count) windows to viewer")
@@ -1835,6 +1999,10 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     /// viewer re-HELLOs at the window dimensions and switches to its borderless
     /// presentation. `savedDisplayFilter` restores full-display on endSession.
     private func captureWindow(_ window: SCWindow) {
+        guard !isScreenLockedNow else {
+            onStatus("window select \(window.windowID) refused: the screen is locked")
+            return
+        }
         let filter = SCContentFilter(desktopIndependentWindow: window)
         if savedDisplayFilter == nil { savedDisplayFilter = lastFilter }
         singleWindowID = window.windowID
@@ -1876,6 +2044,8 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     /// real host window via Accessibility; endSession reverts to full display.
     private func handleWindowControl(_ action: UInt8, width: Int, height: Int) {
         if action == WindowAction.endSession { revertToDisplay(); return }
+        refreshScreenLockState()
+        guard !isScreenLockedNow else { return }
         guard singleWindowID != 0,
               let window = enumeratedWindows.first(where: { $0.windowID == singleWindowID }) else { return }
         switch action {
@@ -1885,16 +2055,23 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         }
     }
 
-    private func revertToDisplay() {
-        guard let display = savedDisplayFilter else { return }
+    private func revertToDisplay(reason: String = "returned to full display") {
+        guard singleWindowID != 0 || savedDisplayFilter != nil else { return }
         restoreSharedWindowFrame() // put the host window back the way we found it
         singleWindowID = 0
+        sharedAXWindow = nil
+        originalWindowFrame = nil
+        guard let display = savedDisplayFilter else {
+            onStatus(reason)
+            if isRunning { capture.retryNow() }
+            return
+        }
         savedDisplayFilter = nil
         lastFilter = display
         let scale = CGFloat(display.pointPixelScale)
         let pw = max(2, Int(display.contentRect.width * scale)) & ~1
         let ph = max(2, Int(display.contentRect.height * scale)) & ~1
-        onStatus("returned to full display")
+        onStatus(reason)
         restartCapture(pixelWidth: pw, pixelHeight: ph, pointScale: scale,
                        origin: display.contentRect.origin, inSession: true)
     }
@@ -1940,7 +2117,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     /// fullscreen/resize) so the streamed pixels stay 1:1, not scaled into a
     /// stale output size.
     private func recaptureShared(_ window: SCWindow, ax: AXUIElement) {
-        guard singleWindowID == window.windowID, let f = axFrame(ax) else { return }
+        guard !isScreenLockedNow, singleWindowID == window.windowID, let f = axFrame(ax) else { return }
         let scale = CGFloat(SCContentFilter(desktopIndependentWindow: window).pointPixelScale)
         let pw = max(2, Int(f.size.width * scale)) & ~1
         let ph = max(2, Int(f.size.height * scale)) & ~1
@@ -2879,10 +3056,16 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
             videoAV1FromGlassAct: encoders.av1FromGlassAct,
             startFrameSeq: startFrameSeq,
             clock: { MonotonicClock.nowUS })
-        if sessionOffScreen { engine.setHostNotice(HostNotice.sessionOffScreen) }
+        let locked = isScreenLockedNow
+        let notice = effectiveHostNotice(locked: locked)
+        if notice != HostNotice.none { engine.setHostNotice(notice) }
+        if locked, !lockStateLock.withLock({ screenLock.isLocked }) {
+            DispatchQueue.main.async { [weak self] in self?.refreshScreenLockState() }
+        }
         if let d = sharedDisplayPixelSize() { engine.setHostDisplaySize(width: d.width, height: d.height) }
-        // Always advertise single-window support (Screen Recording is a
-        // runtime gate handled at enumeration — gating the cap would deadlock).
+        // Advertise single-window support unless the screen is locked (while
+        // locked, omitting the cap makes older Viewers fall straight back to
+        // the full-display Lock Screen instead of an empty picker).
         // A settled geometry is only final while the display is still in the
         // mode it settled on: if the display left it (macOS can revert it
         // between reconnects), let the viewer's request through.
@@ -2894,7 +3077,9 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
                 geometrySettled = false
             }
         }
-        engine.extraHelloCaps = (geometrySettled ? WireCaps.geometryFinal : 0) | WireCaps.windowList | WireCaps.logUpload
+        engine.extraHelloCaps = (geometrySettled ? WireCaps.geometryFinal : 0)
+            | (locked ? 0 : WireCaps.windowList)
+            | WireCaps.logUpload
             | WireCaps.agentControl | WireCaps.displayList
             | (VirtualDisplay.isAvailable ? WireCaps.virtualDisplay : 0)
         engine.rateLimit = Self.rateLimit(forMbit: bandwidthLimitMbit)
@@ -2982,6 +3167,12 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         }
         engine.onUITreeRequest = { [weak self, weak engine] requestID, windowID, maxNodes in
             guard let self else { return }
+            if self.isScreenLockedNow {
+                self.agentAudit.denied("UI tree", "the screen is locked")
+                engine?.sendUITree(requestID: requestID, status: UITreeStatus.refused, json: [])
+                DispatchQueue.main.async { self.refreshScreenLockState() }
+                return
+            }
             if let denial = self.agentAccess.admitRead() {
                 self.agentAudit.denied("UI tree", denial.reason)
                 engine?.sendUITree(requestID: requestID, status: UITreeStatus.refused, json: [])
@@ -3006,8 +3197,15 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
                 }
                 // The live engine (an in-session geometry rebuild may have replaced it).
                 engineQueue.async { [weak self] in
-                    self?.uiTreeBusy = false
-                    self?.engine?.sendUITree(requestID: requestID, status: answer.status, json: answer.json)
+                    guard let self else { return }
+                    self.uiTreeBusy = false
+                    if self.isScreenLockedNow {
+                        self.agentAudit.denied("UI tree", "the screen locked while reading")
+                        self.engine?.sendUITree(requestID: requestID, status: UITreeStatus.refused, json: [])
+                        DispatchQueue.main.async { self.refreshScreenLockState() }
+                        return
+                    }
+                    self.engine?.sendUITree(requestID: requestID, status: answer.status, json: answer.json)
                 }
             }
         }
@@ -3040,6 +3238,16 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         }
         engine.onWindowSelect = { [weak self] windowID in
             guard let self else { return }
+            if self.isScreenLockedNow {
+                if windowID == 0 {
+                    self.onStatus("window list refused: the screen is locked")
+                    self.engine?.sendWindowList([])
+                } else {
+                    self.onStatus("window select \(windowID) refused: the screen is locked")
+                }
+                DispatchQueue.main.async { self.refreshScreenLockState() }
+                return
+            }
             // Listing windows (id 0) shows every window, hidden ones too, so
             // only a session that could pick one gets the list (an empty one
             // otherwise, so the picker doesn't wait); picking changes what's
@@ -3079,6 +3287,11 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         }
         engine.onWindowControl = { [weak self] action, width, height in
             guard let self else { return }
+            if action != WindowAction.endSession, self.isScreenLockedNow {
+                self.onStatus("window control \(action) ignored: the screen is locked")
+                DispatchQueue.main.async { self.refreshScreenLockState() }
+                return
+            }
             if action != WindowAction.endSession,
                let denial = self.agentAccess.admit(agentInput: self.agentAccess.agentDriving) {
                 self.agentAudit.denied("window control", denial.reason)
@@ -3188,6 +3401,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
             return
         }
         endSession()
+        refreshScreenLockState()
         self.transport = transport
         endedHere = false
         // Capture starts with the session (it's idle while nobody watches); a viewer back
@@ -3307,8 +3521,9 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     private func transportStateChanged(_ state: TransportState) {
         switch state {
         case .ready:
+            refreshScreenLockState()
             if pendingLock == nil {
-                lockedWhenViewerArrived = Self.screenIsLocked
+                lockedWhenViewerArrived = isScreenLockedNow
             }
             pendingDisplayRestore?.cancel()
             pendingDisplayRestore = nil
@@ -3330,6 +3545,13 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
                 guard let self else { return }
                 self.viewerConnectedUS = connectedUS
                 if let engine = self.engine {
+                    let locked = self.isScreenLockedNow
+                    engine.setHostNotice(self.effectiveHostNotice(locked: locked))
+                    if locked {
+                        engine.extraHelloCaps &= ~WireCaps.windowList
+                    } else {
+                        engine.extraHelloCaps |= WireCaps.windowList
+                    }
                     engine.start(nowUS: MonotonicClock.nowUS)
                 } else if self.engineAwaitsFrame != nil {
                     self.engineStartPending = true // HELLO as the first frame makes the engine

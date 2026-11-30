@@ -332,7 +332,7 @@ final class SessionModel {
             switch code {
             case HostNotice.sessionOffScreen:
                 self.hostNotice = "This Mac switched to another user, so its screen can’t be shared right now."
-            case HostNotice.none:
+            case HostNotice.none, HostNotice.screenLocked:
                 self.hostNotice = nil
             default:
                 break

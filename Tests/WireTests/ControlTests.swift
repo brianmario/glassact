@@ -365,6 +365,21 @@ import GlassActTestSupport
         rejects(type: 0x1B, body: [0, 1, 0, 0], "generation truncated")
     }
 
+    @Test func hostNoticeRoundTripAndPrecedence() {
+        roundTrip(.hostNotice(code: HostNotice.none))
+        roundTrip(.hostNotice(code: HostNotice.sessionOffScreen))
+        roundTrip(.hostNotice(code: HostNotice.screenLocked))
+        roundTrip(.hostNotice(code: 99)) // additive: unknown future codes parse cleanly
+        #expect(ControlMessage.hostNotice(code: HostNotice.screenLocked).encoded() == [0x1D, 1, 2])
+        rejects(type: 0x1D, body: [], "empty HOST_NOTICE")
+
+        // Precedence: sessionOffScreen > screenLocked > none.
+        #expect(HostNotice.effective(sessionOffScreen: false, screenLocked: false) == HostNotice.none)
+        #expect(HostNotice.effective(sessionOffScreen: false, screenLocked: true) == HostNotice.screenLocked)
+        #expect(HostNotice.effective(sessionOffScreen: true, screenLocked: false) == HostNotice.sessionOffScreen)
+        #expect(HostNotice.effective(sessionOffScreen: true, screenLocked: true) == HostNotice.sessionOffScreen)
+    }
+
     @Test func textChunksStayUnderTheBoundAtCharacterBoundaries() {
         let text = String(repeating: "é👍a", count: 2000) // 2 + 4 + 1 bytes each
         let chunks = text.utf8Chunks(maxBytes: ControlMessage.maxTextInputBytes)
