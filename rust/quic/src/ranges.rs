@@ -21,6 +21,11 @@ impl RangeSet {
         self.r.len()
     }
 
+    /// Total count of elements covered by all ranges in the set.
+    pub fn span_sum(&self) -> u64 {
+        self.r.iter().map(|&(s, e)| e - s).sum()
+    }
+
     pub fn clear(&mut self) {
         self.r.clear();
     }

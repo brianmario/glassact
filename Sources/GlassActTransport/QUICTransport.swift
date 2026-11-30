@@ -133,7 +133,7 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
     // viewer adopts the inbound stream whose first byte is the preamble.
     private var videoStreamID: UInt64?
     private let pendingVideoBytesAtomic = Atomic<Int>(0)
-    private let streamUnackedVideoAtomic = Atomic<Int>(0)
+    private let streamUnsentVideoAtomic = Atomic<Int>(0)
 
     // Legacy datagram tunnel (`glassact` fallback only; nil when `oneConnection == true`).
     private var datagramConn: RustQUICConnection?
@@ -354,11 +354,13 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
         }
     }
 
-    /// Bytes handed to the video stream but not yet acknowledged by the peer
-    /// (queued before dispatch + unacked bytes inside QUIC). Lock-free.
+    /// Bytes handed to the video stream but not yet sent onto the wire
+    /// (queued before dispatch + unsent/retransmit bytes waiting on QUIC's
+    /// congestion window). Excludes bytes already in flight awaiting peer ACK
+    /// so `VideoRateController` does not mistake propagation BDP for backlog.
     public var videoBacklogBytes: Int {
         max(0, pendingVideoBytesAtomic.load(ordering: .relaxed)
-            + streamUnackedVideoAtomic.load(ordering: .relaxed))
+            + streamUnsentVideoAtomic.load(ordering: .relaxed))
     }
 
     public func sendVideo(_ data: Data) {
@@ -381,9 +383,11 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
             }
             if let vidID = videoStreamID {
                 conn.writeStream(vidID, data: data)
-                pendingVideoBytesAtomic.subtract(data.count, ordering: .relaxed)
-                streamUnackedVideoAtomic.store(Int(conn.streamUnacked(vidID)), ordering: .relaxed)
                 conn.flush()
+                // Update unsent BEFORE clearing pending so a concurrent reader never
+                // sees a transient zero dip when bytes remain queued behind cwnd.
+                streamUnsentVideoAtomic.store(Int(conn.streamUnsent(vidID)), ordering: .relaxed)
+                pendingVideoBytesAtomic.subtract(data.count, ordering: .relaxed)
             } else {
                 pendingVideoBytesAtomic.subtract(data.count, ordering: .relaxed)
             }
@@ -401,7 +405,7 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
         queue.async { [self] in
             guard !finished, let conn = controlConn, let vidID = videoStreamID else { return }
             videoStreamID = nil
-            streamUnackedVideoAtomic.store(0, ordering: .relaxed)
+            streamUnsentVideoAtomic.store(0, ordering: .relaxed)
             conn.resetStream(vidID, error: 1)
             conn.flush()
             onVideoReset()
@@ -462,6 +466,7 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
             return
         }
         var sentAny = false
+        let nowUS = now / 1_000
         while paceTokens > 0, datagramRingCount > 0, dgConn.datagramRoom > 0 {
             let next = datagramRing[datagramRingHead]!
             datagramRing[datagramRingHead] = nil
@@ -469,11 +474,11 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
             datagramRingCount -= 1
             queuedDatagramBytesAtomic.subtract(next.count, ordering: .relaxed)
             paceTokens -= next.count // may dip below zero by one datagram
-            _ = dgConn.sendDatagram(next)
+            _ = dgConn.sendDatagram(next, nowUS: nowUS)
             sentAny = true
         }
         if sentAny {
-            dgConn.flush()
+            dgConn.flush(nowUS: nowUS)
         }
         if datagramRingCount > 0 && paceTokens <= 0 {
             armPaceTimer()
@@ -539,7 +544,7 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
                 self.fail("control stream ended (reset=\(wasReset))")
             } else if streamID == self.videoStreamID {
                 self.videoStreamID = nil
-                self.streamUnackedVideoAtomic.store(0, ordering: .relaxed)
+                self.streamUnsentVideoAtomic.store(0, ordering: .relaxed)
                 self.onVideoReset()
             }
         }
@@ -636,12 +641,10 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
             serverName: sni,
             peerAddress: address,
             queue: queue,
+            socket: socket,
             verifyPeer: { keyID, _, _ in
                 observed.value.withLock { $0 = keyID }
                 return expected.isEmpty || keyID == expected
-            },
-            sendPacket: { [weak socket] ptr, count in
-                socket?.send(ptr, count: count)
             }
         ) else {
             socket.cancel()
@@ -696,8 +699,11 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
             self?.refreshAfterStep()
         }
 
-        socket.onPacket = { [weak conn] ptr, count, _ in
-            conn?.receive(ptr, count: count)
+        socket.onClientPacket = { [weak conn] ptr, count, nowUS in
+            conn?.receiveOnly(ptr, count: count, nowUS: nowUS)
+        }
+        socket.onDrainComplete = { [weak conn] nowUS in
+            conn?.finishReceiveBatch(nowUS: nowUS)
         }
         socket.start()
         conn.flush()
@@ -737,12 +743,10 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
             serverName: sni,
             peerAddress: address,
             queue: queue,
+            socket: socket,
             verifyPeer: { keyID, _, _ in
                 observed.value.withLock { if $0 == nil { $0 = keyID } }
                 return expected.isEmpty || keyID == expected
-            },
-            sendPacket: { [weak socket] ptr, count in
-                socket?.send(ptr, count: count)
             }
         ) else {
             socket.cancel()
@@ -776,8 +780,11 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
             }
         }
 
-        socket.onPacket = { [weak conn] ptr, count, _ in
-            conn?.receive(ptr, count: count)
+        socket.onClientPacket = { [weak conn] ptr, count, nowUS in
+            conn?.receiveOnly(ptr, count: count, nowUS: nowUS)
+        }
+        socket.onDrainComplete = { [weak conn] nowUS in
+            conn?.finishReceiveBatch(nowUS: nowUS)
         }
         socket.start()
         conn.flush()
@@ -853,7 +860,7 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
             rttMinUS.store(rtt.minUS, ordering: .relaxed)
         }
         if let vidID = videoStreamID {
-            streamUnackedVideoAtomic.store(Int(conn.streamUnacked(vidID)), ordering: .relaxed)
+            streamUnsentVideoAtomic.store(Int(conn.streamUnsent(vidID)), ordering: .relaxed)
         }
         if oneConnection && datagramRingCount > 0 && !paceTimerArmed {
             pumpDatagrams()
@@ -920,7 +927,7 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
 
         videoStreamID = nil
         pendingVideoBytesAtomic.store(0, ordering: .relaxed)
-        streamUnackedVideoAtomic.store(0, ordering: .relaxed)
+        streamUnsentVideoAtomic.store(0, ordering: .relaxed)
         pendingControl.removeAll()
         ignoredStreams.removeAll()
         for i in datagramRing.indices { datagramRing[i] = nil }
@@ -1065,6 +1072,12 @@ public final class QUICServer: @unchecked Sendable {
 
     private var controlConnsByCID: [Data: ConnEntry] = [:]
     private var datagramConnsByCID: [Data: ConnEntry] = [:]
+    private var fastControlCID: UInt64 = 0
+    private var fastControlConn: RustQUICConnection?
+    private var fastDatagramCID: UInt64 = 0
+    private var fastDatagramConn: RustQUICConnection?
+    private var pendingControlBatch: RustQUICConnection?
+    private var pendingDatagramBatch: RustQUICConnection?
     private var classifying: [ObjectIdentifier: ConnEntry] = [:]
     private var signIns: [ObjectIdentifier: SignInExchange] = [:]
     private var current: QUICTransport?
@@ -1114,11 +1127,21 @@ public final class QUICServer: @unchecked Sendable {
                 boundControlPort.store(Int(ctl.boundPort), ordering: .relaxed)
                 boundDatagramPort.store(Int(dg.boundPort), ordering: .relaxed)
 
-                ctl.onPacket = { [weak self] ptr, count, from in
-                    self?.handlePacket(ptr, count: count, from: from, isDatagramPort: false)
+                ctl.onServerPacket = { [weak self] ptr, count, from, fromLen, nowUS in
+                    self?.handlePacket(ptr, count: count, from: from, fromLen: fromLen, nowUS: nowUS, isDatagramPort: false)
                 }
-                dg.onPacket = { [weak self] ptr, count, from in
-                    self?.handlePacket(ptr, count: count, from: from, isDatagramPort: true)
+                ctl.onDrainComplete = { [weak self] nowUS in
+                    guard let self, let conn = self.pendingControlBatch else { return }
+                    self.pendingControlBatch = nil
+                    conn.finishReceiveBatch(nowUS: nowUS)
+                }
+                dg.onServerPacket = { [weak self] ptr, count, from, fromLen, nowUS in
+                    self?.handlePacket(ptr, count: count, from: from, fromLen: fromLen, nowUS: nowUS, isDatagramPort: true)
+                }
+                dg.onDrainComplete = { [weak self] nowUS in
+                    guard let self, let conn = self.pendingDatagramBatch else { return }
+                    self.pendingDatagramBatch = nil
+                    conn.finishReceiveBatch(nowUS: nowUS)
                 }
                 ctl.start()
                 dg.start()
@@ -1167,6 +1190,12 @@ public final class QUICServer: @unchecked Sendable {
             }
             controlConnsByCID.removeAll()
             datagramConnsByCID.removeAll()
+            fastControlConn = nil
+            fastControlCID = 0
+            fastDatagramConn = nil
+            fastDatagramCID = 0
+            pendingControlBatch = nil
+            pendingDatagramBatch = nil
         }
     }
 
@@ -1174,33 +1203,78 @@ public final class QUICServer: @unchecked Sendable {
 
     private func handlePacket(
         _ ptr: UnsafeMutablePointer<UInt8>, count: Int,
-        from: UDPAddress, isDatagramPort: Bool
+        from: UnsafePointer<sockaddr_storage>, fromLen: socklen_t,
+        nowUS: UInt64, isDatagramPort: Bool
     ) {
         guard !failed else { return }
+
+        // Steady-state fast path: 1-RTT short header (`0x40` set, `0x80` clear) with our
+        // 8-byte local CID at offset 1. Zero allocation, zero FFI peek, zero dictionary lookup.
+        if count >= 9 && (ptr[0] & 0xC0) == 0x40 {
+            let cid64 = UnsafeRawPointer(ptr).loadUnaligned(fromByteOffset: 1, as: UInt64.self)
+            if !isDatagramPort {
+                if let fast = fastControlConn, cid64 == fastControlCID {
+                    fast.peerAddress.updateIfDifferent(from: from, length: fromLen)
+                    if let prev = pendingControlBatch, prev !== fast {
+                        pendingControlBatch = nil
+                        prev.finishReceiveBatch(nowUS: nowUS)
+                    }
+                    pendingControlBatch = fast
+                    _ = fast.receiveOnly(ptr, count: count, nowUS: nowUS)
+                    return
+                }
+            } else if let fast = fastDatagramConn, cid64 == fastDatagramCID {
+                fast.peerAddress.updateIfDifferent(from: from, length: fromLen)
+                if let prev = pendingDatagramBatch, prev !== fast {
+                    pendingDatagramBatch = nil
+                    prev.finishReceiveBatch(nowUS: nowUS)
+                }
+                pendingDatagramBatch = fast
+                _ = fast.receiveOnly(ptr, count: count, nowUS: nowUS)
+                return
+            }
+        }
+
         guard let (dcid, isInitial) = RustQUICConnection.peekDCID(ptr, count: count) else { return }
 
         if isDatagramPort {
             if let entry = datagramConnsByCID[dcid] {
-                entry.conn.peerAddress = from
-                entry.conn.receive(ptr, count: count)
+                entry.conn.peerAddress.updateIfDifferent(from: from, length: fromLen)
+                if let prev = pendingDatagramBatch, prev !== entry.conn {
+                    pendingDatagramBatch = nil
+                    prev.finishReceiveBatch(nowUS: nowUS)
+                }
+                pendingDatagramBatch = entry.conn
+                _ = entry.conn.receiveOnly(ptr, count: count, nowUS: nowUS)
                 return
             }
             guard isInitial, count >= 1200, dcid.count >= 8 else { return }
-            acceptNewDatagramConnection(initialPacket: ptr, count: count, clientDCID: dcid, from: from)
+            acceptNewDatagramConnection(
+                initialPacket: ptr, count: count, clientDCID: dcid,
+                from: UDPAddress(storage: from.pointee, length: fromLen), nowUS: nowUS
+            )
         } else {
             if let entry = controlConnsByCID[dcid] {
-                entry.conn.peerAddress = from
-                entry.conn.receive(ptr, count: count)
+                entry.conn.peerAddress.updateIfDifferent(from: from, length: fromLen)
+                if let prev = pendingControlBatch, prev !== entry.conn {
+                    pendingControlBatch = nil
+                    prev.finishReceiveBatch(nowUS: nowUS)
+                }
+                pendingControlBatch = entry.conn
+                _ = entry.conn.receiveOnly(ptr, count: count, nowUS: nowUS)
                 return
             }
             guard isInitial, count >= 1200, dcid.count >= 8 else { return }
-            acceptNewControlConnection(initialPacket: ptr, count: count, clientDCID: dcid, from: from)
+            acceptNewControlConnection(
+                initialPacket: ptr, count: count, clientDCID: dcid,
+                from: UDPAddress(storage: from.pointee, length: fromLen), nowUS: nowUS
+            )
         }
     }
 
     private func acceptNewControlConnection(
         initialPacket: UnsafeMutablePointer<UInt8>, count: Int,
-        clientDCID: Data, from: UDPAddress
+        clientDCID: Data, from: UDPAddress, nowUS: UInt64
     ) {
         guard classifying.count < Self.maxClassifying, let socket = controlSocket else { return }
         let acceptsSignIn = signIn != nil
@@ -1209,26 +1283,21 @@ public final class QUICServer: @unchecked Sendable {
             : [QUICTransport.oneConnALPN, QUICTransport.alpn]
         let authorize = self.authorize
 
-        weak var weakConn: RustQUICConnection?
         guard let conn = RustQUICConnection.makeServer(
             alpns: alpns,
             identity: identity,
             requireClientAuth: authorize != nil,
             peerAddress: from,
             queue: queue,
+            socket: socket,
             verifyPeer: { keyID, commonName, alpn in
                 guard let authorize else { return true }
                 if acceptsSignIn && alpn == QUICTransport.signInALPN {
                     return true
                 }
                 return authorize(QUICTransport.PeerCertificate(fingerprint: keyID, commonName: commonName))
-            },
-            sendPacket: { [weak socket] buf, len in
-                guard let dest = weakConn?.peerAddress else { return }
-                socket?.send(buf, count: len, to: dest)
             }
         ) else { return }
-        weakConn = conn
 
         let entry = ConnEntry(conn: conn, cids: [conn.localCID, clientDCID])
         let id = ObjectIdentifier(conn)
@@ -1260,7 +1329,7 @@ public final class QUICServer: @unchecked Sendable {
             }
         }
 
-        let accepted = conn.receive(initialPacket, count: count)
+        let accepted = conn.receive(initialPacket, count: count, nowUS: nowUS)
         if !accepted {
             if let stale = classifying.removeValue(forKey: id) {
                 removeControlEntry(stale)
@@ -1279,28 +1348,23 @@ public final class QUICServer: @unchecked Sendable {
 
     private func acceptNewDatagramConnection(
         initialPacket: UnsafeMutablePointer<UInt8>, count: Int,
-        clientDCID: Data, from: UDPAddress
+        clientDCID: Data, from: UDPAddress, nowUS: UInt64
     ) {
         guard classifying.count < Self.maxClassifying, let socket = datagramSocket else { return }
         let authorize = self.authorize
 
-        weak var weakConn: RustQUICConnection?
         guard let conn = RustQUICConnection.makeServer(
             alpns: [QUICTransport.alpn],
             identity: identity,
             requireClientAuth: authorize != nil,
             peerAddress: from,
             queue: queue,
+            socket: socket,
             verifyPeer: { keyID, commonName, _ in
                 guard let authorize else { return true }
                 return authorize(QUICTransport.PeerCertificate(fingerprint: keyID, commonName: commonName))
-            },
-            sendPacket: { [weak socket] buf, len in
-                guard let dest = weakConn?.peerAddress else { return }
-                socket?.send(buf, count: len, to: dest)
             }
         ) else { return }
-        weakConn = conn
 
         let entry = ConnEntry(conn: conn, cids: [conn.localCID, clientDCID])
         let id = ObjectIdentifier(conn)
@@ -1319,7 +1383,7 @@ public final class QUICServer: @unchecked Sendable {
             }
         }
 
-        let accepted = conn.receive(initialPacket, count: count)
+        let accepted = conn.receive(initialPacket, count: count, nowUS: nowUS)
         if !accepted {
             if let stale = classifying.removeValue(forKey: id) {
                 removeDatagramEntry(stale)
@@ -1373,6 +1437,8 @@ public final class QUICServer: @unchecked Sendable {
         let transport = QUICTransport(role: .host, queue: queue)
         transport.remoteHostString = remoteHost
         transport.pairingKey = entry.conn.peerCertificate?.fingerprint
+        fastControlCID = entry.conn.localCID64
+        fastControlConn = entry.conn
         transport.attachControl(entry.conn, oneConnection: oneConnection) { [weak self] in
             self?.removeControlEntry(entry)
         }
@@ -1385,10 +1451,14 @@ public final class QUICServer: @unchecked Sendable {
                     oldConn.invalidate()
                     oldCleanup()
                 }
+                fastDatagramCID = pending.conn.localCID64
+                fastDatagramConn = pending.conn
                 transport.attachDatagram(pending.conn) { [weak self] in
                     self?.removeDatagramEntry(pending)
                 }
             } else if let (hConn, hCleanup) = handoff {
+                fastDatagramCID = hConn.localCID64
+                fastDatagramConn = hConn
                 transport.attachDatagram(hConn, cleanup: hCleanup)
             }
         }
@@ -1404,6 +1474,8 @@ public final class QUICServer: @unchecked Sendable {
         if let current, !current.isFinished, !current.isEstablished, !current.oneConnection,
            Self.pairs(entry, with: current) {
             quicDebug("server: legacy datagram tunnel paired")
+            fastDatagramCID = entry.conn.localCID64
+            fastDatagramConn = entry.conn
             current.attachDatagram(entry.conn) { [weak self] in
                 self?.removeDatagramEntry(entry)
             }
@@ -1448,12 +1520,26 @@ public final class QUICServer: @unchecked Sendable {
     }
 
     private func removeControlEntry(_ entry: ConnEntry) {
+        if fastControlConn === entry.conn {
+            fastControlConn = nil
+            fastControlCID = 0
+        }
+        if pendingControlBatch === entry.conn {
+            pendingControlBatch = nil
+        }
         for cid in entry.cids where controlConnsByCID[cid] === entry {
             controlConnsByCID[cid] = nil
         }
     }
 
     private func removeDatagramEntry(_ entry: ConnEntry) {
+        if fastDatagramConn === entry.conn {
+            fastDatagramConn = nil
+            fastDatagramCID = 0
+        }
+        if pendingDatagramBatch === entry.conn {
+            pendingDatagramBatch = nil
+        }
         for cid in entry.cids where datagramConnsByCID[cid] === entry {
             datagramConnsByCID[cid] = nil
         }

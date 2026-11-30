@@ -64,6 +64,17 @@ impl SendStream {
         self.written - self.base
     }
 
+    /// Bytes written to the stream that have not yet been sent (plus lost ranges queued for
+    /// retransmission). Unlike `unacked()`, this excludes bytes currently in flight on the wire,
+    /// matching a transport send-queue backlog (e.g. `VideoRateController`'s `videoBacklogBytes`).
+    pub fn unsent(&self) -> u64 {
+        if self.stopped {
+            0
+        } else {
+            (self.written - self.next) + self.retx.span_sum()
+        }
+    }
+
     pub fn highest_sent(&self) -> u64 {
         self.next
     }
@@ -121,6 +132,7 @@ impl SendStream {
         {
             self.base = e;
             self.acked.remove_below(e);
+            self.retx.remove_below(e);
             let done = (self.base - self.buf_start) as usize;
             if done * 2 >= self.buf.len() {
                 self.buf.drain(..done);
@@ -284,7 +296,29 @@ mod tests {
         assert_eq!((o, d.len()), (0, 60));
         s.on_acked(0, 60);
         assert_eq!(s.unacked(), 0);
+        assert_eq!(s.unsent(), 0);
         assert!(!s.has_data());
+    }
+
+    #[test]
+    fn send_unsent_tracks_queued_and_retx_not_in_flight() {
+        let mut s = SendStream::default();
+        s.write(&[1; 100]);
+        assert_eq!(s.unsent(), 100);
+        assert_eq!(s.unacked(), 100);
+        let _ = s.next_chunk(60).unwrap();
+        assert_eq!(s.unsent(), 40);
+        assert_eq!(s.unacked(), 100);
+        let _ = s.next_chunk(60).unwrap();
+        // All bytes are in flight on the wire: unsent is 0 while unacked stays 100.
+        assert_eq!(s.unsent(), 0);
+        assert_eq!(s.unacked(), 100);
+        // Marking a lost chunk re-queues it as unsent until retransmitted or late-acked.
+        s.on_lost(0, 60, false);
+        assert_eq!(s.unsent(), 60);
+        s.on_acked(0, 60);
+        assert_eq!(s.unsent(), 0);
+        assert_eq!(s.unacked(), 40);
     }
 
     #[test]

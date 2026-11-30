@@ -91,6 +91,7 @@ void gq_stream_write(gq_conn_t *conn, uint64_t stream_id, const uint8_t *data, s
 void gq_stream_finish(gq_conn_t *conn, uint64_t stream_id);
 void gq_stream_reset(gq_conn_t *conn, uint64_t stream_id, uint64_t error);
 uint64_t gq_stream_unacked(const gq_conn_t *conn, uint64_t stream_id);
+uint64_t gq_stream_unsent(const gq_conn_t *conn, uint64_t stream_id);
 size_t gq_poll_streams(const gq_conn_t *conn, uint64_t *ids_out, size_t cap);
 size_t gq_stream_read(gq_conn_t *conn, uint64_t stream_id, uint8_t *out, size_t out_cap);
 bool gq_stream_finished(const gq_conn_t *conn, uint64_t stream_id);

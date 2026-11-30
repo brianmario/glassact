@@ -644,6 +644,15 @@ pub unsafe extern "C" fn gq_stream_unacked(conn: *const GqConn, stream_id: u64) 
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn gq_stream_unsent(conn: *const GqConn, stream_id: u64) -> u64 {
+    if conn.is_null() {
+        return 0;
+    }
+    // SAFETY: `conn` is valid.
+    unsafe { &(*conn).0 }.stream_unsent(stream_id)
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn gq_poll_streams(conn: *const GqConn, ids_out: *mut u64, cap: usize) -> usize {
     if conn.is_null() || ids_out.is_null() || cap == 0 {
         return 0;

@@ -947,6 +947,10 @@ impl<C: Controller> Connection<C> {
         self.streams.iter().find(|s| s.id == id).map_or(0, |s| s.send.unacked())
     }
 
+    pub fn stream_unsent(&self, id: u64) -> u64 {
+        self.streams.iter().find(|s| s.id == id).map_or(0, |s| s.send.unsent())
+    }
+
     pub fn stream_was_reset(&self, id: u64) -> bool {
         self.streams
             .iter()

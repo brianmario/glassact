@@ -204,6 +204,19 @@ struct UDPAddress: Sendable {
         return 0
     }
 
+    /// Updates `self` only when `raw` differs, avoiding a 128-byte copy on steady-state packets.
+    @inline(__always)
+    mutating func updateIfDifferent(from raw: UnsafePointer<sockaddr_storage>, length newLen: socklen_t) {
+        if self.length == newLen {
+            let same = withUnsafePointer(to: &self.storage) { cur in
+                memcmp(cur, raw, Int(newLen)) == 0
+            }
+            if same { return }
+        }
+        self.storage = raw.pointee
+        self.length = newLen
+    }
+
     static func parseLiteral(host: String, port: UInt16) -> UDPAddress? {
         var v4 = in_addr()
         if inet_pton(AF_INET, host, &v4) == 1 {
@@ -294,7 +307,12 @@ final class UDPSocket: @unchecked Sendable {
     private var closed = false
     private let connected: Bool
 
-    var onPacket: ((UnsafeMutablePointer<UInt8>, Int, UDPAddress) -> Void)?
+    /// Connected client sockets receive packets without per-packet sockaddr copies.
+    var onClientPacket: ((UnsafeMutablePointer<UInt8>, Int, UInt64) -> Void)?
+    /// Unconnected listener sockets pass the source sockaddr by pointer (valid for the call).
+    var onServerPacket: ((UnsafeMutablePointer<UInt8>, Int, UnsafePointer<sockaddr_storage>, socklen_t, UInt64) -> Void)?
+    /// Fires once at the end of a `drainReadable()` batch when at least one packet was read.
+    var onDrainComplete: ((UInt64) -> Void)?
 
     private init(fd: Int32, boundPort: UInt16, connected: Bool, queue: DispatchQueue) {
         self.fd = fd
@@ -411,7 +429,9 @@ final class UDPSocket: @unchecked Sendable {
     func cancel() {
         guard !closed else { return }
         closed = true
-        onPacket = nil
+        onClientPacket = nil
+        onServerPacket = nil
+        onDrainComplete = nil
         if let src = readSource {
             readSource = nil
             src.cancel()
@@ -420,14 +440,15 @@ final class UDPSocket: @unchecked Sendable {
         }
     }
 
-    func send(_ bytes: UnsafePointer<UInt8>, count: Int, to destination: UDPAddress? = nil) {
+    func send(_ bytes: UnsafePointer<UInt8>, count: Int, toAddress destination: inout UDPAddress) {
         guard !closed, count > 0 else { return }
         if connected {
             _ = Darwin.send(fd, bytes, count, 0)
-        } else if var dest = destination {
-            _ = withUnsafePointer(to: &dest.storage) { ptr in
+        } else {
+            let len = destination.length
+            _ = withUnsafePointer(to: &destination.storage) { ptr in
                 ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
-                    Darwin.sendto(fd, bytes, count, 0, sa, dest.length)
+                    Darwin.sendto(fd, bytes, count, 0, sa, len)
                 }
             }
         }
@@ -435,20 +456,41 @@ final class UDPSocket: @unchecked Sendable {
 
     private func drainReadable() {
         guard !closed else { return }
-        for _ in 0..<Self.maxPacketsPerDrain {
-            var from = sockaddr_storage()
-            var fromLen = socklen_t(MemoryLayout<sockaddr_storage>.size)
-            let n = withUnsafeMutablePointer(to: &from) { ptr in
-                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
-                    Darwin.recvfrom(fd, rxBuf, Self.rxBufferSize, 0, sa, &fromLen)
+        let nowUS = MonotonicClock.nowUS
+        var readAny = false
+        if connected {
+            for _ in 0..<Self.maxPacketsPerDrain {
+                let n = Darwin.recv(fd, rxBuf, Self.rxBufferSize, 0)
+                if n <= 0 {
+                    if n < 0 && errno == EINTR { continue }
+                    break
                 }
+                readAny = true
+                onClientPacket?(rxBuf, n, nowUS)
+                if closed { return }
             }
-            if n <= 0 {
-                if n < 0 && errno == EINTR { continue }
-                break
+        } else {
+            var from = sockaddr_storage()
+            for _ in 0..<Self.maxPacketsPerDrain {
+                var fromLen = socklen_t(MemoryLayout<sockaddr_storage>.size)
+                let n = withUnsafeMutablePointer(to: &from) { ptr in
+                    ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                        Darwin.recvfrom(fd, rxBuf, Self.rxBufferSize, 0, sa, &fromLen)
+                    }
+                }
+                if n <= 0 {
+                    if n < 0 && errno == EINTR { continue }
+                    break
+                }
+                readAny = true
+                withUnsafePointer(to: &from) { ptr in
+                    onServerPacket?(rxBuf, n, ptr, fromLen, nowUS)
+                }
+                if closed { return }
             }
-            onPacket?(rxBuf, n, UDPAddress(storage: from, length: fromLen))
-            if closed { break }
+        }
+        if readAny && !closed {
+            onDrainComplete?(nowUS)
         }
     }
 }
@@ -468,20 +510,25 @@ final class RustQUICConnection: @unchecked Sendable {
 
     let queue: DispatchQueue
     let localCID: Data
+    /// First 8 bytes of `localCID` as an unaligned little-endian `UInt64` for zero-alloc
+    /// short-header demux on `QUICServer`.
+    let localCID64: UInt64
     var peerAddress: UDPAddress
 
     private var raw: OpaquePointer?
     private let txBuf: UnsafeMutablePointer<UInt8>
     private let streamReadBuf: UnsafeMutablePointer<UInt8>
     private let streamIDsBuf: UnsafeMutablePointer<UInt64>
-    private let sendPacket: (UnsafePointer<UInt8>, Int) -> Void
+    private weak var socket: UDPSocket?
 
     private var protocolTimer: (any DispatchSourceTimer)?
+    private var scheduledDeadlineUS: UInt64 = .max
     private var keepAliveTimer: (any DispatchSourceTimer)?
     private var keepAliveArmed = false
     private var notifiedEstablished = false
     private var notifiedConfirmed = false
     private var notifiedClosed = false
+    private var batchDirty = false
     private var endedRecvStreams: Set<UInt64> = []
 
     var onEstablished: (() -> Void)?
@@ -496,12 +543,12 @@ final class RustQUICConnection: @unchecked Sendable {
         raw: OpaquePointer,
         peerAddress: UDPAddress,
         queue: DispatchQueue,
-        sendPacket: @escaping (UnsafePointer<UInt8>, Int) -> Void
+        socket: UDPSocket
     ) {
         self.raw = raw
         self.peerAddress = peerAddress
         self.queue = queue
-        self.sendPacket = sendPacket
+        self.socket = socket
         self.txBuf = .allocate(capacity: Self.txBufferSize)
         self.streamReadBuf = .allocate(capacity: Self.streamReadBufferSize)
         self.streamIDsBuf = .allocate(capacity: Self.maxPolledStreams)
@@ -511,6 +558,11 @@ final class RustQUICConnection: @unchecked Sendable {
             gq_local_cid(raw, buf.baseAddress)
         }
         self.localCID = Data(cidBytes.prefix(cidLen))
+        if cidLen >= 8 {
+            self.localCID64 = cidBytes.withUnsafeBytes { $0.loadUnaligned(as: UInt64.self) }
+        } else {
+            self.localCID64 = 0
+        }
     }
 
     deinit {
@@ -527,8 +579,8 @@ final class RustQUICConnection: @unchecked Sendable {
         idleTimeoutMS: UInt64 = UInt64(QUICTransport.idleTimeoutMS),
         peerAddress: UDPAddress,
         queue: DispatchQueue,
-        verifyPeer: @escaping (_ keyIDHex: String, _ commonName: String, _ alpn: String) -> Bool,
-        sendPacket: @escaping (UnsafePointer<UInt8>, Int) -> Void
+        socket: UDPSocket,
+        verifyPeer: @escaping (_ keyIDHex: String, _ commonName: String, _ alpn: String) -> Bool
     ) -> RustQUICConnection? {
         let alpnsWire = QUICCryptoContext.encodeALPNs(alpns)
         let certDER = QUICCryptoContext.certificateDER(of: identity)
@@ -561,7 +613,7 @@ final class RustQUICConnection: @unchecked Sendable {
             }
         }
         guard let ptr else { return nil }
-        return RustQUICConnection(raw: ptr, peerAddress: peerAddress, queue: queue, sendPacket: sendPacket)
+        return RustQUICConnection(raw: ptr, peerAddress: peerAddress, queue: queue, socket: socket)
     }
 
     static func makeServer(
@@ -571,8 +623,8 @@ final class RustQUICConnection: @unchecked Sendable {
         idleTimeoutMS: UInt64 = UInt64(QUICTransport.idleTimeoutMS),
         peerAddress: UDPAddress,
         queue: DispatchQueue,
-        verifyPeer: @escaping (_ keyIDHex: String, _ commonName: String, _ alpn: String) -> Bool,
-        sendPacket: @escaping (UnsafePointer<UInt8>, Int) -> Void
+        socket: UDPSocket,
+        verifyPeer: @escaping (_ keyIDHex: String, _ commonName: String, _ alpn: String) -> Bool
     ) -> RustQUICConnection? {
         let alpnsWire = QUICCryptoContext.encodeALPNs(alpns)
         let certDER = QUICCryptoContext.certificateDER(of: identity)
@@ -603,7 +655,7 @@ final class RustQUICConnection: @unchecked Sendable {
             }
         }
         guard let ptr else { return nil }
-        return RustQUICConnection(raw: ptr, peerAddress: peerAddress, queue: queue, sendPacket: sendPacket)
+        return RustQUICConnection(raw: ptr, peerAddress: peerAddress, queue: queue, socket: socket)
     }
 
     static func peekDCID(_ pkt: UnsafePointer<UInt8>, count: Int) -> (dcid: Data, isInitial: Bool)? {
@@ -716,12 +768,17 @@ final class RustQUICConnection: @unchecked Sendable {
         return gq_stream_unacked(raw, streamID)
     }
 
+    func streamUnsent(_ streamID: UInt64) -> UInt64 {
+        guard let raw else { return 0 }
+        return gq_stream_unsent(raw, streamID)
+    }
+
     @discardableResult
-    func sendDatagram(_ data: Data) -> Bool {
+    func sendDatagram(_ data: Data, nowUS: UInt64 = MonotonicClock.nowUS) -> Bool {
         guard let raw else { return false }
         return data.withUnsafeBytes { buf in
             let base = buf.baseAddress?.assumingMemoryBound(to: UInt8.self)
-            return gq_send_datagram(raw, MonotonicClock.nowUS, base, buf.count)
+            return gq_send_datagram(raw, nowUS, base, buf.count)
         }
     }
 
@@ -733,24 +790,50 @@ final class RustQUICConnection: @unchecked Sendable {
     // MARK: - Packet I/O & timers
 
     @discardableResult
-    func receive(_ bytes: UnsafeMutablePointer<UInt8>, count: Int) -> Bool {
+    func receive(_ bytes: UnsafeMutablePointer<UInt8>, count: Int, nowUS: UInt64 = MonotonicClock.nowUS) -> Bool {
         guard let raw else { return false }
-        let accepted = gq_recv(raw, MonotonicClock.nowUS, bytes, count)
+        let accepted = gq_recv(raw, nowUS, bytes, count)
         if accepted {
-            stepAfterInput()
+            stepAfterInput(nowUS: nowUS)
         }
         return accepted
     }
 
-    func flush() {
-        guard let raw else { return }
-        let now = MonotonicClock.nowUS
-        while true {
-            let n = gq_poll_transmit(raw, now, txBuf, Self.txBufferSize)
-            if n == 0 { break }
-            sendPacket(txBuf, n)
+    /// Feeds one incoming packet without flushing or delivering app callbacks until
+    /// `finishReceiveBatch(nowUS:)` runs at the end of `UDPSocket.drainReadable()`.
+    /// During the handshake (or on close), steps immediately so server classification
+    /// and state transitions observe the packet right away.
+    @discardableResult
+    func receiveOnly(_ bytes: UnsafeMutablePointer<UInt8>, count: Int, nowUS: UInt64) -> Bool {
+        guard let raw else { return false }
+        let accepted = gq_recv(raw, nowUS, bytes, count)
+        if accepted {
+            if !notifiedEstablished || !notifiedConfirmed || gq_is_closed(raw) {
+                batchDirty = false
+                stepAfterInput(nowUS: nowUS)
+            } else {
+                batchDirty = true
+            }
         }
-        updateTimer()
+        return accepted
+    }
+
+    func finishReceiveBatch(nowUS: UInt64) {
+        guard batchDirty, raw != nil else { return }
+        batchDirty = false
+        stepAfterInput(nowUS: nowUS)
+    }
+
+    func flush(nowUS: UInt64 = MonotonicClock.nowUS) {
+        guard let raw else { return }
+        if let sock = socket {
+            while true {
+                let n = gq_poll_transmit(raw, nowUS, txBuf, Self.txBufferSize)
+                if n == 0 { break }
+                sock.send(txBuf, count: n, toAddress: &peerAddress)
+            }
+        }
+        updateTimer(nowUS: nowUS)
     }
 
     func closeAndFlush(app: Bool = true, error: UInt64 = 0, reason: String = "") {
@@ -788,9 +871,12 @@ final class RustQUICConnection: @unchecked Sendable {
     func invalidate() {
         protocolTimer?.cancel()
         protocolTimer = nil
+        scheduledDeadlineUS = .max
         keepAliveTimer?.cancel()
         keepAliveTimer = nil
         keepAliveArmed = false
+        batchDirty = false
+        socket = nil
         onEstablished = nil
         onConfirmed = nil
         onClosed = nil
@@ -804,7 +890,7 @@ final class RustQUICConnection: @unchecked Sendable {
         }
     }
 
-    private func stepAfterInput() {
+    private func stepAfterInput(nowUS: UInt64) {
         guard let raw else { return }
         if !notifiedEstablished && gq_is_established(raw) {
             notifiedEstablished = true
@@ -818,7 +904,7 @@ final class RustQUICConnection: @unchecked Sendable {
         guard self.raw != nil else { return }
         drainStreamsAndDatagrams()
         guard self.raw != nil else { return }
-        flush()
+        flush(nowUS: nowUS)
         guard self.raw != nil else { return }
         onAfterStep?()
         guard self.raw != nil else { return }
@@ -873,11 +959,20 @@ final class RustQUICConnection: @unchecked Sendable {
         onClosed?(info, reason)
     }
 
-    private func updateTimer() {
+    private func updateTimer(nowUS: UInt64) {
         guard let raw else { return }
         let deadline = gq_timeout(raw)
         if deadline == UInt64.max {
-            protocolTimer?.schedule(deadline: .distantFuture)
+            if scheduledDeadlineUS != .max {
+                scheduledDeadlineUS = .max
+                protocolTimer?.schedule(deadline: .distantFuture)
+            }
+            return
+        }
+        // Coalesce small forward deadline slides (PTO/idle moving slightly later on every
+        // ACK/send during a burst) so we don't pay a kernel kevent syscall per packet.
+        // Earlier deadlines always schedule immediately so ACK/loss timers never slip.
+        if scheduledDeadlineUS != .max && deadline >= scheduledDeadlineUS && deadline &- scheduledDeadlineUS <= 2_000 {
             return
         }
         let timer: any DispatchSourceTimer
@@ -892,8 +987,8 @@ final class RustQUICConnection: @unchecked Sendable {
             timer.resume()
             protocolTimer = timer
         }
-        let now = MonotonicClock.nowUS
-        let deltaUS = deadline > now ? deadline - now : 0
+        scheduledDeadlineUS = deadline
+        let deltaUS = deadline > nowUS ? deadline - nowUS : 0
         let clampedUS = Int(min(deltaUS, 60_000_000))
         let leewayUS = min(max(clampedUS / 4, 100), 1_000)
         timer.schedule(deadline: .now() + .microseconds(clampedUS), leeway: .microseconds(leewayUS))
@@ -901,8 +996,10 @@ final class RustQUICConnection: @unchecked Sendable {
 
     private func onTimerFired() {
         guard let raw else { return }
-        gq_on_timeout(raw, MonotonicClock.nowUS)
-        flush()
+        scheduledDeadlineUS = .max
+        let now = MonotonicClock.nowUS
+        gq_on_timeout(raw, now)
+        flush(nowUS: now)
         guard self.raw != nil else { return }
         onAfterStep?()
         guard self.raw != nil else { return }
