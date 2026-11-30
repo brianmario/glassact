@@ -72,6 +72,25 @@ pub fn expand_label(secret: &[u8], label: &[u8], context: &[u8], out: &mut [u8])
     expand(secret, &info[..n], out);
 }
 
+/// TLS 1.3's Derive-Secret (RFC 8446 §7.1): HKDF-Expand-Label with a 32-byte transcript hash.
+pub fn derive_secret(secret: &[u8; DIGEST_LEN], label: &[u8], transcript_hash: &[u8; DIGEST_LEN]) -> [u8; DIGEST_LEN] {
+    let mut out = [0u8; DIGEST_LEN];
+    expand_label(secret, label, transcript_hash, &mut out);
+    out
+}
+
+/// Constant-time equality for MACs and verify_data.
+pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut d = 0u8;
+    for (&x, &y) in a.iter().zip(b) {
+        d |= x ^ y;
+    }
+    core::hint::black_box(d) == 0
+}
+
 fn hkdf_label(label: &[u8], context: &[u8], len: usize, info: &mut [u8]) -> usize {
     const PREFIX: &[u8] = b"tls13 ";
     let full = PREFIX.len() + label.len();

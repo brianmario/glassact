@@ -1,8 +1,8 @@
-//! Loss detection and congestion control (RFC 9002), for the application packet-number space only:
-//! the spike has no handshake. Times are microseconds on the caller's clock.
+//! Loss detection and congestion control (RFC 9002), across all three QUIC v1 packet number
+//! spaces (Initial, Handshake, Application Data). Times are microseconds on the caller's clock.
 //!
-//! Left out for the spike: persistent congestion (§7.6), ECN, and pacing by the stack (the
-//! application paces its datagrams, as Glass Act's Host does, §4.9).
+//! Left out: persistent congestion (§7.6), ECN, and pacing by the stack (the application paces
+//! its datagrams, as Glass Act's Host does, DESIGN §4.9).
 
 use crate::frame::{AckRanges, Malformed};
 use std::collections::VecDeque;
@@ -11,13 +11,27 @@ pub const GRANULARITY_US: u64 = 1000;
 pub const INITIAL_RTT_US: u64 = 333_000;
 pub const PACKET_THRESHOLD: u64 = 3;
 
-/// Up to this many stream pieces ride in one packet.
+/// Up to this many stream/crypto pieces ride in one packet.
 pub const MAX_CHUNKS: usize = 4;
 
-/// A piece of stream data a packet carried, to resend if the packet is lost.
+/// Sentinel stream ID in `Chunk` for a space's CRYPTO stream.
+pub const STREAM_CRYPTO: u64 = u64::MAX;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Space {
+    Initial = 0,
+    Handshake = 1,
+    App = 2,
+}
+
+impl Space {
+    pub const ALL: [Space; 3] = [Space::Initial, Space::Handshake, Space::App];
+}
+
+/// A piece of STREAM or CRYPTO data a packet carried, to resend if the packet is lost.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Chunk {
-    pub stream: u8,
+    pub stream: u64,
     pub offset: u64,
     pub len: u32,
     pub fin: bool,
@@ -39,6 +53,9 @@ pub struct SentPacket {
     /// The window was full or nearly when it was sent, so its ACK may grow the window (§7.8).
     pub cwnd_limited: bool,
     pub has_datagram: bool,
+    pub has_handshake_done: bool,
+    pub max_data_sent: u64,
+    pub max_stream_data_sent: Option<(u64, u64)>,
     pub chunks: [Chunk; MAX_CHUNKS],
     pub n_chunks: u8,
     state: State,
@@ -58,6 +75,9 @@ impl SentPacket {
             ack_eliciting,
             cwnd_limited: false,
             has_datagram: false,
+            has_handshake_done: false,
+            max_data_sent: 0,
+            max_stream_data_sent: None,
             chunks: [Chunk::default(); MAX_CHUNKS],
             n_chunks: 0,
             state: State::InFlight,
@@ -156,7 +176,7 @@ impl Controller for NewReno {
 }
 
 /// A window from measured delivery rate, after BBRv1's startup and its steady window, without its
-/// pacing or probing cycles (exploratory, README gate 2):
+/// pacing or probing cycles (README gate 2, kept after gate 3):
 /// - the window grows on ACKs only while it's below `gain` × bandwidth × min RTT, so it tracks the
 ///   estimate instead of growing without bound;
 /// - the gain is 2.89 in startup, then 2 once the rate stopped growing 25 % a round for 3
@@ -285,27 +305,60 @@ impl Controller for DeliveryRate {
 
 /// What an ACK or a timeout did, for the connection to act on.
 pub trait Events {
-    fn acked(&mut self, p: &SentPacket);
-    fn lost(&mut self, p: &SentPacket);
+    fn acked(&mut self, space: Space, p: &SentPacket);
+    fn lost(&mut self, space: Space, p: &SentPacket);
 }
 
-pub struct Recovery<C> {
+struct SpaceRecovery {
     /// Packets from `sent.front().pn` on, one per number, in order.
     sent: VecDeque<SentPacket>,
     next_pn: u64,
-    pub largest_acked: Option<u64>,
+    largest_acked: Option<u64>,
+    loss_time: Option<u64>,
+    last_ack_eliciting: Option<u64>,
+    ack_eliciting_in_flight: u64,
+    bytes_in_flight: u64,
+    discarded: bool,
+}
+
+impl SpaceRecovery {
+    fn new(cap: usize) -> Self {
+        SpaceRecovery {
+            sent: VecDeque::with_capacity(cap),
+            next_pn: 0,
+            largest_acked: None,
+            loss_time: None,
+            last_ack_eliciting: None,
+            ack_eliciting_in_flight: 0,
+            bytes_in_flight: 0,
+            discarded: false,
+        }
+    }
+
+    fn index(&self, pn: u64) -> Option<usize> {
+        let front = self.sent.front()?.pn;
+        (pn >= front && pn < self.next_pn).then(|| (pn - front) as usize)
+    }
+
+    fn trim(&mut self) {
+        while self.sent.front().is_some_and(|p| p.state != State::InFlight) {
+            self.sent.pop_front();
+        }
+    }
+}
+
+pub struct Recovery<C> {
+    spaces: [SpaceRecovery; 3],
     pub latest_rtt: u64,
     pub smoothed_rtt: u64,
     pub rttvar: u64,
     pub min_rtt: u64,
     has_rtt: bool,
-    loss_time: Option<u64>,
     pub pto_count: u32,
-    last_ack_eliciting: Option<u64>,
-    ack_eliciting_in_flight: u64,
     pub bytes_in_flight: u64,
     /// The peer's max_ack_delay, µs.
     pub max_ack_delay: u64,
+    pub handshake_confirmed: bool,
     pub cc: C,
     pub lost_packets: u64,
     delivered: u64,
@@ -316,20 +369,20 @@ pub struct Recovery<C> {
 impl<C: Controller> Recovery<C> {
     pub fn new(cc: C, max_ack_delay: u64) -> Self {
         Recovery {
-            sent: VecDeque::with_capacity(16 * 1024),
-            next_pn: 0,
-            largest_acked: None,
+            spaces: [
+                SpaceRecovery::new(16),
+                SpaceRecovery::new(16),
+                SpaceRecovery::new(16 * 1024),
+            ],
             latest_rtt: 0,
             smoothed_rtt: INITIAL_RTT_US,
             rttvar: INITIAL_RTT_US / 2,
             min_rtt: 0,
             has_rtt: false,
-            loss_time: None,
             pto_count: 0,
-            last_ack_eliciting: None,
-            ack_eliciting_in_flight: 0,
             bytes_in_flight: 0,
             max_ack_delay,
+            handshake_confirmed: false,
             cc,
             lost_packets: 0,
             delivered: 0,
@@ -338,8 +391,16 @@ impl<C: Controller> Recovery<C> {
         }
     }
 
-    pub fn next_pn(&self) -> u64 {
-        self.next_pn
+    pub fn next_pn(&self, space: Space) -> u64 {
+        self.spaces[space as usize].next_pn
+    }
+
+    pub fn largest_acked(&self, space: Space) -> Option<u64> {
+        self.spaces[space as usize].largest_acked
+    }
+
+    pub fn is_discarded(&self, space: Space) -> bool {
+        self.spaces[space as usize].discarded
     }
 
     /// Bytes the window has room for.
@@ -347,42 +408,67 @@ impl<C: Controller> Recovery<C> {
         self.cc.window().saturating_sub(self.bytes_in_flight)
     }
 
-    pub fn on_sent(&mut self, mut p: SentPacket) {
-        debug_assert_eq!(p.pn, self.next_pn);
+    pub fn on_sent(&mut self, space: Space, mut p: SentPacket) {
+        let sp = &mut self.spaces[space as usize];
+        debug_assert!(!sp.discarded);
+        debug_assert_eq!(p.pn, sp.next_pn);
         if self.bytes_in_flight == 0 {
-            // Nothing in flight: a sample's send interval starts now.
             self.first_sent_time = p.time;
             self.delivered_time = p.time;
         }
         p.delivered = self.delivered;
         p.delivered_time = self.delivered_time;
         p.first_sent_time = self.first_sent_time;
-        self.next_pn += 1;
+        sp.next_pn += 1;
+        sp.bytes_in_flight += p.size as u64;
         self.bytes_in_flight += p.size as u64;
         if p.ack_eliciting {
-            self.last_ack_eliciting = Some(p.time);
-            self.ack_eliciting_in_flight += 1;
+            sp.last_ack_eliciting = Some(p.time);
+            sp.ack_eliciting_in_flight += 1;
         }
-        self.sent.push_back(p);
+        sp.sent.push_back(p);
     }
 
-    fn index(&self, pn: u64) -> Option<usize> {
-        let front = self.sent.front()?.pn;
-        (pn >= front && pn < self.next_pn).then(|| (pn - front) as usize)
+    /// Discards a packet number space once its keys are discarded (RFC 9002 §A.11).
+    pub fn discard_space(&mut self, space: Space) {
+        let sp = &mut self.spaces[space as usize];
+        if sp.discarded {
+            return;
+        }
+        self.bytes_in_flight = self.bytes_in_flight.saturating_sub(sp.bytes_in_flight);
+        sp.bytes_in_flight = 0;
+        sp.ack_eliciting_in_flight = 0;
+        sp.sent.clear();
+        sp.loss_time = None;
+        sp.last_ack_eliciting = None;
+        sp.discarded = true;
+        self.pto_count = 0;
     }
 
-    /// Processes an ACK frame (§A.7). `ack_delay` is already scaled to µs.
-    pub fn on_ack(&mut self, now: u64, ack: &AckRanges, ack_delay: u64, ev: &mut impl Events) -> Result<(), Malformed> {
-        if ack.largest >= self.next_pn {
+    /// Processes an ACK frame in `space` (RFC 9002 §A.7). `ack_delay` is already scaled to µs.
+    pub fn on_ack(
+        &mut self,
+        space: Space,
+        now: u64,
+        ack: &AckRanges,
+        ack_delay: u64,
+        ev: &mut impl Events,
+    ) -> Result<(), Malformed> {
+        let sidx = space as usize;
+        if self.spaces[sidx].discarded {
+            return Ok(());
+        }
+        if ack.largest >= self.spaces[sidx].next_pn {
             return Err(Malformed);
         }
-        self.largest_acked = Some(self.largest_acked.map_or(ack.largest, |l| l.max(ack.largest)));
-        let mut newly_largest: Option<(u64, u64, bool)> = None; // pn, time, ack-eliciting
+        let sp = &mut self.spaces[sidx];
+        sp.largest_acked = Some(sp.largest_acked.map_or(ack.largest, |l| l.max(ack.largest)));
+        let mut newly_largest: Option<(u64, u64, bool)> = None;
         let mut sample_from: Option<SentPacket> = None;
         let mut any_eliciting = false;
         for range in ack.iter() {
             let (lo, hi) = range?;
-            let Some(front) = self.sent.front().map(|p| p.pn) else {
+            let Some(front) = sp.sent.front().map(|p| p.pn) else {
                 break;
             };
             let lo = lo.max(front);
@@ -391,15 +477,16 @@ impl<C: Controller> Recovery<C> {
             }
             for pn in lo..=hi {
                 let i = (pn - front) as usize;
-                let p = &mut self.sent[i];
+                let p = &mut sp.sent[i];
                 if p.state != State::InFlight {
                     continue;
                 }
                 p.state = State::Acked;
                 let p = *p;
+                sp.bytes_in_flight -= p.size as u64;
                 self.bytes_in_flight -= p.size as u64;
                 if p.ack_eliciting {
-                    self.ack_eliciting_in_flight -= 1;
+                    sp.ack_eliciting_in_flight -= 1;
                     any_eliciting = true;
                 }
                 if newly_largest.is_none_or(|(l, _, _)| pn > l) {
@@ -408,19 +495,25 @@ impl<C: Controller> Recovery<C> {
                 if p.size > 0 {
                     self.delivered += p.size as u64;
                     self.delivered_time = now;
-                    if sample_from.is_none_or(|q| p.time >= q.time) {
+                    if space == Space::App && sample_from.is_none_or(|q| p.time >= q.time) {
                         sample_from = Some(p);
                     }
                 }
                 self.cc.on_acked(now, &p);
-                ev.acked(&p);
+                ev.acked(space, &p);
             }
         }
         if let Some((pn, time, eliciting)) = newly_largest
             && pn == ack.largest
-            && eliciting
+            && (eliciting || any_eliciting)
         {
-            self.update_rtt(now.saturating_sub(time), ack_delay);
+            // RFC 9002 §5.3: ack_delay only applies to 1-RTT after handshake confirmation.
+            let effective_delay = if space == Space::App && self.handshake_confirmed {
+                ack_delay
+            } else {
+                0
+            };
+            self.update_rtt(now.saturating_sub(time), effective_delay);
         }
         if let Some(p) = sample_from {
             self.first_sent_time = p.time;
@@ -439,12 +532,12 @@ impl<C: Controller> Recovery<C> {
             }
         }
         if newly_largest.is_some() {
-            self.detect_lost(now, ev);
+            self.detect_lost(space, now, ev);
             if any_eliciting {
                 self.pto_count = 0;
             }
         }
-        self.trim();
+        self.spaces[sidx].trim();
         Ok(())
     }
 
@@ -468,34 +561,36 @@ impl<C: Controller> Recovery<C> {
         self.smoothed_rtt = (7 * self.smoothed_rtt + adjusted) / 8;
     }
 
-    fn detect_lost(&mut self, now: u64, ev: &mut impl Events) {
-        self.loss_time = None;
-        let Some(largest) = self.largest_acked else { return };
+    fn detect_lost(&mut self, space: Space, now: u64, ev: &mut impl Events) {
+        let sp = &mut self.spaces[space as usize];
+        sp.loss_time = None;
+        let Some(largest) = sp.largest_acked else { return };
         let delay = (9 * self.latest_rtt.max(self.smoothed_rtt) / 8).max(GRANULARITY_US);
         let lost_before = now.saturating_sub(delay);
         let mut lost_largest_time: Option<u64> = None;
-        let Some(end) = self.index(largest) else { return };
+        let Some(end) = sp.index(largest) else { return };
         for i in 0..=end {
-            let p = &mut self.sent[i];
+            let p = &mut sp.sent[i];
             if p.state != State::InFlight {
                 continue;
             }
             if p.time <= lost_before || largest >= p.pn + PACKET_THRESHOLD {
                 p.state = State::Lost;
                 let p = *p;
+                sp.bytes_in_flight -= p.size as u64;
                 self.bytes_in_flight -= p.size as u64;
                 if p.ack_eliciting {
-                    self.ack_eliciting_in_flight -= 1;
+                    sp.ack_eliciting_in_flight -= 1;
                 }
                 self.lost_packets += 1;
                 if p.size > 0 {
                     // Only in-flight packets make a loss event (§B.8); a lost ACK-only packet doesn't.
                     lost_largest_time = Some(p.time);
                 }
-                ev.lost(&p);
+                ev.lost(space, &p);
             } else {
                 let t = p.time + delay;
-                self.loss_time = Some(self.loss_time.map_or(t, |l| l.min(t)));
+                sp.loss_time = Some(sp.loss_time.map_or(t, |l| l.min(t)));
             }
         }
         if let Some(t) = lost_largest_time {
@@ -503,42 +598,111 @@ impl<C: Controller> Recovery<C> {
         }
     }
 
-    /// Drops resolved packets off the front.
-    fn trim(&mut self) {
-        while self.sent.front().is_some_and(|p| p.state != State::InFlight) {
-            self.sent.pop_front();
-        }
-    }
-
     pub fn pto_period(&self) -> u64 {
         self.smoothed_rtt + (4 * self.rttvar).max(GRANULARITY_US) + self.max_ack_delay
     }
 
-    /// When the loss-detection timer fires, if it's armed (§6.2, §A.8).
-    pub fn timeout(&self) -> Option<u64> {
-        if let Some(t) = self.loss_time {
-            return Some(t);
+    fn earliest_loss_time(&self) -> Option<(u64, Space)> {
+        let mut best: Option<(u64, Space)> = None;
+        for space in Space::ALL {
+            let sp = &self.spaces[space as usize];
+            if sp.discarded {
+                continue;
+            }
+            if let Some(t) = sp.loss_time
+                && best.is_none_or(|(bt, _)| t < bt)
+            {
+                best = Some((t, space));
+            }
         }
-        if self.ack_eliciting_in_flight == 0 {
+        best
+    }
+
+    fn pto_time_and_space(&self, is_client: bool, has_handshake_keys: bool) -> Option<(u64, Space)> {
+        let base = self.smoothed_rtt + (4 * self.rttvar).max(GRANULARITY_US);
+        let shift = self.pto_count.min(16);
+        let total_eliciting: u64 = self
+            .spaces
+            .iter()
+            .filter(|s| !s.discarded)
+            .map(|s| s.ack_eliciting_in_flight)
+            .sum();
+        if total_eliciting == 0 {
+            // RFC 9002 §6.2.2.1: client with unconfirmed handshake arms PTO even with nothing in
+            // flight so it can unblock an amplification-limited server.
+            if is_client && !self.handshake_confirmed {
+                let s = if has_handshake_keys && !self.spaces[Space::Handshake as usize].discarded {
+                    Space::Handshake
+                } else if !self.spaces[Space::Initial as usize].discarded {
+                    Space::Initial
+                } else {
+                    return None;
+                };
+                if let Some(last) = self.spaces[s as usize].last_ack_eliciting {
+                    return Some((last + (base << shift), s));
+                }
+            }
             return None;
         }
-        let last = self.last_ack_eliciting?;
-        Some(last + (self.pto_period() << self.pto_count.min(16)))
-    }
-
-    /// Fires the timer. Returns true for a PTO: the caller sends one or two ack-eliciting probes.
-    pub fn on_timeout(&mut self, now: u64, ev: &mut impl Events) -> bool {
-        if self.loss_time.is_some() {
-            self.detect_lost(now, ev);
-            self.trim();
-            return false;
+        let mut best: Option<(u64, Space)> = None;
+        for space in Space::ALL {
+            let sp = &self.spaces[space as usize];
+            if sp.discarded || sp.ack_eliciting_in_flight == 0 {
+                continue;
+            }
+            // RFC 9002 §6.2.1: never arm PTO for App space until handshake is confirmed.
+            if space == Space::App && !self.handshake_confirmed {
+                continue;
+            }
+            let Some(last) = sp.last_ack_eliciting else {
+                continue;
+            };
+            let dur = base + if space == Space::App { self.max_ack_delay } else { 0 };
+            let t = last + (dur << shift);
+            if best.is_none_or(|(bt, _)| t < bt) {
+                best = Some((t, space));
+            }
         }
-        self.pto_count += 1;
-        true
+        best
     }
 
-    /// The oldest unacknowledged packet still in flight, for a PTO probe to resend.
-    pub fn oldest_in_flight(&self) -> Option<&SentPacket> {
-        self.sent.iter().find(|p| p.state == State::InFlight && p.n_chunks > 0)
+    /// When the loss-detection timer fires, if armed (RFC 9002 §6.2, §A.8).
+    pub fn timeout(&self, is_client: bool, has_handshake_keys: bool) -> Option<u64> {
+        if let Some((t, _)) = self.earliest_loss_time() {
+            return Some(t);
+        }
+        self.pto_time_and_space(is_client, has_handshake_keys).map(|(t, _)| t)
+    }
+
+    /// Fires the timer. Returns `Some(space)` for a PTO: caller sends 1–2 probes in `space`.
+    pub fn on_timeout(
+        &mut self,
+        now: u64,
+        is_client: bool,
+        has_handshake_keys: bool,
+        ev: &mut impl Events,
+    ) -> Option<Space> {
+        if let Some((t, space)) = self.earliest_loss_time() {
+            if t <= now {
+                self.detect_lost(space, now, ev);
+                self.spaces[space as usize].trim();
+            }
+            return None;
+        }
+        if let Some((t, space)) = self.pto_time_and_space(is_client, has_handshake_keys)
+            && t <= now
+        {
+            self.pto_count += 1;
+            return Some(space);
+        }
+        None
+    }
+
+    /// The oldest unacknowledged packet still in flight in `space` carrying re-sendable state, for a PTO probe.
+    pub fn oldest_in_flight(&self, space: Space) -> Option<&SentPacket> {
+        self.spaces[space as usize].sent.iter().find(|p| {
+            p.state == State::InFlight
+                && (p.n_chunks > 0 || p.has_handshake_done || p.max_data_sent > 0 || p.max_stream_data_sent.is_some())
+        })
     }
 }

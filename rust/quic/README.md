@@ -71,10 +71,17 @@ Each gate is a go/no-go; the next starts only if this one passes.
    sign-off first, AGENTS.md).
    - **Key update is required here** (RFC 9001 §6.1, §6.6). AES-GCM's confidentiality limit is 2^23
      packets per key, about 3 minutes at 50 MB/s of 1150 B datagrams.
+   - **Implemented (2026-11-29):** QUIC v1 Initial/Handshake/1-RTT packet spaces, coalesced packets,
+     CRYPTO frames, transport parameters (RFC 9000 §18.2 + RFC 9221 `max_datagram_frame_size`),
+     connection & stream flow control (`MAX_DATA` / `MAX_STREAM_DATA`), peer CID tracking, TLS 1.3
+     (`TLS_AES_128_GCM_SHA256`, `secp256r1` with `HelloRetryRequest`, `ecdsa_secp256r1_sha256`),
+     mutual auth with X.509 P-256 SPKI key IDs (§13) over caller `Crypto` callbacks, RFC 9001 §6 key
+     updates (automatic before 2^23 packets + explicit + peer-initiated), and a 5-case both-ways
+     interop oracle (`tests/interop/oracle.swift` + `examples/interop.rs`) passing against Apple's
+     `Network.framework` QUIC on arm64 and x86_64. Waiting on owner sign-off for one-connection
+     negotiation before `GlassActTransport` wiring.
 
-Left out until gate 4 at least: Retry, connection migration, PMTU discovery, 0-RTT, version
-negotiation beyond v1. The spike also skips flow-control frames (fixed large limits) and connection
-ID management.
+Left out: Retry, connection migration, PMTU discovery, 0-RTT, version negotiation beyond v1.
 
 ## Rules
 
@@ -82,7 +89,7 @@ As `rust/av1`'s: std only, no crates; safe Rust by default, with `unsafe` for SI
 the C API, each block with a `// SAFETY:` comment; a scalar reference for every SIMD path, held to it
 by a test; no per-packet heap allocation (buffers live in long-lived structs); `cargo fmt`
 (max_width 120) and `cargo clippy --release`. Crypto is held to published vectors (RFC 9001
-Appendix A, RFC 4231, NIST GCM) and to CryptoKit on random inputs.
+Appendix A, RFC 8448 §3, RFC 4231, NIST GCM) and to CryptoKit on random inputs.
 
 If this crate is ever linked into the package, it can't be a second Rust static library next to
 `libglassact_av1.a`: two Rust staticlibs in one binary each carry std and collide. It would become
@@ -92,6 +99,10 @@ a path dependency of one umbrella staticlib instead.
 
 ```sh
 cargo test --release --manifest-path rust/quic/Cargo.toml
+cargo test --release --manifest-path rust/quic/Cargo.toml --no-default-features
+cargo test --release --manifest-path rust/quic/Cargo.toml --target x86_64-apple-darwin
+cargo build --release --manifest-path rust/quic/Cargo.toml --features apple-crypto --example interop
+swift rust/quic/tests/interop/oracle.swift rust/quic/target/release/examples/interop     # gate 4 interop oracle
 cargo run --release --manifest-path rust/quic/Cargo.toml --example floor -- recv 47300 &   # gate 1
 cargo run --release --manifest-path rust/quic/Cargo.toml --example floor -- send 127.0.0.1:47300
 ```
