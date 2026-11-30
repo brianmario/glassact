@@ -1,13 +1,13 @@
 #!/bin/sh
-# Builds the Rust AV1 library (rust/av1) that the package's AV1 targets link, always optimized
-# (debug Swift builds link it too):
-#   scripts/build-rust              this Mac's architecture → .build/rust/libglassact_av1.a
+# Builds Glass Act's umbrella Rust static library (rust/native: rust/av1 + rust/quic) that the
+# package links, always optimized (debug Swift builds link it too):
+#   scripts/build-rust              this Mac's architecture → .build/rust/libglassact_rust.a
 #   scripts/build-rust --universal  arm64 + x86_64 (CI, the Intel build) → the same file
 #   scripts/build-rust --xcode [--shaders]
 #                                   from an app target's run-script phase: Xcode's PLATFORM_NAME
-#                                   and ARCHS. macOS → .build/rust/libglassact_av1.a, as above;
-#                                   iPadOS and its Simulator → .build/rust/<platform>/ (AV1Core's
-#                                   -L for iOS). --shaders also copies the AV1 encoder's kernel
+#                                   and ARCHS. macOS → .build/rust/libglassact_rust.a, as above;
+#                                   iPadOS and its Simulator → .build/rust/<platform>/ (the -L
+#                                   for iOS). --shaders also copies the AV1 encoder's kernel
 #                                   sources into the app's Resources/AV1Shaders (AV1ShaderSource),
 #                                   and, where the Metal toolchain is installed, compiles them into
 #                                   metallibs under .build/rust/metallib/check: a check that they
@@ -22,7 +22,8 @@
 # runs it in each app target (Apps/GlassActApps.xcodeproj), so the apps need nothing else.
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
-manifest="$root/rust/av1/Cargo.toml"
+manifest="$root/rust/native/Cargo.toml"
+av1_manifest="$root/rust/av1/Cargo.toml"
 out="$root/.build/rust"
 # Xcode's run scripts get a minimal PATH, without rustup's.
 PATH="$PATH:${CARGO_HOME:-$HOME/.cargo}/bin"
@@ -74,14 +75,14 @@ build_for() {
         t=$(rust_target "$platform" "$arch")
         rustup target list --installed 2>/dev/null | grep -qx "$t" || rustup target add "$t"
         cargo_clean build --quiet --release --manifest-path "$manifest" --target "$t"
-        libs="$libs $root/rust/av1/target/$t/release/libglassact_av1.a"
+        libs="$libs $root/rust/native/target/$t/release/libglassact_rust.a"
     done
     # shellcheck disable=SC2086
     set -- $libs
     if [ $# -eq 1 ]; then
         install_lib "$1" "$dest"
     else
-        lipo_out="$out/libglassact_av1.lipo.$$"
+        lipo_out="$out/libglassact_rust.lipo.$$"
         mkdir -p "$out"
         xcrun lipo -create -output "$lipo_out" "$@"
         install_lib "$lipo_out" "$dest"
@@ -118,7 +119,7 @@ build_metallibs() {
     : > "$work/sys/stddef.h"
     printf '#include <metal_stdlib>\nusing namespace metal;\n#define NULL nullptr\n' > "$work/prelude.h"
     host=$(rustc -vV | sed -n 's/^host: //p')
-    cargo_clean run --quiet --release --manifest-path "$manifest" --target "$host" --example tables_msl \
+    cargo_clean run --quiet --release --manifest-path "$av1_manifest" --target "$host" --example tables_msl \
         -- "$work/gen/av1enc_tables.h.$$"
     install_lib "$work/gen/av1enc_tables.h.$$" "$work/gen/av1enc_tables.h"
     rm -f "$work/gen/av1enc_tables.h.$$"
@@ -171,13 +172,13 @@ build_metallibs() {
 
 case "${1:-}" in
     --universal)
-        build_for macosx "arm64 x86_64" "$out/libglassact_av1.a"
+        build_for macosx "arm64 x86_64" "$out/libglassact_rust.a"
         ;;
     --xcode)
         : "${PLATFORM_NAME:?build-rust --xcode: run from an Xcode build phase} ${ARCHS:?}"
         case "$PLATFORM_NAME" in
-            macosx) build_for macosx "$ARCHS" "$out/libglassact_av1.a" ;;
-            *) build_for "$PLATFORM_NAME" "$ARCHS" "$out/$PLATFORM_NAME/libglassact_av1.a" ;;
+            macosx) build_for macosx "$ARCHS" "$out/libglassact_rust.a" ;;
+            *) build_for "$PLATFORM_NAME" "$ARCHS" "$out/$PLATFORM_NAME/libglassact_rust.a" ;;
         esac
         if [ "${2:-}" = "--shaders" ]; then
             : "${TARGET_BUILD_DIR:?} ${UNLOCALIZED_RESOURCES_FOLDER_PATH:?}"
@@ -203,7 +204,7 @@ case "${1:-}" in
         ;;
     "")
         cargo build --quiet --release --manifest-path "$manifest"
-        install_lib "$root/rust/av1/target/release/libglassact_av1.a" "$out/libglassact_av1.a"
+        install_lib "$root/rust/native/target/release/libglassact_rust.a" "$out/libglassact_rust.a"
         ;;
     *)
         echo "usage: scripts/build-rust [--universal | --xcode [--shaders] | --copy-shaders <dir> | --metallib <dir> | --metallib-debug <dir>]" >&2

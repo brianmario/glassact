@@ -1249,65 +1249,53 @@ protocol GlassActTransport: AnyObject {
 }
 ```
 
-**`QUICTransport`** (Network.framework). The ALPN is `glassact`, on two QUIC
-tunnels:
-- **Control tunnel:** an `NWConnectionGroup` on `port` (default 4433).
-  - The host extracts the control stream and sends HELLO first.
-  - The host also opens the video stream (preamble `0x56`) in this group.
-  - Limits: 64 bidirectional streams, 64 MiB of connection data, 24 MiB per
-    stream.
-- **Datagram tunnel:** a separate datagram-only QUIC connection on `port + 1`.
-  - It requests `maxDatagramFrameSize = 1400`; the effective value is read
-    back once the tunnel is ready (1200 until then).
-  - The datagrams are paced (§4.9).
+**`QUICTransport`** (`rust/quic`, linked via `GlassActQUICC` / `libglassact_rust.a`,
+over POSIX UDP sockets, keeping asymmetric P-256 ECDH/ECDSA on Apple CryptoKit +
+Security.framework so Secure Enclave and keychain identities stay native).
+Negotiation is additive (§12):
+- **One connection (`glassact-2` ALPN, default between new peers):** a single QUIC v1
+  connection on `port` (default 4433) carries everything:
+  - The host opens the control stream (bidirectional, `Control` priority — bypasses
+    the congestion-window reserve) and sends HELLO first.
+  - The host opens the video stream lazily on `sendVideo` (bidirectional, `Normal`
+    priority, preamble `0x56` `'V'`, bidirectional so older Apple `NWConnectionGroup`
+    viewers with 0 uni-stream credit accept it too).
+  - Tile records ride RFC 9221 `DATAGRAM` frames on the same connection, paced by
+    the sender token bucket (§4.9) and gated by `DeliveryRate` congestion window
+    room above the control reserve.
+  - Limits: 64 bidirectional streams, 64 MiB of connection data, 24 MiB per stream,
+    `maxDatagramFrameSize = 1400` (1200 B default payload until peer params land).
+  - Automatic RFC 9001 §6 key updates rotate 1-RTT keys before AES-128-GCM's $2^{23}$
+    packet confidentiality limit.
+- **Legacy two-tunnel fallback (`glassact` ALPN, interop with older releases on
+  `Network.framework`):** when either peer only offers `glassact`, the session runs
+  on two tunnels — `port` for control + video streams, and `port + 1` for datagrams.
+  The server pairs the two tunnels by the viewer's address, or, under mutual TLS, by
+  the viewer key both present (#164).
 
-**Classification:** a control tunnel's ALPN is only known once its handshake
-completes, so the server starts each accepted tunnel and decides when it's
-ready:
-- `glassact` → a session. Only a classified session may displace one that
-  is still establishing, so a dial refused at TLS can't cancel a viewer
-  mid-connect.
+**Classification:** a connection's ALPN is only known once its handshake completes,
+so `QUICServer` runs the handshake on `port` (demuxing concurrent connections by
+QUIC DCID) and classifies once established:
+- `glassact-2` → a one-connection session (immediately ready once confirmed).
+- `glassact` → a legacy two-tunnel session (waits for the `port + 1` datagram
+  tunnel). Only a classified session may displace one that is still establishing,
+  so a dial refused at TLS can't cancel a viewer mid-connect.
 - `glassact-signin` → one sign-in exchange (§3.9), at most 4 at once. It is
-  never handed to the session code.
+  never handed to the session code. `SignInClient` continues to interoperate with it.
 - anything else → closed.
 
-The group's handlers are set once at accept and route to the group's current
-owner. Swapping a handler can lose an event that was already queued for the
-old one: a datagram tunnel parked until its control tunnel is classified
-re-checks its state after the hand-off for the same reason.
-
-**Pairing:** the server matches a datagram tunnel to its control tunnel by the
-viewer's address, or, under mutual TLS, by the viewer key both present. A
-Viewer dials the host's `.local` name once per tunnel, and each races the
-name's addresses on its own, so control can come over IPv6 and datagrams over
-IPv4. Paired by address alone, such a session never got its datagram tunnel
-and failed at the 10 s establishment timeout, and the Viewer's retry
-connected (#164). A datagram tunnel from another address waits, parked, until
-its handshake shows the key.
-
-Both tunnels:
-- run full mutual TLS with the same identities (§13);
-- idle out after 30 s, with QUIC keepalives every 5 s and a 10 s
+All connections:
+- run full mutual TLS with the same SPKI key IDs (§13);
+- idle out after 30 s, with QUIC keepalives (PING) every 5 s and a 10 s
   establishment timeout.
 
-Why two tunnels instead of one: the transport is built on the
-`NWConnectionGroup` API, which doesn't document QUIC datagrams alongside
-streams. Extracting a datagram flow from a group fails (ENETDOWN in 2026-09;
-stuck preparing on macOS 27.2) unless the group's own options advertise a
-datagram frame size: then it works on macOS 27.2, untested on older systems,
-but under loss its one congestion controller let datagrams hold up the
-control stream by seconds, where two tunnels kept control near the path's
-round trip (BENCHMARKS "One QUIC tunnel spike on macOS 27"). The `NetworkConnection`
-API does model both, but its datagram send is async-only, with no batch or
-idempotent send, and costs 3–4× the Host CPU per datagram (same entry, and
-"`NetworkConnection<QUIC>` spike"), so the pixel path stays on the group
-API. **Issue #10** tracks moving to one tunnel (one port, one handshake, no
-tunnel pairing). The details are in the `## Deviations` note at the top of
-`QUICTransport.swift`.
+(Previously the transport ran on Apple's `NWConnectionGroup` / two-tunnel
+workaround — see `BENCHMARKS.md` "One QUIC tunnel spike on macOS 27" and
+"`NetworkConnection<QUIC>` spike" — tracked by issue #10.)
 
 Tile records over QUIC streams (one stream per batch) stall under 1–3 %
-random loss, so tile records stay on datagrams. Issue #10 tracks whether to
-revisit them (BENCHMARKS "PROTOTYPE: tile records over QUIC streams").
+random loss, so tile records stay on datagrams (BENCHMARKS "PROTOTYPE: tile
+records over QUIC streams").
 
 **`InProcTransport`** (tests and bench) has the same interface and runs in
 process. It adds deterministic, seeded fault injection: drop %, dup %,
@@ -1426,7 +1414,8 @@ Sources/
   GlassActShare/           sharing: ScreenCapture (lifecycle, recovery), SCK backend, latest slot
   GlassActSync/ …SyncC/    Mutex and Atomic for the macOS 14.4 floor (Synchronization's are 15+)
   AV1Core/ AV1Encoder/     the AV1 code's C API and the kernels' shared headers; implemented by
-                           rust/av1 (scripts/build-rust → .build/rust/libglassact_av1.a)
+                           rust/av1 (linked via rust/native → .build/rust/libglassact_rust.a)
+  GlassActQUICC/           the QUIC v1 transport C API; implemented by rust/quic (same archive)
   GlassActAV1/             the Metal AV1 encoder and the hybrid (AV1HybridEncoder), kernels in Shaders/
   GlassActHybridVideo/     the hybrid as the Host's AV1 (HybridRegionEncoder), HostVideoEncoders
   GlassActAV1Decode/       Glass Act's AV1 decoder as a Viewer's (OwnAV1RegionDecoder),
@@ -1441,6 +1430,8 @@ Tests/                     WireTests CodecTests CoreTests TransportTests Session
 ThirdParty/libwebp/        vendored, BSD-3 (VP8L encode/decode)
 ThirdParty/libaom/         vendored, BSD-2, arm64 only (AV1 realtime encode, kept unused; decode for tests)
 rust/av1/                  the AV1 CPU code (std only), a port of av1gpu (BSD-2)
+rust/quic/                 Glass Act's own QUIC v1 + TLS 1.3 transport (std only, §6)
+rust/native/               umbrella staticlib merging rust/av1 + rust/quic into libglassact_rust.a
 scripts/vendor-libaom      re-vendors libaom from a checkout
 Apps/GlassActApps.xcodeproj
   Host/                    menu-bar app: capture, input, approvals, agents policy

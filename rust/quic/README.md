@@ -78,8 +78,12 @@ Each gate is a go/no-go; the next starts only if this one passes.
      mutual auth with X.509 P-256 SPKI key IDs (§13) over caller `Crypto` callbacks, RFC 9001 §6 key
      updates (automatic before 2^23 packets + explicit + peer-initiated), and a 5-case both-ways
      interop oracle (`tests/interop/oracle.swift` + `examples/interop.rs`) passing against Apple's
-     `Network.framework` QUIC on arm64 and x86_64. Waiting on owner sign-off for one-connection
-     negotiation before `GlassActTransport` wiring.
+     `Network.framework` QUIC on arm64 and x86_64.
+   - **Wired into `GlassActTransport` (2026-11-29):** merged with `rust/av1` in umbrella staticlib
+     `rust/native` (`libglassact_rust.a`), bridged through `Sources/GlassActQUICC` +
+     `Sources/GlassActTransport/{RustQUIC,QUICTransport}.swift`. Negotiates `glassact-2` (one QUIC
+     connection) between new peers and falls back to `glassact` + `port + 1` for released
+     `Network.framework` peers (`QUICCompatTests`).
 
 Left out: Retry, connection migration, PMTU discovery, 0-RTT, version negotiation beyond v1.
 
@@ -91,9 +95,8 @@ by a test; no per-packet heap allocation (buffers live in long-lived structs); `
 (max_width 120) and `cargo clippy --release`. Crypto is held to published vectors (RFC 9001
 Appendix A, RFC 8448 §3, RFC 4231, NIST GCM) and to CryptoKit on random inputs.
 
-If this crate is ever linked into the package, it can't be a second Rust static library next to
-`libglassact_av1.a`: two Rust staticlibs in one binary each carry std and collide. It would become
-a path dependency of one umbrella staticlib instead.
+Linked into the Swift package through `rust/native` (`libglassact_rust.a`) alongside `rust/av1` so
+both crates share one Rust `std`.
 
 ## Building and testing
 

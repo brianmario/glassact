@@ -1,12 +1,13 @@
 default: test
 
-# The Rust AV1 library the package links (.build/rust/libglassact_av1.a)
+# The umbrella Rust library the package links (.build/rust/libglassact_rust.a: rust/av1 + rust/quic)
 rust:
     scripts/build-rust
 
-# Rust tests: the crate's own, including the snapshots that pin its outputs
+# Rust tests: both crates (rust/av1 snapshots + rust/quic protocol/handshake/sim)
 test-rust:
     cargo test --release --manifest-path rust/av1/Cargo.toml
+    cargo test --release --all-features --manifest-path rust/quic/Cargo.toml
 
 # Run all package tests
 test: rust
@@ -42,7 +43,7 @@ release *SCHEMES="Viewer Host":
     Apps/release.sh {{SCHEMES}}
 
 # The glassact CLI (agents, scripting, MCP) → ~/.local/bin/glassact
-install-cli:
+install-cli: rust
     swift build -c release --product glassact
     mkdir -p ~/.local/bin
     rm -f ~/.local/bin/glassact  # a fresh file: overwriting a signed binary in place gets it killed

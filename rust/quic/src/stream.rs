@@ -43,6 +43,10 @@ impl SendStream {
     pub fn stop(&mut self) {
         self.stopped = true;
         self.retx.clear();
+        self.acked.clear();
+        self.buf.clear();
+        self.base = self.written;
+        self.buf_start = self.written;
     }
 
     pub fn has_data(&self) -> bool {
@@ -107,6 +111,9 @@ impl SendStream {
     }
 
     pub fn on_acked(&mut self, offset: u64, len: u64) {
+        if self.stopped {
+            return;
+        }
         self.acked.insert(offset, offset + len);
         if let Some((s, e)) = self.acked.first()
             && s <= self.base
@@ -205,6 +212,10 @@ impl RecvStream {
         self.max_recv = self.max_recv.max(final_size);
         self.fin_at = Some(final_size);
         self.reset = true;
+        self.buf.clear();
+        self.received.clear();
+        self.start = final_size;
+        self.read = final_size;
         Ok(delta)
     }
 
@@ -245,6 +256,10 @@ impl RecvStream {
 
     pub fn finished(&self) -> bool {
         self.reset || self.fin_at == Some(self.read)
+    }
+
+    pub fn was_reset(&self) -> bool {
+        self.reset
     }
 }
 

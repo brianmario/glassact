@@ -475,3 +475,84 @@ fn hostile_datagrams_never_panic() {
     p2.drive(200_000, |p| p.client.stream_readable(ctl) == b"STILL_ALIVE");
     assert_eq!(p2.client.stream_readable(ctl), b"STILL_ALIVE");
 }
+
+#[test]
+fn stream_reset_notifies_peer_and_clears_backlog() {
+    let mut p = Pair::new(
+        TransportParams::glassact(1452),
+        TransportParams::glassact(1452),
+        vec![b"glassact-2".to_vec()],
+        vec![b"glassact-2".to_vec()],
+        true,
+        true,
+    );
+    p.drive(2_000_000, |p| p.client.is_confirmed() && p.server.is_confirmed());
+    assert!(p.client.is_confirmed());
+
+    let vid = p.server.open_stream(false, StreamPriority::Normal).unwrap();
+    let payload = vec![0x56u8; 32 * 1024];
+    p.server.stream_write(vid, &payload);
+    assert_eq!(p.server.stream_unacked(vid), payload.len() as u64);
+
+    // Send a few packets, then abruptly reset the stream before it finishes.
+    p.drive(20_000, |p| !p.client.stream_readable(vid).is_empty());
+    p.server.stream_reset(vid, 0x01);
+    assert_eq!(p.server.stream_unacked(vid), 0);
+
+    // Drive with loss so RESET_STREAM retransmission is also exercised.
+    p.loss_pct = 20;
+    p.drive(2_000_000, |p| p.client.stream_was_reset(vid));
+    assert!(p.client.stream_was_reset(vid));
+    assert!(p.client.stream_finished(vid));
+    assert!(p.client.active_recv_streams().contains(&vid));
+
+    // A replacement video stream on the same connection works normally.
+    let vid2 = p.server.open_stream(false, StreamPriority::Normal).unwrap();
+    assert_ne!(vid2, vid);
+    p.server.stream_write(vid2, b"VNEW");
+    p.drive(1_000_000, |p| p.client.stream_readable(vid2) == b"VNEW");
+    assert_eq!(p.client.stream_readable(vid2), b"VNEW");
+    assert!(!p.client.stream_was_reset(vid2));
+}
+
+#[test]
+fn peek_dcid_parses_long_and_short_headers() {
+    use crate::conn::{CID_LEN, peek_dcid};
+
+    // Valid QUIC v1 Initial long header.
+    let mut init = vec![0xc0, 0x00, 0x00, 0x00, 0x01, 8];
+    init.extend_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+    init.extend_from_slice(&[0; 20]);
+    let (cid, is_init) = peek_dcid(&init, CID_LEN).unwrap();
+    assert_eq!(cid.as_slice(), &[1, 2, 3, 4, 5, 6, 7, 8]);
+    assert!(is_init);
+
+    // Handshake long header (type = 2 -> bits 0x20): valid DCID, not Initial.
+    let mut hs = init.clone();
+    hs[0] = 0xe0;
+    let (cid, is_init) = peek_dcid(&hs, CID_LEN).unwrap();
+    assert_eq!(cid.as_slice(), &[1, 2, 3, 4, 5, 6, 7, 8]);
+    assert!(!is_init);
+
+    // Wrong QUIC version (v2): still parses DCID, not v1 Initial.
+    let mut v2 = init.clone();
+    v2[4] = 0x02;
+    let (_, is_init) = peek_dcid(&v2, CID_LEN).unwrap();
+    assert!(!is_init);
+
+    // Valid 1-RTT short header.
+    let short = [0x43, 9, 8, 7, 6, 5, 4, 3, 2, 0, 0, 0, 0];
+    let (cid, is_init) = peek_dcid(&short, CID_LEN).unwrap();
+    assert_eq!(cid.as_slice(), &[9, 8, 7, 6, 5, 4, 3, 2]);
+    assert!(!is_init);
+
+    // Invalid: missing fixed bit, empty, truncated, or oversized CID length.
+    assert!(peek_dcid(&[], CID_LEN).is_none());
+    assert!(peek_dcid(&[0x00; 20], CID_LEN).is_none());
+    assert!(peek_dcid(&[0x80; 20], CID_LEN).is_none());
+    assert!(peek_dcid(&[0x40, 1, 2, 3], CID_LEN).is_none());
+    let bad_len = [
+        0xc0, 0, 0, 0, 1, 21, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ];
+    assert!(peek_dcid(&bad_len, CID_LEN).is_none());
+}

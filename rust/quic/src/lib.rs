@@ -2,6 +2,8 @@
 
 #[cfg(all(target_os = "macos", any(test, feature = "apple-crypto")))]
 pub mod apple_crypto;
+#[cfg(feature = "capi")]
+pub mod capi;
 pub mod conn;
 pub mod crypto;
 pub mod frame;

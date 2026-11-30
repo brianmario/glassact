@@ -56,6 +56,7 @@ pub struct SentPacket {
     pub has_handshake_done: bool,
     pub max_data_sent: u64,
     pub max_stream_data_sent: Option<(u64, u64)>,
+    pub reset_stream_id: Option<u64>,
     pub chunks: [Chunk; MAX_CHUNKS],
     pub n_chunks: u8,
     state: State,
@@ -78,6 +79,7 @@ impl SentPacket {
             has_handshake_done: false,
             max_data_sent: 0,
             max_stream_data_sent: None,
+            reset_stream_id: None,
             chunks: [Chunk::default(); MAX_CHUNKS],
             n_chunks: 0,
             state: State::InFlight,
@@ -702,7 +704,15 @@ impl<C: Controller> Recovery<C> {
     pub fn oldest_in_flight(&self, space: Space) -> Option<&SentPacket> {
         self.spaces[space as usize].sent.iter().find(|p| {
             p.state == State::InFlight
-                && (p.n_chunks > 0 || p.has_handshake_done || p.max_data_sent > 0 || p.max_stream_data_sent.is_some())
+                && (p.n_chunks > 0
+                    || p.has_handshake_done
+                    || p.max_data_sent > 0
+                    || p.max_stream_data_sent.is_some()
+                    || p.reset_stream_id.is_some())
         })
+    }
+
+    pub fn has_rtt(&self) -> bool {
+        self.has_rtt
     }
 }

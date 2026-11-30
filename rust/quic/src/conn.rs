@@ -46,9 +46,9 @@ pub const ERR_CONNECTION_ID_LIMIT: u64 = 0x09;
 pub const ERR_PROTOCOL_VIOLATION: u64 = 0x0a;
 pub const ERR_AEAD_LIMIT_REACHED: u64 = 0x0f;
 
-/// ACK every this many ack-eliciting 1-RTT packets, or after `ACK_DELAY_US`; control-stream data
-/// and gaps (and all Initial/Handshake packets) are acknowledged at once.
-pub const ACK_EVERY: u32 = 8;
+/// ACK every this many ack-eliciting 1-RTT packets (RFC 9000 §13.2.2), or after `ACK_DELAY_US`;
+/// control-stream data and gaps (and all Initial/Handshake packets) are acknowledged at once.
+pub const ACK_EVERY: u32 = 2;
 pub const ACK_DELAY_US: u64 = 5_000;
 /// Advertised max_ack_delay: what a peer adds to its PTO for our delayed ACKs.
 pub const MAX_ACK_DELAY_US: u64 = 25_000;
@@ -117,6 +117,7 @@ struct DgRing {
     times: Box<[u64]>,
     head: usize,
     len: usize,
+    queued_bytes: usize,
 }
 
 impl DgRing {
@@ -127,6 +128,7 @@ impl DgRing {
             times: vec![0; n].into_boxed_slice(),
             head: 0,
             len: 0,
+            queued_bytes: 0,
         }
     }
 
@@ -139,6 +141,7 @@ impl DgRing {
         self.lens[i] = d.len() as u16;
         self.times[i] = now;
         self.len += 1;
+        self.queued_bytes += d.len() + 32;
         true
     }
 
@@ -152,6 +155,8 @@ impl DgRing {
     }
 
     fn pop(&mut self) {
+        let sz = self.lens[self.head] as usize + 32;
+        self.queued_bytes = self.queued_bytes.saturating_sub(sz);
         self.head = (self.head + 1) % self.bufs.len();
         self.len -= 1;
     }
@@ -205,6 +210,9 @@ struct StreamEntry {
     acked_recv_max: u64,
     recv_window: u64,
     send_max_stream_data: bool,
+    reset_params: Option<(u64, u64)>,
+    send_reset: bool,
+    reset_acked: bool,
 }
 
 struct HandshakeCtx {
@@ -347,6 +355,12 @@ impl Events for Ev<'_> {
         {
             s.acked_recv_max = s.acked_recv_max.max(max);
         }
+        if let Some(id) = p.reset_stream_id
+            && let Some(s) = self.streams.iter_mut().find(|s| s.id == id)
+        {
+            s.reset_acked = true;
+            s.send_reset = false;
+        }
     }
 
     fn lost(&mut self, space: Space, p: &SentPacket) {
@@ -373,6 +387,12 @@ impl Events for Ev<'_> {
             && s.recv_max > s.acked_recv_max
         {
             s.send_max_stream_data = true;
+        }
+        if let Some(id) = p.reset_stream_id
+            && let Some(s) = self.streams.iter_mut().find(|s| s.id == id)
+            && !s.reset_acked
+        {
+            s.send_reset = true;
         }
     }
 }
@@ -403,6 +423,9 @@ impl<C: Controller> Connection<C> {
             acked_recv_max: 64 << 20,
             recv_window: 64 << 20,
             send_max_stream_data: false,
+            reset_params: None,
+            send_reset: false,
+            reset_acked: false,
         };
         let streams = vec![
             make_fixed_stream(CONTROL, StreamPriority::Control),
@@ -721,6 +744,19 @@ impl<C: Controller> Connection<C> {
         pkt_cap.min(frame_cap).min(MAX_DATAGRAM)
     }
 
+    /// Approximate congestion-window bytes currently available for outbound datagrams
+    /// (above the control reserve and accounting for datagrams already queued in `dg_out`).
+    pub fn datagram_room(&self) -> u64 {
+        if !self.established || self.peer_max_datagram_frame == 0 || self.dg_out.len >= DGRAM_QUEUE {
+            return 0;
+        }
+        let res = reserve(self.max_packet, self.rec.cc.window());
+        self.rec
+            .room()
+            .saturating_sub(res)
+            .saturating_sub(self.dg_out.queued_bytes as u64)
+    }
+
     /// Initiates a 1-RTT key update (RFC 9001 §6.2). Returns false if the handshake isn't
     /// confirmed yet or a prior update hasn't been acknowledged.
     pub fn initiate_key_update(&mut self) -> bool {
@@ -852,6 +888,9 @@ impl<C: Controller> Connection<C> {
             acked_recv_max: recv_window,
             recv_window,
             send_max_stream_data: false,
+            reset_params: None,
+            send_reset: false,
+            reset_acked: false,
         });
         self.streams.len() - 1
     }
@@ -890,6 +929,57 @@ impl<C: Controller> Connection<C> {
         if let Some(s) = self.streams.iter_mut().find(|s| s.id == id) {
             s.send.finish();
         }
+    }
+
+    /// Sends RESET_STREAM for `id` (RFC 9000 §19.4) and stops sending further data on it.
+    pub fn stream_reset(&mut self, id: u64, error: u64) {
+        if let Some(s) = self.streams.iter_mut().find(|s| s.id == id)
+            && s.reset_params.is_none()
+        {
+            let final_size = s.send.highest_sent();
+            s.send.stop();
+            s.reset_params = Some((error, final_size));
+            s.send_reset = true;
+        }
+    }
+
+    pub fn stream_unacked(&self, id: u64) -> u64 {
+        self.streams.iter().find(|s| s.id == id).map_or(0, |s| s.send.unacked())
+    }
+
+    pub fn stream_was_reset(&self, id: u64) -> bool {
+        self.streams
+            .iter()
+            .find(|s| s.id == id)
+            .is_some_and(|s| s.recv.was_reset())
+    }
+
+    pub fn local_cid(&self) -> Cid {
+        self.local_cid
+    }
+
+    /// Stream IDs that currently have unread bytes, FIN, or RESET_STREAM ready for inspection.
+    pub fn active_recv_streams(&self) -> Vec<u64> {
+        self.streams
+            .iter()
+            .filter(|s| !s.recv.readable().is_empty() || s.recv.finished() || s.recv.was_reset())
+            .map(|s| s.id)
+            .collect()
+    }
+
+    /// Zero-allocation version of `active_recv_streams`: writes up to `out.len()` IDs into `out`.
+    pub fn fill_active_recv_streams(&self, out: &mut [u64]) -> usize {
+        let mut n = 0;
+        for s in &self.streams {
+            if n == out.len() {
+                break;
+            }
+            if !s.recv.readable().is_empty() || s.recv.finished() || s.recv.was_reset() {
+                out[n] = s.id;
+                n += 1;
+            }
+        }
+        n
     }
 
     pub fn stream_readable(&self, id: u64) -> &[u8] {
@@ -1412,8 +1502,20 @@ impl<C: Controller> Connection<C> {
     }
 
     fn on_reset_stream(&mut self, id: u64, final_size: u64) -> Result<(), u64> {
-        if is_locally_initiated(self.role, id) && !is_bidi(id) {
+        let local = is_locally_initiated(self.role, id);
+        if local && !is_bidi(id) {
             return Err(ERR_STREAM_STATE);
+        }
+        if !local {
+            let seq = id >> 2;
+            let limit = if is_bidi(id) {
+                self.local_max_streams_bidi
+            } else {
+                self.local_max_streams_uni
+            };
+            if seq >= limit {
+                return Err(ERR_STREAM_LIMIT);
+            }
         }
         let default_prio = if id <= 1 {
             StreamPriority::Control
@@ -1422,6 +1524,12 @@ impl<C: Controller> Connection<C> {
         };
         let i = self.ensure_stream(id, default_prio);
         let recv_max = self.streams[i].recv_max;
+        let pre_delta = final_size.saturating_sub(self.streams[i].recv.max_recv_offset());
+        if self.data_recvd.saturating_add(pre_delta) > self.local_max_data {
+            return Err(ERR_FLOW_CONTROL);
+        }
+        let was_reset = self.streams[i].recv.was_reset();
+        let prev_read = self.streams[i].recv.read_offset();
         let delta = self.streams[i]
             .recv
             .on_reset(final_size, recv_max)
@@ -1430,8 +1538,15 @@ impl<C: Controller> Connection<C> {
                 StreamError::FinalSize => ERR_FINAL_SIZE,
             })?;
         self.data_recvd = self.data_recvd.saturating_add(delta);
-        if self.data_recvd > self.local_max_data {
-            return Err(ERR_FLOW_CONTROL);
+        if !was_reset {
+            let discarded = final_size.saturating_sub(prev_read);
+            self.data_consumed = self.data_consumed.saturating_add(discarded);
+            if self.local_data_window > 0
+                && self.local_max_data.saturating_sub(self.data_consumed) < self.local_data_window / 2
+            {
+                self.local_max_data = self.data_consumed.saturating_add(self.local_data_window);
+                self.send_max_data = true;
+            }
         }
         Ok(())
     }
@@ -2013,7 +2128,10 @@ impl<C: Controller> Connection<C> {
         }
 
         let probe = self.spaces[sidx].probes > 0;
-        let has_app_work = self.streams.iter().any(|s| s.send.has_data() || s.send_max_stream_data)
+        let has_app_work = self
+            .streams
+            .iter()
+            .any(|s| s.send.has_data() || s.send_max_stream_data || s.send_reset)
             || self.send_max_data
             || self.send_handshake_done;
         if probe
@@ -2036,6 +2154,12 @@ impl<C: Controller> Connection<C> {
                 && s.recv_max > s.acked_recv_max
             {
                 s.send_max_stream_data = true;
+            }
+            if let Some(id) = old.reset_stream_id
+                && let Some(s) = self.streams.iter_mut().find(|s| s.id == id)
+                && !s.reset_acked
+            {
+                s.send_reset = true;
             }
         }
 
@@ -2120,6 +2244,20 @@ impl<C: Controller> Connection<C> {
                     frame::write_max_stream_data(&mut w, s.id, s.recv_max);
                     s.send_max_stream_data = false;
                     sent.max_stream_data_sent = Some((s.id, s.recv_max));
+                    sent.ack_eliciting = true;
+                    break;
+                }
+            }
+        }
+        for s in &mut self.streams {
+            if s.send_reset
+                && let Some((err, final_size)) = s.reset_params
+            {
+                let need = 1 + frame::varint_len(s.id) + frame::varint_len(err) + frame::varint_len(final_size);
+                if w.left() >= need {
+                    frame::write_reset_stream(&mut w, s.id, err, final_size);
+                    s.send_reset = false;
+                    sent.reset_stream_id = Some(s.id);
                     sent.ack_eliciting = true;
                     break;
                 }
@@ -2258,6 +2396,34 @@ impl<C: Controller> Connection<C> {
         sp.ack_pending = 0;
         sp.ack_now = false;
         sp.ack_deadline = None;
+    }
+}
+
+/// Peeks the Destination Connection ID (DCID) from a raw QUIC UDP datagram for server
+/// demultiplexing. Returns `(dcid, is_v1_initial)` or `None` if malformed / missing fixed bit.
+pub fn peek_dcid(pkt: &[u8], local_cid_len: usize) -> Option<(Cid, bool)> {
+    let first = *pkt.first()?;
+    if first & 0x40 == 0 {
+        return None;
+    }
+    if first & 0x80 != 0 {
+        if pkt.len() < 6 {
+            return None;
+        }
+        let dcid_len = pkt[5] as usize;
+        if dcid_len > 20 || pkt.len() < 6 + dcid_len {
+            return None;
+        }
+        let dcid = Cid::from_slice(&pkt[6..6 + dcid_len])?;
+        let version = u32::from_be_bytes([pkt[1], pkt[2], pkt[3], pkt[4]]);
+        let is_initial = version == 1 && (first & 0x30) == 0;
+        Some((dcid, is_initial))
+    } else {
+        if local_cid_len > 20 || pkt.len() < 1 + local_cid_len {
+            return None;
+        }
+        let dcid = Cid::from_slice(&pkt[1..1 + local_cid_len])?;
+        Some((dcid, false))
     }
 }
 

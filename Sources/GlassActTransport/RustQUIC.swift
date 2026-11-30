@@ -1,0 +1,911 @@
+import CryptoKit
+import Darwin
+import Foundation
+import GlassActQUICC
+import Security
+
+// MARK: - Crypto bridge (Apple CryptoKit + Security.framework ↔ rust/quic C API)
+
+/// Handshake-lifetime context holding the local P-256 signing key, ephemeral ECDH key,
+/// and peer authorization closure. Owned by Rust via `Unmanaged.passRetained` and released
+/// once via `drop_ctx` as soon as the TLS 1.3 handshake completes (or on connection free).
+final class QUICCryptoContext {
+    private let privateKey: SecKey?
+    private var ephemeralKey: P256.KeyAgreement.PrivateKey?
+    private let verifyPeer: (_ keyIDHex: String, _ commonName: String, _ alpn: String) -> Bool
+
+    init(identity: SecIdentity?, verifyPeer: @escaping (_ keyIDHex: String, _ commonName: String, _ alpn: String) -> Bool) {
+        if let identity {
+            var key: SecKey?
+            if SecIdentityCopyPrivateKey(identity, &key) == errSecSuccess {
+                self.privateKey = key
+            } else {
+                self.privateKey = nil
+            }
+        } else {
+            self.privateKey = nil
+        }
+        self.verifyPeer = verifyPeer
+    }
+
+    static func certificateDER(of identity: SecIdentity?) -> Data {
+        guard let identity else { return Data() }
+        var cert: SecCertificate?
+        guard SecIdentityCopyCertificate(identity, &cert) == errSecSuccess, let cert else {
+            return Data()
+        }
+        return SecCertificateCopyData(cert) as Data
+    }
+
+    static func encodeALPNs(_ alpns: [String]) -> [UInt8] {
+        var wire: [UInt8] = []
+        for alpn in alpns {
+            let bytes = Array(alpn.utf8)
+            guard !bytes.isEmpty, bytes.count <= 255 else { continue }
+            wire.append(UInt8(bytes.count))
+            wire.append(contentsOf: bytes)
+        }
+        return wire
+    }
+
+    static func hexString(_ ptr: UnsafePointer<UInt8>, count: Int) -> String {
+        let digits: [UInt8] = Array("0123456789abcdef".utf8)
+        var out = [UInt8](repeating: 0, count: count * 2)
+        for i in 0..<count {
+            let b = ptr[i]
+            out[i * 2] = digits[Int(b >> 4)]
+            out[i * 2 + 1] = digits[Int(b & 0x0f)]
+        }
+        return String(decoding: out, as: UTF8.self)
+    }
+
+    func makeCallbacks() -> gq_callbacks_t {
+        let ctx = Unmanaged.passRetained(self).toOpaque()
+        return gq_callbacks_t(
+            ctx: ctx,
+            drop_ctx: { raw in
+                guard let raw else { return }
+                Unmanaged<QUICCryptoContext>.fromOpaque(raw).release()
+            },
+            random: { _, out, len in
+                guard let out, len > 0 else { return }
+                if SecRandomCopyBytes(kSecRandomDefault, len, out) != errSecSuccess {
+                    arc4random_buf(out, len)
+                }
+            },
+            ecdh_generate: { raw, pubOut in
+                guard let raw, let pubOut else { return false }
+                let me = Unmanaged<QUICCryptoContext>.fromOpaque(raw).takeUnretainedValue()
+                let priv = P256.KeyAgreement.PrivateKey()
+                me.ephemeralKey = priv
+                let x963 = priv.publicKey.x963Representation
+                guard x963.count == 65 else { return false }
+                x963.withUnsafeBytes { src in
+                    guard let base = src.baseAddress else { return }
+                    memcpy(pubOut, base, 65)
+                }
+                return true
+            },
+            ecdh_agree: { raw, peerPub, secretOut in
+                guard let raw, let peerPub, let secretOut else { return false }
+                let me = Unmanaged<QUICCryptoContext>.fromOpaque(raw).takeUnretainedValue()
+                guard let priv = me.ephemeralKey else { return false }
+                me.ephemeralKey = nil
+                let peerData = Data(bytes: peerPub, count: 65)
+                guard let peerKey = try? P256.KeyAgreement.PublicKey(x963Representation: peerData),
+                      let shared = try? priv.sharedSecretFromKeyAgreement(with: peerKey)
+                else { return false }
+                var ok = false
+                shared.withUnsafeBytes { src in
+                    guard src.count == 32, let base = src.baseAddress else { return }
+                    memcpy(secretOut, base, 32)
+                    ok = true
+                }
+                return ok
+            },
+            sign: { raw, msg, msgLen, sigOut, sigLen in
+                guard let raw, let msg, let sigOut, let sigLen else { return false }
+                let me = Unmanaged<QUICCryptoContext>.fromOpaque(raw).takeUnretainedValue()
+                guard let key = me.privateKey else { return false }
+                let digest = Data(SHA256.hash(data: Data(bytes: msg, count: msgLen)))
+                guard let sig = SecKeyCreateSignature(key, .ecdsaSignatureDigestX962SHA256, digest as CFData, nil) as Data?,
+                      sig.count <= sigLen.pointee
+                else { return false }
+                sig.withUnsafeBytes { src in
+                    guard let base = src.baseAddress else { return }
+                    memcpy(sigOut, base, sig.count)
+                }
+                sigLen.pointee = sig.count
+                return true
+            },
+            verify: { _, peerPub, msg, msgLen, sig, sigLen in
+                guard let peerPub, let msg, let sig else { return false }
+                let peerData = Data(bytes: peerPub, count: 65)
+                let sigData = Data(bytes: sig, count: sigLen)
+                let msgData = Data(bytes: msg, count: msgLen)
+                guard let pubKey = try? P256.Signing.PublicKey(x963Representation: peerData),
+                      let ecdsaSig = try? P256.Signing.ECDSASignature(derRepresentation: sigData)
+                else { return false }
+                return pubKey.isValidSignature(ecdsaSig, for: msgData)
+            },
+            verify_peer: { raw, keyID, cn, cnLen, alpn, alpnLen in
+                guard let raw, let keyID else { return false }
+                let me = Unmanaged<QUICCryptoContext>.fromOpaque(raw).takeUnretainedValue()
+                let hex = QUICCryptoContext.hexString(keyID, count: 32)
+                let commonName: String
+                if let cn, cnLen > 0 {
+                    commonName = String(decoding: UnsafeBufferPointer(start: UnsafeRawPointer(cn).assumingMemoryBound(to: UInt8.self), count: cnLen), as: UTF8.self)
+                } else {
+                    commonName = ""
+                }
+                let proto: String
+                if let alpn, alpnLen > 0 {
+                    proto = String(decoding: UnsafeBufferPointer(start: alpn, count: alpnLen), as: UTF8.self)
+                } else {
+                    proto = ""
+                }
+                return me.verifyPeer(hex, commonName, proto)
+            }
+        )
+    }
+}
+
+// MARK: - UDP Address & Socket
+
+struct UDPAddress: Sendable {
+    var storage: sockaddr_storage
+    var length: socklen_t
+
+    var family: sa_family_t { storage.ss_family }
+
+    /// Host string with IPv4-mapped IPv6 (`::ffff:a.b.c.d`) normalized to IPv4 (`a.b.c.d`).
+    var hostString: String {
+        var copy = storage
+        if Int32(copy.ss_family) == AF_INET {
+            var addr = withUnsafeBytes(of: &copy) { $0.load(as: sockaddr_in.self).sin_addr }
+            var buf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+            guard inet_ntop(AF_INET, &addr, &buf, socklen_t(buf.count)) != nil else { return "" }
+            return String(decoding: buf.prefix(while: { $0 != 0 }).map { UInt8(bitPattern: $0) }, as: UTF8.self)
+        }
+        if Int32(copy.ss_family) == AF_INET6 {
+            var addr6 = withUnsafeBytes(of: &copy) { $0.load(as: sockaddr_in6.self).sin6_addr }
+            let isV4Mapped = withUnsafeBytes(of: &addr6) { bytes -> Bool in
+                bytes.count == 16
+                    && bytes[0] == 0 && bytes[1] == 0 && bytes[2] == 0 && bytes[3] == 0
+                    && bytes[4] == 0 && bytes[5] == 0 && bytes[6] == 0 && bytes[7] == 0
+                    && bytes[8] == 0 && bytes[9] == 0 && bytes[10] == 0xff && bytes[11] == 0xff
+            }
+            if isV4Mapped {
+                var v4 = in_addr()
+                withUnsafeBytes(of: &addr6) { src in
+                    withUnsafeMutableBytes(of: &v4) { dst in
+                        dst.copyBytes(from: src[12..<16])
+                    }
+                }
+                var buf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+                guard inet_ntop(AF_INET, &v4, &buf, socklen_t(buf.count)) != nil else { return "" }
+                return String(decoding: buf.prefix(while: { $0 != 0 }).map { UInt8(bitPattern: $0) }, as: UTF8.self)
+            }
+            var buf = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+            guard inet_ntop(AF_INET6, &addr6, &buf, socklen_t(buf.count)) != nil else { return "" }
+            return String(decoding: buf.prefix(while: { $0 != 0 }).map { UInt8(bitPattern: $0) }, as: UTF8.self)
+        }
+        return ""
+    }
+
+    var port: UInt16 {
+        var copy = storage
+        if Int32(copy.ss_family) == AF_INET {
+            return UInt16(bigEndian: withUnsafeBytes(of: &copy) { $0.load(as: sockaddr_in.self).sin_port })
+        }
+        if Int32(copy.ss_family) == AF_INET6 {
+            return UInt16(bigEndian: withUnsafeBytes(of: &copy) { $0.load(as: sockaddr_in6.self).sin6_port })
+        }
+        return 0
+    }
+
+    static func parseLiteral(host: String, port: UInt16) -> UDPAddress? {
+        var v4 = in_addr()
+        if inet_pton(AF_INET, host, &v4) == 1 {
+            var sin = sockaddr_in()
+            sin.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            sin.sin_family = sa_family_t(AF_INET)
+            sin.sin_port = port.bigEndian
+            sin.sin_addr = v4
+            var storage = sockaddr_storage()
+            withUnsafeMutableBytes(of: &storage) { dst in
+                withUnsafeBytes(of: &sin) { src in
+                    dst.copyMemory(from: src)
+                }
+            }
+            return UDPAddress(storage: storage, length: socklen_t(MemoryLayout<sockaddr_in>.size))
+        }
+        var v6 = in6_addr()
+        if inet_pton(AF_INET6, host, &v6) == 1 {
+            var sin6 = sockaddr_in6()
+            sin6.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
+            sin6.sin6_family = sa_family_t(AF_INET6)
+            sin6.sin6_port = port.bigEndian
+            sin6.sin6_addr = v6
+            var storage = sockaddr_storage()
+            withUnsafeMutableBytes(of: &storage) { dst in
+                withUnsafeBytes(of: &sin6) { src in
+                    dst.copyMemory(from: src)
+                }
+            }
+            return UDPAddress(storage: storage, length: socklen_t(MemoryLayout<sockaddr_in6>.size))
+        }
+        return nil
+    }
+
+    static func resolve(
+        host: String, port: UInt16, queue: DispatchQueue,
+        completion: @escaping @Sendable (UDPAddress?) -> Void
+    ) {
+        if let literal = parseLiteral(host: host, port: port) {
+            completion(literal)
+            return
+        }
+        DispatchQueue.global(qos: .userInitiated).async {
+            var hints = addrinfo()
+            hints.ai_family = AF_UNSPEC
+            hints.ai_socktype = SOCK_DGRAM
+            hints.ai_protocol = IPPROTO_UDP
+            var res: UnsafeMutablePointer<addrinfo>?
+            let rc = getaddrinfo(host, "\(port)", &hints, &res)
+            defer { if let res { freeaddrinfo(res) } }
+            var found: UDPAddress?
+            if rc == 0 {
+                var cur = res
+                while let info = cur {
+                    let fam = info.pointee.ai_family
+                    if (fam == AF_INET || fam == AF_INET6), let aiAddr = info.pointee.ai_addr {
+                        var storage = sockaddr_storage()
+                        let len = Int(info.pointee.ai_addrlen)
+                        if len <= MemoryLayout<sockaddr_storage>.size {
+                            withUnsafeMutableBytes(of: &storage) { dst in
+                                _ = memcpy(dst.baseAddress!, aiAddr, len)
+                            }
+                            found = UDPAddress(storage: storage, length: socklen_t(len))
+                            break
+                        }
+                    }
+                    cur = info.pointee.ai_next
+                }
+            }
+            let resolved = found
+            queue.async { completion(resolved) }
+        }
+    }
+}
+
+/// Non-blocking POSIX UDP socket driven by a `DispatchSourceRead` on `queue`, with one
+/// pre-allocated receive buffer (zero per-packet heap allocation).
+final class UDPSocket: @unchecked Sendable {
+    private static let rxBufferSize = 4096
+    private static let maxPacketsPerDrain = 64
+
+    let boundPort: UInt16
+    private let fd: Int32
+    private let queue: DispatchQueue
+    private let rxBuf: UnsafeMutablePointer<UInt8>
+    private var readSource: (any DispatchSourceRead)?
+    private var started = false
+    private var closed = false
+    private let connected: Bool
+
+    var onPacket: ((UnsafeMutablePointer<UInt8>, Int, UDPAddress) -> Void)?
+
+    private init(fd: Int32, boundPort: UInt16, connected: Bool, queue: DispatchQueue) {
+        self.fd = fd
+        self.boundPort = boundPort
+        self.connected = connected
+        self.queue = queue
+        self.rxBuf = .allocate(capacity: Self.rxBufferSize)
+    }
+
+    deinit {
+        if !closed {
+            if let src = readSource {
+                src.cancel()
+            } else {
+                Darwin.close(fd)
+            }
+        }
+        rxBuf.deallocate()
+    }
+
+    private static func configureCommon(_ fd: Int32) {
+        let flags = fcntl(fd, F_GETFL, 0)
+        if flags >= 0 { _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK) }
+        var one: Int32 = 1
+        _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+        for opt in [SO_SNDBUF, SO_RCVBUF] {
+            for sz: Int32 in [4 << 20, 2 << 20, 1 << 20] {
+                var val = sz
+                if setsockopt(fd, SOL_SOCKET, opt, &val, socklen_t(MemoryLayout<Int32>.size)) == 0 {
+                    break
+                }
+            }
+        }
+    }
+
+    /// Dual-stack (`[::]` with `IPV6_V6ONLY = 0`) UDP listener accepting both IPv4 and IPv6.
+    static func listen(port: UInt16, queue: DispatchQueue) throws -> UDPSocket {
+        let fd = Darwin.socket(AF_INET6, SOCK_DGRAM, IPPROTO_UDP)
+        guard fd >= 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        var zero: Int32 = 0
+        _ = setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &zero, socklen_t(MemoryLayout<Int32>.size))
+        var one: Int32 = 1
+        _ = setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, socklen_t(MemoryLayout<Int32>.size))
+        configureCommon(fd)
+
+        var addr = sockaddr_in6()
+        addr.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
+        addr.sin6_family = sa_family_t(AF_INET6)
+        addr.sin6_port = port.bigEndian
+        let bindRC = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                Darwin.bind(fd, sa, socklen_t(MemoryLayout<sockaddr_in6>.size))
+            }
+        }
+        guard bindRC == 0 else {
+            let err = errno
+            Darwin.close(fd)
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(err))
+        }
+
+        var actual = sockaddr_in6()
+        var actualLen = socklen_t(MemoryLayout<sockaddr_in6>.size)
+        let nameRC = withUnsafeMutablePointer(to: &actual) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                Darwin.getsockname(fd, sa, &actualLen)
+            }
+        }
+        guard nameRC == 0 else {
+            let err = errno
+            Darwin.close(fd)
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(err))
+        }
+        return UDPSocket(fd: fd, boundPort: UInt16(bigEndian: actual.sin6_port), connected: false, queue: queue)
+    }
+
+    /// Client UDP socket bound to an ephemeral port and associated with `address`.
+    static func dial(to address: UDPAddress, queue: DispatchQueue) throws -> UDPSocket {
+        let fd = Darwin.socket(Int32(address.family), SOCK_DGRAM, IPPROTO_UDP)
+        guard fd >= 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        configureCommon(fd)
+        var copy = address.storage
+        let rc = withUnsafePointer(to: &copy) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                Darwin.connect(fd, sa, address.length)
+            }
+        }
+        guard rc == 0 else {
+            let err = errno
+            Darwin.close(fd)
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(err))
+        }
+        return UDPSocket(fd: fd, boundPort: 0, connected: true, queue: queue)
+    }
+
+    func start() {
+        guard !started, !closed else { return }
+        started = true
+        let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: queue)
+        source.setEventHandler { [weak self] in
+            self?.drainReadable()
+        }
+        let closeFD = fd
+        source.setCancelHandler {
+            Darwin.close(closeFD)
+        }
+        readSource = source
+        source.resume()
+    }
+
+    func cancel() {
+        guard !closed else { return }
+        closed = true
+        onPacket = nil
+        if let src = readSource {
+            readSource = nil
+            src.cancel()
+        } else {
+            Darwin.close(fd)
+        }
+    }
+
+    func send(_ bytes: UnsafePointer<UInt8>, count: Int, to destination: UDPAddress? = nil) {
+        guard !closed, count > 0 else { return }
+        if connected {
+            _ = Darwin.send(fd, bytes, count, 0)
+        } else if var dest = destination {
+            _ = withUnsafePointer(to: &dest.storage) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                    Darwin.sendto(fd, bytes, count, 0, sa, dest.length)
+                }
+            }
+        }
+    }
+
+    private func drainReadable() {
+        guard !closed else { return }
+        for _ in 0..<Self.maxPacketsPerDrain {
+            var from = sockaddr_storage()
+            var fromLen = socklen_t(MemoryLayout<sockaddr_storage>.size)
+            let n = withUnsafeMutablePointer(to: &from) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                    Darwin.recvfrom(fd, rxBuf, Self.rxBufferSize, 0, sa, &fromLen)
+                }
+            }
+            if n <= 0 {
+                if n < 0 && errno == EINTR { continue }
+                break
+            }
+            onPacket?(rxBuf, n, UDPAddress(storage: from, length: fromLen))
+            if closed { break }
+        }
+    }
+}
+
+// MARK: - Rust QUIC connection wrapper
+
+/// Serial-queue-confined wrapper around `gq_conn_t`, handling packet transmission,
+/// loss/ACK/idle timers, keepalive PINGs, and stream/datagram event delivery without
+/// per-packet heap allocations.
+final class RustQUICConnection: @unchecked Sendable {
+    static let defaultMaxPacket = 1232
+    static let localCIDLength = 8
+
+    private static let txBufferSize = 2048
+    private static let streamReadBufferSize = 65_536
+    private static let maxPolledStreams = 32
+
+    let queue: DispatchQueue
+    let localCID: Data
+    var peerAddress: UDPAddress
+
+    private var raw: OpaquePointer?
+    private let txBuf: UnsafeMutablePointer<UInt8>
+    private let streamReadBuf: UnsafeMutablePointer<UInt8>
+    private let streamIDsBuf: UnsafeMutablePointer<UInt64>
+    private let sendPacket: (UnsafePointer<UInt8>, Int) -> Void
+
+    private var protocolTimer: (any DispatchSourceTimer)?
+    private var keepAliveTimer: (any DispatchSourceTimer)?
+    private var keepAliveArmed = false
+    private var notifiedEstablished = false
+    private var notifiedConfirmed = false
+    private var notifiedClosed = false
+    private var endedRecvStreams: Set<UInt64> = []
+
+    var onEstablished: (() -> Void)?
+    var onConfirmed: (() -> Void)?
+    var onClosed: ((_ info: gq_close_info_t, _ reason: String) -> Void)?
+    var onStreamData: ((_ streamID: UInt64, _ data: Data) -> Void)?
+    var onStreamFinished: ((_ streamID: UInt64, _ wasReset: Bool) -> Void)?
+    var onDatagram: ((_ data: Data) -> Void)?
+    var onAfterStep: (() -> Void)?
+
+    private init(
+        raw: OpaquePointer,
+        peerAddress: UDPAddress,
+        queue: DispatchQueue,
+        sendPacket: @escaping (UnsafePointer<UInt8>, Int) -> Void
+    ) {
+        self.raw = raw
+        self.peerAddress = peerAddress
+        self.queue = queue
+        self.sendPacket = sendPacket
+        self.txBuf = .allocate(capacity: Self.txBufferSize)
+        self.streamReadBuf = .allocate(capacity: Self.streamReadBufferSize)
+        self.streamIDsBuf = .allocate(capacity: Self.maxPolledStreams)
+
+        var cidBytes = [UInt8](repeating: 0, count: 20)
+        let cidLen = cidBytes.withUnsafeMutableBufferPointer { buf in
+            gq_local_cid(raw, buf.baseAddress)
+        }
+        self.localCID = Data(cidBytes.prefix(cidLen))
+    }
+
+    deinit {
+        invalidate()
+        txBuf.deallocate()
+        streamReadBuf.deallocate()
+        streamIDsBuf.deallocate()
+    }
+
+    static func makeClient(
+        alpns: [String],
+        identity: SecIdentity?,
+        serverName: String?,
+        idleTimeoutMS: UInt64 = UInt64(QUICTransport.idleTimeoutMS),
+        peerAddress: UDPAddress,
+        queue: DispatchQueue,
+        verifyPeer: @escaping (_ keyIDHex: String, _ commonName: String, _ alpn: String) -> Bool,
+        sendPacket: @escaping (UnsafePointer<UInt8>, Int) -> Void
+    ) -> RustQUICConnection? {
+        let alpnsWire = QUICCryptoContext.encodeALPNs(alpns)
+        let certDER = QUICCryptoContext.certificateDER(of: identity)
+        let sniBytes = serverName.map { Array($0.utf8) } ?? []
+        let cryptoCtx = QUICCryptoContext(identity: identity, verifyPeer: verifyPeer)
+        let callbacks = cryptoCtx.makeCallbacks()
+
+        let ptr: OpaquePointer? = alpnsWire.withUnsafeBufferPointer { alpnBuf in
+            certDER.withUnsafeBytes { certBuf in
+                sniBytes.withUnsafeBufferPointer { sniBuf in
+                    var cfg = gq_config_t(
+                        alpns_wire: alpnBuf.baseAddress,
+                        alpns_wire_len: alpnBuf.count,
+                        cert_der: certBuf.baseAddress?.assumingMemoryBound(to: UInt8.self),
+                        cert_der_len: certBuf.count,
+                        server_name: sniBuf.baseAddress.map { UnsafeRawPointer($0).assumingMemoryBound(to: CChar.self) },
+                        server_name_len: sniBuf.count,
+                        require_client_auth: false,
+                        max_packet: Self.defaultMaxPacket,
+                        max_idle_timeout_ms: idleTimeoutMS,
+                        initial_max_data: 0,
+                        initial_max_stream_data_bidi: 0,
+                        initial_max_stream_data_uni: 0,
+                        initial_max_streams_bidi: 0,
+                        initial_max_streams_uni: 0,
+                        max_datagram_frame_size: UInt64(QUICTransport.requestedDatagramFrameSize)
+                    )
+                    return gq_client_new(&cfg, callbacks)
+                }
+            }
+        }
+        guard let ptr else { return nil }
+        return RustQUICConnection(raw: ptr, peerAddress: peerAddress, queue: queue, sendPacket: sendPacket)
+    }
+
+    static func makeServer(
+        alpns: [String],
+        identity: SecIdentity,
+        requireClientAuth: Bool,
+        idleTimeoutMS: UInt64 = UInt64(QUICTransport.idleTimeoutMS),
+        peerAddress: UDPAddress,
+        queue: DispatchQueue,
+        verifyPeer: @escaping (_ keyIDHex: String, _ commonName: String, _ alpn: String) -> Bool,
+        sendPacket: @escaping (UnsafePointer<UInt8>, Int) -> Void
+    ) -> RustQUICConnection? {
+        let alpnsWire = QUICCryptoContext.encodeALPNs(alpns)
+        let certDER = QUICCryptoContext.certificateDER(of: identity)
+        guard !certDER.isEmpty else { return nil }
+        let cryptoCtx = QUICCryptoContext(identity: identity, verifyPeer: verifyPeer)
+        let callbacks = cryptoCtx.makeCallbacks()
+
+        let ptr: OpaquePointer? = alpnsWire.withUnsafeBufferPointer { alpnBuf in
+            certDER.withUnsafeBytes { certBuf in
+                var cfg = gq_config_t(
+                    alpns_wire: alpnBuf.baseAddress,
+                    alpns_wire_len: alpnBuf.count,
+                    cert_der: certBuf.baseAddress?.assumingMemoryBound(to: UInt8.self),
+                    cert_der_len: certBuf.count,
+                    server_name: nil,
+                    server_name_len: 0,
+                    require_client_auth: requireClientAuth,
+                    max_packet: Self.defaultMaxPacket,
+                    max_idle_timeout_ms: idleTimeoutMS,
+                    initial_max_data: 0,
+                    initial_max_stream_data_bidi: 0,
+                    initial_max_stream_data_uni: 0,
+                    initial_max_streams_bidi: 0,
+                    initial_max_streams_uni: 0,
+                    max_datagram_frame_size: UInt64(QUICTransport.requestedDatagramFrameSize)
+                )
+                return gq_server_new(&cfg, callbacks)
+            }
+        }
+        guard let ptr else { return nil }
+        return RustQUICConnection(raw: ptr, peerAddress: peerAddress, queue: queue, sendPacket: sendPacket)
+    }
+
+    static func peekDCID(_ pkt: UnsafePointer<UInt8>, count: Int) -> (dcid: Data, isInitial: Bool)? {
+        var cidBuf = [UInt8](repeating: 0, count: 20)
+        var cidLen = 0
+        var isInitial = false
+        let ok = cidBuf.withUnsafeMutableBufferPointer { buf in
+            gq_peek_dcid(pkt, count, Self.localCIDLength, buf.baseAddress, &cidLen, &isInitial)
+        }
+        guard ok else { return nil }
+        return (Data(cidBuf.prefix(cidLen)), isInitial)
+    }
+
+    // MARK: - State inspection
+
+    var isEstablished: Bool {
+        guard let raw else { return false }
+        return gq_is_established(raw)
+    }
+
+    var isConfirmed: Bool {
+        guard let raw else { return false }
+        return gq_is_confirmed(raw)
+    }
+
+    var isClosed: Bool {
+        guard let raw else { return true }
+        return gq_is_closed(raw)
+    }
+
+    var negotiatedALPN: String? {
+        guard let raw else { return nil }
+        var buf = [UInt8](repeating: 0, count: 64)
+        let n = buf.withUnsafeMutableBufferPointer { ptr in
+            gq_negotiated_alpn(raw, ptr.baseAddress, ptr.count)
+        }
+        guard n > 0 else { return nil }
+        return String(decoding: buf.prefix(min(n, buf.count)), as: UTF8.self)
+    }
+
+    var peerCertificate: QUICTransport.PeerCertificate? {
+        guard let raw else { return nil }
+        var keyID = [UInt8](repeating: 0, count: 32)
+        var cn = [CChar](repeating: 0, count: 256)
+        var cnLen = 0
+        let ok = keyID.withUnsafeMutableBufferPointer { keyBuf in
+            cn.withUnsafeMutableBufferPointer { cnBuf in
+                gq_peer_cert(raw, keyBuf.baseAddress, cnBuf.baseAddress, cnBuf.count, &cnLen)
+            }
+        }
+        guard ok else { return nil }
+        let fp = keyID.withUnsafeBufferPointer { QUICCryptoContext.hexString($0.baseAddress!, count: 32) }
+        let nameLen = min(cnLen, cn.count - 1)
+        let commonName = String(decoding: cn.prefix(nameLen).map { UInt8(bitPattern: $0) }, as: UTF8.self)
+        return QUICTransport.PeerCertificate(fingerprint: fp, commonName: commonName)
+    }
+
+    var maxDatagramPayload: Int {
+        guard let raw else { return 0 }
+        return gq_max_datagram_payload(raw)
+    }
+
+    var datagramRoom: UInt64 {
+        guard let raw else { return 0 }
+        return gq_datagram_room(raw)
+    }
+
+    var rtt: (smoothedUS: UInt64, minUS: UInt64)? {
+        guard let raw else { return nil }
+        var smoothed: UInt64 = 0
+        var minRTT: UInt64 = 0
+        guard gq_rtt(raw, &smoothed, &minRTT) else { return nil }
+        return (smoothed, minRTT)
+    }
+
+    // MARK: - Stream & datagram operations
+
+    func openStream(bidi: Bool, controlPriority: Bool) -> UInt64? {
+        guard let raw else { return nil }
+        var id: UInt64 = 0
+        guard gq_open_stream(raw, bidi, controlPriority, &id) else { return nil }
+        return id
+    }
+
+    func setStreamPriority(_ streamID: UInt64, controlPriority: Bool) {
+        guard let raw else { return }
+        gq_set_stream_priority(raw, streamID, controlPriority)
+    }
+
+    func writeStream(_ streamID: UInt64, data: Data) {
+        guard let raw, !data.isEmpty else { return }
+        data.withUnsafeBytes { buf in
+            guard let base = buf.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+            gq_stream_write(raw, streamID, base, buf.count)
+        }
+    }
+
+    func finishStream(_ streamID: UInt64) {
+        guard let raw else { return }
+        gq_stream_finish(raw, streamID)
+    }
+
+    func resetStream(_ streamID: UInt64, error: UInt64 = 0) {
+        guard let raw else { return }
+        gq_stream_reset(raw, streamID, error)
+    }
+
+    func streamUnacked(_ streamID: UInt64) -> UInt64 {
+        guard let raw else { return 0 }
+        return gq_stream_unacked(raw, streamID)
+    }
+
+    @discardableResult
+    func sendDatagram(_ data: Data) -> Bool {
+        guard let raw else { return false }
+        return data.withUnsafeBytes { buf in
+            let base = buf.baseAddress?.assumingMemoryBound(to: UInt8.self)
+            return gq_send_datagram(raw, MonotonicClock.nowUS, base, buf.count)
+        }
+    }
+
+    func setDatagramMaxWaitUS(_ us: UInt64) {
+        guard let raw else { return }
+        gq_set_dg_max_wait_us(raw, us)
+    }
+
+    // MARK: - Packet I/O & timers
+
+    @discardableResult
+    func receive(_ bytes: UnsafeMutablePointer<UInt8>, count: Int) -> Bool {
+        guard let raw else { return false }
+        let accepted = gq_recv(raw, MonotonicClock.nowUS, bytes, count)
+        if accepted {
+            stepAfterInput()
+        }
+        return accepted
+    }
+
+    func flush() {
+        guard let raw else { return }
+        let now = MonotonicClock.nowUS
+        while true {
+            let n = gq_poll_transmit(raw, now, txBuf, Self.txBufferSize)
+            if n == 0 { break }
+            sendPacket(txBuf, n)
+        }
+        updateTimer()
+    }
+
+    func closeAndFlush(app: Bool = true, error: UInt64 = 0, reason: String = "") {
+        guard let raw else { return }
+        let bytes = Array(reason.utf8)
+        bytes.withUnsafeBufferPointer { buf in
+            gq_close(raw, app, error, buf.baseAddress, buf.count)
+        }
+        flush()
+    }
+
+    func enableKeepAlive(intervalSeconds: Int = QUICTransport.keepAliveS) {
+        guard !keepAliveArmed, raw != nil else { return }
+        keepAliveArmed = true
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now() + .seconds(intervalSeconds),
+                       repeating: .seconds(intervalSeconds),
+                       leeway: .milliseconds(250))
+        timer.setEventHandler { [weak self] in
+            guard let self, let raw = self.raw, !gq_is_closed(raw) else { return }
+            gq_send_ping(raw)
+            self.flush()
+        }
+        keepAliveTimer = timer
+        timer.resume()
+    }
+
+    /// Re-delivers any already-buffered stream data/FINs (useful when ownership transfers
+    /// from `QUICServer` classification to `SignInExchange` or `QUICTransport`).
+    func drainPendingAppEvents() {
+        guard raw != nil else { return }
+        drainStreamsAndDatagrams()
+    }
+
+    func invalidate() {
+        protocolTimer?.cancel()
+        protocolTimer = nil
+        keepAliveTimer?.cancel()
+        keepAliveTimer = nil
+        keepAliveArmed = false
+        onEstablished = nil
+        onConfirmed = nil
+        onClosed = nil
+        onStreamData = nil
+        onStreamFinished = nil
+        onDatagram = nil
+        onAfterStep = nil
+        if let raw {
+            self.raw = nil
+            gq_conn_free(raw)
+        }
+    }
+
+    private func stepAfterInput() {
+        guard let raw else { return }
+        if !notifiedEstablished && gq_is_established(raw) {
+            notifiedEstablished = true
+            onEstablished?()
+        }
+        guard self.raw != nil else { return }
+        if !notifiedConfirmed && gq_is_confirmed(raw) {
+            notifiedConfirmed = true
+            onConfirmed?()
+        }
+        guard self.raw != nil else { return }
+        drainStreamsAndDatagrams()
+        guard self.raw != nil else { return }
+        flush()
+        guard self.raw != nil else { return }
+        onAfterStep?()
+        guard self.raw != nil else { return }
+        checkClosed()
+    }
+
+    private func drainStreamsAndDatagrams() {
+        guard let raw else { return }
+        if onStreamData != nil || onStreamFinished != nil {
+            let nStreams = gq_poll_streams(raw, streamIDsBuf, Self.maxPolledStreams)
+            for i in 0..<nStreams {
+                guard self.raw != nil else { return }
+                let id = streamIDsBuf[i]
+                if let onData = onStreamData {
+                    while true {
+                        let n = gq_stream_read(raw, id, streamReadBuf, Self.streamReadBufferSize)
+                        if n == 0 { break }
+                        onData(id, Data(bytes: streamReadBuf, count: n))
+                        if self.raw == nil { return }
+                    }
+                }
+                if !endedRecvStreams.contains(id) {
+                    let reset = gq_stream_was_reset(raw, id)
+                    let fin = gq_stream_finished(raw, id)
+                    if reset || fin {
+                        endedRecvStreams.insert(id)
+                        onStreamFinished?(id, reset)
+                        if self.raw == nil { return }
+                    }
+                }
+            }
+        }
+        if let onDg = onDatagram {
+            while self.raw != nil {
+                let n = gq_recv_datagram(raw, txBuf, Self.txBufferSize)
+                if n < 0 { break }
+                onDg(Data(bytes: txBuf, count: Int(n)))
+            }
+        }
+    }
+
+    private func checkClosed() {
+        guard let raw, !notifiedClosed, gq_is_closed(raw) else { return }
+        notifiedClosed = true
+        var reasonBuf = [CChar](repeating: 0, count: 256)
+        var reasonLen = 0
+        let info = reasonBuf.withUnsafeMutableBufferPointer { buf in
+            gq_close_info(raw, buf.baseAddress, buf.count, &reasonLen)
+        }
+        let n = min(reasonLen, reasonBuf.count - 1)
+        let reason = String(decoding: reasonBuf.prefix(n).map { UInt8(bitPattern: $0) }, as: UTF8.self)
+        onClosed?(info, reason)
+    }
+
+    private func updateTimer() {
+        guard let raw else { return }
+        let deadline = gq_timeout(raw)
+        if deadline == UInt64.max {
+            protocolTimer?.schedule(deadline: .distantFuture)
+            return
+        }
+        let timer: any DispatchSourceTimer
+        if let existing = protocolTimer {
+            timer = existing
+        } else {
+            timer = DispatchSource.makeTimerSource(queue: queue)
+            timer.setEventHandler { [weak self] in
+                self?.onTimerFired()
+            }
+            timer.schedule(deadline: .distantFuture)
+            timer.resume()
+            protocolTimer = timer
+        }
+        let now = MonotonicClock.nowUS
+        let deltaUS = deadline > now ? deadline - now : 0
+        let clampedUS = Int(min(deltaUS, 60_000_000))
+        let leewayUS = min(max(clampedUS / 4, 100), 1_000)
+        timer.schedule(deadline: .now() + .microseconds(clampedUS), leeway: .microseconds(leewayUS))
+    }
+
+    private func onTimerFired() {
+        guard let raw else { return }
+        gq_on_timeout(raw, MonotonicClock.nowUS)
+        flush()
+        guard self.raw != nil else { return }
+        onAfterStep?()
+        guard self.raw != nil else { return }
+        checkClosed()
+    }
+}

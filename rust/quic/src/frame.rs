@@ -479,6 +479,13 @@ pub fn write_handshake_done(w: &mut Writer) {
     w.varint(HANDSHAKE_DONE);
 }
 
+pub fn write_reset_stream(w: &mut Writer, id: u64, error: u64, final_size: u64) {
+    w.varint(RESET_STREAM);
+    w.varint(id);
+    w.varint(error);
+    w.varint(final_size);
+}
+
 pub fn connection_close_len(app: bool, error: u64, frame_type: u64, reason: &[u8]) -> usize {
     1 + varint_len(error)
         + if app { 0 } else { varint_len(frame_type) }

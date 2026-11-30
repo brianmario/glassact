@@ -17,6 +17,8 @@ default = ["sim"]
 sim = []
 # macOS Security.framework P-256 Crypto implementation, for tests and the Apple QUIC interop oracle.
 apple-crypto = []
+# C API exported for Swift (`Sources/GlassActQUICC/include/glassact_quic.h`).
+capi = []
 
 [[example]]
 name = "pair"
