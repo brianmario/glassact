@@ -2624,16 +2624,31 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         // the one on screen.
         guard let cursor = NSCursor.currentSystem else { return }
         let image = cursor.image
-        // The sharpest bitmap, not the first (often the 1x one): the viewer draws the pointer
-        // at its own size in points, so a 2x image stays crisp on a Retina viewer.
-        guard let rep = image.representations
-            .compactMap({ $0 as? NSBitmapImageRep })
-            .max(by: { $0.pixelsWide < $1.pixelsWide })
-            ?? tiffRep(of: image) else { return }
-        let w = rep.pixelsWide
-        let h = rep.pixelsHigh
-        guard w >= 1, h >= 1, w <= 512, h <= 512, image.size.width > 0 else { return }
-        let scale = max(1, Int((CGFloat(w) / image.size.width).rounded()))
+        guard image.size.width > 0, image.size.height > 0 else { return }
+        // Pick the sharpest wire-valid bitmap up to 2× (system cursors also carry
+        // 5×/10× Accessibility-zoom reps that exceed CURSOR_IMAGE's scale ≤ 4 bound).
+        let bitmapReps = image.representations.compactMap { $0 as? NSBitmapImageRep }
+        let rep: NSBitmapImageRep
+        let w: Int
+        let h: Int
+        let scale: Int
+        if let choice = CursorImageSelection.pick(
+            pointWidth: image.size.width,
+            representations: bitmapReps.map { ($0.pixelsWide, $0.pixelsHigh) }
+        ) {
+            rep = bitmapReps[choice.index]
+            w = choice.width
+            h = choice.height
+            scale = choice.scale
+        } else if let fallback = bitmapReps.max(by: { $0.pixelsWide < $1.pixelsWide }) ?? tiffRep(of: image),
+                  let target = CursorImageSelection.fallbackTargetSize(pointSize: image.size) {
+            rep = fallback
+            w = target.width
+            h = target.height
+            scale = target.scale
+        } else {
+            return
+        }
         var bgra = [UInt8](repeating: 0, count: w * h * 4)
         let ok = bgra.withUnsafeMutableBytes { buf -> Bool in
             guard let ctx = CGContext(data: buf.baseAddress, width: w, height: h,
@@ -2647,14 +2662,17 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         }
         guard ok else { return }
         var hasher = Hasher()
+        hasher.combine(w)
+        hasher.combine(h)
+        hasher.combine(scale)
         hasher.combine(bgra)
         let hash = hasher.finalize()
         guard hash != lastCursorImageHash,
               Date().timeIntervalSince(lastCursorImageSend) > 0.05 else { return }
         lastCursorImageHash = hash
         lastCursorImageSend = Date()
-        let hx = Int(cursor.hotSpot.x * CGFloat(scale))
-        let hy = Int(cursor.hotSpot.y * CGFloat(scale))
+        let hx = Int((cursor.hotSpot.x * CGFloat(w) / image.size.width).rounded())
+        let hy = Int((cursor.hotSpot.y * CGFloat(h) / image.size.height).rounded())
         encodeQueue.async { [weak self, bgra] in
             self?.engine?.publishCursorImage(width: w, height: h, hotspotX: hx, hotspotY: hy,
                                              scale: scale, bgra: bgra)
