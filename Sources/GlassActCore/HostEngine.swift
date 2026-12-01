@@ -212,6 +212,11 @@ public final class HostEngine: @unchecked Sendable {
     var batches = [OpenBatch(), OpenBatch()]
     var nextFrameSeq: UInt32 = 1
     private var deframer = ControlDeframer()
+    /// Reused decode buffers for per-batch ACK / SCROLL_ACK / DELTA_NACK
+    /// frames so host-side control parsing allocates nothing in steady state
+    /// (INV-7, #28).
+    private var ackBitmapScratch: [UInt8] = []
+    private var controlTilesScratch: [UInt16] = []
     let tileScratch: UnsafeMutableRawBufferPointer
     private let lz4Out: UnsafeMutableRawBufferPointer
     private let bitmapOut: UnsafeMutableRawBufferPointer
@@ -899,11 +904,72 @@ public final class HostEngine: @unchecked Sendable {
                            caps: extraHelloCaps | videoCaps | deliveryReportsCaps | WireCaps.smoothnessPreference))
     }
 
+    private enum DecodedControl {
+        case ack(frameSeq: UInt32, dgramCnt: UInt16)
+        case scrollAck(frameSeq: UInt32, digest: UInt64)
+        case deltaNack(frameSeq: UInt32)
+        case message(ControlMessage)
+        case skipped
+    }
+
+    private func nextControl() -> DecodedControl? {
+        var decoded: DecodedControl?
+        let consumed = deframer.nextRaw { type, body in
+            switch type {
+            case 0x03:
+                guard let (seq, cnt) = ControlFrames.decodeAck(body, bitmap: &ackBitmapScratch) else {
+                    return .malformed
+                }
+                decoded = .ack(frameSeq: seq, dgramCnt: cnt)
+                return .handled
+            case 0x07:
+                guard let (seq, digest) = ControlFrames.decodeScrollAck(body, skipped: &controlTilesScratch) else {
+                    return .malformed
+                }
+                decoded = .scrollAck(frameSeq: seq, digest: digest)
+                return .handled
+            case 0x0A:
+                guard let seq = ControlFrames.decodeDeltaNack(body, tiles: &controlTilesScratch) else {
+                    return .malformed
+                }
+                decoded = .deltaNack(frameSeq: seq)
+                return .handled
+            default:
+                if let message = ControlMessage.parseBody(type: type, body) {
+                    decoded = .message(message)
+                    return .handled
+                }
+                if ControlMessage.isKnownType(type) {
+                    return .malformed
+                }
+                decoded = .skipped
+                return .handled
+            }
+        }
+        return consumed ? decoded : nil
+    }
+
     public func handleControl(_ data: Data, nowUS: UInt64) {
         guard state != .failed else { return }
         deframer.append(data)
-        while let event = deframer.next() {
-            guard case let .message(message) = event else { continue }
+        while let item = nextControl() {
+            let message: ControlMessage
+            switch item {
+            case let .ack(frameSeq, dgramCnt):
+                lastControlNowUS = nowUS
+                applyAck(frameSeq: frameSeq, dgramCnt: dgramCnt, bitmap: ackBitmapScratch)
+                continue
+            case let .scrollAck(frameSeq, digest):
+                repairAfterScrollAck(frameSeq: frameSeq, skipped: controlTilesScratch, digest: digest)
+                continue
+            case let .deltaNack(frameSeq):
+                repairAfterDeltaNack(frameSeq: frameSeq, tiles: controlTilesScratch)
+                continue
+            case .skipped:
+                continue
+            case let .message(parsed):
+                message = parsed
+            }
             // Input and the changes like it wait for the handshake (§13):
             // the app loads this session's policy (View Only, agent access)
             // as the session comes up, and a viewer sends none of these
