@@ -85,6 +85,52 @@ public final class AV1HybridEncoder: @unchecked Sendable {
         var chromaSize: (width: Int, height: Int) {
             chroma444 ? (width, height) : ((width + 1) / 2, (height + 1) / 2)
         }
+
+        /// Strided mean of `min(|p[r,c] - p[r,c-neighbor]|, |p[r,c] - p[r-neighbor,c]|)`:
+        /// 2D spatial detail ignoring flat areas and straight horizontal/vertical UI edges.
+        private static func minGradient(_ plane: [UInt8], width: Int, height: Int,
+                                        rowStride: Int, colStride: Int, neighbor: Int = 1) -> Double {
+            guard width > neighbor, height > neighbor, plane.count >= width * height else { return 0 }
+            let rStep = height > neighbor + rowStride * 2 ? rowStride : 1
+            let cStep = width > neighbor + colStride * 2 ? colStride : 1
+            var sum = 0
+            var count = 0
+            plane.withUnsafeBufferPointer { buf in
+                guard let base = buf.baseAddress else { return }
+                let rowOff = neighbor * width
+                var r = neighbor
+                while r < height {
+                    let row = base + r * width
+                    let prev = row - rowOff
+                    var c = neighbor
+                    while c < width {
+                        let v = Int(row[c])
+                        let dx = abs(v - Int(row[c - neighbor]))
+                        let dy = abs(v - Int(prev[c]))
+                        sum &+= dx < dy ? dx : dy
+                        count += 1
+                        c += cStep
+                    }
+                    r += rStep
+                }
+            }
+            return count > 0 ? Double(sum) / Double(count) : 0
+        }
+
+        /// Spatial complexity for key-frame rate control (`HybridRateController`):
+        /// `g_Y + 0.75 * (g_U + g_V)` on the strided 2D minimum gradient (~0.5 ms on 5K).
+        public var keyComplexity: Double {
+            let gy = Self.minGradient(y, width: width, height: height, rowStride: 8, colStride: 2)
+            let (cw, ch) = chromaSize
+            // For 4:4:4 chroma, measure at neighbor distance 2 (same spatial scale as 4:2:0)
+            // so the same prior applies on top of `defaultKey444`'s ratio.
+            let cNeighbor = chroma444 ? 2 : 1
+            let cRowStride = chroma444 ? 8 : 4
+            let cColStride = chroma444 ? 4 : 2
+            let gu = Self.minGradient(u, width: cw, height: ch, rowStride: cRowStride, colStride: cColStride, neighbor: cNeighbor)
+            let gv = Self.minGradient(v, width: cw, height: ch, rowStride: cRowStride, colStride: cColStride, neighbor: cNeighbor)
+            return gy + 0.75 * (gu + gv)
+        }
     }
 
     /// Where a picture's time went: GPU time for the analysis and wall time
@@ -883,9 +929,12 @@ public final class AV1HybridEncoder: @unchecked Sendable {
         public var superblocks: Int
         /// It takes `newPictureEffort` (its qindex then gets the effort's `qindexDelta`).
         public var fast: Bool
+        /// Spatial complexity for a key frame (`Picture.keyComplexity`), nil for inter frames.
+        public var keyComplexity: Double?
 
-        public init(index: Int, key: Bool, coded: Int, superblocks: Int, fast: Bool) {
-            (self.index, self.key, self.coded, self.superblocks, self.fast) = (index, key, coded, superblocks, fast)
+        public init(index: Int, key: Bool, coded: Int, superblocks: Int, fast: Bool, keyComplexity: Double? = nil) {
+            (self.index, self.key, self.coded, self.superblocks, self.fast, self.keyComplexity) =
+                (index, key, coded, superblocks, fast, keyComplexity)
         }
     }
 
@@ -1047,7 +1096,9 @@ public final class AV1HybridEncoder: @unchecked Sendable {
             let fast = takesEffort(&copies, run: &s.newRun)
             let sbs = ((p.width + 63) / 64) * ((p.height + 63) / 64)
             let coded = copies.skip.map { $0.count(where: { $0 == 0 }) } ?? sbs
-            let base = chooser?(PictureInfo(index: index, key: key, coded: coded, superblocks: sbs, fast: fast)) ?? qindex
+            let complexity = (key && chooser != nil) ? p.keyComplexity : nil
+            let base = chooser?(PictureInfo(index: index, key: key, coded: coded, superblocks: sbs, fast: fast,
+                                            keyComplexity: complexity)) ?? qindex
             let q = key ? keyFrameQindex(base) : fast ? fastQindex(base) : base
             let gate: UInt64 = index >= 2 ? s.gateBase + UInt64(index - 1) : 0
             var pending = try begin(p, copies, qindex: q, after: gate, fast: fast, run: s.newRun)

@@ -690,27 +690,30 @@ first negotiated codec whose encoder starts; START carries its id.
   peers as the caps they send; `AV1SessionQUICTests` runs the first row's
   first two over real QUIC, every frame Glass Act's decoder shows checked
   against the encoder's reconstruction.
-- Even then AV1 runs only while the link has room (`LinkRoomPolicy`): its
-  quality floor keeps frames large, and on a thin link the send gate
-  admits fewer of them than of HEVC's. Judged once a second on the link
-  estimate (§4.9):
-  - A session starts on HEVC.
-  - AV1 turns on once the link delivered ≥ 6 Mbit/s over a span in the
+- **Link-room gate (`LinkRoomPolicy`):** Glass Act's AV1 (`videoAV1FromGlassAct`)
+  runs regardless of `LinkRoomPolicy` — with complexity-predicted key frames it
+  beats HEVC down to 2 Mbit/s as well as on fast links, so a session starts on
+  AV1 immediately and never falls back to HEVC on a thin link. Legacy libaom
+  AV1 (`!videoAV1FromGlassAct`) still runs only while the link has room, and
+  **Prefer Smooth Motion** (`smoothFloor`) still follows `LinkRoomPolicy`,
+  judged once a second on the link estimate (§4.9):
+  - A libaom session starts on HEVC.
+  - Room turns on once the link delivered ≥ 6 Mbit/s over a span in the
     last 10 s.
-  - It turns off after 3 s in a row in which queued spans of the last 10 s
+  - Room turns off after 3 s in a row in which queued spans of the last 10 s
     carried < 4 Mbit/s and nothing delivered 6.
-  - A Viewer that sends no RECEIVED gets AV1 after 3 s, as before the
+  - A Viewer that sends no RECEIVED gets room after 3 s, as before the
     policy.
-  - A Viewer that prefers smooth motion gets AV1 with or without room.
+  - A Viewer that prefers smooth motion gets libaom AV1 with or without room.
     Under smooth motion's trade (below) AV1 delivers more frames on a thin
     link than HEVC does under its own.
 - A change applies when the next region forms, with one exception: a live
   region moves *up* to a codec the link comes to allow ahead of its own
-  (`upgradeRegionCodec`, judged once a second): AV1 once the link has room,
-  or once AV1's encoder is ready (the Host offers it only after its kernels
-  compile). A screen that never stops moving never dissolves, so without
-  this the first region's HEVC would last as long as the motion. Live
-  (26.11.2, 2026-11-18) a lock screen's video ran HEVC at 19 Mbit/s for
+  (`upgradeRegionCodec`, judged once a second): Glass Act's AV1 once its
+  kernels finish compiling (the Host offers it only once ready), or libaom
+  once the link has room. A screen that never stops moving never dissolves,
+  so without this the first region's HEVC would last as long as the motion.
+  Live (26.11.2, 2026-11-18) a lock screen's video ran HEVC at 19 Mbit/s for
   as long as it was shown. The move is in place: a new generation's
   VIDEO_START (every Viewer rebuilds the region's decoder on one) and a
   sync frame, with no STOP and no repaint. A live region never moves down:
@@ -757,7 +760,11 @@ and link cap as HEVC (60 % under smooth motion), the same quality ladder,
 the frame-QP ceiling mapped to libaom's quantizer scale and on to qindex
 (34 → 42 → 168; smooth motion's ceiling quantizer 60, qindex 240).
 `HybridRateController` picks each picture's qindex, budgeting by capture
-time; a key frame may spend 2.5 s of the aim and at most 1 s of the link.
+time; a key frame may spend 2.5 s of the aim and at most 1 s of the link,
+with its base cost predicted from the picture's spatial complexity
+(`AV1HybridEncoder.Picture.keyComplexity`, strided 2D minimum gradient on
+Y + 0.75 × (U + V)) and a bounded online residual so dense photos don't
+overshoot a thin link while text stays crisp under the 3 Mbit/s startup cap.
 BGRA → I420 (full range, BT.709, as its sequence header says) on the
 engine's queue; the encode runs on the encoder's own queues and threads,
 one delivery per submit, one encoder per process. It spends a third to a

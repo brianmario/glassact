@@ -277,7 +277,7 @@ public final class HostEngine: @unchecked Sendable {
     /// The factory's AV1 is Glass Act's encoder (the hybrid), not libaom's:
     /// it goes to a viewer offering `videoAV1` or `videoAV1GlassAct`, and
     /// HELLO says so (§3.8). libaom's only to `videoAV1`.
-    private let videoAV1FromGlassAct: Bool
+    let videoAV1FromGlassAct: Bool
     var negotiatedVideoCodecs: [UInt8] = []
     // Adaptive quality (bandwidth pressure): level 0 = best; raise on
     // bandwidth pressure (backlog high while the ENCODER keeps up —
