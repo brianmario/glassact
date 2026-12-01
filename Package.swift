@@ -164,7 +164,7 @@ let package = Package(
         // Sharing a screen (#42): ScreenCaptureKit capture and its recovery,
         // and in time the rest of what the Host app does to share. Apps add
         // UI on top.
-        .target(name: "GlassActShare", dependencies: ["GlassActCore"], swiftSettings: strictLibrary),
+        .target(name: "GlassActShare", dependencies: ["GlassActCore", "GlassActWire"], swiftSettings: strictLibrary),
         // `glassact`: drive a remote Mac from a shell or an MCP client —
         // through the Viewer app's live session, or a headless one of its own.
         .executableTarget(
