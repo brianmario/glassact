@@ -77,4 +77,28 @@ import Testing
         // An agent's ⌘ with no ⌘ key pressed: unchanged, as before.
         #expect(KeyModifiers.posted(UInt32(KeyModifiers.command), heldKeyCodes: [9]) == UInt32(KeyModifiers.command))
     }
+
+    @Test func chordModifierClassification() {
+        for code: UInt16 in [54, 55, 56, 58, 59, 60, 61, 62] {
+            #expect(KeyModifiers.isChordModifier(code))
+        }
+        // Caps Lock (57), Fn (63), and ordinary keys are not chord modifiers.
+        for code: UInt16 in [0, 48, 49, 57, 63, 123] {
+            #expect(!KeyModifiers.isChordModifier(code))
+        }
+    }
+
+    @Test func heldChordModifiersFromFlags() {
+        #expect(KeyModifiers.heldChordModifiers(in: Self.lCmd) == [55])
+        #expect(KeyModifiers.heldChordModifiers(in: Self.rCmd) == [54])
+        #expect(KeyModifiers.heldChordModifiers(in: Self.lCmd | Self.rCmd) == [54, 55])
+        #expect(KeyModifiers.heldChordModifiers(in: Self.lCmd | Self.lShift | Self.lOpt) == [55, 56, 58])
+        #expect(KeyModifiers.heldChordModifiers(in: KeyModifiers.control | 0x2000) == [62])
+        // Synthetic flags (no device bits): defaults to left, or keeps an existing side.
+        #expect(KeyModifiers.heldChordModifiers(in: KeyModifiers.command) == [55])
+        #expect(KeyModifiers.heldChordModifiers(in: KeyModifiers.command, existing: [54]) == [54])
+        #expect(KeyModifiers.heldChordModifiers(in: KeyModifiers.command, existing: [54, 55]) == [54, 55])
+        // A stale device bit without its side-less flag never yields a held modifier.
+        #expect(KeyModifiers.heldChordModifiers(in: 0x08).isEmpty)
+    }
 }

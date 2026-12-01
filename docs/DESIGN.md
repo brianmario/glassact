@@ -1264,6 +1264,21 @@ the bitmap ACK. That covers records that were:
 **Cursor:** with the `cursor` cap, the pointer is a separate layer positioned
 from CURSOR_POS and drawn from CURSOR_IMAGE. It never touches the canvas.
 
+**System shortcuts (macOS Viewer, `SystemShortcuts` / `SystemShortcutTap`):**
+while a session window has focus, `CanvasView.performKeyEquivalent` already
+forwards app key equivalents (⌘C, ⌘Q, ⌘W…) before the Viewer's menu bar sees
+them. When **View › Send System Shortcuts** (or **Settings › Keyboard**) is
+turned on, the Viewer also runs a session-scoped active `CGEventTap` on its
+own run-loop thread to swallow and forward the same OS-level shortcuts as
+built-in Screen Sharing (`RFBEventHelperd`): F1–F16, ⌘H, ⌘Tab, ⌘Space, ⌘`,
+⌘Esc, ⇧⌘Q, ⇧⌘3–6, ⌥⌘D / ⌃⌘D, ⌥⌘T, ⌥⌘\, and the Zoom shortcuts (⌥⌘=, ⌥⌘-, and
+⌥⌘8 without ⌃), while leaving Mission Control arrows (⌃↑ / ⌃↓ / ⌃← / ⌃→),
+hardware media/brightness/volume keys, ⌘F5 when local VoiceOver is on, and
+⌥⌘= / ⌥⌘- / ⌥⌘8 when local Zoom is on to this Mac. The tap disables itself
+whenever the session window loses focus or a local menu opens, tracks
+captured key-downs so orphan key-ups pass through, and reconciles held chord
+modifiers against the tap event's flags before sending a captured key-down.
+
 ---
 
 ## 6. Transport
@@ -1677,7 +1692,11 @@ thumbnails go only through the WebP or AVIF decoder they claim, at most
 (known hosts, logs, the agent socket) lives in its container; its key is in
 the keychain. It uses no private API. Its session log is mirrored to the
 unified log (subsystem `app.glassact.viewer`), since other apps can't read
-its container.
+its container. Optional system-shortcut forwarding (**View › Send System
+Shortcuts**, off by default) runs its `CGEventTap` inside the sandbox and
+requests Accessibility ("Device Control and Data Access" on macOS 27) only
+when turned on or allowed from the one-time optional permissions walkthrough
+(**Glass Act Viewer › Permissions…**).
 
 **Clipboard** (CLIPBOARD, §3.5): each app polls its pasteboard and sends a
 text change to the other side while a session runs. An item a password
@@ -1770,8 +1789,8 @@ automatic checks.
   meanwhile is refused as usual and asks again on its next retry.
 - First contact is only as safe as the person comparing codes.
 - The Host is unsandboxed and uses two private APIs: CGVirtualDisplay, and
-  login.framework's `SACLockScreenImmediate` to lock the screen (below).
-  Remote input needs Accessibility, which no sandboxed app can have.
+  login.framework's `SACLockScreenImmediate` to lock the screen (below), plus
+  system-wide event injection and window control across the desktop.
 - **When a viewer leaves**, the Host puts the Mac back the way it was:
   - The display comes back first: its own mode, the virtual display gone,
     or the shared window back in place. That happens at once when the

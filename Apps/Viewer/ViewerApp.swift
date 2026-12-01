@@ -49,9 +49,18 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     /// Sparkle updates (§13).
     private var updater: AppUpdater!
     private let settings = ViewerSettings.shared
-    private var connectWindow: NSWindow!
+    private let permissions = ViewerPermissions()
+    private var connectWindow: NSWindow?
     private var connectHosting: NSHostingController<ConnectView>?
     private var connectRefitPending = false
+    private var setupWindow: NSWindow?
+    private var setupHosting: NSHostingController<SetupView>?
+    private var setupTimer: Timer?
+    private var setupRefitPending = false
+    /// True while showing first-launch / upgrade Setup before Connect has appeared.
+    private var isInitialSetup = false
+    private static let setupVersionKey = "glassact.viewer.setupVersion"
+    private static let currentSetupVersion = 1
     private var settingsWindow: NSWindow?
     private var canvasWindow: NSWindow?
     private var controller: ViewerController?
@@ -114,6 +123,10 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     private var agentServer: AgentSocketServer?
     private var agentActive = false
     private var agentIdleTimer: Timer?
+    // System shortcuts (View › Send System Shortcuts, Settings › Keyboard, #47).
+    private let systemShortcutTap = SystemShortcutTap()
+    private var menuTracking = false
+    private var voiceOverObserver: NSKeyValueObservation?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         do {
@@ -142,16 +155,49 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         updater = AppUpdater { [weak self] text in self?.note(text) }
         updater.start()
         model.restore()
+        let isUpgrade = !model.host.isEmpty || !model.recents.isEmpty
         model.onConnect = { [weak self] in self?.connect() }
         model.onCancel = { [weak self] in self?.cancelConnecting() }
         model.onSignIn = { [weak self] in self?.signIn() }
+        permissions.onAccessibilityGranted = { [weak self] in
+            guard let self else { return }
+            if self.setupWindow != nil && !self.settings.sendSystemShortcuts {
+                self.settings.sendSystemShortcuts = true
+            }
+            self.updateSystemShortcutCapture()
+        }
         buildMainMenu()
-        buildConnectWindow()
-        NSApp.activate()
         NotificationCenter.default.addObserver(forName: ViewerSettings.allowAgentsChanged, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.updateAgentSharing() }
         }
         updateAgentSharing()
+        systemShortcutTap.onKey = { [weak self] key in
+            self?.handleCapturedSystemKey(key)
+        }
+        systemShortcutTap.onEvent = { detail in
+            SessionLog.shared.write("system_shortcuts", detail)
+        }
+        NotificationCenter.default.addObserver(forName: ViewerSettings.sendSystemShortcutsChanged, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.updateSystemShortcutCapture(promptIfNeeded: self.settings.sendSystemShortcuts)
+            }
+        }
+        NotificationCenter.default.addObserver(forName: NSMenu.didBeginTrackingNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.menuTracking = true
+                self?.updateSystemShortcutCapture()
+            }
+        }
+        NotificationCenter.default.addObserver(forName: NSMenu.didEndTrackingNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.menuTracking = false
+                self?.updateSystemShortcutCapture()
+            }
+        }
+        voiceOverObserver = NSWorkspace.shared.observe(\.isVoiceOverEnabled) { [weak self] _, _ in
+            DispatchQueue.main.async { MainActor.assumeIsolated { self?.updateSystemShortcutCapture() } }
+        }
         if viewerFingerprint.isEmpty {
             model.notice = .init(kind: .problem,
                                  text: "This viewer has no identity, so hosts will refuse it. See the session log.")
@@ -184,14 +230,35 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         if let host = value(of: "--host") { model.host = host }
         if let port = value(of: "--port") { model.port = port }
         if let fp = value(of: "--fingerprint") { model.hostKey = fp }
-        if args.contains("--auto-connect") || args.contains("--connect") {
-            connect()
+        let autoConnect = args.contains("--auto-connect") || args.contains("--connect")
+        let seenSetup = UserDefaults.standard.integer(forKey: Self.setupVersionKey)
+        let needsSetup = seenSetup < Self.currentSetupVersion
+            && !autoConnect
+            && !(isUpgrade && permissions.accessibility)
+        if needsSetup {
+            isInitialSetup = true
+            // Upgrading users likely already granted Local Network; check silently
+            // so the Setup row starts green instead of showing Allow….
+            if isUpgrade { model.nearby.start() }
+            showSetup(mode: isUpgrade ? .upgrade : .firstLaunch)
+        } else {
+            if seenSetup < Self.currentSetupVersion && !autoConnect {
+                UserDefaults.standard.set(Self.currentSetupVersion, forKey: Self.setupVersionKey)
+            }
+            showConnectWindow()
+            if autoConnect { connect() }
         }
     }
 
     /// Clicking the Dock icon with nothing on screen brings back the connect window.
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        if !flag { showConnectWindow() }
+        if !flag {
+            if isInitialSetup, let setupWindow {
+                setupWindow.makeKeyAndOrderFront(nil)
+            } else {
+                showConnectWindow()
+            }
+        }
         return true
     }
 
@@ -305,17 +372,73 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     }
 
     @objc private func showConnectWindow() {
-        if let window = connectWindow, let hosting = connectHosting {
+        if connectWindow == nil {
+            buildConnectWindow()
+        } else if let window = connectWindow, let hosting = connectHosting {
             HostedWindowSizing.fit(window, hosting)
         }
         connectWindow?.makeKeyAndOrderFront(nil)
         NSApp.activate()
     }
 
+    @objc private func showPermissions() {
+        showSetup(mode: .manage)
+    }
+
+    private func showSetup(mode: SetupView.Mode) {
+        permissions.refresh()
+        if let setupWindow {
+            setupWindow.makeKeyAndOrderFront(nil)
+            NSApp.activate()
+            return
+        }
+        let view = SetupView(permissions: permissions, nearby: model.nearby, mode: mode,
+                             onContentSizeChanged: { [weak self] in self?.scheduleSetupWindowRefit() },
+                             onDone: { [weak self] in self?.finishSetup() })
+        let hosting = NSHostingController(rootView: view)
+        hosting.sizingOptions = HostedWindowSizing.sizingOptions
+        let window = NSWindow(contentViewController: hosting)
+        window.styleMask = [.titled, .closable, .fullSizeContentView]
+        window.titlebarAppearsTransparent = true
+        window.titleVisibility = .hidden
+        window.title = mode == .manage ? "Permissions" : "Set Up Glass Act Viewer"
+        window.isMovableByWindowBackground = true
+        window.isReleasedWhenClosed = false
+        window.delegate = self
+        HostedWindowSizing.fitInitial(window, hosting)
+        window.center()
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate()
+        setupWindow = window
+        setupHosting = hosting
+        setupTimer?.invalidate()
+        setupTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.permissions.refresh()
+                self?.scheduleSetupWindowRefit()
+            }
+        }
+    }
+
+    private func finishSetup() {
+        setupWindow?.close() // windowWillClose marks completion and opens Connect on initial setup
+    }
+
+    private func scheduleSetupWindowRefit() {
+        guard !HostedWindowSizing.swiftUISizesWindows, !setupRefitPending else { return }
+        setupRefitPending = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.setupRefitPending = false
+            guard let window = self.setupWindow, let hosting = self.setupHosting else { return }
+            HostedWindowSizing.fit(window, hosting)
+        }
+    }
+
     @objc private func showSettings() {
         if settingsWindow == nil {
-            let view = SettingsView(settings: settings, viewerFingerprint: viewerFingerprint, knownHosts: knownHosts,
-                                    nearby: model.nearby) { [weak self] key, fingerprint in
+            let view = SettingsView(settings: settings, permissions: permissions, viewerFingerprint: viewerFingerprint,
+                                    knownHosts: knownHosts, nearby: model.nearby) { [weak self] key, fingerprint in
                 self?.forgetRememberedWindowSizes(addressKey: key, fingerprint: fingerprint)
             }
             let hosting = NSHostingController(rootView: view)
@@ -375,6 +498,7 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         ] + (updater.isEnabled ? [updater.menuItem()] : []) + [
             .separator(),
             item("Settings…", #selector(showSettings), ",", target: self),
+            item("Permissions…", #selector(showPermissions), target: self),
             .separator(),
             servicesItem,
             .separator(),
@@ -408,6 +532,8 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             // Mouse-driven while a session has focus: every key equivalent
             // goes to the host (CanvasView.performKeyEquivalent).
             item("Enter Full Screen", #selector(NSWindow.toggleFullScreen(_:)), "f", [.command, .control]),
+            .separator(),
+            item("Send System Shortcuts", #selector(toggleSendSystemShortcuts), target: self),
         ])
         let window = submenu("Window", [
             item("Minimize", #selector(NSWindow.performMiniaturize(_:)), "m"),
@@ -437,9 +563,16 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             return agentActive
         case #selector(copyViewerFingerprint):
             return !viewerFingerprint.isEmpty
+        case #selector(toggleSendSystemShortcuts):
+            menuItem.state = settings.sendSystemShortcuts ? .on : .off
+            return true
         default:
             return true
         }
+    }
+
+    @objc private func toggleSendSystemShortcuts() {
+        settings.sendSystemShortcuts.toggle()
     }
 
     @objc private func copyViewerFingerprint() {
@@ -448,7 +581,7 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
-        true
+        !isInitialSetup
     }
 
     private func buildConnectWindow() {
@@ -1168,6 +1301,10 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         canvasWindow?.orderOut(nil)
         canvasWindow = nil
         displaysMenu.attach(to: nil)
+        if systemShortcutTap.isRunning {
+            systemShortcutTap.stop()
+            SessionLog.shared.write("system_shortcuts", "started=0")
+        }
     }
 
     // MARK: - Agents (Settings › Agents)
@@ -1335,6 +1472,7 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     /// liveness timeout before accepting the next viewer), saying why: the
     /// wait (normally one round trip) lets the goodbye out before exit.
     func applicationWillTerminate(_ notification: Notification) {
+        systemShortcutTap.stop()
         saveWindowSizeOnTeardown()
         controller?.agentDriver?.endAgentSession()
         agentServer?.stop()
@@ -1447,6 +1585,7 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         let canvas = CanvasView(controller: controller, grid: grid, panMode: panMode)
         canvas.frame = NSRect(origin: .zero, size: size)
         canvas.autoresizingMask = [.width, .height]
+        canvas.onFirstResponderChanged = { [weak self] in self?.updateSystemShortcutCapture() }
         if !sharedWindow && !temporaryLockDisplay {
             canvas.onSizeSettled = { [weak self] settledSize in
                 self?.handleCanvasSizeSettled(settledSize)
@@ -1463,6 +1602,7 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         window.acceptsMouseMovedEvents = true
         canvas.startPresenting()
         canvasWindow = window
+        updateSystemShortcutCapture()
         openedCanvasSize = canvas.bounds.size
         isProgrammaticResize = false
         if !handshakeUsedRememberedSize, remembered != nil {
@@ -1490,7 +1630,7 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
                     visible: window.occlusionState.contains(.visible))
             }
         }
-        connectWindow.orderOut(nil)
+        connectWindow?.orderOut(nil)
         // Live subtitle: bandwidth (+ codec) for every session; g2g appended
         // on full-display sessions. The title stays the host's (or the shared
         // window's) name.
@@ -1812,10 +1952,23 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         return NSSize(width: (vis.width - 20).rounded(.down), height: (vis.height - chromeH - 20).rounded(.down))
     }
 
-    /// Closing the session window ends the session and returns to the
-    /// connect window (whose own close quits the app).
+    /// Closing Setup finishes onboarding (opening Connect on first launch);
+    /// closing the session window ends the session and returns to Connect.
     func windowWillClose(_ notification: Notification) {
-        guard let window = notification.object as? NSWindow, window == canvasWindow else { return }
+        guard let window = notification.object as? NSWindow else { return }
+        if window === setupWindow {
+            setupTimer?.invalidate()
+            setupTimer = nil
+            setupWindow = nil
+            setupHosting = nil
+            UserDefaults.standard.set(Self.currentSetupVersion, forKey: Self.setupVersionKey)
+            if isInitialSetup {
+                isInitialSetup = false
+                showConnectWindow()
+            }
+            return
+        }
+        guard window == canvasWindow else { return }
         disconnect()
     }
 
@@ -1845,5 +1998,106 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
            windowSizeEditedByUser || size != openedCanvasSize {
             recordWindowSizeIfEligible(size)
         }
+    }
+
+    // MARK: - System shortcuts (View › Send System Shortcuts, #47)
+
+    func applicationDidBecomeActive(_ notification: Notification) {
+        permissions.refresh()
+        updateSystemShortcutCapture()
+    }
+
+    func applicationWillResignActive(_ notification: Notification) {
+        updateSystemShortcutCapture(forceInactive: true)
+    }
+
+    func applicationDidResignActive(_ notification: Notification) {
+        updateSystemShortcutCapture()
+    }
+
+    func windowDidBecomeKey(_ notification: Notification) {
+        guard let window = notification.object as? NSWindow else { return }
+        if window === setupWindow {
+            permissions.refresh()
+            return
+        }
+        guard window === canvasWindow else { return }
+        updateSystemShortcutCapture()
+    }
+
+    func windowDidResignKey(_ notification: Notification) {
+        guard let window = notification.object as? NSWindow, window === canvasWindow else { return }
+        updateSystemShortcutCapture()
+    }
+
+    func windowWillBeginSheet(_ notification: Notification) {
+        guard let window = notification.object as? NSWindow, window === canvasWindow else { return }
+        updateSystemShortcutCapture(forceInactive: true)
+    }
+
+    func windowDidEndSheet(_ notification: Notification) {
+        guard let window = notification.object as? NSWindow, window === canvasWindow else { return }
+        updateSystemShortcutCapture()
+    }
+
+    private var isSessionAcceptingSystemShortcuts: Bool {
+        guard settings.sendSystemShortcuts,
+              controller != nil,
+              NSApp.isActive,
+              !menuTracking,
+              let window = canvasWindow,
+              window.isKeyWindow,
+              window.attachedSheet == nil,
+              let canvas = window.contentView as? CanvasView,
+              window.firstResponder === canvas
+        else { return false }
+        return true
+    }
+
+    private func updateSystemShortcutCapture(promptIfNeeded: Bool = false, forceInactive: Bool = false) {
+        permissions.refresh()
+        guard settings.sendSystemShortcuts else {
+            if systemShortcutTap.isRunning {
+                systemShortcutTap.stop()
+                SessionLog.shared.write("system_shortcuts", "started=0")
+            }
+            return
+        }
+        if promptIfNeeded && !permissions.accessibility {
+            permissions.requestAccessibility()
+        }
+        guard canvasWindow != nil, controller != nil else {
+            if systemShortcutTap.isRunning {
+                systemShortcutTap.stop()
+                SessionLog.shared.write("system_shortcuts", "started=0")
+            }
+            return
+        }
+        let capturing = !forceInactive && isSessionAcceptingSystemShortcuts
+        let a11y = ViewerPermissions.localAccessibility()
+        if systemShortcutTap.isRunning {
+            if !permissions.accessibility {
+                // Permission was revoked while the session was open.
+                systemShortcutTap.stop()
+                SessionLog.shared.write("system_shortcuts", "started=0 revoked=1")
+                return
+            }
+            systemShortcutTap.update(capturing: capturing, localAccessibility: a11y)
+            if capturing { systemShortcutTap.checkHealth() }
+        } else if permissions.accessibility {
+            let started = systemShortcutTap.start(capturing: capturing, localAccessibility: a11y)
+            SessionLog.shared.write("system_shortcuts", "started=\(started ? 1 : 0) ax=1")
+        }
+    }
+
+    private func handleCapturedSystemKey(_ key: SystemShortcutTap.CapturedKey) {
+        guard let controller, isSessionAcceptingSystemShortcuts else { return }
+        if key.isKeyDown {
+            for event in SystemShortcuts.reconcileModifiers(modifierFlags: key.modifierFlags, heldKeys: controller.held.keys) {
+                controller.sendInput(kind: event.kind, x: event.x, y: event.y, a: event.a, b: event.b)
+            }
+        }
+        let forwarded = Int(Int32(bitPattern: KeyModifiers.forwarded(key.modifierFlags)))
+        controller.sendInput(kind: key.isKeyDown ? 5 : 6, x: Int(key.keyCode), y: 0, a: forwarded, b: 0)
     }
 }

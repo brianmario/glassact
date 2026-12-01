@@ -7,11 +7,11 @@ import SwiftUI
 /// Glass Act Viewer › Settings…: what applies to every connection.
 struct SettingsView: View {
     @Bindable var settings: ViewerSettings
+    let permissions: ViewerPermissions
     let viewerFingerprint: String
     let knownHosts: KnownHosts
     let nearby: NearbyHosts
     var onForgetHost: (_ key: String, _ fingerprint: String) -> Void = { _, _ in }
-    @State private var clipboard = NSPasteboard.general.accessBehavior
     @State private var hosts: [(key: String, fingerprint: String)] = []
     @State private var copied = false
 
@@ -55,34 +55,81 @@ struct SettingsView: View {
             }
 
             Section {
-                LabeledContent("Local Network") {
-                    if nearby.isBlocked {
-                        Button("Open Settings…") { NearbyHosts.openPrivacySettings() }
-                    } else {
+                Toggle("Send system shortcuts", isOn: $settings.sendSystemShortcuts)
+                if settings.sendSystemShortcuts && !permissions.accessibility {
+                    LabeledContent(ViewerPermissions.PaneName.deviceControl) {
+                        HStack(spacing: 8) {
+                            Text("Not Allowed")
+                                .foregroundStyle(.secondary)
+                            Button(permissions.askedAccessibility ? "Open Settings…" : "Allow…") {
+                                permissions.requestAccessibility()
+                            }
+                        }
+                    }
+                }
+            } header: {
+                Text("Keyboard")
+            } footer: {
+                Text("Sends macOS shortcuts like ⌘Space, ⌘Tab, ⌘`, ⌘H, ⇧⌘3–6 and F1–F16 to the remote Mac while a "
+                     + "session window has focus, matching built-in Screen Sharing. Mission Control (⌃↑, ⌃←, ⌃→) and "
+                     + "hardware keys stay on this Mac. Needs Glass Act Viewer allowed under "
+                     + "\(ViewerPermissions.PaneName.deviceControl).")
+                    .settingsFooter()
+            }
+
+            Section {
+                LabeledContent(ViewerPermissions.PaneName.localNetwork) {
+                    switch nearby.access {
+                    case .allowed:
                         Label("Allowed", systemImage: "checkmark.circle.fill")
                             .foregroundStyle(.green)
+                    case .blocked:
+                        Button("Open Settings…") { permissions.requestLocalNetwork(nearby) }
+                    case .unknown:
+                        Button("Allow…") { permissions.requestLocalNetwork(nearby) }
                     }
                 }
                 LabeledContent("Clipboard") {
-                    if clipboard == .alwaysAllow {
+                    if permissions.clipboard == .alwaysAllow {
                         Label("Always Allowed", systemImage: "checkmark.circle.fill")
                             .foregroundStyle(.green)
                     } else {
                         HStack(spacing: 8) {
-                            Text(clipboard == .alwaysDeny ? "Off" : "Asks Each Time")
+                            Text(permissions.clipboard == .alwaysDeny ? "Off" : "Asks Each Time")
                                 .foregroundStyle(.secondary)
-                            Button("Open Settings…") { NearbyHosts.openPrivacySettings("Privacy_Pasteboard") }
+                            Button(permissions.clipboard == .default ? "Allow…" : "Open Settings…") {
+                                permissions.requestClipboard()
+                            }
                         }
+                    }
+                }
+                LabeledContent("System Shortcuts") {
+                    if permissions.accessibility {
+                        Label("Allowed", systemImage: "checkmark.circle.fill")
+                            .foregroundStyle(.green)
+                    } else if settings.sendSystemShortcuts {
+                        HStack(spacing: 8) {
+                            Text("Not Allowed")
+                                .foregroundStyle(.secondary)
+                            Button(permissions.askedAccessibility ? "Open Settings…" : "Allow…") {
+                                permissions.requestAccessibility()
+                            }
+                        }
+                    } else {
+                        Text("Off")
+                            .foregroundStyle(.secondary)
                     }
                 }
             } header: {
                 Text("Permissions")
             } footer: {
-                Text(clipboard == .alwaysDeny
+                Text(permissions.clipboard == .alwaysDeny
                      ? "Clipboard sharing is off: copies on either Mac won’t reach the other. Choose Always Allow "
-                        + "for Glass Act Viewer under Paste from Other Apps."
+                        + "for Glass Act Viewer under Paste from Other Apps. System shortcuts need Glass Act Viewer "
+                        + "allowed under \(ViewerPermissions.PaneName.deviceControl)."
                      : "Local Network lets Glass Act Viewer find and reach Macs nearby. For clipboard sharing, choose "
-                        + "Always Allow under Paste from Other Apps so macOS doesn’t ask on every copy.")
+                        + "Always Allow under Paste from Other Apps so macOS doesn’t ask on every copy. System "
+                        + "shortcuts need Glass Act Viewer allowed under \(ViewerPermissions.PaneName.deviceControl).")
                     .settingsFooter()
             }
 
@@ -149,12 +196,15 @@ struct SettingsView: View {
         .frame(width: 500)
         .frame(minHeight: 430)
         .onAppear(perform: reload)
+        .onChange(of: settings.sendSystemShortcuts) { _, _ in
+            permissions.refresh()
+        }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { _ in reload() }
     }
 
     private func reload() {
         hosts = knownHosts.all
-        clipboard = NSPasteboard.general.accessBehavior
+        permissions.refresh()
         copied = false
     }
 

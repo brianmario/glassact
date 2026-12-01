@@ -80,4 +80,53 @@ public enum KeyModifiers {
         }
         return modifierFlags & either != 0
     }
+
+    /// True for the left/right chord modifiers (⌃, ⇧, ⌥, ⌘), excluding the
+    /// lock/fn keys (Caps Lock 57, Fn 63).
+    public static func isChordModifier(_ keyCode: UInt16) -> Bool {
+        switch keyCode {
+        case 54, 55, 56, 58, 59, 60, 61, 62: true
+        default: false
+        }
+    }
+
+    /// Side-less flag bit for a chord modifier key code (0 for any other key).
+    public static func sideLessBit(forChordModifier keyCode: Int) -> UInt {
+        switch keyCode {
+        case 59, 62: control
+        case 56, 60: shift
+        case 55, 54: command
+        case 58, 61: option
+        default: 0
+        }
+    }
+
+    /// Which left/right chord modifier key codes are down according to
+    /// `modifierFlags` (NSEvent / CGEventFlags raw layout). Uses each side's
+    /// device bit when present for that modifier pair; when only the side-less
+    /// bit is set (synthetic flags), keeps whichever side is already in
+    /// `existing` or defaults to the left key.
+    public static func heldChordModifiers(in modifierFlags: UInt, existing: Set<Int> = []) -> Set<Int> {
+        var out: Set<Int> = []
+        let pairs: [(left: Int, leftBit: UInt, right: Int, rightBit: UInt, either: UInt)] = [
+            (59, 0x0001, 62, 0x2000, control),
+            (56, 0x0002, 60, 0x0004, shift),
+            (55, 0x0008, 54, 0x0010, command),
+            (58, 0x0020, 61, 0x0040, option),
+        ]
+        for p in pairs {
+            guard modifierFlags & p.either != 0 else { continue }
+            let sideBits = modifierFlags & (p.leftBit | p.rightBit)
+            if sideBits != 0 {
+                if modifierFlags & p.leftBit != 0 { out.insert(p.left) }
+                if modifierFlags & p.rightBit != 0 { out.insert(p.right) }
+            } else {
+                var matchedExisting = false
+                if existing.contains(p.left) { out.insert(p.left); matchedExisting = true }
+                if existing.contains(p.right) { out.insert(p.right); matchedExisting = true }
+                if !matchedExisting { out.insert(p.left) }
+            }
+        }
+        return out
+    }
 }
