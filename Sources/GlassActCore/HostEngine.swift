@@ -1898,12 +1898,16 @@ public final class HostEngine: @unchecked Sendable {
     public func publishCursorImage(width: Int, height: Int, hotspotX: Int, hotspotY: Int,
                                    scale: Int, bgra: [UInt8]) {
         guard state == .running, cursorNegotiated,
-              width >= 1, height >= 1, width <= 512, height <= 512,
-              bgra.count == width * height * 4 else { return }
+              width >= 1, height >= 1,
+              width <= ControlMessage.maxCursorDimension,
+              height <= ControlMessage.maxCursorDimension,
+              scale >= 1, scale <= ControlMessage.maxCursorScale,
+              bgra.count == width * height * 4,
+              bgra.count <= ControlMessage.maxCursorImageBytes else { return }
         sendControl(.cursorImage(width: UInt16(width), height: UInt16(height),
                                  hotspotX: UInt16(clamping: hotspotX),
                                  hotspotY: UInt16(clamping: hotspotY),
-                                 scale: UInt8(clamping: scale), bgra: bgra))
+                                 scale: UInt8(scale), bgra: bgra))
     }
     /// Formation: this many tiles churning in one tick form the region; a
     /// frame touching fewer counts as quiet (typing returns to tiles).

@@ -792,7 +792,8 @@ public enum ControlMessage: Equatable, Sendable {
         case 0x0C:
             guard let w = r.readU16(), let h = r.readU16(),
                   let hx = r.readU16(), let hy = r.readU16(), let scale = r.readU8(),
-                  w >= 1, h >= 1, w <= 512, h <= 512, scale >= 1, scale <= 4,
+                  w >= 1, h >= 1, Int(w) <= Self.maxCursorDimension, Int(h) <= Self.maxCursorDimension,
+                  scale >= 1, Int(scale) <= Self.maxCursorScale,
                   let bgra = unsafe r.readBytes(Int(w) * Int(h) * 4) else { return nil }
             return unsafe .cursorImage(width: w, height: h, hotspotX: hx, hotspotY: hy,
                                 scale: scale, bgra: [UInt8](bgra))
@@ -965,6 +966,13 @@ extension ControlMessage: TLVMessage {
     /// less: an exactly-1 MiB clipboard would be one byte over the bound
     /// and tear the session down.
     public static let maxClipboardBytes = Int(maxBodyLength) - 1
+    /// CURSOR_IMAGE (0x0C) bounds (§3.5): width/height 1–512 px, scale 1–4,
+    /// and 9-byte header + BGRA payload within `maxBodyLength` (a 512×512
+    /// bitmap is 1 MiB + 9 B and would exceed `maxBodyLength`).
+    public static let maxCursorDimension = 512
+    public static let maxCursorScale = 4
+    public static let cursorImageHeaderBytes = 9
+    public static let maxCursorImageBytes = Int(maxBodyLength) - cursorImageHeaderBytes
 }
 
 /// Incremental TLV deframer for the reliable control stream (shared framing
