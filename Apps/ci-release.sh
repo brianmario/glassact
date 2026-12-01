@@ -52,12 +52,16 @@ notarize() { # <zip>
 	xcrun notarytool submit "$1" --key "$ASC_KEY_PATH" --key-id "$ASC_KEY_ID" $issuer --wait --timeout 30m
 }
 
+echo "▸ packages: resolving"
+../scripts/resolve-packages "$OUT/packages"
+
 for SCHEME in Host Viewer; do
 	if [[ $SCHEME == Host ]]; then PROFILE=$HOST_PROFILE; else PROFILE=$VIEWER_PROFILE; fi
 	ARCHIVE=$OUT/$SCHEME.xcarchive
 	echo "▸ $SCHEME: archiving"
 	xcodebuild archive -quiet -project GlassActApps.xcodeproj -scheme $SCHEME -configuration Release \
 		-destination 'generic/platform=macOS' -archivePath $ARCHIVE -clonedSourcePackagesDirPath $OUT/packages \
+		-onlyUsePackageVersionsFromResolvedFile \
 		DEVELOPMENT_TEAM=$TEAM CODE_SIGN_STYLE=Manual CODE_SIGN_IDENTITY="$IDENTITY" \
 		GLASSACT_PROFILE_$SCHEME="$PROFILE" \
 		GLASSACT_VERSION=$VERSION CURRENT_PROJECT_VERSION=$BUILD_NUMBER GLASSACT_COMMIT=$COMMIT
