@@ -40,14 +40,25 @@ public struct TLVDeframer<M: TLVMessage> {
         buffer.append(contentsOf: data)
     }
 
+    /// Outcome of inspecting one raw TLV frame inside `nextRaw(_:)`.
+    public enum RawOutcome {
+        /// The frame was accepted and consumed (handled, or an unknown type to skip).
+        case handled
+        /// The frame's body was invalid (latches `isMalformed` and clears buffered bytes).
+        case malformed
+    }
+
     private enum Scan {
         case needMore
         case malformed
-        case event(Event, nextOffset: Int)
+        case handled(nextOffset: Int)
     }
 
-    public mutating func next() -> Event? {
-        guard !isMalformed else { return nil }
+    /// Drain the next complete TLV frame without allocating a parsed `M` first.
+    /// Returns `true` when a frame was consumed, `false` when more bytes are
+    /// needed or the stream is malformed (check `isMalformed` afterward).
+    public mutating func nextRaw(_ handle: (_ type: UInt8, _ body: UnsafeRawBufferPointer) -> RawOutcome) -> Bool {
+        guard !isMalformed else { return false }
         let offset = readOffset
         let scan = buffer.withUnsafeBytes { raw -> Scan in
             guard offset < raw.count else { return .needMore }
@@ -72,23 +83,20 @@ public struct TLVDeframer<M: TLVMessage> {
             guard raw.count - bodyStart >= bodyLen else { return .needMore }
             let bodyEnd = bodyStart + bodyLen
             let body = unsafe UnsafeRawBufferPointer(rebasing: raw[bodyStart ..< bodyEnd])
-            if let message = unsafe M.parseBody(type: type, body) {
-                return .event(.message(message), nextOffset: bodyEnd)
+            switch unsafe handle(type, body) {
+            case .handled: return .handled(nextOffset: bodyEnd)
+            case .malformed: return .malformed
             }
-            if M.isKnownType(type) {
-                return .malformed // known type with an invalid body
-            }
-            return .event(.skippedUnknown(type: type), nextOffset: bodyEnd)
         }
         switch scan {
         case .needMore:
-            return nil
+            return false
         case .malformed:
             isMalformed = true
             buffer.removeAll(keepingCapacity: false)
             readOffset = 0
-            return nil
-        case let .event(event, nextOffset):
+            return false
+        case let .handled(nextOffset):
             readOffset = nextOffset
             if readOffset == buffer.count {
                 buffer.removeAll(keepingCapacity: true)
@@ -97,7 +105,23 @@ public struct TLVDeframer<M: TLVMessage> {
                 buffer.removeFirst(readOffset)
                 readOffset = 0
             }
-            return event
+            return true
         }
+    }
+
+    public mutating func next() -> Event? {
+        var out: Event?
+        _ = unsafe nextRaw { type, body in
+            if let message = unsafe M.parseBody(type: type, body) {
+                out = .message(message)
+                return .handled
+            }
+            if M.isKnownType(type) {
+                return .malformed // known type with an invalid body
+            }
+            out = .skippedUnknown(type: type)
+            return .handled
+        }
+        return out
     }
 }
