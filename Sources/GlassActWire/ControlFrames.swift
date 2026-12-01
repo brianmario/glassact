@@ -76,6 +76,54 @@ public enum ControlFrames {
         return unsafe w.offset
     }
 
+    // MARK: - Allocation-free decoders (reused caller buffers, #28)
+
+    /// Checked ACK body decode (type 0x03) into a caller-owned `bitmap` buffer
+    /// (capacity kept). Returns nil on any structural mismatch (INV-6).
+    public static func decodeAck(_ body: UnsafeRawBufferPointer,
+                                 bitmap: inout [UInt8]) -> (frameSeq: UInt32, dgramCnt: UInt16)? {
+        var r = unsafe ByteReader(body)
+        guard let seq = r.readU32(), let cnt = r.readU16(), cnt >= 1,
+              let bytes = unsafe r.readBytes((Int(cnt) + 7) / 8) else { return nil }
+        bitmap.removeAll(keepingCapacity: true)
+        unsafe bitmap.append(contentsOf: bytes)
+        return (seq, cnt)
+    }
+
+    /// Checked SCROLL_ACK body decode (type 0x07) into a caller-owned `skipped`
+    /// buffer (capacity kept). Returns nil on any structural mismatch (INV-6).
+    public static func decodeScrollAck(_ body: UnsafeRawBufferPointer,
+                                       skipped: inout [UInt16]) -> (frameSeq: UInt32, digest: UInt64)? {
+        var r = unsafe ByteReader(body)
+        // Validate before reserving (INV-6): cnt indices + the digest.
+        guard let seq = r.readU32(), let cnt = r.readU16(),
+              r.remaining >= Int(cnt) * 2 + 8 else { return nil }
+        skipped.removeAll(keepingCapacity: true)
+        if skipped.capacity < Int(cnt) { skipped.reserveCapacity(Int(cnt)) }
+        for _ in 0..<cnt {
+            guard let idx = r.readU16() else { return nil }
+            skipped.append(idx)
+        }
+        guard let digest = r.readU64() else { return nil }
+        return (seq, digest)
+    }
+
+    /// Checked DELTA_NACK body decode (type 0x0A) into a caller-owned `tiles`
+    /// buffer (capacity kept). Returns nil on any structural mismatch (INV-6).
+    public static func decodeDeltaNack(_ body: UnsafeRawBufferPointer,
+                                       tiles: inout [UInt16]) -> UInt32? {
+        var r = unsafe ByteReader(body)
+        guard let seq = r.readU32(), let cnt = r.readU16(),
+              r.remaining >= Int(cnt) * 2 else { return nil }
+        tiles.removeAll(keepingCapacity: true)
+        if tiles.capacity < Int(cnt) { tiles.reserveCapacity(Int(cnt)) }
+        for _ in 0..<cnt {
+            guard let idx = r.readU16() else { return nil }
+            tiles.append(idx)
+        }
+        return seq
+    }
+
     private static func varintSize(_ v: Int) -> Int {
         v < 0x80 ? 1 : v < 0x4000 ? 2 : v < 0x20_0000 ? 3 : 4
     }

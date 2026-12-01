@@ -213,6 +213,92 @@ import GlassActTestSupport
         }
         #expect(loop.host.stats.scrollDigestRepairs == 3, "each forced mismatch demotes its rect")
     }
+
+    /// INV-7 (#28): Host-side control parsing for ACK, SCROLL_ACK (with skipped
+    /// tiles and digest repair) and DELTA_NACK decodes into reused buffers and
+    /// allocates nothing in steady state.
+    @Test func INV_7_hostControlParsingAllocatesNothing() throws {
+        switch MallocCounter.install() {
+        case .installed: break
+        case .missing:
+            Issue.record("libmalloc exports no malloc_logger")
+            return
+        case .busy: return
+        }
+        defer { MallocCounter.uninstall() }
+        let boundary = try #require(Self.boundaryAllocations())
+
+        var rng = SplitMix64(seed: 2026_12_01)
+        let loop = Loop(width: Self.width, height: Self.height)
+        var frame = Self.noise(&rng)
+        loop.encode(frame)
+        for _ in 0..<3 { loop.encode(frame) } // warm deframer & ACK bitmap capacity
+
+        // Warm SCROLL_ACK and DELTA_NACK decode scratch capacities before counting.
+        let warmSkipped = [UInt16(1), UInt16(2), UInt16(3), UInt16(4)]
+        let warmScrollAck = Data(ControlMessage.scrollAck(frameSeq: 0, skipped: warmSkipped, digest: 0).encoded())
+        let warmDeltaNack = Data(ControlMessage.deltaNack(frameSeq: 0, tiles: warmSkipped).encoded())
+        loop.host.handleControl(warmScrollAck, nowUS: loop.now)
+        loop.host.handleControl(warmDeltaNack, nowUS: loop.now)
+
+        // 1. Live batch ACK through `handleControl`.
+        frame = Self.moved(frame, mx: 0, my: -64, &rng)
+        loop.now += 16_000
+        frame.encode(host: loop.host, nowUS: loop.now)
+        let toViewerControl = loop.hostOut.sentControl
+        let toViewerDgrams = loop.hostOut.sentDatagrams
+        loop.hostOut.sentControl.removeAll()
+        loop.hostOut.sentDatagrams.removeAll()
+        for c in toViewerControl { loop.viewer.handleControl(c, nowUS: loop.now) }
+        for d in toViewerDgrams { loop.viewer.handleDatagram(d, nowUS: loop.now) }
+        loop.viewer.tick(nowUS: loop.now)
+        let viewerFrames = loop.viewerOut.sentControl
+        loop.viewerOut.sentControl.removeAll()
+        #expect(!viewerFrames.isEmpty)
+
+        // Separate the viewer's SCROLL_ACK from its batch ACKs so we exercise
+        // BOTH live ACK decoding AND a skipped+mismatch SCROLL_ACK repair inside
+        // the counted window.
+        var ackOnlyFrames: [Data] = []
+        var scrollSeq: UInt32?
+        for rawFrame in viewerFrames {
+            var isScrollAck = false
+            for msg in controlMessages([rawFrame]) {
+                if case let .scrollAck(seq, _, _) = msg {
+                    scrollSeq = seq
+                    isScrollAck = true
+                }
+            }
+            if !isScrollAck { ackOnlyFrames.append(rawFrame) }
+        }
+        let seq = try #require(scrollSeq, "moved frame must emit a SCROLL_ACK")
+        let ackSeq = loop.host.batches.first(where: { $0.active })?.frameSeq ?? 1
+        let skippedMsg = Data(ControlMessage.scrollAck(
+            frameSeq: seq,
+            skipped: [UInt16(loop.host.grid.count / 2 + 3), UInt16.max],
+            digest: 0xDEAD_BEEF
+        ).encoded())
+        let deltaNackMsg = Data(ControlMessage.deltaNack(frameSeq: ackSeq, tiles: [0, 1, UInt16.max]).encoded())
+
+        let acksBefore = loop.host.stats.acksReceived
+        let nacksBefore = loop.host.stats.deltaNacksRepaired
+        let repairsBefore = loop.host.stats.scrollDigestRepairs
+
+        let controlAllocs = try #require(MallocCounter.count {
+            for frame in ackOnlyFrames {
+                loop.host.handleControl(frame, nowUS: loop.now + 2_000)
+            }
+            loop.host.handleControl(skippedMsg, nowUS: loop.now + 2_000)
+            loop.host.handleControl(deltaNackMsg, nowUS: loop.now + 2_000)
+        })
+
+        #expect(loop.host.stats.acksReceived > acksBefore)
+        #expect(loop.host.stats.scrollDigestRepairs == repairsBefore + 1)
+        #expect(loop.host.stats.deltaNacksRepaired == nacksBefore + 2)
+        if Self.assertsCounts && boundary > 0 {
+            #expect(controlAllocs == 0, "Host control parsing (ACK / SCROLL_ACK / DELTA_NACK) allocated \(controlAllocs)")
+        }
+    }
 }
 
 /// Heap allocations on the calling thread, via libmalloc's `malloc_logger`.

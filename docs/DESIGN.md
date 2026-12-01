@@ -89,9 +89,14 @@ a test checks is the rule in this document.
 - **INV-7 No allocation / no ARC in per-frame tile paths** (§8). These
   exceptions are known and documented:
   - libwebp allocates when it encodes.
+  - `DispatchQueue.concurrentPerform` makes ~4 internal GCD allocations per
+    parallel tile-encode or keyframe-stripe fan-out.
   - Region and keyframe buffers are allocated when they form.
   - One `Data` is created per datagram, and per control frame, at the
     transport boundary.
+  - Host-side per-batch control parsing (`ACK`, `SCROLL_ACK`, `DELTA_NACK`)
+    decodes into reused buffers (`ControlFrames.decode*`) with zero steady-state
+    allocations.
 - **INV-8 Canvas is exactly-as-coded.** Nothing filters the canvas. Video and
   the cursor composite at present time from separate buffers.
   - Transient lossy paints (the cold-start first paint) do write
@@ -119,7 +124,9 @@ a test checks is the rule in this document.
   `Tests/CodecTests/WebPDecodeFuzzTests.swift` and
   `INV_6_mutatedStripedKeyframesApplyExactlyOrDropCleanly` in
   `KeyframeDecodeFuzzTests.swift` (100× iterations under `just test-exhaustive`)
-- `INV_7_noPerFrameArenaGrowth`
+- `INV_7_noPerFrameArenaGrowth`, plus
+  `INV_7_steadyStateScrollTickAllocatesOnlyTheControlFrame` and
+  `INV_7_hostControlParsingAllocatesNothing` in `ScrollAllocationTests.swift`
 - `INV_8_canvasExactlyAsCoded`
 - `INV_9_oneInflightSlotPerTile`, plus `INV_9_staleAckAndStaleTimeoutAreIgnored`
   in `TileLedgerTests.swift`
