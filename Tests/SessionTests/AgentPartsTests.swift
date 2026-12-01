@@ -65,6 +65,34 @@ import GlassActSession
         #expect(!AgentPaths.isValidName("../x"))
         #expect(!AgentPaths.isValidName(""))
     }
+
+    @Test func disconnectAllHeadlessStopsLiveSessionsAndIgnoresStaleSockets() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ga-un-\(UInt32.random(in: 0...UInt32.max))", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        // A stale file with .sock suffix must be ignored.
+        try Data().write(to: dir.appendingPathComponent("stale.sock"))
+
+        let livePath = dir.appendingPathComponent("work.sock")
+        nonisolated(unsafe) var box: AgentSocketServer?
+        let server = AgentSocketServer(path: livePath) { op, _ in
+            if op == "disconnect" {
+                DispatchQueue.global().async { box?.stop() }
+                return ["disconnected": true]
+            }
+            return ["connected": true]
+        }
+        box = server
+        try server.start()
+        defer { server.stop() }
+
+        #expect(AgentLauncher.liveHeadlessSessions(directory: dir) == ["work"])
+        let stopped = AgentLauncher.disconnectAllHeadless(directory: dir, timeout: 2)
+        #expect(stopped == ["work"])
+        #expect(AgentLauncher.liveHeadlessSessions(directory: dir).isEmpty)
+    }
 }
 
 @Suite struct MCPServerTests {

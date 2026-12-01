@@ -1113,6 +1113,15 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         }
     }
 
+    /// Main thread. Stops sharing and drains all file-writing queues so
+    /// uninstall can delete traces and audit logs without racing pending writes.
+    func stopAndDrainForUninstall() {
+        stop()
+        encodeQueue.sync {}
+        traceQueue.sync {}
+        agentAudit.close()
+    }
+
     /// Main thread. Stop capturing once nothing needs frames — no session, no trace being
     /// recorded (`force`: the system stopped the stream itself) — and put back what a
     /// session changed: the display's mode, a shared window's frame. The listener stays.

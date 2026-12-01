@@ -59,6 +59,19 @@ final class CrashReporter {
         refresh()
     }
 
+    /// Unsubscribe from MetricKit so late reports don't recreate the folder (uninstall).
+    func stop() {
+        reportsTask?.cancel()
+        reportsTask = nil
+        manager = nil
+        if let subscriber {
+            MXMetricManager.shared.remove(subscriber)
+            self.subscriber = nil
+        }
+        notice = nil
+        onNotice = nil
+    }
+
     private func ingest(_ payloads: [(json: Data, end: Date)]) {
         var saved = false
         for payload in payloads {

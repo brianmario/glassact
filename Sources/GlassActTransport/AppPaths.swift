@@ -7,11 +7,19 @@ public import Foundation
 /// - logs in `~/Library/Logs/Glass Act`.
 /// Both are created (0700) on first use.
 public enum AppPaths {
-    public static let dataDirectory: URL = ensure(
-        URL.applicationSupportDirectory.appendingPathComponent("Glass Act", isDirectory: true))
+    /// Default data directory without creating it (for uninstall / inspection).
+    public static var dataDirectoryURL: URL {
+        URL.applicationSupportDirectory.appendingPathComponent("Glass Act", isDirectory: true)
+    }
 
-    public static let logsDirectory: URL = ensure(
-        URL.libraryDirectory.appendingPathComponent("Logs/Glass Act", isDirectory: true))
+    /// Default logs directory without creating it (for uninstall / inspection).
+    public static var logsDirectoryURL: URL {
+        URL.libraryDirectory.appendingPathComponent("Logs/Glass Act", isDirectory: true)
+    }
+
+    public static let dataDirectory: URL = ensure(dataDirectoryURL)
+
+    public static let logsDirectory: URL = ensure(logsDirectoryURL)
 
     private static func ensure(_ url: URL) -> URL {
         try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true,

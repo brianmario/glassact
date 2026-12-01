@@ -1,4 +1,5 @@
 import AppKit
+import ApplicationServices
 import GlassActAV1Decode
 import GlassActCore
 import GlassActSession
@@ -53,6 +54,10 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     private var connectHosting: NSHostingController<ConnectView>?
     private var connectRefitPending = false
     private var settingsWindow: NSWindow?
+    private var uninstallWindow: NSWindow?
+    private var uninstallHosting: NSHostingController<UninstallView>?
+    private var uninstallRefitPending = false
+    private var isUninstalling = false
     private var canvasWindow: NSWindow?
     private var controller: ViewerController?
     private var configurePoll: Timer?
@@ -344,6 +349,116 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         AboutPanel.show(tagline: "Shows and controls another Mac’s screen — pixel-exact, over a lossy network.")
     }
 
+    @objc private func showUninstall() {
+        if let uninstallWindow {
+            uninstallWindow.makeKeyAndOrderFront(nil)
+            NSApp.activate()
+            return
+        }
+        let hasAccessibility = AXIsProcessTrusted()
+        let hasClipboard = NSPasteboard.general.accessBehavior == .alwaysAllow
+        let privacyAnchor: String? = hasAccessibility ? "Privacy_Accessibility" : nil
+        let privacyActions: [UninstallConfig.PrivacyAction] = hasAccessibility
+            ? [
+                .init(title: "Device Control…", anchor: "Privacy_Accessibility"),
+                .init(title: "Privacy & Security…", anchor: nil),
+            ]
+            : [.init(title: "Privacy & Security…", anchor: nil)]
+        let config = UninstallConfig(
+            appName: "Glass Act Viewer",
+            subtitle: "Removes Glass Act Viewer’s key, data, logs, and preferences, then reveals the app in Finder so you can drag it to the Trash.",
+            activeSessionWarning: controller != nil
+                ? "Your active session will be disconnected."
+                : nil,
+            items: [
+                .init(symbol: "key.fill", tint: .orange, title: "Keychain Identity",
+                      detail: "This Mac’s viewer key in the keychain. If you reinstall later, hosts will ask you to sign in or approve again."),
+                .init(symbol: "folder.fill", tint: .blue, title: "Viewer Data & Logs",
+                      detail: "Remembered host keys, session logs, crash reports, and the local agent socket."),
+                .init(symbol: "gearshape.fill", tint: .gray, title: "Preferences",
+                      detail: "Saved hosts, recent connections, window sizes, and Viewer settings."),
+                .init(symbol: "folder.fill", tint: .red, title: "Glass Act Viewer.app",
+                      detail: "Revealed in Finder so you can drag it to the Trash (macOS doesn’t let sandboxed apps trash themselves)."),
+            ],
+            privacyDetail: "macOS doesn’t let apps remove their own privacy permissions. If you granted Glass Act Viewer "
+                + "permissions (such as \(UninstallConfig.deviceControlPaneName), Local Network, or Paste from Other Apps), "
+                + "remove them in System Settings.",
+            privacyActions: privacyActions,
+            defaultOpenPrivacy: hasAccessibility || hasClipboard || !model.nearby.isBlocked,
+            defaultPrivacyAnchor: privacyAnchor,
+            fallbackTitle: "Glass Act Viewer Data Removed",
+            fallbackDetail: "Drag Glass Act Viewer from Finder to the Trash, then quit."
+        )
+        let view = UninstallView(
+            config: config,
+            onContentSizeChanged: { [weak self] in self?.scheduleUninstallWindowRefit() },
+            onCancel: { [weak self] in self?.uninstallWindow?.close() },
+            onUninstall: { [weak self] openPrivacy, finish in
+                self?.performUninstall(openPrivacy: openPrivacy, privacyAnchor: privacyAnchor, finish: finish)
+            },
+            onQuit: { NSApp.terminate(nil) }
+        )
+        let hosting = NSHostingController(rootView: view)
+        hosting.sizingOptions = HostedWindowSizing.sizingOptions
+        let window = NSWindow(contentViewController: hosting)
+        window.styleMask = [.titled, .closable, .fullSizeContentView]
+        window.titlebarAppearsTransparent = true
+        window.titleVisibility = .hidden
+        window.title = "Uninstall Glass Act Viewer"
+        window.isMovableByWindowBackground = true
+        window.isReleasedWhenClosed = false
+        window.delegate = self
+        HostedWindowSizing.fitInitial(window, hosting)
+        window.center()
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate()
+        uninstallWindow = window
+        uninstallHosting = hosting
+    }
+
+    private func scheduleUninstallWindowRefit() {
+        guard !HostedWindowSizing.swiftUISizesWindows, !uninstallRefitPending else { return }
+        uninstallRefitPending = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.uninstallRefitPending = false
+            guard let window = self.uninstallWindow, let hosting = self.uninstallHosting else { return }
+            HostedWindowSizing.fit(window, hosting)
+        }
+    }
+
+    private func performUninstall(openPrivacy: Bool, privacyAnchor: String?,
+                                  finish: @escaping @MainActor (Bool) -> Void) {
+        isUninstalling = true
+        pendingRedial?.cancel(); pendingRedial = nil
+        configurePoll?.invalidate(); configurePoll = nil
+        stopPicturePoll()
+        agentIdleTimer?.invalidate(); agentIdleTimer = nil
+        model.nearby.stop()
+        controller?.agentDriver?.endAgentSession()
+        agentServer?.stop(); agentServer = nil
+        controller?.stop(bye: ViewerBye.quit)
+        controller?.waitUntilClosed(timeout: 1)
+        controller = nil
+        crashReporter.stop()
+        SessionLog.shared.close()
+        windowPicker?.close(); windowPicker = nil
+        teardownCanvasWindow()
+        connectWindow?.close()
+        settingsWindow?.close()
+
+        Uninstaller.removeKeychainIdentity(name: "viewer-identity")
+        _ = Uninstaller.removeViewerData(viewerSocket: AgentPaths.viewerSocket)
+        Uninstaller.removePreferences()
+
+        if openPrivacy {
+            UninstallView.openPrivacyPane(privacyAnchor)
+        }
+        NSWorkspace.shared.activateFileViewerSelecting([Bundle.main.bundleURL])
+        finish(true)
+        NSApp.terminate(nil)
+    }
+
     /// The standard menus. Key equivalents are safe while a session has
     /// focus: CanvasView claims every key equivalent first
     /// (performKeyEquivalent) and forwards it to the host, so ⌘C, ⌘Q… act on
@@ -382,6 +497,8 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             item("Hide Others", #selector(NSApplication.hideOtherApplications(_:)), "h", [.command, .option],
                  target: NSApp),
             item("Show All", #selector(NSApplication.unhideAllApplications(_:)), target: NSApp),
+            .separator(),
+            item("Uninstall Glass Act…", #selector(showUninstall), target: self),
             .separator(),
             item("Quit Glass Act Viewer", #selector(NSApplication.terminate(_:)), "q", target: NSApp),
         ])
@@ -448,7 +565,7 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
-        true
+        !isUninstalling
     }
 
     private func buildConnectWindow() {
@@ -1335,6 +1452,7 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     /// liveness timeout before accepting the next viewer), saying why: the
     /// wait (normally one round trip) lets the goodbye out before exit.
     func applicationWillTerminate(_ notification: Notification) {
+        if isUninstalling { return }
         saveWindowSizeOnTeardown()
         controller?.agentDriver?.endAgentSession()
         agentServer?.stop()
@@ -1731,7 +1849,8 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     }
 
     private func saveWindowSizeOnTeardown() {
-        guard let window = canvasWindow,
+        guard !isUninstalling,
+              let window = canvasWindow,
               windowSizeEditedByUser || window.inLiveResize,
               canSaveCanvasWindowSize(window),
               let mode = activeWindowMode,
@@ -1815,7 +1934,13 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     /// Closing the session window ends the session and returns to the
     /// connect window (whose own close quits the app).
     func windowWillClose(_ notification: Notification) {
-        guard let window = notification.object as? NSWindow, window == canvasWindow else { return }
+        guard let window = notification.object as? NSWindow else { return }
+        if window === uninstallWindow {
+            uninstallWindow = nil
+            uninstallHosting = nil
+            return
+        }
+        guard !isUninstalling, window == canvasWindow else { return }
         disconnect()
     }
 

@@ -1764,6 +1764,21 @@ automatic checks.
 - `scripts/symbolicate-crash` turns a report's stacks into function names
   with a release's dSYMs.
 
+**Uninstall (#36):**
+- macOS runs no hook when an app is dragged to the Trash, so both apps offer
+  **Uninstall Glass Act…** (`Apps/Shared/UninstallView.swift`), backed by
+  `Uninstaller` (`GlassActTransport`), and the CLI offers `glassact uninstall`
+  (`--dry-run`, `--json`).
+- Host and CLI share `~/Library/Application Support/Glass Act`, so each removes
+  only its own files (and deletes parent directories only when empty). Both apps
+  delete their data-protection keychain identity (`KeychainIdentity.delete`) and
+  preferences; Host also unregisters `SMAppService.mainApp` and moves itself to
+  the Trash (`NSWorkspace.recycle`, with Finder reveal fallback); the sandboxed
+  Viewer clears its container data/logs/socket and reveals itself in Finder.
+- Because apps can't reliably self-revoke TCC grants, the confirmation window
+  explains which System Settings › Privacy & Security panes remain and opens the
+  relevant pane on request.
+
 **Known limits:**
 - Any process running as the same user can read the CLI's key file (and an
   unsigned build's), and can use the agent sockets. The Host's and Viewer's
