@@ -1,4 +1,5 @@
 import Foundation
+import GlassActAV1
 import GlassActHybridVideo
 import Testing
 
@@ -214,5 +215,78 @@ struct HybridRateControllerTests {
         #expect(abs(c.debtBits - max(0, before - charged)) < 1e-6)
         c.restart()
         #expect(c.inFlight.isEmpty)
+    }
+
+    /// Key-frame complexity prior: under the 3 Mbit/s startup cap, a dense photo frame
+    /// (complexity ~2.7) lands near the ceiling so it fits the link, while text (~1.1) stays
+    /// much sharper and a smooth film (~0.3) hits the floor — and switching from text to photo
+    /// after `wrote` doesn't carry stale text bits into the photo's qindex.
+    @Test func keyComplexitySeparatesContentAndLearnsResidual() {
+        var c = HybridRateController(bitsPerSecond: 1_200_000)
+        c.linkBitsPerSecond = 3_000_000
+        let qMovie = c.decide(key: true, coded: 3600, fast: false, timeUS: 0, complexity: 0.3) + c.keyQindexDelta
+        c.failed()
+        let qText = c.decide(key: true, coded: 3600, fast: false, timeUS: 16_667, complexity: 1.1) + c.keyQindexDelta
+        c.failed()
+        let qPhoto = c.decide(key: true, coded: 3600, fast: false, timeUS: 33_334, complexity: 2.7) + c.keyQindexDelta
+        c.failed()
+        #expect(qMovie == c.minQindex, "smooth film stays at floor: \(qMovie)")
+        #expect(qText > qMovie && qText < 140, "text stays crisp under startup cap: \(qText)")
+        #expect(qPhoto == c.maxQindex, "dense photo hits ceiling to fit thin link: \(qPhoto)")
+
+        // Write a real text key frame, then immediately switch to a dense photo key frame:
+        // the photo still gets priced by its own complexity (not the text's learned model).
+        _ = c.decide(key: true, coded: 3600, fast: false, timeUS: 50_000, complexity: 1.0)
+        c.wrote(bytes: 320_000)
+        let qPhotoAfterText = c.decide(key: true, coded: 3600, fast: false, timeUS: 1_000_000, complexity: 2.7) + c.keyQindexDelta
+        c.failed()
+        #expect(qPhotoAfterText >= 155, "photo after text still priced high: \(qPhotoAfterText)")
+
+        // Residual offset is bounded even on extreme outliers.
+        for i in 0..<20 {
+            _ = c.decide(key: true, coded: 3600, fast: false, timeUS: UInt64(2 + i) * 1_000_000, complexity: 1.0)
+            c.wrote(bytes: 5_000_000)
+        }
+        #expect(c.keyComplexityOffset <= HybridRateController.keyComplexityOffsetBound + 1e-9)
+        #expect(c.keyComplexityOffset >= -HybridRateController.keyComplexityOffsetBound - 1e-9)
+    }
+
+    /// 4:4:4 shifts the complexity prior up by `defaultKey444 / defaultKey`.
+    @Test func keyComplexityRespects444Shift() {
+        let c420 = HybridRateController(bitsPerSecond: 6_000_000)
+        let c444 = HybridRateController(bitsPerSecond: 6_000_000, inter: HybridRateController.defaultInter444,
+                                        key: HybridRateController.defaultKey444)
+        let diff = c444.keyComplexityBaseLogBits(complexity: 1.5) - c420.keyComplexityBaseLogBits(complexity: 1.5)
+        let expected = log(1220.0 / 1000.0)
+        #expect(abs(diff - expected) < 1e-6)
+    }
+
+    /// `AV1HybridEncoder.Picture.keyComplexity`: flat and pure H/V stripes read 0,
+    /// while 2D texture reads high; 4:4:4 chroma stays on the same spatial scale as 4:2:0.
+    @available(macOS 27, *)
+    @Test func pictureKeyComplexityRanksFlatStripesAndTexture() {
+        let (w, h) = (128, 128)
+        let flatY = [UInt8](repeating: 120, count: w * h)
+        let flatC = [UInt8](repeating: 128, count: (w / 2) * (h / 2))
+        let flat = AV1HybridEncoder.Picture(y: flatY, u: flatC, v: flatC, width: w, height: h)
+        #expect(flat.keyComplexity == 0)
+
+        // Pure vertical stripes: dx is large, dy is 0 → min(|dx|, |dy|) == 0.
+        var stripesY = [UInt8](repeating: 0, count: w * h)
+        for r in 0..<h { for c in 0..<w { stripesY[r * w + c] = c % 4 < 2 ? 20 : 220 } }
+        let stripes = AV1HybridEncoder.Picture(y: stripesY, u: flatC, v: flatC, width: w, height: h)
+        #expect(stripes.keyComplexity == 0)
+
+        // 2D checkerboard: both dx and dy are 100 everywhere.
+        var checkerY = [UInt8](repeating: 0, count: w * h)
+        for r in 0..<h { for c in 0..<w { checkerY[r * w + c] = (r + c) & 1 == 0 ? 80 : 180 } }
+        let checker = AV1HybridEncoder.Picture(y: checkerY, u: flatC, v: flatC, width: w, height: h)
+        #expect(abs(checker.keyComplexity - 100.0) < 1e-6)
+
+        // Chroma detail adds 0.75 * (g_U + g_V).
+        var checkerC = [UInt8](repeating: 128, count: (w / 2) * (h / 2))
+        for r in 0..<(h / 2) { for c in 0..<(w / 2) { checkerC[r * (w / 2) + c] = (r + c) & 1 == 0 ? 118 : 138 } }
+        let colorful = AV1HybridEncoder.Picture(y: flatY, u: checkerC, v: checkerC, width: w, height: h)
+        #expect(abs(colorful.keyComplexity - 0.75 * (20.0 + 20.0)) < 1e-6)
     }
 }

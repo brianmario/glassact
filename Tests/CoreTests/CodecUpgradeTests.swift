@@ -58,6 +58,34 @@ import GlassActTestSupport
         #expect(h.canvasMatchesFrame())
     }
 
+    /// Glass Act's AV1 whose kernels are still compiling forms on HEVC and
+    /// upgrades in place as soon as the factory returns an encoder, even before
+    /// `linkRoom.hasRoom`.
+    @Test func glassActAV1UpgradesOnceReadyWithoutLinkRoom() {
+        var rng = SplitMix64(seed: 1123)
+        var ready = false
+        let h = Harness(width: 640, height: 384, video: true,
+                        hostCodecs: [Self.av1, Self.hevc],
+                        viewerCodecs: [Self.av1, Self.hevc],
+                        encoderFactory: { codec in
+                            codec == Self.av1 && !ready ? nil : MockVideoEncoder(codecID: codec)
+                        },
+                        hostAV1FromGlassAct: true)
+        h.frame.fillRandom(&rng)
+        h.encodeFrame()
+        h.run(untilUS: h.now + 100_000)
+        #expect(!h.host.linkRoom.hasRoom)
+        #expect(h.host.activeVideoCodec == Self.hevc, "setup: kernels still compiling")
+        #expect(h.host.stats.videoRegionsWithoutAV1 == 0, "not a thin-link skip")
+        ready = true
+        Self.motion(h, frames: 90, &rng)
+        #expect(h.host.activeVideoCodec == Self.av1)
+        #expect(h.viewer.activeVideoCodec == Self.av1)
+        #expect(h.host.stats.videoCodecUpgrades == 1 && h.host.stats.videoRegionsDissolved == 0)
+        #expect(h.settle())
+        #expect(h.canvasMatchesFrame())
+    }
+
     /// AV1's encoder isn't ready when the region forms (its kernels compiling: the factory has
     /// none): HEVC, then AV1 within a second of it being ready.
     @Test func aMovingRegionMovesToAV1OnceItsEncoderIsReady() {

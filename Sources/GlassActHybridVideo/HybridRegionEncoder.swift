@@ -77,10 +77,11 @@ public final class HybridRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
     public var smoothQuantizerCeiling = 60
     /// Experiment: libaom's quantizer ceiling (0–63) instead of the frame-QP mapping; nil = the mapping.
     public var quantizerCeiling: Int?
-    /// Experiments: the controller's key frame budget and qindex floor (nil: its defaults).
+    /// Experiments: the controller's key frame budget, qindex floor and complexity prior (nil: its defaults).
     public var keyBudgetUS: UInt64?
     public var keyLinkUS: UInt64?
     public var minQindex: Int?
+    public var useKeyComplexity = true
     /// Bench: every picture at this qindex (key frames `keyFrameQindexDelta` finer, fast ones
     /// coarser, as `av1seq` codes them), no rate control.
     public var fixedQindex: Int?
@@ -370,10 +371,12 @@ public final class HybridRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
         let (bits, key, floor, cap) = (aimedBitrate, keyBudgetUS, minQindex, bitrateCap)
         let ceiling = max(1, maxQindex - (reduced ? Self.reducedCeilingOffset : 0))
         let keyLink = keyLinkUS
+        let useComplexity = useKeyComplexity
         rateLock.withLock {
             rate.bitsPerSecond = bits
             rate.linkBitsPerSecond = cap
             if let keyLink { rate.keyLinkUS = keyLink }
+            rate.useKeyComplexity = useComplexity
             rate.maxQindex = ceiling
             if let key { rate.keyBudgetUS = key }
             if let floor { rate.minQindex = floor }
@@ -385,7 +388,8 @@ public final class HybridRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
         { [weak self] (info: AV1HybridEncoder.PictureInfo) -> Int in
             guard let self else { return HybridRateController.referenceQindex }
             return self.rateLock.withLock {
-                self.rate.decide(key: info.key, coded: info.coded, fast: info.fast, timeUS: timeUS)
+                self.rate.decide(key: info.key, coded: info.coded, fast: info.fast, timeUS: timeUS,
+                                 complexity: info.keyComplexity)
             }
         }
     }

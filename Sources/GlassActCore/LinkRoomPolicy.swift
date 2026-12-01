@@ -2,15 +2,16 @@ import GlassActWire
 
 /// Whether the link has room (§4.6), judged on what the Viewer reports it
 /// received (`LinkEstimate`, §4.9). Two choices follow it:
-/// - **AV1** (the Viewer's opt-in) only while there's room. Software AV1 beats
-///   hardware HEVC with room to spare and loses on a thin link: its quality
-///   floor keeps frames large, so the send gate admits fewer of them
-///   (cursor-drag on 3 Mbit/s: 120 frames against HEVC's 278; BENCHMARKS
-///   "AV1 back, as a Viewer opt-in"). Applied when the next region forms
-///   (`allowedVideoCodecs`); a live region moves up to AV1 once there's room,
+/// - **Legacy libaom AV1** (when `!videoAV1FromGlassAct`, with the Viewer's opt-in)
+///   only while there's room. Software libaom beats hardware HEVC with room to
+///   spare and loses on a thin link: its quality floor keeps frames large, so the
+///   send gate admits fewer of them (cursor-drag on 3 Mbit/s: 120 frames against
+///   HEVC's 278; BENCHMARKS "AV1 back, as a Viewer opt-in"). Applied when the next
+///   region forms (`allowedVideoCodecs`); a live region moves up once there's room,
 ///   never down (`HostEngine.upgradeRegionCodec`). A viewer that prefers smooth
-///   motion gets AV1 either way: under smooth motion's trade it beats HEVC
-///   on a thin link too.
+///   motion gets AV1 either way. Glass Act's own AV1 (`videoAV1FromGlassAct`) beats
+///   HEVC down to 2 Mbit/s with complexity-predicted key frames and runs without
+///   waiting for `hasRoom`.
 /// - **Prefer smooth motion** (QUALITY preference 2): the looser frame-QP
 ///   ceiling, and AV1's looser quantizer and higher aim, while there isn't
 ///   (`updateSmoothFloor`).

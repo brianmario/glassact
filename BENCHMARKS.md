@@ -215,7 +215,8 @@ the numbers and the reasoning.
 | Prefer smooth motion: frame-QP ceiling 38 while the link has no room (Viewer opt-in) | kept, opt-in | 2M photos 20 → 48 frames, 3M scroll-win queue p95 423 → 344 ms; text p5 SSIMULACRA2 −5 to −18 at caps ≤ 1 Mbit/s, about even above | [entry](#how-low-can-video-go-ratequality-knees-looser-floors-prefer-smooth-motion-2026-10-25) |
 | Frame-QP ceiling 42 on thin links | rejected | photos frames 4–8× but SSIMULACRA2 near zero | [entry](#how-low-can-video-go-ratequality-knees-looser-floors-prefer-smooth-motion-2026-10-25) |
 | A minimum encoder cap (2–3 Mbit/s) for sharper text on thin links | rejected | 1M scroll-win 98 → 51 frames; 2M cursor-drag 326 → 286 | [entry](#how-low-can-video-go-ratequality-knees-looser-floors-prefer-smooth-motion-2026-10-25) |
-| AV1 only while the link has room (delivered ≥ 6 Mbit/s on, queued < 4 off; at the next region) | kept | 2–3 Mbit/s: HEVC's frames and latency (2M cursor-drag 326 · 641 ms vs AV1 alone 283 · 1183 ms); 10 Mbit/s: AV1 | [entry](#av1-only-while-the-link-has-room-2026-10-25) |
+| AV1 only while the link has room (delivered ≥ 6 Mbit/s on, queued < 4 off; at the next region) | kept for legacy libaom (`!videoAV1FromGlassAct`); dropped for Glass Act's AV1 (2026-11-30, below) | 2–3 Mbit/s: HEVC's frames and latency (2M cursor-drag 326 · 641 ms vs libaom alone 283 · 1183 ms); 10 Mbit/s: AV1 | [entry](#av1-only-while-the-link-has-room-2026-10-25) |
+| Glass Act AV1 key-frame complexity predictor (`Picture.keyComplexity`) + no thin-link HEVC fallback | kept (26.12.0) | 5K replay (`--frames 300`, 500 ms buffer, 30–40 ms latency): beats HEVC **20/20** across 2/3/4/6 Mbit/s (`2M photos` 8 → 89 frames vs HEVC 14, g2g p50 1822 → 138 ms; `2M images-scroll` 3 → 152 vs HEVC 12; `3M photos` 13 → 140 vs HEVC 18; `6M images-scroll` 260 → 300/300); 0.58 ms per 5K key frame ($R^2 = 0.924$ across 54 frames at 5K & 2.5K); fast links unchanged | [entry](#glass-act-av1-key-frame-complexity-predictor-and-removing-the-thin-link-hevc-fallback-2026-11-30) |
 | Switch a live region's codec in place | rejected (both ways, libaom's AV1); up only, kept 2026-11-18 (below) | 6 Mbit/s photos 68 frames vs HEVC 165 | [entry](#av1-only-while-the-link-has-room-2026-10-25) |
 | Move a live region up to AV1 once the link has room or AV1 is ready (in place, never down) | kept (26.11.3) | movie on a fast link: video 65.4 → 35.2 MB, 720 → 721 frames; 6M photos 76 → 219 frames; 3M unchanged; 6M cursor-drag 408 → 393 frames; PSNR −1.6 to −2.0 dB where AV1 takes over (AV1's aim, not the move) | [entry](#a-live-region-moves-up-to-av1-2026-11-18) |
 | The Host's AV1 kernels as metallibs built with the app (front end compiled offline) | not shipped (owner, 2026-11-18): the build compiles them as a check only | a cold front end 5.49 s → 0.000 s (encoder, M4 Pro); the encoder's bytes identical; the Host's download +8.5 MB compressed (13.5 MB of metallibs: each of 64 kernels with its own inlined code) | [entry](#the-av1-kernels-compiled-with-the-app-2026-11-18) |
@@ -397,6 +398,42 @@ answered; each result stays in the log.
 Newest first. Entries keep the names and numbers of their day: a later
 entry may supersede an earlier one, and the decisions table above says
 which.
+
+### Glass Act AV1: key-frame complexity predictor and removing the thin-link HEVC fallback (2026-11-30)
+
+`LinkRoomPolicy` (start on HEVC; switch to AV1 once `delivered >= 6 Mbit/s`; fall back below `4 Mbit/s`) was calibrated on 2026-10-25 for libaom, before Glass Act's hybrid AV1 encoder existed. Live on `v26.12.0-rc2` over a rain-degraded WAN link (`0.2–2.5 Mbit/s`), a Viewer with AV1 opted in stayed on HEVC the entire session — and even on fast links, quiet desktop work under 6 Mbit/s could never trip the 6 Mbit/s bar.
+
+**Thin-link baseline (`glassact-bench replay --mode loop`, 5K, `--frames 300`, `--link-buffer-ms 500 --latency 30-40`, M4 Pro).** Even before any rate-controller change, the hybrid already beat hardware HEVC (`vt`) 5/5 at 4 Mbit/s and 4/5 at 3 Mbit/s. Its only losses at 2–3 Mbit/s were photo-heavy screens (`photos` at 2–3 Mbit/s, `images-scroll` at 2 Mbit/s), solely because `HybridRateController`'s blind seed (`defaultKey = 1000 b/SB`) priced their first key frame at `qindex 99` (~960–999 KB) under the 3 Mbit/s startup cap — 2.6× over the 1 s link budget.
+
+**Complexity predictor (`AV1HybridEncoder.Picture.keyComplexity`, `HybridRateController`).** Calibrated across all 14 reference traces (54 key frames across 5K and 2.5K, 268–4,804 b/SB at qindex 80): the strided 2D minimum gradient $c = g_Y + 0.75\,(g_U + g_V)$ where $g = \text{mean}(\min(|p_{r,c} - p_{r,c-1}|, |p_{r,c} - p_{r-1,c}|))$ (sampled every 8th row × 2nd col on Y, 4th × 2nd on 4:2:0 U/V; ~0.58 ms on 5K, key frames only, on the begin queue) gives $\log(\text{bits/SB}_{q=80}) = 6.81 + 1.04 \log(\max(c, 0.05))$ with $R^2 = 0.924$, leave-one-trace-out RMSE `0.21`, and max unseen ratio `1.59×` across both 5K and 2.5K. `HybridRateController` adds a bounded EMA log-residual (`±0.7`) so switching from text to photos never carries stale text bits. `HostEngine.allowedVideoCodecs` now exempts Glass Act's AV1 (`videoAV1FromGlassAct`) from `LinkRoomPolicy`'s HEVC fallback (`LinkRoomPolicy` remains for `smoothFloor` and legacy libaom; `upgradeRegionCodec` still upgrades HEVC → AV1 once kernels finish compiling).
+
+**Replay results (5K, `--frames 300`, 500 ms buffer, 30–40 ms latency; frames · video bytes · g2g p50/p95 · PSNR; all byte-identical at settle):**
+
+| link | trace | HEVC (`vt`) | `hybrid` before | `hybrid` with complexity |
+|---|---|---|---|---|
+| 2M | `cursor-drag` | 107 · 1.51 MB · 49/608 ms · 44.6 dB | 119 · 0.63 MB · 38/379 ms · 41.9 dB | **140 · 0.61 MB · 38/169 ms · 41.7 dB** |
+| 2M | `scroll-win` | 30 · 2.00 MB · 421/1059 ms · 43.1 dB | 184 · 1.41 MB · 48/389 ms · 48.0 dB | **184 · 1.39 MB · 48/353 ms · 47.8 dB** |
+| 2M | `photos` | 14 · 3.69 MB · 1580/2006 ms · 37.0 dB | 8 · 3.22 MB · 1822/4128 ms · 42.2 dB | **89 · 2.46 MB · 138/870 ms · 38.1 dB** |
+| 2M | `images-scroll` | 12 · 1.29 MB · 661/2988 ms · 37.1 dB | 3 · 1.67 MB · 2139/3969 ms · 45.9 dB | **152 · 1.28 MB · 127/571 ms · 37.4 dB** |
+| 2M | `movie` | 50 · 2.84 MB · 352/844 ms · 44.4 dB | 56 · 2.63 MB · 241/882 ms · 46.1 dB | **58 · 2.84 MB · 250/889 ms · 45.9 dB** |
+| 3M | `cursor-drag` | 139 · 1.67 MB · 44/670 ms · 45.2 dB | 159 · 0.76 MB · 37/51 ms · 44.5 dB | **165 · 0.70 MB · 37/45 ms · 42.5 dB** |
+| 3M | `scroll-win` | 105 · 3.00 MB · 240/661 ms · 44.3 dB | 223 · 1.90 MB · 45/355 ms · 48.8 dB | **240 · 1.61 MB · 45/607 ms · 48.2 dB** |
+| 3M | `photos` | 18 · 3.96 MB · 828/1414 ms · 37.3 dB | 13 · 4.88 MB · 1209/2764 ms · 40.0 dB | **140 · 3.86 MB · 78/787 ms · 38.2 dB** |
+| 3M | `images-scroll` | 18 · 2.00 MB · 587/2283 ms · 39.6 dB | 174 · 2.08 MB · 225/530 ms · 38.6 dB | **268 · 1.63 MB · 77/470 ms · 37.4 dB** |
+| 3M | `movie` | 78 · 4.41 MB · 225/714 ms · 44.6 dB | 94 · 4.32 MB · 212/689 ms · 45.7 dB | **87 · 4.14 MB · 173/744 ms · 45.8 dB** |
+| 4M | `cursor-drag` | 124 · 1.73 MB · 42/538 ms · 45.9 dB | 151 · 0.77 MB · 36/41 ms · 44.8 dB | **164 · 0.68 MB · 36/40 ms · 43.0 dB** |
+| 4M | `scroll-win` | 126 · 2.54 MB · 97/475 ms · 43.7 dB | 235 · 2.22 MB · 45/530 ms · 49.4 dB | **235 · 2.22 MB · 45/512 ms · 49.2 dB** |
+| 4M | `photos` | 32 · 6.39 MB · 937/1278 ms · 37.2 dB | 112 · 4.76 MB · 66/683 ms · 38.8 dB | **180 · 4.45 MB · 93/699 ms · 38.4 dB** |
+| 4M | `images-scroll` | 65 · 2.24 MB · 505/710 ms · 39.3 dB | 217 · 2.18 MB · 47/133 ms · 38.8 dB | **295 · 1.73 MB · 48/269 ms · 37.4 dB** |
+| 4M | `movie` | 91 · 5.36 MB · 175/672 ms · 44.7 dB | 127 · 5.85 MB · 144/650 ms · 45.6 dB | **122 · 5.54 MB · 167/634 ms · 45.8 dB** |
+| 6M | `cursor-drag` | 142 · 1.75 MB · 40/298 ms · 45.4 dB | 150 · 0.79 MB · 36/38 ms · 45.1 dB | **169 · 0.89 MB · 36/140 ms · 47.1 dB** |
+| 6M | `scroll-win` | 117 · 2.45 MB · 87/339 ms · 44.1 dB | 258 · 2.28 MB · 42/440 ms · 49.8 dB | **258 · 2.28 MB · 42/440 ms · 49.6 dB** |
+| 6M | `photos` | 34 · 7.72 MB · 448/1005 ms · 38.3 dB | 137 · 6.35 MB · 47/504 ms · 38.8 dB | **184 · 4.82 MB · 52/458 ms · 38.5 dB** |
+| 6M | `images-scroll` | 239 · 3.75 MB · 258/625 ms · 40.8 dB | 260 · 2.22 MB · 43/406 ms · 40.0 dB | **300 · 1.83 MB · 42/112 ms · 37.5 dB** |
+| 6M | `movie` | 171 · 8.52 MB · 118/457 ms · 44.4 dB | 201 · 8.96 MB · 320/632 ms · 45.4 dB | **194 · 8.69 MB · 112/611 ms · 45.5 dB** |
+
+- **Shipping pair (`--video hybrid-hevc`) at 2 Mbit/s:** `scroll-win` 184 frames and `photos` 89 frames, `regions without AV1 = 0`, `codec upgrades = 0` (starts directly on AV1).
+- **Fast link (`--latency 2-4`, no bottleneck, `--no-key-complexity` vs complexity):** `typing-cc` 17 frames, keyQ 99 → 119, 46.97 → 45.50 dB (395 → 331 KB); `scroll-win` 265 frames, keyQ `[99, 40]` → `[102, 40]`, 50.13 → 49.91 dB; `cursor-drag` 178 frames, keyQ `[99, 76]` → `[118, 96]`, 48.06 → 47.23 dB; `photos` 282 frames, 41.26 → 40.68 dB (10.67 → 10.04 MB); `movie` 300 frames, keyQ 99 → 40, 45.08 → 45.10 dB.
 
 ### Wired Rust `QUICTransport` (`glassact-2`) vs two-tunnel `Network.framework` (2026-11-30)
 
