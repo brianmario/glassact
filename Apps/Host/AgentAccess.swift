@@ -234,6 +234,7 @@ final class AgentAudit: @unchecked Sendable {
     private let queue = DispatchQueue(label: "glassact.host.agent-audit")
     private let formatter = ISO8601DateFormatter()
     private var lastDenial = Date.distantPast
+    private var closed = false
 
     init(directory: URL) {
         url = directory.appendingPathComponent("agent-audit.log")
@@ -243,7 +244,8 @@ final class AgentAudit: @unchecked Sendable {
 
     func log(_ line: String) {
         let stamp = formatter.string(from: Date())
-        queue.async { [url] in
+        queue.async { [self] in
+            guard !closed else { return }
             let fm = FileManager.default
             if let size = (try? fm.attributesOfItem(atPath: url.path))?[.size] as? Int, size > 4 << 20 {
                 let old = url.appendingPathExtension("1")
@@ -258,6 +260,11 @@ final class AgentAudit: @unchecked Sendable {
             _ = try? handle.seekToEnd()
             try? handle.write(contentsOf: Data("\(stamp) \(line)\n".utf8))
         }
+    }
+
+    /// Stops accepting writes and waits for queued writes to finish (uninstall).
+    func close() {
+        queue.sync { closed = true }
     }
 
     /// At most one denial line a second (an agent retrying shouldn't flood it).

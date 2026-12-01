@@ -113,4 +113,10 @@ final class NearbyAdvertiser {
     static func openLoginItemsSettings() {
         SMAppService.openSystemSettingsLoginItems()
     }
+
+    /// Unregisters the login item when present (uninstall).
+    static func unregisterIfNeeded() {
+        guard SMAppService.mainApp.status != .notRegistered else { return }
+        try? SMAppService.mainApp.unregister()
+    }
 }

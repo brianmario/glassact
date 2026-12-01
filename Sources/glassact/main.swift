@@ -27,7 +27,7 @@ struct Parsed {
     var options: [String: String] = [:]
     var switches: Set<String> = []
 
-    static let switchNames: Set<String> = ["json", "no-settle", "help", "wait"]
+    static let switchNames: Set<String> = ["json", "no-settle", "help", "wait", "dry-run"]
 
     init(_ args: ArraySlice<String>) throws {
         var it = args.makeIterator()
@@ -95,6 +95,7 @@ let usage = """
     Agents
       glassact mcp                        Model Context Protocol server on stdio
                                        (claude mcp add glassact -- \(CommandLine.arguments[0]) mcp)
+      glassact uninstall [--dry-run]      stop headless sessions and remove CLI key, known hosts and sockets
 
     Add --json for raw replies.
     """
@@ -273,6 +274,51 @@ func run() throws {
         let known = KnownHosts(url: AgentPaths.dataDirectory.appendingPathComponent(IdentityFiles.knownHosts))
         try known.forget(host: String(parts[0]), port: port)
         print("forgot \(parts[0]):\(port)")
+    case "uninstall":
+        let dryRun = p.switches.contains("dry-run")
+        let sessions = dryRun
+            ? AgentLauncher.liveHeadlessSessions()
+            : AgentLauncher.disconnectAllHeadless()
+        let report = Uninstaller.removeCLIData(dryRun: dryRun)
+        let binary = executablePath()
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        func displayPath(_ path: String) -> String {
+            path.hasPrefix(home + "/") ? "~" + path.dropFirst(home.count) : path
+        }
+        func shellQuote(_ path: String) -> String {
+            path.contains(" ") || path.contains("'") ? "'\(path.replacingOccurrences(of: "'", with: "'\\''"))'" : path
+        }
+        let payload: [String: Any] = [
+            "binary": binary,
+            "disconnected_sessions": sessions,
+            "dry_run": dryRun,
+            "errors": report.errors,
+            "removed": report.removed.map(\.path),
+        ]
+        emit(payload, json: json) {
+            var lines: [String] = []
+            if !sessions.isEmpty {
+                lines.append((dryRun ? "would disconnect: " : "disconnected: ") + sessions.joined(separator: ", "))
+            }
+            if !report.removed.isEmpty {
+                lines.append(dryRun ? "would remove:" : "removed:")
+                for url in report.removed {
+                    lines.append("  \(displayPath(url.path))")
+                }
+            } else {
+                lines.append("nothing to remove in \(displayPath(AppPaths.dataDirectoryURL.path))")
+            }
+            for error in report.errors {
+                lines.append("error: \(error)")
+            }
+            lines.append("")
+            lines.append("To remove the CLI binary itself:")
+            lines.append("  rm \(shellQuote(binary))")
+            lines.append("If you registered the MCP server with Claude Code:")
+            lines.append("  claude mcp remove glassact")
+            return lines.joined(separator: "\n")
+        }
+        if !report.errors.isEmpty { exit(1) }
     case "screenshot", "zoom":
         var a: [String: Any] = ["settled": !p.switches.contains("no-settle")]
         if command == "zoom" {

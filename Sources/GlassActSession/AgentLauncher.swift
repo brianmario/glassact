@@ -35,15 +35,46 @@ public enum AgentLauncher {
 
     /// Every session answering on its socket: (name, status).
     public static func sessions() -> [(name: String, status: [String: Any])] {
-        let files = (try? FileManager.default.contentsOfDirectory(atPath: AgentPaths.directory.path)) ?? []
+        let files = (try? FileManager.default.contentsOfDirectory(atPath: AgentPaths.directoryURL.path)) ?? []
         var sockets = files.filter { $0.hasSuffix(".sock") }.sorted().map {
-            (name: String($0.dropLast(5)), url: AgentPaths.directory.appendingPathComponent($0))
+            (name: String($0.dropLast(5)), url: AgentPaths.directoryURL.appendingPathComponent($0))
         }
         sockets.append((name: "viewer", url: AgentPaths.viewerSocket)) // in the Viewer's container
         return sockets.compactMap { socket in
             guard let status = try? AgentSocketClient(path: socket.url, timeout: 2).call("status") else { return nil }
             return (socket.name, status)
         }
+    }
+
+    /// Names of currently live headless sessions in `directory` (does not create `directory`).
+    public static func liveHeadlessSessions(directory: URL = AgentPaths.directoryURL) -> [String] {
+        let files = (try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? []
+        return files.filter { $0.hasSuffix(".sock") }.sorted().compactMap { file in
+            let url = directory.appendingPathComponent(file)
+            return isAlive(url) ? String(file.dropLast(5)) : nil
+        }
+    }
+
+    /// Asks every live headless daemon in `directory` to disconnect and waits
+    /// briefly for their sockets to close (used by `glassact uninstall`).
+    /// Returns the session names that were disconnected.
+    @discardableResult
+    public static func disconnectAllHeadless(directory: URL = AgentPaths.directoryURL, timeout: Double = 2) -> [String] {
+        let files = (try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? []
+        var stopped: [(name: String, url: URL)] = []
+        for file in files.filter({ $0.hasSuffix(".sock") }).sorted() {
+            let url = directory.appendingPathComponent(file)
+            guard (try? AgentSocketClient(path: url, timeout: 2).call("disconnect")) != nil else { continue }
+            stopped.append((String(file.dropLast(5)), url))
+        }
+        guard !stopped.isEmpty else { return [] }
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            let anyAlive = stopped.contains { isAlive($0.url) }
+            if !anyAlive { break }
+            Thread.sleep(forTimeInterval: 0.1)
+        }
+        return stopped.map(\.name)
     }
 
     public struct ConnectOptions: Sendable {
