@@ -743,9 +743,9 @@ public enum ControlMessage: Equatable, Sendable {
             return .helloOK(ver: ver, caps: caps,
                             geoMode: geoMode, geoWidth: gw, geoHeight: gh, geoScale: gs)
         case 0x03:
-            guard let seq = r.readU32(), let cnt = r.readU16(), cnt >= 1,
-                  let bitmap = unsafe r.readBytes((Int(cnt) + 7) / 8) else { return nil }
-            return unsafe .ack(frameSeq: seq, dgramCnt: cnt, bitmap: [UInt8](bitmap))
+            var bitmap: [UInt8] = []
+            guard let (seq, cnt) = unsafe ControlFrames.decodeAck(buf, bitmap: &bitmap) else { return nil }
+            return .ack(frameSeq: seq, dgramCnt: cnt, bitmap: bitmap)
         case 0x04:
             guard let nonce = r.readU64(), let t = r.readU64() else { return nil }
             return .ping(nonce: nonce, tUS: t)
@@ -759,16 +759,8 @@ public enum ControlMessage: Equatable, Sendable {
             return .scroll(frameSeq: seq, x: x, y: y, width: w, height: h,
                            dx: Int16(bitPattern: dx), dy: Int16(bitPattern: dy))
         case 0x07:
-            // Validate before allocating (INV-6): cnt indices + the digest.
-            guard let seq = r.readU32(), let cnt = r.readU16(),
-                  r.remaining >= Int(cnt) * 2 + 8 else { return nil }
             var skipped: [UInt16] = []
-            skipped.reserveCapacity(Int(cnt))
-            for _ in 0..<cnt {
-                guard let idx = r.readU16() else { return nil }
-                skipped.append(idx)
-            }
-            guard let digest = r.readU64() else { return nil }
+            guard let (seq, digest) = unsafe ControlFrames.decodeScrollAck(buf, skipped: &skipped) else { return nil }
             return .scrollAck(frameSeq: seq, skipped: skipped, digest: digest)
         case 0x08:
             guard let paused = r.readU8(), paused <= 1 else { return nil }
@@ -777,14 +769,8 @@ public enum ControlMessage: Equatable, Sendable {
             guard let seq = r.readU32() else { return nil }
             return .keyframeAck(seq: seq)
         case 0x0A:
-            guard let seq = r.readU32(), let cnt = r.readU16(),
-                  r.remaining >= Int(cnt) * 2 else { return nil }
             var tiles: [UInt16] = []
-            tiles.reserveCapacity(Int(cnt))
-            for _ in 0..<cnt {
-                guard let idx = r.readU16() else { return nil }
-                tiles.append(idx)
-            }
+            guard let seq = unsafe ControlFrames.decodeDeltaNack(buf, tiles: &tiles) else { return nil }
             return .deltaNack(frameSeq: seq, tiles: tiles)
         case 0x0B:
             guard let x = r.readU16(), let y = r.readU16(), let v = r.readU8(), v <= 1 else { return nil }
