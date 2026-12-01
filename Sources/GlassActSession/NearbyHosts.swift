@@ -70,6 +70,11 @@ public final class NearbyHosts {
         self.browser = browser
     }
 
+    public func stop() {
+        browser?.cancel()
+        browser = nil
+    }
+
     private func update(_ found: [NearbyHost]) {
         let listed = Self.listed(found, ownAddress: Self.ownAddress)
         if listed != hosts { hosts = listed }

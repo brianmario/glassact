@@ -66,6 +66,11 @@ final class HostAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NS
     /// Sparkle updates (§13). An update waits while a viewer is connected.
     private var updater: AppUpdater!
     private var crashNoticeWindow: NSWindow?
+    private var permissionTimer: Timer?
+    private var uninstallWindow: NSWindow?
+    private var uninstallHosting: NSHostingController<UninstallView>?
+    private var uninstallRefitPending = false
+    private var isUninstalling = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
@@ -104,7 +109,7 @@ final class HostAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NS
         requiredWereGranted = permissions.requiredGranted
         // Cheap no-prompt checks; catches a permission switched off in
         // System Settings while the Host runs, instead of failing quietly.
-        Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+        permissionTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.checkPermissions() }
         }
         if let error = OpenAtLogin.applyDefault() { controller.onStatus(error) }
@@ -123,6 +128,7 @@ final class HostAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NS
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        if isUninstalling { return }
         advertiser.stop()
         controller.stop() // restores a switched display mode (RESIZE)
     }
@@ -187,6 +193,12 @@ final class HostAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NS
     }
 
     func windowWillClose(_ notification: Notification) {
+        if let window = notification.object as? NSWindow, window === uninstallWindow {
+            uninstallWindow = nil
+            uninstallHosting = nil
+            if isUninstalling { NSApp.terminate(nil) }
+            return
+        }
         if let window = notification.object as? NSWindow, window === crashNoticeWindow {
             crashNoticeWindow = nil // closed unanswered: the menu keeps it, and so does the next launch
             return
@@ -200,7 +212,7 @@ final class HostAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NS
             return
         }
         guard let window = notification.object as? NSWindow, window === setupWindow else { return }
-        if permissions.requiredGranted { UserDefaults.standard.set(true, forKey: Self.setupDoneKey) }
+        if !isUninstalling && permissions.requiredGranted { UserDefaults.standard.set(true, forKey: Self.setupDoneKey) }
         setupWindow = nil
     }
 
@@ -453,6 +465,8 @@ final class HostAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NS
         menu.addItem(.separator())
         menu.addItem(item("About Glass Act Host", symbol: nil, action: #selector(showAbout)))
         if updater?.isEnabled == true { menu.addItem(updater.menuItem()) }
+        menu.addItem(item("Uninstall Glass Act…", symbol: nil, action: #selector(showUninstall)))
+        menu.addItem(.separator())
         let quit = NSMenuItem(title: "Quit Glass Act Host", action: #selector(NSApplication.terminate(_:)),
                               keyEquivalent: "q")
         menu.addItem(quit)
@@ -723,6 +737,120 @@ final class HostAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NS
     @objc private func showAbout() {
         NSApp.activate()
         AboutPanel.show(tagline: "Shares this Mac’s screen with Glass Act Viewer — pixel-exact, over a lossy network.")
+    }
+
+    @objc private func showUninstall() {
+        if let uninstallWindow {
+            uninstallWindow.makeKeyAndOrderFront(nil)
+            NSApp.activate()
+            return
+        }
+        permissions.refresh()
+        let privacyAnchor: String? = if permissions.screenRecording {
+            "Privacy_ScreenCapture"
+        } else if permissions.accessibility {
+            "Privacy_Accessibility"
+        } else {
+            nil
+        }
+        let config = UninstallConfig(
+            appName: "Glass Act Host",
+            subtitle: "Removes Glass Act Host’s key, data, preferences, and login item, and moves the app to the Trash.",
+            activeSessionWarning: controller.hasViewer
+                ? "A viewer is currently connected and will be disconnected."
+                : nil,
+            items: [
+                .init(symbol: "key.fill", tint: .orange, title: "Keychain Identity",
+                      detail: "This Mac’s host key in the keychain. If you reinstall later, viewers will see a new key."),
+                .init(symbol: "folder.fill", tint: .blue, title: "Host Data & Logs",
+                      detail: "Approved viewers, agent activity log, recorded traces, uploaded viewer logs, and crash reports. Your glassact CLI files are kept."),
+                .init(symbol: "gearshape.fill", tint: .gray, title: "Preferences & Login Item",
+                      detail: "Glass Act Host settings and its Open at Login entry."),
+                .init(symbol: "trash.fill", tint: .red, title: "Glass Act Host.app",
+                      detail: "Moved to the Trash."),
+            ],
+            privacyDetail: "macOS doesn’t let apps remove their own privacy permissions. Remove Glass Act Host from "
+                + "\(HostPermissions.PaneName.screenRecording) and \(UninstallConfig.deviceControlPaneName) in System Settings.",
+            privacyActions: [
+                .init(title: "Screen Recording…", anchor: "Privacy_ScreenCapture"),
+                .init(title: "Device Control…", anchor: "Privacy_Accessibility"),
+            ],
+            defaultOpenPrivacy: permissions.screenRecording || permissions.accessibility,
+            defaultPrivacyAnchor: privacyAnchor,
+            fallbackTitle: "Glass Act Host Data Removed",
+            fallbackDetail: "All Host data, preferences, and keys were removed, but macOS couldn’t move the app "
+                + "to the Trash automatically. Drag Glass Act Host from Finder to the Trash, then quit."
+        )
+        let view = UninstallView(
+            config: config,
+            onContentSizeChanged: { [weak self] in self?.scheduleUninstallWindowRefit() },
+            onCancel: { [weak self] in self?.uninstallWindow?.close() },
+            onUninstall: { [weak self] openPrivacy, finish in
+                self?.performUninstall(openPrivacy: openPrivacy, privacyAnchor: privacyAnchor, finish: finish)
+            },
+            onQuit: { NSApp.terminate(nil) }
+        )
+        let hosting = NSHostingController(rootView: view)
+        hosting.sizingOptions = HostedWindowSizing.sizingOptions
+        let window = NSWindow(contentViewController: hosting)
+        window.styleMask = [.titled, .closable, .fullSizeContentView]
+        window.titlebarAppearsTransparent = true
+        window.titleVisibility = .hidden
+        window.title = "Uninstall Glass Act Host"
+        window.isMovableByWindowBackground = true
+        window.isReleasedWhenClosed = false
+        window.delegate = self
+        HostedWindowSizing.fitInitial(window, hosting)
+        window.center()
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate()
+        uninstallWindow = window
+        uninstallHosting = hosting
+    }
+
+    private func scheduleUninstallWindowRefit() {
+        guard !HostedWindowSizing.swiftUISizesWindows, !uninstallRefitPending else { return }
+        uninstallRefitPending = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.uninstallRefitPending = false
+            guard let window = self.uninstallWindow, let hosting = self.uninstallHosting else { return }
+            HostedWindowSizing.fit(window, hosting)
+        }
+    }
+
+    private func performUninstall(openPrivacy: Bool, privacyAnchor: String?,
+                                  finish: @escaping @MainActor (Bool) -> Void) {
+        isUninstalling = true
+        permissionTimer?.invalidate()
+        permissionTimer = nil
+        advertiser.stop()
+        controller.stopAndDrainForUninstall()
+        crashReporter.stop()
+        setupWindow?.close()
+        approvalsWindow?.close()
+        crashNoticeWindow?.close()
+
+        Uninstaller.removeKeychainIdentity(name: "identity")
+        _ = Uninstaller.removeHostData()
+        OpenAtLogin.unregisterIfNeeded()
+        Uninstaller.removePreferences()
+
+        let bundleURL = Bundle.main.bundleURL
+        NSWorkspace.shared.recycle([bundleURL]) { _, error in
+            Task { @MainActor in
+                if openPrivacy {
+                    UninstallView.openPrivacyPane(privacyAnchor)
+                }
+                if error == nil {
+                    finish(true)
+                    NSApp.terminate(nil)
+                } else {
+                    NSWorkspace.shared.activateFileViewerSelecting([bundleURL])
+                    finish(false)
+                }
+            }
+        }
     }
 }
 

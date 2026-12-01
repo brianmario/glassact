@@ -14,6 +14,8 @@ public import Foundation
 ///   Viewer's sandbox container. A Unix socket path must fit in 104 bytes,
 ///   and the container's Application Support folder is longer than that.
 public enum AgentPaths {
+    /// Default agent directory without creating its parent (for uninstall / inspection).
+    public static var directoryURL: URL { AppPaths.dataDirectoryURL.appendingPathComponent("agent", isDirectory: true) }
     public static var directory: URL { AppPaths.dataDirectory.appendingPathComponent("agent") }
     public static var dataDirectory: URL { AppPaths.dataDirectory }
 

@@ -158,6 +158,48 @@ the project's release key and by the same developer as the app you have.
   schedule. In the rare case a release can't talk to an older one, the Viewer
   says which one to update.
 
+## Uninstall
+
+macOS runs no code when an app is dragged straight to the Trash, so a plain
+delete leaves behind data, preferences, keychain keys, login items, and privacy
+grants.
+
+- **Glass Act Host:** choose **Uninstall Glass Act…** from the menu bar item.
+  It shows what will be removed, clears Host data, logs, preferences, keychain
+  key, and Open at Login, opens System Settings › Privacy & Security so you can
+  remove its privacy entries, and moves the app to the Trash. (Your `glassact`
+  CLI files aren't touched.)
+- **Glass Act Viewer:** choose **Glass Act Viewer › Uninstall Glass Act…**. It
+  clears the Viewer's container data, logs, preferences, and keychain key, opens
+  System Settings › Privacy & Security if permissions were granted, and reveals
+  the app in Finder so you can drag it to the Trash (macOS doesn't let
+  sandboxed apps trash themselves).
+- **`glassact` CLI:** run `glassact uninstall` (or `glassact uninstall --dry-run`
+  first). It disconnects any headless agent sessions, removes the CLI's key,
+  known hosts, and agent sockets without touching Host data, and prints the
+  commands to remove the binary and Claude Code MCP registration.
+
+If you already dragged an app to the Trash, you can clean up by hand:
+
+```sh
+# Host data, logs, and preferences (skip the first line if you still use the CLI)
+rm -rf ~/Library/Application\ Support/Glass\ Act
+rm -rf ~/Library/Logs/Glass\ Act
+defaults delete app.glassact.host
+
+# Viewer container and preferences (sandboxed)
+rm -rf ~/Library/Containers/app.glassact.viewer
+defaults delete app.glassact.viewer
+
+# CLI binary (if installed with `just install-cli`)
+rm -f ~/.local/bin/glassact
+```
+
+Then remove any remaining entries in **Keychain Access** (search `Glass Act`),
+**System Settings › General › Login Items** (Glass Act Host), and **System
+Settings › Privacy & Security** (Screen & System Audio Recording, Device Control
+and Data Access / Accessibility, Local Network, and Paste from Other Apps).
+
 ## Security
 
 - **Always encrypted:** everything — pixels, video, input, clipboard — rides
