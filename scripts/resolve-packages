@@ -1,20 +1,36 @@
 #!/bin/zsh
 # Fetches the apps' Swift packages (Sparkle, pinned in the project's
-# Package.resolved) before CI builds them, retrying on failure. A build
-# otherwise clones them itself, once, and GitHub refusing an anonymous clone
-# for a minute or two fails the job ("could not read Username for
-# 'https://github.com'", 2026-11-27). The checkouts land in the project's
-# default DerivedData, where every later xcodebuild of its schemes finds them
-# without touching the network.
+# Package.resolved) before CI or Release builds them, retrying on failure. A
+# build otherwise fetches them itself, once, and a GitHub blip fails the job:
+# anonymous clones refused ("could not read Username for 'https://github.com'",
+# 2026-11-27) or a stale 302 redirect returning HTTP 618 (jwt:expired) for up
+# to ~5 minutes on Sparkle's binary artifact (2026-11-30).
 #
-#   scripts/resolve-packages
+# Without an argument, checkouts land in the project's default DerivedData,
+# where every later xcodebuild of its schemes finds them without touching the
+# network. With a directory, they land there (-clonedSourcePackagesDirPath),
+# matching Apps/ci-release.sh.
+#
+#   scripts/resolve-packages [cloned-packages-dir]
 set -euo pipefail
+packages_dir=${1:+${1:A}}
 cd "${0:A:h}/.."
-attempts=5
+
+extra=()
+if [[ -n $packages_dir ]]; then
+	extra=(-clonedSourcePackagesDirPath "$packages_dir")
+fi
+
+# 7 attempts, 15/30/45/60/75/90 s apart (5 min 15 s total wait): enough to
+# ride out both brief anonymous-clone refusals and a 5-minute stale 302.
+attempts=7
 for (( i = 1; i <= attempts; i++ )); do
 	xcodebuild -resolvePackageDependencies -project Apps/GlassActApps.xcodeproj \
-		-onlyUsePackageVersionsFromResolvedFile && exit 0
+		-onlyUsePackageVersionsFromResolvedFile "${extra[@]}" && exit 0
 	if (( i < attempts )); then
+		if [[ -n $packages_dir && $packages_dir != / ]]; then
+			rm -rf -- "$packages_dir"
+		fi
 		echo "✗ resolving packages failed (attempt $i of $attempts); retrying in $(( i * 15 )) s"
 		sleep $(( i * 15 ))
 	fi
