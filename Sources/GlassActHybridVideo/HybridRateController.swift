@@ -31,19 +31,13 @@ import Foundation
 /// more than its time's share: its burst is paid back by the frames the send gate skips
 /// (`VideoRateController`), not by the next pictures' quality. The budget is large (2.5 s of the
 /// aim) because the inter frames copy the key frame's 64×64s and never re-code them: a key frame
-/// at the ceiling stays the stream's quality wherever the screen is still (a quarter second of
-/// the aim bought a 5K text key frame only qindex 168, and the replay's typing and dragging came
-/// out 5–8 dB under libaom at a fraction of its bytes; at 2.5 s, qindex 76–99 and within 1 dB of
-/// it at a quarter of the bytes; the burst moves a 2 Mbit/s link's glass-to-glass p50 from 88 to
-/// 626 ms on typing's first frames). With a link cap (a session always has one: the startup cap
-/// at first) the key frame also spends no more than `keyLinkUS` (1 s) of the link. The key model
-/// can't tell a photo's key frame (2.6× the seed's bits) from text's, so the bound trades: at
-/// 0.5 s, 5K key frames came out at the ceiling under the startup cap and copy-heavy streams 4–9 dB
-/// under libaom, but a 2 Mbit/s link kept moving (photos 91–110 frames of 300, scrolling images
-/// 210); at 1 s, key frames at qindex 76–99 and those streams within 1 dB of libaom at a quarter of
-/// its bytes, and on 2 Mbit/s photos and scrolling images stall behind the first key frame (7
-/// frames, as libaom's 7 and 4). AV1 runs on a link with room (`LinkRoomPolicy`, 6 Mbit/s), where
-/// 1 s is the better side (photos at 6 Mbit/s: 146 frames, libaom 120, HEVC 21).
+/// at the ceiling stays the stream's quality wherever the screen is still. With a link cap (a
+/// session always has one: the startup cap at first) the key frame also spends no more than
+/// `keyLinkUS` (1 s) of the link. To avoid a photo key frame (2.6× text's bits) overshooting a thin
+/// link's budget while keeping text crisp under the 3 Mbit/s startup cap, each key frame's base
+/// cost is predicted from its spatial complexity (`Picture.keyComplexity`: strided 2D minimum
+/// gradient on Y + 0.75*(U + V)), with a bounded online residual (`keyComplexityOffset`) so content
+/// switches never carry stale learned bits from another scene.
 ///
 /// A deterministic value type; `HybridRegionEncoder` holds it under a lock (decisions on the
 /// encoder's begin queue, sizes from its writer).
@@ -101,6 +95,15 @@ public struct HybridRateController: Sendable {
     /// quarter more bits. The geometric means, 1.24 and 1.22, scale the 4:2:0 seeds.
     public static let defaultInter444 = Model(logBitsPerSuperblock: log(620), slope: defaultSlope, overheadBits: 440)
     public static let defaultKey444 = Model(logBitsPerSuperblock: log(1220), slope: defaultSlope, overheadBits: 440)
+    /// Key-frame complexity prior (`AV1HybridEncoder.Picture.keyComplexity`):
+    /// `log(bits/SB at referenceQindex) = intercept + slope * log(max(complexity, min))`.
+    /// Fitted across all 14 reference traces at 5K and 2.5K (54 key frames, R² = 0.924,
+    /// leave-one-trace-out RMSE 0.21, max unseen ratio 1.59×).
+    public static let keyComplexityIntercept = 6.81
+    public static let keyComplexitySlope = 1.04
+    public static let keyComplexityMin = 0.05
+    /// Bounds on the online log-residual around the complexity prior (~0.5× to 2.0×).
+    public static let keyComplexityOffsetBound = 0.7
 
     /// What it aims at, bits a second.
     public var bitsPerSecond: Int
@@ -123,9 +126,15 @@ public struct HybridRateController: Sendable {
     /// no more than `keyLinkUS` of it, so that its burst doesn't fill a thin link's buffer.
     public var linkBitsPerSecond: Int?
     public var keyLinkUS: UInt64 = 1_000_000
+    /// Use the per-picture complexity prior when `decide` receives one (bench switch).
+    public var useKeyComplexity = true
 
     public private(set) var inter: Model
     public private(set) var key: Model
+    /// Learned log-residual around `keyComplexityBaseLogBits(complexity:)`.
+    public private(set) var keyComplexityOffset = 0.0
+    /// Ratio shift for non-4:2:0 key models (e.g. `defaultKey444` vs `defaultKey`).
+    private let keyPriorShift: Double
     /// Bits sent above the aimed rate, every picture decided counted (its prediction until it's written).
     public private(set) var debtBits = 0.0
 
@@ -140,6 +149,8 @@ public struct HybridRateController: Sendable {
         public var chargedBits: Double
         /// Its time's share of the rate.
         public var shareBits: Double
+        /// The complexity prior's log(bits/SB) when `decide` used one, nil otherwise.
+        public var keyBaseLogBits: Double?
     }
     public private(set) var inFlight: [Decision] = []
     private var lastTimeUS: UInt64?
@@ -150,11 +161,20 @@ public struct HybridRateController: Sendable {
         self.bitsPerSecond = bitsPerSecond
         self.inter = inter
         self.key = key
+        self.keyPriorShift = key.logBitsPerSuperblock - Self.defaultKey.logBitsPerSuperblock
+    }
+
+    /// Predicted log(bits/SB) at `referenceQindex` for a key frame of `complexity` (before the learned residual).
+    public func keyComplexityBaseLogBits(complexity: Double) -> Double {
+        Self.keyComplexityIntercept
+            + Self.keyComplexitySlope * log(max(Self.keyComplexityMin, complexity))
+            + keyPriorShift
     }
 
     /// The base qindex for the next picture: a key frame, or an inter frame coding `coded` 64×64s
     /// (`fast`: it takes the encoder's fast offset), captured at `timeUS`.
-    public mutating func decide(key isKey: Bool, coded: Int, fast: Bool, timeUS: UInt64) -> Int {
+    public mutating func decide(key isKey: Bool, coded: Int, fast: Bool, timeUS: UInt64,
+                                complexity: Double? = nil) -> Int {
         let rate = Double(max(1, bitsPerSecond))
         let dtUS = lastTimeUS.map { timeUS > $0 ? min(1_000_000, max(1_000, timeUS - $0)) : 1_000 } ?? 16_667
         lastTimeUS = max(lastTimeUS ?? 0, timeUS)
@@ -169,10 +189,15 @@ public struct HybridRateController: Sendable {
             var budget = rate * Double(keyBudgetUS) / 1e6
             if let link = linkBitsPerSecond { budget = min(budget, Double(link) * Double(keyLinkUS) / 1e6) }
             let target = max(share, budget - max(0, debtBits - rate * Double(targetDebtUS) / 1e6))
-            let q = clamp(key.qindex(forBits: target, coded: coded), minQindex, maxQindex)
-            let predicted = key.bits(coded: coded, qindex: q)
+            let baseLog = (useKeyComplexity ? complexity : nil).map { keyComplexityBaseLogBits(complexity: $0) }
+            let keyModel = baseLog.map {
+                Model(logBitsPerSuperblock: $0 + keyComplexityOffset, slope: key.slope, overheadBits: key.overheadBits)
+            } ?? key
+            let q = clamp(keyModel.qindex(forBits: target, coded: coded), minQindex, maxQindex)
+            let predicted = keyModel.bits(coded: coded, qindex: q)
             decision = Decision(key: true, fast: false, coded: coded, qindex: min(255, q - keyQindexDelta), finalQindex: q,
-                                predictedBits: predicted, chargedBits: min(predicted, share), shareBits: share)
+                                predictedBits: predicted, chargedBits: min(predicted, share), shareBits: share,
+                                keyBaseLogBits: baseLog)
             lastInterQindex = nil
         } else {
             let correction = (rate * Double(targetDebtUS) / 1e6 - debtBits) * min(1, Double(dtUS) / Double(recoveryUS))
@@ -185,7 +210,8 @@ public struct HybridRateController: Sendable {
             let predicted = inter.bits(coded: coded, qindex: q)
             decision = Decision(key: false, fast: fast, coded: coded, qindex: q,
                                 finalQindex: fast ? min(255, q + fastQindexDelta) : q,
-                                predictedBits: predicted, chargedBits: predicted, shareBits: share)
+                                predictedBits: predicted, chargedBits: predicted, shareBits: share,
+                                keyBaseLogBits: nil)
         }
         debtBits = min(rate * Double(bufferUS) / 1e6, debtBits + decision.chargedBits)
         inFlight.append(decision)
@@ -200,7 +226,14 @@ public struct HybridRateController: Sendable {
         let charged = d.key ? min(bits, d.shareBits) : bits
         debtBits = min(Double(max(1, bitsPerSecond)) * Double(bufferUS) / 1e6, max(0, debtBits + charged - d.chargedBits))
         if d.key {
-            key.learn(bits: bits, coded: d.coded, qindex: d.finalQindex, weight: 0.5)
+            if let baseLog = d.keyBaseLogBits, d.coded > 0 {
+                let each = max(8, bits - key.overheadBits) / Double(d.coded)
+                let seen = log(each) + key.slope * Double(d.finalQindex - Self.referenceQindex) - baseLog
+                let updated = keyComplexityOffset + 0.35 * (seen - keyComplexityOffset)
+                keyComplexityOffset = min(Self.keyComplexityOffsetBound, max(-Self.keyComplexityOffsetBound, updated))
+            } else {
+                key.learn(bits: bits, coded: d.coded, qindex: d.finalQindex, weight: 0.5)
+            }
         } else if d.coded == 0 {
             inter.overheadBits += 0.2 * (bits - inter.overheadBits)
         } else {

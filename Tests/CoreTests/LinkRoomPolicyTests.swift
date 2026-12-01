@@ -63,6 +63,24 @@ import GlassActTestSupport
         #expect(!LinkRoomPolicy.governs(MockVideoEncoder.mockCodecID))
     }
 
+    /// Glass Act's own AV1 (`videoAV1FromGlassAct`) runs regardless of
+    /// `LinkRoomPolicy`: it forms on AV1 immediately (without waiting for 6 Mbit/s)
+    /// and keeps forming on AV1 on a thin link.
+    @Test func glassActAV1RunsWithoutLinkRoom() {
+        var rng = SplitMix64(seed: 911)
+        let both = [MockVideoEncoder.mockAltCodecID, MockVideoEncoder.mockCodecID]
+        let h = Harness(width: 640, height: 384, video: true, hostCodecs: both, viewerCodecs: both,
+                        hostAV1FromGlassAct: true)
+        h.frame.fillRandom(&rng)
+        h.encodeFrame()
+        h.run(untilUS: h.now + 100_000)
+        #expect(!h.host.linkRoom.hasRoom, "no room proven yet")
+        #expect(h.host.allowedVideoCodecs == both)
+        #expect(h.host.activeVideoCodec == MockVideoEncoder.mockAltCodecID)
+        #expect(h.viewer.activeVideoCodec == MockVideoEncoder.mockAltCodecID)
+        #expect(h.host.stats.videoRegionsWithoutAV1 == 0)
+    }
+
     /// A viewer that prefers smooth motion gets the AV1 stand-in on a link
     /// without room: under smooth motion's trade AV1 beats HEVC there too.
     /// The viewer sends its preference right behind HELLO_OK, so even the

@@ -133,6 +133,7 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
         let keyBudgetMS = opts.int("hybrid-key-ms", 0), minQ = opts.int("hybrid-min-qindex", -1)
         let keyLinkMS = opts.int("hybrid-key-link-ms", 0)
         let fastCDEF = opts.has("hybrid-fast-cdef")
+        let useComplexity = !opts.has("no-key-complexity")
         encoderFactory = {
             guard $0 == VideoCodec.av1 else { return nil }
             let h = HybridRegionEncoder(callbackQueue: .main, colour: colour, chroma444: c444)
@@ -142,6 +143,7 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
             if keyBudgetMS > 0 { h.keyBudgetUS = UInt64(keyBudgetMS) * 1000 }
             if minQ >= 0 { h.minQindex = minQ }
             if keyLinkMS > 0 { h.keyLinkUS = UInt64(keyLinkMS) * 1000 }
+            h.useKeyComplexity = useComplexity
             let planes = videoFaults.checksPictures  // (the reconstruction too)
             if planes || fastCDEF {
                 h.configure = { e in
@@ -231,7 +233,8 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
     }
     let host = HostEngine(width: width, height: height, transport: link.a,
                           videoEncoderFactory: encoderFactory,
-                          videoCodecPreference: hostCodecs)
+                          videoCodecPreference: hostCodecs,
+                          videoAV1FromGlassAct: videoMode == "hybrid" || videoMode == "hybrid-hevc")
     if opts.has("no-handoff") { host.overlayHandoff = false }
     if opts.has("no-codec-upgrade") { host.upgradesLiveRegions = false }
     // The resolution rung (§4.9): the app would halve the capture here; the

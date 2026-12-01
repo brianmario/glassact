@@ -112,7 +112,7 @@ extension HostEngine {
             }
         }
         guard let (encoder, startedCodec) = started else { return }
-        if startedCodec != negotiatedVideoCodecs.first, !linkRoom.hasRoom,
+        if startedCodec != negotiatedVideoCodecs.first, !videoAV1FromGlassAct, !linkRoom.hasRoom,
            negotiatedVideoCodecs.first.map(LinkRoomPolicy.governs) == true {
             stats.videoRegionsWithoutAV1 += 1
         }
@@ -844,19 +844,18 @@ extension HostEngine {
         }
     }
 
-    /// The negotiated codecs this link allows, in preference order: AV1 only
-    /// while `linkRoom` says there's room, or always when the viewer prefers
-    /// smooth motion. On a thin link AV1 at its default ceiling loses frames
-    /// to HEVC, but under smooth motion's ceiling and aim it delivers more
-    /// than HEVC under its smooth ceiling (BENCHMARKS "AV1 at ceiling 60: a
-    /// higher rate aim"). Never empty while any is negotiated.
-    /// Read when a region forms, so a loss of room waits for the next one:
-    /// switching a live region costs a whole-screen sync frame on the new
-    /// encoder, mid-motion (6 Mbit/s photos: 68 frames against HEVC's 165;
-    /// BENCHMARKS "AV1 only while the link has room"). A gain moves the live
-    /// region up (`upgradeRegionCodec`), where the link has room for that frame.
+    /// The negotiated codecs this link allows, in preference order.
+    /// - Glass Act's AV1 (`videoAV1FromGlassAct`) runs regardless of `linkRoom`: with
+    ///   complexity-predicted key frames it beats HEVC down to 2 Mbit/s as well as on fast
+    ///   links, and starts on AV1 immediately (never waiting for HEVC to deliver 6 Mbit/s).
+    /// - Legacy libaom AV1 runs only while `linkRoom` says there's room, or when the viewer
+    ///   prefers smooth motion. On a thin link libaom at its default ceiling loses frames
+    ///   to HEVC, whereas under smooth motion's ceiling and aim it beats HEVC (BENCHMARKS
+    ///   "AV1 at ceiling 60: a higher rate aim").
+    /// Never empty while any is negotiated. A loss of room waits for the next region; a gain
+    /// (or Glass Act's kernels finishing compilation) moves the live region up (`upgradeRegionCodec`).
     var allowedVideoCodecs: [UInt8] {
-        guard !linkRoom.hasRoom && !policyPreferSmoothness else { return negotiatedVideoCodecs }
+        guard !videoAV1FromGlassAct && !linkRoom.hasRoom && !policyPreferSmoothness else { return negotiatedVideoCodecs }
         let others = negotiatedVideoCodecs.filter { !LinkRoomPolicy.governs($0) }
         return others.isEmpty ? negotiatedVideoCodecs : others
     }
