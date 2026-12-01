@@ -71,20 +71,29 @@ import GlassActTestSupport
         // the viewer's canvas is byte-identical. Round 1 exercises the
         // cold-start burst; later rounds only work if control (ACKs) keeps
         // flowing both ways.
+        //
+        // Detect what this test is for directly (#123): fail when ACKs stop
+        // advancing (a dead control path), not on a fixed wall-clock deadline
+        // per round that flakes when a busy CI runner starves the loop while
+        // ACKs are still flowing. Requiring both wall time and tick count
+        // guards against a single long OS scheduler pause false-failing before
+        // the host can observe ACKs flushed on the wake-up tick.
+        let stallLimit: TimeInterval = 10
+        let minStalledTicks = 10
+        let hardRoundLimit: TimeInterval = 180
         var completedRounds = 0
+        var failureDetail = ""
         for round in 0..<4 {
             if round > 0 {
                 fill(&frame) // full-frame change: another ~900-datagram burst
             }
-            // Generous: this test exists to catch the control path DYING
-            // (which never converges, at any deadline), not to benchmark
-            // convergence latency. 8 s is flaky when the full suite's heavy
-            // CoreTests run in parallel and starve this real-time loop — the
-            // deadline is not the assertion.
-            let deadline = Date().addingTimeInterval(25)
+            let roundStart = Date()
+            var lastProgress = roundStart
+            var lastAcks = session.serverQueue.sync { host.stats.acksReceived }
+            var stalledTicks = 0
             var matched = false
-            while Date() < deadline && !matched {
-                session.serverQueue.sync {
+            while !matched {
+                let (acks, hostFailed) = session.serverQueue.sync { () -> (Int, Bool) in
                     let now = MonotonicClock.nowUS
                     if host.state == .running {
                         frame.withUnsafeBytes { raw in
@@ -93,9 +102,35 @@ import GlassActTestSupport
                         }
                     }
                     host.tick(nowUS: now)
+                    return (host.stats.acksReceived, host.state == .failed)
                 }
-                session.clientQueue.sync { viewer.tick(nowUS: MonotonicClock.nowUS) }
+                let viewerFailed = session.clientQueue.sync { () -> Bool in
+                    viewer.tick(nowUS: MonotonicClock.nowUS)
+                    return viewer.state == .failed
+                }
                 matched = canvasMatches()
+                if matched { break }
+                let nowDate = Date()
+                if acks > lastAcks {
+                    lastAcks = acks
+                    lastProgress = nowDate
+                    stalledTicks = 0
+                } else {
+                    stalledTicks += 1
+                }
+                if hostFailed || viewerFailed {
+                    failureDetail = "engine failed (host=\(hostFailed), viewer=\(viewerFailed))"
+                    break
+                }
+                let stalledFor = nowDate.timeIntervalSince(lastProgress)
+                if stalledFor >= stallLimit && stalledTicks >= minStalledTicks {
+                    failureDetail = String(format: "no ACK progress for %.1f s", stalledFor)
+                    break
+                }
+                if nowDate.timeIntervalSince(roundStart) >= hardRoundLimit {
+                    failureDetail = String(format: "did not converge within %.0f s despite ACKs advancing", hardRoundLimit)
+                    break
+                }
                 Thread.sleep(forTimeInterval: 0.016)
             }
             if matched {
@@ -106,7 +141,7 @@ import GlassActTestSupport
         }
         let ackCount = session.serverQueue.sync { host.stats.acksReceived }
         #expect(completedRounds == 4,
-                "session stopped converging after round \(completedRounds) — control path died (acks received by host: \(ackCount))")
+                "session stopped converging after round \(completedRounds) — \(failureDetail) (acks received by host: \(ackCount))")
         #expect(ackCount >= 4, "host must keep receiving viewer ACKs (got \(ackCount))")
     }
 }
