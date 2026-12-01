@@ -9,6 +9,7 @@ import GlassActSession
 /// and one button to cancel.
 struct ConnectView: View {
     @Bindable var model: ConnectModel
+    var onContentSizeChanged: () -> Void = {}
 
     var body: some View {
         VStack(spacing: 0) {
@@ -36,6 +37,7 @@ struct ConnectView: View {
         .padding(.bottom, 20)
         .frame(width: 460)
         .fixedSize(horizontal: false, vertical: true)
+        .onGeometryChange(for: CGSize.self) { $0.size } action: { _ in onContentSizeChanged() }
         .onAppear { model.nearby.start() }
     }
 

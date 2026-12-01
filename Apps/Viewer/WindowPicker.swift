@@ -27,6 +27,10 @@ import SwiftUI
                                     onPick: { [weak self] id in self?.pick(id) },
                                     onCancel: { [weak self] in self?.cancel() })
         let hosting = NSHostingController(rootView: view)
+        // This window sets its own size and minimum size below; clearing
+        // SwiftUI sizing constraints avoids AppKit's update-constraints loop
+        // on full-size-content windows below macOS 27 (#173).
+        hosting.sizingOptions = []
         let w = NSWindow(contentViewController: hosting)
         w.styleMask = [.titled, .closable, .resizable, .fullSizeContentView]
         w.titlebarAppearsTransparent = true

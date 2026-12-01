@@ -50,6 +50,8 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     private var updater: AppUpdater!
     private let settings = ViewerSettings.shared
     private var connectWindow: NSWindow!
+    private var connectHosting: NSHostingController<ConnectView>?
+    private var connectRefitPending = false
     private var settingsWindow: NSWindow?
     private var canvasWindow: NSWindow?
     private var controller: ViewerController?
@@ -301,6 +303,9 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     }
 
     @objc private func showConnectWindow() {
+        if let window = connectWindow, let hosting = connectHosting {
+            HostedWindowSizing.fit(window, hosting)
+        }
         connectWindow?.makeKeyAndOrderFront(nil)
         NSApp.activate()
     }
@@ -309,10 +314,21 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         if settingsWindow == nil {
             let view = SettingsView(settings: settings, viewerFingerprint: viewerFingerprint, knownHosts: knownHosts,
                                     nearby: model.nearby)
-            let window = NSWindow(contentViewController: NSHostingController(rootView: view))
+            let hosting = NSHostingController(rootView: view)
+            if !HostedWindowSizing.swiftUISizesWindows {
+                // Grouped Form scrolls inside a fixed 500×430 window; clearing
+                // SwiftUI sizing constraints below macOS 27 keeps AppKit out of
+                // the update-constraints loop (#173) without using sizeThatFits
+                // (which a scrolling Form fills greedily).
+                hosting.sizingOptions = []
+            }
+            let window = NSWindow(contentViewController: hosting)
             window.title = "Settings"
             window.styleMask = [.titled, .closable]
             window.isReleasedWhenClosed = false
+            if !HostedWindowSizing.swiftUISizesWindows {
+                window.setContentSize(NSSize(width: 500, height: 430))
+            }
             window.center()
             settingsWindow = window
         }
@@ -432,8 +448,11 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     }
 
     private func buildConnectWindow() {
-        let hosting = NSHostingController(rootView: ConnectView(model: model))
-        hosting.sizingOptions = [.preferredContentSize]
+        let view = ConnectView(model: model) { [weak self] in
+            self?.scheduleConnectWindowRefit()
+        }
+        let hosting = NSHostingController(rootView: view)
+        hosting.sizingOptions = HostedWindowSizing.sizingOptions
         let window = NSWindow(contentViewController: hosting)
         window.styleMask = [.titled, .closable, .miniaturizable, .fullSizeContentView]
         window.titlebarAppearsTransparent = true
@@ -441,10 +460,26 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         window.title = "Connect" // Window menu
         window.isMovableByWindowBackground = true
         window.isReleasedWhenClosed = false // ARC owns it; avoid AppKit double-release on close
-        window.setContentSize(hosting.view.fittingSize) // its real size, so centering is centered
+        HostedWindowSizing.fitInitial(window, hosting) // its real size, so centering is centered
         window.center()
         window.makeKeyAndOrderFront(nil)
         connectWindow = window
+        connectHosting = hosting
+    }
+
+    /// Below macOS 27, SwiftUI doesn't size the connect window directly
+    /// (`HostedWindowSizing`, #173). Coalesce content-size changes onto the
+    /// next main-queue turn so resizing always runs outside AppKit's display
+    /// cycle.
+    private func scheduleConnectWindowRefit() {
+        guard !HostedWindowSizing.swiftUISizesWindows, !connectRefitPending else { return }
+        connectRefitPending = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.connectRefitPending = false
+            guard let window = self.connectWindow, let hosting = self.connectHosting else { return }
+            HostedWindowSizing.fit(window, hosting)
+        }
     }
 
     @objc private func connect() {
