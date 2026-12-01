@@ -76,6 +76,8 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     /// Remembered host keys (trust on first use, ~/Library/Application Support/Glass Act/known_host_keys).
     private let knownHosts = KnownHosts(
         url: AppPaths.dataDirectory.appendingPathComponent(IdentityFiles.knownHosts))
+    /// Remembered session window content sizes per host and display mode (#194).
+    private let windowSizes = SessionWindowSizeStore()
     private var dialHost = ""
     private var dialPort: UInt16 = 0
     /// The key this dial pinned ("" = trust on first use).
@@ -313,7 +315,9 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     @objc private func showSettings() {
         if settingsWindow == nil {
             let view = SettingsView(settings: settings, viewerFingerprint: viewerFingerprint, knownHosts: knownHosts,
-                                    nearby: model.nearby)
+                                    nearby: model.nearby) { [weak self] key, fingerprint in
+                self?.forgetRememberedWindowSizes(addressKey: key, fingerprint: fingerprint)
+            }
             let hosting = NSHostingController(rootView: view)
             if !HostedWindowSizing.swiftUISizesWindows {
                 // Grouped Form scrolls inside a fixed 500×430 window; clearing
@@ -567,7 +571,9 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         // the host holds pixels until settled — no data at a rejected size.
         // Single-window mode skips this: the canvas is the window's own pixels,
         // so there's no display resolution to negotiate.
-        if !singleWindowFlow.userChoseSingleWindow, let screen = NSScreen.main {
+        handshakeUsedRememberedSize = false
+        if !singleWindowFlow.userChoseSingleWindow,
+           let screen = NSScreen.main ?? connectWindow?.screen ?? NSScreen.screens.first {
             let mode = model.resolution.rawValue + 1 // 1=ClientRes 2=Scale 3=Native 4=Virtual
             let scale = Int(screen.backingScaleFactor)
             // frame, not visibleFrame: display MODES are full-screen sizes.
@@ -575,14 +581,27 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             if mode == Int(GeometryMode.virtualDisplay) || mode == Int(GeometryMode.scale) {
                 // A virtual display the size of the session window (it then
                 // follows the window — see requestVirtualDisplaySize): the
-                // last windowed size on this screen, else most of the screen.
-                // Scale Down fits the same window, so its picture shows 1:1:
-                // scaled to the full screen, it overflowed the visible area
-                // (menu bar, Dock) and opened a pan viewport instead.
-                pts = Self.largestWindowContentSize(on: screen)
+                // remembered windowed size clamped to this screen, else most of
+                // the screen. Scale Down fits the same window, so its picture
+                // shows 1:1: scaled to the full screen, it overflowed the
+                // visible area (menu bar, Dock) and opened a pan viewport instead.
+                let screenMax = Self.largestWindowContentSize(on: screen)
+                if let windowMode = SessionWindowMode(geometryMode: UInt8(mode)),
+                   let remembered = windowSizes.size(fingerprint: activeHostFingerprint,
+                                                     addressKey: activeAddressKey,
+                                                     mode: windowMode) {
+                    windowSizes.promote(fingerprint: activeHostFingerprint, addressKey: activeAddressKey, mode: windowMode)
+                    pts = SessionWindowSizing.handshakeContentSize(remembered: remembered,
+                                                                   mode: windowMode,
+                                                                   screenMax: screenMax)
+                    handshakeUsedRememberedSize = true
+                } else {
+                    pts = screenMax
+                }
             }
             let name = ["", "Client Resolution", "Scale", "Native", "Virtual Display"][mode]
-            print("glassact-viewer: geometry request: \(name) \(Int(pts.width))×\(Int(pts.height)) @\(scale)x")
+            print("glassact-viewer: geometry request: \(name) \(Int(pts.width))×\(Int(pts.height)) @\(scale)x"
+                  + (handshakeUsedRememberedSize ? " (remembered)" : ""))
             controller.setRequestedGeometry(mode: UInt8(mode),
                                             widthPoints: Int(pts.width),
                                             heightPoints: Int(pts.height), scale: scale)
@@ -669,6 +688,8 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         trustingOnFirstUse = false
         do {
             try knownHosts.remember(host: dialHost, port: dialPort, fingerprint: presented)
+            windowSizes.migrateAddressToFingerprint(addressKey: KnownHosts.key(host: dialHost, port: dialPort),
+                                                    fingerprint: presented)
             let code = controller?.verificationCode().map { " · code \($0)" } ?? ""
             note("trusted new host key \(presented) for \(dialHost):\(dialPort)\(code)")
         } catch {
@@ -740,6 +761,8 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         }
         guard alert.runModal() == .alertSecondButtonReturn else { return }
         try? knownHosts.forget(host: dialHost, port: dialPort)
+        forgetRememberedWindowSizes(addressKey: KnownHosts.key(host: dialHost, port: dialPort),
+                                    fingerprint: expected)
         model.notice = .init(kind: .info,
                              text: "Forgot the saved key. Connect again to trust the host’s new key — "
                                 + "then check the code it shows matches.")
@@ -784,6 +807,7 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         singleWindowFlow.reset() // the next Connect re-picks a window
         selectedWindowTitle = ""
         canvasNotice = nil
+        handshakeUsedRememberedSize = false
         model.phase = .idle
         showConnectWindow()
     }
@@ -899,17 +923,20 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             allowUpscale: true)
         var frame = window.frameRect(forContentRect: NSRect(origin: .zero, size: target))
         frame.origin = NSPoint(x: window.frame.minX, y: window.frame.maxY - frame.height) // keep the top-left
+        isProgrammaticResize = true
         window.setFrame(frame, display: true, animate: false)
+        openedCanvasSize = window.contentView?.bounds.size
+        isProgrammaticResize = false
+        // Reshaped programmatically for a new display aspect (e.g. Displays menu);
+        // don't overwrite the user's saved size on teardown unless they resize again.
+        windowSizeEditedByUser = false
     }
 
     /// The largest size with `natural`'s aspect that fits `bound`, never
     /// past 1:1 unless `allowUpscale`. The height follows the rounded width, so the aspect is
     /// exact to the point and no sliver of the window goes uncovered.
     static func aspectFitSize(_ natural: NSSize, within bound: NSSize, allowUpscale: Bool = false) -> NSSize {
-        let fit = min(allowUpscale ? .greatestFiniteMagnitude : 1,
-                      min(bound.width / natural.width, bound.height / natural.height))
-        let width = floor(natural.width * fit)
-        return NSSize(width: width, height: (width * natural.height / natural.width).rounded())
+        SessionWindowSizing.aspectFitSize(natural, within: bound, allowUpscale: allowUpscale)
     }
 
     /// A flaky radio should cost seconds, not a manual re-dial: tear the
@@ -1085,6 +1112,8 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             // (a first connection would otherwise wait for the session).
             if trustingOnFirstUse, let key = outcome.hostFingerprint {
                 try? knownHosts.remember(host: dialHost, port: dialPort, fingerprint: key)
+                windowSizes.migrateAddressToFingerprint(addressKey: KnownHosts.key(host: dialHost, port: dialPort),
+                                                        fingerprint: key)
             }
             model.signInHostKey = nil
             model.signInError = nil
@@ -1119,6 +1148,14 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     /// the title timer and occlusion observer would pile up across
     /// reconnects and keep polling the old session).
     private func teardownCanvasWindow() {
+        saveWindowSizeOnTeardown()
+        activeWindowMode = nil
+        windowSizeEditedByUser = false
+        openedCanvasSize = nil
+        virtualResizeWork?.cancel()
+        virtualResizeWork = nil
+        scaleRefitWork?.cancel()
+        scaleRefitWork = nil
         fullScreenReshaped = false
         titleTimer?.invalidate()
         titleTimer = nil
@@ -1298,6 +1335,7 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     /// liveness timeout before accepting the next viewer), saying why: the
     /// wait (normally one round trip) lets the goodbye out before exit.
     func applicationWillTerminate(_ notification: Notification) {
+        saveWindowSizeOnTeardown()
         controller?.agentDriver?.endAgentSession()
         agentServer?.stop()
         controller?.stop(bye: ViewerBye.quit)
@@ -1312,15 +1350,16 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         reconnect.sessionEstablished() // a configured session resets the retry budget
         print("glassact-viewer: HELLO applied — canvas \(grid.width)×\(grid.height), presenting"
               + (sharedWindow ? " (single window)" : ""))
-        SessionLog.shared.write("presenting", "canvas=\(grid.width)x\(grid.height) single_window=\(sharedWindow ? 1 : 0)")
-        let scale = NSScreen.main?.backingScaleFactor ?? 2
+        let screen = NSScreen.main ?? connectWindow?.screen ?? NSScreen.screens.first
+        let scale = screen?.backingScaleFactor ?? 2
         let natural = NSSize(width: CGFloat(grid.width) / scale, height: CGFloat(grid.height) / scale)
         // Native mode and the canvas doesn't fit this screen at 1:1 → pan
         // viewport (1:1, edge-scroll). Otherwise fit-scale the whole canvas:
         // only Native promises every pixel at full size, and any other mode's
         // picture that turns out a little too big (the menu bar and Dock
         // aren't part of a display mode) should shrink, not scroll.
-        let visible = NSScreen.main?.visibleFrame.size ?? natural
+        let visible = screen?.visibleFrame.size ?? natural
+        let screenMax = screen.map(Self.largestWindowContentSize(on:))
         // Windowed mode always fit-scales into the viewer's screen — never pan
         // (pan is for a full display that exceeds the screen at 1:1). We also
         // ask the host to shrink the real window to fit (see maybeRequestHostFit),
@@ -1338,16 +1377,31 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         lastVirtualRequest = virtualMode ? (Int(natural.width.rounded()), Int(natural.height.rounded())) : nil
         if sharedWindow || virtualMode || temporaryLockDisplay { panMode = false }
         canvasPanMode = panMode
-        var size = natural
-        if virtualMode {
-            size = natural // requested to fit this screen; exactly the host display, 1:1
-        } else if panMode {
-            // Open as a free-aspect viewport filling most of the screen; the
-            // pointer pans into the full-resolution pixels near the edges.
-            size = NSSize(width: floor(visible.width * 0.9), height: floor(visible.height * 0.9))
-        } else if let vis = NSScreen.main?.visibleFrame {
-            size = Self.aspectFitSize(natural, within: NSSize(width: vis.width - 40, height: vis.height - 40))
+        let sessionMode: SessionWindowMode? = (!sharedWindow && !temporaryLockDisplay)
+            ? SessionWindowMode(geometryMode: UInt8(model.resolution.rawValue + 1))
+            : nil
+        let remembered: CGSize? = sessionMode.flatMap { mode in
+            let saved = windowSizes.size(fingerprint: activeHostFingerprint,
+                                         addressKey: activeAddressKey,
+                                         mode: mode)
+            if saved != nil {
+                windowSizes.promote(fingerprint: activeHostFingerprint, addressKey: activeAddressKey, mode: mode)
+            }
+            return saved
         }
+        let size = SessionWindowSizing.initialContentSize(
+            natural: natural,
+            visibleFrameSize: screen?.visibleFrame.size,
+            screenMax: screenMax,
+            mode: sessionMode,
+            virtualMode: virtualMode,
+            panMode: panMode,
+            remembered: remembered,
+            handshakeAppliedRemembered: handshakeUsedRememberedSize
+        )
+        SessionLog.shared.write("presenting",
+                                "canvas=\(grid.width)x\(grid.height) single_window=\(sharedWindow ? 1 : 0)"
+                                    + " window=\(Int(size.width))x\(Int(size.height)) remembered=\(remembered != nil ? 1 : 0)")
         let window = NSWindow(contentRect: NSRect(origin: .zero, size: size),
                               styleMask: [.titled, .closable, .miniaturizable, .resizable],
                               backing: .buffered, defer: false)
@@ -1393,11 +1447,15 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         let canvas = CanvasView(controller: controller, grid: grid, panMode: panMode)
         canvas.frame = NSRect(origin: .zero, size: size)
         canvas.autoresizingMask = [.width, .height]
-        if virtualMode {
-            canvas.onSizeSettled = { [weak self] _ in self?.scheduleVirtualDisplayResize() }
-        } else if !sharedWindow && !temporaryLockDisplay && !panMode && model.resolution == .scaleToFit {
-            canvas.onSizeSettled = { [weak self] _ in self?.scheduleScaleRefit() }
+        if !sharedWindow && !temporaryLockDisplay {
+            canvas.onSizeSettled = { [weak self] settledSize in
+                self?.handleCanvasSizeSettled(settledSize)
+            }
         }
+        activeWindowMode = sessionMode
+        windowSizeEditedByUser = false
+        openedCanvasSize = size
+        isProgrammaticResize = true
         window.contentView = canvas
         canvas.showNotice(canvasNotice)
         window.makeKeyAndOrderFront(nil)
@@ -1405,6 +1463,18 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         window.acceptsMouseMovedEvents = true
         canvas.startPresenting()
         canvasWindow = window
+        openedCanvasSize = canvas.bounds.size
+        isProgrammaticResize = false
+        if !handshakeUsedRememberedSize, remembered != nil {
+            if virtualMode {
+                let target = (Int(size.width.rounded()), Int(size.height.rounded()))
+                if lastVirtualRequest.map({ $0 != target }) ?? true {
+                    scheduleVirtualDisplayResize()
+                }
+            } else if !virtualMode && !panMode && model.resolution == .scaleToFit {
+                scheduleScaleRefit()
+            }
+        }
         displaysMenu.attach(to: window)
         displaysMenu.update(controller.displayPicker)
         model.phase = .inSession
@@ -1600,6 +1670,75 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     private var lastVirtualRequest: (Int, Int)?
     private var virtualResizeWork: DispatchWorkItem?
     private var inFullScreenTransition = false
+    /// The display mode of the open session window whose size should be remembered
+    /// (nil for single-window sessions and the temporary Lock Screen before picking).
+    private var activeWindowMode: SessionWindowMode?
+    /// True once a non-programmatic resize settled on the current session window, so moving
+    /// to a smaller display (clamped on open) doesn't overwrite a larger saved size on close.
+    private var windowSizeEditedByUser = false
+    /// Guards programmatic frame changes (initial open, aspect refit on display switch) so
+    /// they don't look like manual user resizes.
+    private var isProgrammaticResize = false
+    /// True when `connect()` already applied a remembered size to `setRequestedGeometry`.
+    private var handshakeUsedRememberedSize = false
+    /// Initial content size of the open canvas window (points), to ignore zero-delta live-resize ends.
+    private var openedCanvasSize: CGSize?
+
+    private var activeHostFingerprint: String? {
+        controller?.observedHostFingerprint ?? (dialPin.isEmpty ? nil : dialPin)
+    }
+
+    private var activeAddressKey: String? {
+        guard !dialHost.isEmpty, dialPort > 0 else { return nil }
+        return KnownHosts.key(host: dialHost, port: dialPort)
+    }
+
+    private func forgetRememberedWindowSizes(addressKey: String, fingerprint: String) {
+        let stillKnown = knownHosts.all.contains { $0.fingerprint == fingerprint }
+        windowSizes.forget(fingerprint: stillKnown ? nil : fingerprint, addressKey: addressKey)
+    }
+
+    private func canSaveCanvasWindowSize(_ window: NSWindow) -> Bool {
+        activeWindowMode != nil
+            && !singleWindowMode
+            && !singleWindowFlow.userChoseSingleWindow
+            && !inFullScreenTransition
+            && !window.styleMask.contains(.fullScreen)
+            && !window.isMiniaturized
+    }
+
+    private func handleCanvasSizeSettled(_ size: CGSize) {
+        if virtualMode {
+            scheduleVirtualDisplayResize()
+        } else if !singleWindowMode, !singleWindowFlow.userChoseSingleWindow, !canvasPanMode,
+                  model.resolution == .scaleToFit {
+            scheduleScaleRefit()
+        }
+        guard !isProgrammaticResize else { return }
+        recordWindowSizeIfEligible(size)
+    }
+
+    private func recordWindowSizeIfEligible(_ size: CGSize) {
+        guard let window = canvasWindow, canSaveCanvasWindowSize(window),
+              let mode = activeWindowMode else { return }
+        if !windowSizeEditedByUser, let opened = openedCanvasSize,
+           Int(size.width.rounded()) == Int(opened.width.rounded()),
+           Int(size.height.rounded()) == Int(opened.height.rounded()) {
+            return
+        }
+        windowSizeEditedByUser = true
+        windowSizes.save(size, fingerprint: activeHostFingerprint, addressKey: activeAddressKey, mode: mode)
+    }
+
+    private func saveWindowSizeOnTeardown() {
+        guard let window = canvasWindow,
+              windowSizeEditedByUser || window.inLiveResize,
+              canSaveCanvasWindowSize(window),
+              let mode = activeWindowMode,
+              let size = window.contentView?.bounds.size
+        else { return }
+        windowSizes.save(size, fingerprint: activeHostFingerprint, addressKey: activeAddressKey, mode: mode)
+    }
 
     /// Once the window's size has settled (end of a drag, full screen in or
     /// out), ask the host for a virtual display that size. Until it arrives
@@ -1695,10 +1834,16 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     /// snaps crisp — one round-trip per drag, not per mouse-move.
     func windowDidEndLiveResize(_ notification: Notification) {
         guard let window = notification.object as? NSWindow, window == canvasWindow else { return }
-        guard selectedWindowID != 0 else { return }
-        let size = window.contentView?.frame.size ?? window.frame.size
-        controller?.windowControl(action: WindowAction.resize,
-                                  width: Int(size.width.rounded()),
-                                  height: Int(size.height.rounded()))
+        if selectedWindowID != 0 {
+            let size = window.contentView?.frame.size ?? window.frame.size
+            controller?.windowControl(action: WindowAction.resize,
+                                      width: Int(size.width.rounded()),
+                                      height: Int(size.height.rounded()))
+            return
+        }
+        if let size = window.contentView?.bounds.size,
+           windowSizeEditedByUser || size != openedCanvasSize {
+            recordWindowSizeIfEligible(size)
+        }
     }
 }
