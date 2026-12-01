@@ -10,6 +10,7 @@ struct SettingsView: View {
     let viewerFingerprint: String
     let knownHosts: KnownHosts
     let nearby: NearbyHosts
+    var onForgetHost: (_ key: String, _ fingerprint: String) -> Void = { _, _ in }
     @State private var clipboard = NSPasteboard.general.accessBehavior
     @State private var hosts: [(key: String, fingerprint: String)] = []
     @State private var copied = false
@@ -128,7 +129,7 @@ struct SettingsView: View {
                 } else {
                     ForEach(hosts, id: \.key) { entry in
                         LabeledContent {
-                            Button("Forget") { forget(entry.key) }
+                            Button("Forget") { forget(entry) }
                         } label: {
                             Text(entry.key)
                             Text(Self.abbreviated(entry.fingerprint))
@@ -157,8 +158,9 @@ struct SettingsView: View {
         copied = false
     }
 
-    private func forget(_ key: String) {
-        try? knownHosts.forget(key: key)
+    private func forget(_ entry: (key: String, fingerprint: String)) {
+        try? knownHosts.forget(key: entry.key)
+        onForgetHost(entry.key, entry.fingerprint)
         withAnimation { reload() }
     }
 
