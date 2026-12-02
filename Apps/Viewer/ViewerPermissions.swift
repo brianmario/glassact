@@ -1,5 +1,6 @@
 import AppKit
 import ApplicationServices
+import CoreGraphics
 import GlassActSession
 import Observation
 
@@ -42,7 +43,10 @@ final class ViewerPermissions {
     /// refresh (used by Setup so granting immediately enables system shortcuts).
     @ObservationIgnored var onAccessibilityGranted: (() -> Void)?
 
-    private static let askedAccessibilityKey = "glassact.viewer.askedAccessibility"
+    /// Uses a distinct key from `askedAccessibility` so users upgrading from
+    /// 26.12.1-rc1 (where `AXIsProcessTrustedWithOptions` didn't register the
+    /// sandboxed app in TCC) get the real `CGRequestPostEventAccess` prompt.
+    private static let askedAccessibilityKey = "glassact.viewer.askedPostEventAccess"
 
     /// Convenience for non-UI callers (`ViewerAppDelegate`).
     static var accessibilityGranted: Bool { AXIsProcessTrusted() }
@@ -59,8 +63,12 @@ final class ViewerPermissions {
         if paste != clipboard { clipboard = paste }
     }
 
-    /// Ask macOS to prompt the first time (which also lists Glass Act Viewer
-    /// in the Privacy pane); open the pane directly after that.
+    /// Ask macOS to prompt and register the sandboxed Viewer in Device Control /
+    /// Accessibility the first time (`CGRequestPostEventAccess` works inside App
+    /// Sandbox, whereas `AXIsProcessTrustedWithOptions` with prompt is silently
+    /// ignored and never lists the app); open the pane directly after that
+    /// (still calling `CGRequestPostEventAccess` so re-adding works if the user
+    /// removed the entry with `−`).
     func requestAccessibility() {
         refresh()
         guard !accessibility else { return }
@@ -68,10 +76,10 @@ final class ViewerPermissions {
         if !askedAccessibility {
             askedAccessibility = true
             UserDefaults.standard.set(true, forKey: Self.askedAccessibilityKey)
-            let prompt = ["AXTrustedCheckOptionPrompt": true] as CFDictionary
-            if AXIsProcessTrustedWithOptions(prompt) { refresh() }
+            if CGRequestPostEventAccess() { refresh() }
             return
         }
+        _ = CGRequestPostEventAccess()
         NearbyHosts.openPrivacySettings("Privacy_Accessibility")
     }
 
