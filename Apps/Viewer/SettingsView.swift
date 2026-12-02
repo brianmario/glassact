@@ -78,7 +78,7 @@ struct SettingsView: View {
             }
 
             Section {
-                LabeledContent(ViewerPermissions.PaneName.localNetwork) {
+                LabeledContent {
                     switch nearby.access {
                     case .allowed:
                         Label("Allowed", systemImage: "checkmark.circle.fill")
@@ -88,8 +88,16 @@ struct SettingsView: View {
                     case .unknown:
                         Button("Allow…") { permissions.requestLocalNetwork(nearby) }
                     }
+                } label: {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(ViewerPermissions.PaneName.localNetwork)
+                        Text("Find and reach Macs on your local network.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
-                LabeledContent("Clipboard") {
+                LabeledContent {
                     if permissions.clipboard == .alwaysAllow {
                         Label("Always Allowed", systemImage: "checkmark.circle.fill")
                             .foregroundStyle(.green)
@@ -102,34 +110,46 @@ struct SettingsView: View {
                             }
                         }
                     }
+                } label: {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(ViewerPermissions.PaneName.clipboard)
+                        Text("Copy and paste between Macs without macOS asking each time.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
-                LabeledContent("System Shortcuts") {
+                LabeledContent {
                     if permissions.accessibility {
                         Label("Allowed", systemImage: "checkmark.circle.fill")
                             .foregroundStyle(.green)
-                    } else if settings.sendSystemShortcuts {
-                        HStack(spacing: 8) {
-                            Text("Not Allowed")
-                                .foregroundStyle(.secondary)
-                            Button(permissions.askedAccessibility ? "Open Settings…" : "Allow…") {
-                                permissions.requestAccessibility()
-                            }
-                        }
                     } else {
-                        Text("Off")
+                        Button(permissions.askedAccessibility ? "Open Settings…" : "Allow…") {
+                            permissions.requestAccessibility()
+                        }
+                    }
+                } label: {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(ViewerPermissions.PaneName.deviceControl)
+                        Text("Send ⌘Space, ⌘Tab, F1–F16 and other macOS shortcuts while a session has focus.")
+                            .font(.caption)
                             .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        if permissions.awaitingAccessibility && !permissions.accessibility {
+                            Text("Turn on Glass Act Viewer under \(ViewerPermissions.PaneName.deviceControl) — takes effect right away, no restart needed.")
+                                .font(.caption)
+                                .foregroundStyle(.tint)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
                     }
                 }
             } header: {
                 Text("Permissions")
             } footer: {
                 Text(permissions.clipboard == .alwaysDeny
-                     ? "Clipboard sharing is off: copies on either Mac won’t reach the other. Choose Always Allow "
-                        + "for Glass Act Viewer under Paste from Other Apps. System shortcuts need Glass Act Viewer "
-                        + "allowed under \(ViewerPermissions.PaneName.deviceControl)."
-                     : "Local Network lets Glass Act Viewer find and reach Macs nearby. For clipboard sharing, choose "
-                        + "Always Allow under Paste from Other Apps so macOS doesn’t ask on every copy. System "
-                        + "shortcuts need Glass Act Viewer allowed under \(ViewerPermissions.PaneName.deviceControl).")
+                     ? "All permissions are optional. Clipboard sharing is currently off — choose Always Allow for "
+                        + "Glass Act Viewer under Paste from Other Apps to turn it back on."
+                     : "All permissions are optional and take effect right away.")
                     .settingsFooter()
             }
 
@@ -206,13 +226,16 @@ struct SettingsView: View {
             }
         }
         .formStyle(.grouped)
-        .frame(width: 500)
-        .frame(minHeight: 430)
+        .frame(minWidth: 460, minHeight: 380)
         .onAppear(perform: reload)
         .onChange(of: settings.sendSystemShortcuts) { _, _ in
             permissions.refresh()
         }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { _ in reload() }
+        .animation(.smooth(duration: 0.25), value: nearby.access)
+        .animation(.smooth(duration: 0.25), value: permissions.clipboard)
+        .animation(.smooth(duration: 0.25), value: permissions.accessibility)
+        .animation(.smooth(duration: 0.25), value: permissions.awaitingAccessibility)
     }
 
     private func reload() {

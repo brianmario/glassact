@@ -62,6 +62,7 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     private static let setupVersionKey = "glassact.viewer.setupVersion"
     private static let currentSetupVersion = 1
     private var settingsWindow: NSWindow?
+    private var settingsTimer: Timer?
     private var uninstallWindow: NSWindow?
     private var uninstallHosting: NSHostingController<UninstallView>?
     private var uninstallRefitPending = false
@@ -165,7 +166,8 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         model.onSignIn = { [weak self] in self?.signIn() }
         permissions.onAccessibilityGranted = { [weak self] in
             guard let self else { return }
-            if self.setupWindow != nil && !self.settings.sendSystemShortcuts {
+            if (self.setupWindow != nil || self.settingsWindow?.isVisible == true)
+                && !self.settings.sendSystemShortcuts {
                 self.settings.sendSystemShortcuts = true
             }
             self.updateSystemShortcutCapture()
@@ -440,28 +442,35 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     }
 
     @objc private func showSettings() {
+        permissions.refresh()
         if settingsWindow == nil {
             let view = SettingsView(settings: settings, permissions: permissions, viewerFingerprint: viewerFingerprint,
                                     knownHosts: knownHosts, nearby: model.nearby) { [weak self] key, fingerprint in
                 self?.forgetRememberedWindowSizes(addressKey: key, fingerprint: fingerprint)
             }
             let hosting = NSHostingController(rootView: view)
-            if !HostedWindowSizing.swiftUISizesWindows {
-                // Grouped Form scrolls inside a fixed 500×430 window; clearing
-                // SwiftUI sizing constraints below macOS 27 keeps AppKit out of
-                // the update-constraints loop (#173) without using sizeThatFits
-                // (which a scrolling Form fills greedily).
-                hosting.sizingOptions = []
-            }
+            // A scrolling grouped Form shouldn't fight user resizing (or trip
+            // the macOS < 27 update-constraints loop, #173): give the window
+            // explicit bounds and let the user resize freely.
+            hosting.sizingOptions = []
             let window = NSWindow(contentViewController: hosting)
             window.title = "Settings"
-            window.styleMask = [.titled, .closable]
-            window.isReleasedWhenClosed = false
-            if !HostedWindowSizing.swiftUISizesWindows {
-                window.setContentSize(NSSize(width: 500, height: 430))
+            window.styleMask = [.titled, .closable, .resizable]
+            window.contentMinSize = NSSize(width: 460, height: 380)
+            let initialHeight = min(640, (NSScreen.main?.visibleFrame.height ?? 720) - 80)
+            window.setContentSize(NSSize(width: 540, height: max(420, initialHeight)))
+            if !window.setFrameUsingName("GlassActViewerSettings") {
+                window.center()
             }
-            window.center()
+            window.setFrameAutosaveName("GlassActViewerSettings")
+            window.isReleasedWhenClosed = false
+            window.delegate = self
             settingsWindow = window
+        }
+        if settingsTimer == nil {
+            settingsTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+                MainActor.assumeIsolated { self?.permissions.refresh() }
+            }
         }
         settingsWindow?.makeKeyAndOrderFront(nil)
         NSApp.activate()
@@ -557,6 +566,7 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         configurePoll?.invalidate(); configurePoll = nil
         stopPicturePoll()
         setupTimer?.invalidate(); setupTimer = nil
+        settingsTimer?.invalidate(); settingsTimer = nil
         agentIdleTimer?.invalidate(); agentIdleTimer = nil
         model.nearby.stop()
         systemShortcutTap.stop()
@@ -2078,6 +2088,11 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     /// closing the session window ends the session and returns to Connect.
     func windowWillClose(_ notification: Notification) {
         guard let window = notification.object as? NSWindow else { return }
+        if window === settingsWindow {
+            settingsTimer?.invalidate()
+            settingsTimer = nil
+            return
+        }
         if window === uninstallWindow {
             uninstallWindow = nil
             uninstallHosting = nil
@@ -2146,7 +2161,7 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
 
     func windowDidBecomeKey(_ notification: Notification) {
         guard let window = notification.object as? NSWindow else { return }
-        if window === setupWindow {
+        if window === setupWindow || window === settingsWindow {
             permissions.refresh()
             return
         }
