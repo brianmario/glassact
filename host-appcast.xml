@@ -1,0 +1,16 @@
+<?xml version="1.0" standalone="yes"?>
+<rss xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle" version="2.0">
+    <channel>
+        <title>Glass Act Host</title>
+        <item>
+            <title>26.12.0</title>
+            <pubDate>Tue, 01 Dec 2026 15:45:32 +0000</pubDate>
+            <link>https://github.com/brianmario/glassact</link>
+            <sparkle:fullReleaseNotesLink>https://github.com/brianmario/glassact/releases/tag/v26.12.0</sparkle:fullReleaseNotesLink>
+            <sparkle:version>202612011539</sparkle:version>
+            <sparkle:shortVersionString>26.12.0</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>14.4</sparkle:minimumSystemVersion>
+            <enclosure url="https://github.com/brianmario/glassact/releases/download/v26.12.0/Glass-Act-Host-26.12.0.zip" length="9797329" type="application/octet-stream" sparkle:edSignature="Iv5WgmiTB+qyuwVbwmz8xuyw1/ITSyKOeNyzxxfUrBlX5t/4IQEw/6aRsU9sMZ0v6MbN1t0xbDh0Xl0oCaSrBg==" />
+        </item>
+    </channel>
+</rss>
