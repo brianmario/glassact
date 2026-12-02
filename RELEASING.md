@@ -56,27 +56,40 @@ hasn't merged yet, or a Mac no one has tested on.
 1. On the commit to try (a branch is fine, pushed), set the version in both
    places to the next release's number plus `-rcK`: `26.11.5-rc1`.
 2. Tag that commit `v26.11.5-rc1` and push the tag, as above.
-3. The workflow makes the draft a **pre-release**. Edit its notes and
-   publish it; it stays a pre-release.
-4. Check that nobody is offered it as an update. The feed is the latest
-   release's appcast, and "latest" skips pre-releases:
+3. The workflow makes the draft a **pre-release** and tags its appcasts with
+   `<sparkle:channel>prerelease</sparkle:channel>`. Edit its notes and publish
+   it; it stays a pre-release.
+4. Publishing triggers `.github/workflows/appcast.yml` (`scripts/merge-appcast`),
+   which updates `host-appcast.xml` and `viewer-appcast.xml` on the `appcast`
+   branch with the newest published stable release (default channel) plus the
+   newest published pre-release (`prerelease` channel, when newer than stable).
+   Drafts never appear until published.
+5. Check that stable users still see only the full release:
    ```sh
    gh api repos/brianmario/glassact/releases/latest --jq .tag_name
    ```
    That should still name the last full release.
 
-Testers install it from the release page. When the full `26.11.5` is
-published, Sparkle offers it to them as well: it compares build numbers
-(timestamps), and the full release is built later. Don't publish a
-candidate without the pre-release box ticked: it would become "latest", and
-every Mac would be offered it.
+How testers update:
+- **Opt-in:** anyone who turns on **Include Pre-release Updates** (Host menu
+  or Viewer › Settings › Updates) is offered every published RC automatically
+  and rides `rc1 → rc2 → 26.11.5 → 26.11.6-rc1`.
+- **One-off RC install (toggle off):** anyone who downloads `26.11.5-rc1` from
+  GitHub automatically gets `rc2`, `rc3`, etc. via Sparkle, and as soon as a
+  newer full release (`26.11.5`) is published Sparkle updates them to that
+  stable release (even if a newer RC for a later cycle already exists) and
+  returns them to the stable channel automatically.
+
+Don't publish a candidate without the pre-release box ticked: it would become
+"latest", and every Mac (including older builds on `/releases/latest/download/`)
+would be offered it.
 
 Each release attaches:
 
 | file | what |
 |---|---|
 | `Glass-Act-Host-YY.M.N.zip`, `Glass-Act-Viewer-YY.M.N.zip` | the notarized, stapled apps (universal) |
-| `host-appcast.xml`, `viewer-appcast.xml` | each app's Sparkle update feed, pointing at the zips above |
+| `host-appcast.xml`, `viewer-appcast.xml` | each app's signed Sparkle appcast (also merged into the `appcast` branch on publish) |
 | `glassact-cli-YY.M.N.zip` | the `glassact` CLI, universal, Developer ID–signed and notarized |
 | `Glass-Act-Host-YY.M.N-dSYMs.zip`, `Glass-Act-Viewer-YY.M.N-dSYMs.zip` | symbols, to turn crash reports into function names |
 | `SHA256SUMS` | checksums of the zips |
@@ -84,9 +97,10 @@ Each release attaches:
 File names have no spaces: GitHub renames those in release assets, and the
 appcasts link to the zips by name.
 
-**Updates go out when you publish.** The apps read
-`releases/latest/download/<app>-appcast.xml`, and "latest" means the newest
-*published* release. A draft changes nothing until you publish it.
+**Updates go out when you publish.** Publishing a release triggers
+`.github/workflows/appcast.yml` to refresh the `appcast` branch (and full
+releases also become GitHub's `releases/latest` for older copies). A draft
+changes nothing until you publish it.
 
 ## One-time setup
 

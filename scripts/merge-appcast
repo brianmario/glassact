@@ -1,0 +1,122 @@
+#!/usr/bin/env python3
+"""Merge a stable Sparkle appcast and an optional pre-release appcast into one
+multi-channel RSS feed, preserving EdDSA enclosure signatures untouched.
+
+Used by `.github/workflows/appcast.yml` to publish `host-appcast.xml` and
+`viewer-appcast.xml` on the `appcast` branch.
+"""
+
+from __future__ import annotations
+
+import argparse
+import copy
+import re
+import sys
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+SPARKLE_NS = "http://www.andymatuschak.org/xml-namespaces/sparkle"
+SPARKLE_VERSION = f"{{{SPARKLE_NS}}}version"
+SPARKLE_CHANNEL = f"{{{SPARKLE_NS}}}channel"
+
+
+def version_key(version: str) -> tuple[int, ...]:
+    parts = [int(p) for p in re.findall(r"\d+", version)]
+    return tuple(parts) if parts else (0,)
+
+
+def item_version(item: ET.Element) -> str:
+    el = item.find(SPARKLE_VERSION)
+    if el is not None and el.text:
+        return el.text.strip()
+    enc = item.find("enclosure")
+    if enc is not None and SPARKLE_VERSION in enc.attrib:
+        return enc.attrib[SPARKLE_VERSION].strip()
+    return ""
+
+
+def parse_feed(path: Path) -> tuple[str, list[ET.Element]]:
+    tree = ET.parse(path)
+    root = tree.getroot()
+    channel = root.find("channel")
+    if channel is None:
+        raise ValueError(f"{path}: missing <channel>")
+    title_el = channel.find("title")
+    title = title_el.text.strip() if title_el is not None and title_el.text else "Glass Act"
+    items = [copy.deepcopy(item) for item in channel.findall("item")]
+    return title, items
+
+
+def set_channel(item: ET.Element, channel_name: str | None) -> None:
+    for existing in list(item.findall(SPARKLE_CHANNEL)):
+        item.remove(existing)
+    if channel_name is None:
+        return
+    ch = ET.Element(SPARKLE_CHANNEL)
+    ch.text = channel_name
+    # Place right after <sparkle:shortVersionString> or <sparkle:version> for readability.
+    insert_at = len(item)
+    for idx, child in enumerate(item):
+        if child.tag in (f"{{{SPARKLE_NS}}}shortVersionString", SPARKLE_VERSION):
+            insert_at = idx + 1
+    item.insert(insert_at, ch)
+
+
+def merge(stable_path: Path | None, prerelease_path: Path | None, channel_name: str) -> ET.ElementTree:
+    if stable_path is None and prerelease_path is None:
+        raise ValueError("need at least one of --stable or --prerelease")
+
+    title = "Glass Act"
+    stable_items: list[ET.Element] = []
+    prerelease_items: list[ET.Element] = []
+
+    if stable_path is not None:
+        title, stable_items = parse_feed(stable_path)
+        for item in stable_items:
+            set_channel(item, None)
+
+    newest_stable = max((version_key(item_version(i)) for i in stable_items), default=(0,))
+
+    if prerelease_path is not None:
+        pre_title, raw_pre = parse_feed(prerelease_path)
+        if stable_path is None:
+            title = pre_title
+        for item in raw_pre:
+            if not stable_items or version_key(item_version(item)) > newest_stable:
+                set_channel(item, channel_name)
+                prerelease_items.append(item)
+
+    ET.register_namespace("sparkle", SPARKLE_NS)
+    rss = ET.Element("rss", {"version": "2.0"})
+    channel = ET.SubElement(rss, "channel")
+    title_el = ET.SubElement(channel, "title")
+    title_el.text = title
+    for item in stable_items + prerelease_items:
+        channel.append(item)
+
+    tree = ET.ElementTree(rss)
+    ET.indent(tree, space="    ")
+    return tree
+
+
+def main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--stable", type=Path, default=None, help="Stable release appcast XML")
+    parser.add_argument("--prerelease", type=Path, default=None, help="Pre-release appcast XML")
+    parser.add_argument("--channel", default="prerelease", help="Sparkle channel name for pre-release items")
+    parser.add_argument("-o", "--output", type=Path, required=True, help="Output merged appcast XML")
+    args = parser.parse_args(argv)
+
+    tree = merge(args.stable, args.prerelease, args.channel)
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    xml_bytes = ET.tostring(tree.getroot(), encoding="utf-8", xml_declaration=False)
+    # Match Sparkle's standard standalone declaration and guarantee xmlns:sparkle on <rss>.
+    text = xml_bytes.decode("utf-8")
+    if f'xmlns:sparkle="{SPARKLE_NS}"' not in text:
+        text = text.replace("<rss ", f'<rss xmlns:sparkle="{SPARKLE_NS}" ', 1)
+    args.output.write_text('<?xml version="1.0" standalone="yes"?>\n' + text + "\n", encoding="utf-8")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

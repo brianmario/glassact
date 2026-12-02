@@ -109,7 +109,10 @@ PL
 		echo "▸ $SCHEME: appcast"
 		FEED=$OUT/feed-${(L)SCHEME}
 		mkdir -p $FEED && cp "$ZIP" $FEED/
+		CHANNEL_ARGS=()
+		[[ $TAG == *-rc* ]] && CHANNEL_ARGS=(--channel prerelease)
 		$OUT/packages/artifacts/sparkle/Sparkle/bin/generate_appcast --ed-key-file "$SPARKLE_KEY_FILE" \
+			$CHANNEL_ARGS \
 			--download-url-prefix "https://github.com/$REPO/releases/download/$TAG/" \
 			--full-release-notes-url "https://github.com/$REPO/releases/tag/$TAG" \
 			--link "https://github.com/$REPO" -o "$OUT/dist/${(L)SCHEME}-appcast.xml" $FEED

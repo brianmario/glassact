@@ -157,6 +157,11 @@ the project's release key and by the same developer as the app you have.
 - Host and Viewer don't have to be the same version: each updates on its own
   schedule. In the rare case a release can't talk to an older one, the Viewer
   says which one to update.
+- **Pre-releases:** turn on **Include Pre-release Updates** (Host menu or
+  Viewer › Settings › Updates) to get release candidates automatically. If you
+  install a release candidate by hand with that setting off, Sparkle keeps
+  updating it to newer release candidates until the next full release ships,
+  then updates to the full release and returns to regular releases.
 
 ## Uninstall
 

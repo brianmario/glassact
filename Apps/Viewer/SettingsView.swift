@@ -191,6 +191,19 @@ struct SettingsView: View {
                      + "changes. Forget a host whose key changed for a reason you know about.")
                     .settingsFooter()
             }
+
+            Section {
+                Toggle("Include pre-release updates", isOn: $settings.includePrereleases)
+            } header: {
+                Text("Updates")
+            } footer: {
+                Text(AppUpdater.isRunningPrerelease
+                     ? "You’re running a pre-release build. Even with this off, Glass Act Viewer keeps updating "
+                        + "to newer pre-releases until the next full release, then returns to regular releases."
+                     : "Offer release candidates before full releases. Turn this off anytime to return to regular "
+                        + "releases once the next full release is out.")
+                    .settingsFooter()
+            }
         }
         .formStyle(.grouped)
         .frame(width: 500)
