@@ -232,4 +232,18 @@ final class ViewerSettings {
             NotificationCenter.default.post(name: Self.allowAgentsChanged, object: nil)
         }
     }
+
+    private static let sendSystemShortcutsKey = "glassact.viewer.sendSystemShortcuts"
+    static let sendSystemShortcutsChanged = Notification.Name("glassact.viewer.sendSystemShortcutsChanged")
+    /// Forward macOS system shortcuts (⌘Space, ⌘Tab, ⌘`, F1–F16…) to the
+    /// remote Mac while a session window has focus, matching built-in Screen
+    /// Sharing (#47). Off by default so the Viewer asks for no Accessibility
+    /// permission unless the user opts in.
+    var sendSystemShortcuts: Bool = UserDefaults.standard.bool(forKey: ViewerSettings.sendSystemShortcutsKey) {
+        didSet {
+            guard sendSystemShortcuts != oldValue else { return }
+            UserDefaults.standard.set(sendSystemShortcuts, forKey: Self.sendSystemShortcutsKey)
+            NotificationCenter.default.post(name: Self.sendSystemShortcutsChanged, object: nil)
+        }
+    }
 }

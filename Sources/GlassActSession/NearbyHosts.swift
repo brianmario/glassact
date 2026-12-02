@@ -33,11 +33,16 @@ public struct NearbyHost: Identifiable, Hashable, Sendable {
 public final class NearbyHosts {
     public static let serviceType = "_glassact._udp"
 
+    public enum Access: Equatable, Sendable { case unknown, allowed, blocked }
+
     public private(set) var hosts: [NearbyHost] = []
+    /// Whether the OS lets this app browse the local network (Privacy &
+    /// Security › Local Network). `.unknown` until `start()` has answered.
+    public private(set) var access: Access = .unknown
     /// The OS isn't letting this app use the local network (Privacy &
     /// Security › Local Network) — or the user hasn't answered yet. Nearby
     /// can't list anything, and dialing a LAN address will fail.
-    public private(set) var isBlocked = false
+    public var isBlocked: Bool { access == .blocked }
     @ObservationIgnored private var browser: NWBrowser?
 
     public init() {}
@@ -47,19 +52,20 @@ public final class NearbyHosts {
         let browser = NWBrowser(for: .bonjourWithTXTRecord(type: Self.serviceType, domain: "local."),
                                 using: NWParameters())
         browser.stateUpdateHandler = { [weak self] state in
-            let blocked: Bool
+            let next: Access
             switch state {
             case .ready:
-                blocked = false
+                next = .allowed
             case let .waiting(error), let .failed(error):
-                guard case let .dns(code) = error else { return }
-                blocked = code == DNSServiceErrorType(kDNSServiceErr_PolicyDenied)
+                guard case let .dns(code) = error,
+                      code == DNSServiceErrorType(kDNSServiceErr_PolicyDenied) else { return }
+                next = .blocked
             default:
                 return
             }
             MainActor.assumeIsolated { // started on .main
-                guard let self, self.isBlocked != blocked else { return }
-                self.isBlocked = blocked
+                guard let self, self.access != next else { return }
+                self.access = next
             }
         }
         browser.browseResultsChangedHandler = { [weak self] results, _ in

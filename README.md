@@ -227,9 +227,11 @@ and Data Access / Accessibility, Local Network, and Paste from Other Apps).
   - Other programs running as your user can read the CLI's key file and use
     the agent sockets.
   - Agent status is declared by the client.
-  - The Viewer is sandboxed. The Host can't be: remote input needs
-    Accessibility, which sandboxed apps can't have. It also uses private API
-    for the virtual display and for locking the screen.
+  - The Viewer is sandboxed (macOS lets a sandboxed app request Device Control /
+    Accessibility to forward system shortcuts, while keeping it in its container).
+    The Host can't be sandboxed: remote input needs system-wide event injection
+    and window control across the desktop, and it uses private API for the
+    virtual display and for locking the screen.
 
 See [docs/DESIGN.md §13](docs/DESIGN.md#13-security-model) for the full
 model.

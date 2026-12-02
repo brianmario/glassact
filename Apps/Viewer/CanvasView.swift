@@ -450,6 +450,27 @@ final class CanvasView: NSView {
 
     override var acceptsFirstResponder: Bool { true }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    var onFirstResponderChanged: (() -> Void)?
+
+    override func becomeFirstResponder() -> Bool {
+        let ok = super.becomeFirstResponder()
+        if ok {
+            DispatchQueue.main.async { [weak self] in
+                MainActor.assumeIsolated { self?.onFirstResponderChanged?() }
+            }
+        }
+        return ok
+    }
+
+    override func resignFirstResponder() -> Bool {
+        let ok = super.resignFirstResponder()
+        if ok {
+            DispatchQueue.main.async { [weak self] in
+                MainActor.assumeIsolated { self?.onFirstResponderChanged?() }
+            }
+        }
+        return ok
+    }
 
     /// Keys held on the Host are released when this window stops being key: their releases go to
     /// whichever app or window has the keyboard then (⌘-Tab away leaves ⌘ held on the Host, and
@@ -553,6 +574,13 @@ final class CanvasView: NSView {
     override func flagsChanged(with event: NSEvent) {
         guard let down = KeyModifiers.isDown(keyCode: event.keyCode, modifierFlags: event.modifierFlags.rawValue)
         else { return }
+        // System-shortcut capture may already have reconciled a chord modifier
+        // before AppKit delivered its flagsChanged event; skip duplicate downs
+        // (which the Host would stamp as autorepeat) and redundant ups.
+        if KeyModifiers.isChordModifier(event.keyCode) {
+            let held = controller.held.keys.contains(Int(event.keyCode))
+            if down == held { return }
+        }
         controller.sendInput(kind: down ? 5 : 6, x: Int(event.keyCode), y: 0, a: flags(event), b: 0)
     }
 
