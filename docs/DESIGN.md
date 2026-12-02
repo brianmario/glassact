@@ -1710,11 +1710,26 @@ text change to the other side while a session runs. An item a password
 manager marks as concealed, transient or generated (the nspasteboard.org
 markers, `ClipboardSync`) stays on its own Mac in either direction.
 
-**Updates** (Sparkle 2.10.0, `Apps/Shared/AppUpdater.swift`; RELEASING.md):
-- Each app reads its own appcast from the newest published GitHub release:
-  `…/releases/latest/download/host-appcast.xml` or `viewer-appcast.xml`
-  (`SUFeedURL`, from `Apps/Updates.xcconfig`). The Release workflow writes
-  both with Sparkle's `generate_appcast`.
+**Updates** (Sparkle 2.10.0, `Apps/Shared/AppUpdater.swift`, `UpdateChannel`; RELEASING.md):
+- Each app reads its own combined appcast from the repo's `appcast` branch:
+  `https://raw.githubusercontent.com/brianmario/glassact/appcast/host-appcast.xml`
+  or `viewer-appcast.xml` (`SUFeedURL`, from `Apps/Updates.xcconfig`). The
+  Release workflow writes each release's signed appcast with Sparkle's
+  `generate_appcast` (`--channel prerelease` for `-rc` tags) and attaches it
+  to the release (so older builds reading `/releases/latest/download/…` keep
+  updating); `.github/workflows/appcast.yml` (`scripts/merge-appcast`) merges
+  the newest published stable release (default channel) and, when newer, the
+  newest published pre-release (`prerelease` channel) onto the `appcast`
+  branch whenever a release is published, edited, or deleted. Drafts never
+  enter the feed.
+- **Pre-release channel (`UpdateChannel`):**
+  - Turning on **Include Pre-release Updates** (Host menu / Viewer › Settings
+    › Updates) subscribes to the `prerelease` channel across release cycles.
+  - Leaving it off while running a pre-release (`-rc`) build still subscribes
+    to `prerelease` so `rc1` updates to `rc2`, and `bestValidUpdate(in:for:)`
+    prefers the newest eligible stable release as soon as one ships — even if
+    a newer RC for a later cycle is already in the feed. Once on that stable
+    build, the app is back on the stable channel automatically.
 - An update installs only if it carries an EdDSA signature from the release
   key (the public half is `SUPublicEDKey`; the private half is the
   `SPARKLE_ED_PRIVATE_KEY` secret) **and** its code signature matches the

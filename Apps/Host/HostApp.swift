@@ -464,7 +464,10 @@ final class HostAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NS
         menu.addItem(developerItem())
         menu.addItem(.separator())
         menu.addItem(item("About Glass Act Host", symbol: nil, action: #selector(showAbout)))
-        if updater?.isEnabled == true { menu.addItem(updater.menuItem()) }
+        if updater?.isEnabled == true {
+            menu.addItem(updater.menuItem())
+            menu.addItem(updater.prereleaseMenuItem())
+        }
         menu.addItem(item("Uninstall Glass Act…", symbol: nil, action: #selector(showUninstall)))
         menu.addItem(.separator())
         let quit = NSMenuItem(title: "Quit Glass Act Host", action: #selector(NSApplication.terminate(_:)),

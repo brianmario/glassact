@@ -246,4 +246,12 @@ final class ViewerSettings {
             NotificationCenter.default.post(name: Self.sendSystemShortcutsChanged, object: nil)
         }
     }
+
+    /// Opt in to release candidates in Sparkle (Settings › Updates).
+    var includePrereleases: Bool = AppUpdater.includePrereleases {
+        didSet {
+            guard includePrereleases != oldValue else { return }
+            AppUpdater.includePrereleases = includePrereleases
+        }
+    }
 }

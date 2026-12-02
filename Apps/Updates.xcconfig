@@ -1,8 +1,12 @@
 // Updates through Sparkle (DESIGN §13, RELEASING.md).
 //
-// Each app reads its own appcast from the newest published GitHub release:
-// host-appcast.xml or viewer-appcast.xml, attached by the Release workflow.
-GLASSACT_UPDATE_FEED_URL = https:/$()/github.com/brianmario/glassact/releases/latest/download/$(TARGET_NAME:lower)-appcast.xml
+// Each app reads its own combined appcast from the repo's `appcast` branch
+// (updated by .github/workflows/appcast.yml whenever a release or pre-release
+// is published): the newest stable release on the default channel, plus the
+// newest pre-release on the `prerelease` channel when it is newer than stable.
+// Older builds still read /releases/latest/download/<app>-appcast.xml, which
+// every full release keeps attaching.
+GLASSACT_UPDATE_FEED_URL = https:/$()/raw.githubusercontent.com/brianmario/glassact/appcast/$(TARGET_NAME:lower)-appcast.xml
 
 // The EdDSA public key updates are signed with (Sparkle's generate_keys;
 // the private half is the SPARKLE_ED_PRIVATE_KEY secret). A fork that
