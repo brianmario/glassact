@@ -642,6 +642,8 @@ public final class HostEngine: @unchecked Sendable {
     /// DISPLAY_SELECT — share this screen
     /// (0 = send the list), optionally placing the pointer (global points).
     public var onDisplaySelect: ((_ displayID: UInt32, _ placePointer: Bool, _ x: Int32, _ y: Int32) -> Void)?
+    /// Overview snapshots (§4.10): DISPLAY_SNAPSHOT_REQUEST — send a still of every offered display.
+    public var onDisplaySnapshotRequest: ((_ maxSide: UInt16) -> Void)?
     /// Single-window mode: the viewer issued a window-chrome action (see
     /// WindowAction). The app drives the host window via Accessibility
     /// (fullscreen / resize) or ends the single-window session.
@@ -715,6 +717,12 @@ public final class HostEngine: @unchecked Sendable {
     public func sendDisplayList(_ displays: [WireDisplay]) {
         guard state == .running else { return }
         sendControl(.displayList(displays: displays))
+    }
+
+    /// Push one display's overview snapshot (DISPLAY_SNAPSHOT, 0x66).
+    public func sendDisplaySnapshot(_ snapshot: WireDisplaySnapshot) {
+        guard state == .running else { return }
+        sendControl(.displaySnapshot(snapshot))
     }
 
     /// Answer one DISPLAY_SELECT (DISPLAY_SELECTED).
@@ -1074,6 +1082,8 @@ public final class HostEngine: @unchecked Sendable {
                 onWindowSelect?(windowID)
             case let .displaySelect(displayID, place, x, y):
                 onDisplaySelect?(displayID, place, x, y)
+            case let .displaySnapshotRequest(maxSide):
+                onDisplaySnapshotRequest?(maxSide)
             case let .windowControl(action, width, height):
                 onWindowControl?(action, width, height)
             case let .viewerLog(name, offset, total, data):
@@ -1101,7 +1111,7 @@ public final class HostEngine: @unchecked Sendable {
                                           limitedSinceUS: limitedSinceUS)
             case let .syncRequest(region, generation):
                 noteSyncRequest(region: region, generation: generation)
-            case .hello, .scroll, .cursorPos, .cursorImage, .windowList, .uiTree, .agentScope, .hostNotice, .hostDisplay, .displayList, .displaySelected:
+            case .hello, .scroll, .cursorPos, .cursorImage, .windowList, .uiTree, .agentScope, .hostNotice, .hostDisplay, .displayList, .displaySelected, .displaySnapshot:
                 break // host-originated / not addressed to the host
             }
         }
@@ -1162,7 +1172,7 @@ public final class HostEngine: @unchecked Sendable {
             return k != 3 && k != 6 // mouse-up, key-up
         case let .windowControl(action, _, _):
             return action != WindowAction.endSession
-        case .clipboard, .textInput, .windowSelect, .uiTreeRequest, .agentState, .resize, .displaySelect:
+        case .clipboard, .textInput, .windowSelect, .uiTreeRequest, .agentState, .resize, .displaySelect, .displaySnapshotRequest:
             return true
         default:
             return false

@@ -143,6 +143,13 @@ public final class ViewerEngine: @unchecked Sendable {
         guard state == .running else { return }
         sendControl(.displaySelect(displayID: displayID, placePointer: placePointer, pointerX: x, pointerY: y))
     }
+    /// Overview snapshots (§4.10): one display's still arrived (DISPLAY_SNAPSHOT, 0x66).
+    public var onDisplaySnapshot: ((WireDisplaySnapshot) -> Void)?
+    /// Overview snapshots (§4.10): ask the host for a still of every offered display.
+    public func sendDisplaySnapshotRequest(maxSide: UInt16) {
+        guard state == .running else { return }
+        sendControl(.displaySnapshotRequest(maxSide: maxSide))
+    }
 
     /// Single-window mode: viewer → host, pick a window from the last
     /// WINDOW_LIST (0 reverts to full display).
@@ -498,6 +505,8 @@ public final class ViewerEngine: @unchecked Sendable {
                 onDisplayList?(displays)
             case let .displaySelected(result):
                 onDisplaySelected?(result)
+            case let .displaySnapshot(snapshot):
+                onDisplaySnapshot?(snapshot)
             case let .windowControl(action, _, _):
                 // Host → viewer endSession: the session is over, not interrupted —
                 // someone at the Mac disconnected this viewer, or the shared window
@@ -516,7 +525,7 @@ public final class ViewerEngine: @unchecked Sendable {
                 onHostDisplay?(Int(width), Int(height))
             case .helloOK, .ack, .pong, .scrollAck, .pauseHint, .keyframeAck, .deltaNack,
                  .resize, .input, .quality, .windowSelect, .viewerLog, .textInput, .agentState, .uiTreeRequest,
-                 .viewerInfo, .syncRequest, .received, .viewerBye, .displaySelect:
+                 .viewerInfo, .syncRequest, .received, .viewerBye, .displaySelect, .displaySnapshotRequest:
                 break // viewer-originated / not addressed to the viewer
             }
         }

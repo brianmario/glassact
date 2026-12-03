@@ -277,6 +277,8 @@ public final class ViewerController: @unchecked Sendable {
     /// (main thread): the screen now shared, its place, the picture size, the
     /// pointer it placed, or a refusal. Choices are serialized until each answer.
     public var onDisplaySelected: ((WireDisplaySelection) -> Void)?
+    /// Overview snapshots (§4.10): one display's still (main thread).
+    public var onDisplaySnapshot: ((WireDisplaySnapshot) -> Void)?
     /// Display choice (§4.10), main thread: the host's displays and when to show the picker.
     /// The controller asks for the list itself, once the session runs and whenever the
     /// geometry asked for lets a pick take effect; `selectDisplay` picks.
@@ -405,6 +407,11 @@ public final class ViewerController: @unchecked Sendable {
     public func selectWindow(_ id: UInt32) { session.selectWindow(id) }
     /// Display choice (§4.10): True when the host lists screens.
     public func hostSupportsDisplayList() -> Bool { session.hostSupportsDisplayList() }
+    /// Overview snapshots (§4.10): ask the host for a still of every offered display
+    /// (long side at most `maxSide` px). Older hosts ignore the request.
+    public func requestDisplaySnapshots(maxSide: UInt16 = 480) {
+        session.requestDisplaySnapshots(maxSide: maxSide)
+    }
     /// A screen choice is waiting for its answer.
     public func displaySelectPending() -> Bool { session.displaySelectPending() }
     /// 0 = ask for the list; else share that screen,
@@ -526,6 +533,7 @@ public final class ViewerController: @unchecked Sendable {
             self.onDisplaySelected?(result)
             self.onDisplayPickerChanged?()
         }
+        session.onDisplaySnapshot = { [weak self] snapshot in self?.onDisplaySnapshot?(snapshot) }
         session.onRunning = { [weak self] caps in
             guard let self else { return }
             self.sessionRunning = true

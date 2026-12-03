@@ -85,6 +85,37 @@ public enum WebPTile {
         return writer.size
     }
 
+    /// Encodes a strided BGRA image as a standalone lossy WebP (`RIFF/WEBP`) at `quality` (0–100).
+    /// Used off the pixel hot path for display overview snapshots (`0x66`) and window/display
+    /// thumbnails (so every macOS 14.4+ encodes WebP without relying on ImageIO's WebP writer).
+    public static func encodeLossyBytes(
+        src: UnsafeRawBufferPointer, width: Int, height: Int, bytesPerRow: Int, quality: Float = 70
+    ) -> [UInt8]? {
+        guard width > 0, height > 0, bytesPerRow >= width * 4,
+              let srcBase = src.baseAddress, src.count >= bytesPerRow * height else { return nil }
+        var config = WebPConfig()
+        guard WebPConfigInit(&config) != 0,
+              WebPConfigPreset(&config, WEBP_PRESET_DEFAULT, quality) != 0 else { return nil }
+        config.method = 4
+        var picture = WebPPicture()
+        guard WebPPictureInit(&picture) != 0 else { return nil }
+        defer { WebPPictureFree(&picture) }
+        picture.width = Int32(width)
+        picture.height = Int32(height)
+        guard WebPPictureImportBGRA(&picture, srcBase.assumingMemoryBound(to: UInt8.self),
+                                    Int32(bytesPerRow)) != 0 else { return nil }
+        var writer = WebPMemoryWriter()
+        WebPMemoryWriterInit(&writer)
+        defer { WebPMemoryWriterClear(&writer) }
+        let encoded = withUnsafeMutablePointer(to: &writer) { writerPtr -> Bool in
+            picture.writer = WebPMemoryWrite
+            picture.custom_ptr = UnsafeMutableRawPointer(writerPtr)
+            return WebPEncode(&config, &picture) != 0
+        }
+        guard encoded, writer.size > 0, let mem = writer.mem else { return nil }
+        return Array(UnsafeBufferPointer(start: mem, count: writer.size))
+    }
+
     /// Decodes a WEBPL payload into `dst` (tight BGRA), allocation-free.
     /// Returns the decoded byte count (`width*height*4`) or 0 on any
     /// mismatch/corruption (INV-6: callers skip, never trust).
