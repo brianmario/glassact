@@ -4,10 +4,10 @@ Dependencies are adopted deliberately: pinned version, recorded provenance,
 license review, and a written rationale with the measurements that justified
 the exception to the default no-dependencies posture.
 
-## libwebp v1.5.0 (`ThirdParty/libwebp`)
+## libwebp v1.6.0 (`ThirdParty/libwebp`)
 
-- **Upstream:** https://github.com/webmproject/libwebp, tag `v1.5.0`
-  (release tarball sha256 prefix `668c9aba45565e24c27e…`)
+- **Upstream:** https://github.com/webmproject/libwebp, tag `v1.6.0`
+  (release tarball sha256 prefix `e4ab7009bf0629fd1198…`)
 - **License:** BSD-3-Clause (`COPYING`); additional patent grant (`PATENTS`).
 - **Scope used:** the encoder and decoder, through `WebPTile`
   (`Sources/GlassActCodec/WebPTile.swift`):

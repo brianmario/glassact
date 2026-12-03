@@ -399,6 +399,39 @@ Newest first. Entries keep the names and numbers of their day: a later
 entry may supersede an earlier one, and the decisions table above says
 which.
 
+### Vendored libwebp v1.5.0 → v1.6.0 (2026-12-03)
+
+Upgraded `ThirdParty/libwebp` from `v1.5.0` to `v1.6.0` (`sha256: e4ab7009bf0629fd1198…`; adds `src/dsp/lossless_avx2.c` and `src/dsp/lossless_enc_avx2.c`, SSE2/AVX2 and general lossless optimizations, `-mt` lossless determinism fix; `COPYING` and `PATENTS` unchanged).
+
+**`glassact-bench keyframe` (5K, frame 100, release, M4 Pro):**
+
+| trace | mode | v1.5.0 | v1.6.0 | Δ time |
+|---|---|---|---|---|
+| `typing-cc` | per-tile best-of | 6.53 MB · 2748 ms | 6.53 MB · 2716 ms | -1.2 % |
+| `typing-cc` | whole-frame VP8L z2 | 6.39 MB · 2424 ms | 6.40 MB · 2350 ms | -3.1 % |
+| `typing-cc` | whole-frame VP8L z4 | 6.32 MB · 3017 ms | 6.32 MB · 2968 ms | -1.6 % |
+| `typing-cc` | whole-frame VP8L z6 | 6.27 MB · 4735 ms | 6.27 MB · 4563 ms | -3.6 % |
+| `typing-cc` | VP8L z4 ×4 stripes (par) | 6.23 MB · 1056 ms | 6.23 MB · 984 ms | -6.8 % |
+| `scroll-win` | per-tile best-of | 3.74 MB · 1858 ms | 3.74 MB · 1843 ms | -0.8 % |
+| `scroll-win` | whole-frame VP8L z2 | 3.78 MB · 2226 ms | 3.78 MB · 2153 ms | -3.3 % |
+| `scroll-win` | whole-frame VP8L z4 | 3.65 MB · 2548 ms | 3.65 MB · 2474 ms | -2.9 % |
+| `scroll-win` | whole-frame VP8L z6 | 3.57 MB · 3759 ms | 3.57 MB · 3709 ms | -1.3 % |
+| `scroll-win` | VP8L z4 ×4 stripes (par) | 3.61 MB · 834 ms | 3.61 MB · 816 ms | -2.2 % |
+| `photos` | per-tile best-of | 8.65 MB · 3434 ms | 8.64 MB · 3338 ms | -2.8 % |
+| `photos` | whole-frame VP8L z2 | 8.65 MB · 2564 ms | 8.65 MB · 2509 ms | -2.1 % |
+| `photos` | whole-frame VP8L z4 | 8.65 MB · 3048 ms | 8.65 MB · 3021 ms | -0.9 % |
+| `photos` | whole-frame VP8L z6 | 8.57 MB · 4252 ms | 8.57 MB · 4236 ms | -0.4 % |
+| `photos` | VP8L z4 ×8 stripes (par) | 8.44 MB · 499 ms | 8.44 MB · 493 ms | -1.2 % |
+
+**`glassact-bench replay --mode encode` (5K, release, M4 Pro):**
+
+| trace | v1.5.0 | v1.6.0 |
+|---|---|---|
+| `typing-cc` | 7.51 MB (69.1 KB steady) · encode CPU 4.02 s · p50 1152 µs / p95 2314 µs | 7.51 MB (69.1 KB steady) · encode CPU 4.10 s · p50 1191 µs / p95 2172 µs |
+| `scroll-win` | 67.58 MB (62.99 MB steady) · encode CPU 68.84 s · p50 17037 µs / p95 48074 µs | 67.58 MB (62.99 MB steady) · encode CPU 68.34 s · p50 16905 µs / p95 48488 µs |
+
+**Golden check:** `typing-cc` under standard faults (`--mode loop --drop 5 --dup 1 --reorder 10 --latency 20-80 --golden`) settled byte-identical (`settled: true`, `canvas byte-identical: true`).
+
 ### Glass Act AV1: key-frame complexity predictor and removing the thin-link HEVC fallback (2026-11-30)
 
 `LinkRoomPolicy` (start on HEVC; switch to AV1 once `delivered >= 6 Mbit/s`; fall back below `4 Mbit/s`) was calibrated on 2026-10-25 for libaom, before Glass Act's hybrid AV1 encoder existed. Live on `v26.12.0-rc2` over a rain-degraded WAN link (`0.2–2.5 Mbit/s`), a Viewer with AV1 opted in stayed on HEVC the entire session — and even on fast links, quiet desktop work under 6 Mbit/s could never trip the 6 Mbit/s bar.

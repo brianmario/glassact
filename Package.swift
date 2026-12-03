@@ -39,7 +39,7 @@ let package = Package(
         // Wire format: varint, TLV, records, serial arithmetic, checked parser.
         // Stays at normal -O: all parsing is explicitly bounds-checked (INV-6).
         .target(name: "GlassActWire", swiftSettings: strictLibrary + [.strictMemorySafety()]),
-        // Vendored libwebp v1.5.0 (VP8L lossless tile codec — see
+        // Vendored libwebp v1.6.0 (VP8L lossless tile codec — see
         // ThirdParty/THIRD_PARTY.md for provenance and rationale).
         .target(
             name: "libwebp",
