@@ -2,7 +2,7 @@ import libwebp
 
 /// VP8L lossless tile codec — opcode `0x0A WEBPL`, and the striped
 /// keyframes (lossless, plus the lossy cold-start first paint). Backed by
-/// vendored libwebp v1.5.0 (see ThirdParty/THIRD_PARTY.md for provenance and
+/// vendored libwebp v1.6.0 (see ThirdParty/THIRD_PARTY.md for provenance and
 /// the measurements that justified the dependency: ~2× smaller than LZBITMAP
 /// on text tiles, round-trip byte-lossless).
 ///
