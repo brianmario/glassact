@@ -78,6 +78,8 @@ public final class ViewerSession: @unchecked Sendable {
     /// thread), in order. A choice still waiting when the connection ends is
     /// answered `.connectionLost`.
     public var onDisplaySelected: ((WireDisplaySelection) -> Void)?
+    /// Overview snapshots (§4.10): one display's still (main thread).
+    public var onDisplaySnapshot: ((WireDisplaySnapshot) -> Void)?
     /// Main thread: the session runs (once a connection), with the host's caps.
     public var onRunning: ((_ hostCaps: UInt32) -> Void)?
     /// `queue`: the choice sent and not yet answered, and the one waiting behind
@@ -182,6 +184,9 @@ public final class ViewerSession: @unchecked Sendable {
         }
         engine.onDisplayList = { [weak self] displays in
             DispatchQueue.main.async { self?.onDisplayList?(displays) }
+        }
+        engine.onDisplaySnapshot = { [weak self] snapshot in
+            DispatchQueue.main.async { self?.onDisplaySnapshot?(snapshot) }
         }
         engine.onRunning = { [weak self] caps in
             DispatchQueue.main.async { self?.onRunning?(caps) }
@@ -345,6 +350,11 @@ public final class ViewerSession: @unchecked Sendable {
     /// Ask the host to enumerate and send its window list.
     public func requestWindowList() {
         queue.async { [weak self] in self?.engine.sendWindowSelect(windowID: 0) }
+    }
+
+    /// Overview snapshots (§4.10): ask the host for a still of every offered display.
+    public func requestDisplaySnapshots(maxSide: UInt16) {
+        queue.async { [weak self] in self?.engine.sendDisplaySnapshotRequest(maxSide: maxSide) }
     }
 
     /// Share this screen (0 = just send the

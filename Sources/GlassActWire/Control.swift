@@ -117,11 +117,37 @@ public struct WireWindow: Equatable, Sendable {
     }
 }
 
-/// Single-window mode: thumbnail codecs for WireWindow.thumbFormat.
+/// Overview snapshots (§4.10) — DISPLAY_SNAPSHOT (type 0x66), host → viewer:
+/// one still picture of one offered display, sent in answer to
+/// DISPLAY_SNAPSHOT_REQUEST (0x65). `format` uses `WindowThumbFormat`
+/// (1 = WebP-lossy, 2 = AVIF, 3 = JPEG); advisory display data only.
+/// Wire format matches Duo Desktop (github.com/Stratechery/duo-desktop), byte for byte.
+public struct WireDisplaySnapshot: Equatable, Sendable {
+    public var displayID: UInt32
+    public var format: UInt8
+    public var width: UInt16
+    public var height: UInt16
+    public var bytes: [UInt8]
+
+    public init(displayID: UInt32, format: UInt8, width: UInt16, height: UInt16, bytes: [UInt8]) {
+        self.displayID = displayID
+        self.format = format
+        self.width = width
+        self.height = height
+        self.bytes = bytes
+    }
+
+    /// JPEG format byte (`WindowThumbFormat.jpeg`).
+    public static let jpeg: UInt8 = WindowThumbFormat.jpeg
+}
+
+/// Thumbnail and display-snapshot codecs (`WireWindow.thumbFormat`, `WireDisplay.thumbFormat`,
+/// `WireDisplaySnapshot.format`).
 public enum WindowThumbFormat {
     public static let none: UInt8 = 0
     public static let webpLossy: UInt8 = 1
     public static let avif: UInt8 = 2
+    public static let jpeg: UInt8 = 3
 }
 
 /// Single-window mode: WINDOW_CONTROL actions.
@@ -369,6 +395,13 @@ public enum ControlMessage: Equatable, Sendable {
     /// host → viewer: the answer to one
     /// DISPLAY_SELECT (not to 0, which is answered by DISPLAY_LIST). Type 0x62.
     case displaySelected(WireDisplaySelection)
+    /// Overview snapshots (§4.10) — viewer → host: send a still of every offered
+    /// display, long side at most `maxSide` pixels (64–960). Type 0x65. Older
+    /// hosts skip unknown TLVs with no error.
+    case displaySnapshotRequest(maxSide: UInt16)
+    /// Overview snapshots (§4.10) — host → viewer: one display's still
+    /// (`WireDisplaySnapshot`). Type 0x66.
+    case displaySnapshot(WireDisplaySnapshot)
     /// Single-window mode — viewer → host: a window-chrome action on the
     /// shared window:
     ///   1 fullscreen  — toggle the host window full-screen (via Accessibility);
@@ -499,6 +532,8 @@ public enum ControlMessage: Equatable, Sendable {
         case .displayList: 0x60
         case .displaySelect: 0x61
         case .displaySelected: 0x62
+        case .displaySnapshotRequest: 0x65
+        case .displaySnapshot: 0x66
         }
     }
 
@@ -722,6 +757,15 @@ public enum ControlMessage: Equatable, Sendable {
             body.writeU8(r.pointerPlaced ? 1 : 0)
             body.writeU32(UInt32(bitPattern: r.pointerX))
             body.writeU32(UInt32(bitPattern: r.pointerY))
+        case let .displaySnapshotRequest(maxSide):
+            body.writeU16(maxSide)
+        case let .displaySnapshot(s):
+            body.writeU32(s.displayID)
+            body.writeU8(s.format)
+            body.writeU16(s.width)
+            body.writeU16(s.height)
+            body.writeVarint(UInt32(s.bytes.count))
+            body.writeBytes(s.bytes)
         }
         return body.bytes
     }
@@ -931,6 +975,15 @@ public enum ControlMessage: Equatable, Sendable {
                 requestedID: req, status: status, displayID: id, x: Int32(bitPattern: x), y: Int32(bitPattern: y),
                 width: w, height: h, pictureWidth: pw, pictureHeight: ph, pointerPlaced: placed == 1,
                 pointerX: Int32(bitPattern: px), pointerY: Int32(bitPattern: py)))
+        case 0x65:
+            guard let side = r.readU16() else { return nil }
+            return .displaySnapshotRequest(maxSide: side)
+        case 0x66:
+            guard let id = r.readU32(), let fmt = r.readU8(), let w = r.readU16(), let h = r.readU16(),
+                  let len = r.readVarint(), Int(len) <= r.remaining, let bytes = unsafe r.readBytes(Int(len))
+            else { return nil }
+            return unsafe .displaySnapshot(WireDisplaySnapshot(
+                displayID: id, format: fmt, width: w, height: h, bytes: [UInt8](bytes)))
         default:
             return nil
         }
@@ -939,7 +992,7 @@ public enum ControlMessage: Equatable, Sendable {
     /// Known TLV types. Everything beyond is skipped by the deframer
     /// using its declared length.
     public static func isKnownType(_ t: UInt8) -> Bool {
-        (0x01...0x1E).contains(t) || (0x60...0x62).contains(t) // 0x60–0x62: display choice (§4.10)
+        (0x01...0x1F).contains(t) || (0x60...0x62).contains(t) || t == 0x65 || t == 0x66
     }
 }
 

@@ -53,4 +53,22 @@ import GlassActWire
         #expect(lists == [[display]])
         #expect(answers == [answer])
     }
+
+    @Test func aSnapshotRequestReachesTheHostAndSnapshotsReachTheViewer() {
+        let h = Harness(width: 320, height: 240)
+        var requests: [UInt16] = []
+        h.host.onDisplaySnapshotRequest = { requests.append($0) }
+        var snapshots: [WireDisplaySnapshot] = []
+        h.viewer.onDisplaySnapshot = { snapshots.append($0) }
+
+        h.viewer.sendDisplaySnapshotRequest(maxSide: 480)
+        h.run(untilUS: h.now + 100_000)
+        #expect(requests == [480])
+
+        let snap = WireDisplaySnapshot(displayID: 7, format: WindowThumbFormat.webpLossy,
+                                       width: 480, height: 270, bytes: [0x52, 0x49, 0x46, 0x46])
+        h.host.sendDisplaySnapshot(snap)
+        h.run(untilUS: h.now + 100_000)
+        #expect(snapshots == [snap])
+    }
 }

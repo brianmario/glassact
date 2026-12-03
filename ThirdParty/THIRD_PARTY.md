@@ -14,11 +14,12 @@ the exception to the default no-dependencies posture.
   - VP8L lossless: opcode `0x0A WEBPL` tile payloads and striped lossless
     keyframes (`KeyframeCodec` 1);
   - lossy WebP: the striped cold-start first paint (`KeyframeCodec` 3),
-    sent ahead of the lossless keyframe in video-less sessions.
+    sent ahead of the lossless keyframe in video-less sessions; window and
+    display thumbnails (`WINDOW_LIST`, `DISPLAY_LIST`); and display overview
+    snapshots (`DISPLAY_SNAPSHOT`).
 
   `mux`/`demux`/tools/tests are stripped; `enc`/`dec`/`dsp`/`utils`/
-  `sharpyuv` are compiled as a SwiftPM C target. (Window-picker thumbnails
-  don't use libwebp: the Host encodes them with ImageIO.)
+  `sharpyuv` are compiled as a SwiftPM C target.
 - **Why:** measured on real capture tile corpora (see BENCHMARKS.md):
   VP8L lossless z4 achieves **379 B/tile on text content — 2× smaller than
   the best system-framework codec (LZBITMAP, 737 B)** — round-trip

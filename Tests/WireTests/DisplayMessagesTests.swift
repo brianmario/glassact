@@ -22,13 +22,20 @@ import GlassActWire
             requestedID: 4, status: .ok, displayID: 4, x: 0, y: -1080, width: 1920, height: 1080,
             pictureWidth: 960, pictureHeight: 540, pointerPlaced: true, pointerX: 100, pointerY: -500))
         let refused = ControlMessage.displaySelected(WireDisplaySelection(requestedID: 9, status: .notOffered, displayID: 1))
-        #expect(Self.roundTrips([list, select, selected, refused, .displayList(displays: [])]))
-        #expect([list, select, selected].map(\.tlvType) == [0x60, 0x61, 0x62])
+        let snapReq = ControlMessage.displaySnapshotRequest(maxSide: 480)
+        let snap = ControlMessage.displaySnapshot(WireDisplaySnapshot(
+            displayID: 3, format: WindowThumbFormat.webpLossy, width: 480, height: 270, bytes: [0x52, 0x49, 0x46, 0x46]))
+        let snapJpeg = ControlMessage.displaySnapshot(WireDisplaySnapshot(
+            displayID: 1, format: WireDisplaySnapshot.jpeg, width: 320, height: 180, bytes: [0xFF, 0xD8, 0xFF]))
+        #expect(Self.roundTrips([list, select, selected, refused, .displayList(displays: []), snapReq, snap, snapJpeg]))
+        #expect([list, select, selected, snapReq, snap].map(\.tlvType) == [0x60, 0x61, 0x62, 0x65, 0x66])
     }
 
     @Test func theTypesAreKnownAndTheBitIs31() {
         #expect((0x60...0x62).allSatisfy { ControlMessage.isKnownType(UInt8($0)) })
-        #expect(!ControlMessage.isKnownType(0x5F) && !ControlMessage.isKnownType(0x63))
+        #expect(ControlMessage.isKnownType(0x65) && ControlMessage.isKnownType(0x66))
+        #expect(!ControlMessage.isKnownType(0x5F) && !ControlMessage.isKnownType(0x63)
+                && !ControlMessage.isKnownType(0x64) && !ControlMessage.isKnownType(0x67))
         #expect(WireCaps.displayList == 1 << 31)
     }
 
@@ -52,5 +59,10 @@ import GlassActWire
             WireDisplay(displayID: 1, name: "", x: 0, y: 0, width: 1, height: 1, isMain: true, isShown: true)]).encoded()
         thumbFormat[2 + 1 + 4 + 1 + 4 + 4 + 2 + 2 + 2 + 2 + 1] = 3 // thumbFormat is 0, 1 or 2
         #expect(malformed(thumbFormat))
+        // DISPLAY_SNAPSHOT_REQUEST needs 2 bytes (u16 maxSide)
+        #expect(malformed([0x65, 0x01, 0xE0]))
+        // DISPLAY_SNAPSHOT with truncated header or byte length exceeding body
+        #expect(malformed([0x66, 0x04, 0x01, 0x00, 0x00, 0x00]))
+        #expect(malformed([0x66, 0x0A, 0x01, 0x00, 0x00, 0x00, 0x01, 0x10, 0x00, 0x10, 0x00, 0x05]))
     }
 }

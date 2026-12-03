@@ -304,6 +304,8 @@ TileLedger / batches ◄────── QUIC control ─── ACK, NACKs, SC
 | 0x60 | DISPLAY_LIST | H→V | count u8, then each display: id u32, name (varint length + UTF-8), x i32, y i32 (global points), width u16, height u16 (points), pixelsPerPoint×100 u16, rotation u16 (degrees), flags u8 (1 main, 2 shown now), thumbFormat u8 (as WINDOW_LIST's, ≤ 2), thumbWidth u16, thumbHeight u16, thumb (varint length + bytes). Sent on DISPLAY_SELECT 0 and again when displays change, to a viewer that asked (§4.10 display choice) |
 | 0x61 | DISPLAY_SELECT | V→H | displayID u32 (0 = send DISPLAY_LIST), placePointer u8 (0/1), pointerX i32, pointerY i32 (global points). Share that display, in session; with placePointer, put the pointer there, clamped inside it. Only to a host whose HELLO carries `displayList` (§3.8) |
 | 0x62 | DISPLAY_SELECTED | H→V | requestedID u32, status u8 (0 ok, 1 not offered, 2 not now, 3 failed; 255 is the viewer's own "connection lost", never sent), displayID u32 (now shared; on a refusal the one still shared), x i32, y i32, width u16, height u16 (its place, points), pictureWidth u16, pictureHeight u16 (the picture sent, pixels), pointerPlaced u8, pointerX i32, pointerY i32. The answer to each DISPLAY_SELECT but 0, once the new session runs |
+| 0x65 | DISPLAY_SNAPSHOT_REQUEST | V→H | maxSide u16: long side in pixels (clamped to 64–960 by the host). Ask for a fresh still of every offered physical display (§4.10 overview snapshots) |
+| 0x66 | DISPLAY_SNAPSHOT | H→V | displayID u32, format u8 (`WindowThumbFormat`: 1 lossy WebP, 2 AVIF, 3 JPEG), width u16, height u16, bytes (varint length + image). One display's still, sent in answer to DISPLAY_SNAPSHOT_REQUEST (§4.10) |
 
 **Cadence:**
 - **ACKs:**
@@ -1187,9 +1189,16 @@ for byte so its iPhone app works with this Host.
 - The pick lasts while capture runs: a reconnect within the grace keeps it,
   and the next capture starts on the display chosen at the Mac, or the main
   one.
+- **Overview snapshots:** a viewer can ask for a fresh still of every offered
+  physical display with `DISPLAY_SNAPSHOT_REQUEST` (`0x65`, `maxSide` clamped
+  to 64–960 px) without switching the live display or changing its resolution.
+  The host answers with one `DISPLAY_SNAPSHOT` (`0x66`) per display — lossy
+  WebP (`format = 1`, encoded with vendored `libwebp`), at most one round in
+  flight at a time, and refused while the screen is locked, in single-window
+  mode, for a View Only key, or for an agent without control.
 - Duo Desktop's other messages are reserved, never reused: 0x63 SCREEN_LOCK,
-  0x64 TEXT_FOCUS, 0x65 DISPLAY_SNAPSHOT_REQUEST, 0x66 DISPLAY_SNAPSHOT,
-  0x67 UNLOCK_TYPE, 0x68 UNLOCK_STATE, 0x70 and 0x71 (an SSH key install).
+  0x64 TEXT_FOCUS, 0x67 UNLOCK_TYPE, 0x68 UNLOCK_STATE, 0x70 and 0x71 (an SSH
+  key install).
 
 **Pause:** a viewer whose window can't be seen (minimized, hidden, fully
 covered) for 3 s sends PAUSE_HINT 1, and PAUSE_HINT 0 the moment it is
