@@ -70,15 +70,17 @@ hasn't merged yet, or a Mac no one has tested on.
    ```
    That should still name the last full release.
 
-How testers update:
-- **Opt-in:** anyone who turns on **Include Pre-release Updates** (Host menu
-  or Viewer › Settings › Updates) is offered every published RC automatically
-  and rides `rc1 → rc2 → 26.11.5 → 26.11.6-rc1`.
-- **One-off RC install (toggle off):** anyone who downloads `26.11.5-rc1` from
-  GitHub automatically gets `rc2`, `rc3`, etc. via Sparkle, and as soon as a
-  newer full release (`26.11.5`) is published Sparkle updates them to that
-  stable release (even if a newer RC for a later cycle already exists) and
-  returns them to the stable channel automatically.
+How testers update (**Pre-release Updates** in the Host menu or Viewer ›
+Settings › Updates):
+- **Off:** full releases only. If currently running an `-rc` build, stays on
+  it until the next full release ships instead of offering further RCs.
+- **Until Next Full Release:** default when launching an `-rc` build with no
+  preference stored yet (or selectable anytime from a full release to try the
+  next release's RCs). Updates `rc1 → rc2 → 26.11.5`, preferring the newest
+  full release even if a newer RC for a later cycle already exists, and
+  automatically switches back to **Off** once that full release launches.
+- **Always:** offered every published RC across release cycles
+  (`rc1 → rc2 → 26.11.5 → 26.11.6-rc1`).
 
 Don't publish a candidate without the pre-release box ticked: it would become
 "latest", and every Mac (including older builds on `/releases/latest/download/`)

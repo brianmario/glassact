@@ -1722,14 +1722,19 @@ markers, `ClipboardSync`) stays on its own Mac in either direction.
   newest published pre-release (`prerelease` channel) onto the `appcast`
   branch whenever a release is published, edited, or deleted. Drafts never
   enter the feed.
-- **Pre-release channel (`UpdateChannel`):**
-  - Turning on **Include Pre-release Updates** (Host menu / Viewer › Settings
-    › Updates) subscribes to the `prerelease` channel across release cycles.
-  - Leaving it off while running a pre-release (`-rc`) build still subscribes
-    to `prerelease` so `rc1` updates to `rc2`, and `bestValidUpdate(in:for:)`
-    prefers the newest eligible stable release as soon as one ships — even if
-    a newer RC for a later cycle is already in the feed. Once on that stable
-    build, the app is back on the stable channel automatically.
+- **Pre-release updates (`UpdateChannel.Preference`):** a 3-way setting in
+  the Host menu (**Pre-release Updates**) and Viewer (**Settings › Updates**):
+  - **Off** (`.regular`): default (stable) channel only. Even on an `-rc`
+    build, waits for the next full release instead of offering further RCs.
+  - **Until Next Full Release** (`.prereleaseOnce`): subscribes to `prerelease`
+    so `rc1` updates to `rc2`, and `bestValidUpdate(in:for:)` prefers the
+    newest eligible stable release as soon as one ships — even if a newer RC
+    for a later cycle is already in the feed. Once a newer full release
+    launches, the setting returns to **Off** automatically. When no choice has
+    been stored yet, launching an `-rc` build defaults to this mode (and
+    launching a full release defaults to **Off**).
+  - **Always** (`.prerelease`): subscribes to `prerelease` across release
+    cycles.
 - An update installs only if it carries an EdDSA signature from the release
   key (the public half is `SUPublicEDKey`; the private half is the
   `SPARKLE_ED_PRIVATE_KEY` secret) **and** its code signature matches the

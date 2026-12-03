@@ -13,21 +13,50 @@ import Sparkle
 /// either way. A build without an update key (a fork, or before the key
 /// exists) never checks.
 ///
-/// Pre-release channel behavior (`UpdateChannel`):
-/// - Opt-in (`Include Pre-release Updates`): follows `prerelease` across cycles.
-/// - Running a pre-release (`-rc`) with the toggle off: follows `prerelease`
-///   only until a newer stable release is out, then prefers that stable release
-///   via `bestValidUpdate(in:for:)` and drops back to the stable channel.
+/// Pre-release channel behavior (`UpdateChannel.Preference`):
+/// - `.regular` ("Off"): full releases only (even on an `-rc` build, waits for
+///   the next full release).
+/// - `.prereleaseOnce` ("Until Next Full Release"): follows `prerelease` until
+///   a newer full release ships, prefers that full release via
+///   `bestValidUpdate(in:for:)`, and returns to `.regular` once the full
+///   release launches. Also the default when launching an `-rc` build with no
+///   stored preference yet.
+/// - `.prerelease` ("Always"): follows `prerelease` across release cycles.
 ///
 /// `GLASSACT_UPDATE_FEED` overrides the feed, for trying an update from a
 /// local server; an update still has to carry the release key's signature.
 @MainActor
 final class AppUpdater: NSObject, SPUUpdaterDelegate {
-    nonisolated static let includePrereleasesKey = "glassact.updates.includePrereleases"
+    nonisolated static let channelPreferenceKey = "glassact.updates.channel"
+    nonisolated static let armedBuildKey = "glassact.updates.prereleaseOnceArmedBuild"
+    /// Legacy boolean key from early `26.12.1-rc` builds; migrated on read.
+    nonisolated static let legacyIncludePrereleasesKey = "glassact.updates.includePrereleases"
 
-    nonisolated static var includePrereleases: Bool {
-        get { UserDefaults.standard.bool(forKey: includePrereleasesKey) }
-        set { UserDefaults.standard.set(newValue, forKey: includePrereleasesKey) }
+    nonisolated static var preference: UpdateChannel.Preference {
+        get {
+            let defaults = UserDefaults.standard
+            let stored = defaults.string(forKey: channelPreferenceKey)
+                .flatMap(UpdateChannel.Preference.init(rawValue:))
+            let legacyOptIn = defaults.bool(forKey: legacyIncludePrereleasesKey)
+            let armedBuild = defaults.string(forKey: armedBuildKey)
+            return UpdateChannel.resolvedPreference(
+                stored: stored,
+                legacyIncludePrereleases: legacyOptIn,
+                armedBuildVersion: armedBuild,
+                currentShortVersion: currentShortVersion,
+                currentBuildVersion: currentBuildVersion
+            )
+        }
+        set {
+            let defaults = UserDefaults.standard
+            defaults.set(newValue.rawValue, forKey: channelPreferenceKey)
+            if newValue == .prereleaseOnce {
+                defaults.set(currentBuildVersion, forKey: armedBuildKey)
+            } else {
+                defaults.removeObject(forKey: armedBuildKey)
+            }
+            defaults.removeObject(forKey: legacyIncludePrereleasesKey)
+        }
     }
 
     nonisolated static var currentShortVersion: String {
@@ -52,6 +81,7 @@ final class AppUpdater: NSObject, SPUUpdaterDelegate {
     var isEnabled: Bool { controller != nil }
 
     func start() {
+        reconcileGraduatedPreference()
         let key = Bundle.main.object(forInfoDictionaryKey: "SUPublicEDKey") as? String ?? ""
         guard !key.isEmpty else {
             log("updates: off (this build has no update key)")
@@ -59,6 +89,22 @@ final class AppUpdater: NSObject, SPUUpdaterDelegate {
         }
         controller = SPUStandardUpdaterController(startingUpdater: true, updaterDelegate: self,
                                                   userDriverDelegate: nil)
+    }
+
+    /// Persists the automatic return to `.regular` once an explicit
+    /// `.prereleaseOnce` selection has graduated onto a newer full release.
+    private func reconcileGraduatedPreference() {
+        let defaults = UserDefaults.standard
+        guard defaults.string(forKey: Self.channelPreferenceKey)
+            == UpdateChannel.Preference.prereleaseOnce.rawValue else { return }
+        if UpdateChannel.hasGraduatedPrereleaseOnce(
+            currentShortVersion: Self.currentShortVersion,
+            currentBuildVersion: Self.currentBuildVersion,
+            armedBuildVersion: defaults.string(forKey: Self.armedBuildKey)
+        ) {
+            defaults.set(UpdateChannel.Preference.regular.rawValue, forKey: Self.channelPreferenceKey)
+            defaults.removeObject(forKey: Self.armedBuildKey)
+        }
     }
 
     /// The Check for Updates… menu item's action.
@@ -74,31 +120,50 @@ final class AppUpdater: NSObject, SPUUpdaterDelegate {
         return item
     }
 
-    /// Host menu toggle for opting into release candidates.
+    /// Host menu submenu for choosing how pre-release updates are offered.
     func prereleaseMenuItem() -> NSMenuItem {
-        let item = NSMenuItem(title: "Include Pre-release Updates", action: #selector(toggleIncludePrereleases(_:)),
-                              keyEquivalent: "")
-        item.target = self
-        item.state = Self.includePrereleases ? .on : .off
-        if Self.isRunningPrerelease && !Self.includePrereleases {
-            item.subtitle = "Following pre-releases until next full release"
+        let current = Self.preference
+        let summary: String = switch current {
+        case .regular: "Off"
+        case .prereleaseOnce: "Until next full release"
+        case .prerelease: "Always"
         }
-        item.toolTip = "Offer release candidates before full releases. Turn off anytime to return to regular "
-            + "releases once the next full release is out."
-        return item
+        let holder = NSMenuItem(title: "Pre-release Updates", action: nil, keyEquivalent: "")
+        holder.subtitle = summary
+        let sub = NSMenu()
+        let choices: [(UpdateChannel.Preference, String, String)] = [
+            (.regular, "Off",
+             Self.isRunningPrerelease
+                ? "Stay on this pre-release until the next full release"
+                : "Full releases only"),
+            (.prereleaseOnce, "Until Next Full Release",
+             "Follow release candidates, then switch back to Off"),
+            (.prerelease, "Always",
+             "Offer release candidates before every full release"),
+        ]
+        for (value, title, explanation) in choices {
+            let choice = NSMenuItem(title: title, action: #selector(setPrereleasePreference(_:)), keyEquivalent: "")
+            choice.target = self
+            choice.representedObject = value.rawValue
+            choice.state = current == value ? .on : .off
+            choice.subtitle = explanation
+            sub.addItem(choice)
+        }
+        holder.submenu = sub
+        return holder
     }
 
-    @objc func toggleIncludePrereleases(_ sender: Any?) {
-        let next = !Self.includePrereleases
-        Self.includePrereleases = next
-        log("updates: pre-release channel \(next ? "on" : "off")")
+    @objc func setPrereleasePreference(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String,
+              let next = UpdateChannel.Preference(rawValue: raw) else { return }
+        Self.preference = next
+        log("updates: pre-release mode \(next.rawValue)")
     }
 
     // MARK: - SPUUpdaterDelegate
 
     nonisolated func allowedChannels(for updater: SPUUpdater) -> Set<String> {
-        UpdateChannel.allowedChannels(currentShortVersion: Self.currentShortVersion,
-                                      includePrereleases: Self.includePrereleases)
+        UpdateChannel.allowedChannels(for: Self.preference)
     }
 
     nonisolated func bestValidUpdate(in appcast: SUAppcast, for updater: SPUUpdater) -> SUAppcastItem? {
@@ -118,12 +183,19 @@ final class AppUpdater: NSObject, SPUUpdaterDelegate {
         guard let index = UpdateChannel.preferredStableIndex(
             in: candidates,
             currentBuildVersion: Self.currentBuildVersion,
-            currentShortVersion: Self.currentShortVersion,
-            includePrereleases: Self.includePrereleases
+            preference: Self.preference
         ) else {
             return nil
         }
         return appcast.items[index]
+    }
+
+    nonisolated func updater(_ updater: SPUUpdater, didFinishLoading appcast: SUAppcast) {
+        let items = appcast.items.map { item in
+            "\(item.displayVersionString) (\(item.versionString), \(item.channel ?? "default"))"
+        }.joined(separator: ", ")
+        let mode = Self.preference.rawValue
+        MainActor.assumeIsolated { log("updates: feed [\(items)] mode=\(mode)") }
     }
 
     /// `GLASSACT_UPDATE_FEED`, for testing an update from a local server:
