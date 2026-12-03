@@ -2,10 +2,9 @@ import AppKit
 import ApplicationServices
 import CoreMedia
 import CoreVideo
-import ImageIO
 import IOKit.pwr_mgt
 import ScreenCaptureKit
-import UniformTypeIdentifiers
+import GlassActCodec
 import GlassActCore
 import GlassActHybridVideo
 import GlassActShare
@@ -1815,20 +1814,33 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         return (encoded.format, cg.width, cg.height, encoded.bytes)
     }
 
-    /// Encode a CGImage as a compact still. Tries WebP then AVIF (both natively
-    /// decodable by NSImage on macOS); returns nil if neither is writable.
-    private static func encodeThumbnail(_ image: CGImage) -> (format: UInt8, bytes: [UInt8])? {
-        let attempts: [(UTType, UInt8)] = [(.webP, WindowThumbFormat.webpLossy),
-                                           (UTType("public.avif") ?? .heic, WindowThumbFormat.avif)]
-        for (type, format) in attempts {
-            let data = NSMutableData()
-            guard let dst = CGImageDestinationCreateWithData(
-                data, type.identifier as CFString, 1, nil) else { continue }
-            CGImageDestinationAddImage(dst, image, [kCGImageDestinationLossyCompressionQuality: 0.7] as CFDictionary)
-            guard CGImageDestinationFinalize(dst), data.length > 0 else { continue }
-            return (format, [UInt8](data as Data))
+    /// Encode a CGImage as a lossy WebP still using vendored libwebp (ImageIO is
+    /// decode-only for WebP on macOS, and its AVIF writer isn't universal).
+    private static func encodeWebP(_ image: CGImage, quality: Float) -> [UInt8]? {
+        let w = image.width, h = image.height
+        guard w > 0, h > 0 else { return nil }
+        let bpr = w * 4
+        var bgra = [UInt8](repeating: 0, count: bpr * h)
+        let drew = bgra.withUnsafeMutableBytes { ptr -> Bool in
+            guard let base = ptr.baseAddress,
+                  let ctx = CGContext(
+                    data: base, width: w, height: h, bitsPerComponent: 8, bytesPerRow: bpr,
+                    space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                    bitmapInfo: CGImageAlphaInfo.noneSkipFirst.rawValue
+                        | CGBitmapInfo.byteOrder32Little.rawValue)
+            else { return false }
+            ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+            return true
         }
-        return nil
+        guard drew else { return nil }
+        return bgra.withUnsafeBytes { buf in
+            WebPTile.encodeLossyBytes(src: buf, width: w, height: h, bytesPerRow: bpr, quality: quality)
+        }
+    }
+
+    private static func encodeThumbnail(_ image: CGImage) -> (format: UInt8, bytes: [UInt8])? {
+        guard let bytes = encodeWebP(image, quality: 70) else { return nil }
+        return (WindowThumbFormat.webpLossy, bytes)
     }
 
     // MARK: - Display choice (§4.10)
@@ -1948,6 +1960,55 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
             post(mouse: type, at: point, button: button, clickState: heldClickState)
         } else {
             post(mouse: .mouseMoved, at: point, button: .left)
+        }
+    }
+
+    /// Overview snapshots (§4.10): at most one snapshot round in flight at a time.
+    private var snapshotInFlight = false
+
+    /// Main thread. DISPLAY_SNAPSHOT (0x66): a lossy WebP still of every offered physical display
+    /// (long side clamped to 64–960 px), encoded with vendored libwebp so every macOS 14.4+ works
+    /// without touching the Mac's resolution. Refused while locked or in single-window mode.
+    private func sendDisplaySnapshots(maxSide: Int, transport: QUICTransport?) {
+        guard let transport, self.transport === transport, viewerSessionLive,
+              !snapshotInFlight, singleWindowID == 0, !isScreenLockedNow
+        else { return }
+        snapshotInFlight = true
+        let own = virtualDisplay?.displayID
+        let side = CGFloat(min(max(maxSide, 64), 960))
+        Task {
+            defer { DispatchQueue.main.async { self.snapshotInFlight = false } }
+            guard let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+            else { return }
+            var total = 0, sent = 0
+            for d in content.displays.prefix(16) where d.displayID != own {
+                guard !self.isScreenLockedNow else { break }
+                let fw = max(CGFloat(d.width), 1), fh = max(CGFloat(d.height), 1)
+                let f = min(side / max(fw, fh), 1.0)
+                let config = SCStreamConfiguration()
+                config.width = max(2, Int(fw * f)) & ~1
+                config.height = max(2, Int(fh * f)) & ~1
+                config.pixelFormat = kCVPixelFormatType_32BGRA
+                config.colorSpaceName = CGColorSpace.sRGB
+                config.showsCursor = false
+                guard let cg = try? await SCScreenshotManager.captureImage(
+                        contentFilter: SCContentFilter(display: d, excludingWindows: []), configuration: config),
+                      let bytes = Self.encodeWebP(cg, quality: 65),
+                      bytes.count <= Int(ControlMessage.maxBodyLength) - 16
+                else { continue }
+                let snap = WireDisplaySnapshot(displayID: d.displayID, format: WindowThumbFormat.webpLossy,
+                                               width: UInt16(clamping: cg.width), height: UInt16(clamping: cg.height),
+                                               bytes: bytes)
+                total += bytes.count
+                sent += 1
+                self.encodeQueue.async {
+                    guard self.sessionTransport === transport, !self.isScreenLockedNow else { return }
+                    self.engine?.sendDisplaySnapshot(snap)
+                }
+            }
+            if sent > 0 {
+                self.onStatus("sent display snapshots: \(sent) display(s), \(total) bytes (WebP)")
+            }
         }
     }
 
@@ -3290,7 +3351,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
             }
             DispatchQueue.main.async { self.handleWindowSelect(windowID) }
         }
-        engine.onDisplaySelect = { [weak self] displayID, place, x, y in
+        engine.onDisplaySelect = { [weak self, weak transport] displayID, place, x, y in
             guard let self else { return }
             // The list shows, and a pick shares, displays the person at the Mac didn't choose
             // to share: not for a View Only key, nor an agent whose control is off.
@@ -3308,8 +3369,24 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
                 self.agentAudit.denied("display select", denial.reason)
                 return
             }
-            DispatchQueue.main.async {
+            DispatchQueue.main.async { [weak self, weak transport] in
+                guard let self, let transport, self.transport === transport, self.viewerSessionLive else { return }
                 self.handleDisplaySelect(displayID, pointer: place ? CGPoint(x: Int(x), y: Int(y)) : nil)
+            }
+        }
+        engine.onDisplaySnapshotRequest = { [weak self, weak transport] maxSide in
+            guard let self else { return }
+            if self.isScreenLockedNow {
+                self.onStatus("display snapshots refused: the screen is locked")
+                DispatchQueue.main.async { self.refreshScreenLockState() }
+                return
+            }
+            if let denial = self.agentAccess.admitShare() {
+                self.agentAudit.denied("display snapshots", denial.reason)
+                return
+            }
+            DispatchQueue.main.async { [weak self, weak transport] in
+                self?.sendDisplaySnapshots(maxSide: Int(maxSide), transport: transport)
             }
         }
         engine.onWindowControl = { [weak self] action, width, height in
