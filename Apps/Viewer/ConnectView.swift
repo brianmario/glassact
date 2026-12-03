@@ -1,112 +1,229 @@
 import AppKit
-import SwiftUI
 import GlassActSession
+import GlassActTransport
+import SwiftUI
 
-/// The connect window: pick a nearby Mac (or type an address), choose what
-/// to show, connect. While a connection is in progress the same window
-/// becomes its status — connecting, waiting for the host's approval (with
-/// the code to compare), reconnecting — so there's always one place to look
-/// and one button to cancel.
+/// The Viewer's host launcher: visual cards for saved/recent hosts (deduplicated with
+/// live Bonjour presence across interfaces, with last-screen thumbnails and per-host
+/// settings), nearby unvisited hosts, and a New Connection sheet. While connecting,
+/// signing in, or awaiting approval, a centered frosted card overlays the grid.
 struct ConnectView: View {
     @Bindable var model: ConnectModel
     var onContentSizeChanged: () -> Void = {}
 
+    private let columns = [GridItem(.adaptive(minimum: 224, maximum: 280), spacing: 16)]
+
     var body: some View {
-        VStack(spacing: 0) {
-            header
-                .padding(.top, 22) // under the transparent title bar
-                .padding(.bottom, 18)
-            ZStack {
-                form
-                    .opacity(model.phase == .idle ? 1 : 0)
-                    .allowsHitTesting(model.phase == .idle)
-                    .accessibilityHidden(model.phase != .idle)
-                if model.phase == .signingIn {
-                    SignInPanel(model: model)
-                        .transition(.opacity.combined(with: .scale(scale: 0.97)))
-                } else if model.phase != .idle {
-                    ProgressPanel(model: model)
-                        .transition(.opacity.combined(with: .scale(scale: 0.97)))
-                }
-            }
-            .animation(.smooth(duration: 0.25), value: model.phase)
-            footer
-                .padding(.top, 16)
-        }
-        .padding(.horizontal, 24)
-        .padding(.bottom, 20)
-        .frame(width: 460)
-        .fixedSize(horizontal: false, vertical: true)
-        .onGeometryChange(for: CGSize.self) { $0.size } action: { _ in onContentSizeChanged() }
-        .onAppear { model.nearby.start() }
-    }
+        let lists = model.resolvedLists
+        let pinned = lists.saved.filter(\.host.isPinned)
+        let recent = lists.saved.filter { !$0.host.isPinned }
+        let hasAnyHosts = !model.savedHosts.hosts.isEmpty || !model.nearby.hosts.isEmpty
 
-    private var header: some View {
-        VStack(spacing: 6) {
-            Image(nsImage: NSApp.applicationIconImage)
-                .resizable()
-                .frame(width: 64, height: 64)
-                .accessibilityHidden(true)
-            Text("Connect to a Mac")
-                .font(.title2.weight(.semibold))
-            Text("Choose a Mac running Glass Act Host, or enter its address.")
-                .font(.callout)
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
-                .opacity(model.phase == .idle ? 1 : 0)
-        }
-    }
+        ZStack {
+            ambientBackdrop
 
-    // MARK: - Form
+            VStack(spacing: 0) {
+                headerBar(showSearch: hasAnyHosts)
+                Divider()
 
-    private var form: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            if let crash = model.crashNotice {
-                Card {
-                    CrashNoticeContent(notice: crash, onReport: model.onReportCrash, onDismiss: model.onDismissCrash)
-                        .padding(12)
-                }
-                .transition(.opacity)
-            }
-            nearbySection
-            VStack(alignment: .leading, spacing: 6) {
-                SectionLabel("Address")
-                TextField("Address", text: $model.host, prompt: Text("Name or IP address"))
-                    .textFieldStyle(.roundedBorder)
-                    .controlSize(.large)
-                    .labelsHidden()
-                    .onSubmit { if model.canConnect { model.onConnect() } }
-                    .textInputSuggestions {
-                        ForEach(model.addressSuggestions, id: \.self) { address in
-                            Text(address).textInputCompletion(address)
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 24) {
+                        if let crash = model.crashNotice {
+                            Card {
+                                CrashNoticeContent(
+                                    notice: crash,
+                                    onReport: model.onReportCrash,
+                                    onDismiss: model.onDismissCrash
+                                )
+                                .padding(12)
+                            }
+                            .transition(.opacity)
+                        }
+
+                        if let notice = model.notice {
+                            NoticeBanner(notice: notice) {
+                                withAnimation(.smooth(duration: 0.2)) { model.notice = nil }
+                            }
+                            .transition(.opacity)
+                        }
+
+                        if !pinned.isEmpty {
+                            VStack(alignment: .leading, spacing: 10) {
+                                SectionHeader(title: "Pinned", symbol: "star.fill", symbolColor: .orange, count: pinned.count)
+                                LazyVGrid(columns: columns, alignment: .leading, spacing: 16) {
+                                    ForEach(pinned) { item in
+                                        SavedHostCard(
+                                            item: item,
+                                            store: model.savedHosts,
+                                            onConnect: { model.connectToSaved(item) },
+                                            onConnectMode: { mode in model.connectToSaved(item, shareModeOverride: mode) },
+                                            onEdit: { model.editingHost = item.host },
+                                            onTogglePin: { withAnimation(.smooth(duration: 0.2)) { model.savedHosts.togglePinned(id: item.id) } },
+                                            onRemove: { withAnimation(.smooth(duration: 0.2)) { model.removeSavedHost(item.host, forgetKey: false) } },
+                                            onForgetAll: { withAnimation(.smooth(duration: 0.2)) { model.removeSavedHost(item.host, forgetKey: true) } }
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        if !recent.isEmpty {
+                            VStack(alignment: .leading, spacing: 10) {
+                                SectionHeader(title: pinned.isEmpty ? "Recent Connections" : "Recent",
+                                              symbol: "clock", symbolColor: .secondary, count: recent.count)
+                                LazyVGrid(columns: columns, alignment: .leading, spacing: 16) {
+                                    ForEach(recent) { item in
+                                        SavedHostCard(
+                                            item: item,
+                                            store: model.savedHosts,
+                                            onConnect: { model.connectToSaved(item) },
+                                            onConnectMode: { mode in model.connectToSaved(item, shareModeOverride: mode) },
+                                            onEdit: { model.editingHost = item.host },
+                                            onTogglePin: { withAnimation(.smooth(duration: 0.2)) { model.savedHosts.togglePinned(id: item.id) } },
+                                            onRemove: { withAnimation(.smooth(duration: 0.2)) { model.removeSavedHost(item.host, forgetKey: false) } },
+                                            onForgetAll: { withAnimation(.smooth(duration: 0.2)) { model.removeSavedHost(item.host, forgetKey: true) } }
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        nearbySection(unvisited: lists.unvisitedNearby, hasSaved: !lists.saved.isEmpty)
+
+                        if !model.searchQuery.trimmingCharacters(in: .whitespaces).isEmpty
+                            && lists.saved.isEmpty && lists.unvisitedNearby.isEmpty {
+                            emptySearchState
                         }
                     }
+                    .padding(24)
+                }
             }
-            optionsCard
-            advanced
-            if let notice = model.notice {
-                NoticeView(notice: notice)
+            .blur(radius: isBusyOverlayVisible ? 2 : 0)
+            .allowsHitTesting(!isBusyOverlayVisible)
+            .accessibilityHidden(isBusyOverlayVisible)
+
+            if isBusyOverlayVisible {
+                Color.black.opacity(0.22)
+                    .ignoresSafeArea()
                     .transition(.opacity)
+                ConnectProgressOverlay(model: model)
+                    .transition(.opacity.combined(with: .scale(scale: 0.96)))
             }
         }
+        .animation(.smooth(duration: 0.22), value: model.phase)
         .animation(.smooth(duration: 0.2), value: model.notice)
         .animation(.smooth(duration: 0.2), value: model.crashNotice)
-        .animation(.smooth(duration: 0.2), value: model.shareMode)
+        .frame(minWidth: 580, idealWidth: 780, minHeight: 440, idealHeight: 560)
+        .onGeometryChange(for: CGSize.self) { $0.size } action: { _ in onContentSizeChanged() }
+        .onAppear { model.nearby.start() }
+        .sheet(isPresented: $model.showingNewConnection) {
+            NewConnectionSheet(model: model)
+        }
+        .sheet(item: $model.editingHost) { host in
+            HostEditorSheet(
+                host: host,
+                permissions: model.permissions,
+                onSave: { updated in
+                    model.savedHosts.update(updated)
+                    model.editingHost = nil
+                },
+                onCancel: { model.editingHost = nil }
+            )
+        }
     }
 
-    private var nearbySection: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            SectionLabel("Nearby")
-            Card {
-                if model.nearby.isBlocked {
-                    HStack(alignment: .top, spacing: 10) {
+    private var isBusyOverlayVisible: Bool {
+        model.phase != .idle && model.phase != .inSession
+    }
+
+    private var ambientBackdrop: some View {
+        ZStack(alignment: .topLeading) {
+            Color(nsColor: .windowBackgroundColor)
+            LinearGradient(
+                colors: [Color.accentColor.opacity(0.06), Color.clear],
+                startPoint: .topLeading,
+                endPoint: .center
+            )
+        }
+        .ignoresSafeArea()
+    }
+
+    // MARK: - Header Bar
+
+    private func headerBar(showSearch: Bool) -> some View {
+        HStack(spacing: 12) {
+            Image(nsImage: NSApp.applicationIconImage)
+                .resizable()
+                .frame(width: 28, height: 28)
+                .accessibilityHidden(true)
+            Text("Glass Act")
+                .font(.title3.weight(.semibold))
+            Spacer()
+            if showSearch {
+                HStack(spacing: 6) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                    TextField("Filter hosts", text: $model.searchQuery)
+                        .textFieldStyle(.plain)
+                        .frame(width: 150)
+                    if !model.searchQuery.isEmpty {
+                        Button {
+                            model.searchQuery = ""
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Clear search")
+                    }
+                }
+                .padding(.horizontal, 9)
+                .padding(.vertical, 5)
+                .background(.quaternary.opacity(0.65), in: Capsule())
+            }
+            Button {
+                model.showingNewConnection = true
+            } label: {
+                Label("New Connection", systemImage: "plus")
+            }
+            .buttonStyle(.borderedProminent)
+            .keyboardShortcut("n", modifiers: .command)
+            .disabled(model.phase != .idle)
+
+            Button {
+                model.onOpenSettings()
+            } label: {
+                Image(systemName: "gearshape")
+            }
+            .buttonStyle(.bordered)
+            .help("Settings… (⌘,)")
+            .accessibilityLabel("Settings")
+        }
+        .padding(.leading, 80) // clear window traffic lights in full-size content view
+        .padding(.trailing, 20)
+        .padding(.top, 12)
+        .padding(.bottom, 12)
+    }
+
+    // MARK: - Nearby Section
+
+    @ViewBuilder
+    private func nearbySection(unvisited: [NearbyHost], hasSaved: Bool) -> some View {
+        let isSearching = !model.searchQuery.trimmingCharacters(in: .whitespaces).isEmpty
+        if model.nearby.isBlocked {
+            VStack(alignment: .leading, spacing: 10) {
+                SectionHeader(title: "Nearby", symbol: "wifi.exclamationmark", symbolColor: .orange, count: nil)
+                Card {
+                    HStack(alignment: .center, spacing: 12) {
                         Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.title3)
                             .foregroundStyle(.orange)
                         VStack(alignment: .leading, spacing: 2) {
                             Text("Glass Act Viewer can’t see your network")
                                 .fontWeight(.medium)
                             Text("Turn on Local Network for Glass Act Viewer in Privacy & Security to find and reach "
-                                 + "Macs nearby.")
+                                 + "hosts nearby.")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                                 .fixedSize(horizontal: false, vertical: true)
@@ -114,138 +231,821 @@ struct ConnectView: View {
                         Spacer()
                         Button("Open Settings…") { NearbyHosts.openPrivacySettings() }
                     }
-                    .padding(12)
-                } else if model.nearby.hosts.isEmpty {
-                    HStack(spacing: 10) {
-                        ProgressView().controlSize(.small)
-                        Text("Looking for Macs on this network…")
-                            .foregroundStyle(.secondary)
-                        Spacer()
-                    }
-                    .padding(.horizontal, 12)
-                    .frame(height: 44)
-                } else {
-                    ForEach(Array(model.nearby.hosts.enumerated()), id: \.element.id) { index, host in
-                        if index > 0 { Divider().padding(.leading, 50) }
-                        NearbyRow(host: host, isChosen: model.isChosen(host)) {
-                            model.choose(host)
-                        } onOpen: {
-                            model.choose(host)
-                            model.onConnect()
-                        }
+                    .padding(14)
+                }
+            }
+        } else if !unvisited.isEmpty {
+            VStack(alignment: .leading, spacing: 10) {
+                SectionHeader(title: "Nearby", symbol: "dot.radiowaves.left.and.right", symbolColor: .green, count: unvisited.count)
+                LazyVGrid(columns: columns, alignment: .leading, spacing: 16) {
+                    ForEach(unvisited) { host in
+                        NearbyHostCard(
+                            host: host,
+                            onConnect: { model.connectToNearby(host) },
+                            onConnectMode: { mode in model.connectToNearby(host, shareModeOverride: mode) },
+                            onSaveAndEdit: { model.saveAndEditNearby(host) }
+                        )
                     }
                 }
+            }
+        } else if !hasSaved && !isSearching {
+            VStack(spacing: 14) {
+                Image(systemName: "display.2")
+                    .font(.system(size: 40, weight: .light))
+                    .foregroundStyle(.secondary)
+                    .symbolRenderingMode(.hierarchical)
+                Text("No Saved Connections Yet")
+                    .font(.title3.weight(.semibold))
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text("Looking for hosts on this network…")
+                        .foregroundStyle(.secondary)
+                }
+                Text("Open Glass Act Host on a Mac on this network, or connect directly by hostname or IP address.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: 380)
+                Button {
+                    model.showingNewConnection = true
+                } label: {
+                    Label("Connect to an Address…", systemImage: "plus")
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.large)
+                .padding(.top, 4)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 54)
+            .background(.background.secondary.opacity(0.65), in: RoundedRectangle(cornerRadius: 16))
+            .overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(.separator.opacity(0.5)))
+        }
+    }
+
+    private var emptySearchState: some View {
+        VStack(spacing: 10) {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 28))
+                .foregroundStyle(.secondary)
+            Text("No hosts match “\(model.searchQuery)”")
+                .font(.headline)
+            Button("Clear Filter") { model.searchQuery = "" }
+                .buttonStyle(.bordered)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 44)
+    }
+}
+
+// MARK: - Section Header
+
+private struct SectionHeader: View {
+    let title: String
+    let symbol: String
+    let symbolColor: Color
+    let count: Int?
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Image(systemName: symbol)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(symbolColor)
+            Text(title)
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(.secondary)
+            if let count {
+                Text("\(count)")
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(.tertiary)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 1)
+                    .background(.quaternary.opacity(0.7), in: Capsule())
+            }
+        }
+        .padding(.leading, 2)
+        .accessibilityAddTraits(.isHeader)
+    }
+}
+
+// MARK: - Saved Host Card
+
+private struct SavedHostCard: View {
+    let item: ResolvedSavedHost
+    let store: SavedHostStore
+    let onConnect: () -> Void
+    let onConnectMode: (ConnectModel.ShareMode) -> Void
+    let onEdit: () -> Void
+    let onTogglePin: () -> Void
+    let onRemove: () -> Void
+    let onForgetAll: () -> Void
+
+    @State private var hovering = false
+    @State private var thumbnail: NSImage?
+
+    private static let relativeFormatter: RelativeDateTimeFormatter = {
+        let f = RelativeDateTimeFormatter()
+        f.unitsStyle = .abbreviated
+        return f
+    }()
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            heroArea
+            footerArea
+        }
+        .background(.background.secondary, in: RoundedRectangle(cornerRadius: 14))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14)
+                .strokeBorder(hovering ? Color.accentColor.opacity(0.55) : Color.primary.opacity(0.09), lineWidth: 1)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 14))
+        .shadow(color: .black.opacity(hovering ? 0.14 : 0.06), radius: hovering ? 10 : 4, y: hovering ? 4 : 2)
+        .scaleEffect(hovering ? 1.012 : 1.0)
+        .animation(.smooth(duration: 0.16), value: hovering)
+        .contentShape(RoundedRectangle(cornerRadius: 14))
+        .onHover { hovering = $0 }
+        .onTapGesture(perform: onConnect)
+        .contextMenu { cardMenuItems }
+        .help(tooltipText)
+        .task(id: "\(item.id.uuidString)-\(store.thumbnailRevision)") {
+            thumbnail = store.thumbnailData(for: item.id).flatMap(NSImage.init(data:))
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(item.displayName)
+        .accessibilityValue(item.effectiveEndpoint.displayAddress + (item.isNearby ? ", nearby" : ""))
+        .accessibilityAddTraits(.isButton)
+        .accessibilityAction(named: "Connect", onConnect)
+        .accessibilityAction(named: "Host Settings", onEdit)
+    }
+
+    private var heroArea: some View {
+        ZStack {
+            if let thumbnail {
+                Image(nsImage: thumbnail)
+                    .resizable()
+                    .aspectRatio(contentMode: .fill)
+                    .frame(height: 128)
+                    .clipped()
+                LinearGradient(
+                    colors: [.clear, .black.opacity(0.28)],
+                    startPoint: .center,
+                    endPoint: .bottom
+                )
+            } else {
+                deviceGradient(for: item.host.deviceKind)
+                Image(systemName: item.symbol)
+                    .font(.system(size: 38, weight: .light))
+                    .symbolRenderingMode(.hierarchical)
+                    .foregroundStyle(.white.opacity(0.9))
+            }
+
+            VStack {
+                HStack(spacing: 6) {
+                    if item.host.isPinned {
+                        Image(systemName: "star.fill")
+                            .font(.caption2)
+                            .foregroundStyle(.yellow)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 4)
+                            .background(.black.opacity(0.45), in: Capsule())
+                    }
+                    Spacer()
+                    if item.isNearby {
+                        HStack(spacing: 5) {
+                            Circle()
+                                .fill(Color.green)
+                                .frame(width: 7, height: 7)
+                            Text("Nearby")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.white)
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(.black.opacity(0.48), in: Capsule())
+                    }
+                }
+                Spacer()
+                HStack(alignment: .bottom, spacing: 6) {
+                    settingBadges
+                    Spacer()
+                    Menu {
+                        cardMenuItems
+                    } label: {
+                        Image(systemName: "ellipsis")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(.white)
+                            .frame(width: 24, height: 24)
+                            .background(.black.opacity(hovering ? 0.58 : 0.35), in: Circle())
+                    }
+                    .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
+                    .fixedSize()
+                    .opacity(hovering ? 1 : 0.72)
+                    .help("Host options and per-host settings")
+                }
+            }
+            .padding(9)
+        }
+        .frame(height: 128)
+        .clipped()
+    }
+
+    @ViewBuilder
+    private var settingBadges: some View {
+        let s = item.host.settings
+        HStack(spacing: 4) {
+            if s.shareMode == 1 {
+                MicroBadge(text: "Window")
+            }
+            if s.videoAV1 {
+                MicroBadge(text: "AV1")
+            }
+            if s.sendSystemShortcuts {
+                MicroBadge(text: "⌘")
             }
         }
     }
 
-    private var optionsCard: some View {
-        Card {
-            HStack {
-                Text("Show")
-                Spacer()
-                Picker("Show", selection: $model.shareMode) {
-                    Label("Entire Display", systemImage: "display").tag(ConnectModel.ShareMode.display)
-                    Label("One Window", systemImage: "macwindow").tag(ConnectModel.ShareMode.window)
+    private var footerArea: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 6) {
+                Text(item.displayName)
+                    .font(.headline)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                if hovering {
+                    Image(systemName: "arrow.up.forward.circle.fill")
+                        .font(.callout)
+                        .foregroundStyle(Color.accentColor)
+                        .transition(.opacity.combined(with: .scale(scale: 0.85)))
                 }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .fixedSize()
             }
-            .padding(.horizontal, 12)
-            .frame(minHeight: 40)
-            if model.shareMode == .display {
-                Divider().padding(.leading, 12)
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack {
-                        Text("Resolution")
-                        Spacer()
-                        Picker("Resolution", selection: $model.resolution) {
-                            ForEach(ConnectModel.Resolution.ordered) { option in
-                                Text(option.title).tag(option)
-                            }
-                        }
-                        .labelsHidden()
-                        .fixedSize()
-                    }
-                    Text(model.resolution.explanation)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 9)
-            } else {
-                Divider().padding(.leading, 12)
-                Text("After connecting, choose which of the host’s windows to show. It opens here as its own window.")
+            HStack(spacing: 6) {
+                Text(item.effectiveEndpoint.displayAddress)
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 9)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Spacer(minLength: 4)
+                if let date = item.host.lastConnectedAt {
+                    Text(Self.relativeFormatter.localizedString(for: date, relativeTo: Date()))
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                        .lineLimit(1)
+                }
             }
         }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
     }
 
-    private var advanced: some View {
-        DisclosureGroup(isExpanded: $model.showAdvanced) {
-            Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 10, verticalSpacing: 8) {
-                GridRow {
-                    Text("Port").gridColumnAlignment(.trailing)
-                    TextField("Port", text: $model.port, prompt: Text("4433"))
-                        .labelsHidden()
-                        .frame(width: 80)
+    @ViewBuilder
+    private var cardMenuItems: some View {
+        Button("Connect", systemImage: "play.fill", action: onConnect)
+        if item.host.settings.shareMode == 1 {
+            Button("Connect to Entire Display", systemImage: "display") { onConnectMode(.display) }
+        } else {
+            Button("Connect to One Window", systemImage: "macwindow") { onConnectMode(.window) }
+        }
+        Divider()
+        Button("Host Settings…", systemImage: "slider.horizontal.3", action: onEdit)
+        Button(item.host.isPinned ? "Unpin" : "Pin to Top",
+               systemImage: item.host.isPinned ? "star.slash" : "star",
+               action: onTogglePin)
+        Divider()
+        Button("Remove from List", systemImage: "xmark.circle", action: onRemove)
+        Button("Forget Host & Key", systemImage: "trash", role: .destructive, action: onForgetAll)
+    }
+
+    private var tooltipText: String {
+        let s = item.host.settings
+        let mode = s.shareMode == 1 ? "One Window" : (ConnectModel.Resolution(rawValue: s.resolution)?.title ?? "Display")
+        let codec = s.videoAV1 ? "AV1" : "HEVC"
+        var lines = ["\(item.displayName) — \(item.effectiveEndpoint.displayAddress)"]
+        if item.host.knownAddresses.count > 1 {
+            let others = item.host.knownAddresses
+                .filter { $0.normalizedKey != item.effectiveEndpoint.normalizedKey }
+                .map(\.displayAddress)
+            if !others.isEmpty { lines.append("Also seen at: \(others.joined(separator: ", "))") }
+        }
+        lines.append("\(mode) · \(codec)" + (s.sendSystemShortcuts ? " · System Shortcuts" : ""))
+        return lines.joined(separator: "\n")
+    }
+}
+
+// MARK: - Nearby (Unvisited) Host Card
+
+private struct NearbyHostCard: View {
+    let host: NearbyHost
+    let onConnect: () -> Void
+    let onConnectMode: (ConnectModel.ShareMode) -> Void
+    let onSaveAndEdit: () -> Void
+
+    @State private var hovering = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            ZStack {
+                deviceGradient(for: host.isLaptop ? .macLaptop : .macDesktop)
+                Image(systemName: host.symbol)
+                    .font(.system(size: 38, weight: .light))
+                    .symbolRenderingMode(.hierarchical)
+                    .foregroundStyle(.white.opacity(0.92))
+                VStack {
+                    HStack {
+                        Spacer()
+                        HStack(spacing: 5) {
+                            Circle().fill(Color.green).frame(width: 7, height: 7)
+                            Text("Nearby")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.white)
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(.black.opacity(0.42), in: Capsule())
+                    }
+                    Spacer()
+                    HStack {
+                        Spacer()
+                        Menu {
+                            nearbyMenuItems
+                        } label: {
+                            Image(systemName: "ellipsis")
+                                .font(.caption.weight(.bold))
+                                .foregroundStyle(.white)
+                                .frame(width: 24, height: 24)
+                                .background(.black.opacity(hovering ? 0.55 : 0.32), in: Circle())
+                        }
+                        .menuStyle(.borderlessButton)
+                        .menuIndicator(.hidden)
+                        .fixedSize()
+                        .opacity(hovering ? 1 : 0.72)
+                    }
                 }
-                GridRow {
-                    Text("Host key")
-                    VStack(alignment: .leading, spacing: 3) {
-                        TextField("Host key", text: $model.hostKey, prompt: Text("Optional"))
-                            .labelsHidden()
+                .padding(9)
+            }
+            .frame(height: 128)
+
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 6) {
+                    Text(host.name)
+                        .font(.headline)
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    if hovering {
+                        Image(systemName: "arrow.up.forward.circle.fill")
+                            .font(.callout)
+                            .foregroundStyle(Color.accentColor)
+                    }
+                }
+                Text(host.host)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+        }
+        .background(.background.secondary, in: RoundedRectangle(cornerRadius: 14))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14)
+                .strokeBorder(hovering ? Color.accentColor.opacity(0.55) : Color.primary.opacity(0.09), lineWidth: 1)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 14))
+        .shadow(color: .black.opacity(hovering ? 0.14 : 0.06), radius: hovering ? 10 : 4, y: hovering ? 4 : 2)
+        .scaleEffect(hovering ? 1.012 : 1.0)
+        .animation(.smooth(duration: 0.16), value: hovering)
+        .contentShape(RoundedRectangle(cornerRadius: 14))
+        .onHover { hovering = $0 }
+        .onTapGesture(perform: onConnect)
+        .contextMenu { nearbyMenuItems }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(host.name)
+        .accessibilityValue("\(host.host), nearby")
+        .accessibilityAddTraits(.isButton)
+        .accessibilityAction(named: "Connect", onConnect)
+    }
+
+    @ViewBuilder
+    private var nearbyMenuItems: some View {
+        Button("Connect", systemImage: "play.fill", action: onConnect)
+        Button("Connect to Entire Display", systemImage: "display") { onConnectMode(.display) }
+        Button("Connect to One Window", systemImage: "macwindow") { onConnectMode(.window) }
+        Divider()
+        Button("Save & Edit Settings…", systemImage: "slider.horizontal.3", action: onSaveAndEdit)
+    }
+}
+
+private struct MicroBadge: View {
+    let text: String
+    var body: some View {
+        Text(text)
+            .font(.system(size: 10, weight: .semibold))
+            .foregroundStyle(.white)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(.black.opacity(0.52), in: Capsule())
+    }
+}
+
+private func deviceGradient(for kind: SavedHostDeviceKind) -> LinearGradient {
+    switch kind {
+    case .macDesktop:
+        LinearGradient(
+            colors: [Color(red: 0.15, green: 0.24, blue: 0.36), Color(red: 0.11, green: 0.17, blue: 0.27)],
+            startPoint: .topLeading, endPoint: .bottomTrailing
+        )
+    case .macLaptop:
+        LinearGradient(
+            colors: [Color(red: 0.20, green: 0.22, blue: 0.38), Color(red: 0.13, green: 0.15, blue: 0.28)],
+            startPoint: .topLeading, endPoint: .bottomTrailing
+        )
+    case .linux:
+        LinearGradient(
+            colors: [Color(red: 0.13, green: 0.30, blue: 0.28), Color(red: 0.09, green: 0.20, blue: 0.22)],
+            startPoint: .topLeading, endPoint: .bottomTrailing
+        )
+    case .other:
+        LinearGradient(
+            colors: [Color(red: 0.22, green: 0.24, blue: 0.27), Color(red: 0.14, green: 0.16, blue: 0.19)],
+            startPoint: .topLeading, endPoint: .bottomTrailing
+        )
+    }
+}
+
+// MARK: - New Connection Sheet
+
+private struct NewConnectionSheet: View {
+    @Bindable var model: ConnectModel
+    @State private var address = ""
+    @State private var port = "4433"
+    @State private var hostKey = ""
+    @State private var settings: ConnectionSettings = ViewerSettings.shared.defaultConnectionSettings
+    @State private var showAdvanced = false
+    @State private var showOverrides = false
+    @FocusState private var addressFocused: Bool
+
+    private var trimmedAddress: String { address.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var canConnect: Bool {
+        !trimmedAddress.isEmpty && (UInt16(port.trimmingCharacters(in: .whitespaces)) ?? 0) > 0
+    }
+    private var isCustomizedFromDefaults: Bool {
+        let d = ViewerSettings.shared.defaultConnectionSettings
+        return settings.qualityFloor != d.qualityFloor
+            || settings.motionPreference != d.motionPreference
+            || settings.videoAV1 != d.videoAV1
+            || settings.fullScreenReshapesHost != d.fullScreenReshapesHost
+            || settings.sendSystemShortcuts != d.sendSystemShortcuts
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Text("New Connection")
+                    .font(.title3.weight(.semibold))
+                Spacer()
+            }
+            .padding(.horizontal, 20)
+            .padding(.top, 18)
+            .padding(.bottom, 12)
+
+            Divider()
+
+            Form {
+                Section("Address") {
+                    TextField("Address", text: $address, prompt: Text("Hostname or IP address"))
+                        .focused($addressFocused)
+                        .onSubmit { if canConnect { submit() } }
+                        .textInputSuggestions {
+                            ForEach(model.addressSuggestions(for: address), id: \.self) { suggestion in
+                                Text(suggestion).textInputCompletion(suggestion)
+                            }
+                        }
+                    DisclosureGroup("Port & Host Key", isExpanded: $showAdvanced) {
+                        TextField("Port", text: $port, prompt: Text("4433"))
+                        TextField("Host Key", text: $hostKey, prompt: Text("Optional (ga1… or hex)"))
                             .font(.body.monospaced())
-                        Text("Leave empty to trust the host’s key the first time you connect.")
+                    }
+                }
+
+                Section("Display") {
+                    Picker("Show", selection: $settings.shareMode) {
+                        Text("Entire Display").tag(0)
+                        Text("One Window").tag(1)
+                    }
+                    .pickerStyle(.segmented)
+
+                    if settings.shareMode == 0 {
+                        Picker("Resolution", selection: $settings.resolution) {
+                            ForEach(ConnectModel.Resolution.ordered) { option in
+                                Text(option.title).tag(option.rawValue)
+                            }
+                        }
+                        if let res = ConnectModel.Resolution(rawValue: settings.resolution) {
+                            Text(res.explanation)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    } else {
+                        Text("After connecting, choose which of the host’s windows to show.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
                 }
+
+                Section {
+                    DisclosureGroup(isExpanded: $showOverrides) {
+                        ConnectionOverridesFields(settings: $settings, permissions: model.permissions)
+                    } label: {
+                        HStack {
+                            Text("Connection Settings")
+                            Spacer()
+                            Text(isCustomizedFromDefaults ? "Customized" : "Global Defaults")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
             }
-            .textFieldStyle(.roundedBorder)
-            .padding(.top, 8)
-            .padding(.leading, 4)
-        } label: {
-            Text("Advanced")
-                .font(.callout)
-                .foregroundStyle(.secondary)
-                .contentShape(Rectangle())
-                .onTapGesture { withAnimation(.smooth) { model.showAdvanced.toggle() } }
+            .formStyle(.grouped)
+
+            Divider()
+
+            HStack {
+                if isCustomizedFromDefaults {
+                    Button("Reset to Defaults") {
+                        settings = ViewerSettings.shared.defaultConnectionSettings
+                    }
+                }
+                Spacer()
+                Button("Cancel") { model.showingNewConnection = false }
+                    .keyboardShortcut(.cancelAction)
+                Button("Connect") { submit() }
+                    .keyboardShortcut(.defaultAction)
+                    .buttonStyle(.borderedProminent)
+                    .disabled(!canConnect)
+            }
+            .padding(.horizontal, 20)
+            .padding(.vertical, 14)
         }
+        .frame(width: 470, height: 470)
+        .onAppear { addressFocused = true }
     }
 
-    // MARK: - Footer
+    private func submit() {
+        model.connectNew(address: address, port: port, hostKey: hostKey, settings: settings)
+    }
+}
 
-    private var footer: some View {
-        HStack {
-            Spacer()
-            if model.phase == .idle {
-                Button("Connect") { model.onConnect() }
+// MARK: - Per-Host Settings Editor Sheet
+
+private struct HostEditorSheet: View {
+    let original: SavedHost
+    let permissions: ViewerPermissions
+    let onSave: (SavedHost) -> Void
+    let onCancel: () -> Void
+
+    @State private var name: String
+    @State private var deviceKind: SavedHostDeviceKind
+    @State private var address: String
+    @State private var port: String
+    @State private var pinnedKey: String
+    @State private var isPinned: Bool
+    @State private var settings: ConnectionSettings
+    @State private var knownAddresses: [HostEndpoint]
+
+    init(
+        host: SavedHost,
+        permissions: ViewerPermissions,
+        onSave: @escaping (SavedHost) -> Void,
+        onCancel: @escaping () -> Void
+    ) {
+        self.original = host
+        self.permissions = permissions
+        self.onSave = onSave
+        self.onCancel = onCancel
+        _name = State(initialValue: host.name)
+        _deviceKind = State(initialValue: host.deviceKind)
+        _address = State(initialValue: host.preferredAddress.host)
+        _port = State(initialValue: String(host.preferredAddress.port))
+        _pinnedKey = State(initialValue: host.pinnedKey)
+        _isPinned = State(initialValue: host.isPinned)
+        _settings = State(initialValue: host.settings)
+        _knownAddresses = State(initialValue: host.knownAddresses)
+    }
+
+    private var canSave: Bool {
+        !address.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && (UInt16(port.trimmingCharacters(in: .whitespaces)) ?? 0) > 0
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 10) {
+                Image(systemName: deviceKind.symbol)
+                    .font(.title2)
+                    .foregroundStyle(.tint)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("Host Settings")
+                        .font(.title3.weight(.semibold))
+                    Text(original.preferredAddress.displayAddress)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+            }
+            .padding(.horizontal, 20)
+            .padding(.top, 16)
+            .padding(.bottom, 12)
+
+            Divider()
+
+            Form {
+                Section("Host") {
+                    TextField("Name", text: $name, prompt: Text(address.isEmpty ? "Host name" : address))
+                    Picker("Type", selection: $deviceKind) {
+                        ForEach(SavedHostDeviceKind.allCases) { kind in
+                            Label(kind.title, systemImage: kind.symbol).tag(kind)
+                        }
+                    }
+                    TextField("Address", text: $address, prompt: Text("Hostname or IP"))
+                    TextField("Port", text: $port, prompt: Text("4433"))
+                    TextField("Host Key", text: $pinnedKey, prompt: Text("Optional (uses remembered key)"))
+                        .font(.body.monospaced())
+                    Toggle("Pin to top of host list", isOn: $isPinned)
+
+                    if knownAddresses.count > 1 {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("Seen on \(knownAddresses.count) addresses")
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(.secondary)
+                            ForEach(knownAddresses, id: \.normalizedKey) { ep in
+                                HStack {
+                                    Text(ep.displayAddress)
+                                        .font(.caption.monospaced())
+                                    Spacer()
+                                    if ep.normalizedKey == HostEndpoint(host: address, port: UInt16(port) ?? 4433).normalizedKey {
+                                        Text("Primary")
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                    } else {
+                                        Button("Use as Primary") {
+                                            address = ep.host
+                                            port = String(ep.port)
+                                        }
+                                        .font(.caption)
+                                        .buttonStyle(.link)
+                                    }
+                                }
+                            }
+                        }
+                        .padding(.vertical, 2)
+                    }
+                }
+
+                Section {
+                    Picker("Show", selection: $settings.shareMode) {
+                        Text("Entire Display").tag(0)
+                        Text("One Window").tag(1)
+                    }
+                    .pickerStyle(.segmented)
+                    if settings.shareMode == 0 {
+                        Picker("Resolution", selection: $settings.resolution) {
+                            ForEach(ConnectModel.Resolution.ordered) { option in
+                                Text(option.title).tag(option.rawValue)
+                            }
+                        }
+                        if let res = ConnectModel.Resolution(rawValue: settings.resolution) {
+                            Text(res.explanation)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                } header: {
+                    Text("Display")
+                }
+
+                Section {
+                    ConnectionOverridesFields(settings: $settings, permissions: permissions)
+                } header: {
+                    Text("Picture & Keyboard")
+                } footer: {
+                    Text("These settings apply only to this host and override global defaults.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .formStyle(.grouped)
+
+            Divider()
+
+            HStack {
+                Button("Reset to Defaults") {
+                    settings = ViewerSettings.shared.defaultConnectionSettings
+                }
+                Spacer()
+                Button("Cancel", action: onCancel)
+                    .keyboardShortcut(.cancelAction)
+                Button("Save") { save() }
                     .keyboardShortcut(.defaultAction)
                     .buttonStyle(.borderedProminent)
-                    .controlSize(.large)
-                    .disabled(!model.canConnect)
-            } else if model.phase == .signingIn {
-                Button("Cancel") { model.onCancel() }
-                    .keyboardShortcut(.cancelAction)
-                    .controlSize(.large)
-                Button("Sign In") { model.onSignIn() }
-                    .keyboardShortcut(.defaultAction)
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.large)
-                    .disabled(!model.canSignIn)
-            } else if model.phase != .inSession {
-                Button("Cancel") { model.onCancel() }
-                    .keyboardShortcut(.cancelAction)
-                    .controlSize(.large)
+                    .disabled(!canSave)
+            }
+            .padding(.horizontal, 20)
+            .padding(.vertical, 14)
+        }
+        .frame(width: 490, height: 590)
+    }
+
+    private func save() {
+        let trimmedAddress = address.trimmingCharacters(in: .whitespacesAndNewlines)
+        let parsedPort = UInt16(port.trimmingCharacters(in: .whitespaces)) ?? HostEndpoint.defaultPort
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let newEndpoint = HostEndpoint(host: trimmedAddress, port: parsedPort)
+        var updated = original
+        updated.name = trimmedName.isEmpty ? trimmedAddress : trimmedName
+        updated.hasCustomName = original.hasCustomName || trimmedName != original.name
+        updated.deviceKind = deviceKind
+        updated.preferredAddress = newEndpoint
+        updated.knownAddresses = SavedHost.deduplicatedEndpoints([newEndpoint] + knownAddresses)
+        updated.pinnedKey = pinnedKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        updated.isPinned = isPinned
+        updated.settings = settings
+        onSave(updated)
+    }
+}
+
+/// Reusable per-host picture & keyboard controls shared by `NewConnectionSheet` and `HostEditorSheet`.
+private struct ConnectionOverridesFields: View {
+    @Binding var settings: ConnectionSettings
+    let permissions: ViewerPermissions
+
+    var body: some View {
+        Picker("When the network is slow", selection: $settings.qualityFloor) {
+            Text("Adjust Quality Automatically").tag(0)
+            Divider()
+            Text("Keep Quality High").tag(1)
+            Text("Keep Quality Medium").tag(2)
+            Text("Keep Quality Low").tag(3)
+        }
+        Picker("Moving content", selection: $settings.motionPreference) {
+            Text("Balanced").tag(0)
+            Text("Prefer Sharpness").tag(1)
+            Text("Prefer Smooth Motion").tag(2)
+        }
+        Toggle("Fill the screen in full screen", isOn: $settings.fullScreenReshapesHost)
+        Toggle("Use AV1 video", isOn: $settings.videoAV1)
+        Toggle("Send system shortcuts", isOn: $settings.sendSystemShortcuts)
+        if settings.sendSystemShortcuts && !permissions.accessibility {
+            LabeledContent(ViewerPermissions.PaneName.deviceControl) {
+                HStack(spacing: 8) {
+                    Text("Not Allowed")
+                        .foregroundStyle(.secondary)
+                    Button(permissions.askedAccessibility ? "Open Settings…" : "Allow…") {
+                        permissions.requestAccessibility()
+                    }
+                }
             }
         }
+    }
+}
+
+// MARK: - Progress & Sign-In Overlay
+
+private struct ConnectProgressOverlay: View {
+    @Bindable var model: ConnectModel
+
+    var body: some View {
+        VStack(spacing: 18) {
+            if model.phase == .signingIn {
+                SignInPanel(model: model)
+            } else {
+                ProgressPanel(model: model)
+            }
+            HStack {
+                Spacer()
+                if model.phase == .signingIn {
+                    Button("Cancel") { model.onCancel() }
+                        .keyboardShortcut(.cancelAction)
+                        .controlSize(.large)
+                    Button("Sign In") { model.onSignIn() }
+                        .keyboardShortcut(.defaultAction)
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.large)
+                        .disabled(!model.canSignIn)
+                } else {
+                    Button("Cancel") { model.onCancel() }
+                        .keyboardShortcut(.cancelAction)
+                        .controlSize(.large)
+                }
+            }
+        }
+        .padding(24)
+        .frame(width: 420)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 18))
+        .overlay(RoundedRectangle(cornerRadius: 18).strokeBorder(.separator.opacity(0.7)))
+        .shadow(color: .black.opacity(0.24), radius: 24, y: 10)
     }
 }
 
@@ -305,7 +1105,6 @@ private struct SignInPanel: View {
                     .textSelection(.enabled)
             }
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .onAppear { focus = model.signInUser.isEmpty ? .user : .password }
         .onChange(of: model.signInBusy) { _, busy in
             if !busy, model.phase == .signingIn { focus = .password }
@@ -313,13 +1112,12 @@ private struct SignInPanel: View {
     }
 }
 
-/// Connecting / approval / reconnecting, in place of the form.
+/// Connecting / approval / reconnecting status inside the modal overlay.
 private struct ProgressPanel: View {
     let model: ConnectModel
 
     var body: some View {
         VStack(spacing: 12) {
-            Spacer(minLength: 0)
             switch model.phase {
             case let .awaitingApproval(code):
                 Image(systemName: "person.badge.key.fill")
@@ -391,69 +1189,35 @@ private struct ProgressPanel: View {
                         .transition(.opacity)
                 }
             }
-            Spacer(minLength: 0)
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 8)
         .accessibilityElement(children: .combine)
     }
 }
 
-private struct NearbyRow: View {
-    let host: NearbyHost
-    let isChosen: Bool
-    let onChoose: () -> Void
-    let onOpen: () -> Void
-    @State private var hovering = false
-
-    var body: some View {
-        HStack(spacing: 12) {
-            Image(systemName: host.symbol)
-                .font(.system(size: 20))
-                .foregroundStyle(isChosen ? AnyShapeStyle(.tint) : AnyShapeStyle(.secondary))
-                .frame(width: 26)
-            VStack(alignment: .leading, spacing: 1) {
-                Text(host.name)
-                    .fontWeight(.medium)
-                Text(host.host)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-            Spacer()
-            if isChosen {
-                Image(systemName: "checkmark")
-                    .fontWeight(.semibold)
-                    .foregroundStyle(.tint)
-                    .transition(.scale.combined(with: .opacity))
-            }
-        }
-        .padding(.horizontal, 12)
-        .frame(height: 48)
-        .background(isChosen ? AnyShapeStyle(.tint.opacity(0.12))
-                             : AnyShapeStyle(hovering ? Color.primary.opacity(0.04) : .clear))
-        .contentShape(Rectangle())
-        .onHover { hovering = $0 }
-        .gesture(TapGesture(count: 2).onEnded(onOpen).exclusively(before: TapGesture().onEnded(onChoose)))
-        .animation(.smooth(duration: 0.15), value: isChosen)
-        .accessibilityElement(children: .combine)
-        .accessibilityAddTraits(isChosen ? [.isButton, .isSelected] : .isButton)
-        .accessibilityAction(named: "Connect", onOpen)
-        .accessibilityAction(.default, onChoose)
-    }
-}
-
-private struct NoticeView: View {
+private struct NoticeBanner: View {
     let notice: ConnectModel.Notice
+    let onDismiss: () -> Void
 
     var body: some View {
-        HStack(alignment: .firstTextBaseline, spacing: 8) {
+        HStack(alignment: .center, spacing: 10) {
             Image(systemName: notice.kind == .problem ? "exclamationmark.triangle.fill" : "info.circle.fill")
                 .foregroundStyle(notice.kind == .problem ? AnyShapeStyle(.orange) : AnyShapeStyle(.secondary))
             Text(notice.text)
                 .font(.callout)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(.primary)
                 .fixedSize(horizontal: false, vertical: true)
                 .textSelection(.enabled)
+            Spacer(minLength: 8)
+            Button("Dismiss", systemImage: "xmark", action: onDismiss)
+                .labelStyle(.iconOnly)
+                .buttonStyle(.plain)
+                .foregroundStyle(.secondary)
         }
+        .padding(12)
+        .background(.background.secondary, in: RoundedRectangle(cornerRadius: 10))
+        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(.separator.opacity(0.6)))
         .help(notice.detail ?? "")
     }
 }

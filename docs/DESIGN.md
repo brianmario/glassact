@@ -1466,8 +1466,9 @@ Sources/
   GlassActTransport/       transport protocol, QUICTransport, InProcTransport, identity,
                            known hosts, authorized viewers, AppPaths, crash reports
   GlassActSession/         ViewerSession, ViewerController (an app's session: telemetry,
-                           clipboard, log upload), SessionLog, AgentDriver, HeadlessAgent,
-                           agent socket, MCP (the socket, MCP and daemon are macOS only)
+                           clipboard, log upload), SavedHosts (cross-interface deduplicated
+                           history, thumbnails, per-host settings), SessionLog, AgentDriver,
+                           HeadlessAgent, agent socket, MCP (socket/MCP/daemon are macOS only)
   GlassActShare/           sharing: ScreenCapture (lifecycle, recovery), SCK backend, latest slot
   GlassActSync/ …SyncC/    Mutex and Atomic for the macOS 14.4 floor (Synchronization's are 15+)
   AV1Core/ AV1Encoder/     the AV1 code's C API and the kernels' shared headers; implemented by

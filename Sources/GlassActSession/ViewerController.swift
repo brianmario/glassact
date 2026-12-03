@@ -795,6 +795,23 @@ public final class ViewerController: @unchecked Sendable {
             }
         }
     }
+
+    /// Snapshot the current rendered picture and encode a compact JPEG thumbnail off the main
+    /// thread (never called on the per-frame hot path). Delivers `nil` when no picture is ready
+    /// or the frame is blank.
+    public func captureThumbnail(completion: @escaping @Sendable @MainActor (Data?) -> Void) {
+        let engine = self.engine
+        queue.async {
+            guard let frame = ScreenFrame.capture(engine) else {
+                DispatchQueue.main.async { completion(nil) }
+                return
+            }
+            DispatchQueue.global(qos: .utility).async {
+                let jpeg = HostThumbnail.encodeJPEG(from: frame)
+                DispatchQueue.main.async { completion(jpeg) }
+            }
+        }
+    }
 }
 
 /// A device's clipboard as the session syncs it (main thread). The Mac's

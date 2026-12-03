@@ -4,11 +4,14 @@ import GlassActTransport
 import Observation
 
 /// What the connect window shows and edits. The app delegate owns the
-/// session and drives `phase`; the view only reads it and calls `connect` /
-/// `cancel`. Main thread.
+/// session and drives `phase`; the view only reads it and triggers connect /
+/// cancel / edit actions. Main thread.
 @MainActor @Observable
 final class ConnectModel {
-    enum ShareMode: Int { case display = 0, window = 1 }
+    enum ShareMode: Int, CaseIterable, Identifiable {
+        case display = 0, window = 1
+        var id: Int { rawValue }
+    }
 
     /// Raw values are persisted, so keep them stable; the RESIZE geometry
     /// mode is `rawValue + 1`.
@@ -64,6 +67,7 @@ final class ConnectModel {
         var detail: String?
     }
 
+    // Active dial target (populated from a saved card, a nearby card, the New Connection sheet, or CLI args).
     var host = "" {
         didSet { if host != oldValue, host != chosenNearby?.host { chosenNearby = nil } }
     }
@@ -72,8 +76,21 @@ final class ConnectModel {
     var shareMode: ShareMode = .display
     var resolution: Resolution = .matchThisMac
     var showAdvanced = false
-    /// The nearby Mac the address came from, for its name.
+    /// The nearby Mac the address came from, for its name and hardware hint.
     private(set) var chosenNearby: NearbyHost?
+    /// The saved host currently being dialed or in session, if any.
+    var activeHostID: UUID?
+    /// Per-host settings resolved for the active dial/session.
+    var activeSettings: ConnectionSettings = ViewerSettings.shared.defaultConnectionSettings
+    /// Whether `activeSettings` should overwrite an existing saved host's settings on connect
+    /// (true when explicitly configured in the New Connection sheet, false when reconnecting via a card
+    /// with a one-off mode override like "Connect to One Window").
+    var persistActiveSettingsOnConnect = false
+
+    // Launcher UI state
+    var searchQuery = ""
+    var showingNewConnection = false
+    var editingHost: SavedHost?
 
     var phase: Phase = .idle
     var notice: Notice?
@@ -83,6 +100,9 @@ final class ConnectModel {
     var connectHint: String?
     private(set) var recents: [String] = []
     let nearby = NearbyHosts()
+    let savedHosts: SavedHostStore
+    let knownHosts: KnownHosts
+    let permissions: ViewerPermissions
 
     // Sign in (phase .signingIn): the host Mac's account. The password is
     // cleared after every attempt.
@@ -103,13 +123,45 @@ final class ConnectModel {
     @ObservationIgnored var onSignIn: () -> Void = {}
     @ObservationIgnored var onReportCrash: () -> Void = {}
     @ObservationIgnored var onDismissCrash: () -> Void = {}
+    @ObservationIgnored var onOpenSettings: () -> Void = {}
+    @ObservationIgnored var onForgetHostKey: (_ host: SavedHost) -> Void = { _ in }
+
+    init(savedHosts: SavedHostStore, knownHosts: KnownHosts, permissions: ViewerPermissions) {
+        self.savedHosts = savedHosts
+        self.knownHosts = knownHosts
+        self.permissions = permissions
+    }
 
     var trimmedHost: String { host.trimmingCharacters(in: .whitespaces) }
     var canConnect: Bool { phase == .idle && !trimmedHost.isEmpty }
-    /// "Alex’s Mac mini" when picked from the list, else the address.
+    /// "Alex’s Mac mini" when picked from saved/nearby hosts, else the address.
     var displayName: String {
+        if let id = activeHostID, let saved = savedHosts.hosts.first(where: { $0.id == id }), !saved.name.isEmpty {
+            return saved.name
+        }
         let name = chosenNearby?.name ?? trimmedHost
         return name.isEmpty ? "the host" : name
+    }
+
+    /// Deduplicated display list of saved hosts (enriched with live Bonjour status) and unvisited nearby hosts,
+    /// filtered by `searchQuery`.
+    var resolvedLists: (saved: [ResolvedSavedHost], unvisitedNearby: [NearbyHost]) {
+        let raw = savedHosts.resolveDisplayList(
+            nearby: nearby.hosts,
+            nearbyAccess: nearby.access,
+            knownHosts: knownHosts
+        )
+        let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return raw }
+        let filteredSaved = raw.saved.filter { item in
+            item.displayName.localizedCaseInsensitiveContains(q)
+                || item.effectiveEndpoint.host.localizedCaseInsensitiveContains(q)
+                || item.host.knownAddresses.contains { $0.host.localizedCaseInsensitiveContains(q) }
+        }
+        let filteredNearby = raw.unvisitedNearby.filter { nb in
+            nb.name.localizedCaseInsensitiveContains(q) || nb.host.localizedCaseInsensitiveContains(q)
+        }
+        return (filteredSaved, filteredNearby)
     }
 
     func choose(_ nearbyHost: NearbyHost) {
@@ -121,6 +173,111 @@ final class ConnectModel {
 
     func isChosen(_ nearbyHost: NearbyHost) -> Bool {
         chosenNearby?.name == nearbyHost.name && trimmedHost == nearbyHost.host
+    }
+
+    /// Connect directly to a saved host card using its per-host settings (with optional one-off share-mode override).
+    func connectToSaved(_ resolved: ResolvedSavedHost, shareModeOverride: ShareMode? = nil) {
+        guard phase == .idle else { return }
+        activeHostID = resolved.host.id
+        chosenNearby = resolved.nearby
+        host = resolved.effectiveEndpoint.host
+        port = String(resolved.effectiveEndpoint.port)
+        hostKey = resolved.host.pinnedKey
+        var s = resolved.host.settings
+        if let override = shareModeOverride {
+            s.shareMode = override.rawValue
+        }
+        activeSettings = s
+        shareMode = ShareMode(rawValue: s.shareMode) ?? .display
+        resolution = Resolution(rawValue: s.resolution) ?? .matchThisMac
+        persistActiveSettingsOnConnect = false
+        notice = nil
+        onConnect()
+    }
+
+    /// Connect directly to a live Bonjour host that isn't saved yet, using the global defaults for new connections.
+    func connectToNearby(_ nearbyHost: NearbyHost, shareModeOverride: ShareMode? = nil) {
+        guard phase == .idle else { return }
+        activeHostID = nil
+        chosenNearby = nearbyHost
+        host = nearbyHost.host
+        port = String(nearbyHost.port)
+        hostKey = ""
+        var s = ViewerSettings.shared.defaultConnectionSettings
+        if let override = shareModeOverride {
+            s.shareMode = override.rawValue
+        }
+        activeSettings = s
+        shareMode = ShareMode(rawValue: s.shareMode) ?? .display
+        resolution = Resolution(rawValue: s.resolution) ?? .matchThisMac
+        persistActiveSettingsOnConnect = false
+        notice = nil
+        onConnect()
+    }
+
+    /// Connect from the New Connection sheet with explicit address + connection settings.
+    func connectNew(
+        address: String,
+        port: String,
+        hostKey: String,
+        settings: ConnectionSettings,
+        deviceKind: SavedHostDeviceKind? = nil
+    ) {
+        guard phase == .idle else { return }
+        let trimmedAddress = address.trimmingCharacters(in: .whitespacesAndNewlines)
+        let parsed = HostEndpoint.parse(trimmedAddress, defaultPort: UInt16(port.trimmingCharacters(in: .whitespaces)) ?? 4433)
+        let dialHost = parsed?.host ?? trimmedAddress
+        let dialPort = parsed?.port ?? (UInt16(port.trimmingCharacters(in: .whitespaces)) ?? 4433)
+
+        // Check if this address matches an already-saved host (e.g. user typed an existing host).
+        let existing = savedHosts.find(
+            fingerprint: SavedHost.normalizeFingerprint(hostKey) ?? knownHosts.fingerprint(host: dialHost, port: dialPort),
+            host: dialHost,
+            port: dialPort
+        )
+        activeHostID = existing?.id
+        chosenNearby = nearby.hosts.first {
+            HostEndpoint.normalizeHost($0.host) == HostEndpoint.normalizeHost(dialHost) && $0.port == dialPort
+        }
+        host = dialHost
+        self.port = String(dialPort)
+        self.hostKey = hostKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        activeSettings = settings
+        shareMode = ShareMode(rawValue: settings.shareMode) ?? .display
+        resolution = Resolution(rawValue: settings.resolution) ?? .matchThisMac
+        persistActiveSettingsOnConnect = true
+        if let kind = deviceKind, var existing {
+            existing.deviceKind = kind
+            savedHosts.update(existing)
+        }
+        showingNewConnection = false
+        notice = nil
+        onConnect()
+    }
+
+    /// Create a saved entry for an unvisited nearby host and immediately open its Host Settings editor.
+    func saveAndEditNearby(_ nearbyHost: NearbyHost) {
+        let fp = knownHosts.fingerprint(host: nearbyHost.host, port: nearbyHost.port)
+        let saved = savedHosts.recordConnection(
+            host: nearbyHost.host,
+            port: nearbyHost.port,
+            fingerprint: fp,
+            bonjourName: nearbyHost.name,
+            isLaptop: nearbyHost.isLaptop,
+            settings: ViewerSettings.shared.defaultConnectionSettings,
+            updateSettings: false
+        )
+        if let saved {
+            editingHost = saved
+        }
+    }
+
+    func removeSavedHost(_ host: SavedHost, forgetKey: Bool) {
+        savedHosts.remove(id: host.id)
+        if activeHostID == host.id { activeHostID = nil }
+        if forgetKey {
+            onForgetHostKey(host)
+        }
     }
 
     // MARK: - Persistence (stored keys; keep them stable)
@@ -145,6 +302,19 @@ final class ConnectModel {
         }
         recents = d.stringArray(forKey: k.recents) ?? []
         showAdvanced = !hostKey.isEmpty || port != "4433"
+        activeSettings = ViewerSettings.shared.defaultConnectionSettings
+
+        // One-time migration of legacy `glassact.viewer.recents` into `SavedHostStore`.
+        let legacyPort = UInt16(port.trimmingCharacters(in: .whitespaces)) ?? HostEndpoint.defaultPort
+        savedHosts.migrateLegacyRecentsIfNeeded(
+            recents: recents,
+            lastHost: host.isEmpty ? nil : host,
+            lastPort: legacyPort,
+            lastHostName: d.string(forKey: k.hostName),
+            lastPinnedKey: hostKey.isEmpty ? nil : hostKey,
+            defaultSettings: ViewerSettings.shared.defaultConnectionSettings,
+            knownHosts: knownHosts
+        )
     }
 
     func save() {
@@ -152,43 +322,78 @@ final class ConnectModel {
         d.set(trimmedHost, forKey: k.host)
         d.set(port.trimmingCharacters(in: .whitespaces), forKey: k.port)
         d.set(hostKey.trimmingCharacters(in: .whitespaces), forKey: k.fingerprint)
-        d.set(resolution.rawValue, forKey: k.displayMode)
-        d.set(shareMode == .window, forKey: k.singleWindow)
         d.set(chosenNearby?.name ?? "", forKey: k.hostName)
     }
 
-    /// Recent addresses that match what's typed. Empty until something is
-    /// typed: on macOS the suggestion menu opens whenever the field has
-    /// focus and has suggestions, so offering every recent address would
-    /// pop it up on focus alone.
-    var addressSuggestions: [String] {
-        let typed = trimmedHost
+    /// Recent addresses that match what's typed (used in the New Connection sheet).
+    func addressSuggestions(for typedRaw: String) -> [String] {
+        let typed = typedRaw.trimmingCharacters(in: .whitespaces)
         guard !typed.isEmpty else { return [] }
-        return recents.filter {
+        var candidates = recents
+        for saved in savedHosts.hosts {
+            for addr in saved.knownAddresses where !candidates.contains(where: { $0.caseInsensitiveCompare(addr.host) == .orderedSame }) {
+                candidates.append(addr.host)
+            }
+        }
+        return candidates.filter {
             $0.localizedCaseInsensitiveContains(typed) && $0.caseInsensitiveCompare(typed) != .orderedSame
         }
     }
 
-    /// A session came up: this address goes to the top of the suggestions.
-    func noteConnected() {
+    /// A session came up: record/deduplicate the host in `SavedHostStore` and keep legacy recents updated.
+    @discardableResult
+    func noteConnected(fingerprint: String?) -> SavedHost? {
         let address = trimmedHost
-        guard !address.isEmpty else { return }
+        guard !address.isEmpty else { return nil }
+        let dialPort = UInt16(port.trimmingCharacters(in: .whitespaces)) ?? HostEndpoint.defaultPort
         recents = [address] + recents.filter { $0.caseInsensitiveCompare(address) != .orderedSame }
         recents = Array(recents.prefix(8))
         UserDefaults.standard.set(recents, forKey: Self.keys.recents)
+
+        let matchedNearby = chosenNearby ?? nearby.hosts.first {
+            HostEndpoint.normalizeHost($0.host) == HostEndpoint.normalizeHost(address) && $0.port == dialPort
+        }
+        let saved = savedHosts.recordConnection(
+            host: address,
+            port: dialPort,
+            fingerprint: fingerprint,
+            pinnedKey: hostKey,
+            bonjourName: matchedNearby?.name,
+            isLaptop: matchedNearby?.isLaptop,
+            settings: activeSettings,
+            updateSettings: persistActiveSettingsOnConnect
+        )
+        persistActiveSettingsOnConnect = false
+        if let saved {
+            activeHostID = saved.id
+            activeSettings = saved.settings
+        }
+        return saved
     }
 }
 
-/// App-wide preferences (Settings window), read at each connect. The
-/// stored keys must stay stable.
+/// App-wide defaults (Settings window) that apply to all **new** connections;
+/// each saved host keeps its own customizable copy in `SavedHostStore`.
+/// Stored keys stay stable across releases.
 @MainActor @Observable
 final class ViewerSettings {
     static let shared = ViewerSettings()
 
+    private static let displayModeKey = "glassact.viewer.displayMode"
+    private static let singleWindowKey = "glassact.viewer.singleWindow"
     private static let qualityKey = "glassact.viewer.qualityFloor"
     /// Read once, to carry the old toggle into `motionPreference`.
     private static let sharpnessKey = "glassact.viewer.preferSharpness"
     private static let motionKey = "glassact.viewer.motionPreference"
+
+    /// Default Show mode for new connections: `0` = Entire Display, `1` = One Window.
+    var defaultShareMode: Int = UserDefaults.standard.bool(forKey: ViewerSettings.singleWindowKey) ? 1 : 0 {
+        didSet { UserDefaults.standard.set(defaultShareMode == 1, forKey: Self.singleWindowKey) }
+    }
+    /// Default Resolution for new connections (`ConnectModel.Resolution.rawValue`).
+    var defaultResolution: Int = UserDefaults.standard.integer(forKey: ViewerSettings.displayModeKey) {
+        didSet { UserDefaults.standard.set(defaultResolution, forKey: Self.displayModeKey) }
+    }
 
     /// 0 = automatic, 1…3 = keep quality high / medium / low.
     var qualityFloor: Int = UserDefaults.standard.integer(forKey: ViewerSettings.qualityKey) {
@@ -202,21 +407,13 @@ final class ViewerSettings {
     }
 
     private static let av1Key = "glassact.viewer.videoAV1"
-    /// Ask for AV1 video instead of hardware HEVC: Glass Act's own encoder on
-    /// an up-to-date Host (macOS 27, Apple silicon), sharper text on fewer
-    /// bytes (BENCHMARKS "the hybrid as a live video encoder"). Decoded by
-    /// VideoToolbox where this Mac has AV1 hardware, else by Glass Act's own
-    /// decoder (`ViewerVideoDecoders.glassAct`), so any Mac can opt in. Off
-    /// by default.
+    /// Ask for AV1 video instead of hardware HEVC on new connections.
     var videoAV1: Bool = UserDefaults.standard.bool(forKey: ViewerSettings.av1Key) {
         didSet { UserDefaults.standard.set(videoAV1, forKey: Self.av1Key) }
     }
 
     private static let fullScreenReshapeKey = "glassact.viewer.fullScreenReshapesHost"
-    /// In full screen, a picture of another shape (Scale Down, or Match This
-    /// Mac when the host had no matching mode) asks the host to take this
-    /// screen's shape, so it fills the screen. Off by default: the picture
-    /// keeps the host's shape, with bars.
+    /// In full screen, ask the host to take this screen's shape (default for new connections).
     var fullScreenReshapesHost: Bool = UserDefaults.standard.bool(forKey: ViewerSettings.fullScreenReshapeKey) {
         didSet { UserDefaults.standard.set(fullScreenReshapesHost, forKey: Self.fullScreenReshapeKey) }
     }
@@ -224,8 +421,7 @@ final class ViewerSettings {
     private static let allowAgentsKey = "glassact.viewer.allowAgents"
     static let allowAgentsChanged = Notification.Name("glassact.viewer.allowAgentsChanged")
     /// Agents on this Mac (the `glassact` CLI, an MCP client) may drive the
-    /// session open here. Off by default: any program running as you could
-    /// otherwise use the remote Mac through it.
+    /// session open here. Off by default.
     var allowAgents: Bool = UserDefaults.standard.bool(forKey: ViewerSettings.allowAgentsKey) {
         didSet {
             UserDefaults.standard.set(allowAgents, forKey: Self.allowAgentsKey)
@@ -235,16 +431,26 @@ final class ViewerSettings {
 
     private static let sendSystemShortcutsKey = "glassact.viewer.sendSystemShortcuts"
     static let sendSystemShortcutsChanged = Notification.Name("glassact.viewer.sendSystemShortcutsChanged")
-    /// Forward macOS system shortcuts (⌘Space, ⌘Tab, ⌘`, F1–F16…) to the
-    /// remote Mac while a session window has focus, matching built-in Screen
-    /// Sharing (#47). Off by default so the Viewer asks for no Accessibility
-    /// permission unless the user opts in.
+    /// Forward macOS system shortcuts (⌘Space, ⌘Tab, ⌘`, F1–F16…) by default on new connections (#47).
     var sendSystemShortcuts: Bool = UserDefaults.standard.bool(forKey: ViewerSettings.sendSystemShortcutsKey) {
         didSet {
             guard sendSystemShortcuts != oldValue else { return }
             UserDefaults.standard.set(sendSystemShortcuts, forKey: Self.sendSystemShortcutsKey)
             NotificationCenter.default.post(name: Self.sendSystemShortcutsChanged, object: nil)
         }
+    }
+
+    /// Snapshot of all connection defaults applied to new hosts.
+    var defaultConnectionSettings: ConnectionSettings {
+        ConnectionSettings(
+            shareMode: defaultShareMode,
+            resolution: defaultResolution,
+            qualityFloor: qualityFloor,
+            motionPreference: motionPreference,
+            videoAV1: videoAV1,
+            fullScreenReshapesHost: fullScreenReshapesHost,
+            sendSystemShortcuts: sendSystemShortcuts
+        )
     }
 
     /// Pre-release update channel preference in Sparkle (Settings › Updates).
