@@ -192,6 +192,7 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         NotificationCenter.default.addObserver(forName: NSMenu.didBeginTrackingNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
                 self?.menuTracking = true
+                self?.controller?.releaseHeldInput()
                 self?.updateSystemShortcutCapture()
             }
         }
@@ -2152,10 +2153,12 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     }
 
     func applicationWillResignActive(_ notification: Notification) {
+        controller?.releaseHeldInput()
         updateSystemShortcutCapture(forceInactive: true)
     }
 
     func applicationDidResignActive(_ notification: Notification) {
+        controller?.releaseHeldInput()
         updateSystemShortcutCapture()
     }
 
@@ -2171,11 +2174,13 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
 
     func windowDidResignKey(_ notification: Notification) {
         guard let window = notification.object as? NSWindow, window === canvasWindow else { return }
+        controller?.releaseHeldInput()
         updateSystemShortcutCapture()
     }
 
     func windowWillBeginSheet(_ notification: Notification) {
         guard let window = notification.object as? NSWindow, window === canvasWindow else { return }
+        controller?.releaseHeldInput()
         updateSystemShortcutCapture(forceInactive: true)
     }
 
@@ -2243,5 +2248,12 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         }
         let forwarded = Int(Int32(bitPattern: KeyModifiers.forwarded(key.modifierFlags)))
         controller.sendInput(kind: key.isKeyDown ? 5 : 6, x: Int(key.keyCode), y: 0, a: forwarded, b: 0)
+        if !key.isKeyDown {
+            // The tap delivers keyDown/keyUp on DispatchQueue.main.async while AppKit delivers
+            // flagsChanged on its own event queue. If ⌘/⇧/⌥/⌃ was already let go before keyDown
+            // ran, reconcileModifiers re-pressed it for the shortcut; release any modifier no
+            // longer held locally right after the shortcut key goes up.
+            controller.releaseStaleModifiers(modifierFlags: NSEvent.modifierFlags.rawValue)
+        }
     }
 }

@@ -1,9 +1,19 @@
+import GlassActCore
 import GlassActSession
 import Testing
 
 /// `HeldInput`: what a Viewer holds on the Host, so that it can let go when it loses the keyboard
-/// (⌘-Tab away used to leave ⌘ held on the Host: every remote click a ⌘-click).
+/// or when incoming event flags prove a modifier was released while the Viewer wasn't looking
+/// (⌘-Tab away or canceled, Spotlight, menu tracking, or an async system-shortcut event draining
+/// after ⌘ went up).
 struct HeldInputTests {
+    static let capsLock: UInt = 1 << 16
+    static let shift: UInt = 1 << 17
+    static let command: UInt = 1 << 20
+    static let lCmd: UInt = command | 0x08
+    static let rCmd: UInt = command | 0x10
+    static let lShift: UInt = shift | 0x02
+
     @Test func aCommandTabAwayReleasesTheCommandKey() {
         var held = HeldInput()
         held.sent(kind: 5, x: 55, y: 0, b: 0)  // ⌘ down (flagsChanged)
@@ -32,5 +42,63 @@ struct HeldInputTests {
         #expect(held.releaseAll() == [HeldInput.Event(kind: 6, x: 58, y: 0, a: 0, b: 0),
                                       HeldInput.Event(kind: 3, x: 140, y: 230, a: 1, b: 1)])
         #expect(held.buttons == 0)
+    }
+
+    @Test func staleCommandReleasedWhenMouseOrLiveFlagsShowItUp() {
+        var held = HeldInput()
+        held.sent(kind: 5, x: 55, y: 0, b: 0)  // Left ⌘ down
+        // While physically still held (either with device bit or device-independent NSEvent.modifierFlags), keep it down.
+        #expect(held.releaseStaleModifiers(modifierFlags: Self.lCmd).isEmpty)
+        #expect(held.releaseStaleModifiers(modifierFlags: Self.command).isEmpty)
+        #expect(held.keys == [55])
+
+        // Next event (e.g. mouseMoved / mouseDown / shortcut keyUp) reports no ⌘ held: release Left ⌘ immediately.
+        #expect(held.releaseStaleModifiers(modifierFlags: 0) == [HeldInput.Event(kind: 6, x: 55, y: 0, a: 0, b: 0)])
+        #expect(held.keys.isEmpty)
+        #expect(held.releaseStaleModifiers(modifierFlags: 0).isEmpty)
+    }
+
+    @Test func staleModifierReleaseKeepsOtherActiveModifiersAndNonChordKeys() {
+        var held = HeldInput()
+        held.sent(kind: 5, x: 54, y: 0, b: 0)  // Right ⌘
+        held.sent(kind: 5, x: 55, y: 0, b: 0)  // Left ⌘
+        held.sent(kind: 5, x: 56, y: 0, b: 0)  // Left ⇧
+        held.sent(kind: 5, x: 57, y: 0, b: 0)  // Caps Lock (non-chord)
+        held.sent(kind: 5, x: 63, y: 0, b: 0)  // Fn (non-chord)
+        held.sent(kind: 5, x: 49, y: 0, b: 0)  // Space (non-chord)
+
+        // Only Right ⌘ + Caps Lock remain active: Left ⌘ (55) and Left ⇧ (56) release progressively.
+        let cmdShiftCaps = Int(Int32(bitPattern: KeyModifiers.forwarded(Self.command | Self.shift | Self.capsLock)))
+        let cmdCaps = Int(Int32(bitPattern: KeyModifiers.forwarded(Self.command | Self.capsLock)))
+        #expect(held.releaseStaleModifiers(modifierFlags: Self.rCmd | Self.capsLock) == [
+            HeldInput.Event(kind: 6, x: 55, y: 0, a: cmdShiftCaps, b: 0),
+            HeldInput.Event(kind: 6, x: 56, y: 0, a: cmdCaps, b: 0),
+        ])
+        #expect(held.keys == [49, 54, 57, 63])
+    }
+
+    @Test func staleModifierReleaseNeverSynthesizesPresses() {
+        var held = HeldInput()
+        // ⌘ is physically down locally, but was never pressed on the Host: must not press 55.
+        #expect(held.releaseStaleModifiers(modifierFlags: Self.lCmd).isEmpty)
+        #expect(held.keys.isEmpty)
+    }
+
+    @Test func fastSystemShortcutRaceReleasesSynthesizedCommandOnKeyUp() {
+        // Reproduce the SystemShortcutTap async race:
+        // 1. User tapped ⌘Space quickly; AppKit already delivered ⌘ down + ⌘ up before the tap's
+        //    queued keyDown ran, so held.keys is empty.
+        var held = HeldInput()
+        // 2. Queued keyDown reconciles stale tap flags (lCmd) and synthesizes Left ⌘ down + Space down.
+        for e in SystemShortcuts.reconcileModifiers(modifierFlags: Self.lCmd, heldKeys: held.keys) {
+            held.sent(kind: e.kind, x: e.x, y: e.y, b: e.b)
+        }
+        held.sent(kind: 5, x: 0x31, y: 0, b: 0)
+        #expect(held.keys == [55, 0x31])
+        // 3. Queued keyUp releases Space, then reconciles against live NSEvent.modifierFlags (0: ⌘ is already up).
+        held.sent(kind: 6, x: 0x31, y: 0, b: 0)
+        let releases = held.releaseStaleModifiers(modifierFlags: 0)
+        #expect(releases == [HeldInput.Event(kind: 6, x: 55, y: 0, a: 0, b: 0)])
+        #expect(held.keys.isEmpty)
     }
 }
