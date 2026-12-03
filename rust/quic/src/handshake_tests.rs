@@ -556,3 +556,161 @@ fn peek_dcid_parses_long_and_short_headers() {
     ];
     assert!(peek_dcid(&bad_len, CID_LEN).is_none());
 }
+
+/// Wraps `AppleCrypto` with a deterministic toy `X25519MLKEM768` provider of exact wire sizes
+/// (1216 B client share, 1120 B server share, 64 B shared secret) to exercise multi-packet QUIC
+/// Initial fragmentation, reassembly, loss recovery, and RFC 9000 §14.1 padding end to end.
+struct PqWrappedCrypto {
+    inner: AppleCrypto,
+    id: u8,
+    eph: u8,
+}
+
+impl crate::tls::Crypto for PqWrappedCrypto {
+    fn random(&mut self, out: &mut [u8]) {
+        self.inner.random(out);
+    }
+    fn ecdh_generate(&mut self) -> Result<[u8; 65], crate::tls::CryptoError> {
+        self.inner.ecdh_generate()
+    }
+    fn ecdh_agree(&mut self, peer_public: &[u8; 65]) -> Result<[u8; 32], crate::tls::CryptoError> {
+        self.inner.ecdh_agree(peer_public)
+    }
+    fn sign(&mut self, message: &[u8]) -> Result<Vec<u8>, crate::tls::CryptoError> {
+        self.inner.sign(message)
+    }
+    fn verify(&mut self, public_key: &[u8; 65], message: &[u8], signature: &[u8]) -> bool {
+        self.inner.verify(public_key, message, signature)
+    }
+    fn supports_x25519_mlkem768(&self) -> bool {
+        true
+    }
+    fn pq_client_generate(
+        &mut self,
+        share_out: &mut [u8; crate::tls::X25519_MLKEM768_CLIENT_SHARE_LEN],
+    ) -> Result<(), crate::tls::CryptoError> {
+        self.eph = self.eph.wrapping_add(1);
+        let tag = self.id ^ self.eph;
+        share_out[..1184].fill(tag);
+        share_out[1184..].fill(tag.wrapping_add(3));
+        Ok(())
+    }
+    fn pq_client_decapsulate(
+        &mut self,
+        server_share: &[u8; crate::tls::X25519_MLKEM768_SERVER_SHARE_LEN],
+        secret_out: &mut [u8; crate::tls::X25519_MLKEM768_SHARED_LEN],
+    ) -> Result<(), crate::tls::CryptoError> {
+        let my = self.id ^ self.eph;
+        let mut h = crate::crypto::sha256::Sha256::new();
+        h.update(&[my]);
+        h.update(&server_share[..1088]);
+        secret_out[..32].copy_from_slice(&h.finish());
+        for (i, b) in secret_out[32..].iter_mut().enumerate() {
+            *b = my.wrapping_add(3) ^ server_share[1088 + i];
+        }
+        Ok(())
+    }
+    fn pq_server_encapsulate(
+        &mut self,
+        client_share: &[u8; crate::tls::X25519_MLKEM768_CLIENT_SHARE_LEN],
+        share_out: &mut [u8; crate::tls::X25519_MLKEM768_SERVER_SHARE_LEN],
+        secret_out: &mut [u8; crate::tls::X25519_MLKEM768_SHARED_LEN],
+    ) -> Result<(), crate::tls::CryptoError> {
+        self.eph = self.eph.wrapping_add(1);
+        let srv = self.id ^ self.eph;
+        share_out[..1088].fill(srv);
+        share_out[1088..].fill(srv.wrapping_add(3));
+        let mut h = crate::crypto::sha256::Sha256::new();
+        h.update(&[client_share[0]]);
+        h.update(&share_out[..1088]);
+        secret_out[..32].copy_from_slice(&h.finish());
+        for (i, b) in secret_out[32..].iter_mut().enumerate() {
+            *b = srv.wrapping_add(3) ^ client_share[1184 + i];
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn pq_multi_packet_initial_handshake_survives_loss_and_reordering() {
+    use crate::tls::GROUP_X25519_MLKEM768;
+
+    for (loss, reorder, seed) in [(0, 0, 1), (15, 20, 7), (20, 30, 99)] {
+        let c_inner = AppleCrypto::generate("glassact-viewer").unwrap();
+        let s_inner = AppleCrypto::generate("glassact-host").unwrap();
+        let c_key_id = c_inner.key_id();
+        let s_key_id = s_inner.key_id();
+        let c_cert = c_inner.cert_der().to_vec();
+        let s_cert = s_inner.cert_der().to_vec();
+
+        // Use Glass Act's conservative 1232 B max_packet so both ClientHello (~1470 B) and
+        // ServerHello (~1210 B) span multiple QUIC Initial packets!
+        let max_packet = 1232;
+        let client = Connection::client(
+            ClientConfig {
+                alpns: vec![b"glassact-2".to_vec()],
+                cert_der: c_cert,
+                server_name: None,
+                max_packet,
+                transport_params: TransportParams::glassact(max_packet as u64),
+            },
+            DeliveryRate::new(max_packet as u64),
+            Box::new(PqWrappedCrypto {
+                inner: c_inner,
+                id: 0x31,
+                eph: 0,
+            }),
+            Box::new(move |peer, _| peer.key_id == s_key_id),
+        )
+        .unwrap();
+
+        let server = Connection::server(
+            ServerConfig {
+                alpns: vec![b"glassact-2".to_vec()],
+                cert_der: s_cert,
+                require_client_auth: true,
+                max_packet,
+                transport_params: TransportParams::glassact(max_packet as u64),
+            },
+            DeliveryRate::new(max_packet as u64),
+            Box::new(PqWrappedCrypto {
+                inner: s_inner,
+                id: 0x62,
+                eph: 0,
+            }),
+            Box::new(move |peer, _| peer.key_id == c_key_id),
+        )
+        .unwrap();
+
+        let mut p = Pair {
+            client,
+            server,
+            c2s: VecDeque::new(),
+            s2c: VecDeque::new(),
+            now: 0,
+            delay_us: 10_000,
+            loss_pct: loss,
+            reorder_pct: reorder,
+            rng: Rng(seed),
+            c_key_id,
+            s_key_id,
+        };
+        p.drive(15_000_000, |p| p.client.is_confirmed() && p.server.is_confirmed());
+        assert!(
+            p.client.is_confirmed(),
+            "PQ client failed to confirm (loss={loss}, reorder={reorder})"
+        );
+        assert!(
+            p.server.is_confirmed(),
+            "PQ server failed to confirm (loss={loss}, reorder={reorder})"
+        );
+        assert_eq!(p.client.negotiated_group(), GROUP_X25519_MLKEM768);
+        assert_eq!(p.server.negotiated_group(), GROUP_X25519_MLKEM768);
+
+        // Verify post-handshake 1-RTT stream traffic flows cleanly under the 64-byte PQ secret.
+        let sid = p.server.open_stream(true, StreamPriority::Control).unwrap();
+        p.server.stream_write(sid, b"pq-hello");
+        p.drive(5_000_000, |p| p.client.stream_readable(sid) == b"pq-hello");
+        assert_eq!(p.client.stream_readable(sid), b"pq-hello");
+    }
+}

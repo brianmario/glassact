@@ -1,9 +1,12 @@
 //! TLS 1.3 handshake over QUIC (RFC 8446, RFC 9001).
 //!
-//! Single cipher suite: `TLS_AES_128_GCM_SHA256` (0x1301), single key exchange group: `secp256r1`
-//! (0x0017, with `HelloRetryRequest` if a peer client offers another group first), single
-//! signature scheme: `ecdsa_secp256r1_sha256` (0x0403). Asymmetric P-256 ECDH, ECDSA and CSPRNG
-//! come from caller callbacks (`Crypto`, backed by Apple's frameworks in production).
+//! Single cipher suite: `TLS_AES_128_GCM_SHA256` (0x1301), key exchange groups:
+//! `X25519MLKEM768` (0x11ec, hybrid post-quantum ML-KEM-768 + X25519 per
+//! draft-ietf-tls-ecdhe-mlkem, preferred whenever both peers support it) with
+//! fallback to `secp256r1` (0x0017, plus `HelloRetryRequest` if a peer client
+//! offers another group first), and signature scheme `ecdsa_secp256r1_sha256`
+//! (0x0403). Asymmetric crypto and CSPRNG come from caller callbacks (`Crypto`,
+//! backed by Apple's CryptoKit and Security.framework in production).
 
 use crate::crypto::hkdf::{self, Hmac};
 use crate::crypto::sha256::{DIGEST_LEN, Sha256};
@@ -12,7 +15,14 @@ use crate::x509::{self, PeerCert};
 
 pub const TLS_AES_128_GCM_SHA256: u16 = 0x1301;
 pub const GROUP_SECP256R1: u16 = 0x0017;
+/// Hybrid post-quantum key exchange: ML-KEM-768 || X25519 (IANA 0x11ec).
+pub const GROUP_X25519_MLKEM768: u16 = 0x11ec;
 pub const SIG_ECDSA_SECP256R1_SHA256: u16 = 0x0403;
+
+/// `X25519MLKEM768` wire sizes (draft-ietf-tls-ecdhe-mlkem): ML-KEM-768 first, X25519 second.
+pub const X25519_MLKEM768_CLIENT_SHARE_LEN: usize = 1184 + 32;
+pub const X25519_MLKEM768_SERVER_SHARE_LEN: usize = 1088 + 32;
+pub const X25519_MLKEM768_SHARED_LEN: usize = 32 + 32;
 
 const LEGACY_VERSION: u16 = 0x0303;
 const TLS_1_3: u16 = 0x0304;
@@ -76,7 +86,7 @@ pub enum Level {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CryptoError;
 
-/// Caller-provided asymmetric P-256 operations and CSPRNG (Apple Security/CryptoKit).
+/// Caller-provided asymmetric operations and CSPRNG (Apple CryptoKit / Security.framework).
 pub trait Crypto {
     fn random(&mut self, out: &mut [u8]);
     /// Generates a fresh ephemeral P-256 keypair, returning its 65-byte uncompressed X9.63 public key.
@@ -87,6 +97,39 @@ pub trait Crypto {
     fn sign(&mut self, message: &[u8]) -> Result<Vec<u8>, CryptoError>;
     /// Verifies an ASN.1 DER ECDSA-SHA256 `signature` over `message` with a 65-byte X9.63 P-256 key.
     fn verify(&mut self, public_key: &[u8; 65], message: &[u8], signature: &[u8]) -> bool;
+
+    /// Whether this provider supports hybrid post-quantum `X25519MLKEM768` (`0x11ec`).
+    fn supports_x25519_mlkem768(&self) -> bool {
+        false
+    }
+    /// Client side: generates fresh ephemeral ML-KEM-768 + X25519 keys, writing
+    /// `mlkem768_ek (1184) || x25519_pub (32)` into `share_out`.
+    fn pq_client_generate(
+        &mut self,
+        _share_out: &mut [u8; X25519_MLKEM768_CLIENT_SHARE_LEN],
+    ) -> Result<(), CryptoError> {
+        Err(CryptoError)
+    }
+    /// Client side: decapsulates server's `mlkem768_ct (1088) || x25519_pub (32)`, writing
+    /// `mlkem768_ss (32) || x25519_ss (32)` into `secret_out`.
+    fn pq_client_decapsulate(
+        &mut self,
+        _server_share: &[u8; X25519_MLKEM768_SERVER_SHARE_LEN],
+        _secret_out: &mut [u8; X25519_MLKEM768_SHARED_LEN],
+    ) -> Result<(), CryptoError> {
+        Err(CryptoError)
+    }
+    /// Server side: encapsulates against client's `mlkem768_ek (1184) || x25519_pub (32)`,
+    /// writing `mlkem768_ct (1088) || x25519_pub (32)` into `share_out` and
+    /// `mlkem768_ss (32) || x25519_ss (32)` into `secret_out`.
+    fn pq_server_encapsulate(
+        &mut self,
+        _client_share: &[u8; X25519_MLKEM768_CLIENT_SHARE_LEN],
+        _share_out: &mut [u8; X25519_MLKEM768_SERVER_SHARE_LEN],
+        _secret_out: &mut [u8; X25519_MLKEM768_SHARED_LEN],
+    ) -> Result<(), CryptoError> {
+        Err(CryptoError)
+    }
 }
 
 /// Traffic secrets for one encryption level (client and server directions).
@@ -148,6 +191,8 @@ pub struct TlsEngine {
     state: State,
     transcript: Sha256,
     seen_hrr: bool,
+    offered_pq: bool,
+    negotiated_group: u16,
     client_auth_requested: bool,
     cert_req_context: Vec<u8>,
     client_hs_secret: [u8; DIGEST_LEN],
@@ -173,6 +218,8 @@ impl TlsEngine {
             state,
             transcript: Sha256::new(),
             seen_hrr: false,
+            offered_pq: false,
+            negotiated_group: 0,
             client_auth_requested: false,
             cert_req_context: Vec::new(),
             client_hs_secret: [0; DIGEST_LEN],
@@ -200,6 +247,12 @@ impl TlsEngine {
         self.negotiated_alpn.as_deref()
     }
 
+    /// Negotiated TLS 1.3 key exchange group (`GROUP_X25519_MLKEM768` or `GROUP_SECP256R1`),
+    /// or `0` before ServerHello.
+    pub fn negotiated_group(&self) -> u16 {
+        self.negotiated_group
+    }
+
     pub fn peer_tp(&self) -> Option<&TransportParams> {
         self.peer_tp.as_ref()
     }
@@ -225,7 +278,7 @@ impl TlsEngine {
         if self.state != State::ClientStart {
             return Err(TlsError::Alert(ALERT_INTERNAL_ERROR));
         }
-        let msg = self.build_client_hello(crypto, None)?;
+        let msg = self.build_client_hello(crypto, None, None)?;
         self.transcript.update(&msg);
         self.tx_buf[Level::Initial as usize].extend_from_slice(&msg);
         self.state = State::ClientWaitServerHello;
@@ -378,14 +431,45 @@ impl TlsEngine {
 
     // MARK: client messages
 
-    fn build_client_hello(&mut self, crypto: &mut dyn Crypto, cookie: Option<&[u8]>) -> Result<Vec<u8>, TlsError> {
+    fn build_client_hello(
+        &mut self,
+        crypto: &mut dyn Crypto,
+        cookie: Option<&[u8]>,
+        hrr_group: Option<u16>,
+    ) -> Result<Vec<u8>, TlsError> {
         let mut random = [0u8; 32];
         crypto.random(&mut random);
-        let pub_key = crypto
-            .ecdh_generate()
-            .map_err(|_| TlsError::Alert(ALERT_INTERNAL_ERROR))?;
 
-        let mut exts = Vec::with_capacity(256);
+        let pq_capable = crypto.supports_x25519_mlkem768();
+        let send_pq_share = match hrr_group {
+            None => pq_capable,
+            Some(GROUP_X25519_MLKEM768) => pq_capable,
+            Some(_) => false,
+        };
+        let send_p256_share = match hrr_group {
+            None => true,
+            Some(GROUP_SECP256R1) => true,
+            Some(_) => false,
+        };
+        self.offered_pq = send_pq_share;
+
+        let mut pq_share = [0u8; X25519_MLKEM768_CLIENT_SHARE_LEN];
+        if send_pq_share {
+            crypto
+                .pq_client_generate(&mut pq_share)
+                .map_err(|_| TlsError::Alert(ALERT_INTERNAL_ERROR))?;
+        }
+        let p256_pub = if send_p256_share {
+            Some(
+                crypto
+                    .ecdh_generate()
+                    .map_err(|_| TlsError::Alert(ALERT_INTERNAL_ERROR))?,
+            )
+        } else {
+            None
+        };
+
+        let mut exts = Vec::with_capacity(if send_pq_share { 1536 } else { 256 });
         if let Some(sni) = &self.cfg.server_name {
             let mut sni_body = Vec::with_capacity(sni.len() + 5);
             push_u16(&mut sni_body, (sni.len() + 3) as u16);
@@ -396,12 +480,27 @@ impl TlsEngine {
         }
         // supported_versions: [TLS 1.3]
         push_ext(&mut exts, EXT_SUPPORTED_VERSIONS, &[2, 0x03, 0x04]);
-        // supported_groups: [secp256r1]
-        push_ext(
-            &mut exts,
-            EXT_SUPPORTED_GROUPS,
-            &[0, 2, (GROUP_SECP256R1 >> 8) as u8, GROUP_SECP256R1 as u8],
-        );
+        // supported_groups: [X25519MLKEM768, secp256r1] when PQ is available, else [secp256r1]
+        if pq_capable {
+            push_ext(
+                &mut exts,
+                EXT_SUPPORTED_GROUPS,
+                &[
+                    0,
+                    4,
+                    (GROUP_X25519_MLKEM768 >> 8) as u8,
+                    GROUP_X25519_MLKEM768 as u8,
+                    (GROUP_SECP256R1 >> 8) as u8,
+                    GROUP_SECP256R1 as u8,
+                ],
+            );
+        } else {
+            push_ext(
+                &mut exts,
+                EXT_SUPPORTED_GROUPS,
+                &[0, 2, (GROUP_SECP256R1 >> 8) as u8, GROUP_SECP256R1 as u8],
+            );
+        }
         // signature_algorithms: [ecdsa_secp256r1_sha256]
         push_ext(
             &mut exts,
@@ -431,12 +530,28 @@ impl TlsEngine {
             cb.extend_from_slice(c);
             push_ext(&mut exts, EXT_COOKIE, &cb);
         }
-        // key_share: [(secp256r1, 65-byte pub_key)]
-        let mut ks = Vec::with_capacity(2 + 4 + 65);
-        push_u16(&mut ks, (4 + 65) as u16);
-        push_u16(&mut ks, GROUP_SECP256R1);
-        push_u16(&mut ks, 65);
-        ks.extend_from_slice(&pub_key);
+        // key_share: send both X25519MLKEM768 and secp256r1 on CH1 when PQ is available so
+        // both new PQ servers and older classical-only servers complete in 1-RTT without HRR.
+        let mut ks_entries = Vec::with_capacity(
+            (if send_pq_share {
+                4 + X25519_MLKEM768_CLIENT_SHARE_LEN
+            } else {
+                0
+            }) + (if p256_pub.is_some() { 4 + 65 } else { 0 }),
+        );
+        if send_pq_share {
+            push_u16(&mut ks_entries, GROUP_X25519_MLKEM768);
+            push_u16(&mut ks_entries, X25519_MLKEM768_CLIENT_SHARE_LEN as u16);
+            ks_entries.extend_from_slice(&pq_share);
+        }
+        if let Some(pub_key) = &p256_pub {
+            push_u16(&mut ks_entries, GROUP_SECP256R1);
+            push_u16(&mut ks_entries, 65);
+            ks_entries.extend_from_slice(pub_key);
+        }
+        let mut ks = Vec::with_capacity(2 + ks_entries.len());
+        push_u16(&mut ks, ks_entries.len() as u16);
+        ks.extend_from_slice(&ks_entries);
         push_ext(&mut exts, EXT_KEY_SHARE, &ks);
 
         // quic_transport_parameters
@@ -475,12 +590,17 @@ impl TlsEngine {
         let exts_bytes = r.vec_u16()?;
         r.finish()?;
 
+        enum ServerShare<'a> {
+            P256(&'a [u8; 65]),
+            X25519MlKem768(&'a [u8; X25519_MLKEM768_SERVER_SHARE_LEN]),
+        }
+
         let is_hrr = random == HRR_RANDOM;
         let mut er = TlsReader::new(exts_bytes);
         let mut got_version = false;
         let mut hrr_group: Option<u16> = None;
         let mut hrr_cookie: Option<&[u8]> = None;
-        let mut peer_pub: Option<[u8; 65]> = None;
+        let mut server_share: Option<ServerShare<'_>> = None;
 
         while !er.is_empty() {
             let ext_type = er.u16()?;
@@ -501,10 +621,28 @@ impl TlsEngine {
                     } else {
                         let k = vr.vec_u16()?;
                         vr.finish()?;
-                        if group != GROUP_SECP256R1 || k.len() != 65 || k[0] != 0x04 {
+                        if server_share.is_some() {
                             return Err(TlsError::Alert(ALERT_ILLEGAL_PARAMETER));
                         }
-                        peer_pub = Some(k.try_into().unwrap());
+                        match group {
+                            GROUP_X25519_MLKEM768 => {
+                                if !self.offered_pq {
+                                    return Err(TlsError::Alert(ALERT_ILLEGAL_PARAMETER));
+                                }
+                                let arr: &[u8; X25519_MLKEM768_SERVER_SHARE_LEN] =
+                                    k.try_into().map_err(|_| TlsError::Alert(ALERT_ILLEGAL_PARAMETER))?;
+                                server_share = Some(ServerShare::X25519MlKem768(arr));
+                            }
+                            GROUP_SECP256R1 => {
+                                let arr: &[u8; 65] =
+                                    k.try_into().map_err(|_| TlsError::Alert(ALERT_ILLEGAL_PARAMETER))?;
+                                if arr[0] != 0x04 {
+                                    return Err(TlsError::Alert(ALERT_ILLEGAL_PARAMETER));
+                                }
+                                server_share = Some(ServerShare::P256(arr));
+                            }
+                            _ => return Err(TlsError::Alert(ALERT_ILLEGAL_PARAMETER)),
+                        }
                     }
                 }
                 EXT_COOKIE if is_hrr => {
@@ -523,10 +661,11 @@ impl TlsEngine {
             if self.seen_hrr {
                 return Err(TlsError::Alert(ALERT_UNEXPECTED_MESSAGE));
             }
-            if let Some(g) = hrr_group
-                && g != GROUP_SECP256R1
-            {
-                return Err(TlsError::Alert(ALERT_ILLEGAL_PARAMETER));
+            if let Some(g) = hrr_group {
+                let allowed = g == GROUP_SECP256R1 || (g == GROUP_X25519_MLKEM768 && crypto.supports_x25519_mlkem768());
+                if !allowed {
+                    return Err(TlsError::Alert(ALERT_ILLEGAL_PARAMETER));
+                }
             }
             self.seen_hrr = true;
             // RFC 8446 §4.4.1: replace transcript with synthetic message_hash(CH1) || HRR.
@@ -535,19 +674,32 @@ impl TlsEngine {
             self.transcript.update(&[HT_MESSAGE_HASH, 0, 0, DIGEST_LEN as u8]);
             self.transcript.update(&ch1_hash);
             self.transcript.update(raw);
-            let ch2 = self.build_client_hello(crypto, hrr_cookie)?;
+            let ch2 = self.build_client_hello(crypto, hrr_cookie, hrr_group)?;
             self.transcript.update(&ch2);
             self.tx_buf[Level::Initial as usize].extend_from_slice(&ch2);
             return Ok(());
         }
 
-        let peer_pub = peer_pub.ok_or(TlsError::Alert(ALERT_MISSING_EXTENSION))?;
+        let server_share = server_share.ok_or(TlsError::Alert(ALERT_MISSING_EXTENSION))?;
         self.transcript.update(raw);
-        let shared = crypto
-            .ecdh_agree(&peer_pub)
-            .map_err(|_| TlsError::Alert(ALERT_ILLEGAL_PARAMETER))?;
         let h_sh = self.transcript.clone().finish();
-        let (hs, master) = derive_handshake_and_master(&shared, &h_sh);
+        let (hs, master) = match server_share {
+            ServerShare::X25519MlKem768(ct_and_pub) => {
+                let mut shared = [0u8; X25519_MLKEM768_SHARED_LEN];
+                crypto
+                    .pq_client_decapsulate(ct_and_pub, &mut shared)
+                    .map_err(|_| TlsError::Alert(ALERT_ILLEGAL_PARAMETER))?;
+                self.negotiated_group = GROUP_X25519_MLKEM768;
+                derive_handshake_and_master(&shared, &h_sh)
+            }
+            ServerShare::P256(peer_pub) => {
+                let shared = crypto
+                    .ecdh_agree(peer_pub)
+                    .map_err(|_| TlsError::Alert(ALERT_ILLEGAL_PARAMETER))?;
+                self.negotiated_group = GROUP_SECP256R1;
+                derive_handshake_and_master(&shared, &h_sh)
+            }
+        };
         self.client_hs_secret = hs.client;
         self.server_hs_secret = hs.server;
         self.master_secret = master;
@@ -720,8 +872,10 @@ impl TlsEngine {
 
         let mut er = TlsReader::new(exts_bytes);
         let mut has_tls13 = false;
+        let mut has_pq_group = false;
         let mut has_p256_group = false;
         let mut has_p256_sig = false;
+        let mut peer_pq_share: Option<[u8; X25519_MLKEM768_CLIENT_SHARE_LEN]> = None;
         let mut peer_pub: Option<[u8; 65]> = None;
         let mut client_alpns: Vec<Vec<u8>> = Vec::new();
         let mut peer_tp: Option<TransportParams> = None;
@@ -750,11 +904,13 @@ impl TlsEngine {
                     if list.is_empty() || !list.len().is_multiple_of(2) {
                         return Err(TlsError::Alert(ALERT_DECODE_ERROR));
                     }
-                    has_p256_group = list
-                        .as_chunks::<2>()
-                        .0
-                        .iter()
-                        .any(|&c| u16::from_be_bytes(c) == GROUP_SECP256R1);
+                    for &c in list.as_chunks::<2>().0 {
+                        match u16::from_be_bytes(c) {
+                            GROUP_X25519_MLKEM768 => has_pq_group = true,
+                            GROUP_SECP256R1 => has_p256_group = true,
+                            _ => {}
+                        }
+                    }
                 }
                 EXT_SIGNATURE_ALGORITHMS => {
                     has_p256_sig = parse_sig_algs(ext_val)?;
@@ -780,11 +936,20 @@ impl TlsEngine {
                     while !lr.is_empty() {
                         let group = lr.u16()?;
                         let k = lr.vec_u16()?;
-                        if group == GROUP_SECP256R1 {
-                            if k.len() != 65 || k[0] != 0x04 {
-                                return Err(TlsError::Alert(ALERT_ILLEGAL_PARAMETER));
+                        match group {
+                            GROUP_X25519_MLKEM768 => {
+                                if peer_pq_share.is_some() || k.len() != X25519_MLKEM768_CLIENT_SHARE_LEN {
+                                    return Err(TlsError::Alert(ALERT_ILLEGAL_PARAMETER));
+                                }
+                                peer_pq_share = Some(k.try_into().unwrap());
                             }
-                            peer_pub = Some(k.try_into().unwrap());
+                            GROUP_SECP256R1 => {
+                                if peer_pub.is_some() || k.len() != 65 || k[0] != 0x04 {
+                                    return Err(TlsError::Alert(ALERT_ILLEGAL_PARAMETER));
+                                }
+                                peer_pub = Some(k.try_into().unwrap());
+                            }
+                            _ => {}
                         }
                     }
                 }
@@ -798,7 +963,14 @@ impl TlsEngine {
         if !has_tls13 {
             return Err(TlsError::Alert(ALERT_PROTOCOL_VERSION));
         }
-        if !has_p256_group || !has_p256_sig {
+        let want_group = if crypto.supports_x25519_mlkem768() && has_pq_group {
+            GROUP_X25519_MLKEM768
+        } else if has_p256_group {
+            GROUP_SECP256R1
+        } else {
+            return Err(TlsError::Alert(ALERT_HANDSHAKE_FAILURE));
+        };
+        if !has_p256_sig {
             return Err(TlsError::Alert(ALERT_HANDSHAKE_FAILURE));
         }
         let peer_tp = peer_tp.ok_or(TlsError::Alert(ALERT_MISSING_EXTENSION))?;
@@ -819,9 +991,15 @@ impl TlsEngine {
             None
         };
 
-        // If the client didn't include a P-256 key share (e.g. Apple's Network.framework sending
-        // x25519 first), send HelloRetryRequest asking for secp256r1 (RFC 8446 §4.1.4).
-        let Some(peer_pub) = peer_pub else {
+        // If the client didn't include a key share for our chosen group (e.g. Apple's
+        // Network.framework sending x25519 first, or advertising X25519MLKEM768 without a share),
+        // send HelloRetryRequest asking for `want_group` (RFC 8446 §4.1.4).
+        let missing_share = match want_group {
+            GROUP_X25519_MLKEM768 => peer_pq_share.is_none(),
+            GROUP_SECP256R1 => peer_pub.is_none(),
+            _ => unreachable!(),
+        };
+        if missing_share {
             if self.seen_hrr {
                 return Err(TlsError::Alert(ALERT_ILLEGAL_PARAMETER));
             }
@@ -833,46 +1011,62 @@ impl TlsEngine {
 
             let mut exts = Vec::with_capacity(16);
             push_ext(&mut exts, EXT_SUPPORTED_VERSIONS, &[0x03, 0x04]);
-            push_ext(
-                &mut exts,
-                EXT_KEY_SHARE,
-                &[(GROUP_SECP256R1 >> 8) as u8, GROUP_SECP256R1 as u8],
-            );
+            push_ext(&mut exts, EXT_KEY_SHARE, &[(want_group >> 8) as u8, want_group as u8]);
             let hrr = build_server_hello(&HRR_RANDOM, &sess_id, &exts);
             self.transcript.update(&hrr);
             self.tx_buf[Level::Initial as usize].extend_from_slice(&hrr);
             return Ok(());
-        };
+        }
 
         self.peer_tp = Some(peer_tp);
         self.negotiated_alpn = selected_alpn;
         self.transcript.update(raw);
-
-        let server_pub = crypto
-            .ecdh_generate()
-            .map_err(|_| TlsError::Alert(ALERT_INTERNAL_ERROR))?;
-        let shared = crypto
-            .ecdh_agree(&peer_pub)
-            .map_err(|_| TlsError::Alert(ALERT_ILLEGAL_PARAMETER))?;
 
         let mut server_random = [0u8; 32];
         crypto.random(&mut server_random);
         if server_random == HRR_RANDOM {
             server_random[0] ^= 1;
         }
-        let mut sh_exts = Vec::with_capacity(80);
+
+        let (sh_ks, shared_buf, shared_len) = if want_group == GROUP_X25519_MLKEM768 {
+            let client_share = peer_pq_share.unwrap();
+            let mut server_share = [0u8; X25519_MLKEM768_SERVER_SHARE_LEN];
+            let mut secret = [0u8; X25519_MLKEM768_SHARED_LEN];
+            crypto
+                .pq_server_encapsulate(&client_share, &mut server_share, &mut secret)
+                .map_err(|_| TlsError::Alert(ALERT_ILLEGAL_PARAMETER))?;
+            let mut ks = Vec::with_capacity(4 + X25519_MLKEM768_SERVER_SHARE_LEN);
+            push_u16(&mut ks, GROUP_X25519_MLKEM768);
+            push_u16(&mut ks, X25519_MLKEM768_SERVER_SHARE_LEN as u16);
+            ks.extend_from_slice(&server_share);
+            (ks, secret, X25519_MLKEM768_SHARED_LEN)
+        } else {
+            let peer_pub = peer_pub.unwrap();
+            let server_pub = crypto
+                .ecdh_generate()
+                .map_err(|_| TlsError::Alert(ALERT_INTERNAL_ERROR))?;
+            let secret32 = crypto
+                .ecdh_agree(&peer_pub)
+                .map_err(|_| TlsError::Alert(ALERT_ILLEGAL_PARAMETER))?;
+            let mut ks = Vec::with_capacity(4 + 65);
+            push_u16(&mut ks, GROUP_SECP256R1);
+            push_u16(&mut ks, 65);
+            ks.extend_from_slice(&server_pub);
+            let mut secret = [0u8; X25519_MLKEM768_SHARED_LEN];
+            secret[..32].copy_from_slice(&secret32);
+            (ks, secret, 32)
+        };
+        self.negotiated_group = want_group;
+
+        let mut sh_exts = Vec::with_capacity(16 + sh_ks.len());
         push_ext(&mut sh_exts, EXT_SUPPORTED_VERSIONS, &[0x03, 0x04]);
-        let mut ks = Vec::with_capacity(4 + 65);
-        push_u16(&mut ks, GROUP_SECP256R1);
-        push_u16(&mut ks, 65);
-        ks.extend_from_slice(&server_pub);
-        push_ext(&mut sh_exts, EXT_KEY_SHARE, &ks);
+        push_ext(&mut sh_exts, EXT_KEY_SHARE, &sh_ks);
         let sh = build_server_hello(&server_random, &sess_id, &sh_exts);
         self.transcript.update(&sh);
         self.tx_buf[Level::Initial as usize].extend_from_slice(&sh);
 
         let h_sh = self.transcript.clone().finish();
-        let (hs, master) = derive_handshake_and_master(&shared, &h_sh);
+        let (hs, master) = derive_handshake_and_master(&shared_buf[..shared_len], &h_sh);
         self.client_hs_secret = hs.client;
         self.server_hs_secret = hs.server;
         self.master_secret = master;
@@ -996,14 +1190,14 @@ impl TlsEngine {
 // MARK: TLS 1.3 key schedule (RFC 8446 §7.1)
 
 pub(crate) fn derive_handshake_and_master(
-    ecdh_shared: &[u8; 32],
+    shared_secret: &[u8],
     transcript_sh: &[u8; DIGEST_LEN],
 ) -> (TrafficSecrets, [u8; DIGEST_LEN]) {
     let zeros = [0u8; DIGEST_LEN];
     let empty_hash = Sha256::digest(&[]);
     let early = hkdf::extract(&zeros, &zeros);
     let derived1 = hkdf::derive_secret(&early, b"derived", &empty_hash);
-    let handshake = hkdf::extract(&derived1, ecdh_shared);
+    let handshake = hkdf::extract(&derived1, shared_secret);
     let client = hkdf::derive_secret(&handshake, b"c hs traffic", transcript_sh);
     let server = hkdf::derive_secret(&handshake, b"s hs traffic", transcript_sh);
     let derived2 = hkdf::derive_secret(&handshake, b"derived", &empty_hash);
@@ -1215,6 +1409,8 @@ mod tests {
         rng: Rng,
         id: u8,
         eph: u8,
+        pq: bool,
+        pq_eph: u8,
     }
 
     impl MockCrypto {
@@ -1223,6 +1419,15 @@ mod tests {
                 rng: Rng(seed),
                 id,
                 eph: 0,
+                pq: false,
+                pq_eph: 0,
+            }
+        }
+
+        fn with_pq(seed: u64, id: u8) -> Self {
+            MockCrypto {
+                pq: true,
+                ..Self::new(seed, id)
             }
         }
 
@@ -1274,6 +1479,68 @@ mod tests {
         fn verify(&mut self, public_key: &[u8; 65], message: &[u8], signature: &[u8]) -> bool {
             let expected = Hmac::mac(&[public_key[1]], message);
             signature == expected
+        }
+
+        fn supports_x25519_mlkem768(&self) -> bool {
+            self.pq
+        }
+
+        fn pq_client_generate(
+            &mut self,
+            share_out: &mut [u8; X25519_MLKEM768_CLIENT_SHARE_LEN],
+        ) -> Result<(), CryptoError> {
+            if !self.pq {
+                return Err(CryptoError);
+            }
+            self.pq_eph = self.pq_eph.wrapping_add(1);
+            let tag = self.id ^ self.pq_eph;
+            share_out[..1184].fill(tag);
+            share_out[1184..].fill(tag.wrapping_add(1));
+            Ok(())
+        }
+
+        fn pq_client_decapsulate(
+            &mut self,
+            server_share: &[u8; X25519_MLKEM768_SERVER_SHARE_LEN],
+            secret_out: &mut [u8; X25519_MLKEM768_SHARED_LEN],
+        ) -> Result<(), CryptoError> {
+            if !self.pq {
+                return Err(CryptoError);
+            }
+            let my = self.id ^ self.pq_eph;
+            // First 32 bytes: toy ML-KEM shared secret = SHA-256(ek_tag || ct).
+            let mut h = Sha256::new();
+            h.update(&[my]);
+            h.update(&server_share[..1088]);
+            secret_out[..32].copy_from_slice(&h.finish());
+            // Last 32 bytes: toy X25519 shared secret = XOR of local and peer share.
+            for (i, b) in secret_out[32..].iter_mut().enumerate() {
+                *b = my.wrapping_add(1) ^ server_share[1088 + i];
+            }
+            Ok(())
+        }
+
+        fn pq_server_encapsulate(
+            &mut self,
+            client_share: &[u8; X25519_MLKEM768_CLIENT_SHARE_LEN],
+            share_out: &mut [u8; X25519_MLKEM768_SERVER_SHARE_LEN],
+            secret_out: &mut [u8; X25519_MLKEM768_SHARED_LEN],
+        ) -> Result<(), CryptoError> {
+            if !self.pq {
+                return Err(CryptoError);
+            }
+            self.pq_eph = self.pq_eph.wrapping_add(1);
+            let srv = self.id ^ self.pq_eph;
+            share_out[..1088].fill(srv);
+            share_out[1088..].fill(srv.wrapping_add(1));
+            let mut h = Sha256::new();
+            h.update(&[client_share[0]]);
+            h.update(&share_out[..1088]);
+            secret_out[..32].copy_from_slice(&h.finish());
+            for (i, b) in secret_out[32..].iter_mut().enumerate() {
+                *b = srv.wrapping_add(1) ^ client_share[1184 + i];
+            }
+            Ok(())
         }
     }
 
@@ -1568,5 +1835,162 @@ mod tests {
             Err(TlsError::Alert(ALERT_BAD_CERTIFICATE))
         );
         assert!(!server.is_complete());
+    }
+
+    fn run_full_handshake(cc: &mut MockCrypto, sc: &mut MockCrypto) -> (TlsEngine, TlsEngine) {
+        let c_cert = cc.cert("glassact-viewer");
+        let s_cert = sc.cert("glassact-host");
+        let mut client = TlsEngine::new(TlsConfig {
+            role: Role::Client,
+            alpns: vec![b"glassact-2".to_vec()],
+            cert_der: c_cert,
+            require_client_auth: false,
+            server_name: None,
+            local_tp: TransportParams::glassact(1232),
+        });
+        let mut server = TlsEngine::new(TlsConfig {
+            role: Role::Server,
+            alpns: vec![b"glassact-2".to_vec()],
+            cert_der: s_cert,
+            require_client_auth: true,
+            server_name: None,
+            local_tp: TransportParams::glassact(1232),
+        });
+        client.start_client(cc).unwrap();
+        let ch = client.take_tx(Level::Initial);
+        server.read(Level::Initial, &ch, sc, &mut |_, _| true).unwrap();
+        assert!(!server.seen_hrr, "expected 1-RTT without HelloRetryRequest");
+        let sh = server.take_tx(Level::Initial);
+        let s_hs = server.take_tx(Level::Handshake);
+        let s_hs_sec = server.take_handshake_secrets().unwrap();
+        let s_ap_sec = server.take_app_secrets().unwrap();
+
+        client.read(Level::Initial, &sh, cc, &mut |_, _| true).unwrap();
+        assert_eq!(client.take_handshake_secrets().unwrap(), s_hs_sec);
+        client.read(Level::Handshake, &s_hs, cc, &mut |_, _| true).unwrap();
+        assert!(client.is_complete());
+        assert_eq!(client.take_app_secrets().unwrap(), s_ap_sec);
+
+        let c_hs = client.take_tx(Level::Handshake);
+        server.read(Level::Handshake, &c_hs, sc, &mut |_, _| true).unwrap();
+        assert!(server.is_complete());
+        (client, server)
+    }
+
+    #[test]
+    fn hybrid_pq_negotiates_x25519_mlkem768_and_falls_back_to_secp256r1_in_one_rtt() {
+        // 1. PQ client <-> PQ server: negotiates X25519MLKEM768 (0x11ec) in 1-RTT.
+        let mut cc = MockCrypto::with_pq(11, 0x11);
+        let mut sc = MockCrypto::with_pq(12, 0x22);
+        let (c, s) = run_full_handshake(&mut cc, &mut sc);
+        assert_eq!(c.negotiated_group(), GROUP_X25519_MLKEM768);
+        assert_eq!(s.negotiated_group(), GROUP_X25519_MLKEM768);
+
+        // 2. PQ client <-> classical-only server (older release / macOS 14–15):
+        //    falls back to secp256r1 in 1-RTT (no HRR!) because CH1 carries both shares.
+        let mut cc = MockCrypto::with_pq(13, 0x33);
+        let mut sc = MockCrypto::new(14, 0x44);
+        let (c, s) = run_full_handshake(&mut cc, &mut sc);
+        assert_eq!(c.negotiated_group(), GROUP_SECP256R1);
+        assert_eq!(s.negotiated_group(), GROUP_SECP256R1);
+
+        // 3. Classical-only client <-> PQ server: negotiates secp256r1 in 1-RTT.
+        let mut cc = MockCrypto::new(15, 0x55);
+        let mut sc = MockCrypto::with_pq(16, 0x66);
+        let (c, s) = run_full_handshake(&mut cc, &mut sc);
+        assert_eq!(c.negotiated_group(), GROUP_SECP256R1);
+        assert_eq!(s.negotiated_group(), GROUP_SECP256R1);
+    }
+
+    #[test]
+    fn pq_server_requests_hrr_when_client_advertises_pq_group_without_share() {
+        let mut cc = MockCrypto::with_pq(21, 0x21);
+        let mut sc = MockCrypto::with_pq(22, 0x22);
+        let c_cert = cc.cert("glassact-viewer");
+        let s_cert = sc.cert("glassact-host");
+        let mut server = TlsEngine::new(TlsConfig {
+            role: Role::Server,
+            alpns: vec![b"glassact-2".to_vec()],
+            cert_der: s_cert,
+            require_client_auth: true,
+            server_name: None,
+            local_tp: TransportParams::glassact(1232),
+        });
+        let mut client = TlsEngine::new(TlsConfig {
+            role: Role::Client,
+            alpns: vec![b"glassact-2".to_vec()],
+            cert_der: c_cert,
+            require_client_auth: false,
+            server_name: None,
+            local_tp: TransportParams::glassact(1232),
+        });
+
+        // CH1 offers X25519MLKEM768 + secp256r1 in supported_groups, but only x25519 in key_share.
+        let mut exts = Vec::new();
+        push_ext(&mut exts, EXT_SUPPORTED_VERSIONS, &[2, 0x03, 0x04]);
+        push_ext(&mut exts, EXT_SUPPORTED_GROUPS, &[0, 4, 0x11, 0xec, 0x00, 0x17]);
+        push_ext(&mut exts, EXT_SIGNATURE_ALGORITHMS, &[0, 2, 0x04, 0x03]);
+        push_ext(
+            &mut exts,
+            EXT_ALPN,
+            &[0, 11, 10, b'g', b'l', b'a', b's', b's', b'a', b'c', b't', b'-', b'2'],
+        );
+        let mut ks = Vec::new();
+        push_u16(&mut ks, 36);
+        push_u16(&mut ks, 0x001d);
+        push_u16(&mut ks, 32);
+        ks.extend_from_slice(&[0xbb; 32]);
+        push_ext(&mut exts, EXT_KEY_SHARE, &ks);
+        push_ext(
+            &mut exts,
+            EXT_QUIC_TRANSPORT_PARAMETERS,
+            &TransportParams::glassact(1232).encode(false),
+        );
+
+        let mut ch1_body = Vec::new();
+        push_u16(&mut ch1_body, LEGACY_VERSION);
+        ch1_body.extend_from_slice(&[0x77; 32]);
+        ch1_body.push(0);
+        push_u16(&mut ch1_body, 2);
+        push_u16(&mut ch1_body, TLS_AES_128_GCM_SHA256);
+        ch1_body.extend_from_slice(&[1, 0]);
+        push_u16(&mut ch1_body, exts.len() as u16);
+        ch1_body.extend_from_slice(&exts);
+        let ch1 = wrap_handshake(HT_CLIENT_HELLO, &ch1_body);
+
+        client.transcript.update(&ch1);
+        client.state = State::ClientWaitServerHello;
+
+        server.read(Level::Initial, &ch1, &mut sc, &mut |_, _| true).unwrap();
+        assert!(server.seen_hrr);
+        let hrr = server.take_tx(Level::Initial);
+
+        // Client answers HRR with CH2 containing ONLY the X25519MLKEM768 key_share.
+        client.read(Level::Initial, &hrr, &mut cc, &mut |_, _| true).unwrap();
+        assert!(client.seen_hrr);
+        let ch2 = client.take_tx(Level::Initial);
+
+        server.read(Level::Initial, &ch2, &mut sc, &mut |_, _| true).unwrap();
+        let sh = server.take_tx(Level::Initial);
+        let s_hs = server.take_tx(Level::Handshake);
+        let s_hs_sec = server.take_handshake_secrets().unwrap();
+        let s_ap_sec = server.take_app_secrets().unwrap();
+
+        client.read(Level::Initial, &sh, &mut cc, &mut |_, _| true).unwrap();
+        assert_eq!(client.take_handshake_secrets().unwrap(), s_hs_sec);
+        client.read(Level::Handshake, &s_hs, &mut cc, &mut |_, _| true).unwrap();
+        assert!(client.is_complete());
+        assert_eq!(client.take_app_secrets().unwrap(), s_ap_sec);
+        server
+            .read(
+                Level::Handshake,
+                &client.take_tx(Level::Handshake),
+                &mut sc,
+                &mut |_, _| true,
+            )
+            .unwrap();
+        assert!(server.is_complete());
+        assert_eq!(client.negotiated_group(), GROUP_X25519_MLKEM768);
+        assert_eq!(server.negotiated_group(), GROUP_X25519_MLKEM768);
     }
 }

@@ -1305,8 +1305,10 @@ protocol GlassActTransport: AnyObject {
 ```
 
 **`QUICTransport`** (`rust/quic`, linked via `GlassActQUICC` / `libglassact_rust.a`,
-over POSIX UDP sockets, keeping asymmetric P-256 ECDH/ECDSA on Apple CryptoKit +
-Security.framework so Secure Enclave and keychain identities stay native).
+over POSIX UDP sockets, keeping asymmetric crypto — hybrid post-quantum
+`X25519MLKEM768` (`0x11ec`) on macOS 26+ / iPadOS 26+, classical P-256 ECDH, and
+P-256 ECDSA — on Apple CryptoKit + Security.framework so Secure Enclave and
+keychain identities stay native).
 Negotiation is additive (§12):
 - **One connection (`glassact-2` ALPN, default between new peers):** a single QUIC v1
   connection on `port` (default 4433) carries everything:
@@ -1598,10 +1600,20 @@ Open work is in GitHub issues (labels: `performance`, `security`, `research`,
 ## 13. Security model
 
 **Encryption:** always on, with no way to turn it off.
-- QUIC is the only network transport, and QUIC requires TLS 1.3.
+- QUIC is the only network transport, and QUIC requires TLS 1.3
+  (`TLS_AES_128_GCM_SHA256`, with automatic RFC 9001 §6 1-RTT key updates before
+  the $2^{23}$-packet confidentiality limit).
+- **Post-quantum key exchange:** on macOS 26+ and iPadOS 26+, both client and
+  host prefer hybrid **X25519MLKEM768** (IANA group `0x11ec`,
+  `draft-ietf-tls-ecdhe-mlkem`, FIPS 203 ML-KEM-768 + X25519 via Apple
+  CryptoKit) to protect recorded traffic against harvest-now, decrypt-later
+  quantum adversaries. Clients send both an `X25519MLKEM768` key share and a
+  `secp256r1` key share in `ClientHello`, so peers running older Glass Act
+  releases or macOS 14.4–15.x automatically fall back to classical `secp256r1`
+  in 1-RTT without a `HelloRetryRequest`.
 - That covers the control stream, the video stream and the pixel datagrams.
   QUIC datagrams get the same packet protection as streams.
-- Both tunnels run full mutual TLS.
+- Both tunnels (and one-connection `glassact-2`) run full mutual TLS.
 - Certificates travel after the handshake is encrypted, so a passive observer
   can't tell which Viewer key is connecting.
 

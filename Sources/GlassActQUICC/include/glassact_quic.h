@@ -14,6 +14,12 @@ extern "C" {
 #define GQ_CLOSE_PEER 2u
 #define GQ_CLOSE_IDLE_TIMEOUT 3u
 
+#define GQ_GROUP_SECP256R1 0x0017u
+#define GQ_GROUP_X25519_MLKEM768 0x11ecu
+#define GQ_X25519_MLKEM768_CLIENT_SHARE_LEN 1216u
+#define GQ_X25519_MLKEM768_SERVER_SHARE_LEN 1120u
+#define GQ_X25519_MLKEM768_SHARED_LEN 64u
+
 typedef struct gq_conn gq_conn_t;
 
 typedef struct {
@@ -31,6 +37,11 @@ typedef struct {
                         const uint8_t *key_id,
                         const char *cn, size_t cn_len,
                         const uint8_t *alpn, size_t alpn_len);
+    /// Optional hybrid post-quantum X25519MLKEM768 (0x11ec) callbacks; leave NULL for secp256r1 only.
+    bool (*pq_client_generate)(void *ctx, uint8_t *share_out);
+    bool (*pq_client_decapsulate)(void *ctx, const uint8_t *server_share, uint8_t *secret_out);
+    bool (*pq_server_encapsulate)(void *ctx, const uint8_t *client_share,
+                                  uint8_t *share_out, uint8_t *secret_out);
 } gq_callbacks_t;
 
 typedef struct {
@@ -75,6 +86,7 @@ bool gq_is_closed(const gq_conn_t *conn);
 gq_close_info_t gq_close_info(const gq_conn_t *conn,
                               char *reason_out, size_t reason_cap, size_t *reason_len);
 size_t gq_negotiated_alpn(const gq_conn_t *conn, uint8_t *out, size_t out_cap);
+uint16_t gq_negotiated_group(const gq_conn_t *conn);
 bool gq_peer_cert(const gq_conn_t *conn,
                   uint8_t *key_id_out,
                   char *cn_out, size_t cn_cap, size_t *cn_len);

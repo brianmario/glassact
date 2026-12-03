@@ -5,7 +5,9 @@
 use crate::conn::{ClientConfig, CloseReason, Connection, PeerVerifyFn, ServerConfig, StreamPriority, peek_dcid};
 use crate::crypto::aes;
 use crate::recovery::DeliveryRate;
-use crate::tls::{Crypto, CryptoError};
+use crate::tls::{
+    Crypto, CryptoError, X25519_MLKEM768_CLIENT_SHARE_LEN, X25519_MLKEM768_SERVER_SHARE_LEN, X25519_MLKEM768_SHARED_LEN,
+};
 use crate::transport_params::TransportParams;
 use crate::x509::PeerCert;
 use core::ffi::{c_char, c_void};
@@ -31,6 +33,11 @@ pub struct GqCallbacks {
     pub verify: Option<unsafe extern "C" fn(*mut c_void, *const u8, *const u8, usize, *const u8, usize) -> bool>,
     pub verify_peer:
         Option<unsafe extern "C" fn(*mut c_void, *const u8, *const c_char, usize, *const u8, usize) -> bool>,
+    /// Optional hybrid post-quantum `X25519MLKEM768` (`0x11ec`) callbacks. When any is null,
+    /// the connection falls back to classical `secp256r1` (`0x0017`).
+    pub pq_client_generate: Option<unsafe extern "C" fn(*mut c_void, *mut u8) -> bool>,
+    pub pq_client_decapsulate: Option<unsafe extern "C" fn(*mut c_void, *const u8, *mut u8) -> bool>,
+    pub pq_server_encapsulate: Option<unsafe extern "C" fn(*mut c_void, *const u8, *mut u8, *mut u8) -> bool>,
 }
 
 #[repr(C)]
@@ -143,6 +150,62 @@ impl Crypto for CCrypto {
                 sig.as_ptr(),
                 sig.len(),
             )
+        }
+    }
+
+    fn supports_x25519_mlkem768(&self) -> bool {
+        self.cb.pq_client_generate.is_some()
+            && self.cb.pq_client_decapsulate.is_some()
+            && self.cb.pq_server_encapsulate.is_some()
+    }
+
+    fn pq_client_generate(
+        &mut self,
+        share_out: &mut [u8; X25519_MLKEM768_CLIENT_SHARE_LEN],
+    ) -> Result<(), CryptoError> {
+        let f = self.cb.pq_client_generate.ok_or(CryptoError)?;
+        // SAFETY: `share_out` is 1216 writable bytes.
+        if unsafe { f(self.shared.ctx, share_out.as_mut_ptr()) } {
+            Ok(())
+        } else {
+            Err(CryptoError)
+        }
+    }
+
+    fn pq_client_decapsulate(
+        &mut self,
+        server_share: &[u8; X25519_MLKEM768_SERVER_SHARE_LEN],
+        secret_out: &mut [u8; X25519_MLKEM768_SHARED_LEN],
+    ) -> Result<(), CryptoError> {
+        let f = self.cb.pq_client_decapsulate.ok_or(CryptoError)?;
+        // SAFETY: `server_share` is 1120 readable bytes and `secret_out` is 64 writable bytes.
+        if unsafe { f(self.shared.ctx, server_share.as_ptr(), secret_out.as_mut_ptr()) } {
+            Ok(())
+        } else {
+            Err(CryptoError)
+        }
+    }
+
+    fn pq_server_encapsulate(
+        &mut self,
+        client_share: &[u8; X25519_MLKEM768_CLIENT_SHARE_LEN],
+        share_out: &mut [u8; X25519_MLKEM768_SERVER_SHARE_LEN],
+        secret_out: &mut [u8; X25519_MLKEM768_SHARED_LEN],
+    ) -> Result<(), CryptoError> {
+        let f = self.cb.pq_server_encapsulate.ok_or(CryptoError)?;
+        // SAFETY: `client_share` is 1216 readable bytes, `share_out` is 1120 writable bytes,
+        // and `secret_out` is 64 writable bytes.
+        if unsafe {
+            f(
+                self.shared.ctx,
+                client_share.as_ptr(),
+                share_out.as_mut_ptr(),
+                secret_out.as_mut_ptr(),
+            )
+        } {
+            Ok(())
+        } else {
+            Err(CryptoError)
         }
     }
 }
@@ -448,6 +511,15 @@ pub unsafe extern "C" fn gq_negotiated_alpn(conn: *const GqConn, out: *mut u8, o
         unsafe { slice::from_raw_parts_mut(out, n) }.copy_from_slice(&alpn[..n]);
     }
     alpn.len()
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gq_negotiated_group(conn: *const GqConn) -> u16 {
+    if conn.is_null() {
+        return 0;
+    }
+    // SAFETY: `conn` is valid.
+    unsafe { &(*conn).0 }.negotiated_group()
 }
 
 #[unsafe(no_mangle)]

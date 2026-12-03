@@ -723,6 +723,12 @@ impl<C: Controller> Connection<C> {
         self.handshake.as_ref().and_then(|h| h.tls.negotiated_alpn())
     }
 
+    /// Negotiated TLS 1.3 key exchange group (`GROUP_X25519_MLKEM768` or `GROUP_SECP256R1`),
+    /// or `0` before ServerHello.
+    pub fn negotiated_group(&self) -> u16 {
+        self.handshake.as_ref().map_or(0, |h| h.tls.negotiated_group())
+    }
+
     pub fn peer_cert(&self) -> Option<&PeerCert> {
         self.handshake.as_ref().and_then(|h| h.tls.peer_cert())
     }
@@ -1925,10 +1931,23 @@ impl<C: Controller> Connection<C> {
         let mut included_init_pad = false;
 
         if want_init {
-            // If Initial is ack-eliciting (or client Initial), the UDP datagram must reach 1200 B.
-            // If Handshake will be coalesced right after Initial, let Handshake carry the padding
-            // so we don't needlessly fill the datagram before Handshake fits!
-            let pad_init_to = if want_hs { 0 } else { MIN_INITIAL_UDP };
+            // RFC 9000 §14.1: client Initials and ack-eliciting server Initials must reach
+            // 1200 B. When Handshake will coalesce in the same datagram, let Handshake carry
+            // the padding; if Initial data alone leaves too little room (e.g. a ~1.2 KiB
+            // X25519MLKEM768 ServerHello), pad Initial directly so the datagram never falls
+            // short of 1200 B. ACK-only server Initials aren't ack-eliciting and don't need
+            // padding (preserving the 3x anti-amplification budget on multi-packet ClientHellos).
+            let init_sp = &self.spaces[Space::Initial as usize];
+            let init_needs_pad = self.role == Role::Client || init_sp.crypto_send.has_data() || init_sp.probes > 0;
+            let init_may_leave_room = want_hs
+                && init_sp.probes == 0
+                && out.len() >= MIN_INITIAL_UDP
+                && (init_sp.crypto_send.unsent() as usize).saturating_add(224) <= out.len();
+            let pad_init_to = if !init_needs_pad || init_may_leave_room {
+                0
+            } else {
+                MIN_INITIAL_UDP
+            };
             if pad_init_to > out.len() {
                 return None; // amplification-blocked until client sends more
             }

@@ -85,6 +85,14 @@ import Testing
         #expect(clientQ.sync { client.oneConnection })
         #expect(serverQ.sync { host.negotiatedALPN } == "glassact-2")
         #expect(serverQ.sync { host.oneConnection })
+        let expectedGroup: UInt16
+        if #available(macOS 26, iOS 26, *) {
+            expectedGroup = RustQUICConnection.groupX25519MLKEM768
+        } else {
+            expectedGroup = RustQUICConnection.groupSecp256r1
+        }
+        #expect(clientQ.sync { client.negotiatedKeyExchangeGroup } == expectedGroup)
+        #expect(serverQ.sync { host.negotiatedKeyExchangeGroup } == expectedGroup)
 
         host.sendControl(Data("HELLO_V2".utf8))
         #expect(controlEchoed.wait(timeout: .now() + 5) == .success)
@@ -203,6 +211,9 @@ import Testing
         #expect(clientReady.wait(timeout: .now() + 10) == .success)
         #expect(clientQ.sync { client.negotiatedALPN } == "glassact")
         #expect(!clientQ.sync { client.oneConnection })
+        let appleHostGroup = clientQ.sync { client.negotiatedKeyExchangeGroup }
+        #expect(appleHostGroup == RustQUICConnection.groupX25519MLKEM768
+                || appleHostGroup == RustQUICConnection.groupSecp256r1)
         #expect(echoed.wait(timeout: .now() + 5) == .success)
         #expect(gotVideo.wait(timeout: .now() + 5) == .success)
         #expect(videoAcc.withLock { $0 } == Data(repeating: 0x7A, count: 32 * 1024))
@@ -327,6 +338,9 @@ import Testing
 
         #expect(serverQ.sync { host.negotiatedALPN } == "glassact")
         #expect(!serverQ.sync { host.oneConnection })
+        let appleClientGroup = serverQ.sync { host.negotiatedKeyExchangeGroup }
+        #expect(appleClientGroup == RustQUICConnection.groupX25519MLKEM768
+                || appleClientGroup == RustQUICConnection.groupSecp256r1)
 
         host.sendControl(Data("RUST_HOST_CTL".utf8))
         #expect(hostEchoed.wait(timeout: .now() + 5) == .success)
@@ -340,5 +354,67 @@ import Testing
         #expect(gotDg.wait(timeout: .now() + 5) == .success)
 
         for s in holdStreams.withLock({ let x = $0; $0 = []; return x }) { s.cancel() }
+    }
+
+    /// Hybrid post-quantum (`X25519MLKEM768`) falls back to classical `secp256r1` cleanly in both
+    /// directions so older releases and macOS 14.4–15.x Macs remain compatible.
+    @Test func postQuantumFallbackToClassicalBothWays() throws {
+        let (hostID, hostFP) = try QUICLoopbackTests.makeTestIdentity()
+        let (viewerID, viewerFP) = try QUICLoopbackTests.makeTestIdentity()
+
+        for (clientPQ, serverPQ) in [(true, false), (false, true)] {
+            let serverQ = DispatchQueue(label: "test.compat.pq.server.\(clientPQ).\(serverPQ)")
+            let clientQ = DispatchQueue(label: "test.compat.pq.client.\(clientPQ).\(serverPQ)")
+
+            let server = try QUICServer(port: 0, identity: hostID, queue: serverQ,
+                                        authorizeViewer: { $0 == viewerFP })
+            server.allowPostQuantum = serverPQ
+            defer { server.cancel() }
+
+            let listening = DispatchSemaphore(value: 0)
+            let hostReady = DispatchSemaphore(value: 0)
+            let echoed = DispatchSemaphore(value: 0)
+            let hostBox = Mutex<QUICTransport?>(nil)
+            server.onReady = { listening.signal() }
+            server.onTransport = { transport in
+                hostBox.withLock { $0 = transport }
+                transport.onControl = { data in
+                    if data == Data("PQ_FALLBACK".utf8) { echoed.signal() }
+                }
+                transport.onState = { if $0 == .ready { hostReady.signal() } }
+                transport.start()
+            }
+            server.start()
+            #expect(listening.wait(timeout: .now() + 5) == .success)
+            let port = try #require(server.port)
+
+            let client = QUICTransport.connect(host: "127.0.0.1", port: port, fingerprint: hostFP,
+                                               datagramPort: 9, identity: viewerID, queue: clientQ)
+            client.allowPostQuantum = clientPQ
+            defer { client.cancel() }
+
+            let clientReady = DispatchSemaphore(value: 0)
+            let gotDatagram = DispatchSemaphore(value: 0)
+            client.onControl = { client.sendControl($0) }
+            client.onDatagram = { data in
+                if data == Data("DG_FALLBACK".utf8) { gotDatagram.signal() }
+            }
+            client.onState = { if $0 == .ready { clientReady.signal() } }
+            client.start()
+
+            #expect(clientReady.wait(timeout: .now() + 5) == .success)
+            #expect(hostReady.wait(timeout: .now() + 5) == .success)
+            let host = try #require(hostBox.withLock { $0 })
+            defer { host.cancel() }
+
+            #expect(clientQ.sync { client.negotiatedALPN } == "glassact-2")
+            #expect(clientQ.sync { client.negotiatedKeyExchangeGroup } == RustQUICConnection.groupSecp256r1)
+            #expect(serverQ.sync { host.negotiatedKeyExchangeGroup } == RustQUICConnection.groupSecp256r1)
+
+            host.sendControl(Data("PQ_FALLBACK".utf8))
+            #expect(echoed.wait(timeout: .now() + 5) == .success)
+            for _ in 0..<10 { host.sendDatagram(Data("DG_FALLBACK".utf8)) }
+            #expect(gotDatagram.wait(timeout: .now() + 5) == .success)
+        }
     }
 }

@@ -12,9 +12,16 @@ import Security
 final class QUICCryptoContext {
     private let privateKey: SecKey?
     private var ephemeralKey: P256.KeyAgreement.PrivateKey?
+    private var ephemeralX25519Key: Curve25519.KeyAgreement.PrivateKey?
+    private var ephemeralMLKEMKey: Any?
+    private let allowPostQuantum: Bool
     private let verifyPeer: (_ keyIDHex: String, _ commonName: String, _ alpn: String) -> Bool
 
-    init(identity: SecIdentity?, verifyPeer: @escaping (_ keyIDHex: String, _ commonName: String, _ alpn: String) -> Bool) {
+    init(
+        identity: SecIdentity?,
+        allowPostQuantum: Bool = true,
+        verifyPeer: @escaping (_ keyIDHex: String, _ commonName: String, _ alpn: String) -> Bool
+    ) {
         if let identity {
             var key: SecKey?
             if SecIdentityCopyPrivateKey(identity, &key) == errSecSuccess {
@@ -25,6 +32,7 @@ final class QUICCryptoContext {
         } else {
             self.privateKey = nil
         }
+        self.allowPostQuantum = allowPostQuantum
         self.verifyPeer = verifyPeer
     }
 
@@ -59,8 +67,131 @@ final class QUICCryptoContext {
         return String(decoding: out, as: UTF8.self)
     }
 
+    @available(macOS 26, iOS 26, *)
+    private func pqClientGenerate(shareOut: UnsafeMutablePointer<UInt8>) -> Bool {
+        guard let mlkem = try? MLKEM768.PrivateKey() else { return false }
+        let x25519 = Curve25519.KeyAgreement.PrivateKey()
+        let ek = mlkem.publicKey.rawRepresentation
+        let xPub = x25519.publicKey.rawRepresentation
+        guard ek.count == 1184, xPub.count == 32 else { return false }
+        ephemeralMLKEMKey = mlkem
+        ephemeralX25519Key = x25519
+        // X25519MLKEM768 (draft-ietf-tls-ecdhe-mlkem): mlkem768_ek (1184) || x25519_pub (32).
+        ek.withUnsafeBytes { src in
+            guard let base = src.baseAddress else { return }
+            memcpy(shareOut, base, 1184)
+        }
+        xPub.withUnsafeBytes { src in
+            guard let base = src.baseAddress else { return }
+            memcpy(shareOut.advanced(by: 1184), base, 32)
+        }
+        return true
+    }
+
+    @available(macOS 26, iOS 26, *)
+    private func pqClientDecapsulate(
+        serverShare: UnsafePointer<UInt8>,
+        secretOut: UnsafeMutablePointer<UInt8>
+    ) -> Bool {
+        defer {
+            ephemeralMLKEMKey = nil
+            ephemeralX25519Key = nil
+            ephemeralKey = nil
+        }
+        guard let mlkem = ephemeralMLKEMKey as? MLKEM768.PrivateKey,
+              let x25519 = ephemeralX25519Key
+        else { return false }
+        let ct = Data(bytes: serverShare, count: 1088)
+        let peerXBytes = Data(bytes: serverShare.advanced(by: 1088), count: 32)
+        guard let kemSS = try? mlkem.decapsulate(ct),
+              let peerX = try? Curve25519.KeyAgreement.PublicKey(rawRepresentation: peerXBytes),
+              let xSS = try? x25519.sharedSecretFromKeyAgreement(with: peerX)
+        else { return false }
+        // Shared secret: mlkem768_ss (32) || x25519_ss (32).
+        var kemOK = false
+        kemSS.withUnsafeBytes { src in
+            guard src.count == 32, let base = src.baseAddress else { return }
+            memcpy(secretOut, base, 32)
+            kemOK = true
+        }
+        var xOK = false
+        xSS.withUnsafeBytes { src in
+            guard src.count == 32, let base = src.baseAddress else { return }
+            memcpy(secretOut.advanced(by: 32), base, 32)
+            xOK = true
+        }
+        return kemOK && xOK
+    }
+
+    @available(macOS 26, iOS 26, *)
+    private static func pqServerEncapsulate(
+        clientShare: UnsafePointer<UInt8>,
+        shareOut: UnsafeMutablePointer<UInt8>,
+        secretOut: UnsafeMutablePointer<UInt8>
+    ) -> Bool {
+        let ekData = Data(bytes: clientShare, count: 1184)
+        let peerXData = Data(bytes: clientShare.advanced(by: 1184), count: 32)
+        guard let ek = try? MLKEM768.PublicKey(rawRepresentation: ekData),
+              let encap = try? ek.encapsulate(),
+              encap.encapsulated.count == 1088,
+              let peerX = try? Curve25519.KeyAgreement.PublicKey(rawRepresentation: peerXData)
+        else { return false }
+        let x25519 = Curve25519.KeyAgreement.PrivateKey()
+        let xPub = x25519.publicKey.rawRepresentation
+        guard xPub.count == 32,
+              let xSS = try? x25519.sharedSecretFromKeyAgreement(with: peerX)
+        else { return false }
+        // Server key share: mlkem768_ct (1088) || x25519_pub (32).
+        encap.encapsulated.withUnsafeBytes { src in
+            guard let base = src.baseAddress else { return }
+            memcpy(shareOut, base, 1088)
+        }
+        xPub.withUnsafeBytes { src in
+            guard let base = src.baseAddress else { return }
+            memcpy(shareOut.advanced(by: 1088), base, 32)
+        }
+        // Shared secret: mlkem768_ss (32) || x25519_ss (32).
+        var kemOK = false
+        encap.sharedSecret.withUnsafeBytes { src in
+            guard src.count == 32, let base = src.baseAddress else { return }
+            memcpy(secretOut, base, 32)
+            kemOK = true
+        }
+        var xOK = false
+        xSS.withUnsafeBytes { src in
+            guard src.count == 32, let base = src.baseAddress else { return }
+            memcpy(secretOut.advanced(by: 32), base, 32)
+            xOK = true
+        }
+        return kemOK && xOK
+    }
+
     func makeCallbacks() -> gq_callbacks_t {
         let ctx = Unmanaged.passRetained(self).toOpaque()
+        let pqClientGen: (@convention(c) (UnsafeMutableRawPointer?, UnsafeMutablePointer<UInt8>?) -> Bool)?
+        let pqClientDecap: (@convention(c) (UnsafeMutableRawPointer?, UnsafePointer<UInt8>?, UnsafeMutablePointer<UInt8>?) -> Bool)?
+        let pqServerEncap: (@convention(c) (UnsafeMutableRawPointer?, UnsafePointer<UInt8>?, UnsafeMutablePointer<UInt8>?, UnsafeMutablePointer<UInt8>?) -> Bool)?
+        if allowPostQuantum, #available(macOS 26, iOS 26, *) {
+            pqClientGen = { raw, shareOut in
+                guard let raw, let shareOut else { return false }
+                let me = Unmanaged<QUICCryptoContext>.fromOpaque(raw).takeUnretainedValue()
+                return me.pqClientGenerate(shareOut: shareOut)
+            }
+            pqClientDecap = { raw, serverShare, secretOut in
+                guard let raw, let serverShare, let secretOut else { return false }
+                let me = Unmanaged<QUICCryptoContext>.fromOpaque(raw).takeUnretainedValue()
+                return me.pqClientDecapsulate(serverShare: serverShare, secretOut: secretOut)
+            }
+            pqServerEncap = { _, clientShare, shareOut, secretOut in
+                guard let clientShare, let shareOut, let secretOut else { return false }
+                return QUICCryptoContext.pqServerEncapsulate(
+                    clientShare: clientShare, shareOut: shareOut, secretOut: secretOut)
+            }
+        } else {
+            pqClientGen = nil
+            pqClientDecap = nil
+            pqServerEncap = nil
+        }
         return gq_callbacks_t(
             ctx: ctx,
             drop_ctx: { raw in
@@ -91,6 +222,8 @@ final class QUICCryptoContext {
                 let me = Unmanaged<QUICCryptoContext>.fromOpaque(raw).takeUnretainedValue()
                 guard let priv = me.ephemeralKey else { return false }
                 me.ephemeralKey = nil
+                me.ephemeralMLKEMKey = nil
+                me.ephemeralX25519Key = nil
                 let peerData = Data(bytes: peerPub, count: 65)
                 guard let peerKey = try? P256.KeyAgreement.PublicKey(x963Representation: peerData),
                       let shared = try? priv.sharedSecretFromKeyAgreement(with: peerKey)
@@ -145,7 +278,10 @@ final class QUICCryptoContext {
                     proto = ""
                 }
                 return me.verifyPeer(hex, commonName, proto)
-            }
+            },
+            pq_client_generate: pqClientGen,
+            pq_client_decapsulate: pqClientDecap,
+            pq_server_encapsulate: pqServerEncap
         )
     }
 }
@@ -577,6 +713,7 @@ final class RustQUICConnection: @unchecked Sendable {
         identity: SecIdentity?,
         serverName: String?,
         idleTimeoutMS: UInt64 = UInt64(QUICTransport.idleTimeoutMS),
+        allowPostQuantum: Bool = true,
         peerAddress: UDPAddress,
         queue: DispatchQueue,
         socket: UDPSocket,
@@ -585,7 +722,8 @@ final class RustQUICConnection: @unchecked Sendable {
         let alpnsWire = QUICCryptoContext.encodeALPNs(alpns)
         let certDER = QUICCryptoContext.certificateDER(of: identity)
         let sniBytes = serverName.map { Array($0.utf8) } ?? []
-        let cryptoCtx = QUICCryptoContext(identity: identity, verifyPeer: verifyPeer)
+        let cryptoCtx = QUICCryptoContext(
+            identity: identity, allowPostQuantum: allowPostQuantum, verifyPeer: verifyPeer)
         let callbacks = cryptoCtx.makeCallbacks()
 
         let ptr: OpaquePointer? = alpnsWire.withUnsafeBufferPointer { alpnBuf in
@@ -621,6 +759,7 @@ final class RustQUICConnection: @unchecked Sendable {
         identity: SecIdentity,
         requireClientAuth: Bool,
         idleTimeoutMS: UInt64 = UInt64(QUICTransport.idleTimeoutMS),
+        allowPostQuantum: Bool = true,
         peerAddress: UDPAddress,
         queue: DispatchQueue,
         socket: UDPSocket,
@@ -629,7 +768,8 @@ final class RustQUICConnection: @unchecked Sendable {
         let alpnsWire = QUICCryptoContext.encodeALPNs(alpns)
         let certDER = QUICCryptoContext.certificateDER(of: identity)
         guard !certDER.isEmpty else { return nil }
-        let cryptoCtx = QUICCryptoContext(identity: identity, verifyPeer: verifyPeer)
+        let cryptoCtx = QUICCryptoContext(
+            identity: identity, allowPostQuantum: allowPostQuantum, verifyPeer: verifyPeer)
         let callbacks = cryptoCtx.makeCallbacks()
 
         let ptr: OpaquePointer? = alpnsWire.withUnsafeBufferPointer { alpnBuf in
@@ -694,6 +834,25 @@ final class RustQUICConnection: @unchecked Sendable {
         }
         guard n > 0 else { return nil }
         return String(decoding: buf.prefix(min(n, buf.count)), as: UTF8.self)
+    }
+
+    static let groupSecp256r1 = UInt16(GQ_GROUP_SECP256R1)
+    static let groupX25519MLKEM768 = UInt16(GQ_GROUP_X25519_MLKEM768)
+
+    /// TLS 1.3 NamedGroup codepoint negotiated for key exchange (`0x11ec` = X25519MLKEM768,
+    /// `0x0017` = secp256r1, `0` before negotiation).
+    var negotiatedGroup: UInt16 {
+        guard let raw else { return 0 }
+        return gq_negotiated_group(raw)
+    }
+
+    static func groupName(_ group: UInt16) -> String {
+        switch group {
+        case groupX25519MLKEM768: return "X25519MLKEM768"
+        case groupSecp256r1: return "secp256r1"
+        case 0: return "none"
+        default: return String(format: "0x%04x", group)
+        }
     }
 
     var peerCertificate: QUICTransport.PeerCertificate? {

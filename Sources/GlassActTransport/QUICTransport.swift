@@ -10,8 +10,10 @@ public import Security
 //
 // Glass Act runs its own sans-IO QUIC v1 + TLS 1.3 transport (`rust/quic`,
 // linked via `GlassActQUICC` / `libglassact_rust.a`) over POSIX UDP sockets,
-// keeping asymmetric P-256 ECDH/ECDSA on Apple CryptoKit + Security.framework
-// (so Secure Enclave and keychain identities stay native).
+// keeping asymmetric crypto (`X25519MLKEM768` hybrid post-quantum key exchange
+// on macOS 26+ / iPadOS 26+, classical P-256 ECDH fallback, and P-256 ECDSA)
+// on Apple CryptoKit + Security.framework (so Secure Enclave and keychain
+// identities stay native).
 //
 // Negotiation is additive (DESIGN §12):
 //   - New peers negotiate ALPN `glassact-2` on `port`: **one QUIC connection**
@@ -124,6 +126,8 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
 
     /// Negotiated ALPN once established (`queue` only; internal for tests).
     var negotiatedALPN: String? { controlConn?.negotiatedALPN }
+    /// Negotiated TLS 1.3 key-exchange NamedGroup once established (`queue` only; internal for tests).
+    var negotiatedKeyExchangeGroup: UInt16 { controlConn?.negotiatedGroup ?? 0 }
 
     // Path RTT updated on every ACK from `rust/quic`'s RFC 9002 recovery estimator.
     private let rttSmoothedUS = Atomic<UInt64>(0)
@@ -190,6 +194,8 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
     var dialDatagramHost: String?
     /// Tests: force legacy two-tunnel ALPN `"glassact"` even when the peer supports `"glassact-2"`.
     var forceLegacyTwoTunnel = false
+    /// Tests: disable hybrid post-quantum `X25519MLKEM768` to exercise classical `secp256r1` fallback.
+    var allowPostQuantum = true
     private var pinnedFingerprint: String = ""
     private var clientIdentity: SecIdentity?
     private let observedHost = ObservedFingerprint()
@@ -639,6 +645,7 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
             alpns: alpns,
             identity: clientIdentity,
             serverName: sni,
+            allowPostQuantum: allowPostQuantum,
             peerAddress: address,
             queue: queue,
             socket: socket,
@@ -657,7 +664,7 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
         conn.onEstablished = { [weak self] in
             guard let self, !self.finished else { return }
             let alpn = conn.negotiatedALPN
-            quicDebug("viewer control established, alpn=\(alpn ?? "none")")
+            quicDebug("viewer control established, alpn=\(alpn ?? "none") kex=\(RustQUICConnection.groupName(conn.negotiatedGroup))")
             if alpn == Self.oneConnALPN {
                 self.oneConnection = true
                 let maxDg = conn.maxDatagramPayload
@@ -741,6 +748,7 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
             alpns: [Self.alpn],
             identity: clientIdentity,
             serverName: sni,
+            allowPostQuantum: allowPostQuantum,
             peerAddress: address,
             queue: queue,
             socket: socket,
@@ -1062,6 +1070,8 @@ public final class QUICServer: @unchecked Sendable {
     private let queue: DispatchQueue
     private let authorize: (@Sendable (QUICTransport.PeerCertificate) -> Bool)?
     private let signIn: SignInHandler?
+    /// Tests: disable hybrid post-quantum `X25519MLKEM768` to exercise classical `secp256r1` fallback.
+    var allowPostQuantum = true
 
     private let boundControlPort = Atomic<Int>(0)
     private let boundDatagramPort = Atomic<Int>(0)
@@ -1287,6 +1297,7 @@ public final class QUICServer: @unchecked Sendable {
             alpns: alpns,
             identity: identity,
             requireClientAuth: authorize != nil,
+            allowPostQuantum: allowPostQuantum,
             peerAddress: from,
             queue: queue,
             socket: socket,
@@ -1307,7 +1318,7 @@ public final class QUICServer: @unchecked Sendable {
         conn.onEstablished = { [weak self] in
             guard let self, let readyEntry = self.classifying.removeValue(forKey: id) else { return }
             let alpn = conn.negotiatedALPN
-            quicDebug("server: control connection established, alpn=\(alpn ?? "none")")
+            quicDebug("server: control connection established, alpn=\(alpn ?? "none") kex=\(RustQUICConnection.groupName(conn.negotiatedGroup))")
             switch alpn {
             case QUICTransport.oneConnALPN?:
                 self.adoptSession(readyEntry, oneConnection: true)
@@ -1357,6 +1368,7 @@ public final class QUICServer: @unchecked Sendable {
             alpns: [QUICTransport.alpn],
             identity: identity,
             requireClientAuth: authorize != nil,
+            allowPostQuantum: allowPostQuantum,
             peerAddress: from,
             queue: queue,
             socket: socket,

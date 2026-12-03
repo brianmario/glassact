@@ -21,8 +21,10 @@ committed to.
   AES-128-GCM and header protection, the one cipher suite offered (`TLS_AES_128_GCM_SHA256`).
   A scalar reference stays for the tests; at run time the stack refuses to start without the
   instructions, so no table-based AES ever runs on secrets.
-- **Asymmetric crypto stays Apple's**, through callbacks the Swift side provides: P-256 ECDH, and
-  ECDSA signing with the Secure Enclave key (it can't leave Security.framework), and verifying.
+- **Asymmetric crypto stays Apple's**, through callbacks the Swift side provides: hybrid
+  post-quantum `X25519MLKEM768` (`0x11ec`, ML-KEM-768 + X25519 via CryptoKit on macOS 26+ /
+  iPadOS 26+), classical P-256 ECDH fallback (`secp256r1`), and ECDSA signing with the Secure
+  Enclave key (it can't leave Security.framework), and verifying.
 
 ## Gates, in order
 
@@ -74,7 +76,8 @@ Each gate is a go/no-go; the next starts only if this one passes.
    - **Implemented (2026-11-29):** QUIC v1 Initial/Handshake/1-RTT packet spaces, coalesced packets,
      CRYPTO frames, transport parameters (RFC 9000 §18.2 + RFC 9221 `max_datagram_frame_size`),
      connection & stream flow control (`MAX_DATA` / `MAX_STREAM_DATA`), peer CID tracking, TLS 1.3
-     (`TLS_AES_128_GCM_SHA256`, `secp256r1` with `HelloRetryRequest`, `ecdsa_secp256r1_sha256`),
+     (`TLS_AES_128_GCM_SHA256`, `X25519MLKEM768` (`0x11ec`) hybrid post-quantum key exchange with
+     1-RTT `secp256r1` fallback and `HelloRetryRequest`, `ecdsa_secp256r1_sha256`),
      mutual auth with X.509 P-256 SPKI key IDs (§13) over caller `Crypto` callbacks, RFC 9001 §6 key
      updates (automatic before 2^23 packets + explicit + peer-initiated), and a 5-case both-ways
      interop oracle (`tests/interop/oracle.swift` + `examples/interop.rs`) passing against Apple's
