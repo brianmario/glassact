@@ -247,11 +247,11 @@ final class ViewerSettings {
         }
     }
 
-    /// Opt in to release candidates in Sparkle (Settings › Updates).
-    var includePrereleases: Bool = AppUpdater.includePrereleases {
+    /// Pre-release update channel preference in Sparkle (Settings › Updates).
+    var updateChannel: UpdateChannel.Preference = AppUpdater.preference {
         didSet {
-            guard includePrereleases != oldValue else { return }
-            AppUpdater.includePrereleases = includePrereleases
+            guard updateChannel != oldValue else { return }
+            AppUpdater.preference = updateChannel
         }
     }
 }

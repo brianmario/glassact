@@ -213,15 +213,15 @@ struct SettingsView: View {
             }
 
             Section {
-                Toggle("Include pre-release updates", isOn: $settings.includePrereleases)
+                Picker("Pre-release updates", selection: $settings.updateChannel) {
+                    Text("Off").tag(UpdateChannel.Preference.regular)
+                    Text("Until Next Full Release").tag(UpdateChannel.Preference.prereleaseOnce)
+                    Text("Always").tag(UpdateChannel.Preference.prerelease)
+                }
             } header: {
                 Text("Updates")
             } footer: {
-                Text(AppUpdater.isRunningPrerelease
-                     ? "You’re running a pre-release build. Even with this off, Glass Act Viewer keeps updating "
-                        + "to newer pre-releases until the next full release, then returns to regular releases."
-                     : "Offer release candidates before full releases. Turn this off anytime to return to regular "
-                        + "releases once the next full release is out.")
+                Text(Self.updatesFooter(for: settings.updateChannel))
                     .settingsFooter()
             }
         }
@@ -241,7 +241,22 @@ struct SettingsView: View {
     private func reload() {
         hosts = knownHosts.all
         permissions.refresh()
+        settings.updateChannel = AppUpdater.preference
         copied = false
+    }
+
+    private static func updatesFooter(for preference: UpdateChannel.Preference) -> String {
+        switch preference {
+        case .regular:
+            AppUpdater.isRunningPrerelease
+                ? "Only full releases will be offered. Glass Act Viewer will stay on this pre-release until "
+                    + "the next full release is out."
+                : "Only full releases are offered."
+        case .prereleaseOnce:
+            "Offers release candidates until the next full release ships, then switches back to Off."
+        case .prerelease:
+            "Offers release candidates before every full release."
+        }
     }
 
     private func forget(_ entry: (key: String, fingerprint: String)) {

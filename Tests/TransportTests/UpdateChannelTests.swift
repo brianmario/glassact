@@ -10,14 +10,84 @@ import GlassActTransport
         #expect(!UpdateChannel.isPrerelease(shortVersion: ""))
     }
 
-    @Test func allowedChannelsFollowSettingOrRunningPrerelease() {
-        #expect(UpdateChannel.allowedChannels(currentShortVersion: "26.12.0", includePrereleases: false).isEmpty)
-        #expect(UpdateChannel.allowedChannels(currentShortVersion: "26.12.0", includePrereleases: true) == ["prerelease"])
-        #expect(UpdateChannel.allowedChannels(currentShortVersion: "26.12.1-rc1", includePrereleases: false) == ["prerelease"])
-        #expect(UpdateChannel.allowedChannels(currentShortVersion: "26.12.1-rc1", includePrereleases: true) == ["prerelease"])
+    @Test func unsetPreferenceDefaultsToPrereleaseOnceOnRCAndRegularOnStable() {
+        #expect(UpdateChannel.resolvedPreference(
+            stored: nil,
+            currentShortVersion: "26.12.0",
+            currentBuildVersion: "202612011539"
+        ) == .regular)
+        #expect(UpdateChannel.resolvedPreference(
+            stored: nil,
+            currentShortVersion: "26.12.1-rc2",
+            currentBuildVersion: "202612022220"
+        ) == .prereleaseOnce)
     }
 
-    @Test func oneOffRCUserUpdatesToNewerRCWhenNoNewerStableExists() {
+    @Test func legacyIncludePrereleasesMigratesToAlwaysWhenTrue() {
+        #expect(UpdateChannel.resolvedPreference(
+            stored: nil,
+            legacyIncludePrereleases: true,
+            currentShortVersion: "26.12.0",
+            currentBuildVersion: "202612011539"
+        ) == .prerelease)
+        #expect(UpdateChannel.resolvedPreference(
+            stored: nil,
+            legacyIncludePrereleases: true,
+            currentShortVersion: "26.12.1-rc2",
+            currentBuildVersion: "202612022220"
+        ) == .prerelease)
+        // Explicit choice always supersedes the legacy boolean.
+        #expect(UpdateChannel.resolvedPreference(
+            stored: .regular,
+            legacyIncludePrereleases: true,
+            currentShortVersion: "26.12.1-rc2",
+            currentBuildVersion: "202612022220"
+        ) == .regular)
+    }
+
+    @Test func explicitRegularOnRCStopsFollowingPrereleases() {
+        let pref = UpdateChannel.resolvedPreference(
+            stored: .regular,
+            currentShortVersion: "26.12.1-rc2",
+            currentBuildVersion: "202612022220"
+        )
+        #expect(pref == .regular)
+        #expect(UpdateChannel.allowedChannels(for: pref).isEmpty)
+    }
+
+    @Test func explicitPrereleaseOnceArmedOnStableStaysArmedUntilNewerFullRelease() {
+        // Armed while running 26.12.0: stays armed on 26.12.0 across restarts.
+        #expect(UpdateChannel.resolvedPreference(
+            stored: .prereleaseOnce,
+            armedBuildVersion: "202612011539",
+            currentShortVersion: "26.12.0",
+            currentBuildVersion: "202612011539"
+        ) == .prereleaseOnce)
+
+        // Updates to 26.12.1-rc1: still armed while on any pre-release.
+        #expect(UpdateChannel.resolvedPreference(
+            stored: .prereleaseOnce,
+            armedBuildVersion: "202612011539",
+            currentShortVersion: "26.12.1-rc1",
+            currentBuildVersion: "202612021600"
+        ) == .prereleaseOnce)
+
+        // Updates to 26.12.1 (newer full release): graduates back to .regular.
+        #expect(UpdateChannel.resolvedPreference(
+            stored: .prereleaseOnce,
+            armedBuildVersion: "202612011539",
+            currentShortVersion: "26.12.1",
+            currentBuildVersion: "202612041200"
+        ) == .regular)
+    }
+
+    @Test func allowedChannelsMatchResolvedPreferenceDirectly() {
+        #expect(UpdateChannel.allowedChannels(for: .regular).isEmpty)
+        #expect(UpdateChannel.allowedChannels(for: .prereleaseOnce) == ["prerelease"])
+        #expect(UpdateChannel.allowedChannels(for: .prerelease) == ["prerelease"])
+    }
+
+    @Test func prereleaseOnceUpdatesToNewerRCWhenNoNewerStableExists() {
         let feed: [UpdateChannel.Candidate] = [
             .init(buildVersion: "202612011539", shortVersion: "26.12.0", channel: nil),
             .init(buildVersion: "202612031000", shortVersion: "26.12.1-rc2", channel: "prerelease"),
@@ -26,12 +96,17 @@ import GlassActTransport
         #expect(UpdateChannel.preferredStableIndex(
             in: feed,
             currentBuildVersion: "202612021600",
-            currentShortVersion: "26.12.1-rc1",
-            includePrereleases: false
+            preference: .prereleaseOnce
+        ) == nil)
+        // Same when armed on 26.12.0 and only a newer RC exists.
+        #expect(UpdateChannel.preferredStableIndex(
+            in: feed,
+            currentBuildVersion: "202612011539",
+            preference: .prereleaseOnce
         ) == nil)
     }
 
-    @Test func oneOffRCUserGraduatesToLatestStableEvenIfNextCycleRCExists() {
+    @Test func prereleaseOnceGraduatesToLatestStableEvenIfNextCycleRCExists() {
         let feed: [UpdateChannel.Candidate] = [
             .init(buildVersion: "202612041200", shortVersion: "26.12.1", channel: nil),
             .init(buildVersion: "202612081000", shortVersion: "26.12.2-rc1", channel: "prerelease"),
@@ -39,12 +114,11 @@ import GlassActTransport
         #expect(UpdateChannel.preferredStableIndex(
             in: feed,
             currentBuildVersion: "202612021600",
-            currentShortVersion: "26.12.1-rc1",
-            includePrereleases: false
+            preference: .prereleaseOnce
         ) == 0)
     }
 
-    @Test func oneOffRCUserPicksNewestEligibleStableRelease() {
+    @Test func prereleaseOncePicksNewestEligibleStableRelease() {
         let feed: [UpdateChannel.Candidate] = [
             .init(buildVersion: "202612041200", shortVersion: "26.12.1", channel: nil),
             .init(buildVersion: "202612061200", shortVersion: "26.12.2", channel: nil),
@@ -54,41 +128,24 @@ import GlassActTransport
         #expect(UpdateChannel.preferredStableIndex(
             in: feed,
             currentBuildVersion: "202612021600",
-            currentShortVersion: "26.12.1-rc1",
-            includePrereleases: false
+            preference: .prereleaseOnce
         ) == 1)
     }
 
-    @Test func optInUserAlwaysDefersToSparkleForNewestItemAcrossChannels() {
+    @Test func alwaysPrereleaseAndRegularNeverTriggerStableOverride() {
         let feed: [UpdateChannel.Candidate] = [
             .init(buildVersion: "202612041200", shortVersion: "26.12.1", channel: nil),
             .init(buildVersion: "202612081000", shortVersion: "26.12.2-rc1", channel: "prerelease"),
         ]
-        // With opt-in enabled, never override Sparkle so 26.12.2-rc1 is offered.
         #expect(UpdateChannel.preferredStableIndex(
             in: feed,
             currentBuildVersion: "202612021600",
-            currentShortVersion: "26.12.1-rc1",
-            includePrereleases: true
+            preference: .prerelease
         ) == nil)
         #expect(UpdateChannel.preferredStableIndex(
             in: feed,
             currentBuildVersion: "202612011539",
-            currentShortVersion: "26.12.0",
-            includePrereleases: true
-        ) == nil)
-    }
-
-    @Test func stableUserNeverTriggersOverride() {
-        let feed: [UpdateChannel.Candidate] = [
-            .init(buildVersion: "202612041200", shortVersion: "26.12.1", channel: nil),
-            .init(buildVersion: "202612081000", shortVersion: "26.12.2-rc1", channel: "prerelease"),
-        ]
-        #expect(UpdateChannel.preferredStableIndex(
-            in: feed,
-            currentBuildVersion: "202612011539",
-            currentShortVersion: "26.12.0",
-            includePrereleases: false
+            preference: .regular
         ) == nil)
     }
 }
