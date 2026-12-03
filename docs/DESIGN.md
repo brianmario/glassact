@@ -1283,8 +1283,13 @@ built-in Screen Sharing (`RFBEventHelperd`): F1–F16, ⌘H, ⌘Tab, ⌘Space, �
 hardware media/brightness/volume keys, ⌘F5 when local VoiceOver is on, and
 ⌥⌘= / ⌥⌘- / ⌥⌘8 when local Zoom is on to this Mac. The tap disables itself
 whenever the session window loses focus or a local menu opens, tracks
-captured key-downs so orphan key-ups pass through, and reconciles held chord
-modifiers against the tap event's flags before sending a captured key-down.
+captured key-downs so orphan key-ups pass through, reconciles held chord
+modifiers against the tap event's flags before sending a captured key-down,
+and releases any stale chord modifier against live `NSEvent.modifierFlags` on
+captured key-up (and on every mouse/scroll/key/flags event in `CanvasView`,
+plus full `releaseHeldInput()` on focus loss, menu tracking, sheets, and
+resigning first responder) so a fast shortcut or swallowed `flagsChanged`
+release never leaves ⌘ stuck down on the Host.
 
 ---
 

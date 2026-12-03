@@ -465,6 +465,7 @@ final class CanvasView: NSView {
     override func resignFirstResponder() -> Bool {
         let ok = super.resignFirstResponder()
         if ok {
+            controller.releaseHeldInput()
             DispatchQueue.main.async { [weak self] in
                 MainActor.assumeIsolated { self?.onFirstResponderChanged?() }
             }
@@ -509,6 +510,7 @@ final class CanvasView: NSView {
     }
 
     private func sendMouse(_ event: NSEvent, kind: UInt8, button: Int) {
+        controller.releaseStaleModifiers(modifierFlags: event.modifierFlags.rawValue)
         // (a release outside the picture still goes, at the last position: dropped, the Host
         // would keep the button down)
         guard let (cx, cy) = canvasPoint(event) ?? (kind == 3 ? controller.lastInputPosition : nil) else { return }
@@ -540,6 +542,7 @@ final class CanvasView: NSView {
     /// (host posts pixel units); a wheel mouse reports lines → kind 4. Sent
     /// as lines, a trackpad swipe would scroll ~10× too far.
     override func scrollWheel(with event: NSEvent) {
+        controller.releaseStaleModifiers(modifierFlags: event.modifierFlags.rawValue)
         guard let (cx, cy) = canvasPoint(event) else { return }
         scrollRemainderX += event.scrollingDeltaX
         scrollRemainderY += event.scrollingDeltaY
@@ -566,17 +569,20 @@ final class CanvasView: NSView {
     }
 
     override func keyDown(with event: NSEvent) {
+        controller.releaseStaleModifiers(modifierFlags: event.modifierFlags.rawValue)
         controller.sendInput(kind: 5, x: Int(event.keyCode), y: 0, a: flags(event), b: 0)
     }
     override func keyUp(with event: NSEvent) {
+        controller.releaseStaleModifiers(modifierFlags: event.modifierFlags.rawValue)
         controller.sendInput(kind: 6, x: Int(event.keyCode), y: 0, a: flags(event), b: 0)
     }
     override func flagsChanged(with event: NSEvent) {
+        controller.releaseStaleModifiers(modifierFlags: event.modifierFlags.rawValue)
         guard let down = KeyModifiers.isDown(keyCode: event.keyCode, modifierFlags: event.modifierFlags.rawValue)
         else { return }
-        // System-shortcut capture may already have reconciled a chord modifier
-        // before AppKit delivered its flagsChanged event; skip duplicate downs
-        // (which the Host would stamp as autorepeat) and redundant ups.
+        // System-shortcut capture or stale-modifier reconciliation may already
+        // have updated a chord modifier; skip duplicate downs (which the Host
+        // would stamp as autorepeat) and redundant ups.
         if KeyModifiers.isChordModifier(event.keyCode) {
             let held = controller.held.keys.contains(Int(event.keyCode))
             if down == held { return }

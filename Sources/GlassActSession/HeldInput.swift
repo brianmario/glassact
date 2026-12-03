@@ -1,10 +1,15 @@
+import GlassActCore
+
 /// What a Viewer has pressed on the Host and not yet released: key codes and mouse buttons, and the
 /// last canvas position it sent. The Host's input is the system's: a key the Viewer pressed and
-/// never released stays held there. The Viewer misses a release whenever another app has the
-/// keyboard as it happens (⌘-Tab away: the switcher takes the Tab and the ⌘'s release), and then
-/// every remote click is a ⌘-click (a Dock icon reveals in Finder). So the Viewer releases what it
-/// holds when its window stops being key, and a mouse button's release always goes out, at the
-/// last position, even where the pointer has left the picture. Main thread.
+/// never released stays held there. The Viewer misses a release whenever another app, menu, or
+/// system overlay takes the release (⌘-Tab away or canceled, Spotlight, Mission Control, local
+/// menu tracking, or an async system-shortcut tap event draining after ⌘ went up), and then every
+/// remote click is a ⌘-click (a Dock icon reveals in Finder). So the Viewer releases what it holds
+/// whenever the canvas stops taking input, reconciles stale chord modifiers against live
+/// `modifierFlags` on every mouse/scroll/key event and captured shortcut release, and always sends
+/// a mouse button's release at the last position even after the pointer leaves the picture. Main
+/// thread.
 public struct HeldInput: Sendable, Equatable {
     /// An input to send (`ViewerController.sendInput`'s arguments).
     public struct Event: Sendable, Equatable {
@@ -34,6 +39,35 @@ public struct HeldInput: Sendable, Equatable {
         case 6: keys.remove(x)
         default: break
         }
+    }
+
+    /// Release any held chord modifier key (⌘, ⇧, ⌥, ⌃) that is no longer down in
+    /// `modifierFlags` (NSEvent / CGEventFlags raw layout, with or without left/right
+    /// device bits). Never synthesizes presses and leaves non-chord keys untouched.
+    public mutating func releaseStaleModifiers(modifierFlags: UInt) -> [Event] {
+        guard !keys.isEmpty else { return [] }
+        var heldChord: Set<Int> = []
+        for code in keys where code >= 0 && code <= Int(UInt16.max) && KeyModifiers.isChordModifier(UInt16(code)) {
+            heldChord.insert(code)
+        }
+        guard !heldChord.isEmpty else { return [] }
+        let active = KeyModifiers.heldChordModifiers(in: modifierFlags, existing: keys)
+        let stale = heldChord.subtracting(active).sorted()
+        guard !stale.isEmpty else { return [] }
+
+        let capsBit: UInt = modifierFlags & (1 << 16)
+        var current = heldChord
+        var out: [Event] = []
+        out.reserveCapacity(stale.count)
+        for code in stale {
+            keys.remove(code)
+            current.remove(code)
+            var bits = capsBit
+            for c in current { bits |= KeyModifiers.sideLessBit(forChordModifier: c) }
+            let flags = Int(Int32(bitPattern: KeyModifiers.forwarded(bits)))
+            out.append(Event(kind: 6, x: code, y: 0, a: flags, b: 0))
+        }
+        return out
     }
 
     /// The releases of everything held (keys first, in code order, with no modifier flags; then

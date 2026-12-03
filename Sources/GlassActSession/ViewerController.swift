@@ -225,10 +225,18 @@ public final class ViewerController: @unchecked Sendable {
     public private(set) var held = HeldInput()
 
     /// Main thread: release every key and button this Viewer holds on the Host. The app calls it as
-    /// its canvas stops taking input (its window resigns key: another app or window has the
-    /// keyboard, and would get the releases).
+    /// its canvas stops taking input (window resigns key, app resigns active, local menu opens,
+    /// sheet begins, or canvas resigns first responder).
     public func releaseHeldInput() {
         for e in held.releaseAll() { session.sendInput(kind: e.kind, x: e.x, y: e.y, a: e.a, b: e.b) }
+    }
+
+    /// Main thread: release any chord modifier (⌘/⇧/⌥/⌃) still recorded as held on the Host that
+    /// is no longer down in `modifierFlags` (from an `NSEvent` or live hardware modifier state).
+    public func releaseStaleModifiers(modifierFlags: UInt) {
+        for e in held.releaseStaleModifiers(modifierFlags: modifierFlags) {
+            session.sendInput(kind: e.kind, x: e.x, y: e.y, a: e.a, b: e.b)
+        }
     }
 
     /// Main thread: a mouse button's release where the pointer has left the picture: at the last
