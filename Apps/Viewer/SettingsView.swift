@@ -4,7 +4,8 @@ import GlassActSession
 import GlassActTransport
 import SwiftUI
 
-/// Glass Act Viewer › Settings…: what applies to every connection.
+/// Glass Act Viewer › Settings…: global defaults for new connections, plus permissions,
+/// agents, viewer identity, known hosts, and updates.
 struct SettingsView: View {
     @Bindable var settings: ViewerSettings
     let permissions: ViewerPermissions
@@ -18,6 +19,17 @@ struct SettingsView: View {
     var body: some View {
         Form {
             Section {
+                Picker("Show", selection: $settings.defaultShareMode) {
+                    Text("Entire Display").tag(0)
+                    Text("One Window").tag(1)
+                }
+                if settings.defaultShareMode == 0 {
+                    Picker("Resolution", selection: $settings.defaultResolution) {
+                        ForEach(ConnectModel.Resolution.ordered) { option in
+                            Text(option.title).tag(option.rawValue)
+                        }
+                    }
+                }
                 Picker("When the network is slow", selection: $settings.qualityFloor) {
                     Text("Adjust Quality Automatically").tag(0)
                     Divider()
@@ -33,18 +45,18 @@ struct SettingsView: View {
                 Toggle("Fill the screen in full screen", isOn: $settings.fullScreenReshapesHost)
                 Toggle("Use AV1 video", isOn: $settings.videoAV1)
             } header: {
-                Text("Picture")
+                Text("New Connection Defaults — Picture")
             } footer: {
-                Text("Keeping quality high holds text crisp on a slow network, at the cost of fewer frames "
+                Text("Applied to all new connections. Existing saved hosts keep their own settings — click ⋯ on any "
+                     + "host card to customize a host individually. "
+                     + "Keeping quality high holds text crisp on a slow network, at the cost of fewer frames "
                      + "per second. Preferring sharpness also keeps moving content sharper whenever the "
                      + "network has room to spare, using more bandwidth. Preferring smooth motion lets "
                      + "moving content get softer on a slow network so more frames get through; it needs "
-                     + "an up-to-date host. Changes apply the next time you "
-                     + "connect. Filling the screen asks the host to take this screen's shape while you're in "
+                     + "an up-to-date host. Filling the screen asks the host to take this screen's shape while you're in "
                      + "full screen with Scale Down or Match This Mac, instead of showing bars beside a "
                      + "differently shaped picture; it goes back when you leave full screen. "
                      + "AV1 video is experimental. It keeps text sharper than HEVC, but works the host harder. "
-                     // (with AV1 hardware, older hosts' AV1 decodes here too; without, only an up-to-date host's)
                      + (VTRegionDecoder.canDecodeAV1
                         ? "It needs a host with Apple silicon; from an up-to-date one on macOS 27, it also uses "
                             + "less bandwidth than HEVC (even on slow networks). Older hosts fall back to HEVC "
@@ -68,9 +80,10 @@ struct SettingsView: View {
                     }
                 }
             } header: {
-                Text("Keyboard")
+                Text("New Connection Defaults — Keyboard")
             } footer: {
-                Text("Sends macOS shortcuts like ⌘Space, ⌘Tab, ⌘`, ⌘H, ⇧⌘3–6 and F1–F16 to the remote Mac while a "
+                Text("Default for new connections; can also be overridden per host or toggled mid-session in View › Send System Shortcuts. "
+                     + "Sends macOS shortcuts like ⌘Space, ⌘Tab, ⌘`, ⌘H, ⇧⌘3–6 and F1–F16 to the remote Mac while a "
                      + "session window has focus, matching built-in Screen Sharing. Mission Control (⌃↑, ⌃←, ⌃→) and "
                      + "hardware keys stay on this Mac. Needs Glass Act Viewer allowed under "
                      + "\(ViewerPermissions.PaneName.deviceControl).")
@@ -226,7 +239,7 @@ struct SettingsView: View {
             }
         }
         .formStyle(.grouped)
-        .frame(minWidth: 460, minHeight: 380)
+        .frame(minWidth: 460, minHeight: 420)
         .onAppear(perform: reload)
         .onChange(of: settings.sendSystemShortcuts) { _, _ in
             permissions.refresh()

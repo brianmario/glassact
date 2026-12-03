@@ -15,7 +15,7 @@ import os
 /// itself gets its own window, titled with the host's name.
 @main
 @MainActor
-final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuItemValidation {
+final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuItemValidation, NSMenuDelegate {
     /// Status paper trail. stdout only exists under Xcode/terminal; os_log
     /// makes `log show --predicate 'subsystem == "app.glassact.viewer"'` work
     /// for Finder-launched instances too.
@@ -43,16 +43,22 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         app.run()
     }
 
-    private let model = ConnectModel()
+    private let settings = ViewerSettings.shared
+    private let permissions = ViewerPermissions()
+    /// Remembered host keys (trust on first use, ~/Library/Application Support/Glass Act/known_host_keys).
+    private let knownHosts = KnownHosts(
+        url: AppPaths.dataDirectory.appendingPathComponent(IdentityFiles.knownHosts))
+    /// Saved/recent hosts with cross-interface deduplication, thumbnails, and per-host settings.
+    private let savedHosts = SavedHostStore(directory: AppPaths.dataDirectoryURL)
+    private lazy var model = ConnectModel(savedHosts: savedHosts, knownHosts: knownHosts, permissions: permissions)
+    private let recentHostsMenu = NSMenu(title: "Connect to Recent")
+    private var thumbnailTimer: Timer?
     /// MetricKit crash and hang reports, and the notice after one (§13).
     private var crashReporter: CrashReporter!
     /// Sparkle updates (§13).
     private var updater: AppUpdater!
-    private let settings = ViewerSettings.shared
-    private let permissions = ViewerPermissions()
     private var connectWindow: NSWindow?
     private var connectHosting: NSHostingController<ConnectView>?
-    private var connectRefitPending = false
     private var setupWindow: NSWindow?
     private var setupHosting: NSHostingController<SetupView>?
     private var setupTimer: Timer?
@@ -87,9 +93,6 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     private var viewerIdentity: SecIdentity?
     private var viewerIdentitySource = ""
     private var viewerFingerprint = ""
-    /// Remembered host keys (trust on first use, ~/Library/Application Support/Glass Act/known_host_keys).
-    private let knownHosts = KnownHosts(
-        url: AppPaths.dataDirectory.appendingPathComponent(IdentityFiles.knownHosts))
     /// Remembered session window content sizes per host and display mode (#194).
     private let windowSizes = SessionWindowSizeStore()
     private var dialHost = ""
@@ -160,10 +163,12 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         updater = AppUpdater { [weak self] text in self?.note(text) }
         updater.start()
         model.restore()
-        let isUpgrade = !model.host.isEmpty || !model.recents.isEmpty
+        let isUpgrade = !model.host.isEmpty || !model.recents.isEmpty || !savedHosts.hosts.isEmpty
         model.onConnect = { [weak self] in self?.connect() }
         model.onCancel = { [weak self] in self?.cancelConnecting() }
         model.onSignIn = { [weak self] in self?.signIn() }
+        model.onOpenSettings = { [weak self] in self?.showSettings() }
+        model.onForgetHostKey = { [weak self] host in self?.forgetKeysForSavedHost(host) }
         permissions.onAccessibilityGranted = { [weak self] in
             guard let self else { return }
             if (self.setupWindow != nil || self.settingsWindow?.isVisible == true)
@@ -234,9 +239,16 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         if args.contains("--prefer-smoothness") { settings.motionPreference = 2 }
         // Prefill from args, but only auto-dial when explicitly asked
         // (--auto-connect / --connect) — otherwise wait for the Connect button.
-        if let host = value(of: "--host") { model.host = host }
+        if let host = value(of: "--host") {
+            model.host = host
+            model.activeHostID = nil
+            model.activeSettings = settings.defaultConnectionSettings
+        }
         if let port = value(of: "--port") { model.port = port }
         if let fp = value(of: "--fingerprint") { model.hostKey = fp }
+        if args.contains("--prefer-sharpness") || args.contains("--prefer-smoothness") || value(of: "--quality-floor") != nil {
+            model.activeSettings = settings.defaultConnectionSettings
+        }
         let autoConnect = args.contains("--auto-connect") || args.contains("--connect")
         let seenSetup = UserDefaults.standard.integer(forKey: Self.setupVersionKey)
         let needsSetup = seenSetup < Self.currentSetupVersion
@@ -381,11 +393,16 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     @objc private func showConnectWindow() {
         if connectWindow == nil {
             buildConnectWindow()
-        } else if let window = connectWindow, let hosting = connectHosting {
-            HostedWindowSizing.fit(window, hosting)
         }
         connectWindow?.makeKeyAndOrderFront(nil)
         NSApp.activate()
+    }
+
+    @objc private func showNewConnectionSheet() {
+        showConnectWindow()
+        if model.phase == .idle {
+            model.showingNewConnection = true
+        }
     }
 
     @objc private func showPermissions() {
@@ -640,8 +657,14 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             .separator(),
             item("Quit Glass Act Viewer", #selector(NSApplication.terminate(_:)), "q", target: NSApp),
         ])
+        recentHostsMenu.delegate = self
+        let recentItem = NSMenuItem(title: "Connect to Recent", action: nil, keyEquivalent: "")
+        recentItem.submenu = recentHostsMenu
         submenu("Connection", [
-            item("Connect…", #selector(showConnectWindow), "k", target: self),
+            item("Hosts…", #selector(showConnectWindow), "k", target: self),
+            item("New Connection…", #selector(showNewConnectionSheet), "n", target: self),
+            recentItem,
+            .separator(),
             item("Disconnect", #selector(disconnect), "d", [.command, .shift], target: self),
             item("Stop Agent", #selector(stopAgent), "", target: self),
             .separator(),
@@ -694,16 +717,100 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             return agentActive
         case #selector(copyViewerFingerprint):
             return !viewerFingerprint.isEmpty
+        case #selector(showNewConnectionSheet):
+            return model.phase == .idle
+        case #selector(connectToRecentMenuItem(_:)):
+            return controller == nil && model.phase == .idle
         case #selector(toggleSendSystemShortcuts):
-            menuItem.state = settings.sendSystemShortcuts ? .on : .off
+            menuItem.state = effectiveSendSystemShortcuts ? .on : .off
             return true
         default:
             return true
         }
     }
 
+    private var effectiveSendSystemShortcuts: Bool {
+        controller != nil ? model.activeSettings.sendSystemShortcuts : settings.sendSystemShortcuts
+    }
+
     @objc private func toggleSendSystemShortcuts() {
-        settings.sendSystemShortcuts.toggle()
+        if controller != nil {
+            model.activeSettings.sendSystemShortcuts.toggle()
+            if let hostID = model.activeHostID {
+                savedHosts.updateSettings(id: hostID) { $0.sendSystemShortcuts = model.activeSettings.sendSystemShortcuts }
+            }
+            updateSystemShortcutCapture(promptIfNeeded: model.activeSettings.sendSystemShortcuts)
+        } else {
+            settings.sendSystemShortcuts.toggle()
+        }
+    }
+
+    // MARK: - Recent Connections menu & Dock menu
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        guard menu === recentHostsMenu else { return }
+        populateRecentHostsMenu(menu, limit: 15)
+    }
+
+    func applicationDockMenu(_ sender: NSApplication) -> NSMenu? {
+        let menu = NSMenu(title: "Glass Act")
+        let saved = model.resolvedLists.saved
+        if !saved.isEmpty {
+            let header = NSMenuItem(title: "Recent Connections", action: nil, keyEquivalent: "")
+            header.isEnabled = false
+            menu.addItem(header)
+            populateRecentHostsMenu(menu, limit: 8, clearFirst: false)
+            menu.addItem(.separator())
+        }
+        let newItem = NSMenuItem(title: "New Connection…", action: #selector(showNewConnectionSheet), keyEquivalent: "")
+        newItem.target = self
+        newItem.isEnabled = model.phase == .idle
+        menu.addItem(newItem)
+        return menu
+    }
+
+    private func populateRecentHostsMenu(_ menu: NSMenu, limit: Int, clearFirst: Bool = true) {
+        if clearFirst { menu.removeAllItems() }
+        let saved = Array(model.resolvedLists.saved.prefix(limit))
+        if saved.isEmpty {
+            let empty = NSMenuItem(title: "No Recent Connections", action: nil, keyEquivalent: "")
+            empty.isEnabled = false
+            menu.addItem(empty)
+            return
+        }
+        for resolved in saved {
+            let title = resolved.displayName
+            let item = NSMenuItem(title: title, action: #selector(connectToRecentMenuItem(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = resolved.id
+            item.image = NSImage(systemSymbolName: resolved.symbol, accessibilityDescription: nil)
+            if resolved.host.id == model.activeHostID, controller != nil {
+                item.state = .on
+            }
+            menu.addItem(item)
+        }
+    }
+
+    @objc private func connectToRecentMenuItem(_ sender: NSMenuItem) {
+        guard controller == nil, model.phase == .idle,
+              let id = sender.representedObject as? UUID,
+              let resolved = model.resolvedLists.saved.first(where: { $0.id == id })
+        else { return }
+        showConnectWindow()
+        model.connectToSaved(resolved)
+    }
+
+    private func forgetKeysForSavedHost(_ host: SavedHost) {
+        for ep in host.knownAddresses {
+            try? knownHosts.forget(host: ep.host, port: ep.port)
+            windowSizes.forget(fingerprint: host.fingerprint, addressKey: ep.normalizedKey)
+        }
+        if let fp = host.fingerprint {
+            for entry in knownHosts.all where entry.fingerprint == fp {
+                try? knownHosts.forget(key: entry.key)
+            }
+            windowSizes.forget(fingerprint: fp, addressKey: nil)
+        }
     }
 
     @objc private func copyViewerFingerprint() {
@@ -716,38 +823,23 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     }
 
     private func buildConnectWindow() {
-        let view = ConnectView(model: model) { [weak self] in
-            self?.scheduleConnectWindowRefit()
-        }
+        let view = ConnectView(model: model)
         let hosting = NSHostingController(rootView: view)
-        hosting.sizingOptions = HostedWindowSizing.sizingOptions
+        hosting.sizingOptions = []
         let window = NSWindow(contentViewController: hosting)
-        window.styleMask = [.titled, .closable, .miniaturizable, .fullSizeContentView]
+        window.styleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
         window.titlebarAppearsTransparent = true
         window.titleVisibility = .hidden
-        window.title = "Connect" // Window menu
+        window.title = "Glass Act" // Window menu
+        window.minSize = NSSize(width: 580, height: 440)
+        window.setContentSize(NSSize(width: 780, height: 560))
         window.isMovableByWindowBackground = true
         window.isReleasedWhenClosed = false // ARC owns it; avoid AppKit double-release on close
-        HostedWindowSizing.fitInitial(window, hosting) // its real size, so centering is centered
         window.center()
+        window.setFrameAutosaveName("GlassActConnectWindow")
         window.makeKeyAndOrderFront(nil)
         connectWindow = window
         connectHosting = hosting
-    }
-
-    /// Below macOS 27, SwiftUI doesn't size the connect window directly
-    /// (`HostedWindowSizing`, #173). Coalesce content-size changes onto the
-    /// next main-queue turn so resizing always runs outside AppKit's display
-    /// cycle.
-    private func scheduleConnectWindowRefit() {
-        guard !HostedWindowSizing.swiftUISizesWindows, !connectRefitPending else { return }
-        connectRefitPending = true
-        DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            self.connectRefitPending = false
-            guard let window = self.connectWindow, let hosting = self.connectHosting else { return }
-            HostedWindowSizing.fit(window, hosting)
-        }
     }
 
     @objc private func connect() {
@@ -775,9 +867,10 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         model.notice = nil
         if model.phase == .idle { model.phase = .connecting }
         note(trustingOnFirstUse ? "connecting to a new host (trust on first use)…" : "connecting…")
+        let sessionSettings = model.activeSettings
         let controller = ViewerController(host: host, port: port, fingerprint: fingerprint,
                                           identity: viewerIdentity, cursorMetadata: cursorMetadata,
-                                          videoDecoders: .glassAct(av1: settings.videoAV1))
+                                          videoDecoders: .glassAct(av1: sessionSettings.videoAV1))
         controller.pasteboard = MacPasteboard()
         controller.onStatus = { text in
             print("glassact-viewer: \(text)")
@@ -822,7 +915,8 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         }
         singleWindowFlow.beginSession(singleWindow: model.shareMode == .window)
         controller.singleWindow = singleWindowFlow.userChoseSingleWindow
-        controller.setQualityPrefs(floor: settings.qualityFloor, motionPreference: settings.motionPreference)
+        controller.setQualityPrefs(floor: sessionSettings.qualityFloor,
+                                   motionPreference: sessionSettings.motionPreference)
         self.controller = controller
         updateAgentSharing() // a new dial gets a new driver; agents keep their socket
         if noPause {
@@ -1051,6 +1145,10 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     /// Drop the session (whatever stage it reached) and return to the
     /// connect window, ready for the next Connect.
     private func endSession() {
+        thumbnailTimer?.invalidate(); thumbnailTimer = nil
+        if !isUninstalling, canvasWindow != nil, !singleWindowFlow.awaitingUnlockForPicker {
+            captureActiveHostThumbnail()
+        }
         pendingRedial?.cancel(); pendingRedial = nil
         configurePoll?.invalidate(); configurePoll = nil
         stopPicturePoll()
@@ -1750,7 +1848,12 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         displaysMenu.attach(to: window)
         displaysMenu.update(controller.displayPicker)
         model.phase = .inSession
-        model.noteConnected()
+        let saved = model.noteConnected(fingerprint: activeHostFingerprint)
+        if let saved {
+            sessionName = saved.name
+            if !sharedWindow { window.title = saved.name }
+        }
+        scheduleInitialThumbnailCapture()
         // Content pauses while the window can't be seen (minimized, hidden,
         // fully covered).
         occlusionObserver = NotificationCenter.default.addObserver(
@@ -1869,7 +1972,7 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     /// Resolution. Not Native ("every pixel at full size"), Fit to Window
     /// (it already follows the window) or a single shared window.
     private func reshapeHostForFullScreen(_ window: NSWindow) {
-        guard settings.fullScreenReshapesHost, !virtualMode, !singleWindowMode,
+        guard model.activeSettings.fullScreenReshapesHost, !virtualMode, !singleWindowMode,
               !singleWindowFlow.userChoseSingleWindow, !canvasPanMode,
               model.resolution != .native, let controller, let screen = window.screen,
               let grid = controller.configuredGrid() else { return }
@@ -1968,6 +2071,12 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     private func forgetRememberedWindowSizes(addressKey: String, fingerprint: String) {
         let stillKnown = knownHosts.all.contains { $0.fingerprint == fingerprint }
         windowSizes.forget(fingerprint: stillKnown ? nil : fingerprint, addressKey: addressKey)
+        if !stillKnown, let norm = SavedHost.normalizeFingerprint(fingerprint) {
+            for var saved in savedHosts.hosts where saved.fingerprint == norm {
+                saved.fingerprint = nil
+                savedHosts.update(saved)
+            }
+        }
     }
 
     private func canSaveCanvasWindowSize(_ window: NSWindow) -> Bool {
@@ -2189,8 +2298,27 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         updateSystemShortcutCapture()
     }
 
+    private func scheduleInitialThumbnailCapture() {
+        thumbnailTimer?.invalidate()
+        thumbnailTimer = Timer.scheduledTimer(withTimeInterval: 2.5, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, self.canvasWindow != nil, !self.singleWindowFlow.awaitingUnlockForPicker else { return }
+                self.captureActiveHostThumbnail()
+            }
+        }
+    }
+
+    private func captureActiveHostThumbnail() {
+        guard let controller, let hostID = model.activeHostID else { return }
+        let store = savedHosts
+        controller.captureThumbnail { jpeg in
+            guard let jpeg else { return }
+            store.saveThumbnail(jpeg, for: hostID)
+        }
+    }
+
     private var isSessionAcceptingSystemShortcuts: Bool {
-        guard settings.sendSystemShortcuts,
+        guard effectiveSendSystemShortcuts,
               controller != nil,
               NSApp.isActive,
               !menuTracking,
@@ -2205,7 +2333,7 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
 
     private func updateSystemShortcutCapture(promptIfNeeded: Bool = false, forceInactive: Bool = false) {
         permissions.refresh()
-        guard settings.sendSystemShortcuts else {
+        guard effectiveSendSystemShortcuts else {
             if systemShortcutTap.isRunning {
                 systemShortcutTap.stop()
                 SessionLog.shared.write("system_shortcuts", "started=0")

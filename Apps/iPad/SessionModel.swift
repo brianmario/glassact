@@ -107,8 +107,32 @@ final class SessionModel {
     var connectHint: String?
     private(set) var recents: [String] = []
     let nearby = NearbyHosts()
-    /// What the session is called: the nearby Mac's name, else the address.
+    let savedHosts = SavedHostStore(directory: AppPaths.dataDirectoryURL)
+    var activeHostID: UUID?
+    var activeSettings: ConnectionSettings = .standard
+    var editingHost: SavedHost?
+    /// What the session is called: the saved/nearby Mac's name, else the address.
     private(set) var sessionName = ""
+
+    var defaultConnectionSettings: ConnectionSettings {
+        ConnectionSettings(
+            shareMode: 0,
+            resolution: resolution.rawValue,
+            qualityFloor: 0,
+            motionPreference: motion.rawValue,
+            videoAV1: av1,
+            fullScreenReshapesHost: false,
+            sendSystemShortcuts: false
+        )
+    }
+
+    var resolvedLists: (saved: [ResolvedSavedHost], unvisitedNearby: [NearbyHost]) {
+        savedHosts.resolveDisplayList(
+            nearby: nearby.hosts,
+            nearbyAccess: nearby.access,
+            knownHosts: knownHosts
+        )
+    }
 
     var signInUser = ""
     var signInPassword = ""
@@ -153,6 +177,7 @@ final class SessionModel {
     private var pollTimer: Timer?
     private var pollInFlight = false
     private var throughputTimer: Timer?
+    private var thumbnailTimer: Timer?
     private var requestedGeometry: (mode: UInt8, w: Int, h: Int, scale: Int)?
     /// The app went to the background mid-session and the session ended
     /// there: dial again on the way back.
@@ -194,7 +219,10 @@ final class SessionModel {
 
     var trimmedHost: String { host.trimmingCharacters(in: .whitespacesAndNewlines) }
     var displayName: String {
-        nearby.hosts.first { $0.host == trimmedHost }?.name ?? trimmedHost
+        if let id = activeHostID, let saved = savedHosts.hosts.first(where: { $0.id == id }), !saved.name.isEmpty {
+            return saved.name
+        }
+        return nearby.hosts.first { $0.host == trimmedHost }?.name ?? trimmedHost
     }
 
     private func note(_ text: String) {
@@ -237,6 +265,18 @@ final class SessionModel {
         resolution = Resolution(rawValue: d["resolution"] as? Int ?? 0) ?? .fitToIPad
         motion = MotionPreference(rawValue: d["motion"] as? Int ?? 0) ?? .balanced
         av1 = d["av1"] as? Bool ?? false
+        activeSettings = defaultConnectionSettings
+
+        let legacyPort = UInt16(port.trimmingCharacters(in: .whitespaces)) ?? HostEndpoint.defaultPort
+        savedHosts.migrateLegacyRecentsIfNeeded(
+            recents: recents,
+            lastHost: host.isEmpty ? nil : host,
+            lastPort: legacyPort,
+            lastHostName: nil,
+            lastPinnedKey: nil,
+            defaultSettings: defaultConnectionSettings,
+            knownHosts: knownHosts
+        )
     }
 
     private func save() {
@@ -262,10 +302,35 @@ final class SessionModel {
     }
 
     func choose(_ nearbyHost: NearbyHost) {
+        activeHostID = nil
+        activeSettings = defaultConnectionSettings
         host = nearbyHost.host
         port = String(nearbyHost.port)
         hostKey = ""
-        connect()
+        connect(useActiveSettings: true)
+    }
+
+    func choose(saved resolved: ResolvedSavedHost) {
+        activeHostID = resolved.host.id
+        activeSettings = resolved.host.settings
+        host = resolved.effectiveEndpoint.host
+        port = String(resolved.effectiveEndpoint.port)
+        hostKey = resolved.host.pinnedKey
+        connect(useActiveSettings: true)
+    }
+
+    func removeSavedHost(_ host: SavedHost, forgetKey: Bool) {
+        savedHosts.remove(id: host.id)
+        if activeHostID == host.id { activeHostID = nil }
+        guard forgetKey else { return }
+        for ep in host.knownAddresses {
+            try? knownHosts.forget(host: ep.host, port: ep.port)
+        }
+        if let fp = host.fingerprint {
+            for entry in knownHosts.all where entry.fingerprint == fp {
+                try? knownHosts.forget(key: entry.key)
+            }
+        }
     }
 
     func choose(recent address: String) {
@@ -278,7 +343,7 @@ final class SessionModel {
 
     // MARK: - Connecting
 
-    func connect() {
+    func connect(useActiveSettings: Bool = false) {
         guard controller == nil else { return }
         pendingRedial?.cancel()
         pendingRedial = nil
@@ -290,6 +355,18 @@ final class SessionModel {
         }
         let typed = hostKey.trimmingCharacters(in: .whitespaces)
         let fingerprint = typed.isEmpty ? (knownHosts.fingerprint(host: host, port: port) ?? "") : typed
+        if !useActiveSettings {
+            if let existing = savedHosts.find(
+                fingerprint: fingerprint.isEmpty ? nil : fingerprint, host: host, port: port
+            ) {
+                activeHostID = existing.id
+                activeSettings = existing.settings
+            } else {
+                activeHostID = nil
+                activeSettings = defaultConnectionSettings
+            }
+        }
+        let sessionSettings = activeSettings
         trustingOnFirstUse = fingerprint.isEmpty
         dialHost = host
         dialPort = port
@@ -302,7 +379,7 @@ final class SessionModel {
         note(trustingOnFirstUse ? "connecting to a new host (trust on first use)…" : "connecting…")
 
         let controller = ViewerController(host: host, port: port, fingerprint: fingerprint, identity: identity,
-                                          videoDecoders: .glassAct(av1: av1), deviceName: Self.deviceName)
+                                          videoDecoders: .glassAct(av1: sessionSettings.videoAV1), deviceName: Self.deviceName)
         controller.pasteboard = IPadPasteboard()
         controller.onStatus = { text in
             Self.log.notice("\(text, privacy: .public)")
@@ -348,7 +425,8 @@ final class SessionModel {
             guard let self, let controller, self.controller === controller else { return }
             self.displayPicker = controller.displayPicker
         }
-        controller.setQualityPrefs(floor: 0, motionPreference: motion.rawValue)
+        controller.setQualityPrefs(floor: sessionSettings.qualityFloor,
+                                   motionPreference: sessionSettings.motionPreference)
         self.controller = controller
         controller.start()
 
@@ -360,7 +438,8 @@ final class SessionModel {
     }
 
     private func geometryRequest(for size: CGSize) -> (mode: UInt8, w: Int, h: Int, scale: Int) {
-        (resolution.geometryMode, Int(size.width.rounded()), Int(size.height.rounded()), Int(screenScale.rounded()))
+        let activeRes = Resolution(rawValue: activeSettings.resolution) ?? resolution
+        return (activeRes.geometryMode, Int(size.width.rounded()), Int(size.height.rounded()), Int(screenScale.rounded()))
     }
 
     private func startPolling(_ fire: @escaping @MainActor () -> Void) {
@@ -412,6 +491,24 @@ final class SessionModel {
             self.phase = .inSession
             self.connectHint = nil
             self.holdsAwake = true
+            let matchedNearby = self.nearby.hosts.first {
+                HostEndpoint.normalizeHost($0.host) == HostEndpoint.normalizeHost(self.dialHost) && $0.port == self.dialPort
+            }
+            let fp = controller.observedHostFingerprint ?? (self.dialPin.isEmpty ? nil : self.dialPin)
+            if let saved = self.savedHosts.recordConnection(
+                host: self.dialHost,
+                port: self.dialPort,
+                fingerprint: fp,
+                pinnedKey: self.hostKey,
+                bonjourName: matchedNearby?.name,
+                isLaptop: matchedNearby?.isLaptop,
+                settings: self.activeSettings,
+                updateSettings: false
+            ) {
+                self.activeHostID = saved.id
+                self.sessionName = saved.name
+            }
+            self.scheduleThumbnailCapture()
             SessionLog.shared.write("presenting", "canvas=\(grid.width)x\(grid.height)")
             self.startThroughput()
         }
@@ -442,7 +539,8 @@ final class SessionModel {
     /// Manager): Fit to iPad and Scale Down follow it.
     func viewportSettled(_ size: CGSize) {
         viewport = size
-        guard phase == .inSession, let controller, resolution != .native else { return }
+        let activeRes = Resolution(rawValue: activeSettings.resolution) ?? resolution
+        guard phase == .inSession, let controller, activeRes != .native else { return }
         let g = geometryRequest(for: size)
         if let r = requestedGeometry, r == g { return }
         requestedGeometry = g
@@ -467,7 +565,25 @@ final class SessionModel {
         endSession()
     }
 
+    private func scheduleThumbnailCapture() {
+        thumbnailTimer?.invalidate()
+        thumbnailTimer = Timer.scheduledTimer(withTimeInterval: 2.5, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated { self?.captureActiveHostThumbnail() }
+        }
+    }
+
+    private func captureActiveHostThumbnail() {
+        guard let controller, let hostID = activeHostID else { return }
+        let store = savedHosts
+        controller.captureThumbnail { jpeg in
+            guard let jpeg else { return }
+            store.saveThumbnail(jpeg, for: hostID)
+        }
+    }
+
     private func endSession() {
+        thumbnailTimer?.invalidate(); thumbnailTimer = nil
+        if grid != nil { captureActiveHostThumbnail() }
         pendingRedial?.cancel(); pendingRedial = nil
         stopPolling()
         throughputTimer?.invalidate(); throughputTimer = nil
