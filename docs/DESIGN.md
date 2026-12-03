@@ -1708,8 +1708,18 @@ What an observer still sees:
   base32 characters. Matching codes rule out a man in the middle, which also
   covers the viewer's first-use trust.
 - `approved_viewers` has one line per key:
-  `<key ID> [view] [kind=] [label=] [device=] [name=] [addr=] [approved=] [seen=]`.
-  A bare key ID means full control.
+  `<key ID> [view] [kind=] [as=] [label=] [device=] [name=] [addr=] [approved=] [seen=]`.
+  A bare key ID means full control. `kind=` records the certificate CN the key
+  last presented, while `as=` (`approvedAs`) pins what the host's user approved
+  the key as (`agent` or `viewer`) and is never changed by `noteSeen`; an
+  approved agent key stays subject to agent controls even if it reissues a
+  viewer certificate for the same public key. Legacy entries written before
+  `as=` keep a recorded `kind=agent` pinned as `agent` and leave others
+  `.unknown`.
+- **Transport-bound control delivery (`HostControlDelivery`):** inbound control
+  bytes, video-channel resets, and async Host replies (window/display lists,
+  snapshots, UI trees, clipboard, resize) are bound to the `QUICTransport` that
+  delivered them and dropped if a newer viewer has since been adopted.
 
 **The Viewer is sandboxed** (App Sandbox, outgoing network only). It's the
 app that decodes untrusted data from any Host it connects to (tile codecs,

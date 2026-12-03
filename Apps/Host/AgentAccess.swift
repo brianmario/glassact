@@ -54,6 +54,7 @@ final class AgentAccess: @unchecked Sendable {
     private let lock = NSLock()
     private var loaded = false
     private var peer: QUICTransport.PeerCertificate?
+    private var sessionAgent = false
     private var viewOnly = false
     private var agentActive = false
     private var label = ""
@@ -83,15 +84,19 @@ final class AgentAccess: @unchecked Sendable {
         }
     }
 
-    /// A viewer's session went live. A headless agent is active from the start.
-    func beginSession(peer: QUICTransport.PeerCertificate?, viewOnly: Bool) {
+    /// A viewer's session went live. A headless agent (either by its presented
+    /// certificate or because the host approved its key as an agent) is active
+    /// from the start.
+    func beginSession(peer: QUICTransport.PeerCertificate?, viewOnly: Bool, isAgent: Bool? = nil) {
         lock.withLock {
             loaded = true
             self.peer = peer
             self.viewOnly = viewOnly
-            agentActive = peer?.isAgent == true
-            label = agentActive ? "agent" : ""
-            activeSince = agentActive ? Date() : nil
+            let agent = isAgent ?? (peer?.isAgent == true)
+            sessionAgent = agent
+            agentActive = agent
+            label = agent ? "agent" : ""
+            activeSince = agent ? Date() : nil
             paused = false
             pauseReason = ""
         }
@@ -102,6 +107,7 @@ final class AgentAccess: @unchecked Sendable {
         lock.withLock {
             loaded = false
             peer = nil
+            sessionAgent = false
             viewOnly = false
             agentActive = false
             activeSince = nil
@@ -110,7 +116,7 @@ final class AgentAccess: @unchecked Sendable {
         changed()
     }
 
-    var sessionIsAgent: Bool { lock.withLock { peer?.isAgent == true } }
+    var sessionIsAgent: Bool { lock.withLock { sessionAgent } }
 
     /// A headless agent, or a person's viewer while its agent drives.
     var agentDriving: Bool { lock.withLock { agentActive } }
@@ -121,7 +127,7 @@ final class AgentAccess: @unchecked Sendable {
         let didChange = lock.withLock { () -> Bool in
             let wasActive = agentActive
             // A headless agent stays an agent; a viewer's agent comes and goes.
-            agentActive = active || peer?.isAgent == true
+            agentActive = active || sessionAgent
             if !newLabel.isEmpty { label = newLabel }
             if agentActive && !wasActive { activeSince = Date(); paused = false }
             if !agentActive { activeSince = nil }

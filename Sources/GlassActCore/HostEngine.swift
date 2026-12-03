@@ -644,6 +644,10 @@ public final class HostEngine: @unchecked Sendable {
     public var onDisplaySelect: ((_ displayID: UInt32, _ placePointer: Bool, _ x: Int32, _ y: Int32) -> Void)?
     /// Overview snapshots (§4.10): DISPLAY_SNAPSHOT_REQUEST — send a still of every offered display.
     public var onDisplaySnapshotRequest: ((_ maxSide: UInt16) -> Void)?
+    /// Whether this engine was created on `other` — the only transport whose
+    /// delivered control bytes and resets it may read (`HostControlDelivery`).
+    public func isBound(to other: AnyObject) -> Bool { transport === other }
+
     /// Single-window mode: the viewer issued a window-chrome action (see
     /// WindowAction). The app drives the host window via Accessibility
     /// (fullscreen / resize) or ends the single-window session.
