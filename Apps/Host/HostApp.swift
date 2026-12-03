@@ -553,7 +553,7 @@ final class HostAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NS
     /// Options › Approved Viewers…: opens the window that lists them.
     private func approvedViewersItem() -> NSMenuItem {
         let entries = controller.authorizedViewers.all
-        let agents = entries.filter { $0.kind == .agent }.count
+        let agents = entries.filter(\.isAgent).count
         let viewers = entries.count - agents
         func count(_ n: Int, _ one: String, _ many: String) -> String { n == 1 ? "1 \(one)" : "\(n) \(many)" }
         let summary = [viewers == 0 ? nil : count(viewers, "viewer", "viewers"),

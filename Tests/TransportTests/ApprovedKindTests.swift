@@ -1,0 +1,127 @@
+import CryptoKit
+import Foundation
+import Security
+import Testing
+@testable import GlassActTransport
+
+/// Approval is keyed by the public key (SPKI hash), while the `glassact-agent`
+/// vs viewer common name lives on the self-signed certificate that the key's
+/// holder can reissue at will. `AuthorizedViewers.Entry.approvedAs` pins what
+/// the host's user approved the key as, so an approved agent can never present
+/// a viewer certificate to escape agent controls.
+@Suite struct ApprovedKindTests {
+    static func makeList() -> (AuthorizedViewers, URL) {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("glassact-approved-as-\(UInt64.random(in: 0...UInt64.max))")
+        return (AuthorizedViewers(url: url), url)
+    }
+
+    /// One P-256 key, reissued from an agent certificate to a viewer
+    /// certificate: the host keeps treating it as an agent across `noteSeen`
+    /// and across a Host restart.
+    @Test func agentApprovalStaysPinnedWhenKeyPresentsAViewerCertificate() throws {
+        let key = P256.Signing.PrivateKey()
+        let agentDER = try SelfSignedIdentity.makeCertificate(key: key, commonName: "glassact-agent",
+                                                              validFor: 30, now: Date())
+        let viewerDER = try SelfSignedIdentity.makeCertificate(key: key, commonName: "glassact-viewer",
+                                                               validFor: 30, now: Date())
+        let agentCert = try #require(SecCertificateCreateWithData(nil, Data(agentDER) as CFData))
+        let viewerCert = try #require(SecCertificateCreateWithData(nil, Data(viewerDER) as CFData))
+        let fp = QUICIdentity.fingerprint(of: agentCert)
+        #expect(QUICIdentity.fingerprint(of: viewerCert) == fp)
+
+        let asAgent = QUICTransport.PeerCertificate(fingerprint: fp, commonName: "glassact-agent")
+        let asViewer = QUICTransport.PeerCertificate(fingerprint: fp, commonName: "glassact-viewer")
+        #expect(asAgent.isAgent && !asViewer.isAgent)
+
+        let (viewers, url) = Self.makeList()
+        defer { try? FileManager.default.removeItem(at: url) }
+        try viewers.add(fp, viewOnly: false, kind: .agent)
+        #expect(viewers.approvedAs(fp) == .agent)
+        #expect(viewers.isAgentPeer(asAgent))
+        #expect(viewers.isAgentPeer(asViewer))
+
+        // Reconnect presenting a viewer certificate: `kind` follows what was
+        // presented, while `approvedAs` and `isAgent` stay pinned to `.agent`.
+        viewers.noteSeen(fp, kind: .viewer, address: "127.0.0.1")
+        let entry = try #require(viewers.all.first { $0.fingerprint == fp })
+        #expect(entry.kind == .viewer)
+        #expect(entry.approvedAs == .agent)
+        #expect(entry.isAgent)
+        #expect(viewers.approvedAs(fp) == .agent)
+        #expect(viewers.isAgentPeer(asViewer))
+
+        // Persisted (`as=agent`) and survives a restart.
+        let text = try String(contentsOf: url, encoding: .utf8)
+        #expect(text.contains("as=agent"))
+        let reloaded = AuthorizedViewers(url: url)
+        #expect(reloaded.approvedAs(fp) == .agent)
+        #expect(reloaded.all.first?.isAgent == true)
+        #expect(reloaded.isAgentPeer(asViewer))
+    }
+
+    @Test func viewerApprovalOnlyGetsStricterWhenPresentingAnAgentCert() throws {
+        let (viewers, url) = Self.makeList()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let fp = String(repeating: "a", count: 64)
+        try viewers.add(fp, viewOnly: false, kind: .viewer)
+        let asViewer = QUICTransport.PeerCertificate(fingerprint: fp, commonName: "glassact-viewer")
+        let asAgent = QUICTransport.PeerCertificate(fingerprint: fp, commonName: "glassact-agent")
+
+        #expect(viewers.approvedAs(fp) == .viewer)
+        #expect(!viewers.isAgentPeer(asViewer))
+        #expect(viewers.isAgentPeer(asAgent))
+
+        // Presenting an agent cert makes the session stricter without mutating
+        // `approvedAs`; presenting a viewer cert again restores viewer display.
+        viewers.noteSeen(fp, kind: .agent, address: "10.0.0.2")
+        #expect(viewers.approvedAs(fp) == .viewer)
+        #expect(viewers.all.first?.isAgent == true)
+        viewers.noteSeen(fp, kind: .viewer, address: "10.0.0.2")
+        #expect(viewers.approvedAs(fp) == .viewer)
+        #expect(viewers.all.first?.isAgent == false)
+        #expect(!viewers.isAgentPeer(asViewer))
+        #expect(!viewers.isAgentPeer(nil))
+    }
+
+    /// Lists saved before `as=` existed: `kind=agent` is pinned to
+    /// `approvedAs == .agent` on load, while `kind=viewer` and bare lines stay
+    /// `.unknown` (never trusting a self-reported `kind=viewer` as host-owned).
+    @Test func legacyListPinsRecordedAgentAndLeavesOthersUnknown() throws {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("glassact-legacy-as-\(UInt64.random(in: 0...UInt64.max))")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let person = String(repeating: "d", count: 64)
+        let agent = String(repeating: "e", count: 64)
+        let bare = String(repeating: "f", count: 64)
+        let watcher = String(repeating: "1", count: 64)
+        try """
+            \(person) kind=viewer approved=1 seen=2
+            \(agent) kind=agent approved=1
+            \(bare)
+            \(watcher) view kind=viewer
+            """.write(to: url, atomically: true, encoding: .utf8)
+
+        let viewers = AuthorizedViewers(url: url)
+        for fp in [person, agent, bare, watcher] { #expect(viewers.contains(fp)) }
+        #expect(!viewers.isViewOnly(person) && viewers.isViewOnly(watcher))
+        #expect(viewers.approvedAs(agent) == .agent)
+        #expect(viewers.approvedAs(person) == .unknown)
+        #expect(viewers.approvedAs(bare) == .unknown)
+        #expect(viewers.approvedAs(watcher) == .unknown)
+
+        // Recorded legacy agent stays an agent even if it reconnects as a viewer.
+        let agentAsViewer = QUICTransport.PeerCertificate(fingerprint: agent, commonName: "glassact-viewer")
+        #expect(viewers.isAgentPeer(agentAsViewer))
+        viewers.noteSeen(agent, kind: .viewer, address: "127.0.0.1")
+        #expect(viewers.approvedAs(agent) == .agent)
+        #expect(viewers.isAgentPeer(agentAsViewer))
+
+        // Seeing a legacy viewer again does not promote `approvedAs`.
+        viewers.noteSeen(person, kind: .viewer, address: "127.0.0.1")
+        #expect(viewers.approvedAs(person) == .unknown)
+        let text = try String(contentsOf: url, encoding: .utf8)
+        #expect(text.contains("\(agent) kind=viewer as=agent"))
+        #expect(!text.contains("\(person) kind=viewer as="))
+    }
+}

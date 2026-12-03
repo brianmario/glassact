@@ -200,7 +200,9 @@ public enum IdentityFiles {
 
 /// The host's allowlist of viewer key IDs (`QUICIdentity.fingerprint`), persisted one per
 /// line (file 0600): `<fingerprint>` then optional space-separated fields —
-/// `view` (approved to watch only; offered for agents), `kind=agent|viewer`,
+/// `view` (approved to watch only; offered for agents), `kind=agent|viewer`
+/// (what the key last presented), `as=agent|viewer` (what the host's user
+/// approved the key as; never changed by what it presents later),
 /// `label=…` (an agent's name), `device=…` (the computer it said it runs
 /// on), `name=…` (what the host's user called it), `addr=…` (where it last
 /// connected from), `approved=…` / `seen=…` (Unix seconds). Values are
@@ -213,6 +215,12 @@ public final class AuthorizedViewers: Sendable {
         public var fingerprint: String
         public var viewOnly = false
         public var kind = Kind.unknown
+        /// What the host's user approved this key as, set only by `add`. `kind`
+        /// follows the certificate the key presents at each connection, which
+        /// its holder can reissue with any CN; this does not. Security checks
+        /// consult this so an approved agent can never present a viewer cert to
+        /// escape agent controls.
+        public var approvedAs = Kind.unknown
         public var label = ""
         /// The computer it runs on, as it reported (VIEWER_INFO).
         public var device = ""
@@ -222,12 +230,18 @@ public final class AuthorizedViewers: Sendable {
         public var approvedAt: Date?
         public var lastSeenAt: Date?
 
+        /// Whether this approval is treated as an agent: pinned once approved
+        /// as `.agent`, or currently presenting an agent certificate (stricter
+        /// only).
+        public var isAgent: Bool { approvedAs == .agent || kind == .agent }
+
         public init(fingerprint: String) { self.fingerprint = fingerprint }
 
         var line: String {
             var fields = [fingerprint]
             if viewOnly { fields.append("view") }
             if kind != .unknown { fields.append("kind=\(kind.rawValue)") }
+            if approvedAs != .unknown { fields.append("as=\(approvedAs.rawValue)") }
             if !label.isEmpty { fields.append("label=\(Self.encode(label))") }
             if !device.isEmpty { fields.append("device=\(Self.encode(device))") }
             if !name.isEmpty { fields.append("name=\(Self.encode(name))") }
@@ -243,12 +257,22 @@ public final class AuthorizedViewers: Sendable {
             let fp = QUICIdentity.normalize(String(first))
             guard fp.count == 64, fp.allSatisfy(\.isHexDigit) else { return nil }
             fingerprint = fp
+            var sawApprovedAs = false
+            defer {
+                // Legacy entries saved before `as=` existed: `kind` is only
+                // what the key last presented, so it can only make rules
+                // stricter. A recorded agent stays pinned as an agent;
+                // anything else stays `.unknown` (never granting new trust from
+                // a self-reported `kind=viewer`).
+                if !sawApprovedAs, kind == .agent { approvedAs = .agent }
+            }
             for field in fields.dropFirst() {
                 if field == "view" { viewOnly = true; continue }
                 guard let eq = field.firstIndex(of: "=") else { continue }
                 let key = field[..<eq], value = String(field[field.index(after: eq)...])
                 switch key {
                 case "kind": kind = Kind(rawValue: value) ?? .unknown
+                case "as": approvedAs = Kind(rawValue: value) ?? .unknown; sawApprovedAs = true
                 case "label": label = Self.decode(value)
                 case "device": device = Self.decode(value)
                 case "name": name = Self.decode(value)
@@ -289,6 +313,21 @@ public final class AuthorizedViewers: Sendable {
         entries.withLock { $0[QUICIdentity.normalize(fingerprint)]?.viewOnly ?? false }
     }
 
+    /// What the host's user approved this key as (`.unknown` if not on the list
+    /// or a legacy non-agent approval saved before `as=` existed).
+    public func approvedAs(_ fingerprint: String) -> Entry.Kind {
+        entries.withLock { $0[QUICIdentity.normalize(fingerprint)]?.approvedAs ?? .unknown }
+    }
+
+    /// Whether a connected peer must be treated as an agent: either the host's
+    /// own approval recorded it as `.agent` (cannot be bypassed by reissuing a
+    /// viewer certificate for the same key), or its current certificate
+    /// declares `glassact-agent` (stricter only).
+    public func isAgentPeer(_ peer: QUICTransport.PeerCertificate?) -> Bool {
+        guard let peer else { return false }
+        return peer.isAgent || approvedAs(peer.fingerprint) == .agent
+    }
+
     public var count: Int { entries.withLock { $0.count } }
 
     /// Every approval, most recently seen (else approved) first.
@@ -307,7 +346,10 @@ public final class AuthorizedViewers: Sendable {
         }
         try update(normalized, create: true) { e in
             e.viewOnly = viewOnly
-            if kind != .unknown { e.kind = kind }
+            if kind != .unknown {
+                e.kind = kind
+                e.approvedAs = kind
+            }
             e.approvedAt = Date()
         }
     }

@@ -23,8 +23,8 @@ final class ApprovedViewersModel {
         if now != connected { connected = now }
     }
 
-    var viewers: [AuthorizedViewers.Entry] { entries.filter { $0.kind != .agent } }
-    var agents: [AuthorizedViewers.Entry] { entries.filter { $0.kind == .agent } }
+    var viewers: [AuthorizedViewers.Entry] { entries.filter { !$0.isAgent } }
+    var agents: [AuthorizedViewers.Entry] { entries.filter(\.isAgent) }
 }
 
 /// Options › Approved Viewers…: everything that connects without asking —
@@ -96,12 +96,12 @@ struct ApprovedViewersView: View {
             }
             Button("Cancel", role: .cancel) { renaming = nil }
         } message: {
-            Text("A name for this \(renaming?.kind == .agent ? "agent" : "viewer") on this Mac. "
+            Text("A name for this \(renaming?.isAgent == true ? "agent" : "viewer") on this Mac. "
                  + "Leave it empty to use the name it reports.")
         }
         .confirmationDialog(forgetTitle, isPresented: Binding(get: { forgetting != nil },
                                                               set: { if !$0 { forgetting = nil } })) {
-            Button(forgetting?.kind == .agent ? "Forget Agent" : "Forget Viewer", role: .destructive) {
+            Button(forgetting?.isAgent == true ? "Forget Agent" : "Forget Viewer", role: .destructive) {
                 if let entry = forgetting { model.controller.forgetViewer(entry.fingerprint) }
                 forgetting = nil
             }
@@ -123,7 +123,7 @@ struct ApprovedViewersView: View {
 
     private var forgetMessage: String {
         guard let entry = forgetting else { return "" }
-        var text = entry.kind == .agent
+        var text = entry.isAgent
             ? "It will need your approval again before it can see or use this Mac."
             : "It will need your approval again the next time it connects."
         if entry.fingerprint == model.connected { text += " It’s connected now and will be disconnected." }
@@ -132,7 +132,7 @@ struct ApprovedViewersView: View {
 
     @ViewBuilder
     private func row(_ entry: AuthorizedViewers.Entry) -> some View {
-        let isAgent = entry.kind == .agent
+        let isAgent = entry.isAgent
         let isConnected = entry.fingerprint == model.connected
         HStack(alignment: .center, spacing: 12) {
             Image(systemName: entry.symbol)
@@ -205,7 +205,7 @@ extension AuthorizedViewers.Entry {
     /// connected from.
     var displayName: String {
         if !name.isEmpty { return name }
-        if kind == .agent {
+        if isAgent {
             if !label.isEmpty && label != "agent" { return label }
             return device.isEmpty ? "Agent" : "Agent on \(device)"
         }
@@ -216,17 +216,17 @@ extension AuthorizedViewers.Entry {
     }
 
     var symbol: String {
-        kind == .agent ? (viewOnly ? "eye" : "cursorarrow.rays") : "laptopcomputer"
+        isAgent ? (viewOnly ? "eye" : "cursorarrow.rays") : "laptopcomputer"
     }
 
     @MainActor func details(connected: Bool) -> String {
         var parts: [String] = []
         // The reported computer, when the title is something else.
         if !device.isEmpty, displayName != device {
-            parts.append(kind == .agent ? "on \(device)" : device)
+            parts.append(isAgent ? "on \(device)" : device)
         }
         if !address.isEmpty { parts.append(Self.place(address)) }
-        if kind != .agent, device.isEmpty, name.isEmpty {
+        if !isAgent, device.isEmpty, name.isEmpty {
             parts.append("named once it connects with an up-to-date Viewer")
         }
         if connected {
