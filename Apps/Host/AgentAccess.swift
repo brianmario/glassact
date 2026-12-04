@@ -448,7 +448,10 @@ enum UITreeBuilder {
         let focusedKnown = batchStatus == .success
             && (focusedStatus == .success || focusedStatus == .noValue || focusedStatus == .attributeUnsupported)
         let subrole = node["subrole"] as? String
-        let focused = (node["focused"] as? Bool) ?? false
+        // Keep focus tri-state (`Bool?`): only explicitly known `false` passes
+        // when Secure Event Input is active; `.noValue`/`.attributeUnsupported`
+        // yields `nil`, which fails closed under Secure Event Input.
+        let focused: Bool? = (focusedStatus == .success) ? (node["focused"] as? Bool) : nil
         if UITreeAccessScope.mayReadValue(subrole: subrole, focused: focused,
                                           secureInputEnabled: IsSecureEventInputEnabled(),
                                           subroleKnown: subroleKnown, focusedKnown: focusedKnown) {

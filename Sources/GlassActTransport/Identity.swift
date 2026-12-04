@@ -374,29 +374,53 @@ public final class AuthorizedViewers: Sendable {
 
     /// A session with this key went live: remember what it is and where it
     /// came from. No-op for keys not on the list.
+    /// When a legacy `.unknown` key proves itself as an agent, retains the
+    /// stricter `.agent` pin in memory even if disk persistence fails (e.g.
+    /// full disk) so a subsequent connection cannot wash agent status.
     public func noteSeen(_ fingerprint: String, kind: Entry.Kind, address: String) {
-        try? update(QUICIdentity.normalize(fingerprint), create: false) { e in
-            if kind != .unknown {
-                e.kind = kind
-                // Legacy `.unknown` entries pin monotonically to `.agent` the
-                // first time they present an agent certificate (matching the
-                // reload rule in `Entry.init?(line:)`), so reconnecting as a
-                // viewer without a Host restart cannot wash agent status.
-                if kind == .agent, e.approvedAs == .unknown {
-                    e.approvedAs = .agent
+        let normalized = QUICIdentity.normalize(fingerprint)
+        do {
+            try update(normalized, create: false) { e in
+                if kind != .unknown {
+                    e.kind = kind
+                    if kind == .agent, e.approvedAs == .unknown {
+                        e.approvedAs = .agent
+                    }
                 }
+                if !address.isEmpty { e.address = address }
+                e.lastSeenAt = Date()
             }
-            if !address.isEmpty { e.address = address }
-            e.lastSeenAt = Date()
+        } catch {
+            if kind == .agent {
+                pinAgentInMemory(normalized)
+            }
         }
     }
 
-    /// An agent named itself.
+    /// An agent named itself. Retains the stricter `.agent` pin in memory even
+    /// if disk persistence fails.
     public func noteLabel(_ fingerprint: String, label: String) {
         guard !label.isEmpty else { return }
-        try? update(QUICIdentity.normalize(fingerprint), create: false) { e in
-            e.label = label
-            if e.approvedAs == .unknown { e.approvedAs = .agent }
+        let normalized = QUICIdentity.normalize(fingerprint)
+        do {
+            try update(normalized, create: false) { e in
+                e.label = label
+                if e.approvedAs == .unknown { e.approvedAs = .agent }
+            }
+        } catch {
+            pinAgentInMemory(normalized, label: label)
+        }
+    }
+
+    private func pinAgentInMemory(_ normalized: String, label: String? = nil) {
+        writeLock.withLock { _ in
+            entries.withLock { map in
+                guard var e = map[normalized] else { return }
+                if e.approvedAs == .unknown { e.approvedAs = .agent }
+                e.kind = .agent
+                if let label, !label.isEmpty { e.label = label }
+                map[normalized] = e
+            }
         }
     }
 

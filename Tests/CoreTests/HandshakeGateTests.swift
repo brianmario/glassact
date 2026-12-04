@@ -61,7 +61,8 @@ import GlassActWire
         #expect(calls.windowControl.isEmpty, "endSession expands single-window capture and must wait for handshake")
         #expect(calls.clipboard == 0 && calls.text == 0 && calls.windowSelect == 0)
         #expect(calls.uiTree == 0 && calls.agentState == 0 && calls.resize == 0)
-        #expect(calls.viewerLog == 0 && calls.viewerInfo == 0)
+        #expect(calls.viewerLog == 0)
+        #expect(calls.viewerInfo == 1, "VIEWER_INFO arrives right after a geometry HELLO_OK on normal first connections")
         #expect(!host.sessionOpen)
 
         let helloOK = ControlMessage.helloOK(ver: WireVersion.current, caps: 0, geoMode: 0,
@@ -73,7 +74,7 @@ import GlassActWire
         #expect(calls.windowControl == [1, WindowAction.endSession])
         #expect(calls.clipboard == 1 && calls.text == 1 && calls.windowSelect == 1)
         #expect(calls.uiTree == 1 && calls.agentState == 1 && calls.resize == 1)
-        #expect(calls.viewerLog == 1 && calls.viewerInfo == 1)
+        #expect(calls.viewerLog == 1 && calls.viewerInfo == 2)
 
         // Spurious HELLO_OK while already running must be ignored (no failure, no resize).
         let bogusVer = ControlMessage.helloOK(ver: 0x7F, caps: 0, geoMode: 0,
@@ -98,7 +99,8 @@ import GlassActWire
         host.handleControl(Data(helloOK.encoded()), nowUS: 1_000)
         #expect(calls.resize == 1, "the handshake's own geometry request is answered")
         sendAll(host, nowUS: 2_000)
-        #expect(calls.inputs == [3, 6] && calls.clipboard == 0 && calls.resize == 1)
+        #expect(calls.inputs == [3, 6] && calls.clipboard == 0 && calls.resize == 1 && calls.viewerLog == 0)
+        #expect(calls.viewerInfo == 1, "device name sent immediately after geometry HELLO_OK must not be dropped")
     }
 
     /// An in-session rebuild (§4.10) carries the open session over, so input

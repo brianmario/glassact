@@ -42,15 +42,21 @@ import GlassActShare
     // MARK: - The system stopping a stream
 
     @Test func aSystemStopRecoversAtTheSameSettings() async {
-        let rig = await Rig().started()
+        let rig = Rig()
+        var capturingTransitions: [Bool] = []
+        rig.capture.onCapturingChanged = { capturingTransitions.append($0) }
+        _ = await rig.started()
+        #expect(capturingTransitions == [true])
         rig.backend.streams[0].systemStops(.system("display asleep"))
         await rig.settle()
+        #expect(capturingTransitions == [true, false, true])
         #expect(rig.events == ["started 200×100", "recovered 1 display 1 1"])
         #expect(rig.sleeper.waits.isEmpty, "the first attempt doesn't wait")
         #expect(rig.backend.running.map(\.index) == [1])
         #expect(rig.backend.streams[1].settings == CaptureSettings(width: 200, height: 100))
         #expect(rig.capture.isCapturing)
         await rig.finish()
+        #expect(capturingTransitions == [true, false, true, false])
     }
 
     @Test func theMenuBarStopIsReportedNotRecovered() async {

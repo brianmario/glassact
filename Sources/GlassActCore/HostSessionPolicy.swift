@@ -277,13 +277,15 @@ public enum UITreeAccessScope: Equatable, Sendable {
     }
 
     /// Whether `kAXValueAttribute` may be queried on an accessibility element.
-    /// Secure password fields must never have their value queried at all, and
-    /// any AX metadata failure on `subrole` or `focused` fails closed.
-    public static func mayReadValue(subrole: String?, focused: Bool, secureInputEnabled: Bool,
+    /// Secure password fields must never have their value queried at all, any
+    /// AX metadata failure on `subrole` or `focused` fails closed, and while
+    /// Secure Event Input is active an element whose focus is unknown (`nil`)
+    /// or `true` is refused (only explicitly unfocused elements may be read).
+    public static func mayReadValue(subrole: String?, focused: Bool?, secureInputEnabled: Bool,
                                     subroleKnown: Bool = true, focusedKnown: Bool = true) -> Bool {
         guard subroleKnown, focusedKnown else { return false }
         if subrole == "AXSecureTextField" { return false }
-        if focused && secureInputEnabled { return false }
+        if secureInputEnabled, focused != false { return false }
         return true
     }
 }

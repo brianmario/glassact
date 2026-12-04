@@ -1973,8 +1973,10 @@ hand-rolled JSON-RPC 2.0 over stdio) whose tools mirror computer use.
 - **Nothing before the handshake:** the session's policy is loaded before
   the Host's HELLO goes out, and the engine acts on input, clipboard, text,
   window, UI tree, AGENT_STATE, RESIZE, DISPLAY_SELECT, DISPLAY_SNAPSHOT_REQUEST,
-  VIEWER_LOG and VIEWER_INFO messages only once HELLO_OK has answered it
-  (`HostEngine.sessionOpen`; only releases pass before the handshake). With no
+  and VIEWER_LOG messages only once HELLO_OK has answered it
+  (`HostEngine.sessionOpen`; only releases pass before the handshake, while
+  VIEWER_INFO arrives right after a geometry HELLO_OK and requires an active
+  transport-bound policy). With no
   session loaded, or for any transport other than the bound session,
   `AgentAccess` admits nothing.
 - **Lock-screen & UI-tree boundaries:** agents cannot inject non-release input,

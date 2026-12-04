@@ -164,9 +164,12 @@ import GlassActWire
             axMinX: .nan, axMinY: 0, axWidth: 600, axHeight: 400,
             displayMinX: 0, displayMinY: 0, displayWidth: 1920, displayHeight: 1080))
 
-        // Secure password fields and AX metadata errors never query `kAXValueAttribute`.
+        // Secure password fields, unknown focus during Secure Event Input, and
+        // AX metadata errors never query `kAXValueAttribute`.
         #expect(!UITreeAccessScope.mayReadValue(subrole: "AXSecureTextField", focused: false, secureInputEnabled: false))
         #expect(!UITreeAccessScope.mayReadValue(subrole: nil, focused: true, secureInputEnabled: true))
+        #expect(!UITreeAccessScope.mayReadValue(subrole: nil, focused: nil, secureInputEnabled: true))
+        #expect(UITreeAccessScope.mayReadValue(subrole: nil, focused: nil, secureInputEnabled: false))
         #expect(!UITreeAccessScope.mayReadValue(subrole: nil, focused: false, secureInputEnabled: false,
                                                 subroleKnown: false, focusedKnown: true))
         #expect(!UITreeAccessScope.mayReadValue(subrole: nil, focused: false, secureInputEnabled: false,
@@ -271,6 +274,17 @@ import GlassActWire
         #expect(t.sentDatagrams.count == dgramsBefore)
         #expect(t.sentVideo.count == videoBefore)
         #expect(t.sentControl.count == controlBefore)
+
+        // Inbound control bytes after `revokeMedia()` are ignored (never
+        // dispatching callbacks or failing the stream during the close grace).
+        var inputAfterRevoke = 0
+        var failedAfterRevoke = false
+        host.onInput = { _, _, _, _, _ in inputAfterRevoke += 1 }
+        host.onFailed = { _ in failedAfterRevoke = true }
+        host.handleControl(Data(ControlMessage.input(kind: 5, x: 1, y: 0, a: 0, b: 0).encoded()), nowUS: 2_100_000)
+        host.handleControl(Data([0x01, 0x01, 0xFF]), nowUS: 2_100_100) // malformed bytes
+        #expect(inputAfterRevoke == 0)
+        #expect(!failedAfterRevoke)
 
         // Close notice still sends cleanly so the viewer stops redialling.
         host.sendSharedWindowClosed()

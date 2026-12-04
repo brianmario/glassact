@@ -976,7 +976,7 @@ public final class HostEngine: @unchecked Sendable {
     }
 
     public func handleControl(_ data: Data, nowUS: UInt64) {
-        guard state != .failed else { return }
+        guard state != .failed, !mediaRevoked else { return }
         deframer.append(data)
         while let item = nextControl() {
             let message: ControlMessage
@@ -1163,6 +1163,7 @@ public final class HostEngine: @unchecked Sendable {
     public func continueSession(from previous: HostEngine) {
         sessionOpen = previous.sessionOpen
         deframer = previous.deframer
+        previous.deframer = ControlDeframer()
         contentPaused = previous.contentPaused
         mediaRevoked = previous.mediaRevoked
         if previous.sessionOpen {
@@ -1194,7 +1195,7 @@ public final class HostEngine: @unchecked Sendable {
             return k != 3 && k != 6 // mouse-up, key-up
         case .clipboard, .textInput, .windowSelect, .windowControl, .uiTreeRequest,
              .agentState, .resize, .displaySelect, .displaySnapshotRequest,
-             .viewerLog, .viewerInfo:
+             .viewerLog:
             return true
         default:
             return false
