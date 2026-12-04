@@ -80,6 +80,10 @@ public final class ViewerSession: @unchecked Sendable {
     public var onDisplaySelected: ((WireDisplaySelection) -> Void)?
     /// Overview snapshots (§4.10): one display's still (main thread).
     public var onDisplaySnapshot: ((WireDisplaySnapshot) -> Void)?
+    /// Text focus (§4.10): where typing goes on the host (main thread).
+    public var onTextFocus: ((WireTextFocus) -> Void)?
+    /// Remote unlock (§4.10): UNLOCK_STATE (main thread).
+    public var onUnlockState: ((UInt8) -> Void)?
     /// Main thread: the session runs (once a connection), with the host's caps.
     public var onRunning: ((_ hostCaps: UInt32) -> Void)?
     /// `queue`: the choice sent and not yet answered, and the one waiting behind
@@ -187,6 +191,12 @@ public final class ViewerSession: @unchecked Sendable {
         }
         engine.onDisplaySnapshot = { [weak self] snapshot in
             DispatchQueue.main.async { self?.onDisplaySnapshot?(snapshot) }
+        }
+        engine.onTextFocus = { [weak self] focus in
+            DispatchQueue.main.async { self?.onTextFocus?(focus) }
+        }
+        engine.onUnlockState = { [weak self] state in
+            DispatchQueue.main.async { self?.onUnlockState?(state) }
         }
         engine.onRunning = { [weak self] caps in
             DispatchQueue.main.async { self?.onRunning?(caps) }
@@ -355,6 +365,11 @@ public final class ViewerSession: @unchecked Sendable {
     /// Overview snapshots (§4.10): ask the host for a still of every offered display.
     public func requestDisplaySnapshots(maxSide: UInt16) {
         queue.async { [weak self] in self?.engine.sendDisplaySnapshotRequest(maxSide: maxSide) }
+    }
+
+    /// Remote unlock (§4.10): send the Mac password (typed only if on console and still locked).
+    public func sendUnlockType(_ bytes: [UInt8]) {
+        queue.async { [weak self] in self?.engine.sendUnlockType(bytes) }
     }
 
     /// Share this screen (0 = just send the

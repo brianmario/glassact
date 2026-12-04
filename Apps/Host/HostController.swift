@@ -2,6 +2,7 @@ import AppKit
 import ApplicationServices
 import CoreMedia
 import CoreVideo
+import Darwin
 import IOKit.pwr_mgt
 import ScreenCaptureKit
 import GlassActCodec
@@ -82,9 +83,15 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         capture.onStatus = { [weak self] in self?.onStatus($0) }
         capture.onEvent = { [weak self] in self?.captureEvent($0) }
         capture.onCapturingChanged = { [weak self] capturing in
-            self?.lockStateLock.withLock {
-                self?.syncedCaptureActive = capturing
-                self?.syncedCaptureScopeGen &+= 1
+            guard let self else { return }
+            self.lockStateLock.withLock {
+                self.syncedCaptureActive = capturing
+                self.syncedCaptureScopeGen &+= 1
+            }
+            if !capturing {
+                self.invalidateTextFocusForScopeChange()
+            } else {
+                self.textFocusWatch.refreshGateNow()
             }
         }
         capture.target = { [weak self] in
@@ -103,6 +110,9 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     private var transport: QUICTransport?
     private var tickTimer: DispatchSourceTimer?
     private var engine: HostEngine? // encodeQueue-confined
+    /// Text focus geometry watcher (§4.10, TEXT_FOCUS 0x64). Immutable
+    /// callbacks wired once on `main` via `makeTextFocusWatch()`.
+    private lazy var textFocusWatch: TextFocusWatch = makeTextFocusWatch()
     /// encodeQueue-confined mirror of the transport the engine talks to (for
     /// in-session engine rebuilds, which run on encodeQueue).
     private var sessionTransport: QUICTransport?
@@ -133,10 +143,12 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     /// another display main mid-share.
     private var sharedDisplayID: CGDirectDisplayID = 0 {
         didSet {
+            let changed = sharedDisplayID != oldValue
             lockStateLock.withLock {
                 syncedSharedDisplayID = sharedDisplayID
-                syncedCaptureScopeGen &+= 1
+                if changed { syncedCaptureScopeGen &+= 1 }
             }
+            if changed { invalidateTextFocusForScopeChange() }
         }
     }
     /// The viewer's last "Scale" request, to re-fit the capture when the
@@ -177,6 +189,9 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     /// events are what a nil source gives (the keyboard type included), but
     /// the Host's keys don't mix into the session's combined state.
     private let keySource = CGEventSource(stateID: .privateState)
+    /// Main-thread-only event source for `postUnlockPassword` so it never
+    /// races `keySource` (which `encodeQueue` uses for live input injection).
+    private let unlockKeySource = CGEventSource(stateID: .privateState)
     /// The held press's click count: a double-click-drag selects by word.
     private var heldClickState: Int64 = 1
     private var warnedNoAccessibility = false
@@ -190,10 +205,12 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     private var savedDisplayFilter: SCContentFilter?
     private var singleWindowID: UInt32 = 0 { // 0 = full display
         didSet {
+            let changed = singleWindowID != oldValue
             lockStateLock.withLock {
                 syncedSingleWindowID = singleWindowID
-                syncedCaptureScopeGen &+= 1
+                if changed { syncedCaptureScopeGen &+= 1 }
             }
+            if changed { invalidateTextFocusForScopeChange() }
         }
     }
     // The shared window's AX element + its original frame, snapshotted at pick
@@ -519,6 +536,47 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
                     self.releaseHeldInput()
                 }
             }
+            let allowUnlock = canRemoteUnlock(peer: active.peerCertificate)
+            encodeQueue.async { [weak self, weak active] in
+                guard let self,
+                      let live = HostControlDelivery.engine(current: self.engine,
+                                                            sessionTransport: self.sessionTransport,
+                                                            deliveredBy: active) else { return }
+                let wasAvailable = live.unlockAvailable
+                live.unlockAvailable = allowUnlock
+                if !wasAvailable && allowUnlock && live.isRunning {
+                    live.sendUnlockState(UnlockState.available)
+                }
+            }
+            if !allowUnlock { cancelPendingUnlock(replyState: UnlockState.failed) }
+            textFocusWatch.refreshGateNow()
+        }
+        approvalsChanged()
+    }
+
+    /// Main thread. Confirms a pre-upgrade legacy viewer (`approvedAs == .unknown`)
+    /// as a human viewer (`approvedAs = .viewer`) so it qualifies for remote unlock.
+    func confirmViewerForUnlock(_ fingerprint: String) {
+        do {
+            guard try authorizedViewers.confirmAsViewer(fingerprint) else { return }
+        } catch {
+            onStatus("couldn't confirm viewer for unlock: \(error.localizedDescription)")
+            return
+        }
+        onStatus("viewer \(QUICIdentity.abbreviatedKeyString(fingerprint)) confirmed for remote unlock")
+        if let active = transport, active.peerCertificate?.fingerprint == fingerprint {
+            let allowUnlock = canRemoteUnlock(peer: active.peerCertificate)
+            encodeQueue.async { [weak self, weak active] in
+                guard let self,
+                      let live = HostControlDelivery.engine(current: self.engine,
+                                                            sessionTransport: self.sessionTransport,
+                                                            deliveredBy: active) else { return }
+                let wasAvailable = live.unlockAvailable
+                live.unlockAvailable = allowUnlock
+                if !wasAvailable && allowUnlock && live.isRunning {
+                    live.sendUnlockState(UnlockState.available)
+                }
+            }
         }
         approvalsChanged()
     }
@@ -545,10 +603,9 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     private var displayWatchRegistered = false
     /// Guards `sessionOffScreen`, `screenLock`, `syncedSingleWindowID`,
     /// `syncedSharedDisplayID`, `syncedVirtualDisplayID`, `syncedCaptureActive`,
-    /// `syncedCaptureScopeGen`, `syncedSharedAXWindow`, and
-    /// `warnedNoAccessibility`, which are mutated on main and read on
-    /// `encodeQueue` (`makeEngine`, window/UI-tree/snapshot/window-control
-    /// handlers, `ensureAccessibility`).
+    /// `syncedCaptureScopeGen`, `syncedSharedAXWindow`, `syncedLiveTransportID`,
+    /// and `warnedNoAccessibility`, which are mutated on main/transport queues
+    /// and read across queues.
     private let lockStateLock = NSLock()
     private var syncedSingleWindowID: UInt32 = 0
     private var syncedSharedDisplayID: CGDirectDisplayID = 0
@@ -556,6 +613,10 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     private var syncedCaptureActive = false
     private var syncedCaptureScopeGen: UInt64 = 0
     private var syncedSharedAXWindow: UITreeBuilder.PinnedWindow?
+    /// Active transport identity, cleared synchronously on the transport queue
+    /// as soon as `onState` reports `.failed` or `.cancelled` so synchronous
+    /// main-thread unlock typing aborts without waiting for a main-queue hop.
+    private var syncedLiveTransportID: ObjectIdentifier?
     /// This login session is off the screen (fast user switching: another
     /// user, or the login window for one, has it). Capture can't see the
     /// screen meanwhile, so the viewer is told why its picture froze
@@ -568,6 +629,17 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     /// Main thread: short re-poll after `com.apple.screenIsUnlocked` if
     /// `CGSessionCopyCurrentDictionary` briefly still reports locked.
     private var unlockRecheckWork: DispatchWorkItem?
+    /// Guarded by `lockStateLock`: single-slot reservation for an in-flight
+    /// `UNLOCK_TYPE` request so ineligible/duplicate frames never queue up on `main`.
+    private var unlockSlotBusy = false
+
+    /// Any thread: true after `com.apple.screenIsUnlocked` fired while
+    /// `CGSessionCopyCurrentDictionary` still lagged behind as locked.
+    /// Stays true across retries (and retry exhaustion) until WindowServer
+    /// confirms unlock or `com.apple.screenIsLocked` arrives.
+    private var isUnlockNotificationPendingClear: Bool {
+        lockStateLock.withLock { screenLock.unlockPendingClear }
+    }
 
     /// Any thread: true whenever either our live lock tracker or
     /// `CGSessionCopyCurrentDictionary` reports the screen locked.
@@ -586,21 +658,35 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         lockStateLock.withLock { syncedSingleWindowID }
     }
 
-    /// Any thread: global-point bounds of the currently captured display
-    /// (virtual display when capture runs on one, else the shared physical
-    /// display). Nil when capture is inactive/revoked or its target display is
-    /// unknown/offline — failing closed so AX queries never inspect an unshared
-    /// physical display.
-    private var currentSharedDisplayBounds: CGRect? {
-        let (active, vdid, sid) = lockStateLock.withLock {
-            (syncedCaptureActive, syncedVirtualDisplayID, syncedSharedDisplayID)
+    /// Any thread: global-point bounds of the currently captured display plus
+    /// its capture-scope generation (virtual display when capture runs on one,
+    /// else the shared physical display). Nil when capture is inactive/revoked
+    /// or its target display is unknown/offline — failing closed so AX queries
+    /// never inspect an unshared physical display.
+    private var currentSharedDisplayBoundsAndGen: (bounds: CGRect, generation: UInt64)? {
+        let (active, vdid, sid, gen) = lockStateLock.withLock {
+            (syncedCaptureActive, syncedVirtualDisplayID, syncedSharedDisplayID, syncedCaptureScopeGen)
         }
         guard active else { return nil }
         let display = vdid != 0 ? vdid : sid
         guard display != 0, CGDisplayIsOnline(display) != 0 else { return nil }
         let bounds = CGDisplayBounds(display)
         guard bounds.width > 0, bounds.height > 0 else { return nil }
-        return bounds
+        return (bounds, gen)
+    }
+
+    private var currentSharedDisplayBounds: CGRect? {
+        currentSharedDisplayBoundsAndGen?.bounds
+    }
+
+    /// Invalidates cached `TEXT_FOCUS` geometry immediately when capture moves
+    /// to another display, virtual display, resolution mode, or single window
+    /// so stale coordinates never carry across a re-HELLO.
+    private func invalidateTextFocusForScopeChange() {
+        encodeQueue.async { [weak self] in
+            self?.engine?.setTextFocus(.none)
+        }
+        textFocusWatch.refreshGateNow()
     }
 
     /// Any thread: active capture scope and scope generation for
@@ -694,12 +780,14 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         }
         let code = effectiveHostNotice()
         encodeQueue.async { [weak self] in self?.engine?.setHostNotice(code) }
+        if offScreen { cancelPendingUnlock(replyState: UnlockState.failed) }
+        textFocusWatch.refreshGateNow()
     }
 
     /// Main thread. `com.apple.screenIsLocked` / `com.apple.screenIsUnlocked`.
     private func screenLockNotification(locked: Bool) {
-        let systemLocked = Self.screenIsLocked
         if locked {
+            let systemLocked = Self.screenLockReading ?? false
             unlockRecheckWork?.cancel()
             unlockRecheckWork = nil
             let changed = lockStateLock.withLock {
@@ -707,6 +795,15 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
             }
             if changed { handleScreenLockChanged(locked: true) }
         } else {
+            // Cancel any pending remote unlock IMMEDIATELY on the first unlock
+            // notification — even if `CGSSessionScreenIsLocked` lags behind —
+            // so the password can never be typed into an unlocked desktop.
+            // Do NOT reset `unlockCooldown` here: only a WindowServer-confirmed
+            // unlock (`handleScreenLockChanged(locked: false)`) resets the budget.
+            // If `CGSessionCopyCurrentDictionary` is unavailable (`nil`), treat
+            // as still locked (fail closed) and recheck.
+            let systemLocked = Self.screenLockReading ?? true
+            cancelPendingUnlock(replyState: UnlockState.notLocked)
             let result = lockStateLock.withLock {
                 screenLock.noteUnlockNotification(systemLocked: systemLocked)
             }
@@ -741,8 +838,10 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     }
 
     /// Main thread: reconcile `screenLock` against `CGSessionCopyCurrentDictionary`.
+    /// When the session dictionary is temporarily unavailable (`nil`), preserve
+    /// existing lock state, `unlockPendingClear`, and cooldown unchanged.
     private func refreshScreenLockState() {
-        let systemLocked = Self.screenIsLocked
+        guard let systemLocked = Self.screenLockReading else { return }
         let nowUS = MonotonicClock.nowUS
         let (changed, nowLocked) = lockStateLock.withLock { () -> (Bool, Bool) in
             let changed = screenLock.sync(systemLocked: systemLocked, nowUS: nowUS)
@@ -769,12 +868,15 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
                 revertToDisplay(reason: "screen locked while sharing a single window — reverting to full display")
             }
         } else {
+            cancelPendingUnlock(replyState: UnlockState.notLocked)
+            unlockCooldown.recordObservedUnlock()
             clipboardChangeCount = NSPasteboard.general.changeCount
             if viewerWantsDisplayList, let active = transport, isLiveSession(active),
                singleWindowID == 0, !isScreenLockedNow, !isSessionOffScreenNow {
                 sendDisplayList(for: active)
             }
         }
+        textFocusWatch.refreshGateNow()
     }
 
     /// Main thread. One display's reconfiguration finished.
@@ -785,6 +887,8 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
             reapplyViewerModeIfReverted()
         }
         if flags.contains(.setModeFlag), display == physicalDisplay {
+            lockStateLock.withLock { syncedCaptureScopeGen &+= 1 }
+            invalidateTextFocusForScopeChange()
             let b = CGDisplayBounds(display)
             onStatus("display mode changed → \(Int(b.width))×\(Int(b.height)) pt")
             if let d = sharedDisplayPixelSize() {
@@ -919,6 +1023,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     /// capture would see nothing.
     func startListening() {
         watchDisplayReconfiguration()
+        _ = textFocusWatch
         guard !isListening, identity != nil else { return }
         // Preflight, not request: asking is the setup window's job (one
         // place, with context), not a bare system alert at launch.
@@ -1173,10 +1278,13 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
                 closingTransport.sendControl(Data(bytes))
             }
         }
-        // Clear single-window state now, but leave `savedDisplayFilter` for
-        // `scheduleDisplayRestore` once `closingTransport` finishes its 500 ms
-        // close grace (calling `restartCapture` here would invoke
-        // `server.resetSession()` immediately and cut off the close notice).
+        // Clear single-window state now, stop text focus / pending unlock
+        // immediately, and leave `savedDisplayFilter` for `scheduleDisplayRestore`
+        // once `closingTransport` finishes its 500 ms close grace (calling
+        // `restartCapture` here would invoke `server.resetSession()` immediately
+        // and cut off the close notice).
+        cancelPendingUnlock()
+        textFocusWatch.sessionEnded()
         singleWindowID = 0
         sharedAXWindow = nil
         originalWindowFrame = nil
@@ -1226,6 +1334,8 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         viewerConnectedAt = nil
         pendingLock?.cancel() // stopped locally: someone is at the Mac
         pendingLock = nil
+        cancelPendingUnlock()
+        textFocusWatch.sessionEnded()
         unlockRecheckWork?.cancel()
         unlockRecheckWork = nil
         pendingDisplayRestore?.cancel() // a queued restore would restart capture
@@ -1251,6 +1361,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
             syncedCaptureActive = false
             syncedVirtualDisplayID = 0
             syncedSharedAXWindow = nil
+            syncedLiveTransportID = nil
             syncedCaptureScopeGen &+= 1
         }
         SCContentSharingPicker.shared.isActive = false
@@ -1364,6 +1475,8 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
                                  agentAccess.snapshot.agentActive, agentTag)
         }
         agentAccess.endSession(transportID: tid)
+        cancelPendingUnlock()
+        textFocusWatch.sessionEnded()
         viewerWantsDisplayList = false
         endedHere = true
         targetTransport.revokeMedia()
@@ -1516,6 +1629,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
             let button: CGMouseButton = b == 1 ? .right : (b == 2 ? .center : .left)
             let bit = 1 << b
             if kind == 2 { mouseButtonsDown |= bit } else { mouseButtonsDown &= ~bit }
+            if kind == 3 { textFocusWatch.poke() }
             let type: CGEventType
             switch (kind, button) {
             case (2, .left): type = .leftMouseDown
@@ -1541,7 +1655,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
             // one, as a keyboard's repeats are (and Screen Sharing's), so apps
             // and VMs don't read it as a fresh press.
             let repeated = kind == 5 && keysDown.contains(canvasX)
-            if kind == 5 { keysDown.insert(canvasX) } else { keysDown.remove(canvasX) }
+            if kind == 5 { keysDown.insert(canvasX) } else { keysDown.remove(canvasX); textFocusWatch.poke() }
             if let ev = CGEvent(keyboardEventSource: keySource, virtualKey: CGKeyCode(canvasX),
                                 keyDown: kind == 5) {
                 if repeated { ev.setIntegerValueField(.keyboardEventAutorepeat, value: 1) }
@@ -1566,8 +1680,10 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     /// Main: agent policy changed (toggle, pause, time limit, session) —
     /// tell an active agent whether its input is accepted now.
     func agentPolicyChanged() {
+        textFocusWatch.refreshGateNow()
         guard let targetTransport = transport, isLiveSession(targetTransport) else { return }
         let snap = agentAccess.snapshot
+        if snap.agentActive { cancelPendingUnlock(replyState: UnlockState.failed) }
         guard snap.agentActive else { return }
         let scope = agentAccess.scope(transportID: ObjectIdentifier(targetTransport))
         if !scope.control { viewerWantsDisplayList = false }
@@ -1695,6 +1811,372 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         let raw = CGEventFlags(rawValue: UInt64(UInt32(bitPattern: Int32(truncatingIfNeeded: flags))))
         guard !raw.isDisjoint(with: [.maskCommand, .maskControl, .maskAlternate]) else { return "(typing: key not recorded)" }
         return "key \(code) flags \(String(raw.rawValue, radix: 16))"
+    }
+
+    // MARK: - Text focus (§4.10, TEXT_FOCUS 0x64)
+
+    /// encodeQueue only: fast in-memory policy & scope check for `TEXT_FOCUS`
+    /// (excluding `engine.isRunning`, so `queryGate` can distinguish a policy
+    /// suppression from a transient mid-rebuild `.helloSent` state).
+    /// `TextFocusWatch.currentFocus` verifies live console & lock state off
+    /// `encodeQueue` before touching Accessibility.
+    private func isTextFocusPolicyAllowedOnEncodeQueue(transport: QUICTransport, engine: HostEngine) -> Bool {
+        guard engine.isBound(to: transport), !engine.contentPaused, !engine.mediaRevoked else { return false }
+        let (active, locked, offScreen, singleWindow) = lockStateLock.withLock {
+            (syncedCaptureActive, screenLock.isLocked, sessionOffScreen, syncedSingleWindowID)
+        }
+        guard active, !locked, !offScreen, singleWindow == 0 else { return false }
+        return agentAccess.admitShare(transportID: ObjectIdentifier(transport)) == nil
+    }
+
+    /// Main thread, once: constructs `TextFocusWatch` with immutable callbacks
+    /// bound to `HostControlDelivery`, capture-scope generation, and
+    /// engine-owned `setTextFocus`.
+    private func makeTextFocusWatch() -> TextFocusWatch {
+        TextFocusWatch(
+            queryGate: { [weak self] reply in
+                guard let self else { reply(.inactive); return }
+                self.encodeQueue.async { [weak self] in
+                    guard let self,
+                          let engine = self.engine,
+                          let transport = self.sessionTransport,
+                          engine.isBound(to: transport) else {
+                        reply(.inactive)
+                        return
+                    }
+                    guard self.isTextFocusPolicyAllowedOnEncodeQueue(transport: transport, engine: engine),
+                          let (bounds, gen) = self.currentSharedDisplayBoundsAndGen else {
+                        reply(.suppressed(transport))
+                        return
+                    }
+                    // Mid-rebuild (`.helloSent`): stay `.inactive` rather than
+                    // emitting `.suppressed`, avoiding `.none` flicker across
+                    // same-display resize/auto-scale rebuilds.
+                    guard engine.isRunning else {
+                        reply(.inactive)
+                        return
+                    }
+                    reply(.active(transport, bounds, gen))
+                }
+            },
+            deliver: { [weak self] transport, expectedGen, focus in
+                guard let self else { return }
+                self.encodeQueue.async { [weak self, weak transport] in
+                    guard let self, let transport,
+                          let live = HostControlDelivery.engine(current: self.engine,
+                                                                sessionTransport: self.sessionTransport,
+                                                                deliveredBy: transport) else { return }
+                    if let expectedGen {
+                        // Drop stale AX geometry if capture switched displays
+                        // or windows while Accessibility ran.
+                        let currentGen = self.lockStateLock.withLock { self.syncedCaptureScopeGen }
+                        guard expectedGen == currentGen else { return }
+                    }
+                    // Re-verify eligibility right before delivering in case
+                    // lock, single-window, pause, or View Only took effect
+                    // while the AX query ran. Do not downgrade on `!live.isRunning`:
+                    // `HostEngine.setTextFocus` buffers updates across `.helloSent`
+                    // and flushes them as soon as `HELLO_OK` completes.
+                    let effective: WireTextFocus
+                    if focus.hasText {
+                        effective = self.isTextFocusPolicyAllowedOnEncodeQueue(transport: transport, engine: live)
+                            ? focus : WireTextFocus.none
+                    } else {
+                        effective = WireTextFocus.none
+                    }
+                    live.setTextFocus(effective)
+                }
+            })
+    }
+
+    // MARK: - Remote unlock (§4.10, UNLOCK_TYPE 0x67 / UNLOCK_STATE 0x68)
+
+    private enum UnlockPostResult {
+        case typed
+        case nothingTyped(reason: String)
+        case typedWithoutReturn
+    }
+
+    /// Main-thread state for a pending unlock request (at most one in flight).
+    private var pendingUnlockSecret: SecretBytes?
+    private var pendingUnlockTransport: QUICTransport?
+    private var unlockGate: UnlockTypingGate?
+    private var unlockGateTimer: DispatchSourceTimer?
+    private var unlockGateStart: TimeInterval = 0
+    private var unlockFieldSignal: String?
+    private var unlockWakeAssertion: IOPMAssertionID = 0
+    private var unlockCooldown = UnlockCooldown()
+
+    /// Any thread: whether `peer` is an explicitly confirmed, controlling human
+    /// viewer (`approvedAs == .viewer`, never agents, never legacy `.unknown`,
+    /// never View Only) permitted to use `UNLOCK_TYPE`.
+    private func canRemoteUnlock(peer: QUICTransport.PeerCertificate?) -> Bool {
+        guard let peer,
+              !peer.isAgent,
+              let entry = authorizedViewers.entry(for: peer.fingerprint),
+              !entry.isAgent,
+              entry.approvedAs == .viewer,
+              !entry.viewOnly else { return false }
+        return true
+    }
+
+    private func replyUnlock(_ state: UInt8, to targetTransport: QUICTransport?) {
+        encodeQueue.async { [weak self, weak targetTransport] in
+            guard let self else { return }
+            HostControlDelivery.engine(current: self.engine, sessionTransport: self.sessionTransport,
+                                       deliveredBy: targetTransport)?.sendUnlockState(state)
+        }
+    }
+
+    private func releaseUnlockSlot() {
+        lockStateLock.withLock { unlockSlotBusy = false }
+    }
+
+    /// Main thread: validates session, unlock-notification lag, cooldown,
+    /// console ownership, lock state, and Accessibility, then arms
+    /// `UnlockTypingGate`. Takes ownership of `secret` and the reserved slot,
+    /// wiping `secret` and releasing the slot on every exit path.
+    private func typeUnlockPassword(_ secret: SecretBytes, for targetTransport: QUICTransport) {
+        let now = ProcessInfo.processInfo.systemUptime
+        if pendingUnlockSecret != nil {
+            secret.wipe()
+            onStatus("unlock request: another request is already waiting; ignored")
+        } else if isUnlockNotificationPendingClear {
+            secret.wipe()
+            releaseUnlockSlot()
+            onStatus("unlock request: screen already unlocking, nothing typed")
+            replyUnlock(UnlockState.notLocked, to: targetTransport)
+        } else if !unlockCooldown.isAllowed(now: now) {
+            secret.wipe()
+            releaseUnlockSlot()
+            onStatus("unlock request: throttled (cooldown active); refused")
+            replyUnlock(UnlockState.failed, to: targetTransport)
+        } else if isSessionOffScreenNow {
+            secret.wipe()
+            releaseUnlockSlot()
+            onStatus("unlock request: session is off console, nothing typed")
+            replyUnlock(UnlockState.failed, to: targetTransport)
+        } else if !Self.screenIsLocked {
+            secret.wipe()
+            releaseUnlockSlot()
+            onStatus("unlock request: screen not locked, nothing typed")
+            replyUnlock(UnlockState.notLocked, to: targetTransport)
+        } else if !ensureAccessibility() {
+            secret.wipe()
+            releaseUnlockSlot()
+            onStatus("unlock request: no Accessibility, nothing typed")
+            replyUnlock(UnlockState.failed, to: targetTransport)
+        } else {
+            pendingUnlockSecret = secret
+            pendingUnlockTransport = targetTransport
+            unlockGate = UnlockTypingGate(now: now)
+            unlockGateStart = now
+            unlockFieldSignal = nil
+            let t = DispatchSource.makeTimerSource(queue: .main)
+            t.schedule(deadline: .now(), repeating: UnlockTypingGate.interval)
+            t.setEventHandler { [weak self] in self?.unlockGateTick() }
+            unlockGateTimer = t
+            onStatus("unlock request: waiting for the lock screen to be ready")
+            t.resume()
+        }
+    }
+
+    /// Main thread, every 0.1 s while an unlock request is waiting.
+    private func unlockGateTick() {
+        guard var gate = unlockGate else { return }
+        guard let targetTransport = pendingUnlockTransport, isLiveSession(targetTransport) else {
+            cancelPendingUnlock()
+            return
+        }
+        let tid = ObjectIdentifier(targetTransport)
+        guard canRemoteUnlock(peer: targetTransport.peerCertificate),
+              !agentAccess.isAgentDriving(for: tid),
+              agentAccess.admit(transportID: tid, agentInput: false) == nil else {
+            cancelPendingUnlock(replyState: UnlockState.failed)
+            onStatus("unlock request: viewer no longer permitted to unlock; cancelled")
+            return
+        }
+        if isUnlockNotificationPendingClear {
+            cancelPendingUnlock(replyState: UnlockState.notLocked)
+            onStatus("unlock request: screen already unlocking, nothing typed")
+            return
+        }
+        let signal = TextFocusWatch.lockScreenFieldSignal()
+        if let signal { unlockFieldSignal = signal }
+        let onConsole = !isSessionOffScreenNow
+        let screen = UnlockLockScreen(
+            onConsole: onConsole,
+            locked: Self.screenIsLocked && !isUnlockNotificationPendingClear,
+            displayAwake: CGDisplayIsAsleep(CGMainDisplayID()) == 0,
+            fieldReady: signal != nil)
+        let step = gate.step(now: ProcessInfo.processInfo.systemUptime, screen)
+        unlockGate = gate
+        let waited = String(format: "%.1f", ProcessInfo.processInfo.systemUptime - unlockGateStart)
+        switch step {
+        case .wait, .finished:
+            return
+        case .wakeDisplay:
+            if unlockWakeAssertion != 0 {
+                IOPMAssertionRelease(unlockWakeAssertion)
+                unlockWakeAssertion = 0
+            }
+            var activity: IOPMAssertionID = 0
+            if IOPMAssertionDeclareUserActivity("Glass Act unlock" as CFString, kIOPMUserActiveLocal, &activity) == kIOReturnSuccess {
+                unlockWakeAssertion = activity
+            }
+            onStatus("unlock request: display asleep, waking it")
+        case .type:
+            // Re-verify immediately before posting events.
+            guard !isSessionOffScreenNow else {
+                cancelPendingUnlock(replyState: UnlockState.failed)
+                onStatus("unlock request: session left console before typing, nothing typed")
+                return
+            }
+            guard !isUnlockNotificationPendingClear, Self.screenIsLocked else {
+                cancelPendingUnlock(replyState: UnlockState.notLocked)
+                onStatus("unlock request: screen unlocked before typing, nothing typed")
+                return
+            }
+            guard TextFocusWatch.lockScreenFieldSignal() != nil else {
+                cancelPendingUnlock(replyState: UnlockState.failed)
+                onStatus("unlock request: lock screen password field disappeared before typing, nothing typed")
+                return
+            }
+            onStatus("unlock request: lock screen ready after \(waited) s (\(unlockFieldSignal ?? "loginwindow secure entry"))")
+            guard let secret = pendingUnlockSecret else {
+                cancelPendingUnlock(replyState: UnlockState.failed)
+                return
+            }
+            let result = postUnlockPassword(secret, for: targetTransport)
+            cancelPendingUnlock()
+            switch result {
+            case .typed:
+                unlockCooldown.recordAttempt(now: ProcessInfo.processInfo.systemUptime)
+                onStatus("unlock request: typed unlock password and Return")
+                replyUnlock(UnlockState.typed, to: targetTransport)
+                scheduleUnlockRecheck(remaining: 30)
+            case let .nothingTyped(reason):
+                onStatus("unlock request: \(reason), nothing typed")
+                replyUnlock(UnlockState.failed, to: targetTransport)
+            case .typedWithoutReturn:
+                unlockCooldown.recordAttempt(now: ProcessInfo.processInfo.systemUptime)
+                onStatus("unlock request: lock screen state changed mid-typing; Return not posted")
+                replyUnlock(UnlockState.failed, to: targetTransport)
+            }
+        case .notLocked:
+            cancelPendingUnlock(replyState: UnlockState.notLocked)
+            onStatus("unlock request: screen unlocked while waiting, nothing typed")
+        case .notReady:
+            let lastSignal = unlockFieldSignal ?? "none"
+            cancelPendingUnlock(replyState: UnlockState.failed)
+            onStatus("unlock request: lock screen not ready after \(waited) s (on console: \(screen.onConsole), "
+                     + "display awake: \(screen.displayAwake), field signal: \(lastSignal)), nothing typed")
+        }
+    }
+
+    /// Main thread: transcodes UTF-8 directly into a wiped UTF-16 buffer (no
+    /// `String` or slice copies), pre-builds all `CGEvent`s from the dedicated
+    /// main-thread `unlockKeySource`, and re-verifies live lock-screen readiness
+    /// (`kCGSSessionSecureInputPID` owned by system `loginwindow`, locked, on
+    /// console, no pending unlock notification) immediately before every chunk
+    /// pair and before Return (keyCode 36). Posts to `.cghidEventTap` (same
+    /// HID path manual Screen Sharing typing uses; `loginwindow` ignores
+    /// user-space `CGEventPostToPid`). Never logs the password or its length.
+    private func postUnlockPassword(_ secret: SecretBytes, for targetTransport: QUICTransport) -> UnlockPostResult {
+        let tid = ObjectIdentifier(targetTransport)
+        func stillAuthorizedAndLocked() -> Bool {
+            lockStateLock.withLock { syncedLiveTransportID == tid }
+                && isLiveSession(targetTransport)
+                && canRemoteUnlock(peer: targetTransport.peerCertificate)
+                && !agentAccess.isAgentDriving(for: tid)
+                && agentAccess.admit(transportID: tid, agentInput: false) == nil
+                && !isUnlockNotificationPendingClear
+                && Self.screenIsLocked
+                && !isSessionOffScreenNow
+                && TextFocusWatch.lockScreenFieldSignal() != nil
+        }
+        let units = UnsafeMutableBufferPointer<UInt16>.allocate(capacity: UnlockState.maxPasswordBytes)
+        defer {
+            if let base = units.baseAddress {
+                let byteLen = units.count * MemoryLayout<UInt16>.stride
+                _ = memset_s(base, byteLen, 0, byteLen)
+            }
+            units.deallocate()
+        }
+        let unitCount: Int? = secret.withUnsafeBytes { raw in
+            UnlockPasswordValidation.transcodeUTF16(utf8: raw, into: units)
+        }
+        guard let unitCount, unitCount > 0, let unitBase = units.baseAddress else {
+            return .nothingTyped(reason: "invalid password text")
+        }
+
+        // Pre-build every CGEvent before posting anything so a construction
+        // failure never submits a partial password or omits Return.
+        var chunkPairs: [(down: CGEvent, up: CGEvent)] = []
+        var i = 0
+        while i < unitCount {
+            var end = min(i + 20, unitCount)
+            if end < unitCount, UTF16.isTrailSurrogate(units[end]) { end -= 1 }
+            let len = end - i
+            guard len > 0 else { return .nothingTyped(reason: "invalid UTF-16 chunk boundary") }
+            guard let down = CGEvent(keyboardEventSource: unlockKeySource, virtualKey: 0, keyDown: true),
+                  let up = CGEvent(keyboardEventSource: unlockKeySource, virtualKey: 0, keyDown: false) else {
+                return .nothingTyped(reason: "failed to construct keyboard event")
+            }
+            down.flags = []
+            up.flags = []
+            down.keyboardSetUnicodeString(stringLength: len, unicodeString: unitBase + i)
+            up.keyboardSetUnicodeString(stringLength: len, unicodeString: unitBase + i)
+            chunkPairs.append((down, up))
+            i = end
+        }
+        guard let returnDown = CGEvent(keyboardEventSource: unlockKeySource, virtualKey: 36, keyDown: true),
+              let returnUp = CGEvent(keyboardEventSource: unlockKeySource, virtualKey: 36, keyDown: false) else {
+            return .nothingTyped(reason: "failed to construct Return event")
+        }
+        returnDown.flags = []
+        returnUp.flags = []
+
+        var postedAny = false
+        for pair in chunkPairs {
+            guard stillAuthorizedAndLocked() else {
+                return postedAny ? .typedWithoutReturn : .nothingTyped(reason: "lock screen or authorization state changed before typing")
+            }
+            pair.down.post(tap: .cghidEventTap)
+            pair.up.post(tap: .cghidEventTap)
+            postedAny = true
+        }
+        guard stillAuthorizedAndLocked() else {
+            return .typedWithoutReturn
+        }
+        returnDown.post(tap: .cghidEventTap)
+        returnUp.post(tap: .cghidEventTap)
+        return .typed
+    }
+
+    /// Main thread: drops any pending unlock request, wipes its `SecretBytes`
+    /// in place with `memset_s`, releases any wake assertion and the in-flight
+    /// slot, and optionally replies with `replyState`.
+    private func cancelPendingUnlock(replyState: UInt8? = nil) {
+        let target = pendingUnlockTransport
+        let hadPending = pendingUnlockSecret != nil
+        unlockGateTimer?.cancel()
+        unlockGateTimer = nil
+        unlockGate = nil
+        unlockFieldSignal = nil
+        pendingUnlockTransport = nil
+        pendingUnlockSecret?.wipe()
+        pendingUnlockSecret = nil
+        if unlockWakeAssertion != 0 {
+            IOPMAssertionRelease(unlockWakeAssertion)
+            unlockWakeAssertion = 0
+        }
+        if hadPending {
+            releaseUnlockSlot()
+        }
+        if let state = replyState, hadPending, let target {
+            replyUnlock(state, to: target)
+        }
     }
 
     /// Accessibility (TCC) is required for CGEventPost. Checked SILENTLY
@@ -2522,6 +3004,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         let filter = SCContentFilter(desktopIndependentWindow: window)
         if savedDisplayFilter == nil { savedDisplayFilter = lastFilter }
         singleWindowID = window.windowID
+        textFocusWatch.refreshGateNow()
         // A hidden/minimized pick must surface the real window first: input
         // maps through SCREEN coordinates, so an off-screen window would
         // stream pixels while routing clicks to whatever sits under its
@@ -2602,6 +3085,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         singleWindowID = 0
         sharedAXWindow = nil
         originalWindowFrame = nil
+        textFocusWatch.refreshGateNow()
         if let vd = virtualDisplay {
             savedDisplayFilter = nil
             onStatus(reason)
@@ -3011,6 +3495,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
                 self.syncedVirtualDisplayID = vd.displayID
                 self.syncedCaptureScopeGen &+= 1
             }
+            self.invalidateTextFocusForScopeChange()
             let bounds = CGDisplayBounds(vd.displayID)
             self.onStatus("virtual display \(vd.widthPoints)×\(vd.heightPoints) online"
                           + (vd.isMirrored ? ", desktop mirrored to it" : " (mirroring refused)") + " — sharing it")
@@ -3023,10 +3508,13 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     /// physical display (the caller rebuilds the capture).
     private func tearDownVirtualDisplay() {
         virtualDisplayRequestGen &+= 1
-        lockStateLock.withLock {
+        let hadSynced = lockStateLock.withLock { () -> Bool in
+            let had = syncedVirtualDisplayID != 0
             syncedVirtualDisplayID = 0
-            syncedCaptureScopeGen &+= 1
+            if had { syncedCaptureScopeGen &+= 1 }
+            return had
         }
+        if hadSynced { invalidateTextFocusForScopeChange() }
         guard let vd = virtualDisplay else { return }
         vd.mirror(false)
         virtualDisplay = nil // releasing it removes the display
@@ -3203,6 +3691,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
             engine = made
             if engineStartPending {
                 engineStartPending = false
+                made.unlockAvailable = canRemoteUnlock(peer: waiting.peerCertificate)
                 made.start(nowUS: MonotonicClock.nowUS)
             }
         }
@@ -3677,14 +4166,20 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         }
     }
 
-    /// The session's screen is locked (CGSessionCopyCurrentDictionary).
-    static var screenIsLocked: Bool {
-        guard let info = CGSessionCopyCurrentDictionary() as? [String: Any] else { return false }
+    /// Live lock-screen reading from `CGSessionCopyCurrentDictionary`, or `nil`
+    /// when WindowServer's session dictionary is temporarily unavailable.
+    static var screenLockReading: Bool? {
+        guard let info = CGSessionCopyCurrentDictionary() as? [String: Any] else { return nil }
         return (info["CGSSessionScreenIsLocked"] as? Bool) ?? false
     }
 
-    /// True when this login session owns the active console (not Fast User
-    /// Switched away). Fails closed if the session dictionary is unavailable.
+    /// The session's screen is locked (`CGSessionCopyCurrentDictionary`).
+    static var screenIsLocked: Bool {
+        screenLockReading == true
+    }
+
+    /// True only when `CGSessionCopyCurrentDictionary` explicitly confirms this
+    /// login session owns the console (fail-closed if unavailable).
     static var sessionIsOnConsole: Bool {
         guard let info = CGSessionCopyCurrentDictionary() as? [String: Any] else { return false }
         return (info[kCGSessionOnConsoleKey as String] as? Bool) ?? false
@@ -3839,6 +4334,12 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
             }
             let scope = self.agentAccess.scope(transportID: tid)
             engine?.sendAgentScope(control: scope.control, reason: scope.reason)
+            self.textFocusWatch.refreshGateNow()
+            if self.agentAccess.isAgentDriving(for: tid) {
+                DispatchQueue.main.async { [weak self] in
+                    self?.cancelPendingUnlock(replyState: UnlockState.failed)
+                }
+            }
         }
         engine.onViewerBye = { [weak self] reason in
             guard let self else { return }
@@ -3952,9 +4453,11 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
             }
         }
         engine.onPausedChanged = { [weak self, weak transport] paused in
-            self?.applyCaptureRate(paused: paused, transport: transport)
-            self?.onStatus(paused ? "viewer occluded — content paused (keep-alives only)"
-                                  : "viewer visible — capture at full rate")
+            guard let self else { return }
+            self.applyCaptureRate(paused: paused, transport: transport)
+            self.textFocusWatch.refreshGateNow()
+            self.onStatus(paused ? "viewer occluded — content paused (keep-alives only)"
+                                 : "viewer visible — capture at full rate")
         }
         engine.onWindowSelect = { [weak self, weak engine, weak transport] windowID in
             guard let self else { return }
@@ -4033,6 +4536,65 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
             }
             DispatchQueue.main.async { [weak self, weak transport] in
                 self?.sendDisplaySnapshots(maxSide: Int(maxSide), transport: transport)
+            }
+        }
+        engine.unlockAvailable = canRemoteUnlock(peer: transport.peerCertificate)
+        engine.onUnlockType = { [weak self, weak engine, weak transport] password in
+            guard let self else { password.wipe(); return }
+            let peer = transport?.peerCertificate
+            // Enforce eligibility and reserve the single in-flight slot right
+            // on `encodeQueue` so ineligible or repeated requests never queue
+            // closures retaining password bytes on `main`.
+            let agentInvolved = self.authorizedViewers.isAgentPeer(peer) || self.agentAccess.isAgentDriving(for: tid)
+            guard self.canRemoteUnlock(peer: peer), !self.agentAccess.isAgentDriving(for: tid),
+                  self.agentAccess.admit(transportID: tid, agentInput: false) == nil else {
+                password.wipe()
+                let why = agentInvolved ? "agents cannot unlock this Mac"
+                    : (self.agentAccess.admit(transportID: tid, agentInput: false)?.reason ?? "not permitted")
+                if agentInvolved { self.agentAudit.denied("unlock", why) }
+                self.onStatus("unlock request: refused (\(why)), nothing typed")
+                engine?.sendUnlockState(UnlockState.failed)
+                return
+            }
+            let validUTF8 = password.withUnsafeBytes { UnlockPasswordValidation.isValidUTF8($0) }
+            guard validUTF8 else {
+                password.wipe()
+                self.onStatus("unlock request: invalid password text, nothing typed")
+                engine?.sendUnlockState(UnlockState.failed)
+                return
+            }
+            let reserved = self.lockStateLock.withLock { () -> Bool in
+                guard !self.unlockSlotBusy else { return false }
+                self.unlockSlotBusy = true
+                return true
+            }
+            guard reserved else {
+                password.wipe()
+                self.onStatus("unlock request: another request is already waiting; ignored")
+                return
+            }
+            let deliveredTransport = transport
+            DispatchQueue.main.async { [weak self, weak deliveredTransport] in
+                guard let self else { password.wipe(); return }
+                guard let deliveredTransport, self.isLiveSession(deliveredTransport) else {
+                    password.wipe()
+                    self.releaseUnlockSlot()
+                    return
+                }
+                let livePeer = deliveredTransport.peerCertificate
+                let liveAgent = self.authorizedViewers.isAgentPeer(livePeer) || self.agentAccess.isAgentDriving(for: tid)
+                guard self.canRemoteUnlock(peer: livePeer), !self.agentAccess.isAgentDriving(for: tid),
+                      self.agentAccess.admit(transportID: tid, agentInput: false) == nil else {
+                    password.wipe()
+                    self.releaseUnlockSlot()
+                    let why = liveAgent ? "agents cannot unlock this Mac"
+                        : (self.agentAccess.admit(transportID: tid, agentInput: false)?.reason ?? "not permitted")
+                    if liveAgent { self.agentAudit.denied("unlock", why) }
+                    self.onStatus("unlock request: refused (\(why)), nothing typed")
+                    self.replyUnlock(UnlockState.failed, to: deliveredTransport)
+                    return
+                }
+                self.typeUnlockPassword(password, for: deliveredTransport)
             }
         }
         engine.onWindowControl = { [weak self, weak transport] action, width, height in
@@ -4181,7 +4743,9 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         }
         endSession()
         refreshScreenLockState()
+        let adoptedTID = ObjectIdentifier(transport)
         self.transport = transport
+        lockStateLock.withLock { syncedLiveTransportID = adoptedTID }
         endedHere = false
         // Capture starts with the session (it's idle while nobody watches); a viewer back
         // within the grace finds it still running.
@@ -4204,7 +4768,6 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
             }
         }
         // Clipboard sync is session-scoped (one timer), not per engine rebuild.
-        let adoptedTID = ObjectIdentifier(transport)
         startClipboardSync { [weak self, weak transport] fmt, data in
             guard let self else { return }
             // Not to a View Only key, nor an agent whose control is off, nor while locked/off-console.
@@ -4242,6 +4805,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
                 engine.handleControl(data, nowUS: arrivedUS)
                 if !wasRunning && engine.state == .running {
                     self.onStatus("handshake complete — streaming to viewer")
+                    self.textFocusWatch.refreshGateNow()
                     // a display pick's answer, then the list, once its rebuilt session runs
                     if let answer = self.pendingDisplaySelected {
                         self.pendingDisplaySelected = nil
@@ -4269,6 +4833,16 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
             }
         }
         transport.onState = { [weak self, weak transport] state in
+            switch state {
+            case .failed, .cancelled:
+                self?.lockStateLock.withLock {
+                    if self?.syncedLiveTransportID == adoptedTID {
+                        self?.syncedLiveTransportID = nil
+                    }
+                }
+            case .connecting, .ready:
+                break
+            }
             DispatchQueue.main.async {
                 guard let self, let transport, self.transport === transport else { return }
                 self.transportStateChanged(state)
@@ -4413,6 +4987,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
                                                                   deliveredBy: activeTransport) {
                     let locked = self.isScreenLockedNow
                     engine.setHostNotice(self.effectiveHostNotice(locked: locked))
+                    engine.unlockAvailable = self.canRemoteUnlock(peer: activeTransport.peerCertificate)
                     if locked {
                         engine.extraHelloCaps &= ~WireCaps.windowList
                     } else {
@@ -4430,6 +5005,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
             approvalsChanged()
             if isAgent { agentAudit.log("agent connected (\(sessionPeerSummary))") }
             onStatus(isAgent ? "agent connected" : "viewer connected")
+            textFocusWatch.sessionStarted()
         case .failed, .cancelled:
             let closingTransport = transport
             let closingID = closingTransport.map(ObjectIdentifier.init)
@@ -4479,6 +5055,8 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
 
     /// Main thread. Drop the current session's transport, timer, and engine.
     private func endSession() {
+        cancelPendingUnlock()
+        textFocusWatch.sessionEnded()
         viewerWantsDisplayList = false
         displaySwitchInProgress = false
         disconnectingTransportID = nil
@@ -4492,6 +5070,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
             agentAccess.endSession(transportID: ObjectIdentifier(ending))
         }
         transport = nil
+        lockStateLock.withLock { syncedLiveTransportID = nil }
         ending?.cancel() // no-op if it already ended
         encodeQueue.async { [weak self] in
             self?.releaseHeldInput()

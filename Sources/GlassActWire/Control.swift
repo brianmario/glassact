@@ -150,6 +150,48 @@ public enum WindowThumbFormat {
     public static let jpeg: UInt8 = 3
 }
 
+/// Text focus (§4.10) — host → viewer, TEXT_FOCUS (type 0x64): where typing
+/// goes on the host. Numbers only: no text, value, title, or selection of the
+/// element ever crosses the wire. `hasText` false = no text field is focused
+/// (or focus reporting is suppressed). Frames are in global points (top-left
+/// of the menu-bar screen); width 0 = unknown. Wire format matches Duo Desktop
+/// (github.com/Stratechery/duo-desktop), byte for byte.
+public struct WireTextFocus: Equatable, Sendable {
+    public var hasText: Bool
+    public var fieldX: Int32, fieldY: Int32, fieldW: UInt16, fieldH: UInt16
+    public var caretX: Int32, caretY: Int32, caretW: UInt16, caretH: UInt16
+
+    public init(hasText: Bool, fieldX: Int32 = 0, fieldY: Int32 = 0, fieldW: UInt16 = 0, fieldH: UInt16 = 0,
+                caretX: Int32 = 0, caretY: Int32 = 0, caretW: UInt16 = 0, caretH: UInt16 = 0) {
+        self.hasText = hasText
+        self.fieldX = fieldX; self.fieldY = fieldY; self.fieldW = fieldW; self.fieldH = fieldH
+        self.caretX = caretX; self.caretY = caretY; self.caretW = caretW; self.caretH = caretH
+    }
+
+    public static let none = WireTextFocus(hasText: false)
+    /// Body is always this many bytes: 1 flag + 2 × (4 + 4 + 2 + 2).
+    public static let bodyLength = 25
+}
+
+/// Remote unlock (§4.10) — UNLOCK_STATE (type 0x68), host → viewer.
+/// `available` is sent once after the handshake when the host accepts
+/// UNLOCK_TYPE (0x67) for this session; an older host or one refusing unlock
+/// never sends it. Wire format matches Duo Desktop
+/// (github.com/Stratechery/duo-desktop), byte for byte.
+public enum UnlockState {
+    public static let available: UInt8 = 0
+    /// The host verified this session is on console and still locked, then
+    /// typed the password and Return.
+    public static let typed: UInt8 = 1
+    /// The screen was not locked when checked: nothing was typed.
+    public static let notLocked: UInt8 = 2
+    /// The host refused or could not type (not permitted, off console, no
+    /// Accessibility, busy/cooldown, or lock screen did not become ready).
+    public static let failed: UInt8 = 3
+    /// Longest password accepted on the wire, in UTF-8 bytes.
+    public static let maxPasswordBytes = 256
+}
+
 /// Single-window mode: WINDOW_CONTROL actions.
 public enum WindowAction {
     public static let fullscreen: UInt8 = 1
@@ -402,6 +444,16 @@ public enum ControlMessage: Equatable, Sendable {
     /// Overview snapshots (§4.10) — host → viewer: one display's still
     /// (`WireDisplaySnapshot`). Type 0x66.
     case displaySnapshot(WireDisplaySnapshot)
+    /// Text focus (§4.10) — host → viewer: where typing goes (`WireTextFocus`).
+    /// Numbers only, never text content. Type 0x64.
+    case textFocus(WireTextFocus)
+    /// Remote unlock (§4.10) — viewer → host: UTF-8 Mac password (1...256
+    /// bytes), typed with Return only if this session is on console and still
+    /// locked. Carried in `SecretBytes` (non-COW, `memset_s`-wiped, redacted).
+    /// Type 0x67.
+    case unlockType(password: SecretBytes)
+    /// Remote unlock (§4.10) — host → viewer (`UnlockState`). Type 0x68.
+    case unlockState(state: UInt8)
     /// Single-window mode — viewer → host: a window-chrome action on the
     /// shared window:
     ///   1 fullscreen  — toggle the host window full-screen (via Accessibility);
@@ -532,8 +584,11 @@ public enum ControlMessage: Equatable, Sendable {
         case .displayList: 0x60
         case .displaySelect: 0x61
         case .displaySelected: 0x62
+        case .textFocus: 0x64
         case .displaySnapshotRequest: 0x65
         case .displaySnapshot: 0x66
+        case .unlockType: 0x67
+        case .unlockState: 0x68
         }
     }
 
@@ -766,6 +821,19 @@ public enum ControlMessage: Equatable, Sendable {
             body.writeU16(s.height)
             body.writeVarint(UInt32(s.bytes.count))
             body.writeBytes(s.bytes)
+        case let .textFocus(f):
+            body.writeU8(f.hasText ? 1 : 0)
+            body.writeU32(UInt32(bitPattern: f.fieldX)); body.writeU32(UInt32(bitPattern: f.fieldY))
+            body.writeU16(f.fieldW); body.writeU16(f.fieldH)
+            body.writeU32(UInt32(bitPattern: f.caretX)); body.writeU32(UInt32(bitPattern: f.caretY))
+            body.writeU16(f.caretW); body.writeU16(f.caretH)
+        case let .unlockType(password):
+            unsafe password.withUnsafeBytes { raw in
+                body.writeVarint(UInt32(raw.count))
+                unsafe body.writeBytes(raw)
+            }
+        case let .unlockState(state):
+            body.writeU8(state)
         }
         return body.bytes
     }
@@ -975,6 +1043,15 @@ public enum ControlMessage: Equatable, Sendable {
                 requestedID: req, status: status, displayID: id, x: Int32(bitPattern: x), y: Int32(bitPattern: y),
                 width: w, height: h, pictureWidth: pw, pictureHeight: ph, pointerPlaced: placed == 1,
                 pointerX: Int32(bitPattern: px), pointerY: Int32(bitPattern: py)))
+        case 0x64:
+            guard let flag = r.readU8(), flag <= 1,
+                  let fx = r.readU32(), let fy = r.readU32(), let fw = r.readU16(), let fh = r.readU16(),
+                  let cx = r.readU32(), let cy = r.readU32(), let cw = r.readU16(), let ch = r.readU16()
+            else { return nil }
+            return .textFocus(WireTextFocus(
+                hasText: flag == 1, fieldX: Int32(bitPattern: fx), fieldY: Int32(bitPattern: fy),
+                fieldW: fw, fieldH: fh, caretX: Int32(bitPattern: cx), caretY: Int32(bitPattern: cy),
+                caretW: cw, caretH: ch))
         case 0x65:
             guard let side = r.readU16() else { return nil }
             return .displaySnapshotRequest(maxSide: side)
@@ -984,6 +1061,14 @@ public enum ControlMessage: Equatable, Sendable {
             else { return nil }
             return unsafe .displaySnapshot(WireDisplaySnapshot(
                 displayID: id, format: fmt, width: w, height: h, bytes: [UInt8](bytes)))
+        case 0x67:
+            guard let len = r.readVarint(), len > 0, Int(len) <= UnlockState.maxPasswordBytes,
+                  Int(len) <= r.remaining, let bytes = unsafe r.readBytes(Int(len))
+            else { return nil }
+            return unsafe .unlockType(password: SecretBytes(copying: bytes))
+        case 0x68:
+            guard let state = r.readU8() else { return nil }
+            return .unlockState(state: state)
         default:
             return nil
         }
@@ -992,7 +1077,11 @@ public enum ControlMessage: Equatable, Sendable {
     /// Known TLV types. Everything beyond is skipped by the deframer
     /// using its declared length.
     public static func isKnownType(_ t: UInt8) -> Bool {
-        (0x01...0x1F).contains(t) || (0x60...0x62).contains(t) || t == 0x65 || t == 0x66
+        (0x01...0x1F).contains(t) || (0x60...0x62).contains(t) || (0x64...0x68).contains(t)
+    }
+
+    public static func isSensitiveType(_ t: UInt8) -> Bool {
+        t == 0x67
     }
 }
 

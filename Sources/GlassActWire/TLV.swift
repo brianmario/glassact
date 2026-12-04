@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 /// A message family carried over a reliable, ordered stream with
@@ -11,6 +12,13 @@ public protocol TLVMessage: Equatable, Sendable {
     static func isKnownType(_ t: UInt8) -> Bool
     /// Upper bound on a single TLV body (INV-6: no unbounded buffering).
     static var maxBodyLength: UInt32 { get }
+    /// Whether frames of this TLV type carry secret material (e.g. `UNLOCK_TYPE`)
+    /// whose raw bytes in the deframer buffer must be securely wiped upon consumption.
+    static func isSensitiveType(_ t: UInt8) -> Bool
+}
+
+public extension TLVMessage {
+    static func isSensitiveType(_ t: UInt8) -> Bool { false }
 }
 
 /// Incremental TLV deframer. Feed arbitrary chunks with `append`, drain events
@@ -35,8 +43,21 @@ public struct TLVDeframer<M: TLVMessage> {
 
     public init() {}
 
-    public mutating func append(_ data: some Sequence<UInt8>) {
+    public mutating func append(_ data: some Collection<UInt8>) {
         guard !isMalformed else { return }
+        let incoming = data.count
+        guard incoming > 0 else { return }
+        if !buffer.isEmpty, buffer.count + incoming > buffer.capacity {
+            // Explicitly scrub the old backing buffer before releasing it on
+            // growth so a fragmented sensitive frame never lingers in freed heap.
+            let remaining = buffer.count - readOffset
+            var grown: [UInt8] = []
+            grown.reserveCapacity(max(buffer.capacity * 2, remaining + max(incoming, 64)))
+            if remaining > 0 { grown.append(contentsOf: buffer[readOffset...]) }
+            wipeBufferRange(0 ..< buffer.count)
+            buffer = grown
+            readOffset = 0
+        }
         buffer.append(contentsOf: data)
     }
 
@@ -51,7 +72,30 @@ public struct TLVDeframer<M: TLVMessage> {
     private enum Scan {
         case needMore
         case malformed
-        case handled(nextOffset: Int)
+        case handled(nextOffset: Int, wipeRange: Range<Int>?)
+    }
+
+    /// Securely zeroes and releases any buffered bytes (e.g. partial sensitive
+    /// frames retained when a session fails or tears down mid-frame).
+    public mutating func wipeBuffer() {
+        if !buffer.isEmpty {
+            wipeBufferRange(0 ..< buffer.count)
+            buffer.removeAll(keepingCapacity: false)
+        }
+        readOffset = 0
+    }
+
+    private mutating func wipeBufferRange(_ range: Range<Int>) {
+        guard !range.isEmpty else { return }
+        let clampedStart = max(0, min(range.lowerBound, buffer.count))
+        let clampedEnd = max(clampedStart, min(range.upperBound, buffer.count))
+        let count = clampedEnd - clampedStart
+        guard count > 0 else { return }
+        buffer.withUnsafeMutableBytes { raw in
+            if let base = raw.baseAddress {
+                unsafe _ = memset_s(base + clampedStart, count, 0, count)
+            }
+        }
     }
 
     /// Drain the next complete TLV frame without allocating a parsed `M` first.
@@ -63,6 +107,7 @@ public struct TLVDeframer<M: TLVMessage> {
         let scan = buffer.withUnsafeBytes { raw -> Scan in
             guard offset < raw.count else { return .needMore }
             let type = unsafe raw[offset]
+            let sensitive = M.isSensitiveType(type)
             // Varint length, distinguishing "truncated so far" from "malformed".
             var lenValue: UInt32 = 0
             var lenSize = 0
@@ -77,14 +122,17 @@ public struct TLVDeframer<M: TLVMessage> {
                 if lenSize == 4 { return .malformed }
                 shift &+= 7
             }
-            guard lenValue <= M.maxBodyLength else { return .malformed }
+            guard lenValue <= M.maxBodyLength else {
+                return .malformed
+            }
             let bodyStart = offset + 1 + lenSize
             let bodyLen = Int(lenValue)
             guard raw.count - bodyStart >= bodyLen else { return .needMore }
             let bodyEnd = bodyStart + bodyLen
             let body = unsafe UnsafeRawBufferPointer(rebasing: raw[bodyStart ..< bodyEnd])
+            let wipe = sensitive ? offset ..< bodyEnd : nil
             switch unsafe handle(type, body) {
-            case .handled: return .handled(nextOffset: bodyEnd)
+            case .handled: return .handled(nextOffset: bodyEnd, wipeRange: wipe)
             case .malformed: return .malformed
             }
         }
@@ -92,17 +140,30 @@ public struct TLVDeframer<M: TLVMessage> {
         case .needMore:
             return false
         case .malformed:
+            wipeBuffer()
             isMalformed = true
-            buffer.removeAll(keepingCapacity: false)
-            readOffset = 0
             return false
-        case let .handled(nextOffset):
+        case let .handled(nextOffset, wipeRange):
+            if let wipeRange { wipeBufferRange(wipeRange) }
             readOffset = nextOffset
             if readOffset == buffer.count {
                 buffer.removeAll(keepingCapacity: true)
                 readOffset = 0
             } else if readOffset > 4096 {
-                buffer.removeFirst(readOffset)
+                // Compact unread bytes to the front and scrub the vacated tail
+                // before shrinking `count` so a partial sensitive frame shifted
+                // leftward never leaves a cleartext copy in capacity slack.
+                let shift = readOffset
+                let remaining = buffer.count - shift
+                buffer.withUnsafeMutableBytes { raw in
+                    if let base = raw.baseAddress {
+                        if remaining > 0 {
+                            unsafe _ = memmove(base, base + shift, remaining)
+                        }
+                        unsafe _ = memset_s(base + remaining, shift, 0, shift)
+                    }
+                }
+                buffer.removeLast(shift)
                 readOffset = 0
             }
             return true

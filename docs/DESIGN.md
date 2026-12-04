@@ -304,8 +304,11 @@ TileLedger / batches ◄────── QUIC control ─── ACK, NACKs, SC
 | 0x60 | DISPLAY_LIST | H→V | count u8, then each display: id u32, name (varint length + UTF-8), x i32, y i32 (global points), width u16, height u16 (points), pixelsPerPoint×100 u16, rotation u16 (degrees), flags u8 (1 main, 2 shown now), thumbFormat u8 (as WINDOW_LIST's, ≤ 2), thumbWidth u16, thumbHeight u16, thumb (varint length + bytes). Sent on DISPLAY_SELECT 0 and again when displays change, to a viewer that asked (§4.10 display choice) |
 | 0x61 | DISPLAY_SELECT | V→H | displayID u32 (0 = send DISPLAY_LIST), placePointer u8 (0/1), pointerX i32, pointerY i32 (global points). Share that display, in session; with placePointer, put the pointer there, clamped inside it. Only to a host whose HELLO carries `displayList` (§3.8) |
 | 0x62 | DISPLAY_SELECTED | H→V | requestedID u32, status u8 (0 ok, 1 not offered, 2 not now, 3 failed; 255 is the viewer's own "connection lost", never sent), displayID u32 (now shared; on a refusal the one still shared), x i32, y i32, width u16, height u16 (its place, points), pictureWidth u16, pictureHeight u16 (the picture sent, pixels), pointerPlaced u8, pointerX i32, pointerY i32. The answer to each DISPLAY_SELECT but 0, once the new session runs |
+| 0x64 | TEXT_FOCUS | H→V | hasText u8 (0/1), fieldX i32, fieldY i32, fieldW u16, fieldH u16, caretX i32, caretY i32, caretW u16, caretH u16 (fixed 25 B, global points, numbers only; never text content). Sent on focus changes to a controlling full-display viewer while unlocked, on console, and unpaused (§4.10 text focus) |
 | 0x65 | DISPLAY_SNAPSHOT_REQUEST | V→H | maxSide u16: long side in pixels (clamped to 64–960 by the host). Ask for a fresh still of every offered physical display (§4.10 overview snapshots) |
 | 0x66 | DISPLAY_SNAPSHOT | H→V | displayID u32, format u8 (`WindowThumbFormat`: 1 lossy WebP, 2 AVIF, 3 JPEG), width u16, height u16, bytes (varint length + image). One display's still, sent in answer to DISPLAY_SNAPSHOT_REQUEST (§4.10) |
+| 0x67 | UNLOCK_TYPE | V→H | len varint (1–256), UTF-8 Mac login password bytes. Typed with Return only when the session is on console, still locked, and owned by an approved controlling human viewer (never agents or View Only; rate-limited; never logged or stored, §4.10 remote unlock) |
+| 0x68 | UNLOCK_STATE | H→V | state u8 (`UnlockState`: 0 available — sent once after handshake for eligible human viewers, 1 typed, 2 notLocked, 3 failed). The host's answer to UNLOCK_TYPE (§4.10 remote unlock) |
 
 **Cadence:**
 - **ACKs:**
@@ -1196,9 +1199,58 @@ for byte so its iPhone app works with this Host.
   WebP (`format = 1`, encoded with vendored `libwebp`), at most one round in
   flight at a time, and refused while the screen is locked, in single-window
   mode, for a View Only key, or for an agent without control.
-- Duo Desktop's other messages are reserved, never reused: 0x63 SCREEN_LOCK,
-  0x64 TEXT_FOCUS, 0x67 UNLOCK_TYPE, 0x68 UNLOCK_STATE, 0x70 and 0x71 (an SSH
-  key install).
+- **Text focus (`TEXT_FOCUS`, `0x64`):** while a controlling viewer is watching a
+  full display (not locked, on console, not paused, not single-window mode, not
+  View Only, capture active), the host reports focused text-field and caret
+  geometry in global points (`TextFocusWatch`). Strictly numbers and roles only
+  — no element value, title, description, or selected text is ever read or sent.
+  Focus queries target the frontmost application's `AXUIElement` directly (never
+  mutating the process-global system-wide AX timeout), fail closed on AX subrole
+  errors, suppress `AXSecureTextField` and active Secure Event Input before
+  reading selection or caret bounds, clip field and caret independently to the
+  active captured display bounds (suppressing completely when a caret lies on an
+  unshared monitor of a straddling window), tag deliveries with a monotonic
+  capture-scope generation (invalidating cached geometry before re-HELLO on
+  display/mode/window changes and dropping stale AX replies), re-check
+  eligibility right before delivery, and store state on `HostEngine`
+  (`setTextFocus`) while keeping same-display rebuilds `.inactive` to avoid
+  flicker.
+- **Remote unlock (`UNLOCK_TYPE` `0x67`, `UNLOCK_STATE` `0x68`):** advertised
+  after handshake (`UnlockState.available`, computed live when the engine starts)
+  only to explicitly confirmed, controlling human viewers (`approvedAs == .viewer`,
+  never agents — including agent keys reissuing a viewer cert — never legacy
+  `.unknown` entries until confirmed in Approved Viewers, and never View Only).
+  `HostEngine` drops `UNLOCK_TYPE` when `!unlockAvailable` and buffers terminal
+  unlock outcomes across in-session re-HELLO. The Host's parsed password lives
+  in a reference-counted, redacted `SecretBytes` buffer wiped in place with
+  `memset_s` (and transcoded directly into a wiped UTF-16 buffer without
+  `String`); `TLVDeframer` scrubs consumed `0x67` frames and wipes buffered
+  bytes on malformed streams / engine teardown; `RustQUICConnection` scrubs its
+  reusable control-stream read buffer after delivery; `ViewerEngine` encodes
+  `0x67` via a wiped raw scratch buffer (`ControlFrames.unlockType`, avoiding
+  intermediate `[UInt8]` arrays); `GLASSACT_QUIC_DEBUG` redacts `0x67` sizes on
+  both immediate sends and pending flushes; and C0 controls / DEL (including
+  `\r`/`\n`) are rejected up front. (Foundation `Data` handoff slices and the
+  QUIC/TLS crate's own stream buffers live outside `SecretBytes`.) On
+  `UNLOCK_TYPE`, the host reserves a single in-flight slot on `encodeQueue`,
+  enforces exponential backoff (4 s → 60 s) and a 5-per-15-min cap (charging
+  only attempts that actually typed, and resetting only on a WindowServer-confirmed
+  unlock), cancels immediately on `com.apple.screenIsUnlocked` (holding
+  `ScreenLockState.unlockPendingClear` across lagging `CGSSessionScreenIsLocked`
+  polls until confirmed unlock or a fresh lock), and runs a fail-closed
+  `UnlockTypingGate` with no blind fallback (requiring `onConsole && locked`,
+  display awake, `IsSecureEventInputEnabled()`, `kCGSSessionSecureInputPID`
+  present and verified via `proc_pidpath` as Apple's system `loginwindow`
+  executable, and an on-screen window owned by that PID at or above
+  `CGWindowLevelForKey(.screenSaverWindow)`). All `CGEvent`s are pre-built on a
+  dedicated main-thread `CGEventSource(.privateState)` and posted to
+  `.cghidEventTap` (the HID-level path manual Screen Sharing typing uses, since
+  `loginwindow` ignores user-space `CGEventPostToPid`), re-verifying the full
+  lock-screen signal immediately before every Unicode chunk pair and before
+  Return.
+- Duo Desktop's other messages remain reserved, never reused: `0x63`
+  SCREEN_LOCK (Glass Act uses `0x1D` HOST_NOTICE), `0x70` and `0x71` (SSH key
+  install).
 
 **Pause:** a viewer whose window can't be seen (minimized, hidden, fully
 covered) for 3 s sends PAUSE_HINT 1, and PAUSE_HINT 0 the moment it is

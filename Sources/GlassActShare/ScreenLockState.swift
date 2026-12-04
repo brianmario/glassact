@@ -15,6 +15,11 @@ public struct ScreenLockState: Equatable, Sendable {
     public static let lockSettleUS: UInt64 = 2_000_000
 
     public private(set) var isLocked: Bool
+    /// True after `com.apple.screenIsUnlocked` fired while `CGSession` still
+    /// reported locked. Stays true across lagging polls (including retry
+    /// exhaustion) until `com.apple.screenIsLocked` arrives or `CGSession`
+    /// confirms `systemLocked == false`.
+    public private(set) var unlockPendingClear = false
     private var awaitingSystemLock = false
     private var notifiedLockAtUS: UInt64 = 0
 
@@ -27,21 +32,25 @@ public struct ScreenLockState: Equatable, Sendable {
     public mutating func noteLockNotification(systemLocked: Bool, nowUS: UInt64) -> Bool {
         let wasLocked = isLocked
         isLocked = true
+        unlockPendingClear = false
         awaitingSystemLock = !systemLocked
         notifiedLockAtUS = nowUS
         return !wasLocked
     }
 
     /// `com.apple.screenIsUnlocked` arrived.
-    /// When `systemLocked` is still true, stays locked and returns `needsRecheck: true`
-    /// so the caller re-polls until `CGSession` clears.
+    /// When `systemLocked` is still true, stays locked, latches
+    /// `unlockPendingClear = true`, and returns `needsRecheck: true` so the
+    /// caller re-polls until `CGSession` clears.
     public mutating func noteUnlockNotification(systemLocked: Bool) -> (changed: Bool, needsRecheck: Bool) {
         awaitingSystemLock = false
         if systemLocked {
+            unlockPendingClear = true
             return (false, true)
         }
         let wasLocked = isLocked
         isLocked = false
+        unlockPendingClear = false
         return (wasLocked, false)
     }
 
@@ -59,6 +68,7 @@ public struct ScreenLockState: Equatable, Sendable {
             return false
         }
         awaitingSystemLock = false
+        unlockPendingClear = false
         let wasLocked = isLocked
         isLocked = false
         return wasLocked

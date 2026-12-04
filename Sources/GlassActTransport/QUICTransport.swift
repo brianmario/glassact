@@ -357,13 +357,15 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
     public func sendControl(_ data: Data) {
         queue.async { [self] in
             guard !finished, !closing else { return }
+            let redacted = data.first == 0x67
             if controlReady, let ctlID = controlStreamID, let conn = controlConn {
                 conn.writeStream(ctlID, data: data)
                 conn.flush()
-                quicDebug("\(role) control send \(data.count) B")
+                quicDebug(redacted ? "\(role) control send <redacted>" : "\(role) control send \(data.count) B")
             } else {
                 pendingControl.append(data)
-                quicDebug("\(role) control send \(data.count) B -> pending (stream not ready)")
+                quicDebug(redacted ? "\(role) control send <redacted> -> pending (stream not ready)"
+                                   : "\(role) control send \(data.count) B -> pending (stream not ready)")
             }
         }
     }
@@ -567,6 +569,7 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
             return
         }
         controlStreamID = ctlID
+        conn.scrubReadStreamID = ctlID
         controlReady = true
 
         conn.onStreamData = { [weak self] streamID, data in
@@ -858,6 +861,7 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
         if controlStreamID == nil {
             quicDebug("viewer: adopted control stream \(streamID)")
             controlStreamID = streamID
+            controlConn?.scrubReadStreamID = streamID
             controlConn?.setStreamPriority(streamID, controlPriority: true)
             controlReady = true
             flushPendingControl()
@@ -912,7 +916,8 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
             return
         }
         for data in pendingControl {
-            quicDebug("\(role) control flush \(data.count) B")
+            let sensitive = data.first == 0x67
+            quicDebug(sensitive ? "\(role) control flush (sensitive)" : "\(role) control flush \(data.count) B")
             conn.writeStream(ctlID, data: data)
         }
         pendingControl.removeAll()

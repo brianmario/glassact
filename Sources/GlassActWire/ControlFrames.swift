@@ -17,6 +17,26 @@ public enum ControlFrames {
     /// SCROLL frame size (fixed 16-byte body).
     public static let scrollBytes = 1 + 1 + 16
 
+    /// Maximum UNLOCK_TYPE frame size: 1 type + 2 varint frame length + 2 varint
+    /// password length + `UnlockState.maxPasswordBytes` password bytes.
+    public static let maxUnlockTypeBytes = 1 + 2 + 2 + UnlockState.maxPasswordBytes
+
+    /// Encodes `UNLOCK_TYPE` (0x67) directly into a caller-owned buffer without
+    /// creating intermediate `[UInt8]` body/frame arrays, so the caller can wipe
+    /// `out` with `memset_s` immediately after transport handoff. Validates
+    /// length inside the single borrow and returns `nil` if `password` is empty,
+    /// already wiped, or exceeds `UnlockState.maxPasswordBytes`.
+    public static func unlockType(password: SecretBytes, into out: UnsafeMutableRawBufferPointer) -> Int? {
+        unsafe password.withUnsafeBytes { raw in
+            guard (1...UnlockState.maxPasswordBytes).contains(raw.count) else { return nil }
+            let bodyLength = varintSize(raw.count) + raw.count
+            var w = unsafe Cursor(out, type: 0x67, bodyLength: bodyLength)
+            unsafe w.varint(UInt32(raw.count))
+            unsafe w.bytes(raw)
+            return unsafe w.offset
+        }
+    }
+
     public static func scroll(frameSeq: UInt32, x: UInt16, y: UInt16, width: UInt16, height: UInt16,
                               dx: Int16, dy: Int16, into out: UnsafeMutableRawBufferPointer) -> Int {
         var w = unsafe Cursor(out, type: 0x06, bodyLength: 16)
@@ -152,6 +172,16 @@ public enum ControlFrames {
         mutating func u8(_ v: UInt8) {
             unsafe out[offset] = v
             unsafe offset += 1
+        }
+
+        mutating func varint(_ value: UInt32) {
+            var x = value
+            repeat {
+                var b = UInt8(truncatingIfNeeded: x) & 0x7F
+                x >>= 7
+                if x != 0 { b |= 0x80 }
+                unsafe u8(b)
+            } while x != 0
         }
 
         mutating func u16(_ v: UInt16) {
