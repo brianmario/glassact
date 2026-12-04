@@ -654,6 +654,10 @@ final class RustQUICConnection: @unchecked Sendable {
     private var raw: OpaquePointer?
     private let txBuf: UnsafeMutablePointer<UInt8>
     private let streamReadBuf: UnsafeMutablePointer<UInt8>
+    /// Stream ID whose read chunks should be scrubbed in `streamReadBuf` with
+    /// `memset_s` immediately after delivery (set to the control stream ID so
+    /// sensitive frames like `UNLOCK_TYPE` don't linger in the reusable buffer).
+    var scrubReadStreamID: UInt64?
     private let streamIDsBuf: UnsafeMutablePointer<UInt64>
     private weak var socket: UDPSocket?
 
@@ -704,6 +708,9 @@ final class RustQUICConnection: @unchecked Sendable {
     deinit {
         invalidate()
         txBuf.deallocate()
+        if scrubReadStreamID != nil {
+            _ = memset_s(streamReadBuf, Self.streamReadBufferSize, 0, Self.streamReadBufferSize)
+        }
         streamReadBuf.deallocate()
         streamIDsBuf.deallocate()
     }
@@ -1082,6 +1089,9 @@ final class RustQUICConnection: @unchecked Sendable {
                         let n = gq_stream_read(raw, id, streamReadBuf, Self.streamReadBufferSize)
                         if n == 0 { break }
                         onData(id, Data(bytes: streamReadBuf, count: n))
+                        if id == scrubReadStreamID {
+                            _ = memset_s(streamReadBuf, n, 0, n)
+                        }
                         if self.raw == nil { return }
                     }
                 }

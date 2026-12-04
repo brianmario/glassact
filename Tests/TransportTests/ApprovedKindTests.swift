@@ -169,6 +169,39 @@ import Testing
         #expect(inMem.isAgentPeer(washedAttempt))
     }
 
+    /// `confirmAsViewer` upgrades only legacy `.unknown` non-agent entries to
+    /// `.viewer` (for remote unlock) and never loosens an `.agent` pin.
+    @Test func confirmAsViewerUpgradesOnlyLegacyUnknownEntries() throws {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("glassact-confirm-viewer-\(UInt64.random(in: 0...UInt64.max))")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let legacyViewer = String(repeating: "3", count: 64)
+        let legacyAgent = String(repeating: "4", count: 64)
+        let bareKey = String(repeating: "5", count: 64)
+        try """
+            \(legacyViewer) kind=viewer approved=1
+            \(legacyAgent) kind=agent approved=1
+            \(bareKey)
+            """.write(to: url, atomically: true, encoding: .utf8)
+
+        let viewers = AuthorizedViewers(url: url)
+        #expect(viewers.approvedAs(legacyViewer) == .unknown)
+        #expect(viewers.approvedAs(bareKey) == .unknown)
+        #expect(viewers.approvedAs(legacyAgent) == .agent)
+
+        // Legacy viewer and bare key can be confirmed; agent cannot.
+        #expect(try viewers.confirmAsViewer(legacyViewer))
+        #expect(try viewers.confirmAsViewer(bareKey))
+        #expect(try !viewers.confirmAsViewer(legacyAgent))
+        // Second call on already-confirmed viewer is a no-op.
+        #expect(try !viewers.confirmAsViewer(legacyViewer))
+
+        let reloaded = AuthorizedViewers(url: url)
+        #expect(reloaded.approvedAs(legacyViewer) == .viewer)
+        #expect(reloaded.approvedAs(bareKey) == .viewer)
+        #expect(reloaded.approvedAs(legacyAgent) == .agent)
+    }
+
     /// Concurrent metadata updates (`noteSeen`/`noteDevice`) racing `remove` or
     /// `setViewOnly` must persist in commit order so reloaded disk state always
     /// agrees with in-memory state.

@@ -172,6 +172,12 @@ struct ApprovedViewersView: View {
                 .labelsHidden()
                 .pickerStyle(.menu)
                 .fixedSize()
+            } else if entry.approvedAs == .unknown {
+                Button("Allow Unlock") {
+                    model.controller.confirmViewerForUnlock(entry.fingerprint)
+                }
+                .controlSize(.small)
+                .help("Confirm this pre-upgrade viewer as a human viewer so it may remotely unlock this Mac")
             }
             Menu {
                 Button("Rename…") {

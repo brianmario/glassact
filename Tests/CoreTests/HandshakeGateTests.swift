@@ -14,7 +14,7 @@ import GlassActWire
     private final class Calls {
         var inputs: [Int] = []
         var clipboard = 0, text = 0, windowSelect = 0, windowControl: [UInt8] = [], uiTree = 0, agentState = 0, resize = 0
-        var viewerLog = 0, viewerInfo = 0
+        var viewerLog = 0, viewerInfo = 0, unlock = 0
     }
 
     private func wire(_ host: HostEngine) -> Calls {
@@ -29,6 +29,7 @@ import GlassActWire
         host.onResizeRequested = { _, _, _, _ in calls.resize += 1 }
         host.onViewerLog = { _, _, _, _ in calls.viewerLog += 1 }
         host.onViewerInfo = { _ in calls.viewerInfo += 1 }
+        host.onUnlockType = { _ in calls.unlock += 1 }
         return calls
     }
 
@@ -48,12 +49,14 @@ import GlassActWire
             .resize(mode: GeometryMode.virtualDisplay, width: 800, height: 600, scale: 2),
             .viewerLog(name: "viewer.log", offset: 0, total: 3, data: [65, 66, 67]),
             .viewerInfo(name: "MacBook"),
+            .unlockType(password: SecretBytes(copying: Array("pw".utf8))),
         ]
         for message in messages { host.handleControl(Data(message.encoded()), nowUS: nowUS) }
     }
 
     @Test func nothingActsBeforeHelloOK() {
         let host = HostEngine(width: 128, height: 128, transport: CaptureTransport())
+        host.unlockAvailable = true
         let calls = wire(host)
         host.start(nowUS: 0)
         sendAll(host, nowUS: 500)
@@ -61,7 +64,7 @@ import GlassActWire
         #expect(calls.windowControl.isEmpty, "endSession expands single-window capture and must wait for handshake")
         #expect(calls.clipboard == 0 && calls.text == 0 && calls.windowSelect == 0)
         #expect(calls.uiTree == 0 && calls.agentState == 0 && calls.resize == 0)
-        #expect(calls.viewerLog == 0)
+        #expect(calls.viewerLog == 0 && calls.unlock == 0)
         #expect(calls.viewerInfo == 1, "VIEWER_INFO arrives right after a geometry HELLO_OK on normal first connections")
         #expect(!host.sessionOpen)
 
@@ -74,7 +77,7 @@ import GlassActWire
         #expect(calls.windowControl == [1, WindowAction.endSession])
         #expect(calls.clipboard == 1 && calls.text == 1 && calls.windowSelect == 1)
         #expect(calls.uiTree == 1 && calls.agentState == 1 && calls.resize == 1)
-        #expect(calls.viewerLog == 1 && calls.viewerInfo == 2)
+        #expect(calls.viewerLog == 1 && calls.viewerInfo == 2 && calls.unlock == 1)
 
         // Spurious HELLO_OK while already running must be ignored (no failure, no resize).
         let bogusVer = ControlMessage.helloOK(ver: 0x7F, caps: 0, geoMode: 0,

@@ -621,6 +621,7 @@ public final class HostEngine: @unchecked Sendable {
     /// keeping the control path open so a final close notice can drain.
     public func revokeMedia() {
         mediaRevoked = true
+        deframer.wipeBuffer()
         regionEncoder?.stop()
         regionEncoder = nil
         regionActive = false
@@ -658,6 +659,15 @@ public final class HostEngine: @unchecked Sendable {
     public var onDisplaySelect: ((_ displayID: UInt32, _ placePointer: Bool, _ x: Int32, _ y: Int32) -> Void)?
     /// Overview snapshots (§4.10): DISPLAY_SNAPSHOT_REQUEST — send a still of every offered display.
     public var onDisplaySnapshotRequest: ((_ maxSide: UInt16) -> Void)?
+    /// Remote unlock (§4.10): when true, `UNLOCK_STATE(available)` is sent
+    /// after each handshake. Set only for approved controlling human viewers.
+    public var unlockAvailable = false
+    /// Remote unlock (§4.10): UNLOCK_TYPE — UTF-8 password bytes in a
+    /// non-COW, `memset_s`-wiped `SecretBytes` owner. Never log.
+    public var onUnlockType: ((SecretBytes) -> Void)?
+    /// Whether this engine is in `.running` state (the Host skips Accessibility
+    /// focus queries otherwise).
+    public var isRunning: Bool { state == .running }
     /// Whether this engine was created on `other` — the only transport whose
     /// delivered control bytes and resets it may read (`HostControlDelivery`).
     public func isBound(to other: AnyObject) -> Bool { transport === other }
@@ -680,6 +690,15 @@ public final class HostEngine: @unchecked Sendable {
     /// What the viewer is told about the host (`HostNotice`), kept so a
     /// viewer that connects while one is in force hears it too.
     private var hostNotice = HostNotice.none
+    /// Last text-focus notice (`TEXT_FOCUS`, 0x64) owned by the engine so
+    /// in-session rebuilds and handshakes stay in sync with the viewer.
+    private var textFocus = WireTextFocus.none
+    /// True when `textFocus` changed while not `.running` (e.g. cleared to
+    /// `.none` during an in-session rebuild) and must flush on `HELLO_OK`.
+    private var textFocusDirty = false
+    /// Terminal `UNLOCK_STATE` (`.typed`/`.failed`/`.notLocked`) buffered if
+    /// an unlock finishes while an in-session rebuild is mid-`HELLO_OK`.
+    private var pendingUnlockState: UInt8?
     /// Agents: UI_TREE_REQUEST — the app answers with `sendUITree`.
     public var onUITreeRequest: ((_ requestID: UInt32, _ windowID: UInt32, _ maxNodes: Int) -> Void)?
     /// Agents: answer a UI_TREE_REQUEST. A tree too big for one control
@@ -741,6 +760,36 @@ public final class HostEngine: @unchecked Sendable {
     public func sendDisplaySnapshot(_ snapshot: WireDisplaySnapshot) {
         guard state == .running else { return }
         sendControl(.displaySnapshot(snapshot))
+    }
+
+    /// Update text-focus geometry (TEXT_FOCUS, 0x64). Numbers only. Stored on
+    /// the engine so in-session rebuilds never drop a transition or leave the
+    /// viewer with a stale focus rect.
+    public func setTextFocus(_ focus: WireTextFocus) {
+        guard focus != textFocus else { return }
+        textFocus = focus
+        if state == .running {
+            textFocusDirty = false
+            sendControl(.textFocus(focus))
+        } else {
+            textFocusDirty = true
+        }
+    }
+
+    /// Push text-focus geometry (TEXT_FOCUS, 0x64). Numbers only.
+    public func sendTextFocus(_ focus: WireTextFocus) {
+        setTextFocus(focus)
+    }
+
+    /// Push remote unlock status (UNLOCK_STATE, 0x68). Terminal outcomes
+    /// (`.typed`, `.failed`, `.notLocked`) arriving while an in-session
+    /// rebuild awaits `HELLO_OK` are retained and flushed once `.running`.
+    public func sendUnlockState(_ unlockState: UInt8) {
+        if state == .running {
+            sendControl(.unlockState(state: unlockState))
+        } else if state == .helloSent, unlockState != UnlockState.available {
+            pendingUnlockState = unlockState
+        }
     }
 
     /// Answer one DISPLAY_SELECT (DISPLAY_SELECTED).
@@ -902,6 +951,7 @@ public final class HostEngine: @unchecked Sendable {
     }
 
     deinit {
+        deframer.wipeBuffer()
         cachePrefix.deallocate()
         scrollScratch.deallocate()
         tileScratch.deallocate()
@@ -1050,6 +1100,15 @@ public final class HostEngine: @unchecked Sendable {
                     if hostNotice != HostNotice.none { sendControl(.hostNotice(code: hostNotice)) }
                     hostDisplayNegotiated = caps & WireCaps.hostDisplaySize != 0
                     if hostDisplayNegotiated, let d = hostDisplaySize { sendControl(.hostDisplay(width: d.width, height: d.height)) }
+                    if textFocusDirty || textFocus.hasText {
+                        textFocusDirty = false
+                        sendControl(.textFocus(textFocus))
+                    }
+                    if unlockAvailable { sendControl(.unlockState(state: UnlockState.available)) }
+                    if let pending = pendingUnlockState {
+                        pendingUnlockState = nil
+                        sendControl(.unlockState(state: pending))
+                    }
                 }
             case let .ack(frameSeq, dgramCnt, bitmap):
                 lastControlNowUS = nowUS
@@ -1103,6 +1162,13 @@ public final class HostEngine: @unchecked Sendable {
                 onDisplaySelect?(displayID, place, x, y)
             case let .displaySnapshotRequest(maxSide):
                 onDisplaySnapshotRequest?(maxSide)
+            case let .unlockType(password):
+                guard unlockAvailable else {
+                    password.wipe()
+                    sendUnlockState(UnlockState.failed)
+                    break
+                }
+                onUnlockType?(password)
             case let .windowControl(action, width, height):
                 onWindowControl?(action, width, height)
             case let .viewerLog(name, offset, total, data):
@@ -1130,7 +1196,7 @@ public final class HostEngine: @unchecked Sendable {
                                           limitedSinceUS: limitedSinceUS)
             case let .syncRequest(region, generation):
                 noteSyncRequest(region: region, generation: generation)
-            case .hello, .scroll, .cursorPos, .cursorImage, .windowList, .uiTree, .agentScope, .hostNotice, .hostDisplay, .displayList, .displaySelected, .displaySnapshot:
+            case .hello, .scroll, .cursorPos, .cursorImage, .windowList, .uiTree, .agentScope, .hostNotice, .hostDisplay, .displayList, .displaySelected, .displaySnapshot, .textFocus, .unlockState:
                 break // host-originated / not addressed to the host
             }
         }
@@ -1166,6 +1232,10 @@ public final class HostEngine: @unchecked Sendable {
         previous.deframer = ControlDeframer()
         contentPaused = previous.contentPaused
         mediaRevoked = previous.mediaRevoked
+        textFocus = previous.textFocus
+        textFocusDirty = previous.textFocusDirty
+        unlockAvailable = previous.unlockAvailable
+        pendingUnlockState = previous.pendingUnlockState
         if previous.sessionOpen {
             srttUS = previous.srttUS
             pingRTTLatestUS = previous.pingRTTLatestUS
@@ -1195,7 +1265,7 @@ public final class HostEngine: @unchecked Sendable {
             return k != 3 && k != 6 // mouse-up, key-up
         case .clipboard, .textInput, .windowSelect, .windowControl, .uiTreeRequest,
              .agentState, .resize, .displaySelect, .displaySnapshotRequest,
-             .viewerLog:
+             .viewerLog, .unlockType:
             return true
         default:
             return false
@@ -1208,6 +1278,7 @@ public final class HostEngine: @unchecked Sendable {
     /// gives up.
     private func enterFailed(_ reason: String) {
         guard state != .failed else { return }
+        deframer.wipeBuffer()
         state = .failed
         onFailed?(reason)
     }

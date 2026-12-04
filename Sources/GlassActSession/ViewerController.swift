@@ -279,6 +279,10 @@ public final class ViewerController: @unchecked Sendable {
     public var onDisplaySelected: ((WireDisplaySelection) -> Void)?
     /// Overview snapshots (§4.10): one display's still (main thread).
     public var onDisplaySnapshot: ((WireDisplaySnapshot) -> Void)?
+    /// Text focus (§4.10): where typing goes on the host (main thread).
+    public var onTextFocus: ((WireTextFocus) -> Void)?
+    /// Remote unlock (§4.10): UNLOCK_STATE (main thread). An older host never sends it.
+    public var onUnlockState: ((UInt8) -> Void)?
     /// Display choice (§4.10), main thread: the host's displays and when to show the picker.
     /// The controller asks for the list itself, once the session runs and whenever the
     /// geometry asked for lets a pick take effect; `selectDisplay` picks.
@@ -412,6 +416,11 @@ public final class ViewerController: @unchecked Sendable {
     public func requestDisplaySnapshots(maxSide: UInt16 = 480) {
         session.requestDisplaySnapshots(maxSide: maxSide)
     }
+    /// Remote unlock (§4.10): send the Mac password; the host types it with
+    /// Return only if its session is on console and still locked.
+    public func sendUnlockPassword(_ bytes: [UInt8]) {
+        session.sendUnlockType(bytes)
+    }
     /// A screen choice is waiting for its answer.
     public func displaySelectPending() -> Bool { session.displaySelectPending() }
     /// 0 = ask for the list; else share that screen,
@@ -534,6 +543,8 @@ public final class ViewerController: @unchecked Sendable {
             self.onDisplayPickerChanged?()
         }
         session.onDisplaySnapshot = { [weak self] snapshot in self?.onDisplaySnapshot?(snapshot) }
+        session.onTextFocus = { [weak self] focus in self?.onTextFocus?(focus) }
+        session.onUnlockState = { [weak self] state in self?.onUnlockState?(state) }
         session.onRunning = { [weak self] caps in
             guard let self else { return }
             self.sessionRunning = true

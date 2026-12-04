@@ -442,6 +442,28 @@ public final class AuthorizedViewers: Sendable {
         try update(QUICIdentity.normalize(fingerprint), create: false) { e in e.viewOnly = viewOnly }
     }
 
+    /// Confirms a legacy pre-`as=` entry (`approvedAs == .unknown`, not an
+    /// agent) as a human viewer (`approvedAs = .viewer`) so it qualifies for
+    /// human-only privileges such as remote unlock. Never loosens an `.agent`
+    /// pin; returns true only when an entry was upgraded from `.unknown`.
+    @discardableResult
+    public func confirmAsViewer(_ fingerprint: String) throws -> Bool {
+        let normalized = QUICIdentity.normalize(fingerprint)
+        return try writeLock.withLock { _ in
+            var map = entries.withLock { $0 }
+            guard var entry = map[normalized],
+                  entry.approvedAs == .unknown,
+                  entry.kind != .agent,
+                  entry.label.isEmpty else { return false }
+            entry.approvedAs = .viewer
+            map[normalized] = entry
+            let snapshot = map.keys.sorted().map { map[$0]!.line }
+            try persist(snapshot)
+            entries.withLock { $0 = map }
+            return true
+        }
+    }
+
     /// Forget one key. True if it was there.
     @discardableResult
     public func remove(_ fingerprint: String) throws -> Bool {

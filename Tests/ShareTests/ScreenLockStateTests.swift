@@ -88,4 +88,40 @@ import GlassActShare
         #expect(atEdge)
         #expect(!state.isLocked)
     }
+
+    /// `unlockPendingClear` latches when `com.apple.screenIsUnlocked` arrives
+    /// before `CGSSessionScreenIsLocked` clears, stays true across repeated
+    /// lagging polls (including past retry exhaustion), and clears only when
+    /// WindowServer confirms unlock or a new lock notification arrives.
+    @Test func unlockPendingClearHoldsAcrossLaggingPollsUntilConfirmedOrRelocked() {
+        var state = ScreenLockState(systemLocked: true)
+        #expect(!state.unlockPendingClear)
+
+        let r = state.noteUnlockNotification(systemLocked: true)
+        #expect(!r.changed && r.needsRecheck)
+        #expect(state.isLocked)
+        #expect(state.unlockPendingClear)
+
+        // 25 lagging polls still reporting locked must NEVER clear the guard.
+        for i in 1...25 {
+            let changed = state.sync(systemLocked: true, nowUS: UInt64(i) * 100_000)
+            #expect(!changed)
+            #expect(state.isLocked)
+            #expect(state.unlockPendingClear)
+        }
+
+        // Confirmed WindowServer unlock clears both `isLocked` and `unlockPendingClear`.
+        let unlocked = state.sync(systemLocked: false, nowUS: 3_000_000)
+        #expect(unlocked)
+        #expect(!state.isLocked)
+        #expect(!state.unlockPendingClear)
+
+        // A fresh lock notification also clears a latched `unlockPendingClear`.
+        _ = state.noteLockNotification(systemLocked: true, nowUS: 4_000_000)
+        _ = state.noteUnlockNotification(systemLocked: true)
+        #expect(state.unlockPendingClear)
+        _ = state.noteLockNotification(systemLocked: true, nowUS: 5_000_000)
+        #expect(state.isLocked)
+        #expect(!state.unlockPendingClear)
+    }
 }

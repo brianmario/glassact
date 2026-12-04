@@ -41,12 +41,16 @@ import GlassActWire
         "1d0101",
         "1e0101",
         "1f040014400b",
-        // display choice & overview snapshots, as Duo Desktop's builds send them (github.com/Stratechery/duo-desktop)
+        // display choice, text focus, overview snapshots & remote unlock, as Duo Desktop's builds send them
+        // (github.com/Stratechery/duo-desktop); 0x63 remains reserved (Glass Act uses 0x1D HOST_NOTICE)
         "602401010000000653747564696fffffffff00000000000aa005c80000000301020001000107",
         "610d0300000001f6ffffff14000000",
         "622203000000000300000080f8ffff0000000080073804000f700801f6ffffff14000000",
+        "64190194f8ffff7600000090028001df0000008200000001000d00",
         "6502e001",
         "660e0300000001e0010e010452494646",
+        "6703027077",
+        "680100",
     ]
     static let video = [
         "01120102000000000000000005d0020103010203",
@@ -72,7 +76,7 @@ import GlassActWire
     @Test func everyTypeIsPinned() {
         #expect(WireCompatSamples.control.count == Self.control.count)
         #expect(Set(Self.control.map { Self.bytes($0)[0] })
-                == Set(UInt8(0x01)...UInt8(0x1F)).union(0x60...0x62).union([0x65, 0x66]),
+                == Set(UInt8(0x01)...UInt8(0x1F)).union(0x60...0x62).union(0x64...0x68),
                 "a control type without a fixture; add one")
         #expect(WireCompatSamples.video.count == Self.video.count)
     }

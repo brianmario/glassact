@@ -35,7 +35,7 @@ import GlassActWire
         #expect((0x60...0x62).allSatisfy { ControlMessage.isKnownType(UInt8($0)) })
         #expect(ControlMessage.isKnownType(0x65) && ControlMessage.isKnownType(0x66))
         #expect(!ControlMessage.isKnownType(0x5F) && !ControlMessage.isKnownType(0x63)
-                && !ControlMessage.isKnownType(0x64) && !ControlMessage.isKnownType(0x67))
+                && !ControlMessage.isKnownType(0x69) && !ControlMessage.isKnownType(0x70))
         #expect(WireCaps.displayList == 1 << 31)
     }
 

@@ -1,4 +1,5 @@
 import Accelerate
+import Darwin
 public import Foundation
 public import GlassActWire
 import GlassActCodec
@@ -149,6 +150,38 @@ public final class ViewerEngine: @unchecked Sendable {
     public func sendDisplaySnapshotRequest(maxSide: UInt16) {
         guard state == .running else { return }
         sendControl(.displaySnapshotRequest(maxSide: maxSide))
+    }
+    /// Text focus (§4.10): where typing goes on the host (TEXT_FOCUS, 0x64).
+    public var onTextFocus: ((WireTextFocus) -> Void)?
+    /// Remote unlock (§4.10): UNLOCK_STATE (0x68).
+    public var onUnlockState: ((UInt8) -> Void)?
+    /// Remote unlock (§4.10): UNLOCK_TYPE (0x67) — typed by the host only if
+    /// its session is on console and still locked. Encodes directly into a
+    /// wiped raw buffer (no intermediate `[UInt8]` arrays). Returns false if
+    /// the session is not running or `secret` is empty / exceeds
+    /// `UnlockState.maxPasswordBytes`.
+    @discardableResult
+    public func sendUnlockType(_ secret: SecretBytes) -> Bool {
+        guard state == .running else { return false }
+        let scratch = UnsafeMutableRawBufferPointer.allocate(byteCount: ControlFrames.maxUnlockTypeBytes, alignment: 1)
+        defer {
+            if let base = scratch.baseAddress {
+                _ = memset_s(base, scratch.count, 0, scratch.count)
+            }
+            scratch.deallocate()
+        }
+        guard let n = ControlFrames.unlockType(password: secret, into: scratch) else { return false }
+        transport.sendControl(Data(bytes: scratch.baseAddress!, count: n))
+        return true
+    }
+
+    /// Convenience overload copying `[UInt8]` into a wiped `SecretBytes`.
+    @discardableResult
+    public func sendUnlockType(_ bytes: [UInt8]) -> Bool {
+        guard state == .running, (1...UnlockState.maxPasswordBytes).contains(bytes.count) else { return false }
+        let secret = SecretBytes(copying: bytes)
+        defer { secret.wipe() }
+        return sendUnlockType(secret)
     }
 
     /// Single-window mode: viewer → host, pick a window from the last
@@ -523,9 +556,14 @@ public final class ViewerEngine: @unchecked Sendable {
                 onHostNotice?(code)
             case let .hostDisplay(width, height):
                 onHostDisplay?(Int(width), Int(height))
+            case let .textFocus(focus):
+                onTextFocus?(focus)
+            case let .unlockState(state):
+                onUnlockState?(state)
             case .helloOK, .ack, .pong, .scrollAck, .pauseHint, .keyframeAck, .deltaNack,
                  .resize, .input, .quality, .windowSelect, .viewerLog, .textInput, .agentState, .uiTreeRequest,
-                 .viewerInfo, .syncRequest, .received, .viewerBye, .displaySelect, .displaySnapshotRequest:
+                 .viewerInfo, .syncRequest, .received, .viewerBye, .displaySelect, .displaySnapshotRequest,
+                 .unlockType:
                 break // viewer-originated / not addressed to the viewer
             }
         }
