@@ -253,6 +253,10 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
         self.controlConn = conn
         self.oneConnection = oneConnection
         self.controlCleanup = cleanup
+        // Populate peerCertificate immediately so callers reading it right
+        // after `onTransport` (e.g., warm-capture engine creation before
+        // `start()`) never observe a transient nil.
+        self.peer.withLock { $0 = conn.peerCertificate }
     }
 
     /// Host side (server, `queue`): an establishing legacy session hands its
@@ -1419,14 +1423,26 @@ public final class QUICServer: @unchecked Sendable {
         return a == b
     }
 
-    private static func pairs(_ entry: ConnEntry, with transport: QUICTransport) -> Bool {
-        if sameHost(entry.conn.peerAddress.hostString, transport.remoteHostString) {
-            return true
+    /// Whether a legacy two-tunnel datagram connection or superseding control
+    /// dial belongs to the same peer. When client authentication is enabled (or
+    /// either side presents an authenticated key ID), matching requires equal
+    /// authenticated fingerprints so two approved peers behind the same NAT
+    /// never pair each other's control and datagram tunnels.
+    static func legacyPeerMatches(requireClientAuth: Bool, hostA: String, keyA: String?,
+                                  hostB: String, keyB: String?) -> Bool {
+        if requireClientAuth || keyA != nil || keyB != nil {
+            guard let keyA, let keyB else { return false }
+            return keyA == keyB
         }
-        if let key = transport.pairingKey, let peerKey = entry.conn.peerCertificate?.fingerprint {
-            return key == peerKey
-        }
-        return false
+        return sameHost(hostA, hostB)
+    }
+
+    private func pairs(_ entry: ConnEntry, with transport: QUICTransport) -> Bool {
+        Self.legacyPeerMatches(requireClientAuth: authorize != nil,
+                               hostA: entry.conn.peerAddress.hostString,
+                               keyA: entry.conn.peerCertificate?.fingerprint,
+                               hostB: transport.remoteHostString,
+                               keyB: transport.pairingKey)
     }
 
     private func adoptSession(_ entry: ConnEntry, oneConnection: Bool) {
@@ -1440,7 +1456,12 @@ public final class QUICServer: @unchecked Sendable {
                 return
             }
             quicDebug("server: newer dial supersedes a session still establishing")
-            if !oneConnection, Self.sameHost(current.remoteHostString, remoteHost) {
+            if !oneConnection,
+               Self.legacyPeerMatches(requireClientAuth: authorize != nil,
+                                      hostA: current.remoteHostString,
+                                      keyA: current.pairingKey,
+                                      hostB: remoteHost,
+                                      keyB: entry.conn.peerCertificate?.fingerprint) {
                 handoff = current.takeDatagramForHandoff()
             }
             current.cancel()
@@ -1456,7 +1477,7 @@ public final class QUICServer: @unchecked Sendable {
         }
 
         if !oneConnection {
-            if let pending = pendingDatagram, Self.pairs(pending, with: transport) {
+            if let pending = pendingDatagram, pairs(pending, with: transport) {
                 pendingDatagram = nil
                 if let (oldConn, oldCleanup) = handoff {
                     oldConn.closeAndFlush(app: true, error: 0)
@@ -1484,7 +1505,7 @@ public final class QUICServer: @unchecked Sendable {
 
     private func acceptEstablishedDatagram(_ entry: ConnEntry) {
         if let current, !current.isFinished, !current.isEstablished, !current.oneConnection,
-           Self.pairs(entry, with: current) {
+           pairs(entry, with: current) {
             quicDebug("server: legacy datagram tunnel paired")
             fastDatagramCID = entry.conn.localCID64
             fastDatagramConn = entry.conn

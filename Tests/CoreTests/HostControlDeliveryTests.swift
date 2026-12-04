@@ -84,4 +84,143 @@ import GlassActWire
         #expect(HostControlDelivery.engine(current: nil, sessionTransport: tA, deliveredBy: tA) == nil)
         #expect(HostControlDelivery.engine(current: engineA, sessionTransport: nil, deliveredBy: tA) == nil)
     }
+
+    /// Opposite ordering of the cross-session race: `main` switches `HostSessionPolicy`
+    /// from View-Only / Agent Viewer A to controlling human Viewer B while A's queued
+    /// input block still runs ahead of `encodeQueue`'s teardown (`sessionTransport`
+    /// and `engine` still point to A). Because policy is bound to `ObjectIdentifier(transport)`,
+    /// A's queued callbacks are denied `.noSession` rather than inheriting B's full control.
+    @Test func queuedInputFromRetiringViewOnlySessionCannotInheritNextViewersPolicy() {
+        let tA = CaptureTransport(), tB = CaptureTransport()
+        let idA = ObjectIdentifier(tA), idB = ObjectIdentifier(tB)
+        var policy = HostSessionPolicy()
+
+        // Session A starts as View Only.
+        policy.begin(transportID: idA, viewOnly: true, isAgent: false)
+        let aViewOnly = policy.admit(transportID: idA, agentInput: false, allowControl: true,
+                                     timeLimitMinutes: 60, localHumanActive: { false }).denial
+        #expect(aViewOnly == .viewOnly)
+
+        // Main tears down A and immediately begins full-control human session B
+        // before `encodeQueue` runs A's queued control block.
+        policy.end(transportID: idA)
+        policy.begin(transportID: idB, viewOnly: false, isAgent: false)
+
+        // A's queued callbacks arrive carrying `idA`: every single one must fail closed.
+        let aInput = policy.admit(transportID: idA, agentInput: false, allowControl: true,
+                                  timeLimitMinutes: 60, localHumanActive: { false }).denial
+        let aShare = policy.admitShare(transportID: idA, allowControl: true, timeLimitMinutes: 60).denial
+        let aRead = policy.admitRead(transportID: idA, allowControl: true, timeLimitMinutes: 60).denial
+        let aState = policy.agentState(transportID: idA, active: true, label: "rogue")
+        #expect(aInput == .noSession)
+        #expect(aShare == .noSession)
+        #expect(aRead == .noSession)
+        #expect(!aState.accepted)
+        #expect(!policy.isAgentDriving(for: idB))
+        // A late `end(transportID: idA)` must not clear B's active session.
+        let staleEnd = policy.end(transportID: idA)
+        #expect(!staleEnd)
+        #expect(policy.matches(idB))
+
+        // Session B's own actions still work.
+        let bInput = policy.admit(transportID: idB, agentInput: false, allowControl: true,
+                                  timeLimitMinutes: 60, localHumanActive: { false }).denial
+        let bShare = policy.admitShare(transportID: idB, allowControl: true, timeLimitMinutes: 60).denial
+        #expect(bInput == nil)
+        #expect(bShare == nil)
+
+        // Downgrading B to View Only immediately blocks share + input on B.
+        let downgraded = policy.setViewOnly(true, for: idB)
+        let bInputAfter = policy.admit(transportID: idB, agentInput: false, allowControl: true,
+                                       timeLimitMinutes: 60, localHumanActive: { false }).denial
+        let bShareAfter = policy.admitShare(transportID: idB, allowControl: true, timeLimitMinutes: 60).denial
+        #expect(downgraded)
+        #expect(bInputAfter == .viewOnly)
+        #expect(bShareAfter == .viewOnly)
+    }
+
+    /// `UI_TREE_REQUEST` capture-scope enforcement and secure-field redaction.
+    @Test func uiTreeScopeIsolatesSingleWindowDisplayBoundsAndSecureFields() {
+        let single = UITreeAccessScope.window(42)
+        // ID 0 must resolve to the shared window, never the frontmost desktop window.
+        #expect(single.resolve(requestedWindowID: 0) == .exactWindow(42))
+        #expect(single.resolve(requestedWindowID: 42) == .exactWindow(42))
+        // Any other window ID is refused.
+        #expect(single.resolve(requestedWindowID: 99) == .refused)
+
+        let display = UITreeAccessScope.display(minX: 0, minY: 0, width: 1920, height: 1080)
+        #expect(display.resolve(requestedWindowID: 0)
+            == .frontmostOnDisplay(minX: 0, minY: 0, width: 1920, height: 1080))
+        #expect(display.resolve(requestedWindowID: 7)
+            == .windowOnDisplay(7, minX: 0, minY: 0, width: 1920, height: 1080))
+        // Window on primary display intersects; window wholly on second monitor does not.
+        #expect(UITreeAccessScope.windowIntersectsDisplay(
+            axMinX: 100, axMinY: 100, axWidth: 600, axHeight: 400,
+            displayMinX: 0, displayMinY: 0, displayWidth: 1920, displayHeight: 1080))
+        #expect(!UITreeAccessScope.windowIntersectsDisplay(
+            axMinX: 1920, axMinY: 0, axWidth: 600, axHeight: 400,
+            displayMinX: 0, displayMinY: 0, displayWidth: 1920, displayHeight: 1080))
+        #expect(!UITreeAccessScope.windowIntersectsDisplay(
+            axMinX: .nan, axMinY: 0, axWidth: 600, axHeight: 400,
+            displayMinX: 0, displayMinY: 0, displayWidth: 1920, displayHeight: 1080))
+
+        // Secure password fields never have `kAXValueAttribute` queried.
+        #expect(!UITreeAccessScope.mayReadValue(subrole: "AXSecureTextField", focused: false, secureInputEnabled: false))
+        #expect(!UITreeAccessScope.mayReadValue(subrole: nil, focused: true, secureInputEnabled: true))
+        #expect(UITreeAccessScope.mayReadValue(subrole: nil, focused: false, secureInputEnabled: true))
+        #expect(UITreeAccessScope.mayReadValue(subrole: "AXStandardWindow", focused: true, secureInputEnabled: false))
+    }
+
+    /// `HostViewerByeSlot` preserves a retiring transport's `VIEWER_BYE` reason
+    /// without colliding across transports.
+    @Test func viewerByeSlotDeliversReasonOnlyToMatchingRetiringTransport() {
+        let tA = CaptureTransport(), tB = CaptureTransport()
+        let idA = ObjectIdentifier(tA), idB = ObjectIdentifier(tB)
+        var slot = HostViewerByeSlot()
+
+        slot.record(transportID: idA, reason: ViewerBye.disconnected)
+        // Wrong transport cannot steal A's reason.
+        let wrong = slot.consume(for: idB)
+        #expect(wrong == nil)
+        // Matching retiring transport consumes it once.
+        let first = slot.consume(for: idA)
+        let second = slot.consume(for: idA)
+        #expect(first == ViewerBye.disconnected)
+        #expect(second == nil)
+    }
+
+    /// In-session rebuild carries both partial inbound TLV bytes (`deframer`)
+    /// and `contentPaused` across `continueSession(from:)`.
+    @Test func continueSessionPreservesDeframerAndPausedState() {
+        let t = CaptureTransport()
+        let first = Self.running(on: t)
+
+        // Pause the first engine, then feed only the first half of an INPUT TLV.
+        first.handleControl(Data(ControlMessage.pauseHint(paused: true).encoded()), nowUS: 2_000)
+        #expect(first.contentPaused)
+
+        let fullInput = ControlMessage.input(kind: 5, x: 42, y: 0, a: 0, b: 0).encoded()
+        let split = fullInput.count / 2
+        first.handleControl(Data(fullInput[..<split]), nowUS: 2_100)
+
+        // Swap to a rebuilt engine on the same transport.
+        let rebuilt = HostEngine(width: 128, height: 128, transport: t, startFrameSeq: first.currentFrameSeq)
+        rebuilt.continueSession(from: first)
+        #expect(rebuilt.contentPaused)
+
+        var heardKeys: [Int] = []
+        var pauseChanges: [Bool] = []
+        rebuilt.onInput = { _, x, _, _, _ in heardKeys.append(x) }
+        rebuilt.onPausedChanged = { pauseChanges.append($0) }
+        rebuilt.start(nowUS: 2_200)
+
+        // Feed the remaining half of the split TLV + a resume PAUSE_HINT(false).
+        rebuilt.handleControl(Data(fullInput[split...]), nowUS: 2_300)
+        rebuilt.handleControl(Data(ControlMessage.pauseHint(paused: false).encoded()), nowUS: 2_400)
+
+        #expect(rebuilt.state != .failed)
+        #expect(heardKeys == [42])
+        #expect(!rebuilt.contentPaused)
+        #expect(pauseChanges == [false])
+    }
 }

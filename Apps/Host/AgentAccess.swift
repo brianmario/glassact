@@ -1,19 +1,23 @@
 import AppKit
 import ApplicationServices
+import Carbon.HIToolbox
 import Foundation
+import GlassActCore
 import GlassActTransport
 import GlassActWire
 
 /// What agents may do on this Mac, decided per input. An agent is either a
-/// headless Glass Act agent (its certificate says so) or the agent side of a
-/// person's viewer (its input arrives flagged `InputFlags.agent`). Rules:
+/// headless Glass Act agent (its certificate says so or its key was approved as
+/// an agent) or the agent side of a person's viewer (its input arrives flagged
+/// `InputFlags.agent`). Rules:
 /// - a key approved View Only sends no input, clipboard or window changes;
 /// - agent input needs Allow Agent Control on (Options › Agents), the
 ///   session not paused, and the agent time limit not reached;
 /// - the person at this Mac always wins: agent input waits while they're
 ///   using the mouse or keyboard;
-/// - with no session loaded (before `beginSession`, after `endSession`)
-///   nothing is admitted.
+/// - with no session loaded (before `beginSession`, after `endSession`), or
+///   when a queued callback belongs to a different transport than the active
+///   session, nothing is admitted.
 ///
 /// Thread-safe (NSLock): decisions run on the engine queue; the menu reads
 /// and changes it on main.
@@ -25,42 +29,15 @@ final class AgentAccess: @unchecked Sendable {
     /// How long local mouse or keyboard use holds agents off.
     static let humanGraceSeconds = 2.0
 
-    enum Denial: Equatable {
-        case noSession, viewOnly, controlOff, paused(String), humanActive
-
-        var reason: String {
-            switch self {
-            case .noSession: "the session isn't set up yet"
-            case .viewOnly: "approved to watch only"
-            case .controlOff: "agent control is switched off on this Mac"
-            case let .paused(why): why
-            case .humanActive: "the person at this Mac is using it"
-            }
-        }
-    }
-
-    struct Snapshot: Equatable {
-        var agentActive = false
-        var label = ""
-        var viewOnly = false
-        var paused = false
-        var pauseReason = ""
-        var since: Date?
-    }
+    typealias Denial = HostSessionPolicy.Denial
+    typealias Snapshot = HostSessionPolicy.Snapshot
 
     /// Main: something the menu or indicator shows changed.
     var onChange: (() -> Void)?
 
     private let lock = NSLock()
-    private var loaded = false
+    private var policy = HostSessionPolicy()
     private var peer: QUICTransport.PeerCertificate?
-    private var sessionAgent = false
-    private var viewOnly = false
-    private var agentActive = false
-    private var label = ""
-    private var activeSince: Date?
-    private var paused = false
-    private var pauseReason = ""
     private var lastInjectUptime: TimeInterval = 0
 
     init() {
@@ -78,153 +55,143 @@ final class AgentAccess: @unchecked Sendable {
     }
 
     var snapshot: Snapshot {
-        lock.withLock {
-            Snapshot(agentActive: agentActive, label: label, viewOnly: viewOnly,
-                     paused: paused, pauseReason: pauseReason, since: activeSince)
-        }
+        lock.withLock { policy.snapshot }
     }
 
-    /// A viewer's session went live. A headless agent (either by its presented
-    /// certificate or because the host approved its key as an agent) is active
-    /// from the start.
-    func beginSession(peer: QUICTransport.PeerCertificate?, viewOnly: Bool, isAgent: Bool? = nil) {
+    /// A viewer's session went live. Bound to `transportID` so queued work from
+    /// any retiring transport is rejected immediately even before `encodeQueue`
+    /// drains its teardown block.
+    func beginSession(transportID: ObjectIdentifier, peer: QUICTransport.PeerCertificate?,
+                      viewOnly: Bool, isAgent: Bool? = nil) {
         lock.withLock {
-            loaded = true
             self.peer = peer
-            self.viewOnly = viewOnly
-            let agent = isAgent ?? (peer?.isAgent == true)
-            sessionAgent = agent
-            agentActive = agent
-            label = agent ? "agent" : ""
-            activeSince = agent ? Date() : nil
-            paused = false
-            pauseReason = ""
+            policy.begin(transportID: transportID, viewOnly: viewOnly,
+                         isAgent: isAgent ?? (peer?.isAgent == true))
         }
         changed()
     }
 
-    func endSession() {
-        lock.withLock {
-            loaded = false
-            peer = nil
-            sessionAgent = false
-            viewOnly = false
-            agentActive = false
-            activeSince = nil
-            paused = false
+    func endSession(transportID: ObjectIdentifier? = nil) {
+        let ended = lock.withLock { () -> Bool in
+            let ok = policy.end(transportID: transportID)
+            if ok { peer = nil }
+            return ok
         }
-        changed()
+        if ended { changed() }
     }
 
-    var sessionIsAgent: Bool { lock.withLock { sessionAgent } }
+    var sessionIsAgent: Bool { lock.withLock { policy.sessionAgent } }
 
     /// A headless agent, or a person's viewer while its agent drives.
-    var agentDriving: Bool { lock.withLock { agentActive } }
+    var agentDriving: Bool { lock.withLock { policy.agentActive } }
 
-    /// AGENT_STATE from the viewer. Returns true when it changed.
+    func matches(transportID: ObjectIdentifier?) -> Bool {
+        lock.withLock { policy.matches(transportID) }
+    }
+
+    func isSessionAgent(for transportID: ObjectIdentifier) -> Bool {
+        lock.withLock { policy.isSessionAgent(for: transportID) }
+    }
+
+    func isAgentDriving(for transportID: ObjectIdentifier) -> Bool {
+        lock.withLock { policy.isAgentDriving(for: transportID) }
+    }
+
+    /// AGENT_STATE from the viewer. Returns `(changed, accepted)`.
     @discardableResult
-    func agentState(active: Bool, label newLabel: String) -> Bool {
-        let didChange = lock.withLock { () -> Bool in
-            let wasActive = agentActive
-            // A headless agent stays an agent; a viewer's agent comes and goes.
-            agentActive = active || sessionAgent
-            if !newLabel.isEmpty { label = newLabel }
-            if agentActive && !wasActive { activeSince = Date(); paused = false }
-            if !agentActive { activeSince = nil }
-            return wasActive != agentActive
+    func agentState(transportID: ObjectIdentifier, active: Bool, label newLabel: String) -> (changed: Bool, accepted: Bool) {
+        let result = lock.withLock {
+            policy.agentState(transportID: transportID, active: active, label: newLabel)
         }
-        changed()
-        return didChange
+        if result.accepted { changed() }
+        return result
     }
 
     /// What to tell the viewer (AGENT_SCOPE).
-    func scope() -> (control: Bool, reason: String) {
-        if let denial = standingDenial() { return (false, denial.reason) }
-        return (true, "")
+    func scope(transportID: ObjectIdentifier? = nil) -> (control: Bool, reason: String) {
+        let allow = allowControl
+        let limit = timeLimitMinutes
+        let result = lock.withLock {
+            policy.scope(transportID: transportID, allowControl: allow, timeLimitMinutes: limit)
+        }
+        if result.expired { changed() }
+        return (result.control, result.reason)
     }
 
-    /// Admit one input. `agentInput`: flagged, or from an agent's key. Nil = go.
-    func admit(agentInput: Bool) -> Denial? {
-        let (isLoaded, vo) = lock.withLock { (loaded, viewOnly) }
-        guard isLoaded else { return .noSession }
-        if vo { return .viewOnly }
-        guard agentInput else { return nil }
-        if let denial = standingDenial() { return denial }
-        if localHumanActive() { return .humanActive }
-        lock.withLock { lastInjectUptime = ProcessInfo.processInfo.systemUptime }
-        return nil
-    }
-
-    /// Whether this session may have this Mac's clipboard, or the list of
-    /// its windows: not a View Only key, nor an agent whose control is off,
-    /// paused or out of time. No human check: neither moves the pointer.
-    func admitShare() -> Denial? {
-        let (isLoaded, agent) = lock.withLock { (loaded, agentActive) }
-        guard isLoaded else { return .noSession }
-        if let denial = standingDenial(), denial == .viewOnly || agent { return denial }
-        return nil
-    }
-
-    /// Reading the accessibility tree (UI_TREE_REQUEST): a View Only key may
-    /// (it watches this screen already); an agent may not while its control
-    /// is off, paused or out of time.
-    func admitRead() -> Denial? {
-        let (isLoaded, agent) = lock.withLock { (loaded, agentActive) }
-        guard isLoaded else { return .noSession }
-        guard agent, let denial = standingDenial(), denial != .viewOnly else { return nil }
+    /// Admit one input for `transportID`. `agentInput`: flagged, or from an
+    /// agent's key. Nil = go.
+    func admit(transportID: ObjectIdentifier, agentInput: Bool) -> Denial? {
+        let allow = allowControl
+        let limit = timeLimitMinutes
+        let (denial, expired) = lock.withLock { () -> (Denial?, Bool) in
+            let lastOurs = lastInjectUptime
+            let result = policy.admit(transportID: transportID, agentInput: agentInput,
+                                      allowControl: allow, timeLimitMinutes: limit,
+                                      localHumanActive: { Self.localHumanActive(lastInjectUptime: lastOurs) })
+            if result.denial == nil, agentInput {
+                lastInjectUptime = ProcessInfo.processInfo.systemUptime
+            }
+            return result
+        }
+        if expired { changed() }
         return denial
     }
 
-    /// Denials that hold until something changes (not the moment-to-moment
-    /// human check). Expires the time limit as a side effect.
-    private func standingDenial() -> Denial? {
-        let limit = timeLimitMinutes
+    /// Whether this session may have this Mac's clipboard, display/window
+    /// lists, snapshots, or display switches: not a View Only key, nor an agent
+    /// whose control is off, paused or out of time.
+    func admitShare(transportID: ObjectIdentifier) -> Denial? {
         let allow = allowControl
-        let (vo, p, why, expired) = lock.withLock { () -> (Bool, Bool, String, Bool) in
-            var expired = false
-            if !paused, limit > 0, let since = activeSince, Date().timeIntervalSince(since) > Double(limit * 60) {
-                paused = true
-                pauseReason = "the \(Self.describe(minutes: limit)) agent time limit was reached — resume from the Glass Act Host menu"
-                expired = true
-            }
-            return (viewOnly, paused, pauseReason, expired)
+        let limit = timeLimitMinutes
+        let (denial, expired) = lock.withLock {
+            policy.admitShare(transportID: transportID, allowControl: allow, timeLimitMinutes: limit)
         }
         if expired { changed() }
-        if vo { return .viewOnly }
-        if !allow { return .controlOff }
-        if p { return .paused(why) }
-        return nil
+        return denial
+    }
+
+    /// Reading the accessibility tree (UI_TREE_REQUEST): a View Only key may
+    /// read the shared surface; an agent may not while its control is off,
+    /// paused or out of time.
+    func admitRead(transportID: ObjectIdentifier) -> Denial? {
+        let allow = allowControl
+        let limit = timeLimitMinutes
+        let (denial, expired) = lock.withLock {
+            policy.admitRead(transportID: transportID, allowControl: allow, timeLimitMinutes: limit)
+        }
+        if expired { changed() }
+        return denial
     }
 
     /// The connected key's approval switched between control and view only.
-    func setViewOnly(_ viewOnly: Bool) {
-        lock.withLock { self.viewOnly = viewOnly }
-        changed()
+    func setViewOnly(_ viewOnly: Bool, for transportID: ObjectIdentifier? = nil) {
+        let updated = lock.withLock { policy.setViewOnly(viewOnly, for: transportID) }
+        if updated { changed() }
     }
 
     func pause(_ reason: String) {
-        lock.withLock { paused = true; pauseReason = reason }
+        lock.withLock { policy.pause(reason) }
         changed()
     }
 
     func resume() {
-        lock.withLock { paused = false; pauseReason = ""; if agentActive { activeSince = Date() } }
+        lock.withLock { policy.resume() }
         changed()
     }
 
     /// Local mouse or keyboard use in the last moment that wasn't ours: HID
     /// event ages, minus a margin around our own last injection (posted
     /// events may count as HID activity too).
-    private func localHumanActive() -> Bool {
+    private static func localHumanActive(lastInjectUptime: TimeInterval) -> Bool {
         let types: [CGEventType] = [.mouseMoved, .leftMouseDown, .rightMouseDown, .otherMouseDown,
                                     .leftMouseDragged, .keyDown, .flagsChanged, .scrollWheel]
         let since = types.map { CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: $0) }.min() ?? .infinity
-        let sinceOurs = ProcessInfo.processInfo.systemUptime - lock.withLock { lastInjectUptime }
+        let sinceOurs = ProcessInfo.processInfo.systemUptime - lastInjectUptime
         return since < Self.humanGraceSeconds && since + 0.25 < sinceOurs
     }
 
     static func describe(minutes: Int) -> String {
-        minutes == 0 ? "no" : minutes % 60 == 0 ? "\(minutes / 60)-hour" : "\(minutes)-minute"
+        HostSessionPolicy.describe(minutes: minutes)
     }
 
     private func changed() {
@@ -249,22 +216,9 @@ final class AgentAudit: @unchecked Sendable {
     var fileURL: URL { url }
 
     func log(_ line: String) {
-        let stamp = formatter.string(from: Date())
+        let now = Date()
         queue.async { [self] in
-            guard !closed else { return }
-            let fm = FileManager.default
-            if let size = (try? fm.attributesOfItem(atPath: url.path))?[.size] as? Int, size > 4 << 20 {
-                let old = url.appendingPathExtension("1")
-                try? fm.removeItem(at: old)
-                try? fm.moveItem(at: url, to: old)
-            }
-            if !fm.fileExists(atPath: url.path) {
-                fm.createFile(atPath: url.path, contents: nil, attributes: [.posixPermissions: 0o600])
-            }
-            guard let handle = try? FileHandle(forWritingTo: url) else { return }
-            defer { try? handle.close() }
-            _ = try? handle.seekToEnd()
-            try? handle.write(contentsOf: Data("\(stamp) \(line)\n".utf8))
+            writeLine(line, at: now)
         }
     }
 
@@ -274,11 +228,34 @@ final class AgentAudit: @unchecked Sendable {
     }
 
     /// At most one denial line a second (an agent retrying shouldn't flood it).
+    /// Throttling runs on `queue` so callers from `main` and `encodeQueue`
+    /// never race on `lastDenial` or `formatter`.
     func denied(_ what: String, _ reason: String) {
         let now = Date()
-        guard now.timeIntervalSince(lastDenial) >= 1 else { return }
-        lastDenial = now
-        log("denied \(what): \(reason)")
+        queue.async { [self] in
+            guard now.timeIntervalSince(lastDenial) >= 1 else { return }
+            lastDenial = now
+            writeLine("denied \(what): \(reason)", at: now)
+        }
+    }
+
+    /// `queue` only.
+    private func writeLine(_ line: String, at now: Date) {
+        guard !closed else { return }
+        let stamp = formatter.string(from: now)
+        let fm = FileManager.default
+        if let size = (try? fm.attributesOfItem(atPath: url.path))?[.size] as? Int, size > 4 << 20 {
+            let old = url.appendingPathExtension("1")
+            try? fm.removeItem(at: old)
+            try? fm.moveItem(at: url, to: old)
+        }
+        if !fm.fileExists(atPath: url.path) {
+            fm.createFile(atPath: url.path, contents: nil, attributes: [.posixPermissions: 0o600])
+        }
+        guard let handle = try? FileHandle(forWritingTo: url) else { return }
+        defer { try? handle.close() }
+        _ = try? handle.seekToEnd()
+        try? handle.write(contentsOf: Data("\(stamp) \(line)\n".utf8))
     }
 }
 
@@ -288,13 +265,19 @@ final class AgentAudit: @unchecked Sendable {
 /// node budget keeps the outer structure.
 enum UITreeBuilder {
     /// Runs AX queries — call off main and off the engine queue.
+    /// `scope` restricts which window may be walked (single-window sessions may
+    /// never read an unshared window; full-display sessions only walk windows
+    /// intersecting the shared display).
     /// `toCanvas` maps a global (top-left origin) rect in points to canvas pixels.
-    static func build(windowID: UInt32, maxNodes: Int,
+    static func build(windowID: UInt32, scope: UITreeAccessScope, maxNodes: Int,
                       toCanvas: @escaping (CGRect) -> CGRect) -> (status: UInt8, json: [UInt8]) {
         guard AXIsProcessTrusted() else { return (UITreeStatus.notPermitted, []) }
-        guard let (app, window, appName) = target(windowID: windowID) else { return (UITreeStatus.noWindow, []) }
+        let resolved = scope.resolve(requestedWindowID: windowID)
+        guard resolved != .refused else { return (UITreeStatus.refused, []) }
+        guard let (app, window, appName) = target(resolved) else { return (UITreeStatus.noWindow, []) }
         AXUIElementSetMessagingTimeout(app, 0.3)
 
+        let secureInput = IsSecureEventInputEnabled()
         var nodes: [[String: Any]] = []
         var queue: [(AXUIElement, Int, Int)] = [(window, -1, 0)]
         var head = 0
@@ -305,7 +288,8 @@ enum UITreeBuilder {
             let (element, parent, depth) = queue[head]
             head += 1
             let index = nodes.count
-            nodes.append(describe(element, index: index, parent: parent, toCanvas: toCanvas))
+            nodes.append(describe(element, index: index, parent: parent,
+                                  secureInputEnabled: secureInput, toCanvas: toCanvas))
             guard depth < 40 else { continue }
             var children: CFTypeRef?
             if AXUIElementCopyAttributeValue(element, kAXChildrenAttribute as CFString, &children) == .success,
@@ -321,23 +305,47 @@ enum UITreeBuilder {
         return (UITreeStatus.ok, [UInt8](data))
     }
 
-    private static func target(windowID: UInt32) -> (AXUIElement, AXUIElement, String)? {
-        if windowID == 0 {
+    private static func target(_ resolved: UITreeAccessScope.Target) -> (AXUIElement, AXUIElement, String)? {
+        switch resolved {
+        case .refused:
+            return nil
+        case let .frontmostOnDisplay(dx, dy, dw, dh):
             guard let front = NSWorkspace.shared.frontmostApplication else { return nil }
             let app = AXUIElementCreateApplication(front.processIdentifier)
+            AXUIElementSetMessagingTimeout(app, 0.3)
             var focused: CFTypeRef?
-            if AXUIElementCopyAttributeValue(app, kAXFocusedWindowAttribute as CFString, &focused) == .success,
-               let focused, CFGetTypeID(focused) == AXUIElementGetTypeID() {
-                return (app, focused as! AXUIElement, front.localizedName ?? "")
-            }
-            return nil
+            guard AXUIElementCopyAttributeValue(app, kAXFocusedWindowAttribute as CFString, &focused) == .success,
+                  let focused, CFGetTypeID(focused) == AXUIElementGetTypeID() else { return nil }
+            let win = focused as! AXUIElement
+            guard let f = frame(of: win),
+                  UITreeAccessScope.windowIntersectsDisplay(axMinX: f.minX, axMinY: f.minY,
+                                                            axWidth: f.width, axHeight: f.height,
+                                                            displayMinX: dx, displayMinY: dy,
+                                                            displayWidth: dw, displayHeight: dh) else { return nil }
+            return (app, win, front.localizedName ?? "")
+        case let .windowOnDisplay(windowID, dx, dy, dw, dh):
+            return windowByID(windowID, requiredDisplay: (dx, dy, dw, dh))
+        case let .exactWindow(windowID):
+            return windowByID(windowID, requiredDisplay: nil)
         }
+    }
+
+    private static func windowByID(_ windowID: UInt32,
+                                   requiredDisplay: (Double, Double, Double, Double)?) -> (AXUIElement, AXUIElement, String)? {
         // A specific window: its owner, then the AX window with the same frame.
         guard let info = (CGWindowListCopyWindowInfo([.optionIncludingWindow], CGWindowID(windowID)) as? [[String: Any]])?.first,
               let pid = info[kCGWindowOwnerPID as String] as? pid_t,
               let boundsDict = info[kCGWindowBounds as String] as? NSDictionary,
               let bounds = CGRect(dictionaryRepresentation: boundsDict) else { return nil }
+        if let (dx, dy, dw, dh) = requiredDisplay,
+           !UITreeAccessScope.windowIntersectsDisplay(axMinX: bounds.minX, axMinY: bounds.minY,
+                                                      axWidth: bounds.width, axHeight: bounds.height,
+                                                      displayMinX: dx, displayMinY: dy,
+                                                      displayWidth: dw, displayHeight: dh) {
+            return nil
+        }
         let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, 0.3)
         var windows: CFTypeRef?
         guard AXUIElementCopyAttributeValue(app, kAXWindowsAttribute as CFString, &windows) == .success,
               let list = windows as? [AXUIElement] else { return nil }
@@ -350,26 +358,43 @@ enum UITreeBuilder {
         var pos: CFTypeRef?, size: CFTypeRef?
         guard AXUIElementCopyAttributeValue(element, kAXPositionAttribute as CFString, &pos) == .success,
               AXUIElementCopyAttributeValue(element, kAXSizeAttribute as CFString, &size) == .success,
-              let pos, let size else { return nil }
+              let pos, let size,
+              CFGetTypeID(pos) == AXValueGetTypeID(), CFGetTypeID(size) == AXValueGetTypeID() else { return nil }
         var p = CGPoint.zero, s = CGSize.zero
-        AXValueGetValue(pos as! AXValue, .cgPoint, &p)
-        AXValueGetValue(size as! AXValue, .cgSize, &s)
+        guard AXValueGetValue(pos as! AXValue, .cgPoint, &p),
+              AXValueGetValue(size as! AXValue, .cgSize, &s),
+              p.x.isFinite, p.y.isFinite, s.width.isFinite, s.height.isFinite else { return nil }
         return CGRect(origin: p, size: s)
     }
 
     private static func describe(_ element: AXUIElement, index: Int, parent: Int,
+                                 secureInputEnabled: Bool,
                                  toCanvas: (CGRect) -> CGRect) -> [String: Any] {
+        // Query non-value attributes first so `kAXValueAttribute` is never even
+        // requested on secure password fields.
         let names = [kAXRoleAttribute, kAXSubroleAttribute, kAXTitleAttribute, kAXDescriptionAttribute,
-                     kAXValueAttribute, kAXEnabledAttribute, kAXFocusedAttribute, kAXIdentifierAttribute] as [CFString]
+                     kAXEnabledAttribute, kAXFocusedAttribute, kAXIdentifierAttribute] as [CFString]
         var values: CFArray?
         var node: [String: Any] = ["i": index, "p": parent]
         if AXUIElementCopyMultipleAttributeValues(element, names as CFArray, [], &values) == .success,
            let values = values as? [Any] {
-            let keys = ["role", "subrole", "title", "description", "value", "enabled", "focused", "identifier"]
+            let keys = ["role", "subrole", "title", "description", "enabled", "focused", "identifier"]
             for (key, value) in zip(keys, values) {
                 switch value {
                 case let s as String where !s.isEmpty: node[key] = String(s.prefix(200))
                 case let n as NSNumber: node[key] = (key == "enabled" || key == "focused") ? n.boolValue as Any : n
+                default: break
+                }
+            }
+        }
+        let subrole = node["subrole"] as? String
+        let focused = (node["focused"] as? Bool) ?? false
+        if UITreeAccessScope.mayReadValue(subrole: subrole, focused: focused, secureInputEnabled: secureInputEnabled) {
+            var val: CFTypeRef?
+            if AXUIElementCopyAttributeValue(element, kAXValueAttribute as CFString, &val) == .success, let val {
+                switch val {
+                case let s as String where !s.isEmpty: node["value"] = String(s.prefix(200))
+                case let n as NSNumber: node["value"] = n
                 default: break
                 }
             }

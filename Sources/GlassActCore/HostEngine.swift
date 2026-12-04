@@ -1147,6 +1147,8 @@ public final class HostEngine: @unchecked Sendable {
     /// at a rate set by it (2.0 → 0.2 MB/s), so a resize's repaint took ~10 s.
     public func continueSession(from previous: HostEngine) {
         sessionOpen = previous.sessionOpen
+        deframer = previous.deframer
+        contentPaused = previous.contentPaused
         if previous.sessionOpen {
             srttUS = previous.srttUS
             pingRTTLatestUS = previous.pingRTTLatestUS

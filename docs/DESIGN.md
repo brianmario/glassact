@@ -1711,15 +1711,26 @@ What an observer still sees:
   `<key ID> [view] [kind=] [as=] [label=] [device=] [name=] [addr=] [approved=] [seen=]`.
   A bare key ID means full control. `kind=` records the certificate CN the key
   last presented, while `as=` (`approvedAs`) pins what the host's user approved
-  the key as (`agent` or `viewer`) and is never changed by `noteSeen`; an
-  approved agent key stays subject to agent controls even if it reissues a
-  viewer certificate for the same public key. Legacy entries written before
-  `as=` keep a recorded `kind=agent` pinned as `agent` and leave others
-  `.unknown`.
-- **Transport-bound control delivery (`HostControlDelivery`):** inbound control
-  bytes, video-channel resets, and async Host replies (window/display lists,
-  snapshots, UI trees, clipboard, resize) are bound to the `QUICTransport` that
-  delivered them and dropped if a newer viewer has since been adopted.
+  the key as (`agent` or `viewer`) and is never loosened by `noteSeen` or
+  re-`add` without `remove`; an approved agent key stays subject to agent
+  controls even if it reissues a viewer certificate for the same public key.
+  Legacy entries written before `as=` keep a recorded `kind=agent` or non-empty
+  `label=` pinned as `agent` and leave others `.unknown`. Writes are serialized
+  with persistence in commit order so a metadata update (`noteSeen`, `noteDevice`)
+  can never overtake a `remove` or `setViewOnly` on disk.
+- **Transport-bound control delivery & policy (`HostControlDelivery`, `HostSessionPolicy`):**
+  inbound control bytes, video-channel resets, `AgentAccess` admission, and
+  async Host continuations/replies (window/display lists, snapshots, UI trees,
+  clipboard, display switches, resize/virtual-display retries, delayed close)
+  are bound to the originating `QUICTransport`. At `.ready`, the Host requires
+  an existing `AuthorizedViewers.Entry` atomically (closing the transport if
+  revoked after TLS verification), and re-checks permissions and capture scope
+  immediately before delivering async replies. In-session engine rebuilds carry
+  the stream deframer and `contentPaused` state across `continueSession`.
+- **Legacy two-tunnel pairing (`QUICServer.legacyPeerMatches`):** when client
+  authentication is active, pairing a legacy datagram tunnel or handing it off
+  to a superseding dial requires matching authenticated fingerprints (never bare
+  source IP equality, which could cross-pair peers behind the same NAT).
 
 **The Viewer is sandboxed** (App Sandbox, outgoing network only). It's the
 app that decodes untrusted data from any Host it connects to (tile codecs,
@@ -1954,7 +1965,15 @@ hand-rolled JSON-RPC 2.0 over stdio) whose tools mirror computer use.
   the Host's HELLO goes out, and the engine acts on input, clipboard, text,
   window, UI tree, AGENT_STATE and RESIZE messages only once HELLO_OK has
   answered it (`HostEngine.sessionOpen`; releases and ending a shared window
-  always pass). With no session loaded, `AgentAccess` admits nothing.
+  always pass). With no session loaded, or for any transport other than the
+  bound session, `AgentAccess` admits nothing.
+- **Lock-screen & UI-tree boundaries:** agents cannot inject non-release input
+  or `TEXT_INPUT` while the screen is locked or off console. `UI_TREE_REQUEST`
+  is refused while locked or off console, scoped strictly to the shared window
+  in single-window mode or to windows intersecting the shared display in
+  full-display mode (`UITreeAccessScope`), re-checked for permissions and scope
+  immediately before sending, and omits `kAXValueAttribute` before querying it
+  on `AXSecureTextField` or focused secure-input elements.
 - One UI tree read runs at a time; a request while one runs is dropped.
 - "Allow Agents to Control This Mac" is a global switch.
 - Time limit: none, 15 min, 1 h (the default) or 4 h. When it runs out, agent

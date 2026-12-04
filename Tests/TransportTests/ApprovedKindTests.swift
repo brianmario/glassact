@@ -124,4 +124,103 @@ import Testing
         #expect(text.contains("\(agent) kind=viewer as=agent"))
         #expect(!text.contains("\(person) kind=viewer as="))
     }
+
+    /// Legacy pre-`as=` entries carrying an agent `label=` pin as `.agent`,
+    /// `add()` never loosens `.agent` to `.viewer` without `remove()` first,
+    /// and `entry(for:)` returns an atomic snapshot (nil once removed).
+    @Test func agentPinIsMonotonicAndLegacyLabelsPinAsAgent() throws {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("glassact-agent-monotonic-\(UInt64.random(in: 0...UInt64.max))")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let labeledAgent = String(repeating: "2", count: 64)
+        try "\(labeledAgent) kind=viewer label=claude approved=1\n"
+            .write(to: url, atomically: true, encoding: .utf8)
+
+        let viewers = AuthorizedViewers(url: url)
+        let loaded = try #require(viewers.entry(for: labeledAgent))
+        #expect(loaded.approvedAs == .agent)
+        #expect(loaded.isAgent)
+
+        // Re-adding as `.viewer` without removing first must not loosen `.agent`.
+        try viewers.add(labeledAgent, viewOnly: false, kind: .viewer)
+        #expect(viewers.approvedAs(labeledAgent) == .agent)
+        #expect(viewers.entry(for: labeledAgent)?.isAgent == true)
+
+        // Only explicit `remove` clears the entry and its `.agent` pin.
+        #expect(try viewers.remove(labeledAgent))
+        #expect(viewers.entry(for: labeledAgent) == nil)
+        try viewers.add(labeledAgent, viewOnly: false, kind: .viewer)
+        #expect(viewers.approvedAs(labeledAgent) == .viewer)
+    }
+
+    /// Concurrent metadata updates (`noteSeen`/`noteDevice`) racing `remove` or
+    /// `setViewOnly` must persist in commit order so reloaded disk state always
+    /// agrees with in-memory state.
+    @Test func concurrentMutationsPersistInCommitOrder() async throws {
+        let (viewers, url) = Self.makeList()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let keys = (0..<8).map { String(repeating: String(format: "%x", $0 + 1), count: 64) }
+        for k in keys { try viewers.add(k, viewOnly: false, kind: .viewer) }
+
+        await withTaskGroup(of: Void.self) { group in
+            for i in 0..<24 {
+                let k = keys[i % keys.count]
+                group.addTask {
+                    viewers.noteSeen(k, kind: .viewer, address: "10.0.0.\(i)")
+                    viewers.noteDevice(k, device: "Mac-\(i)")
+                }
+            }
+            group.addTask {
+                for k in keys.prefix(4) { _ = try? viewers.remove(k) }
+            }
+            group.addTask {
+                for k in keys.dropFirst(4) { try? viewers.setViewOnly(k, true) }
+            }
+        }
+
+        let reloaded = AuthorizedViewers(url: url)
+        for k in keys.prefix(4) {
+            #expect(!viewers.contains(k))
+            #expect(!reloaded.contains(k))
+        }
+        for k in keys.dropFirst(4) {
+            #expect(viewers.isViewOnly(k))
+            #expect(reloaded.isViewOnly(k))
+        }
+    }
+
+    /// Legacy two-tunnel pairing & handoff must require matching authenticated
+    /// fingerprints whenever client authentication is active — never pairing
+    /// two distinct approved peers behind the same NAT IP.
+    @Test func legacyTwoTunnelPairingRequiresMatchingFingerprintsUnderClientAuth() {
+        let fpA = String(repeating: "a", count: 64)
+        let fpB = String(repeating: "b", count: 64)
+
+        // Same NAT IP, different authenticated keys → MUST NOT pair.
+        #expect(!QUICServer.legacyPeerMatches(requireClientAuth: true,
+                                              hostA: "203.0.113.5", keyA: fpA,
+                                              hostB: "203.0.113.5", keyB: fpB))
+        // Same NAT IP, keys present even if flag false → MUST NOT pair.
+        #expect(!QUICServer.legacyPeerMatches(requireClientAuth: false,
+                                              hostA: "203.0.113.5", keyA: fpA,
+                                              hostB: "203.0.113.5", keyB: fpB))
+        // Missing key when client auth required → MUST NOT pair.
+        #expect(!QUICServer.legacyPeerMatches(requireClientAuth: true,
+                                              hostA: "203.0.113.5", keyA: fpA,
+                                              hostB: "203.0.113.5", keyB: nil))
+        #expect(!QUICServer.legacyPeerMatches(requireClientAuth: true,
+                                              hostA: "203.0.113.5", keyA: nil,
+                                              hostB: "203.0.113.5", keyB: nil))
+        // Matching authenticated fingerprints across dual-stack / changed IPs → pairs.
+        #expect(QUICServer.legacyPeerMatches(requireClientAuth: true,
+                                             hostA: "203.0.113.5", keyA: fpA,
+                                             hostB: "2001:db8::5", keyB: fpA))
+        // Unauthenticated mode (tests): IP match only.
+        #expect(QUICServer.legacyPeerMatches(requireClientAuth: false,
+                                             hostA: "127.0.0.1", keyA: nil,
+                                             hostB: "127.0.0.1", keyB: nil))
+        #expect(!QUICServer.legacyPeerMatches(requireClientAuth: false,
+                                              hostA: "127.0.0.1", keyA: nil,
+                                              hostB: "127.0.0.2", keyB: nil))
+    }
 }

@@ -259,12 +259,13 @@ public final class AuthorizedViewers: Sendable {
             fingerprint = fp
             var sawApprovedAs = false
             defer {
-                // Legacy entries saved before `as=` existed: `kind` is only
-                // what the key last presented, so it can only make rules
-                // stricter. A recorded agent stays pinned as an agent;
-                // anything else stays `.unknown` (never granting new trust from
-                // a self-reported `kind=viewer`).
-                if !sawApprovedAs, kind == .agent { approvedAs = .agent }
+                // Legacy entries saved before `as=` existed: `kind` and `label`
+                // are only what the key last presented, so they can only make
+                // rules stricter. A recorded agent (or any entry with an agent
+                // `label=`) stays pinned as an agent; anything else stays
+                // `.unknown` (never granting new trust from a self-reported
+                // `kind=viewer`).
+                if !sawApprovedAs, kind == .agent || !label.isEmpty { approvedAs = .agent }
             }
             for field in fields.dropFirst() {
                 if field == "view" { viewOnly = true; continue }
@@ -293,6 +294,10 @@ public final class AuthorizedViewers: Sendable {
 
     private let url: URL
     private let entries: Mutex<[String: Entry]>
+    /// Serializes mutations and disk persistence in commit order so an older
+    /// `noteSeen`/`noteDevice` write can never finish after a newer `remove`
+    /// or `setViewOnly` and resurrect revoked permissions on restart.
+    private let writeLock = Mutex<Void>(())
 
     public init(url: URL) {
         self.url = url
@@ -306,6 +311,13 @@ public final class AuthorizedViewers: Sendable {
 
     public func contains(_ fingerprint: String) -> Bool {
         entries.withLock { $0[QUICIdentity.normalize(fingerprint)] != nil }
+    }
+
+    /// Atomic snapshot of one approved entry, or nil if not on the list.
+    /// Use this when deriving multiple permissions (view-only + agent pin)
+    /// for a newly-ready session so a concurrent revocation cannot split them.
+    public func entry(for fingerprint: String) -> Entry? {
+        entries.withLock { $0[QUICIdentity.normalize(fingerprint)] }
     }
 
     /// Approved to watch only (no input, clipboard or window changes).
@@ -348,7 +360,11 @@ public final class AuthorizedViewers: Sendable {
             e.viewOnly = viewOnly
             if kind != .unknown {
                 e.kind = kind
-                e.approvedAs = kind
+                // Once pinned as `.agent`, stay `.agent` until explicitly
+                // forgotten with `remove`: never silently loosen an agent key.
+                if e.approvedAs != .agent {
+                    e.approvedAs = kind
+                }
             }
             e.approvedAt = Date()
         }
@@ -392,27 +408,33 @@ public final class AuthorizedViewers: Sendable {
     @discardableResult
     public func remove(_ fingerprint: String) throws -> Bool {
         let normalized = QUICIdentity.normalize(fingerprint)
-        let (removed, snapshot) = entries.withLock { map -> (Bool, [String]) in
-            let removed = map.removeValue(forKey: normalized) != nil
-            return (removed, map.keys.sorted().map { map[$0]!.line })
+        return try writeLock.withLock { _ in
+            var map = entries.withLock { $0 }
+            guard map.removeValue(forKey: normalized) != nil else { return false }
+            let snapshot = map.keys.sorted().map { map[$0]!.line }
+            try persist(snapshot)
+            entries.withLock { $0 = map }
+            return true
         }
-        if removed { try persist(snapshot) }
-        return removed
     }
 
     public func removeAll() throws {
-        entries.withLock { $0.removeAll() }
-        try persist([])
+        try writeLock.withLock { _ in
+            try persist([])
+            entries.withLock { $0.removeAll() }
+        }
     }
 
     private func update(_ fingerprint: String, create: Bool, _ change: (inout Entry) -> Void) throws {
-        let snapshot = entries.withLock { map -> [String]? in
-            guard var entry = map[fingerprint] ?? (create ? Entry(fingerprint: fingerprint) : nil) else { return nil }
+        try writeLock.withLock { _ in
+            var map = entries.withLock { $0 }
+            guard var entry = map[fingerprint] ?? (create ? Entry(fingerprint: fingerprint) : nil) else { return }
             change(&entry)
             map[fingerprint] = entry
-            return map.keys.sorted().map { map[$0]!.line }
+            let snapshot = map.keys.sorted().map { map[$0]!.line }
+            try persist(snapshot)
+            entries.withLock { $0 = map }
         }
-        if let snapshot { try persist(snapshot) }
     }
 
     private func persist(_ list: [String]) throws {
