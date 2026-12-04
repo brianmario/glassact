@@ -1198,7 +1198,11 @@ for byte so its iPhone app works with this Host.
   The host answers with one `DISPLAY_SNAPSHOT` (`0x66`) per display — lossy
   WebP (`format = 1`, encoded with vendored `libwebp`), at most one round in
   flight at a time, and refused while the screen is locked, in single-window
-  mode, for a View Only key, or for an agent without control.
+  mode, for a View Only key, or for an agent without control. Both the Mac and
+  iPad Viewers present offered displays in a spatial Display Overview popover
+  (`DisplayOverviewLayout`), requesting fresh snapshots on open and decoding
+  each still strictly as its wire-claimed codec (`DisplaySnapshotImage`: WebP,
+  AVIF, or JPEG, dimension-bounded).
 - **Text focus (`TEXT_FOCUS`, `0x64`):** while a controlling viewer is watching a
   full display (not locked, on console, not paused, not single-window mode, not
   View Only, capture active), the host reports focused text-field and caret
@@ -1214,7 +1218,12 @@ for byte so its iPhone app works with this Host.
   display/mode/window changes and dropping stale AX replies), re-check
   eligibility right before delivery, and store state on `HostEngine`
   (`setTextFocus`) while keeping same-display rebuilds `.inactive` to avoid
-  flicker.
+  flicker. On iPadOS, `CanvasView` maps `WireTextFocus` through the shared
+  display's global bounds (`TextFocusMapper`) to keep the active caret/field
+  above the on-screen keyboard, and `TextFocusKeyboardPolicy` auto-shows the
+  software keyboard only on touch-initiated text focus when no hardware
+  keyboard is attached (`GCKeyboard.coalesced == nil`), never overriding manual
+  keyboard toggles or dismissals.
 - **Remote unlock (`UNLOCK_TYPE` `0x67`, `UNLOCK_STATE` `0x68`):** advertised
   after handshake (`UnlockState.available`, computed live when the engine starts)
   only to explicitly confirmed, controlling human viewers (`approvedAs == .viewer`,
@@ -1247,7 +1256,18 @@ for byte so its iPhone app works with this Host.
   `.cghidEventTap` (the HID-level path manual Screen Sharing typing uses, since
   `loginwindow` ignores user-space `CGEventPostToPid`), re-verifying the full
   lock-screen signal immediately before every Unicode chunk pair and before
-  Return.
+  Return. On the Mac and iPad Viewers, an interactive Lock Screen banner appears
+  only when both `HostNotice.screenLocked` and `UnlockState.available` hold
+  (`RemoteUnlockState`). Viewers never silently transmit credentials: the person
+  either enters a one-shot password or opts in to storing it in the Data
+  Protection Keychain (`HostUnlockCredentials`), keyed strictly by the host's
+  normalized 64-hex SPKI fingerprint (never hostname/IP), device-bound
+  (`kSecAttrAccessibleWhenUnlockedThisDeviceOnly`, never iCloud-synced), and
+  gated by OS-enforced `.userPresence` (Touch ID / Face ID / device passcode).
+  Opt-in saves commit only after verification (`.approved` on Sign-In, or
+  `HostNotice.none` confirming unlock in session), never write plaintext to
+  disk on unentitled builds, and are deleted when forgetting a host's key or
+  uninstalling the Viewer.
 - Duo Desktop's other messages remain reserved, never reused: `0x63`
   SCREEN_LOCK (Glass Act uses `0x1D` HOST_NOTICE), `0x70` and `0x71` (SSH key
   install).

@@ -324,6 +324,7 @@ private struct IPadHostEditorSheet: View {
     @State private var port: String
     @State private var isPinned: Bool
     @State private var settings: ConnectionSettings
+    @State private var hasSavedUnlockPassword: Bool
 
     init(
         host: SavedHost,
@@ -340,6 +341,7 @@ private struct IPadHostEditorSheet: View {
         _port = State(initialValue: String(host.preferredAddress.port))
         _isPinned = State(initialValue: host.isPinned)
         _settings = State(initialValue: host.settings)
+        _hasSavedUnlockPassword = State(initialValue: HostUnlockCredentials.hasSavedPassword(forFingerprint: host.fingerprint))
     }
 
     var body: some View {
@@ -353,6 +355,14 @@ private struct IPadHostEditorSheet: View {
                     TextField("Port", text: $port)
                         .keyboardType(.numberPad)
                     Toggle("Pin to Top", isOn: $isPinned)
+                }
+                if hasSavedUnlockPassword, let fp = original.fingerprint {
+                    Section("Remote Unlock") {
+                        Button("Remove Saved Unlock Password", role: .destructive) {
+                            HostUnlockCredentials.deletePassword(forFingerprint: fp)
+                            hasSavedUnlockPassword = false
+                        }
+                    }
                 }
                 Section("Display & Picture") {
                     Picker("Resolution", selection: $settings.resolution) {
@@ -569,6 +579,19 @@ private struct ProgressCard: View {
                 guard error != nil else { return }
                 shakes += 1
                 focus = .password
+            }
+            if HostUnlockCredentials.isAvailable {
+                let biometry = HostUnlockCredentials.currentBiometryKind().label
+                Toggle(isOn: $model.signInSaveUnlockPassword) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Save for Remote Unlock (\(biometry))")
+                            .font(.subheadline)
+                        Text("Stored in Keychain on this iPad only; requires \(biometry) to unlock.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .disabled(model.signInBusy)
             }
             if let error = model.signInError {
                 Label(error, systemImage: "exclamationmark.circle.fill")

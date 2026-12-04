@@ -814,6 +814,7 @@ private struct HostEditorSheet: View {
     @State private var isPinned: Bool
     @State private var settings: ConnectionSettings
     @State private var knownAddresses: [HostEndpoint]
+    @State private var hasSavedUnlockPassword: Bool
 
     init(
         host: SavedHost,
@@ -833,6 +834,7 @@ private struct HostEditorSheet: View {
         _isPinned = State(initialValue: host.isPinned)
         _settings = State(initialValue: host.settings)
         _knownAddresses = State(initialValue: host.knownAddresses)
+        _hasSavedUnlockPassword = State(initialValue: HostUnlockCredentials.hasSavedPassword(forFingerprint: host.fingerprint))
     }
 
     private var canSave: Bool {
@@ -874,6 +876,14 @@ private struct HostEditorSheet: View {
                     TextField("Host Key", text: $pinnedKey, prompt: Text("Optional (uses remembered key)"))
                         .font(.body.monospaced())
                     Toggle("Pin to top of host list", isOn: $isPinned)
+                    if hasSavedUnlockPassword, let fp = original.fingerprint {
+                        LabeledContent("Remote Unlock Password") {
+                            Button("Remove from Keychain", role: .destructive) {
+                                HostUnlockCredentials.deletePassword(forFingerprint: fp)
+                                hasSavedUnlockPassword = false
+                            }
+                        }
+                    }
 
                     if knownAddresses.count > 1 {
                         VStack(alignment: .leading, spacing: 6) {
@@ -1083,6 +1093,22 @@ private struct SignInPanel: View {
             .labelsHidden()
             .disabled(model.signInBusy)
             .padding(.top, 4)
+            if HostUnlockCredentials.isAvailable {
+                let biometry = HostUnlockCredentials.currentBiometryKind().label
+                Toggle(isOn: $model.signInSaveUnlockPassword) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Save password for Remote Unlock (\(biometry))")
+                            .font(.callout)
+                        Text("Stored in Keychain on this Mac only; requires \(biometry) to unlock.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .toggleStyle(.checkbox)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .disabled(model.signInBusy)
+            }
             ZStack {
                 if model.signInBusy {
                     ProgressView().controlSize(.small)

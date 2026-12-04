@@ -120,8 +120,16 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     private var selectedWindowID: UInt32 { singleWindowFlow.selectedWindowID }
     private var selectedWindowTitle = ""
     private var windowPicker: WindowPicker?
-    /// Display choice (§4.10): the title bar's Displays pull-down and View ▸ Displays.
+    /// Display choice (§4.10): the title bar's Displays overview popover and View ▸ Displays.
     private let displaysMenu = DisplaysMenu()
+    // Remote unlock (§4.10): interactive Lock Screen banner + optional sheet + pending Keychain save.
+    private let unlockModel = RemoteUnlockModel()
+    private var unlockSheetWindow: NSWindow?
+    private var pendingUnlockSaveSecret: SecretBytes?
+    private var pendingUnlockSaveFingerprint: String?
+    private var pendingUnlockSaveTimer: Timer?
+    private var unlockSendTimeoutWork: DispatchWorkItem?
+    private var pendingSignInSecret: SecretBytes?
     /// The picture's grid now: the window's first, then each in-session change (a display
     /// pick, a refit), for the live subtitle's size.
     private var shownGrid: TileGrid?
@@ -519,8 +527,8 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
                 ? "Your active session will be disconnected."
                 : nil,
             items: [
-                .init(symbol: "key.fill", tint: .orange, title: "Keychain Identity",
-                      detail: "This Mac’s viewer key in the keychain. If you reinstall later, hosts will ask you to sign in or approve again."),
+                .init(symbol: "key.fill", tint: .orange, title: "Keychain Identity & Passwords",
+                      detail: "This Mac’s viewer key and any saved Remote Unlock passwords in the keychain. If you reinstall later, hosts will ask you to sign in or approve again."),
                 .init(symbol: "folder.fill", tint: .blue, title: "Viewer Data & Logs",
                       detail: "Remembered host keys, session logs, crash reports, and the local agent socket."),
                 .init(symbol: "gearshape.fill", tint: .gray, title: "Preferences",
@@ -602,6 +610,7 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         setupWindow?.close()
 
         Uninstaller.removeKeychainIdentity(name: "viewer-identity")
+        HostUnlockCredentials.deleteAllPasswords()
         _ = Uninstaller.removeViewerData(viewerSocket: AgentPaths.viewerSocket)
         Uninstaller.removePreferences()
 
@@ -680,6 +689,9 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             item("Select All", #selector(NSText.selectAll(_:)), "a"),
         ])
         displaysMenu.onPick = { [weak self] id in self?.controller?.selectDisplay(id) }
+        displaysMenu.onRequestSnapshots = { [weak self] in self?.controller?.requestDisplaySnapshots(maxSide: 640) }
+        displaysMenu.onWillShowPopover = { [weak self] in self?.controller?.releaseHeldInput() }
+        wireUnlockModel()
         submenu("View", [
             // Hidden unless the host has displays to pick from (DisplaysMenu).
             displaysMenu.viewMenuItem,
@@ -810,6 +822,7 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
                 try? knownHosts.forget(key: entry.key)
             }
             windowSizes.forget(fingerprint: fp, addressKey: nil)
+            HostUnlockCredentials.deletePassword(forFingerprint: fp)
         }
     }
 
@@ -878,9 +891,19 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             Self.log.notice("\(text, privacy: .public)")
         }
         canvasNotice = nil
+        resetRemoteUnlockForNewDial()
+        displaysMenu.clearSnapshots()
         controller.onHostNotice = { [weak self, weak controller] code in
             guard let self, let controller, self.controller === controller else { return }
             self.hostNoticeChanged(code)
+        }
+        controller.onUnlockState = { [weak self, weak controller] state in
+            guard let self, let controller, self.controller === controller else { return }
+            self.handleUnlockState(state)
+        }
+        controller.onDisplaySnapshot = { [weak self, weak controller] snapshot in
+            guard let self, let controller, self.controller === controller else { return }
+            self.displaysMenu.receiveSnapshot(snapshot)
         }
         // Identity-checked: a late failure from a controller we already
         // replaced must not tear down the new session.
@@ -1119,6 +1142,7 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         }
         guard alert.runModal() == .alertSecondButtonReturn else { return }
         try? knownHosts.forget(host: dialHost, port: dialPort)
+        HostUnlockCredentials.deletePassword(forFingerprint: expected)
         forgetRememberedWindowSizes(addressKey: KnownHosts.key(host: dialHost, port: dialPort),
                                     fingerprint: expected)
         model.notice = .init(kind: .info,
@@ -1161,7 +1185,10 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         approvalWaitStarted = nil
         askedHowToJoin = false
         signInGeneration += 1
+        pendingSignInSecret?.wipe()
+        pendingSignInSecret = nil
         model.signInPassword = ""
+        model.signInSaveUnlockPassword = false
         model.signInError = nil
         model.signInBusy = false
         model.signInHostKey = nil
@@ -1169,6 +1196,8 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         singleWindowFlow.reset() // the next Connect re-picks a window
         selectedWindowTitle = ""
         canvasNotice = nil
+        resetRemoteUnlockForNewDial()
+        displaysMenu.clearSnapshots()
         handshakeUsedRememberedSize = false
         model.phase = .idle
         showConnectWindow()
@@ -1420,7 +1449,10 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         case .signInAvailable?:
             model.signInHostKey = trustingOnFirstUse ? (outcome.hostFingerprint ?? pin) : nil
             if model.signInUser.isEmpty { model.signInUser = NSUserName() }
+            pendingSignInSecret?.wipe()
+            pendingSignInSecret = nil
             model.signInPassword = ""
+            model.signInSaveUnlockPassword = false
             model.signInError = nil
             model.phase = .signingIn
             showConnectWindow()
@@ -1445,8 +1477,15 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         guard model.canSignIn else { return }
         let generation = signInGeneration
         let pin = dialPin.isEmpty ? (model.signInHostKey ?? "") : dialPin
+        let password = model.signInPassword
         let request = SignInRequest(op: .signIn, user: model.signInUser.trimmingCharacters(in: .whitespaces),
-                                    password: model.signInPassword, device: ViewerSession.computerName)
+                                    password: password, device: ViewerSession.computerName)
+        pendingSignInSecret?.wipe()
+        if model.signInSaveUnlockPassword, case let .success(secret) = HostUnlockCredentials.secretBytes(fromPassword: password) {
+            pendingSignInSecret = secret
+        } else {
+            pendingSignInSecret = nil
+        }
         model.signInPassword = ""
         model.signInBusy = true
         model.signInError = nil
@@ -1463,6 +1502,9 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     }
 
     private func handleSignIn(_ outcome: SignInClient.Outcome, pin: String) {
+        let signInSecret = pendingSignInSecret
+        pendingSignInSecret = nil
+        defer { signInSecret?.wipe() }
         model.signInBusy = false
         note("sign in: \(outcome.response.map { "\($0.status)" } ?? "no answer (\(outcome.error ?? "?"))")")
         if outcome.hostKeyMismatch, let presented = outcome.hostFingerprint {
@@ -1472,11 +1514,20 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         case .approved?:
             // The key the password went to is this host's: remember it now
             // (a first connection would otherwise wait for the session).
+            let verifiedKey = outcome.hostFingerprint ?? (pin.isEmpty ? nil : pin)
             if trustingOnFirstUse, let key = outcome.hostFingerprint {
                 try? knownHosts.remember(host: dialHost, port: dialPort, fingerprint: key)
                 windowSizes.migrateAddressToFingerprint(addressKey: KnownHosts.key(host: dialHost, port: dialPort),
                                                         fingerprint: key)
             }
+            if let signInSecret, let verifiedKey {
+                if case let .failure(err) = HostUnlockCredentials.savePassword(signInSecret, forFingerprint: verifiedKey) {
+                    note("remote unlock password not saved: \(err)")
+                } else {
+                    note("saved remote unlock password in Keychain")
+                }
+            }
+            model.signInSaveUnlockPassword = false
             model.signInHostKey = nil
             model.signInError = nil
             model.phase = .connecting
@@ -1525,6 +1576,7 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             NotificationCenter.default.removeObserver(occlusionObserver)
             self.occlusionObserver = nil
         }
+        dismissUnlockSheet()
         (canvasWindow?.contentView as? CanvasView)?.stopPresenting()
         canvasWindow?.delegate = nil
         canvasWindow?.orderOut(nil)
@@ -1599,7 +1651,7 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         }
     }
 
-    /// What the host's HOST_NOTICE asks this window to show (nil: nothing).
+    /// What the host's HOST_NOTICE / Remote Unlock state asks this window to show (nil: nothing).
     private var canvasNotice: CanvasNotice?
 
     private func syncSingleWindowControllerFlag() {
@@ -1607,20 +1659,248 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     }
 
     private func applyCanvasBanner(_ banner: SingleWindowFlow.CanvasBanner?) {
+        updateCanvasNotice(singleWindowBanner: banner)
+    }
+
+    private func updateCanvasNotice(singleWindowBanner: SingleWindowFlow.CanvasBanner? = nil) {
+        let banner = singleWindowBanner ?? singleWindowFlow.banner
         switch banner {
         case .sessionOffScreen?:
             canvasNotice = CanvasNotice(
                 text: "This Mac switched to another user, so its screen can't be shared right now. "
                     + "Switch back at the Mac, or use Screen Sharing to reach its login window.",
                 placement: .center)
-        case .unlockToChooseWindow?:
-            canvasNotice = CanvasNotice(
-                text: "This Mac is locked — unlock it to choose a window.",
-                placement: .topBanner)
-        case nil:
-            canvasNotice = nil
+        default:
+            if unlockModel.state.canShowUnlockBanner {
+                unlockModel.hostName = sessionName
+                unlockModel.hostFingerprint = activeHostFingerprint
+                unlockModel.refreshSavedStatus()
+                let title = banner == .unlockToChooseWindow
+                    ? "This Mac is locked — unlock it to choose a window."
+                    : "This Mac is locked."
+                let detail = unlockSheetWindow == nil ? unlockModel.state.feedback?.text : nil
+                let detailIsError = unlockModel.state.feedback?.isError ?? false
+                var actions: [CanvasNoticeAction] = []
+                if unlockModel.isBusy {
+                    actions.append(CanvasNoticeAction(
+                        title: unlockModel.isAuthenticatingBiometry ? "Authenticating…" : "Unlocking…",
+                        symbolName: nil, isPrimary: true, isEnabled: false, handler: {}
+                    ))
+                } else if unlockModel.hasSavedPassword {
+                    actions.append(CanvasNoticeAction(
+                        title: "Unlock with \(unlockModel.biometry.label)",
+                        symbolName: unlockModel.biometry.symbolName,
+                        isPrimary: true,
+                        handler: { [weak self] in self?.unlockWithSavedPassword() }
+                    ))
+                    actions.append(CanvasNoticeAction(
+                        title: "Password…",
+                        symbolName: nil,
+                        isPrimary: false,
+                        handler: { [weak self] in self?.presentUnlockSheet() }
+                    ))
+                } else {
+                    actions.append(CanvasNoticeAction(
+                        title: "Unlock…",
+                        symbolName: "lock.open.fill",
+                        isPrimary: true,
+                        handler: { [weak self] in self?.presentUnlockSheet() }
+                    ))
+                }
+                canvasNotice = CanvasNotice(
+                    text: title,
+                    detail: detail,
+                    detailIsError: detailIsError,
+                    placement: .topBanner,
+                    actions: actions
+                )
+            } else if banner == .unlockToChooseWindow {
+                canvasNotice = CanvasNotice(
+                    text: "This Mac is locked — unlock it to choose a window.",
+                    placement: .topBanner)
+            } else {
+                canvasNotice = nil
+            }
         }
         (canvasWindow?.contentView as? CanvasView)?.showNotice(canvasNotice)
+    }
+
+    // MARK: - Remote Unlock (§4.10)
+
+    private func wireUnlockModel() {
+        unlockModel.onSubmitPassword = { [weak self] password, save in
+            self?.submitTypedUnlockPassword(password, saveInKeychain: save)
+        }
+        unlockModel.onUnlockWithSaved = { [weak self] in
+            self?.unlockWithSavedPassword()
+        }
+        unlockModel.onRemoveSaved = { [weak self] in
+            guard let self else { return }
+            HostUnlockCredentials.deletePassword(forFingerprint: self.unlockModel.hostFingerprint)
+            self.unlockModel.refreshSavedStatus()
+            self.updateCanvasNotice()
+        }
+        unlockModel.onCancel = { [weak self] in
+            self?.dismissUnlockSheet()
+        }
+    }
+
+    private func resetRemoteUnlockForNewDial() {
+        dismissUnlockSheet()
+        clearPendingUnlockSave()
+        unlockSendTimeoutWork?.cancel()
+        unlockSendTimeoutWork = nil
+        unlockModel.reset()
+    }
+
+    private func clearPendingUnlockSave() {
+        pendingUnlockSaveTimer?.invalidate()
+        pendingUnlockSaveTimer = nil
+        pendingUnlockSaveSecret?.wipe()
+        pendingUnlockSaveSecret = nil
+        pendingUnlockSaveFingerprint = nil
+    }
+
+    private func presentUnlockSheet() {
+        guard let window = canvasWindow, unlockSheetWindow == nil, unlockModel.state.canShowUnlockBanner else { return }
+        controller?.releaseHeldInput()
+        unlockModel.hostName = sessionName
+        unlockModel.hostFingerprint = activeHostFingerprint
+        unlockModel.passwordInput = ""
+        unlockModel.saveInKeychain = false
+        unlockModel.refreshSavedStatus()
+        let hosting = NSHostingController(rootView: UnlockSheetView(model: unlockModel))
+        let sheet = NSWindow(contentViewController: hosting)
+        sheet.styleMask = [.titled]
+        sheet.isReleasedWhenClosed = false
+        unlockSheetWindow = sheet
+        updateCanvasNotice()
+        window.beginSheet(sheet) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.unlockSheetWindow = nil
+                self.unlockModel.passwordInput = ""
+                self.updateCanvasNotice()
+            }
+        }
+    }
+
+    private func dismissUnlockSheet() {
+        guard let sheet = unlockSheetWindow else { return }
+        if let parent = sheet.sheetParent {
+            parent.endSheet(sheet)
+        } else {
+            sheet.orderOut(nil)
+        }
+        unlockSheetWindow = nil
+        unlockModel.passwordInput = ""
+    }
+
+    private func submitTypedUnlockPassword(_ password: String, saveInKeychain: Bool) {
+        guard let controller else { return }
+        switch HostUnlockCredentials.secretBytes(fromPassword: password) {
+        case let .failure(err):
+            unlockModel.state.showError(err.userMessage)
+            updateCanvasNotice()
+        case let .success(sendSecret):
+            clearPendingUnlockSave()
+            if saveInKeychain, let fp = HostUnlockCredentials.accountKey(forFingerprint: activeHostFingerprint) {
+                let saveCopy = sendSecret.withUnsafeBytes { SecretBytes(copying: $0) }
+                pendingUnlockSaveSecret = saveCopy
+                pendingUnlockSaveFingerprint = fp
+            }
+            sendUnlockSecret(sendSecret, via: controller)
+        }
+    }
+
+    private func unlockWithSavedPassword() {
+        guard let controller, !unlockModel.isBusy else { return }
+        let fp = activeHostFingerprint
+        guard let normalized = HostUnlockCredentials.accountKey(forFingerprint: fp) else {
+            unlockModel.state.showError(HostUnlockCredentials.Failure.invalidHostKey.userMessage ?? "Host key unavailable.")
+            updateCanvasNotice()
+            return
+        }
+        controller.releaseHeldInput()
+        unlockModel.isAuthenticatingBiometry = true
+        unlockModel.state.clearFeedback()
+        updateCanvasNotice()
+        let name = sessionName.isEmpty ? "your Mac" : sessionName
+        HostUnlockCredentials.loadPassword(forFingerprint: normalized, reason: "Unlock “\(name)”") { [weak self, weak controller] result in
+            guard let self else { return }
+            self.unlockModel.isAuthenticatingBiometry = false
+            guard let controller, self.controller === controller else {
+                if case let .success(secret) = result { secret.wipe() }
+                return
+            }
+            switch result {
+            case let .success(secret):
+                guard self.unlockModel.state.canShowUnlockBanner else {
+                    secret.wipe()
+                    return
+                }
+                self.clearPendingUnlockSave()
+                self.sendUnlockSecret(secret, via: controller)
+            case .failure(.cancelled):
+                self.updateCanvasNotice()
+            case let .failure(err):
+                if err == .notFound { self.unlockModel.refreshSavedStatus() }
+                if let msg = err.userMessage {
+                    self.unlockModel.state.showError(msg)
+                }
+                self.updateCanvasNotice()
+            }
+        }
+    }
+
+    private func sendUnlockSecret(_ secret: SecretBytes, via controller: ViewerController) {
+        unlockModel.state.beginSend()
+        updateCanvasNotice()
+        controller.sendUnlockPassword(secret)
+        unlockSendTimeoutWork?.cancel()
+        let timeout = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.clearPendingUnlockSave()
+                self.unlockModel.state.sendTimedOut()
+                self.updateCanvasNotice()
+            }
+        }
+        unlockSendTimeoutWork = timeout
+        DispatchQueue.main.asyncAfter(deadline: .now() + 12, execute: timeout)
+    }
+
+    private func handleUnlockState(_ state: UInt8) {
+        let outcome = unlockModel.state.receivedUnlockState(state)
+        switch outcome {
+        case .available:
+            note("remote unlock is available for this session")
+            unlockModel.hostFingerprint = activeHostFingerprint
+            unlockModel.refreshSavedStatus()
+        case .typed:
+            unlockSendTimeoutWork?.cancel()
+            unlockSendTimeoutWork = nil
+            note("remote unlock password typed on host")
+            if pendingUnlockSaveSecret != nil {
+                pendingUnlockSaveTimer?.invalidate()
+                pendingUnlockSaveTimer = Timer.scheduledTimer(withTimeInterval: 8, repeats: false) { [weak self] _ in
+                    MainActor.assumeIsolated { self?.clearPendingUnlockSave() }
+                }
+            }
+        case .notLocked:
+            unlockSendTimeoutWork?.cancel()
+            unlockSendTimeoutWork = nil
+            clearPendingUnlockSave()
+            dismissUnlockSheet()
+        case .failed:
+            unlockSendTimeoutWork?.cancel()
+            unlockSendTimeoutWork = nil
+            clearPendingUnlockSave()
+            note("remote unlock refused or not ready on host")
+        case .ignored:
+            return
+        }
+        updateCanvasNotice()
     }
 
     private func applySingleWindowActions(_ actions: [SingleWindowFlow.Action]) {
@@ -1672,8 +1952,28 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         default:
             return // a newer host's notice this viewer doesn't know
         }
+        let unlocked = unlockModel.state.receivedHostNotice(code)
+        displaysMenu.setHostScreenLocked(code == HostNotice.screenLocked)
+        if unlocked {
+            unlockSendTimeoutWork?.cancel()
+            unlockSendTimeoutWork = nil
+            if let secret = pendingUnlockSaveSecret, let fp = pendingUnlockSaveFingerprint {
+                if case let .failure(err) = HostUnlockCredentials.savePassword(secret, forFingerprint: fp) {
+                    note("remote unlock password not saved: \(err)")
+                } else {
+                    note("saved remote unlock password in Keychain after confirmed unlock")
+                }
+            }
+            clearPendingUnlockSave()
+            dismissUnlockSheet()
+            unlockModel.refreshSavedStatus()
+        } else if code == HostNotice.sessionOffScreen {
+            clearPendingUnlockSave()
+            dismissUnlockSheet()
+        }
         let actions = singleWindowFlow.receivedHostNotice(code, canvasOpen: canvasWindow != nil)
         applySingleWindowActions(actions)
+        updateCanvasNotice()
     }
 
     private func agentActiveChanged(_ active: Bool) {
@@ -1853,6 +2153,8 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             sessionName = saved.name
             if !sharedWindow { window.title = saved.name }
         }
+        displaysMenu.setHostScreenLocked(unlockModel.state.isHostScreenLocked)
+        updateCanvasNotice()
         scheduleInitialThumbnailCapture()
         // Content pauses while the window can't be seen (minimized, hidden,
         // fully covered).

@@ -14,6 +14,7 @@ struct SessionScreen: View {
     @State private var controlsShown = true
     @State private var hideWork: DispatchWorkItem?
     @State private var showingInfo = false
+    @State private var showingDisplays = false
     @Namespace private var glass
 
     var body: some View {
@@ -38,17 +39,38 @@ struct SessionScreen: View {
                     .frame(maxHeight: .infinity)
                     .transition(.opacity)
             }
-            controls
-                .padding(.top, 10)
+            VStack(spacing: 10) {
+                controls
+                if model.unlockState.canShowUnlockBanner && model.hostNotice == nil {
+                    unlockBanner
+                        .transition(.opacity.combined(with: .move(edge: .top)))
+                }
+            }
+            .padding(.top, 10)
         }
         .statusBarHidden()
         .persistentSystemOverlays(.hidden)
+        .sheet(isPresented: $model.showingUnlockSheet) {
+            IPadUnlockSheet(model: model)
+        }
+        .onChange(of: model.showingUnlockSheet) { _, open in
+            if open { canvas.view?.releaseHeldKeys() }
+            scheduleHide()
+        }
+        .onChange(of: showingDisplays) { _, open in
+            if open {
+                canvas.view?.releaseHeldKeys()
+                model.requestDisplaySnapshots()
+            }
+            scheduleHide()
+        }
         .focusedSceneValue(\.sessionActions, SessionActions(
-            showKeyboard: { canvas.view?.keyboard.becomeFirstResponder() },
+            showKeyboard: { canvas.view?.showKeyboardManually() },
             actualSize: { canvas.view?.resetZoom() },
             showInfo: { controlsShown = true; showingInfo = true }))
         .animation(.smooth(duration: 0.35), value: controlsShown)
         .animation(.smooth, value: model.hostNotice)
+        .animation(.smooth(duration: 0.25), value: model.unlockState.canShowUnlockBanner)
         .onAppear { scheduleHide() }
     }
 
@@ -59,7 +81,7 @@ struct SessionScreen: View {
             if controlsShown {
                 HStack(spacing: 6) {
                     Button("Keyboard", systemImage: "keyboard") {
-                        canvas.view?.keyboard.becomeFirstResponder()
+                        canvas.view?.showKeyboardManually()
                         scheduleHide()
                     }
                     PasteToMac { text in model.sendClipboard(text) }
@@ -109,29 +131,76 @@ struct SessionScreen: View {
         }
     }
 
-    /// Display choice (§4.10): which of the Mac's displays to show, when it has more than one
-    /// and the resolution lets a pick take effect. The checkmark is the display the Mac says
-    /// it shares; a pick waiting for its answer says "Switching…".
+    /// Display choice (§4.10): spatial Display Overview popover with live snapshots (0x65/0x66).
     private var displays: some View {
-        Menu {
-            Section("Show Display") {
-                ForEach(model.displayPicker.items) { item in
-                    // A toggle per display: its checkmark, and the size underneath the name.
-                    Toggle(isOn: Binding(
-                        get: { item.isShown },
-                        set: { on in
-                            if on { model.selectDisplay(item.id) }
-                            scheduleHide()
-                        })) {
-                        Text(item.name)
-                        Text(item.isPending ? "Switching…" : item.detail)
-                    }
-                }
-            }
-        } label: {
-            Label("Displays", systemImage: "display.2")
+        Button("Displays", systemImage: "display.2") {
+            showingDisplays.toggle()
+            scheduleHide()
+        }
+        .popover(isPresented: $showingDisplays) {
+            IPadDisplayOverviewPopover(
+                model: model,
+                onPick: { id in
+                    model.selectDisplay(id)
+                    showingDisplays = false
+                    scheduleHide()
+                },
+                onRefresh: { model.requestDisplaySnapshots() }
+            )
         }
         .help("Choose which of the Mac’s displays to show")
+    }
+
+    /// Compact interactive Remote Unlock pill (§4.10) shown near the top while the host Mac is
+    /// locked and eligible for `UNLOCK_TYPE`, well clear of the centered Lock Screen field.
+    private var unlockBanner: some View {
+        HStack(spacing: 12) {
+            Image(systemName: "lock.fill")
+                .font(.callout.weight(.semibold))
+                .foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("This Mac is locked")
+                    .font(.subheadline.weight(.semibold))
+                if !model.showingUnlockSheet, let feedback = model.unlockState.feedback {
+                    Text(feedback.text)
+                        .font(.caption)
+                        .foregroundStyle(feedback.isError ? AnyShapeStyle(.orange) : AnyShapeStyle(.secondary))
+                        .lineLimit(2)
+                }
+            }
+            if model.isUnlockBusy {
+                ProgressView()
+                    .controlSize(.small)
+                    .padding(.horizontal, 6)
+            } else if model.hasSavedUnlockPassword {
+                Button {
+                    canvas.view?.releaseHeldKeys()
+                    model.unlockWithSavedPassword()
+                } label: {
+                    Label("Unlock", systemImage: model.unlockBiometry.symbolName)
+                        .font(.subheadline.weight(.semibold))
+                }
+                .buttonStyle(.glassProminent)
+                Button("Password…", systemImage: "key.fill") {
+                    model.showingUnlockSheet = true
+                }
+                .labelStyle(.iconOnly)
+                .buttonStyle(.glass)
+                .accessibilityLabel("Enter password or manage saved unlock password")
+            } else {
+                Button {
+                    model.showingUnlockSheet = true
+                } label: {
+                    Label("Unlock…", systemImage: "lock.open.fill")
+                        .font(.subheadline.weight(.semibold))
+                }
+                .buttonStyle(.glassProminent)
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .glassEffect(.regular.interactive(), in: .capsule)
+        .padding(.horizontal, 16)
     }
 
     private var info: some View {
@@ -160,7 +229,11 @@ struct SessionScreen: View {
         hideWork?.cancel()
         guard !Self.keepControls else { return }
         let work = DispatchWorkItem {
-            MainActor.assumeIsolated { if !showingInfo { controlsShown = false } }
+            MainActor.assumeIsolated {
+                if !showingInfo && !showingDisplays && !model.showingUnlockSheet {
+                    controlsShown = false
+                }
+            }
         }
         hideWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 5, execute: work)

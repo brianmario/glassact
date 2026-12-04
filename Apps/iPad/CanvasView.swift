@@ -1,6 +1,8 @@
+import GameController
 import GlassActCore
 import GlassActSession
 import GlassActTransport
+import GlassActWire
 import UIKit
 
 /// §5 present path on the iPad, and the session's input. Like the Mac's
@@ -44,6 +46,11 @@ final class CanvasView: UIView, UIGestureRecognizerDelegate {
     private var localCursorAt: CFTimeInterval = 0
     private static let localCursorHold: CFTimeInterval = 1.0
 
+    /// Host text focus (`TEXT_FOCUS`, 0x64) and auto-keyboard policy (§4.10).
+    private var textFocus = WireTextFocus.none
+    private var keyboardPolicy = TextFocusKeyboardPolicy()
+    private var hasHardwareKeyboard: Bool { GCKeyboard.coalesced != nil }
+
     private var clicks = ClickCounter()
     private var heldKeys: [Int: UInt16] = [:] // HID usage → key code sent down
     /// The view's size settled (rotation, Split View, Stage Manager).
@@ -72,8 +79,10 @@ final class CanvasView: UIView, UIGestureRecognizerDelegate {
         cursorLayer.actions = ["position": NSNull(), "bounds": NSNull(), "hidden": NSNull(), "contents": NSNull()]
         contentLayer.addSublayer(cursorLayer)
         controller.onCursorUpdate = { [weak self] in self?.updateCursorLayer() }
+        controller.onTextFocus = { [weak self] focus in self?.handleTextFocus(focus) }
         keyboard.onKey = { [weak self] code, down, flags in self?.sendKey(code, down: down, flags: flags) }
         keyboard.onPresses = { [weak self] presses, down in self?.handle(presses, down: down) ?? false }
+        keyboard.onUserDismiss = { [weak self] in self?.keyboardPolicy.keyboardDismissedByUser() }
         addSubview(keyboard)
         installGestures()
         NotificationCenter.default.addObserver(self, selector: #selector(keyboardFrameChanged(_:)),
@@ -94,6 +103,7 @@ final class CanvasView: UIView, UIGestureRecognizerDelegate {
         presenterGeneration += 1
         layoutContent()
         updateCursorLayer()
+        if keyboardInset > 0 { updateKeyboardLift() }
     }
 
     func startPresenting() {
@@ -223,8 +233,43 @@ final class CanvasView: UIView, UIGestureRecognizerDelegate {
         updateKeyboardLift(animated: duration)
     }
 
-    /// Lift the picture just enough that the pointer sits above the
-    /// keyboard, and never more than the keyboard is tall.
+    /// The person opened the on-screen keyboard manually (toolbar button or ⌃⌘K):
+    /// keep it open until they dismiss it, even if `TEXT_FOCUS` reports no text field.
+    func showKeyboardManually() {
+        keyboardPolicy.keyboardOpenedManually()
+        keyboard.becomeFirstResponder()
+    }
+
+    private func handleTextFocus(_ focus: WireTextFocus) {
+        textFocus = focus
+        let action = keyboardPolicy.receivedTextFocus(
+            hasText: focus.hasText,
+            at: CACurrentMediaTime(),
+            keyboardVisible: keyboard.isFirstResponder,
+            hasHardwareKeyboard: hasHardwareKeyboard
+        )
+        switch action {
+        case .showKeyboard:
+            keyboard.becomeFirstResponder()
+        case .hideKeyboard:
+            keyboard.resignFirstResponder()
+            if !isFirstResponder { becomeFirstResponder() }
+        case .none:
+            break
+        }
+        if keyboardInset > 0 { updateKeyboardLift() }
+    }
+
+    /// Fallback display point rect when `DISPLAY_LIST` and virtual-display point size aren't known yet.
+    private func fallbackDisplayPointBounds() -> CGRect? {
+        guard grid.width > 0, grid.height > 0 else { return nil }
+        let s = max(1, screenScale)
+        return CGRect(x: 0, y: 0, width: CGFloat(grid.width) / s, height: CGFloat(grid.height) / s)
+    }
+
+    /// Lift the picture just enough that the focused text caret/field (from `TEXT_FOCUS`,
+    /// falling back to the pointer) sits above the keyboard, and never more than the keyboard
+    /// is tall.
     private func updateKeyboardLift(animated duration: Double = 0.2) {
         var lift: CGFloat = 0
         if keyboardInset > 0, grid.height > 0 {
@@ -232,12 +277,18 @@ final class CanvasView: UIView, UIGestureRecognizerDelegate {
             keyboardLift = 0
             let frame = pictureFrame
             keyboardLift = saved
-            let y = CGFloat(localCursorActive ? localCursor?.y ?? controller.cursorY : controller.cursorY)
-            let pointerY = frame.minY + y / CGFloat(grid.height) * frame.height
+            let pointerY = CGFloat(localCursorActive ? localCursor?.y ?? controller.cursorY : controller.cursorY)
+            let pointerNormY = pointerY / CGFloat(grid.height)
+            let displayBounds = controller.sharedDisplayPointBounds ?? fallbackDisplayPointBounds()
+            let mapped = displayBounds.flatMap {
+                TextFocusMapper.map(textFocus, displayBounds: $0, pointerNormalizedY: pointerNormY)
+            }
+            let targetFraction = mapped?.targetBottomFraction ?? pointerNormY
+            let targetY = frame.minY + targetFraction * frame.height
             let visibleBottom = bounds.height - keyboardInset - 56
             // The key bar's glass keys float over the picture: it runs
             // under them rather than ending in a black band.
-            lift = min(max(0, keyboardInset - KeyBar.height), max(0, pointerY - visibleBottom))
+            lift = min(max(0, keyboardInset - KeyBar.height), max(0, targetY - visibleBottom))
         }
         guard lift != keyboardLift else { return }
         keyboardLift = lift
@@ -397,7 +448,15 @@ final class CanvasView: UIView, UIGestureRecognizerDelegate {
 
     @objc private func tapped(_ g: UITapGestureRecognizer) {
         guard g.state == .ended, let p = canvasPoint(g.location(in: self)) else { return }
-        claimKeyboardFocus()
+        if keyboardPolicy.noteDirectTouch(
+            at: CACurrentMediaTime(),
+            keyboardVisible: keyboard.isFirstResponder,
+            hasHardwareKeyboard: hasHardwareKeyboard
+        ) == .showKeyboard {
+            keyboard.becomeFirstResponder()
+        } else {
+            claimKeyboardFocus()
+        }
         click(at: p, button: 0)
     }
 

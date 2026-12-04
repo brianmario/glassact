@@ -108,6 +108,7 @@ final class ConnectModel {
     // cleared after every attempt.
     var signInUser = ""
     var signInPassword = ""
+    var signInSaveUnlockPassword = false
     var signInError: String?
     var signInBusy = false
     /// The host's key, shown on a first connection so it can be compared.
