@@ -20,3 +20,4 @@ Apps/Signing.local.xcconfig
 rust/av1/target/
 rust/quic/target/
 rust/native/target/
+rust/webp/target/
