@@ -989,6 +989,7 @@ extension HostEngine {
     /// viewer would tear the stream down) — nothing is sent.
     @discardableResult
     func sendVideoMessage(_ message: VideoMessage) -> Bool {
+        guard !mediaRevoked else { return false }
         guard let bytes = message.encodedForSend() else {
             return false
         }

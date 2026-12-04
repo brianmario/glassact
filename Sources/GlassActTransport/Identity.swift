@@ -231,9 +231,9 @@ public final class AuthorizedViewers: Sendable {
         public var lastSeenAt: Date?
 
         /// Whether this approval is treated as an agent: pinned once approved
-        /// as `.agent`, or currently presenting an agent certificate (stricter
-        /// only).
-        public var isAgent: Bool { approvedAs == .agent || kind == .agent }
+        /// as `.agent`, carrying an agent `label`, or currently presenting an
+        /// agent certificate (stricter only).
+        public var isAgent: Bool { approvedAs == .agent || kind == .agent || !label.isEmpty }
 
         public init(fingerprint: String) { self.fingerprint = fingerprint }
 
@@ -337,7 +337,9 @@ public final class AuthorizedViewers: Sendable {
     /// declares `glassact-agent` (stricter only).
     public func isAgentPeer(_ peer: QUICTransport.PeerCertificate?) -> Bool {
         guard let peer else { return false }
-        return peer.isAgent || approvedAs(peer.fingerprint) == .agent
+        if peer.isAgent { return true }
+        guard let entry = entry(for: peer.fingerprint) else { return false }
+        return entry.approvedAs == .agent || !entry.label.isEmpty
     }
 
     public var count: Int { entries.withLock { $0.count } }
@@ -374,7 +376,16 @@ public final class AuthorizedViewers: Sendable {
     /// came from. No-op for keys not on the list.
     public func noteSeen(_ fingerprint: String, kind: Entry.Kind, address: String) {
         try? update(QUICIdentity.normalize(fingerprint), create: false) { e in
-            if kind != .unknown { e.kind = kind }
+            if kind != .unknown {
+                e.kind = kind
+                // Legacy `.unknown` entries pin monotonically to `.agent` the
+                // first time they present an agent certificate (matching the
+                // reload rule in `Entry.init?(line:)`), so reconnecting as a
+                // viewer without a Host restart cannot wash agent status.
+                if kind == .agent, e.approvedAs == .unknown {
+                    e.approvedAs = .agent
+                }
+            }
             if !address.isEmpty { e.address = address }
             e.lastSeenAt = Date()
         }
@@ -383,7 +394,10 @@ public final class AuthorizedViewers: Sendable {
     /// An agent named itself.
     public func noteLabel(_ fingerprint: String, label: String) {
         guard !label.isEmpty else { return }
-        try? update(QUICIdentity.normalize(fingerprint), create: false) { e in e.label = label }
+        try? update(QUICIdentity.normalize(fingerprint), create: false) { e in
+            e.label = label
+            if e.approvedAs == .unknown { e.approvedAs = .agent }
+        }
     }
 
     /// The computer it runs on, as reported.

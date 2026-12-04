@@ -47,6 +47,7 @@ public struct HostSessionPolicy: Sendable {
     public private(set) var agentActive = false
     public private(set) var label = ""
     public private(set) var activeSince: Date?
+    private var accumulatedActiveSeconds: TimeInterval = 0
     public private(set) var paused = false
     public private(set) var pauseReason = ""
 
@@ -66,6 +67,7 @@ public struct HostSessionPolicy: Sendable {
         agentActive = isAgent
         label = isAgent ? "agent" : ""
         activeSince = isAgent ? now : nil
+        accumulatedActiveSeconds = 0
         paused = false
         pauseReason = ""
     }
@@ -81,6 +83,7 @@ public struct HostSessionPolicy: Sendable {
         sessionAgent = false
         agentActive = false
         activeSince = nil
+        accumulatedActiveSeconds = 0
         paused = false
         pauseReason = ""
         return true
@@ -115,11 +118,13 @@ public struct HostSessionPolicy: Sendable {
     public mutating func resume(now: Date = Date()) {
         paused = false
         pauseReason = ""
-        if agentActive { activeSince = now }
+        accumulatedActiveSeconds = 0
+        activeSince = agentActive ? now : nil
     }
 
     /// Applies `AGENT_STATE` for `expected`. Returns `(changed, accepted)`:
-    /// stale transports are ignored without mutating state.
+    /// stale transports are ignored without mutating state. Never clears a
+    /// host-imposed pause or resets accumulated active time across toggles.
     public mutating func agentState(transportID expected: ObjectIdentifier, active: Bool,
                                     label newLabel: String, now: Date = Date()) -> (changed: Bool, accepted: Bool) {
         guard matches(expected) else { return (false, false) }
@@ -127,30 +132,51 @@ public struct HostSessionPolicy: Sendable {
         // A headless agent stays an agent; a viewer's agent comes and goes.
         agentActive = active || sessionAgent
         if !newLabel.isEmpty { label = newLabel }
-        if agentActive && !wasActive { activeSince = now; paused = false }
-        if !agentActive { activeSince = nil }
+        if agentActive && !wasActive {
+            activeSince = now
+        } else if !agentActive && wasActive {
+            if let since = activeSince {
+                accumulatedActiveSeconds += max(0, now.timeIntervalSince(since))
+            }
+            activeSince = nil
+        }
         return (wasActive != agentActive, true)
     }
 
+    private func totalActiveSeconds(now: Date) -> TimeInterval {
+        let current = activeSince.map { max(0, now.timeIntervalSince($0)) } ?? 0
+        return accumulatedActiveSeconds + current
+    }
+
+    /// Agent-specific restrictions (control off, paused, time limit expired),
+    /// evaluated independently of View Only so a View-Only agent cannot bypass
+    /// agent restrictions on read-only surfaces like `UI_TREE_REQUEST`.
+    private mutating func agentDenial(allowControl: Bool, timeLimitMinutes: Int,
+                                      now: Date) -> (denial: Denial?, expired: Bool) {
+        var expired = false
+        if !paused, timeLimitMinutes > 0, activeSince != nil,
+           totalActiveSeconds(now: now) > Double(timeLimitMinutes * 60) {
+            paused = true
+            pauseReason = "the \(Self.describe(minutes: timeLimitMinutes)) agent time limit was reached — resume from the Glass Act Host menu"
+            expired = true
+        }
+        if !allowControl { return (.controlOff, expired) }
+        if paused { return (.paused(pauseReason), expired) }
+        return (nil, expired)
+    }
+
     /// Standing denial (view-only, control off, paused, time limit expired).
-    /// Returns `(denial, expiredChanged)`.
+    /// Returns `(denial, expired)`.
     public mutating func standingDenial(transportID expected: ObjectIdentifier? = nil,
                                         allowControl: Bool, timeLimitMinutes: Int,
                                         now: Date = Date()) -> (denial: Denial?, expired: Bool) {
         guard let current = transportID, expected == nil || expected == current else {
             return (.noSession, false)
         }
-        var expired = false
-        if !paused, timeLimitMinutes > 0, let since = activeSince,
-           now.timeIntervalSince(since) > Double(timeLimitMinutes * 60) {
-            paused = true
-            pauseReason = "the \(Self.describe(minutes: timeLimitMinutes)) agent time limit was reached — resume from the Glass Act Host menu"
-            expired = true
-        }
+        let (agentDeny, expired) = agentDenial(allowControl: allowControl,
+                                               timeLimitMinutes: timeLimitMinutes, now: now)
         if viewOnly { return (.viewOnly, expired) }
-        if !allowControl { return (.controlOff, expired) }
-        if paused { return (.paused(pauseReason), expired) }
-        return (nil, expired)
+        return (agentDeny, expired)
     }
 
     /// Admit one input for `expected`. `agentInput` should be true if the
@@ -163,8 +189,8 @@ public struct HostSessionPolicy: Sendable {
         guard matches(expected) else { return (.noSession, false) }
         if viewOnly { return (.viewOnly, false) }
         guard agentInput else { return (nil, false) }
-        let (denial, expired) = standingDenial(transportID: expected, allowControl: allowControl,
-                                               timeLimitMinutes: timeLimitMinutes, now: now)
+        let (denial, expired) = agentDenial(allowControl: allowControl,
+                                            timeLimitMinutes: timeLimitMinutes, now: now)
         if let denial { return (denial, expired) }
         if localHumanActive() { return (.humanActive, expired) }
         return (nil, expired)
@@ -176,25 +202,20 @@ public struct HostSessionPolicy: Sendable {
                                     allowControl: Bool, timeLimitMinutes: Int,
                                     now: Date = Date()) -> (denial: Denial?, expired: Bool) {
         guard matches(expected) else { return (.noSession, false) }
-        let agent = agentActive
-        let (denial, expired) = standingDenial(transportID: expected, allowControl: allowControl,
-                                               timeLimitMinutes: timeLimitMinutes, now: now)
-        if let denial, denial == .viewOnly || agent { return (denial, expired) }
-        return (nil, expired)
+        if viewOnly { return (.viewOnly, false) }
+        guard agentActive else { return (nil, false) }
+        return agentDenial(allowControl: allowControl, timeLimitMinutes: timeLimitMinutes, now: now)
     }
 
     /// Admit reading the accessibility tree (`UI_TREE_REQUEST`): View Only
-    /// human viewers may read the shared surface; agents may not while control
-    /// is off, paused, or expired.
+    /// human viewers may read the shared surface; agents (including View-Only
+    /// agents) may not while control is off, paused, or expired.
     public mutating func admitRead(transportID expected: ObjectIdentifier,
                                    allowControl: Bool, timeLimitMinutes: Int,
                                    now: Date = Date()) -> (denial: Denial?, expired: Bool) {
         guard matches(expected) else { return (.noSession, false) }
         guard agentActive else { return (nil, false) }
-        let (denial, expired) = standingDenial(transportID: expected, allowControl: allowControl,
-                                               timeLimitMinutes: timeLimitMinutes, now: now)
-        if let denial, denial != .viewOnly { return (denial, expired) }
-        return (nil, expired)
+        return agentDenial(allowControl: allowControl, timeLimitMinutes: timeLimitMinutes, now: now)
     }
 
     public mutating func scope(transportID expected: ObjectIdentifier? = nil,
@@ -256,8 +277,11 @@ public enum UITreeAccessScope: Equatable, Sendable {
     }
 
     /// Whether `kAXValueAttribute` may be queried on an accessibility element.
-    /// Secure password fields must never have their value queried at all.
-    public static func mayReadValue(subrole: String?, focused: Bool, secureInputEnabled: Bool) -> Bool {
+    /// Secure password fields must never have their value queried at all, and
+    /// any AX metadata failure on `subrole` or `focused` fails closed.
+    public static func mayReadValue(subrole: String?, focused: Bool, secureInputEnabled: Bool,
+                                    subroleKnown: Bool = true, focusedKnown: Bool = true) -> Bool {
+        guard subroleKnown, focusedKnown else { return false }
         if subrole == "AXSecureTextField" { return false }
         if focused && secureInputEnabled { return false }
         return true

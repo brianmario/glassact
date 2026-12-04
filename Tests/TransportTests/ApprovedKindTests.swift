@@ -151,6 +151,22 @@ import Testing
         #expect(viewers.entry(for: labeledAgent) == nil)
         try viewers.add(labeledAgent, viewOnly: false, kind: .viewer)
         #expect(viewers.approvedAs(labeledAgent) == .viewer)
+
+        // In-memory wash test: a legacy `.unknown` entry that connects once as
+        // an agent must pin immediately to `.agent` so reconnecting twice as a
+        // viewer without a Host restart cannot wash agent status.
+        let legacyUnknown = String(repeating: "3", count: 64)
+        try "\(legacyUnknown) approved=1\n".write(to: url, atomically: true, encoding: .utf8)
+        let inMem = AuthorizedViewers(url: url)
+        #expect(inMem.approvedAs(legacyUnknown) == .unknown)
+        inMem.noteSeen(legacyUnknown, kind: .agent, address: "10.0.0.1")
+        #expect(inMem.approvedAs(legacyUnknown) == .agent)
+        inMem.noteSeen(legacyUnknown, kind: .viewer, address: "10.0.0.1")
+        inMem.noteSeen(legacyUnknown, kind: .viewer, address: "10.0.0.1")
+        let washedAttempt = QUICTransport.PeerCertificate(fingerprint: legacyUnknown, commonName: "glassact-viewer")
+        #expect(inMem.approvedAs(legacyUnknown) == .agent)
+        #expect(inMem.entry(for: legacyUnknown)?.isAgent == true)
+        #expect(inMem.isAgentPeer(washedAttempt))
     }
 
     /// Concurrent metadata updates (`noteSeen`/`noteDevice`) racing `remove` or

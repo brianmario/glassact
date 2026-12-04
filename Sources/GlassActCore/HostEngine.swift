@@ -612,6 +612,20 @@ public final class HostEngine: @unchecked Sendable {
     /// continuation and no settle repaint burns CPU for a window nobody can
     /// see.
     public private(set) var contentPaused = false
+    /// Set by `revokeMedia()` when the session is being disconnected/forgotten
+    /// locally: stops all outbound pixels, video, cursor updates, and ticks
+    /// immediately while allowing a final close notice to drain.
+    public private(set) var mediaRevoked = false
+
+    /// Immediately stops media production for a retiring/revoked session while
+    /// keeping the control path open so a final close notice can drain.
+    public func revokeMedia() {
+        mediaRevoked = true
+        regionEncoder?.stop()
+        regionEncoder = nil
+        regionActive = false
+        syncRequestPending = false
+    }
     /// Fired on the engine queue when the viewer pauses or resumes — the
     /// app can drop the capture rate itself (SCK reconfigure), which is
     /// where most of the host-side battery lives.
@@ -989,6 +1003,7 @@ public final class HostEngine: @unchecked Sendable {
             if !sessionOpen && Self.waitsForHandshake(message) { continue }
             switch message {
             case let .helloOK(ver, caps, geoMode, geoWidth, geoHeight, geoScale):
+                guard state == .helloSent else { break }
                 guard WireVersion.isCompatible(ver) else {
                     enterFailed("incompatible viewer version \(ver)")
                     return
@@ -1149,6 +1164,7 @@ public final class HostEngine: @unchecked Sendable {
         sessionOpen = previous.sessionOpen
         deframer = previous.deframer
         contentPaused = previous.contentPaused
+        mediaRevoked = previous.mediaRevoked
         if previous.sessionOpen {
             srttUS = previous.srttUS
             pingRTTLatestUS = previous.pingRTTLatestUS
@@ -1176,9 +1192,9 @@ public final class HostEngine: @unchecked Sendable {
         case let .input(kind, _, _, _, _):
             let k = kind & 0x7F
             return k != 3 && k != 6 // mouse-up, key-up
-        case let .windowControl(action, _, _):
-            return action != WindowAction.endSession
-        case .clipboard, .textInput, .windowSelect, .uiTreeRequest, .agentState, .resize, .displaySelect, .displaySnapshotRequest:
+        case .clipboard, .textInput, .windowSelect, .windowControl, .uiTreeRequest,
+             .agentState, .resize, .displaySelect, .displaySnapshotRequest,
+             .viewerLog, .viewerInfo:
             return true
         default:
             return false
@@ -1209,6 +1225,7 @@ public final class HostEngine: @unchecked Sendable {
 
     /// Timeout resolution + PING cadence (1/s). Call regularly.
     public func tick(nowUS: UInt64) {
+        guard !mediaRevoked else { return }
         resolveTimeouts(nowUS: nowUS)
         // An input nothing followed (it changed nothing on screen).
         if inputPendingSinceUS != 0, nowUS &- inputPendingSinceUS > Self.inputUpdateGiveUpUS { inputPendingSinceUS = 0 }
@@ -1430,7 +1447,7 @@ public final class HostEngine: @unchecked Sendable {
             budget = live
         }
         resolveTimeouts(nowUS: nowUS)
-        guard state == .running else { return }
+        guard state == .running, !mediaRevoked else { return }
         // Paused: viewer invisible — ship nothing at all. Changed pixels
         // still differ from the ACKed map and re-qualify on resume (INV-4's
         // argument); the active region idles un-dissolved.
@@ -1973,13 +1990,13 @@ public final class HostEngine: @unchecked Sendable {
     /// Cursor as metadata: publish pointer state (encodeQueue-confined, like everything).
     /// No-ops until negotiated; the app polls position and calls on change.
     public func publishCursor(x: Int, y: Int, visible: Bool) {
-        guard state == .running, cursorNegotiated else { return }
+        guard state == .running, !mediaRevoked, cursorNegotiated else { return }
         sendControl(.cursorPos(x: UInt16(clamping: x), y: UInt16(clamping: y), visible: visible))
     }
 
     public func publishCursorImage(width: Int, height: Int, hotspotX: Int, hotspotY: Int,
                                    scale: Int, bgra: [UInt8]) {
-        guard state == .running, cursorNegotiated,
+        guard state == .running, !mediaRevoked, cursorNegotiated,
               width >= 1, height >= 1,
               width <= ControlMessage.maxCursorDimension,
               height <= ControlMessage.maxCursorDimension,

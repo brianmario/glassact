@@ -123,11 +123,18 @@ final class AgentAccess: @unchecked Sendable {
     func admit(transportID: ObjectIdentifier, agentInput: Bool) -> Denial? {
         let allow = allowControl
         let limit = timeLimitMinutes
+        // Query WindowServer HID ages outside `lock` so `main` UI snapshots
+        // never block on 8 WindowServer IPC calls per agent event.
+        let humanAge: TimeInterval? = agentInput ? Self.secondsSinceLocalHIDEvent() : nil
         let (denial, expired) = lock.withLock { () -> (Denial?, Bool) in
             let lastOurs = lastInjectUptime
             let result = policy.admit(transportID: transportID, agentInput: agentInput,
                                       allowControl: allow, timeLimitMinutes: limit,
-                                      localHumanActive: { Self.localHumanActive(lastInjectUptime: lastOurs) })
+                                      localHumanActive: {
+                                          guard let since = humanAge else { return false }
+                                          let sinceOurs = ProcessInfo.processInfo.systemUptime - lastOurs
+                                          return since < Self.humanGraceSeconds && since + 0.25 < sinceOurs
+                                      })
             if result.denial == nil, agentInput {
                 lastInjectUptime = ProcessInfo.processInfo.systemUptime
             }
@@ -179,15 +186,11 @@ final class AgentAccess: @unchecked Sendable {
         changed()
     }
 
-    /// Local mouse or keyboard use in the last moment that wasn't ours: HID
-    /// event ages, minus a margin around our own last injection (posted
-    /// events may count as HID activity too).
-    private static func localHumanActive(lastInjectUptime: TimeInterval) -> Bool {
+    /// Seconds since the most recent local HID mouse or keyboard event.
+    private static func secondsSinceLocalHIDEvent() -> TimeInterval {
         let types: [CGEventType] = [.mouseMoved, .leftMouseDown, .rightMouseDown, .otherMouseDown,
                                     .leftMouseDragged, .keyDown, .flagsChanged, .scrollWheel]
-        let since = types.map { CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: $0) }.min() ?? .infinity
-        let sinceOurs = ProcessInfo.processInfo.systemUptime - lastInjectUptime
-        return since < Self.humanGraceSeconds && since + 0.25 < sinceOurs
+        return types.map { CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: $0) }.min() ?? .infinity
     }
 
     static func describe(minutes: Int) -> String {
@@ -264,20 +267,32 @@ final class AgentAudit: @unchecked Sendable {
 /// frame (canvas pixels), with its parent's index. Breadth-first, so a
 /// node budget keeps the outer structure.
 enum UITreeBuilder {
+    /// Cached AX identity of the single shared window, bound when capture picks
+    /// the window so `.exactWindow` walks only that window (never guessing by
+    /// origin among stacked windows of the same app).
+    struct PinnedWindow {
+        let windowID: UInt32
+        let app: AXUIElement
+        let window: AXUIElement
+        let appName: String
+    }
+
     /// Runs AX queries — call off main and off the engine queue.
     /// `scope` restricts which window may be walked (single-window sessions may
     /// never read an unshared window; full-display sessions only walk windows
     /// intersecting the shared display).
     /// `toCanvas` maps a global (top-left origin) rect in points to canvas pixels.
-    static func build(windowID: UInt32, scope: UITreeAccessScope, maxNodes: Int,
+    static func build(windowID: UInt32, scope: UITreeAccessScope,
+                      pinnedWindow: PinnedWindow? = nil, maxNodes: Int,
                       toCanvas: @escaping (CGRect) -> CGRect) -> (status: UInt8, json: [UInt8]) {
         guard AXIsProcessTrusted() else { return (UITreeStatus.notPermitted, []) }
         let resolved = scope.resolve(requestedWindowID: windowID)
         guard resolved != .refused else { return (UITreeStatus.refused, []) }
-        guard let (app, window, appName) = target(resolved) else { return (UITreeStatus.noWindow, []) }
+        guard let (app, window, appName) = target(resolved, pinnedWindow: pinnedWindow) else {
+            return (UITreeStatus.noWindow, [])
+        }
         AXUIElementSetMessagingTimeout(app, 0.3)
 
-        let secureInput = IsSecureEventInputEnabled()
         var nodes: [[String: Any]] = []
         var queue: [(AXUIElement, Int, Int)] = [(window, -1, 0)]
         var head = 0
@@ -288,8 +303,7 @@ enum UITreeBuilder {
             let (element, parent, depth) = queue[head]
             head += 1
             let index = nodes.count
-            nodes.append(describe(element, index: index, parent: parent,
-                                  secureInputEnabled: secureInput, toCanvas: toCanvas))
+            nodes.append(describe(element, index: index, parent: parent, toCanvas: toCanvas))
             guard depth < 40 else { continue }
             var children: CFTypeRef?
             if AXUIElementCopyAttributeValue(element, kAXChildrenAttribute as CFString, &children) == .success,
@@ -305,7 +319,8 @@ enum UITreeBuilder {
         return (UITreeStatus.ok, [UInt8](data))
     }
 
-    private static func target(_ resolved: UITreeAccessScope.Target) -> (AXUIElement, AXUIElement, String)? {
+    private static func target(_ resolved: UITreeAccessScope.Target,
+                               pinnedWindow: PinnedWindow?) -> (AXUIElement, AXUIElement, String)? {
         switch resolved {
         case .refused:
             return nil
@@ -326,22 +341,31 @@ enum UITreeBuilder {
         case let .windowOnDisplay(windowID, dx, dy, dw, dh):
             return windowByID(windowID, requiredDisplay: (dx, dy, dw, dh))
         case let .exactWindow(windowID):
-            return windowByID(windowID, requiredDisplay: nil)
+            guard let pinned = pinnedWindow, pinned.windowID == windowID else { return nil }
+            AXUIElementSetMessagingTimeout(pinned.app, 0.3)
+            var role: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(pinned.window, kAXRoleAttribute as CFString, &role) == .success else {
+                return nil
+            }
+            return (pinned.app, pinned.window, pinned.appName)
         }
     }
 
     private static func windowByID(_ windowID: UInt32,
-                                   requiredDisplay: (Double, Double, Double, Double)?) -> (AXUIElement, AXUIElement, String)? {
-        // A specific window: its owner, then the AX window with the same frame.
+                                   requiredDisplay: (Double, Double, Double, Double)) -> (AXUIElement, AXUIElement, String)? {
+        // A specific on-screen window intersecting the shared display: match
+        // origin + size within 2 pt, disambiguate ties by title, and refuse if
+        // the AX match is still ambiguous.
         guard let info = (CGWindowListCopyWindowInfo([.optionIncludingWindow], CGWindowID(windowID)) as? [[String: Any]])?.first,
+              (info[kCGWindowIsOnscreen as String] as? NSNumber)?.boolValue == true,
               let pid = info[kCGWindowOwnerPID as String] as? pid_t,
               let boundsDict = info[kCGWindowBounds as String] as? NSDictionary,
               let bounds = CGRect(dictionaryRepresentation: boundsDict) else { return nil }
-        if let (dx, dy, dw, dh) = requiredDisplay,
-           !UITreeAccessScope.windowIntersectsDisplay(axMinX: bounds.minX, axMinY: bounds.minY,
-                                                      axWidth: bounds.width, axHeight: bounds.height,
-                                                      displayMinX: dx, displayMinY: dy,
-                                                      displayWidth: dw, displayHeight: dh) {
+        let (dx, dy, dw, dh) = requiredDisplay
+        guard UITreeAccessScope.windowIntersectsDisplay(axMinX: bounds.minX, axMinY: bounds.minY,
+                                                        axWidth: bounds.width, axHeight: bounds.height,
+                                                        displayMinX: dx, displayMinY: dy,
+                                                        displayWidth: dw, displayHeight: dh) else {
             return nil
         }
         let app = AXUIElementCreateApplication(pid)
@@ -350,8 +374,21 @@ enum UITreeBuilder {
         guard AXUIElementCopyAttributeValue(app, kAXWindowsAttribute as CFString, &windows) == .success,
               let list = windows as? [AXUIElement] else { return nil }
         let name = (info[kCGWindowOwnerName as String] as? String) ?? ""
-        let match = list.first { frame(of: $0).map { abs($0.minX - bounds.minX) < 2 && abs($0.minY - bounds.minY) < 2 } ?? false }
-        return match.map { (app, $0, name) }
+        var matches = list.filter {
+            guard let f = frame(of: $0) else { return false }
+            return abs(f.minX - bounds.minX) < 2 && abs(f.minY - bounds.minY) < 2
+                && abs(f.width - bounds.width) < 2 && abs(f.height - bounds.height) < 2
+        }
+        if matches.count > 1, let cgTitle = info[kCGWindowName as String] as? String, !cgTitle.isEmpty {
+            let titled = matches.filter { candidate in
+                var t: CFTypeRef?
+                return AXUIElementCopyAttributeValue(candidate, kAXTitleAttribute as CFString, &t) == .success
+                    && (t as? String) == cgTitle
+            }
+            if !titled.isEmpty { matches = titled }
+        }
+        guard matches.count == 1, let match = matches.first else { return nil }
+        return (app, match, name)
     }
 
     private static func frame(of element: AXUIElement) -> CGRect? {
@@ -367,19 +404,38 @@ enum UITreeBuilder {
         return CGRect(origin: p, size: s)
     }
 
+    private static func clampedFrameInts(_ c: CGRect) -> [Int]? {
+        guard c.minX.isFinite, c.minY.isFinite, c.width.isFinite, c.height.isFinite else { return nil }
+        func clamp(_ v: CGFloat) -> Int {
+            Int(min(max(v.rounded(), -1_000_000), 1_000_000))
+        }
+        return [clamp(c.minX), clamp(c.minY), clamp(c.width), clamp(c.height)]
+    }
+
     private static func describe(_ element: AXUIElement, index: Int, parent: Int,
-                                 secureInputEnabled: Bool,
                                  toCanvas: (CGRect) -> CGRect) -> [String: Any] {
         // Query non-value attributes first so `kAXValueAttribute` is never even
-        // requested on secure password fields.
+        // requested on secure password fields or when AX metadata fails.
         let names = [kAXRoleAttribute, kAXSubroleAttribute, kAXTitleAttribute, kAXDescriptionAttribute,
                      kAXEnabledAttribute, kAXFocusedAttribute, kAXIdentifierAttribute] as [CFString]
         var values: CFArray?
         var node: [String: Any] = ["i": index, "p": parent]
-        if AXUIElementCopyMultipleAttributeValues(element, names as CFArray, [], &values) == .success,
-           let values = values as? [Any] {
+        var subroleStatus: AXError = .failure
+        var focusedStatus: AXError = .failure
+        let batchStatus = AXUIElementCopyMultipleAttributeValues(element, names as CFArray, [], &values)
+        if batchStatus == .success, let values = values as? [Any], values.count == names.count {
             let keys = ["role", "subrole", "title", "description", "enabled", "focused", "identifier"]
-            for (key, value) in zip(keys, values) {
+            for (idx, (key, value)) in zip(keys, values).enumerated() {
+                if CFGetTypeID(value as AnyObject) == AXValueGetTypeID(),
+                   AXValueGetType(value as! AXValue) == .axError {
+                    var err: AXError = .failure
+                    AXValueGetValue(value as! AXValue, .axError, &err)
+                    if idx == 1 { subroleStatus = err }
+                    if idx == 5 { focusedStatus = err }
+                    continue
+                }
+                if idx == 1 { subroleStatus = .success }
+                if idx == 5 { focusedStatus = .success }
                 switch value {
                 case let s as String where !s.isEmpty: node[key] = String(s.prefix(200))
                 case let n as NSNumber: node[key] = (key == "enabled" || key == "focused") ? n.boolValue as Any : n
@@ -387,9 +443,15 @@ enum UITreeBuilder {
                 }
             }
         }
+        let subroleKnown = batchStatus == .success
+            && (subroleStatus == .success || subroleStatus == .noValue || subroleStatus == .attributeUnsupported)
+        let focusedKnown = batchStatus == .success
+            && (focusedStatus == .success || focusedStatus == .noValue || focusedStatus == .attributeUnsupported)
         let subrole = node["subrole"] as? String
         let focused = (node["focused"] as? Bool) ?? false
-        if UITreeAccessScope.mayReadValue(subrole: subrole, focused: focused, secureInputEnabled: secureInputEnabled) {
+        if UITreeAccessScope.mayReadValue(subrole: subrole, focused: focused,
+                                          secureInputEnabled: IsSecureEventInputEnabled(),
+                                          subroleKnown: subroleKnown, focusedKnown: focusedKnown) {
             var val: CFTypeRef?
             if AXUIElementCopyAttributeValue(element, kAXValueAttribute as CFString, &val) == .success, let val {
                 switch val {
@@ -399,9 +461,8 @@ enum UITreeBuilder {
                 }
             }
         }
-        if let f = frame(of: element) {
-            let c = toCanvas(f)
-            node["frame"] = [Int(c.minX.rounded()), Int(c.minY.rounded()), Int(c.width.rounded()), Int(c.height.rounded())]
+        if let f = frame(of: element), let clamped = clampedFrameInts(toCanvas(f)) {
+            node["frame"] = clamped
         }
         return node
     }

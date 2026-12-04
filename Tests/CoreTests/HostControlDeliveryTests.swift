@@ -164,11 +164,117 @@ import GlassActWire
             axMinX: .nan, axMinY: 0, axWidth: 600, axHeight: 400,
             displayMinX: 0, displayMinY: 0, displayWidth: 1920, displayHeight: 1080))
 
-        // Secure password fields never have `kAXValueAttribute` queried.
+        // Secure password fields and AX metadata errors never query `kAXValueAttribute`.
         #expect(!UITreeAccessScope.mayReadValue(subrole: "AXSecureTextField", focused: false, secureInputEnabled: false))
         #expect(!UITreeAccessScope.mayReadValue(subrole: nil, focused: true, secureInputEnabled: true))
+        #expect(!UITreeAccessScope.mayReadValue(subrole: nil, focused: false, secureInputEnabled: false,
+                                                subroleKnown: false, focusedKnown: true))
+        #expect(!UITreeAccessScope.mayReadValue(subrole: nil, focused: false, secureInputEnabled: false,
+                                                subroleKnown: true, focusedKnown: false))
         #expect(UITreeAccessScope.mayReadValue(subrole: nil, focused: false, secureInputEnabled: true))
         #expect(UITreeAccessScope.mayReadValue(subrole: "AXStandardWindow", focused: true, secureInputEnabled: false))
+    }
+
+    /// View-Only agents still enforce agent restrictions (`allowControl`,
+    /// `paused`, time limit) on `admitRead`, while View-Only human viewers may
+    /// read the shared surface.
+    @Test func viewOnlyDoesNotMaskAgentRestrictionsOnRead() {
+        let t = CaptureTransport()
+        let tid = ObjectIdentifier(t)
+        let t0 = Date(timeIntervalSince1970: 1_000)
+        var policy = HostSessionPolicy()
+
+        // View-Only headless agent: control off / paused / expired must all deny admitRead.
+        policy.begin(transportID: tid, viewOnly: true, isAgent: true, now: t0)
+        let allowedRead = policy.admitRead(transportID: tid, allowControl: true, timeLimitMinutes: 15, now: t0).denial
+        #expect(allowedRead == nil)
+        let controlOffRead = policy.admitRead(transportID: tid, allowControl: false, timeLimitMinutes: 15, now: t0).denial
+        #expect(controlOffRead == .controlOff)
+
+        policy.pause("paused by host")
+        let pausedRead = policy.admitRead(transportID: tid, allowControl: true, timeLimitMinutes: 15, now: t0).denial
+        #expect(pausedRead == .paused("paused by host"))
+
+        policy.resume(now: t0)
+        let expiredRes = policy.admitRead(transportID: tid, allowControl: true, timeLimitMinutes: 15,
+                                          now: t0.addingTimeInterval(15 * 60 + 1))
+        #expect(expiredRes.expired)
+        if case .paused = expiredRes.denial { /* expected */ } else {
+            Issue.record("expected expired pause denial, got \(String(describing: expiredRes.denial))")
+        }
+
+        // View-Only human viewer (no agent driving) may still read when allowControl is false.
+        policy.begin(transportID: tid, viewOnly: true, isAgent: false, now: t0)
+        let humanRead = policy.admitRead(transportID: tid, allowControl: false, timeLimitMinutes: 15, now: t0).denial
+        #expect(humanRead == nil)
+    }
+
+    /// An embedded agent toggling `AGENT_STATE(false)` → `AGENT_STATE(true)`
+    /// cannot clear a host-imposed pause or reset the accumulated time limit.
+    @Test func agentStateToggleCannotClearHostPauseOrResetTimeLimit() {
+        let t = CaptureTransport()
+        let tid = ObjectIdentifier(t)
+        let t0 = Date(timeIntervalSince1970: 2_000)
+        var policy = HostSessionPolicy()
+
+        policy.begin(transportID: tid, viewOnly: false, isAgent: false, now: t0)
+        _ = policy.agentState(transportID: tid, active: true, label: "claude", now: t0)
+
+        // Host pauses agent; toggling inactive → active must NOT clear pause.
+        policy.pause("host paused")
+        _ = policy.agentState(transportID: tid, active: false, label: "", now: t0.addingTimeInterval(10))
+        _ = policy.agentState(transportID: tid, active: true, label: "claude", now: t0.addingTimeInterval(20))
+        let stillPaused = policy.admit(transportID: tid, agentInput: true, allowControl: true,
+                                       timeLimitMinutes: 15, localHumanActive: { false },
+                                       now: t0.addingTimeInterval(25)).denial
+        #expect(stillPaused == .paused("host paused"))
+
+        // Explicit host resume clears pause and resets accumulated budget.
+        policy.resume(now: t0.addingTimeInterval(30))
+        // 10 min active, pause via agentState(false) for 5 min, then 6 min active → 16 min total > 15 min limit.
+        _ = policy.agentState(transportID: tid, active: false, label: "", now: t0.addingTimeInterval(30 + 600))
+        _ = policy.agentState(transportID: tid, active: true, label: "claude", now: t0.addingTimeInterval(30 + 900))
+        let beforeLimit = policy.admit(transportID: tid, agentInput: true, allowControl: true,
+                                       timeLimitMinutes: 15, localHumanActive: { false },
+                                       now: t0.addingTimeInterval(30 + 900 + 299)).denial
+        #expect(beforeLimit == nil)
+        let afterLimit = policy.admit(transportID: tid, agentInput: true, allowControl: true,
+                                      timeLimitMinutes: 15, localHumanActive: { false },
+                                      now: t0.addingTimeInterval(30 + 900 + 301))
+        #expect(afterLimit.expired)
+        if case .paused = afterLimit.denial { /* expected */ } else {
+            Issue.record("expected accumulated time-limit pause, got \(String(describing: afterLimit.denial))")
+        }
+    }
+
+    /// `HostEngine.revokeMedia()` immediately halts outbound pixels and cursor
+    /// updates during the disconnect grace while still allowing the close notice.
+    @Test func revokeMediaStopsPixelsAndCursorWhileAllowingCloseNotice() {
+        let t = CaptureTransport()
+        let host = HostEngine(width: 64, height: 64, transport: t)
+        host.start(nowUS: 0)
+        host.handleControl(Data(ControlMessage.helloOK(ver: WireVersion.current, caps: WireCaps.cursor,
+                                                       geoMode: 0, geoWidth: 0, geoHeight: 0, geoScale: 0).encoded()),
+                           nowUS: 1_000)
+        host.revokeMedia()
+        let controlBefore = t.sentControl.count
+        let dgramsBefore = t.sentDatagrams.count
+        let videoBefore = t.sentVideo.count
+
+        let pixels = [UInt8](repeating: 0xAA, count: 64 * 64 * 4)
+        pixels.withUnsafeBytes { buf in
+            host.encodeTick(frame: buf, bytesPerRow: 64 * 4, dirtyRects: nil,
+                            captureTimestampUS: 2_000, nowUS: 2_000)
+        }
+        host.publishCursor(x: 10, y: 10, visible: true)
+        host.tick(nowUS: 2_000_000)
+        #expect(t.sentDatagrams.count == dgramsBefore)
+        #expect(t.sentVideo.count == videoBefore)
+        #expect(t.sentControl.count == controlBefore)
+
+        // Close notice still sends cleanly so the viewer stops redialling.
+        host.sendSharedWindowClosed()
+        #expect(t.sentControl.count == controlBefore + 1)
     }
 
     /// `HostViewerByeSlot` preserves a retiring transport's `VIEWER_BYE` reason

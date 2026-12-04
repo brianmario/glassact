@@ -1715,16 +1715,21 @@ What an observer still sees:
   re-`add` without `remove`; an approved agent key stays subject to agent
   controls even if it reissues a viewer certificate for the same public key.
   Legacy entries written before `as=` keep a recorded `kind=agent` or non-empty
-  `label=` pinned as `agent` and leave others `.unknown`. Writes are serialized
-  with persistence in commit order so a metadata update (`noteSeen`, `noteDevice`)
-  can never overtake a `remove` or `setViewOnly` on disk.
+  `label=` pinned as `agent` (and legacy `.unknown` entries pin monotonically
+  to `agent` on first `noteSeen(..., kind: .agent)` or `noteLabel`) and leave
+  others `.unknown`. Writes are serialized with persistence in commit order so
+  a metadata update (`noteSeen`, `noteDevice`) can never overtake a `remove` or
+  `setViewOnly` on disk.
 - **Transport-bound control delivery & policy (`HostControlDelivery`, `HostSessionPolicy`):**
   inbound control bytes, video-channel resets, `AgentAccess` admission, and
   async Host continuations/replies (window/display lists, snapshots, UI trees,
   clipboard, display switches, resize/virtual-display retries, delayed close)
   are bound to the originating `QUICTransport`. At `.ready`, the Host requires
-  an existing `AuthorizedViewers.Entry` atomically (closing the transport if
-  revoked after TLS verification), and re-checks permissions and capture scope
+  an existing `AuthorizedViewers.Entry` atomically (cancelling the transport
+  through normal teardown if revoked or already locally disconnected), revokes
+  outbound media immediately (`HostEngine.revokeMedia` + `QUICTransport.revokeMedia`)
+  during the local-disconnect / closed-window close grace while the close notice
+  drains, and re-checks permissions, lock/off-console state, and capture scope
   immediately before delivering async replies. In-session engine rebuilds carry
   the stream deframer and `contentPaused` state across `continueSession`.
 - **Legacy two-tunnel pairing (`QUICServer.legacyPeerMatches`):** when client
@@ -1954,26 +1959,34 @@ hand-rolled JSON-RPC 2.0 over stdio) whose tools mirror computer use.
 **Host policy** (`AgentAccess`):
 - A connection is an agent if its certificate name is `glassact-agent`, or if
   its input carries the agent flag.
-- View Only blocks input, the clipboard (both ways), window control and the
-  window list, and switching this Mac's display (Client Resolution or a
-  virtual display; it gets native instead, or a scaled capture). It may read
-  the UI tree.
+- View Only blocks input, the clipboard (both ways), window control (including
+  expanding a single-window session back to full display via `WindowAction.endSession`),
+  the window/display lists, and switching this Mac's display (Client Resolution or a
+  virtual display; it gets native instead, or a scaled capture). A View Only human
+  viewer may read the UI tree of the shared surface; a View Only agent is still
+  subject to agent restrictions below.
 - An agent whose control is off, paused or out of time is held the same way,
   and may not read the UI tree either (`refused`). That covers a person's
-  viewer while its agent drives (AGENT_STATE active).
+  viewer while its agent drives (AGENT_STATE active). Toggling `AGENT_STATE`
+  never clears a host-imposed pause or resets accumulated active time within a
+  session — only resuming from the Host menu does.
 - **Nothing before the handshake:** the session's policy is loaded before
   the Host's HELLO goes out, and the engine acts on input, clipboard, text,
-  window, UI tree, AGENT_STATE and RESIZE messages only once HELLO_OK has
-  answered it (`HostEngine.sessionOpen`; releases and ending a shared window
-  always pass). With no session loaded, or for any transport other than the
-  bound session, `AgentAccess` admits nothing.
-- **Lock-screen & UI-tree boundaries:** agents cannot inject non-release input
-  or `TEXT_INPUT` while the screen is locked or off console. `UI_TREE_REQUEST`
-  is refused while locked or off console, scoped strictly to the shared window
-  in single-window mode or to windows intersecting the shared display in
-  full-display mode (`UITreeAccessScope`), re-checked for permissions and scope
-  immediately before sending, and omits `kAXValueAttribute` before querying it
-  on `AXSecureTextField` or focused secure-input elements.
+  window, UI tree, AGENT_STATE, RESIZE, DISPLAY_SELECT, DISPLAY_SNAPSHOT_REQUEST,
+  VIEWER_LOG and VIEWER_INFO messages only once HELLO_OK has answered it
+  (`HostEngine.sessionOpen`; only releases pass before the handshake). With no
+  session loaded, or for any transport other than the bound session,
+  `AgentAccess` admits nothing.
+- **Lock-screen & UI-tree boundaries:** agents cannot inject non-release input,
+  `TEXT_INPUT`, or display-pick pointer placement while the screen is locked or
+  off console. `UI_TREE_REQUEST` is refused while locked, off console, or when
+  capture is inactive/revoked, scoped strictly to the pinned shared `AXUIElement`
+  in single-window mode or to on-screen windows intersecting the active captured
+  display (including unmirrored virtual displays) with unambiguous size/title
+  matching in full-display mode (`UITreeAccessScope`), re-checked for permissions
+  and scope immediately before sending, and omits `kAXValueAttribute` before
+  querying it on `AXSecureTextField`, focused live secure-input elements, or any
+  AX metadata error.
 - One UI tree read runs at a time; a request while one runs is dropped.
 - "Allow Agents to Control This Mac" is a global switch.
 - Time limit: none, 15 min, 1 h (the default) or 4 h. When it runs out, agent

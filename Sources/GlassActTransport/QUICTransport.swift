@@ -136,6 +136,10 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
     // Video stream (§3.7): opened lazily by the host on first sendVideo; the
     // viewer adopts the inbound stream whose first byte is the preamble.
     private var videoStreamID: UInt64?
+    /// `queue` only: set by `revokeMedia()` during local disconnect/revocation
+    /// grace so no further video or datagrams leave while a final control
+    /// close notice drains.
+    private var mediaRevoked = false
     private let pendingVideoBytesAtomic = Atomic<Int>(0)
     private let streamUnsentVideoAtomic = Atomic<Int>(0)
 
@@ -373,10 +377,34 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
             + streamUnsentVideoAtomic.load(ordering: .relaxed))
     }
 
+    /// Stops accepting or pacing new media (datagrams and video), drops queued
+    /// datagrams, and resets the video stream while leaving the control stream
+    /// open so a final close notice can drain before `cancel()`.
+    public func revokeMedia() {
+        queue.async { [self] in
+            guard !finished else { return }
+            mediaRevoked = true
+            for i in 0..<datagramRingCount {
+                datagramRing[(datagramRingHead + i) % Self.maxQueuedDatagrams] = nil
+            }
+            datagramRingHead = 0
+            datagramRingCount = 0
+            queuedDatagramBytesAtomic.store(0, ordering: .relaxed)
+            paceTimer?.cancel()
+            paceTimer = nil
+            if role == .host, let conn = controlConn, let vidID = videoStreamID {
+                videoStreamID = nil
+                streamUnsentVideoAtomic.store(0, ordering: .relaxed)
+                conn.resetStream(vidID, error: 1)
+                conn.flush()
+            }
+        }
+    }
+
     public func sendVideo(_ data: Data) {
         pendingVideoBytesAtomic.add(data.count, ordering: .relaxed)
         queue.async { [self] in
-            guard !finished, role == .host, let conn = controlConn else {
+            guard !finished, !mediaRevoked, role == .host, let conn = controlConn else {
                 pendingVideoBytesAtomic.subtract(data.count, ordering: .relaxed)
                 return
             }
@@ -446,7 +474,7 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
 
     /// `queue` only.
     private func enqueueDatagram(_ data: Data) {
-        guard !finished, datagramReady, activeDatagramConn != nil else { return }
+        guard !finished, !mediaRevoked, datagramReady, activeDatagramConn != nil else { return }
         if datagramRingCount == Self.maxQueuedDatagrams { // full: drop the oldest (INV-5)
             let dropped = datagramRing[datagramRingHead]!
             datagramRing[datagramRingHead] = nil
@@ -463,7 +491,7 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
     /// Releases queued datagrams as far as the token bucket and QUIC congestion
     /// window room (above the control-stream reserve) allow. `queue` only.
     private func pumpDatagrams() {
-        guard !finished, datagramRingCount > 0, let dgConn = activeDatagramConn else { return }
+        guard !finished, !mediaRevoked, datagramRingCount > 0, let dgConn = activeDatagramConn else { return }
         let now = DispatchTime.now().uptimeNanoseconds
         if paceRefillNS != 0 {
             let elapsed = min(now &- paceRefillNS, 1_000_000_000)
