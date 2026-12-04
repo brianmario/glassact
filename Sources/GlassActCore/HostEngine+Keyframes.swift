@@ -17,6 +17,7 @@ extension HostEngine {
     func sendKeyframe(c0: Int, r0: Int, c1: Int, r1: Int,
                               frame: UnsafeRawBufferPointer, bytesPerRow: Int,
                               nowUS: UInt64) -> Bool {
+        guard !mediaRevoked else { return false }
         let ts = TileGrid.tileSize
         let x = c0 * ts
         let y = r0 * ts
@@ -166,6 +167,7 @@ extension HostEngine {
     @discardableResult
     func sendLossyFirstPaint(c0: Int, r0: Int, c1: Int, r1: Int,
                              frame: UnsafeRawBufferPointer, bytesPerRow: Int) -> Bool {
+        guard !mediaRevoked else { return false }
         let ts = TileGrid.tileSize
         let x = c0 * ts
         let y = r0 * ts

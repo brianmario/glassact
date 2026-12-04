@@ -81,6 +81,12 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         })
         capture.onStatus = { [weak self] in self?.onStatus($0) }
         capture.onEvent = { [weak self] in self?.captureEvent($0) }
+        capture.onCapturingChanged = { [weak self] capturing in
+            self?.lockStateLock.withLock {
+                self?.syncedCaptureActive = capturing
+                self?.syncedCaptureScopeGen &+= 1
+            }
+        }
         capture.target = { [weak self] in
             guard let self else { return .display(CGMainDisplayID()) }
             return self.singleWindowID != 0 ? .window(self.singleWindowID)
@@ -125,7 +131,14 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     /// when capture starts on it (0: not known yet). Geometry follows this
     /// display, not whichever one is main: someone at the Mac can make
     /// another display main mid-share.
-    private var sharedDisplayID: CGDirectDisplayID = 0
+    private var sharedDisplayID: CGDirectDisplayID = 0 {
+        didSet {
+            lockStateLock.withLock {
+                syncedSharedDisplayID = sharedDisplayID
+                syncedCaptureScopeGen &+= 1
+            }
+        }
+    }
     /// The viewer's last "Scale" request, to re-fit the capture when the
     /// display changes shape under it (main-thread).
     private var lastScaleRequest: (widthPoints: Int, heightPoints: Int, scale: Int)?
@@ -175,12 +188,25 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     // unchanged. `savedDisplayFilter` restores full-display on endSession.
     private var enumeratedWindows: [SCWindow] = []
     private var savedDisplayFilter: SCContentFilter?
-    private var singleWindowID: UInt32 = 0 // 0 = full display
+    private var singleWindowID: UInt32 = 0 { // 0 = full display
+        didSet {
+            lockStateLock.withLock {
+                syncedSingleWindowID = singleWindowID
+                syncedCaptureScopeGen &+= 1
+            }
+        }
+    }
     // The shared window's AX element + its original frame, snapshotted at pick
     // BEFORE any resize, so we drive it reliably and restore it on disconnect
     // (like the display-resolution restore). Frame-matching a stale
     // SCWindow.frame after resizes would misfire, hence the cached element.
-    private var sharedAXWindow: AXUIElement?
+    private var sharedAXWindow: AXUIElement? {
+        didSet {
+            if sharedAXWindow == nil {
+                lockStateLock.withLock { syncedSharedAXWindow = nil }
+            }
+        }
+    }
     private var originalWindowFrame: CGRect?
     // Clipboard sync
     private var clipboardTimer: Timer?
@@ -190,14 +216,28 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     /// main-thread: the viewer asked for a virtual display at its size
     /// (geoMode 4); the physical displays mirror it while it exists.
     private var virtualDisplay: VirtualDisplay?
+    /// main-thread: monotonic generation incremented on every virtual-display
+    /// bring-up or teardown so stale async continuations never tear down a
+    /// replacement viewer's reused virtual display.
+    private var virtualDisplayRequestGen: UInt64 = 0
     /// main-thread: the physical display's capture filter, for teardown.
     private var physicalFilter: SCContentFilter?
     /// Lock-on-disconnect timer (main thread), and whether a viewer transport
     /// is up right now.
     private var pendingLock: DispatchWorkItem?
     private var viewerSessionLive = false
-    /// main-thread: the current session's VIEWER_BYE reason, if it said one.
-    private var viewerBye: UInt8?
+    /// main-thread: transport currently in its 500 ms local-disconnect close
+    /// grace; `isLiveSession` rejects it immediately so no inbound control or
+    /// async continuation can act on it while the close notice drains.
+    private var disconnectingTransportID: ObjectIdentifier?
+    /// main-thread: snapshot of agent flags taken right before ending policy on
+    /// local disconnect / closed shared window, so `.cancelled` teardown still
+    /// logs agent disconnect and skips Lock When Viewer Leaves for headless agents.
+    private var disconnectingMeta: (id: ObjectIdentifier, isSessionAgent: Bool, agentActive: Bool, agentTag: String)?
+    /// encodeQueue: most recent `VIEWER_BYE` reason keyed by transport so
+    /// teardown still reads it even if `.cancelled`/`.failed` reached `main`
+    /// ahead of the `VIEWER_BYE` control hop.
+    private var viewerByeSlot = HostViewerByeSlot()
     /// main-thread: the screen was locked when the current run of viewer
     /// sessions began. Lock When Viewer Leaves only puts back a lock that
     /// was there: a Mac someone left unlocked stays unlocked. A reconnect
@@ -415,10 +455,11 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         }
     }
 
-    /// Main thread: `t` is the live viewer session's transport.
+    /// Main thread: `t` is the live viewer session's transport (and not
+    /// currently in its local disconnect grace).
     func isLiveSession(_ t: QUICTransport?) -> Bool {
         guard let t else { return false }
-        return viewerSessionLive && transport === t
+        return viewerSessionLive && transport === t && disconnectingTransportID != ObjectIdentifier(t)
     }
 
     /// The key of the viewer connected right now, if any (main thread).
@@ -426,10 +467,10 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         viewerSessionLive ? transport?.peerCertificate?.fingerprint : nil
     }
 
-    /// Main thread. Revokes one approval; if that key is connected now, its
-    /// session ends (it would otherwise keep going until it next redials).
+    /// Main thread. Revokes one approval; if that key is connected (or
+    /// currently establishing), its session ends immediately.
     func forgetViewer(_ fingerprint: String) {
-        let entry = authorizedViewers.all.first { $0.fingerprint == fingerprint }
+        let entry = authorizedViewers.entry(for: fingerprint)
         do {
             guard try authorizedViewers.remove(fingerprint) else { return }
         } catch {
@@ -440,7 +481,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         let isAgent = entry?.isAgent == true
         let what = isAgent ? "agent" : "viewer"
         if isAgent { agentAudit.log("forgot agent key \(QUICIdentity.abbreviatedKeyString(fingerprint))") }
-        if connectedViewerFingerprint == fingerprint, transport != nil {
+        if let active = transport, active.peerCertificate?.fingerprint == fingerprint {
             disconnectViewer(status: "forgetting the connected \(what)")
             onStatus("\(what) \(QUICIdentity.abbreviatedKeyString(fingerprint)) forgotten and disconnected")
         } else {
@@ -469,7 +510,16 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
             return
         }
         agentAudit.log("key \(QUICIdentity.abbreviatedKeyString(fingerprint)) set to \(viewOnly ? "view only" : "control") at this Mac")
-        if connectedViewerFingerprint == fingerprint { agentAccess.setViewOnly(viewOnly) }
+        if let active = transport, active.peerCertificate?.fingerprint == fingerprint {
+            agentAccess.setViewOnly(viewOnly, for: ObjectIdentifier(active))
+            if viewOnly {
+                viewerWantsDisplayList = false
+                encodeQueue.async { [weak self, weak active] in
+                    guard let self, self.sessionTransport === active else { return }
+                    self.releaseHeldInput()
+                }
+            }
+        }
         approvalsChanged()
     }
 
@@ -493,10 +543,19 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     private let logInbox = ViewerLogInbox(directory: AppPaths.logsDirectory.appendingPathComponent("from-viewer"))
 
     private var displayWatchRegistered = false
-    /// Guards `sessionOffScreen` and `screenLock`, which are mutated on main
-    /// and read on `encodeQueue` (`makeEngine`, window/UI-tree/window-control
-    /// handlers).
+    /// Guards `sessionOffScreen`, `screenLock`, `syncedSingleWindowID`,
+    /// `syncedSharedDisplayID`, `syncedVirtualDisplayID`, `syncedCaptureActive`,
+    /// `syncedCaptureScopeGen`, `syncedSharedAXWindow`, and
+    /// `warnedNoAccessibility`, which are mutated on main and read on
+    /// `encodeQueue` (`makeEngine`, window/UI-tree/snapshot/window-control
+    /// handlers, `ensureAccessibility`).
     private let lockStateLock = NSLock()
+    private var syncedSingleWindowID: UInt32 = 0
+    private var syncedSharedDisplayID: CGDirectDisplayID = 0
+    private var syncedVirtualDisplayID: CGDirectDisplayID = 0
+    private var syncedCaptureActive = false
+    private var syncedCaptureScopeGen: UInt64 = 0
+    private var syncedSharedAXWindow: UITreeBuilder.PinnedWindow?
     /// This login session is off the screen (fast user switching: another
     /// user, or the login window for one, has it). Capture can't see the
     /// screen meanwhile, so the viewer is told why its picture froze
@@ -514,6 +573,53 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     /// `CGSessionCopyCurrentDictionary` reports the screen locked.
     private var isScreenLockedNow: Bool {
         lockStateLock.withLock { screenLock.isLocked } || Self.screenIsLocked
+    }
+
+    /// Any thread: true when this login session is not the active console
+    /// session (Fast User Switching to another user or login window).
+    private var isSessionOffScreenNow: Bool {
+        lockStateLock.withLock { sessionOffScreen } || !Self.sessionIsOnConsole
+    }
+
+    /// Any thread: current single-window ID (`0` = full display).
+    private var currentSingleWindowID: UInt32 {
+        lockStateLock.withLock { syncedSingleWindowID }
+    }
+
+    /// Any thread: global-point bounds of the currently captured display
+    /// (virtual display when capture runs on one, else the shared physical
+    /// display). Nil when capture is inactive/revoked or its target display is
+    /// unknown/offline — failing closed so AX queries never inspect an unshared
+    /// physical display.
+    private var currentSharedDisplayBounds: CGRect? {
+        let (active, vdid, sid) = lockStateLock.withLock {
+            (syncedCaptureActive, syncedVirtualDisplayID, syncedSharedDisplayID)
+        }
+        guard active else { return nil }
+        let display = vdid != 0 ? vdid : sid
+        guard display != 0, CGDisplayIsOnline(display) != 0 else { return nil }
+        let bounds = CGDisplayBounds(display)
+        guard bounds.width > 0, bounds.height > 0 else { return nil }
+        return bounds
+    }
+
+    /// Any thread: active capture scope and scope generation for
+    /// `UI_TREE_REQUEST`, or nil when capture is inactive/revoked or its target
+    /// display is unknown. Comparing both scope and generation at delivery
+    /// rejects an in-flight read that spanned a capture detach/reattach even
+    /// when the display bounds match.
+    private func currentUITreeScopeSnapshot() -> (scope: UITreeAccessScope, generation: UInt64)? {
+        let (active, wid, vdid, sid, gen) = lockStateLock.withLock {
+            (syncedCaptureActive, syncedSingleWindowID, syncedVirtualDisplayID,
+             syncedSharedDisplayID, syncedCaptureScopeGen)
+        }
+        guard active else { return nil }
+        if wid != 0 { return (.window(wid), gen) }
+        let display = vdid != 0 ? vdid : sid
+        guard display != 0, CGDisplayIsOnline(display) != 0 else { return nil }
+        let bounds = CGDisplayBounds(display)
+        guard bounds.width > 0, bounds.height > 0 else { return nil }
+        return (.display(minX: bounds.minX, minY: bounds.minY, width: bounds.width, height: bounds.height), gen)
     }
 
     /// Any thread: `sessionOffScreen` > `screenLocked` > `none`.
@@ -576,9 +682,15 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         guard changed else { return }
         onStatus(offScreen ? "this session went off the screen (another user) — telling the viewer"
                            : "this session is back on the screen")
-        if !offScreen {
+        if offScreen {
+            enumeratedWindows.removeAll { $0.windowID != singleWindowID }
+        } else {
             refreshScreenLockState()
             capture.displayMayBeBack()
+            if viewerWantsDisplayList, let active = transport, isLiveSession(active),
+               singleWindowID == 0, !isScreenLockedNow, !isSessionOffScreenNow {
+                sendDisplayList(for: active)
+            }
         }
         let code = effectiveHostNotice()
         encodeQueue.async { [weak self] in self?.engine?.setHostNotice(code) }
@@ -658,6 +770,10 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
             }
         } else {
             clipboardChangeCount = NSPasteboard.general.changeCount
+            if viewerWantsDisplayList, let active = transport, isLiveSession(active),
+               singleWindowID == 0, !isScreenLockedNow, !isSessionOffScreenNow {
+                sendDisplayList(for: active)
+            }
         }
     }
 
@@ -684,9 +800,13 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
             guard let self else { return }
             self.displayReconcilePending = false
             self.reconcileSharedDisplay()
-            if self.viewerWantsDisplayList, self.transport != nil {
+            if self.viewerWantsDisplayList, let targetTransport = self.transport,
+               self.isLiveSession(targetTransport),
+               self.singleWindowID == 0,
+               !self.isScreenLockedNow, !self.isSessionOffScreenNow,
+               self.agentAccess.admitShare(transportID: ObjectIdentifier(targetTransport)) == nil {
                 self.onStatus("displays changed — sending the viewer a fresh list")
-                self.sendDisplayList()
+                self.sendDisplayList(for: targetTransport)
             }
         }
     }
@@ -961,16 +1081,28 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
             break
         case let .startFailed(reason):
             isRunning = false
+            lockStateLock.withLock {
+                syncedCaptureActive = false
+                syncedCaptureScopeGen &+= 1
+            }
             if !CGPreflightScreenCaptureAccess() { phase = .needsScreenRecording }
             onStatus("capture failed: \(reason)")
             // A session can't go on without frames.
             if transport != nil { disconnectViewer(status: "capture failed — ending the session") }
         case .stoppedFromMenuBar:
             // The system's own control: the person at the Mac stopped the share.
+            lockStateLock.withLock {
+                syncedCaptureActive = false
+                syncedCaptureScopeGen &+= 1
+            }
             disconnectViewer(status: "sharing stopped from the menu bar — viewer disconnected")
             if isRecording { toggleRecording() }
             stopCaptureIfIdle(force: true)
         case .screenRecordingRevoked:
+            lockStateLock.withLock {
+                syncedCaptureActive = false
+                syncedCaptureScopeGen &+= 1
+            }
             phase = .needsScreenRecording
             onPermissionProblem()
         case let .recovered(_, filter, displayID):
@@ -980,6 +1112,10 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
                 // one capture fell back to.
                 sharedDisplayID = displayID
                 contentOrigin = CGDisplayBounds(displayID).origin
+            }
+            lockStateLock.withLock {
+                syncedCaptureActive = isRunning && capture.isCapturing
+                syncedCaptureScopeGen &+= 1
             }
             reconcileSharedDisplay()
         case .sharedWindowClosed:
@@ -1008,26 +1144,47 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     private func endSessionForClosedWindow() {
         guard isRunning, singleWindowID != 0 else { return }
         onStatus("shared window closed on the host — ending the session")
+        let closingTransport = transport
+        if let closingTransport {
+            let tid = ObjectIdentifier(closingTransport)
+            disconnectingTransportID = tid
+            if disconnectingMeta?.id != tid {
+                disconnectingMeta = (tid, agentAccess.isSessionAgent(for: tid),
+                                     agentAccess.snapshot.agentActive, agentTag)
+            }
+            agentAccess.endSession(transportID: tid)
+            viewerWantsDisplayList = false
+            closingTransport.revokeMedia()
+        }
         let engineQueue = encodeQueue
-        engineQueue.async { self.engine?.sendSharedWindowClosed() }
-        // Back to the full display for whoever connects next (not
-        // in-session: this session is over).
+        engineQueue.async { [weak self, weak closingTransport] in
+            guard let self else { return }
+            if self.engineAwaitsFrame === closingTransport {
+                self.engineAwaitsFrame = nil
+                self.engineStartPending = false
+            }
+            if let live = HostControlDelivery.engine(current: self.engine, sessionTransport: self.sessionTransport,
+                                                     deliveredBy: closingTransport) {
+                live.revokeMedia()
+                live.sendSharedWindowClosed()
+            } else if let closingTransport, self.sessionTransport === closingTransport,
+                      let bytes = ControlMessage.windowControl(action: WindowAction.endSession,
+                                                               width: 0, height: 0).encodedForSend() {
+                closingTransport.sendControl(Data(bytes))
+            }
+        }
+        // Clear single-window state now, but leave `savedDisplayFilter` for
+        // `scheduleDisplayRestore` once `closingTransport` finishes its 500 ms
+        // close grace (calling `restartCapture` here would invoke
+        // `server.resetSession()` immediately and cut off the close notice).
         singleWindowID = 0
         sharedAXWindow = nil
         originalWindowFrame = nil
-        if let display = savedDisplayFilter {
-            savedDisplayFilter = nil
-            lastFilter = display
-            let scale = CGFloat(display.pointPixelScale)
-            let pw = max(2, Int(display.contentRect.width * scale)) & ~1
-            let ph = max(2, Int(display.contentRect.height * scale)) & ~1
-            restartCapture(pixelWidth: pw, pixelHeight: ph, pointScale: scale,
-                           origin: display.contentRect.origin)
-        }
-        // Let the message reach the viewer, then close the connection.
-        Task { @MainActor in
+        // Let the message reach the viewer, then close the originating connection only.
+        Task { @MainActor [weak self, weak closingTransport] in
             try? await Task.sleep(for: .milliseconds(500))
-            self.transport?.cancel()
+            guard let self, let closingTransport, self.transport === closingTransport else { return }
+            closingTransport.cancel()
         }
     }
 
@@ -1089,6 +1246,13 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         sharedAXWindow = nil
         originalWindowFrame = nil
         restoreDisplayMode()
+        sharedDisplayID = 0
+        lockStateLock.withLock {
+            syncedCaptureActive = false
+            syncedVirtualDisplayID = 0
+            syncedSharedAXWindow = nil
+            syncedCaptureScopeGen &+= 1
+        }
         SCContentSharingPicker.shared.isActive = false
         SCContentSharingPicker.shared.remove(self)
         capture.stop()
@@ -1155,6 +1319,13 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         sharedAXWindow = nil
         originalWindowFrame = nil
         restoreDisplayMode()
+        sharedDisplayID = 0
+        lockStateLock.withLock {
+            syncedCaptureActive = false
+            syncedVirtualDisplayID = 0
+            syncedSharedAXWindow = nil
+            syncedCaptureScopeGen &+= 1
+        }
         capture.stop()
         encodeQueue.async { [weak self] in
             guard let self else { return }
@@ -1185,16 +1356,43 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         // Someone is at the Mac: no lock, also not one pending from a viewer that dropped.
         pendingLock?.cancel()
         pendingLock = nil
-        guard let transport else { return }
+        guard let targetTransport = transport else { return }
+        let tid = ObjectIdentifier(targetTransport)
+        disconnectingTransportID = tid
+        if disconnectingMeta?.id != tid {
+            disconnectingMeta = (tid, agentAccess.isSessionAgent(for: tid),
+                                 agentAccess.snapshot.agentActive, agentTag)
+        }
+        agentAccess.endSession(transportID: tid)
+        viewerWantsDisplayList = false
         endedHere = true
+        targetTransport.revokeMedia()
         onStatus(status)
         // Over, not interrupted: the viewer doesn't redial (WindowAction.endSession, the
-        // message a closed shared window sends). Then close, once it has had time to land;
-        // its .cancelled runs the usual teardown (transportStateChanged).
-        encodeQueue.async { self.engine?.sendSharedWindowClosed() }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self, weak transport] in
-            guard let self, let transport, self.transport === transport else { return }
-            transport.cancel()
+        // message a closed shared window sends). Stop all outbound media immediately,
+        // then close once the close notice has had time to land; its .cancelled runs
+        // the usual teardown (transportStateChanged).
+        encodeQueue.async { [weak self, weak targetTransport] in
+            guard let self else { return }
+            if self.engineAwaitsFrame === targetTransport {
+                self.engineAwaitsFrame = nil
+                self.engineStartPending = false
+            }
+            if let live = HostControlDelivery.engine(current: self.engine, sessionTransport: self.sessionTransport,
+                                                     deliveredBy: targetTransport) {
+                live.revokeMedia()
+                live.sendSharedWindowClosed()
+            } else if let targetTransport, self.sessionTransport === targetTransport,
+                      let bytes = ControlMessage.windowControl(action: WindowAction.endSession,
+                                                               width: 0, height: 0).encodedForSend() {
+                // Local disconnect arrived before capture delivered the first frame
+                // (so no HostEngine exists yet): still tell the viewer not to redial.
+                targetTransport.sendControl(Data(bytes))
+            }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self, weak targetTransport] in
+            guard let self, let targetTransport, self.transport === targetTransport else { return }
+            targetTransport.cancel()
         }
     }
 
@@ -1208,7 +1406,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         clipboardTimer?.invalidate()
         clipboardTimer = Timer.scheduledTimer(withTimeInterval: 0.4, repeats: true) { [weak self] _ in
             guard let self else { return }
-            guard !self.isScreenLockedNow else { return }
+            guard !self.isScreenLockedNow, !self.isSessionOffScreenNow else { return }
             let pb = NSPasteboard.general
             guard pb.changeCount != self.clipboardChangeCount else { return }
             self.clipboardChangeCount = pb.changeCount
@@ -1245,7 +1443,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     /// would land 78 % off (2.0 used where the native display needs 1.125).
     /// Window capture: the stored scale (the window, not the display).
     private var mappingScale: CGFloat {
-        guard singleWindowID == 0, captureWidth > 0 else { return pixelScale }
+        guard currentSingleWindowID == 0, captureWidth > 0 else { return pixelScale }
         var display = CGMainDisplayID()
         var count: UInt32 = 0
         let probe = CGPoint(x: contentOrigin.x + 1, y: contentOrigin.y + 1)
@@ -1269,18 +1467,23 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         return (mode.pixelWidth, mode.pixelHeight)
     }
 
-    private func injectInput(kind rawKind: Int, canvasX: Int, canvasY: Int, a: Int, b: Int) {
+    private func injectInput(kind rawKind: Int, canvasX: Int, canvasY: Int, a: Int, b: Int,
+                             transportID: ObjectIdentifier) {
         let raw = UInt8(truncatingIfNeeded: rawKind)
         let kind = Int(raw & InputFlags.kindMask)
-        let agentInput = raw & InputFlags.agent != 0 || agentAccess.sessionIsAgent
+        let agentInput = raw & InputFlags.agent != 0 || agentAccess.isSessionAgent(for: transportID)
         // Releasing what this session holds always goes through (a denied
         // mouse-up would leave a button stuck down), except for a key that
         // may only watch. A release of something it doesn't hold is input
         // like any other: it would end the person's own drag, or lift
         // their modifier.
         let release = (kind == 3 && mouseButtonsDown & (1 << b) != 0) || (kind == 6 && keysDown.contains(canvasX))
-        if let denial = agentAccess.admit(agentInput: agentInput && !release) {
+        if let denial = agentAccess.admit(transportID: transportID, agentInput: agentInput && !release) {
             if kind != 1 { agentAudit.denied(Self.inputName(kind), denial.reason) }
+            return
+        }
+        if agentInput && !release && (isScreenLockedNow || isSessionOffScreenNow) {
+            if kind != 1 { agentAudit.denied(Self.inputName(kind), "agents cannot send input while the screen is locked or off console") }
             return
         }
         if agentInput, kind == 2 || kind == 4 || kind == 5 || kind == 7 {
@@ -1295,7 +1498,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         let scale = mappingScale
         // (sharing a display, the pointer stays on it: a drag past the picture's edge
         // doesn't land on a neighbouring screen the viewer can't see)
-        let (canvasX, canvasY) = singleWindowID == 0
+        let (canvasX, canvasY) = currentSingleWindowID == 0
             ? PointerInput.onPicture(kind: kind, x: canvasX, y: canvasY, width: captureWidth, height: captureHeight)
             : (canvasX, canvasY)
         let gx = contentOrigin.x + CGFloat(canvasX) / scale
@@ -1363,10 +1566,17 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     /// Main: agent policy changed (toggle, pause, time limit, session) —
     /// tell an active agent whether its input is accepted now.
     func agentPolicyChanged() {
+        guard let targetTransport = transport, isLiveSession(targetTransport) else { return }
         let snap = agentAccess.snapshot
         guard snap.agentActive else { return }
-        let scope = agentAccess.scope()
-        encodeQueue.async { [weak self] in self?.engine?.sendAgentScope(control: scope.control, reason: scope.reason) }
+        let scope = agentAccess.scope(transportID: ObjectIdentifier(targetTransport))
+        if !scope.control { viewerWantsDisplayList = false }
+        encodeQueue.async { [weak self, weak targetTransport] in
+            guard let self else { return }
+            HostControlDelivery.engine(current: self.engine, sessionTransport: self.sessionTransport,
+                                       deliveredBy: targetTransport)?.sendAgentScope(control: scope.control,
+                                                                                     reason: scope.reason)
+        }
     }
 
     /// Main: the person here paused or resumed the agent from the menu.
@@ -1494,8 +1704,12 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     /// Injection no-ops until granted, then works without a relaunch.
     private func ensureAccessibility() -> Bool {
         if AXIsProcessTrusted() { return true }
-        if !warnedNoAccessibility {
+        let shouldWarn = lockStateLock.withLock { () -> Bool in
+            guard !warnedNoAccessibility else { return false }
             warnedNoAccessibility = true
+            return true
+        }
+        if shouldWarn {
             onStatus("remote input needs Device Control and Data Access — allow Glass Act Host in System Settings › Privacy & Security")
             DispatchQueue.main.async { [weak self] in self?.onPermissionProblem() }
         }
@@ -1504,21 +1718,38 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
 
     /// Main thread. Apply a viewer RESIZE request, then reset the session —
     /// the viewer's auto-reconnect lands on a fresh HELLO with new geometry.
-    private func applyResize(mode: Int, widthPoints: Int, heightPoints: Int, scale: Int) {
+    private func applyResize(mode requestedMode: Int, widthPoints: Int, heightPoints: Int, scale: Int,
+                             for targetTransport: QUICTransport) {
+        guard isLiveSession(targetTransport) else { return }
+        if singleWindowID != 0 {
+            geometrySettled = true
+            onStatus("resize: ignored while sharing a single window — re-offering final")
+            reofferGeometryFinal(for: targetTransport)
+            return
+        }
+        var mode = requestedMode
+        if (mode == Int(GeometryMode.clientResolution) || mode == Int(GeometryMode.virtualDisplay)),
+           let denial = agentAccess.admitShare(transportID: ObjectIdentifier(targetTransport)) {
+            onStatus("geometry mode \(mode) refused (\(denial.reason)) — native instead")
+            mode = Int(GeometryMode.native)
+        }
         geometrySettled = true // whatever happens, the next HELLO is final
         if mode != Int(GeometryMode.scale) { lastScaleRequest = nil }
         guard isRunning else { onStatus("resize: ignored (not running)"); return }
         guard lastFilter != nil else { onStatus("resize: ignored (no capture filter)"); return }
         if mode == Int(GeometryMode.virtualDisplay) {
-            applyVirtualDisplay(widthPoints: widthPoints, heightPoints: heightPoints, scale: scale)
+            applyVirtualDisplay(widthPoints: widthPoints, heightPoints: heightPoints, scale: scale,
+                                for: targetTransport)
             return
         }
         if virtualDisplay != nil {
             // Back to the physical display first; its mode list and bounds
             // settle a moment after the virtual display goes away.
             tearDownVirtualDisplay()
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
-                self?.applyResize(mode: mode, widthPoints: widthPoints, heightPoints: heightPoints, scale: scale)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self, weak targetTransport] in
+                guard let self, let targetTransport, self.isLiveSession(targetTransport) else { return }
+                self.applyResize(mode: mode, widthPoints: widthPoints, heightPoints: heightPoints, scale: scale,
+                                 for: targetTransport)
             }
             return
         }
@@ -1534,7 +1765,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
                                pointScale: CGFloat(m.pixelWidth) / bounds.width,
                                inSession: true)
             } else {
-                reofferGeometryFinal()
+                reofferGeometryFinal(for: targetTransport)
             }
             return
         }
@@ -1547,7 +1778,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
                 display, [kCGDisplayShowDuplicateLowResolutionModes: true] as CFDictionary)
                 as? [CGDisplayMode] else {
                 onStatus("resize: no display modes")
-                reofferGeometryFinal()
+                reofferGeometryFinal(for: targetTransport)
                 return
             }
             // The viewer's panel geometry (e.g. a MacBook's 3:2-ish 1470×956)
@@ -1564,7 +1795,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
             }
             guard let target = pick else {
                 onStatus("resize: no mode fits \(widthPoints)×\(heightPoints) — staying native")
-                reofferGeometryFinal()
+                reofferGeometryFinal(for: targetTransport)
                 return
             }
             // Requested mode is what we're already capturing (the loopback /
@@ -1583,7 +1814,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
                 // reconnect behind the lock): restore must stay armed.
                 captureModified = originalDisplayMode != nil
                 onStatus("resize: already at \(target.width)×\(target.height) — re-offering final")
-                reofferGeometryFinal()
+                reofferGeometryFinal(for: targetTransport)
                 return
             }
             onStatus("resize: best fit \(target.width)×\(target.height) (\(target.pixelWidth)×\(target.pixelHeight) px)")
@@ -1621,7 +1852,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
                 // grace): restore must stay armed.
                 captureModified = CGDisplayCopyDisplayMode(display).map { $0.pixelWidth != pw } ?? false
                 onStatus("resize: capture already \(pw)×\(ph) — re-offering final")
-                reofferGeometryFinal()
+                reofferGeometryFinal(for: targetTransport)
                 return
             }
             onStatus("resize: capture scaled → \(pw)×\(ph) px (display native)")
@@ -1682,9 +1913,11 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     /// refused one — or the handshake wedges (the host is holding pixels).
     /// The re-offer carries geometryFinal on the SAME connection, so the
     /// viewer proceeds at the current dims with no reconnect blink.
-    private func reofferGeometryFinal() {
-        encodeQueue.async { [weak self] in
-            self?.engine?.reofferHelloFinal(nowUS: MonotonicClock.nowUS)
+    private func reofferGeometryFinal(for targetTransport: QUICTransport) {
+        encodeQueue.async { [weak self, weak targetTransport] in
+            guard let self else { return }
+            HostControlDelivery.engine(current: self.engine, sessionTransport: self.sessionTransport,
+                                       deliveredBy: targetTransport)?.reofferHelloFinal(nowUS: MonotonicClock.nowUS)
         }
     }
 
@@ -1692,20 +1925,34 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
 
     /// Viewer picked (main thread). id 0 = "show me the list"; a real id swaps
     /// the capture filter to that one window.
-    private func handleWindowSelect(_ id: UInt32) {
-        guard isRunning, let targetTransport = transport, viewerSessionLive else { return }
+    private func handleWindowSelect(_ id: UInt32, for targetTransport: QUICTransport) {
+        guard isRunning, isLiveSession(targetTransport) else { return }
+        let tid = ObjectIdentifier(targetTransport)
+        if id == 0, let denial = agentAccess.admitShare(transportID: tid) {
+            agentAudit.denied("window list", denial.reason)
+            encodeQueue.async { [weak self, weak targetTransport] in
+                guard let self else { return }
+                HostControlDelivery.engine(current: self.engine, sessionTransport: self.sessionTransport,
+                                           deliveredBy: targetTransport)?.sendWindowList([])
+            }
+            return
+        }
+        if id != 0, let denial = agentAccess.admitShare(transportID: tid) {
+            agentAudit.denied("window select", denial.reason)
+            return
+        }
         refreshScreenLockState()
-        if isScreenLockedNow {
-            enumeratedWindows.removeAll()
+        if isScreenLockedNow || isSessionOffScreenNow {
+            enumeratedWindows.removeAll { $0.windowID != singleWindowID }
             if id == 0 {
-                onStatus("window list refused: the screen is locked")
+                onStatus("window list refused: the screen is locked or off console")
                 encodeQueue.async { [weak self, weak targetTransport] in
                     guard let self else { return }
                     HostControlDelivery.engine(current: self.engine, sessionTransport: self.sessionTransport,
                                                deliveredBy: targetTransport)?.sendWindowList([])
                 }
             } else {
-                onStatus("window select \(id) refused: the screen is locked")
+                onStatus("window select \(id) refused: the screen is locked or off console")
             }
             return
         }
@@ -1724,9 +1971,9 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     /// a window whose thumbnail fails ships with no image, still pickable by
     /// name.
     private func enumerateAndSendWindows(for targetTransport: QUICTransport) {
-        if isScreenLockedNow {
-            enumeratedWindows.removeAll()
-            onStatus("window list refused: the screen is locked")
+        if isScreenLockedNow || isSessionOffScreenNow {
+            enumeratedWindows.removeAll { $0.windowID != singleWindowID }
+            onStatus("window list refused: the screen is locked or off console")
             encodeQueue.async { [weak self, weak targetTransport] in
                 guard let self else { return }
                 HostControlDelivery.engine(current: self.engine, sessionTransport: self.sessionTransport,
@@ -1751,13 +1998,13 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
             do {
                 let content = try await SCShareableContent.excludingDesktopWindows(
                     true, onScreenWindowsOnly: false)
-                guard !self.isScreenLockedNow else {
+                guard !self.isScreenLockedNow, !self.isSessionOffScreenNow else {
                     await MainActor.run {
                         guard self.isLiveSession(targetTransport) else { return }
-                        self.enumeratedWindows.removeAll()
+                        self.enumeratedWindows.removeAll { $0.windowID != self.singleWindowID }
                         self.refreshScreenLockState()
                     }
-                    self.onStatus("window list discarded: screen locked during enumeration")
+                    self.onStatus("window list discarded: screen locked or off console during enumeration")
                     self.encodeQueue.async {
                         HostControlDelivery.engine(current: self.engine, sessionTransport: self.sessionTransport,
                                                    deliveredBy: targetTransport)?.sendWindowList([])
@@ -1784,7 +2031,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
                 var wire: [WireWindow] = []
                 wire.reserveCapacity(capped.count)
                 for w in capped {
-                    guard !self.isScreenLockedNow else { break }
+                    guard !self.isScreenLockedNow, !self.isSessionOffScreenNow else { break }
                     let thumb = (try? await self.thumbnail(for: w)) ?? nil
                     wire.append(WireWindow(
                         windowID: w.windowID,
@@ -1796,13 +2043,18 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
                         thumb: thumb?.bytes ?? []))
                 }
                 let boxed = UnsafeSendableBox(capped)
-                enum Outcome { case send, locked, stale }
+                enum Outcome { case send, locked, denied, stale }
+                let tid = ObjectIdentifier(targetTransport)
                 let outcome = await MainActor.run { () -> Outcome in
                     guard self.isLiveSession(targetTransport) else { return .stale }
                     self.refreshScreenLockState()
-                    guard self.isRunning, !self.isScreenLockedNow else {
-                        self.enumeratedWindows.removeAll()
+                    guard self.isRunning, !self.isScreenLockedNow, !self.isSessionOffScreenNow else {
+                        self.enumeratedWindows.removeAll { $0.windowID != self.singleWindowID }
                         return .locked
+                    }
+                    guard self.agentAccess.admitShare(transportID: tid) == nil else {
+                        self.enumeratedWindows.removeAll { $0.windowID != self.singleWindowID }
+                        return .denied
                     }
                     self.enumeratedWindows = boxed.value
                     return .send
@@ -1811,7 +2063,14 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
                 case .stale:
                     return
                 case .locked:
-                    self.onStatus("window list discarded: screen locked during enumeration")
+                    self.onStatus("window list discarded: screen locked or off console during enumeration")
+                    self.encodeQueue.async {
+                        HostControlDelivery.engine(current: self.engine, sessionTransport: self.sessionTransport,
+                                                   deliveredBy: targetTransport)?.sendWindowList([])
+                    }
+                    return
+                case .denied:
+                    self.onStatus("window list discarded: session no longer permitted to list windows")
                     self.encodeQueue.async {
                         HostControlDelivery.engine(current: self.engine, sessionTransport: self.sessionTransport,
                                                    deliveredBy: targetTransport)?.sendWindowList([])
@@ -1819,8 +2078,13 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
                     return
                 case .send:
                     self.encodeQueue.async { [wire] in
-                        HostControlDelivery.engine(current: self.engine, sessionTransport: self.sessionTransport,
-                                                   deliveredBy: targetTransport)?.sendWindowList(wire)
+                        guard let live = HostControlDelivery.engine(current: self.engine,
+                                                                    sessionTransport: self.sessionTransport,
+                                                                    deliveredBy: targetTransport),
+                              !self.isScreenLockedNow,
+                              !self.isSessionOffScreenNow,
+                              self.agentAccess.admitShare(transportID: tid) == nil else { return }
+                        live.sendWindowList(wire)
                     }
                     self.onStatus("sent \(wire.count) windows to viewer")
                 }
@@ -1886,12 +2150,10 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     /// new session runs, or a refusal at once. Picks are for a whole physical display, at its own
     /// pixels or Scale: a virtual display mirrors every display into one, so there's nothing to
     /// pick, and Client Resolution has switched the shared display's own mode.
-    private func handleDisplaySelect(_ id: UInt32, pointer asked: CGPoint?) {
-        if id == 0 {
-            viewerWantsDisplayList = true
-            sendDisplayList()
-            return
-        }
+    private func handleDisplaySelect(_ id: UInt32, pointer asked: CGPoint?,
+                                     for targetTransport: QUICTransport) {
+        guard isLiveSession(targetTransport) else { return }
+        let tid = ObjectIdentifier(targetTransport)
         func refuse(_ status: WireDisplaySelection.Status, _ why: String) {
             let shown = physicalDisplay, b = CGDisplayBounds(shown)
             let answer = WireDisplaySelection(requestedID: id, status: status, displayID: shown,
@@ -1900,7 +2162,50 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
                                               pictureWidth: UInt16(clamping: captureWidth),
                                               pictureHeight: UInt16(clamping: captureHeight))
             onStatus("display pick \(id) refused: \(why)")
-            encodeQueue.async { [weak self] in self?.engine?.sendDisplaySelected(answer) }
+            encodeQueue.async { [weak self, weak targetTransport] in
+                guard let self else { return }
+                HostControlDelivery.engine(current: self.engine, sessionTransport: self.sessionTransport,
+                                           deliveredBy: targetTransport)?.sendDisplaySelected(answer)
+            }
+        }
+        if let denial = agentAccess.admitShare(transportID: tid) {
+            agentAudit.denied(id == 0 ? "display list" : "display select", denial.reason)
+            if id == 0 {
+                encodeQueue.async { [weak self, weak targetTransport] in
+                    guard let self else { return }
+                    HostControlDelivery.engine(current: self.engine, sessionTransport: self.sessionTransport,
+                                               deliveredBy: targetTransport)?.sendDisplayList([])
+                }
+            } else {
+                refuse(.notOffered, denial.reason)
+            }
+            return
+        }
+        if id == 0 {
+            if singleWindowID != 0 {
+                encodeQueue.async { [weak self, weak targetTransport] in
+                    guard let self else { return }
+                    HostControlDelivery.engine(current: self.engine, sessionTransport: self.sessionTransport,
+                                               deliveredBy: targetTransport)?.sendDisplayList([])
+                }
+                return
+            }
+            viewerWantsDisplayList = true
+            if isScreenLockedNow || isSessionOffScreenNow {
+                encodeQueue.async { [weak self, weak targetTransport] in
+                    guard let self else { return }
+                    HostControlDelivery.engine(current: self.engine, sessionTransport: self.sessionTransport,
+                                               deliveredBy: targetTransport)?.sendDisplayList([])
+                }
+                return
+            }
+            sendDisplayList(for: targetTransport)
+            return
+        }
+        if agentAccess.isAgentDriving(for: tid), isScreenLockedNow || isSessionOffScreenNow {
+            agentAudit.denied("display select", "agents cannot switch displays while the screen is locked or off console")
+            refuse(.notNow, "agents cannot switch displays while the screen is locked or off console")
+            return
         }
         guard isRunning, lastFilter != nil, singleWindowID == 0, !displaySwitchInProgress else {
             refuse(.notNow, displaySwitchInProgress ? "another switch is under way" : "not sharing a whole display")
@@ -1912,41 +2217,96 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
             return
         }
         displaySwitchInProgress = true
-        Task {
+        Task { [weak self, weak targetTransport] in
             let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
             await MainActor.run {
+                guard let self else { return }
+                guard let targetTransport, self.isLiveSession(targetTransport) else {
+                    self.displaySwitchInProgress = false
+                    return
+                }
+                guard self.agentAccess.admitShare(transportID: ObjectIdentifier(targetTransport)) == nil else {
+                    self.displaySwitchInProgress = false
+                    refuse(.notOffered, "session no longer permitted to switch displays")
+                    return
+                }
+                if self.agentAccess.isAgentDriving(for: tid), self.isScreenLockedNow || self.isSessionOffScreenNow {
+                    self.displaySwitchInProgress = false
+                    self.agentAudit.denied("display select", "agents cannot switch displays while the screen is locked or off console")
+                    refuse(.notNow, "agents cannot switch displays while the screen is locked or off console")
+                    return
+                }
                 let offered = (content?.displays ?? []).map(\.displayID)
-                guard self.isRunning, self.transport != nil,
+                guard self.isRunning, self.singleWindowID == 0,
                       DisplayChoice.displayToShare(requested: id, offered: offered, fallback: 0) == id,
                       let display = content?.displays.first(where: { $0.displayID == id }) else {
                     self.displaySwitchInProgress = false
                     refuse(.notOffered, "display \(id) isn't offered (offered: \(offered))")
                     return
                 }
-                self.switchDisplay(to: display, requested: id, pointer: asked)
+                self.switchDisplay(to: display, requested: id, pointer: asked, for: targetTransport)
             }
         }
     }
 
+    /// encodeQueue. Live permission + lock/off-console guard before posting a
+    /// synthetic pointer move/drag for a display pick.
+    private func canPlacePointer(for transportID: ObjectIdentifier) -> Bool {
+        let isAgent = agentAccess.isAgentDriving(for: transportID)
+        if isAgent && (isScreenLockedNow || isSessionOffScreenNow) { return false }
+        return agentAccess.admit(transportID: transportID, agentInput: isAgent) == nil
+    }
+
     /// Main thread.
-    private func switchDisplay(to display: SCDisplay, requested id: UInt32, pointer asked: CGPoint?) {
+    private func switchDisplay(to display: SCDisplay, requested id: UInt32, pointer asked: CGPoint?,
+                               for targetTransport: QUICTransport) {
+        guard isLiveSession(targetTransport) else {
+            displaySwitchInProgress = false
+            return
+        }
+        let tid = ObjectIdentifier(targetTransport)
         let did = display.displayID
         let bounds = CGDisplayBounds(did)
         let rect = DisplayChoice.Rect(x: bounds.minX, y: bounds.minY, width: bounds.width, height: bounds.height)
         let placed = DisplayChoice.pointerPlacement(asked: asked.map { (Double($0.x), Double($0.y)) }, on: rect)
         let point = CGPoint(x: placed.x, y: placed.y)
-        func answer() -> WireDisplaySelection {
+        func answer(pointerPlaced: Bool = true) -> WireDisplaySelection {
             WireDisplaySelection(requestedID: id, status: .ok, displayID: did, x: Int32(bounds.minX), y: Int32(bounds.minY),
                                  width: UInt16(clamping: Int(bounds.width)), height: UInt16(clamping: Int(bounds.height)),
                                  pictureWidth: UInt16(clamping: captureWidth), pictureHeight: UInt16(clamping: captureHeight),
-                                 pointerPlaced: true, pointerX: Int32(placed.x.rounded()), pointerY: Int32(placed.y.rounded()))
+                                 pointerPlaced: pointerPlaced, pointerX: Int32(placed.x.rounded()), pointerY: Int32(placed.y.rounded()))
         }
         if did == physicalDisplay {
-            // Already shown: the pointer moves, and the answer goes now.
-            let result = answer()
-            encodeQueue.async { [weak self] in
-                self?.placePointer(at: point)
-                self?.engine?.sendDisplaySelected(result)
+            // Already shown: the pointer moves (if live input rules permit), and the answer goes now.
+            let okAnswer = answer(pointerPlaced: true)
+            let refusedAnswer = WireDisplaySelection(requestedID: id, status: .notNow, displayID: did,
+                                                     x: Int32(bounds.minX), y: Int32(bounds.minY),
+                                                     width: UInt16(clamping: Int(bounds.width)),
+                                                     height: UInt16(clamping: Int(bounds.height)),
+                                                     pictureWidth: UInt16(clamping: captureWidth),
+                                                     pictureHeight: UInt16(clamping: captureHeight))
+            let notOfferedAnswer = WireDisplaySelection(requestedID: id, status: .notOffered, displayID: did,
+                                                        x: Int32(bounds.minX), y: Int32(bounds.minY),
+                                                        width: UInt16(clamping: Int(bounds.width)),
+                                                        height: UInt16(clamping: Int(bounds.height)),
+                                                        pictureWidth: UInt16(clamping: captureWidth),
+                                                        pictureHeight: UInt16(clamping: captureHeight))
+            encodeQueue.async { [weak self, weak targetTransport] in
+                guard let self,
+                      let live = HostControlDelivery.engine(current: self.engine,
+                                                            sessionTransport: self.sessionTransport,
+                                                            deliveredBy: targetTransport) else { return }
+                guard self.agentAccess.admitShare(transportID: tid) == nil else {
+                    live.sendDisplaySelected(notOfferedAnswer)
+                    return
+                }
+                guard self.canPlacePointer(for: tid) else {
+                    self.agentAudit.denied("display select", "pointer placement denied")
+                    live.sendDisplaySelected(refusedAnswer)
+                    return
+                }
+                self.placePointer(at: point)
+                live.sendDisplaySelected(okAnswer)
             }
             displaySwitchInProgress = false
             return
@@ -1971,19 +2331,39 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
             sharedDisplayID = previous.display
             displaySwitchInProgress = false
             let failed = WireDisplaySelection(requestedID: id, status: .failed, displayID: physicalDisplay)
-            encodeQueue.async { [weak self] in self?.engine?.sendDisplaySelected(failed) }
-            disconnectViewer(status: "display pick \(id): the capture couldn't be rebuilt — viewer disconnected")
+            encodeQueue.async { [weak self, weak targetTransport] in
+                guard let self else { return }
+                HostControlDelivery.engine(current: self.engine, sessionTransport: self.sessionTransport,
+                                           deliveredBy: targetTransport)?.sendDisplaySelected(failed)
+            }
+            if isLiveSession(targetTransport) {
+                disconnectViewer(status: "display pick \(id): the capture couldn't be rebuilt — viewer disconnected")
+            }
             return
         }
         // (queued after restartCapture's engine swap: the pointer, then the answer for the
         // rebuilt session once its re-HELLO is answered)
-        let result = answer()
-        encodeQueue.async { [weak self] in
+        let placedAnswer = answer(pointerPlaced: true)
+        let unplacedAnswer = answer(pointerPlaced: false)
+        encodeQueue.async { [weak self, weak targetTransport] in
             guard let self else { return }
-            self.placePointer(at: point)
-            self.pendingDisplaySelected = result
-            self.pendingDisplayListAfterSwitch = true
-            DispatchQueue.main.async { self.displaySwitchInProgress = false }
+            defer { DispatchQueue.main.async { self.displaySwitchInProgress = false } }
+            guard HostControlDelivery.engine(current: self.engine, sessionTransport: self.sessionTransport,
+                                             deliveredBy: targetTransport) != nil else { return }
+            let shareAllowed = self.agentAccess.admitShare(transportID: tid) == nil
+            let mayPlace = shareAllowed && self.canPlacePointer(for: tid)
+            if mayPlace {
+                self.placePointer(at: point)
+            } else {
+                self.agentAudit.denied("display select", "pointer placement denied after display switch")
+            }
+            // Capture already moved to `did` on main; report the live `.ok` state
+            // honestly (with `pointerPlaced: false` if permission dropped in flight)
+            // and only push a fresh display list when share access still permits it.
+            self.pendingDisplaySelected = mayPlace ? placedAnswer : unplacedAnswer
+            if shareAllowed {
+                self.pendingDisplayListAfterSwitch = true
+            }
         }
     }
 
@@ -2007,8 +2387,9 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     /// without touching the Mac's resolution. Refused while locked or in single-window mode.
     private func sendDisplaySnapshots(maxSide: Int, transport: QUICTransport?) {
         guard let transport, isLiveSession(transport),
-              !snapshotInFlight, singleWindowID == 0, !isScreenLockedNow
-        else { return }
+              !snapshotInFlight, singleWindowID == 0, !isScreenLockedNow, !isSessionOffScreenNow else { return }
+        let tid = ObjectIdentifier(transport)
+        guard agentAccess.admitShare(transportID: tid) == nil else { return }
         snapshotInFlight = true
         let own = virtualDisplay?.displayID
         let side = CGFloat(min(max(maxSide, 64), 960))
@@ -2018,7 +2399,10 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
             else { return }
             var total = 0, sent = 0
             for d in content.displays.prefix(16) where d.displayID != own {
-                guard !self.isScreenLockedNow else { break }
+                guard !self.isScreenLockedNow,
+                      !self.isSessionOffScreenNow,
+                      self.currentSingleWindowID == 0,
+                      self.agentAccess.admitShare(transportID: tid) == nil else { break }
                 let fw = max(CGFloat(d.width), 1), fh = max(CGFloat(d.height), 1)
                 let f = min(side / max(fw, fh), 1.0)
                 let config = SCStreamConfiguration()
@@ -2041,7 +2425,10 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
                     guard let live = HostControlDelivery.engine(current: self.engine,
                                                                 sessionTransport: self.sessionTransport,
                                                                 deliveredBy: transport),
-                          !self.isScreenLockedNow else { return }
+                          !self.isScreenLockedNow,
+                          !self.isSessionOffScreenNow,
+                          self.currentSingleWindowID == 0,
+                          self.agentAccess.admitShare(transportID: tid) == nil else { return }
                     live.sendDisplaySnapshot(snap)
                 }
             }
@@ -2053,8 +2440,11 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
 
     /// Main thread. DISPLAY_LIST: every display capture can see but the Host's own virtual
     /// one, with its place, size, scale and a small picture, the shown one marked.
-    private func sendDisplayList() {
-        guard let targetTransport = transport else { return }
+    private func sendDisplayList(for targetTransport: QUICTransport) {
+        guard isLiveSession(targetTransport),
+              !isScreenLockedNow, !isSessionOffScreenNow, singleWindowID == 0 else { return }
+        let tid = ObjectIdentifier(targetTransport)
+        guard agentAccess.admitShare(transportID: tid) == nil else { return }
         let shown = physicalDisplay, main = CGMainDisplayID(), own = virtualDisplay?.displayID
         var names: [CGDirectDisplayID: String] = [:]
         for screen in NSScreen.screens {
@@ -2067,6 +2457,10 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
             else { return }
             var list: [WireDisplay] = []
             for d in content.displays.prefix(16) where d.displayID != own {
+                guard !self.isScreenLockedNow,
+                      !self.isSessionOffScreenNow,
+                      self.currentSingleWindowID == 0,
+                      self.agentAccess.admitShare(transportID: tid) == nil else { return }
                 let id = d.displayID
                 let b = CGDisplayBounds(id)
                 let thumb = await Self.displayThumbnail(d)
@@ -2082,8 +2476,14 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
                                         thumb: thumb?.bytes ?? []))
             }
             self.encodeQueue.async { [list] in
-                HostControlDelivery.engine(current: self.engine, sessionTransport: self.sessionTransport,
-                                           deliveredBy: targetTransport)?.sendDisplayList(list)
+                guard let live = HostControlDelivery.engine(current: self.engine,
+                                                            sessionTransport: self.sessionTransport,
+                                                            deliveredBy: targetTransport),
+                      !self.isScreenLockedNow,
+                      !self.isSessionOffScreenNow,
+                      self.currentSingleWindowID == 0,
+                      self.agentAccess.admitShare(transportID: tid) == nil else { return }
+                live.sendDisplayList(list)
             }
             self.onStatus("sent the viewer \(list.count) display(s): " + list.map {
                 "\($0.displayID) \($0.width)×\($0.height) at \($0.x),\($0.y)\($0.isMain ? " main" : "")\($0.isShown ? " shown" : "")"
@@ -2112,10 +2512,13 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     /// viewer re-HELLOs at the window dimensions and switches to its borderless
     /// presentation. `savedDisplayFilter` restores full-display on endSession.
     private func captureWindow(_ window: SCWindow) {
-        guard !isScreenLockedNow else {
-            onStatus("window select \(window.windowID) refused: the screen is locked")
+        guard !isScreenLockedNow, !isSessionOffScreenNow else {
+            onStatus("window select \(window.windowID) refused: the screen is locked or off console")
             return
         }
+        // Invalidate any pending virtual-display bring-up so its async
+        // completion can never overwrite this single-window filter.
+        virtualDisplayRequestGen &+= 1
         let filter = SCContentFilter(desktopIndependentWindow: window)
         if savedDisplayFilter == nil { savedDisplayFilter = lastFilter }
         singleWindowID = window.windowID
@@ -2131,7 +2534,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         }
         // Cache the AX element + snapshot the original frame ONCE, before any
         // resize (for restoring it on disconnect and for reliable later drives).
-        sharedAXWindow = axWindow(for: window)
+        cacheSharedAXWindow(axWindow(for: window), for: window)
         if let ax = sharedAXWindow {
             if !window.isOnScreen {
                 AXUIElementSetAttributeValue(ax, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
@@ -2154,11 +2557,36 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     }
 
     /// Viewer window-chrome action (main thread). Fullscreen/resize drive the
-    /// real host window via Accessibility; endSession reverts to full display.
-    private func handleWindowControl(_ action: UInt8, width: Int, height: Int) {
-        if action == WindowAction.endSession { revertToDisplay(); return }
+    /// real host window via Accessibility; endSession reverts to full display
+    /// only when the live session still has permission to broaden capture.
+    private func handleWindowControl(_ action: UInt8, width: Int, height: Int,
+                                     for targetTransport: QUICTransport) {
+        guard isLiveSession(targetTransport) else { return }
+        let tid = ObjectIdentifier(targetTransport)
+        if action == WindowAction.endSession {
+            if let denial = agentAccess.admitShare(transportID: tid) {
+                agentAudit.denied("window end-session", denial.reason)
+                return
+            }
+            if agentAccess.isAgentDriving(for: tid) {
+                if isScreenLockedNow || isSessionOffScreenNow {
+                    agentAudit.denied("window end-session", "agents cannot broaden window capture while locked or off console")
+                    return
+                }
+                if let denial = agentAccess.admit(transportID: tid, agentInput: true) {
+                    agentAudit.denied("window end-session", denial.reason)
+                    return
+                }
+            }
+            revertToDisplay()
+            return
+        }
         refreshScreenLockState()
-        guard !isScreenLockedNow else { return }
+        guard !isScreenLockedNow, !isSessionOffScreenNow else { return }
+        if let denial = agentAccess.admit(transportID: tid, agentInput: agentAccess.isAgentDriving(for: tid)) {
+            agentAudit.denied("window control", denial.reason)
+            return
+        }
         guard singleWindowID != 0,
               let window = enumeratedWindows.first(where: { $0.windowID == singleWindowID }) else { return }
         switch action {
@@ -2174,6 +2602,17 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         singleWindowID = 0
         sharedAXWindow = nil
         originalWindowFrame = nil
+        if let vd = virtualDisplay {
+            savedDisplayFilter = nil
+            onStatus(reason)
+            if let active = transport, isLiveSession(active) {
+                virtualDisplayRequestGen &+= 1
+                shareVirtualDisplayWhenReady(vd, attempt: 0, generation: virtualDisplayRequestGen, for: active)
+            } else if let fallback = physicalFilter {
+                lastFilter = fallback
+            }
+            return
+        }
         guard let display = savedDisplayFilter else {
             onStatus(reason)
             if isRunning { capture.retryNow() }
@@ -2243,10 +2682,24 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     /// window's lifetime, so caching survives resizes that stale the frame.
     private func sharedAX(for window: SCWindow) -> AXUIElement? {
         if sharedAXWindow == nil {
-            sharedAXWindow = axWindow(for: window)
+            cacheSharedAXWindow(axWindow(for: window), for: window)
             if originalWindowFrame == nil, let ax = sharedAXWindow { originalWindowFrame = axFrame(ax) }
         }
         return sharedAXWindow
+    }
+
+    /// Main thread: stores both the main-thread AX window reference and the
+    /// thread-safe `PinnedWindow` snapshot used by single-window `UI_TREE_REQUEST`.
+    private func cacheSharedAXWindow(_ ax: AXUIElement?, for window: SCWindow) {
+        sharedAXWindow = ax
+        let pinned: UITreeBuilder.PinnedWindow? = ax.flatMap { element in
+            guard let pid = window.owningApplication?.processID else { return nil }
+            let app = AXUIElementCreateApplication(pid)
+            let name = window.owningApplication?.applicationName ?? ""
+            return UITreeBuilder.PinnedWindow(windowID: window.windowID, app: app,
+                                              window: element, appName: name)
+        }
+        lockStateLock.withLock { syncedSharedAXWindow = pinned }
     }
 
     /// Restore the shared window to the size/position it had before we
@@ -2266,25 +2719,41 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         originalWindowFrame = nil
     }
 
-    /// Best AX window match for an SCWindow: same owning app, frame closest to
-    /// the SCWindow's (no private CGWindowID→AX bridge; frame match is stable
-    /// enough for the chrome actions).
+    /// Exact AX window match for an SCWindow: refreshes live window metadata
+    /// by `CGWindowID` at pick time (never trusting a stale enumeration frame),
+    /// checks all four frame edges within 2 pt, verifies any non-empty window
+    /// title even for a sole match, and refuses ambiguous matches (`matches.count != 1`).
     private func axWindow(for window: SCWindow) -> AXUIElement? {
-        guard let pid = window.owningApplication?.processID else { return nil }
-        let app = AXUIElementCreateApplication(pid)
+        guard let info = (CGWindowListCopyWindowInfo([.optionIncludingWindow],
+                                                     CGWindowID(window.windowID)) as? [[String: Any]])?.first,
+              let cgPID = (info[kCGWindowOwnerPID as String] as? pid_t)
+                  ?? (info[kCGWindowOwnerPID as String] as? NSNumber).map({ pid_t($0.int32Value) }),
+              let boundsDict = info[kCGWindowBounds as String] as? NSDictionary,
+              let target = CGRect(dictionaryRepresentation: boundsDict) else { return nil }
+        if let scPID = window.owningApplication?.processID, scPID != cgPID { return nil }
+        let app = AXUIElementCreateApplication(cgPID)
+        AXUIElementSetMessagingTimeout(app, 0.3)
         var value: AnyObject?
         guard AXUIElementCopyAttributeValue(app, kAXWindowsAttribute as CFString, &value) == .success,
               let axWindows = value as? [AXUIElement] else { return nil }
-        let target = window.frame
-        var best: AXUIElement?
-        var bestDist = CGFloat.greatestFiniteMagnitude
-        for candidate in axWindows {
-            guard let frame = axFrame(candidate) else { continue }
-            let d = abs(frame.origin.x - target.origin.x) + abs(frame.origin.y - target.origin.y)
-                  + abs(frame.size.width - target.size.width) + abs(frame.size.height - target.size.height)
-            if d < bestDist { bestDist = d; best = candidate }
+        var matches = axWindows.filter { candidate in
+            guard let frame = axFrame(candidate) else { return false }
+            return abs(frame.origin.x - target.origin.x) < 2
+                && abs(frame.origin.y - target.origin.y) < 2
+                && abs(frame.size.width - target.size.width) < 2
+                && abs(frame.size.height - target.size.height) < 2
         }
-        return best
+        let expectedTitle = (info[kCGWindowName as String] as? String).flatMap { $0.isEmpty ? nil : $0 }
+            ?? window.title.flatMap { $0.isEmpty ? nil : $0 }
+        if let expectedTitle {
+            matches = matches.filter { candidate in
+                var t: AnyObject?
+                return AXUIElementCopyAttributeValue(candidate, kAXTitleAttribute as CFString, &t) == .success
+                    && (t as? String) == expectedTitle
+            }
+        }
+        guard matches.count == 1 else { return nil }
+        return matches.first
     }
 
     private func axFrame(_ ax: AXUIElement) -> CGRect? {
@@ -2310,52 +2779,68 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     /// was: at once when the viewer left on purpose (`clean`), else after a
     /// grace in which a dropped connection can come back.
     private func scheduleDisplayRestore(clean: Bool) {
-        let grace = clean ? 0 : 5
-        DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            // Single-window mode: after the grace (a transient reconnect cancels
-            // it), put the shared window back to its original frame and revert
-            // capture to the full display for the next session.
-            if self.singleWindowID != 0 || self.originalWindowFrame != nil {
-                self.pendingDisplayRestore?.cancel()
-                self.onStatus(grace == 0 ? "viewer gone — restoring window" : "viewer gone — restoring window in \(grace)s")
-                let work = DispatchWorkItem { [weak self] in
-                    guard let self else { return }
-                    self.restoreSharedWindowFrame()
-                    if let display = self.savedDisplayFilter {
-                        self.singleWindowID = 0
-                        self.savedDisplayFilter = nil
-                        self.lastFilter = display
-                        let scale = CGFloat(display.pointPixelScale)
-                        let pw = max(2, Int(display.contentRect.width * scale)) & ~1
-                        let ph = max(2, Int(display.contentRect.height * scale)) & ~1
-                        self.restartCapture(pixelWidth: pw, pixelHeight: ph, pointScale: scale,
-                                            origin: display.contentRect.origin)
+        guard transport == nil, !viewerSessionLive else { return }
+        // A closed shared window already cleared `singleWindowID` (nothing to
+        // hold across a reconnect grace): restore the full-display filter now.
+        let closedWindow = singleWindowID == 0 && savedDisplayFilter != nil
+        let grace = (clean || closedWindow) ? 0 : 5
+        // Single-window mode: after the grace (a transient reconnect cancels
+        // it), put the shared window back to its original frame and revert
+        // capture to the full display for the next session.
+        if singleWindowID != 0 || originalWindowFrame != nil || savedDisplayFilter != nil {
+            pendingDisplayRestore?.cancel()
+            pendingDisplayRestore = nil
+            let performRestore = { [weak self] in
+                guard let self, self.transport == nil, !self.viewerSessionLive else { return }
+                self.pendingDisplayRestore = nil
+                self.restoreSharedWindowFrame()
+                self.singleWindowID = 0
+                if let display = self.savedDisplayFilter {
+                    self.savedDisplayFilter = nil
+                    if self.captureModified {
+                        self.restoreToNative(status: "viewer gone — display/capture restored to native")
+                        return
                     }
+                    self.lastFilter = display
+                    let scale = CGFloat(display.pointPixelScale)
+                    let pw = max(2, Int(display.contentRect.width * scale)) & ~1
+                    let ph = max(2, Int(display.contentRect.height * scale)) & ~1
+                    self.restartCapture(pixelWidth: pw, pixelHeight: ph, pointScale: scale,
+                                        origin: display.contentRect.origin)
+                } else if self.captureModified {
+                    self.restoreToNative(status: "viewer gone — display/capture restored to native")
                 }
-                self.pendingDisplayRestore = work
-                DispatchQueue.main.asyncAfter(deadline: .now() + Double(grace), execute: work)
-                return
             }
-            // Restore after ANY geometry change — a display switch (Client
-            // Resolution) OR a capture downscale (Scale). The latter leaves no
-            // originalDisplayMode but still needs the capture rebuilt at native
-            // (otherwise a Scale session leaves the capture at, say, 2940×1652
-            // for the next Native session to inherit).
-            guard self.captureModified else { return }
-            self.pendingDisplayRestore?.cancel()
-            self.pendingDisplayRestore = nil
             if grace == 0 {
-                self.restoreToNative(status: "viewer gone — display/capture restored to native")
-                return
+                onStatus(closedWindow ? "closed shared window — restoring full display" : "viewer gone — restoring window")
+                performRestore()
+            } else {
+                onStatus("viewer gone — restoring window in \(grace)s")
+                let work = DispatchWorkItem(block: performRestore)
+                pendingDisplayRestore = work
+                DispatchQueue.main.asyncAfter(deadline: .now() + Double(grace), execute: work)
             }
-            self.onStatus("viewer gone — restoring in \(grace)s")
-            let work = DispatchWorkItem { [weak self] in
-                self?.restoreToNative(status: "display/capture restored to native")
-            }
-            self.pendingDisplayRestore = work
-            DispatchQueue.main.asyncAfter(deadline: .now() + Double(grace), execute: work)
+            return
         }
+        // Restore after ANY geometry change — a display switch (Client
+        // Resolution) OR a capture downscale (Scale). The latter leaves no
+        // originalDisplayMode but still needs the capture rebuilt at native
+        // (otherwise a Scale session leaves the capture at, say, 2940×1652
+        // for the next Native session to inherit).
+        guard captureModified else { return }
+        pendingDisplayRestore?.cancel()
+        pendingDisplayRestore = nil
+        if grace == 0 {
+            restoreToNative(status: "viewer gone — display/capture restored to native")
+            return
+        }
+        onStatus("viewer gone — restoring in \(grace)s")
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.transport == nil, !self.viewerSessionLive else { return }
+            self.restoreToNative(status: "display/capture restored to native")
+        }
+        pendingDisplayRestore = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + Double(grace), execute: work)
     }
 
     /// Main thread. Undo a display switch / capture downscale and rebuild
@@ -2363,7 +2848,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     private func restoreToNative(status: String) {
         pendingDisplayRestore?.cancel()
         pendingDisplayRestore = nil
-        guard isRunning, captureModified else { return }
+        guard isRunning, captureModified, transport == nil, !viewerSessionLive else { return }
         let hadVirtual = virtualDisplay != nil
         restoreDisplayMode()      // no-op if only the capture was scaled
         geometrySettled = false
@@ -2377,7 +2862,8 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         // virtual display goes away.
         if hadVirtual {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
-                self?.restartCaptureAtNativeSize()
+                guard let self, self.transport == nil, !self.viewerSessionLive else { return }
+                self.restartCaptureAtNativeSize()
             }
         } else {
             restartCaptureAtNativeSize()
@@ -2399,7 +2885,19 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     // MARK: - Virtual display (viewer's "Virtual Display" connect option)
 
     /// Main thread. geoMode 4: share a display made at the viewer's size.
-    private func applyVirtualDisplay(widthPoints: Int, heightPoints: Int, scale: Int) {
+    private func applyVirtualDisplay(widthPoints: Int, heightPoints: Int, scale: Int,
+                                     for targetTransport: QUICTransport) {
+        guard isLiveSession(targetTransport) else { return }
+        if singleWindowID != 0 {
+            geometrySettled = true
+            reofferGeometryFinal(for: targetTransport)
+            return
+        }
+        guard agentAccess.admitShare(transportID: ObjectIdentifier(targetTransport)) == nil else {
+            applyResize(mode: Int(GeometryMode.native), widthPoints: widthPoints, heightPoints: heightPoints,
+                        scale: scale, for: targetTransport)
+            return
+        }
         let s = max(1, min(2, scale))
         // Points may be odd at 2× (pixels are even either way): rounding a
         // 1470×923 full screen down to 922 would leave a 1 pt gap.
@@ -2410,7 +2908,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
            vd.isMirrored, vd.isInMode, captureWidth == w * s, captureHeight == h * s {
             captureModified = true
             onStatus("resize: virtual display already \(w)×\(h) — re-offering final")
-            reofferGeometryFinal()
+            reofferGeometryFinal(for: targetTransport)
             return
         }
         // The viewer's window changed size: resize in place — same display,
@@ -2424,7 +2922,8 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
             // Un-mirror now; sharing re-mirrors once the new mode is in.
             vd.mirror(false)
             onStatus("virtual display → \(w)×\(h)")
-            shareVirtualDisplayWhenReady(vd, attempt: 0)
+            virtualDisplayRequestGen &+= 1
+            shareVirtualDisplayWhenReady(vd, attempt: 0, generation: virtualDisplayRequestGen, for: targetTransport)
             return
         }
         // Start from the plain physical display: undo a Client Resolution
@@ -2432,15 +2931,17 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         let hadVirtual = virtualDisplay != nil
         restoreDisplayMode()
         if hadVirtual {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
-                self?.applyVirtualDisplay(widthPoints: widthPoints, heightPoints: heightPoints, scale: scale)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self, weak targetTransport] in
+                guard let self, let targetTransport, self.isLiveSession(targetTransport) else { return }
+                self.applyVirtualDisplay(widthPoints: widthPoints, heightPoints: heightPoints, scale: scale,
+                                         for: targetTransport)
             }
             return
         }
         guard let vd = VirtualDisplay.make(widthPoints: w, heightPoints: h, scale: s) else {
             onStatus("virtual display unavailable — using Client Resolution")
             applyResize(mode: Int(GeometryMode.clientResolution), widthPoints: widthPoints,
-                        heightPoints: heightPoints, scale: scale)
+                        heightPoints: heightPoints, scale: scale, for: targetTransport)
             return
         }
         if physicalFilter == nil { physicalFilter = lastFilter }
@@ -2449,39 +2950,67 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         appliedDisplaySize = (w, h)
         appliedDisplayMode = nil
         onStatus("virtual display \(w)×\(h) @\(s)x created (id \(vd.displayID))")
-        shareVirtualDisplayWhenReady(vd, attempt: 0)
+        virtualDisplayRequestGen &+= 1
+        shareVirtualDisplayWhenReady(vd, attempt: 0, generation: virtualDisplayRequestGen, for: targetTransport)
     }
 
     /// Main thread: once the display is online, mirror the physical
     /// displays to it and move the capture onto it.
-    private func shareVirtualDisplayWhenReady(_ vd: VirtualDisplay, attempt: Int) {
-        guard isRunning, virtualDisplay === vd else { return }
-        let retry = { [weak self] in
+    private func shareVirtualDisplayWhenReady(_ vd: VirtualDisplay, attempt: Int, generation: UInt64,
+                                              for targetTransport: QUICTransport) {
+        guard isRunning, singleWindowID == 0, virtualDisplay === vd, virtualDisplayRequestGen == generation else { return }
+        // Stale transport: return WITHOUT tearing down `vd`, since a replacement
+        // session may have reused the same VirtualDisplay instance.
+        guard isLiveSession(targetTransport) else { return }
+        // Live session whose permission was revoked mid-setup: fall back to
+        // native (which tears down `vd`, waits for the physical display to
+        // settle, and re-offers final HELLO so the handshake doesn't wedge).
+        guard agentAccess.admitShare(transportID: ObjectIdentifier(targetTransport)) == nil else {
+            applyResize(mode: Int(GeometryMode.native), widthPoints: vd.widthPoints,
+                        heightPoints: vd.heightPoints, scale: vd.scale, for: targetTransport)
+            return
+        }
+        let retry = { [weak self, weak targetTransport] in
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
-                self?.shareVirtualDisplayWhenReady(vd, attempt: attempt + 1)
+                guard let self, let targetTransport else { return }
+                self.shareVirtualDisplayWhenReady(vd, attempt: attempt + 1, generation: generation,
+                                                  for: targetTransport)
             }
         }
         guard attempt < 30 else { // ~3 s
             onStatus("virtual display never came up — using Client Resolution")
             tearDownVirtualDisplay()
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
-                self?.applyResize(mode: Int(GeometryMode.clientResolution), widthPoints: vd.widthPoints,
-                                  heightPoints: vd.heightPoints, scale: vd.scale)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self, weak targetTransport] in
+                guard let self, let targetTransport, self.isLiveSession(targetTransport) else { return }
+                self.applyResize(mode: Int(GeometryMode.clientResolution), widthPoints: vd.widthPoints,
+                                 heightPoints: vd.heightPoints, scale: vd.scale, for: targetTransport)
             }
             return
         }
         guard vd.isOnline, vd.selectMode() else { retry(); return }
         if !vd.isMirrored { vd.mirror(true) }
-        Task { @MainActor in
+        Task { @MainActor [weak self, weak targetTransport] in
             let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
-            guard self.isRunning, self.virtualDisplay === vd else { return }
+            guard let self, self.isRunning, self.singleWindowID == 0, self.virtualDisplay === vd,
+                  self.virtualDisplayRequestGen == generation else { return }
+            guard let targetTransport, self.isLiveSession(targetTransport) else { return }
+            guard self.agentAccess.admitShare(transportID: ObjectIdentifier(targetTransport)) == nil else {
+                self.applyResize(mode: Int(GeometryMode.native), widthPoints: vd.widthPoints,
+                                 heightPoints: vd.heightPoints, scale: vd.scale, for: targetTransport)
+                return
+            }
             guard let display = content?.displays.first(where: { $0.displayID == vd.displayID }) else {
                 // ScreenCaptureKit lists a new display a beat later.
                 try? await Task.sleep(for: .milliseconds(100))
-                self.shareVirtualDisplayWhenReady(vd, attempt: attempt + 1)
+                self.shareVirtualDisplayWhenReady(vd, attempt: attempt + 1, generation: generation,
+                                                  for: targetTransport)
                 return
             }
             self.lastFilter = SCContentFilter(display: display, excludingWindows: [])
+            self.lockStateLock.withLock {
+                self.syncedVirtualDisplayID = vd.displayID
+                self.syncedCaptureScopeGen &+= 1
+            }
             let bounds = CGDisplayBounds(vd.displayID)
             self.onStatus("virtual display \(vd.widthPoints)×\(vd.heightPoints) online"
                           + (vd.isMirrored ? ", desktop mirrored to it" : " (mirroring refused)") + " — sharing it")
@@ -2493,10 +3022,15 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     /// Main thread. Unmirror, drop the display, point capture back at the
     /// physical display (the caller rebuilds the capture).
     private func tearDownVirtualDisplay() {
+        virtualDisplayRequestGen &+= 1
+        lockStateLock.withLock {
+            syncedVirtualDisplayID = 0
+            syncedCaptureScopeGen &+= 1
+        }
         guard let vd = virtualDisplay else { return }
         vd.mirror(false)
         virtualDisplay = nil // releasing it removes the display
-        if let physicalFilter { lastFilter = physicalFilter }
+        if singleWindowID == 0, let physicalFilter { lastFilter = physicalFilter }
         physicalFilter = nil
         appliedDisplaySize = nil
         onStatus("virtual display removed")
@@ -3149,6 +3683,13 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         return (info["CGSSessionScreenIsLocked"] as? Bool) ?? false
     }
 
+    /// True when this login session owns the active console (not Fast User
+    /// Switched away). Fails closed if the session dictionary is unavailable.
+    static var sessionIsOnConsole: Bool {
+        guard let info = CGSessionCopyCurrentDictionary() as? [String: Any] else { return false }
+        return (info[kCGSessionOnConsoleKey as String] as? Bool) ?? false
+    }
+
     // MARK: - Bandwidth setting
 
     static let bandwidthDefaultsKey = "glassact.bandwidthLimitMbit"
@@ -3245,26 +3786,32 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         lastCursorX = Int.min
         lastCursorY = Int.min
         lastCursorVisible = false
+        let tid = ObjectIdentifier(transport)
         engine.onInput = { [weak self] kind, cx, cy, a, b in
-            self?.injectInput(kind: kind, canvasX: cx, canvasY: cy, a: a, b: b)
+            self?.injectInput(kind: kind, canvasX: cx, canvasY: cy, a: a, b: b, transportID: tid)
         }
         engine.onClipboard = { [weak self, weak transport] format, data in
             guard let self else { return }
-            let agent = self.agentAccess.agentDriving
-            if let denial = self.agentAccess.admit(agentInput: agent) {
+            let agent = self.agentAccess.isAgentDriving(for: tid)
+            if let denial = self.agentAccess.admit(transportID: tid, agentInput: agent) {
                 self.agentAudit.denied("clipboard", denial.reason)
                 return
             }
             if agent { self.agentAudit.log("\(self.agentTag) set the clipboard (\(data.count) bytes)") }
             DispatchQueue.main.async { [weak self, weak transport] in
-                guard let self, self.isLiveSession(transport) else { return }
+                guard let self, let transport, self.isLiveSession(transport),
+                      self.agentAccess.admitShare(transportID: tid) == nil else { return }
                 self.applyInboundClipboard(format, data)
             }
         }
         engine.onTextInput = { [weak self] text in
             guard let self else { return }
-            if let denial = self.agentAccess.admit(agentInput: true) {
+            if let denial = self.agentAccess.admit(transportID: tid, agentInput: true) {
                 self.agentAudit.denied("typing", denial.reason)
+                return
+            }
+            if self.isScreenLockedNow || self.isSessionOffScreenNow {
+                self.agentAudit.denied("typing", "agents cannot type while the screen is locked or off console")
                 return
             }
             self.agentAudit.log("\(self.agentTag) typed \(text.count) characters")
@@ -3277,45 +3824,59 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
             let label = String(String.UnicodeScalarView(rawLabel.unicodeScalars.filter {
                 !CharacterSet.controlCharacters.contains($0)
             }))
+            let state = self.agentAccess.agentState(transportID: tid, active: active, label: label)
+            guard state.accepted else { return }
             // A headless agent's name goes on its approval (a person's viewer
             // keeps its own identity even while an agent borrows it).
             if let peer = transport?.peerCertificate, self.authorizedViewers.isAgentPeer(peer) {
                 self.authorizedViewers.noteLabel(peer.fingerprint, label: label)
                 self.approvalsChanged()
             }
-            if self.agentAccess.agentState(active: active, label: label) {
+            if state.changed {
                 self.agentAudit.log(active ? "\(self.agentTag) started driving (\(self.sessionPeerSummary))"
                                            : "agent \(label) stopped driving")
                 self.onStatus(active ? "an agent (\(label)) is driving this Mac" : "the agent stopped driving")
             }
-            let scope = self.agentAccess.scope()
+            let scope = self.agentAccess.scope(transportID: tid)
             engine?.sendAgentScope(control: scope.control, reason: scope.reason)
         }
-        engine.onViewerBye = { [weak self, weak transport] reason in
-            DispatchQueue.main.async { [weak self, weak transport] in
-                guard let self, self.isLiveSession(transport) else { return }
-                self.viewerBye = reason
-                self.onStatus("viewer leaving — \(ViewerBye.describe(reason))")
-            }
+        engine.onViewerBye = { [weak self] reason in
+            guard let self else { return }
+            self.viewerByeSlot.record(transportID: tid, reason: reason)
+            self.onStatus("viewer leaving — \(ViewerBye.describe(reason))")
         }
         engine.onViewerInfo = { [weak self, weak transport] name in
-            guard let self, let peer = transport?.peerCertificate else { return }
+            guard let self, self.agentAccess.matches(transportID: tid),
+                  let peer = transport?.peerCertificate else { return }
             self.authorizedViewers.noteDevice(peer.fingerprint, device: name)
             self.approvalsChanged()
         }
         engine.onUITreeRequest = { [weak self, weak engine, weak transport] requestID, windowID, maxNodes in
             guard let self else { return }
-            if self.isScreenLockedNow {
-                self.agentAudit.denied("UI tree", "the screen is locked")
+            if self.isScreenLockedNow || self.isSessionOffScreenNow {
+                self.agentAudit.denied("UI tree", "the screen is locked or off console")
                 engine?.sendUITree(requestID: requestID, status: UITreeStatus.refused, json: [])
                 DispatchQueue.main.async { self.refreshScreenLockState() }
                 return
             }
-            if let denial = self.agentAccess.admitRead() {
+            if let denial = self.agentAccess.admitRead(transportID: tid) {
                 self.agentAudit.denied("UI tree", denial.reason)
                 engine?.sendUITree(requestID: requestID, status: UITreeStatus.refused, json: [])
                 return
             }
+            guard let snapshot = self.currentUITreeScopeSnapshot() else {
+                self.agentAudit.denied("UI tree", "capture target is unavailable")
+                engine?.sendUITree(requestID: requestID, status: UITreeStatus.refused, json: [])
+                return
+            }
+            let scope = snapshot.scope
+            let scopeGen = snapshot.generation
+            guard scope.resolve(requestedWindowID: windowID) != .refused else {
+                self.agentAudit.denied("UI tree", "window \(windowID) is outside the shared capture scope")
+                engine?.sendUITree(requestID: requestID, status: UITreeStatus.refused, json: [])
+                return
+            }
+            let pinnedBox = UnsafeSendableBox(self.lockStateLock.withLock { self.syncedSharedAXWindow })
             // One read at a time: each walks another app's accessibility
             // tree, which blocks that app while it answers. A viewer asks
             // once and waits for the answer, so another while one runs is
@@ -3329,23 +3890,37 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
             let scale = self.mappingScale, origin = self.contentOrigin
             let engineQueue = self.encodeQueue
             DispatchQueue.global(qos: .userInitiated).async { [weak self, weak transport] in
-                let answer = UITreeBuilder.build(windowID: windowID, maxNodes: maxNodes) { rect in
+                let answer = UITreeBuilder.build(windowID: windowID, scope: scope,
+                                                 pinnedWindow: pinnedBox.value, maxNodes: maxNodes) { rect in
                     CGRect(x: (rect.minX - origin.x) * scale, y: (rect.minY - origin.y) * scale,
                            width: rect.width * scale, height: rect.height * scale)
                 }
                 // The live engine on the same transport (an in-session geometry
                 // rebuild may have swapped the engine; a new viewer must never
-                // receive the previous viewer's UI tree).
+                // receive the previous viewer's UI tree, nor may a paused agent
+                // or narrowed single-window session receive a stale tree).
                 engineQueue.async { [weak self, weak transport] in
                     guard let self else { return }
                     self.uiTreeBusy = false
                     guard let live = HostControlDelivery.engine(current: self.engine,
                                                                 sessionTransport: self.sessionTransport,
                                                                 deliveredBy: transport) else { return }
-                    if self.isScreenLockedNow {
-                        self.agentAudit.denied("UI tree", "the screen locked while reading")
+                    if self.isScreenLockedNow || self.isSessionOffScreenNow {
+                        self.agentAudit.denied("UI tree", "the screen locked or went off console while reading")
                         live.sendUITree(requestID: requestID, status: UITreeStatus.refused, json: [])
                         DispatchQueue.main.async { self.refreshScreenLockState() }
+                        return
+                    }
+                    if let denial = self.agentAccess.admitRead(transportID: tid) {
+                        self.agentAudit.denied("UI tree", denial.reason)
+                        live.sendUITree(requestID: requestID, status: UITreeStatus.refused, json: [])
+                        return
+                    }
+                    guard let current = self.currentUITreeScopeSnapshot(),
+                          current.scope == scope,
+                          current.generation == scopeGen else {
+                        self.agentAudit.denied("UI tree", "capture scope changed while reading")
+                        live.sendUITree(requestID: requestID, status: UITreeStatus.refused, json: [])
                         return
                     }
                     live.sendUITree(requestID: requestID, status: answer.status, json: answer.json)
@@ -3354,28 +3929,25 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         }
         engine.onResizeRequested = { [weak self, weak transport] requested, w, h, scale in
             guard let self else { return }
+            guard self.agentAccess.matches(transportID: tid) else { return }
             // Switching this Mac's display, or adding a virtual one, changes
             // it for the person here: not for a View Only key, nor an agent
             // whose control is off. They get native; scaling the capture
             // changes only what they're sent.
             var mode = requested
             if mode == Int(GeometryMode.clientResolution) || mode == Int(GeometryMode.virtualDisplay),
-               let denial = self.agentAccess.admitShare() {
+               let denial = self.agentAccess.admitShare(transportID: tid) {
                 self.onStatus("geometry mode \(mode) refused (\(denial.reason)) — native instead")
                 mode = Int(GeometryMode.native)
             }
             self.onStatus("geometry requested: mode \(mode) \(w)×\(h) @\(scale)x")
             DispatchQueue.main.async { [weak self, weak transport] in
-                guard let self, self.isLiveSession(transport) else { return }
+                guard let self, let transport, self.isLiveSession(transport) else { return }
                 if mode == 3 && !self.captureModified {
                     self.onStatus("already native — proceeding")
-                    self.encodeQueue.async { [weak self, weak transport] in
-                        guard let self else { return }
-                        HostControlDelivery.engine(current: self.engine, sessionTransport: self.sessionTransport,
-                                                   deliveredBy: transport)?.reofferHelloFinal(nowUS: MonotonicClock.nowUS)
-                    }
+                    self.reofferGeometryFinal(for: transport)
                 } else {
-                    self.applyResize(mode: mode, widthPoints: w, heightPoints: h, scale: scale)
+                    self.applyResize(mode: mode, widthPoints: w, heightPoints: h, scale: scale, for: transport)
                 }
             }
         }
@@ -3384,14 +3956,14 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
             self?.onStatus(paused ? "viewer occluded — content paused (keep-alives only)"
                                   : "viewer visible — capture at full rate")
         }
-        engine.onWindowSelect = { [weak self, weak transport] windowID in
+        engine.onWindowSelect = { [weak self, weak engine, weak transport] windowID in
             guard let self else { return }
-            if self.isScreenLockedNow {
+            if self.isScreenLockedNow || self.isSessionOffScreenNow {
                 if windowID == 0 {
-                    self.onStatus("window list refused: the screen is locked")
-                    self.engine?.sendWindowList([])
+                    self.onStatus("window list refused: the screen is locked or off console")
+                    engine?.sendWindowList([])
                 } else {
-                    self.onStatus("window select \(windowID) refused: the screen is locked")
+                    self.onStatus("window select \(windowID) refused: the screen is locked or off console")
                 }
                 DispatchQueue.main.async { self.refreshScreenLockState() }
                 return
@@ -3400,51 +3972,62 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
             // only a session that could pick one gets the list (an empty one
             // otherwise, so the picker doesn't wait); picking changes what's
             // shared.
-            if windowID == 0, let denial = self.agentAccess.admitShare() {
+            if windowID == 0, let denial = self.agentAccess.admitShare(transportID: tid) {
                 self.agentAudit.denied("window list", denial.reason)
-                self.engine?.sendWindowList([])
+                engine?.sendWindowList([])
                 return
             }
-            if windowID != 0, let denial = self.agentAccess.admit(agentInput: self.agentAccess.agentDriving) {
+            if windowID != 0, let denial = self.agentAccess.admit(transportID: tid,
+                                                                  agentInput: self.agentAccess.isAgentDriving(for: tid)) {
                 self.agentAudit.denied("window select", denial.reason)
                 return
             }
             DispatchQueue.main.async { [weak self, weak transport] in
-                guard let self, self.isLiveSession(transport) else { return }
-                self.handleWindowSelect(windowID)
+                guard let self, let transport, self.isLiveSession(transport) else { return }
+                self.handleWindowSelect(windowID, for: transport)
             }
         }
-        engine.onDisplaySelect = { [weak self, weak transport] displayID, place, x, y in
+        engine.onDisplaySelect = { [weak self, weak engine, weak transport] displayID, place, x, y in
             guard let self else { return }
             // The list shows, and a pick shares, displays the person at the Mac didn't choose
             // to share: not for a View Only key, nor an agent whose control is off.
-            if let denial = self.agentAccess.admitShare() {
+            if let denial = self.agentAccess.admitShare(transportID: tid) {
                 self.agentAudit.denied(displayID == 0 ? "display list" : "display select", denial.reason)
                 if displayID == 0 {
-                    self.engine?.sendDisplayList([])
+                    engine?.sendDisplayList([])
                 } else {
-                    self.engine?.sendDisplaySelected(WireDisplaySelection(requestedID: displayID, status: .notOffered,
-                                                                          displayID: 0))
+                    engine?.sendDisplaySelected(WireDisplaySelection(requestedID: displayID, status: .notOffered,
+                                                                     displayID: 0))
                 }
                 return
             }
-            if displayID != 0, let denial = self.agentAccess.admit(agentInput: self.agentAccess.agentDriving) {
-                self.agentAudit.denied("display select", denial.reason)
-                return
+            if displayID != 0 {
+                let isAgent = self.agentAccess.isAgentDriving(for: tid)
+                if isAgent && (self.isScreenLockedNow || self.isSessionOffScreenNow) {
+                    self.agentAudit.denied("display select", "agents cannot switch displays while the screen is locked or off console")
+                    engine?.sendDisplaySelected(WireDisplaySelection(requestedID: displayID, status: .notNow, displayID: 0))
+                    return
+                }
+                if let denial = self.agentAccess.admit(transportID: tid, agentInput: isAgent) {
+                    self.agentAudit.denied("display select", denial.reason)
+                    engine?.sendDisplaySelected(WireDisplaySelection(requestedID: displayID, status: .notNow, displayID: 0))
+                    return
+                }
             }
             DispatchQueue.main.async { [weak self, weak transport] in
-                guard let self, self.isLiveSession(transport) else { return }
-                self.handleDisplaySelect(displayID, pointer: place ? CGPoint(x: Int(x), y: Int(y)) : nil)
+                guard let self, let transport, self.isLiveSession(transport) else { return }
+                self.handleDisplaySelect(displayID, pointer: place ? CGPoint(x: Int(x), y: Int(y)) : nil,
+                                         for: transport)
             }
         }
         engine.onDisplaySnapshotRequest = { [weak self, weak transport] maxSide in
             guard let self else { return }
-            if self.isScreenLockedNow {
-                self.onStatus("display snapshots refused: the screen is locked")
+            if self.isScreenLockedNow || self.isSessionOffScreenNow {
+                self.onStatus("display snapshots refused: the screen is locked or off console")
                 DispatchQueue.main.async { self.refreshScreenLockState() }
                 return
             }
-            if let denial = self.agentAccess.admitShare() {
+            if let denial = self.agentAccess.admitShare(transportID: tid) {
                 self.agentAudit.denied("display snapshots", denial.reason)
                 return
             }
@@ -3453,24 +4036,42 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
             }
         }
         engine.onWindowControl = { [weak self, weak transport] action, width, height in
-            guard let self else { return }
-            if action != WindowAction.endSession, self.isScreenLockedNow {
-                self.onStatus("window control \(action) ignored: the screen is locked")
-                DispatchQueue.main.async { self.refreshScreenLockState() }
-                return
-            }
-            if action != WindowAction.endSession,
-               let denial = self.agentAccess.admit(agentInput: self.agentAccess.agentDriving) {
-                self.agentAudit.denied("window control", denial.reason)
-                return
+            guard let self, self.agentAccess.matches(transportID: tid) else { return }
+            if action == WindowAction.endSession {
+                if let denial = self.agentAccess.admitShare(transportID: tid) {
+                    self.agentAudit.denied("window end-session", denial.reason)
+                    return
+                }
+                if self.agentAccess.isAgentDriving(for: tid) {
+                    if self.isScreenLockedNow || self.isSessionOffScreenNow {
+                        self.agentAudit.denied("window end-session", "agents cannot broaden window capture while locked or off console")
+                        return
+                    }
+                    if let denial = self.agentAccess.admit(transportID: tid, agentInput: true) {
+                        self.agentAudit.denied("window end-session", denial.reason)
+                        return
+                    }
+                }
+            } else {
+                if self.isScreenLockedNow || self.isSessionOffScreenNow {
+                    self.onStatus("window control \(action) ignored: the screen is locked or off console")
+                    DispatchQueue.main.async { self.refreshScreenLockState() }
+                    return
+                }
+                if let denial = self.agentAccess.admit(transportID: tid,
+                                                       agentInput: self.agentAccess.isAgentDriving(for: tid)) {
+                    self.agentAudit.denied("window control", denial.reason)
+                    return
+                }
             }
             DispatchQueue.main.async { [weak self, weak transport] in
-                guard let self, self.isLiveSession(transport) else { return }
-                self.handleWindowControl(action, width: Int(width), height: Int(height))
+                guard let self, let transport, self.isLiveSession(transport) else { return }
+                self.handleWindowControl(action, width: Int(width), height: Int(height), for: transport)
             }
         }
         engine.onViewerLog = { [weak self] name, offset, total, data in
-            self?.logInbox.receive(name: name, offset: Int(offset), total: Int(total), data: data) { [weak self] text in
+            guard let self, self.agentAccess.matches(transportID: tid) else { return }
+            self.logInbox.receive(name: name, offset: Int(offset), total: Int(total), data: data) { [weak self] text in
                 self?.onStatus(text)
             }
         }
@@ -3554,6 +4155,8 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     /// canvas in place). encodeQueue only.
     private func reconfigureEngineInSession(width: Int, height: Int) {
         guard let transport = sessionTransport else { return }
+        engineAwaitsFrame = nil
+        engineStartPending = false
         let seed = engine?.currentFrameSeq ?? 1
         let newEngine = makeEngine(on: transport, width: width, height: height, startFrameSeq: seed)
         if let engine { newEngine.continueSession(from: engine) }
@@ -3588,6 +4191,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         encodeQueue.async { [weak self] in
             guard let self else { return }
             self.sessionTransport = transport
+            self.viewerByeSlot.clear()
             if self.frameWidth > 0 {
                 // The engine must match the frames actually arriving.
                 self.engine = self.makeEngine(on: transport, width: self.frameWidth, height: self.frameHeight,
@@ -3600,14 +4204,21 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
             }
         }
         // Clipboard sync is session-scoped (one timer), not per engine rebuild.
+        let adoptedTID = ObjectIdentifier(transport)
         startClipboardSync { [weak self, weak transport] fmt, data in
             guard let self else { return }
-            // Not to a View Only key, nor an agent whose control is off.
-            guard self.agentAccess.admitShare() == nil else { return }
+            // Not to a View Only key, nor an agent whose control is off, nor while locked/off-console.
+            guard !self.isScreenLockedNow, !self.isSessionOffScreenNow,
+                  self.agentAccess.admitShare(transportID: adoptedTID) == nil else { return }
             self.encodeQueue.async { [weak self, weak transport] in
-                guard let self else { return }
-                HostControlDelivery.engine(current: self.engine, sessionTransport: self.sessionTransport,
-                                           deliveredBy: transport)?.sendClipboard(format: fmt, data: data)
+                guard let self,
+                      let live = HostControlDelivery.engine(current: self.engine,
+                                                            sessionTransport: self.sessionTransport,
+                                                            deliveredBy: transport),
+                      !self.isScreenLockedNow,
+                      !self.isSessionOffScreenNow,
+                      self.agentAccess.admitShare(transportID: adoptedTID) == nil else { return }
+                live.sendClipboard(format: fmt, data: data)
             }
         }
         // Route control through HostControlDelivery (not a bare self.engine) so
@@ -3642,8 +4253,8 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
                     if self.pendingDisplayListAfterSwitch {
                         self.pendingDisplayListAfterSwitch = false
                         DispatchQueue.main.async { [weak self, weak transport] in
-                            guard let self, self.isLiveSession(transport) else { return }
-                            self.sendDisplayList()
+                            guard let self, let transport, self.isLiveSession(transport) else { return }
+                            self.sendDisplayList(for: transport)
                         }
                     }
                 }
@@ -3714,6 +4325,28 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         switch state {
         case .ready:
             refreshScreenLockState()
+            guard let activeTransport = transport else { return }
+            let activeTID = ObjectIdentifier(activeTransport)
+            // If this transport was already locally disconnected during the
+            // handshake, cancel it directly (leaving `self.transport` intact so
+            // `.cancelled` runs normal teardown and schedules idle capture stop).
+            if disconnectingTransportID == activeTID {
+                activeTransport.revokeMedia()
+                activeTransport.cancel()
+                return
+            }
+            // Require a current approval entry atomically at `.ready`: a key
+            // revoked between TLS verification and `.ready` must never start a
+            // session. Cancel directly (leaving `self.transport` intact) so
+            // `.cancelled` runs teardown and stops idle capture.
+            guard let peer = activeTransport.peerCertificate,
+                  let entry = authorizedViewers.entry(for: peer.fingerprint) else {
+                onStatus("viewer approval revoked before session became ready — disconnecting")
+                disconnectingTransportID = activeTID
+                activeTransport.revokeMedia()
+                activeTransport.cancel()
+                return
+            }
             if pendingLock == nil {
                 lockedWhenViewerArrived = isScreenLockedNow
             }
@@ -3722,27 +4355,62 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
             pendingLock?.cancel()
             pendingLock = nil
             viewerSessionLive = true
-            viewerBye = nil
+            disconnectingTransportID = nil
+            disconnectingMeta = nil
             holdDisplayAwake(true)
-            // Capture died while nobody watched (display slept, screen
-            // locked): the display is waking now — try again right away.
-            if isRunning { capture.retryNow() }
             // The session's policy is in place before the engine starts: the
             // engine acts on input only after the HELLO it is about to send
             // is answered, and finds the policy loaded.
-            let activeTransport = transport
-            let peer = activeTransport?.peerCertificate
-            let isAgent = authorizedViewers.isAgentPeer(peer)
-            agentAccess.beginSession(peer: peer,
-                                     viewOnly: peer.map { authorizedViewers.isViewOnly($0.fingerprint) } ?? false,
-                                     isAgent: isAgent)
+            let isAgent = entry.isAgent || peer.isAgent
+            agentAccess.beginSession(transportID: activeTID, peer: peer,
+                                     viewOnly: entry.viewOnly, isAgent: isAgent)
+            // If a prior session ended because its shared window closed (so
+            // `singleWindowID` was cleared while `savedDisplayFilter` waited
+            // for teardown), restore full-display capture before starting the
+            // new session so we never retry the dead window filter.
+            var awaitingRebuiltCapture = false
+            if singleWindowID == 0, let display = savedDisplayFilter {
+                savedDisplayFilter = nil
+                if let vd = virtualDisplay {
+                    awaitingRebuiltCapture = true
+                    virtualDisplayRequestGen &+= 1
+                    shareVirtualDisplayWhenReady(vd, attempt: 0, generation: virtualDisplayRequestGen,
+                                                 for: activeTransport)
+                } else {
+                    lastFilter = display
+                    if isRunning {
+                        let scale = CGFloat(display.pointPixelScale)
+                        let pw = max(2, Int(display.contentRect.width * scale)) & ~1
+                        let ph = max(2, Int(display.contentRect.height * scale)) & ~1
+                        let clamped = CaptureGeometry.clamp(pw, ph)
+                        pixelScale = scale * clamped.factor
+                        contentOrigin = display.contentRect.origin
+                        captureWidth = clamped.w
+                        captureHeight = clamped.h
+                        if capture.restart(filter: display, width: clamped.w, height: clamped.h) {
+                            awaitingRebuiltCapture = true
+                        }
+                    }
+                }
+            }
+            // Capture died while nobody watched (display slept, screen
+            // locked): the display is waking now — try again right away.
+            if isRunning && !awaitingRebuiltCapture { capture.retryNow() }
             let connectedUS = MonotonicClock.nowUS
             encodeQueue.async { [weak self, weak activeTransport] in
                 guard let self, let activeTransport, self.sessionTransport === activeTransport else { return }
                 self.viewerConnectedUS = connectedUS
-                if let engine = HostControlDelivery.engine(current: self.engine,
-                                                           sessionTransport: self.sessionTransport,
-                                                           deliveredBy: activeTransport) {
+                if awaitingRebuiltCapture {
+                    self.lastFrame = nil
+                    self.frameWidth = 0
+                    self.frameHeight = 0
+                    self.engine = nil
+                    self.engineAwaitsFrame = activeTransport
+                    self.engineStartPending = true
+                    self.engineAwaitedSinceUS = MonotonicClock.nowUS
+                } else if let engine = HostControlDelivery.engine(current: self.engine,
+                                                                  sessionTransport: self.sessionTransport,
+                                                                  deliveredBy: activeTransport) {
                     let locked = self.isScreenLockedNow
                     engine.setHostNotice(self.effectiveHostNotice(locked: locked))
                     if locked {
@@ -3757,39 +4425,44 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
             }
             viewerConnectedAt = Date()
             phase = .viewerConnected
-            if let peer {
-                authorizedViewers.noteSeen(peer.fingerprint, kind: peer.isAgent ? .agent : .viewer,
-                                           address: activeTransport?.remoteAddress ?? "")
-                approvalsChanged()
-            }
+            authorizedViewers.noteSeen(peer.fingerprint, kind: peer.isAgent ? .agent : .viewer,
+                                       address: activeTransport.remoteAddress)
+            approvalsChanged()
             if isAgent { agentAudit.log("agent connected (\(sessionPeerSummary))") }
             onStatus(isAgent ? "agent connected" : "viewer connected")
         case .failed, .cancelled:
-            let reason = transport?.lastFailReason ?? ""
-            let closedCleanly = transport?.peerClosedCleanly ?? false
+            let closingTransport = transport
+            let closingID = closingTransport.map(ObjectIdentifier.init)
+            let reason = closingTransport?.lastFailReason ?? ""
+            let closedCleanly = closingTransport?.peerClosedCleanly ?? false
             let hadSession = viewerSessionLive
             let here = endedHere
             endedHere = false
             viewerSessionLive = false
+            disconnectingTransportID = nil
+            let meta = (disconnectingMeta?.id == closingID) ? disconnectingMeta : nil
+            disconnectingMeta = nil
             viewerConnectedAt = nil
-            if agentAccess.snapshot.agentActive { agentAudit.log("\(agentTag) disconnected") }
+            let wasAgentActive = meta?.agentActive ?? agentAccess.snapshot.agentActive
+            if wasAgentActive { agentAudit.log("\(meta?.agentTag ?? agentTag) disconnected") }
             // A headless agent leaving isn't the person walking away: no lock.
-            let agentLeft = agentAccess.sessionIsAgent
-            agentAccess.endSession()
+            let agentLeft = meta?.isSessionAgent
+                ?? closingID.map { agentAccess.isSessionAgent(for: $0) }
+                ?? agentAccess.sessionIsAgent
+            agentAccess.endSession(transportID: closingID)
             if isListening { phase = .listening }
             holdDisplayAwake(false)
             endSession()
             server?.resetSession()
             onStatus("viewer disconnected" + (reason.isEmpty ? "" : " — \(reason)"))
             // Decide after the engine has read everything that arrived: its
-            // VIEWER_BYE travels transport → encodeQueue → main, while this
-            // state came straight to main, so hop the same way to follow it.
+            // VIEWER_BYE recorded on `encodeQueue` ahead of `endSession()`'s
+            // cleanup block; consume that retiring transport's reason here.
             encodeQueue.async { [weak self] in
+                let bye = self?.viewerByeSlot.consume(for: closingID)
                 DispatchQueue.main.async {
                     // A viewer back meanwhile cancels both anyway.
                     guard let self, !self.viewerSessionLive else { return }
-                    let bye = self.viewerBye
-                    self.viewerBye = nil
                     let onPurpose = here || ViewerBye.leftOnPurpose(bye: bye, closedCleanly: closedCleanly)
                     if self.isRunning { self.scheduleDisplayRestore(clean: onPurpose) }
                     if self.isListening && hadSession && !agentLeft && !here {
@@ -3808,10 +4481,16 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     private func endSession() {
         viewerWantsDisplayList = false
         displaySwitchInProgress = false
+        disconnectingTransportID = nil
+        disconnectingMeta = nil
+        virtualDisplayRequestGen &+= 1
         tickTimer?.cancel()
         tickTimer = nil
         logInbox.endSession()
         let ending = transport
+        if let ending {
+            agentAccess.endSession(transportID: ObjectIdentifier(ending))
+        }
         transport = nil
         ending?.cancel() // no-op if it already ended
         encodeQueue.async { [weak self] in

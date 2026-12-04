@@ -162,7 +162,7 @@ struct ApprovedViewersView: View {
                     .help(QUICIdentity.keyString(entry.fingerprint))
             }
             Spacer(minLength: 8)
-            if isAgent {
+            if isAgent || entry.viewOnly {
                 Picker("Access", selection: Binding(
                     get: { entry.viewOnly },
                     set: { model.controller.setViewerViewOnly(entry.fingerprint, $0) })) {
@@ -216,7 +216,8 @@ extension AuthorizedViewers.Entry {
     }
 
     var symbol: String {
-        isAgent ? (viewOnly ? "eye" : "cursorarrow.rays") : "laptopcomputer"
+        if viewOnly { return "eye" }
+        return isAgent ? "cursorarrow.rays" : "laptopcomputer"
     }
 
     @MainActor func details(connected: Bool) -> String {

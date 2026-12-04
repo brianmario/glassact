@@ -14,6 +14,7 @@ import GlassActWire
     private final class Calls {
         var inputs: [Int] = []
         var clipboard = 0, text = 0, windowSelect = 0, windowControl: [UInt8] = [], uiTree = 0, agentState = 0, resize = 0
+        var viewerLog = 0, viewerInfo = 0
     }
 
     private func wire(_ host: HostEngine) -> Calls {
@@ -26,6 +27,8 @@ import GlassActWire
         host.onUITreeRequest = { _, _, _ in calls.uiTree += 1 }
         host.onAgentState = { _, _ in calls.agentState += 1 }
         host.onResizeRequested = { _, _, _, _ in calls.resize += 1 }
+        host.onViewerLog = { _, _, _, _ in calls.viewerLog += 1 }
+        host.onViewerInfo = { _ in calls.viewerInfo += 1 }
         return calls
     }
 
@@ -43,6 +46,8 @@ import GlassActWire
             .uiTreeRequest(requestID: 1, windowID: 0, maxNodes: 100),
             .agentState(active: true, label: "x"),
             .resize(mode: GeometryMode.virtualDisplay, width: 800, height: 600, scale: 2),
+            .viewerLog(name: "viewer.log", offset: 0, total: 3, data: [65, 66, 67]),
+            .viewerInfo(name: "MacBook"),
         ]
         for message in messages { host.handleControl(Data(message.encoded()), nowUS: nowUS) }
     }
@@ -53,9 +58,11 @@ import GlassActWire
         host.start(nowUS: 0)
         sendAll(host, nowUS: 500)
         #expect(calls.inputs == [3, 6], "only releases pass before the handshake")
-        #expect(calls.windowControl == [WindowAction.endSession], "ending the session always passes")
+        #expect(calls.windowControl.isEmpty, "endSession expands single-window capture and must wait for handshake")
         #expect(calls.clipboard == 0 && calls.text == 0 && calls.windowSelect == 0)
         #expect(calls.uiTree == 0 && calls.agentState == 0 && calls.resize == 0)
+        #expect(calls.viewerLog == 0)
+        #expect(calls.viewerInfo == 1, "VIEWER_INFO arrives right after a geometry HELLO_OK on normal first connections")
         #expect(!host.sessionOpen)
 
         let helloOK = ControlMessage.helloOK(ver: WireVersion.current, caps: 0, geoMode: 0,
@@ -64,9 +71,21 @@ import GlassActWire
         #expect(host.sessionOpen)
         sendAll(host, nowUS: 2_000)
         #expect(calls.inputs == [3, 6, 2, 3, 5, 6])
-        #expect(calls.windowControl == [WindowAction.endSession, 1, WindowAction.endSession])
+        #expect(calls.windowControl == [1, WindowAction.endSession])
         #expect(calls.clipboard == 1 && calls.text == 1 && calls.windowSelect == 1)
         #expect(calls.uiTree == 1 && calls.agentState == 1 && calls.resize == 1)
+        #expect(calls.viewerLog == 1 && calls.viewerInfo == 2)
+
+        // Spurious HELLO_OK while already running must be ignored (no failure, no resize).
+        let bogusVer = ControlMessage.helloOK(ver: 0x7F, caps: 0, geoMode: 0,
+                                              geoWidth: 0, geoHeight: 0, geoScale: 0)
+        let bogusGeo = ControlMessage.helloOK(ver: WireVersion.current, caps: 0,
+                                              geoMode: GeometryMode.virtualDisplay,
+                                              geoWidth: 800, geoHeight: 600, geoScale: 2)
+        host.handleControl(Data(bogusVer.encoded()), nowUS: 3_000)
+        host.handleControl(Data(bogusGeo.encoded()), nowUS: 3_100)
+        #expect(host.state == .running)
+        #expect(calls.resize == 1)
     }
 
     /// A geometry request in HELLO_OK holds the engine out of `.running`
@@ -80,7 +99,8 @@ import GlassActWire
         host.handleControl(Data(helloOK.encoded()), nowUS: 1_000)
         #expect(calls.resize == 1, "the handshake's own geometry request is answered")
         sendAll(host, nowUS: 2_000)
-        #expect(calls.inputs == [3, 6] && calls.clipboard == 0 && calls.resize == 1)
+        #expect(calls.inputs == [3, 6] && calls.clipboard == 0 && calls.resize == 1 && calls.viewerLog == 0)
+        #expect(calls.viewerInfo == 1, "device name sent immediately after geometry HELLO_OK must not be dropped")
     }
 
     /// An in-session rebuild (§4.10) carries the open session over, so input

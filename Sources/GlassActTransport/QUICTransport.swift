@@ -136,6 +136,10 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
     // Video stream (§3.7): opened lazily by the host on first sendVideo; the
     // viewer adopts the inbound stream whose first byte is the preamble.
     private var videoStreamID: UInt64?
+    /// `queue` only: set by `revokeMedia()` during local disconnect/revocation
+    /// grace so no further video or datagrams leave while a final control
+    /// close notice drains.
+    private var mediaRevoked = false
     private let pendingVideoBytesAtomic = Atomic<Int>(0)
     private let streamUnsentVideoAtomic = Atomic<Int>(0)
 
@@ -253,6 +257,10 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
         self.controlConn = conn
         self.oneConnection = oneConnection
         self.controlCleanup = cleanup
+        // Populate peerCertificate immediately so callers reading it right
+        // after `onTransport` (e.g., warm-capture engine creation before
+        // `start()`) never observe a transient nil.
+        self.peer.withLock { $0 = conn.peerCertificate }
     }
 
     /// Host side (server, `queue`): an establishing legacy session hands its
@@ -369,10 +377,34 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
             + streamUnsentVideoAtomic.load(ordering: .relaxed))
     }
 
+    /// Stops accepting or pacing new media (datagrams and video), drops queued
+    /// datagrams, and resets the video stream while leaving the control stream
+    /// open so a final close notice can drain before `cancel()`.
+    public func revokeMedia() {
+        queue.async { [self] in
+            guard !finished else { return }
+            mediaRevoked = true
+            for i in 0..<datagramRingCount {
+                datagramRing[(datagramRingHead + i) % Self.maxQueuedDatagrams] = nil
+            }
+            datagramRingHead = 0
+            datagramRingCount = 0
+            queuedDatagramBytesAtomic.store(0, ordering: .relaxed)
+            paceTimer?.cancel()
+            paceTimer = nil
+            if role == .host, let conn = controlConn, let vidID = videoStreamID {
+                videoStreamID = nil
+                streamUnsentVideoAtomic.store(0, ordering: .relaxed)
+                conn.resetStream(vidID, error: 1)
+                conn.flush()
+            }
+        }
+    }
+
     public func sendVideo(_ data: Data) {
         pendingVideoBytesAtomic.add(data.count, ordering: .relaxed)
         queue.async { [self] in
-            guard !finished, role == .host, let conn = controlConn else {
+            guard !finished, !mediaRevoked, role == .host, let conn = controlConn else {
                 pendingVideoBytesAtomic.subtract(data.count, ordering: .relaxed)
                 return
             }
@@ -442,7 +474,7 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
 
     /// `queue` only.
     private func enqueueDatagram(_ data: Data) {
-        guard !finished, datagramReady, activeDatagramConn != nil else { return }
+        guard !finished, !mediaRevoked, datagramReady, activeDatagramConn != nil else { return }
         if datagramRingCount == Self.maxQueuedDatagrams { // full: drop the oldest (INV-5)
             let dropped = datagramRing[datagramRingHead]!
             datagramRing[datagramRingHead] = nil
@@ -459,7 +491,7 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
     /// Releases queued datagrams as far as the token bucket and QUIC congestion
     /// window room (above the control-stream reserve) allow. `queue` only.
     private func pumpDatagrams() {
-        guard !finished, datagramRingCount > 0, let dgConn = activeDatagramConn else { return }
+        guard !finished, !mediaRevoked, datagramRingCount > 0, let dgConn = activeDatagramConn else { return }
         let now = DispatchTime.now().uptimeNanoseconds
         if paceRefillNS != 0 {
             let elapsed = min(now &- paceRefillNS, 1_000_000_000)
@@ -1419,14 +1451,26 @@ public final class QUICServer: @unchecked Sendable {
         return a == b
     }
 
-    private static func pairs(_ entry: ConnEntry, with transport: QUICTransport) -> Bool {
-        if sameHost(entry.conn.peerAddress.hostString, transport.remoteHostString) {
-            return true
+    /// Whether a legacy two-tunnel datagram connection or superseding control
+    /// dial belongs to the same peer. When client authentication is enabled (or
+    /// either side presents an authenticated key ID), matching requires equal
+    /// authenticated fingerprints so two approved peers behind the same NAT
+    /// never pair each other's control and datagram tunnels.
+    static func legacyPeerMatches(requireClientAuth: Bool, hostA: String, keyA: String?,
+                                  hostB: String, keyB: String?) -> Bool {
+        if requireClientAuth || keyA != nil || keyB != nil {
+            guard let keyA, let keyB else { return false }
+            return keyA == keyB
         }
-        if let key = transport.pairingKey, let peerKey = entry.conn.peerCertificate?.fingerprint {
-            return key == peerKey
-        }
-        return false
+        return sameHost(hostA, hostB)
+    }
+
+    private func pairs(_ entry: ConnEntry, with transport: QUICTransport) -> Bool {
+        Self.legacyPeerMatches(requireClientAuth: authorize != nil,
+                               hostA: entry.conn.peerAddress.hostString,
+                               keyA: entry.conn.peerCertificate?.fingerprint,
+                               hostB: transport.remoteHostString,
+                               keyB: transport.pairingKey)
     }
 
     private func adoptSession(_ entry: ConnEntry, oneConnection: Bool) {
@@ -1440,7 +1484,12 @@ public final class QUICServer: @unchecked Sendable {
                 return
             }
             quicDebug("server: newer dial supersedes a session still establishing")
-            if !oneConnection, Self.sameHost(current.remoteHostString, remoteHost) {
+            if !oneConnection,
+               Self.legacyPeerMatches(requireClientAuth: authorize != nil,
+                                      hostA: current.remoteHostString,
+                                      keyA: current.pairingKey,
+                                      hostB: remoteHost,
+                                      keyB: entry.conn.peerCertificate?.fingerprint) {
                 handoff = current.takeDatagramForHandoff()
             }
             current.cancel()
@@ -1456,7 +1505,7 @@ public final class QUICServer: @unchecked Sendable {
         }
 
         if !oneConnection {
-            if let pending = pendingDatagram, Self.pairs(pending, with: transport) {
+            if let pending = pendingDatagram, pairs(pending, with: transport) {
                 pendingDatagram = nil
                 if let (oldConn, oldCleanup) = handoff {
                     oldConn.closeAndFlush(app: true, error: 0)
@@ -1484,7 +1533,7 @@ public final class QUICServer: @unchecked Sendable {
 
     private func acceptEstablishedDatagram(_ entry: ConnEntry) {
         if let current, !current.isFinished, !current.isEstablished, !current.oneConnection,
-           Self.pairs(entry, with: current) {
+           pairs(entry, with: current) {
             quicDebug("server: legacy datagram tunnel paired")
             fastDatagramCID = entry.conn.localCID64
             fastDatagramConn = entry.conn

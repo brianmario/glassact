@@ -46,6 +46,9 @@ public final class ScreenCapture<Backend: CaptureBackend>: @unchecked Sendable {
     public var onStatus: (String) -> Void = { _ in }
     /// Main thread.
     public var onEvent: (Event) -> Void = { _ in }
+    /// Main thread: fires whenever `isCapturing` transitions between `true` and
+    /// `false` (stream adopted, restarted, stopped, stalled, or taken away by the system).
+    public var onCapturingChanged: (Bool) -> Void = { _ in }
     /// What recovery captures; asked on every attempt (main thread).
     public var target: () -> CaptureTarget = { .display(CGMainDisplayID()) }
 
@@ -63,7 +66,12 @@ public final class ScreenCapture<Backend: CaptureBackend>: @unchecked Sendable {
     private let sleep: @Sendable (Double) async -> Void
     /// What streams are built with; recovery reuses it.
     private var settings: CaptureSettings?
-    private var stream: Backend.Stream?
+    private var stream: Backend.Stream? {
+        didSet {
+            let now = stream != nil
+            if now != (oldValue != nil) { onCapturingChanged(now) }
+        }
+    }
     /// Which stream `stream` is, for telling a stop report from a
     /// superseded one.
     private var streamToken = 0
