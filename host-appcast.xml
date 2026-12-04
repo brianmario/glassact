@@ -3,14 +3,14 @@
     <channel>
         <title>Glass Act Host</title>
         <item>
-            <title>26.12.1</title>
-            <pubDate>Thu, 03 Dec 2026 21:35:24 +0000</pubDate>
+            <title>26.12.2</title>
+            <pubDate>Fri, 04 Dec 2026 18:22:20 +0000</pubDate>
             <link>https://github.com/brianmario/glassact</link>
-            <sparkle:fullReleaseNotesLink>https://github.com/brianmario/glassact/releases/tag/v26.12.1</sparkle:fullReleaseNotesLink>
-            <sparkle:version>202612032126</sparkle:version>
-            <sparkle:shortVersionString>26.12.1</sparkle:shortVersionString>
+            <sparkle:fullReleaseNotesLink>https://github.com/brianmario/glassact/releases/tag/v26.12.2</sparkle:fullReleaseNotesLink>
+            <sparkle:version>202612041812</sparkle:version>
+            <sparkle:shortVersionString>26.12.2</sparkle:shortVersionString>
             <sparkle:minimumSystemVersion>14.4</sparkle:minimumSystemVersion>
-            <enclosure url="https://github.com/brianmario/glassact/releases/download/v26.12.1/Glass-Act-Host-26.12.1.zip" length="9922605" type="application/octet-stream" sparkle:edSignature="9qZgvuOBVkPwXvrLw4DltJ+g+acFDbOB+VTJZEbwg73rs//KlV9RTLx3cbTn5W2gtSeYaPNE7NWMtXgkvBgvCg==" />
+            <enclosure url="https://github.com/brianmario/glassact/releases/download/v26.12.2/Glass-Act-Host-26.12.2.zip" length="10204288" type="application/octet-stream" sparkle:edSignature="zFHII/BaWMedoE+pjgluxAY68vR0S2HPwMVV1qIRYBPr4rtxExQhQDJNhpfU0q6J80FUwMnrsNFry62vo7vVCg==" />
         </item>
     </channel>
 </rss>
