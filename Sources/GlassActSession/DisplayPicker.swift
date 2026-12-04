@@ -50,6 +50,17 @@ public struct DisplayPicker: Equatable, Sendable {
     /// The picker shows: picking can work and there's more than one display to pick.
     public var isVisible: Bool { wantsList && displays.count >= 2 }
 
+    /// The physical display currently shared, if known from the host's list.
+    public var shownDisplay: WireDisplay? {
+        if shownID != 0, let match = displays.first(where: { $0.displayID == shownID }) {
+            return match
+        }
+        if let flagged = displays.first(where: \.isShown) {
+            return flagged
+        }
+        return displays.count == 1 ? displays.first : nil
+    }
+
     public var items: [Item] {
         var seen: [String: Int] = [:]
         let named = displays.map { d -> String in

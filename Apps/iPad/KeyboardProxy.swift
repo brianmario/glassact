@@ -15,6 +15,8 @@ final class KeyboardProxy: UIView, UIKeyInput {
     var onKey: ((UInt16, Bool, UInt32) -> Void)?
     /// Hardware presses: (presses, down) → whether they were handled.
     var onPresses: ((Set<UIPress>, Bool) -> Bool)?
+    /// Fired when the person explicitly taps Hide Keyboard in the accessory bar.
+    var onUserDismiss: (() -> Void)?
 
     private lazy var bar = KeyBar { [weak self] action in self?.perform(action) }
     private var latched: KeyMap.Modifier = []
@@ -103,6 +105,7 @@ final class KeyboardProxy: UIView, UIKeyInput {
             if latched.contains(modifier) { latched.remove(modifier) } else { latched.insert(modifier) }
             bar.show(latched: latched)
         case .dismiss:
+            onUserDismiss?()
             resignFirstResponder()
         }
         UIImpactFeedbackGenerator(style: .light).impactOccurred(intensity: 0.6)

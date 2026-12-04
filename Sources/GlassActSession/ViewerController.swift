@@ -248,14 +248,41 @@ public final class ViewerController: @unchecked Sendable {
 
     /// Handshake geometry (main thread → engine queue, BEFORE HELLO lands).
     public func setRequestedGeometry(mode: UInt8, widthPoints: Int, heightPoints: Int, scale: Int) {
+        updateRequestedVirtualDisplaySize(mode: mode, widthPoints: widthPoints, heightPoints: heightPoints)
         session.setRequestedGeometry(mode: mode, widthPoints: widthPoints, heightPoints: heightPoints, scale: scale)
         noteGeometryRequest(mode)
     }
 
     /// RESIZE request (main thread → engine queue).
     public func requestResize(mode: UInt8, widthPoints: Int, heightPoints: Int, scale: Int) {
+        updateRequestedVirtualDisplaySize(mode: mode, widthPoints: widthPoints, heightPoints: heightPoints)
         session.requestResize(mode: mode, widthPoints: widthPoints, heightPoints: heightPoints, scale: scale)
         noteGeometryRequest(mode)
+    }
+
+    /// Point size of the requested virtual display, when `GeometryMode.virtualDisplay` is active
+    /// (main thread). Used as fallback global bounds for `TEXT_FOCUS` when `DISPLAY_LIST` isn't
+    /// active in virtual-display mode.
+    public private(set) var requestedVirtualDisplayPointSize: CGSize?
+
+    private func updateRequestedVirtualDisplaySize(mode: UInt8, widthPoints: Int, heightPoints: Int) {
+        if mode == GeometryMode.virtualDisplay, widthPoints > 0, heightPoints > 0 {
+            requestedVirtualDisplayPointSize = CGSize(width: widthPoints, height: heightPoints)
+        } else {
+            requestedVirtualDisplayPointSize = nil
+        }
+    }
+
+    /// Best known global-point bounds of the display currently shared (main thread), for
+    /// mapping `TEXT_FOCUS` coordinates onto the canvas.
+    public var sharedDisplayPointBounds: CGRect? {
+        if let d = displayPicker.shownDisplay, d.width > 0, d.height > 0 {
+            return CGRect(x: Int(d.x), y: Int(d.y), width: Int(d.width), height: Int(d.height))
+        }
+        if let size = requestedVirtualDisplayPointSize, size.width > 0, size.height > 0 {
+            return CGRect(origin: .zero, size: size)
+        }
+        return nil
     }
 
     /// Main thread: a geometry that lets a pick take effect asks for the list, if it hasn't one.
@@ -421,6 +448,12 @@ public final class ViewerController: @unchecked Sendable {
     public func sendUnlockPassword(_ bytes: [UInt8]) {
         session.sendUnlockType(bytes)
     }
+
+    /// Remote unlock (§4.10): send a `SecretBytes` password without intermediate
+    /// `[UInt8]` copies; `secret` is wiped in place once queued onto the transport.
+    public func sendUnlockPassword(_ secret: SecretBytes) {
+        session.sendUnlockType(secret)
+    }
     /// A screen choice is waiting for its answer.
     public func displaySelectPending() -> Bool { session.displaySelectPending() }
     /// 0 = ask for the list; else share that screen,
@@ -501,6 +534,7 @@ public final class ViewerController: @unchecked Sendable {
             DispatchQueue.main.async { [weak self] in // nothing to pick until the next session's list
                 guard let self else { return }
                 self.sessionRunning = false
+                self.requestedVirtualDisplayPointSize = nil
                 self.displayPicker.sessionEnded()
                 self.onDisplayPickerChanged?()
             }

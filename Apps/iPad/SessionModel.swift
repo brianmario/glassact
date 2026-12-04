@@ -136,6 +136,7 @@ final class SessionModel {
 
     var signInUser = ""
     var signInPassword = ""
+    var signInSaveUnlockPassword = false
     var signInError: String?
     var signInBusy = false
     var canSignIn: Bool {
@@ -151,8 +152,16 @@ final class SessionModel {
     private(set) var gridGeneration = 0
     /// What the host says is wrong with its screen (HOST_NOTICE), if anything.
     private(set) var hostNotice: String?
-    /// Display choice (§4.10): the Mac's displays, for the controls' Displays menu.
+    /// Display choice (§4.10): the Mac's displays, for the controls' Displays popover.
     private(set) var displayPicker = DisplayPicker()
+    /// Overview snapshots (§4.10): cached WebP/AVIF/JPEG stills for the Displays popover.
+    private(set) var displaySnapshotCache = DisplaySnapshotCache()
+    private(set) var decodedDisplayImages: [UInt32: CGImage] = [:]
+    /// Remote unlock (§4.10): lock state, capability, and live feedback.
+    private(set) var unlockState = RemoteUnlockState()
+    private(set) var hasSavedUnlockPassword = false
+    private(set) var isAuthenticatingUnlock = false
+    var showingUnlockSheet = false
     /// "4.2 Mbps · 60 fps (HEVC)", refreshed while the session runs.
     private(set) var throughput: String?
     /// The picture's area, in points, and the screen's scale: the geometry
@@ -170,6 +179,13 @@ final class SessionModel {
     private var trustingOnFirstUse = false
     private var askedHowToJoin = false
     private var signInGeneration = 0
+    private var pendingSignInSecret: SecretBytes?
+    private var pendingUnlockSaveSecret: SecretBytes?
+    private var pendingUnlockSaveFingerprint: String?
+    private var pendingUnlockSaveTimer: Timer?
+    private var unlockSendTimeoutWork: DispatchWorkItem?
+    private var snapshotDecodeGenerations: [UInt32: Int] = [:]
+    private var snapshotRefreshTimeout: DispatchWorkItem?
     private var reconnect = ReconnectPolicy()
     private var approvalWaitStarted: Date?
     private static let approvalWaitLimit: TimeInterval = 180
@@ -330,6 +346,7 @@ final class SessionModel {
             for entry in knownHosts.all where entry.fingerprint == fp {
                 try? knownHosts.forget(key: entry.key)
             }
+            HostUnlockCredentials.deletePassword(forFingerprint: fp)
         }
     }
 
@@ -406,14 +423,11 @@ final class SessionModel {
         }
         controller.onHostNotice = { [weak self, weak controller] code in
             guard let self, let controller, self.controller === controller else { return }
-            switch code {
-            case HostNotice.sessionOffScreen:
-                self.hostNotice = "This Mac switched to another user, so its screen can’t be shared right now."
-            case HostNotice.none, HostNotice.screenLocked:
-                self.hostNotice = nil
-            default:
-                break
-            }
+            self.handleHostNotice(code)
+        }
+        controller.onUnlockState = { [weak self, weak controller] state in
+            guard let self, let controller, self.controller === controller else { return }
+            self.handleUnlockState(state)
         }
         controller.onGeometryChanged = { [weak self, weak controller] _, _ in
             guard let self, let controller, self.controller === controller,
@@ -424,7 +438,14 @@ final class SessionModel {
         controller.onDisplayPickerChanged = { [weak self, weak controller] in
             guard let self, let controller, self.controller === controller else { return }
             self.displayPicker = controller.displayPicker
+            self.syncDisplaySnapshots(with: controller.displayPicker.displays)
         }
+        controller.onDisplaySnapshot = { [weak self, weak controller] snapshot in
+            guard let self, let controller, self.controller === controller else { return }
+            self.receiveDisplaySnapshot(snapshot)
+        }
+        resetRemoteUnlockState()
+        clearDisplaySnapshots()
         controller.setQualityPrefs(floor: sessionSettings.qualityFloor,
                                    motionPreference: sessionSettings.motionPreference)
         self.controller = controller
@@ -509,6 +530,7 @@ final class SessionModel {
                 self.sessionName = saved.name
             }
             self.scheduleThumbnailCapture()
+            self.refreshSavedUnlockPassword()
             SessionLog.shared.write("presenting", "canvas=\(grid.width)x\(grid.height)")
             self.startThroughput()
         }
@@ -559,6 +581,247 @@ final class SessionModel {
     /// Show another of the Mac's displays (the host answers; the menu follows its answer).
     func selectDisplay(_ id: UInt32) { controller?.selectDisplay(id) }
 
+    /// Ask the host for fresh display overview stills (DISPLAY_SNAPSHOT_REQUEST 0x65).
+    func requestDisplaySnapshots() {
+        guard !unlockState.isHostScreenLocked, !displayPicker.displays.isEmpty else { return }
+        displaySnapshotCache.beginRefresh(for: displayPicker.displays.map(\.displayID))
+        controller?.requestDisplaySnapshots(maxSide: 640)
+        snapshotRefreshTimeout?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated { self?.displaySnapshotCache.finishRefresh() }
+        }
+        snapshotRefreshTimeout = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.5, execute: work)
+    }
+
+    private func syncDisplaySnapshots(with displays: [WireDisplay]) {
+        let oldEntries = displaySnapshotCache.entries
+        displaySnapshotCache.sync(with: displays)
+        let validIDs = Set(displays.map(\.displayID))
+        for id in Array(decodedDisplayImages.keys) where !validIDs.contains(id) {
+            decodedDisplayImages.removeValue(forKey: id)
+            snapshotDecodeGenerations.removeValue(forKey: id)
+        }
+        for (id, entry) in displaySnapshotCache.entries where oldEntries[id] != entry {
+            decodeDisplaySnapshotInBackground(displayID: id, bytes: entry.bytes, format: entry.format)
+        }
+    }
+
+    private func receiveDisplaySnapshot(_ snapshot: WireDisplaySnapshot) {
+        displaySnapshotCache.record(snapshot)
+        if !displaySnapshotCache.isRefreshing {
+            snapshotRefreshTimeout?.cancel()
+            snapshotRefreshTimeout = nil
+        }
+        guard let entry = displaySnapshotCache.entries[snapshot.displayID] else { return }
+        decodeDisplaySnapshotInBackground(displayID: snapshot.displayID, bytes: entry.bytes, format: entry.format)
+    }
+
+    private func decodeDisplaySnapshotInBackground(displayID: UInt32, bytes: [UInt8], format: UInt8) {
+        let gen = (snapshotDecodeGenerations[displayID] ?? 0) &+ 1
+        snapshotDecodeGenerations[displayID] = gen
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let image = DisplaySnapshotImage.decodeCGImage(bytes: bytes, format: format)
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard let self, self.snapshotDecodeGenerations[displayID] == gen else { return }
+                    if let image {
+                        self.decodedDisplayImages[displayID] = image
+                    }
+                }
+            }
+        }
+    }
+
+    private func clearDisplaySnapshots() {
+        snapshotRefreshTimeout?.cancel()
+        snapshotRefreshTimeout = nil
+        displaySnapshotCache.clear()
+        decodedDisplayImages.removeAll()
+        snapshotDecodeGenerations.removeAll()
+    }
+
+    // MARK: - Remote Unlock (§4.10)
+
+    var activeHostFingerprint: String? {
+        controller?.observedHostFingerprint ?? (dialPin.isEmpty ? nil : dialPin)
+    }
+
+    var canSaveUnlockPassword: Bool {
+        HostUnlockCredentials.isAvailable
+            && HostUnlockCredentials.accountKey(forFingerprint: activeHostFingerprint) != nil
+    }
+
+    var unlockBiometry: HostUnlockCredentials.BiometryKind {
+        HostUnlockCredentials.currentBiometryKind()
+    }
+
+    var isUnlockBusy: Bool {
+        unlockState.isSending || isAuthenticatingUnlock
+    }
+
+    func refreshSavedUnlockPassword() {
+        hasSavedUnlockPassword = HostUnlockCredentials.hasSavedPassword(forFingerprint: activeHostFingerprint)
+    }
+
+    func submitUnlockPassword(_ password: String, saveInKeychain: Bool) {
+        guard let controller else { return }
+        switch HostUnlockCredentials.secretBytes(fromPassword: password) {
+        case let .failure(err):
+            unlockState.showError(err.userMessage)
+            UINotificationFeedbackGenerator().notificationOccurred(.error)
+        case let .success(sendSecret):
+            clearPendingUnlockSave()
+            if saveInKeychain, let fp = HostUnlockCredentials.accountKey(forFingerprint: activeHostFingerprint) {
+                let saveCopy = sendSecret.withUnsafeBytes { SecretBytes(copying: $0) }
+                pendingUnlockSaveSecret = saveCopy
+                pendingUnlockSaveFingerprint = fp
+            }
+            sendUnlockSecret(sendSecret, via: controller)
+        }
+    }
+
+    func unlockWithSavedPassword() {
+        guard let controller, !isUnlockBusy else { return }
+        guard let normalized = HostUnlockCredentials.accountKey(forFingerprint: activeHostFingerprint) else {
+            unlockState.showError(HostUnlockCredentials.Failure.invalidHostKey.userMessage ?? "Host key unavailable.")
+            return
+        }
+        isAuthenticatingUnlock = true
+        unlockState.clearFeedback()
+        let name = sessionName.isEmpty ? "your Mac" : sessionName
+        HostUnlockCredentials.loadPassword(forFingerprint: normalized, reason: "Unlock “\(name)”") { [weak self, weak controller] result in
+            guard let self else { return }
+            self.isAuthenticatingUnlock = false
+            guard let controller, self.controller === controller else {
+                if case let .success(secret) = result { secret.wipe() }
+                return
+            }
+            switch result {
+            case let .success(secret):
+                guard self.unlockState.canShowUnlockBanner else {
+                    secret.wipe()
+                    return
+                }
+                self.clearPendingUnlockSave()
+                self.sendUnlockSecret(secret, via: controller)
+            case .failure(.cancelled):
+                break
+            case let .failure(err):
+                if err == .notFound { self.refreshSavedUnlockPassword() }
+                if let msg = err.userMessage {
+                    self.unlockState.showError(msg)
+                    UINotificationFeedbackGenerator().notificationOccurred(.error)
+                }
+            }
+        }
+    }
+
+    func removeSavedUnlockPassword() {
+        HostUnlockCredentials.deletePassword(forFingerprint: activeHostFingerprint)
+        refreshSavedUnlockPassword()
+    }
+
+    private func sendUnlockSecret(_ secret: SecretBytes, via controller: ViewerController) {
+        unlockState.beginSend()
+        controller.sendUnlockPassword(secret)
+        unlockSendTimeoutWork?.cancel()
+        let timeout = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.clearPendingUnlockSave()
+                self.unlockState.sendTimedOut()
+            }
+        }
+        unlockSendTimeoutWork = timeout
+        DispatchQueue.main.asyncAfter(deadline: .now() + 12, execute: timeout)
+    }
+
+    private func handleHostNotice(_ code: UInt8) {
+        switch code {
+        case HostNotice.sessionOffScreen:
+            hostNotice = "This Mac switched to another user, so its screen can’t be shared right now."
+        case HostNotice.none, HostNotice.screenLocked:
+            hostNotice = nil
+        default:
+            return
+        }
+        let unlocked = unlockState.receivedHostNotice(code)
+        if code == HostNotice.screenLocked {
+            snapshotRefreshTimeout?.cancel()
+            snapshotRefreshTimeout = nil
+            displaySnapshotCache.finishRefresh()
+            refreshSavedUnlockPassword()
+        } else if unlocked {
+            unlockSendTimeoutWork?.cancel()
+            unlockSendTimeoutWork = nil
+            if let secret = pendingUnlockSaveSecret, let fp = pendingUnlockSaveFingerprint {
+                if case let .failure(err) = HostUnlockCredentials.savePassword(secret, forFingerprint: fp) {
+                    note("remote unlock password not saved: \(err)")
+                } else {
+                    note("saved remote unlock password in Keychain after confirmed unlock")
+                }
+            }
+            clearPendingUnlockSave()
+            showingUnlockSheet = false
+            refreshSavedUnlockPassword()
+            UINotificationFeedbackGenerator().notificationOccurred(.success)
+        } else if code == HostNotice.sessionOffScreen {
+            clearPendingUnlockSave()
+            showingUnlockSheet = false
+        }
+    }
+
+    private func handleUnlockState(_ state: UInt8) {
+        let outcome = unlockState.receivedUnlockState(state)
+        switch outcome {
+        case .available:
+            note("remote unlock is available for this session")
+            refreshSavedUnlockPassword()
+        case .typed:
+            unlockSendTimeoutWork?.cancel()
+            unlockSendTimeoutWork = nil
+            note("remote unlock password typed on host")
+            if pendingUnlockSaveSecret != nil {
+                pendingUnlockSaveTimer?.invalidate()
+                pendingUnlockSaveTimer = Timer.scheduledTimer(withTimeInterval: 8, repeats: false) { [weak self] _ in
+                    MainActor.assumeIsolated { self?.clearPendingUnlockSave() }
+                }
+            }
+        case .notLocked:
+            unlockSendTimeoutWork?.cancel()
+            unlockSendTimeoutWork = nil
+            clearPendingUnlockSave()
+            showingUnlockSheet = false
+        case .failed:
+            unlockSendTimeoutWork?.cancel()
+            unlockSendTimeoutWork = nil
+            clearPendingUnlockSave()
+            UINotificationFeedbackGenerator().notificationOccurred(.error)
+            note("remote unlock refused or not ready on host")
+        case .ignored:
+            break
+        }
+    }
+
+    private func clearPendingUnlockSave() {
+        pendingUnlockSaveTimer?.invalidate()
+        pendingUnlockSaveTimer = nil
+        pendingUnlockSaveSecret?.wipe()
+        pendingUnlockSaveSecret = nil
+        pendingUnlockSaveFingerprint = nil
+    }
+
+    private func resetRemoteUnlockState() {
+        clearPendingUnlockSave()
+        unlockSendTimeoutWork?.cancel()
+        unlockSendTimeoutWork = nil
+        unlockState.sessionEnded()
+        hasSavedUnlockPassword = false
+        isAuthenticatingUnlock = false
+        showingUnlockSheet = false
+    }
+
     func disconnect() {
         guard controller != nil else { return }
         note("disconnected by the user")
@@ -592,12 +855,17 @@ final class SessionModel {
         grid = nil
         hostNotice = nil
         displayPicker = DisplayPicker()
+        clearDisplaySnapshots()
+        resetRemoteUnlockState()
         throughput = nil
         reconnect.reset()
         approvalWaitStarted = nil
         askedHowToJoin = false
         signInGeneration += 1
+        pendingSignInSecret?.wipe()
+        pendingSignInSecret = nil
         signInPassword = ""
+        signInSaveUnlockPassword = false
         signInError = nil
         signInBusy = false
         connectHint = nil
@@ -702,6 +970,9 @@ final class SessionModel {
 
     func forgetSavedKey() {
         guard let port = UInt16(port.trimmingCharacters(in: .whitespaces)) else { return }
+        if let fp = knownHosts.fingerprint(host: trimmedHost, port: port) {
+            HostUnlockCredentials.deletePassword(forFingerprint: fp)
+        }
         try? knownHosts.forget(host: trimmedHost, port: port)
         notice = .init(kind: .info, title: "Saved key forgotten",
                        text: "Connect again to trust the Mac’s new key, then check the code it shows matches.")
@@ -745,7 +1016,10 @@ final class SessionModel {
         switch outcome.response?.status {
         case .signInAvailable?:
             signInPin = dialPin.isEmpty ? (outcome.hostFingerprint ?? pin) : dialPin
+            pendingSignInSecret?.wipe()
+            pendingSignInSecret = nil
             signInPassword = ""
+            signInSaveUnlockPassword = false
             signInError = nil
             phase = .signingIn
         case .approved?:
@@ -767,8 +1041,15 @@ final class SessionModel {
         guard canSignIn else { return }
         let generation = signInGeneration
         let pin = signInPin
+        let password = signInPassword
         let request = SignInRequest(op: .signIn, user: signInUser.trimmingCharacters(in: .whitespaces),
-                                    password: signInPassword, device: Self.deviceName)
+                                    password: password, device: Self.deviceName)
+        pendingSignInSecret?.wipe()
+        if signInSaveUnlockPassword, case let .success(secret) = HostUnlockCredentials.secretBytes(fromPassword: password) {
+            pendingSignInSecret = secret
+        } else {
+            pendingSignInSecret = nil
+        }
         signInPassword = ""
         signInBusy = true
         signInError = nil
@@ -785,6 +1066,9 @@ final class SessionModel {
     }
 
     private func handleSignIn(_ outcome: SignInClient.Outcome, pin: String) {
+        let signInSecret = pendingSignInSecret
+        pendingSignInSecret = nil
+        defer { signInSecret?.wipe() }
         signInBusy = false
         note("sign in: \(outcome.response.map { "\($0.status)" } ?? "no answer (\(outcome.error ?? "?"))")")
         if outcome.hostKeyMismatch, let presented = outcome.hostFingerprint {
@@ -792,9 +1076,18 @@ final class SessionModel {
         }
         switch outcome.response?.status {
         case .approved?:
+            let verifiedKey = outcome.hostFingerprint ?? (pin.isEmpty ? nil : pin)
             if trustingOnFirstUse, let key = outcome.hostFingerprint {
                 try? knownHosts.remember(host: dialHost, port: dialPort, fingerprint: key)
             }
+            if let signInSecret, let verifiedKey {
+                if case let .failure(err) = HostUnlockCredentials.savePassword(signInSecret, forFingerprint: verifiedKey) {
+                    note("remote unlock password not saved: \(err)")
+                } else {
+                    note("saved remote unlock password in Keychain")
+                }
+            }
+            signInSaveUnlockPassword = false
             UINotificationFeedbackGenerator().notificationOccurred(.success)
             phase = .connecting
             reconnect.reset()

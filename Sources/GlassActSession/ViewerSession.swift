@@ -372,6 +372,15 @@ public final class ViewerSession: @unchecked Sendable {
         queue.async { [weak self] in self?.engine.sendUnlockType(bytes) }
     }
 
+    /// Remote unlock (§4.10): send a `SecretBytes` password without intermediate `[UInt8]`
+    /// copies, wiping `secret` in place once queued onto the transport.
+    public func sendUnlockType(_ secret: SecretBytes) {
+        queue.async { [weak self] in
+            defer { secret.wipe() }
+            self?.engine.sendUnlockType(secret)
+        }
+    }
+
     /// Share this screen (0 = just send the
     /// list); with a point, the host places the pointer there (global points).
     /// A real screen choice is serialized: while one waits for its
