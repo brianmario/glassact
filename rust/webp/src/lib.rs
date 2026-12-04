@@ -5,6 +5,9 @@
 
 pub mod bitreader;
 pub mod riff;
+pub mod simd_vp8_filter;
+pub mod simd_vp8_yuv;
+pub mod simd_vp8l;
 pub mod vp8;
 pub mod vp8_bool;
 pub mod vp8_dsp;
@@ -72,9 +75,7 @@ pub fn probe(data: &[u8]) -> Result<Features> {
     match parsed.stream {
         riff::Stream::Lossless(payload) => {
             let hdr = vp8l::parse_header(payload)?;
-            if parsed.is_extended
-                && (hdr.width != parsed.canvas_width || hdr.height != parsed.canvas_height)
-            {
+            if parsed.is_extended && (hdr.width != parsed.canvas_width || hdr.height != parsed.canvas_height) {
                 return Err(Error::InvalidHeader);
             }
             Ok(Features {
@@ -87,9 +88,7 @@ pub fn probe(data: &[u8]) -> Result<Features> {
         }
         riff::Stream::Lossy { payload, alpha } => {
             let hdr = vp8::parse_header(payload)?;
-            if parsed.is_extended
-                && (hdr.width != parsed.canvas_width || hdr.height != parsed.canvas_height)
-            {
+            if parsed.is_extended && (hdr.width != parsed.canvas_width || hdr.height != parsed.canvas_height) {
                 return Err(Error::InvalidHeader);
             }
             Ok(Features {
@@ -169,9 +168,7 @@ impl Decoder {
         if parsed.has_animation {
             return Err(Error::Unsupported);
         }
-        if parsed.is_extended
-            && (parsed.canvas_width != expected_width || parsed.canvas_height != expected_height)
-        {
+        if parsed.is_extended && (parsed.canvas_width != expected_width || parsed.canvas_height != expected_height) {
             return Err(Error::DimensionMismatch);
         }
 
@@ -192,8 +189,9 @@ impl Decoder {
                 if hdr.width != expected_width || hdr.height != expected_height {
                     return Err(Error::DimensionMismatch);
                 }
-                self.vp8.decode_to_bgra(payload, &mut dst[..needed])?;
-                if let Some(alpha_chunk) = alpha {
+                // Decode & validate optional ALPH before writing to `dst` so failures
+                // stay atomic and alpha fuses directly into the YUV->BGRA store pass.
+                let alpha_slice = if let Some(alpha_chunk) = alpha {
                     decode_alpha_chunk(
                         alpha_chunk,
                         expected_width,
@@ -201,17 +199,11 @@ impl Decoder {
                         &mut self.vp8l,
                         &mut self.alpha_scratch,
                     )?;
-                    // Copy decoded alpha plane into BGRA byte 3.
-                    let out = &mut dst[..needed];
-                    for (px, &a) in out
-                        .as_chunks_mut::<4>()
-                        .0
-                        .iter_mut()
-                        .zip(self.alpha_scratch[..pixels].iter())
-                    {
-                        px[3] = a;
-                    }
-                }
+                    Some(&self.alpha_scratch[..pixels])
+                } else {
+                    None
+                };
+                self.vp8.decode_to_bgra(payload, alpha_slice, &mut dst[..needed])?;
                 Ok(needed)
             }
         }

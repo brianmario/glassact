@@ -11,10 +11,7 @@ const MAX_CHUNK_PAYLOAD: usize = (1usize << 31) - 10;
 
 pub enum Stream<'a> {
     Lossless(&'a [u8]),
-    Lossy {
-        payload: &'a [u8],
-        alpha: Option<&'a [u8]>,
-    },
+    Lossy { payload: &'a [u8], alpha: Option<&'a [u8]> },
 }
 
 pub struct Container<'a> {
@@ -71,9 +68,7 @@ pub fn parse_container(data: &[u8]) -> Result<Container<'_>> {
         if chunk_size > MAX_CHUNK_PAYLOAD {
             return Err(Error::InvalidHeader);
         }
-        let payload_end = CHUNK_HEADER_SIZE
-            .checked_add(chunk_size)
-            .ok_or(Error::InvalidHeader)?;
+        let payload_end = CHUNK_HEADER_SIZE.checked_add(chunk_size).ok_or(Error::InvalidHeader)?;
         if payload_end > body.len() {
             return Err(Error::Truncated);
         }
@@ -96,10 +91,7 @@ pub fn parse_container(data: &[u8]) -> Result<Container<'_>> {
                 canvas_height: 0,
                 has_alpha: false,
                 has_animation: false,
-                stream: Stream::Lossy {
-                    payload,
-                    alpha: None,
-                },
+                stream: Stream::Lossy { payload, alpha: None },
             });
         }
         if tag == b"VP8X" {
@@ -165,10 +157,7 @@ pub fn parse_container(data: &[u8]) -> Result<Container<'_>> {
                         canvas_height,
                         has_alpha: alpha.is_some(),
                         has_animation: false,
-                        stream: Stream::Lossy {
-                            payload: cdata,
-                            alpha,
-                        },
+                        stream: Stream::Lossy { payload: cdata, alpha },
                     });
                 }
                 if ctag == b"ALPH" {

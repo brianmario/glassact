@@ -2,6 +2,7 @@
 
 use core::ffi::c_int;
 use core::slice;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use crate::{Decoder, Format, probe};
 
@@ -24,9 +25,7 @@ pub struct GWebPFeatures {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn gwebp_decoder_new() -> *mut GWebPDecoder {
-    Box::into_raw(Box::new(GWebPDecoder {
-        inner: Decoder::new(),
-    }))
+    Box::into_raw(Box::new(GWebPDecoder { inner: Decoder::new() }))
 }
 
 /// # Safety
@@ -44,17 +43,13 @@ pub unsafe extern "C" fn gwebp_decoder_free(dec: *mut GWebPDecoder) {
 /// # Safety
 /// `src` must be valid for `src_len` bytes and `out` must be a valid writable pointer.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn gwebp_probe(
-    src: *const u8,
-    src_len: usize,
-    out: *mut GWebPFeatures,
-) -> c_int {
+pub unsafe extern "C" fn gwebp_probe(src: *const u8, src_len: usize, out: *mut GWebPFeatures) -> c_int {
     if src.is_null() || out.is_null() || src_len == 0 {
         return 0;
     }
     // SAFETY: caller guarantees `src` is valid for `src_len` bytes.
     let data = unsafe { slice::from_raw_parts(src, src_len) };
-    let Ok(f) = probe(data) else {
+    let Ok(Ok(f)) = catch_unwind(AssertUnwindSafe(|| probe(data))) else {
         return 0;
     };
     let fmt = match f.format {
@@ -99,10 +94,13 @@ pub unsafe extern "C" fn gwebp_decode_bgra(
     let decoder = unsafe { &mut (*dec).inner };
     let input = unsafe { slice::from_raw_parts(src, src_len) };
     let output = unsafe { slice::from_raw_parts_mut(dst, dst_len) };
-    let res = if require_lossless != 0 {
-        decoder.decode_lossless_bgra(input, expected_width, expected_height, output)
-    } else {
-        decoder.decode_bgra(input, expected_width, expected_height, output)
-    };
-    res.unwrap_or(0)
+    catch_unwind(AssertUnwindSafe(|| {
+        if require_lossless != 0 {
+            decoder.decode_lossless_bgra(input, expected_width, expected_height, output)
+        } else {
+            decoder.decode_bgra(input, expected_width, expected_height, output)
+        }
+        .unwrap_or(0)
+    }))
+    .unwrap_or(0)
 }

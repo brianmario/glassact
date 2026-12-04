@@ -1,6 +1,11 @@
 //! VP8 in-loop deblocking filters — normal and simple (RFC 6386 §15).
+//!
+//! Dispatches to 16-wide NEON/SSE2 kernels in `simd_vp8_filter.rs` while keeping
+//! scalar reference implementations for verification.
 
 #![forbid(unsafe_code)]
+
+use crate::simd_vp8_filter;
 
 #[derive(Clone, Copy, Default)]
 pub struct FilterParams {
@@ -113,7 +118,14 @@ fn needs_filter_normal(plane: &[u8], pos: usize, step: usize, thresh2: i32, ithr
         && (q1 - q0).abs() <= ithresh
 }
 
-fn filter_loop_simple(plane: &mut [u8], mut pos: usize, step: usize, advance: usize, count: usize, thresh: i32) {
+pub fn filter_loop_simple_scalar(
+    plane: &mut [u8],
+    mut pos: usize,
+    step: usize,
+    advance: usize,
+    count: usize,
+    thresh: i32,
+) {
     let thresh2 = 2 * thresh + 1;
     for _ in 0..count {
         if needs_filter_simple(plane, pos, step, thresh2) {
@@ -124,7 +136,7 @@ fn filter_loop_simple(plane: &mut [u8], mut pos: usize, step: usize, advance: us
 }
 
 #[allow(clippy::too_many_arguments)]
-fn filter_loop_mb(
+pub fn filter_loop_mb_scalar(
     plane: &mut [u8],
     mut pos: usize,
     step: usize,
@@ -148,7 +160,7 @@ fn filter_loop_mb(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn filter_loop_sub(
+pub fn filter_loop_sub_scalar(
     plane: &mut [u8],
     mut pos: usize,
     step: usize,
@@ -194,59 +206,55 @@ pub fn filter_macroblock(
     if filter_type == 1 {
         // Simple filter (luma only)
         if mb_x > 0 {
-            filter_loop_simple(y_plane, y_base, 1, y_stride, 16, limit + 4);
+            simd_vp8_filter::vfilter16_simple(y_plane, y_base, y_stride, limit + 4);
         }
         if params.inner {
             for k in 1..=3 {
-                filter_loop_simple(y_plane, y_base + k * 4, 1, y_stride, 16, limit);
+                simd_vp8_filter::vfilter16_simple(y_plane, y_base + k * 4, y_stride, limit);
             }
         }
         if mb_y > 0 {
-            filter_loop_simple(y_plane, y_base, y_stride, 1, 16, limit + 4);
+            simd_vp8_filter::hfilter16_simple(y_plane, y_base, y_stride, limit + 4);
         }
         if params.inner {
             for k in 1..=3 {
-                filter_loop_simple(y_plane, y_base + k * 4 * y_stride, y_stride, 1, 16, limit);
+                simd_vp8_filter::hfilter16_simple(y_plane, y_base + k * 4 * y_stride, y_stride, limit);
             }
         }
     } else {
-        // Normal (complex) filter (luma + chroma)
+        // Normal (complex) filter (luma + paired U/V chroma)
         let uv_base = mb_y * 8 * uv_stride + mb_x * 8;
         let ilevel = params.ilevel;
         let hev_t = params.hev_thresh;
 
         if mb_x > 0 {
-            filter_loop_mb(y_plane, y_base, 1, y_stride, 16, limit + 4, ilevel, hev_t);
-            filter_loop_mb(u_plane, uv_base, 1, uv_stride, 8, limit + 4, ilevel, hev_t);
-            filter_loop_mb(v_plane, uv_base, 1, uv_stride, 8, limit + 4, ilevel, hev_t);
+            simd_vp8_filter::vfilter16_mb(y_plane, y_base, y_stride, limit + 4, ilevel, hev_t);
+            simd_vp8_filter::vfilter8uv(u_plane, v_plane, uv_base, uv_stride, limit + 4, ilevel, hev_t, true);
         }
         if params.inner {
             for k in 1..=3 {
-                filter_loop_sub(y_plane, y_base + k * 4, 1, y_stride, 16, limit, ilevel, hev_t);
+                simd_vp8_filter::vfilter16_sub(y_plane, y_base + k * 4, y_stride, limit, ilevel, hev_t);
             }
-            filter_loop_sub(u_plane, uv_base + 4, 1, uv_stride, 8, limit, ilevel, hev_t);
-            filter_loop_sub(v_plane, uv_base + 4, 1, uv_stride, 8, limit, ilevel, hev_t);
+            simd_vp8_filter::vfilter8uv(u_plane, v_plane, uv_base + 4, uv_stride, limit, ilevel, hev_t, false);
         }
         if mb_y > 0 {
-            filter_loop_mb(y_plane, y_base, y_stride, 1, 16, limit + 4, ilevel, hev_t);
-            filter_loop_mb(u_plane, uv_base, uv_stride, 1, 8, limit + 4, ilevel, hev_t);
-            filter_loop_mb(v_plane, uv_base, uv_stride, 1, 8, limit + 4, ilevel, hev_t);
+            simd_vp8_filter::hfilter16_mb(y_plane, y_base, y_stride, limit + 4, ilevel, hev_t);
+            simd_vp8_filter::hfilter8uv(u_plane, v_plane, uv_base, uv_stride, limit + 4, ilevel, hev_t, true);
         }
         if params.inner {
             for k in 1..=3 {
-                filter_loop_sub(
-                    y_plane,
-                    y_base + k * 4 * y_stride,
-                    y_stride,
-                    1,
-                    16,
-                    limit,
-                    ilevel,
-                    hev_t,
-                );
+                simd_vp8_filter::hfilter16_sub(y_plane, y_base + k * 4 * y_stride, y_stride, limit, ilevel, hev_t);
             }
-            filter_loop_sub(u_plane, uv_base + 4 * uv_stride, uv_stride, 1, 8, limit, ilevel, hev_t);
-            filter_loop_sub(v_plane, uv_base + 4 * uv_stride, uv_stride, 1, 8, limit, ilevel, hev_t);
+            simd_vp8_filter::hfilter8uv(
+                u_plane,
+                v_plane,
+                uv_base + 4 * uv_stride,
+                uv_stride,
+                limit,
+                ilevel,
+                hev_t,
+                false,
+            );
         }
     }
 }

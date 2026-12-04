@@ -31,26 +31,38 @@ impl<'a> BitReader<'a> {
     }
 
     /// True if any read attempted to consume bits beyond the end of the slice.
-    #[inline]
+    #[inline(always)]
     pub fn is_eos(&self) -> bool {
         self.eos
     }
 
-    /// Refills the 64-bit shift register so at least 33..64 bits are available
+    /// Number of valid bits currently buffered in the 64-bit shift register.
+    #[inline(always)]
+    pub fn bits_available(&self) -> u32 {
+        self.bits
+    }
+
+    /// Refills the 64-bit shift register so at least 32..63 bits are available
     /// whenever enough bytes remain in `data`.
-    #[inline]
+    #[inline(always)]
     pub fn fill(&mut self) {
-        while self.bits <= 32 && self.pos + 4 <= self.data.len() {
-            let v = u32::from_le_bytes([
-                self.data[self.pos],
-                self.data[self.pos + 1],
-                self.data[self.pos + 2],
-                self.data[self.pos + 3],
-            ]);
-            self.buf |= (v as u64) << self.bits;
-            self.pos += 4;
-            self.bits += 32;
+        if self.bits >= 32 {
+            return;
         }
+        if let Some(chunk) = self.data.get(self.pos..).and_then(|s| s.first_chunk::<8>()) {
+            let word = u64::from_le_bytes(*chunk);
+            self.buf |= word << self.bits;
+            let bytes_read = (63 - self.bits) >> 3;
+            self.pos += bytes_read as usize;
+            self.bits += bytes_read << 3;
+        } else {
+            self.fill_tail();
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn fill_tail(&mut self) {
         while self.bits <= 56 && self.pos < self.data.len() {
             self.buf |= (self.data[self.pos] as u64) << self.bits;
             self.pos += 1;
@@ -59,7 +71,7 @@ impl<'a> BitReader<'a> {
     }
 
     /// Peeks the next `n` bits (up to 32) without advancing. Bits past EOF read as 0.
-    #[inline]
+    #[inline(always)]
     pub fn peek_bits(&mut self, n: u32) -> u32 {
         debug_assert!(n <= 32);
         if self.bits < n {
@@ -72,13 +84,38 @@ impl<'a> BitReader<'a> {
     }
 
     /// Peeks up to 15 bits without calling `fill()` (caller already ensured `fill()`).
-    #[inline]
+    #[inline(always)]
     pub fn peek_15_prefilled(&self) -> u32 {
         (self.buf as u32) & 0x7FFF
     }
 
+    /// Peeks the low byte without calling `fill()`.
+    #[inline(always)]
+    pub fn peek_byte_prefilled(&self) -> u8 {
+        self.buf as u8
+    }
+
+    /// Consumes `n` bits after the caller has already invoked `fill()`.
+    #[inline(always)]
+    pub fn consume_prefilled(&mut self, n: u32) {
+        if self.bits >= n {
+            self.buf >>= n;
+            self.bits -= n;
+        } else {
+            self.set_eos();
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn set_eos(&mut self) {
+        self.buf = 0;
+        self.bits = 0;
+        self.eos = true;
+    }
+
     /// Advances by `n` bits; marks `eos` if fewer than `n` bits were actually left.
-    #[inline]
+    #[inline(always)]
     pub fn consume(&mut self, n: u32) {
         if n == 0 {
             return;
@@ -86,18 +123,11 @@ impl<'a> BitReader<'a> {
         if self.bits < n {
             self.fill();
         }
-        if self.bits >= n {
-            self.buf >>= n;
-            self.bits -= n;
-        } else {
-            self.buf = 0;
-            self.bits = 0;
-            self.eos = true;
-        }
+        self.consume_prefilled(n);
     }
 
     /// Reads `n` bits (`0..=24`) LSB-first and advances.
-    #[inline]
+    #[inline(always)]
     pub fn read_bits(&mut self, n: u32) -> u32 {
         debug_assert!(n <= MAX_READ_BITS);
         if n == 0 {
@@ -107,20 +137,26 @@ impl<'a> BitReader<'a> {
             self.fill();
         }
         let val = (self.buf as u32) & ((1u32 << n) - 1);
-        if self.bits >= n {
-            self.buf >>= n;
-            self.bits -= n;
-        } else {
-            self.buf = 0;
-            self.bits = 0;
-            self.eos = true;
-        }
+        self.consume_prefilled(n);
         val
     }
 
     /// Reads a single bit (0 or 1).
-    #[inline]
+    #[inline(always)]
     pub fn read_bit(&mut self) -> u32 {
-        self.read_bits(1)
+        if self.bits == 0 {
+            self.fill();
+        }
+        let val = (self.buf as u32) & 1;
+        self.consume_prefilled(1);
+        val
+    }
+
+    /// Reads a single bit assuming caller already ensured `bits >= 1` (or EOF).
+    #[inline(always)]
+    pub fn read_bit_prefilled(&mut self) -> u32 {
+        let val = (self.buf as u32) & 1;
+        self.consume_prefilled(1);
+        val
     }
 }

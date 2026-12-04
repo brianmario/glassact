@@ -135,6 +135,8 @@ the numbers and the reasoning.
 |---|---|---|---|
 | LZBITMAP tile codec (0x09) | kept, for Mac-only peers | typing 514 → 313 KB/s at adoption; dropping it now costs 1–11 % of tile bytes and saves ~20 % encode CPU. For non-Apple peers a platform-agnostic codec (zlib or Brotli) would replace it, with VP8L routing re-tuned | [adoption](#codec-evaluation--lzbitmap-baseline-2026-08-05), [re-check](#lzbitmap-is-the-apple-only-codec-worth-keeping-2026-10-06) |
 | VP8L tiles (vendored libwebp, 0x0A) | kept | scroll 14.6 → 9.83 MB/s, typing 313 → 159 KB/s | [entry](#vp8l-tile-codec-vendored-libwebp-opcode-0x0a--in-house-exploration-2026-08-05) |
+| In-house Rust WebP decoder (`rust/webp`, Stage 1) with NEON / SSE2 SIMD | kept (replaces libwebp on the Viewer decode path; libwebp stays for encode until Stage 2) | micro (M4 Pro): 64×64 VP8L 29.7 → 15.0 µs (**0.51×**), 64×64 VP8 62.9 → 61.6 µs (**0.98×**), 2560×128 VP8L 820 → 585 µs (**0.71×**), 2560×128 VP8 4.76 → 4.99 ms (**1.05×**); 5K loop replay Viewer datagram CPU: `typing-cc` −42.7 %, `scroll-win` −43.5 %, `photos` −27.0 %, 100 % bit-exact | [entry](#in-house-rust-webp-decoder-rustwebp-stage-1-with-neonsse2-simd-2026-12-04) |
+| Metal GPU kernel for Stage 1 WebP decode | not built | Viewer tiles are CPU-visible BGRA (`INV-8`) copied into double-buffered `IOSurface`s; GPU submit + fence latency (40–120 µs) is 3–8× a full 64×64 VP8L CPU decode (15 µs), and VP8L/VP8 entropy, prediction and loop filtering are serial | [entry](#in-house-rust-webp-decoder-rustwebp-stage-1-with-neonsse2-simd-2026-12-04) |
 | In-house spatial predictors + LZBITMAP | rejected | 0 % on the text corpus (728 → 728 B/tile) | [entry](#vp8l-tile-codec-vendored-libwebp-opcode-0x0a--in-house-exploration-2026-08-05) |
 | Palette + rANS (v1 roadmap P2) | not built | palette + left prediction wins zero bytes over the best-of (VP8L already does both) | [entry](#p2--hash-pinned-delta-records-2026-08-06) |
 | Lossless tiles against VP8L: per tile vs with earlier tiles as context (`scripts/tile-lossless-bound`) | measured | per tile, JPEG XL e10 is at best 8–12 % under VP8L and over it on text; 16 changed tiles coded together are 46 % smaller on typing, 12–20 % on UI, 3–7 % on photos and graphics | [entry](#room-under-vp8l-for-lossless-tiles-per-tile-or-across-tiles-2026-11-17) |
@@ -398,6 +400,36 @@ answered; each result stays in the log.
 Newest first. Entries keep the names and numbers of their day: a later
 entry may supersede an earlier one, and the decisions table above says
 which.
+
+### In-house Rust WebP decoder (`rust/webp`, Stage 1) with NEON/SSE2 SIMD (2026-12-04)
+
+Built `rust/webp` (`glassact-webp`, std-only Rust, linked via `rust/native` and `Sources/GlassActWebPC`) to take `libwebp`'s C decoder off the Viewer's untrusted network path (`INV-6`). Implements full RFC 9649 container parsing (`RIFF/WEBP`, `VP8L`, `VP8 `, `VP8X` + `ALPH`), full VP8L lossless decoding (all 4 transforms, color cache, meta-Huffman, LZ77 + 2D distance map), and full VP8 intra-only keyframe decoding (RFC 6386 boolean coder, 16×16/8×8/4×4 intra prediction, iWHT + iDCT, normal/simple loop filter, BT.601 fancy YUV420→BGRA with fused alpha).
+
+Container, bitstream, entropy, and transform orchestration modules use `#![forbid(unsafe_code)]`; SIMD kernels live in three audited modules (`simd_vp8l.rs`, `simd_vp8_filter.rs`, `simd_vp8_yuv.rs`) supporting baseline `aarch64` NEON and `x86_64` SSE2, each verified bit-exact against a scalar reference (including an exhaustive 2^24 `(y, u, v)` YUV→BGRA check and 2^16 cross-color check) on both architectures. `ViewerEngine` owns a dedicated `RustWebPDecoder` on its serial queue and `KeyframeApplier` keeps a grow-only per-stripe decoder pool, eliminating cross-thread mutex contention and steady-state scratch allocations (`INV-7`).
+
+Key optimizations over the initial scalar port (verified after consulting three independent performance reviews):
+- **VP8L:** single 64-bit safe `first_chunk::<8>()` bitreader refills; canonical 2-symbol simple Huffman sorting + duplicate collapse; scratch-owned Huffman sort buffer (removes 5 KB stack memset); shrunk `eff_root_bits` table fills; `HTreeGroup` 6-bit packed fast-path + trivial-ARB/one-fill shortcuts; lazy color-cache catch-up (`cache_pos` + `dist == 1` RLE fast catch-up); merged adjacent same-mode predictor/cross-color blocks; NEON + SSE2 kernels for predictors (`0, 1, 2, 3, 4, 8, 9`, plus NEON `11, 12, 13`) and `cross_color_span`; specialized 1/2/4-bit `inverse_color_indexing`.
+- **VP8:** right-aligned 64-bit `BoolDecoder` shift register (`range` in `127..=254`, decoupling `value` from `range`'s `clz` chain) + branchless `read_signed`; flattened `coeff_probs` + bitmask-tracked lazy block zeroing; in-place padded macroblock reconstruction (`PLANE_PAD = 16`, eliminating per-MB border gather/copy-back); 16-wide NEON + SSE2 horizontal & transposed-8×8 vertical loop filters (pairing U+V chroma edges in one 128-bit vector with all-zero mask early-out); 16-pixel NEON + SSE2 BT.601 fancy YUV420→BGRA with fused `ALPH` write.
+- **Reverted experiment:** inline `[HuffEntry; 256]` root arrays bloated `HTreeGroup` to 5.6 KB (thrashing L1D on multi-group stripes), and `fill_56()` fired a 1-byte refill every pixel; compact `Vec<HuffEntry>` with `eff_root_bits` and `fill()` (`>= 32` bits) beat both.
+
+**Isolated micro-benchmarks (`RustWebPTests`, M4 Pro, Release, 100 % bit-exact with `libwebp` v1.6.0):**
+
+| payload | `libwebp` v1.6.0 | `rust/webp` Stage 1 | ratio |
+|---|---|---|---|
+| 64×64 VP8L tiles | 29.69 µs / tile | **15.00 µs / tile** | **0.51× (~2.0× faster)** |
+| 64×64 VP8 lossy tiles | 62.86 µs / tile | **61.58 µs / tile** | **0.98×** |
+| 2560×128 VP8L keyframe stripes | 819.94 µs / stripe | **585.48 µs / stripe** | **0.71× (29 % faster)** |
+| 2560×128 VP8 lossy stripes | 4,757.94 µs / stripe | **4,987.72 µs / stripe** | **1.05×** |
+
+**End-to-end 5K `.scap` loop replays (`glassact-bench replay --mode loop --drop 5 --dup 1 --reorder 10 --latency 20-80 --golden`, 5120×2880, M4 Pro, Release):**
+
+| trace | tiles / keyframes | Viewer datagram CPU (`libwebp` → `rust/webp`) | Viewer keyframe CPU (`libwebp` → `rust/webp`) | golden |
+|---|---|---|---|---|
+| `typing-cc` (266 frames) | 413 tiles, 6.40 MB KF | 11.0 → **6.3 ms** (**−42.7 %**) | 43.2 → **42.9 ms** | byte-identical |
+| `scroll-win` (619 frames) | 46,997 tiles, 3.75 MB KF | 689.8 → **389.4 ms** (**−43.5 %**) | 40.2 → **39.1 ms** | byte-identical |
+| `photos` (603 frames) | 164,017 tiles, 594.7 MB | 8,165.5 → **5,961.4 ms** (**−27.0 %**) | 22.5 → **21.4 ms** | byte-identical |
+
+**Why no Metal kernel for Stage 1 decode:** evaluated independently across three design reviews and unanimously rejected. Glass Act's Viewer maintains a CPU-visible BGRA canvas for LWW tile gating (`INV-8`) and blits dirty rows into double-buffered `IOSurface`s (`SurfacePresenter`). A single Metal command-buffer submit + fence wait costs 40–120 µs — 3–8× slower than decoding an entire 64×64 VP8L tile on CPU (15 µs) — and both VP8L (LZ77 + sequential prefix/predictor chains) and VP8 (boolean entropy + raster-order intra prediction + in-place loop filter) are inherently serial. Metal may still be worth revisiting in Stage 2 on the Host for parallel 14-mode VP8L predictor search directly on `ScreenCaptureKit`'s `IOSurface`.
 
 ### Vendored libwebp v1.5.0 → v1.6.0 (2026-12-03)
 

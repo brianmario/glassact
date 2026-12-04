@@ -102,6 +102,15 @@ let package = Package(
                 .linkedLibrary("glassact_rust"),
             ]
         ),
+        // Glass Act's own RFC 9649 WebP codec C API (rust/webp, linked via the same
+        // umbrella static library libglassact_rust.a).
+        .target(
+            name: "GlassActWebPC",
+            linkerSettings: [
+                .unsafeFlags(["-L", Context.packageDirectory + "/.build/rust"], .when(platforms: [.macOS])),
+                .linkedLibrary("glassact_rust"),
+            ]
+        ),
         // The host half of the Metal encoder and the hybrid encoder's CPU closed
         // loop (also Rust): the structures the host fills for the kernels
         // (include/av1enc/gp.h).
@@ -146,7 +155,7 @@ let package = Package(
         // "-Ounchecked on GlassActCodec").
         .target(
             name: "GlassActCodec",
-            dependencies: ["libwebp"],
+            dependencies: ["libwebp", "GlassActWebPC"],
             swiftSettings: strictLibrary
         ),
         .target(name: "GlassActCore", dependencies: ["GlassActWire", "GlassActCodec", "GlassActTransport", "GlassActSync", "libaom"],
@@ -194,7 +203,7 @@ let package = Package(
         .target(name: "GlassActTestSupport", dependencies: ["GlassActWire"], path: "Tests/GlassActTestSupport",
                 swiftSettings: strictLibrary),
         .testTarget(name: "WireTests", dependencies: ["GlassActWire", "GlassActTestSupport"], swiftSettings: strict),
-        .testTarget(name: "CodecTests", dependencies: ["GlassActCodec", "GlassActTestSupport"], swiftSettings: strict),
+        .testTarget(name: "CodecTests", dependencies: ["GlassActCodec", "GlassActTestSupport", "libwebp"], swiftSettings: strict),
         .testTarget(name: "CoreTests", dependencies: ["GlassActSync", "GlassActCore", "GlassActTransport", "GlassActWire", "GlassActCodec", "GlassActTestSupport", "libaom"], swiftSettings: strict),
         .testTarget(name: "SessionTests", dependencies: ["GlassActSync", "GlassActSession", "GlassActCore", "GlassActTransport", "GlassActWire", "GlassActTestSupport"], swiftSettings: strict),
         .testTarget(name: "ShareTests", dependencies: ["GlassActShare", "GlassActCore"], swiftSettings: strict),

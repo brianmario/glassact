@@ -1,0 +1,576 @@
+//! SIMD kernels (aarch64 NEON + x86_64 SSE2) for VP8L inverse transforms.
+//!
+//! All functions accept safe slices and keep scalar fallbacks in `vp8l_transforms.rs`
+//! as the bit-exact reference (tested in `tests/decoder.rs`).
+
+#![forbid(unsafe_op_in_unsafe_fn)]
+
+use crate::vp8l_transforms::{
+    ARGB_BLACK, add_pixels, average2, average3, average4, clamped_add_subtract_full, clamped_add_subtract_half,
+    select_predictor,
+};
+
+/// Row 0 predictor (Left across `1..width`): `row[x] += row[x - 1]`.
+#[inline]
+pub fn predictor_row0(row: &mut [u32]) {
+    if row.is_empty() {
+        return;
+    }
+    row[0] = add_pixels(row[0], ARGB_BLACK);
+    if row.len() > 1 {
+        let prev = row[0];
+        predictor_mode1(&mut row[1..], prev);
+    }
+}
+
+/// Mode 0 (`ARGB_BLACK`): `cur[i] += 0xFF00_0000`.
+#[inline]
+pub fn predictor_mode0(cur: &mut [u32]) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is baseline on aarch64.
+        unsafe { neon::mode0(cur) };
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        // SAFETY: SSE2 is baseline on x86_64.
+        unsafe { sse2::mode0(cur) };
+        return;
+    }
+    #[allow(unreachable_code)]
+    predictor_mode0_scalar(cur);
+}
+
+pub fn predictor_mode0_scalar(cur: &mut [u32]) {
+    for p in cur {
+        *p = add_pixels(*p, ARGB_BLACK);
+    }
+}
+
+/// Mode 1 (`Left`): running byte-wise prefix sum starting from `left`.
+#[inline]
+pub fn predictor_mode1(cur: &mut [u32], left: u32) -> u32 {
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is baseline on aarch64.
+        return unsafe { neon::mode1(cur, left) };
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        // SAFETY: SSE2 is baseline on x86_64.
+        return unsafe { sse2::mode1(cur, left) };
+    }
+    #[allow(unreachable_code)]
+    predictor_mode1_scalar(cur, left)
+}
+
+pub fn predictor_mode1_scalar(cur: &mut [u32], mut left: u32) -> u32 {
+    for p in cur {
+        left = add_pixels(*p, left);
+        *p = left;
+    }
+    left
+}
+
+/// Modes 2/3/4 (`Top`, `TopRight`, `TopLeft`): `cur[i] += src[i]`.
+#[inline]
+pub fn predictor_add_slice(cur: &mut [u32], src: &[u32]) {
+    debug_assert!(src.len() >= cur.len());
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is baseline on aarch64.
+        unsafe { neon::add_slice(cur, &src[..cur.len()]) };
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        // SAFETY: SSE2 is baseline on x86_64.
+        unsafe { sse2::add_slice(cur, &src[..cur.len()]) };
+        return;
+    }
+    #[allow(unreachable_code)]
+    predictor_add_slice_scalar(cur, &src[..cur.len()]);
+}
+
+pub fn predictor_add_slice_scalar(cur: &mut [u32], src: &[u32]) {
+    for (dst, &s) in cur.iter_mut().zip(src.iter()) {
+        *dst = add_pixels(*dst, s);
+    }
+}
+
+/// Modes 8/9 (`average2(a, b)`): `cur[i] += average2(a[i], b[i])`.
+#[inline]
+pub fn predictor_add_avg2(cur: &mut [u32], a: &[u32], b: &[u32]) {
+    let n = cur.len();
+    debug_assert!(a.len() >= n && b.len() >= n);
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is baseline on aarch64.
+        unsafe { neon::add_avg2(cur, &a[..n], &b[..n]) };
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        // SAFETY: SSE2 is baseline on x86_64.
+        unsafe { sse2::add_avg2(cur, &a[..n], &b[..n]) };
+        return;
+    }
+    #[allow(unreachable_code)]
+    predictor_add_avg2_scalar(cur, &a[..n], &b[..n]);
+}
+
+pub fn predictor_add_avg2_scalar(cur: &mut [u32], a: &[u32], b: &[u32]) {
+    for i in 0..cur.len() {
+        cur[i] = add_pixels(cur[i], average2(a[i], b[i]));
+    }
+}
+
+/// Mode 5 (`average3(left, top, tr)`): serial across `x`, hoisted mode loop.
+#[inline]
+pub fn predictor_mode5(cur: &mut [u32], top: &[u32], tr: &[u32], mut left: u32) -> u32 {
+    let n = cur.len();
+    let top = &top[..n];
+    let tr = &tr[..n];
+    for i in 0..n {
+        left = add_pixels(cur[i], average3(left, top[i], tr[i]));
+        cur[i] = left;
+    }
+    left
+}
+
+/// Mode 6 (`average2(left, tl)`): serial across `x`.
+#[inline]
+pub fn predictor_mode6(cur: &mut [u32], tl: &[u32], mut left: u32) -> u32 {
+    for (dst, &tl_px) in cur.iter_mut().zip(tl.iter()) {
+        left = add_pixels(*dst, average2(left, tl_px));
+        *dst = left;
+    }
+    left
+}
+
+/// Mode 7 (`average2(left, top)`): serial across `x`.
+#[inline]
+pub fn predictor_mode7(cur: &mut [u32], top: &[u32], mut left: u32) -> u32 {
+    for (dst, &t_px) in cur.iter_mut().zip(top.iter()) {
+        left = add_pixels(*dst, average2(left, t_px));
+        *dst = left;
+    }
+    left
+}
+
+/// Mode 10 (`average4(left, tl, top, tr)`): serial across `x`.
+#[inline]
+pub fn predictor_mode10(cur: &mut [u32], tl: &[u32], top: &[u32], tr: &[u32], mut left: u32) -> u32 {
+    let n = cur.len();
+    let tl = &tl[..n];
+    let top = &top[..n];
+    let tr = &tr[..n];
+    for i in 0..n {
+        left = add_pixels(cur[i], average4(left, tl[i], top[i], tr[i]));
+        cur[i] = left;
+    }
+    left
+}
+
+/// Mode 11 (`select_predictor(top, left, tl)`): serial across `x`.
+#[inline]
+pub fn predictor_mode11(cur: &mut [u32], tl: &[u32], top: &[u32], left: u32) -> u32 {
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is baseline on aarch64.
+        return unsafe { neon::mode11(cur, &tl[..cur.len()], &top[..cur.len()], left) };
+    }
+    #[allow(unreachable_code)]
+    predictor_mode11_scalar(cur, &tl[..cur.len()], &top[..cur.len()], left)
+}
+
+pub fn predictor_mode11_scalar(cur: &mut [u32], tl: &[u32], top: &[u32], mut left: u32) -> u32 {
+    for i in 0..cur.len() {
+        left = add_pixels(cur[i], select_predictor(top[i], left, tl[i]));
+        cur[i] = left;
+    }
+    left
+}
+
+/// Mode 12 (`clamped_add_subtract_full(left, top, tl)`): serial across `x`.
+#[inline]
+pub fn predictor_mode12(cur: &mut [u32], tl: &[u32], top: &[u32], left: u32) -> u32 {
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is baseline on aarch64.
+        return unsafe { neon::mode12(cur, &tl[..cur.len()], &top[..cur.len()], left) };
+    }
+    #[allow(unreachable_code)]
+    predictor_mode12_scalar(cur, &tl[..cur.len()], &top[..cur.len()], left)
+}
+
+pub fn predictor_mode12_scalar(cur: &mut [u32], tl: &[u32], top: &[u32], mut left: u32) -> u32 {
+    for i in 0..cur.len() {
+        left = add_pixels(cur[i], clamped_add_subtract_full(left, top[i], tl[i]));
+        cur[i] = left;
+    }
+    left
+}
+
+/// Mode 13 (`clamped_add_subtract_half(left, top, tl)`): serial across `x`.
+#[inline]
+pub fn predictor_mode13(cur: &mut [u32], tl: &[u32], top: &[u32], left: u32) -> u32 {
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is baseline on aarch64.
+        return unsafe { neon::mode13(cur, &tl[..cur.len()], &top[..cur.len()], left) };
+    }
+    #[allow(unreachable_code)]
+    predictor_mode13_scalar(cur, &tl[..cur.len()], &top[..cur.len()], left)
+}
+
+pub fn predictor_mode13_scalar(cur: &mut [u32], tl: &[u32], top: &[u32], mut left: u32) -> u32 {
+    for i in 0..cur.len() {
+        left = add_pixels(cur[i], clamped_add_subtract_half(left, top[i], tl[i]));
+        cur[i] = left;
+    }
+    left
+}
+
+/// Applies inverse cross-color transform to one contiguous pixel span.
+#[inline]
+pub fn cross_color_span(pixels: &mut [u32], g2r: i8, g2b: i8, r2b: i8) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is baseline on aarch64.
+        unsafe { neon::cross_color_span(pixels, g2r, g2b, r2b) };
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        // SAFETY: SSE2 is baseline on x86_64.
+        unsafe { sse2::cross_color_span(pixels, g2r, g2b, r2b) };
+        return;
+    }
+    #[allow(unreachable_code)]
+    cross_color_span_scalar(pixels, g2r, g2b, r2b);
+}
+
+#[inline]
+pub fn cross_color_span_scalar(pixels: &mut [u32], g2r: i8, g2b: i8, r2b: i8) {
+    for px in pixels {
+        let argb = *px;
+        let green = ((argb >> 8) & 0xFF) as u8 as i8;
+        let mut red = ((argb >> 16) & 0xFF) as i32;
+        let mut blue = (argb & 0xFF) as i32;
+
+        red = (red + (((g2r as i32) * (green as i32)) >> 5)) & 0xFF;
+        blue += ((g2b as i32) * (green as i32)) >> 5;
+        blue += ((r2b as i32) * ((red as u8 as i8) as i32)) >> 5;
+        blue &= 0xFF;
+
+        *px = (argb & 0xFF00_FF00) | ((red as u32) << 16) | (blue as u32);
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+mod neon {
+    use core::arch::aarch64::*;
+
+    use super::{
+        ARGB_BLACK, add_pixels, average2, cross_color_span_scalar, predictor_mode11_scalar, predictor_mode12_scalar,
+        predictor_mode13_scalar,
+    };
+
+    #[inline]
+    #[target_feature(enable = "neon")]
+    fn load_u8x16(src: &[u32; 4]) -> uint8x16_t {
+        // SAFETY: `src` is a valid 4-element `u32` array (16 readable bytes).
+        unsafe { vreinterpretq_u8_u32(vld1q_u32(src.as_ptr())) }
+    }
+
+    #[inline]
+    #[target_feature(enable = "neon")]
+    fn store_u8x16(dst: &mut [u32; 4], v: uint8x16_t) {
+        // SAFETY: `dst` is a valid mutable 4-element `u32` array (16 writable bytes).
+        unsafe { vst1q_u32(dst.as_mut_ptr(), vreinterpretq_u32_u8(v)) }
+    }
+
+    #[target_feature(enable = "neon")]
+    pub fn mode0(cur: &mut [u32]) {
+        let black = vreinterpretq_u8_u32(vdupq_n_u32(ARGB_BLACK));
+        let (chunks, tail) = cur.as_chunks_mut::<4>();
+        for c in chunks.iter_mut() {
+            let v = load_u8x16(c);
+            store_u8x16(c, vaddq_u8(v, black));
+        }
+        for p in tail {
+            *p = add_pixels(*p, ARGB_BLACK);
+        }
+    }
+
+    #[target_feature(enable = "neon")]
+    pub fn mode1(cur: &mut [u32], mut left: u32) -> u32 {
+        let zero = vdupq_n_u8(0);
+        let mut prev = vreinterpretq_u8_u32(vdupq_n_u32(left));
+        let (chunks, tail) = cur.as_chunks_mut::<4>();
+        for c in chunks.iter_mut() {
+            let mut x = load_u8x16(c);
+            x = vaddq_u8(x, vextq_u8::<12>(zero, x));
+            x = vaddq_u8(x, vextq_u8::<8>(zero, x));
+            x = vaddq_u8(x, prev);
+            store_u8x16(c, x);
+            let x32 = vreinterpretq_u32_u8(x);
+            prev = vreinterpretq_u8_u32(vdupq_laneq_u32::<3>(x32));
+        }
+        if !chunks.is_empty() {
+            left = vgetq_lane_u32::<0>(vreinterpretq_u32_u8(prev));
+        }
+        for p in tail {
+            left = add_pixels(*p, left);
+            *p = left;
+        }
+        left
+    }
+
+    #[target_feature(enable = "neon")]
+    pub fn add_slice(cur: &mut [u32], src: &[u32]) {
+        let (dst_chunks, dst_tail) = cur.as_chunks_mut::<4>();
+        let (src_chunks, src_tail) = src.as_chunks::<4>();
+        for (d, s) in dst_chunks.iter_mut().zip(src_chunks.iter()) {
+            let vd = load_u8x16(d);
+            let vs = load_u8x16(s);
+            store_u8x16(d, vaddq_u8(vd, vs));
+        }
+        for (d, &s) in dst_tail.iter_mut().zip(src_tail.iter()) {
+            *d = add_pixels(*d, s);
+        }
+    }
+
+    #[target_feature(enable = "neon")]
+    pub fn add_avg2(cur: &mut [u32], a: &[u32], b: &[u32]) {
+        let (dst_chunks, dst_tail) = cur.as_chunks_mut::<4>();
+        let (a_chunks, a_tail) = a.as_chunks::<4>();
+        let (b_chunks, b_tail) = b.as_chunks::<4>();
+        for ((d, sa), sb) in dst_chunks.iter_mut().zip(a_chunks.iter()).zip(b_chunks.iter()) {
+            let vd = load_u8x16(d);
+            let va = load_u8x16(sa);
+            let vb = load_u8x16(sb);
+            // `vhaddq_u8` computes exact floor average `(a + b) >> 1`.
+            store_u8x16(d, vaddq_u8(vd, vhaddq_u8(va, vb)));
+        }
+        for i in 0..dst_tail.len() {
+            dst_tail[i] = add_pixels(dst_tail[i], average2(a_tail[i], b_tail[i]));
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "neon")]
+    fn px_to_u8x8(px: u32) -> uint8x8_t {
+        vreinterpret_u8_u32(vdup_n_u32(px))
+    }
+
+    #[target_feature(enable = "neon")]
+    pub fn mode11(cur: &mut [u32], tl: &[u32], top: &[u32], mut left: u32) -> u32 {
+        if cur.len() < 4 {
+            return predictor_mode11_scalar(cur, tl, top, left);
+        }
+        let mut l_vec = px_to_u8x8(left);
+        for i in 0..cur.len() {
+            let t_px = top[i];
+            let t_vec = px_to_u8x8(t_px);
+            let tl_vec = px_to_u8x8(tl[i]);
+            // Low 4 bytes hold |L - TL|, high 4 bytes hold |T - TL| -> sum each 4-byte half.
+            let dl = vabd_u8(l_vec, tl_vec);
+            let dt = vabd_u8(t_vec, tl_vec);
+            let dl_sum = vaddlv_u8(vext_u8::<4>(vdup_n_u8(0), dl));
+            let dt_sum = vaddlv_u8(vext_u8::<4>(vdup_n_u8(0), dt));
+            let pred = if dl_sum <= dt_sum { t_vec } else { l_vec };
+            l_vec = vadd_u8(px_to_u8x8(cur[i]), pred);
+            left = vget_lane_u32::<0>(vreinterpret_u32_u8(l_vec));
+            cur[i] = left;
+        }
+        left
+    }
+
+    #[target_feature(enable = "neon")]
+    pub fn mode12(cur: &mut [u32], tl: &[u32], top: &[u32], mut left: u32) -> u32 {
+        if cur.len() < 4 {
+            return predictor_mode12_scalar(cur, tl, top, left);
+        }
+        let mut l_vec = px_to_u8x8(left);
+        for i in 0..cur.len() {
+            let t16 = vreinterpretq_s16_u16(vmovl_u8(px_to_u8x8(top[i])));
+            let tl16 = vreinterpretq_s16_u16(vmovl_u8(px_to_u8x8(tl[i])));
+            let l16 = vreinterpretq_s16_u16(vmovl_u8(l_vec));
+            let pred = vqmovun_s16(vsubq_s16(vaddq_s16(l16, t16), tl16));
+            l_vec = vadd_u8(px_to_u8x8(cur[i]), pred);
+            left = vget_lane_u32::<0>(vreinterpret_u32_u8(l_vec));
+            cur[i] = left;
+        }
+        left
+    }
+
+    #[target_feature(enable = "neon")]
+    pub fn mode13(cur: &mut [u32], tl: &[u32], top: &[u32], mut left: u32) -> u32 {
+        if cur.len() < 4 {
+            return predictor_mode13_scalar(cur, tl, top, left);
+        }
+        let zero16 = vdupq_n_s16(0);
+        let one16 = vdupq_n_s16(1);
+        let mut l_vec = px_to_u8x8(left);
+        for i in 0..cur.len() {
+            let t_vec = px_to_u8x8(top[i]);
+            let ave = vhadd_u8(l_vec, t_vec);
+            let ave16 = vreinterpretq_s16_u16(vmovl_u8(ave));
+            let tl16 = vreinterpretq_s16_u16(vmovl_u8(px_to_u8x8(tl[i])));
+            let diff = vsubq_s16(ave16, tl16);
+            // Signed division by 2 truncating toward zero: `(diff + (diff < 0 ? 1 : 0)) >> 1`.
+            let neg_adj = vandq_s16(vreinterpretq_s16_u16(vcltq_s16(diff, zero16)), one16);
+            let half = vshrq_n_s16::<1>(vaddq_s16(diff, neg_adj));
+            let pred = vqmovun_s16(vaddq_s16(ave16, half));
+            l_vec = vadd_u8(px_to_u8x8(cur[i]), pred);
+            left = vget_lane_u32::<0>(vreinterpret_u32_u8(l_vec));
+            cur[i] = left;
+        }
+        left
+    }
+
+    #[target_feature(enable = "neon")]
+    pub fn cross_color_span(pixels: &mut [u32], g2r: i8, g2b: i8, r2b: i8) {
+        let vg2r = vdup_n_s8(g2r);
+        let vg2b = vdup_n_s8(g2b);
+        let vr2b = vdup_n_s8(r2b);
+        let (chunks, tail) = pixels.as_chunks_mut::<8>();
+        for chunk in chunks {
+            let ptr = chunk.as_mut_ptr() as *mut u8;
+            // SAFETY: `chunk` is 8 `u32` pixels = 32 valid contiguous readable/writable bytes.
+            let mut bgra = unsafe { vld4_u8(ptr) };
+            let g = vreinterpret_s8_u8(bgra.1);
+            let dr = vshrn_n_s16::<5>(vmull_s8(g, vg2r));
+            let new_r = vadd_u8(bgra.2, vreinterpret_u8_s8(dr));
+            let db1 = vshrn_n_s16::<5>(vmull_s8(g, vg2b));
+            let db2 = vshrn_n_s16::<5>(vmull_s8(vreinterpret_s8_u8(new_r), vr2b));
+            bgra.0 = vadd_u8(vadd_u8(bgra.0, vreinterpret_u8_s8(db1)), vreinterpret_u8_s8(db2));
+            bgra.2 = new_r;
+            // SAFETY: same 32 writable bytes of `chunk`.
+            unsafe { vst4_u8(ptr, bgra) };
+        }
+        if !tail.is_empty() {
+            cross_color_span_scalar(tail, g2r, g2b, r2b);
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+mod sse2 {
+    use core::arch::x86_64::*;
+
+    use super::{ARGB_BLACK, add_pixels, average2, cross_color_span_scalar};
+
+    #[inline]
+    #[target_feature(enable = "sse2")]
+    fn load_m128(src: &[u32; 4]) -> __m128i {
+        // SAFETY: `src` is a valid 16-byte `[u32; 4]`.
+        unsafe { _mm_loadu_si128(src.as_ptr() as *const __m128i) }
+    }
+
+    #[inline]
+    #[target_feature(enable = "sse2")]
+    fn store_m128(dst: &mut [u32; 4], v: __m128i) {
+        // SAFETY: `dst` is a valid mutable 16-byte `[u32; 4]`.
+        unsafe { _mm_storeu_si128(dst.as_mut_ptr() as *mut __m128i, v) }
+    }
+
+    #[target_feature(enable = "sse2")]
+    pub fn mode0(cur: &mut [u32]) {
+        let black = _mm_set1_epi32(ARGB_BLACK as i32);
+        let (chunks, tail) = cur.as_chunks_mut::<4>();
+        for c in chunks.iter_mut() {
+            let v = load_m128(c);
+            store_m128(c, _mm_add_epi8(v, black));
+        }
+        for p in tail {
+            *p = add_pixels(*p, ARGB_BLACK);
+        }
+    }
+
+    #[target_feature(enable = "sse2")]
+    pub fn mode1(cur: &mut [u32], mut left: u32) -> u32 {
+        let mut prev = _mm_set1_epi32(left as i32);
+        let (chunks, tail) = cur.as_chunks_mut::<4>();
+        for c in chunks.iter_mut() {
+            let mut x = load_m128(c);
+            x = _mm_add_epi8(x, _mm_slli_si128::<4>(x));
+            x = _mm_add_epi8(x, _mm_slli_si128::<8>(x));
+            x = _mm_add_epi8(x, prev);
+            store_m128(c, x);
+            prev = _mm_shuffle_epi32::<0xFF>(x);
+        }
+        if !chunks.is_empty() {
+            left = _mm_cvtsi128_si32(prev) as u32;
+        }
+        for p in tail {
+            left = add_pixels(*p, left);
+            *p = left;
+        }
+        left
+    }
+
+    #[target_feature(enable = "sse2")]
+    pub fn add_slice(cur: &mut [u32], src: &[u32]) {
+        let (dst_chunks, dst_tail) = cur.as_chunks_mut::<4>();
+        let (src_chunks, src_tail) = src.as_chunks::<4>();
+        for (d, s) in dst_chunks.iter_mut().zip(src_chunks.iter()) {
+            let vd = load_m128(d);
+            let vs = load_m128(s);
+            store_m128(d, _mm_add_epi8(vd, vs));
+        }
+        for (d, &s) in dst_tail.iter_mut().zip(src_tail.iter()) {
+            *d = add_pixels(*d, s);
+        }
+    }
+
+    #[target_feature(enable = "sse2")]
+    pub fn add_avg2(cur: &mut [u32], a: &[u32], b: &[u32]) {
+        let ones = _mm_set1_epi8(1);
+        let (dst_chunks, dst_tail) = cur.as_chunks_mut::<4>();
+        let (a_chunks, a_tail) = a.as_chunks::<4>();
+        let (b_chunks, b_tail) = b.as_chunks::<4>();
+        for ((d, sa), sb) in dst_chunks.iter_mut().zip(a_chunks.iter()).zip(b_chunks.iter()) {
+            let vd = load_m128(d);
+            let va = load_m128(sa);
+            let vb = load_m128(sb);
+            // `_mm_avg_epu8` rounds up `(a + b + 1) >> 1`; subtract `(a ^ b) & 1` for exact floor average.
+            let avg = _mm_sub_epi8(_mm_avg_epu8(va, vb), _mm_and_si128(_mm_xor_si128(va, vb), ones));
+            store_m128(d, _mm_add_epi8(vd, avg));
+        }
+        for i in 0..dst_tail.len() {
+            dst_tail[i] = add_pixels(dst_tail[i], average2(a_tail[i], b_tail[i]));
+        }
+    }
+
+    #[target_feature(enable = "sse2")]
+    pub fn cross_color_span(pixels: &mut [u32], g2r: i8, g2b: i8, r2b: i8) {
+        // Each u32 is [B, G, R, A] in little-endian bytes.
+        // As i16 lanes: even lanes = (G << 8) | B, odd lanes = (A << 8) | R.
+        let vg2r = _mm_set1_epi16(g2r as i16);
+        let vg2b = _mm_set1_epi16(g2b as i16);
+        let vr2b = _mm_set1_epi16(r2b as i16);
+        let mask_b = _mm_set1_epi32(0x0000_00FF);
+        let (chunks, tail) = pixels.as_chunks_mut::<4>();
+        for chunk in chunks {
+            let v = load_m128(chunk);
+            // Green sign-extended in even i16 lanes (`[B, G] >> 8` arithmetic).
+            let g_in_lo = _mm_srai_epi16::<8>(v);
+            let dr_lo = _mm_srai_epi16::<5>(_mm_mullo_epi16(g_in_lo, vg2r));
+            let dr_in_r = _mm_slli_epi32::<16>(_mm_and_si128(dr_lo, mask_b));
+            let red_new_v = _mm_add_epi8(v, dr_in_r);
+            // Sign-extend updated red byte (byte 2 of each u32) into even i16 lanes.
+            let r_s16 = _mm_srai_epi16::<8>(_mm_slli_epi16::<8>(_mm_srli_epi32::<16>(red_new_v)));
+            let db1 = _mm_srai_epi16::<5>(_mm_mullo_epi16(g_in_lo, vg2b));
+            let db2 = _mm_srai_epi16::<5>(_mm_mullo_epi16(r_s16, vr2b));
+            let db = _mm_and_si128(_mm_add_epi16(db1, db2), mask_b);
+            store_m128(chunk, _mm_add_epi8(red_new_v, db));
+        }
+        if !tail.is_empty() {
+            cross_color_span_scalar(tail, g2r, g2b, r2b);
+        }
+    }
+}

@@ -1,4 +1,9 @@
 //! VP8 boolean arithmetic decoder (RFC 6386 §7.3).
+//!
+//! Right-aligned 64-bit shift register matching `libwebp`'s `VP8BitReader` layout:
+//! decouples `value` updates from `range`'s `leading_zeros` renormalization chain,
+//! refills 7 bytes via a single safe `first_chunk::<8>()` big-endian load, and uses
+//! a branchless `read_signed` path.
 
 #![forbid(unsafe_code)]
 
@@ -7,84 +12,97 @@
 pub struct BoolDecoder<'a> {
     data: &'a [u8],
     pos: usize,
-    value: u32,
+    /// Right-aligned bit shift register; active 8-bit window lives at `value >> bits`.
+    value: u64,
+    /// Current interval range minus 1 (`127..=254`, initialized to `254`).
     range: u32,
-    bit_count: i32,
+    /// Bit position of the active window's LSB (`-8..=56`).
+    bits: i32,
     eof: bool,
 }
 
 impl<'a> BoolDecoder<'a> {
+    #[inline]
     pub fn new(data: &'a [u8]) -> Self {
         let mut d = Self {
             data,
             pos: 0,
             value: 0,
-            range: 255,
-            bit_count: -8,
+            range: 254,
+            bits: -8,
             eof: false,
         };
-        // Preload first 2 bytes (RFC 6386 §7.3.1).
         d.load_bytes();
         d
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn is_eof(&self) -> bool {
         self.eof
     }
 
-    #[inline]
+    #[inline(always)]
     fn load_bytes(&mut self) {
-        while self.bit_count <= 0 {
+        if let Some(chunk) = self.data.get(self.pos..).and_then(|s| s.first_chunk::<8>()) {
+            // Single 64-bit big-endian load of 7 bytes (56 bits).
+            let word = u64::from_be_bytes(*chunk) >> 8;
+            self.value = word | (self.value << 56);
+            self.pos += 7;
+            self.bits += 56;
+        } else {
+            self.load_bytes_tail();
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn load_bytes_tail(&mut self) {
+        while self.bits < 0 {
             if self.pos < self.data.len() {
-                self.value = (self.value << 8) | (self.data[self.pos] as u32);
+                self.value = (self.value << 8) | (self.data[self.pos] as u64);
                 self.pos += 1;
+                self.bits += 8;
             } else {
-                // Zero-pad past end of partition; mark EOF if we consume past it.
+                // Partition exhausted: pad 8 zero bits and latch EOF.
                 self.value <<= 8;
+                self.bits += 8;
                 self.eof = true;
             }
-            self.bit_count += 8;
+        }
+        while self.bits <= 48 && self.pos < self.data.len() {
+            self.value = (self.value << 8) | (self.data[self.pos] as u64);
+            self.pos += 1;
+            self.bits += 8;
         }
     }
 
     /// Reads one boolean with probability `prob / 256` of being `0`.
-    #[inline]
+    #[inline(always)]
     pub fn read_bool(&mut self, prob: u8) -> bool {
-        let split = 1 + (((self.range - 1) * (prob as u32)) >> 8);
-        let big_split = split << 8;
-        let bit: bool;
-        if self.value >= big_split {
-            bit = true;
-            self.range -= split;
-            self.value -= big_split;
+        let mut range = self.range;
+        if self.bits < 0 {
+            self.load_bytes();
+        }
+        let pos = self.bits as u32;
+        let split = (range * (prob as u32)) >> 8;
+        let val = (self.value >> pos) as u32;
+        let bit = val > split;
+        if bit {
+            range -= split;
+            self.value -= ((split + 1) as u64) << pos;
         } else {
-            bit = false;
-            self.range = split;
+            range = split + 1;
         }
-        // Renormalize so `range` is back in [128, 255].
-        while self.range < 128 {
-            self.range <<= 1;
-            self.value <<= 1;
-            self.bit_count -= 1;
-            if self.bit_count == 0 {
-                if self.pos < self.data.len() {
-                    self.value |= self.data[self.pos] as u32;
-                    self.pos += 1;
-                } else {
-                    // RFC 6386 allows reading up to 8 zero-padded bits at the very end
-                    // of a partition; track EOF only if we actually step past the buffer
-                    // more than once (matching libwebp's `eof` latch).
-                    self.eof = true;
-                }
-                self.bit_count = 8;
-            }
-        }
+        // Single-instruction renormalization back into [128, 255]; `self.value` is NOT shifted!
+        let shift = range.leading_zeros() - 24;
+        range <<= shift;
+        self.bits -= shift as i32;
+        self.range = range - 1;
         bit
     }
 
     /// Reads one equiprobable bit (`prob = 128`).
-    #[inline]
+    #[inline(always)]
     pub fn read_flag(&mut self) -> bool {
         self.read_bool(128)
     }
@@ -106,9 +124,27 @@ impl<'a> BoolDecoder<'a> {
         if self.read_flag() { -mag } else { mag }
     }
 
-    /// Reads the sign bit for a decoded positive coefficient `v`.
-    #[inline]
+    /// Branchless equiprobable sign bit for a decoded positive coefficient `v`.
+    /// For every state after the first bit of a partition (`range <= 253`),
+    /// renormalization is always exactly 1 bit with zero branches and zero `clz`.
+    #[inline(always)]
     pub fn read_signed(&mut self, v: i32) -> i32 {
-        if self.read_flag() { -v } else { v }
+        if self.bits < 0 {
+            self.load_bytes();
+        }
+        if self.range < 254 {
+            let pos = self.bits as u32;
+            let split = self.range >> 1;
+            let val = (self.value >> pos) as u32;
+            let mask = (split.wrapping_sub(val) as i32) >> 31; // -1 if val > split else 0
+            self.bits -= 1;
+            self.range = self.range.wrapping_add(mask as u32) | 1;
+            self.value -= (((split + 1) & (mask as u32)) as u64) << pos;
+            (v ^ mask) - mask
+        } else if self.read_flag() {
+            -v
+        } else {
+            v
+        }
     }
 }
