@@ -2148,7 +2148,8 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         displaysMenu.attach(to: window)
         displaysMenu.update(controller.displayPicker)
         model.phase = .inSession
-        let saved = model.noteConnected(fingerprint: activeHostFingerprint)
+        let saved = model.noteConnected(fingerprint: activeHostFingerprint,
+                                        hostSupportsAV1: controller.hostSupportsAV1())
         if let saved {
             sessionName = saved.name
             if !sharedWindow { window.title = saved.name }

@@ -125,6 +125,99 @@ import GlassActCore
         #expect(c.bitrateCap == VideoRateController.startupCapBps)
         #expect(c.allowsFrame(backlogBytes: 60_000))
         #expect(!c.allowsFrame(backlogBytes: 70_000))
+        #expect(c.frameGate(backlogBytes: 70_000) == .backlog)
+    }
+
+    /// `frameGate` distinguishes real transport backlog (`backlogBytes >= queueLimitBytes`)
+    /// from self-imposed pacing (token debt or estimated bytes in flight inside an async
+    /// encoder), while leaving an uncapped LAN (`rate == 0 && startupCap == nil`) unpaced.
+    @Test func frameGateSplitsBacklogFromPacingAndRespectsPendingBytes() {
+        var (c, _) = simulate(offered: 1_250_000, link: 500_000, frameBytes: 20_000, seconds: 4)
+        #expect(c.rate > 0)
+        // Drain token bucket negative while transport backlog is empty: self-imposed pacing.
+        c.noteHanded(c.queueLimitBytes * 4)
+        #expect(c.frameGate(backlogBytes: 0) == .pacing)
+        #expect(!c.allowsFrame(backlogBytes: 0))
+        // Real transport backlog still reports `.backlog`.
+        #expect(c.frameGate(backlogBytes: c.queueLimitBytes) == .backlog)
+
+        // Refill tokens cleanly, then account for bytes already in flight inside VT:
+        // a single frame with `pendingBytes == 0` is allowed, while a second frame
+        // behind a large in-flight frame is paced rather than dumped as a burst.
+        var now: UInt64 = 100_000_000
+        for _ in 0..<8 {
+            now += VideoRateController.windowUS
+            c.observe(nowUS: now, backlogBytes: 0, networkQueueUS: 0)
+        }
+        #expect(c.frameGate(backlogBytes: 0, pendingBytes: 0) == .allow)
+        #expect(c.frameGate(backlogBytes: 0, pendingBytes: c.queueLimitBytes) == .pacing)
+        #expect(c.frameGate(backlogBytes: 0, pendingBytes: 70_000) == .pacing)
+
+        // On an uncapped fast link (`rate == 0 && startupCap == nil`), pending encoder
+        // frames are never paced against `initialQueueBytes`.
+        var lan = VideoRateController()
+        var lanNow: UInt64 = 1_000_000
+        for _ in 0..<200 {
+            lanNow += 16_667
+            lan.observe(nowUS: lanNow, backlogBytes: 0, networkQueueUS: 0)
+            let cap = lan.bitrateCap ?? 20_000_000
+            lan.noteHanded(cap / 8 / 60)
+        }
+        #expect(lan.rate == 0 && lan.bitrateCap == nil)
+        #expect(lan.frameGate(backlogBytes: 0, pendingBytes: 200_000) == .allow)
+        #expect(lan.frameGate(backlogBytes: VideoRateController.initialQueueBytes, pendingBytes: 0) == .backlog)
+    }
+
+    /// Reproduces the 3-frame async VT burst stall: with a 40 ms encoder pipeline emitting
+    /// 70 KB frames at a ~5 Mbps measured rate (43–60 KB bucket), ignoring in-flight encoder
+    /// bytes dumps 3 frames (210 KB) back-to-back and stalls ~300 ms while token debt drains;
+    /// passing `pendingBytes` paces submissions smoothly without burst stalls.
+    @Test func asyncPipelinePendingBytesPreventsBurstStalls() {
+        func runPipeline(trackPending: Bool) -> (frames: Int, maxGapMS: Double, maxBacklogBytes: Int) {
+            // Seed the controller at ~5 Mbps (625 KB/s), matching a mid-session rate.
+            var (c, _) = simulate(offered: 1_250_000, link: 625_000, frameBytes: 20_000, seconds: 4)
+            let linkBps = 625_000 // 5 Mbps
+            let frameBytes = 70_000
+            let encodeDelayUS: UInt64 = 40_000
+            let maxPending = 3
+            var backlog = 0
+            var inFlight: [UInt64] = [] // delivery timestamps
+            var now: UInt64 = 10_000_000
+            var frames = 0
+            var lastDeliveryUS: UInt64 = 0
+            var maxGapUS: UInt64 = 0
+            var maxBacklog = 0
+            for tick in 0..<(5 * 60) {
+                now += 16_667
+                backlog = max(0, backlog - linkBps / 60)
+                while let due = inFlight.first, due <= now {
+                    inFlight.removeFirst()
+                    backlog += frameBytes
+                    c.noteHanded(frameBytes)
+                    if tick >= 60 {
+                        frames += 1
+                        if lastDeliveryUS != 0 { maxGapUS = max(maxGapUS, now - lastDeliveryUS) }
+                        lastDeliveryUS = now
+                        maxBacklog = max(maxBacklog, backlog)
+                    }
+                }
+                let qUS = UInt64(Double(backlog) / Double(linkBps) * 1_000_000)
+                c.observe(nowUS: now, backlogBytes: backlog, networkQueueUS: qUS)
+                let pending = trackPending ? inFlight.count * frameBytes : 0
+                if inFlight.count < maxPending && c.allowsFrame(backlogBytes: backlog, pendingBytes: pending) {
+                    inFlight.append(now + encodeDelayUS)
+                }
+            }
+            return (frames, Double(maxGapUS) / 1000, maxBacklog)
+        }
+
+        let unpaced = runPipeline(trackPending: false)
+        let paced = runPipeline(trackPending: true)
+        #expect(unpaced.maxBacklogBytes > 140_000, "without pendingBytes, 3-frame pipeline bursts >140 KB (got \(unpaced.maxBacklogBytes) B)")
+        #expect(unpaced.maxGapMS > 240, "without pendingBytes, burst dumps stall >240 ms (got \(unpaced.maxGapMS) ms)")
+        #expect(paced.maxBacklogBytes <= 100_000, "with pendingBytes, backlog stays bounded (got \(paced.maxBacklogBytes) B)")
+        #expect(paced.maxGapMS < 200, "with pendingBytes, no long burst stalls (got \(paced.maxGapMS) ms)")
+        #expect(paced.frames >= 25, "sustained smooth cadence over 4 s (got \(paced.frames) frames)")
     }
 }
 

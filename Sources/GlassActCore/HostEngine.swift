@@ -34,6 +34,10 @@ public struct HostStats: Sendable {
     /// re-sharpens, answered sync requests).
     public var videoSyncBytesSent = 0
     public var videoBacklogSkips = 0
+    /// Video frames skipped by self-imposed pacing (token bucket or estimated
+    /// in-flight async encoder bytes), while real transport backlog was under
+    /// `queueLimitBytes`.
+    public var videoPacingSkips = 0
     /// Frames the gate skipped because the encoder still had its
     /// `maxPendingFrames` in flight: the encoder, not the link, is
     /// behind.
@@ -203,7 +207,14 @@ public final class HostEngine: @unchecked Sendable {
     var lastLimitedUS: UInt64 = 0
     var limitedSinceUS: UInt64 = 0
     public var linkDeliveredBytesPerSecond: Int { linkEstimate.deliveredBytesPerSecond(nowUS: lastEncodeNowUS) }
-    public var linkCapacityBytesPerSecond: Int { linkEstimate.capacityBytesPerSecond(nowUS: lastEncodeNowUS) }
+    /// Viewer-reported link capacity (queued spans over ~60 s), never under
+    /// what the link delivered in the last ~10 s (matching `thinLinkEvidence`):
+    /// a stale or momentary low queued sample must not pin `videoRate` below
+    /// recent delivered throughput. 0 with no queued reading.
+    public var linkCapacityBytesPerSecond: Int {
+        let capacity = linkEstimate.capacityBytesPerSecond(nowUS: lastEncodeNowUS)
+        return capacity == 0 ? 0 : max(capacity, linkEstimate.deliveredBytesPerSecond(nowUS: lastEncodeNowUS))
+    }
     public var linkReports: Int { linkEstimate.reports }
 
     let transport: any GlassActTransport
@@ -379,6 +390,14 @@ public final class HostEngine: @unchecked Sendable {
     /// Submit times of the frames in flight, oldest at `regionSubmitHead`
     /// (deliveries come back in order). Fixed size: no allocation per frame.
     var regionSubmitUS = [UInt64](repeating: 0, count: HostEngine.videoPendingFramesCap)
+    /// Whether each frame in `regionSubmitUS` was submitted as a sync frame.
+    var regionSubmitSync = [Bool](repeating: false, count: HostEngine.videoPendingFramesCap)
+    var regionPendingSyncs = 0
+    /// EWMA of delivered encoded frame sizes (inter and sync tracked separately
+    /// so keyframes don't inflate normal P-frame estimates); reset on codec change.
+    var regionFrameBytesEWMA = 0.0
+    var regionSyncBytesEWMA = 0.0
+    var lastFrameEstimateCodec: UInt8 = 0
     var regionSubmitHead = 0
     /// Whether the link has room for AV1, judged once a second.
     var linkRoom = LinkRoomPolicy()
@@ -1447,7 +1466,8 @@ public final class HostEngine: @unchecked Sendable {
         // (nor is a paused second evidence of room: the count holds)
         guard var recovery = scaleRecovery, !contentPaused else { return }
         let queued = (videoSmoothedQueueUS ?? 0) >= VideoRateController.queueLowUS
-        let capacity = linkEstimate.capacityBytesPerSecond(nowUS: nowUS)
+        let rawCapacity = linkEstimate.capacityBytesPerSecond(nowUS: nowUS)
+        let capacity = rawCapacity == 0 ? 0 : max(rawCapacity, linkEstimate.deliveredBytesPerSecond(nowUS: nowUS))
         if recovery.noteSecond(nowUS: nowUS, linkCapacityBytesPerSecond: capacity, queued: queued) {
             let room = ScaleRecovery.roomFactor * ScalePressure.thinBitsPerSecond(pixels: recovery.fullPixels) / 8
             scaleReason = "\(ScaleRecovery.roomySeconds) s without a queue after a \(recovery.holdUS / 1_000_000) s hold; "
@@ -1720,7 +1740,15 @@ public final class HostEngine: @unchecked Sendable {
         governor.rotor = exhaustedAt >= 0 ? exhaustedAt : 0
         if governorDeferred > 0 {
             governor.noteDeferred()
-            noteLimited(nowUS: nowUS)
+            // Only mark the host link-limited when the governor is pacing for
+            // the network — not when CPU/encode duty or an explicit user
+            // bandwidth cap held tiles back (otherwise LinkEstimate reads our
+            // CPU-limited send rate as the link's capacity).
+            let userCapped: Bool
+            if case let .capped(cap) = rateLimit { userCapped = cap < governor.autoRate } else { userCapped = false }
+            if !governor.isEncodeBound && !userCapped {
+                noteLimited(nowUS: nowUS)
+            }
         }
         stats.governorDeferredTiles += governorDeferred
         let qualCount = qualTiles.count

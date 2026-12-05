@@ -376,6 +376,11 @@ private struct IPadHostEditorSheet: View {
                         }
                     }
                     Toggle("Use AV1 Video", isOn: $settings.videoAV1)
+                    if settings.videoAV1 && original.hostSupportsAV1 == false {
+                        Text("This host offered HEVC only on the last connection.")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
                 }
                 Section {
                     Button("Reset to Global Defaults") {

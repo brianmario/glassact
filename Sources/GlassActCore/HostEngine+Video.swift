@@ -161,8 +161,14 @@ extension HostEngine {
         regionStartSent = false
         regionFrameSeq = 0
         regionFramesPending = 0
+        regionPendingSyncs = 0
         regionPendingSinceUS = 0
         regionSubmitHead = 0
+        if codec != lastFrameEstimateCodec {
+            regionFrameBytesEWMA = 0
+            regionSyncBytesEWMA = 0
+            lastFrameEstimateCodec = codec
+        }
         regionEmptyDeliveries = 0
         syncRequestPending = false // the new generation starts on a sync frame
         resetClaimsInFlight()
@@ -544,13 +550,26 @@ extension HostEngine {
         return runs
     }
 
+    /// Estimated encoded bytes of frames already submitted to the async encoder
+    /// and not yet delivered. Separate inter/sync EWMAs keep keyframes from
+    /// inflating normal P-frame estimates while accounting for an in-flight
+    /// sync frame.
+    var pendingVideoBytes: Int {
+        guard regionFramesPending > 0 else { return 0 }
+        let syncs = min(regionPendingSyncs, regionFramesPending)
+        let inters = regionFramesPending - syncs
+        let syncEst = regionSyncBytesEWMA > 0 ? regionSyncBytesEWMA : regionFrameBytesEWMA
+        return Int(Double(syncs) * syncEst + Double(inters) * regionFrameBytesEWMA)
+    }
+
     /// Newest-wins pacing (the video-path INV-4): a frame is submitted only
     /// when the encoder pipeline and the transport backlog have room; a
     /// skipped frame is simply superseded by the next changed capture.
-    /// Transport-backlog skips with the encoder keeping up are bandwidth
-    /// pressure for the quality ladder; pipeline-full skips are CPU, which a
-    /// cheaper bitrate would not help. True when the frame went to the
-    /// encoder.
+    /// Real transport-backlog skips with the encoder keeping up are bandwidth
+    /// pressure for the quality ladder; self-imposed pacing skips (token
+    /// bucket or estimated in-flight encoder bytes) do not mark `hostLimited`
+    /// or bandwidth pressure; pipeline-full skips are CPU, which a cheaper
+    /// bitrate would not help. True when the frame went to the encoder.
     @discardableResult
     func submitRegionFrame(forceSync: Bool) -> Bool {
         guard let encoder = regionEncoder, let pixels = regionPixels else { return false }
@@ -558,19 +577,27 @@ extension HostEngine {
         // rate (VideoRateController). A byte limit (512 KB) would be 1.6 s of
         // lag at the 2.5 Mbps a remote Wi-Fi link carries.
         let backlog = transport.videoBacklogBytes
+        let backoffsBefore = videoRate.backoffs
         if videoRate.observe(nowUS: lastEncodeNowUS, backlogBytes: backlog, networkQueueUS: videoSmoothedQueueUS,
                              freshQueueUS: freshQueueSignal ? videoPingQueueUS : nil,
                              linkCapacity: linkCapacityBytesPerSecond) {
             regionEncoder?.setBitrateCap(videoRate.bitrateCap)
         }
+        // A real network-queue backoff (both smoothed and fresh queue > 60 ms
+        // while actively offering) proves the path's bottleneck is full even
+        // when a deep router buffer keeps `transport.videoBacklogBytes == 0`.
+        if videoRate.backoffs > backoffsBefore {
+            noteLimited(nowUS: lastEncodeNowUS)
+        }
         let encoderFull = regionFramesPending >= min(max(1, encoder.maxPendingFrames), Self.videoPendingFramesCap)
-        guard videoRate.allowsFrame(backlogBytes: backlog) else {
+        let gate = videoRate.frameGate(backlogBytes: backlog, pendingBytes: pendingVideoBytes)
+        if gate == .backlog {
             stats.videoBacklogSkips += 1
             noteLimited(nowUS: lastEncodeNowUS)
-            // Bandwidth pressure: backlog is full. If the encoder is NOT also
-            // full, this is the NETWORK, not the CPU → step quality down
-            // (cheaper bytes). If the encoder IS full too, it's CPU pressure,
-            // which newest-wins skipping already absorbs.
+            // Bandwidth pressure: real transport backlog is full. If the encoder
+            // is NOT also full, this is the NETWORK, not the CPU → step quality
+            // down (cheaper bytes). If the encoder IS full too, it's CPU
+            // pressure, which newest-wins skipping already absorbs.
             notePressure(bandwidth: true, cpu: encoderFull)
             evaluateQualityPressure()
             return false
@@ -584,7 +611,19 @@ extension HostEngine {
             stats.videoEncoderFullSkips += 1
             return false
         }
-        regionSubmitUS[(regionSubmitHead + regionFramesPending) % Self.videoPendingFramesCap] = clock?() ?? 0
+        guard gate == .allow else {
+            // Self-imposed pacing (token bucket or estimated in-flight encoder
+            // bytes): the transport itself isn't backlogged, so do not mark
+            // `hostLimited` (which would feed our paced rate back into
+            // `LinkEstimate` as link capacity and ratchet down) or charge
+            // false bandwidth pressure.
+            stats.videoPacingSkips += 1
+            return false
+        }
+        let submitSlot = (regionSubmitHead + regionFramesPending) % Self.videoPendingFramesCap
+        regionSubmitUS[submitSlot] = clock?() ?? 0
+        regionSubmitSync[submitSlot] = forceSync
+        if forceSync { regionPendingSyncs += 1 }
         if regionFramesPending == 0 { regionPendingSinceUS = max(lastEncodeNowUS, 1) }
         regionFramesPending += 1
         if stats.videoFramesSent == 0 && firstVideoSubmitUS == 0 {
@@ -753,6 +792,9 @@ extension HostEngine {
     func videoEncoderDelivered(generation: UInt32, data: [UInt8], sync: Bool, config: [UInt8]?) {
         guard regionActive, generation == regionGeneration else { return }
         if regionFramesPending > 0 {
+            if regionSubmitSync[regionSubmitHead] && regionPendingSyncs > 0 {
+                regionPendingSyncs -= 1
+            }
             regionFramesPending -= 1
             if let clock {
                 stats.videoEncodeUSSum &+= clock() &- regionSubmitUS[regionSubmitHead]
@@ -836,6 +878,18 @@ extension HostEngine {
             return
         }
         stats.videoFramesSent += 1
+        let frameSize = Double(data.count)
+        if sync {
+            regionSyncBytesEWMA = regionSyncBytesEWMA == 0
+                ? frameSize : regionSyncBytesEWMA * 0.75 + frameSize * 0.25
+        } else {
+            // Fast attack (0.5) catches sudden spikes (e.g. Show Desktop) on
+            // the first large frame so a 3-frame pipeline doesn't burst;
+            // gentler decay (0.25) avoids oscillating on single small frames.
+            let alpha = frameSize > regionFrameBytesEWMA ? 0.5 : 0.25
+            regionFrameBytesEWMA = regionFrameBytesEWMA == 0
+                ? frameSize : regionFrameBytesEWMA * (1 - alpha) + frameSize * alpha
+        }
         noteUpdateSent(nowUS: clock?() ?? lastEncodeNowUS)
         if sync { stats.videoSyncBytesSent += data.count }
         if stats.videoFramesSent == 1, let onFirstVideoFrame {
@@ -927,6 +981,9 @@ extension HostEngine {
         regionEncoder?.stop()
         regionEncoder = nil
         regionActive = false
+        regionFramesPending = 0
+        regionPendingSyncs = 0
+        regionPendingSinceUS = 0
         syncRequestPending = false
         resetClaimsInFlight()
         for t in claimPendingTiles { claimPending[Int(t)] = false }

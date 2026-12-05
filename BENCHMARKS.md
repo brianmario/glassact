@@ -360,6 +360,7 @@ the numbers and the reasoning.
 | Tile records over QUIC streams | prototype removed 2026-10-13; issue #10 | no round converged within 30 s at 1–3 % loss | [entry](#prototype-tile-records-over-quic-streams-2026-09-27) |
 | `NetworkConnection<QUIC>` (one tunnel) | not adopted 2026-09, again 2026-11 on macOS 27.2; issue #10 | no batch or idempotent datagram send: 3–4× the Host CPU per datagram (23.4–26.0 vs 6.3–7.3 µs idle; ~5× on a busy Mac) | [2026-09](#networkconnectionquic-spike--not-adopted-2026-09-27), [2026-11](#one-quic-tunnel-spike-on-macos-27-2026-11-26) |
 | One tunnel on the group API: datagrams advertised on the stream group, a datagram flow extracted at each end | works, not adopted as is, 2026-11; issue #10 | one connection carried control, video and 12,000/12,000 datagrams a round at today's CPU; under 1–3 % emulated loss its datagrams held control pings at a 1.4–6.7 s median, against 22–43 ms on two tunnels (VM host, 2026-11-28); content priorities and an in-flight cap showed no effect, and paced under capacity control's p95 stayed 3–21× two tunnels' (loopback re-timed idle; the VM cells re-run at Mac load 3–8); macOS 27.2 only | [entry](#one-quic-tunnel-spike-on-macos-27-2026-11-26) |
+| Video rate control: split real backlog vs self-imposed pacing (`FrameGate`), account for in-flight async encoder bytes, floor `linkCapacityBytesPerSecond` by recent delivered, exclude CPU/encode-bound tile deferrals from `hostLimited` | kept | 5K `photos` `--video vt` 14 Mbit/s (500 ms buf): 97 → **100 frames**, backoffs 4 → **3**, delivered 9.30 → **10.82 Mbit/s** (target 6.26 → 8.65, final rate 10.72 → **13.53 Mbit/s**), PSNR 38.38 → **38.90 dB** (+0.52 dB), SSIM 0.9735 → 0.9746, 0 real backlog skips; `photos` 2 Mbit (`vt` / `hybrid-hevc`) and `maps` 14 Mbit (clean & power-save) unchanged; 3-frame async pipeline unit rig: worst gap >240 → **<200 ms**, peak backlog >140 → **≤100 KB** | [entry](#video-rate-control-backlog-vs-pacing-in-flight-encoder-bytes-and-link-capacity-floor-2026-12-05) |
 | Std-only Rust QUIC transport (`rust/quic`, wired `QUICTransport` `glassact-2`, branch `rust-quic`; issue #10) | wired and measured; `DeliveryRate` kept as-is, pending PR | wired `QUICTransport` vs `main` two tunnels (M4 Pro): loopback 12k burst 7.75–7.82 vs 6.39–6.70 µs/dg Host (1227 B vs 9 KB `lo0` jumbo), **5.87–5.88 vs 10.70–10.97 µs/dg Viewer** (−46 %); 20 ms relay 1–3 % loss: control p95 **28–56 ms vs 153–8,899 ms**, 8 MiB video **108–120 ms vs 1.8–3.9 s/incomplete** (16–33× faster), Host CPU **3–4.6× lower**; 2048² engine convergence **3–6.3× faster** at 1–3 % loss (3.8–8.9 vs 18.5–33.4 s) and −46 to −52 % Viewer CPU; steady bottlenecks beat `main` with 0 drop-tail losses on 2-BDP / 3 Mbit; fixed `videoBacklogBytes` (`unacked → unsent`) | [spike](#std-only-rust-quic-transport-spike-gates-1-and-3-2026-11-29), [wired](#wired-rust-quictransport-glassact-2-vs-two-tunnel-networkframework-2026-11-30) |
 
 **Engine and build**
@@ -402,6 +403,28 @@ answered; each result stays in the log.
 Newest first. Entries keep the names and numbers of their day: a later
 entry may supersede an earlier one, and the decisions table above says
 which.
+
+### Video rate control: backlog vs pacing, in-flight encoder bytes, and link-capacity floor (2026-12-05)
+
+Diagnosed from a live M1 / macOS 14.8.9 HEVC session over a ~13–14 Mbit/s link (4–12 fps stalls during Show Desktop):
+1. `HostEngine.linkCapacityBytesPerSecond` returned raw 60 s queued `LinkEstimate.capacityBytesPerSecond` without flooring by 10 s `deliveredBytesPerSecond` (unlike `thinLinkEvidence()`), letting a stale/low queued sample pin `vlink` below recent proven delivery.
+2. `VideoRateController.allowsFrame` lumped real transport backlog (`backlogBytes >= queueLimitBytes`) with self-imposed token-bucket pacing (`tokens <= 0`): pacing skips called `noteLimited()` (feeding our own paced rate back into `LinkEstimate` as a queued capacity ceiling — a self-ratchet) and `notePressure(bandwidth: true)` (driving quality down on a clean path). Split into `VideoRateController.FrameGate` (`.allow`, `.backlog`, `.pacing`); only `.backlog` (and real `VideoRateController` network-queue backoffs, so deep-buffered bottlenecks still measure capacity when `transport.videoBacklogBytes == 0`) marks `hostLimited`, and only `.backlog` / real standing network queues charge bandwidth pressure.
+3. `SendGovernor.isEncodeBound` prevents CPU/encode-duty-bound (and user-capped) tile deferrals from calling `noteLimited()` and poisoning `LinkEstimate`.
+4. `HostEngine+Video` tracks estimated in-flight async encoder bytes (`pendingVideoBytes`: separate inter-frame fast-attack/gentle-decay EWMA and sync-frame EWMA across `regionFramesPending`) and passes them to `VideoRateController.frameGate(backlogBytes:pendingBytes:)`, preventing a 3-frame VT pipeline from dumping 200+ KB bursts into a small cwnd/bucket and stalling ~300 ms while token debt drains (uncapped LAN `rate == 0 && startupCap == nil` stays unpaced).
+
+**5K loop replays (`glassact-bench replay --mode loop`, M4 Pro, Release, 300 frames, `--link-buffer-ms 500`, seed 1; all runs settled byte-exact):**
+
+| trace / link / video | metric | before (`242076b`) | after |
+|---|---|---|---|
+| `photos` (`glassact-1786116654.scap`) · 14 Mbit/s · 30–40 ms · `--video vt` | frames / backoffs / end rate | 97 / 4 / 10.72 Mbit/s | **100** / **3** / **13.53 Mbit/s** |
+| | video rate (target) · PSNR · SSIM | 9.30 (6.26) Mbit/s · 38.38 dB · 0.9735 | **10.82 (8.65) Mbit/s** · **38.90 dB** · **0.9746** |
+| | gate skips (backlog / pacing) | 185 combined | **0** / 182 |
+| `photos` · 2 Mbit/s · 30–40 ms · `--video vt` | frames / backoffs / PSNR / auto-scale | 14 / 1 / 36.95 dB / 5.1 s | 14 / 1 / 36.95 dB / 5.1 s (backlog 248 / pacing 20) |
+| `photos` · 2 Mbit/s · 30–40 ms · `--video hybrid-hevc` | frames / backoffs / PSNR / auto-scale | 89 / 6 / 38.14 dB / 6.1 s | 89 / 6 / 38.14 dB / 6.1 s (backlog 52 / pacing 141) |
+| `maps` (`glassact-1794284096.scap`) · 14 Mbit/s · 30–40 ms · `--video vt` | frames / p50 / p95 / PSNR | 153 / 47 ms / 118 ms / 48.16 dB | 153 / 47 ms / 118 ms / 48.16 dB |
+| `maps` · 14 Mbit/s · 15–25 ms · `--power-save 10-80` · `--video vt` | frames / p50 / p95 / PSNR | 153 / 31 ms / 87 ms / 47.84 dB | 153 / 31 ms / 87 ms / 47.84 dB |
+
+Note: `replay --mode loop` drains VT output per virtual tick (`BenchVTPipeline.drain()`), so the 3-frame async burst-stall fix is additionally pinned by deterministic async-pipeline unit tests (`VideoRateControllerTests.asyncPipelinePendingBytesPreventsBurstStalls`: worst inter-frame gap >240 → <200 ms, peak backlog >140 → ≤100 KB; `VideoRateRatchetTests.asyncThreeFramePipelineStreamsSmoothlyOverMediumLink`: ≥15 fps and <220 ms worst gap over a 13 Mbit/s, 72 KB buffer link).
 
 ### In-house Rust VP8 lossy intra encoder (`rust/webp`, Stage 3) with NEON/SSE2 SIMD (2026-12-05)
 

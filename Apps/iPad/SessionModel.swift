@@ -524,7 +524,8 @@ final class SessionModel {
                 bonjourName: matchedNearby?.name,
                 isLaptop: matchedNearby?.isLaptop,
                 settings: self.activeSettings,
-                updateSettings: false
+                updateSettings: false,
+                hostSupportsAV1: controller.hostSupportsAV1()
             ) {
                 self.activeHostID = saved.id
                 self.sessionName = saved.name

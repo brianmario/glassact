@@ -458,6 +458,10 @@ public final class ViewerSession: @unchecked Sendable {
         queue.sync { engine.hostCaps & WireCaps.windowList != 0 }
     }
 
+    public func hostSupportsAV1() -> Bool {
+        queue.sync { engine.hostCaps & (WireCaps.videoAV1 | WireCaps.videoAV1GlassAct) != 0 }
+    }
+
     /// The configured canvas grid, synchronously — waits for the apply
     /// queue, so only for one-off events, never for polling.
     public func configuredGrid() -> TileGrid? {
