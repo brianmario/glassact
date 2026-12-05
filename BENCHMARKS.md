@@ -404,6 +404,42 @@ Newest first. Entries keep the names and numbers of their day: a later
 entry may supersede an earlier one, and the decisions table above says
 which.
 
+### Metal AV1: MSL 3.1 port for macOS 14.4+ compatibility (2026-12-05)
+
+Ported the AV1 Metal kernels and shared `Sources/AV1Core/include/av1g` headers from MSL 4.1 (macOS 27+) to MSL 3.1 (macOS 14.4+) so Glass Act's host-side AV1 encoder runs on all Apple-silicon Macs the Host supports: explicit `device`/`threadgroup`/`thread`/`constant` qualifiers and pointer templates in shared headers and shaders, 36 C++ lambdas replaced with `static inline` helpers/functors, `if constexpr` in `rc_inv.h` replaced with C++14 specializations, mixed `device`/`threadgroup` ternaries in `k_recon.h` split into templated helpers, and `threadgroup atomic_float` SATD accumulators in `k_analysis.h`/`k_recon.h` replaced with exact quarter-SATD `threadgroup atomic_uint` integers (`* 0.25f` on read). `AV1ShaderSource` and `scripts/build-rust` compile as MSL 3.1 (`mathMode = .safe` on macOS 15+, `fastMathEnabled = false` on macOS 14; `-std=metal3.1 -fmetal-math-mode=safe -mmacosx-version-min=14.4`).
+
+Every output stream is byte-for-byte identical to `main` (`2298f14`), with zero regression and a modest speedup from explicit address-space qualification in `k_analysis_small.h` (notably 8×8 analysis, which previously spilled 3.4–3.6 KiB under generic pointers) and faster warm pipeline realization.
+
+**Warm interleaved A/B (`glassact-bench`, M4 Pro, macOS 27.2, Release, 5120×2880, q36, turbo, tiles 3x0; `main` at `2298f14` vs `feat/av1-msl31`):**
+
+Stage-by-stage GPU profile (`av1seq --profile --inter`, `glassact-1795125212.scap` frames 220..<235, best of 10 dispatches, 2 interleaved runs each):
+
+| GPU stage | before (MSL 4.1) | after (MSL 3.1) | delta |
+|---|---:|---:|---:|
+| motion search (`k_me`) | 5.07 ms | 5.07 ms | 0.0 % |
+| inter candidates (`k_inter`) | 4.49 ms | 4.48 ms | −0.2 % |
+| **intra analysis total** | **11.30 ms** | **10.35 ms** | **−8.4 %** |
+| — `4×4` | 1.16 ms | 1.13 ms | −2.6 % |
+| — **`8×8`** | **2.97 ms** | **2.35 ms** | **−20.9 %** |
+| — `16×16` | 1.64 ms | 1.59 ms | −3.0 % |
+| — `32×32` | 2.56 ms | 2.51 ms | −2.0 % |
+| — `64×64` | 2.66 ms | 2.61 ms | −1.9 % |
+| partition (`k_dp`) | 0.20 ms | 0.20 ms | 0.0 % |
+| leaves (`k_leaf`) | 0.19 ms | 0.19 ms | 0.0 % |
+| learned pruning (`k_ml`) | 1.77 ms | 1.78 ms | +0.6 % |
+
+End-to-end sequences (`av1seq --inter --no-planes --digest`) and full-GPU keyframe closed loop (`av1still`, `photos` frame 100, median of 5):
+
+| workload | before (MSL 4.1) | after (MSL 3.1) | digest / parity |
+|---|---:|---:|---|
+| `glassact-1795125212` · 30 f (3 runs median) | 35.6 fps · 37.7 inter fps (GPU 16.2 ms) | **50.0 fps · 55.2 inter fps** (GPU 16.0 ms) | `5818bb314e7cbefe` (exact) |
+| `glassact-1795125212` · 60 f | 44.6 fps · 46.4 inter fps (GPU 16.1 ms) | **55.4 fps · 58.4 inter fps** (GPU 15.9 ms) | `80773961bcf3a161` (exact) |
+| `glassact-1795125212` · pure steady-state (f 30→60) | 59.6 inter fps (16.77 ms/f) | **61.6 inter fps (16.23 ms/f)** | **+3.3 % steady-state** |
+| `photos` (`glassact-1786116654`) · 30 f (3 runs median) | 142.4 fps · 184.7 inter fps (GPU 4.5 ms) | **144.0 fps · 186.4 inter fps** (GPU 4.4 ms) | `327f13f8b9a35334` (exact) |
+| `av1still` (`photos` f 100, full GPU `k_recon.h`) | GPU 711.0 ms (closed loop 666.0) · wall 751 ms | **GPU 706.5 ms (closed loop 662.3) · wall 746 ms** | 443.7 KB · 36.87 dB (exact) |
+
+Note: on `glassact-1795125212`, `main` consistently paid ~245 ms of fixed frame-1 overhead realizing lazy inter/fast-picture Metal pipelines even with a warm cache, inflating the 30-frame/60-frame headline delta; differencing 60-frame minus 30-frame wall time isolates pure steady-state throughput (+3.3 % faster on MSL 3.1).
+
 ### Video rate control: backlog vs pacing, in-flight encoder bytes, and link-capacity floor (2026-12-05)
 
 Diagnosed from a live M1 / macOS 14.8.9 HEVC session over a ~13–14 Mbit/s link (4–12 fps stalls during Show Desktop):
