@@ -42,6 +42,30 @@ impl<'a> BoolDecoder<'a> {
     }
 
     #[inline(always)]
+    pub(crate) fn data(&self) -> &'a [u8] {
+        self.data
+    }
+
+    #[inline(always)]
+    pub(crate) fn parts(&self) -> (usize, u64, u32, i32) {
+        (self.pos, self.value, self.range, self.bits)
+    }
+
+    #[inline(always)]
+    pub(crate) fn restore(&mut self, pos: usize, value: u64, range: u32, bits: i32) {
+        self.pos = pos;
+        self.value = value;
+        self.range = range;
+        self.bits = bits;
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn load_bytes_tail_cold(&mut self) {
+        self.load_bytes_tail();
+    }
+
+    #[inline(always)]
     fn load_bytes(&mut self) {
         if let Some(chunk) = self.data.get(self.pos..).and_then(|s| s.first_chunk::<8>()) {
             // Single 64-bit big-endian load of 7 bytes (56 bits).

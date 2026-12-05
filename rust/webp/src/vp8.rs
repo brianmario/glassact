@@ -13,7 +13,7 @@ use crate::vp8_tables::{
     DEFAULT_COEFF_PROBS, H_PRED, KF_BMODE_PROBS, NUM_BANDS, NUM_CTX, NUM_MB_SEGMENTS, NUM_PROBAS, NUM_TYPES, TM_PRED,
     V_PRED, ZIGZAG,
 };
-use crate::vp8_yuv::yuv420_to_bgra_fancy;
+use crate::vp8_yuv::yuv420_to_bgra_fancy_band;
 use crate::{Error, MAX_DIMENSION, MAX_PIXELS, Result};
 
 const VP8_START_CODE: [u8; 3] = [0x9D, 0x01, 0x2A];
@@ -318,6 +318,9 @@ impl Vp8Decoder {
         let mut v_coeffs = [0i16; 64];
 
         let part_mask = num_parts - 1;
+        let y_origin = y_stride + PLANE_PAD;
+        let uv_origin = uv_stride + PLANE_PAD;
+        let mut next_yuv_y = 0usize;
 
         for mb_y in 0..mb_h {
             let mut left_modes = [B_DC_PRED; 4];
@@ -594,36 +597,75 @@ impl Vp8Decoder {
                     }
                 }
             }
-        }
 
-        // 4. In-loop deblocking filter (RFC 6386 §15: raster order across macroblocks).
-        let y_origin = y_stride + PLANE_PAD;
-        let uv_origin = uv_stride + PLANE_PAD;
-        if filter_type > 0 {
-            let y_active = &mut self.y_plane[y_origin..];
-            let u_active = &mut self.u_plane[uv_origin..];
-            let v_active = &mut self.v_plane[uv_origin..];
-            for mb_y in 0..mb_h {
-                for mb_x in 0..mb_w {
-                    let fi = self.filter_infos[mb_y * mb_w + mb_x];
-                    filter_macroblock(
-                        filter_type,
-                        fi,
-                        mb_x,
-                        mb_y,
-                        y_active,
-                        y_stride,
-                        u_active,
-                        v_active,
-                        uv_stride,
-                    );
+            // Row-pipelined in-loop deblocking + YUV->BGRA with 1-MB-row lag:
+            // Row `mb_y` has finished reading row `mb_y - 1`'s unfiltered bottom border,
+            // so filtering `f = mb_y - 1` is bit-exact and finalizes all luma rows up to
+            // `f * 16 + 9` (`uv` rows up to `f * 8 + 4`), keeping active rows in L1/L2 cache.
+            if mb_y > 0 {
+                let f = mb_y - 1;
+                if filter_type > 0 {
+                    let y_active = &mut self.y_plane[y_origin..];
+                    let u_active = &mut self.u_plane[uv_origin..];
+                    let v_active = &mut self.v_plane[uv_origin..];
+                    for mb_x in 0..mb_w {
+                        let fi = self.filter_infos[f * mb_w + mb_x];
+                        filter_macroblock(
+                            filter_type,
+                            fi,
+                            mb_x,
+                            f,
+                            y_active,
+                            y_stride,
+                            u_active,
+                            v_active,
+                            uv_stride,
+                        );
+                    }
                 }
+                let end_y = (f * 16 + 9).min(height);
+                yuv420_to_bgra_fancy_band(
+                    width,
+                    height,
+                    next_yuv_y,
+                    end_y,
+                    &self.y_plane[y_origin..],
+                    y_stride,
+                    &self.u_plane[uv_origin..],
+                    &self.v_plane[uv_origin..],
+                    uv_stride,
+                    alpha,
+                    dst,
+                );
+                next_yuv_y = end_y;
             }
         }
 
-        // 5. YUV 4:2:0 -> BGRA (bit-exact BT.601 fancy upsampling + optional fused alpha).
-        yuv420_to_bgra_fancy(
+        // Filter final macroblock row and emit remaining BGRA rows.
+        if filter_type > 0 {
+            let f = mb_h - 1;
+            let y_active = &mut self.y_plane[y_origin..];
+            let u_active = &mut self.u_plane[uv_origin..];
+            let v_active = &mut self.v_plane[uv_origin..];
+            for mb_x in 0..mb_w {
+                let fi = self.filter_infos[f * mb_w + mb_x];
+                filter_macroblock(
+                    filter_type,
+                    fi,
+                    mb_x,
+                    f,
+                    y_active,
+                    y_stride,
+                    u_active,
+                    v_active,
+                    uv_stride,
+                );
+            }
+        }
+        yuv420_to_bgra_fancy_band(
             width,
+            height,
+            next_yuv_y,
             height,
             &self.y_plane[y_origin..],
             y_stride,
@@ -755,6 +797,8 @@ fn decode_large_coeff(br: &mut BoolDecoder<'_>, p: &[u8; NUM_PROBAS]) -> i32 {
 
 /// Decodes one 4x4 block of quantized coefficients starting at zig-zag index `start`
 /// (`0` or `1`), returning the position past the last non-zero coefficient.
+/// Register-caches `(pos, value, range, bits)` across the entire block so LLVM never
+/// spills `BoolDecoder` state to memory between boolean reads.
 #[inline(never)]
 fn decode_coeffs(
     br: &mut BoolDecoder<'_>,
@@ -764,35 +808,100 @@ fn decode_coeffs(
     start: usize,
     out: &mut [i16; 16],
 ) -> usize {
+    let data = br.data();
+    let safe_end = data.len().checked_sub(8);
+    let (mut pos, mut value, mut range, mut bits) = br.parts();
+
+    macro_rules! refill_if_needed {
+        () => {
+            if bits < 0 {
+                if let Some(se) = safe_end
+                    && pos <= se
+                {
+                    let chunk: [u8; 8] = data[pos..pos + 8].try_into().unwrap();
+                    let word = u64::from_be_bytes(chunk) >> 8;
+                    value = word | (value << 56);
+                    pos += 7;
+                    bits += 56;
+                } else {
+                    br.restore(pos, value, range, bits);
+                    br.load_bytes_tail_cold();
+                    (pos, value, range, bits) = br.parts();
+                }
+            }
+        };
+    }
+
+    macro_rules! read_bool_reg {
+        ($prob:expr) => {{
+            refill_if_needed!();
+            let bpos = bits as u32;
+            let split = (range * ($prob as u32)) >> 8;
+            let val = (value >> bpos) as u32;
+            let bit = val > split;
+            if bit {
+                range -= split;
+                value -= ((split + 1) as u64) << bpos;
+            } else {
+                range = split + 1;
+            }
+            let shift = range.leading_zeros() - 24;
+            range <<= shift;
+            bits -= shift as i32;
+            range -= 1;
+            bit
+        }};
+    }
+
     let mut n = start;
     let mut p = &type_probs[n][ctx];
     while n < 16 {
-        if !br.read_bool(p[0]) {
+        if !read_bool_reg!(p[0]) {
+            br.restore(pos, value, range, bits);
             return n; // DCT_EOB
         }
-        while !br.read_bool(p[1]) {
+        while !read_bool_reg!(p[1]) {
             n += 1;
             if n == 16 {
+                br.restore(pos, value, range, bits);
                 return 16;
             }
             p = &type_probs[n][0];
         }
-        let mag = if !br.read_bool(p[2]) {
+        let mag = if !read_bool_reg!(p[2]) {
             if n + 1 < 16 {
                 p = &type_probs[n + 1][1];
             }
             1
         } else {
+            br.restore(pos, value, range, bits);
             let v = decode_large_coeff(br, p);
+            (pos, value, range, bits) = br.parts();
             if n + 1 < 16 {
                 p = &type_probs[n + 1][2];
             }
             v
         };
-        let signed = br.read_signed(mag);
+        // Branchless equiprobable sign bit in registers.
+        refill_if_needed!();
+        let signed = if range < 254 {
+            let bpos = bits as u32;
+            let split = range >> 1;
+            let val = (value >> bpos) as u32;
+            let mask = (split.wrapping_sub(val) as i32) >> 31;
+            bits -= 1;
+            range = range.wrapping_add(mask as u32) | 1;
+            value -= (((split + 1) & (mask as u32)) as u64) << bpos;
+            (mag ^ mask) - mask
+        } else if read_bool_reg!(128u8) {
+            -mag
+        } else {
+            mag
+        };
         let q = dq[usize::from(n > 0)] as i32;
         out[ZIGZAG[n] & 15] = (signed * q) as i16;
         n += 1;
     }
+    br.restore(pos, value, range, bits);
     16
 }

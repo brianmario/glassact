@@ -426,6 +426,32 @@ fn simd_vp8l_predictors_and_cross_color_match_scalar_bit_exact() {
         simd_vp8l::predictor_add_avg2_scalar(&mut rg, &a, &b);
         assert_eq!(sg, rg, "add_avg2 len={len}");
 
+        let c: Vec<u32> = (0..len).map(|_| next_u32()).collect();
+
+        let mut s5 = base.clone();
+        let mut r5 = base.clone();
+        let l5s = simd_vp8l::predictor_mode5(&mut s5, &a, &b, left);
+        let l5r = simd_vp8l::predictor_mode5_scalar(&mut r5, &a, &b, left);
+        assert_eq!((s5, l5s), (r5, l5r), "mode5 len={len}");
+
+        let mut s6 = base.clone();
+        let mut r6 = base.clone();
+        let l6s = simd_vp8l::predictor_mode6(&mut s6, &a, left);
+        let l6r = simd_vp8l::predictor_mode6_scalar(&mut r6, &a, left);
+        assert_eq!((s6, l6s), (r6, l6r), "mode6 len={len}");
+
+        let mut s7 = base.clone();
+        let mut r7 = base.clone();
+        let l7s = simd_vp8l::predictor_mode7(&mut s7, &a, left);
+        let l7r = simd_vp8l::predictor_mode7_scalar(&mut r7, &a, left);
+        assert_eq!((s7, l7s), (r7, l7r), "mode7 len={len}");
+
+        let mut s10 = base.clone();
+        let mut r10 = base.clone();
+        let l10s = simd_vp8l::predictor_mode10(&mut s10, &a, &b, &c, left);
+        let l10r = simd_vp8l::predictor_mode10_scalar(&mut r10, &a, &b, &c, left);
+        assert_eq!((s10, l10s), (r10, l10r), "mode10 len={len}");
+
         let mut s11 = base.clone();
         let mut r11 = base.clone();
         let l11s = simd_vp8l::predictor_mode11(&mut s11, &a, &b, left);
@@ -443,6 +469,12 @@ fn simd_vp8l_predictors_and_cross_color_match_scalar_bit_exact() {
         let l13s = simd_vp8l::predictor_mode13(&mut s13, &a, &b, left);
         let l13r = simd_vp8l::predictor_mode13_scalar(&mut r13, &a, &b, left);
         assert_eq!((s13, l13s), (r13, l13r), "mode13 len={len}");
+
+        let mut sg_s = base.clone();
+        let mut sg_r = base.clone();
+        simd_vp8l::subtract_green(&mut sg_s);
+        simd_vp8l::subtract_green_scalar(&mut sg_r);
+        assert_eq!(sg_s, sg_r, "subtract_green len={len}");
     }
 
     // Exhaustive cross-color check across all 256 green values x all 256 signed coefficients
@@ -639,6 +671,106 @@ fn simd_vp8_yuv_exhaustive_24bit_and_upsample_match_scalar() {
             vp8_yuv::yuv420_to_bgra_fancy(w, h, &y, y_stride, &u, &v, uv_stride, a_opt, &mut s_out);
             vp8_yuv::yuv420_to_bgra_fancy_scalar(w, h, &y, y_stride, &u, &v, uv_stride, a_opt, &mut r_out);
             assert_eq!(s_out, r_out, "upsample {w}x{h} alpha={with_alpha}");
+        }
+    }
+}
+
+#[test]
+fn simd_vp8_dsp_matches_scalar_bit_exact() {
+    use glassact_webp::{simd_vp8_dsp, vp8_dsp, vp8_tables};
+    let mut state: u64 = 0xD5B0_CAFE_1234_5678;
+    let mut next_u64 = || -> u64 {
+        state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    };
+
+    // 1. iDCT4x4 and DC-only iDCT across random, sparse, and extreme hostile i16 inputs.
+    let stride = 32usize;
+    let offset = 2 * stride + 7;
+    for case in 0..500 {
+        let mut coeffs = [0i16; 16];
+        for c in &mut coeffs {
+            *c = match case % 5 {
+                0 => (next_u64() as i16) >> 6,
+                1 => next_u64() as i16,
+                2 => {
+                    if (next_u64() & 3) == 0 {
+                        (next_u64() as i16) >> 4
+                    } else {
+                        0
+                    }
+                }
+                3 => {
+                    if (next_u64() & 1) == 0 {
+                        i16::MAX
+                    } else {
+                        i16::MIN
+                    }
+                }
+                _ => ((next_u64() % 33) as i16) - 16,
+            };
+        }
+        let base: Vec<u8> = (0..10 * stride).map(|_| next_u64() as u8).collect();
+        let mut dst_simd = base.clone();
+        let mut dst_ref = base.clone();
+        simd_vp8_dsp::inverse_dct4x4_add(&coeffs, &mut dst_simd, offset, stride);
+        vp8_dsp::inverse_dct4x4_add_scalar(&coeffs, &mut dst_ref, offset, stride);
+        assert_eq!(dst_simd, dst_ref, "idct4x4 case={case}");
+
+        let dc = coeffs[0];
+        let mut dc_simd = base.clone();
+        let mut dc_ref = base;
+        simd_vp8_dsp::inverse_dct4x4_dc_add(dc, &mut dc_simd, offset, stride);
+        vp8_dsp::inverse_dct4x4_dc_add_scalar(dc, &mut dc_ref, offset, stride);
+        assert_eq!(dc_simd, dc_ref, "idct4x4_dc case={case} dc={dc}");
+    }
+
+    // 2. 16x16 and 8x8 intra predictors across all 4 modes x 4 border combinations.
+    let modes = [
+        vp8_tables::DC_PRED,
+        vp8_tables::V_PRED,
+        vp8_tables::H_PRED,
+        vp8_tables::TM_PRED,
+    ];
+    let p_stride = 48usize;
+    let p_off = p_stride + 16;
+    for case in 0..40 {
+        let base: Vec<u8> = (0..20 * p_stride)
+            .map(|_| match case % 4 {
+                0 => next_u64() as u8,
+                1 => {
+                    if (next_u64() & 1) == 0 {
+                        0
+                    } else {
+                        255
+                    }
+                }
+                2 => 127 + ((next_u64() % 3) as u8),
+                _ => (next_u64() & 0x3F) as u8,
+            })
+            .collect();
+        for &mode in &modes {
+            for has_top in [false, true] {
+                for has_left in [false, true] {
+                    let mut s16 = base.clone();
+                    let mut r16 = base.clone();
+                    simd_vp8_dsp::predict_16x16(mode, has_top, has_left, &mut s16, p_off, p_stride);
+                    vp8_dsp::predict_16x16_scalar(mode, has_top, has_left, &mut r16, p_off, p_stride);
+                    assert_eq!(
+                        s16, r16,
+                        "pred16x16 mode={mode} top={has_top} left={has_left} case={case}"
+                    );
+
+                    let mut s8 = base.clone();
+                    let mut r8 = base.clone();
+                    simd_vp8_dsp::predict_8x8(mode, has_top, has_left, &mut s8, p_off, p_stride);
+                    vp8_dsp::predict_8x8_scalar(mode, has_top, has_left, &mut r8, p_off, p_stride);
+                    assert_eq!(s8, r8, "pred8x8 mode={mode} top={has_top} left={has_left} case={case}");
+                }
+            }
         }
     }
 }

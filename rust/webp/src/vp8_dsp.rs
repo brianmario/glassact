@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+use crate::simd_vp8_dsp;
 use crate::vp8_tables::{
     B_DC_PRED, B_HD_PRED, B_HE_PRED, B_HU_PRED, B_LD_PRED, B_RD_PRED, B_TM_PRED, B_VE_PRED, B_VL_PRED, B_VR_PRED,
     DC_PRED, H_PRED, TM_PRED, V_PRED,
@@ -60,8 +61,14 @@ fn mul2(a: i32) -> i32 {
     a.wrapping_mul(35468) >> 16
 }
 
-/// Exact RFC 6386 §14.4 4x4 inverse DCT added in place to `dst` at `(ox, oy)` with `stride`.
+/// Exact RFC 6386 §14.4 4x4 inverse DCT added in place to `dst` at `offset` with `stride`.
+#[inline]
 pub fn inverse_dct4x4_add(input: &[i16; 16], dst: &mut [u8], offset: usize, stride: usize) {
+    simd_vp8_dsp::inverse_dct4x4_add(input, dst, offset, stride);
+}
+
+/// Scalar reference for `inverse_dct4x4_add` (kept for SIMD verification tests).
+pub fn inverse_dct4x4_add_scalar(input: &[i16; 16], dst: &mut [u8], offset: usize, stride: usize) {
     let mut tmp = [0i32; 16];
     for i in 0..4 {
         let i0 = input[i] as i32;
@@ -92,7 +99,13 @@ pub fn inverse_dct4x4_add(input: &[i16; 16], dst: &mut [u8], offset: usize, stri
 }
 
 /// Fast DC-only 4x4 inverse DCT add when only `input[0]` is non-zero.
+#[inline]
 pub fn inverse_dct4x4_dc_add(dc_val: i16, dst: &mut [u8], offset: usize, stride: usize) {
+    simd_vp8_dsp::inverse_dct4x4_dc_add(dc_val, dst, offset, stride);
+}
+
+/// Scalar reference for `inverse_dct4x4_dc_add`.
+pub fn inverse_dct4x4_dc_add_scalar(dc_val: i16, dst: &mut [u8], offset: usize, stride: usize) {
     let delta = (dc_val as i32 + 4) >> 3;
     for y in 0..4 {
         let row = offset + y * stride;
@@ -102,10 +115,14 @@ pub fn inverse_dct4x4_dc_add(dc_val: i16, dst: &mut [u8], offset: usize, stride:
     }
 }
 
-/// 16x16 luma intra prediction into `buf` (24-wide working block, active MB at `offset`).
-/// `top` (`offset - stride .. +16`), `left` (`offset - 1 + y * stride`), and `tl` (`offset - stride - 1`)
-/// must already be populated (with 127/129 border defaults when on frame edges).
+/// 16x16 luma intra prediction into `buf` at `offset` with `stride`.
+#[inline]
 pub fn predict_16x16(mode: u8, has_top: bool, has_left: bool, buf: &mut [u8], offset: usize, stride: usize) {
+    simd_vp8_dsp::predict_16x16(mode, has_top, has_left, buf, offset, stride);
+}
+
+/// Scalar reference for `predict_16x16`.
+pub fn predict_16x16_scalar(mode: u8, has_top: bool, has_left: bool, buf: &mut [u8], offset: usize, stride: usize) {
     match mode {
         DC_PRED => {
             let val = match (has_top, has_left) {
@@ -170,7 +187,13 @@ pub fn predict_16x16(mode: u8, has_top: bool, has_left: bool, buf: &mut [u8], of
 }
 
 /// 8x8 chroma intra prediction into `buf` at `offset` with `stride`.
+#[inline]
 pub fn predict_8x8(mode: u8, has_top: bool, has_left: bool, buf: &mut [u8], offset: usize, stride: usize) {
+    simd_vp8_dsp::predict_8x8(mode, has_top, has_left, buf, offset, stride);
+}
+
+/// Scalar reference for `predict_8x8`.
+pub fn predict_8x8_scalar(mode: u8, has_top: bool, has_left: bool, buf: &mut [u8], offset: usize, stride: usize) {
     match mode {
         DC_PRED => {
             let val = match (has_top, has_left) {

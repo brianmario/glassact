@@ -1,8 +1,11 @@
 //! Canonical prefix-code (Huffman) tables for VP8L (RFC 9649 §3.5.2.3).
 //!
-//! Uses a fixed 256-entry inline root table (provably bounds-check-free via `u8`
-//! masking) plus dynamically sized 2nd-level subtables with exact single-pass
-//! Kraft-sum validation (immune to CVE-2023-4863 table overflows).
+//! Uses a packed `u32` 2-level lookup table with exact single-pass Kraft-sum
+//! validation (immune to CVE-2023-4863 table overflows):
+//! - Direct hit (`len <= root_bits`, bit 31 = 0): `((len as u32) << 16) | (sym as u32)`
+//! - 2nd-level redirect (`len > root_bits`, bit 31 = 1):
+//!   `0x8000_0000 | ((sub_mask as u32) << 16) | (sub_base as u32)`
+//! - Subtable entry: `((total_len as u32) << 16) | (sym as u32)`
 
 #![forbid(unsafe_code)]
 
@@ -11,7 +14,9 @@ use crate::{Error, Result};
 
 pub const MAX_ALLOWED_CODE_LENGTH: usize = 15;
 pub const NUM_CODE_LENGTH_CODES: usize = 19;
-pub const ROOT_BITS: u32 = 8;
+pub const ROOT_BITS: u32 = 9;
+pub const ROOT_SIZE: usize = 1 << ROOT_BITS;
+pub const ROOT_MASK: usize = ROOT_SIZE - 1;
 pub const LENGTHS_TABLE_BITS: u32 = 7;
 pub const PACKED_BITS: u32 = 6;
 pub const PACKED_SIZE: usize = 1 << PACKED_BITS;
@@ -19,15 +24,43 @@ pub const PACKED_SIZE: usize = 1 << PACKED_BITS;
 const CODE_LENGTH_CODE_ORDER: [usize; NUM_CODE_LENGTH_CODES] =
     [17, 18, 0, 1, 2, 3, 4, 5, 16, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
 
-/// Entry in a 2-level canonical Huffman lookup table.
-///
-/// - If `bits <= root_bits`: direct hit — `value` is the decoded symbol, consume `bits`.
-/// - If `bits > root_bits`: pointer to a 2nd-level subtable starting at `subtables[value]`,
-///   indexed by the next `bits - root_bits` bits after skipping `root_bits`.
-#[derive(Clone, Copy, Default)]
-pub struct HuffEntry {
-    pub bits: u8,
-    pub value: u16,
+const REDIRECT_FLAG: u32 = 0x8000_0000;
+
+#[inline(always)]
+const fn pack_direct(bits: u32, sym: u16) -> u32 {
+    (bits << 16) | (sym as u32)
+}
+
+#[inline(always)]
+const fn pack_redirect(sub_mask: u32, sub_base: u16) -> u32 {
+    REDIRECT_FLAG | (sub_mask << 16) | (sub_base as u32)
+}
+
+/// Pure 2nd-level subtable lookup, inlined so 9+ bit codes on high-entropy photo
+/// tiles never pay call overhead or clobber caller-saved registers.
+#[inline(always)]
+pub fn lookup_subtable(entries: &[u32], entry: u32, buf: u64, root_bits: u32) -> (u16, u32) {
+    let sub_mask = ((entry >> 16) & 0x7FFF) as usize;
+    let sub_base = (entry & 0xFFFF) as usize;
+    let sub_idx = ((buf >> root_bits) as usize) & sub_mask;
+    let sub_entry = entries[sub_base + sub_idx];
+    ((sub_entry & 0xFFFF) as u16, sub_entry >> 16)
+}
+
+/// Decodes one symbol from a full `ROOT_SIZE`-entry root slice (`root_bits == ROOT_BITS`)
+/// using a register-cached `buf`, returning `(symbol, bits_consumed)` and shifting `buf`.
+#[inline(always)]
+pub fn decode_fast_root_n(root: &[u32; ROOT_SIZE], entries: &[u32], buf: &mut u64) -> (u16, u32) {
+    let entry = root[(*buf as usize) & ROOT_MASK];
+    if (entry as i32) >= 0 {
+        let eb = entry >> 16;
+        *buf >>= eb;
+        ((entry & 0xFFFF) as u16, eb)
+    } else {
+        let (sym, eb) = lookup_subtable(entries, entry, *buf, ROOT_BITS);
+        *buf >>= eb;
+        (sym, eb)
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -41,10 +74,10 @@ enum FastHuff {
 #[derive(Default)]
 pub struct HuffTable {
     root_bits: u32,
-    root_mask: u8,
+    root_mask: u16,
     min_bits: u32,
     max_bits: u32,
-    entries: Vec<HuffEntry>,
+    entries: Vec<u32>,
     fast: FastHuff,
 }
 
@@ -65,6 +98,61 @@ impl HuffTable {
     #[inline(always)]
     pub fn max_bits(&self) -> u32 {
         self.max_bits
+    }
+
+    /// Returns a fixed `ROOT_SIZE`-entry root slice plus backing storage when `root_bits == ROOT_BITS`.
+    #[inline(always)]
+    pub fn as_fast_root(&self) -> Option<(&[u32; ROOT_SIZE], &[u32])> {
+        if self.root_bits == ROOT_BITS {
+            self.entries
+                .first_chunk::<ROOT_SIZE>()
+                .map(|root| (root, self.entries.as_slice()))
+        } else {
+            None
+        }
+    }
+
+    /// Expands `Single`, `Two`, or short (`eff_root_bits < ROOT_BITS`) tables to a full
+    /// `ROOT_SIZE`-entry root table so single-group hot loops can index `&[u32; ROOT_SIZE]`
+    /// directly with zero bounds checks or enum dispatch. Preserves `self.fast`.
+    pub fn ensure_fast_root(&mut self) {
+        if self.root_bits == ROOT_BITS && self.entries.len() >= ROOT_SIZE {
+            return;
+        }
+        match self.fast {
+            FastHuff::Single(sym) => {
+                if self.entries.len() < ROOT_SIZE {
+                    self.entries.resize(ROOT_SIZE, 0);
+                }
+                self.entries.truncate(ROOT_SIZE);
+                self.entries[..ROOT_SIZE].fill(pack_direct(0, sym));
+            }
+            FastHuff::Two(s0, s1) => {
+                if self.entries.len() < ROOT_SIZE {
+                    self.entries.resize(ROOT_SIZE, 0);
+                }
+                self.entries.truncate(ROOT_SIZE);
+                let e0 = pack_direct(1, s0);
+                let e1 = pack_direct(1, s1);
+                for pair in self.entries[..ROOT_SIZE].as_chunks_mut::<2>().0 {
+                    pair[0] = e0;
+                    pair[1] = e1;
+                }
+            }
+            FastHuff::Table => {
+                let mut cur_size = 1usize << self.root_bits;
+                debug_assert!(cur_size > 0 && cur_size < ROOT_SIZE && self.entries.len() == cur_size);
+                if self.entries.len() < ROOT_SIZE {
+                    self.entries.resize(ROOT_SIZE, 0);
+                }
+                while cur_size < ROOT_SIZE {
+                    self.entries.copy_within(0..cur_size, cur_size);
+                    cur_size <<= 1;
+                }
+            }
+        }
+        self.root_bits = ROOT_BITS;
+        self.root_mask = ROOT_MASK as u16;
     }
 
     #[inline]
@@ -150,7 +238,8 @@ impl HuffTable {
         }
 
         // Strict canonical completeness: exact Kraft sum == 1 guarantees neither
-        // over-subscription at any prefix level nor under-subscription at the end.
+        // over-subscription at any prefix level nor under-subscription at the end,
+        // and guarantees every root and subtable slot is written below.
         if kraft != (1u32 << MAX_ALLOWED_CODE_LENGTH) {
             return Err(Error::InvalidBitstream);
         }
@@ -184,27 +273,33 @@ impl HuffTable {
         let eff_root_bits = root_bits.min(max_len as u32);
         let root_size = 1usize << eff_root_bits;
         self.root_bits = eff_root_bits;
-        self.root_mask = (root_size - 1) as u8;
+        self.root_mask = (root_size - 1) as u16;
         self.min_bits = min_len as u32;
         self.max_bits = max_len as u32;
         self.fast = FastHuff::Table;
 
-        self.entries.clear();
-        self.entries.resize(root_size, HuffEntry::default());
+        // Reuse existing entries allocation without redundant zero-fill:
+        // Kraft completeness guarantees every slot in `0..root_size` is overwritten.
+        if self.entries.len() < root_size {
+            self.entries.resize(root_size, 0);
+        }
+        self.entries.truncate(root_size);
 
+        // Maintain canonical code MSB-aligned at bit 31: `code.reverse_bits()`
+        // yields the exact bit-reversed LSB-first table key in a single `rbit`.
         let mut sym_idx = 0usize;
-        let mut key: u32 = 0;
+        let mut code: u32 = 0;
         let mut step = 2usize;
         for (len, cnt) in count.iter_mut().enumerate().take(eff_root_bits as usize + 1).skip(1) {
+            let inc = 1u32 << (32 - len);
+            let bits_hi = (len as u32) << 16;
             while *cnt > 0 {
                 *cnt -= 1;
-                let entry = HuffEntry {
-                    bits: len as u8,
-                    value: sorted[sym_idx],
-                };
+                let entry = bits_hi | (sorted[sym_idx] as u32);
                 sym_idx += 1;
-                replicate(&mut self.entries[..root_size], key as usize, step, entry);
-                key = next_key(key, len as u32);
+                let key = code.reverse_bits() as usize;
+                replicate(&mut self.entries[..root_size], key, step, entry);
+                code = code.wrapping_add(inc);
             }
             step <<= 1;
         }
@@ -217,7 +312,10 @@ impl HuffTable {
             let mut table_size = 0usize;
             step = 2;
             for len in (eff_root_bits as usize + 1)..=max_len {
+                let inc = 1u32 << (32 - len);
+                let total_bits_hi = (len as u32) << 16;
                 while count[len] > 0 {
+                    let key = code.reverse_bits();
                     if (key & mask) != low {
                         table_base = self.entries.len();
                         if table_base > u16::MAX as usize {
@@ -225,18 +323,12 @@ impl HuffTable {
                         }
                         let sub_bits = next_table_bit_size(&count, len, eff_root_bits as usize);
                         table_size = 1usize << sub_bits;
-                        self.entries.resize(table_base + table_size, HuffEntry::default());
+                        self.entries.resize(table_base + table_size, 0);
                         low = key & mask;
-                        self.entries[low as usize] = HuffEntry {
-                            bits: (sub_bits + eff_root_bits as usize) as u8,
-                            value: table_base as u16,
-                        };
+                        self.entries[low as usize] = pack_redirect((table_size - 1) as u32, table_base as u16);
                     }
                     count[len] -= 1;
-                    let entry = HuffEntry {
-                        bits: (len - eff_root_bits as usize) as u8,
-                        value: sorted[sym_idx],
-                    };
+                    let entry = total_bits_hi | (sorted[sym_idx] as u32);
                     sym_idx += 1;
                     replicate(
                         &mut self.entries[table_base..table_base + table_size],
@@ -244,7 +336,7 @@ impl HuffTable {
                         step,
                         entry,
                     );
-                    key = next_key(key, len as u32);
+                    code = code.wrapping_add(inc);
                 }
                 step <<= 1;
             }
@@ -260,13 +352,14 @@ impl HuffTable {
             FastHuff::Single(s) => Some((s, 0)),
             FastHuff::Two(s0, s1) => Some((if (bits & 1) == 0 { s0 } else { s1 }, 1)),
             FastHuff::Table => {
-                let entry = self.entries[(bits as u8 & self.root_mask) as usize];
-                let eb = entry.bits as u32;
-                if eb <= self.root_bits && eb <= PACKED_BITS {
-                    Some((entry.value, eb))
-                } else {
-                    None
+                let entry = self.entries[(bits as u16 & self.root_mask) as usize];
+                if (entry as i32) >= 0 {
+                    let eb = entry >> 16;
+                    if eb <= PACKED_BITS {
+                        return Some(((entry & 0xFFFF) as u16, eb));
+                    }
                 }
+                None
             }
         }
     }
@@ -285,15 +378,15 @@ impl HuffTable {
             }
             FastHuff::Table => {
                 br.fill();
-                let idx = (br.peek_byte_prefilled() & self.root_mask) as usize;
+                let idx = ((br.buf() as u16) & self.root_mask) as usize;
                 let entry = self.entries[idx];
-                let eb = entry.bits as u32;
-                if eb <= self.root_bits {
-                    br.consume_prefilled(eb);
-                    entry.value
+                if (entry as i32) >= 0 {
+                    br.consume_prefilled(entry >> 16);
+                    (entry & 0xFFFF) as u16
                 } else {
-                    let bits = br.peek_15_prefilled();
-                    self.read_symbol_slow(br, bits, entry)
+                    let (sym, eb) = lookup_subtable(&self.entries, entry, br.buf(), self.root_bits);
+                    br.consume_prefilled(eb);
+                    sym
                 }
             }
         }
@@ -313,43 +406,50 @@ impl HuffTable {
                 }
             }
             FastHuff::Table => {
-                let idx = (br.peek_byte_prefilled() & self.root_mask) as usize;
+                let idx = ((br.buf() as u16) & self.root_mask) as usize;
                 let entry = self.entries[idx];
-                let eb = entry.bits as u32;
-                if eb <= self.root_bits {
-                    br.consume_prefilled(eb);
-                    entry.value
+                if (entry as i32) >= 0 {
+                    br.consume_prefilled(entry >> 16);
+                    (entry & 0xFFFF) as u16
                 } else {
-                    let bits = br.peek_15_prefilled();
-                    self.read_symbol_slow(br, bits, entry)
+                    let (sym, eb) = lookup_subtable(&self.entries, entry, br.buf(), self.root_bits);
+                    br.consume_prefilled(eb);
+                    sym
                 }
             }
         }
     }
 
-    #[cold]
-    #[inline(never)]
-    fn read_symbol_slow(&self, br: &mut BitReader<'_>, bits: u32, entry: HuffEntry) -> u16 {
-        let sub_bits = (entry.bits as u32) - self.root_bits;
-        let sub_base = entry.value as usize;
-        let sub_idx = ((bits >> self.root_bits) & ((1u32 << sub_bits) - 1)) as usize;
-        let sub_entry = self.entries[sub_base + sub_idx];
-        br.consume_prefilled(self.root_bits + sub_entry.bits as u32);
-        sub_entry.value
+    /// Decodes one symbol directly from a fresh 57..64-bit register `buf`, returning
+    /// `(symbol, bits_consumed)` and shifting `buf` right by `bits_consumed`.
+    #[inline(always)]
+    pub fn decode_cached_n(&self, buf: &mut u64) -> (u16, u32) {
+        match self.fast {
+            FastHuff::Single(sym) => (sym, 0),
+            FastHuff::Two(s0, s1) => {
+                let b = (*buf as u32) & 1;
+                *buf >>= 1;
+                (if b == 0 { s0 } else { s1 }, 1)
+            }
+            FastHuff::Table => {
+                let idx = ((*buf as u16) & self.root_mask) as usize;
+                let entry = self.entries[idx];
+                if (entry as i32) >= 0 {
+                    let eb = entry >> 16;
+                    *buf >>= eb;
+                    ((entry & 0xFFFF) as u16, eb)
+                } else {
+                    let (sym, eb) = lookup_subtable(&self.entries, entry, *buf, self.root_bits);
+                    *buf >>= eb;
+                    (sym, eb)
+                }
+            }
+        }
     }
 }
 
-#[inline]
-fn next_key(key: u32, len: u32) -> u32 {
-    let mut step = 1u32 << (len - 1);
-    while (key & step) != 0 {
-        step >>= 1;
-    }
-    if step != 0 { (key & (step - 1)) + step } else { 0 }
-}
-
-#[inline]
-fn replicate(table: &mut [HuffEntry], start: usize, step: usize, entry: HuffEntry) {
+#[inline(always)]
+fn replicate(table: &mut [u32], start: usize, step: usize, entry: u32) {
     let mut idx = start;
     while idx < table.len() {
         table[idx] = entry;
@@ -418,7 +518,8 @@ pub fn read_huffman_code(
     code_lengths_scratch.resize(alphabet_size, 0);
     {
         let mut cl_lengths = [0u8; NUM_CODE_LENGTH_CODES];
-        let num_codes = (br.read_bits(4) + 4) as usize;
+        br.fill();
+        let num_codes = (br.read_bits_prefilled(4) + 4) as usize;
         for &slot in &CODE_LENGTH_CODE_ORDER[..num_codes] {
             cl_lengths[slot] = br.read_bits(3) as u8;
         }
@@ -445,10 +546,9 @@ pub fn read_huffman_code(
                 break;
             }
             max_symbol -= 1;
-            let code_len = level1_scratch.read_symbol(br);
-            if br.is_eos() {
-                return Err(Error::Truncated);
-            }
+            br.fill();
+            // `level1_scratch` has max_len <= 7 and repeat extra bits <= 7 (total <= 14 <= 32).
+            let code_len = level1_scratch.read_symbol_prefilled(br);
             if code_len < 16 {
                 code_lengths_scratch[symbol] = code_len as u8;
                 symbol += 1;
@@ -457,9 +557,9 @@ pub fn read_huffman_code(
                 }
             } else {
                 let (repeat, val) = match code_len {
-                    16 => (br.read_bits(2) as usize + 3, prev_code_len),
-                    17 => (br.read_bits(3) as usize + 3, 0),
-                    18 => (br.read_bits(7) as usize + 11, 0),
+                    16 => (br.read_bits_prefilled(2) as usize + 3, prev_code_len),
+                    17 => (br.read_bits_prefilled(3) as usize + 3, 0),
+                    18 => (br.read_bits_prefilled(7) as usize + 11, 0),
                     _ => return Err(Error::InvalidBitstream),
                 };
                 if symbol + repeat > alphabet_size {
@@ -467,6 +567,9 @@ pub fn read_huffman_code(
                 }
                 code_lengths_scratch[symbol..symbol + repeat].fill(val);
                 symbol += repeat;
+            }
+            if br.is_eos() {
+                return Err(Error::Truncated);
             }
         }
     }
@@ -498,7 +601,7 @@ pub struct HTreeGroup {
     pub trivial_arb: Option<u32>,
     /// `Some(argb)` when G (< 256), R, B, and A are all single-symbol (0 bits/pixel!).
     pub trivial_code: Option<u32>,
-    /// True when `green + red + blue + alpha` max code lengths <= 56 (1 refill per literal).
+    /// True when `green + red + blue + alpha` max code lengths <= 56 (1 56-bit refill per literal).
     pub one_fill_literal: bool,
     /// True when `packed` contains useful 6-bit direct literal/non-literal entries.
     pub use_packed: bool,
@@ -539,7 +642,7 @@ impl HTreeGroup {
             _ => None,
         };
         self.one_fill_literal =
-            self.green.max_bits() + self.red.max_bits() + self.blue.max_bits() + self.alpha.max_bits() <= 32;
+            self.green.max_bits() + self.red.max_bits() + self.blue.max_bits() + self.alpha.max_bits() <= 56;
         self.use_packed = false;
 
         if !build_packed || self.trivial_arb.is_some() {

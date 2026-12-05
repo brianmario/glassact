@@ -152,6 +152,56 @@ impl<'a> BitReader<'a> {
         val
     }
 
+    /// Backing byte slice for register-cached hot loops.
+    #[inline(always)]
+    pub(crate) fn data(&self) -> &'a [u8] {
+        self.data
+    }
+
+    /// Current 64-bit shift register contents (prefilled).
+    #[inline(always)]
+    pub(crate) fn buf(&self) -> u64 {
+        self.buf
+    }
+
+    /// Exact bit offset from the start of `data` of the next unread bit.
+    #[inline(always)]
+    pub(crate) fn bit_pos(&self) -> usize {
+        self.pos * 8 - (self.bits as usize)
+    }
+
+    /// Resynchronizes the reader to an exact bit offset produced by a register-cached loop.
+    #[inline]
+    pub(crate) fn seek_bit_pos(&mut self, bit_pos: usize) {
+        let byte_pos = bit_pos >> 3;
+        let bit_off = (bit_pos & 7) as u32;
+        if byte_pos >= self.data.len() {
+            self.pos = self.data.len();
+            self.buf = 0;
+            self.bits = 0;
+            if bit_pos > self.data.len() * 8 {
+                self.eos = true;
+            }
+            return;
+        }
+        self.pos = byte_pos;
+        self.buf = 0;
+        self.bits = 0;
+        self.fill();
+        if bit_off > 0 {
+            self.consume_prefilled(bit_off);
+        }
+    }
+
+    /// Reads `n` bits (`1..=24`) assuming the caller already called `fill()`.
+    #[inline(always)]
+    pub fn read_bits_prefilled(&mut self, n: u32) -> u32 {
+        debug_assert!((1..=MAX_READ_BITS).contains(&n));
+        let val = (self.buf as u32) & ((1u32 << n) - 1);
+        self.consume_prefilled(n);
+        val
+    }
+
     /// Reads a single bit assuming caller already ensured `bits >= 1` (or EOF).
     #[inline(always)]
     pub fn read_bit_prefilled(&mut self) -> u32 {

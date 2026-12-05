@@ -260,12 +260,7 @@ pub fn inverse_cross_color(t: &Transform, pixels: &mut [u32]) {
 
 /// Applies the inverse Subtract-Green transform in place.
 pub fn inverse_subtract_green(pixels: &mut [u32]) {
-    for px in pixels.iter_mut() {
-        let argb = *px;
-        let green = (argb >> 8) & 0xFF;
-        let rb = (argb & 0x00FF_00FF).wrapping_add((green << 16) | green) & 0x00FF_00FF;
-        *px = (argb & 0xFF00_FF00) | rb;
-    }
+    simd_vp8l::subtract_green(pixels);
 }
 
 /// Applies the inverse Color-Indexing transform (with optional bit-unpacking),

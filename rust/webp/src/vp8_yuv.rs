@@ -232,32 +232,63 @@ pub fn yuv420_to_bgra_fancy(
     alpha: Option<&[u8]>,
     dst: &mut [u8],
 ) {
-    if width == 0 || height == 0 {
+    yuv420_to_bgra_fancy_band(
+        width, height, 0, height, y_plane, y_stride, u_plane, v_plane, uv_stride, alpha, dst,
+    );
+}
+
+/// Converts a finalized horizontal band `[start_y..end_y)` of planar YUV 4:2:0 into
+/// `dst[start_y * width * 4 .. end_y * width * 4]` (row-pipelined with VP8 decoding
+/// and loop filtering so active rows stay hot in L1/L2 cache).
+///
+/// Preconditions: `start_y == 0` or `start_y` is odd; `end_y <= height` and either
+/// `end_y == height` or `end_y` is odd.
+#[allow(clippy::too_many_arguments)]
+pub fn yuv420_to_bgra_fancy_band(
+    width: usize,
+    height: usize,
+    start_y: usize,
+    end_y: usize,
+    y_plane: &[u8],
+    y_stride: usize,
+    u_plane: &[u8],
+    v_plane: &[u8],
+    uv_stride: usize,
+    alpha: Option<&[u8]>,
+    dst: &mut [u8],
+) {
+    if width == 0 || height == 0 || start_y >= end_y || start_y >= height {
         return;
     }
+    let end_y = end_y.min(height);
     #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     {
-        yuv420_to_bgra_fancy_scalar(
-            width, height, y_plane, y_stride, u_plane, v_plane, uv_stride, alpha, dst,
-        );
-        return;
+        if start_y == 0 && end_y == height {
+            yuv420_to_bgra_fancy_scalar(
+                width, height, y_plane, y_stride, u_plane, v_plane, uv_stride, alpha, dst,
+            );
+            return;
+        }
     }
     let row_bytes = width * 4;
+    let mut y = start_y;
 
     // Row 0 uses chroma row 0 for both top and bottom references.
-    upsample_single_row_bgra(
-        &y_plane[0..width],
-        &u_plane[0..uv_stride],
-        &v_plane[0..uv_stride],
-        alpha.map(|a| &a[0..width]),
-        &mut dst[0..row_bytes],
-        width,
-    );
+    if y == 0 {
+        upsample_single_row_bgra(
+            &y_plane[0..width],
+            &u_plane[0..uv_stride],
+            &v_plane[0..uv_stride],
+            alpha.map(|a| &a[0..width]),
+            &mut dst[0..row_bytes],
+            width,
+        );
+        y = 1;
+    }
 
     // Interior pairs: luma rows (2*k - 1, 2*k) interpolated between chroma rows (k - 1, k).
-    let mut y = 1usize;
-    let mut uv_y = 0usize;
-    while y + 1 < height {
+    while y + 1 < end_y {
+        let uv_y = y >> 1;
         let top_u = &u_plane[uv_y * uv_stride..(uv_y + 1) * uv_stride];
         let top_v = &v_plane[uv_y * uv_stride..(uv_y + 1) * uv_stride];
         let cur_u = &u_plane[(uv_y + 1) * uv_stride..(uv_y + 2) * uv_stride];
@@ -271,11 +302,10 @@ pub fn yuv420_to_bgra_fancy(
             top_y, bot_y, top_u, top_v, cur_u, cur_v, top_a, bot_a, first, rest, width,
         );
         y += 2;
-        uv_y += 1;
     }
 
     // Final row when height is even (row height - 1 uses last chroma row for both refs).
-    if y < height {
+    if end_y == height && y < height {
         let last_uv = (height - 1) >> 1;
         let u_row = &u_plane[last_uv * uv_stride..(last_uv + 1) * uv_stride];
         let v_row = &v_plane[last_uv * uv_stride..(last_uv + 1) * uv_stride];

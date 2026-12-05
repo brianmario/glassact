@@ -5,6 +5,7 @@
 
 pub mod bitreader;
 pub mod riff;
+pub mod simd_vp8_dsp;
 pub mod simd_vp8_filter;
 pub mod simd_vp8_yuv;
 pub mod simd_vp8l;

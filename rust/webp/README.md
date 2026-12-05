@@ -12,7 +12,7 @@ Glass Act's in-house RFC 9649 WebP codec in `std`-only Rust (no external crates)
 ## Architecture & Safety
 
 - All container, bitstream, entropy, and transform orchestration modules (`riff`, `bitreader`, `vp8l`, `vp8l_huffman`, `vp8l_transforms`, `vp8`, `vp8_bool`, `vp8_dsp`, `vp8_loopfilter`, `vp8_tables`, `vp8_yuv`) compile with `#![forbid(unsafe_code)]`; `lib.rs` contains no `unsafe` blocks and enforces `#![forbid(unsafe_op_in_unsafe_fn)]` crate-wide.
-- Hot-path SIMD kernels live in three audited modules (`simd_vp8l`, `simd_vp8_filter`, `simd_vp8_yuv`) with baseline `aarch64` NEON and `x86_64` SSE2 implementations, each carrying `// SAFETY:` comments and held bit-exact against a scalar reference by unit tests on both architectures.
+- Hot-path SIMD kernels live in four audited modules (`simd_vp8l`, `simd_vp8_dsp`, `simd_vp8_filter`, `simd_vp8_yuv`) with baseline `aarch64` NEON and `x86_64` SSE2 implementations, each carrying `// SAFETY:` comments and held bit-exact against a scalar reference by unit tests on both architectures.
 - The C ABI (`capi.rs`) validates pointers/sizes and wraps calls in `std::panic::catch_unwind`.
 - Decoders own reusable scratch buffers (`WebPDecoder`) so steady-state tile and stripe decodes allocate nothing (`INV-7`).
 
