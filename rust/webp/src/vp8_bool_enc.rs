@@ -10,15 +10,15 @@
 #[derive(Default)]
 pub struct BoolEncoder {
     /// Active range minus 1 (`127..=254`, initialized to `254`).
-    range: u32,
+    pub(crate) range: u32,
     /// Pending low-value shift register.
-    low: u32,
+    pub(crate) low: u32,
     /// Bit counter (`-16..=-1` in steady state; flush a byte whenever `>= 0`).
-    nb_bits: i32,
+    pub(crate) nb_bits: i32,
     /// Number of buffered `0xFF` bytes awaiting carry resolution.
-    run: usize,
+    pub(crate) run: usize,
     /// Output bytes (reused across frames).
-    buf: Vec<u8>,
+    pub(crate) buf: Vec<u8>,
 }
 
 impl BoolEncoder {
@@ -43,31 +43,46 @@ impl BoolEncoder {
     }
 
     /// Encodes one boolean with probability `prob / 256` of being `false` (`0`).
+    /// Branchless on both `bit` and normalization (`shift == 0` is a no-op when `range >= 127`).
     #[inline(always)]
     pub fn put_bit(&mut self, bit: bool, prob: u8) {
         let split = (self.range * u32::from(prob)) >> 8;
+        let sp1 = split + 1;
         if bit {
-            self.low += split + 1;
-            self.range -= split + 1;
+            self.low += sp1;
+            self.range -= sp1;
         } else {
             self.range = split;
         }
-        if self.range < 127 {
-            let actual = self.range + 1;
-            let shift = actual.leading_zeros() - 24;
-            self.range = (actual << shift) - 1;
-            self.low <<= shift;
-            self.nb_bits += shift as i32;
-            if self.nb_bits >= 0 {
-                self.flush_byte();
-            }
+        let actual = self.range + 1;
+        let shift = actual.leading_zeros() - 24;
+        self.range = (actual << shift) - 1;
+        self.low <<= shift;
+        self.nb_bits += shift as i32;
+        if self.nb_bits >= 0 {
+            self.flush_byte();
         }
     }
 
-    /// Encodes an equiprobable boolean (`prob = 128`).
+    /// Encodes an equiprobable boolean (`prob = 128`) without multiply or normalization branch.
     #[inline(always)]
     pub fn put_flag(&mut self, bit: bool) {
-        self.put_bit(bit, 128);
+        let split = self.range >> 1;
+        let sp1 = split + 1;
+        if bit {
+            self.low += sp1;
+            self.range -= sp1;
+        } else {
+            self.range = split;
+        }
+        let actual = self.range + 1;
+        let shift = actual.leading_zeros() - 24;
+        self.range = (actual << shift) - 1;
+        self.low <<= shift;
+        self.nb_bits += shift as i32;
+        if self.nb_bits >= 0 {
+            self.flush_byte();
+        }
     }
 
     /// Encodes an `n`-bit unsigned literal MSB-first (`prob = 128`).
@@ -76,7 +91,7 @@ impl BoolEncoder {
         let mut shift = n;
         while shift > 0 {
             shift -= 1;
-            self.put_bit(((val >> shift) & 1) != 0, 128);
+            self.put_flag(((val >> shift) & 1) != 0);
         }
     }
 
@@ -88,35 +103,17 @@ impl BoolEncoder {
         self.put_flag(val < 0);
     }
 
-    #[inline]
+    #[inline(always)]
     fn flush_byte(&mut self) {
         let s = (16 + self.nb_bits) as u32;
         let carry = (self.low >> (s + 8)) != 0;
         let byte = ((self.low >> s) & 0xFF) as u8;
         self.low &= (1u32 << s) - 1;
         self.nb_bits -= 8;
-        self.emit_byte(carry, byte);
-    }
-
-    #[inline]
-    fn emit_byte(&mut self, carry: bool, byte: u8) {
-        if carry {
-            if let Some(last) = self.buf.last_mut() {
-                *last = last.wrapping_add(1);
-            }
-            if self.run > 0 {
-                self.buf.resize(self.buf.len() + self.run, 0x00);
-                self.run = 0;
-            }
-        }
-        if byte == 0xFF {
-            self.run += 1;
-        } else {
-            if self.run > 0 {
-                self.buf.resize(self.buf.len() + self.run, 0xFF);
-                self.run = 0;
-            }
+        if !carry && byte != 0xFF && self.run == 0 {
             self.buf.push(byte);
+        } else {
+            self.run = emit_byte_slow(&mut self.buf, self.run, carry, byte);
         }
     }
 
@@ -141,6 +138,31 @@ impl BoolEncoder {
     pub fn as_slice(&self) -> &[u8] {
         &self.buf
     }
+}
+
+/// Rare carry / `0xFF`-run handler taking `run` by value so callers keep `run` in a CPU register.
+#[cold]
+#[inline(never)]
+pub(crate) fn emit_byte_slow(buf: &mut Vec<u8>, mut run: usize, carry: bool, byte: u8) -> usize {
+    if carry {
+        if let Some(last) = buf.last_mut() {
+            *last = last.wrapping_add(1);
+        }
+        if run > 0 {
+            buf.resize(buf.len() + run, 0x00);
+            run = 0;
+        }
+    }
+    if byte == 0xFF {
+        run += 1;
+    } else {
+        if run > 0 {
+            buf.resize(buf.len() + run, 0xFF);
+            run = 0;
+        }
+        buf.push(byte);
+    }
+    run
 }
 
 #[cfg(test)]

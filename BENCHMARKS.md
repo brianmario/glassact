@@ -172,6 +172,7 @@ the numbers and the reasoning.
 | VP8L effort policy (4 on small ticks, 1 on bursts; keyframes 0/1) | kept | typing-cc encode CPU 5.74 → 2.62 s, cold tick 707 → 191 ms, ≤ +1.6 % steady bytes | [entry](#vp8l-effort-sweep--tick-size--rate-policy-2026-09-27) |
 | Coalesce tiles into larger VP8L blocks | rejected | 3–9 % smaller for 10–40 % more encode | [entry](#settle-coalescing-vp8l-block-size-sweep-2026-08-10) |
 | Widen the VP8L budget while draining a settle | kept | −9.3 % of datagram bytes on photos | [entry](#settle-coalescing-vp8l-block-size-sweep-2026-08-10) |
+| `rust/webp` encoder Pass 2 (VP8L + VP8 CPU & NEON/SSE2 SIMD: division-free `PlaneCodeMapper`, branchless `fast_log2_f64`, offset-epoch LZ77 + 2-way `e=0` stripe matcher + dominance-pruned DP, SIMD CrossColor & `nearest_argb_l1`, `O(K^2)` cached meta-Huffman; SIMD `forward_wht4x4`, branchless 4-byte `u64` `BoolState`, transposed `[mag][ctx]` trellis cost tables & padded probs) | kept | `GLASSACT_BENCH_WEBP=1`: VP8L 64×64 −25.5 to −34.3 % (2.4–10.1× faster than `libwebp`), 2560×128 −10.8 to −30.4 % (`e=0` now 1.31× faster & −13.4 % smaller than `libwebp`; `e=4` −5.9 KB), VP8 lossy −30.4 to −36.2 % bit-exact (1.62–1.76× faster than `libwebp`); 5K encode CPU: `typing-cc` 3.28 → 2.65 s, `scroll-win` 40.66 → 37.85 s, `cursor-drag` 20.41 → 18.29 s, `photos` 155.72 → 147.11 s | [entry](#in-house-rust-webp-encoder-pass-2-vp8l--vp8-cpu--neonsse2-simd-2026-12-05) |
 
 **Scroll, cache, DELTA and keyframes**
 
@@ -403,6 +404,67 @@ answered; each result stays in the log.
 Newest first. Entries keep the names and numbers of their day: a later
 entry may supersede an earlier one, and the decisions table above says
 which.
+
+### In-house Rust WebP encoder Pass 2 (VP8L + VP8 CPU & NEON/SSE2 SIMD, 2026-12-05)
+
+Second full CPU & SIMD optimization pass across Stage 2 (`VP8L` lossless) and Stage 3 (`VP8` intra-only lossy) of `rust/webp` (`glassact-webp`, std-only Rust, `#![forbid(unsafe_code)]` outside `simd_*`, `#![forbid(unsafe_op_in_unsafe_fn)]` crate-wide), driven by `/usr/bin/sample` profiles and `/usr/bin/otool -tV` ARM64 disassembly. Zero hardware divisions (`udiv`/`sdiv`) remain in any hot kernel (`find_matches`, `optimal_dp_small`, `trellis_quantize_block`, `emit_all_residuals`, `flush_word`). Every new NEON + SSE2 kernel is unit-tested bit-exact against scalar on both `aarch64` and `x86_64` (Rosetta), all outputs decode bit-exact in Apple `ImageIO`, `INV-6` fuzzing and `INV-7` `ScrollAllocationTests` remain green, and Clippy passes with `-D warnings` on both targets.
+
+**Key VP8L lossless wins:**
+- **Entropy & Huffman (`vp8l_huffman_enc.rs`):** branchless polynomial `fast_log2_f64` (0 `libm::log2` calls, `< 2e-6` error), exact `x_log2_x` LUT `0..=64`, `u16` per-block `histogram_xlogx_delta_u16` & `histogram_entropy_bits_u16`, streaming `histogram_bit_cost_pair` (zero temporary merged-histogram allocation/copy), `HuffEncCode::build_single`, 4-wide leaf scan + zero-memset `0/1`-symbol `HuffEncCode::build`, 8-byte word-skipping `assign_canonical_codes`.
+- **LZ77 & Optimal DP (`vp8l_lz77.rs`):** zero-division `PlaneCodeMapper` (L1 LUT for `width <= 256`, exact 36-bit reciprocal for `width > 256`), offset-epoch hash chains (dropping separate `gen` arrays), `SMALL_HASH_BITS = 13` / `LARGE_HASH_BITS = 17`, `#[inline(always)] best_match_at` with hoisted tail-pixel check + XOR-quad `match_len` + non-poisoning `bdist == 1` RLE hash update, 2-way inline associative zero-`prev[]` matcher for large `effort == 0` stripes, fused 2-pass color-cache evaluation + coarse-to-fine search, pre-baked `[u16; 256]` + `len_short_cost[7]` + `pcode_cost[121]` + exact `min_d_bits`/`longest_d_bits` dominance pruning in `optimal_dp_small`, coprime odd-stride literal bit estimation (fixing column aliasing on power-of-two widths), and fixed lazy-match double-counted `lit_bits`.
+- **Transforms, Meta-Huffman & SIMD (`vp8l_enc_transforms.rs`, `simd_vp8l_enc.rs`, `vp8l_enc.rs`):** hoisted `match mode` + 8-px unrolled NEON/SSE2 `predictor_span_residuals`; new NEON/SSE2 `cross_color_stats_block`, `apply_cross_color_span`, and `nearest_argb_l1` (keeping greedy palette tour enabled at `effort == 1` while running ~10–15× faster); `u16` predictor block histograms + O(1) zero-SAD shortcut + zero-probe 1-bit/2-bit palette packing; specialized `green_only` & opaque token/code/write paths; `O(K^2)` cached merge-gain matrix + 1..2-iter k-means (`num_groups <= 24`, `-3` bit left-neighbor hysteresis) + post-k-means merge; lightweight Pass 1 LZ77 (`chain_limit = 6`, no lazy) when `effort >= 4 && total <= 8192` since Pass 2 DP replaces Pass 1 tokens.
+
+**Key VP8 lossy wins (100 % bit-for-bit identical output bytes & PSNR vs `main`):**
+- **SIMD & BoolCoder (`simd_vp8_enc.rs`, `vp8_enc_dsp.rs`, `vp8_bool_enc.rs`, `vp8_enc.rs`):** new NEON + SSE2 `forward_wht4x4`; branchless `put_bit`/`put_flag` (`shift = (range + 1).leading_zeros() - 24`); register-resident `BoolState` with 64-bit `low` flushing **4 bytes per 32 coded bits** via compact out-of-line `flush_word` + `#[cold] emit_word_slow`, paired with a 4 KB L1-resident position-indexed 16-byte-padded probability table (`probs_flat[t][n][ctx][p]`: zero `COEFF_BANDS` loads, zero `umull #11`, zero `ctx < 3` bounds checks).
+- **RDO & Trellis (`vp8_enc.rs`):** band-indexed `DefaultCostTables` with `SMALL_MAG_LIMIT = 67` + `cat6_base`/`cat6_extra` (eliminating `magnitude_cost_slow` at all qualities `0..=100`), transposed `[mag][ctx]` `[u16; 4]` layout loading all 3 contexts in one cache line (`nz_costs_all3`), reusable `Box<Vp8MbScratch>` + slot-swapped raw buffers (eliminating `_platform_memset_pattern16`), reverse `last_cand` scan with zero dead tail-distortion math, inlined DC-only fast path, factored `eob_yes` outside candidate comparisons, `trellis_quantize_block<const COMPUTE_RATE: bool>` skipping rate accumulation on UV blocks, and `zero_thresh` fast-skip in `fast_screen_block_rd`.
+
+**Rejected / reverted experiments:**
+- SAD-pruning UI predictor anchors `{0, 1, 2, 11}` regressed `2560×128 e=4` by +15.7 % (mode 0 has high L1 SAD on non-black UI/text pixels despite low residual entropy).
+- Halving `cur_limit` / early-breaking at `l >= 64` in `find_matches` and `optimal_dp_small` regressed `2560×128 e=1` by +2 KB and `64×64 e=4` by +174 B.
+- Dropping `{7, 10, 12}` from small-tile global predictor candidates hurt 2D gradient tiles; keeping `{7, 10, 11, 12}` while skipping redundant `first_m` global re-scans won cleanly.
+- Skipping `greedy_nn` palette ordering for `n > 64` at `effort == 1` regressed `scroll-win` steady bytes by +1.13 MB (`63.12 → 64.25 MB`); replaced with SIMD `nearest_argb_l1` instead.
+- Capping meta-Huffman k-means at `num_groups <= 16` lost 90–130 KB on 5K whole-frame keyframes where 17–24 groups form; restored `num_groups <= 24`.
+
+**Isolated micro-benchmarks (`GLASSACT_BENCH_WEBP=1`, M4 Pro, Release; every output verified bit-exact with `RustWebPDecoder` & Apple `ImageIO`):**
+
+| workload | `main` (`2298f14`) | Pass 2 | Δ time vs `main` | Δ bytes vs `main` | vs `libwebp` v1.6.0 |
+|---|---|---|---|---|---|
+| `vp8l 64×64 e=0` | 44.3 µs · 19,198 B | **33.0 µs · 19,200 B** | **−25.5 %** | +0.01 % | **2.42× faster** (vs 80.0 µs), −2.5 % B |
+| `vp8l 64×64 e=1` | 83.4 µs · 18,092 B | **59.9 µs · 18,088 B** | **−28.2 %** | **−0.02 %** | **3.79× faster** (vs 227.3 µs), −2.9 % B |
+| `vp8l 64×64 e=4` | 177.5 µs · 18,100 B | **116.7 µs · 18,096 B** | **−34.3 %** | **−0.02 %** | **4.83× faster** (vs 563.1 µs), +0.5 % B |
+| `vp8l 64×64 e=6` | 271.6 µs · 18,076 B | **181.3 µs · 18,068 B** | **−33.2 %** | **−0.04 %** | **10.1× faster** (vs 1,832 µs), +0.4 % B |
+| `vp8l 2560×128 e=0` | 4,804.8 µs · 385,774 B | **3,342.8 µs · 386,350 B** | **−30.4 %** | +0.15 % | **1.31× faster** (vs 4,388 µs), **−13.4 % B** |
+| `vp8l 2560×128 e=1` | 8,367.5 µs · 358,514 B | **7,298.1 µs · 358,320 B** | **−12.8 %** | **−0.05 %** | **2.33× faster** (vs 17,021 µs), **−6.9 % B** |
+| `vp8l 2560×128 e=4` | 17,245.0 µs · 359,420 B | **15,380.4 µs · 353,492 B** | **−10.8 %** | **−1.65 % (−5.9 KB)** | **2.98× faster** (vs 45,870 µs), +0.56 % B |
+| `vp8 240×136 q=65` | 1,636.3 µs · 28,822 B · 29.31 dB | **1,138.6 µs · 28,822 B · 29.31 dB** | **−30.4 %** | **0 B (bit-exact)** | **1.71× faster** (vs 1,948 µs) |
+| `vp8 240×136 q=70` | 1,668.9 µs · 29,190 B · 29.63 dB | **1,142.0 µs · 29,190 B · 29.63 dB** | **−31.6 %** | **0 B (bit-exact)** | **1.72× faster** (vs 1,962 µs) |
+| `vp8 960×540 q=70` | 26,179.8 µs · 486,172 B · 25.51 dB | **17,836.0 µs · 486,172 B · 25.51 dB** | **−31.9 %** | **0 B (bit-exact)** | **1.62× faster** (vs 28,948 µs) |
+| `vp8 2560×128 q=90` | 19,841.0 µs · 416,288 B · 28.49 dB | **12,666.7 µs · 416,288 B · 28.49 dB** | **−36.2 %** | **0 B (bit-exact)** | **1.76× faster** (vs 22,320 µs) |
+
+**End-to-end 5K `.scap` encode replays (`glassact-bench replay --mode encode`, 5120×2880, M4 Pro, Release):**
+
+| trace | Stage 2 (`main`) | Pass 2 | Δ encode CPU vs Stage 2 (vs `libwebp`) | Δ bytes (steady / KF) |
+|---|---|---|---|---|
+| `typing-cc` (266 f) | 7.49 MB (69.3 KB / 6.38 MB) · CPU 3.28 s · p50 1,466 / p95 2,882 / max 300,808 µs | **7.45 MB (68.4 KB / 6.38 MB)** · CPU **2.65 s** · p50 **1,012** / p95 **2,197** / max **236,749 µs** | **−19.2 %** (**−33.4 %**) | **−0.53 %** (**−1.3 %** steady) |
+| `scroll-win` (619 f) | 67.40 MB (62.89 MB / 3.67 MB) · CPU 40.66 s · p50 12,941 / p95 38,105 / max 268,092 µs | 67.64 MB (63.13 MB / 3.68 MB) · CPU **37.85 s** · p50 13,131 / p95 38,483 / max **207,626 µs** | **−6.9 %** (**−44.3 %**) | +0.36 % (cold max **−22.6 %**) |
+| `cursor-drag` (647 f) | 75.31 MB (68.08 MB / 6.22 MB) · CPU 20.41 s · p50 2,637 / p95 31,854 / max 304,651 µs | 75.34 MB (68.15 MB / 6.22 MB) · CPU **18.29 s** · p50 **1,890** / p95 **30,911** / max **230,795 µs** | **−10.4 %** (**−36.7 %**) | +0.04 % (p50 **−28.3 %**) |
+| `photos` (603 f) | 1,662.63 MB (1,642.01 MB) · CPU 155.72 s · p50 25,594 / p95 99,835 / max 254,272 µs | **1,660.12 MB (1,639.49 MB)** · CPU **147.11 s** · p50 25,900 / p95 102,166 / max **207,050 µs** | **−5.5 %** (**−46.4 %**) | **−0.15 %** (smaller than `libwebp`) |
+
+**5K frame-100 `glassact-bench keyframe` (5120×2880, M4 Pro, Release):**
+
+| trace | mode | Stage 2 (`main`) | Pass 2 | Δ time vs Stage 2 (vs `libwebp`) |
+|---|---|---|---|---|
+| `typing-cc` | per-tile best-of | 6.57 MB · 1,821 ms | 6.58 MB · **1,304 ms** | **−28.4 %** (**−53.1 %**) |
+| `typing-cc` | whole-frame VP8L z4 | 6.67 MB · 2,083 ms | **6.60 MB · 1,793 ms** | **−13.9 %** (**−38.3 %**) |
+| `typing-cc` | VP8L z4 ×8 stripes (par) | 6.40 MB · 470 ms | **6.38 MB · 450 ms** | **−4.3 %** (**−23.5 %**) |
+| `scroll-win` | per-tile best-of | 3.75 MB · 1,207 ms | **3.75 MB · 894 ms** | **−25.9 %** (**−53.7 %**) |
+| `scroll-win` | whole-frame VP8L z4 | 3.89 MB · 1,359 ms | **3.82 MB · 949 ms** | **−30.2 %** (**−60.9 %**) |
+| `scroll-win` | VP8L z4 ×8 stripes (par) | 3.79 MB · 329 ms | **3.78 MB · 313 ms** | **−4.9 %** (**−47.8 %**) |
+| `photos` | per-tile best-of | 8.71 MB · 1,385 ms | **8.71 MB · 1,129 ms** | **−18.5 %** (**−66.8 %**) |
+| `photos` | whole-frame VP8L z4 | 8.68 MB · 1,968 ms | **8.68 MB · 1,577 ms** | **−19.9 %** (**−46.9 %**) |
+| `photos` | VP8L z4 ×8 stripes (par) | 8.64 MB · 317 ms | **8.62 MB · 276 ms** | **−12.9 %** (**−47.4 %**) |
+
+**5K faulted golden replays (`--mode loop --drop 5 --dup 1 --reorder 10 --latency 20-80 --golden`):** `typing-cc` (6.38 MB KF, host encode **601.7 → 537.9 ms**, Viewer datagrams 6.3 ms / KF 33.5 ms) and `scroll-win` (3.68 MB KF, host encode **2,671.2 → 2,407.9 ms**, Viewer datagrams 360.6 ms / KF 31.1 ms) both settled byte-identical (`settled: true`, `canvas byte-identical: true`).
 
 ### Metal AV1: MSL 3.1 port for macOS 14.4+ compatibility (2026-12-05)
 

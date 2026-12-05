@@ -11,7 +11,8 @@
 #![forbid(unsafe_op_in_unsafe_fn)]
 
 use crate::vp8l_enc_transforms::{
-    forward_subtract_green_scalar, has_non_opaque_alpha_scalar, predictor_block_sad_scalar, sub_pixels,
+    apply_cross_color_span_scalar, cross_color_stats_block_scalar, forward_subtract_green_scalar,
+    has_non_opaque_alpha_scalar, nearest_argb_l1_scalar, predictor_block_sad_scalar, sub_pixels,
 };
 use crate::vp8l_transforms::predict_pixel;
 
@@ -128,6 +129,69 @@ pub fn predictor_span_residuals_scalar(
         let pred = predict_pixel(mode, left[i], tl[i], top[i], tr[i]);
         dst[i] = sub_pixels(cur[i], pred);
     }
+}
+
+/// Computes the 5 signed-byte dot products `(sum_gg, sum_rr, sum_rg, sum_bg, sum_br)` over
+/// block `[x0..x1) x [y0..y1)` of `pixels` (`width` stride) for Cross-Color least-squares.
+#[inline]
+pub fn cross_color_stats_block(
+    pixels: &[u32],
+    width: usize,
+    x0: usize,
+    x1: usize,
+    y0: usize,
+    y1: usize,
+) -> [i64; 5] {
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is baseline on aarch64.
+        return unsafe { neon::cross_color_stats_block(pixels, width, x0, x1, y0, y1) };
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        // SAFETY: SSE2 is baseline on x86_64.
+        return unsafe { sse2::cross_color_stats_block(pixels, width, x0, x1, y0, y1) };
+    }
+    #[allow(unreachable_code)]
+    cross_color_stats_block_scalar(pixels, width, x0, x1, y0, y1)
+}
+
+/// Applies forward Cross-Color transform in place over a contiguous pixel span.
+#[inline]
+pub fn apply_cross_color_span(pixels: &mut [u32], g2r: i8, g2b: i8, r2b: i8) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is baseline on aarch64.
+        unsafe { neon::apply_cross_color_span(pixels, g2r, g2b, r2b) };
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        // SAFETY: SSE2 is baseline on x86_64.
+        unsafe { sse2::apply_cross_color_span(pixels, g2r, g2b, r2b) };
+        return;
+    }
+    #[allow(unreachable_code)]
+    apply_cross_color_span_scalar(pixels, g2r, g2b, r2b);
+}
+
+/// Returns the lowest index `i` in `candidates` (`len <= 256`) minimizing ARGB L1 distance to `target`.
+/// Bit-exact tie-breaking (strict `<` / lowest index wins) against `nearest_argb_l1_scalar`.
+#[inline]
+pub fn nearest_argb_l1(target: u32, candidates: &[u32]) -> usize {
+    debug_assert!(!candidates.is_empty() && candidates.len() <= 256);
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is baseline on aarch64.
+        return unsafe { neon::nearest_argb_l1(target, candidates) };
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        // SAFETY: SSE2 is baseline on x86_64.
+        return unsafe { sse2::nearest_argb_l1(target, candidates) };
+    }
+    #[allow(unreachable_code)]
+    nearest_argb_l1_scalar(target, candidates)
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -382,45 +446,304 @@ mod neon {
         let dp = dst.as_mut_ptr();
         let black = vreinterpretq_u8_u32(vdupq_n_u32(0xFF00_0000));
 
-        let mut i = 0usize;
-        while i + 4 <= n {
-            // SAFETY: `i + 4 <= n` and slice lengths asserted `>= n`.
-            unsafe {
-                let c = load_u8x16(cp.add(i));
-                let pred = match mode {
-                    0 => black,
-                    1 => load_u8x16(lp.add(i)),
-                    2 => load_u8x16(tp.add(i)),
-                    3 => load_u8x16(trp.add(i)),
-                    4 => load_u8x16(tlp.add(i)),
-                    5 => vhaddq_u8(
-                        vhaddq_u8(load_u8x16(lp.add(i)), load_u8x16(trp.add(i))),
-                        load_u8x16(tp.add(i)),
-                    ),
-                    6 => vhaddq_u8(load_u8x16(lp.add(i)), load_u8x16(tlp.add(i))),
-                    7 => vhaddq_u8(load_u8x16(lp.add(i)), load_u8x16(tp.add(i))),
-                    8 => vhaddq_u8(load_u8x16(tlp.add(i)), load_u8x16(tp.add(i))),
-                    9 => vhaddq_u8(load_u8x16(tp.add(i)), load_u8x16(trp.add(i))),
-                    10 => vhaddq_u8(
-                        vhaddq_u8(load_u8x16(lp.add(i)), load_u8x16(tlp.add(i))),
-                        vhaddq_u8(load_u8x16(tp.add(i)), load_u8x16(trp.add(i))),
-                    ),
-                    11 => predict4_mode11(load_u8x16(lp.add(i)), load_u8x16(tlp.add(i)), load_u8x16(tp.add(i))),
-                    12 => predict4_mode12(load_u8x16(lp.add(i)), load_u8x16(tlp.add(i)), load_u8x16(tp.add(i))),
-                    13 => {
-                        let ave = vhaddq_u8(load_u8x16(lp.add(i)), load_u8x16(tp.add(i)));
-                        predict4_mode13_from_ave(ave, load_u8x16(tlp.add(i)))
+        // Hoist `mode` dispatch outside the inner SIMD loop so every mode executes a branchless
+        // 4/8-pixel loop without a per-quad jump table.
+        macro_rules! span_loop {
+            (|$i:ident| $pred_expr:expr) => {{
+                let mut $i = 0usize;
+                while $i + 4 <= n {
+                    // SAFETY: `$i + 4 <= n` and slice lengths asserted `>= n`.
+                    unsafe {
+                        let c = load_u8x16(cp.add($i));
+                        let pred = $pred_expr;
+                        store_u8x16(dp.add($i), vsubq_u8(c, pred));
                     }
-                    _ => black,
-                };
-                store_u8x16(dp.add(i), vsubq_u8(c, pred));
-            }
-            i += 4;
+                    $i += 4;
+                }
+                $i
+            }};
         }
+
+        let mut i = match mode {
+            0 => {
+                let mut i = 0usize;
+                while i + 8 <= n {
+                    // SAFETY: `i + 8 <= n` and slice lengths asserted `>= n`.
+                    unsafe {
+                        let c0 = load_u8x16(cp.add(i));
+                        let c1 = load_u8x16(cp.add(i + 4));
+                        store_u8x16(dp.add(i), vsubq_u8(c0, black));
+                        store_u8x16(dp.add(i + 4), vsubq_u8(c1, black));
+                    }
+                    i += 8;
+                }
+                while i + 4 <= n {
+                    // SAFETY: `i + 4 <= n`.
+                    unsafe {
+                        store_u8x16(dp.add(i), vsubq_u8(load_u8x16(cp.add(i)), black));
+                    }
+                    i += 4;
+                }
+                i
+            }
+            1 => {
+                let mut i = 0usize;
+                while i + 8 <= n {
+                    // SAFETY: `i + 8 <= n`.
+                    unsafe {
+                        let c0 = load_u8x16(cp.add(i));
+                        let c1 = load_u8x16(cp.add(i + 4));
+                        let l0 = load_u8x16(lp.add(i));
+                        let l1 = load_u8x16(lp.add(i + 4));
+                        store_u8x16(dp.add(i), vsubq_u8(c0, l0));
+                        store_u8x16(dp.add(i + 4), vsubq_u8(c1, l1));
+                    }
+                    i += 8;
+                }
+                while i + 4 <= n {
+                    // SAFETY: `i + 4 <= n`.
+                    unsafe {
+                        store_u8x16(dp.add(i), vsubq_u8(load_u8x16(cp.add(i)), load_u8x16(lp.add(i))));
+                    }
+                    i += 4;
+                }
+                i
+            }
+            2 => {
+                let mut i = 0usize;
+                while i + 8 <= n {
+                    // SAFETY: `i + 8 <= n`.
+                    unsafe {
+                        let c0 = load_u8x16(cp.add(i));
+                        let c1 = load_u8x16(cp.add(i + 4));
+                        let t0 = load_u8x16(tp.add(i));
+                        let t1 = load_u8x16(tp.add(i + 4));
+                        store_u8x16(dp.add(i), vsubq_u8(c0, t0));
+                        store_u8x16(dp.add(i + 4), vsubq_u8(c1, t1));
+                    }
+                    i += 8;
+                }
+                while i + 4 <= n {
+                    // SAFETY: `i + 4 <= n`.
+                    unsafe {
+                        store_u8x16(dp.add(i), vsubq_u8(load_u8x16(cp.add(i)), load_u8x16(tp.add(i))));
+                    }
+                    i += 4;
+                }
+                i
+            }
+            3 => span_loop!(|i| load_u8x16(trp.add(i))),
+            4 => span_loop!(|i| load_u8x16(tlp.add(i))),
+            5 => span_loop!(|i| vhaddq_u8(
+                vhaddq_u8(load_u8x16(lp.add(i)), load_u8x16(trp.add(i))),
+                load_u8x16(tp.add(i)),
+            )),
+            6 => span_loop!(|i| vhaddq_u8(load_u8x16(lp.add(i)), load_u8x16(tlp.add(i)))),
+            7 => span_loop!(|i| vhaddq_u8(load_u8x16(lp.add(i)), load_u8x16(tp.add(i)))),
+            8 => span_loop!(|i| vhaddq_u8(load_u8x16(tlp.add(i)), load_u8x16(tp.add(i)))),
+            9 => span_loop!(|i| vhaddq_u8(load_u8x16(tp.add(i)), load_u8x16(trp.add(i)))),
+            10 => span_loop!(|i| vhaddq_u8(
+                vhaddq_u8(load_u8x16(lp.add(i)), load_u8x16(tlp.add(i))),
+                vhaddq_u8(load_u8x16(tp.add(i)), load_u8x16(trp.add(i))),
+            )),
+            11 => span_loop!(|i| predict4_mode11(
+                load_u8x16(lp.add(i)),
+                load_u8x16(tlp.add(i)),
+                load_u8x16(tp.add(i)),
+            )),
+            12 => span_loop!(|i| predict4_mode12(
+                load_u8x16(lp.add(i)),
+                load_u8x16(tlp.add(i)),
+                load_u8x16(tp.add(i)),
+            )),
+            13 => span_loop!(|i| {
+                let ave = vhaddq_u8(load_u8x16(lp.add(i)), load_u8x16(tp.add(i)));
+                predict4_mode13_from_ave(ave, load_u8x16(tlp.add(i)))
+            }),
+            _ => span_loop!(|_i| black),
+        };
         while i < n {
             dst[i] = sub_pixels(cur[i], predict_pixel(mode, left[i], tl[i], top[i], tr[i]));
             i += 1;
         }
+    }
+
+    #[target_feature(enable = "neon")]
+    pub fn cross_color_stats_block(
+        pixels: &[u32],
+        width: usize,
+        x0: usize,
+        x1: usize,
+        y0: usize,
+        y1: usize,
+    ) -> [i64; 5] {
+        let mut sum_gg = 0i64;
+        let mut sum_rr = 0i64;
+        let mut sum_rg = 0i64;
+        let mut sum_bg = 0i64;
+        let mut sum_br = 0i64;
+
+        for y in y0..y1 {
+            let row = &pixels[y * width + x0..y * width + x1];
+            let n = row.len();
+            let ptr = row.as_ptr() as *const i8;
+            let mut acc_gg = vdupq_n_s32(0);
+            let mut acc_rr = vdupq_n_s32(0);
+            let mut acc_rg = vdupq_n_s32(0);
+            let mut acc_bg = vdupq_n_s32(0);
+            let mut acc_br = vdupq_n_s32(0);
+
+            let mut x = 0usize;
+            while x + 16 <= n {
+                // SAFETY: `x + 16 <= n` so 64 bytes (`16 * 4`) are readable at `ptr.add(x * 4)`.
+                let q = unsafe { vld4q_s8(ptr.add(x * 4)) };
+                let b_lo = vget_low_s8(q.0);
+                let b_hi = vget_high_s8(q.0);
+                let g_lo = vget_low_s8(q.1);
+                let g_hi = vget_high_s8(q.1);
+                let r_lo = vget_low_s8(q.2);
+                let r_hi = vget_high_s8(q.2);
+                acc_gg = vpadalq_s16(acc_gg, vmull_s8(g_lo, g_lo));
+                acc_gg = vpadalq_s16(acc_gg, vmull_s8(g_hi, g_hi));
+                acc_rr = vpadalq_s16(acc_rr, vmull_s8(r_lo, r_lo));
+                acc_rr = vpadalq_s16(acc_rr, vmull_s8(r_hi, r_hi));
+                acc_rg = vpadalq_s16(acc_rg, vmull_s8(r_lo, g_lo));
+                acc_rg = vpadalq_s16(acc_rg, vmull_s8(r_hi, g_hi));
+                acc_bg = vpadalq_s16(acc_bg, vmull_s8(b_lo, g_lo));
+                acc_bg = vpadalq_s16(acc_bg, vmull_s8(b_hi, g_hi));
+                acc_br = vpadalq_s16(acc_br, vmull_s8(b_lo, r_lo));
+                acc_br = vpadalq_s16(acc_br, vmull_s8(b_hi, r_hi));
+                x += 16;
+            }
+            while x + 8 <= n {
+                // SAFETY: `x + 8 <= n` so 32 bytes (`8 * 4`) are readable at `ptr.add(x * 4)`.
+                let q = unsafe { vld4_s8(ptr.add(x * 4)) };
+                acc_gg = vpadalq_s16(acc_gg, vmull_s8(q.1, q.1));
+                acc_rr = vpadalq_s16(acc_rr, vmull_s8(q.2, q.2));
+                acc_rg = vpadalq_s16(acc_rg, vmull_s8(q.2, q.1));
+                acc_bg = vpadalq_s16(acc_bg, vmull_s8(q.0, q.1));
+                acc_br = vpadalq_s16(acc_br, vmull_s8(q.0, q.2));
+                x += 8;
+            }
+            sum_gg += vaddvq_s32(acc_gg) as i64;
+            sum_rr += vaddvq_s32(acc_rr) as i64;
+            sum_rg += vaddvq_s32(acc_rg) as i64;
+            sum_bg += vaddvq_s32(acc_bg) as i64;
+            sum_br += vaddvq_s32(acc_br) as i64;
+
+            while x < n {
+                let p = row[x];
+                let g = ((p >> 8) as u8 as i8) as i64;
+                let r = ((p >> 16) as u8 as i8) as i64;
+                let b = (p as u8 as i8) as i64;
+                sum_gg += g * g;
+                sum_rr += r * r;
+                sum_rg += r * g;
+                sum_bg += b * g;
+                sum_br += b * r;
+                x += 1;
+            }
+        }
+        [sum_gg, sum_rr, sum_rg, sum_bg, sum_br]
+    }
+
+    #[target_feature(enable = "neon")]
+    pub fn apply_cross_color_span(pixels: &mut [u32], g2r: i8, g2b: i8, r2b: i8) {
+        let n = pixels.len();
+        let ptr = pixels.as_mut_ptr() as *mut i8;
+        let vg2r = vdup_n_s8(g2r);
+        let vg2b = vdup_n_s8(g2b);
+        let vr2b = vdup_n_s8(r2b);
+        let mut x = 0usize;
+        while x + 16 <= n {
+            // SAFETY: `x + 16 <= n` so 64 bytes (`16 * 4`) are readable/writable at `ptr.add(x * 4)`.
+            unsafe {
+                let mut q = vld4q_s8(ptr.add(x * 4));
+                let g_lo = vget_low_s8(q.1);
+                let g_hi = vget_high_s8(q.1);
+                let r_lo = vget_low_s8(q.2);
+                let r_hi = vget_high_s8(q.2);
+                let dg2r = vcombine_s8(
+                    vmovn_s16(vshrq_n_s16::<5>(vmull_s8(g_lo, vg2r))),
+                    vmovn_s16(vshrq_n_s16::<5>(vmull_s8(g_hi, vg2r))),
+                );
+                let dg2b = vcombine_s8(
+                    vmovn_s16(vshrq_n_s16::<5>(vmull_s8(g_lo, vg2b))),
+                    vmovn_s16(vshrq_n_s16::<5>(vmull_s8(g_hi, vg2b))),
+                );
+                let dr2b = vcombine_s8(
+                    vmovn_s16(vshrq_n_s16::<5>(vmull_s8(r_lo, vr2b))),
+                    vmovn_s16(vshrq_n_s16::<5>(vmull_s8(r_hi, vr2b))),
+                );
+                q.2 = vsubq_s8(q.2, dg2r);
+                q.0 = vsubq_s8(vsubq_s8(q.0, dg2b), dr2b);
+                vst4q_s8(ptr.add(x * 4), q);
+            }
+            x += 16;
+        }
+        while x + 8 <= n {
+            // SAFETY: `x + 8 <= n` so 32 bytes (`8 * 4`) are readable/writable at `ptr.add(x * 4)`.
+            unsafe {
+                let mut q = vld4_s8(ptr.add(x * 4));
+                let dg2r = vmovn_s16(vshrq_n_s16::<5>(vmull_s8(q.1, vg2r)));
+                let dg2b = vmovn_s16(vshrq_n_s16::<5>(vmull_s8(q.1, vg2b)));
+                let dr2b = vmovn_s16(vshrq_n_s16::<5>(vmull_s8(q.2, vr2b)));
+                q.2 = vsub_s8(q.2, dg2r);
+                q.0 = vsub_s8(vsub_s8(q.0, dg2b), dr2b);
+                vst4_s8(ptr.add(x * 4), q);
+            }
+            x += 8;
+        }
+        while x < n {
+            let v = pixels[x];
+            let g = (v >> 8) as u8;
+            let r = (v >> 16) as u8;
+            let b = v as u8;
+            let nr = r.wrapping_sub((((g2r as i32) * (g as i8 as i32)) >> 5) as u8);
+            let nb = b
+                .wrapping_sub((((g2b as i32) * (g as i8 as i32)) >> 5) as u8)
+                .wrapping_sub((((r2b as i32) * (r as i8 as i32)) >> 5) as u8);
+            pixels[x] = (v & 0xFF00_FF00) | ((nr as u32) << 16) | (nb as u32);
+            x += 1;
+        }
+    }
+
+    #[target_feature(enable = "neon")]
+    pub fn nearest_argb_l1(target: u32, candidates: &[u32]) -> usize {
+        let n = candidates.len();
+        let ptr = candidates.as_ptr();
+        let vtarget = vreinterpretq_u8_u32(vdupq_n_u32(target));
+        let mut best_vec = vdupq_n_u32(u32::MAX);
+        const INIT_IDX: [u32; 4] = [0, 1, 2, 3];
+        // SAFETY: `INIT_IDX` is a 4-element `u32` constant.
+        let mut vidx = unsafe { vld1q_u32(INIT_IDX.as_ptr()) };
+        let vstep = vdupq_n_u32(4);
+
+        let mut i = 0usize;
+        while i + 4 <= n {
+            // SAFETY: `i + 4 <= n`.
+            let vc = unsafe { load_u8x16(ptr.add(i)) };
+            let dist = vpaddlq_u16(vpaddlq_u8(vabdq_u8(vtarget, vc)));
+            // Pack `(dist << 8) | idx`: `vminq_u32` minimizes `dist`, breaking ties by lowest `idx`.
+            let key = vorrq_u32(vshlq_n_u32::<8>(dist), vidx);
+            best_vec = vminq_u32(best_vec, key);
+            vidx = vaddq_u32(vidx, vstep);
+            i += 4;
+        }
+        let mut best_key = vminvq_u32(best_vec);
+        while i < n {
+            let c = candidates[i];
+            let d = ((target >> 24) & 0xFF).abs_diff((c >> 24) & 0xFF)
+                + ((target >> 16) & 0xFF).abs_diff((c >> 16) & 0xFF)
+                + ((target >> 8) & 0xFF).abs_diff((c >> 8) & 0xFF)
+                + (target & 0xFF).abs_diff(c & 0xFF);
+            let key = (d << 8) | (i as u32);
+            if key < best_key {
+                best_key = key;
+            }
+            i += 1;
+        }
+        (best_key & 0xFF) as usize
     }
 }
 
@@ -693,44 +1016,224 @@ mod sse2 {
         let dp = dst.as_mut_ptr();
         let black = _mm_set1_epi32(0xFF00_0000u32 as i32);
 
-        let mut i = 0usize;
-        while i + 4 <= n {
-            // SAFETY: `i + 4 <= n` and slice lengths asserted `>= n`.
-            unsafe {
-                let c = load128(cp.add(i));
-                let pred = match mode {
-                    0 => black,
-                    1 => load128(lp.add(i)),
-                    2 => load128(tp.add(i)),
-                    3 => load128(trp.add(i)),
-                    4 => load128(tlp.add(i)),
-                    5 => floor_avg_u8(
-                        floor_avg_u8(load128(lp.add(i)), load128(trp.add(i))),
-                        load128(tp.add(i)),
-                    ),
-                    6 => floor_avg_u8(load128(lp.add(i)), load128(tlp.add(i))),
-                    7 => floor_avg_u8(load128(lp.add(i)), load128(tp.add(i))),
-                    8 => floor_avg_u8(load128(tlp.add(i)), load128(tp.add(i))),
-                    9 => floor_avg_u8(load128(tp.add(i)), load128(trp.add(i))),
-                    10 => floor_avg_u8(
-                        floor_avg_u8(load128(lp.add(i)), load128(tlp.add(i))),
-                        floor_avg_u8(load128(tp.add(i)), load128(trp.add(i))),
-                    ),
-                    11 => predict4_mode11(load128(lp.add(i)), load128(tlp.add(i)), load128(tp.add(i))),
-                    12 => predict4_mode12(load128(lp.add(i)), load128(tlp.add(i)), load128(tp.add(i))),
-                    13 => {
-                        let ave = floor_avg_u8(load128(lp.add(i)), load128(tp.add(i)));
-                        predict4_mode13_from_ave(ave, load128(tlp.add(i)))
+        macro_rules! span_loop {
+            (|$i:ident| $pred_expr:expr) => {{
+                let mut $i = 0usize;
+                while $i + 4 <= n {
+                    // SAFETY: `$i + 4 <= n` and slice lengths asserted `>= n`.
+                    unsafe {
+                        let c = load128(cp.add($i));
+                        let pred = $pred_expr;
+                        store128(dp.add($i), _mm_sub_epi8(c, pred));
                     }
-                    _ => black,
-                };
-                store128(dp.add(i), _mm_sub_epi8(c, pred));
-            }
-            i += 4;
+                    $i += 4;
+                }
+                $i
+            }};
         }
+
+        let mut i = match mode {
+            0 => span_loop!(|_i| black),
+            1 => span_loop!(|i| load128(lp.add(i))),
+            2 => span_loop!(|i| load128(tp.add(i))),
+            3 => span_loop!(|i| load128(trp.add(i))),
+            4 => span_loop!(|i| load128(tlp.add(i))),
+            5 => span_loop!(|i| floor_avg_u8(
+                floor_avg_u8(load128(lp.add(i)), load128(trp.add(i))),
+                load128(tp.add(i)),
+            )),
+            6 => span_loop!(|i| floor_avg_u8(load128(lp.add(i)), load128(tlp.add(i)))),
+            7 => span_loop!(|i| floor_avg_u8(load128(lp.add(i)), load128(tp.add(i)))),
+            8 => span_loop!(|i| floor_avg_u8(load128(tlp.add(i)), load128(tp.add(i)))),
+            9 => span_loop!(|i| floor_avg_u8(load128(tp.add(i)), load128(trp.add(i)))),
+            10 => span_loop!(|i| floor_avg_u8(
+                floor_avg_u8(load128(lp.add(i)), load128(tlp.add(i))),
+                floor_avg_u8(load128(tp.add(i)), load128(trp.add(i))),
+            )),
+            11 => span_loop!(|i| predict4_mode11(
+                load128(lp.add(i)),
+                load128(tlp.add(i)),
+                load128(tp.add(i)),
+            )),
+            12 => span_loop!(|i| predict4_mode12(
+                load128(lp.add(i)),
+                load128(tlp.add(i)),
+                load128(tp.add(i)),
+            )),
+            13 => span_loop!(|i| {
+                let ave = floor_avg_u8(load128(lp.add(i)), load128(tp.add(i)));
+                predict4_mode13_from_ave(ave, load128(tlp.add(i)))
+            }),
+            _ => span_loop!(|_i| black),
+        };
         while i < n {
             dst[i] = sub_pixels(cur[i], predict_pixel(mode, left[i], tl[i], top[i], tr[i]));
             i += 1;
         }
+    }
+
+    #[inline]
+    #[target_feature(enable = "sse2")]
+    fn hsum_epi32(v: __m128i) -> i64 {
+        let hi = _mm_unpackhi_epi64(v, v);
+        let s1 = _mm_add_epi32(v, hi);
+        let s2 = _mm_add_epi32(s1, _mm_shuffle_epi32::<0x01>(s1));
+        _mm_cvtsi128_si32(s2) as i64
+    }
+
+    #[target_feature(enable = "sse2")]
+    pub fn cross_color_stats_block(
+        pixels: &[u32],
+        width: usize,
+        x0: usize,
+        x1: usize,
+        y0: usize,
+        y1: usize,
+    ) -> [i64; 5] {
+        let mut sum_gg = 0i64;
+        let mut sum_rr = 0i64;
+        let mut sum_rg = 0i64;
+        let mut sum_bg = 0i64;
+        let mut sum_br = 0i64;
+
+        for y in y0..y1 {
+            let row = &pixels[y * width + x0..y * width + x1];
+            let n = row.len();
+            let ptr = row.as_ptr();
+            let mut acc_gg = _mm_setzero_si128();
+            let mut acc_rr = _mm_setzero_si128();
+            let mut acc_rg = _mm_setzero_si128();
+            let mut acc_bg = _mm_setzero_si128();
+            let mut acc_br = _mm_setzero_si128();
+
+            let mut x = 0usize;
+            while x + 8 <= n {
+                // SAFETY: `x + 8 <= n`.
+                let (p0, p1) = unsafe { (load128(ptr.add(x)), load128(ptr.add(x + 4))) };
+                let b0 = _mm_srai_epi32::<24>(_mm_slli_epi32::<24>(p0));
+                let b1 = _mm_srai_epi32::<24>(_mm_slli_epi32::<24>(p1));
+                let g0 = _mm_srai_epi32::<24>(_mm_slli_epi32::<16>(p0));
+                let g1 = _mm_srai_epi32::<24>(_mm_slli_epi32::<16>(p1));
+                let r0 = _mm_srai_epi32::<24>(_mm_slli_epi32::<8>(p0));
+                let r1 = _mm_srai_epi32::<24>(_mm_slli_epi32::<8>(p1));
+                let b16 = _mm_packs_epi32(b0, b1);
+                let g16 = _mm_packs_epi32(g0, g1);
+                let r16 = _mm_packs_epi32(r0, r1);
+                acc_gg = _mm_add_epi32(acc_gg, _mm_madd_epi16(g16, g16));
+                acc_rr = _mm_add_epi32(acc_rr, _mm_madd_epi16(r16, r16));
+                acc_rg = _mm_add_epi32(acc_rg, _mm_madd_epi16(r16, g16));
+                acc_bg = _mm_add_epi32(acc_bg, _mm_madd_epi16(b16, g16));
+                acc_br = _mm_add_epi32(acc_br, _mm_madd_epi16(b16, r16));
+                x += 8;
+            }
+            sum_gg += hsum_epi32(acc_gg);
+            sum_rr += hsum_epi32(acc_rr);
+            sum_rg += hsum_epi32(acc_rg);
+            sum_bg += hsum_epi32(acc_bg);
+            sum_br += hsum_epi32(acc_br);
+
+            while x < n {
+                let p = row[x];
+                let g = ((p >> 8) as u8 as i8) as i64;
+                let r = ((p >> 16) as u8 as i8) as i64;
+                let b = (p as u8 as i8) as i64;
+                sum_gg += g * g;
+                sum_rr += r * r;
+                sum_rg += r * g;
+                sum_bg += b * g;
+                sum_br += b * r;
+                x += 1;
+            }
+        }
+        [sum_gg, sum_rr, sum_rg, sum_bg, sum_br]
+    }
+
+    #[target_feature(enable = "sse2")]
+    pub fn apply_cross_color_span(pixels: &mut [u32], g2r: i8, g2b: i8, r2b: i8) {
+        let n = pixels.len();
+        let ptr = pixels.as_mut_ptr();
+        let zero = _mm_setzero_si128();
+        let mask_ff = _mm_set1_epi16(0x00FF);
+        let vg2r = _mm_set1_epi16(g2r as i16);
+        let vg2b = _mm_set1_epi16(g2b as i16);
+        let vr2b = _mm_set1_epi16(r2b as i16);
+        let mut x = 0usize;
+        while x + 4 <= n {
+            // SAFETY: `x + 4 <= n`.
+            unsafe {
+                let p = load128(ptr.add(x));
+                let g32 = _mm_srai_epi32::<24>(_mm_slli_epi32::<16>(p));
+                let r32 = _mm_srai_epi32::<24>(_mm_slli_epi32::<8>(p));
+                let g16 = _mm_packs_epi32(g32, zero);
+                let r16 = _mm_packs_epi32(r32, zero);
+                let dg2r = _mm_and_si128(_mm_srai_epi16::<5>(_mm_mullo_epi16(g16, vg2r)), mask_ff);
+                let dg2b = _mm_and_si128(_mm_srai_epi16::<5>(_mm_mullo_epi16(g16, vg2b)), mask_ff);
+                let dr2b = _mm_and_si128(_mm_srai_epi16::<5>(_mm_mullo_epi16(r16, vr2b)), mask_ff);
+                let dr32 = _mm_slli_epi32::<16>(_mm_unpacklo_epi16(dg2r, zero));
+                let db1_32 = _mm_unpacklo_epi16(dg2b, zero);
+                let db2_32 = _mm_unpacklo_epi16(dr2b, zero);
+                let p1 = _mm_sub_epi8(p, _mm_or_si128(dr32, db1_32));
+                store128(ptr.add(x), _mm_sub_epi8(p1, db2_32));
+            }
+            x += 4;
+        }
+        while x < n {
+            let v = pixels[x];
+            let g = (v >> 8) as u8;
+            let r = (v >> 16) as u8;
+            let b = v as u8;
+            let nr = r.wrapping_sub((((g2r as i32) * (g as i8 as i32)) >> 5) as u8);
+            let nb = b
+                .wrapping_sub((((g2b as i32) * (g as i8 as i32)) >> 5) as u8)
+                .wrapping_sub((((r2b as i32) * (r as i8 as i32)) >> 5) as u8);
+            pixels[x] = (v & 0xFF00_FF00) | ((nr as u32) << 16) | (nb as u32);
+            x += 1;
+        }
+    }
+
+    #[target_feature(enable = "sse2")]
+    pub fn nearest_argb_l1(target: u32, candidates: &[u32]) -> usize {
+        let n = candidates.len();
+        let ptr = candidates.as_ptr();
+        let zero = _mm_setzero_si128();
+        let ones = _mm_set1_epi16(1);
+        let vtarget = _mm_set1_epi32(target as i32);
+
+        let mut best_dist = u32::MAX;
+        let mut best_idx = 0usize;
+        let mut i = 0usize;
+        while i + 4 <= n {
+            // SAFETY: `i + 4 <= n`.
+            let vc = unsafe { load128(ptr.add(i)) };
+            let diff = abs_diff_u8(vtarget, vc);
+            let lo = _mm_madd_epi16(_mm_unpacklo_epi8(diff, zero), ones); // [p0_bg, p0_ra, p1_bg, p1_ra]
+            let hi = _mm_madd_epi16(_mm_unpackhi_epi8(diff, zero), ones); // [p2_bg, p2_ra, p3_bg, p3_ra]
+            let s01 = _mm_add_epi32(_mm_shuffle_epi32::<0x88>(lo), _mm_shuffle_epi32::<0xDD>(lo));
+            let s23 = _mm_add_epi32(_mm_shuffle_epi32::<0x88>(hi), _mm_shuffle_epi32::<0xDD>(hi));
+            let sums = _mm_unpacklo_epi64(s01, s23);
+            let mut lane = [0u32; 4];
+            // SAFETY: `lane` is 16 bytes.
+            unsafe { _mm_storeu_si128(lane.as_mut_ptr() as *mut __m128i, sums) };
+            for (k, &d) in lane.iter().enumerate() {
+                if d < best_dist {
+                    best_dist = d;
+                    best_idx = i + k;
+                }
+            }
+            i += 4;
+        }
+        while i < n {
+            let c = candidates[i];
+            let d = ((target >> 24) & 0xFF).abs_diff((c >> 24) & 0xFF)
+                + ((target >> 16) & 0xFF).abs_diff((c >> 16) & 0xFF)
+                + ((target >> 8) & 0xFF).abs_diff((c >> 8) & 0xFF)
+                + (target & 0xFF).abs_diff(c & 0xFF);
+            if d < best_dist {
+                best_dist = d;
+                best_idx = i;
+            }
+            i += 1;
+        }
+        best_idx
     }
 }

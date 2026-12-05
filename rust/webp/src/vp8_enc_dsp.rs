@@ -281,7 +281,13 @@ pub fn forward_dct4x4_scalar(
 
 /// Forward 4x4 Walsh-Hadamard transform of the 16 luma DC values (`dcs[0..16]` in raster order).
 /// Exact dual of `vp8_dsp::inverse_wht4x4`.
+#[inline]
 pub fn forward_wht4x4(dcs: &[i16; 16], out: &mut [i16; 16]) {
+    simd_vp8_enc::forward_wht4x4(dcs, out);
+}
+
+/// Scalar reference for `forward_wht4x4`.
+pub fn forward_wht4x4_scalar(dcs: &[i16; 16], out: &mut [i16; 16]) {
     let mut tmp = [0i32; 16];
     for i in 0..4 {
         let base = i * 4;

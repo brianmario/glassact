@@ -14,10 +14,13 @@ use crate::vp8l_enc_transforms::{
     delta_encode_palette,
 };
 use crate::vp8l_huffman::MAX_ALLOWED_CODE_LENGTH;
-use crate::vp8l_huffman_enc::{HuffEncCode, HuffEncScratch, histogram_bit_cost, histogram_entropy_bits};
+use crate::vp8l_huffman_enc::{
+    HuffEncCode, HuffEncScratch, histogram_bit_cost, histogram_bit_cost_pair, histogram_entropy_bits,
+};
 use crate::vp8l_lz77::{
-    Lz77Scratch, MAX_WINDOW_DIST, MatchConfig, NUM_DISTANCE_CODES, NUM_LENGTH_CODES, NUM_LITERAL_CODES, cache_idx,
-    copy_dist, copy_len, distance_to_plane_code, estimate_literal_bits, is_cache, is_literal, prefix_encode,
+    Lz77Scratch, MAX_WINDOW_DIST, MatchConfig, NUM_DISTANCE_CODES, NUM_LENGTH_CODES, NUM_LITERAL_CODES,
+    PlaneCodeMapper, cache_idx, copy_dist, copy_len, estimate_literal_bits, estimate_literal_bits_mode, is_cache,
+    is_literal, prefix_encode,
 };
 use crate::vp8l_transforms::subsample_size;
 use crate::{Error, MAX_DIMENSION, MAX_PIXELS, Result};
@@ -66,6 +69,92 @@ impl Default for EncGroup {
 }
 
 impl EncGroup {
+    fn reset_hists_mode(&mut self, green_alpha: usize, green_only: bool, has_alpha: bool) {
+        self.hist_g.clear();
+        self.hist_g.resize(green_alpha, 0);
+        if !green_only {
+            self.hist_r.fill(0);
+            self.hist_b.fill(0);
+            if has_alpha {
+                self.hist_a.fill(0);
+            }
+        }
+        self.hist_d.fill(0);
+    }
+
+    #[inline(always)]
+    fn add_token_green_only(&mut self, tok: u64, mapper: &PlaneCodeMapper) {
+        if is_literal(tok) {
+            let p = tok as u32;
+            self.hist_g[((p >> 8) & 0xFF) as usize] += 1;
+        } else if is_cache(tok) {
+            self.hist_g[NUM_LITERAL_CODES + NUM_LENGTH_CODES + cache_idx(tok)] += 1;
+        } else {
+            let l = copy_len(tok);
+            let d = copy_dist(tok);
+            let pcode = mapper.map(d);
+            let (lcode, _, _) = prefix_encode(l);
+            let (dcode, _, _) = prefix_encode(pcode);
+            self.hist_g[NUM_LITERAL_CODES + lcode] += 1;
+            self.hist_d[dcode] += 1;
+        }
+    }
+
+    fn build_codes_green_only(&mut self, scratch: &mut HuffEncScratch) {
+        let mb = MAX_ALLOWED_CODE_LENGTH as u32;
+        self.green.build(&self.hist_g, mb, scratch);
+        self.red.build_single(0);
+        self.blue.build_single(0);
+        self.alpha.build_single(0);
+        self.dist.build(&self.hist_d, mb, scratch);
+    }
+
+    fn build_codes_opaque(&mut self, scratch: &mut HuffEncScratch, alpha_sym: u16) {
+        let mb = MAX_ALLOWED_CODE_LENGTH as u32;
+        self.green.build(&self.hist_g, mb, scratch);
+        self.red.build(&self.hist_r, mb, scratch);
+        self.blue.build(&self.hist_b, mb, scratch);
+        self.alpha.build_single(alpha_sym);
+        self.dist.build(&self.hist_d, mb, scratch);
+    }
+
+    #[inline(always)]
+    fn write_token_green_only(&self, bw: &mut BitWriter, tok: u64, mapper: &PlaneCodeMapper) {
+        if is_literal(tok) {
+            let g = (((tok as u32) >> 8) & 0xFF) as usize;
+            bw.put_bits(self.green.codes[g] as u32, self.green.lengths[g] as u32);
+        } else if is_cache(tok) {
+            let sym = NUM_LITERAL_CODES + NUM_LENGTH_CODES + cache_idx(tok);
+            bw.put_bits(self.green.codes[sym] as u32, self.green.lengths[sym] as u32);
+        } else {
+            let l = copy_len(tok);
+            let d = copy_dist(tok);
+            let pcode = mapper.map(d);
+            let (lcode, lextra_bits, lextra_val) = prefix_encode(l);
+            let (dcode, dextra_bits, dextra_val) = prefix_encode(pcode);
+            let lsym = NUM_LITERAL_CODES + lcode;
+            let ll = self.green.lengths[lsym] as u32;
+            let dl = self.dist.lengths[dcode] as u32;
+            let total = ll + lextra_bits + dl + dextra_bits;
+            if total <= 56 {
+                let packed = (self.green.codes[lsym] as u64)
+                    | ((lextra_val as u64) << ll)
+                    | ((self.dist.codes[dcode] as u64) << (ll + lextra_bits))
+                    | ((dextra_val as u64) << (ll + lextra_bits + dl));
+                bw.put_bits64(packed, total);
+            } else {
+                bw.put_bits(self.green.codes[lsym] as u32, ll);
+                if lextra_bits > 0 {
+                    bw.put_bits(lextra_val, lextra_bits);
+                }
+                bw.put_bits(self.dist.codes[dcode] as u32, dl);
+                if dextra_bits > 0 {
+                    bw.put_bits(dextra_val, dextra_bits);
+                }
+            }
+        }
+    }
+
     fn reset_hists(&mut self, green_alpha: usize) {
         self.hist_g.clear();
         self.hist_g.resize(green_alpha, 0);
@@ -76,7 +165,7 @@ impl EncGroup {
     }
 
     #[inline(always)]
-    fn add_token(&mut self, tok: u64, width: usize) {
+    fn add_token(&mut self, tok: u64, mapper: &PlaneCodeMapper) {
         if is_literal(tok) {
             let p = tok as u32;
             self.hist_g[((p >> 8) & 0xFF) as usize] += 1;
@@ -88,7 +177,7 @@ impl EncGroup {
         } else {
             let l = copy_len(tok);
             let d = copy_dist(tok);
-            let pcode = distance_to_plane_code(width, d);
+            let pcode = mapper.map(d);
             let (lcode, _, _) = prefix_encode(l);
             let (dcode, _, _) = prefix_encode(pcode);
             self.hist_g[NUM_LITERAL_CODES + lcode] += 1;
@@ -121,6 +210,17 @@ impl EncGroup {
         c
     }
 
+    fn est_merged_bit_cost(&self, other: &EncGroup, has_alpha: bool) -> f64 {
+        let mut c = histogram_bit_cost_pair(&self.hist_g, &other.hist_g)
+            + histogram_bit_cost_pair(&self.hist_r, &other.hist_r)
+            + histogram_bit_cost_pair(&self.hist_b, &other.hist_b)
+            + histogram_bit_cost_pair(&self.hist_d, &other.hist_d);
+        if has_alpha {
+            c += histogram_bit_cost_pair(&self.hist_a, &other.hist_a);
+        }
+        c
+    }
+
     fn build_codes(&mut self, scratch: &mut HuffEncScratch) {
         let mb = MAX_ALLOWED_CODE_LENGTH as u32;
         self.green.build(&self.hist_g, mb, scratch);
@@ -139,29 +239,37 @@ impl EncGroup {
     }
 
     #[inline(always)]
-    fn write_token(&self, bw: &mut BitWriter, tok: u64, width: usize) {
+    fn write_token<const HAS_ALPHA_TREE: bool>(&self, bw: &mut BitWriter, tok: u64, mapper: &PlaneCodeMapper) {
         if is_literal(tok) {
             let p = tok as u32;
             let g = ((p >> 8) & 0xFF) as usize;
             let r = ((p >> 16) & 0xFF) as usize;
             let b = (p & 0xFF) as usize;
-            let a = ((p >> 24) & 0xFF) as usize;
             let lg = self.green.lengths[g] as u32;
             let lr = self.red.lengths[r] as u32;
             let lb = self.blue.lengths[b] as u32;
-            let la = self.alpha.lengths[a] as u32;
-            let total_bits = lg + lr + lb + la;
-            if total_bits <= 56 {
+            if !HAS_ALPHA_TREE {
+                // Opaque / 1-symbol alpha tree: `la == 0` always and `lg + lr + lb <= 45 <= 56`.
                 let packed = (self.green.codes[g] as u64)
                     | ((self.red.codes[r] as u64) << lg)
-                    | ((self.blue.codes[b] as u64) << (lg + lr))
-                    | ((self.alpha.codes[a] as u64) << (lg + lr + lb));
-                bw.put_bits64(packed, total_bits);
+                    | ((self.blue.codes[b] as u64) << (lg + lr));
+                bw.put_bits64(packed, lg + lr + lb);
             } else {
-                bw.put_bits(self.green.codes[g] as u32, lg);
-                bw.put_bits(self.red.codes[r] as u32, lr);
-                bw.put_bits(self.blue.codes[b] as u32, lb);
-                bw.put_bits(self.alpha.codes[a] as u32, la);
+                let a = ((p >> 24) & 0xFF) as usize;
+                let la = self.alpha.lengths[a] as u32;
+                let total_bits = lg + lr + lb + la;
+                if total_bits <= 56 {
+                    let packed = (self.green.codes[g] as u64)
+                        | ((self.red.codes[r] as u64) << lg)
+                        | ((self.blue.codes[b] as u64) << (lg + lr))
+                        | ((self.alpha.codes[a] as u64) << (lg + lr + lb));
+                    bw.put_bits64(packed, total_bits);
+                } else {
+                    bw.put_bits(self.green.codes[g] as u32, lg);
+                    bw.put_bits(self.red.codes[r] as u32, lr);
+                    bw.put_bits(self.blue.codes[b] as u32, lb);
+                    bw.put_bits(self.alpha.codes[a] as u32, la);
+                }
             }
         } else if is_cache(tok) {
             let sym = NUM_LITERAL_CODES + NUM_LENGTH_CODES + cache_idx(tok);
@@ -169,7 +277,7 @@ impl EncGroup {
         } else {
             let l = copy_len(tok);
             let d = copy_dist(tok);
-            let pcode = distance_to_plane_code(width, d);
+            let pcode = mapper.map(d);
             let (lcode, lextra_bits, lextra_val) = prefix_encode(l);
             let (dcode, dextra_bits, dextra_val) = prefix_encode(pcode);
             let lsym = NUM_LITERAL_CODES + lcode;
@@ -221,6 +329,8 @@ pub struct Vp8lEncoder {
     tf_scratch: TransformSearchScratch,
     lz77: Lz77Scratch,
     huff_scratch: HuffEncScratch,
+    plane_mapper: PlaneCodeMapper,
+    sub_plane_mapper: PlaneCodeMapper,
     /// Main single-group + meta-Huffman groups.
     sub_group: EncGroup,
     groups: Vec<EncGroup>,
@@ -268,6 +378,8 @@ impl Vp8lEncoder {
             tf_scratch: TransformSearchScratch::default(),
             lz77: Lz77Scratch::default(),
             huff_scratch: HuffEncScratch::default(),
+            plane_mapper: PlaneCodeMapper::default(),
+            sub_plane_mapper: PlaneCodeMapper::default(),
             sub_group: EncGroup::default(),
             groups,
             blk_stats: Vec::new(),
@@ -424,9 +536,14 @@ impl Vp8lEncoder {
     ) -> Result<()> {
         self.palette_det
             .sort_and_remap(num_colors, effort >= 1, &mut self.palette_buf);
-        let (packed_w, width_bits) =
-            self.palette_det
-                .apply_color_indexing(&self.orig_pixels, width, height, num_colors, &mut self.work_pixels);
+        let (packed_w, width_bits) = self.palette_det.apply_color_indexing(
+            &self.orig_pixels,
+            width,
+            height,
+            num_colors,
+            &self.palette_buf,
+            &mut self.work_pixels,
+        );
         delta_encode_palette(&self.palette_buf, &mut self.palette_delta);
 
         let bw = if into_primary {
@@ -452,6 +569,7 @@ impl Vp8lEncoder {
             &mut self.sub_raw_tokens,
             &mut self.sub_group,
             &mut self.huff_scratch,
+            &mut self.sub_plane_mapper,
         );
 
         // End of transforms.
@@ -467,7 +585,7 @@ impl Vp8lEncoder {
             &[0, 4]
         };
 
-        let lit_est = estimate_literal_bits(&self.work_pixels, false);
+        let lit_est = estimate_literal_bits_mode(&self.work_pixels, false, true);
         let mcfg = match_config_for(packed_w * height, effort, lit_est);
         self.lz77
             .find_matches(&self.work_pixels, packed_w, mcfg, &mut self.raw_tokens);
@@ -483,12 +601,13 @@ impl Vp8lEncoder {
 
         // 2-pass cost-modeled optimal DP on small tiles at effort >= 4.
         if effort >= 4 && self.work_pixels.len() <= 8192 && self.final_tokens.len() > 16 {
+            self.plane_mapper.prepare(packed_w);
             let green_alpha = NUM_LITERAL_CODES + NUM_LENGTH_CODES + if cache_bits > 0 { 1 << cache_bits } else { 0 };
-            self.groups[0].reset_hists(green_alpha);
+            self.groups[0].reset_hists_mode(green_alpha, true, false);
             for &tok in &self.final_tokens {
-                self.groups[0].add_token(tok, packed_w);
+                self.groups[0].add_token_green_only(tok, &self.plane_mapper);
             }
-            self.groups[0].build_codes(&mut self.huff_scratch);
+            self.groups[0].build_codes_green_only(&mut self.huff_scratch);
             let dp_chain = if effort >= 6 {
                 32
             } else if effort >= 5 {
@@ -511,7 +630,7 @@ impl Vp8lEncoder {
             );
         }
 
-        self.write_main_image_stream(into_primary, packed_w, height, false, cache_bits, effort);
+        self.write_main_image_stream(into_primary, packed_w, height, false, true, cache_bits, effort);
         Ok(())
     }
 
@@ -528,8 +647,15 @@ impl Vp8lEncoder {
         num_colors: Option<usize>,
         effort: u8,
     ) -> (TransformStrategy, Option<TransformStrategy>) {
-        for h in &mut self.analyze_hists {
-            h.fill(0);
+        for idx in [0usize, 1, 2, 4, 5, 6, 7, 8, 10, 11] {
+            self.analyze_hists[idx].fill(0);
+        }
+        if has_alpha {
+            self.analyze_hists[3].fill(0);
+            self.analyze_hists[9].fill(0);
+        }
+        if num_colors.is_some() {
+            self.analyze_hists[12].fill(0);
         }
         let y_step = if width * height > 16_384 {
             (height / 64).max(1)
@@ -806,6 +932,7 @@ impl Vp8lEncoder {
                 &mut self.sub_raw_tokens,
                 &mut self.sub_group,
                 &mut self.huff_scratch,
+                &mut self.sub_plane_mapper,
             );
 
             // Transform 2 (optional): CrossColor (type 1).
@@ -824,6 +951,7 @@ impl Vp8lEncoder {
                     &mut self.sub_raw_tokens,
                     &mut self.sub_group,
                     &mut self.huff_scratch,
+                    &mut self.sub_plane_mapper,
                 );
             }
 
@@ -864,10 +992,11 @@ impl Vp8lEncoder {
 
         // 2-pass cost-modeled optimal DP on small tiles at effort >= 4.
         if effort >= 4 && total <= 8192 && self.final_tokens.len() > 16 {
+            self.plane_mapper.prepare(width);
             let green_alpha = NUM_LITERAL_CODES + NUM_LENGTH_CODES + if cache_bits > 0 { 1 << cache_bits } else { 0 };
             self.groups[0].reset_hists(green_alpha);
             for &tok in &self.final_tokens {
-                self.groups[0].add_token(tok, width);
+                self.groups[0].add_token(tok, &self.plane_mapper);
             }
             self.groups[0].build_codes(&mut self.huff_scratch);
             let dp_chain = if effort >= 6 {
@@ -892,7 +1021,7 @@ impl Vp8lEncoder {
             );
         }
 
-        self.write_main_image_stream(into_primary, width, height, has_alpha, cache_bits, effort);
+        self.write_main_image_stream(into_primary, width, height, has_alpha, false, cache_bits, effort);
         Ok(())
     }
 
@@ -958,10 +1087,11 @@ impl Vp8lEncoder {
         );
 
         if effort >= 4 && total <= 8192 && self.final_tokens.len() > 16 {
+            self.plane_mapper.prepare(width);
             let green_alpha = NUM_LITERAL_CODES + NUM_LENGTH_CODES + if cache_bits > 0 { 1 << cache_bits } else { 0 };
             self.groups[0].reset_hists(green_alpha);
             for &tok in &self.final_tokens {
-                self.groups[0].add_token(tok, width);
+                self.groups[0].add_token(tok, &self.plane_mapper);
             }
             self.groups[0].build_codes(&mut self.huff_scratch);
             let dp_chain = if effort >= 6 {
@@ -986,7 +1116,7 @@ impl Vp8lEncoder {
             );
         }
 
-        self.write_main_image_stream(into_primary, width, height, has_alpha, cache_bits, effort);
+        self.write_main_image_stream(into_primary, width, height, has_alpha, false, cache_bits, effort);
         Ok(())
     }
 
@@ -1002,6 +1132,7 @@ impl Vp8lEncoder {
         sub_tokens: &mut Vec<u64>,
         sub_group: &mut EncGroup,
         huff_scratch: &mut HuffEncScratch,
+        mapper: &mut PlaneCodeMapper,
     ) {
         bw.put_bits(0, 1); // no color cache on small sub-images
 
@@ -1021,32 +1152,42 @@ impl Vp8lEncoder {
             }
         }
 
+        mapper.prepare(width);
         sub_group.reset_hists(NUM_LITERAL_CODES + NUM_LENGTH_CODES);
         for &tok in sub_tokens.iter() {
-            sub_group.add_token(tok, width);
+            sub_group.add_token(tok, mapper);
         }
         sub_group.build_codes(huff_scratch);
         sub_group.write_headers(bw, huff_scratch);
-        for &tok in sub_tokens.iter() {
-            sub_group.write_token(bw, tok, width);
+        if sub_group.alpha.active_count > 1 {
+            for &tok in sub_tokens.iter() {
+                sub_group.write_token::<true>(bw, tok, mapper);
+            }
+        } else {
+            for &tok in sub_tokens.iter() {
+                sub_group.write_token::<false>(bw, tok, mapper);
+            }
         }
         let _ = height;
     }
 
     /// Writes the top-level image stream (`color_cache`, optional `meta-Huffman`, Huffman
     /// tables, and all tokens from `self.final_tokens`).
+    #[allow(clippy::too_many_arguments)]
     fn write_main_image_stream(
         &mut self,
         into_primary: bool,
         width: usize,
         height: usize,
         has_alpha: bool,
+        green_only: bool,
         cache_bits: u32,
         effort: u8,
     ) {
         let total = width * height;
         let cache_size = if cache_bits > 0 { 1usize << cache_bits } else { 0 };
         let green_alpha = NUM_LITERAL_CODES + NUM_LENGTH_CODES + cache_size;
+        self.plane_mapper.prepare(width);
 
         // Try lightweight spatial meta-Huffman on large images / keyframe stripes.
         let use_meta = (effort >= 1 && total > 8192 && width >= 64 && height >= 32)
@@ -1059,8 +1200,15 @@ impl Vp8lEncoder {
             } else {
                 5
             };
+            let kmeans_iters = if effort >= 4 && total <= 2_000_000 {
+                2usize
+            } else if effort >= 1 {
+                1usize
+            } else {
+                0usize
+            };
             if let Some(num_groups) =
-                self.try_build_meta_huffman(width, height, huff_bits, green_alpha, has_alpha, effort >= 1)
+                self.try_build_meta_huffman(width, height, huff_bits, green_alpha, has_alpha, kmeans_iters)
             {
                 let hw = subsample_size(width, huff_bits);
                 let hh = subsample_size(height, huff_bits);
@@ -1086,25 +1234,47 @@ impl Vp8lEncoder {
                     &mut self.sub_raw_tokens,
                     &mut self.sub_group,
                     &mut self.huff_scratch,
+                    &mut self.sub_plane_mapper,
                 );
+                let mut any_alpha_tree = false;
                 for g in 0..num_groups {
                     self.groups[g].build_codes(&mut self.huff_scratch);
                     self.groups[g].write_headers(bw, &mut self.huff_scratch);
+                    if self.groups[g].alpha.active_count > 1 {
+                        any_alpha_tree = true;
+                    }
                 }
                 let mut x = 0usize;
                 let mut y = 0usize;
-                for &tok in &self.final_tokens {
-                    let gidx = ((self.huff_image[(y >> huff_bits) * hw + (x >> huff_bits)] >> 8) & 0xFFFF) as usize;
-                    self.groups[gidx].write_token(bw, tok, width);
-                    let adv = if is_literal(tok) || is_cache(tok) {
-                        1
-                    } else {
-                        copy_len(tok)
-                    };
-                    x += adv;
-                    while x >= width {
-                        x -= width;
-                        y += 1;
+                if any_alpha_tree {
+                    for &tok in &self.final_tokens {
+                        let gidx = ((self.huff_image[(y >> huff_bits) * hw + (x >> huff_bits)] >> 8) & 0xFFFF) as usize;
+                        self.groups[gidx].write_token::<true>(bw, tok, &self.plane_mapper);
+                        let adv = if is_literal(tok) || is_cache(tok) {
+                            1
+                        } else {
+                            copy_len(tok)
+                        };
+                        x += adv;
+                        while x >= width {
+                            x -= width;
+                            y += 1;
+                        }
+                    }
+                } else {
+                    for &tok in &self.final_tokens {
+                        let gidx = ((self.huff_image[(y >> huff_bits) * hw + (x >> huff_bits)] >> 8) & 0xFFFF) as usize;
+                        self.groups[gidx].write_token::<false>(bw, tok, &self.plane_mapper);
+                        let adv = if is_literal(tok) || is_cache(tok) {
+                            1
+                        } else {
+                            copy_len(tok)
+                        };
+                        x += adv;
+                        while x >= width {
+                            x -= width;
+                            y += 1;
+                        }
                     }
                 }
                 return;
@@ -1112,11 +1282,49 @@ impl Vp8lEncoder {
         }
 
         // Single-group main stream.
-        self.groups[0].reset_hists(green_alpha);
-        for &tok in &self.final_tokens {
-            self.groups[0].add_token(tok, width);
+        if green_only {
+            self.groups[0].reset_hists_mode(green_alpha, true, false);
+            for &tok in &self.final_tokens {
+                self.groups[0].add_token_green_only(tok, &self.plane_mapper);
+            }
+            self.groups[0].build_codes_green_only(&mut self.huff_scratch);
+        } else if !has_alpha {
+            self.groups[0].reset_hists_mode(green_alpha, false, false);
+            let mut alpha_sym = 0xFFu16;
+            for &tok in &self.final_tokens {
+                if is_literal(tok) {
+                    let p = tok as u32;
+                    alpha_sym = ((p >> 24) & 0xFF) as u16;
+                    self.groups[0].hist_g[((p >> 8) & 0xFF) as usize] += 1;
+                    self.groups[0].hist_r[((p >> 16) & 0xFF) as usize] += 1;
+                    self.groups[0].hist_b[(p & 0xFF) as usize] += 1;
+                } else if is_cache(tok) {
+                    self.groups[0].hist_g[NUM_LITERAL_CODES + NUM_LENGTH_CODES + cache_idx(tok)] += 1;
+                } else {
+                    let l = copy_len(tok);
+                    let d = copy_dist(tok);
+                    let pcode = self.plane_mapper.map(d);
+                    let (lcode, _, _) = prefix_encode(l);
+                    let (dcode, _, _) = prefix_encode(pcode);
+                    self.groups[0].hist_g[NUM_LITERAL_CODES + lcode] += 1;
+                    self.groups[0].hist_d[dcode] += 1;
+                }
+            }
+            // Note: Predictor residuals of opaque images have `alpha == 0` except pixel (0,0) which
+            // has `alpha = 0xFF - 0xFF = 0`! Only non-Predictor opaque images have `alpha == 0xFF`.
+            // Wait: if pixel (0,0) in Direct/SubGreen is 0xFF and all others are 0xFF, `alpha_sym`
+            // is exact; if Predictor had `0x00` everywhere, `alpha_sym` is `0`! Verify via fallback
+            // only if `has_alpha` was false — wait: Predictor row 0 / col 0 opaque residuals are ALWAYS 0:
+            // (0,0): 0xFF - ARGB_BLACK(0xFF) = 0; row 0: 0xFF - 0xFF = 0; col 0: 0xFF - 0xFF = 0;
+            // all 14 predictors of 0xFF neighbors give 0xFF (except mode 0 = ARGB_BLACK = 0xFF) -> 0!
+            self.groups[0].build_codes_opaque(&mut self.huff_scratch, alpha_sym);
+        } else {
+            self.groups[0].reset_hists(green_alpha);
+            for &tok in &self.final_tokens {
+                self.groups[0].add_token(tok, &self.plane_mapper);
+            }
+            self.groups[0].build_codes(&mut self.huff_scratch);
         }
-        self.groups[0].build_codes(&mut self.huff_scratch);
 
         let bw = if into_primary {
             &mut self.bw_primary
@@ -1131,8 +1339,18 @@ impl Vp8lEncoder {
         }
         bw.put_bits(0, 1); // use_meta_prefix = 0
         self.groups[0].write_headers(bw, &mut self.huff_scratch);
-        for &tok in &self.final_tokens {
-            self.groups[0].write_token(bw, tok, width);
+        if green_only {
+            for &tok in &self.final_tokens {
+                self.groups[0].write_token_green_only(bw, tok, &self.plane_mapper);
+            }
+        } else if self.groups[0].alpha.active_count > 1 {
+            for &tok in &self.final_tokens {
+                self.groups[0].write_token::<true>(bw, tok, &self.plane_mapper);
+            }
+        } else {
+            for &tok in &self.final_tokens {
+                self.groups[0].write_token::<false>(bw, tok, &self.plane_mapper);
+            }
         }
     }
 
@@ -1150,7 +1368,7 @@ impl Vp8lEncoder {
         huff_bits: u32,
         green_alpha: usize,
         has_alpha: bool,
-        refine_kmeans: bool,
+        kmeans_iters: usize,
     ) -> Option<usize> {
         let hw = subsample_size(width, huff_bits);
         let hh = subsample_size(height, huff_bits);
@@ -1226,7 +1444,7 @@ impl Vp8lEncoder {
             bucket_nonempty[bucket] = true;
         }
 
-        // Accumulate exact channel histograms for each of the <= 16 buckets.
+        // Accumulate exact channel histograms for each of the <= 32 buckets.
         for group in self.groups.iter_mut().take(MAX_META_GROUPS) {
             group.reset_hists(green_alpha);
         }
@@ -1235,7 +1453,7 @@ impl Vp8lEncoder {
         for &tok in &self.final_tokens {
             let b = (y >> huff_bits) * hw + (x >> huff_bits);
             let bucket = self.blk_bucket[b] as usize;
-            self.groups[bucket].add_token(tok, width);
+            self.groups[bucket].add_token(tok, &self.plane_mapper);
             let adv = if is_literal(tok) || is_cache(tok) {
                 1
             } else {
@@ -1295,6 +1513,24 @@ impl Vp8lEncoder {
             *slot = i as u8;
         }
 
+        // Precompute upper-triangle pairwise merge gains once (`O(K^2)`), then update only
+        // the `O(K)` pairs touching the merged leader on each step (`O(K^2)` total instead of `O(K^3)`).
+        let mut pair_gain = [[f64::NEG_INFINITY; MAX_META_GROUPS]; MAX_META_GROUPS];
+        let mut pair_merged = [[0.0f64; MAX_META_GROUPS]; MAX_META_GROUPS];
+        for i in 0..MAX_META_GROUPS {
+            if !active[i] {
+                continue;
+            }
+            for j in (i + 1)..MAX_META_GROUPS {
+                if !active[j] {
+                    continue;
+                }
+                let merged = self.groups[i].est_merged_bit_cost(&self.groups[j], has_alpha);
+                pair_merged[i][j] = merged;
+                pair_gain[i][j] = (group_cost[i] + group_cost[j]) - merged;
+            }
+        }
+
         // Greedily merge any pair of buckets whose merged cost beats keeping them separate.
         loop {
             let mut best_gain = 0.0f64;
@@ -1309,33 +1545,11 @@ impl Vp8lEncoder {
                     if !active[j] {
                         continue;
                     }
-                    self.merge_scratch_g.clear();
-                    self.merge_scratch_g.resize(green_alpha, 0);
-                    for k in 0..green_alpha {
-                        self.merge_scratch_g[k] = self.groups[i].hist_g[k] + self.groups[j].hist_g[k];
-                    }
-                    for k in 0..256 {
-                        self.merge_scratch_r[k] = self.groups[i].hist_r[k] + self.groups[j].hist_r[k];
-                        self.merge_scratch_b[k] = self.groups[i].hist_b[k] + self.groups[j].hist_b[k];
-                        if has_alpha {
-                            self.merge_scratch_a[k] = self.groups[i].hist_a[k] + self.groups[j].hist_a[k];
-                        }
-                    }
-                    for k in 0..NUM_DISTANCE_CODES {
-                        self.merge_scratch_d[k] = self.groups[i].hist_d[k] + self.groups[j].hist_d[k];
-                    }
-                    let mut merged = histogram_bit_cost(&self.merge_scratch_g)
-                        + histogram_bit_cost(&self.merge_scratch_r)
-                        + histogram_bit_cost(&self.merge_scratch_b)
-                        + histogram_bit_cost(&self.merge_scratch_d);
-                    if has_alpha {
-                        merged += histogram_bit_cost(&self.merge_scratch_a);
-                    }
-                    let gain = (group_cost[i] + group_cost[j]) - merged;
+                    let gain = pair_gain[i][j];
                     if gain > best_gain {
                         best_gain = gain;
                         best_pair = (i, j);
-                        best_merged_cost = merged;
+                        best_merged_cost = pair_merged[i][j];
                     }
                 }
             }
@@ -1352,6 +1566,16 @@ impl Vp8lEncoder {
                 if *r == j as u8 {
                     *r = i as u8;
                 }
+            }
+            // Recompute only pairs involving the updated leader `i`.
+            for (k, &is_act) in active.iter().enumerate() {
+                if !is_act || k == i {
+                    continue;
+                }
+                let (lo_idx, hi_idx) = if k < i { (k, i) } else { (i, k) };
+                let merged = self.groups[lo_idx].est_merged_bit_cost(&self.groups[hi_idx], has_alpha);
+                pair_merged[lo_idx][hi_idx] = merged;
+                pair_gain[lo_idx][hi_idx] = (group_cost[lo_idx] + group_cost[hi_idx]) - merged;
             }
         }
 
@@ -1376,19 +1600,9 @@ impl Vp8lEncoder {
             self.blk_bucket[b] = dense_id[remap[self.blk_bucket[b] as usize] as usize];
         }
 
-        // 1-pass L1-cached exact k-means block reassignment using the built Huffman lengths:
-        // moves misclassified blocks (e.g. grayscale code vs colorful wallpaper with similar
-        // copy ratios) to their minimum-bit Huffman group in O(tokens * num_groups).
-        if refine_kmeans && num_groups <= 16 {
-            for g in 0..num_groups {
-                self.groups[g].build_codes(&mut self.huff_scratch);
-            }
-            let row_slots = hw * num_groups;
-            self.row_group_costs.clear();
-            self.row_group_costs.resize(row_slots, 0);
-            self.row_blk_has_tok.clear();
-            self.row_blk_has_tok.resize(hw, false);
-
+        // Exact k-means block reassignment (1..2 iterations, early-exiting when converged) with
+        // light left-neighbor RLE hysteresis (-3 bits) + post-k-means greedy merge pass.
+        if kmeans_iters > 0 && num_groups <= 24 {
             #[inline(always)]
             fn sym_bits(code: &HuffEncCode, sym: usize) -> u32 {
                 if code.active_count <= 1 {
@@ -1408,143 +1622,248 @@ impl Vp8lEncoder {
                              num_groups: usize,
                              row_costs: &mut [u32],
                              has_tok: &mut [bool],
-                             blk_bucket: &mut [u8]| {
+                             blk_bucket: &mut [u8],
+                             moved: &mut usize| {
                 let base = by * hw;
-                let mut prev_g = blk_bucket[base];
+                let mut prev_g = blk_bucket[base] as usize;
                 for bx in 0..hw {
                     if has_tok[bx] {
                         let off = bx * num_groups;
                         let mut best_g = 0usize;
-                        let mut best_c = row_costs[off];
+                        let mut best_c = row_costs[off].saturating_sub(if prev_g == 0 { 3 } else { 0 });
                         for g in 1..num_groups {
-                            let c = row_costs[off + g];
+                            let c = row_costs[off + g].saturating_sub(if prev_g == g { 3 } else { 0 });
                             if c < best_c {
                                 best_c = c;
                                 best_g = g;
                             }
                         }
-                        blk_bucket[base + bx] = best_g as u8;
-                        prev_g = best_g as u8;
+                        if blk_bucket[base + bx] != best_g as u8 {
+                            *moved += 1;
+                            blk_bucket[base + bx] = best_g as u8;
+                        }
+                        prev_g = best_g;
                     } else {
                         // Empty block (covered by earlier copy): inherit left neighbor for better RLE.
-                        blk_bucket[base + bx] = prev_g;
+                        blk_bucket[base + bx] = prev_g as u8;
                     }
                 }
                 row_costs.fill(0);
                 has_tok.fill(false);
             };
 
-            let mut cur_by = 0usize;
-            x = 0;
-            y = 0;
-            for &tok in &self.final_tokens {
-                let by = y >> huff_bits;
-                if by != cur_by {
-                    flush_row(
-                        cur_by,
-                        hw,
-                        num_groups,
-                        &mut self.row_group_costs,
-                        &mut self.row_blk_has_tok,
-                        &mut self.blk_bucket,
-                    );
-                    cur_by = by;
+            for iter in 0..kmeans_iters {
+                for g in 0..num_groups {
+                    self.groups[g].build_codes(&mut self.huff_scratch);
                 }
-                let bx = x >> huff_bits;
-                self.row_blk_has_tok[bx] = true;
-                let off = bx * num_groups;
-                let adv = if is_literal(tok) {
-                    let p = tok as u32;
-                    let gs = ((p >> 8) & 0xFF) as usize;
-                    let rs = ((p >> 16) & 0xFF) as usize;
-                    let bs = (p & 0xFF) as usize;
-                    let as_ = ((p >> 24) & 0xFF) as usize;
-                    for g in 0..num_groups {
-                        let grp = &self.groups[g];
-                        let mut c = sym_bits(&grp.green, gs) + sym_bits(&grp.red, rs) + sym_bits(&grp.blue, bs);
-                        if has_alpha {
-                            c += sym_bits(&grp.alpha, as_);
-                        }
-                        self.row_group_costs[off + g] += c;
-                    }
-                    1
-                } else if is_cache(tok) {
-                    let gs = NUM_LITERAL_CODES + NUM_LENGTH_CODES + cache_idx(tok);
-                    for g in 0..num_groups {
-                        self.row_group_costs[off + g] += sym_bits(&self.groups[g].green, gs);
-                    }
-                    1
-                } else {
-                    let l = copy_len(tok);
-                    let d = copy_dist(tok);
-                    let pcode = distance_to_plane_code(width, d);
-                    let (lcode, _, _) = prefix_encode(l);
-                    let (dcode, _, _) = prefix_encode(pcode);
-                    let gs = NUM_LITERAL_CODES + lcode;
-                    for g in 0..num_groups {
-                        let grp = &self.groups[g];
-                        self.row_group_costs[off + g] += sym_bits(&grp.green, gs) + sym_bits(&grp.dist, dcode);
-                    }
-                    l
-                };
-                x += adv;
-                while x >= width {
-                    x -= width;
-                    y += 1;
-                }
-            }
-            flush_row(
-                cur_by,
-                hw,
-                num_groups,
-                &mut self.row_group_costs,
-                &mut self.row_blk_has_tok,
-                &mut self.blk_bucket,
-            );
+                let row_slots = hw * num_groups;
+                self.row_group_costs.clear();
+                self.row_group_costs.resize(row_slots, 0);
+                self.row_blk_has_tok.clear();
+                self.row_blk_has_tok.resize(hw, false);
 
-            // Re-accumulate exact histograms after reassignment and compact any emptied groups.
-            for group in self.groups.iter_mut().take(num_groups) {
-                group.reset_hists(green_alpha);
-            }
-            let mut used = [false; MAX_META_GROUPS];
-            x = 0;
-            y = 0;
-            for &tok in &self.final_tokens {
-                let b = (y >> huff_bits) * hw + (x >> huff_bits);
-                let g = self.blk_bucket[b] as usize;
-                self.groups[g].add_token(tok, width);
-                used[g] = true;
-                let adv = if is_literal(tok) || is_cache(tok) {
-                    1
-                } else {
-                    copy_len(tok)
-                };
-                x += adv;
-                while x >= width {
-                    x -= width;
-                    y += 1;
-                }
-            }
-            let mut new_num = 0usize;
-            let mut compact = [0u8; MAX_META_GROUPS];
-            total_multi_cost = 0.0;
-            for g in 0..num_groups {
-                if used[g] {
-                    if g != new_num {
-                        self.groups.swap(g, new_num);
+                let mut moved = 0usize;
+                let mut cur_by = 0usize;
+                x = 0;
+                y = 0;
+                for &tok in &self.final_tokens {
+                    let by = y >> huff_bits;
+                    if by != cur_by {
+                        flush_row(
+                            cur_by,
+                            hw,
+                            num_groups,
+                            &mut self.row_group_costs,
+                            &mut self.row_blk_has_tok,
+                            &mut self.blk_bucket,
+                            &mut moved,
+                        );
+                        cur_by = by;
                     }
-                    compact[g] = new_num as u8;
-                    total_multi_cost += self.groups[new_num].est_bit_cost(has_alpha);
-                    new_num += 1;
+                    let bx = x >> huff_bits;
+                    self.row_blk_has_tok[bx] = true;
+                    let off = bx * num_groups;
+                    let adv = if is_literal(tok) {
+                        let p = tok as u32;
+                        let gs = ((p >> 8) & 0xFF) as usize;
+                        let rs = ((p >> 16) & 0xFF) as usize;
+                        let bs = (p & 0xFF) as usize;
+                        let as_ = ((p >> 24) & 0xFF) as usize;
+                        for g in 0..num_groups {
+                            let grp = &self.groups[g];
+                            let mut c = sym_bits(&grp.green, gs) + sym_bits(&grp.red, rs) + sym_bits(&grp.blue, bs);
+                            if has_alpha {
+                                c += sym_bits(&grp.alpha, as_);
+                            }
+                            self.row_group_costs[off + g] += c;
+                        }
+                        1
+                    } else if is_cache(tok) {
+                        let gs = NUM_LITERAL_CODES + NUM_LENGTH_CODES + cache_idx(tok);
+                        for g in 0..num_groups {
+                            self.row_group_costs[off + g] += sym_bits(&self.groups[g].green, gs);
+                        }
+                        1
+                    } else {
+                        let l = copy_len(tok);
+                        let d = copy_dist(tok);
+                        let pcode = self.plane_mapper.map(d);
+                        let (lcode, _, _) = prefix_encode(l);
+                        let (dcode, _, _) = prefix_encode(pcode);
+                        let gs = NUM_LITERAL_CODES + lcode;
+                        for g in 0..num_groups {
+                            let grp = &self.groups[g];
+                            self.row_group_costs[off + g] += sym_bits(&grp.green, gs) + sym_bits(&grp.dist, dcode);
+                        }
+                        l
+                    };
+                    x += adv;
+                    while x >= width {
+                        x -= width;
+                        y += 1;
+                    }
+                }
+                flush_row(
+                    cur_by,
+                    hw,
+                    num_groups,
+                    &mut self.row_group_costs,
+                    &mut self.row_blk_has_tok,
+                    &mut self.blk_bucket,
+                    &mut moved,
+                );
+
+                // Re-accumulate exact histograms after reassignment and compact any emptied groups.
+                for group in self.groups.iter_mut().take(num_groups) {
+                    group.reset_hists(green_alpha);
+                }
+                let mut used = [false; MAX_META_GROUPS];
+                x = 0;
+                y = 0;
+                for &tok in &self.final_tokens {
+                    let b = (y >> huff_bits) * hw + (x >> huff_bits);
+                    let g = self.blk_bucket[b] as usize;
+                    self.groups[g].add_token(tok, &self.plane_mapper);
+                    used[g] = true;
+                    let adv = if is_literal(tok) || is_cache(tok) {
+                        1
+                    } else {
+                        copy_len(tok)
+                    };
+                    x += adv;
+                    while x >= width {
+                        x -= width;
+                        y += 1;
+                    }
+                }
+                let mut new_num = 0usize;
+                let mut compact = [0u8; MAX_META_GROUPS];
+                total_multi_cost = 0.0;
+                for g in 0..num_groups {
+                    if used[g] {
+                        if g != new_num {
+                            self.groups.swap(g, new_num);
+                        }
+                        compact[g] = new_num as u8;
+                        group_cost[new_num] = self.groups[new_num].est_bit_cost(has_alpha);
+                        total_multi_cost += group_cost[new_num];
+                        new_num += 1;
+                    }
+                }
+                num_groups = new_num;
+                if num_groups <= 1 {
+                    return None;
+                }
+                for slot in self.blk_bucket.iter_mut().take(n_blocks) {
+                    let old = *slot as usize;
+                    *slot = if used[old] { compact[old] } else { 0 };
+                }
+                if iter + 1 < kmeans_iters && moved * 50 <= n_blocks {
+                    break;
                 }
             }
-            num_groups = new_num;
-            if num_groups <= 1 {
-                return None;
+
+            // Post-k-means greedy merge pass: collapse any pair of refined groups whose
+            // combined histogram + header cost strictly beats keeping them separate.
+            let mut active2 = [false; MAX_META_GROUPS];
+            let mut remap2 = [0u8; MAX_META_GROUPS];
+            for g in 0..num_groups {
+                active2[g] = true;
+                remap2[g] = g as u8;
             }
-            for slot in self.blk_bucket.iter_mut().take(n_blocks) {
-                let old = *slot as usize;
-                *slot = if used[old] { compact[old] } else { 0 };
+            for i in 0..num_groups {
+                for j in (i + 1)..num_groups {
+                    let merged = self.groups[i].est_merged_bit_cost(&self.groups[j], has_alpha);
+                    pair_merged[i][j] = merged;
+                    pair_gain[i][j] = (group_cost[i] + group_cost[j]) - merged;
+                }
+            }
+            let mut any_merged = false;
+            loop {
+                let mut best_gain = 0.0f64;
+                let mut best_pair = (0usize, 0usize);
+                let mut best_merged_cost = 0.0f64;
+                for i in 0..num_groups {
+                    if !active2[i] {
+                        continue;
+                    }
+                    for j in (i + 1)..num_groups {
+                        if !active2[j] {
+                            continue;
+                        }
+                        let gain = pair_gain[i][j];
+                        if gain > best_gain {
+                            best_gain = gain;
+                            best_pair = (i, j);
+                            best_merged_cost = pair_merged[i][j];
+                        }
+                    }
+                }
+                if best_gain <= 0.0 {
+                    break;
+                }
+                any_merged = true;
+                let (i, j) = best_pair;
+                let (lo, hi) = self.groups.split_at_mut(j);
+                lo[i].merge_from(&hi[0]);
+                active2[j] = false;
+                group_cost[i] = best_merged_cost;
+                for r in remap2.iter_mut().take(num_groups) {
+                    if *r == j as u8 {
+                        *r = i as u8;
+                    }
+                }
+                for (k, &is_act) in active2.iter().enumerate().take(num_groups) {
+                    if !is_act || k == i {
+                        continue;
+                    }
+                    let (lo_idx, hi_idx) = if k < i { (k, i) } else { (i, k) };
+                    let merged = self.groups[lo_idx].est_merged_bit_cost(&self.groups[hi_idx], has_alpha);
+                    pair_merged[lo_idx][hi_idx] = merged;
+                    pair_gain[lo_idx][hi_idx] = (group_cost[lo_idx] + group_cost[hi_idx]) - merged;
+                }
+            }
+            if any_merged {
+                let mut dense2 = [0u8; MAX_META_GROUPS];
+                let mut final_groups = 0usize;
+                total_multi_cost = 0.0;
+                for g in 0..num_groups {
+                    if active2[g] {
+                        if g != final_groups {
+                            self.groups.swap(g, final_groups);
+                        }
+                        dense2[g] = final_groups as u8;
+                        total_multi_cost += group_cost[g];
+                        final_groups += 1;
+                    }
+                }
+                num_groups = final_groups;
+                if num_groups <= 1 {
+                    return None;
+                }
+                for slot in self.blk_bucket.iter_mut().take(n_blocks) {
+                    *slot = dense2[remap2[*slot as usize] as usize];
+                }
             }
         }
 
@@ -1575,12 +1894,19 @@ fn match_config_for(total: usize, effort: u8, lit_bits_est: u32) -> MatchConfig 
     } else {
         MAX_WINDOW_DIST // full RFC 9649 1M-pixel window (~204 rows of 5K)
     };
-    let (chain_limit, lazy) = match effort {
-        0 => (4, false),
-        1 => (8, false),
-        2..=3 => (16, true),
-        4..=5 => (24, true),
-        _ => (48, true),
+    let (chain_limit, lazy) = if total <= 8192 && effort >= 4 {
+        // Pass 2 (`optimal_dp_small`) replaces Pass 1's tokens with the globally optimal DP parse,
+        // so Pass 1 only needs a fast non-lazy match pass to seed Pass 1 Huffman bit lengths and
+        // color-cache sizing.
+        (6, false)
+    } else {
+        match effort {
+            0 => (4, false),
+            1 => (8, false),
+            2..=3 => (16, true),
+            4..=5 => (24, true),
+            _ => (48, true),
+        }
     };
     MatchConfig {
         chain_limit,
