@@ -1,15 +1,20 @@
 import libwebp
 
 /// VP8L lossless tile codec — opcode `0x0A WEBPL`, and the striped
-/// keyframes (lossless, plus the lossy cold-start first paint). Backed by
-/// vendored libwebp v1.6.0 (see ThirdParty/THIRD_PARTY.md for provenance and
-/// the measurements that justified the dependency: ~2× smaller than LZBITMAP
-/// on text tiles, round-trip byte-lossless).
+/// keyframes (lossless, plus the lossy cold-start first paint).
+///
+/// - **Decode:** Glass Act's in-house Rust RFC 9649 decoder (`rust/webp` via
+///   `RustWebP`, Stage 1): `#![forbid(unsafe_code)]` across all bitstream and
+///   entropy modules, audited NEON/SSE2 SIMD kernels, zero steady-state
+///   per-tile allocations (`INV-7`), and 100% bit-exact with `libwebp` v1.6.0.
+///   Removes `libwebp`'s C decoder from the untrusted network path.
+/// - **Encode:** vendored `libwebp` v1.6.0 until Stage 2 adds the Rust encoder
+///   (see ThirdParty/THIRD_PARTY.md).
 ///
 /// INV-7 note (documented deviation): `WebPEncode` allocates internally per
 /// call. The ~2× bandwidth win is worth it; encode-side cost is included in
 /// the measured throughput and the encode phase runs off the capture path.
-/// Decode is allocation-free (`WebPDecodeBGRAInto`).
+/// Decode is allocation-free in steady state (`RustWebP` / `RustWebPDecoder`).
 public enum WebPTile {
     /// Encodes tight BGRA tile bytes losslessly. Returns the byte count
     /// written to `dst`, or 0 on failure or when not strictly smaller than
@@ -116,46 +121,26 @@ public enum WebPTile {
         return Array(UnsafeBufferPointer(start: mem, count: writer.size))
     }
 
-    /// Decodes a WEBPL payload into `dst` (tight BGRA), allocation-free.
-    /// Returns the decoded byte count (`width*height*4`) or 0 on any
-    /// mismatch/corruption (INV-6: callers skip, never trust).
-    /// Lossless (VP8L) only: a lossy VP8 bitstream decodes "successfully" to
-    /// approximate pixels, which would silently break INV-1 for a WEBPL tile,
-    /// a DELTA/STORE inner payload, or a lossless keyframe.
+    /// Decodes a WEBPL payload into `dst` (tight BGRA), allocation-free in
+    /// steady state via `RustWebP`. Returns the decoded byte count
+    /// (`width*height*4`) or 0 on any mismatch/corruption (INV-6: callers skip,
+    /// never trust). Lossless (VP8L) only: a lossy VP8 bitstream decodes
+    /// "successfully" to approximate pixels, which would silently break INV-1
+    /// for a WEBPL tile, a DELTA/STORE inner payload, or a lossless keyframe.
     public static func decodeLossless(
         src: UnsafeRawBufferPointer, width: Int, height: Int,
         dst: UnsafeMutableRawBufferPointer
     ) -> Int {
-        decode(src: src, width: width, height: height, dst: dst, requireLossless: true)
+        RustWebP.decodeLossless(src: src, width: width, height: height, dst: dst)
     }
 
-    /// Decodes either WebP flavour — only for the transient lossy paint,
-    /// which never becomes canvas truth (it doesn't advance tileSeq).
+    /// Decodes either WebP flavour (VP8L, VP8 intra, or VP8X+ALPH) via
+    /// `RustWebP` — only for transient lossy paint and display thumbnails,
+    /// which never become canvas truth (it doesn't advance tileSeq).
     public static func decodeBGRA(
         src: UnsafeRawBufferPointer, width: Int, height: Int,
         dst: UnsafeMutableRawBufferPointer
     ) -> Int {
-        decode(src: src, width: width, height: height, dst: dst, requireLossless: false)
-    }
-
-    private static func decode(
-        src: UnsafeRawBufferPointer, width: Int, height: Int,
-        dst: UnsafeMutableRawBufferPointer, requireLossless: Bool
-    ) -> Int {
-        guard let srcBase = src.baseAddress, src.count > 0,
-              let dstBase = dst.baseAddress else { return 0 }
-        var features = WebPBitstreamFeatures()
-        guard WebPGetFeatures(srcBase.assumingMemoryBound(to: UInt8.self), src.count,
-                              &features) == VP8_STATUS_OK,
-              Int(features.width) == width, Int(features.height) == height,
-              features.has_animation == 0,
-              !requireLossless || features.format == 2 // 2 = lossless (VP8L)
-        else { return 0 }
-        let byteCount = width * height * 4
-        guard dst.count >= byteCount else { return 0 }
-        guard WebPDecodeBGRAInto(srcBase.assumingMemoryBound(to: UInt8.self), src.count,
-                                 dstBase.assumingMemoryBound(to: UInt8.self), byteCount,
-                                 Int32(width * 4)) != nil else { return 0 }
-        return byteCount
+        RustWebP.decodeBGRA(src: src, width: width, height: height, dst: dst)
     }
 }

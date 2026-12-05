@@ -1,0 +1,172 @@
+import GlassActWebPC
+import os
+
+/// Glass Act's in-house Rust RFC 9649 WebP decoder (`rust/webp`, Stage 1).
+///
+/// Decodes lossless VP8L, lossy VP8 intra keyframes, and VP8X+ALPH into tight
+/// BGRA with reusable scratch buffers (`GWebPDecoder`), zero third-party crates,
+/// `#![forbid(unsafe_code)]` across every container/bitstream/entropy/transform
+/// module, and audited NEON (aarch64) + SSE2 (x86_64) SIMD kernels verified
+/// bit-exact against scalar references.
+public enum RustWebP {
+    public struct Features: Equatable, Sendable {
+        public var width: Int
+        public var height: Int
+        /// `1` = lossy VP8, `2` = lossless VP8L.
+        public var format: UInt8
+        public var hasAlpha: Bool
+        public var hasAnimation: Bool
+
+        public init(width: Int, height: Int, format: UInt8, hasAlpha: Bool, hasAnimation: Bool) {
+            self.width = width
+            self.height = height
+            self.format = format
+            self.hasAlpha = hasAlpha
+            self.hasAnimation = hasAnimation
+        }
+    }
+
+    private struct Handle: @unchecked Sendable {
+        let ptr: OpaquePointer
+    }
+
+    /// Small pool of reusable `GWebPDecoder` instances so concurrent callers
+    /// share zero steady-state allocations (INV-7) without per-call heap churn.
+    private static let pool = OSAllocatedUnfairLock(initialState: [Handle]())
+    private static let maxPooled = 8
+
+    @inline(__always)
+    private static func withPooledDecoder<R>(_ body: (OpaquePointer) -> R) -> R {
+        let handle: Handle
+        if let reused = pool.withLock({ $0.popLast() }) {
+            handle = reused
+        } else {
+            guard let raw = gwebp_decoder_new() else {
+                fatalError("gwebp_decoder_new returned nil")
+            }
+            handle = Handle(ptr: raw)
+        }
+        defer {
+            let kept = pool.withLock { list -> Bool in
+                guard list.count < maxPooled else { return false }
+                list.append(handle)
+                return true
+            }
+            if !kept {
+                gwebp_decoder_free(handle.ptr)
+            }
+        }
+        return body(handle.ptr)
+    }
+
+    /// Probes WebP header features without decoding pixels.
+    public static func probe(_ src: UnsafeRawBufferPointer) -> Features? {
+        guard let base = src.baseAddress, src.count > 0 else { return nil }
+        var raw = GWebPFeatures()
+        guard gwebp_probe(base.assumingMemoryBound(to: UInt8.self), src.count, &raw) != 0 else {
+            return nil
+        }
+        return Features(
+            width: Int(raw.width),
+            height: Int(raw.height),
+            format: raw.format,
+            hasAlpha: raw.has_alpha != 0,
+            hasAnimation: raw.has_animation != 0
+        )
+    }
+
+    /// Decodes a lossless VP8L WebP payload into `dst` (tight BGRA).
+    /// Returns `width * height * 4` on success, or `0` on any mismatch, lossy
+    /// stream, animation, or corruption (INV-1 / INV-6).
+    public static func decodeLossless(
+        src: UnsafeRawBufferPointer, width: Int, height: Int,
+        dst: UnsafeMutableRawBufferPointer
+    ) -> Int {
+        decode(src: src, width: width, height: height, dst: dst, requireLossless: true)
+    }
+
+    /// Decodes either WebP flavour (VP8L, VP8 intra, or VP8X + ALPH) into `dst` (tight BGRA).
+    /// Returns `width * height * 4` on success, or `0` on any mismatch or corruption.
+    public static func decodeBGRA(
+        src: UnsafeRawBufferPointer, width: Int, height: Int,
+        dst: UnsafeMutableRawBufferPointer
+    ) -> Int {
+        decode(src: src, width: width, height: height, dst: dst, requireLossless: false)
+    }
+
+    private static func decode(
+        src: UnsafeRawBufferPointer, width: Int, height: Int,
+        dst: UnsafeMutableRawBufferPointer, requireLossless: Bool
+    ) -> Int {
+        guard width > 0, height > 0,
+              let srcBase = src.baseAddress, src.count > 0,
+              let dstBase = dst.baseAddress, dst.count > 0 else { return 0 }
+        return withPooledDecoder { dec in
+            gwebp_decode_bgra(
+                dec,
+                srcBase.assumingMemoryBound(to: UInt8.self),
+                src.count,
+                UInt32(width),
+                UInt32(height),
+                requireLossless ? 1 : 0,
+                dstBase.assumingMemoryBound(to: UInt8.self),
+                dst.count
+            )
+        }
+    }
+}
+
+/// Dedicated single-owner reusable Rust WebP decoder for zero-lock callers
+/// (e.g. a serial-queue-confined engine or benchmark loop).
+public final class RustWebPDecoder {
+    private let raw: OpaquePointer
+
+    public init() {
+        guard let ptr = gwebp_decoder_new() else {
+            fatalError("gwebp_decoder_new returned nil")
+        }
+        self.raw = ptr
+    }
+
+    deinit {
+        gwebp_decoder_free(raw)
+    }
+
+    public func decodeLossless(
+        src: UnsafeRawBufferPointer, width: Int, height: Int,
+        dst: UnsafeMutableRawBufferPointer
+    ) -> Int {
+        guard width > 0, height > 0,
+              let srcBase = src.baseAddress, src.count > 0,
+              let dstBase = dst.baseAddress, dst.count > 0 else { return 0 }
+        return gwebp_decode_bgra(
+            raw,
+            srcBase.assumingMemoryBound(to: UInt8.self),
+            src.count,
+            UInt32(width),
+            UInt32(height),
+            1,
+            dstBase.assumingMemoryBound(to: UInt8.self),
+            dst.count
+        )
+    }
+
+    public func decodeBGRA(
+        src: UnsafeRawBufferPointer, width: Int, height: Int,
+        dst: UnsafeMutableRawBufferPointer
+    ) -> Int {
+        guard width > 0, height > 0,
+              let srcBase = src.baseAddress, src.count > 0,
+              let dstBase = dst.baseAddress, dst.count > 0 else { return 0 }
+        return gwebp_decode_bgra(
+            raw,
+            srcBase.assumingMemoryBound(to: UInt8.self),
+            src.count,
+            UInt32(width),
+            UInt32(height),
+            0,
+            dstBase.assumingMemoryBound(to: UInt8.self),
+            dst.count
+        )
+    }
+}

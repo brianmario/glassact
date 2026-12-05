@@ -75,8 +75,12 @@ a test checks is the rule in this document.
   input never crashes, over-reads or allocates without bound. Datagrams,
   control, video, claims, window lists, cache and DELTA payloads are all
   fuzzed.
-  - Past the parser, the vendored libwebp decoders are fuzzed too, with
-    mutated real WEBPL tiles and striped keyframes. A decode either fails
+  - Past the parser, WebP decoding runs in Glass Act's own Rust decoder
+    (`rust/webp`, `#![forbid(unsafe_code)]` for all container, bitstream,
+    entropy and transform orchestration, audited NEON/SSE2 SIMD kernels
+    tested against scalar references, and a `catch_unwind` C ABI). It is
+    fuzzed with mutated real WEBPL tiles, lossy VP8 payloads and striped
+    keyframes (`WebPDecodeFuzzTests`, `RustWebPTests`). A decode either fails
     or fills exactly the expected rect, and never writes outside it.
   - So is Glass Act's own AV1 decoder (`rust/av1`'s `decoder`, the
     Viewer's AV1 where VideoToolbox has none, §4.6): truncated, bit-flipped,
@@ -247,7 +251,7 @@ TileLedger / batches ◄────── QUIC control ─── ACK, NACKs, SC
 | 0x02 | LZ4 | Apple Compression `COMPRESSION_LZ4` (framed) of RAW |
 | 0x07 | CACHE | `sub=0 STORE_APPLY {slot u16, inner u8, inner…}`: apply, and store in `cache[slot]`; `sub=1 REF {slot u16, contentHash u64}` (11 B): tile := cache[slot] if its hash matches |
 | 0x09 | LZBITMAP | `COMPRESSION_LZBITMAP` of RAW |
-| 0x0A | WEBPL | VP8L lossless (vendored libwebp) of RAW |
+| 0x0A | WEBPL | VP8L lossless (encoded by vendored libwebp, decoded by `rust/webp`) of RAW |
 | 0x0B | DELTA | `mode u8, baseHash u64, [x,y,w,h u8 if mode 1], inner u8, inner…`. Mode 0 = whole-tile XOR against the base; mode 1 = an absolute sub-rect. The viewer applies it only if its tile hashes to `baseHash`, else it NACKs |
 
 - **Inner opcodes** (inside DELTA and CACHE STORE) are one of 0x01, 0x02, 0x09 or 0x0A.
@@ -1555,6 +1559,7 @@ Sources/
   AV1Core/ AV1Encoder/     the AV1 code's C API and the kernels' shared headers; implemented by
                            rust/av1 (linked via rust/native → .build/rust/libglassact_rust.a)
   GlassActQUICC/           the QUIC v1 transport C API; implemented by rust/quic (same archive)
+  GlassActWebPC/           the RFC 9649 WebP codec C API; implemented by rust/webp (same archive)
   GlassActAV1/             the Metal AV1 encoder and the hybrid (AV1HybridEncoder), kernels in Shaders/
   GlassActHybridVideo/     the hybrid as the Host's AV1 (HybridRegionEncoder), HostVideoEncoders
   GlassActAV1Decode/       Glass Act's AV1 decoder as a Viewer's (OwnAV1RegionDecoder),
@@ -1566,11 +1571,12 @@ Sources/
   glassact-trace/          .scap inspection and diff
 Tests/                     WireTests CodecTests CoreTests TransportTests SessionTests ShareTests
                            (+ GlassActTestSupport)
-ThirdParty/libwebp/        vendored, BSD-3 (VP8L encode/decode)
+ThirdParty/libwebp/        vendored, BSD-3 (VP8L/VP8 encode; decode kept as test oracle until Stage 2)
 ThirdParty/libaom/         vendored, BSD-2, arm64 only (AV1 realtime encode, kept unused; decode for tests)
 rust/av1/                  the AV1 CPU code (std only), a port of av1gpu (BSD-2)
 rust/quic/                 Glass Act's own QUIC v1 + TLS 1.3 transport (std only, §6)
-rust/native/               umbrella staticlib merging rust/av1 + rust/quic into libglassact_rust.a
+rust/webp/                 Glass Act's own RFC 9649 WebP decoder (Stage 1; std only, NEON/SSE2)
+rust/native/               umbrella staticlib merging rust/av1 + rust/quic + rust/webp into libglassact_rust.a
 scripts/vendor-libaom      re-vendors libaom from a checkout
 Apps/GlassActApps.xcodeproj
   Host/                    menu-bar app: capture, input, approvals, agents policy

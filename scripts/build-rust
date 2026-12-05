@@ -1,5 +1,5 @@
 #!/bin/sh
-# Builds Glass Act's umbrella Rust static library (rust/native: rust/av1 + rust/quic) that the
+# Builds Glass Act's umbrella Rust static library (rust/native: rust/av1 + rust/quic + rust/webp) that the
 # package links, always optimized (debug Swift builds link it too):
 #   scripts/build-rust              this Mac's architecture → .build/rust/libglassact_rust.a
 #   scripts/build-rust --universal  arm64 + x86_64 (CI, the Intel build) → the same file

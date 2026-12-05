@@ -274,6 +274,10 @@ public final class ViewerEngine: @unchecked Sendable {
     private let transport: any GlassActTransport
     private var deframer = ControlDeframer()
     private let lz4 = LZ4Codec()
+    /// Dedicated single-owner Rust WebP decoder for the tile hot path:
+    /// zero lock overhead, zero steady-state allocations (INV-7), and keeps
+    /// 64×64 tile scratch separate from keyframe stripe scratch.
+    private let webp = RustWebPDecoder()
     private var canvas: UnsafeMutableRawBufferPointer?
     private var tileSeq = ContiguousArray<UInt32>()
     // Video overlay: region video decodes here, never
@@ -1141,7 +1145,7 @@ public final class ViewerEngine: @unchecked Sendable {
         case Opcode.lzbitmap:
             decoded = lz4.decodeBitmap(src: payload, dst: decodeScratch)
         case Opcode.webpl:
-            decoded = WebPTile.decodeLossless(src: payload, width: width, height: height, dst: decodeScratch)
+            decoded = webp.decodeLossless(src: payload, width: width, height: height, dst: decodeScratch)
         default:
             return nil
         }

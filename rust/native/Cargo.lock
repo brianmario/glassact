@@ -12,8 +12,13 @@ version = "0.1.0"
 dependencies = [
  "glassact-av1",
  "glassact-quic",
+ "glassact-webp",
 ]
 
 [[package]]
 name = "glassact-quic"
+version = "0.1.0"
+
+[[package]]
+name = "glassact-webp"
 version = "0.1.0"
