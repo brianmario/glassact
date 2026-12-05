@@ -20,7 +20,6 @@ public import Metal
 /// Each tile's range coding is one GPU lane's dependent chain, which is far
 /// slower per symbol than a CPU core, so this pays only with many tiles; on
 /// unified memory av1core's CPU writer may be the better path for one picture.
-@available(macOS 27, iOS 27, *)
 public final class AV1MetalEntropy: @unchecked Sendable {
     public enum Failure: Error, CustomStringConvertible {
         case metal(String)

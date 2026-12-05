@@ -121,8 +121,8 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
     case "hybrid":
         // The Metal/CPU hybrid AV1 encoder (GlassActHybridVideo) in libaom's place, at libaom's
         // aim; decoded as the Viewer decodes AV1.
-        guard #available(macOS 27, *), HybridRegionEncoder.isAvailable else {
-            throw BenchError("--video hybrid needs macOS 27 and an Apple-silicon GPU")
+        guard HybridRegionEncoder.isAvailable else {
+            throw BenchError("--video hybrid needs an Apple-silicon GPU")
         }
         let fixed = opts.has("hybrid-q") ? opts.int("hybrid-q", 20) : nil
         guard let colour = I420Converter.Colour(rawValue: opts.string("hybrid-colour") ?? "bt709Full") else {
@@ -206,8 +206,8 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
         // The shipping pair: the Host prefers Glass Act's AV1 (the hybrid) and falls back to
         // HEVC on a thin link (LinkRoomPolicy); the Viewer decodes both in hardware. The hybrid's
         // kernels compile before the replay (the Host offers it only once they have).
-        guard #available(macOS 27, *), HybridRegionEncoder.isAvailable, VTRegionDecoder.canDecodeAV1 else {
-            throw BenchError("--video hybrid-hevc needs macOS 27, an Apple-silicon GPU and hardware AV1 decode")
+        guard HybridRegionEncoder.isAvailable, VTRegionDecoder.canDecodeAV1 else {
+            throw BenchError("--video hybrid-hevc needs an Apple-silicon GPU and hardware AV1 decode")
         }
         let prepared = DispatchSemaphore(value: 0)
         HybridRegionEncoder.prepare { _ in prepared.signal() }

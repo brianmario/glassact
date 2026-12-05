@@ -38,7 +38,6 @@ extension HybridRegionEncoderTests {
         return p
     }
 
-    @available(macOS 27, *)
     func reducedRun(reduced: Bool) throws -> (frames: [(data: [UInt8], sync: Bool, config: [UInt8]?)], streams: Int, pictures: Int) {
         let (width, height) = (640, 384)
         let engine = Engine()
@@ -67,7 +66,6 @@ extension HybridRegionEncoderTests {
         return (engine.queue.sync { engine.frames }, streams, reducedPictures)
     }
 
-    @available(macOS 27, *)
     @Test func aSoftRunGoesToHalfSizeAndBack() throws {
         let (width, height) = (640, 384)
         let (frames, streams, reducedPictures) = try reducedRun(reduced: true)
@@ -104,7 +102,6 @@ extension HybridRegionEncoderTests {
         }
     }
 
-    @available(macOS 27, *)
     @Test func withoutTheViewersBitTheRegionKeepsItsSize() throws {
         let (frames, streams, reducedPictures) = try reducedRun(reduced: false)
         try #require(frames.count == 18)

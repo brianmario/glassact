@@ -7,7 +7,6 @@ import Testing
 /// `Shared.idleTrimAfter`, the shared encoder is replaced by a fresh one and the old one (with its
 /// pictures' buffers) is released. A stream that starts within the delay keeps the encoder.
 extension HybridRegionEncoderTests {
-    @available(macOS 27, *)
     @Test func anIdleEncoderIsReplacedAndReleased() throws {
         let shared = try #require(HybridRegionEncoder.Shared.instance)
         let saved = HybridRegionEncoder.Shared.idleTrimAfter

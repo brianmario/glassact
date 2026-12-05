@@ -24,7 +24,8 @@ typedef struct av1t_itx_case { int32_t txSz, txType, dcQ, acQ, qmLevel, plane; }
 #define AV1T_ITX_COEFFS 1024 /* per case: the coded (at most 32x32) quadrant */
 #define AV1T_ITX_RESIDUAL 4096
 
-AV1G_HD void av1t_itx_run(av1t_itx_case c, const int16_t *q, int32_t *res, uint32_t *err, int32_t *dq) {
+template <typename QPtr, typename ResPtr, typename ErrPtr, typename DqPtr>
+AV1G_HD void av1t_itx_run(av1t_itx_case c, QPtr q, ResPtr res, ErrPtr err, DqPtr dq) {
     av1g_dequant(q, dq, c.txSz, c.dcQ, c.acQ, av1g_qm(c.qmLevel >= 0, c.qmLevel, c.plane, c.txSz, c.txType));
     *err = 0;
     av1g_inv_txfm2d(dq, c.txSz, c.txType, res, err);
@@ -37,9 +38,10 @@ typedef struct av1t_pred_case {
 } av1t_pred_case;
 #define AV1T_PW 160 /* side of each case's plane; the luma plane for CfL is 2x */
 
-AV1G_HD void av1t_pred_run(av1t_pred_case c, const uint8_t *plane, const uint8_t *luma, uint8_t *out) {
+template <typename SrcPtr, typename LumaPtr, typename OutPtr>
+AV1G_HD void av1t_pred_run(av1t_pred_case c, SrcPtr plane, LumaPtr luma, OutPtr out) {
     uint8_t ea[AV1G_EDGE_LEN], el[AV1G_EDGE_LEN];
-    uint8_t *A = ea + AV1G_EDGE_OFF, *L = el + AV1G_EDGE_OFF;
+    AV1G_THR uint8_t *A = ea + AV1G_EDGE_OFF, *L = el + AV1G_EDGE_OFF;
     /* copy the plane so prediction writes stay private */
     for (int i = 0; i < AV1T_PW * AV1T_PW; i++) out[i] = plane[i];
     av1g_build_edges(out, AV1T_PW, c.x, c.y, c.log2W, c.log2H, c.haveLeft, c.haveAbove, c.haveAR, c.haveBL, c.maxX,
@@ -58,11 +60,11 @@ AV1G_HD void av1t_pred_run(av1t_pred_case c, const uint8_t *plane, const uint8_t
 /* ---- 4. entropy coder ---- */
 typedef struct av1t_sym { uint16_t cdfOff, s, N, isBool; } av1t_sym;
 
-AV1G_HD int av1t_ec_stream(const av1t_sym *syms, int nsym, av1g_cdfs *cdf, uint16_t *pbuf, uint32_t cap,
-                           uint8_t *out) {
+AV1G_HD int av1t_ec_stream(AV1G_DEV const av1t_sym *syms, int nsym, AV1G_DEV av1g_cdfs *cdf, AV1G_DEV uint16_t *pbuf, uint32_t cap,
+                           AV1G_DEV uint8_t *out) {
     av1g_ec e;
     av1g_ec_init(&e, pbuf, cap);
-    uint16_t *base = (uint16_t *)cdf;
+    AV1G_DEV uint16_t *base = (AV1G_DEV uint16_t *)cdf;
     for (int i = 0; i < nsym; i++) {
         if (syms[i].isBool) av1g_ec_bool(&e, syms[i].s);
         else av1g_ec_symbol(&e, syms[i].s, base + syms[i].cdfOff, syms[i].N);

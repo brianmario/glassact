@@ -18,7 +18,6 @@ internal import QuartzCore
 ///   one picture per call, the shape of a live frame.
 /// - The per-superblock outputs are packed into the record on the CPU, not by
 ///   k_pack, and no post-filters, delta-q or quantizer matrices yet.
-@available(macOS 27, iOS 27, *)
 public final class AV1MetalEncoder: @unchecked Sendable {
     public enum Failure: Error, CustomStringConvertible {
         case metal(String)

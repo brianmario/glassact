@@ -126,7 +126,6 @@ func cmdAV1Seq(_ reader: ScapReader, traceName: String, opts: Options) throws {
         print("\(reader.header.width) \(reader.header.height)")
         return
     }
-    guard #available(macOS 27, *) else { throw BenchError("av1seq needs macOS 27 (MSL 4.1)") }
     guard glassact_aom_available() != 0 else { throw BenchError("av1seq needs libaom (Apple silicon)") }
     guard let device = MTLCreateSystemDefaultDevice() else { throw BenchError("no Metal device") }
     let count = opts.int("frames", 60), skip = opts.int("skip", 0), every = opts.int("step", 1)
@@ -1251,7 +1250,6 @@ func writeIVF(_ frames: [[UInt8]], width: Int, height: Int, to path: String) thr
 /// (rust/av1/examples/prune_train.rs reads it): "GAML", version 2, then tagged sections: PICT
 /// (size, qindex, luma), CHRO (chroma), LEAF (the full search's leaves, with the GPU's chroma
 /// decisions), NODE (the DP's node costs), MODE (each analyzed block's best luma candidate).
-@available(macOS 27, *)
 func dumpPartitions(_ pictures: [YUV420], width: Int, height: Int, qindex: Int, preset: AV1MetalEncoder.Preset,
                     device: any MTLDevice, to dir: String) throws {
     try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
@@ -1299,7 +1297,6 @@ func dumpPartitions(_ pictures: [YUV420], width: Int, height: Int, qindex: Int, 
 }
 
 /// `--dq`: a per-64x64 qindex map from the picture's luma (AV1HybridEncoder.sbQindex).
-@available(macOS 27, *)
 func deltaQMap(kind: String, amount: Int) -> @Sendable (AV1HybridEncoder.Picture, Int) -> [UInt8]? {
     { p, qindex in
         let (cols, rows) = ((p.width + 63) / 64, (p.height + 63) / 64)
@@ -1334,7 +1331,6 @@ func deltaQMap(kind: String, amount: Int) -> @Sendable (AV1HybridEncoder.Picture
 
 /// `--push`: the pictures through the hybrid's stream API, as `mode` submits them; the frames in
 /// order and each picture's submit-to-frame time.
-@available(macOS 27, *)
 func pushStream(_ encoder: AV1HybridEncoder, count: Int, qindex: Int, mode: String, rate: Int? = nil, pending: Int = 2,
                 timeUS: (Int) -> UInt64 = { UInt64($0) * 16_667 },
                 picture: (Int) -> AV1HybridEncoder.Picture) throws -> ([AV1HybridEncoder.Frame], [Double]) {

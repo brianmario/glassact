@@ -75,6 +75,46 @@ kernel void k_proj_sums(constant GpBatch &B [[buffer(0)]], device int *sums [[bu
     sums[sb * 128 + tid] = t;
 }
 
+// best offset along one axis: each thread takes offsets, then a reduction (smaller |d| on ties)
+static inline int ga_proj_search(threadgroup const int *a, threadgroup const int *b, int r, uint tid,
+                                 threadgroup float *bestCost, threadgroup int *bestOff, threadgroup uint *rankOf) {
+    float bc = GP_INF;
+    int bo = 0;
+    for (int d = (int)tid - r; d <= r; d += GA_PROJ_T) {
+        threadgroup const int *t = b + r + d;
+        if (t[0] < 0 || t[63] < 0) continue;  // reaches outside the picture
+        const float c = ga_proj_cost(a, t) * (1.f + 0.0005f * (float)abs(d));
+        if (c < bc) { bc = c; bo = d; }
+    }
+    // Glass Act: the threads' best by (cost, |d|), and among equals the one a strided halving
+    // (tid against tid + s, s = 128 .. 1, the lower kept unless the other is better) keeps: the
+    // lowest tid bit-reversed. Each SIMD-group's by simd_min, then the 8 on the first
+    const uint rank = reverse_bits(tid) >> 24;
+    float m = simd_min(bc);
+    uint ad = simd_min(bc == m ? (uint)abs(bo) : 0xFFFFFFFFu);
+    uint rk = simd_min(bc == m && (uint)abs(bo) == ad ? rank : 0xFFFFFFFFu);
+    if (rank == rk) {  // (one lane a SIMD-group)
+        bestCost[tid / 32] = bc;
+        bestOff[tid / 32] = bo;
+        rankOf[tid / 32] = rank;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < 32) {
+        const int w = (int)tid;
+        const float c = w < GA_PROJ_T / 32 ? bestCost[w] : GP_INF;
+        const int oo = w < GA_PROJ_T / 32 ? bestOff[w] : 0;
+        const uint rr = w < GA_PROJ_T / 32 ? rankOf[w] : 0xFFFFFFFFu;
+        m = simd_min(c);
+        ad = simd_min(c == m ? (uint)abs(oo) : 0xFFFFFFFFu);
+        rk = simd_min(c == m && (uint)abs(oo) == ad ? rr : 0xFFFFFFFFu);
+        if (rr == rk) bestOff[GA_PROJ_T / 32] = oo;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const int o = bestOff[GA_PROJ_T / 32];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return o;
+}
+
 // (with useSums, the reference's strips from k_proj_sums's `sums`; else summed here)
 kernel void k_proj(constant GpBatch &B [[buffer(0)]], constant GpParams &P [[buffer(1)]],
                    constant uint32_t &nSbs [[buffer(2)]], device const int *sums [[buffer(3)]],
@@ -129,45 +169,8 @@ kernel void k_proj(constant GpBatch &B [[buffer(0)]], constant GpParams &P [[buf
         rcol[k] = c;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    // best offset along one axis: each thread takes offsets, then a reduction (smaller |d| on ties)
-    auto search = [&](threadgroup const int *a, threadgroup const int *b, int r) -> int {
-        float bc = GP_INF;
-        int bo = 0;
-        for (int d = (int)tid - r; d <= r; d += GA_PROJ_T) {
-            threadgroup const int *t = b + r + d;
-            if (t[0] < 0 || t[63] < 0) continue;  // reaches outside the picture
-            const float c = ga_proj_cost(a, t) * (1.f + 0.0005f * (float)abs(d));
-            if (c < bc) { bc = c; bo = d; }
-        }
-        // Glass Act: the threads' best by (cost, |d|), and among equals the one a strided halving
-        // (tid against tid + s, s = 128 .. 1, the lower kept unless the other is better) keeps: the
-        // lowest tid bit-reversed. Each SIMD-group's by simd_min, then the 8 on the first
-        const uint rank = reverse_bits(tid) >> 24;
-        float m = simd_min(bc);
-        uint ad = simd_min(bc == m ? (uint)abs(bo) : 0xFFFFFFFFu);
-        uint rk = simd_min(bc == m && (uint)abs(bo) == ad ? rank : 0xFFFFFFFFu);
-        if (rank == rk) {  // (one lane a SIMD-group)
-            bestCost[tid / 32] = bc;
-            bestOff[tid / 32] = bo;
-            rankOf[tid / 32] = rank;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (tid < 32) {
-            const int w = (int)tid;
-            const float c = w < GA_PROJ_T / 32 ? bestCost[w] : GP_INF;
-            const int oo = w < GA_PROJ_T / 32 ? bestOff[w] : 0;
-            const uint rr = w < GA_PROJ_T / 32 ? rankOf[w] : 0xFFFFFFFFu;
-            m = simd_min(c);
-            ad = simd_min(c == m ? (uint)abs(oo) : 0xFFFFFFFFu);
-            rk = simd_min(c == m && (uint)abs(oo) == ad ? rr : 0xFFFFFFFFu);
-            if (rr == rk) bestOff[GA_PROJ_T / 32] = oo;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        const int o = bestOff[GA_PROJ_T / 32];
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        return o;
-    };
-    const int dy = search(srow, rrow, ry), dx = search(scol, rcol, rx);
+    const int dy = ga_proj_search(srow, rrow, ry, tid, bestCost, bestOff, rankOf);
+    const int dx = ga_proj_search(scol, rcol, rx, tid, bestCost, bestOff, rankOf);
     // the candidates by SAD over the SB (every 4th row): none, horizontal, vertical, both
     const int2 cand[4] = {int2(0, 0), int2(dx, 0), int2(0, dy), int2(dx, dy)};
     if (tid < 4) sadOf[tid] = 0;
@@ -237,6 +240,26 @@ static inline bool ga_ref_inside(device const GpImage &I, int x, int y, int2 v, 
 // whole-sample SADs subtract two of these, which is exact
 static inline float ga_me_px(uint8_t v) { return as_type<float>(0x4B000000u | (uint)v); }
 
+static inline int2 ga_me_centre(device const GpImage &I, int nCand, int2 sbv, int c) {
+    return c < nCand ? int2(I.meCand[2 * c], I.meCand[2 * c + 1]) : sbv;
+}
+static inline int ga_me_wbase(int nz, int w) { return w == 0 ? 0 : nz + 81 * (w - 1); }
+static inline int ga_me_wsize(int nz, int nc, int ns, int w) { return w == 0 ? nz : w <= nc ? 81 : ns; }
+template <int RZ, int RS>
+static inline int2 ga_me_vec(device const GpImage &I, int nCand, int2 sbv, int nz, int nc, int2 seed, int i) {
+    if (i < nz) return ga_me_win(i, RZ);
+    const int j = i - nz;
+    if (j < 81 * nc) return ga_me_centre(I, nCand, sbv, j / 81) + ga_me_win(j % 81, 4);
+    return seed + ga_me_win(j - 81 * nc, RS);
+}
+static inline int ga_me_wof(bool inZero, int wb, int k) {
+    return inZero ? k : k == 0 ? wb : k == 1 ? 0 : k - 1 + (k - 1 >= wb ? 1 : 0);
+}
+static inline void ga_me_step(int nz, int ns, int nw, int nc, bool inZero, int wb, thread int &wi, thread int &o, thread int &w) {
+    if (nz < 32 || (ns > 0 && ns < 32)) while (wi < nw && o >= ga_me_wsize(nz, nc, ns, w)) { o -= ga_me_wsize(nz, nc, ns, w); w = ga_me_wof(inZero, wb, ++wi); }
+    else if (o >= ga_me_wsize(nz, nc, ns, w)) { o -= ga_me_wsize(nz, nc, ns, w); w = ga_me_wof(inZero, wb, ++wi); }
+}
+
 // Glass Act: k_me's window search, with no motion's window +-RZ and the seed's +-RS (0: none) as
 // constants: the cell's best two whole-sample vectors (no motion where none), whether one was
 // found, and whether the search ran (not stopped by the inter gate)
@@ -247,15 +270,6 @@ static inline void ga_me_window(device const GpImage &I, constant GpParams &P, u
     const int zs = 2 * RZ + 1, nz = zs * zs, ns = RS ? (2 * RS + 1) * (2 * RS + 1) : 0;
     const int nw = 1 + nc + (RS ? 1 : 0), sw = RS ? nc + 1 : -1;  // the windows; the seed's
     const int n = nz + 81 * nc + ns;
-    auto centre = [&](int c) -> int2 { return c < nCand ? int2(I.meCand[2 * c], I.meCand[2 * c + 1]) : sbv; };
-    auto wbase = [&](int w) -> int { return w == 0 ? 0 : nz + 81 * (w - 1); };
-    auto wsize = [&](int w) -> int { return w == 0 ? nz : w <= nc ? 81 : ns; };
-    auto vec = [&](int i) -> int2 {
-        if (i < nz) return ga_me_win(i, RZ);
-        const int j = i - nz;
-        if (j < 81 * nc) return centre(j / 81) + ga_me_win(j % 81, 4);
-        return seed + ga_me_win(j - 81 * nc, RS);
-    };
     uint k0 = 0xFFFFFFFFu, k1 = 0xFFFFFFFFu;  // (sad << 11 | i): the lane's best two
     // Glass Act: where no window's centre (no motion, each candidate) predicts better than the
     // cell's own mean (P.interGate times its SAD to it), new content: the centres only
@@ -274,7 +288,7 @@ static inline void ga_me_window(device const GpImage &I, constant GpParams &P, u
         uint best = 0xFFFFFFFFu;
         for (int w = 0; w < nw; w++) {
             if (w == sw && !(I.meSeedFlags & 2)) continue;
-            const int2 v = vec(wbase(w) + wsize(w) / 2);  // the window's centre
+            const int2 v = ga_me_vec<RZ, RS>(I, nCand, sbv, nz, nc, seed, ga_me_wbase(nz, w) + ga_me_wsize(nz, nc, ns, w) / 2);  // the window's centre
             const int rx = x + v.x, ry = y + v.y;
             if (rx < 0 || ry < 0 || rx > I.aw - 16 || ry > I.ah - 16) continue;
             device const uint8_t *r = I.ref + (size_t)ry * sp + rx;
@@ -299,19 +313,14 @@ static inline void ga_me_window(device const GpImage &I, constant GpParams &P, u
     // that candidate's window, then no motion's; the other windows after, in order. (Any order
     // measures the same vectors, with the same indices.)
     uint thr = 0xFFFFFFFFu;
-    const int2 cb = wb == 0 ? int2(0, 0) : vec(wbase(wb) + wsize(wb) / 2);
+    const int2 cb = wb == 0 ? int2(0, 0) : ga_me_vec<RZ, RS>(I, nCand, sbv, nz, nc, seed, ga_me_wbase(nz, wb) + ga_me_wsize(nz, nc, ns, wb) / 2);
     const bool inZero = abs(cb.x) <= RZ && abs(cb.y) <= RZ;
     const int z0 = inZero ? (cb.y + RZ) * zs + cb.x + RZ : nz / 2;
-    auto wOf = [&](int k) -> int { return inZero ? k : k == 0 ? wb : k == 1 ? 0 : k - 1 + (k - 1 >= wb ? 1 : 0); };
     // (the lane's vector: offset o, from the window's first, in the window at place wi of that
     // order; stepped 32 a round, past as many windows as that is (the seed's may be smaller))
     // (where every window is larger than 32: past one at most)
-    int wi = 0, o = (int)lane, w = wOf(0);
-    auto step = [&]() {
-        if (nz < 32 || (ns > 0 && ns < 32)) while (wi < nw && o >= wsize(w)) { o -= wsize(w); w = wOf(++wi); }
-        else if (o >= wsize(w)) { o -= wsize(w); w = wOf(++wi); }
-    };
-    step();
+    int wi = 0, o = (int)lane, w = ga_me_wof(inZero, wb, 0);
+    ga_me_step(nz, ns, nw, nc, inZero, wb, wi, o, w);
     for (int q0 = 0; q0 < nSearch; q0 += 32) {
         const int q = q0 + (int)lane;
         if (q < nSearch) {
@@ -322,16 +331,16 @@ static inline void ga_me_window(device const GpImage &I, constant GpParams &P, u
                 i = io;
                 v = ga_me_win(io, RZ);
             } else {
-                const int sz = wsize(w), h = sz / 2, io = o + h - (o + h >= sz ? sz : 0);
-                i = wbase(w) + io;
-                v = w == sw ? seed + ga_me_win(io, RS) : centre(w - 1) + ga_me_win(io, 4);
+                const int sz = ga_me_wsize(nz, nc, ns, w), h = sz / 2, io = o + h - (o + h >= sz ? sz : 0);
+                i = ga_me_wbase(nz, w) + io;
+                v = w == sw ? seed + ga_me_win(io, RS) : ga_me_centre(I, nCand, sbv, w - 1) + ga_me_win(io, 4);
             }
             bool seen = false;
             if (w > 0) {  // Glass Act: a vector an earlier window has (no motion's, or a candidate's +-4) once
                 seen = abs(v.x) <= RZ && abs(v.y) <= RZ;
                 const int c = min(w - 1, nc);
                 for (int e = 0; e < c && !seen; e++) {
-                    const int2 ce = centre(e);
+                    const int2 ce = ga_me_centre(I, nCand, sbv, e);
                     seen = abs(v.x - ce.x) <= 4 && abs(v.y - ce.y) <= 4;
                 }
             }
@@ -358,15 +367,15 @@ static inline void ga_me_window(device const GpImage &I, constant GpParams &P, u
             }
         }
         o += 32;
-        step();
+        ga_me_step(nz, ns, nw, nc, inZero, wb, wi, o, w);
         const uint t0 = simd_min(k0);
         thr = simd_min(k0 == t0 ? k1 : k0);
     }
     const uint b0 = simd_min(k0);
     const uint b1 = simd_min(k0 == b0 ? k1 : k0);
     // none found (every vector outside the picture): no motion
-    vecs[0] = b0 == 0xFFFFFFFFu ? int2(0, 0) : vec((int)(b0 & 2047));
-    vecs[1] = b1 == 0xFFFFFFFFu ? int2(0, 0) : vec((int)(b1 & 2047));
+    vecs[0] = b0 == 0xFFFFFFFFu ? int2(0, 0) : ga_me_vec<RZ, RS>(I, nCand, sbv, nz, nc, seed, (int)(b0 & 2047));
+    vecs[1] = b1 == 0xFFFFFFFFu ? int2(0, 0) : ga_me_vec<RZ, RS>(I, nCand, sbv, nz, nc, seed, (int)(b1 & 2047));
     found = b0 != 0xFFFFFFFFu;
     searched = nSearch > 0;
 }
@@ -660,6 +669,13 @@ __attribute__((always_inline)) void ga_inter_eval(threadgroup GaInterSmem<W, H> 
     warp_eval<W, H, NT>(S.res, S.tmp, S.q, e, o, lane, S.red, S.redi, ga_iscan(fwdM, e.txSz, e.txType));
 }
 
+static inline int ga_inter_cand_j(device const GpMeU &U, int c0x, int c0y, int c1x, int c) {
+    if (c == 0) return 0;
+    const int k = c - 1, cell = k / GP_ME_KEEP, kk = k % GP_ME_KEEP;
+    const int cx = c0x + cell % (c1x - c0x + 1), cy = c0y + cell / (c1x - c0x + 1);
+    return U.idx[((cy & 3) * 4 + (cx & 3)) * GP_ME_KEEP + kk];
+}
+
 template <int W, int H, int BS, int NW, int NT = 32>
 kernel void k_inter(constant GpBatch &B [[buffer(0)]], constant GpParams &P [[buffer(1)]],
                     constant uint32_t &nTotal [[buffer(2)]], device const float *fwdM [[buffer(3)]],
@@ -700,12 +716,6 @@ kernel void k_inter(constant GpBatch &B [[buffer(0)]], constant GpParams &P [[bu
         device const GpMeU &U = I.meU[I.sbBase + sbi];
         device const uint16_t *S8 = I.meSad + (size_t)(I.sbBase + sbi) * GP_ME_U * 64;
         const int bx8 = (x & 63) >> 3, by8 = (y & 63) >> 3;
-        auto candJ = [&](int c) -> int {  // candidate c's index into U
-            if (c == 0) return 0;
-            const int k = c - 1, cell = k / GP_ME_KEEP, kk = k % GP_ME_KEEP;
-            const int cx = c0x + cell % (c1x - c0x + 1), cy = c0y + cell / (c1x - c0x + 1);
-            return U.idx[((cy & 3) * 4 + (cx & 3)) * GP_ME_KEEP + kk];
-        };
         // Glass Act: the candidates side by side, G lanes each (an aligned run of a SIMD-group) summing
         // its 8x8s, then the ordered minimum of (s, c): the first candidate with the smallest s, as a
         // walk in candidate order taking strictly smaller ones picks. A vector met again (the same j)
@@ -723,7 +733,7 @@ kernel void k_inter(constant GpBatch &B [[buffer(0)]], constant GpParams &P [[bu
             int2 v = int2(0, 0);
             bool ok = false;
             if (c < nc) {
-                const int j = candJ(c);
+                const int j = ga_inter_cand_j(U, c0x, c0y, c1x, c);
                 v = int2(U.v[2 * j], U.v[2 * j + 1]);
                 ok = ga_ref_inside(I, x, y, v, W, H);
                 if (ok) {
@@ -767,7 +777,7 @@ kernel void k_inter(constant GpBatch &B [[buffer(0)]], constant GpParams &P [[bu
         uint bestSad = 1;
         int2 best = int2(0, 0);
         if (bk != 0xFFFFFFFFu) {
-            const int j = candJ((int)(bk >> 23));
+            const int j = ga_inter_cand_j(U, c0x, c0y, c1x, (int)(bk >> 23));
             bestSad = bk & 0x7FFFFFu;
             best = int2(U.v[2 * j], U.v[2 * j + 1]);
         }
@@ -1053,12 +1063,6 @@ kernel void k_inter_s(constant GpBatch &B [[buffer(0)]], constant GpParams &P [[
             device const GpMeU &U = I.meU[I.sbBase + sbi];
             device const uint16_t *S8 = I.meSad + (size_t)(I.sbBase + sbi) * GP_ME_U * 64;
             const int bx8 = (x & 63) >> 3, by8 = (y & 63) >> 3;
-            auto candJ = [&](int c) -> int {  // candidate c's index into U
-                if (c == 0) return 0;
-                const int k = c - 1, cell = k / GP_ME_KEEP, kk = k % GP_ME_KEEP;
-                const int cx = c0x + cell % (c1x - c0x + 1), cy = c0y + cell / (c1x - c0x + 1);
-                return U.idx[((cy & 3) * 4 + (cx & 3)) * GP_ME_KEEP + kk];
-            };
             // the candidates side by side on the SIMD-group, as k_inter's (its G at 32 threads)
             constexpr int N8 = (W / 8) * (H / 8);
             constexpr int NCM = 1 + (W > 16 ? W / 16 : 1) * (H > 16 ? H / 16 : 1) * GP_ME_KEEP;
@@ -1072,7 +1076,7 @@ kernel void k_inter_s(constant GpBatch &B [[buffer(0)]], constant GpParams &P [[
                 int2 v = int2(0, 0);
                 bool ok = false;
                 if (c < nc) {
-                    const int j = candJ(c);
+                    const int j = ga_inter_cand_j(U, c0x, c0y, c1x, c);
                     v = int2(U.v[2 * j], U.v[2 * j + 1]);
                     ok = ga_ref_inside(I, x, y, v, W, H);
                     if (ok) {
@@ -1101,7 +1105,7 @@ kernel void k_inter_s(constant GpBatch &B [[buffer(0)]], constant GpParams &P [[
                 if (m < bm || (m == bm && k < bk)) { bm = m; bk = k; }
             }
             if (bk != 0xFFFFFFFFu) {
-                const int j = candJ((int)(bk >> 23));
+                const int j = ga_inter_cand_j(U, c0x, c0y, c1x, (int)(bk >> 23));
                 bestSad = bk & 0x7FFFFFu;
                 best = int2(U.v[2 * j], U.v[2 * j + 1]);
             }

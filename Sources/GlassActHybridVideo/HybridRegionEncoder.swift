@@ -47,7 +47,6 @@ import QuartzCore
 /// - Each picture's planes are new arrays: `AV1HybridEncoder.Picture` holds them by value, and the
 ///   encoder keeps past pictures (the copy finder's, the long-term references') for as long as it
 ///   needs them; the encoder itself allocates per picture too (its Deviations).
-@available(macOS 27, iOS 27, *)
 public final class HybridRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
     /// An Apple-silicon GPU that runs the encoder's kernels.
     public static var isAvailable: Bool { AV1ShaderSource.hasCapableGPU }

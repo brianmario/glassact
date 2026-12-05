@@ -20,6 +20,24 @@ __attribute__((always_inline)) float dp_blockJ(constant GpBatch &B, device const
 
 struct DpNode { float J; int8_t p; };
 
+__attribute__((always_inline)) void dp_consider(int p, float J, float bits, float lamN, thread float &best,
+                                                thread int &bp, thread float &own, thread float &split) {
+    const float t = J + lamN * bits;
+    if (t < best) { best = t; bp = p; }
+    if (p == AV1G_PARTITION_SPLIT) split = min(split, t); else own = min(own, t);
+}
+
+__attribute__((always_inline)) void dp_emit_leaf(device GpLeaf *out, thread int &nl, int FW, int FH, int sbx, int sby,
+                                                 int bs, int x, int y) {
+    if (x >= FW || y >= FH) return;
+    GpLeaf lf;
+    lf.bsize = (uint8_t)bs;
+    lf.x4 = (uint8_t)((x - sbx) >> 2);
+    lf.y4 = (uint8_t)((y - sby) >> 2);
+    lf.pad = 0;
+    out[nl++] = lf;
+}
+
 // Glass Act: a SIMD-group per SB (av1gpu's thread per SB held the 85-node tree in registers and
 // spilled; 12 SIMD-groups for a 720p picture). The tree is in threadgroup memory, the lanes take
 // a level's nodes, which only read the level below; each node's arithmetic is the same as before.
@@ -65,56 +83,51 @@ kernel void k_dp(constant GpBatch &B [[buffer(0)]], constant GpParams &P [[buffe
                 float best = GP_INF, own = GP_INF, split = GP_INF;
                 int bp = AV1G_PARTITION_SPLIT;
                 const float lamN = lambda * ssim_scale(I, x, y, n, n);
-                auto consider = [&](int p, float J, float bits) {
-                    const float t = J + lamN * bits;
-                    if (t < best) { best = t; bp = p; }
-                    if (p == AV1G_PARTITION_SPLIT) split = min(split, t); else own = min(own, t);
-                };
                 const bool big = n > P.maxPart;  // only SPLIT above the largest allowed partition
                 if (hasRows && hasCols) {
                     AV1G_CONST const float *pb = g_avgPart[bsl];
-                    consider(AV1G_PARTITION_SPLIT, splitJ, pb[AV1G_PARTITION_SPLIT]);
+                    dp_consider(AV1G_PARTITION_SPLIT, splitJ, pb[AV1G_PARTITION_SPLIT], lamN, best, bp, own, split);
                     if (!big) {
                         const int hz = sub_bsize(AV1G_PARTITION_HORZ, n), vt = sub_bsize(AV1G_PARTITION_VERT, n);
                         const int sp = sub_bsize(AV1G_PARTITION_SPLIT, n);
                         if (pmask & (1 << AV1G_PARTITION_NONE))
-                            consider(AV1G_PARTITION_NONE, dp_blockJ(B, I, sq_bsize(n), x, y) * P.splitBias, pb[AV1G_PARTITION_NONE]);
+                            dp_consider(AV1G_PARTITION_NONE, dp_blockJ(B, I, sq_bsize(n), x, y) * P.splitBias, pb[AV1G_PARTITION_NONE], lamN, best, bp, own, split);
                         if (pmask & (1 << AV1G_PARTITION_HORZ))
-                            consider(AV1G_PARTITION_HORZ, dp_blockJ(B, I, hz, x, y) + dp_blockJ(B, I, hz, x, y + hf), pb[AV1G_PARTITION_HORZ]);
+                            dp_consider(AV1G_PARTITION_HORZ, dp_blockJ(B, I, hz, x, y) + dp_blockJ(B, I, hz, x, y + hf), pb[AV1G_PARTITION_HORZ], lamN, best, bp, own, split);
                         if (pmask & (1 << AV1G_PARTITION_VERT))
-                            consider(AV1G_PARTITION_VERT, dp_blockJ(B, I, vt, x, y) + dp_blockJ(B, I, vt, x + hf, y), pb[AV1G_PARTITION_VERT]);
+                            dp_consider(AV1G_PARTITION_VERT, dp_blockJ(B, I, vt, x, y) + dp_blockJ(B, I, vt, x + hf, y), pb[AV1G_PARTITION_VERT], lamN, best, bp, own, split);
                         if (n > 8) {
                             const float s00 = dp_blockJ(B, I, sp, x, y), s01 = dp_blockJ(B, I, sp, x + hf, y);
                             const float s10 = dp_blockJ(B, I, sp, x, y + hf), s11 = dp_blockJ(B, I, sp, x + hf, y + hf);
                             if (pmask & (1 << AV1G_PARTITION_HORZ_A))
-                                consider(AV1G_PARTITION_HORZ_A, s00 + s01 + dp_blockJ(B, I, hz, x, y + hf), pb[AV1G_PARTITION_HORZ_A]);
+                                dp_consider(AV1G_PARTITION_HORZ_A, s00 + s01 + dp_blockJ(B, I, hz, x, y + hf), pb[AV1G_PARTITION_HORZ_A], lamN, best, bp, own, split);
                             if (pmask & (1 << AV1G_PARTITION_HORZ_B))
-                                consider(AV1G_PARTITION_HORZ_B, dp_blockJ(B, I, hz, x, y) + s10 + s11, pb[AV1G_PARTITION_HORZ_B]);
+                                dp_consider(AV1G_PARTITION_HORZ_B, dp_blockJ(B, I, hz, x, y) + s10 + s11, pb[AV1G_PARTITION_HORZ_B], lamN, best, bp, own, split);
                             if (pmask & (1 << AV1G_PARTITION_VERT_A))
-                                consider(AV1G_PARTITION_VERT_A, s00 + s10 + dp_blockJ(B, I, vt, x + hf, y), pb[AV1G_PARTITION_VERT_A]);
+                                dp_consider(AV1G_PARTITION_VERT_A, s00 + s10 + dp_blockJ(B, I, vt, x + hf, y), pb[AV1G_PARTITION_VERT_A], lamN, best, bp, own, split);
                             if (pmask & (1 << AV1G_PARTITION_VERT_B))
-                                consider(AV1G_PARTITION_VERT_B, dp_blockJ(B, I, vt, x, y) + s01 + s11, pb[AV1G_PARTITION_VERT_B]);
+                                dp_consider(AV1G_PARTITION_VERT_B, dp_blockJ(B, I, vt, x, y) + s01 + s11, pb[AV1G_PARTITION_VERT_B], lamN, best, bp, own, split);
                             const int h4 = sub_bsize(AV1G_PARTITION_HORZ_4, n), v4 = sub_bsize(AV1G_PARTITION_VERT_4, n);
                             if (pmask & (1 << AV1G_PARTITION_HORZ_4)) {
                                 float J = 0.f;
                                 for (int i = 0; i < 4; i++) if (i < 3 || y + 3 * q4 < FH) J += dp_blockJ(B, I, h4, x, y + i * q4);
-                                consider(AV1G_PARTITION_HORZ_4, J, pb[AV1G_PARTITION_HORZ_4]);
+                                dp_consider(AV1G_PARTITION_HORZ_4, J, pb[AV1G_PARTITION_HORZ_4], lamN, best, bp, own, split);
                             }
                             if (pmask & (1 << AV1G_PARTITION_VERT_4)) {
                                 float J = 0.f;
                                 for (int i = 0; i < 4; i++) if (i < 3 || x + 3 * q4 < FW) J += dp_blockJ(B, I, v4, x + i * q4, y);
-                                consider(AV1G_PARTITION_VERT_4, J, pb[AV1G_PARTITION_VERT_4]);
+                                dp_consider(AV1G_PARTITION_VERT_4, J, pb[AV1G_PARTITION_VERT_4], lamN, best, bp, own, split);
                             }
                         }
                     }
                 } else if (hasCols) {  // bottom hf outside: split_or_horz
-                    consider(AV1G_PARTITION_SPLIT, splitJ, 1.f);
-                    if (!big) consider(AV1G_PARTITION_HORZ, dp_blockJ(B, I, sub_bsize(AV1G_PARTITION_HORZ, n), x, y), 1.f);
+                    dp_consider(AV1G_PARTITION_SPLIT, splitJ, 1.f, lamN, best, bp, own, split);
+                    if (!big) dp_consider(AV1G_PARTITION_HORZ, dp_blockJ(B, I, sub_bsize(AV1G_PARTITION_HORZ, n), x, y), 1.f, lamN, best, bp, own, split);
                 } else if (hasRows) {  // right hf outside: split_or_vert
-                    consider(AV1G_PARTITION_SPLIT, splitJ, 1.f);
-                    if (!big) consider(AV1G_PARTITION_VERT, dp_blockJ(B, I, sub_bsize(AV1G_PARTITION_VERT, n), x, y), 1.f);
+                    dp_consider(AV1G_PARTITION_SPLIT, splitJ, 1.f, lamN, best, bp, own, split);
+                    if (!big) dp_consider(AV1G_PARTITION_VERT, dp_blockJ(B, I, sub_bsize(AV1G_PARTITION_VERT, n), x, y), 1.f, lamN, best, bp, own, split);
                 } else {
-                    consider(AV1G_PARTITION_SPLIT, splitJ, 0.f);
+                    dp_consider(AV1G_PARTITION_SPLIT, splitJ, 0.f, lamN, best, bp, own, split);
                 }
                 nd.J = best;
                 nd.p = (int8_t)bp;
@@ -132,15 +145,6 @@ kernel void k_dp(constant GpBatch &B [[buffer(0)]], constant GpParams &P [[buffe
     // ---- leaves in decode order ----
     device GpLeaf *out = B.leaves + (size_t)sb * GP_MAX_LEAVES;
     int nl = 0;
-    auto leaf = [&](int bs, int x, int y) {
-        if (x >= FW || y >= FH) return;
-        GpLeaf lf;
-        lf.bsize = (uint8_t)bs;
-        lf.x4 = (uint8_t)((x - sbx) >> 2);
-        lf.y4 = (uint8_t)((y - sby) >> 2);
-        lf.pad = 0;
-        out[nl++] = lf;
-    };
     // explicit stack of (level, nx, ny)
     int stk[64][3];
     int sp = 0;
@@ -156,28 +160,28 @@ kernel void k_dp(constant GpBatch &B [[buffer(0)]], constant GpParams &P [[buffe
         const int sub = sub_bsize(p, n), sp2 = sub_bsize(AV1G_PARTITION_SPLIT, n);
         const bool hasRows = (y + hf) < FH, hasCols = (x + hf) < FW;
         switch (p) {
-        case AV1G_PARTITION_NONE: leaf(sub, x, y); break;
-        case AV1G_PARTITION_HORZ: leaf(sub, x, y); if (hasRows) leaf(sub, x, y + hf); break;
-        case AV1G_PARTITION_VERT: leaf(sub, x, y); if (hasCols) leaf(sub, x + hf, y); break;
+        case AV1G_PARTITION_NONE: dp_emit_leaf(out, nl, FW, FH, sbx, sby, sub, x, y); break;
+        case AV1G_PARTITION_HORZ: dp_emit_leaf(out, nl, FW, FH, sbx, sby, sub, x, y); if (hasRows) dp_emit_leaf(out, nl, FW, FH, sbx, sby, sub, x, y + hf); break;
+        case AV1G_PARTITION_VERT: dp_emit_leaf(out, nl, FW, FH, sbx, sby, sub, x, y); if (hasCols) dp_emit_leaf(out, nl, FW, FH, sbx, sby, sub, x + hf, y); break;
         case AV1G_PARTITION_SPLIT:
             if (n == 8) {
-                leaf(AV1G_BLOCK_4X4, x, y); leaf(AV1G_BLOCK_4X4, x + 4, y);
-                leaf(AV1G_BLOCK_4X4, x, y + 4); leaf(AV1G_BLOCK_4X4, x + 4, y + 4);
+                dp_emit_leaf(out, nl, FW, FH, sbx, sby, AV1G_BLOCK_4X4, x, y); dp_emit_leaf(out, nl, FW, FH, sbx, sby, AV1G_BLOCK_4X4, x + 4, y);
+                dp_emit_leaf(out, nl, FW, FH, sbx, sby, AV1G_BLOCK_4X4, x, y + 4); dp_emit_leaf(out, nl, FW, FH, sbx, sby, AV1G_BLOCK_4X4, x + 4, y + 4);
             } else {  // push children in reverse decode order
                 for (int k = 3; k >= 0; k--) {
                     stk[sp][0] = L + 1; stk[sp][1] = nx * 2 + (k & 1); stk[sp][2] = ny * 2 + (k >> 1); sp++;
                 }
             }
             break;
-        case AV1G_PARTITION_HORZ_A: leaf(sp2, x, y); leaf(sp2, x + hf, y); leaf(sub, x, y + hf); break;
-        case AV1G_PARTITION_HORZ_B: leaf(sub, x, y); leaf(sp2, x, y + hf); leaf(sp2, x + hf, y + hf); break;
-        case AV1G_PARTITION_VERT_A: leaf(sp2, x, y); leaf(sp2, x, y + hf); leaf(sub, x + hf, y); break;
-        case AV1G_PARTITION_VERT_B: leaf(sub, x, y); leaf(sp2, x + hf, y); leaf(sp2, x + hf, y + hf); break;
+        case AV1G_PARTITION_HORZ_A: dp_emit_leaf(out, nl, FW, FH, sbx, sby, sp2, x, y); dp_emit_leaf(out, nl, FW, FH, sbx, sby, sp2, x + hf, y); dp_emit_leaf(out, nl, FW, FH, sbx, sby, sub, x, y + hf); break;
+        case AV1G_PARTITION_HORZ_B: dp_emit_leaf(out, nl, FW, FH, sbx, sby, sub, x, y); dp_emit_leaf(out, nl, FW, FH, sbx, sby, sp2, x, y + hf); dp_emit_leaf(out, nl, FW, FH, sbx, sby, sp2, x + hf, y + hf); break;
+        case AV1G_PARTITION_VERT_A: dp_emit_leaf(out, nl, FW, FH, sbx, sby, sp2, x, y); dp_emit_leaf(out, nl, FW, FH, sbx, sby, sp2, x, y + hf); dp_emit_leaf(out, nl, FW, FH, sbx, sby, sub, x + hf, y); break;
+        case AV1G_PARTITION_VERT_B: dp_emit_leaf(out, nl, FW, FH, sbx, sby, sub, x, y); dp_emit_leaf(out, nl, FW, FH, sbx, sby, sp2, x + hf, y); dp_emit_leaf(out, nl, FW, FH, sbx, sby, sp2, x + hf, y + hf); break;
         case AV1G_PARTITION_HORZ_4:
-            for (int i = 0; i < 4; i++) if (i < 3 || y + 3 * q4 < FH) leaf(sub, x, y + i * q4);
+            for (int i = 0; i < 4; i++) if (i < 3 || y + 3 * q4 < FH) dp_emit_leaf(out, nl, FW, FH, sbx, sby, sub, x, y + i * q4);
             break;
         default:
-            for (int i = 0; i < 4; i++) if (i < 3 || x + 3 * q4 < FW) leaf(sub, x + i * q4, y);
+            for (int i = 0; i < 4; i++) if (i < 3 || x + 3 * q4 < FW) dp_emit_leaf(out, nl, FW, FH, sbx, sby, sub, x + i * q4, y);
             break;
         }
     }

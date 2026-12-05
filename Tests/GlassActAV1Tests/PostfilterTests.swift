@@ -13,20 +13,17 @@ import Testing
 /// on luma's grid, its 4-sample edges and 8×8 CDEF blocks).
 @Suite(.enabled(if: AV1ShaderSource.hasCapableGPU, "needs an Apple-silicon GPU (not a VM's paravirtual one)"))
 struct PostfilterTests {
-    @available(macOS 27, *)
     @Test(arguments: 0..<6)
     func filtersMatchAV1Core(chunk: UInt64) throws {
         try filtersMatch(chunk: chunk, sb128: chunk >= 4, chroma444: false)
     }
 
     /// 4:4:4 records (chunks 2 and 3: 128x128 superblocks).
-    @available(macOS 27, *)
     @Test(arguments: 0..<4)
     func filters444MatchAV1Core(chunk: UInt64) throws {
         try filtersMatch(chunk: chunk, sb128: chunk >= 2, chroma444: true)
     }
 
-    @available(macOS 27, *)
     func filtersMatch(chunk: UInt64, sb128 big: Bool, chroma444: Bool) throws {
         let device = try #require(MTLCreateSystemDefaultDevice())
         let postfilter = try AV1MetalPostfilter(device: device)
@@ -72,7 +69,6 @@ struct PostfilterTests {
     /// larger than 64x64 keeps the tx edges inside it): each frame is coded from the filtered
     /// pictures before it. The blocks' flags are av1g_pf_mark_block_flags': AV1G_PF_BLK_INTER for
     /// an inter block, with AV1G_PF_BLK_LF_ZERO under lf_inter_off.
-    @available(macOS 27, *)
     @Test(arguments: 0..<6)
     func interFiltersMatchAV1Core(chunk: UInt64) throws {
         try interFiltersMatch(chunk: chunk, maxdim: chunk >= 4 ? 420 : 240, chroma444: false)
@@ -80,13 +76,11 @@ struct PostfilterTests {
 
     /// 4:4:4 sequences: a skipped inter block 64 wide or high has chroma tx blocks of 32, whose
     /// edge inside it isn't filtered (AV1G_PF_SKIP_W64 / H64).
-    @available(macOS 27, *)
     @Test(arguments: 0..<4)
     func interFilters444MatchAV1Core(chunk: UInt64) throws {
         try interFiltersMatch(chunk: chunk, maxdim: chunk >= 2 ? 420 : 240, chroma444: true)
     }
 
-    @available(macOS 27, *)
     func interFiltersMatch(chunk: UInt64, maxdim: Int32, chroma444: Bool) throws {
         let device = try #require(MTLCreateSystemDefaultDevice())
         let postfilter = try AV1MetalPostfilter(device: device)

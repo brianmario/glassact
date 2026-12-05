@@ -44,7 +44,6 @@ final class ReplayVideoFaults: @unchecked Sendable {
     private var writtenDigest: UInt64 = 0xcbf2_9ce4_8422_2325
     private var keySeconds: [Double] = []
 
-    @available(macOS 27, *)
     func written(_ frame: AV1HybridEncoder.Frame, key: Bool, seconds: Double) {
         let picture = frame.planes.count == 3 ? Self.hash(frame.planes) : nil
         let bytes = XXH64.hash(frame.obu)

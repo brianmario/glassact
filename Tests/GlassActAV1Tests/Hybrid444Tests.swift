@@ -17,7 +17,6 @@ struct Hybrid444Tests {
     /// glyphs (each its own colour, sample by sample), one-sample colour stripes, and a gradient
     /// whose chroma follows luma; with `repeats`, the block of glyphs repeated down the picture
     /// (what intra block copy copies).
-    @available(macOS 27, *)
     static func picture(width: Int, height: Int, seed: UInt64, repeats: Bool = false) -> AV1HybridEncoder.Picture {
         var rng = SplitMix64(seed: seed)
         let n = width * height
@@ -58,7 +57,6 @@ struct Hybrid444Tests {
     }
 
     /// libaom's decode of a still picture, planes cropped (a 4:4:4 stream's chroma is full size).
-    @available(macOS 27, *)
     static func decoded(_ frame: AV1HybridEncoder.Frame, width: Int, height: Int) throws -> [[UInt8]] {
         var parsed: UnsafeMutablePointer<av1g_parsed>?
         try #require(av1g_parse(frame.obu, frame.obu.count, &parsed) == AV1G_OK)
@@ -80,7 +78,6 @@ struct Hybrid444Tests {
         }
     }
 
-    @available(macOS 27, *)
     @Test(.serialized, arguments: [(1280, 720, true, 80, 1), (1280, 720, false, 80, 1), (333, 201, true, 40, -1), (333, 201, false, 120, -1),
                                    (64, 64, true, 32, 0), (64, 64, false, 8, 0), (33, 17, true, 80, 0), (33, 17, false, 20, 0),
                                    (7, 5, false, 60, 0)])
@@ -126,7 +123,6 @@ struct Hybrid444Tests {
     /// stream, to exactly the picture the encoder reports; each picture's chroma is near its
     /// source (a closed loop that coded the analysis's 4:2:0 copy of it would still decode
     /// exactly, but lose the stripes); and a 4:2:0 stream after it codes as on a fresh encoder.
-    @available(macOS 27, *)
     @Test(arguments: [true, false])
     func interFrames444DecodeToTheirPictures(intraBlockCopy: Bool) throws {
         let device = try #require(MTLCreateSystemDefaultDevice())
@@ -229,7 +225,6 @@ struct Hybrid444Tests {
 
     /// 4:2:0, then 4:4:4, then 4:2:0 again on one encoder (analysis and tiles kept, the filters'
     /// state): the 4:2:0 pictures code as on a fresh encoder, byte for byte, and as alone.
-    @available(macOS 27, *)
     @Test(arguments: [true, false])
     func a444PictureLeaves420Unchanged(intraBlockCopy: Bool) throws {
         let device = try #require(MTLCreateSystemDefaultDevice())

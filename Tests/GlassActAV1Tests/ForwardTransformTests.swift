@@ -12,7 +12,6 @@ import Testing
 /// every intra tx type.
 @Suite(.enabled(if: AV1ShaderSource.hasCapableGPU, "needs an Apple-silicon GPU (not a VM's paravirtual one)"))
 struct ForwardTransformTests {
-    @available(macOS 27, *)
     @Test func inverseUndoesIt() throws {
         guard let gpu = try MetalTestGPU.make(shader: "fwd_test.metal") else { return }
         var cases: [Int32] = []

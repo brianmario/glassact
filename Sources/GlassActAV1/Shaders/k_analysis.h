@@ -44,7 +44,7 @@ struct ASmem {
     uint8_t ea[EL], el[EL];
     uint8_t pa[edgesInTmp ? 1 : EL], pl[edgesInTmp ? 1 : EL];   // edge-filter prepared edges (RD stage)
     int up[2];
-    float satd[32];
+    uint satd[32];  // quarter-SATD (whole numbers; * 0.25f when read)
     int cand[32];
     int dcv;
     float red[8];  // ga_sum / ga_max across a block's SIMD-groups (NT > 32)
@@ -61,11 +61,11 @@ static inline threadgroup uint8_t *plOf(threadgroup ASmem<W, H> &S) {
 }
 
 // Glass Act: the sum of absolute coefficients, a whole number (hadamard4_abs: a quarter of it)
-__attribute__((always_inline)) int hadamard4_sum(int *d) {
+__attribute__((always_inline)) int hadamard4_sum(thread int *d) {
     // rows
 #pragma unroll
     for (int i = 0; i < 4; i++) {
-        int *r = d + 4 * i;
+        thread int *r = d + 4 * i;
         int s0 = r[0] + r[1], s1 = r[0] - r[1], s2 = r[2] + r[3], s3 = r[2] - r[3];
         r[0] = s0 + s2; r[1] = s1 + s3; r[2] = s0 - s2; r[3] = s1 - s3;
     }
@@ -77,14 +77,22 @@ __attribute__((always_inline)) int hadamard4_sum(int *d) {
     }
     return sum;
 }
-__attribute__((always_inline)) float hadamard4_abs(int *d) { return (float)hadamard4_sum(d) * 0.25f; }
+__attribute__((always_inline)) float hadamard4_abs(thread int *d) { return (float)hadamard4_sum(d) * 0.25f; }
 
 __attribute__((always_inline)) int pangle_of(int mode, int delta) {
     return av1g_is_directional(mode) ? AV1G_T(Mode_To_Angle)[mode] + delta * AV1G_ANGLE_STEP : 0;
 }
 
+__attribute__((always_inline)) float ga_mode_bits(int bs, AV1G_CONST const float *C, int c) {
+    const int m = cand_mode(c);
+    float b = g_avgYMode[m];
+    if (bs >= AV1G_BLOCK_8X8 && av1g_is_directional(m)) b += C[CID(angle_delta[m - AV1G_V_PRED]) + cand_delta(c) + 3];
+    return b;
+}
+
 // prediction of pixel (i, j) for candidate c, edges A/L, dc value dcv
-__attribute__((always_inline)) int pred_px(int c, int i, int j, int lw, int lh, const uint8_t *A, const uint8_t *L, int dcv) {
+template <typename EdgePtr>
+__attribute__((always_inline)) int pred_px(int c, int i, int j, int lw, int lh, EdgePtr A, EdgePtr L, int dcv) {
     const int m = cand_mode(c);
     if (m == AV1G_DC_PRED) return dcv;
     return av1g_pred_pixel(m, pangle_of(m, cand_delta(c)), i, j, lw, lh, A, L);
@@ -114,7 +122,8 @@ __attribute__((always_inline)) PredCand pred_cand(int c, int lw, int lh) {
     else { p.zone = 3; p.dy = AV1G_T(Dr_Intra_Derivative)[270 - a]; }
     return p;
 }
-__attribute__((always_inline)) int pred_fast(thread const PredCand &p, int i, int j, const uint8_t *A, const uint8_t *L, int dcv) {
+template <typename EdgePtr>
+__attribute__((always_inline)) int pred_fast(thread const PredCand &p, int i, int j, EdgePtr A, EdgePtr L, int dcv) {
     switch (p.zone) {
     case 0: return dcv;
     case 4: return A[j];
@@ -171,10 +180,10 @@ __attribute__((always_inline)) PredCand pred_cand0(int m, int lw, int lh) {
     return p;
 }
 
-// SATD of candidates cands[c0..c1) (all 4x4 sub-blocks), accumulated into satd[]
-template <int W, int H, int NT = 32>
-__attribute__((always_inline)) void warp_screen(const uint8_t *src, int sp, const int *cands, int c0, int c1, threadgroup float *satd,
-                                            const uint8_t *A, const uint8_t *L, int dcv, int lane, int sub = 1) {
+// SATD of candidates cands[c0..c1) (all 4x4 sub-blocks), accumulated as quarter-SATD integers into satd[]
+template <int W, int H, int NT = 32, typename SrcPtr, typename CandPtr, typename EdgePtr>
+__attribute__((always_inline)) void warp_screen(SrcPtr src, int sp, CandPtr cands, int c0, int c1, threadgroup uint *satd,
+                                            EdgePtr A, EdgePtr L, int dcv, int lane, int sub = 1) {
     typedef TxD<W, H> T;
     constexpr int nsx = W / 4, nsub0 = (W / 4) * (H / 4);
     // sub == 2: checkerboard of 4x4 sub-blocks (nsx is even for every shape >= 256 pixels)
@@ -184,8 +193,8 @@ __attribute__((always_inline)) void warp_screen(const uint8_t *src, int sp, cons
     if (nsub >= 8 && nsub != 32) {
         // Glass Act: four lanes a 4x4, a row each (its prediction, then the Hadamard's row pass;
         // the column pass across the four by shuffles), so a SIMD-group takes one candidate at a
-        // time: no divergence between candidates' predictions. Integer transforms, then quarters
-        // summed exactly: the same SATDs as below.
+        // time: no divergence between candidates' predictions. Integer transforms, summed as
+        // exact quarter-SATD uints (scaled by 0.25f when read).
         const int per = nsub * 4, items4 = (c1 - c0) * per;
         for (int base = 0; base < items4; base += NT) {
             const int it = base + lane;
@@ -197,7 +206,7 @@ __attribute__((always_inline)) void warp_screen(const uint8_t *src, int sp, cons
             int r0 = 0, r1 = 0, r2 = 0, r3 = 0;
             if (on) {
                 const PredCand pc = pred_cand(cands[ci], T::lw, T::lh);
-                const uint8_t *s = src + (sy + i) * sp + sx;
+                SrcPtr s = src + (sy + i) * sp + sx;
                 const int d0 = (int)s[0] - pred_fast(pc, sy + i, sx, A, L, dcv);
                 const int d1 = (int)s[1] - pred_fast(pc, sy + i, sx + 1, A, L, dcv);
                 const int d2 = (int)s[2] - pred_fast(pc, sy + i, sx + 2, A, L, dcv);
@@ -216,9 +225,9 @@ __attribute__((always_inline)) void warp_screen(const uint8_t *src, int sp, cons
                 const int pp = simd_shuffle_xor(plus, (ushort)2), pm = simd_shuffle_xor(minus, (ushort)2);
                 a += abs(i == 0 ? plus + pp : i == 1 ? minus + pm : i == 2 ? pp - plus : pm - minus);
             }
-            const float v = simd_sum(on ? (float)a * 0.25f : 0.f);
+            const uint v = simd_sum(on ? (uint)a : 0u);
             if (on && (lane & 31) == 0)
-                atomic_fetch_add_explicit((threadgroup atomic_float *)&satd[ci], v, memory_order_relaxed);
+                atomic_fetch_add_explicit((threadgroup atomic_uint *)&satd[ci], v, memory_order_relaxed);
         }
         ga_sync<NT>();
         return;
@@ -232,7 +241,7 @@ __attribute__((always_inline)) void warp_screen(const uint8_t *src, int sp, cons
     for (int base = 0; base < items; base += NT) {
         const int it = base + lane;
         const int ci = c0 + it / nsub;
-        float v = 0.f;
+        uint v = 0u;
         if (it < items) {
             int sb = it % nsub;
             if (sub == 2) { const int r = (2 * sb) / nsx; sb = 2 * sb + (r & 1); }
@@ -244,11 +253,11 @@ __attribute__((always_inline)) void warp_screen(const uint8_t *src, int sp, cons
 #pragma unroll
                 for (int j = 0; j < 4; j++)
                     d[i * 4 + j] = (int)src[(sy + i) * sp + sx + j] - pred_fast(pc, sy + i, sx + j, A, L, dcv);
-            v = hadamard4_abs(d);
+            v = (uint)hadamard4_sum(d);
         }
         for (int off = g >> 1; off > 0; off >>= 1) v += simd_shuffle_down(v, (ushort)off);
         if (it < items && (sl & (g - 1)) == 0)
-            atomic_fetch_add_explicit((threadgroup atomic_float *)&satd[ci], v, memory_order_relaxed);
+            atomic_fetch_add_explicit((threadgroup atomic_uint *)&satd[ci], v, memory_order_relaxed);
     }
     ga_sync<NT>();
 }
@@ -275,6 +284,12 @@ static inline int4 ga_col4(int4 r, int i) {
 }
 static inline int ga_abs4(int4 v) { return abs(v.x) + abs(v.y) + abs(v.z) + abs(v.w); }
 
+static inline int ga_px(uint v, int j) { return (int)((v >> (8 * j)) & 0xFFu); }
+static inline void ga_satd_add(threadgroup uint *satd, int slot, int a, int tsc) {
+    const uint v = simd_sum((uint)a);
+    if ((tsc & 31) == 0) atomic_fetch_add_explicit((threadgroup atomic_uint *)&satd[slot], v, memory_order_relaxed);
+}
+
 // Glass Act: warp_screen of the modes at delta 0 that the mask `mm` leaves (packed in mode order in
 // satd, as k_analysis lists them), each mode compiled for itself (pred_cand0 of a constant), and DC,
 // V and H in the transform domain. The Hadamard is linear and in integers, so H(src - pred) =
@@ -284,9 +299,9 @@ static inline int ga_abs4(int4 v) { return abs(v.x) + abs(v.y) + abs(v.z) + abs(
 // integers. Each SATD is a multiple of 0.25 below 2^22 and its quarter-integers sum exactly in any
 // order (warp_screen), so a lane's whole-number partials, summed over a SIMD-group and added once
 // a SIMD-group, give the same totals. Shapes with fewer than 32 items a mode keep warp_screen.
-template <int W, int H, int NT>
-__attribute__((always_inline)) void warp_screen_modes(const uint8_t *src, int sp, uint mm, threadgroup float *satd, const uint8_t *A,
-                                                  const uint8_t *L, int dcv, int tsc, int sub, const int *cands) {
+template <int W, int H, int NT, typename SrcPtr, typename EdgePtr, typename CandPtr>
+__attribute__((always_inline)) void warp_screen_modes(SrcPtr src, int sp, uint mm, threadgroup uint *satd, EdgePtr A,
+                                                  EdgePtr L, int dcv, int tsc, int sub, CandPtr cands) {
     typedef TxD<W, H> T;
     constexpr int nsx = W / 4, nsub0 = (W / 4) * (H / 4);
     const int nsub = sub == 2 ? nsub0 / 2 : nsub0;
@@ -321,7 +336,7 @@ __attribute__((always_inline)) void warp_screen_modes(const uint8_t *src, int sp
         int sb = rows4 ? k >> 2 : k;
         if (sub == 2) { const int r = (2 * sb) / nsx; sb = 2 * sb + (r & 1); }
         sxs[it] = (sb % nsx) * 4; sys[it] = (sb / nsx) * 4;
-        const uint8_t *s = src + sys[it] * sp + sxs[it];
+        SrcPtr s = src + sys[it] * sp + sxs[it];
         if (rows4) {
             s += i * sp;
             sv[it][0] = (uint)s[0] | (uint)s[1] << 8 | (uint)s[2] << 16 | (uint)s[3] << 24;
@@ -330,12 +345,6 @@ __attribute__((always_inline)) void warp_screen_modes(const uint8_t *src, int sp
             for (int r = 0; r < 4; r++) sv[it][r] = (uint)s[r * sp] | (uint)s[r * sp + 1] << 8 | (uint)s[r * sp + 2] << 16 | (uint)s[r * sp + 3] << 24;
         }
     }
-    auto px = [&](uint v, int j) -> int { return (int)((v >> (8 * j)) & 0xFFu); };
-    // a SIMD-group's whole-number partial into a candidate's SATD
-    auto add = [&](int slot, int a) {
-        const int v = simd_sum(a);
-        if ((tsc & 31) == 0) atomic_fetch_add_explicit((threadgroup atomic_float *)&satd[slot], (float)v * 0.25f, memory_order_relaxed);
-    };
     int job = 0;
     // DC, V and H from the source's transforms
     if (mm & 7u) {
@@ -349,7 +358,7 @@ __attribute__((always_inline)) void warp_screen_modes(const uint8_t *src, int sp
                 const int4 rl = ga_wh4(L[sy], L[sy + 1], L[sy + 2], L[sy + 3]) * 4;
                 if (rows4) {
                     const uint v = sv[it][0];
-                    const int4 c = ga_col4(ga_wh4(px(v, 0), px(v, 1), px(v, 2), px(v, 3)), i);
+                    const int4 c = ga_col4(ga_wh4(ga_px(v, 0), ga_px(v, 1), ga_px(v, 2), ga_px(v, 3)), i);
                     const int tot = ga_abs4(c);
                     aDC += i == 0 ? tot - abs(c.x) + abs(c.x - 16 * dcv) : tot;
                     aV += i == 0 ? ga_abs4(c - ra) : tot;
@@ -357,7 +366,7 @@ __attribute__((always_inline)) void warp_screen_modes(const uint8_t *src, int sp
                 } else {
                     int4 rr[4];
 #pragma unroll
-                    for (int r = 0; r < 4; r++) { const uint v = sv[it][r]; rr[r] = ga_wh4(px(v, 0), px(v, 1), px(v, 2), px(v, 3)); }
+                    for (int r = 0; r < 4; r++) { const uint v = sv[it][r]; rr[r] = ga_wh4(ga_px(v, 0), ga_px(v, 1), ga_px(v, 2), ga_px(v, 3)); }
                     int4 c[4];  // c[i][j]: row i, column j
 #pragma unroll
                     for (int j = 0; j < 4; j++) {
@@ -373,9 +382,9 @@ __attribute__((always_inline)) void warp_screen_modes(const uint8_t *src, int sp
                 }
             }
             int slot = 0;
-            if (mm & 1u) add(slot++, aDC);
-            if (mm & 2u) add(slot++, aV);
-            if (mm & 4u) add(slot, aH);
+            if (mm & 1u) ga_satd_add(satd, slot++, aDC, tsc);
+            if (mm & 2u) ga_satd_add(satd, slot++, aV, tsc);
+            if (mm & 4u) ga_satd_add(satd, slot, aH, tsc);
         }
         job++;
     }
@@ -392,19 +401,19 @@ __attribute__((always_inline)) void warp_screen_modes(const uint8_t *src, int sp
             if (rows4) {
                 const uint v = sv[it][0];
                 const int y = sy + i;
-                const int4 r = ga_wh4(px(v, 0) - pred_fast(pc, y, sx, A, L, dcv), px(v, 1) - pred_fast(pc, y, sx + 1, A, L, dcv),
-                                      px(v, 2) - pred_fast(pc, y, sx + 2, A, L, dcv), px(v, 3) - pred_fast(pc, y, sx + 3, A, L, dcv));
+                const int4 r = ga_wh4(ga_px(v, 0) - pred_fast(pc, y, sx, A, L, dcv), ga_px(v, 1) - pred_fast(pc, y, sx + 1, A, L, dcv),
+                                      ga_px(v, 2) - pred_fast(pc, y, sx + 2, A, L, dcv), ga_px(v, 3) - pred_fast(pc, y, sx + 3, A, L, dcv));
                 a += ga_abs4(ga_col4(r, i));
             } else {
                 int d[16];
 #pragma unroll
                 for (int r = 0; r < 4; r++)
 #pragma unroll
-                    for (int j = 0; j < 4; j++) d[r * 4 + j] = px(sv[it][r], j) - pred_fast(pc, sy + r, sx + j, A, L, dcv);
+                    for (int j = 0; j < 4; j++) d[r * 4 + j] = ga_px(sv[it][r], j) - pred_fast(pc, sy + r, sx + j, A, L, dcv);
                 a += hadamard4_sum(d);
             }
         }
-        add((int)popcount(mm & ((1u << m) - 1u)), a);
+        ga_satd_add(satd, (int)popcount(mm & ((1u << m) - 1u)), a, tsc);
     }
     ga_sync<NT>();
 }
@@ -412,8 +421,8 @@ __attribute__((always_inline)) void warp_screen_modes(const uint8_t *src, int sp
 // Glass Act: warp_residual's loop for a mode at delta 0 without the edge filter, the mode a
 // constant (pred_cand0), so its predictor is compiled for itself: the same samples p0, p0 + step,
 // ..., the same residuals, and (sq) the same float sum of their squares in the same order
-template <int W, int H, int M>
-__attribute__((always_inline)) float ga_res_mode(const uint8_t *src, int sp, int16_t *res, const uint8_t *A, const uint8_t *L, int dcv,
+template <int W, int H, int M, typename SrcPtr, typename ResPtr, typename EdgePtr>
+__attribute__((always_inline)) float ga_res_mode(SrcPtr src, int sp, ResPtr res, EdgePtr A, EdgePtr L, int dcv,
                                              int p0, int step, bool sq) {
     typedef TxD<W, H> T;
     const PredCand pc = pred_cand0(M, T::lw, T::lh);
@@ -426,8 +435,8 @@ __attribute__((always_inline)) float ga_res_mode(const uint8_t *src, int sp, int
     }
     return e;
 }
-template <int W, int H>
-__attribute__((always_inline)) float ga_res_modes(int m, const uint8_t *src, int sp, int16_t *res, const uint8_t *A, const uint8_t *L,
+template <int W, int H, typename SrcPtr, typename ResPtr, typename EdgePtr>
+__attribute__((always_inline)) float ga_res_modes(int m, SrcPtr src, int sp, ResPtr res, EdgePtr A, EdgePtr L,
                                               int dcv, int p0, int step, bool sq) {
     switch (m) {
     case 0: return ga_res_mode<W, H, 0>(src, sp, res, A, L, dcv, p0, step, sq);
@@ -451,11 +460,11 @@ __attribute__((always_inline)) float ga_res_modes(int m, const uint8_t *src, int
 // Glass Act: NTS > NT (k_analysis's screening threads, tsc each): the residual on all NTS, then
 // the sum of squares read back from res by the first NT, each over the samples and in the order
 // it would have computed them (p = lane, lane + NT, ...): the same float sum.
-template <int W, int H, int NT = 32, int NTS = NT>
-__attribute__((always_inline)) float warp_residual(const uint8_t *src, int sp, int c, int16_t *res, const uint8_t *A,
-                                               const uint8_t *L, int dcv, int lane, uint8_t *pa = nullptr, uint8_t *pl = nullptr,
-                                               int *up = nullptr, int edgeFilter = 0, int haveL = 0, int haveA = 0, int x = 0,
-                                               int y = 0, int maxX = 0, int maxY = 0, float *red = nullptr, int tsc = 0) {
+template <int W, int H, int NT = 32, int NTS = NT, typename SrcPtr, typename ResPtr, typename EdgePtr>
+__attribute__((always_inline)) float warp_residual(SrcPtr src, int sp, int c, ResPtr res, EdgePtr A,
+                                               EdgePtr L, int dcv, int lane, threadgroup uint8_t *pa = nullptr, threadgroup uint8_t *pl = nullptr,
+                                               threadgroup int *up = nullptr, int edgeFilter = 0, int haveL = 0, int haveA = 0, int x = 0,
+                                               int y = 0, int maxX = 0, int maxY = 0, threadgroup float *red = nullptr, int tsc = 0) {
     typedef TxD<W, H> T;
     const int m = cand_mode(c);
     const bool ef = edgeFilter && av1g_is_directional(m);
@@ -612,7 +621,7 @@ kernel void k_analysis(constant GpBatch &B [[buffer(0)]], constant GpParams &P [
         // each entry is written by one thread (a mode's slot by its mode's, the rest by their own)
         const uint mm = ml_mode_mask(I, x, y, W, H);
         if (!ext && tsc < 32) {
-            S.satd[tsc] = 0.f;
+            S.satd[tsc] = 0u;
             if (tsc < 13 && (mm >> tsc & 1)) S.cand[popcount(mm & ((1u << tsc) - 1u))] = cand_pack(tsc, 0);
             if (tsc >= (int)popcount(mm)) S.cand[tsc] = 0;
         }
@@ -659,12 +668,6 @@ kernel void k_analysis(constant GpBatch &B [[buffer(0)]], constant GpParams &P [
         }
         int K = ga_fixed ? 1 : min((W * H >= 1024 && P.kLarge > 0) ? P.kLarge : P.K, GP_MAXK);
         int top[GP_MAXK];
-        auto mbits = [&](int c) -> float {
-            const int m = cand_mode(c);
-            float b = g_avgYMode[m];
-            if (BS >= AV1G_BLOCK_8X8 && av1g_is_directional(m)) b += C[CID(angle_delta[m - AV1G_V_PRED]) + cand_delta(c) + 3];
-            return b;
-        };
         if (ext) {
             // candidates from an external screener (optional hook, unused by default), best first
             device const GpExtCand *ec = ext + (size_t)(B.extOff[BS * B.nimg + lo] + li) * B.extTopK;
@@ -691,7 +694,7 @@ kernel void k_analysis(constant GpBatch &B [[buffer(0)]], constant GpParams &P [
             int b0 = -1, b1 = -1;
             float j0 = GP_INF, j1 = GP_INF;
             for (int m = AV1G_V_PRED; m <= AV1G_D67_PRED; m++) {
-                const float j = S.satd[m] + lamS * mbits(cand_pack(m, 0));
+                const float j = (float)S.satd[m] * 0.25f + lamS * ga_mode_bits(BS, C, cand_pack(m, 0));
                 if (j < j0) { j1 = j0; b1 = b0; j0 = j; b0 = m; }
                 else if (j < j1) { j1 = j; b1 = m; }
             }
@@ -709,7 +712,7 @@ kernel void k_analysis(constant GpBatch &B [[buffer(0)]], constant GpParams &P [
         float topJ[GP_MAXK];
         for (int k = 0; k < K; k++) { top[k] = -1; topJ[k] = GP_INF; }
         for (int i = 0; i < ncand; i++) {
-            const float j = S.satd[i] + lamS * mbits(S.cand[i]);
+            const float j = (float)S.satd[i] * 0.25f + lamS * ga_mode_bits(BS, C, S.cand[i]);
             if (j < topJ[K - 1]) {
                 int k = K - 1;
                 while (k > 0 && topJ[k - 1] > j) { topJ[k] = topJ[k - 1]; top[k] = top[k - 1]; k--; }
@@ -734,7 +737,7 @@ kernel void k_analysis(constant GpBatch &B [[buffer(0)]], constant GpParams &P [
             if (top[k] < 0) break;
             const int c = S.cand[top[k]];
             if (flat) {
-                const float J = 0.f + lambda * (flatR + mbits(c) + overhead);
+                const float J = 0.f + lambda * (flatR + ga_mode_bits(BS, C, c) + overhead);
                 if (J < bestJ) { bestJ = J; bestK = k; }
                 continue;
             }
@@ -743,7 +746,7 @@ kernel void k_analysis(constant GpBatch &B [[buffer(0)]], constant GpParams &P [
             // column) leaves nothing to transform: no distortion and an all-zero block's bits,
             // which is what the transform and the quantizer would arrive at
             if (e.resEnergy == 0.f) {
-                const float J = 0.f + lambda * (base_bits(e, 0) + mbits(c) + overhead);
+                const float J = 0.f + lambda * (base_bits(e, 0) + ga_mode_bits(BS, C, c) + overhead);
                 if (J < bestJ) { bestJ = J; bestK = k; }
                 continue;
             }
@@ -761,7 +764,7 @@ kernel void k_analysis(constant GpBatch &B [[buffer(0)]], constant GpParams &P [
             } else
 #endif
             warp_eval<W, H, NT>(S.res, S.tmp, qOf(S), e, o, lane, S.red, S.redi, ga_iscan(fwdM, txSz, AV1G_DCT_DCT));
-            const float J = o.D + lambda * (o.R + mbits(c) + overhead);
+            const float J = o.D + lambda * (o.R + ga_mode_bits(BS, C, c) + overhead);
             if (J < bestJ) { bestJ = J; bestK = k; }
         }
         // ---- tx-type search for the winner ----
@@ -775,7 +778,7 @@ kernel void k_analysis(constant GpBatch &B [[buffer(0)]], constant GpParams &P [
                 e.qm = av1g_qm(I.usingQm, I.qm[0], 0, txSz, t);
                 EvalOut o;
                 warp_eval<W, H, NT>(S.res, S.tmp, qOf(S), e, o, lane, S.red, S.redi, ga_iscan(fwdM, txSz, t));
-                const float J = o.D + lambda * (o.R + mbits(c) + overhead);
+                const float J = o.D + lambda * (o.R + ga_mode_bits(BS, C, c) + overhead);
                 if (J < bestJ) { bestJ = J; bestTx = t; }
             }
         }

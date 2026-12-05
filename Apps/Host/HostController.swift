@@ -40,8 +40,8 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         ProcessInfo.processInfo.environment["GLASSACT_TILE_ONLY"] == nil
     }
 
-    /// The Host's AV1 encoder (§4.6): Glass Act's own (`HybridRegionEncoder`), on macOS 27 with
-    /// an Apple-silicon GPU; elsewhere HEVC only. To switch back to libaom's (`AOMRegionEncoder`,
+    /// The Host's AV1 encoder (§4.6): Glass Act's own (`HybridRegionEncoder`), on Apple silicon;
+    /// elsewhere HEVC only. To switch back to libaom's (`AOMRegionEncoder`,
     /// kept in the package), make this `.libaom`.
     static let av1Encoder: HostVideoEncoders.AV1 = .glassAct
 

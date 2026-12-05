@@ -629,8 +629,8 @@ first negotiated codec whose encoder starts; START carries its id.
 - **Whose AV1** (`HostVideoEncoders`, `ViewerVideoDecoders`; the table
   below):
   - The Host's AV1 is Glass Act's own encoder (`HybridRegionEncoder`, the
-    hybrid), on macOS 27 with an Apple-silicon GPU. Elsewhere (macOS
-    14.4–26, Intel, a VM's GPU) the Host offers HEVC only. Its kernels
+    hybrid), on any Apple-silicon Mac (macOS 14.4+, MSL 3.1). Elsewhere
+    (Intel, a VM's GPU) the Host offers HEVC only. Its kernels
     compile once a process, every one of them, started at launch
     (`HybridRegionEncoder.prepare`; `AV1HybridEncoder.compileKernels`
     covers the analysis kernels the encoder would otherwise compile on a
@@ -700,7 +700,7 @@ first negotiated codec whose encoder starts; START carries its id.
   | Host ↓ · Viewer → | new, AV1 hardware | new, no AV1 hardware | released, AV1 hardware, opted in | AV1 off, or released without the hardware |
   |---|---|---|---|---|
   | new, Glass Act's encoder runs | Glass Act's AV1, VideoToolbox | Glass Act's AV1, Glass Act's decoder | Glass Act's AV1, VideoToolbox | HEVC |
-  | new, macOS 14.4–26 or Intel | HEVC | HEVC | HEVC | HEVC |
+  | new, Intel or a VM's GPU | HEVC | HEVC | HEVC | HEVC |
   | new, switched back to libaom | libaom's AV1, VideoToolbox | HEVC | libaom's AV1, VideoToolbox | HEVC |
   | released, Apple silicon (libaom) | libaom's AV1, VideoToolbox | HEVC | libaom's AV1, VideoToolbox | HEVC |
   | released, Intel | HEVC | HEVC | HEVC | HEVC |

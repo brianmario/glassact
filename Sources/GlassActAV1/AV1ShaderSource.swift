@@ -12,12 +12,10 @@ public import Metal
 /// compile error names the header it's in. System includes are dropped:
 /// `metal_stdlib` has the fixed-width integer types.
 ///
-/// MSL 4.1 (macOS 27, iPadOS 27) is required: it infers the address space
-/// of an unqualified pointer from its use, which is what lets av1core's C++
-/// compile as MSL nearly unchanged. Earlier versions (MSL 3.2 is the most
-/// macOS 15 has) need `thread`, `threadgroup` or `device` written on every
-/// pointer of the shared headers. The GPU encoder is therefore macOS 27+;
-/// older Hosts keep HEVC (DESIGN §4.6).
+/// MSL 3.1 (macOS 14.4+, iPadOS 27+) is used so the GPU encoder runs on all
+/// Apple-silicon Macs the Host supports (DESIGN §4.6). Every pointer and
+/// reference in the shared headers and shaders carries an explicit address
+/// space qualifier (or is templated over pointer type).
 ///
 /// The app's build also compiles them offline into metallibs, as a check: `scripts/build-rust
 /// --xcode --shaders`, with the same text, language version and math mode, where the Metal
@@ -96,14 +94,20 @@ public enum AV1ShaderSource {
     }
 
     /// A library of `main`'s kernels, compiled for `device`.
-    @available(macOS 27, iOS 27, *)
     public static func library(
         _ main: URL, device: any MTLDevice, includeDirectories: [URL] = defaultIncludeDirectories
     ) throws -> any MTLLibrary {
         let source = try assemble(main, includeDirectories: includeDirectories)
         let options = MTLCompileOptions()
-        options.mathMode = .safe  // the AV1 math is integer, but nothing here may be reassociated
-        options.languageVersion = .version4_1
+        // The AV1 math is integer, but nothing here may be reassociated.
+        if #available(macOS 15, iOS 18, *) {
+            options.mathMode = .safe
+        } else {
+            #if os(macOS)
+            options.fastMathEnabled = false
+            #endif
+        }
+        options.languageVersion = .version3_1
         do {
             return try device.makeLibrary(source: source, options: options)
         } catch {
@@ -170,7 +174,6 @@ public enum AV1Kernels: Sendable, Equatable {
     }()
 
     /// The library of `name`'s kernels (encoder, entropy, postfilter) for `device`.
-    @available(macOS 27, iOS 27, *)
     public func library(_ name: String, device: any MTLDevice) throws -> any MTLLibrary {
         switch self {
         case let .compiled(directory):

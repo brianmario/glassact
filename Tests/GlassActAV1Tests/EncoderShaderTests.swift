@@ -7,7 +7,6 @@ import Testing
 /// and each fits Metal's threadgroup memory.
 @Suite(.enabled(if: AV1ShaderSource.hasCapableGPU, "needs an Apple-silicon GPU (not a VM's paravirtual one)"))
 struct EncoderShaderTests {
-    @available(macOS 27, *)
     @Test func kernelsCompile() throws {
         let device = try #require(MTLCreateSystemDefaultDevice())
         let main = AV1ShaderSource.sourceRootForTests.appending(path: "GlassActAV1/Shaders/encoder.metal")
@@ -39,7 +38,6 @@ struct EncoderShaderTests {
     /// The analysis's matrix-unit forward DCT is chosen only by its start-up check: a mismatch
     /// (forced, one output's low bit) picks the old passes, and the encoder follows the cached
     /// check. (On this suite's GPUs the matrix path exists; whether it matches is the GPU's.)
-    @available(macOS 27, *)
     @Test func matrixUnitsNeedTheirCheck() throws {
         let device = try #require(MTLCreateSystemDefaultDevice())
         let main = AV1ShaderSource.sourceRootForTests.appending(path: "GlassActAV1/Shaders/encoder.metal")

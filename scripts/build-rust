@@ -106,7 +106,7 @@ has_metal() {
 }
 
 # The AV1 encoder's kernels as metallibs in `$1` (encoder, entropy, postfilter.metallib), compiled
-# as AV1ShaderSource.library compiles them at run time: MSL 4.1, safe math, the quoted includes
+# as AV1ShaderSource.library compiles them at run time: MSL 3.1, safe math, the quoted includes
 # from the three source directories and the encoder's derived tables (rust/av1's tables_msl
 # example writes the av1enc_tables.h the runtime makes), system includes empty (the runtime drops
 # them: metal_stdlib has the fixed-width types). Skipped when no input changed.
@@ -123,10 +123,10 @@ build_metallibs() {
         -- "$work/gen/av1enc_tables.h.$$"
     install_lib "$work/gen/av1enc_tables.h.$$" "$work/gen/av1enc_tables.h"
     rm -f "$work/gen/av1enc_tables.h.$$"
-    # (macOS 27.0: MSL 4.1's first, so one build loads on every macOS the encoder runs on. The
+    # (macOS 14.4: MSL 3.1, so one build loads on every macOS the encoder runs on. The
     # warnings off are the runtime compile's too, which shows none: av1core's tables' braces,
     # dev_tx.h's divisions in loops of 0 tiles, k_inter.h's threadgroup count set before a barrier)
-    flags="-std=metal4.1 -fmetal-math-mode=safe -mmacosx-version-min=27.0 -Wno-missing-braces -Wno-division-by-zero -Wno-sometimes-uninitialized"
+    flags="-std=metal3.1 -fmetal-math-mode=safe -mmacosx-version-min=14.4 -Wno-missing-braces -Wno-division-by-zero -Wno-sometimes-uninitialized"
     # (--metallib-debug: debug info for Xcode's shader profiler; line tables don't change the code)
     [ -n "$debug" ] && flags="$flags -gline-tables-only -frecord-sources -Wno-unused-function"
     stamp=$({
@@ -153,7 +153,7 @@ build_metallibs() {
             # it embeds: Xcode 27's shader profiler stops on a kernel whose lines span include files
             # (an out-of-range selection in its source editor)
             # shellcheck disable=SC2086
-            xcrun -sdk macosx metal -E -P -std=metal4.1 -isystem "$work/sys" \
+            xcrun -sdk macosx metal -E -P -std=metal3.1 -isystem "$work/sys" \
                 -I "$root/Sources/AV1Core/include" -I "$root/Sources/AV1Encoder/include" \
                 -I "$root/Sources/GlassActAV1/Shaders" -I "$work/gen" "$src" -o "$dest/$m.metal"
             src="$dest/$m.metal"

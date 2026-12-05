@@ -13,7 +13,6 @@ import Testing
 /// `av1seq --vt-decode` also checks the output sample for sample (BENCHMARKS "the hybrid's
 /// streams on VideoToolbox's AV1 decoder").
 @Suite struct VideoToolboxDecodeTests {
-    @available(macOS 27, *)
     @Test(.enabled(if: VTRegionDecoder.canDecodeAV1), arguments: [(1280, 720, 80), (5120, 2880, 80), (333, 201, 120)])
     func hybridStreamsDecodeOnVideoToolbox(width: Int, height: Int, qindex: Int) throws {
         let device = try #require(MTLCreateSystemDefaultDevice())

@@ -23,7 +23,6 @@ public import Metal
 ///   runs on the CPU), and so does what follows it, so that a picture's
 ///   filters are one command buffer (two when a changed search copies 64×64s
 ///   meanwhile).
-@available(macOS 27, iOS 27, *)
 public final class AV1MetalPostfilter: @unchecked Sendable {
     public enum Failure: Error, CustomStringConvertible {
         case metal(String)

@@ -95,7 +95,7 @@ public enum VideoCodec {
     /// Reserved: 2 = H.264. Do not reuse.
     public static let reservedH264: UInt8 = 2
     /// AV1, for a Viewer that opts in: from Glass Act's own encoder (the
-    /// hybrid, macOS 27 Hosts with an Apple-silicon GPU), or libaom's in
+    /// hybrid, Hosts with an Apple-silicon GPU), or libaom's in
     /// older releases; the same id for both (§4.6 has the pairings). The
     /// config record is the ISO `av1C` box.
     public static let av1: UInt8 = 3

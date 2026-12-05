@@ -109,7 +109,7 @@ let package = Package(
             swiftSettings: strictLibrary
         ),
         // The hybrid as a video region encoder (VideoRegionEncoder) with bitrate targeting: the
-        // Host's AV1 (macOS 27+, an Apple-silicon GPU), and the Host's choice of video encoders
+        // Host's AV1 (macOS 14.4+, an Apple-silicon GPU), and the Host's choice of video encoders
         // (HostVideoEncoders, libaom kept behind it). macOS only: in no product the iPad Viewer links.
         .target(
             name: "GlassActHybridVideo",

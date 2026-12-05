@@ -14,7 +14,6 @@ import libaom
 @Suite(.enabled(if: AV1ShaderSource.hasCapableGPU && glassact_aom_available() != 0,
                 "needs an Apple-silicon GPU (not a VM's paravirtual one) and libaom (arm64)"))
 struct HybridEncoderTests {
-    @available(macOS 27, *)
     @Test(.serialized, arguments: [(333, 201, 40, -1), (1280, 720, 120, 2), (1280, 720, 200, 1)])
     func streamsDecodeToTheirPictures(width: Int, height: Int, qindex: Int, tilesLog2: Int) throws {
         let device = try #require(MTLCreateSystemDefaultDevice())
@@ -54,7 +53,6 @@ extension HybridEncoderTests {
     /// changed, on a deblocked frame that must be exact everywhere: an early
     /// version re-filtered samples next to the changed area twice, which only
     /// showed when a later picture's new presets reran CDEF there).
-    @available(macOS 27, *)
     @Test func regionFilteringStaysExactAcrossPresetChanges() throws {
         let device = try #require(MTLCreateSystemDefaultDevice())
         let (width, height) = (1280, 720)
@@ -101,7 +99,6 @@ extension HybridEncoderTests {
     /// Kept analysis is the analysis: a sequence where only a little moves
     /// (a caret blinking, a word typed, a region scrolled) codes every picture
     /// exactly as an encoder that analyzes everything does.
-    @available(macOS 27, *)
     @Test(arguments: [(1280, 720, 2), (333, 201, -1)])
     func reusedAnalysisCodesAsFreshAnalysis(width: Int, height: Int, tilesLog2: Int) throws {
         let device = try #require(MTLCreateSystemDefaultDevice())
@@ -144,7 +141,6 @@ extension HybridEncoderTests {
     /// (each of which the next frame references), with scrolled 64×64s copied at their shift,
     /// unchanged ones copied as they are, and searched blocks predicted with a residual. With an
     /// `interPreset`, inter frames analyze fewer block shapes than the key frame.
-    @available(macOS 27, *)
     @Test(.serialized, arguments: [(1280, 720, 80, 2, nil), (333, 201, 120, -1, AV1MetalEncoder.Preset.turbo2)])
     func interStreamsDecodeToTheirPictures(width: Int, height: Int, qindex: Int, tilesLog2: Int,
                                            interPreset: AV1MetalEncoder.Preset?) throws {
@@ -217,7 +213,6 @@ extension HybridEncoderTests {
     /// scrolled), each picture mostly new against the one before. Every picture after the first
     /// two copies the one before that from GOLDEN_FRAME, and the stream decodes in libaom to
     /// exactly the pictures the encoder reports.
-    @available(macOS 27, *)
     @Test(.serialized, arguments: [(1280, 720, 80, 2), (333, 201, 120, -1)])
     func goldenFramesDecodeToTheirPictures(width: Int, height: Int, qindex: Int, tilesLog2: Int) throws {
         let device = try #require(MTLCreateSystemDefaultDevice())
@@ -282,7 +277,6 @@ extension HybridEncoderTests {
     /// can give it copies), and the stream decodes in libaom to exactly the pictures the encoder
     /// reports. With one long-term picture (GOLDEN_FRAME is the screen before the last one), a
     /// cycle of four copies almost nothing from it.
-    @available(macOS 27, *)
     @Test(.serialized, arguments: [(1280, 720, 80, 2, 4), (333, 201, 120, -1, 3), (1280, 720, 80, 2, 1)])
     func longTermReferencesDecodeToTheirPictures(width: Int, height: Int, qindex: Int, tilesLog2: Int, longTerm: Int) throws {
         let device = try #require(MTLCreateSystemDefaultDevice())
@@ -334,7 +328,6 @@ extension HybridEncoderTests {
     /// pictures (the same one again, keeping its tiles; a photo after it, which doesn't copy and
     /// is filtered whole; then the text again, partly changed) and as a stream, whose inter frames
     /// reference the copying key frame.
-    @available(macOS 27, *)
     @Test(.serialized, arguments: [false, true])
     func intraBlockCopyFramesDecodeToTheirPictures(stream: Bool) throws {
         let device = try #require(MTLCreateSystemDefaultDevice())
@@ -398,7 +391,6 @@ extension HybridEncoderTests {
     /// read on a thread of its own: a stream that stops early (here its fifth picture can't be
     /// had) must release the analyses already committed behind filters that won't come, and the
     /// next stream on the same encoder codes as it would on a fresh one.
-    @available(macOS 27, *)
     @Test func aStreamThatStopsEarlyLeavesTheEncoderAsNew() throws {
         struct Stop: Error {}
         let device = try #require(MTLCreateSystemDefaultDevice())
@@ -443,7 +435,6 @@ extension HybridEncoderTests {
     /// Learned pruning (on in pictures of 2,000 superblocks and up) changes the
     /// analysis, and the streams stay the decoder's pictures; kept analysis is
     /// still the analysis (each cell's skips depend only on its own superblock).
-    @available(macOS 27, *)
     @Test func learnedPruningKeepsStreamsExact() throws {
         let device = try #require(MTLCreateSystemDefaultDevice())
         let (width, height) = (4096, 2048)  // 2,048 superblocks
@@ -486,7 +477,6 @@ extension HybridEncoderTests {
     /// and kept analysis and kept tiles stay right when a superblock's qindex
     /// changes and its source doesn't: a reusing encoder codes what a fresh
     /// one does.
-    @available(macOS 27, *)
     @Test func deltaQKeepsStreamsExact() throws {
         let device = try #require(MTLCreateSystemDefaultDevice())
         let (width, height) = (1280, 720)
@@ -521,7 +511,6 @@ extension HybridEncoderTests {
 
     /// RDOQ in each form (contrast-gated, the default; every block; in the tx type trials) changes
     /// the levels, and libaom decodes what the encoder reconstructed.
-    @available(macOS 27, *)
     @Test func rdoqKeepsStreamsExact() throws {
         let device = try #require(MTLCreateSystemDefaultDevice())
         let (width, height) = (1280, 720)
@@ -557,7 +546,6 @@ extension HybridEncoderTests {
     /// A stream whose motion searches run ahead of the filters in front of them, in a command
     /// buffer of their own (`splitsMotion`), has the bytes of one whose analyses run whole behind
     /// them: moving and new content, with kept analysis between them.
-    @available(macOS 27, *)
     @Test func motionSearchAheadOfTheFiltersKeepsTheBytes() throws {
         let device = try #require(MTLCreateSystemDefaultDevice())
         let (width, height) = (640, 384)
@@ -598,7 +586,6 @@ extension HybridEncoderTests {
     /// no blocks predicted), two in a row and then searches one, two pictures late (the scene's
     /// return is seen at the third search after it), the search switched frame by frame; libaom
     /// decodes the stream in order to exactly the pictures the encoder reports.
-    @available(macOS 27, *)
     @Test func motionSkipMixesSearchedAndSkippedFramesExactly() throws {
         let device = try #require(MTLCreateSystemDefaultDevice())
         let (width, height) = (640, 384)
@@ -668,7 +655,6 @@ extension HybridEncoderTests {
     /// filters' output is the buffers the next picture is reconstructed into: the closed loop must
     /// not predict from what it has overwritten (a page scrolled down reads above itself; a key
     /// frame finer than its inter frames puts only the key frame there).
-    @available(macOS 27, *)
     @Test(.serialized, arguments: [(1280, 720, 24, 0), (1280, 720, 44, -16), (333, 201, 16, 0), (1280, 720, 80, 0)])
     func aStreamWithoutItsPicturesHasTheSameBytes(width: Int, height: Int, qindex: Int, keyDelta: Int) throws {
         let device = try #require(MTLCreateSystemDefaultDevice())
@@ -723,7 +709,6 @@ extension HybridEncoderTests {
     /// given one, and the stream (a screen typed into, another screen, then the first again, which
     /// copies the key frame from GOLDEN_FRAME) decodes in libaom to exactly the pictures the
     /// encoder reports. Finer, the key frame comes out closer to its picture than at the given qindex.
-    @available(macOS 27, *)
     @Test(.serialized, arguments: [(1280, 720, 120, -40, 2), (333, 201, 20, -48, -1), (1280, 720, 80, 16, 1)])
     func keyFramesAtTheirOwnQindexDecodeToTheirPictures(width: Int, height: Int, qindex: Int, delta: Int, tilesLog2: Int) throws {
         let device = try #require(MTLCreateSystemDefaultDevice())
@@ -784,7 +769,6 @@ extension HybridEncoderTests {
     /// the stream in order to exactly the pictures the encoder reports. An effort that changes
     /// nothing codes the stream without one, byte for byte. `runShapeMask` changes a run's
     /// pictures from its second on, and no other; `runModeEps` none before then either.
-    @available(macOS 27, *)
     @Test func newPictureEffortMixesFastAndNormalPicturesExactly() throws {
         let device = try #require(MTLCreateSystemDefaultDevice())
         let (width, height) = (640, 384)
@@ -892,7 +876,6 @@ extension HybridEncoderTests {
     /// pictures before the run and its first (whose picture before isn't mostly new) code as
     /// without it, byte for byte; the run's later pictures don't; every frame decodes in libaom to
     /// exactly the encoder's pictures.
-    @available(macOS 27, *)
     @Test func motionSeedChangesOnlyARunsLaterPicturesAndDecodesExactly() throws {
         let device = try #require(MTLCreateSystemDefaultDevice())
         let (width, height) = (640, 384)
@@ -950,7 +933,6 @@ extension HybridEncoderTests {
     /// inter frame's blocks are intra), over the whole picture to its right and bottom edges.
     /// Palettes are chosen in the key frame and in inter frames, some past the picture's edge, and
     /// the stream decodes in libaom to exactly the pictures the encoder reports.
-    @available(macOS 27, *)
     @Test(.serialized, arguments: [(333, 201, 160, -1), (1280, 720, 120, 2)])
     func paletteStreamsDecodeToTheirPictures(width: Int, height: Int, qindex: Int, tilesLog2: Int) throws {
         let device = try #require(MTLCreateSystemDefaultDevice())

@@ -13,7 +13,6 @@ import libaom
                 "needs an Apple-silicon GPU (not a VM's paravirtual one) and libaom (arm64)"))
 struct HybridStreamTests {
     /// Pictures that copy, scroll and change: rows of a few values, shifted and edited.
-    @available(macOS 27, *)
     static func pictures(_ n: Int, width: Int, height: Int, seed: UInt64) -> [AV1HybridEncoder.Picture] {
         var rng = SplitMix64(seed: seed)
         var base = PartitionTests.Picture(width: width, height: height)
@@ -27,7 +26,6 @@ struct HybridStreamTests {
         }
     }
 
-    @available(macOS 27, *)
     final class Collected: @unchecked Sendable {
         let lock = NSLock()
         let ready = DispatchSemaphore(value: 0)
@@ -36,7 +34,6 @@ struct HybridStreamTests {
 
     /// Pictures pushed one at a time (each once the one before is out) or all at once give the
     /// bytes `encode(count:)` gives, and every frame comes out without a picture after it.
-    @available(macOS 27, *)
     @Test(.serialized, arguments: [(640, 360, 80), (333, 201, 120)])
     func theBytesDontDependOnWhenPicturesArrive(width: Int, height: Int, qindex: Int) throws {
         let device = try #require(MTLCreateSystemDefaultDevice())
@@ -70,7 +67,6 @@ struct HybridStreamTests {
     /// holds) give the bytes of copying them whole: scrolls and edits, sizes with partial 64×64s,
     /// two screens in turn (GOLDEN_FRAME), a key frame on demand, 4:4:4, and pictures with the
     /// Host's change maps.
-    @available(macOS 27, *)
     @Test(.serialized, arguments: [(640, 360, false), (333, 201, false), (333, 201, true)])
     func sourcesUpdatedInPlaceGiveTheSameBytes(width: Int, height: Int, chroma444: Bool) throws {
         let device = try #require(MTLCreateSystemDefaultDevice())
@@ -144,7 +140,6 @@ struct HybridStreamTests {
     /// stream decodes exactly through it, its sequence header is the first key frame's (a
     /// Viewer gets that one only, with the stream's start), and the rate hook sees each picture
     /// as it will be coded.
-    @available(macOS 27, *)
     @Test func aKeyFrameOnDemandStartsTheStreamOverInPlace() throws {
         let device = try #require(MTLCreateSystemDefaultDevice())
         let encoder = try AV1HybridEncoder(device: device)
@@ -199,7 +194,6 @@ struct HybridStreamTests {
     /// Two screens in turn (A A B B A A …), each picture with edits of its own: from the first
     /// return, inter frames copy the other screen's last state through GOLDEN_FRAME. `salt` makes
     /// another pair of screens.
-    @available(macOS 27, *)
     static func screensInTurn(_ n: Int, width: Int, height: Int, salt: Int, seed: UInt64) -> [AV1HybridEncoder.Picture] {
         var rng = SplitMix64(seed: seed)
         var screens = [PartitionTests.Picture(width: width, height: height), PartitionTests.Picture(width: width, height: height)]
@@ -222,7 +216,6 @@ struct HybridStreamTests {
     /// be the encoder's own reconstruction, sample for sample in all three planes. A frame that
     /// predicted from a picture before the first (a reference slot the decoder never filled)
     /// wouldn't be.
-    @available(macOS 27, *)
     static func expectDecodesExactly(_ frames: ArraySlice<AV1HybridEncoder.Frame>, width: Int, height: Int,
                                      _ what: String) throws {
         let decoder = try #require(glassact_aom_dec_create(1))
@@ -245,7 +238,6 @@ struct HybridStreamTests {
     /// start of everything after it — a decoder rebuilt there decodes every later frame exactly —
     /// and so is a new stream's first frame (a region's START) on the encoder the last region
     /// used: no picture of the earlier stream, in any slot, is reachable from it.
-    @available(macOS 27, *)
     @Test func nothingAfterAKeyFrameReachesBackPastIt() throws {
         let device = try #require(MTLCreateSystemDefaultDevice())
         let encoder = try AV1HybridEncoder(device: device)
@@ -296,7 +288,6 @@ struct HybridStreamTests {
     /// output, in order — those before it their frames, it and every one after it a failure —
     /// the stream ends without waiting on a gate that won't open, and the next stream starts with
     /// a key frame that a new decoder decodes exactly from.
-    @available(macOS 27, *)
     @Test func aPictureThatFailsFailsTheRestOfItsStreamInOrder() throws {
         let device = try #require(MTLCreateSystemDefaultDevice())
         let encoder = try AV1HybridEncoder(device: device)

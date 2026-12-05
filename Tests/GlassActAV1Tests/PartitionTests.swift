@@ -51,7 +51,6 @@ struct PartitionTests {
     /// (`AV1MetalEncoder.Readout`): partitions read after the next pictures' analyses have run,
     /// and overwritten the analysis's buffers, are those read one picture at a time. With kept
     /// analysis, three pictures, so that the third reuses the first's readout.
-    @available(macOS 27, *)
     @Test func aPartitionReadAfterTheNextAnalysisIsTheSame() throws {
         let device = try #require(MTLCreateSystemDefaultDevice())
         let (width, height) = (640, 360)
@@ -100,7 +99,6 @@ struct PartitionTests {
     /// means, rounded, which the GPU makes (k_chroma420), past an odd width or height from the
     /// last column and row: the partition and the analysis's padded chroma are those of the same
     /// picture given as 4:2:0 with those means, and the partition carries the full chroma, padded.
-    @available(macOS 27, *)
     @Test(arguments: [(333, 201), (640, 360), (65, 33)])
     func a444PictureIsAnalyzedOnItsChromasMeans(width: Int, height: Int) throws {
         let device = try #require(MTLCreateSystemDefaultDevice())
@@ -143,7 +141,6 @@ struct PartitionTests {
         }
     }
 
-    @available(macOS 27, *)
     @Test(arguments: [(333, 201), (1280, 720)])
     func partitionIsLegalAndSensible(width: Int, height: Int) throws {
         let device = try #require(MTLCreateSystemDefaultDevice())

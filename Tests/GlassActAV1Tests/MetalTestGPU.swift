@@ -19,7 +19,6 @@ struct MetalTestGPU {
 
     /// Compiles `Shaders/<shader>`; nil (with the compiler's message
     /// recorded) if it doesn't.
-    @available(macOS 27, *)
     static func make(shader: String) throws -> MetalTestGPU? {
         let device = try #require(MTLCreateSystemDefaultDevice())
         let main = URL(filePath: #filePath).deletingLastPathComponent().appending(path: "Shaders/\(shader)")

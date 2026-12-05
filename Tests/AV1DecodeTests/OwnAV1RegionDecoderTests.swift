@@ -37,7 +37,6 @@ struct OwnAV1RegionDecoderTests {
 
     /// Pictures that copy, scroll and change: rows of a few values, shifted and edited, with
     /// chroma that varies.
-    @available(macOS 27, *)
     static func pictures(_ n: Int, width: Int, height: Int, seed: UInt64) -> [AV1HybridEncoder.Picture] {
         var rng = SplitMix64(seed: seed)
         let (cw, ch) = ((width + 1) / 2, (height + 1) / 2)
@@ -61,7 +60,6 @@ struct OwnAV1RegionDecoderTests {
 
     /// A 4:4:4 picture: a title bar, coloured glyphs sample by sample, one-sample colour stripes,
     /// a gradient whose chroma follows luma.
-    @available(macOS 27, *)
     static func picture444(width: Int, height: Int, seed: UInt64) -> AV1HybridEncoder.Picture {
         var rng = SplitMix64(seed: seed)
         let n = width * height
@@ -85,7 +83,6 @@ struct OwnAV1RegionDecoderTests {
         return AV1HybridEncoder.Picture(y: y, u: u, v: v, width: width, height: height, chroma444: true)
     }
 
-    @available(macOS 27, *)
     static func encoder(interFrames: Bool) throws -> AV1HybridEncoder {
         let device = try #require(MTLCreateSystemDefaultDevice())
         let e = try AV1HybridEncoder(device: device)
@@ -94,14 +91,12 @@ struct OwnAV1RegionDecoderTests {
         return e
     }
 
-    @available(macOS 27, *)
     static func frames(_ e: AV1HybridEncoder, _ pictures: [AV1HybridEncoder.Picture], qindex: Int) throws -> [AV1HybridEncoder.Frame] {
         var out: [AV1HybridEncoder.Frame] = []
         try e.encode(count: pictures.count, qindex: qindex, picture: { pictures[$0] }, output: { _, f in out.append(f) })
         return out
     }
 
-    @available(macOS 27, *)
     static func isKey(_ f: AV1HybridEncoder.Frame) -> Bool { f.params.frame_type != UInt8(AV1G_FRAME_INTER) }
 
     /// The shown picture's planes, cropped.
@@ -119,7 +114,6 @@ struct OwnAV1RegionDecoderTests {
     }
 
     /// Decodes `f` into `d`: whether it was shown, and its BGRA (tight rows).
-    @available(macOS 27, *)
     @discardableResult
     static func decode(_ d: OwnAV1RegionDecoder, _ f: AV1HybridEncoder.Frame, width: Int, height: Int,
                        obu: [UInt8]? = nil) -> (Bool, [UInt8]) {
@@ -130,7 +124,6 @@ struct OwnAV1RegionDecoderTests {
         return (ok, bgra)
     }
 
-    @available(macOS 27, *)
     @Test(.enabled(if: AV1ShaderSource.hasCapableGPU, "needs an Apple-silicon GPU (the hybrid encoder)"),
           arguments: [(640, 360), (334, 202)])
     func keyAndInterFramesDecodeToTheEncodersPictures(width: Int, height: Int) throws {
@@ -148,7 +141,6 @@ struct OwnAV1RegionDecoderTests {
         #expect(d.stats.framesShown == frames.count && d.stats.keyFramesShown == 1 && d.stats.failures == 0)
     }
 
-    @available(macOS 27, *)
     @Test(.enabled(if: AV1ShaderSource.hasCapableGPU, "needs an Apple-silicon GPU (the hybrid encoder)"))
     func damageFailsUntilTheNextKeyFrame() throws {
         let (width, height) = (448, 256)
@@ -194,7 +186,6 @@ struct OwnAV1RegionDecoderTests {
         #expect(d.stats.failures >= 4)
     }
 
-    @available(macOS 27, *)
     @Test(.enabled(if: AV1ShaderSource.hasCapableGPU, "needs an Apple-silicon GPU (the hybrid encoder)"))
     func aStreamLargerThanTheRegionIsRefused() throws {
         let e = try Self.encoder(interFrames: true)
@@ -212,7 +203,6 @@ struct OwnAV1RegionDecoderTests {
         #expect(!Self.decode(d, frames[0], width: 704, height: 360).0)
     }
 
-    @available(macOS 27, *)
     @Test(.enabled(if: AV1ShaderSource.hasCapableGPU, "needs an Apple-silicon GPU (the hybrid encoder)"),
           arguments: [(640, 360), (333, 201), (96, 64), (17, 9)])
     func chroma444KeyFramesDecodeExactly(width: Int, height: Int) throws {
@@ -234,7 +224,6 @@ struct OwnAV1RegionDecoderTests {
     /// A 4:4:4 stream (the hybrid's 4:4:4 inter frames): every key and inter frame (copies at odd
     /// shifts, coded changes, one-sample colour stripes) is the encoder's picture, shown in the
     /// colours the stream signals; damage fails until the next stream's key frame.
-    @available(macOS 27, *)
     @Test(.enabled(if: AV1ShaderSource.hasCapableGPU, "needs an Apple-silicon GPU (the hybrid encoder)"),
           arguments: [(640, 360), (333, 201)])
     func chroma444InterFramesDecodeExactly(width: Int, height: Int) throws {
@@ -316,7 +305,6 @@ struct OwnAV1RegionDecoderTests {
         #expect(worst <= 2, "matrix \(mc), \(full ? "full" : "video") range, \(c444 ? "4:4:4" : "4:2:0"): off by up to \(worst)")
     }
 
-    @available(macOS 27, *)
     @Test(.enabled(if: AV1ShaderSource.hasCapableGPU, "needs an Apple-silicon GPU (the hybrid encoder)"))
     func theConversionIsTheOneTheStreamSignals() throws {
         // a stream (BT.709, full range), 4:2:0 stills (BT.601), at an even and an odd size
@@ -342,7 +330,6 @@ struct OwnAV1RegionDecoderTests {
     /// Smooth content (periods of 40 to 100 samples of the region, so the half size loses little of
     /// it), sampled at the centres of a `width` × `height` picture of a `region`-sized one, as a
     /// scaled picture's samples sit: the same content at any size.
-    @available(macOS 27, *)
     static func smooth(width: Int, height: Int, region: (Int, Int), frame: Int, chroma444: Bool = false) -> AV1HybridEncoder.Picture {
         func plane(_ w: Int, _ h: Int, _ f: (Double, Double) -> Double) -> [UInt8] {
             var out = [UInt8](repeating: 0, count: w * h)
@@ -384,7 +371,6 @@ struct OwnAV1RegionDecoderTests {
     /// makes it (4:2:0 planes much closer: they're converted as a full-size frame's are, where the
     /// BGRA paths scale up vImage's chroma upsampling at the coded size); Glass Act's BGRA path
     /// shows nearly vImage's picture; alpha is opaque.
-    @available(macOS 27, *)
     @Test(.enabled(if: AV1ShaderSource.hasCapableGPU, "needs an Apple-silicon GPU (the hybrid encoder)"),
           arguments: [(640, 360, false), (642, 362, false), (643, 361, false), (70, 41, false), (642, 361, true)])
     func reducedFramesAreScaledUpToTheRegion(width: Int, height: Int, chroma444: Bool) throws {
@@ -446,7 +432,6 @@ struct OwnAV1RegionDecoderTests {
     /// One region's decoder through reduced streams of each chroma format in turn (a key frame may
     /// bring a new sequence header): the 4:4:4 one needs twice the 4:2:0 one's planes, and gets
     /// them (run under AddressSanitizer: an overrun would pass unseen otherwise).
-    @available(macOS 27, *)
     @Test(.enabled(if: AV1ShaderSource.hasCapableGPU, "needs an Apple-silicon GPU (the hybrid encoder)"))
     func reducedStreamsOfEitherChromaFormatInTurn() throws {
         let (width, height) = (642, 361)
@@ -473,7 +458,6 @@ struct OwnAV1RegionDecoderTests {
     }
 
     /// A flat reduced frame comes out flat at the region's size, in its colour.
-    @available(macOS 27, *)
     @Test(.enabled(if: AV1ShaderSource.hasCapableGPU, "needs an Apple-silicon GPU (the hybrid encoder)"),
           arguments: [(640, 360), (643, 361)])
     func aFlatReducedFrameStaysFlat(width: Int, height: Int) throws {

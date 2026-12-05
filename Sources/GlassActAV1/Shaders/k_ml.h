@@ -71,6 +71,8 @@ static inline void ga_ml_sums_clear(thread MlSums &m) {
     for (int k = 0; k < ML_OB; k++) m.ob[k] = 0;
 }
 
+static inline float ga_ml_log(float v, float st2) { return log(1.f + max(v, 0.f) / st2); }
+
 // A node's features (ML_STRIDE floats) from its sums: log variance, the quadrants' least and
 // greatest variance, horizontal and vertical activity, log distinct values, log range and the
 // activity's direction, then (with the mode model) the orientations as shares.
@@ -86,17 +88,37 @@ static inline void ga_ml_features(thread const MlSums &m, int n, float st2, bool
     for (int k = 0; k < 8; k++) distinct += popcount(m.bits[k]);
     const float dx = (float)m.dx / (a - (float)n), dy = (float)m.dy / (a - (float)n);
     const float range = (float)(m.hi - m.lo);
-    auto l = [&](float v) { return log(1.f + max(v, 0.f) / st2); };
-    out[0] = l(var);
-    out[1] = l(qmin);
-    out[2] = l(qmax);
+    out[0] = ga_ml_log(var, st2);
+    out[1] = ga_ml_log(qmin, st2);
+    out[2] = ga_ml_log(qmax, st2);
     out[3] = log(1.f + dx * dx / st2);
     out[4] = log(1.f + dy * dy / st2);
     out[5] = log((float)distinct);
-    out[6] = l(range * range);
+    out[6] = ga_ml_log(range * range, st2);
     out[7] = fabs(log((dx + 0.5f) / (dy + 0.5f)));
     if (!orientations) return;  // only the mode model reads them
     for (int k = 0; k < ML_OB; k++) out[ML_PF + k] = m.total > 0 ? (float)m.ob[k] / (float)m.total : 0.f;
+}
+
+struct MlNode { uint s1, s2, bits[8], lo, hi, dx, dy, ob[ML_OB], total; };
+
+static inline void ga_ml_keep_node(threadgroup MlNode &o, thread const MlSums &m) {
+    o.s1 = m.s1;
+    o.s2 = m.s2;
+    for (int b = 0; b < 8; b++) o.bits[b] = m.bits[b];
+    o.lo = m.lo;
+    o.hi = m.hi;
+    o.dx = m.dx;
+    o.dy = m.dy;
+    for (int b = 0; b < ML_OB; b++) o.ob[b] = m.ob[b];
+    o.total = m.total;
+}
+
+// a level's node index among the 21 above the cells, from SB coordinates
+static inline int ga_ml_upper(int l, int x, int y) {
+    const int base = l == 1 ? 0 : l == 2 ? 16 : 20;
+    const int per = 8 >> l;
+    return base + (y >> (3 + l)) * per + (x >> (3 + l));
 }
 
 // The smallest node level (0: 8x8 ... 3: 64x64) holding both of two adjacent SB coordinates a
@@ -128,20 +150,7 @@ kernel void k_ml_stats(constant GpBatch &B [[buffer(0)]], device float *stats [[
     // the sums of the 84 nodes below the SB (cells, then 16, 4) that a parent reads (a node's
     // quadrants are its children's own sums, so they aren't kept: less threadgroup memory, more
     // threadgroups a core), and the seams of the 21 above the cells
-    struct MlNode { uint s1, s2, bits[8], lo, hi, dx, dy, ob[ML_OB], total; };
     threadgroup MlNode sums[84];
-    auto keepNode = [&](int i, thread const MlSums &m) {
-        threadgroup MlNode &o = sums[i];
-        o.s1 = m.s1;
-        o.s2 = m.s2;
-        for (int b = 0; b < 8; b++) o.bits[b] = m.bits[b];
-        o.lo = m.lo;
-        o.hi = m.hi;
-        o.dx = m.dx;
-        o.dy = m.dy;
-        for (int b = 0; b < ML_OB; b++) o.ob[b] = m.ob[b];
-        o.total = m.total;
-    };
     threadgroup atomic_uint seam[21][2 + ML_OB + 1];  // dx, dy, the bins, their total
     const bool orientations = I.mlModes != nullptr;
     const int sbx = (int)sb % I.sbCols * 64, sby = (int)sb / I.sbCols * 64, sp = I.spitch[0];
@@ -150,8 +159,6 @@ kernel void k_ml_stats(constant GpBatch &B [[buffer(0)]], device float *stats [[
         for (int k = 0; k < 2 + ML_OB + 1; k++) atomic_store_explicit(&seam[t][k], 0u, memory_order_relaxed);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const int first[4] = {0, 64, 80, 84};
-    // a level's node index among the 21 above the cells, from SB coordinates
-    auto upper = [&](int l, int x, int y) { const int per = 8 >> l; return first[l] - 64 + (y >> (3 + l)) * per + (x >> (3 + l)); };
     // only whole nodes inside the visible picture count (their samples may still be read)
     const int vw = I.W - sbx, vh = I.H - sby;
     {
@@ -182,13 +189,13 @@ kernel void k_ml_stats(constant GpBatch &B [[buffer(0)]], device float *stats [[
                     const uint d = (uint)abs((int)row[c + 1] - (int)v);
                     const int l = c == 7 ? px7 : 0;
                     if (l == 0) m.dx += d;
-                    else if (d) atomic_fetch_add_explicit(&seam[upper(l, x, y)][0], d, memory_order_relaxed);
+                    else if (d) atomic_fetch_add_explicit(&seam[ga_ml_upper(l, x, y)][0], d, memory_order_relaxed);
                 }
                 if (y < 63 && y + 1 < vh) {
                     const uint d = (uint)abs((int)row[c + sp] - (int)v);
                     const int l = r == 7 ? py7 : 0;
                     if (l == 0) m.dy += d;
-                    else if (d) atomic_fetch_add_explicit(&seam[upper(l, x, y)][1], d, memory_order_relaxed);
+                    else if (d) atomic_fetch_add_explicit(&seam[ga_ml_upper(l, x, y)][1], d, memory_order_relaxed);
                 }
                 if (orientations && x + 1 < vw && y + 1 < vh) {
                     const int l = max(c == 0 ? ix0 : c == 7 ? ix7 : 0, ly);
@@ -198,8 +205,8 @@ kernel void k_ml_stats(constant GpBatch &B [[buffer(0)]], device float *stats [[
                         m.ob[k] += mag;
                         m.total += mag;
                     } else if (mag) {
-                        atomic_fetch_add_explicit(&seam[upper(l, x, y)][2 + k], mag, memory_order_relaxed);
-                        atomic_fetch_add_explicit(&seam[upper(l, x, y)][2 + ML_OB], mag, memory_order_relaxed);
+                        atomic_fetch_add_explicit(&seam[ga_ml_upper(l, x, y)][2 + k], mag, memory_order_relaxed);
+                        atomic_fetch_add_explicit(&seam[ga_ml_upper(l, x, y)][2 + ML_OB], mag, memory_order_relaxed);
                     }
                 }
             }
@@ -208,7 +215,7 @@ kernel void k_ml_stats(constant GpBatch &B [[buffer(0)]], device float *stats [[
         }
         m.s1 = m.q1[0] + m.q1[1] + m.q1[2] + m.q1[3];
         m.s2 = m.q2[0] + m.q2[1] + m.q2[2] + m.q2[3];
-        keepNode((int)t, m);
+        ga_ml_keep_node(sums[(int)t], m);
         if (sbx + cx + 8 <= I.W / 8 * 8 && sby + cy + 8 <= I.H / 8 * 8)
             ga_ml_features(m, 8, st2, orientations, stats + bases[0] + ((sby + cy) / 8 * (I.W / 8) + (sbx + cx) / 8) * ML_STRIDE);
     }
@@ -239,7 +246,7 @@ kernel void k_ml_stats(constant GpBatch &B [[buffer(0)]], device float *stats [[
             m.dy += atomic_load_explicit(&seam[i][1], memory_order_relaxed);
             for (int b = 0; b < ML_OB; b++) m.ob[b] += atomic_load_explicit(&seam[i][2 + b], memory_order_relaxed);
             m.total += atomic_load_explicit(&seam[i][2 + ML_OB], memory_order_relaxed);
-            if (level < 3) keepNode(first[level] + (int)t, m);
+            if (level < 3) ga_ml_keep_node(sums[first[level] + (int)t], m);
             const int x0 = sbx + nx * n, y0 = sby + ny * n, cols = I.W / n;
             if (x0 / n < cols && y0 / n < I.H / n)
                 ga_ml_features(m, n, st2, orientations, stats + bases[level] + ((y0 / n) * cols + x0 / n) * ML_STRIDE);

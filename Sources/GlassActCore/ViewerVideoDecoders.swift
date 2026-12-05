@@ -3,7 +3,7 @@ import GlassActWire
 /// What a Viewer decodes video regions with, and the video caps it offers for them in HELLO_OK
 /// (§3.8, §4.6): one decoder a region, made at its START for the codec the START names.
 ///
-/// AV1 (codec 3) comes from two encoders. A Host on macOS 27 with an Apple-silicon GPU runs Glass
+/// AV1 (codec 3) comes from two encoders. A Host with an Apple-silicon GPU runs Glass
 /// Act's (the hybrid); older releases ran libaom's. VideoToolbox decodes both, where the Mac or
 /// iPad decodes AV1 in hardware (M3 and later); Glass Act's own decoder decodes only the hybrid's
 /// toolset. So a Viewer offers `videoAV1` only with VideoToolbox's AV1, and `videoAV1GlassAct`

@@ -60,10 +60,10 @@ AV1G_HD int av1g_coeff_cdf_q_ctx(int base_q_idx) {
 }
 
 #define AV1G_CDF_COPY(dst, src) do { \
-    AV1G_CONST const uint16_t *s_ = (AV1G_CONST const uint16_t *)(src); uint16_t *d_ = (uint16_t *)(dst); \
+    AV1G_CONST const uint16_t *s_ = (AV1G_CONST const uint16_t *)(src); AV1G_DEV uint16_t *d_ = (AV1G_DEV uint16_t *)(dst); \
     for (unsigned i_ = 0; i_ < sizeof(dst) / sizeof(uint16_t); i_++) d_[i_] = s_[i_]; } while (0)
 
-AV1G_HDI void av1g_cdfs_init(av1g_cdfs *c, int base_q_idx) {
+AV1G_HDI void av1g_cdfs_init(AV1G_DEV av1g_cdfs *c, int base_q_idx) {
     const int q = av1g_coeff_cdf_q_ctx(base_q_idx);
     AV1G_CDF_COPY(c->y_mode, AV1G_T(Default_Intra_Frame_Y_Mode_Cdf));
     AV1G_CDF_COPY(c->uv_mode_cfl_not_allowed, AV1G_T(Default_Uv_Mode_Cfl_Not_Allowed_Cdf));

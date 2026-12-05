@@ -36,9 +36,8 @@ import GlassActWire
 
     /// Glass Act's AV1 only once its kernels have compiled: before, a region takes HEVC (the
     /// engine's next codec) instead of waiting on the compile in the engine's queue.
-    @Test(.enabled(if: HostVideoEncoders.glassActAvailable, "needs macOS 27 and an Apple-silicon GPU"))
+    @Test(.enabled(if: HostVideoEncoders.glassActAvailable, "needs an Apple-silicon GPU"))
     func glassActsEncoderOnceItsKernelsHaveCompiled() async throws {
-        guard #available(macOS 27, *) else { return }
         let ours = HostVideoEncoders(choice: .glassAct, callbackQueue: Self.queue)
         #expect(ours.av1 == .glassAct)
         if !HybridRegionEncoder.isReady { #expect(ours.encoder(forCodec: VideoCodec.av1) == nil) }

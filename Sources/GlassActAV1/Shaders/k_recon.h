@@ -88,7 +88,7 @@ struct RcShared {
     int ft[3], hvL[3], hvA[3], px[3], py[3], mx[3], my[3];
     int edgeFilter;
     float taskJ[32];
-    float satd[32];
+    uint satd[32];  // quarter-SATD (whole numbers; * 0.25f when read)
     int uvc[32];
     int taskC[32], taskT[32], taskP[32], taskE[32];
     int nTask;
@@ -111,15 +111,15 @@ struct RcShared {
 // exact inverse transform + reconstruction (CTA-wide), mirrors av1g_inv_txfm2d / av1g_add_residual.
 // q may be modified (halved) when the coefficients violate the conformance ranges
 // (= AV1G_ENC_FIX_RANGE).  Returns the number of halvings (all threads).
-int cta_inverse_add(int W, int H, threadgroup RcShared &S, int tid_, int16_t *q, int txSz, int txType, int dcQ, int acQ, AV1G_CONST const uint8_t *qm,
-                               uint8_t *dst, int pitch) {
+int cta_inverse_add(int W, int H, threadgroup RcShared &S, int tid_, threadgroup int16_t *q, int txSz, int txType, int dcQ, int acQ, AV1G_CONST const uint8_t *qm,
+                               device uint8_t *dst, int pitch) {
     const TxR T(W, H);
     const int tid = tid_;
     const int den = av1g_dq_denom(txSz);
     const int rk = av1g_row_kind(txType), ck = av1g_col_kind(txType);
     const int rowShift = AV1G_T(Transform_Row_Shift)[txSz];
     const bool rect = (T.lw - T.lh == 1 || T.lh - T.lw == 1);
-    int16_t *res = S.u.inv.res;
+    threadgroup int16_t *res = S.u.inv.res;
     int fixes = 0;
     for (;;) {
         if (tid == 0) { S.errFlag = 0; S.nzFlag = 0; }
@@ -162,7 +162,7 @@ int cta_inverse_add(int W, int H, threadgroup RcShared &S, int tid_, int16_t *q,
     for (int p = tid; p < W * H; p += RC_NT) {
         const int i = p / W, j = p % W;
         const int xx = flr ? W - 1 - j : j, yy = fud ? H - 1 - i : i;
-        uint8_t *d = dst + yy * pitch + xx;
+        device uint8_t *d = dst + yy * pitch + xx;
         *d = (uint8_t)av1g_clip1((int)*d + res[i * W + j]);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
@@ -171,12 +171,12 @@ int cta_inverse_add(int W, int H, threadgroup RcShared &S, int tid_, int16_t *q,
 
 // ---------------------------------------------------------------------------
 // coefficient contexts from the 4x4 maps (mirror of av1core k_txsym)
-__attribute__((always_inline)) void txb_ctx(device const GpImage &I, int plane, int txSz, int x4, int y4, int bsize, const TileBox &tb,
-                                        int *skipCtx, int *dcCtx) {
+__attribute__((always_inline)) void txb_ctx(device const GpImage &I, int plane, int txSz, int x4, int y4, int bsize, thread const TileBox &tb,
+                                        thread int *skipCtx, thread int *dcCtx) {
     const int sub = plane ? 1 : 0;
     const int stride = I.MiCols >> sub;
     const int maxX4 = I.MiCols >> sub, maxY4 = I.MiRows >> sub;
-    const uint8_t *L = I.cLvl[plane], *D = I.cDc[plane];
+    device const uint8_t *L = I.cLvl[plane], *D = I.cDc[plane];
     const bool hasAbove = y4 > ((tb.y0 >> 2) >> sub), hasLeft = x4 > ((tb.x0 >> 2) >> sub);
     const int w = AV1G_T(Tx_Width)[txSz], h = AV1G_T(Tx_Height)[txSz], w4 = w >> 2, h4 = h >> 2;
     if (plane == 0) {
@@ -249,8 +249,9 @@ __attribute__((always_inline)) void rc_prepare_edges(threadgroup RcShared &S, in
 }
 
 // warp: residual of (plane, cand/cfl) for a W x H tx block into res; returns sum r^2
-float rc_residual(int W, int H, threadgroup RcShared &S, int tid_, int plane, int c, bool cfl, int alpha, const uint8_t *src, int sp,
-                             int16_t *res, uint8_t *fiBuf = nullptr) {
+template <typename ResPtr, typename FiPtr>
+float rc_residual(int W, int H, threadgroup RcShared &S, int tid_, int plane, int c, bool cfl, int alpha, device const uint8_t *src, int sp,
+                             ResPtr res, FiPtr fiBuf) {
     const TxR T(W, H);
     const int lane = tid_ & 31;
     const int slot = tid_ >> 5;
@@ -282,18 +283,25 @@ float rc_residual(int W, int H, threadgroup RcShared &S, int tid_, int plane, in
 
 // final quantization of (plane, cand, txType) into S.qfin by warp 0 with distortion and rate (S.finEob, S.finD, S.finR):
 // the tx-size search compares J; everything else uses the CTA-wide rc_final_quant below (levels only)
-void rc_final_quant_rd(int W, int H, threadgroup RcShared &S, int tid_, thread const EvalIn &e, int plane, int c, bool cfl, int alpha, const uint8_t *src, int sp) {
+template <typename ResPtr, typename TmpPtr, typename FiPtr>
+void rc_final_quant_rd_impl(int W, int H, threadgroup RcShared &S, int tid_, thread const EvalIn &e, int plane, int c, bool cfl, int alpha,
+                            device const uint8_t *src, int sp, ResPtr res, TmpPtr tmp, FiPtr fiBuf) {
+    EvalIn ee = e;
+    ee.resEnergy = rc_residual(W, H, S, tid_, plane, c, cfl, alpha, src, sp, res, fiBuf);
+    EvalOut o;
+    warp_eval_rt(res, tmp, S.qfin, ee, o, W, H, tid_ & 31);
+    if ((tid_ & 31) == 0) { S.finEob = o.eob; S.finD = o.D; S.finR = o.R; }
+}
+void rc_final_quant_rd(int W, int H, threadgroup RcShared &S, int tid_, thread const EvalIn &e, int plane, int c, bool cfl, int alpha, device const uint8_t *src, int sp) {
     const int warp = tid_ >> 5;
     const bool big = rc_big(W, H);
     if (warp == 0) {
-        device RcBigScr &BG = *S.bigG;
-        int16_t *res = big ? (int16_t *)BG.res : (int16_t *)S.u.w[0].res;
-        float *tmp = big ? (float *)BG.tmp : (float *)S.u.w[0].tmp;
-        EvalIn ee = e;
-        ee.resEnergy = rc_residual(W, H, S, tid_, plane, c, cfl, alpha, src, sp, res, (uint8_t *)tmp);
-        EvalOut o;
-        warp_eval_rt(res, tmp, S.qfin, ee, o, W, H, tid_ & 31);
-        if ((tid_ & 31) == 0) { S.finEob = o.eob; S.finD = o.D; S.finR = o.R; }
+        if (big) {
+            device RcBigScr &BG = *S.bigG;
+            rc_final_quant_rd_impl(W, H, S, tid_, e, plane, c, cfl, alpha, src, sp, BG.res, BG.tmp, (device uint8_t *)BG.tmp);
+        } else {
+            rc_final_quant_rd_impl(W, H, S, tid_, e, plane, c, cfl, alpha, src, sp, S.u.w[0].res, S.u.w[0].tmp, (threadgroup uint8_t *)S.u.w[0].tmp);
+        }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
 }
@@ -304,8 +312,8 @@ void rc_final_quant_rd(int W, int H, threadgroup RcShared &S, int tid_, thread c
 // the quantizer run on all 128 threads and the rate pass is skipped.  Every output keeps the arithmetic
 // of fwd_col_pass / fwd_row_pass / warp_quant_rate_rt (same fma order per output, same quantizer
 // expression), so the levels are bit-identical.
-template <int TC>
-__attribute__((always_inline)) void cta_fwd_col(const int16_t *res, float *tmp, int W, int H, int TH, int ck, int fud, int flr,
+template <int TC, typename ResPtr, typename TmpPtr>
+__attribute__((always_inline)) void cta_fwd_col(ResPtr res, TmpPtr tmp, int W, int H, int TH, int ck, int fud, int flr,
                                             AV1G_CONST const float *Fc, AV1G_CONST const float *FcT, int nChunk, int tid_) {
     const int TS = W + 1;
     const int it = tid_;
@@ -335,8 +343,8 @@ __attribute__((always_inline)) void cta_fwd_col(const int16_t *res, float *tmp, 
     for (int i = 0; i < TC; i++) tmp[(i0 + i) * TS + j] = acc[i];
 }
 // row pass in place: all items read their row first, CTA barrier, then write (callers: every thread)
-template <int TC>
-__attribute__((always_inline)) void cta_fwd_row(float *tmp, int W, int th, int rk, AV1G_CONST const float *Fr, AV1G_CONST const float *FrT, float scale, int nChunk, int tid_) {
+template <int TC, typename TmpPtr>
+__attribute__((always_inline)) void cta_fwd_row(TmpPtr tmp, int W, int th, int rk, AV1G_CONST const float *Fr, AV1G_CONST const float *FrT, float scale, int nChunk, int tid_) {
     const int TS = W + 1;
     const int it = tid_;
     const bool act = it < th * nChunk;
@@ -373,15 +381,13 @@ __attribute__((always_inline)) int rc_chunks(int outs, int lanesPerChunk) { retu
 
 // residual (whole CTA, edges prepared by warp 0 into slot 0) -> forward transform -> levels into S.qfin, S.finEob.
 // res (and the prepared slot-0 edges) stay valid for rc_write_from_res / rc_write_pred.
-void rc_final_quant(int W, int H, threadgroup RcShared &S, int tid_, thread const EvalIn &e, int plane, int c, bool cfl, int alpha, const uint8_t *src, int sp) {
+template <typename ResPtr, typename TmpPtr, typename FiPtr>
+void rc_final_quant_impl(int W, int H, threadgroup RcShared &S, int tid_, thread const EvalIn &e, int plane, int c, bool cfl, int alpha,
+                         device const uint8_t *src, int sp, ResPtr res, TmpPtr tmp, FiPtr fiBuf) {
     const TxR T(W, H);
     const int tid = tid_;
-    const bool big = rc_big(W, H);
-    device RcBigScr &BG = *S.bigG;
-    int16_t *res = big ? (int16_t *)BG.res : (int16_t *)S.u.w[0].res;
-    float *tmp = big ? (float *)BG.tmp : (float *)S.u.w[0].tmp;
     if (plane == 0 && is_fi(c)) {
-        if (tid < 32) rc_residual(W, H, S, tid_, plane, c, cfl, alpha, src, sp, res, (uint8_t *)tmp);
+        if (tid < 32) rc_residual(W, H, S, tid_, plane, c, cfl, alpha, src, sp, res, fiBuf);
     } else {
         if (tid < 32) rc_prepare_edges(S, tid_, plane, c, cfl, T.lw, T.lh);
         threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
@@ -417,7 +423,7 @@ void rc_final_quant(int W, int H, threadgroup RcShared &S, int tid_, thread cons
     // quantization (mirrors warp_quant_rate_rt's level computation)
     const int TS = W + 1, n = tw * th, lt = log2i(tw);
     const int den = av1g_dq_denom(e.txSz);
-    int16_t *q = S.qfin;
+    threadgroup int16_t *q = S.qfin;
     for (int idx = tid; idx < n; idx += RC_NT) {
         const int i = idx >> lt, j = idx & (tw - 1);
         const float v = tmp[i * TS + j];
@@ -439,10 +445,19 @@ void rc_final_quant(int W, int H, threadgroup RcShared &S, int tid_, thread cons
     if ((tid & 31) == 0 && last) atomic_fetch_max_explicit((threadgroup atomic_int *)&S.finEob, last, memory_order_relaxed);
     threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
 }
+void rc_final_quant(int W, int H, threadgroup RcShared &S, int tid_, thread const EvalIn &e, int plane, int c, bool cfl, int alpha, device const uint8_t *src, int sp) {
+    if (rc_big(W, H)) {
+        device RcBigScr &BG = *S.bigG;
+        rc_final_quant_impl(W, H, S, tid_, e, plane, c, cfl, alpha, src, sp, BG.res, BG.tmp, (device uint8_t *)BG.tmp);
+    } else {
+        rc_final_quant_impl(W, H, S, tid_, e, plane, c, cfl, alpha, src, sp, S.u.w[0].res, S.u.w[0].tmp, (threadgroup uint8_t *)S.u.w[0].tmp);
+    }
+}
 
 // reconstruction base = prediction = src - residual (the residual of the final candidate is exact:
 // res = src - pred in integers), instead of evaluating the prediction again (CTA)
-void rc_write_from_res(int W, int H, const uint8_t *src, int sp, const int16_t *res, uint8_t *dst, int pitch, int tid_) {
+template <typename ResPtr>
+void rc_write_from_res(int W, int H, device const uint8_t *src, int sp, ResPtr res, device uint8_t *dst, int pitch, int tid_) {
     for (int p = tid_; p < W * H; p += RC_NT) {
         const int i = p / W, j = p % W;
         dst[i * pitch + j] = (uint8_t)((int)src[i * sp + j] - (int)res[p]);
@@ -451,7 +466,7 @@ void rc_write_from_res(int W, int H, const uint8_t *src, int sp, const int16_t *
 }
 
 // write prediction into the reconstruction (CTA)
-void rc_write_pred(int W, int H, threadgroup const RcShared &S, int tid_, int plane, int c, bool cfl, int alpha, uint8_t *dst, int pitch) {
+void rc_write_pred(int W, int H, threadgroup const RcShared &S, int tid_, int plane, int c, bool cfl, int alpha, device uint8_t *dst, int pitch) {
     const TxR T(W, H);
     if (plane == 0 && is_fi(c)) {
         if (tid_ == 0)
@@ -489,7 +504,7 @@ int rc_record_txb(int W, int H, threadgroup RcShared &S, int tid_, constant GpBa
     threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
     const int eob = S.sEob, cul = S.sCul;
     const int dcCat = S.qfin[0] < 0 ? 1 : S.qfin[0] > 0 ? 2 : 0;
-    int16_t *oc = B.oCoeffs + (size_t)sb * GP_SB_COEFFS + cOff;
+    device int16_t *oc = B.oCoeffs + (size_t)sb * GP_SB_COEFFS + cOff;
     for (int i = tid; i < T.n; i += RC_NT) oc[i] = S.qfin[i];
     // context maps (eob == 0 -> 0, the same as the decoder's skip / all-zero handling)
     const int sub = plane ? 1 : 0;
@@ -544,11 +559,77 @@ __attribute__((always_inline)) void rc_edges(threadgroup RcShared &S, int tid_, 
     }
 }
 
+__attribute__((always_inline)) float rc_mbits(int bsize, int am, int lm, bool fiOk, AV1G_CONST const float *C, int c) {
+    const int m = luma_mode(c);
+    float b = C[CID(y_mode[am][lm]) + m];
+    if (!is_fi(c) && bsize >= AV1G_BLOCK_8X8 && av1g_is_directional(m)) b += C[CID(angle_delta[m - AV1G_V_PRED]) + cand_delta(c) + 3];
+    if (fiOk && m == AV1G_DC_PRED) {
+        b += C[CID(filter_intra[bsize]) + (is_fi(c) ? 1 : 0)];
+        if (is_fi(c)) b += C[CID(filter_intra_mode) + c - 128];
+    }
+    return b;
+}
+
+__attribute__((always_inline)) float rc_depth_bits(int sqUp, AV1G_CONST const float *C, int d) {
+    float s = 0.f;
+    for (int ctx = 0; ctx < 3; ctx++)
+        s += sqUp == AV1G_TX_8X8 ? C[CID(tx_8x8[ctx]) + d] : sqUp == AV1G_TX_16X16 ? C[CID(tx_16x16[ctx]) + d]
+           : sqUp == AV1G_TX_32X32 ? C[CID(tx_32x32[ctx]) + d] : C[CID(tx_64x64[ctx]) + d];
+    return s * (1.f / 3.f);
+}
+
+template <typename ResPtr, typename TmpPtr, typename QPtr, typename FiPtr>
+void rc_luma_task(int W, int H, threadgroup RcShared &S, int tid_, device const GpImage &I, int bsize, int txSz,
+                  int am, int lm, bool fiOk, float lambda, AV1G_CONST const float *C, thread const EvalIn &e,
+                  device const uint8_t *src, bool big, bool shared, float sharedResE, int t, int warp,
+                  ResPtr res, TmpPtr tmp, QPtr q, FiPtr fiBuf) {
+    const int tid = tid_;
+    const int c = S.taskC[t];
+    EvalIn ee = e;
+    ee.txType = S.taskT[t];
+    ee.intraDir = intra_dir(c);
+    ee.qm = av1g_qm(I.usingQm, I.qm[0], 0, txSz, ee.txType);
+    ee.resEnergy = shared ? sharedResE : rc_residual(W, H, S, tid_, 0, c, false, 0, src, I.spitch[0], res, fiBuf);
+    EvalOut o;
+    warp_eval_rt(res, tmp, q, ee, o, W, H, tid_ & 31);
+    const float J = o.D + lambda * (o.R + rc_mbits(bsize, am, lm, fiOk, C, c));
+    if ((tid & 31) == 0) S.taskJ[t] = J;
+    if (!big) {
+        const bool better = J < S.bestJw[warp];   // identical in all lanes (warp-reduced values)
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        if (better) {
+            for (int i = tid & 31; i < W * H; i += 32) rc_bestq(S.u, warp)[i] = q[i];
+            if ((tid & 31) == 0) { S.bestJw[warp] = J; S.bestCw[warp] = c; S.bestTw[warp] = ee.txType; S.bestEw[warp] = o.eob; }
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+void rc_luma_run_tasks(int W, int H, threadgroup RcShared &S, int tid_, device const GpImage &I, int bsize, int txSz,
+                       int am, int lm, bool fiOk, float lambda, AV1G_CONST const float *C, thread const EvalIn &e,
+                       device const uint8_t *src, bool big, bool shared, float sharedResE) {
+    const int warp = tid_ >> 5;
+    for (int t = warp; t < S.nTask; t += RC_NW) {   // W5: big tasks on every warp (own global slot)
+        if (big) {
+            device RcBigScr &BG = S.bigG[warp];
+            rc_luma_task(W, H, S, tid_, I, bsize, txSz, am, lm, fiOk, lambda, C, e, src, true, shared, sharedResE, t, warp,
+                         BG.res, BG.tmp, BG.q, (device uint8_t *)BG.tmp);
+        } else if (shared) {
+            rc_luma_task(W, H, S, tid_, I, bsize, txSz, am, lm, fiOk, lambda, C, e, src, false, true, sharedResE, t, warp,
+                         S.u.w[0].res, S.u.w[warp].tmp, S.u.w[warp].q, (threadgroup uint8_t *)S.u.w[warp].tmp);
+        } else {
+            rc_luma_task(W, H, S, tid_, I, bsize, txSz, am, lm, fiOk, lambda, C, e, src, false, false, sharedResE, t, warp,
+                         S.u.w[warp].res, S.u.w[warp].tmp, S.u.w[warp].q, (threadgroup uint8_t *)S.u.w[warp].tmp);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
+}
+
 // ---------------------------------------------------------------------------
 // luma of one block (tx size = block size, tx_depth 0)
 void rc_luma(int W, int H, threadgroup RcShared &S, int tid_, constant GpBatch &B, constant GpParams &P, uint32_t sb, device const GpImage &I, int bsize, int x,
-                        int y, int availU, int availL, const TileBox &tb, const BlockQ &bq, float lambda, AV1G_CONST const float *C,
-                        int *outMode, int *outDelta, int *outEob, int *outFi, int *outTxDepth) {
+                        int y, int availU, int availL, thread const TileBox &tb, thread const BlockQ &bq, float lambda, AV1G_CONST const float *C,
+                        thread int *outMode, thread int *outDelta, thread int *outEob, thread int *outFi, thread int *outTxDepth) {
     const TxR T(W, H);
     const int tid = tid_;
     const int txSz = AV1G_T(Max_Tx_Size_Rect)[bsize];
@@ -565,24 +646,12 @@ void rc_luma(int W, int H, threadgroup RcShared &S, int tid_, constant GpBatch &
     const int am = AV1G_T(Intra_Mode_Context)[availU ? I.mYMode[(size_t)(mi_row - 1) * I.MiCols + mi_col] : AV1G_DC_PRED];
     const int lm = AV1G_T(Intra_Mode_Context)[availL ? I.mYMode[(size_t)mi_row * I.MiCols + mi_col - 1] : AV1G_DC_PRED];
     const bool fiOk = P.filterIntra && av1g_bw4(bsize) <= 8 && av1g_bh4(bsize) <= 8;
-    auto mbits = [&](int c) -> float {
-        const int m = luma_mode(c);
-        float b = C[CID(y_mode[am][lm]) + m];
-        if (!is_fi(c) && bsize >= AV1G_BLOCK_8X8 && av1g_is_directional(m)) b += C[CID(angle_delta[m - AV1G_V_PRED]) + cand_delta(c) + 3];
-        if (fiOk && m == AV1G_DC_PRED) {
-            b += C[CID(filter_intra[bsize]) + (is_fi(c) ? 1 : 0)];
-            if (is_fi(c)) b += C[CID(filter_intra_mode) + c - 128];
-        }
-        return b;
-    };
     EvalIn e;
     e.txSz = txSz; e.plane = 0; e.dcQ = bq.dcQ[0]; e.acQ = bq.acQ[0];
     e.rnd = P.rnd; e.zbin = P.zbin; e.skipCtx = skipCtx; e.dcCtx = dcCtx; e.reduced = 0; e.C = C;
     e.intraDir = 0; e.txType = 0; e.qm = 0; e.resEnergy = 0;
     e.qmDist = P.qmDist; e.qmRnd = P.qmRnd;
-    const uint8_t *src = I.src[0] + (size_t)y * I.spitch[0] + x;
-    const uint8_t *srcP[3] = {src, src, src};
-    const int spP[3] = {I.spitch[0], I.spitch[0], I.spitch[0]};
+    device const uint8_t *src = I.src[0] + (size_t)y * I.spitch[0] + x;
     const int nc = max(1, min((int)br.ncand, P.Krecheck));
     const int set = av1g_get_tx_set_intra(txSz, 0);
     int bestC = br.cand[0], bestT = br.tx;
@@ -597,35 +666,6 @@ void rc_luma(int W, int H, threadgroup RcShared &S, int tid_, constant GpBatch &
     // (read-only during the evaluation); it also gives the final prediction (src - res) for free.
     int sharedResC = -1;
     float sharedResE = 0.f;
-    auto runTasks = [&](bool shared) {
-        const int warp = tid >> 5;
-        for (int t = warp; t < S.nTask; t += RC_NW) {   // W5: big tasks on every warp (own global slot)
-            const int c = S.taskC[t];
-            device RcBigScr &BG = S.bigG[warp];
-            int16_t *res = big ? (int16_t *)BG.res : (shared ? (int16_t *)S.u.w[0].res : (int16_t *)S.u.w[warp].res);
-            float *tmp = big ? (float *)BG.tmp : (float *)S.u.w[warp].tmp;
-            int16_t *q = big ? (int16_t *)BG.q : (int16_t *)S.u.w[warp].q;
-            EvalIn ee = e;
-            ee.txType = S.taskT[t];
-            ee.intraDir = intra_dir(c);
-            ee.qm = av1g_qm(I.usingQm, I.qm[0], 0, txSz, ee.txType);
-            ee.resEnergy = shared ? sharedResE : rc_residual(W, H, S, tid_, 0, c, false, 0, src, I.spitch[0], res, (uint8_t *)tmp);
-            EvalOut o;
-            warp_eval_rt(res, tmp, q, ee, o, W, H, tid_ & 31);
-            const float J = o.D + lambda * (o.R + mbits(c));
-            if ((tid & 31) == 0) S.taskJ[t] = J;
-            if (!big) {
-                const bool better = J < S.bestJw[warp];   // identical in all lanes (warp-reduced values)
-                simdgroup_barrier(mem_flags::mem_threadgroup);
-                if (better) {
-                    for (int i = tid & 31; i < W * H; i += 32) rc_bestq(S.u, warp)[i] = q[i];
-                    if ((tid & 31) == 0) { S.bestJw[warp] = J; S.bestCw[warp] = c; S.bestTw[warp] = ee.txType; S.bestEw[warp] = o.eob; }
-                }
-                simdgroup_barrier(mem_flags::mem_threadgroup);
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
-    };
     if (P.txAllCL && set != AV1G_TX_SET_DCTONLY) {
         // every re-checked candidate (+ filter-intra modes) x every intra tx type of the set (libaom s3's
         // "tx search in mode evaluation"), in chunks of 32 tasks; per-warp best levels kept across chunks
@@ -646,7 +686,7 @@ void rc_luma(int W, int H, threadgroup RcShared &S, int tid_, constant GpBatch &
                 S.nTask = n;
             }
             threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
-            runTasks(false);
+            rc_luma_run_tasks(W, H, S, tid_, I, bsize, txSz, am, lm, fiOk, lambda, C, e, src, big, false, sharedResE);
             for (int t = 0; t < S.nTask; t++)
                 if (S.taskJ[t] < bJ) { bJ = S.taskJ[t]; bestC = S.taskC[t]; bestT = S.taskT[t]; }
             threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);   // all threads read the chunk before thread 0 writes the next one
@@ -665,7 +705,7 @@ void rc_luma(int W, int H, threadgroup RcShared &S, int tid_, constant GpBatch &
         threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
         const bool skip1 = S.nTask == 1;   // nothing to compare: bestC = that candidate
         if (!skip1) {
-            runTasks(false);
+            rc_luma_run_tasks(W, H, S, tid_, I, bsize, txSz, am, lm, fiOk, lambda, C, e, src, big, false, sharedResE);
             evaluated = true;
             float bJ = GP_INF;
             for (int t = 0; t < S.nTask; t++)
@@ -698,7 +738,7 @@ void rc_luma(int W, int H, threadgroup RcShared &S, int tid_, constant GpBatch &
                     // lane order of rc_residual (warp 0) so EvalIn.resEnergy is bit-identical
                     if (tid < 32) rc_prepare_edges(S, tid_, 0, bestC, false, T.lw, T.lh);
                     threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
-                    int16_t *res = S.u.w[0].res;
+                    threadgroup int16_t *res = S.u.w[0].res;
                     for (int p = tid; p < W * H; p += RC_NT) {
                         const int i = p / W, j = p % W;
                         res[p] = (int16_t)((int)src[i * I.spitch[0] + j] - rc_pred(S, tid_, 0, bestC, false, 0, i, j, T.lw, T.lh, W, 0));
@@ -710,9 +750,9 @@ void rc_luma(int W, int H, threadgroup RcShared &S, int tid_, constant GpBatch &
                         sharedResE = warp_sum(en);
                     }
                     sharedResC = bestC;
-                    runTasks(true);
+                    rc_luma_run_tasks(W, H, S, tid_, I, bsize, txSz, am, lm, fiOk, lambda, C, e, src, big, true, sharedResE);
                 } else {
-                    runTasks(false);
+                    rc_luma_run_tasks(W, H, S, tid_, I, bsize, txSz, am, lm, fiOk, lambda, C, e, src, big, false, sharedResE);
                 }
                 evaluated = true;
                 if (big) {
@@ -731,7 +771,6 @@ void rc_luma(int W, int H, threadgroup RcShared &S, int tid_, constant GpBatch &
             if (S.bestJw[w] < bJ) { bJ = S.bestJw[w]; bestW = w; }
         if (bestW >= 0) { bestC = S.bestCw[bestW]; bestT = S.bestTw[bestW]; }
     }
-    (void)srcP; (void)spP;
     // final quantization + reconstruction
     e.txType = bestT;
     e.intraDir = intra_dir(bestC);
@@ -740,21 +779,21 @@ void rc_luma(int W, int H, threadgroup RcShared &S, int tid_, constant GpBatch &
     const bool trySplit = P.txSizeSearch && av1g_max_tx_depth(bsize) >= 1;
     // W1/W2: without the tx-size trial the final prediction is src - residual (the shared pass-2
     // residual of bestC, or the final quantization's), no second prediction pass
-    const int16_t *predRes = nullptr;
+    int predResSrc = 0;  // 0: none, 1: threadgroup S.u.w[0].res, 2: device S.bigG->res
     if (bestW >= 0) {
         // reuse the winner's levels
         for (int i = tid; i < W * H; i += RC_NT) S.qfin[i] = rc_bestq(S.u, bestW)[i];
         if (tid == 0) S.finEob = S.bestEw[bestW];
-        if (!trySplit && sharedResC == bestC) predRes = S.u.w[0].res;
+        if (!trySplit && sharedResC == bestC) predResSrc = 1;
         else if (tid < 32) rc_prepare_edges(S, tid_, 0, bestC, false, T.lw, T.lh);
         threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
         J0 = S.bestJw[bestW];
     } else if (trySplit) {
         rc_final_quant_rd(W, H, S, tid_, e, 0, bestC, false, 0, src, I.spitch[0]);
-        J0 = S.finD + lambda * (S.finR + mbits(bestC));
+        J0 = S.finD + lambda * (S.finR + rc_mbits(bsize, am, lm, fiOk, C, bestC));
     } else {
         rc_final_quant(W, H, S, tid_, e, 0, bestC, false, 0, src, I.spitch[0]);
-        predRes = big ? (int16_t *)S.bigG->res : (int16_t *)S.u.w[0].res;
+        predResSrc = big ? 2 : 1;
         J0 = 0.f;   // only the tx-size trial uses it
     }
     int txDepth = 0;
@@ -763,7 +802,7 @@ void rc_luma(int W, int H, threadgroup RcShared &S, int tid_, constant GpBatch &
         //      predicted from the reconstruction of the previous ones (raster order), tx type searched per
         //      sub block, recorded as it goes; rolled back when depth 0 wins ----
         const int eob0 = S.finEob;
-        int16_t *keep0 = bestW >= 0 ? rc_bestq(S.u, bestW) : rc_bestq(S.u, 0);   // union tail, 2 KB
+        threadgroup int16_t *keep0 = bestW >= 0 ? rc_bestq(S.u, bestW) : rc_bestq(S.u, 0);   // union tail, 2 KB
         const int nLv = min(W, 32) * min(H, 32);   // 64-point transforms keep 32x32 levels
         if (bestW < 0)
             for (int i = tid; i < nLv; i += RC_NT) keep0[i] = S.qfin[i];
@@ -783,16 +822,8 @@ void rc_luma(int W, int H, threadgroup RcShared &S, int tid_, constant GpBatch &
         const bool bigS = rc_big(Ws, Hs);
         const int maxX4 = I.MiCols, maxY4 = I.MiRows;
         const int sqUp = AV1G_T(Tx_Size_Sqr_Up)[txSz];
-        // tx_depth symbol, averaged over its 3 contexts
-        auto depthBits = [&](int d) -> float {
-            float s = 0.f;
-            for (int ctx = 0; ctx < 3; ctx++)
-                s += sqUp == AV1G_TX_8X8 ? C[CID(tx_8x8[ctx]) + d] : sqUp == AV1G_TX_16X16 ? C[CID(tx_16x16[ctx]) + d]
-                   : sqUp == AV1G_TX_32X32 ? C[CID(tx_32x32[ctx]) + d] : C[CID(tx_64x64[ctx]) + d];
-            return s * (1.f / 3.f);
-        };
-        float J1 = lambda * (mbits(bestC) + depthBits(1));
-        const float limit = J0 + lambda * depthBits(0);
+        float J1 = lambda * (rc_mbits(bsize, am, lm, fiOk, C, bestC) + rc_depth_bits(sqUp, C, 1));
+        const float limit = J0 + lambda * rc_depth_bits(sqUp, C, 0);
         int eobAny = 0;
         const int warp = tid >> 5;
         for (int iy = 0; iy < H / Hs && J1 < limit; iy++)
@@ -809,7 +840,7 @@ void rc_luma(int W, int H, threadgroup RcShared &S, int tid_, constant GpBatch &
                 txb_ctx(I, 0, txSub, xs >> 2, ys >> 2, bsize, tb, &sCtx, &dCtx);
                 EvalIn es = e;
                 es.txSz = txSub; es.skipCtx = sCtx; es.dcCtx = dCtx; es.intraDir = intra_dir(bestC);
-                const uint8_t *srcS = I.src[0] + (size_t)ys * I.spitch[0] + xs;
+                device const uint8_t *srcS = I.src[0] + (size_t)ys * I.spitch[0] + xs;
                 int tSel;
                 float Jk;
                 if (bigS) {   // 32x32 sub blocks of a 64x64: DCT only, warp 0 into S.qfin
@@ -822,12 +853,12 @@ void rc_luma(int W, int H, threadgroup RcShared &S, int tid_, constant GpBatch &
                     float myJ = GP_INF;
                     int myT = AV1G_DCT_DCT, myE = 0;
                     for (int ti = warp; ti < nTypes; ti += RC_NW) {
-                        int16_t *res = S.u.w[warp].res, *q = S.u.w[warp].q;
-                        float *tmp = S.u.w[warp].tmp;
+                        threadgroup int16_t *res = S.u.w[warp].res, *q = S.u.w[warp].q;
+                        threadgroup float *tmp = S.u.w[warp].tmp;
                         EvalIn ee = es;
                         ee.txType = types[ti];
                         ee.qm = av1g_qm(I.usingQm, I.qm[0], 0, txSub, ee.txType);
-                        ee.resEnergy = rc_residual(Ws, Hs, S, tid_, 0, bestC, false, 0, srcS, I.spitch[0], res, (uint8_t *)tmp);
+                        ee.resEnergy = rc_residual(Ws, Hs, S, tid_, 0, bestC, false, 0, srcS, I.spitch[0], res, (threadgroup uint8_t *)tmp);
                         EvalOut o;
                         warp_eval_rt(res, tmp, q, ee, o, Ws, Hs, tid_ & 31);
                         const float J = o.D + lambda * o.R;
@@ -851,7 +882,7 @@ void rc_luma(int W, int H, threadgroup RcShared &S, int tid_, constant GpBatch &
                     threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
                 }
                 J1 += Jk;
-                uint8_t *dstS = I.rec[0] + (size_t)ys * I.rpitch[0] + xs;
+                device uint8_t *dstS = I.rec[0] + (size_t)ys * I.rpitch[0] + xs;
                 rc_write_pred(Ws, Hs, S, tid_, 0, bestC, false, 0, dstS, I.rpitch[0]);
                 if (S.finEob > 0) {
                     const int fixes = cta_inverse_add(Ws, Hs, S, tid_, S.qfin, txSub, tSel, e.dcQ, e.acQ,
@@ -878,8 +909,9 @@ void rc_luma(int W, int H, threadgroup RcShared &S, int tid_, constant GpBatch &
     }
     *outTxDepth = txDepth;
     if (txDepth == 0) {
-        uint8_t *dst = I.rec[0] + (size_t)y * I.rpitch[0] + x;
-        if (predRes) rc_write_from_res(W, H, src, I.spitch[0], predRes, dst, I.rpitch[0], tid_);
+        device uint8_t *dst = I.rec[0] + (size_t)y * I.rpitch[0] + x;
+        if (predResSrc == 1) rc_write_from_res(W, H, src, I.spitch[0], S.u.w[0].res, dst, I.rpitch[0], tid_);
+        else if (predResSrc == 2) rc_write_from_res(W, H, src, I.spitch[0], S.bigG->res, dst, I.rpitch[0], tid_);
         else rc_write_pred(W, H, S, tid_, 0, bestC, false, 0, dst, I.rpitch[0]);
         if (S.finEob > 0) {
             const int fixes = cta_inverse_add(W, H, S, tid_, S.qfin, txSz, bestT, e.dcQ, e.acQ, e.qm, dst, I.rpitch[0]);
@@ -892,11 +924,56 @@ void rc_luma(int W, int H, threadgroup RcShared &S, int tid_, constant GpBatch &
     *outFi = is_fi(bestC) ? bestC - 128 + 1 : 0;
 }
 
+__attribute__((always_inline)) float rc_uvbits(int bsize, int yMode, AV1G_CONST const float *C, int m) {
+    if (av1g_cfl_allowed(bsize)) return C[CID(uv_mode_cfl_allowed[yMode]) + m];
+    return C[CID(uv_mode_cfl_not_allowed[yMode]) + m];
+}
+__attribute__((always_inline)) float rc_uvcbits(int bsize, int yMode, AV1G_CONST const float *C, int c) {
+    const int m = cand_mode(c);
+    float b = rc_uvbits(bsize, yMode, C, m);
+    if (bsize >= AV1G_BLOCK_8X8 && av1g_is_directional(m)) b += C[CID(angle_delta[m - AV1G_V_PRED]) + cand_delta(c) + 3];
+    return b;
+}
+
+template <typename ResPtr, typename TmpPtr, typename QPtr, typename FiPtr>
+void rc_chroma_task(int W, int H, threadgroup RcShared &S, int tid_, device const GpImage &I, int txSz,
+                    thread const BlockQ &bq, float lambda, thread const EvalIn &e,
+                    int skipCtxU, int dcCtxU, int skipCtxV, int dcCtxV,
+                    device const uint8_t *srcU, device const uint8_t *srcV, bool big, int t, int nT,
+                    ResPtr res, TmpPtr tmp, QPtr qq, FiPtr fiBuf) {
+    const int tid = tid_;
+    const int pl = S.taskP[t], c = S.taskC[t];
+    const bool cfl = c == 255;
+    EvalIn ee = e;
+    ee.plane = pl;
+    ee.dcQ = bq.dcQ[pl]; ee.acQ = bq.acQ[pl];
+    ee.skipCtx = pl == 1 ? skipCtxU : skipCtxV;
+    ee.dcCtx = pl == 1 ? dcCtxU : dcCtxV;
+    ee.txType = S.taskT[t];
+    ee.qm = av1g_qm(I.usingQm, I.qm[pl], pl, txSz, ee.txType);
+    // Glass Act: av1gpu passes no filter-intra buffer (chroma never uses it), but with the
+    // default nullptr reaching rc_residual's filter-intra branch, Metal's GPU compiler crashes
+    // (MTLCompilerService SIGSEGV in LLVM's ScalarEvolution, macOS 27.2); luma passes its tmp too
+    ee.resEnergy = rc_residual(W, H, S, tid_, pl, c, cfl, cfl ? S.cflAlpha[pl - 1] : 0, pl == 1 ? srcU : srcV, I.spitch[pl], res, fiBuf);
+    EvalOut o;
+    warp_eval_rt(res, tmp, qq, ee, o, W, H, tid_ & 31);
+    if (!big && t < RC_TASKQ_MAX) {   // keep the levels: the final of the winner reuses them
+        threadgroup int16_t *dq = rc_taskq(S.u, t);
+        for (int i = tid & 31; i < W * H; i += 32) dq[i] = qq[i];
+        if ((tid & 31) == 0) S.taskE[t] = o.eob;
+    } else if (big && t < RC_BIGQ_MAX) {   // W3: big tasks keep theirs in global memory
+        device int16_t *dq = S.bigQ + t * 1024;
+        for (int i = tid & 31; i < nT; i += 32) dq[i] = qq[i];
+        if ((tid & 31) == 0) S.taskE[t] = o.eob;
+    }
+    if ((tid & 31) == 0) S.taskJ[t] = o.D + lambda * o.R;
+}
+
 // ---------------------------------------------------------------------------
 // chroma of one block: U and V tx blocks (one each, W x H = chroma tx size)
 void rc_chroma(int W, int H, threadgroup RcShared &S, int tid_, constant GpBatch &B, constant GpParams &P, uint32_t sb, device const GpImage &I, int bsize,
-                          int mi_row, int mi_col, int yMode, int availUC, int availLC, const TileBox &tb, const BlockQ &bq,
-                          float lambda, AV1G_CONST const float *C, int *outUv, int *outDuv, int *outAu, int *outAv, int *outEobU, int *outEobV) {
+                          int mi_row, int mi_col, int yMode, int availUC, int availLC, thread const TileBox &tb, thread const BlockQ &bq,
+                          float lambda, AV1G_CONST const float *C, thread int *outUv, thread int *outDuv, thread int *outAu, thread int *outAv, thread int *outEobU, thread int *outEobV) {
     const TxR T(W, H);
     const int tid = tid_;
     const int txSz = av1g_uv_tx_size(bsize);
@@ -910,28 +987,18 @@ void rc_chroma(int W, int H, threadgroup RcShared &S, int tid_, constant GpBatch
         const int haveBL = (S.bdm[pl][sbr4 + stepY + 1] >> (sbc4 - 1 + 1)) & 1;
         rc_edges(S, tid_, I, pl, cx, cy, T.lw, T.lh, availLC, availUC, haveAR, haveBL, mi_row, mi_col, pl == 1 ? 0 : 64, 64);
     }
-    if (tid < 32) S.satd[tid] = 0.f;
-    const uint8_t *srcU = I.src[1] + (size_t)cy * I.spitch[1] + cx;
-    const uint8_t *srcV = I.src[2] + (size_t)cy * I.spitch[2] + cx;
+    if (tid < 32) S.satd[tid] = 0u;
+    device const uint8_t *srcU = I.src[1] + (size_t)cy * I.spitch[1] + cx;
+    device const uint8_t *srcV = I.src[2] + (size_t)cy * I.spitch[2] + cx;
     const bool cflOk = P.cfl && av1g_cfl_allowed(bsize);
     const float lamS = P.satdLambda * sqrt(lambda);
-    auto uvbits = [&](int m) -> float {
-        if (av1g_cfl_allowed(bsize)) return C[CID(uv_mode_cfl_allowed[yMode]) + m];
-        return C[CID(uv_mode_cfl_not_allowed[yMode]) + m];
-    };
     const bool uvDeltaOk = P.uvDeltas && bsize >= AV1G_BLOCK_8X8;
-    auto uvcbits = [&](int c) -> float {   // candidate code (mode, delta)
-        const int m = cand_mode(c);
-        float b = uvbits(m);
-        if (bsize >= AV1G_BLOCK_8X8 && av1g_is_directional(m)) b += C[CID(angle_delta[m - AV1G_V_PRED]) + cand_delta(c) + 3];
-        return b;
-    };
     threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
     // ---- CfL luma values (reconstructed luma, spec 7.11.5) ----
     if (cflOk) {
         const int lumaTx = AV1G_T(Max_Tx_Size_Rect)[bsize];
         const int maxLumaW = mi_col * 4 + AV1G_T(Tx_Width)[lumaTx], maxLumaH = mi_row * 4 + AV1G_T(Tx_Height)[lumaTx];
-        const uint8_t *luma = I.rec[0];
+        device const uint8_t *luma = I.rec[0];
         const int lp = I.rpitch[0];
         int sum = 0;
         for (int p = tid; p < W * H; p += RC_NT) {
@@ -1023,7 +1090,7 @@ void rc_chroma(int W, int H, threadgroup RcShared &S, int tid_, constant GpBatch
                 int bm = -1;
                 float bj = GP_INF;
                 for (int m = AV1G_V_PRED; m <= AV1G_D67_PRED; m++) {
-                    const float j = S.satd[m] + lamS * uvcbits(cand_pack(m, 0));
+                    const float j = (float)S.satd[m] * 0.25f + lamS * rc_uvcbits(bsize, yMode, C, cand_pack(m, 0));
                     if (j < bj) { bj = j; bm = m; }
                 }
                 for (int k = 0; k < 6; k++) S.uvc[13 + k] = cand_pack(bm, k < 3 ? -(k + 1) : (k - 2));
@@ -1039,13 +1106,13 @@ void rc_chroma(int W, int H, threadgroup RcShared &S, int tid_, constant GpBatch
             const int rr = it % (nc * nsub);
             const int ci = c0 + rr / nsub, sbk = rr % nsub;
             const int sx = (sbk % nsx) * 4, sy = (sbk / nsx) * 4;
-            const uint8_t *s = pl == 1 ? srcU : srcV;
+            device const uint8_t *s = pl == 1 ? srcU : srcV;
             const int sp = I.spitch[pl];
             int d[16];
             for (int i = 0; i < 4; i++)
                 for (int j = 0; j < 4; j++)
                     d[i * 4 + j] = (int)s[(sy + i) * sp + sx + j] - rc_pred(S, tid_, pl, S.uvc[ci], false, 0, sy + i, sx + j, T.lw, T.lh, W);
-            atomic_fetch_add_explicit((threadgroup atomic_float *)&S.satd[ci], hadamard4_abs(d), memory_order_relaxed);
+            atomic_fetch_add_explicit((threadgroup atomic_uint *)&S.satd[ci], (uint)hadamard4_sum(d), memory_order_relaxed);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
     }
@@ -1056,7 +1123,7 @@ void rc_chroma(int W, int H, threadgroup RcShared &S, int tid_, constant GpBatch
         float tj[6];
         for (int k = 0; k < K; k++) { top[k] = -1; tj[k] = GP_INF; }
         for (int ci = 0; ci < nuv; ci++) {
-            const float j = S.satd[ci] + lamS * uvcbits(S.uvc[ci]);
+            const float j = (float)S.satd[ci] * 0.25f + lamS * rc_uvcbits(bsize, yMode, C, S.uvc[ci]);
             if (j < tj[K - 1]) {
                 int k = K - 1;
                 while (k > 0 && tj[k - 1] > j) { tj[k] = tj[k - 1]; top[k] = top[k - 1]; k--; }
@@ -1096,38 +1163,14 @@ void rc_chroma(int W, int H, threadgroup RcShared &S, int tid_, constant GpBatch
         const int warp = tid >> 5;
         const bool big = rc_big(W, H);
         for (int t = warp; t < S.nTask; t += RC_NW) {   // W5: big tasks on every warp (own global slot)
-            const int pl = S.taskP[t], c = S.taskC[t];
-            const bool cfl = c == 255;
-            device RcBigScr &BG = S.bigG[warp];
-            int16_t *res = big ? (int16_t *)BG.res : (int16_t *)S.u.w[warp].res;
-            float *tmp = big ? (float *)BG.tmp : (float *)S.u.w[warp].tmp;
-            int16_t *qq = big ? (int16_t *)BG.q : (int16_t *)S.u.w[warp].q;
-            EvalIn ee = e;
-            ee.plane = pl;
-            ee.dcQ = bq.dcQ[pl]; ee.acQ = bq.acQ[pl];
-            ee.skipCtx = pl == 1 ? skipCtxU : skipCtxV;
-            ee.dcCtx = pl == 1 ? dcCtxU : dcCtxV;
-            ee.txType = S.taskT[t];
-            ee.qm = av1g_qm(I.usingQm, I.qm[pl], pl, txSz, ee.txType);
-            // Glass Act: av1gpu passes no filter-intra buffer (chroma never uses it), but with the
-            // default nullptr reaching rc_residual's filter-intra branch, Metal's GPU compiler crashes
-            // (MTLCompilerService SIGSEGV in LLVM's ScalarEvolution, macOS 27.2); luma passes its tmp too
-            ee.resEnergy = rc_residual(W, H, S, tid_, pl, c, cfl, cfl ? S.cflAlpha[pl - 1] : 0, pl == 1 ? srcU : srcV, I.spitch[pl], res,
-                                       (uint8_t *)tmp);
-
-            EvalOut o;
-            warp_eval_rt(res, tmp, qq, ee, o, W, H, tid_ & 31);
-
-            if (!big && t < RC_TASKQ_MAX) {   // keep the levels: the final of the winner reuses them
-                int16_t *dq = rc_taskq(S.u, t);
-                for (int i = tid & 31; i < W * H; i += 32) dq[i] = qq[i];
-                if ((tid & 31) == 0) S.taskE[t] = o.eob;
-            } else if (big && t < RC_BIGQ_MAX) {   // W3: big tasks keep theirs in global memory
-                int16_t *dq = S.bigQ + t * 1024;
-                for (int i = tid & 31; i < T.n; i += 32) dq[i] = qq[i];
-                if ((tid & 31) == 0) S.taskE[t] = o.eob;
+            if (big) {
+                device RcBigScr &BG = S.bigG[warp];
+                rc_chroma_task(W, H, S, tid_, I, txSz, bq, lambda, e, skipCtxU, dcCtxU, skipCtxV, dcCtxV, srcU, srcV,
+                               true, t, T.n, BG.res, BG.tmp, BG.q, (device uint8_t *)BG.tmp);
+            } else {
+                rc_chroma_task(W, H, S, tid_, I, txSz, bq, lambda, e, skipCtxU, dcCtxU, skipCtxV, dcCtxV, srcU, srcV,
+                               false, t, T.n, S.u.w[warp].res, S.u.w[warp].tmp, S.u.w[warp].q, (threadgroup uint8_t *)S.u.w[warp].tmp);
             }
-            if ((tid & 31) == 0) S.taskJ[t] = o.D + lambda * o.R;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
     }
@@ -1143,13 +1186,13 @@ void rc_chroma(int W, int H, threadgroup RcShared &S, int tid_, constant GpBatch
                 uv = AV1G_UV_CFL_PRED;
                 const int aU = S.cflAlpha[0], aV = S.cflAlpha[1];
                 const int sU = aU == 0 ? 0 : aU < 0 ? 1 : 2, sV = aV == 0 ? 0 : aV < 0 ? 1 : 2;
-                float b = uvbits(AV1G_UV_CFL_PRED) + C[CID(cfl_sign) + sU * 3 + sV - 1];
+                float b = rc_uvbits(bsize, yMode, C, AV1G_UV_CFL_PRED) + C[CID(cfl_sign) + sU * 3 + sV - 1];
                 if (sU) b += C[CID(cfl_alpha[(sU - 1) * 3 + sV]) + abs(aU) - 1];
                 if (sV) b += C[CID(cfl_alpha[(sV - 1) * 3 + sU]) + abs(aV) - 1];
                 J += lambda * b;
             } else {
                 uv = cand_mode(c);
-                J += lambda * uvcbits(c);
+                J += lambda * rc_uvcbits(bsize, yMode, C, c);
             }
             if (J < bJ) { bJ = J; bestUv = uv; bestUvC = c; }
         }
@@ -1168,7 +1211,7 @@ void rc_chroma(int W, int H, threadgroup RcShared &S, int tid_, constant GpBatch
         ee.qm = av1g_qm(I.usingQm, I.qm[pl], pl, txSz, uvTxType);
         const int alpha = cfl ? S.cflAlpha[pl - 1] : 0;
         const int c = cfl ? 255 : bestUvC;
-        const uint8_t *s = pl == 1 ? srcU : srcV;
+        device const uint8_t *s = pl == 1 ? srcU : srcV;
         int kept = -1;
         const bool bigC = rc_big(W, H);
         for (int t = 0; t < S.nTask && t < (bigC ? RC_BIGQ_MAX : RC_TASKQ_MAX); t++)
@@ -1179,14 +1222,15 @@ void rc_chroma(int W, int H, threadgroup RcShared &S, int tid_, constant GpBatch
             if (tid == 0) S.finEob = S.taskE[kept];
             if (tid < 32) rc_prepare_edges(S, tid_, pl, c, cfl, T.lw, T.lh);
             threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
-            uint8_t *dst = I.rec[pl] + (size_t)cy * I.rpitch[pl] + cx;
+            device uint8_t *dst = I.rec[pl] + (size_t)cy * I.rpitch[pl] + cx;
             rc_write_pred(W, H, S, tid_, pl, c, cfl, alpha, dst, I.rpitch[pl]);
         } else {
             rc_final_quant(W, H, S, tid_, ee, pl, c, cfl, alpha, s, I.spitch[pl]);
-            uint8_t *dst = I.rec[pl] + (size_t)cy * I.rpitch[pl] + cx;
-            rc_write_from_res(W, H, s, I.spitch[pl], rc_big(W, H) ? (int16_t *)S.bigG->res : (int16_t *)S.u.w[0].res, dst, I.rpitch[pl], tid_);
+            device uint8_t *dst = I.rec[pl] + (size_t)cy * I.rpitch[pl] + cx;
+            if (bigC) rc_write_from_res(W, H, s, I.spitch[pl], S.bigG->res, dst, I.rpitch[pl], tid_);
+            else rc_write_from_res(W, H, s, I.spitch[pl], S.u.w[0].res, dst, I.rpitch[pl], tid_);
         }
-        uint8_t *dst = I.rec[pl] + (size_t)cy * I.rpitch[pl] + cx;
+        device uint8_t *dst = I.rec[pl] + (size_t)cy * I.rpitch[pl] + cx;
         if (S.finEob > 0) {
             const int fixes = cta_inverse_add(W, H, S, tid_, S.qfin, txSz, uvTxType, ee.dcQ, ee.acQ, ee.qm, dst, I.rpitch[pl]);
             if (fixes && tid == 0) atomic_fetch_add_explicit((device atomic_uint *)&B.stats[3], 1u, memory_order_relaxed);

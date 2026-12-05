@@ -10,7 +10,6 @@ import Testing
 /// SSE a 64×64 can have (4:2:0's, and 4:4:4's, whose chroma is two 64×64s).
 @Suite(.enabled(if: AV1ShaderSource.hasCapableGPU, "needs an Apple-silicon GPU (not a VM's paravirtual one)"))
 struct PresetSearchTests {
-    @available(macOS 27, *)
     @Test(arguments: [(1, 1), (3, 2), (20, 12), (31, 1), (33, 17), (80, 45), (96, 54)])
     func gpuSearchIsTheReferences(sbCols: Int, sbRows: Int) throws {
         let device = try #require(MTLCreateSystemDefaultDevice())
