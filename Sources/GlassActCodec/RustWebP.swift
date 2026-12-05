@@ -327,7 +327,7 @@ public final class RustWebPEncoder {
     }
 
     /// Encodes tight BGRA pixels losslessly without the strictly-smaller-than-RAW gate
-    /// (for tests comparing against `libwebp` on incompressible/tiny inputs).
+    /// (for tests exercising incompressible or tiny inputs).
     public func encodeLosslessUnchecked(
         src: UnsafeRawBufferPointer, width: Int, height: Int,
         effort: Int32, dst: UnsafeMutableRawBufferPointer

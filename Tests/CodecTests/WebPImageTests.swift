@@ -7,7 +7,7 @@ import GlassActCodec
 /// Standalone lossy WebP still encoding (`WebPTile.encodeLossyBytes`) used for
 /// window/display thumbnails and overview snapshots (§4.10).
 @Suite struct WebPImageTests {
-    @Test func encodeLossyBytesDecodesInLibwebpAndImageIO() throws {
+    @Test func encodeLossyBytesDecodesInRustWebPAndImageIO() throws {
         let w = 240, h = 136
         let stride = w * 4 + 32 // padded row stride
         var bgra = [UInt8](repeating: 0xEE, count: stride * h)
@@ -28,7 +28,7 @@ import GlassActCodec
         #expect(Array(encoded[0..<4]) == Array("RIFF".utf8))
         #expect(Array(encoded[8..<12]) == Array("WEBP".utf8))
 
-        // Decodes back through libwebp
+        // Decodes back through rust/webp (WebPTile)
         var decoded = [UInt8](repeating: 0, count: w * h * 4)
         let n = encoded.withUnsafeBytes { src in
             decoded.withUnsafeMutableBytes { dst in

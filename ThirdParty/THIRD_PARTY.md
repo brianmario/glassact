@@ -4,37 +4,6 @@ Dependencies are adopted deliberately: pinned version, recorded provenance,
 license review, and a written rationale with the measurements that justified
 the exception to the default no-dependencies posture.
 
-## libwebp v1.6.0 (`ThirdParty/libwebp`)
-
-- **Upstream:** https://github.com/webmproject/libwebp, tag `v1.6.0`
-  (release tarball sha256 prefix `e4ab7009bf0629fd1198…`)
-- **License:** BSD-3-Clause (`COPYING`); additional patent grant (`PATENTS`).
-- **Scope used:** differential test and benchmark oracle only (`CodecTests`).
-  All live WebP paths now run on Glass Act's in-house Rust codec (`rust/webp`,
-  via `RustWebP` / `WebPTile`): decoding (Stage 1), VP8L lossless tile and
-  keyframe encoding (Stage 2), and VP8 lossy first-paint, thumbnail, and
-  display overview snapshot encoding (Stage 3). `libwebp` remains compiled as
-  a test-only oracle until Stage 4 removes `ThirdParty/libwebp`.
-
-  `mux`/`demux`/tools/tests are stripped; `enc`/`dec`/`dsp`/`utils`/
-  `sharpyuv` are compiled as a SwiftPM C target.
-- **Why:** measured on real capture tile corpora (see BENCHMARKS.md):
-  VP8L lossless z4 achieves **379 B/tile on text content — 2× smaller than
-  the best system-framework codec (LZBITMAP, 737 B)** — round-trip
-  byte-lossless, ~66 MB/s single-core and embarrassingly parallel per tile.
-  No system framework offers a WebP encoder (ImageIO is decode-only), and
-  every system alternative was measured and dominated.
-- **Update procedure:** replace the directory from the upstream release
-  tarball, re-strip non-library paths, record the new tag + tarball hash
-  here, and re-run `swift test`, the golden replays, and
-  `glassact-bench keyframe` plus `glassact-bench replay --mode encode` on a
-  named trace (VP8L size and speed). If `COPYING` or `PATENTS` changed,
-  update `Apps/Shared/Acknowledgements.txt` to match.
-- **Notices in the apps:** the BSD license requires binary distributions to
-  reproduce the copyright notice. Both apps bundle
-  `Apps/Shared/Acknowledgements.txt` (Glass Act's MIT license, libwebp's
-  `COPYING` and `PATENTS`) and show it in their About panel.
-
 ## libaom, main at 9ace39e (`ThirdParty/libaom`, arm64 only)
 
 - **Upstream:** https://aomedia.googlesource.com/aom, commit
@@ -139,3 +108,12 @@ the exception to the default no-dependencies posture.
   derived from av1gpu, under its license.
 - **Update procedure:** none while it's a fork in progress. Record here
   which upstream commit a change was taken from.
+
+## Retired dependencies
+
+- **libwebp v1.6.0 (`ThirdParty/libwebp`, removed 2026-12-05):** replaced
+  across all live decode, lossless VP8L encode, and lossy VP8 encode paths by
+  Glass Act's in-house `std`-only Rust RFC 9649 WebP codec (`rust/webp`,
+  Stages 1–4; see `BENCHMARKS.md`). Differential tests now verify `rust/webp`
+  against Apple's system `ImageIO` decoder plus pinned `libwebp` v1.6.0 golden
+  vectors (`Tests/CodecTests/WebPGoldenVectors.swift`).

@@ -173,8 +173,8 @@ func cmdReplayEncode(_ reader: ScapReader, traceName: String, opts: Options) thr
         }
     }
     if countAllocs {
-        // All threads includes the encode workers (libwebp allocates per
-        // VP8L encode, INV-7); the encode thread is the engine's own queue.
+        // All threads includes the parallel encode workers (GCD dispatch
+        // overhead, INV-7); the encode thread is the engine's own queue.
         func line(_ name: String, _ rows: [AllocCounter.Counts]) {
             let all = rows.map { Double($0.allThreads) }.sorted()
             let own = rows.map { Double($0.armedThread) }.sorted()

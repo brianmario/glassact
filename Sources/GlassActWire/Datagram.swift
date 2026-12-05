@@ -9,7 +9,7 @@
 /// | 0x02 | LZ4      | Apple Compression `COMPRESSION_LZ4` of RAW          |
 /// | 0x07 | CACHE    | STORE_APPLY / REF — `CachePayload`                  |
 /// | 0x09 | LZBITMAP | Apple Compression `COMPRESSION_LZBITMAP` of RAW     |
-/// | 0x0A | WEBPL    | VP8L lossless (vendored libwebp) of RAW             |
+/// | 0x0A | WEBPL    | VP8L lossless (`rust/webp`) of RAW                  |
 /// | 0x0B | DELTA    | hash-pinned delta vs ACKed content — `DeltaPayload` |
 ///
 /// Reserved, never reused: 0x03–0x06 and 0x08. Scrolls ship as control TLVs
@@ -21,7 +21,7 @@ public enum Opcode {
     public static let raw: UInt8 = 0x01
     public static let lz4: UInt8 = 0x02
     public static let lzbitmap: UInt8 = 0x09
-    /// VP8L lossless (vendored libwebp) of the RAW payload — ~2× smaller
+    /// VP8L lossless (`rust/webp`) of the RAW payload — ~2× smaller
     /// than LZBITMAP on text tiles; used on moderate-size ticks where the
     /// (parallelized) encode cost fits the frame budget.
     public static let webpl: UInt8 = 0x0A

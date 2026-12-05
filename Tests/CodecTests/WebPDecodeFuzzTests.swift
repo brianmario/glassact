@@ -4,8 +4,8 @@ import GlassActCodec
 import GlassActTestSupport
 
 /// INV-6 inside the tile decoder. The datagram parser only frames a WEBPL
-/// payload; its bytes go straight to the vendored libwebp VP8L decoder (the
-/// one CVE-2023-4863 hit). This corpus is real `WebPTile` output for
+/// payload; its bytes go straight to Glass Act's `rust/webp` VP8L decoder.
+/// This corpus is real `WebPTile` output for
 /// screen-like tiles at the sizes the Viewer decodes, mutated with
 /// structure-aware edits (`WebPMutator`). The bar: never crash, never
 /// over-read the payload (ASan, `just test-asan`), never write outside the

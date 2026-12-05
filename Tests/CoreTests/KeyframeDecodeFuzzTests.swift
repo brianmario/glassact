@@ -6,7 +6,7 @@ import GlassActWire
 import GlassActTestSupport
 
 /// INV-6 inside the striped keyframe decode (§4.7). The video stream parser
-/// frames the stripes; their bytes go to libwebp, decoded in parallel into
+/// frames the stripes; their bytes go to `rust/webp`, decoded in parallel into
 /// adjacent row bands of one scratch buffer and blitted onto the canvas.
 /// The corpus is the host's own `encodeStripes` output (lossless and the
 /// lossy first paint) of a screen-like image, mutated per stripe

@@ -1574,11 +1574,10 @@ Sources/
   glassact-trace/          .scap inspection and diff
 Tests/                     WireTests CodecTests CoreTests TransportTests SessionTests ShareTests
                            (+ GlassActTestSupport)
-ThirdParty/libwebp/        vendored, BSD-3 (differential test/bench oracle in CodecTests only until Stage 4)
 ThirdParty/libaom/         vendored, BSD-2, arm64 only (AV1 realtime encode, kept unused; decode for tests)
 rust/av1/                  the AV1 CPU code (std only), a port of av1gpu (BSD-2)
 rust/quic/                 Glass Act's own QUIC v1 + TLS 1.3 transport (std only, §6)
-rust/webp/                 Glass Act's own RFC 9649 WebP decoder + VP8L lossless + VP8 lossy intra encoder (Stages 1–3; std only, NEON/SSE2)
+rust/webp/                 Glass Act's own RFC 9649 WebP codec (decoder + VP8L lossless + VP8 lossy intra; std only, NEON/SSE2)
 rust/native/               umbrella staticlib merging rust/av1 + rust/quic + rust/webp into libglassact_rust.a
 scripts/vendor-libaom      re-vendors libaom from a checkout
 Apps/GlassActApps.xcodeproj
@@ -1677,7 +1676,7 @@ Open work is in GitHub issues (labels: `performance`, `security`, `research`,
   change; `WireCompatTests` pins each message type's bytes as released
   builds send them. Bumping `WireVersion.current` drops every older release:
   a deliberate, very rare break that needs the owner's sign-off.
-- **No new dependencies.** System frameworks only, plus the vendored libwebp.
+- **No new dependencies.** System frameworks only (plus the vendored arm64-only `libaom` for tests/bench and Sparkle in the apps; see `ThirdParty/THIRD_PARTY.md`).
 - Every invariant keeps an `INV_*` test, and a failing one blocks merge.
 - Perf-relevant changes include before/after `glassact-bench` output on a
   named trace. A regression over 10 % needs a written justification.
