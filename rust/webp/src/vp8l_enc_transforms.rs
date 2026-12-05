@@ -10,7 +10,7 @@
 #![forbid(unsafe_code)]
 
 use crate::simd_vp8l_enc;
-use crate::vp8l_huffman_enc::histogram_entropy_bits;
+use crate::vp8l_huffman_enc::{histogram_entropy_bits, histogram_entropy_bits_u16, histogram_xlogx_delta_u16};
 use crate::vp8l_transforms::{ARGB_BLACK, predict_pixel, subsample_size};
 
 /// Component-wise wrapping subtraction `a - b` modulo 256 per ARGB channel.
@@ -59,6 +59,8 @@ pub struct PaletteDetector {
     epoch: u32,
     pub colors: [u32; 256],
     pub counts: [u32; 256],
+    /// Hash-table slot occupied by each discovered color `0..n` (avoids 1024-slot remap scan).
+    used_slots: [u16; 256],
     /// Remapping table from initial insertion id -> sorted palette index.
     remap: [u8; 256],
 }
@@ -72,6 +74,7 @@ impl Default for PaletteDetector {
             epoch: 0,
             colors: [0; 256],
             counts: [0; 256],
+            used_slots: [0; 256],
             remap: [0; 256],
         }
     }
@@ -110,6 +113,7 @@ impl PaletteDetector {
                     self.vals[slot] = n as u8;
                     self.colors[n] = px;
                     self.counts[n] = 1;
+                    self.used_slots[n] = slot as u16;
                     last_px = px;
                     last_id = n;
                     has_last = true;
@@ -169,7 +173,10 @@ impl PaletteDetector {
                 (a, lum, g, r, b)
             });
         } else {
-            // Greedy nearest-neighbor L1 ARGB tour starting at the most frequent color.
+            // Greedy nearest-neighbor L1 ARGB tour starting at the most frequent color,
+            // accelerated 4-colors-at-a-time via NEON/SSE2 on a contiguous color buffer.
+            let mut work_colors = [0u32; 256];
+            work_colors[..n].copy_from_slice(&self.colors[..n]);
             let mut best_i = 0usize;
             for i in 1..n {
                 if self.counts[i] > self.counts[best_i] {
@@ -177,22 +184,13 @@ impl PaletteDetector {
                 }
             }
             order.swap(0, best_i);
+            work_colors.swap(0, best_i);
             for pos in 1..n {
-                let prev = self.colors[order[pos - 1] as usize];
-                let mut best_j = pos;
-                let mut best_dist = u32::MAX;
-                for j in pos..n {
-                    let cand = self.colors[order[j] as usize];
-                    let d = argb_l1(prev, cand);
-                    if d < best_dist {
-                        best_dist = d;
-                        best_j = j;
-                        if d <= 1 {
-                            break;
-                        }
-                    }
-                }
+                let prev = work_colors[pos - 1];
+                let rel = simd_vp8l_enc::nearest_argb_l1(prev, &work_colors[pos..n]);
+                let best_j = pos + rel;
                 order.swap(pos, best_j);
+                work_colors.swap(pos, best_j);
             }
         }
 
@@ -201,12 +199,10 @@ impl PaletteDetector {
             out_palette.push(self.colors[old_id as usize]);
         }
 
-        // Update active hash slots so pixel mapping is a single O(1) probe.
-        let g = self.epoch;
-        for slot in 0..1024 {
-            if self.gens[slot] == g {
-                self.vals[slot] = self.remap[self.vals[slot] as usize];
-            }
+        // Update only the `n` active hash slots (`O(n)` instead of scanning all 1024 slots).
+        for old_id in 0..n {
+            let slot = self.used_slots[old_id] as usize;
+            self.vals[slot] = self.remap[old_id];
         }
     }
 
@@ -229,6 +225,7 @@ impl PaletteDetector {
         width: usize,
         height: usize,
         num_colors: usize,
+        palette: &[u32],
         out_indexed: &mut Vec<u32>,
     ) -> (usize, u32) {
         let width_bits: u32 = if num_colors <= 2 {
@@ -244,6 +241,81 @@ impl PaletteDetector {
         out_indexed.clear();
         out_indexed.resize(packed_w * height, 0);
 
+        match width_bits {
+            3 => {
+                // 1-bit packing (2 colors, 8 pixels per u32): direct register compare against `palette[0]`,
+                // zero hash probes!
+                let c0 = palette[0];
+                for y in 0..height {
+                    let srow = &pixels[y * width..(y + 1) * width];
+                    let drow = &mut out_indexed[y * packed_w..(y + 1) * packed_w];
+                    let octs = width >> 3;
+                    for (i, dst) in drow[..octs].iter_mut().enumerate() {
+                        let base = i * 8;
+                        let v = u32::from(srow[base] != c0)
+                            | (u32::from(srow[base + 1] != c0) << 1)
+                            | (u32::from(srow[base + 2] != c0) << 2)
+                            | (u32::from(srow[base + 3] != c0) << 3)
+                            | (u32::from(srow[base + 4] != c0) << 4)
+                            | (u32::from(srow[base + 5] != c0) << 5)
+                            | (u32::from(srow[base + 6] != c0) << 6)
+                            | (u32::from(srow[base + 7] != c0) << 7);
+                        *dst = v << 8;
+                    }
+                    let rem = width & 7;
+                    if rem != 0 {
+                        let mut v = 0u32;
+                        for k in 0..rem {
+                            v |= u32::from(srow[octs * 8 + k] != c0) << k;
+                        }
+                        drow[octs] = v << 8;
+                    }
+                }
+                return (packed_w, width_bits);
+            }
+            2 => {
+                // 2-bit packing (3..4 colors, 4 pixels per u32): direct register compare, zero hash probes!
+                let c0 = palette[0];
+                let c1 = palette[1];
+                let c2 = palette[2];
+                #[inline(always)]
+                fn idx4(px: u32, c0: u32, c1: u32, c2: u32) -> u32 {
+                    if px == c0 {
+                        0
+                    } else if px == c1 {
+                        1
+                    } else if px == c2 {
+                        2
+                    } else {
+                        3
+                    }
+                }
+                for y in 0..height {
+                    let srow = &pixels[y * width..(y + 1) * width];
+                    let drow = &mut out_indexed[y * packed_w..(y + 1) * packed_w];
+                    let quads = width >> 2;
+                    for (i, dst) in drow[..quads].iter_mut().enumerate() {
+                        let base = i * 4;
+                        let v = idx4(srow[base], c0, c1, c2)
+                            | (idx4(srow[base + 1], c0, c1, c2) << 2)
+                            | (idx4(srow[base + 2], c0, c1, c2) << 4)
+                            | (idx4(srow[base + 3], c0, c1, c2) << 6);
+                        *dst = v << 8;
+                    }
+                    let rem = width & 3;
+                    if rem != 0 {
+                        let mut v = 0u32;
+                        for k in 0..rem {
+                            v |= idx4(srow[quads * 4 + k], c0, c1, c2) << (k * 2);
+                        }
+                        drow[quads] = v << 8;
+                    }
+                }
+                return (packed_w, width_bits);
+            }
+            _ => {}
+        }
+
         let mut last_px = pixels[0];
         let mut last_idx = self.lookup_index(last_px);
         let mut map_px = |px: u32| -> u8 {
@@ -256,78 +328,23 @@ impl PaletteDetector {
             }
         };
 
-        match width_bits {
-            0 => {
-                for (src, dst) in pixels.iter().zip(out_indexed.iter_mut()) {
-                    *dst = (map_px(*src) as u32) << 8;
-                }
+        if width_bits == 0 {
+            for (src, dst) in pixels.iter().zip(out_indexed.iter_mut()) {
+                *dst = (map_px(*src) as u32) << 8;
             }
-            1 => {
-                // 4-bit packing (2 pixels per u32).
-                for y in 0..height {
-                    let srow = &pixels[y * width..(y + 1) * width];
-                    let drow = &mut out_indexed[y * packed_w..(y + 1) * packed_w];
-                    let pairs = width >> 1;
-                    for i in 0..pairs {
-                        let lo = map_px(srow[i * 2]);
-                        let hi = map_px(srow[i * 2 + 1]);
-                        drow[i] = ((lo | (hi << 4)) as u32) << 8;
-                    }
-                    if (width & 1) != 0 {
-                        drow[pairs] = (map_px(srow[width - 1]) as u32) << 8;
-                    }
+        } else {
+            // 4-bit packing (2 pixels per u32).
+            for y in 0..height {
+                let srow = &pixels[y * width..(y + 1) * width];
+                let drow = &mut out_indexed[y * packed_w..(y + 1) * packed_w];
+                let pairs = width >> 1;
+                for i in 0..pairs {
+                    let lo = map_px(srow[i * 2]);
+                    let hi = map_px(srow[i * 2 + 1]);
+                    drow[i] = ((lo | (hi << 4)) as u32) << 8;
                 }
-            }
-            2 => {
-                // 2-bit packing (4 pixels per u32).
-                for y in 0..height {
-                    let srow = &pixels[y * width..(y + 1) * width];
-                    let drow = &mut out_indexed[y * packed_w..(y + 1) * packed_w];
-                    let quads = width >> 2;
-                    for (i, dst) in drow[..quads].iter_mut().enumerate() {
-                        let base = i * 4;
-                        let v = map_px(srow[base])
-                            | (map_px(srow[base + 1]) << 2)
-                            | (map_px(srow[base + 2]) << 4)
-                            | (map_px(srow[base + 3]) << 6);
-                        *dst = (v as u32) << 8;
-                    }
-                    let rem = width & 3;
-                    if rem != 0 {
-                        let mut v = 0u8;
-                        for k in 0..rem {
-                            v |= map_px(srow[quads * 4 + k]) << (k * 2);
-                        }
-                        drow[quads] = (v as u32) << 8;
-                    }
-                }
-            }
-            _ => {
-                // 1-bit packing (8 pixels per u32).
-                for y in 0..height {
-                    let srow = &pixels[y * width..(y + 1) * width];
-                    let drow = &mut out_indexed[y * packed_w..(y + 1) * packed_w];
-                    let octs = width >> 3;
-                    for (i, dst) in drow[..octs].iter_mut().enumerate() {
-                        let base = i * 8;
-                        let v = map_px(srow[base])
-                            | (map_px(srow[base + 1]) << 1)
-                            | (map_px(srow[base + 2]) << 2)
-                            | (map_px(srow[base + 3]) << 3)
-                            | (map_px(srow[base + 4]) << 4)
-                            | (map_px(srow[base + 5]) << 5)
-                            | (map_px(srow[base + 6]) << 6)
-                            | (map_px(srow[base + 7]) << 7);
-                        *dst = (v as u32) << 8;
-                    }
-                    let rem = width & 7;
-                    if rem != 0 {
-                        let mut v = 0u8;
-                        for k in 0..rem {
-                            v |= map_px(srow[octs * 8 + k]) << k;
-                        }
-                        drow[octs] = (v as u32) << 8;
-                    }
+                if (width & 1) != 0 {
+                    drow[pairs] = (map_px(srow[width - 1]) as u32) << 8;
                 }
             }
         }
@@ -356,16 +373,28 @@ fn argb_l1(a: u32, b: u32) -> u32 {
     da + dr + dg + db
 }
 
+/// Scalar reference for `simd_vp8l_enc::nearest_argb_l1`.
+pub fn nearest_argb_l1_scalar(target: u32, candidates: &[u32]) -> usize {
+    let mut best_j = 0usize;
+    let mut best_d = u32::MAX;
+    for (j, &c) in candidates.iter().enumerate() {
+        let d = argb_l1(target, c);
+        if d < best_d {
+            best_d = d;
+            best_j = j;
+        }
+    }
+    best_j
+}
+
 /// Reusable scratch for predictor mode selection and cross-color search (`INV-7`).
 pub struct TransformSearchScratch {
     /// Accumulated per-channel residual histograms across previous blocks (incremental entropy).
     acc_hist: [[u32; 256]; 4],
-    /// Candidate per-channel residual histograms for one block.
-    cand_hist: [[u32; 256]; 4],
+    /// Candidate per-channel residual histograms for one block (`<= 8192` px fits in `u16`).
+    cand_hist: [[u16; 256]; 4],
     /// Best candidate per-channel residual histograms for the current block.
-    best_hist: [[u32; 256]; 4],
-    /// Combined histogram scratch for incremental entropy scoring.
-    comb_hist: [u32; 256],
+    best_hist: [[u16; 256]; 4],
     /// Row residual scratch for SIMD histogram accumulation.
     row_res: Vec<u32>,
 }
@@ -376,7 +405,6 @@ impl Default for TransformSearchScratch {
             acc_hist: [[0; 256]; 4],
             cand_hist: [[0; 256]; 4],
             best_hist: [[0; 256]; 4],
-            comb_hist: [0; 256],
             row_res: Vec::new(),
         }
     }
@@ -434,7 +462,7 @@ fn predictor_block_hist(
     mode: u32,
     has_alpha: bool,
     row_res: &mut Vec<u32>,
-    hist: &mut [[u32; 256]; 4],
+    hist: &mut [[u16; 256]; 4],
 ) {
     hist[0].fill(0);
     hist[1].fill(0);
@@ -463,12 +491,18 @@ fn predictor_block_hist(
                 &upper[xs + 1..xe + 1],
                 span_buf,
             );
-            for &res in span_buf.iter() {
-                hist[0][(res & 0xFF) as usize] += 1;
-                hist[1][((res >> 8) & 0xFF) as usize] += 1;
-                hist[2][((res >> 16) & 0xFF) as usize] += 1;
-                if has_alpha {
+            if has_alpha {
+                for &res in span_buf.iter() {
+                    hist[0][(res & 0xFF) as usize] += 1;
+                    hist[1][((res >> 8) & 0xFF) as usize] += 1;
+                    hist[2][((res >> 16) & 0xFF) as usize] += 1;
                     hist[3][((res >> 24) & 0xFF) as usize] += 1;
+                }
+            } else {
+                for &res in span_buf.iter() {
+                    hist[0][(res & 0xFF) as usize] += 1;
+                    hist[1][((res >> 8) & 0xFF) as usize] += 1;
+                    hist[2][((res >> 16) & 0xFF) as usize] += 1;
                 }
             }
         }
@@ -551,6 +585,16 @@ pub fn choose_and_apply_predictor(
 
             let best_mode = if exact_entropy_top_k == 0 {
                 scores[0].1
+            } else if scores[0].0 == 0 {
+                // Exact zero SAD: every residual pixel in this block is `0x0000_0000` (globally
+                // minimum 0-bit entropy). Skip all `predictor_block_hist` calls in O(1)!
+                let ys = y0.max(1);
+                let xs = x0.max(1);
+                let n_px = (y1.saturating_sub(ys) * x1.saturating_sub(xs)) as u32;
+                for h in scratch.acc_hist.iter_mut().take(channels) {
+                    h[0] += n_px;
+                }
+                scores[0].1
             } else {
                 // Stage 2: exact incremental 4-channel Shannon entropy on finalists.
                 let mut finalists = [0u32; 14];
@@ -564,7 +608,8 @@ pub fn choose_and_apply_predictor(
                         n_fin += 1;
                     }
                 }
-                // Always include sharp-edge UI anchors (Black/Left/Top/Select) when testing >= 3 finalists.
+                // Always include sharp-edge UI anchors (Black/Left/Top/Select) when testing >= 3 finalists;
+                // mode 0 (Black) can have huge L1 SAD on bright UI/text while achieving tiny entropy.
                 if exact_entropy_top_k >= 3 && !fast_mode_subset {
                     for &anchor in &[0u32, 1, 2, 11] {
                         if (used_mask & (1u16 << anchor)) == 0 {
@@ -576,7 +621,9 @@ pub fn choose_and_apply_predictor(
                 }
 
                 let mut chosen = finalists[0];
-                let mut best_cost = f64::INFINITY;
+                // Minimizing `H(acc + cand)` across modes for a fixed block pixel count is
+                // mathematically equivalent to maximizing `sum_{cand > 0} (xlogx(a+c) - xlogx(a))`.
+                let mut best_gain = f64::NEG_INFINITY;
                 for &m in &finalists[..n_fin] {
                     predictor_block_hist(
                         src,
@@ -590,15 +637,12 @@ pub fn choose_and_apply_predictor(
                         &mut scratch.row_res,
                         &mut scratch.cand_hist,
                     );
-                    let mut cost = 0.0f64;
+                    let mut gain = 0.0f64;
                     for ch in 0..channels {
-                        for bin in 0..256 {
-                            scratch.comb_hist[bin] = scratch.acc_hist[ch][bin] + scratch.cand_hist[ch][bin];
-                        }
-                        cost += histogram_entropy_bits(&scratch.comb_hist);
+                        gain += histogram_xlogx_delta_u16(&scratch.acc_hist[ch], &scratch.cand_hist[ch]);
                     }
-                    if cost < best_cost {
-                        best_cost = cost;
+                    if gain > best_gain {
+                        best_gain = gain;
                         chosen = m;
                         for ch in 0..channels {
                             scratch.best_hist[ch].copy_from_slice(&scratch.cand_hist[ch]);
@@ -607,7 +651,7 @@ pub fn choose_and_apply_predictor(
                 }
                 for ch in 0..channels {
                     for bin in 0..256 {
-                        scratch.acc_hist[ch][bin] += scratch.best_hist[ch][bin];
+                        scratch.acc_hist[ch][bin] += scratch.best_hist[ch][bin] as u32;
                     }
                 }
                 chosen
@@ -635,52 +679,63 @@ pub fn choose_and_apply_predictor(
             g_scores[m] = (global_sads[m], m as u32);
         }
         g_scores.sort_unstable();
-        let mut cands = [0u32; 8];
-        let mut nc = 0usize;
-        let mut mask = 0u16;
-        for &m in &[g_scores[0].1, g_scores[1].1, 1, 2, 7, 10, 11, 12] {
-            if (mask & (1u16 << m)) == 0 {
-                mask |= 1u16 << m;
-                cands[nc] = m;
-                nc += 1;
+        let skip_global = all_same && g_scores[0].0 == 0;
+        if !skip_global {
+            let mut cands = [0u32; 8];
+            let mut nc = 0usize;
+            // When all blocks already picked `first_m`, its exact entropy is already `tiled_entropy`,
+            // so skip re-scanning it while still checking alternative global modes (including 7 & 12
+            // for 2D gradients).
+            let mut mask = if all_same { 1u16 << (first_m >> 8) } else { 0u16 };
+            let probe: &[u32] = if exact_entropy_top_k >= 3 {
+                &[g_scores[0].1, g_scores[1].1, 1, 2, 7, 10, 11, 12]
+            } else {
+                &[g_scores[0].1, g_scores[1].1, 1, 2, 7, 12]
+            };
+            for &m in probe {
+                if (mask & (1u16 << m)) == 0 {
+                    mask |= 1u16 << m;
+                    cands[nc] = m;
+                    nc += 1;
+                }
             }
-        }
-        let map_overhead = if all_same {
-            0.0
-        } else {
-            40.0 + (tiles_w * tiles_h) as f64 * 4.0
-        };
-        let mut best_global_mode = None;
-        let mut best_global_ent = tiled_entropy + map_overhead;
-        for &m in &cands[..nc] {
-            predictor_block_hist(
-                src,
-                width,
-                0,
-                width,
-                0,
-                height,
-                m,
-                has_alpha,
-                &mut scratch.row_res,
-                &mut scratch.cand_hist,
-            );
-            let mut ent = 0.0f64;
-            for hist in scratch.cand_hist.iter().take(channels) {
-                ent += histogram_entropy_bits(hist);
+            let map_overhead = if all_same {
+                0.0
+            } else {
+                40.0 + (tiles_w * tiles_h) as f64 * 4.0
+            };
+            let mut best_global_mode = None;
+            let mut best_global_ent = tiled_entropy + map_overhead;
+            for &m in &cands[..nc] {
+                predictor_block_hist(
+                    src,
+                    width,
+                    0,
+                    width,
+                    0,
+                    height,
+                    m,
+                    has_alpha,
+                    &mut scratch.row_res,
+                    &mut scratch.cand_hist,
+                );
+                let mut ent = 0.0f64;
+                for hist in scratch.cand_hist.iter().take(channels) {
+                    ent += histogram_entropy_bits_u16(hist);
+                }
+                if ent < best_global_ent {
+                    best_global_ent = ent;
+                    best_global_mode = Some(m);
+                }
             }
-            if ent < best_global_ent {
-                best_global_ent = ent;
-                best_global_mode = Some(m);
+            if let Some(gm) = best_global_mode {
+                let single_bits = 6u32.max((width.max(height).next_power_of_two().trailing_zeros()).min(9));
+                final_bits = single_bits.clamp(2, 9);
+                let nw = subsample_size(width, final_bits);
+                let nh = subsample_size(height, final_bits);
+                out_modes.clear();
+                out_modes.resize(nw * nh, gm << 8);
             }
-        }
-        if let Some(gm) = best_global_mode {
-            let single_bits = 6u32.max((width.max(height).next_power_of_two().trailing_zeros()).min(9));
-            final_bits = single_bits.clamp(2, 9);
-            let nw = subsample_size(width, final_bits);
-            let nh = subsample_size(height, final_bits);
-            out_modes.clear();
-            out_modes.resize(nw * nh, gm << 8);
         }
     }
 
@@ -775,6 +830,52 @@ pub fn apply_forward_predictor(
     }
 }
 
+/// Scalar reference for `simd_vp8l_enc::cross_color_stats_block`.
+pub fn cross_color_stats_block_scalar(
+    pixels: &[u32],
+    width: usize,
+    x0: usize,
+    x1: usize,
+    y0: usize,
+    y1: usize,
+) -> [i64; 5] {
+    let mut sum_gg = 0i64;
+    let mut sum_rr = 0i64;
+    let mut sum_rg = 0i64;
+    let mut sum_bg = 0i64;
+    let mut sum_br = 0i64;
+    for y in y0..y1 {
+        let row = &pixels[y * width + x0..y * width + x1];
+        for &p in row {
+            let g = ((p >> 8) as u8 as i8) as i64;
+            let r = ((p >> 16) as u8 as i8) as i64;
+            let b = (p as u8 as i8) as i64;
+            sum_gg += g * g;
+            sum_rr += r * r;
+            sum_rg += r * g;
+            sum_bg += b * g;
+            sum_br += b * r;
+        }
+    }
+    [sum_gg, sum_rr, sum_rg, sum_bg, sum_br]
+}
+
+/// Scalar reference for `simd_vp8l_enc::apply_cross_color_span`.
+pub fn apply_cross_color_span_scalar(pixels: &mut [u32], g2r: i8, g2b: i8, r2b: i8) {
+    for p in pixels.iter_mut() {
+        let v = *p;
+        let g = (v >> 8) as u8;
+        let r = (v >> 16) as u8;
+        let b = v as u8;
+        let nr = r.wrapping_sub(color_transform_delta(g2r, g));
+        // Forward cross-color subtracts `r2b` using ORIGINAL `r` (exact inverse).
+        let nb = b
+            .wrapping_sub(color_transform_delta(g2b, g))
+            .wrapping_sub(color_transform_delta(r2b, r));
+        *p = (v & 0xFF00_FF00) | ((nr as u32) << 16) | (nb as u32);
+    }
+}
+
 /// Computes analytical 2x2 least-squares cross-color multipliers `(g2r, g2b, r2b)` over
 /// block `[x0..x1) x [y0..y1)` of residual pixels, keeping the multipliers only when they
 /// strictly reduce R+B Shannon entropy.
@@ -796,10 +897,10 @@ pub fn choose_and_apply_cross_color(
     let mut total_bits_saved = 0.0f64;
     let mut any_nonzero = false;
 
-    let mut r_orig_hist = [0u32; 256];
-    let mut b_orig_hist = [0u32; 256];
-    let mut r_new_hist = [0u32; 256];
-    let mut b_new_hist = [0u32; 256];
+    let mut r_orig_hist = [0u16; 256];
+    let mut b_orig_hist = [0u16; 256];
+    let mut r_new_hist = [0u16; 256];
+    let mut b_new_hist = [0u16; 256];
 
     for by in 0..tiles_h {
         let y0 = by * block;
@@ -808,25 +909,8 @@ pub fn choose_and_apply_cross_color(
             let x0 = bx * block;
             let x1 = (x0 + block).min(width);
 
-            let mut sum_gg = 0i64;
-            let mut sum_rr = 0i64;
-            let mut sum_rg = 0i64;
-            let mut sum_bg = 0i64;
-            let mut sum_br = 0i64;
-
-            for y in y0..y1 {
-                let row = &pixels[y * width + x0..y * width + x1];
-                for &p in row {
-                    let g = ((p >> 8) as u8 as i8) as i64;
-                    let r = ((p >> 16) as u8 as i8) as i64;
-                    let b = (p as u8 as i8) as i64;
-                    sum_gg += g * g;
-                    sum_rr += r * r;
-                    sum_rg += r * g;
-                    sum_bg += b * g;
-                    sum_br += b * r;
-                }
-            }
+            let [sum_gg, sum_rr, sum_rg, sum_bg, sum_br] =
+                simd_vp8l_enc::cross_color_stats_block(pixels, width, x0, x1, y0, y1);
 
             let g2r: i8 = if sum_gg > 0 {
                 ((sum_rg as f64 / sum_gg as f64) * 32.0).round().clamp(-128.0, 127.0) as i8
@@ -857,33 +941,74 @@ pub fn choose_and_apply_cross_color(
                 (0, 0)
             };
 
-            if (g2r | g2b | r2b) == 0 {
+            let check_r = g2r != 0;
+            let check_b = (g2b | r2b) != 0;
+            if !check_r && !check_b {
                 continue;
             }
 
-            // Verify the candidate multipliers genuinely reduce R+B entropy on this block.
-            r_orig_hist.fill(0);
-            b_orig_hist.fill(0);
-            r_new_hist.fill(0);
-            b_new_hist.fill(0);
-            for y in y0..y1 {
-                let row = &pixels[y * width + x0..y * width + x1];
-                for &p in row {
-                    let g = (p >> 8) as u8;
-                    let r = (p >> 16) as u8;
-                    let b = p as u8;
-                    r_orig_hist[r as usize] += 1;
-                    b_orig_hist[b as usize] += 1;
-                    let nr = r.wrapping_sub(color_transform_delta(g2r, g));
-                    let nb = b
-                        .wrapping_sub(color_transform_delta(g2b, g))
-                        .wrapping_sub(color_transform_delta(r2b, r));
-                    r_new_hist[nr as usize] += 1;
-                    b_new_hist[nb as usize] += 1;
+            // Verify only the non-zero candidate channel(s) genuinely reduce Shannon entropy.
+            if check_r {
+                r_orig_hist.fill(0);
+                r_new_hist.fill(0);
+            }
+            if check_b {
+                b_orig_hist.fill(0);
+                b_new_hist.fill(0);
+            }
+            if check_r && check_b {
+                for y in y0..y1 {
+                    let row = &pixels[y * width + x0..y * width + x1];
+                    for &p in row {
+                        let g = (p >> 8) as u8;
+                        let r = (p >> 16) as u8;
+                        let b = p as u8;
+                        r_orig_hist[r as usize] += 1;
+                        b_orig_hist[b as usize] += 1;
+                        let nr = r.wrapping_sub(color_transform_delta(g2r, g));
+                        let nb = b
+                            .wrapping_sub(color_transform_delta(g2b, g))
+                            .wrapping_sub(color_transform_delta(r2b, r));
+                        r_new_hist[nr as usize] += 1;
+                        b_new_hist[nb as usize] += 1;
+                    }
+                }
+            } else if check_r {
+                for y in y0..y1 {
+                    let row = &pixels[y * width + x0..y * width + x1];
+                    for &p in row {
+                        let g = (p >> 8) as u8;
+                        let r = (p >> 16) as u8;
+                        r_orig_hist[r as usize] += 1;
+                        let nr = r.wrapping_sub(color_transform_delta(g2r, g));
+                        r_new_hist[nr as usize] += 1;
+                    }
+                }
+            } else {
+                for y in y0..y1 {
+                    let row = &pixels[y * width + x0..y * width + x1];
+                    for &p in row {
+                        let g = (p >> 8) as u8;
+                        let r = (p >> 16) as u8;
+                        let b = p as u8;
+                        b_orig_hist[b as usize] += 1;
+                        let nb = b
+                            .wrapping_sub(color_transform_delta(g2b, g))
+                            .wrapping_sub(color_transform_delta(r2b, r));
+                        b_new_hist[nb as usize] += 1;
+                    }
                 }
             }
-            let r_saved = histogram_entropy_bits(&r_orig_hist) - histogram_entropy_bits(&r_new_hist);
-            let b_saved = histogram_entropy_bits(&b_orig_hist) - histogram_entropy_bits(&b_new_hist);
+            let r_saved = if check_r {
+                histogram_entropy_bits_u16(&r_orig_hist) - histogram_entropy_bits_u16(&r_new_hist)
+            } else {
+                0.0
+            };
+            let b_saved = if check_b {
+                histogram_entropy_bits_u16(&b_orig_hist) - histogram_entropy_bits_u16(&b_new_hist)
+            } else {
+                0.0
+            };
 
             let final_g2r = if r_saved > 2.0 { g2r } else { 0 };
             let (final_g2b, final_r2b) = if b_saved > 2.0 { (g2b, r2b) } else { (0, 0) };
@@ -905,7 +1030,7 @@ pub fn choose_and_apply_cross_color(
         return false;
     }
 
-    // Apply chosen forward cross-color transform in place.
+    // Apply chosen forward cross-color transform in place (SIMD).
     for by in 0..tiles_h {
         let y0 = by * block;
         let y1 = (y0 + block).min(height);
@@ -921,18 +1046,7 @@ pub fn choose_and_apply_cross_color(
             let x1 = (x0 + block).min(width);
             for y in y0..y1 {
                 let row = &mut pixels[y * width + x0..y * width + x1];
-                for p in row.iter_mut() {
-                    let v = *p;
-                    let g = (v >> 8) as u8;
-                    let r = (v >> 16) as u8;
-                    let b = v as u8;
-                    let nr = r.wrapping_sub(color_transform_delta(g2r, g));
-                    // Forward cross-color subtracts `r2b` using ORIGINAL `r` (exact inverse).
-                    let nb = b
-                        .wrapping_sub(color_transform_delta(g2b, g))
-                        .wrapping_sub(color_transform_delta(r2b, r));
-                    *p = (v & 0xFF00_FF00) | ((nr as u32) << 16) | (nb as u32);
-                }
+                simd_vp8l_enc::apply_cross_color_span(row, g2r, g2b, r2b);
             }
         }
     }

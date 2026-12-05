@@ -17,7 +17,7 @@
 
 use std::sync::OnceLock;
 
-use crate::vp8_bool_enc::BoolEncoder;
+use crate::vp8_bool_enc::{BoolEncoder, emit_byte_slow};
 use crate::vp8_dsp::{inverse_dct4x4_add, inverse_dct4x4_dc_add, inverse_wht4x4};
 use crate::vp8_enc_dsp::{
     Neighbors4x4, ac_sse16x16, bgra_to_yuv420_planes, forward_dct4x4, forward_dct4x4_tight, forward_wht4x4,
@@ -26,8 +26,8 @@ use crate::vp8_enc_dsp::{
 use crate::vp8_tables::{
     AC_QLOOKUP, B_DC_PRED, B_HD_PRED, B_HE_PRED, B_LD_PRED, B_RD_PRED, B_TM_PRED, B_VE_PRED, B_VL_PRED, B_VR_PRED,
     CAT3_PROBS, CAT4_PROBS, CAT5_PROBS, CAT6_PROBS, COEFF_BANDS, COEFF_UPDATE_PROBS, DC_PRED, DC_QLOOKUP,
-    DEFAULT_COEFF_PROBS, DEFAULT_FLAT_COEFF_PROBS, H_PRED, KF_BMODE_PROBS, NUM_BANDS, NUM_BMODES, NUM_CTX, NUM_PROBAS,
-    NUM_TYPES, TM_PRED, V_PRED, ZIGZAG,
+    DEFAULT_COEFF_PROBS, H_PRED, KF_BMODE_PROBS, NUM_BANDS, NUM_BMODES, NUM_CTX, NUM_PROBAS, NUM_TYPES, TM_PRED,
+    V_PRED, ZIGZAG,
 };
 use crate::{Error, MAX_DIMENSION, MAX_PIXELS, Result};
 
@@ -35,8 +35,8 @@ const VP8_START_CODE: [u8; 3] = [0x9D, 0x01, 0x2A];
 const PLANE_PAD: usize = 16;
 const MAX_LEVEL: i32 = 2047;
 const MAX_PART0_SIZE: usize = (1 << 19) - 1;
+const SMALL_MAG_LIMIT: usize = 67;
 const INF_COST: u64 = u64::MAX / 4;
-const SMALL_MAG_LIMIT: usize = 16;
 
 /// `-256 * log2(p / 256)` rounded to integer, in 1/256-bit units (`p = 1..=255`).
 const BIT_COST: [u16; 256] = [
@@ -73,16 +73,25 @@ fn bit_cost(bit: bool, prob: u8) -> u32 {
     if bit { cost1(prob) } else { cost0(prob) }
 }
 
-/// Precomputed bit-cost tables for `DEFAULT_FLAT_COEFF_PROBS` and `KF_BMODE_PROBS`.
+/// Precomputed L1-resident bit-cost tables for `DEFAULT_COEFF_PROBS` and `KF_BMODE_PROBS`.
+/// Indexed by `band` (`0..8`) instead of `n` (`0..16`) so `SMALL_MAG_LIMIT = 67` covers
+/// Categories 1..5 in ~12.8 KB, and `cat6_base + cat6_extra` covers Category 6 (`67..=2047`)
+/// in 2 L1 loads with zero runtime `magnitude_cost_slow` calls at any quality `0..=100`.
 struct DefaultCostTables {
-    /// `eob_yes[t][n][ctx]` = `cost1(p[0])`, `eob_no[t][n][ctx]` = `cost0(p[0])`.
-    eob_no: [[[u16; NUM_CTX]; 16]; NUM_TYPES],
-    eob_yes: [[[u16; NUM_CTX]; 16]; NUM_TYPES],
-    /// `zero_bit[t][n][ctx]` = `cost0(p[1])`.
-    zero_bit: [[[u16; NUM_CTX]; 16]; NUM_TYPES],
-    /// `nz_small[t][n][ctx][mag]` = `cost1(p[1]) + magnitude_cost(mag, p) + 256` (includes sign bit!)
-    /// for `mag in 1..SMALL_MAG_LIMIT`.
-    nz_small: [[[[u16; SMALL_MAG_LIMIT]; NUM_CTX]; 16]; NUM_TYPES],
+    /// `eob_no[t][band][ctx]` = `cost0(p[0])`, `eob_yes[t][band][ctx]` = `cost1(p[0])`
+    /// (padded to 4 contexts for shift-only band indexing).
+    eob_no: [[[u16; 4]; NUM_BANDS]; NUM_TYPES],
+    eob_yes: [[[u16; 4]; NUM_BANDS]; NUM_TYPES],
+    /// `zero_bit[t][band][ctx]` = `cost0(p[1])`.
+    zero_bit: [[[u16; 4]; NUM_BANDS]; NUM_TYPES],
+    /// `nz_small[t][band][mag][ctx]` = `cost1(p[1]) + magnitude_cost(mag, p) + 256` (includes sign bit!)
+    /// for `mag in 1..67` (Categories 1..5). Transposed `[mag][ctx]` so all 3 contexts for a
+    /// `(band, mag)` sit in 6 contiguous bytes of the same cache line (`mag << 3` stride).
+    nz_small: [[[[u16; 4]; SMALL_MAG_LIMIT]; NUM_BANDS]; NUM_TYPES],
+    /// `cat6_base[t][band][ctx]` = fixed tree prefix cost for Category 6 (`mag >= 67`) + sign bit.
+    cat6_base: [[[u16; 4]; NUM_BANDS]; NUM_TYPES],
+    /// `cat6_extra[rem]` = exact 11-bit `CAT6_PROBS` cost for `rem = (mag - 67).min(2047)`.
+    cat6_extra: [u16; 2048],
     /// `bmode_costs[above][left][mode]` in 1/256-bit units.
     bmode_costs: [[[u16; NUM_BMODES]; NUM_BMODES]; NUM_BMODES],
 }
@@ -92,23 +101,40 @@ static DEFAULT_COSTS: OnceLock<Box<DefaultCostTables>> = OnceLock::new();
 fn default_costs() -> &'static DefaultCostTables {
     DEFAULT_COSTS.get_or_init(|| {
         let mut tbl = Box::new(DefaultCostTables {
-            eob_no: [[[0; NUM_CTX]; 16]; NUM_TYPES],
-            eob_yes: [[[0; NUM_CTX]; 16]; NUM_TYPES],
-            zero_bit: [[[0; NUM_CTX]; 16]; NUM_TYPES],
-            nz_small: [[[[0; SMALL_MAG_LIMIT]; NUM_CTX]; 16]; NUM_TYPES],
+            eob_no: [[[0; 4]; NUM_BANDS]; NUM_TYPES],
+            eob_yes: [[[0; 4]; NUM_BANDS]; NUM_TYPES],
+            zero_bit: [[[0; 4]; NUM_BANDS]; NUM_TYPES],
+            nz_small: [[[[0; 4]; SMALL_MAG_LIMIT]; NUM_BANDS]; NUM_TYPES],
+            cat6_base: [[[0; 4]; NUM_BANDS]; NUM_TYPES],
+            cat6_extra: [0; 2048],
             bmode_costs: [[[0; NUM_BMODES]; NUM_BMODES]; NUM_BMODES],
         });
+        for (rem, slot) in tbl.cat6_extra.iter_mut().enumerate() {
+            let mut extra = 0u32;
+            let nbits = CAT6_PROBS.len();
+            for (i, &pr) in CAT6_PROBS.iter().enumerate() {
+                let bit = ((rem >> (nbits - 1 - i)) & 1) != 0;
+                extra += bit_cost(bit, pr);
+            }
+            *slot = extra as u16;
+        }
         for t in 0..NUM_TYPES {
-            for n in 0..16 {
+            for b in 0..NUM_BANDS {
                 for c in 0..NUM_CTX {
-                    let p = &DEFAULT_FLAT_COEFF_PROBS[t][n][c];
-                    tbl.eob_no[t][n][c] = cost0(p[0]) as u16;
-                    tbl.eob_yes[t][n][c] = cost1(p[0]) as u16;
-                    tbl.zero_bit[t][n][c] = cost0(p[1]) as u16;
+                    let p = &DEFAULT_COEFF_PROBS[t][b][c];
+                    tbl.eob_no[t][b][c] = cost0(p[0]) as u16;
+                    tbl.eob_yes[t][b][c] = cost1(p[0]) as u16;
+                    tbl.zero_bit[t][b][c] = cost0(p[1]) as u16;
                     let base = cost1(p[1]) + 256;
-                    for (mag, slot) in tbl.nz_small[t][n][c].iter_mut().enumerate().skip(1) {
-                        *slot = (base + magnitude_cost_slow(mag as i32, p)) as u16;
+                    for (mag, row) in tbl.nz_small[t][b].iter_mut().enumerate().skip(1) {
+                        row[c] = (base + magnitude_cost_slow(mag as i32, p)) as u16;
                     }
+                    tbl.cat6_base[t][b][c] = (base
+                        + cost1(p[2])
+                        + cost1(p[3])
+                        + cost1(p[6])
+                        + cost1(p[8])
+                        + cost1(p[10])) as u16;
                 }
             }
         }
@@ -244,15 +270,38 @@ fn magnitude_cost_slow(mag: i32, p: &[u8; NUM_PROBAS]) -> u32 {
     }
 }
 
-/// Fast cost of coding a non-zero coefficient (`p[1] = 1` + magnitude + sign bit `256`),
-/// excluding `p[0]` (EOB).
+/// O(1) cost of coding a non-zero coefficient (`p[1] = 1` + magnitude + sign bit `256`),
+/// excluding `p[0]` (EOB). Zero calls to `magnitude_cost_slow` at any quality `0..=100`.
 #[inline(always)]
-fn nz_coeff_cost(costs: &DefaultCostTables, t: usize, n: usize, ctx: usize, mag: i32) -> u32 {
-    if (mag as usize) < SMALL_MAG_LIMIT {
-        costs.nz_small[t][n][ctx][mag as usize] as u32
+fn nz_coeff_cost(costs: &DefaultCostTables, t: usize, band: usize, ctx: usize, mag: i32) -> u32 {
+    let m = mag as usize;
+    if m < SMALL_MAG_LIMIT {
+        costs.nz_small[t][band][m][ctx & 3] as u32
     } else {
-        let p = &DEFAULT_FLAT_COEFF_PROBS[t][n][ctx];
-        cost1(p[1]) + magnitude_cost_slow(mag, p) + 256
+        (costs.cat6_base[t][band][ctx & 3] as u32) + (costs.cat6_extra[(m - SMALL_MAG_LIMIT).min(2047)] as u32)
+    }
+}
+
+/// Fetches non-zero coefficient bit costs for all 3 contexts (`ctx = 0, 1, 2`) in a single
+/// range check and single L1 cache-line load.
+#[inline(always)]
+fn nz_costs_all3(
+    nz_band: &[[u16; 4]; SMALL_MAG_LIMIT],
+    c6_band: &[u16; 4],
+    c6_extra: &[u16; 2048],
+    mag: i32,
+) -> [u32; 3] {
+    let m = mag as usize;
+    if m < SMALL_MAG_LIMIT {
+        let row = nz_band[m];
+        [row[0] as u32, row[1] as u32, row[2] as u32]
+    } else {
+        let ex = c6_extra[(m - SMALL_MAG_LIMIT).min(2047)] as u32;
+        [
+            c6_band[0] as u32 + ex,
+            c6_band[1] as u32 + ex,
+            c6_band[2] as u32 + ex,
+        ]
     }
 }
 
@@ -264,15 +313,20 @@ struct FastQuant {
     inv: [u64; 2],
     /// Deadzone rounding bias for fast screening (~0.40 * q).
     fast_bias: [i32; 2],
+    /// Exact zero-quantization threshold `q - fast_bias` (skips 64-bit multiply on ~70% of AC coeffs).
+    zero_thresh: [i32; 2],
 }
 
 impl FastQuant {
     fn new(dc: i16, ac: i16) -> Self {
         let inv_of = |q: i16| -> u64 { (1u64 << 24).div_ceil(q as u64) };
+        let fb0 = ((dc as i32) * 102) >> 8;
+        let fb1 = ((ac as i32) * 96) >> 8;
         Self {
             q: [dc, ac],
             inv: [inv_of(dc), inv_of(ac)],
-            fast_bias: [((dc as i32) * 102) >> 8, ((ac as i32) * 96) >> 8],
+            fast_bias: [fb0, fb1],
+            zero_thresh: [(dc as i32) - fb0, (ac as i32) - fb1],
         }
     }
 
@@ -384,6 +438,50 @@ struct MbRecord {
     b_modes: [u8; 16],
 }
 
+/// Reusable per-macroblock working scratch owned by `Vp8Encoder` (`INV-7`), eliminating
+/// ~6.5 KB of per-MB stack zero-initialization (`_platform_memset_pattern16`) and struct copies.
+struct Vp8MbScratch {
+    choice: [[i16; 3]; 16],
+    i16_preds: [[u8; 256]; 4],
+    i16_raw_pair: [[[i16; 16]; 16]; 2],
+    i16_y2_pair: [[i16; 16]; 2],
+    i16_y2_zz: [i16; 16],
+    i16_y1_zz: [[i16; 16]; 16],
+    i16_y_dq: [i16; 256],
+    i4_preds: [[u8; 16]; 10],
+    i4_raw_pair: [[i16; 16]; 2],
+    i4_levels: [[i16; 16]; 16],
+    uv_preds_u: [[u8; 64]; 4],
+    uv_preds_v: [[u8; 64]; 4],
+    uv_raw_u_pair: [[[i16; 16]; 4]; 2],
+    uv_raw_v_pair: [[[i16; 16]; 4]; 2],
+    uv_u_levels: [[i16; 16]; 4],
+    uv_v_levels: [[i16; 16]; 4],
+}
+
+impl Default for Vp8MbScratch {
+    fn default() -> Self {
+        Self {
+            choice: [[0; 3]; 16],
+            i16_preds: [[0; 256]; 4],
+            i16_raw_pair: [[[0; 16]; 16]; 2],
+            i16_y2_pair: [[0; 16]; 2],
+            i16_y2_zz: [0; 16],
+            i16_y1_zz: [[0; 16]; 16],
+            i16_y_dq: [0; 256],
+            i4_preds: [[0; 16]; 10],
+            i4_raw_pair: [[0; 16]; 2],
+            i4_levels: [[0; 16]; 16],
+            uv_preds_u: [[0; 64]; 4],
+            uv_preds_v: [[0; 64]; 4],
+            uv_raw_u_pair: [[[0; 16]; 4]; 2],
+            uv_raw_v_pair: [[[0; 16]; 4]; 2],
+            uv_u_levels: [[0; 16]; 4],
+            uv_v_levels: [[0; 16]; 4],
+        }
+    }
+}
+
 /// Single-pass division-free deadzone quantization + transform-domain RD score (`dist_256, rate_256, nz`).
 /// Used during mode screening so we never run trellis or iDCT on losing candidate modes.
 #[inline]
@@ -397,32 +495,39 @@ fn fast_screen_block_rd(
     ctx0: usize,
     start: usize,
 ) -> (u64, u32, bool) {
+    let eob_no_t = &costs.eob_no[block_type];
+    let eob_yes_t = &costs.eob_yes[block_type];
+    let zero_bit_t = &costs.zero_bit[block_type];
+
+    let start_band = COEFF_BANDS[start];
     let mut dist = 0u64;
     let mut ctx = ctx0;
     let mut rate_nz = 0u32;
-    let mut pending_rate = costs.eob_yes[block_type][start][ctx0] as u32;
-    let mut best_end_rate = costs.eob_no[block_type][start][ctx0] as u32;
+    let mut pending_rate = eob_yes_t[start_band][ctx0] as u32;
+    let mut best_end_rate = eob_no_t[start_band][ctx0] as u32;
     let mut has_nz = false;
 
     for n in start..16 {
         let v = raw[ZIGZAG[n]] as i32;
         let abs_v = v.abs();
         let ac = usize::from(n > 0);
-        let mag = fq.div(abs_v + fq.fast_bias[ac], ac).min(MAX_LEVEL);
-        if mag == 0 {
+        let band = COEFF_BANDS[n];
+        if abs_v < fq.zero_thresh[ac] {
             dist += ((abs_v as u64) * (abs_v as u64)) << dist_shift;
-            pending_rate += costs.zero_bit[block_type][n][ctx] as u32;
+            pending_rate += zero_bit_t[band][ctx] as u32;
             ctx = 0;
         } else {
+            let mag = fq.div(abs_v + fq.fast_bias[ac], ac).min(MAX_LEVEL);
             let err = (abs_v - mag * fq.q[ac] as i32).unsigned_abs() as u64;
             dist += (err * err) << dist_shift;
-            rate_nz += pending_rate + nz_coeff_cost(costs, block_type, n, ctx, mag);
+            rate_nz += pending_rate + nz_coeff_cost(costs, block_type, band, ctx, mag);
             ctx = if mag == 1 { 1 } else { 2 };
             has_nz = true;
             let next_n = n + 1;
             if next_n < 16 {
-                best_end_rate = rate_nz + costs.eob_no[block_type][next_n][ctx] as u32;
-                pending_rate = costs.eob_yes[block_type][next_n][ctx] as u32;
+                let next_band = COEFF_BANDS[next_n];
+                best_end_rate = rate_nz + eob_no_t[next_band][ctx] as u32;
+                pending_rate = eob_yes_t[next_band][ctx] as u32;
             } else {
                 best_end_rate = rate_nz;
                 pending_rate = 0;
@@ -434,10 +539,11 @@ fn fast_screen_block_rd(
 
 /// Exact division-free backward-DP trellis quantizer for one 4x4 block (`start = 0` or `1`).
 ///
-/// Writes chosen quantized levels in **zig-zag** order into `levels_zz[start..16]`,
-/// and returns `(last_nz_plus_one, rate_bits_256)` where `last_nz_plus_one == 0` means all-zero.
+/// Writes chosen quantized levels in **zig-zag** order into `levels_zz[start..last_nz_plus_one]`,
+/// and returns `(last_nz_plus_one, rate_bits_256)` where `last_nz_plus_one == 0` means all-zero
+/// (when `COMPUTE_RATE == false`, skips rate accumulation during backtrack).
 #[allow(clippy::too_many_arguments)]
-fn trellis_quantize_block(
+fn trellis_quantize_block<const COMPUTE_RATE: bool>(
     raw: &[i16; 16],
     fq: &FastQuant,
     dist_shift: u32,
@@ -446,190 +552,322 @@ fn trellis_quantize_block(
     block_type: usize,
     ctx0: usize,
     start: usize,
+    choice: &mut [[i16; 3]; 16],
     levels_zz: &mut [i16; 16],
 ) -> (usize, u32) {
-    let mut zz = [0i32; 16];
+    let eob_no_t = &costs.eob_no[block_type];
+    let eob_yes_t = &costs.eob_yes[block_type];
+    let zero_bit_t = &costs.zero_bit[block_type];
+    let nz_t = &costs.nz_small[block_type];
+    let c6_t = &costs.cat6_base[block_type];
+    let c6_extra = &costs.cat6_extra;
+
+    // Reverse scan for `last_cand`: stops at the highest-frequency non-trivial coefficient
+    // with zero distortion math (constant tail distortion cancels across all DP paths).
+    let q_ac = fq.q[1] as i32;
+    let thresh_ac = (q_ac + 3) >> 2;
     let mut last_cand: isize = -1;
-    let mut total_zero_dist = 0u64;
-    for n in start..16 {
-        let v = raw[ZIGZAG[n]] as i32;
-        zz[n] = v;
-        let qstep = fq.q[usize::from(n > 0)] as i32;
-        let abs_v = v.abs();
-        if (abs_v << 2) >= qstep {
-            last_cand = n as isize;
+    let mut k = 15usize;
+    while k > start {
+        if (raw[ZIGZAG[k]] as i32).abs() >= thresh_ac {
+            last_cand = k as isize;
+            break;
         }
-        total_zero_dist += ((abs_v as u64) * (abs_v as u64)) << dist_shift;
+        k -= 1;
+    }
+    if last_cand < 0 {
+        let q_s = fq.q[usize::from(start > 0)] as i32;
+        if (raw[ZIGZAG[start]] as i32).abs() >= ((q_s + 3) >> 2) {
+            last_cand = start as isize;
+        }
     }
 
+    let start_band = COEFF_BANDS[start];
+    let ctx0 = ctx0.min(2);
     if last_cand < start as isize {
-        return (0, costs.eob_no[block_type][start][ctx0] as u32);
+        return (0, if COMPUTE_RATE { eob_no_t[start_band][ctx0] as u32 } else { 0 });
     }
     let last_c = last_cand as usize;
 
     // Fast path for single-coefficient blocks (DC-only Y1/Y2/UV — very frequent).
+    // Fully inlined (no closure spill/call; tail distortion cancels identically across all 3 candidates).
     if last_c == start {
-        let v = zz[start];
+        let v = raw[ZIGZAG[start]] as i32;
         let ac = usize::from(start > 0);
         let qstep = fq.q[ac] as i32;
         let abs_v = v.abs();
         let sign = if v < 0 { -1i32 } else { 1i32 };
         let base_mag = fq.div(abs_v + (qstep >> 1), ac).min(MAX_LEVEL);
-        let eob_no = costs.eob_no[block_type][start][ctx0] as u32;
-        let eob_yes = costs.eob_yes[block_type][start][ctx0] as u32;
-        let mut best_rd = total_zero_dist + lambda * (eob_no as u64);
+        let eob_no = eob_no_t[start_band][ctx0] as u32;
+        let eob_yes = eob_yes_t[start_band][ctx0] as u32;
+        let mut best_rd = (((abs_v as u64) * (abs_v as u64)) << dist_shift) + lambda * (eob_no as u64);
         let mut best_mag = 0i32;
         let mut best_rate = eob_no;
 
         let next_pos = start + 1;
-        let mut try_mag = |mag: i32| {
-            let err = (abs_v - mag * qstep).unsigned_abs() as u64;
-            let dist = total_zero_dist - (((abs_v as u64) * (abs_v as u64)) << dist_shift) + ((err * err) << dist_shift);
-            let next_ctx = if mag == 1 { 1 } else { 2 };
-            let r = eob_yes
-                + nz_coeff_cost(costs, block_type, start, ctx0, mag)
+        let next_band = if next_pos < 16 { COEFF_BANDS[next_pos] } else { 0 };
+
+        let m0 = if base_mag > 0 { base_mag } else { 1 };
+        let err0 = (abs_v - m0 * qstep).unsigned_abs() as u64;
+        let next_ctx0 = if m0 == 1 { 1 } else { 2 };
+        let r0 = eob_yes
+            + nz_coeff_cost(costs, block_type, start_band, ctx0, m0)
+            + if next_pos < 16 {
+                eob_no_t[next_band][next_ctx0] as u32
+            } else {
+                0
+            };
+        let rd0 = ((err0 * err0) << dist_shift) + lambda * (r0 as u64);
+        if rd0 < best_rd {
+            best_rd = rd0;
+            best_mag = m0;
+            best_rate = r0;
+        }
+        if base_mag > 1 {
+            let m1 = base_mag - 1;
+            let err1 = (abs_v - m1 * qstep).unsigned_abs() as u64;
+            let next_ctx1 = if m1 == 1 { 1 } else { 2 };
+            let r1 = eob_yes
+                + nz_coeff_cost(costs, block_type, start_band, ctx0, m1)
                 + if next_pos < 16 {
-                    costs.eob_no[block_type][next_pos][next_ctx] as u32
+                    eob_no_t[next_band][next_ctx1] as u32
                 } else {
                     0
                 };
-            let rd = dist + lambda * (r as u64);
-            if rd < best_rd {
-                best_rd = rd;
-                best_mag = mag;
-                best_rate = r;
+            let rd1 = ((err1 * err1) << dist_shift) + lambda * (r1 as u64);
+            if rd1 < best_rd {
+                best_mag = m1;
+                best_rate = r1;
             }
-        };
-        if base_mag > 0 {
-            try_mag(base_mag);
-            if base_mag > 1 {
-                try_mag(base_mag - 1);
-            }
-        } else {
-            try_mag(1);
         }
         if best_mag == 0 {
-            return (0, best_rate);
+            return (0, if COMPUTE_RATE { best_rate } else { 0 });
         }
         levels_zz[start] = (sign * best_mag) as i16;
-        return (start + 1, best_rate);
+        return (start + 1, if COMPUTE_RATE { best_rate } else { 0 });
     }
 
-    let mut zero_tail = [0u64; 17];
-    let mut acc = 0u64;
-    let mut idx = last_c;
-    loop {
-        let a = zz[idx].unsigned_abs() as u64;
-        acc += (a * a) << dist_shift;
-        zero_tail[idx] = acc;
-        if idx == start {
-            break;
-        }
-        idx -= 1;
-    }
-
-    let mut tail_cost = [INF_COST; 3];
-    // Packed `(signed_level << 1) | term_bit` (fits in `i16` since `|level| <= 2047`).
-    let mut choice = [[0i16; 3]; 16];
-
-    let mut n = last_c;
-    loop {
-        let v = zz[n];
-        let ac = usize::from(n > 0);
-        let qstep = fq.q[ac] as i32;
+    // Peel `n == last_c` (`last_c > start`, `rem_dist == 0`, no continuation possible).
+    // Because `last_c` always has `ncands >= 1`, `tail_cost[0..3]` is guaranteed finite for
+    // every subsequent `n < last_c`, eliminating all `INF_COST` branches from the inner loop!
+    let mut tail_cost = [0u64; 3];
+    let mut rem_dist: u64;
+    {
+        let v = raw[ZIGZAG[last_c]] as i32;
         let abs_v = v.abs();
         let sign = if v < 0 { -1i32 } else { 1i32 };
-        let base_mag = fq.div(abs_v + (qstep >> 1), ac).min(MAX_LEVEL);
-
-        let mut cands = [0i32; 2];
-        let mut ncands = 0usize;
-        if base_mag > 0 {
-            cands[0] = base_mag;
-            ncands = 1;
-            if base_mag > 1 {
-                cands[1] = base_mag - 1;
-                ncands = 2;
-            }
-        } else if (abs_v << 2) >= qstep {
-            cands[0] = 1;
-            ncands = 1;
-        }
-
-        let next_pos = n + 1;
-        let rem_dist = zero_tail[next_pos];
+        let base_mag = fq.div(abs_v + (q_ac >> 1), 1).min(MAX_LEVEL);
+        let band = COEFF_BANDS[last_c];
+        let nz_b = &nz_t[band];
+        let c6_b = &c6_t[band];
+        let next_pos = last_c + 1;
         let (eob1, eob2) = if next_pos < 16 {
-            (
-                rem_dist + lambda * (costs.eob_no[block_type][next_pos][1] as u64),
-                rem_dist + lambda * (costs.eob_no[block_type][next_pos][2] as u64),
-            )
+            let nb = COEFF_BANDS[next_pos];
+            (lambda * (eob_no_t[nb][1] as u64), lambda * (eob_no_t[nb][2] as u64))
         } else {
             (0, 0)
         };
 
-        let d0 = ((abs_v as u64) * (abs_v as u64)) << dist_shift;
-        let mut new_tail = [INF_COST; 3];
-        let ctx_range = if n == start { ctx0..=ctx0 } else { 0..=2 };
+        let m0 = if base_mag > 0 { base_mag } else { 1 };
+        let err0 = (abs_v - m0 * q_ac).unsigned_abs() as u64;
+        let fixed0 = ((err0 * err0) << dist_shift) + if m0 == 1 { eob1 } else { eob2 };
+        let pack0 = (((sign * m0) as i16) << 1) | 1;
+        let nz0 = nz_costs_all3(nz_b, c6_b, c6_extra, m0);
+        let ey1_rd = lambda * (eob_yes_t[band][1] as u64);
+        let ey2_rd = lambda * (eob_yes_t[band][2] as u64);
 
-        let mut cand_dist = [0u64; 2];
-        for i in 0..ncands {
-            let err = (abs_v - cands[i] * qstep).unsigned_abs() as u64;
-            cand_dist[i] = (err * err) << dist_shift;
-        }
+        if base_mag > 1 {
+            let m1 = base_mag - 1;
+            let err1 = (abs_v - m1 * q_ac).unsigned_abs() as u64;
+            let fixed1 = ((err1 * err1) << dist_shift) + if m1 == 1 { eob1 } else { eob2 };
+            let pack1 = (((sign * m1) as i16) << 1) | 1;
+            let nz1 = nz_costs_all3(nz_b, c6_b, c6_extra, m1);
 
-        for ctx in ctx_range {
-            let eob_yes = if (n == start) || (ctx != 0) {
-                costs.eob_yes[block_type][n][ctx] as u32
+            let c0_0 = fixed0 + lambda * (nz0[0] as u64);
+            let c0_1 = fixed1 + lambda * (nz1[0] as u64);
+            if c0_1 < c0_0 {
+                tail_cost[0] = c0_1;
+                choice[last_c][0] = pack1;
             } else {
-                0
-            };
-            let mut best = INF_COST;
-            let mut best_packed = 0i16;
-
-            if tail_cost[0] < INF_COST {
-                let r = (eob_yes + costs.zero_bit[block_type][n][ctx] as u32) as u64;
-                let c = d0 + lambda * r + tail_cost[0];
-                if c < best {
-                    best = c;
-                    best_packed = 0;
-                }
+                tail_cost[0] = c0_0;
+                choice[last_c][0] = pack0;
             }
 
-            for i in 0..ncands {
-                let mag = cands[i];
-                let r = (eob_yes + nz_coeff_cost(costs, block_type, n, ctx, mag)) as u64;
-                let (next_ctx, eob_after) = if mag == 1 { (1, eob1) } else { (2, eob2) };
-                let base_c = cand_dist[i] + lambda * r;
-                let signed = (sign * mag) as i16;
-
-                let c_term = base_c + eob_after;
-                if c_term < best {
-                    best = c_term;
-                    best_packed = (signed << 1) | 1;
-                }
-                if tail_cost[next_ctx] < INF_COST {
-                    let c_cont = base_c + tail_cost[next_ctx];
-                    if c_cont < best {
-                        best = c_cont;
-                        best_packed = signed << 1;
-                    }
-                }
+            let c1_0 = fixed0 + lambda * (nz0[1] as u64);
+            let c1_1 = fixed1 + lambda * (nz1[1] as u64);
+            if c1_1 < c1_0 {
+                tail_cost[1] = c1_1 + ey1_rd;
+                choice[last_c][1] = pack1;
+            } else {
+                tail_cost[1] = c1_0 + ey1_rd;
+                choice[last_c][1] = pack0;
             }
 
-            new_tail[ctx] = best;
-            choice[n][ctx] = best_packed;
+            let c2_0 = fixed0 + lambda * (nz0[2] as u64);
+            let c2_1 = fixed1 + lambda * (nz1[2] as u64);
+            if c2_1 < c2_0 {
+                tail_cost[2] = c2_1 + ey2_rd;
+                choice[last_c][2] = pack1;
+            } else {
+                tail_cost[2] = c2_0 + ey2_rd;
+                choice[last_c][2] = pack0;
+            }
+        } else {
+            tail_cost[0] = fixed0 + lambda * (nz0[0] as u64);
+            tail_cost[1] = fixed0 + lambda * (nz0[1] as u64) + ey1_rd;
+            tail_cost[2] = fixed0 + lambda * (nz0[2] as u64) + ey2_rd;
+            choice[last_c] = [pack0, pack0, pack0];
+        }
+        rem_dist = ((abs_v as u64) * (abs_v as u64)) << dist_shift;
+    }
+
+    // Interior positions `(last_c - 1) down to (start + 1)`: always AC, always `ctx = 0..3`,
+    // always finite `tail_cost[0..3]`, `term` vs `cont` hoisted outside `ctx`, `ey1`/`ey2`
+    // factored out of candidate comparisons, and all 3 ctx costs loaded from 1 cache line!
+    let mut n = last_c - 1;
+    while n > start {
+        let v = raw[ZIGZAG[n]] as i32;
+        let abs_v = v.abs();
+        let d0 = ((abs_v as u64) * (abs_v as u64)) << dist_shift;
+        let band = COEFF_BANDS[n];
+        let base0 = d0 + tail_cost[0];
+        let ey1_rd = lambda * (eob_yes_t[band][1] as u64);
+        let ey2_rd = lambda * (eob_yes_t[band][2] as u64);
+        let zb = zero_bit_t[band];
+        let mut best0 = base0 + lambda * (zb[0] as u64);
+        let mut best1 = base0 + lambda * (zb[1] as u64);
+        let mut best2 = base0 + lambda * (zb[2] as u64);
+
+        if abs_v < thresh_ac {
+            // Zero-candidate fast path (~50% of interior positions).
+            tail_cost = [best0, best1 + ey1_rd, best2 + ey2_rd];
+            choice[n] = [0, 0, 0];
+            rem_dist += d0;
+            n -= 1;
+            continue;
         }
 
-        tail_cost = new_tail;
-        if n == start {
-            break;
+        let mut p0 = 0i16;
+        let mut p1 = 0i16;
+        let mut p2 = 0i16;
+        let sign = if v < 0 { -1i32 } else { 1i32 };
+        let base_mag = fq.div(abs_v + (q_ac >> 1), 1).min(MAX_LEVEL);
+        let nb = COEFF_BANDS[n + 1];
+        let eob1 = rem_dist + lambda * (eob_no_t[nb][1] as u64);
+        let eob2 = rem_dist + lambda * (eob_no_t[nb][2] as u64);
+        let nz_b = &nz_t[band];
+        let c6_b = &c6_t[band];
+
+        let m0 = if base_mag > 0 { base_mag } else { 1 };
+        let err0 = (abs_v - m0 * q_ac).unsigned_abs() as u64;
+        let (next_c0, eob_a0) = if m0 == 1 { (1, eob1) } else { (2, eob2) };
+        let term0 = eob_a0 <= tail_cost[next_c0];
+        let fixed0 = ((err0 * err0) << dist_shift) + if term0 { eob_a0 } else { tail_cost[next_c0] };
+        let pack0 = (((sign * m0) as i16) << 1) | i16::from(term0);
+        let nz0 = nz_costs_all3(nz_b, c6_b, c6_extra, m0);
+
+        let c0 = fixed0 + lambda * (nz0[0] as u64);
+        if c0 < best0 {
+            best0 = c0;
+            p0 = pack0;
         }
+        let c1 = fixed0 + lambda * (nz0[1] as u64);
+        if c1 < best1 {
+            best1 = c1;
+            p1 = pack0;
+        }
+        let c2 = fixed0 + lambda * (nz0[2] as u64);
+        if c2 < best2 {
+            best2 = c2;
+            p2 = pack0;
+        }
+
+        if base_mag > 1 {
+            let m1 = base_mag - 1;
+            let err1 = (abs_v - m1 * q_ac).unsigned_abs() as u64;
+            let (next_c1, eob_a1) = if m1 == 1 { (1, eob1) } else { (2, eob2) };
+            let term1 = eob_a1 <= tail_cost[next_c1];
+            let fixed1 = ((err1 * err1) << dist_shift) + if term1 { eob_a1 } else { tail_cost[next_c1] };
+            let pack1 = (((sign * m1) as i16) << 1) | i16::from(term1);
+            let nz1 = nz_costs_all3(nz_b, c6_b, c6_extra, m1);
+
+            let c0 = fixed1 + lambda * (nz1[0] as u64);
+            if c0 < best0 {
+                best0 = c0;
+                p0 = pack1;
+            }
+            let c1 = fixed1 + lambda * (nz1[1] as u64);
+            if c1 < best1 {
+                best1 = c1;
+                p1 = pack1;
+            }
+            let c2 = fixed1 + lambda * (nz1[2] as u64);
+            if c2 < best2 {
+                best2 = c2;
+                p2 = pack1;
+            }
+        }
+
+        tail_cost = [best0, best1 + ey1_rd, best2 + ey2_rd];
+        choice[n] = [p0, p1, p2];
+        rem_dist += d0;
         n -= 1;
     }
 
-    let eob_start_bits = costs.eob_no[block_type][start][ctx0] as u32;
-    let all_zero_rd = zero_tail[start] + lambda * (eob_start_bits as u64);
-    if all_zero_rd <= tail_cost[ctx0] {
-        return (0, eob_start_bits);
+    // Peel `n == start` (only `ctx0` needed; `eob_yes` is always charged at `start`).
+    let start_best: u64;
+    {
+        let v = raw[ZIGZAG[start]] as i32;
+        let ac = usize::from(start > 0);
+        let qstep = fq.q[ac] as i32;
+        let abs_v = v.abs();
+        let d0 = ((abs_v as u64) * (abs_v as u64)) << dist_shift;
+        let ey = eob_yes_t[start_band][ctx0] as u32;
+        let mut best = d0 + tail_cost[0] + lambda * (zero_bit_t[start_band][ctx0] as u64);
+        let mut best_p = 0i16;
+
+        if abs_v >= ((qstep + 3) >> 2) {
+            let sign = if v < 0 { -1i32 } else { 1i32 };
+            let base_mag = fq.div(abs_v + (qstep >> 1), ac).min(MAX_LEVEL);
+            let nb = COEFF_BANDS[start + 1];
+            let eob1 = rem_dist + lambda * (eob_no_t[nb][1] as u64);
+            let eob2 = rem_dist + lambda * (eob_no_t[nb][2] as u64);
+
+            let m0 = if base_mag > 0 { base_mag } else { 1 };
+            let err0 = (abs_v - m0 * qstep).unsigned_abs() as u64;
+            let (next_c0, eob_a0) = if m0 == 1 { (1, eob1) } else { (2, eob2) };
+            let term0 = eob_a0 <= tail_cost[next_c0];
+            let c0 = ((err0 * err0) << dist_shift)
+                + if term0 { eob_a0 } else { tail_cost[next_c0] }
+                + lambda * (nz_coeff_cost(costs, block_type, start_band, ctx0, m0) as u64);
+            if c0 < best {
+                best = c0;
+                best_p = (((sign * m0) as i16) << 1) | i16::from(term0);
+            }
+
+            if base_mag > 1 {
+                let m1 = base_mag - 1;
+                let err1 = (abs_v - m1 * qstep).unsigned_abs() as u64;
+                let (next_c1, eob_a1) = if m1 == 1 { (1, eob1) } else { (2, eob2) };
+                let term1 = eob_a1 <= tail_cost[next_c1];
+                let c1 = ((err1 * err1) << dist_shift)
+                    + if term1 { eob_a1 } else { tail_cost[next_c1] }
+                    + lambda * (nz_coeff_cost(costs, block_type, start_band, ctx0, m1) as u64);
+                if c1 < best {
+                    best = c1;
+                    best_p = (((sign * m1) as i16) << 1) | i16::from(term1);
+                }
+            }
+        }
+        choice[start][ctx0] = best_p;
+        start_best = best + lambda * (ey as u64);
+        rem_dist += d0;
+    }
+
+    let eob_start_bits = eob_no_t[start_band][ctx0] as u32;
+    let all_zero_rd = rem_dist + lambda * (eob_start_bits as u64);
+    if all_zero_rd <= start_best {
+        return (0, if COMPUTE_RATE { eob_start_bits } else { 0 });
     }
 
     let mut ctx = ctx0;
@@ -637,24 +875,29 @@ fn trellis_quantize_block(
     let mut rate_256 = 0u32;
     let mut pos = start;
     while pos <= last_c {
-        if (pos == start) || (ctx != 0) {
-            rate_256 += costs.eob_yes[block_type][pos][ctx] as u32;
+        let band = COEFF_BANDS[pos];
+        if COMPUTE_RATE && ((pos == start) || (ctx != 0)) {
+            rate_256 += eob_yes_t[band][ctx] as u32;
         }
         let packed = choice[pos][ctx];
         let lvl = packed >> 1;
         let term = (packed & 1) != 0;
         levels_zz[pos] = lvl;
         if lvl == 0 {
-            rate_256 += costs.zero_bit[block_type][pos][ctx] as u32;
+            if COMPUTE_RATE {
+                rate_256 += zero_bit_t[band][ctx] as u32;
+            }
             ctx = 0;
         } else {
             let mag = (lvl as i32).abs();
-            rate_256 += nz_coeff_cost(costs, block_type, pos, ctx, mag);
+            if COMPUTE_RATE {
+                rate_256 += nz_coeff_cost(costs, block_type, band, ctx, mag);
+            }
             last_nz_plus_one = pos + 1;
             ctx = if mag == 1 { 1 } else { 2 };
             if term {
-                if pos + 1 < 16 {
-                    rate_256 += costs.eob_no[block_type][pos + 1][ctx] as u32;
+                if COMPUTE_RATE && pos + 1 < 16 {
+                    rate_256 += eob_no_t[COEFF_BANDS[pos + 1]][ctx] as u32;
                 }
                 break;
             }
@@ -664,13 +907,7 @@ fn trellis_quantize_block(
     (last_nz_plus_one, rate_256)
 }
 
-/// Tallies or writes one coded 4x4 block's tokens into either a probability histogram or `BoolEncoder`.
-trait TokenSink {
-    fn put(&mut self, t: usize, band: usize, ctx: usize, p_idx: usize, bit: bool);
-    fn put_fixed(&mut self, bit: bool, prob: u8);
-    fn put_sign(&mut self, neg: bool);
-}
-
+/// Tallies one coded 4x4 block's token branch statistics into `CountSink`.
 struct CountSink {
     counts: [[[[[u32; 2]; NUM_PROBAS]; NUM_CTX]; NUM_BANDS]; NUM_TYPES],
 }
@@ -683,97 +920,224 @@ impl Default for CountSink {
     }
 }
 
-impl TokenSink for CountSink {
-    #[inline(always)]
-    fn put(&mut self, t: usize, band: usize, ctx: usize, p_idx: usize, bit: bool) {
-        self.counts[t][band][ctx][p_idx][usize::from(bit)] += 1;
-    }
-
-    #[inline(always)]
-    fn put_fixed(&mut self, _bit: bool, _prob: u8) {}
-
-    #[inline(always)]
-    fn put_sign(&mut self, _neg: bool) {}
-}
-
-struct EmitSink<'a> {
-    enc: &'a mut BoolEncoder,
-    probs: &'a [[[[u8; NUM_PROBAS]; NUM_CTX]; NUM_BANDS]; NUM_TYPES],
-}
-
-impl TokenSink for EmitSink<'_> {
-    #[inline(always)]
-    fn put(&mut self, t: usize, band: usize, ctx: usize, p_idx: usize, bit: bool) {
-        let prob = self.probs[t][band][ctx][p_idx];
-        self.enc.put_bit(bit, prob);
-    }
-
-    #[inline(always)]
-    fn put_fixed(&mut self, bit: bool, prob: u8) {
-        self.enc.put_bit(bit, prob);
-    }
-
-    #[inline(always)]
-    fn put_sign(&mut self, neg: bool) {
-        self.enc.put_flag(neg);
-    }
-}
-
-/// Visits every boolean decision of one 4x4 residual block (exact dual of `vp8::decode_block_reg`).
+/// Counts every adaptive boolean decision of one 4x4 residual block (exact dual of `vp8::decode_block_reg`).
 #[inline(always)]
-fn visit_block_tokens<S: TokenSink>(
-    sink: &mut S,
-    block_type: usize,
-    ctx0: usize,
-    start: usize,
-    coeffs: &[i16],
-) {
+fn count_block_tokens(sink: &mut CountSink, block_type: usize, ctx0: usize, start: usize, coeffs: &[i16]) {
+    let ct = &mut sink.counts[block_type];
     if coeffs.is_empty() {
-        sink.put(block_type, COEFF_BANDS[start], ctx0, 0, false);
+        ct[COEFF_BANDS[start]][ctx0][0][0] += 1;
         return;
     }
     let mut ctx = ctx0;
-    sink.put(block_type, COEFF_BANDS[start], ctx, 0, true);
+    ct[COEFF_BANDS[start]][ctx][0][1] += 1;
     let last_idx = coeffs.len() - 1;
     for (offset, &raw_v) in coeffs.iter().enumerate() {
         let n = start + offset;
         let band = COEFF_BANDS[n];
+        let c = &mut ct[band][ctx];
         let v = raw_v as i32;
         if v == 0 {
-            sink.put(block_type, band, ctx, 1, false);
+            c[1][0] += 1;
             ctx = 0;
             continue;
         }
-        sink.put(block_type, band, ctx, 1, true);
+        c[1][1] += 1;
         let mag = v.abs();
         if mag == 1 {
-            sink.put(block_type, band, ctx, 2, false);
+            c[2][0] += 1;
             ctx = 1;
         } else {
-            sink.put(block_type, band, ctx, 2, true);
+            c[2][1] += 1;
             if mag <= 4 {
-                sink.put(block_type, band, ctx, 3, false);
+                c[3][0] += 1;
                 if mag == 2 {
-                    sink.put(block_type, band, ctx, 4, false);
+                    c[4][0] += 1;
                 } else {
-                    sink.put(block_type, band, ctx, 4, true);
-                    sink.put(block_type, band, ctx, 5, mag == 4);
+                    c[4][1] += 1;
+                    c[5][usize::from(mag == 4)] += 1;
                 }
             } else {
-                sink.put(block_type, band, ctx, 3, true);
+                c[3][1] += 1;
                 if mag <= 10 {
-                    sink.put(block_type, band, ctx, 6, false);
-                    if mag <= 6 {
-                        sink.put(block_type, band, ctx, 7, false);
-                        sink.put_fixed((mag - 5) != 0, 159);
+                    c[6][0] += 1;
+                    c[7][usize::from(mag > 6)] += 1;
+                } else {
+                    c[6][1] += 1;
+                    let (b1, b0) = if mag <= 18 {
+                        (false, false)
+                    } else if mag <= 34 {
+                        (false, true)
+                    } else if mag <= 66 {
+                        (true, false)
                     } else {
-                        sink.put(block_type, band, ctx, 7, true);
+                        (true, true)
+                    };
+                    c[8][usize::from(b1)] += 1;
+                    c[if b1 { 10 } else { 9 }][usize::from(b0)] += 1;
+                }
+            }
+            ctx = 2;
+        }
+
+        let next_n = n + 1;
+        if next_n < 16 {
+            ct[COEFF_BANDS[next_n]][ctx][0][usize::from(offset < last_idx)] += 1;
+        }
+    }
+}
+
+/// Rare carry / `0xFF`-run handler for 32-bit batched flushes in `BoolState`.
+#[cold]
+#[inline(never)]
+fn emit_word_slow(buf: &mut Vec<u8>, mut run: u32, carry: bool, w: u32) -> u32 {
+    let bytes = w.to_be_bytes();
+    run = emit_byte_slow(buf, run as usize, carry, bytes[0]) as u32;
+    for &b in &bytes[1..] {
+        if b != 0xFF && run == 0 {
+            buf.push(b);
+        } else {
+            run = emit_byte_slow(buf, run as usize, false, b) as u32;
+        }
+    }
+    run
+}
+
+/// Out-of-line 4-byte flush triggered once every 32 coded bits (`nb_bits >= 24`).
+/// Returns `(low, nb_bits, run)` in two 64-bit registers (`16 bytes`) so callers keep
+/// `range` untouched and shrink every `put_bit` site to ~8 instructions.
+#[inline(never)]
+fn flush_word(mut low: u64, mut nb_bits: i32, mut run: u32, buf: &mut Vec<u8>) -> (u64, i32, u32) {
+    let s = (nb_bits - 8) as u32;
+    let carry = (low >> (s + 32)) != 0;
+    let w = ((low >> s) & 0xFFFF_FFFF) as u32;
+    low &= (1u64 << s) - 1;
+    nb_bits -= 32;
+    if !carry && run == 0 && (w & 0xFF) != 0xFF {
+        buf.extend_from_slice(&w.to_be_bytes());
+    } else {
+        run = emit_word_slow(buf, run, carry, w);
+    }
+    (low, nb_bits, run)
+}
+
+/// Register-resident, branchless arithmetic coder state with 64-bit shift register (`low`),
+/// flushing 4 bytes at a time (once every 32 coded bits) so `(range, low, nb_bits, run)`
+/// stay 100% in ARM64/x86_64 registers across the entire Partition 1 emission.
+#[derive(Clone, Copy)]
+struct BoolState {
+    range: u32,
+    low: u64,
+    nb_bits: i32,
+    run: u32,
+}
+
+impl BoolState {
+    #[inline(always)]
+    fn put_bit(mut self, bit: bool, prob: u8, buf: &mut Vec<u8>) -> Self {
+        let split = (self.range * u32::from(prob)) >> 8;
+        let sp1 = split + 1;
+        if bit {
+            self.low += u64::from(sp1);
+            self.range -= sp1;
+        } else {
+            self.range = split;
+        }
+        let actual = self.range + 1;
+        let shift = actual.leading_zeros() - 24;
+        self.range = (actual << shift) - 1;
+        self.low <<= shift;
+        self.nb_bits += shift as i32;
+        if self.nb_bits >= 24 {
+            let (low, nb, run) = flush_word(self.low, self.nb_bits, self.run, buf);
+            self.low = low;
+            self.nb_bits = nb;
+            self.run = run;
+        }
+        self
+    }
+
+    #[inline(always)]
+    fn put_flag(mut self, bit: bool, buf: &mut Vec<u8>) -> Self {
+        let split = self.range >> 1;
+        let sp1 = split + 1;
+        if bit {
+            self.low += u64::from(sp1);
+            self.range -= sp1;
+        } else {
+            self.range = split;
+        }
+        let actual = self.range + 1;
+        let shift = actual.leading_zeros() - 24;
+        self.range = (actual << shift) - 1;
+        self.low <<= shift;
+        self.nb_bits += shift as i32;
+        if self.nb_bits >= 24 {
+            let (low, nb, run) = flush_word(self.low, self.nb_bits, self.run, buf);
+            self.low = low;
+            self.nb_bits = nb;
+            self.run = run;
+        }
+        self
+    }
+}
+
+/// Emits one coded 4x4 residual block directly into `(st, buf)` using a 16-byte-aligned
+/// position-indexed probability table (`probs_t[n][ctx][p]`) — zero `COEFF_BANDS` loads,
+/// zero `umull #11`, and zero `ctx < 3` bounds checks.
+#[inline(always)]
+fn emit_block_tokens(
+    mut st: BoolState,
+    buf: &mut Vec<u8>,
+    probs_t: &[[[u8; 16]; 4]; 16],
+    ctx0: usize,
+    start: usize,
+    coeffs: &[i16],
+) -> BoolState {
+    if coeffs.is_empty() {
+        return st.put_bit(false, probs_t[start & 15][ctx0 & 3][0], buf);
+    }
+    let mut ctx = ctx0 & 3;
+    st = st.put_bit(true, probs_t[start & 15][ctx][0], buf);
+    let last_idx = coeffs.len() - 1;
+    for (offset, &raw_v) in coeffs.iter().enumerate() {
+        let n = start + offset;
+        let p = &probs_t[n & 15][ctx & 3];
+        let v = raw_v as i32;
+        if v == 0 {
+            st = st.put_bit(false, p[1], buf);
+            ctx = 0;
+            continue;
+        }
+        st = st.put_bit(true, p[1], buf);
+        let mag = v.abs();
+        if mag == 1 {
+            st = st.put_bit(false, p[2], buf);
+            ctx = 1;
+        } else {
+            st = st.put_bit(true, p[2], buf);
+            if mag <= 4 {
+                st = st.put_bit(false, p[3], buf);
+                if mag == 2 {
+                    st = st.put_bit(false, p[4], buf);
+                } else {
+                    st = st.put_bit(true, p[4], buf);
+                    st = st.put_bit(mag == 4, p[5], buf);
+                }
+            } else {
+                st = st.put_bit(true, p[3], buf);
+                if mag <= 10 {
+                    st = st.put_bit(false, p[6], buf);
+                    if mag <= 6 {
+                        st = st.put_bit(false, p[7], buf);
+                        st = st.put_bit((mag - 5) != 0, 159, buf);
+                    } else {
+                        st = st.put_bit(true, p[7], buf);
                         let rem = mag - 7;
-                        sink.put_fixed((rem & 2) != 0, 165);
-                        sink.put_fixed((rem & 1) != 0, 145);
+                        st = st.put_bit((rem & 2) != 0, 165, buf);
+                        st = st.put_bit((rem & 1) != 0, 145, buf);
                     }
                 } else {
-                    sink.put(block_type, band, ctx, 6, true);
+                    st = st.put_bit(true, p[6], buf);
                     let (b1, b0, rem, extra_probs): (bool, bool, i32, &[u8]) = if mag <= 18 {
                         (false, false, mag - 11, CAT3_PROBS)
                     } else if mag <= 34 {
@@ -783,24 +1147,24 @@ fn visit_block_tokens<S: TokenSink>(
                     } else {
                         (true, true, (mag - 67).min(2047), CAT6_PROBS)
                     };
-                    sink.put(block_type, band, ctx, 8, b1);
-                    sink.put(block_type, band, ctx, if b1 { 10 } else { 9 }, b0);
+                    st = st.put_bit(b1, p[8], buf);
+                    st = st.put_bit(b0, p[if b1 { 10 } else { 9 }], buf);
                     let nbits = extra_probs.len();
                     for (i, &pr) in extra_probs.iter().enumerate() {
-                        sink.put_fixed(((rem >> (nbits - 1 - i)) & 1) != 0, pr);
+                        st = st.put_bit(((rem >> (nbits - 1 - i)) & 1) != 0, pr, buf);
                     }
                 }
             }
             ctx = 2;
         }
-        sink.put_sign(v < 0);
+        st = st.put_flag(v < 0, buf);
 
         let next_n = n + 1;
         if next_n < 16 {
-            let more = offset < last_idx;
-            sink.put(block_type, COEFF_BANDS[next_n], ctx, 0, more);
+            st = st.put_bit(offset < last_idx, probs_t[next_n][ctx & 3][0], buf);
         }
     }
+    st
 }
 
 /// Reusable VP8 intra-only lossy encoder keeping scratch buffers across frames (INV-7).
@@ -817,6 +1181,7 @@ pub struct Vp8Encoder {
     coeff_pool: Vec<i16>,
     top_modes: Vec<u8>,
     top_nz: Vec<MbNonZero>,
+    mb_scratch: Box<Vp8MbScratch>,
     part0: BoolEncoder,
     part1: BoolEncoder,
 }
@@ -988,6 +1353,7 @@ impl Vp8Encoder {
                     costs,
                     top_nz_in,
                     left_nz_in,
+                    &mut self.mb_scratch,
                 );
 
                 // --- 2b. Evaluate I4x4 (SATD + fast screen -> trellis ONLY on winner, early-out vs I16) ---
@@ -1021,6 +1387,7 @@ impl Vp8Encoder {
                         top_nz_in.nz & 0x0F,
                         left_nz_in.nz & 0x0F,
                         i16_res.rd,
+                        &mut self.mb_scratch,
                     )
                 };
 
@@ -1031,9 +1398,10 @@ impl Vp8Encoder {
                     left_nz.nz = (left_nz.nz & 0xF0) | (i4.out_left_nz & 0x0F);
                     (true, B_DC_PRED, i4.b_modes, i4.all_zero)
                 } else {
+                    let recon = &self.mb_scratch.i16_preds[i16_res.pred_slot];
                     for r in 0..16 {
                         self.rec_y[y_off + r * rec_y_stride..y_off + r * rec_y_stride + 16]
-                            .copy_from_slice(&i16_res.recon[r * 16..r * 16 + 16]);
+                            .copy_from_slice(&recon[r * 16..r * 16 + 16]);
                     }
                     self.top_modes[mb_x * 4..mb_x * 4 + 4].fill(i16_res.mode);
                     left_modes.fill(i16_res.mode);
@@ -1073,13 +1441,16 @@ impl Vp8Encoder {
                     costs,
                     top_nz_in.nz >> 4,
                     left_nz_in.nz >> 4,
+                    &mut self.mb_scratch,
                 );
 
+                let recon_u = &self.mb_scratch.uv_preds_u[uv_res.pred_slot];
+                let recon_v = &self.mb_scratch.uv_preds_v[uv_res.pred_slot];
                 for r in 0..8 {
                     self.rec_u[uv_off + r * rec_uv_stride..uv_off + r * rec_uv_stride + 8]
-                        .copy_from_slice(&uv_res.recon_u[r * 8..r * 8 + 8]);
+                        .copy_from_slice(&recon_u[r * 8..r * 8 + 8]);
                     self.rec_v[uv_off + r * rec_uv_stride..uv_off + r * rec_uv_stride + 8]
-                        .copy_from_slice(&uv_res.recon_v[r * 8..r * 8 + 8]);
+                        .copy_from_slice(&recon_v[r * 8..r * 8 + 8]);
                 }
                 self.top_nz[mb_x].nz = (self.top_nz[mb_x].nz & 0x0F) | (uv_res.out_top_nz << 4);
                 left_nz.nz = (left_nz.nz & 0x0F) | (uv_res.out_left_nz << 4);
@@ -1103,20 +1474,22 @@ impl Vp8Encoder {
                             let len = i4.lens[k];
                             self.block_lens.push(len);
                             if len > 0 {
-                                self.coeff_pool.extend_from_slice(&i4.levels[k][0..len as usize]);
+                                self.coeff_pool
+                                    .extend_from_slice(&self.mb_scratch.i4_levels[k][0..len as usize]);
                             }
                         }
                     } else {
                         self.block_lens.push(i16_res.y2_len);
                         if i16_res.y2_len > 0 {
                             self.coeff_pool
-                                .extend_from_slice(&i16_res.y2_levels[0..i16_res.y2_len as usize]);
+                                .extend_from_slice(&self.mb_scratch.i16_y2_zz[0..i16_res.y2_len as usize]);
                         }
                         for k in 0..16 {
                             let len = i16_res.y1_lens[k];
                             self.block_lens.push(len);
                             if len > 0 {
-                                self.coeff_pool.extend_from_slice(&i16_res.y1_levels[k][1..len as usize]);
+                                self.coeff_pool
+                                    .extend_from_slice(&self.mb_scratch.i16_y1_zz[k][1..len as usize]);
                             }
                         }
                     }
@@ -1124,14 +1497,16 @@ impl Vp8Encoder {
                         let len = uv_res.u_lens[k];
                         self.block_lens.push(len);
                         if len > 0 {
-                            self.coeff_pool.extend_from_slice(&uv_res.u_levels[k][0..len as usize]);
+                            self.coeff_pool
+                                .extend_from_slice(&self.mb_scratch.uv_u_levels[k][0..len as usize]);
                         }
                     }
                     for k in 0..4 {
                         let len = uv_res.v_lens[k];
                         self.block_lens.push(len);
                         if len > 0 {
-                            self.coeff_pool.extend_from_slice(&uv_res.v_levels[k][0..len as usize]);
+                            self.coeff_pool
+                                .extend_from_slice(&self.mb_scratch.uv_v_levels[k][0..len as usize]);
                         }
                     }
                 }
@@ -1156,7 +1531,7 @@ impl Vp8Encoder {
 
         // 4. Pass 2a: Tally exact token branch statistics & compute optimal probability updates.
         let mut counter = CountSink::default();
-        self.visit_all_residuals(mb_w, mb_h, use_skip_proba, &mut counter);
+        self.count_all_residuals(mb_w, mb_h, use_skip_proba, &mut counter);
 
         let mut opt_probs = DEFAULT_COEFF_PROBS;
         let mut updated = [[[[false; NUM_PROBAS]; NUM_CTX]; NUM_BANDS]; NUM_TYPES];
@@ -1268,17 +1643,11 @@ impl Vp8Encoder {
             return Err(Error::Unsupported);
         }
 
-        // 6. Pass 2c: Emit Partition 1.
+        // 6. Pass 2c: Emit Partition 1 with register-resident branchless arithmetic coder.
         self.part1.reset();
-        self.part1.reserve(self.coeff_pool.len() + 256);
+        self.part1.reserve(self.coeff_pool.len() * 2 + 256);
         let mut p1 = core::mem::take(&mut self.part1);
-        {
-            let mut sink = EmitSink {
-                enc: &mut p1,
-                probs: &opt_probs,
-            };
-            self.visit_all_residuals(mb_w, mb_h, use_skip_proba, &mut sink);
-        }
+        self.emit_all_residuals(mb_w, mb_h, use_skip_proba, &opt_probs, &mut p1);
         let p1_len = p1.finish().len();
 
         // 7. Assemble RIFF/WEBP/`VP8 ` container directly into `dst`.
@@ -1317,7 +1686,7 @@ impl Vp8Encoder {
         write_result
     }
 
-    fn visit_all_residuals<S: TokenSink>(&mut self, mb_w: usize, mb_h: usize, use_skip_proba: bool, sink: &mut S) {
+    fn count_all_residuals(&mut self, mb_w: usize, mb_h: usize, use_skip_proba: bool, sink: &mut CountSink) {
         self.top_nz[..mb_w].fill(MbNonZero::default());
         let mut len_cursor = 0usize;
         let mut coeff_cursor = 0usize;
@@ -1338,7 +1707,7 @@ impl Vp8Encoder {
                     }
                     let (first, y_type) = if !mb.is_i4x4 {
                         let ctx = (self.top_nz[mb_x].nz_dc + left_nz.nz_dc) as usize;
-                        visit_block_tokens(sink, 1, ctx, 0, &[]);
+                        count_block_tokens(sink, 1, ctx, 0, &[]);
                         self.top_nz[mb_x].nz_dc = 0;
                         left_nz.nz_dc = 0;
                         (1usize, 0usize)
@@ -1351,7 +1720,7 @@ impl Vp8Encoder {
                         let mut l = lnz & 1;
                         for _bx in 0..4 {
                             let ctx = (l + (tnz & 1)) as usize;
-                            visit_block_tokens(sink, y_type, ctx, first, &[]);
+                            count_block_tokens(sink, y_type, ctx, first, &[]);
                             l = 0;
                             tnz >>= 1;
                         }
@@ -1366,7 +1735,7 @@ impl Vp8Encoder {
                             let mut l = c_lnz & 1;
                             for _bx in 0..2 {
                                 let ctx = (l + (c_tnz & 1)) as usize;
-                                visit_block_tokens(sink, 2, ctx, 0, &[]);
+                                count_block_tokens(sink, 2, ctx, 0, &[]);
                                 l = 0;
                                 c_tnz >>= 1;
                             }
@@ -1385,7 +1754,7 @@ impl Vp8Encoder {
                     let y2_slice = &self.coeff_pool[coeff_cursor..coeff_cursor + y2_len];
                     coeff_cursor += y2_len;
                     let ctx = (self.top_nz[mb_x].nz_dc + left_nz.nz_dc) as usize;
-                    visit_block_tokens(sink, 1, ctx, 0, y2_slice);
+                    count_block_tokens(sink, 1, ctx, 0, y2_slice);
                     let dc_flag = u8::from(y2_len > 0);
                     self.top_nz[mb_x].nz_dc = dc_flag;
                     left_nz.nz_dc = dc_flag;
@@ -1405,7 +1774,7 @@ impl Vp8Encoder {
                         let slice = &self.coeff_pool[coeff_cursor..coeff_cursor + count];
                         coeff_cursor += count;
                         let ctx = (l + (tnz & 1)) as usize;
-                        visit_block_tokens(sink, y_type, ctx, first, slice);
+                        count_block_tokens(sink, y_type, ctx, first, slice);
                         l = u8::from(count > 0);
                         tnz = (tnz >> 1) | (l << 7);
                     }
@@ -1427,7 +1796,7 @@ impl Vp8Encoder {
                             let slice = &self.coeff_pool[coeff_cursor..coeff_cursor + blen];
                             coeff_cursor += blen;
                             let ctx = (l + (c_tnz & 1)) as usize;
-                            visit_block_tokens(sink, 2, ctx, 0, slice);
+                            count_block_tokens(sink, 2, ctx, 0, slice);
                             l = u8::from(blen > 0);
                             c_tnz = (c_tnz >> 1) | (l << 3);
                         }
@@ -1441,6 +1810,181 @@ impl Vp8Encoder {
                 left_nz.nz = out_l_nz;
             }
         }
+    }
+
+    fn emit_all_residuals(
+        &mut self,
+        mb_w: usize,
+        mb_h: usize,
+        use_skip_proba: bool,
+        probs: &[[[[u8; NUM_PROBAS]; NUM_CTX]; NUM_BANDS]; NUM_TYPES],
+        p1: &mut BoolEncoder,
+    ) {
+        self.top_nz[..mb_w].fill(MbNonZero::default());
+
+        // Build a 4 KB L1-resident position-indexed, 16-byte-padded probability table once per frame.
+        let mut probs_flat = [[[[0u8; 16]; 4]; 16]; NUM_TYPES];
+        for t in 0..NUM_TYPES {
+            for n in 0..16 {
+                let band = COEFF_BANDS[n];
+                for c in 0..NUM_CTX {
+                    probs_flat[t][n][c][..NUM_PROBAS].copy_from_slice(&probs[t][band][c]);
+                }
+            }
+        }
+
+        let mut st = BoolState {
+            range: p1.range,
+            low: u64::from(p1.low),
+            nb_bits: p1.nb_bits,
+            run: p1.run as u32,
+        };
+        let buf = &mut p1.buf;
+        let probs_y1_ac = &probs_flat[0];
+        let probs_y2 = &probs_flat[1];
+        let probs_uv = &probs_flat[2];
+        let probs_y1_all = &probs_flat[3];
+
+        let mut len_cursor = 0usize;
+        let mut coeff_cursor = 0usize;
+
+        for mb_y in 0..mb_h {
+            let mut left_nz = MbNonZero::default();
+            for mb_x in 0..mb_w {
+                let mb = self.mbs[mb_y * mb_w + mb_x];
+                if mb.skip {
+                    if use_skip_proba {
+                        self.top_nz[mb_x].nz = 0;
+                        left_nz.nz = 0;
+                        if !mb.is_i4x4 {
+                            self.top_nz[mb_x].nz_dc = 0;
+                            left_nz.nz_dc = 0;
+                        }
+                        continue;
+                    }
+                    let (first, y_probs) = if !mb.is_i4x4 {
+                        let ctx = (self.top_nz[mb_x].nz_dc + left_nz.nz_dc) as usize;
+                        st = emit_block_tokens(st, buf, probs_y2, ctx, 0, &[]);
+                        self.top_nz[mb_x].nz_dc = 0;
+                        left_nz.nz_dc = 0;
+                        (1usize, probs_y1_ac)
+                    } else {
+                        (0usize, probs_y1_all)
+                    };
+                    let mut tnz = self.top_nz[mb_x].nz & 0x0F;
+                    let mut lnz = left_nz.nz & 0x0F;
+                    for _by in 0..4 {
+                        let mut l = lnz & 1;
+                        for _bx in 0..4 {
+                            let ctx = (l + (tnz & 1)) as usize;
+                            st = emit_block_tokens(st, buf, y_probs, ctx, first, &[]);
+                            l = 0;
+                            tnz >>= 1;
+                        }
+                        tnz >>= 4;
+                        lnz >>= 1;
+                    }
+                    for ch in 0..2 {
+                        let shift = 4 + ch * 2;
+                        let mut c_tnz = self.top_nz[mb_x].nz >> shift;
+                        let mut c_lnz = left_nz.nz >> shift;
+                        for _by in 0..2 {
+                            let mut l = c_lnz & 1;
+                            for _bx in 0..2 {
+                                let ctx = (l + (c_tnz & 1)) as usize;
+                                st = emit_block_tokens(st, buf, probs_uv, ctx, 0, &[]);
+                                l = 0;
+                                c_tnz >>= 1;
+                            }
+                            c_tnz >>= 2;
+                            c_lnz >>= 1;
+                        }
+                    }
+                    self.top_nz[mb_x].nz = 0;
+                    left_nz.nz = 0;
+                    continue;
+                }
+
+                let (first, y_probs) = if !mb.is_i4x4 {
+                    let y2_len = self.block_lens[len_cursor] as usize;
+                    len_cursor += 1;
+                    let y2_slice = &self.coeff_pool[coeff_cursor..coeff_cursor + y2_len];
+                    coeff_cursor += y2_len;
+                    let ctx = (self.top_nz[mb_x].nz_dc + left_nz.nz_dc) as usize;
+                    st = emit_block_tokens(st, buf, probs_y2, ctx, 0, y2_slice);
+                    let dc_flag = u8::from(y2_len > 0);
+                    self.top_nz[mb_x].nz_dc = dc_flag;
+                    left_nz.nz_dc = dc_flag;
+                    (1usize, probs_y1_ac)
+                } else {
+                    (0usize, probs_y1_all)
+                };
+
+                let mut tnz = self.top_nz[mb_x].nz & 0x0F;
+                let mut lnz = left_nz.nz & 0x0F;
+                for _by in 0..4 {
+                    let mut l = lnz & 1;
+                    for _bx in 0..4 {
+                        let blen = self.block_lens[len_cursor] as usize;
+                        len_cursor += 1;
+                        let count = blen.saturating_sub(first);
+                        let slice = &self.coeff_pool[coeff_cursor..coeff_cursor + count];
+                        coeff_cursor += count;
+                        let ctx = (l + (tnz & 1)) as usize;
+                        st = emit_block_tokens(st, buf, y_probs, ctx, first, slice);
+                        l = u8::from(count > 0);
+                        tnz = (tnz >> 1) | (l << 7);
+                    }
+                    tnz >>= 4;
+                    lnz = (lnz >> 1) | (l << 7);
+                }
+                let mut out_t_nz = tnz;
+                let mut out_l_nz = lnz >> 4;
+
+                for ch in 0..2 {
+                    let shift = 4 + ch * 2;
+                    let mut c_tnz = self.top_nz[mb_x].nz >> shift;
+                    let mut c_lnz = left_nz.nz >> shift;
+                    for _by in 0..2 {
+                        let mut l = c_lnz & 1;
+                        for _bx in 0..2 {
+                            let blen = self.block_lens[len_cursor] as usize;
+                            len_cursor += 1;
+                            let slice = &self.coeff_pool[coeff_cursor..coeff_cursor + blen];
+                            coeff_cursor += blen;
+                            let ctx = (l + (c_tnz & 1)) as usize;
+                            st = emit_block_tokens(st, buf, probs_uv, ctx, 0, slice);
+                            l = u8::from(blen > 0);
+                            c_tnz = (c_tnz >> 1) | (l << 3);
+                        }
+                        c_tnz >>= 2;
+                        c_lnz = (c_lnz >> 1) | (l << 5);
+                    }
+                    out_t_nz |= (c_tnz & 0x03) << shift;
+                    out_l_nz |= ((c_lnz >> 4) & 0x03) << shift;
+                }
+                self.top_nz[mb_x].nz = out_t_nz;
+                left_nz.nz = out_l_nz;
+            }
+        }
+
+        // Drain any remaining full bytes (`nb_bits >= 0`, at most 3 bytes) back into `p1`.
+        while st.nb_bits >= 0 {
+            let s = (16 + st.nb_bits) as u32;
+            let carry = (st.low >> (s + 8)) != 0;
+            let byte = ((st.low >> s) & 0xFF) as u8;
+            st.low &= (1u64 << s) - 1;
+            st.nb_bits -= 8;
+            if !carry && byte != 0xFF && st.run == 0 {
+                buf.push(byte);
+            } else {
+                st.run = emit_byte_slow(buf, st.run as usize, carry, byte) as u32;
+            }
+        }
+        p1.range = st.range;
+        p1.low = st.low as u32;
+        p1.nb_bits = st.nb_bits;
+        p1.run = st.run as usize;
     }
 }
 
@@ -1571,13 +2115,11 @@ fn encode_bmode(enc: &mut BoolEncoder, mode: u8, probs: &[u8; 9]) {
 
 struct I16Result {
     mode: u8,
+    pred_slot: usize,
     rd: u64,
     sse: u32,
     all_zero: bool,
-    recon: [u8; 256],
-    y2_levels: [i16; 16],
     y2_len: u8,
-    y1_levels: [[i16; 16]; 16],
     y1_lens: [u8; 16],
     out_top_nz: u8,
     out_left_nz: u8,
@@ -1596,17 +2138,17 @@ fn choose_best_i16(
     costs: &DefaultCostTables,
     top_nz_in: MbNonZero,
     left_nz_in: MbNonZero,
+    scratch: &mut Vp8MbScratch,
 ) -> I16Result {
     const I16_MODES: [u8; 4] = [DC_PRED, V_PRED, H_PRED, TM_PRED];
 
     // Stage A0: DC-invariant NEON/SSE2 AC-SSE pre-screen of all 4 modes -> pick top 1..2.
-    // Subtracting the MB mean matches I16x16 physics because Y2 absorbs a constant DC shift cheaply.
-    let mut preds = [[0u8; 256]; 4];
     let mut top0 = (u64::MAX, 0usize);
     let mut top1 = (u64::MAX, 0usize);
     for (mi, &mode) in I16_MODES.iter().enumerate() {
-        predict_16x16_tight(mode, has_top, has_left, top, left, tl, &mut preds[mi]);
-        let score = ((ac_sse16x16(src, &preds[mi]) as u64) << 8) + qp.lambda_i16 * (i16_mode_cost(mode) as u64);
+        predict_16x16_tight(mode, has_top, has_left, top, left, tl, &mut scratch.i16_preds[mi]);
+        let score =
+            ((ac_sse16x16(src, &scratch.i16_preds[mi]) as u64) << 8) + qp.lambda_i16 * (i16_mode_cost(mode) as u64);
         if score < top0.0 {
             top1 = top0;
             top0 = (score, mi);
@@ -1615,7 +2157,7 @@ fn choose_best_i16(
         }
     }
 
-    // Stage A1: Transform-domain deadzone screening on top 1..2 modes.
+    // Stage A1: Transform-domain deadzone screening on top 1..2 modes (slot-swapped, zero 512B copy).
     let n_screen = if top0.0.saturating_mul(100) < top1.0.saturating_mul(55) {
         1
     } else {
@@ -1626,17 +2168,15 @@ fn choose_best_i16(
     let mut best_mode = I16_MODES[top0.1];
     let mut best_mi = top0.1;
     let mut best_screen_rd = INF_COST;
-    let mut best_raw = [[0i16; 16]; 16];
-    let mut best_y2_raw = [0i16; 16];
+    let mut best_slot = 0usize;
 
-    let mut raw_blocks = [[0i16; 16]; 16];
     let mut dcs = [0i16; 16];
-    let mut raw_y2 = [0i16; 16];
     let y2_ctx = (top_nz_in.nz_dc + left_nz_in.nz_dc) as usize;
 
-    for &mi in &screen_list[..n_screen] {
+    for (si, &mi) in screen_list[..n_screen].iter().enumerate() {
         let mode = I16_MODES[mi];
-        let pred = &preds[mi];
+        let pred = &scratch.i16_preds[mi];
+        let raw_blocks = &mut scratch.i16_raw_pair[si];
         for by in 0..4 {
             for bx in 0..4 {
                 let idx = by * 4 + bx;
@@ -1645,17 +2185,16 @@ fn choose_best_i16(
                 dcs[idx] = raw_blocks[idx][0];
             }
         }
-        forward_wht4x4(&dcs, &mut raw_y2);
+        forward_wht4x4(&dcs, &mut scratch.i16_y2_pair[si]);
 
         if n_screen == 1 {
             best_mode = mode;
             best_mi = mi;
-            best_raw = raw_blocks;
-            best_y2_raw = raw_y2;
+            best_slot = si;
             break;
         }
 
-        let (mut dist, mut rate, _) = fast_screen_block_rd(&raw_y2, &qp.y2, 4, costs, 1, y2_ctx, 0);
+        let (mut dist, mut rate, _) = fast_screen_block_rd(&scratch.i16_y2_pair[si], &qp.y2, 4, costs, 1, y2_ctx, 0);
         rate += i16_mode_cost(mode);
 
         let mut tnz = top_nz_in.nz & 0x0F;
@@ -1680,16 +2219,13 @@ fn choose_best_i16(
             best_screen_rd = rd;
             best_mode = mode;
             best_mi = mi;
-            best_raw = raw_blocks;
-            best_y2_raw = raw_y2;
+            best_slot = si;
         }
     }
-    let mut best_pred = preds[best_mi];
 
     // Stage B: Exact trellis quantization + reconstruction ONLY on the winning I16x16 mode.
-    let mut y2_zz = [0i16; 16];
-    let (y2_len, y2_rate) = trellis_quantize_block(
-        &best_y2_raw,
+    let (y2_len, y2_rate) = trellis_quantize_block::<true>(
+        &scratch.i16_y2_pair[best_slot],
         &qp.y2,
         4,
         qp.lambda_trellis_y2,
@@ -1697,39 +2233,41 @@ fn choose_best_i16(
         1,
         y2_ctx,
         0,
-        &mut y2_zz,
+        &mut scratch.choice,
+        &mut scratch.i16_y2_zz,
     );
 
-    let mut y_dq = [0i16; 256];
-    if y2_len > 1 {
+    let uniform_dc: i16 = if y2_len > 1 {
+        scratch.i16_y_dq.fill(0);
         let mut y2_dq = [0i16; 16];
         for n in 0..y2_len {
-            let lv = y2_zz[n];
+            let lv = scratch.i16_y2_zz[n];
             if lv != 0 {
                 y2_dq[ZIGZAG[n]] = (lv as i32 * qp.y2.q[usize::from(n > 0)] as i32) as i16;
             }
         }
-        inverse_wht4x4(&y2_dq, &mut y_dq);
+        inverse_wht4x4(&y2_dq, &mut scratch.i16_y_dq);
+        0
     } else if y2_len == 1 {
-        let dc_val = (y2_zz[0] as i32 * qp.y2.q[0] as i32 + 3) >> 3;
-        for k in 0..16 {
-            y_dq[k * 16] = dc_val as i16;
-        }
-    }
+        ((scratch.i16_y2_zz[0] as i32 * qp.y2.q[0] as i32 + 3) >> 3) as i16
+    } else {
+        0
+    };
 
-    let mut y1_zz = [[0i16; 16]; 16];
     let mut y1_lens = [0u8; 16];
     let mut tnz = top_nz_in.nz & 0x0F;
     let mut lnz = left_nz_in.nz & 0x0F;
     let mut rate_bits = i16_mode_cost(best_mode) + y2_rate;
     let mut any_nz = y2_len > 0;
+    let best_pred = &mut scratch.i16_preds[best_mi];
+    let best_raw = &scratch.i16_raw_pair[best_slot];
 
     for by in 0..4 {
         let mut l = lnz & 1;
         for bx in 0..4 {
             let idx = by * 4 + bx;
             let ctx = (l + (tnz & 1)) as usize;
-            let (blen, brate) = trellis_quantize_block(
+            let (blen, brate) = trellis_quantize_block::<true>(
                 &best_raw[idx],
                 &qp.y1,
                 6,
@@ -1738,7 +2276,8 @@ fn choose_best_i16(
                 0,
                 ctx,
                 1,
-                &mut y1_zz[idx],
+                &mut scratch.choice,
+                &mut scratch.i16_y1_zz[idx],
             );
             y1_lens[idx] = blen as u8;
             rate_bits += brate;
@@ -1748,34 +2287,51 @@ fn choose_best_i16(
             let off = by * 64 + bx * 4;
             if blen > 1 {
                 any_nz = true;
-                let blk = <&mut [i16; 16]>::try_from(&mut y_dq[idx * 16..(idx + 1) * 16]).unwrap();
-                for n in 1..blen {
-                    let lv = y1_zz[idx][n];
-                    if lv != 0 {
-                        blk[ZIGZAG[n]] = (lv as i32 * qp.y1.q[1] as i32) as i16;
+                if y2_len > 1 {
+                    let blk = <&mut [i16; 16]>::try_from(&mut scratch.i16_y_dq[idx * 16..(idx + 1) * 16]).unwrap();
+                    for n in 1..blen {
+                        let lv = scratch.i16_y1_zz[idx][n];
+                        if lv != 0 {
+                            blk[ZIGZAG[n]] = (lv as i32 * qp.y1.q[1] as i32) as i16;
+                        }
                     }
+                    inverse_dct4x4_add(blk, best_pred, off, 16);
+                } else {
+                    let mut blk = [0i16; 16];
+                    blk[0] = uniform_dc;
+                    for n in 1..blen {
+                        let lv = scratch.i16_y1_zz[idx][n];
+                        if lv != 0 {
+                            blk[ZIGZAG[n]] = (lv as i32 * qp.y1.q[1] as i32) as i16;
+                        }
+                    }
+                    inverse_dct4x4_add(&blk, best_pred, off, 16);
                 }
-                inverse_dct4x4_add(blk, &mut best_pred, off, 16);
-            } else if y_dq[idx * 16] != 0 {
-                inverse_dct4x4_dc_add(y_dq[idx * 16], &mut best_pred, off, 16);
+            } else {
+                let dc = if y2_len > 1 {
+                    scratch.i16_y_dq[idx * 16]
+                } else {
+                    uniform_dc
+                };
+                if dc != 0 {
+                    inverse_dct4x4_dc_add(dc, best_pred, off, 16);
+                }
             }
         }
         tnz >>= 4;
         lnz = (lnz >> 1) | (l << 7);
     }
 
-    let sse = sse16x16(src, &best_pred);
+    let sse = sse16x16(src, best_pred);
     let rd = ((sse as u64) << 8) + qp.lambda_mode * (rate_bits as u64);
 
     I16Result {
         mode: best_mode,
+        pred_slot: best_mi,
         rd,
         sse,
         all_zero: !any_nz,
-        recon: best_pred,
-        y2_levels: y2_zz,
         y2_len: y2_len as u8,
-        y1_levels: y1_zz,
         y1_lens,
         out_top_nz: tnz,
         out_left_nz: lnz >> 4,
@@ -1785,7 +2341,6 @@ fn choose_best_i16(
 
 struct I4Result {
     b_modes: [u8; 16],
-    levels: [[i16; 16]; 16],
     lens: [u8; 16],
     all_zero: bool,
     out_top_modes: [u8; 4],
@@ -1808,6 +2363,7 @@ fn try_i4x4(
     top_nz_in: u8,
     left_nz_in: u8,
     max_rd: u64,
+    scratch: &mut Vp8MbScratch,
 ) -> Option<I4Result> {
     let mut total_rd = qp.lambda_mode * (cost0(145) as u64);
     if total_rd >= max_rd {
@@ -1815,7 +2371,6 @@ fn try_i4x4(
     }
 
     let mut b_modes = [B_DC_PRED; 16];
-    let mut levels = [[0i16; 16]; 16];
     let mut lens = [0u8; 16];
     let mut any_nz = false;
 
@@ -1823,8 +2378,6 @@ fn try_i4x4(
     let mut lnz = left_nz_in & 0x0F;
 
     let mut src4 = [0u8; 16];
-    let mut preds = [[0u8; 16]; 10];
-    let mut raw4 = [0i16; 16];
     let mut dq4 = [0i16; 16];
     let satd_lambda = (qp.y1.q[1] as u64).max(4);
 
@@ -1870,8 +2423,8 @@ fn try_i4x4(
             let ctx = (l_nz + (tnz & 1)) as usize;
 
             // Stage A: Generate all 10 predictions once (sharing edge filters) + batched 128-bit SATD.
-            predict_all_4x4(&nb, &mut preds);
-            let satds = satd4x4_all10(&src4, &preds);
+            predict_all_4x4(&nb, &mut scratch.i4_preds);
+            let satds = satd4x4_all10(&src4, &scratch.i4_preds);
             let mut best0 = (u64::MAX, 0u8);
             let mut best1 = (u64::MAX, 0u8);
             let mut best2 = (u64::MAX, 0u8);
@@ -1893,10 +2446,9 @@ fn try_i4x4(
             // Stage B: Fast transform-domain comparison on top 2..3 SATD candidates
             // (skip only on an exact zero-residual match).
             let mut win_mode = best0.1;
-            let mut win_raw = [0i16; 16];
-            if satds[win_mode as usize] == 0 {
-                // Exact 4x4 match: all DCT coefficients are identically zero.
-            } else {
+            let mut win_slot = 0usize;
+            let zero_match = satds[win_mode as usize] == 0;
+            if !zero_match {
                 let mut win_screen_rd = INF_COST;
                 let n_cands = if best0.0.saturating_mul(100) < best2.0.saturating_mul(80) {
                     2
@@ -1905,13 +2457,15 @@ fn try_i4x4(
                 };
                 let cands = [best0.1, best1.1, best2.1];
                 for &m in &cands[..n_cands] {
-                    forward_dct4x4_tight(&src4, &preds[m as usize], &mut raw4);
-                    let (bd, br, _) = fast_screen_block_rd(&raw4, &qp.y1, 6, costs, 3, ctx, 0);
+                    let cur_slot = 1 - win_slot;
+                    forward_dct4x4_tight(&src4, &scratch.i4_preds[m as usize], &mut scratch.i4_raw_pair[cur_slot]);
+                    let (bd, br, _) =
+                        fast_screen_block_rd(&scratch.i4_raw_pair[cur_slot], &qp.y1, 6, costs, 3, ctx, 0);
                     let rd = bd + qp.lambda_i4 * ((mcosts[m as usize] as u32 + br) as u64);
                     if rd < win_screen_rd {
                         win_screen_rd = rd;
                         win_mode = m;
-                        win_raw = raw4;
+                        win_slot = cur_slot;
                     }
                 }
             }
@@ -1919,32 +2473,36 @@ fn try_i4x4(
             if total_rd + qp.lambda_mode * (mcosts[win_mode as usize] as u64) >= max_rd {
                 return None;
             }
-            let mut win_pred = preds[win_mode as usize];
+            let mut win_pred = scratch.i4_preds[win_mode as usize];
 
             // Stage C: Exact trellis quantization + reconstruction ONLY on the winning 4x4 mode.
-            let mut win_lvls = [0i16; 16];
-            let (win_len, win_rate) = trellis_quantize_block(
-                &win_raw,
-                &qp.y1,
-                6,
-                qp.lambda_trellis_y1,
-                costs,
-                3,
-                ctx,
-                0,
-                &mut win_lvls,
-            );
+            let (win_len, win_rate) = if zero_match {
+                (0usize, costs.eob_no[3][0][ctx] as u32)
+            } else {
+                trellis_quantize_block::<true>(
+                    &scratch.i4_raw_pair[win_slot],
+                    &qp.y1,
+                    6,
+                    qp.lambda_trellis_y1,
+                    costs,
+                    3,
+                    ctx,
+                    0,
+                    &mut scratch.choice,
+                    &mut scratch.i4_levels[idx],
+                )
+            };
             if win_len > 1 {
                 dq4.fill(0);
                 for n in 0..win_len {
-                    let lv = win_lvls[n];
+                    let lv = scratch.i4_levels[idx][n];
                     if lv != 0 {
                         dq4[ZIGZAG[n]] = (lv as i32 * qp.y1.q[usize::from(n > 0)] as i32) as i16;
                     }
                 }
                 inverse_dct4x4_add(&dq4, &mut win_pred, 0, 4);
             } else if win_len == 1 {
-                let dc = (win_lvls[0] as i32 * qp.y1.q[0] as i32) as i16;
+                let dc = (scratch.i4_levels[idx][0] as i32 * qp.y1.q[0] as i32) as i16;
                 inverse_dct4x4_dc_add(dc, &mut win_pred, 0, 4);
             }
 
@@ -1961,7 +2519,6 @@ fn try_i4x4(
             rec_y[sub_off + 3 * y_stride..sub_off + 3 * y_stride + 4].copy_from_slice(&win_pred[12..16]);
 
             b_modes[idx] = win_mode;
-            levels[idx] = win_lvls;
             lens[idx] = win_len as u8;
             if win_len > 0 {
                 any_nz = true;
@@ -1979,7 +2536,6 @@ fn try_i4x4(
 
     Some(I4Result {
         b_modes,
-        levels,
         lens,
         all_zero: !any_nz,
         out_top_modes: *top_modes,
@@ -1991,11 +2547,8 @@ fn try_i4x4(
 
 struct UvResult {
     mode: u8,
+    pred_slot: usize,
     all_zero: bool,
-    recon_u: [u8; 64],
-    recon_v: [u8; 64],
-    u_levels: [[i16; 16]; 4],
-    v_levels: [[i16; 16]; 4],
     u_lens: [u8; 4],
     v_lens: [u8; 4],
     out_top_nz: u8,
@@ -2018,18 +2571,17 @@ fn choose_best_uv(
     costs: &DefaultCostTables,
     top_nz_in: u8,
     left_nz_in: u8,
+    scratch: &mut Vp8MbScratch,
 ) -> UvResult {
     const UV_MODES: [u8; 4] = [DC_PRED, V_PRED, H_PRED, TM_PRED];
 
     // Stage A0: Ultra-fast NEON SSE pre-screen over all 4 UV modes -> top 1..2 candidates.
-    let mut preds_u = [[0u8; 64]; 4];
-    let mut preds_v = [[0u8; 64]; 4];
     let mut top0 = (u64::MAX, 0usize);
     let mut top1 = (u64::MAX, 0usize);
     for (mi, &mode) in UV_MODES.iter().enumerate() {
-        predict_8x8_tight(mode, has_top, has_left, u_top, u_left, u_tl, &mut preds_u[mi]);
-        predict_8x8_tight(mode, has_top, has_left, v_top, v_left, v_tl, &mut preds_v[mi]);
-        let sse = (sse8x8(src_u, &preds_u[mi]) + sse8x8(src_v, &preds_v[mi])) as u64;
+        predict_8x8_tight(mode, has_top, has_left, u_top, u_left, u_tl, &mut scratch.uv_preds_u[mi]);
+        predict_8x8_tight(mode, has_top, has_left, v_top, v_left, v_tl, &mut scratch.uv_preds_v[mi]);
+        let sse = (sse8x8(src_u, &scratch.uv_preds_u[mi]) + sse8x8(src_v, &scratch.uv_preds_v[mi])) as u64;
         let score = (sse << 8) + qp.lambda_uv * (uv_mode_cost(mode) as u64);
         if score < top0.0 {
             top1 = top0;
@@ -2049,39 +2601,36 @@ fn choose_best_uv(
     let mut best_mode = UV_MODES[top0.1];
     let mut best_mi = top0.1;
     let mut best_rd = INF_COST;
-    let mut best_raw_u = [[0i16; 16]; 4];
-    let mut best_raw_v = [[0i16; 16]; 4];
-    let mut raw_u = [[0i16; 16]; 4];
-    let mut raw_v = [[0i16; 16]; 4];
+    let mut best_slot = 0usize;
 
-    for &mi in &screen_list[..n_screen] {
+    for (si, &mi) in screen_list[..n_screen].iter().enumerate() {
         let mode = UV_MODES[mi];
-        let pred_u = &preds_u[mi];
-        let pred_v = &preds_v[mi];
+        let pred_u = &scratch.uv_preds_u[mi];
+        let pred_v = &scratch.uv_preds_v[mi];
+        let raw_u = &mut scratch.uv_raw_u_pair[si];
+        let raw_v = &mut scratch.uv_raw_v_pair[si];
 
         if n_screen == 1 {
             for by in 0..2 {
                 for bx in 0..2 {
                     let idx = by * 2 + bx;
                     let off = by * 32 + bx * 4;
-                    forward_dct4x4(src_u, off, 8, pred_u, off, 8, &mut best_raw_u[idx]);
-                    forward_dct4x4(src_v, off, 8, pred_v, off, 8, &mut best_raw_v[idx]);
+                    forward_dct4x4(src_u, off, 8, pred_u, off, 8, &mut raw_u[idx]);
+                    forward_dct4x4(src_v, off, 8, pred_v, off, 8, &mut raw_v[idx]);
                 }
             }
             best_mode = mode;
             best_mi = mi;
+            best_slot = si;
             break;
         }
 
         let mut dist = 0u64;
         let mut rate = uv_mode_cost(mode);
 
-        for (ch, (src_c, pred_c, raw_c)) in [
-            (src_u, pred_u, &mut raw_u),
-            (src_v, pred_v, &mut raw_v),
-        ]
-        .into_iter()
-        .enumerate()
+        for (ch, (src_c, pred_c, raw_c)) in [(src_u, pred_u, raw_u), (src_v, pred_v, raw_v)]
+            .into_iter()
+            .enumerate()
         {
             let shift = ch * 2;
             let mut c_tnz = top_nz_in >> shift;
@@ -2109,16 +2658,11 @@ fn choose_best_uv(
             best_rd = rd;
             best_mode = mode;
             best_mi = mi;
-            best_raw_u = raw_u;
-            best_raw_v = raw_v;
+            best_slot = si;
         }
     }
-    let mut best_pred_u = preds_u[best_mi];
-    let mut best_pred_v = preds_v[best_mi];
 
     // Stage B: Exact trellis quantization + reconstruction ONLY on the winning UV mode.
-    let mut u_lvls = [[0i16; 16]; 4];
-    let mut v_lvls = [[0i16; 16]; 4];
     let mut u_lens = [0u8; 4];
     let mut v_lens = [0u8; 4];
     let mut dq = [0i16; 16];
@@ -2127,8 +2671,18 @@ fn choose_best_uv(
     let mut out_l_nz = 0u8;
 
     for (ch, (raw_c, pred_c, lvls, lens)) in [
-        (&best_raw_u, &mut best_pred_u, &mut u_lvls, &mut u_lens),
-        (&best_raw_v, &mut best_pred_v, &mut v_lvls, &mut v_lens),
+        (
+            &scratch.uv_raw_u_pair[best_slot],
+            &mut scratch.uv_preds_u[best_mi],
+            &mut scratch.uv_u_levels,
+            &mut u_lens,
+        ),
+        (
+            &scratch.uv_raw_v_pair[best_slot],
+            &mut scratch.uv_preds_v[best_mi],
+            &mut scratch.uv_v_levels,
+            &mut v_lens,
+        ),
     ]
     .into_iter()
     .enumerate()
@@ -2142,7 +2696,7 @@ fn choose_best_uv(
                 let idx = by * 2 + bx;
                 let off = by * 32 + bx * 4;
                 let ctx = (l + (c_tnz & 1)) as usize;
-                let (blen, _) = trellis_quantize_block(
+                let (blen, _) = trellis_quantize_block::<false>(
                     &raw_c[idx],
                     &qp.uv,
                     6,
@@ -2151,6 +2705,7 @@ fn choose_best_uv(
                     2,
                     ctx,
                     0,
+                    &mut scratch.choice,
                     &mut lvls[idx],
                 );
                 lens[idx] = blen as u8;
@@ -2181,11 +2736,8 @@ fn choose_best_uv(
 
     UvResult {
         mode: best_mode,
+        pred_slot: best_mi,
         all_zero: !any_nz,
-        recon_u: best_pred_u,
-        recon_v: best_pred_v,
-        u_levels: u_lvls,
-        v_levels: v_lvls,
         u_lens,
         v_lens,
         out_top_nz: out_t_nz,

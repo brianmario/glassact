@@ -10,8 +10,9 @@
 #![forbid(unsafe_op_in_unsafe_fn)]
 
 use crate::vp8_enc_dsp::{
-    ac_sse16x16_scalar, bgra_to_yuv420_row_pair_scalar, forward_dct4x4_scalar, predict_8x8_tm_scalar,
-    predict_16x16_tm_scalar, satd4x4_all10_scalar, satd4x4_scalar, sse4x4_scalar, sse8x8_scalar, sse16x16_scalar,
+    ac_sse16x16_scalar, bgra_to_yuv420_row_pair_scalar, forward_dct4x4_scalar, forward_wht4x4_scalar,
+    predict_8x8_tm_scalar, predict_16x16_tm_scalar, satd4x4_all10_scalar, satd4x4_scalar, sse4x4_scalar, sse8x8_scalar,
+    sse16x16_scalar,
 };
 
 #[inline]
@@ -92,6 +93,24 @@ pub fn predict_8x8_tm(top: &[u8; 8], left: &[u8; 8], tl: u8, out: &mut [u8; 64])
     }
     #[allow(unreachable_code)]
     predict_8x8_tm_scalar(top, left, tl, out);
+}
+
+#[inline]
+pub fn forward_wht4x4(dcs: &[i16; 16], out: &mut [i16; 16]) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is baseline on aarch64.
+        unsafe { neon::forward_wht4x4(dcs, out) };
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        // SAFETY: SSE2 is baseline on x86_64.
+        unsafe { sse2::forward_wht4x4(dcs, out) };
+        return;
+    }
+    #[allow(unreachable_code)]
+    forward_wht4x4_scalar(dcs, out);
 }
 
 #[inline]
@@ -407,6 +426,47 @@ mod neon {
         );
         let o2 = vshrq_n_s32::<4>(vaddq_s32(vsubq_s32(b0, b1), c7));
         let o3 = vshrq_n_s32::<16>(vmlsq_s32(vmlaq_s32(vdupq_n_s32(51000), b3, c2217), b2, c5352));
+
+        let q01 = vcombine_s16(vmovn_s32(o0), vmovn_s32(o1));
+        let q23 = vcombine_s16(vmovn_s32(o2), vmovn_s32(o3));
+        // SAFETY: `out` has 16 `i16` elements.
+        unsafe {
+            vst1q_s16(out.as_mut_ptr(), q01);
+            vst1q_s16(out.as_mut_ptr().add(8), q23);
+        }
+    }
+
+    #[target_feature(enable = "neon")]
+    pub unsafe fn forward_wht4x4(dcs: &[i16; 16], out: &mut [i16; 16]) {
+        // SAFETY: `dcs` has 16 `i16` elements.
+        let (v01, v23) = unsafe { (vld1q_s16(dcs.as_ptr()), vld1q_s16(dcs.as_ptr().add(8))) };
+        let r0 = vmovl_s16(vget_low_s16(v01));
+        let r1 = vmovl_s16(vget_high_s16(v01));
+        let r2 = vmovl_s16(vget_low_s16(v23));
+        let r3 = vmovl_s16(vget_high_s16(v23));
+
+        // Transpose so `d0..d3` hold columns (horizontal butterfly across all 4 rows in parallel).
+        let (d0, d1, d2, d3) = unsafe { transpose_4x4_s32(r0, r1, r2, r3) };
+        let a0 = vaddq_s32(d0, d2);
+        let a1 = vaddq_s32(d1, d3);
+        let a2 = vsubq_s32(d1, d3);
+        let a3 = vsubq_s32(d0, d2);
+        let t0 = vaddq_s32(a0, a1);
+        let t1 = vaddq_s32(a3, a2);
+        let t2 = vsubq_s32(a3, a2);
+        let t3 = vsubq_s32(a0, a1);
+
+        // Transpose back for vertical butterfly + `>> 1`.
+        let (row0, row1, row2, row3) = unsafe { transpose_4x4_s32(t0, t1, t2, t3) };
+        let b0 = vaddq_s32(row0, row2);
+        let b1 = vaddq_s32(row1, row3);
+        let b2 = vsubq_s32(row1, row3);
+        let b3 = vsubq_s32(row0, row2);
+
+        let o0 = vshrq_n_s32::<1>(vaddq_s32(b0, b1));
+        let o1 = vshrq_n_s32::<1>(vaddq_s32(b3, b2));
+        let o2 = vshrq_n_s32::<1>(vsubq_s32(b3, b2));
+        let o3 = vshrq_n_s32::<1>(vsubq_s32(b0, b1));
 
         let q01 = vcombine_s16(vmovn_s32(o0), vmovn_s32(o1));
         let q23 = vcombine_s16(vmovn_s32(o2), vmovn_s32(o3));
@@ -924,6 +984,59 @@ mod sse2 {
     }
 
     #[target_feature(enable = "sse2")]
+    pub unsafe fn forward_wht4x4(dcs: &[i16; 16], out: &mut [i16; 16]) {
+        // SAFETY: `dcs` has 16 `i16` elements.
+        let (v01, v23) = unsafe {
+            (
+                _mm_loadu_si128(dcs.as_ptr() as *const __m128i),
+                _mm_loadu_si128(dcs.as_ptr().add(8) as *const __m128i),
+            )
+        };
+        let s01 = _mm_srai_epi16::<15>(v01);
+        let s23 = _mm_srai_epi16::<15>(v23);
+        let r0 = _mm_unpacklo_epi16(v01, s01);
+        let r1 = _mm_unpackhi_epi16(v01, s01);
+        let r2 = _mm_unpacklo_epi16(v23, s23);
+        let r3 = _mm_unpackhi_epi16(v23, s23);
+
+        let (d0, d1, d2, d3) = unsafe { transpose_4x4_epi32(r0, r1, r2, r3) };
+        let a0 = _mm_add_epi32(d0, d2);
+        let a1 = _mm_add_epi32(d1, d3);
+        let a2 = _mm_sub_epi32(d1, d3);
+        let a3 = _mm_sub_epi32(d0, d2);
+        let t0 = _mm_add_epi32(a0, a1);
+        let t1 = _mm_add_epi32(a3, a2);
+        let t2 = _mm_sub_epi32(a3, a2);
+        let t3 = _mm_sub_epi32(a0, a1);
+
+        let (row0, row1, row2, row3) = unsafe { transpose_4x4_epi32(t0, t1, t2, t3) };
+        let b0 = _mm_add_epi32(row0, row2);
+        let b1 = _mm_add_epi32(row1, row3);
+        let b2 = _mm_sub_epi32(row1, row3);
+        let b3 = _mm_sub_epi32(row0, row2);
+
+        let o0 = _mm_srai_epi32::<1>(_mm_add_epi32(b0, b1));
+        let o1 = _mm_srai_epi32::<1>(_mm_add_epi32(b3, b2));
+        let o2 = _mm_srai_epi32::<1>(_mm_sub_epi32(b3, b2));
+        let o3 = _mm_srai_epi32::<1>(_mm_sub_epi32(b0, b1));
+
+        // Low-16 truncation (wrapping `as i16` matching scalar even for extreme synthetic inputs).
+        let q01 = _mm_packs_epi32(
+            _mm_srai_epi32::<16>(_mm_slli_epi32::<16>(o0)),
+            _mm_srai_epi32::<16>(_mm_slli_epi32::<16>(o1)),
+        );
+        let q23 = _mm_packs_epi32(
+            _mm_srai_epi32::<16>(_mm_slli_epi32::<16>(o2)),
+            _mm_srai_epi32::<16>(_mm_slli_epi32::<16>(o3)),
+        );
+        // SAFETY: `out` has 16 `i16` elements.
+        unsafe {
+            _mm_storeu_si128(out.as_mut_ptr() as *mut __m128i, q01);
+            _mm_storeu_si128(out.as_mut_ptr().add(8) as *mut __m128i, q23);
+        }
+    }
+
+    #[target_feature(enable = "sse2")]
     pub unsafe fn forward_dct4x4_tight(src: &[u8; 16], pred: &[u8; 16], out: &mut [i16; 16]) {
         unsafe { forward_dct4x4(src, 0, 4, pred, 0, 4, out) };
     }
@@ -1215,6 +1328,12 @@ mod tests {
             forward_dct4x4_scalar(&a4, 0, 4, &b4, 0, 4, &mut out_ts);
             forward_dct4x4_tight(&a4, &b4, &mut out_tv);
             assert_eq!(out_tv, out_ts);
+
+            let dcs: [i16; 16] = core::array::from_fn(|k| ((next_u8() as i16) - 128) * 16 + (k as i16));
+            let (mut wht_s, mut wht_v) = ([0i16; 16], [0i16; 16]);
+            forward_wht4x4_scalar(&dcs, &mut wht_s);
+            forward_wht4x4(&dcs, &mut wht_v);
+            assert_eq!(wht_v, wht_s);
 
             let top16: [u8; 16] = core::array::from_fn(|_| next_u8());
             let left16: [u8; 16] = core::array::from_fn(|_| next_u8());

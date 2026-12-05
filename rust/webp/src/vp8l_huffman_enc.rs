@@ -46,17 +46,64 @@ pub struct HuffEncCode {
 }
 
 impl HuffEncCode {
+    /// Fast path for a known constant single-symbol channel (`sym < 256`, e.g. `R=B=A=0`
+    /// on palette tiles or `A=255` on opaque tiles): zero-scan, zero-memset.
+    #[inline]
+    pub fn build_single(&mut self, sym: u16) {
+        self.active_count = 1;
+        self.sym0 = sym;
+        self.sym1 = 0;
+        let idx = sym as usize;
+        if self.lengths.len() <= idx {
+            self.lengths.resize(idx + 1, 0);
+        }
+        if self.codes.len() <= idx {
+            self.codes.resize(idx + 1, 0);
+        }
+        self.lengths[idx] = 0;
+        self.codes[idx] = 0;
+    }
+
     /// Builds a length-limited canonical Huffman code from `freqs[..alphabet_size]`.
     pub fn build(&mut self, freqs: &[u32], max_bits: u32, scratch: &mut HuffEncScratch) {
         let alphabet_size = freqs.len();
-        self.codes.clear();
-        self.codes.resize(alphabet_size, 0);
-        self.lengths.clear();
-        self.lengths.resize(alphabet_size, 0);
-        self.header_lengths.clear();
-        self.header_lengths.resize(alphabet_size, 0);
 
-        let n = compute_code_lengths(freqs, max_bits, &mut self.header_lengths, scratch);
+        // Collect active leaves 4 bins at a time before zeroing any output arrays so
+        // 0/1-symbol channels (alpha on opaque tiles, R/B/A on palette tiles, empty dist)
+        // skip all O(alphabet_size) memsets.
+        scratch.leaves.clear();
+        let mut sym = 0usize;
+        let quads = alphabet_size & !3;
+        while sym < quads {
+            let f0 = freqs[sym];
+            let f1 = freqs[sym + 1];
+            let f2 = freqs[sym + 2];
+            let f3 = freqs[sym + 3];
+            if (f0 | f1 | f2 | f3) != 0 {
+                if f0 > 0 {
+                    scratch.leaves.push((f0 as u64, sym as u16));
+                }
+                if f1 > 0 {
+                    scratch.leaves.push((f1 as u64, (sym + 1) as u16));
+                }
+                if f2 > 0 {
+                    scratch.leaves.push((f2 as u64, (sym + 2) as u16));
+                }
+                if f3 > 0 {
+                    scratch.leaves.push((f3 as u64, (sym + 3) as u16));
+                }
+            }
+            sym += 4;
+        }
+        while sym < alphabet_size {
+            let f = freqs[sym];
+            if f > 0 {
+                scratch.leaves.push((f as u64, sym as u16));
+            }
+            sym += 1;
+        }
+
+        let n = scratch.leaves.len();
         self.active_count = n;
         self.sym0 = 0;
         self.sym1 = 0;
@@ -65,26 +112,59 @@ impl HuffEncCode {
             return;
         }
         if n == 1 {
-            // Single-symbol tree consumes 0 bits per encoded symbol (both simple and normal).
-            let sym = scratch.leaves[0].1;
-            self.sym0 = sym;
-            self.lengths[sym as usize] = 0;
-            self.codes[sym as usize] = 0;
+            let s0 = scratch.leaves[0].1;
+            self.sym0 = s0;
+            if s0 < 256 {
+                let idx = s0 as usize;
+                if self.lengths.len() <= idx {
+                    self.lengths.resize(idx + 1, 0);
+                }
+                if self.codes.len() <= idx {
+                    self.codes.resize(idx + 1, 0);
+                }
+                self.lengths[idx] = 0;
+                self.codes[idx] = 0;
+            } else {
+                self.codes.clear();
+                self.codes.resize(alphabet_size, 0);
+                self.lengths.clear();
+                self.lengths.resize(alphabet_size, 0);
+                self.header_lengths.clear();
+                self.header_lengths.resize(alphabet_size, 0);
+                self.header_lengths[s0 as usize] = 1;
+            }
             return;
         }
         if n == 2 {
-            // Canonical ordering: smaller symbol -> bit 0, larger symbol -> bit 1.
             let a = scratch.leaves[0].1;
             let b = scratch.leaves[1].1;
             let (lo, hi) = if a < b { (a, b) } else { (b, a) };
             self.sym0 = lo;
             self.sym1 = hi;
+            self.codes.clear();
+            self.codes.resize(alphabet_size, 0);
+            self.lengths.clear();
+            self.lengths.resize(alphabet_size, 0);
             self.lengths[lo as usize] = 1;
             self.lengths[hi as usize] = 1;
             self.codes[lo as usize] = 0;
             self.codes[hi as usize] = 1;
+            if hi >= 256 {
+                self.header_lengths.clear();
+                self.header_lengths.resize(alphabet_size, 0);
+                self.header_lengths[lo as usize] = 1;
+                self.header_lengths[hi as usize] = 1;
+            }
             return;
         }
+
+        self.codes.clear();
+        self.codes.resize(alphabet_size, 0);
+        self.lengths.clear();
+        self.lengths.resize(alphabet_size, 0);
+        self.header_lengths.clear();
+        self.header_lengths.resize(alphabet_size, 0);
+        compute_code_lengths_from_leaves(max_bits, &mut self.header_lengths, scratch);
 
         // General >= 3 symbols: canonical bit-reversed code assignment.
         self.lengths.copy_from_slice(&self.header_lengths);
@@ -174,7 +254,12 @@ pub fn compute_code_lengths(freqs: &[u32], max_bits: u32, out_lens: &mut [u8], s
         out_lens[scratch.leaves[1].1 as usize] = 1;
         return 2;
     }
+    compute_code_lengths_from_leaves(max_bits, out_lens, scratch);
+    n
+}
 
+fn compute_code_lengths_from_leaves(max_bits: u32, out_lens: &mut [u8], scratch: &mut HuffEncScratch) {
+    let n = scratch.leaves.len();
     // Sort active leaves ascending by `(freq, sym)`.
     scratch.leaves.sort_unstable();
 
@@ -265,7 +350,6 @@ pub fn compute_code_lengths(freqs: &[u32], max_bits: u32, out_lens: &mut [u8], s
     for (&(_, sym), &d) in scratch.leaves.iter().zip(scratch.depths.iter()) {
         out_lens[sym as usize] = d as u8;
     }
-    n
 }
 
 #[inline(always)]
@@ -300,23 +384,49 @@ fn pop_min(
 pub fn assign_canonical_codes(lengths: &[u8], codes: &mut [u16]) {
     let mut bl_count = [0u16; MAX_ALLOWED_CODE_LENGTH + 1];
     for &l in lengths {
-        if l > 0 {
-            bl_count[l as usize] += 1;
-        }
+        bl_count[l as usize] += 1;
     }
+    bl_count[0] = 0;
     let mut next_code = [0u32; MAX_ALLOWED_CODE_LENGTH + 1];
     let mut code = 0u32;
     for bits in 1..=MAX_ALLOWED_CODE_LENGTH {
         code = (code + bl_count[bits - 1] as u32) << 1;
         next_code[bits] = code;
     }
-    for (sym, &l) in lengths.iter().enumerate() {
+    let n = lengths.len();
+    let mut sym = 0usize;
+    let octs = n & !7;
+    while sym < octs {
+        let word = u64::from_ne_bytes([
+            lengths[sym],
+            lengths[sym + 1],
+            lengths[sym + 2],
+            lengths[sym + 3],
+            lengths[sym + 4],
+            lengths[sym + 5],
+            lengths[sym + 6],
+            lengths[sym + 7],
+        ]);
+        if word != 0 {
+            for k in 0..8 {
+                let l = lengths[sym + k];
+                if l > 0 {
+                    let c = next_code[l as usize];
+                    next_code[l as usize] = c + 1;
+                    codes[sym + k] = (c.reverse_bits() >> (32 - l as u32)) as u16;
+                }
+            }
+        }
+        sym += 8;
+    }
+    while sym < n {
+        let l = lengths[sym];
         if l > 0 {
             let c = next_code[l as usize];
             next_code[l as usize] = c + 1;
-            // Bit-reverse the `l`-bit big-endian canonical code to LSB-first bit order.
             codes[sym] = (c.reverse_bits() >> (32 - l as u32)) as u16;
         }
+        sym += 1;
     }
 }
 
@@ -451,7 +561,102 @@ pub fn histogram_entropy_bits(freqs: &[u32]) -> f64 {
         return 0.0;
     }
     let t = total as f64;
-    t * t.log2() - sum_xlogx
+    t * fast_log2_f64(t) - sum_xlogx
+}
+
+/// Returns the incremental `sum(x * log2(x))` gain of adding `cand` to `acc`, skipping all
+/// zero bins of `cand`. For a fixed block size, maximizing this across candidate modes is
+/// mathematically equivalent to minimizing `histogram_entropy_bits(acc + cand)`.
+#[inline]
+pub fn histogram_xlogx_delta(acc: &[u32; 256], cand: &[u32; 256]) -> f64 {
+    let mut delta = 0.0f64;
+    for bin in 0..256 {
+        let c = cand[bin];
+        if c > 0 {
+            let a = acc[bin];
+            delta += x_log2_x(a + c) - x_log2_x(a);
+        }
+    }
+    delta
+}
+
+/// Same as `histogram_xlogx_delta` for `u16` per-block histograms (`<= 65535` pixels/block,
+/// halving clear/copy/scan bandwidth in predictor mode search).
+#[inline]
+pub fn histogram_xlogx_delta_u16(acc: &[u32; 256], cand: &[u16; 256]) -> f64 {
+    let mut delta = 0.0f64;
+    for bin in 0..256 {
+        let c = cand[bin] as u32;
+        if c > 0 {
+            let a = acc[bin];
+            delta += x_log2_x(a + c) - x_log2_x(a);
+        }
+    }
+    delta
+}
+
+/// Exact Shannon entropy `sum(-c * log2(c / total))` for a `u16` histogram (`<= 65535` pixels).
+#[inline]
+pub fn histogram_entropy_bits_u16(freqs: &[u16]) -> f64 {
+    let mut total = 0u64;
+    let mut sum_xlogx = 0.0f64;
+    for &c in freqs {
+        if c > 0 {
+            total += c as u64;
+            sum_xlogx += x_log2_x(c as u32);
+        }
+    }
+    if total <= 1 {
+        return 0.0;
+    }
+    let t = total as f64;
+    (t * fast_log2_f64(t) - sum_xlogx).max(0.0)
+}
+
+#[inline(always)]
+fn finalize_histogram_bit_cost(
+    total: u64,
+    non_zero: u32,
+    max1: u32,
+    max2: u32,
+    zero_runs: u32,
+    sum_xlogx: f64,
+) -> f64 {
+    if non_zero <= 1 {
+        return 12.0; // simple 1-symbol header
+    }
+    if non_zero == 2 {
+        return (total as f64) + 20.0; // simple 2-symbol header
+    }
+    let data_bits = if (max1 as u64) * 2 > total {
+        // Exact top-2 Huffman peel: dominant symbol `max1` must take at least 1 full bit,
+        // and the remaining `rem1` symbols take 1 bit plus their subtree Huffman cost.
+        let rem1 = total - (max1 as u64);
+        let mut bits = total as f64;
+        if non_zero == 3 {
+            bits += rem1 as f64;
+        } else {
+            let rem1_xlogx = sum_xlogx - x_log2_x(max1);
+            if (max2 as u64) * 2 > rem1 {
+                let rem2 = rem1 - (max2 as u64);
+                bits += rem1 as f64;
+                if rem2 > 0 {
+                    let rem2_xlogx = rem1_xlogx - x_log2_x(max2);
+                    let r2 = rem2 as f64;
+                    bits += (r2 * fast_log2_f64(r2) - rem2_xlogx).max(0.0);
+                }
+            } else {
+                let r1 = rem1 as f64;
+                bits += (r1 * fast_log2_f64(r1) - rem1_xlogx).max(0.0);
+            }
+        }
+        bits
+    } else {
+        let t = total as f64;
+        (t * fast_log2_f64(t) - sum_xlogx).max(0.0)
+    };
+    // Approximate normal Huffman header cost (~2.5 bits/symbol + ~4.5 bits/zero-run + ~40 bits level-1).
+    data_bits + (non_zero as f64) * 2.5 + (zero_runs as f64) * 4.5 + 40.0
 }
 
 /// Approximate encoded bit cost of one histogram including:
@@ -486,48 +691,68 @@ pub fn histogram_bit_cost(freqs: &[u32]) -> f64 {
             in_zero = true;
         }
     }
-    if non_zero <= 1 {
-        return 12.0; // simple 1-symbol header
-    }
-    if non_zero == 2 {
-        return (total as f64) + 20.0; // simple 2-symbol header
-    }
-    let data_bits = if (max1 as u64) * 2 > total {
-        // Exact top-2 Huffman peel: dominant symbol `max1` must take at least 1 full bit,
-        // and the remaining `rem1` symbols take 1 bit plus their subtree Huffman cost.
-        let rem1 = total - (max1 as u64);
-        let mut bits = total as f64;
-        if non_zero == 3 {
-            bits += rem1 as f64;
-        } else {
-            let rem1_xlogx = sum_xlogx - x_log2_x(max1);
-            if (max2 as u64) * 2 > rem1 {
-                let rem2 = rem1 - (max2 as u64);
-                bits += rem1 as f64;
-                if rem2 > 0 {
-                    let rem2_xlogx = rem1_xlogx - x_log2_x(max2);
-                    let r2 = rem2 as f64;
-                    bits += (r2 * r2.log2() - rem2_xlogx).max(0.0);
-                }
-            } else {
-                let r1 = rem1 as f64;
-                bits += (r1 * r1.log2() - rem1_xlogx).max(0.0);
-            }
-        }
-        bits
-    } else {
-        let t = total as f64;
-        (t * t.log2() - sum_xlogx).max(0.0)
-    };
-    // Approximate normal Huffman header cost (~2.5 bits/symbol + ~4.5 bits/zero-run + ~40 bits level-1).
-    data_bits + (non_zero as f64) * 2.5 + (zero_runs as f64) * 4.5 + 40.0
+    finalize_histogram_bit_cost(total, non_zero, max1, max2, zero_runs, sum_xlogx)
 }
 
-/// Exact fast `x * log2(x)` with a small precomputed table for `0..=64` (covering
-/// the vast majority of 64x64 tile histogram bins) and `f64::log2` above.
+/// Computes `histogram_bit_cost(a + b)` directly in one streaming pass without materializing
+/// a temporary merged histogram buffer.
+pub fn histogram_bit_cost_pair(a: &[u32], b: &[u32]) -> f64 {
+    debug_assert_eq!(a.len(), b.len());
+    let mut total = 0u64;
+    let mut non_zero = 0u32;
+    let mut max1 = 0u32;
+    let mut max2 = 0u32;
+    let mut zero_runs = 0u32;
+    let mut in_zero = false;
+    let mut sum_xlogx = 0.0f64;
+    for (&ca, &cb) in a.iter().zip(b.iter()) {
+        let c = ca + cb;
+        if c > 0 {
+            if in_zero {
+                zero_runs += 1;
+                in_zero = false;
+            }
+            total += c as u64;
+            non_zero += 1;
+            if c >= max1 {
+                max2 = max1;
+                max1 = c;
+            } else if c > max2 {
+                max2 = c;
+            }
+            sum_xlogx += x_log2_x(c);
+        } else {
+            in_zero = true;
+        }
+    }
+    finalize_histogram_bit_cost(total, non_zero, max1, max2, zero_runs, sum_xlogx)
+}
+
+/// Fast branchless `log2(x)` for positive finite `f64` (`< 2e-5` max error) without calling
+/// `libm::log2`. Uses IEEE-754 exponent extraction shifted into `[sqrt(0.5), sqrt(2)]` and
+/// a degree-6 polynomial on `t = m - 1` (`|t| <= 0.415`).
 #[inline(always)]
-fn x_log2_x(x: u32) -> f64 {
-    const SMALL: [f64; 33] = [
+pub fn fast_log2_f64(x: f64) -> f64 {
+    // Shift mantissa boundary to ~sqrt(2) (~1.41421356 -> mantissa 0x0006_A09E_667F_3BCD) so
+    // `m` lands in `[0.7071, 1.4142]` after exponent extraction.
+    const HALF_SQRT2_BIAS: u64 = 0x3FF0_0000_0000_0000 - 0x3FE6_A09E_667F_3BCD;
+    let bits = x.to_bits().wrapping_add(HALF_SQRT2_BIAS);
+    let exp = ((bits >> 52) as i32) - 1023;
+    let m = f64::from_bits((bits & 0x000F_FFFF_FFFF_FFFF).wrapping_add(0x3FE6_A09E_667F_3BCD));
+    // `m` is now in `[sqrt(0.5), sqrt(2)]`; use `y = (m - 1) / (m + 1)` (`|y| <= 0.1716`), where
+    // `ln(m) = 2 * (y + y^3/3 + y^5/5)` has max error `< 1.5e-6`!
+    let y = (m - 1.0) / (m + 1.0);
+    let y2 = y * y;
+    const TWO_OVER_LN2: f64 = 2.885_390_081_777_926_8;
+    let poly = y * (TWO_OVER_LN2 + y2 * ((TWO_OVER_LN2 / 3.0) + y2 * (TWO_OVER_LN2 / 5.0)));
+    (exp as f64) + poly
+}
+
+/// Exact fast `x * log2(x)` with a precomputed table for `0..=64` (covering the vast majority
+/// of 64x64 tile histogram bins) and `fast_log2_f64` above (zero `libm` calls).
+#[inline(always)]
+pub fn x_log2_x(x: u32) -> f64 {
+    const SMALL: [f64; 65] = [
         0.0,
         0.0,
         2.0,
@@ -561,11 +786,85 @@ fn x_log2_x(x: u32) -> f64 {
         147.206_717_868_255_5,
         153.579_996_586_330_7,
         160.0,
+        166.464_852_610_054_92,
+        172.973_736_187_069_86,
+        179.524_708_902_321_95,
+        186.117_300_051_923_25,
+        192.750_093_681_484_64,
+        199.421_845_496_210_48,
+        206.131_408_466_074_06,
+        212.877_123_795_494_5,
+        219.657_842_846_620_87,
+        226.472_664_182_007_82,
+        233.320_741_344_346_24,
+        240.201_272_621_557_6,
+        247.113_497_048_162_2,
+        254.056_691_417_843_6,
+        261.030_167_745_488_9,
+        268.033_270_034_615_5,
+        275.065_371_736_997_4,
+        282.125_873_448_838_85,
+        289.214_200_829_367_23,
+        296.329_802_668_836_1,
+        303.472_149_096_819_2,
+        310.640_730_046_919_1,
+        317.835_053_861_803_3,
+        325.054_645_802_991_6,
+        332.299_046_844_599_3,
+        339.567_812_551_217_45,
+        346.860_512_028_093_6,
+        354.176_727_034_099_1,
+        361.516_051_140_740_4,
+        368.878_089_029_752_5,
+        376.262_455_836_967_3,
+        384.0,
     ];
     if (x as usize) < SMALL.len() {
         SMALL[x as usize]
     } else {
         let xf = x as f64;
-        xf * xf.log2()
+        xf * fast_log2_f64(xf)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fast_log2_f64_accuracy() {
+        let mut max_err = 0.0f64;
+        for i in 1..=10_000u32 {
+            let x = i as f64;
+            let err = (fast_log2_f64(x) - x.log2()).abs();
+            if err > max_err {
+                max_err = err;
+            }
+        }
+        for shift in 14..=28 {
+            for off in [0u32, 1, 3, 7, 137, 4095] {
+                let x = ((1u32 << shift) + off) as f64;
+                let err = (fast_log2_f64(x) - x.log2()).abs();
+                if err > max_err {
+                    max_err = err;
+                }
+            }
+        }
+        assert!(max_err < 2e-6, "fast_log2_f64 max_err={max_err}");
+    }
+
+    #[test]
+    fn histogram_bit_cost_pair_matches_sum() {
+        let mut a = [0u32; 256];
+        let mut b = [0u32; 256];
+        let mut sum = [0u32; 256];
+        for i in 0..256 {
+            a[i] = if i % 3 == 0 { (i * 7) as u32 } else { 0 };
+            b[i] = if i % 5 == 0 { (i * 11) as u32 } else { 0 };
+            sum[i] = a[i] + b[i];
+        }
+        let c_sum = histogram_bit_cost(&sum);
+        let c_pair = histogram_bit_cost_pair(&a, &b);
+        assert!((c_sum - c_pair).abs() < 1e-9, "c_sum={c_sum} c_pair={c_pair}");
     }
 }

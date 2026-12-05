@@ -337,6 +337,57 @@ fn simd_vp8l_encoder_kernels_match_scalar_bit_exact() {
             }
         }
     }
+
+    // 3. cross_color_stats_block & apply_cross_color_span across lengths & extreme signed values
+    for &(w, h) in &[(1usize, 1usize), (7, 5), (16, 16), (25, 13), (32, 32), (65, 19)] {
+        let mut img: Vec<u32> = (0..w * h).map(|_| splitmix64(&mut state) as u32).collect();
+        let take_n = img.len().min(32);
+        for (i, px) in img.iter_mut().enumerate().take(take_n) {
+            *px = match i % 5 {
+                0 => 0x8080_8080,
+                1 => 0x7F7F_7F7F,
+                2 => 0xFF00_807F,
+                3 => 0x00FF_7F80,
+                _ => *px,
+            };
+        }
+        let st_simd = simd_vp8l_enc::cross_color_stats_block(&img, w, 0, w, 0, h);
+        let st_ref = vp8l_enc_transforms::cross_color_stats_block_scalar(&img, w, 0, w, 0, h);
+        assert_eq!(st_simd, st_ref, "cross_color_stats_block {w}x{h}");
+
+        let sub_x0 = w / 3;
+        let sub_x1 = (w * 2 / 3).max(sub_x0 + 1).min(w);
+        let sub_y0 = h / 3;
+        let sub_y1 = (h * 2 / 3).max(sub_y0 + 1).min(h);
+        let st_simd2 = simd_vp8l_enc::cross_color_stats_block(&img, w, sub_x0, sub_x1, sub_y0, sub_y1);
+        let st_ref2 = vp8l_enc_transforms::cross_color_stats_block_scalar(&img, w, sub_x0, sub_x1, sub_y0, sub_y1);
+        assert_eq!(st_simd2, st_ref2, "cross_color_stats_block sub {w}x{h}");
+
+        for &(g2r, g2b, r2b) in &[(-128i8, -128i8, -128i8), (127, -64, 33), (0, 32, -32), (-1, 1, 127)] {
+            let mut a = img.clone();
+            let mut b = img.clone();
+            simd_vp8l_enc::apply_cross_color_span(&mut a, g2r, g2b, r2b);
+            vp8l_enc_transforms::apply_cross_color_span_scalar(&mut b, g2r, g2b, r2b);
+            assert_eq!(a, b, "apply_cross_color_span len={} ({g2r},{g2b},{r2b})", img.len());
+        }
+    }
+
+    // 4. nearest_argb_l1 across lengths 1..=256 including exact ties
+    for &len in &[1usize, 2, 3, 4, 5, 7, 8, 15, 16, 17, 63, 64, 127, 255, 256] {
+        let mut cands: Vec<u32> = (0..len).map(|_| splitmix64(&mut state) as u32).collect();
+        let target = splitmix64(&mut state) as u32;
+        if len >= 6 {
+            // Inject duplicate tie at two indices to verify lowest-index tie-breaking.
+            let tie = target ^ 0x0001_0000;
+            cands[len - 2] = tie;
+            cands[2] = tie;
+        }
+        assert_eq!(
+            simd_vp8l_enc::nearest_argb_l1(target, &cands),
+            vp8l_enc_transforms::nearest_argb_l1_scalar(target, &cands),
+            "nearest_argb_l1 len={len}"
+        );
+    }
 }
 
 #[cfg(feature = "capi")]
