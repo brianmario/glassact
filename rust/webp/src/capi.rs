@@ -11,7 +11,7 @@ pub struct GWebPDecoder {
     inner: Decoder,
 }
 
-/// Opaque reusable lossless encoder handle (zero per-tile allocations in steady state).
+/// Opaque reusable WebP encoder handle (VP8L lossless + VP8 lossy; zero per-tile allocations in steady state).
 pub struct GWebPEncoder {
     inner: Encoder,
 }
@@ -154,6 +154,40 @@ pub unsafe extern "C" fn gwebp_encode_lossless_bgra(
     catch_unwind(AssertUnwindSafe(|| {
         encoder
             .encode_lossless_bgra(input, width, height, eff, output)
+            .unwrap_or(0)
+    }))
+    .unwrap_or(0)
+}
+
+/// Encodes strided BGRA pixels (`bytes_per_row >= width * 4`) as an RFC 9649 lossy
+/// `RIFF/WEBP/VP8 ` intra keyframe at `quality` (`0.0..=100.0`) using a reusable `GWebPEncoder`.
+/// Returns bytes written to `dst`, or `0` on error / when output exceeds `dst_len`.
+///
+/// # Safety
+/// `enc` must be valid for exclusive access, `bgra` readable for `bgra_len` bytes,
+/// and `dst` writable for `dst_len` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gwebp_encode_lossy_bgra_strided(
+    enc: *mut GWebPEncoder,
+    bgra: *const u8,
+    bgra_len: usize,
+    width: u32,
+    height: u32,
+    bytes_per_row: usize,
+    quality: f32,
+    dst: *mut u8,
+    dst_len: usize,
+) -> usize {
+    if enc.is_null() || bgra.is_null() || dst.is_null() || bgra_len == 0 || dst_len == 0 {
+        return 0;
+    }
+    // SAFETY: caller guarantees disjoint, valid buffers and exclusive encoder access.
+    let encoder = unsafe { &mut (*enc).inner };
+    let input = unsafe { slice::from_raw_parts(bgra, bgra_len) };
+    let output = unsafe { slice::from_raw_parts_mut(dst, dst_len) };
+    catch_unwind(AssertUnwindSafe(|| {
+        encoder
+            .encode_lossy_bgra_strided(input, width, height, bytes_per_row, quality, output)
             .unwrap_or(0)
     }))
     .unwrap_or(0)

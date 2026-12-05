@@ -9,16 +9,12 @@ the exception to the default no-dependencies posture.
 - **Upstream:** https://github.com/webmproject/libwebp, tag `v1.6.0`
   (release tarball sha256 prefix `e4ab7009bf0629fd1198…`)
 - **License:** BSD-3-Clause (`COPYING`); additional patent grant (`PATENTS`).
-- **Scope used:** lossy WebP encoding in live paths, through `WebPTile`
-  (`Sources/GlassActCodec/WebPTile.swift`) — live decoding (Stage 1) and
-  VP8L lossless tile/keyframe encoding (Stage 2) moved to Glass Act's own
-  Rust codec (`rust/webp`, via `RustWebP`), while `libwebp`'s VP8L encoder
-  and decoder remain compiled as differential test oracles in `CodecTests`
-  until Stage 3 replaces lossy VP8 encoding too:
-  - lossy WebP encode: the striped cold-start first paint (`KeyframeCodec` 3),
-    sent ahead of the lossless keyframe in video-less sessions; window and
-    display thumbnails (`WINDOW_LIST`, `DISPLAY_LIST`); and display overview
-    snapshots (`DISPLAY_SNAPSHOT`).
+- **Scope used:** differential test and benchmark oracle only (`CodecTests`).
+  All live WebP paths now run on Glass Act's in-house Rust codec (`rust/webp`,
+  via `RustWebP` / `WebPTile`): decoding (Stage 1), VP8L lossless tile and
+  keyframe encoding (Stage 2), and VP8 lossy first-paint, thumbnail, and
+  display overview snapshot encoding (Stage 3). `libwebp` remains compiled as
+  a test-only oracle until Stage 4 removes `ThirdParty/libwebp`.
 
   `mux`/`demux`/tools/tests are stripped; `enc`/`dec`/`dsp`/`utils`/
   `sharpyuv` are compiled as a SwiftPM C target.

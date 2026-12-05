@@ -378,3 +378,281 @@ fn capi_encoder_round_trips_and_handles_nulls() {
         gwebp_encoder_free(core::ptr::null_mut());
     }
 }
+
+#[test]
+fn vp8_tight_predictors_match_decoder_bit_exact() {
+    use glassact_webp::vp8_dsp::{predict_4x4, predict_8x8, predict_16x16};
+    use glassact_webp::vp8_enc_dsp::{
+        Neighbors4x4, predict_4x4_tight, predict_8x8_tight, predict_16x16_tight, predict_all_4x4,
+    };
+    use glassact_webp::vp8_tables::{DC_PRED, H_PRED, NUM_BMODES, TM_PRED, V_PRED};
+
+    let mut state = 0x71E4_89AB_CDEF_0123u64;
+    let mut next_u8 = || -> u8 { (splitmix64(&mut state) & 0xFF) as u8 };
+
+    // 16x16
+    for &mode in &[DC_PRED, V_PRED, H_PRED, TM_PRED] {
+        for &has_top in &[false, true] {
+            for &has_left in &[false, true] {
+                let stride = 32;
+                let offset = stride + 8;
+                let mut plane = vec![0u8; 20 * stride];
+                for b in &mut plane {
+                    *b = next_u8();
+                }
+                let top: [u8; 16] = plane[offset - stride..offset - stride + 16].try_into().unwrap();
+                let mut left = [0u8; 16];
+                for r in 0..16 {
+                    left[r] = plane[offset + r * stride - 1];
+                }
+                let tl = plane[offset - stride - 1];
+
+                predict_16x16(mode, has_top, has_left, &mut plane, offset, stride);
+                let mut tight = [0u8; 256];
+                predict_16x16_tight(mode, has_top, has_left, &top, &left, tl, &mut tight);
+                for r in 0..16 {
+                    assert_eq!(
+                        &plane[offset + r * stride..offset + r * stride + 16],
+                        &tight[r * 16..r * 16 + 16],
+                        "16x16 mismatch mode={mode} top={has_top} left={has_left} row={r}"
+                    );
+                }
+            }
+        }
+    }
+
+    // 8x8
+    for &mode in &[DC_PRED, V_PRED, H_PRED, TM_PRED] {
+        for &has_top in &[false, true] {
+            for &has_left in &[false, true] {
+                let stride = 24;
+                let offset = stride + 8;
+                let mut plane = vec![0u8; 12 * stride];
+                for b in &mut plane {
+                    *b = next_u8();
+                }
+                let top: [u8; 8] = plane[offset - stride..offset - stride + 8].try_into().unwrap();
+                let mut left = [0u8; 8];
+                for r in 0..8 {
+                    left[r] = plane[offset + r * stride - 1];
+                }
+                let tl = plane[offset - stride - 1];
+
+                predict_8x8(mode, has_top, has_left, &mut plane, offset, stride);
+                let mut tight = [0u8; 64];
+                predict_8x8_tight(mode, has_top, has_left, &top, &left, tl, &mut tight);
+                for r in 0..8 {
+                    assert_eq!(
+                        &plane[offset + r * stride..offset + r * stride + 8],
+                        &tight[r * 8..r * 8 + 8],
+                        "8x8 mismatch mode={mode} top={has_top} left={has_left} row={r}"
+                    );
+                }
+            }
+        }
+    }
+
+    // 4x4 (all 10 modes)
+    for mode in 0..NUM_BMODES as u8 {
+        for _ in 0..20 {
+            let stride = 16;
+            let offset = stride + 4;
+            let mut plane = vec![0u8; 8 * stride];
+            for b in &mut plane {
+                *b = next_u8();
+            }
+            let tr = [next_u8(), next_u8(), next_u8(), next_u8()];
+            let nb = Neighbors4x4 {
+                tl: plane[offset - stride - 1],
+                top: plane[offset - stride..offset - stride + 4].try_into().unwrap(),
+                tr,
+                left: [
+                    plane[offset - 1],
+                    plane[offset + stride - 1],
+                    plane[offset + 2 * stride - 1],
+                    plane[offset + 3 * stride - 1],
+                ],
+            };
+            predict_4x4(mode, &mut plane, offset, stride, tr);
+            let mut tight = [0u8; 16];
+            predict_4x4_tight(mode, &nb, &mut tight);
+            let mut all = [[0u8; 16]; 10];
+            predict_all_4x4(&nb, &mut all);
+            assert_eq!(all[mode as usize], tight, "predict_all_4x4 mismatch mode={mode}");
+            for r in 0..4 {
+                assert_eq!(
+                    &plane[offset + r * stride..offset + r * stride + 4],
+                    &tight[r * 4..r * 4 + 4],
+                    "4x4 mismatch mode={mode} row={r}"
+                );
+            }
+        }
+    }
+}
+
+fn psnr_bgra(a: &[u8], b: &[u8]) -> f64 {
+    assert_eq!(a.len(), b.len());
+    let mut sse = 0u64;
+    let mut count = 0u64;
+    for (pa, pb) in a.as_chunks::<4>().0.iter().zip(b.as_chunks::<4>().0) {
+        for c in 0..3 {
+            let d = pa[c] as i64 - pb[c] as i64;
+            sse += (d * d) as u64;
+            count += 1;
+        }
+    }
+    if sse == 0 {
+        return 99.0;
+    }
+    let mse = sse as f64 / count as f64;
+    10.0 * (255.0 * 255.0 / mse).log10()
+}
+
+#[test]
+fn vp8_lossy_encoder_round_trips_all_sizes_contents_and_qualities() {
+    use glassact_webp::{Error, Format};
+
+    let mut enc = Encoder::new();
+    let mut dec = Decoder::new();
+    let mut state = 0x2026_1204_8888_4242u64;
+
+    let sizes: &[(u32, u32)] = &[
+        (1, 1),
+        (1, 17),
+        (17, 1),
+        (7, 9),
+        (15, 15),
+        (16, 16),
+        (17, 17),
+        (31, 33),
+        (64, 64),
+        (128, 64),
+        (240, 136),
+        (256, 128),
+    ];
+
+    for &(w, h) in sizes {
+        let len = (w * h * 4) as usize;
+        // Smooth gradient + crisp UI box + text-like high-contrast bars.
+        let mut bgra = vec![0u8; len];
+        for y in 0..h {
+            for x in 0..w {
+                let o = ((y * w + x) * 4) as usize;
+                let in_box = x >= w / 4 && x < (w * 3) / 4 && y >= h / 4 && y < (h * 3) / 4;
+                if in_box && ((x ^ y) & 3) == 0 {
+                    bgra[o] = 240;
+                    bgra[o + 1] = 240;
+                    bgra[o + 2] = 240;
+                } else if in_box {
+                    bgra[o] = 24;
+                    bgra[o + 1] = 28;
+                    bgra[o + 2] = 36;
+                } else {
+                    bgra[o] = ((x * 255) / w.max(1)) as u8;
+                    bgra[o + 1] = ((y * 255) / h.max(1)) as u8;
+                    bgra[o + 2] = (((x + y) * 180) / (w + h).max(1)) as u8;
+                }
+                bgra[o + 3] = 0xFF;
+            }
+        }
+
+        let mut dst = vec![0u8; len * 2 + 4096];
+        let mut out = vec![0u8; len];
+        let mut prev_psnr = 0.0f64;
+
+        for &q in &[20.0f32, 65.0, 90.0] {
+            let n = enc
+                .encode_lossy_bgra(&bgra, w, h, q, &mut dst)
+                .unwrap_or_else(|e| panic!("encode failed {w}x{h} q={q}: {e:?}"));
+            assert!(n >= 30 && (n & 1) == 0, "RIFF chunk must be even-sized, got {n}");
+
+            let feat = probe(&dst[..n]).expect("probe failed");
+            assert_eq!(feat.width, w);
+            assert_eq!(feat.height, h);
+            assert_eq!(feat.format, Format::Lossy);
+            assert!(!feat.has_alpha);
+            assert!(!feat.has_animation);
+
+            // Lossless-only decode must reject VP8 lossy bitstreams (INV-1).
+            assert!(dec.decode_lossless_bgra(&dst[..n], w, h, &mut out).is_err());
+
+            // General decode must succeed cleanly.
+            let dn = dec
+                .decode_bgra(&dst[..n], w, h, &mut out)
+                .unwrap_or_else(|e| panic!("decode failed {w}x{h} q={q}: {e:?}"));
+            assert_eq!(dn, len);
+
+            let psnr = psnr_bgra(&bgra, &out);
+            if w >= 16 && h >= 16 {
+                assert!(
+                    psnr >= prev_psnr - 0.5,
+                    "PSNR should not regress as quality rises: {w}x{h} q={q} psnr={psnr:.2} < prev={prev_psnr:.2}"
+                );
+                if q >= 90.0 {
+                    assert!(psnr >= 32.0, "expected >= 32 dB at q=90 on {w}x{h}, got {psnr:.2} dB");
+                }
+            }
+            prev_psnr = psnr;
+        }
+    }
+
+    // Strided encode with padded row stride + solid image (exercises `use_skip_proba` path!).
+    let (w, h, stride) = (128u32, 64u32, 128 * 4 + 48);
+    let mut strided = vec![0xAAu8; stride * h as usize];
+    for y in 0..h as usize {
+        for x in 0..w as usize {
+            let o = y * stride + x * 4;
+            strided[o] = 60;
+            strided[o + 1] = 120;
+            strided[o + 2] = 200;
+            strided[o + 3] = 0xFF;
+        }
+    }
+    let mut dst = vec![0u8; 65536];
+    let n = enc
+        .encode_lossy_bgra_strided(&strided, w, h, stride, 75.0, &mut dst)
+        .expect("strided solid encode failed");
+    assert!(n < 512, "solid 128x64 should compress tightly via skip MBs, got {n} B");
+    let mut out = vec![0u8; (w * h * 4) as usize];
+    assert_eq!(dec.decode_bgra(&dst[..n], w, h, &mut out).unwrap(), out.len());
+    // Solid flat color should round-trip with minimal error (just BT.601 YUV quantization).
+    for px in out.as_chunks::<4>().0 {
+        assert!((px[0] as i32 - 60).abs() <= 3);
+        assert!((px[1] as i32 - 120).abs() <= 3);
+        assert!((px[2] as i32 - 200).abs() <= 3);
+        assert_eq!(px[3], 0xFF);
+    }
+
+    // Random noisy photo-like input at q=0, q=50, q=100 (exercises CAT5/CAT6 levels).
+    let mut noise = vec![0u8; 64 * 64 * 4];
+    for px in noise.as_chunks_mut::<4>().0 {
+        let r = splitmix64(&mut state);
+        px[0] = (r & 0xFF) as u8;
+        px[1] = ((r >> 8) & 0xFF) as u8;
+        px[2] = ((r >> 16) & 0xFF) as u8;
+        px[3] = 0xFF;
+    }
+    let mut out64 = vec![0u8; 64 * 64 * 4];
+    for &q in &[0.0f32, 50.0, 100.0] {
+        let n = enc.encode_lossy_bgra(&noise, 64, 64, q, &mut dst).unwrap();
+        assert_eq!(dec.decode_bgra(&dst[..n], 64, 64, &mut out64).unwrap(), out64.len());
+    }
+
+    // Error handling: buffer too small, bad dims, NaN quality, bad stride.
+    assert_eq!(
+        enc.encode_lossy_bgra(&noise, 64, 64, 75.0, &mut dst[..20]),
+        Err(Error::BufferTooSmall)
+    );
+    assert_eq!(
+        enc.encode_lossy_bgra(&noise, 0, 64, 75.0, &mut dst),
+        Err(Error::DimensionMismatch)
+    );
+    assert_eq!(
+        enc.encode_lossy_bgra(&noise, 64, 64, f32::NAN, &mut dst),
+        Err(Error::InvalidHeader)
+    );
+    assert_eq!(
+        enc.encode_lossy_bgra_strided(&noise, 64, 64, 64 * 4 - 4, 75.0, &mut dst),
+        Err(Error::DimensionMismatch)
+    );
+}

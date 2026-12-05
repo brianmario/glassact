@@ -57,6 +57,38 @@ import libwebp
         return writer.size
     }
 
+    /// Direct vendored `libwebp` lossy encode oracle (`method = 4`), independent of `WebPTile`'s active backend.
+    private static func libwebpEncodeLossy(
+        src: UnsafeRawBufferPointer, width: Int, height: Int,
+        quality: Float, dst: UnsafeMutableRawBufferPointer
+    ) -> Int {
+        guard let srcBase = src.baseAddress, src.count >= width * height * 4,
+              let dstBase = dst.baseAddress else { return 0 }
+        var config = WebPConfig()
+        guard WebPConfigInit(&config) != 0,
+              WebPConfigPreset(&config, WEBP_PRESET_DEFAULT, quality) != 0 else { return 0 }
+        config.method = 4
+        var pic = WebPPicture()
+        guard WebPPictureInit(&pic) != 0 else { return 0 }
+        defer { WebPPictureFree(&pic) }
+        pic.width = Int32(width)
+        pic.height = Int32(height)
+        guard WebPPictureImportBGRA(&pic, srcBase.assumingMemoryBound(to: UInt8.self), Int32(width * 4)) != 0 else {
+            return 0
+        }
+        var writer = WebPMemoryWriter()
+        WebPMemoryWriterInit(&writer)
+        defer { WebPMemoryWriterClear(&writer) }
+        let ok = withUnsafeMutablePointer(to: &writer) { ptr -> Bool in
+            pic.writer = WebPMemoryWrite
+            pic.custom_ptr = UnsafeMutableRawPointer(ptr)
+            return WebPEncode(&config, &pic) != 0
+        }
+        guard ok, writer.size > 0, writer.size <= dst.count else { return 0 }
+        dstBase.copyMemory(from: writer.mem, byteCount: writer.size)
+        return writer.size
+    }
+
     /// Direct vendored `libwebp` decode oracle, independent of `WebPTile`'s active backend.
     private static func libwebpDecode(
         src: UnsafeRawBufferPointer, width: Int, height: Int,
@@ -235,7 +267,7 @@ import libwebp
                     for q in qs {
                         let n = px.withUnsafeBytes { src in
                             encBuf.withUnsafeMutableBytes { dst in
-                                WebPTile.encodeLossy(src: src, width: w, height: h, quality: q, dst: dst)
+                                Self.libwebpEncodeLossy(src: src, width: w, height: h, quality: q, dst: dst)
                             }
                         }
                         guard n > 0 else { continue }
@@ -531,7 +563,7 @@ import libwebp
                 stripesL.append(BenchItem(width: sw, height: sh, payload: Array(encBuf.prefix(nL))))
             }
             let nP = px.withUnsafeBytes { s in encBuf.withUnsafeMutableBytes { d in
-                WebPTile.encodeLossy(src: s, width: sw, height: sh, quality: 90, dst: d)
+                Self.libwebpEncodeLossy(src: s, width: sw, height: sh, quality: 90, dst: d)
             }}
             if nP > 0 {
                 stripesP.append(BenchItem(width: sw, height: sh, payload: Array(encBuf.prefix(nP))))
@@ -668,5 +700,175 @@ import libwebp
 
         benchSet("64x64", items: tiles, w: 64, h: 64, efforts: [0, 1, 4, 6], rounds: 40)
         benchSet("2560x128", items: stripes, w: sw, h: sh, efforts: [0, 1, 4], rounds: 3)
+    }
+
+    private static func psnrRGB(_ a: [UInt8], _ b: [UInt8], count: Int) -> Double {
+        var sse: Double = 0
+        var n = 0
+        var i = 0
+        while i + 3 < count {
+            let db = Double(Int(a[i]) - Int(b[i]))
+            let dg = Double(Int(a[i + 1]) - Int(b[i + 1]))
+            let dr = Double(Int(a[i + 2]) - Int(b[i + 2]))
+            sse += db * db + dg * dg + dr * dr
+            n += 3
+            i += 4
+        }
+        guard sse > 0 else { return 99.0 }
+        let mse = sse / Double(n)
+        return 10.0 * log10(255.0 * 255.0 / mse)
+    }
+
+    /// Verifies every lossy VP8 bitstream emitted by `RustWebPEncoder` decodes
+    /// BIT-EXACTLY identically in BOTH vendored `libwebp` v1.6.0 and `RustWebPDecoder`
+    /// across all image types, odd/edge/large dimensions, and qualities 0...100.
+    @Test func rustLossyEncoderDecodesBitExactInLibwebpAndRust() {
+        var rng = SplitMix64(seed: 0x2026_1204_8055)
+        var encBuf = [UInt8](repeating: 0, count: 512 * 128 * 4 * 2 + 4096)
+        var rustOut = [UInt8](repeating: 0, count: 512 * 128 * 4)
+        var libOut = [UInt8](repeating: 0, count: 512 * 128 * 4)
+        let encoder = RustWebPEncoder()
+        let decoder = RustWebPDecoder()
+        var checked = 0
+
+        for (w, h) in Self.sizes {
+            for image in FuzzImage.allCases {
+                let px = image.pixels(width: w, height: h, &rng)
+                let qualities: [Float] = (w == 64 && h == 64) ? [0, 25, 65, 75, 90, 100] : [25, 70, 90]
+                for q in qualities {
+                    let n = px.withUnsafeBytes { src in
+                        encBuf.withUnsafeMutableBytes { dst in
+                            encoder.encodeLossy(src: src, width: w, height: h, quality: q, dst: dst)
+                        }
+                    }
+                    #expect(n >= 30, "rust lossy encode failed \(image) \(w)x\(h) q=\(q)")
+                    guard n >= 30 else { return }
+
+                    let feat = encBuf.prefix(n).withUnsafeBytes { RustWebP.probe($0) }
+                    #expect(feat == RustWebP.Features(width: w, height: h, format: 1, hasAlpha: false, hasAnimation: false))
+
+                    let byteCount = w * h * 4
+                    // Lossless-only decoder must reject lossy VP8 (INV-1).
+                    let refused = encBuf.prefix(n).withUnsafeBytes { src in
+                        rustOut.withUnsafeMutableBytes { dst in
+                            decoder.decodeLossless(src: src, width: w, height: h, dst: dst)
+                        }
+                    }
+                    #expect(refused == 0)
+
+                    for k in 0..<byteCount { rustOut[k] = 0xAA; libOut[k] = 0x55 }
+                    let rn = encBuf.prefix(n).withUnsafeBytes { src in
+                        rustOut.withUnsafeMutableBytes { dst in
+                            decoder.decodeBGRA(src: src, width: w, height: h, dst: dst)
+                        }
+                    }
+                    let ln = encBuf.prefix(n).withUnsafeBytes { src in
+                        libOut.withUnsafeMutableBytes { dst in
+                            Self.libwebpDecode(src: src, width: w, height: h, dst: dst, requireLossless: false)
+                        }
+                    }
+                    #expect(rn == byteCount && ln == byteCount,
+                            "decode failed for rust lossy \(image) \(w)x\(h) q=\(q): rust=\(rn) lib=\(ln)")
+                    if rn == byteCount && ln == byteCount {
+                        if !rustOut.prefix(byteCount).elementsEqual(libOut.prefix(byteCount)) {
+                            let firstDiff = (0..<byteCount).first { rustOut[$0] != libOut[$0] } ?? -1
+                            Issue.record("rust vs libwebp decode mismatch on rust lossy \(image) \(w)x\(h) q=\(q) diff=\(firstDiff)")
+                            return
+                        }
+                        checked += 1
+                    }
+                }
+            }
+        }
+        #expect(checked >= 250, "expected >= 250 rust lossy cases, checked \(checked)")
+
+        // Reusing a single encoder across varying dimensions must emit identical bytes to a fresh encoder (INV-7).
+        let textPx = FuzzImage.text.pixels(width: 256, height: 64, &rng)
+        var reuseBuf = [UInt8](repeating: 0, count: 256 * 64 * 4 * 2 + 4096)
+        var freshBuf = [UInt8](repeating: 0, count: 256 * 64 * 4 * 2 + 4096)
+        let freshEnc = RustWebPEncoder()
+        let nReuse = textPx.withUnsafeBytes { s in reuseBuf.withUnsafeMutableBytes { d in
+            encoder.encodeLossy(src: s, width: 256, height: 64, quality: 75, dst: d)
+        }}
+        let nFresh = textPx.withUnsafeBytes { s in freshBuf.withUnsafeMutableBytes { d in
+            freshEnc.encodeLossy(src: s, width: 256, height: 64, quality: 75, dst: d)
+        }}
+        #expect(nReuse > 0 && nReuse == nFresh && reuseBuf.prefix(nReuse).elementsEqual(freshBuf.prefix(nFresh)))
+    }
+
+    /// Head-to-head speed, byte-size, and PSNR comparison of `RustWebPEncoder.encodeLossy`
+    /// vs vendored `libwebp` v1.6.0 (`method = 4`) on thumbnails, snapshots, and keyframe stripes.
+    @Test func lossyEncodeSpeedSizeAndQualityComparisonWhenRequested() {
+        guard ProcessInfo.processInfo.environment["GLASSACT_BENCH_WEBP"] == "1" else { return }
+        var rng = SplitMix64(seed: 0x57A1_1055)
+        let encoder = RustWebPEncoder()
+        let decoder = RustWebPDecoder()
+        let images: [FuzzImage] = [.text, .palette16, .gradient, .photo]
+
+        func benchSet(_ tag: String, w: Int, h: Int, qualities: [Float], rounds: Int) {
+            let items: [(String, [UInt8])] = images.map { ("\($0)", $0.pixels(width: w, height: h, &rng)) }
+            let byteCount = w * h * 4
+            var dst = [UInt8](repeating: 0, count: byteCount * 2 + 8192)
+            var decR = [UInt8](repeating: 0, count: byteCount)
+            var decL = [UInt8](repeating: 0, count: byteCount)
+
+            for q in qualities {
+                var rustBytes = 0, libBytes = 0
+                var rustPsnrSum = 0.0, libPsnrSum = 0.0
+                for (_, px) in items {
+                    let rb = px.withUnsafeBytes { s in dst.withUnsafeMutableBytes { d in
+                        encoder.encodeLossy(src: s, width: w, height: h, quality: q, dst: d)
+                    }}
+                    _ = dst.prefix(rb).withUnsafeBytes { s in decR.withUnsafeMutableBytes { d in
+                        decoder.decodeBGRA(src: s, width: w, height: h, dst: d)
+                    }}
+                    rustBytes += rb
+                    rustPsnrSum += Self.psnrRGB(px, decR, count: byteCount)
+
+                    let lb = px.withUnsafeBytes { s in dst.withUnsafeMutableBytes { d in
+                        Self.libwebpEncodeLossy(src: s, width: w, height: h, quality: q, dst: d)
+                    }}
+                    _ = dst.prefix(lb).withUnsafeBytes { s in decL.withUnsafeMutableBytes { d in
+                        decoder.decodeBGRA(src: s, width: w, height: h, dst: d)
+                    }}
+                    libBytes += lb
+                    libPsnrSum += Self.psnrRGB(px, decL, count: byteCount)
+                }
+
+                let t0 = ContinuousClock.now
+                var rSum = 0
+                for _ in 0..<rounds {
+                    for (_, px) in items {
+                        rSum &+= px.withUnsafeBytes { s in dst.withUnsafeMutableBytes { d in
+                            encoder.encodeLossy(src: s, width: w, height: h, quality: q, dst: d)
+                        }}
+                    }
+                }
+                let dtR = t0.duration(to: .now)
+
+                let t1 = ContinuousClock.now
+                var lSum = 0
+                for _ in 0..<rounds {
+                    for (_, px) in items {
+                        lSum &+= px.withUnsafeBytes { s in dst.withUnsafeMutableBytes { d in
+                            Self.libwebpEncodeLossy(src: s, width: w, height: h, quality: q, dst: d)
+                        }}
+                    }
+                }
+                let dtL = t1.duration(to: .now)
+
+                let usR = (Double(dtR.components.seconds) + Double(dtR.components.attoseconds) * 1e-18) * 1e6 / Double(rounds * items.count)
+                let usL = (Double(dtL.components.seconds) + Double(dtL.components.attoseconds) * 1e-18) * 1e6 / Double(rounds * items.count)
+                let sizePct = (Double(rustBytes) / Double(max(1, libBytes)) - 1.0) * 100.0
+                let avgPR = rustPsnrSum / Double(items.count)
+                let avgPL = libPsnrSum / Double(items.count)
+                print(String(format: "webp-lossy %-9s q=%2.0f | rust %7.1f us (%7d B, %5.2f dB) vs libwebp %7.1f us (%7d B, %5.2f dB) | time=%.2fx size=%+.2f%% dPSNR=%+.2f dB (%d/%d)",
+                             (tag as NSString).utf8String!, q, usR, rustBytes, avgPR, usL, libBytes, avgPL, usR / usL, sizePct, avgPR - avgPL, rSum & 0xFF, lSum & 0xFF))
+            }
+        }
+
+        benchSet("240x136", w: 240, h: 136, qualities: [65, 70], rounds: 10)
+        benchSet("960x540", w: 960, h: 540, qualities: [70], rounds: 3)
+        benchSet("2560x128", w: 2560, h: 128, qualities: [90], rounds: 4)
     }
 }

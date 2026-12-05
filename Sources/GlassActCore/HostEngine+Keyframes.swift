@@ -107,7 +107,7 @@ extension HostEngine {
         let sizes = UnsafeMutableBufferPointer<Int>.allocate(capacity: stripes)
         sizes.initialize(repeating: 0)
         defer { sizes.deallocate() }
-        if lossyQuality == nil && kfWebpEncoders.count < stripes {
+        if kfWebpEncoders.count < stripes {
             kfWebpEncoders.reserveCapacity(stripes)
             while kfWebpEncoders.count < stripes {
                 kfWebpEncoders.append(RustWebPEncoder())
@@ -157,7 +157,7 @@ extension HostEngine {
             let dst = UnsafeMutableRawBufferPointer(start: out.baseAddress!.advanced(by: i * bandCap),
                                                     count: bandCap)
             sizes[i] = lossyQuality.map {
-                WebPTile.encodeLossy(src: band, width: width, height: bh, quality: $0, dst: dst)
+                webpEncoders[i].encodeLossy(src: band, width: width, height: bh, quality: $0, dst: dst)
             } ?? webpEncoders[i].encodeLossless(src: band, width: width, height: bh, effort: effort, dst: dst)
         }
     }

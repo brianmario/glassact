@@ -1,13 +1,14 @@
 import GlassActWebPC
 import os
 
-/// Glass Act's in-house Rust RFC 9649 WebP decoder (`rust/webp`, Stage 1).
+/// Glass Act's in-house Rust RFC 9649 WebP codec (`rust/webp`, Stages 1–3).
 ///
 /// Decodes lossless VP8L, lossy VP8 intra keyframes, and VP8X+ALPH into tight
-/// BGRA with reusable scratch buffers (`GWebPDecoder`), zero third-party crates,
-/// `#![forbid(unsafe_code)]` across every container/bitstream/entropy/transform
-/// module, and audited NEON (aarch64) + SSE2 (x86_64) SIMD kernels verified
-/// bit-exact against scalar references.
+/// BGRA (`GWebPDecoder`), and encodes both `exact = 1` lossless VP8L and lossy
+/// VP8 intra keyframes (`GWebPEncoder`) with reusable scratch buffers (`INV-7`),
+/// zero third-party crates, `#![forbid(unsafe_code)]` across every container,
+/// bitstream, entropy, and transform module, and audited NEON (aarch64) + SSE2
+/// (x86_64) SIMD kernels verified bit-exact against scalar references.
 public enum RustWebP {
     public struct Features: Equatable, Sendable {
         public var width: Int
@@ -127,6 +128,67 @@ public enum RustWebP {
         }
     }
 
+    /// Encodes tight BGRA pixels as a lossy VP8 intra keyframe (`RIFF/WEBP/VP8 `) at
+    /// `quality` (0–100) via a pooled `GWebPEncoder`. Returns bytes written to `dst`,
+    /// or `0` on failure / when output exceeds `dst.count`.
+    public static func encodeLossy(
+        src: UnsafeRawBufferPointer, width: Int, height: Int,
+        quality: Float, dst: UnsafeMutableRawBufferPointer
+    ) -> Int {
+        guard width > 0, height > 0 else { return 0 }
+        return encodeLossyStrided(src: src, width: width, height: height,
+                                  bytesPerRow: width * 4, quality: quality, dst: dst)
+    }
+
+    /// Encodes strided BGRA pixels (`bytesPerRow >= width * 4`) as a lossy VP8 intra
+    /// keyframe (`RIFF/WEBP/VP8 `) at `quality` (0–100) via a pooled `GWebPEncoder`.
+    public static func encodeLossyStrided(
+        src: UnsafeRawBufferPointer, width: Int, height: Int, bytesPerRow: Int,
+        quality: Float, dst: UnsafeMutableRawBufferPointer
+    ) -> Int {
+        guard width > 0, height > 0, bytesPerRow >= width * 4,
+              let srcBase = src.baseAddress,
+              let dstBase = dst.baseAddress, dst.count > 0 else { return 0 }
+        let needed = (height - 1) * bytesPerRow + width * 4
+        guard src.count >= needed else { return 0 }
+        return withPooledEncoder { enc in
+            gwebp_encode_lossy_bgra_strided(
+                enc,
+                srcBase.assumingMemoryBound(to: UInt8.self),
+                src.count,
+                UInt32(width),
+                UInt32(height),
+                bytesPerRow,
+                quality,
+                dstBase.assumingMemoryBound(to: UInt8.self),
+                dst.count
+            )
+        }
+    }
+
+    /// Encodes strided BGRA pixels as a standalone lossy WebP (`RIFF/WEBP/VP8 `) at
+    /// `quality` (0–100), returning the exact byte array (for thumbnails/snapshots).
+    public static func encodeLossyBytes(
+        src: UnsafeRawBufferPointer, width: Int, height: Int, bytesPerRow: Int,
+        quality: Float = 70
+    ) -> [UInt8]? {
+        guard width > 0, height > 0, bytesPerRow >= width * 4,
+              src.baseAddress != nil,
+              src.count >= (height - 1) * bytesPerRow + width * 4 else { return nil }
+        let pixels = width * height
+        for cap in [max(4096, pixels * 2 + 4096), max(16384, pixels * 4 + 16384)] {
+            var buf = [UInt8](repeating: 0, count: cap)
+            let n = buf.withUnsafeMutableBytes { dst in
+                encodeLossyStrided(src: src, width: width, height: height,
+                                   bytesPerRow: bytesPerRow, quality: quality, dst: dst)
+            }
+            if n > 0 {
+                return Array(buf.prefix(n))
+            }
+        }
+        return nil
+    }
+
     /// Decodes a lossless VP8L WebP payload into `dst` (tight BGRA).
     /// Returns `width * height * 4` on success, or `0` on any mismatch, lossy
     /// stream, animation, or corruption (INV-1 / INV-6).
@@ -223,8 +285,8 @@ public final class RustWebPDecoder {
     }
 }
 
-/// Dedicated single-owner reusable Rust VP8L lossless encoder for zero-lock callers
-/// (e.g. `HostEngine` per-worker encode contexts or benchmark loops, `INV-7`).
+/// Dedicated single-owner reusable Rust WebP encoder (VP8L lossless + VP8 lossy)
+/// for zero-lock callers (e.g. `HostEngine` per-worker encode contexts or benchmark loops, `INV-7`).
 public final class RustWebPEncoder {
     private let raw: OpaquePointer
 
@@ -280,6 +342,28 @@ public final class RustWebPEncoder {
             UInt32(width),
             UInt32(height),
             effort,
+            dstBase.assumingMemoryBound(to: UInt8.self),
+            dst.count
+        )
+    }
+
+    /// Encodes tight BGRA pixels as a lossy VP8 intra keyframe (`RIFF/WEBP/VP8 `) at
+    /// `quality` (0–100), zero-allocation in steady state (`INV-7`).
+    public func encodeLossy(
+        src: UnsafeRawBufferPointer, width: Int, height: Int,
+        quality: Float, dst: UnsafeMutableRawBufferPointer
+    ) -> Int {
+        guard width > 0, height > 0,
+              let srcBase = src.baseAddress, src.count >= width * height * 4,
+              let dstBase = dst.baseAddress, dst.count > 0 else { return 0 }
+        return gwebp_encode_lossy_bgra_strided(
+            raw,
+            srcBase.assumingMemoryBound(to: UInt8.self),
+            src.count,
+            UInt32(width),
+            UInt32(height),
+            width * 4,
+            quality,
             dstBase.assumingMemoryBound(to: UInt8.self),
             dst.count
         )

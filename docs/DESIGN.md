@@ -94,16 +94,16 @@ a test checks is the rule in this document.
   exceptions are known and documented:
   - `DispatchQueue.concurrentPerform` makes ~4 internal GCD allocations per
     parallel tile-encode or keyframe-stripe fan-out.
-  - Region and keyframe buffers are allocated when they form (and the
-    transient lossy VP8 first paint still uses `libwebp` until Stage 3).
+  - Region and keyframe buffers are allocated when they form.
   - One `Data` is created per datagram, and per control frame, at the
     transport boundary.
   - Host-side per-batch control parsing (`ACK`, `SCROLL_ACK`, `DELTA_NACK`)
     decodes into reused buffers (`ControlFrames.decode*`) with zero steady-state
     allocations.
-  - Both lossless WebP encode (`HostEngine.EncodeWorker` / `kfWebpEncoders`)
-    and decode (`ViewerEngine` / `KeyframeApplier`) reuse dedicated `rust/webp`
-    instances with zero steady-state heap allocations.
+  - Both WebP encode — lossless VP8L tiles/keyframes and lossy VP8 first
+    paints (`HostEngine.EncodeWorker` / `kfWebpEncoders`) — and decode
+    (`ViewerEngine` / `KeyframeApplier`) reuse dedicated `rust/webp` instances
+    with zero steady-state heap allocations.
 - **INV-8 Canvas is exactly-as-coded.** Nothing filters the canvas. Video and
   the cursor composite at present time from separate buffers.
   - Transient lossy paints (the cold-start first paint) do write
@@ -1203,7 +1203,7 @@ for byte so its iPhone app works with this Host.
   physical display with `DISPLAY_SNAPSHOT_REQUEST` (`0x65`, `maxSide` clamped
   to 64–960 px) without switching the live display or changing its resolution.
   The host answers with one `DISPLAY_SNAPSHOT` (`0x66`) per display — lossy
-  WebP (`format = 1`, encoded with vendored `libwebp`), at most one round in
+  WebP (`format = 1`, encoded with `rust/webp`), at most one round in
   flight at a time, and refused while the screen is locked, in single-window
   mode, for a View Only key, or for an agent without control. Both the Mac and
   iPad Viewers present offered displays in a spatial Display Overview popover
@@ -1574,11 +1574,11 @@ Sources/
   glassact-trace/          .scap inspection and diff
 Tests/                     WireTests CodecTests CoreTests TransportTests SessionTests ShareTests
                            (+ GlassActTestSupport)
-ThirdParty/libwebp/        vendored, BSD-3 (lossy VP8 first-paint/thumbnails; VP8L kept as test oracle until Stage 3)
+ThirdParty/libwebp/        vendored, BSD-3 (differential test/bench oracle in CodecTests only until Stage 4)
 ThirdParty/libaom/         vendored, BSD-2, arm64 only (AV1 realtime encode, kept unused; decode for tests)
 rust/av1/                  the AV1 CPU code (std only), a port of av1gpu (BSD-2)
 rust/quic/                 Glass Act's own QUIC v1 + TLS 1.3 transport (std only, §6)
-rust/webp/                 Glass Act's own RFC 9649 WebP decoder + VP8L lossless encoder (Stages 1–2; std only, NEON/SSE2)
+rust/webp/                 Glass Act's own RFC 9649 WebP decoder + VP8L lossless + VP8 lossy intra encoder (Stages 1–3; std only, NEON/SSE2)
 rust/native/               umbrella staticlib merging rust/av1 + rust/quic + rust/webp into libglassact_rust.a
 scripts/vendor-libaom      re-vendors libaom from a checkout
 Apps/GlassActApps.xcodeproj
