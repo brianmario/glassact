@@ -2596,7 +2596,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         return (encoded.format, cg.width, cg.height, encoded.bytes)
     }
 
-    /// Encode a CGImage as a lossy WebP still using vendored libwebp (ImageIO is
+    /// Encode a CGImage as a lossy WebP still using `rust/webp` via `WebPTile` (ImageIO is
     /// decode-only for WebP on macOS, and its AVIF writer isn't universal).
     private static func encodeWebP(_ image: CGImage, quality: Float) -> [UInt8]? {
         let w = image.width, h = image.height
@@ -2865,7 +2865,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     private var snapshotInFlight = false
 
     /// Main thread. DISPLAY_SNAPSHOT (0x66): a lossy WebP still of every offered physical display
-    /// (long side clamped to 64–960 px), encoded with vendored libwebp so every macOS 14.4+ works
+    /// (long side clamped to 64–960 px), encoded with `rust/webp` so every macOS 14.4+ works
     /// without touching the Mac's resolution. Refused while locked or in single-window mode.
     private func sendDisplaySnapshots(maxSide: Int, transport: QUICTransport?) {
         guard let transport, isLiveSession(transport),

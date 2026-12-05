@@ -7,13 +7,17 @@ pub mod bitreader;
 pub mod bitwriter;
 pub mod riff;
 pub mod simd_vp8_dsp;
+pub mod simd_vp8_enc;
 pub mod simd_vp8_filter;
 pub mod simd_vp8_yuv;
 pub mod simd_vp8l;
 pub mod simd_vp8l_enc;
 pub mod vp8;
 pub mod vp8_bool;
+pub mod vp8_bool_enc;
 pub mod vp8_dsp;
+pub mod vp8_enc;
+pub mod vp8_enc_dsp;
 pub mod vp8_loopfilter;
 pub mod vp8_tables;
 pub mod vp8_yuv;
@@ -217,10 +221,12 @@ impl Decoder {
     }
 }
 
-/// Reusable WebP lossless encoder keeping scratch buffers across tiles/frames (INV-7).
+/// Reusable WebP encoder (VP8L lossless + VP8 intra-only lossy) keeping scratch
+/// buffers across tiles/frames (INV-7).
 #[derive(Default)]
 pub struct Encoder {
     vp8l: vp8l_enc::Vp8lEncoder,
+    vp8: vp8_enc::Vp8Encoder,
 }
 
 impl Encoder {
@@ -241,6 +247,39 @@ impl Encoder {
         dst: &mut [u8],
     ) -> Result<usize> {
         self.vp8l.encode_bgra(bgra, width, height, effort, dst)
+    }
+
+    /// Encodes tight BGRA pixels (`width * height * 4` bytes) as an RFC 9649 lossy
+    /// `RIFF/WEBP/VP8 ` intra keyframe at `quality` (`0.0..=100.0`).
+    ///
+    /// Returns the number of bytes written to `dst`.
+    pub fn encode_lossy_bgra(
+        &mut self,
+        bgra: &[u8],
+        width: u32,
+        height: u32,
+        quality: f32,
+        dst: &mut [u8],
+    ) -> Result<usize> {
+        let bpr = (width as usize).checked_mul(4).ok_or(Error::DimensionMismatch)?;
+        self.vp8.encode_bgra_strided(bgra, width, height, bpr, quality, dst)
+    }
+
+    /// Encodes strided BGRA pixels (`bytes_per_row >= width * 4`) as an RFC 9649 lossy
+    /// `RIFF/WEBP/VP8 ` intra keyframe at `quality` (`0.0..=100.0`).
+    ///
+    /// Returns the number of bytes written to `dst`.
+    pub fn encode_lossy_bgra_strided(
+        &mut self,
+        bgra: &[u8],
+        width: u32,
+        height: u32,
+        bytes_per_row: usize,
+        quality: f32,
+        dst: &mut [u8],
+    ) -> Result<usize> {
+        self.vp8
+            .encode_bgra_strided(bgra, width, height, bytes_per_row, quality, dst)
     }
 }
 

@@ -27,9 +27,10 @@ retransmission.
   `Sources/GlassActAV1`.
 - **[rust/webp](rust/webp)** is Glass Act's in-house RFC 9649 WebP codec
   (Stage 1 decoder: VP8L lossless + VP8 intra-only + `VP8X`/`ALPH`; Stage 2
-  encoder: VP8L `exact = 1` lossless tiles & keyframes; std-only Rust with
-  NEON/SSE2 SIMD), linked into the same umbrella archive (`rust/native`) and
-  exposed to Swift via `Sources/GlassActWebPC` and `RustWebP`.
+  encoder: VP8L `exact = 1` lossless tiles & keyframes; Stage 3 encoder: VP8
+  intra-only lossy first paints, thumbnails & overview snapshots; std-only Rust
+  with NEON/SSE2 SIMD), linked into the same umbrella archive (`rust/native`)
+  and exposed to Swift via `Sources/GlassActWebPC` and `RustWebP`.
 - `## Deviations` notes at the top of a file (e.g. `QUICTransport.swift`)
   explain where the code departs from the SDK docs or the design.
 
