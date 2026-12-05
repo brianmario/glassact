@@ -1,0 +1,380 @@
+use glassact_webp::vp8l_enc_transforms::sub_pixels;
+use glassact_webp::vp8l_huffman_enc::{HuffEncScratch, compute_code_lengths};
+use glassact_webp::vp8l_lz77::{distance_to_plane_code, prefix_encode};
+use glassact_webp::vp8l_transforms::add_pixels;
+use glassact_webp::{Decoder, Encoder, Format, probe};
+
+fn splitmix64(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+#[test]
+fn sub_pixels_is_exact_inverse_of_add_pixels() {
+    let corners = [
+        0x0000_0000u32,
+        0xFFFF_FFFF,
+        0x00FF_00FF,
+        0xFF00_FF00,
+        0x0101_0101,
+        0xFEFE_FEFE,
+        0x807F_00FF,
+        0x7F80_FF00,
+    ];
+    for &a in &corners {
+        for &b in &corners {
+            let d = sub_pixels(a, b);
+            assert_eq!(add_pixels(d, b), a, "a={a:#x} b={b:#x}");
+        }
+    }
+    let mut state = 0x51A0_DEAD_BEEF_1234u64;
+    for _ in 0..10_000 {
+        let a = splitmix64(&mut state) as u32;
+        let b = splitmix64(&mut state) as u32;
+        assert_eq!(add_pixels(sub_pixels(a, b), b), a);
+    }
+}
+
+#[test]
+fn length_limited_huffman_kraft_exact_on_fibonacci_and_random() {
+    let mut scratch = HuffEncScratch::default();
+    // Fibonacci weights force unconstrained Huffman depth > 15 (and > 7).
+    let mut fib = [0u32; 30];
+    fib[0] = 1;
+    fib[1] = 1;
+    for i in 2..fib.len() {
+        fib[i] = fib[i - 1].saturating_add(fib[i - 2]);
+    }
+    for &max_bits in &[7u32, 15u32] {
+        let mut lens = vec![0u8; fib.len()];
+        let n = compute_code_lengths(&fib, max_bits, &mut lens, &mut scratch);
+        assert_eq!(n, fib.len());
+        let mut kraft = 0u64;
+        for &l in &lens {
+            assert!((1..=max_bits as u8).contains(&l), "len={l} max={max_bits}");
+            kraft += 1u64 << (max_bits - l as u32);
+        }
+        assert_eq!(kraft, 1u64 << max_bits, "Kraft sum mismatch for max_bits={max_bits}");
+    }
+
+    // Random skewed histograms up to 280 symbols.
+    let mut state = 0x1234_5678_9ABC_DEF0u64;
+    for case in 0..100 {
+        let size = 3 + (case % 278);
+        let mut freqs = vec![0u32; size];
+        for f in &mut freqs {
+            if (splitmix64(&mut state) & 3) != 0 {
+                let shift = (splitmix64(&mut state) % 20) as u32;
+                *f = 1 + ((splitmix64(&mut state) as u32) >> shift);
+            }
+        }
+        let mut lens = vec![0u8; size];
+        let n = compute_code_lengths(&freqs, 15, &mut lens, &mut scratch);
+        if n >= 2 {
+            let mut kraft = 0u64;
+            for (&f, &l) in freqs.iter().zip(lens.iter()) {
+                if f > 0 {
+                    assert!((1..=15).contains(&l));
+                    kraft += 1u64 << (15 - l as u32);
+                } else {
+                    assert_eq!(l, 0);
+                }
+            }
+            assert_eq!(kraft, 1u64 << 15, "case={case}");
+        }
+    }
+}
+
+#[test]
+fn prefix_encode_and_2d_distance_round_trip() {
+    for val in 1..=4096usize {
+        let (code, extra_bits, extra_val) = prefix_encode(val);
+        let decoded = if code < 4 {
+            code + 1
+        } else {
+            let eb = (code - 2) >> 1;
+            assert_eq!(eb as u32, extra_bits);
+            let offset = (2 + (code & 1)) << eb;
+            offset + (extra_val as usize) + 1
+        };
+        assert_eq!(decoded, val, "prefix_encode val={val}");
+    }
+
+    // Verify 2D plane code encodes every (width, dist) validly.
+    for width in [1usize, 2, 3, 7, 8, 16, 64, 512] {
+        for dist in 1..=512usize {
+            let pc = distance_to_plane_code(width, dist);
+            assert!(pc >= 1);
+            if pc > 120 {
+                assert_eq!(pc - 120, dist);
+            }
+        }
+    }
+}
+
+fn verify_roundtrip(enc: &mut Encoder, dec: &mut Decoder, bgra: &[u8], w: u32, h: u32, effort: u8, label: &str) {
+    let mut encoded = vec![0u8; bgra.len() * 2 + 1024];
+    let n = enc
+        .encode_lossless_bgra(bgra, w, h, effort, &mut encoded)
+        .unwrap_or_else(|e| panic!("encode failed on {label} {w}x{h} e={effort}: {e:?}"));
+    let stream = &encoded[..n];
+
+    let f = probe(stream).unwrap_or_else(|e| panic!("probe failed on {label} {w}x{h} e={effort}: {e:?}"));
+    assert_eq!(f.width, w, "{label}");
+    assert_eq!(f.height, h, "{label}");
+    assert_eq!(f.format, Format::Lossless, "{label}");
+
+    let mut decoded = vec![0xAAu8; bgra.len()];
+    let dn = dec
+        .decode_lossless_bgra(stream, w, h, &mut decoded)
+        .unwrap_or_else(|e| panic!("decode failed on {label} {w}x{h} e={effort}: {e:?}"));
+    assert_eq!(dn, bgra.len(), "{label}");
+    assert_eq!(
+        decoded, bgra,
+        "pixel mismatch on {label} {w}x{h} e={effort} (encoded {n}B)"
+    );
+}
+
+#[test]
+fn vp8l_encoder_round_trips_all_content_types_dimensions_and_efforts() {
+    let mut enc = Encoder::new();
+    let mut dec = Decoder::new();
+    let mut state = 0xCAFE_BABE_1234_5678u64;
+
+    // 1. Edge dimensions including 1x1, odd sizes, and 64x64.
+    for &(w, h) in &[(1u32, 1u32), (1, 7), (7, 1), (2, 2), (3, 5), (17, 13), (64, 64)] {
+        let total = (w * h) as usize;
+        // Solid
+        let mut solid = vec![0u8; total * 4];
+        for px in solid.as_chunks_mut::<4>().0 {
+            *px = [0x11, 0x22, 0x33, 0xFF];
+        }
+        // 2-color text-like pattern
+        let mut two_color = vec![0u8; total * 4];
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                let c = if ((x ^ y) & 3) == 0 {
+                    [0xEE, 0xEE, 0xEE, 0xFF]
+                } else {
+                    [0x1E, 0x1E, 0x22, 0xFF]
+                };
+                two_color[(y * w as usize + x) * 4..(y * w as usize + x + 1) * 4].copy_from_slice(&c);
+            }
+        }
+        // Smooth photo-like gradient + noise
+        let mut grad = vec![0u8; total * 4];
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                let n = (splitmix64(&mut state) & 7) as u8;
+                let px = [
+                    ((x * 4) as u8).wrapping_add(n),
+                    ((y * 4) as u8).wrapping_add(n),
+                    (((x + y) * 2) as u8).wrapping_add(n),
+                    0xFF,
+                ];
+                grad[(y * w as usize + x) * 4..(y * w as usize + x + 1) * 4].copy_from_slice(&px);
+            }
+        }
+        // Transparent exact = 1 preservation (non-zero RGB under alpha == 0!)
+        let mut exact_alpha = vec![0u8; total * 4];
+        for (i, px) in exact_alpha.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            *px = [
+                (i * 13) as u8,
+                (i * 29) as u8,
+                (i * 53) as u8,
+                if (i & 1) == 0 { 0 } else { (i * 7) as u8 },
+            ];
+        }
+
+        for &effort in &[0u8, 1, 4, 6] {
+            verify_roundtrip(&mut enc, &mut dec, &solid, w, h, effort, "solid");
+            verify_roundtrip(&mut enc, &mut dec, &two_color, w, h, effort, "two_color");
+            verify_roundtrip(&mut enc, &mut dec, &grad, w, h, effort, "grad");
+            verify_roundtrip(&mut enc, &mut dec, &exact_alpha, w, h, effort, "exact_alpha");
+        }
+    }
+
+    // 2. Palette sizes: 3, 4, 15, 16, 17, 64, 255, 256 colors on 64x64.
+    for &k in &[3usize, 4, 15, 16, 17, 64, 255, 256] {
+        let palette: Vec<[u8; 4]> = (0..k)
+            .map(|i| {
+                [
+                    (i.wrapping_mul(37) & 0xFF) as u8,
+                    (i.wrapping_mul(73) & 0xFF) as u8,
+                    (i.wrapping_mul(113) & 0xFF) as u8,
+                    0xFF,
+                ]
+            })
+            .collect();
+        let mut buf = vec![0u8; 64 * 64 * 4];
+        for (i, px) in buf.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let idx = if (i & 7) < 5 { 0 } else { i % k };
+            *px = palette[idx];
+        }
+        for &effort in &[0u8, 1, 4] {
+            verify_roundtrip(&mut enc, &mut dec, &buf, 64, 64, effort, &format!("pal_{k}"));
+        }
+    }
+
+    // 3. Large mixed stripe (256x128 = 32,768 px) exercising meta-Huffman clustering.
+    let (sw, sh) = (256usize, 128usize);
+    let mut stripe = vec![0u8; sw * sh * 4];
+    for y in 0..sh {
+        for x in 0..sw {
+            let px = if x < 80 {
+                // Solid UI sidebar
+                [0x28, 0x28, 0x2B, 0xFF]
+            } else if x < 160 {
+                // High-contrast text region
+                if ((x % 6) < 2) && ((y % 12) < 8) {
+                    [0xF0, 0xF0, 0xF0, 0xFF]
+                } else {
+                    [0x18, 0x18, 0x1C, 0xFF]
+                }
+            } else {
+                // Smooth textured photo region
+                let r = splitmix64(&mut state);
+                [
+                    ((x * 3) as u8).wrapping_add((r & 15) as u8),
+                    ((y * 2) as u8).wrapping_add(((r >> 4) & 15) as u8),
+                    ((x + y) as u8).wrapping_add(((r >> 8) & 15) as u8),
+                    0xFF,
+                ]
+            };
+            stripe[(y * sw + x) * 4..(y * sw + x + 1) * 4].copy_from_slice(&px);
+        }
+    }
+    for &effort in &[0u8, 1, 4] {
+        verify_roundtrip(&mut enc, &mut dec, &stripe, sw as u32, sh as u32, effort, "meta_stripe");
+    }
+
+    // 4. Incompressible random noise (verifies uniform 8-bit Huffman / active_cl == 1 edge case).
+    let mut noise = vec![0u8; 64 * 64 * 4];
+    for b in &mut noise {
+        *b = (splitmix64(&mut state) & 0xFF) as u8;
+    }
+    for &effort in &[0u8, 1, 4] {
+        verify_roundtrip(&mut enc, &mut dec, &noise, 64, 64, effort, "noise");
+    }
+}
+
+#[test]
+fn simd_vp8l_encoder_kernels_match_scalar_bit_exact() {
+    use glassact_webp::{simd_vp8l_enc, vp8l_enc_transforms};
+    let mut state = 0xE1C0_DE51_CAFE_BABEu64;
+
+    // 1. has_non_opaque_alpha & forward_subtract_green across edge lengths
+    for &len in &[1usize, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 63, 64, 67] {
+        let mut opaque: Vec<u32> = (0..len)
+            .map(|_| (splitmix64(&mut state) as u32) | 0xFF00_0000)
+            .collect();
+        assert!(!simd_vp8l_enc::has_non_opaque_alpha(&opaque));
+        assert!(!vp8l_enc_transforms::has_non_opaque_alpha_scalar(&opaque));
+        opaque[len - 1] &= 0xFEFF_FFFF;
+        assert!(simd_vp8l_enc::has_non_opaque_alpha(&opaque));
+        assert!(vp8l_enc_transforms::has_non_opaque_alpha_scalar(&opaque));
+
+        let mut sg_simd = opaque.clone();
+        let mut sg_ref = opaque;
+        simd_vp8l_enc::forward_subtract_green(&mut sg_simd);
+        vp8l_enc_transforms::forward_subtract_green_scalar(&mut sg_ref);
+        assert_eq!(sg_simd, sg_ref, "forward_subtract_green len={len}");
+    }
+
+    // 2. predictor_block_sads_14 & predictor_span_residuals across all 14 modes
+    for &(w, h) in &[(4usize, 4usize), (7, 5), (16, 16), (33, 19), (64, 64)] {
+        let mut img: Vec<u32> = (0..w * h).map(|_| splitmix64(&mut state) as u32).collect();
+        // Inject corner 0x00/0x80/0xFF patterns so `-128` signed abs edge case is hit.
+        for (i, px) in img.iter_mut().enumerate().take(w.min(16)) {
+            *px = match i % 4 {
+                0 => 0x0000_0000,
+                1 => 0x8080_8080,
+                2 => 0xFFFF_FFFF,
+                _ => 0x7F80_01FE,
+            };
+        }
+        let sads_simd = simd_vp8l_enc::predictor_block_sads_14(&img, w, 0, w, 0, h);
+        let sads_ref = simd_vp8l_enc::predictor_block_sads_14_scalar(&img, w, 0, w, 0, h);
+        assert_eq!(sads_simd, sads_ref, "predictor_block_sads_14 {w}x{h}");
+
+        let sub_x0 = w / 4;
+        let sub_x1 = (w * 3 / 4).max(sub_x0 + 1).min(w);
+        let sub_y0 = h / 4;
+        let sub_y1 = (h * 3 / 4).max(sub_y0 + 1).min(h);
+        let sads_simd2 = simd_vp8l_enc::predictor_block_sads_14(&img, w, sub_x0, sub_x1, sub_y0, sub_y1);
+        let sads_ref2 = simd_vp8l_enc::predictor_block_sads_14_scalar(&img, w, sub_x0, sub_x1, sub_y0, sub_y1);
+        assert_eq!(sads_simd2, sads_ref2, "predictor_block_sads_14 sub {w}x{h}");
+
+        if w >= 3 {
+            let n = w - 2;
+            let row = &img[w..2 * w];
+            let upper = &img[0..w];
+            for mode in 0..14u32 {
+                let mut dst_simd = vec![0u32; n];
+                let mut dst_ref = vec![0u32; n];
+                simd_vp8l_enc::predictor_span_residuals(
+                    mode,
+                    &row[1..w - 1],
+                    &row[0..w - 2],
+                    &upper[0..w - 2],
+                    &upper[1..w - 1],
+                    &upper[2..w],
+                    &mut dst_simd,
+                );
+                simd_vp8l_enc::predictor_span_residuals_scalar(
+                    mode,
+                    &row[1..w - 1],
+                    &row[0..w - 2],
+                    &upper[0..w - 2],
+                    &upper[1..w - 1],
+                    &upper[2..w],
+                    &mut dst_ref,
+                );
+                assert_eq!(dst_simd, dst_ref, "predictor_span_residuals mode={mode} w={w}");
+            }
+        }
+    }
+}
+
+#[cfg(feature = "capi")]
+#[test]
+fn capi_encoder_round_trips_and_handles_nulls() {
+    use glassact_webp::capi::*;
+    let mut bgra = vec![0u8; 32 * 32 * 4];
+    for (i, px) in bgra.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        *px = [(i & 0xFF) as u8, ((i * 3) & 0xFF) as u8, ((i * 7) & 0xFF) as u8, 0xFF];
+    }
+    unsafe {
+        let enc = gwebp_encoder_new();
+        assert!(!enc.is_null());
+        let mut dst = vec![0u8; bgra.len() * 2];
+        assert_eq!(
+            gwebp_encode_lossless_bgra(
+                core::ptr::null_mut(),
+                bgra.as_ptr(),
+                bgra.len(),
+                32,
+                32,
+                4,
+                dst.as_mut_ptr(),
+                dst.len()
+            ),
+            0
+        );
+        let n = gwebp_encode_lossless_bgra(enc, bgra.as_ptr(), bgra.len(), 32, 32, 4, dst.as_mut_ptr(), dst.len());
+        assert!(n > 20 && n < bgra.len());
+
+        let dec = gwebp_decoder_new();
+        let mut out = vec![0u8; bgra.len()];
+        let dn = gwebp_decode_bgra(dec, dst.as_ptr(), n, 32, 32, 1, out.as_mut_ptr(), out.len());
+        assert_eq!(dn, bgra.len());
+        assert_eq!(out, bgra);
+
+        gwebp_decoder_free(dec);
+        gwebp_encoder_free(enc);
+        gwebp_encoder_free(core::ptr::null_mut());
+    }
+}

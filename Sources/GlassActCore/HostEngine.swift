@@ -497,6 +497,7 @@ public final class HostEngine: @unchecked Sendable {
     /// Per-worker codec state for the parallel payload-encode phase.
     final class EncodeWorker {
         let codec = LZ4Codec()
+        let webp = RustWebPEncoder()
         let scratch: UnsafeMutableRawBufferPointer
         // DELTA: per-tick budget for VP8L trials on delta sub-rects, in pixels
         // (worker-local ⇒ deterministic under the strided assignment). Reset
@@ -826,6 +827,9 @@ public final class HostEngine: @unchecked Sendable {
     var kfPixelsCapacity = 0
     var kfOut: UnsafeMutableRawBufferPointer?
     var kfOutCapacity = 0
+    /// Grow-only per-stripe Rust VP8L encoders so parallel keyframe stripes
+    /// share zero locks and reuse their scratch buffers (`INV-7`).
+    var kfWebpEncoders: [RustWebPEncoder] = []
     static let keyframeStripes = 8
     static let keyframeMaxBytes = 7 << 20 // fits the 8 MB video-TLV bound with headroom
     public var keyframeInFlight: Bool { kfActive }

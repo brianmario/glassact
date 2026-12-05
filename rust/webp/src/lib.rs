@@ -4,11 +4,13 @@
 #![warn(clippy::all)]
 
 pub mod bitreader;
+pub mod bitwriter;
 pub mod riff;
 pub mod simd_vp8_dsp;
 pub mod simd_vp8_filter;
 pub mod simd_vp8_yuv;
 pub mod simd_vp8l;
+pub mod simd_vp8l_enc;
 pub mod vp8;
 pub mod vp8_bool;
 pub mod vp8_dsp;
@@ -16,7 +18,11 @@ pub mod vp8_loopfilter;
 pub mod vp8_tables;
 pub mod vp8_yuv;
 pub mod vp8l;
+pub mod vp8l_enc;
+pub mod vp8l_enc_transforms;
 pub mod vp8l_huffman;
+pub mod vp8l_huffman_enc;
+pub mod vp8l_lz77;
 pub mod vp8l_transforms;
 
 #[cfg(feature = "capi")]
@@ -208,6 +214,33 @@ impl Decoder {
                 Ok(needed)
             }
         }
+    }
+}
+
+/// Reusable WebP lossless encoder keeping scratch buffers across tiles/frames (INV-7).
+#[derive(Default)]
+pub struct Encoder {
+    vp8l: vp8l_enc::Vp8lEncoder,
+}
+
+impl Encoder {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Encodes tight BGRA pixels (`width * height * 4` bytes) as an RFC 9649 lossless
+    /// `RIFF/WEBP/VP8L` image (`exact = 1`, preserving RGB under `alpha == 0`).
+    ///
+    /// Returns the number of bytes written to `dst`.
+    pub fn encode_lossless_bgra(
+        &mut self,
+        bgra: &[u8],
+        width: u32,
+        height: u32,
+        effort: u8,
+        dst: &mut [u8],
+    ) -> Result<usize> {
+        self.vp8l.encode_bgra(bgra, width, height, effort, dst)
     }
 }
 

@@ -4,11 +4,16 @@ use core::ffi::c_int;
 use core::slice;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-use crate::{Decoder, Format, probe};
+use crate::{Decoder, Encoder, Format, probe};
 
 /// Opaque reusable decoder handle (zero per-tile allocations in steady state).
 pub struct GWebPDecoder {
     inner: Decoder,
+}
+
+/// Opaque reusable lossless encoder handle (zero per-tile allocations in steady state).
+pub struct GWebPEncoder {
+    inner: Encoder,
 }
 
 /// Decoded bitstream features mirrored in `glassact_webp.h`.
@@ -101,6 +106,55 @@ pub unsafe extern "C" fn gwebp_decode_bgra(
             decoder.decode_bgra(input, expected_width, expected_height, output)
         }
         .unwrap_or(0)
+    }))
+    .unwrap_or(0)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gwebp_encoder_new() -> *mut GWebPEncoder {
+    Box::into_raw(Box::new(GWebPEncoder { inner: Encoder::new() }))
+}
+
+/// # Safety
+/// `enc` must be null or a pointer previously returned by `gwebp_encoder_new` and not yet freed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gwebp_encoder_free(enc: *mut GWebPEncoder) {
+    if !enc.is_null() {
+        // SAFETY: caller upholds unique ownership from `gwebp_encoder_new`.
+        unsafe { drop(Box::from_raw(enc)) };
+    }
+}
+
+/// Encodes tight BGRA pixels (`width * height * 4` bytes) as an RFC 9649 lossless
+/// `RIFF/WEBP/VP8L` payload (`exact = 1`) using a reusable `GWebPEncoder`.
+/// Returns bytes written to `dst`, or `0` on error / when output exceeds `dst_len`.
+///
+/// # Safety
+/// `enc` must be valid for exclusive access, `bgra` readable for `bgra_len` bytes,
+/// and `dst` writable for `dst_len` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gwebp_encode_lossless_bgra(
+    enc: *mut GWebPEncoder,
+    bgra: *const u8,
+    bgra_len: usize,
+    width: u32,
+    height: u32,
+    effort: c_int,
+    dst: *mut u8,
+    dst_len: usize,
+) -> usize {
+    if enc.is_null() || bgra.is_null() || dst.is_null() || bgra_len == 0 || dst_len == 0 {
+        return 0;
+    }
+    // SAFETY: caller guarantees disjoint, valid buffers and exclusive encoder access.
+    let encoder = unsafe { &mut (*enc).inner };
+    let input = unsafe { slice::from_raw_parts(bgra, bgra_len) };
+    let output = unsafe { slice::from_raw_parts_mut(dst, dst_len) };
+    let eff = effort.clamp(0, 9) as u8;
+    catch_unwind(AssertUnwindSafe(|| {
+        encoder
+            .encode_lossless_bgra(input, width, height, eff, output)
+            .unwrap_or(0)
     }))
     .unwrap_or(0)
 }

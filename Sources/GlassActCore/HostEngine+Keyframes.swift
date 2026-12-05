@@ -107,9 +107,15 @@ extension HostEngine {
         let sizes = UnsafeMutableBufferPointer<Int>.allocate(capacity: stripes)
         sizes.initialize(repeating: 0)
         defer { sizes.deallocate() }
+        if lossyQuality == nil && kfWebpEncoders.count < stripes {
+            kfWebpEncoders.reserveCapacity(stripes)
+            while kfWebpEncoders.count < stripes {
+                kfWebpEncoders.append(RustWebPEncoder())
+            }
+        }
         let job = StripeEncodeJob(pixels: pixels, out: out, sizes: sizes, width: width, height: height,
                                   bandH: bandH, bandCap: bandCap, lossyQuality: lossyQuality,
-                                  effort: currentKeyframeEffort)
+                                  effort: currentKeyframeEffort, webpEncoders: kfWebpEncoders)
         DispatchQueue.concurrentPerform(iterations: stripes) { job.encode($0) }
         var total = 0
         for i in 0..<stripes {
@@ -126,9 +132,9 @@ extension HostEngine {
         return blobs
     }
 
-    /// `@unchecked Sendable`: each worker reads its own row band of `pixels`
-    /// and writes only its own `bandCap` slice of `out` and its own `sizes`
-    /// slot; encodeStripes blocks until all finish.
+    /// `@unchecked Sendable`: each worker reads its own row band of `pixels`,
+    /// owns its own `webpEncoders[i]`, and writes only its own `bandCap` slice
+    /// of `out` and its own `sizes` slot; encodeStripes blocks until all finish.
     struct StripeEncodeJob: @unchecked Sendable {
         let pixels: UnsafeRawBufferPointer
         let out: UnsafeMutableRawBufferPointer
@@ -139,6 +145,7 @@ extension HostEngine {
         let bandCap: Int
         let lossyQuality: Float?
         let effort: Int32
+        let webpEncoders: [RustWebPEncoder]
 
         func encode(_ i: Int) {
             let y0 = i * bandH
@@ -151,7 +158,7 @@ extension HostEngine {
                                                     count: bandCap)
             sizes[i] = lossyQuality.map {
                 WebPTile.encodeLossy(src: band, width: width, height: bh, quality: $0, dst: dst)
-            } ?? WebPTile.encodeLossless(src: band, width: width, height: bh, effort: effort, dst: dst)
+            } ?? webpEncoders[i].encodeLossless(src: band, width: width, height: bh, effort: effort, dst: dst)
         }
     }
 
