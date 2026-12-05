@@ -1984,7 +1984,7 @@ public final class HostEngine: @unchecked Sendable {
     /// The tile path's send-rate policy (the host app's Bandwidth setting).
     /// Engine queue.
     public var rateLimit: RateLimit = .auto
-    /// libwebp lossless preset (0–9) overrides; nil = the measured policy
+    /// VP8L lossless effort (0–9) overrides; nil = the measured policy
     /// below (BENCHMARKS "VP8L effort sweep"). Engine queue.
     public var vp8lEffort: Int32?
     public var keyframeEffort: Int32?

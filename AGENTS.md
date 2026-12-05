@@ -49,9 +49,10 @@ retransmission.
   iPadOS.
 - Perf work is measured on Apple silicon; check that big changes don't
   regress on Intel, where the Host's tile encoding costs more CPU.
-- System frameworks only. The exceptions are the vendored libwebp, the
-  vendored libaom (AV1, arm64 only), and, in the apps only, Sparkle for
-  updates (all in `ThirdParty/THIRD_PARTY.md`). Add no dependencies.
+- System frameworks only. The exceptions are the vendored libaom (AV1, arm64
+  only, kept unused in live apps; decode for tests/bench) and, in the apps
+  only, Sparkle for updates (all in `ThirdParty/THIRD_PARTY.md`). Add no
+  dependencies.
 - New CPU code for the AV1 encoder is Rust, in `rust/av1`: std only, no crates.
   Building the package needs a Rust toolchain (rustup); `scripts/build-rust`
   makes the static library the package links, and `just` runs it first.

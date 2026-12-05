@@ -25,9 +25,9 @@ works is in [docs/DESIGN.md](docs/DESIGN.md).
   they compile (the Host still compiles them when it starts). Without it the
   build warns and skips the check.
 
-The package uses system frameworks only, plus the vendored libwebp and
-libaom in `ThirdParty/`; the apps also use Sparkle for updates. Don't add
-dependencies: the Rust crate uses std only.
+The package uses system frameworks only, plus the vendored libaom (arm64
+only, kept for tests/bench) in `ThirdParty/`; the apps also use Sparkle for
+updates. Don't add dependencies: the Rust crates use std only.
 
 ## Building
 

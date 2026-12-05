@@ -4,7 +4,7 @@ import PackageDescription
 // Swift 7-track features, adopted early (Swift 6 language mode stays), and
 // warnings as errors for all our Swift code — the tree builds clean on the
 // 6.4 toolchain, so a new warning is a build break, not background noise.
-// (Vendored C — libwebp — keeps its own warning policy.)
+// (Vendored C — libaom — keeps its own warning policy.)
 let strict: [SwiftSetting] = [
     .enableUpcomingFeature("MemberImportVisibility"),
     .enableUpcomingFeature("ExistentialAny"),
@@ -39,24 +39,6 @@ let package = Package(
         // Wire format: varint, TLV, records, serial arithmetic, checked parser.
         // Stays at normal -O: all parsing is explicitly bounds-checked (INV-6).
         .target(name: "GlassActWire", swiftSettings: strictLibrary + [.strictMemorySafety()]),
-        // Vendored libwebp v1.6.0 (VP8L lossless tile codec — see
-        // ThirdParty/THIRD_PARTY.md for provenance and rationale).
-        .target(
-            name: "libwebp",
-            path: "ThirdParty/libwebp",
-            exclude: ["AUTHORS", "ChangeLog", "CONTRIBUTING.md", "COPYING", "NEWS", "PATENTS", "README.md"],
-            sources: ["src/enc", "src/dec", "src/dsp", "src/utils", "sharpyuv"],
-            publicHeadersPath: "src/webp",
-            cSettings: [
-                .headerSearchPath("."),
-                // Mutex-guarded one-time DSP init (dsp/cpu.h WEBP_DSP_INIT).
-                // Without it the init flag is an unfenced volatile: the
-                // host's first concurrentPerform encode can see "initialized"
-                // before the function-pointer tables are visible on another
-                // core (arm64) and call through NULL.
-                .define("WEBP_USE_THREAD"),
-            ]
-        ),
         // Vendored libaom (AV1), arm64 only — see ThirdParty/THIRD_PARTY.md.
         // `scripts/vendor-libaom` copies the sources and generates the
         // config headers and the per-file wrappers compiled here; Swift
@@ -155,7 +137,7 @@ let package = Package(
         // "-Ounchecked on GlassActCodec").
         .target(
             name: "GlassActCodec",
-            dependencies: ["libwebp", "GlassActWebPC"],
+            dependencies: ["GlassActWebPC"],
             swiftSettings: strictLibrary
         ),
         .target(name: "GlassActCore", dependencies: ["GlassActWire", "GlassActCodec", "GlassActTransport", "GlassActSync", "libaom"],
@@ -203,7 +185,7 @@ let package = Package(
         .target(name: "GlassActTestSupport", dependencies: ["GlassActWire"], path: "Tests/GlassActTestSupport",
                 swiftSettings: strictLibrary),
         .testTarget(name: "WireTests", dependencies: ["GlassActWire", "GlassActTestSupport"], swiftSettings: strict),
-        .testTarget(name: "CodecTests", dependencies: ["GlassActCodec", "GlassActTestSupport", "libwebp"], swiftSettings: strict),
+        .testTarget(name: "CodecTests", dependencies: ["GlassActCodec", "GlassActTestSupport"], swiftSettings: strict),
         .testTarget(name: "CoreTests", dependencies: ["GlassActSync", "GlassActCore", "GlassActTransport", "GlassActWire", "GlassActCodec", "GlassActTestSupport", "libaom"], swiftSettings: strict),
         .testTarget(name: "SessionTests", dependencies: ["GlassActSync", "GlassActSession", "GlassActCore", "GlassActTransport", "GlassActWire", "GlassActTestSupport"], swiftSettings: strict),
         .testTarget(name: "ShareTests", dependencies: ["GlassActShare", "GlassActCore"], swiftSettings: strict),

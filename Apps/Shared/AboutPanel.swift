@@ -1,10 +1,9 @@
 import AppKit
 
 /// The standard About panel, shared by both apps: the app's tagline, then
-/// the notices a binary distribution must carry — Glass Act's MIT license
-/// and the vendored libwebp's BSD-3-Clause license and patent grant. They
-/// live in `Acknowledgements.txt` (bundled into both apps from this folder);
-/// a line starting `# ` is a heading.
+/// the notices a binary distribution must carry (Glass Act's MIT license
+/// and third-party licenses). They live in `Acknowledgements.txt` (bundled
+/// into both apps from this folder); a line starting `# ` is a heading.
 @MainActor
 enum AboutPanel {
     static func show(tagline: String) {
