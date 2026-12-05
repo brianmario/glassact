@@ -525,3 +525,18 @@ pub const KF_BMODE_PROBS: [[[u8; NUM_BMODES - 1]; NUM_BMODES]; NUM_BMODES] = [
         [112, 19, 12, 61, 195, 128, 48, 4, 24],
     ],
 ];
+
+/// Pre-flattened default coefficient probabilities indexed directly by zigzag position `0..16`.
+pub const DEFAULT_FLAT_COEFF_PROBS: [[[[u8; NUM_PROBAS]; NUM_CTX]; 16]; NUM_TYPES] = {
+    let mut out = [[[[0u8; NUM_PROBAS]; NUM_CTX]; 16]; NUM_TYPES];
+    let mut t = 0;
+    while t < NUM_TYPES {
+        let mut n = 0;
+        while n < 16 {
+            out[t][n] = DEFAULT_COEFF_PROBS[t][COEFF_BANDS[n]];
+            n += 1;
+        }
+        t += 1;
+    }
+    out
+};

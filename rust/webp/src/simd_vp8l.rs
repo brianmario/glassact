@@ -447,13 +447,46 @@ mod neon {
         unsafe { vst1_lane_u32::<0>(dst as *mut u32, vreinterpret_u32_u8(v)) };
     }
 
+    #[inline]
+    #[target_feature(enable = "neon")]
+    fn pack2(a: uint8x8_t, b: uint8x8_t) -> uint8x8_t {
+        vreinterpret_u8_u32(vzip1_u32(vreinterpret_u32_u8(a), vreinterpret_u32_u8(b)))
+    }
+
     #[target_feature(enable = "neon")]
     pub fn mode5(cur: &mut [u32], top: &[u32], tr: &[u32], left: u32) -> u32 {
         let mut l_vec = px_lo(left);
-        for i in 0..cur.len() {
-            let pred = vhadd_u8(vhadd_u8(l_vec, px_lo(tr[i])), px_lo(top[i]));
-            l_vec = vadd_u8(px_lo(cur[i]), pred);
-            store_px(&mut cur[i], l_vec);
+        let (cur_chunks, cur_tail) = cur.as_chunks_mut::<4>();
+        let (top_chunks, top_tail) = top.as_chunks::<4>();
+        let (tr_chunks, tr_tail) = tr.as_chunks::<4>();
+        for ((cc, tc), trc) in cur_chunks.iter_mut().zip(top_chunks.iter()).zip(tr_chunks.iter()) {
+            let t16 = load_u8x16(tc);
+            let tr16 = load_u8x16(trc);
+            let c16 = load_u8x16(cc);
+            let t01 = vget_low_u8(t16);
+            let t23 = vget_high_u8(t16);
+            let tr01 = vget_low_u8(tr16);
+            let tr23 = vget_high_u8(tr16);
+            let c01 = vget_low_u8(c16);
+            let c23 = vget_high_u8(c16);
+
+            let o0 = vadd_u8(c01, vhadd_u8(vhadd_u8(l_vec, tr01), t01));
+            let o1 = vadd_u8(
+                vext_u8::<4>(c01, c01),
+                vhadd_u8(vhadd_u8(o0, vext_u8::<4>(tr01, tr01)), vext_u8::<4>(t01, t01)),
+            );
+            let o2 = vadd_u8(c23, vhadd_u8(vhadd_u8(o1, tr23), t23));
+            let o3 = vadd_u8(
+                vext_u8::<4>(c23, c23),
+                vhadd_u8(vhadd_u8(o2, vext_u8::<4>(tr23, tr23)), vext_u8::<4>(t23, t23)),
+            );
+            l_vec = o3;
+            store_u8x16(cc, vcombine_u8(pack2(o0, o1), pack2(o2, o3)));
+        }
+        for i in 0..cur_tail.len() {
+            let pred = vhadd_u8(vhadd_u8(l_vec, px_lo(tr_tail[i])), px_lo(top_tail[i]));
+            l_vec = vadd_u8(px_lo(cur_tail[i]), pred);
+            store_px(&mut cur_tail[i], l_vec);
         }
         vget_lane_u32::<0>(vreinterpret_u32_u8(l_vec))
     }
@@ -461,36 +494,90 @@ mod neon {
     #[target_feature(enable = "neon")]
     pub fn mode6(cur: &mut [u32], tl: &[u32], left: u32) -> u32 {
         let mut l_vec = px_lo(left);
-        for i in 0..cur.len() {
-            let pred = vhadd_u8(l_vec, px_lo(tl[i]));
-            l_vec = vadd_u8(px_lo(cur[i]), pred);
-            store_px(&mut cur[i], l_vec);
+        let (cur_chunks, cur_tail) = cur.as_chunks_mut::<4>();
+        let (tl_chunks, tl_tail) = tl.as_chunks::<4>();
+        for (cc, tlc) in cur_chunks.iter_mut().zip(tl_chunks.iter()) {
+            let tl16 = load_u8x16(tlc);
+            let c16 = load_u8x16(cc);
+            let tl01 = vget_low_u8(tl16);
+            let tl23 = vget_high_u8(tl16);
+            let c01 = vget_low_u8(c16);
+            let c23 = vget_high_u8(c16);
+
+            let o0 = vadd_u8(c01, vhadd_u8(l_vec, tl01));
+            let o1 = vadd_u8(vext_u8::<4>(c01, c01), vhadd_u8(o0, vext_u8::<4>(tl01, tl01)));
+            let o2 = vadd_u8(c23, vhadd_u8(o1, tl23));
+            let o3 = vadd_u8(vext_u8::<4>(c23, c23), vhadd_u8(o2, vext_u8::<4>(tl23, tl23)));
+            l_vec = o3;
+            store_u8x16(cc, vcombine_u8(pack2(o0, o1), pack2(o2, o3)));
+        }
+        for i in 0..cur_tail.len() {
+            let pred = vhadd_u8(l_vec, px_lo(tl_tail[i]));
+            l_vec = vadd_u8(px_lo(cur_tail[i]), pred);
+            store_px(&mut cur_tail[i], l_vec);
         }
         vget_lane_u32::<0>(vreinterpret_u32_u8(l_vec))
     }
 
     #[target_feature(enable = "neon")]
     pub fn mode7(cur: &mut [u32], top: &[u32], left: u32) -> u32 {
-        let mut l_vec = px_lo(left);
-        for i in 0..cur.len() {
-            let pred = vhadd_u8(l_vec, px_lo(top[i]));
-            l_vec = vadd_u8(px_lo(cur[i]), pred);
-            store_px(&mut cur[i], l_vec);
-        }
-        vget_lane_u32::<0>(vreinterpret_u32_u8(l_vec))
+        mode6(cur, top, left)
     }
 
     #[target_feature(enable = "neon")]
     pub fn mode10(cur: &mut [u32], tl: &[u32], top: &[u32], tr: &[u32], left: u32) -> u32 {
         let mut l_vec = px_lo(left);
-        for i in 0..cur.len() {
-            let t_tr = vhadd_u8(px_lo(top[i]), px_lo(tr[i]));
-            let l_tl = vhadd_u8(l_vec, px_lo(tl[i]));
-            let pred = vhadd_u8(l_tl, t_tr);
-            l_vec = vadd_u8(px_lo(cur[i]), pred);
-            store_px(&mut cur[i], l_vec);
+        let (cur_chunks, cur_tail) = cur.as_chunks_mut::<4>();
+        let (tl_chunks, tl_tail) = tl.as_chunks::<4>();
+        let (top_chunks, top_tail) = top.as_chunks::<4>();
+        let (tr_chunks, tr_tail) = tr.as_chunks::<4>();
+        for (((cc, tlc), tc), trc) in cur_chunks
+            .iter_mut()
+            .zip(tl_chunks.iter())
+            .zip(top_chunks.iter())
+            .zip(tr_chunks.iter())
+        {
+            let tl16 = load_u8x16(tlc);
+            let t_tr16 = vhaddq_u8(load_u8x16(tc), load_u8x16(trc));
+            let c16 = load_u8x16(cc);
+            let tl01 = vget_low_u8(tl16);
+            let tl23 = vget_high_u8(tl16);
+            let tt01 = vget_low_u8(t_tr16);
+            let tt23 = vget_high_u8(t_tr16);
+            let c01 = vget_low_u8(c16);
+            let c23 = vget_high_u8(c16);
+
+            let o0 = vadd_u8(c01, vhadd_u8(vhadd_u8(l_vec, tl01), tt01));
+            let o1 = vadd_u8(
+                vext_u8::<4>(c01, c01),
+                vhadd_u8(vhadd_u8(o0, vext_u8::<4>(tl01, tl01)), vext_u8::<4>(tt01, tt01)),
+            );
+            let o2 = vadd_u8(c23, vhadd_u8(vhadd_u8(o1, tl23), tt23));
+            let o3 = vadd_u8(
+                vext_u8::<4>(c23, c23),
+                vhadd_u8(vhadd_u8(o2, vext_u8::<4>(tl23, tl23)), vext_u8::<4>(tt23, tt23)),
+            );
+            l_vec = o3;
+            store_u8x16(cc, vcombine_u8(pack2(o0, o1), pack2(o2, o3)));
+        }
+        for i in 0..cur_tail.len() {
+            let t_tr = vhadd_u8(px_lo(top_tail[i]), px_lo(tr_tail[i]));
+            let l_tl = vhadd_u8(l_vec, px_lo(tl_tail[i]));
+            l_vec = vadd_u8(px_lo(cur_tail[i]), vhadd_u8(l_tl, t_tr));
+            store_px(&mut cur_tail[i], l_vec);
         }
         vget_lane_u32::<0>(vreinterpret_u32_u8(l_vec))
+    }
+
+    #[inline]
+    #[target_feature(enable = "neon")]
+    fn mode11_step(l: uint8x8_t, tl: uint8x8_t, c: uint8x8_t, sum_t: uint8x8_t, pb: uint32x2_t) -> uint8x8_t {
+        // Compute `l + residual` in parallel with `|l - tl|` Manhattan sum; `vbsl_u8`
+        // chooses the already-added pixel directly with zero post-select add or rotate.
+        let sum_l = vadd_u8(l, c);
+        let pa = vpaddl_u16(vpaddl_u8(vabd_u8(l, tl)));
+        let mask = vreinterpret_u8_u32(vcle_u32(pa, pb));
+        vbsl_u8(mask, sum_t, sum_l)
     }
 
     #[target_feature(enable = "neon")]
@@ -499,15 +586,52 @@ mod neon {
             return predictor_mode11_scalar(cur, tl, top, left);
         }
         let mut l_vec = px_lo(left);
-        for i in 0..cur.len() {
-            let t_vec = px_lo(top[i]);
-            let tl_vec = px_lo(tl[i]);
-            // High 4 bytes of `l_vec`, `t_vec`, `tl_vec` are all zero -> direct `vaddlv_u8`.
-            let dl_sum = vaddlv_u8(vabd_u8(l_vec, tl_vec));
-            let dt_sum = vaddlv_u8(vabd_u8(t_vec, tl_vec));
-            let pred = if dl_sum <= dt_sum { t_vec } else { l_vec };
-            l_vec = vadd_u8(px_lo(cur[i]), pred);
-            store_px(&mut cur[i], l_vec);
+        let (cur_chunks, cur_tail) = cur.as_chunks_mut::<4>();
+        let (top_chunks, top_tail) = top.as_chunks::<4>();
+        let (tl_chunks, tl_tail) = tl.as_chunks::<4>();
+        for ((cc, tc), tlc) in cur_chunks.iter_mut().zip(top_chunks.iter()).zip(tl_chunks.iter()) {
+            let t16 = load_u8x16(tc);
+            let tl16 = load_u8x16(tlc);
+            let c16 = load_u8x16(cc);
+            // Precompute all 4 pixels' `|T - TL|` Manhattan norms and `T + residual` off the critical path.
+            let pb4 = vpaddlq_u16(vpaddlq_u8(vabdq_u8(t16, tl16)));
+            let st16 = vaddq_u8(t16, c16);
+
+            let tl01 = vget_low_u8(tl16);
+            let tl23 = vget_high_u8(tl16);
+            let c01 = vget_low_u8(c16);
+            let c23 = vget_high_u8(c16);
+            let st01 = vget_low_u8(st16);
+            let st23 = vget_high_u8(st16);
+            let pb01 = vget_low_u32(pb4);
+            let pb23 = vget_high_u32(pb4);
+
+            let o0 = mode11_step(l_vec, tl01, c01, st01, pb01);
+            let o1 = mode11_step(
+                o0,
+                vext_u8::<4>(tl01, tl01),
+                vext_u8::<4>(c01, c01),
+                vext_u8::<4>(st01, st01),
+                vext_u32::<1>(pb01, pb01),
+            );
+            let o2 = mode11_step(o1, tl23, c23, st23, pb23);
+            let o3 = mode11_step(
+                o2,
+                vext_u8::<4>(tl23, tl23),
+                vext_u8::<4>(c23, c23),
+                vext_u8::<4>(st23, st23),
+                vext_u32::<1>(pb23, pb23),
+            );
+            l_vec = o3;
+            store_u8x16(cc, vcombine_u8(pack2(o0, o1), pack2(o2, o3)));
+        }
+        for i in 0..cur_tail.len() {
+            let t_vec = px_lo(top_tail[i]);
+            let tl_vec = px_lo(tl_tail[i]);
+            let c_vec = px_lo(cur_tail[i]);
+            let pb = vpaddl_u16(vpaddl_u8(vabd_u8(t_vec, tl_vec)));
+            l_vec = mode11_step(l_vec, tl_vec, c_vec, vadd_u8(t_vec, c_vec), pb);
+            store_px(&mut cur_tail[i], l_vec);
         }
         vget_lane_u32::<0>(vreinterpret_u32_u8(l_vec))
     }
@@ -531,31 +655,24 @@ mod neon {
             let c01 = vget_low_u8(c16);
             let c23 = vget_high_u8(c16);
 
-            // Pixel 0
             let p0 = vqmovun_s16(vreinterpretq_s16_u16(vaddw_u8(d01, l_vec)));
-            l_vec = vadd_u8(c01, p0);
-            let out0 = l_vec;
+            let o0 = vadd_u8(c01, p0);
 
-            // Pixel 1 (lanes 4..8 of `d01` and `c01`)
             let d1 = vextq_u16::<4>(d01, d01);
             let c1 = vext_u8::<4>(c01, c01);
-            let p1 = vqmovun_s16(vreinterpretq_s16_u16(vaddw_u8(d1, l_vec)));
-            l_vec = vadd_u8(c1, p1);
-            let out01 = vreinterpret_u8_u32(vzip1_u32(vreinterpret_u32_u8(out0), vreinterpret_u32_u8(l_vec)));
+            let p1 = vqmovun_s16(vreinterpretq_s16_u16(vaddw_u8(d1, o0)));
+            let o1 = vadd_u8(c1, p1);
 
-            // Pixel 2
-            let p2 = vqmovun_s16(vreinterpretq_s16_u16(vaddw_u8(d23, l_vec)));
-            l_vec = vadd_u8(c23, p2);
-            let out2 = l_vec;
+            let p2 = vqmovun_s16(vreinterpretq_s16_u16(vaddw_u8(d23, o1)));
+            let o2 = vadd_u8(c23, p2);
 
-            // Pixel 3
             let d3 = vextq_u16::<4>(d23, d23);
             let c3 = vext_u8::<4>(c23, c23);
-            let p3 = vqmovun_s16(vreinterpretq_s16_u16(vaddw_u8(d3, l_vec)));
-            l_vec = vadd_u8(c3, p3);
-            let out23 = vreinterpret_u8_u32(vzip1_u32(vreinterpret_u32_u8(out2), vreinterpret_u32_u8(l_vec)));
+            let p3 = vqmovun_s16(vreinterpretq_s16_u16(vaddw_u8(d3, o2)));
+            let o3 = vadd_u8(c3, p3);
+            l_vec = o3;
 
-            store_u8x16(cc, vcombine_u8(out01, out23));
+            store_u8x16(cc, vcombine_u8(pack2(o0, o1), pack2(o2, o3)));
         }
         for i in 0..cur_tail.len() {
             let d = vsubl_u8(px_lo(top_tail[i]), px_lo(tl_tail[i]));
@@ -566,40 +683,85 @@ mod neon {
         vget_lane_u32::<0>(vreinterpret_u32_u8(l_vec))
     }
 
+    #[inline]
+    #[target_feature(enable = "neon")]
+    fn mode13_step(l: uint8x8_t, t: uint8x8_t, tl: uint8x8_t, c: uint8x8_t) -> uint8x8_t {
+        let ave = vhadd_u8(l, t);
+        let diff = vreinterpretq_s16_u16(vsubl_u8(ave, tl));
+        let neg_bit = vreinterpretq_s16_u16(vshrq_n_u16::<15>(vreinterpretq_u16_s16(diff)));
+        let half = vhaddq_s16(diff, neg_bit);
+        let pred = vqmovun_s16(vreinterpretq_s16_u16(vaddw_u8(vreinterpretq_u16_s16(half), ave)));
+        vadd_u8(c, pred)
+    }
+
     #[target_feature(enable = "neon")]
     pub fn mode13(cur: &mut [u32], tl: &[u32], top: &[u32], left: u32) -> u32 {
         if cur.len() < 4 {
             return predictor_mode13_scalar(cur, tl, top, left);
         }
-        let zero16 = vdupq_n_s16(0);
-        let one16 = vdupq_n_s16(1);
         let mut l_vec = px_lo(left);
-        for i in 0..cur.len() {
-            let t_vec = px_lo(top[i]);
-            let tl_vec = px_lo(tl[i]);
-            let ave = vhadd_u8(l_vec, t_vec);
-            let ave16 = vreinterpretq_s16_u16(vmovl_u8(ave));
-            let diff = vreinterpretq_s16_u16(vsubl_u8(ave, tl_vec));
-            let neg_adj = vandq_s16(vreinterpretq_s16_u16(vcltq_s16(diff, zero16)), one16);
-            let half = vshrq_n_s16::<1>(vaddq_s16(diff, neg_adj));
-            let pred = vqmovun_s16(vaddq_s16(ave16, half));
-            l_vec = vadd_u8(px_lo(cur[i]), pred);
-            store_px(&mut cur[i], l_vec);
+        let (cur_chunks, cur_tail) = cur.as_chunks_mut::<4>();
+        let (top_chunks, top_tail) = top.as_chunks::<4>();
+        let (tl_chunks, tl_tail) = tl.as_chunks::<4>();
+        for ((cc, tc), tlc) in cur_chunks.iter_mut().zip(top_chunks.iter()).zip(tl_chunks.iter()) {
+            let t16 = load_u8x16(tc);
+            let tl16 = load_u8x16(tlc);
+            let c16 = load_u8x16(cc);
+            let t01 = vget_low_u8(t16);
+            let t23 = vget_high_u8(t16);
+            let tl01 = vget_low_u8(tl16);
+            let tl23 = vget_high_u8(tl16);
+            let c01 = vget_low_u8(c16);
+            let c23 = vget_high_u8(c16);
+
+            let o0 = mode13_step(l_vec, t01, tl01, c01);
+            let o1 = mode13_step(
+                o0,
+                vext_u8::<4>(t01, t01),
+                vext_u8::<4>(tl01, tl01),
+                vext_u8::<4>(c01, c01),
+            );
+            let o2 = mode13_step(o1, t23, tl23, c23);
+            let o3 = mode13_step(
+                o2,
+                vext_u8::<4>(t23, t23),
+                vext_u8::<4>(tl23, tl23),
+                vext_u8::<4>(c23, c23),
+            );
+            l_vec = o3;
+            store_u8x16(cc, vcombine_u8(pack2(o0, o1), pack2(o2, o3)));
+        }
+        for i in 0..cur_tail.len() {
+            l_vec = mode13_step(l_vec, px_lo(top_tail[i]), px_lo(tl_tail[i]), px_lo(cur_tail[i]));
+            store_px(&mut cur_tail[i], l_vec);
         }
         vget_lane_u32::<0>(vreinterpret_u32_u8(l_vec))
     }
 
     #[target_feature(enable = "neon")]
     pub fn subtract_green(pixels: &mut [u32]) {
-        let (chunks, tail) = pixels.as_chunks_mut::<8>();
-        for chunk in chunks {
-            let ptr = chunk.as_mut_ptr() as *mut u8;
-            // SAFETY: `chunk` is 8 `u32` pixels = 32 valid contiguous readable/writable bytes.
-            let mut bgra = unsafe { vld4_u8(ptr) };
-            bgra.0 = vadd_u8(bgra.0, bgra.1);
-            bgra.2 = vadd_u8(bgra.2, bgra.1);
-            // SAFETY: same 32 writable bytes of `chunk`.
-            unsafe { vst4_u8(ptr, bgra) };
+        // Each pixel is little-endian `[B, G, R, A]`; `vqtbl1q_u8` duplicates `G` into
+        // `B` and `R` lanes while writing `0` (index 255) into `G` and `A` lanes.
+        const GREEN_SHUFFLE: [u8; 16] = [1, 255, 1, 255, 5, 255, 5, 255, 9, 255, 9, 255, 13, 255, 13, 255];
+        // SAFETY: `GREEN_SHUFFLE` is a 16-byte static array.
+        let shuffle = unsafe { vld1q_u8(GREEN_SHUFFLE.as_ptr()) };
+        let (chunks8, rest) = pixels.as_chunks_mut::<8>();
+        for c in chunks8 {
+            let ptr = c.as_mut_ptr() as *mut u8;
+            // SAFETY: `c` is 8 `u32` pixels = 32 contiguous readable/writable bytes.
+            unsafe {
+                let v0 = vld1q_u8(ptr);
+                let v1 = vld1q_u8(ptr.add(16));
+                let g0 = vqtbl1q_u8(v0, shuffle);
+                let g1 = vqtbl1q_u8(v1, shuffle);
+                vst1q_u8(ptr, vaddq_u8(v0, g0));
+                vst1q_u8(ptr.add(16), vaddq_u8(v1, g1));
+            }
+        }
+        let (chunks4, tail) = rest.as_chunks_mut::<4>();
+        for c in chunks4 {
+            let v = load_u8x16(c);
+            store_u8x16(c, vaddq_u8(v, vqtbl1q_u8(v, shuffle)));
         }
         if !tail.is_empty() {
             subtract_green_scalar(tail);

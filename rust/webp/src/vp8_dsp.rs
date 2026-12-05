@@ -257,28 +257,35 @@ pub fn predict_8x8_scalar(mode: u8, has_top: bool, has_left: bool, buf: &mut [u8
     }
 }
 
+#[inline(always)]
+fn write4x4(buf: &mut [u8], offset: usize, stride: usize, rows: [[u8; 4]; 4]) {
+    let r0 = offset;
+    let r1 = r0 + stride;
+    let r2 = r1 + stride;
+    let r3 = r2 + stride;
+    buf[r0..r0 + 4].copy_from_slice(&rows[0]);
+    buf[r1..r1 + 4].copy_from_slice(&rows[1]);
+    buf[r2..r2 + 4].copy_from_slice(&rows[2]);
+    buf[r3..r3 + 4].copy_from_slice(&rows[3]);
+}
+
 /// All 10 RFC 6386 4x4 luma intra predictors into `buf` at `offset` with `stride`.
 /// Requires 1 top-left (`offset - stride - 1`), 4 top (`offset - stride .. +4`),
 /// 4 top-right (`tr`), and 4 left (`offset - 1 + (0..4)*stride`) neighbor samples.
 pub fn predict_4x4(mode: u8, buf: &mut [u8], offset: usize, stride: usize, tr: [u8; 4]) {
-    let x_tl = buf[offset - stride - 1];
-    let a = buf[offset - stride];
-    let b = buf[offset - stride + 1];
-    let c = buf[offset - stride + 2];
-    let d = buf[offset - stride + 3];
-    let e = tr[0];
-    let f = tr[1];
-    let g = tr[2];
-    let h = tr[3];
+    assert!(offset > stride && offset + 3 * stride + 4 <= buf.len());
+    let top5 = &buf[offset - stride - 1..offset - stride + 4];
+    let x_tl = top5[0];
+    let a = top5[1];
+    let b = top5[2];
+    let c = top5[3];
+    let d = top5[4];
+    let [e, f, g, h] = tr;
 
     let i = buf[offset - 1];
     let j = buf[offset + stride - 1];
     let k = buf[offset + 2 * stride - 1];
     let l = buf[offset + 3 * stride - 1];
-
-    let mut set = |px: usize, py: usize, v: u8| {
-        buf[offset + py * stride + px] = v;
-    };
 
     match mode {
         B_DC_PRED => {
@@ -291,35 +298,42 @@ pub fn predict_4x4(mode: u8, buf: &mut [u8], offset: usize, stride: usize, tr: [
                 + (k as u32)
                 + (l as u32)
                 + 4;
-            let dc = (sum >> 3) as u8;
-            for py in 0..4 {
-                let row = offset + py * stride;
-                buf[row..row + 4].fill(dc);
-            }
+            let row = [(sum >> 3) as u8; 4];
+            write4x4(buf, offset, stride, [row, row, row, row]);
         }
         B_TM_PRED => {
             let tl = x_tl as i32;
-            let top = [a as i32, b as i32, c as i32, d as i32];
-            let left = [i as i32, j as i32, k as i32, l as i32];
-            for (py, &lv) in left.iter().enumerate() {
-                for (px, &tv) in top.iter().enumerate() {
-                    set(px, py, clip_u8(lv + tv - tl));
-                }
-            }
+            let ta = a as i32 - tl;
+            let tb = b as i32 - tl;
+            let tc = c as i32 - tl;
+            let td = d as i32 - tl;
+            let make_row = |lv: u8| -> [u8; 4] {
+                let lv = lv as i32;
+                [clip_u8(lv + ta), clip_u8(lv + tb), clip_u8(lv + tc), clip_u8(lv + td)]
+            };
+            write4x4(
+                buf,
+                offset,
+                stride,
+                [make_row(i), make_row(j), make_row(k), make_row(l)],
+            );
         }
         B_VE_PRED => {
-            let vals = [avg3(x_tl, a, b), avg3(a, b, c), avg3(b, c, d), avg3(c, d, e)];
-            for py in 0..4 {
-                let row = offset + py * stride;
-                buf[row..row + 4].copy_from_slice(&vals);
-            }
+            let row = [avg3(x_tl, a, b), avg3(a, b, c), avg3(b, c, d), avg3(c, d, e)];
+            write4x4(buf, offset, stride, [row, row, row, row]);
         }
         B_HE_PRED => {
-            let rows = [avg3(x_tl, i, j), avg3(i, j, k), avg3(j, k, l), avg3(k, l, l)];
-            for (py, &v) in rows.iter().enumerate() {
-                let row = offset + py * stride;
-                buf[row..row + 4].fill(v);
-            }
+            write4x4(
+                buf,
+                offset,
+                stride,
+                [
+                    [avg3(x_tl, i, j); 4],
+                    [avg3(i, j, k); 4],
+                    [avg3(j, k, l); 4],
+                    [avg3(k, l, l); 4],
+                ],
+            );
         }
         B_RD_PRED => {
             let v0 = avg3(j, k, l);
@@ -329,48 +343,33 @@ pub fn predict_4x4(mode: u8, buf: &mut [u8], offset: usize, stride: usize, tr: [
             let v4 = avg3(b, a, x_tl);
             let v5 = avg3(c, b, a);
             let v6 = avg3(d, c, b);
-            set(0, 3, v0);
-            set(1, 3, v1);
-            set(0, 2, v1);
-            set(2, 3, v2);
-            set(1, 2, v2);
-            set(0, 1, v2);
-            set(3, 3, v3);
-            set(2, 2, v3);
-            set(1, 1, v3);
-            set(0, 0, v3);
-            set(3, 2, v4);
-            set(2, 1, v4);
-            set(1, 0, v4);
-            set(3, 1, v5);
-            set(2, 0, v5);
-            set(3, 0, v6);
+            write4x4(
+                buf,
+                offset,
+                stride,
+                [[v3, v4, v5, v6], [v2, v3, v4, v5], [v1, v2, v3, v4], [v0, v1, v2, v3]],
+            );
         }
         B_VR_PRED => {
             let d0 = avg2(x_tl, a);
             let d1 = avg2(a, b);
             let d2 = avg2(b, c);
             let d3 = avg2(c, d);
-            set(0, 0, d0);
-            set(1, 2, d0);
-            set(1, 0, d1);
-            set(2, 2, d1);
-            set(2, 0, d2);
-            set(3, 2, d2);
-            set(3, 0, d3);
-
-            set(0, 3, avg3(k, j, i));
-            set(0, 2, avg3(j, i, x_tl));
             let e0 = avg3(i, x_tl, a);
             let e1 = avg3(x_tl, a, b);
             let e2 = avg3(a, b, c);
-            set(0, 1, e0);
-            set(1, 3, e0);
-            set(1, 1, e1);
-            set(2, 3, e1);
-            set(2, 1, e2);
-            set(3, 3, e2);
-            set(3, 1, avg3(b, c, d));
+            let e3 = avg3(b, c, d);
+            write4x4(
+                buf,
+                offset,
+                stride,
+                [
+                    [d0, d1, d2, d3],
+                    [e0, e1, e2, e3],
+                    [avg3(j, i, x_tl), d0, d1, d2],
+                    [avg3(k, j, i), e0, e1, e2],
+                ],
+            );
         }
         B_LD_PRED => {
             let v0 = avg3(a, b, c);
@@ -380,94 +379,68 @@ pub fn predict_4x4(mode: u8, buf: &mut [u8], offset: usize, stride: usize, tr: [
             let v4 = avg3(e, f, g);
             let v5 = avg3(f, g, h);
             let v6 = avg3(g, h, h);
-            set(0, 0, v0);
-            set(1, 0, v1);
-            set(0, 1, v1);
-            set(2, 0, v2);
-            set(1, 1, v2);
-            set(0, 2, v2);
-            set(3, 0, v3);
-            set(2, 1, v3);
-            set(1, 2, v3);
-            set(0, 3, v3);
-            set(3, 1, v4);
-            set(2, 2, v4);
-            set(1, 3, v4);
-            set(3, 2, v5);
-            set(2, 3, v5);
-            set(3, 3, v6);
+            write4x4(
+                buf,
+                offset,
+                stride,
+                [[v0, v1, v2, v3], [v1, v2, v3, v4], [v2, v3, v4, v5], [v3, v4, v5, v6]],
+            );
         }
         B_VL_PRED => {
+            let d0 = avg2(a, b);
             let d1 = avg2(b, c);
             let d2 = avg2(c, d);
             let d3 = avg2(d, e);
-            set(0, 0, avg2(a, b));
-            set(1, 0, d1);
-            set(0, 2, d1);
-            set(2, 0, d2);
-            set(1, 2, d2);
-            set(3, 0, d3);
-            set(2, 2, d3);
-
+            let e0 = avg3(a, b, c);
             let e1 = avg3(b, c, d);
             let e2 = avg3(c, d, e);
             let e3 = avg3(d, e, f);
-            set(0, 1, avg3(a, b, c));
-            set(1, 1, e1);
-            set(0, 3, e1);
-            set(2, 1, e2);
-            set(1, 3, e2);
-            set(3, 1, e3);
-            set(2, 3, e3);
-            set(3, 2, avg3(e, f, g));
-            set(3, 3, avg3(f, g, h));
+            write4x4(
+                buf,
+                offset,
+                stride,
+                [
+                    [d0, d1, d2, d3],
+                    [e0, e1, e2, e3],
+                    [d1, d2, d3, avg3(e, f, g)],
+                    [e1, e2, e3, avg3(f, g, h)],
+                ],
+            );
         }
         B_HD_PRED => {
             let d0 = avg2(i, x_tl);
             let d1 = avg2(j, i);
             let d2 = avg2(k, j);
-            set(0, 0, d0);
-            set(2, 1, d0);
-            set(0, 1, d1);
-            set(2, 2, d1);
-            set(0, 2, d2);
-            set(2, 3, d2);
-            set(0, 3, avg2(l, k));
-
+            let d3 = avg2(l, k);
             let e0 = avg3(i, x_tl, a);
             let e1 = avg3(j, i, x_tl);
             let e2 = avg3(k, j, i);
-            set(3, 0, avg3(a, b, c));
-            set(2, 0, avg3(x_tl, a, b));
-            set(1, 0, e0);
-            set(3, 1, e0);
-            set(1, 1, e1);
-            set(3, 2, e1);
-            set(1, 2, e2);
-            set(3, 3, e2);
-            set(1, 3, avg3(l, k, j));
+            let e3 = avg3(l, k, j);
+            write4x4(
+                buf,
+                offset,
+                stride,
+                [
+                    [d0, e0, avg3(x_tl, a, b), avg3(a, b, c)],
+                    [d1, e1, d0, e0],
+                    [d2, e2, d1, e1],
+                    [d3, e3, d2, e2],
+                ],
+            );
         }
         B_HU_PRED => {
+            let d0 = avg2(i, j);
             let d1 = avg2(j, k);
             let d2 = avg2(k, l);
+            let e0 = avg3(i, j, k);
             let e1 = avg3(j, k, l);
             let e2 = avg3(k, l, l);
-            set(0, 0, avg2(i, j));
-            set(2, 0, d1);
-            set(0, 1, d1);
-            set(2, 1, d2);
-            set(0, 2, d2);
-            set(1, 0, avg3(i, j, k));
-            set(3, 0, e1);
-            set(1, 1, e1);
-            set(3, 1, e2);
-            set(1, 2, e2);
-            set(3, 2, l);
-            set(2, 2, l);
-            set(0, 3, l);
-            set(1, 3, l);
-            set(2, 3, l);
-            set(3, 3, l);
+            write4x4(
+                buf,
+                offset,
+                stride,
+                [[d0, e0, d1, e1], [d1, e1, d2, e2], [d2, e2, l, l], [l, l, l, l]],
+            );
         }
         _ => {}
     }

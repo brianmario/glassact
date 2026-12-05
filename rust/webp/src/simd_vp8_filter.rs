@@ -52,13 +52,13 @@ pub fn hfilter16_mb(plane: &mut [u8], pos: usize, stride: usize, thresh: i32, it
     #[cfg(target_arch = "aarch64")]
     {
         // SAFETY: NEON is baseline on aarch64.
-        unsafe { neon::hfilter16_normal(plane, pos, stride, thresh as u8, ithresh as u8, hev_thresh as u8, true) };
+        unsafe { neon::hfilter16_normal::<true>(plane, pos, stride, thresh as u8, ithresh as u8, hev_thresh as u8) };
         return;
     }
     #[cfg(target_arch = "x86_64")]
     {
         // SAFETY: SSE2 is baseline on x86_64.
-        unsafe { sse2::hfilter16_normal(plane, pos, stride, thresh as u8, ithresh as u8, hev_thresh as u8, true) };
+        unsafe { sse2::hfilter16_normal::<true>(plane, pos, stride, thresh as u8, ithresh as u8, hev_thresh as u8) };
         return;
     }
     #[allow(unreachable_code)]
@@ -71,17 +71,49 @@ pub fn hfilter16_sub(plane: &mut [u8], pos: usize, stride: usize, thresh: i32, i
     #[cfg(target_arch = "aarch64")]
     {
         // SAFETY: NEON is baseline on aarch64.
-        unsafe { neon::hfilter16_normal(plane, pos, stride, thresh as u8, ithresh as u8, hev_thresh as u8, false) };
+        unsafe { neon::hfilter16_normal::<false>(plane, pos, stride, thresh as u8, ithresh as u8, hev_thresh as u8) };
         return;
     }
     #[cfg(target_arch = "x86_64")]
     {
         // SAFETY: SSE2 is baseline on x86_64.
-        unsafe { sse2::hfilter16_normal(plane, pos, stride, thresh as u8, ithresh as u8, hev_thresh as u8, false) };
+        unsafe { sse2::hfilter16_normal::<false>(plane, pos, stride, thresh as u8, ithresh as u8, hev_thresh as u8) };
         return;
     }
     #[allow(unreachable_code)]
     filter_loop_sub_scalar(plane, pos, stride, 1, 16, thresh, ithresh, hev_thresh);
+}
+
+/// Fused horizontal subblock-edge normal filter across all 3 interior edges of a 16x16
+/// luma macroblock (`y_base + 4*stride`, `+ 8*stride`, `+ 12*stride`), keeping overlapping
+/// rows in SIMD registers between edges.
+#[inline]
+pub fn hfilter16i_sub(plane: &mut [u8], y_base: usize, stride: usize, thresh: i32, ithresh: i32, hev_thresh: i32) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is baseline on aarch64.
+        unsafe { neon::hfilter16i_sub(plane, y_base, stride, thresh as u8, ithresh as u8, hev_thresh as u8) };
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        // SAFETY: SSE2 is baseline on x86_64.
+        unsafe { sse2::hfilter16i_sub(plane, y_base, stride, thresh as u8, ithresh as u8, hev_thresh as u8) };
+        return;
+    }
+    #[allow(unreachable_code)]
+    for k in 1..=3 {
+        filter_loop_sub_scalar(
+            plane,
+            y_base + k * 4 * stride,
+            stride,
+            1,
+            16,
+            thresh,
+            ithresh,
+            hev_thresh,
+        );
+    }
 }
 
 /// Vertical macroblock-edge normal filter (16 luma rows).
@@ -90,13 +122,13 @@ pub fn vfilter16_mb(plane: &mut [u8], pos: usize, stride: usize, thresh: i32, it
     #[cfg(target_arch = "aarch64")]
     {
         // SAFETY: NEON is baseline on aarch64.
-        unsafe { neon::vfilter16_normal(plane, pos, stride, thresh as u8, ithresh as u8, hev_thresh as u8, true) };
+        unsafe { neon::vfilter16_normal::<true>(plane, pos, stride, thresh as u8, ithresh as u8, hev_thresh as u8) };
         return;
     }
     #[cfg(target_arch = "x86_64")]
     {
         // SAFETY: SSE2 is baseline on x86_64.
-        unsafe { sse2::vfilter16_normal(plane, pos, stride, thresh as u8, ithresh as u8, hev_thresh as u8, true) };
+        unsafe { sse2::vfilter16_normal::<true>(plane, pos, stride, thresh as u8, ithresh as u8, hev_thresh as u8) };
         return;
     }
     #[allow(unreachable_code)]
@@ -109,17 +141,40 @@ pub fn vfilter16_sub(plane: &mut [u8], pos: usize, stride: usize, thresh: i32, i
     #[cfg(target_arch = "aarch64")]
     {
         // SAFETY: NEON is baseline on aarch64.
-        unsafe { neon::vfilter16_normal(plane, pos, stride, thresh as u8, ithresh as u8, hev_thresh as u8, false) };
+        unsafe { neon::vfilter16_normal::<false>(plane, pos, stride, thresh as u8, ithresh as u8, hev_thresh as u8) };
         return;
     }
     #[cfg(target_arch = "x86_64")]
     {
         // SAFETY: SSE2 is baseline on x86_64.
-        unsafe { sse2::vfilter16_normal(plane, pos, stride, thresh as u8, ithresh as u8, hev_thresh as u8, false) };
+        unsafe { sse2::vfilter16_normal::<false>(plane, pos, stride, thresh as u8, ithresh as u8, hev_thresh as u8) };
         return;
     }
     #[allow(unreachable_code)]
     filter_loop_sub_scalar(plane, pos, 1, stride, 16, thresh, ithresh, hev_thresh);
+}
+
+/// Fused vertical subblock-edge normal filter across all 3 interior edges of a 16x16
+/// luma macroblock (`y_base + 4`, `+ 8`, `+ 12`), transposing each 8-column half at most
+/// once in and once out with zero inter-edge reloads.
+#[inline]
+pub fn vfilter16i_sub(plane: &mut [u8], y_base: usize, stride: usize, thresh: i32, ithresh: i32, hev_thresh: i32) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is baseline on aarch64.
+        unsafe { neon::vfilter16i_sub(plane, y_base, stride, thresh as u8, ithresh as u8, hev_thresh as u8) };
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        // SAFETY: SSE2 is baseline on x86_64.
+        unsafe { sse2::vfilter16i_sub(plane, y_base, stride, thresh as u8, ithresh as u8, hev_thresh as u8) };
+        return;
+    }
+    #[allow(unreachable_code)]
+    for k in 1..=3 {
+        filter_loop_sub_scalar(plane, y_base + k * 4, 1, stride, 16, thresh, ithresh, hev_thresh);
+    }
 }
 
 /// Paired horizontal normal filter for 8 U + 8 V chroma pixels simultaneously.
@@ -138,35 +193,61 @@ pub fn hfilter8uv(
     #[cfg(target_arch = "aarch64")]
     {
         // SAFETY: NEON is baseline on aarch64.
-        unsafe {
-            neon::hfilter8uv_normal(
-                u_plane,
-                v_plane,
-                pos,
-                stride,
-                thresh as u8,
-                ithresh as u8,
-                hev_thresh as u8,
-                is_mb,
-            )
-        };
+        if is_mb {
+            unsafe {
+                neon::hfilter8uv_normal::<true>(
+                    u_plane,
+                    v_plane,
+                    pos,
+                    stride,
+                    thresh as u8,
+                    ithresh as u8,
+                    hev_thresh as u8,
+                )
+            };
+        } else {
+            unsafe {
+                neon::hfilter8uv_normal::<false>(
+                    u_plane,
+                    v_plane,
+                    pos,
+                    stride,
+                    thresh as u8,
+                    ithresh as u8,
+                    hev_thresh as u8,
+                )
+            };
+        }
         return;
     }
     #[cfg(target_arch = "x86_64")]
     {
         // SAFETY: SSE2 is baseline on x86_64.
-        unsafe {
-            sse2::hfilter8uv_normal(
-                u_plane,
-                v_plane,
-                pos,
-                stride,
-                thresh as u8,
-                ithresh as u8,
-                hev_thresh as u8,
-                is_mb,
-            )
-        };
+        if is_mb {
+            unsafe {
+                sse2::hfilter8uv_normal::<true>(
+                    u_plane,
+                    v_plane,
+                    pos,
+                    stride,
+                    thresh as u8,
+                    ithresh as u8,
+                    hev_thresh as u8,
+                )
+            };
+        } else {
+            unsafe {
+                sse2::hfilter8uv_normal::<false>(
+                    u_plane,
+                    v_plane,
+                    pos,
+                    stride,
+                    thresh as u8,
+                    ithresh as u8,
+                    hev_thresh as u8,
+                )
+            };
+        }
         return;
     }
     #[allow(unreachable_code)]
@@ -195,35 +276,61 @@ pub fn vfilter8uv(
     #[cfg(target_arch = "aarch64")]
     {
         // SAFETY: NEON is baseline on aarch64.
-        unsafe {
-            neon::vfilter8uv_normal(
-                u_plane,
-                v_plane,
-                pos,
-                stride,
-                thresh as u8,
-                ithresh as u8,
-                hev_thresh as u8,
-                is_mb,
-            )
-        };
+        if is_mb {
+            unsafe {
+                neon::vfilter8uv_normal::<true>(
+                    u_plane,
+                    v_plane,
+                    pos,
+                    stride,
+                    thresh as u8,
+                    ithresh as u8,
+                    hev_thresh as u8,
+                )
+            };
+        } else {
+            unsafe {
+                neon::vfilter8uv_normal::<false>(
+                    u_plane,
+                    v_plane,
+                    pos,
+                    stride,
+                    thresh as u8,
+                    ithresh as u8,
+                    hev_thresh as u8,
+                )
+            };
+        }
         return;
     }
     #[cfg(target_arch = "x86_64")]
     {
         // SAFETY: SSE2 is baseline on x86_64.
-        unsafe {
-            sse2::vfilter8uv_normal(
-                u_plane,
-                v_plane,
-                pos,
-                stride,
-                thresh as u8,
-                ithresh as u8,
-                hev_thresh as u8,
-                is_mb,
-            )
-        };
+        if is_mb {
+            unsafe {
+                sse2::vfilter8uv_normal::<true>(
+                    u_plane,
+                    v_plane,
+                    pos,
+                    stride,
+                    thresh as u8,
+                    ithresh as u8,
+                    hev_thresh as u8,
+                )
+            };
+        } else {
+            unsafe {
+                sse2::vfilter8uv_normal::<false>(
+                    u_plane,
+                    v_plane,
+                    pos,
+                    stride,
+                    thresh as u8,
+                    ithresh as u8,
+                    hev_thresh as u8,
+                )
+            };
+        }
         return;
     }
     #[allow(unreachable_code)]
@@ -242,70 +349,117 @@ mod neon {
 
     #[inline]
     #[target_feature(enable = "neon")]
-    fn load16(slice: &[u8]) -> uint8x16_t {
-        assert!(slice.len() >= 16);
-        // SAFETY: asserted `slice.len() >= 16`.
-        unsafe { vld1q_u8(slice.as_ptr()) }
+    unsafe fn load16_ptr(ptr: *const u8) -> uint8x16_t {
+        // SAFETY: caller guarantees at least 16 readable bytes at `ptr`.
+        unsafe { vld1q_u8(ptr) }
     }
 
     #[inline]
     #[target_feature(enable = "neon")]
-    fn store16(slice: &mut [u8], v: uint8x16_t) {
-        assert!(slice.len() >= 16);
-        // SAFETY: asserted `slice.len() >= 16`.
-        unsafe { vst1q_u8(slice.as_mut_ptr(), v) }
+    unsafe fn store16_ptr(ptr: *mut u8, v: uint8x16_t) {
+        // SAFETY: caller guarantees at least 16 writable bytes at `ptr`.
+        unsafe { vst1q_u8(ptr, v) };
     }
 
     #[inline]
     #[target_feature(enable = "neon")]
-    fn load8(slice: &[u8]) -> uint8x8_t {
-        assert!(slice.len() >= 8);
-        // SAFETY: asserted `slice.len() >= 8`.
-        unsafe { vld1_u8(slice.as_ptr()) }
+    unsafe fn load8_ptr(ptr: *const u8) -> uint8x8_t {
+        // SAFETY: caller guarantees at least 8 readable bytes at `ptr`.
+        unsafe { vld1_u8(ptr) }
     }
 
     #[inline]
     #[target_feature(enable = "neon")]
-    fn store8(slice: &mut [u8], v: uint8x8_t) {
-        assert!(slice.len() >= 8);
-        // SAFETY: asserted `slice.len() >= 8`.
-        unsafe { vst1_u8(slice.as_mut_ptr(), v) }
+    unsafe fn store8_ptr(ptr: *mut u8, v: uint8x8_t) {
+        // SAFETY: caller guarantees at least 8 writable bytes at `ptr`.
+        unsafe { vst1_u8(ptr, v) };
     }
 
-    /// 8x8 byte matrix transpose in NEON registers (3 stages: 8-bit, 16-bit, 32-bit).
     #[inline]
     #[target_feature(enable = "neon")]
-    fn transpose_8x8(r: [uint8x8_t; 8]) -> [uint8x8_t; 8] {
-        // Stage 1: 8-bit interleave pairs
-        let t0 = vtrn1_u8(r[0], r[1]);
-        let t1 = vtrn2_u8(r[0], r[1]);
-        let t2 = vtrn1_u8(r[2], r[3]);
-        let t3 = vtrn2_u8(r[2], r[3]);
-        let t4 = vtrn1_u8(r[4], r[5]);
-        let t5 = vtrn2_u8(r[4], r[5]);
-        let t6 = vtrn1_u8(r[6], r[7]);
-        let t7 = vtrn2_u8(r[6], r[7]);
+    unsafe fn load_group4_ptr(ptr: *const u8, stride: usize) -> uint8x16_t {
+        // SAFETY: caller guarantees 4 rows at `ptr + (0..4) * stride`, each with >= 4 readable bytes.
+        unsafe {
+            let w0 = core::ptr::read_unaligned(ptr as *const u32);
+            let w1 = core::ptr::read_unaligned(ptr.add(stride) as *const u32);
+            let w2 = core::ptr::read_unaligned(ptr.add(2 * stride) as *const u32);
+            let w3 = core::ptr::read_unaligned(ptr.add(3 * stride) as *const u32);
+            let v = vsetq_lane_u32::<0>(w0, vdupq_n_u32(0));
+            let v = vsetq_lane_u32::<1>(w1, v);
+            let v = vsetq_lane_u32::<2>(w2, v);
+            vreinterpretq_u8_u32(vsetq_lane_u32::<3>(w3, v))
+        }
+    }
 
-        // Stage 2: 16-bit interleave pairs
-        let u0 = vreinterpret_u32_u16(vtrn1_u16(vreinterpret_u16_u8(t0), vreinterpret_u16_u8(t2)));
-        let u2 = vreinterpret_u32_u16(vtrn2_u16(vreinterpret_u16_u8(t0), vreinterpret_u16_u8(t2)));
-        let u1 = vreinterpret_u32_u16(vtrn1_u16(vreinterpret_u16_u8(t1), vreinterpret_u16_u8(t3)));
-        let u3 = vreinterpret_u32_u16(vtrn2_u16(vreinterpret_u16_u8(t1), vreinterpret_u16_u8(t3)));
-        let u4 = vreinterpret_u32_u16(vtrn1_u16(vreinterpret_u16_u8(t4), vreinterpret_u16_u8(t6)));
-        let u6 = vreinterpret_u32_u16(vtrn2_u16(vreinterpret_u16_u8(t4), vreinterpret_u16_u8(t6)));
-        let u5 = vreinterpret_u32_u16(vtrn1_u16(vreinterpret_u16_u8(t5), vreinterpret_u16_u8(t7)));
-        let u7 = vreinterpret_u32_u16(vtrn2_u16(vreinterpret_u16_u8(t5), vreinterpret_u16_u8(t7)));
+    /// Loads two 8x8 blocks (`top_base + r*stride`, `bot_base + r*stride`) into the low and
+    /// high 64-bit halves of 8 128-bit NEON registers.
+    #[inline]
+    #[target_feature(enable = "neon")]
+    unsafe fn load_two_8x8(top_base: *const u8, bot_base: *const u8, stride: usize) -> [uint8x16_t; 8] {
+        // SAFETY: caller guarantees 8 rows at `top_base` and `bot_base` with >= 8 readable bytes each.
+        unsafe {
+            [
+                vcombine_u8(load8_ptr(top_base), load8_ptr(bot_base)),
+                vcombine_u8(load8_ptr(top_base.add(stride)), load8_ptr(bot_base.add(stride))),
+                vcombine_u8(load8_ptr(top_base.add(2 * stride)), load8_ptr(bot_base.add(2 * stride))),
+                vcombine_u8(load8_ptr(top_base.add(3 * stride)), load8_ptr(bot_base.add(3 * stride))),
+                vcombine_u8(load8_ptr(top_base.add(4 * stride)), load8_ptr(bot_base.add(4 * stride))),
+                vcombine_u8(load8_ptr(top_base.add(5 * stride)), load8_ptr(bot_base.add(5 * stride))),
+                vcombine_u8(load8_ptr(top_base.add(6 * stride)), load8_ptr(bot_base.add(6 * stride))),
+                vcombine_u8(load8_ptr(top_base.add(7 * stride)), load8_ptr(bot_base.add(7 * stride))),
+            ]
+        }
+    }
 
-        // Stage 3: 32-bit interleave pairs
+    /// Stores two 8x8 blocks from the low and high 64-bit halves of 8 128-bit NEON registers.
+    #[inline]
+    #[target_feature(enable = "neon")]
+    unsafe fn store_two_8x8(top_base: *mut u8, bot_base: *mut u8, stride: usize, rows: [uint8x16_t; 8]) {
+        // SAFETY: caller guarantees 8 rows at `top_base` and `bot_base` with >= 8 writable bytes each.
+        unsafe {
+            for (r, &row) in rows.iter().enumerate() {
+                store8_ptr(top_base.add(r * stride), vget_low_u8(row));
+                store8_ptr(bot_base.add(r * stride), vget_high_u8(row));
+            }
+        }
+    }
+
+    /// Transposes two independent 8x8 byte matrices packed in the low 64 bits (block A)
+    /// and high 64 bits (block B) of 8 128-bit NEON registers (24 Q-reg `trn` ops total).
+    /// Because transpose is an involution, applying it again restores the row layout.
+    #[inline]
+    #[target_feature(enable = "neon")]
+    fn transpose_two_8x8(r: [uint8x16_t; 8]) -> [uint8x16_t; 8] {
+        // Stage 1: 8-bit interleave (stays strictly within each 64-bit half).
+        let t0 = vtrn1q_u8(r[0], r[1]);
+        let t1 = vtrn2q_u8(r[0], r[1]);
+        let t2 = vtrn1q_u8(r[2], r[3]);
+        let t3 = vtrn2q_u8(r[2], r[3]);
+        let t4 = vtrn1q_u8(r[4], r[5]);
+        let t5 = vtrn2q_u8(r[4], r[5]);
+        let t6 = vtrn1q_u8(r[6], r[7]);
+        let t7 = vtrn2q_u8(r[6], r[7]);
+
+        // Stage 2: 16-bit interleave (stays strictly within each 64-bit half).
+        let u0 = vreinterpretq_u32_u16(vtrn1q_u16(vreinterpretq_u16_u8(t0), vreinterpretq_u16_u8(t2)));
+        let u2 = vreinterpretq_u32_u16(vtrn2q_u16(vreinterpretq_u16_u8(t0), vreinterpretq_u16_u8(t2)));
+        let u1 = vreinterpretq_u32_u16(vtrn1q_u16(vreinterpretq_u16_u8(t1), vreinterpretq_u16_u8(t3)));
+        let u3 = vreinterpretq_u32_u16(vtrn2q_u16(vreinterpretq_u16_u8(t1), vreinterpretq_u16_u8(t3)));
+        let u4 = vreinterpretq_u32_u16(vtrn1q_u16(vreinterpretq_u16_u8(t4), vreinterpretq_u16_u8(t6)));
+        let u6 = vreinterpretq_u32_u16(vtrn2q_u16(vreinterpretq_u16_u8(t4), vreinterpretq_u16_u8(t6)));
+        let u5 = vreinterpretq_u32_u16(vtrn1q_u16(vreinterpretq_u16_u8(t5), vreinterpretq_u16_u8(t7)));
+        let u7 = vreinterpretq_u32_u16(vtrn2q_u16(vreinterpretq_u16_u8(t5), vreinterpretq_u16_u8(t7)));
+
+        // Stage 3: 32-bit interleave (stays strictly within each 64-bit half).
         [
-            vreinterpret_u8_u32(vtrn1_u32(u0, u4)),
-            vreinterpret_u8_u32(vtrn1_u32(u1, u5)),
-            vreinterpret_u8_u32(vtrn1_u32(u2, u6)),
-            vreinterpret_u8_u32(vtrn1_u32(u3, u7)),
-            vreinterpret_u8_u32(vtrn2_u32(u0, u4)),
-            vreinterpret_u8_u32(vtrn2_u32(u1, u5)),
-            vreinterpret_u8_u32(vtrn2_u32(u2, u6)),
-            vreinterpret_u8_u32(vtrn2_u32(u3, u7)),
+            vreinterpretq_u8_u32(vtrn1q_u32(u0, u4)),
+            vreinterpretq_u8_u32(vtrn1q_u32(u1, u5)),
+            vreinterpretq_u8_u32(vtrn1q_u32(u2, u6)),
+            vreinterpretq_u8_u32(vtrn1q_u32(u3, u7)),
+            vreinterpretq_u8_u32(vtrn2q_u32(u0, u4)),
+            vreinterpretq_u8_u32(vtrn2q_u32(u1, u5)),
+            vreinterpretq_u8_u32(vtrn2q_u32(u2, u6)),
+            vreinterpretq_u8_u32(vtrn2q_u32(u3, u7)),
         ]
     }
 
@@ -343,16 +497,15 @@ mod neon {
         Some((np0, nq0))
     }
 
-    /// Core 16-wide normal filter (both `is_mb = true` 6-tap/2-tap and `is_mb = false` 4-tap/2-tap).
+    /// Core 16-wide normal filter (both `IS_MB = true` 6-tap/2-tap and `IS_MB = false` 4-tap/2-tap).
     /// Returns `true` if any lane passed the filter mask and modified `v`.
     #[inline]
     #[target_feature(enable = "neon")]
-    fn normal_core(
+    fn normal_core<const IS_MB: bool>(
         v: &mut [uint8x16_t; 8], // [p3, p2, p1, p0, q0, q1, q2, q3]
         thresh: u8,
         ithresh: u8,
         hev_thresh: u8,
-        is_mb: bool,
     ) -> bool {
         let p3 = v[0];
         let p2 = v[1];
@@ -388,7 +541,7 @@ mod neon {
         let sq1 = vreinterpretq_s8_u8(veorq_u8(q1, sign));
 
         let t = vqsubq_s8(sq0, sp0);
-        if !is_mb {
+        if !IS_MB {
             // Subblock filter: HEV lanes run `do_filter2` (with `p1 - q1`), non-HEV lanes run `do_filter4` (without `p1 - q1`).
             let dp1q1 = vandq_s8(vqsubq_s8(sp1, sq1), hev_s);
             let a = vandq_s8(vqaddq_s8(vqaddq_s8(vqaddq_s8(dp1q1, t), t), t), mask_s);
@@ -449,148 +602,279 @@ mod neon {
 
     #[target_feature(enable = "neon")]
     pub fn hfilter16_simple(plane: &mut [u8], pos: usize, stride: usize, thresh: u8) {
-        let p1 = load16(&plane[pos - 2 * stride..]);
-        let p0 = load16(&plane[pos - stride..]);
-        let q0 = load16(&plane[pos..]);
-        let q1 = load16(&plane[pos + stride..]);
-        if let Some((np0, nq0)) = simple_core(p1, p0, q0, q1, thresh) {
-            store16(&mut plane[pos - stride..], np0);
-            store16(&mut plane[pos..], nq0);
+        let two_s = stride.checked_mul(2).expect("stride overflow");
+        let end = pos
+            .checked_add(stride)
+            .and_then(|v| v.checked_add(16))
+            .expect("bounds overflow");
+        assert!(pos >= two_s && end <= plane.len());
+        let ptr = plane.as_mut_ptr();
+        // SAFETY: asserted `pos >= 2 * stride` and `pos + stride + 16 <= plane.len()`.
+        unsafe {
+            let p1 = load16_ptr(ptr.add(pos - two_s));
+            let p0 = load16_ptr(ptr.add(pos - stride));
+            let q0 = load16_ptr(ptr.add(pos));
+            let q1 = load16_ptr(ptr.add(pos + stride));
+            if let Some((np0, nq0)) = simple_core(p1, p0, q0, q1, thresh) {
+                store16_ptr(ptr.add(pos - stride), np0);
+                store16_ptr(ptr.add(pos), nq0);
+            }
         }
     }
 
     #[target_feature(enable = "neon")]
     pub fn vfilter16_simple(plane: &mut [u8], pos: usize, stride: usize, thresh: u8) {
-        // Load 16 rows x 4 cols `[p1, p0, q0, q1]` cleanly into 4 u8x16 vectors.
-        let mut p1_a = [0u8; 16];
-        let mut p0_a = [0u8; 16];
-        let mut q0_a = [0u8; 16];
-        let mut q1_a = [0u8; 16];
-        for r in 0..16 {
-            let base = pos + r * stride - 2;
-            p1_a[r] = plane[base];
-            p0_a[r] = plane[base + 1];
-            q0_a[r] = plane[base + 2];
-            q1_a[r] = plane[base + 3];
-        }
-        if let Some((np0, nq0)) = simple_core(load16(&p1_a), load16(&p0_a), load16(&q0_a), load16(&q1_a), thresh) {
-            store16(&mut p0_a, np0);
-            store16(&mut q0_a, nq0);
-            for r in 0..16 {
-                let base = pos + r * stride;
-                plane[base - 1] = p0_a[r];
-                plane[base] = q0_a[r];
+        let end = pos
+            .checked_add(stride.checked_mul(15).expect("stride overflow"))
+            .and_then(|v| v.checked_add(2))
+            .expect("bounds overflow");
+        assert!(pos >= 2 && end <= plane.len());
+        let ptr = plane.as_mut_ptr();
+        // SAFETY: asserted `pos >= 2` and `pos + 15 * stride + 2 <= plane.len()`.
+        unsafe {
+            let p0_base = ptr.add(pos - 2);
+            let g0 = load_group4_ptr(p0_base, stride);
+            let g1 = load_group4_ptr(p0_base.add(4 * stride), stride);
+            let g2 = load_group4_ptr(p0_base.add(8 * stride), stride);
+            let g3 = load_group4_ptr(p0_base.add(12 * stride), stride);
+
+            let e01 = vuzp1q_u8(g0, g1);
+            let o01 = vuzp2q_u8(g0, g1);
+            let e23 = vuzp1q_u8(g2, g3);
+            let o23 = vuzp2q_u8(g2, g3);
+            let p1 = vuzp1q_u8(e01, e23);
+            let q0 = vuzp2q_u8(e01, e23);
+            let p0 = vuzp1q_u8(o01, o23);
+            let q1 = vuzp2q_u8(o01, o23);
+
+            if let Some((np0, nq0)) = simple_core(p1, p0, q0, q1, thresh) {
+                let lo = vreinterpretq_u16_u8(vzip1q_u8(np0, nq0));
+                let hi = vreinterpretq_u16_u8(vzip2q_u8(np0, nq0));
+                let lo_vals = [
+                    vgetq_lane_u16::<0>(lo),
+                    vgetq_lane_u16::<1>(lo),
+                    vgetq_lane_u16::<2>(lo),
+                    vgetq_lane_u16::<3>(lo),
+                    vgetq_lane_u16::<4>(lo),
+                    vgetq_lane_u16::<5>(lo),
+                    vgetq_lane_u16::<6>(lo),
+                    vgetq_lane_u16::<7>(lo),
+                ];
+                let hi_vals = [
+                    vgetq_lane_u16::<0>(hi),
+                    vgetq_lane_u16::<1>(hi),
+                    vgetq_lane_u16::<2>(hi),
+                    vgetq_lane_u16::<3>(hi),
+                    vgetq_lane_u16::<4>(hi),
+                    vgetq_lane_u16::<5>(hi),
+                    vgetq_lane_u16::<6>(hi),
+                    vgetq_lane_u16::<7>(hi),
+                ];
+                let dst0 = ptr.add(pos - 1);
+                let dst8 = dst0.add(8 * stride);
+                for r in 0..8 {
+                    core::ptr::write_unaligned(dst0.add(r * stride) as *mut u16, lo_vals[r]);
+                    core::ptr::write_unaligned(dst8.add(r * stride) as *mut u16, hi_vals[r]);
+                }
             }
         }
     }
 
     #[target_feature(enable = "neon")]
-    pub fn hfilter16_normal(
+    pub fn hfilter16_normal<const IS_MB: bool>(
         plane: &mut [u8],
         pos: usize,
         stride: usize,
         thresh: u8,
         ithresh: u8,
         hev_thresh: u8,
-        is_mb: bool,
     ) {
-        let mut v = [
-            load16(&plane[pos - 4 * stride..]),
-            load16(&plane[pos - 3 * stride..]),
-            load16(&plane[pos - 2 * stride..]),
-            load16(&plane[pos - stride..]),
-            load16(&plane[pos..]),
-            load16(&plane[pos + stride..]),
-            load16(&plane[pos + 2 * stride..]),
-            load16(&plane[pos + 3 * stride..]),
-        ];
-        if normal_core(&mut v, thresh, ithresh, hev_thresh, is_mb) {
-            if is_mb {
-                store16(&mut plane[pos - 3 * stride..], v[1]);
-                store16(&mut plane[pos + 2 * stride..], v[6]);
+        let four_s = stride.checked_mul(4).expect("stride overflow");
+        let end = pos
+            .checked_add(stride.checked_mul(3).expect("stride overflow"))
+            .and_then(|v| v.checked_add(16))
+            .expect("bounds overflow");
+        assert!(pos >= four_s && end <= plane.len());
+        let ptr = plane.as_mut_ptr();
+        // SAFETY: asserted `pos >= 4 * stride` and `pos + 3 * stride + 16 <= plane.len()`.
+        unsafe {
+            let mut v = [
+                load16_ptr(ptr.add(pos - four_s)),
+                load16_ptr(ptr.add(pos - 3 * stride)),
+                load16_ptr(ptr.add(pos - 2 * stride)),
+                load16_ptr(ptr.add(pos - stride)),
+                load16_ptr(ptr.add(pos)),
+                load16_ptr(ptr.add(pos + stride)),
+                load16_ptr(ptr.add(pos + 2 * stride)),
+                load16_ptr(ptr.add(pos + 3 * stride)),
+            ];
+            if normal_core::<IS_MB>(&mut v, thresh, ithresh, hev_thresh) {
+                if IS_MB {
+                    store16_ptr(ptr.add(pos - 3 * stride), v[1]);
+                    store16_ptr(ptr.add(pos + 2 * stride), v[6]);
+                }
+                store16_ptr(ptr.add(pos - 2 * stride), v[2]);
+                store16_ptr(ptr.add(pos - stride), v[3]);
+                store16_ptr(ptr.add(pos), v[4]);
+                store16_ptr(ptr.add(pos + stride), v[5]);
             }
-            store16(&mut plane[pos - 2 * stride..], v[2]);
-            store16(&mut plane[pos - stride..], v[3]);
-            store16(&mut plane[pos..], v[4]);
-            store16(&mut plane[pos + stride..], v[5]);
         }
     }
 
     #[target_feature(enable = "neon")]
-    pub fn vfilter16_normal(
+    pub fn hfilter16i_sub(plane: &mut [u8], y_base: usize, stride: usize, thresh: u8, ithresh: u8, hev_thresh: u8) {
+        let end = y_base
+            .checked_add(stride.checked_mul(15).expect("stride overflow"))
+            .and_then(|v| v.checked_add(16))
+            .expect("bounds overflow");
+        assert!(end <= plane.len());
+        // SAFETY: asserted `y_base + 15 * stride + 16 <= plane.len()`.
+        unsafe {
+            let base = plane.as_mut_ptr().add(y_base);
+            let mut v = [
+                load16_ptr(base),
+                load16_ptr(base.add(stride)),
+                load16_ptr(base.add(2 * stride)),
+                load16_ptr(base.add(3 * stride)),
+                load16_ptr(base.add(4 * stride)),
+                load16_ptr(base.add(5 * stride)),
+                load16_ptr(base.add(6 * stride)),
+                load16_ptr(base.add(7 * stride)),
+            ];
+            // Edge 1 (row 4): modifies rows 2, 3, 4, 5. Rows 4..8 carry directly into edge 2.
+            if normal_core::<false>(&mut v, thresh, ithresh, hev_thresh) {
+                store16_ptr(base.add(2 * stride), v[2]);
+                store16_ptr(base.add(3 * stride), v[3]);
+                store16_ptr(base.add(4 * stride), v[4]);
+                store16_ptr(base.add(5 * stride), v[5]);
+            }
+            // Edge 2 (row 8): modifies rows 6, 7, 8, 9. Rows 8..12 carry directly into edge 3.
+            v = [
+                v[4],
+                v[5],
+                v[6],
+                v[7],
+                load16_ptr(base.add(8 * stride)),
+                load16_ptr(base.add(9 * stride)),
+                load16_ptr(base.add(10 * stride)),
+                load16_ptr(base.add(11 * stride)),
+            ];
+            if normal_core::<false>(&mut v, thresh, ithresh, hev_thresh) {
+                store16_ptr(base.add(6 * stride), v[2]);
+                store16_ptr(base.add(7 * stride), v[3]);
+                store16_ptr(base.add(8 * stride), v[4]);
+                store16_ptr(base.add(9 * stride), v[5]);
+            }
+            // Edge 3 (row 12): modifies rows 10, 11, 12, 13.
+            v = [
+                v[4],
+                v[5],
+                v[6],
+                v[7],
+                load16_ptr(base.add(12 * stride)),
+                load16_ptr(base.add(13 * stride)),
+                load16_ptr(base.add(14 * stride)),
+                load16_ptr(base.add(15 * stride)),
+            ];
+            if normal_core::<false>(&mut v, thresh, ithresh, hev_thresh) {
+                store16_ptr(base.add(10 * stride), v[2]);
+                store16_ptr(base.add(11 * stride), v[3]);
+                store16_ptr(base.add(12 * stride), v[4]);
+                store16_ptr(base.add(13 * stride), v[5]);
+            }
+        }
+    }
+
+    #[target_feature(enable = "neon")]
+    pub fn vfilter16_normal<const IS_MB: bool>(
         plane: &mut [u8],
         pos: usize,
         stride: usize,
         thresh: u8,
         ithresh: u8,
         hev_thresh: u8,
-        is_mb: bool,
     ) {
-        let top_rows = [
-            load8(&plane[pos - 4..]),
-            load8(&plane[pos + stride - 4..]),
-            load8(&plane[pos + 2 * stride - 4..]),
-            load8(&plane[pos + 3 * stride - 4..]),
-            load8(&plane[pos + 4 * stride - 4..]),
-            load8(&plane[pos + 5 * stride - 4..]),
-            load8(&plane[pos + 6 * stride - 4..]),
-            load8(&plane[pos + 7 * stride - 4..]),
-        ];
-        let bot_rows = [
-            load8(&plane[pos + 8 * stride - 4..]),
-            load8(&plane[pos + 9 * stride - 4..]),
-            load8(&plane[pos + 10 * stride - 4..]),
-            load8(&plane[pos + 11 * stride - 4..]),
-            load8(&plane[pos + 12 * stride - 4..]),
-            load8(&plane[pos + 13 * stride - 4..]),
-            load8(&plane[pos + 14 * stride - 4..]),
-            load8(&plane[pos + 15 * stride - 4..]),
-        ];
-        let top_t = transpose_8x8(top_rows);
-        let bot_t = transpose_8x8(bot_rows);
-        let mut v = [
-            vcombine_u8(top_t[0], bot_t[0]),
-            vcombine_u8(top_t[1], bot_t[1]),
-            vcombine_u8(top_t[2], bot_t[2]),
-            vcombine_u8(top_t[3], bot_t[3]),
-            vcombine_u8(top_t[4], bot_t[4]),
-            vcombine_u8(top_t[5], bot_t[5]),
-            vcombine_u8(top_t[6], bot_t[6]),
-            vcombine_u8(top_t[7], bot_t[7]),
-        ];
-        if normal_core(&mut v, thresh, ithresh, hev_thresh, is_mb) {
-            let out_top = transpose_8x8([
-                vget_low_u8(v[0]),
-                vget_low_u8(v[1]),
-                vget_low_u8(v[2]),
-                vget_low_u8(v[3]),
-                vget_low_u8(v[4]),
-                vget_low_u8(v[5]),
-                vget_low_u8(v[6]),
-                vget_low_u8(v[7]),
-            ]);
-            let out_bot = transpose_8x8([
-                vget_high_u8(v[0]),
-                vget_high_u8(v[1]),
-                vget_high_u8(v[2]),
-                vget_high_u8(v[3]),
-                vget_high_u8(v[4]),
-                vget_high_u8(v[5]),
-                vget_high_u8(v[6]),
-                vget_high_u8(v[7]),
-            ]);
-            for (r, &row) in out_top.iter().enumerate() {
-                store8(&mut plane[pos + r * stride - 4..], row);
+        let end = pos
+            .checked_add(stride.checked_mul(15).expect("stride overflow"))
+            .and_then(|v| v.checked_add(4))
+            .expect("bounds overflow");
+        assert!(pos >= 4 && end <= plane.len());
+        // SAFETY: asserted `pos >= 4` and `pos + 15 * stride + 4 <= plane.len()`.
+        unsafe {
+            let top = plane.as_mut_ptr().add(pos - 4);
+            let bot = top.add(8 * stride);
+            let mut v = transpose_two_8x8(load_two_8x8(top, bot, stride));
+            if normal_core::<IS_MB>(&mut v, thresh, ithresh, hev_thresh) {
+                let rows = transpose_two_8x8(v);
+                store_two_8x8(top, bot, stride, rows);
             }
-            for (r, &row) in out_bot.iter().enumerate() {
-                store8(&mut plane[pos + (r + 8) * stride - 4..], row);
+        }
+    }
+
+    #[target_feature(enable = "neon")]
+    pub fn vfilter16i_sub(plane: &mut [u8], y_base: usize, stride: usize, thresh: u8, ithresh: u8, hev_thresh: u8) {
+        let end = y_base
+            .checked_add(stride.checked_mul(15).expect("stride overflow"))
+            .and_then(|v| v.checked_add(16))
+            .expect("bounds overflow");
+        assert!(end <= plane.len());
+        // SAFETY: asserted `y_base + 15 * stride + 16 <= plane.len()`.
+        unsafe {
+            let top_l = plane.as_mut_ptr().add(y_base);
+            let bot_l = top_l.add(8 * stride);
+            let top_r = top_l.add(8);
+            let bot_r = bot_l.add(8);
+
+            // Edge 1 (col 4): load cols 0..8 once, transpose, filter cols 2..6.
+            let mut left = transpose_two_8x8(load_two_8x8(top_l, bot_l, stride));
+            let m1 = normal_core::<false>(&mut left, thresh, ithresh, hev_thresh);
+
+            // Load cols 8..16 once, transpose.
+            let right_in = transpose_two_8x8(load_two_8x8(top_r, bot_r, stride));
+
+            // Edge 2 (col 8): combine post-edge-1 cols 4..8 with cols 8..12, filter cols 6..10.
+            let mut mid = [
+                left[4],
+                left[5],
+                left[6],
+                left[7],
+                right_in[0],
+                right_in[1],
+                right_in[2],
+                right_in[3],
+            ];
+            let m2 = normal_core::<false>(&mut mid, thresh, ithresh, hev_thresh);
+
+            // Cols 0..8 are final (`mid[0], mid[1]` = cols 4..6 are untouched by edge 2).
+            if m1 || m2 {
+                let left_out = transpose_two_8x8([left[0], left[1], left[2], left[3], mid[0], mid[1], mid[2], mid[3]]);
+                store_two_8x8(top_l, bot_l, stride, left_out);
+            }
+
+            // Edge 3 (col 12): combine post-edge-2 cols 8..12 with cols 12..16, filter cols 10..14.
+            let mut right = [
+                mid[4],
+                mid[5],
+                mid[6],
+                mid[7],
+                right_in[4],
+                right_in[5],
+                right_in[6],
+                right_in[7],
+            ];
+            let m3 = normal_core::<false>(&mut right, thresh, ithresh, hev_thresh);
+
+            // Cols 8..16 are final (`right[0], right[1]` = cols 8..10 are untouched by edge 3).
+            if m2 || m3 {
+                let right_out = transpose_two_8x8(right);
+                store_two_8x8(top_r, bot_r, stride, right_out);
             }
         }
     }
 
     #[allow(clippy::too_many_arguments)]
     #[target_feature(enable = "neon")]
-    pub fn hfilter8uv_normal(
+    pub fn hfilter8uv_normal<const IS_MB: bool>(
         u_plane: &mut [u8],
         v_plane: &mut [u8],
         pos: usize,
@@ -598,39 +882,49 @@ mod neon {
         thresh: u8,
         ithresh: u8,
         hev_thresh: u8,
-        is_mb: bool,
     ) {
-        let mut v = [
-            vcombine_u8(load8(&u_plane[pos - 4 * stride..]), load8(&v_plane[pos - 4 * stride..])),
-            vcombine_u8(load8(&u_plane[pos - 3 * stride..]), load8(&v_plane[pos - 3 * stride..])),
-            vcombine_u8(load8(&u_plane[pos - 2 * stride..]), load8(&v_plane[pos - 2 * stride..])),
-            vcombine_u8(load8(&u_plane[pos - stride..]), load8(&v_plane[pos - stride..])),
-            vcombine_u8(load8(&u_plane[pos..]), load8(&v_plane[pos..])),
-            vcombine_u8(load8(&u_plane[pos + stride..]), load8(&v_plane[pos + stride..])),
-            vcombine_u8(load8(&u_plane[pos + 2 * stride..]), load8(&v_plane[pos + 2 * stride..])),
-            vcombine_u8(load8(&u_plane[pos + 3 * stride..]), load8(&v_plane[pos + 3 * stride..])),
-        ];
-        if normal_core(&mut v, thresh, ithresh, hev_thresh, is_mb) {
-            if is_mb {
-                store8(&mut u_plane[pos - 3 * stride..], vget_low_u8(v[1]));
-                store8(&mut v_plane[pos - 3 * stride..], vget_high_u8(v[1]));
-                store8(&mut u_plane[pos + 2 * stride..], vget_low_u8(v[6]));
-                store8(&mut v_plane[pos + 2 * stride..], vget_high_u8(v[6]));
+        let four_s = stride.checked_mul(4).expect("stride overflow");
+        let end = pos
+            .checked_add(stride.checked_mul(3).expect("stride overflow"))
+            .and_then(|v| v.checked_add(8))
+            .expect("bounds overflow");
+        assert!(pos >= four_s && end <= u_plane.len() && end <= v_plane.len());
+        let up = u_plane.as_mut_ptr();
+        let vp = v_plane.as_mut_ptr();
+        // SAFETY: asserted `pos >= 4 * stride` and `pos + 3 * stride + 8 <= {u,v}_plane.len()`.
+        unsafe {
+            let mut v = [
+                vcombine_u8(load8_ptr(up.add(pos - four_s)), load8_ptr(vp.add(pos - four_s))),
+                vcombine_u8(load8_ptr(up.add(pos - 3 * stride)), load8_ptr(vp.add(pos - 3 * stride))),
+                vcombine_u8(load8_ptr(up.add(pos - 2 * stride)), load8_ptr(vp.add(pos - 2 * stride))),
+                vcombine_u8(load8_ptr(up.add(pos - stride)), load8_ptr(vp.add(pos - stride))),
+                vcombine_u8(load8_ptr(up.add(pos)), load8_ptr(vp.add(pos))),
+                vcombine_u8(load8_ptr(up.add(pos + stride)), load8_ptr(vp.add(pos + stride))),
+                vcombine_u8(load8_ptr(up.add(pos + 2 * stride)), load8_ptr(vp.add(pos + 2 * stride))),
+                vcombine_u8(load8_ptr(up.add(pos + 3 * stride)), load8_ptr(vp.add(pos + 3 * stride))),
+            ];
+            if normal_core::<IS_MB>(&mut v, thresh, ithresh, hev_thresh) {
+                if IS_MB {
+                    store8_ptr(up.add(pos - 3 * stride), vget_low_u8(v[1]));
+                    store8_ptr(vp.add(pos - 3 * stride), vget_high_u8(v[1]));
+                    store8_ptr(up.add(pos + 2 * stride), vget_low_u8(v[6]));
+                    store8_ptr(vp.add(pos + 2 * stride), vget_high_u8(v[6]));
+                }
+                store8_ptr(up.add(pos - 2 * stride), vget_low_u8(v[2]));
+                store8_ptr(vp.add(pos - 2 * stride), vget_high_u8(v[2]));
+                store8_ptr(up.add(pos - stride), vget_low_u8(v[3]));
+                store8_ptr(vp.add(pos - stride), vget_high_u8(v[3]));
+                store8_ptr(up.add(pos), vget_low_u8(v[4]));
+                store8_ptr(vp.add(pos), vget_high_u8(v[4]));
+                store8_ptr(up.add(pos + stride), vget_low_u8(v[5]));
+                store8_ptr(vp.add(pos + stride), vget_high_u8(v[5]));
             }
-            store8(&mut u_plane[pos - 2 * stride..], vget_low_u8(v[2]));
-            store8(&mut v_plane[pos - 2 * stride..], vget_high_u8(v[2]));
-            store8(&mut u_plane[pos - stride..], vget_low_u8(v[3]));
-            store8(&mut v_plane[pos - stride..], vget_high_u8(v[3]));
-            store8(&mut u_plane[pos..], vget_low_u8(v[4]));
-            store8(&mut v_plane[pos..], vget_high_u8(v[4]));
-            store8(&mut u_plane[pos + stride..], vget_low_u8(v[5]));
-            store8(&mut v_plane[pos + stride..], vget_high_u8(v[5]));
         }
     }
 
     #[allow(clippy::too_many_arguments)]
     #[target_feature(enable = "neon")]
-    pub fn vfilter8uv_normal(
+    pub fn vfilter8uv_normal<const IS_MB: bool>(
         u_plane: &mut [u8],
         v_plane: &mut [u8],
         pos: usize,
@@ -638,66 +932,20 @@ mod neon {
         thresh: u8,
         ithresh: u8,
         hev_thresh: u8,
-        is_mb: bool,
     ) {
-        let u_rows = [
-            load8(&u_plane[pos - 4..]),
-            load8(&u_plane[pos + stride - 4..]),
-            load8(&u_plane[pos + 2 * stride - 4..]),
-            load8(&u_plane[pos + 3 * stride - 4..]),
-            load8(&u_plane[pos + 4 * stride - 4..]),
-            load8(&u_plane[pos + 5 * stride - 4..]),
-            load8(&u_plane[pos + 6 * stride - 4..]),
-            load8(&u_plane[pos + 7 * stride - 4..]),
-        ];
-        let v_rows = [
-            load8(&v_plane[pos - 4..]),
-            load8(&v_plane[pos + stride - 4..]),
-            load8(&v_plane[pos + 2 * stride - 4..]),
-            load8(&v_plane[pos + 3 * stride - 4..]),
-            load8(&v_plane[pos + 4 * stride - 4..]),
-            load8(&v_plane[pos + 5 * stride - 4..]),
-            load8(&v_plane[pos + 6 * stride - 4..]),
-            load8(&v_plane[pos + 7 * stride - 4..]),
-        ];
-        let ut = transpose_8x8(u_rows);
-        let vt = transpose_8x8(v_rows);
-        let mut v = [
-            vcombine_u8(ut[0], vt[0]),
-            vcombine_u8(ut[1], vt[1]),
-            vcombine_u8(ut[2], vt[2]),
-            vcombine_u8(ut[3], vt[3]),
-            vcombine_u8(ut[4], vt[4]),
-            vcombine_u8(ut[5], vt[5]),
-            vcombine_u8(ut[6], vt[6]),
-            vcombine_u8(ut[7], vt[7]),
-        ];
-        if normal_core(&mut v, thresh, ithresh, hev_thresh, is_mb) {
-            let out_u = transpose_8x8([
-                vget_low_u8(v[0]),
-                vget_low_u8(v[1]),
-                vget_low_u8(v[2]),
-                vget_low_u8(v[3]),
-                vget_low_u8(v[4]),
-                vget_low_u8(v[5]),
-                vget_low_u8(v[6]),
-                vget_low_u8(v[7]),
-            ]);
-            let out_v = transpose_8x8([
-                vget_high_u8(v[0]),
-                vget_high_u8(v[1]),
-                vget_high_u8(v[2]),
-                vget_high_u8(v[3]),
-                vget_high_u8(v[4]),
-                vget_high_u8(v[5]),
-                vget_high_u8(v[6]),
-                vget_high_u8(v[7]),
-            ]);
-            for (r, &row) in out_u.iter().enumerate() {
-                store8(&mut u_plane[pos + r * stride - 4..], row);
-            }
-            for (r, &row) in out_v.iter().enumerate() {
-                store8(&mut v_plane[pos + r * stride - 4..], row);
+        let end = pos
+            .checked_add(stride.checked_mul(7).expect("stride overflow"))
+            .and_then(|v| v.checked_add(4))
+            .expect("bounds overflow");
+        assert!(pos >= 4 && end <= u_plane.len() && end <= v_plane.len());
+        // SAFETY: asserted `pos >= 4` and `pos + 7 * stride + 4 <= {u,v}_plane.len()`.
+        unsafe {
+            let up = u_plane.as_mut_ptr().add(pos - 4);
+            let vp = v_plane.as_mut_ptr().add(pos - 4);
+            let mut v = transpose_two_8x8(load_two_8x8(up, vp, stride));
+            if normal_core::<IS_MB>(&mut v, thresh, ithresh, hev_thresh) {
+                let rows = transpose_two_8x8(v);
+                store_two_8x8(up, vp, stride, rows);
             }
         }
     }
@@ -709,34 +957,60 @@ mod sse2 {
 
     #[inline]
     #[target_feature(enable = "sse2")]
-    fn load16(slice: &[u8]) -> __m128i {
-        assert!(slice.len() >= 16);
-        // SAFETY: asserted `slice.len() >= 16`.
-        unsafe { _mm_loadu_si128(slice.as_ptr() as *const __m128i) }
+    unsafe fn load16_ptr(ptr: *const u8) -> __m128i {
+        // SAFETY: caller guarantees at least 16 readable bytes at `ptr`.
+        unsafe { _mm_loadu_si128(ptr as *const __m128i) }
     }
 
     #[inline]
     #[target_feature(enable = "sse2")]
-    fn store16(slice: &mut [u8], v: __m128i) {
-        assert!(slice.len() >= 16);
-        // SAFETY: asserted `slice.len() >= 16`.
-        unsafe { _mm_storeu_si128(slice.as_mut_ptr() as *mut __m128i, v) }
+    unsafe fn store16_ptr(ptr: *mut u8, v: __m128i) {
+        // SAFETY: caller guarantees at least 16 writable bytes at `ptr`.
+        unsafe { _mm_storeu_si128(ptr as *mut __m128i, v) };
     }
 
     #[inline]
     #[target_feature(enable = "sse2")]
-    fn load8(slice: &[u8]) -> __m128i {
-        assert!(slice.len() >= 8);
-        // SAFETY: asserted `slice.len() >= 8`.
-        unsafe { _mm_loadl_epi64(slice.as_ptr() as *const __m128i) }
+    unsafe fn load8_ptr(ptr: *const u8) -> __m128i {
+        // SAFETY: caller guarantees at least 8 readable bytes at `ptr`.
+        unsafe { _mm_loadl_epi64(ptr as *const __m128i) }
     }
 
     #[inline]
     #[target_feature(enable = "sse2")]
-    fn store8(slice: &mut [u8], v: __m128i) {
-        assert!(slice.len() >= 8);
-        // SAFETY: asserted `slice.len() >= 8`.
-        unsafe { _mm_storel_epi64(slice.as_mut_ptr() as *mut __m128i, v) }
+    unsafe fn store8_ptr(ptr: *mut u8, v: __m128i) {
+        // SAFETY: caller guarantees at least 8 writable bytes at `ptr`.
+        unsafe { _mm_storel_epi64(ptr as *mut __m128i, v) };
+    }
+
+    #[inline]
+    #[target_feature(enable = "sse2")]
+    unsafe fn load_two_8x8(top_base: *const u8, bot_base: *const u8, stride: usize) -> [__m128i; 8] {
+        // SAFETY: caller guarantees 8 rows at `top_base` and `bot_base` with >= 8 readable bytes each.
+        unsafe {
+            [
+                _mm_unpacklo_epi64(load8_ptr(top_base), load8_ptr(bot_base)),
+                _mm_unpacklo_epi64(load8_ptr(top_base.add(stride)), load8_ptr(bot_base.add(stride))),
+                _mm_unpacklo_epi64(load8_ptr(top_base.add(2 * stride)), load8_ptr(bot_base.add(2 * stride))),
+                _mm_unpacklo_epi64(load8_ptr(top_base.add(3 * stride)), load8_ptr(bot_base.add(3 * stride))),
+                _mm_unpacklo_epi64(load8_ptr(top_base.add(4 * stride)), load8_ptr(bot_base.add(4 * stride))),
+                _mm_unpacklo_epi64(load8_ptr(top_base.add(5 * stride)), load8_ptr(bot_base.add(5 * stride))),
+                _mm_unpacklo_epi64(load8_ptr(top_base.add(6 * stride)), load8_ptr(bot_base.add(6 * stride))),
+                _mm_unpacklo_epi64(load8_ptr(top_base.add(7 * stride)), load8_ptr(bot_base.add(7 * stride))),
+            ]
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "sse2")]
+    unsafe fn store_two_8x8(top_base: *mut u8, bot_base: *mut u8, stride: usize, rows: [__m128i; 8]) {
+        // SAFETY: caller guarantees 8 rows at `top_base` and `bot_base` with >= 8 writable bytes each.
+        unsafe {
+            for (r, &row) in rows.iter().enumerate() {
+                store8_ptr(top_base.add(r * stride), row);
+                store8_ptr(bot_base.add(r * stride), _mm_srli_si128::<8>(row));
+            }
+        }
     }
 
     #[inline]
@@ -761,29 +1035,19 @@ mod sse2 {
         _mm_packs_epi16(lo, hi)
     }
 
-    /// Transposes two 8x8 byte blocks stacked in `top` (lanes 0..8) and `bot` (lanes 8..16).
+    /// Transposes two independent 8x8 byte blocks packed in the low 64 bits and high 64 bits
+    /// of `r[0..8]`. Because transpose is an involution, applying it again restores the rows.
     #[inline]
     #[target_feature(enable = "sse2")]
-    fn transpose_two_8x8(top: [__m128i; 8], bot: [__m128i; 8]) -> [__m128i; 8] {
-        // Pack row i: low 8 bytes = top[i], high 8 bytes = bot[i]
-        let r0 = _mm_unpacklo_epi64(top[0], bot[0]);
-        let r1 = _mm_unpacklo_epi64(top[1], bot[1]);
-        let r2 = _mm_unpacklo_epi64(top[2], bot[2]);
-        let r3 = _mm_unpacklo_epi64(top[3], bot[3]);
-        let r4 = _mm_unpacklo_epi64(top[4], bot[4]);
-        let r5 = _mm_unpacklo_epi64(top[5], bot[5]);
-        let r6 = _mm_unpacklo_epi64(top[6], bot[6]);
-        let r7 = _mm_unpacklo_epi64(top[7], bot[7]);
-
-        // Transpose top (low halves) and bot (high halves) independently then combine.
-        let t01l = _mm_unpacklo_epi8(r0, r1);
-        let t23l = _mm_unpacklo_epi8(r2, r3);
-        let t45l = _mm_unpacklo_epi8(r4, r5);
-        let t67l = _mm_unpacklo_epi8(r6, r7);
-        let t01h = _mm_unpackhi_epi8(r0, r1);
-        let t23h = _mm_unpackhi_epi8(r2, r3);
-        let t45h = _mm_unpackhi_epi8(r4, r5);
-        let t67h = _mm_unpackhi_epi8(r6, r7);
+    fn transpose_two_8x8_packed(r: [__m128i; 8]) -> [__m128i; 8] {
+        let t01l = _mm_unpacklo_epi8(r[0], r[1]);
+        let t23l = _mm_unpacklo_epi8(r[2], r[3]);
+        let t45l = _mm_unpacklo_epi8(r[4], r[5]);
+        let t67l = _mm_unpacklo_epi8(r[6], r[7]);
+        let t01h = _mm_unpackhi_epi8(r[0], r[1]);
+        let t23h = _mm_unpackhi_epi8(r[2], r[3]);
+        let t45h = _mm_unpackhi_epi8(r[4], r[5]);
+        let t67h = _mm_unpackhi_epi8(r[6], r[7]);
 
         let u0l = _mm_unpacklo_epi16(t01l, t23l);
         let u1l = _mm_unpackhi_epi16(t01l, t23l);
@@ -847,7 +1111,7 @@ mod sse2 {
 
     #[inline]
     #[target_feature(enable = "sse2")]
-    fn normal_core(v: &mut [__m128i; 8], thresh: u8, ithresh: u8, hev_thresh: u8, is_mb: bool) -> bool {
+    fn normal_core<const IS_MB: bool>(v: &mut [__m128i; 8], thresh: u8, ithresh: u8, hev_thresh: u8) -> bool {
         let p3 = v[0];
         let p2 = v[1];
         let p1 = v[2];
@@ -885,7 +1149,7 @@ mod sse2 {
         let sq1 = _mm_xor_si128(q1, sign);
         let t = _mm_subs_epi8(sq0, sp0);
 
-        if !is_mb {
+        if !IS_MB {
             let dp1q1 = _mm_and_si128(_mm_subs_epi8(sp1, sq1), hev);
             let a = _mm_and_si128(_mm_adds_epi8(_mm_adds_epi8(_mm_adds_epi8(dp1q1, t), t), t), mask);
             let a1 = sra_s8::<3>(_mm_adds_epi8(a, _mm_set1_epi8(4)));
@@ -949,126 +1213,252 @@ mod sse2 {
 
     #[target_feature(enable = "sse2")]
     pub fn hfilter16_simple(plane: &mut [u8], pos: usize, stride: usize, thresh: u8) {
-        let p1 = load16(&plane[pos - 2 * stride..]);
-        let p0 = load16(&plane[pos - stride..]);
-        let q0 = load16(&plane[pos..]);
-        let q1 = load16(&plane[pos + stride..]);
-        if let Some((np0, nq0)) = simple_core(p1, p0, q0, q1, thresh) {
-            store16(&mut plane[pos - stride..], np0);
-            store16(&mut plane[pos..], nq0);
+        let two_s = stride.checked_mul(2).expect("stride overflow");
+        let end = pos
+            .checked_add(stride)
+            .and_then(|v| v.checked_add(16))
+            .expect("bounds overflow");
+        assert!(pos >= two_s && end <= plane.len());
+        let ptr = plane.as_mut_ptr();
+        // SAFETY: asserted `pos >= 2 * stride` and `pos + stride + 16 <= plane.len()`.
+        unsafe {
+            let p1 = load16_ptr(ptr.add(pos - two_s));
+            let p0 = load16_ptr(ptr.add(pos - stride));
+            let q0 = load16_ptr(ptr.add(pos));
+            let q1 = load16_ptr(ptr.add(pos + stride));
+            if let Some((np0, nq0)) = simple_core(p1, p0, q0, q1, thresh) {
+                store16_ptr(ptr.add(pos - stride), np0);
+                store16_ptr(ptr.add(pos), nq0);
+            }
         }
     }
 
     #[target_feature(enable = "sse2")]
     pub fn vfilter16_simple(plane: &mut [u8], pos: usize, stride: usize, thresh: u8) {
+        let end = pos
+            .checked_add(stride.checked_mul(15).expect("stride overflow"))
+            .and_then(|v| v.checked_add(2))
+            .expect("bounds overflow");
+        assert!(pos >= 2 && end <= plane.len());
         let mut p1_a = [0u8; 16];
         let mut p0_a = [0u8; 16];
         let mut q0_a = [0u8; 16];
         let mut q1_a = [0u8; 16];
-        for r in 0..16 {
-            let base = pos + r * stride - 2;
-            p1_a[r] = plane[base];
-            p0_a[r] = plane[base + 1];
-            q0_a[r] = plane[base + 2];
-            q1_a[r] = plane[base + 3];
-        }
-        if let Some((np0, nq0)) = simple_core(load16(&p1_a), load16(&p0_a), load16(&q0_a), load16(&q1_a), thresh) {
-            store16(&mut p0_a, np0);
-            store16(&mut q0_a, nq0);
+        let ptr = plane.as_mut_ptr();
+        // SAFETY: asserted `pos >= 2` and `pos + 15 * stride + 2 <= plane.len()`.
+        unsafe {
             for r in 0..16 {
-                let base = pos + r * stride;
-                plane[base - 1] = p0_a[r];
-                plane[base] = q0_a[r];
+                let p = ptr.add(pos + r * stride - 2);
+                p1_a[r] = *p;
+                p0_a[r] = *p.add(1);
+                q0_a[r] = *p.add(2);
+                q1_a[r] = *p.add(3);
+            }
+            if let Some((np0, nq0)) = simple_core(
+                load16_ptr(p1_a.as_ptr()),
+                load16_ptr(p0_a.as_ptr()),
+                load16_ptr(q0_a.as_ptr()),
+                load16_ptr(q1_a.as_ptr()),
+                thresh,
+            ) {
+                store16_ptr(p0_a.as_mut_ptr(), np0);
+                store16_ptr(q0_a.as_mut_ptr(), nq0);
+                for r in 0..16 {
+                    let p = ptr.add(pos + r * stride - 1);
+                    *p = p0_a[r];
+                    *p.add(1) = q0_a[r];
+                }
             }
         }
     }
 
     #[target_feature(enable = "sse2")]
-    pub fn hfilter16_normal(
+    pub fn hfilter16_normal<const IS_MB: bool>(
         plane: &mut [u8],
         pos: usize,
         stride: usize,
         thresh: u8,
         ithresh: u8,
         hev_thresh: u8,
-        is_mb: bool,
     ) {
-        let mut v = [
-            load16(&plane[pos - 4 * stride..]),
-            load16(&plane[pos - 3 * stride..]),
-            load16(&plane[pos - 2 * stride..]),
-            load16(&plane[pos - stride..]),
-            load16(&plane[pos..]),
-            load16(&plane[pos + stride..]),
-            load16(&plane[pos + 2 * stride..]),
-            load16(&plane[pos + 3 * stride..]),
-        ];
-        if normal_core(&mut v, thresh, ithresh, hev_thresh, is_mb) {
-            if is_mb {
-                store16(&mut plane[pos - 3 * stride..], v[1]);
-                store16(&mut plane[pos + 2 * stride..], v[6]);
-            }
-            store16(&mut plane[pos - 2 * stride..], v[2]);
-            store16(&mut plane[pos - stride..], v[3]);
-            store16(&mut plane[pos..], v[4]);
-            store16(&mut plane[pos + stride..], v[5]);
-        }
-    }
-
-    #[target_feature(enable = "sse2")]
-    pub fn vfilter16_normal(
-        plane: &mut [u8],
-        pos: usize,
-        stride: usize,
-        thresh: u8,
-        ithresh: u8,
-        hev_thresh: u8,
-        is_mb: bool,
-    ) {
-        let top = [
-            load8(&plane[pos - 4..]),
-            load8(&plane[pos + stride - 4..]),
-            load8(&plane[pos + 2 * stride - 4..]),
-            load8(&plane[pos + 3 * stride - 4..]),
-            load8(&plane[pos + 4 * stride - 4..]),
-            load8(&plane[pos + 5 * stride - 4..]),
-            load8(&plane[pos + 6 * stride - 4..]),
-            load8(&plane[pos + 7 * stride - 4..]),
-        ];
-        let bot = [
-            load8(&plane[pos + 8 * stride - 4..]),
-            load8(&plane[pos + 9 * stride - 4..]),
-            load8(&plane[pos + 10 * stride - 4..]),
-            load8(&plane[pos + 11 * stride - 4..]),
-            load8(&plane[pos + 12 * stride - 4..]),
-            load8(&plane[pos + 13 * stride - 4..]),
-            load8(&plane[pos + 14 * stride - 4..]),
-            load8(&plane[pos + 15 * stride - 4..]),
-        ];
-        let mut v = transpose_two_8x8(top, bot);
-        if normal_core(&mut v, thresh, ithresh, hev_thresh, is_mb) {
-            let out_top = [v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]];
-            let out_bot = [
-                _mm_srli_si128::<8>(v[0]),
-                _mm_srli_si128::<8>(v[1]),
-                _mm_srli_si128::<8>(v[2]),
-                _mm_srli_si128::<8>(v[3]),
-                _mm_srli_si128::<8>(v[4]),
-                _mm_srli_si128::<8>(v[5]),
-                _mm_srli_si128::<8>(v[6]),
-                _mm_srli_si128::<8>(v[7]),
+        let four_s = stride.checked_mul(4).expect("stride overflow");
+        let end = pos
+            .checked_add(stride.checked_mul(3).expect("stride overflow"))
+            .and_then(|v| v.checked_add(16))
+            .expect("bounds overflow");
+        assert!(pos >= four_s && end <= plane.len());
+        let ptr = plane.as_mut_ptr();
+        // SAFETY: asserted `pos >= 4 * stride` and `pos + 3 * stride + 16 <= plane.len()`.
+        unsafe {
+            let mut v = [
+                load16_ptr(ptr.add(pos - four_s)),
+                load16_ptr(ptr.add(pos - 3 * stride)),
+                load16_ptr(ptr.add(pos - 2 * stride)),
+                load16_ptr(ptr.add(pos - stride)),
+                load16_ptr(ptr.add(pos)),
+                load16_ptr(ptr.add(pos + stride)),
+                load16_ptr(ptr.add(pos + 2 * stride)),
+                load16_ptr(ptr.add(pos + 3 * stride)),
             ];
-            let rows = transpose_two_8x8(out_top, out_bot);
-            for (r, &row) in rows.iter().enumerate() {
-                store8(&mut plane[pos + r * stride - 4..], row);
-                store8(&mut plane[pos + (r + 8) * stride - 4..], _mm_srli_si128::<8>(row));
+            if normal_core::<IS_MB>(&mut v, thresh, ithresh, hev_thresh) {
+                if IS_MB {
+                    store16_ptr(ptr.add(pos - 3 * stride), v[1]);
+                    store16_ptr(ptr.add(pos + 2 * stride), v[6]);
+                }
+                store16_ptr(ptr.add(pos - 2 * stride), v[2]);
+                store16_ptr(ptr.add(pos - stride), v[3]);
+                store16_ptr(ptr.add(pos), v[4]);
+                store16_ptr(ptr.add(pos + stride), v[5]);
+            }
+        }
+    }
+
+    #[target_feature(enable = "sse2")]
+    pub fn hfilter16i_sub(plane: &mut [u8], y_base: usize, stride: usize, thresh: u8, ithresh: u8, hev_thresh: u8) {
+        let end = y_base
+            .checked_add(stride.checked_mul(15).expect("stride overflow"))
+            .and_then(|v| v.checked_add(16))
+            .expect("bounds overflow");
+        assert!(end <= plane.len());
+        // SAFETY: asserted `y_base + 15 * stride + 16 <= plane.len()`.
+        unsafe {
+            let base = plane.as_mut_ptr().add(y_base);
+            let mut v = [
+                load16_ptr(base),
+                load16_ptr(base.add(stride)),
+                load16_ptr(base.add(2 * stride)),
+                load16_ptr(base.add(3 * stride)),
+                load16_ptr(base.add(4 * stride)),
+                load16_ptr(base.add(5 * stride)),
+                load16_ptr(base.add(6 * stride)),
+                load16_ptr(base.add(7 * stride)),
+            ];
+            if normal_core::<false>(&mut v, thresh, ithresh, hev_thresh) {
+                store16_ptr(base.add(2 * stride), v[2]);
+                store16_ptr(base.add(3 * stride), v[3]);
+                store16_ptr(base.add(4 * stride), v[4]);
+                store16_ptr(base.add(5 * stride), v[5]);
+            }
+            v = [
+                v[4],
+                v[5],
+                v[6],
+                v[7],
+                load16_ptr(base.add(8 * stride)),
+                load16_ptr(base.add(9 * stride)),
+                load16_ptr(base.add(10 * stride)),
+                load16_ptr(base.add(11 * stride)),
+            ];
+            if normal_core::<false>(&mut v, thresh, ithresh, hev_thresh) {
+                store16_ptr(base.add(6 * stride), v[2]);
+                store16_ptr(base.add(7 * stride), v[3]);
+                store16_ptr(base.add(8 * stride), v[4]);
+                store16_ptr(base.add(9 * stride), v[5]);
+            }
+            v = [
+                v[4],
+                v[5],
+                v[6],
+                v[7],
+                load16_ptr(base.add(12 * stride)),
+                load16_ptr(base.add(13 * stride)),
+                load16_ptr(base.add(14 * stride)),
+                load16_ptr(base.add(15 * stride)),
+            ];
+            if normal_core::<false>(&mut v, thresh, ithresh, hev_thresh) {
+                store16_ptr(base.add(10 * stride), v[2]);
+                store16_ptr(base.add(11 * stride), v[3]);
+                store16_ptr(base.add(12 * stride), v[4]);
+                store16_ptr(base.add(13 * stride), v[5]);
+            }
+        }
+    }
+
+    #[target_feature(enable = "sse2")]
+    pub fn vfilter16_normal<const IS_MB: bool>(
+        plane: &mut [u8],
+        pos: usize,
+        stride: usize,
+        thresh: u8,
+        ithresh: u8,
+        hev_thresh: u8,
+    ) {
+        let end = pos
+            .checked_add(stride.checked_mul(15).expect("stride overflow"))
+            .and_then(|v| v.checked_add(4))
+            .expect("bounds overflow");
+        assert!(pos >= 4 && end <= plane.len());
+        // SAFETY: asserted `pos >= 4` and `pos + 15 * stride + 4 <= plane.len()`.
+        unsafe {
+            let top = plane.as_mut_ptr().add(pos - 4);
+            let bot = top.add(8 * stride);
+            let mut v = transpose_two_8x8_packed(load_two_8x8(top, bot, stride));
+            if normal_core::<IS_MB>(&mut v, thresh, ithresh, hev_thresh) {
+                let rows = transpose_two_8x8_packed(v);
+                store_two_8x8(top, bot, stride, rows);
+            }
+        }
+    }
+
+    #[target_feature(enable = "sse2")]
+    pub fn vfilter16i_sub(plane: &mut [u8], y_base: usize, stride: usize, thresh: u8, ithresh: u8, hev_thresh: u8) {
+        let end = y_base
+            .checked_add(stride.checked_mul(15).expect("stride overflow"))
+            .and_then(|v| v.checked_add(16))
+            .expect("bounds overflow");
+        assert!(end <= plane.len());
+        // SAFETY: asserted `y_base + 15 * stride + 16 <= plane.len()`.
+        unsafe {
+            let top_l = plane.as_mut_ptr().add(y_base);
+            let bot_l = top_l.add(8 * stride);
+            let top_r = top_l.add(8);
+            let bot_r = bot_l.add(8);
+
+            let mut left = transpose_two_8x8_packed(load_two_8x8(top_l, bot_l, stride));
+            let m1 = normal_core::<false>(&mut left, thresh, ithresh, hev_thresh);
+
+            let right_in = transpose_two_8x8_packed(load_two_8x8(top_r, bot_r, stride));
+
+            let mut mid = [
+                left[4],
+                left[5],
+                left[6],
+                left[7],
+                right_in[0],
+                right_in[1],
+                right_in[2],
+                right_in[3],
+            ];
+            let m2 = normal_core::<false>(&mut mid, thresh, ithresh, hev_thresh);
+
+            if m1 || m2 {
+                let left_out =
+                    transpose_two_8x8_packed([left[0], left[1], left[2], left[3], mid[0], mid[1], mid[2], mid[3]]);
+                store_two_8x8(top_l, bot_l, stride, left_out);
+            }
+
+            let mut right = [
+                mid[4],
+                mid[5],
+                mid[6],
+                mid[7],
+                right_in[4],
+                right_in[5],
+                right_in[6],
+                right_in[7],
+            ];
+            let m3 = normal_core::<false>(&mut right, thresh, ithresh, hev_thresh);
+
+            if m2 || m3 {
+                let right_out = transpose_two_8x8_packed(right);
+                store_two_8x8(top_r, bot_r, stride, right_out);
             }
         }
     }
 
     #[allow(clippy::too_many_arguments)]
     #[target_feature(enable = "sse2")]
-    pub fn hfilter8uv_normal(
+    pub fn hfilter8uv_normal<const IS_MB: bool>(
         u_plane: &mut [u8],
         v_plane: &mut [u8],
         pos: usize,
@@ -1076,39 +1466,49 @@ mod sse2 {
         thresh: u8,
         ithresh: u8,
         hev_thresh: u8,
-        is_mb: bool,
     ) {
-        let mut v = [
-            _mm_unpacklo_epi64(load8(&u_plane[pos - 4 * stride..]), load8(&v_plane[pos - 4 * stride..])),
-            _mm_unpacklo_epi64(load8(&u_plane[pos - 3 * stride..]), load8(&v_plane[pos - 3 * stride..])),
-            _mm_unpacklo_epi64(load8(&u_plane[pos - 2 * stride..]), load8(&v_plane[pos - 2 * stride..])),
-            _mm_unpacklo_epi64(load8(&u_plane[pos - stride..]), load8(&v_plane[pos - stride..])),
-            _mm_unpacklo_epi64(load8(&u_plane[pos..]), load8(&v_plane[pos..])),
-            _mm_unpacklo_epi64(load8(&u_plane[pos + stride..]), load8(&v_plane[pos + stride..])),
-            _mm_unpacklo_epi64(load8(&u_plane[pos + 2 * stride..]), load8(&v_plane[pos + 2 * stride..])),
-            _mm_unpacklo_epi64(load8(&u_plane[pos + 3 * stride..]), load8(&v_plane[pos + 3 * stride..])),
-        ];
-        if normal_core(&mut v, thresh, ithresh, hev_thresh, is_mb) {
-            if is_mb {
-                store8(&mut u_plane[pos - 3 * stride..], v[1]);
-                store8(&mut v_plane[pos - 3 * stride..], _mm_srli_si128::<8>(v[1]));
-                store8(&mut u_plane[pos + 2 * stride..], v[6]);
-                store8(&mut v_plane[pos + 2 * stride..], _mm_srli_si128::<8>(v[6]));
+        let four_s = stride.checked_mul(4).expect("stride overflow");
+        let end = pos
+            .checked_add(stride.checked_mul(3).expect("stride overflow"))
+            .and_then(|v| v.checked_add(8))
+            .expect("bounds overflow");
+        assert!(pos >= four_s && end <= u_plane.len() && end <= v_plane.len());
+        let up = u_plane.as_mut_ptr();
+        let vp = v_plane.as_mut_ptr();
+        // SAFETY: asserted `pos >= 4 * stride` and `pos + 3 * stride + 8 <= {u,v}_plane.len()`.
+        unsafe {
+            let mut v = [
+                _mm_unpacklo_epi64(load8_ptr(up.add(pos - four_s)), load8_ptr(vp.add(pos - four_s))),
+                _mm_unpacklo_epi64(load8_ptr(up.add(pos - 3 * stride)), load8_ptr(vp.add(pos - 3 * stride))),
+                _mm_unpacklo_epi64(load8_ptr(up.add(pos - 2 * stride)), load8_ptr(vp.add(pos - 2 * stride))),
+                _mm_unpacklo_epi64(load8_ptr(up.add(pos - stride)), load8_ptr(vp.add(pos - stride))),
+                _mm_unpacklo_epi64(load8_ptr(up.add(pos)), load8_ptr(vp.add(pos))),
+                _mm_unpacklo_epi64(load8_ptr(up.add(pos + stride)), load8_ptr(vp.add(pos + stride))),
+                _mm_unpacklo_epi64(load8_ptr(up.add(pos + 2 * stride)), load8_ptr(vp.add(pos + 2 * stride))),
+                _mm_unpacklo_epi64(load8_ptr(up.add(pos + 3 * stride)), load8_ptr(vp.add(pos + 3 * stride))),
+            ];
+            if normal_core::<IS_MB>(&mut v, thresh, ithresh, hev_thresh) {
+                if IS_MB {
+                    store8_ptr(up.add(pos - 3 * stride), v[1]);
+                    store8_ptr(vp.add(pos - 3 * stride), _mm_srli_si128::<8>(v[1]));
+                    store8_ptr(up.add(pos + 2 * stride), v[6]);
+                    store8_ptr(vp.add(pos + 2 * stride), _mm_srli_si128::<8>(v[6]));
+                }
+                store8_ptr(up.add(pos - 2 * stride), v[2]);
+                store8_ptr(vp.add(pos - 2 * stride), _mm_srli_si128::<8>(v[2]));
+                store8_ptr(up.add(pos - stride), v[3]);
+                store8_ptr(vp.add(pos - stride), _mm_srli_si128::<8>(v[3]));
+                store8_ptr(up.add(pos), v[4]);
+                store8_ptr(vp.add(pos), _mm_srli_si128::<8>(v[4]));
+                store8_ptr(up.add(pos + stride), v[5]);
+                store8_ptr(vp.add(pos + stride), _mm_srli_si128::<8>(v[5]));
             }
-            store8(&mut u_plane[pos - 2 * stride..], v[2]);
-            store8(&mut v_plane[pos - 2 * stride..], _mm_srli_si128::<8>(v[2]));
-            store8(&mut u_plane[pos - stride..], v[3]);
-            store8(&mut v_plane[pos - stride..], _mm_srli_si128::<8>(v[3]));
-            store8(&mut u_plane[pos..], v[4]);
-            store8(&mut v_plane[pos..], _mm_srli_si128::<8>(v[4]));
-            store8(&mut u_plane[pos + stride..], v[5]);
-            store8(&mut v_plane[pos + stride..], _mm_srli_si128::<8>(v[5]));
         }
     }
 
     #[allow(clippy::too_many_arguments)]
     #[target_feature(enable = "sse2")]
-    pub fn vfilter8uv_normal(
+    pub fn vfilter8uv_normal<const IS_MB: bool>(
         u_plane: &mut [u8],
         v_plane: &mut [u8],
         pos: usize,
@@ -1116,45 +1516,20 @@ mod sse2 {
         thresh: u8,
         ithresh: u8,
         hev_thresh: u8,
-        is_mb: bool,
     ) {
-        let u_rows = [
-            load8(&u_plane[pos - 4..]),
-            load8(&u_plane[pos + stride - 4..]),
-            load8(&u_plane[pos + 2 * stride - 4..]),
-            load8(&u_plane[pos + 3 * stride - 4..]),
-            load8(&u_plane[pos + 4 * stride - 4..]),
-            load8(&u_plane[pos + 5 * stride - 4..]),
-            load8(&u_plane[pos + 6 * stride - 4..]),
-            load8(&u_plane[pos + 7 * stride - 4..]),
-        ];
-        let v_rows = [
-            load8(&v_plane[pos - 4..]),
-            load8(&v_plane[pos + stride - 4..]),
-            load8(&v_plane[pos + 2 * stride - 4..]),
-            load8(&v_plane[pos + 3 * stride - 4..]),
-            load8(&v_plane[pos + 4 * stride - 4..]),
-            load8(&v_plane[pos + 5 * stride - 4..]),
-            load8(&v_plane[pos + 6 * stride - 4..]),
-            load8(&v_plane[pos + 7 * stride - 4..]),
-        ];
-        let mut v = transpose_two_8x8(u_rows, v_rows);
-        if normal_core(&mut v, thresh, ithresh, hev_thresh, is_mb) {
-            let out_u = [v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]];
-            let out_v = [
-                _mm_srli_si128::<8>(v[0]),
-                _mm_srli_si128::<8>(v[1]),
-                _mm_srli_si128::<8>(v[2]),
-                _mm_srli_si128::<8>(v[3]),
-                _mm_srli_si128::<8>(v[4]),
-                _mm_srli_si128::<8>(v[5]),
-                _mm_srli_si128::<8>(v[6]),
-                _mm_srli_si128::<8>(v[7]),
-            ];
-            let rows = transpose_two_8x8(out_u, out_v);
-            for (r, &row) in rows.iter().enumerate() {
-                store8(&mut u_plane[pos + r * stride - 4..], row);
-                store8(&mut v_plane[pos + r * stride - 4..], _mm_srli_si128::<8>(row));
+        let end = pos
+            .checked_add(stride.checked_mul(7).expect("stride overflow"))
+            .and_then(|v| v.checked_add(4))
+            .expect("bounds overflow");
+        assert!(pos >= 4 && end <= u_plane.len() && end <= v_plane.len());
+        // SAFETY: asserted `pos >= 4` and `pos + 7 * stride + 4 <= {u,v}_plane.len()`.
+        unsafe {
+            let up = u_plane.as_mut_ptr().add(pos - 4);
+            let vp = v_plane.as_mut_ptr().add(pos - 4);
+            let mut v = transpose_two_8x8_packed(load_two_8x8(up, vp, stride));
+            if normal_core::<IS_MB>(&mut v, thresh, ithresh, hev_thresh) {
+                let rows = transpose_two_8x8_packed(v);
+                store_two_8x8(up, vp, stride, rows);
             }
         }
     }

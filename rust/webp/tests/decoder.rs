@@ -596,6 +596,21 @@ fn simd_vp8_loopfilter_matches_scalar_bit_exact() {
             }
             assert_eq!((su, sv), (ru, rv), "vfilter8uv is_mb={is_mb} case={case}");
         }
+
+        // Fused 3-edge interior subblock filters (`hfilter16i_sub` & `vfilter16i_sub`)
+        let (mut s, mut r) = (base.clone(), base.clone());
+        simd_vp8_filter::hfilter16i_sub(&mut s, pos, stride, thresh, ithresh, hev);
+        for k in 1..=3 {
+            vp8_loopfilter::filter_loop_sub_scalar(&mut r, pos + k * 4 * stride, stride, 1, 16, thresh, ithresh, hev);
+        }
+        assert_eq!(s, r, "hfilter16i_sub case={case}");
+
+        let (mut s, mut r) = (base.clone(), base.clone());
+        simd_vp8_filter::vfilter16i_sub(&mut s, pos, stride, thresh, ithresh, hev);
+        for k in 1..=3 {
+            vp8_loopfilter::filter_loop_sub_scalar(&mut r, pos + k * 4, 1, stride, 16, thresh, ithresh, hev);
+        }
+        assert_eq!(s, r, "vfilter16i_sub case={case}");
     }
 }
 

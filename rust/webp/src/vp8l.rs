@@ -3,7 +3,10 @@
 #![forbid(unsafe_code)]
 
 use crate::bitreader::BitReader;
-use crate::vp8l_huffman::{HTreeGroup, HuffTable, ROOT_SIZE, decode_fast_root_n, read_huffman_code};
+use crate::vp8l_huffman::{
+    HTreeGroup, HuffTable, PACKED_DRAIN_LIMIT, PACKED_MASK, PACKED_MISS, PACKED_SIZE, ROOT_SIZE, decode_fast_root_n,
+    read_huffman_code,
+};
 use crate::vp8l_transforms::{
     Transform, TransformKind, add_pixels, inverse_color_indexing, inverse_cross_color, inverse_predictor,
     inverse_subtract_green, subsample_size,
@@ -733,178 +736,291 @@ fn read_prefix_cached(buf: &mut u64, prefix_code: u32) -> (usize, u32) {
 }
 
 #[inline(always)]
-fn refill_cached(data: &[u8], safe_end: usize, bit_pos: usize, buf: &mut u64, bits: &mut u32) -> bool {
-    let byte_pos = bit_pos >> 3;
-    if byte_pos > safe_end {
+fn refill_consumed(data: &[u8], safe_end: usize, byte_pos: &mut usize, buf: &mut u64, consumed: &mut u32) -> bool {
+    *byte_pos += (*consumed >> 3) as usize;
+    *consumed &= 7;
+    if *byte_pos > safe_end {
         return false;
     }
-    let chunk: [u8; 8] = data[byte_pos..byte_pos + 8].try_into().unwrap();
-    let off = (bit_pos & 7) as u32;
-    *buf = u64::from_le_bytes(chunk) >> off;
-    *bits = 64 - off;
+    let chunk: [u8; 8] = data[*byte_pos..*byte_pos + 8].try_into().unwrap();
+    *buf = u64::from_le_bytes(chunk) >> *consumed;
     true
 }
 
-/// Dedicated `#[inline(never)]` single-group opaque-alpha hot loop (photos & rich tiles).
-/// Keeping this in its own small function prevents register spills across the 3 tables
-/// (`g_root`, `r_root`, `b_root`), `alpha_hi`, `out`, `data`, and `(bit_pos, buf, bits)`.
+/// Register-resident bit-stream + pixel cursor passed BY VALUE to cold non-literal helpers
+/// so LLVM never allocates stack `alloca` slots for `(byte_pos, buf, consumed, pos)`.
+#[derive(Clone, Copy)]
+struct StreamState {
+    byte_pos: usize,
+    buf: u64,
+    consumed: u32,
+    pos: usize,
+}
+
+/// Cold-path state for LZ77 back-references and color-cache lookups, passed behind a
+/// single pointer register so single-group literal hot loops keep zero stack spills.
+struct NonLiteralCtx<'a, 'b> {
+    br: &'a mut BitReader<'b>,
+    width: usize,
+    use_cache: bool,
+    cache_pos: &'a mut usize,
+    color_cache: &'a mut [u32],
+    cache_shift: u32,
+}
+
+/// Inline non-literal (LZ77 + color-cache) handler for LZ77-heavy loops (`trivial_arb`
+/// and multi-group keyframe stripes) so back-references avoid cold call overhead.
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn handle_non_literal_inline(
+    code: u16,
+    dist_table: &HuffTable,
+    data: &[u8],
+    safe_end: usize,
+    byte_pos: &mut usize,
+    buf: &mut u64,
+    consumed: &mut u32,
+    out: &mut [u32],
+    pos: &mut usize,
+    ctx: &mut NonLiteralCtx<'_, '_>,
+) -> Result<bool> {
+    if code < (NUM_LITERAL_CODES + NUM_LENGTH_CODES) as u16 {
+        let (length, b_len) = read_prefix_cached(buf, (code as u32) - NUM_LITERAL_CODES as u32);
+        *consumed += b_len;
+        let (dist, fast_ok) = if *consumed <= 31 || refill_consumed(data, safe_end, byte_pos, buf, consumed) {
+            let (dsym, b_ds) = dist_table.decode_cached_n(buf);
+            let (plane_code, b_de) = read_prefix_cached(buf, dsym as u32);
+            *consumed += b_ds + b_de;
+            (plane_code_to_distance(ctx.width, plane_code), true)
+        } else {
+            ctx.br.seek_bit_pos(*byte_pos * 8 + *consumed as usize);
+            let dsym = dist_table.read_symbol(ctx.br) as u32;
+            let plane_code = read_prefix_value(ctx.br, dsym);
+            if ctx.br.is_eos() {
+                return Err(Error::Truncated);
+            }
+            (plane_code_to_distance(ctx.width, plane_code), false)
+        };
+        if dist > *pos || *pos + length > out.len() {
+            return Err(Error::InvalidBitstream);
+        }
+        copy_lz77_lazy(
+            out,
+            *pos,
+            dist,
+            length,
+            ctx.use_cache,
+            ctx.cache_pos,
+            ctx.color_cache,
+            ctx.cache_shift,
+        );
+        *pos += length;
+        Ok(fast_ok)
+    } else {
+        let cache_idx = (code as usize) - (NUM_LITERAL_CODES + NUM_LENGTH_CODES);
+        if !ctx.use_cache || cache_idx >= ctx.color_cache.len() {
+            return Err(Error::InvalidBitstream);
+        }
+        catch_up_color_cache(out, ctx.cache_pos, *pos, ctx.color_cache, ctx.cache_shift);
+        out[*pos] = ctx.color_cache[cache_idx];
+        *pos += 1;
+        Ok(true)
+    }
+}
+
+/// Outlined non-literal (LZ77 + color-cache) handler for literal-heavy single-group loops.
+/// Takes `StreamState` by value and returns `(updated_state, fast_ok)` so callers never
+/// take the address of hot loop registers.
+#[cold]
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
-fn decode_single_opaque_fast(
-    br: &mut BitReader<'_>,
-    width: usize,
-    grp: &HTreeGroup,
-    g_root: &[u32; ROOT_SIZE],
-    g_ent: &[u32],
-    r_root: &[u32; ROOT_SIZE],
-    r_ent: &[u32],
-    b_root: &[u32; ROOT_SIZE],
-    b_ent: &[u32],
-    alpha_hi: u32,
-    use_cache: bool,
-    cache_pos: &mut usize,
-    color_cache: &mut [u32],
-    cache_shift: u32,
+fn handle_non_literal_cached(
+    code: u16,
+    dist_table: &HuffTable,
+    data: &[u8],
+    safe_end: usize,
+    mut st: StreamState,
     out: &mut [u32],
+    ctx: &mut NonLiteralCtx<'_, '_>,
+) -> Result<(StreamState, bool)> {
+    let fast_ok = handle_non_literal_inline(
+        code,
+        dist_table,
+        data,
+        safe_end,
+        &mut st.byte_pos,
+        &mut st.buf,
+        &mut st.consumed,
+        out,
+        &mut st.pos,
+        ctx,
+    )?;
+    Ok((st, fast_ok))
+}
+
+/// Dedicated `#[inline(never)]` single-group constant-alpha hot loop (photos & rich tiles).
+/// Const-specialized on `OPAQUE_FF` so `0xFF00_0000` uses an immediate `orr` (0 registers),
+/// passes `StreamState` by value to the `#[cold]` non-literal handler (0 stack `alloca`s),
+/// and derives root slices from `g_ent/r_ent/b_ent` so root and subtable share base registers.
+#[inline(never)]
+fn decode_single_opaque_fast<const OPAQUE_FF: bool>(
+    g_ent: &[u32],
+    r_ent: &[u32],
+    b_ent: &[u32],
+    dist_table: &HuffTable,
+    alpha_hi: u32,
+    out: &mut [u32],
+    ctx: &mut NonLiteralCtx<'_, '_>,
 ) -> Result<usize> {
+    let (Some(g_root), Some(r_root), Some(b_root)) = (
+        g_ent.first_chunk::<ROOT_SIZE>(),
+        r_ent.first_chunk::<ROOT_SIZE>(),
+        b_ent.first_chunk::<ROOT_SIZE>(),
+    ) else {
+        return Ok(0);
+    };
     let total = out.len();
-    let data = br.data();
+    let data = ctx.br.data();
     let Some(safe_end) = data.len().checked_sub(8) else {
         return Ok(0);
     };
 
+    let start_bit = ctx.br.bit_pos();
+    let mut byte_pos = start_bit >> 3;
+    let mut consumed = (start_bit & 7) as u32;
+    if byte_pos > safe_end {
+        return Ok(0);
+    }
+    let chunk: [u8; 8] = data[byte_pos..byte_pos + 8].try_into().unwrap();
+    let mut buf = u64::from_le_bytes(chunk) >> consumed;
     let mut pos = 0usize;
-    let mut bit_pos = br.bit_pos();
-    let mut buf = 0u64;
-    let mut bits = 0u32;
     let mut synced = false;
 
     while pos < total {
-        if bits < 45 && !refill_cached(data, safe_end, bit_pos, &mut buf, &mut bits) {
-            break;
+        if consumed > 19 {
+            byte_pos += (consumed >> 3) as usize;
+            consumed &= 7;
+            if byte_pos > safe_end {
+                break;
+            }
+            let c: [u8; 8] = data[byte_pos..byte_pos + 8].try_into().unwrap();
+            buf = u64::from_le_bytes(c) >> consumed;
         }
         let (code, b_g) = decode_fast_root_n(g_root, g_ent, &mut buf);
         if code < NUM_LITERAL_CODES as u16 {
             let (r, b_r) = decode_fast_root_n(r_root, r_ent, &mut buf);
             let (b, b_b) = decode_fast_root_n(b_root, b_ent, &mut buf);
-            let used = b_g + b_r + b_b;
-            bit_pos += used as usize;
-            bits -= used;
-            out[pos] = alpha_hi | ((r as u32) << 16) | ((code as u32) << 8) | (b as u32);
+            consumed += b_g + b_r + b_b;
+            let a = if OPAQUE_FF { 0xFF00_0000 } else { alpha_hi };
+            out[pos] = a | ((r as u32) << 16) | ((code as u32) << 8) | (b as u32);
             pos += 1;
-        } else if code < (NUM_LITERAL_CODES + NUM_LENGTH_CODES) as u16 {
-            let (length, b_len) = read_prefix_cached(&mut buf, (code as u32) - NUM_LITERAL_CODES as u32);
-            let used = b_g + b_len;
-            bit_pos += used as usize;
-            bits -= used;
-            let (dist, fast_ok) = if bits >= 33 || refill_cached(data, safe_end, bit_pos, &mut buf, &mut bits) {
-                let (dsym, b_ds) = grp.dist.decode_cached_n(&mut buf);
-                let (plane_code, b_de) = read_prefix_cached(&mut buf, dsym as u32);
-                let d_used = b_ds + b_de;
-                bit_pos += d_used as usize;
-                bits -= d_used;
-                (plane_code_to_distance(width, plane_code), true)
-            } else {
-                br.seek_bit_pos(bit_pos);
-                let dsym = grp.dist.read_symbol(br) as u32;
-                let plane_code = read_prefix_value(br, dsym);
-                if br.is_eos() {
-                    return Err(Error::Truncated);
-                }
-                (plane_code_to_distance(width, plane_code), false)
-            };
-            if dist > pos || pos + length > total {
-                return Err(Error::InvalidBitstream);
-            }
-            copy_lz77_lazy(out, pos, dist, length, use_cache, cache_pos, color_cache, cache_shift);
-            pos += length;
+        } else {
+            consumed += b_g;
+            let (st, fast_ok) = handle_non_literal_cached(
+                code,
+                dist_table,
+                data,
+                safe_end,
+                StreamState {
+                    byte_pos,
+                    buf,
+                    consumed,
+                    pos,
+                },
+                out,
+                ctx,
+            )?;
+            byte_pos = st.byte_pos;
+            buf = st.buf;
+            consumed = st.consumed;
+            pos = st.pos;
             if !fast_ok {
                 synced = true;
                 break;
             }
-        } else {
-            bit_pos += b_g as usize;
-            bits -= b_g;
-            let cache_idx = (code as usize) - (NUM_LITERAL_CODES + NUM_LENGTH_CODES);
-            if !use_cache || cache_idx >= color_cache.len() {
-                return Err(Error::InvalidBitstream);
-            }
-            catch_up_color_cache(out, cache_pos, pos, color_cache, cache_shift);
-            out[pos] = color_cache[cache_idx];
-            pos += 1;
         }
     }
 
     if !synced {
-        br.seek_bit_pos(bit_pos);
+        ctx.br.seek_bit_pos(byte_pos * 8 + consumed as usize);
     }
     Ok(pos)
 }
 
-/// Dedicated `#[inline(never)]` single-group packed-table hot loop (UI/text tiles).
+/// Dedicated `#[inline(never)]` single-group packed-table hot loop with constant alpha
+/// (UI, text, and opaque screen tiles). Uses single-load `u64` packed entries (bit 63 == 0
+/// means direct ARGB literal with unmasked `(packed >> 32)` length), multi-pixel drain,
+/// and by-value `StreamState` handoff for zero stack spills.
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
-fn decode_single_packed_fast(
-    br: &mut BitReader<'_>,
-    width: usize,
-    grp: &HTreeGroup,
-    g_root: &[u32; ROOT_SIZE],
+fn decode_single_packed_opaque_fast<const OPAQUE_FF: bool>(
+    packed_tbl: &[u64; PACKED_SIZE],
     g_ent: &[u32],
-    r_root: &[u32; ROOT_SIZE],
     r_ent: &[u32],
-    b_root: &[u32; ROOT_SIZE],
     b_ent: &[u32],
-    use_cache: bool,
-    cache_pos: &mut usize,
-    color_cache: &mut [u32],
-    cache_shift: u32,
+    dist_table: &HuffTable,
+    alpha_hi: u32,
     out: &mut [u32],
+    ctx: &mut NonLiteralCtx<'_, '_>,
 ) -> Result<usize> {
+    let (Some(g_root), Some(r_root), Some(b_root)) = (
+        g_ent.first_chunk::<ROOT_SIZE>(),
+        r_ent.first_chunk::<ROOT_SIZE>(),
+        b_ent.first_chunk::<ROOT_SIZE>(),
+    ) else {
+        return Ok(0);
+    };
     let total = out.len();
-    let data = br.data();
+    let data = ctx.br.data();
     let Some(safe_end) = data.len().checked_sub(8) else {
         return Ok(0);
     };
-    let alpha_const = grp.alpha.single_symbol().map(|a| (a as u32) << 24);
-    let alpha_fast = grp.alpha.as_fast_root();
 
+    let start_bit = ctx.br.bit_pos();
+    let mut byte_pos = start_bit >> 3;
+    let mut consumed = (start_bit & 7) as u32;
+    if byte_pos > safe_end {
+        return Ok(0);
+    }
+    let chunk: [u8; 8] = data[byte_pos..byte_pos + 8].try_into().unwrap();
+    let mut buf = u64::from_le_bytes(chunk) >> consumed;
     let mut pos = 0usize;
-    let mut bit_pos = br.bit_pos();
-    let mut buf = 0u64;
-    let mut bits = 0u32;
     let mut synced = false;
 
     while pos < total {
-        let need = if alpha_const.is_some() { 45 } else { 57 };
-        if bits < need && !refill_cached(data, safe_end, bit_pos, &mut buf, &mut bits) {
-            break;
+        if consumed > 19 {
+            byte_pos += (consumed >> 3) as usize;
+            consumed &= 7;
+            if byte_pos > safe_end {
+                break;
+            }
+            let c: [u8; 8] = data[byte_pos..byte_pos + 8].try_into().unwrap();
+            buf = u64::from_le_bytes(c) >> consumed;
         }
-        let packed = grp.packed[(buf & 63) as usize];
-        let (code, b_g): (u16, u32) = if packed.bits >= 0x80 {
-            let mut n = (packed.bits & 0x7F) as u32;
-            out[pos] = packed.value;
+        let packed = packed_tbl[(buf & PACKED_MASK) as usize];
+        let (code, b_g): (u16, u32) = if (packed as i64) >= 0 {
+            let n = (packed >> 32) as u32;
+            out[pos] = packed as u32;
             pos += 1;
             buf >>= n;
-            bits -= n;
-            // Drain additional packed literals while >= 6 valid bits remain in `buf`.
-            while pos < total && bits >= 6 {
-                let p2 = grp.packed[(buf & 63) as usize];
-                if p2.bits < 0x80 {
+            consumed += n;
+            // Drain additional packed literals while >= PACKED_BITS valid bits remain in `buf`.
+            while pos < total && consumed <= PACKED_DRAIN_LIMIT {
+                let p2 = packed_tbl[(buf & PACKED_MASK) as usize];
+                if (p2 as i64) < 0 {
                     break;
                 }
-                let n2 = (p2.bits & 0x7F) as u32;
-                out[pos] = p2.value;
+                let n2 = (p2 >> 32) as u32;
+                out[pos] = p2 as u32;
                 pos += 1;
                 buf >>= n2;
-                bits -= n2;
-                n += n2;
+                consumed += n2;
             }
-            bit_pos += n as usize;
             continue;
-        } else if packed.bits > 0 {
-            let n = packed.bits as u32;
+        } else if packed != PACKED_MISS {
+            let n = ((packed >> 32) as u32) & 0x3F;
             buf >>= n;
-            (packed.value as u16, n)
+            (packed as u16, n)
         } else {
             decode_fast_root_n(g_root, g_ent, &mut buf)
         };
@@ -912,177 +1028,587 @@ fn decode_single_packed_fast(
         if code < NUM_LITERAL_CODES as u16 {
             let (r, b_r) = decode_fast_root_n(r_root, r_ent, &mut buf);
             let (b, b_b) = decode_fast_root_n(b_root, b_ent, &mut buf);
-            if let Some(alpha_hi) = alpha_const {
-                let used = b_g + b_r + b_b;
-                bit_pos += used as usize;
-                bits -= used;
-                out[pos] = alpha_hi | ((r as u32) << 16) | ((code as u32) << 8) | (b as u32);
-            } else if let Some((a_root, a_ent)) = alpha_fast {
-                let rgb_used = b_g + b_r + b_b;
-                if grp.one_fill_literal {
-                    let (a, b_a) = decode_fast_root_n(a_root, a_ent, &mut buf);
-                    let used = rgb_used + b_a;
-                    bit_pos += used as usize;
-                    bits -= used;
-                    out[pos] = ((a as u32) << 24) | ((r as u32) << 16) | ((code as u32) << 8) | (b as u32);
-                } else {
-                    bit_pos += rgb_used as usize;
-                    bits -= rgb_used;
-                    if bits >= 15 || refill_cached(data, safe_end, bit_pos, &mut buf, &mut bits) {
-                        let (a, b_a) = decode_fast_root_n(a_root, a_ent, &mut buf);
-                        bit_pos += b_a as usize;
-                        bits -= b_a;
-                        out[pos] = ((a as u32) << 24) | ((r as u32) << 16) | ((code as u32) << 8) | (b as u32);
-                    } else {
-                        br.seek_bit_pos(bit_pos);
-                        let a = grp.alpha.read_symbol(br) as u32;
-                        if br.is_eos() {
-                            return Err(Error::Truncated);
-                        }
-                        out[pos] = (a << 24) | ((r as u32) << 16) | ((code as u32) << 8) | (b as u32);
-                        pos += 1;
-                        synced = true;
-                        break;
-                    }
-                }
-            } else {
-                break;
-            }
+            consumed += b_g + b_r + b_b;
+            let a = if OPAQUE_FF { 0xFF00_0000 } else { alpha_hi };
+            out[pos] = a | ((r as u32) << 16) | ((code as u32) << 8) | (b as u32);
             pos += 1;
-        } else if code < (NUM_LITERAL_CODES + NUM_LENGTH_CODES) as u16 {
-            let (length, b_len) = read_prefix_cached(&mut buf, (code as u32) - NUM_LITERAL_CODES as u32);
-            let used = b_g + b_len;
-            bit_pos += used as usize;
-            bits -= used;
-            let (dist, fast_ok) = if bits >= 33 || refill_cached(data, safe_end, bit_pos, &mut buf, &mut bits) {
-                let (dsym, b_ds) = grp.dist.decode_cached_n(&mut buf);
-                let (plane_code, b_de) = read_prefix_cached(&mut buf, dsym as u32);
-                let d_used = b_ds + b_de;
-                bit_pos += d_used as usize;
-                bits -= d_used;
-                (plane_code_to_distance(width, plane_code), true)
-            } else {
-                br.seek_bit_pos(bit_pos);
-                let dsym = grp.dist.read_symbol(br) as u32;
-                let plane_code = read_prefix_value(br, dsym);
-                if br.is_eos() {
-                    return Err(Error::Truncated);
-                }
-                (plane_code_to_distance(width, plane_code), false)
-            };
-            if dist > pos || pos + length > total {
-                return Err(Error::InvalidBitstream);
-            }
-            copy_lz77_lazy(out, pos, dist, length, use_cache, cache_pos, color_cache, cache_shift);
-            pos += length;
-            if !fast_ok {
+        } else {
+            consumed += b_g;
+            if !handle_non_literal_inline(
+                code,
+                dist_table,
+                data,
+                safe_end,
+                &mut byte_pos,
+                &mut buf,
+                &mut consumed,
+                out,
+                &mut pos,
+                ctx,
+            )? {
                 synced = true;
                 break;
             }
-        } else {
-            bit_pos += b_g as usize;
-            bits -= b_g;
-            let cache_idx = (code as usize) - (NUM_LITERAL_CODES + NUM_LENGTH_CODES);
-            if !use_cache || cache_idx >= color_cache.len() {
-                return Err(Error::InvalidBitstream);
-            }
-            catch_up_color_cache(out, cache_pos, pos, color_cache, cache_shift);
-            out[pos] = color_cache[cache_idx];
-            pos += 1;
         }
     }
 
     if !synced {
-        br.seek_bit_pos(bit_pos);
+        ctx.br.seek_bit_pos(byte_pos * 8 + consumed as usize);
+    }
+    Ok(pos)
+}
+
+/// Dedicated `#[inline(never)]` single-group packed-table hot loop with variable alpha.
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn decode_single_packed_alpha_fast(
+    grp: &HTreeGroup,
+    g_ent: &[u32],
+    r_ent: &[u32],
+    b_ent: &[u32],
+    a_ent: &[u32],
+    out: &mut [u32],
+    ctx: &mut NonLiteralCtx<'_, '_>,
+) -> Result<usize> {
+    let (Some(g_root), Some(r_root), Some(b_root), Some(a_root)) = (
+        g_ent.first_chunk::<ROOT_SIZE>(),
+        r_ent.first_chunk::<ROOT_SIZE>(),
+        b_ent.first_chunk::<ROOT_SIZE>(),
+        a_ent.first_chunk::<ROOT_SIZE>(),
+    ) else {
+        return Ok(0);
+    };
+    let total = out.len();
+    let data = ctx.br.data();
+    let Some(safe_end) = data.len().checked_sub(8) else {
+        return Ok(0);
+    };
+
+    let start_bit = ctx.br.bit_pos();
+    let mut byte_pos = start_bit >> 3;
+    let mut consumed = (start_bit & 7) as u32;
+    if byte_pos > safe_end {
+        return Ok(0);
+    }
+    let chunk: [u8; 8] = data[byte_pos..byte_pos + 8].try_into().unwrap();
+    let mut buf = u64::from_le_bytes(chunk) >> consumed;
+    let mut pos = 0usize;
+    let mut synced = false;
+
+    while pos < total {
+        if consumed > 7 {
+            byte_pos += (consumed >> 3) as usize;
+            consumed &= 7;
+            if byte_pos > safe_end {
+                break;
+            }
+            let c: [u8; 8] = data[byte_pos..byte_pos + 8].try_into().unwrap();
+            buf = u64::from_le_bytes(c) >> consumed;
+        }
+        let packed = grp.packed[(buf & PACKED_MASK) as usize];
+        let (code, b_g): (u16, u32) = if (packed as i64) >= 0 {
+            let n = (packed >> 32) as u32;
+            out[pos] = packed as u32;
+            pos += 1;
+            buf >>= n;
+            consumed += n;
+            while pos < total && consumed <= PACKED_DRAIN_LIMIT {
+                let p2 = grp.packed[(buf & PACKED_MASK) as usize];
+                if (p2 as i64) < 0 {
+                    break;
+                }
+                let n2 = (p2 >> 32) as u32;
+                out[pos] = p2 as u32;
+                pos += 1;
+                buf >>= n2;
+                consumed += n2;
+            }
+            continue;
+        } else if packed != PACKED_MISS {
+            let n = ((packed >> 32) as u32) & 0x3F;
+            buf >>= n;
+            (packed as u16, n)
+        } else {
+            decode_fast_root_n(g_root, g_ent, &mut buf)
+        };
+
+        if code < NUM_LITERAL_CODES as u16 {
+            let (r, b_r) = decode_fast_root_n(r_root, r_ent, &mut buf);
+            let (b, b_b) = decode_fast_root_n(b_root, b_ent, &mut buf);
+            consumed += b_g + b_r + b_b;
+            if grp.one_fill_literal
+                || consumed <= 49
+                || refill_consumed(data, safe_end, &mut byte_pos, &mut buf, &mut consumed)
+            {
+                let (a, b_a) = decode_fast_root_n(a_root, a_ent, &mut buf);
+                consumed += b_a;
+                out[pos] = ((a as u32) << 24) | ((r as u32) << 16) | ((code as u32) << 8) | (b as u32);
+            } else {
+                ctx.br.seek_bit_pos(byte_pos * 8 + consumed as usize);
+                let a = grp.alpha.read_symbol(ctx.br) as u32;
+                if ctx.br.is_eos() {
+                    return Err(Error::Truncated);
+                }
+                out[pos] = (a << 24) | ((r as u32) << 16) | ((code as u32) << 8) | (b as u32);
+                pos += 1;
+                synced = true;
+                break;
+            }
+            pos += 1;
+        } else {
+            consumed += b_g;
+            let (st, fast_ok) = handle_non_literal_cached(
+                code,
+                &grp.dist,
+                data,
+                safe_end,
+                StreamState {
+                    byte_pos,
+                    buf,
+                    consumed,
+                    pos,
+                },
+                out,
+                ctx,
+            )?;
+            byte_pos = st.byte_pos;
+            buf = st.buf;
+            consumed = st.consumed;
+            pos = st.pos;
+            if !fast_ok {
+                synced = true;
+                break;
+            }
+        }
+    }
+
+    if !synced {
+        ctx.br.seek_bit_pos(byte_pos * 8 + consumed as usize);
     }
     Ok(pos)
 }
 
 /// Dedicated `#[inline(never)]` single-group trivial-ARB hot loop (palette / delta tiles).
-#[allow(clippy::too_many_arguments)]
 #[inline(never)]
 fn decode_single_trivial_arb_fast(
-    br: &mut BitReader<'_>,
-    width: usize,
-    grp: &HTreeGroup,
-    g_root: &[u32; ROOT_SIZE],
     g_ent: &[u32],
+    dist_table: &HuffTable,
     arb: u32,
-    use_cache: bool,
-    cache_pos: &mut usize,
-    color_cache: &mut [u32],
-    cache_shift: u32,
     out: &mut [u32],
+    ctx: &mut NonLiteralCtx<'_, '_>,
 ) -> Result<usize> {
+    let Some(g_root) = g_ent.first_chunk::<ROOT_SIZE>() else {
+        return Ok(0);
+    };
     let total = out.len();
-    let data = br.data();
+    let data = ctx.br.data();
     let Some(safe_end) = data.len().checked_sub(8) else {
         return Ok(0);
     };
 
+    let start_bit = ctx.br.bit_pos();
+    let mut byte_pos = start_bit >> 3;
+    let mut consumed = (start_bit & 7) as u32;
+    if byte_pos > safe_end {
+        return Ok(0);
+    }
+    let chunk: [u8; 8] = data[byte_pos..byte_pos + 8].try_into().unwrap();
+    let mut buf = u64::from_le_bytes(chunk) >> consumed;
     let mut pos = 0usize;
-    let mut bit_pos = br.bit_pos();
-    let mut buf = 0u64;
-    let mut bits = 0u32;
     let mut synced = false;
 
     while pos < total {
-        if bits < 25 && !refill_cached(data, safe_end, bit_pos, &mut buf, &mut bits) {
-            break;
-        }
-        let (code, b_g) = decode_fast_root_n(g_root, g_ent, &mut buf);
-        if code < NUM_LITERAL_CODES as u16 {
-            bit_pos += b_g as usize;
-            bits -= b_g;
-            out[pos] = arb | ((code as u32) << 8);
-            pos += 1;
-        } else if code < (NUM_LITERAL_CODES + NUM_LENGTH_CODES) as u16 {
-            let (length, b_len) = read_prefix_cached(&mut buf, (code as u32) - NUM_LITERAL_CODES as u32);
-            let used = b_g + b_len;
-            bit_pos += used as usize;
-            bits -= used;
-            let (dist, fast_ok) = if bits >= 33 || refill_cached(data, safe_end, bit_pos, &mut buf, &mut bits) {
-                let (dsym, b_ds) = grp.dist.decode_cached_n(&mut buf);
-                let (plane_code, b_de) = read_prefix_cached(&mut buf, dsym as u32);
-                let d_used = b_ds + b_de;
-                bit_pos += d_used as usize;
-                bits -= d_used;
-                (plane_code_to_distance(width, plane_code), true)
-            } else {
-                br.seek_bit_pos(bit_pos);
-                let dsym = grp.dist.read_symbol(br) as u32;
-                let plane_code = read_prefix_value(br, dsym);
-                if br.is_eos() {
-                    return Err(Error::Truncated);
-                }
-                (plane_code_to_distance(width, plane_code), false)
-            };
-            if dist > pos || pos + length > total {
-                return Err(Error::InvalidBitstream);
-            }
-            copy_lz77_lazy(out, pos, dist, length, use_cache, cache_pos, color_cache, cache_shift);
-            pos += length;
-            if !fast_ok {
-                synced = true;
+        if consumed > 39 {
+            byte_pos += (consumed >> 3) as usize;
+            consumed &= 7;
+            if byte_pos > safe_end {
                 break;
             }
-        } else {
-            bit_pos += b_g as usize;
-            bits -= b_g;
-            let cache_idx = (code as usize) - (NUM_LITERAL_CODES + NUM_LENGTH_CODES);
-            if !use_cache || cache_idx >= color_cache.len() {
-                return Err(Error::InvalidBitstream);
-            }
-            catch_up_color_cache(out, cache_pos, pos, color_cache, cache_shift);
-            out[pos] = color_cache[cache_idx];
+            let c: [u8; 8] = data[byte_pos..byte_pos + 8].try_into().unwrap();
+            buf = u64::from_le_bytes(c) >> consumed;
+        }
+        let (code, b_g) = decode_fast_root_n(g_root, g_ent, &mut buf);
+        consumed += b_g;
+        if code < NUM_LITERAL_CODES as u16 {
+            out[pos] = arb | ((code as u32) << 8);
             pos += 1;
+        } else if !handle_non_literal_inline(
+            code,
+            dist_table,
+            data,
+            safe_end,
+            &mut byte_pos,
+            &mut buf,
+            &mut consumed,
+            out,
+            &mut pos,
+            ctx,
+        )? {
+            synced = true;
+            break;
         }
     }
 
     if !synced {
-        br.seek_bit_pos(bit_pos);
+        ctx.br.seek_bit_pos(byte_pos * 8 + consumed as usize);
     }
     Ok(pos)
+}
+
+/// Dedicated `#[inline(never)]` multi-group meta-Huffman fast loop using merged horizontal
+/// group spans and a persistent `(byte_pos, buf, consumed)` register reservoir across spans.
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn decode_multi_group_fast(
+    width: usize,
+    groups: &[HTreeGroup],
+    huff_image: &[u32],
+    huff_bits: u32,
+    huff_xsize: usize,
+    out: &mut [u32],
+    ctx: &mut NonLiteralCtx<'_, '_>,
+) -> Result<(usize, usize, usize)> {
+    let total = out.len();
+    let data = ctx.br.data();
+    let Some(safe_end) = data.len().checked_sub(8) else {
+        return Ok((0, 0, 0));
+    };
+
+    let start_bit = ctx.br.bit_pos();
+    let mut byte_pos = start_bit >> 3;
+    let mut consumed = (start_bit & 7) as u32;
+    if byte_pos > safe_end {
+        return Ok((0, 0, 0));
+    }
+    let chunk: [u8; 8] = data[byte_pos..byte_pos + 8].try_into().unwrap();
+    let mut buf = u64::from_le_bytes(chunk) >> consumed;
+
+    let mut pos = 0usize;
+    let mut x = 0usize;
+    let mut y = 0usize;
+    let mut synced = false;
+
+    'outer: while pos < total {
+        let row_base = (y >> huff_bits) * huff_xsize;
+        let mut bx = x >> huff_bits;
+        let gidx = huff_image[row_base + bx] as usize;
+        // Merge contiguous horizontal blocks on row `y` sharing the same Huffman group.
+        let mut span_end_x = ((bx + 1) << huff_bits).min(width);
+        while span_end_x < width {
+            bx += 1;
+            if huff_image[row_base + bx] as usize != gidx {
+                break;
+            }
+            span_end_x = ((bx + 1) << huff_bits).min(width);
+        }
+        let span_start_pos = pos;
+        let block_end = pos + (span_end_x - x);
+        let cur_group = &groups[gidx];
+
+        if let Some(argb) = cur_group.trivial_code {
+            let block_rem = block_end - pos;
+            out[pos..block_end].fill(argb);
+            if ctx.use_cache && block_rem >= 16 {
+                catch_up_color_cache(out, ctx.cache_pos, pos, ctx.color_cache, ctx.cache_shift);
+                color_cache_insert(ctx.color_cache, ctx.cache_shift, argb);
+                *ctx.cache_pos = block_end;
+            }
+            pos = block_end;
+            x = span_end_x;
+            if x == width {
+                x = 0;
+                y += 1;
+            }
+            continue;
+        }
+
+        if let Some(arb) = cur_group.trivial_arb {
+            while pos < block_end {
+                if consumed > 39 {
+                    byte_pos += (consumed >> 3) as usize;
+                    consumed &= 7;
+                    if byte_pos > safe_end {
+                        x += pos - span_start_pos;
+                        while x >= width {
+                            x -= width;
+                            y += 1;
+                        }
+                        break 'outer;
+                    }
+                    let c: [u8; 8] = data[byte_pos..byte_pos + 8].try_into().unwrap();
+                    buf = u64::from_le_bytes(c) >> consumed;
+                }
+                let (code, b_g) = cur_group.green.decode_cached_n(&mut buf);
+                consumed += b_g;
+                if code < NUM_LITERAL_CODES as u16 {
+                    out[pos] = arb | ((code as u32) << 8);
+                    pos += 1;
+                } else if !handle_non_literal_inline(
+                    code,
+                    &cur_group.dist,
+                    data,
+                    safe_end,
+                    &mut byte_pos,
+                    &mut buf,
+                    &mut consumed,
+                    out,
+                    &mut pos,
+                    ctx,
+                )? {
+                    synced = true;
+                    x += pos - span_start_pos;
+                    while x >= width {
+                        x -= width;
+                        y += 1;
+                    }
+                    break 'outer;
+                }
+            }
+        } else if let Some(a_sym) = cur_group.alpha.single_symbol() {
+            let alpha_hi = (a_sym as u32) << 24;
+            if cur_group.use_packed {
+                let packed_tbl = &cur_group.packed;
+                while pos < block_end {
+                    if consumed > 19 {
+                        byte_pos += (consumed >> 3) as usize;
+                        consumed &= 7;
+                        if byte_pos > safe_end {
+                            x += pos - span_start_pos;
+                            while x >= width {
+                                x -= width;
+                                y += 1;
+                            }
+                            break 'outer;
+                        }
+                        let c: [u8; 8] = data[byte_pos..byte_pos + 8].try_into().unwrap();
+                        buf = u64::from_le_bytes(c) >> consumed;
+                    }
+                    let packed = packed_tbl[(buf & PACKED_MASK) as usize];
+                    let (code, b_g): (u16, u32) = if (packed as i64) >= 0 {
+                        let n = (packed >> 32) as u32;
+                        out[pos] = packed as u32;
+                        pos += 1;
+                        buf >>= n;
+                        consumed += n;
+                        while pos < block_end && consumed <= PACKED_DRAIN_LIMIT {
+                            let p2 = packed_tbl[(buf & PACKED_MASK) as usize];
+                            if (p2 as i64) < 0 {
+                                break;
+                            }
+                            let n2 = (p2 >> 32) as u32;
+                            out[pos] = p2 as u32;
+                            pos += 1;
+                            buf >>= n2;
+                            consumed += n2;
+                        }
+                        continue;
+                    } else if packed != PACKED_MISS {
+                        let n = ((packed >> 32) as u32) & 0x3F;
+                        buf >>= n;
+                        (packed as u16, n)
+                    } else {
+                        cur_group.green.decode_cached_n(&mut buf)
+                    };
+                    if code < NUM_LITERAL_CODES as u16 {
+                        let (r, b_r) = cur_group.red.decode_cached_n(&mut buf);
+                        let (b, b_b) = cur_group.blue.decode_cached_n(&mut buf);
+                        consumed += b_g + b_r + b_b;
+                        out[pos] = alpha_hi | ((r as u32) << 16) | ((code as u32) << 8) | (b as u32);
+                        pos += 1;
+                    } else {
+                        consumed += b_g;
+                        if !handle_non_literal_inline(
+                            code,
+                            &cur_group.dist,
+                            data,
+                            safe_end,
+                            &mut byte_pos,
+                            &mut buf,
+                            &mut consumed,
+                            out,
+                            &mut pos,
+                            ctx,
+                        )? {
+                            synced = true;
+                            x += pos - span_start_pos;
+                            while x >= width {
+                                x -= width;
+                                y += 1;
+                            }
+                            break 'outer;
+                        }
+                    }
+                }
+            } else {
+                while pos < block_end {
+                    if consumed > 19 {
+                        byte_pos += (consumed >> 3) as usize;
+                        consumed &= 7;
+                        if byte_pos > safe_end {
+                            x += pos - span_start_pos;
+                            while x >= width {
+                                x -= width;
+                                y += 1;
+                            }
+                            break 'outer;
+                        }
+                        let c: [u8; 8] = data[byte_pos..byte_pos + 8].try_into().unwrap();
+                        buf = u64::from_le_bytes(c) >> consumed;
+                    }
+                    let (code, b_g) = cur_group.green.decode_cached_n(&mut buf);
+                    if code < NUM_LITERAL_CODES as u16 {
+                        let (r, b_r) = cur_group.red.decode_cached_n(&mut buf);
+                        let (b, b_b) = cur_group.blue.decode_cached_n(&mut buf);
+                        consumed += b_g + b_r + b_b;
+                        out[pos] = alpha_hi | ((r as u32) << 16) | ((code as u32) << 8) | (b as u32);
+                        pos += 1;
+                    } else {
+                        consumed += b_g;
+                        if !handle_non_literal_inline(
+                            code,
+                            &cur_group.dist,
+                            data,
+                            safe_end,
+                            &mut byte_pos,
+                            &mut buf,
+                            &mut consumed,
+                            out,
+                            &mut pos,
+                            ctx,
+                        )? {
+                            synced = true;
+                            x += pos - span_start_pos;
+                            while x >= width {
+                                x -= width;
+                                y += 1;
+                            }
+                            break 'outer;
+                        }
+                    }
+                }
+            }
+        } else {
+            // General variable-alpha group span.
+            let packed_tbl = &cur_group.packed;
+            let use_packed = cur_group.use_packed;
+            while pos < block_end {
+                if consumed > 7 {
+                    byte_pos += (consumed >> 3) as usize;
+                    consumed &= 7;
+                    if byte_pos > safe_end {
+                        x += pos - span_start_pos;
+                        while x >= width {
+                            x -= width;
+                            y += 1;
+                        }
+                        break 'outer;
+                    }
+                    let c: [u8; 8] = data[byte_pos..byte_pos + 8].try_into().unwrap();
+                    buf = u64::from_le_bytes(c) >> consumed;
+                }
+                let (code, b_g): (u16, u32) = if use_packed {
+                    let packed = packed_tbl[(buf & PACKED_MASK) as usize];
+                    if (packed as i64) >= 0 {
+                        let n = (packed >> 32) as u32;
+                        out[pos] = packed as u32;
+                        pos += 1;
+                        buf >>= n;
+                        consumed += n;
+                        while pos < block_end && consumed <= PACKED_DRAIN_LIMIT {
+                            let p2 = packed_tbl[(buf & PACKED_MASK) as usize];
+                            if (p2 as i64) < 0 {
+                                break;
+                            }
+                            let n2 = (p2 >> 32) as u32;
+                            out[pos] = p2 as u32;
+                            pos += 1;
+                            buf >>= n2;
+                            consumed += n2;
+                        }
+                        continue;
+                    } else if packed != PACKED_MISS {
+                        let n = ((packed >> 32) as u32) & 0x3F;
+                        buf >>= n;
+                        (packed as u16, n)
+                    } else {
+                        cur_group.green.decode_cached_n(&mut buf)
+                    }
+                } else {
+                    cur_group.green.decode_cached_n(&mut buf)
+                };
+                if code < NUM_LITERAL_CODES as u16 {
+                    let (r, b_r) = cur_group.red.decode_cached_n(&mut buf);
+                    let (b, b_b) = cur_group.blue.decode_cached_n(&mut buf);
+                    consumed += b_g + b_r + b_b;
+                    if cur_group.one_fill_literal
+                        || consumed <= 49
+                        || refill_consumed(data, safe_end, &mut byte_pos, &mut buf, &mut consumed)
+                    {
+                        let (a, b_a) = cur_group.alpha.decode_cached_n(&mut buf);
+                        consumed += b_a;
+                        out[pos] = ((a as u32) << 24) | ((r as u32) << 16) | ((code as u32) << 8) | (b as u32);
+                    } else {
+                        ctx.br.seek_bit_pos(byte_pos * 8 + consumed as usize);
+                        let a = cur_group.alpha.read_symbol(ctx.br) as u32;
+                        if ctx.br.is_eos() {
+                            return Err(Error::Truncated);
+                        }
+                        out[pos] = (a << 24) | ((r as u32) << 16) | ((code as u32) << 8) | (b as u32);
+                        pos += 1;
+                        synced = true;
+                        x += pos - span_start_pos;
+                        while x >= width {
+                            x -= width;
+                            y += 1;
+                        }
+                        break 'outer;
+                    }
+                    pos += 1;
+                } else {
+                    consumed += b_g;
+                    if !handle_non_literal_inline(
+                        code,
+                        &cur_group.dist,
+                        data,
+                        safe_end,
+                        &mut byte_pos,
+                        &mut buf,
+                        &mut consumed,
+                        out,
+                        &mut pos,
+                        ctx,
+                    )? {
+                        synced = true;
+                        x += pos - span_start_pos;
+                        while x >= width {
+                            x -= width;
+                            y += 1;
+                        }
+                        break 'outer;
+                    }
+                }
+            }
+        }
+
+        if pos == block_end {
+            x = span_end_x;
+            if x == width {
+                x = 0;
+                y += 1;
+            }
+        } else {
+            x += pos - span_start_pos;
+            while x >= width {
+                x -= width;
+                y += 1;
+            }
+        }
+    }
+
+    if !synced {
+        ctx.br.seek_bit_pos(byte_pos * 8 + consumed as usize);
+    }
+    Ok((pos, x, y))
 }
 
 #[inline(always)]
@@ -1129,100 +1655,101 @@ fn decode_pixel_stream(
         let mut pos = 0usize;
 
         if !br.is_eos()
-            && let Some((g_root, g_ent)) = grp.green.as_fast_root()
+            && let Some(g_ent) = grp.green.fast_entries()
         {
+            let mut ctx = NonLiteralCtx {
+                br,
+                width,
+                use_cache,
+                cache_pos: &mut cache_pos,
+                color_cache,
+                cache_shift,
+            };
             if let Some(arb) = grp.trivial_arb {
-                pos = decode_single_trivial_arb_fast(
-                    br,
-                    width,
-                    grp,
-                    g_root,
-                    g_ent,
-                    arb,
-                    use_cache,
-                    &mut cache_pos,
-                    color_cache,
-                    cache_shift,
-                    out,
-                )?;
+                pos = decode_single_trivial_arb_fast(g_ent, &grp.dist, arb, out, &mut ctx)?;
             } else if grp.use_packed
-                && let Some((r_root, r_ent)) = grp.red.as_fast_root()
-                && let Some((b_root, b_ent)) = grp.blue.as_fast_root()
+                && let Some(r_ent) = grp.red.fast_entries()
+                && let Some(b_ent) = grp.blue.fast_entries()
             {
-                pos = decode_single_packed_fast(
-                    br,
-                    width,
-                    grp,
-                    g_root,
-                    g_ent,
-                    r_root,
-                    r_ent,
-                    b_root,
-                    b_ent,
-                    use_cache,
-                    &mut cache_pos,
-                    color_cache,
-                    cache_shift,
-                    out,
-                )?;
+                if let Some(a_sym) = grp.alpha.single_symbol() {
+                    if a_sym == 0xFF {
+                        pos = decode_single_packed_opaque_fast::<true>(
+                            &grp.packed,
+                            g_ent,
+                            r_ent,
+                            b_ent,
+                            &grp.dist,
+                            0xFF00_0000,
+                            out,
+                            &mut ctx,
+                        )?;
+                    } else {
+                        pos = decode_single_packed_opaque_fast::<false>(
+                            &grp.packed,
+                            g_ent,
+                            r_ent,
+                            b_ent,
+                            &grp.dist,
+                            (a_sym as u32) << 24,
+                            out,
+                            &mut ctx,
+                        )?;
+                    }
+                } else if let Some(a_ent) = grp.alpha.fast_entries() {
+                    pos = decode_single_packed_alpha_fast(grp, g_ent, r_ent, b_ent, a_ent, out, &mut ctx)?;
+                }
             } else if let Some(a_sym) = grp.alpha.single_symbol()
-                && let Some((r_root, r_ent)) = grp.red.as_fast_root()
-                && let Some((b_root, b_ent)) = grp.blue.as_fast_root()
+                && let Some(r_ent) = grp.red.fast_entries()
+                && let Some(b_ent) = grp.blue.fast_entries()
             {
-                pos = decode_single_opaque_fast(
-                    br,
-                    width,
-                    grp,
-                    g_root,
-                    g_ent,
-                    r_root,
-                    r_ent,
-                    b_root,
-                    b_ent,
-                    (a_sym as u32) << 24,
-                    use_cache,
-                    &mut cache_pos,
-                    color_cache,
-                    cache_shift,
-                    out,
-                )?;
+                if a_sym == 0xFF {
+                    pos =
+                        decode_single_opaque_fast::<true>(g_ent, r_ent, b_ent, &grp.dist, 0xFF00_0000, out, &mut ctx)?;
+                } else {
+                    pos = decode_single_opaque_fast::<false>(
+                        g_ent,
+                        r_ent,
+                        b_ent,
+                        &grp.dist,
+                        (a_sym as u32) << 24,
+                        out,
+                        &mut ctx,
+                    )?;
+                }
             } else if let Some((r_root, r_ent)) = grp.red.as_fast_root()
                 && let Some((b_root, b_ent)) = grp.blue.as_fast_root()
                 && let Some((a_root, a_ent)) = grp.alpha.as_fast_root()
-                && let Some(safe_end) = br.data().len().checked_sub(8)
+                && let Some((g_root, _)) = grp.green.as_fast_root()
+                && let Some(safe_end) = ctx.br.data().len().checked_sub(8)
             {
-                let data = br.data();
-                let mut bit_pos = br.bit_pos();
-                let mut buf = 0u64;
-                let mut bits = 0u32;
+                let data = ctx.br.data();
+                let start_bit = ctx.br.bit_pos();
+                let mut byte_pos = start_bit >> 3;
+                let mut consumed = (start_bit & 7) as u32;
                 let mut synced = false;
-                while pos < total {
-                    if bits < 57 && !refill_cached(data, safe_end, bit_pos, &mut buf, &mut bits) {
-                        break;
-                    }
-                    let (code, b_g) = decode_fast_root_n(g_root, g_ent, &mut buf);
-                    if code < NUM_LITERAL_CODES as u16 {
-                        let (r, b_r) = decode_fast_root_n(r_root, r_ent, &mut buf);
-                        let (b, b_b) = decode_fast_root_n(b_root, b_ent, &mut buf);
-                        let rgb_used = b_g + b_r + b_b;
-                        if grp.one_fill_literal {
-                            let (a, b_a) = decode_fast_root_n(a_root, a_ent, &mut buf);
-                            let used = rgb_used + b_a;
-                            bit_pos += used as usize;
-                            bits -= used;
-                            out[pos] = ((a as u32) << 24) | ((r as u32) << 16) | ((code as u32) << 8) | (b as u32);
-                        } else {
-                            bit_pos += rgb_used as usize;
-                            bits -= rgb_used;
-                            if bits >= 15 || refill_cached(data, safe_end, bit_pos, &mut buf, &mut bits) {
+                if byte_pos <= safe_end {
+                    let chunk: [u8; 8] = data[byte_pos..byte_pos + 8].try_into().unwrap();
+                    let mut buf = u64::from_le_bytes(chunk) >> consumed;
+                    while pos < total {
+                        if consumed > 7 && !refill_consumed(data, safe_end, &mut byte_pos, &mut buf, &mut consumed) {
+                            break;
+                        }
+                        let (code, b_g) = decode_fast_root_n(g_root, g_ent, &mut buf);
+                        if code < NUM_LITERAL_CODES as u16 {
+                            let (r, b_r) = decode_fast_root_n(r_root, r_ent, &mut buf);
+                            let (b, b_b) = decode_fast_root_n(b_root, b_ent, &mut buf);
+                            consumed += b_g + b_r + b_b;
+                            if grp.one_fill_literal
+                                || consumed <= 49
+                                || refill_consumed(data, safe_end, &mut byte_pos, &mut buf, &mut consumed)
+                            {
                                 let (a, b_a) = decode_fast_root_n(a_root, a_ent, &mut buf);
-                                bit_pos += b_a as usize;
-                                bits -= b_a;
+                                consumed += b_a;
                                 out[pos] = ((a as u32) << 24) | ((r as u32) << 16) | ((code as u32) << 8) | (b as u32);
                             } else {
-                                br.seek_bit_pos(bit_pos);
-                                let a = grp.alpha.read_symbol(br) as u32;
-                                if br.is_eos() {
+                                ctx.br.seek_bit_pos(byte_pos * 8 + consumed as usize);
+                                let a = grp.alpha.read_symbol(ctx.br) as u32;
+                                if ctx.br.is_eos() {
                                     return Err(Error::Truncated);
                                 }
                                 out[pos] = (a << 24) | ((r as u32) << 16) | ((code as u32) << 8) | (b as u32);
@@ -1230,62 +1757,36 @@ fn decode_pixel_stream(
                                 synced = true;
                                 break;
                             }
+                            pos += 1;
+                        } else {
+                            consumed += b_g;
+                            let (st, fast_ok) = handle_non_literal_cached(
+                                code,
+                                &grp.dist,
+                                data,
+                                safe_end,
+                                StreamState {
+                                    byte_pos,
+                                    buf,
+                                    consumed,
+                                    pos,
+                                },
+                                out,
+                                &mut ctx,
+                            )?;
+                            byte_pos = st.byte_pos;
+                            buf = st.buf;
+                            consumed = st.consumed;
+                            pos = st.pos;
+                            if !fast_ok {
+                                synced = true;
+                                break;
+                            }
                         }
-                        pos += 1;
-                    } else if code < (NUM_LITERAL_CODES + NUM_LENGTH_CODES) as u16 {
-                        let (length, b_len) = read_prefix_cached(&mut buf, (code as u32) - NUM_LITERAL_CODES as u32);
-                        let used = b_g + b_len;
-                        bit_pos += used as usize;
-                        bits -= used;
-                        let (dist, fast_ok) =
-                            if bits >= 33 || refill_cached(data, safe_end, bit_pos, &mut buf, &mut bits) {
-                                let (dsym, b_ds) = grp.dist.decode_cached_n(&mut buf);
-                                let (plane_code, b_de) = read_prefix_cached(&mut buf, dsym as u32);
-                                let d_used = b_ds + b_de;
-                                bit_pos += d_used as usize;
-                                bits -= d_used;
-                                (plane_code_to_distance(width, plane_code), true)
-                            } else {
-                                br.seek_bit_pos(bit_pos);
-                                let dsym = grp.dist.read_symbol(br) as u32;
-                                let plane_code = read_prefix_value(br, dsym);
-                                if br.is_eos() {
-                                    return Err(Error::Truncated);
-                                }
-                                (plane_code_to_distance(width, plane_code), false)
-                            };
-                        if dist > pos || pos + length > total {
-                            return Err(Error::InvalidBitstream);
-                        }
-                        copy_lz77_lazy(
-                            out,
-                            pos,
-                            dist,
-                            length,
-                            use_cache,
-                            &mut cache_pos,
-                            color_cache,
-                            cache_shift,
-                        );
-                        pos += length;
-                        if !fast_ok {
-                            synced = true;
-                            break;
-                        }
-                    } else {
-                        bit_pos += b_g as usize;
-                        bits -= b_g;
-                        let cache_idx = (code as usize) - (NUM_LITERAL_CODES + NUM_LENGTH_CODES);
-                        if !use_cache || cache_idx >= color_cache.len() {
-                            return Err(Error::InvalidBitstream);
-                        }
-                        catch_up_color_cache(out, &mut cache_pos, pos, color_cache, cache_shift);
-                        out[pos] = color_cache[cache_idx];
-                        pos += 1;
                     }
-                }
-                if !synced {
-                    br.seek_bit_pos(bit_pos);
+                    if !synced {
+                        ctx.br.seek_bit_pos(byte_pos * 8 + consumed as usize);
+                    }
                 }
             }
         }
@@ -1343,200 +1844,27 @@ fn decode_pixel_stream(
     let huff_xsize = subsample_size(width, huff_bits);
     let huff_mask = (1usize << huff_bits) - 1;
 
-    let mut pos = 0usize;
-    let mut x = 0usize;
-    let mut y = 0usize;
-    let mut cur_group = &groups[huff_image[0] as usize];
+    let (mut pos, mut x, mut y) = if !br.is_eos() {
+        let mut ctx = NonLiteralCtx {
+            br,
+            width,
+            use_cache,
+            cache_pos: &mut cache_pos,
+            color_cache,
+            cache_shift,
+        };
+        decode_multi_group_fast(width, groups, huff_image, huff_bits, huff_xsize, out, &mut ctx)?
+    } else {
+        (0, 0, 0)
+    };
 
-    // Register-cached branchless fast loop for multi-group images while >= 8 bytes remain.
-    let data = br.data();
-    if !br.is_eos()
-        && let Some(safe_end) = data.len().checked_sub(8)
-    {
-        let mut bit_pos = br.bit_pos();
-        let mut synced = false;
-
-        while pos < total {
-            if (x & huff_mask) == 0 {
-                let gidx = huff_image[(y >> huff_bits) * huff_xsize + (x >> huff_bits)] as usize;
-                cur_group = &groups[gidx];
-                if let Some(argb) = cur_group.trivial_code {
-                    let block_rem = ((x | huff_mask) + 1).min(width) - x;
-                    out[pos..pos + block_rem].fill(argb);
-                    if use_cache && block_rem >= 16 {
-                        catch_up_color_cache(out, &mut cache_pos, pos, color_cache, cache_shift);
-                        color_cache_insert(color_cache, cache_shift, argb);
-                        cache_pos = pos + block_rem;
-                    }
-                    pos += block_rem;
-                    x += block_rem;
-                    if x == width {
-                        x = 0;
-                        y += 1;
-                    }
-                    continue;
-                }
-            }
-
-            let byte_pos = bit_pos >> 3;
-            if byte_pos > safe_end {
-                break;
-            }
-            let chunk: [u8; 8] = data[byte_pos..byte_pos + 8].try_into().unwrap();
-            let mut buf = u64::from_le_bytes(chunk) >> (bit_pos & 7);
-
-            let (code, b_g): (u16, u32) = if cur_group.use_packed {
-                let packed = cur_group.packed[(buf & 63) as usize];
-                if packed.bits >= 0x80 {
-                    let mut n = (packed.bits & 0x7F) as u32;
-                    let block_rem = ((x | huff_mask) + 1).min(width) - x;
-                    out[pos] = packed.value;
-                    let mut drained = 1usize;
-                    buf >>= n;
-                    while drained < block_rem && n <= 51 {
-                        let p2 = cur_group.packed[(buf & 63) as usize];
-                        if p2.bits < 0x80 {
-                            break;
-                        }
-                        let n2 = (p2.bits & 0x7F) as u32;
-                        out[pos + drained] = p2.value;
-                        drained += 1;
-                        buf >>= n2;
-                        n += n2;
-                    }
-                    bit_pos += n as usize;
-                    pos += drained;
-                    x += drained;
-                    if x == width {
-                        x = 0;
-                        y += 1;
-                    }
-                    continue;
-                } else if packed.bits > 0 {
-                    let n = packed.bits as u32;
-                    buf >>= n;
-                    (packed.value as u16, n)
-                } else {
-                    cur_group.green.decode_cached_n(&mut buf)
-                }
-            } else {
-                cur_group.green.decode_cached_n(&mut buf)
-            };
-
-            if code < NUM_LITERAL_CODES as u16 {
-                if let Some(arb) = cur_group.trivial_arb {
-                    bit_pos += b_g as usize;
-                    out[pos] = arb | ((code as u32) << 8);
-                } else {
-                    let (r, b_r) = cur_group.red.decode_cached_n(&mut buf);
-                    let (b, b_b) = cur_group.blue.decode_cached_n(&mut buf);
-                    if cur_group.one_fill_literal {
-                        let (a, b_a) = cur_group.alpha.decode_cached_n(&mut buf);
-                        bit_pos += (b_g + b_r + b_b + b_a) as usize;
-                        out[pos] = ((a as u32) << 24) | ((r as u32) << 16) | ((code as u32) << 8) | (b as u32);
-                    } else {
-                        bit_pos += (b_g + b_r + b_b) as usize;
-                        let a_byte = bit_pos >> 3;
-                        if a_byte <= safe_end {
-                            let a_chunk: [u8; 8] = data[a_byte..a_byte + 8].try_into().unwrap();
-                            let mut a_buf = u64::from_le_bytes(a_chunk) >> (bit_pos & 7);
-                            let (a, b_a) = cur_group.alpha.decode_cached_n(&mut a_buf);
-                            bit_pos += b_a as usize;
-                            out[pos] = ((a as u32) << 24) | ((r as u32) << 16) | ((code as u32) << 8) | (b as u32);
-                        } else {
-                            br.seek_bit_pos(bit_pos);
-                            let a = cur_group.alpha.read_symbol(br) as u32;
-                            if br.is_eos() {
-                                return Err(Error::Truncated);
-                            }
-                            out[pos] = (a << 24) | ((r as u32) << 16) | ((code as u32) << 8) | (b as u32);
-                            pos += 1;
-                            x += 1;
-                            if x == width {
-                                x = 0;
-                                y += 1;
-                            }
-                            synced = true;
-                            break;
-                        }
-                    }
-                }
-                pos += 1;
-                x += 1;
-                if x == width {
-                    x = 0;
-                    y += 1;
-                }
-            } else if code < (NUM_LITERAL_CODES + NUM_LENGTH_CODES) as u16 {
-                let (length, b_len) = read_prefix_cached(&mut buf, (code as u32) - NUM_LITERAL_CODES as u32);
-                bit_pos += (b_g + b_len) as usize;
-                let d_byte = bit_pos >> 3;
-                let (dist, fast_ok) = if d_byte <= safe_end {
-                    let d_chunk: [u8; 8] = data[d_byte..d_byte + 8].try_into().unwrap();
-                    let mut d_buf = u64::from_le_bytes(d_chunk) >> (bit_pos & 7);
-                    let (dsym, b_ds) = cur_group.dist.decode_cached_n(&mut d_buf);
-                    let (plane_code, b_de) = read_prefix_cached(&mut d_buf, dsym as u32);
-                    bit_pos += (b_ds + b_de) as usize;
-                    (plane_code_to_distance(width, plane_code), true)
-                } else {
-                    br.seek_bit_pos(bit_pos);
-                    let dsym = cur_group.dist.read_symbol(br) as u32;
-                    let plane_code = read_prefix_value(br, dsym);
-                    if br.is_eos() {
-                        return Err(Error::Truncated);
-                    }
-                    (plane_code_to_distance(width, plane_code), false)
-                };
-                if dist > pos || pos + length > total {
-                    return Err(Error::InvalidBitstream);
-                }
-                copy_lz77_lazy(
-                    out,
-                    pos,
-                    dist,
-                    length,
-                    use_cache,
-                    &mut cache_pos,
-                    color_cache,
-                    cache_shift,
-                );
-                pos += length;
-                x += length;
-                while x >= width {
-                    x -= width;
-                    y += 1;
-                }
-                if pos < total {
-                    let gidx = huff_image[(y >> huff_bits) * huff_xsize + (x >> huff_bits)] as usize;
-                    cur_group = &groups[gidx];
-                }
-                if !fast_ok {
-                    synced = true;
-                    break;
-                }
-            } else {
-                bit_pos += b_g as usize;
-                let cache_idx = (code as usize) - (NUM_LITERAL_CODES + NUM_LENGTH_CODES);
-                if !use_cache || cache_idx >= color_cache.len() {
-                    return Err(Error::InvalidBitstream);
-                }
-                catch_up_color_cache(out, &mut cache_pos, pos, color_cache, cache_shift);
-                out[pos] = color_cache[cache_idx];
-                pos += 1;
-                x += 1;
-                if x == width {
-                    x = 0;
-                    y += 1;
-                }
-            }
-        }
-
-        if !synced {
-            br.seek_bit_pos(bit_pos);
-        }
-    }
-
-    // Multi-group tail loop (final <= 8 bytes).
+    // Multi-group tail loop (final <= 8 bytes). Refresh `cur_group` in case the fast loop
+    // exited mid-block where `(x & huff_mask) != 0`.
+    let mut cur_group = if pos < total {
+        &groups[huff_image[(y >> huff_bits) * huff_xsize + (x >> huff_bits)] as usize]
+    } else {
+        &groups[0]
+    };
     while pos < total {
         if (x & huff_mask) == 0 {
             let gidx = huff_image[(y >> huff_bits) * huff_xsize + (x >> huff_bits)] as usize;

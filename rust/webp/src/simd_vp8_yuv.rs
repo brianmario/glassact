@@ -188,67 +188,118 @@ mod neon {
         }
 
         // Vectorized interior: 8 chroma intervals -> 16 pixels per iteration (`px = 2*x - 1 .. +16`).
+        // Hoist the opaque-alpha check outside the loop so the common opaque VP8 path has zero per-step branches.
         let mut x = 1usize;
-        while x + 7 <= last_pair {
-            let (tu16, bu16) = upsample_8_pairs(
-                load8(&top_u[x - 1..]),
-                load8(&top_u[x..]),
-                load8(&cur_u[x - 1..]),
-                load8(&cur_u[x..]),
-            );
-            let (tv16, bv16) = upsample_8_pairs(
-                load8(&top_v[x - 1..]),
-                load8(&top_v[x..]),
-                load8(&cur_v[x - 1..]),
-                load8(&cur_v[x..]),
-            );
-            let px_off = 2 * x - 1;
-            let ty16 = load16(&top_y[px_off..]);
-            let by16 = load16(&bot_y[px_off..]);
-            let (ta_lo, ta_hi) = match top_a {
-                Some(a) => {
-                    let v = load16(&a[px_off..]);
-                    (vget_low_u8(v), vget_high_u8(v))
-                }
-                None => (opaque, opaque),
-            };
-            let (ba_lo, ba_hi) = match bot_a {
-                Some(a) => {
-                    let v = load16(&a[px_off..]);
-                    (vget_low_u8(v), vget_high_u8(v))
-                }
-                None => (opaque, opaque),
-            };
-            let d_off = px_off * 4;
-            convert_8_store(
-                vget_low_u8(ty16),
-                vget_low_u8(tu16),
-                vget_low_u8(tv16),
-                ta_lo,
-                &mut top_dst[d_off..],
-            );
-            convert_8_store(
-                vget_high_u8(ty16),
-                vget_high_u8(tu16),
-                vget_high_u8(tv16),
-                ta_hi,
-                &mut top_dst[d_off + 32..],
-            );
-            convert_8_store(
-                vget_low_u8(by16),
-                vget_low_u8(bu16),
-                vget_low_u8(bv16),
-                ba_lo,
-                &mut bot_dst[d_off..],
-            );
-            convert_8_store(
-                vget_high_u8(by16),
-                vget_high_u8(bu16),
-                vget_high_u8(bv16),
-                ba_hi,
-                &mut bot_dst[d_off + 32..],
-            );
-            x += 8;
+        if top_a.is_none() && bot_a.is_none() {
+            while x + 7 <= last_pair {
+                let (tu16, bu16) = upsample_8_pairs(
+                    load8(&top_u[x - 1..]),
+                    load8(&top_u[x..]),
+                    load8(&cur_u[x - 1..]),
+                    load8(&cur_u[x..]),
+                );
+                let (tv16, bv16) = upsample_8_pairs(
+                    load8(&top_v[x - 1..]),
+                    load8(&top_v[x..]),
+                    load8(&cur_v[x - 1..]),
+                    load8(&cur_v[x..]),
+                );
+                let px_off = 2 * x - 1;
+                let ty16 = load16(&top_y[px_off..]);
+                let by16 = load16(&bot_y[px_off..]);
+                let d_off = px_off * 4;
+                convert_8_store(
+                    vget_low_u8(ty16),
+                    vget_low_u8(tu16),
+                    vget_low_u8(tv16),
+                    opaque,
+                    &mut top_dst[d_off..],
+                );
+                convert_8_store(
+                    vget_high_u8(ty16),
+                    vget_high_u8(tu16),
+                    vget_high_u8(tv16),
+                    opaque,
+                    &mut top_dst[d_off + 32..],
+                );
+                convert_8_store(
+                    vget_low_u8(by16),
+                    vget_low_u8(bu16),
+                    vget_low_u8(bv16),
+                    opaque,
+                    &mut bot_dst[d_off..],
+                );
+                convert_8_store(
+                    vget_high_u8(by16),
+                    vget_high_u8(bu16),
+                    vget_high_u8(bv16),
+                    opaque,
+                    &mut bot_dst[d_off + 32..],
+                );
+                x += 8;
+            }
+        } else {
+            while x + 7 <= last_pair {
+                let (tu16, bu16) = upsample_8_pairs(
+                    load8(&top_u[x - 1..]),
+                    load8(&top_u[x..]),
+                    load8(&cur_u[x - 1..]),
+                    load8(&cur_u[x..]),
+                );
+                let (tv16, bv16) = upsample_8_pairs(
+                    load8(&top_v[x - 1..]),
+                    load8(&top_v[x..]),
+                    load8(&cur_v[x - 1..]),
+                    load8(&cur_v[x..]),
+                );
+                let px_off = 2 * x - 1;
+                let ty16 = load16(&top_y[px_off..]);
+                let by16 = load16(&bot_y[px_off..]);
+                let (ta_lo, ta_hi) = match top_a {
+                    Some(a) => {
+                        let v = load16(&a[px_off..]);
+                        (vget_low_u8(v), vget_high_u8(v))
+                    }
+                    None => (opaque, opaque),
+                };
+                let (ba_lo, ba_hi) = match bot_a {
+                    Some(a) => {
+                        let v = load16(&a[px_off..]);
+                        (vget_low_u8(v), vget_high_u8(v))
+                    }
+                    None => (opaque, opaque),
+                };
+                let d_off = px_off * 4;
+                convert_8_store(
+                    vget_low_u8(ty16),
+                    vget_low_u8(tu16),
+                    vget_low_u8(tv16),
+                    ta_lo,
+                    &mut top_dst[d_off..],
+                );
+                convert_8_store(
+                    vget_high_u8(ty16),
+                    vget_high_u8(tu16),
+                    vget_high_u8(tv16),
+                    ta_hi,
+                    &mut top_dst[d_off + 32..],
+                );
+                convert_8_store(
+                    vget_low_u8(by16),
+                    vget_low_u8(bu16),
+                    vget_low_u8(bv16),
+                    ba_lo,
+                    &mut bot_dst[d_off..],
+                );
+                convert_8_store(
+                    vget_high_u8(by16),
+                    vget_high_u8(bu16),
+                    vget_high_u8(bv16),
+                    ba_hi,
+                    &mut bot_dst[d_off + 32..],
+                );
+                x += 8;
+            }
         }
 
         // Scalar tail for remaining interior pairs.
@@ -443,54 +494,92 @@ mod sse2 {
         }
 
         let mut x = 1usize;
-        while x + 7 <= last_pair {
-            let (tu16, bu16) = upsample_8_pairs(
-                load8(&top_u[x - 1..]),
-                load8(&top_u[x..]),
-                load8(&cur_u[x - 1..]),
-                load8(&cur_u[x..]),
-            );
-            let (tv16, bv16) = upsample_8_pairs(
-                load8(&top_v[x - 1..]),
-                load8(&top_v[x..]),
-                load8(&cur_v[x - 1..]),
-                load8(&cur_v[x..]),
-            );
-            let px_off = 2 * x - 1;
-            let ty16 = load16(&top_y[px_off..]);
-            let by16 = load16(&bot_y[px_off..]);
-            let (ta_lo, ta_hi) = match top_a {
-                Some(a) => {
-                    let v = load16(&a[px_off..]);
-                    (v, _mm_srli_si128::<8>(v))
-                }
-                None => (opaque, opaque),
-            };
-            let (ba_lo, ba_hi) = match bot_a {
-                Some(a) => {
-                    let v = load16(&a[px_off..]);
-                    (v, _mm_srli_si128::<8>(v))
-                }
-                None => (opaque, opaque),
-            };
-            let d_off = px_off * 4;
-            convert_8_store(ty16, tu16, tv16, ta_lo, &mut top_dst[d_off..]);
-            convert_8_store(
-                _mm_srli_si128::<8>(ty16),
-                _mm_srli_si128::<8>(tu16),
-                _mm_srli_si128::<8>(tv16),
-                ta_hi,
-                &mut top_dst[d_off + 32..],
-            );
-            convert_8_store(by16, bu16, bv16, ba_lo, &mut bot_dst[d_off..]);
-            convert_8_store(
-                _mm_srli_si128::<8>(by16),
-                _mm_srli_si128::<8>(bu16),
-                _mm_srli_si128::<8>(bv16),
-                ba_hi,
-                &mut bot_dst[d_off + 32..],
-            );
-            x += 8;
+        if top_a.is_none() && bot_a.is_none() {
+            while x + 7 <= last_pair {
+                let (tu16, bu16) = upsample_8_pairs(
+                    load8(&top_u[x - 1..]),
+                    load8(&top_u[x..]),
+                    load8(&cur_u[x - 1..]),
+                    load8(&cur_u[x..]),
+                );
+                let (tv16, bv16) = upsample_8_pairs(
+                    load8(&top_v[x - 1..]),
+                    load8(&top_v[x..]),
+                    load8(&cur_v[x - 1..]),
+                    load8(&cur_v[x..]),
+                );
+                let px_off = 2 * x - 1;
+                let ty16 = load16(&top_y[px_off..]);
+                let by16 = load16(&bot_y[px_off..]);
+                let d_off = px_off * 4;
+                convert_8_store(ty16, tu16, tv16, opaque, &mut top_dst[d_off..]);
+                convert_8_store(
+                    _mm_srli_si128::<8>(ty16),
+                    _mm_srli_si128::<8>(tu16),
+                    _mm_srli_si128::<8>(tv16),
+                    opaque,
+                    &mut top_dst[d_off + 32..],
+                );
+                convert_8_store(by16, bu16, bv16, opaque, &mut bot_dst[d_off..]);
+                convert_8_store(
+                    _mm_srli_si128::<8>(by16),
+                    _mm_srli_si128::<8>(bu16),
+                    _mm_srli_si128::<8>(bv16),
+                    opaque,
+                    &mut bot_dst[d_off + 32..],
+                );
+                x += 8;
+            }
+        } else {
+            while x + 7 <= last_pair {
+                let (tu16, bu16) = upsample_8_pairs(
+                    load8(&top_u[x - 1..]),
+                    load8(&top_u[x..]),
+                    load8(&cur_u[x - 1..]),
+                    load8(&cur_u[x..]),
+                );
+                let (tv16, bv16) = upsample_8_pairs(
+                    load8(&top_v[x - 1..]),
+                    load8(&top_v[x..]),
+                    load8(&cur_v[x - 1..]),
+                    load8(&cur_v[x..]),
+                );
+                let px_off = 2 * x - 1;
+                let ty16 = load16(&top_y[px_off..]);
+                let by16 = load16(&bot_y[px_off..]);
+                let (ta_lo, ta_hi) = match top_a {
+                    Some(a) => {
+                        let v = load16(&a[px_off..]);
+                        (v, _mm_srli_si128::<8>(v))
+                    }
+                    None => (opaque, opaque),
+                };
+                let (ba_lo, ba_hi) = match bot_a {
+                    Some(a) => {
+                        let v = load16(&a[px_off..]);
+                        (v, _mm_srli_si128::<8>(v))
+                    }
+                    None => (opaque, opaque),
+                };
+                let d_off = px_off * 4;
+                convert_8_store(ty16, tu16, tv16, ta_lo, &mut top_dst[d_off..]);
+                convert_8_store(
+                    _mm_srli_si128::<8>(ty16),
+                    _mm_srli_si128::<8>(tu16),
+                    _mm_srli_si128::<8>(tv16),
+                    ta_hi,
+                    &mut top_dst[d_off + 32..],
+                );
+                convert_8_store(by16, bu16, bv16, ba_lo, &mut bot_dst[d_off..]);
+                convert_8_store(
+                    _mm_srli_si128::<8>(by16),
+                    _mm_srli_si128::<8>(bu16),
+                    _mm_srli_si128::<8>(bv16),
+                    ba_hi,
+                    &mut bot_dst[d_off + 32..],
+                );
+                x += 8;
+            }
         }
 
         let top_px = top_dst.as_chunks_mut::<4>().0;

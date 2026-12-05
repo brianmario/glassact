@@ -10,8 +10,8 @@ use crate::vp8_loopfilter::{FilterParams, filter_macroblock};
 use crate::vp8_tables::{
     AC_QLOOKUP, B_DC_PRED, B_HD_PRED, B_HE_PRED, B_HU_PRED, B_LD_PRED, B_RD_PRED, B_TM_PRED, B_VE_PRED, B_VL_PRED,
     B_VR_PRED, CAT3_PROBS, CAT4_PROBS, CAT5_PROBS, CAT6_PROBS, COEFF_BANDS, COEFF_UPDATE_PROBS, DC_PRED, DC_QLOOKUP,
-    DEFAULT_COEFF_PROBS, H_PRED, KF_BMODE_PROBS, NUM_BANDS, NUM_CTX, NUM_MB_SEGMENTS, NUM_PROBAS, NUM_TYPES, TM_PRED,
-    V_PRED, ZIGZAG,
+    DEFAULT_COEFF_PROBS, DEFAULT_FLAT_COEFF_PROBS, H_PRED, KF_BMODE_PROBS, NUM_BANDS, NUM_CTX, NUM_MB_SEGMENTS,
+    NUM_PROBAS, NUM_TYPES, TM_PRED, V_PRED, ZIGZAG,
 };
 use crate::vp8_yuv::yuv420_to_bgra_fancy_band;
 use crate::{Error, MAX_DIMENSION, MAX_PIXELS, Result};
@@ -247,27 +247,20 @@ impl Vp8Decoder {
         // `refresh_entropy_probs` (1 bit, ignored for single keyframes).
         let _refresh_probs = p0.read_flag();
 
-        // Coefficient probability updates (RFC 6386 §13.4).
+        // Coefficient probability updates (RFC 6386 §13.4), register-cached across all 1,056 checks.
         let mut band_probs = DEFAULT_COEFF_PROBS;
-        for t in 0..NUM_TYPES {
-            for b in 0..NUM_BANDS {
-                for c in 0..NUM_CTX {
-                    for p in 0..NUM_PROBAS {
-                        if p0.read_bool(COEFF_UPDATE_PROBS[t][b][c][p]) {
-                            band_probs[t][b][c][p] = p0.read_literal(8) as u8;
-                        }
+        let mut flat_probs_buf = [[[[0u8; NUM_PROBAS]; NUM_CTX]; 16]; NUM_TYPES];
+        let coeff_probs: &[[[[u8; NUM_PROBAS]; NUM_CTX]; 16]; NUM_TYPES] =
+            if read_coeff_prob_updates(&mut p0, &mut band_probs) {
+                for t in 0..NUM_TYPES {
+                    for n in 0..16 {
+                        flat_probs_buf[t][n] = band_probs[t][COEFF_BANDS[n]];
                     }
                 }
-            }
-        }
-        // Flatten by zigzag position `0..16` to eliminate `COEFF_BANDS[n]` indirection
-        // and bounds checks in the coefficient hot loop.
-        let mut coeff_probs = [[[[0u8; NUM_PROBAS]; NUM_CTX]; 16]; NUM_TYPES];
-        for t in 0..NUM_TYPES {
-            for n in 0..16 {
-                coeff_probs[t][n] = band_probs[t][COEFF_BANDS[n]];
-            }
-        }
+                &flat_probs_buf
+            } else {
+                &DEFAULT_FLAT_COEFF_PROBS
+            };
 
         let use_skip_proba = p0.read_flag();
         let skip_prob = if use_skip_proba { p0.read_literal(8) as u8 } else { 0 };
@@ -330,170 +323,56 @@ impl Vp8Decoder {
             let uv_row_base = (mb_y * 8 + 1) * uv_stride + PLANE_PAD;
 
             for mb_x in 0..mb_w {
-                // 1. Parse MB modes from Partition 0.
-                let segment = if seg.update_map {
-                    if !p0.read_bool(seg.probs[0]) {
-                        p0.read_bool(seg.probs[1]) as usize
-                    } else {
-                        p0.read_bool(seg.probs[2]) as usize + 2
-                    }
-                } else {
-                    0
-                };
-                let mb_skip_flag = if use_skip_proba { p0.read_bool(skip_prob) } else { false };
-
-                let is_i4x4 = !p0.read_bool(145);
-                let mut y_mode = DC_PRED;
+                // 1. Parse MB modes from Partition 0 (register-cached across the whole MB).
                 let mut b_modes = [B_DC_PRED; 16];
-                if !is_i4x4 {
-                    y_mode = if p0.read_bool(156) {
-                        if p0.read_bool(128) { TM_PRED } else { H_PRED }
-                    } else if p0.read_bool(163) {
-                        V_PRED
-                    } else {
-                        DC_PRED
-                    };
-                    self.top_modes[mb_x * 4..mb_x * 4 + 4].fill(y_mode);
-                    left_modes.fill(y_mode);
-                } else {
-                    for by in 0..4 {
-                        let mut left_m = left_modes[by];
-                        for bx in 0..4 {
-                            let above_m = self.top_modes[mb_x * 4 + bx];
-                            let prob = &KF_BMODE_PROBS[above_m as usize][left_m as usize];
-                            left_m = decode_bmode(&mut p0, prob);
-                            self.top_modes[mb_x * 4 + bx] = left_m;
-                            b_modes[by * 4 + bx] = left_m;
-                        }
-                        left_modes[by] = left_m;
-                    }
-                }
-                let uv_mode = if !p0.read_bool(142) {
-                    DC_PRED
-                } else if !p0.read_bool(114) {
-                    V_PRED
-                } else if p0.read_bool(183) {
-                    TM_PRED
-                } else {
-                    H_PRED
-                };
+                let (segment, mb_skip_flag, is_i4x4, y_mode, uv_mode) = decode_mb_modes(
+                    &mut p0,
+                    &seg,
+                    use_skip_proba,
+                    skip_prob,
+                    &mut self.top_modes[mb_x * 4..mb_x * 4 + 4],
+                    &mut left_modes,
+                    &mut b_modes,
+                );
                 if p0.is_eof() {
                     return Err(Error::Truncated);
                 }
 
-                // 2. Parse residual coefficients from token partition `tok_idx`.
-                // Bitmasks track which 4x4 blocks have AC or DC residuals (skipping empty blocks).
-                let mut y_ac_mask: u16 = 0;
-                let mut y_dc_mask: u16 = 0;
-                let mut u_ac_mask: u8 = 0;
-                let mut u_dc_mask: u8 = 0;
-                let mut v_ac_mask: u8 = 0;
-                let mut v_dc_mask: u8 = 0;
-
-                let has_any_nz = if mb_skip_flag {
+                // 2. Parse residual coefficients from token partition `tok_idx` in one
+                //    register-cached pass over all 24/25 blocks of the macroblock.
+                let masks = if mb_skip_flag {
                     self.top_nz[mb_x].nz = 0;
                     left_nz.nz = 0;
                     if !is_i4x4 {
                         self.top_nz[mb_x].nz_dc = 0;
                         left_nz.nz_dc = 0;
                     }
-                    false
+                    MbMasks::default()
                 } else {
                     let tbr = &mut token_decoders[tok_idx];
-                    let q = &dqm[segment];
-                    let first: usize;
-                    let y_type: usize;
-                    if !is_i4x4 {
-                        let mut dc = [0i16; 16];
-                        let ctx = (self.top_nz[mb_x].nz_dc + left_nz.nz_dc) as usize;
-                        let nz = decode_coeffs(tbr, &coeff_probs[1], ctx, q.y2, 0, &mut dc);
-                        let dc_flag = u8::from(nz > 0);
-                        self.top_nz[mb_x].nz_dc = dc_flag;
-                        left_nz.nz_dc = dc_flag;
-                        if nz > 1 {
-                            inverse_wht4x4(&dc, &mut y_coeffs);
-                        } else if nz == 1 {
-                            let dc0 = ((dc[0] as i32 + 3) >> 3) as i16;
-                            for k in 0..16 {
-                                y_coeffs[k * 16] = dc0;
-                            }
-                        }
-                        first = 1;
-                        y_type = 0;
-                    } else {
-                        first = 0;
-                        y_type = 3;
-                    }
-
-                    let mut tnz = self.top_nz[mb_x].nz & 0x0F;
-                    let mut lnz = left_nz.nz & 0x0F;
-                    let mut any = false;
-                    for by in 0..4 {
-                        let mut l = lnz & 1;
-                        for bx in 0..4 {
-                            let idx = by * 4 + bx;
-                            let ctx = (l + (tnz & 1)) as usize;
-                            let block = <&mut [i16; 16]>::try_from(&mut y_coeffs[idx * 16..(idx + 1) * 16]).unwrap();
-                            let nz = decode_coeffs(tbr, &coeff_probs[y_type], ctx, q.y1, first, block);
-                            l = u8::from(nz > first);
-                            tnz = (tnz >> 1) | (l << 7);
-                            if nz > 1 {
-                                y_ac_mask |= 1u16 << idx;
-                                any = true;
-                            } else if block[0] != 0 {
-                                y_dc_mask |= 1u16 << idx;
-                                any = true;
-                            }
-                        }
-                        tnz >>= 4;
-                        lnz = (lnz >> 1) | (l << 7);
-                    }
-                    let mut out_t_nz = tnz;
-                    let mut out_l_nz = lnz >> 4;
-
-                    // U (ch=0) and V (ch=1)
-                    for (ch_idx, (plane_coeffs, ac_mask, dc_mask)) in [
-                        (&mut u_coeffs, &mut u_ac_mask, &mut u_dc_mask),
-                        (&mut v_coeffs, &mut v_ac_mask, &mut v_dc_mask),
-                    ]
-                    .into_iter()
-                    .enumerate()
-                    {
-                        let shift = 4 + ch_idx * 2;
-                        let mut c_tnz = self.top_nz[mb_x].nz >> shift;
-                        let mut c_lnz = left_nz.nz >> shift;
-                        for by in 0..2 {
-                            let mut l = c_lnz & 1;
-                            for bx in 0..2 {
-                                let idx = by * 2 + bx;
-                                let ctx = (l + (c_tnz & 1)) as usize;
-                                let block =
-                                    <&mut [i16; 16]>::try_from(&mut plane_coeffs[idx * 16..(idx + 1) * 16]).unwrap();
-                                let nz = decode_coeffs(tbr, &coeff_probs[2], ctx, q.uv, 0, block);
-                                l = u8::from(nz > 0);
-                                c_tnz = (c_tnz >> 1) | (l << 3);
-                                if nz > 1 {
-                                    *ac_mask |= 1u8 << idx;
-                                    any = true;
-                                } else if block[0] != 0 {
-                                    *dc_mask |= 1u8 << idx;
-                                    any = true;
-                                }
-                            }
-                            c_tnz >>= 2;
-                            c_lnz = (c_lnz >> 1) | (l << 5);
-                        }
-                        out_t_nz |= (c_tnz & 0x03) << shift;
-                        out_l_nz |= ((c_lnz >> 4) & 0x03) << shift;
-                    }
-
-                    self.top_nz[mb_x].nz = out_t_nz;
-                    left_nz.nz = out_l_nz;
+                    let res = parse_mb_residuals(
+                        tbr,
+                        coeff_probs,
+                        &dqm[segment],
+                        is_i4x4,
+                        &mut self.top_nz[mb_x],
+                        &mut left_nz,
+                        &mut y_coeffs,
+                        &mut u_coeffs,
+                        &mut v_coeffs,
+                    );
                     if tbr.is_eof() {
                         return Err(Error::Truncated);
                     }
-                    any
+                    res
                 };
+                let y_ac_mask = masks.y_ac;
+                let y_dc_mask = masks.y_dc;
+                let u_ac_mask = masks.u_ac;
+                let u_dc_mask = masks.u_dc;
+                let v_ac_mask = masks.v_ac;
+                let v_dc_mask = masks.v_dc;
+                let has_any_nz = masks.has_any_nz;
 
                 // Record loop-filter parameters for this MB.
                 if filter_type > 0 {
@@ -735,173 +614,402 @@ fn precompute_filter_strengths(seg: &SegmentHeader, fhdr: &FilterHeader) -> [[Fi
     out
 }
 
-#[inline]
-fn decode_bmode(br: &mut BoolDecoder<'_>, prob: &[u8; 9]) -> u8 {
-    if !br.read_bool(prob[0]) {
-        B_DC_PRED
-    } else if !br.read_bool(prob[1]) {
-        B_TM_PRED
-    } else if !br.read_bool(prob[2]) {
-        B_VE_PRED
-    } else if !br.read_bool(prob[3]) {
-        if !br.read_bool(prob[4]) {
-            B_HE_PRED
-        } else if !br.read_bool(prob[5]) {
-            B_RD_PRED
-        } else {
-            B_VR_PRED
-        }
-    } else if !br.read_bool(prob[6]) {
-        B_LD_PRED
-    } else if !br.read_bool(prob[7]) {
-        B_VL_PRED
-    } else if !br.read_bool(prob[8]) {
-        B_HD_PRED
-    } else {
-        B_HU_PRED
-    }
+#[derive(Clone, Copy, Default)]
+struct MbMasks {
+    y_ac: u16,
+    y_dc: u16,
+    u_ac: u8,
+    u_dc: u8,
+    v_ac: u8,
+    v_dc: u8,
+    has_any_nz: bool,
 }
 
-#[cold]
-#[inline(never)]
-fn decode_large_coeff(br: &mut BoolDecoder<'_>, p: &[u8; NUM_PROBAS]) -> i32 {
-    if !br.read_bool(p[3]) {
-        if !br.read_bool(p[4]) {
-            2
-        } else {
-            3 + i32::from(br.read_bool(p[5]))
+macro_rules! refill_bool_reg {
+    ($br:expr, $data:expr, $safe_limit:expr, $pos:expr, $value:expr, $range:expr, $bits:expr) => {
+        if $bits < 0 {
+            if $pos < $safe_limit {
+                let chunk: [u8; 8] = $data[$pos..$pos + 8].try_into().unwrap();
+                let word = u64::from_be_bytes(chunk) >> 8;
+                $value = word | ($value << 56);
+                $pos += 7;
+                $bits += 56;
+            } else {
+                $br.restore($pos, $value, $range, $bits);
+                $br.load_bytes_tail_cold();
+                ($pos, $value, $range, $bits) = $br.parts();
+            }
         }
-    } else if !br.read_bool(p[6]) {
-        if !br.read_bool(p[7]) {
-            5 + i32::from(br.read_bool(159))
-        } else {
-            7 + 2 * i32::from(br.read_bool(165)) + i32::from(br.read_bool(145))
-        }
-    } else {
-        let bit1 = usize::from(br.read_bool(p[8]));
-        let bit0 = usize::from(br.read_bool(p[9 + bit1]));
-        let cat = 2 * bit1 + bit0;
-        let table = match cat {
-            0 => CAT3_PROBS,
-            1 => CAT4_PROBS,
-            2 => CAT5_PROBS,
-            _ => CAT6_PROBS,
-        };
-        let mut v = 0i32;
-        for &prob in table {
-            v = (v << 1) + i32::from(br.read_bool(prob));
-        }
-        v + 3 + (8 << cat)
-    }
+    };
 }
 
-/// Decodes one 4x4 block of quantized coefficients starting at zig-zag index `start`
-/// (`0` or `1`), returning the position past the last non-zero coefficient.
-/// Register-caches `(pos, value, range, bits)` across the entire block so LLVM never
-/// spills `BoolDecoder` state to memory between boolean reads.
+macro_rules! read_bool_reg {
+    ($br:expr, $data:expr, $safe_limit:expr, $pos:expr, $value:expr, $range:expr, $bits:expr, $prob:expr) => {{
+        refill_bool_reg!($br, $data, $safe_limit, $pos, $value, $range, $bits);
+        let bpos = $bits as u32;
+        let split = ($range * ($prob as u32)) >> 8;
+        let val = ($value >> bpos) as u32;
+        let bit = val > split;
+        if bit {
+            $range -= split;
+            $value -= ((split + 1) as u64) << bpos;
+        } else {
+            $range = split + 1;
+        }
+        let shift = $range.leading_zeros() - 24;
+        $range <<= shift;
+        $bits -= shift as i32;
+        $range -= 1;
+        bit
+    }};
+}
+
+/// Register-cached coefficient probability update pass over all 1,056 entries in Partition 0.
+/// Returns `true` if any probability was updated from its RFC 6386 default.
 #[inline(never)]
-fn decode_coeffs(
+fn read_coeff_prob_updates(
     br: &mut BoolDecoder<'_>,
+    band_probs: &mut [[[[u8; NUM_PROBAS]; NUM_CTX]; NUM_BANDS]; NUM_TYPES],
+) -> bool {
+    let data = br.data();
+    let safe_limit = data.len().saturating_sub(7);
+    let (mut pos, mut value, mut range, mut bits) = br.parts();
+    let mut any_updated = false;
+    for t in 0..NUM_TYPES {
+        for b in 0..NUM_BANDS {
+            for c in 0..NUM_CTX {
+                let upd = &COEFF_UPDATE_PROBS[t][b][c];
+                let dst = &mut band_probs[t][b][c];
+                for p in 0..NUM_PROBAS {
+                    if read_bool_reg!(br, data, safe_limit, pos, value, range, bits, upd[p]) {
+                        let mut v = 0u32;
+                        for _ in 0..8 {
+                            v = (v << 1)
+                                | u32::from(read_bool_reg!(br, data, safe_limit, pos, value, range, bits, 128u8));
+                        }
+                        dst[p] = v as u8;
+                        any_updated = true;
+                    }
+                }
+            }
+        }
+    }
+    br.restore(pos, value, range, bits);
+    any_updated
+}
+
+/// Register-cached Partition 0 macroblock header & intra-mode parser.
+#[inline(never)]
+fn decode_mb_modes(
+    br: &mut BoolDecoder<'_>,
+    seg: &SegmentHeader,
+    use_skip_proba: bool,
+    skip_prob: u8,
+    top_modes: &mut [u8],
+    left_modes: &mut [u8; 4],
+    b_modes: &mut [u8; 16],
+) -> (usize, bool, bool, u8, u8) {
+    let data = br.data();
+    let safe_limit = data.len().saturating_sub(7);
+    let (mut pos, mut value, mut range, mut bits) = br.parts();
+
+    macro_rules! rb {
+        ($p:expr) => {
+            read_bool_reg!(br, data, safe_limit, pos, value, range, bits, $p)
+        };
+    }
+
+    let segment = if seg.update_map {
+        if !rb!(seg.probs[0]) {
+            usize::from(rb!(seg.probs[1]))
+        } else {
+            usize::from(rb!(seg.probs[2])) + 2
+        }
+    } else {
+        0
+    };
+    let mb_skip_flag = if use_skip_proba { rb!(skip_prob) } else { false };
+
+    let is_i4x4 = !rb!(145u8);
+    let mut y_mode = DC_PRED;
+    if !is_i4x4 {
+        y_mode = if rb!(156u8) {
+            if rb!(128u8) { TM_PRED } else { H_PRED }
+        } else if rb!(163u8) {
+            V_PRED
+        } else {
+            DC_PRED
+        };
+        top_modes.fill(y_mode);
+        left_modes.fill(y_mode);
+    } else {
+        for by in 0..4 {
+            let mut left_m = left_modes[by];
+            for bx in 0..4 {
+                let above_m = top_modes[bx];
+                let prob = &KF_BMODE_PROBS[above_m as usize][left_m as usize];
+                left_m = if !rb!(prob[0]) {
+                    B_DC_PRED
+                } else if !rb!(prob[1]) {
+                    B_TM_PRED
+                } else if !rb!(prob[2]) {
+                    B_VE_PRED
+                } else if !rb!(prob[3]) {
+                    if !rb!(prob[4]) {
+                        B_HE_PRED
+                    } else if !rb!(prob[5]) {
+                        B_RD_PRED
+                    } else {
+                        B_VR_PRED
+                    }
+                } else if !rb!(prob[6]) {
+                    B_LD_PRED
+                } else if !rb!(prob[7]) {
+                    B_VL_PRED
+                } else if !rb!(prob[8]) {
+                    B_HD_PRED
+                } else {
+                    B_HU_PRED
+                };
+                top_modes[bx] = left_m;
+                b_modes[by * 4 + bx] = left_m;
+            }
+            left_modes[by] = left_m;
+        }
+    }
+    let uv_mode = if !rb!(142u8) {
+        DC_PRED
+    } else if !rb!(114u8) {
+        V_PRED
+    } else if rb!(183u8) {
+        TM_PRED
+    } else {
+        H_PRED
+    };
+
+    br.restore(pos, value, range, bits);
+    (segment, mb_skip_flag, is_i4x4, y_mode, uv_mode)
+}
+
+/// Decodes one 4x4 block of quantized coefficients in-register (including `|coeff| >= 2`
+/// magnitudes and branchless equiprobable signs) using the caller's live `BoolDecoder` registers.
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn decode_block_reg(
+    br: &mut BoolDecoder<'_>,
+    data: &[u8],
+    safe_limit: usize,
+    pos: &mut usize,
+    value: &mut u64,
+    range: &mut u32,
+    bits: &mut i32,
     type_probs: &[[[u8; NUM_PROBAS]; NUM_CTX]; 16],
     ctx: usize,
     dq: [i16; 2],
     start: usize,
     out: &mut [i16; 16],
 ) -> usize {
-    let data = br.data();
-    let safe_end = data.len().checked_sub(8);
-    let (mut pos, mut value, mut range, mut bits) = br.parts();
-
-    macro_rules! refill_if_needed {
-        () => {
-            if bits < 0 {
-                if let Some(se) = safe_end
-                    && pos <= se
-                {
-                    let chunk: [u8; 8] = data[pos..pos + 8].try_into().unwrap();
-                    let word = u64::from_be_bytes(chunk) >> 8;
-                    value = word | (value << 56);
-                    pos += 7;
-                    bits += 56;
-                } else {
-                    br.restore(pos, value, range, bits);
-                    br.load_bytes_tail_cold();
-                    (pos, value, range, bits) = br.parts();
-                }
-            }
+    macro_rules! rb {
+        ($p:expr) => {
+            read_bool_reg!(br, data, safe_limit, *pos, *value, *range, *bits, $p)
         };
     }
 
-    macro_rules! read_bool_reg {
-        ($prob:expr) => {{
-            refill_if_needed!();
-            let bpos = bits as u32;
-            let split = (range * ($prob as u32)) >> 8;
-            let val = (value >> bpos) as u32;
-            let bit = val > split;
-            if bit {
-                range -= split;
-                value -= ((split + 1) as u64) << bpos;
-            } else {
-                range = split + 1;
-            }
-            let shift = range.leading_zeros() - 24;
-            range <<= shift;
-            bits -= shift as i32;
-            range -= 1;
-            bit
-        }};
-    }
-
     let mut n = start;
-    let mut p = &type_probs[n][ctx];
+    let mut p = &type_probs[n & 15][ctx];
     while n < 16 {
-        if !read_bool_reg!(p[0]) {
-            br.restore(pos, value, range, bits);
+        if !rb!(p[0]) {
             return n; // DCT_EOB
         }
-        while !read_bool_reg!(p[1]) {
+        while !rb!(p[1]) {
             n += 1;
             if n == 16 {
-                br.restore(pos, value, range, bits);
                 return 16;
             }
-            p = &type_probs[n][0];
+            p = &type_probs[n & 15][0];
         }
-        let mag = if !read_bool_reg!(p[2]) {
+        let mag = if !rb!(p[2]) {
             if n + 1 < 16 {
-                p = &type_probs[n + 1][1];
+                p = &type_probs[(n + 1) & 15][1];
             }
-            1
+            1i32
         } else {
-            br.restore(pos, value, range, bits);
-            let v = decode_large_coeff(br, p);
-            (pos, value, range, bits) = br.parts();
+            let v = if !rb!(p[3]) {
+                if !rb!(p[4]) { 2 } else { 3 + i32::from(rb!(p[5])) }
+            } else if !rb!(p[6]) {
+                if !rb!(p[7]) {
+                    5 + i32::from(rb!(159u8))
+                } else {
+                    7 + 2 * i32::from(rb!(165u8)) + i32::from(rb!(145u8))
+                }
+            } else {
+                let bit1 = usize::from(rb!(p[8]));
+                let bit0 = usize::from(rb!(p[9 + bit1]));
+                let cat = 2 * bit1 + bit0;
+                let table = match cat {
+                    0 => CAT3_PROBS,
+                    1 => CAT4_PROBS,
+                    2 => CAT5_PROBS,
+                    _ => CAT6_PROBS,
+                };
+                let mut extra = 0i32;
+                for &prob in table {
+                    extra = (extra << 1) + i32::from(rb!(prob));
+                }
+                extra + 3 + (8 << cat)
+            };
             if n + 1 < 16 {
-                p = &type_probs[n + 1][2];
+                p = &type_probs[(n + 1) & 15][2];
             }
             v
         };
         // Branchless equiprobable sign bit in registers.
-        refill_if_needed!();
-        let signed = if range < 254 {
-            let bpos = bits as u32;
-            let split = range >> 1;
-            let val = (value >> bpos) as u32;
+        refill_bool_reg!(br, data, safe_limit, *pos, *value, *range, *bits);
+        let signed = if *range < 254 {
+            let bpos = *bits as u32;
+            let split = *range >> 1;
+            let val = (*value >> bpos) as u32;
             let mask = (split.wrapping_sub(val) as i32) >> 31;
-            bits -= 1;
-            range = range.wrapping_add(mask as u32) | 1;
-            value -= (((split + 1) & (mask as u32)) as u64) << bpos;
+            *bits -= 1;
+            *range = (*range).wrapping_add(mask as u32) | 1;
+            *value -= (((split + 1) & (mask as u32)) as u64) << bpos;
             (mag ^ mask) - mask
-        } else if read_bool_reg!(128u8) {
+        } else if rb!(128u8) {
             -mag
         } else {
             mag
         };
         let q = dq[usize::from(n > 0)] as i32;
-        out[ZIGZAG[n] & 15] = (signed * q) as i16;
+        out[ZIGZAG[n & 15] & 15] = (signed * q) as i16;
         n += 1;
     }
-    br.restore(pos, value, range, bits);
     16
+}
+
+/// Decodes all 24/25 residual blocks of one macroblock keeping `(pos, value, range, bits)`
+/// hot in registers across the entire macroblock (1 load + 1 restore instead of 25 calls).
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn parse_mb_residuals(
+    tbr: &mut BoolDecoder<'_>,
+    coeff_probs: &[[[[u8; NUM_PROBAS]; NUM_CTX]; 16]; NUM_TYPES],
+    q: &QuantMatrix,
+    is_i4x4: bool,
+    top_nz: &mut MbNonZero,
+    left_nz: &mut MbNonZero,
+    y_coeffs: &mut [i16; 256],
+    u_coeffs: &mut [i16; 64],
+    v_coeffs: &mut [i16; 64],
+) -> MbMasks {
+    let data = tbr.data();
+    let safe_limit = data.len().saturating_sub(7);
+    let (mut pos, mut value, mut range, mut bits) = tbr.parts();
+    let mut masks = MbMasks::default();
+
+    let first: usize;
+    let y_type: usize;
+    if !is_i4x4 {
+        let mut dc = [0i16; 16];
+        let ctx = (top_nz.nz_dc + left_nz.nz_dc) as usize;
+        let nz = decode_block_reg(
+            tbr,
+            data,
+            safe_limit,
+            &mut pos,
+            &mut value,
+            &mut range,
+            &mut bits,
+            &coeff_probs[1],
+            ctx,
+            q.y2,
+            0,
+            &mut dc,
+        );
+        let dc_flag = u8::from(nz > 0);
+        top_nz.nz_dc = dc_flag;
+        left_nz.nz_dc = dc_flag;
+        if nz > 1 {
+            inverse_wht4x4(&dc, y_coeffs);
+        } else if nz == 1 {
+            let dc0 = ((dc[0] as i32 + 3) >> 3) as i16;
+            for k in 0..16 {
+                y_coeffs[k * 16] = dc0;
+            }
+        }
+        first = 1;
+        y_type = 0;
+    } else {
+        first = 0;
+        y_type = 3;
+    }
+
+    let mut tnz = top_nz.nz & 0x0F;
+    let mut lnz = left_nz.nz & 0x0F;
+    let y_probs = &coeff_probs[y_type];
+    for by in 0..4 {
+        let mut l = lnz & 1;
+        for bx in 0..4 {
+            let idx = by * 4 + bx;
+            let ctx = (l + (tnz & 1)) as usize;
+            let block = <&mut [i16; 16]>::try_from(&mut y_coeffs[idx * 16..(idx + 1) * 16]).unwrap();
+            let nz = decode_block_reg(
+                tbr, data, safe_limit, &mut pos, &mut value, &mut range, &mut bits, y_probs, ctx, q.y1, first, block,
+            );
+            l = u8::from(nz > first);
+            tnz = (tnz >> 1) | (l << 7);
+            if nz > 1 {
+                masks.y_ac |= 1u16 << idx;
+                masks.has_any_nz = true;
+            } else if block[0] != 0 {
+                masks.y_dc |= 1u16 << idx;
+                masks.has_any_nz = true;
+            }
+        }
+        tnz >>= 4;
+        lnz = (lnz >> 1) | (l << 7);
+    }
+    let mut out_t_nz = tnz;
+    let mut out_l_nz = lnz >> 4;
+
+    let uv_probs = &coeff_probs[2];
+    for (ch_idx, (plane_coeffs, ac_mask, dc_mask)) in [
+        (u_coeffs, &mut masks.u_ac, &mut masks.u_dc),
+        (v_coeffs, &mut masks.v_ac, &mut masks.v_dc),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let shift = 4 + ch_idx * 2;
+        let mut c_tnz = top_nz.nz >> shift;
+        let mut c_lnz = left_nz.nz >> shift;
+        for by in 0..2 {
+            let mut l = c_lnz & 1;
+            for bx in 0..2 {
+                let idx = by * 2 + bx;
+                let ctx = (l + (c_tnz & 1)) as usize;
+                let block = <&mut [i16; 16]>::try_from(&mut plane_coeffs[idx * 16..(idx + 1) * 16]).unwrap();
+                let nz = decode_block_reg(
+                    tbr, data, safe_limit, &mut pos, &mut value, &mut range, &mut bits, uv_probs, ctx, q.uv, 0, block,
+                );
+                l = u8::from(nz > 0);
+                c_tnz = (c_tnz >> 1) | (l << 3);
+                if nz > 1 {
+                    *ac_mask |= 1u8 << idx;
+                    masks.has_any_nz = true;
+                } else if block[0] != 0 {
+                    *dc_mask |= 1u8 << idx;
+                    masks.has_any_nz = true;
+                }
+            }
+            c_tnz >>= 2;
+            c_lnz = (c_lnz >> 1) | (l << 5);
+        }
+        out_t_nz |= (c_tnz & 0x03) << shift;
+        out_l_nz |= ((c_lnz >> 4) & 0x03) << shift;
+    }
+
+    top_nz.nz = out_t_nz;
+    left_nz.nz = out_l_nz;
+    tbr.restore(pos, value, range, bits);
+    masks
 }

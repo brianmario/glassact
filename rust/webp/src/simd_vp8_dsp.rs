@@ -91,22 +91,6 @@ mod neon {
 
     #[inline]
     #[target_feature(enable = "neon")]
-    fn load4_u8(slice: &[u8]) -> uint8x8_t {
-        assert!(slice.len() >= 4);
-        let word = u32::from_ne_bytes([slice[0], slice[1], slice[2], slice[3]]);
-        vreinterpret_u8_u32(vset_lane_u32::<0>(word, vdup_n_u32(0)))
-    }
-
-    #[inline]
-    #[target_feature(enable = "neon")]
-    fn store4_u8(slice: &mut [u8], v: uint8x8_t) {
-        assert!(slice.len() >= 4);
-        let word = vget_lane_u32::<0>(vreinterpret_u32_u8(v));
-        slice[..4].copy_from_slice(&word.to_ne_bytes());
-    }
-
-    #[inline]
-    #[target_feature(enable = "neon")]
     fn load8(slice: &[u8]) -> uint8x8_t {
         assert!(slice.len() >= 8);
         // SAFETY: asserted `slice.len() >= 8`.
@@ -175,7 +159,11 @@ mod neon {
 
     #[target_feature(enable = "neon")]
     pub fn inverse_dct4x4_add(input: &[i16; 16], dst: &mut [u8], offset: usize, stride: usize) {
-        assert!(offset + 3 * stride + 4 <= dst.len());
+        let end = offset
+            .checked_add(stride.checked_mul(3).expect("stride overflow"))
+            .and_then(|v| v.checked_add(4))
+            .expect("bounds overflow");
+        assert!(end <= dst.len());
         // Pass 1 (vertical across 4 columns in parallel).
         let i0 = load_s16x4(&input[0..4]);
         let i4 = load_s16x4(&input[4..8]);
@@ -203,27 +191,55 @@ mod neon {
             vshrq_n_s32::<3>(vsubq_s32(a2, d2)),
         );
 
-        for (y, &res) in rows.iter().enumerate() {
-            let row = offset + y * stride;
-            let cur = load4_u8(&dst[row..]);
-            let cur32 = vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(vmovl_u8(cur))));
-            let sum = vaddq_s32(cur32, res);
-            let s16 = vqmovn_s32(sum);
-            let u8v = vqmovun_s16(vcombine_s16(s16, s16));
-            store4_u8(&mut dst[row..], u8v);
+        // Narrowing `res` to saturating `i16` before `vqaddq_s16(cur, res)` + `vqmovun_s16`
+        // is bit-exact with `clamp(cur + res, 0, 255)` for all `cur in 0..=255` and all `res`
+        // (since `res` is shifted right by 3 and cannot wrap `i32` when added to `cur`).
+        let res01 = vcombine_s16(vqmovn_s32(rows[0]), vqmovn_s32(rows[1]));
+        let res23 = vcombine_s16(vqmovn_s32(rows[2]), vqmovn_s32(rows[3]));
+        // SAFETY: asserted `offset + 3 * stride + 4 <= dst.len()`.
+        unsafe {
+            let p = dst.as_mut_ptr().add(offset);
+            let r0 = core::ptr::read_unaligned(p as *const u32);
+            let r1 = core::ptr::read_unaligned(p.add(stride) as *const u32);
+            let r2 = core::ptr::read_unaligned(p.add(2 * stride) as *const u32);
+            let r3 = core::ptr::read_unaligned(p.add(3 * stride) as *const u32);
+            let zero = vdup_n_u32(0);
+            let cur01 = vreinterpret_u8_u32(vset_lane_u32::<1>(r1, vset_lane_u32::<0>(r0, zero)));
+            let cur23 = vreinterpret_u8_u32(vset_lane_u32::<1>(r3, vset_lane_u32::<0>(r2, zero)));
+            let out01 = vreinterpret_u32_u8(vqmovun_s16(vqaddq_s16(vreinterpretq_s16_u16(vmovl_u8(cur01)), res01)));
+            let out23 = vreinterpret_u32_u8(vqmovun_s16(vqaddq_s16(vreinterpretq_s16_u16(vmovl_u8(cur23)), res23)));
+            core::ptr::write_unaligned(p as *mut u32, vget_lane_u32::<0>(out01));
+            core::ptr::write_unaligned(p.add(stride) as *mut u32, vget_lane_u32::<1>(out01));
+            core::ptr::write_unaligned(p.add(2 * stride) as *mut u32, vget_lane_u32::<0>(out23));
+            core::ptr::write_unaligned(p.add(3 * stride) as *mut u32, vget_lane_u32::<1>(out23));
         }
     }
 
     #[target_feature(enable = "neon")]
     pub fn inverse_dct4x4_dc_add(dc_val: i16, dst: &mut [u8], offset: usize, stride: usize) {
-        assert!(offset + 3 * stride + 4 <= dst.len());
+        let end = offset
+            .checked_add(stride.checked_mul(3).expect("stride overflow"))
+            .and_then(|v| v.checked_add(4))
+            .expect("bounds overflow");
+        assert!(end <= dst.len());
         let delta = ((dc_val as i32 + 4) >> 3).clamp(-255, 255) as i16;
         let vdelta = vdupq_n_s16(delta);
-        for y in 0..4 {
-            let row = offset + y * stride;
-            let cur = load4_u8(&dst[row..]);
-            let sum = vaddq_s16(vreinterpretq_s16_u16(vmovl_u8(cur)), vdelta);
-            store4_u8(&mut dst[row..], vqmovun_s16(sum));
+        // SAFETY: asserted `offset + 3 * stride + 4 <= dst.len()`.
+        unsafe {
+            let p = dst.as_mut_ptr().add(offset);
+            let r0 = core::ptr::read_unaligned(p as *const u32);
+            let r1 = core::ptr::read_unaligned(p.add(stride) as *const u32);
+            let r2 = core::ptr::read_unaligned(p.add(2 * stride) as *const u32);
+            let r3 = core::ptr::read_unaligned(p.add(3 * stride) as *const u32);
+            let zero = vdup_n_u32(0);
+            let cur01 = vreinterpret_u8_u32(vset_lane_u32::<1>(r1, vset_lane_u32::<0>(r0, zero)));
+            let cur23 = vreinterpret_u8_u32(vset_lane_u32::<1>(r3, vset_lane_u32::<0>(r2, zero)));
+            let out01 = vreinterpret_u32_u8(vqmovun_s16(vaddq_s16(vreinterpretq_s16_u16(vmovl_u8(cur01)), vdelta)));
+            let out23 = vreinterpret_u32_u8(vqmovun_s16(vaddq_s16(vreinterpretq_s16_u16(vmovl_u8(cur23)), vdelta)));
+            core::ptr::write_unaligned(p as *mut u32, vget_lane_u32::<0>(out01));
+            core::ptr::write_unaligned(p.add(stride) as *mut u32, vget_lane_u32::<1>(out01));
+            core::ptr::write_unaligned(p.add(2 * stride) as *mut u32, vget_lane_u32::<0>(out23));
+            core::ptr::write_unaligned(p.add(3 * stride) as *mut u32, vget_lane_u32::<1>(out23));
         }
     }
 
@@ -351,22 +367,6 @@ mod sse2 {
 
     #[inline]
     #[target_feature(enable = "sse2")]
-    fn load4_u8(slice: &[u8]) -> __m128i {
-        assert!(slice.len() >= 4);
-        let word = i32::from_ne_bytes([slice[0], slice[1], slice[2], slice[3]]);
-        _mm_cvtsi32_si128(word)
-    }
-
-    #[inline]
-    #[target_feature(enable = "sse2")]
-    fn store4_u8(slice: &mut [u8], v: __m128i) {
-        assert!(slice.len() >= 4);
-        let word = _mm_cvtsi128_si32(v);
-        slice[..4].copy_from_slice(&word.to_ne_bytes());
-    }
-
-    #[inline]
-    #[target_feature(enable = "sse2")]
     fn load8(slice: &[u8]) -> __m128i {
         assert!(slice.len() >= 8);
         // SAFETY: asserted `slice.len() >= 8`.
@@ -435,7 +435,11 @@ mod sse2 {
 
     #[target_feature(enable = "sse2")]
     pub fn inverse_dct4x4_add(input: &[i16; 16], dst: &mut [u8], offset: usize, stride: usize) {
-        assert!(offset + 3 * stride + 4 <= dst.len());
+        let end = offset
+            .checked_add(stride.checked_mul(3).expect("stride overflow"))
+            .and_then(|v| v.checked_add(4))
+            .expect("bounds overflow");
+        assert!(end <= dst.len());
         let c1 = _mm_set1_epi32(20091);
         let c2 = _mm_set1_epi32(35468);
         let zero = _mm_setzero_si128();
@@ -478,29 +482,63 @@ mod sse2 {
             _mm_srai_epi32::<3>(_mm_sub_epi32(a2, dd2)),
         );
 
-        for (y, &res) in rows.iter().enumerate() {
-            let row = offset + y * stride;
-            let cur = load4_u8(&dst[row..]);
-            let cur16 = _mm_unpacklo_epi8(cur, zero);
-            let cur32 = _mm_unpacklo_epi16(cur16, zero);
-            let sum = _mm_add_epi32(cur32, res);
-            let s16 = _mm_packs_epi32(sum, sum);
-            let u8v = _mm_packus_epi16(s16, s16);
-            store4_u8(&mut dst[row..], u8v);
+        let res01 = _mm_packs_epi32(rows[0], rows[1]);
+        let res23 = _mm_packs_epi32(rows[2], rows[3]);
+        // SAFETY: asserted `offset + 3 * stride + 4 <= dst.len()`.
+        unsafe {
+            let p = dst.as_mut_ptr().add(offset);
+            let r0 = core::ptr::read_unaligned(p as *const i32);
+            let r1 = core::ptr::read_unaligned(p.add(stride) as *const i32);
+            let r2 = core::ptr::read_unaligned(p.add(2 * stride) as *const i32);
+            let r3 = core::ptr::read_unaligned(p.add(3 * stride) as *const i32);
+            let cur01 = _mm_unpacklo_epi8(_mm_set_epi32(0, 0, r1, r0), zero);
+            let cur23 = _mm_unpacklo_epi8(_mm_set_epi32(0, 0, r3, r2), zero);
+            let out01 = _mm_packus_epi16(_mm_adds_epi16(cur01, res01), zero);
+            let out23 = _mm_packus_epi16(_mm_adds_epi16(cur23, res23), zero);
+            core::ptr::write_unaligned(p as *mut i32, _mm_cvtsi128_si32(out01));
+            core::ptr::write_unaligned(
+                p.add(stride) as *mut i32,
+                _mm_cvtsi128_si32(_mm_srli_epi64::<32>(out01)),
+            );
+            core::ptr::write_unaligned(p.add(2 * stride) as *mut i32, _mm_cvtsi128_si32(out23));
+            core::ptr::write_unaligned(
+                p.add(3 * stride) as *mut i32,
+                _mm_cvtsi128_si32(_mm_srli_epi64::<32>(out23)),
+            );
         }
     }
 
     #[target_feature(enable = "sse2")]
     pub fn inverse_dct4x4_dc_add(dc_val: i16, dst: &mut [u8], offset: usize, stride: usize) {
-        assert!(offset + 3 * stride + 4 <= dst.len());
+        let end = offset
+            .checked_add(stride.checked_mul(3).expect("stride overflow"))
+            .and_then(|v| v.checked_add(4))
+            .expect("bounds overflow");
+        assert!(end <= dst.len());
         let delta = ((dc_val as i32 + 4) >> 3).clamp(-255, 255) as i16;
         let vdelta = _mm_set1_epi16(delta);
         let zero = _mm_setzero_si128();
-        for y in 0..4 {
-            let row = offset + y * stride;
-            let cur16 = _mm_unpacklo_epi8(load4_u8(&dst[row..]), zero);
-            let sum = _mm_add_epi16(cur16, vdelta);
-            store4_u8(&mut dst[row..], _mm_packus_epi16(sum, sum));
+        // SAFETY: asserted `offset + 3 * stride + 4 <= dst.len()`.
+        unsafe {
+            let p = dst.as_mut_ptr().add(offset);
+            let r0 = core::ptr::read_unaligned(p as *const i32);
+            let r1 = core::ptr::read_unaligned(p.add(stride) as *const i32);
+            let r2 = core::ptr::read_unaligned(p.add(2 * stride) as *const i32);
+            let r3 = core::ptr::read_unaligned(p.add(3 * stride) as *const i32);
+            let cur01 = _mm_unpacklo_epi8(_mm_set_epi32(0, 0, r1, r0), zero);
+            let cur23 = _mm_unpacklo_epi8(_mm_set_epi32(0, 0, r3, r2), zero);
+            let out01 = _mm_packus_epi16(_mm_add_epi16(cur01, vdelta), zero);
+            let out23 = _mm_packus_epi16(_mm_add_epi16(cur23, vdelta), zero);
+            core::ptr::write_unaligned(p as *mut i32, _mm_cvtsi128_si32(out01));
+            core::ptr::write_unaligned(
+                p.add(stride) as *mut i32,
+                _mm_cvtsi128_si32(_mm_srli_epi64::<32>(out01)),
+            );
+            core::ptr::write_unaligned(p.add(2 * stride) as *mut i32, _mm_cvtsi128_si32(out23));
+            core::ptr::write_unaligned(
+                p.add(3 * stride) as *mut i32,
+                _mm_cvtsi128_si32(_mm_srli_epi64::<32>(out23)),
+            );
         }
     }
 

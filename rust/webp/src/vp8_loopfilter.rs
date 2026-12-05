@@ -232,9 +232,7 @@ pub fn filter_macroblock(
             simd_vp8_filter::vfilter8uv(u_plane, v_plane, uv_base, uv_stride, limit + 4, ilevel, hev_t, true);
         }
         if params.inner {
-            for k in 1..=3 {
-                simd_vp8_filter::vfilter16_sub(y_plane, y_base + k * 4, y_stride, limit, ilevel, hev_t);
-            }
+            simd_vp8_filter::vfilter16i_sub(y_plane, y_base, y_stride, limit, ilevel, hev_t);
             simd_vp8_filter::vfilter8uv(u_plane, v_plane, uv_base + 4, uv_stride, limit, ilevel, hev_t, false);
         }
         if mb_y > 0 {
@@ -242,9 +240,7 @@ pub fn filter_macroblock(
             simd_vp8_filter::hfilter8uv(u_plane, v_plane, uv_base, uv_stride, limit + 4, ilevel, hev_t, true);
         }
         if params.inner {
-            for k in 1..=3 {
-                simd_vp8_filter::hfilter16_sub(y_plane, y_base + k * 4 * y_stride, y_stride, limit, ilevel, hev_t);
-            }
+            simd_vp8_filter::hfilter16i_sub(y_plane, y_base, y_stride, limit, ilevel, hev_t);
             simd_vp8_filter::hfilter8uv(
                 u_plane,
                 v_plane,

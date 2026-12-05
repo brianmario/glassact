@@ -18,8 +18,10 @@ pub const ROOT_BITS: u32 = 9;
 pub const ROOT_SIZE: usize = 1 << ROOT_BITS;
 pub const ROOT_MASK: usize = ROOT_SIZE - 1;
 pub const LENGTHS_TABLE_BITS: u32 = 7;
-pub const PACKED_BITS: u32 = 6;
+pub const PACKED_BITS: u32 = 7;
 pub const PACKED_SIZE: usize = 1 << PACKED_BITS;
+pub const PACKED_MASK: u64 = (PACKED_SIZE - 1) as u64;
+pub const PACKED_DRAIN_LIMIT: u32 = 64 - PACKED_BITS;
 
 const CODE_LENGTH_CODE_ORDER: [usize; NUM_CODE_LENGTH_CODES] =
     [17, 18, 0, 1, 2, 3, 4, 5, 16, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
@@ -63,6 +65,15 @@ pub fn decode_fast_root_n(root: &[u32; ROOT_SIZE], entries: &[u32], buf: &mut u6
     }
 }
 
+/// Packed `u64` lookup encoding:
+/// - bit 63 == 0: complete ARGB literal in bits `0..32`, total bit length (`1..=PACKED_BITS`) in bits `32..63`
+///   so `(entry >> 32)` is directly the shift/bit count with zero masking.
+/// - `PACKED_MISS` (bit 63 == 1, low 63 bits == 0): miss (fall back to channel root tables).
+/// - bit 63 == 1, low 63 bits != 0: non-literal green symbol (`>= 256`) in bits `0..16`,
+///   bit length (`1..=PACKED_BITS`) in bits `32..40`.
+pub const PACKED_NONLIT_FLAG: u64 = 1u64 << 63;
+pub const PACKED_MISS: u64 = PACKED_NONLIT_FLAG;
+
 #[derive(Clone, Copy, Default)]
 enum FastHuff {
     #[default]
@@ -98,6 +109,18 @@ impl HuffTable {
     #[inline(always)]
     pub fn max_bits(&self) -> u32 {
         self.max_bits
+    }
+
+    /// Returns the backing `entries` slice when `root_bits == ROOT_BITS` and at least `ROOT_SIZE`
+    /// entries are populated (caller derives `&[u32; ROOT_SIZE]` internally via `first_chunk` so
+    /// root and subtable share a single pointer register).
+    #[inline(always)]
+    pub fn fast_entries(&self) -> Option<&[u32]> {
+        if self.root_bits == ROOT_BITS && self.entries.len() >= ROOT_SIZE {
+            Some(self.entries.as_slice())
+        } else {
+            None
+        }
     }
 
     /// Returns a fixed `ROOT_SIZE`-entry root slice plus backing storage when `root_bits == ROOT_BITS`.
@@ -193,7 +216,7 @@ impl HuffTable {
             return Err(Error::InvalidBitstream);
         }
 
-        let mut count = [0usize; MAX_ALLOWED_CODE_LENGTH + 1];
+        let mut count = [0u16; MAX_ALLOWED_CODE_LENGTH + 1];
         for &len in code_lengths {
             let l = len as usize;
             if l > MAX_ALLOWED_CODE_LENGTH {
@@ -201,11 +224,11 @@ impl HuffTable {
             }
             count[l] += 1;
         }
-        if count[0] == alphabet_size {
+        if count[0] as usize == alphabet_size {
             return Err(Error::InvalidBitstream);
         }
 
-        let mut offset = [0usize; MAX_ALLOWED_CODE_LENGTH + 1];
+        let mut offset = [0u16; MAX_ALLOWED_CODE_LENGTH + 1];
         let mut min_len = 0usize;
         let mut max_len = 0usize;
         let mut kraft: u32 = 0;
@@ -222,7 +245,7 @@ impl HuffTable {
                 offset[len + 1] = offset[len] + c;
             }
         }
-        let total_symbols = offset[MAX_ALLOWED_CODE_LENGTH] + count[MAX_ALLOWED_CODE_LENGTH];
+        let total_symbols = (offset[MAX_ALLOWED_CODE_LENGTH] + count[MAX_ALLOWED_CODE_LENGTH]) as usize;
         if total_symbols == 0 || total_symbols > 2560 {
             return Err(Error::InvalidBitstream);
         }
@@ -260,20 +283,23 @@ impl HuffTable {
         let sorted = &mut sorted_scratch[..total_symbols];
         let mut next_off = offset;
         for (sym, &len) in code_lengths.iter().enumerate() {
-            let l = len as usize;
-            if l > 0 {
-                let idx = next_off[l];
-                sorted[idx] = sym as u16;
-                next_off[l] = idx + 1;
+            if len > 0 {
+                let l = (len as usize) & 15;
+                let idx = next_off[l] as usize;
+                if idx < sorted.len() {
+                    sorted[idx] = sym as u16;
+                }
+                next_off[l] = (idx + 1) as u16;
             }
         }
 
         // Shrink root table to `2^max_len` for short codes so small tables touch
-        // only 4..128 entries instead of all 256.
+        // only 4..128 entries instead of all 512.
         let eff_root_bits = root_bits.min(max_len as u32);
         let root_size = 1usize << eff_root_bits;
+        let root_mask_usize = root_size - 1;
         self.root_bits = eff_root_bits;
-        self.root_mask = (root_size - 1) as u16;
+        self.root_mask = root_mask_usize as u16;
         self.min_bits = min_len as u32;
         self.max_bits = max_len as u32;
         self.fast = FastHuff::Table;
@@ -285,49 +311,62 @@ impl HuffTable {
         }
         self.entries.truncate(root_size);
 
-        // Maintain canonical code MSB-aligned at bit 31: `code.reverse_bits()`
-        // yields the exact bit-reversed LSB-first table key in a single `rbit`.
+        // Build root table via in-place power-of-two doubling: each root symbol is written
+        // once (single `rbit` key) and replicated across remaining slots via sequential
+        // SIMD `copy_within`, avoiding strided scatter loops completely.
         let mut sym_idx = 0usize;
         let mut code: u32 = 0;
-        let mut step = 2usize;
-        for (len, cnt) in count.iter_mut().enumerate().take(eff_root_bits as usize + 1).skip(1) {
-            let inc = 1u32 << (32 - len);
-            let bits_hi = (len as u32) << 16;
-            while *cnt > 0 {
-                *cnt -= 1;
-                let entry = bits_hi | (sorted[sym_idx] as u32);
-                sym_idx += 1;
-                let key = code.reverse_bits() as usize;
-                replicate(&mut self.entries[..root_size], key, step, entry);
-                code = code.wrapping_add(inc);
+        if min_len <= eff_root_bits as usize {
+            let root = &mut self.entries[..root_size];
+            let mut cur_size = 1usize << min_len;
+            let mut len = min_len;
+            while len <= eff_root_bits as usize {
+                let cnt = count[len] as usize;
+                if cnt > 0 {
+                    let inc = 1u32 << (32 - len);
+                    let bits_hi = (len as u32) << 16;
+                    for &sym in &sorted[sym_idx..sym_idx + cnt] {
+                        let key = (code.reverse_bits() as usize) & root_mask_usize;
+                        root[key] = bits_hi | (sym as u32);
+                        code = code.wrapping_add(inc);
+                    }
+                    sym_idx += cnt;
+                    count[len] = 0;
+                }
+                if cur_size < root_size {
+                    root.copy_within(0..cur_size, cur_size);
+                    cur_size <<= 1;
+                }
+                len += 1;
             }
-            step <<= 1;
         }
 
         // Populate 2nd-level subtables only when codes exceed `eff_root_bits`.
         if max_len > eff_root_bits as usize {
-            let mask = (root_size - 1) as u32;
+            let mask = root_mask_usize as u32;
             let mut low: u32 = u32::MAX;
             let mut table_base = 0usize;
             let mut table_size = 0usize;
-            step = 2;
+            let mut step = 2usize;
             for len in (eff_root_bits as usize + 1)..=max_len {
                 let inc = 1u32 << (32 - len);
                 let total_bits_hi = (len as u32) << 16;
-                while count[len] > 0 {
+                let mut rem = count[len] as usize;
+                while rem > 0 {
                     let key = code.reverse_bits();
                     if (key & mask) != low {
                         table_base = self.entries.len();
                         if table_base > u16::MAX as usize {
                             return Err(Error::InvalidBitstream);
                         }
+                        count[len] = rem as u16;
                         let sub_bits = next_table_bit_size(&count, len, eff_root_bits as usize);
                         table_size = 1usize << sub_bits;
                         self.entries.resize(table_base + table_size, 0);
                         low = key & mask;
                         self.entries[low as usize] = pack_redirect((table_size - 1) as u32, table_base as u16);
                     }
-                    count[len] -= 1;
+                    rem -= 1;
                     let entry = total_bits_hi | (sorted[sym_idx] as u32);
                     sym_idx += 1;
                     replicate(
@@ -338,6 +377,7 @@ impl HuffTable {
                     );
                     code = code.wrapping_add(inc);
                 }
+                count[len] = 0;
                 step <<= 1;
             }
         }
@@ -457,7 +497,7 @@ fn replicate(table: &mut [u32], start: usize, step: usize, entry: u32) {
     }
 }
 
-fn next_table_bit_size(count: &[usize; MAX_ALLOWED_CODE_LENGTH + 1], mut len: usize, root_bits: usize) -> usize {
+fn next_table_bit_size(count: &[u16; MAX_ALLOWED_CODE_LENGTH + 1], mut len: usize, root_bits: usize) -> usize {
     let mut left: isize = 1 << (len - root_bits);
     while len < MAX_ALLOWED_CODE_LENGTH {
         left -= count[len] as isize;
@@ -514,14 +554,24 @@ pub fn read_huffman_code(
         }
         return Ok(());
     }
-    code_lengths_scratch.clear();
-    code_lengths_scratch.resize(alphabet_size, 0);
-    {
+    // Grow scratch lazily without zero-filling: we write every slot in `0..symbol` below
+    // and pass only `&code_lengths_scratch[..symbol]` to `build_with_scratch`.
+    if code_lengths_scratch.len() < alphabet_size {
+        code_lengths_scratch.resize(alphabet_size, 0);
+    }
+    let written_symbols = {
         let mut cl_lengths = [0u8; NUM_CODE_LENGTH_CODES];
         br.fill();
         let num_codes = (br.read_bits_prefilled(4) + 4) as usize;
-        for &slot in &CODE_LENGTH_CODE_ORDER[..num_codes] {
-            cl_lengths[slot] = br.read_bits(3) as u8;
+        // Read up to 19 * 3 = 57 bits with at most 2 `fill()` calls.
+        let mut i = 0usize;
+        while i < num_codes {
+            br.fill();
+            let batch_end = (i + 9).min(num_codes);
+            while i < batch_end {
+                cl_lengths[CODE_LENGTH_CODE_ORDER[i]] = br.read_bits_prefilled(3) as u8;
+                i += 1;
+            }
         }
         if br.is_eos() {
             return Err(Error::Truncated);
@@ -539,18 +589,16 @@ pub fn read_huffman_code(
             alphabet_size
         };
 
+        let cl_out = &mut code_lengths_scratch[..alphabet_size];
         let mut symbol = 0usize;
         let mut prev_code_len: u8 = 8; // DEFAULT_CODE_LENGTH in RFC 9649
-        while symbol < alphabet_size {
-            if max_symbol == 0 {
-                break;
-            }
+        while symbol < alphabet_size && max_symbol > 0 {
             max_symbol -= 1;
             br.fill();
             // `level1_scratch` has max_len <= 7 and repeat extra bits <= 7 (total <= 14 <= 32).
             let code_len = level1_scratch.read_symbol_prefilled(br);
             if code_len < 16 {
-                code_lengths_scratch[symbol] = code_len as u8;
+                cl_out[symbol] = code_len as u8;
                 symbol += 1;
                 if code_len != 0 {
                     prev_code_len = code_len as u8;
@@ -565,29 +613,20 @@ pub fn read_huffman_code(
                 if symbol + repeat > alphabet_size {
                     return Err(Error::InvalidBitstream);
                 }
-                code_lengths_scratch[symbol..symbol + repeat].fill(val);
+                cl_out[symbol..symbol + repeat].fill(val);
                 symbol += repeat;
             }
             if br.is_eos() {
                 return Err(Error::Truncated);
             }
         }
-    }
+        symbol
+    };
 
     if br.is_eos() {
         return Err(Error::Truncated);
     }
-    out.build_with_scratch(ROOT_BITS, code_lengths_scratch, sorted_scratch)
-}
-
-/// Entry in the 6-bit 64-entry packed literal/symbol lookup table.
-#[derive(Clone, Copy, Default)]
-pub struct PackedEntry {
-    /// - `0`: fallback to individual channel tables.
-    /// - `1..=6`: non-literal green symbol (`value` >= 256), consume `bits`.
-    /// - `0x80 | len` (`len` in `0..=6`): complete ARGB literal in `value`, consume `len`.
-    pub bits: u8,
-    pub value: u32,
+    out.build_with_scratch(ROOT_BITS, &code_lengths_scratch[..written_symbols], sorted_scratch)
 }
 
 /// Group of 5 prefix-code tables plus precomputed fast-path metadata for one VP8L group.
@@ -603,9 +642,10 @@ pub struct HTreeGroup {
     pub trivial_code: Option<u32>,
     /// True when `green + red + blue + alpha` max code lengths <= 56 (1 56-bit refill per literal).
     pub one_fill_literal: bool,
-    /// True when `packed` contains useful 6-bit direct literal/non-literal entries.
+    /// True when `packed` contains useful `PACKED_BITS`-bit direct literal/non-literal entries.
     pub use_packed: bool,
-    pub packed: [PackedEntry; PACKED_SIZE],
+    /// Single-load `u64` packed lookup table (see `PACKED_NONLIT_FLAG` / `PACKED_MISS`).
+    pub packed: [u64; PACKED_SIZE],
 }
 
 impl Default for HTreeGroup {
@@ -620,14 +660,14 @@ impl Default for HTreeGroup {
             trivial_code: None,
             one_fill_literal: false,
             use_packed: false,
-            packed: [PackedEntry::default(); PACKED_SIZE],
+            packed: [PACKED_MISS; PACKED_SIZE],
         }
     }
 }
 
 impl HTreeGroup {
     /// Precomputes trivial-literal, trivial-code, single-refill, and optional
-    /// 6-bit packed literal table metadata after reading all 5 trees.
+    /// `PACKED_BITS`-bit packed literal table metadata after reading all 5 trees.
     pub fn prepare(&mut self, build_packed: bool) {
         self.trivial_arb = match (
             self.red.single_symbol(),
@@ -656,55 +696,49 @@ impl HTreeGroup {
         for (pattern, slot) in self.packed.iter_mut().enumerate() {
             let bits = pattern as u32;
             let Some((g_sym, g_len)) = self.green.peek_short(bits) else {
-                *slot = PackedEntry::default();
+                *slot = PACKED_MISS;
                 continue;
             };
             if g_sym >= 256 {
                 if g_len > 0 {
-                    *slot = PackedEntry {
-                        bits: g_len as u8,
-                        value: g_sym as u32,
-                    };
+                    *slot = PACKED_NONLIT_FLAG | ((g_len as u64) << 32) | (g_sym as u64);
                     hits += 1;
                 } else {
-                    *slot = PackedEntry::default();
+                    *slot = PACKED_MISS;
                 }
                 continue;
             }
             let Some((r_sym, r_len)) = self.red.peek_short(bits >> g_len) else {
-                *slot = PackedEntry::default();
+                *slot = PACKED_MISS;
                 continue;
             };
             let gr_len = g_len + r_len;
             if gr_len > PACKED_BITS {
-                *slot = PackedEntry::default();
+                *slot = PACKED_MISS;
                 continue;
             }
             let Some((b_sym, b_len)) = self.blue.peek_short(bits >> gr_len) else {
-                *slot = PackedEntry::default();
+                *slot = PACKED_MISS;
                 continue;
             };
             let grb_len = gr_len + b_len;
             if grb_len > PACKED_BITS {
-                *slot = PackedEntry::default();
+                *slot = PACKED_MISS;
                 continue;
             }
             let Some((a_sym, a_len)) = self.alpha.peek_short(bits >> grb_len) else {
-                *slot = PackedEntry::default();
+                *slot = PACKED_MISS;
                 continue;
             };
             let total_len = grb_len + a_len;
             if total_len > PACKED_BITS {
-                *slot = PackedEntry::default();
+                *slot = PACKED_MISS;
                 continue;
             }
             let argb = ((a_sym as u32) << 24) | ((r_sym as u32) << 16) | ((g_sym as u32) << 8) | (b_sym as u32);
-            *slot = PackedEntry {
-                bits: 0x80 | (total_len as u8),
-                value: argb,
-            };
+            *slot = ((total_len as u64) << 32) | (argb as u64);
             hits += 1;
         }
-        self.use_packed = hits >= 24;
+        self.use_packed = hits >= (PACKED_SIZE * 3) / 8;
     }
 }
