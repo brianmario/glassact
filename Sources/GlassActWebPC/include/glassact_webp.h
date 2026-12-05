@@ -9,6 +9,7 @@ extern "C" {
 #endif
 
 typedef struct GWebPDecoder GWebPDecoder;
+typedef struct GWebPEncoder GWebPEncoder;
 
 typedef struct GWebPFeatures {
     uint32_t width;
@@ -31,6 +32,20 @@ size_t gwebp_decode_bgra(
     uint32_t expected_width,
     uint32_t expected_height,
     int require_lossless,
+    uint8_t *dst,
+    size_t dst_len
+);
+
+GWebPEncoder *gwebp_encoder_new(void);
+void gwebp_encoder_free(GWebPEncoder *enc);
+
+size_t gwebp_encode_lossless_bgra(
+    GWebPEncoder *enc,
+    const uint8_t *bgra,
+    size_t bgra_len,
+    uint32_t width,
+    uint32_t height,
+    int effort,
     uint8_t *dst,
     size_t dst_len
 );

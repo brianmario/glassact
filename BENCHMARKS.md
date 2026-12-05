@@ -135,7 +135,8 @@ the numbers and the reasoning.
 |---|---|---|---|
 | LZBITMAP tile codec (0x09) | kept, for Mac-only peers | typing 514 → 313 KB/s at adoption; dropping it now costs 1–11 % of tile bytes and saves ~20 % encode CPU. For non-Apple peers a platform-agnostic codec (zlib or Brotli) would replace it, with VP8L routing re-tuned | [adoption](#codec-evaluation--lzbitmap-baseline-2026-08-05), [re-check](#lzbitmap-is-the-apple-only-codec-worth-keeping-2026-10-06) |
 | VP8L tiles (vendored libwebp, 0x0A) | kept | scroll 14.6 → 9.83 MB/s, typing 313 → 159 KB/s | [entry](#vp8l-tile-codec-vendored-libwebp-opcode-0x0a--in-house-exploration-2026-08-05) |
-| In-house Rust WebP decoder (`rust/webp`, Stage 1) with NEON / SSE2 SIMD | kept (replaces libwebp on the Viewer decode path; libwebp stays for encode until Stage 2) | micro (M4 Pro): 64×64 VP8L 31.8 → 11.44 µs (**0.36×**), 64×64 VP8 69.6 → 53.48 µs (**0.77×**), 2560×128 VP8L 905 → 521 µs (**0.58×**), 2560×128 VP8 5.06 → 4.25 ms (**0.84×**); 5K loop replay Viewer datagram CPU vs `libwebp`: `typing-cc` −39.1 %, `scroll-win` −48.7 %, `photos` −42.3 % (same-session Pass 3 vs Pass 2 on 300-frame `photos`: −11.2 %), 100 % bit-exact | [entry](#in-house-rust-webp-decoder-rustwebp-stage-1-with-neonsse2-simd-2026-12-04) |
+| In-house Rust WebP decoder (`rust/webp`, Stage 1) with NEON / SSE2 SIMD | kept (replaces libwebp on the Viewer decode path) | micro (M4 Pro): 64×64 VP8L 31.8 → 11.44 µs (**0.36×**), 64×64 VP8 69.6 → 53.48 µs (**0.77×**), 2560×128 VP8L 905 → 521 µs (**0.58×**), 2560×128 VP8 5.06 → 4.25 ms (**0.84×**); 5K loop replay Viewer datagram CPU vs `libwebp`: `typing-cc` −39.1 %, `scroll-win` −48.7 %, `photos` −42.3 % (same-session Pass 3 vs Pass 2 on 300-frame `photos`: −11.2 %), 100 % bit-exact | [entry](#in-house-rust-webp-decoder-rustwebp-stage-1-with-neonsse2-simd-2026-12-04) |
+| In-house Rust VP8L lossless encoder (`rust/webp`, Stage 2) with NEON / SSE2 SIMD | kept (replaces libwebp on the Host lossless tile & keyframe encode path; libwebp stays only for lossy VP8 first-paint/thumbnails until Stage 3) | micro (M4 Pro): 64×64 `e=0` **0.53×** (−2.45 % B), `e=1` **0.37×** (−2.88 % B), `e=4` **0.31×** (+0.54 % B), `e=6` **0.14×** (+0.46 % B); 2560×128 `e=1` **0.50×** (−5.90 % B), `e=4` **0.37×** (+3.07 % B); 5K encode replay CPU & bytes vs `libwebp` v1.6.0: `typing-cc` **−17.6 % CPU / −0.27 % B**, `scroll-win` **−40.1 % CPU / −0.27 % B**, `cursor-drag` **−29.4 % CPU / −0.30 % B**, `photos` **−43.3 % CPU / +0.06 % B**; zero steady-state heap allocs (`INV-7`), 100 % bit-exact (`exact = 1`) | [entry](#in-house-rust-vp8l-lossless-encoder-rustwebp-stage-2-with-neonsse2-simd-2026-12-04) |
 | Metal GPU kernel for Stage 1 WebP decode | not built | Viewer tiles are CPU-visible BGRA (`INV-8`) copied into double-buffered `IOSurface`s; GPU submit + fence latency (40–120 µs) is 3.5–10× a full 64×64 VP8L CPU decode (11.4 µs), and VP8L/VP8 entropy, prediction and loop filtering are serial | [entry](#in-house-rust-webp-decoder-rustwebp-stage-1-with-neonsse2-simd-2026-12-04) |
 | In-house spatial predictors + LZBITMAP | rejected | 0 % on the text corpus (728 → 728 B/tile) | [entry](#vp8l-tile-codec-vendored-libwebp-opcode-0x0a--in-house-exploration-2026-08-05) |
 | Palette + rANS (v1 roadmap P2) | not built | palette + left prediction wins zero bytes over the best-of (VP8L already does both) | [entry](#p2--hash-pinned-delta-records-2026-08-06) |
@@ -400,6 +401,56 @@ answered; each result stays in the log.
 Newest first. Entries keep the names and numbers of their day: a later
 entry may supersede an earlier one, and the decisions table above says
 which.
+
+### In-house Rust VP8L lossless encoder (`rust/webp`, Stage 2) with NEON/SSE2 SIMD (2026-12-04)
+
+Built Stage 2 of `rust/webp` (`glassact-webp`, std-only Rust, no external crates): a full RFC 9649 VP8L byte-lossless (`exact = 1`, preserving RGB even under `alpha == 0`) encoder replacing `libwebp` v1.6.0 on Glass Act's Host tile (`0x0A WEBPL` + `DELTA` sub-rects) and striped lossless keyframe (`KeyframeCodec.vp8lStriped`) paths. `libwebp` remains only for transient lossy VP8 first-paint keyframes and display/window overview thumbnails (plus differential tests) until Stage 3.
+
+All non-SIMD encoder modules (`bitwriter.rs`, `vp8l_huffman_enc.rs`, `vp8l_enc_transforms.rs`, `vp8l_lz77.rs`, `vp8l_enc.rs`) compile with `#![forbid(unsafe_code)]`; SIMD transform kernels live in `simd_vp8l_enc.rs` (`#![forbid(unsafe_op_in_unsafe_fn)]`, baseline `aarch64` NEON + `x86_64` SSE2: `has_non_opaque_alpha`, `vqtbl1q_u8` `forward_subtract_green`, single-pass 14-mode simultaneous `predictor_block_sads_14`, and 4-pixel-parallel `predictor_span_residuals`), verified bit-exact against scalar references on both `aarch64` and `x86_64` (Rosetta). Every `HostEngine.EncodeWorker` owns a dedicated `RustWebPEncoder` and `HostEngine` keeps a grow-only `kfWebpEncoders` stripe pool, eliminating the documented `INV-7` per-tile `libwebp` encode allocation exception and all cross-thread lock contention.
+
+Key design and tuning wins:
+- **Zero-memset generation-stamped tables:** `PaletteDetector` (1024-slot open-addressed table, greedy L1 nearest-neighbor palette tour, 1/2/4-bit packing, 32-byte solid-tile fast path) and `Lz77Scratch` (L1-resident 4K small table for tiles + lazily allocated 128K large table with full 5K Retina 512K/1M-pixel window for keyframe stripes).
+- **Transform strategy selection:** fast non-RLE/non-vertical pixel entropy analyzer (`analyze_transform_choice`, skipping `pix == left || pix == top` and scoring `Spatial` via per-byte `Avg(Left, Top)`) choosing among `{Palette, SpatialSubGreen, Spatial, SubGreen, Direct}` — keeping `SubGreen`-only (no Predictor overhead) for crisp anti-aliased Retina text and `DELTA` glyph sub-rects, and `SpatialSubGreen` for photos/gradients.
+- **Predictor + CrossColor + Huffman-peeled cost model:** single-pass NEON/SSE2 14-mode SAD pre-screen + exact incremental Shannon entropy + global single-mode & uniform-map collapse (`size_bits` up to 9); analytical 2×2 least-squares `CrossColor`; exact top-2 Huffman-peeled entropy + zero-run header pricing in `histogram_bit_cost` (fixing continuous Shannon entropy hiding the 1-bit prefix-code floor on heavily peaked channels, dropping `64×64 photo` by 440 B and `2560×128 photo` by 10+ KB).
+- **O(N) 2-pass cost-modeled optimal DP (`<= 8192` px, `effort >= 4`):** cached `rle_end` and `vert_end` eliminate quadratic rescanning on solid-background terminal/UI tiles (cutting `typing-cc` small-tick p95 from 8.2 ms → 2.5 ms); 1/16-bit Pass-1 Huffman costs with exact synchronized color-cache simulation.
+- **Spatial meta-Huffman (large stripes):** 32-bucket chroma-aware semantic clustering + greedy merge + 1-pass L1-cached exact k-means block reassignment using built Huffman lengths.
+
+**Isolated micro-benchmarks (`RustWebPTests.encodeSpeedAndSizeComparisonWhenRequested`, M4 Pro, Release, 100 % bit-exact when decoded by both `libwebp` v1.6.0 and `RustWebPDecoder`):**
+
+| workload | effort | `libwebp` v1.6.0 | `rust/webp` Stage 2 | time ratio | byte delta |
+|---|---|---|---|---|---|
+| 64×64 tiles (8 types) | `e=0` | 80.0 µs · 19,696 B | **42.7 µs · 19,214 B** | **0.53× (1.87× faster)** | **−2.45 %** |
+| 64×64 tiles (8 types) | `e=1` | 227.3 µs · 18,626 B | **83.0 µs · 18,090 B** | **0.37× (2.74× faster)** | **−2.88 %** |
+| 64×64 tiles (8 types) | `e=4` | 563.1 µs · 18,004 B | **172.6 µs · 18,102 B** | **0.31× (3.26× faster)** | +0.54 % |
+| 64×64 tiles (8 types) | `e=6` | 1,832.1 µs · 18,000 B | **259.7 µs · 18,082 B** | **0.14× (7.05× faster)** | +0.46 % |
+| 2560×128 stripes (4 types) | `e=0` | 4,388 µs · 446,176 B | **4,951 µs · 385,976 B** | 1.13× | **−13.49 %** |
+| 2560×128 stripes (4 types) | `e=1` | 17,021 µs · 385,024 B | **8,461 µs · 362,300 B** | **0.50× (2.01× faster)** | **−5.90 %** |
+| 2560×128 stripes (4 types) | `e=4` | 45,870 µs · 351,510 B | **17,200 µs · 362,296 B** | **0.37× (2.67× faster)** | +3.07 % |
+
+**End-to-end 5K `.scap` encode replays (`glassact-bench replay --mode encode`, 5120×2880, M4 Pro, Release, same-session before/after):**
+
+| trace | `libwebp` v1.6.0 | `rust/webp` Stage 2 | Δ encode CPU | Δ total bytes (KF) |
+|---|---|---|---|---|
+| `typing-cc` (266 frames) | 7.51 MB (69.1 KB steady, 6.40 MB KF) · CPU 3.98 s · p50 1,136 / p95 2,019 / max 405,939 µs | **7.49 MB** (69.3 KB steady, **6.38 MB KF**) · CPU **3.28 s** · p50 1,466 / p95 2,882 / max **300,808 µs** | **−17.6 %** (cold start **−25.9 %**) | **−0.27 %** (**−0.31 % KF**) |
+| `scroll-win` (619 frames) | 67.58 MB (62.99 MB steady, 3.75 MB KF) · CPU 67.93 s · p50 16,192 / p95 48,113 / max 370,389 µs | **67.40 MB** (**62.89 MB** steady, **3.67 MB KF**) · CPU **40.66 s** · p50 **12,941** / p95 **38,105** / max **268,092 µs** | **−40.1 %** (p95 **−20.8 %**) | **−0.27 %** (**−2.13 % KF**) |
+| `cursor-drag` (647 frames) | 75.54 MB (68.30 MB steady, 6.23 MB KF) · CPU 28.90 s · p50 2,475 / p95 41,074 / max 418,157 µs | **75.31 MB** (**68.08 MB** steady, **6.22 MB KF**) · CPU **20.41 s** · p50 2,637 / p95 **31,854** / max **304,651 µs** | **−29.4 %** (p95 **−22.4 %**) | **−0.30 %** (**−0.16 % KF**) |
+| `photos` (603 frames) | 1,661.66 MB (1,641.04 MB steady) · CPU 274.45 s · p50 33,404 / p95 172,791 / max 365,946 µs | 1,662.63 MB (1,642.01 MB steady) · CPU **155.72 s** · p50 **25,594** / p95 **99,835** / max **254,272 µs** | **−43.3 %** (p95 **−42.2 %**) | +0.06 % |
+
+**5K frame-100 `glassact-bench keyframe` (5120×2880, M4 Pro, Release):**
+
+| trace | mode | `libwebp` v1.6.0 | `rust/webp` Stage 2 | Δ time |
+|---|---|---|---|---|
+| `typing-cc` | per-tile best-of | 6.53 MB · 2,778 ms | 6.57 MB · **1,821 ms** | **−34.4 %** |
+| `typing-cc` | whole-frame VP8L z4 | 6.32 MB · 2,904 ms | 6.67 MB · **2,083 ms** | **−28.3 %** |
+| `typing-cc` | VP8L z4 ×8 stripes (par) | 6.24 MB · 588 ms | 6.40 MB · **470 ms** | **−20.1 %** |
+| `scroll-win` | per-tile best-of | 3.74 MB · 1,931 ms | 3.75 MB · **1,207 ms** | **−37.5 %** |
+| `scroll-win` | whole-frame VP8L z4 | 3.65 MB · 2,425 ms | 3.89 MB · **1,359 ms** | **−44.0 %** |
+| `scroll-win` | VP8L z4 ×8 stripes (par) | 3.59 MB · 600 ms | 3.79 MB · **329 ms** | **−45.2 %** |
+| `photos` | per-tile best-of | 8.64 MB · 3,402 ms | 8.71 MB · **1,385 ms** | **−59.3 %** |
+| `photos` | whole-frame VP8L z4 | 8.65 MB · 2,971 ms | 8.68 MB · **1,968 ms** | **−33.8 %** |
+| `photos` | VP8L z4 ×8 stripes (par) | 8.44 MB · 525 ms | 8.64 MB · **317 ms** | **−39.6 %** |
+
+**Golden check (`--mode loop --drop 5 --dup 1 --reorder 10 --latency 20-80 --golden`):** `typing-cc` (6.38 MB KF, Viewer datagrams 6.4 ms / KF 36.0 ms), `scroll-win` (3.67 MB KF, Viewer datagrams 345.0 ms / KF 30.8 ms), and `photos` (Viewer datagrams 3,974.9 ms, down from 4,711.4 ms decoding `libwebp` tiles) all settled byte-identical (`settled: true`, `canvas byte-identical: true`).
 
 ### In-house Rust WebP decoder (`rust/webp`, Stage 1) with NEON/SSE2 SIMD (2026-12-04)
 

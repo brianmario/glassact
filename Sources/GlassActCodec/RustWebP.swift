@@ -33,7 +33,32 @@ public enum RustWebP {
     /// Small pool of reusable `GWebPDecoder` instances so concurrent callers
     /// share zero steady-state allocations (INV-7) without per-call heap churn.
     private static let pool = OSAllocatedUnfairLock(initialState: [Handle]())
-    private static let maxPooled = 8
+    private static let encPool = OSAllocatedUnfairLock(initialState: [Handle]())
+    private static let maxPooled = 16
+
+    @inline(__always)
+    private static func withPooledEncoder<R>(_ body: (OpaquePointer) -> R) -> R {
+        let handle: Handle
+        if let reused = encPool.withLock({ $0.popLast() }) {
+            handle = reused
+        } else {
+            guard let raw = gwebp_encoder_new() else {
+                fatalError("gwebp_encoder_new returned nil")
+            }
+            handle = Handle(ptr: raw)
+        }
+        defer {
+            let kept = encPool.withLock { list -> Bool in
+                guard list.count < maxPooled else { return false }
+                list.append(handle)
+                return true
+            }
+            if !kept {
+                gwebp_encoder_free(handle.ptr)
+            }
+        }
+        return body(handle.ptr)
+    }
 
     @inline(__always)
     private static func withPooledDecoder<R>(_ body: (OpaquePointer) -> R) -> R {
@@ -73,6 +98,33 @@ public enum RustWebP {
             hasAlpha: raw.has_alpha != 0,
             hasAnimation: raw.has_animation != 0
         )
+    }
+
+    /// Encodes tight BGRA pixels losslessly (`exact = 1`, RIFF/WEBP/VP8L) via a pooled
+    /// `GWebPEncoder`. Returns bytes written to `dst`, or `0` on failure / when not
+    /// strictly smaller than `src.count` or exceeding `dst.count`.
+    public static func encodeLossless(
+        src: UnsafeRawBufferPointer, width: Int, height: Int,
+        effort: Int32, dst: UnsafeMutableRawBufferPointer
+    ) -> Int {
+        guard width > 0, height > 0,
+              let srcBase = src.baseAddress, src.count >= width * height * 4,
+              let dstBase = dst.baseAddress, dst.count > 0 else { return 0 }
+        let tightLen = width * height * 4
+        let limit = min(dst.count, tightLen - 1)
+        guard limit > 0 else { return 0 }
+        return withPooledEncoder { enc in
+            gwebp_encode_lossless_bgra(
+                enc,
+                srcBase.assumingMemoryBound(to: UInt8.self),
+                tightLen,
+                UInt32(width),
+                UInt32(height),
+                effort,
+                dstBase.assumingMemoryBound(to: UInt8.self),
+                limit
+            )
+        }
     }
 
     /// Decodes a lossless VP8L WebP payload into `dst` (tight BGRA).
@@ -165,6 +217,69 @@ public final class RustWebPDecoder {
             UInt32(width),
             UInt32(height),
             0,
+            dstBase.assumingMemoryBound(to: UInt8.self),
+            dst.count
+        )
+    }
+}
+
+/// Dedicated single-owner reusable Rust VP8L lossless encoder for zero-lock callers
+/// (e.g. `HostEngine` per-worker encode contexts or benchmark loops, `INV-7`).
+public final class RustWebPEncoder {
+    private let raw: OpaquePointer
+
+    public init() {
+        guard let ptr = gwebp_encoder_new() else {
+            fatalError("gwebp_encoder_new returned nil")
+        }
+        self.raw = ptr
+    }
+
+    deinit {
+        gwebp_encoder_free(raw)
+    }
+
+    /// Encodes tight BGRA pixels losslessly (`exact = 1`). Returns bytes written to
+    /// `dst`, or `0` when output is not strictly smaller than `width * height * 4`
+    /// or does not fit in `dst`.
+    public func encodeLossless(
+        src: UnsafeRawBufferPointer, width: Int, height: Int,
+        effort: Int32, dst: UnsafeMutableRawBufferPointer
+    ) -> Int {
+        guard width > 0, height > 0,
+              let srcBase = src.baseAddress, src.count >= width * height * 4,
+              let dstBase = dst.baseAddress, dst.count > 0 else { return 0 }
+        let tightLen = width * height * 4
+        let limit = min(dst.count, tightLen - 1)
+        guard limit > 0 else { return 0 }
+        return gwebp_encode_lossless_bgra(
+            raw,
+            srcBase.assumingMemoryBound(to: UInt8.self),
+            tightLen,
+            UInt32(width),
+            UInt32(height),
+            effort,
+            dstBase.assumingMemoryBound(to: UInt8.self),
+            limit
+        )
+    }
+
+    /// Encodes tight BGRA pixels losslessly without the strictly-smaller-than-RAW gate
+    /// (for tests comparing against `libwebp` on incompressible/tiny inputs).
+    public func encodeLosslessUnchecked(
+        src: UnsafeRawBufferPointer, width: Int, height: Int,
+        effort: Int32, dst: UnsafeMutableRawBufferPointer
+    ) -> Int {
+        guard width > 0, height > 0,
+              let srcBase = src.baseAddress, src.count >= width * height * 4,
+              let dstBase = dst.baseAddress, dst.count > 0 else { return 0 }
+        return gwebp_encode_lossless_bgra(
+            raw,
+            srcBase.assumingMemoryBound(to: UInt8.self),
+            width * height * 4,
+            UInt32(width),
+            UInt32(height),
+            effort,
             dstBase.assumingMemoryBound(to: UInt8.self),
             dst.count
         )

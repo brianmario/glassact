@@ -92,15 +92,18 @@ a test checks is the rule in this document.
     (`decoder_cap.rs`). Anything outside the writer's toolset is refused.
 - **INV-7 No allocation / no ARC in per-frame tile paths** (§8). These
   exceptions are known and documented:
-  - libwebp allocates when it encodes.
   - `DispatchQueue.concurrentPerform` makes ~4 internal GCD allocations per
     parallel tile-encode or keyframe-stripe fan-out.
-  - Region and keyframe buffers are allocated when they form.
+  - Region and keyframe buffers are allocated when they form (and the
+    transient lossy VP8 first paint still uses `libwebp` until Stage 3).
   - One `Data` is created per datagram, and per control frame, at the
     transport boundary.
   - Host-side per-batch control parsing (`ACK`, `SCROLL_ACK`, `DELTA_NACK`)
     decodes into reused buffers (`ControlFrames.decode*`) with zero steady-state
     allocations.
+  - Both lossless WebP encode (`HostEngine.EncodeWorker` / `kfWebpEncoders`)
+    and decode (`ViewerEngine` / `KeyframeApplier`) reuse dedicated `rust/webp`
+    instances with zero steady-state heap allocations.
 - **INV-8 Canvas is exactly-as-coded.** Nothing filters the canvas. Video and
   the cursor composite at present time from separate buffers.
   - Transient lossy paints (the cold-start first paint) do write
@@ -251,7 +254,7 @@ TileLedger / batches ◄────── QUIC control ─── ACK, NACKs, SC
 | 0x02 | LZ4 | Apple Compression `COMPRESSION_LZ4` (framed) of RAW |
 | 0x07 | CACHE | `sub=0 STORE_APPLY {slot u16, inner u8, inner…}`: apply, and store in `cache[slot]`; `sub=1 REF {slot u16, contentHash u64}` (11 B): tile := cache[slot] if its hash matches |
 | 0x09 | LZBITMAP | `COMPRESSION_LZBITMAP` of RAW |
-| 0x0A | WEBPL | VP8L lossless (encoded by vendored libwebp, decoded by `rust/webp`) of RAW |
+| 0x0A | WEBPL | VP8L lossless (`exact = 1`, encoded and decoded by `rust/webp`) of RAW |
 | 0x0B | DELTA | `mode u8, baseHash u64, [x,y,w,h u8 if mode 1], inner u8, inner…`. Mode 0 = whole-tile XOR against the base; mode 1 = an absolute sub-rect. The viewer applies it only if its tile hashes to `baseHash`, else it NACKs |
 
 - **Inner opcodes** (inside DELTA and CACHE STORE) are one of 0x01, 0x02, 0x09 or 0x0A.
@@ -1571,11 +1574,11 @@ Sources/
   glassact-trace/          .scap inspection and diff
 Tests/                     WireTests CodecTests CoreTests TransportTests SessionTests ShareTests
                            (+ GlassActTestSupport)
-ThirdParty/libwebp/        vendored, BSD-3 (VP8L/VP8 encode; decode kept as test oracle until Stage 2)
+ThirdParty/libwebp/        vendored, BSD-3 (lossy VP8 first-paint/thumbnails; VP8L kept as test oracle until Stage 3)
 ThirdParty/libaom/         vendored, BSD-2, arm64 only (AV1 realtime encode, kept unused; decode for tests)
 rust/av1/                  the AV1 CPU code (std only), a port of av1gpu (BSD-2)
 rust/quic/                 Glass Act's own QUIC v1 + TLS 1.3 transport (std only, §6)
-rust/webp/                 Glass Act's own RFC 9649 WebP decoder (Stage 1; std only, NEON/SSE2)
+rust/webp/                 Glass Act's own RFC 9649 WebP decoder + VP8L lossless encoder (Stages 1–2; std only, NEON/SSE2)
 rust/native/               umbrella staticlib merging rust/av1 + rust/quic + rust/webp into libglassact_rust.a
 scripts/vendor-libaom      re-vendors libaom from a checkout
 Apps/GlassActApps.xcodeproj

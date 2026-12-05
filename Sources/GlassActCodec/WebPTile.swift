@@ -3,58 +3,28 @@ import libwebp
 /// VP8L lossless tile codec — opcode `0x0A WEBPL`, and the striped
 /// keyframes (lossless, plus the lossy cold-start first paint).
 ///
-/// - **Decode:** Glass Act's in-house Rust RFC 9649 decoder (`rust/webp` via
-///   `RustWebP`, Stage 1): `#![forbid(unsafe_code)]` across all bitstream and
-///   entropy modules, audited NEON/SSE2 SIMD kernels, zero steady-state
-///   per-tile allocations (`INV-7`), and 100% bit-exact with `libwebp` v1.6.0.
-///   Removes `libwebp`'s C decoder from the untrusted network path.
-/// - **Encode:** vendored `libwebp` v1.6.0 until Stage 2 adds the Rust encoder
+/// - **Decode (Stage 1):** Glass Act's in-house Rust RFC 9649 decoder (`rust/webp`
+///   via `RustWebP`): `#![forbid(unsafe_code)]` across all bitstream and entropy
+///   modules, audited NEON/SSE2 SIMD kernels, zero steady-state per-tile
+///   allocations (`INV-7`), and 100% bit-exact with `libwebp` v1.6.0. Removes
+///   `libwebp`'s C decoder from the untrusted network path.
+/// - **Lossless encode (Stage 2):** Glass Act's in-house Rust RFC 9649 VP8L
+///   encoder (`rust/webp` via `RustWebP` / `RustWebPEncoder`): `exact = 1`
+///   byte-lossless, NEON/SSE2 transform kernels, reusable per-worker scratch
+///   buffers (`INV-7` allocation-free in steady state), verified bit-exact
+///   against `libwebp` v1.6.0's decoder.
+/// - **Lossy encode:** vendored `libwebp` v1.6.0 for the transient VP8 first
+///   paint and display/window overview thumbnails until Stage 3
 ///   (see ThirdParty/THIRD_PARTY.md).
-///
-/// INV-7 note (documented deviation): `WebPEncode` allocates internally per
-/// call. The ~2× bandwidth win is worth it; encode-side cost is included in
-/// the measured throughput and the encode phase runs off the capture path.
-/// Decode is allocation-free in steady state (`RustWebP` / `RustWebPDecoder`).
 public enum WebPTile {
-    /// Encodes tight BGRA tile bytes losslessly. Returns the byte count
-    /// written to `dst`, or 0 on failure or when not strictly smaller than
-    /// the source (caller falls back).
+    /// Encodes tight BGRA tile bytes losslessly (`exact = 1`, VP8L) via `RustWebP`.
+    /// Returns the byte count written to `dst`, or 0 on failure or when not
+    /// strictly smaller than the source (caller falls back).
     public static func encodeLossless(
         src: UnsafeRawBufferPointer, width: Int, height: Int,
         effort: Int32, dst: UnsafeMutableRawBufferPointer
     ) -> Int {
-        guard let srcBase = src.baseAddress, src.count >= width * height * 4,
-              let dstBase = dst.baseAddress else { return 0 }
-        var config = WebPConfig()
-        guard WebPConfigInit(&config) != 0,
-              WebPConfigLosslessPreset(&config, effort) != 0 else { return 0 }
-        // BYTE-lossless, not visually lossless: libwebp's default (exact = 0)
-        // may discard RGB values under alpha≈0 pixels. Real screen content is
-        // opaque, so that rarely shows, but a keyframe golden with random
-        // alpha would decode a correct stream into different bytes (an INV-1
-        // violation).
-        config.exact = 1
-        var picture = WebPPicture()
-        guard WebPPictureInit(&picture) != 0 else { return 0 }
-        defer { WebPPictureFree(&picture) }
-        picture.width = Int32(width)
-        picture.height = Int32(height)
-        picture.use_argb = 1
-        guard WebPPictureImportBGRA(&picture, srcBase.assumingMemoryBound(to: UInt8.self),
-                                    Int32(width * 4)) != 0 else { return 0 }
-        var writer = WebPMemoryWriter()
-        WebPMemoryWriterInit(&writer)
-        defer { WebPMemoryWriterClear(&writer) }
-        let encoded = withUnsafeMutablePointer(to: &writer) { writerPtr -> Bool in
-            picture.writer = WebPMemoryWrite
-            picture.custom_ptr = UnsafeMutableRawPointer(writerPtr)
-            return WebPEncode(&config, &picture) != 0
-        }
-        guard encoded, writer.size > 0, writer.size < src.count, writer.size <= dst.count else {
-            return 0
-        }
-        dstBase.copyMemory(from: writer.mem, byteCount: writer.size)
-        return writer.size
+        RustWebP.encodeLossless(src: src, width: width, height: height, effort: effort, dst: dst)
     }
 
     /// VP8 lossy at `quality` (0–100): the transient striped first paint

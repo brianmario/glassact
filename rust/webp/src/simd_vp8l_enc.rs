@@ -1,0 +1,736 @@
+//! Baseline SIMD kernels (aarch64 NEON + x86_64 SSE2) for VP8L lossless encoding:
+//! - `has_non_opaque_alpha`: fast 4/8-pixel alpha scan
+//! - `forward_subtract_green`: `R -= G`, `B -= G` mod 256 (`vqtbl1q_u8` on NEON)
+//! - `predictor_block_sads_14`: computes wrapped-signed L1 SAD for ALL 14 VP8L
+//!   predictors simultaneously in a single pass over a block (4 pixels/step)
+//! - `predictor_span_residuals`: computes forward residuals for a chosen mode (4 pixels/step)
+//!
+//! Every kernel is mathematically bit-exact against its scalar reference in
+//! `vp8l_enc_transforms.rs` and verified by unit tests on both `aarch64` and `x86_64`.
+
+#![forbid(unsafe_op_in_unsafe_fn)]
+
+use crate::vp8l_enc_transforms::{
+    forward_subtract_green_scalar, has_non_opaque_alpha_scalar, predictor_block_sad_scalar, sub_pixels,
+};
+use crate::vp8l_transforms::predict_pixel;
+
+/// Returns `true` if any pixel in `pixels` has `alpha != 0xFF`.
+#[inline]
+pub fn has_non_opaque_alpha(pixels: &[u32]) -> bool {
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is baseline on aarch64.
+        return unsafe { neon::has_non_opaque_alpha(pixels) };
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        // SAFETY: SSE2 is baseline on x86_64.
+        return unsafe { sse2::has_non_opaque_alpha(pixels) };
+    }
+    #[allow(unreachable_code)]
+    has_non_opaque_alpha_scalar(pixels)
+}
+
+/// Forward Subtract-Green transform (`R -= G`, `B -= G` mod 256) in place.
+#[inline]
+pub fn forward_subtract_green(pixels: &mut [u32]) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is baseline on aarch64.
+        unsafe { neon::forward_subtract_green(pixels) };
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        // SAFETY: SSE2 is baseline on x86_64.
+        unsafe { sse2::forward_subtract_green(pixels) };
+        return;
+    }
+    #[allow(unreachable_code)]
+    forward_subtract_green_scalar(pixels);
+}
+
+/// Computes exact wrapped-signed L1 SAD across all 14 VP8L predictor modes (`0..14`)
+/// for block `[x0..x1) x [y0..y1)` of `src` (`width` stride) in a single pass.
+pub fn predictor_block_sads_14(src: &[u32], width: usize, x0: usize, x1: usize, y0: usize, y1: usize) -> [u32; 14] {
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is baseline on aarch64.
+        return unsafe { neon::predictor_block_sads_14(src, width, x0, x1, y0, y1) };
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        // SAFETY: SSE2 is baseline on x86_64.
+        return unsafe { sse2::predictor_block_sads_14(src, width, x0, x1, y0, y1) };
+    }
+    #[allow(unreachable_code)]
+    predictor_block_sads_14_scalar(src, width, x0, x1, y0, y1)
+}
+
+/// Scalar reference for `predictor_block_sads_14`.
+pub fn predictor_block_sads_14_scalar(
+    src: &[u32],
+    width: usize,
+    x0: usize,
+    x1: usize,
+    y0: usize,
+    y1: usize,
+) -> [u32; 14] {
+    let mut out = [0u32; 14];
+    for (m, slot) in out.iter_mut().enumerate() {
+        *slot = predictor_block_sad_scalar(src, width, x0, x1, y0, y1, m as u32);
+    }
+    out
+}
+
+/// Computes forward predictor residuals `dst[i] = sub_pixels(cur[i], predict(mode, left[i], tl[i], top[i], tr[i]))`
+/// across a contiguous interior row span of length `n`.
+#[inline]
+pub fn predictor_span_residuals(
+    mode: u32,
+    cur: &[u32],
+    left: &[u32],
+    tl: &[u32],
+    top: &[u32],
+    tr: &[u32],
+    dst: &mut [u32],
+) {
+    let n = dst.len();
+    debug_assert!(cur.len() >= n && left.len() >= n && tl.len() >= n && top.len() >= n && tr.len() >= n);
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is baseline on aarch64.
+        unsafe { neon::predictor_span_residuals(mode, cur, left, tl, top, tr, dst) };
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        // SAFETY: SSE2 is baseline on x86_64.
+        unsafe { sse2::predictor_span_residuals(mode, cur, left, tl, top, tr, dst) };
+        return;
+    }
+    #[allow(unreachable_code)]
+    predictor_span_residuals_scalar(mode, cur, left, tl, top, tr, dst);
+}
+
+/// Scalar reference for `predictor_span_residuals`.
+pub fn predictor_span_residuals_scalar(
+    mode: u32,
+    cur: &[u32],
+    left: &[u32],
+    tl: &[u32],
+    top: &[u32],
+    tr: &[u32],
+    dst: &mut [u32],
+) {
+    for i in 0..dst.len() {
+        let pred = predict_pixel(mode, left[i], tl[i], top[i], tr[i]);
+        dst[i] = sub_pixels(cur[i], pred);
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+mod neon {
+    use core::arch::aarch64::*;
+
+    use crate::vp8l_enc_transforms::sub_pixels;
+    use crate::vp8l_transforms::predict_pixel;
+
+    #[inline]
+    #[target_feature(enable = "neon")]
+    unsafe fn load_u8x16(ptr: *const u32) -> uint8x16_t {
+        // SAFETY: caller guarantees >= 4 readable `u32` elements at `ptr`.
+        unsafe { vld1q_u8(ptr as *const u8) }
+    }
+
+    #[inline]
+    #[target_feature(enable = "neon")]
+    unsafe fn store_u8x16(ptr: *mut u32, v: uint8x16_t) {
+        // SAFETY: caller guarantees >= 4 writable `u32` elements at `ptr`.
+        unsafe { vst1q_u8(ptr as *mut u8, v) };
+    }
+
+    #[target_feature(enable = "neon")]
+    pub fn has_non_opaque_alpha(pixels: &[u32]) -> bool {
+        let n = pixels.len();
+        let ptr = pixels.as_ptr();
+        let mut acc0 = vdupq_n_u32(0xFF00_0000);
+        let mut acc1 = vdupq_n_u32(0xFF00_0000);
+        let mut i = 0usize;
+        while i + 8 <= n {
+            // SAFETY: `i + 8 <= n`.
+            let (v0, v1) = unsafe { (vld1q_u32(ptr.add(i)), vld1q_u32(ptr.add(i + 4))) };
+            acc0 = vandq_u32(acc0, v0);
+            acc1 = vandq_u32(acc1, v1);
+            i += 8;
+        }
+        acc0 = vandq_u32(acc0, acc1);
+        while i + 4 <= n {
+            // SAFETY: `i + 4 <= n`.
+            let v = unsafe { vld1q_u32(ptr.add(i)) };
+            acc0 = vandq_u32(acc0, v);
+            i += 4;
+        }
+        let mut scalar_acc = vminvq_u32(acc0);
+        while i < n {
+            scalar_acc &= pixels[i];
+            i += 1;
+        }
+        (scalar_acc >> 24) != 0xFF
+    }
+
+    #[target_feature(enable = "neon")]
+    pub fn forward_subtract_green(pixels: &mut [u32]) {
+        // Little-endian `[B, G, R, A]`: shuffle maps green into B and R lanes, 0 into G and A.
+        const GREEN_TBL: [u8; 16] = [1, 16, 1, 16, 5, 16, 5, 16, 9, 16, 9, 16, 13, 16, 13, 16];
+        // SAFETY: `GREEN_TBL` is a 16-byte stack constant.
+        let tbl = unsafe { vld1q_u8(GREEN_TBL.as_ptr()) };
+        let n = pixels.len();
+        let ptr = pixels.as_mut_ptr();
+        let mut i = 0usize;
+        while i + 8 <= n {
+            // SAFETY: `i + 8 <= n`.
+            unsafe {
+                let p0 = load_u8x16(ptr.add(i));
+                let p1 = load_u8x16(ptr.add(i + 4));
+                let g0 = vqtbl1q_u8(p0, tbl);
+                let g1 = vqtbl1q_u8(p1, tbl);
+                store_u8x16(ptr.add(i), vsubq_u8(p0, g0));
+                store_u8x16(ptr.add(i + 4), vsubq_u8(p1, g1));
+            }
+            i += 8;
+        }
+        while i + 4 <= n {
+            // SAFETY: `i + 4 <= n`.
+            unsafe {
+                let p = load_u8x16(ptr.add(i));
+                let g = vqtbl1q_u8(p, tbl);
+                store_u8x16(ptr.add(i), vsubq_u8(p, g));
+            }
+            i += 4;
+        }
+        while i < n {
+            let p = pixels[i];
+            let g = (p >> 8) & 0xFF;
+            let r = ((p >> 16) & 0xFF).wrapping_sub(g) & 0xFF;
+            let b = (p & 0xFF).wrapping_sub(g) & 0xFF;
+            pixels[i] = (p & 0xFF00_FF00) | (r << 16) | b;
+            i += 1;
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "neon")]
+    fn predict4_mode11(left: uint8x16_t, tl: uint8x16_t, top: uint8x16_t) -> uint8x16_t {
+        let dt = vpaddlq_u16(vpaddlq_u8(vabdq_u8(top, tl)));
+        let dl = vpaddlq_u16(vpaddlq_u8(vabdq_u8(left, tl)));
+        let mask = vreinterpretq_u8_u32(vcleq_u32(dl, dt));
+        vbslq_u8(mask, top, left)
+    }
+
+    #[inline]
+    #[target_feature(enable = "neon")]
+    fn predict4_mode12(left: uint8x16_t, tl: uint8x16_t, top: uint8x16_t) -> uint8x16_t {
+        let sum_lo = vreinterpretq_s16_u16(vaddl_u8(vget_low_u8(left), vget_low_u8(top)));
+        let sum_hi = vreinterpretq_s16_u16(vaddl_u8(vget_high_u8(left), vget_high_u8(top)));
+        let tl_lo = vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(tl)));
+        let tl_hi = vreinterpretq_s16_u16(vmovl_u8(vget_high_u8(tl)));
+        vcombine_u8(
+            vqmovun_s16(vsubq_s16(sum_lo, tl_lo)),
+            vqmovun_s16(vsubq_s16(sum_hi, tl_hi)),
+        )
+    }
+
+    #[inline]
+    #[target_feature(enable = "neon")]
+    fn predict4_mode13_from_ave(ave: uint8x16_t, tl: uint8x16_t) -> uint8x16_t {
+        let ave_lo = vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(ave)));
+        let ave_hi = vreinterpretq_s16_u16(vmovl_u8(vget_high_u8(ave)));
+        let tl_lo = vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(tl)));
+        let tl_hi = vreinterpretq_s16_u16(vmovl_u8(vget_high_u8(tl)));
+        let d_lo = vsubq_s16(ave_lo, tl_lo);
+        let d_hi = vsubq_s16(ave_hi, tl_hi);
+        // Exact signed truncation toward zero `d / 2 = (d - (d >> 15)) >> 1`.
+        let h_lo = vshrq_n_s16::<1>(vsubq_s16(d_lo, vshrq_n_s16::<15>(d_lo)));
+        let h_hi = vshrq_n_s16::<1>(vsubq_s16(d_hi, vshrq_n_s16::<15>(d_hi)));
+        vcombine_u8(
+            vqmovun_s16(vaddq_s16(ave_lo, h_lo)),
+            vqmovun_s16(vaddq_s16(ave_hi, h_hi)),
+        )
+    }
+
+    /// Accumulates wrapped-signed L1 magnitude `|cur - pred|` (exact for all `u8`, including `0x80 -> 128`)
+    /// into a `uint32x4_t` accumulator.
+    #[inline]
+    #[target_feature(enable = "neon")]
+    fn acc_sad(acc: uint32x4_t, cur: uint8x16_t, pred: uint8x16_t) -> uint32x4_t {
+        let diff = vreinterpretq_s8_u8(vsubq_u8(cur, pred));
+        let abs8 = vreinterpretq_u8_s8(vabsq_s8(diff));
+        vpadalq_u16(acc, vpaddlq_u8(abs8))
+    }
+
+    #[inline(always)]
+    fn scalar_sad(res: u32) -> u32 {
+        let a = ((res >> 24) as u8 as i8 as i32).unsigned_abs();
+        let r = ((res >> 16) as u8 as i8 as i32).unsigned_abs();
+        let g = ((res >> 8) as u8 as i8 as i32).unsigned_abs();
+        let b = (res as u8 as i8 as i32).unsigned_abs();
+        a + r + g + b
+    }
+
+    #[target_feature(enable = "neon")]
+    pub fn predictor_block_sads_14(src: &[u32], width: usize, x0: usize, x1: usize, y0: usize, y1: usize) -> [u32; 14] {
+        let mut acc = [vdupq_n_u32(0); 14];
+        let mut tail = [0u32; 14];
+        let black = vreinterpretq_u8_u32(vdupq_n_u32(0xFF00_0000));
+        let xs = x0.max(1);
+        let xe = x1.min(width.saturating_sub(1));
+
+        for y in y0.max(1)..y1 {
+            let row = &src[y * width..(y + 1) * width];
+            let upper = &src[(y - 1) * width..y * width];
+            let rptr = row.as_ptr();
+            let uptr = upper.as_ptr();
+
+            let mut x = xs;
+            while x + 4 <= xe {
+                // SAFETY: `x >= 1` and `x + 4 <= width - 1`, so `x - 1..x + 5` are all in bounds.
+                let (cur, left, tl, top, tr) = unsafe {
+                    (
+                        load_u8x16(rptr.add(x)),
+                        load_u8x16(rptr.add(x - 1)),
+                        load_u8x16(uptr.add(x - 1)),
+                        load_u8x16(uptr.add(x)),
+                        load_u8x16(uptr.add(x + 1)),
+                    )
+                };
+                let p6 = vhaddq_u8(left, tl);
+                let p7 = vhaddq_u8(left, top);
+                let p8 = vhaddq_u8(tl, top);
+                let p9 = vhaddq_u8(top, tr);
+                let p5 = vhaddq_u8(vhaddq_u8(left, tr), top);
+                let p10 = vhaddq_u8(p6, p9);
+                let p11 = predict4_mode11(left, tl, top);
+                let p12 = predict4_mode12(left, tl, top);
+                let p13 = predict4_mode13_from_ave(p7, tl);
+
+                acc[0] = acc_sad(acc[0], cur, black);
+                acc[1] = acc_sad(acc[1], cur, left);
+                acc[2] = acc_sad(acc[2], cur, top);
+                acc[3] = acc_sad(acc[3], cur, tr);
+                acc[4] = acc_sad(acc[4], cur, tl);
+                acc[5] = acc_sad(acc[5], cur, p5);
+                acc[6] = acc_sad(acc[6], cur, p6);
+                acc[7] = acc_sad(acc[7], cur, p7);
+                acc[8] = acc_sad(acc[8], cur, p8);
+                acc[9] = acc_sad(acc[9], cur, p9);
+                acc[10] = acc_sad(acc[10], cur, p10);
+                acc[11] = acc_sad(acc[11], cur, p11);
+                acc[12] = acc_sad(acc[12], cur, p12);
+                acc[13] = acc_sad(acc[13], cur, p13);
+                x += 4;
+            }
+            while x < xe {
+                let c = row[x];
+                let l = row[x - 1];
+                let a = upper[x - 1];
+                let t = upper[x];
+                let r = upper[x + 1];
+                for m in 0..14u32 {
+                    tail[m as usize] += scalar_sad(sub_pixels(c, predict_pixel(m, l, a, t, r)));
+                }
+                x += 1;
+            }
+            if x1 == width && width > 1 {
+                let last = width - 1;
+                let c = row[last];
+                let l = row[last - 1];
+                let a = upper[last - 1];
+                let t = upper[last];
+                let r = row[0];
+                for m in 0..14u32 {
+                    tail[m as usize] += scalar_sad(sub_pixels(c, predict_pixel(m, l, a, t, r)));
+                }
+            }
+        }
+
+        let mut out = [0u32; 14];
+        for m in 0..14 {
+            out[m] = vaddvq_u32(acc[m]) + tail[m];
+        }
+        out
+    }
+
+    #[target_feature(enable = "neon")]
+    pub fn predictor_span_residuals(
+        mode: u32,
+        cur: &[u32],
+        left: &[u32],
+        tl: &[u32],
+        top: &[u32],
+        tr: &[u32],
+        dst: &mut [u32],
+    ) {
+        let n = dst.len();
+        assert!(cur.len() >= n && left.len() >= n && tl.len() >= n && top.len() >= n && tr.len() >= n);
+        let cp = cur.as_ptr();
+        let lp = left.as_ptr();
+        let tlp = tl.as_ptr();
+        let tp = top.as_ptr();
+        let trp = tr.as_ptr();
+        let dp = dst.as_mut_ptr();
+        let black = vreinterpretq_u8_u32(vdupq_n_u32(0xFF00_0000));
+
+        let mut i = 0usize;
+        while i + 4 <= n {
+            // SAFETY: `i + 4 <= n` and slice lengths asserted `>= n`.
+            unsafe {
+                let c = load_u8x16(cp.add(i));
+                let pred = match mode {
+                    0 => black,
+                    1 => load_u8x16(lp.add(i)),
+                    2 => load_u8x16(tp.add(i)),
+                    3 => load_u8x16(trp.add(i)),
+                    4 => load_u8x16(tlp.add(i)),
+                    5 => vhaddq_u8(
+                        vhaddq_u8(load_u8x16(lp.add(i)), load_u8x16(trp.add(i))),
+                        load_u8x16(tp.add(i)),
+                    ),
+                    6 => vhaddq_u8(load_u8x16(lp.add(i)), load_u8x16(tlp.add(i))),
+                    7 => vhaddq_u8(load_u8x16(lp.add(i)), load_u8x16(tp.add(i))),
+                    8 => vhaddq_u8(load_u8x16(tlp.add(i)), load_u8x16(tp.add(i))),
+                    9 => vhaddq_u8(load_u8x16(tp.add(i)), load_u8x16(trp.add(i))),
+                    10 => vhaddq_u8(
+                        vhaddq_u8(load_u8x16(lp.add(i)), load_u8x16(tlp.add(i))),
+                        vhaddq_u8(load_u8x16(tp.add(i)), load_u8x16(trp.add(i))),
+                    ),
+                    11 => predict4_mode11(load_u8x16(lp.add(i)), load_u8x16(tlp.add(i)), load_u8x16(tp.add(i))),
+                    12 => predict4_mode12(load_u8x16(lp.add(i)), load_u8x16(tlp.add(i)), load_u8x16(tp.add(i))),
+                    13 => {
+                        let ave = vhaddq_u8(load_u8x16(lp.add(i)), load_u8x16(tp.add(i)));
+                        predict4_mode13_from_ave(ave, load_u8x16(tlp.add(i)))
+                    }
+                    _ => black,
+                };
+                store_u8x16(dp.add(i), vsubq_u8(c, pred));
+            }
+            i += 4;
+        }
+        while i < n {
+            dst[i] = sub_pixels(cur[i], predict_pixel(mode, left[i], tl[i], top[i], tr[i]));
+            i += 1;
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+mod sse2 {
+    use core::arch::x86_64::*;
+
+    use crate::vp8l_enc_transforms::sub_pixels;
+    use crate::vp8l_transforms::predict_pixel;
+
+    #[inline]
+    #[target_feature(enable = "sse2")]
+    unsafe fn load128(ptr: *const u32) -> __m128i {
+        // SAFETY: caller guarantees >= 4 readable `u32` elements at `ptr`.
+        unsafe { _mm_loadu_si128(ptr as *const __m128i) }
+    }
+
+    #[inline]
+    #[target_feature(enable = "sse2")]
+    unsafe fn store128(ptr: *mut u32, v: __m128i) {
+        // SAFETY: caller guarantees >= 4 writable `u32` elements at `ptr`.
+        unsafe { _mm_storeu_si128(ptr as *mut __m128i, v) };
+    }
+
+    #[inline]
+    #[target_feature(enable = "sse2")]
+    fn floor_avg_u8(a: __m128i, b: __m128i) -> __m128i {
+        let mask = _mm_set1_epi8(0x7F);
+        let xor = _mm_and_si128(_mm_srli_epi16::<1>(_mm_xor_si128(a, b)), mask);
+        _mm_add_epi8(_mm_and_si128(a, b), xor)
+    }
+
+    #[inline]
+    #[target_feature(enable = "sse2")]
+    fn abs_diff_u8(a: __m128i, b: __m128i) -> __m128i {
+        _mm_or_si128(_mm_subs_epu8(a, b), _mm_subs_epu8(b, a))
+    }
+
+    #[inline]
+    #[target_feature(enable = "sse2")]
+    fn predict4_mode11(left: __m128i, tl: __m128i, top: __m128i) -> __m128i {
+        let zero = _mm_setzero_si128();
+        let dt = abs_diff_u8(top, tl);
+        let dl = abs_diff_u8(left, tl);
+        // Sum 4 channel abs-diffs per pixel via 16-bit unpack + horizontal pair add.
+        let dt_lo = _mm_unpacklo_epi8(dt, zero);
+        let dt_hi = _mm_unpackhi_epi8(dt, zero);
+        let dl_lo = _mm_unpacklo_epi8(dl, zero);
+        let dl_hi = _mm_unpackhi_epi8(dl, zero);
+        let ones = _mm_set1_epi16(1);
+        let st_lo = _mm_madd_epi16(dt_lo, ones); // [p0_bg, p0_ra, p1_bg, p1_ra]
+        let st_hi = _mm_madd_epi16(dt_hi, ones); // [p2_bg, p2_ra, p3_bg, p3_ra]
+        let sl_lo = _mm_madd_epi16(dl_lo, ones);
+        let sl_hi = _mm_madd_epi16(dl_hi, ones);
+        let st = _mm_add_epi32(_mm_shuffle_epi32::<0x88>(st_lo), _mm_shuffle_epi32::<0xDD>(st_lo));
+        let st2 = _mm_add_epi32(_mm_shuffle_epi32::<0x88>(st_hi), _mm_shuffle_epi32::<0xDD>(st_hi));
+        let sum_t = _mm_unpacklo_epi64(st, st2);
+        let sl = _mm_add_epi32(_mm_shuffle_epi32::<0x88>(sl_lo), _mm_shuffle_epi32::<0xDD>(sl_lo));
+        let sl2 = _mm_add_epi32(_mm_shuffle_epi32::<0x88>(sl_hi), _mm_shuffle_epi32::<0xDD>(sl_hi));
+        let sum_l = _mm_unpacklo_epi64(sl, sl2);
+        // `pick_left = sum_l > sum_t`; otherwise `top`.
+        let pick_left = _mm_cmpgt_epi32(sum_l, sum_t);
+        _mm_or_si128(_mm_and_si128(pick_left, left), _mm_andnot_si128(pick_left, top))
+    }
+
+    #[inline]
+    #[target_feature(enable = "sse2")]
+    fn predict4_mode12(left: __m128i, tl: __m128i, top: __m128i) -> __m128i {
+        let zero = _mm_setzero_si128();
+        let lo = _mm_sub_epi16(
+            _mm_add_epi16(_mm_unpacklo_epi8(left, zero), _mm_unpacklo_epi8(top, zero)),
+            _mm_unpacklo_epi8(tl, zero),
+        );
+        let hi = _mm_sub_epi16(
+            _mm_add_epi16(_mm_unpackhi_epi8(left, zero), _mm_unpackhi_epi8(top, zero)),
+            _mm_unpackhi_epi8(tl, zero),
+        );
+        _mm_packus_epi16(lo, hi)
+    }
+
+    #[inline]
+    #[target_feature(enable = "sse2")]
+    fn predict4_mode13_from_ave(ave: __m128i, tl: __m128i) -> __m128i {
+        let zero = _mm_setzero_si128();
+        let ave_lo = _mm_unpacklo_epi8(ave, zero);
+        let ave_hi = _mm_unpackhi_epi8(ave, zero);
+        let d_lo = _mm_sub_epi16(ave_lo, _mm_unpacklo_epi8(tl, zero));
+        let d_hi = _mm_sub_epi16(ave_hi, _mm_unpackhi_epi8(tl, zero));
+        let h_lo = _mm_srai_epi16::<1>(_mm_sub_epi16(d_lo, _mm_srai_epi16::<15>(d_lo)));
+        let h_hi = _mm_srai_epi16::<1>(_mm_sub_epi16(d_hi, _mm_srai_epi16::<15>(d_hi)));
+        _mm_packus_epi16(_mm_add_epi16(ave_lo, h_lo), _mm_add_epi16(ave_hi, h_hi))
+    }
+
+    /// Accumulates wrapped-signed L1 magnitude `|cur - pred|` across 16 bytes into a 2x`u64` SAD vector.
+    #[inline]
+    #[target_feature(enable = "sse2")]
+    fn acc_sad(acc: __m128i, cur: __m128i, pred: __m128i) -> __m128i {
+        let zero = _mm_setzero_si128();
+        let diff = _mm_sub_epi8(cur, pred);
+        // `abs(x: i8) as u8 = min(x as u8, (-x) as u8)`: exact for all 0..=255 including 128 (`-128 -> 128`)!
+        let neg = _mm_sub_epi8(zero, diff);
+        let abs8 = _mm_min_epu8(diff, neg);
+        _mm_add_epi64(acc, _mm_sad_epu8(abs8, zero))
+    }
+
+    #[inline(always)]
+    fn scalar_sad(res: u32) -> u32 {
+        let a = ((res >> 24) as u8 as i8 as i32).unsigned_abs();
+        let r = ((res >> 16) as u8 as i8 as i32).unsigned_abs();
+        let g = ((res >> 8) as u8 as i8 as i32).unsigned_abs();
+        let b = (res as u8 as i8 as i32).unsigned_abs();
+        a + r + g + b
+    }
+
+    #[target_feature(enable = "sse2")]
+    pub fn has_non_opaque_alpha(pixels: &[u32]) -> bool {
+        let n = pixels.len();
+        let ptr = pixels.as_ptr();
+        let mut acc = _mm_set1_epi32(0xFF00_0000u32 as i32);
+        let mut i = 0usize;
+        while i + 4 <= n {
+            // SAFETY: `i + 4 <= n`.
+            acc = _mm_and_si128(acc, unsafe { load128(ptr.add(i)) });
+            i += 4;
+        }
+        let cmp = _mm_cmpeq_epi32(
+            _mm_and_si128(acc, _mm_set1_epi32(0xFF00_0000u32 as i32)),
+            _mm_set1_epi32(0xFF00_0000u32 as i32),
+        );
+        if _mm_movemask_epi8(cmp) != 0xFFFF {
+            return true;
+        }
+        while i < n {
+            if (pixels[i] >> 24) != 0xFF {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+
+    #[target_feature(enable = "sse2")]
+    pub fn forward_subtract_green(pixels: &mut [u32]) {
+        let n = pixels.len();
+        let ptr = pixels.as_mut_ptr();
+        let mask_g = _mm_set1_epi32(0x0000_FF00);
+        let mut i = 0usize;
+        while i + 4 <= n {
+            // SAFETY: `i + 4 <= n`.
+            unsafe {
+                let p = load128(ptr.add(i));
+                let g_lo = _mm_srli_epi32::<8>(_mm_and_si128(p, mask_g)); // [G, 0, 0, 0]
+                let g_rb = _mm_or_si128(g_lo, _mm_slli_epi32::<16>(g_lo)); // [G, 0, G, 0]
+                store128(ptr.add(i), _mm_sub_epi8(p, g_rb));
+            }
+            i += 4;
+        }
+        while i < n {
+            let p = pixels[i];
+            let g = (p >> 8) & 0xFF;
+            let r = ((p >> 16) & 0xFF).wrapping_sub(g) & 0xFF;
+            let b = (p & 0xFF).wrapping_sub(g) & 0xFF;
+            pixels[i] = (p & 0xFF00_FF00) | (r << 16) | b;
+            i += 1;
+        }
+    }
+
+    #[target_feature(enable = "sse2")]
+    pub fn predictor_block_sads_14(src: &[u32], width: usize, x0: usize, x1: usize, y0: usize, y1: usize) -> [u32; 14] {
+        let mut acc = [_mm_setzero_si128(); 14];
+        let mut tail = [0u32; 14];
+        let black = _mm_set1_epi32(0xFF00_0000u32 as i32);
+        let xs = x0.max(1);
+        let xe = x1.min(width.saturating_sub(1));
+
+        for y in y0.max(1)..y1 {
+            let row = &src[y * width..(y + 1) * width];
+            let upper = &src[(y - 1) * width..y * width];
+            let rptr = row.as_ptr();
+            let uptr = upper.as_ptr();
+
+            let mut x = xs;
+            while x + 4 <= xe {
+                // SAFETY: `x >= 1` and `x + 4 <= width - 1`.
+                let (cur, left, tl, top, tr) = unsafe {
+                    (
+                        load128(rptr.add(x)),
+                        load128(rptr.add(x - 1)),
+                        load128(uptr.add(x - 1)),
+                        load128(uptr.add(x)),
+                        load128(uptr.add(x + 1)),
+                    )
+                };
+                let p6 = floor_avg_u8(left, tl);
+                let p7 = floor_avg_u8(left, top);
+                let p8 = floor_avg_u8(tl, top);
+                let p9 = floor_avg_u8(top, tr);
+                let p5 = floor_avg_u8(floor_avg_u8(left, tr), top);
+                let p10 = floor_avg_u8(p6, p9);
+                let p11 = predict4_mode11(left, tl, top);
+                let p12 = predict4_mode12(left, tl, top);
+                let p13 = predict4_mode13_from_ave(p7, tl);
+
+                acc[0] = acc_sad(acc[0], cur, black);
+                acc[1] = acc_sad(acc[1], cur, left);
+                acc[2] = acc_sad(acc[2], cur, top);
+                acc[3] = acc_sad(acc[3], cur, tr);
+                acc[4] = acc_sad(acc[4], cur, tl);
+                acc[5] = acc_sad(acc[5], cur, p5);
+                acc[6] = acc_sad(acc[6], cur, p6);
+                acc[7] = acc_sad(acc[7], cur, p7);
+                acc[8] = acc_sad(acc[8], cur, p8);
+                acc[9] = acc_sad(acc[9], cur, p9);
+                acc[10] = acc_sad(acc[10], cur, p10);
+                acc[11] = acc_sad(acc[11], cur, p11);
+                acc[12] = acc_sad(acc[12], cur, p12);
+                acc[13] = acc_sad(acc[13], cur, p13);
+                x += 4;
+            }
+            while x < xe {
+                let c = row[x];
+                let l = row[x - 1];
+                let a = upper[x - 1];
+                let t = upper[x];
+                let r = upper[x + 1];
+                for m in 0..14u32 {
+                    tail[m as usize] += scalar_sad(sub_pixels(c, predict_pixel(m, l, a, t, r)));
+                }
+                x += 1;
+            }
+            if x1 == width && width > 1 {
+                let last = width - 1;
+                let c = row[last];
+                let l = row[last - 1];
+                let a = upper[last - 1];
+                let t = upper[last];
+                let r = row[0];
+                for m in 0..14u32 {
+                    tail[m as usize] += scalar_sad(sub_pixels(c, predict_pixel(m, l, a, t, r)));
+                }
+            }
+        }
+
+        let mut out = [0u32; 14];
+        for m in 0..14 {
+            let lo = _mm_cvtsi128_si32(acc[m]) as u32;
+            let hi = _mm_cvtsi128_si32(_mm_srli_si128::<8>(acc[m])) as u32;
+            out[m] = lo + hi + tail[m];
+        }
+        out
+    }
+
+    #[target_feature(enable = "sse2")]
+    pub fn predictor_span_residuals(
+        mode: u32,
+        cur: &[u32],
+        left: &[u32],
+        tl: &[u32],
+        top: &[u32],
+        tr: &[u32],
+        dst: &mut [u32],
+    ) {
+        let n = dst.len();
+        assert!(cur.len() >= n && left.len() >= n && tl.len() >= n && top.len() >= n && tr.len() >= n);
+        let cp = cur.as_ptr();
+        let lp = left.as_ptr();
+        let tlp = tl.as_ptr();
+        let tp = top.as_ptr();
+        let trp = tr.as_ptr();
+        let dp = dst.as_mut_ptr();
+        let black = _mm_set1_epi32(0xFF00_0000u32 as i32);
+
+        let mut i = 0usize;
+        while i + 4 <= n {
+            // SAFETY: `i + 4 <= n` and slice lengths asserted `>= n`.
+            unsafe {
+                let c = load128(cp.add(i));
+                let pred = match mode {
+                    0 => black,
+                    1 => load128(lp.add(i)),
+                    2 => load128(tp.add(i)),
+                    3 => load128(trp.add(i)),
+                    4 => load128(tlp.add(i)),
+                    5 => floor_avg_u8(
+                        floor_avg_u8(load128(lp.add(i)), load128(trp.add(i))),
+                        load128(tp.add(i)),
+                    ),
+                    6 => floor_avg_u8(load128(lp.add(i)), load128(tlp.add(i))),
+                    7 => floor_avg_u8(load128(lp.add(i)), load128(tp.add(i))),
+                    8 => floor_avg_u8(load128(tlp.add(i)), load128(tp.add(i))),
+                    9 => floor_avg_u8(load128(tp.add(i)), load128(trp.add(i))),
+                    10 => floor_avg_u8(
+                        floor_avg_u8(load128(lp.add(i)), load128(tlp.add(i))),
+                        floor_avg_u8(load128(tp.add(i)), load128(trp.add(i))),
+                    ),
+                    11 => predict4_mode11(load128(lp.add(i)), load128(tlp.add(i)), load128(tp.add(i))),
+                    12 => predict4_mode12(load128(lp.add(i)), load128(tlp.add(i)), load128(tp.add(i))),
+                    13 => {
+                        let ave = floor_avg_u8(load128(lp.add(i)), load128(tp.add(i)));
+                        predict4_mode13_from_ave(ave, load128(tlp.add(i)))
+                    }
+                    _ => black,
+                };
+                store128(dp.add(i), _mm_sub_epi8(c, pred));
+            }
+            i += 4;
+        }
+        while i < n {
+            dst[i] = sub_pixels(cur[i], predict_pixel(mode, left[i], tl[i], top[i], tr[i]));
+            i += 1;
+        }
+    }
+}

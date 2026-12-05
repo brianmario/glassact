@@ -205,7 +205,7 @@ extension HostEngine {
                     allowWebp = true
                 }
                 let sww = allowWebp
-                    ? WebPTile.encodeLossless(src: subSrc, width: sw, height: sh,
+                    ? ctx.webp.encodeLossless(src: subSrc, width: sw, height: sh,
                                               effort: vp8lEffort, dst: ctx.scratch)
                     : 0
                 if sww > 0 && sww < innerLen1 {
@@ -243,7 +243,7 @@ extension HostEngine {
 
             var webpOutcome: UInt8 = 0
             if webpTry[q] != 0 {
-                let webpLen = WebPTile.encodeLossless(src: tight, width: tw, height: th,
+                let webpLen = ctx.webp.encodeLossless(src: tight, width: tw, height: th,
                                                       effort: vp8lEffort, dst: ctx.scratch)
                 if webpLen > 0 && webpLen < bestLen {
                     // Any strict win still ships (INV-free byte savings)…

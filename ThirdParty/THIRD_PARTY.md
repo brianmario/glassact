@@ -9,13 +9,12 @@ the exception to the default no-dependencies posture.
 - **Upstream:** https://github.com/webmproject/libwebp, tag `v1.6.0`
   (release tarball sha256 prefix `e4ab7009bf0629fd1198…`)
 - **License:** BSD-3-Clause (`COPYING`); additional patent grant (`PATENTS`).
-- **Scope used:** the encoder in live paths, through `WebPTile`
-  (`Sources/GlassActCodec/WebPTile.swift`) — live decoding moved to Glass
-  Act's own Rust decoder (`rust/webp`, via `RustWebP`), while `libwebp`'s
-  decoder remains compiled as the differential test oracle in `CodecTests`
-  until Stage 2 replaces encoding too:
-  - VP8L lossless encode: opcode `0x0A WEBPL` tile payloads and striped
-    lossless keyframes (`KeyframeCodec` 1);
+- **Scope used:** lossy WebP encoding in live paths, through `WebPTile`
+  (`Sources/GlassActCodec/WebPTile.swift`) — live decoding (Stage 1) and
+  VP8L lossless tile/keyframe encoding (Stage 2) moved to Glass Act's own
+  Rust codec (`rust/webp`, via `RustWebP`), while `libwebp`'s VP8L encoder
+  and decoder remain compiled as differential test oracles in `CodecTests`
+  until Stage 3 replaces lossy VP8 encoding too:
   - lossy WebP encode: the striped cold-start first paint (`KeyframeCodec` 3),
     sent ahead of the lossless keyframe in video-less sessions; window and
     display thumbnails (`WINDOW_LIST`, `DISPLAY_LIST`); and display overview
