@@ -217,4 +217,54 @@ import Testing
         #expect(reloaded.hosts.isEmpty)
         #expect(reloaded.thumbnailData(for: saved.id) == nil)
     }
+
+    @Test func recordsHostAV1SupportUpdatesOnReconnectAndDecodesLegacyJSON() throws {
+        var ledger = SavedHostsLedger()
+        let settings = ConnectionSettings(videoAV1: true)
+
+        // First connection to an HEVC-only host records `hostSupportsAV1 == false`.
+        let firstResult = ledger.recordConnection(
+            host: "m1-sonoma.local", port: 4433, fingerprint: Self.fpA,
+            settings: settings, hostSupportsAV1: false, now: Date(timeIntervalSince1970: 100)
+        )
+        let first = try #require(firstResult)
+        #expect(first.host.hostSupportsAV1 == false)
+
+        // Reconnecting without observing caps preserves the recorded flag.
+        let preservedResult = ledger.recordConnection(
+            host: "100.64.0.12", port: 4433, fingerprint: Self.fpA,
+            settings: .standard, updateSettings: false, hostSupportsAV1: nil,
+            now: Date(timeIntervalSince1970: 200)
+        )
+        let preserved = try #require(preservedResult)
+        #expect(preserved.host.hostSupportsAV1 == false)
+
+        // Once the host upgrades and offers AV1, the flag flips to `true`.
+        let upgradedResult = ledger.recordConnection(
+            host: "m1-sonoma.local", port: 4433, fingerprint: Self.fpA,
+            settings: .standard, updateSettings: false, hostSupportsAV1: true,
+            now: Date(timeIntervalSince1970: 300)
+        )
+        let upgraded = try #require(upgradedResult)
+        #expect(upgraded.host.hostSupportsAV1 == true)
+
+        // Legacy saved-hosts JSON written before `hostSupportsAV1` existed decodes cleanly as `nil`.
+        let legacyJSON = """
+        {
+          "id": "11111111-2222-3333-4444-555555555555",
+          "name": "Legacy Mac",
+          "hasCustomName": false,
+          "pinnedKey": "",
+          "preferredAddress": { "host": "legacy.local", "port": 4433 },
+          "knownAddresses": [{ "host": "legacy.local", "port": 4433 }],
+          "deviceKind": "macDesktop",
+          "isPinned": false,
+          "settings": { "videoAV1": true }
+        }
+        """
+        let decoded = try JSONDecoder().decode(SavedHost.self, from: Data(legacyJSON.utf8))
+        #expect(decoded.name == "Legacy Mac")
+        #expect(decoded.settings.videoAV1 == true)
+        #expect(decoded.hostSupportsAV1 == nil)
+    }
 }

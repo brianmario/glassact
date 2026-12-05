@@ -343,7 +343,7 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
                       + "viewer \(viewer.state) acks \(viewer.stats.acksSent) rx \(viewer.stats.datagramsReceived) "
                       + "vrate \(String(format: "%.2f", Double(host.videoRate.rate * 8) / 1e6)) Mbit/s "
                       + "vcap \(host.videoRate.bitrateCap.map { String(format: "%.2f", Double($0) / 1e6) } ?? "none") "
-                      + "backoffs \(host.videoRate.backoffs) vskips \(host.stats.videoBacklogSkips) "
+                      + "backoffs \(host.videoRate.backoffs) vskips \(host.stats.videoBacklogSkips) vpace \(host.stats.videoPacingSkips) "
                       + "netq \((host.videoNetworkQueueUS ?? 0) / 1000) ms "
                       + "ldeliv \(String(format: "%.2f", Double(host.linkDeliveredBytesPerSecond * 8) / 1e6)) lcap \(String(format: "%.2f", Double(host.linkCapacityBytesPerSecond * 8) / 1e6))",
                       terminator: "")
@@ -579,7 +579,7 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
     frames \(host.stats.videoFramesSent)  video bytes \(formatBytes(host.stats.videoBytesSent))  \
     viewer applied \(viewer.stats.videoFramesApplied)  undecodable \(viewer.stats.videoDecodeFailures)  \
     sync requests \(viewer.stats.videoSyncRequests) (answered \(host.stats.videoSyncRequestSyncs))  \
-    gate skips: backlog \(host.stats.videoBacklogSkips) encoder-full \(host.stats.videoEncoderFullSkips)  \
+    gate skips: backlog \(host.stats.videoBacklogSkips) pacing \(host.stats.videoPacingSkips) encoder-full \(host.stats.videoEncoderFullSkips)  \
     link: \(host.linkReports) reports, capacity \(String(format: "%.2f", Double(host.linkCapacityBytesPerSecond * 8) / 1e6)) Mbit/s  \
     regions without AV1 (thin link) \(host.stats.videoRegionsWithoutAV1)  codec upgrades \(host.stats.videoCodecUpgrades)  \
     auto-scale \(autoScaleUS.map { String(format: "at %.1f s", Double($0) / 1e6) } ?? "never")  \

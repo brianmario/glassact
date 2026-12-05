@@ -457,7 +457,7 @@ private struct SavedHostCard: View {
             if s.shareMode == 1 {
                 MicroBadge(text: "Window")
             }
-            if s.videoAV1 {
+            if s.videoAV1 && item.host.hostSupportsAV1 != false {
                 MicroBadge(text: "AV1")
             }
             if s.sendSystemShortcuts {
@@ -520,7 +520,12 @@ private struct SavedHostCard: View {
     private var tooltipText: String {
         let s = item.host.settings
         let mode = s.shareMode == 1 ? "One Window" : (ConnectModel.Resolution(rawValue: s.resolution)?.title ?? "Display")
-        let codec = s.videoAV1 ? "AV1" : "HEVC"
+        let codec: String
+        if s.videoAV1 {
+            codec = item.host.hostSupportsAV1 == false ? "HEVC (host offers HEVC only)" : "AV1"
+        } else {
+            codec = "HEVC"
+        }
         var lines = ["\(item.displayName) — \(item.effectiveEndpoint.displayAddress)"]
         if item.host.knownAddresses.count > 1 {
             let others = item.host.knownAddresses
@@ -937,7 +942,8 @@ private struct HostEditorSheet: View {
                 }
 
                 Section {
-                    ConnectionOverridesFields(settings: $settings, permissions: permissions)
+                    ConnectionOverridesFields(settings: $settings, permissions: permissions,
+                                              hostSupportsAV1: original.hostSupportsAV1)
                 } header: {
                     Text("Picture & Keyboard")
                 } footer: {
@@ -990,6 +996,7 @@ private struct HostEditorSheet: View {
 private struct ConnectionOverridesFields: View {
     @Binding var settings: ConnectionSettings
     let permissions: ViewerPermissions
+    var hostSupportsAV1: Bool? = nil
 
     var body: some View {
         Picker("When the network is slow", selection: $settings.qualityFloor) {
@@ -1006,6 +1013,11 @@ private struct ConnectionOverridesFields: View {
         }
         Toggle("Fill the screen in full screen", isOn: $settings.fullScreenReshapesHost)
         Toggle("Use AV1 video", isOn: $settings.videoAV1)
+        if settings.videoAV1 && hostSupportsAV1 == false {
+            Text("This host offered HEVC only on the last connection.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
         Toggle("Send system shortcuts", isOn: $settings.sendSystemShortcuts)
         if settings.sendSystemShortcuts && !permissions.accessibility {
             LabeledContent(ViewerPermissions.PaneName.deviceControl) {

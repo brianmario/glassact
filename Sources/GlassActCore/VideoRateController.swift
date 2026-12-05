@@ -291,9 +291,38 @@ public struct VideoRateController: Sendable {
         return m == .max ? 0 : m
     }
 
-    /// May a new frame be submitted with `backlogBytes` still unsent?
-    public func allowsFrame(backlogBytes: Int) -> Bool {
-        backlogBytes < queueLimitBytes && (rate == 0 || tokens > 0)
+    /// Why the send gate admitted or withheld a frame.
+    public enum FrameGate: Equatable, Sendable {
+        /// Transport backlog and pacing budget both have room.
+        case allow
+        /// Real unsent bytes in the transport reached `queueLimitBytes`: the
+        /// path itself is backing up (`hostLimited` + bandwidth pressure).
+        case backlog
+        /// Transport backlog is under `queueLimitBytes`; withheld only by
+        /// self-imposed pacing (the token bucket or estimated bytes already in
+        /// flight inside an async encoder). Must not mark `hostLimited` or
+        /// bandwidth pressure, or the sender ratchets its own ceiling down.
+        case pacing
+    }
+
+    /// Gate decision for submitting a new frame with `backlogBytes` unsent in
+    /// the transport and `pendingBytes` estimated bytes already in flight
+    /// inside an async encoder.
+    public func frameGate(backlogBytes: Int, pendingBytes: Int = 0) -> FrameGate {
+        if backlogBytes >= queueLimitBytes { return .backlog }
+        if rate > 0 {
+            let pending = max(0, pendingBytes)
+            if tokens - pending <= 0 || backlogBytes + pending >= queueLimitBytes {
+                return .pacing
+            }
+        }
+        return .allow
+    }
+
+    /// May a new frame be submitted with `backlogBytes` still unsent and
+    /// `pendingBytes` estimated in flight inside an async encoder?
+    public func allowsFrame(backlogBytes: Int, pendingBytes: Int = 0) -> Bool {
+        frameGate(backlogBytes: backlogBytes, pendingBytes: pendingBytes) == .allow
     }
 
     public var queueLimitBytes: Int {

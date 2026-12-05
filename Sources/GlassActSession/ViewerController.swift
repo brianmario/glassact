@@ -438,6 +438,8 @@ public final class ViewerController: @unchecked Sendable {
     public func selectWindow(_ id: UInt32) { session.selectWindow(id) }
     /// Display choice (§4.10): True when the host lists screens.
     public func hostSupportsDisplayList() -> Bool { session.hostSupportsDisplayList() }
+
+    public func hostSupportsAV1() -> Bool { session.hostSupportsAV1() }
     /// Overview snapshots (§4.10): ask the host for a still of every offered display
     /// (long side at most `maxSide` px). Older hosts ignore the request.
     public func requestDisplaySnapshots(maxSide: UInt16 = 480) {

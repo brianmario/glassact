@@ -1014,8 +1014,16 @@ ACK-bitmap loss:
 
 **`VideoRateController`:**
 - Measures drain rate in 250 ms windows.
-- The send gate opens while the backlog is < rate × 60 ms. The encoder cap is
-  0.85 × the estimate.
+- The send gate (`frameGate`) distinguishes real transport backlog
+  (`backlogBytes >= rate × 60 ms`) from self-imposed pacing (token bucket
+  debt or estimated bytes already in flight inside an async encoder pipeline,
+  tracked via separate inter- and sync-frame EWMAs so keyframes don't inflate
+  normal P-frame estimates and a 3-frame pipeline can't dump multi-frame
+  bursts into a small cwnd/bucket). Only real transport backlog marks
+  `hostLimited` and charges bandwidth pressure to the quality ladder;
+  self-imposed pacing skips newest-wins without feeding the paced rate back
+  into `LinkEstimate` or downgrading quality. The encoder cap is 0.85 × the
+  estimate.
 - It backs off when queueing delay is > 60 ms and probes when it is < 30 ms,
   with CUBIC-style recovery. The delay is the transport's SRTT − min RTT.
   A cut also needs the latest PING's RTT − the minimum PING RTT (when a
@@ -1031,15 +1039,22 @@ ACK-bitmap loss:
   in bursts). The capacity is the most delivered over the last 60 s in a
   span queued at both ends: only then is the bottleneck busy. Queued means
   SRTT − min RTT ≥ 30 ms and the host limited (`hostLimited`: within the
-  last second the tile governor deferred, a tick waited on the pacer, the
-  video gate skipped a frame, or video waited in the transport; not a
-  tick waiting on two open batches, which is latency), with no break in
-  the limited stretch since the span's start. A span with room reads the sender's own rate back, and a ceiling
-  built on it would ratchet down by 0.9 a minute. The path's delay alone
-  isn't enough: on Wi-Fi in power save an idle path reads as queued, and a
-  span reaching back across a pause reads close to nothing (#144). The video rate and the startup cap
-  stay ≤ 0.9 × capacity. With no queued span, or no reports (an older
-  viewer), there's no ceiling.
+  last second the tile governor deferred for the network — excluding
+  CPU/encode-duty-bound or user-capped deferrals — a tick waited on the
+  pacer, the video gate skipped on real transport backlog, video backed off
+  on a standing network queue, or video waited in the transport; not
+  self-imposed video pacing and not a tick waiting on two open batches,
+  which is latency), with no break in the limited stretch
+  since the span's start. A span with room reads the sender's own rate back,
+  and a ceiling built on it would ratchet down by 0.9 a minute. The path's
+  delay alone isn't enough: on Wi-Fi in power save an idle path reads as
+  queued, and a span reaching back across a pause reads close to nothing
+  (#144). The capacity handed to `VideoRateController` (and `ScaleRecovery`)
+  is floored by the last ~10 s delivered throughput (matching the resolution
+  rung), so a stale or momentary low queued sample never pins video below
+  recent proven delivery. The video rate and the startup cap stay ≤ 0.9 ×
+  capacity. With no queued span, or no reports (an older viewer), there's
+  no ceiling.
 
 **Resolution rung:** `onScalePressureConstrained` asks the app to halve the
 capture (`ScalePressure`) after any of:

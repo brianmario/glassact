@@ -173,6 +173,10 @@ public struct SavedHost: Identifiable, Codable, Equatable, Sendable {
     public var isPinned: Bool
     public var lastConnectedAt: Date?
     public var settings: ConnectionSettings
+    /// Whether this host advertised AV1 video (`WireCaps.videoAV1` / `videoAV1GlassAct`)
+    /// on its last HELLO: `nil` before a connection observes it, `false` when it offered
+    /// HEVC only (so the launcher hides the `AV1` badge and qualifies its tooltip).
+    public var hostSupportsAV1: Bool?
 
     public init(
         id: UUID = UUID(),
@@ -185,7 +189,8 @@ public struct SavedHost: Identifiable, Codable, Equatable, Sendable {
         deviceKind: SavedHostDeviceKind = .macDesktop,
         isPinned: Bool = false,
         lastConnectedAt: Date? = nil,
-        settings: ConnectionSettings = .standard
+        settings: ConnectionSettings = .standard,
+        hostSupportsAV1: Bool? = nil
     ) {
         self.id = id
         self.name = name
@@ -199,6 +204,7 @@ public struct SavedHost: Identifiable, Codable, Equatable, Sendable {
         self.isPinned = isPinned
         self.lastConnectedAt = lastConnectedAt.map { Date(timeIntervalSince1970: floor($0.timeIntervalSince1970)) }
         self.settings = settings
+        self.hostSupportsAV1 = hostSupportsAV1
     }
 
     public func matchesAddress(host: String, port: UInt16) -> Bool {
@@ -284,6 +290,7 @@ public struct SavedHostsLedger: Equatable, Sendable {
         isLaptop: Bool? = nil,
         settings: ConnectionSettings,
         updateSettings: Bool = false,
+        hostSupportsAV1: Bool? = nil,
         now: Date = Date()
     ) -> UpsertResult? {
         let stamp = Date(timeIntervalSince1970: floor(now.timeIntervalSince1970))
@@ -327,6 +334,9 @@ public struct SavedHostsLedger: Equatable, Sendable {
                 if merged.deviceKind == .other, dup.deviceKind != .other {
                     merged.deviceKind = dup.deviceKind
                 }
+                if merged.hostSupportsAV1 == nil, let dupAV1 = dup.hostSupportsAV1 {
+                    merged.hostSupportsAV1 = dupAV1
+                }
                 merged.knownAddresses = SavedHost.deduplicatedEndpoints(
                     merged.knownAddresses + [dup.preferredAddress] + dup.knownAddresses
                 )
@@ -346,6 +356,9 @@ public struct SavedHostsLedger: Equatable, Sendable {
             merged.lastConnectedAt = stamp
             if updateSettings {
                 merged.settings = settings
+            }
+            if let hostSupportsAV1 {
+                merged.hostSupportsAV1 = hostSupportsAV1
             }
 
             // Remove all old matching indices (descending) and insert updated record.
@@ -369,7 +382,8 @@ public struct SavedHostsLedger: Equatable, Sendable {
             deviceKind: kind,
             isPinned: false,
             lastConnectedAt: stamp,
-            settings: settings
+            settings: settings,
+            hostSupportsAV1: hostSupportsAV1
         )
         hosts.insert(created, at: 0)
         sortAndTrim()
@@ -684,6 +698,7 @@ public final class SavedHostStore {
         isLaptop: Bool? = nil,
         settings: ConnectionSettings,
         updateSettings: Bool = false,
+        hostSupportsAV1: Bool? = nil,
         now: Date = Date()
     ) -> SavedHost? {
         guard let result = ledger.recordConnection(
@@ -695,6 +710,7 @@ public final class SavedHostStore {
             isLaptop: isLaptop,
             settings: settings,
             updateSettings: updateSettings,
+            hostSupportsAV1: hostSupportsAV1,
             now: now
         ) else { return nil }
         for staleID in result.absorbedIDs {

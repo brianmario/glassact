@@ -3944,6 +3944,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
                 // Video send control (VideoRateController): link estimate,
                 // encoder cap, network queue, frames skipped by the gate.
                 let skips = s.videoBacklogSkips - p.videoBacklogSkips
+                let paces = s.videoPacingSkips - p.videoPacingSkips
                 // vlink/vcap stay unmeasured until the video stream first
                 // backs up — a link that keeps up is never capped.
                 let link = engine.videoRate.rate == 0 ? "unmeasured"
@@ -3952,6 +3953,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
                 line += " · vlink \(link) · vcap \(cap)"
                 line += String(format: " · netq %.0f ms · vskips %d",
                                Double(engine.videoNetworkQueueUS ?? 0) / 1000, skips)
+                if paces > 0 { line += " · vpace \(paces)" }
                 // The encoder's side: frames skipped because it was still
                 // busy, and its mean submit → delivery time.
                 let encoded = s.videoEncodeCount - p.videoEncodeCount

@@ -343,7 +343,7 @@ final class ConnectModel {
 
     /// A session came up: record/deduplicate the host in `SavedHostStore` and keep legacy recents updated.
     @discardableResult
-    func noteConnected(fingerprint: String?) -> SavedHost? {
+    func noteConnected(fingerprint: String?, hostSupportsAV1: Bool? = nil) -> SavedHost? {
         let address = trimmedHost
         guard !address.isEmpty else { return nil }
         let dialPort = UInt16(port.trimmingCharacters(in: .whitespaces)) ?? HostEndpoint.defaultPort
@@ -362,7 +362,8 @@ final class ConnectModel {
             bonjourName: matchedNearby?.name,
             isLaptop: matchedNearby?.isLaptop,
             settings: activeSettings,
-            updateSettings: persistActiveSettingsOnConnect
+            updateSettings: persistActiveSettingsOnConnect,
+            hostSupportsAV1: hostSupportsAV1
         )
         persistActiveSettingsOnConnect = false
         if let saved {
