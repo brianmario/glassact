@@ -10,7 +10,6 @@ import Testing
 /// block take rows, then columns, as the closed loop runs them.
 @Suite(.enabled(if: AV1ShaderSource.hasCapableGPU, "needs an Apple-silicon GPU (not a VM's paravirtual one)"))
 struct RcInvTests {
-    @available(macOS 27, *)
     @Test func matchesAV1Core() throws {
         guard let gpu = try MetalTestGPU.make(shader: "rc_inv_test.metal") else { return }
         let set = try #require(av1t_dsp_set_make(0))

@@ -10,7 +10,6 @@ import Testing
 /// and on the offsets of fields after each change of type.
 @Suite(.enabled(if: AV1ShaderSource.hasCapableGPU, "needs an Apple-silicon GPU (not a VM's paravirtual one)"))
 struct EncoderLayoutTests {
-    @available(macOS 27, *)
     @Test func hostAndKernelsAgree() throws {
         let device = try #require(MTLCreateSystemDefaultDevice())
         let main = AV1ShaderSource.sourceRootForTests.appending(path: "GlassActAV1/Shaders/encoder.metal")

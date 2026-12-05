@@ -18,11 +18,11 @@ typedef struct av1g_ec {
     int32_t  cnt;
     uint32_t offs;      /* precarry entries written */
     uint32_t cap;       /* capacity of buf */
-    uint16_t *buf;      /* precarry buffer */
+    AV1G_DEV uint16_t *buf; /* precarry buffer */
     int32_t  overflow;  /* set if buf was too small (output invalid) */
 } av1g_ec;
 
-AV1G_HD void av1g_ec_init(av1g_ec *e, uint16_t *buf, uint32_t cap) {
+AV1G_HD void av1g_ec_init(AV1G_THR av1g_ec *e, AV1G_DEV uint16_t *buf, uint32_t cap) {
     e->low = 0; e->rng = 0x8000; e->cnt = -9; e->offs = 0; e->cap = cap; e->buf = buf; e->overflow = 0;
 }
 
@@ -36,7 +36,7 @@ AV1G_HD int av1g_ilog_nz(uint32_t x) { /* 1 + floor(log2(x)), x > 0 */
 #endif
 }
 
-AV1G_HD void av1g_ec_normalize(av1g_ec *e, uint32_t low, uint32_t rng) {
+AV1G_HD void av1g_ec_normalize(AV1G_THR av1g_ec *e, uint32_t low, uint32_t rng) {
     int c = e->cnt;
     int d = 16 - av1g_ilog_nz(rng);
     int s = c + d;
@@ -60,7 +60,7 @@ AV1G_HD void av1g_ec_normalize(av1g_ec *e, uint32_t low, uint32_t rng) {
 }
 
 /* od_ec_encode_q15: fl = 32768 - cumfreq(before s), fh = 32768 - cumfreq(through s) */
-AV1G_HD void av1g_ec_encode_q15(av1g_ec *e, uint32_t fl, uint32_t fh, int s, int nsyms) {
+AV1G_HD void av1g_ec_encode_q15(AV1G_THR av1g_ec *e, uint32_t fl, uint32_t fh, int s, int nsyms) {
     uint32_t l = e->low, r = e->rng;
     const int N = nsyms - 1;
     if (fl < 32768u) {
@@ -75,14 +75,16 @@ AV1G_HD void av1g_ec_encode_q15(av1g_ec *e, uint32_t fl, uint32_t fh, int s, int
 }
 
 /* encode symbol s with a spec-format cdf of N symbols (no adaptation) */
-AV1G_HD void av1g_ec_encode_cdf(av1g_ec *e, int s, const uint16_t *cdf, int N) {
+template <typename CdfPtr>
+AV1G_HD void av1g_ec_encode_cdf(AV1G_THR av1g_ec *e, int s, CdfPtr cdf, int N) {
     uint32_t fl = s > 0 ? 32768u - cdf[s - 1] : 32768u;
     uint32_t fh = 32768u - cdf[s];
     av1g_ec_encode_q15(e, fl, fh, s, N);
 }
 
 /* CDF adaptation (spec 8.2.6 symbol decoding process, disable_cdf_update = 0) */
-AV1G_HD void av1g_update_cdf(uint16_t *cdf, int s, int N) {
+template <typename CdfPtr>
+AV1G_HD void av1g_update_cdf(CdfPtr cdf, int s, int N) {
     int cnt = cdf[N];
     int rate = 3 + (cnt > 15) + (cnt > 31) + (N >= 4 ? 2 : 1); /* Min(FloorLog2(N), 2), N >= 2 */
     for (int i = 0; i < N - 1; i++) {
@@ -93,24 +95,26 @@ AV1G_HD void av1g_update_cdf(uint16_t *cdf, int s, int N) {
 }
 
 /* adaptive symbol (S() descriptor) */
-AV1G_HD void av1g_ec_symbol(av1g_ec *e, int s, uint16_t *cdf, int N) {
+template <typename CdfPtr>
+AV1G_HD void av1g_ec_symbol(AV1G_THR av1g_ec *e, int s, CdfPtr cdf, int N) {
     av1g_ec_encode_cdf(e, s, cdf, N);
     av1g_update_cdf(cdf, s, N);
 }
 
 /* read_bool(): equiprobable bit, cdf {16384, 32768} (never adapted) */
-AV1G_HD void av1g_ec_bool(av1g_ec *e, int bit) {
+AV1G_HD void av1g_ec_bool(AV1G_THR av1g_ec *e, int bit) {
     av1g_ec_encode_q15(e, bit ? 16384u : 32768u, bit ? 0u : 16384u, bit, 2);
 }
 
 /* L(n): n-bit literal, MSB first */
-AV1G_HD void av1g_ec_literal(av1g_ec *e, uint32_t v, int n) {
+AV1G_HD void av1g_ec_literal(AV1G_THR av1g_ec *e, uint32_t v, int n) {
     for (int i = n - 1; i >= 0; i--) av1g_ec_bool(e, (v >> i) & 1);
 }
 
 /* Flush.  Writes the final bytes (carry-resolved) to out[] (capacity >= offs +
  * 4); returns the number of bytes, or -1 on buffer overflow. */
-AV1G_HD int av1g_ec_done(av1g_ec *e, uint8_t *out) {
+template <typename OutPtr>
+AV1G_HD int av1g_ec_done(AV1G_THR av1g_ec *e, OutPtr out) {
     uint32_t l = e->low;
     int c = e->cnt;
     int s = 10;

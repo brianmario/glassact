@@ -82,7 +82,7 @@ inline float gp_lambda(int qindex, float mul) {
     return rd / 2048.0f * mul;
 }
 
-__attribute__((always_inline)) int sb_qindex(const GpImage &I, int x, int y) {
+__attribute__((always_inline)) int sb_qindex(device const GpImage &I, int x, int y) {
     if (!I.sbQ) return I.baseQ;
     return I.sbQ[(y >> 6) * I.sbCols + (x >> 6)];
 }
@@ -91,7 +91,7 @@ __attribute__((always_inline)) int sb_qindex(const GpImage &I, int x, int y) {
 struct BlockQ {
     int dcQ[3], acQ[3];
 };
-__attribute__((always_inline)) BlockQ block_q(const GpImage &I, int qidx) {
+__attribute__((always_inline)) BlockQ block_q(device const GpImage &I, int qidx) {
     BlockQ q;
     q.dcQ[0] = av1g_dc_q(qidx); q.acQ[0] = av1g_ac_q(qidx);
     q.dcQ[1] = av1g_dc_q(qidx + I.dqUDc); q.acQ[1] = av1g_ac_q(qidx + I.dqUAc);
@@ -101,7 +101,7 @@ __attribute__((always_inline)) BlockQ block_q(const GpImage &I, int qidx) {
 
 // tile containing luma pixel (x, y): bounds in pixels
 struct TileBox { int x0, y0, x1, y1; };
-__attribute__((always_inline)) TileBox tile_of(const GpImage &I, int x, int y) {
+__attribute__((always_inline)) TileBox tile_of(device const GpImage &I, int x, int y) {
     TileBox t;
     int c = 0, r = 0;
     while (c + 1 < I.tileCols && x >= I.tileColStart[c + 1] * 4) c++;
@@ -119,7 +119,7 @@ __attribute__((always_inline)) int zorder16(int x, int y) {  // x, y in 0..15
 
 // Open-loop guess of "pixel (px,py) (plane units, sub = chroma shift) is decoded before the block at
 // (x,y)": previous SB row and left SB as the spec's BlockDecoded init, Z-order inside the SB.
-__attribute__((always_inline)) bool ol_decoded(int px, int py, int x, int y, int sub, const TileBox &t) {
+__attribute__((always_inline)) bool ol_decoded(int px, int py, int x, int y, int sub, thread const TileBox &t) {
     const int tx0 = t.x0 >> sub, ty0 = t.y0 >> sub, tx1 = t.x1 >> sub, ty1 = t.y1 >> sub;
     if (px < tx0 || py < ty0 || px >= tx1 || py >= ty1) return false;
     const int S = 64 >> sub;
@@ -138,9 +138,10 @@ __attribute__((always_inline)) int cand_pack(int m, int d) { return (m << 3) | (
 
 // Parallel replica of av1g_build_edges (spec 7.11.2 edge preparation): threads tid = 0..nt-1 of a group
 // fill AboveRow[-1 .. w+h-1] / LeftCol[-1 .. w+h-1].  Identical output (checked against the serial one).
-__attribute__((always_inline)) void build_edges_par(const uint8_t *plane, int stride, int x, int y, int lw, int lh, int haveL,
-                                                int haveA, int haveAR, int haveBL, int maxX, int maxY, uint8_t *above,
-                                                uint8_t *left, int tid, int nt) {
+template <typename PlanePtr, typename EdgePtr>
+__attribute__((always_inline)) void build_edges_par(PlanePtr plane, int stride, int x, int y, int lw, int lh, int haveL,
+                                                int haveA, int haveAR, int haveBL, int maxX, int maxY, EdgePtr above,
+                                                EdgePtr left, int tid, int nt) {
     const int w = 1 << lw, h = 1 << lh, n = w + h;
     int alim = x + (haveAR ? 2 * w : w) - 1;
     if (alim > maxX) alim = maxX;
@@ -170,7 +171,7 @@ __attribute__((always_inline)) void build_edges_par(const uint8_t *plane, int st
 
 // tune=iq per-block rdmult scale: geometric mean of the per-16x16 SSIM factors the block covers
 // (libaom av1_set_ssim_rdmult)
-__attribute__((always_inline)) float ssim_scale(const GpImage &I, int x, int y, int w, int h) {
+__attribute__((always_inline)) float ssim_scale(device const GpImage &I, int x, int y, int w, int h) {
     if (!I.ssimLog) return 1.f;
     const int c0 = x >> 4, r0 = y >> 4;
     const int nc = (w + 15) >> 4, nr = (h + 15) >> 4;
@@ -183,7 +184,7 @@ __attribute__((always_inline)) float ssim_scale(const GpImage &I, int x, int y, 
 
 // Glass Act: the luma modes learned mode pruning leaves a block (its node's, k_ml.h); all 13 off
 // the grid of whole nodes or without it
-__attribute__((always_inline)) uint ml_mode_mask(const GpImage &I, int x, int y, int W, int H) {
+__attribute__((always_inline)) uint ml_mode_mask(device const GpImage &I, int x, int y, int W, int H) {
     if (!I.mlModes) return 0x1FFFu;
     const int m = max(W, H), level = m <= 8 ? 0 : m <= 16 ? 1 : m <= 32 ? 2 : 3, n = 8 << level;
     const int cols = I.W / n, nx = x / n, ny = y / n;
@@ -192,7 +193,7 @@ __attribute__((always_inline)) uint ml_mode_mask(const GpImage &I, int x, int y,
 }
 
 // flat-area pruning of shapes below 16x16 (GpParams::pruneFlat)
-__attribute__((always_inline)) bool prune_flat(const GpImage &I, constant GpParams &P, int x, int y, int W, int H, int qidx) {
+__attribute__((always_inline)) bool prune_flat(device const GpImage &I, constant GpParams &P, int x, int y, int W, int H, int qidx) {
     if (I.mlSkip) {  // Glass Act: learned pruning (k_ml.h): the node this shape belongs to
         const int m = max(W, H), level = m <= 8 ? 0 : m <= 16 ? 1 : m <= 32 ? 2 : 3;
         if (I.mlSkip[((y >> 3) * I.cols8 + (x >> 3)) * 4 + level]) return true;

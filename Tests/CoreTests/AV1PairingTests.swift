@@ -86,9 +86,9 @@ import GlassActTestSupport
     // MARK: - The peers
 
     enum HostKind: CaseIterable, Sendable {
-        /// This release, where Glass Act's encoder runs (macOS 27, Apple-silicon GPU).
+        /// This release, where Glass Act's encoder runs (Apple-silicon GPU).
         case newGlassAct
-        /// This release where it can't (macOS 15.5–26, Intel): HEVC only.
+        /// This release where it can't (Intel, a VM's GPU): HEVC only.
         case newHEVCOnly
         /// This release switched back to libaom (`HostVideoEncoders.AV1.libaom`).
         case newLibaom

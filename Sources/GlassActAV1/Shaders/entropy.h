@@ -232,18 +232,14 @@ kernel void e_txsym(constant GaEntFrame &F [[buffer(0)]], constant GaEntBufs &B 
     const int stride = F.ctxStride[plane];
     device const uint8_t *L = B.ctxLvl + F.ctxBase[plane], *Dc = B.ctxDc + F.ctxBase[plane];
     const bool hasAbove = y4 > (T.miRowStart >> sub), hasLeft = x4 > (T.miColStart >> sub);
-    auto aLvl = [&](int k_) -> int { return hasAbove ? L[(y4 - 1) * stride + x4 + k_] : 0; };
-    auto aDc = [&](int k_) -> int { return hasAbove ? Dc[(y4 - 1) * stride + x4 + k_] : 0; };
-    auto lLvl = [&](int k_) -> int { return hasLeft ? L[(y4 + k_) * stride + x4 - 1] : 0; };
-    auto lDc = [&](int k_) -> int { return hasLeft ? Dc[(y4 + k_) * stride + x4 - 1] : 0; };
     int ctx;
     {
         const int bsz = plane ? av1g_uv_bsize(k.bsize) : k.bsize;
         const int bw = 4 * av1g_bw4(bsz), bh = 4 * av1g_bh4(bsz);
         if (plane == 0) {
             int top = 0, left = 0;
-            for (int i = 0; i < w4; i++) if (x4 + i < maxX4) top = max(top, aLvl(i));
-            for (int i = 0; i < h4; i++) if (y4 + i < maxY4) left = max(left, lLvl(i));
+            for (int i = 0; i < w4; i++) if (x4 + i < maxX4) top = max(top, hasAbove ? (int)L[(y4 - 1) * stride + x4 + i] : 0);
+            for (int i = 0; i < h4; i++) if (y4 + i < maxY4) left = max(left, hasLeft ? (int)L[(y4 + i) * stride + x4 - 1] : 0);
             const int mx = max(top, left), mn = min(top, left);
             if (bw == w && bh == h) ctx = 0;
             else if (top == 0 && left == 0) ctx = 1;
@@ -253,8 +249,8 @@ kernel void e_txsym(constant GaEntFrame &F [[buffer(0)]], constant GaEntBufs &B 
             else ctx = 6;
         } else {
             int above = 0, left = 0;
-            for (int i = 0; i < w4; i++) if (x4 + i < maxX4) above |= aLvl(i) | aDc(i);
-            for (int i = 0; i < h4; i++) if (y4 + i < maxY4) left |= lLvl(i) | lDc(i);
+            for (int i = 0; i < w4; i++) if (x4 + i < maxX4) above |= hasAbove ? ((int)L[(y4 - 1) * stride + x4 + i] | (int)Dc[(y4 - 1) * stride + x4 + i]) : 0;
+            for (int i = 0; i < h4; i++) if (y4 + i < maxY4) left |= hasLeft ? ((int)L[(y4 + i) * stride + x4 - 1] | (int)Dc[(y4 + i) * stride + x4 - 1]) : 0;
             ctx = (above != 0) + (left != 0) + 7;
             if (bw * bh > w * h) ctx += 3;
         }
@@ -363,9 +359,9 @@ kernel void e_txsym(constant GaEntFrame &F [[buffer(0)]], constant GaEntBufs &B 
             if (c == 0) {
                 int dcSign = 0;
                 for (int i = 0; i < w4; i++)
-                    if (x4 + i < maxX4) { const int s = aDc(i); dcSign += s == 1 ? -1 : s == 2 ? 1 : 0; }
+                    if (x4 + i < maxX4) { const int s = hasAbove ? (int)Dc[(y4 - 1) * stride + x4 + i] : 0; dcSign += s == 1 ? -1 : s == 2 ? 1 : 0; }
                 for (int i = 0; i < h4; i++)
-                    if (y4 + i < maxY4) { const int s = lDc(i); dcSign += s == 1 ? -1 : s == 2 ? 1 : 0; }
+                    if (y4 + i < maxY4) { const int s = hasLeft ? (int)Dc[(y4 + i) * stride + x4 - 1] : 0; dcSign += s == 1 ? -1 : s == 2 ? 1 : 0; }
                 o.sym(CID(dc_sign[ptype][dcSign < 0 ? 1 : dcSign > 0 ? 2 : 0]), sign, 2);
             } else {
                 o.bit(sign);
@@ -401,6 +397,12 @@ struct EntWalk {
     int map(device const uint8_t *m, int r, int c) const { return m[r * F->MiCols + c]; }
 };
 
+static inline bool ent_block_at(device const av1g_block *blocks, uint32_t cursor, uint32_t end, uint32_t k, int rr, int cc, int bs) {
+    if (cursor + k >= end) return false;
+    const av1g_block n = blocks[cursor + k];
+    return n.mi_row == rr && n.mi_col == cc && n.bsize == bs;
+}
+
 static int ent_derive(thread EntWalk &w, int r, int c, int bSize, int hasRows, int hasCols) {
     device const av1g_block *blocks = w.B->blocks;
     const av1g_block b = blocks[w.cursor];
@@ -410,17 +412,12 @@ static int ent_derive(thread EntWalk &w, int r, int c, int bSize, int hasRows, i
     const int sp = AV1G_T(Partition_Subsize)[AV1G_PARTITION_SPLIT][bSize];
     const int h4 = AV1G_T(Partition_Subsize)[AV1G_PARTITION_HORZ_4][bSize];
     const int v4 = AV1G_T(Partition_Subsize)[AV1G_PARTITION_VERT_4][bSize];
-    auto at = [&](uint32_t k, int rr, int cc, int bs) {
-        if (w.cursor + k >= w.end) return false;
-        const av1g_block n = blocks[w.cursor + k];
-        return n.mi_row == rr && n.mi_col == cc && n.bsize == bs;
-    };
     const int bs = b.bsize;
     if (bs == bSize) return AV1G_PARTITION_NONE;
-    if (bs == hz) return at(1, r + hf, c, sp) ? AV1G_PARTITION_HORZ_B : AV1G_PARTITION_HORZ;
-    if (bs == vt) return at(1, r, c + hf, sp) ? AV1G_PARTITION_VERT_B : AV1G_PARTITION_VERT;
-    if (bs == sp && bSize > AV1G_BLOCK_8X8 && hasRows && hasCols && at(1, r + hf, c, sp)) return AV1G_PARTITION_VERT_A;
-    if (bs == sp && bSize > AV1G_BLOCK_8X8 && hasRows && hasCols && at(1, r, c + hf, sp) && at(2, r + hf, c, hz))
+    if (bs == hz) return ent_block_at(blocks, w.cursor, w.end, 1, r + hf, c, sp) ? AV1G_PARTITION_HORZ_B : AV1G_PARTITION_HORZ;
+    if (bs == vt) return ent_block_at(blocks, w.cursor, w.end, 1, r, c + hf, sp) ? AV1G_PARTITION_VERT_B : AV1G_PARTITION_VERT;
+    if (bs == sp && bSize > AV1G_BLOCK_8X8 && hasRows && hasCols && ent_block_at(blocks, w.cursor, w.end, 1, r + hf, c, sp)) return AV1G_PARTITION_VERT_A;
+    if (bs == sp && bSize > AV1G_BLOCK_8X8 && hasRows && hasCols && ent_block_at(blocks, w.cursor, w.end, 1, r, c + hf, sp) && ent_block_at(blocks, w.cursor, w.end, 2, r + hf, c, hz))
         return AV1G_PARTITION_HORZ_A;
     if (bSize > AV1G_BLOCK_8X8 && bs == h4) return AV1G_PARTITION_HORZ_4;
     if (bSize > AV1G_BLOCK_8X8 && bs == v4) return AV1G_PARTITION_VERT_4;
@@ -622,8 +619,9 @@ kernel void e_tilerange(constant GaEntFrame &F [[buffer(0)]], constant GaEntBufs
     const uint32_t nB = F.nBlocks, nItems = F.nBlocks + F.nTxb;
     const uint32_t total = B.off[nItems];
     const bool ovf = total > F.symCap;
-    auto itemOf = [&](uint32_t b) -> uint32_t { return b < nB ? B.off[b + B.blockTxbG[b]] : total; };
-    uint32_t b = itemOf(B.tiles[t].firstBlock), e = itemOf(B.tiles[t].endBlock);
+    const uint32_t fb = B.tiles[t].firstBlock, eb = B.tiles[t].endBlock;
+    uint32_t b = fb < nB ? B.off[fb + B.blockTxbG[fb]] : total;
+    uint32_t e = eb < nB ? B.off[eb + B.blockTxbG[eb]] : total;
     if (ovf || e < b) b = e = 0;
     B.tb[t] = b;
     B.te[t] = e;

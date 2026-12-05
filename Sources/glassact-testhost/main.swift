@@ -69,7 +69,7 @@ struct Options {
                                              [--sign-in-password P | --ask-after SECONDS] [--input-log]
                                              [--displays WxH,WxH[,…]]
                     A Glass Act host with a synthetic screen, for developing viewers. Its AV1 is
-                    Glass Act's encoder, as the Host's (macOS 27, Apple-silicon GPU); --libaom
+                    Glass Act's encoder, as the Host's (Apple-silicon GPU); --libaom
                     runs libaom's instead, as older releases did. --input-log prints every input
                     but plain moves with the time, and what the viewer still held down when its
                     session ended (a viewer should release everything before it leaves).

@@ -9,7 +9,6 @@ import Testing
 /// (26.11.1, 2026-11-17) the first AV1 region of a session never delivered and the Host gave up
 /// video for the session.
 extension HybridRegionEncoderTests {
-    @available(macOS 27, *)
     @Test func aLive5KRegionDeliversInsideTheStallLimit() throws {
         let (width, height, n) = (5080, 2502, 6)
         let engine = Engine()

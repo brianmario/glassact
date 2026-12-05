@@ -43,7 +43,6 @@ struct CompiledKernelsTests {
 
     static var source: AV1Kernels { .source(AV1ShaderSource.sourceRootForTests) }
 
-    @available(macOS 27, *)
     @Test func everyKernelIsThere() throws {
         let device = try #require(MTLCreateSystemDefaultDevice())
         let compiled = AV1Kernels.compiled(try Self.built.get())
@@ -57,7 +56,6 @@ struct CompiledKernelsTests {
 
     /// The encoder on the metallibs gives the bytes it gives on the source: key and inter frames,
     /// a size with partial superblocks, both analysis variants (`compileKernels`).
-    @available(macOS 27, *)
     @Test(arguments: [(640, 360, 80), (1000, 562, 120)])
     func theEncoderGivesTheSameBytes(width: Int, height: Int, qindex: Int) throws {
         let device = try #require(MTLCreateSystemDefaultDevice())
@@ -79,15 +77,18 @@ struct CompiledKernelsTests {
 
     /// What the metallibs save: the front end's compile, which the source pays on a cold Metal
     /// cache (a comment no earlier run had makes it cold). Reported, not asserted.
-    @available(macOS 27, *)
     @Test func reportTheFrontEndSaved() throws {
         let device = try #require(MTLCreateSystemDefaultDevice())
         let directory = try Self.built.get()
         let main = AV1ShaderSource.sourceRootForTests.appending(path: "GlassActAV1/Shaders/encoder.metal")
         let text = "// \(UInt64.random(in: 0...UInt64.max))\n" + (try AV1ShaderSource.assemble(main))
         let options = MTLCompileOptions()
-        options.mathMode = .safe
-        options.languageVersion = .version4_1
+        options.languageVersion = .version3_1
+        if #available(macOS 15, *) {
+            options.mathMode = .safe
+        } else {
+            options.fastMathEnabled = false
+        }
         var t0 = Date()
         _ = try device.makeLibrary(source: text, options: options)
         let fromSource = Date().timeIntervalSince(t0)

@@ -30,7 +30,6 @@ let av1TilesCommand = Command(
 )
 
 func cmdAV1Tiles(opts: Options) throws {
-    guard #available(macOS 27, *) else { throw BenchError("av1tiles needs macOS 27 (MSL 4.1)") }
     guard let device = MTLCreateSystemDefaultDevice() else { throw BenchError("no Metal device") }
     let path = opts.required("corpus")
     let corpus = try [UInt8](Data(contentsOf: URL(fileURLWithPath: path)))
@@ -139,7 +138,6 @@ func cmdAV1Tiles(opts: Options) throws {
 /// the still picture's sequence header signals: matrix_coefficients 6, full range; avifenc's
 /// default too). Every tile is decoded by libaom and must equal the encoder's picture exactly; with
 /// `out`, the decoded tiles (and the conversion alone) back to BGRA by the same matrix.
-@available(macOS 27, *)
 private func av1Tiles444(corpus: [UInt8], n: Int, qs: [Int], device: any MTLDevice, out prefix: String?, palette: Bool,
                          obus: String? = nil, preset: AV1MetalEncoder.Preset? = nil, shapes: Int32? = nil, palettes444: Bool = true) throws {
     let side = 64, tileBytes = side * side * 4

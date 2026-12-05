@@ -58,10 +58,10 @@ struct SettingsView: View {
                      + "differently shaped picture; it goes back when you leave full screen. "
                      + "AV1 video is experimental. It keeps text sharper than HEVC, but works the host harder. "
                      + (VTRegionDecoder.canDecodeAV1
-                        ? "It needs a host with Apple silicon; from an up-to-date one on macOS 27, it also uses "
+                        ? "It needs a host with Apple silicon; from an up-to-date one, it also uses "
                             + "less bandwidth than HEVC (even on slow networks). Older hosts fall back to HEVC "
                             + "on a slow network unless you prefer smooth motion."
-                        : "It needs an up-to-date host on macOS 27 with Apple silicon, and uses less bandwidth "
+                        : "It needs an up-to-date host with Apple silicon, and uses less bandwidth "
                             + "than HEVC; other hosts use HEVC."))
                     .settingsFooter()
             }

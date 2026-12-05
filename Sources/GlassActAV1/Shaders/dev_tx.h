@@ -26,7 +26,7 @@ __attribute__((always_inline)) void ga_sync() {
     else simdgroup_barrier(mem_flags::mem_threadgroup);
 }
 template <int NT>
-__attribute__((always_inline)) float ga_sum(float v, int tid, float *red) {
+__attribute__((always_inline)) float ga_sum(float v, int tid, threadgroup float *red) {
     v = warp_sum(v);
     if (NT == 32) return v;
     threadgroup_barrier(mem_flags::mem_threadgroup);  // (red free)
@@ -37,7 +37,7 @@ __attribute__((always_inline)) float ga_sum(float v, int tid, float *red) {
     return t;
 }
 template <int NT>
-__attribute__((always_inline)) uint ga_sumu(uint v, int tid, int *redi) {
+__attribute__((always_inline)) uint ga_sumu(uint v, int tid, threadgroup int *redi) {
     v = simd_sum(v);
     if (NT == 32) return v;
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -48,7 +48,7 @@ __attribute__((always_inline)) uint ga_sumu(uint v, int tid, int *redi) {
     return t;
 }
 template <int NT>
-__attribute__((always_inline)) int ga_max(int v, int tid, int *redi) {
+__attribute__((always_inline)) int ga_max(int v, int tid, threadgroup int *redi) {
     v = warp_max(v);
     if (NT == 32) return v;
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -142,7 +142,8 @@ static float base_bits(thread const EvalIn &e, int eob) {
 }
 
 // rate of the coefficient at scan position c (< eob), given all quantized levels q (natural order)
-static float coeff_bits(int c, int eob, const int16_t *q, AV1G_CONST const uint16_t *scan, int txSz, int txClass, int ptype,
+template <typename QPtr>
+static float coeff_bits(int c, int eob, QPtr q, AV1G_CONST const uint16_t *scan, int txSz, int txClass, int ptype,
                             int dcCtx, AV1G_CONST const float *C) {
     const int txSzCtx = (AV1G_T(Tx_Size_Sqr)[txSz] + AV1G_T(Tx_Size_Sqr_Up)[txSz] + 1) >> 1;
     const int adj = AV1G_T(Adjusted_Tx_Size)[txSz];
@@ -222,8 +223,8 @@ static float coeff_bits(int c, int eob, const int16_t *q, AV1G_CONST const uint1
 // Forward transform (dequant-domain coefficients into tmp, th x tw with row stride W + 1).
 // Runtime sizes; the passes are templated on the number of outputs per lane (TH / TW in 4..32) so
 // the accumulators stay in registers.
-template <int TH, int NT = 32>
-__attribute__((always_inline)) void fwd_col_pass(const int16_t *res, float *tmp, int W, int H, int ck, int fud, int flr,
+template <int TH, int NT = 32, typename ResPtr, typename TmpPtr>
+__attribute__((always_inline)) void fwd_col_pass(ResPtr res, TmpPtr tmp, int W, int H, int ck, int fud, int flr,
                                              AV1G_CONST const float *Fc, AV1G_CONST const float *FcT, int lane) {
     const int TS = W + 1;
     for (int j = lane; j < W; j += NT) {
@@ -252,8 +253,8 @@ __attribute__((always_inline)) void fwd_col_pass(const int16_t *res, float *tmp,
         for (int i = 0; i < TH; i++) tmp[i * TS + j] = acc[i];
     }
 }
-template <int TW, int NT = 32>
-__attribute__((always_inline)) void fwd_row_pass(float *tmp, int W, int th, int rk, AV1G_CONST const float *Fr, AV1G_CONST const float *FrT,
+template <int TW, int NT = 32, typename TmpPtr>
+__attribute__((always_inline)) void fwd_row_pass(TmpPtr tmp, int W, int th, int rk, AV1G_CONST const float *Fr, AV1G_CONST const float *FrT,
                                              float scale, int lane) {
     const int TS = W + 1;
     for (int i = lane; i < th; i += NT) {
@@ -284,8 +285,8 @@ __attribute__((always_inline)) void fwd_row_pass(float *tmp, int W, int th, int 
 
 __attribute__((always_inline)) int log2i(int v) { return 31 - (int)clz((uint)(v)); }
 
-template <int NT = 32>
-__attribute__((always_inline)) void warp_fwd_rt(const int16_t *res, float *tmp, int W, int H, int txSz, int txType, int lane) {
+template <int NT = 32, typename ResPtr, typename TmpPtr>
+__attribute__((always_inline)) void warp_fwd_rt(ResPtr res, TmpPtr tmp, int W, int H, int txSz, int txType, int lane) {
     const int th = H > 32 ? 32 : H, tw = W > 32 ? 32 : W;
     const int rk = av1g_row_kind(txType), ck = av1g_col_kind(txType);
     const int fud = av1g_flip_ud(txType), flr = av1g_flip_lr(txType);
@@ -316,9 +317,9 @@ __attribute__((always_inline)) void warp_fwd_rt(const int16_t *res, float *tmp, 
 // pass over the scan: the same whole number, in any order. Then it, the distortion and (64-point
 // sizes) the kept energy cross the SIMD-groups in one exchange instead of three. (red: 2 NT / 32
 // floats then.)
-template <int NT = 32>
-__attribute__((always_inline)) void warp_quant_rate_rt(const float *tmp, int16_t *q, thread const EvalIn &e, thread EvalOut &o, int W, int H,
-                                                   int lane, float *red = nullptr, int *redi = nullptr,
+template <int NT = 32, typename TmpPtr, typename QPtr>
+__attribute__((always_inline)) void warp_quant_rate_rt(TmpPtr tmp, QPtr q, thread const EvalIn &e, thread EvalOut &o, int W, int H,
+                                                   int lane, threadgroup float *red = nullptr, threadgroup int *redi = nullptr,
                                                    device const uint16_t *iscan = nullptr) {
     const int th = H > 32 ? 32 : H, tw = W > 32 ? 32 : W, TS = W + 1, n = tw * th;
     const int lt = log2i(tw);
@@ -397,9 +398,9 @@ __attribute__((always_inline)) void warp_quant_rate_rt(const float *tmp, int16_t
     o.eob = eob;
 }
 
-template <int NT = 32>
-__attribute__((always_inline)) void warp_eval_rt(const int16_t *res, float *tmp, int16_t *q, thread const EvalIn &e, thread EvalOut &o,
-                                             int W, int H, int lane, float *red = nullptr, int *redi = nullptr) {
+template <int NT = 32, typename ResPtr, typename TmpPtr, typename QPtr>
+__attribute__((always_inline)) void warp_eval_rt(ResPtr res, TmpPtr tmp, QPtr q, thread const EvalIn &e, thread EvalOut &o,
+                                             int W, int H, int lane, threadgroup float *red = nullptr, threadgroup int *redi = nullptr) {
     warp_fwd_rt<NT>(res, tmp, W, H, e.txSz, e.txType, lane);
     warp_quant_rate_rt<NT>(tmp, q, e, o, W, H, lane, red, redi);
 }
@@ -409,8 +410,8 @@ __attribute__((always_inline)) void warp_eval_rt(const int16_t *res, float *tmp,
 // Each output accumulates over k in the same order, so the same coefficients; the row pass reads
 // a whole row of tmp before any lane writes into it. Only the rectangles and 64x64 (warp_eval):
 // 16x16 and 32x32 measured slower so (BENCHMARKS, "the analysis's forward transform").
-template <int W, int H, int NT>
-__attribute__((always_inline)) void warp_fwd_ct(const int16_t *res, float *tmp, int txSz, int txType, int lane) {
+template <int W, int H, int NT, typename ResPtr, typename TmpPtr>
+__attribute__((always_inline)) void warp_fwd_ct(ResPtr res, TmpPtr tmp, int txSz, int txType, int lane) {
     constexpr int th = H > 32 ? 32 : H, tw = W > 32 ? 32 : W, TS = W + 1;
     constexpr int SC = NT >= 2 * W ? (NT / W < th / 4 ? NT / W : th / 4) : 1, CC = th / SC;  // column pass: parts a column
     constexpr int SR = NT / th < tw / 4 ? NT / th : tw / 4, CR = tw / SR;                    // row pass: parts a row
@@ -574,9 +575,9 @@ static inline device const uint16_t *ga_iscan(device const float *fwdM, int txSz
 }
 
 // compile-time-size wrapper (analysis kernels): constants propagate through the inlined runtime code
-template <int W, int H, int NT = 32>
-__attribute__((always_inline)) void warp_eval(const int16_t *res, float *tmp, int16_t *q, thread const EvalIn &e, thread EvalOut &o,
-                                          int lane, float *red = nullptr, int *redi = nullptr,
+template <int W, int H, int NT = 32, typename ResPtr, typename TmpPtr, typename QPtr>
+__attribute__((always_inline)) void warp_eval(ResPtr res, TmpPtr tmp, QPtr q, thread const EvalIn &e, thread EvalOut &o,
+                                          int lane, threadgroup float *red = nullptr, threadgroup int *redi = nullptr,
                                           device const uint16_t *iscan = nullptr) {
     if (W != H || W == 64) {
         warp_fwd_ct<W, H, NT>(res, tmp, e.txSz, e.txType, lane);

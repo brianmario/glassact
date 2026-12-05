@@ -15,7 +15,7 @@ import GlassActWire
 public struct HostVideoEncoders {
     /// Which AV1 encoder the Host runs.
     public enum AV1: Sendable, Equatable {
-        /// Glass Act's: macOS 27 and an Apple-silicon GPU (`HybridRegionEncoder.isAvailable`).
+        /// Glass Act's: macOS 14.4+ and an Apple-silicon GPU (`HybridRegionEncoder.isAvailable`).
         case glassAct
         /// libaom's (vendored, arm64 only), as releases before Glass Act's encoder.
         case libaom
@@ -53,10 +53,9 @@ public struct HostVideoEncoders {
         }
     }
 
-    /// Glass Act's encoder runs here: macOS 27, an Apple-silicon GPU.
+    /// Glass Act's encoder runs here: macOS 14.4+, an Apple-silicon GPU.
     public static var glassActAvailable: Bool {
-        if #available(macOS 27, iOS 27, *) { return HybridRegionEncoder.isAvailable }
-        return false
+        HybridRegionEncoder.isAvailable
     }
 
     /// Starts compiling Glass Act's encoder's kernels, at launch, when it's the choice and it
@@ -64,7 +63,7 @@ public struct HostVideoEncoders {
     /// (on another queue) hears whether they compiled; without them, video is HEVC only.
     public static func prepare(_ choice: AV1, done: (@Sendable (_ ready: Bool) -> Void)? = nil) {
         guard choice == .glassAct, glassActAvailable else { return }
-        if #available(macOS 27, iOS 27, *) { HybridRegionEncoder.prepare(done: done) }
+        HybridRegionEncoder.prepare(done: done)
     }
 
     /// A region's encoder for a negotiated codec (the engine's `videoEncoderFactory`). Nil for a
@@ -75,7 +74,7 @@ public struct HostVideoEncoders {
         case (VideoCodec.hevc, _):
             return VTHEVCRegionEncoder(callbackQueue: callbackQueue)
         case (VideoCodec.av1, .glassAct):
-            guard #available(macOS 27, iOS 27, *), HybridRegionEncoder.isReady else { return nil }
+            guard HybridRegionEncoder.isReady else { return nil }
             return HybridRegionEncoder(callbackQueue: callbackQueue)
         case (VideoCodec.av1, .libaom):
             return AOMRegionEncoder(callbackQueue: callbackQueue)

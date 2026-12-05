@@ -165,7 +165,8 @@ AV1G_HD int av1g_qm_level_allintra(int qindex) {
 
 /* Dequantize a whole tx block: quant/out are th x tw row-major (tw,th <= 32).
  * qm: av1g_qm(...) of the tx block, or NULL. */
-AV1G_HD void av1g_dequant(const int16_t *quant, int32_t *out, int txSz, int dcQ, int acQ, AV1G_CONST const uint8_t *qm) {
+template <typename QPtr, typename OutPtr>
+AV1G_HD void av1g_dequant(QPtr quant, OutPtr out, int txSz, int dcQ, int acQ, AV1G_CONST const uint8_t *qm) {
     int tw = av1g_tx_w(txSz); if (tw > 32) tw = 32;
     int th = av1g_tx_h(txSz); if (th > 32) th = 32;
     int den = av1g_dq_denom(txSz);
@@ -190,12 +191,14 @@ AV1G_HD int av1g_cos128(int angle) {
 }
 AV1G_HD int av1g_sin128(int angle) { return av1g_cos128(angle - 64); }
 
-AV1G_HD void av1g_chk(int64_t v, int bits, uint32_t *err, uint32_t flag) {
+template <typename ErrPtr>
+AV1G_HD void av1g_chk(int64_t v, int bits, ErrPtr err, uint32_t flag) {
     if (v < -((int64_t)1 << (bits - 1)) || v > ((int64_t)1 << (bits - 1)) - 1) *err |= flag;
 }
 
 /* B( a, b, angle, flip, r ) */
-AV1G_HD void av1g_B(int32_t *T, int a, int b, int angle, int flip, int r, uint32_t *err) {
+template <typename ErrPtr>
+AV1G_HD void av1g_B(AV1G_THR int32_t *T, int a, int b, int angle, int flip, int r, ErrPtr err) {
     int64_t c = av1g_cos128(angle), s = av1g_sin128(angle);
     int64_t x = (int64_t)T[a] * c - (int64_t)T[b] * s;
     int64_t y = (int64_t)T[a] * s + (int64_t)T[b] * c;
@@ -206,7 +209,7 @@ AV1G_HD void av1g_B(int32_t *T, int a, int b, int angle, int flip, int r, uint32
     else      { T[a] = (int32_t)xa; T[b] = (int32_t)yb; }
 }
 /* H( a, b, flip, r ) */
-AV1G_HD void av1g_H(int32_t *T, int a, int b, int flip, int r) {
+AV1G_HD void av1g_H(AV1G_THR int32_t *T, int a, int b, int flip, int r) {
     if (flip) { int t = a; a = b; b = t; }
     int64_t x = T[a], y = T[b];
     int64_t lo = -((int64_t)1 << (r - 1)), hi = ((int64_t)1 << (r - 1)) - 1;
@@ -215,7 +218,8 @@ AV1G_HD void av1g_H(int32_t *T, int a, int b, int flip, int r) {
     T[b] = (int32_t)(d < lo ? lo : (d > hi ? hi : d));
 }
 
-AV1G_HD void av1g_idct(int32_t *T, int n, int r, uint32_t *err) {
+template <typename ErrPtr>
+AV1G_HD void av1g_idct(AV1G_THR int32_t *T, int n, int r, ErrPtr err) {
     int32_t copyT[64];
     int n0 = 1 << n;
     for (int i = 0; i < n0; i++) copyT[i] = T[i];
@@ -260,13 +264,13 @@ AV1G_HD void av1g_idct(int32_t *T, int n, int r, uint32_t *err) {
     if (n == 6) for (int i = 0; i < 32; i++) av1g_H(T, i, 63 - i, 0, r);                    /* step 31 */
 }
 
-AV1G_HD void av1g_iadst_in_perm(int32_t *T, int n) {
+AV1G_HD void av1g_iadst_in_perm(AV1G_THR int32_t *T, int n) {
     int32_t copyT[16];
     int n0 = 1 << n;
     for (int i = 0; i < n0; i++) copyT[i] = T[i];
     for (int i = 0; i < n0; i++) T[i] = copyT[(i & 1) ? (i - 1) : (n0 - i - 1)];
 }
-AV1G_HD void av1g_iadst_out_perm(int32_t *T, int n) {
+AV1G_HD void av1g_iadst_out_perm(AV1G_THR int32_t *T, int n) {
     int32_t copyT[16];
     int n0 = 1 << n;
     for (int i = 0; i < n0; i++) copyT[i] = T[i];
@@ -280,7 +284,8 @@ AV1G_HD void av1g_iadst_out_perm(int32_t *T, int n) {
     }
 }
 
-AV1G_HD void av1g_iadst4(int32_t *T, int r, uint32_t *err) {
+template <typename ErrPtr>
+AV1G_HD void av1g_iadst4(AV1G_THR int32_t *T, int r, ErrPtr err) {
     const int64_t SINPI_1_9 = 1321, SINPI_2_9 = 2482, SINPI_3_9 = 3344, SINPI_4_9 = 3803;
     int64_t s[7], x[4];
     s[0] = SINPI_1_9 * T[0];
@@ -316,7 +321,8 @@ AV1G_HD void av1g_iadst4(int32_t *T, int r, uint32_t *err) {
     for (int i = 0; i < 4; i++) T[i] = (int32_t)av1g_round2_64(x[i], 12);
 }
 
-AV1G_HD void av1g_iadst8(int32_t *T, int r, uint32_t *err) {
+template <typename ErrPtr>
+AV1G_HD void av1g_iadst8(AV1G_THR int32_t *T, int r, ErrPtr err) {
     av1g_iadst_in_perm(T, 3);
     for (int i = 0; i < 4; i++) av1g_B(T, 2 * i, 2 * i + 1, 60 - 16 * i, 1, r, err);
     for (int i = 0; i < 4; i++) av1g_H(T, i, 4 + i, 0, r);
@@ -326,7 +332,8 @@ AV1G_HD void av1g_iadst8(int32_t *T, int r, uint32_t *err) {
     av1g_iadst_out_perm(T, 3);
 }
 
-AV1G_HD void av1g_iadst16(int32_t *T, int r, uint32_t *err) {
+template <typename ErrPtr>
+AV1G_HD void av1g_iadst16(AV1G_THR int32_t *T, int r, ErrPtr err) {
     av1g_iadst_in_perm(T, 4);
     for (int i = 0; i < 8; i++) av1g_B(T, 2 * i, 2 * i + 1, 62 - 8 * i, 1, r, err);
     for (int i = 0; i < 8; i++) av1g_H(T, i, 8 + i, 0, r);
@@ -342,7 +349,7 @@ AV1G_HD void av1g_iadst16(int32_t *T, int r, uint32_t *err) {
     av1g_iadst_out_perm(T, 4);
 }
 
-AV1G_HD void av1g_iidentity(int32_t *T, int n) {
+AV1G_HD void av1g_iidentity(AV1G_THR int32_t *T, int n) {
     int n0 = 1 << n;
     for (int i = 0; i < n0; i++) {
         if (n == 2) T[i] = (int32_t)av1g_round2_64((int64_t)T[i] * 5793, 12);
@@ -379,7 +386,8 @@ AV1G_HD int av1g_flip_lr(int t) {
     return t == AV1G_DCT_FLIPADST || t == AV1G_ADST_FLIPADST || t == AV1G_H_FLIPADST || t == AV1G_FLIPADST_FLIPADST;
 }
 
-AV1G_HD void av1g_inv_1d(int32_t *T, int kind, int n, int r, uint32_t *err) {
+template <typename ErrPtr>
+AV1G_HD void av1g_inv_1d(AV1G_THR int32_t *T, int kind, int n, int r, ErrPtr err) {
     if (kind == AV1G_K_DCT) av1g_idct(T, n, r, err);
     else if (kind == AV1G_K_ADST) {
         if (n == 2) av1g_iadst4(T, r, err);
@@ -392,7 +400,8 @@ AV1G_HD void av1g_inv_1d(int32_t *T, int kind, int n, int r, uint32_t *err) {
  * dq:  Dequant, th x tw row-major (tw = min(32,w), th = min(32,h))
  * res: Residual output, h x w row-major (int32, caller-provided, up to 64*64)
  * err: OR-ed AV1G_ERR_* flags for conformance violations (0 = conformant) */
-AV1G_HD void av1g_inv_txfm2d(const int32_t *dq, int txSz, int txType, int32_t *res, uint32_t *err) {
+template <typename DqPtr, typename ResPtr, typename ErrPtr>
+AV1G_HD void av1g_inv_txfm2d(DqPtr dq, int txSz, int txType, ResPtr res, ErrPtr err) {
     const int log2W = AV1G_T(Tx_Width_Log2)[txSz], log2H = AV1G_T(Tx_Height_Log2)[txSz];
     const int w = 1 << log2W, h = 1 << log2H;
     const int tw = w > 32 ? 32 : w, th = h > 32 ? 32 : h;
@@ -424,14 +433,15 @@ AV1G_HD void av1g_inv_txfm2d(const int32_t *dq, int txSz, int txType, int32_t *r
 }
 
 /* Reconstruction add (spec 7.12.3 step 3). */
-AV1G_HD void av1g_add_residual(uint8_t *dst, int stride, const int32_t *res, int txSz, int txType) {
+template <typename DstPtr, typename ResPtr>
+AV1G_HD void av1g_add_residual(DstPtr dst, int stride, ResPtr res, int txSz, int txType) {
     const int w = av1g_tx_w(txSz), h = av1g_tx_h(txSz);
     const int fud = av1g_flip_ud(txType), flr = av1g_flip_lr(txType);
     for (int i = 0; i < h; i++)
         for (int j = 0; j < w; j++) {
             int xx = flr ? (w - j - 1) : j;
             int yy = fud ? (h - i - 1) : i;
-            uint8_t *p = dst + yy * stride + xx;
+            DstPtr p = dst + yy * stride + xx;
             *p = (uint8_t)av1g_clip1(*p + res[i * w + j]);
         }
 }
@@ -445,9 +455,10 @@ AV1G_HD void av1g_add_residual(uint8_t *dst, int stride, const int32_t *res, int
 /* Build AboveRow[-1 .. w+h-1] and LeftCol[-1 .. w+h-1].
  * plane points at sample (0,0) of the plane; (x,y) is the tx block top-left.
  * above/left must point at index 0 of arrays with room for index -1. */
-AV1G_HD void av1g_build_edges(const uint8_t *plane, int stride, int x, int y, int log2W, int log2H,
+template <typename PlanePtr, typename EdgePtr>
+AV1G_HD void av1g_build_edges(PlanePtr plane, int stride, int x, int y, int log2W, int log2H,
                               int haveLeft, int haveAbove, int haveAboveRight, int haveBelowLeft,
-                              int maxX, int maxY, uint8_t *above, uint8_t *left) {
+                              int maxX, int maxY, EdgePtr above, EdgePtr left) {
     const int w = 1 << log2W, h = 1 << log2H, n = w + h;
     if (!haveAbove && haveLeft) {
         uint8_t v = plane[y * stride + x - 1];
@@ -457,7 +468,7 @@ AV1G_HD void av1g_build_edges(const uint8_t *plane, int stride, int x, int y, in
     } else {
         int aboveLimit = x + (haveAboveRight ? 2 * w : w) - 1;
         if (aboveLimit > maxX) aboveLimit = maxX;
-        const uint8_t *row = plane + (y - 1) * stride;
+        PlanePtr row = plane + (y - 1) * stride;
         for (int i = 0; i < n; i++) above[i] = row[(x + i) < aboveLimit ? (x + i) : aboveLimit];
     }
     if (!haveLeft && haveAbove) {
@@ -492,7 +503,8 @@ AV1G_HD AV1G_CONST const uint8_t *av1g_sm_weights(int log2) {
 }
 
 /* DC value (spec 7.11.2.5) */
-AV1G_HD int av1g_dc_value(const uint8_t *above, const uint8_t *left, int haveLeft, int haveAbove, int log2W, int log2H) {
+template <typename EdgePtr>
+AV1G_HD int av1g_dc_value(EdgePtr above, EdgePtr left, int haveLeft, int haveAbove, int log2W, int log2H) {
     const int w = 1 << log2W, h = 1 << log2H;
     int sum = 0;
     if (haveLeft && haveAbove) {
@@ -515,8 +527,9 @@ AV1G_HD int av1g_dc_value(const uint8_t *above, const uint8_t *left, int haveLef
 /* One predicted sample of a non-DC mode (spec 7.11.2.2/4/6), (i,j) = (row,col).
  * pAngle is only used for directional modes; upA/upL are the edge upsampling flags
  * (0 unless the intra edge filter upsampled the arrays, see av1g_edge_prepare). */
+template <typename EdgePtr>
 AV1G_HD int av1g_pred_pixel_up(int mode, int pAngle, int i, int j, int log2W, int log2H,
-                               const uint8_t *above, const uint8_t *left, int upA, int upL) {
+                               EdgePtr above, EdgePtr left, int upA, int upL) {
     const int w = 1 << log2W, h = 1 << log2H;
     if (av1g_is_directional(mode)) {
         if (pAngle == 90) return above[j];
@@ -576,8 +589,9 @@ AV1G_HD int av1g_pred_pixel_up(int mode, int pAngle, int i, int j, int log2W, in
         return above[-1];
     }
 }
+template <typename EdgePtr>
 AV1G_HD int av1g_pred_pixel(int mode, int pAngle, int i, int j, int log2W, int log2H,
-                            const uint8_t *above, const uint8_t *left) {
+                            EdgePtr above, EdgePtr left) {
     return av1g_pred_pixel_up(mode, pAngle, i, j, log2W, log2H, above, left, 0, 0);
 }
 
@@ -606,7 +620,8 @@ AV1G_HD int av1g_edge_use_upsample(int w, int h, int filterType, int delta) {  /
     return filterType == 0 ? (blkWh <= 16) : (blkWh <= 8);
 }
 /* 7.11.2.12: filter buf[0 .. sz-2] (edge[i] = buf[i-1]) */
-AV1G_HD void av1g_edge_filter(uint8_t *buf, int sz, int strength) {
+template <typename EdgePtr>
+AV1G_HD void av1g_edge_filter(EdgePtr buf, int sz, int strength) {
     if (!strength) return;
     uint8_t edge[160];
     for (int i = 0; i < sz; i++) edge[i] = buf[i - 1];
@@ -620,7 +635,8 @@ AV1G_HD void av1g_edge_filter(uint8_t *buf, int sz, int strength) {
     }
 }
 /* 7.11.2.11: upsample buf[-1 .. numPx-1] into buf[-2 .. 2*numPx-2] */
-AV1G_HD void av1g_edge_upsample(uint8_t *buf, int numPx) {
+template <typename EdgePtr>
+AV1G_HD void av1g_edge_upsample(EdgePtr buf, int numPx) {
     uint8_t dup[40];
     dup[0] = buf[-1];
     for (int i = -1; i < numPx; i++) dup[i + 2] = buf[i];
@@ -638,8 +654,9 @@ AV1G_HD void av1g_edge_upsample(uint8_t *buf, int numPx) {
  * (they need valid storage for index -2 .. 2*(w+h)); returns the upsampling flags.
  * filterType: 1 if the above or left block uses a SMOOTH* mode (spec get_filter_type,
  * av1g_get_filter_type helps).  (x, y, maxX, maxY) as for av1g_build_edges. */
+template <typename EdgePtr, typename UpPtr>
 AV1G_HD void av1g_edge_prepare(int pAngle, int log2W, int log2H, int filterType, int haveLeft, int haveAbove, int x, int y,
-                               int maxX, int maxY, uint8_t *above, uint8_t *left, int *upA, int *upL) {
+                               int maxX, int maxY, EdgePtr above, EdgePtr left, UpPtr upA, UpPtr upL) {
     const int w = 1 << log2W, h = 1 << log2H;
     *upA = *upL = 0;
     if (pAngle != 90 && pAngle != 180) {
@@ -667,8 +684,9 @@ AV1G_HD void av1g_edge_prepare(int pAngle, int log2W, int log2H, int filterType,
 
 /* Recursive (filter-intra) prediction, spec 7.11.2.3, mode = filter_intra_mode 0..4.
  * dst doubles as the pred array (row stride). */
-AV1G_HD void av1g_predict_filter_intra(int mode, int log2W, int log2H, const uint8_t *above, const uint8_t *left,
-                                       uint8_t *dst, int stride) {
+template <typename EdgePtr, typename DstPtr>
+AV1G_HD void av1g_predict_filter_intra(int mode, int log2W, int log2H, EdgePtr above, EdgePtr left,
+                                       DstPtr dst, int stride) {
     const int w4 = (1 << log2W) >> 2, h2 = (1 << log2H) >> 1;
     for (int i2 = 0; i2 < h2; i2++)
         for (int j4 = 0; j4 < w4; j4++) {
@@ -691,8 +709,9 @@ AV1G_HD void av1g_predict_filter_intra(int mode, int log2W, int log2H, const uin
 
 /* Predict a whole tx block into dst (stride).  mode is the effective mode
  * (DC for CFL), angleDelta is AngleDeltaY/UV. */
+template <typename EdgePtr, typename DstPtr>
 AV1G_HD void av1g_predict_intra(int mode, int angleDelta, int haveLeft, int haveAbove, int log2W, int log2H,
-                                const uint8_t *above, const uint8_t *left, uint8_t *dst, int stride) {
+                                EdgePtr above, EdgePtr left, DstPtr dst, int stride) {
     const int w = 1 << log2W, h = 1 << log2H;
     if (mode == AV1G_DC_PRED) {
         uint8_t v = (uint8_t)av1g_dc_value(above, left, haveLeft, haveAbove, log2W, log2H);
@@ -708,9 +727,10 @@ AV1G_HD void av1g_predict_intra(int mode, int angleDelta, int haveLeft, int have
 /* Full intra prediction of one tx block (spec 7.11.2): filter intra (filterIntraMode >= 0,
  * luma only), directional with optional edge filter / upsampling (edgeFilter =
  * enable_intra_edge_filter; above/left are modified), or the other modes. */
+template <typename EdgePtr, typename DstPtr>
 AV1G_HD void av1g_predict_intra_ex(int mode, int angleDelta, int filterIntraMode, int edgeFilter, int filterType,
                                    int haveLeft, int haveAbove, int log2W, int log2H, int x, int y, int maxX, int maxY,
-                                   uint8_t *above, uint8_t *left, uint8_t *dst, int stride) {
+                                   EdgePtr above, EdgePtr left, DstPtr dst, int stride) {
     if (filterIntraMode >= 0) {
         av1g_predict_filter_intra(filterIntraMode, log2W, log2H, above, left, dst, stride);
         return;
@@ -730,7 +750,8 @@ AV1G_HD void av1g_predict_intra_ex(int mode, int angleDelta, int filterIntraMode
 /* Chroma from luma (spec 7.11.5).  chroma/luma point at sample (0,0) of their
  * planes; (startX,startY) in chroma samples; the DC prediction must already be in
  * the chroma plane. */
-AV1G_HD void av1g_cfl_predict(uint8_t *chroma, int cstride, const uint8_t *luma, int lstride,
+template <typename ChromaPtr, typename LumaPtr>
+AV1G_HD void av1g_cfl_predict(ChromaPtr chroma, int cstride, LumaPtr luma, int lstride,
                               int startX, int startY, int txSz, int subX, int subY,
                               int maxLumaW, int maxLumaH, int alpha) {
     const int log2W = AV1G_T(Tx_Width_Log2)[txSz], log2H = AV1G_T(Tx_Height_Log2)[txSz];
@@ -749,7 +770,7 @@ AV1G_HD void av1g_cfl_predict(uint8_t *chroma, int cstride, const uint8_t *luma,
                 int v = t << (3 - subX - subY);
                 if (pass == 0) lumaAvg += v;
                 else {
-                    uint8_t *p = chroma + (startY + i) * cstride + startX + j;
+                    ChromaPtr p = chroma + (startY + i) * cstride + startX + j;
                     int scaled = av1g_round2signed(alpha * (v - lumaAvg), 6);
                     *p = (uint8_t)av1g_clip1(*p + scaled);
                 }

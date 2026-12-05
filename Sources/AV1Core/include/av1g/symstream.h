@@ -31,7 +31,8 @@ AV1G_HD uint32_t av1g_sym_pack(uint32_t kind, uint32_t cdf, uint32_t s, uint32_t
 }
 
 /* psum of the partition symbols that imply "split" for split_or_horz / split_or_vert */
-AV1G_HD uint32_t av1g_split_or_psum(const uint16_t *pc, int vert) {
+template <typename CdfPtr>
+AV1G_HD uint32_t av1g_split_or_psum(CdfPtr pc, int vert) {
 #define P_(x) ((uint32_t)pc[x] - (x > 0 ? (uint32_t)pc[(x) - 1] : 0u))
     if (!vert)  /* split_or_horz */
         return P_(AV1G_PARTITION_VERT) + P_(AV1G_PARTITION_SPLIT) + P_(AV1G_PARTITION_HORZ_A) +
@@ -43,8 +44,9 @@ AV1G_HD uint32_t av1g_split_or_psum(const uint16_t *pc, int vert) {
 
 /* Entropy-code one tile's symbol stream.  cdf must be initialised with
  * av1g_cdfs_init(cdf, base_q_idx); ec initialised with av1g_ec_init(). */
-AV1G_HD void av1g_code_symbols(const uint32_t *syms, uint32_t n, av1g_cdfs *cdf, av1g_ec *ec) {
-    uint16_t *base = (uint16_t *)cdf;
+template <typename SymPtr>
+AV1G_HD void av1g_code_symbols(SymPtr syms, uint32_t n, AV1G_DEV av1g_cdfs *cdf, AV1G_THR av1g_ec *ec) {
+    AV1G_DEV uint16_t *base = (AV1G_DEV uint16_t *)cdf;
     for (uint32_t i = 0; i < n; i++) {
         const uint32_t w = syms[i];
         const uint32_t kind = w >> 24, s = (w >> 16) & 15u, N = ((w >> 20) & 15u) + 1, off = w & 0xFFFFu;

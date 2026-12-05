@@ -13,7 +13,6 @@ import Testing
 /// means the GPU computes what a decoder does.
 @Suite(.enabled(if: AV1ShaderSource.hasCapableGPU, "needs an Apple-silicon GPU (not a VM's paravirtual one)"))
 struct DSPEquivalenceTests {
-    @available(macOS 27, *)
     @Test func gpuMatchesCPU() throws {
         guard let gpu = try MetalTestGPU.make(shader: "dsp_test.metal") else { return }
         let set = try #require(av1t_dsp_set_make(0))

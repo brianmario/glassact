@@ -369,6 +369,7 @@ typedef struct av1g_block_inter {
     uint8_t  reserved[3];    /* 0 */
 } av1g_block_inter;
 
+#if !defined(__METAL_VERSION__)
 typedef struct av1g_decision_record {
     av1g_frame_params fp;
     uint32_t    n_blocks;
@@ -381,6 +382,7 @@ typedef struct av1g_decision_record {
     /* ---- v2 ---- */
     av1g_block_inter *inter; /* [n_blocks] or NULL: every block intra (read for version >= 2 only) */
 } av1g_decision_record;
+#endif
 
 #ifdef __cplusplus
 }

@@ -77,7 +77,7 @@ AV1G_HD int av1g_tx_coeffs(int txSz) {
 /* Block-level neighbour availability (spec decode_block): AvailU/AvailL for luma and
  * AvailUChroma/AvailLChroma; tile bounds in luma mi units. */
 AV1G_HD void av1g_block_avail(int bsize, int mi_row, int mi_col, int mono, int tileR0, int tileR1, int tileC0, int tileC1,
-                              int *availU, int *availL, int *availUC, int *availLC) {
+                              AV1G_THR int *availU, AV1G_THR int *availL, AV1G_THR int *availUC, AV1G_THR int *availLC) {
 #define AV1G_INSIDE(r, c) ((c) >= tileC0 && (c) < tileC1 && (r) >= tileR0 && (r) < tileR1)
     *availU = AV1G_INSIDE(mi_row - 1, mi_col);
     *availL = AV1G_INSIDE(mi_row, mi_col - 1);
@@ -101,9 +101,11 @@ AV1G_HD void av1g_block_avail(int bsize, int mi_row, int mi_col, int mono, int t
  * inside the tile (spec clear_block_decoded_flags).  For GPU closed-loop engines.
  *   plane/x4/y4/txSz/t: the tx block; xi/yi: its 4x4 offset inside the block;
  *   blockAvailL/U: AvailL/AvailU (plane 0) or AvailLChroma/AvailUChroma. */
+template <typename OrdPtr>
 AV1G_HD void av1g_txb_edges(int plane, int x4, int y4, int txSz, uint32_t t, int xi, int yi, int blockAvailL,
-                            int blockAvailU, int tileR1, int tileC1, const uint32_t *ordmap, int stride,
-                            int *haveLeft, int *haveAbove, int *haveAboveRight, int *haveBelowLeft) {
+                            int blockAvailU, int tileR1, int tileC1, OrdPtr ordmap, int stride,
+                            AV1G_THR int *haveLeft, AV1G_THR int *haveAbove, AV1G_THR int *haveAboveRight,
+                            AV1G_THR int *haveBelowLeft) {
     const int sub = plane ? 1 : 0;
     const int row = y4 << sub, col = x4 << sub;            /* luma mi */
     const int sbR = row & ~15, sbC = col & ~15;            /* SB origin, luma mi */
@@ -127,11 +129,12 @@ AV1G_HD void av1g_txb_edges(int plane, int x4, int y4, int txSz, uint32_t t, int
  * (chroma: the chroma-carrying block of that 8x8 unit) uses SMOOTH / SMOOTH_V / SMOOTH_H.
  * yModes/uvModes: 4x4 maps (stride = MiCols) of YMode and UVMode (UVMode written by blocks
  * that carry chroma); availU/availL: AvailU/AvailL (plane 0) or AvailUChroma/AvailLChroma. */
-AV1G_HD int av1g_get_filter_type(int plane, int mi_row, int mi_col, int availU, int availL, const uint8_t *yModes,
-                                 const uint8_t *uvModes, int miCols) {
+template <typename ModePtr>
+AV1G_HD int av1g_get_filter_type(int plane, int mi_row, int mi_col, int availU, int availL, ModePtr yModes,
+                                 ModePtr uvModes, int miCols) {
 #define AV1G_SMOOTH(m) ((m) == AV1G_SMOOTH_PRED || (m) == AV1G_SMOOTH_V_PRED || (m) == AV1G_SMOOTH_H_PRED)
     int aboveSmooth = 0, leftSmooth = 0;
-    const uint8_t *m = plane ? uvModes : yModes;
+    ModePtr m = plane ? uvModes : yModes;
     if (availU) {
         int r = mi_row - 1, c = mi_col;
         if (plane > 0) {
@@ -158,7 +161,7 @@ AV1G_HD int av1g_get_filter_type(int plane, int mi_row, int mi_col, int availU, 
  * plane, as the spec's x/y in transform_block).  Returns the count. */
 template <typename F>
 AV1G_HDI int av1g_for_each_txb(int bsize, int mi_row, int mi_col, int tx_depth, int mono,
-                               int mi_rows, int mi_cols, F &&fn) {
+                               int mi_rows, int mi_cols, AV1G_THR F &&fn) {
     int n = 0;
     const int hasChroma = av1g_has_chroma(bsize, mi_row, mi_col, mono);
     for (int plane = 0; plane < 1 + 2 * hasChroma; plane++) {

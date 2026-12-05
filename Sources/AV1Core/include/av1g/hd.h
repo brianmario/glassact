@@ -7,12 +7,14 @@
  * AV1G_T(n)    selects the right copy at the use site (device pass vs host pass).
  * AV1G_CONST   the address space of a pointer into those tables: Metal keeps them in
  *              `constant`, which no other pointer converts to or from (Glass Act).
+ * AV1G_DEV     device address space on Metal (empty on host/CUDA).
+ * AV1G_THR     thread address space on Metal (empty on host/CUDA).
+ * AV1G_TG      threadgroup address space on Metal (empty on host/CUDA).
  *
  * Glass Act: the Metal branch (__METAL_VERSION__) is added; the rest is av1gpu's.
- * In MSL 4.1 an unqualified pointer is generic, like CUDA's: thread, threadgroup and
- * device pointers all convert to it, so the shared functions compile as they are.
- * `constant` doesn't, so a pointer to a table that is kept, returned or passed says
- * AV1G_CONST.
+ * MSL 3.1 (macOS 14.4+) requires an explicit address space qualifier on every pointer
+ * and reference: functions called with pointers from multiple address spaces are
+ * templated on pointer type, and single-space pointers use the macros above.
  */
 #ifndef AV1G_HD_H
 #define AV1G_HD_H
@@ -50,9 +52,13 @@
 #if defined(__METAL_VERSION__)
 #define AV1G_CONST constant
 #define AV1G_DEV device  /* pointer members the host fills with GPU addresses */
+#define AV1G_THR thread
+#define AV1G_TG threadgroup
 #else
 #define AV1G_CONST
 #define AV1G_DEV
+#define AV1G_THR
+#define AV1G_TG
 #endif
 
 #if defined(__METAL_VERSION__)

@@ -242,6 +242,11 @@ static inline float leaf_item(device const uint8_t *s, int sp, int sx, int sy, i
     return leaf_proxy4(r, step, lambda, rt);
 }
 
+static inline int leaf_luma_at(device const uint8_t *Y, int ys, int cx, int cy, int i, int j) {
+    device const uint8_t *s = Y + (size_t)((cy + i) * 2) * ys + (cx + j) * 2;
+    return (s[0] + s[1] + s[ys] + s[ys + 1]) << 1;
+}
+
 // Decider::best_chroma, lanes over 4x4 sub-blocks
 static void leaf_chroma(device const GpImage &I, constant GpParams &P, int x, int y, int bs, int qidx, int lumaMode,
                         threadgroup LeafSmem &S, uint lane, thread GpLeafDecision &d, device const float *rates) {
@@ -310,12 +315,8 @@ static void leaf_chroma(device const GpImage &I, constant GpParams &P, int x, in
     // least-squares alpha against source luma (3 fractional bits, as in the spec)
     device const uint8_t *Y = I.src[0];
     const int ys = I.spitch[0];
-    auto lumaAt = [&](int i, int j) -> int {
-        device const uint8_t *s = Y + (size_t)((cy + i) * 2) * ys + (cx + j) * 2;
-        return (s[0] + s[1] + s[ys] + s[ys + 1]) << 1;
-    };
     int lsum = 0;
-    for (int p = (int)lane; p < w * h; p += 32) lsum += lumaAt(p / w, p % w);
+    for (int p = (int)lane; p < w * h; p += 32) lsum += leaf_luma_at(Y, ys, cx, cy, p / w, p % w);
     const int avg = (simd_sum(lsum) + (w * h / 2)) / (w * h);
     int alpha[3] = {0, 0, 0};
     float J = lambda * 8.f;
@@ -324,7 +325,7 @@ static void leaf_chroma(device const GpImage &I, constant GpParams &P, int x, in
         float num = 0.f, den = 0.f;
         for (int p = (int)lane; p < w * h; p += 32) {
             const int i = p / w, j = p % w;
-            const float l = (float)(lumaAt(i, j) - avg) / 8.f;
+            const float l = (float)(leaf_luma_at(Y, ys, cx, cy, i, j) - avg) / 8.f;
             num += (float)((int)s[i * I.spitch[pl] + j] - dcv[pl]) * l;
             den += l * l;
         }
@@ -338,7 +339,7 @@ static void leaf_chroma(device const GpImage &I, constant GpParams &P, int x, in
             int r[16];
             for (int i = 0; i < 4; i++)
                 for (int j = 0; j < 4; j++) {
-                    const int pr = av1g_clip1(dcv[pl] + av1g_round2signed(alpha[pl] * (lumaAt(sy + i, sx + j) - avg), 6));
+                    const int pr = av1g_clip1(dcv[pl] + av1g_round2signed(alpha[pl] * (leaf_luma_at(Y, ys, cx, cy, sy + i, sx + j) - avg), 6));
                     r[i * 4 + j] = (int)s[(sy + i) * I.spitch[pl] + sx + j] - pr;
                 }
             part += leaf_proxy4(r, step, lambda, rt);
@@ -490,14 +491,17 @@ static void leaf_chroma4(device const GpImage &I, constant GpParams &P, int x, i
 // leafOff[nSb] = all; and the indirect dispatch of k_leaf_small (LEAF_SMALL_TG leaves per
 // threadgroup), which so doesn't visit the kept SBs' leaves, then k_leaf's (a leaf a threadgroup),
 // which k_leaf_small counts. One threadgroup of 1024 threads.
+static inline uint32_t leaf_sb_count(constant GpBatch &B, uint32_t i) {
+    return B.sbKeep && B.sbKeep[i] ? 0u : (uint32_t)B.leafCountW[i];
+}
+
 #define LEAF_SMALL_TG 32  // (AV1MetalEncoder.leafSmallThreads)
 kernel void k_leaf_scan(constant GpBatch &B [[buffer(0)]], device uint32_t *leafOff [[buffer(2)]],
                         device uint32_t *dispatch [[buffer(3)]], uint tid [[thread_position_in_threadgroup]]) {
     threadgroup uint32_t part[1024];
     const uint32_t n = B.nSb, per = (n + 1023) / 1024, b = min(tid * per, n), e = min(b + per, n);
-    auto count = [&](uint32_t i) -> uint32_t { return B.sbKeep && B.sbKeep[i] ? 0u : (uint32_t)B.leafCountW[i]; };
     uint32_t s = 0;
-    for (uint32_t i = b; i < e; i++) s += count(i);
+    for (uint32_t i = b; i < e; i++) s += leaf_sb_count(B, i);
     part[tid] = s;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint32_t d = 1; d < 1024; d <<= 1) {
@@ -509,7 +513,7 @@ kernel void k_leaf_scan(constant GpBatch &B [[buffer(0)]], device uint32_t *leaf
     uint32_t run = tid ? part[tid - 1] : 0;
     for (uint32_t i = b; i < e; i++) {
         leafOff[i] = run;
-        run += count(i);
+        run += leaf_sb_count(B, i);
     }
     if (tid == 1023) {
         leafOff[n] = part[1023];

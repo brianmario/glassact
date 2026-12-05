@@ -19,7 +19,6 @@ import libaom
 @Suite(.enabled(if: AV1ShaderSource.hasCapableGPU && glassact_aom_available() != 0,
                 "needs an Apple-silicon GPU (not a VM's paravirtual one) and libaom (arm64)"))
 struct StrengthSearchTests {
-    @available(macOS 27, *)
     @Test(.serialized, arguments: [(333, 201, 24), (333, 201, 120), (1280, 720, 120), (333, 201, 240)])
     func searchIsLibaomsAndDecodes(width: Int, height: Int, qindex: Int) throws {
         let device = try #require(MTLCreateSystemDefaultDevice())
@@ -161,7 +160,6 @@ struct StrengthSearchTests {
     /// reconstruction before the filters, and a source near it (the reconstruction with noise). The
     /// SSE tables are av1core's CDEF, the presets the reference's, and the record coded with the
     /// choices decodes in libaom to exactly the picture the search filtered.
-    @available(macOS 27, *)
     @Test(.serialized, arguments: [24, 120, 240])
     func search444IsTheReferencesAndDecodes(qindex: Int) throws {
         let device = try #require(MTLCreateSystemDefaultDevice())

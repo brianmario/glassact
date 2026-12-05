@@ -38,7 +38,6 @@ let av1StillCommand = Command(
 )
 
 func cmdAV1Still(_ reader: ScapReader, traceName: String, opts: Options) throws {
-    guard #available(macOS 27, *) else { throw BenchError("av1still needs macOS 27 (MSL 4.1)") }
     guard glassact_aom_available() != 0 else { throw BenchError("av1still needs libaom (Apple silicon)") }
     guard let device = MTLCreateSystemDefaultDevice() else { throw BenchError("no Metal device") }
     func list(_ name: String, _ fallback: [Int], _ range: ClosedRange<Int>) throws -> [Int] {

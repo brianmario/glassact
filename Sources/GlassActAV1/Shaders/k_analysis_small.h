@@ -19,7 +19,7 @@ struct SmallTx {
 // needed for these sizes). Glass Act: each coefficient goes to `emit` as it's made, so no thread holds
 // the whole output block (its registers spilled).
 template <int W, int H, typename Emit>
-__attribute__((always_inline)) void fwd_scalar(const int16_t *res, int txSz, int txType, Emit emit) {
+__attribute__((always_inline)) void fwd_scalar(thread const int16_t *res, int txSz, int txType, thread Emit &emit) {
     const int rk = av1g_row_kind(txType), ck = av1g_col_kind(txType);
     const int fud = av1g_flip_ud(txType), flr = av1g_flip_lr(txType);
     AV1G_CONST const float *Fc = g_fwd + g_fwdOff[ck][SmallTx<W, H>::lh];
@@ -126,24 +126,33 @@ __attribute__((always_inline)) void rate_2d_small(thread float &bits, int eob, c
     }
 }
 
-template <int W, int H>
-__attribute__((always_inline)) EvalOut eval_scalar(const int16_t *res, thread const EvalIn &e) {
-    constexpr int n = W * H;
-    int16_t q[n];
-    const int den = av1g_dq_denom(e.txSz);
-    float dist = 0.f;
-    fwd_scalar<W, H>(res, e.txSz, e.txType, [&](int idx, float v) {
-        const int step = av1g_qm_step(idx == 0 ? e.dcQ : e.acQ, e.qm, idx);
+struct SmallQuantEmit {
+    thread int16_t *q;
+    thread const EvalIn *e;
+    int den;
+    thread float *dist;
+    __attribute__((always_inline)) void operator()(int idx, float v) {
+        const int step = av1g_qm_step(idx == 0 ? e->dcQ : e->acQ, e->qm, idx);
         const float a = fabs(v) * (float)den / (float)step;
-        const float wr = e.qm ? 32.f / (float)e.qm[idx] : 1.f;
-        int l = a < e.zbin ? 0 : (int)(a + (e.qmRnd ? e.rnd * wr : e.rnd));
+        const float wr = e->qm ? 32.f / (float)e->qm[idx] : 1.f;
+        int l = a < e->zbin ? 0 : (int)(a + (e->qmRnd ? e->rnd * wr : e->rnd));
         l = min(l, 16383);
         const int qv = v < 0 ? -l : l;
         q[idx] = (int16_t)qv;
         const float dq = l ? (float)av1g_dequant_coef(qv, step, den) : 0.f;
         const float d = v - dq;
-        dist = fma(d * d, e.qmDist ? wr * wr : 1.f, dist);
-    });
+        *dist = fma(d * d, e->qmDist ? wr * wr : 1.f, *dist);
+    }
+};
+
+template <int W, int H>
+__attribute__((always_inline)) EvalOut eval_scalar(thread const int16_t *res, thread const EvalIn &e) {
+    constexpr int n = W * H;
+    int16_t q[n];
+    const int den = av1g_dq_denom(e.txSz);
+    float dist = 0.f;
+    SmallQuantEmit emit{q, &e, den, &dist};
+    fwd_scalar<W, H>(res, e.txSz, e.txType, emit);
     AV1G_CONST const uint16_t *scan = av1g_get_scan(e.txSz, e.txType);
     int eob = 0;
     for (int k = n - 1; k >= 0; k--)
@@ -160,6 +169,59 @@ __attribute__((always_inline)) EvalOut eval_scalar(const int16_t *res, thread co
     o.R = bits;
     o.eob = eob;
     return o;
+}
+
+template <int W, int H>
+__attribute__((always_inline)) float ga_small_satd(bool flat, thread const uint8_t *s, thread const uint8_t *A,
+                                                   thread const uint8_t *L, int dcv, thread const PredCand &pc) {
+    if (flat) return 0.f;
+    float t = 0.f;
+    for (int sy = 0; sy < H; sy += 4)
+        for (int sx = 0; sx < W; sx += 4) {
+            int d[16];
+#pragma unroll
+            for (int i = 0; i < 4; i++)
+#pragma unroll
+                for (int j = 0; j < 4; j++)
+                    d[i * 4 + j] = (int)s[(sy + i) * W + sx + j] - pred_fast(pc, sy + i, sx + j, A, L, dcv);
+            t += hadamard4_abs(d);
+        }
+    return t;
+}
+
+__attribute__((always_inline)) void ga_small_insert(thread int *cands, thread float *topJ, int K, int c, float j) {
+    if (j < topJ[K - 1]) {
+        int k = K - 1;
+        while (k > 0 && topJ[k - 1] > j) { topJ[k] = topJ[k - 1]; cands[k] = cands[k - 1]; k--; }
+        topJ[k] = j; cands[k] = c;
+    }
+}
+
+template <int W, int H, int EL>
+__attribute__((always_inline)) void ga_small_residual(int c, bool edgeFilter, int haveLeft, int haveAbove, int x, int y,
+                                                      int maxX, int maxY, thread const uint8_t *ea, thread const uint8_t *el,
+                                                      thread const uint8_t *A, thread const uint8_t *L, int dcv,
+                                                      thread const uint8_t *s, thread uint8_t *pa, thread uint8_t *pl,
+                                                      thread int16_t *res) {
+    typedef SmallTx<W, H> T;
+    const int m = cand_mode(c);
+    const bool ef = edgeFilter && av1g_is_directional(m);
+    int upA = 0, upL = 0;
+    if (ef) {
+        for (int k = 0; k < EL; k++) { pa[k] = ea[k]; pl[k] = el[k]; }
+        av1g_edge_prepare(pangle_of(m, cand_delta(c)), T::lw, T::lh, 0, haveLeft, haveAbove, x, y, maxX, maxY,
+                          pa + AV1G_EDGE_OFF, pl + AV1G_EDGE_OFF, &upA, &upL);
+    }
+    const PredCand pc = pred_cand(c, T::lw, T::lh);
+#pragma unroll
+    for (int i = 0; i < H; i++)
+#pragma unroll
+        for (int j = 0; j < W; j++) {
+            const int pr = ef ? av1g_pred_pixel_up(m, pangle_of(m, cand_delta(c)), i, j, T::lw, T::lh, pa + AV1G_EDGE_OFF,
+                                                   pl + AV1G_EDGE_OFF, upA, upL)
+                              : pred_fast(pc, i, j, A, L, dcv);
+            res[i * W + j] = (int16_t)((int)s[i * W + j] - pr);
+        }
 }
 
 template <int W, int H, int BS>
@@ -216,7 +278,7 @@ kernel void k_analysis_small(constant GpBatch &B [[buffer(0)]], constant GpParam
     if (prune_flat(I, P, x, y, W, H, qidx)) { ga_merge_inter(out, ir, GP_INF); out.ncand = 0; return; }
     constexpr int EL = AV1G_EDGE_OFF + 2 * (W + H) + 8;
     uint8_t ea[EL], el[EL];
-    uint8_t *A = ea + AV1G_EDGE_OFF, *L = el + AV1G_EDGE_OFF;
+    thread uint8_t *A = ea + AV1G_EDGE_OFF, *L = el + AV1G_EDGE_OFF;
     build_edges_par(I.src[0], sp, x, y, T::lw, T::lh, haveLeft, haveAbove, haveAR, haveBL, maxX, maxY, A, L, 0, 1);
     const int dcv = av1g_dc_value(A, L, haveLeft, haveAbove, T::lw, T::lh);
     uint8_t s[W * H];
@@ -230,28 +292,6 @@ kernel void k_analysis_small(constant GpBatch &B [[buffer(0)]], constant GpParam
     for (int i = 0; i < W * H; i++) flat = flat && s[i] == s[0];
     for (int i = -1; i < W + H; i++) flat = flat && A[i] == s[0];
     for (int i = 0; i < W + H; i++) flat = flat && L[i] == s[0];
-    auto mbits = [&](int c) -> float {
-        const int m = cand_mode(c);
-        float b = g_avgYMode[m];
-        if (BS >= AV1G_BLOCK_8X8 && av1g_is_directional(m)) b += C[CID(angle_delta[m - AV1G_V_PRED]) + cand_delta(c) + 3];
-        return b;
-    };
-    auto satd_pc = [&](const PredCand pc) -> float {
-        if (flat) return 0.f;
-        float t = 0.f;
-        for (int sy = 0; sy < H; sy += 4)
-            for (int sx = 0; sx < W; sx += 4) {
-                int d[16];
-#pragma unroll
-                for (int i = 0; i < 4; i++)
-#pragma unroll
-                    for (int j = 0; j < 4; j++)
-                        d[i * 4 + j] = (int)s[(sy + i) * W + sx + j] - pred_fast(pc, sy + i, sx + j, A, L, dcv);
-                t += hadamard4_abs(d);
-            }
-        return t;
-    };
-    auto satd_of = [&](int c) -> float { return satd_pc(pred_cand(c, T::lw, T::lh)); };
     device const GpExtCand *ext = ga_fixed ? nullptr : (device const GpExtCand *)B.extCand[BS];
     int K = ga_fixed ? 1 : min(P.K, GP_MAXK);
     int cands[GP_MAXK];
@@ -268,13 +308,6 @@ kernel void k_analysis_small(constant GpBatch &B [[buffer(0)]], constant GpParam
         float topJ[GP_MAXK];
         for (int k = 0; k < K; k++) { cands[k] = -1; topJ[k] = GP_INF; }
         float dirJ[8];
-        auto insert = [&](int c, float j) {
-            if (j < topJ[K - 1]) {
-                int k = K - 1;
-                while (k > 0 && topJ[k - 1] > j) { topJ[k] = topJ[k - 1]; cands[k] = cands[k - 1]; k--; }
-                topJ[k] = j; cands[k] = c;
-            }
-        };
         const uint mm = ml_mode_mask(I, x, y, W, H);  // Glass Act: learned mode pruning's modes
         // Glass Act: DC, V and H in the transform domain, from each 4x4's source transform once
         // (warp_screen_modes: H(src - pred) = H(src) - H(pred) in integers, and those predictors'
@@ -309,9 +342,10 @@ kernel void k_analysis_small(constant GpBatch &B [[buffer(0)]], constant GpParam
         for (int m = 0; m < 13; m++) {
             if (!(mm >> m & 1)) continue;
             const int c = cand_pack(m, 0);
-            const float j = (m < 3 ? (float)aDVH[m] * 0.25f : satd_pc(pred_cand0(m, T::lw, T::lh))) + lamS * mbits(c);
+            const PredCand pc0 = pred_cand0(m, T::lw, T::lh);
+            const float j = (m < 3 ? (float)aDVH[m] * 0.25f : ga_small_satd<W, H>(flat, s, A, L, dcv, pc0)) + lamS * ga_mode_bits(BS, C, c);
             if (m >= AV1G_V_PRED && m <= AV1G_D67_PRED) dirJ[m - AV1G_V_PRED] = j;
-            insert(c, j);
+            ga_small_insert(cands, topJ, K, c, j);
         }
         if (P.deltas && mm == 0x1FFFu && BS >= AV1G_BLOCK_8X8) {
             int b0 = 0, b1 = 1;
@@ -324,7 +358,8 @@ kernel void k_analysis_small(constant GpBatch &B [[buffer(0)]], constant GpParam
                 for (int d = -3; d <= 3; d++) {
                     if (!d) continue;
                     const int c = cand_pack(AV1G_V_PRED + (t ? b1 : b0), d);
-                    insert(c, satd_of(c) + lamS * mbits(c));
+                    const PredCand pcd = pred_cand(c, T::lw, T::lh);
+                    ga_small_insert(cands, topJ, K, c, ga_small_satd<W, H>(flat, s, A, L, dcv, pcd) + lamS * ga_mode_bits(BS, C, c));
                 }
         }
         nc = 0;
@@ -341,54 +376,35 @@ kernel void k_analysis_small(constant GpBatch &B [[buffer(0)]], constant GpParam
     e.qmDist = ga_fixed ? 0 : P.qmDist; e.qmRnd = ga_fixed ? 0 : P.qmRnd;  // (without a matrix they weigh by 1) e.resEnergy = 0;
     int16_t res[W * H];
     uint8_t pa[EL], pl[EL];
-    auto residual = [&](int c) {
-        const int m = cand_mode(c);
-        const bool ef = !ga_fixed && I.edgeFilter && av1g_is_directional(m);
-        int upA = 0, upL = 0;
-        if (ef) {
-            for (int k = 0; k < EL; k++) { pa[k] = ea[k]; pl[k] = el[k]; }
-            av1g_edge_prepare(pangle_of(m, cand_delta(c)), T::lw, T::lh, 0, haveLeft, haveAbove, x, y, maxX, maxY,
-                              pa + AV1G_EDGE_OFF, pl + AV1G_EDGE_OFF, &upA, &upL);
-        }
-        const PredCand pc = pred_cand(c, T::lw, T::lh);
-#pragma unroll
-        for (int i = 0; i < H; i++)
-#pragma unroll
-            for (int j = 0; j < W; j++) {
-                const int pr = ef ? av1g_pred_pixel_up(m, pangle_of(m, cand_delta(c)), i, j, T::lw, T::lh, pa + AV1G_EDGE_OFF,
-                                                       pl + AV1G_EDGE_OFF, upA, upL)
-                                  : pred_fast(pc, i, j, A, L, dcv);
-                res[i * W + j] = (int16_t)((int)s[i * W + j] - pr);
-            }
-    };
+    const bool useEF = !ga_fixed && I.edgeFilter;
     float bestJ = GP_INF;
     int bestK = 0, bestTx = AV1G_DCT_DCT;
     const float flatR = flat ? base_bits(e, 0) : 0.f;  // (e's type and direction don't enter it)
     for (int k = 0; k < nc && k < K; k++) {
         const int c = cands[k];
         if (flat) {
-            const float J = 0.f + lambda * (flatR + mbits(c) + overhead);
+            const float J = 0.f + lambda * (flatR + ga_mode_bits(BS, C, c) + overhead);
             if (J < bestJ) { bestJ = J; bestK = k; }
             continue;
         }
-        residual(c);
+        ga_small_residual<W, H, EL>(c, useEF, haveLeft, haveAbove, x, y, maxX, maxY, ea, el, A, L, dcv, s, pa, pl, res);
         e.txType = AV1G_DCT_DCT;
         e.intraDir = cand_mode(c);
         e.qm = ga_fixed ? nullptr : av1g_qm(I.usingQm, I.qm[0], 0, txSz, AV1G_DCT_DCT);
         const EvalOut o = eval_scalar<W, H>(res, e);
-        const float J = o.D + lambda * (o.R + mbits(c) + overhead);
+        const float J = o.D + lambda * (o.R + ga_mode_bits(BS, C, c) + overhead);
         if (J < bestJ) { bestJ = J; bestK = k; }
     }
     if (nc > 0 && !ga_fixed && P.txSearch && set != AV1G_TX_SET_DCTONLY && !flat) {
         const int c = cands[bestK];
-        residual(c);
+        ga_small_residual<W, H, EL>(c, useEF, haveLeft, haveAbove, x, y, maxX, maxY, ea, el, A, L, dcv, s, pa, pl, res);
         e.intraDir = cand_mode(c);
         for (int t = 1; t < 16; t++) {
             if (!av1g_tx_type_in_set_intra(set, t)) continue;
             e.txType = t;
             e.qm = av1g_qm(I.usingQm, I.qm[0], 0, txSz, t);
             const EvalOut o = eval_scalar<W, H>(res, e);
-            const float J = o.D + lambda * (o.R + mbits(c) + overhead);
+            const float J = o.D + lambda * (o.R + ga_mode_bits(BS, C, c) + overhead);
             if (J < bestJ) { bestJ = J; bestTx = t; }
         }
     }

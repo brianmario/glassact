@@ -263,7 +263,6 @@ struct HybridRateControllerTests {
 
     /// `AV1HybridEncoder.Picture.keyComplexity`: flat and pure H/V stripes read 0,
     /// while 2D texture reads high; 4:4:4 chroma stays on the same spatial scale as 4:2:0.
-    @available(macOS 27, *)
     @Test func pictureKeyComplexityRanksFlatStripesAndTexture() {
         let (w, h) = (128, 128)
         let flatY = [UInt8](repeating: 120, count: w * h)

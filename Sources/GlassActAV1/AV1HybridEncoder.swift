@@ -26,7 +26,6 @@ internal import QuartzCore
 ///   SSIMULACRA2.
 /// - Buffers and threads are made per picture; the record and the source
 ///   keep their capacity.
-@available(macOS 27, iOS 27, *)
 public final class AV1HybridEncoder: @unchecked Sendable {
     public enum Failure: Error, CustomStringConvertible {
         case encode(String)

@@ -66,7 +66,7 @@ func runPace(_ opts: Options) throws {
     case "hevc":
         encoder = VTHEVCRegionEncoder(callbackQueue: queue)
     default:
-        guard #available(macOS 27, *), HybridRegionEncoder.isAvailable else { throw BenchError("--codec hybrid needs macOS 27 and an Apple-silicon GPU") }
+        guard HybridRegionEncoder.isAvailable else { throw BenchError("--codec hybrid needs an Apple-silicon GPU") }
         let prepared = DispatchSemaphore(value: 0)
         HybridRegionEncoder.prepare { _ in prepared.signal() }
         prepared.wait()
@@ -77,7 +77,7 @@ func runPace(_ opts: Options) throws {
         encoder = hybrid
     }
     let s = PaceState()
-    if #available(macOS 27, *), let hybrid = encoder as? HybridRegionEncoder {
+    if let hybrid = encoder as? HybridRegionEncoder {
         hybrid.onWritten = { frame, key, _ in
             guard !key else { return }
             s.lock.withLock { s.qindexes.append(frame.timing.qindex) }
@@ -116,10 +116,10 @@ func runPace(_ opts: Options) throws {
                  Double(s.delivered) / playSeconds, playSeconds, Double(s.bytes) / 1024 / Double(max(1, s.delivered))))
     print(String(format: "  encode latency p50 %.1f ms · p95 %.1f ms · max %.1f ms · the engine's tick %.2f ms on average · ticks late %d",
                  pct(0.5), pct(0.95), lat.last.map { $0 * 1000 } ?? .nan, engineSeconds / Double(ticks) * 1000, late))
-    if #available(macOS 27, *), let hybrid = encoder as? HybridRegionEncoder, opts.has("reduced") {
+    if let hybrid = encoder as? HybridRegionEncoder, opts.has("reduced") {
         print("  reduced frames: \(hybrid.reducedStreams) streams at half size, \(hybrid.reducedPictures) of \(submits) pictures submitted")
     }
-    if #available(macOS 27, *), let hybrid = encoder as? HybridRegionEncoder {
+    if let hybrid = encoder as? HybridRegionEncoder {
         let q = s.lock.withLock { s.qindexes }
         let ceiling = hybrid.maxQindex
         if !q.isEmpty {

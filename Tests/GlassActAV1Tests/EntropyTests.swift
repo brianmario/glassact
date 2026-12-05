@@ -13,7 +13,6 @@ import libaom
 /// and the Metal encoder's own pictures must give the CPU's OBUs exactly.
 @Suite(.enabled(if: AV1ShaderSource.hasCapableGPU, "needs an Apple-silicon GPU (not a VM's paravirtual one)"))
 struct EntropyTests {
-    @available(macOS 27, *)
     @Test(arguments: 0..<4)
     func randomRecordsCodeAsTheCPUWriterDoes(chunk: UInt64) throws {
         let device = try #require(MTLCreateSystemDefaultDevice())
@@ -31,7 +30,6 @@ struct EntropyTests {
         }
     }
 
-    @available(macOS 27, *)
     @Test(arguments: [(333, 201, 40), (1280, 720, 120)])
     func encodedPicturesCodeAsTheCPUWriterDoes(width: Int, height: Int, qindex: Int) throws {
         let device = try #require(MTLCreateSystemDefaultDevice())

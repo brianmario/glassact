@@ -32,7 +32,6 @@ struct HybridRegionEncoderTests {
         return p
     }
 
-    @available(macOS 27, *)
     @Test func deliversOncePerSubmitWithTheConfigFirst() throws {
         let engine = Engine()
         let encoder = HybridRegionEncoder(callbackQueue: engine.queue)
@@ -71,7 +70,6 @@ struct HybridRegionEncoderTests {
     /// no chroma subsampling (`AV1Config.build444`), 4:4:4 key and inter frames our decoder decodes
     /// (AV1Core's) with the colours the converter made: luma and chroma near the source's
     /// conversion (`YCbCr444Converter`, BT.709 full range).
-    @available(macOS 27, *)
     @Test func a444RegionIsHighProfileAndKeepsItsChroma() throws {
         let engine = Engine()
         let encoder = HybridRegionEncoder(callbackQueue: engine.queue, chroma444: true)
@@ -136,7 +134,6 @@ struct HybridRegionEncoderTests {
     /// starts a new stream with a key frame (a decoder holding only the region's START decodes
     /// from it); and the stale failures of the old stream's later pictures, delivered after that
     /// restart, don't restart it again.
-    @available(macOS 27, *)
     @Test func aFailedPictureRestartsTheStreamOnceWithAKeyFrame() throws {
         let engine = Engine()
         let encoder = HybridRegionEncoder(callbackQueue: engine.queue)

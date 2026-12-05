@@ -18,7 +18,7 @@ import Testing
 /// that frame; with `true`, VideoToolbox's, where this Mac has AV1 hardware. Real time and real
 /// sockets, so deadlines, not exact counts. Old peers' pairings are AV1PairingTests'.
 @Suite(.serialized, .tags(.quic), .notInFastLane,
-       .enabled(if: HostVideoEncoders.glassActAvailable, "needs macOS 27 and an Apple-silicon GPU (Glass Act's encoder)"))
+       .enabled(if: HostVideoEncoders.glassActAvailable, "needs an Apple-silicon GPU (Glass Act's encoder)"))
 struct AV1SessionQUICTests {
     static let width = 1280, height = 768
 
@@ -115,7 +115,6 @@ struct AV1SessionQUICTests {
 
     @Test(arguments: [false, true])
     func aNewHostAndViewerRunGlassActsAV1(hardwareAV1: Bool) throws {
-        guard #available(macOS 27, *) else { return }
         if hardwareAV1 && !VTRegionDecoder.canDecodeAV1 { return } // (no AV1 hardware here: the other case covers it)
         // The kernels first, as the Host prepares them at launch.
         HostVideoEncoders.prepare(.glassAct)
