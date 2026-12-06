@@ -1037,8 +1037,9 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         // (Glass Act's AV1 encoder compiles its kernels once; before they have, regions use HEVC)
         if Self.videoEnabled {
             HostVideoEncoders.prepare(Self.av1Encoder) { [weak self] ready in
+                let detail = HostVideoEncoders.glassActReadinessSummary.map { " (\($0))" } ?? ""
                 DispatchQueue.main.async {
-                    self?.onStatus(ready ? "AV1: Glass Act's encoder ready"
+                    self?.onStatus(ready ? "AV1: Glass Act's encoder ready\(detail)"
                                    : "AV1: Glass Act's encoder didn't start (its kernels didn't compile) — video is HEVC only")
                 }
             }
@@ -3961,6 +3962,8 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
                     ? Double(s.videoEncodeUSSum &- p.videoEncodeUSSum) / Double(encoded) / 1000 : 0
                 line += String(format: " · vfull %d · venc %.1f ms",
                                s.videoEncoderFullSkips - p.videoEncoderFullSkips, encodeMS)
+                let effortTier = engine.activeVideoEffortTier
+                if effortTier > 0 { line += " · veffort \(effortTier)" }
             }
             line += " · " + changeHotspots.summaryAndReset()
             onStatus(line)

@@ -51,6 +51,8 @@ import GlassActWire
         }
         #expect(again, "a later prepare hears at once")
         #expect(ours.encoder(forCodec: VideoCodec.av1) is HybridRegionEncoder)
-        print("HostVideoEncoders: kernels ready \(Int(Date().timeIntervalSince(t0) * 1000)) ms after prepare")
+        let summary = try #require(HostVideoEncoders.glassActReadinessSummary)
+        #expect(summary.contains("mma "))
+        print("HostVideoEncoders: kernels ready \(Int(Date().timeIntervalSince(t0) * 1000)) ms after prepare (\(summary))")
     }
 }

@@ -58,6 +58,9 @@ public protocol VideoRegionEncoder: AnyObject {
     /// since each one waiting is a frame of latency. Default `HostEngine.videoMaxPendingFrames`
     /// (2); at most `HostEngine.videoPendingFramesCap`.
     var maxPendingFrames: Int { get }
+    /// Current runtime-adaptive effort tier (0 = standard defaults, > 0 = faster tier for
+    /// compute-constrained GPUs), for Host telemetry. Default 0.
+    var adaptiveEffortTier: Int { get }
     func stop()
 }
 
@@ -71,6 +74,7 @@ public extension VideoRegionEncoder {
     func setSmoothMotion(_ on: Bool) {}
     func setReducedFrames(_ allowed: Bool) {}
     var maxPendingFrames: Int { HostEngine.videoMaxPendingFrames }
+    var adaptiveEffortTier: Int { 0 }
 }
 
 /// Video regions — viewer-side per-region decoder session. Same threading contract:

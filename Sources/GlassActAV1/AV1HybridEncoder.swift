@@ -177,6 +177,7 @@ public final class AV1HybridEncoder: @unchecked Sendable {
         /// With `measuresLumaError`: the decoded picture's luma error against its source, the
         /// mean squared difference over every 8th row (-1: not measured).
         public var lumaMSE = -1.0
+        public init() {}
     }
 
     /// An encoded picture.
@@ -591,25 +592,125 @@ public final class AV1HybridEncoder: @unchecked Sendable {
     /// needed.
     public var newPictureEffort: NewPictureEffort? = .standard
 
+    /// Per-picture effort profile for live adaptive encoding (`HybridRegionEncoder`, `submit(_:…effort:)`):
+    /// overrides the encoder's default effort cutoffs and key-frame effort for one picture without
+    /// mutating shared encoder properties mid-stream.
+    public struct EffortProfile: Sendable, Equatable {
+        /// Fast key-frame coding levers (nil: standard key-frame coding).
+        public struct KeyEffort: Sendable, Equatable {
+            /// Key-frame qindex offset against the base qindex (replacing `keyFrameQindexDelta`).
+            public var qindexDelta: Int
+            /// Analysis shapes and learned pruning epsilons.
+            public var analysis: AV1MetalEncoder.NewPictureAnalysis
+            public var usesRDOQ: Bool
+            public var searchesTxTypes: Bool
+            public var cdef: Bool
+
+            public init(qindexDelta: Int = -8, analysis: AV1MetalEncoder.NewPictureAnalysis = .init(),
+                        usesRDOQ: Bool = false, searchesTxTypes: Bool = true, cdef: Bool = false) {
+                self.qindexDelta = qindexDelta
+                self.analysis = analysis
+                self.usesRDOQ = usesRDOQ
+                self.searchesTxTypes = searchesTxTypes
+                self.cdef = cdef
+            }
+        }
+
+        /// Inter-frame fast effort (`NewPictureEffort`), replacing `newPictureEffort`.
+        public var inter: NewPictureEffort?
+        /// Coded-superblock share above which an inter frame takes `inter` effort and inter-gate/new-shape rules.
+        public var interOverShare: Double
+        /// Coded-superblock count at or above which an inter frame takes `inter` effort even below
+        /// `interOverShare` (e.g. a 2304×1536 video/scroll window on a 3682×2380 screen).
+        public var interMinCoded: Int?
+        /// Angle-delta share ceiling (`AV1MetalEncoder.angleDeltasUpToShare`).
+        public var angleDeltasUpToShare: Double
+        /// Learned pruning superblock floor (`AV1MetalEncoder.learnedPruneMinSuperblocks`).
+        public var learnedPruneMinSuperblocks: Int
+        /// Fast key-frame effort (nil: standard key-frame coding).
+        public var key: KeyEffort?
+
+        public init(inter: NewPictureEffort?, interOverShare: Double = 0.5, interMinCoded: Int? = nil,
+                    angleDeltasUpToShare: Double = 0.5, learnedPruneMinSuperblocks: Int = 900,
+                    key: KeyEffort? = nil) {
+            self.inter = inter
+            self.interOverShare = interOverShare
+            self.interMinCoded = interMinCoded
+            self.angleDeltasUpToShare = angleDeltasUpToShare
+            self.learnedPruneMinSuperblocks = learnedPruneMinSuperblocks
+            self.key = key
+        }
+
+        /// Tier 1 (`.fast`): engages `NewPictureEffort` at any resolution (`minSuperblocks = 0`) and
+        /// on sub-50 % active windows (`> 20 %` or `≥ 200` coded SBs), keeps learned pruning active
+        /// down to 200 SBs (covering 1840×1190 and 720p), drops 4×4/8×8 and loosens mode pruning from
+        /// the 2nd fast picture in a run, and uses fast square-only key frames without RDOQ/CDEF.
+        public static var fast: EffortProfile {
+            var e = NewPictureEffort.level(1)!
+            e.minSuperblocks = 0
+            e.analysis.shapeMask = AV1HybridEncoder.defaultNewPictureShapeMask
+            e.runShapeMask = 0x1240
+            e.runShapesAfter = 1
+            e.runModeEps = 0.60
+            let keyAnalysis = AV1MetalEncoder.NewPictureAnalysis(
+                shapeMask: AV1HybridEncoder.defaultNewPictureShapeMask, eps: 0.05, modeEps: 0.10)
+            let key = KeyEffort(qindexDelta: -8, analysis: keyAnalysis, usesRDOQ: false, searchesTxTypes: true, cdef: false)
+            return EffortProfile(inter: e, interOverShare: 0.20, interMinCoded: 200,
+                                 angleDeltasUpToShare: 0.20, learnedPruneMinSuperblocks: 200, key: key)
+        }
+
+        /// Tier 2 (`.fastest`): drops 4×4 on frame 1 (`0x1248`, keeping 8×8 for text/IntraBC) and
+        /// drops 8×8 from the 2nd consecutive busy frame on (`0x1240`), loosens learned pruning
+        /// (`eps 0.10`, `modeEps 0.60`), disables angle deltas and inter closed-loop luma tx-type
+        /// search, and codes key frames at `0x1248` without RDOQ/CDEF.
+        public static var fastest: EffortProfile {
+            var e = NewPictureEffort.level(1)!
+            e.minSuperblocks = 0
+            e.qindexDelta = 12
+            e.searchesTxTypes = false
+            e.analysis = AV1MetalEncoder.NewPictureAnalysis(shapeMask: 0x1248, eps: 0.10, modeEps: 0.60)
+            e.runShapeMask = 0x1240
+            e.runShapesAfter = 1
+            e.runModeEps = 0.60
+            let keyAnalysis = AV1MetalEncoder.NewPictureAnalysis(shapeMask: 0x1248, eps: 0.10, modeEps: 0.40)
+            let key = KeyEffort(qindexDelta: 0, analysis: keyAnalysis, usesRDOQ: false, searchesTxTypes: true, cdef: false)
+            return EffortProfile(inter: e, interOverShare: 0.15, interMinCoded: 150,
+                                 angleDeltasUpToShare: 0.0, learnedPruneMinSuperblocks: 200, key: key)
+        }
+    }
+
+    /// Closed-loop and post-filter levers carried from `begin` to `finish` for one picture.
+    private struct ClosedLoopEffort: Sendable {
+        var searchesTxTypes: Bool
+        var usesRDOQ: Bool
+        var rdoqMinCoefficients: Int?
+        var cdef: Bool
+        var subpel: Bool?
+    }
+
     /// Whether an inter frame with these copies takes `newPictureEffort`, given `run`: the
     /// mostly-new pictures in a row before it (counted here, in the stream's order).
-    private func takesEffort(_ copies: inout Copies, run: inout Int) -> Bool {
-        guard interFrames, let effort = newPictureEffort, let skip = copies.skip else {
+    private func takesEffort(_ copies: inout Copies, run: inout Int, profile: EffortProfile? = nil) -> NewPictureEffort? {
+        let activeEffort = profile != nil ? profile?.inter : newPictureEffort
+        guard interFrames, let effort = activeEffort, let skip = copies.skip else {
             run = 0
-            return false
+            return nil
         }
-        guard skip.count >= effort.minSuperblocks,
-              Double(skip.count(where: { $0 == 0 })) > metal.interGateOverShare * Double(max(1, skip.count)) else {
+        let codedCount = skip.count(where: { $0 == 0 })
+        let shareLimit = profile?.interOverShare ?? metal.interGateOverShare
+        let meetsShare = Double(codedCount) > shareLimit * Double(max(1, skip.count))
+        let meetsCoded = profile?.interMinCoded.map({ codedCount >= $0 }) ?? false
+        guard skip.count >= effort.minSuperblocks, meetsShare || meetsCoded else {
             run = 0
-            return false
+            return nil
         }
         run += 1
-        guard effort.runLimit.map({ run <= $0 }) ?? true else { return false }
+        guard effort.runLimit.map({ run <= $0 }) ?? true else { return nil }
         if !effort.searchesMotion && run <= effort.motionlessRun,
            !effort.motionlessNeedsNoShifts || copies.candidates?.isEmpty != false {
             copies.candidates = nil
         }
-        return true
+        return effort
     }
 
     /// The previous picture's decoded planes are the post-filter's buffers (not `previous.planes`).
@@ -661,9 +762,10 @@ public final class AV1HybridEncoder: @unchecked Sendable {
     /// qindex"). Pictures coded alone (no `interFrames`) take the qindex given: nothing copies them.
     public var keyFrameQindexDelta = -16
 
-    /// A key frame's qindex, for frames at `qindex` (`keyFrameQindexDelta`).
-    public func keyFrameQindex(_ qindex: Int) -> Int {
-        qindex <= 0 || keyFrameQindexDelta == 0 || !interFrames ? qindex : min(255, max(1, qindex + keyFrameQindexDelta))
+    /// A key frame's qindex, for frames at `qindex` (`keyFrameQindexDelta`, or `delta` when overridden).
+    public func keyFrameQindex(_ qindex: Int, delta: Int? = nil) -> Int {
+        let d = delta ?? keyFrameQindexDelta
+        return qindex <= 0 || d == 0 || !interFrames ? qindex : min(255, max(1, qindex + d))
     }
 
     /// The long-term pictures' decoded planes (tight) by AV1 slot ([] where there's none), for the
@@ -754,8 +856,14 @@ public final class AV1HybridEncoder: @unchecked Sendable {
     /// take seconds: 10 s on an M5 Ultra (2026-11-17, a newly installed Host), which a live
     /// session's first picture can't wait for (the Host gives a silent encoder 3 s). Warm, it's
     /// milliseconds.
-    public func compileKernels() throws {
-        _ = try metal.analysisKernels(fixed: false)
+    ///
+    /// Pass `includeGeneral: false` (the live Host's `HybridRegionEncoder`, which always runs
+    /// `preset = .turbo` where `analysisIsFixed == true`) to skip compiling the 25 unused general
+    /// analysis pipelines; they still compile lazily if a caller ever switches to a non-fixed preset.
+    public func compileKernels(includeGeneral: Bool = true) throws {
+        if includeGeneral {
+            _ = try metal.analysisKernels(fixed: false)
+        }
         _ = try metal.analysisKernels(fixed: true)
         if metal.motionSeed != nil { _ = try metal.motionSearch(seeded: true) }
     }
@@ -773,7 +881,23 @@ public final class AV1HybridEncoder: @unchecked Sendable {
     }
 
     public init(device: any MTLDevice, kernels: AV1Kernels = .shipped) throws {
-        metal = try AV1MetalEncoder(device: device, kernels: kernels)
+        // Compile the post-filter Metal library/pipelines alongside the main encoder's so a cold
+        // cache overlaps both `makeLibrary(source:)` front-end compiles across CPU cores.
+        final class PFBox: @unchecked Sendable {
+            let device: any MTLDevice
+            let kernels: AV1Kernels
+            var result: Result<AV1MetalPostfilter, any Error>?
+            let done = DispatchSemaphore(value: 0)
+            init(device: any MTLDevice, kernels: AV1Kernels) { (self.device, self.kernels) = (device, kernels) }
+        }
+        let pfBox = PFBox(device: device, kernels: kernels)
+        DispatchQueue.global(qos: .userInitiated).async {
+            pfBox.result = Result { try AV1MetalPostfilter(device: pfBox.device, kernels: pfBox.kernels) }
+            pfBox.done.signal()
+        }
+        let metalResult = Result { try AV1MetalEncoder(device: device, kernels: kernels) }
+        pfBox.done.wait()
+        metal = try metalResult.get()
         metal.preset = .turbo
         metal.decidesLeaves = true
         metal.reusesAnalysis = true
@@ -785,7 +909,7 @@ public final class AV1HybridEncoder: @unchecked Sendable {
         metal.interGate = 2
         metal.newPictureShapeMask = Self.defaultNewPictureShapeMask
         metal.motionSeed = Self.defaultMotionSeed
-        postfilter = try AV1MetalPostfilter(device: device, kernels: kernels)
+        postfilter = try pfBox.result!.get()
         guard let cpu = av1enc_hybrid_create(), let motion = av1enc_motion_create(), let readerMotion = av1enc_motion_create()
         else { throw Failure.encode("no CPU state") }
         self.cpu = cpu
@@ -871,7 +995,7 @@ public final class AV1HybridEncoder: @unchecked Sendable {
     /// order, on the caller's thread. With `interFrames`, they're one stream: the first a key frame
     /// and the rest inter frames. `written` gets each frame on the encoder's threads as soon as
     /// its bitstream exists.
-    public func encode(count: Int, qindex: Int, picture: (Int) throws -> Picture,
+    public func encode(count: Int, qindex: Int, effort: EffortProfile? = nil, picture: (Int) throws -> Picture,
                        written: (@Sendable (Int, Frame) -> Void)? = nil, output: (Int, Frame) throws -> Void) throws {
         guard count > 0 else { return }
         let box = Outbox()
@@ -886,7 +1010,7 @@ public final class AV1HybridEncoder: @unchecked Sendable {
         var submitted = 0
         func top(_ n: Int) throws {
             while submitted < min(count, n) {
-                submit(try picture(submitted), qindex: qindex)
+                submit(try picture(submitted), qindex: qindex, effort: effort)
                 submitted += 1
             }
         }
@@ -1012,13 +1136,14 @@ public final class AV1HybridEncoder: @unchecked Sendable {
     /// picture's `newPictureEffort`'s offset. `forceKey`: a key frame (with `interFrames`; without,
     /// every picture is one).
     public func submit(_ picture: Picture, qindex: Int, forceKey: Bool = false,
-                       chooser: (@Sendable (PictureInfo) -> Int)? = nil) {
+                       chooser: (@Sendable (PictureInfo) -> Int)? = nil,
+                       effort: EffortProfile? = nil) {
         guard let s = stream else { preconditionFailure("no stream") }
         let index = s.submitted
         s.submitted += 1
         let copies = Handoff<(copies: Copies, key: Bool)>()
         s.copying.async { self.copyStep(s, index, picture, forceKey: forceKey, into: copies) }
-        s.begins.async { self.beginStep(s, index, picture, copies, qindex: qindex, chooser: chooser) }
+        s.begins.async { self.beginStep(s, index, picture, copies, qindex: qindex, chooser: chooser, effort: effort) }
     }
 
     /// A value from one queue to another.
@@ -1071,15 +1196,15 @@ public final class AV1HybridEncoder: @unchecked Sendable {
         stream = nil
     }
 
-    /// A fast picture's qindex, for frames at `qindex` (`newPictureEffort`'s offset).
-    private func fastQindex(_ qindex: Int) -> Int {
-        guard let d = newPictureEffort?.qindexDelta, d != 0, qindex > 0 else { return qindex }
+    /// A fast picture's qindex, for frames at `qindex` (`newPictureEffort`'s offset, or `delta`).
+    private func fastQindex(_ qindex: Int, delta: Int? = nil) -> Int {
+        guard let d = delta ?? newPictureEffort?.qindexDelta, d != 0, qindex > 0 else { return qindex }
         return min(255, max(1, qindex + d))
     }
 
     /// Picture `index`'s copies, qindex and analysis (the begin queue).
     private func beginStep(_ s: Stream, _ index: Int, _ p: Picture, _ decided: Handoff<(copies: Copies, key: Bool)>,
-                           qindex: Int, chooser: (@Sendable (PictureInfo) -> Int)?) {
+                           qindex: Int, chooser: (@Sendable (PictureInfo) -> Int)?, effort profile: EffortProfile? = nil) {
         if index >= 2 { _ = try? s.reads[index % 2]?.wait() }
         var (copies, key) = decided.take()
         Self.trace("begin step \(index)")
@@ -1092,15 +1217,20 @@ public final class AV1HybridEncoder: @unchecked Sendable {
             if interFrames {
                 motionRuleLock.withLock { motionRule.decide(index, &copies, rule: motionSkip, lookback: motionSkipLookback) }
             }
-            let fast = takesEffort(&copies, run: &s.newRun)
+            let interEffort = key ? nil : takesEffort(&copies, run: &s.newRun, profile: profile)
+            if key { s.newRun = 0 }
+            let fast = interEffort != nil
             let sbs = ((p.width + 63) / 64) * ((p.height + 63) / 64)
             let coded = copies.skip.map { $0.count(where: { $0 == 0 }) } ?? sbs
             let complexity = (key && chooser != nil) ? p.keyComplexity : nil
             let base = chooser?(PictureInfo(index: index, key: key, coded: coded, superblocks: sbs, fast: fast,
                                             keyComplexity: complexity)) ?? qindex
-            let q = key ? keyFrameQindex(base) : fast ? fastQindex(base) : base
+            let keyEffort = key ? profile?.key : nil
+            let q = key ? keyFrameQindex(base, delta: keyEffort?.qindexDelta)
+                : fast ? fastQindex(base, delta: interEffort?.qindexDelta) : base
             let gate: UInt64 = index >= 2 ? s.gateBase + UInt64(index - 1) : 0
-            var pending = try begin(p, copies, qindex: q, after: gate, fast: fast, run: s.newRun)
+            var pending = try begin(p, copies, qindex: q, after: gate, fast: fast, run: s.newRun,
+                                    interEffort: interEffort, keyEffort: keyEffort, profile: profile)
             read(&pending, of: p, index: index, after: s.reads[(index + 1) % 2])
             s.reads[index % 2] = pending.read
             let started = pending
@@ -1144,6 +1274,7 @@ public final class AV1HybridEncoder: @unchecked Sendable {
                 let (w, _) = try finish(p, partition: partition, applied: got.applied, motion: pending.motion,
                                         searchesMotion: pending.searchesMotion,
                                         refs: pending.refs, qindex: pending.qindex, fast: pending.fast,
+                                        closedLoopEffort: pending.closedLoop,
                                         qmap: pending.qmap, hashes: pending.hashes, timing: timing, started: t0,
                                         writingBefore: s.writing, written: { output(index, $0) })
                 s.writing = w
@@ -1370,9 +1501,10 @@ public final class AV1HybridEncoder: @unchecked Sendable {
         var hashes: IbcHashes? = nil
         /// An inter frame's reference slots (nil: a key frame or a still picture).
         var refs: Refs? = nil
-        /// The picture's qindex, and whether it takes `newPictureEffort`.
+        /// The picture's qindex, whether it takes `newPictureEffort`, and its closed-loop levers.
         var qindex = 0
         var fast = false
+        var closedLoop: ClosedLoopEffort? = nil
         /// The shifts its copies proposed to the motion search (-1: none searched).
         var shiftCandidates = -1
     }
@@ -1644,7 +1776,8 @@ public final class AV1HybridEncoder: @unchecked Sendable {
     /// Starts picture `p`'s analysis, without its copies; its GPU work waits for `gate` to reach
     /// `after` (`AV1MetalEncoder.beginPartition(after:)`).
     private func begin(_ p: Picture, _ copies: Copies, qindex: Int, after gateValue: UInt64 = 0, fast: Bool = false,
-                       run: Int = 0) throws -> Pending {
+                       run: Int = 0, interEffort: NewPictureEffort? = nil,
+                       keyEffort: EffortProfile.KeyEffort? = nil, profile: EffortProfile? = nil) throws -> Pending {
         Self.trace("begin")
         // (a 4:4:4 picture's analysis decides on a 4:2:0 copy of its chroma, which the GPU makes)
         if p.chroma444 {
@@ -1652,10 +1785,30 @@ public final class AV1HybridEncoder: @unchecked Sendable {
                 throw Failure.encode("4:4:4 picture \(p.width)×\(p.height): planes of \(p.y.count), \(p.u.count), \(p.v.count) samples")
             }
         }
-        var effort = fast ? newPictureEffort?.analysis : nil
-        if fast, let e = newPictureEffort, run > e.runShapesAfter {
-            if let m = e.runShapeMask { effort?.shapeMask = m }
-            if let x = e.runModeEps { effort?.modeEps = x }
+        let activeInter = fast ? (interEffort ?? newPictureEffort) : nil
+        var effort: AV1MetalEncoder.NewPictureAnalysis?
+        let applyAlways: Bool
+        let closedLoop: ClosedLoopEffort?
+        if let keyEffort {
+            effort = keyEffort.analysis
+            applyAlways = true
+            closedLoop = ClosedLoopEffort(searchesTxTypes: keyEffort.searchesTxTypes, usesRDOQ: keyEffort.usesRDOQ,
+                                          rdoqMinCoefficients: nil, cdef: keyEffort.cdef, subpel: nil)
+        } else if let activeInter {
+            var a = activeInter.analysis
+            if run > activeInter.runShapesAfter {
+                if let m = activeInter.runShapeMask { a.shapeMask = m }
+                if let x = activeInter.runModeEps { a.modeEps = x }
+            }
+            effort = a
+            applyAlways = profile != nil
+            closedLoop = ClosedLoopEffort(searchesTxTypes: activeInter.searchesTxTypes, usesRDOQ: activeInter.usesRDOQ,
+                                          rdoqMinCoefficients: activeInter.rdoqMinCoefficients,
+                                          cdef: activeInter.cdef, subpel: activeInter.analysis.subpel)
+        } else {
+            effort = nil
+            applyAlways = false
+            closedLoop = nil
         }
         let sbs = ((p.width + 63) / 64) * ((p.height + 63) / 64)
         let qmap = sbQindex?(p, qindex).flatMap { $0.count == sbs ? $0 : nil }
@@ -1672,7 +1825,13 @@ public final class AV1HybridEncoder: @unchecked Sendable {
                                              width: p.width, height: p.height, qindex: qindex, skip: copies.skip,
                                              motion: copies.candidates, sbQindex: qmap, after: gateValue, newPicture: effort,
                                              removesShapes: p.chroma444 && chroma444Palettes && !fast ? Self.chroma444RemovedShapes : 0,
-                                             chroma444: p.chroma444, source: source)
+                                             chroma444: p.chroma444, source: source,
+                                             applyNewPictureAlways: applyAlways,
+                                             learnedPruneMinSuperblocks: profile?.learnedPruneMinSuperblocks,
+                                             learnedPruneOverShare: profile?.interOverShare,
+                                             learnedPruneMinCoded: profile?.interMinCoded,
+                                             angleDeltasUpToShare: profile?.angleDeltasUpToShare,
+                                             interGateOverShare: profile?.interOverShare)
                 }
             }
         }
@@ -1685,12 +1844,13 @@ public final class AV1HybridEncoder: @unchecked Sendable {
         }
         return Pending(partition: partition, motion: copies.motion, searchesMotion: copies.candidates != nil,
                        motionSeconds: copies.seconds, qmap: qmap, hashes: hashes, refs: copies.refs, qindex: qindex, fast: fast,
+                       closedLoop: closedLoop,
                        shiftCandidates: copies.candidates.map { $0.count / 2 } ?? -1)
     }
 
     private func finish(_ p: Picture, partition: AV1MetalEncoder.Partition, applied pre: Applied? = nil, motion sbMotionIn: [Int32]?,
                         searchesMotion: Bool,
-                        refs: Refs?, qindex: Int, fast: Bool = false,
+                        refs: Refs?, qindex: Int, fast: Bool = false, closedLoopEffort: ClosedLoopEffort? = nil,
                         qmap: [UInt8]?, hashes: IbcHashes?, timing: Timing, started t0: Double, writingBefore: Writing?,
                         written: (@Sendable (Result<Frame, any Error>) -> Void)?) throws -> (Writing, Frame?) {
         var timing = timing
@@ -1745,7 +1905,7 @@ public final class AV1HybridEncoder: @unchecked Sendable {
                 video.cdf_from_ref = carriesCDFs ? 1 : 0
                 // (the frame's: `motionSkip` decides it frame by frame)
                 // (`newPictureEffort`'s, in a fast picture)
-                let subpel = (fast ? newPictureEffort?.analysis.subpel : nil) ?? searchesSubpelMotion
+                let subpel = closedLoopEffort?.subpel ?? (fast ? newPictureEffort?.analysis.subpel : nil) ?? searchesSubpelMotion
                 video.mv_precision = searchesMotion && subpel ? 1 : 0
                 timing.searchedMotion = searchesMotion
                 sbMotion = sbMotionIn
@@ -1807,8 +1967,11 @@ public final class AV1HybridEncoder: @unchecked Sendable {
         let swapsOut = refs.map { $0.swaps } == true && reference != nil
         let keeping: Later<[[UInt8]]>? = swapsOut && (previousOnGPU || previousInCPU != nil) && !aliased
             ? Later { [width = p.width, height = p.height] in self.previousDecoded(width: width, height: height) } : nil
-        // `newPictureEffort`'s closed-loop levers, for this picture's closed loop only
-        let effort = fast ? newPictureEffort : nil
+        // per-picture closed-loop levers (`newPictureEffort` or fast key-frame effort), for this picture only
+        let effort = closedLoopEffort ?? (fast ? newPictureEffort.map {
+            ClosedLoopEffort(searchesTxTypes: $0.searchesTxTypes, usesRDOQ: $0.usesRDOQ,
+                             rdoqMinCoefficients: $0.rdoqMinCoefficients, cdef: $0.cdef, subpel: $0.analysis.subpel)
+        } : nil)
         if let effort {
             av1enc_hybrid_set_tx_search(cpu, effort.searchesTxTypes && searchesTxTypes ? 1 : 0, effort.searchesTxTypes && searchesTxTypes ? 1 : 0)
             av1enc_hybrid_set_rdoq(cpu, effort.usesRDOQ && usesRDOQ ? 1 : 0, rdoqInTrials ? 1 : 0, Int32(rdoqMinRange),
@@ -1893,8 +2056,8 @@ public final class AV1HybridEncoder: @unchecked Sendable {
             filtered()  // (none on the GPU)
             let ended = try writingBefore?.end()  // (the writer's state, back for this write)
             // (the CPU's filters take the GPU's CDEF rule: off with `usesCDEF`, and in a fast picture
-            // with `newPictureEffort`'s)
-            av1enc_hybrid_set_postfilter_cpu_cdef(cpu, usesCDEF && (!fast || newPictureEffort?.cdef != false) ? 1 : 0)
+            // with its closed-loop effort's `cdef`)
+            av1enc_hybrid_set_postfilter_cpu_cdef(cpu, usesCDEF && (effort?.cdef ?? true) ? 1 : 0)
             let filtered = cpuFilters && !copies ? try cpuFiltered(p, sbCols: sbCols0, sbRows: sbRows0) : nil
             // (a 4:4:4 stream's reference without its planes copied out: the closed loop's own)
             let inPlace = p.chroma444 && interFrames && !returnsPlanes && filtered == nil && !copies && store.isEmpty
@@ -1940,7 +2103,7 @@ public final class AV1HybridEncoder: @unchecked Sendable {
                                            sourceBuffers: ownSource ? nil : sourceBuffers,
                                            changed: known ? changed : nil, direct: known ? direct : nil,
                                            lfZero: inter.isEmpty ? nil : (0..<n).map { record.pointee.inter[$0].is_inter != 0 ? 3 : 0 },
-                                           cropsOutput: returnsPlanes, cdef: usesCDEF && (!fast || newPictureEffort?.cdef != false))
+                                           cropsOutput: returnsPlanes, cdef: usesCDEF && (effort?.cdef ?? true))
         filteredLast = true
         let sbCols = sbCols0
         let t2 = CACurrentMediaTime()

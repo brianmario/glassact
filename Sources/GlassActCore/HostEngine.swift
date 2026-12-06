@@ -568,6 +568,8 @@ public final class HostEngine: @unchecked Sendable {
     }
     /// Codec id currently carrying the active region (0 = no region).
     public var activeVideoCodec: UInt8 { regionActive ? regionEncoder?.codecID ?? 0 : 0 }
+    /// Current runtime-adaptive effort tier of the active video encoder (0 = standard, > 0 = faster).
+    public var activeVideoEffortTier: Int { regionActive ? regionEncoder?.adaptiveEffortTier ?? 0 : 0 }
     /// Tiles owed a lossless send that dirty rects won't volunteer (dissolve
     /// repaint, timeout invalidation). The settle loop must drain this to
     /// zero before declaring convergence.

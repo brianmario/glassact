@@ -1,0 +1,146 @@
+import Foundation
+import GlassActAV1
+@testable import GlassActHybridVideo
+import Testing
+
+@Suite struct AdaptiveEffortPolicyTests {
+    private func timing(analysis: Double = 0, closedLoop: Double = 0, filters: Double = 0,
+                        filtersGPU: Double = 0, writer: Double = 0, wall: Double = 0) -> AV1HybridEncoder.Timing {
+        var t = AV1HybridEncoder.Timing()
+        t.analysis = analysis
+        t.closedLoop = closedLoop
+        t.filters = filters
+        t.filtersGPU = filtersGPU
+        t.writer = writer
+        t.wall = wall
+        return t
+    }
+
+    @Test func fastMacStaysAtStandardTierZero() {
+        var p = AdaptiveEffortPolicy()
+        // M4 Pro at 5K: even a dense 140 ms keyframe over 3,200 SBs (44 µs/SB) stays Tier 0,
+        // along with 16.5 ms GPU / 11 ms CPU full-screen inter frames.
+        p.observe(key: true, superblocks: 3200, codedShare: 1.0,
+                  timing: timing(analysis: 0.070, wall: 0.070), now: 0)
+        #expect(p.tier == 0)
+        #expect(p.profile == nil)
+        #expect(p.maxPendingFrames == 3)
+        for i in 1...40 {
+            p.observe(key: false, superblocks: 3600, codedShare: 0.95,
+                      timing: timing(analysis: 0.0156, closedLoop: 0.0104, filters: 0.001, filtersGPU: 0.0008, writer: 0.0078),
+                      now: Double(i) * 0.017)
+            #expect(p.tier == 0)
+            #expect(p.profile == nil)
+            #expect(p.maxPendingFrames == 3)
+        }
+    }
+
+    @Test func slowKeyFramesStepUpImmediately() {
+        // M1 at 1840×1190 (~150 ms keyframe) → Tier 1 immediately
+        var p1 = AdaptiveEffortPolicy()
+        p1.observe(key: true, superblocks: 551, codedShare: 1.0,
+                   timing: timing(analysis: 0.095, wall: 0.055), now: 1.0)
+        #expect(p1.tier == 1)
+        #expect(p1.profile == .fast)
+        #expect(p1.maxPendingFrames == 2)
+
+        // M1 at 3682×2380 (~400 ms keyframe) → Tier 2 immediately
+        var p2 = AdaptiveEffortPolicy()
+        p2.observe(key: true, superblocks: 2204, codedShare: 1.0,
+                   timing: timing(analysis: 0.260, wall: 0.140), now: 1.0)
+        #expect(p2.tier == 2)
+        #expect(p2.profile == .fastest)
+        #expect(p2.maxPendingFrames == 2)
+    }
+
+    @Test func sustainedSlowInterFramesStepUpAndDropPendingToOne() {
+        var p = AdaptiveEffortPolicy()
+        // One moderately slow frame (32 ms) doesn't flap yet
+        p.observeSubstantialInter(milliseconds: 32, now: 1.0)
+        #expect(p.tier == 0)
+        // Second consecutive slow frame steps to Tier 1 (maxPendingFrames → 2)
+        p.observeSubstantialInter(milliseconds: 32, now: 1.05)
+        #expect(p.tier == 1)
+        #expect(p.maxPendingFrames == 2)
+        // Sustained 60 ms frames raise EWMA past 42 ms and step to Tier 2
+        p.observeSubstantialInter(milliseconds: 60, now: 1.10)
+        p.observeSubstantialInter(milliseconds: 60, now: 1.15)
+        p.observeSubstantialInter(milliseconds: 60, now: 1.20)
+        #expect(p.tier == 2)
+        #expect(p.maxPendingFrames == 2)
+        // Severe overload (≥ 75 ms EWMA) drops pipeline depth to 1
+        for i in 0..<5 {
+            p.observeSubstantialInter(milliseconds: 95, now: 1.2 + Double(i) * 0.1)
+        }
+        #expect(p.tier == 2)
+        #expect(p.maxPendingFrames == 1)
+    }
+
+    @Test func quietUpdatesNeverResetSlowGPUTier() {
+        var p = AdaptiveEffortPolicy()
+        p.observeKey(milliseconds: 390, superblocks: 2204, now: 0)
+        #expect(p.tier == 2)
+        // 50 tiny blinking-caret frames (< 20 % and < 180 SBs) over 30 seconds must not step down
+        for i in 1...50 {
+            p.observe(key: false, superblocks: 2204, codedShare: 0.01,
+                      timing: timing(analysis: 0.002, closedLoop: 0.002, filters: 0.001, writer: 0.001),
+                      now: Double(i) * 0.6)
+        }
+        #expect(p.tier == 2)
+    }
+
+    @Test func subHalfScreenActiveWindowCountsAsSubstantial() {
+        var p = AdaptiveEffortPolicy()
+        // 2304×1536 window on 3682×2380 = ~864 coded SBs (~39 % < 50 %) taking 85 ms
+        p.observe(key: false, superblocks: 2204, codedShare: 0.39,
+                  timing: timing(analysis: 0.085, closedLoop: 0.045, filters: 0.005, writer: 0.010),
+                  now: 1.0)
+        #expect(p.tier == 2)
+        #expect(p.maxPendingFrames == 1)
+    }
+
+    @Test func recoveryRequiresHoldTimeAndConsecutiveFastFrames() {
+        var p = AdaptiveEffortPolicy()
+        p.observeKey(milliseconds: 300, superblocks: 2204, now: 0)
+        #expect(p.tier == 2)
+        // Fast frames BEFORE the 5 s hold window don't step down
+        for i in 1...12 {
+            p.observeSubstantialInter(milliseconds: 10, now: Double(i) * 0.3)  // up to 3.6 s
+        }
+        #expect(p.tier == 2)
+        // 8 consecutive fast substantial frames AFTER 5 s step 2 → 1 (not straight to 0)
+        for i in 0..<8 {
+            p.observeSubstantialInter(milliseconds: 10, now: 6.0 + Double(i) * 0.05)
+        }
+        #expect(p.tier == 1)
+        // Another hold window + 8 consecutive fast frames step 1 → 0
+        for i in 0..<8 {
+            p.observeSubstantialInter(milliseconds: 10, now: 12.0 + Double(i) * 0.05)
+        }
+        #expect(p.tier == 0)
+        #expect(p.maxPendingFrames == 3)
+    }
+
+    @Test func crossRegionSeedingFollowsPixelCount() {
+        var slow = AdaptiveEffortPolicy()
+        slow.observeKey(milliseconds: 400, superblocks: 2204, now: 1.0)
+        slow.observeSubstantialInter(milliseconds: 90, now: 1.1)
+        #expect(slow.tier == 2)
+
+        // Re-forming at the same resolution (3682×2380) inherits Tier 2 immediately
+        var same = AdaptiveEffortPolicy()
+        same.seed(from: slow, previousPixels: 3682 * 2380, newPixels: 3682 * 2380, now: 5.0)
+        #expect(same.tier == 2)
+
+        // Auto-scaling down to quarter pixels (1840×1190) starts in Tier 1 (learned pruning stays on!)
+        var halved = AdaptiveEffortPolicy()
+        halved.seed(from: slow, previousPixels: 3682 * 2380, newPixels: 1840 * 1190, now: 5.0)
+        #expect(halved.tier == 1)
+        #expect(halved.maxPendingFrames == 2)
+
+        // Tiny window (< 1/5 pixels) resets cleanly to Tier 0
+        var tiny = AdaptiveEffortPolicy()
+        tiny.seed(from: slow, previousPixels: 3682 * 2380, newPixels: 640 * 480, now: 5.0)
+        #expect(tiny.tier == 0)
+    }
+}

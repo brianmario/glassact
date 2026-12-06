@@ -59,6 +59,66 @@ struct Pool {
     workers: usize,
 }
 
+/// Performance CPU cores on heterogeneous Apple silicon (`hw.perflevel0.physicalcpu`), or the
+/// system's available parallelism elsewhere. Coarse tile-level loops (one task per tile, e.g. 8
+/// tiles on a 4P+4E M1) use this so slow Efficiency cores don't straggle a frame while P-cores sit
+/// idle.
+pub(crate) fn performance_parallelism() -> usize {
+    static CORES: OnceLock<usize> = OnceLock::new();
+    *CORES.get_or_init(|| {
+        let total = std::thread::available_parallelism().map_or(1, |n| n.get());
+        #[cfg(target_vendor = "apple")]
+        {
+            use core::ffi::{c_char, c_int, c_void};
+            unsafe extern "C" {
+                fn sysctlbyname(
+                    name: *const c_char,
+                    oldp: *mut c_void,
+                    oldlenp: *mut usize,
+                    newp: *mut c_void,
+                    newlen: usize,
+                ) -> c_int;
+            }
+            let mut count: i32 = 0;
+            let mut len = core::mem::size_of::<i32>();
+            // SAFETY: null-terminated ASCII sysctl name, valid writable `count`/`len` pointers,
+            // no write buffer (`newp` is null, `newlen` is 0).
+            let rc = unsafe {
+                sysctlbyname(
+                    c"hw.perflevel0.physicalcpu".as_ptr(),
+                    (&mut count as *mut i32).cast::<c_void>(),
+                    &mut len,
+                    core::ptr::null_mut(),
+                    0,
+                )
+            };
+            if rc == 0 && count > 0 {
+                return (count as usize).min(total);
+            }
+        }
+        total
+    })
+}
+
+/// Raises a worker thread's QoS class on Apple platforms so XNU schedules it on Performance cores
+/// and ramps CPU frequency for interactive frame bursts instead of parking it on E-cores.
+#[cfg(target_vendor = "apple")]
+fn set_worker_qos() {
+    use core::ffi::c_int;
+    // QOS_CLASS_USER_INTERACTIVE (<sys/qos.h>, macOS 10.10+ / iOS 8.0+)
+    const QOS_CLASS_USER_INTERACTIVE: u32 = 0x21;
+    unsafe extern "C" {
+        fn pthread_set_qos_class_self_np(qos_class: u32, relative_priority: c_int) -> c_int;
+    }
+    // SAFETY: standard Darwin pthread QoS API for the calling thread; no pointer arguments.
+    unsafe {
+        let _ = pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+    }
+}
+
+#[cfg(not(target_vendor = "apple"))]
+fn set_worker_qos() {}
+
 impl Pool {
     fn get() -> &'static Pool {
         static POOL: OnceLock<&'static Pool> = OnceLock::new();
@@ -86,6 +146,7 @@ impl Pool {
     }
 
     fn worker(&self) {
+        set_worker_qos();
         let mut jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             jobs.retain(|j| j.next.load(Ordering::Relaxed) < j.n);
@@ -205,5 +266,12 @@ mod tests {
         let mut v: Vec<u32> = (0..100).collect();
         each(&mut v, |x| *x *= 2);
         assert!(v.iter().enumerate().all(|(i, &x)| x == 2 * i as u32));
+    }
+
+    #[test]
+    fn performance_parallelism_is_bounded() {
+        let total = std::thread::available_parallelism().map_or(1, |n| n.get());
+        let perf = performance_parallelism();
+        assert!(perf >= 1 && perf <= total, "perf={perf}, total={total}");
     }
 }

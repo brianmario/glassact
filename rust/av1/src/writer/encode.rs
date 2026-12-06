@@ -82,6 +82,9 @@ pub struct Writer {
     seq: BitWriter,
     fh: BitWriter,
     threads: usize,
+    /// Coarse tile-level thread cap (P-cores on Apple silicon when `threads == 0`) so one-tile-per-
+    /// thread passes don't stall on Efficiency cores.
+    tile_threads: usize,
     /// the context tile's saved CDFs, as its worker leaves them (captured, CDFs)
     saved: Mutex<(bool, Box<FrameCdfs>)>,
     /// tiles by block count, for the context tile
@@ -1261,12 +1264,14 @@ impl Writer {
         Self::with_threads(0)
     }
 
-    /// A writer coding tiles on at most `threads` threads (0: the available parallelism).
+    /// A writer coding tiles on at most `threads` threads (0: the available parallelism for
+    /// fine-grained split work, P-cores for coarse tile-level passes).
     pub fn with_threads(threads: usize) -> Writer {
-        let threads = if threads == 0 {
-            std::thread::available_parallelism().map_or(1, |n| n.get())
+        let (threads, tile_threads) = if threads == 0 {
+            let total = std::thread::available_parallelism().map_or(1, |n| n.get());
+            (total, crate::pool::performance_parallelism().min(total))
         } else {
-            threads
+            (threads, threads)
         };
         Writer {
             workers: Vec::new(),
@@ -1288,6 +1293,7 @@ impl Writer {
             seq: BitWriter::default(),
             fh: BitWriter::default(),
             threads,
+            tile_threads,
         }
     }
 
@@ -1630,7 +1636,7 @@ impl Writer {
             }
         }
 
-        let nworkers = if ntiles > 1 { ncoded.min(self.threads).max(1) } else { 1 };
+        let nworkers = if ntiles > 1 { ncoded.min(self.tile_threads).max(1) } else { 1 };
         if self.workers.len() < nworkers {
             self.workers.resize_with(nworkers, Worker::default);
         }

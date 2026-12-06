@@ -66,6 +66,11 @@ public struct HostVideoEncoders {
         HybridRegionEncoder.prepare(done: done)
     }
 
+    /// Short GPU/compile summary once Glass Act's AV1 kernels are ready, for Host status logs.
+    public static var glassActReadinessSummary: String? {
+        HybridRegionEncoder.readinessSummary
+    }
+
     /// A region's encoder for a negotiated codec (the engine's `videoEncoderFactory`). Nil for a
     /// codec it doesn't run, and for Glass Act's AV1 until its kernels have compiled
     /// (`prepare`): the region then starts on the next codec, HEVC.

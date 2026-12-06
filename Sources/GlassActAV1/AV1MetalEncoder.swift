@@ -862,7 +862,18 @@ public final class AV1MetalEncoder: @unchecked Sendable {
             (self.shapeMask, self.eps, self.modeEps, self.preset, self.subpel) = (shapeMask, eps, modeEps, preset, subpel)
         }
     }
-    let recon: any MTLComputePipelineState
+    /// GPU closed-loop pipeline (`k_recon`), compiled lazily on first `AV1MetalEncoder.encode`
+    /// (`closedLoop: true`): `AV1HybridEncoder` runs the closed loop on the CPU and never uses it.
+    private var reconState: (any MTLComputePipelineState)?
+    func reconPipeline() throws -> any MTLComputePipelineState {
+        analysisLock.lock()
+        defer { analysisLock.unlock() }
+        if let p = reconState { return p }
+        guard let f = library.makeFunction(name: "k_recon") else { throw Failure.metal("no k_recon") }
+        let p = try Self.pipeline(f, threads: Self.reconThreads, device: device)
+        reconState = p
+        return p
+    }
     let mlStats: any MTLComputePipelineState, mlCell: any MTLComputePipelineState
     let mlTree: any MTLComputePipelineState, mlList: any MTLComputePipelineState, mlMode: any MTLComputePipelineState
     var params: GpParams
@@ -964,11 +975,12 @@ public final class AV1MetalEncoder: @unchecked Sendable {
         self.analysisUsesMatrixUnits = try Self.forwardMMAIsExact(device: device, library: library)
         self.forwardMatrices = try Self.makeForwardMatrices(device: device, library: library)
         self.leafRates = try Self.makeTable("k_leaf_rates", floats: 256 * 4096, device: device, library: library)
-        var inter: [Int: (pipeline: any MTLComputePipelineState, blocks: Int, threads: Int)] = [:]
-        // (k_inter's 16x16, 32x32 and 64x64 DCT_DCT on the matrix units where the analysis's are: `ga_mma`)
+        // Compile the fixed encoder pipelines in parallel across CPU cores (`MTLDevice` and
+        // `MTLLibrary` pipeline compilation is thread-safe and CPU-bound on cold caches).
         let interConstants = MTLFunctionConstantValues()
         var interMMA = analysisUsesMatrixUnits
         interConstants.setConstantValue(&interMMA, type: .bool, index: 1)
+        var interSpecs: [(bsize: Int, function: any MTLFunction, blocks: Int, threads: Int)] = []
         for (bsize, size) in Self.blockSizes.enumerated() where size.w >= 8 && size.h >= 8 {
             let prefix = "k_inter_\(size.w)x\(size.h)_w"  // as k_analysis's names
             guard let name = library.functionNames.first(where: { $0.hasPrefix(prefix) }) else { throw Failure.metal("no \(prefix)…") }
@@ -980,45 +992,47 @@ public final class AV1MetalEncoder: @unchecked Sendable {
             let function = try library.makeFunction(name: name, constantValues: interConstants)
             let perBlock = packed.count > 1 ? 32 : parts.count > 1 ? parts[1] : 32
             let blocks = packed.count > 1 ? warps * packed[1] : warps  // a threadgroup's
-            inter[bsize] = (try Self.pipeline(function, threads: warps * perBlock, device: device), blocks, warps * perBlock)
+            interSpecs.append((bsize, function, blocks, warps * perBlock))
         }
-        self.inter = inter
         // (k_me without its seed constant: k_me_seed is `motionSearch(seeded:)`'s)
         let meFunction = try library.makeFunction(name: "k_me", constantValues: MTLFunctionConstantValues())
-        guard let projFunction = library.makeFunction(name: "k_proj"),
-              let sumsFunction = library.makeFunction(name: "k_proj_sums")
-        else { throw Failure.metal("no k_me / k_proj") }
-        projectionSums = try Self.pipeline(sumsFunction, threads: 128, device: device)
-        motionSearch = try Self.pipeline(meFunction, threads: 128, device: device)
-        guard let sadFunction = library.makeFunction(name: "k_inter_sad") else { throw Failure.metal("no k_inter_sad") }
-        candidateSAD = try Self.pipeline(sadFunction, threads: 128, device: device)
-        projectionSearch = try Self.pipeline(projFunction, threads: 256, device: device)
-        guard let leafFunction = library.makeFunction(name: "k_leaf"),
-              let leafSmallFunction = library.makeFunction(name: "k_leaf_small"),
-              let leafScanFunction = library.makeFunction(name: "k_leaf_scan"),
-              let leafOutFunction = library.makeFunction(name: "k_leaf_out")
-        else { throw Failure.metal("no k_leaf") }
-        leafOut = try Self.pipeline(leafOutFunction, threads: 256, device: device)
-        guard let chroma420Function = library.makeFunction(name: "k_chroma420") else { throw Failure.metal("no k_chroma420") }
-        chroma420 = try Self.pipeline(chroma420Function, threads: 256, device: device)
-        leafScan = try Self.pipeline(leafScanFunction, threads: 1024, device: device)
-        leafSmall = try Self.pipeline(leafSmallFunction, threads: Self.leafSmallThreads, device: device)
-        leaf = try Self.pipeline(leafFunction, threads: Self.leafThreads, device: device)
-        let ml = try ["k_ml_stats", "k_ml_cell", "k_ml_tree", "k_ml_list", "k_ml_mode"].map { name in
-            guard let f = library.makeFunction(name: name) else { throw Failure.metal("no \(name)") }
-            return try Self.pipeline(f, threads: 64, device: device)
+        let namedSpecs: [(name: String, threads: Int)] = [
+            ("k_proj_sums", 128), ("k_inter_sad", 128), ("k_proj", 256),
+            ("k_leaf_out", 256), ("k_chroma420", 256), ("k_leaf_scan", 1024),
+            ("k_leaf_small", Self.leafSmallThreads), ("k_leaf", Self.leafThreads),
+            ("k_ml_stats", 64), ("k_ml_cell", 64), ("k_ml_tree", 64), ("k_ml_list", 64), ("k_ml_mode", 64),
+            ("k_dp", 128),
+        ]
+        var coreJobs: [(function: any MTLFunction, threads: Int)] = interSpecs.map { ($0.function, $0.threads) }
+        coreJobs.append((meFunction, 128))
+        for spec in namedSpecs {
+            guard let f = library.makeFunction(name: spec.name) else { throw Failure.metal("no \(spec.name)") }
+            coreJobs.append((f, spec.threads))
         }
-        (mlStats, mlCell, mlTree, mlList, mlMode) = (ml[0], ml[1], ml[2], ml[3], ml[4])
-        guard let dpFunction = library.makeFunction(name: "k_dp"),
-              let reconFunction = library.makeFunction(name: "k_recon")
-        else { throw Failure.metal("no k_dp / k_recon") }
-        dp = try Self.pipeline(dpFunction, threads: 128, device: device)
-        recon = try Self.pipeline(reconFunction, threads: Self.reconThreads, device: device)
+        guard library.makeFunction(name: "k_recon") != nil else { throw Failure.metal("no k_recon") }
+        let built = try Self.compilePipelines(coreJobs, device: device)
+        var inter: [Int: (pipeline: any MTLComputePipelineState, blocks: Int, threads: Int)] = [:]
+        for (i, spec) in interSpecs.enumerated() {
+            inter[spec.bsize] = (built[i], spec.blocks, spec.threads)
+        }
+        self.inter = inter
+        let base = interSpecs.count
+        motionSearch = built[base]
+        projectionSums = built[base + 1]
+        candidateSAD = built[base + 2]
+        projectionSearch = built[base + 3]
+        leafOut = built[base + 4]
+        chroma420 = built[base + 5]
+        leafScan = built[base + 6]
+        leafSmall = built[base + 7]
+        leaf = built[base + 8]
+        (mlStats, mlCell, mlTree, mlList, mlMode) = (built[base + 9], built[base + 10], built[base + 11], built[base + 12], built[base + 13])
+        dp = built[base + 14]
         params = Self.defaultParams()
     }
 
     /// The analysis kernels, general or at the fixed settings (`analysisSets`), compiled the first
-    /// time they're asked for.
+    /// time they're asked for (in parallel across CPU cores).
     func analysisKernels(fixed: Bool) throws -> AnalysisKernels {
         analysisLock.lock()
         defer { analysisLock.unlock() }
@@ -1028,7 +1042,7 @@ public final class AV1MetalEncoder: @unchecked Sendable {
         values.setConstantValue(&value, type: .bool, index: 0)
         var mma = analysisUsesMatrixUnits
         values.setConstantValue(&mma, type: .bool, index: 1)
-        var simd: [Int: (pipeline: any MTLComputePipelineState, warps: Int, threads: Int)] = [:]
+        var simdSpecs: [(bsize: Int, function: any MTLFunction, warps: Int, threads: Int)] = []
         for (bsize, size) in Self.blockSizes.enumerated() where size.w > 0 {
             // k_analysis_<W>x<H>_w<NW>: NW blocks a threadgroup, a SIMD-group each; or _w1t<NT>: a
             // block a threadgroup, on NT threads
@@ -1038,16 +1052,55 @@ public final class AV1MetalEncoder: @unchecked Sendable {
             guard let warps = parts.first else { throw Failure.metal("no \(prefix)…") }
             let function = try library.makeFunction(name: name, constantValues: values)
             let perBlock = parts.count > 1 ? parts[1] : 32
-            simd[bsize] = (try Self.pipeline(function, threads: warps * perBlock, device: device), warps, warps * perBlock)
+            simdSpecs.append((bsize, function, warps, warps * perBlock))
         }
-        var small: [Int: any MTLComputePipelineState] = [:]
+        var smallSpecs: [(bsize: Int, function: any MTLFunction)] = []
         for (bsize, size) in Self.blockSizes.enumerated() where size.w > 0 && size.w * size.h <= Self.smallMaxPixels {
             let function = try library.makeFunction(name: "k_analysis_small_\(size.w)x\(size.h)", constantValues: values)
-            small[bsize] = try Self.pipeline(function, threads: Self.smallThreads, device: device)
+            smallSpecs.append((bsize, function))
+        }
+        let jobs: [(function: any MTLFunction, threads: Int)] =
+            simdSpecs.map { ($0.function, $0.threads) } + smallSpecs.map { ($0.function, Self.smallThreads) }
+        let built = try Self.compilePipelines(jobs, device: device)
+        var simd: [Int: (pipeline: any MTLComputePipelineState, warps: Int, threads: Int)] = [:]
+        for (i, spec) in simdSpecs.enumerated() {
+            simd[spec.bsize] = (built[i], spec.warps, spec.threads)
+        }
+        var small: [Int: any MTLComputePipelineState] = [:]
+        for (i, spec) in smallSpecs.enumerated() {
+            small[spec.bsize] = built[simdSpecs.count + i]
         }
         let kernels = AnalysisKernels(simd: simd, small: small)
         analysisSets[fixed ? 1 : 0] = kernels
         return kernels
+    }
+
+    /// Compiles compute pipelines in parallel across CPU cores (preserving order).
+    static func compilePipelines(_ jobs: [(function: any MTLFunction, threads: Int)],
+                                 device: any MTLDevice) throws -> [any MTLComputePipelineState] {
+        guard jobs.count > 1 else {
+            return try jobs.map { try Self.pipeline($0.function, threads: $0.threads, device: device) }
+        }
+        final class Box: @unchecked Sendable {
+            let device: any MTLDevice
+            let jobs: [(function: any MTLFunction, threads: Int)]
+            let lock = NSLock()
+            var results: [Result<any MTLComputePipelineState, any Error>?]
+            init(device: any MTLDevice, jobs: [(function: any MTLFunction, threads: Int)]) {
+                self.device = device
+                self.jobs = jobs
+                self.results = Array(repeating: nil, count: jobs.count)
+            }
+        }
+        let box = Box(device: device, jobs: jobs)
+        DispatchQueue.concurrentPerform(iterations: jobs.count) { i in
+            let job = box.jobs[i]
+            let r = Result<any MTLComputePipelineState, any Error> {
+                try Self.pipeline(job.function, threads: job.threads, device: box.device)
+            }
+            box.lock.withLock { box.results[i] = r }
+        }
+        return try box.results.map { try $0!.get() }
     }
 
     /// A pipeline compiled for exactly the threads its threadgroups have: the
@@ -1255,10 +1308,22 @@ public final class AV1MetalEncoder: @unchecked Sendable {
                                motion: [Int32]? = nil, sbQindex: [UInt8]? = nil, after gateValue: UInt64 = 0,
                                newPicture: NewPictureAnalysis? = nil, shapes: Int32? = nil,
                                removesShapes: Int32 = 0, chroma444: Bool = false,
-                               source: SourceChange? = nil) throws -> PendingPartition {
+                               source: SourceChange? = nil,
+                               applyNewPictureAlways: Bool = false,
+                               learnedPruneMinSuperblocks: Int? = nil,
+                               learnedPruneOverShare: Double? = nil,
+                               learnedPruneMinCoded: Int? = nil,
+                               angleDeltasUpToShare: Double? = nil,
+                               interGateOverShare: Double? = nil) throws -> PendingPartition {
         let run = try Run(encoder: self, y: y, u: u, v: v, width: width, height: height, qindex: qindex, closedLoop: false,
                           skip: skip, motion: motion, sbQindex: sbQindex, newPicture: newPicture, shapes: shapes,
-                          removesShapes: removesShapes, chroma444: chroma444, source: source)
+                          removesShapes: removesShapes, chroma444: chroma444, source: source,
+                          applyNewPictureAlways: applyNewPictureAlways,
+                          learnedPruneMinSuperblocks: learnedPruneMinSuperblocks,
+                          learnedPruneOverShare: learnedPruneOverShare,
+                          learnedPruneMinCoded: learnedPruneMinCoded,
+                          angleDeltasUpToShare: angleDeltasUpToShare,
+                          interGateOverShare: interGateOverShare)
         run.gateValue = gateValue
         return PendingPartition(run: run, commands: try run.execute(closedLoop: false, wait: false))
     }
@@ -1314,8 +1379,15 @@ public final class AV1MetalEncoder: @unchecked Sendable {
         let skipped: [UInt8]?
         /// Its motion search reads the picture before's seeds (GpImage.meSeedIn).
         var seedsMotion = false
-        /// A mostly-new inter frame's cheaper analysis (`beginPartition(newPicture:)`), or nil.
+        /// A mostly-new inter frame's (or fast key frame's) cheaper analysis (`beginPartition(newPicture:)`), or nil.
         let newPictureAnalysis: NewPictureAnalysis?
+        /// True when `newPictureAnalysis` was forced on for this picture (fast key frame or `minCoded` inter frame).
+        let applyNewPictureAlways: Bool
+        /// Per-picture threshold overrides (defaulting to the encoder's properties).
+        let effectiveAngleDeltasUpToShare: Double
+        let effectiveInterGateOverShare: Double
+        /// Shape mask resolved in `init` so `execute` always agrees with the allocated grids.
+        let resolvedShapeMask: Int32
         /// The shapes this picture's analysis tries in place of every other rule's
         /// (`beginPartition(shapes:)`), or nil.
         let shapesOverride: Int32?
@@ -1358,11 +1430,20 @@ public final class AV1MetalEncoder: @unchecked Sendable {
              width: Int, height: Int, qindex: Int, closedLoop: Bool = true, skip: [UInt8]? = nil,
              motion: [Int32]? = nil, sbQindex: [UInt8]? = nil, newPicture: NewPictureAnalysis? = nil,
              shapes: Int32? = nil, removesShapes: Int32 = 0, chroma444: Bool = false,
-             source sourceChange: SourceChange? = nil) throws {
+             source sourceChange: SourceChange? = nil,
+             applyNewPictureAlways: Bool = false,
+             learnedPruneMinSuperblocks: Int? = nil,
+             learnedPruneOverShare: Double? = nil,
+             learnedPruneMinCoded: Int? = nil,
+             angleDeltasUpToShare: Double? = nil,
+             interGateOverShare: Double? = nil) throws {
             // (the GPU's closed loop codes 4:2:0)
             guard !(chroma444 && closedLoop) else { throw Failure.metal("the GPU's closed loop is 4:2:0 only") }
             self.encoder = encoder
             self.chroma444 = chroma444
+            self.applyNewPictureAlways = applyNewPictureAlways
+            self.effectiveAngleDeltasUpToShare = angleDeltasUpToShare ?? encoder.angleDeltasUpToShare
+            self.effectiveInterGateOverShare = interGateOverShare ?? encoder.interGateOverShare
             shapesOverride = shapes
             shapesRemoved = removesShapes
             encoder.runCount += 1
@@ -1371,9 +1452,14 @@ public final class AV1MetalEncoder: @unchecked Sendable {
             self.height = height
             self.qindex = qindex
             skipped = skip
-            // (an inter frame's that codes more than `interGateOverShare` of its superblocks)
-            newPictureAnalysis = skip.flatMap { m in
-                Double(m.count(where: { $0 == 0 })) > encoder.interGateOverShare * Double(max(1, m.count)) ? newPicture : nil
+            if applyNewPictureAlways {
+                newPictureAnalysis = newPicture
+            } else {
+                // (an inter frame's that codes more than `interGateOverShare` of its superblocks)
+                let gateShare = effectiveInterGateOverShare
+                newPictureAnalysis = skip.flatMap { m in
+                    Double(m.count(where: { $0 == 0 })) > gateShare * Double(max(1, m.count)) ? newPicture : nil
+                }
             }
             miCols = 2 * ((width + 7) >> 3)
             miRows = 2 * ((height + 7) >> 3)
@@ -1491,9 +1577,11 @@ public final class AV1MetalEncoder: @unchecked Sendable {
             // learned pruning: in a picture that codes enough of itself (key frames: all)
             let codedSBs = skip.map { m in m.count(where: { $0 == 0 }) } ?? sbCols * sbRows
             let coded = Double(codedSBs) / Double(max(1, skip?.count ?? sbCols * sbRows))
+            let mlMinSB = learnedPruneMinSuperblocks ?? encoder.learnedPruneMinSuperblocks
             if let lp = encoder.learnedPrune, encoder.mlWeights != nil,
-               coded > lp.overShare || lp.minCoded.map({ codedSBs >= $0 }) == true,
-               sbCols * sbRows >= encoder.learnedPruneMinSuperblocks {
+               coded > (learnedPruneOverShare ?? lp.overShare)
+                   || (learnedPruneMinCoded ?? lp.minCoded).map({ codedSBs >= $0 }) == true,
+               sbCols * sbRows >= mlMinSB {
                 let mask = try kept(0, aw / 8 * (ah / 8) * 4)
                 mlMask = mask
                 image.mlSkip = AV1MetalEncoder.address(mask)
@@ -1549,11 +1637,18 @@ public final class AV1MetalEncoder: @unchecked Sendable {
             }
             // analysis grids: every enabled shape over the coded area (inter frames': interPreset's)
             let newPictureMask = newPictureAnalysis?.shapeMask ?? encoder.newPictureShapeMask
-            let newPicture = skipped != nil && newPictureMask != nil
-                && Double(skipped?.count(where: { $0 == 0 }) ?? 1) > encoder.interGateOverShare * Double(max(1, skipped?.count ?? 1))
-            let shapeMask = (shapesOverride ?? (newPicture ? newPictureMask!
+            let useNewPictureMask: Bool
+            if skipped != nil {
+                useNewPictureMask = newPictureMask != nil
+                    && (applyNewPictureAlways
+                        || Double(codedSBs) > effectiveInterGateOverShare * Double(max(1, skipped?.count ?? 1)))
+            } else {
+                useNewPictureMask = applyNewPictureAlways && newPictureAnalysis?.shapeMask != nil
+            }
+            let shapeMask = (shapesOverride ?? (useNewPictureMask ? newPictureMask!
                 : last != nil ? encoder.interPreset.map { AV1MetalEncoder.params(for: $0).shapeMask } ?? encoder.params.shapeMask
                 : encoder.params.shapeMask)) & ~shapesRemoved
+            resolvedShapeMask = shapeMask
             var nbx = [Int32](repeating: 0, count: Int(GP_NSHAPES)), nby = nbx
             var shOff = [UInt32](repeating: 0, count: Int(GP_NSHAPES))
             var blkTotal: UInt32 = 0
@@ -1581,7 +1676,10 @@ public final class AV1MetalEncoder: @unchecked Sendable {
                 if let seeding = encoder.motionSeed {
                     let out = try make((aw / 16) * (ah / 16) * 8)
                     image.meSeedOut = AV1MetalEncoder.address(out)
-                    let mostlyNew = skip.map { m in Double(m.count(where: { $0 == 0 })) > encoder.interGateOverShare * Double(max(1, m.count)) } ?? false
+                    let gateShare = effectiveInterGateOverShare
+                    let mostlyNew = skip.map { m in
+                        applyNewPictureAlways || Double(m.count(where: { $0 == 0 })) > gateShare * Double(max(1, m.count))
+                    } ?? false
                     if let prev = encoder.lastMotionSeed, prev.buffer.length == out.length,
                        !seeding.runsOnly || (mostlyNew && prev.newPicture) {
                         made.append(prev.buffer)
@@ -1744,15 +1842,10 @@ public final class AV1MetalEncoder: @unchecked Sendable {
             params.pruneVar = mlMask != nil ? 0 : encoder.busyBlockPrune
             // the share of the picture coded (not copied): the same with kept analysis as without
             let codedShare = skipped.map { m in Double(m.count(where: { $0 == 0 })) / Double(max(1, m.count)) } ?? 1
-            if !encoder.searchesAngleDeltas || codedShare > encoder.angleDeltasUpToShare { params.deltas = 0; params.uvDeltas = 0 }
-            // (an inter frame has copies decided, with or without a motion search)
-            if skipped != nil, codedShare > encoder.interGateOverShare, let m = newPictureAnalysis?.shapeMask ?? encoder.newPictureShapeMask {
-                params.shapeMask = m
-            }
-            if let m = shapesOverride { params.shapeMask = m }
-            params.shapeMask &= ~shapesRemoved
+            if !encoder.searchesAngleDeltas || codedShare > effectiveAngleDeltasUpToShare { params.deltas = 0; params.uvDeltas = 0 }
+            params.shapeMask = resolvedShapeMask
             // the inter gate where most of the picture is new (a switch of Spaces, apps or windows)
-            params.interGate = codedShare > encoder.interGateOverShare ? encoder.interGate : 0
+            params.interGate = (applyNewPictureAlways || codedShare > effectiveInterGateOverShare) ? encoder.interGate : 0
             params.leafTxSearch = Int32(encoder.leafTxSearchPixels)
             params.leafChromaAngled = encoder.leafChromaAngledModes ? 1 : 0
             params.meSubpel = newPictureAnalysis?.subpel ?? encoder.searchesSubpelMotion ? 1 : 0
@@ -1825,7 +1918,7 @@ public final class AV1MetalEncoder: @unchecked Sendable {
             // in an inter frame, not those of 64 samples and up (below), but those up to 128 (8x8, 8x16,
             // 16x8) where most of the picture is new, which few blocks skip the intra search of (5K:
             // 8x8 3.2 -> 2.0 ms; photos' 8x16 and 16x8 5.3 -> 3.6)
-            let newPicture = isInter && codedShare > encoder.interGateOverShare
+            let newPicture = isInter && (applyNewPictureAlways || codedShare > effectiveInterGateOverShare)
             func takesSIMDGroup(_ size: (w: Int, h: Int), _ n: Int) -> Bool {
                 isInter && (n < 4096 || (size.w * size.h >= 64 && !(newPicture && size.w * size.h <= 128)))
             }
@@ -2052,7 +2145,7 @@ public final class AV1MetalEncoder: @unchecked Sendable {
             }
             if closedLoop {
                 e = try open()
-                e.setComputePipelineState(encoder.recon)
+                e.setComputePipelineState(try encoder.reconPipeline())
                 for step in steps {
                     e.memoryBarrier(scope: .buffers)
                     e.setBytes(step, length: step.count * 4, index: 2)
