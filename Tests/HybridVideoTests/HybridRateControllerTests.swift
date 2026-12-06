@@ -1,6 +1,6 @@
 import Foundation
 import GlassActAV1
-import GlassActHybridVideo
+@testable import GlassActHybridVideo
 import Testing
 
 /// The hybrid's rate controller against synthetic encoders: a picture's true cost is
@@ -287,5 +287,34 @@ struct HybridRateControllerTests {
         for r in 0..<(h / 2) { for c in 0..<(w / 2) { checkerC[r * (w / 2) + c] = (r + c) & 1 == 0 ? 118 : 138 } }
         let colorful = AV1HybridEncoder.Picture(y: flatY, u: checkerC, v: checkerC, width: w, height: h)
         #expect(abs(colorful.keyComplexity - 0.75 * (20.0 + 20.0)) < 1e-6)
+    }
+
+    /// Link-adaptive `targetPercent`: stays at 40 % on thin links (≤ 3.5 Mbit/s cap),
+    /// ramps linearly to 70 % at ≥ 10 Mbit/s or uncapped, and yields to explicit overrides
+    /// and `smoothMotion`.
+    @Test func adaptiveTargetPercentFollowsLinkCap() {
+        #expect(HybridRegionEncoder.adaptiveTargetPercent(forCap: 1_500_000) == 40)
+        #expect(HybridRegionEncoder.adaptiveTargetPercent(forCap: 3_000_000) == 40)
+        #expect(HybridRegionEncoder.adaptiveTargetPercent(forCap: 3_500_000) == 40)
+        #expect(HybridRegionEncoder.adaptiveTargetPercent(forCap: 6_750_000) == 55)
+        #expect(HybridRegionEncoder.adaptiveTargetPercent(forCap: 10_000_000) == 70)
+        #expect(HybridRegionEncoder.adaptiveTargetPercent(forCap: 20_000_000) == 70)
+        #expect(HybridRegionEncoder.adaptiveTargetPercent(forCap: nil) == 70)
+
+        let encoder = HybridRegionEncoder(callbackQueue: DispatchQueue(label: "test.aim"))
+        // Uncapped default (baseBitrate 20 Mbit/s → 70 % = 14 Mbit/s).
+        #expect(encoder.aimedBitrate == 14_000_000)
+        // Thin-link cap (3 Mbit/s → 40 % = 1.2 Mbit/s).
+        encoder.setBitrateCap(3_000_000)
+        #expect(encoder.aimedBitrate == 1_200_000)
+        // Midpoint cap (6.75 Mbit/s → 55 %).
+        encoder.setBitrateCap(6_750_000)
+        #expect(encoder.aimedBitrate == 6_750_000 * 55 / 100)
+        // Explicit override wins over adaptive ramp.
+        encoder.targetPercent = 50
+        #expect(encoder.aimedBitrate == 6_750_000 * 50 / 100)
+        // Smooth motion takes precedence over both.
+        encoder.setSmoothMotion(true)
+        #expect(encoder.aimedBitrate == 6_750_000 * encoder.smoothTargetPercent / 100)
     }
 }

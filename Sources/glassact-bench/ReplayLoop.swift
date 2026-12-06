@@ -128,7 +128,7 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
         guard let colour = I420Converter.Colour(rawValue: opts.string("hybrid-colour") ?? "bt709Full") else {
             throw BenchError("--hybrid-colour: \(I420Converter.Colour.allCases.map(\.rawValue).joined(separator: ", "))")
         }
-        let targetPct = opts.int("av1-target-pct", 40)
+        let targetPct: Int? = opts.has("av1-target-pct") ? opts.int("av1-target-pct", 40) : nil
         let qmax = opts.has("av1-qmax") ? opts.int("av1-qmax", 42) : nil
         let keyBudgetMS = opts.int("hybrid-key-ms", 0), minQ = opts.int("hybrid-min-qindex", -1)
         let keyLinkMS = opts.int("hybrid-key-link-ms", 0)

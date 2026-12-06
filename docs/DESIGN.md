@@ -546,9 +546,16 @@ tiles (repaint and carry). On the first tick after connect it is every tile.
 - A rotor varies the starting tile from tick to tick.
 
 **6. Per-tile codec choice** (`PayloadEncodeJob`, parallel; smallest wins):
-- RAW, LZ4 and LZBITMAP are always tried.
+- RAW and LZ4 are always tried.
+- **LZBITMAP** is tried on tiles that are *not* probing VP8L (tiles in VP8L
+  positional backoff or on large CPU-only ticks above the 320-tile limit) —
+  with `rust/webp` Pass 2 + Metal VP8L, skipping redundant LZBITMAP on
+  VP8L-probed tiles cuts total tile encode CPU by ~21–48 % for ~0–0.4 % bytes.
 - **VP8L** is tried only:
-  - on ticks of ≤ 320 tiles (4096 while draining a settle);
+  - on ticks of ≤ 320 tiles on CPU-only / Intel hosts, widening to 4096 while
+    draining a settle — and widening to 4096 on active bursts too on
+    Apple-silicon macOS Hosts when `MetalVP8LTileEncoder` is active (no
+    explicit `vp8lEffort` override);
   - and when the tile's position isn't in VP8L backoff. That backoff is a
     per-position memory of losses: 8 ticks, doubling up to 64.
   - Effort is 4 on ticks of ≤ 32 tiles and 1 above that.
@@ -558,10 +565,12 @@ tiles (repaint and carry). On the first tick after connect it is every tile.
     `MetalVP8LTileEncoder` (3-pass MSL 3.1 compute pipeline, ≤ 4.6 KB
     threadgroup SRAM, 3-bucket worklist compaction, zero-copy `bytesNoCopy` on
     page-aligned capture buffers, grow-only GPU buffers per `INV-7`),
-    overlapping GPU VP8L with CPU `extract + LZ4 + LZBITMAP + DELTA`. Partial
-    edge tiles and DELTA sub-rects remain on CPU `rust/webp`. Both encoders
-    emit standard RFC 9649 `exact = 1` bitstreams and must be kept in sync
-    whenever VP8L tile framing or transform behaviour changes.
+    overlapping GPU VP8L with CPU `extract + LZ4 + DELTA` (plus LZBITMAP on
+    backoff-skipped tiles). Partial edge tiles and DELTA sub-rects remain on
+    CPU `rust/webp`, with sub-rect VP8L strictly bounded by
+    `deltaWebpPixelBudgetPerWorker` on bursts past 320 tiles or Metal tiles.
+    Both encoders emit standard RFC 9649 `exact = 1` bitstreams and must be
+    kept in sync whenever VP8L tile framing or transform behaviour changes.
 - **DELTA** is tried only on settled tiles (§4.8), and it must strictly beat the
   best full-tile result.
 - **CACHE** applies to full 64×64 tiles only:
@@ -783,11 +792,13 @@ first negotiated codec whose encoder starts; START carries its id.
   encoded and it doesn't dissolve, so resuming continues it.
 
 **AV1 encoder** (`HybridRegionEncoder`, Glass Act's own: the Metal kernels
-and the Rust closed loop, `GlassActHybridVideo`). It aims where libaom
-aimed, so the two compare at equal targets: 40 % of the same base bitrate
-and link cap as HEVC (60 % under smooth motion), the same quality ladder,
-the frame-QP ceiling mapped to libaom's quantizer scale and on to qindex
-(34 → 42 → 168; smooth motion's ceiling quantizer 60, qindex 240).
+and the Rust closed loop, `GlassActHybridVideo`). It aims at a link-adaptive
+share of the same base bitrate and link cap as HEVC: 40 % at ≤ 3.5 Mbit/s cap
+(keeping bursts tight on thin links where 40 % delivers more frames), ramping
+linearly to 70 % at ≥ 10 Mbit/s or uncapped (so fast Wi-Fi / LAN isn't pinned
+at 8 Mbit/s = 40 % of the 20 Mbit/s base; 60 % under smooth motion), the same
+quality ladder, the frame-QP ceiling mapped to libaom's quantizer scale and on
+to qindex (34 → 42 → 168; smooth motion's ceiling quantizer 60, qindex 240).
 `HybridRateController` picks each picture's qindex, budgeting by capture
 time; a key frame may spend 2.5 s of the aim and at most 1 s of the link,
 with its base cost predicted from the picture's spatial complexity
@@ -915,9 +926,9 @@ serviced tick, even if the region didn't change.
 
 ### 4.7 Lossless keyframes (`HostEngine+Keyframes`, `KeyframeApplier`)
 
-**Encoding:** a rect is encoded as 8 parallel VP8L stripes (≤ 7 MB) and sent as
-KEYFRAME on the reliable video stream. The covered tiles go in flight under
-the keyframe's seq.
+**Encoding:** a rect is encoded as 8 parallel VP8L stripes (≤ 7 MB; effort 0
+at ≥ 1.8 MB/s send rate, effort 1 below) and sent as KEYFRAME on the reliable
+video stream. The covered tiles go in flight under the keyframe's seq.
 
 **Applying:**
 - The viewer applies the keyframe tile by tile under LWW, advances `tileSeq`

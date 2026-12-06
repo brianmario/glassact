@@ -11,12 +11,13 @@ import QuartzCore
 /// contract `AOMRegionEncoder` keeps: the Host's AV1 (`HostVideoEncoders`), and the bench's
 /// `replay --video hybrid`.
 ///
-/// - **Aim**: where libaom aims, so the two compare at equal targets: `targetPercent` (40 %) of the
-///   same base bitrate (`AOMRegionEncoder.baseBitrate`), quality ladder and link cap
-///   (`AOMRegionEncoder.target`), `smoothTargetPercent` (60 %) under smooth motion; the frame-QP
-///   ceiling mapped to libaom's quantizer scale and on to qindex (34 → 42 → 168), the smooth
-///   ceiling quantizer 60 (qindex 240). `HybridRateController` turns that into each picture's
-///   qindex, budgeting by the pictures' capture times.
+/// - **Aim**: link-adaptive share of `AOMRegionEncoder.baseBitrate`, quality ladder and link cap
+///   (`AOMRegionEncoder.target`): 40 % at ≤ 3.5 Mbit/s cap (keeping bursts small on thin links,
+///   where 40 % delivers more frames), ramping linearly to 70 % at ≥ 10 Mbit/s or uncapped (so
+///   fast Wi-Fi / LAN is not pinned at 8 Mbit/s = 40 % of the 20 Mbit/s base); `smoothTargetPercent`
+///   (60 %) under smooth motion. The frame-QP ceiling maps to libaom's quantizer scale and on to
+///   qindex (34 → 42 → 168), the smooth ceiling quantizer 60 (qindex 240). `HybridRateController`
+///   turns that into each picture's qindex, budgeting by the pictures' capture times.
 /// - **Pipeline**: BGRA → I420 on the caller's queue (`I420Converter`, full range BT.709: what the
 ///   Viewer's decoder makes of the encoder's sequence header), or with `chroma444` → planar 4:4:4
 ///   (`YCbCr444Converter`, full range BT.709, as the High-profile stream's header signals), then
@@ -69,11 +70,17 @@ public final class HybridRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
     public static var isReady: Bool { Shared.preparation.isReady }
     public var codecID: UInt8 { VideoCodec.av1 }
 
-    /// Experiments (the bench), as `AOMRegionEncoder`'s: the share of the target and the link cap
-    /// aimed at, and under smooth motion, its aim and quantizer ceiling (libaom's scale).
-    public var targetPercent = 40
+    /// Fixed aim override (percent of target and link cap) for bench experiments (`--av1-target-pct`);
+    /// `nil` (default) uses `adaptiveTargetPercent(forCap:)`: 40 % at ≤ 3.5 Mbit/s cap, ramping
+    /// linearly to 70 % at ≥ 10 Mbit/s or uncapped. Under smooth motion, `smoothTargetPercent` and
+    /// `smoothQuantizerCeiling` take precedence.
+    public var targetPercent: Int?
     public var smoothTargetPercent = 60
     public var smoothQuantizerCeiling = 60
+    public static let lowLinkTargetPercent = 40
+    public static let highLinkTargetPercent = 70
+    public static let lowLinkCapBps = 3_500_000
+    public static let highLinkCapBps = 10_000_000
     /// Experiment: libaom's quantizer ceiling (0–63) instead of the frame-QP mapping; nil = the mapping.
     public var quantizerCeiling: Int?
     /// Experiments: the controller's key frame budget, qindex floor and complexity prior (nil: its defaults).
@@ -347,10 +354,28 @@ public final class HybridRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
 
     // MARK: - Rate
 
-    /// What the controller aims at: the target's share, as libaom aims.
+    /// Link-adaptive target percentage: 40 % on thin links (≤ 3.5 Mbit/s cap, where tighter
+    /// bursts deliver more frames) ramping linearly to 70 % at ≥ 10 Mbit/s or uncapped (so
+    /// fast Wi-Fi / LAN isn't capped at 8 Mbit/s = 40 % of the 20 Mbit/s base).
+    public static func adaptiveTargetPercent(forCap bitrateCap: Int?) -> Int {
+        guard let cap = bitrateCap else { return highLinkTargetPercent }
+        if cap <= lowLinkCapBps { return lowLinkTargetPercent }
+        if cap >= highLinkCapBps { return highLinkTargetPercent }
+        let span = highLinkCapBps - lowLinkCapBps
+        let delta = highLinkTargetPercent - lowLinkTargetPercent
+        return lowLinkTargetPercent + (cap - lowLinkCapBps) * delta / span
+    }
+
+    var effectiveTargetPercent: Int {
+        if smoothMotion { return smoothTargetPercent }
+        if let fixed = targetPercent { return fixed }
+        return Self.adaptiveTargetPercent(forCap: bitrateCap)
+    }
+
+    /// What the controller aims at: the target's share.
     var aimedBitrate: Int {
         AOMRegionEncoder.target(base: baseBitrate, level: qualityLevel, cap: bitrateCap)
-            * (smoothMotion ? smoothTargetPercent : targetPercent) / 100
+            * effectiveTargetPercent / 100
     }
 
     /// The final qindex's ceiling: libaom's quantizer ceiling, on the qindex scale.
