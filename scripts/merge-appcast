@@ -71,7 +71,10 @@ def merge(stable_path: Path | None, prerelease_path: Path | None, channel_name: 
     prerelease_items: list[ET.Element] = []
 
     if stable_path is not None:
-        title, stable_items = parse_feed(stable_path)
+        title, raw_stable = parse_feed(stable_path)
+        # Filter to default-channel items only so re-merging an already-combined
+        # stable release asset (carrying a prior prerelease item) is idempotent.
+        stable_items = [item for item in raw_stable if item.find(SPARKLE_CHANNEL) is None]
         for item in stable_items:
             set_channel(item, None)
 

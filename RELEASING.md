@@ -60,10 +60,13 @@ hasn't merged yet, or a Mac no one has tested on.
    `<sparkle:channel>prerelease</sparkle:channel>`. Edit its notes and publish
    it; it stays a pre-release.
 4. Publishing triggers `.github/workflows/appcast.yml` (`scripts/merge-appcast`),
-   which updates `host-appcast.xml` and `viewer-appcast.xml` on the `appcast`
-   branch with the newest published stable release (default channel) plus the
-   newest published pre-release (`prerelease` channel, when newer than stable).
-   Drafts never appear until published.
+   which updates `host-appcast.xml` and `viewer-appcast.xml` on the latest
+   stable release (read via `/releases/latest/download/*-appcast.xml` with
+   `cache-control: no-cache`, avoiding `raw.githubusercontent.com`'s 5-minute
+   CDN cache) as well as the legacy `appcast` branch (for `26.12.1`–`26.12.4`
+   builds), combining the newest published stable release (default channel)
+   plus the newest published pre-release (`prerelease` channel, when newer
+   than stable). Drafts never appear until published.
 5. Check that stable users still see only the full release:
    ```sh
    gh api repos/brianmario/glassact/releases/latest --jq .tag_name
@@ -91,7 +94,7 @@ Each release attaches:
 | file | what |
 |---|---|
 | `Glass-Act-Host-YY.M.N.zip`, `Glass-Act-Viewer-YY.M.N.zip` | the notarized, stapled apps (universal) |
-| `host-appcast.xml`, `viewer-appcast.xml` | each app's signed Sparkle appcast (also merged into the `appcast` branch on publish) |
+| `host-appcast.xml`, `viewer-appcast.xml` | each app's signed Sparkle appcast (read via `/releases/latest/download/`; merged with active pre-releases and mirrored to the legacy `appcast` branch on publish) |
 | `glassact-cli-YY.M.N.zip` | the `glassact` CLI, universal, Developer ID–signed and notarized |
 | `Glass-Act-Host-YY.M.N-dSYMs.zip`, `Glass-Act-Viewer-YY.M.N-dSYMs.zip` | symbols, to turn crash reports into function names |
 | `SHA256SUMS` | checksums of the zips |
@@ -99,10 +102,11 @@ Each release attaches:
 File names have no spaces: GitHub renames those in release assets, and the
 appcasts link to the zips by name.
 
-**Updates go out when you publish.** Publishing a release triggers
-`.github/workflows/appcast.yml` to refresh the `appcast` branch (and full
-releases also become GitHub's `releases/latest` for older copies). A draft
-changes nothing until you publish it.
+**Updates go out when you publish.** Publishing a full release immediately
+updates GitHub's `/releases/latest/download/*-appcast.xml` (`no-cache`), and
+triggers `.github/workflows/appcast.yml` to merge active pre-releases into it
+and refresh the legacy `appcast` branch. A draft changes nothing until you
+publish it.
 
 ## One-time setup
 

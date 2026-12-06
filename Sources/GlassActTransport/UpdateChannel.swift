@@ -132,6 +132,18 @@ public enum UpdateChannel {
         return bestIndex
     }
 
+    /// True when the app just launched into a newer build than the previous launch,
+    /// so Sparkle should run a fresh background check immediately on startup in case
+    /// another release already shipped ahead of the update just installed.
+    public static func shouldCheckOnLaunchAfterUpdate(
+        currentBuildVersion: String,
+        lastLaunchedBuildVersion: String?
+    ) -> Bool {
+        guard !currentBuildVersion.isEmpty,
+              let previous = lastLaunchedBuildVersion, !previous.isEmpty else { return false }
+        return isNewer(currentBuildVersion, than: previous)
+    }
+
     /// Numeric version comparison matching Sparkle's comparator for `YYYYMMDDHHMM` build versions.
     public static func isNewer(_ a: String, than b: String) -> Bool {
         a.compare(b, options: .numeric) == .orderedDescending
