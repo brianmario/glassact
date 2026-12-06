@@ -312,7 +312,9 @@ public final class AV1MetalEncoder: @unchecked Sendable {
         poolLock.lock()
         defer { poolLock.unlock() }
         var made: [any MTLBuffer] = []
-        if let i = sourcePool.firstIndex(where: { $0.map(\.length) == lengths.map { max(16, $0) } }) {
+        // LIFO: prefer the most recently returned source set so `sourcePlan` sees the smallest diff
+        // and reaches across key frames instead of pulling an older, unreachable pre-keyframe set.
+        if let i = sourcePool.lastIndex(where: { $0.map(\.length) == lengths.map { max(16, $0) } }) {
             return sourcePool.remove(at: i)
         }
         // (new buffers hold no picture, whatever a set that had their identity held)
@@ -502,7 +504,10 @@ public final class AV1MetalEncoder: @unchecked Sendable {
             while i < sourcePool.count {
                 if Self.sameLengths(sourcePool[i], old) { i += 1 } else { sourcePool.remove(at: i) }
             }
-            if sourcePool.count < 2 { sourcePool.append(old) }
+            // Keep the newest two sets: dropping `old` when full would keep stale (or pre-keyframe)
+            // sets in the pool and force whole copies instead of in-place updates.
+            if sourcePool.count >= 2 { sourcePool.removeFirst() }
+            sourcePool.append(old)
         }
         lastSource = planes
     }
