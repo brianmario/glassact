@@ -308,7 +308,7 @@ impl Decoder {
     pub fn with_max_size(threads: usize, max_width: u32, max_height: u32) -> Decoder {
         let cap = |v: u32| if v == 0 { MAX_DIM } else { v.min(MAX_DIM) };
         let threads = if threads == 0 {
-            std::thread::available_parallelism().map_or(1, |n| n.get())
+            crate::pool::performance_parallelism()
         } else {
             threads
         };

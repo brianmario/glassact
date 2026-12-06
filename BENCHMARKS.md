@@ -337,6 +337,7 @@ the numbers and the reasoning.
 | `k_me`'s SADs in floats: the window search's samples as 2^23 + v from their bits, the sub-sample steps' bilinear sums floored in floats (the same whole numbers) (`metal-av1`) | kept; a separate sub-sample kernel, lanes stepping a row at a time, stepped vectors and ten sub-sample variants not (no gain or slower) | the same streams; 5K q36 `k_me` video 4.52 → 3.38 ms a frame (medians), movie 3.05 → 2.66; now bound by instruction throughput, not the integer unit | [entry](#metal-av1-k_mes-sads-in-floats-the-same-streams-in-three-quarters-of-the-time-2026-11-20) |
 | The motion search seeded with the picture before's: in a mostly-new picture after a mostly-new picture, where the picture before searched a 16×16, a ±4 window around its whole-sample best and no motion's ±2 instead of ±8 (`AV1HybridEncoder.motionSeed`, `k_me_seed`) | kept, on; seed ±2 with no motion ±4 (half the bytes gain), seed ±4 with no motion ±4 (0.38 ms), every inter frame seeded (screens unchanged anyway), a zero best seeding and the seed in the inter gate not | 5K q36 motion search: video 5.39 → 4.81 ms, maps 5.60 → 5.30, movie 4.33 → 4.48; BD-rate (q20–44): video −5.4 %, movie −0.5 %, maps −13.0 %, app-switch, tabs, windows, ide, images-scroll and typing the same streams, the four-trace rotation −41 B (the same PSNR); at a fixed q video −0.17 to −0.20 dB; video 57.0 → 58.4–58.9 inter frames a second | [entry](#metal-av1-the-motion-search-seeded-with-the-picture-befores-2026-11-20) |
 | Glass Act's decoder scales reduced frames up itself (`rust/av1` `upscale`, `av1g_upscaler`: Lanczos-5 on the planes, then the full-size conversion), and offers `videoReducedFrames` | kept | a 5K inter frame, M4 Pro: reduced 8.7 ms against 14 at full size (was 26 with vImage's HQ on the BGRA), 15.5 against 28 on 4 threads; x86_64 under Rosetta ~39 against ~80; PSNR at or above vImage's HQ on video and text (+0.006 to +0.018 dB; Lanczos-3 −0.17 on text, rejected) | [entry](#glass-acts-decoder-scales-reduced-frames-up-itself-2026-11-20) |
+| Adaptive AV1 effort (`AdaptiveEffortPolicy`, `EffortProfile.fast` / `.fastest`), dynamic `maxPendingFrames` (3 → 2 → 1), Rust pool `QOS_CLASS_USER_INTERACTIVE` + P-core tile sizing, parallel `compileKernels(includeGeneral: false)` + lazy `k_recon` | kept (fast GPUs stay at Tier 0, bit-identical; `0x1240` on Tier 2 key frames / frame-1 rejected after `scroll-win` IntraBC loss, kept `0x1248`) | M4 Pro `av1seq` (`q36`, `tiles 3x0`): Tier 0 5K `video` digest `5818bb314e7cbefe` unchanged; `W=3682` (`< 2400` SBs) `video` **57.6 → 115.3 / 121.2 fps** (**2.00–2.10×**, GPU 23.1 → 9.2 / 9.0 ms), keyframe **45.1 → 21.8 / 17.8 ms (2.07–2.53×)**; `W=1840` (`< 900` SBs) `video` **177.7 → 309.7 / 305.2 fps** (**1.74×**), keyframe **21.8 → 11.0 / 9.2 ms (1.98–2.37×)**; `photos` 89.6 → 122.0 / 127.4 fps (same / −10.9 % B); `scroll-win` 180.0 → 241.0 / 236.5 fps (GPU 5.3 → 1.6 ms); `maps` 104.5 → 141.4 / 143.7 fps (−4.1 / −12.4 % B); live prep pipelines 96 serial `.utility` → 70 parallel `.userInitiated` | [entry](#adaptive-av1-effort-tiers-rust-p-core-qossizing-dynamic-pending-frames-and-parallel-kernel-prep-2026-12-06) |
 
 **Rate control and transport**
 
@@ -410,6 +411,54 @@ answered; each result stays in the log.
 Newest first. Entries keep the names and numbers of their day: a later
 entry may supersede an earlier one, and the decisions table above says
 which.
+
+### Adaptive AV1 effort tiers, Rust P-core QoS/sizing, dynamic pending frames, and parallel kernel prep (2026-12-06)
+
+Diagnosed from a live Host + Viewer capture on a base M1 iMac (`Nicoles-iMac-3.local`, `26.12.4`, 7–8 Apple7 GPU cores, 4P+4E CPU cores):
+- **Compute-bound AV1 on slower Apple-silicon GPUs:** `5080×2502` keyframe 533 ms and inter `venc 775.1 ms` (1 fps, `vfull 10`); `3682×2380` (2,204 SBs, just below `NewPictureEffort.standard.minSuperblocks = 2400`) keyframe 394–413 ms and inter `venc 105–481 ms` (1–14 fps, `vfull 12–45`), with a sub-50 % active window (`2304×1536`, 39 % < 50 %) still hitting `venc 202.4 ms` (3 fps); `1840×1190` (551 SBs, below both `2400` and `learnedPruneMinSuperblocks = 900`) keyframe 145–156 ms (0.28 ms/SB, +56 % slower per SB than `3682×2380`) and inter `venc 80–95 ms` (5–12 fps, `vfull 12–19`).
+- **101 s cold Metal kernel compile on M1:** `HybridRegionEncoder.prepare()` ran on E-core-only `.utility` QoS and compiled 96 Metal pipelines serially, including 25 unused `fixed: false` general analysis kernels and the unused GPU closed-loop `k_recon` kernel.
+
+**Changes:**
+1. **Rust AV1 thread pool QoS & P-core tile sizing (`rust/av1/src/pool.rs`, `writer/encode.rs`, `decoder.rs`):** worker threads set `QOS_CLASS_USER_INTERACTIVE` on Apple targets so macOS never demotes them to E-cores under load; coarse tile-level passes (`code_tiles` and decoder tile decode when `threads == 0`) size to P-core count (`hw.perflevel0.physicalcpu`) to eliminate E-core stragglers on 4P+4E Macs while keeping all cores for fine-grained `32×32` work-stealing in the closed loop.
+2. **Per-picture `AV1HybridEncoder.EffortProfile` & runtime `AdaptiveEffortPolicy` (`GlassActAV1`, `GlassActHybridVideo`):** fast GPUs stay at Tier 0 (`nil` profile — bit-identical). `AdaptiveEffortPolicy` tracks the true pipeline bottleneck (`max(analysis + filtersGPU, closedLoop + filters, writer)`) on substantial inter frames (`≥ 20 %` or `≥ 180` coded SBs) and total + per-SB cost on key frames (preventing false triggers on dense 5K keyframes on M4 Pro), stepping to Tier 1 (`.fast`) or Tier 2 (`.fastest`) with 8 s hold hysteresis, cross-region pixel-scaled seeding, and dynamic `maxPendingFrames` (`3 → 2` at EWMA ≥ 40 ms, `→ 1` at ≥ 75 ms).
+3. **Parallel Metal pipeline compilation & telemetry (`AV1MetalEncoder`, `AV1MetalPostfilter`, `AV1HybridEncoder`, `HybridRegionEncoder`, `HostController`):** `prepare()` raised to `.userInitiated`; `AV1MetalPostfilter` and `AV1MetalEncoder` compile concurrently with `DispatchQueue.concurrentPerform` across pipeline states; `k_recon` is lazy; live Host calls `compileKernels(includeGeneral: false)` (96 serial `.utility` → 70 parallel `.userInitiated` pipelines; warm M4 Pro prepare 48 ms). Host logs GPU model, MMA verdict, and compile time on readiness, and appends `veffort N` to 2 s status when active.
+
+**Tier 0 parity & M4 Pro `glassact-bench av1seq` results (Release, Apple M4 Pro, `--inter --tiles 3x0 --q 36`, all frames decoded bit-exact):**
+
+`video` (`glassact-1795125212.scap`, `--skip 220 --frames 30`, `--no-planes --digest`): `W=5120 standard` stream digest **`5818bb314e7cbefe`** (unchanged, bit-identical to pinned baseline).
+
+| trace / geometry | profile | overall fps (ms) | inter fps | GPU analysis + GPU filters (ms) | closed loop (ms) | avg KB (key / inter) | PSNR-Y / RGB SSIM |
+|---|---|---:|---:|---:|---:|---:|---:|
+| `video` 3682×2070 (30 f) | `standard` | 57.6 (17.4) | 61.1 | 15.8 + 7.3 = 23.1 | 7.9 | 117.1 (437.1 / 106.1) | 35.30 dB / — |
+| `video` 3682×2070 (30 f) | `fast` (T1) | **115.3 (8.7)** | **125.8** | **7.9 + 1.3 = 9.2 (2.51×)** | 6.1 | 120.8 (403.1 / 111.1) | 34.47 dB / — |
+| `video` 3682×2070 (30 f) | `fastest` (T2) | **121.2 (8.2)** | **130.3** | **7.5 + 1.5 = 9.0 (2.57×)** | 5.6 | **108.6** (361.5 / 99.8) | 33.91 dB / — |
+| `video` 1840×1034 (30 f) | `standard` | 177.7 (5.6) | 194.3 | 5.2 + 2.4 = 7.6 | 2.2 | 45.6 (231.1 / 39.2) | 30.90 dB / — |
+| `video` 1840×1034 (30 f) | `fast` (T1) | **309.7 (3.2)** | **346.6** | **3.0 + 0.5 = 3.5 (2.17×)** | 1.8 | 46.3 (223.8 / 40.2) | 30.41 dB / — |
+| `video` 1840×1034 (30 f) | `fastest` (T2) | **305.2 (3.3)** | **343.8** | **3.0 + 0.5 = 3.5 (2.17×)** | 1.7 | **40.6** (195.7 / 35.3) | 29.79 dB / — |
+| `video` 5120×2880 (30 f) | `standard` | 58.6 (17.1) | 67.1 | 16.0 + 4.2 = 20.2 | 10.2 | 185.2 (585.1 / 171.4) | 36.34 dB / — |
+| `video` 5120×2880 (30 f) | `fast` (T1) | 63.8 (15.7) | 67.9 | 14.5 + 3.1 = 17.6 | 10.8 | 184.6 (534.7 / 172.5) | 36.26 dB / — |
+| `video` 5120×2880 (30 f) | `fastest` (T2) | **65.3 (15.3)** | **69.6** | **14.2 + 4.0 = 18.2** | 9.5 | **167.1** (479.5 / 156.4) | 35.72 dB / — |
+| `photos` 3682×2070 (20 f, `--skip 150 --score-rgb`) | `standard` | 89.6 (11.2) | 104.6 | 9.0 + 3.3 = 12.3 | 4.0 | 47.5 (450.6 / 26.3) | 34.86 dB / 0.9600 |
+| `photos` 3682×2070 (20 f) | `fast` (T1) | **122.0 (8.2)** | **162.0** | **5.6 + 0.5 = 6.1 (2.02×)** | 4.4 | **47.5** (438.7 / 26.9) | 34.32 dB / 0.9540 |
+| `photos` 3682×2070 (20 f) | `fastest` (T2) | **127.4 (7.8)** | **157.7** | **5.3 + 0.6 = 5.9 (2.08×)** | 4.3 | **42.3** (387.2 / 24.1) | 33.58 dB / 0.9467 |
+| `scroll-win` 3682×2070 (30 f, `--skip 100 --score-rgb`) | `standard` | 180.0 (5.6) | 213.9 | 4.0 + 1.3 = 5.3 | 1.6 | 20.4 (269.3 / 11.8) | 39.97 dB / 0.9867 |
+| `scroll-win` 3682×2070 (30 f) | `fast` (T1) | **241.0 (4.1)** | **326.4** | **1.3 + 0.3 = 1.6 (3.31×)** | 1.4 | **20.1** (263.5 / 11.7) | 39.11 dB / 0.9835 |
+| `scroll-win` 3682×2070 (30 f) | `fastest` (T2) | **236.5 (4.2)** | **320.5** | **1.8 + 0.5 = 2.3 (2.30×)** | 1.3 | 21.8 (261.7 / 13.5) | 37.19 dB / 0.9758 |
+| `maps` 3682×2070 (30 f, `--skip 300 --score-rgb`) | `standard` | 104.5 (9.6) | 113.8 | 7.2 + 2.6 = 9.8 | 4.3 | 9.7 (119.5 / 5.9) | 41.63 dB / 0.9835 |
+| `maps` 3682×2070 (30 f) | `fast` (T1) | **141.4 (7.1)** | **163.1** | **6.5 + 1.5 = 8.0** | 3.4 | **9.3** (114.1 / 5.7) | 40.41 dB / 0.9727 |
+| `maps` 3682×2070 (30 f) | `fastest` (T2) | **143.7 (7.0)** | **162.8** | **6.4 + 1.4 = 7.8** | 3.3 | **8.5** (104.4 / 5.1) | 39.53 dB / 0.9687 |
+
+**Standalone key frames (`--frames 1 --repeat 5 --inter --no-reuse --tiles 3x0 --q 36`):**
+
+| trace / geometry | `standard` wall / GPU / size | `fast` (T1) wall / GPU / size | `fastest` (T2) wall / GPU / size |
+|---|---|---|---|
+| `video` 3682×2070 | 45.1 ms / 29.1 ms / 437.1 KB | **21.8 ms (2.07×)** / **9.6 ms (3.03×)** / 403.1 KB | **17.8 ms (2.53×)** / **6.3 ms (4.62×)** / 361.5 KB |
+| `video` 1840×1034 | 21.8 ms / 13.4 ms / 231.1 KB | **11.0 ms (1.98×)** / **4.9 ms (2.73×)** / 223.8 KB | **9.2 ms (2.37×)** / **3.6 ms (3.72×)** / 195.7 KB |
+| `scroll-win` 3682×2070 | 42.9 ms / 15.0 ms / 269.3 KB (IntraBC 27.9 %) | **32.3 ms (1.33×)** / **5.7 ms (2.63×)** / 263.5 KB (26.5 %) | **30.3 ms (1.42×)** / **7.3 ms (2.05×)** / 261.7 KB (26.2 %) |
+
+**Profile tuning note (rejected variant):** An initial `.fastest` profile dropped `8×8` (`0x1240`) and `searchesTxTypes` on key frames and frame-1 inter bursts (`runShapesAfter = 0`). On `scroll-win`, that broke IntraBC (`27.9 % → 0 %`), bloated the keyframe `269.3 → 323.4 KB (+20 %)`, cost `−4.0 dB` (`39.97 → 35.99 dB`), and slowed GPU analysis (`1.3 → 1.7 ms`). Keeping `8×8` (`0x1248`) and `searchesTxTypes = true` on Tier 2 key frames and frame-1 bursts (`runShapesAfter = 1 → 0x1240` on sustained runs) restored IntraBC (`26.2 %`), cut `scroll-win` keyframe to `261.7 KB` (`+1.20 dB`), `photos` keyframe `407.6 → 387.2 KB`, and `maps` keyframe `115.7 → 104.4 KB` at equal speed.
+
+**End-to-end 5K golden loop check (`photos`, `--mode loop --video hybrid --frames 150 --drop 5 --dup 1 --reorder 10 --latency 20-80 --golden`):** M4 Pro stayed at Tier 0 (`encode latency p50 20.8 ms / p95 37.0 ms`, `PSNR 40.54 dB / SSIM 0.9821`, `stalls 0`, `settled: true`, `canvas byte-identical: true`).
 
 ### Lossy-first churning tiles with lossless settle when no video region can form (#121, 2026-12-05)
 

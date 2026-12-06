@@ -676,10 +676,14 @@ first negotiated codec whose encoder starts; START carries its id.
     hybrid), on any Apple-silicon Mac (macOS 14.4+, MSL 3.1). Elsewhere
     (Intel, a VM's GPU) the Host offers HEVC only. Its kernels
     compile once a process, every one of them, started at launch
-    (`HybridRegionEncoder.prepare`; `AV1HybridEncoder.compileKernels`
-    covers the analysis kernels the encoder would otherwise compile on a
-    picture's first use). Cold, after an install or update, that's
-    6–36 s (36 on an M5 Ultra); once Metal has cached them, well under
+    (`HybridRegionEncoder.prepare`; `AV1HybridEncoder.compileKernels(includeGeneral: false)`
+    covers the fixed-setting analysis kernels the live `.turbo` encoder uses
+    while skipping 25 unused general analysis variants and leaving the
+    GPU-closed-loop `k_recon` pipeline lazy). Pipeline compilation runs in
+    parallel across CPU cores at `.userInitiated` QoS, overlapping the
+    post-filter and main encoder libraries. Cold, after an install or update,
+    that's seconds (historically 36 s on an M5 Ultra and 101 s on an M1 iMac
+    when serial on `.utility` E-cores); once Metal has cached them, well under
     1 s. Until they have, the factory has no AV1 encoder and regions
     start on HEVC, not on a stalled queue. (26.11.1 left the analysis
     kernels to the first picture: 10 s cold on the M5 Ultra, past the
@@ -848,6 +852,34 @@ through a 6 Mbit/s link (BENCHMARKS "the hybrid as a live video encoder").
   wrongly marked unchanged would be copied stale until it changes again or
   its tile is handed off (debug builds of the encoder check every one).
   HEVC ignores it.
+- **Adaptive effort (`AdaptiveEffortPolicy`, `AV1HybridEncoder.EffortProfile`).**
+  Fast Apple-silicon GPUs stay at Tier 0 (`nil` profile, bit-identical to the
+  encoder's fixed defaults). When actual encode times on slower GPUs (e.g.
+  base M1 at 3.5K–5K) exceed real-time compute thresholds — tracked from the
+  true pipeline stage bottleneck (`max(analysis + filtersGPU, closedLoop +
+  filters, writer)`) on substantial inter frames (`≥ 20 %` or `≥ 180` coded
+  64×64s) and total + per-superblock cost on key frames — `HybridRegionEncoder`
+  passes a per-picture `EffortProfile` by value into `AV1HybridEncoder.submit`:
+  - Tier 1 (`.fast`): engages `NewPictureEffort` at any resolution
+    (`minSuperblocks = 0`) and on sub-50 % active windows (`> 20 %` or
+    `≥ 200` coded 64×64s), lowers `learnedPruneMinSuperblocks` from 900 to
+    200 (covering 1840-wide and 720p), drops 4×4/8×8 after frame 1 of a run
+    (`0x1240`), and codes fast square-only (`0x1249`) key frames without
+    RDOQ/CDEF.
+  - Tier 2 (`.fastest`): drops 4×4 on key frames and frame 1 (`0x1248`,
+    keeping 8×8 so text IntraBC stays active) and drops 8×8 from frame 2 of a
+    run (`0x1240`), loosens learned pruning (`eps 0.10`, `modeEps 0.60`),
+    disables angle deltas and inter closed-loop luma tx search, and uses
+    `qindexDelta +12` on fast inter frames (`0` on key frames).
+  - Step-down requires an 8 s hold and 10 consecutive fast substantial frames;
+    quiet updates never reset a slow-GPU tier. New regions inherit the last
+    observed tier scaled by pixel count (`Shared`, cleared on `trimWhenIdle`).
+- **Rust worker QoS and P-core tile sizing (`rust/av1/src/pool.rs`).** Worker
+  threads request `QOS_CLASS_USER_INTERACTIVE` on Apple targets so macOS does
+  not demote them to E-cores under load. Coarse tile-level passes (`code_tiles`
+  and decoder tile threads when `threads == 0`) size to P-core count
+  (`hw.perflevel0.physicalcpu`) to eliminate E-core stragglers on 4P+4E Macs,
+  while fine-grained `32×32` work-stealing in the closed loop keeps all cores.
 
 **libaom** (`AOMRegionEncoder`, vendored; the Host's AV1 before Glass Act's,
 kept unused): realtime speed 9 with screen tools, CBR with a one-second
@@ -868,8 +900,10 @@ saving (BENCHMARKS "AV1 back, as a Viewer opt-in").
 fewer than its `maxPendingFrames` pending and the rate gate passes. The limit is
 2 unless the encoder says otherwise (at most `videoPendingFramesCap`, 4).
 Glass Act's AV1 and HEVC wait for 3: with 2, neither keeps its pipeline full at
-5K with 60 fps of changes (BENCHMARKS "three frames waiting"). A frame waiting is
-latency only while the encoder is behind.
+5K with 60 fps of changes (BENCHMARKS "three frames waiting"). `HybridRegionEncoder`
+lowers its `maxPendingFrames` dynamically to 2 (EWMA ≥ 40 ms) and 1 (EWMA ≥ 75 ms)
+via `AdaptiveEffortPolicy` so slower GPUs do not stack hundreds of milliseconds of
+stale frames in flight. A frame waiting is latency only while the encoder is behind.
 - A backlog skip with the encoder *not* full counts as bandwidth pressure. It
   steps the quality ladder: one level per 30-frame window if ≥ 1/3 of the
   window was pressured, and back after 4 healthy windows.

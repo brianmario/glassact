@@ -93,11 +93,33 @@ public final class AV1MetalPostfilter: @unchecked Sendable {
         guard let queue = device.makeCommandQueue() else { throw Failure.metal("no command queue") }
         self.queue = queue
         let library = try kernels.library("postfilter", device: device)
-        var pipelines: [String: any MTLComputePipelineState] = [:]
-        for name in ["p_mark", "p_deblock", "p_cdef_dir", "p_cdef", "l_cdef_idx_norm", "l_cdef_sse", "l_select", "l_choose", "l_assign",
-                     "l_finish", "p_deblock_r", "p_cdef_dir_r", "p_cdef_r", "p_copy_r", "l_cdef_sse_r", "l_assign_c"] {
+        let names = ["p_mark", "p_deblock", "p_cdef_dir", "p_cdef", "l_cdef_idx_norm", "l_cdef_sse", "l_select", "l_choose", "l_assign",
+                     "l_finish", "p_deblock_r", "p_cdef_dir_r", "p_cdef_r", "p_copy_r", "l_cdef_sse_r", "l_assign_c"]
+        let functions = try names.map { name -> any MTLFunction in
             guard let function = library.makeFunction(name: name) else { throw Failure.metal("no \(name)") }
-            pipelines[name] = try device.makeComputePipelineState(function: function)
+            return function
+        }
+        final class Box: @unchecked Sendable {
+            let device: any MTLDevice
+            let functions: [any MTLFunction]
+            let lock = NSLock()
+            var results: [Result<any MTLComputePipelineState, any Error>?]
+            init(device: any MTLDevice, functions: [any MTLFunction]) {
+                self.device = device
+                self.functions = functions
+                self.results = Array(repeating: nil, count: functions.count)
+            }
+        }
+        let box = Box(device: device, functions: functions)
+        DispatchQueue.concurrentPerform(iterations: names.count) { i in
+            let r = Result<any MTLComputePipelineState, any Error> {
+                try box.device.makeComputePipelineState(function: box.functions[i])
+            }
+            box.lock.withLock { box.results[i] = r }
+        }
+        var pipelines: [String: any MTLComputePipelineState] = [:]
+        for (i, name) in names.enumerated() {
+            pipelines[name] = try box.results[i]!.get()
         }
         self.pipelines = pipelines
     }

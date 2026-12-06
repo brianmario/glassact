@@ -61,13 +61,17 @@ public final class HybridRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
             return
         }
         guard Shared.preparation.begin(done) else { return }
-        DispatchQueue.global(qos: .utility).async {
+        // User-initiated so Apple-silicon Macs compile the Metal pipelines on Performance cores
+        // instead of stalling for 100+ s on E-cores under `.utility`.
+        DispatchQueue.global(qos: .userInitiated).async {
             Shared.preparation.end(ready: Shared.instance != nil)
         }
     }
 
     /// The process's encoder exists: its kernels compiled (`prepare()`, or a region's `start`).
     public static var isReady: Bool { Shared.preparation.isReady }
+    /// Short GPU/compile summary once `isReady` (e.g. `"Apple M1, mma on, 12.4 s"`), for Host logs.
+    public static var readinessSummary: String? { Shared.preparation.summary }
     public var codecID: UInt8 { VideoCodec.av1 }
 
     /// Fixed aim override (percent of target and link cap) for bench experiments (`--av1-target-pct`);
@@ -96,6 +100,9 @@ public final class HybridRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
     /// Bench: each frame as it's written (the encoder's thread), whether it's a key frame, and its
     /// submit-to-frame time in seconds.
     public var onWritten: (@Sendable (_ frame: AV1HybridEncoder.Frame, _ key: Bool, _ seconds: Double) -> Void)?
+    /// Runtime-adaptive effort and pipeline depth (`AdaptiveEffortPolicy`; on by default).
+    /// Fast Macs stay in Tier 0 (unchanged defaults); slower or loaded GPUs step up automatically.
+    public var adaptsEffort = true
 
     private let callbackQueue: DispatchQueue
     /// Full range, BT.709 matrix: how VideoToolbox's AV1 decoder (the Viewer's) shows the encoder's
@@ -134,8 +141,13 @@ public final class HybridRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
     /// Reduced frames (`ReducedFramesPolicy`), under `rateLock`: the policy, fed by the current
     /// stream's frames.
     private var reducedPolicy = ReducedFramesPolicy()
-    /// `epoch` as the frames' thread sees it, so only the current stream's frames feed the policy.
+    /// Runtime-adaptive effort (`AdaptiveEffortPolicy`), under `rateLock`: fed by every written
+    /// frame of the current stream.
+    private var effortPolicy = AdaptiveEffortPolicy()
+    /// `epoch` and coded frame geometry as the frames' thread sees them, under `rateLock`.
     private var streamEpoch = 0
+    private var streamSuperblocks = 0
+    private var streamPixels = 0
     // the caller's queue: the Viewer shows reduced frames (`setReducedFrames`), and the current
     // stream's coded size (the region's, or half of it each way)
     private var reducedAllowed = false
@@ -170,11 +182,18 @@ public final class HybridRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
         self.shared = shared
         baseBitrate = AOMRegionEncoder.baseBitrate(width: width, height: height)
         applyRate()
+        let now = CACurrentMediaTime()
+        let remembered = adaptsEffort ? shared.rememberedEffort() : nil
         rateLock.withLock {
             rate.restart()
             submitted = []
             configSent = false
             reducedPolicy = ReducedFramesPolicy()
+            effortPolicy = AdaptiveEffortPolicy()
+            if let remembered {
+                effortPolicy.seed(from: remembered.policy, previousPixels: remembered.pixels,
+                                  newPixels: width * height, now: now)
+            }
             roundTripMSE = nil
         }
         token = shared.claim()
@@ -276,8 +295,11 @@ public final class HybridRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
                                                changed: codedWidth == w && !sizeChanges ? changes : nil)
         changesBroken = false
         let token = token, fixed = fixedQindex
-        let chooser = fixed != nil ? nil : rateChooser(timeUS: timeUS)
-        rateLock.withLock { submitted.append(CACurrentMediaTime()) }
+        let effort: AV1HybridEncoder.EffortProfile? = rateLock.withLock {
+            submitted.append(CACurrentMediaTime())
+            return adaptsEffort ? effortPolicy.profile : nil
+        }
+        let chooser = fixed != nil ? nil : rateChooser(timeUS: timeUS, effort: effort)
         let callbackQueue = callbackQueue
         shared.control.async { [weak self] in
             guard shared.owner == token else {
@@ -286,7 +308,7 @@ public final class HybridRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
                 return
             }
             shared.encoder.submit(picture, qindex: fixed ?? HybridRateController.referenceQindex,
-                                  forceKey: forceSync, chooser: chooser)
+                                  forceKey: forceSync, chooser: chooser, effort: effort)
         }
     }
 
@@ -334,10 +356,19 @@ public final class HybridRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
         applyRate()
     }
 
-    /// Three frames may wait: with two the stream can't overlap enough new 5K pictures to keep up
-    /// with 60 fps of changes (movie 41 → 57 frames a second shown, maps 45 → 57, p50 latency
-    /// +0–4 ms; content it keeps up with never uses the third). BENCHMARKS "three frames waiting".
-    public var maxPendingFrames: Int { 3 }
+    /// Three frames may wait on fast Macs (BENCHMARKS "three frames waiting"); drops to 2 or 1
+    /// dynamically (`AdaptiveEffortPolicy`) when the encoder falls behind real time so slow GPUs
+    /// don't pile up 150–300 ms of extra queue lag.
+    public var maxPendingFrames: Int {
+        guard adaptsEffort else { return 3 }
+        return rateLock.withLock { effortPolicy.maxPendingFrames }
+    }
+
+    /// Current adaptive effort tier (0 = standard defaults, 1 = fast, 2 = fastest), for telemetry.
+    public var adaptiveEffortTier: Int {
+        guard adaptsEffort else { return 0 }
+        return rateLock.withLock { effortPolicy.tier }
+    }
 
     public func stop() {
         onFrame = nil
@@ -408,12 +439,14 @@ public final class HybridRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
     }
 
     /// The controller's decision for a picture captured at `timeUS`, asked on the encoder's begin queue.
-    private func rateChooser(timeUS: UInt64) -> @Sendable (AV1HybridEncoder.PictureInfo) -> Int {
+    private func rateChooser(timeUS: UInt64, effort: AV1HybridEncoder.EffortProfile?) -> @Sendable (AV1HybridEncoder.PictureInfo) -> Int {
         { [weak self] (info: AV1HybridEncoder.PictureInfo) -> Int in
             guard let self else { return HybridRateController.referenceQindex }
             return self.rateLock.withLock {
-                self.rate.decide(key: info.key, coded: info.coded, fast: info.fast, timeUS: timeUS,
-                                 complexity: info.keyComplexity)
+                self.rate.keyQindexDelta = effort?.key?.qindexDelta ?? -16
+                self.rate.fastQindexDelta = effort?.inter?.qindexDelta ?? 7
+                return self.rate.decide(key: info.key, coded: info.coded, fast: info.fast, timeUS: timeUS,
+                                        complexity: info.keyComplexity)
             }
         }
     }
@@ -427,7 +460,13 @@ public final class HybridRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
     private func startStream() {
         guard let shared else { return }
         epoch += 1
-        rateLock.withLock { streamEpoch = epoch }
+        let codedSBs = ((codedWidth + 63) / 64) * ((codedHeight + 63) / 64)
+        let codedPixels = codedWidth * codedHeight
+        rateLock.withLock {
+            streamEpoch = epoch
+            streamSuperblocks = codedSBs
+            streamPixels = codedPixels
+        }
         let token = token, epoch = epoch, configure = configure
         let w = codedWidth
         let stream: (width: Int, height: Int)? = codedWidth != width ? (width, height) : nil
@@ -459,19 +498,29 @@ public final class HybridRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
         switch result {
         case let .success(frame):
             let key = frame.params.frame_type != UInt8(AV1G_FRAME_INTER)
-            let (config, seconds): ([UInt8]?, Double) = rateLock.withLock {
+            let (config, seconds, snapshot): ([UInt8]?, Double, (AdaptiveEffortPolicy, Int)?) = rateLock.withLock {
                 if fixedQindex == nil { rate.wrote(bytes: frame.obu.count) }
+                var snap: (AdaptiveEffortPolicy, Int)?
                 if epoch == self.streamEpoch {
                     let t = frame.timing
-                    reducedPolicy.wrote(key: key, codedShare: 1 - t.copied - t.copiedGolden, lumaMSE: t.lumaMSE)
+                    let codedShare = max(0, 1 - t.copied - t.copiedGolden)
+                    reducedPolicy.wrote(key: key, codedShare: codedShare, lumaMSE: t.lumaMSE)
+                    if adaptsEffort {
+                        effortPolicy.observe(key: key, superblocks: streamSuperblocks, codedShare: codedShare,
+                                             timing: t, now: now)
+                        snap = (effortPolicy, streamPixels)
+                    }
                 }
                 let t0 = submitted.isEmpty ? now : submitted.removeFirst()
                 // the av1C record with the region's first frame (a key frame: its sequence header)
-                guard !configSent, key else { return (nil, now - t0) }
+                guard !configSent, key else { return (nil, now - t0, snap) }
                 let header = AV1Config.sequenceHeaderOBU(inTemporalUnit: frame.obu)
                 let config = header.flatMap { chroma444 ? AV1Config.build444(sequenceHeaderOBU: $0) : AV1Config.build(sequenceHeaderOBU: $0) }
                 configSent = config != nil
-                return (config, now - t0)
+                return (config, now - t0, snap)
+            }
+            if let snapshot, let shared {
+                shared.rememberEffort(snapshot.0, pixels: snapshot.1)
             }
             onWritten?(frame, key, seconds)
             let obu = frame.obu
@@ -576,12 +625,16 @@ public final class HybridRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
     /// The process's hybrid encoder and the queue its calls run on.
     final class Shared: @unchecked Sendable {
         static let instance: Shared? = {
-            // (every kernel, including those a picture would otherwise compile on first use)
+            let t0 = CACurrentMediaTime()
+            // (fixed analysis kernels + seeded motion search, compiled in parallel)
             guard let device = MTLCreateSystemDefaultDevice(), let e = try? Shared.compiledEncoder(device: device) else {
                 preparation.end(ready: false)
                 return nil
             }
-            preparation.end(ready: true)
+            let dt = CACurrentMediaTime() - t0
+            let summary = String(format: "%@, mma %@, %.1f s",
+                                 device.name, e.analysisUsesMatrixUnits ? "on" : "off", dt)
+            preparation.end(ready: true, summary: summary)
             return Shared(encoder: e, device: device)
         }()
 
@@ -592,11 +645,12 @@ public final class HybridRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
 
         static let preparation = Preparation()
 
-        /// An encoder with every kernel compiled (`AV1HybridEncoder.compileKernels`), so no
-        /// picture waits on the compiler.
+        /// An encoder with the live Host's kernels compiled (`AV1HybridEncoder.compileKernels(includeGeneral: false)`):
+        /// `HybridRegionEncoder` runs `preset = .turbo` (`analysisIsFixed == true`), so skipping the
+        /// 25 unused general analysis pipelines cuts cold compile time roughly in half.
         static func compiledEncoder(device: any MTLDevice) throws -> AV1HybridEncoder {
             let e = try AV1HybridEncoder(device: device)
-            try e.compileKernels()
+            try e.compileKernels(includeGeneral: false)
             return e
         }
 
@@ -605,6 +659,7 @@ public final class HybridRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
             private let lock = NSLock()
             private var started = false
             private var outcome: Bool?
+            private var readySummary: String?
             private var waiting: [@Sendable (Bool) -> Void] = []
 
             /// True for the first caller: it makes the encoder. `done` hears how it went, at once
@@ -620,10 +675,11 @@ public final class HybridRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
             }
 
             /// The encoder exists (`ready`), or can't.
-            func end(ready: Bool) {
+            func end(ready: Bool, summary: String? = nil) {
                 let waiters: [@Sendable (Bool) -> Void] = lock.withLock {
                     started = true
                     outcome = ready
+                    if let summary { readySummary = summary }
                     defer { waiting = [] }
                     return waiting
                 }
@@ -631,6 +687,7 @@ public final class HybridRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
             }
 
             var isReady: Bool { lock.withLock { outcome == true } }
+            var summary: String? { lock.withLock { readySummary } }
         }
 
         /// The control queue's. Replaced by a fresh one once the Host has been idle a while
@@ -649,11 +706,24 @@ public final class HybridRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
         private var trimming = false
         private(set) var owner = 0
         private var tokens = 0
+        private var lastEffort: (policy: AdaptiveEffortPolicy, pixels: Int)?
         private let lock = NSLock()
 
         init(encoder: AV1HybridEncoder, device: any MTLDevice) {
             self.encoder = encoder
             self.device = device
+        }
+
+        func rememberEffort(_ policy: AdaptiveEffortPolicy, pixels: Int) {
+            lock.withLock { lastEffort = (policy, pixels) }
+        }
+
+        func rememberedEffort() -> (policy: AdaptiveEffortPolicy, pixels: Int)? {
+            lock.withLock { lastEffort }
+        }
+
+        func clearRememberedEffort() {
+            lock.withLock { lastEffort = nil }
         }
 
         /// On the control queue, as a stream ends: if no stream starts within `idleTrimAfter`, a
@@ -673,6 +743,7 @@ public final class HybridRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
                         guard let fresh, !streaming, streams == started else { return }
                         encoder = fresh
                         trims += 1
+                        clearRememberedEffort()
                     }
                 }
             }
