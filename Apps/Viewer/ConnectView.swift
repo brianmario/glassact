@@ -353,6 +353,7 @@ private struct SavedHostCard: View {
             heroArea
             footerArea
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
         .background(.background.secondary, in: RoundedRectangle(cornerRadius: 14))
         .overlay(
             RoundedRectangle(cornerRadius: 14)
@@ -381,10 +382,15 @@ private struct SavedHostCard: View {
     private var heroArea: some View {
         ZStack {
             if let thumbnail {
-                Image(nsImage: thumbnail)
-                    .resizable()
-                    .aspectRatio(contentMode: .fill)
-                    .frame(height: 128)
+                // Keep layout width strictly bound to the grid column: `.aspectRatio(.fill)`
+                // directly in the ZStack reports its unclipped width (`height * aspect`),
+                // expanding the card past its LazyVGrid cell and colliding with neighbors.
+                Color.clear
+                    .overlay {
+                        Image(nsImage: thumbnail)
+                            .resizable()
+                            .aspectRatio(contentMode: .fill)
+                    }
                     .clipped()
                 LinearGradient(
                     colors: [.clear, .black.opacity(0.28)],
@@ -446,6 +452,7 @@ private struct SavedHostCard: View {
             }
             .padding(9)
         }
+        .frame(maxWidth: .infinity)
         .frame(height: 128)
         .clipped()
     }

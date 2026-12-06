@@ -1940,17 +1940,20 @@ manager marks as concealed, transient or generated (the nspasteboard.org
 markers, `ClipboardSync`) stays on its own Mac in either direction.
 
 **Updates** (Sparkle 2.10.0, `Apps/Shared/AppUpdater.swift`, `UpdateChannel`; RELEASING.md):
-- Each app reads its own combined appcast from the repo's `appcast` branch:
-  `https://raw.githubusercontent.com/brianmario/glassact/appcast/host-appcast.xml`
-  or `viewer-appcast.xml` (`SUFeedURL`, from `Apps/Updates.xcconfig`). The
+- Each app reads its combined appcast from GitHub's `/releases/latest/download/`
+  redirect: `https://github.com/brianmario/glassact/releases/latest/download/host-appcast.xml`
+  or `viewer-appcast.xml` (`SUFeedURL`, from `Apps/Updates.xcconfig`). Using
+  `/releases/latest/download/` (`cache-control: no-cache` straight to the
+  release asset blob) avoids `raw.githubusercontent.com`'s 5-minute Fastly CDN
+  cache and updates instantaneously when a full release is published. The
   Release workflow writes each release's signed appcast with Sparkle's
-  `generate_appcast` (`--channel prerelease` for `-rc` tags) and attaches it
-  to the release (so older builds reading `/releases/latest/download/…` keep
-  updating); `.github/workflows/appcast.yml` (`scripts/merge-appcast`) merges
+  `generate_appcast` (`--channel prerelease` for `-rc` tags) and attaches it to
+  the release; `.github/workflows/appcast.yml` (`scripts/merge-appcast`) merges
   the newest published stable release (default channel) and, when newer, the
-  newest published pre-release (`prerelease` channel) onto the `appcast`
-  branch whenever a release is published, edited, or deleted. Drafts never
-  enter the feed.
+  newest published pre-release (`prerelease` channel) onto the latest stable
+  release's `*-appcast.xml` assets (and onto the legacy `appcast` branch for
+  `26.12.1`–`26.12.4` builds) whenever a release is published, edited, or
+  deleted. Drafts never enter the feed.
 - **Pre-release updates (`UpdateChannel.Preference`):** a 3-way setting in
   the Host menu (**Pre-release Updates**) and Viewer (**Settings › Updates**):
   - **Off** (`.regular`): default (stable) channel only. Even on an `-rc`
@@ -1970,12 +1973,17 @@ markers, `ClipboardSync`) stays on its own Mac in either direction.
   running app's team. A build without a public key never checks: a fork, or
   any build before the key exists.
 - Sparkle asks once whether to check automatically. **Check for Updates…**
-  (both apps' menus) works either way.
+  (both apps' menus) works either way. Silent background download/staging
+  (`SUAllowsAutomaticUpdates = false`) is disabled so Sparkle never stages an
+  older archive behind the scenes that later hijacks manual **Check for
+  Updates…** (Sparkle #2469); automatic checks still prompt when an update is
+  available, and launching into a newly installed build runs one immediate
+  background check so a newer release already live is never missed.
 - Install and Relaunch goes ahead even with a viewer connected; Sparkle only
-  relaunches when someone chose it (automatic updates install at quit), and
-  often the viewer chose it. The session drops for the restart and the
-  Viewer's redial (`ReconnectPolicy`) brings it back. Holding the relaunch
-  until the viewer left made the button look dead from the Viewer.
+  relaunches when someone chose it, and often the viewer chose it. The session
+  drops for the restart and the Viewer's redial (`ReconnectPolicy`) brings it
+  back. Holding the relaunch until the viewer left made the button look dead
+  from the Viewer.
 - The sandboxed Viewer installs through Sparkle's Installer XPC service
   (`SUEnableInstallerLauncherService`, with mach-lookup exceptions for
   `<bundle ID>-spks` and `-spki`).

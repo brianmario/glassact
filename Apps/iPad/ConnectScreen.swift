@@ -235,10 +235,14 @@ private struct SavedMacCard: View {
             VStack(alignment: .leading, spacing: 0) {
                 ZStack {
                     if let thumbnail {
-                        Image(uiImage: thumbnail)
-                            .resizable()
-                            .aspectRatio(contentMode: .fill)
-                            .frame(height: 112)
+                        // Keep layout width strictly bound to the grid column so wide display
+                        // thumbnails never expand the card past its LazyVGrid cell.
+                        Color.clear
+                            .overlay {
+                                Image(uiImage: thumbnail)
+                                    .resizable()
+                                    .aspectRatio(contentMode: .fill)
+                            }
                             .clipped()
                     } else {
                         Rectangle()
@@ -274,6 +278,7 @@ private struct SavedMacCard: View {
                     }
                     .padding(10)
                 }
+                .frame(maxWidth: .infinity)
                 .frame(height: 112)
                 .clipped()
 
@@ -290,6 +295,7 @@ private struct SavedMacCard: View {
                 .padding(.horizontal, 16)
                 .padding(.vertical, 12)
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
             .clipShape(.rect(cornerRadius: 28))
             .contentShape(.rect(cornerRadius: 28))
         }

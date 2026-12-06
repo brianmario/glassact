@@ -1,11 +1,16 @@
 name: Appcast
 
-# Publishes combined Sparkle feeds (host-appcast.xml, viewer-appcast.xml) on
-# the orphan `appcast` branch whenever a release or pre-release is published,
-# edited, or deleted. Each combined feed contains the newest published stable
-# release (default channel) plus the newest published pre-release (`prerelease`
-# channel) when its build version is newer than stable. Drafts are never
-# included until published.
+# Publishes combined Sparkle feeds (host-appcast.xml, viewer-appcast.xml)
+# whenever a release or pre-release is published, edited, or deleted:
+# 1. Updates the latest stable release's *-appcast.xml assets (read via
+#    /releases/latest/download/*-appcast.xml with `cache-control: no-cache`,
+#    avoiding raw.githubusercontent.com's 5-minute Fastly CDN cache).
+# 2. Pushes the same merged feeds to the orphan `appcast` branch for builds
+#    (26.12.1–26.12.4) that still read raw.githubusercontent.com.
+# Each combined feed contains the newest published stable release (default
+# channel) plus the newest published pre-release (`prerelease` channel) when
+# its build version is newer than stable. Drafts are never included until
+# published.
 
 on:
   release:
@@ -79,7 +84,23 @@ jobs:
                   print(f"{app}: no published release with {asset}; skipping")
                   continue
               subprocess.check_call(cmd)
-              print((out / asset).read_text())
+              merged_bytes = (out / asset).read_bytes()
+              print(merged_bytes.decode("utf-8"))
+              # Keep the latest stable release's *-appcast.xml asset in sync when
+              # an active prerelease is added, updated, or removed so
+              # /releases/latest/download/*-appcast.xml reflects both channels
+              # immediately (zero Fastly CDN lag). When a brand-new stable release
+              # has no newer prerelease, its attached appcast is already exact.
+              if stable:
+                  stable_bytes = (work / f"{app}-stable.xml").read_bytes()
+                  had_channel = b"sparkle:channel" in stable_bytes
+                  has_channel = b"sparkle:channel" in merged_bytes
+                  if (has_channel or had_channel) and merged_bytes != stable_bytes:
+                      subprocess.check_call([
+                          "gh", "release", "upload", stable["tag_name"],
+                          str(out / asset), "-R", repo, "--clobber",
+                      ])
+                      print(f"{app}: updated combined asset on {stable['tag_name']}")
           PY
 
       - name: Push to appcast branch

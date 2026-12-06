@@ -8,6 +8,8 @@
 	<string>$(GLASSACT_UPDATE_FEED_URL)</string>
 	<key>SUPublicEDKey</key>
 	<string>$(GLASSACT_SPARKLE_PUBLIC_KEY)</string>
+	<key>SUAllowsAutomaticUpdates</key>
+	<false/>
 	<key>SUEnableInstallerLauncherService</key>
 	<true/>
 	<key>NSBonjourServices</key>
