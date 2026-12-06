@@ -707,3 +707,77 @@ fn vp8_lossy_encoder_round_trips_all_sizes_contents_and_qualities() {
         Err(Error::DimensionMismatch)
     );
 }
+
+#[test]
+fn vp8_fast_lossy_tiles_round_trip_cleanly() {
+    let mut enc = Encoder::new();
+    let mut dec = Decoder::new();
+    let mut state = 0x51A7_BEEF_1234_5678u64;
+    let mut dst = vec![0u8; 65536];
+
+    for &(w, h) in &[(64u32, 64u32), (37, 64), (64, 19), (17, 23)] {
+        let len = (w * h * 4) as usize;
+        let mut bgra = vec![0u8; len];
+        for y in 0..h {
+            for x in 0..w {
+                let o = ((y * w + x) * 4) as usize;
+                let jitter = (splitmix64(&mut state) & 15) as u8;
+                bgra[o] = ((x * 3 + y * 2) as u8).wrapping_add(jitter);
+                bgra[o + 1] = ((x * 2 + y * 4) as u8).wrapping_add(jitter >> 1);
+                bgra[o + 2] = (220u8.wrapping_sub((x * 3) as u8)).wrapping_add(jitter >> 2);
+                bgra[o + 3] = 0xFF;
+            }
+        }
+        let mut out = vec![0u8; len];
+        let mut out_full = vec![0u8; len];
+        let psnr_of = |a_buf: &[u8], b_buf: &[u8]| -> f64 {
+            let mut mse = 0.0f64;
+            for (a, b) in a_buf.as_chunks::<4>().0.iter().zip(b_buf.as_chunks::<4>().0.iter()) {
+                for ch in 0..3 {
+                    let d = a[ch] as f64 - b[ch] as f64;
+                    mse += d * d;
+                }
+                assert_eq!(b[3], 0xFF);
+            }
+            mse /= (w * h * 3) as f64;
+            if mse == 0.0 { 99.0 } else { 10.0 * (255.0 * 255.0 / mse).log10() }
+        };
+        for &q in &[50.0f32, 65.0, 80.0] {
+            let nf = enc.encode_lossy_bgra(&bgra, w, h, q, &mut dst).unwrap();
+            assert_eq!(dec.decode_bgra(&dst[..nf], w, h, &mut out_full).unwrap(), len);
+            let psnr_full = psnr_of(&bgra, &out_full);
+
+            let n = enc.encode_lossy_fast_bgra(&bgra, w, h, q, &mut dst).unwrap();
+            assert!(n > 20 && n < len, "fast VP8 {w}x{h} q={q}: got {n} B");
+            assert_eq!(dec.decode_bgra(&dst[..n], w, h, &mut out).unwrap(), len);
+            let psnr_fast = psnr_of(&bgra, &out);
+            assert!(
+                psnr_fast >= psnr_full - 2.5,
+                "fast VP8 {w}x{h} q={q} PSNR {psnr_fast:.2} dB vs full {psnr_full:.2} dB ({n} B vs {nf} B)"
+            );
+        }
+    }
+
+    #[cfg(feature = "capi")]
+    {
+        use glassact_webp::capi::*;
+        let mut bgra = vec![0x80u8; 64 * 64 * 4];
+        for (i, px) in bgra.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            *px = [(i & 0xFF) as u8, ((i * 3) & 0xFF) as u8, ((i * 5) & 0xFF) as u8, 0xFF];
+        }
+        unsafe {
+            let e = gwebp_encoder_new();
+            let d = gwebp_decoder_new();
+            let n = gwebp_encode_lossy_fast_bgra(e, bgra.as_ptr(), bgra.len(), 64, 64, 65.0, dst.as_mut_ptr(), dst.len());
+            assert!(n > 20 && n < bgra.len());
+            let mut out = vec![0u8; bgra.len()];
+            assert_eq!(gwebp_decode_bgra(d, dst.as_ptr(), n, 64, 64, 0, out.as_mut_ptr(), out.len()), bgra.len());
+            assert_eq!(
+                gwebp_encode_lossy_fast_bgra(core::ptr::null_mut(), bgra.as_ptr(), bgra.len(), 64, 64, 65.0, dst.as_mut_ptr(), dst.len()),
+                0
+            );
+            gwebp_decoder_free(d);
+            gwebp_encoder_free(e);
+        }
+    }
+}

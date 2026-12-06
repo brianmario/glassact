@@ -57,6 +57,8 @@ public struct ViewerStats: Sendable {
     public var deltaBaseMisses = 0
     public var reasmExpired = 0
     public var lossyPaintsApplied = 0
+    /// Transient lossy VP8 tiles (`Opcode.webp`, #121) applied to the canvas.
+    public var lossyTilesApplied = 0
     /// Total wire bytes received (control + datagrams + video stream) —
     /// the app samples this for the title-bar bandwidth readout.
     public var bytesIn = 0
@@ -354,29 +356,39 @@ public final class ViewerEngine: @unchecked Sendable {
     /// transient cursor shapes (drag badges); opting out keeps the host
     /// burning the pointer into pixels.
     private let advertiseCursor: Bool
+    /// Whether to advertise `WireCaps.lossyTiles` (`Opcode.webp`, #121):
+    /// interactive viewers enable it so video-less motion goes lossy-first;
+    /// lossless-only headless agents (`video: false`) disable it.
+    private let advertiseLossyTiles: Bool
 
     /// One decoder for every codec it offers: `supportedVideoCodecs`, one caps bit each
     /// (`WireCaps.bit(forVideoCodec:)`; the rig's mock codecs, and VideoToolbox's).
     public convenience init(transport: any GlassActTransport,
                             videoDecoderFactory: (() -> any VideoRegionDecoder)? = nil,
                             supportedVideoCodecs: [UInt8] = [VideoCodec.hevc],
-                            advertiseCursor: Bool = true) {
+                            advertiseCursor: Bool = true,
+                            advertiseLossyTiles: Bool = true) {
         let caps = supportedVideoCodecs.reduce(UInt32(0)) { $0 | WireCaps.bit(forVideoCodec: $1) }
         self.init(transport: transport, videoCaps: videoDecoderFactory == nil ? 0 : caps,
-                  decoders: videoDecoderFactory.map { f in { _ in f() } }, advertiseCursor: advertiseCursor)
+                  decoders: videoDecoderFactory.map { f in { _ in f() } },
+                  advertiseCursor: advertiseCursor, advertiseLossyTiles: advertiseLossyTiles)
     }
 
     /// A decoder a codec, and the caps `videoDecoders` offers (nil: no video).
     public convenience init(transport: any GlassActTransport, videoDecoders: ViewerVideoDecoders?,
-                            advertiseCursor: Bool = true) {
+                            advertiseCursor: Bool = true,
+                            advertiseLossyTiles: Bool = true) {
         self.init(transport: transport, videoCaps: videoDecoders?.caps ?? 0,
-                  decoders: videoDecoders.map { d in { d.decoder(forCodec: $0) } }, advertiseCursor: advertiseCursor)
+                  decoders: videoDecoders.map { d in { d.decoder(forCodec: $0) } },
+                  advertiseCursor: advertiseCursor, advertiseLossyTiles: advertiseLossyTiles)
     }
 
     private init(transport: any GlassActTransport, videoCaps: UInt32,
-                 decoders: ((UInt8) -> (any VideoRegionDecoder)?)?, advertiseCursor: Bool) {
+                 decoders: ((UInt8) -> (any VideoRegionDecoder)?)?,
+                 advertiseCursor: Bool, advertiseLossyTiles: Bool) {
         self.transport = transport
         self.advertiseCursor = advertiseCursor
+        self.advertiseLossyTiles = advertiseLossyTiles
         self.video = VideoRegionTable(decoders: decoders)
         self.videoCaps = decoders == nil ? 0 : videoCaps
         // One spare byte: the Compression framework returns dst.count for a
@@ -458,7 +470,7 @@ public final class ViewerEngine: @unchecked Sendable {
                     // Accept unconditionally in-session (geoMode 0): window mode
                     // is host-authoritative — no geometry to negotiate.
                     sendControl(.helloOK(ver: WireVersion.current,
-                                         caps: (advertiseCursor ? WireCaps.cursor : 0) | videoCaps | WireCaps.hostDisplaySize,
+                                         caps: helloOKCaps,
                                          geoMode: GeometryMode.none, geoWidth: 0, geoHeight: 0, geoScale: 0))
                     break
                 }
@@ -485,7 +497,7 @@ public final class ViewerEngine: @unchecked Sendable {
                 // Reply first so the host learns our version even on mismatch;
                 // both sides then fail symmetrically.
                 sendControl(.helloOK(ver: WireVersion.current,
-                                     caps: (advertiseCursor ? WireCaps.cursor : 0) | videoCaps | WireCaps.hostDisplaySize,
+                                     caps: helloOKCaps,
                                      geoMode: geo?.mode ?? GeometryMode.none,
                                      geoWidth: UInt16(clamping: geo?.w ?? 0),
                                      geoHeight: UInt16(clamping: geo?.h ?? 0),
@@ -1125,12 +1137,20 @@ public final class ViewerEngine: @unchecked Sendable {
         }
         // INV-8: straight into the canvas rect, exactly as coded.
         TileOps.apply(tight: source, into: canvas, canvasWidth: grid.width, x: x, y: y, tw: tw, th: th)
+        if opcode == Opcode.webp { stats.lossyTilesApplied += 1 }
         traceTile(tile, "viewer apply seq=\(seq) hash=\(String(XXH64.hash([UInt8](source)), radix: 16))")
         commitTile(tile, seq: seq, captureTimestampUS: captureTimestampUS)
     }
 
-    /// Decodes an absolute-codec payload (RAW / LZ4 / LZBITMAP / VP8L) of a
-    /// `width × height` BGRA rect; nil unless it decodes to exactly that
+    private var helloOKCaps: UInt32 {
+        (advertiseCursor ? WireCaps.cursor : 0)
+            | (advertiseLossyTiles ? WireCaps.lossyTiles : 0)
+            | videoCaps
+            | WireCaps.hostDisplaySize
+    }
+
+    /// Decodes an absolute-codec payload (RAW / LZ4 / LZBITMAP / VP8L / VP8) of
+    /// a `width × height` BGRA rect; nil unless it decodes to exactly that
     /// many bytes. RAW is returned in place; the rest land in `decodeScratch`
     /// (valid until the next decode).
     private func decodeInner(_ opcode: UInt8, _ payload: UnsafeRawBufferPointer,
@@ -1146,6 +1166,8 @@ public final class ViewerEngine: @unchecked Sendable {
             decoded = lz4.decodeBitmap(src: payload, dst: decodeScratch)
         case Opcode.webpl:
             decoded = webp.decodeLossless(src: payload, width: width, height: height, dst: decodeScratch)
+        case Opcode.webp:
+            decoded = webp.decodeBGRA(src: payload, width: width, height: height, dst: decodeScratch)
         default:
             return nil
         }

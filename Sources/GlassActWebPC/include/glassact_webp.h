@@ -62,6 +62,17 @@ size_t gwebp_encode_lossy_bgra_strided(
     size_t dst_len
 );
 
+size_t gwebp_encode_lossy_fast_bgra(
+    GWebPEncoder *enc,
+    const uint8_t *bgra,
+    size_t bgra_len,
+    uint32_t width,
+    uint32_t height,
+    float quality,
+    uint8_t *dst,
+    size_t dst_len
+);
+
 #ifdef __cplusplus
 }
 #endif

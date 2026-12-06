@@ -104,6 +104,9 @@ public struct HostStats: Sendable {
     public var batchCapDeferredTiles = 0
     public var tileBytesOut = 0 // datagram (tile-record) bytes only — the governed path
     public var lossyFirstPaintsSent = 0
+    /// Churning tiles encoded with transient lossy VP8 (`Opcode.webp`) when no
+    /// video region can form (#121).
+    public var lossyTilesSent = 0
     /// The governor's current refill rate (bytes/s) under the rate policy.
     public var governorRate = 0
     /// The governor's decreases so far, by cause (§4.9): a building queue
@@ -150,6 +153,8 @@ public final class HostEngine: @unchecked Sendable {
         /// Tile-cache involvement: 0 none, 1 this send STOREs into cacheSlot,
         /// 2 this send is a REF to cacheSlot.
         var cacheKind: UInt8 = 0
+        /// True when this send carries transient lossy VP8 (`Opcode.webp`, #121).
+        var lossy: Bool = false
         var cacheSlot: UInt16 = 0
         /// Unconfirmed datagrams still carrying fragments of this tile. The
         /// tile's send is ACK-confirmed only when this reaches zero — for a
@@ -270,6 +275,41 @@ public final class HostEngine: @unchecked Sendable {
     private var webpSkips: ContiguousArray<UInt8>
     private var webpBackoff: ContiguousArray<UInt8>
     private var webpTryFlags: ContiguousArray<UInt8>
+    /// Lossy-first churning tiles when no video region can form (#121):
+    /// per-tile last change timestamp (µs), consecutive churn count within
+    /// `lossyChurnWindowUS`, and per-qualifying-tile lossy encode flags.
+    private var tileChangedUS: ContiguousArray<UInt64>
+    private var tileChurnCount: ContiguousArray<UInt8>
+    private var lossyTryFlags: ContiguousArray<UInt8>
+    /// Negotiated from the viewer's HELLO_OK `WireCaps.lossyTiles` bit.
+    public private(set) var lossyTilesNegotiated = false
+    /// Enable lossy-first churning tiles when no video region can form (#121).
+    /// Off only for A/B benchmarking (`--no-lossy-tiles`) or tests.
+    public var lossyTilesEnabled = true
+    /// How long a lossy tile must hold still before settling to exact lossless
+    /// (matches video's `defaultHandoffStillUS`, 1 s).
+    public var lossySettleStillUS: UInt64 = HostEngine.defaultLossySettleStillUS
+    /// Lossy VP8 quality (0–100) for churning tiles.
+    public var lossyTileQuality: Float = HostEngine.defaultLossyTileQuality
+    public static let lossyChurnWindowUS: UInt64 = 500_000
+    /// Consecutive repeat changes within `lossyChurnWindowUS` before a tile
+    /// enters lossy-first mode (`2` = 3rd change, keeping 1–2 frame UI switches
+    /// lossless while sustained 60 Hz motion enters lossy in ~50 ms).
+    public static let lossyChurnMinRepeats: UInt8 = 2
+    /// Minimum churning tiles on a tick before lossy-first engages (mirrors
+    /// video's `pinnedFormMinTiles = 32` so typing, carets, and small spinners
+    /// stay 100 % lossless).
+    public static let lossyChurnMinTiles = HostEngine.pinnedFormMinTiles
+    public static let defaultLossySettleStillUS: UInt64 = 1_000_000
+    public static let defaultLossyTileQuality: Float = 65
+    /// True when churning tiles should go lossy-first: viewer supports
+    /// `Opcode.webp`, feature is enabled, and no video region can form.
+    var lossyTileModeActive: Bool {
+        lossyTilesEnabled && lossyTilesNegotiated && (!videoNegotiated || videoStalled) && !regionActive
+    }
+    /// Tiles currently showing (or awaiting ACK of) transient lossy pixels that
+    /// still owe an exact lossless settle (`INV-8`).
+    public var pendingLossyTiles: Int { ledger.lossyPendingCount }
     #if os(macOS)
     /// Apple-silicon Metal VP8L 64×64 tile encoder for large bursts & settles (`>= metalWebpMinTiles`),
     /// overlapping GPU VP8L with CPU `extract + LZ4 + LZBITMAP + DELTA` (`INV-7`: grow-only buffers).
@@ -947,6 +987,9 @@ public final class HostEngine: @unchecked Sendable {
         webpSkips = ContiguousArray(repeating: 0, count: grid.count)
         webpBackoff = ContiguousArray(repeating: 0, count: grid.count)
         webpTryFlags = ContiguousArray(repeating: 0, count: grid.count)
+        tileChangedUS = ContiguousArray(repeating: 0, count: grid.count)
+        tileChurnCount = ContiguousArray(repeating: 0, count: grid.count)
+        lossyTryFlags = ContiguousArray(repeating: 0, count: grid.count)
         deltaBases = ContiguousArray(repeating: 0, count: grid.count)
         lastObservedHash = ContiguousArray(repeating: 0, count: grid.count)
         inRegion = ContiguousArray(repeating: false, count: grid.count)
@@ -1135,6 +1178,7 @@ public final class HostEngine: @unchecked Sendable {
                     videoNegotiated = !negotiatedVideoCodecs.isEmpty
                     cursorNegotiated = caps & WireCaps.cursor != 0
                     reducedFramesNegotiated = videoAV1FromGlassAct && caps & WireCaps.videoReducedFrames != 0
+                    lossyTilesNegotiated = caps & WireCaps.lossyTiles != 0
                     // The handshake round trip seeds SRTT so the first batch
                     // timeout and tile-governor start are already RTT-aware.
                     // (An arrival stamp can predate a re-offered HELLO's
@@ -1301,6 +1345,9 @@ public final class HostEngine: @unchecked Sendable {
         // (an encoder that stopped answering stays given up: a resize doesn't revive it)
         stalledVideoCodecs = previous.stalledVideoCodecs
         videoStalled = previous.videoStalled
+        lossyTilesEnabled = previous.lossyTilesEnabled
+        lossySettleStillUS = previous.lossySettleStillUS
+        lossyTileQuality = previous.lossyTileQuality
         if let q = previous.clientQuality {
             applyQualityPolicy(scalePct: q.scalePct, floor: q.floor, preferSharpness: q.preferSharpness,
                                preferSmoothness: q.preferSmoothness)
@@ -1365,6 +1412,11 @@ public final class HostEngine: @unchecked Sendable {
         if regionActive && !contentPaused && nowUS &- regionLastChangeUS >= quietUS {
             dissolveRegion()
         }
+        // Lossy tiles (#121): captures may stop while lossy tiles wait out their
+        // stillness timer — promote settled lossy tiles into pendingRepaint here
+        // so the host app's static drain (`pendingRepaintTiles > 0`) fires and
+        // settles them back to exact lossless (INV-8).
+        promoteLossySettles(nowUS: nowUS)
         // No application keepalive datagrams (INV-10 holds exactly): QUIC's
         // own keepalive on both tunnels (QUICTransport.keepAliveS) keeps an
         // idle flow — pinned mode can idle it for minutes — alive through
@@ -1619,6 +1671,7 @@ public final class HostEngine: @unchecked Sendable {
         let signpostState = Signposts.host.beginInterval("encode", id: Signposts.host.makeSignpostID())
         defer { Signposts.host.endInterval("encode", signpostState) }
 
+        promoteLossySettles(nowUS: nowUS)
         collectCandidates(dirtyRects: dirtyRects)
 
         let slot = batches[0].active ? 1 : 0
@@ -1678,7 +1731,20 @@ public final class HostEngine: @unchecked Sendable {
         // 2-D drag); on success the SCROLL op ships via control, the
         // shadow/acked maps shift, and qualification sees most tiles already
         // satisfied.
+        let scrollsBefore = stats.scrollsSent
         maybeEmitScroll(frame: frame, bytesPerRow: bytesPerRow)
+        let scrolledThisTick = stats.scrollsSent > scrollsBefore
+
+        // Lossy-first churn tracking (#121): run AFTER scroll detection. If a
+        // SCROLL was emitted this tick, keep the exposed residual strip lossless
+        // (`ackedHash` stays exact so the next scroll frame can shift it via
+        // 16-byte SCROLL instead of falling out of scroll detection). Also gate
+        // on `lossyChurnMinTiles` (32, matching `pinnedFormMinTiles`) so typing,
+        // streamed terminal output, and small spinners stay 100 % lossless.
+        let churningCount = lossyTileModeActive
+            ? updateTileChurn(nowUS: nowUS, scrolled: scrolledThisTick) : 0
+        let lossyMode = lossyTileModeActive && !scrolledThisTick
+            && churningCount >= Self.lossyChurnMinTiles
 
         // The batch seq is claimed AFTER any scroll emission: the scroll
         // consumes a seq of its own, and the residual batch must be strictly
@@ -1738,7 +1804,10 @@ public final class HostEngine: @unchecked Sendable {
             let i = lo + (start + n) % span
             let idx = Int(worklist[i])
             let h = hashResults[i]
-            if ledger.qualifies(idx, hash: h) {
+            let allowLossy = lossyMode
+                && tileChurnCount[idx] >= Self.lossyChurnMinRepeats
+                && Self.elapsedUS(nowUS, since: tileChangedUS[idx]) < lossySettleStillUS
+            if ledger.qualifies(idx, hash: h, allowLossy: allowLossy) {
                 let owedSpent = passBudgetStart - governorBudget
                 guard governorBudget > 0, pass == 0 || owedSpent < owedCap else {
                     governorDeferred += 1
@@ -1760,6 +1829,7 @@ public final class HostEngine: @unchecked Sendable {
                     continue
                 }
                 governorBudget -= estimate
+                lossyTryFlags[qualTiles.count] = allowLossy ? 1 : 0
                 qualTiles.append(worklist[i])
                 qualHashes.append(h)
             }
@@ -1813,6 +1883,11 @@ public final class HostEngine: @unchecked Sendable {
             #endif
             for q in 0..<qualCount {
                 let idx = Int(qualTiles[q])
+                if lossyTryFlags[q] != 0 {
+                    deltaBases[q] = 0
+                    webpTryFlags[q] = 0
+                    continue
+                }
                 deltaBases[q] = deltaRecords && ledger[idx].inflightSeq == 0
                     ? ledger[idx].ackedHash : 0
                 if tryWebP {
@@ -1865,24 +1940,28 @@ public final class HostEngine: @unchecked Sendable {
             qualTiles.withUnsafeBufferPointer { tilesBuf in
                 encodeMeta.withUnsafeMutableBufferPointer { metaBuf in
                     webpTryFlags.withUnsafeBufferPointer { flagsBuf in
-                        for worker in encodeWorkers {
-                            worker.webpSubPixelBudget = Self.deltaWebpPixelBudgetPerWorker
-                        }
-                        deltaBases.withUnsafeBufferPointer { basesBuf in
-                            let job = PayloadEncodeJob(
-                                frame: frame, bytesPerRow: bytesPerRow, grid: grid,
-                                tiles: tilesBuf,
-                                retentionBase: retention[slot].baseAddress!,
-                                outBase: encodeOut.baseAddress!,
-                                meta: metaBuf,
-                                count: qualCount, workers: encodeWorkers, webpTry: flagsBuf,
-                                deltaBases: basesBuf,
-                                shadow: UnsafeRawBufferPointer(shadow), canvasWidth: grid.width,
-                                vp8lEffort: tileEffort(qualifiedTiles: qualCount))
-                            if qualCount >= 8 {
-                                DispatchQueue.concurrentPerform(iterations: encodeWorkers.count) { job.run($0) }
-                            } else {
-                                job.runSerially()
+                        lossyTryFlags.withUnsafeBufferPointer { lossyBuf in
+                            for worker in encodeWorkers {
+                                worker.webpSubPixelBudget = Self.deltaWebpPixelBudgetPerWorker
+                            }
+                            deltaBases.withUnsafeBufferPointer { basesBuf in
+                                let job = PayloadEncodeJob(
+                                    frame: frame, bytesPerRow: bytesPerRow, grid: grid,
+                                    tiles: tilesBuf,
+                                    retentionBase: retention[slot].baseAddress!,
+                                    outBase: encodeOut.baseAddress!,
+                                    meta: metaBuf,
+                                    count: qualCount, workers: encodeWorkers, webpTry: flagsBuf,
+                                    lossyTry: lossyBuf,
+                                    deltaBases: basesBuf,
+                                    shadow: UnsafeRawBufferPointer(shadow), canvasWidth: grid.width,
+                                    vp8lEffort: tileEffort(qualifiedTiles: qualCount),
+                                    lossyQuality: lossyTileQuality)
+                                if qualCount >= 8 {
+                                    DispatchQueue.concurrentPerform(iterations: encodeWorkers.count) { job.run($0) }
+                                } else {
+                                    job.runSerially()
+                                }
                             }
                         }
                     }
@@ -1976,7 +2055,8 @@ public final class HostEngine: @unchecked Sendable {
                     cacheSlot = UInt16(hit)
                     cache.pinRef(hit)
                     stats.cacheRefsSent += 1
-                } else if meta.opcode != Opcode.delta, let slot = cache.beginStore(hash: hash) {
+                } else if meta.opcode != Opcode.delta && meta.opcode != Opcode.webp,
+                          let slot = cache.beginStore(hash: hash) {
                     cacheKind = 1
                     cacheSlot = UInt16(slot)
                     stats.cacheStoresSent += 1
@@ -2027,14 +2107,16 @@ public final class HostEngine: @unchecked Sendable {
                 offset += fragLen
             }
 
+            let isLossy = cacheKind == 0 && opcode == Opcode.webp
+            if isLossy { stats.lossyTilesSent += 1 }
             batches[slot].tiles.append(BatchTile(tileIdx: UInt16(idx), hash: hash,
                                                  firstDgram: firstDgram, lastDgram: lastDgram,
-                                                 cacheKind: cacheKind, cacheSlot: cacheSlot,
-                                                 remaining: 0))
+                                                 cacheKind: cacheKind, lossy: isLossy,
+                                                 cacheSlot: cacheSlot, remaining: 0))
             // INV-9: one in-flight slot per tile — overwrites any prior send;
             // ACKs for the overwritten send are ignored by the seq guard.
-            ledger.markInflight(idx, hash: hash, seq: frameSeq)
-            traceTile(idx, "host send seq=\(frameSeq) hash=\(String(hash, radix: 16)) op=\(opcode)")
+            ledger.markInflight(idx, hash: hash, seq: frameSeq, lossy: isLossy)
+            traceTile(idx, "host send seq=\(frameSeq) hash=\(String(hash, radix: 16)) op=\(opcode)\(isLossy ? " lossy" : "")")
             qualified += 1
             stats.tilesSent += 1
         }
@@ -2344,6 +2426,65 @@ public final class HostEngine: @unchecked Sendable {
             if candidateMark[i] != candidateEpoch && !videoHolds(i) {
                 candidateMark[i] = candidateEpoch
                 worklist.append(Int32(i))
+            }
+        }
+    }
+
+    /// Updates per-tile churn tracking (`lastObservedHash`, `tileChangedUS`,
+    /// `tileChurnCount`) when lossy-first tile mode is active (#121), returning
+    /// how many tiles on this tick are actively churning. A tile enters churn
+    /// after `lossyChurnMinRepeats` repeat changes within `lossyChurnWindowUS`,
+    /// keeping one-shot / 2-frame UI edits on the lossless path. When a SCROLL
+    /// op was emitted this tick, churn streaks reset so newly exposed scroll
+    /// strips stay lossless and scroll-eligible.
+    private func updateTileChurn(nowUS: UInt64, scrolled: Bool) -> Int {
+        let stamp = max(nowUS, 1)
+        let still = lossySettleStillUS
+        var churning = 0
+        for i in 0..<worklist.count {
+            let idx = Int(worklist[i])
+            let h = hashResults[i]
+            let prev = lastObservedHash[idx]
+            if scrolled {
+                lastObservedHash[idx] = h
+                tileChurnCount[idx] = 0
+                if prev != 0 && h != prev { tileChangedUS[idx] = stamp }
+                continue
+            }
+            if prev == 0 {
+                lastObservedHash[idx] = h
+                tileChangedUS[idx] = 0
+                tileChurnCount[idx] = 0
+            } else if h != prev {
+                lastObservedHash[idx] = h
+                if tileChangedUS[idx] != 0 && Self.elapsedUS(stamp, since: tileChangedUS[idx]) <= Self.lossyChurnWindowUS {
+                    tileChurnCount[idx] = tileChurnCount[idx] == .max ? .max : tileChurnCount[idx] + 1
+                } else {
+                    tileChurnCount[idx] = 0
+                }
+                tileChangedUS[idx] = stamp
+            }
+            if tileChurnCount[idx] >= Self.lossyChurnMinRepeats
+                && Self.elapsedUS(stamp, since: tileChangedUS[idx]) < still {
+                churning += 1
+            }
+        }
+        return churning
+    }
+
+    /// Schedules exact lossless settle repaints for lossy tiles that have held
+    /// still for `lossySettleStillUS` (or if lossy tile mode turned off),
+    /// ensuring no tile is ever stranded lossy once motion stops (INV-8, #121).
+    func promoteLossySettles(nowUS: UInt64) {
+        guard ledger.lossyPendingCount > 0, !contentPaused else { return }
+        let still = lossySettleStillUS
+        let modeActive = lossyTileModeActive
+        for idx in 0..<grid.count where ledger.lossyPending[idx] {
+            // Skip tiles that already have an exact lossless settle in flight.
+            if ledger[idx].inflightSeq != 0 && !ledger[idx].inflightLossy { continue }
+            if !modeActive || Self.elapsedUS(nowUS, since: tileChangedUS[idx]) >= still {
+                tileChurnCount[idx] = 0
+                ledger.scheduleRepaint(idx)
             }
         }
     }

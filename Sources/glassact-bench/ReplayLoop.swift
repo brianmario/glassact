@@ -251,6 +251,8 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
     if opts.has("limit-mbit") { host.rateLimit = .megabits(opts.int("limit-mbit", 25)) }
     if opts.has("vp8l-effort") { host.vp8lEffort = Int32(opts.int("vp8l-effort", 4)) }
     if opts.has("keyframe-effort") { host.keyframeEffort = Int32(opts.int("keyframe-effort", 4)) }
+    if opts.has("no-lossy-tiles") { host.lossyTilesEnabled = false }
+    if opts.has("lossy-tile-q") { host.lossyTileQuality = Float(opts.int("lossy-tile-q", 65)) }
     let viewer = ViewerEngine(transport: link.b, videoDecoderFactory: decoderFactory,
                               supportedVideoCodecs: viewerCodecs)
     var viewerFailure: String?
@@ -494,8 +496,12 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
             sinceEncodeMS = 0
             if host.openBatchCount == 0 && host.stats.lastTickQualifiedTiles == 0
                 && host.activeVideoRegionCount == 0 && host.pendingRepaintTiles == 0
+                && host.pendingLossyTiles == 0
                 && !host.keyframeInFlight
                 && link.pendingDatagramCount == 0 {
+                if finalExactUS == nil && frames > 0 && viewerExact() {
+                    finalExactUS = link.nowUS - lastFeedUS
+                }
                 settled = true
                 break
             }
@@ -574,7 +580,7 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
       datagrams: sent \(host.stats.datagramsSent)  dropped \(link.droppedDatagrams)  \
     duplicated \(link.duplicatedDatagrams)  bytes \(formatBytes(host.stats.bytesOut))
       viewer: applied \(viewer.stats.recordsApplied)  stale \(viewer.stats.recordsStale)  \
-    acks \(viewer.stats.acksSent)
+    acks \(viewer.stats.acksSent)  lossy tiles \(host.stats.lossyTilesSent)/\(viewer.stats.lossyTilesApplied)
       video: regions formed \(host.stats.videoRegionsFormed) dissolved \(host.stats.videoRegionsDissolved)  \
     frames \(host.stats.videoFramesSent)  video bytes \(formatBytes(host.stats.videoBytesSent))  \
     viewer applied \(viewer.stats.videoFramesApplied)  undecodable \(viewer.stats.videoDecodeFailures)  \

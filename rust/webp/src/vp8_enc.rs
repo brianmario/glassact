@@ -482,6 +482,28 @@ impl Default for Vp8MbScratch {
     }
 }
 
+/// Single-pass division-free deadzone quantization (no trellis DP, no rate estimation).
+/// Used by `encode_bgra_strided_fast` for high-throughput churning 64×64 lossy tiles.
+#[inline]
+fn deadzone_quantize_block(raw: &[i16; 16], fq: &FastQuant, start: usize, levels_zz: &mut [i16; 16]) -> usize {
+    let mut last_nz = 0usize;
+    for n in start..16 {
+        let v = raw[ZIGZAG[n]] as i32;
+        let abs_v = v.abs();
+        let ac = usize::from(n > 0);
+        if abs_v < fq.zero_thresh[ac] {
+            levels_zz[n] = 0;
+        } else {
+            let mag = fq.div(abs_v + fq.fast_bias[ac], ac).min(MAX_LEVEL);
+            levels_zz[n] = (if v < 0 { -mag } else { mag }) as i16;
+            if mag != 0 {
+                last_nz = n + 1;
+            }
+        }
+    }
+    last_nz
+}
+
 /// Single-pass division-free deadzone quantization + transform-domain RD score (`dist_256, rate_256, nz`).
 /// Used during mode screening so we never run trellis or iDCT on losing candidate modes.
 #[inline]
@@ -1202,6 +1224,33 @@ impl Vp8Encoder {
         quality: f32,
         dst: &mut [u8],
     ) -> Result<usize> {
+        self.encode_bgra_impl::<false>(bgra, width, height, bytes_per_row, quality, dst)
+    }
+
+    /// Fast single-pass I16x16 + deadzone VP8 lossy encoder for churning 64×64 tiles:
+    /// skips I4x4 mode search, trellis DP, and Pass-2 `COEFF_UPDATE_PROBS` for ~4–5× faster
+    /// encoding while emitting standard RFC 6386 / RFC 9649 VP8 bitstreams.
+    pub fn encode_bgra_strided_fast(
+        &mut self,
+        bgra: &[u8],
+        width: u32,
+        height: u32,
+        bytes_per_row: usize,
+        quality: f32,
+        dst: &mut [u8],
+    ) -> Result<usize> {
+        self.encode_bgra_impl::<true>(bgra, width, height, bytes_per_row, quality, dst)
+    }
+
+    fn encode_bgra_impl<const FAST: bool>(
+        &mut self,
+        bgra: &[u8],
+        width: u32,
+        height: u32,
+        bytes_per_row: usize,
+        quality: f32,
+        dst: &mut [u8],
+    ) -> Result<usize> {
         if width == 0 || height == 0 || width > MAX_DIMENSION || height > MAX_DIMENSION {
             return Err(Error::DimensionMismatch);
         }
@@ -1341,8 +1390,8 @@ impl Vp8Encoder {
                 let top_nz_in = self.top_nz[mb_x];
                 let left_nz_in = left_nz;
 
-                // --- 2a. Screen 4 I16x16 modes fast -> trellis + recon ONLY the winner ---
-                let i16_res = choose_best_i16(
+                // --- 2a. Screen 4 I16x16 modes fast -> quantize + recon ONLY the winner ---
+                let i16_res = choose_best_i16::<FAST>(
                     &src_y_mb,
                     mb_y > 0,
                     mb_x > 0,
@@ -1356,8 +1405,8 @@ impl Vp8Encoder {
                     &mut self.mb_scratch,
                 );
 
-                // --- 2b. Evaluate I4x4 (SATD + fast screen -> trellis ONLY on winner, early-out vs I16) ---
-                let i4_res = if i16_res.sse == 0 && i16_res.all_zero {
+                // --- 2b. Evaluate I4x4 (skipped in FAST tile mode) ---
+                let i4_res = if FAST || (i16_res.sse == 0 && i16_res.all_zero) {
                     None
                 } else {
                     let tr_row = y_off - rec_y_stride;
@@ -1426,7 +1475,7 @@ impl Vp8Encoder {
                 let u_tl = self.rec_u[uv_off - rec_uv_stride - 1];
                 let v_tl = self.rec_v[uv_off - rec_uv_stride - 1];
 
-                let uv_res = choose_best_uv(
+                let uv_res = choose_best_uv::<FAST>(
                     &src_u_mb,
                     &src_v_mb,
                     mb_y > 0,
@@ -1530,35 +1579,38 @@ impl Vp8Encoder {
         };
 
         // 4. Pass 2a: Tally exact token branch statistics & compute optimal probability updates.
-        let mut counter = CountSink::default();
-        self.count_all_residuals(mb_w, mb_h, use_skip_proba, &mut counter);
-
         let mut opt_probs = DEFAULT_COEFF_PROBS;
         let mut updated = [[[[false; NUM_PROBAS]; NUM_CTX]; NUM_BANDS]; NUM_TYPES];
-        for t in 0..NUM_TYPES {
-            for b in 0..NUM_BANDS {
-                for c in 0..NUM_CTX {
-                    for p in 0..NUM_PROBAS {
-                        let n0 = counter.counts[t][b][c][p][0] as u64;
-                        let n1 = counter.counts[t][b][c][p][1] as u64;
-                        let tot = n0 + n1;
-                        if tot == 0 {
-                            continue;
-                        }
-                        let p_new = (((256 * n0) + (tot >> 1)) / tot).clamp(1, 255) as u8;
-                        let p_old = DEFAULT_COEFF_PROBS[t][b][c][p];
-                        if p_new == p_old {
-                            continue;
-                        }
-                        let upd_p = COEFF_UPDATE_PROBS[t][b][c][p];
-                        let old_cost = n0 * (cost0(p_old) as u64) + n1 * (cost1(p_old) as u64) + (cost0(upd_p) as u64);
-                        let new_cost = n0 * (cost0(p_new) as u64)
-                            + n1 * (cost1(p_new) as u64)
-                            + (cost1(upd_p) as u64)
-                            + 8 * 256;
-                        if new_cost < old_cost {
-                            opt_probs[t][b][c][p] = p_new;
-                            updated[t][b][c][p] = true;
+        if !FAST {
+            let mut counter = CountSink::default();
+            self.count_all_residuals(mb_w, mb_h, use_skip_proba, &mut counter);
+
+            for t in 0..NUM_TYPES {
+                for b in 0..NUM_BANDS {
+                    for c in 0..NUM_CTX {
+                        for p in 0..NUM_PROBAS {
+                            let n0 = counter.counts[t][b][c][p][0] as u64;
+                            let n1 = counter.counts[t][b][c][p][1] as u64;
+                            let tot = n0 + n1;
+                            if tot == 0 {
+                                continue;
+                            }
+                            let p_new = (((256 * n0) + (tot >> 1)) / tot).clamp(1, 255) as u8;
+                            let p_old = DEFAULT_COEFF_PROBS[t][b][c][p];
+                            if p_new == p_old {
+                                continue;
+                            }
+                            let upd_p = COEFF_UPDATE_PROBS[t][b][c][p];
+                            let old_cost =
+                                n0 * (cost0(p_old) as u64) + n1 * (cost1(p_old) as u64) + (cost0(upd_p) as u64);
+                            let new_cost = n0 * (cost0(p_new) as u64)
+                                + n1 * (cost1(p_new) as u64)
+                                + (cost1(upd_p) as u64)
+                                + 8 * 256;
+                            if new_cost < old_cost {
+                                opt_probs[t][b][c][p] = p_new;
+                                updated[t][b][c][p] = true;
+                            }
                         }
                     }
                 }
@@ -2127,7 +2179,7 @@ struct I16Result {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn choose_best_i16(
+fn choose_best_i16<const FAST: bool>(
     src: &[u8; 256],
     has_top: bool,
     has_left: bool,
@@ -2158,7 +2210,7 @@ fn choose_best_i16(
     }
 
     // Stage A1: Transform-domain deadzone screening on top 1..2 modes (slot-swapped, zero 512B copy).
-    let n_screen = if top0.0.saturating_mul(100) < top1.0.saturating_mul(55) {
+    let n_screen = if FAST || top0.0.saturating_mul(100) < top1.0.saturating_mul(55) {
         1
     } else {
         2
@@ -2223,19 +2275,26 @@ fn choose_best_i16(
         }
     }
 
-    // Stage B: Exact trellis quantization + reconstruction ONLY on the winning I16x16 mode.
-    let (y2_len, y2_rate) = trellis_quantize_block::<true>(
-        &scratch.i16_y2_pair[best_slot],
-        &qp.y2,
-        4,
-        qp.lambda_trellis_y2,
-        costs,
-        1,
-        y2_ctx,
-        0,
-        &mut scratch.choice,
-        &mut scratch.i16_y2_zz,
-    );
+    // Stage B: Quantization + reconstruction ONLY on the winning I16x16 mode.
+    let (y2_len, y2_rate) = if FAST {
+        (
+            deadzone_quantize_block(&scratch.i16_y2_pair[best_slot], &qp.y2, 0, &mut scratch.i16_y2_zz),
+            0,
+        )
+    } else {
+        trellis_quantize_block::<true>(
+            &scratch.i16_y2_pair[best_slot],
+            &qp.y2,
+            4,
+            qp.lambda_trellis_y2,
+            costs,
+            1,
+            y2_ctx,
+            0,
+            &mut scratch.choice,
+            &mut scratch.i16_y2_zz,
+        )
+    };
 
     let uniform_dc: i16 = if y2_len > 1 {
         scratch.i16_y_dq.fill(0);
@@ -2267,18 +2326,25 @@ fn choose_best_i16(
         for bx in 0..4 {
             let idx = by * 4 + bx;
             let ctx = (l + (tnz & 1)) as usize;
-            let (blen, brate) = trellis_quantize_block::<true>(
-                &best_raw[idx],
-                &qp.y1,
-                6,
-                qp.lambda_trellis_y1,
-                costs,
-                0,
-                ctx,
-                1,
-                &mut scratch.choice,
-                &mut scratch.i16_y1_zz[idx],
-            );
+            let (blen, brate) = if FAST {
+                (
+                    deadzone_quantize_block(&best_raw[idx], &qp.y1, 1, &mut scratch.i16_y1_zz[idx]),
+                    0,
+                )
+            } else {
+                trellis_quantize_block::<true>(
+                    &best_raw[idx],
+                    &qp.y1,
+                    6,
+                    qp.lambda_trellis_y1,
+                    costs,
+                    0,
+                    ctx,
+                    1,
+                    &mut scratch.choice,
+                    &mut scratch.i16_y1_zz[idx],
+                )
+            };
             y1_lens[idx] = blen as u8;
             rate_bits += brate;
             l = u8::from(blen > 1);
@@ -2322,8 +2388,12 @@ fn choose_best_i16(
         lnz = (lnz >> 1) | (l << 7);
     }
 
-    let sse = sse16x16(src, best_pred);
-    let rd = ((sse as u64) << 8) + qp.lambda_mode * (rate_bits as u64);
+    let (sse, rd) = if FAST {
+        (0, 0)
+    } else {
+        let s = sse16x16(src, best_pred);
+        (s, ((s as u64) << 8) + qp.lambda_mode * (rate_bits as u64))
+    };
 
     I16Result {
         mode: best_mode,
@@ -2556,7 +2626,7 @@ struct UvResult {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn choose_best_uv(
+fn choose_best_uv<const FAST: bool>(
     src_u: &[u8; 64],
     src_v: &[u8; 64],
     has_top: bool,
@@ -2591,7 +2661,7 @@ fn choose_best_uv(
         }
     }
 
-    let n_screen = if top0.0.saturating_mul(100) < top1.0.saturating_mul(55) {
+    let n_screen = if FAST || top0.0.saturating_mul(100) < top1.0.saturating_mul(55) {
         1
     } else {
         2
@@ -2696,18 +2766,22 @@ fn choose_best_uv(
                 let idx = by * 2 + bx;
                 let off = by * 32 + bx * 4;
                 let ctx = (l + (c_tnz & 1)) as usize;
-                let (blen, _) = trellis_quantize_block::<false>(
-                    &raw_c[idx],
-                    &qp.uv,
-                    6,
-                    qp.lambda_trellis_uv,
-                    costs,
-                    2,
-                    ctx,
-                    0,
-                    &mut scratch.choice,
-                    &mut lvls[idx],
-                );
+                let (blen, _) = if FAST {
+                    (deadzone_quantize_block(&raw_c[idx], &qp.uv, 0, &mut lvls[idx]), 0)
+                } else {
+                    trellis_quantize_block::<false>(
+                        &raw_c[idx],
+                        &qp.uv,
+                        6,
+                        qp.lambda_trellis_uv,
+                        costs,
+                        2,
+                        ctx,
+                        0,
+                        &mut scratch.choice,
+                        &mut lvls[idx],
+                    )
+                };
                 lens[idx] = blen as u8;
                 l = u8::from(blen > 0);
                 c_tnz = (c_tnz >> 1) | (l << 3);

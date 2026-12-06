@@ -151,7 +151,7 @@ ScreenCaptureKit                              present (CALayer + IOSurface flip 
 latest-frame slot (newest wins)               blit: canvas ⊕ video overlay ⊕ cursor
    ▼ encodeQueue (.userInteractive)              ▲ applyQueue (.userInteractive)
 hash vs shadow → qualify → governor           Canvas (BGRA + per-tile seq)
-   ├─ tile encode (RAW/LZ4/LZBITMAP/VP8L/       ▲          ▲            ▲
+   ├─ tile encode (RAW/LZ4/LZBITMAP/VP8L/WEBP/  ▲          ▲            ▲
    │   DELTA/CACHE) → pack ── QUIC datagrams ───┘          │            │
    ├─ SCROLL ─────────────── QUIC control ──────────────────┘            │
    └─ video region (VT HEVC) / keyframes ── QUIC video stream ── overlay ┘
@@ -256,13 +256,14 @@ TileLedger / batches ◄────── QUIC control ─── ACK, NACKs, SC
 | 0x09 | LZBITMAP | `COMPRESSION_LZBITMAP` of RAW |
 | 0x0A | WEBPL | VP8L lossless (`exact = 1`, encoded by `rust/webp` on CPU or `MetalVP8LTileEncoder` on Apple-silicon GPU; decoded by `rust/webp`) of RAW |
 | 0x0B | DELTA | `mode u8, baseHash u64, [x,y,w,h u8 if mode 1], inner u8, inner…`. Mode 0 = whole-tile XOR against the base; mode 1 = an absolute sub-rect. The viewer applies it only if its tile hashes to `baseHash`, else it NACKs |
+| 0x0C | WEBP | VP8 lossy (`rust/webp`, single-pass fast mode) of RAW — transient paint for actively churning tiles when no video region can form (§4.3). Sent only to viewers advertising `lossyTiles` (§3.8); advances `tileSeq` under LWW and is overwritten by a lossless record once the tile holds still (INV-8) |
 
-- **Inner opcodes** (inside DELTA and CACHE STORE) are one of 0x01, 0x02, 0x09 or 0x0A.
+- **Inner opcodes** (inside DELTA and CACHE STORE) are one of 0x01, 0x02, 0x09 or 0x0A (`0x0C WEBP` is never valid as an inner opcode).
 - **Cache** has 4096 slots on each end. The host allocates slots.
 - **Reserved, never reuse:** `0x03 COPY`, `0x04 PALETTE`, `0x05 DCT`,
   `0x06 REFINE`, `0x08 VIDEO_REGION`. Scroll is a control TLV (§3.5) and
   video has its own stream (§3.7).
-- **Invalid:** `0x00`. Opcodes 0x0C+ are unassigned, and the viewer skips
+- **Invalid:** `0x00`. Opcodes 0x0D+ are unassigned, and the viewer skips
   opcodes it doesn't know.
 - **SKIP** is the absence of a record.
 
@@ -389,6 +390,7 @@ byte t/8, LSB first. Missing trailing bytes count as 0.
 | 10 | virtualDisplay | geoMode 4 allowed |
 | 11 | agentControl | TEXT_INPUT, AGENT_STATE, UI_TREE*, agent-flagged INPUT |
 | 12 | hostDisplaySize | the viewer shows the shared display's size: a host sends it HOST_DISPLAY (§3.5). Only the viewer's bit matters |
+| 13 | lossyTiles | the viewer decodes `Opcode.webp` (`0x0C`, transient lossy VP8 tiles for churning motion when no video region can form, §4.3). Only the viewer's bit matters: interactive Viewers advertise it; lossless-only headless agents (`video: false`) and older Viewers omit it and never receive `0x0C` |
 | 31 | displayList | the host lists its displays and shares the one the viewer picks (DISPLAY_LIST, DISPLAY_SELECT, §4.10). Only the host's bit matters. Bit 31 and types 0x60–0x62 are Duo Desktop's (github.com/Stratechery/duo-desktop), taken as its builds send them |
 
 **Enums:**
@@ -503,12 +505,15 @@ Capture runs only while something needs frames:
 
 ### 4.2 Tile bookkeeping (`TileLedger`)
 
-Per tile, in a flat array: `ackedHash` (0 = unknown, or cold), `inflightHash`
-and `inflightSeq`.
+Per tile, in a flat array: `ackedHash` (0 = unknown, cold, or showing transient
+lossy pixels), `lossyAckedHash` (transient lossy content acknowledged, never
+valid as a DELTA/SCROLL base), `inflightHash`, `inflightSeq` and `inflightLossy`.
 
 The ledger also holds:
-- `pendingRepaint`: cold tiles owed a repaint;
-- `carry`: warm tiles the governor deferred.
+- `pendingRepaint`: cold tiles owed a repaint (including settled lossy tiles);
+- `carry`: warm tiles the governor deferred;
+- `lossyPending`: tiles whose latest viewer paint is (or may be) lossy and that
+  owe an exact lossless settle once still (INV-8).
 
 Each open batch records its seq, send time and per-datagram tile lists. A tile
 commits only when *all* its datagrams are confirmed. The host also keeps an
@@ -571,11 +576,31 @@ tiles (repaint and carry). On the first tick after connect it is every tile.
     `deltaWebpPixelBudgetPerWorker` on bursts past 320 tiles or Metal tiles.
     Both encoders emit standard RFC 9649 `exact = 1` bitstreams and must be
     kept in sync whenever VP8L tile framing or transform behaviour changes.
+- **WEBP (lossy-first churning tiles, `0x0C`):** active only when no video
+  region can form (`!videoNegotiated || videoStalled`, no active region) and
+  the viewer advertised `WireCaps.lossyTiles` (§3.8). Churn tracking runs
+  *after* scroll detection; ticks that emit a `SCROLL` suppress lossy-first and
+  reset churn streaks so newly exposed strips stay exact (`ackedHash != 0`) for
+  the next 16-byte `SCROLL`. Lossy-first engages when ≥ 32 tiles on the tick
+  are actively churning (`lossyChurnMinTiles`, mirroring video's
+  `pinnedFormMinTiles`, each tile on its 3rd change within 500 ms so typing,
+  streamed terminal output, small spinners, and 1–2 frame UI switches stay
+  100 % lossless). Qualifying churning tiles try single-pass fast VP8
+  (`RustWebPEncoder.encodeLossyFast`, `q = 65`), skipping LZBITMAP, VP8L and
+  DELTA, and send `0x0C WEBP` only when it beats `min(RAW, LZ4)` by > 2× (so
+  compact text/UI stays crisp lossless). Sending `0x0C` clears `ackedHash = 0`
+  at send time (INV-3: never a DELTA or SCROLL base), marks `lossyPending`, and
+  never stores into the tile cache (exact memcmp-verified `CACHE REF` hits
+  still win and settle the tile lossless). Once a lossy tile holds still for
+  1 s (`lossySettleStillUS`, matching video's `defaultHandoffStillUS`), both
+  `HostEngine.tick(nowUS:)` and `encodeTick` promote it into `pendingRepaint`
+  (waking static drain even when captures stop), re-encoding it exact lossless
+  (`INV-8`) and clearing `lossyPending` on ACK.
 - **DELTA** is tried only on settled tiles (§4.8), and it must strictly beat the
   best full-tile result.
 - **CACHE** applies to full 64×64 tiles only:
   - a memcmp-verified hit sends an 11-byte REF, which beats everything;
-  - otherwise a non-DELTA tile is wrapped in STORE_APPLY.
+  - otherwise a non-DELTA, non-WEBP tile is wrapped in STORE_APPLY.
 
 **7. Pack** (`DatagramPacker`) into the budgeted datagrams (§3.3), send the
 whole batch with one `transport.sendDatagrams`, then
@@ -773,8 +798,9 @@ first negotiated codec whose encoder starts; START carries its id.
   region dissolves with a full repaint and its codec leaves the negotiated
   list (`stalledVideoCodecs`, kept across an in-session resize). The next
   region forms on the next codec, so a stalled AV1 leaves HEVC; with none
-  left, no region forms again in that session and lossless tiles carry the
-  screen. (Live, 2026-10-26: the service went silent for minutes right after
+  left, no region forms again in that session and tiles carry the screen
+  (churning tiles going lossy-first via `0x0C WEBP` when the viewer advertises
+  `lossyTiles`, settling exact lossless once still, §4.3). (Live, 2026-10-26: the service went silent for minutes right after
   a virtual display came up, and the session went black, then stopped
   answering PINGs. Live, 2026-11-17: Glass Act's AV1 didn't deliver its
   first picture in time, and before this the session lost HEVC with it.)

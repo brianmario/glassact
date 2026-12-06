@@ -192,3 +192,35 @@ pub unsafe extern "C" fn gwebp_encode_lossy_bgra_strided(
     }))
     .unwrap_or(0)
 }
+
+/// Fast single-pass I16x16 + deadzone lossy `RIFF/WEBP/VP8 ` encoder for churning 64×64
+/// tiles (`#121`). Returns bytes written to `dst`, or `0` on error / when output exceeds `dst_len`.
+///
+/// # Safety
+/// `enc` must be valid for exclusive access, `bgra` readable for `bgra_len` bytes,
+/// and `dst` writable for `dst_len` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gwebp_encode_lossy_fast_bgra(
+    enc: *mut GWebPEncoder,
+    bgra: *const u8,
+    bgra_len: usize,
+    width: u32,
+    height: u32,
+    quality: f32,
+    dst: *mut u8,
+    dst_len: usize,
+) -> usize {
+    if enc.is_null() || bgra.is_null() || dst.is_null() || bgra_len == 0 || dst_len == 0 {
+        return 0;
+    }
+    // SAFETY: caller guarantees disjoint, valid buffers and exclusive encoder access.
+    let encoder = unsafe { &mut (*enc).inner };
+    let input = unsafe { slice::from_raw_parts(bgra, bgra_len) };
+    let output = unsafe { slice::from_raw_parts_mut(dst, dst_len) };
+    catch_unwind(AssertUnwindSafe(|| {
+        encoder
+            .encode_lossy_fast_bgra(input, width, height, quality, output)
+            .unwrap_or(0)
+    }))
+    .unwrap_or(0)
+}

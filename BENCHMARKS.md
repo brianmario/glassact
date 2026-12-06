@@ -170,7 +170,8 @@ the numbers and the reasoning.
 | Our decoder's symbol search in NEON without the loop's branches (dav1d's count of the bounds above the value) | rejected | a 5K inter frame 87.1 → 95.9 ms: the count's latency lands on every use of the symbol, where a predicted exit lets the core run ahead | [entry](#our-av1-decoder-on-one-thread-16-bit-dcts-cdefs-no-op-blocks-branchless-bits-2026-11-23) |
 | Lossless 4:4:4 AV1 tiles from the hybrid (qindex 0, identity matrix) | not built | at qindex 1, short of lossless, text and UI tiles already cost 9–34 % more than VP8L's lossless ones | [entry](#lossless-444-av1-tiles-from-the-hybrid-a-bound-before-building-it-2026-11-17) |
 | AVIF lossless per 64×64 tile | rejected (re-measured 2026-10-31, 2026-11-16 with screen tools forced) | libaom's best (speed 0, palette and IntraBC on) still 1.2–2.5× VP8L z4's bytes; the hybrid has no lossless mode | [entry](#tiles-as-av1-lossless-and-lossy-avif-and-the-metal-encoder-against-vp8l-2026-10-31), [re-check](#tiles-as-avif-from-the-hybrid-re-measured-2026-11-16) |
-| Lossy WebP / AVIF tiles (incl. the hybrid's 4:2:0 key frames, 2026-11-16) | rejected | on text, lossless VP8L is smaller than WebP q90 (398 vs 423 B/tile on typing-cc) | [entry](#lossy-webp--avif-for-tiles--measured-and-rejected-2026-08-10) |
+| Lossy WebP / AVIF tiles (incl. the hybrid's 4:2:0 key frames, 2026-11-16) | rejected for general tiles; **revisited & kept for churning motion when no video region can form** (below, #121) | on text, lossless VP8L is smaller than WebP q90 (398 vs 423 B/tile on typing-cc) | [entry](#lossy-webp--avif-for-tiles--measured-and-rejected-2026-08-10) |
+| Lossy-first churning tiles (`0x0C WEBP`, `WireCaps.lossyTiles` bit 13) + 1 s lossless settle when no video region can form (#121) | kept (gated on `!videoNegotiated \|\| videoStalled`, `≥ 32` churning tiles on 3rd change in 500 ms, suppressed on `SCROLL` ticks, `> 2×` smaller than `min(RAW, LZ4)`, single-pass fast `rust/webp` VP8 `q65`) | 5K 22 Mbit/s video-off loop (300 f, M4 Pro): `movie` **913 → 9,992 tiles/s (10.9×)**, `images-scroll` **569 → 1,738 tiles/s (3.05×, −16.2 % enc)**, `photos` **655 → 1,644 tiles/s (2.51×)**, `typing-cc` **0 lossy tiles / byte-identical**; 5K `--mode encode`: `movie` **−89.9 % B / −56.8 % CPU**, `photos` **−58.1 % B** (CPU-only / Intel **−55.3 % B / −43.1 % CPU**), `scroll-win` 263/268 scrolls kept; 0 steady-state allocs (`INV-7`); 5K faulted goldens byte-exact (`INV-8`) | [entry](#lossy-first-churning-tiles-with-lossless-settle-when-no-video-region-can-form-121-2026-12-05) |
 | Route codecs by cheap signals (LZ4 size) | rejected | gating VP8L at LZ4 ≤ 12 KB costs +18.6 % bytes | [entry](#codec-routing-measurement-glassact-bench-routescan-2026-08-05) |
 | VP8L positional routing memory | kept | 96 % of probes avoided on churn, 0 % on text (zero regret) | [entry](#vp8l-routing-memory-positional-outcome-memory-2026-08-05) |
 | VP8L effort policy (4 on small ticks, 1 on bursts; keyframes 0/1) | kept | typing-cc encode CPU 5.74 → 2.62 s, cold tick 707 → 191 ms, ≤ +1.6 % steady bytes | [entry](#vp8l-effort-sweep--tick-size--rate-policy-2026-09-27) |
@@ -409,6 +410,57 @@ answered; each result stays in the log.
 Newest first. Entries keep the names and numbers of their day: a later
 entry may supersede an earlier one, and the decisions table above says
 which.
+
+### Lossy-first churning tiles with lossless settle when no video region can form (#121, 2026-12-05)
+
+Added an additive wire capability (`WireCaps.lossyTiles = 1 << 13`) and tile opcode (`Opcode.webp = 0x0C`, disallowed inside `DELTA` and `CACHE STORE_APPLY`) backed by a fast single-pass I16x16 + deadzone lossy VP8 path in `rust/webp` (`gwebp_encode_lossy_fast_bgra`, `RustWebPEncoder.encodeLossyFast`), for sessions where no video region can form (`GLASSACT_TILE_ONLY=1`, all video codecs stalled, or no negotiated video codec). Interactive Viewers advertise bit 13; older Viewers and lossless-only headless agents (`video: false`) omit it and never receive `0x0C`.
+
+**Gating & invariants:**
+- Churn detection runs *after* `maybeEmitScroll`: ticks that emit a `SCROLL` suppress lossy-first and reset churn streaks so newly exposed strips stay exact (`ackedHash != 0`) for subsequent 16-byte `SCROLL`s.
+- Engages only when `≥ 32` tiles on the tick are actively churning (`lossyChurnMinTiles = pinnedFormMinTiles`, each tile on its 3rd change within 500 ms), keeping typing, streamed terminal output, small spinners, and 1–2 frame UI switches 100 % lossless.
+- Per-tile 2× size margin (`lossyLen * 2 < min(RAW, LZ4)`): compact text/UI tiles stay crisp lossless while photographic/film churn drops 5–20×.
+- Sending `0x0C` clears `ackedHash = 0` at send time (`INV-3`, never a `DELTA`/`SCROLL` base) and sets `lossyPending`; exact `CACHE REF` hits still win and settle lossless. After `1 s` stillness (`lossySettleStillUS`), both `HostEngine.tick(nowUS:)` and `encodeTick` promote lossy tiles into `pendingRepaint` so even capture-stopped static screens drain back to exact lossless (`INV-8`).
+
+**5K video-off loop at 22 Mbit/s (`--mode loop --link-mbit 22 --link-buffer-ms 500 --latency 20-30 --frames 300`, M4 Pro Release; quality sweep `q55 / q65 / q75`, default `q65`):**
+
+| 5K trace | Mode | Applied tiles (`tiles/s`) | Lossy sent / applied | Tile bytes | Host enc | Viewer dg | Exact after last frame | Byte-exact |
+|---|---|---:|---:|---:|---:|---:|---:|---|
+| `movie` | lossless | 14,427 (913/s) | 0 / 0 | 23.51 MB | 3,231.9 ms | 377.4 ms | 3,050 ms | true |
+| `movie` | lossy `q55` | 212,165 (10,400/s) | 209,028 / 208,560 | 36.37 MB | 2,856.8 ms | 2,361.5 ms | 7,650 ms | true |
+| `movie` | **lossy `q65`** | **196,847 (9,992/s — 10.9×)** | 193,666 / 193,223 | 36.86 MB | **2,925.1 ms (−9.5 %)** | 2,298.7 ms | 6,950 ms | **true** |
+| `movie` | lossy `q75` | 170,329 (9,359/s) | 167,120 / 166,692 | 34.17 MB | 2,529.1 ms | 2,012.0 ms | 5,440 ms | true |
+| `photos` | lossless | 12,116 (655/s) | 0 / 0 | 35.69 MB | 2,024.8 ms | 374.3 ms | 4,100 ms | true |
+| `photos` | lossy `q55` | 47,827 (1,960/s) | 40,113 / 40,095 | 42.86 MB | 2,408.4 ms | 999.1 ms | 10,000 ms | true |
+| `photos` | **lossy `q65`** | **40,948 (1,644/s — 2.51×)** | 33,578 / 33,535 | 42.10 MB | 2,550.0 ms | 902.6 ms | 10,450 ms | **true** |
+| `photos` | lossy `q75` | 38,742 (1,957/s) | 31,895 / 31,342 | 39.43 MB | 2,386.1 ms | 908.0 ms | 5,400 ms | true |
+| `images-scroll` | lossless | 6,207 (569/s) | 0 / 0 | 19.59 MB | 2,272.3 ms | 221.3 ms | 4,600 ms | true |
+| `images-scroll` | **lossy `q65`** | **20,680 (1,738/s — 3.05×)** | 16,535 / 16,429 | 21.79 MB | **1,904.8 ms (−16.2 %)** | 522.5 ms | 5,550 ms | **true** |
+| `scroll-win` | lossless | 37,394 (2,213/s) | 0 / 0 | 14.20 MB | 1,815.5 ms | 317.4 ms | 50 ms | true |
+| `scroll-win` | **lossy `q65`** | 35,815 (2,119/s) | 3,434 / 3,434 | 16.63 MB | 1,964.3 ms | 263.5 ms | 144 ms | **true** |
+| `typing-cc` | lossless | 3,951 (125/s) | 0 / 0 | 6.98 MB | 1,201.0 ms | 92.4 ms | 48 ms | true |
+| `typing-cc` | **lossy `q65`** | **3,951 (125/s — identical)** | **0 / 0** | **6.98 MB** | 1,158.5 ms | 91.4 ms | **48 ms** | **true** |
+
+**5K `--mode encode` (lossless vs `--lossy-tiles` `q65`, M4 Pro Release):**
+
+| 5K trace | Mode | Encode CPU | Batch p50 / p95 | Steady bytes | Lossy tiles | Scrolls |
+|---|---|---:|---:|---:|---:|---:|
+| `movie` | lossless | 279.25 s | 65.08 / 78.06 ms | 3,438.52 MB | 0 | 0 |
+| `movie` | **lossy `q65`** | **120.52 s (−56.8 %)** | **33.68 / 35.66 ms** | **348.88 MB (−89.9 %)** | 2,529,267 | 0 |
+| `photos` | lossless (Metal) | 58.31 s | 29.27 / 59.64 ms | 1,575.45 MB | 0 | 168 |
+| `photos` | **lossy `q65` (Metal)** | **58.34 s** | **22.46 / 44.62 ms** | **660.10 MB (−58.1 %)** | 693,840 | 42 |
+| `photos` | lossless (`NO_METAL` / Intel) | 115.23 s | 25.08 / 79.85 ms | 1,645.38 MB | 0 | 168 |
+| `photos` | **lossy `q65` (`NO_METAL` / Intel)** | **65.54 s (−43.1 %)** | **21.85 / 44.40 ms** | **735.13 MB (−55.3 %)** | 659,820 | 44 |
+| `scroll-win` | lossless | 17.58 s | 10.17 / 40.67 ms | 60.15 MB | 0 | 268 |
+| `scroll-win` | **lossy `q65`** | **17.12 s (−2.6 %)** | 11.06 / 39.18 ms | 62.95 MB (+4.7 %) | 4,551 | 263 |
+| `typing-cc` | lossless | 2.18 s | 0.99 / 1.82 ms | 68.7 KB | 0 | 0 |
+| `typing-cc` | **lossy `q65`** | **2.13 s** | 1.12 / 1.95 ms | **68.7 KB (0.0 %)** | **0** | 0 |
+
+**Standard 5K faulted goldens WITH lossy tiles ON (`--drop 5 --dup 1 --reorder 10 --latency 20-80 --golden`):**
+- `movie` (300 f): `canvas byte-identical: true` (`242,143` applied, `250,781 / 238,363` lossy, `41.69 MB`, host enc `2,847.3 ms`, viewer dg `2,964.7 ms`).
+- `photos` (603 f): `canvas byte-identical: true` (`222,046` applied, `162,171 / 152,856` lossy, `279.47 MB`, host enc `4,125.4 ms`, viewer dg `5,300.9 ms`).
+- `scroll-win` (619 f): `canvas byte-identical: true` (`46,398` applied, `4,890 / 4,619` lossy, `24.13 MB`, host enc `2,239.3 ms`, viewer dg `404.5 ms`).
+
+**Verification:** `LossyTileTests` (7 tests incl. explicit dirty-rect stranded-tile gate, capture-stopped `tick(nowUS:)` promotion, capability gating, faulted exact settle, and stalled-video-encoder fallback), `ScrollAllocationTests.INV_7_lossyTileEncodeAndDecodeAllocateNothing` (0 steady-state allocs across `encodeLossyFast`, `decodeBGRA`, and `ViewerEngine` `Opcode.webp` apply), `EngineFuzzTests` (`INV-6` with real `Opcode.webp` records), `WireCompatTests`, `rust/webp` tests + Clippy, and Intel `x86_64` build all green.
 
 ### Post-`rust/webp` & Metal VP8L re-tuning: selective `LZBITMAP`, active Metal bursts, keyframe cutoff, and link-adaptive AV1 aim (2026-12-05)
 
