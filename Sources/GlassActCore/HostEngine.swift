@@ -19,6 +19,10 @@ public struct HostStats: Sendable {
     public var acksReceived = 0
     public var webpProbes = 0
     public var webpProbesSkipped = 0
+    /// Number of large ticks whose full 64×64 VP8L batch ran on the Apple-silicon Metal GPU.
+    public var metalWebpBatches = 0
+    /// Total 64×64 tiles encoded via the Metal GPU VP8L path.
+    public var metalWebpTiles = 0
     public var videoRegionsFormed = 0
     public var videoRegionsDissolved = 0
     /// Re-sharpening keyframes: the region went quiet after a large change.
@@ -235,6 +239,10 @@ public final class HostEngine: @unchecked Sendable {
     struct EncodedMeta {
         var opcode: UInt8 = 0
         var length: Int32 = 0
+        /// Best payload length among cheap full-tile codecs (RAW / LZ4 / LZBITMAP)
+        /// before VP8L and DELTA, used to evaluate VP8L decisiveness consistently
+        /// whether full-tile VP8L ran on CPU workers or asynchronously on Metal GPU.
+        var cheapLength: Int32 = 0
         /// VP8L probe result for routing memory: 0 = not attempted,
         /// 1 = won decisively (≥ 1/16 below the cheap best — worth the probe
         /// time), 2 = lost, failed the smaller-than-RAW gate, or won by a
@@ -262,6 +270,17 @@ public final class HostEngine: @unchecked Sendable {
     private var webpSkips: ContiguousArray<UInt8>
     private var webpBackoff: ContiguousArray<UInt8>
     private var webpTryFlags: ContiguousArray<UInt8>
+    #if os(macOS)
+    /// Apple-silicon Metal VP8L 64×64 tile encoder for large bursts & settles (`>= metalWebpMinTiles`),
+    /// overlapping GPU VP8L with CPU `extract + LZ4 + LZBITMAP + DELTA` (`INV-7`: grow-only buffers).
+    private var metalVP8L: MetalVP8LTileEncoder?
+    private var metalTileXY = ContiguousArray<(x: Int, y: Int)>()
+    private var metalTileSlots = ContiguousArray<Int32>()
+    static let metalWebpEnabled: Bool = {
+        ProcessInfo.processInfo.environment["GLASSACT_NO_METAL_WEBP"] != "1"
+            && MetalVP8LTileEncoder.hasCapableGPU
+    }()
+    #endif
     // DELTA (§4.8) — per-qualifying-tile ACKed base hash (0 = delta ineligible). A
     // tile qualifies for a delta only when quiescent-acked: the viewer's
     // content is then provably the ACKed shadow, which the encoder holds
@@ -943,6 +962,15 @@ public final class HostEngine: @unchecked Sendable {
         claimPendingTiles.reserveCapacity(grid.count)
         diffBandScratch = ContiguousArray(repeating: false, count: grid.cols)
         encodeWorkers = (0..<max(2, min(12, ProcessInfo.processInfo.activeProcessorCount - 2))).map { _ in EncodeWorker() }
+        #if os(macOS)
+        if grid.count >= Self.metalWebpMinTiles && Self.metalWebpEnabled {
+            metalVP8L = MetalVP8LTileEncoder(initialCapacity: 0)
+            if metalVP8L != nil {
+                metalTileXY.reserveCapacity(grid.count)
+                metalTileSlots.reserveCapacity(grid.count)
+            }
+        }
+        #endif
         qualTiles.reserveCapacity(grid.count)
         qualHashes.reserveCapacity(grid.count)
         // §3.3: budget queried from the transport at runtime.
@@ -1776,6 +1804,9 @@ public final class HostEngine: @unchecked Sendable {
             // whose recent VP8L probes lost sit out until their backoff
             // countdown re-probes them. Countdown ticks only when the global
             // gate is open (a heavy tick probes nobody and teaches nothing).
+            #if os(macOS)
+            var webpCandidateCount = 0
+            #endif
             for q in 0..<qualCount {
                 let idx = Int(qualTiles[q])
                 deltaBases[q] = deltaRecords && ledger[idx].inflightSeq == 0
@@ -1787,12 +1818,46 @@ public final class HostEngine: @unchecked Sendable {
                         stats.webpProbesSkipped += 1
                     } else {
                         webpTryFlags[q] = 1
+                        #if os(macOS)
+                        webpCandidateCount += 1
+                        #endif
                         stats.webpProbes += 1
                     }
                 } else {
                     webpTryFlags[q] = 0
                 }
             }
+
+            // On Apple Silicon, offload large batches (`>= metalWebpMinTiles`) of full 64×64
+            // VP8L tiles asynchronously to the Metal GPU so GPU VP8L overlaps with CPU
+            // `extract + LZ4 + LZBITMAP + DELTA`. Partial edge tiles stay on CPU `RustWebPEncoder`.
+            #if os(macOS)
+            var metalPending: MetalVP8LTileEncoder.PendingBatch?
+            if let metal = metalVP8L, vp8lEffort == nil, webpCandidateCount >= Self.metalWebpMinTiles {
+                metalTileXY.removeAll(keepingCapacity: true)
+                metalTileSlots.removeAll(keepingCapacity: true)
+                for q in 0..<qualCount where webpTryFlags[q] == 1 {
+                    let (x, y, tw, th) = grid.rect(of: Int(qualTiles[q]))
+                    if tw == TileGrid.tileSize && th == TileGrid.tileSize {
+                        metalTileXY.append((x: x, y: y))
+                        metalTileSlots.append(Int32(q))
+                    }
+                }
+                if metalTileXY.count >= Self.metalWebpMinTiles {
+                    metalPending = metalTileXY.withUnsafeBufferPointer { xyBuf in
+                        metal.beginBatchStrided(frame: frame, bytesPerRow: bytesPerRow, tileXY: xyBuf)
+                    }
+                    if metalPending != nil {
+                        stats.metalWebpBatches += 1
+                        stats.metalWebpTiles += metalTileSlots.count
+                        for slotIdx in metalTileSlots {
+                            webpTryFlags[Int(slotIdx)] = 2 // handled by Metal GPU batch
+                        }
+                    }
+                }
+            }
+            #endif
+
             qualTiles.withUnsafeBufferPointer { tilesBuf in
                 encodeMeta.withUnsafeMutableBufferPointer { metaBuf in
                     webpTryFlags.withUnsafeBufferPointer { flagsBuf in
@@ -1819,6 +1884,42 @@ public final class HostEngine: @unchecked Sendable {
                     }
                 }
             }
+
+            #if os(macOS)
+            if let pending = metalPending, let metal = metalVP8L {
+                if let batch = metal.finish(pending) {
+                    let outBase = encodeOut.baseAddress!
+                    for bi in 0..<metalTileSlots.count {
+                        let q = Int(metalTileSlots[bi])
+                        let cheapLen = Int(encodeMeta[q].cheapLength)
+                        let curBestLen = Int(encodeMeta[q].length)
+                        if let payload = batch.payload(at: bi) {
+                            let webpLen = payload.count
+                            if webpLen < cheapLen {
+                                encodeMeta[q].webpOutcome =
+                                    (webpLen + max(cheapLen >> 4, 32) <= cheapLen) ? 1 : 2
+                            } else {
+                                encodeMeta[q].webpOutcome = 2
+                            }
+                            if webpLen < curBestLen {
+                                outBase.advanced(by: q * Self.tileBytes)
+                                    .copyMemory(from: payload.baseAddress!, byteCount: webpLen)
+                                encodeMeta[q].opcode = Opcode.webpl
+                                encodeMeta[q].length = Int32(webpLen)
+                            }
+                        } else {
+                            encodeMeta[q].webpOutcome = 2
+                        }
+                    }
+                } else {
+                    // Rare GPU command-buffer failure: mark probes unsuccessful (CPU cheap/DELTA already valid!).
+                    for bi in 0..<metalTileSlots.count {
+                        encodeMeta[Int(metalTileSlots[bi])].webpOutcome = 2
+                    }
+                }
+            }
+            #endif
+
             for q in 0..<qualCount where encodeMeta[q].webpOutcome != 0 {
                 let idx = Int(qualTiles[q])
                 if encodeMeta[q].webpOutcome == 1 {

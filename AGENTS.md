@@ -31,6 +31,20 @@ retransmission.
   intra-only lossy first paints, thumbnails & overview snapshots; std-only Rust
   with NEON/SSE2 SIMD), linked into the same umbrella archive (`rust/native`)
   and exposed to Swift via `Sources/GlassActWebPC` and `RustWebP`.
+- **Dual VP8L 64×64 tile encoders (CPU + Metal):** `rust/webp` (`vp8l_enc*.rs`)
+  is the primary CPU VP8L encoder (used for small/medium ticks, partial edge
+  tiles, DELTA sub-rects, keyframes, and Intel/non-GPU hosts). On Apple-silicon
+  macOS Hosts (`MetalVP8LTileEncoder` + `MetalVP8LShaderSource` in
+  `Sources/GlassActCodec`), large ticks (`>= 768` full 64×64 VP8L tiles,
+  including post-dissolve settles) offload full-tile VP8L asynchronously to an
+  MSL 3.1 GPU encoder overlapped with CPU `extract + LZ4 + LZBITMAP + DELTA`.
+  **Keep both implementations synchronized:** any change to RFC 9649 framing,
+  `exact = 1` semantics, VP8L transform behaviour, or tile wire rules in
+  `rust/webp/src/vp8l_enc*.rs` MUST be mirrored in
+  `Sources/GlassActCodec/MetalVP8LShaderSource.swift` + `MetalVP8LTileEncoder.swift`
+  (and vice versa), with `MetalVP8LTileEncoderTests` and
+  `MetalVP8LHostIntegrationTests` verifying bit-exact decode parity against
+  `RustWebPDecoder` and Apple `ImageIO`.
 - `## Deviations` notes at the top of a file (e.g. `QUICTransport.swift`)
   explain where the code departs from the SDK docs or the design.
 
@@ -132,5 +146,7 @@ xcodebuild -project Apps/GlassActApps.xcodeproj -scheme Host build   # or Viewer
   team, Debug and Release alike, share the apps' keychain keys, so
   rebuilding never prompts or changes a key.
 - **Env flags** (Host): `GLASSACT_TILE_ONLY=1` disables video (no video caps
-  are offered; tiles only). The `*_DEBUG` flags add logging, and
-  `GLASSACT_TRACE_TILE=<idx>` logs every change to one tile.
+  are offered; tiles only). `GLASSACT_NO_METAL_WEBP=1` forces all VP8L tile
+  encoding onto CPU `rust/webp` (disabling `MetalVP8LTileEncoder`). The
+  `*_DEBUG` flags add logging, and `GLASSACT_TRACE_TILE=<idx>` logs every
+  change to one tile.

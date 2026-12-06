@@ -16,6 +16,12 @@ Glass Act's in-house RFC 9649 WebP codec in `std`-only Rust (no external crates)
 - The C ABI (`capi.rs`) validates pointers/sizes and wraps calls in `std::panic::catch_unwind`.
 - Both `WebPDecoder` and `Encoder` own reusable scratch buffers so steady-state tile and stripe decodes/encodes allocate nothing (`INV-7`).
 
+## Dual CPU / Metal VP8L Tile Encoder Sync
+
+On Apple-silicon macOS Hosts, large 64×64 VP8L tile batches (`>= 768` full tiles, such as heavy bursts and post-dissolve 5K settles) are encoded asynchronously by `MetalVP8LTileEncoder` (`Sources/GlassActCodec/MetalVP8LShaderSource.swift` + `MetalVP8LTileEncoder.swift`, MSL 3.1) while CPU workers run `extract + LZ4 + LZBITMAP + DELTA`. Small ticks, partial edge tiles, DELTA sub-rects, keyframes, and Intel/non-GPU hosts use `rust/webp`.
+
+**Sync contract:** Whenever RFC 9649 container framing, `exact = 1` semantics, VP8L transform behaviour, or tile wire rules change in `rust/webp/src/vp8l_enc*.rs`, update `MetalVP8LShaderSource.swift` / `MetalVP8LTileEncoder.swift` in the same change and verify `MetalVP8LTileEncoderTests` and `MetalVP8LHostIntegrationTests` decode bit-exact against both `RustWebPDecoder` and Apple `ImageIO`.
+
 ## Testing
 
 ```sh

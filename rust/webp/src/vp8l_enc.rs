@@ -4,6 +4,13 @@
 //! striped keyframes with reusable scratch buffers (`INV-7`), zero per-tile heap
 //! churn, fast solid/palette paths, NEON/SSE2 transform kernels, 2-pass cost-modeled
 //! DP for small tiles, and lightweight meta-Huffman clustering for large stripes.
+//!
+//! DUAL-IMPLEMENTATION SYNC NOTICE:
+//! On Apple-silicon macOS Hosts, large 64x64 tile batches (`>= 768` full tiles)
+//! are encoded by the MSL 3.1 Metal counterpart in
+//! `Sources/GlassActCodec/MetalVP8LShaderSource.swift` and `MetalVP8LTileEncoder.swift`.
+//! Keep any RFC 9649 container framing, `exact = 1`, or VP8L transform changes
+//! synchronized across both implementations (see `AGENTS.md` and `docs/DESIGN.md`).
 
 #![forbid(unsafe_code)]
 
