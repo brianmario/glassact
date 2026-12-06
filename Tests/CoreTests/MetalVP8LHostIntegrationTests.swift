@@ -65,6 +65,16 @@ struct MetalVP8LHostIntegrationTests {
         #expect(h.canvasMatchesFrame(), "Viewer canvas mismatch after repaint Metal VP8L settle")
         #expect(h.host.stats.metalWebpBatches > batchesBefore,
                 "Expected Metal GPU VP8L batch on repaint 899-tile settle")
+
+        // Tick 3: active burst (no settleDrain / scheduleRepaint, explicit full-screen dirty rect)
+        // must also widen past `webpTileLimit` (320) and offload to Metal VP8L on Apple silicon.
+        let batchesBeforeActive = h.host.stats.metalWebpBatches
+        paint(seedOffset: 41)
+        h.encodeFrame(dirtyRects: [DirtyRect(x: 0, y: 0, width: width, height: height)])
+        #expect(h.host.stats.metalWebpBatches > batchesBeforeActive,
+                "Expected Metal GPU VP8L batch on active 899-tile burst without settleDrain")
+        #expect(h.settle(), "Active 899-tile Metal VP8L burst failed to settle")
+        #expect(h.canvasMatchesFrame(), "Viewer canvas mismatch after active Metal VP8L burst")
     }
 }
 #endif

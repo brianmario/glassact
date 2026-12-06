@@ -1785,19 +1785,23 @@ public final class HostEngine: @unchecked Sendable {
         // encode. Each qualifying tile is extracted into its retention slot
         // (which doubles as the RAW payload and the shadow-promotion source)
         // and compressed best-of:
-        // RAW/LZ4/LZBITMAP always; WEBPL (VP8L, ~240 µs/tile at z4) only when
-        // the tick is small enough that its fanned-out cost fits the 60 Hz
-        // tick interval.
-        // Settle drain (post-dissolve repaint, captures quiet): the content
-        // is static and the CPU idle, so probe VP8L at the settle cap
-        // instead of the 60 Hz limit — the governor's burst bucket admits a
-        // dissolve repaint in ticks of 1000s of tiles, and the all-or-
-        // nothing gate below would ship ENTIRE settles as LZ4 (~3× the
-        // bytes on text; measured in BENCHMARKS.md "Settle coalescing").
-        // A full 5K settle (3,600 tiles) fits the 4096 cap ≈ 100 ms fanned
-        // out — a one-time stall on a quiet queue.
+        // RAW/LZ4 always; LZBITMAP when the tile is not already probing VP8L;
+        // WEBPL (VP8L) when the tick fits the VP8L limit.
+        // On Apple silicon with `metalVP8L` active (and no explicit CPU effort
+        // override), active bursts widen to `webpTileLimitSettleCap` (4096)
+        // alongside settle drains — Metal handles large bursts (`>= 768` full
+        // tiles) in 12–15 ms while CPU `tryDelta` sub-rects stay bounded by
+        // `deltaWebpPixelBudgetPerWorker`. On CPU-only / Intel hosts, active
+        // ticks stay capped at `webpTileLimit` (320) while settle drains widen
+        // to 4096 so post-dissolve repaints still compress with VP8L.
         let settleDrain = !regionActive && tickSettleVolunteers > 0
-        let webpLimit = settleDrain ? Self.webpTileLimitSettleCap : Self.webpTileLimit
+        let metalActiveBurst: Bool
+        #if os(macOS)
+        metalActiveBurst = metalVP8L != nil && vp8lEffort == nil
+        #else
+        metalActiveBurst = false
+        #endif
+        let webpLimit = (settleDrain || metalActiveBurst) ? Self.webpTileLimitSettleCap : Self.webpTileLimit
         let tryWebP = qualCount > 0 && qualCount <= webpLimit
         if qualCount > 0 {
             // Routing memory gate: even inside the global time budget, tiles
@@ -2125,12 +2129,14 @@ public final class HostEngine: @unchecked Sendable {
     static let vp8lSmallTickEffort: Int32 = 4
     static let vp8lBurstEffort: Int32 = 1
     static let vp8lBurstTiles = 32
-    /// Keyframes: time to exact ≈ encode + bytes / rate. Effort 0 encodes a
-    /// 5K cold start in ~190 ms vs ~730–920 ms at 4 (+11 % bytes), winning
-    /// above ~2.2 MB/s; effort 1 (~425 ms, +2.6 %) wins below that.
+    /// Keyframes: time to exact ≈ encode + bytes / rate. With `rust/webp`
+    /// Pass 2, effort 0 encodes a 5K cold start in ~107–126 ms vs ~192–230 ms
+    /// at effort 1 for only +2.7–5.2 % bytes (crossover 1.6–2.2 MB/s, avg
+    /// ~1.8 MB/s — below `SendGovernor.initialAutoRate` of 2.0 MB/s so fast /
+    /// LAN cold starts use effort 0 while thin/high-RTT links keep effort 1).
     static let keyframeFastEffort: Int32 = 0
     static let keyframeSlowEffort: Int32 = 1
-    static let keyframeFastRateBytesPerSecond = 2_500_000
+    static let keyframeFastRateBytesPerSecond = 1_800_000
 
     /// This tick's tile effort.
     func tileEffort(qualifiedTiles: Int) -> Int32 {

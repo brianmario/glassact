@@ -125,11 +125,19 @@ extension HostEngine {
                 bestOp = Opcode.lz4
                 bestLen = lz4Len
             }
-            let bitmapLen = ctx.codec.encodeBitmap(src: tight, dst: ctx.scratch)
-            if bitmapLen > 0 && bitmapLen < bestLen {
-                out.baseAddress!.copyMemory(from: ctx.scratch.baseAddress!, byteCount: bitmapLen)
-                bestOp = Opcode.lzbitmap
-                bestLen = bitmapLen
+            // Skip Apple LZBITMAP on tiles already probing VP8L (CPU or Metal):
+            // with rust/webp Pass 2 + Metal VP8L, VP8L dominates LZBITMAP on text/UI
+            // and redundant LZBITMAP trials accounted for ~45–50 % of tile encode CPU.
+            // Tiles routed away from VP8L by positional backoff or above the CPU VP8L
+            // limit still try LZBITMAP as their cheap fallback.
+            let tryBitmap = webpTry[q] == 0
+            if tryBitmap {
+                let bitmapLen = ctx.codec.encodeBitmap(src: tight, dst: ctx.scratch)
+                if bitmapLen > 0 && bitmapLen < bestLen {
+                    out.baseAddress!.copyMemory(from: ctx.scratch.baseAddress!, byteCount: bitmapLen)
+                    bestOp = Opcode.lzbitmap
+                    bestLen = bitmapLen
+                }
             }
             // DELTA (§4.8) — hash-pinned delta vs the ACKed shadow. Two candidates:
             // whole-tile XOR (sparse → compresses hard) and absolute
@@ -169,10 +177,12 @@ extension HostEngine {
                     start: ctx.inner.baseAddress, count: HostEngine.tileBytes)
                 let xl = ctx.codec.encode(src: xorSrc, dst: inner0)
                 if xl > 0 { innerOp0 = Opcode.lz4; innerLen0 = xl }
-                let xb = ctx.codec.encodeBitmap(src: xorSrc, dst: ctx.scratch)
-                if xb > 0 && xb < innerLen0 {
-                    ctx.inner.baseAddress!.copyMemory(from: ctx.scratch.baseAddress!, byteCount: xb)
-                    innerOp0 = Opcode.lzbitmap; innerLen0 = xb
+                if tryBitmap {
+                    let xb = ctx.codec.encodeBitmap(src: xorSrc, dst: ctx.scratch)
+                    if xb > 0 && xb < innerLen0 {
+                        ctx.inner.baseAddress!.copyMemory(from: ctx.scratch.baseAddress!, byteCount: xb)
+                        innerOp0 = Opcode.lzbitmap; innerLen0 = xb
+                    }
                 }
                 let total0 = innerLen0 == Int.max ? Int.max : DeltaPayload.wholeTileHeaderBytes + innerLen0
                 // Candidate 1: absolute sub-rect, best-of inner.
@@ -194,18 +204,23 @@ extension HostEngine {
                         .copyMemory(from: ctx.scratch.baseAddress!, byteCount: sl)
                     innerOp1 = Opcode.lz4; innerLen1 = sl; subInInner = true
                 }
-                let sb = ctx.codec.encodeBitmap(src: subSrc, dst: ctx.scratch)
-                if sb > 0 && sb < innerLen1 {
-                    ctx.inner.baseAddress!.advanced(by: HostEngine.tileBytes)
-                        .copyMemory(from: ctx.scratch.baseAddress!, byteCount: sb)
-                    innerOp1 = Opcode.lzbitmap; innerLen1 = sb; subInInner = true
+                if tryBitmap {
+                    let sb = ctx.codec.encodeBitmap(src: subSrc, dst: ctx.scratch)
+                    if sb > 0 && sb < innerLen1 {
+                        ctx.inner.baseAddress!.advanced(by: HostEngine.tileBytes)
+                            .copyMemory(from: ctx.scratch.baseAddress!, byteCount: sb)
+                        innerOp1 = Opcode.lzbitmap; innerLen1 = sb; subInInner = true
+                    }
                 }
                 // VP8L on the sub-rect draws from a per-worker pixel budget —
                 // sub-rect probes are where the scroll-residual win lives
                 // (measured 8.5 → 5.4 MB/s), but unbounded they double the
-                // tick p95. Tiny rects ride free.
+                // tick p95. Tiny rects ride free; on active/settle bursts past
+                // `webpTileLimit` (or Metal-offloaded full tiles), sub-rect VP8L
+                // stays bounded by the per-worker pixel budget rather than
+                // piggybacking on full-tile `webpTry`.
                 let subPx = sw * sh
-                var allowWebp = webpTry[q] != 0 || subPx <= 1024
+                var allowWebp = (webpTry[q] == 1 && count <= HostEngine.webpTileLimit) || subPx <= 1024
                 if !allowWebp && ctx.webpSubPixelBudget >= subPx {
                     ctx.webpSubPixelBudget -= subPx
                     allowWebp = true

@@ -56,7 +56,7 @@ let replayCommand = Command(
         .int("min-encoder-cap", "<kbit>", 100...100_000, "loop experiment, real codecs: the encoder's bitrate cap never goes under this (the send gate still decides what goes)"),
         .bool("no-link-reports", "loop: before 'Link estimate from the viewer': no RECEIVED reports, no capacity ceiling"),
         .int("av1-qmax", "<0-63>", 0...63, "loop experiment, --video av1: libaom's quantizer ceiling (default: HEVC's frame-QP floor mapped, 42)"),
-        .int("av1-target-pct", "<n>", 10...100, "loop experiment, --video av1: aim at n % of the target and the link cap (default 40, as in the product)"),
+        .int("av1-target-pct", "<n>", 10...100, "loop experiment, --video av1/hybrid: fixed aim at n % of target and link cap (default: 40 for av1, adaptive 40–70 % for hybrid)"),
         .bool("prefer-smoothness", "loop: the Viewer prefers smooth motion (QUALITY preference 2), as its Moving content setting sends it"),
         .bool("no-handoff", "loop experiment: video frames claim the whole region (no per-tile handoff)"),
         .bool("no-codec-upgrade", "loop experiment: a live region keeps its codec until it dissolves (before 26.11.3: no move up to AV1 once the link has room)"),
