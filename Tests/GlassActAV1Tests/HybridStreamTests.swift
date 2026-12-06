@@ -70,13 +70,16 @@ struct HybridStreamTests {
     @Test(.serialized, arguments: [(640, 360, false), (333, 201, false), (333, 201, true)])
     func sourcesUpdatedInPlaceGiveTheSameBytes(width: Int, height: Int, chroma444: Bool) throws {
         let device = try #require(MTLCreateSystemDefaultDevice())
+        // 22 pictures with a mid-stream key frame at index 13: an unpaced burst fills 4–5 in-flight
+        // pipeline buffers at startup and cycles 4–5 buffers across the key frame, leaving ≥ 12
+        // steady-state frames that exercise both pre- and post-key-frame in-place updates.
         var pictures = Self.pictures(10, width: width, height: height, seed: 0x9a1)
-            + Self.screensInTurn(8, width: width, height: height, salt: 1, seed: 0x9a2)
+            + Self.screensInTurn(12, width: width, height: height, salt: 1, seed: 0x9a2)
         if chroma444 {
             // one screen, a band of rows edited in every plane each picture, and a scroll
             let base = Hybrid444Tests.picture(width: width, height: height, seed: 0x9a3, repeats: true)
             var p = base
-            pictures = (0..<14).map { i in
+            pictures = (0..<22).map { i in
                 let top = (i * 37) % (height - 20)
                 for r in top..<top + 12 {
                     for x in 0..<width / 3 {
