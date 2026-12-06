@@ -126,11 +126,15 @@ import GlassActWire
         #expect(WireCaps.virtualDisplay == 1 << 10)
         #expect(WireCaps.agentControl == 1 << 11)
         #expect(WireCaps.hostDisplaySize == 1 << 12)
+        #expect(WireCaps.lossyTiles == 1 << 13)
         #expect(WireCaps.displayList == 1 << 31) // Duo Desktop's, as its builds send it
-        // the released fixtures' caps are made of known bits only, and none of them is bit 7 or 8
-        // (`videoReducedFrames`, new in this release too)
+        // the released fixtures' caps are made of known bits only, and none of them is bit 7, 8 or 13
         #expect(0x0E71 & WireCaps.videoAV1GlassAct == 0 && 0x0011 & WireCaps.videoAV1GlassAct == 0)
         #expect(0x0E71 & WireCaps.videoReducedFrames == 0 && 0x0011 & WireCaps.videoReducedFrames == 0)
+        #expect(0x0E71 & WireCaps.lossyTiles == 0 && 0x0011 & WireCaps.lossyTiles == 0)
+        // Transient lossy VP8 (`0x0C`) is never valid inside DELTA or CACHE (INV-3, INV-8).
+        #expect(Opcode.webp == 0x0C)
+        #expect(!InnerOpcode.isValid(Opcode.webp))
         // AV1 stays codec 3 under both AV1 bits; a codec's own bit is unchanged
         #expect(WireCaps.bit(forVideoCodec: VideoCodec.av1) == WireCaps.videoAV1)
         #expect(WireCaps.viewerBits(forVideoCodec: VideoCodec.av1, glassActAV1: true)

@@ -7,16 +7,18 @@
 /// Stored inline in `HostEngine` and confined to its encode queue.
 struct TileLedger {
     struct Tile {
-        var ackedHash: UInt64 = 0    // content the viewer is known to have (0 = unknown/cold)
-        var inflightHash: UInt64 = 0 // 0 = none
+        var ackedHash: UInt64 = 0       // exact lossless content the viewer is known to have (0 = unknown/cold/lossy)
+        var lossyAckedHash: UInt64 = 0  // transient lossy content the viewer holds (0 = none; never DELTA/SCROLL safe)
+        var inflightHash: UInt64 = 0    // 0 = none
         var inflightSeq: UInt32 = 0
+        var inflightLossy: Bool = false
     }
 
     private(set) var tiles: ContiguousArray<Tile>
     // Tiles owed a send that dirty rects will not volunteer — a dissolved
     // video region's repaint, timed-out tiles on an otherwise-static screen,
-    // governor-deferred COLD tiles. Settle work: the settle-drain probe and
-    // VP8L gating count these.
+    // governor-deferred COLD tiles, or settled lossy tiles. Settle work: the
+    // settle-drain probe and VP8L gating count these.
     private var pendingRepaint: ContiguousArray<Bool>
     private(set) var pendingRepaintCount = 0
     // Governor-deferred WARM tiles (changed vs ACKed, budget exhausted).
@@ -27,11 +29,18 @@ struct TileLedger {
     // overload is not a settle drain.
     private var carry: ContiguousArray<Bool>
     private var carryCount = 0
+    // Tiles whose latest viewer paint is (or may be) lossy (#121): owe an exact
+    // lossless settle once the tile holds still (INV-8). Cleared only when an
+    // exact lossless copy commits (ACK, keyframe, scroll promotion) or a video
+    // region takes over.
+    private(set) var lossyPending: ContiguousArray<Bool>
+    private(set) var lossyPendingCount = 0
 
     init(count: Int) {
         tiles = ContiguousArray(repeating: Tile(), count: count)
         pendingRepaint = ContiguousArray(repeating: false, count: count)
         carry = ContiguousArray(repeating: false, count: count)
+        lossyPending = ContiguousArray(repeating: false, count: count)
     }
 
     @inline(__always)
@@ -40,10 +49,17 @@ struct TileLedger {
     // MARK: Queries
 
     /// §4.3 step 3: send iff the content differs from both what the viewer
-    /// has and what is already in flight to it.
+    /// has and what is already in flight to it. When `allowLossy` is false
+    /// (normal lossless or lossless settle), a lossy ACKed or lossy in-flight
+    /// copy never suppresses an exact lossless send.
     @inline(__always)
-    func qualifies(_ idx: Int, hash: UInt64) -> Bool {
-        hash != tiles[idx].ackedHash && hash != tiles[idx].inflightHash
+    func qualifies(_ idx: Int, hash: UInt64, allowLossy: Bool = false) -> Bool {
+        let t = tiles[idx]
+        if allowLossy {
+            return hash != t.ackedHash && hash != t.lossyAckedHash && hash != t.inflightHash
+        }
+        let exactInflight = t.inflightLossy ? 0 : t.inflightHash
+        return hash != t.ackedHash && hash != exactInflight
     }
 
     /// ACKed with nothing in flight: the viewer's copy is known exactly
@@ -56,20 +72,34 @@ struct TileLedger {
     // MARK: Transitions
 
     /// INV-9: a send of `hash` in batch `seq` takes the tile's one in-flight
-    /// slot, overwriting any older send's.
+    /// slot, overwriting any older send's. A lossy send clears `ackedHash` at
+    /// send time (the viewer may apply lossy pixels before its ACK lands, so
+    /// DELTA/SCROLL must never rely on the previous exact copy — INV-3) and
+    /// marks the tile as owing a lossless settle.
     @inline(__always)
-    mutating func markInflight(_ idx: Int, hash: UInt64, seq: UInt32) {
+    mutating func markInflight(_ idx: Int, hash: UInt64, seq: UInt32, lossy: Bool = false) {
         tiles[idx].inflightHash = hash
         tiles[idx].inflightSeq = seq
+        tiles[idx].inflightLossy = lossy
+        if lossy {
+            tiles[idx].ackedHash = 0
+            markLossyPending(idx)
+        }
     }
 
-    /// The send in batch `seq` was confirmed. Commits `hash` as ACKed iff
-    /// that send still owns the slot (INV-9 — an ACK for an overwritten
-    /// send is stale); returns whether it did.
+    /// The send in batch `seq` was confirmed. Commits `hash` iff that send
+    /// still owns the slot (INV-9 — an ACK for an overwritten send is stale);
+    /// returns whether it did.
     @discardableResult
-    mutating func commit(_ idx: Int, seq: UInt32, hash: UInt64) -> Bool {
+    mutating func commit(_ idx: Int, seq: UInt32, hash: UInt64, lossy: Bool = false) -> Bool {
         guard tiles[idx].inflightSeq == seq else { return false }
-        tiles[idx] = Tile(ackedHash: hash)
+        if lossy {
+            tiles[idx] = Tile(ackedHash: 0, lossyAckedHash: hash)
+            markLossyPending(idx)
+        } else {
+            tiles[idx] = Tile(ackedHash: hash)
+            clearLossyPending(idx)
+        }
         return true
     }
 
@@ -82,6 +112,8 @@ struct TileLedger {
         guard tiles[idx].inflightSeq == seq else { return false }
         tiles[idx].inflightHash = 0
         tiles[idx].inflightSeq = 0
+        tiles[idx].inflightLossy = false
+        tiles[idx].lossyAckedHash = 0
         markCold(idx)
         return true
     }
@@ -93,6 +125,7 @@ struct TileLedger {
         if let seq, tiles[idx].inflightSeq != seq { return }
         tiles[idx].inflightHash = 0
         tiles[idx].inflightSeq = 0
+        tiles[idx].inflightLossy = false
     }
 
     /// Records what the viewer is known to hold (0 = unknown), without
@@ -100,12 +133,33 @@ struct TileLedger {
     @inline(__always)
     mutating func setAcked(_ idx: Int, hash: UInt64) {
         tiles[idx].ackedHash = hash
+        if hash != 0 {
+            tiles[idx].lossyAckedHash = 0
+            clearLossyPending(idx)
+        }
     }
 
     /// Everything about the tile is forgotten (a video region now owns it).
     @inline(__always)
     mutating func forget(_ idx: Int) {
         tiles[idx] = Tile()
+        clearLossyPending(idx)
+    }
+
+    @inline(__always)
+    private mutating func markLossyPending(_ idx: Int) {
+        if !lossyPending[idx] {
+            lossyPending[idx] = true
+            lossyPendingCount += 1
+        }
+    }
+
+    @inline(__always)
+    private mutating func clearLossyPending(_ idx: Int) {
+        if lossyPending[idx] {
+            lossyPending[idx] = false
+            lossyPendingCount -= 1
+        }
     }
 
     /// The one way to declare "the viewer's copy of this tile is unknown":

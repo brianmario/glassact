@@ -281,6 +281,22 @@ impl Encoder {
         self.vp8
             .encode_bgra_strided(bgra, width, height, bytes_per_row, quality, dst)
     }
+
+    /// Fast single-pass I16x16 + deadzone lossy `RIFF/WEBP/VP8 ` encoder for churning
+    /// 64×64 tiles (`#121`): ~4–5× faster than full RDO/trellis while emitting valid
+    /// RFC 6386 / RFC 9649 VP8 bitstreams.
+    pub fn encode_lossy_fast_bgra(
+        &mut self,
+        bgra: &[u8],
+        width: u32,
+        height: u32,
+        quality: f32,
+        dst: &mut [u8],
+    ) -> Result<usize> {
+        let bpr = (width as usize).checked_mul(4).ok_or(Error::DimensionMismatch)?;
+        self.vp8
+            .encode_bgra_strided_fast(bgra, width, height, bpr, quality, dst)
+    }
 }
 
 /// Decodes an RFC 9649 `ALPH` chunk (raw or VP8L-compressed + optional spatial unfilter).

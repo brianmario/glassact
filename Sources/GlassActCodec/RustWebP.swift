@@ -368,4 +368,29 @@ public final class RustWebPEncoder {
             dst.count
         )
     }
+
+    /// Fast single-pass I16x16 + deadzone lossy VP8 encoder for churning tiles (`#121`),
+    /// zero-allocation in steady state (`INV-7`). Returns bytes written to `dst`, or `0`
+    /// on failure / when not strictly smaller than `width * height * 4` or exceeding `dst.count`.
+    public func encodeLossyFast(
+        src: UnsafeRawBufferPointer, width: Int, height: Int,
+        quality: Float, dst: UnsafeMutableRawBufferPointer
+    ) -> Int {
+        guard width > 0, height > 0,
+              let srcBase = src.baseAddress, src.count >= width * height * 4,
+              let dstBase = dst.baseAddress, dst.count > 0 else { return 0 }
+        let tightLen = width * height * 4
+        let limit = min(dst.count, tightLen - 1)
+        guard limit > 0 else { return 0 }
+        return gwebp_encode_lossy_fast_bgra(
+            raw,
+            srcBase.assumingMemoryBound(to: UInt8.self),
+            tightLen,
+            UInt32(width),
+            UInt32(height),
+            quality,
+            dstBase.assumingMemoryBound(to: UInt8.self),
+            limit
+        )
+    }
 }

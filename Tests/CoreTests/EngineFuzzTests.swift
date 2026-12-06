@@ -86,6 +86,7 @@ import GlassActTestSupport
     static func codecRecords(width: Int, height: Int) -> [Data] {
         var rng = SplitMix64(seed: 0xC0DE)
         let codec = LZ4Codec()
+        let webp = RustWebPEncoder()
         var out: [Data] = []
         var dst = [UInt8](repeating: 0, count: 64 * 64 * 4 * 2)
         for tile in 0..<6 {
@@ -101,6 +102,15 @@ import GlassActTestSupport
                 guard n > 0, n <= 1100 else { continue } // one unfragmented record
                 out.append(Self.frame([Record(opcode: opcode, tile: UInt16(tile), fragIdx: 0, fragCnt: 1,
                                               payload: Array(dst.prefix(n)))], seq: UInt32(900 + out.count)))
+            }
+            let wn = tight.withUnsafeBytes { src in
+                dst.withUnsafeMutableBytes { d in
+                    webp.encodeLossyFast(src: src, width: 64, height: 64, quality: 65, dst: d)
+                }
+            }
+            if wn > 0 && wn <= 1100 {
+                out.append(Self.frame([Record(opcode: Opcode.webp, tile: UInt16(tile), fragIdx: 0, fragCnt: 1,
+                                              payload: Array(dst.prefix(wn)))], seq: UInt32(900 + out.count)))
             }
         }
         return out
@@ -135,6 +145,7 @@ import GlassActTestSupport
         }
         let absolute: Set<UInt8> = [Opcode.raw, Opcode.lz4, Opcode.lzbitmap, Opcode.webpl]
         #expect(!topLevel.isDisjoint(with: absolute), "no plain records: \(topLevel.sorted())")
+        #expect(topLevel.contains(Opcode.webp), "no lossy VP8 records covered")
         #expect(topLevel.contains(Opcode.delta), "no DELTA records")
         #expect(cacheOps == [0, 1], "CACHE sub-ops covered: \(cacheOps.sorted())")
         #expect(inner.union(topLevel).isSuperset(of: absolute),
@@ -162,7 +173,7 @@ import GlassActTestSupport
                 case 3: // extend
                     p += rng.bytes(rng.int(1..<64))
                 default: // swap the opcode under the same payload
-                    let all = [Opcode.raw, Opcode.lz4, Opcode.lzbitmap, Opcode.webpl, Opcode.delta, Opcode.cache]
+                    let all = [Opcode.raw, Opcode.lz4, Opcode.lzbitmap, Opcode.webpl, Opcode.webp, Opcode.delta, Opcode.cache]
                     picked[i].opcode = all[rng.int(0..<all.count)]
                 }
                 picked[i].payload = p

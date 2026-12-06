@@ -85,10 +85,12 @@ extension HostEngine {
         let count: Int
         let workers: [EncodeWorker]
         let webpTry: UnsafeBufferPointer<UInt8>
+        let lossyTry: UnsafeBufferPointer<UInt8>
         let deltaBases: UnsafeBufferPointer<UInt64>
         let shadow: UnsafeRawBufferPointer
         let canvasWidth: Int
         let vp8lEffort: Int32
+        let lossyQuality: Float
 
         func run(_ worker: Int) {
             let ctx = workers[worker]
@@ -124,6 +126,23 @@ extension HostEngine {
             if lz4Len > 0 && lz4Len < bestLen {
                 bestOp = Opcode.lz4
                 bestLen = lz4Len
+            }
+            // Lossy-first churning tile (#121): when no video region can form and
+            // ≥ 32 tiles are actively churning, try fast single-pass VP8 lossy and
+            // skip LZBITMAP / VP8L / DELTA. Require at least a 2× byte win over
+            // min(RAW, LZ4) so compact text/UI tiles stay crisp lossless (and
+            // SCROLL-eligible) while photographic/video churn (5–20× smaller) goes lossy.
+            if lossyTry[q] != 0 {
+                let lossyLen = ctx.webp.encodeLossyFast(src: tight, width: tw, height: th,
+                                                        quality: lossyQuality, dst: ctx.scratch)
+                if lossyLen > 0 && lossyLen * 2 < bestLen {
+                    out.baseAddress!.copyMemory(from: ctx.scratch.baseAddress!, byteCount: lossyLen)
+                    bestOp = Opcode.webp
+                    bestLen = lossyLen
+                }
+                meta[q] = EncodedMeta(opcode: bestOp, length: Int32(bestLen),
+                                      cheapLength: Int32(bestLen), webpOutcome: 0)
+                return
             }
             // Skip Apple LZBITMAP on tiles already probing VP8L (CPU or Metal):
             // with rust/webp Pass 2 + Metal VP8L, VP8L dominates LZBITMAP on text/UI

@@ -2,6 +2,7 @@ import Foundation
 import GlassActSync
 import Testing
 import GlassActWire
+import GlassActCodec
 @testable import GlassActCore
 import GlassActTransport
 import GlassActTestSupport
@@ -297,6 +298,106 @@ import GlassActTestSupport
         #expect(loop.host.stats.deltaNacksRepaired == nacksBefore + 2)
         if Self.assertsCounts && boundary > 0 {
             #expect(controlAllocs == 0, "Host control parsing (ACK / SCROLL_ACK / DELTA_NACK) allocated \(controlAllocs)")
+        }
+    }
+
+    /// INV-7 (#121): Steady-state fast lossy VP8 tile encoding (`encodeLossyFast`),
+    /// decoding (`decodeBGRA`), and viewer `Opcode.webp` datagram application
+    /// allocate zero heap memory.
+    @Test func INV_7_lossyTileEncodeAndDecodeAllocateNothing() throws {
+        switch MallocCounter.install() {
+        case .installed: break
+        case .missing:
+            Issue.record("libmalloc exports no malloc_logger")
+            return
+        case .busy: return
+        }
+        defer { MallocCounter.uninstall() }
+        let boundary = try #require(Self.boundaryAllocations())
+
+        let w = 64, h = 64
+        let tightBytes = w * h * 4
+        var src = [UInt8](repeating: 0, count: tightBytes)
+        for y in 0..<h {
+            for x in 0..<w {
+                let o = (y * w + x) * 4
+                src[o]     = UInt8((x * 4 + y) & 0xFF)
+                src[o + 1] = UInt8((y * 4 + (x ^ y)) & 0xFF)
+                src[o + 2] = UInt8(((x * 3 + y * 5) ^ 0x5A) & 0xFF)
+                src[o + 3] = 255
+            }
+        }
+        let enc = RustWebPEncoder()
+        let dec = RustWebPDecoder()
+        let encDst = UnsafeMutableRawBufferPointer.allocate(byteCount: tightBytes, alignment: 16)
+        let decDst = UnsafeMutableRawBufferPointer.allocate(byteCount: tightBytes, alignment: 16)
+        defer { encDst.deallocate(); decDst.deallocate() }
+
+        // Warm encoder and decoder reusable state outside the counted window.
+        let warmLen = src.withUnsafeBytes { raw in
+            enc.encodeLossyFast(src: raw, width: w, height: h, quality: 65, dst: encDst)
+        }
+        #expect(warmLen > 0 && warmLen < tightBytes / 2)
+        let warmDec = dec.decodeBGRA(src: UnsafeRawBufferPointer(rebasing: encDst[0..<warmLen]),
+                                     width: w, height: h, dst: decDst)
+        #expect(warmDec == tightBytes)
+
+        var encLen = 0
+        let encAllocs = try #require(src.withUnsafeBytes { raw in
+            MallocCounter.count {
+                for _ in 0..<8 {
+                    encLen = enc.encodeLossyFast(src: raw, width: w, height: h, quality: 65, dst: encDst)
+                }
+            }
+        })
+        #expect(encLen == warmLen)
+
+        var decLen = 0
+        let decAllocs = try #require(MallocCounter.count {
+            let payload = UnsafeRawBufferPointer(rebasing: encDst[0..<encLen])
+            for _ in 0..<8 {
+                decLen = dec.decodeBGRA(src: payload, width: w, height: h, dst: decDst)
+            }
+        })
+        #expect(decLen == tightBytes)
+
+        // ViewerEngine.handleDatagram applying an Opcode.webp record on a
+        // 2-datagram batch (dgramIdx 0 of 2, so no completion ACK boundary Data
+        // is emitted during the call).
+        let (viewer, viewerOut) = makeRunningViewer(width: 128, height: 128)
+        let encodedBytes = Array(encDst[0..<encLen])
+        func makeDatagram(seq: UInt32, opcode: UInt8, payload: [UInt8]) -> Data {
+            var writer = ByteWriter()
+            DatagramHeader(frameSeq: seq, dgramIdx: 0, dgramCnt: 2, captureTimestampUS: UInt64(seq) * 16_000)
+                .encode(into: &writer)
+            Datagram.appendRecord(opcode: opcode, tileIdx: 0, fragIdx: 0, fragCnt: 1,
+                                  payload: payload, into: &writer)
+            return Data(writer.bytes)
+        }
+        // Warm viewer ACK tracker slots, dirty marks, and telemetry capacity outside the window.
+        for s in UInt32(1)...8 {
+            viewer.handleDatagram(makeDatagram(seq: s, opcode: Opcode.webp, payload: encodedBytes),
+                                  nowUS: UInt64(s) * 16_000)
+        }
+        var tsScratch: [UInt64] = []
+        viewer.drainAppliedCaptureTimestamps(into: &tsScratch)
+        viewerOut.sentControl.removeAll()
+        let rawDgram = makeDatagram(seq: 9, opcode: Opcode.raw, payload: src)
+        let webpDgram = makeDatagram(seq: 10, opcode: Opcode.webp, payload: encodedBytes)
+        let rawAllocs = try #require(MallocCounter.count {
+            viewer.handleDatagram(rawDgram, nowUS: 9 * 16_000)
+        })
+        let appliedBefore = viewer.stats.lossyTilesApplied
+        let viewerAllocs = try #require(MallocCounter.count {
+            viewer.handleDatagram(webpDgram, nowUS: 10 * 16_000)
+        })
+        #expect(viewer.stats.lossyTilesApplied == appliedBefore + 1)
+
+        if Self.assertsCounts && boundary > 0 {
+            #expect(encAllocs == 0, "encodeLossyFast allocated \(encAllocs) times in steady state")
+            #expect(decAllocs == 0, "decodeBGRA allocated \(decAllocs) times in steady state")
+            #expect(viewerAllocs <= rawAllocs,
+                    "ViewerEngine Opcode.webp apply allocated \(viewerAllocs) vs RAW baseline \(rawAllocs)")
         }
     }
 }

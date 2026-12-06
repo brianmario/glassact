@@ -72,8 +72,11 @@ func cmdReplayEncode(_ reader: ScapReader, traceName: String, opts: Options) thr
     if opts.has("limit-mbit") { host.rateLimit = .megabits(opts.int("limit-mbit", 25)) }
     if opts.has("vp8l-effort") { host.vp8lEffort = Int32(opts.int("vp8l-effort", 4)) }
     if opts.has("keyframe-effort") { host.keyframeEffort = Int32(opts.int("keyframe-effort", 4)) }
+    if opts.has("no-lossy-tiles") { host.lossyTilesEnabled = false }
+    if opts.has("lossy-tile-q") { host.lossyTileQuality = Float(opts.int("lossy-tile-q", 65)) }
+    let helloCaps: UInt32 = opts.has("lossy-tiles") ? WireCaps.lossyTiles : 0
     host.start(nowUS: 0)
-    host.handleControl(Data(ControlMessage.helloOK(ver: WireVersion.current, caps: 0, geoMode: 0, geoWidth: 0, geoHeight: 0, geoScale: 0).encoded()), nowUS: 0)
+    host.handleControl(Data(ControlMessage.helloOK(ver: WireVersion.current, caps: helloCaps, geoMode: 0, geoWidth: 0, geoHeight: 0, geoScale: 0).encoded()), nowUS: 0)
 
     let frameBuf = UnsafeMutableRawBufferPointer.allocate(byteCount: width * height * 4, alignment: 16_384)
     defer { frameBuf.deallocate() }
@@ -155,7 +158,7 @@ func cmdReplayEncode(_ reader: ScapReader, traceName: String, opts: Options) thr
     sustained \(formatBytes(traceSeconds > 0.001 ? Int(Double(steadyBytes) / traceSeconds) : 0))/s
       datagrams: \(transport.totalDatagrams)   tiles sent: \(host.stats.tilesSent)   \
     batches: \(host.stats.batchesSent)   captures dropped: \(host.stats.batchesDropped)
-      paths: scrolls \(host.stats.scrollsSent) (satisfied \(host.stats.scrollSatisfiedTiles) tiles) · deltas \(host.stats.deltasSent) · cache refs \(host.stats.cacheRefsSent) · keyframes \(host.stats.keyframesSent) (\(formatBytes(host.stats.keyframeBytesSent)))
+      paths: scrolls \(host.stats.scrollsSent) (satisfied \(host.stats.scrollSatisfiedTiles) tiles) · deltas \(host.stats.deltasSent) · cache refs \(host.stats.cacheRefsSent) · lossy tiles \(host.stats.lossyTilesSent) · keyframes \(host.stats.keyframesSent) (\(formatBytes(host.stats.keyframeBytesSent)))
       vp8l routing: \(host.stats.webpProbes) probes, \(host.stats.webpProbesSkipped) skipped by positional memory \
     (\(String(format: "%.0f", 100.0 * Double(host.stats.webpProbesSkipped) / Double(max(1, host.stats.webpProbes + host.stats.webpProbesSkipped))))% avoided)
     """)

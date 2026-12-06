@@ -402,6 +402,7 @@ final class Harness {
                     && host.stats.lastTickQualifiedTiles == 0
                     && host.activeVideoRegionCount == 0
                     && host.pendingRepaintTiles == 0
+                    && host.pendingLossyTiles == 0
                     && !host.keyframeInFlight
                     && link.pendingDatagramCount == 0
                     && link.pendingVideoCount == 0 {

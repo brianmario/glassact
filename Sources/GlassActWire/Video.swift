@@ -64,6 +64,10 @@ public enum WireCaps {
     /// (HOST_DISPLAY), beside its picture's when they differ (Scale Down, a halved capture). Only
     /// the viewer's bit matters: a host sends HOST_DISPLAY to a viewer whose HELLO_OK carries it.
     public static let hostDisplaySize: UInt32 = 1 << 12
+    /// Viewer → host in HELLO_OK: the viewer decodes `Opcode.webp` (0x0C, transient lossy VP8
+    /// tiles for churning motion when no video region can form, #121). Only the viewer's bit
+    /// matters: old Viewers and lossless-only headless agents omit it and never receive `0x0C`.
+    public static let lossyTiles: UInt32 = 1 << 13
     /// The host lists its displays (DISPLAY_LIST) and shares the one the viewer picks
     /// (DISPLAY_SELECT), in session (§4.10). Bit 31 and types 0x60–0x62 are Duo Desktop's
     /// (github.com/Stratechery/duo-desktop), taken as they encode them so its app and this Host

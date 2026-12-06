@@ -11,6 +11,7 @@
 /// | 0x09 | LZBITMAP | Apple Compression `COMPRESSION_LZBITMAP` of RAW     |
 /// | 0x0A | WEBPL    | VP8L lossless (`rust/webp`) of RAW                  |
 /// | 0x0B | DELTA    | hash-pinned delta vs ACKed content — `DeltaPayload` |
+/// | 0x0C | WEBP     | VP8 lossy (`rust/webp`) of RAW — transient (#121)   |
 ///
 /// Reserved, never reused: 0x03–0x06 and 0x08. Scrolls ship as control TLVs
 /// and video rides its own stream, so neither has a datagram opcode. The
@@ -35,6 +36,12 @@ public enum Opcode {
     /// content — *specified* prior content, which INV-1's letter permits and
     /// INV-3 governs.
     public static let delta: UInt8 = 0x0B
+    /// VP8 lossy (`rust/webp`) of the RAW payload — transient lossy paint for
+    /// actively churning tiles when no video region can form (#121). Gated on
+    /// `WireCaps.lossyTiles`; never valid inside `DELTA` or `CACHE` (`InnerOpcode`).
+    /// Advances `tileSeq` under LWW (INV-2) and is overwritten by a lossless
+    /// record once the tile holds still (INV-8).
+    public static let webp: UInt8 = 0x0C
     /// Session tile cache (§4.8). Payload sub-format:
     ///   sub u8 = 0 STORE_APPLY {slot u16 LE, inner-opcode u8, inner payload…}
     ///     — apply like the inner opcode AND store the decoded 64×64 tile

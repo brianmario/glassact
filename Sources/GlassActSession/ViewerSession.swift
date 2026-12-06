@@ -143,7 +143,8 @@ public final class ViewerSession: @unchecked Sendable {
         transport = QUICTransport.connect(host: host, port: port, fingerprint: fingerprint,
                                           datagramPort: datagramPort, identity: identity, queue: queue)
         engine = ViewerEngine(transport: transport, videoDecoders: options.video ? options.videoDecoders : nil,
-                              advertiseCursor: options.cursorMetadata)
+                              advertiseCursor: options.cursorMetadata,
+                              advertiseLossyTiles: options.video)
         engine.deviceName = options.deviceName
     }
 
