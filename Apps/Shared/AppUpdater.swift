@@ -4,13 +4,19 @@ import Sparkle
 
 /// Updates through Sparkle (§13), shared by both apps.
 ///
-/// Each app reads its own combined appcast (`SUFeedURL`) from the repo's
-/// `appcast` branch (carrying the newest published stable release on the
-/// default channel and, when newer, the newest published pre-release on the
-/// `prerelease` channel), and installs only an update signed with the release
-/// key (`SUPublicEDKey`) and code-signed by the same team. Sparkle asks the
-/// person once whether to check automatically; **Check for Updates…** works
-/// either way. A build without an update key (a fork, or before the key
+/// Each app reads its combined appcast (`SUFeedURL`) from GitHub's
+/// `/releases/latest/download/<app>-appcast.xml` (`cache-control: no-cache`,
+/// avoiding `raw.githubusercontent.com`'s 5-minute Fastly cache; updated by
+/// `.github/workflows/appcast.yml` to carry the newest published stable release
+/// on the default channel and, when newer, the newest published pre-release on
+/// the `prerelease` channel), and installs only an update signed with the
+/// release key (`SUPublicEDKey`) and code-signed by the same team. Sparkle asks
+/// the person once whether to check automatically; **Check for Updates…** works
+/// either way. Silent background download/staging (`SUAllowsAutomaticUpdates =
+/// NO`) is disabled so Sparkle never stages an older archive that hijacks manual
+/// **Check for Updates…** (Sparkle #2469), and launching into a newly installed
+/// build triggers one immediate background check in case a newer release is
+/// already live. A build without an update key (a fork, or before the key
 /// exists) never checks.
 ///
 /// Pre-release channel behavior (`UpdateChannel.Preference`):
@@ -29,6 +35,7 @@ import Sparkle
 final class AppUpdater: NSObject, SPUUpdaterDelegate {
     nonisolated static let channelPreferenceKey = "glassact.updates.channel"
     nonisolated static let armedBuildKey = "glassact.updates.prereleaseOnceArmedBuild"
+    nonisolated static let lastLaunchedBuildKey = "glassact.updates.lastLaunchedBuild"
     /// Legacy boolean key from early `26.12.1-rc` builds; migrated on read.
     nonisolated static let legacyIncludePrereleasesKey = "glassact.updates.includePrereleases"
 
@@ -82,13 +89,28 @@ final class AppUpdater: NSObject, SPUUpdaterDelegate {
 
     func start() {
         reconcileGraduatedPreference()
+        let defaults = UserDefaults.standard
+        let previousBuild = defaults.string(forKey: Self.lastLaunchedBuildKey)
+        let currentBuild = Self.currentBuildVersion
+        let isReleaseBuild = !currentBuild.isEmpty && currentBuild != "1"
+        if isReleaseBuild {
+            defaults.set(currentBuild, forKey: Self.lastLaunchedBuildKey)
+        }
         let key = Bundle.main.object(forInfoDictionaryKey: "SUPublicEDKey") as? String ?? ""
         guard !key.isEmpty else {
             log("updates: off (this build has no update key)")
             return
         }
-        controller = SPUStandardUpdaterController(startingUpdater: true, updaterDelegate: self,
-                                                  userDriverDelegate: nil)
+        let started = SPUStandardUpdaterController(startingUpdater: true, updaterDelegate: self,
+                                                   userDriverDelegate: nil)
+        controller = started
+        if isReleaseBuild, UpdateChannel.shouldCheckOnLaunchAfterUpdate(
+            currentBuildVersion: currentBuild,
+            lastLaunchedBuildVersion: previousBuild
+        ), started.updater.automaticallyChecksForUpdates {
+            log("updates: checking after update (\(previousBuild ?? "") → \(currentBuild))")
+            started.updater.checkForUpdatesInBackground()
+        }
     }
 
     /// Persists the automatic return to `.regular` once an explicit

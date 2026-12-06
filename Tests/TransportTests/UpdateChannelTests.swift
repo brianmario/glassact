@@ -148,4 +148,31 @@ import GlassActTransport
             preference: .regular
         ) == nil)
     }
+
+    @Test func launchCheckAfterUpdateFiresOnlyWhenBuildAdvanced() {
+        // First launch ever (no recorded prior build): don't force an extra launch check.
+        #expect(!UpdateChannel.shouldCheckOnLaunchAfterUpdate(
+            currentBuildVersion: "202612061659",
+            lastLaunchedBuildVersion: nil
+        ))
+        #expect(!UpdateChannel.shouldCheckOnLaunchAfterUpdate(
+            currentBuildVersion: "202612061659",
+            lastLaunchedBuildVersion: ""
+        ))
+        // Normal relaunch of the same build: let Sparkle's regular schedule run.
+        #expect(!UpdateChannel.shouldCheckOnLaunchAfterUpdate(
+            currentBuildVersion: "202612061659",
+            lastLaunchedBuildVersion: "202612061659"
+        ))
+        // Downgrade or local dev build ("1") after a release build: don't trigger.
+        #expect(!UpdateChannel.shouldCheckOnLaunchAfterUpdate(
+            currentBuildVersion: "1",
+            lastLaunchedBuildVersion: "202612061659"
+        ))
+        // Relaunched into a newer build after updating: check right away.
+        #expect(UpdateChannel.shouldCheckOnLaunchAfterUpdate(
+            currentBuildVersion: "202612061659",
+            lastLaunchedBuildVersion: "202612042046"
+        ))
+    }
 }
