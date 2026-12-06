@@ -75,7 +75,7 @@ func cmdReplayEncode(_ reader: ScapReader, traceName: String, opts: Options) thr
     host.start(nowUS: 0)
     host.handleControl(Data(ControlMessage.helloOK(ver: WireVersion.current, caps: 0, geoMode: 0, geoWidth: 0, geoHeight: 0, geoScale: 0).encoded()), nowUS: 0)
 
-    let frameBuf = UnsafeMutableRawBufferPointer.allocate(byteCount: width * height * 4, alignment: 64)
+    let frameBuf = UnsafeMutableRawBufferPointer.allocate(byteCount: width * height * 4, alignment: 16_384)
     defer { frameBuf.deallocate() }
     var rects: [DirtyRect] = []
     var encodeUS: [Double] = []

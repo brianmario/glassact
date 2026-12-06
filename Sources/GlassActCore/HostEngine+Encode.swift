@@ -60,7 +60,13 @@ extension HostEngine {
     // MARK: - Per-tile codec limits
 
     static let webpTileLimit = 320 // z4 ≈ 240 µs/tile serial; fanned out across workers ≈ 8 ms worst case
-    static let webpTileLimitSettleCap = 4096 // ~100 ms fanned out: a one-time stall on a quiet queue
+    #if os(macOS)
+    /// Minimum full 64×64 VP8L tile count before offloading the tick's VP8L batch
+    /// to the Apple-silicon Metal GPU (accounts for cold-clock GPU DVFS between
+    /// paced 60 Hz ticks; measured on real 5K `.scap` traces in BENCHMARKS.md).
+    static let metalWebpMinTiles = 768
+    #endif
+    static let webpTileLimitSettleCap = 4096 // ~15 ms on Metal GPU (~45 ms on 12-core CPU)
     /// DELTA — per-worker per-tick pixel budget for VP8L sub-rect trials
     /// (~250k px ≈ 4–8 ms of VP8L per worker, in parallel).
     static let deltaWebpPixelBudgetPerWorker = 250_000
@@ -241,8 +247,9 @@ extension HostEngine {
                 bestLen = w
             }
 
+            let cheapBestLen = bestLen
             var webpOutcome: UInt8 = 0
-            if webpTry[q] != 0 {
+            if webpTry[q] == 1 {
                 let webpLen = ctx.webp.encodeLossless(src: tight, width: tw, height: th,
                                                       effort: vp8lEffort, dst: ctx.scratch)
                 if webpLen > 0 && webpLen < bestLen {
@@ -257,7 +264,8 @@ extension HostEngine {
                 }
             }
             tryDelta(&bestLen, &bestOp)
-            meta[q] = EncodedMeta(opcode: bestOp, length: Int32(bestLen), webpOutcome: webpOutcome)
+            meta[q] = EncodedMeta(opcode: bestOp, length: Int32(bestLen),
+                                  cheapLength: Int32(cheapBestLen), webpOutcome: webpOutcome)
         }
     }
 }

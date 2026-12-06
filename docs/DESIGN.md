@@ -254,7 +254,7 @@ TileLedger / batches ◄────── QUIC control ─── ACK, NACKs, SC
 | 0x02 | LZ4 | Apple Compression `COMPRESSION_LZ4` (framed) of RAW |
 | 0x07 | CACHE | `sub=0 STORE_APPLY {slot u16, inner u8, inner…}`: apply, and store in `cache[slot]`; `sub=1 REF {slot u16, contentHash u64}` (11 B): tile := cache[slot] if its hash matches |
 | 0x09 | LZBITMAP | `COMPRESSION_LZBITMAP` of RAW |
-| 0x0A | WEBPL | VP8L lossless (`exact = 1`, encoded and decoded by `rust/webp`) of RAW |
+| 0x0A | WEBPL | VP8L lossless (`exact = 1`, encoded by `rust/webp` on CPU or `MetalVP8LTileEncoder` on Apple-silicon GPU; decoded by `rust/webp`) of RAW |
 | 0x0B | DELTA | `mode u8, baseHash u64, [x,y,w,h u8 if mode 1], inner u8, inner…`. Mode 0 = whole-tile XOR against the base; mode 1 = an absolute sub-rect. The viewer applies it only if its tile hashes to `baseHash`, else it NACKs |
 
 - **Inner opcodes** (inside DELTA and CACHE STORE) are one of 0x01, 0x02, 0x09 or 0x0A.
@@ -552,6 +552,16 @@ tiles (repaint and carry). On the first tick after connect it is every tile.
   - and when the tile's position isn't in VP8L backoff. That backoff is a
     per-position memory of losses: 8 ticks, doubling up to 64.
   - Effort is 4 on ticks of ≤ 32 tiles and 1 above that.
+  - On Apple-silicon macOS Hosts (`#if os(macOS)`, disabled by
+    `GLASSACT_NO_METAL_WEBP=1` or explicit `vp8lEffort`), ticks with ≥ 768 full
+    64×64 VP8L candidates offload full-tile VP8L asynchronously to
+    `MetalVP8LTileEncoder` (3-pass MSL 3.1 compute pipeline, ≤ 4.6 KB
+    threadgroup SRAM, 3-bucket worklist compaction, zero-copy `bytesNoCopy` on
+    page-aligned capture buffers, grow-only GPU buffers per `INV-7`),
+    overlapping GPU VP8L with CPU `extract + LZ4 + LZBITMAP + DELTA`. Partial
+    edge tiles and DELTA sub-rects remain on CPU `rust/webp`. Both encoders
+    emit standard RFC 9649 `exact = 1` bitstreams and must be kept in sync
+    whenever VP8L tile framing or transform behaviour changes.
 - **DELTA** is tried only on settled tiles (§4.8), and it must strictly beat the
   best full-tile result.
 - **CACHE** applies to full 64×64 tiles only:

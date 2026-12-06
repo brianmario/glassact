@@ -377,7 +377,7 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
         drive(untilUS: link.nowUS + 300_000)
     }
 
-    let frameBuf = UnsafeMutableRawBufferPointer.allocate(byteCount: width * height * 4, alignment: 64)
+    let frameBuf = UnsafeMutableRawBufferPointer.allocate(byteCount: width * height * 4, alignment: 16_384)
     defer { frameBuf.deallocate() }
     var lastFrame = [UInt8](repeating: 0, count: width * height * 4)
     var rects: [DirtyRect] = []

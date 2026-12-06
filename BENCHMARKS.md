@@ -138,6 +138,7 @@ the numbers and the reasoning.
 | In-house Rust WebP decoder (`rust/webp`, Stage 1) with NEON / SSE2 SIMD | kept (replaces libwebp on the Viewer decode path) | micro (M4 Pro): 64×64 VP8L 31.8 → 11.44 µs (**0.36×**), 64×64 VP8 69.6 → 53.48 µs (**0.77×**), 2560×128 VP8L 905 → 521 µs (**0.58×**), 2560×128 VP8 5.06 → 4.25 ms (**0.84×**); 5K loop replay Viewer datagram CPU vs `libwebp`: `typing-cc` −39.1 %, `scroll-win` −48.7 %, `photos` −42.3 % (same-session Pass 3 vs Pass 2 on 300-frame `photos`: −11.2 %), 100 % bit-exact | [entry](#in-house-rust-webp-decoder-rustwebp-stage-1-with-neonsse2-simd-2026-12-04) |
 | In-house Rust VP8L lossless encoder (`rust/webp`, Stage 2) with NEON / SSE2 SIMD | kept (replaces libwebp on the Host lossless tile & keyframe encode path) | micro (M4 Pro): 64×64 `e=0` **0.53×** (−2.45 % B), `e=1` **0.37×** (−2.88 % B), `e=4` **0.31×** (+0.54 % B), `e=6` **0.14×** (+0.46 % B); 2560×128 `e=1` **0.50×** (−5.90 % B), `e=4` **0.37×** (+3.07 % B); 5K encode replay CPU & bytes vs `libwebp` v1.6.0: `typing-cc` **−17.6 % CPU / −0.27 % B**, `scroll-win` **−40.1 % CPU / −0.27 % B**, `cursor-drag` **−29.4 % CPU / −0.30 % B**, `photos` **−43.3 % CPU / +0.06 % B**; zero steady-state heap allocs (`INV-7`), 100 % bit-exact (`exact = 1`) | [entry](#in-house-rust-vp8l-lossless-encoder-rustwebp-stage-2-with-neonsse2-simd-2026-12-04) |
 | In-house Rust VP8 lossy intra encoder (`rust/webp`, Stage 3) with NEON / SSE2 SIMD | kept (replaces libwebp on all remaining live paths: cold-start lossy first paint, window/display thumbnails, overview snapshots; zero live callsites left on libwebp) | micro vs `libwebp` v1.6.0 `method=4` (M4 Pro, Release): 240×136 `q=65` **0.85×** (−2.49 % B, **+0.09 dB**), 240×136 `q=70` **0.86×** (−3.50 % B, **+0.15 dB**), 960×540 `q=70` **0.91×** (−2.32 % B, **+0.08 dB**), 2560×128 `q=90` **0.88×** (−3.29 % B, **+0.22 dB**); bit-exact decode in both `libwebp` and `RustWebPDecoder`, Apple ImageIO verified, zero steady-state allocs (`INV-7`) | [entry](#in-house-rust-vp8-lossy-intra-encoder-rustwebp-stage-3-with-neonsse2-simd-2026-12-05) |
+| Batched Metal VP8L 64×64 tile encoder (`MetalVP8LTileEncoder`, MSL 3.1, Apple silicon) | kept (on Apple-silicon macOS Hosts for ticks with ≥ 768 full 64×64 VP8L tiles, overlapping GPU VP8L with CPU `extract + LZ4 + LZBITMAP + DELTA`; dual CPU/Metal sync contract documented) | full 5K frames (3,600 tiles, 14,400/14,400 bit-exact in `RustWebPDecoder` + Apple `ImageIO`) vs 12-core M4 Pro CPU `rust/webp`: `typing-cc` **15.73 vs 47.10 ms (2.99× vs e=1, 7.05× vs e=4, +1.44 % B)**, `scroll-win` **11.90 vs 31.44 ms (2.64×, +1.60 % B)**, `photos` **15.27 vs 44.33 ms (2.90×, +0.58 % B)**, `cursor-drag` **15.21 vs 46.02 ms (3.02×, +1.57 % B)**; 5K `glassact-bench replay --mode encode` vs CPU-only: `photos` **−32.5 % encode CPU** (148.36 → 100.20 s), **−23.6 % batch p95** (99.34 → 75.95 ms), **−0.61 % B**; `scroll-win` **−13.3 % encode CPU** (37.56 → 32.55 s), p50/p95/max −0.5 %/−0.6 %/−5.2 %; `INV-7` green; 5K faulted goldens byte-exact (tiles + `--video hybrid`); raising active `webpTileLimit` 320 → 1024 rejected (unleashed unbounded `tryDelta` CPU sub-rect VP8L probes) | [entry](#batched-metal-vp8l-64x64-tile-encoder-metalvp8ltileencoder-msl-31-2026-12-05) |
 | Metal GPU kernel for Stage 1 WebP decode | not built | Viewer tiles are CPU-visible BGRA (`INV-8`) copied into double-buffered `IOSurface`s; GPU submit + fence latency (40–120 µs) is 3.5–10× a full 64×64 VP8L CPU decode (11.4 µs), and VP8L/VP8 entropy, prediction and loop filtering are serial | [entry](#in-house-rust-webp-decoder-rustwebp-stage-1-with-neonsse2-simd-2026-12-04) |
 | In-house spatial predictors + LZBITMAP | rejected | 0 % on the text corpus (728 → 728 B/tile) | [entry](#vp8l-tile-codec-vendored-libwebp-opcode-0x0a--in-house-exploration-2026-08-05) |
 | Palette + rANS (v1 roadmap P2) | not built | palette + left prediction wins zero bytes over the best-of (VP8L already does both) | [entry](#p2--hash-pinned-delta-records-2026-08-06) |
@@ -404,6 +405,48 @@ answered; each result stays in the log.
 Newest first. Entries keep the names and numbers of their day: a later
 entry may supersede an earlier one, and the decisions table above says
 which.
+
+### Batched Metal VP8L 64×64 tile encoder (`MetalVP8LTileEncoder`, MSL 3.1, 2026-12-05)
+
+Added an Apple-silicon Metal GPU counterpart (`Sources/GlassActCodec/MetalVP8LShaderSource.swift`, `MetalVP8LTileEncoder.swift`, `#if os(macOS)`, MSL 3.1 / macOS 14.4+) to `rust/webp` (`vp8l_enc*.rs`) for batched 64×64 `exact = 1` VP8L tiles. Both encoders emit standard RFC 9649 `RIFF/WEBP/VP8L` bitstreams (`Opcode.webpl`) decoded identically by `RustWebPDecoder` and Apple `ImageIO`, with explicit dual-implementation sync notices in `AGENTS.md`, `docs/DESIGN.md`, `rust/webp/README.md`, `rust/webp/src/vp8l_enc.rs`, and both Swift files.
+
+**Architecture & optimization progression (M4 Pro, 20 GPU cores, Release):**
+- **v1 (`32 lanes/tile`, ~25.6 KB threadgroup SRAM):** 100 % bit-exact, +4.21 % B vs CPU `e=1`, **57.9 ms** on 3,600 synthetic tiles (`xfm 10.5 + lz77 31.7 + huff 16.8 ms`). Bottleneck: 25 KB TG SRAM capped occupancy to 1 TG/core (20 active tiles across 20 cores).
+- **v2 (`1 thread/tile`, 0 B TG SRAM, 3-bucket compaction):** **32.6–35.1 ms** on 3,600 synthetic tiles (+3.68 % B), but `N = 32` took **28.5 ms**! Bottleneck: 32 independent tiles per SIMD-group exceeded L1d (`32 × 28 KB = 896 KB` working set) and caused 32× strided LSU replay on every load/store.
+- **v3 (`32 lanes/tile`, ≤ 4.6 KB TG SRAM, coalesced row loads + `simd_shuffle` neighbors + `tokensBuf` aliased as Pass-1 `origPixels` + 3-bucket compaction skipping solids):** dropped 3,600 synthetic tiles to **11.6–12.4 ms** (+2.20 % B), beating all 12 M4 Pro CPU cores (`14.4 ms` `e=1`, `37.7 ms` `e=4`) via 6–7× higher occupancy.
+- **v4 + v5 (shipped):** moved LZ77 hash updates + `dist = 2, 3, 4` + 2D spatial neighbor probes into 32-way parallel register shuffles (`simd_shuffle_up`/`down`), packed 4-bit verification tags into the top 4 bits of `ushort ht0/ht1[1024]` (rejecting 93.75 % of hash collisions before touching device memory), buffered chunk tokens in TG SRAM for a coalesced 32-lane flush (zero device I/O and zero hashing in lane 0's greedy walk), moved palette greedy NN sort + hash rebuild 100 % into TG SRAM (eliminating 200 `mem_device` barriers), subsampled strategy selection to even rows with half-scaled thresholds, and gated predictor entropy tiebreaks to close top-2 SAD candidates. On synthetic 3,600 tiles, byte ratio beat CPU `e=1` (**−0.27 % B**).
+
+**Standalone real-5K `.scap` full-frame benchmarks (3,600 tiles, zero-copy `makeBuffer(bytesNoCopy:)` strided reads, M4 Pro Release; `GLASSACT_BENCH_METAL_WEBP=1 swift test --skip-build -c release --filter MetalVP8LTileEncoderTests`):**
+
+| Real 5K trace (frame 60, 3,600 tiles) | Verified exact | Metal GPU v5 | Stage split (`xfm + lz77 + huff`) | 12-core CPU `e=1` | Speedup vs `e=1` | Byte Δ vs `e=1` | 12-core CPU `e=4` | Speedup vs `e=4` |
+|---|---:|---:|---|---:|---:|---:|---:|---:|
+| `typing-cc` | 3,600 / 3,600 | **15.73 ms** | `4.62 + 6.23 + 5.45 ms` | 47.10 ms | **2.99×** | +1.44 % | 110.95 ms | **7.05×** |
+| `scroll-win` | 3,600 / 3,600 | **11.90 ms** | `3.60 + 4.65 + 4.25 ms` | 31.44 ms | **2.64×** | +1.60 % | 74.75 ms | **6.28×** |
+| `photos` | 3,600 / 3,600 | **15.27 ms** | `4.44 + 5.69 + 5.48 ms` | 44.33 ms | **2.90×** | +0.58 % | 91.01 ms | **5.96×** |
+| `cursor-drag` | 3,600 / 3,600 | **15.21 ms** | `4.51 + 5.90 + 5.26 ms` | 46.02 ms | **3.02×** | +1.57 % | 112.83 ms | **7.42×** |
+
+**Peak-clock crossover sweep (`typing-cc` real 5K tiles, standalone GPU vs 12-core CPU `e=1`):**
+- `N = 64`: 2.97 vs 1.36 ms (0.46×) · `N = 128`: 3.03 vs 2.64 ms (0.87×) · `N = 192`: **3.07 vs 3.90 ms (1.27×)** · `N = 256`: **3.43 vs 4.65 ms (1.35×)** · `N = 320`: **3.29 vs 5.30 ms (1.61×)** · `N = 512`: **4.37 vs 7.38 ms (1.69×)** · `N = 1,000`: **6.00 vs 11.95 ms (1.99×)** · `N = 3,600`: **15.73 vs 47.10 ms (2.99×)**.
+
+**HostEngine integration & Apple Silicon GPU DVFS threshold sweep:**
+- `HostEngine.encodeTick` submits `metalVP8L.beginBatchStrided(...)` asynchronously *before* `DispatchQueue.concurrentPerform` so GPU VP8L overlaps with CPU `extract + LZ4 + LZBITMAP + DELTA`, then merges results in `finish(pending)` using the exact same `cheapLength` decisiveness rule for `webpOutcome` routing memory. Partial edge tiles and DELTA sub-rects remain on CPU `RustWebPEncoder`; `GLASSACT_NO_METAL_WEBP=1` or explicit `vp8lEffort` bypasses Metal.
+- Between paced 60 Hz frames, macOS GPU DVFS drops clocks to low-power idle (~350–400 MHz, ~3–4× slower than peak clock, matching the `GA_WARM_GPU` behaviour noted in `AV1Seq.swift`), so small/medium paced batches (`200..512` tiles) ran ~12–14 ms on a cold GPU vs ~4–6 ms on 12× 4.5 GHz CPU cores. Sweeping `metalWebpMinTiles` across `192 / 512 / 768 / 1024` picked **`768`** as the zero-regression crossover; raising active `webpTileLimit` from `320 → 1024` was measured and **rejected** because flipping `webpTry[q] != 0` on 321..1024-tile bursts unleashed unbounded CPU `tryDelta` sub-rect VP8L probes (+14k deltas on `photos`, +2.2k on `scroll-win`) without net byte savings.
+
+**End-to-end 5K `glassact-bench replay --mode encode` (`CPU-only` vs `Metal VP8L`, `metalWebpMinTiles = 768`, same binary with/without `GLASSACT_NO_METAL_WEBP=1`):**
+
+| 5K trace | Mode | Encode CPU | Batch p50 | Batch p95 | Batch max | Total bytes out |
+|---|---|---:|---:|---:|---:|---:|
+| `photos` (603 frames) | CPU-only (`rust/webp`) | 148.36 s | 25.85 ms | 99.34 ms | 199.53 ms | 1,660.12 MB |
+| `photos` (603 frames) | **+ Metal VP8L** | **100.20 s (−32.5 %)** | **25.92 ms** | **75.95 ms (−23.6 %)** | 201.38 ms | **1,649.91 MB (−0.61 %)** |
+| `scroll-win` (619 frames) | CPU-only (`rust/webp`) | 37.56 s | 12.11 ms | 38.19 ms | 204.51 ms | 67.64 MB |
+| `scroll-win` (619 frames) | **+ Metal VP8L** | **32.55 s (−13.3 %)** | **12.05 ms (−0.5 %)** | **37.98 ms (−0.6 %)** | **193.97 ms (−5.2 %)** | 68.16 MB (+0.77 %) |
+| `typing-cc` (266 frames) | **+ Metal VP8L** | 2.59 s (unchanged) | 1.03 ms | 1.97 ms | 240.74 ms | 7.45 MB (0.00 %) |
+| `cursor-drag` (647 frames) | **+ Metal VP8L** | 16.94 s (−7.3 %) | 1.91 ms | 30.11 ms | 232.71 ms | 75.41 MB (+0.09 %) |
+
+**Verification:**
+- `INV-7` (`ScrollAllocationTests` in Release): passed (0 unexpected steady-state heap allocations).
+- `MetalVP8LTileEncoderTests` (corpus + 3,600 strided 5K tiles vs `RustWebPDecoder` and Apple `ImageIO`) and `MetalVP8LHostIntegrationTests` (899-tile `1950×1810` mixed 840 Metal full + 59 CPU partial edge tiles under 5 % drop / 1 % dup / 10 % reorder): passed 100 % bit-exact.
+- Standard 5K faulted golden loops (`--mode loop --drop 5 --dup 1 --reorder 10 --latency 20-80 --golden`): `scroll-win` (619 frames), `photos` (603 frames, 611,711 datagrams), and `scroll-win --video hybrid --frames 180` (Metal AV1 + post-dissolve Metal VP8L settle on the same GPU, 0 stalls) all settled `canvas byte-identical: true`.
 
 ### In-house Rust WebP encoder Pass 2 (VP8L + VP8 CPU & NEON/SSE2 SIMD, 2026-12-05)
 
