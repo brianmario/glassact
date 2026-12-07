@@ -7,12 +7,11 @@ import Accelerate
 import Metal
 import QuartzCore
 
-/// Video regions (§4.6): AV1 from the Metal/CPU hybrid encoder (`AV1HybridEncoder`), behind the
-/// contract `AOMRegionEncoder` keeps: the Host's AV1 (`HostVideoEncoders`), and the bench's
-/// `replay --video hybrid`.
+/// Video regions (§4.6): AV1 from the Metal/CPU hybrid encoder (`AV1HybridEncoder`): the Host's
+/// AV1 (`HostVideoEncoders`), and the bench's `replay --video hybrid`.
 ///
-/// - **Aim**: link-adaptive share of `AOMRegionEncoder.baseBitrate`, quality ladder and link cap
-///   (`AOMRegionEncoder.target`): 40 % at ≤ 3.5 Mbit/s cap (keeping bursts small on thin links,
+/// - **Aim**: link-adaptive share of `AV1Rate.baseBitrate`, quality ladder and link cap
+///   (`AV1Rate.target`): 40 % at ≤ 3.5 Mbit/s cap (keeping bursts small on thin links,
 ///   where 40 % delivers more frames), ramping linearly to 70 % at ≥ 10 Mbit/s or uncapped (so
 ///   fast Wi-Fi / LAN is not pinned at 8 Mbit/s = 40 % of the 20 Mbit/s base); `smoothTargetPercent`
 ///   (60 %) under smooth motion. The frame-QP ceiling maps to libaom's quantizer scale and on to
@@ -181,7 +180,7 @@ public final class HybridRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
         marginInFlight = false
         self.onFrame = onFrame
         self.shared = shared
-        baseBitrate = AOMRegionEncoder.baseBitrate(width: width, height: height)
+        baseBitrate = AV1Rate.baseBitrate(width: width, height: height)
         applyRate()
         let now = CACurrentMediaTime()
         let remembered = adaptsEffort ? shared.rememberedEffort() : nil
@@ -426,13 +425,13 @@ public final class HybridRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
 
     /// What the controller aims at: the target's share.
     var aimedBitrate: Int {
-        AOMRegionEncoder.target(base: baseBitrate, level: qualityLevel, cap: bitrateCap)
+        AV1Rate.target(base: baseBitrate, level: qualityLevel, cap: bitrateCap)
             * effectiveTargetPercent / 100
     }
 
-    /// The final qindex's ceiling: libaom's quantizer ceiling, on the qindex scale.
+    /// The final qindex's ceiling: AV1 quantizer ceiling, on the qindex scale.
     public var maxQindex: Int {
-        let q = quantizerCeiling ?? (smoothMotion ? smoothQuantizerCeiling : AOMRegionEncoder.quantizer(forFrameQP: maxFrameQP))
+        let q = quantizerCeiling ?? (smoothMotion ? smoothQuantizerCeiling : AV1Rate.quantizer(forFrameQP: maxFrameQP))
         return q >= 63 ? 255 : 4 * max(0, q)
     }
 

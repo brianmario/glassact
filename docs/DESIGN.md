@@ -702,19 +702,19 @@ first negotiated codec whose encoder starts; START carries its id.
     a check that they compile; it doesn't carry those metallibs, which
     would add 8.5 MB to the Host's download for 5.5 s of a cold start
     (BENCHMARKS, 2026-11-18).
-  - libaom's encoder (`AOMRegionEncoder`, below) stays in the package,
-    unused: `HostController.av1Encoder = .libaom` switches back to it. It's
-    no fallback where Glass Act's can't run, nor the other way round.
+  - libaom (`GlassActLibaom`, `AOMRegionEncoder`/`AOMRegionDecoder`, below)
+    is decoupled from all shipping products (`Host`, `Viewer`, iPad `Viewer`,
+    and `glassact` CLI) and kept strictly in tests and `glassact-bench` as an
+    independent AV1 spec oracle and comparison baseline.
   - A Viewer with VideoToolbox's AV1 (M3 and later) decodes any AV1 and
     offers caps bits 1 and 7. One without it decodes with Glass Act's own
     decoder (`OwnAV1RegionDecoder`), which takes only the hybrid's toolset,
     and offers bit 7 but not 1 (both offer bit 8, reduced frames, below).
     Its region decoder is VideoToolbox's whenever
-    it has it, since only then can libaom's streams come.
-  - A Host whose AV1 is Glass Act's sends it under bit 1 or 7; one whose AV1
-    is libaom's (a released Host, or this one switched back) only under
-    bit 1. Released Hosts don't know bit 7, and released Viewers never send
-    it.
+    it has it, since only then can an older libaom Host's streams come.
+  - A Host whose AV1 is Glass Act's sends it under bit 1 or 7; an older
+    released Host whose AV1 is libaom's sends it only under bit 1. Released
+    Hosts don't know bit 7, and released Viewers never send it.
 - **Reduced frames** (`ReducedFramesPolicy`, `HybridRegionEncoder`; caps
   bit 8, `videoReducedFrames`): Glass Act's AV1 codes a run of video at
   half size each way when its content is softer than the region (video
@@ -911,8 +911,9 @@ through a 6 Mbit/s link (BENCHMARKS "the hybrid as a live video encoder").
   (`hw.perflevel0.physicalcpu`) to eliminate E-core stragglers on 4P+4E Macs,
   while fine-grained `32×32` work-stealing in the closed loop keeps all cores.
 
-**libaom** (`AOMRegionEncoder`, vendored; the Host's AV1 before Glass Act's,
-kept unused): realtime speed 9 with screen tools, CBR with a one-second
+**libaom** (`GlassActLibaom`, `AOMRegionEncoder`, vendored test/bench-only;
+the Host's AV1 before Glass Act's, never linked into shipping binaries):
+realtime speed 9 with screen tools, CBR with a one-second
 rate buffer, no dropped frames, key frames on demand (up to 15 average
 frames each), at most 8 threads, arm64 only. It aims as above (at 100 % CBR
 spent the link exactly and bursts made the send gate drop frames). BGRA →

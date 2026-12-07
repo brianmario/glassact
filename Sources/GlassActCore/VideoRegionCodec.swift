@@ -47,7 +47,7 @@ public protocol VideoRegionEncoder: AnyObject {
     /// Prefer smooth motion on a thin link (§4.6): the encoder's own trade
     /// of quality for frames, on top of the frame-QP ceiling the engine
     /// already set. Runtime. Default no-op: HEVC's trade is that ceiling
-    /// alone (`smoothMaxFrameQP`); AV1 uses its own (`AOMRegionEncoder`).
+    /// alone (`smoothMaxFrameQP`); AV1 uses its own (`HybridRegionEncoder`).
     func setSmoothMotion(_ on: Bool)
     /// Prefer sharpness (§4.6): suppresses compute-triggered resolution reduction
     /// so slow GPUs trade frame rate rather than sharpness when requested.

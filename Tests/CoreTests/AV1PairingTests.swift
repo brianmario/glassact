@@ -90,7 +90,7 @@ import GlassActTestSupport
         case newGlassAct
         /// This release where it can't (Intel, a VM's GPU): HEVC only.
         case newHEVCOnly
-        /// This release switched back to libaom (`HostVideoEncoders.AV1.libaom`).
+        /// A newer Host configured with a non-Glass-Act AV1 encoder (`av1FromGlassAct == false`).
         case newLibaom
         /// A released Host on Apple silicon (26.10.0–26.11): libaom's AV1, then HEVC.
         case old

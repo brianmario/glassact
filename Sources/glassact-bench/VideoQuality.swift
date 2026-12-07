@@ -8,6 +8,7 @@
 import Accelerate
 import Foundation
 import GlassActCore
+import GlassActLibaom
 import GlassActWire
 
 let videoQualityCommand = Command(

@@ -41,8 +41,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     }
 
     /// The Host's AV1 encoder (§4.6): Glass Act's own (`HybridRegionEncoder`), on Apple silicon;
-    /// elsewhere HEVC only. To switch back to libaom's (`AOMRegionEncoder`,
-    /// kept in the package), make this `.libaom`.
+    /// elsewhere HEVC only.
     static let av1Encoder: HostVideoEncoders.AV1 = .glassAct
 
     var onStatus: (String) -> Void = { _ in }

@@ -39,7 +39,8 @@ let package = Package(
         // Wire format: varint, TLV, records, serial arithmetic, checked parser.
         // Stays at normal -O: all parsing is explicitly bounds-checked (INV-6).
         .target(name: "GlassActWire", swiftSettings: strictLibrary + [.strictMemorySafety()]),
-        // Vendored libaom (AV1), arm64 only — see ThirdParty/THIRD_PARTY.md.
+        // Vendored libaom (AV1), arm64 only — test and bench oracle only (never linked into
+        // Host, Viewer, iPad Viewer, or the `glassact` CLI); see ThirdParty/THIRD_PARTY.md.
         // `scripts/vendor-libaom` copies the sources and generates the
         // config headers and the per-file wrappers compiled here; Swift
         // sees only Glass Act's C API (glassact/include).
@@ -110,10 +111,17 @@ let package = Package(
         ),
         // The hybrid as a video region encoder (VideoRegionEncoder) with bitrate targeting: the
         // Host's AV1 (macOS 14.4+, an Apple-silicon GPU), and the Host's choice of video encoders
-        // (HostVideoEncoders, libaom kept behind it). macOS only: in no product the iPad Viewer links.
+        // (`HostVideoEncoders`). macOS only: in no product the iPad Viewer links.
         .target(
             name: "GlassActHybridVideo",
             dependencies: ["GlassActAV1", "AV1Core", "GlassActCore", "GlassActWire"],
+            swiftSettings: strictLibrary
+        ),
+        // Software AV1 region encoder/decoder over vendored libaom, strictly for tests and
+        // `glassact-bench` (not in `GlassAct`, `GlassActViewer`, or `glassact` CLI products).
+        .target(
+            name: "GlassActLibaom",
+            dependencies: ["GlassActCore", "GlassActWire", "libaom"],
             swiftSettings: strictLibrary
         ),
         // Glass Act's own AV1 decoder (rust/av1's, through AV1Core) as a video region decoder
@@ -140,7 +148,7 @@ let package = Package(
             dependencies: ["GlassActWebPC"],
             swiftSettings: strictLibrary
         ),
-        .target(name: "GlassActCore", dependencies: ["GlassActWire", "GlassActCodec", "GlassActTransport", "GlassActSync", "libaom"],
+        .target(name: "GlassActCore", dependencies: ["GlassActWire", "GlassActCodec", "GlassActTransport", "GlassActSync"],
                 swiftSettings: strictLibrary),
         .target(name: "GlassActTransport", dependencies: ["GlassActWire", "GlassActSync", "GlassActQUICC"], swiftSettings: strictLibrary),
         // Mutex and Atomic for the macOS 14.4 floor (Synchronization's need 15).
@@ -166,7 +174,7 @@ let package = Package(
         .executableTarget(
             name: "glassact-bench",
             dependencies: ["GlassActWire", "GlassActCodec", "GlassActCore", "GlassActTransport", "GlassActShare",
-                           "GlassActAV1", "AV1Core", "libaom", "GlassActHybridVideo", "GlassActAV1Decode", "GlassActSync"],
+                           "GlassActAV1", "AV1Core", "libaom", "GlassActLibaom", "GlassActHybridVideo", "GlassActAV1Decode", "GlassActSync"],
             swiftSettings: strict
         ),
         // A Host with a synthetic screen, for developing a viewer (the iPad
@@ -186,7 +194,7 @@ let package = Package(
                 swiftSettings: strictLibrary),
         .testTarget(name: "WireTests", dependencies: ["GlassActWire", "GlassActTestSupport"], swiftSettings: strict),
         .testTarget(name: "CodecTests", dependencies: ["GlassActCodec", "GlassActTestSupport"], swiftSettings: strict),
-        .testTarget(name: "CoreTests", dependencies: ["GlassActSync", "GlassActCore", "GlassActTransport", "GlassActWire", "GlassActCodec", "GlassActTestSupport", "libaom"], swiftSettings: strict),
+        .testTarget(name: "CoreTests", dependencies: ["GlassActSync", "GlassActCore", "GlassActTransport", "GlassActWire", "GlassActCodec", "GlassActTestSupport", "GlassActLibaom", "libaom"], swiftSettings: strict),
         .testTarget(name: "SessionTests", dependencies: ["GlassActSync", "GlassActSession", "GlassActCore", "GlassActTransport", "GlassActWire", "GlassActTestSupport"], swiftSettings: strict),
         .testTarget(name: "ShareTests", dependencies: ["GlassActShare", "GlassActCore"], swiftSettings: strict),
         .testTarget(name: "AV1CoreTests", dependencies: ["AV1Core", "AV1CoreTestSupport", "GlassActTestSupport", "libaom"], swiftSettings: strict),
@@ -195,7 +203,7 @@ let package = Package(
         .testTarget(name: "AV1DecodeTests", dependencies: ["GlassActAV1Decode", "GlassActAV1", "AV1Core", "GlassActCore", "GlassActWire", "GlassActTestSupport",
                                                          "GlassActHybridVideo", "GlassActTransport", "GlassActCodec"],
                     swiftSettings: strict),
-        .testTarget(name: "HybridVideoTests", dependencies: ["GlassActHybridVideo", "GlassActCore", "GlassActWire", "AV1Core", "GlassActAV1Decode", "GlassActTestSupport"],
+        .testTarget(name: "HybridVideoTests", dependencies: ["GlassActHybridVideo", "GlassActCore", "GlassActWire", "AV1Core", "GlassActAV1Decode", "GlassActLibaom", "GlassActTestSupport"],
                     swiftSettings: strict),
         .testTarget(name: "TransportTests", dependencies: ["GlassActTransport", "GlassActWire", "GlassActCodec", "GlassActCore", "GlassActSync", "GlassActTestSupport"], swiftSettings: strict),
     ]

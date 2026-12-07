@@ -2,6 +2,7 @@ import Foundation
 import GlassActAV1
 import GlassActCore
 import GlassActHybridVideo
+import GlassActLibaom
 import GlassActWire
 import Testing
 import AV1Core
