@@ -3825,16 +3825,20 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     }
 
     /// encodeQueue only. Synthetic encode tick from the retained frame while
-    /// captures are quiet but the engine still has deliverable work.
+    /// captures are quiet but the engine still has deliverable work. Passes
+    /// `dirtyRects: []` (not `nil`): `lastFrame` is unchanged since the last
+    /// capture, so only owed/missed tiles (repaint, carry, cold start) need
+    /// service — avoiding a 30 Hz full-frame hash + video copy/diff that
+    /// pins `encodeDuty` above `SendGovernor.dutyGrowthCeiling`.
     private func drainPendingWhileStatic(nowUS: UInt64) {
         guard let engine, engine.state == .running,
               nowUS &- lastCaptureUS > 100_000,          // captures have gone quiet
               nowUS &- lastSyntheticTickUS > 33_000,     // ~30 Hz drain cadence
-              engine.stats.lastTickQualifiedTiles > 0
-                || engine.pendingRepaintTiles > 0
-                || engine.openBatchCount > 0,
+              engine.hasPendingWork,
               let sampleBuffer = lastFrame,
-              let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+              let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer),
+              CVPixelBufferGetWidth(pixelBuffer) == engine.grid.width,
+              CVPixelBufferGetHeight(pixelBuffer) == engine.grid.height else { return }
         lastSyntheticTickUS = nowUS
         CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
         defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
@@ -3842,7 +3846,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         let height = CVPixelBufferGetHeight(pixelBuffer)
         let bytesPerRow = CVPixelBufferGetBytesPerRow(pixelBuffer)
         let frame = UnsafeRawBufferPointer(start: base, count: bytesPerRow * height)
-        engine.encodeTick(frame: frame, bytesPerRow: bytesPerRow, dirtyRects: nil,
+        engine.encodeTick(frame: frame, bytesPerRow: bytesPerRow, dirtyRects: [],
                           captureTimestampUS: nowUS, nowUS: nowUS)
         reportTelemetry(engine, nowUS: nowUS)
     }

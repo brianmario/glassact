@@ -2,6 +2,7 @@ import Foundation
 import Testing
 import GlassActWire
 import GlassActCore
+import GlassActTransport
 import GlassActTestSupport
 
 /// Stranded tiles: states where the host believes the viewer is
@@ -82,5 +83,72 @@ import GlassActTestSupport
                            busyMS: 8_000, quietMS: 1_000)
         #expect(h.canvasMatchesFrame(),
                 "deferred warm tiles must re-volunteer without new dirty rects")
+    }
+
+    /// Post-dissolve static drain (`dirtyRects: []` at 30 Hz, matching
+    /// `HostController.drainPendingWhileStatic`): draining a large cold
+    /// repaint backlog on a slow-started governor must not pin `encodeDuty`
+    /// above `SendGovernor.dutyGrowthCeiling` (preventing rate recovery), must
+    /// not falsely re-form video from its own cold repaint, and must converge
+    /// byte-exact without any new dirty rects.
+    @Test func staticPostDissolveDrainRecoversRateWithoutReformingVideo() {
+        var faults = FaultConfig()
+        faults.latencyMinUS = 4_000
+        faults.latencyMaxUS = 6_000
+        faults.seed = 42
+        let h = Harness(width: 2560, height: 1600, faults: faults, video: true, // 40×25 = 1,000 tiles
+                        encodeTimer: { DispatchTime.now().uptimeNanoseconds / 1000 })
+
+        // Desktop-like patterned frame: LZ4-compressible so MockVideoEncoder's
+        // keyframe fits under VideoMessage.maxBody, yet rich enough across all
+        // 1,000 tiles that the post-dissolve repaint spans many governed ticks.
+        h.frame.bytes.withUnsafeMutableBytes { raw in
+            let px = raw.bindMemory(to: UInt32.self)
+            for y in 0..<1600 {
+                let band = UInt32((y / 8) & 0xFF)
+                for x in 0..<2560 {
+                    let col = UInt32(((x / 4) &+ (y & 7) &* 13) & 0xFF)
+                    px[y * 2560 + x] = 0xFF00_0000 | (band << 16) | (col << 8) | ((band ^ col) & 0xFF)
+                }
+            }
+        }
+
+        // Cold start forms the video region on tick 1.
+        h.encodeFrame()
+        h.run(untilUS: h.now + 50_000)
+        #expect(h.host.activeVideoRegionCount == 1)
+        let formedAfterColdStart = h.host.stats.videoRegionsFormed
+
+        // Go quiet past videoQuietUSLimit (2.1 s) until the video region
+        // dissolves and queues all 1,000 cold tiles.
+        h.run(untilUS: h.now + 2_500_000)
+        #expect(h.host.activeVideoRegionCount == 0, "region must dissolve after quiescence")
+        #expect(h.host.pendingRepaintTiles == 1000, "all cold tiles must be queued for repaint")
+        let pendingBefore = h.host.hasPendingWork
+        #expect(pendingBefore)
+
+        // Drive synthetic 33 ms static drain ticks (`dirtyRects: []`) while the
+        // governor starts from its default slow-start rate. Rate must grow (not
+        // deadlock on high encodeDuty), video must NOT re-form, and the canvas
+        // must converge byte-exact.
+        let initialRate = h.host.stats.governorRate
+        var peakRate = initialRate
+        var maxDutyDuringDrain = 0
+        for _ in 0..<200 {
+            h.encodeFrame(dirtyRects: [])
+            peakRate = max(peakRate, h.host.stats.governorRate)
+            maxDutyDuringDrain = max(maxDutyDuringDrain, h.host.stats.encodeDutyPercent)
+            h.run(untilUS: h.now + 33_000)
+            if !h.host.hasPendingWork && h.link.pendingDatagramCount == 0 { break }
+        }
+        #expect(h.host.stats.videoRegionsFormed == formedAfterColdStart,
+                "dissolve repaint on a static screen must never re-form a video region")
+        #expect(h.host.pendingRepaintTiles == 0, "static drain must empty pendingRepaint")
+        let pendingAfter = h.host.hasPendingWork
+        #expect(!pendingAfter, "hasPendingWork must clear once converged")
+        #expect(peakRate > initialRate,
+                "governor rate must grow during clean static drain (initial \(initialRate), peak \(peakRate), maxDuty \(maxDutyDuringDrain)%)")
+        let exact = h.canvasMatchesFrame()
+        #expect(exact, "viewer canvas must converge byte-exact using only dirtyRects: [] static ticks")
     }
 }

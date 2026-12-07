@@ -532,22 +532,32 @@ A skipped tick still has work to do:
 - an INV-4 skip with video negotiated still runs `videoSaturatedTick`, so
   regions keep streaming (a paused tick doesn't).
 
-**2. Candidates:** this tick's dirty rects, plus missed damage, plus owed
-tiles (repaint and carry). On the first tick after connect it is every tile.
+**2. Candidates:** fresh tiles from this tick's dirty rects plus missed damage
+(or all non-video tiles on the first tick after connect / `nil` dirty rects).
+`HostController.drainPendingWhileStatic` passes `dirtyRects: []` against the
+retained frame, so static drains service only owed/missed work instead of
+re-hashing the whole frame or re-diffing an active video region.
 
 **3. Cold start:**
 - With video negotiated (§4.6) a full-screen region forms immediately, so the
-  first picture is the HEVC sync frame.
+  first picture is the video sync frame.
 - Otherwise (a video-less session, or the encoder refused to start) the host
   sends a lossy q90 first paint followed by a lossless striped VP8L keyframe
   (§4.7).
 
-**4. Scroll detection** runs before the batch claims its seq (§4.8).
+**4. Scroll detection** runs before the batch claims its seq (§4.8), scoped to
+fresh tiles outside any active video region (`worklistFresh >= scrollMinQualified`)
+and skipped when too few settled shadow tiles exist to satisfy a shift
+(`< scrollMinSatisfied / 2`). Emitted scrolls append any newly exposed rect
+residuals into the fresh set (`worklistFresh`).
 
 **5. Qualify:** `h = xxh64(tile)`. The tile is sent iff
 `h != ackedHash && h != inflightHash`.
 - Admission goes through the `SendGovernor` (§4.9) in two passes. Pass 0 takes
-  fresh dirty tiles; pass 1 takes owed tiles, capped at 50 ms of the send rate.
+  fresh dirty tiles; pass 1 pops and hashes owed tiles (`carry` before
+  `pendingRepaint`) lazily from `TileLedger` in rotating batches bounded to
+  `min(governorBudget, owedCap)` (capped at 50 ms of the send rate), counting
+  unvisited eligible owed tiles toward `governorDeferred` without hashing them.
 - A rotor varies the starting tile from tick to tick.
 
 **6. Per-tile codec choice** (`PayloadEncodeJob`, parallel; smallest wins):
