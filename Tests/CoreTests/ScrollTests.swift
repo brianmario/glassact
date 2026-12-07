@@ -331,7 +331,7 @@ import GlassActTestSupport
     /// datagram but withholding SCROLL_ACKs; returns the scroll seqs.
     private func scrollRepeatedly(_ host: HostEngine, _ capture: CaptureTransport,
                                   _ frame: inout TestFrame, _ rng: inout SplitMix64,
-                                  count: Int, now: inout UInt64) -> [UInt32] {
+                                  count: Int, now: inout UInt64, stepUS: UInt64 = 16_000) -> [UInt32] {
         let rowBytes = frame.width * 4
         for _ in 0..<count {
             let shifted = frame.bytes
@@ -348,7 +348,7 @@ import GlassActTestSupport
             for ack in fullAcks(for: Array(capture.sentDatagrams[mark...])) {
                 host.handleControl(ack, nowUS: now + 1_000)
             }
-            now += 16_000
+            now += stepUS
         }
         return controlMessages(capture.sentControl).compactMap {
             if case let .scroll(seq, _, _, _, _, _, _) = $0 { return seq } else { return nil }
@@ -374,7 +374,7 @@ import GlassActTestSupport
     }
 
     /// A scroll never ACKed within the cap can't be verified any more: its
-    /// rect is demoted (and scheduled) instead of silently trusted.
+    /// rect is demoted (and re-shipped or scheduled) instead of silently trusted.
     @Test func unackedScrollEvictionDemotesRect() {
         var rng = SplitMix64(seed: 1303)
         let (host, capture) = makeRunningHost(width: 640, height: 640)
@@ -383,11 +383,71 @@ import GlassActTestSupport
         frame.encode(host: host, nowUS: 10_000)
         for ack in fullAcks(for: capture.sentDatagrams) { host.handleControl(ack, nowUS: 20_000) }
         var now: UInt64 = 30_000
-        let seqs = scrollRepeatedly(host, capture, &frame, &rng,
-                                    count: HostEngine.recentScrollCap + 1, now: &now)
-        #expect(seqs.count == HostEngine.recentScrollCap + 1, "precondition: every step must ship a scroll")
+        let beforeCap = scrollRepeatedly(host, capture, &frame, &rng,
+                                         count: HostEngine.recentScrollCap, now: &now)
+        #expect(beforeCap.count == HostEngine.recentScrollCap, "precondition: every step must ship a scroll")
+        #expect(host.stats.scrollsEvictedUnacked == 0)
+
+        let tilesBeforeEviction = host.stats.tilesSent
+        let allSeqs = scrollRepeatedly(host, capture, &frame, &rng, count: 1, now: &now)
+        #expect(allSeqs.count == HostEngine.recentScrollCap + 1, "precondition: eviction step must ship a scroll")
         #expect(host.stats.scrollsEvictedUnacked == 1)
-        #expect(host.pendingRepaintTiles > 0, "the evicted scroll's rect must be scheduled")
+        // A normal scroll step only ships the 20 fresh bottom-band tiles;
+        // evicting the oldest unacked scroll demotes its 80-tile rect so those
+        // tiles re-ship immediately (or remain in pendingRepaint if deferred).
+        let evictionStepTiles = host.stats.tilesSent - tilesBeforeEviction
+        #expect(evictionStepTiles + host.pendingRepaintTiles >= 80,
+                "evicted scroll rect must be demoted and re-shipped/scheduled (sent \(evictionStepTiles), pending \(host.pendingRepaintTiles))")
+    }
+
+    /// When an unacked scroll is evicted while the governor budget cannot
+    /// re-ship its rect immediately, the demoted tiles stay scheduled in
+    /// `pendingRepaint` and drain to byte-exact convergence on static ticks.
+    @Test func unackedScrollEvictionSchedulesPendingRepaintWhenDeferred() {
+        var rng = SplitMix64(seed: 1304)
+        let capture = CaptureTransport()
+        let host = HostEngine(width: 640, height: 640, transport: capture)
+        host.start(nowUS: 0)
+        host.handleControl(Data(ControlMessage.helloOK(ver: WireVersion.current, caps: 0,
+                                                       geoMode: 0, geoWidth: 0, geoHeight: 0, geoScale: 0).encoded()),
+                           nowUS: 1_000)
+        var frame = TestFrame(width: 640, height: 640)
+        frame.fillRandom(&rng)
+        var now: UInt64 = 10_000
+        // Settle cold start completely before scrolling.
+        for _ in 0..<20 {
+            let mark = capture.sentDatagrams.count
+            frame.encode(host: host, nowUS: now)
+            for ack in fullAcks(for: Array(capture.sentDatagrams[mark...])) {
+                host.handleControl(ack, nowUS: now + 1_000)
+            }
+            now += 250_000
+            if host.pendingRepaintTiles == 0 { break }
+        }
+        #expect(host.pendingRepaintTiles == 0)
+        let beforeEviction = scrollRepeatedly(host, capture, &frame, &rng,
+                                              count: HostEngine.recentScrollCap, now: &now, stepUS: 250_000)
+        #expect(beforeEviction.count == HostEngine.recentScrollCap)
+        #expect(host.stats.scrollsEvictedUnacked == 0)
+
+        // Cap rate low enough (bucket = 16 KB, ~1 tile) that the eviction step
+        // must defer most of the 80-tile demoted rect into pendingRepaint.
+        host.rateLimit = .capped(bytesPerSecond: 64_000)
+        _ = scrollRepeatedly(host, capture, &frame, &rng, count: 1, now: &now, stepUS: 250_000)
+        #expect(host.stats.scrollsEvictedUnacked == 1)
+        #expect(host.pendingRepaintTiles > 0, "deferred evicted tiles must stay scheduled in pendingRepaint")
+
+        // Static drain (`dirtyRects: []`) clears the scheduled repaint completely.
+        host.rateLimit = .capped(bytesPerSecond: 10_000_000)
+        for _ in 0..<20 where host.pendingRepaintTiles > 0 {
+            now += 33_000
+            let mark = capture.sentDatagrams.count
+            frame.encode(host: host, dirtyRects: [], nowUS: now)
+            for ack in fullAcks(for: Array(capture.sentDatagrams[mark...])) {
+                host.handleControl(ack, nowUS: now + 1_000)
+            }
+        }
+        #expect(host.pendingRepaintTiles == 0, "static drain must empty pendingRepaint")
     }
 
     /// Window-scoped scroll: a sub-rect of the screen scrolls while

@@ -574,6 +574,17 @@ public final class HostEngine: @unchecked Sendable {
     /// repaint, timeout invalidation). The settle loop must drain this to
     /// zero before declaring convergence.
     public var pendingRepaintTiles: Int { ledger.pendingRepaintCount }
+    /// True while the engine has deliverable tile work or in-flight batches
+    /// that a static drain tick should service when captures go quiet.
+    public var hasPendingWork: Bool {
+        !firstBatchSent
+            || stats.lastTickQualifiedTiles > 0
+            || ledger.pendingRepaintCount > 0
+            || ledger.carryCount > 0
+            || !missedDirtyTiles.isEmpty
+            || missedScanAll
+            || openBatchCount > 0
+    }
     /// Per-worker codec state for the parallel payload-encode phase.
     final class EncodeWorker {
         let codec = LZ4Codec()
@@ -1785,57 +1796,110 @@ public final class HostEngine: @unchecked Sendable {
         // just typed, a dissolve's repaint — hundreds of owed tiles — would
         // queue a keystroke behind up to 1.8 s of catch-up on a 150 ms
         // tether (BENCHMARKS 'Fresh-before-owed admission; video cap on an
-        // unmeasured queue'). Pass 0 admits this tick's dirty
-        // rects; pass 1 the owed tiles, capped at `owedBurstUS` of the rate
-        // per tick so a repaint trickles instead of bursting into the path
-        // ahead of the next keystroke. Rotating admission (SendGovernor.rotor)
-        // within each pass.
+        // unmeasured queue'). Pass 0 admits this tick's dirty rects; pass 1
+        // pulls owed tiles from `ledger` lazily, bounded to the remaining
+        // budget (`min(governorBudget, owedCap)`), so a 2,200–3,600 tile
+        // post-dissolve backlog on a thin link hashes only the handful of
+        // tiles admitted this tick instead of the entire screen every 16–33 ms.
         var exhaustedAt = -1
         let owedCap = max(estimate, governor.rate(rateLimit) * Self.owedBurstUS / 1_000_000)
-        for pass in 0..<2 {
-        let lo = pass == 0 ? 0 : worklistFresh
-        let span = (pass == 0 ? worklistFresh : worklist.count) - lo
-        guard span > 0 else { continue }
-        var start = 0
-        if governor.rotor > 0 {
-            while start < span && Int(worklist[lo + start]) < governor.rotor { start += 1 }
-            if start == span { start = 0 }
-        }
-        let passBudgetStart = governorBudget
-        for n in 0..<span {
-            let i = lo + (start + n) % span
-            let idx = Int(worklist[i])
-            let h = hashResults[i]
-            let allowLossy = lossyMode
-                && tileChurnCount[idx] >= Self.lossyChurnMinRepeats
-                && Self.elapsedUS(nowUS, since: tileChangedUS[idx]) < lossySettleStillUS
-            if ledger.qualifies(idx, hash: h, allowLossy: allowLossy) {
-                let owedSpent = passBudgetStart - governorBudget
-                guard governorBudget > 0, pass == 0 || owedSpent < owedCap else {
-                    governorDeferred += 1
-                    if exhaustedAt < 0 { exhaustedAt = idx }
-                    // A deferred tile is owed a send that dirty rects may
-                    // never volunteer again: capture only reports tiles whose
-                    // pixels CHANGE, and "qualified" means "differs from the
-                    // ACKed copy", not "still changing" — a tile that changed
-                    // once and lost the budget would otherwise sit stale for
-                    // as long as captures stay busy elsewhere (the app's
-                    // quiet-gap full scans never fire). COLD tiles (cold
-                    // start, dissolve repaint, timeout, NACK) re-arm
-                    // pendingRepaint — they are settle work. WARM tiles ride
-                    // the separate carry mask, which re-volunteers them
-                    // without counting as settle volunteers: churn overload
-                    // is not a settle drain (tickSettleVolunteers gates VP8L
-                    // probing).
-                    deferQualifiedTile(idx)
-                    continue
+
+        // Pass 0: fresh dirty-rect (or full-scan) tiles in `worklist[0..<worklistFresh]`.
+        if worklistFresh > 0 {
+            var start = 0
+            if governor.rotor > 0 {
+                while start < worklistFresh && Int(worklist[start]) < governor.rotor { start += 1 }
+                if start == worklistFresh { start = 0 }
+            }
+            for n in 0..<worklistFresh {
+                let i = (start + n) % worklistFresh
+                let idx = Int(worklist[i])
+                let h = hashResults[i]
+                if ledger.isPendingRepaint(idx) { tickSettleVolunteers += 1 }
+                let allowLossy = lossyMode
+                    && tileChurnCount[idx] >= Self.lossyChurnMinRepeats
+                    && Self.elapsedUS(nowUS, since: tileChangedUS[idx]) < lossySettleStillUS
+                if ledger.qualifies(idx, hash: h, allowLossy: allowLossy) {
+                    guard governorBudget > 0 else {
+                        governorDeferred += 1
+                        if exhaustedAt < 0 { exhaustedAt = idx }
+                        // A deferred tile is owed a send that dirty rects may
+                        // never volunteer again: capture only reports tiles whose
+                        // pixels CHANGE, and "qualified" means "differs from the
+                        // ACKed copy", not "still changing" — a tile that changed
+                        // once and lost the budget would otherwise sit stale for
+                        // as long as captures stay busy elsewhere. COLD tiles
+                        // (cold start, dissolve repaint, timeout, NACK) re-arm
+                        // pendingRepaint — they are settle work. WARM tiles ride
+                        // the separate carry mask, which re-volunteers them
+                        // without counting as settle volunteers.
+                        deferQualifiedTile(idx)
+                        continue
+                    }
+                    governorBudget -= estimate
+                    ledger.clearOwed(idx)
+                    lossyTryFlags[qualTiles.count] = allowLossy ? 1 : 0
+                    qualTiles.append(worklist[i])
+                    qualHashes.append(h)
+                } else if !allowLossy || h == ledger[idx].ackedHash {
+                    ledger.clearOwed(idx)
                 }
-                governorBudget -= estimate
-                lossyTryFlags[qualTiles.count] = allowLossy ? 1 : 0
-                qualTiles.append(worklist[i])
-                qualHashes.append(h)
             }
         }
+
+        // Pass 1: owed tiles (carry, then pendingRepaint), popped and hashed
+        // in bounded batches matching the remaining budget. If any popped tile
+        // reverted to its ACKed copy (doesn't qualify), it drops out and the
+        // loop pulls another small batch until budget or owed queues empty.
+        var owedSpent = 0
+        var owedRotor = exhaustedAt >= 0 ? exhaustedAt : governor.rotor
+        while ledger.hasOwed {
+            let owedBudget = min(governorBudget, owedCap - owedSpent)
+            guard owedBudget > 0 else { break }
+            let need = (owedBudget + estimate - 1) / estimate
+            let batchStart = worklist.count
+            let (popped, settlePopped, nextRotor) = ledger.popOwed(
+                limit: need,
+                from: owedRotor,
+                skip: { candidateMark[$0] == candidateEpoch },
+                drop: { videoHolds($0) },
+                into: { idx in
+                    candidateMark[idx] = candidateEpoch
+                    worklist.append(Int32(idx))
+                }
+            )
+            tickSettleVolunteers += settlePopped
+            owedRotor = nextRotor
+            guard popped > 0 else { break }
+            hashCandidates(frame: frame, bytesPerRow: bytesPerRow, from: batchStart)
+            for i in batchStart..<worklist.count {
+                let idx = Int(worklist[i])
+                let h = hashResults[i]
+                if ledger.qualifies(idx, hash: h, allowLossy: false) {
+                    guard governorBudget > 0, owedSpent < owedCap else {
+                        governorDeferred += 1
+                        if exhaustedAt < 0 { exhaustedAt = idx }
+                        deferQualifiedTile(idx)
+                        continue
+                    }
+                    governorBudget -= estimate
+                    owedSpent += estimate
+                    lossyTryFlags[qualTiles.count] = 0
+                    qualTiles.append(worklist[i])
+                    qualHashes.append(h)
+                }
+            }
+        }
+        if ledger.hasOwed {
+            let (remaining, firstRemaining) = ledger.countRemainingOwed(
+                from: owedRotor,
+                skip: { candidateMark[$0] == candidateEpoch },
+                drop: { videoHolds($0) }
+            )
+            if remaining > 0 {
+                governorDeferred += remaining
+                if exhaustedAt < 0 { exhaustedAt = firstRemaining }
+            }
         }
         governor.rotor = exhaustedAt >= 0 ? exhaustedAt : 0
         if governorDeferred > 0 {
@@ -2341,6 +2405,7 @@ public final class HostEngine: @unchecked Sendable {
         // First frame after connect scans all tiles (cold start; ackedHash == 0
         // guarantees send). Dirty rects are hints and only trusted after that.
         // Skipped ticks' damage is this tick's damage too (missedDirty).
+        tickSettleVolunteers = 0
         let scanAll = missedScanAll
         missedScanAll = false
         tickMissedDamage = scanAll || !missedDirtyTiles.isEmpty
@@ -2351,7 +2416,6 @@ public final class HostEngine: @unchecked Sendable {
                 worklist.append(Int32(i))
             }
             worklistFresh = worklist.count
-            drainPendingRepaint()
             return
         }
         let ts = TileGrid.tileSize
@@ -2382,7 +2446,6 @@ public final class HostEngine: @unchecked Sendable {
         }
         missedDirtyTiles.removeAll(keepingCapacity: true)
         worklistFresh = worklist.count
-        drainPendingRepaint()
     }
 
     /// A tick is returning before `collectCandidates`: keep its damage for
@@ -2418,18 +2481,6 @@ public final class HostEngine: @unchecked Sendable {
     private func clearMissedDirty() {
         for t in missedDirtyTiles { missedDirty[Int(t)] = false }
         missedDirtyTiles.removeAll(keepingCapacity: true)
-    }
-
-    /// Tiles owed a send that dirty rects will not volunteer (TileLedger's
-    /// repaint + carry queues) join this tick's candidates; the repaint
-    /// count is this tick's settle work.
-    private func drainPendingRepaint() {
-        tickSettleVolunteers = ledger.drainOwed { i in
-            if candidateMark[i] != candidateEpoch && !videoHolds(i) {
-                candidateMark[i] = candidateEpoch
-                worklist.append(Int32(i))
-            }
-        }
     }
 
     /// Updates per-tile churn tracking (`lastObservedHash`, `tileChangedUS`,

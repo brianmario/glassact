@@ -51,13 +51,14 @@ extension HostEngine {
         }
     }
 
-    /// True when at least `threshold` of this tick's candidates actually
+    /// True when at least `threshold` of this tick's fresh candidates actually
     /// changed since their last observation (and differ from the ACKed
-    /// copy). Must run before `noteObservedHashes` refreshes
-    /// `lastObservedHash`.
+    /// copy). Owed repaint/carry tiles are excluded so a dissolve repaint
+    /// never mistakes its own cold tiles for fresh churn. Must run before
+    /// `noteObservedHashes` refreshes `lastObservedHash`.
     func churningCandidateCount(atLeast threshold: Int) -> Bool {
         var churning = 0
-        for i in 0..<worklist.count {
+        for i in 0..<worklistFresh {
             let idx = Int(worklist[i])
             let h = hashResults[i]
             if h != lastObservedHash[idx] && h != ledger[idx].ackedHash {
@@ -136,7 +137,11 @@ extension HostEngine {
         // describe the canvas correctly — and dissolve compares against it
         // to repaint only what changed.
         for row in r0...r1 {
-            for col in c0...c1 { inRegion[row * grid.cols + col] = true }
+            for col in c0...c1 {
+                let idx = row * grid.cols + col
+                inRegion[idx] = true
+                ledger.clearOwed(idx)
+            }
         }
         stats.videoRegionsFormed += 1
         onVideoCodecChanged?(startedCodec)
@@ -338,6 +343,7 @@ extension HostEngine {
                     reveal[idx >> 3] |= 1 << UInt8(idx & 7)
                     videoShown[idx] = false
                     handoffDue[idx] = false
+                    ledger.clearOwed(idx)
                     revealed += 1
                 } else if recordsAllowed && !handoffDue[idx],
                           nowUS &- regionTileChangedUS[idx] >= max(handoffStillUS, handoffBackoffUS[idx]) {
@@ -487,6 +493,7 @@ extension HostEngine {
                 regionTileChangedUS[idx] = nowUS
                 stillHash[idx] = 0
                 handoffDue[idx] = false
+                ledger.clearOwed(idx)
                 if !claimPending[idx] {
                     claimPending[idx] = true
                     claimPendingTiles.append(Int32(idx))
@@ -1040,6 +1047,7 @@ extension HostEngine {
         videoShown[idx] = true
         videoClaimSeq[idx] = stamp
         handoffDue[idx] = false
+        ledger.clearOwed(idx)
     }
 
     /// False when the message exceeds the video family's body bound (the

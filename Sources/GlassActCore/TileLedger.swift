@@ -28,7 +28,8 @@ struct TileLedger {
     // like pendingRepaint, but deliberately NOT settle work — churn
     // overload is not a settle drain.
     private var carry: ContiguousArray<Bool>
-    private var carryCount = 0
+    private(set) var carryCount = 0
+    var hasOwed: Bool { carryCount > 0 || pendingRepaintCount > 0 }
     // Tiles whose latest viewer paint is (or may be) lossy (#121): owe an exact
     // lossless settle once the tile holds still (INV-8). Cleared only when an
     // exact lossless copy commits (ACK, keyframe, scroll promotion) or a video
@@ -195,6 +196,23 @@ struct TileLedger {
         }
     }
 
+    @inline(__always)
+    func isPendingRepaint(_ idx: Int) -> Bool {
+        pendingRepaint[idx]
+    }
+
+    @inline(__always)
+    mutating func clearOwed(_ idx: Int) {
+        if pendingRepaint[idx] {
+            pendingRepaint[idx] = false
+            pendingRepaintCount -= 1
+        }
+        if carry[idx] {
+            carry[idx] = false
+            carryCount -= 1
+        }
+    }
+
     /// Hands every owed tile to `volunteer` (carry first, then repaint) and
     /// clears both queues; returns how many were settle work (repaint).
     /// A carried tile that no longer differs from its ACKed copy simply
@@ -216,5 +234,131 @@ struct TileLedger {
             pendingRepaintCount = 0
         }
         return settleWork
+    }
+
+    /// Removes up to `limit` owed tile indices into `volunteer`, starting at
+    /// `rotor` and wrapping across `0..<tiles.count` (`carry` first, then
+    /// `pendingRepaint`). Tiles matching `skip` stay untouched in their queues
+    /// (e.g. already handled or deferred in pass 0 this tick); tiles matching
+    /// `drop` are cleared without counting toward `limit` (e.g. held by an
+    /// active video region). Returns `(popped, settlePopped, nextRotor)`.
+    mutating func popOwed(
+        limit: Int,
+        from rotor: Int,
+        skip: (Int) -> Bool,
+        drop: (Int) -> Bool,
+        into volunteer: (Int) -> Void
+    ) -> (popped: Int, settlePopped: Int, nextRotor: Int) {
+        let n = tiles.count
+        guard n > 0, limit > 0, carryCount > 0 || pendingRepaintCount > 0 else {
+            return (0, 0, rotor)
+        }
+        let start = rotor >= 0 && rotor < n ? rotor : 0
+        var popped = 0
+        var settlePopped = 0
+        var nextRotor = start
+
+        func scanCarry(_ range: Range<Int>) {
+            for i in range {
+                if carryCount == 0 || popped >= limit { break }
+                guard carry[i] else { continue }
+                if skip(i) { continue }
+                carry[i] = false
+                carryCount -= 1
+                let wasRepaint = pendingRepaint[i]
+                if wasRepaint {
+                    pendingRepaint[i] = false
+                    pendingRepaintCount -= 1
+                }
+                if drop(i) { continue }
+                if wasRepaint { settlePopped += 1 }
+                volunteer(i)
+                popped += 1
+                nextRotor = i + 1 < n ? i + 1 : 0
+            }
+        }
+
+        if carryCount > 0 {
+            scanCarry(start..<n)
+            if carryCount > 0 && popped < limit && start > 0 {
+                scanCarry(0..<start)
+            }
+        }
+
+        func scanRepaint(_ range: Range<Int>) {
+            for i in range {
+                if pendingRepaintCount == 0 || popped >= limit { break }
+                guard pendingRepaint[i] else { continue }
+                if skip(i) { continue }
+                pendingRepaint[i] = false
+                pendingRepaintCount -= 1
+                if drop(i) { continue }
+                settlePopped += 1
+                volunteer(i)
+                popped += 1
+                nextRotor = i + 1 < n ? i + 1 : 0
+            }
+        }
+
+        if pendingRepaintCount > 0 && popped < limit {
+            let pStart = popped > 0 ? nextRotor : start
+            scanRepaint(pStart..<n)
+            if pendingRepaintCount > 0 && popped < limit && pStart > 0 {
+                scanRepaint(0..<pStart)
+            }
+        }
+
+        return (popped, settlePopped, nextRotor)
+    }
+
+    /// Counts remaining owed tiles (excluding `skip`, clearing `drop`) without
+    /// hashing them, and returns the first remaining tile index at or after
+    /// `rotor` (wrapping, `carry` before `pendingRepaint`) so the admission
+    /// rotor resumes cleanly on the next tick.
+    mutating func countRemainingOwed(
+        from rotor: Int,
+        skip: (Int) -> Bool,
+        drop: (Int) -> Bool
+    ) -> (count: Int, firstIndex: Int) {
+        let n = tiles.count
+        guard n > 0, carryCount > 0 || pendingRepaintCount > 0 else { return (0, -1) }
+        let start = rotor >= 0 && rotor < n ? rotor : 0
+        var count = 0
+        var first = -1
+
+        func countCarry(_ range: Range<Int>) {
+            for i in range where carry[i] {
+                if skip(i) { continue }
+                if drop(i) {
+                    clearOwed(i)
+                    continue
+                }
+                if first < 0 { first = i }
+                count += 1
+            }
+        }
+        if carryCount > 0 {
+            countCarry(start..<n)
+            if carryCount > 0 && start > 0 { countCarry(0..<start) }
+        }
+
+        func countRepaint(_ range: Range<Int>) {
+            for i in range where pendingRepaint[i] {
+                if skip(i) { continue }
+                if drop(i) {
+                    clearOwed(i)
+                    continue
+                }
+                if carry[i] { continue }
+                if first < 0 { first = i }
+                count += 1
+            }
+        }
+        if pendingRepaintCount > 0 {
+            countRepaint(start..<n)
+            if pendingRepaintCount > 0 && start > 0 { countRepaint(0..<start) }
+        }
+
+        return (count, first)
     }
 }

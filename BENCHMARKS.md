@@ -133,6 +133,7 @@ the numbers and the reasoning.
 
 | idea | verdict | key number | entry |
 |---|---|---|---|
+| Bounded owed-tile draining (`TileLedger.popOwed`), fresh-only scroll/churn gating, and `dirtyRects: []` static drain | kept | `app-switch` (5K, 4 Mbit cap) encode duty 62 % → **12 %**, p50 11.4 → **2.8 ms** (**4.0×**); `scroll-win` duty 58 % → **10 %**, p50 26.1 → **8.9 ms**, scrolls 153 → **224**; `cursor-drag` duty 23 % → **5 %**, p50 6.4 → **1.9 ms**, drag ops 14 → **37**; `photos` 4 Mbit loop encode 12.2 → **7.5 s** (−38.5 %) | [entry](#bounded-owed-tile-draining-fresh-only-scroll-gating-and-empty-rect-static-drain-2026-12-07) |
 | LZBITMAP tile codec (0x09) | kept, for Mac-only peers | typing 514 → 313 KB/s at adoption; dropping it now costs 1–11 % of tile bytes and saves ~20 % encode CPU. For non-Apple peers a platform-agnostic codec (zlib or Brotli) would replace it, with VP8L routing re-tuned | [adoption](#codec-evaluation--lzbitmap-baseline-2026-08-05), [re-check](#lzbitmap-is-the-apple-only-codec-worth-keeping-2026-10-06) |
 | VP8L tiles (vendored libwebp, 0x0A) | kept | scroll 14.6 → 9.83 MB/s, typing 313 → 159 KB/s | [entry](#vp8l-tile-codec-vendored-libwebp-opcode-0x0a--in-house-exploration-2026-08-05) |
 | In-house Rust WebP decoder (`rust/webp`, Stage 1) with NEON / SSE2 SIMD | kept (replaces libwebp on the Viewer decode path) | micro (M4 Pro): 64×64 VP8L 31.8 → 11.44 µs (**0.36×**), 64×64 VP8 69.6 → 53.48 µs (**0.77×**), 2560×128 VP8L 905 → 521 µs (**0.58×**), 2560×128 VP8 5.06 → 4.25 ms (**0.84×**); 5K loop replay Viewer datagram CPU vs `libwebp`: `typing-cc` −39.1 %, `scroll-win` −48.7 %, `photos` −42.3 % (same-session Pass 3 vs Pass 2 on 300-frame `photos`: −11.2 %), 100 % bit-exact | [entry](#in-house-rust-webp-decoder-rustwebp-stage-1-with-neonsse2-simd-2026-12-04) |
@@ -183,6 +184,7 @@ the numbers and the reasoning.
 
 | idea | verdict | key number | entry |
 |---|---|---|---|
+| Bounded owed-tile draining (`TileLedger.popOwed`), fresh-only scroll/churn gating, and `dirtyRects: []` static drain | kept | `app-switch` (5K, 4 Mbit cap) encode duty 62 % → **12 %**, p50 11.4 → **2.8 ms** (**4.0×**); `scroll-win` duty 58 % → **10 %**, p50 26.1 → **8.9 ms**, scrolls 153 → **224**; `cursor-drag` duty 23 % → **5 %**, p50 6.4 → **1.9 ms**, drag ops 14 → **37**; `photos` 4 Mbit loop encode 12.2 → **7.5 s** (−38.5 %) | [entry](#bounded-owed-tile-draining-fresh-only-scroll-gating-and-empty-rect-static-drain-2026-12-07) |
 | SCROLL as a control op (P3) | kept | full-screen scroll 53.6 → 15.45 MB/s | [entry](#p3--scroll-pipeline-wire-v2-2026-08-05) |
 | Window-scoped and horizontal scroll (P3′) | kept | 34 ops, 19,823 tiles satisfied on scroll-win | [entry](#p3--window-scoped--horizontal-scroll-2026-08-06) |
 | 2-D drag/shift detection (P3″) | kept | scroll-win −57 %, photos −47 %, cursor-drag −25 % | [entry](#p3--2-d-dragshift-detection-2026-08-07) |
@@ -200,6 +202,7 @@ the numbers and the reasoning.
 
 | idea | verdict | key number | entry |
 |---|---|---|---|
+| Bounded owed-tile draining (`TileLedger.popOwed`), fresh-only scroll/churn gating, and `dirtyRects: []` static drain | kept | `app-switch` (5K, 4 Mbit cap) encode duty 62 % → **12 %**, p50 11.4 → **2.8 ms** (**4.0×**); `scroll-win` duty 58 % → **10 %**, p50 26.1 → **8.9 ms**, scrolls 153 → **224**; `cursor-drag` duty 23 % → **5 %**, p50 6.4 → **1.9 ms**, drag ops 14 → **37**; `photos` 4 Mbit loop encode 12.2 → **7.5 s** (−38.5 %) | [entry](#bounded-owed-tile-draining-fresh-only-scroll-gating-and-empty-rect-static-drain-2026-12-07) |
 | Video regions over hardware HEVC (P6) | kept | ~60× on a churning region (40.8 MB/s lossless → ~4.5 Mbit/s) | [entry](#p6--video-regions-over-hardware-hevc-2026-08-05) |
 | Software AV1 (libaom) for regions (P6b) | retired 2026-10-10; revisit with hardware AV1 | −34 % bytes vs HEVC on photos at 5K, but no Apple chip through M6 encodes AV1, and loading libaom forced `disable-library-validation` | [feasibility](#av1-software-encode-feasibility-on-m4-2026-08-05), [re-check](#av1-encoder-re-check-libaom-3151-vs-svt-av1-420-2026-10-10) |
 | SVT-AV1 | rejected | ~14 fps low-delay at 5K; screen tools off at fast presets | [entry](#av1-encoder-re-check-libaom-3151-vs-svt-av1-420-2026-10-10) |
@@ -343,6 +346,7 @@ the numbers and the reasoning.
 
 | idea | verdict | key number | entry |
 |---|---|---|---|
+| Bounded owed-tile draining (`TileLedger.popOwed`), fresh-only scroll/churn gating, and `dirtyRects: []` static drain | kept | `app-switch` (5K, 4 Mbit cap) encode duty 62 % → **12 %**, p50 11.4 → **2.8 ms** (**4.0×**); `scroll-win` duty 58 % → **10 %**, p50 26.1 → **8.9 ms**, scrolls 153 → **224**; `cursor-drag` duty 23 % → **5 %**, p50 6.4 → **1.9 ms**, drag ops 14 → **37**; `photos` 4 Mbit loop encode 12.2 → **7.5 s** (−38.5 %) | [entry](#bounded-owed-tile-draining-fresh-only-scroll-gating-and-empty-rect-static-drain-2026-12-07) |
 | Global send governor (P6e) | kept | photos loop 63 → 17.1 Mbit | [entry](#p6e--global-send-governor--full-screen-region-snap-2026-08-07) |
 | Auto send rate instead of a fixed 25 Mbit cap | kept | loopback rounds 2.35–3.98 s → 0.74–0.77 s | [entry](#auto-send-rate-replaces-the-fixed-25-mbit-ladder-2026-09-27) |
 | Auto bounded by encode duty | kept | scroll v3 on a fast link: 392 → 62 MB, 220 → 51 s encode CPU | [entry](#auto-bounded-by-encode-headroom-2026-09-27) |
@@ -375,6 +379,7 @@ the numbers and the reasoning.
 
 | idea | verdict | key number | entry |
 |---|---|---|---|
+| Bounded owed-tile draining (`TileLedger.popOwed`), fresh-only scroll/churn gating, and `dirtyRects: []` static drain | kept | `app-switch` (5K, 4 Mbit cap) encode duty 62 % → **12 %**, p50 11.4 → **2.8 ms** (**4.0×**); `scroll-win` duty 58 % → **10 %**, p50 26.1 → **8.9 ms**, scrolls 153 → **224**; `cursor-drag` duty 23 % → **5 %**, p50 6.4 → **1.9 ms**, drag ops 14 → **37**; `photos` 4 Mbit loop encode 12.2 → **7.5 s** (−38.5 %) | [entry](#bounded-owed-tile-draining-fresh-only-scroll-gating-and-empty-rect-static-drain-2026-12-07) |
 | The Host's hybrid encoder swapped for a fresh one after 60 s with no AV1 stream (`HybridRegionEncoder.Shared.trimWhenIdle`) | kept | a stream leaves its pictures' buffers in the process's one encoder: `av1seq --push` peaks at 1.55 GB footprint at 5K, 0.75 GB at 2900 (the bench's frames included), which an idle Host would otherwise keep until it quits; the fresh encoder's kernels come from Metal's cache; `anIdleEncoderIsReplacedAndReleased` checks the old one is freed | — |
 | Every hybrid kernel compiled before the Host offers AV1 (`AV1HybridEncoder.compileKernels`), and a stalled encoder gives up its codec, not video | kept (26.11.2) | 26.11.1 live on an M5 Ultra with a cold Metal cache: `prepare` 26 s, then the first picture 10 s compiling the analysis kernels, past the 3 s stall limit, and the session lost HEVC too (a moving lock screen as lossless tiles at 22 Mbit/s). With the fix the first picture waits on no compiler; a stall now re-forms on HEVC (`aStalledAV1EncoderLeavesHEVC`) | [entry](#glass-acts-av1-stalled-its-first-live-picture-on-a-cold-metal-cache-2026-11-17) |
 | `-Ounchecked` on GlassActCodec | removed | within run-to-run noise (≤ 1 % p50) | [entry](#-ounchecked-on-glassactcodec--measured-dropped-2026-09-26) |
@@ -411,6 +416,38 @@ answered; each result stays in the log.
 Newest first. Entries keep the names and numbers of their day: a later
 entry may supersede an earlier one, and the decisions table above says
 which.
+
+### Bounded owed-tile draining, fresh-only scroll gating, and empty-rect static drain (2026-12-07)
+
+Diagnosed from a live `26.12.5` (and `26.12.4`) capture on a base M1 iMac (`Nicoles-iMac-3.local`, `3682×2380`, 2,204 tiles): after a video dissolve + brief Wi-Fi jitter dropped `SendGovernor.autoRate` to `0.0–0.2 MB/s`, the Host stayed deadlocked at `rate 0.0–0.1 MB/s` (`gov-deferred 60k–83k`) and `encode 50–61 %` for ~2 minutes **even on a completely static screen (`changes: no frames`, 10–27 tiles / 2 s)** — spiking to `encode 103–143 %` under activity and poisoning `LinkEstimate` to `cap 0.68 Mbps` (dragging AV1 `vcap` down to `0.77 Mbps`).
+
+Three compounding causes held `encodeDuty ≥ 50 %` (`SendGovernor.dutyGrowthCeiling`), blocking `autoRate` recovery:
+1. **`HostController.drainPendingWhileStatic` passed `dirtyRects: nil`** at 30 Hz against the unchanged `lastFrame`, forcing a full 2,204-tile hash (35 MB) plus a 35 MB `extractRegion` + `diffRegionTiles` copy/diff whenever a video region was active.
+2. **Eager owed-tile drain hashed all 2,204–3,600 deferred tiles every tick** (`collectCandidates` → `drainPendingRepaint` → `hashCandidates`) even when `min(governorBudget, owedCap)` could only admit a handful of tiles, then immediately re-deferred the rest.
+3. **`maybeEmitScroll` counted owed/cold repaint and in-region tiles toward `qualifyCount >= 64`**, running full-screen vertical/horizontal signatures and `probe2DShift` (~20 MB of `memmem` scanning across `shadow`) 30–60×/s on static or small-dirty ticks with a repaint backlog.
+
+**Changes:**
+- **`TileLedger` (`popOwed`, `countRemainingOwed`, `clearOwed`) + `HostEngine`:** Pass 0 hashes and admits fresh tiles only (`worklist[0..<worklistFresh]`). Pass 1 pops and hashes owed tiles (`carry` before `pendingRepaint`) lazily in rotating batches sized to `min(governorBudget, owedCap)`, leaving unvisited owed tiles in the ledger and counting eligible remainder into `governorDeferred` without hashing them. `formRegion` and video-handoff reclaims clear owed bits immediately.
+- **`HostEngine+Scroll` (`maybeEmitScroll`):** Gated to `worklistFresh >= scrollMinQualified`, excludes `inRegion` tiles, and exits early when fewer than `max(1, scrollMinSatisfied / 2)` settled shadow tiles exist; `emitScroll` extends `worklistFresh` over appended rect residuals.
+- **`HostEngine+Video` (`churningCandidateCount`):** Scans `0..<worklistFresh` only so dissolve-repaint cold tiles never falsely re-form a video region.
+- **`HostController.drainPendingWhileStatic`:** Guards on `engine.hasPendingWork` (and buffer geometry parity) and passes `dirtyRects: []` instead of `nil`.
+
+**Before / after (`glassact-bench`, Apple M4 Pro, Release, 5120×2880 `.scap` traces):**
+
+| trace & mode | metric | before | after | delta |
+|---|---|---:|---:|---:|
+| `app-switch` (`--mode encode --limit-mbit 4 --encode-headroom`) | encode duty | 62 % | **12 %** | **−50 pp (5.2× lower)** |
+| `app-switch` (`--mode encode --limit-mbit 4 --encode-headroom`) | encode p50 / p95 | 11,351 / 47,816 µs | **2,811 / 38,438 µs** | **4.0× faster p50** |
+| `app-switch` (`--mode encode --limit-mbit 4 --encode-headroom`) | encode CPU / bytes | 20.70 s / 10.68 MB | **11.95 s / 10.68 MB** | **−42 % CPU**, bit-identical bytes |
+| `scroll-win` (`--mode encode --encode-headroom`) | encode duty / final rate | 58 % / 2.8 MB/s | **10 % / 5.6 MB/s** | **5.8× lower duty**, unthrottled |
+| `scroll-win` (`--mode encode --encode-headroom`) | encode p50 / p95 / max | 26.1 / 95.5 / 250.6 ms | **8.9 / 30.7 / 105.6 ms** | **2.9× / 3.1× / 2.4× faster** |
+| `scroll-win` (`--mode encode --encode-headroom`) | scrolls (satisfied tiles) | 153 (47,850) | **224 (81,993)** | **+46 % ops (+71 % tiles)** |
+| `cursor-drag` (`--mode encode --encode-headroom`) | encode duty / final rate | 23 % / 4.0 MB/s | **5 % / 17.4 MB/s** | **4.6× lower duty**, 4.4× rate |
+| `cursor-drag` (`--mode encode --encode-headroom`) | encode p50 / p95 / max | 6.4 / 51.8 / 247.4 ms | **1.9 / 25.7 / 123.2 ms** | **3.3× / 2.0× / 2.0× faster** |
+| `cursor-drag` (`--mode encode --encode-headroom`) | 2-D drag scrolls (satisfied) | 14 (10,219) | **37 (29,723)** | **2.6× ops (+191 % tiles)** |
+| `photos` (`--mode loop --video mock --link-mbit 4 --latency 15-35 --golden`) | host encode total / p95 | 12,237 ms / 136.3 ms | **7,532 ms / 86.1 ms** | **−38.5 % total / −37 % p95** |
+
+Standard faulted goldens (`--mode loop --drop 5 --dup 1 --reorder 10 --latency 20-80 --golden`): `typing-cc` (415.7 ms host encode, p50 1.0 ms / p95 1.96 ms) and `scroll-win` (2,421 ms host encode, p95 25.6 ms) both settled byte-identical (`INV-7` `ScrollAllocationTests` release allocation assertions pass unchanged).
 
 ### Adaptive AV1 effort tiers, Rust P-core QoS/sizing, dynamic pending frames, and parallel kernel prep (2026-12-06)
 
