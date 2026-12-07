@@ -21,12 +21,23 @@ import Foundation
 public struct ReducedFramesPolicy: Sendable, Equatable {
     public static let defaultEnterAfter = 3
     public static let defaultMarginDB = 5.0
-
     public static let defaultLeaveAfter = 2
+    /// Compute-triggered half-size thresholds: when already at the fastest effort
+    /// tier (`AdaptiveEffortPolicy.tier >= 2`) on a wide Retina/4K/5K region
+    /// (`width >= computeMinWidth`) and sustained full-screen motion (`run >
+    /// computeEnterAfter`) still exceeds `computeEnterMS` per frame (~22 fps),
+    /// drop to half size (4× fewer superblocks, ~1× point resolution on @2x
+    /// Retina) for smooth motion and snap back to full size once `leavesReduced`
+    /// fires. Fast Macs stay in Tier 0 and never engage this path.
+    public static let computeMinWidth = 2048
+    public static let defaultComputeEnterAfter = 3
+    public static let defaultComputeEnterMS = 45.0
 
     public var enterAfter = defaultEnterAfter
     public var marginDB = defaultMarginDB
     public var leaveAfter = defaultLeaveAfter
+    public var computeEnterAfter = defaultComputeEnterAfter
+    public var computeEnterMS = defaultComputeEnterMS
     /// Inter frames in a row coding half their 64×64s or less.
     public private(set) var quiet = 0
 
@@ -65,6 +76,17 @@ public struct ReducedFramesPolicy: Sendable, Equatable {
     public func entersReduced(resampleMSE: Double) -> Bool {
         guard wantsMargin, let coding = codingMSE, coding > 0 else { return false }
         return resampleMSE <= 0 || 10 * log10(coding / resampleMSE) >= marginDB
+    }
+
+    /// Whether sustained compute overload at the fastest effort tier warrants
+    /// coding this full-screen motion run at half size (bypassing content-softness
+    /// margin). Suppressed when `preferSharpness` is active or on narrow regions.
+    public func entersReducedForCompute(effortTier: Int, interWorkMS: Double,
+                                        regionWidth: Int, preferSharpness: Bool) -> Bool {
+        guard !reduced, !preferSharpness, regionWidth >= Self.computeMinWidth,
+              effortTier >= 2, interWorkMS >= computeEnterMS,
+              run > computeEnterAfter else { return false }
+        return true
     }
 
     /// Whether a reduced stream should go back to full size: its run ended.

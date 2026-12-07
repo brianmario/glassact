@@ -34,12 +34,17 @@ public struct AdaptiveEffortPolicy: Sendable, Equatable {
     public static let tier1RecoverMS = 14.0
     public static let tier2RecoverMS = 20.0
     /// Key-frame total encode thresholds (milliseconds) and per-superblock cost floors (ms/SB)
-    /// for immediate step-up: pairing both separates a slow GPU (M1: 167–272 µs/SB across
+    /// for immediate step-up: pairing both separates a slow GPU (M1: 110–272 µs/SB across
     /// 1840×1190…5080×2502) from a dense 5K key frame on M4 Pro (~44 µs/SB at 140 ms / 3,200 SBs).
     public static let keyTier1MS = 100.0
     public static let keyTier1MSPerSB = 0.095
-    public static let keyTier2MS = 260.0
-    public static let keyTier2MSPerSB = 0.110
+    public static let keyTier2MS = 220.0
+    public static let keyTier2MSPerSB = 0.105
+    /// Weight applied to serial `gpu + cpu + writer` latency alongside the pipelined stage
+    /// bottleneck `max(gpu, cpu, writer)`: on M4 Pro 5K (~35 ms total → 21 ms) this stays below
+    /// `tier1EnterMS`, while on a base M1 at `3682×2380` in Tier 1 (~38 ms GPU + 38 ms CPU =
+    /// 76 ms serial → 45.6 ms) it escalates to Tier 2 instead of sitting at 71–93 ms `venc`.
+    public static let serialLatencyWeight = 0.60
     /// Consecutive substantial inter frames needed to step up / step down.
     public static let slowFramesToStepUp = 2
     public static let fastFramesToRecover = 8
@@ -97,8 +102,11 @@ public struct AdaptiveEffortPolicy: Sendable, Equatable {
     }
 
     /// Observes one written frame's timing (`AV1HybridEncoder.Timing`) and updates `tier` / `interWorkMS`.
+    /// Pass `allowRecovery: false` while coding reduced-size frames so quarter-pixel frame times
+    /// never trick a slow GPU into stepping down before returning to full size.
     public mutating func observe(key: Bool, superblocks: Int, codedShare: Double,
-                                 timing: AV1HybridEncoder.Timing, now: Double) {
+                                 timing: AV1HybridEncoder.Timing,
+                                 allowRecovery: Bool = true, now: Double) {
         if key {
             let keyMS = (timing.analysis + timing.wall) * 1000
             observeKey(milliseconds: keyMS, superblocks: superblocks, now: now)
@@ -111,8 +119,11 @@ public struct AdaptiveEffortPolicy: Sendable, Equatable {
         let gpuMS = (timing.analysis + timing.filtersGPU) * 1000
         let cpuFinishMS = (timing.closedLoop + timing.filters) * 1000
         let writerMS = timing.writer * 1000
-        let workMS = max(gpuMS, max(cpuFinishMS, writerMS))
-        observeSubstantialInter(milliseconds: workMS, now: now)
+        let bottleneckMS = max(gpuMS, max(cpuFinishMS, writerMS))
+        let totalMS = gpuMS + cpuFinishMS + writerMS
+        let workMS = max(bottleneckMS, totalMS * Self.serialLatencyWeight)
+        observeSubstantialInter(milliseconds: workMS, codedShare: codedShare,
+                                allowRecovery: allowRecovery, now: now)
     }
 
     /// Direct observation hook for deterministic unit tests.
@@ -136,9 +147,17 @@ public struct AdaptiveEffortPolicy: Sendable, Equatable {
     }
 
     /// Direct observation hook for deterministic unit tests.
-    public mutating func observeSubstantialInter(milliseconds workMS: Double, now: Double) {
+    public mutating func observeSubstantialInter(milliseconds workMS: Double,
+                                                 codedShare: Double = 1.0,
+                                                 allowRecovery: Bool = true,
+                                                 now: Double) {
         guard workMS > 0 else { return }
         interWorkMS = interWorkMS == 0 ? workMS : interWorkMS * 0.65 + workMS * 0.35
+        // A 25 % partial window taking 15 ms extrapolates to 60 ms full-screen;
+        // require projected full-frame work to stay under the recovery bar too
+        // so corner updates never drop a slow GPU out of Tier 2.
+        let projectedFullMS = workMS / max(Self.substantialMinShare, min(1.0, codedShare))
+        let canRecover = allowRecovery && now - lastStepUpTime >= Self.recoverHoldSeconds
 
         switch tier {
         case 0:
@@ -161,7 +180,7 @@ public struct AdaptiveEffortPolicy: Sendable, Equatable {
                 if slowStreak >= Self.slowFramesToStepUp { stepUp(to: 2, now: now) }
             } else {
                 slowStreak = 0
-                if interWorkMS <= Self.tier1RecoverMS && now - lastStepUpTime >= Self.recoverHoldSeconds {
+                if canRecover && interWorkMS <= Self.tier1RecoverMS && projectedFullMS <= Self.tier1RecoverMS {
                     fastStreak += 1
                     if fastStreak >= Self.fastFramesToRecover {
                         tier = 0
@@ -173,7 +192,7 @@ public struct AdaptiveEffortPolicy: Sendable, Equatable {
             }
         default:
             slowStreak = 0
-            if interWorkMS <= Self.tier2RecoverMS && now - lastStepUpTime >= Self.recoverHoldSeconds {
+            if canRecover && interWorkMS <= Self.tier2RecoverMS && projectedFullMS <= Self.tier2RecoverMS {
                 fastStreak += 1
                 if fastStreak >= Self.fastFramesToRecover {
                     tier = 1

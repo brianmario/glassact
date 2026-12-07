@@ -164,8 +164,27 @@ import GlassActCore
             lan.noteHanded(cap / 8 / 60)
         }
         #expect(lan.rate == 0 && lan.bitrateCap == nil)
+        #expect(lan.queueLimitBytes > VideoRateController.initialQueueBytes,
+                "clean startup ramp to uncapped LAN must widen queueLimitBytes past 64 KB")
         #expect(lan.frameGate(backlogBytes: 0, pendingBytes: 200_000) == .allow)
-        #expect(lan.frameGate(backlogBytes: VideoRateController.initialQueueBytes, pendingBytes: 0) == .backlog)
+        #expect(lan.frameGate(backlogBytes: VideoRateController.initialQueueBytes, pendingBytes: 0) == .allow)
+        #expect(lan.frameGate(backlogBytes: lan.queueLimitBytes, pendingBytes: 0) == .backlog)
+    }
+
+    @Test func queueLimitWidensWithCleanStartupRamp() {
+        var c = VideoRateController()
+        // Initial 3 Mbit/s startup cap stays at the 64 KB floor (thin-link safe).
+        #expect(c.queueLimitBytes == VideoRateController.initialQueueBytes)
+        // Clean probing past 8.7 Mbit/s widens `queueLimitBytes` smoothly to 60 ms of the ramp cap.
+        var now: UInt64 = 1_000_000
+        for _ in 0..<200 {
+            now += 16_667
+            c.observe(nowUS: now, backlogBytes: 0, networkQueueUS: 0)
+            let cap = c.bitrateCap ?? (VideoRateController.maxRate * 8)
+            c.noteHanded(cap / 8 / 60)
+        }
+        #expect(c.rate == 0 && c.bitrateCap == nil)
+        #expect(c.queueLimitBytes == VideoRateController.maxRate * VideoRateController.targetQueueUS / 1_000_000)
     }
 
     /// Reproduces the 3-frame async VT burst stall: with a 40 ms encoder pipeline emitting

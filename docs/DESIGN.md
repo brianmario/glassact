@@ -739,11 +739,20 @@ first negotiated codec whose encoder starts; START carries its id.
     the luma, off the engine's queue, every 30 pictures) must lose 5 dB less
     than the run's coding did (the encoder's luma MSE, every 8th row of
     its decoded picture, `measuresLumaError`).
-  - Back at the region's size once an inter frame codes half its 64×64s or
-    fewer. Each switch starts a new stream (one size a stream; no scaled
-    references), so its first frame is a key frame, whose sequence header
-    may carry another level (the stream's tiles); the region's one config
-    holds.
+  - **Compute overload (`entersReducedForCompute`):** when already at the
+    fastest effort tier (`AdaptiveEffortPolicy.tier >= 2`) on a wide region
+    (`width >= 2048`), a sustained full-screen motion run (`run > 3`) whose
+    inter work stays `>= 45 ms` switches to half size (4× fewer superblocks)
+    regardless of content sharpness, unless the viewer prefers sharpness
+    (`setPreferSharpness` / tighter `maxFrameQP`). While reduced, effort
+    step-down is suppressed (`allowRecovery: false`) and half-size timings do
+    not overwrite `Shared`'s full-size effort memory. Fast Macs stay in Tier 0
+    and never engage this path.
+  - Back at the region's size once two inter frames in a row code half their
+    64×64s or fewer (`leavesReduced`). Each switch starts a new stream (one
+    size a stream; no scaled references), so its first frame is a key frame,
+    whose sequence header may carry another level (the stream's tiles); the
+    region's one config holds.
   - The engine tells the encoder once a region starts
     (`setReducedFrames`), only with both sides' bit; HEVC and libaom never
     code them.
@@ -840,7 +849,12 @@ at 8 Mbit/s = 40 % of the 20 Mbit/s base; 60 % under smooth motion), the same
 quality ladder, the frame-QP ceiling mapped to libaom's quantizer scale and on
 to qindex (34 → 42 → 168; smooth motion's ceiling quantizer 60, qindex 240).
 `HybridRateController` picks each picture's qindex, budgeting by capture
-time; a key frame may spend 2.5 s of the aim and at most 1 s of the link,
+time: `debtBits` drains over the full capture gap, while inter frames clamp the
+interval EMA (`maxInterIntervalUS = 100 ms`), scale debt correction by the
+clamped interval, and cap single inter-frame targets at `interLinkUS` (`85 ms`)
+of `linkBitsPerSecond` (`vcap`) so pauses or send-gate skip stretches never
+emit multi-hundred-KB super-frames that lock into a 2–3 fps `vskips`
+oscillation. A key frame may spend 2.5 s of the aim and at most 1 s of the link,
 with its base cost predicted from the picture's spatial complexity
 (`AV1HybridEncoder.Picture.keyComplexity`, strided 2D minimum gradient on
 Y + 0.75 × (U + V)) and a bounded online residual so dense photos don't
@@ -866,10 +880,12 @@ through a 6 Mbit/s link (BENCHMARKS "the hybrid as a live video encoder").
   Fast Apple-silicon GPUs stay at Tier 0 (`nil` profile, bit-identical to the
   encoder's fixed defaults). When actual encode times on slower GPUs (e.g.
   base M1 at 3.5K–5K) exceed real-time compute thresholds — tracked from the
-  true pipeline stage bottleneck (`max(analysis + filtersGPU, closedLoop +
-  filters, writer)`) on substantial inter frames (`≥ 20 %` or `≥ 180` coded
-  64×64s) and total + per-superblock cost on key frames — `HybridRegionEncoder`
-  passes a per-picture `EffortProfile` by value into `AV1HybridEncoder.submit`:
+  effective per-frame work `max(max(analysis + filtersGPU, closedLoop +
+  filters, writer), 0.60 × (gpu + cpu + writer))` on substantial inter frames
+  (`≥ 20 %` or `≥ 180` coded 64×64s) and total + per-superblock cost on key
+  frames (`keyTier1MS = 100 ms` / `0.095 ms/SB`; `keyTier2MS = 220 ms` /
+  `0.105 ms/SB`) — `HybridRegionEncoder` passes a per-picture `EffortProfile`
+  by value into `AV1HybridEncoder.submit`:
   - Tier 1 (`.fast`): engages `NewPictureEffort` at any resolution
     (`minSuperblocks = 0`) and on sub-50 % active windows (`> 20 %` or
     `≥ 200` coded 64×64s), lowers `learnedPruneMinSuperblocks` from 900 to
@@ -881,9 +897,13 @@ through a 6 Mbit/s link (BENCHMARKS "the hybrid as a live video encoder").
     run (`0x1240`), loosens learned pruning (`eps 0.10`, `modeEps 0.60`),
     disables angle deltas and inter closed-loop luma tx search, and uses
     `qindexDelta +12` on fast inter frames (`0` on key frames).
-  - Step-down requires an 8 s hold and 10 consecutive fast substantial frames;
-    quiet updates never reset a slow-GPU tier. New regions inherit the last
-    observed tier scaled by pixel count (`Shared`, cleared on `trimWhenIdle`).
+  - Step-down requires a 5 s hold and 8 consecutive fast substantial frames
+    whose full-frame projected work (`workMS / max(0.20, codedShare)`) also
+    stays under the recovery bar (preventing partial-window updates from
+    bouncing a slow GPU out of Tier 2), and is suppressed while coding
+    reduced-size frames (`allowRecovery: false`); quiet updates never reset a
+    slow-GPU tier. New regions inherit the last observed full-size tier scaled
+    by pixel count (`Shared`, cleared on `trimWhenIdle`).
 - **Rust worker QoS and P-core tile sizing (`rust/av1/src/pool.rs`).** Worker
   threads request `QOS_CLASS_USER_INTERACTIVE` on Apple targets so macOS does
   not demote them to E-cores under load. Coarse tile-level passes (`code_tiles`
@@ -1122,7 +1142,12 @@ ACK-bitmap loss:
   burst drains and would keep cutting a starved stream. Growth doesn't use
   the PING: one reading can land between bursts on a link that is filling.
 - It starts capped at 3 Mbit/s until the link is measured, then rises ×1.25
-  per clean window. The range is 300 kbit/s–20 Mbit/s.
+  per clean window. The range is 300 kbit/s–20 Mbit/s. While unmeasured
+  (`rate == 0`), `queueLimitBytes` starts at `initialQueueBytes` (64 KB) so a
+  thin link never piles up startup lag, and widens to `targetQueueUS` (60 ms)
+  of the proven clean `startupCap` ramp (up to uncapped 20 Mbit/s → 150 KB)
+  once the ramp exceeds 8.7 Mbit/s so full-screen frames on fast Wi-Fi/LAN do
+  not trip false `.backlog` skips.
 - **Link ceiling:** the host's drain readings only see bytes leave it; on a
   deep-buffered path they leave 2–3× faster than the link carries them. With
   `deliveryReports`, `LinkEstimate` turns the viewer's RECEIVED reports into

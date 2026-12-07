@@ -126,6 +126,16 @@ public struct HybridRateController: Sendable {
     /// no more than `keyLinkUS` of it, so that its burst doesn't fill a thin link's buffer.
     public var linkBitsPerSecond: Int?
     public var keyLinkUS: UInt64 = 1_000_000
+    /// Maximum inter-frame interval folded into `intervalUS` (100 ms = 10 fps): pauses and
+    /// send-gate skip stretches still drain `debtBits` over the full `dtUS`, but never inflate a
+    /// single inter frame's share into a multi-hundred-KB super-frame.
+    public var maxInterIntervalUS: UInt64 = 100_000
+    /// When `linkBitsPerSecond` (`vcap`, ≈ 0.85 × `vlink`) is in force, cap an inter frame's target
+    /// bits at `interLinkUS` of it (~85 ms of `vcap` ≈ 72 ms of `vlink`, comfortably inside
+    /// `VideoRateController.burstUS` = 100 ms and near `targetQueueUS` = 60 ms) so post-skip or
+    /// post-pause inter frames stay bounded instead of re-triggering `.backlog`/`.pacing` skips
+    /// and locking at 2–3 fps.
+    public var interLinkUS: UInt64 = 85_000
     /// Use the per-picture complexity prior when `decide` receives one (bench switch).
     public var useKeyComplexity = true
 
@@ -179,11 +189,11 @@ public struct HybridRateController: Sendable {
         let dtUS = lastTimeUS.map { timeUS > $0 ? min(1_000_000, max(1_000, timeUS - $0)) : 1_000 } ?? 16_667
         lastTimeUS = max(lastTimeUS ?? 0, timeUS)
         debtBits = max(0, debtBits - rate * Double(dtUS) / 1e6)
-        // the bucket drains by each picture's own interval; its share of the rate follows their
-        // mean (an EMA): 24 frames a second in a 60 Hz capture alternate 33 and 50 ms, and on the
-        // flat rate curve that 1.5x would swing an inter frame's qindex by 40 from one to the next
-        intervalUS = intervalUS.map { $0 + 0.3 * (Double(dtUS) - $0) } ?? Double(dtUS)
-        let share = rate * (intervalUS ?? Double(dtUS)) / 1e6
+        // Drain debt over the full capture gap, but clamp the interval EMA to `maxInterIntervalUS`
+        // so pauses or send-gate skips never hand the next single inter frame a 350–1,000 ms budget.
+        let sampleIntervalUS = Double(min(dtUS, maxInterIntervalUS))
+        intervalUS = intervalUS.map { $0 + 0.3 * (sampleIntervalUS - $0) } ?? sampleIntervalUS
+        let share = rate * (intervalUS ?? sampleIntervalUS) / 1e6
         let decision: Decision
         if isKey {
             var budget = rate * Double(keyBudgetUS) / 1e6
@@ -200,8 +210,12 @@ public struct HybridRateController: Sendable {
                                 keyBaseLogBits: baseLog)
             lastInterQindex = nil
         } else {
-            let correction = (rate * Double(targetDebtUS) / 1e6 - debtBits) * min(1, Double(dtUS) / Double(recoveryUS))
-            let target = max(share * 0.05, share + correction)
+            let correction = (rate * Double(targetDebtUS) / 1e6 - debtBits) * min(1, sampleIntervalUS / Double(recoveryUS))
+            var target = max(share * 0.05, share + correction)
+            if let link = linkBitsPerSecond {
+                let linkCap = Double(link) * Double(interLinkUS) / 1e6
+                target = min(target, max(share * 0.05, linkCap))
+            }
             let ceiling = maxQindex - (fast ? fastQindexDelta : 0)
             var q = coded == 0 ? clamp(Double(lastInterQindex ?? Self.referenceQindex), minQindex, ceiling)
                 : clamp(inter.qindex(forBits: target, coded: coded), minQindex, ceiling)

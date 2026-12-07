@@ -49,6 +49,10 @@ public protocol VideoRegionEncoder: AnyObject {
     /// already set. Runtime. Default no-op: HEVC's trade is that ceiling
     /// alone (`smoothMaxFrameQP`); AV1 uses its own (`AOMRegionEncoder`).
     func setSmoothMotion(_ on: Bool)
+    /// Prefer sharpness (§4.6): suppresses compute-triggered resolution reduction
+    /// so slow GPUs trade frame rate rather than sharpness when requested.
+    /// Runtime. Default no-op.
+    func setPreferSharpness(_ on: Bool)
     /// The Viewer shows reduced frames (`WireCaps.videoReducedFrames`, §4.6): the encoder may code
     /// a region's video smaller than the region, its frames scaled up by the decoder. Set before
     /// the region's first frame. Default no-op: only Glass Act's AV1 codes them.
@@ -72,6 +76,7 @@ public extension VideoRegionEncoder {
     func setBitrateCap(_ bitsPerSecond: Int?) {}
     func setMaxFrameQP(_ qp: Int?) {}
     func setSmoothMotion(_ on: Bool) {}
+    func setPreferSharpness(_ on: Bool) {}
     func setReducedFrames(_ allowed: Bool) {}
     var maxPendingFrames: Int { HostEngine.videoMaxPendingFrames }
     var adaptiveEffortTier: Int { 0 }

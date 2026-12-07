@@ -52,4 +52,30 @@ struct ReducedFramesPolicyTests {
         for _ in 0..<6 { p.wrote(key: false, codedShare: 1, lumaMSE: -1) }
         #expect(!p.wantsMargin && !p.entersReduced(resampleMSE: 0.1))
     }
+
+    @Test func computeOverloadEntersHalfSizeOnlyAtFastestTierAndRespectsGuards() {
+        var p = ReducedFramesPolicy()
+        // 3 consecutive full-screen frames are not yet a sustained run (<= computeEnterAfter)
+        for _ in 0..<3 { p.wrote(key: false, codedShare: 0.95, lumaMSE: 20) }
+        #expect(!p.entersReducedForCompute(effortTier: 2, interWorkMS: 60, regionWidth: 3682, preferSharpness: false))
+        // 4th consecutive full-screen frame opens the compute gate — only at Tier 2 + slow + wide + not sharp
+        p.wrote(key: false, codedShare: 0.95, lumaMSE: 20)
+        #expect(!p.entersReducedForCompute(effortTier: 0, interWorkMS: 60, regionWidth: 3682, preferSharpness: false), "fast Macs (Tier 0)")
+        #expect(!p.entersReducedForCompute(effortTier: 1, interWorkMS: 60, regionWidth: 3682, preferSharpness: false), "Tier 1 tries Tier 2 first")
+        #expect(!p.entersReducedForCompute(effortTier: 2, interWorkMS: 30, regionWidth: 3682, preferSharpness: false), "fast enough at Tier 2")
+        #expect(!p.entersReducedForCompute(effortTier: 2, interWorkMS: 60, regionWidth: 1840, preferSharpness: false), "narrow display")
+        #expect(!p.entersReducedForCompute(effortTier: 2, interWorkMS: 60, regionWidth: 3682, preferSharpness: true), "Prefer Sharpness")
+        #expect(p.entersReducedForCompute(effortTier: 2, interWorkMS: 55, regionWidth: 3682, preferSharpness: false))
+
+        // Entering reduced clears the trigger; 2 quiet frames snap back to full size
+        p.started(reduced: true)
+        #expect(!p.entersReducedForCompute(effortTier: 2, interWorkMS: 60, regionWidth: 3682, preferSharpness: false))
+        p.wrote(key: false, codedShare: 0.95, lumaMSE: 5)
+        p.wrote(key: false, codedShare: 0.1, lumaMSE: 1)
+        #expect(!p.leavesReduced)
+        p.wrote(key: false, codedShare: 0.1, lumaMSE: 1)
+        #expect(p.leavesReduced)
+        p.started(reduced: false)
+        #expect(!p.reduced && p.run == 0)
+    }
 }
