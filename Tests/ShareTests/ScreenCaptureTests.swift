@@ -282,6 +282,65 @@ import GlassActShare
         await rig.finish()
     }
 
+    /// `setShowsCursor(false)` arriving mid-restart (while `stream == nil`, e.g.
+    /// when a Viewer negotiates cursor metadata during an initial Client
+    /// Resolution resize) must not be dropped: `adopt` applies it as soon as
+    /// the new stream starts, and later restarts preserve it.
+    @Test func setShowsCursorDuringRestartAppliesOnceAdopted() async {
+        let rig = await Rig().started()
+        rig.backend.holdStarts = true
+        rig.capture.restart(filter: "display 1", width: 100, height: 50)
+        await rig.settle()
+        #expect(!rig.capture.isCapturing, "mid-restart")
+        rig.capture.setShowsCursor(false)
+        rig.backend.releaseStarts()
+        await rig.settle()
+        #expect(rig.capture.isCapturing)
+        #expect(rig.backend.streams[1].applied.last
+                == CaptureSettings(width: 100, height: 50, showsCursor: false))
+
+        rig.backend.holdStarts = false
+        rig.capture.restart(filter: "display 1", width: 120, height: 60)
+        await rig.settle()
+        #expect(rig.backend.streams[2].settings
+                == CaptureSettings(width: 120, height: 60, showsCursor: false))
+        await rig.finish()
+    }
+
+    /// `setShowsCursor(false)` arriving while the initial `start()` is still in
+    /// flight is applied once the stream is adopted.
+    @Test func setShowsCursorDuringInitialStartAppliesOnceAdopted() async {
+        let rig = Rig()
+        rig.backend.holdStarts = true
+        rig.capture.start(filter: "display 1", settings: CaptureSettings(width: 200, height: 100))
+        await rig.settle()
+        #expect(!rig.capture.isCapturing)
+        rig.capture.setShowsCursor(false)
+        rig.backend.releaseStarts()
+        await rig.settle()
+        #expect(rig.capture.isCapturing)
+        let s = rig.backend.streams[0]
+        #expect((s.applied.last ?? s.settings).showsCursor == false)
+        await rig.finish()
+    }
+
+    /// `setShowsCursor(false)` arriving while recovery is rebuilding a lost
+    /// stream (`stream == nil`) carries into the recovered stream.
+    @Test func setShowsCursorDuringRecoveryAppliesToRecoveredStream() async {
+        let rig = await Rig().started()
+        rig.backend.holdStarts = true
+        rig.backend.streams[0].systemStops(.system("display sleep"))
+        await rig.settle()
+        #expect(!rig.capture.isCapturing)
+        rig.capture.setShowsCursor(false)
+        rig.backend.releaseStarts()
+        await rig.settle()
+        #expect(rig.capture.isCapturing)
+        let recovered = rig.backend.streams[1]
+        #expect((recovered.applied.last ?? recovered.settings).showsCursor == false)
+        await rig.finish()
+    }
+
     @Test func recoveryPacing() {
         #expect((1...8).map(CaptureRecovery.delay) == [0, 1, 2, 3, 4, 5, 5, 5])
         #expect((1...25).filter(CaptureRecovery.logs) == [1, 12, 24])
