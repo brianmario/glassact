@@ -5069,6 +5069,9 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         virtualDisplayRequestGen &+= 1
         tickTimer?.cancel()
         tickTimer = nil
+        cursorImageTimer?.invalidate()
+        cursorImageTimer = nil
+        capture.setShowsCursor(true)
         logInbox.endSession()
         let ending = transport
         if let ending {

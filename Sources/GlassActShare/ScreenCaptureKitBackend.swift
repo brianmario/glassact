@@ -83,7 +83,7 @@ public final class SCKCaptureStream: CaptureStream, @unchecked Sendable {
     public func apply(_ settings: CaptureSettings) {
         Self.configure(configuration, settings)
         let update = Unchecked((stream, configuration))
-        Task { try? await update.value.0.updateConfiguration(update.value.1) }
+        Task { @MainActor in try? await update.value.0.updateConfiguration(update.value.1) }
     }
 
     public var isStalled: Bool {
