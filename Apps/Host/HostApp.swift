@@ -1,4 +1,5 @@
 import AppKit
+import GlassActShare
 import GlassActTransport
 import ScreenCaptureKit
 import SwiftUI

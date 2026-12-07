@@ -1,5 +1,6 @@
-import CoreGraphics
+public import CoreGraphics
 import Foundation
+import GlassActCore
 
 /// A virtual display at a viewer's exact size, so the shared picture fills a
 /// screen whose shape no physical display mode matches (e.g. a 1470×918
@@ -22,21 +23,29 @@ import Foundation
 /// produce no usable display.
 ///
 /// The display lives as long as this object (and the process).
-/// Main-thread confined (HostController's display state); `@unchecked
-/// Sendable` only so main-actor Tasks can hold it.
-final class VirtualDisplay: @unchecked Sendable {
-    let displayID: CGDirectDisplayID
-    private(set) var widthPoints: Int
-    private(set) var heightPoints: Int
-    let scale: Int
+/// Main-thread confined; `@unchecked Sendable` only so main-actor Tasks can hold it.
+public final class VirtualDisplay: @unchecked Sendable {
+    public let displayID: CGDirectDisplayID
+    public private(set) var widthPoints: Int
+    public private(set) var heightPoints: Int
+    public let scale: Int
     /// Largest size (points) this display can be resized to in place.
-    let maxWidthPoints: Int
-    let maxHeightPoints: Int
+    public let maxWidthPoints: Int
+    public let maxHeightPoints: Int
     private let display: NSObject
 
-    static var isAvailable: Bool {
+    public static var isAvailable: Bool {
         ["CGVirtualDisplayDescriptor", "CGVirtualDisplayMode", "CGVirtualDisplaySettings", "CGVirtualDisplay"]
             .allSatisfy { NSClassFromString($0) != nil }
+    }
+
+    /// Room to grow in place (a window going full screen): 3840×2400 pt
+    /// at 2×, bounded by the wire canvas limit (`TileGrid.maxDimension`).
+    public static func clampedMaxPoints(widthPoints: Int, heightPoints: Int, scale: Int) -> (width: Int, height: Int, scale: Int) {
+        let s = max(1, min(2, scale))
+        let maxW = min(TileGrid.maxDimension / s, max(widthPoints, 3840))
+        let maxH = min(TileGrid.maxDimension / s, max(heightPoints, 2400))
+        return (maxW, maxH, s)
     }
 
     private init(display: NSObject, id: CGDirectDisplayID, width: Int, height: Int, scale: Int,
@@ -51,17 +60,14 @@ final class VirtualDisplay: @unchecked Sendable {
     }
 
     /// nil when the SPI is missing or the display couldn't be created.
-    static func make(widthPoints: Int, heightPoints: Int, scale: Int) -> VirtualDisplay? {
+    public static func make(widthPoints: Int, heightPoints: Int, scale: Int) -> VirtualDisplay? {
         guard isAvailable,
               let descriptorClass = NSClassFromString("CGVirtualDisplayDescriptor"),
               let modeClass = NSClassFromString("CGVirtualDisplayMode"),
               let settingsClass = NSClassFromString("CGVirtualDisplaySettings"),
               let displayClass = NSClassFromString("CGVirtualDisplay") else { return nil }
-        let s = max(1, min(2, scale))
-        // Room to grow in place (a window going full screen): 3840×2400 pt
-        // at 2×, bounded by the canvas limit.
-        let maxW = min(8192 / s, max(widthPoints, 3840)), maxH = min(8192 / s, max(heightPoints, 2400))
-        let descriptor = unsafeBitCast(descriptorClass, to: VirtualDisplayDescriptor.Type.self).init()
+        let (maxW, maxH, s) = clampedMaxPoints(widthPoints: widthPoints, heightPoints: heightPoints, scale: scale)
+        let descriptor = unsafeBitCast(descriptorClass, to: (any VirtualDisplayDescriptor.Type).self).init()
         descriptor.queue = DispatchQueue(label: "glassact.host.virtual-display")
         descriptor.name = "Glass Act Virtual Display"
         descriptor.maxPixelsWide = UInt32(maxW * s)
@@ -73,9 +79,10 @@ final class VirtualDisplay: @unchecked Sendable {
         descriptor.productID = 0x5644 // "VD"
         descriptor.serialNum = UInt32(widthPoints << 16 | heightPoints)
         guard let descriptorObject = descriptor as? NSObject else { return nil }
-        let display = unsafeBitCast(displayClass, to: VirtualDisplayObject.Type.self).init(descriptor: descriptorObject)
-        let settings = unsafeBitCast(settingsClass, to: VirtualDisplaySettings.Type.self).init()
-        let mode = unsafeBitCast(modeClass, to: VirtualDisplayMode.Type.self)
+        let display = unsafeBitCast(displayClass, to: (any VirtualDisplayObject.Type).self)
+            .init(descriptor: descriptorObject)
+        let settings = unsafeBitCast(settingsClass, to: (any VirtualDisplaySettings.Type).self).init()
+        let mode = unsafeBitCast(modeClass, to: (any VirtualDisplayMode.Type).self)
             .init(width: UInt32(widthPoints), height: UInt32(heightPoints), refreshRate: 60)
         guard let modeObject = mode as? NSObject, let settingsObject = settings as? NSObject,
               let displayObject = display as? NSObject else { return nil }
@@ -86,21 +93,23 @@ final class VirtualDisplay: @unchecked Sendable {
                               width: widthPoints, height: heightPoints, scale: s, maxWidth: maxW, maxHeight: maxH)
     }
 
-    func canResize(toWidth w: Int, height h: Int) -> Bool { w <= maxWidthPoints && h <= maxHeightPoints }
+    public func canResize(toWidth w: Int, height h: Int) -> Bool { w <= maxWidthPoints && h <= maxHeightPoints }
 
     /// New size in place (same display id; mirroring follows). The mode
     /// appears a moment later — then `selectMode()`.
-    func resize(widthPoints w: Int, heightPoints h: Int) -> Bool {
+    public func resize(widthPoints w: Int, heightPoints h: Int) -> Bool {
         guard canResize(toWidth: w, height: h),
               let modeClass = NSClassFromString("CGVirtualDisplayMode"),
               let settingsClass = NSClassFromString("CGVirtualDisplaySettings") else { return false }
-        let settings = unsafeBitCast(settingsClass, to: VirtualDisplaySettings.Type.self).init()
-        let mode = unsafeBitCast(modeClass, to: VirtualDisplayMode.Type.self)
+        let settings = unsafeBitCast(settingsClass, to: (any VirtualDisplaySettings.Type).self).init()
+        let mode = unsafeBitCast(modeClass, to: (any VirtualDisplayMode.Type).self)
             .init(width: UInt32(w), height: UInt32(h), refreshRate: 60)
         guard let modeObject = mode as? NSObject, let settingsObject = settings as? NSObject else { return false }
         settings.modes = [modeObject]
         settings.hiDPI = scale > 1 ? 1 : 0
-        guard unsafeBitCast(display, to: VirtualDisplayObject.self).applySettings(settingsObject) else { return false }
+        guard unsafeBitCast(display, to: (any VirtualDisplayObject).self).applySettings(settingsObject) else {
+            return false
+        }
         widthPoints = w
         heightPoints = h
         return true
@@ -110,7 +119,7 @@ final class VirtualDisplay: @unchecked Sendable {
     /// variant with the same pixels (e.g. after the Mac locks and its
     /// display sleeps, 1450×778@2x can come back as 2900×1556@1x —
     /// everything half-size for the viewer).
-    var isInMode: Bool {
+    public var isInMode: Bool {
         guard let cur = CGDisplayCopyDisplayMode(displayID) else { return false }
         return cur.width == widthPoints && cur.height == heightPoints && cur.pixelWidth == widthPoints * scale
     }
@@ -118,7 +127,7 @@ final class VirtualDisplay: @unchecked Sendable {
     /// The display is in its w×h mode at `scale` (selecting it if it is
     /// offered but not current). False until the mode exists and is set.
     @discardableResult
-    func selectMode() -> Bool {
+    public func selectMode() -> Bool {
         let wantPixels = widthPoints * scale
         if let cur = CGDisplayCopyDisplayMode(displayID), cur.width == widthPoints, cur.height == heightPoints,
            cur.pixelWidth == wantPixels { return true }
@@ -134,7 +143,7 @@ final class VirtualDisplay: @unchecked Sendable {
     }
 
     /// The display is online (it appears a few hundred ms after creation).
-    var isOnline: Bool {
+    public var isOnline: Bool {
         var ids = [CGDirectDisplayID](repeating: 0, count: 16)
         var count: UInt32 = 0
         guard CGGetOnlineDisplayList(16, &ids, &count) == .success else { return false }
@@ -142,7 +151,7 @@ final class VirtualDisplay: @unchecked Sendable {
     }
 
     /// Every other online display, i.e. the ones that should mirror it.
-    var physicalDisplays: [CGDirectDisplayID] {
+    public var physicalDisplays: [CGDirectDisplayID] {
         var ids = [CGDirectDisplayID](repeating: 0, count: 16)
         var count: UInt32 = 0
         guard CGGetOnlineDisplayList(16, &ids, &count) == .success else { return [] }
@@ -150,7 +159,7 @@ final class VirtualDisplay: @unchecked Sendable {
     }
 
     /// Whether every physical display mirrors this one.
-    var isMirrored: Bool {
+    public var isMirrored: Bool {
         let physical = physicalDisplays
         return !physical.isEmpty && physical.allSatisfy { CGDisplayMirrorsDisplay($0) == displayID }
     }
@@ -158,7 +167,7 @@ final class VirtualDisplay: @unchecked Sendable {
     /// Point the physical displays at this one (or back, `on: false`).
     /// `.forAppOnly`: macOS undoes it if the host exits, crash included.
     @discardableResult
-    func mirror(_ on: Bool) -> Bool {
+    public func mirror(_ on: Bool) -> Bool {
         var config: CGDisplayConfigRef?
         guard CGBeginDisplayConfiguration(&config) == .success, let config else { return false }
         for id in physicalDisplays {

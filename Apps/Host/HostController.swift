@@ -83,10 +83,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         capture.onEvent = { [weak self] in self?.captureEvent($0) }
         capture.onCapturingChanged = { [weak self] capturing in
             guard let self else { return }
-            self.lockStateLock.withLock {
-                self.syncedCaptureActive = capturing
-                self.syncedCaptureScopeGen &+= 1
-            }
+            self.captureScope.setCaptureActive(capturing)
             if !capturing {
                 self.invalidateTextFocusForScopeChange()
             } else {
@@ -134,20 +131,17 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     /// Main thread: the session now ending was ended here (Disconnect Viewer, or the
     /// system's own screen-sharing control): someone is at the Mac, so no lock after it.
     private var endedHere = false
-    private var pixelScale: CGFloat = 1
-    private var contentOrigin: CGPoint = .zero
+    private var pixelScale: CGFloat { captureScope.snapshot().pixelScale }
+    private var contentOrigin: CGPoint { captureScope.snapshot().contentOrigin }
     /// main-thread: the physical display a full-display capture shows, set
     /// when capture starts on it (0: not known yet). Geometry follows this
     /// display, not whichever one is main: someone at the Mac can make
     /// another display main mid-share.
     private var sharedDisplayID: CGDirectDisplayID = 0 {
         didSet {
-            let changed = sharedDisplayID != oldValue
-            lockStateLock.withLock {
-                syncedSharedDisplayID = sharedDisplayID
-                if changed { syncedCaptureScopeGen &+= 1 }
+            if captureScope.setSharedDisplayID(sharedDisplayID) {
+                invalidateTextFocusForScopeChange()
             }
-            if changed { invalidateTextFocusForScopeChange() }
         }
     }
     /// The viewer's last "Scale" request, to re-fit the capture when the
@@ -166,8 +160,8 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     // geometry policy — "Client Resolution" switches the HOST DISPLAY
     // (personal/unattended hosts), "Scale" downsamples the capture.
     private var lastFilter: SCContentFilter?
-    private var captureWidth = 0
-    private var captureHeight = 0
+    private var captureWidth: Int { captureScope.snapshot().captureWidth }
+    private var captureHeight: Int { captureScope.snapshot().captureHeight }
     private var originalDisplayMode: CGDisplayMode?
     /// The mode (points) the host switched the display to for a viewer, if
     /// any — checked before a HELLO claims the geometry is final.
@@ -204,12 +198,9 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     private var savedDisplayFilter: SCContentFilter?
     private var singleWindowID: UInt32 = 0 { // 0 = full display
         didSet {
-            let changed = singleWindowID != oldValue
-            lockStateLock.withLock {
-                syncedSingleWindowID = singleWindowID
-                if changed { syncedCaptureScopeGen &+= 1 }
+            if captureScope.setSingleWindowID(singleWindowID) {
+                invalidateTextFocusForScopeChange()
             }
-            if changed { invalidateTextFocusForScopeChange() }
         }
     }
     // The shared window's AX element + its original frame, snapshotted at pick
@@ -600,22 +591,14 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     private let logInbox = ViewerLogInbox(directory: AppPaths.logsDirectory.appendingPathComponent("from-viewer"))
 
     private var displayWatchRegistered = false
-    /// Guards `sessionOffScreen`, `screenLock`, `syncedSingleWindowID`,
-    /// `syncedSharedDisplayID`, `syncedVirtualDisplayID`, `syncedCaptureActive`,
-    /// `syncedCaptureScopeGen`, `syncedSharedAXWindow`, `syncedLiveTransportID`,
-    /// and `warnedNoAccessibility`, which are mutated on main/transport queues
+    /// Thread-safe mirror of active capture target, scope generation, coordinate
+    /// geometry, and live transport identity (`GlassActShare.CaptureScopeState`).
+    private let captureScope = CaptureScopeState()
+    /// Guards `sessionOffScreen`, `screenLock`, `syncedSharedAXWindow`,
+    /// `unlockSlotBusy`, and `warnedNoAccessibility`, which are mutated on main
     /// and read across queues.
     private let lockStateLock = NSLock()
-    private var syncedSingleWindowID: UInt32 = 0
-    private var syncedSharedDisplayID: CGDirectDisplayID = 0
-    private var syncedVirtualDisplayID: CGDirectDisplayID = 0
-    private var syncedCaptureActive = false
-    private var syncedCaptureScopeGen: UInt64 = 0
     private var syncedSharedAXWindow: UITreeBuilder.PinnedWindow?
-    /// Active transport identity, cleared synchronously on the transport queue
-    /// as soon as `onState` reports `.failed` or `.cancelled` so synchronous
-    /// main-thread unlock typing aborts without waiting for a main-queue hop.
-    private var syncedLiveTransportID: ObjectIdentifier?
     /// This login session is off the screen (fast user switching: another
     /// user, or the login window for one, has it). Capture can't see the
     /// screen meanwhile, so the viewer is told why its picture froze
@@ -624,7 +607,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     /// Live macOS screen-lock state (distributed notifications backed up by
     /// `CGSessionCopyCurrentDictionary`). Guarded by `lockStateLock`; mutated
     /// on main.
-    private var screenLock = ScreenLockState(systemLocked: HostController.screenIsLocked)
+    private var screenLock = ScreenLockState(systemLocked: ConsoleSession.screenIsLocked)
     /// Main thread: short re-poll after `com.apple.screenIsUnlocked` if
     /// `CGSessionCopyCurrentDictionary` briefly still reports locked.
     private var unlockRecheckWork: DispatchWorkItem?
@@ -643,18 +626,18 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     /// Any thread: true whenever either our live lock tracker or
     /// `CGSessionCopyCurrentDictionary` reports the screen locked.
     private var isScreenLockedNow: Bool {
-        lockStateLock.withLock { screenLock.isLocked } || Self.screenIsLocked
+        lockStateLock.withLock { screenLock.isLocked } || ConsoleSession.screenIsLocked
     }
 
     /// Any thread: true when this login session is not the active console
     /// session (Fast User Switching to another user or login window).
     private var isSessionOffScreenNow: Bool {
-        lockStateLock.withLock { sessionOffScreen } || !Self.sessionIsOnConsole
+        lockStateLock.withLock { sessionOffScreen } || !ConsoleSession.sessionIsOnConsole
     }
 
     /// Any thread: current single-window ID (`0` = full display).
     private var currentSingleWindowID: UInt32 {
-        lockStateLock.withLock { syncedSingleWindowID }
+        captureScope.singleWindowID
     }
 
     /// Any thread: global-point bounds of the currently captured display plus
@@ -663,15 +646,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     /// or its target display is unknown/offline — failing closed so AX queries
     /// never inspect an unshared physical display.
     private var currentSharedDisplayBoundsAndGen: (bounds: CGRect, generation: UInt64)? {
-        let (active, vdid, sid, gen) = lockStateLock.withLock {
-            (syncedCaptureActive, syncedVirtualDisplayID, syncedSharedDisplayID, syncedCaptureScopeGen)
-        }
-        guard active else { return nil }
-        let display = vdid != 0 ? vdid : sid
-        guard display != 0, CGDisplayIsOnline(display) != 0 else { return nil }
-        let bounds = CGDisplayBounds(display)
-        guard bounds.width > 0, bounds.height > 0 else { return nil }
-        return (bounds, gen)
+        captureScope.displayBoundsAndGeneration()
     }
 
     private var currentSharedDisplayBounds: CGRect? {
@@ -694,24 +669,14 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     /// rejects an in-flight read that spanned a capture detach/reattach even
     /// when the display bounds match.
     private func currentUITreeScopeSnapshot() -> (scope: UITreeAccessScope, generation: UInt64)? {
-        let (active, wid, vdid, sid, gen) = lockStateLock.withLock {
-            (syncedCaptureActive, syncedSingleWindowID, syncedVirtualDisplayID,
-             syncedSharedDisplayID, syncedCaptureScopeGen)
-        }
-        guard active else { return nil }
-        if wid != 0 { return (.window(wid), gen) }
-        let display = vdid != 0 ? vdid : sid
-        guard display != 0, CGDisplayIsOnline(display) != 0 else { return nil }
-        let bounds = CGDisplayBounds(display)
-        guard bounds.width > 0, bounds.height > 0 else { return nil }
-        return (.display(minX: bounds.minX, minY: bounds.minY, width: bounds.width, height: bounds.height), gen)
+        captureScope.uiTreeScopeSnapshot()
     }
 
     /// Any thread: `sessionOffScreen` > `screenLocked` > `none`.
     private func effectiveHostNotice(locked: Bool? = nil) -> UInt8 {
         let (offScreen, trackedLocked) = lockStateLock.withLock { (sessionOffScreen, screenLock.isLocked) }
         return HostNotice.effective(sessionOffScreen: offScreen,
-                                    screenLocked: locked ?? (trackedLocked || Self.screenIsLocked))
+                                    screenLocked: locked ?? (trackedLocked || ConsoleSession.screenIsLocked))
     }
 
     /// The physical display the Host shares: the one capture started on,
@@ -786,7 +751,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     /// Main thread. `com.apple.screenIsLocked` / `com.apple.screenIsUnlocked`.
     private func screenLockNotification(locked: Bool) {
         if locked {
-            let systemLocked = Self.screenLockReading ?? false
+            let systemLocked = ConsoleSession.screenLockReading ?? false
             unlockRecheckWork?.cancel()
             unlockRecheckWork = nil
             let changed = lockStateLock.withLock {
@@ -801,7 +766,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
             // unlock (`handleScreenLockChanged(locked: false)`) resets the budget.
             // If `CGSessionCopyCurrentDictionary` is unavailable (`nil`), treat
             // as still locked (fail closed) and recheck.
-            let systemLocked = Self.screenLockReading ?? true
+            let systemLocked = ConsoleSession.screenLockReading ?? true
             cancelPendingUnlock(replyState: UnlockState.notLocked)
             let result = lockStateLock.withLock {
                 screenLock.noteUnlockNotification(systemLocked: systemLocked)
@@ -816,7 +781,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         }
     }
 
-    /// Main thread: briefly re-poll `Self.screenIsLocked` after
+    /// Main thread: briefly re-poll `ConsoleSession.screenIsLocked` after
     /// `com.apple.screenIsUnlocked` until WindowServer clears
     /// `CGSSessionScreenIsLocked`, so `HOST_NOTICE(none)` doesn't race a
     /// follow-up `WINDOW_SELECT(0)` that still sees locked.
@@ -840,7 +805,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     /// When the session dictionary is temporarily unavailable (`nil`), preserve
     /// existing lock state, `unlockPendingClear`, and cooldown unchanged.
     private func refreshScreenLockState() {
-        guard let systemLocked = Self.screenLockReading else { return }
+        guard let systemLocked = ConsoleSession.screenLockReading else { return }
         let nowUS = MonotonicClock.nowUS
         let (changed, nowLocked) = lockStateLock.withLock { () -> (Bool, Bool) in
             let changed = screenLock.sync(systemLocked: systemLocked, nowUS: nowUS)
@@ -886,7 +851,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
             reapplyViewerModeIfReverted()
         }
         if flags.contains(.setModeFlag), display == physicalDisplay {
-            lockStateLock.withLock { syncedCaptureScopeGen &+= 1 }
+            captureScope.bumpGeneration()
             invalidateTextFocusForScopeChange()
             let b = CGDisplayBounds(display)
             onStatus("display mode changed → \(Int(b.width))×\(Int(b.height)) pt")
@@ -930,7 +895,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         let bounds = CGDisplayBounds(display)
         guard bounds.width > 0 else { return }
         if bounds.origin != contentOrigin {
-            contentOrigin = bounds.origin
+            captureScope.setContentOrigin(bounds.origin)
             onStatus("shared display moved to \(Int(bounds.minX)),\(Int(bounds.minY)) — input follows it")
         }
         guard appliedDisplayMode == nil else { return }
@@ -1168,13 +1133,12 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         let scale = CGFloat(filter.pointPixelScale)
         let size = CaptureGeometry.clamp(Int(filter.contentRect.width * scale),
                                          Int(filter.contentRect.height * scale))
-        pixelScale = scale * size.factor
-        captureWidth = size.w
-        captureHeight = size.h
         encodeQueue.async { [weak self] in self?.acceptsFrames = true } // ahead of its frames' drains
         let shared = displayID ?? Self.display(containing: filter.contentRect)
         sharedDisplayID = shared
-        contentOrigin = shared != 0 ? CGDisplayBounds(shared).origin : filter.contentRect.origin
+        let origin = shared != 0 ? CGDisplayBounds(shared).origin : filter.contentRect.origin
+        captureScope.setGeometry(origin: origin, pixelScale: scale * size.factor,
+                                 captureWidth: size.w, captureHeight: size.h)
         lastFilter = filter
         capture.start(filter: filter, settings: CaptureSettings(width: size.w, height: size.h))
     }
@@ -1186,28 +1150,19 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
             break
         case let .startFailed(reason):
             isRunning = false
-            lockStateLock.withLock {
-                syncedCaptureActive = false
-                syncedCaptureScopeGen &+= 1
-            }
+            captureScope.setCaptureActive(false)
             if !CGPreflightScreenCaptureAccess() { phase = .needsScreenRecording }
             onStatus("capture failed: \(reason)")
             // A session can't go on without frames.
             if transport != nil { disconnectViewer(status: "capture failed — ending the session") }
         case .stoppedFromMenuBar:
             // The system's own control: the person at the Mac stopped the share.
-            lockStateLock.withLock {
-                syncedCaptureActive = false
-                syncedCaptureScopeGen &+= 1
-            }
+            captureScope.setCaptureActive(false)
             disconnectViewer(status: "sharing stopped from the menu bar — viewer disconnected")
             if isRecording { toggleRecording() }
             stopCaptureIfIdle(force: true)
         case .screenRecordingRevoked:
-            lockStateLock.withLock {
-                syncedCaptureActive = false
-                syncedCaptureScopeGen &+= 1
-            }
+            captureScope.setCaptureActive(false)
             phase = .needsScreenRecording
             onPermissionProblem()
         case let .recovered(_, filter, displayID):
@@ -1216,12 +1171,9 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
                 // The shared display may have gone (unplugged): follow the
                 // one capture fell back to.
                 sharedDisplayID = displayID
-                contentOrigin = CGDisplayBounds(displayID).origin
+                captureScope.setContentOrigin(CGDisplayBounds(displayID).origin)
             }
-            lockStateLock.withLock {
-                syncedCaptureActive = isRunning && capture.isCapturing
-                syncedCaptureScopeGen &+= 1
-            }
+            captureScope.setCaptureActive(isRunning && capture.isCapturing)
             reconcileSharedDisplay()
         case .sharedWindowClosed:
             endSessionForClosedWindow()
@@ -1304,23 +1256,13 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
 
     // MARK: - Display awake while a viewer watches
 
-    private var displayAwakeAssertion: IOPMAssertionID = 0
+    private let displayAwake = DisplayAwakeAssertion()
 
     /// Main thread. A connected viewer needs a lit display (capture fails
     /// while it sleeps): wake it now and hold it awake until the viewer
     /// leaves — then idle sleep is the system's again.
     private func holdDisplayAwake(_ hold: Bool) {
-        if hold {
-            var activity: IOPMAssertionID = 0
-            IOPMAssertionDeclareUserActivity("Glass Act viewer connected" as CFString, kIOPMUserActiveLocal, &activity)
-            guard displayAwakeAssertion == 0 else { return }
-            IOPMAssertionCreateWithName(kIOPMAssertionTypePreventUserIdleDisplaySleep as CFString,
-                                        IOPMAssertionLevel(kIOPMAssertionLevelOn),
-                                        "Glass Act viewer connected" as CFString, &displayAwakeAssertion)
-        } else if displayAwakeAssertion != 0 {
-            IOPMAssertionRelease(displayAwakeAssertion)
-            displayAwakeAssertion = 0
-        }
+        displayAwake.setHeld(hold)
     }
 
     /// Main thread. Everything off — capture, any session, the listener: the Host is
@@ -1357,13 +1299,8 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         originalWindowFrame = nil
         restoreDisplayMode()
         sharedDisplayID = 0
-        lockStateLock.withLock {
-            syncedCaptureActive = false
-            syncedVirtualDisplayID = 0
-            syncedSharedAXWindow = nil
-            syncedLiveTransportID = nil
-            syncedCaptureScopeGen &+= 1
-        }
+        captureScope.resetCapture(clearLiveTransport: true)
+        lockStateLock.withLock { syncedSharedAXWindow = nil }
         SCContentSharingPicker.shared.isActive = false
         SCContentSharingPicker.shared.remove(self)
         capture.stop()
@@ -1420,8 +1357,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         autoScaleFull = nil
         autoScaleRecoverHoldS = 60
         autoScaleRecovered = false
-        captureWidth = 0
-        captureHeight = 0
+        captureScope.setCaptureSize(width: 0, height: 0)
         clipboardTimer?.invalidate(); clipboardTimer = nil
         cursorImageTimer?.invalidate(); cursorImageTimer = nil
         restoreSharedWindowFrame()
@@ -1431,12 +1367,8 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         originalWindowFrame = nil
         restoreDisplayMode()
         sharedDisplayID = 0
-        lockStateLock.withLock {
-            syncedCaptureActive = false
-            syncedVirtualDisplayID = 0
-            syncedSharedAXWindow = nil
-            syncedCaptureScopeGen &+= 1
-        }
+        captureScope.resetCapture(clearLiveTransport: false)
+        lockStateLock.withLock { syncedSharedAXWindow = nil }
         capture.stop()
         encodeQueue.async { [weak self] in
             guard let self else { return }
@@ -1555,16 +1487,20 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     /// happened, and when macOS refuses one (at the lock screen) clicks
     /// would land 78 % off (2.0 used where the native display needs 1.125).
     /// Window capture: the stored scale (the window, not the display).
-    private var mappingScale: CGFloat {
-        guard currentSingleWindowID == 0, captureWidth > 0 else { return pixelScale }
+    private func mappingScale(for scope: CaptureScopeState.Snapshot) -> CGFloat {
+        guard scope.singleWindowID == 0, scope.captureWidth > 0 else { return scope.pixelScale }
         var display = CGMainDisplayID()
         var count: UInt32 = 0
-        let probe = CGPoint(x: contentOrigin.x + 1, y: contentOrigin.y + 1)
+        let probe = CGPoint(x: scope.contentOrigin.x + 1, y: scope.contentOrigin.y + 1)
         if CGGetDisplaysWithPoint(probe, 1, &display, &count) != .success || count == 0 {
             display = CGMainDisplayID()
         }
         let w = CGDisplayBounds(display).width
-        return w > 0 ? CGFloat(captureWidth) / w : pixelScale
+        return w > 0 ? CGFloat(scope.captureWidth) / w : scope.pixelScale
+    }
+
+    private var mappingScale: CGFloat {
+        mappingScale(for: captureScope.snapshot())
     }
 
     /// The pixel size of the display a full-display session shares (its current mode's: a 5K
@@ -1608,14 +1544,15 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
             loggedFirstInject = true
             onStatus("remote input active (first event kind \(kind))")
         }
-        let scale = mappingScale
+        let scope = captureScope.snapshot()
+        let scale = mappingScale(for: scope)
         // (sharing a display, the pointer stays on it: a drag past the picture's edge
         // doesn't land on a neighbouring screen the viewer can't see)
-        let (canvasX, canvasY) = currentSingleWindowID == 0
-            ? PointerInput.onPicture(kind: kind, x: canvasX, y: canvasY, width: captureWidth, height: captureHeight)
+        let (canvasX, canvasY) = scope.singleWindowID == 0
+            ? PointerInput.onPicture(kind: kind, x: canvasX, y: canvasY, width: scope.captureWidth, height: scope.captureHeight)
             : (canvasX, canvasY)
-        let gx = contentOrigin.x + CGFloat(canvasX) / scale
-        let gy = contentOrigin.y + CGFloat(canvasY) / scale
+        let gx = scope.contentOrigin.x + CGFloat(canvasX) / scale
+        let gy = scope.contentOrigin.y + CGFloat(canvasY) / scale
         let pt = CGPoint(x: gx, y: gy)
         switch kind {
         case 1: // move (or drag if a button is held)
@@ -1822,10 +1759,9 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     /// `encodeQueue` before touching Accessibility.
     private func isTextFocusPolicyAllowedOnEncodeQueue(transport: QUICTransport, engine: HostEngine) -> Bool {
         guard engine.isBound(to: transport), !engine.contentPaused, !engine.mediaRevoked else { return false }
-        let (active, locked, offScreen, singleWindow) = lockStateLock.withLock {
-            (syncedCaptureActive, screenLock.isLocked, sessionOffScreen, syncedSingleWindowID)
-        }
-        guard active, !locked, !offScreen, singleWindow == 0 else { return false }
+        let scope = captureScope.snapshot()
+        let (locked, offScreen) = lockStateLock.withLock { (screenLock.isLocked, sessionOffScreen) }
+        guard scope.captureActive, !locked, !offScreen, scope.singleWindowID == 0 else { return false }
         return agentAccess.admitShare(transportID: ObjectIdentifier(transport)) == nil
     }
 
@@ -1869,7 +1805,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
                     if let expectedGen {
                         // Drop stale AX geometry if capture switched displays
                         // or windows while Accessibility ran.
-                        let currentGen = self.lockStateLock.withLock { self.syncedCaptureScopeGen }
+                        let currentGen = self.captureScope.generation
                         guard expectedGen == currentGen else { return }
                     }
                     // Re-verify eligibility right before delivering in case
@@ -1956,7 +1892,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
             releaseUnlockSlot()
             onStatus("unlock request: session is off console, nothing typed")
             replyUnlock(UnlockState.failed, to: targetTransport)
-        } else if !Self.screenIsLocked {
+        } else if !ConsoleSession.screenIsLocked {
             secret.wipe()
             releaseUnlockSlot()
             onStatus("unlock request: screen not locked, nothing typed")
@@ -2006,7 +1942,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         let onConsole = !isSessionOffScreenNow
         let screen = UnlockLockScreen(
             onConsole: onConsole,
-            locked: Self.screenIsLocked && !isUnlockNotificationPendingClear,
+            locked: ConsoleSession.screenIsLocked && !isUnlockNotificationPendingClear,
             displayAwake: CGDisplayIsAsleep(CGMainDisplayID()) == 0,
             fieldReady: signal != nil)
         let step = gate.step(now: ProcessInfo.processInfo.systemUptime, screen)
@@ -2032,7 +1968,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
                 onStatus("unlock request: session left console before typing, nothing typed")
                 return
             }
-            guard !isUnlockNotificationPendingClear, Self.screenIsLocked else {
+            guard !isUnlockNotificationPendingClear, ConsoleSession.screenIsLocked else {
                 cancelPendingUnlock(replyState: UnlockState.notLocked)
                 onStatus("unlock request: screen unlocked before typing, nothing typed")
                 return
@@ -2085,13 +2021,13 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     private func postUnlockPassword(_ secret: SecretBytes, for targetTransport: QUICTransport) -> UnlockPostResult {
         let tid = ObjectIdentifier(targetTransport)
         func stillAuthorizedAndLocked() -> Bool {
-            lockStateLock.withLock { syncedLiveTransportID == tid }
+            captureScope.isLiveTransport(tid)
                 && isLiveSession(targetTransport)
                 && canRemoteUnlock(peer: targetTransport.peerCertificate)
                 && !agentAccess.isAgentDriving(for: tid)
                 && agentAccess.admit(transportID: tid, agentInput: false) == nil
                 && !isUnlockNotificationPendingClear
-                && Self.screenIsLocked
+                && ConsoleSession.screenIsLocked
                 && !isSessionOffScreenNow
                 && TextFocusWatch.lockScreenFieldSignal() != nil
         }
@@ -2368,10 +2304,9 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         }
         let size = CaptureGeometry.clamp(pixelWidth, pixelHeight)
         (pixelWidth, pixelHeight) = (size.w, size.h)
-        pixelScale = pointScale * size.factor
-        contentOrigin = origin ?? CGDisplayBounds(physicalDisplay).origin
-        captureWidth = pixelWidth
-        captureHeight = pixelHeight
+        let resolvedOrigin = origin ?? CGDisplayBounds(physicalDisplay).origin
+        captureScope.setGeometry(origin: resolvedOrigin, pixelScale: pointScale * size.factor,
+                                 captureWidth: pixelWidth, captureHeight: pixelHeight)
         guard capture.restart(filter: filter, width: pixelWidth, height: pixelHeight) else { return false }
         encodeQueue.async { [weak self] in
             guard let self else { return }
@@ -3491,9 +3426,8 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
                 return
             }
             self.lastFilter = SCContentFilter(display: display, excludingWindows: [])
-            self.lockStateLock.withLock {
-                self.syncedVirtualDisplayID = vd.displayID
-                self.syncedCaptureScopeGen &+= 1
+            if !self.captureScope.setVirtualDisplayID(vd.displayID) {
+                self.captureScope.bumpGeneration()
             }
             self.invalidateTextFocusForScopeChange()
             let bounds = CGDisplayBounds(vd.displayID)
@@ -3508,13 +3442,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     /// physical display (the caller rebuilds the capture).
     private func tearDownVirtualDisplay() {
         virtualDisplayRequestGen &+= 1
-        let hadSynced = lockStateLock.withLock { () -> Bool in
-            let had = syncedVirtualDisplayID != 0
-            syncedVirtualDisplayID = 0
-            if had { syncedCaptureScopeGen &+= 1 }
-            return had
-        }
-        if hadSynced { invalidateTextFocusForScopeChange() }
+        if captureScope.setVirtualDisplayID(0) { invalidateTextFocusForScopeChange() }
         guard let vd = virtualDisplay else { return }
         vd.mirror(false)
         virtualDisplay = nil // releasing it removes the display
@@ -3716,9 +3644,10 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
             DispatchQueue.main.async { [weak self] in self?.enableCursorMetadata() }
         }
         guard let loc = CGEvent(source: nil)?.location else { return }
-        let scale = mappingScale
-        let x = Int((loc.x - contentOrigin.x) * scale)
-        let y = Int((loc.y - contentOrigin.y) * scale)
+        let scope = captureScope.snapshot()
+        let scale = mappingScale(for: scope)
+        let x = Int((loc.x - scope.contentOrigin.x) * scale)
+        let y = Int((loc.y - scope.contentOrigin.y) * scale)
         let visible = x >= 0 && y >= 0
             && x < frameWidth && y < frameHeight
         if x != lastCursorX || y != lastCursorY || visible != lastCursorVisible {
@@ -4090,107 +4019,20 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         let work = DispatchWorkItem { [weak self] in
             guard let self, self.isListening, self.lockOnDisconnect, !self.viewerSessionLive else { return }
             self.pendingLock = nil
-            MainActor.assumeIsolated { self.lockScreen { locked in
-                if locked {
-                    self.onStatus("screen locked (viewer disconnected)")
-                } else {
-                    self.onStatus("couldn't lock the screen — neither login.framework's lock nor ⌃⌘Q locked it "
-                                  + "within 3 s (does Glass Act Host have Device Control?)")
-                }
-            } }
-        }
-        pendingLock = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + Double(delay), execute: work)
-    }
-
-    /// Main thread. Locks the session with login.framework's private
-    /// `SACLockScreenImmediate`, what the Apple menu's Lock Screen calls (present
-    /// since 10.13): no shortcut setting, remapper or keyboard layout changes it.
-    /// ⌃⌘Q, the shortcut, posted as keystrokes, is the fallback: where the call is
-    /// missing, or hasn't locked within a second. A shortcut alone was fragile: it
-    /// can be remapped in App Shortcuts, a remapper can take it, the key posted is
-    /// Q's position (A on AZERTY), and on a macOS 14.8 Host it didn't lock (#166).
-    /// `done` gets whether the screen actually locked, from the system's
-    /// `screenIsLocked` notification or the session's state within 3 s.
-    @MainActor private func lockScreen(then done: @escaping @MainActor (Bool) -> Void) {
-        if Self.screenIsLocked { done(true); return }
-        let center = DistributedNotificationCenter.default()
-        let state = LockAttempt()
-        state.observer = center.addObserver(forName: NSNotification.Name("com.apple.screenIsLocked"),
-                                            object: nil, queue: .main) { _ in
-            MainActor.assumeIsolated { state.finish(true, done) }
-        }
-        let postShortcut = {
-            let q: CGKeyCode = 12
-            if let down = CGEvent(keyboardEventSource: nil, virtualKey: q, keyDown: true),
-               let up = CGEvent(keyboardEventSource: nil, virtualKey: q, keyDown: false) {
-                down.flags = [.maskControl, .maskCommand]
-                up.flags = [.maskControl, .maskCommand]
-                down.post(tap: .cghidEventTap)
-                up.post(tap: .cghidEventTap)
-            }
-        }
-        if let lockNow = Self.lockScreenImmediate {
-            _ = lockNow()
-        } else {
-            onStatus("login.framework's lock isn't there — posting ⌃⌘Q")
-            postShortcut()
-        }
-        // (the notification can come before the session's state says locked, or
-        // not at all: also look at the state every quarter second)
-        for tick in 1...12 {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25 * Double(tick)) { [weak self] in
-                MainActor.assumeIsolated {
-                    if Self.screenIsLocked {
-                        state.finish(true, done)
-                    } else if tick == 4, Self.lockScreenImmediate != nil, !state.answered {
-                        self?.onStatus("login.framework's lock didn't lock within 1 s — posting ⌃⌘Q")
-                        postShortcut()
-                    } else if tick == 12 {
-                        state.finish(false, done)
+            MainActor.assumeIsolated {
+                ConsoleSession.lockScreen(onStatus: { [weak self] msg in self?.onStatus(msg) }) { [weak self] locked in
+                    guard let self else { return }
+                    if locked {
+                        self.onStatus("screen locked (viewer disconnected)")
+                    } else {
+                        self.onStatus("couldn't lock the screen — neither login.framework's lock nor ⌃⌘Q locked it "
+                                      + "within 3 s (does Glass Act Host have Device Control?)")
                     }
                 }
             }
         }
-    }
-
-    /// login.framework's `SACLockScreenImmediate`, looked up at run time (private
-    /// API: nil if a macOS release drops it).
-    private static let lockScreenImmediate: (@convention(c) () -> Int32)? = {
-        guard let handle = dlopen("/System/Library/PrivateFrameworks/login.framework/Versions/Current/login", RTLD_LAZY),
-              let symbol = dlsym(handle, "SACLockScreenImmediate") else { return nil }
-        return unsafeBitCast(symbol, to: (@convention(c) () -> Int32).self)
-    }()
-
-    /// One lock attempt: answers once, then stops listening (main thread).
-    @MainActor private final class LockAttempt {
-        var observer: (any NSObjectProtocol)?
-        private(set) var answered = false
-        func finish(_ locked: Bool, _ done: @MainActor (Bool) -> Void) {
-            guard !answered else { return }
-            answered = true
-            if let observer { DistributedNotificationCenter.default().removeObserver(observer) }
-            done(locked)
-        }
-    }
-
-    /// Live lock-screen reading from `CGSessionCopyCurrentDictionary`, or `nil`
-    /// when WindowServer's session dictionary is temporarily unavailable.
-    static var screenLockReading: Bool? {
-        guard let info = CGSessionCopyCurrentDictionary() as? [String: Any] else { return nil }
-        return (info["CGSSessionScreenIsLocked"] as? Bool) ?? false
-    }
-
-    /// The session's screen is locked (`CGSessionCopyCurrentDictionary`).
-    static var screenIsLocked: Bool {
-        screenLockReading == true
-    }
-
-    /// True only when `CGSessionCopyCurrentDictionary` explicitly confirms this
-    /// login session owns the console (fail-closed if unavailable).
-    static var sessionIsOnConsole: Bool {
-        guard let info = CGSessionCopyCurrentDictionary() as? [String: Any] else { return false }
-        return (info[kCGSessionOnConsoleKey as String] as? Bool) ?? false
+        pendingLock = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + Double(delay), execute: work)
     }
 
     // MARK: - Bandwidth setting
@@ -4396,7 +4238,8 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
             }
             self.uiTreeBusy = true
             self.agentAudit.log("\(self.agentTag) read the UI tree\(windowID == 0 ? "" : " of window \(windowID)")")
-            let scale = self.mappingScale, origin = self.contentOrigin
+            let geo = self.captureScope.snapshot()
+            let scale = self.mappingScale(for: geo), origin = geo.contentOrigin
             let engineQueue = self.encodeQueue
             DispatchQueue.global(qos: .userInitiated).async { [weak self, weak transport] in
                 let answer = UITreeBuilder.build(windowID: windowID, scope: scope,
@@ -4731,10 +4574,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         let newEngine = makeEngine(on: transport, width: width, height: height, startFrameSeq: seed)
         if let engine { newEngine.continueSession(from: engine) }
         engine = newEngine
-        DispatchQueue.main.async { [weak self] in
-            self?.captureWidth = width
-            self?.captureHeight = height
-        }
+        captureScope.setCaptureSize(width: width, height: height)
         newEngine.start(nowUS: MonotonicClock.nowUS) // HELLO at the new dims
         onStatus("in-session geometry → \(width)×\(height) (seq \(seed))")
     }
@@ -4753,7 +4593,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         refreshScreenLockState()
         let adoptedTID = ObjectIdentifier(transport)
         self.transport = transport
-        lockStateLock.withLock { syncedLiveTransportID = adoptedTID }
+        captureScope.setLiveTransportID(adoptedTID)
         endedHere = false
         // Capture starts with the session (it's idle while nobody watches); a viewer back
         // within the grace finds it still running.
@@ -4843,11 +4683,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         transport.onState = { [weak self, weak transport] state in
             switch state {
             case .failed, .cancelled:
-                self?.lockStateLock.withLock {
-                    if self?.syncedLiveTransportID == adoptedTID {
-                        self?.syncedLiveTransportID = nil
-                    }
-                }
+                self?.captureScope.clearLiveTransportID(ifMatching: adoptedTID)
             case .connecting, .ready:
                 break
             }
@@ -4965,10 +4801,10 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
                         let pw = max(2, Int(display.contentRect.width * scale)) & ~1
                         let ph = max(2, Int(display.contentRect.height * scale)) & ~1
                         let clamped = CaptureGeometry.clamp(pw, ph)
-                        pixelScale = scale * clamped.factor
-                        contentOrigin = display.contentRect.origin
-                        captureWidth = clamped.w
-                        captureHeight = clamped.h
+                        captureScope.setGeometry(origin: display.contentRect.origin,
+                                                 pixelScale: scale * clamped.factor,
+                                                 captureWidth: clamped.w,
+                                                 captureHeight: clamped.h)
                         if capture.restart(filter: display, width: clamped.w, height: clamped.h) {
                             awaitingRebuiltCapture = true
                         }
@@ -5081,7 +4917,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
             agentAccess.endSession(transportID: ObjectIdentifier(ending))
         }
         transport = nil
-        lockStateLock.withLock { syncedLiveTransportID = nil }
+        captureScope.setLiveTransportID(nil)
         ending?.cancel() // no-op if it already ended
         encodeQueue.async { [weak self] in
             self?.releaseHeldInput()
@@ -5145,59 +4981,5 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
             self.stopCaptureIfIdle() // the recording may have been all that wanted frames
         }
         closeRecorder(status: reason)
-    }
-}
-
-/// Where the screen changes: SCK dirty rects over a status interval,
-/// tallied by tile-aligned box, so a status line can say "the 128×64 box at
-/// (2752,40) changed 60 times" — a clock, a spinner, a blinking caret —
-/// instead of leaving an idle session's traffic unexplained. Telemetry
-/// only, off the pixel path (a few rects per frame). encodeQueue only.
-struct ChangeHotspots {
-    private var counts: [UInt64: Int] = [:]
-    private var framesChanged = 0
-    private var framesTotal = 0
-    private var framesNoRects = 0
-    private var verdicts: [String: Int] = [:]
-
-    mutating func note(_ rects: [DirtyRect]?, verdict: FrameInfo.DirtyRectVerdict) {
-        framesTotal += 1
-        guard let rects else {
-            framesNoRects += 1
-            verdicts[verdict.rawValue, default: 0] += 1
-            return
-        }
-        guard !rects.isEmpty else { return }
-        framesChanged += 1
-        for r in rects where r.width > 0 && r.height > 0 {
-            let ts = TileGrid.tileSize
-            let c0 = UInt64(max(0, r.x) / ts), r0 = UInt64(max(0, r.y) / ts)
-            let c1 = UInt64(max(0, r.x + r.width - 1) / ts), r1 = UInt64(max(0, r.y + r.height - 1) / ts)
-            counts[c0 | r0 << 16 | c1 << 32 | r1 << 48, default: 0] += 1
-        }
-    }
-
-    /// "changes 57/120 frames: 60× 128×64@2752,40 · 12× 64×64@320,1600" — the
-    /// three most frequent boxes (canvas px) — then clears the tally.
-    mutating func summaryAndReset() -> String {
-        defer {
-            counts.removeAll(keepingCapacity: true)
-            framesChanged = 0
-            framesTotal = 0
-            framesNoRects = 0
-            verdicts.removeAll(keepingCapacity: true)
-        }
-        guard framesTotal > 0 else { return "changes: no frames" }
-        let why = verdicts.sorted { $0.value > $1.value }.map { "\($0.key) \($0.value)" }.joined(separator: ", ")
-        if framesNoRects == framesTotal { return "changes: no dirty rects (\(why))" }
-        let noRects = framesNoRects > 0 ? " · no-rect frames: \(why)" : ""
-        guard framesChanged > 0 else { return "changes: none" + noRects }
-        let ts = TileGrid.tileSize
-        let top = counts.sorted { $0.value > $1.value }.prefix(3).map { key, n -> String in
-            let c0 = Int(key & 0xFFFF), r0 = Int(key >> 16 & 0xFFFF)
-            let c1 = Int(key >> 32 & 0xFFFF), r1 = Int(key >> 48 & 0xFFFF)
-            return "\(n)× \((c1 - c0 + 1) * ts)×\((r1 - r0 + 1) * ts)@\(c0 * ts),\(r0 * ts)"
-        }
-        return "changes \(framesChanged)/\(framesTotal) frames: " + top.joined(separator: " · ") + noRects
     }
 }

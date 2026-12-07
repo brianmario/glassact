@@ -1,41 +1,14 @@
 import Foundation
-import IOKit.ps
+import GlassActShare
 import ServiceManagement
-import SystemConfiguration
-import dnssd
 
-/// How this Mac introduces itself: its names, and (optionally) a Bonjour
-/// announcement so viewers on the local network can list it instead of being
-/// told an address. The announcement is a convenience, never trust — viewers
-/// still pin the host key on first use, and the user here still approves
-/// each viewer by its verification code.
+/// App-level presence preferences (`visibleNearby`) and aliases to `HostSystemInfo`
+/// in `GlassActShare`.
 enum HostPresence {
-    /// Bonjour service type both apps agree on (also in each app's
-    /// NSBonjourServices, for local network privacy).
-    static let serviceType = "_glassact._udp"
-
-    /// "Alex's MacBook Pro" — what people call this Mac.
-    static var computerName: String {
-        (SCDynamicStoreCopyComputerName(nil, nil) as String?) ?? Host.current().localizedName ?? "This Mac"
-    }
-
-    /// "Alexs-MacBook-Pro.local" — the address a viewer dials.
-    static var localAddress: String {
-        if let name = SCDynamicStoreCopyLocalHostName(nil) as String?, !name.isEmpty {
-            return "\(name).local"
-        }
-        return ProcessInfo.processInfo.hostName
-    }
-
-    /// Laptops have an internal battery; viewers pick the matching symbol.
-    static var isLaptop: Bool {
-        guard let info = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
-              let list = IOPSCopyPowerSourcesList(info)?.takeRetainedValue() as? [CFTypeRef] else { return false }
-        return list.contains { source in
-            let desc = IOPSGetPowerSourceDescription(info, source)?.takeUnretainedValue() as? [String: Any]
-            return desc?[kIOPSTypeKey] as? String == kIOPSInternalBatteryType
-        }
-    }
+    static var serviceType: String { HostSystemInfo.serviceType }
+    static var computerName: String { HostSystemInfo.computerName }
+    static var localAddress: String { HostSystemInfo.localAddress }
+    static var isLaptop: Bool { HostSystemInfo.isLaptop }
 
     static let visibleKey = "glassact.host.visibleNearby"
 
@@ -44,38 +17,6 @@ enum HostPresence {
     static var visibleNearby: Bool {
         get { UserDefaults.standard.object(forKey: visibleKey) as? Bool ?? true }
         set { UserDefaults.standard.set(newValue, forKey: visibleKey) }
-    }
-}
-
-/// Registers `_glassact._udp` for the control port (main thread). Separate from
-/// the QUIC listener on purpose: advertising never touches the transport.
-final class NearbyAdvertiser {
-    private var ref: DNSServiceRef?
-
-    func start(port: UInt16) {
-        guard ref == nil else { return }
-        // TXT: where to dial (the service name is the computer name, which
-        // isn't an address) and what kind of Mac to draw.
-        var txt: [UInt8] = []
-        for entry in ["host=\(HostPresence.localAddress)", "port=\(port)",
-                      "kind=\(HostPresence.isLaptop ? "laptop" : "desktop")", "v=1"] {
-            let bytes = Array(entry.utf8.prefix(255))
-            txt.append(UInt8(bytes.count))
-            txt += bytes
-        }
-        var newRef: DNSServiceRef?
-        let err = txt.withUnsafeBytes { buf in
-            DNSServiceRegister(&newRef, 0, 0, nil, HostPresence.serviceType, nil, nil,
-                               port.bigEndian, UInt16(buf.count), buf.baseAddress, nil, nil)
-        }
-        guard err == kDNSServiceErr_NoError, let newRef else { return }
-        DNSServiceSetDispatchQueue(newRef, .main)
-        ref = newRef
-    }
-
-    func stop() {
-        if let ref { DNSServiceRefDeallocate(ref) }
-        ref = nil
     }
 }
 
