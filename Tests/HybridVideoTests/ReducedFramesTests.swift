@@ -3,7 +3,7 @@ import Foundation
 import GlassActAV1
 import GlassActAV1Decode
 import GlassActCore
-import GlassActHybridVideo
+@testable import GlassActHybridVideo
 import GlassActTestSupport
 import GlassActWire
 import Testing
@@ -107,5 +107,90 @@ extension HybridRegionEncoderTests {
         try #require(frames.count == 18)
         #expect(streams == 0 && reducedPictures == 0)
         #expect(frames.indices.filter { frames[$0].sync } == [0])
+    }
+
+    /// A sharp high-frequency picture (random pixels): half-size round-trip loses heavily so
+    /// content-softness reduced frames (`entersReduced(resampleMSE:)`) would never trigger; only
+    /// sustained Tier-2 compute overload (`entersReducedForCompute`) can enter half-size.
+    static func sharpPicture(width: Int, height: Int, seed: UInt64) -> [UInt8] {
+        var rng = SplitMix64(seed: seed)
+        var p = [UInt8](repeating: 255, count: width * height * 4)
+        for i in stride(from: 0, to: p.count, by: 4) {
+            let v = UInt8(rng.int(20..<236))
+            p[i] = v
+            p[i + 1] = v
+            p[i + 2] = v
+        }
+        return p
+    }
+
+    /// End-to-end compute-triggered reduced frames (§4.6): on a wide (`>= 2048`) region already in
+    /// Tier 2 whose inter work exceeds `computeEnterMS`, a run of sharp full-screen motion drops
+    /// to half size after 4 inter frames, holds Tier 2 while reduced (never stepping down on fast
+    /// half-size frames), returns to full size after 2 quiet frames, and decodes cleanly at the
+    /// region's full width. Setting `preferSharpness` suppresses the compute downgrade completely.
+    @Test func computeOverloadEntersHalfSizeHoldsTier2AndRespectsPreferSharpness() throws {
+        let (width, height) = (2048, 128)
+        let new = (0..<10).map { Self.sharpPicture(width: width, height: height, seed: 0xc0_de + UInt64($0)) }
+        let pictures = new + Array(repeating: new[9], count: 4)
+
+        func run(preferSharpness: Bool) throws -> (frames: [(data: [UInt8], sync: Bool, config: [UInt8]?)],
+                                                   streams: Int, reducedPictures: Int, endTier: Int) {
+            let engine = Engine()
+            let encoder = HybridRegionEncoder(callbackQueue: engine.queue)
+            encoder.fixedQindex = 120
+            let started = engine.queue.sync {
+                encoder.start(width: width, height: height) { data, sync, config in
+                    engine.frames.append((data, sync, config))
+                    engine.delivered.signal()
+                }
+            }
+            try #require(started)
+            engine.queue.sync {
+                encoder.setReducedFrames(true)
+                encoder.setPreferSharpness(preferSharpness)
+                encoder.configurePoliciesForTesting { effort, reduced in
+                    // Seed Tier 2 at 60 ms with hold already active and set a low test threshold
+                    // so fast Apple-silicon CI Macs deterministically exercise the Tier-2 compute trigger.
+                    effort.observeKey(milliseconds: 300, superblocks: 2000, now: 0)
+                    effort.observeSubstantialInter(milliseconds: 60, codedShare: 1.0, now: 0.1)
+                    reduced.computeEnterMS = 0.01
+                }
+            }
+            for (i, p) in pictures.enumerated() {
+                engine.queue.sync { p.withUnsafeBytes { encoder.encode(bgra: $0, forceSync: false, timeUS: UInt64(i) * 16_667) } }
+                #expect(engine.delivered.wait(timeout: .now() + 20) == .success, "picture \(i) didn't come out")
+                let deadline = Date().addingTimeInterval(20)
+                while engine.queue.sync(execute: { encoder.measuringMargin }), Date() < deadline { usleep(1000) }
+            }
+            let (streams, reducedPictures, endTier) = engine.queue.sync {
+                (encoder.reducedStreams, encoder.reducedPictures, encoder.adaptiveEffortTier)
+            }
+            engine.queue.sync { encoder.stop() }
+            return (engine.queue.sync { engine.frames }, streams, reducedPictures, endTier)
+        }
+
+        let overloaded = try run(preferSharpness: false)
+        try #require(overloaded.frames.count == pictures.count && overloaded.frames.allSatisfy { !$0.data.isEmpty })
+        #expect(overloaded.streams == 1, "expected 1 compute-triggered half-size stream, got \(overloaded.streams)")
+        #expect((5...8).contains(overloaded.reducedPictures), "expected reduced pictures during motion run, got \(overloaded.reducedPictures)")
+        #expect(overloaded.endTier == 2, "must stay at Tier 2 during/after reduced frames (got \(overloaded.endTier))")
+        let keys = overloaded.frames.indices.filter { overloaded.frames[$0].sync }
+        #expect(keys.count == 3 && keys.first == 0, "expected 3 key frames (start, enter reduced, exit reduced), got \(keys)")
+        let config = try #require(overloaded.frames[0].config)
+        let own = OwnAV1RegionDecoder(threads: 2)
+        try #require(own.start(codec: VideoCodec.av1, config: config, width: width, height: height))
+        for (i, f) in overloaded.frames.enumerated() {
+            var stride = 0
+            #expect(own.decode(f.data, sync: f.sync) { _, s in stride = s }, "decoder failed on frame \(i)")
+            #expect(stride == width * 4, "frame \(i) decoded at wrong stride \(stride)")
+        }
+        own.stop()
+
+        let sharp = try run(preferSharpness: true)
+        try #require(sharp.frames.count == pictures.count)
+        #expect(sharp.streams == 0 && sharp.reducedPictures == 0,
+                "preferSharpness must suppress compute-triggered reduced frames (streams \(sharp.streams), pictures \(sharp.reducedPictures))")
+        #expect(sharp.frames.indices.filter { sharp.frames[$0].sync } == [0])
     }
 }

@@ -143,4 +143,55 @@ import Testing
         tiny.seed(from: slow, previousPixels: 3682 * 2380, newPixels: 640 * 480, now: 5.0)
         #expect(tiny.tier == 0)
     }
+
+    @Test func partialWindowNeverTriggersPrematureTierRecovery() {
+        var p = AdaptiveEffortPolicy()
+        p.observeKey(milliseconds: 245, superblocks: 2204, now: 0)
+        #expect(p.tier == 2, "M1 3682×2380 keyframe (245 ms / 2204 SBs = 0.111 ms/SB) steps straight to Tier 2")
+        // 12 consecutive 25 % partial-window frames taking 15 ms after the 5 s hold:
+        // projected full-frame cost is 60 ms >> 20 ms, so Tier 2 must hold.
+        for i in 0..<12 {
+            p.observe(key: false, superblocks: 1150, codedShare: 0.25,
+                      timing: timing(analysis: 0.015, closedLoop: 0.006, filters: 0.001, writer: 0.002),
+                      now: 6.0 + Double(i) * 0.05)
+        }
+        #expect(p.tier == 2, "partial-window updates must not trick a slow GPU into dropping out of Tier 2")
+        // Genuine full-screen fast frames (90 % coded share taking 14 ms) DO recover after 8 frames.
+        for i in 0..<8 {
+            p.observe(key: false, superblocks: 1150, codedShare: 0.90,
+                      timing: timing(analysis: 0.014, closedLoop: 0.006, filters: 0.001, writer: 0.002),
+                      now: 10.0 + Double(i) * 0.05)
+        }
+        #expect(p.tier == 1)
+    }
+
+    @Test func serialLatencyEscalatesBalancedGpuCpuToTier2() {
+        var p = AdaptiveEffortPolicy()
+        p.observeKey(milliseconds: 150, superblocks: 1150, now: 0)
+        #expect(p.tier == 1)
+        // Balanced 38 ms GPU + 38 ms CPU + 4 ms writer = 80 ms serial (each stage < 42 ms alone):
+        // serialLatencyWeight (0.60 × 80 = 48 ms ≥ 42 ms) escalates to Tier 2 in 2 frames.
+        p.observe(key: false, superblocks: 2204, codedShare: 0.90,
+                  timing: timing(analysis: 0.036, closedLoop: 0.036, filters: 0.002, filtersGPU: 0.002, writer: 0.004),
+                  now: 0.1)
+        p.observe(key: false, superblocks: 2204, codedShare: 0.90,
+                  timing: timing(analysis: 0.036, closedLoop: 0.036, filters: 0.002, filtersGPU: 0.002, writer: 0.004),
+                  now: 0.2)
+        #expect(p.tier == 2)
+    }
+
+    @Test func reducedStreamFramesNeverStepDownTier() {
+        var p = AdaptiveEffortPolicy()
+        p.observeKey(milliseconds: 245, superblocks: 2204, now: 0)
+        #expect(p.tier == 2)
+        // Half-size reduced frames run fast (~12 ms), but `allowRecovery: false` keeps Tier 2
+        // intact so returning to full resolution does not drop back to Tier 1/0.
+        for i in 0..<12 {
+            p.observe(key: false, superblocks: 551, codedShare: 0.95,
+                      timing: timing(analysis: 0.012, closedLoop: 0.006, filters: 0.001, writer: 0.001),
+                      allowRecovery: false,
+                      now: 6.0 + Double(i) * 0.05)
+        }
+        #expect(p.tier == 2)
+    }
 }

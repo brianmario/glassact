@@ -341,6 +341,7 @@ the numbers and the reasoning.
 | The motion search seeded with the picture before's: in a mostly-new picture after a mostly-new picture, where the picture before searched a 16×16, a ±4 window around its whole-sample best and no motion's ±2 instead of ±8 (`AV1HybridEncoder.motionSeed`, `k_me_seed`) | kept, on; seed ±2 with no motion ±4 (half the bytes gain), seed ±4 with no motion ±4 (0.38 ms), every inter frame seeded (screens unchanged anyway), a zero best seeding and the seed in the inter gate not | 5K q36 motion search: video 5.39 → 4.81 ms, maps 5.60 → 5.30, movie 4.33 → 4.48; BD-rate (q20–44): video −5.4 %, movie −0.5 %, maps −13.0 %, app-switch, tabs, windows, ide, images-scroll and typing the same streams, the four-trace rotation −41 B (the same PSNR); at a fixed q video −0.17 to −0.20 dB; video 57.0 → 58.4–58.9 inter frames a second | [entry](#metal-av1-the-motion-search-seeded-with-the-picture-befores-2026-11-20) |
 | Glass Act's decoder scales reduced frames up itself (`rust/av1` `upscale`, `av1g_upscaler`: Lanczos-5 on the planes, then the full-size conversion), and offers `videoReducedFrames` | kept | a 5K inter frame, M4 Pro: reduced 8.7 ms against 14 at full size (was 26 with vImage's HQ on the BGRA), 15.5 against 28 on 4 threads; x86_64 under Rosetta ~39 against ~80; PSNR at or above vImage's HQ on video and text (+0.006 to +0.018 dB; Lanczos-3 −0.17 on text, rejected) | [entry](#glass-acts-decoder-scales-reduced-frames-up-itself-2026-11-20) |
 | Adaptive AV1 effort (`AdaptiveEffortPolicy`, `EffortProfile.fast` / `.fastest`), dynamic `maxPendingFrames` (3 → 2 → 1), Rust pool `QOS_CLASS_USER_INTERACTIVE` + P-core tile sizing, parallel `compileKernels(includeGeneral: false)` + lazy `k_recon` | kept (fast GPUs stay at Tier 0, bit-identical; `0x1240` on Tier 2 key frames / frame-1 rejected after `scroll-win` IntraBC loss, kept `0x1248`) | M4 Pro `av1seq` (`q36`, `tiles 3x0`): Tier 0 5K `video` digest `5818bb314e7cbefe` unchanged; `W=3682` (`< 2400` SBs) `video` **57.6 → 115.3 / 121.2 fps** (**2.00–2.10×**, GPU 23.1 → 9.2 / 9.0 ms), keyframe **45.1 → 21.8 / 17.8 ms (2.07–2.53×)**; `W=1840` (`< 900` SBs) `video` **177.7 → 309.7 / 305.2 fps** (**1.74×**), keyframe **21.8 → 11.0 / 9.2 ms (1.98–2.37×)**; `photos` 89.6 → 122.0 / 127.4 fps (same / −10.9 % B); `scroll-win` 180.0 → 241.0 / 236.5 fps (GPU 5.3 → 1.6 ms); `maps` 104.5 → 141.4 / 143.7 fps (−4.1 / −12.4 % B); live prep pipelines 96 serial `.utility` → 70 parallel `.userInitiated` | [entry](#adaptive-av1-effort-tiers-rust-p-core-qossizing-dynamic-pending-frames-and-parallel-kernel-prep-2026-12-06) |
+| AV1 inter-frame interval/link burst cap (`HybridRateController`), clean-ramp `VideoRateController.queueLimitBytes`, `AdaptiveEffortPolicy` projected-full recovery & serial-latency escalation, and compute-triggered half-size reduced frames (`ReducedFramesPolicy.entersReducedForCompute`) | kept (tuned `interLinkUS` from 65 → 85 ms + clamped debt-correction step to avoid over-tightening 12 Mbit `photos` flips) | 5K `photos` 3 Mbit loop (`--video hybrid`): **140 → 146 frames (+4.3 %)**, backlog skips **49 → 42**, video **3.86 → 3.53 MB (−8.5 %)**, **g2g p95 787 → 721 ms (−66 ms)**; `images-scroll` 6 Mbit: **300 frames**, g2g p95 333 → 331 ms, PSNR 37.69 → **37.75 dB** (qindex p50 141 → 136); `photos` 12 Mbit: 266 → 262 frames, queue p95 **252 → 246 ms**, PSNR 41.37 → 41.26 dB (SSIM 0.9838 → 0.9836); Tier 0 5K `video` `av1seq` digest `5818bb314e7cbefe` unchanged; closed-loop 2944×1600 / 12.53 Mbit unit rig eliminates 2–3 fps post-skip spiral | [entry](#av1-post-skip-rate-cap-adaptive-effort-timing-and-compute-triggered-reduced-frames-2026-12-07) |
 
 **Rate control and transport**
 
@@ -416,6 +417,34 @@ answered; each result stays in the log.
 Newest first. Entries keep the names and numbers of their day: a later
 entry may supersede an earlier one, and the decisions table above says
 which.
+
+### AV1 post-skip rate cap, adaptive effort timing, and compute-triggered reduced frames (2026-12-07)
+
+Diagnosed from the remaining video-path stalls in the live `26.12.5` base M1 iMac capture (`Nicoles-iMac-3.local`, `2900×1578` and `3682×2380`):
+1. **Post-skip super-frame oscillation (`2–3 fps` on `2900×1578`, `vlink 12.53 Mbps`, `vcap 10.65 Mbps`, `netq 1 ms`):** `HybridRateController` folded raw inter-frame gaps (`dtUS` up to 1 s) into `intervalUS` and `correction` without capping single inter frames against `vcap`, so a send-gate skip stretch handed the next full-screen inter frame a 350+ ms budget (`qindex 40`, ~125–150 KB) — immediately exceeding `VideoRateController.queueLimitBytes` (94 KB) and re-triggering `.backlog`/`.pacing` skips (`vskips 26–27`, `vpace 7–15`). Independently, `VideoRateController.queueLimitBytes` stayed fixed at `initialQueueBytes` (64 KB) while `rate == 0` even after the clean `startupCap` ramp proved 10–20 Mbps headroom.
+2. **Adaptive effort mistiming on base M1:** `AdaptiveEffortPolicy` allowed partial-window inter frames (25 % coded taking 15 ms = 60 ms full-screen projected) to count toward Tier 2 → Tier 1 recovery, ignored balanced GPU+CPU serial latency (~38 ms GPU + 38 ms CPU = 76 ms `venc` stuck in Tier 1), and held `keyTier2MS` at 260 ms (just above M1's ~245 ms internal `3682×2380` key frame).
+3. **Sustained Tier-2 compute overload at Retina/4K/5K:** Even in Tier 2, full-screen `3682×2380` motion on a base M1 ran `66–94 ms/frame` (`11–15 fps`), while `ReducedFramesPolicy` only downscaled soft upscaled video (`marginDB >= 5 dB`).
+
+**Changes:**
+- **`HybridRateController`:** Clamped `intervalUS` EMA and debt-correction step to `maxInterIntervalUS = 100 ms` (still draining `debtBits` over the full `dtUS`) and capped single inter-frame targets at `interLinkUS = 85 ms` of `linkBitsPerSecond` (`vcap`, ≈ 72 ms of `vlink`; `65 ms` was tested first and dropped 12 Mbit `photos` PSNR by −0.26 dB on lone post-pause switches, whereas `85 ms` + clamped correction recovered PSNR to within 0.11 dB while improving 3 Mbit `photos` further).
+- **`VideoRateController.queueLimitBytes`:** Scales with `startupCap` once the clean ramp proves headroom above `initialQueueBytes` (64 KB at 3 Mbps → up to 150 KB uncapped at 20 Mbps).
+- **`AdaptiveEffortPolicy`:** Added `serialLatencyWeight = 0.60`, lowered `keyTier2MS` 260 → 220 ms (`keyTier2MSPerSB` 0.110 → 0.105), required full-frame projected work (`workMS / max(0.20, codedShare)`) to clear the recovery bar, and added `allowRecovery: false` (plus skipping `Shared.rememberEffort`) while coding reduced-size frames.
+- **`ReducedFramesPolicy` & `HybridRegionEncoder`:** Added `entersReducedForCompute(effortTier:interWorkMS:regionWidth:preferSharpness:)` (Tier ≥ 2, `interWorkMS >= 45 ms`, `width >= 2048`, `run > 3`, suppressed when `preferSharpness` / tighter `maxFrameQP` is active; wired via `VideoRegionEncoder.setPreferSharpness(_:)`), snapping back to full size once `leavesReduced` (`quiet >= 2`) fires.
+
+**Before / after (`glassact-bench`, Apple M4 Pro, Release, 5120×2880 `.scap` traces, `--mode loop --video hybrid --frames 300 --link-buffer-ms 500`):**
+
+| trace & link | metric | before | after | delta |
+|---|---|---:|---:|---:|
+| `photos` (3 Mbit, 30–40 ms) | frames / video bytes | 140 / 3.86 MB | **146 / 3.53 MB** | **+4.3 % frames / −8.5 % B** |
+| `photos` (3 Mbit, 30–40 ms) | skips (backlog/pacing) / g2g p95 | 49/93 / 787 ms | **42/94 / 721 ms** | **−7 backlog / −66 ms p95** |
+| `photos` (3 Mbit, 30–40 ms) | PSNR / SSIM | 38.17 dB / 0.9728 | 38.06 dB / 0.9723 | −0.11 dB / −0.0005 |
+| `images-scroll` (6 Mbit, 20–40 ms) | frames / skips / g2g p95 | 300 / 0/0 / 333 ms | **300 / 0/0 / 331 ms** | **−2 ms p95** |
+| `images-scroll` (6 Mbit, 20–40 ms) | qindex p50 / PSNR / SSIM | 141 / 37.69 dB / 0.9707 | **136 / 37.75 dB / 0.9709** | **+0.06 dB** |
+| `photos` (12 Mbit, 15–35 ms) | frames / video bytes / queue p95 | 266 / 10.70 MB / 252 ms | 262 / **10.50 MB / 246 ms** | −1.5 % frames / **−6 ms queue** |
+| `photos` (12 Mbit, 15–35 ms) | g2g p95 / PSNR / SSIM | 210 ms / 41.37 dB / 0.9838 | 210 ms / 41.26 dB / 0.9836 | −0.11 dB / −0.0002 |
+| `video` (12 Mbit, 15–35 ms) | frames / g2g p50,p95 / PSNR | 103 / 255,686 ms / 37.07 dB | 103 / 255,686 ms / 37.05 dB | unchanged (pinned at `maxQindex 168`) |
+
+Tier 0 `av1seq` 5K `video` (`--skip 220 --frames 30 --q 36 --tiles 3x0 --inter --no-planes --digest`): stream digest **`5818bb314e7cbefe`** (unchanged, bit-identical).
 
 ### Bounded owed-tile draining, fresh-only scroll gating, and empty-rect static drain (2026-12-07)
 

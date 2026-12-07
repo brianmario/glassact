@@ -1,5 +1,6 @@
 import Foundation
 import GlassActAV1
+import GlassActCore
 @testable import GlassActHybridVideo
 import Testing
 
@@ -316,5 +317,103 @@ struct HybridRateControllerTests {
         // Smooth motion takes precedence over both.
         encoder.setSmoothMotion(true)
         #expect(encoder.aimedBitrate == 6_750_000 * encoder.smoothTargetPercent / 100)
+    }
+
+    /// After a long capture gap or send-gate skip stretch (e.g. 350 ms), `debtBits` drains over the
+    /// full gap, but `intervalUS` and `interLinkUS` cap the next single inter frame so it fits under
+    /// `VideoRateController.queueLimitBytes` (~60 ms of `vlink`) instead of dropping to `minQindex`
+    /// and emitting a super-frame that re-trips `vskips` into a 2–3 fps oscillation.
+    @Test func interFrameBudgetCapsPostSkipAndLinkBurst() {
+        let e = Encoder(a: log(1400)) // heavy full-screen 2944×1600 motion (~1150 SBs)
+        var c = HybridRateController(bitsPerSecond: 7_455_000) // 70 % of 10.65 Mbit/s vcap
+        c.linkBitsPerSecond = 10_650_000                       // 85 % of 12.53 Mbit/s vlink
+        c.minQindex = 40
+        c.maxQindex = 168
+
+        // Warm up the inter model at 30 fps so it knows the scene's bits/SB.
+        var t: UInt64 = 1_000_000
+        var pictures: [Picture] = [Picture(key: true, coded: 1150, timeUS: t)]
+        for _ in 0..<20 {
+            t += 33_333
+            pictures.append(Picture(coded: 1150, timeUS: t))
+        }
+        // Simulate 6 back-to-back 350 ms skip gaps (as during a 2–3 fps `vskips` spiral).
+        for _ in 0..<6 {
+            t += 350_000
+            pictures.append(Picture(coded: 1150, timeUS: t))
+        }
+        let frames = Self.run(&c, e, pictures, lag: 0)
+        let postSkip = frames.suffix(6)
+        // VideoRateController.queueLimitBytes at 12.53 Mbit/s = 94 KB (752,000 bits).
+        let queueLimitBits = 12_530_000.0 * 0.060
+        for f in postSkip {
+            #expect(f.qindex > c.minQindex, "must not drop to minQindex=40 after a 350 ms gap (got \(f.qindex))")
+            #expect(f.bits <= queueLimitBits * 1.15,
+                    "post-skip inter frame (\(Int(f.bits / 8)) B) must stay near/under 60 ms send-gate limit (\(Int(queueLimitBits / 8)) B)")
+        }
+    }
+
+    /// Closed-loop simulation of `HybridRateController` feeding `VideoRateController` over a
+    /// 12.53 Mbit/s link (`vcap = 10.65 Mbit/s`, `queueLimitBytes = 94 KB`) on heavy 2944×1600
+    /// (`1,150` SBs) full-screen motion: with the interval/link cap, a transient backlog skip
+    /// recovers cleanly at smooth fps instead of oscillating into 150 KB `qindex = 40` super-frames
+    /// at 2–3 fps.
+    @Test func closedLoopAvoidsPostSkipTwoFpsSpiral() {
+        let e = Encoder(a: log(1400))
+        let linkBytesPerSec = 12_530_000 / 8 // 1,566,250 B/s
+        var gate = VideoRateController()
+        // Seed the gate at 12.53 Mbit/s measured rate with empty backlog.
+        var t: UInt64 = 1_000_000
+        gate.observe(nowUS: t, backlogBytes: 10_000, networkQueueUS: 1_000)
+        for _ in 0..<20 {
+            t += 16_667
+            gate.noteHanded(linkBytesPerSec / 60)
+            gate.observe(nowUS: t, backlogBytes: 10_000, networkQueueUS: 1_000)
+        }
+        let vcap = gate.bitrateCap ?? 10_650_000
+        var c = HybridRateController(bitsPerSecond: vcap * 70 / 100)
+        c.linkBitsPerSecond = vcap
+        c.minQindex = 40
+        c.maxQindex = 168
+
+        // Warm up model and send an initial key frame + a large backlog bump to trigger skips.
+        var backlog = 0
+        var delivered = 0
+        var postSkipMinQ = 255
+        var maxInterBytes = 0
+        var lastTickUS = t
+
+        for i in 0..<90 { // 3 s at 30 Hz
+            t += 33_333
+            let dt = t - lastTickUS
+            lastTickUS = t
+            backlog = max(0, backlog - Int(UInt64(linkBytesPerSec) * dt / 1_000_000))
+            gate.observe(nowUS: t, backlogBytes: backlog, networkQueueUS: 1_000)
+            if i == 15 {
+                // Inject a 250 KB burst into the transport backlog to force a skip stretch.
+                backlog += 250_000
+                gate.noteHanded(250_000)
+                continue
+            }
+            guard gate.allowsFrame(backlogBytes: backlog) else { continue }
+            let isKey = i == 0
+            let q = c.decide(key: isKey, coded: 1150, fast: !isKey, timeUS: t)
+            let d = c.inFlight.last!
+            let bytes = Int((e.bits(key: isKey, fast: d.fast, coded: 1150, finalQindex: d.finalQindex) / 8).rounded())
+            c.wrote(bytes: bytes)
+            backlog += bytes
+            gate.noteHanded(bytes)
+            if i > 15 {
+                delivered += 1
+                postSkipMinQ = min(postSkipMinQ, q)
+                maxInterBytes = max(maxInterBytes, bytes)
+            }
+        }
+        // Over the 2.5 s after the injected skip stretch (74 ticks), must sustain high frame rate
+        // rather than locking at 2–3 fps (5–8 frames), never drop to minQindex=40, and keep inter
+        // frames well below burstUS (~156 KB).
+        #expect(delivered >= 40, "expected smooth post-skip delivery (got \(delivered) frames in 2.5 s)")
+        #expect(postSkipMinQ > c.minQindex, "must not drop to minQindex=40 after skips (got \(postSkipMinQ))")
+        #expect(maxInterBytes <= 120_000, "inter frame burst (\(maxInterBytes) B) must stay bounded")
     }
 }

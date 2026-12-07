@@ -326,8 +326,16 @@ public struct VideoRateController: Sendable {
     }
 
     public var queueLimitBytes: Int {
-        rate == 0 ? Self.initialQueueBytes
-            : max(Self.minQueueBytes, rate * Self.targetQueueUS / 1_000_000)
+        if rate > 0 {
+            return max(Self.minQueueBytes, rate * Self.targetQueueUS / 1_000_000)
+        }
+        // Start at `initialQueueBytes` (64 KB) while `startupCap` is still low,
+        // so a thin link never piles up startup lag; once the clean startup ramp
+        // proves higher headroom (> 8.7 Mbit/s, up to uncapped 20 Mbit/s), scale
+        // to `targetQueueUS` of that proven ramp rate so 70–120 KB full-screen
+        // frames on fast Wi-Fi/LAN don't trigger false `.backlog` skips.
+        let rampBytesPerSec = (startupCap ?? Self.maxRate * 8) / 8
+        return max(Self.initialQueueBytes, rampBytesPerSec * Self.targetQueueUS / 1_000_000)
     }
 
     /// Encoder average-bitrate cap in bits/s: from the measured rate, else

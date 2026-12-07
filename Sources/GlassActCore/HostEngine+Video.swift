@@ -162,6 +162,7 @@ extension HostEngine {
         encoder.setBitrateCap(videoRate.bitrateCap)
         if let qp = regionMaxFrameQP { encoder.setMaxFrameQP(qp) }
         if smoothFloor { encoder.setSmoothMotion(true) }
+        if policyPreferSharpness { encoder.setPreferSharpness(true) }
         encoder.setReducedFrames(reducedFramesNegotiated && codec == VideoCodec.av1)
         regionStartSent = false
         regionFrameSeq = 0
@@ -791,6 +792,7 @@ extension HostEngine {
         if !preferSharpness { sharpHealthyStreak = 0; sharpHealthyNeeded = Self.sharpHealthyWindowsMin }
         policyPreferSmoothness = preferSmoothness && !preferSharpness
         updateSmoothFloor()
+        regionEncoder?.setPreferSharpness(preferSharpness)
         regionEncoder?.setQualityLevel(effectiveQualityLevel)
     }
 

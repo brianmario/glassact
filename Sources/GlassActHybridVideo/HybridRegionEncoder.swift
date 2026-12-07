@@ -133,6 +133,7 @@ public final class HybridRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
     private var bitrateCap: Int?
     private var maxFrameQP = VTHEVCRegionEncoder.defaultMaxFrameQP
     private var smoothMotion = false
+    private var preferSharpness = false
     // `rateLock`: the controller, and the frames' submit times
     private let rateLock = NSLock()
     private var rate = HybridRateController(bitsPerSecond: 8_000_000)
@@ -217,7 +218,10 @@ public final class HybridRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
         let (w, h) = (width, height)
         let (cw, ch) = chroma444 ? (w, h) : (w / 2, h / 2)
         // reduced frames: a run that ended goes back to the region's size (a new stream)
-        let policy = reducedAllowed && !chroma444 ? rateLock.withLock { reducedPolicy } : nil
+        let (policy, effortSnapshot): (ReducedFramesPolicy?, AdaptiveEffortPolicy?) =
+            reducedAllowed && !chroma444
+            ? rateLock.withLock { (reducedPolicy, effortPolicy) }
+            : (nil, nil)
         var reduceNow = policy != nil && codedWidth != w
         if let policy, reduceNow, policy.leavesReduced { reduceNow = false }
         // (every sample is the conversion's)
@@ -240,9 +244,17 @@ public final class HybridRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
             deliverNothing()
             return
         }
-        // reduced frames: a run long enough, whose content loses less to the half-size round trip
-        // than to its coding, goes to half size (a new stream)
-        if let policy, !reduceNow, policy.wantsMargin {
+        // reduced frames: either sustained compute overload at the fastest effort tier
+        // (4× fewer superblocks on slower GPUs, snapping back when motion pauses) or a
+        // soft-video run whose half-size round trip loses less than its coding.
+        if let policy, !reduceNow,
+           let effort = effortSnapshot, adaptsEffort,
+           policy.entersReducedForCompute(effortTier: effort.tier,
+                                          interWorkMS: effort.interWorkMS,
+                                          regionWidth: w,
+                                          preferSharpness: preferSharpness || maxFrameQP < VTHEVCRegionEncoder.defaultMaxFrameQP) {
+            reduceNow = true
+        } else if let policy, !reduceNow, policy.wantsMargin {
             // (measured off this queue, every `marginEvery` pictures of a run: the last one's
             // result decides)
             let measured = rateLock.withLock { () -> Double? in defer { roundTripMSE = nil }; return roundTripMSE }
@@ -356,6 +368,10 @@ public final class HybridRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
         applyRate()
     }
 
+    public func setPreferSharpness(_ on: Bool) {
+        preferSharpness = on
+    }
+
     /// Three frames may wait on fast Macs (BENCHMARKS "three frames waiting"); drops to 2 or 1
     /// dynamically (`AdaptiveEffortPolicy`) when the encoder falls behind real time so slow GPUs
     /// don't pile up 150–300 ms of extra queue lag.
@@ -368,6 +384,11 @@ public final class HybridRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
     public var adaptiveEffortTier: Int {
         guard adaptsEffort else { return 0 }
         return rateLock.withLock { effortPolicy.tier }
+    }
+
+    /// Test hook: configure effort and reduced-frames policies atomically under `rateLock`.
+    func configurePoliciesForTesting(_ body: (inout AdaptiveEffortPolicy, inout ReducedFramesPolicy) -> Void) {
+        rateLock.withLock { body(&effortPolicy, &reducedPolicy) }
     }
 
     public func stop() {
@@ -504,11 +525,16 @@ public final class HybridRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
                 if epoch == self.streamEpoch {
                     let t = frame.timing
                     let codedShare = max(0, 1 - t.copied - t.copiedGolden)
+                    let isReduced = reducedPolicy.reduced
                     reducedPolicy.wrote(key: key, codedShare: codedShare, lumaMSE: t.lumaMSE)
                     if adaptsEffort {
                         effortPolicy.observe(key: key, superblocks: streamSuperblocks, codedShare: codedShare,
-                                             timing: t, now: now)
-                        snap = (effortPolicy, streamPixels)
+                                             timing: t, allowRecovery: !isReduced, now: now)
+                        // Persist only full-size snapshots: half-size frames run ~4× faster
+                        // and must not overwrite the full-size GPU speed memory.
+                        if !isReduced {
+                            snap = (effortPolicy, streamPixels)
+                        }
                     }
                 }
                 let t0 = submitted.isEmpty ? now : submitted.removeFirst()
