@@ -150,4 +150,30 @@ import Testing
         state.resetCapture(clearLiveTransport: true)
         #expect(state.liveTransportID == nil)
     }
+
+    @Test func snapshotMappingScaleMeasuresDisplayWidthAndPreservesWindowScale() {
+        var snap = CaptureScopeState.Snapshot(
+            singleWindowID: 0,
+            contentOrigin: CGPoint(x: 100, y: 50),
+            pixelScale: 2.0,
+            captureWidth: 2880,
+            captureHeight: 1800
+        )
+        var probedPoint: CGPoint?
+        // Full display: uses live display width (e.g. lock-screen 2560 pt -> 2880/2560 = 1.125).
+        let liveScale = snap.mappingScale { pt in
+            probedPoint = pt
+            return 2560
+        }
+        let expectedScale: CGFloat = 2880.0 / 2560.0
+        #expect(probedPoint == CGPoint(x: 101, y: 51))
+        #expect(liveScale == expectedScale)
+
+        // Zero width falls back to stored pixelScale.
+        #expect(snap.mappingScale { _ in 0 } == 2.0)
+
+        // Single-window capture always uses stored pixelScale.
+        snap.singleWindowID = 42
+        #expect(snap.mappingScale { _ in 2560 } == 2.0)
+    }
 }

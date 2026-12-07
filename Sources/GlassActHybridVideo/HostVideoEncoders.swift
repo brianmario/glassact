@@ -87,3 +87,33 @@ public struct HostVideoEncoders {
         }
     }
 }
+
+public extension HostVideoEncoderSuite {
+    /// Glass Act's default Host video encoder suite (§4.6): hardware HEVC, plus Glass Act's
+    /// hybrid Metal+Rust AV1 encoder where supported (macOS 14.4+, Apple-silicon GPU).
+    static func glassAct(av1: HostVideoEncoders.AV1 = .glassAct) -> HostVideoEncoderSuite {
+        glassAct(av1: av1, glassActAvailable: HostVideoEncoders.glassActAvailable)
+    }
+
+    /// With availability given (tests).
+    static func glassAct(av1: HostVideoEncoders.AV1, glassActAvailable: Bool) -> HostVideoEncoderSuite {
+        let resolved = HostVideoEncoders.resolve(choice: av1, glassActAvailable: glassActAvailable)
+        let preference = resolved == .none ? [VideoCodec.hevc] : [VideoCodec.av1, VideoCodec.hevc]
+        let summary = resolved == .glassAct ? "AV1 (Glass Act) + HEVC" : "HEVC"
+        return HostVideoEncoderSuite(
+            preference: preference,
+            av1FromGlassAct: resolved == .glassAct,
+            summary: summary,
+            prepare: { done in
+                guard resolved == .glassAct else { return }
+                HostVideoEncoders.prepare(.glassAct) { ready in
+                    done(ready, HostVideoEncoders.glassActReadinessSummary)
+                }
+            },
+            make: { codec, queue in
+                HostVideoEncoders(choice: resolved, callbackQueue: queue, glassActAvailable: glassActAvailable)
+                    .encoder(forCodec: codec)
+            }
+        )
+    }
+}

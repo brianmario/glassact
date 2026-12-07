@@ -44,6 +44,11 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     /// elsewhere HEVC only.
     static let av1Encoder: HostVideoEncoders.AV1 = .glassAct
 
+    /// Active video encoder suite (`HostVideoEncoderSuite`), honoring `GLASSACT_TILE_ONLY`.
+    private let videoEncoders: HostVideoEncoderSuite = HostController.videoEnabled
+        ? .glassAct(av1: HostController.av1Encoder)
+        : .tileOnly
+
     var onStatus: (String) -> Void = { _ in }
 
     /// What the menu bar shows: a summary of the session, not the log.
@@ -174,21 +179,14 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     private var displayReapplyPending = false
     private var geometrySettled = false // one handshake geometry cycle per arm
     private var captureModified = false // display switched OR capture downscaled — restore on disconnect
-    private var mouseButtonsDown = 0 // bitmask (bit 0 L, 1 R, 2 other) — drag vs move
-    /// Keys this session pressed and hasn't released (encode queue).
-    private var keysDown: Set<Int> = []
-    /// The source of every key event the Host posts: a private one, with its
-    /// own key-state table, as macOS Screen Sharing's agent posts from. The
-    /// events are what a nil source gives (the keyboard type included), but
-    /// the Host's keys don't mix into the session's combined state.
-    private let keySource = CGEventSource(stateID: .privateState)
+    /// Input injector (`encodeQueue`-confined): tracks held keys/buttons and posts HID events.
+    private lazy var inputInjector = HostInputInjector(
+        ensureTrusted: { [weak self] in self?.ensureAccessibility() ?? false }
+    )
     /// Main-thread-only event source for `postUnlockPassword` so it never
-    /// races `keySource` (which `encodeQueue` uses for live input injection).
+    /// races `inputInjector`'s private source on `encodeQueue`.
     private let unlockKeySource = CGEventSource(stateID: .privateState)
-    /// The held press's click count: a double-click-drag selects by word.
-    private var heldClickState: Int64 = 1
     private var warnedNoAccessibility = false
-    private var loggedFirstInject = false // one-time "input works" log line
     // Single-window mode (main-thread). The viewer drives the pick: it asks
     // for the list (windowSelect 0), the host enumerates via SCShareableContent
     // (needs Screen Recording), the viewer picks (windowSelect id), and the host
@@ -215,10 +213,8 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         }
     }
     private var originalWindowFrame: CGRect?
-    // Clipboard sync
-    private var clipboardTimer: Timer?
-    private var lastClipboardHash = 0
-    private var clipboardChangeCount = -1
+    // Clipboard sync (main-thread)
+    private let clipboardBridge = HostClipboardBridge()
     private var pendingDisplayRestore: DispatchWorkItem? // main-thread
     /// main-thread: the viewer asked for a virtual display at its size
     /// (geoMode 4); the physical displays mirror it while it exists.
@@ -293,16 +289,11 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     private var lastFrame: CMSampleBuffer?
     private var lastCaptureUS: UInt64 = 0
     private var lastSyntheticTickUS: UInt64 = 0
-    // Cursor as metadata (encodeQueue-confined except where noted)
-    private var lastCursorX = Int.min
-    private var lastCursorY = Int.min
-    private var lastCursorVisible = false
+    // Cursor as metadata (`cursorPosition` on `encodeQueue`; `cursorImageTracker` on `main`)
+    private var cursorPosition = HostCursorPositionTracker()
     /// A UI tree read is running (encode queue).
     private var uiTreeBusy = false
-    private var cursorMetadataActive = false // showsCursor turned off + image timer running
-    private var cursorImageTimer: Timer? // main-thread
-    private var lastCursorImageHash = 0 // main-thread
-    private var lastCursorImageSend = Date.distantPast // main-thread
+    private let cursorImageTracker = HostCursorImageTracker()
     private var framesWithRects = 0 // encodeQueue-confined
     private var supersededFrames = 0 // encodeQueue-confined: slot drops whose rects were merged
     private var viewerConnectedUS: UInt64 = 0 // encodeQueue-confined: this connection's start
@@ -834,7 +825,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         } else {
             cancelPendingUnlock(replyState: UnlockState.notLocked)
             unlockCooldown.recordObservedUnlock()
-            clipboardChangeCount = NSPasteboard.general.changeCount
+            clipboardBridge.syncChangeCount()
             if viewerWantsDisplayList, let active = transport, isLiveSession(active),
                singleWindowID == 0, !isScreenLockedNow, !isSessionOffScreenNow {
                 sendDisplayList(for: active)
@@ -999,13 +990,11 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         }
         isListening = true
         // (Glass Act's AV1 encoder compiles its kernels once; before they have, regions use HEVC)
-        if Self.videoEnabled {
-            HostVideoEncoders.prepare(Self.av1Encoder) { [weak self] ready in
-                let detail = HostVideoEncoders.glassActReadinessSummary.map { " (\($0))" } ?? ""
-                DispatchQueue.main.async {
-                    self?.onStatus(ready ? "AV1: Glass Act's encoder ready\(detail)"
-                                   : "AV1: Glass Act's encoder didn't start (its kernels didn't compile) — video is HEVC only")
-                }
+        videoEncoders.prepare { [weak self] ready, summary in
+            let detail = summary.map { " (\($0))" } ?? ""
+            DispatchQueue.main.async {
+                self?.onStatus(ready ? "AV1: Glass Act's encoder ready\(detail)"
+                               : "AV1: Glass Act's encoder didn't start (its kernels didn't compile) — video is HEVC only")
             }
         }
         phase = .starting
@@ -1290,8 +1279,8 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         autoScaleRecoverHoldS = 60
         autoScaleRecovered = false
         encodeQueue.async { [weak self] in self?.autoScaleRecovery = nil }
-        clipboardTimer?.invalidate(); clipboardTimer = nil
-        cursorImageTimer?.invalidate(); cursorImageTimer = nil
+        clipboardBridge.stop()
+        cursorImageTracker.stop()
         restoreSharedWindowFrame()
         singleWindowID = 0
         savedDisplayFilter = nil
@@ -1358,8 +1347,8 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         autoScaleRecoverHoldS = 60
         autoScaleRecovered = false
         captureScope.setCaptureSize(width: 0, height: 0)
-        clipboardTimer?.invalidate(); clipboardTimer = nil
-        cursorImageTimer?.invalidate(); cursorImageTimer = nil
+        clipboardBridge.stop()
+        cursorImageTracker.stop()
         restoreSharedWindowFrame()
         singleWindowID = 0
         savedDisplayFilter = nil
@@ -1447,60 +1436,25 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     // MARK: - Clipboard sync (main thread)
 
     private func startClipboardSync(_ send: @escaping @Sendable (UInt8, [UInt8]) -> Void) {
-        clipboardChangeCount = NSPasteboard.general.changeCount
-        clipboardTimer?.invalidate()
-        clipboardTimer = Timer.scheduledTimer(withTimeInterval: 0.4, repeats: true) { [weak self] _ in
-            guard let self else { return }
-            guard !self.isScreenLockedNow, !self.isSessionOffScreenNow else { return }
-            let pb = NSPasteboard.general
-            guard pb.changeCount != self.clipboardChangeCount else { return }
-            self.clipboardChangeCount = pb.changeCount
-            // Not a password manager's concealed or one-time item (§13).
-            guard ClipboardSync.mayShare(types: pb.types?.map(\.rawValue) ?? []),
-                  let str = pb.string(forType: .string) else { return }
-            let bytes = Array(str.utf8)
-            var h = Hasher(); h.combine(bytes); let hash = h.finalize()
-            guard hash != self.lastClipboardHash else { return } // echo of an inbound apply
-            self.lastClipboardHash = hash
-            send(1, bytes)
-        }
+        clipboardBridge.start(
+            canSend: { [weak self] in
+                guard let self else { return false }
+                return !self.isScreenLockedNow && !self.isSessionOffScreenNow
+            },
+            send: send
+        )
     }
 
     private func applyInboundClipboard(_ format: UInt8, _ data: [UInt8]) {
-        guard format == 1, let str = String(bytes: data, encoding: .utf8) else { return }
-        var h = Hasher(); h.combine(data); let hash = h.finalize()
-        guard hash != lastClipboardHash else { return }
-        lastClipboardHash = hash
-        let pb = NSPasteboard.general
-        pb.clearContents()
-        pb.setString(str, forType: .string)
-        clipboardChangeCount = pb.changeCount // our own apply must not re-send
+        clipboardBridge.applyInbound(format: format, data: data)
     }
 
-    /// Inject a remote input event (engineQueue → CGEvent). Canvas pixels map
-    /// to a global display point via the same origin/scale the cursor uses.
-    /// Requires Accessibility (TCC): CGEventPost is silently ignored without
-    /// it, so we prompt once.
-    /// Canvas pixels per display point, for input, cursor reports and dirty
-    /// rects. Full-display capture: measured from the display's CURRENT
-    /// size every time — the configured scale assumes a display-mode switch
-    /// happened, and when macOS refuses one (at the lock screen) clicks
-    /// would land 78 % off (2.0 used where the native display needs 1.125).
-    /// Window capture: the stored scale (the window, not the display).
     private func mappingScale(for scope: CaptureScopeState.Snapshot) -> CGFloat {
-        guard scope.singleWindowID == 0, scope.captureWidth > 0 else { return scope.pixelScale }
-        var display = CGMainDisplayID()
-        var count: UInt32 = 0
-        let probe = CGPoint(x: scope.contentOrigin.x + 1, y: scope.contentOrigin.y + 1)
-        if CGGetDisplaysWithPoint(probe, 1, &display, &count) != .success || count == 0 {
-            display = CGMainDisplayID()
-        }
-        let w = CGDisplayBounds(display).width
-        return w > 0 ? CGFloat(scope.captureWidth) / w : scope.pixelScale
+        scope.mappingScale()
     }
 
     private var mappingScale: CGFloat {
-        mappingScale(for: captureScope.snapshot())
+        captureScope.snapshot().mappingScale()
     }
 
     /// The pixel size of the display a full-display session shares (its current mode's: a 5K
@@ -1526,92 +1480,36 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         // may only watch. A release of something it doesn't hold is input
         // like any other: it would end the person's own drag, or lift
         // their modifier.
-        let release = (kind == 3 && mouseButtonsDown & (1 << b) != 0) || (kind == 6 && keysDown.contains(canvasX))
+        let release = inputInjector.isReleaseOfHeldInput(kind: kind, canvasX: canvasX, button: b)
         if let denial = agentAccess.admit(transportID: transportID, agentInput: agentInput && !release) {
-            if kind != 1 { agentAudit.denied(Self.inputName(kind), denial.reason) }
+            if kind != 1 { agentAudit.denied(HostInputInjector.inputName(kind), denial.reason) }
             return
         }
         if agentInput && !release && (isScreenLockedNow || isSessionOffScreenNow) {
-            if kind != 1 { agentAudit.denied(Self.inputName(kind), "agents cannot send input while the screen is locked or off console") }
+            if kind != 1 {
+                agentAudit.denied(HostInputInjector.inputName(kind),
+                                  "agents cannot send input while the screen is locked or off console")
+            }
             return
         }
         if agentInput, kind == 2 || kind == 4 || kind == 5 || kind == 7 {
-            agentAudit.log("\(agentTag) \(Self.inputName(kind)) \(kind == 5 ? Self.auditKey(code: canvasX, flags: a) : "at \(canvasX),\(canvasY)")"
-                           + (kind == 2 ? " button \(b) count \(max(1, a))" : "") + (kind == 4 || kind == 7 ? " by \(a),\(b)" : ""))
-        }
-        guard ensureAccessibility() else { return }
-        if !loggedFirstInject {
-            loggedFirstInject = true
-            onStatus("remote input active (first event kind \(kind))")
+            agentAudit.log("\(agentTag) \(HostInputInjector.inputName(kind)) "
+                           + "\(kind == 5 ? HostInputInjector.auditKey(code: canvasX, flags: a) : "at \(canvasX),\(canvasY)")"
+                           + (kind == 2 ? " button \(b) count \(max(1, a))" : "")
+                           + (kind == 4 || kind == 7 ? " by \(a),\(b)" : ""))
         }
         let scope = captureScope.snapshot()
-        let scale = mappingScale(for: scope)
-        // (sharing a display, the pointer stays on it: a drag past the picture's edge
-        // doesn't land on a neighbouring screen the viewer can't see)
-        let (canvasX, canvasY) = scope.singleWindowID == 0
-            ? PointerInput.onPicture(kind: kind, x: canvasX, y: canvasY, width: scope.captureWidth, height: scope.captureHeight)
-            : (canvasX, canvasY)
-        let gx = scope.contentOrigin.x + CGFloat(canvasX) / scale
-        let gy = scope.contentOrigin.y + CGFloat(canvasY) / scale
-        let pt = CGPoint(x: gx, y: gy)
-        switch kind {
-        case 1: // move (or drag if a button is held)
-            if mouseButtonsDown != 0 {
-                let (type, button) = draggedTypeForHeldButton()
-                post(mouse: type, at: pt, button: button, clickState: heldClickState)
-            } else {
-                post(mouse: .mouseMoved, at: pt, button: .left)
+        let scale = scope.mappingScale()
+        inputInjector.inject(
+            kind: kind, canvasX: canvasX, canvasY: canvasY, a: a, b: b,
+            scope: scope, mappingScale: scale,
+            onFirstInject: { [weak self] firstKind in
+                self?.onStatus("remote input active (first event kind \(firstKind))")
+            },
+            onTextFocusPoke: { [weak self] in
+                self?.textFocusWatch.poke()
             }
-        case 2, 3: // down / up
-            let button: CGMouseButton = b == 1 ? .right : (b == 2 ? .center : .left)
-            let bit = 1 << b
-            if kind == 2 { mouseButtonsDown |= bit } else { mouseButtonsDown &= ~bit }
-            if kind == 3 { textFocusWatch.poke() }
-            let type: CGEventType
-            switch (kind, button) {
-            case (2, .left): type = .leftMouseDown
-            case (3, .left): type = .leftMouseUp
-            case (2, .right): type = .rightMouseDown
-            case (3, .right): type = .rightMouseUp
-            case (2, _): type = .otherMouseDown
-            default: type = .otherMouseUp
-            }
-            // The viewer's click count (0 is read as 1): a double-click is
-            // two downs/ups with click state 1 then 2 — stamped 1 every
-            // time, apps would see only single clicks.
-            let clickState = Int64(max(1, min(a, 32)))
-            if kind == 2 { heldClickState = clickState }
-            post(mouse: type, at: pt, button: button, clickState: clickState)
-        case 4, 7: // scroll: 4 = lines (wheel mouse), 7 = points (trackpad)
-            if let ev = CGEvent(scrollWheelEvent2Source: nil, units: kind == 7 ? .pixel : .line,
-                                wheelCount: 2, wheel1: Int32(b), wheel2: Int32(a), wheel3: 0) {
-                ev.post(tap: .cghidEventTap)
-            }
-        case 5, 6: // key down / up
-            // A down for a key already down is the Viewer's key repeat: mark it
-            // one, as a keyboard's repeats are (and Screen Sharing's), so apps
-            // and VMs don't read it as a fresh press.
-            let repeated = kind == 5 && keysDown.contains(canvasX)
-            if kind == 5 { keysDown.insert(canvasX) } else { keysDown.remove(canvasX); textFocusWatch.poke() }
-            if let ev = CGEvent(keyboardEventSource: keySource, virtualKey: CGKeyCode(canvasX),
-                                keyDown: kind == 5) {
-                if repeated { ev.setIntegerValueField(.keyboardEventAutorepeat, value: 1) }
-                // Keep the flags a key carries itself (numeric pad and
-                // function on arrows and the like), which an agent's flags
-                // may leave out; replacing them made a ← unlike a real one.
-                // Not for modifier keys (54–63): fn's own flag would keep fn
-                // held through its key-up.
-                let own = (54...63).contains(canvasX) ? []
-                    : ev.flags.intersection([.maskNumericPad, .maskSecondaryFn])
-                // And each held modifier's side, as a keyboard's events carry
-                // it: a virtual machine's view goes by those bits (⌘V reached a
-                // VM as V without them).
-                let flags = KeyModifiers.posted(UInt32(bitPattern: Int32(a)), heldKeyCodes: keysDown)
-                ev.flags = CGEventFlags(rawValue: UInt64(flags)).union(own)
-                ev.post(tap: .cghidEventTap)
-            }
-        default: break
-        }
+        )
     }
 
     /// Main: agent policy changed (toggle, pause, time limit, session) —
@@ -1643,18 +1541,6 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         agentAudit.log("\(agentTag) resumed by the person at this Mac")
     }
 
-    static func inputName(_ kind: Int) -> String {
-        switch kind {
-        case 1: "move"
-        case 2: "mouse down"
-        case 3: "mouse up"
-        case 4, 7: "scroll"
-        case 5: "key down"
-        case 6: "key up"
-        default: "input \(kind)"
-        }
-    }
-
     /// "agent claude" — how the audit log names whoever is driving.
     var agentTag: String {
         let label = agentAccess.snapshot.label
@@ -1667,87 +1553,17 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         return "\(isAgent ? "agent" : "viewer") key \(QUICIdentity.abbreviatedKeyString(peer.fingerprint))"
     }
 
-    /// TEXT_INPUT → Unicode key events (20 UTF-16 units per event, the most
-    /// apps take at once; never splitting a surrogate pair). Newlines and
-    /// tabs press Return and Tab, so forms submit and fields advance the way
-    /// typing does.
     private func injectText(_ text: String) {
-        guard ensureAccessibility() else { return }
-        func press(_ code: CGKeyCode) {
-            for down in [true, false] {
-                CGEvent(keyboardEventSource: keySource, virtualKey: code, keyDown: down)?.post(tap: .cghidEventTap)
-            }
-        }
-        func type(_ run: Substring) {
-            let units = Array(run.utf16)
-            var i = 0
-            while i < units.count {
-                var end = min(i + 20, units.count)
-                if end < units.count, UTF16.isTrailSurrogate(units[end]) { end -= 1 }
-                let chunk = Array(units[i..<end])
-                for down in [true, false] {
-                    guard let ev = CGEvent(keyboardEventSource: keySource, virtualKey: 0, keyDown: down) else { continue }
-                    ev.flags = []
-                    ev.keyboardSetUnicodeString(stringLength: chunk.count, unicodeString: chunk)
-                    ev.post(tap: .cghidEventTap)
-                }
-                i = end
-            }
-        }
-        var run = text[...]
-        while let idx = run.firstIndex(where: { $0 == "\n" || $0 == "\r" || $0 == "\r\n" || $0 == "\t" }) {
-            type(run[..<idx])
-            press(run[idx] == "\t" ? 48 : 36)
-            run = run[run.index(after: idx)...]
-        }
-        type(run)
+        inputInjector.injectText(text)
     }
 
-    /// Encode queue. The session ended: let go of every key and button it
-    /// still held (a dropped connection never sends the ups), so nothing,
-    /// a ⌘ above all, stays down for the person here or the next session.
+    /// Encode queue. Release every key and button this session still held.
     private func releaseHeldInput() {
-        defer {
-            keysDown.removeAll()
-            mouseButtonsDown = 0
+        let (keys, mouse) = inputInjector.releaseHeldInput()
+        if keys > 0 || mouse {
+            onStatus("session ended with input held — released \(keys) key(s)"
+                     + (mouse ? " and the mouse" : ""))
         }
-        guard (!keysDown.isEmpty || mouseButtonsDown != 0), AXIsProcessTrusted() else { return }
-        for code in keysDown {
-            guard let ev = CGEvent(keyboardEventSource: keySource, virtualKey: CGKeyCode(code), keyDown: false) else { continue }
-            ev.flags = []
-            ev.post(tap: .cghidEventTap)
-        }
-        let at = CGEvent(source: nil)?.location ?? .zero
-        for (bit, type, button) in [(0, CGEventType.leftMouseUp, CGMouseButton.left),
-                                    (1, .rightMouseUp, .right), (2, .otherMouseUp, .center)]
-        where mouseButtonsDown & (1 << bit) != 0 {
-            post(mouse: type, at: at, button: button)
-        }
-        onStatus("session ended with input held — released \(keysDown.count) key(s)"
-                 + (mouseButtonsDown != 0 ? " and the mouse" : ""))
-    }
-
-    private func draggedTypeForHeldButton() -> (CGEventType, CGMouseButton) {
-        if mouseButtonsDown & 0b010 != 0 { return (.rightMouseDragged, .right) }
-        if mouseButtonsDown & 0b100 != 0 { return (.otherMouseDragged, .center) }
-        return (.leftMouseDragged, .left)
-    }
-
-    private func post(mouse type: CGEventType, at pt: CGPoint,
-                      button: CGMouseButton, clickState: Int64 = 0) {
-        guard let ev = CGEvent(mouseEventSource: nil, mouseType: type,
-                               mouseCursorPosition: pt, mouseButton: button) else { return }
-        if clickState > 0 { ev.setIntegerValueField(.mouseEventClickState, value: clickState) }
-        ev.post(tap: .cghidEventTap)
-    }
-
-    /// A key-down for the audit log: shortcuts (⌘, ⌃ or ⌥ held) by key code;
-    /// anything else typed is only counted, since the codes in order spell
-    /// out what was typed, which may be a password (§14).
-    static func auditKey(code: Int, flags: Int) -> String {
-        let raw = CGEventFlags(rawValue: UInt64(UInt32(bitPattern: Int32(truncatingIfNeeded: flags))))
-        guard !raw.isDisjoint(with: [.maskCommand, .maskControl, .maskAlternate]) else { return "(typing: key not recorded)" }
-        return "key \(code) flags \(String(raw.rawValue, radix: 16))"
     }
 
     // MARK: - Text focus (§4.10, TEXT_FOCUS 0x64)
@@ -2787,13 +2603,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     /// encodeQueue. Puts the pointer at `point` (global points) after a display pick: a drag
     /// if the viewer holds a button, so a drag can carry a window to the other display.
     private func placePointer(at point: CGPoint) {
-        guard AXIsProcessTrusted() else { return }
-        if mouseButtonsDown != 0 {
-            let (type, button) = draggedTypeForHeldButton()
-            post(mouse: type, at: point, button: button, clickState: heldClickState)
-        } else {
-            post(mouse: .mouseMoved, at: point, button: .left)
-        }
+        inputInjector.placePointer(at: point)
     }
 
     /// Overview snapshots (§4.10): at most one snapshot round in flight at a time.
@@ -3638,118 +3448,37 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     /// measured to stay snappy even with the datagram path saturated — so
     /// the composited pointer moves at control latency, ahead of frames.
     private func publishCursorState(_ engine: HostEngine) {
-        guard engine.cursorNegotiated else { return }
-        if !cursorMetadataActive {
-            cursorMetadataActive = true
-            DispatchQueue.main.async { [weak self] in self?.enableCursorMetadata() }
-        }
-        guard let loc = CGEvent(source: nil)?.location else { return }
         let scope = captureScope.snapshot()
-        let scale = mappingScale(for: scope)
-        let x = Int((loc.x - scope.contentOrigin.x) * scale)
-        let y = Int((loc.y - scope.contentOrigin.y) * scale)
-        let visible = x >= 0 && y >= 0
-            && x < frameWidth && y < frameHeight
-        if x != lastCursorX || y != lastCursorY || visible != lastCursorVisible {
-            lastCursorX = x
-            lastCursorY = y
-            lastCursorVisible = visible
-            engine.publishCursor(x: max(0, x), y: max(0, y), visible: visible)
-        }
+        cursorPosition.tick(
+            cursorNegotiated: engine.cursorNegotiated,
+            pointerLocation: CGEvent(source: nil)?.location,
+            scope: scope,
+            mappingScale: scope.mappingScale(),
+            frameWidth: frameWidth,
+            frameHeight: frameHeight,
+            onEnableMetadata: {
+                DispatchQueue.main.async { [weak self] in self?.enableCursorMetadata() }
+            },
+            onPublishPosition: { x, y, visible in
+                engine.publishCursor(x: x, y: y, visible: visible)
+            }
+        )
     }
 
     /// Main thread: stop burning the pointer into pixels and start following
-    /// the system cursor image (4 Hz + dedupe — shape changes are rare).
+    /// the system cursor image.
     private func enableCursorMetadata() {
-        // NSCursor.currentSystem is on its way out ("will always be nil in a
-        // future version of macOS", SDK 27) with no replacement for reading
-        // the system cursor's image. Without it, keep the cursor burned into
-        // the pixels rather than stream positions with no shape.
-        guard NSCursor.currentSystem != nil else {
-            onStatus("system cursor image unavailable — cursor stays in the pixels")
-            return
-        }
-        capture.setShowsCursor(false)
-        onStatus("cursor-as-metadata active (showsCursor off)")
-        // Fresh session: forget the last-sent shape so the initial publish
-        // below actually ships (the hash dedupe is per-connection state).
-        lastCursorImageHash = 0
-        lastCursorImageSend = .distantPast
-        // 30 Hz poll, send-on-change: frequency costs only a tiny hash check —
-        // bytes ship solely when the shape changes, so shape latency drops to
-        // ≤33 ms with ~zero steady-state bandwidth. The min-send interval is
-        // the safety valve against a pathologically flapping shape.
-        cursorImageTimer?.invalidate()
-        cursorImageTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 30.0, repeats: true) { [weak self] _ in
-            self?.publishCursorImageIfChanged()
-        }
-        publishCursorImageIfChanged()
-    }
-
-    /// Main thread. NSCursor.currentSystem tracks the system-wide pointer.
-    private func publishCursorImageIfChanged() {
-        // No fallback to NSCursor.current: that is THIS app's cursor, not
-        // the one on screen.
-        guard let cursor = NSCursor.currentSystem else { return }
-        let image = cursor.image
-        guard image.size.width > 0, image.size.height > 0 else { return }
-        // Pick the sharpest wire-valid bitmap up to 2× (system cursors also carry
-        // 5×/10× Accessibility-zoom reps that exceed CURSOR_IMAGE's scale ≤ 4 bound).
-        let bitmapReps = image.representations.compactMap { $0 as? NSBitmapImageRep }
-        let rep: NSBitmapImageRep
-        let w: Int
-        let h: Int
-        let scale: Int
-        if let choice = CursorImageSelection.pick(
-            pointWidth: image.size.width,
-            representations: bitmapReps.map { ($0.pixelsWide, $0.pixelsHigh) }
-        ) {
-            rep = bitmapReps[choice.index]
-            w = choice.width
-            h = choice.height
-            scale = choice.scale
-        } else if let fallback = bitmapReps.max(by: { $0.pixelsWide < $1.pixelsWide }) ?? tiffRep(of: image),
-                  let target = CursorImageSelection.fallbackTargetSize(pointSize: image.size) {
-            rep = fallback
-            w = target.width
-            h = target.height
-            scale = target.scale
-        } else {
-            return
-        }
-        var bgra = [UInt8](repeating: 0, count: w * h * 4)
-        let ok = bgra.withUnsafeMutableBytes { buf -> Bool in
-            guard let ctx = CGContext(data: buf.baseAddress, width: w, height: h,
-                                      bitsPerComponent: 8, bytesPerRow: w * 4,
-                                      space: CGColorSpace(name: CGColorSpace.sRGB)!,
-                                      bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue
-                                        | CGBitmapInfo.byteOrder32Little.rawValue),
-                  let cg = rep.cgImage else { return false }
-            ctx.draw(cg, in: CGRect(x: 0, y: 0, width: w, height: h))
-            return true
-        }
-        guard ok else { return }
-        var hasher = Hasher()
-        hasher.combine(w)
-        hasher.combine(h)
-        hasher.combine(scale)
-        hasher.combine(bgra)
-        let hash = hasher.finalize()
-        guard hash != lastCursorImageHash,
-              Date().timeIntervalSince(lastCursorImageSend) > 0.05 else { return }
-        lastCursorImageHash = hash
-        lastCursorImageSend = Date()
-        let hx = Int((cursor.hotSpot.x * CGFloat(w) / image.size.width).rounded())
-        let hy = Int((cursor.hotSpot.y * CGFloat(h) / image.size.height).rounded())
-        encodeQueue.async { [weak self, bgra] in
-            self?.engine?.publishCursorImage(width: w, height: h, hotspotX: hx, hotspotY: hy,
-                                             scale: scale, bgra: bgra)
-        }
-    }
-
-    private func tiffRep(of image: NSImage) -> NSBitmapImageRep? {
-        guard let tiff = image.tiffRepresentation else { return nil }
-        return NSBitmapImageRep(data: tiff)
+        cursorImageTracker.enable(
+            setShowsCursor: { [weak self] show in self?.capture.setShowsCursor(show) },
+            onStatus: { [weak self] msg in self?.onStatus(msg) },
+            onImage: { [weak self] cursor in
+                self?.encodeQueue.async { [weak self] in
+                    self?.engine?.publishCursorImage(width: cursor.width, height: cursor.height,
+                                                     hotspotX: cursor.hotspotX, hotspotY: cursor.hotspotY,
+                                                     scale: cursor.scale, bgra: cursor.bgra)
+                }
+            }
+        )
     }
 
     /// encodeQueue only. Synthetic encode tick from the retained frame while
@@ -4067,11 +3796,10 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         // Viewer opted in (it advertises AV1 only then). AV1 comes first, so a
         // Viewer that asks for it gets it; where `av1Encoder` can't run, only
         // HEVC is offered.
-        let video = Self.videoEnabled
-        let encoders = HostVideoEncoders(choice: Self.av1Encoder, callbackQueue: encodeQueue)
+        let encoders = videoEncoders
         let engine = HostEngine(
             width: width, height: height, transport: transport,
-            videoEncoderFactory: video ? { encoders.encoder(forCodec: $0) } : nil,
+            videoEncoderFactory: encoders.factory(callbackQueue: encodeQueue),
             videoCodecPreference: encoders.preference,
             videoAV1FromGlassAct: encoders.av1FromGlassAct,
             startFrameSeq: startFrameSeq,
@@ -4103,7 +3831,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
             | WireCaps.agentControl | WireCaps.displayList
             | (VirtualDisplay.isAvailable ? WireCaps.virtualDisplay : 0)
         engine.rateLimit = Self.rateLimit(forMbit: bandwidthLimitMbit)
-        if !video {
+        if !encoders.videoEnabled {
             onStatus("GLASSACT_TILE_ONLY: video off — lossless tiles only")
         } else {
             onStatus("video encoders: \(encoders.summary)")
@@ -4127,10 +3855,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         // the cursor image (the metadata latch stays set and the image
         // resends only on a shape-hash change): hover works, but no cursor
         // shows after a reconnect.
-        cursorMetadataActive = false
-        lastCursorX = Int.min
-        lastCursorY = Int.min
-        lastCursorVisible = false
+        cursorPosition.reset()
         let tid = ObjectIdentifier(transport)
         engine.onInput = { [weak self] kind, cx, cy, a, b in
             self?.injectInput(kind: kind, canvasX: cx, canvasY: cy, a: a, b: b, transportID: tid)
@@ -4908,9 +4633,8 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         virtualDisplayRequestGen &+= 1
         tickTimer?.cancel()
         tickTimer = nil
-        cursorImageTimer?.invalidate()
-        cursorImageTimer = nil
-        capture.setShowsCursor(true)
+        clipboardBridge.stop()
+        cursorImageTracker.stop { self.capture.setShowsCursor(true) }
         logInbox.endSession()
         let ending = transport
         if let ending {

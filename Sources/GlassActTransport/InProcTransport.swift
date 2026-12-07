@@ -68,10 +68,19 @@ public final class InProcTransport: GlassActTransport, @unchecked Sendable {
     public var onControl: (Data) -> Void = { _ in }
     public var onDatagram: (Data) -> Void = { _ in }
     public var onVideo: (Data) -> Void = { _ in }
+    public var onVideoReset: () -> Void = {}
     public var onState: (TransportState) -> Void = { _ in }
+    public var peerCertificate: QUICTransport.PeerCertificate?
+    public var remoteAddress = "inproc"
+    public var lastFailReason = ""
+    public var peerClosedCleanly = false
+    public private(set) var mediaRevoked = false
+    public var onStart: (() -> Void)?
 
     weak var link: InProcLink?
     let isA: Bool
+    private var started = false
+    var closing = false
     /// Lifecycle, like QUICTransport's contract: `.ready` at most once, then
     /// exactly one terminal state (`.cancelled` locally, `.failed` when the
     /// peer or the link ended it).
@@ -79,6 +88,20 @@ public final class InProcTransport: GlassActTransport, @unchecked Sendable {
 
     init(isA: Bool) {
         self.isA = isA
+    }
+
+    public func start() {
+        guard !started else { return }
+        started = true
+        onStart?()
+    }
+
+    public func triggerVideoReset() {
+        onVideoReset()
+    }
+
+    public func revokeMedia() {
+        mediaRevoked = true
     }
 
     func emit(_ next: TransportState) {
@@ -95,18 +118,30 @@ public final class InProcTransport: GlassActTransport, @unchecked Sendable {
     /// Ends the session: this side reports `.cancelled`, the peer `.failed`
     /// (a QUIC close), and nothing more is delivered either way.
     public func cancel() {
+        if lastFailReason.isEmpty { lastFailReason = "cancelled locally" }
         link?.sever(cancelledByA: isA)
     }
 
+    /// Graceful local end: delivers `last` on the control channel, marks the
+    /// peer's `peerClosedCleanly`, then closes the link.
+    public func close(after last: Data, grace: TimeInterval = 1) {
+        guard !closing else { return }
+        if lastFailReason.isEmpty { lastFailReason = "closed locally" }
+        link?.closeControl(fromA: isA, last: last, graceUS: UInt64(max(0, grace) * 1_000_000))
+    }
+
     public func sendControl(_ data: Data) {
+        guard !closing else { return }
         link?.enqueueControl(fromA: isA, data)
     }
 
     public func sendDatagram(_ data: Data) {
+        guard !mediaRevoked else { return }
         link?.enqueueDatagram(fromA: isA, data)
     }
 
     public func sendVideo(_ data: Data) {
+        guard !mediaRevoked else { return }
         link?.enqueueVideo(fromA: isA, data)
     }
 
@@ -130,7 +165,7 @@ public final class InProcLink: @unchecked Sendable {
     /// Viewer side by convention.
     public let b: InProcTransport
 
-    enum Channel { case control, datagram, video }
+    enum Channel { case control, controlClose, datagram, video }
 
     private struct Event {
         var deliverUS: UInt64
@@ -354,6 +389,31 @@ public final class InProcLink: @unchecked Sendable {
         pending.append(Event(deliverUS: deliver, seq: seqNo, channel: .control, toA: !fromA, data: data))
     }
 
+    func closeControl(fromA: Bool, last: Data, graceUS: UInt64) {
+        guard !severed else { return }
+        let sender = fromA ? a : b
+        sender.closing = true
+        if !blocked(fromA: fromA) {
+            if !last.isEmpty {
+                enqueueControl(fromA: fromA, last)
+            }
+            let latency = (faults.latencyMinUS + faults.latencyMaxUS) / 2
+            let deliver: UInt64
+            if fromA {
+                deliver = max(nowUS &+ latency, lastControlDeliverToB)
+                lastControlDeliverToB = deliver
+            } else {
+                deliver = max(nowUS &+ latency, lastControlDeliverToA)
+                lastControlDeliverToA = deliver
+            }
+            seqNo &+= 1
+            pending.append(Event(deliverUS: deliver, seq: seqNo, channel: .controlClose, toA: !fromA, data: Data()))
+        } else {
+            seqNo &+= 1
+            pending.append(Event(deliverUS: nowUS &+ graceUS, seq: seqNo, channel: .controlClose, toA: !fromA, data: Data()))
+        }
+    }
+
     /// Reliable, ordered, never dropped — same latency model as control but an
     /// independent FIFO (its own stream).
     func enqueueVideo(fromA: Bool, _ data: Data) {
@@ -517,6 +577,11 @@ public final class InProcLink: @unchecked Sendable {
                 switch event.channel {
                 case .control:
                     target.onControl(event.data)
+                case .controlClose:
+                    if !blocked(fromA: !event.toA) {
+                        target.peerClosedCleanly = true
+                    }
+                    sever(cancelledByA: !event.toA)
                 case .video:
                     target.onVideo(event.data)
                 case .datagram:

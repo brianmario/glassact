@@ -51,6 +51,29 @@ public final class CaptureScopeState: @unchecked Sendable {
         public var activeDisplayID: CGDirectDisplayID {
             virtualDisplayID != 0 ? virtualDisplayID : sharedDisplayID
         }
+
+        /// Canvas pixels per display point, for input, cursor reports, and UI
+        /// tree rects. Full-display capture measures the display's CURRENT
+        /// point width every time (when macOS refuses a mode switch at the lock
+        /// screen, the stored `pixelScale` would drift). Window capture uses
+        /// the stored `pixelScale`.
+        public func mappingScale(
+            displayWidthAtPoint: (CGPoint) -> CGFloat = CaptureScopeState.defaultDisplayWidthAtPoint
+        ) -> CGFloat {
+            guard singleWindowID == 0, captureWidth > 0 else { return pixelScale }
+            let probe = CGPoint(x: contentOrigin.x + 1, y: contentOrigin.y + 1)
+            let w = displayWidthAtPoint(probe)
+            return w > 0 ? CGFloat(captureWidth) / w : pixelScale
+        }
+    }
+
+    public static func defaultDisplayWidthAtPoint(_ probe: CGPoint) -> CGFloat {
+        var display = CGMainDisplayID()
+        var count: UInt32 = 0
+        if CGGetDisplaysWithPoint(probe, 1, &display, &count) != .success || count == 0 {
+            display = CGMainDisplayID()
+        }
+        return CGDisplayBounds(display).width
     }
 
     private let lock = NSLock()
