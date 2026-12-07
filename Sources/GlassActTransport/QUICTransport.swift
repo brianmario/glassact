@@ -1081,6 +1081,7 @@ public final class QUICServer: @unchecked Sendable {
         _ reply: @escaping @Sendable (SignInResponse) -> Void) -> Void
 
     public var onTransport: (QUICTransport) -> Void = { _ in }
+    public var onSessionTransport: (any HostSessionTransport) -> Void = { _ in }
     public var onReady: () -> Void = {}
     public var onFailed: (String) -> Void = { _ in }
 
@@ -1534,6 +1535,7 @@ public final class QUICServer: @unchecked Sendable {
         }
         current = transport
         onTransport(transport)
+        onSessionTransport(transport)
     }
 
     private func acceptEstablishedDatagram(_ entry: ConnEntry) {

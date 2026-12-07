@@ -1682,16 +1682,19 @@ Sources/
   GlassActWire/            bytes: varint, TLV, datagrams, control, video, serial (checked)
   GlassActCodec/           xxh64, RAW/LZ4/LZBITMAP/VP8L tile codecs, arenas
   GlassActCore/            HostEngine(+Acks/Encode/Keyframes/Scroll/Video), ViewerEngine,
-                           TileLedger, governor/pacing/video rate, VT HEVC, presenter, .scap
-  GlassActTransport/       transport protocol, QUICTransport, InProcTransport, identity,
-                           known hosts, authorized viewers, AppPaths, crash reports
+                           TileLedger, governor/pacing/video rate, VT HEVC, HostVideoEncoderSuite,
+                           ViewerVideoDecoders, presenter, .scap
+  GlassActTransport/       transport protocol, HostSessionTransport/HostSessionListener, QUICTransport,
+                           InProcTransport (+ InProcHostListener), identity, known hosts,
+                           authorized viewers, AppPaths, crash reports
   GlassActSession/         ViewerSession, ViewerController (an app's session: telemetry,
                            clipboard, log upload), SavedHosts (cross-interface deduplicated
                            history, thumbnails, per-host settings), SessionLog, AgentDriver,
                            HeadlessAgent, agent socket, MCP (socket/MCP/daemon are macOS only)
   GlassActShare/           sharing: ScreenCapture (lifecycle, recovery), SCK backend, latest slot,
                            VirtualDisplay, CaptureScopeState, ConsoleSession, DisplayAwakeAssertion,
-                           NearbyAdvertiser/HostSystemInfo, AgentAudit, ChangeHotspots
+                           NearbyAdvertiser/HostSystemInfo, AgentAudit, ChangeHotspots,
+                           HostInputInjector, HostClipboardBridge, HostCursorPosition/ImageTracker
   GlassActSync/ …SyncC/    Mutex and Atomic for the macOS 14.4 floor (Synchronization's are 15+)
   AV1Core/ AV1Encoder/     the AV1 code's C API and the kernels' shared headers; implemented by
                            rust/av1 (linked via rust/native → .build/rust/libglassact_rust.a)

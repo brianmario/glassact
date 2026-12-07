@@ -50,4 +50,22 @@ import GlassActWire
         #expect(summary.contains("mma "))
         print("HostVideoEncoders: kernels ready \(Int(Date().timeIntervalSince(t0) * 1000)) ms after prepare (\(summary))")
     }
+
+    @Test(arguments: [true, false])
+    func videoEncoderSuiteBridgeMatchesHostVideoEncoders(glassAct: Bool) {
+        let suite = HostVideoEncoderSuite.glassAct(av1: .glassAct, glassActAvailable: glassAct)
+        #expect(suite.videoEnabled)
+        #expect(suite.av1FromGlassAct == glassAct)
+        #expect(suite.preference == (glassAct ? [VideoCodec.av1, VideoCodec.hevc] : [VideoCodec.hevc]))
+        #expect(suite.summary == (glassAct ? "AV1 (Glass Act) + HEVC" : "HEVC"))
+        #expect(suite.encoder(forCodec: VideoCodec.hevc, callbackQueue: Self.queue) is VTHEVCRegionEncoder)
+        if !glassAct {
+            #expect(suite.encoder(forCodec: VideoCodec.av1, callbackQueue: Self.queue) == nil)
+        }
+
+        let noneSuite = HostVideoEncoderSuite.glassAct(av1: .none, glassActAvailable: glassAct)
+        #expect(noneSuite.preference == [VideoCodec.hevc])
+        #expect(!noneSuite.av1FromGlassAct)
+        #expect(noneSuite.summary == "HEVC")
+    }
 }
