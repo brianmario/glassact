@@ -202,66 +202,6 @@ final class AgentAccess: @unchecked Sendable {
     }
 }
 
-/// Append-only record of what agents did (~/Library/Application Support/Glass Act/agent-audit.log, 0600,
-/// one line per action, rotated at 4 MB). Typed text is counted, never
-/// written down — it may be a password.
-final class AgentAudit: @unchecked Sendable {
-    private let url: URL
-    private let queue = DispatchQueue(label: "glassact.host.agent-audit")
-    private let formatter = ISO8601DateFormatter()
-    private var lastDenial = Date.distantPast
-    private var closed = false
-
-    init(directory: URL) {
-        url = directory.appendingPathComponent("agent-audit.log")
-    }
-
-    var fileURL: URL { url }
-
-    func log(_ line: String) {
-        let now = Date()
-        queue.async { [self] in
-            writeLine(line, at: now)
-        }
-    }
-
-    /// Stops accepting writes and waits for queued writes to finish (uninstall).
-    func close() {
-        queue.sync { closed = true }
-    }
-
-    /// At most one denial line a second (an agent retrying shouldn't flood it).
-    /// Throttling runs on `queue` so callers from `main` and `encodeQueue`
-    /// never race on `lastDenial` or `formatter`.
-    func denied(_ what: String, _ reason: String) {
-        let now = Date()
-        queue.async { [self] in
-            guard now.timeIntervalSince(lastDenial) >= 1 else { return }
-            lastDenial = now
-            writeLine("denied \(what): \(reason)", at: now)
-        }
-    }
-
-    /// `queue` only.
-    private func writeLine(_ line: String, at now: Date) {
-        guard !closed else { return }
-        let stamp = formatter.string(from: now)
-        let fm = FileManager.default
-        if let size = (try? fm.attributesOfItem(atPath: url.path))?[.size] as? Int, size > 4 << 20 {
-            let old = url.appendingPathExtension("1")
-            try? fm.removeItem(at: old)
-            try? fm.moveItem(at: url, to: old)
-        }
-        if !fm.fileExists(atPath: url.path) {
-            fm.createFile(atPath: url.path, contents: nil, attributes: [.posixPermissions: 0o600])
-        }
-        guard let handle = try? FileHandle(forWritingTo: url) else { return }
-        defer { try? handle.close() }
-        _ = try? handle.seekToEnd()
-        try? handle.write(contentsOf: Data("\(stamp) \(line)\n".utf8))
-    }
-}
-
 /// The accessibility tree of one window, flattened for agents: each node's
 /// role, subrole, title, description, value, enabled/focused state and
 /// frame (canvas pixels), with its parent's index. Breadth-first, so a

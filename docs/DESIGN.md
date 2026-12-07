@@ -1689,7 +1689,9 @@ Sources/
                            clipboard, log upload), SavedHosts (cross-interface deduplicated
                            history, thumbnails, per-host settings), SessionLog, AgentDriver,
                            HeadlessAgent, agent socket, MCP (socket/MCP/daemon are macOS only)
-  GlassActShare/           sharing: ScreenCapture (lifecycle, recovery), SCK backend, latest slot
+  GlassActShare/           sharing: ScreenCapture (lifecycle, recovery), SCK backend, latest slot,
+                           VirtualDisplay, CaptureScopeState, ConsoleSession, DisplayAwakeAssertion,
+                           NearbyAdvertiser/HostSystemInfo, AgentAudit, ChangeHotspots
   GlassActSync/ …SyncC/    Mutex and Atomic for the macOS 14.4 floor (Synchronization's are 15+)
   AV1Core/ AV1Encoder/     the AV1 code's C API and the kernels' shared headers; implemented by
                            rust/av1 (linked via rust/native → .build/rust/libglassact_rust.a)

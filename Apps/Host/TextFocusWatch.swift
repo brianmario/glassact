@@ -16,6 +16,7 @@ import Carbon.HIToolbox
 import Darwin
 import Foundation
 import GlassActCore
+import GlassActShare
 import GlassActTransport
 import GlassActWire
 
@@ -190,8 +191,8 @@ final class TextFocusWatch: @unchecked Sendable {
     static func currentFocus(within displayBounds: CGRect) -> WireTextFocus {
         guard AXIsProcessTrusted(),
               !IsSecureEventInputEnabled(),
-              HostController.sessionIsOnConsole,
-              !HostController.screenIsLocked,
+              ConsoleSession.sessionIsOnConsole,
+              !ConsoleSession.screenIsLocked,
               displayBounds.width > 0, displayBounds.height > 0 else { return .none }
         guard let front = NSWorkspace.shared.frontmostApplication else { return .none }
         let app = AXUIElementCreateApplication(front.processIdentifier)
