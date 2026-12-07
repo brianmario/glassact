@@ -38,7 +38,7 @@ final class ReplayVideoScore {
     private(set) var psnrs: [Double] = []
     private(set) var ssims: [Double] = []
     private(set) var decoderName = "-"
-    /// Mean of the target (`AOMRegionEncoder.target`, the ladder under the link cap, before an AV1
+    /// Mean of the target (`AV1Rate.target`, the ladder under the link cap, before an AV1
     /// encoder's share) at each submit, bits/s.
     private var targetSum = 0.0, targetCount = 0
     var meanTarget: Double { targetCount == 0 ? 0 : targetSum / Double(targetCount) }

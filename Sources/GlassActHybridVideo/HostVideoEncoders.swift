@@ -6,19 +6,14 @@ import GlassActWire
 /// (`HybridRegionEncoder`, the hybrid) where it runs. AV1 comes first, so a Viewer that asks for
 /// it gets it.
 ///
-/// libaom's encoder (`AOMRegionEncoder`) stays in the package, unused: `AV1.libaom` switches back
-/// to it (one constant in the Host, `HostController.av1Encoder`). Each AV1 goes to the Viewers
-/// that decode it (§3.8): Glass Act's to a Viewer offering `videoAV1` (VideoToolbox's AV1) or
-/// `videoAV1GlassAct` (Glass Act's decoder too); libaom's only to `videoAV1`, since Glass Act's
-/// decoder takes only the hybrid's toolset. Where the chosen AV1 can't run, the Host offers HEVC
-/// alone: the other AV1 is no fallback.
+/// Glass Act's AV1 goes to any Viewer offering `videoAV1` (VideoToolbox's AV1) or
+/// `videoAV1GlassAct` (Glass Act's own decoder). Where Glass Act's AV1 can't run (Intel, a VM's
+/// GPU), the Host offers HEVC alone.
 public struct HostVideoEncoders {
     /// Which AV1 encoder the Host runs.
     public enum AV1: Sendable, Equatable {
         /// Glass Act's: macOS 14.4+ and an Apple-silicon GPU (`HybridRegionEncoder.isAvailable`).
         case glassAct
-        /// libaom's (vendored, arm64 only), as releases before Glass Act's encoder.
-        case libaom
         /// None: HEVC only.
         case none
     }
@@ -33,22 +28,20 @@ public struct HostVideoEncoders {
 
     /// `callbackQueue` is the engine's (the VideoRegionEncoder threading contract).
     public init(choice: AV1, callbackQueue: DispatchQueue) {
-        self.init(choice: choice, callbackQueue: callbackQueue,
-                  glassActAvailable: Self.glassActAvailable, libaomAvailable: AOMRegionEncoder.isAvailable)
+        self.init(choice: choice, callbackQueue: callbackQueue, glassActAvailable: Self.glassActAvailable)
     }
 
     /// With availability given (tests).
-    public init(choice: AV1, callbackQueue: DispatchQueue, glassActAvailable: Bool, libaomAvailable: Bool) {
-        av1 = Self.resolve(choice: choice, glassActAvailable: glassActAvailable, libaomAvailable: libaomAvailable)
+    public init(choice: AV1, callbackQueue: DispatchQueue, glassActAvailable: Bool) {
+        av1 = Self.resolve(choice: choice, glassActAvailable: glassActAvailable)
         preference = av1 == .none ? [VideoCodec.hevc] : [VideoCodec.av1, VideoCodec.hevc]
         self.callbackQueue = callbackQueue
     }
 
     /// The AV1 that runs: the one chosen if it can, else none.
-    public static func resolve(choice: AV1, glassActAvailable: Bool, libaomAvailable: Bool) -> AV1 {
+    public static func resolve(choice: AV1, glassActAvailable: Bool) -> AV1 {
         switch choice {
         case .glassAct: glassActAvailable ? .glassAct : .none
-        case .libaom: libaomAvailable ? .libaom : .none
         case .none: .none
         }
     }
@@ -81,18 +74,15 @@ public struct HostVideoEncoders {
         case (VideoCodec.av1, .glassAct):
             guard HybridRegionEncoder.isReady else { return nil }
             return HybridRegionEncoder(callbackQueue: callbackQueue)
-        case (VideoCodec.av1, .libaom):
-            return AOMRegionEncoder(callbackQueue: callbackQueue)
         default:
             return nil
         }
     }
 
-    /// For status lines: "HEVC", "AV1 (Glass Act) + HEVC", "AV1 (libaom) + HEVC".
+    /// For status lines: "HEVC", "AV1 (Glass Act) + HEVC".
     public var summary: String {
         switch av1 {
         case .glassAct: "AV1 (Glass Act) + HEVC"
-        case .libaom: "AV1 (libaom) + HEVC"
         case .none: "HEVC"
         }
     }

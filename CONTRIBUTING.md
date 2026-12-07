@@ -25,9 +25,10 @@ works is in [docs/DESIGN.md](docs/DESIGN.md).
   they compile (the Host still compiles them when it starts). Without it the
   build warns and skips the check.
 
-The package uses system frameworks only, plus the vendored libaom (arm64
-only, kept for tests/bench) in `ThirdParty/`; the apps also use Sparkle for
-updates. Don't add dependencies: the Rust crates use std only.
+The shipping apps and CLI use system frameworks only (plus Sparkle for app
+updates); `ThirdParty/libaom` (arm64 only) is linked strictly into tests and
+`glassact-bench` as an independent AV1 spec oracle. Don't add dependencies:
+the Rust crates use std only.
 
 ## Building
 

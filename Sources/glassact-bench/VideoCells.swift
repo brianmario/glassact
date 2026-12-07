@@ -12,6 +12,7 @@
 // instead of video (both setups encode every change), and rate control.
 import Foundation
 import GlassActCore
+import GlassActLibaom
 import GlassActWire
 
 let videoCellsCommand = Command(

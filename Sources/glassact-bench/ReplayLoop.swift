@@ -6,6 +6,7 @@ import GlassActAV1Decode
 import GlassActCodec
 import GlassActCore
 import GlassActHybridVideo
+import GlassActLibaom
 import GlassActTransport
 import GlassActWire
 
@@ -771,8 +772,8 @@ final class BenchPipelinedEncoder: VideoRegionEncoder {
         pending += 1
         pipeline.outstanding += 1
         pipeline.score?.submitted(bgra: bgra, width: width, height: height, timeUS: timeUS,
-                                  target: AOMRegionEncoder.target(base: AOMRegionEncoder.baseBitrate(width: width, height: height),
-                                                                  level: level, cap: cap))
+                                  target: AV1Rate.target(base: AV1Rate.baseBitrate(width: width, height: height),
+                                                         level: level, cap: cap))
         let t0 = DispatchTime.now().uptimeNanoseconds
         submittedNS.append(t0)
         inner.encode(bgra: bgra, forceSync: forceSync, timeUS: timeUS, changed: changed)

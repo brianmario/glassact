@@ -23,7 +23,7 @@ struct Options {
     var port: UInt16 = 4533
     var width = 1600, height = 1000
     var video = true
-    /// The AV1 encoder, as the Host's (`HostController.av1Encoder`); `--libaom` switches.
+    /// The AV1 encoder, as the Host's (`HostController.av1Encoder`).
     var av1: HostVideoEncoders.AV1 = .glassAct
     var motion = true
     var signInPassword: String?
@@ -47,7 +47,6 @@ struct Options {
                 let parts = (next() ?? "").split(separator: "x").compactMap { Int($0) }
                 if parts.count == 2 { (o.width, o.height) = (parts[0], parts[1]) }
             case "--tiles-only": o.video = false
-            case "--libaom": o.av1 = .libaom
             case "--still": o.motion = false
             case "--sign-in-password": o.signInPassword = next()
             case "--ask-after": o.askAfter = next().flatMap(Double.init)
@@ -65,12 +64,11 @@ struct Options {
                 (o.width, o.height) = o.displays[0]
             case "-h", "--help":
                 print("""
-                    usage: glassact-testhost [--port 4533] [--size 1600x1000] [--tiles-only] [--libaom] [--still]
+                    usage: glassact-testhost [--port 4533] [--size 1600x1000] [--tiles-only] [--still]
                                              [--sign-in-password P | --ask-after SECONDS] [--input-log]
                                              [--displays WxH,WxH[,…]]
                     A Glass Act host with a synthetic screen, for developing viewers. Its AV1 is
-                    Glass Act's encoder, as the Host's (Apple-silicon GPU); --libaom
-                    runs libaom's instead, as older releases did. --input-log prints every input
+                    Glass Act's encoder, as the Host's (Apple-silicon GPU). --input-log prints every input
                     but plain moves with the time, and what the viewer still held down when its
                     session ended (a viewer should release everything before it leaves).
                     --displays makes it a host with several displays (display choice): the viewer

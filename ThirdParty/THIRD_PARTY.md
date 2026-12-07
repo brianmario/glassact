@@ -15,12 +15,18 @@ the exception to the default no-dependencies posture.
   on screen text"). Move to the first release that has them.
 - **License:** BSD-2-Clause (`LICENSE`), plus the Alliance for Open Media
   Patent License 1.0 (`PATENTS`).
-- **Scope used:** the AV1 encoder in realtime mode, for video regions a
-  Viewer has opted in to (§4.6): the Host's AV1 until 2026-11-17, now kept
-  unused behind one switch (`HostController.av1Encoder = .libaom`; the
-  Host's AV1 is Glass Act's own encoder). The decoder is compiled too, for
-  tests and the bench, whose AV1 measurements still run libaom. Swift calls only Glass Act's C API
-  (`glassact/include/glassact_aom.h`, `glassact/shim/glassact_aom.c`).
+- **Scope used:** **test and benchmark oracle only** (`GlassActLibaom` and
+  `libaom` targets, linked only by `glassact-bench`, `CoreTests`,
+  `AV1CoreTests`, `GlassActAV1Tests`, and `HybridVideoTests`; never compiled
+  or linked into `GlassAct`, `GlassActViewer`, macOS `Host`, macOS `Viewer`,
+  iPad `Viewer`, or the `glassact` CLI). Until 2026-11-17 libaom was the
+  Host's AV1 encoder; Glass Act's own Metal+Rust AV1 encoder and Rust AV1
+  decoder replaced it across all shipping binaries. The vendored decoder
+  stays as an independent AV1 specification oracle verifying bit-exact
+  reconstruction for `AV1CoreTests` and `GlassActAV1Tests`, and the encoder
+  stays for head-to-head `glassact-bench` comparisons. Swift calls only Glass
+  Act's C API (`glassact/include/glassact_aom.h`,
+  `glassact/shim/glassact_aom.c`).
 - **Build:** a SwiftPM C target of the files `scripts/vendor-libaom`
   copies: exactly the sources an arm64 build of `libaom.a` compiles
   (realtime only, 8-bit, NEON without the dotprod/i8mm/SVE extensions, no

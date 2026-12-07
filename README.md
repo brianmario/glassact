@@ -277,7 +277,8 @@ Developer tools:
 
 ## License
 
-MIT — see [LICENSE](LICENSE). The bundled libaom keeps its BSD-2-Clause
-license and the AOM patent license, av1gpu (which Glass Act's AV1 encoder
-and decoder are ported from) its BSD-2-Clause license, and Sparkle (updates)
-its MIT license; see [ThirdParty/THIRD_PARTY.md](ThirdParty/THIRD_PARTY.md).
+MIT — see [LICENSE](LICENSE). av1gpu (which Glass Act's AV1 encoder and
+decoder are ported from) keeps its BSD-2-Clause license, the libaom-derived
+portions and test/bench-only vendored libaom keep libaom's BSD-2-Clause
+license and the AOM patent license, and Sparkle (updates) keeps its MIT
+license; see [ThirdParty/THIRD_PARTY.md](ThirdParty/THIRD_PARTY.md).
