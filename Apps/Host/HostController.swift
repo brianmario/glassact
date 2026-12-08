@@ -183,9 +183,6 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     private lazy var inputInjector = HostInputInjector(
         ensureTrusted: { [weak self] in self?.ensureAccessibility() ?? false }
     )
-    /// Main-thread-only event source for `postUnlockPassword` so it never
-    /// races `inputInjector`'s private source on `encodeQueue`.
-    private let unlockKeySource = CGEventSource(stateID: .privateState)
     private var warnedNoAccessibility = false
     // Single-window mode (main-thread). The viewer drives the pick: it asks
     // for the list (windowSelect 0), the host enumerates via SCShareableContent
@@ -455,7 +452,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
 
     /// Main thread: `t` is the live viewer session's transport (and not
     /// currently in its local disconnect grace).
-    func isLiveSession(_ t: QUICTransport?) -> Bool {
+    func isLiveSession(_ t: (any HostSessionTransport)?) -> Bool {
         guard let t else { return false }
         return viewerSessionLive && transport === t && disconnectingTransportID != ObjectIdentifier(t)
     }
@@ -586,7 +583,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     /// geometry, and live transport identity (`GlassActShare.CaptureScopeState`).
     private let captureScope = CaptureScopeState()
     /// Guards `sessionOffScreen`, `screenLock`, `syncedSharedAXWindow`,
-    /// `unlockSlotBusy`, and `warnedNoAccessibility`, which are mutated on main
+    /// and `warnedNoAccessibility`, which are mutated on main
     /// and read across queues.
     private let lockStateLock = NSLock()
     private var syncedSharedAXWindow: UITreeBuilder.PinnedWindow?
@@ -602,9 +599,6 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     /// Main thread: short re-poll after `com.apple.screenIsUnlocked` if
     /// `CGSessionCopyCurrentDictionary` briefly still reports locked.
     private var unlockRecheckWork: DispatchWorkItem?
-    /// Guarded by `lockStateLock`: single-slot reservation for an in-flight
-    /// `UNLOCK_TYPE` request so ineligible/duplicate frames never queue up on `main`.
-    private var unlockSlotBusy = false
 
     /// Any thread: true after `com.apple.screenIsUnlocked` fired while
     /// `CGSessionCopyCurrentDictionary` still lagged behind as locked.
@@ -824,7 +818,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
             }
         } else {
             cancelPendingUnlock(replyState: UnlockState.notLocked)
-            unlockCooldown.recordObservedUnlock()
+            remoteUnlock.recordObservedUnlock()
             clipboardBridge.syncChangeCount()
             if viewerWantsDisplayList, let active = transport, isLiveSession(active),
                singleWindowID == 0, !isScreenLockedNow, !isSessionOffScreenNow {
@@ -979,6 +973,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     func startListening() {
         watchDisplayReconfiguration()
         _ = textFocusWatch
+        _ = remoteUnlock
         guard !isListening, identity != nil else { return }
         // Preflight, not request: asking is the setup window's job (one
         // place, with context), not a bare system alert at launch.
@@ -1573,7 +1568,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     /// suppression from a transient mid-rebuild `.helloSent` state).
     /// `TextFocusWatch.currentFocus` verifies live console & lock state off
     /// `encodeQueue` before touching Accessibility.
-    private func isTextFocusPolicyAllowedOnEncodeQueue(transport: QUICTransport, engine: HostEngine) -> Bool {
+    private func isTextFocusPolicyAllowedOnEncodeQueue(transport: any HostSessionTransport, engine: HostEngine) -> Bool {
         guard engine.isBound(to: transport), !engine.contentPaused, !engine.mediaRevoked else { return false }
         let scope = captureScope.snapshot()
         let (locked, offScreen) = lockStateLock.withLock { (screenLock.isLocked, sessionOffScreen) }
@@ -1643,21 +1638,25 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
 
     // MARK: - Remote unlock (§4.10, UNLOCK_TYPE 0x67 / UNLOCK_STATE 0x68)
 
-    private enum UnlockPostResult {
-        case typed
-        case nothingTyped(reason: String)
-        case typedWithoutReturn
-    }
+    private lazy var remoteUnlock: HostRemoteUnlock = makeRemoteUnlock()
 
-    /// Main-thread state for a pending unlock request (at most one in flight).
-    private var pendingUnlockSecret: SecretBytes?
-    private var pendingUnlockTransport: QUICTransport?
-    private var unlockGate: UnlockTypingGate?
-    private var unlockGateTimer: DispatchSourceTimer?
-    private var unlockGateStart: TimeInterval = 0
-    private var unlockFieldSignal: String?
-    private var unlockWakeAssertion: IOPMAssertionID = 0
-    private var unlockCooldown = UnlockCooldown()
+    private func makeRemoteUnlock() -> HostRemoteUnlock {
+        HostRemoteUnlock(environment: HostRemoteUnlock.Environment(
+            canRemoteUnlock: { [weak self] peer in self?.canRemoteUnlock(peer: peer) ?? false },
+            isAgentPeer: { [weak self] peer in self?.authorizedViewers.isAgentPeer(peer) ?? false },
+            isAgentDriving: { [weak self] tid in self?.agentAccess.isAgentDriving(for: tid) ?? false },
+            admitHumanInput: { [weak self] tid in self?.agentAccess.admit(transportID: tid, agentInput: false) },
+            isLiveTransport: { [weak self] tid in self?.captureScope.isLiveTransport(tid) ?? false },
+            isLiveSession: { [weak self] transport in self?.isLiveSession(transport) ?? false },
+            isUnlockNotificationPendingClear: { [weak self] in self?.isUnlockNotificationPendingClear ?? true },
+            isSessionOffScreen: { [weak self] in self?.isSessionOffScreenNow ?? true },
+            ensureAccessibility: { [weak self] in self?.ensureAccessibility() ?? false },
+            onStatus: { [weak self] msg in self?.onStatus(msg) },
+            onAuditDenied: { [weak self] what, reason in self?.agentAudit.denied(what, reason) },
+            onReply: { [weak self] state, transport in self?.replyUnlock(state, to: transport) },
+            onTypedScheduleRecheck: { [weak self] in self?.scheduleUnlockRecheck(remaining: 30) }
+        ))
+    }
 
     /// Any thread: whether `peer` is an explicitly confirmed, controlling human
     /// viewer (`approvedAs == .viewer`, never agents, never legacy `.unknown`,
@@ -1672,7 +1671,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         return true
     }
 
-    private func replyUnlock(_ state: UInt8, to targetTransport: QUICTransport?) {
+    private func replyUnlock(_ state: UInt8, to targetTransport: (any HostSessionTransport)?) {
         encodeQueue.async { [weak self, weak targetTransport] in
             guard let self else { return }
             HostControlDelivery.engine(current: self.engine, sessionTransport: self.sessionTransport,
@@ -1680,255 +1679,11 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         }
     }
 
-    private func releaseUnlockSlot() {
-        lockStateLock.withLock { unlockSlotBusy = false }
-    }
-
-    /// Main thread: validates session, unlock-notification lag, cooldown,
-    /// console ownership, lock state, and Accessibility, then arms
-    /// `UnlockTypingGate`. Takes ownership of `secret` and the reserved slot,
-    /// wiping `secret` and releasing the slot on every exit path.
-    private func typeUnlockPassword(_ secret: SecretBytes, for targetTransport: QUICTransport) {
-        let now = ProcessInfo.processInfo.systemUptime
-        if pendingUnlockSecret != nil {
-            secret.wipe()
-            onStatus("unlock request: another request is already waiting; ignored")
-        } else if isUnlockNotificationPendingClear {
-            secret.wipe()
-            releaseUnlockSlot()
-            onStatus("unlock request: screen already unlocking, nothing typed")
-            replyUnlock(UnlockState.notLocked, to: targetTransport)
-        } else if !unlockCooldown.isAllowed(now: now) {
-            secret.wipe()
-            releaseUnlockSlot()
-            onStatus("unlock request: throttled (cooldown active); refused")
-            replyUnlock(UnlockState.failed, to: targetTransport)
-        } else if isSessionOffScreenNow {
-            secret.wipe()
-            releaseUnlockSlot()
-            onStatus("unlock request: session is off console, nothing typed")
-            replyUnlock(UnlockState.failed, to: targetTransport)
-        } else if !ConsoleSession.screenIsLocked {
-            secret.wipe()
-            releaseUnlockSlot()
-            onStatus("unlock request: screen not locked, nothing typed")
-            replyUnlock(UnlockState.notLocked, to: targetTransport)
-        } else if !ensureAccessibility() {
-            secret.wipe()
-            releaseUnlockSlot()
-            onStatus("unlock request: no Accessibility, nothing typed")
-            replyUnlock(UnlockState.failed, to: targetTransport)
-        } else {
-            pendingUnlockSecret = secret
-            pendingUnlockTransport = targetTransport
-            unlockGate = UnlockTypingGate(now: now)
-            unlockGateStart = now
-            unlockFieldSignal = nil
-            let t = DispatchSource.makeTimerSource(queue: .main)
-            t.schedule(deadline: .now(), repeating: UnlockTypingGate.interval)
-            t.setEventHandler { [weak self] in self?.unlockGateTick() }
-            unlockGateTimer = t
-            onStatus("unlock request: waiting for the lock screen to be ready")
-            t.resume()
-        }
-    }
-
-    /// Main thread, every 0.1 s while an unlock request is waiting.
-    private func unlockGateTick() {
-        guard var gate = unlockGate else { return }
-        guard let targetTransport = pendingUnlockTransport, isLiveSession(targetTransport) else {
-            cancelPendingUnlock()
-            return
-        }
-        let tid = ObjectIdentifier(targetTransport)
-        guard canRemoteUnlock(peer: targetTransport.peerCertificate),
-              !agentAccess.isAgentDriving(for: tid),
-              agentAccess.admit(transportID: tid, agentInput: false) == nil else {
-            cancelPendingUnlock(replyState: UnlockState.failed)
-            onStatus("unlock request: viewer no longer permitted to unlock; cancelled")
-            return
-        }
-        if isUnlockNotificationPendingClear {
-            cancelPendingUnlock(replyState: UnlockState.notLocked)
-            onStatus("unlock request: screen already unlocking, nothing typed")
-            return
-        }
-        let signal = TextFocusWatch.lockScreenFieldSignal()
-        if let signal { unlockFieldSignal = signal }
-        let onConsole = !isSessionOffScreenNow
-        let screen = UnlockLockScreen(
-            onConsole: onConsole,
-            locked: ConsoleSession.screenIsLocked && !isUnlockNotificationPendingClear,
-            displayAwake: CGDisplayIsAsleep(CGMainDisplayID()) == 0,
-            fieldReady: signal != nil)
-        let step = gate.step(now: ProcessInfo.processInfo.systemUptime, screen)
-        unlockGate = gate
-        let waited = String(format: "%.1f", ProcessInfo.processInfo.systemUptime - unlockGateStart)
-        switch step {
-        case .wait, .finished:
-            return
-        case .wakeDisplay:
-            if unlockWakeAssertion != 0 {
-                IOPMAssertionRelease(unlockWakeAssertion)
-                unlockWakeAssertion = 0
-            }
-            var activity: IOPMAssertionID = 0
-            if IOPMAssertionDeclareUserActivity("Glass Act unlock" as CFString, kIOPMUserActiveLocal, &activity) == kIOReturnSuccess {
-                unlockWakeAssertion = activity
-            }
-            onStatus("unlock request: display asleep, waking it")
-        case .type:
-            // Re-verify immediately before posting events.
-            guard !isSessionOffScreenNow else {
-                cancelPendingUnlock(replyState: UnlockState.failed)
-                onStatus("unlock request: session left console before typing, nothing typed")
-                return
-            }
-            guard !isUnlockNotificationPendingClear, ConsoleSession.screenIsLocked else {
-                cancelPendingUnlock(replyState: UnlockState.notLocked)
-                onStatus("unlock request: screen unlocked before typing, nothing typed")
-                return
-            }
-            guard TextFocusWatch.lockScreenFieldSignal() != nil else {
-                cancelPendingUnlock(replyState: UnlockState.failed)
-                onStatus("unlock request: lock screen password field disappeared before typing, nothing typed")
-                return
-            }
-            onStatus("unlock request: lock screen ready after \(waited) s (\(unlockFieldSignal ?? "loginwindow secure entry"))")
-            guard let secret = pendingUnlockSecret else {
-                cancelPendingUnlock(replyState: UnlockState.failed)
-                return
-            }
-            let result = postUnlockPassword(secret, for: targetTransport)
-            cancelPendingUnlock()
-            switch result {
-            case .typed:
-                unlockCooldown.recordAttempt(now: ProcessInfo.processInfo.systemUptime)
-                onStatus("unlock request: typed unlock password and Return")
-                replyUnlock(UnlockState.typed, to: targetTransport)
-                scheduleUnlockRecheck(remaining: 30)
-            case let .nothingTyped(reason):
-                onStatus("unlock request: \(reason), nothing typed")
-                replyUnlock(UnlockState.failed, to: targetTransport)
-            case .typedWithoutReturn:
-                unlockCooldown.recordAttempt(now: ProcessInfo.processInfo.systemUptime)
-                onStatus("unlock request: lock screen state changed mid-typing; Return not posted")
-                replyUnlock(UnlockState.failed, to: targetTransport)
-            }
-        case .notLocked:
-            cancelPendingUnlock(replyState: UnlockState.notLocked)
-            onStatus("unlock request: screen unlocked while waiting, nothing typed")
-        case .notReady:
-            let lastSignal = unlockFieldSignal ?? "none"
-            cancelPendingUnlock(replyState: UnlockState.failed)
-            onStatus("unlock request: lock screen not ready after \(waited) s (on console: \(screen.onConsole), "
-                     + "display awake: \(screen.displayAwake), field signal: \(lastSignal)), nothing typed")
-        }
-    }
-
-    /// Main thread: transcodes UTF-8 directly into a wiped UTF-16 buffer (no
-    /// `String` or slice copies), pre-builds all `CGEvent`s from the dedicated
-    /// main-thread `unlockKeySource`, and re-verifies live lock-screen readiness
-    /// (`kCGSSessionSecureInputPID` owned by system `loginwindow`, locked, on
-    /// console, no pending unlock notification) immediately before every chunk
-    /// pair and before Return (keyCode 36). Posts to `.cghidEventTap` (same
-    /// HID path manual Screen Sharing typing uses; `loginwindow` ignores
-    /// user-space `CGEventPostToPid`). Never logs the password or its length.
-    private func postUnlockPassword(_ secret: SecretBytes, for targetTransport: QUICTransport) -> UnlockPostResult {
-        let tid = ObjectIdentifier(targetTransport)
-        func stillAuthorizedAndLocked() -> Bool {
-            captureScope.isLiveTransport(tid)
-                && isLiveSession(targetTransport)
-                && canRemoteUnlock(peer: targetTransport.peerCertificate)
-                && !agentAccess.isAgentDriving(for: tid)
-                && agentAccess.admit(transportID: tid, agentInput: false) == nil
-                && !isUnlockNotificationPendingClear
-                && ConsoleSession.screenIsLocked
-                && !isSessionOffScreenNow
-                && TextFocusWatch.lockScreenFieldSignal() != nil
-        }
-        let units = UnsafeMutableBufferPointer<UInt16>.allocate(capacity: UnlockState.maxPasswordBytes)
-        defer {
-            if let base = units.baseAddress {
-                let byteLen = units.count * MemoryLayout<UInt16>.stride
-                _ = memset_s(base, byteLen, 0, byteLen)
-            }
-            units.deallocate()
-        }
-        let unitCount: Int? = secret.withUnsafeBytes { raw in
-            UnlockPasswordValidation.transcodeUTF16(utf8: raw, into: units)
-        }
-        guard let unitCount, unitCount > 0, let unitBase = units.baseAddress else {
-            return .nothingTyped(reason: "invalid password text")
-        }
-
-        // Pre-build every CGEvent before posting anything so a construction
-        // failure never submits a partial password or omits Return.
-        var chunkPairs: [(down: CGEvent, up: CGEvent)] = []
-        var i = 0
-        while i < unitCount {
-            var end = min(i + 20, unitCount)
-            if end < unitCount, UTF16.isTrailSurrogate(units[end]) { end -= 1 }
-            let len = end - i
-            guard len > 0 else { return .nothingTyped(reason: "invalid UTF-16 chunk boundary") }
-            guard let down = CGEvent(keyboardEventSource: unlockKeySource, virtualKey: 0, keyDown: true),
-                  let up = CGEvent(keyboardEventSource: unlockKeySource, virtualKey: 0, keyDown: false) else {
-                return .nothingTyped(reason: "failed to construct keyboard event")
-            }
-            down.flags = []
-            up.flags = []
-            down.keyboardSetUnicodeString(stringLength: len, unicodeString: unitBase + i)
-            up.keyboardSetUnicodeString(stringLength: len, unicodeString: unitBase + i)
-            chunkPairs.append((down, up))
-            i = end
-        }
-        guard let returnDown = CGEvent(keyboardEventSource: unlockKeySource, virtualKey: 36, keyDown: true),
-              let returnUp = CGEvent(keyboardEventSource: unlockKeySource, virtualKey: 36, keyDown: false) else {
-            return .nothingTyped(reason: "failed to construct Return event")
-        }
-        returnDown.flags = []
-        returnUp.flags = []
-
-        var postedAny = false
-        for pair in chunkPairs {
-            guard stillAuthorizedAndLocked() else {
-                return postedAny ? .typedWithoutReturn : .nothingTyped(reason: "lock screen or authorization state changed before typing")
-            }
-            pair.down.post(tap: .cghidEventTap)
-            pair.up.post(tap: .cghidEventTap)
-            postedAny = true
-        }
-        guard stillAuthorizedAndLocked() else {
-            return .typedWithoutReturn
-        }
-        returnDown.post(tap: .cghidEventTap)
-        returnUp.post(tap: .cghidEventTap)
-        return .typed
-    }
-
-    /// Main thread: drops any pending unlock request, wipes its `SecretBytes`
-    /// in place with `memset_s`, releases any wake assertion and the in-flight
-    /// slot, and optionally replies with `replyState`.
+    /// Main thread: drops any pending unlock request, wipes its `SecretBytes`,
+    /// releases any wake assertion and the in-flight slot, and optionally
+    /// replies with `replyState`.
     private func cancelPendingUnlock(replyState: UInt8? = nil) {
-        let target = pendingUnlockTransport
-        let hadPending = pendingUnlockSecret != nil
-        unlockGateTimer?.cancel()
-        unlockGateTimer = nil
-        unlockGate = nil
-        unlockFieldSignal = nil
-        pendingUnlockTransport = nil
-        pendingUnlockSecret?.wipe()
-        pendingUnlockSecret = nil
-        if unlockWakeAssertion != 0 {
-            IOPMAssertionRelease(unlockWakeAssertion)
-            unlockWakeAssertion = 0
-        }
-        if hadPending {
-            releaseUnlockSlot()
-        }
-        if let state = replyState, hadPending, let target {
-            replyUnlock(state, to: target)
-        }
+        remoteUnlock.cancelPending(replyState: replyState)
     }
 
     /// Accessibility (TCC) is required for CGEventPost. Checked SILENTLY
@@ -3952,7 +3707,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
                 engine?.sendUITree(requestID: requestID, status: UITreeStatus.refused, json: [])
                 return
             }
-            let pinnedBox = UnsafeSendableBox(self.lockStateLock.withLock { self.syncedSharedAXWindow })
+            let pinned = self.lockStateLock.withLock { self.syncedSharedAXWindow }
             // One read at a time: each walks another app's accessibility
             // tree, which blocks that app while it answers. A viewer asks
             // once and waits for the answer, so another while one runs is
@@ -3968,7 +3723,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
             let engineQueue = self.encodeQueue
             DispatchQueue.global(qos: .userInitiated).async { [weak self, weak transport] in
                 let answer = UITreeBuilder.build(windowID: windowID, scope: scope,
-                                                 pinnedWindow: pinnedBox.value, maxNodes: maxNodes) { rect in
+                                                 pinnedWindow: pinned, maxNodes: maxNodes) { rect in
                     CGRect(x: (rect.minX - origin.x) * scale, y: (rect.minY - origin.y) * scale,
                            width: rect.width * scale, height: rect.height * scale)
                 }
@@ -4117,60 +3872,8 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         engine.unlockAvailable = canRemoteUnlock(peer: transport.peerCertificate)
         engine.onUnlockType = { [weak self, weak engine, weak transport] password in
             guard let self else { password.wipe(); return }
-            let peer = transport?.peerCertificate
-            // Enforce eligibility and reserve the single in-flight slot right
-            // on `encodeQueue` so ineligible or repeated requests never queue
-            // closures retaining password bytes on `main`.
-            let agentInvolved = self.authorizedViewers.isAgentPeer(peer) || self.agentAccess.isAgentDriving(for: tid)
-            guard self.canRemoteUnlock(peer: peer), !self.agentAccess.isAgentDriving(for: tid),
-                  self.agentAccess.admit(transportID: tid, agentInput: false) == nil else {
-                password.wipe()
-                let why = agentInvolved ? "agents cannot unlock this Mac"
-                    : (self.agentAccess.admit(transportID: tid, agentInput: false)?.reason ?? "not permitted")
-                if agentInvolved { self.agentAudit.denied("unlock", why) }
-                self.onStatus("unlock request: refused (\(why)), nothing typed")
-                engine?.sendUnlockState(UnlockState.failed)
-                return
-            }
-            let validUTF8 = password.withUnsafeBytes { UnlockPasswordValidation.isValidUTF8($0) }
-            guard validUTF8 else {
-                password.wipe()
-                self.onStatus("unlock request: invalid password text, nothing typed")
-                engine?.sendUnlockState(UnlockState.failed)
-                return
-            }
-            let reserved = self.lockStateLock.withLock { () -> Bool in
-                guard !self.unlockSlotBusy else { return false }
-                self.unlockSlotBusy = true
-                return true
-            }
-            guard reserved else {
-                password.wipe()
-                self.onStatus("unlock request: another request is already waiting; ignored")
-                return
-            }
-            let deliveredTransport = transport
-            DispatchQueue.main.async { [weak self, weak deliveredTransport] in
-                guard let self else { password.wipe(); return }
-                guard let deliveredTransport, self.isLiveSession(deliveredTransport) else {
-                    password.wipe()
-                    self.releaseUnlockSlot()
-                    return
-                }
-                let livePeer = deliveredTransport.peerCertificate
-                let liveAgent = self.authorizedViewers.isAgentPeer(livePeer) || self.agentAccess.isAgentDriving(for: tid)
-                guard self.canRemoteUnlock(peer: livePeer), !self.agentAccess.isAgentDriving(for: tid),
-                      self.agentAccess.admit(transportID: tid, agentInput: false) == nil else {
-                    password.wipe()
-                    self.releaseUnlockSlot()
-                    let why = liveAgent ? "agents cannot unlock this Mac"
-                        : (self.agentAccess.admit(transportID: tid, agentInput: false)?.reason ?? "not permitted")
-                    if liveAgent { self.agentAudit.denied("unlock", why) }
-                    self.onStatus("unlock request: refused (\(why)), nothing typed")
-                    self.replyUnlock(UnlockState.failed, to: deliveredTransport)
-                    return
-                }
-                self.typeUnlockPassword(password, for: deliveredTransport)
+            self.remoteUnlock.handleRequest(password, from: transport) { state in
+                engine?.sendUnlockState(state)
             }
         }
         engine.onWindowControl = { [weak self, weak transport] action, width, height in

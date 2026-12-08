@@ -13,25 +13,25 @@
 import AppKit
 import ApplicationServices
 import Carbon.HIToolbox
+public import CoreGraphics
 import Darwin
-import Foundation
+public import Foundation
 import GlassActCore
-import GlassActShare
-import GlassActTransport
-import GlassActWire
+public import GlassActTransport
+public import GlassActWire
 
-final class TextFocusWatch: @unchecked Sendable {
-    enum Gate: @unchecked Sendable {
+public final class TextFocusWatch: @unchecked Sendable {
+    public enum Gate: @unchecked Sendable {
         /// No active session (or engine mid-rebuild with policy still permitting
         /// focus): skip AX queries without clearing the engine's focus state.
         case inactive
         /// Bound session where reporting is suppressed (locked, off console,
         /// paused, single-window mode, capture inactive, or View Only): clear to
         /// `.none` on the engine and skip AX queries.
-        case suppressed(QUICTransport)
+        case suppressed(any HostSessionTransport)
         /// Running, eligible full-display session: query AX, clip results to
         /// `displayBounds` (global points), and tag delivery with `generation`.
-        case active(QUICTransport, CGRect, UInt64)
+        case active(any HostSessionTransport, CGRect, UInt64)
     }
 
     private let queue = DispatchQueue(label: "glassact.host.text-focus")
@@ -40,7 +40,9 @@ final class TextFocusWatch: @unchecked Sendable {
     /// Delivers `WireTextFocus` to the bound transport's engine via
     /// `HostControlDelivery` (`engine.setTextFocus`), verifying `generation`
     /// (nil for suppression) and live eligibility on `encodeQueue`.
-    private let deliver: @Sendable (QUICTransport, UInt64?, WireTextFocus) -> Void
+    private let deliver: @Sendable (any HostSessionTransport, UInt64?, WireTextFocus) -> Void
+    private let focusReader: @Sendable (CGRect) -> WireTextFocus
+    private let uptimeProvider: @Sendable () -> TimeInterval
 
     private var lastDeliveredFocus: WireTextFocus?
     private var lastTransport: ObjectIdentifier?
@@ -48,20 +50,27 @@ final class TextFocusWatch: @unchecked Sendable {
     private var lastQueryUptime: TimeInterval = 0
     private var queryPending = false
     private var sessionActive = false
-    private var timer: DispatchSourceTimer?
+    private var timer: (any DispatchSourceTimer)?
     private var workspaceObserver: (any NSObjectProtocol)?
     private static let minGap: TimeInterval = 0.15
 
-    init(
+    public init(
         queryGate: @escaping @Sendable (@escaping @Sendable (Gate) -> Void) -> Void,
-        deliver: @escaping @Sendable (QUICTransport, UInt64?, WireTextFocus) -> Void
+        deliver: @escaping @Sendable (any HostSessionTransport, UInt64?, WireTextFocus) -> Void,
+        focusReader: @escaping @Sendable (CGRect) -> WireTextFocus = TextFocusWatch.currentFocus,
+        uptime: @escaping @Sendable () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
+        observeWorkspaceActivation: Bool = true
     ) {
         self.queryGate = queryGate
         self.deliver = deliver
-        workspaceObserver = NSWorkspace.shared.notificationCenter.addObserver(
-            forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: nil
-        ) { [weak self] _ in
-            self?.poke()
+        self.focusReader = focusReader
+        self.uptimeProvider = uptime
+        if observeWorkspaceActivation {
+            workspaceObserver = NSWorkspace.shared.notificationCenter.addObserver(
+                forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: nil
+            ) { [weak self] _ in
+                self?.poke()
+            }
         }
     }
 
@@ -74,7 +83,7 @@ final class TextFocusWatch: @unchecked Sendable {
 
     /// A viewer session went live: reset cached state, start the 1 s fallback
     /// timer, and query immediately.
-    func sessionStarted() {
+    public func sessionStarted() {
         queue.async { [weak self] in
             guard let self else { return }
             self.sessionActive = true
@@ -93,7 +102,7 @@ final class TextFocusWatch: @unchecked Sendable {
     }
 
     /// The viewer session ended: stop the fallback timer and clear cached state.
-    func sessionEnded() {
+    public func sessionEnded() {
         queue.async { [weak self] in
             guard let self else { return }
             self.sessionActive = false
@@ -109,11 +118,11 @@ final class TextFocusWatch: @unchecked Sendable {
     /// The viewer clicked (button up), typed (key up), switched apps, or host
     /// gating state changed. Uses monotonic `systemUptime` so NTP / wall-clock
     /// steps can never stall debouncing.
-    func poke() {
+    public func poke() {
         queue.async { [weak self] in
             guard let self, self.sessionActive, !self.queryPending else { return }
             self.queryPending = true
-            let elapsed = max(0, ProcessInfo.processInfo.systemUptime - self.lastQueryUptime)
+            let elapsed = max(0, self.uptimeProvider() - self.lastQueryUptime)
             let wait = max(0.08, min(Self.minGap, Self.minGap - elapsed))
             self.queue.asyncAfter(deadline: .now() + wait) { [weak self] in
                 guard let self else { return }
@@ -127,11 +136,17 @@ final class TextFocusWatch: @unchecked Sendable {
     /// Immediately re-check gating (e.g. lock, pause, single-window entry,
     /// View Only or agent policy change) so a suppressed session clears to
     /// `.none` without waiting for debounce.
-    func refreshGateNow() {
+    public func refreshGateNow() {
         queue.async { [weak self] in
             guard let self, self.sessionActive else { return }
             self.query()
         }
+    }
+
+    /// Tests: drains both the queued `query()` call and the reply hop back onto `queue`.
+    func flushForTesting() {
+        queue.sync {}
+        queue.sync {}
     }
 
     // MARK: - queue
@@ -161,8 +176,8 @@ final class TextFocusWatch: @unchecked Sendable {
                         self.lastGeneration = generation
                         self.lastDeliveredFocus = nil
                     }
-                    self.lastQueryUptime = ProcessInfo.processInfo.systemUptime
-                    let focus = Self.currentFocus(within: displayBounds)
+                    self.lastQueryUptime = self.uptimeProvider()
+                    let focus = self.focusReader(displayBounds)
                     // Let `HostEngine.setTextFocus` own deduplication so a
                     // focus result dropped during an engine swap never sticks
                     // the watcher's cache ahead of the live engine.
@@ -176,7 +191,7 @@ final class TextFocusWatch: @unchecked Sendable {
     // MARK: - Accessibility queries (numbers & roles only; never text content)
 
     /// Roles that accept typed text.
-    static let textRoles: Set<String> = [
+    public static let textRoles: Set<String> = [
         kAXTextFieldRole as String,
         kAXTextAreaRole as String,
         kAXComboBoxRole as String,
@@ -188,7 +203,7 @@ final class TextFocusWatch: @unchecked Sendable {
     /// setting a process-global timeout on the system-wide element), suppresses
     /// secure password fields and Secure Event Input before reading caret
     /// geometry, and filters results to `displayBounds` (global points).
-    static func currentFocus(within displayBounds: CGRect) -> WireTextFocus {
+    public static func currentFocus(within displayBounds: CGRect) -> WireTextFocus {
         guard AXIsProcessTrusted(),
               !IsSecureEventInputEnabled(),
               ConsoleSession.sessionIsOnConsole,
@@ -214,11 +229,15 @@ final class TextFocusWatch: @unchecked Sendable {
             || (caret != nil && isEditable(el))
         guard takesText else { return .none }
 
-        // Clip field and caret independently to the shared display bounds.
-        // If a caret exists and lies wholly on an unshared display (straddling
-        // window), suppress completely so off-display keystroke movement never
-        // leaks over TEXT_FOCUS.
-        let field = frame(el)
+        return clipToDisplay(field: frame(el), caret: caret, displayBounds: displayBounds)
+    }
+
+    /// Clips field and caret rects independently to `displayBounds` (global
+    /// points). If a caret exists and lies wholly on an unshared display
+    /// (straddling window), suppresses completely so off-display keystroke
+    /// movement never leaks over `TEXT_FOCUS`.
+    static func clipToDisplay(field: CGRect?, caret: CGRect?, displayBounds: CGRect) -> WireTextFocus {
+        guard displayBounds.width > 0, displayBounds.height > 0 else { return .none }
         let clippedField: CGRect? = field.flatMap { f in
             guard UITreeAccessScope.windowIntersectsDisplay(
                 axMinX: f.minX, axMinY: f.minY,
@@ -269,7 +288,7 @@ final class TextFocusWatch: @unchecked Sendable {
     ///    path (so an unprivileged process named `"loginwindow"` cannot spoof it);
     /// 5. An on-screen window owned by that exact `securePID` sits at or above
     ///    `CGWindowLevelForKey(.screenSaverWindow)` (1000).
-    static func lockScreenFieldSignal() -> String? {
+    public static func lockScreenFieldSignal() -> String? {
         guard IsSecureEventInputEnabled() else { return nil }
         guard let info = CGSessionCopyCurrentDictionary() as? [String: Any],
               (info["CGSSessionScreenIsLocked"] as? Bool) == true,
