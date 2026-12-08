@@ -71,6 +71,7 @@ public final class InProcTransport: GlassActTransport, @unchecked Sendable {
     public var onVideoReset: () -> Void = {}
     public var onState: (TransportState) -> Void = { _ in }
     public var peerCertificate: QUICTransport.PeerCertificate?
+    public var observedHostFingerprint: String?
     public var remoteAddress = "inproc"
     public var lastFailReason = ""
     public var peerClosedCleanly = false

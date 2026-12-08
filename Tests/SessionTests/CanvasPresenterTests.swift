@@ -1,0 +1,624 @@
+#if os(macOS)
+import AppKit
+#endif
+import CoreGraphics
+import Foundation
+import GlassActCore
+import GlassActSession
+import GlassActSync
+import GlassActTransport
+import GlassActWire
+import IOSurface
+import Testing
+
+/// Thread-safe in-process `ViewerSessionTransport` + host-side peer for testing
+/// `ViewerSession`, `ViewerController`, `CanvasPresenter`, and `GlassActCanvasView`
+/// over a custom transport without UDP/QUIC sockets (§6, #42).
+private final class PipeEndpoint: ViewerSessionTransport, @unchecked Sendable {
+    struct Callbacks {
+        var onControl: (Data) -> Void = { _ in }
+        var onDatagram: (Data) -> Void = { _ in }
+        var onVideo: (Data) -> Void = { _ in }
+        var onVideoReset: () -> Void = {}
+        var onState: (TransportState) -> Void = { _ in }
+        var observedHostFingerprint: String?
+        var lastFailReason = ""
+        var state: TransportState = .connecting
+        var started = false
+        var autoEstablish = true
+        var closed = false
+        var peerClosedCleanly = false
+        var sentControl: [Data] = []
+    }
+
+    private let state = Mutex(Callbacks())
+    weak var peer: PipeEndpoint?
+    private let deliveryQueue: DispatchQueue
+
+    init(deliveryQueue: DispatchQueue) {
+        self.deliveryQueue = deliveryQueue
+    }
+
+    var maxDatagramSize: Int { 1452 }
+    var videoBacklogBytes: Int { 0 }
+
+    var onControl: (Data) -> Void {
+        get { state.withLock { $0.onControl } }
+        set { state.withLock { $0.onControl = newValue } }
+    }
+    var onDatagram: (Data) -> Void {
+        get { state.withLock { $0.onDatagram } }
+        set { state.withLock { $0.onDatagram = newValue } }
+    }
+    var onVideo: (Data) -> Void {
+        get { state.withLock { $0.onVideo } }
+        set { state.withLock { $0.onVideo = newValue } }
+    }
+    var onVideoReset: () -> Void {
+        get { state.withLock { $0.onVideoReset } }
+        set { state.withLock { $0.onVideoReset = newValue } }
+    }
+    var onState: (TransportState) -> Void {
+        get { state.withLock { $0.onState } }
+        set { state.withLock { $0.onState = newValue } }
+    }
+    var observedHostFingerprint: String? {
+        get { state.withLock { $0.observedHostFingerprint } }
+        set { state.withLock { $0.observedHostFingerprint = newValue } }
+    }
+    var lastFailReason: String {
+        get { state.withLock { $0.lastFailReason } }
+        set { state.withLock { $0.lastFailReason = newValue } }
+    }
+    var peerClosedCleanly: Bool {
+        state.withLock { $0.peerClosedCleanly }
+    }
+    var sentControlMessages: [Data] {
+        state.withLock { $0.sentControl }
+    }
+
+    var autoEstablish: Bool {
+        get { state.withLock { $0.autoEstablish } }
+        set { state.withLock { $0.autoEstablish = newValue } }
+    }
+
+    func start() {
+        let shouldEstablish = state.withLock { s -> Bool in
+            guard !s.started else { return false }
+            s.started = true
+            return s.autoEstablish && !s.closed
+        }
+        guard shouldEstablish else { return }
+        emit(.ready)
+        peer?.emit(.ready)
+    }
+
+    func emit(_ next: TransportState) {
+        let shouldEmit: Bool = state.withLock { s in
+            switch (s.state, next) {
+            case (.connecting, .ready), (.connecting, .failed), (.connecting, .cancelled),
+                 (.ready, .failed), (.ready, .cancelled):
+                s.state = next
+                return true
+            default:
+                return false
+            }
+        }
+        if shouldEmit {
+            deliveryQueue.async {
+                let cb = self.state.withLock { $0.onState }
+                cb(next)
+            }
+        }
+    }
+
+    func sendControl(_ data: Data) {
+        let closed = state.withLock { s -> Bool in
+            if !s.closed { s.sentControl.append(data) }
+            return s.closed
+        }
+        guard !closed, let peer else { return }
+        deliveryQueue.async {
+            let cb = peer.state.withLock { $0.closed ? nil : $0.onControl }
+            cb?(data)
+        }
+    }
+
+    func sendDatagram(_ data: Data) {
+        guard !state.withLock({ $0.closed }), let peer else { return }
+        deliveryQueue.async {
+            let cb = peer.state.withLock { $0.closed ? nil : $0.onDatagram }
+            cb?(data)
+        }
+    }
+
+    func sendVideo(_ data: Data) {
+        guard !state.withLock({ $0.closed }), let peer else { return }
+        deliveryQueue.async {
+            let cb = peer.state.withLock { $0.closed ? nil : $0.onVideo }
+            cb?(data)
+        }
+    }
+
+    func cancel() {
+        state.withLock { s in
+            s.closed = true
+            if s.lastFailReason.isEmpty { s.lastFailReason = "cancelled locally" }
+        }
+        emit(.cancelled)
+        peer?.state.withLock { $0.closed = true }
+        peer?.emit(.failed)
+    }
+
+    func close(after last: Data, grace: TimeInterval) {
+        let alreadyClosed = state.withLock { s -> Bool in
+            if s.closed { return true }
+            s.closed = true
+            s.sentControl.append(last)
+            return false
+        }
+        guard !alreadyClosed else { return }
+        let peerRef = peer
+        deliveryQueue.async {
+            if let peerRef {
+                let cb = peerRef.state.withLock { s -> ((Data) -> Void)? in
+                    s.peerClosedCleanly = true
+                    return s.closed ? nil : s.onControl
+                }
+                cb?(last)
+            }
+            self.emit(.cancelled)
+            peerRef?.state.withLock { $0.closed = true }
+            peerRef?.emit(.failed)
+        }
+    }
+}
+
+private func makePipePair() -> (host: PipeEndpoint, viewer: PipeEndpoint) {
+    let q = DispatchQueue(label: "test.pipe.delivery")
+    let host = PipeEndpoint(deliveryQueue: q)
+    let viewer = PipeEndpoint(deliveryQueue: q)
+    host.peer = viewer
+    viewer.peer = host
+    return (host, viewer)
+}
+
+private func makeBGRA(width: Int, height: Int, seed: UInt8) -> [UInt8] {
+    var buf = [UInt8](repeating: 0, count: width * height * 4)
+    for y in 0..<height {
+        for x in 0..<width {
+            let i = (y * width + x) * 4
+            buf[i + 0] = seed &+ UInt8((x &* 3) & 0xFF)
+            buf[i + 1] = seed &+ UInt8((y &* 5) & 0xFF)
+            buf[i + 2] = seed &+ UInt8((x ^ y) & 0xFF)
+            buf[i + 3] = 255
+        }
+    }
+    return buf
+}
+
+private func surfacePixels(_ surface: IOSurface, width: Int, height: Int) -> [UInt8] {
+    surface.lock(options: .readOnly, seed: nil)
+    defer { surface.unlock(options: .readOnly, seed: nil) }
+    var out = [UInt8](repeating: 0, count: width * height * 4)
+    let srcBase = surface.baseAddress
+    let srcStride = surface.bytesPerRow
+    out.withUnsafeMutableBytes { dst in
+        let dstBase = dst.baseAddress!
+        for row in 0..<height {
+            dstBase.advanced(by: row * width * 4)
+                .copyMemory(from: srcBase.advanced(by: row * srcStride), byteCount: width * 4)
+        }
+    }
+    return out
+}
+
+private func waitUntil(_ seconds: Double, _ condition: @escaping @Sendable () -> Bool) async -> Bool {
+    let deadline = Date().addingTimeInterval(seconds)
+    while Date() < deadline {
+        if condition() { return true }
+        try? await Task.sleep(for: .milliseconds(10))
+    }
+    return condition()
+}
+
+@MainActor
+private func waitUntilMain(_ seconds: Double, _ condition: () -> Bool) async -> Bool {
+    let deadline = Date().addingTimeInterval(seconds)
+    while Date() < deadline {
+        if condition() { return true }
+        try? await Task.sleep(for: .milliseconds(10))
+    }
+    return condition()
+}
+
+// MARK: - Pure Canvas Helper Tests
+
+@Suite("Canvas Helpers")
+struct CanvasHelperTests {
+    @Test("LocalCursorEcho holds recent position and expires after holdDuration")
+    func localCursorEchoLifecycle() {
+        var echo = LocalCursorEcho(holdDuration: 1.0)
+        #expect(echo.activePosition(at: 10.0) == nil)
+
+        echo.note(x: 120, y: 240, at: 10.0)
+        #expect(echo.activePosition(at: 10.0)?.x == 120)
+        #expect(echo.activePosition(at: 10.0)?.y == 240)
+        #expect(echo.activePosition(at: 10.99)?.x == 120)
+        #expect(echo.activePosition(at: 11.0) == nil)
+
+        echo.note(x: 50, y: 60, at: 12.0)
+        #expect(echo.activePosition(at: 12.5)?.x == 50)
+        echo.clear()
+        #expect(echo.activePosition(at: 12.5) == nil)
+    }
+
+    @Test("ClickCounter tracks single, double, triple clicks and resets on timeout, slop, or button change")
+    func clickCounterCadence() {
+        var counter = ClickCounter()
+        #expect(counter.press(at: CGPoint(x: 100, y: 100), button: 0, time: 1.0, slop: 10) == 1)
+        #expect(counter.press(at: CGPoint(x: 105, y: 102), button: 0, time: 1.2, slop: 10) == 2)
+        #expect(counter.press(at: CGPoint(x: 104, y: 103), button: 0, time: 1.35, slop: 10) == 3)
+        // Wraps back to 1 on fourth click
+        #expect(counter.press(at: CGPoint(x: 104, y: 103), button: 0, time: 1.5, slop: 10) == 1)
+
+        // Different button resets
+        #expect(counter.press(at: CGPoint(x: 104, y: 103), button: 1, time: 1.6, slop: 10) == 1)
+        // Beyond slop resets
+        #expect(counter.press(at: CGPoint(x: 125, y: 103), button: 1, time: 1.7, slop: 10) == 1)
+        // Beyond 0.4 s interval resets
+        #expect(counter.press(at: CGPoint(x: 125, y: 103), button: 1, time: 2.2, slop: 10) == 1)
+    }
+
+    @Test("CanvasFitPlacement computes whole-pixel origins, cover snaps, near-1:1 snaps, and magnification filter")
+    func fitPlacementRules() {
+        #expect(CanvasFitPlacement.compute(bounds: .zero, gridWidth: 100, gridHeight: 100, backingScale: 2) == nil)
+        #expect(CanvasFitPlacement.compute(bounds: CGSize(width: 500, height: 500), gridWidth: 0, gridHeight: 100, backingScale: 2) == nil)
+
+        // Exact 1:1 on Retina (2x): 2000x1000 px in 1000x500 pt
+        let exact = CanvasFitPlacement.compute(bounds: CGSize(width: 1000, height: 500),
+                                               gridWidth: 2000, gridHeight: 1000, backingScale: 2)
+        #expect(exact?.fit == 1)
+        #expect(exact?.origin == .zero)
+        #expect(exact?.usesNearestMagnification == true)
+
+        // Exact 2x upscale uses nearest; 1.5x fractional upscale uses linear
+        let doubleUp = CanvasFitPlacement.compute(bounds: CGSize(width: 1000, height: 500),
+                                                  gridWidth: 1000, gridHeight: 500, backingScale: 2)
+        #expect(doubleUp?.fit == 2)
+        #expect(doubleUp?.usesNearestMagnification == true)
+
+        let fractional = CanvasFitPlacement.compute(bounds: CGSize(width: 750, height: 375),
+                                                    gridWidth: 1000, gridHeight: 500, backingScale: 2)
+        #expect(fractional != nil)
+        #expect(abs((fractional?.fit ?? 0) - 1.5) < 0.0001)
+        #expect(fractional?.usesNearestMagnification == false)
+
+        // Near-1:1 within 1% covering window (1470x924 canvas in 1470x923 view at 1x) snaps to 1.0
+        let nearOne = CanvasFitPlacement.compute(bounds: CGSize(width: 1470, height: 923),
+                                                 gridWidth: 1470, gridHeight: 924, backingScale: 1)
+        #expect(nearOne?.fit == 1)
+        #expect(nearOne?.usesNearestMagnification == true)
+
+        // Letterboxed view snaps origin to whole device pixels (backingScale = 2 → multiples of 0.5 pt)
+        let letterboxed = CanvasFitPlacement.compute(bounds: CGSize(width: 801, height: 400),
+                                                     gridWidth: 800, gridHeight: 800, backingScale: 2)
+        #expect(letterboxed != nil)
+        if let origin = letterboxed?.origin {
+            #expect(abs((origin.x * 2) - (origin.x * 2).rounded()) < 1e-6)
+            #expect(abs((origin.y * 2) - (origin.y * 2).rounded()) < 1e-6)
+        }
+    }
+}
+
+// MARK: - ViewerSessionTransport & CanvasPresenter Tests
+
+@Suite("CanvasPresenter & Custom Transport")
+struct CanvasPresenterTests {
+    @Test("ViewerSession over custom ViewerSessionTransport delivers byte-exact IOSurface via CanvasPresenter and auto-adopts resize")
+    @MainActor
+    func customTransportPresenterAndAutoResize() async throws {
+        let (hostPipe, viewerPipe) = makePipePair()
+        let hostQueue = DispatchQueue(label: "test.presenter.host")
+        let width1 = 128, height1 = 64
+        let frame1 = makeBGRA(width: width1, height: height1, seed: 17)
+        let host = HostEngine(width: width1, height: height1, transport: hostPipe)
+
+        hostPipe.onControl = { data in
+            hostQueue.async { host.handleControl(data, nowUS: MonotonicClock.nowUS) }
+        }
+
+        let session = ViewerSession(
+            transport: viewerPipe,
+            deliversOnQueue: false,
+            target: "pipe-test",
+            options: .init(cursorMetadata: true, video: false, deviceName: "EmbedTest")
+        )
+        let controller = ViewerController(session: session, cursorMetadata: true)
+
+        // Mount CanvasPresenter BEFORE HELLO arrives (grid == nil, autoAdoptGrid == true)
+        let presenter = CanvasPresenter(controller: controller)
+        #expect(presenter.grid == nil)
+        #expect(presenter.autoAdoptGrid == true)
+
+        var adoptedGrids: [TileGrid] = []
+        var frameCount = 0
+        presenter.onGridChanged = { adoptedGrids.append($0) }
+        presenter.onFrame = { _ in frameCount += 1 }
+
+        controller.start()
+        hostQueue.async {
+            host.start(nowUS: MonotonicClock.nowUS)
+        }
+
+        let handshakeReady = await waitUntil(2.0) {
+            hostQueue.sync { host.state == .running }
+        }
+        #expect(handshakeReady)
+
+        // Submit frame #1 from host and drive presenter ticks until surface lands
+        hostQueue.async {
+            frame1.withUnsafeBytes { buf in
+                let now = MonotonicClock.nowUS
+                host.encodeTick(frame: buf, bytesPerRow: width1 * 4,
+                                dirtyRects: nil, captureTimestampUS: now, nowUS: now)
+            }
+            host.tick(nowUS: MonotonicClock.nowUS)
+        }
+
+        let frame1Exact = await waitUntilMain(2.0) {
+            presenter.step()
+            hostQueue.async {
+                frame1.withUnsafeBytes { buf in
+                    let now = MonotonicClock.nowUS
+                    host.encodeTick(frame: buf, bytesPerRow: width1 * 4,
+                                    dirtyRects: [], captureTimestampUS: now, nowUS: now)
+                }
+                host.tick(nowUS: MonotonicClock.nowUS)
+            }
+            guard let surface = presenter.currentSurface,
+                  let g = presenter.grid, g.width == width1, g.height == height1 else {
+                return false
+            }
+            return surfacePixels(surface, width: width1, height: height1) == frame1
+        }
+        #expect(frame1Exact)
+        #expect(adoptedGrids.count == 1)
+        #expect(adoptedGrids.first?.width == width1)
+        #expect(adoptedGrids.first?.height == height1)
+        #expect(frameCount >= 1)
+
+        // In-session resize: host switches to 192x128; presenter auto-adopts and blits byte-exact frame #2
+        let width2 = 192, height2 = 128
+        let frame2 = makeBGRA(width: width2, height: height2, seed: 99)
+        let host2 = HostEngine(width: width2, height: height2, transport: hostPipe)
+        hostPipe.onControl = { data in
+            hostQueue.async { host2.handleControl(data, nowUS: MonotonicClock.nowUS) }
+        }
+        hostQueue.async {
+            host2.start(nowUS: MonotonicClock.nowUS)
+        }
+
+        let host2Running = await waitUntil(2.0) {
+            hostQueue.sync { host2.state == .running }
+        }
+        #expect(host2Running)
+
+        hostQueue.async {
+            frame2.withUnsafeBytes { buf in
+                let now = MonotonicClock.nowUS
+                host2.encodeTick(frame: buf, bytesPerRow: width2 * 4,
+                                 dirtyRects: nil, captureTimestampUS: now, nowUS: now)
+            }
+            host2.tick(nowUS: MonotonicClock.nowUS)
+        }
+
+        let frame2Exact = await waitUntilMain(2.0) {
+            presenter.step()
+            hostQueue.async {
+                frame2.withUnsafeBytes { buf in
+                    let now = MonotonicClock.nowUS
+                    host2.encodeTick(frame: buf, bytesPerRow: width2 * 4,
+                                     dirtyRects: [], captureTimestampUS: now, nowUS: now)
+                }
+                host2.tick(nowUS: MonotonicClock.nowUS)
+            }
+            guard let surface = presenter.currentSurface,
+                  let g = presenter.grid, g.width == width2, g.height == height2 else {
+                return false
+            }
+            return surfacePixels(surface, width: width2, height: height2) == frame2
+        }
+        #expect(frame2Exact)
+        #expect(adoptedGrids.count == 2)
+        #expect(adoptedGrids.last?.width == width2)
+        #expect(adoptedGrids.last?.height == height2)
+
+        // Deliberate stop sends VIEWER_BYE cleanly without triggering onConnectionFailed
+        var failed = false
+        controller.onConnectionFailed = { failed = true }
+        controller.stop(bye: ViewerBye.disconnected)
+
+        let peerSawCleanClose = await waitUntil(2.0) { hostPipe.peerClosedCleanly }
+        #expect(peerSawCleanClose)
+        #expect(!failed)
+    }
+
+    @Test("ViewerSession reports hostKeyChanged when custom transport observes mismatched pinned key")
+    func pinnedHostKeyMismatchOverCustomTransport() async {
+        let (_, viewerPipe) = makePipePair()
+        viewerPipe.autoEstablish = false
+        viewerPipe.observedHostFingerprint = "1111222233334444"
+        let session = ViewerSession(
+            transport: viewerPipe,
+            pinnedHostFingerprint: "aaaabbbbccccdddd",
+            options: .init(cursorMetadata: false, video: false, deviceName: "")
+        )
+
+        let changed = Mutex<(expected: String, presented: String)?>(nil)
+        let failed = Mutex(false)
+        session.onHostKeyChanged = { expected, presented in
+            changed.withLock { $0 = (expected, presented) }
+        }
+        session.onConnectionFailed = {
+            failed.withLock { $0 = true }
+        }
+
+        session.start()
+        viewerPipe.emit(.failed)
+
+        let reported = await waitUntil(2.0) { changed.withLock { $0 != nil } }
+        #expect(reported)
+        #expect(changed.withLock { $0?.expected } == "aaaabbbbccccdddd")
+        #expect(changed.withLock { $0?.presented } == "1111222233334444")
+        #expect(!failed.withLock { $0 })
+    }
+
+    @Test("CanvasPresenter reconfigure bumps generation and gates single in-flight blit")
+    @MainActor
+    func presenterReconfigureAndInFlightGate() async {
+        let (_, viewerPipe) = makePipePair()
+        let queue = DispatchQueue(label: "test.presenter.gate")
+        let engine = ViewerEngine(transport: viewerPipe, videoDecoders: nil, advertiseCursor: false, advertiseLossyTiles: false)
+        let g1 = TileGrid(width: 128, height: 64)
+        let g2 = TileGrid(width: 256, height: 128)
+        let presenter = CanvasPresenter(engine: engine, queue: queue, grid: g1, autoAdoptGrid: false)
+
+        #expect(presenter.generation == 0)
+        #expect(presenter.grid?.width == 128)
+
+        // Hold the engine queue briefly so the first step() stays in-flight
+        let gate = DispatchSemaphore(value: 0)
+        queue.async { gate.wait() }
+
+        #expect(presenter.step() == true)
+        #expect(presenter.blitInFlight == true)
+        #expect(presenter.step() == false) // single-blit-in-flight gate
+
+        // Reconfigure while in-flight bumps generation and clears currentSurface
+        presenter.reconfigure(grid: g2)
+        #expect(presenter.generation == 1)
+        #expect(presenter.grid?.width == 256)
+        #expect(presenter.currentSurface == nil)
+
+        gate.signal()
+        let settled = await waitUntilMain(2.0) { !presenter.blitInFlight }
+        #expect(settled)
+        #expect(presenter.currentSurface == nil)
+    }
+
+    #if os(macOS)
+    @Test("GlassActCanvasView respects isInputEnabled (view-only vs interactive), maps coordinates, and presents frames")
+    @MainActor
+    func macCanvasViewInputGatingAndPresentation() async {
+        let (hostPipe, viewerPipe) = makePipePair()
+        let hostQueue = DispatchQueue(label: "test.macview.host")
+        let width = 128, height = 64
+        let frame = makeBGRA(width: width, height: height, seed: 53)
+        let host = HostEngine(width: width, height: height, transport: hostPipe)
+
+        let receivedInputs = Mutex<[(kind: Int, x: Int, y: Int)]>([])
+        host.onInput = { kind, x, y, _, _ in
+            receivedInputs.withLock { $0.append((kind, x, y)) }
+        }
+        hostPipe.onControl = { data in
+            hostQueue.async { host.handleControl(data, nowUS: MonotonicClock.nowUS) }
+        }
+
+        let session = ViewerSession(
+            transport: viewerPipe,
+            deliversOnQueue: false,
+            options: .init(cursorMetadata: true, video: false, deviceName: "MacViewTest")
+        )
+        session.start()
+        hostQueue.async { host.start(nowUS: MonotonicClock.nowUS) }
+
+        let ready = await waitUntil(2.0) { hostQueue.sync { host.state == .running } }
+        #expect(ready)
+
+        // Start in view-only mode (meeting screen share embedder)
+        let grid = TileGrid(width: width, height: height)
+        let view = GlassActCanvasView(session: session, grid: grid, panMode: false, isInputEnabled: false)
+        view.frame = NSRect(x: 0, y: 0, width: 64, height: 32)
+        view.layoutSubtreeIfNeeded()
+
+        #expect(view.acceptsFirstResponder == false)
+        #expect(view.acceptsFirstMouse(for: nil) == false)
+
+        // Coordinate mapping in fit mode (128x64 @ 2x = 64x32 pt → 1:1)
+        let topLeft = view.canvasPoint(forViewPoint: CGPoint(x: 0, y: 32))
+        #expect(topLeft?.0 == 0)
+        #expect(topLeft?.1 == 0)
+        let mid = view.canvasPoint(forViewPoint: CGPoint(x: 32, y: 16))
+        #expect(mid?.0 == 64)
+        #expect(mid?.1 == 32)
+        #expect(view.canvasPoint(forViewPoint: CGPoint(x: -5, y: 16)) == nil)
+
+        // Synthetic keyDown in view-only mode must NOT forward input to host
+        if let keyEvent = NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+            windowNumber: 0, context: nil, characters: "a", charactersIgnoringModifiers: "a",
+            isARepeat: false, keyCode: 0x00
+        ) {
+            view.keyDown(with: keyEvent)
+        }
+        try? await Task.sleep(for: .milliseconds(50))
+        #expect(receivedInputs.withLock { $0.isEmpty })
+
+        // Enable interactive mode and send a key down, then disable view-only → auto-releases held key!
+        view.isInputEnabled = true
+        #expect(view.acceptsFirstResponder == true)
+        #expect(view.acceptsFirstMouse(for: nil) == true)
+
+        if let keyEvent = NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+            windowNumber: 0, context: nil, characters: "a", charactersIgnoringModifiers: "a",
+            isARepeat: false, keyCode: 0x00
+        ) {
+            view.keyDown(with: keyEvent)
+        }
+        let sawKeyDown = await waitUntil(2.0) {
+            receivedInputs.withLock { $0.contains(where: { $0.kind == 5 && $0.x == 0x00 }) }
+        }
+        #expect(sawKeyDown)
+
+        // Switching back to view-only releases the held key automatically
+        view.isInputEnabled = false
+        let sawKeyUp = await waitUntil(2.0) {
+            receivedInputs.withLock { $0.contains(where: { $0.kind == 6 && $0.x == 0x00 }) }
+        }
+        #expect(sawKeyUp)
+
+        // Present frame through GlassActCanvasView.stepPresent() and verify byte-exact IOSurface
+        hostQueue.async {
+            frame.withUnsafeBytes { buf in
+                let now = MonotonicClock.nowUS
+                host.encodeTick(frame: buf, bytesPerRow: width * 4,
+                                dirtyRects: nil, captureTimestampUS: now, nowUS: now)
+            }
+            host.tick(nowUS: MonotonicClock.nowUS)
+        }
+        let presented = await waitUntilMain(2.0) {
+            view.stepPresent()
+            hostQueue.async {
+                frame.withUnsafeBytes { buf in
+                    let now = MonotonicClock.nowUS
+                    host.encodeTick(frame: buf, bytesPerRow: width * 4,
+                                    dirtyRects: [], captureTimestampUS: now, nowUS: now)
+                }
+                host.tick(nowUS: MonotonicClock.nowUS)
+            }
+            guard let surface = view.presenter.currentSurface else { return false }
+            return surfacePixels(surface, width: width, height: height) == frame
+        }
+        #expect(presented)
+
+        // SwiftUI wrapper + handle construct cleanly for both session and controller
+        let handle = GlassActShareViewHandle()
+        let _ = GlassActShareView(session: session, isInputEnabled: false, handle: handle)
+
+        session.stop()
+        _ = session.waitUntilClosed(timeout: 2.0)
+    }
+    #endif
+}

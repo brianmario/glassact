@@ -154,15 +154,15 @@ let package = Package(
         // Mutex and Atomic for the macOS 14.4 floor (Synchronization's need 15).
         .target(name: "GlassActSync", dependencies: ["GlassActSyncC"], swiftSettings: strictLibrary),
         .target(name: "GlassActSyncC"),
-        // A viewer session without a window, and everything that lets an
-        // agent drive one: screenshots, input in agent coordinates, the local
-        // agent socket, and the MCP server. Shared by the Viewer app and the
-        // `glassact` CLI.
+        // Receiver-side session and presentation (#42): ViewerSession, ViewerController,
+        // view-independent CanvasPresenter, embeddable GlassActCanvasView / GlassActShareView,
+        // and everything that lets an agent drive a session (screenshots, agent socket, MCP).
+        // Shared by the Mac/iPad Viewer apps and the `glassact` CLI.
         .target(name: "GlassActSession", dependencies: ["GlassActWire", "GlassActCore", "GlassActTransport", "GlassActSync"],
                 swiftSettings: strictLibrary),
-        // Sharing a screen (#42): ScreenCaptureKit capture and its recovery,
-        // and in time the rest of what the Host app does to share. Apps add
-        // UI on top.
+        // Sender-side screen sharing (#42): HostShareServer, HostFramePipeline,
+        // ScreenCaptureKit capture and recovery, display/window geometry, input
+        // injection, clipboard, cursor metadata, agent access, and remote unlock.
         .target(name: "GlassActShare", dependencies: ["GlassActCodec", "GlassActCore", "GlassActTransport", "GlassActWire"], swiftSettings: strictLibrary),
         // `glassact`: drive a remote Mac from a shell or an MCP client —
         // through the Viewer app's live session, or a headless one of its own.
