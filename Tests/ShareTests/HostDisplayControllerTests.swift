@@ -1,0 +1,342 @@
+import CoreGraphics
+import Foundation
+import GlassActCore
+import GlassActShare
+import GlassActTransport
+import GlassActWire
+import Testing
+
+@Suite("HostDisplayController")
+struct HostDisplayControllerTests {
+    // MARK: - Pure mode selection, geometry, backoff, and rate-limit tests
+
+    @Test("bestFittingModeIndex picks largest usable desktop mode and prefers HiDPI on tie")
+    func bestFittingModeSelection() {
+        let modes: [HostDisplayController.DisplayModeDescriptor] = [
+            // Too wide
+            .init(width: 2560, height: 1440, pixelWidth: 5120, pixelHeight: 2880, isUsableForDesktopGUI: true),
+            // Fits, 1x
+            .init(width: 1440, height: 900, pixelWidth: 1440, pixelHeight: 900, isUsableForDesktopGUI: true),
+            // Fits, 2x HiDPI same logical size — should beat 1x
+            .init(width: 1440, height: 900, pixelWidth: 2880, pixelHeight: 1800, isUsableForDesktopGUI: true),
+            // Larger logical size within bounds, but NOT desktop-usable — must be ignored
+            .init(width: 1470, height: 956, pixelWidth: 2940, pixelHeight: 1912, isUsableForDesktopGUI: false),
+            // Smaller logical size
+            .init(width: 1280, height: 800, pixelWidth: 2560, pixelHeight: 1600, isUsableForDesktopGUI: true),
+        ]
+        let pick = HostDisplayController.bestFittingModeIndex(in: modes, widthPoints: 1470, heightPoints: 956)
+        #expect(pick == 2)
+
+        let none = HostDisplayController.bestFittingModeIndex(in: modes, widthPoints: 800, heightPoints: 600)
+        #expect(none == nil)
+    }
+
+    @Test("virtualDisplaySize preserves odd points at 2x, forces even at 1x, and clamps bounds")
+    func virtualDisplaySizeClamping() {
+        let oddRetina = HostDisplayController.virtualDisplaySize(widthPoints: 1470, heightPoints: 923, scale: 2)
+        #expect(oddRetina.width == 1470)
+        #expect(oddRetina.height == 923)
+        #expect(oddRetina.scale == 2)
+
+        let odd1x = HostDisplayController.virtualDisplaySize(widthPoints: 1471, heightPoints: 923, scale: 1)
+        #expect(odd1x.width == 1470)
+        #expect(odd1x.height == 922)
+        #expect(odd1x.scale == 1)
+
+        let tiny = HostDisplayController.virtualDisplaySize(widthPoints: 100, heightPoints: 50, scale: 0)
+        #expect(tiny.width == 320)
+        #expect(tiny.height == 200)
+        #expect(tiny.scale == 1)
+
+        let huge = HostDisplayController.virtualDisplaySize(widthPoints: 20000, heightPoints: 20000, scale: 3)
+        #expect(huge.scale == 2)
+        #expect(huge.width == TileGrid.maxDimension / 2)
+        #expect(huge.height == TileGrid.maxDimension / 2)
+    }
+
+    @Test("halvedSize rounds to even dimensions and halves pointScale")
+    func autoScaleHalving() {
+        let half = HostDisplayController.halvedSize(width: 2941, height: 1837, pointScale: 2.0)
+        #expect(half.width == 1470)
+        #expect(half.height == 918)
+        let expectedScale: CGFloat = 1.0
+        #expect(half.pointScale == expectedScale)
+    }
+
+    @Test("nextAutoScaleRecoverHoldSeconds backs off on flap and caps at 960 s")
+    func autoScaleHoldBackoff() {
+        #expect(HostDisplayController.nextAutoScaleRecoverHoldSeconds(current: 60, didRecoverBefore: false) == 60)
+        #expect(HostDisplayController.nextAutoScaleRecoverHoldSeconds(current: 60, didRecoverBefore: true) == 120)
+        #expect(HostDisplayController.nextAutoScaleRecoverHoldSeconds(current: 480, didRecoverBefore: true) == 960)
+        #expect(HostDisplayController.nextAutoScaleRecoverHoldSeconds(current: 960, didRecoverBefore: true) == 960)
+    }
+
+    @Test("displayRestoreGraceSeconds is immediate on clean or closed window, 5 s on drop")
+    func restoreGraceSeconds() {
+        #expect(HostDisplayController.displayRestoreGraceSeconds(clean: true, closedSharedWindow: false) == 0)
+        #expect(HostDisplayController.displayRestoreGraceSeconds(clean: false, closedSharedWindow: true) == 0)
+        #expect(HostDisplayController.displayRestoreGraceSeconds(clean: false, closedSharedWindow: false) == 5)
+    }
+
+    @Test("pruneAndCheckReapplyBudget enforces 3 re-applies per 60 s sliding window")
+    func reapplyBudget() {
+        var stamps: [Date] = []
+        let t0 = Date(timeIntervalSinceReferenceDate: 1_000)
+        #expect(HostDisplayController.pruneAndCheckReapplyBudget(&stamps, now: t0))
+        #expect(HostDisplayController.pruneAndCheckReapplyBudget(&stamps, now: t0.addingTimeInterval(10)))
+        #expect(HostDisplayController.pruneAndCheckReapplyBudget(&stamps, now: t0.addingTimeInterval(20)))
+        #expect(!HostDisplayController.pruneAndCheckReapplyBudget(&stamps, now: t0.addingTimeInterval(30)))
+        // Once t0 expires past 60 s, budget opens again.
+        #expect(HostDisplayController.pruneAndCheckReapplyBudget(&stamps, now: t0.addingTimeInterval(61)))
+        #expect(stamps.count == 3)
+    }
+
+    // MARK: - Controller policy & lifecycle tests
+
+    private final class TestHarness: @unchecked Sendable {
+        let scope = CaptureScopeState()
+        let policyStore: InMemoryAgentPolicyStore
+        let agentAccess: AgentAccess
+        let auditDir: URL
+        let agentAudit: AgentAudit
+        let transport: InProcTransport
+        let peerTransport: InProcTransport
+
+        var isRunning = true
+        var isLive = true
+        var hasNoActiveViewer = false
+        var isCapturing = true
+        var isLocked = false
+        var isOffScreen = false
+
+        var refreshLockCount = 0
+        var reofferedCount = 0
+        var sentDisplayLists: [[WireDisplay]] = []
+        var sentSelections: [WireDisplaySelection] = []
+        var autoScaleRecovery: (pixels: Int, holdUS: UInt64)?
+        var statuses: [String] = []
+        var scheduledWork: [(delay: TimeInterval, work: DispatchWorkItem)] = []
+
+        var controller: HostDisplayController!
+
+        init(viewOnly: Bool = false, isAgent: Bool = false, allowAgentControl: Bool = false) {
+            policyStore = InMemoryAgentPolicyStore(allowControl: allowAgentControl, timeLimitMinutes: 60)
+            agentAccess = AgentAccess(store: policyStore, localHIDAge: { .infinity }, notify: { $0() })
+            auditDir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("glassact-display-tests-\(UUID().uuidString)")
+            agentAudit = AgentAudit(directory: auditDir)
+            let link = InProcLink()
+            transport = link.a
+            peerTransport = link.b
+            let peer = QUICTransport.PeerCertificate(
+                fingerprint: "0011223344556677", commonName: isAgent ? "glassact-agent" : "glassact-viewer")
+            agentAccess.beginSession(transportID: ObjectIdentifier(transport), peer: peer,
+                                     viewOnly: viewOnly, isAgent: isAgent)
+            if isAgent {
+                _ = agentAccess.agentState(transportID: ObjectIdentifier(transport), active: true, label: "tester")
+            }
+
+            controller = HostDisplayController(
+                captureScope: scope,
+                agentAccess: agentAccess,
+                agentAudit: agentAudit,
+                environment: HostDisplayController.Environment(
+                    isRunning: { [unowned self] in self.isRunning },
+                    isLiveSession: { [unowned self] t in self.isLive && t === self.transport },
+                    activeTransport: { [unowned self] in self.isLive ? self.transport : nil },
+                    hasNoActiveViewer: { [unowned self] in self.hasNoActiveViewer },
+                    isCapturing: { [unowned self] in self.isCapturing },
+                    isScreenLocked: { [unowned self] in self.isLocked },
+                    isSessionOffScreen: { [unowned self] in self.isOffScreen },
+                    refreshScreenLockState: { [unowned self] in self.refreshLockCount += 1 },
+                    restartCaptureStream: { _, _, _ in false },
+                    retryCaptureNow: {},
+                    displayMayBeBack: {},
+                    onScopeChanged: {},
+                    runOnEncodeQueue: { block in block() },
+                    isLiveEngine: { [unowned self] t in t === self.transport },
+                    onCaptureRestartedOnEncodeQueue: { _, _, _ in },
+                    setAutoScaleRecoveryOnEncodeQueue: { [unowned self] r in self.autoScaleRecovery = r },
+                    updateAutoScaleRecoveryPixelsOnEncodeQueue: { [unowned self] px in
+                        if self.autoScaleRecovery != nil { self.autoScaleRecovery?.pixels = px }
+                    },
+                    setHostDisplaySizeOnEncodeQueue: { _, _ in },
+                    sendDisplayListOnEncodeQueue: { [unowned self] list, _ in self.sentDisplayLists.append(list) },
+                    sendDisplaySelectedOnEncodeQueue: { [unowned self] sel, _ in self.sentSelections.append(sel) },
+                    sendDisplaySnapshotOnEncodeQueue: { _, _ in },
+                    reofferGeometryFinalOnEncodeQueue: { [unowned self] _ in self.reofferedCount += 1 },
+                    placePointerOnEncodeQueue: { _ in },
+                    disconnectViewer: { _ in },
+                    onStatus: { [unowned self] s in self.statuses.append(s) },
+                    scheduleMainAfter: { [unowned self] delay, work in
+                        self.scheduledWork.append((delay, work))
+                    }
+                )
+            )
+        }
+
+        deinit {
+            agentAudit.close()
+            try? FileManager.default.removeItem(at: auditDir)
+        }
+    }
+
+    @Test("applyResize during single-window mode settles geometry and re-offers final HELLO")
+    func resizeIgnoredDuringSingleWindow() {
+        let h = TestHarness()
+        h.scope.setSingleWindowID(42)
+
+        h.controller.applyResize(mode: Int(GeometryMode.scale), widthPoints: 1280, heightPoints: 720,
+                                 scale: 2, for: h.transport)
+
+        #expect(h.controller.geometrySettled)
+        #expect(h.reofferedCount == 1)
+        #expect(h.statuses.contains { $0.contains("ignored while sharing a single window") })
+    }
+
+    @Test("handleDisplaySelectFromEngine refuses View Only peers immediately on encodeQueue")
+    func displaySelectRefusedForViewOnly() {
+        let h = TestHarness(viewOnly: true)
+
+        h.controller.handleDisplaySelectFromEngine(displayID: 0, placePointer: false, x: 0, y: 0, transport: h.transport)
+        #expect(h.sentDisplayLists.count == 1)
+        #expect(h.sentDisplayLists[0].isEmpty)
+
+        h.controller.handleDisplaySelectFromEngine(displayID: 7, placePointer: true, x: 10, y: 20, transport: h.transport)
+        #expect(h.sentSelections.count == 1)
+        #expect(h.sentSelections[0].requestedID == 7)
+        #expect(h.sentSelections[0].status == .notOffered)
+    }
+
+    @Test("handleDisplaySelectFromEngine refuses locked agent display switches with .notNow")
+    func displaySelectRefusedForLockedAgent() {
+        let h = TestHarness(viewOnly: false, isAgent: true, allowAgentControl: true)
+        h.isLocked = true
+
+        h.controller.handleDisplaySelectFromEngine(displayID: 5, placePointer: false, x: 0, y: 0, transport: h.transport)
+        #expect(h.sentSelections.count == 1)
+        #expect(h.sentSelections[0].status == .notNow)
+    }
+
+    @Test("handleDisplaySelect main-thread gates handle single-window, locked list subscription, and missing filter")
+    func displaySelectMainThreadGates() {
+        let h = TestHarness()
+        h.scope.setSingleWindowID(99)
+
+        h.controller.handleDisplaySelect(0, pointer: nil, for: h.transport)
+        #expect(h.sentDisplayLists.count == 1)
+        #expect(h.sentDisplayLists[0].isEmpty)
+        #expect(!h.controller.viewerWantsDisplayList)
+
+        h.controller.handleDisplaySelect(3, pointer: nil, for: h.transport)
+        #expect(h.sentSelections.count == 1)
+        #expect(h.sentSelections[0].status == .notNow)
+
+        // Full display while locked: id 0 records subscription and sends empty list without enumerating.
+        h.scope.setSingleWindowID(0)
+        h.isLocked = true
+        h.controller.handleDisplaySelect(0, pointer: nil, for: h.transport)
+        #expect(h.controller.viewerWantsDisplayList)
+        #expect(h.sentDisplayLists.count == 2)
+        #expect(h.sentDisplayLists[1].isEmpty)
+
+        // Unlocked, full display, no capture filter: non-zero display pick refuses with .notNow.
+        h.isLocked = false
+        h.controller.handleDisplaySelect(3, pointer: nil, for: h.transport)
+        #expect(h.sentSelections.count == 2)
+        #expect(h.sentSelections[1].status == .notNow)
+    }
+
+    @Test("auto-scale pressure halves >= 1920px capture, ignores small/window captures, and doubles hold on flap")
+    func autoScalePressureAndBackoff() {
+        let h = TestHarness()
+        // Small capture (< 1920) is ignored
+        h.scope.setGeometry(origin: .zero, pixelScale: 2, captureWidth: 1440, captureHeight: 900)
+        h.controller.handleScalePressureConstrained(why: "test small")
+        #expect(!h.controller.autoScaledDown)
+
+        // Single window is ignored
+        h.scope.setGeometry(origin: .zero, pixelScale: 2, captureWidth: 3840, captureHeight: 2160)
+        h.scope.setSingleWindowID(12)
+        h.controller.handleScalePressureConstrained(why: "test window")
+        #expect(!h.controller.autoScaledDown)
+
+        // Full display >= 1920 engages rung and arms 60 s recovery
+        h.scope.setSingleWindowID(0)
+        h.controller.handleScalePressureConstrained(why: "thin link")
+        #expect(h.controller.autoScaledDown)
+        #expect(h.controller.captureModified)
+        #expect(h.controller.autoScaleRecoverHoldS == 60)
+        #expect(h.autoScaleRecovery?.pixels == 3840 * 2160)
+        #expect(h.autoScaleRecovery?.holdUS == 60_000_000)
+
+        // Recovery clears rung and marks recovered
+        h.controller.handleScaleRecovery(why: "headroom")
+        #expect(!h.controller.autoScaledDown)
+        #expect(h.autoScaleRecovery == nil)
+
+        // Second pressure (flap) doubles recovery hold to 120 s
+        h.controller.handleScalePressureConstrained(why: "thin again")
+        #expect(h.controller.autoScaledDown)
+        #expect(h.controller.autoScaleRecoverHoldS == 120)
+        #expect(h.autoScaleRecovery?.holdUS == 120_000_000)
+
+        // resetCaptureState restores defaults
+        h.controller.resetCaptureState()
+        #expect(!h.controller.autoScaledDown)
+        #expect(!h.controller.captureModified)
+        #expect(!h.controller.geometrySettled)
+        #expect(h.controller.autoScaleRecoverHoldS == 60)
+        #expect(h.autoScaleRecovery == nil)
+    }
+
+    @Test("scheduleRestore runs immediately on clean/closed window and delays 5 s with cancellation on drop")
+    func scheduleRestoreGraceAndCancellation() {
+        let h = TestHarness()
+        h.isLive = false
+        h.hasNoActiveViewer = true
+
+        // Clean disconnect with active single window restores immediately without timer.
+        var restoreCalls = 0
+        h.controller.scheduleRestore(
+            clean: true,
+            windowState: .init(singleWindowID: 77, hasOriginalWindowFrame: true, hasSavedDisplayFilter: false),
+            onPerformWindowRestore: { restoreCalls += 1; return nil }
+        )
+        #expect(restoreCalls == 1)
+        #expect(h.scheduledWork.isEmpty)
+
+        // Closed shared window (singleWindowID == 0, hasSavedDisplayFilter == true) restores immediately even if dirty.
+        h.controller.scheduleRestore(
+            clean: false,
+            windowState: .init(singleWindowID: 0, hasOriginalWindowFrame: false, hasSavedDisplayFilter: true),
+            onPerformWindowRestore: { restoreCalls += 1; return nil }
+        )
+        #expect(restoreCalls == 2)
+        #expect(h.scheduledWork.isEmpty)
+
+        // Unexpected drop with active window schedules a 5 s work item.
+        h.controller.scheduleRestore(
+            clean: false,
+            windowState: .init(singleWindowID: 77, hasOriginalWindowFrame: false, hasSavedDisplayFilter: false),
+            onPerformWindowRestore: { restoreCalls += 1; return nil }
+        )
+        #expect(restoreCalls == 2)
+        #expect(h.scheduledWork.count == 1)
+        #expect(h.scheduledWork[0].delay == 5.0)
+
+        // Cancelling (as on viewer reconnect) prevents the restore from executing.
+        h.controller.cancelPendingRestore()
+        #expect(h.scheduledWork[0].work.isCancelled)
+
+        // Without cancel, performing the work item executes the restore.
+        h.controller.scheduleRestore(
+            clean: false,
+            windowState: .init(singleWindowID: 77, hasOriginalWindowFrame: false, hasSavedDisplayFilter: false),
+            onPerformWindowRestore: { restoreCalls += 1; return nil }
+        )
+        #expect(h.scheduledWork.count == 2)
+        h.scheduledWork[1].work.perform()
+        #expect(restoreCalls == 3)
+    }
+}
