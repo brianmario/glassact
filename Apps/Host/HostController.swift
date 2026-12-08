@@ -1,40 +1,35 @@
 import AppKit
-import ApplicationServices
-import CoreMedia
-import CoreVideo
-import Darwin
-import IOKit.pwr_mgt
-import ScreenCaptureKit
+import Foundation
 import GlassActCore
 import GlassActHybridVideo
 import GlassActShare
 import GlassActTransport
-import GlassActWire
-import os
+import ScreenCaptureKit
+import Security
 
-/// Transfer box for framework objects (SCContentFilter, SCWindow, AXUIElement…)
-/// that are immutable-in-practice but not marked Sendable, so explicit queue
-/// hops compile under Swift 6 strict concurrency.
-struct UnsafeSendableBox<T>: @unchecked Sendable {
-    let value: T
-    init(_ value: T) { self.value = value }
+/// Transfer box for `SCContentFilter` across the picker's off-main callback.
+private struct PickerFilterBox: @unchecked Sendable {
+    let filter: SCContentFilter
 }
 
-/// Wires capture (`ScreenCapture`) → HostEngine → QUICServer, plus the §7
-/// recorder flag.
+/// Thin macOS Host menu-bar adapter over `GlassActShare.HostShareServer` (#42).
 ///
-/// Concurrency (§8): queue-confined, not actor-isolated. State is confined to
-/// the main thread or `encodeQueue` as documented per property; hops are explicit `DispatchQueue.async`. `@unchecked Sendable`
-/// so those hops (and SCK/Network callbacks) compile under Swift 6 strict
-/// concurrency without introducing actors into the pixel path.
-final class HostController: NSObject, SCContentSharingPickerObserver,
-                            @unchecked Sendable {
+/// Owns app-specific concerns only: identity loading, mutual-TLS viewer
+/// approvals (`AuthorizedViewers`, `ApprovalAlert`, `SignInGate`,
+/// `HostNotifications`), `UserDefaults`-persisted preferences, and the
+/// system `SCContentSharingPicker`. All sharing logic lives in `GlassActShare`.
+final class HostController: NSObject, SCContentSharingPickerObserver, @unchecked Sendable {
     static let controlPort: UInt16 = 4433
+    static let newViewerPolicyKey = "glassact.host.newViewers"
+    static let lockOnDisconnectKey = "glassact.lockOnDisconnect"
+    static let lockGraceSeconds = HostShareServer.defaultLockGraceSeconds
+    static let bandwidthDefaultsKey = "glassact.bandwidthLimitMbit"
+    /// 0 = Auto (follow the link). Choices offered in the menu.
+    static let bandwidthChoicesMbit = [0, 25, 50, 100]
 
     /// Pinned full-screen video is simply how the host works.
     /// GLASSACT_TILE_ONLY=1 is a debug-only escape hatch for A/B measuring
-    /// against the tile path — not a user-facing mode: no encoder factory,
-    /// so no video caps are offered and the session is tiles only.
+    /// against the tile path — not a user-facing mode.
     static var videoEnabled: Bool {
         ProcessInfo.processInfo.environment["GLASSACT_TILE_ONLY"] == nil
     }
@@ -43,236 +38,29 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
     /// elsewhere HEVC only.
     static let av1Encoder: HostVideoEncoders.AV1 = .glassAct
 
-    /// Active video encoder suite (`HostVideoEncoderSuite`), honoring `GLASSACT_TILE_ONLY`.
-    private let videoEncoders: HostVideoEncoderSuite = HostController.videoEnabled
-        ? .glassAct(av1: HostController.av1Encoder)
-        : .tileOnly
-
-    var onStatus: (String) -> Void = { _ in }
-
-    /// What the menu bar shows: a summary of the session, not the log.
-    enum Phase: Equatable {
-        case starting, needsScreenRecording, listening, viewerConnected, stopped
-    }
-    /// Main thread; fires on change only.
-    var onPhase: (Phase) -> Void = { _ in }
-    /// Main thread.
-    private(set) var phase: Phase = .starting {
-        didSet { if phase != oldValue { onPhase(phase) } }
-    }
-    /// Main thread: a permission this session needs is missing (input
-    /// without Accessibility, capture revoked) — the app shows setup.
-    var onPermissionProblem: () -> Void = {}
-    /// Main thread: when the current viewer's transport came up.
-    private(set) var viewerConnectedAt: Date?
-    private(set) var fingerprint = ""
-    /// Main thread: capture is running. It runs only while something needs frames — a
-    /// viewer's session, or a trace being recorded — not merely because the Host is.
-    private(set) var isRunning = false
-    /// Main thread: viewers can connect. The listener runs from launch (once the identity
-    /// and Screen Recording are there) until the Host quits; quitting is how the person
-    /// at the Mac stops sharing.
-    private(set) var isListening = false
-    private(set) var isRecording = false
-
-    private let encodeQueue = DispatchQueue(label: "glassact.host.encode", qos: .userInteractive)
-    private let slot = LatestFrameSlot()
-    /// Main thread. Capture and its recovery (§4.1); frames land in `slot`
-    /// and are drained on `encodeQueue`.
-    private lazy var capture: ScreenCapture<ScreenCaptureKitBackend> = {
-        let capture = ScreenCapture(backend: ScreenCaptureKitBackend(), frames: slot, onFrame: { [weak self] in
-            self?.encodeQueue.async { [weak self] in self?.drain() }
-        })
-        capture.onStatus = { [weak self] in self?.onStatus($0) }
-        capture.onEvent = { [weak self] in self?.captureEvent($0) }
-        capture.onCapturingChanged = { [weak self] capturing in
-            guard let self else { return }
-            self.captureScope.setCaptureActive(capturing)
-            if !capturing {
-                self.invalidateTextFocusForScopeChange()
-            } else {
-                self.textFocusWatch.refreshGateNow()
-            }
-        }
-        capture.target = { [weak self] in
-            guard let self else { return .display(CGMainDisplayID()) }
-            return self.windowController.singleWindowID != 0
-                ? .window(self.windowController.singleWindowID)
-                : .display(self.displayController.activeCaptureDisplayID)
-        }
-        return capture
-    }()
-    private var identity: SecIdentity?
-    // Session lifecycle (main-thread): the server, the active transport, and
-    // its tick timer are created, replaced, and torn down only on main;
-    // transport callbacks hop here and are identity-checked, so a late
-    // callback from a superseded transport can't touch the live session.
-    private var server: QUICServer?
-    private var transport: QUICTransport?
-    private var tickTimer: DispatchSourceTimer?
-    private var engine: HostEngine? // encodeQueue-confined
-    /// Text focus geometry watcher (§4.10, TEXT_FOCUS 0x64). Immutable
-    /// callbacks wired once on `main` via `makeTextFocusWatch()`.
-    private lazy var textFocusWatch: TextFocusWatch = makeTextFocusWatch()
-    /// encodeQueue-confined mirror of the transport the engine talks to (for
-    /// in-session engine rebuilds, which run on encodeQueue).
-    private var sessionTransport: QUICTransport?
-    /// encodeQueue: a session whose engine waits for capture's first frame (capture starts
-    /// when the viewer connects, and the engine is made at the size it delivers), whether
-    /// that session's transport is up already (its HELLO goes as the engine is made), and
-    /// since when it waits.
-    private var engineAwaitsFrame: QUICTransport?
-    private var engineStartPending = false
-    private var engineAwaitedSinceUS: UInt64 = 0
-    /// encodeQueue: capture has started and not been stopped since. A stopped stream can
-    /// still deliver a frame or two; without this they'd set `frameWidth`, and the next
-    /// session's engine could be made at a size its own capture doesn't deliver.
-    private var acceptsFrames = false
-    /// Main thread: stopping capture after a session ended (`scheduleCaptureStop`).
-    private var pendingCaptureStop: DispatchWorkItem?
-    /// Main thread: the display the person chose to share (Choose Display…), used when the
-    /// next session starts capture; nil: the main display.
-    private var preferredFilter: SCContentFilter?
-    /// Main thread: the session now ending was ended here (Disconnect Viewer, or the
-    /// system's own screen-sharing control): someone is at the Mac, so no lock after it.
-    private var endedHere = false
-    /// Input injector (`encodeQueue`-confined): tracks held keys/buttons and posts HID events.
-    private lazy var inputInjector = HostInputInjector(
-        ensureTrusted: { [weak self] in self?.ensureAccessibility() ?? false }
-    )
-    private var warnedNoAccessibility = false
-    // Clipboard sync (main-thread)
-    private let clipboardBridge = HostClipboardBridge()
-    /// Lock-on-disconnect timer (main thread), and whether a viewer transport
-    /// is up right now.
-    private var pendingLock: DispatchWorkItem?
-    private var viewerSessionLive = false
-    /// main-thread: transport currently in its 500 ms local-disconnect close
-    /// grace; `isLiveSession` rejects it immediately so no inbound control or
-    /// async continuation can act on it while the close notice drains.
-    private var disconnectingTransportID: ObjectIdentifier?
-    /// main-thread: snapshot of agent flags taken right before ending policy on
-    /// local disconnect / closed shared window, so `.cancelled` teardown still
-    /// logs agent disconnect and skips Lock When Viewer Leaves for headless agents.
-    private var disconnectingMeta: (id: ObjectIdentifier, isSessionAgent: Bool, agentActive: Bool, agentTag: String)?
-    /// encodeQueue: most recent `VIEWER_BYE` reason keyed by transport so
-    /// teardown still reads it even if `.cancelled`/`.failed` reached `main`
-    /// ahead of the `VIEWER_BYE` control hop.
-    private var viewerByeSlot = HostViewerByeSlot()
-    /// main-thread: the screen was locked when the current run of viewer
-    /// sessions began. Lock When Viewer Leaves only puts back a lock that
-    /// was there: a Mac someone left unlocked stays unlocked. A reconnect
-    /// within the lock grace keeps the first session's answer (the remote
-    /// user has unlocked it since).
-    private var lockedWhenViewerArrived = false
-    /// encodeQueue copy of auto-scale recovery parameters, for engines built
-    /// in-session at the halved size: (full pixel count, hold µs), nil at full size.
-    private var autoScaleRecovery: (pixels: Int, holdUS: UInt64)?
-    private var recordingArmed = false // encodeQueue-confined
-    // Video telemetry snapshot (encodeQueue-confined): transition lines fire
-    // the moment a region forms or dissolves; rates ride the 2 s heartbeat.
-    private var telePrevStats = HostStats()
-    private var telePrevUS: UInt64 = 0
-    /// The engine `telePrevStats` came from: a new session's engine starts
-    /// its counters at 0, and diffing against the old one's would print
-    /// negative rates (`bw -5675 Kbps · tiles -16974`).
-    private var telePrevEngine: ObjectIdentifier?
-    /// Where the screen changes (SCK dirty rects), per status interval —
-    /// names what keeps an "idle" session sending. encodeQueue only.
-    private var changeHotspots = ChangeHotspots()
-    private var recorder: ScapRawWriter?
-    private var recordName = ""
-    /// encodeQueue only: the raw file `recorder` writes.
-    private var recordRaw: URL?
-    /// Compresses finished captures, off the capture's way.
-    private let traceQueue = DispatchQueue(label: "glassact.host.traces", qos: .utility)
-    private var frameCount = 0 // encodeQueue-confined
-    // Static-screen drain (encodeQueue-confined): SCK stops delivering frames
-    // the moment the host screen goes quiet, but governor-deferred tiles,
-    // post-dissolve repaints, and open batches only make progress on encode
-    // ticks — without them the viewer would sit on a mixed-generation
-    // mosaic until the screen next changes. Keep the last frame and
-    // self-tick from it while work remains.
-    private var lastFrame: CMSampleBuffer?
-    private var lastCaptureUS: UInt64 = 0
-    private var lastSyntheticTickUS: UInt64 = 0
-    // Cursor as metadata (`cursorPosition` on `encodeQueue`; `cursorImageTracker` on `main`)
-    private var cursorPosition = HostCursorPositionTracker()
-    /// A UI tree read is running (encode queue).
-    private var uiTreeBusy = false
-    private let cursorImageTracker = HostCursorImageTracker()
-    private var framesWithRects = 0 // encodeQueue-confined
-    private var supersededFrames = 0 // encodeQueue-confined: slot drops whose rects were merged
-    private var viewerConnectedUS: UInt64 = 0 // encodeQueue-confined: this connection's start
-    private var frameWidth = 0 // encodeQueue: size of the latest captured frame
-    private var frameHeight = 0
-
-    // MARK: - Identity (self-signed, made on first run; §13)
-
-    func loadIdentity() throws {
-        let (loaded, source) = try QUICIdentity.loadForApp(directory: Self.dataDirectory, name: "identity",
-                                                           commonName: "glassact-host")
-        identity = loaded
-        fingerprint = try QUICIdentity.fingerprint(of: loaded)
-        print("glassact-host key: \(QUICIdentity.keyString(fingerprint))")
-        onStatus("identity: \(source.description)")
-        onStatus("ready (port \(Self.controlPort))")
-    }
-
     /// ~/Library/Application Support/Glass Act (see AppPaths).
     static var dataDirectory: URL { AppPaths.dataDirectory }
 
-    // MARK: - Viewer authorization (mutual TLS)
+    static func rateLimit(forMbit mbit: Int) -> RateLimit {
+        mbit > 0 ? .megabits(mbit) : .auto
+    }
 
-    /// Viewer certificate fingerprints the user approved. The listener
-    /// requires a client certificate and admits only these — an unapproved
-    /// viewer is refused during the TLS handshake, before it sees a pixel or
-    /// can inject input.
-    let authorizedViewers = AuthorizedViewers(
-        url: HostController.dataDirectory.appendingPathComponent(IdentityFiles.approvedViewers))
-    /// What agents may do here, and the record of what they did.
-    let agentAccess = AgentAccess()
-    let agentAudit = AgentAudit(directory: HostController.dataDirectory)
-    /// Main: the approved-viewers list changed (its window follows).
+    typealias Phase = HostShareServer.Phase
+
+    var onStatus: (String) -> Void = { _ in }
+    var onPhase: (Phase) -> Void = { _ in }
+    var onPermissionProblem: () -> Void = {}
     var onApprovalsChanged: (() -> Void)?
 
-    private func approvalsChanged() {
-        DispatchQueue.main.async { [weak self] in self?.onApprovalsChanged?() }
-    }
-    private var approvalsPending: Set<String> = [] // main-thread
-    private var deniedThisRun: Set<String> = []   // main-thread
-    /// One prompt at a time, quiet after a denial (§13). Main thread.
+    private var identity: SecIdentity?
+    private(set) var fingerprint = ""
+
+    /// Viewer certificate fingerprints approved by the person at this Mac.
+    let authorizedViewers = AuthorizedViewers(
+        url: HostController.dataDirectory.appendingPathComponent(IdentityFiles.approvedViewers))
+    private var approvalsPending: Set<String> = []
+    private var deniedThisRun: Set<String> = []
     private var promptGate = ApprovalPromptGate()
-
-    /// Listener queue (TLS verify block): must answer immediately. Unknown
-    /// keys are refused now. Under "Ask Me" (and always for agents, unless
-    /// new viewers are closed) the user is asked, and approval takes effect
-    /// on the viewer's automatic redial. Under "Sign In" a viewer is refused
-    /// without a dialog: it signs in with this Mac's account instead (§13).
-    private func authorize(peer: QUICTransport.PeerCertificate) -> Bool {
-        if authorizedViewers.contains(peer.fingerprint) { return true }
-        let policy = newViewerPolicy
-        if policy == .ask || (peer.isAgent && policy != .closed) {
-            DispatchQueue.main.async { [weak self] in self?.requestApproval(peer) }
-        }
-        return false
-    }
-
-    // MARK: - New viewers: sign in with this Mac's account
-
-    static let newViewerPolicyKey = "glassact.host.newViewers"
-
-    /// Any thread. What happens to a viewer key this Mac hasn't approved.
-    var newViewerPolicy: NewViewerPolicy {
-        get {
-            UserDefaults.standard.string(forKey: Self.newViewerPolicyKey)
-                .flatMap(NewViewerPolicy.init(rawValue:)) ?? .signIn
-        }
-        set {
-            UserDefaults.standard.set(newValue.rawValue, forKey: Self.newViewerPolicyKey)
-            onStatus("new viewers: \(newValue.rawValue)")
-        }
-    }
 
     /// Wrong passwords since launch, for the menu (main thread).
     private(set) var failedSignIns = 0
@@ -287,8 +75,206 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
             DispatchQueue.main.async { self?.signInEvent(event) }
         })
 
-    /// The sign-in gate's queue. The key that signed in becomes an approved
-    /// viewer with full control, like Allow in the dialog.
+    private lazy var shareServer: HostShareServer = makeShareServer()
+
+    override init() {
+        super.init()
+        _ = shareServer
+    }
+
+    private func makeShareServer() -> HostShareServer {
+        let videoEncoders: HostVideoEncoderSuite = Self.videoEnabled
+            ? .glassAct(av1: Self.av1Encoder)
+            : .tileOnly
+        let initialLock = UserDefaults.standard.object(forKey: Self.lockOnDisconnectKey) as? Bool ?? true
+        let initialMbit = UserDefaults.standard.integer(forKey: Self.bandwidthDefaultsKey)
+        let options = HostShareServer.Options(
+            videoEncoders: videoEncoders,
+            capabilities: .all,
+            dataDirectory: Self.dataDirectory,
+            viewerLogsDirectory: AppPaths.logsDirectory.appendingPathComponent("from-viewer"),
+            rateLimit: Self.rateLimit(forMbit: initialMbit),
+            lockOnDisconnect: initialLock,
+            lockGraceSeconds: Self.lockGraceSeconds
+        )
+        let server = HostShareServer(options: options) { [weak self] in
+            guard let self, let identity = self.identity else {
+                throw NSError(domain: "app.glassact.host", code: 1,
+                              userInfo: [NSLocalizedDescriptionKey: "host identity not loaded"])
+            }
+            let gate = self.signInGate
+            return try QUICServer(
+                port: Self.controlPort,
+                identity: identity,
+                authorizePeer: { [weak self] peer in
+                    self?.authorize(peer: peer) ?? false
+                },
+                signIn: { request, peer, address, reply in
+                    gate.handle(request, peer: peer, address: address, reply: reply)
+                }
+            )
+        }
+        server.onStatus = { [weak self] msg in self?.onStatus(msg) }
+        server.onPhase = { [weak self] phase in self?.onPhase(phase) }
+        server.onPermissionProblem = { [weak self] in self?.onPermissionProblem() }
+        server.admitReadyPeer = { [weak self] peer in
+            guard let self, let peer, let entry = self.authorizedViewers.entry(for: peer.fingerprint) else {
+                return nil
+            }
+            let isAgent = entry.isAgent || peer.isAgent
+            let summary = "\(isAgent ? "agent" : "viewer") key \(QUICIdentity.abbreviatedKeyString(peer.fingerprint))"
+            return HostShareServer.SessionAdmission(
+                viewOnly: entry.viewOnly,
+                isAgent: isAgent,
+                allowRemoteUnlock: self.canRemoteUnlock(peer: peer),
+                peerSummary: summary
+            )
+        }
+        server.isAgentPeer = { [weak self] peer in
+            self?.authorizedViewers.isAgentPeer(peer) ?? peer.isAgent
+        }
+        server.canRemoteUnlockPeer = { [weak self] peer in
+            self?.canRemoteUnlock(peer: peer) ?? false
+        }
+        server.onPeerConnected = { [weak self] peer, remoteAddress, _ in
+            guard let self else { return }
+            self.authorizedViewers.noteSeen(peer.fingerprint, kind: peer.isAgent ? .agent : .viewer,
+                                            address: remoteAddress)
+            self.approvalsChanged()
+        }
+        server.onViewerDeviceName = { [weak self] peer, name in
+            guard let self else { return }
+            self.authorizedViewers.noteDevice(peer.fingerprint, device: name)
+            self.approvalsChanged()
+        }
+        server.onAgentLabel = { [weak self] peer, label in
+            guard let self else { return }
+            self.authorizedViewers.noteLabel(peer.fingerprint, label: label)
+            self.approvalsChanged()
+        }
+        return server
+    }
+
+    // MARK: - Forwarded server state & actions
+
+    var phase: Phase { shareServer.phase }
+    var viewerConnectedAt: Date? { shareServer.viewerConnectedAt }
+    var isRunning: Bool { shareServer.isRunning }
+    var isListening: Bool { shareServer.isListening }
+    var isRecording: Bool { shareServer.isRecording }
+    var hasViewer: Bool { shareServer.hasViewer }
+    var connectedViewerFingerprint: String? { shareServer.connectedViewerFingerprint }
+    var agentAccess: AgentAccess { shareServer.agentAccess }
+    var agentAudit: AgentAudit { shareServer.agentAudit }
+
+    func startListening() {
+        guard identity != nil else { return }
+        shareServer.startListening()
+    }
+
+    func checkCaptureHealth() {
+        shareServer.checkCaptureHealth()
+    }
+
+    func disconnectViewer(status: String = "viewer disconnected from this Mac") {
+        shareServer.disconnectViewer(status: status)
+    }
+
+    func stop() {
+        SCContentSharingPicker.shared.isActive = false
+        SCContentSharingPicker.shared.remove(self)
+        shareServer.stop()
+    }
+
+    func stopAndDrainForUninstall() {
+        SCContentSharingPicker.shared.isActive = false
+        SCContentSharingPicker.shared.remove(self)
+        shareServer.stopAndDrainForUninstall()
+    }
+
+    func toggleRecording() { shareServer.toggleRecording() }
+
+    func timedRecording(delaySeconds: Double = 5, durationSeconds: Double = 30) {
+        shareServer.timedRecording(delaySeconds: delaySeconds, durationSeconds: durationSeconds)
+    }
+
+    func recoverInterruptedTraces() { shareServer.recoverInterruptedTraces() }
+    func agentPolicyChanged() { shareServer.agentPolicyChanged() }
+    func pauseAgent() { shareServer.pauseAgent() }
+    func resumeAgent() { shareServer.resumeAgent() }
+
+    // MARK: - Identity (§13)
+
+    func loadIdentity() throws {
+        let (loaded, source) = try QUICIdentity.loadForApp(directory: Self.dataDirectory, name: "identity",
+                                                           commonName: "glassact-host")
+        identity = loaded
+        fingerprint = try QUICIdentity.fingerprint(of: loaded)
+        print("glassact-host key: \(QUICIdentity.keyString(fingerprint))")
+        onStatus("identity: \(source.description)")
+        onStatus("ready (port \(Self.controlPort))")
+    }
+
+    // MARK: - Persisted Host preferences
+
+    /// Any thread. What happens to a viewer key this Mac hasn't approved.
+    var newViewerPolicy: NewViewerPolicy {
+        get {
+            UserDefaults.standard.string(forKey: Self.newViewerPolicyKey)
+                .flatMap(NewViewerPolicy.init(rawValue:)) ?? .signIn
+        }
+        set {
+            UserDefaults.standard.set(newValue.rawValue, forKey: Self.newViewerPolicyKey)
+            onStatus("new viewers: \(newValue.rawValue)")
+        }
+    }
+
+    /// Main thread. Persisted; default on — a remote session must not leave
+    /// the Mac unlocked and unattended when the viewer drops.
+    var lockOnDisconnect: Bool {
+        get { UserDefaults.standard.object(forKey: Self.lockOnDisconnectKey) as? Bool ?? true }
+        set {
+            UserDefaults.standard.set(newValue, forKey: Self.lockOnDisconnectKey)
+            shareServer.lockOnDisconnect = newValue
+            onStatus(newValue ? "lock on disconnect: on" : "lock on disconnect: off")
+        }
+    }
+
+    /// Main thread. Persisted; the default (nothing stored) is Auto.
+    var bandwidthLimitMbit: Int {
+        get { UserDefaults.standard.integer(forKey: Self.bandwidthDefaultsKey) }
+        set {
+            UserDefaults.standard.set(newValue, forKey: Self.bandwidthDefaultsKey)
+            shareServer.rateLimit = Self.rateLimit(forMbit: newValue)
+            onStatus(newValue == 0 ? "bandwidth: auto (follows the link)" : "bandwidth: limited to \(newValue) Mbit/s")
+        }
+    }
+
+    // MARK: - Viewer authorization & sign-in (§13)
+
+    private func approvalsChanged() {
+        DispatchQueue.main.async { [weak self] in self?.onApprovalsChanged?() }
+    }
+
+    private func authorize(peer: QUICTransport.PeerCertificate) -> Bool {
+        if authorizedViewers.contains(peer.fingerprint) { return true }
+        let policy = newViewerPolicy
+        if policy == .ask || (peer.isAgent && policy != .closed) {
+            DispatchQueue.main.async { [weak self] in self?.requestApproval(peer) }
+        }
+        return false
+    }
+
+    private func canRemoteUnlock(peer: QUICTransport.PeerCertificate?) -> Bool {
+        guard let peer,
+              !peer.isAgent,
+              let entry = authorizedViewers.entry(for: peer.fingerprint),
+              !entry.isAgent,
+              entry.approvedAs == .viewer,
+              !entry.viewOnly else { return false }
+        return true
+    }
+
     private func approveSignedIn(_ approval: SignInGate.Approval) -> Bool {
         do {
             try authorizedViewers.add(approval.fingerprint, viewOnly: false, kind: .viewer)
@@ -301,7 +287,6 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         }
     }
 
-    /// Main thread.
     private func signInEvent(_ event: SignInGate.Event) {
         switch event {
         case let .signedIn(approval):
@@ -321,14 +306,10 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         }
     }
 
-
-    /// Main thread.
     private func requestApproval(_ peer: QUICTransport.PeerCertificate) {
         let fingerprint = peer.fingerprint
         guard isListening, !approvalsPending.contains(fingerprint),
               !deniedThisRun.contains(fingerprint), !authorizedViewers.contains(fingerprint) else { return }
-        // A prompt is up, or one was just denied: this key is refused like
-        // any other for now, and its dialer's next retry asks again.
         guard promptGate.begin(now: ProcessInfo.processInfo.systemUptime) else { return }
         approvalsPending.insert(fingerprint)
         defer { approvalsPending.remove(fingerprint) }
@@ -360,20 +341,6 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         }
     }
 
-    /// Main thread: `t` is the live viewer session's transport (and not
-    /// currently in its local disconnect grace).
-    func isLiveSession(_ t: (any HostSessionTransport)?) -> Bool {
-        guard let t else { return false }
-        return viewerSessionLive && transport === t && disconnectingTransportID != ObjectIdentifier(t)
-    }
-
-    /// The key of the viewer connected right now, if any (main thread).
-    var connectedViewerFingerprint: String? {
-        viewerSessionLive ? transport?.peerCertificate?.fingerprint : nil
-    }
-
-    /// Main thread. Revokes one approval; if that key is connected (or
-    /// currently establishing), its session ends immediately.
     func forgetViewer(_ fingerprint: String) {
         let entry = authorizedViewers.entry(for: fingerprint)
         do {
@@ -386,8 +353,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         let isAgent = entry?.isAgent == true
         let what = isAgent ? "agent" : "viewer"
         if isAgent { agentAudit.log("forgot agent key \(QUICIdentity.abbreviatedKeyString(fingerprint))") }
-        if let active = transport, active.peerCertificate?.fingerprint == fingerprint {
-            disconnectViewer(status: "forgetting the connected \(what)")
+        if shareServer.disconnectIfConnected(fingerprint: fingerprint, status: "forgetting the connected \(what)") {
             onStatus("\(what) \(QUICIdentity.abbreviatedKeyString(fingerprint)) forgotten and disconnected")
         } else {
             onStatus("\(what) \(QUICIdentity.abbreviatedKeyString(fingerprint)) forgotten")
@@ -395,7 +361,6 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         approvalsChanged()
     }
 
-    /// Main thread. The user's own name for an approved key ("" = default).
     func renameViewer(_ fingerprint: String, to name: String) {
         do {
             try authorizedViewers.rename(fingerprint, to: name)
@@ -405,8 +370,6 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         approvalsChanged()
     }
 
-    /// Main thread. Switch an approved key between control and view only;
-    /// a connected one changes at once (an agent hears AGENT_SCOPE).
     func setViewerViewOnly(_ fingerprint: String, _ viewOnly: Bool) {
         do {
             try authorizedViewers.setViewOnly(fingerprint, viewOnly)
@@ -415,35 +378,10 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
             return
         }
         agentAudit.log("key \(QUICIdentity.abbreviatedKeyString(fingerprint)) set to \(viewOnly ? "view only" : "control") at this Mac")
-        if let active = transport, active.peerCertificate?.fingerprint == fingerprint {
-            agentAccess.setViewOnly(viewOnly, for: ObjectIdentifier(active))
-            if viewOnly {
-                displayController.viewerWantsDisplayList = false
-                encodeQueue.async { [weak self, weak active] in
-                    guard let self, self.sessionTransport === active else { return }
-                    self.releaseHeldInput()
-                }
-            }
-            let allowUnlock = canRemoteUnlock(peer: active.peerCertificate)
-            encodeQueue.async { [weak self, weak active] in
-                guard let self,
-                      let live = HostControlDelivery.engine(current: self.engine,
-                                                            sessionTransport: self.sessionTransport,
-                                                            deliveredBy: active) else { return }
-                let wasAvailable = live.unlockAvailable
-                live.unlockAvailable = allowUnlock
-                if !wasAvailable && allowUnlock && live.isRunning {
-                    live.sendUnlockState(UnlockState.available)
-                }
-            }
-            if !allowUnlock { cancelPendingUnlock(replyState: UnlockState.failed) }
-            textFocusWatch.refreshGateNow()
-        }
+        shareServer.updateConnectedPeerAccess(fingerprint: fingerprint, viewOnly: viewOnly)
         approvalsChanged()
     }
 
-    /// Main thread. Confirms a pre-upgrade legacy viewer (`approvedAs == .unknown`)
-    /// as a human viewer (`approvedAs = .viewer`) so it qualifies for remote unlock.
     func confirmViewerForUnlock(_ fingerprint: String) {
         do {
             guard try authorizedViewers.confirmAsViewer(fingerprint) else { return }
@@ -452,24 +390,10 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
             return
         }
         onStatus("viewer \(QUICIdentity.abbreviatedKeyString(fingerprint)) confirmed for remote unlock")
-        if let active = transport, active.peerCertificate?.fingerprint == fingerprint {
-            let allowUnlock = canRemoteUnlock(peer: active.peerCertificate)
-            encodeQueue.async { [weak self, weak active] in
-                guard let self,
-                      let live = HostControlDelivery.engine(current: self.engine,
-                                                            sessionTransport: self.sessionTransport,
-                                                            deliveredBy: active) else { return }
-                let wasAvailable = live.unlockAvailable
-                live.unlockAvailable = allowUnlock
-                if !wasAvailable && allowUnlock && live.isRunning {
-                    live.sendUnlockState(UnlockState.available)
-                }
-            }
-        }
+        shareServer.updateConnectedPeerUnlockEligibility(fingerprint: fingerprint)
         approvalsChanged()
     }
 
-    /// Main thread. Revokes every approval and drops the current session.
     func forgetApprovedViewers() {
         do {
             try authorizedViewers.removeAll()
@@ -478,336 +402,15 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
             return
         }
         deniedThisRun.removeAll()
-        if transport != nil { disconnectViewer(status: "forgetting the connected viewer") }
+        disconnectViewer(status: "forgetting the connected viewer")
         onStatus("approved viewers forgotten")
         approvalsChanged()
     }
 
-    // MARK: - Capture lifecycle
+    // MARK: - Display picker UI (`SCContentSharingPicker`)
 
-    /// Viewer logs sent over the session (Session › Send Logs to Host).
-    private let logInbox = ViewerLogInbox(directory: AppPaths.logsDirectory.appendingPathComponent("from-viewer"))
-
-    private var systemObserversRegistered = false
-    /// Thread-safe mirror of active capture target, scope generation, coordinate
-    /// geometry, and live transport identity (`GlassActShare.CaptureScopeState`).
-    private let captureScope = CaptureScopeState()
-    /// Guards `sessionOffScreen`, `screenLock`, and `warnedNoAccessibility`,
-    /// which are mutated on main and read across queues.
-    private let lockStateLock = NSLock()
-    /// This login session is off the screen (fast user switching: another
-    /// user, or the login window for one, has it). Capture can't see the
-    /// screen meanwhile, so the viewer is told why its picture froze
-    /// (HOST_NOTICE). Guarded by `lockStateLock`; mutated on main.
-    private var sessionOffScreen = false
-    /// Live macOS screen-lock state (distributed notifications backed up by
-    /// `CGSessionCopyCurrentDictionary`). Guarded by `lockStateLock`; mutated
-    /// on main.
-    private var screenLock = ScreenLockState(systemLocked: ConsoleSession.screenIsLocked)
-    /// Main thread: short re-poll after `com.apple.screenIsUnlocked` if
-    /// `CGSessionCopyCurrentDictionary` briefly still reports locked.
-    private var unlockRecheckWork: DispatchWorkItem?
-
-    /// Any thread: true after `com.apple.screenIsUnlocked` fired while
-    /// `CGSessionCopyCurrentDictionary` still lagged behind as locked.
-    /// Stays true across retries (and retry exhaustion) until WindowServer
-    /// confirms unlock or `com.apple.screenIsLocked` arrives.
-    private var isUnlockNotificationPendingClear: Bool {
-        lockStateLock.withLock { screenLock.unlockPendingClear }
-    }
-
-    /// Any thread: true whenever either our live lock tracker or
-    /// `CGSessionCopyCurrentDictionary` reports the screen locked.
-    private var isScreenLockedNow: Bool {
-        lockStateLock.withLock { screenLock.isLocked } || ConsoleSession.screenIsLocked
-    }
-
-    /// Any thread: true when this login session is not the active console
-    /// session (Fast User Switching to another user or login window).
-    private var isSessionOffScreenNow: Bool {
-        lockStateLock.withLock { sessionOffScreen } || !ConsoleSession.sessionIsOnConsole
-    }
-
-    /// Any thread: global-point bounds of the currently captured display plus
-    /// its capture-scope generation (virtual display when capture runs on one,
-    /// else the shared physical display). Nil when capture is inactive/revoked
-    /// or its target display is unknown/offline — failing closed so AX queries
-    /// never inspect an unshared physical display.
-    private var currentSharedDisplayBoundsAndGen: (bounds: CGRect, generation: UInt64)? {
-        captureScope.displayBoundsAndGeneration()
-    }
-
-    /// Invalidates cached `TEXT_FOCUS` geometry immediately when capture moves
-    /// to another display, virtual display, resolution mode, or single window
-    /// so stale coordinates never carry across a re-HELLO.
-    private func invalidateTextFocusForScopeChange() {
-        encodeQueue.async { [weak self] in
-            self?.engine?.setTextFocus(.none)
-        }
-        textFocusWatch.refreshGateNow()
-    }
-
-    /// Any thread: active capture scope and scope generation for
-    /// `UI_TREE_REQUEST`, or nil when capture is inactive/revoked or its target
-    /// display is unknown. Comparing both scope and generation at delivery
-    /// rejects an in-flight read that spanned a capture detach/reattach even
-    /// when the display bounds match.
-    private func currentUITreeScopeSnapshot() -> (scope: UITreeAccessScope, generation: UInt64)? {
-        captureScope.uiTreeScopeSnapshot()
-    }
-
-    /// Any thread: `sessionOffScreen` > `screenLocked` > `none`.
-    private func effectiveHostNotice(locked: Bool? = nil) -> UInt8 {
-        let (offScreen, trackedLocked) = lockStateLock.withLock { (sessionOffScreen, screenLock.isLocked) }
-        return HostNotice.effective(sessionOffScreen: offScreen,
-                                    screenLocked: locked ?? (trackedLocked || ConsoleSession.screenIsLocked))
-    }
-
-    /// Register workspace / lock observers once, and start CoreGraphics display
-    /// reconfiguration watching on `displayController`.
-    private func watchDisplayReconfiguration() {
-        displayController.startWatchingDisplayReconfiguration()
-        guard !systemObserversRegistered else { return }
-        systemObserversRegistered = true
-        refreshScreenLockState()
-        // Waking from display sleep isn't always a reconfiguration.
-        NSWorkspace.shared.notificationCenter.addObserver(
-            forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main
-        ) { [weak self] _ in
-            MainActor.assumeIsolated {
-                self?.refreshScreenLockState()
-                self?.capture.displayMayBeBack()
-            }
-        }
-        for (name, offScreen) in [(NSWorkspace.sessionDidResignActiveNotification, true),
-                                  (NSWorkspace.sessionDidBecomeActiveNotification, false)] {
-            NSWorkspace.shared.notificationCenter.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
-                MainActor.assumeIsolated { self?.sessionOffScreenChanged(offScreen) }
-            }
-        }
-        let distributed = DistributedNotificationCenter.default()
-        for (name, locked) in [(NSNotification.Name("com.apple.screenIsLocked"), true),
-                               (NSNotification.Name("com.apple.screenIsUnlocked"), false)] {
-            distributed.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
-                MainActor.assumeIsolated { self?.screenLockNotification(locked: locked) }
-            }
-        }
-    }
-
-    /// Main thread. Fast user switching took this session off the screen, or
-    /// gave it back.
-    private func sessionOffScreenChanged(_ offScreen: Bool) {
-        let changed = lockStateLock.withLock { () -> Bool in
-            guard offScreen != sessionOffScreen else { return false }
-            sessionOffScreen = offScreen
-            return true
-        }
-        guard changed else { return }
-        onStatus(offScreen ? "this session went off the screen (another user) — telling the viewer"
-                           : "this session is back on the screen")
-        if offScreen {
-            windowController.handleSessionOffScreen()
-        } else {
-            refreshScreenLockState()
-            capture.displayMayBeBack()
-            displayController.refreshDisplayListIfSubscribed()
-        }
-        let code = effectiveHostNotice()
-        encodeQueue.async { [weak self] in self?.engine?.setHostNotice(code) }
-        if offScreen { cancelPendingUnlock(replyState: UnlockState.failed) }
-        textFocusWatch.refreshGateNow()
-    }
-
-    /// Main thread. `com.apple.screenIsLocked` / `com.apple.screenIsUnlocked`.
-    private func screenLockNotification(locked: Bool) {
-        if locked {
-            let systemLocked = ConsoleSession.screenLockReading ?? false
-            unlockRecheckWork?.cancel()
-            unlockRecheckWork = nil
-            let changed = lockStateLock.withLock {
-                screenLock.noteLockNotification(systemLocked: systemLocked, nowUS: MonotonicClock.nowUS)
-            }
-            if changed { handleScreenLockChanged(locked: true) }
-        } else {
-            // Cancel any pending remote unlock IMMEDIATELY on the first unlock
-            // notification — even if `CGSSessionScreenIsLocked` lags behind —
-            // so the password can never be typed into an unlocked desktop.
-            // Do NOT reset `unlockCooldown` here: only a WindowServer-confirmed
-            // unlock (`handleScreenLockChanged(locked: false)`) resets the budget.
-            // If `CGSessionCopyCurrentDictionary` is unavailable (`nil`), treat
-            // as still locked (fail closed) and recheck.
-            let systemLocked = ConsoleSession.screenLockReading ?? true
-            cancelPendingUnlock(replyState: UnlockState.notLocked)
-            let result = lockStateLock.withLock {
-                screenLock.noteUnlockNotification(systemLocked: systemLocked)
-            }
-            if result.changed {
-                unlockRecheckWork?.cancel()
-                unlockRecheckWork = nil
-                handleScreenLockChanged(locked: false)
-            } else if result.needsRecheck {
-                scheduleUnlockRecheck(remaining: 20)
-            }
-        }
-    }
-
-    /// Main thread: briefly re-poll `ConsoleSession.screenIsLocked` after
-    /// `com.apple.screenIsUnlocked` until WindowServer clears
-    /// `CGSSessionScreenIsLocked`, so `HOST_NOTICE(none)` doesn't race a
-    /// follow-up `WINDOW_SELECT(0)` that still sees locked.
-    private func scheduleUnlockRecheck(remaining: Int) {
-        unlockRecheckWork?.cancel()
-        unlockRecheckWork = nil
-        guard remaining > 0 else { return }
-        let work = DispatchWorkItem { [weak self] in
-            guard let self else { return }
-            self.unlockRecheckWork = nil
-            self.refreshScreenLockState()
-            if self.lockStateLock.withLock({ self.screenLock.isLocked }) {
-                self.scheduleUnlockRecheck(remaining: remaining - 1)
-            }
-        }
-        unlockRecheckWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1, execute: work)
-    }
-
-    /// Main thread: reconcile `screenLock` against `CGSessionCopyCurrentDictionary`.
-    /// When the session dictionary is temporarily unavailable (`nil`), preserve
-    /// existing lock state, `unlockPendingClear`, and cooldown unchanged.
-    private func refreshScreenLockState() {
-        guard let systemLocked = ConsoleSession.screenLockReading else { return }
-        let nowUS = MonotonicClock.nowUS
-        let (changed, nowLocked) = lockStateLock.withLock { () -> (Bool, Bool) in
-            let changed = screenLock.sync(systemLocked: systemLocked, nowUS: nowUS)
-            return (changed, screenLock.isLocked)
-        }
-        guard changed else { return }
-        if !nowLocked {
-            unlockRecheckWork?.cancel()
-            unlockRecheckWork = nil
-        }
-        handleScreenLockChanged(locked: nowLocked)
-    }
-
-    /// Main thread. The screen locked or unlocked: tell the viewer, drop any
-    /// cached window list and revert single-window capture on lock, and sync
-    /// the pasteboard counter on unlock.
-    private func handleScreenLockChanged(locked: Bool) {
-        onStatus(locked ? "screen locked" : "screen unlocked")
-        let notice = effectiveHostNotice(locked: locked)
-        encodeQueue.async { [weak self] in self?.engine?.setHostNotice(notice) }
-        if locked {
-            windowController.handleScreenLocked()
-        } else {
-            cancelPendingUnlock(replyState: UnlockState.notLocked)
-            remoteUnlock.recordObservedUnlock()
-            clipboardBridge.syncChangeCount()
-            displayController.refreshDisplayListIfSubscribed()
-        }
-        textFocusWatch.refreshGateNow()
-    }
-
-    /// Main thread. Let viewers connect, from now until the Host quits: the listener
-    /// runs, and the screen isn't captured until a viewer connects (`beginCapture`).
-    /// Needs the identity, and Screen Recording: a viewer let into a Host that can't
-    /// capture would see nothing.
-    func startListening() {
-        watchDisplayReconfiguration()
-        _ = windowController
-        _ = textFocusWatch
-        _ = remoteUnlock
-        guard !isListening, identity != nil else { return }
-        // Preflight, not request: asking is the setup window's job (one
-        // place, with context), not a bare system alert at launch.
-        guard CGPreflightScreenCaptureAccess() else {
-            onStatus("needs Screen Recording — grant Glass Act in System Settings › Privacy, then reopen")
-            phase = .needsScreenRecording
-            onPermissionProblem()
-            return
-        }
-        isListening = true
-        // (Glass Act's AV1 encoder compiles its kernels once; before they have, regions use HEVC)
-        videoEncoders.prepare { [weak self] ready, summary in
-            let detail = summary.map { " (\($0))" } ?? ""
-            DispatchQueue.main.async {
-                self?.onStatus(ready ? "AV1: Glass Act's encoder ready\(detail)"
-                               : "AV1: Glass Act's encoder didn't start (its kernels didn't compile) — video is HEVC only")
-            }
-        }
-        phase = .starting
-        ensureServer()
-    }
-
-    /// Main thread: something needs frames — a viewer's session (from the moment its
-    /// transport is adopted), or a trace being recorded.
-    private var captureWanted: Bool { transport != nil || isRecording }
-
-    /// Main thread. Capture the display to share: the one chosen with Choose Display…,
-    /// else the main display, with no picker step. Single-window mode ignores this (the
-    /// viewer's pick swaps the filter to a single window).
-    private func beginCapture() {
-        pendingCaptureStop?.cancel()
-        pendingCaptureStop = nil
-        guard !isRunning, identity != nil else { return }
-        guard CGPreflightScreenCaptureAccess() else {
-            onStatus("can't capture: Screen Recording is off")
-            phase = .needsScreenRecording
-            onPermissionProblem()
-            return
-        }
-        if let preferredFilter {
-            start(filter: preferredFilter)
-            return
-        }
-        Task {
-            do {
-                let content = try await SCShareableContent.excludingDesktopWindows(
-                    false, onScreenWindowsOnly: false)
-                guard let display = CaptureTarget.pick(content.displays, wanted: CGMainDisplayID(), id: \.displayID) else {
-                    // Asleep (or locked), or not listed yet: nothing to capture.
-                    // Wake it and try again while the viewer (or the recording)
-                    // waits. Never another display in its place (`pick`).
-                    self.retryDefaultDisplay(after: 2, reason: "no display available to capture")
-                    return
-                }
-                let filter = SCContentFilter(display: display, excludingWindows: [])
-                let displayID = display.displayID
-                DispatchQueue.main.async {
-                    guard self.captureWanted else { return } // the viewer left meanwhile
-                    self.start(filter: filter, displayID: displayID)
-                }
-            } catch {
-                self.retryDefaultDisplay(after: 5, reason: "display enumeration failed: \(error.localizedDescription)")
-            }
-        }
-    }
-
-    private var defaultDisplayRetries = 0
-
-    /// Any thread. Declare user activity (wakes a sleeping display — the
-    /// same as a key press) and retry `beginCapture` until it runs, while
-    /// something still wants frames.
-    private func retryDefaultDisplay(after seconds: Double, reason: String) {
-        DispatchQueue.main.async { [weak self] in
-            guard let self, !self.isRunning, self.captureWanted else { return }
-            self.defaultDisplayRetries += 1
-            if self.defaultDisplayRetries == 1 || self.defaultDisplayRetries % 30 == 0 {
-                self.onStatus("\(reason) — waking the display, retrying (attempt \(self.defaultDisplayRetries))")
-            }
-            var activity: IOPMAssertionID = 0
-            IOPMAssertionDeclareUserActivity("Glass Act host starting" as CFString, kIOPMUserActiveLocal, &activity)
-            DispatchQueue.main.asyncAfter(deadline: .now() + seconds) { [weak self] in
-                guard let self, !self.isRunning, self.captureWanted else { return }
-                self.beginCapture()
-            }
-        }
-    }
-
-    /// Choose the display the next session shares (not while one runs).
     func presentPicker() {
         guard !isRunning, identity != nil else { return }
-        // Accessory (menu-bar) apps are never active; without this the system
-        // picker panel can appear behind other windows. (Menu action: main.)
         MainActor.assumeIsolated { NSApp.activate() }
         let picker = SCContentSharingPicker.shared
         var configuration = SCContentSharingPickerConfiguration()
@@ -819,18 +422,15 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         onStatus("choose the display to share in the picker…")
     }
 
-    // SCContentSharingPickerObserver (callbacks arrive off-main)
-
     func contentSharingPicker(_ picker: SCContentSharingPicker, didUpdateWith filter: SCContentFilter, for stream: SCStream?) {
-        guard stream == nil else { return } // no live re-picking of a running stream
-        let boxed = UnsafeSendableBox(filter)
+        guard stream == nil else { return }
+        let boxed = PickerFilterBox(filter: filter)
         DispatchQueue.main.async { [self] in
             let picker = SCContentSharingPicker.shared
             picker.isActive = false
             picker.remove(self)
-            preferredFilter = boxed.value
             onStatus("display chosen — shared when a viewer connects")
-            if captureWanted && !isRunning { start(filter: boxed.value) }
+            shareServer.setPreferredFilter(boxed.filter)
         }
     }
 
@@ -849,1841 +449,5 @@ final class HostController: NSObject, SCContentSharingPickerObserver,
         DispatchQueue.main.async { [self] in
             onStatus("picker failed: \(error.localizedDescription)")
         }
-    }
-
-    /// `displayID`: the display `filter` shows, when the caller knows it
-    /// (the picker's filter doesn't say; it's found from the filter's rect).
-    private func start(filter: SCContentFilter, displayID: CGDirectDisplayID? = nil) {
-        guard !isRunning, identity != nil else { return }
-        isRunning = true
-        let scale = CGFloat(filter.pointPixelScale)
-        let size = CaptureGeometry.clamp(Int(filter.contentRect.width * scale),
-                                         Int(filter.contentRect.height * scale))
-        encodeQueue.async { [weak self] in self?.acceptsFrames = true } // ahead of its frames' drains
-        let shared = displayID ?? HostDisplayController.display(containing: filter.contentRect)
-        displayController.setSharedDisplayID(shared)
-        let origin = shared != 0 ? CGDisplayBounds(shared).origin : filter.contentRect.origin
-        captureScope.setGeometry(origin: origin, pixelScale: scale * size.factor,
-                                 captureWidth: size.w, captureHeight: size.h)
-        displayController.lastFilter = filter
-        capture.start(filter: filter, settings: CaptureSettings(width: size.w, height: size.h))
-    }
-
-    /// Main thread. What capture reports (`ScreenCapture.Event`).
-    private func captureEvent(_ event: ScreenCapture<ScreenCaptureKitBackend>.Event) {
-        switch event {
-        case .started:
-            break
-        case let .startFailed(reason):
-            isRunning = false
-            captureScope.setCaptureActive(false)
-            if !CGPreflightScreenCaptureAccess() { phase = .needsScreenRecording }
-            onStatus("capture failed: \(reason)")
-            // A session can't go on without frames.
-            if transport != nil { disconnectViewer(status: "capture failed — ending the session") }
-        case .stoppedFromMenuBar:
-            // The system's own control: the person at the Mac stopped the share.
-            captureScope.setCaptureActive(false)
-            disconnectViewer(status: "sharing stopped from the menu bar — viewer disconnected")
-            if isRecording { toggleRecording() }
-            stopCaptureIfIdle(force: true)
-        case .screenRecordingRevoked:
-            captureScope.setCaptureActive(false)
-            phase = .needsScreenRecording
-            onPermissionProblem()
-        case let .recovered(_, filter, displayID):
-            displayController.captureRecovered(filter: filter, displayID: displayID,
-                                               isCapturing: isRunning && capture.isCapturing)
-        case .sharedWindowClosed:
-            endSessionForClosedWindow()
-        }
-    }
-
-    /// Main thread. The shared window closed, or its app quit: end the
-    /// session. Falling back to the whole display would suddenly show the
-    /// viewer the entire desktop.
-    private func endSessionForClosedWindow() {
-        guard isRunning, windowController.singleWindowID != 0 else { return }
-        onStatus("shared window closed on the host — ending the session")
-        let closingTransport = transport
-        if let closingTransport {
-            let tid = ObjectIdentifier(closingTransport)
-            disconnectingTransportID = tid
-            if disconnectingMeta?.id != tid {
-                disconnectingMeta = (tid, agentAccess.isSessionAgent(for: tid),
-                                     agentAccess.snapshot.agentActive, agentTag)
-            }
-            agentAccess.endSession(transportID: tid)
-            displayController.viewerWantsDisplayList = false
-            closingTransport.revokeMedia()
-        }
-        let engineQueue = encodeQueue
-        engineQueue.async { [weak self, weak closingTransport] in
-            guard let self else { return }
-            if self.engineAwaitsFrame === closingTransport {
-                self.engineAwaitsFrame = nil
-                self.engineStartPending = false
-            }
-            if let live = HostControlDelivery.engine(current: self.engine, sessionTransport: self.sessionTransport,
-                                                     deliveredBy: closingTransport) {
-                live.revokeMedia()
-                live.sendSharedWindowClosed()
-            } else if let closingTransport, self.sessionTransport === closingTransport,
-                      let bytes = ControlMessage.windowControl(action: WindowAction.endSession,
-                                                               width: 0, height: 0).encodedForSend() {
-                closingTransport.sendControl(Data(bytes))
-            }
-        }
-        // Clear single-window state now, stop text focus / pending unlock
-        // immediately, and leave `savedDisplayFilter` for `scheduleRestore`
-        // once `closingTransport` finishes its 500 ms close grace (calling
-        // `restartCapture` here would invoke `server.resetSession()` immediately
-        // and cut off the close notice).
-        cancelPendingUnlock()
-        textFocusWatch.sessionEnded()
-        windowController.clearWindowForClosedSession()
-        // Let the message reach the viewer, then close the originating connection only.
-        Task { @MainActor [weak self, weak closingTransport] in
-            try? await Task.sleep(for: .milliseconds(500))
-            guard let self, let closingTransport, self.transport === closingTransport else { return }
-            closingTransport.cancel()
-        }
-    }
-
-    /// Main thread, 1 Hz (`ScreenCapture.checkHealth`).
-    func checkCaptureHealth() {
-        refreshScreenLockState()
-        capture.checkHealth()
-    }
-
-    // MARK: - Display awake while a viewer watches
-
-    private let displayAwake = DisplayAwakeAssertion()
-
-    /// Main thread. A connected viewer needs a lit display (capture fails
-    /// while it sleeps): wake it now and hold it awake until the viewer
-    /// leaves — then idle sleep is the system's again.
-    private func holdDisplayAwake(_ hold: Bool) {
-        displayAwake.setHeld(hold)
-    }
-
-    /// Main thread. Everything off — capture, any session, the listener: the Host is
-    /// quitting.
-    func stop() {
-        isRunning = false
-        isListening = false
-        pendingCaptureStop?.cancel()
-        pendingCaptureStop = nil
-        phase = .stopped
-        viewerConnectedAt = nil
-        pendingLock?.cancel() // stopped locally: someone is at the Mac
-        pendingLock = nil
-        cancelPendingUnlock()
-        textFocusWatch.sessionEnded()
-        unlockRecheckWork?.cancel()
-        unlockRecheckWork = nil
-        clipboardBridge.stop()
-        cursorImageTracker.stop()
-        windowController.resetForStop()
-        displayController.resetCaptureState()
-        displayController.stopWatchingDisplayReconfiguration()
-        captureScope.resetCapture(clearLiveTransport: true)
-        SCContentSharingPicker.shared.isActive = false
-        SCContentSharingPicker.shared.remove(self)
-        capture.stop()
-        holdDisplayAwake(false)
-        server?.cancel()
-        server = nil
-        let ending = transport
-        transport = nil // before cancel: its .cancelled is then not "ours"
-        ending?.cancel()
-        tickTimer?.cancel()
-        tickTimer = nil
-        encodeQueue.async { [self] in
-            engine = nil
-            sessionTransport = nil
-            engineAwaitsFrame = nil
-            engineStartPending = false
-            acceptsFrames = false
-            lastFrame = nil
-            frameWidth = 0
-            frameHeight = 0
-            if recordingArmed || recorder != nil {
-                recordingArmed = false
-                DispatchQueue.main.async { self.isRecording = false }
-                closeRecorder(status: recorder != nil ? "stopped — trace saved: \(recordName)" : "stopped")
-            } else {
-                onStatus("stopped")
-            }
-        }
-    }
-
-    /// Main thread. Stops sharing and drains all file-writing queues so
-    /// uninstall can delete traces and audit logs without racing pending writes.
-    func stopAndDrainForUninstall() {
-        stop()
-        encodeQueue.sync {}
-        traceQueue.sync {}
-        agentAudit.close()
-    }
-
-    /// Main thread. Stop capturing once nothing needs frames — no session, no trace being
-    /// recorded (`force`: the system stopped the stream itself) — and put back what a
-    /// session changed: the display's mode, a shared window's frame. The listener stays.
-    private func stopCaptureIfIdle(force: Bool = false) {
-        pendingCaptureStop?.cancel()
-        pendingCaptureStop = nil
-        guard isRunning, force || !captureWanted else { return }
-        isRunning = false
-        clipboardBridge.stop()
-        cursorImageTracker.stop()
-        windowController.resetForStop()
-        displayController.resetCaptureState()
-        captureScope.setCaptureSize(width: 0, height: 0)
-        captureScope.resetCapture(clearLiveTransport: false)
-        capture.stop()
-        encodeQueue.async { [weak self] in
-            guard let self else { return }
-            self.acceptsFrames = false
-            self.autoScaleRecovery = nil
-            self.lastFrame = nil
-            self.frameWidth = 0
-            self.frameHeight = 0
-        }
-        onStatus("capture stopped — nobody watching; still listening")
-    }
-
-    /// Main thread. A session ended: stop capturing once the viewer isn't coming straight
-    /// back — a moment after one that left on purpose (its display restore runs first),
-    /// `lockGraceSeconds` after a dropped connection, whose reconnect then resumes without
-    /// restarting capture. A new session cancels it (`beginCapture`, `adopt`).
-    private func scheduleCaptureStop(clean: Bool) {
-        pendingCaptureStop?.cancel()
-        let work = DispatchWorkItem { [weak self] in self?.stopCaptureIfIdle() }
-        pendingCaptureStop = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + (clean ? 1 : Double(Self.lockGraceSeconds)), execute: work)
-    }
-
-    /// Main thread. The person at the Mac ends the session (the menu, or the system's own
-    /// screen-sharing control): no lock after it — someone is here. Capture stops a moment
-    /// later, as after a viewer that left on purpose.
-    func disconnectViewer(status: String = "viewer disconnected from this Mac") {
-        // Someone is at the Mac: no lock, also not one pending from a viewer that dropped.
-        pendingLock?.cancel()
-        pendingLock = nil
-        guard let targetTransport = transport else { return }
-        let tid = ObjectIdentifier(targetTransport)
-        disconnectingTransportID = tid
-        if disconnectingMeta?.id != tid {
-            disconnectingMeta = (tid, agentAccess.isSessionAgent(for: tid),
-                                 agentAccess.snapshot.agentActive, agentTag)
-        }
-        agentAccess.endSession(transportID: tid)
-        cancelPendingUnlock()
-        textFocusWatch.sessionEnded()
-        displayController.viewerWantsDisplayList = false
-        endedHere = true
-        targetTransport.revokeMedia()
-        onStatus(status)
-        // Over, not interrupted: the viewer doesn't redial (WindowAction.endSession, the
-        // message a closed shared window sends). Stop all outbound media immediately,
-        // then close once the close notice has had time to land; its .cancelled runs
-        // the usual teardown (transportStateChanged).
-        encodeQueue.async { [weak self, weak targetTransport] in
-            guard let self else { return }
-            if self.engineAwaitsFrame === targetTransport {
-                self.engineAwaitsFrame = nil
-                self.engineStartPending = false
-            }
-            if let live = HostControlDelivery.engine(current: self.engine, sessionTransport: self.sessionTransport,
-                                                     deliveredBy: targetTransport) {
-                live.revokeMedia()
-                live.sendSharedWindowClosed()
-            } else if let targetTransport, self.sessionTransport === targetTransport,
-                      let bytes = ControlMessage.windowControl(action: WindowAction.endSession,
-                                                               width: 0, height: 0).encodedForSend() {
-                // Local disconnect arrived before capture delivered the first frame
-                // (so no HostEngine exists yet): still tell the viewer not to redial.
-                targetTransport.sendControl(Data(bytes))
-            }
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self, weak targetTransport] in
-            guard let self, let targetTransport, self.transport === targetTransport else { return }
-            targetTransport.cancel()
-        }
-    }
-
-    /// Main thread: a session is up (Disconnect Viewer is offered).
-    var hasViewer: Bool { viewerSessionLive }
-
-    // MARK: - Clipboard sync (main thread)
-
-    private func startClipboardSync(_ send: @escaping @Sendable (UInt8, [UInt8]) -> Void) {
-        clipboardBridge.start(
-            canSend: { [weak self] in
-                guard let self else { return false }
-                return !self.isScreenLockedNow && !self.isSessionOffScreenNow
-            },
-            send: send
-        )
-    }
-
-    private func applyInboundClipboard(_ format: UInt8, _ data: [UInt8]) {
-        clipboardBridge.applyInbound(format: format, data: data)
-    }
-
-    private func injectInput(kind rawKind: Int, canvasX: Int, canvasY: Int, a: Int, b: Int,
-                             transportID: ObjectIdentifier) {
-        let raw = UInt8(truncatingIfNeeded: rawKind)
-        let kind = Int(raw & InputFlags.kindMask)
-        let agentInput = raw & InputFlags.agent != 0 || agentAccess.isSessionAgent(for: transportID)
-        // Releasing what this session holds always goes through (a denied
-        // mouse-up would leave a button stuck down), except for a key that
-        // may only watch. A release of something it doesn't hold is input
-        // like any other: it would end the person's own drag, or lift
-        // their modifier.
-        let release = inputInjector.isReleaseOfHeldInput(kind: kind, canvasX: canvasX, button: b)
-        if let denial = agentAccess.admit(transportID: transportID, agentInput: agentInput && !release) {
-            if kind != 1 { agentAudit.denied(HostInputInjector.inputName(kind), denial.reason) }
-            return
-        }
-        if agentInput && !release && (isScreenLockedNow || isSessionOffScreenNow) {
-            if kind != 1 {
-                agentAudit.denied(HostInputInjector.inputName(kind),
-                                  "agents cannot send input while the screen is locked or off console")
-            }
-            return
-        }
-        if agentInput, kind == 2 || kind == 4 || kind == 5 || kind == 7 {
-            agentAudit.log("\(agentTag) \(HostInputInjector.inputName(kind)) "
-                           + "\(kind == 5 ? HostInputInjector.auditKey(code: canvasX, flags: a) : "at \(canvasX),\(canvasY)")"
-                           + (kind == 2 ? " button \(b) count \(max(1, a))" : "")
-                           + (kind == 4 || kind == 7 ? " by \(a),\(b)" : ""))
-        }
-        let scope = captureScope.snapshot()
-        let scale = scope.mappingScale()
-        inputInjector.inject(
-            kind: kind, canvasX: canvasX, canvasY: canvasY, a: a, b: b,
-            scope: scope, mappingScale: scale,
-            onFirstInject: { [weak self] firstKind in
-                self?.onStatus("remote input active (first event kind \(firstKind))")
-            },
-            onTextFocusPoke: { [weak self] in
-                self?.textFocusWatch.poke()
-            }
-        )
-    }
-
-    /// Main: agent policy changed (toggle, pause, time limit, session) —
-    /// tell an active agent whether its input is accepted now.
-    func agentPolicyChanged() {
-        textFocusWatch.refreshGateNow()
-        guard let targetTransport = transport, isLiveSession(targetTransport) else { return }
-        let snap = agentAccess.snapshot
-        if snap.agentActive { cancelPendingUnlock(replyState: UnlockState.failed) }
-        guard snap.agentActive else { return }
-        let scope = agentAccess.scope(transportID: ObjectIdentifier(targetTransport))
-        if !scope.control { displayController.viewerWantsDisplayList = false }
-        encodeQueue.async { [weak self, weak targetTransport] in
-            guard let self else { return }
-            HostControlDelivery.engine(current: self.engine, sessionTransport: self.sessionTransport,
-                                       deliveredBy: targetTransport)?.sendAgentScope(control: scope.control,
-                                                                                     reason: scope.reason)
-        }
-    }
-
-    /// Main: the person here paused or resumed the agent from the menu.
-    func pauseAgent() {
-        agentAccess.pause("paused from the Glass Act Host menu")
-        agentAudit.log("\(agentTag) paused by the person at this Mac")
-    }
-
-    func resumeAgent() {
-        agentAccess.resume()
-        agentAudit.log("\(agentTag) resumed by the person at this Mac")
-    }
-
-    /// "agent claude" — how the audit log names whoever is driving.
-    var agentTag: String {
-        let label = agentAccess.snapshot.label
-        return label.isEmpty || label == "agent" ? "agent" : "agent \(label)"
-    }
-
-    var sessionPeerSummary: String {
-        guard let peer = transport?.peerCertificate ?? sessionTransport?.peerCertificate else { return "viewer key unknown" }
-        let isAgent = authorizedViewers.isAgentPeer(peer)
-        return "\(isAgent ? "agent" : "viewer") key \(QUICIdentity.abbreviatedKeyString(peer.fingerprint))"
-    }
-
-    private func injectText(_ text: String) {
-        inputInjector.injectText(text)
-    }
-
-    /// Encode queue. Release every key and button this session still held.
-    private func releaseHeldInput() {
-        let (keys, mouse) = inputInjector.releaseHeldInput()
-        if keys > 0 || mouse {
-            onStatus("session ended with input held — released \(keys) key(s)"
-                     + (mouse ? " and the mouse" : ""))
-        }
-    }
-
-    // MARK: - Text focus (§4.10, TEXT_FOCUS 0x64)
-
-    /// encodeQueue only: fast in-memory policy & scope check for `TEXT_FOCUS`
-    /// (excluding `engine.isRunning`, so `queryGate` can distinguish a policy
-    /// suppression from a transient mid-rebuild `.helloSent` state).
-    /// `TextFocusWatch.currentFocus` verifies live console & lock state off
-    /// `encodeQueue` before touching Accessibility.
-    private func isTextFocusPolicyAllowedOnEncodeQueue(transport: any HostSessionTransport, engine: HostEngine) -> Bool {
-        guard engine.isBound(to: transport), !engine.contentPaused, !engine.mediaRevoked else { return false }
-        let scope = captureScope.snapshot()
-        let (locked, offScreen) = lockStateLock.withLock { (screenLock.isLocked, sessionOffScreen) }
-        guard scope.captureActive, !locked, !offScreen, scope.singleWindowID == 0 else { return false }
-        return agentAccess.admitShare(transportID: ObjectIdentifier(transport)) == nil
-    }
-
-    /// Main thread, once: constructs `TextFocusWatch` with immutable callbacks
-    /// bound to `HostControlDelivery`, capture-scope generation, and
-    /// engine-owned `setTextFocus`.
-    private func makeTextFocusWatch() -> TextFocusWatch {
-        TextFocusWatch(
-            queryGate: { [weak self] reply in
-                guard let self else { reply(.inactive); return }
-                self.encodeQueue.async { [weak self] in
-                    guard let self,
-                          let engine = self.engine,
-                          let transport = self.sessionTransport,
-                          engine.isBound(to: transport) else {
-                        reply(.inactive)
-                        return
-                    }
-                    guard self.isTextFocusPolicyAllowedOnEncodeQueue(transport: transport, engine: engine),
-                          let (bounds, gen) = self.currentSharedDisplayBoundsAndGen else {
-                        reply(.suppressed(transport))
-                        return
-                    }
-                    // Mid-rebuild (`.helloSent`): stay `.inactive` rather than
-                    // emitting `.suppressed`, avoiding `.none` flicker across
-                    // same-display resize/auto-scale rebuilds.
-                    guard engine.isRunning else {
-                        reply(.inactive)
-                        return
-                    }
-                    reply(.active(transport, bounds, gen))
-                }
-            },
-            deliver: { [weak self] transport, expectedGen, focus in
-                guard let self else { return }
-                self.encodeQueue.async { [weak self, weak transport] in
-                    guard let self, let transport,
-                          let live = HostControlDelivery.engine(current: self.engine,
-                                                                sessionTransport: self.sessionTransport,
-                                                                deliveredBy: transport) else { return }
-                    if let expectedGen {
-                        // Drop stale AX geometry if capture switched displays
-                        // or windows while Accessibility ran.
-                        let currentGen = self.captureScope.generation
-                        guard expectedGen == currentGen else { return }
-                    }
-                    // Re-verify eligibility right before delivering in case
-                    // lock, single-window, pause, or View Only took effect
-                    // while the AX query ran. Do not downgrade on `!live.isRunning`:
-                    // `HostEngine.setTextFocus` buffers updates across `.helloSent`
-                    // and flushes them as soon as `HELLO_OK` completes.
-                    let effective: WireTextFocus
-                    if focus.hasText {
-                        effective = self.isTextFocusPolicyAllowedOnEncodeQueue(transport: transport, engine: live)
-                            ? focus : WireTextFocus.none
-                    } else {
-                        effective = WireTextFocus.none
-                    }
-                    live.setTextFocus(effective)
-                }
-            })
-    }
-
-    // MARK: - Remote unlock (§4.10, UNLOCK_TYPE 0x67 / UNLOCK_STATE 0x68)
-
-    private lazy var remoteUnlock: HostRemoteUnlock = makeRemoteUnlock()
-
-    private func makeRemoteUnlock() -> HostRemoteUnlock {
-        HostRemoteUnlock(environment: HostRemoteUnlock.Environment(
-            canRemoteUnlock: { [weak self] peer in self?.canRemoteUnlock(peer: peer) ?? false },
-            isAgentPeer: { [weak self] peer in self?.authorizedViewers.isAgentPeer(peer) ?? false },
-            isAgentDriving: { [weak self] tid in self?.agentAccess.isAgentDriving(for: tid) ?? false },
-            admitHumanInput: { [weak self] tid in self?.agentAccess.admit(transportID: tid, agentInput: false) },
-            isLiveTransport: { [weak self] tid in self?.captureScope.isLiveTransport(tid) ?? false },
-            isLiveSession: { [weak self] transport in self?.isLiveSession(transport) ?? false },
-            isUnlockNotificationPendingClear: { [weak self] in self?.isUnlockNotificationPendingClear ?? true },
-            isSessionOffScreen: { [weak self] in self?.isSessionOffScreenNow ?? true },
-            ensureAccessibility: { [weak self] in self?.ensureAccessibility() ?? false },
-            onStatus: { [weak self] msg in self?.onStatus(msg) },
-            onAuditDenied: { [weak self] what, reason in self?.agentAudit.denied(what, reason) },
-            onReply: { [weak self] state, transport in self?.replyUnlock(state, to: transport) },
-            onTypedScheduleRecheck: { [weak self] in self?.scheduleUnlockRecheck(remaining: 30) }
-        ))
-    }
-
-    /// Any thread: whether `peer` is an explicitly confirmed, controlling human
-    /// viewer (`approvedAs == .viewer`, never agents, never legacy `.unknown`,
-    /// never View Only) permitted to use `UNLOCK_TYPE`.
-    private func canRemoteUnlock(peer: QUICTransport.PeerCertificate?) -> Bool {
-        guard let peer,
-              !peer.isAgent,
-              let entry = authorizedViewers.entry(for: peer.fingerprint),
-              !entry.isAgent,
-              entry.approvedAs == .viewer,
-              !entry.viewOnly else { return false }
-        return true
-    }
-
-    private func replyUnlock(_ state: UInt8, to targetTransport: (any HostSessionTransport)?) {
-        encodeQueue.async { [weak self, weak targetTransport] in
-            guard let self else { return }
-            HostControlDelivery.engine(current: self.engine, sessionTransport: self.sessionTransport,
-                                       deliveredBy: targetTransport)?.sendUnlockState(state)
-        }
-    }
-
-    /// Main thread: drops any pending unlock request, wipes its `SecretBytes`,
-    /// releases any wake assertion and the in-flight slot, and optionally
-    /// replies with `replyState`.
-    private func cancelPendingUnlock(replyState: UInt8? = nil) {
-        remoteUnlock.cancelPending(replyState: replyState)
-    }
-
-    /// Accessibility (TCC) is required for CGEventPost. Checked SILENTLY
-    /// (AXIsProcessTrusted, never the prompting variant) so no system dialog
-    /// pops on the first stray event — instead, once per session, log it and
-    /// tell the app, which shows the setup window (asking happens there).
-    /// Injection no-ops until granted, then works without a relaunch.
-    private func ensureAccessibility() -> Bool {
-        if AXIsProcessTrusted() { return true }
-        let shouldWarn = lockStateLock.withLock { () -> Bool in
-            guard !warnedNoAccessibility else { return false }
-            warnedNoAccessibility = true
-            return true
-        }
-        if shouldWarn {
-            onStatus("remote input needs Device Control and Data Access — allow Glass Act Host in System Settings › Privacy & Security")
-            DispatchQueue.main.async { [weak self] in self?.onPermissionProblem() }
-        }
-        return false
-    }
-
-    // MARK: - Display & window controllers
-
-    private lazy var displayController: HostDisplayController = makeDisplayController()
-    private lazy var windowController: HostWindowController = makeWindowController()
-
-    private func makeDisplayController() -> HostDisplayController {
-        let queue = encodeQueue
-        return HostDisplayController(
-            captureScope: captureScope,
-            agentAccess: agentAccess,
-            agentAudit: agentAudit,
-            environment: HostDisplayController.Environment(
-                isRunning: { [weak self] in self?.isRunning ?? false },
-                isLiveSession: { [weak self] transport in self?.isLiveSession(transport) ?? false },
-                activeTransport: { [weak self] in self?.transport },
-                hasNoActiveViewer: { [weak self] in
-                    guard let self else { return false }
-                    return self.transport == nil && !self.viewerSessionLive
-                },
-                isCapturing: { [weak self] in self?.capture.isCapturing ?? false },
-                isScreenLocked: { [weak self] in self?.isScreenLockedNow ?? true },
-                isSessionOffScreen: { [weak self] in self?.isSessionOffScreenNow ?? true },
-                refreshScreenLockState: { [weak self] in self?.refreshScreenLockState() },
-                restartCaptureStream: { [weak self] filter, width, height in
-                    self?.capture.restart(filter: filter, width: width, height: height) ?? false
-                },
-                retryCaptureNow: { [weak self] in self?.capture.retryNow() },
-                displayMayBeBack: { [weak self] in self?.capture.displayMayBeBack() },
-                onScopeChanged: { [weak self] in self?.invalidateTextFocusForScopeChange() },
-                runOnEncodeQueue: { block in queue.async(execute: block) },
-                isLiveEngine: { [weak self] transport in
-                    guard let self else { return false }
-                    return HostControlDelivery.engine(current: self.engine,
-                                                      sessionTransport: self.sessionTransport,
-                                                      deliveredBy: transport) != nil
-                },
-                onCaptureRestartedOnEncodeQueue: { [weak self] width, height, inSession in
-                    guard let self else { return }
-                    self.lastFrame = nil
-                    if inSession {
-                        self.reconfigureEngineInSession(width: width, height: height)
-                    } else {
-                        self.engine = nil
-                        DispatchQueue.main.async { self.server?.resetSession() }
-                    }
-                },
-                setAutoScaleRecoveryOnEncodeQueue: { [weak self] recovery in
-                    self?.autoScaleRecovery = recovery
-                },
-                updateAutoScaleRecoveryPixelsOnEncodeQueue: { [weak self] full in
-                    if let self, self.autoScaleRecovery != nil {
-                        self.autoScaleRecovery?.pixels = full
-                    }
-                },
-                setHostDisplaySizeOnEncodeQueue: { [weak self] width, height in
-                    self?.engine?.setHostDisplaySize(width: width, height: height)
-                },
-                sendDisplayListOnEncodeQueue: { [weak self] list, transport in
-                    guard let self else { return }
-                    HostControlDelivery.engine(current: self.engine,
-                                               sessionTransport: self.sessionTransport,
-                                               deliveredBy: transport)?.sendDisplayList(list)
-                },
-                sendDisplaySelectedOnEncodeQueue: { [weak self] selection, transport in
-                    guard let self else { return }
-                    HostControlDelivery.engine(current: self.engine,
-                                               sessionTransport: self.sessionTransport,
-                                               deliveredBy: transport)?.sendDisplaySelected(selection)
-                },
-                sendDisplaySnapshotOnEncodeQueue: { [weak self] snapshot, transport in
-                    guard let self else { return }
-                    HostControlDelivery.engine(current: self.engine,
-                                               sessionTransport: self.sessionTransport,
-                                               deliveredBy: transport)?.sendDisplaySnapshot(snapshot)
-                },
-                reofferGeometryFinalOnEncodeQueue: { [weak self] transport in
-                    guard let self else { return }
-                    HostControlDelivery.engine(current: self.engine,
-                                               sessionTransport: self.sessionTransport,
-                                               deliveredBy: transport)?.reofferHelloFinal(nowUS: MonotonicClock.nowUS)
-                },
-                placePointerOnEncodeQueue: { [weak self] point in
-                    self?.inputInjector.placePointer(at: point)
-                },
-                disconnectViewer: { [weak self] status in
-                    self?.disconnectViewer(status: status)
-                },
-                onStatus: { [weak self] msg in self?.onStatus(msg) }
-            )
-        )
-    }
-
-    private func makeWindowController() -> HostWindowController {
-        let queue = encodeQueue
-        return HostWindowController(
-            captureScope: captureScope,
-            agentAccess: agentAccess,
-            agentAudit: agentAudit,
-            environment: HostWindowController.Environment(
-                isRunning: { [weak self] in self?.isRunning ?? false },
-                isLiveSession: { [weak self] transport in self?.isLiveSession(transport) ?? false },
-                isScreenLocked: { [weak self] in self?.isScreenLockedNow ?? true },
-                isSessionOffScreen: { [weak self] in self?.isSessionOffScreenNow ?? true },
-                refreshScreenLockState: { [weak self] in self?.refreshScreenLockState() },
-                ensureAccessibility: { [weak self] in self?.ensureAccessibility() ?? false },
-                onPermissionProblem: { [weak self] in self?.onPermissionProblem() },
-                onScopeChanged: { [weak self] in self?.invalidateTextFocusForScopeChange() },
-                onRefreshTextFocusGate: { [weak self] in self?.textFocusWatch.refreshGateNow() },
-                runOnEncodeQueue: { block in queue.async(execute: block) },
-                isLiveEngine: { [weak self] transport in
-                    guard let self else { return false }
-                    return HostControlDelivery.engine(current: self.engine,
-                                                      sessionTransport: self.sessionTransport,
-                                                      deliveredBy: transport) != nil
-                },
-                sendWindowListOnEncodeQueue: { [weak self] list, transport in
-                    guard let self else { return }
-                    HostControlDelivery.engine(current: self.engine,
-                                               sessionTransport: self.sessionTransport,
-                                               deliveredBy: transport)?.sendWindowList(list)
-                },
-                currentLastFilter: { [weak self] in self?.displayController.lastFilter },
-                setLastFilter: { [weak self] filter in self?.displayController.lastFilter = filter },
-                invalidateVirtualDisplayRequests: { [weak self] in
-                    self?.displayController.invalidateVirtualDisplayRequests()
-                },
-                restartCapture: { [weak self] pw, ph, scale, origin, inSession in
-                    self?.displayController.restartCapture(pixelWidth: pw, pixelHeight: ph,
-                                                           pointScale: scale, origin: origin,
-                                                           inSession: inSession) ?? false
-                },
-                restoreDisplayAfterWindow: { [weak self] saved, reason in
-                    self?.displayController.restoreAfterSingleWindow(savedDisplayFilter: saved, reason: reason)
-                },
-                onStatus: { [weak self] msg in self?.onStatus(msg) }
-            )
-        )
-    }
-
-    /// Follow the viewer's pause/resume hint (called on encodeQueue via the
-    /// engine hook): 1 fps while paused, 60 otherwise.
-    private func applyCaptureRate(paused: Bool, transport: QUICTransport?) {
-        DispatchQueue.main.async { [weak self, weak transport] in
-            guard let self, self.isLiveSession(transport) else { return }
-            self.capture.setFrameRate(paused ? 1 : 60)
-        }
-    }
-
-    /// Clean-benchmark recording: arm after `delay` (menu closed, screen
-    /// settled), auto-stop after `duration` — the recorder never captures
-    /// its own UI being operated (the stop menu's vibrancy blur can be 71 %
-    /// of a typing trace's changes).
-    func timedRecording(delaySeconds: Double = 5, durationSeconds: Double = 30) {
-        onStatus("timed recording: starts in \(Int(delaySeconds)) s, runs \(Int(durationSeconds)) s — hands off the menu bar")
-        encodeQueue.asyncAfter(deadline: .now() + delaySeconds) { [weak self] in
-            guard let self else { return }
-            self.recordingArmed = true
-            DispatchQueue.main.async {
-                self.isRecording = true
-                if self.isListening && !self.isRunning { self.beginCapture() }
-            }
-            self.onStatus("⏺ timed recording started")
-            self.encodeQueue.asyncAfter(deadline: .now() + durationSeconds) { [weak self] in
-                guard let self, self.recordingArmed || self.recorder != nil else { return }
-                self.recordingArmed = false
-                DispatchQueue.main.async {
-                    self.isRecording = false
-                    self.stopCaptureIfIdle()
-                }
-                self.closeRecorder(status: self.recorder != nil
-                    ? "⏹ timed recording done — trace saved: \(self.recordName)"
-                    : "⏹ timed recording done (no frames)")
-            }
-        }
-    }
-
-    func toggleRecording() {
-        let arming = !isRecording
-        isRecording = arming
-        if arming && isListening && !isRunning { beginCapture() } // a trace needs frames, viewer or not
-        encodeQueue.async { [self] in
-            recordingArmed = arming
-            if arming {
-                onStatus("recording armed — waiting for frames (move the cursor)")
-            } else {
-                closeRecorder(status: recorder != nil ? "trace saved: \(recordName)" : "recording cancelled")
-            }
-        }
-        if !arming && transport == nil { stopCaptureIfIdle() }
-    }
-
-    /// encodeQueue only. `status` once the capture is compressed into its trace.
-    private func closeRecorder(status: String) {
-        guard let recorder, let raw = recordRaw else {
-            onStatus(status)
-            return
-        }
-        onStatus("compressing \(recordName) (\(recorder.frameCount) frames)")
-        self.recorder = nil
-        recordRaw = nil
-        compressTrace(raw, status: status)
-    }
-
-    /// A raw capture into its trace, on `traceQueue`.
-    private func compressTrace(_ raw: URL, status: String) {
-        let encodeQueue = encodeQueue
-        traceQueue.async { [self] in
-            let trace = raw.deletingPathExtension().appendingPathExtension("scap")
-            let result = Result { try ScapRaw.finish(raw: raw, to: trace) }
-            encodeQueue.async { [self] in
-                switch result {
-                case .success: onStatus(status)
-                case let .failure(error): onStatus("trace compression failed, raw capture kept (\(raw.lastPathComponent)): \(error)")
-                }
-            }
-        }
-    }
-
-    /// Finishes the captures an earlier run was stopped in the middle of (a quit while compressing,
-    /// a crash): they're in the traces folder as raw files.
-    func recoverInterruptedTraces() {
-        for raw in ScapRaw.leftovers(in: AppPaths.dataDirectory.appendingPathComponent("traces")) {
-            onStatus("compressing \(raw.lastPathComponent), left from an earlier run")
-            compressTrace(raw, status: "trace saved: \(raw.deletingPathExtension().lastPathComponent).scap")
-        }
-    }
-
-    // MARK: - Frames (capture's latest slot → encodeQueue)
-
-    private func drain() {
-        guard let taken = slot.take() else { return }
-        guard acceptsFrames else { return } // a stopped stream's last frames
-        let sampleBuffer = taken.buffer
-        guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
-        CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
-        defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
-        guard let base = CVPixelBufferGetBaseAddress(pixelBuffer) else { return }
-        let width = CVPixelBufferGetWidth(pixelBuffer)
-        let height = CVPixelBufferGetHeight(pixelBuffer)
-        let bytesPerRow = CVPixelBufferGetBytesPerRow(pixelBuffer) // padded — stride-aware everywhere
-        let frame = UnsafeRawBufferPointer(start: base, count: bytesPerRow * height)
-        var rects = dirtyRects(from: sampleBuffer, width: width, height: height)
-        if taken.overflowed {
-            rects = nil
-        } else if rects != nil {
-            for attachments in taken.superseded {
-                guard let more = dirtyRects(attachments: attachments, width: width, height: height) else {
-                    rects = nil
-                    break
-                }
-                rects! += more
-            }
-        }
-        supersededFrames += taken.superseded.count
-        let nowUS = MonotonicClock.nowUS
-        // capture_ts (§3.3): SCK's presentation timestamp rides the host-time
-        // clock — the same monotonic domain as MonotonicClock — so loopback
-        // glass-to-glass includes SCK-internal and latest-slot latency.
-        let pts = sampleBuffer.presentationTimeStamp
-        let captureUS = pts.isValid && pts.seconds > 0 ? UInt64(pts.seconds * 1_000_000) : nowUS
-
-        // Heartbeat: makes "is capture alive?" and rect-hint health visible.
-        frameCount += 1
-        if rects != nil { framesWithRects += 1 }
-        if frameCount == 1 || frameCount % 120 == 0 {
-            let recording = recorder != nil ? ", recording \(recordName) (\(recorder!.frameCount) frames)" : ""
-            onStatus("capturing \(width)×\(height) — \(frameCount) frames, rects on \(framesWithRects), "
-                     + "superseded \(supersededFrames)\(recording)")
-        }
-
-        frameWidth = width
-        frameHeight = height
-        if let waiting = engineAwaitsFrame, engine == nil {
-            // The session's first frame (capture started as its viewer connected): the
-            // engine at the size capture delivers, its HELLO now if the transport is up.
-            engineAwaitsFrame = nil
-            let made = makeEngine(on: waiting, width: width, height: height, startFrameSeq: 1)
-            engine = made
-            if engineStartPending {
-                engineStartPending = false
-                made.unlockAvailable = canRemoteUnlock(peer: waiting.peerCertificate)
-                made.start(nowUS: MonotonicClock.nowUS)
-            }
-        }
-        record(frame: frame, bytesPerRow: bytesPerRow, width: width, height: height,
-               rects: rects ?? [], nowUS: captureUS)
-        guard let engine, engine.grid.width == width, engine.grid.height == height else { return }
-        changeHotspots.note(rects, verdict: lastRectsVerdict) // only while a session reports (bounded tally)
-        engine.encodeTick(frame: frame, bytesPerRow: bytesPerRow, dirtyRects: rects,
-                          captureTimestampUS: captureUS, nowUS: nowUS)
-        reportTelemetry(engine, nowUS: nowUS)
-        lastFrame = sampleBuffer
-        lastCaptureUS = nowUS
-    }
-
-    /// encodeQueue only (10 ms cadence). Position rides the control tunnel —
-    /// measured to stay snappy even with the datagram path saturated — so
-    /// the composited pointer moves at control latency, ahead of frames.
-    private func publishCursorState(_ engine: HostEngine) {
-        let scope = captureScope.snapshot()
-        cursorPosition.tick(
-            cursorNegotiated: engine.cursorNegotiated,
-            pointerLocation: CGEvent(source: nil)?.location,
-            scope: scope,
-            mappingScale: scope.mappingScale(),
-            frameWidth: frameWidth,
-            frameHeight: frameHeight,
-            onEnableMetadata: {
-                DispatchQueue.main.async { [weak self] in self?.enableCursorMetadata() }
-            },
-            onPublishPosition: { x, y, visible in
-                engine.publishCursor(x: x, y: y, visible: visible)
-            }
-        )
-    }
-
-    /// Main thread: stop burning the pointer into pixels and start following
-    /// the system cursor image.
-    private func enableCursorMetadata() {
-        cursorImageTracker.enable(
-            setShowsCursor: { [weak self] show in self?.capture.setShowsCursor(show) },
-            onStatus: { [weak self] msg in self?.onStatus(msg) },
-            onImage: { [weak self] cursor in
-                self?.encodeQueue.async { [weak self] in
-                    self?.engine?.publishCursorImage(width: cursor.width, height: cursor.height,
-                                                     hotspotX: cursor.hotspotX, hotspotY: cursor.hotspotY,
-                                                     scale: cursor.scale, bgra: cursor.bgra)
-                }
-            }
-        )
-    }
-
-    /// encodeQueue only. Synthetic encode tick from the retained frame while
-    /// captures are quiet but the engine still has deliverable work. Passes
-    /// `dirtyRects: []` (not `nil`): `lastFrame` is unchanged since the last
-    /// capture, so only owed/missed tiles (repaint, carry, cold start) need
-    /// service — avoiding a 30 Hz full-frame hash + video copy/diff that
-    /// pins `encodeDuty` above `SendGovernor.dutyGrowthCeiling`.
-    private func drainPendingWhileStatic(nowUS: UInt64) {
-        guard let engine, engine.state == .running,
-              nowUS &- lastCaptureUS > 100_000,          // captures have gone quiet
-              nowUS &- lastSyntheticTickUS > 33_000,     // ~30 Hz drain cadence
-              engine.hasPendingWork,
-              let sampleBuffer = lastFrame,
-              let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer),
-              CVPixelBufferGetWidth(pixelBuffer) == engine.grid.width,
-              CVPixelBufferGetHeight(pixelBuffer) == engine.grid.height else { return }
-        lastSyntheticTickUS = nowUS
-        CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
-        defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
-        guard let base = CVPixelBufferGetBaseAddress(pixelBuffer) else { return }
-        let height = CVPixelBufferGetHeight(pixelBuffer)
-        let bytesPerRow = CVPixelBufferGetBytesPerRow(pixelBuffer)
-        let frame = UnsafeRawBufferPointer(start: base, count: bytesPerRow * height)
-        engine.encodeTick(frame: frame, bytesPerRow: bytesPerRow, dirtyRects: [],
-                          captureTimestampUS: nowUS, nowUS: nowUS)
-        reportTelemetry(engine, nowUS: nowUS)
-    }
-
-    /// encodeQueue only. Instant lines on lifecycle transitions; rolling
-    /// rates every ~2 s alongside the capture heartbeat.
-    private func reportTelemetry(_ engine: HostEngine, nowUS: UInt64) {
-        let s = engine.stats
-        // New session's engine: its counters restart at 0. Identity alone
-        // misses it when the new engine reuses the old one's address (a
-        // `bw -143711 Kbps` line); counters going backwards can't lie.
-        let p0 = telePrevStats
-        if telePrevEngine != ObjectIdentifier(engine) || s.bytesOut < p0.bytesOut
-            || s.tilesSent < p0.tilesSent || s.videoFramesSent < p0.videoFramesSent {
-            telePrevEngine = ObjectIdentifier(engine)
-            telePrevStats = HostStats()
-            telePrevUS = nowUS
-        }
-        let p = telePrevStats
-        if s.videoRegionsFormed != p.videoRegionsFormed {
-            onStatus("▶ video region FORMED — codec \(VideoCodec.name(engine.activeVideoCodec))")
-        }
-        if s.videoRegionsDissolved != p.videoRegionsDissolved {
-            onStatus("■ video region DISSOLVED — lossless repaint queued")
-        }
-        if s.videoRefreshes != p.videoRefreshes {
-            // Soft text that never sharpens while this never shows = the
-            // re-sharpen isn't triggering; soft right after it = the
-            // keyframe itself is starved (vcap).
-            let cap = engine.videoRate.bitrateCap.map { String(format: "%.2f Mbps", Double($0) / 1e6) } ?? "none"
-            onStatus("◆ video RE-SHARPENED — keyframe after the screen settled (vcap \(cap))")
-        }
-        if telePrevUS == 0 { telePrevUS = nowUS }
-        let dtUS = nowUS &- telePrevUS
-        if dtUS >= 2_000_000 {
-            let dt = Double(dtUS) / 1_000_000
-            // Bitrate (not byterate): Kbps/Mbps, decimal kilo like every
-            // network tool.
-            let kbps = Double(s.bytesOut - p.bytesOut) * 8 / dt / 1000
-            let videoKbps = Double(s.videoBytesSent - p.videoBytesSent) * 8 / dt / 1000
-            let tiles = s.tilesSent - p.tilesSent
-            let refs = s.cacheRefsSent - p.cacheRefsSent
-            let scrolls = s.scrollsSent - p.scrollsSent
-            let dropped = s.batchesDropped - p.batchesDropped
-            var line = kbps >= 1000
-                ? String(format: "bw %.1f Mbps", kbps / 1000)
-                : String(format: "bw %.0f Kbps", kbps)
-            if engine.activeVideoRegionCount > 0 {
-                let fps = Double(s.videoFramesSent - p.videoFramesSent) / dt
-                let video = videoKbps >= 1000
-                    ? String(format: "%.1f Mbps", videoKbps / 1000)
-                    : String(format: "%.0f Kbps", videoKbps)
-                line += String(format: " (video %@, %.0f fps, %@)",
-                               video, fps, VideoCodec.name(engine.activeVideoCodec))
-            }
-            line += " · tiles \(tiles)"
-            if refs > 0 { line += " · cache-refs \(refs)" }
-            if scrolls > 0 { line += " · scrolls \(scrolls)" }
-            if dropped > 0 { line += " · capture-drops \(dropped)" }
-            let qdown = s.qualityDowngrades - p.qualityDowngrades
-            let qup = s.qualityUpgrades - p.qualityUpgrades
-            if qdown > 0 { line += " · quality↓\(qdown)" }
-            if qup > 0 { line += " · quality↑\(qup)" }
-            let sharpOn = s.sharpCeilingOn - p.sharpCeilingOn
-            let sharpOff = s.sharpCeilingOff - p.sharpCeilingOff
-            if sharpOn > 0 { line += " · sharp on" }
-            let inputs = s.inputUpdateCount - p.inputUpdateCount
-            if inputs > 0 {
-                let avgMS = Double(s.inputUpdateUSSum &- p.inputUpdateUSSum) / Double(inputs) / 1000
-                line += String(format: " · input→update %.0f ms (%d)", avgMS, inputs)
-            }
-            if sharpOff > 0 { line += " · sharp off (pressure)" }
-            if s.smoothFloorOn > p.smoothFloorOn { line += " · smooth on (thin link)" }
-            if s.smoothFloorOff > p.smoothFloorOff { line += " · smooth off (link has room)" }
-            // Still region tiles handed back to exact pixels while video runs
-            // (free reveals, lossless records) — soft text with neither
-            // showing means the handoff isn't firing.
-            let reveals = s.overlayHandoffReveals - p.overlayHandoffReveals
-            let records = s.overlayHandoffRecords - p.overlayHandoffRecords
-            if reveals > 0 || records > 0 { line += " · handoff reveal \(reveals) record \(records)" }
-            let nacks = s.deltaNacksRepaired - p.deltaNacksRepaired
-            let digests = s.scrollDigestRepairs - p.scrollDigestRepairs
-            let deferred = s.governorDeferredTiles - p.governorDeferredTiles
-            if nacks > 0 { line += " · nack-repairs \(nacks)" }
-            if digests > 0 { line += " · digest-repairs \(digests)" }
-            if deferred > 0 { line += " · gov-deferred \(deferred)" }
-            line += String(format: " · srtt %.1f ms · path %.0f ms · pace %.0f MB/s · rate %.1f MB/s · encode %d%%",
-                           Double(engine.srttUS) / 1000, Double(engine.ackDelayUS) / 1000,
-                           Double(s.datagramPaceRate) / 1e6, Double(s.governorRate) / 1e6, s.encodeDutyPercent)
-            // The link as the viewer reports it (RECEIVED, §4.9): the most
-            // it delivered in ~10 s (a lower bound: a quiet screen sends
-            // little), and its capacity, what arrived while the path was
-            // queued in ~10 s / ~60 s ("—" until a span queues).
-            let reading = engine.linkReading(nowUS: nowUS)
-            if reading.reports > 0 {
-                func mbps(_ v: Int) -> String { v == 0 ? "—" : String(format: "%.2f", Double(v) * 8 / 1e6) }
-                line += " · link rx \(mbps(reading.delivered)) cap \(mbps(reading.recentCapacity))/\(mbps(reading.capacity)) Mbps"
-            }
-            if engine.activeVideoRegionCount > 0 {
-                // Video send control (VideoRateController): link estimate,
-                // encoder cap, network queue, frames skipped by the gate.
-                let skips = s.videoBacklogSkips - p.videoBacklogSkips
-                let paces = s.videoPacingSkips - p.videoPacingSkips
-                // vlink/vcap stay unmeasured until the video stream first
-                // backs up — a link that keeps up is never capped.
-                let link = engine.videoRate.rate == 0 ? "unmeasured"
-                    : String(format: "%.2f Mbps", Double(engine.videoRate.rate * 8) / 1e6)
-                let cap = engine.videoRate.bitrateCap.map { String(format: "%.2f Mbps", Double($0) / 1e6) } ?? "none"
-                line += " · vlink \(link) · vcap \(cap)"
-                line += String(format: " · netq %.0f ms · vskips %d",
-                               Double(engine.videoNetworkQueueUS ?? 0) / 1000, skips)
-                if paces > 0 { line += " · vpace \(paces)" }
-                // The encoder's side: frames skipped because it was still
-                // busy, and its mean submit → delivery time.
-                let encoded = s.videoEncodeCount - p.videoEncodeCount
-                let encodeMS = encoded > 0
-                    ? Double(s.videoEncodeUSSum &- p.videoEncodeUSSum) / Double(encoded) / 1000 : 0
-                line += String(format: " · vfull %d · venc %.1f ms",
-                               s.videoEncoderFullSkips - p.videoEncoderFullSkips, encodeMS)
-                let effortTier = engine.activeVideoEffortTier
-                if effortTier > 0 { line += " · veffort \(effortTier)" }
-            }
-            line += " · " + changeHotspots.summaryAndReset()
-            onStatus(line)
-            telePrevStats = s
-            telePrevUS = nowUS
-        } else {
-            // Transition detection must not wait for the heartbeat window.
-            telePrevStats.videoRegionsFormed = s.videoRegionsFormed
-            telePrevStats.videoRegionsDissolved = s.videoRegionsDissolved
-            telePrevStats.videoRefreshes = s.videoRefreshes
-        }
-    }
-
-    /// Dirty rects are hints only (§4.3); on any parse doubt return nil (full
-    /// scan — the hash gate keeps it correct either way).
-    private func dirtyRects(from sampleBuffer: CMSampleBuffer, width: Int, height: Int) -> [DirtyRect]? {
-        guard let attachments = FrameInfo.attachments(of: sampleBuffer) else {
-            lastRectsVerdict = .noAttachments
-            return nil
-        }
-        return dirtyRects(attachments: attachments, width: width, height: height)
-    }
-
-    private func dirtyRects(attachments: [SCStreamFrameInfo: Any], width: Int, height: Int) -> [DirtyRect]? {
-        if frameCount < 3 {
-            // One-shot shape dump: what does the attachment actually look like?
-            let value = attachments[.dirtyRects]
-            print("glassact-host: dirtyRects attachment type=\(value.map { String(describing: type(of: $0)) } ?? "ABSENT") "
-                + "value=\(String(describing: value).prefix(400))")
-        }
-        let read = FrameInfo.dirtyRects(attachments, frameWidth: width, frameHeight: height)
-        lastRectsVerdict = read.verdict
-        return read.rects
-    }
-
-    private var lastRectsVerdict = FrameInfo.DirtyRectVerdict.ok
-
-    // MARK: - Transport wiring
-
-    /// Main thread. Creates the listener if listening and none exists; a
-    /// listener failure (port in use, interface loss) retries every 2 s.
-    private func ensureServer() {
-        guard isListening, server == nil, let identity else { return }
-        do {
-            let gate = signInGate
-            let srv = try QUICServer(port: Self.controlPort, identity: identity,
-                                     authorizePeer: { [weak self] peer in
-                                         self?.authorize(peer: peer) ?? false
-                                     },
-                                     signIn: { request, peer, address, reply in
-                                         gate.handle(request, peer: peer, address: address, reply: reply)
-                                     })
-            srv.onTransport = { [weak self] transport in
-                DispatchQueue.main.async { self?.adopt(transport) }
-            }
-            srv.onReady = { [weak self] in
-                self?.onStatus("listening on \(Self.controlPort) — capturing only while a viewer is connected")
-                DispatchQueue.main.async {
-                    guard let self, self.isListening, !self.viewerSessionLive else { return }
-                    self.phase = .listening
-                }
-            }
-            srv.onFailed = { [weak self, weak srv] reason in
-                DispatchQueue.main.async {
-                    guard let self, let srv, self.server === srv else { return }
-                    self.server = nil
-                    self.onStatus("\(reason) — retrying in 2 s")
-                    self.retryServer()
-                }
-            }
-            srv.start()
-            server = srv
-        } catch {
-            onStatus("listen failed: \(error) — retrying in 2 s")
-            retryServer()
-        }
-    }
-
-    private func retryServer() {
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
-            guard let self, self.isListening, self.server == nil else { return }
-            self.ensureServer()
-        }
-    }
-
-    // MARK: - Lock screen on disconnect
-
-    static let lockOnDisconnectKey = "glassact.lockOnDisconnect"
-    /// A viewer that isn't back within this long is gone, not a Wi-Fi blip
-    /// (the viewer's reconnect policy retries within seconds).
-    static let lockGraceSeconds = 30
-
-    /// Main thread. Persisted; default on — a remote session must not leave
-    /// the Mac unlocked and unattended when the viewer drops.
-    var lockOnDisconnect: Bool {
-        get { UserDefaults.standard.object(forKey: Self.lockOnDisconnectKey) as? Bool ?? true }
-        set {
-            UserDefaults.standard.set(newValue, forKey: Self.lockOnDisconnectKey)
-            if !newValue {
-                pendingLock?.cancel(); pendingLock = nil
-            }
-            onStatus(newValue ? "lock on disconnect: on" : "lock on disconnect: off")
-        }
-    }
-
-    /// Main thread: lock unless a viewer is back or sharing was stopped
-    /// locally (someone is at the Mac). A viewer that left on purpose
-    /// (`clean`) gets it a second later, once the display restore has
-    /// settled (macOS refuses mode changes at the lock screen); a dropped
-    /// connection gets `lockGraceSeconds` to come back.
-    private func scheduleLockAfterDisconnect(clean: Bool) {
-        guard lockOnDisconnect else { return }
-        guard lockedWhenViewerArrived else {
-            onStatus("viewer gone — leaving the screen unlocked, as it was when the viewer connected")
-            return
-        }
-        pendingLock?.cancel()
-        let delay = clean ? 1 : Self.lockGraceSeconds
-        onStatus(clean ? "viewer left — locking the screen"
-                       : "viewer gone — locking the screen in \(delay)s unless it reconnects")
-        let work = DispatchWorkItem { [weak self] in
-            guard let self, self.isListening, self.lockOnDisconnect, !self.viewerSessionLive else { return }
-            self.pendingLock = nil
-            MainActor.assumeIsolated {
-                ConsoleSession.lockScreen(onStatus: { [weak self] msg in self?.onStatus(msg) }) { [weak self] locked in
-                    guard let self else { return }
-                    if locked {
-                        self.onStatus("screen locked (viewer disconnected)")
-                    } else {
-                        self.onStatus("couldn't lock the screen — neither login.framework's lock nor ⌃⌘Q locked it "
-                                      + "within 3 s (does Glass Act Host have Device Control?)")
-                    }
-                }
-            }
-        }
-        pendingLock = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + Double(delay), execute: work)
-    }
-
-    // MARK: - Bandwidth setting
-
-    static let bandwidthDefaultsKey = "glassact.bandwidthLimitMbit"
-    /// 0 = Auto (follow the link). Choices offered in the menu.
-    static let bandwidthChoicesMbit = [0, 25, 50, 100]
-
-    /// Main thread. Persisted; the default (nothing stored) is Auto.
-    var bandwidthLimitMbit: Int {
-        get { UserDefaults.standard.integer(forKey: Self.bandwidthDefaultsKey) }
-        set {
-            UserDefaults.standard.set(newValue, forKey: Self.bandwidthDefaultsKey)
-            let limit = Self.rateLimit(forMbit: newValue)
-            encodeQueue.async { [weak self] in self?.engine?.rateLimit = limit } // live session too
-            onStatus(newValue == 0 ? "bandwidth: auto (follows the link)" : "bandwidth: limited to \(newValue) Mbit/s")
-        }
-    }
-
-    static func rateLimit(forMbit mbit: Int) -> RateLimit {
-        mbit > 0 ? .megabits(mbit) : .auto
-    }
-
-    /// Build + wire a HostEngine (all engine.onX callbacks + caps). Shared by
-    /// the initial session and in-session geometry rebuilds (§4.10). Transport
-    /// handlers route through `self.engine`, so swapping `self.engine` to the
-    /// engine returned here is all a rebuild needs.
-    private func makeEngine(on transport: QUICTransport, width: Int, height: Int,
-                            startFrameSeq: UInt32) -> HostEngine {
-        let encodeQueue = self.encodeQueue
-        // Video (§4.6): pinned full-screen hardware HEVC, or AV1 when the
-        // Viewer opted in (it advertises AV1 only then). AV1 comes first, so a
-        // Viewer that asks for it gets it; where `av1Encoder` can't run, only
-        // HEVC is offered.
-        let encoders = videoEncoders
-        let engine = HostEngine(
-            width: width, height: height, transport: transport,
-            videoEncoderFactory: encoders.factory(callbackQueue: encodeQueue),
-            videoCodecPreference: encoders.preference,
-            videoAV1FromGlassAct: encoders.av1FromGlassAct,
-            startFrameSeq: startFrameSeq,
-            clock: { MonotonicClock.nowUS })
-        let locked = isScreenLockedNow
-        let notice = effectiveHostNotice(locked: locked)
-        if notice != HostNotice.none { engine.setHostNotice(notice) }
-        if locked, !lockStateLock.withLock({ screenLock.isLocked }) {
-            DispatchQueue.main.async { [weak self] in self?.refreshScreenLockState() }
-        }
-        if let d = displayController.sharedDisplayPixelSize() { engine.setHostDisplaySize(width: d.width, height: d.height) }
-        // Advertise single-window support unless the screen is locked (while
-        // locked, omitting the cap makes older Viewers fall straight back to
-        // the full-display Lock Screen instead of an empty picker).
-        // A settled geometry is only final while the display is still in the
-        // mode it settled on: if the display left it (macOS can revert it
-        // between reconnects), let the viewer's request through.
-        let geometryFinal = displayController.resolveGeometryFinalForHello()
-        engine.extraHelloCaps = (geometryFinal ? WireCaps.geometryFinal : 0)
-            | (locked ? 0 : WireCaps.windowList)
-            | WireCaps.logUpload
-            | WireCaps.agentControl | WireCaps.displayList
-            | (VirtualDisplay.isAvailable ? WireCaps.virtualDisplay : 0)
-        engine.rateLimit = Self.rateLimit(forMbit: bandwidthLimitMbit)
-        if !encoders.videoEnabled {
-            onStatus("GLASSACT_TILE_ONLY: video off — lossless tiles only")
-        } else {
-            onStatus("video encoders: \(encoders.summary)")
-        }
-        // First-picture timing, host half (the viewer logs `first_picture`):
-        // the first video frame's size and encode time, and how long after
-        // the connection it left.
-        engine.onFirstVideoFrame = { [weak self] bytes, sync, encodeUS in
-            guard let self else { return }
-            let sinceConnect = self.viewerConnectedUS == 0 ? "-"
-                : String((MonotonicClock.nowUS &- self.viewerConnectedUS) / 1000)
-            self.onStatus("first video frame: \(bytes / 1024) KB \(sync ? "keyframe" : "delta"), encode "
-                          + "\(encodeUS / 1000) ms, handed \(sinceConnect) ms after connect")
-        }
-        engine.onVideoCodecChanged = { [weak self] codec in
-            self?.onStatus(codec.map { "video codec: \(VideoCodec.name($0))" }
-                           ?? "video off — lossless tiles")
-        }
-        // Cursor state is SESSION-scoped, but lives on the controller: without
-        // this reset, only the first session after app launch would receive
-        // the cursor image (the metadata latch stays set and the image
-        // resends only on a shape-hash change): hover works, but no cursor
-        // shows after a reconnect.
-        cursorPosition.reset()
-        let tid = ObjectIdentifier(transport)
-        engine.onInput = { [weak self] kind, cx, cy, a, b in
-            self?.injectInput(kind: kind, canvasX: cx, canvasY: cy, a: a, b: b, transportID: tid)
-        }
-        engine.onClipboard = { [weak self, weak transport] format, data in
-            guard let self else { return }
-            let agent = self.agentAccess.isAgentDriving(for: tid)
-            if let denial = self.agentAccess.admit(transportID: tid, agentInput: agent) {
-                self.agentAudit.denied("clipboard", denial.reason)
-                return
-            }
-            if agent { self.agentAudit.log("\(self.agentTag) set the clipboard (\(data.count) bytes)") }
-            DispatchQueue.main.async { [weak self, weak transport] in
-                guard let self, let transport, self.isLiveSession(transport),
-                      self.agentAccess.admitShare(transportID: tid) == nil else { return }
-                self.applyInboundClipboard(format, data)
-            }
-        }
-        engine.onTextInput = { [weak self] text in
-            guard let self else { return }
-            if let denial = self.agentAccess.admit(transportID: tid, agentInput: true) {
-                self.agentAudit.denied("typing", denial.reason)
-                return
-            }
-            if self.isScreenLockedNow || self.isSessionOffScreenNow {
-                self.agentAudit.denied("typing", "agents cannot type while the screen is locked or off console")
-                return
-            }
-            self.agentAudit.log("\(self.agentTag) typed \(text.count) characters")
-            self.injectText(text)
-        }
-        engine.onAgentState = { [weak self, weak engine, weak transport] active, rawLabel in
-            guard let self else { return }
-            // The label goes into status and audit lines: no line breaks or
-            // direction overrides to forge one with.
-            let label = String(String.UnicodeScalarView(rawLabel.unicodeScalars.filter {
-                !CharacterSet.controlCharacters.contains($0)
-            }))
-            let state = self.agentAccess.agentState(transportID: tid, active: active, label: label)
-            guard state.accepted else { return }
-            // A headless agent's name goes on its approval (a person's viewer
-            // keeps its own identity even while an agent borrows it).
-            if let peer = transport?.peerCertificate, self.authorizedViewers.isAgentPeer(peer) {
-                self.authorizedViewers.noteLabel(peer.fingerprint, label: label)
-                self.approvalsChanged()
-            }
-            if state.changed {
-                self.agentAudit.log(active ? "\(self.agentTag) started driving (\(self.sessionPeerSummary))"
-                                           : "agent \(label) stopped driving")
-                self.onStatus(active ? "an agent (\(label)) is driving this Mac" : "the agent stopped driving")
-            }
-            let scope = self.agentAccess.scope(transportID: tid)
-            engine?.sendAgentScope(control: scope.control, reason: scope.reason)
-            self.textFocusWatch.refreshGateNow()
-            if self.agentAccess.isAgentDriving(for: tid) {
-                DispatchQueue.main.async { [weak self] in
-                    self?.cancelPendingUnlock(replyState: UnlockState.failed)
-                }
-            }
-        }
-        engine.onViewerBye = { [weak self] reason in
-            guard let self else { return }
-            self.viewerByeSlot.record(transportID: tid, reason: reason)
-            self.onStatus("viewer leaving — \(ViewerBye.describe(reason))")
-        }
-        engine.onViewerInfo = { [weak self, weak transport] name in
-            guard let self, self.agentAccess.matches(transportID: tid),
-                  let peer = transport?.peerCertificate else { return }
-            self.authorizedViewers.noteDevice(peer.fingerprint, device: name)
-            self.approvalsChanged()
-        }
-        engine.onUITreeRequest = { [weak self, weak engine, weak transport] requestID, windowID, maxNodes in
-            guard let self else { return }
-            if self.isScreenLockedNow || self.isSessionOffScreenNow {
-                self.agentAudit.denied("UI tree", "the screen is locked or off console")
-                engine?.sendUITree(requestID: requestID, status: UITreeStatus.refused, json: [])
-                DispatchQueue.main.async { self.refreshScreenLockState() }
-                return
-            }
-            if let denial = self.agentAccess.admitRead(transportID: tid) {
-                self.agentAudit.denied("UI tree", denial.reason)
-                engine?.sendUITree(requestID: requestID, status: UITreeStatus.refused, json: [])
-                return
-            }
-            guard let snapshot = self.currentUITreeScopeSnapshot() else {
-                self.agentAudit.denied("UI tree", "capture target is unavailable")
-                engine?.sendUITree(requestID: requestID, status: UITreeStatus.refused, json: [])
-                return
-            }
-            let scope = snapshot.scope
-            let scopeGen = snapshot.generation
-            guard scope.resolve(requestedWindowID: windowID) != .refused else {
-                self.agentAudit.denied("UI tree", "window \(windowID) is outside the shared capture scope")
-                engine?.sendUITree(requestID: requestID, status: UITreeStatus.refused, json: [])
-                return
-            }
-            let pinned = self.windowController.pinnedAXWindow
-            // One read at a time: each walks another app's accessibility
-            // tree, which blocks that app while it answers. A viewer asks
-            // once and waits for the answer, so another while one runs is
-            // dropped (its asker times out).
-            guard !self.uiTreeBusy else {
-                self.agentAudit.denied("UI tree", "another read is still running")
-                return
-            }
-            self.uiTreeBusy = true
-            self.agentAudit.log("\(self.agentTag) read the UI tree\(windowID == 0 ? "" : " of window \(windowID)")")
-            let geo = self.captureScope.snapshot()
-            let scale = geo.mappingScale(), origin = geo.contentOrigin
-            let engineQueue = self.encodeQueue
-            DispatchQueue.global(qos: .userInitiated).async { [weak self, weak transport] in
-                let answer = UITreeBuilder.build(windowID: windowID, scope: scope,
-                                                 pinnedWindow: pinned, maxNodes: maxNodes) { rect in
-                    CGRect(x: (rect.minX - origin.x) * scale, y: (rect.minY - origin.y) * scale,
-                           width: rect.width * scale, height: rect.height * scale)
-                }
-                // The live engine on the same transport (an in-session geometry
-                // rebuild may have swapped the engine; a new viewer must never
-                // receive the previous viewer's UI tree, nor may a paused agent
-                // or narrowed single-window session receive a stale tree).
-                engineQueue.async { [weak self, weak transport] in
-                    guard let self else { return }
-                    self.uiTreeBusy = false
-                    guard let live = HostControlDelivery.engine(current: self.engine,
-                                                                sessionTransport: self.sessionTransport,
-                                                                deliveredBy: transport) else { return }
-                    if self.isScreenLockedNow || self.isSessionOffScreenNow {
-                        self.agentAudit.denied("UI tree", "the screen locked or went off console while reading")
-                        live.sendUITree(requestID: requestID, status: UITreeStatus.refused, json: [])
-                        DispatchQueue.main.async { self.refreshScreenLockState() }
-                        return
-                    }
-                    if let denial = self.agentAccess.admitRead(transportID: tid) {
-                        self.agentAudit.denied("UI tree", denial.reason)
-                        live.sendUITree(requestID: requestID, status: UITreeStatus.refused, json: [])
-                        return
-                    }
-                    guard let current = self.currentUITreeScopeSnapshot(),
-                          current.scope == scope,
-                          current.generation == scopeGen else {
-                        self.agentAudit.denied("UI tree", "capture scope changed while reading")
-                        live.sendUITree(requestID: requestID, status: UITreeStatus.refused, json: [])
-                        return
-                    }
-                    live.sendUITree(requestID: requestID, status: answer.status, json: answer.json)
-                }
-            }
-        }
-        engine.onResizeRequested = { [weak self, weak transport] requested, w, h, scale in
-            guard let self, let transport else { return }
-            self.displayController.handleResizeRequestFromEngine(
-                mode: requested, widthPoints: w, heightPoints: h, scale: scale, transport: transport)
-        }
-        engine.onPausedChanged = { [weak self, weak transport] paused in
-            guard let self else { return }
-            self.applyCaptureRate(paused: paused, transport: transport)
-            self.textFocusWatch.refreshGateNow()
-            self.onStatus(paused ? "viewer occluded — content paused (keep-alives only)"
-                                 : "viewer visible — capture at full rate")
-        }
-        engine.onWindowSelect = { [weak self, weak transport] windowID in
-            guard let self, let transport else { return }
-            self.windowController.handleWindowSelectFromEngine(windowID, transport: transport)
-        }
-        engine.onDisplaySelect = { [weak self, weak transport] displayID, place, x, y in
-            guard let self, let transport else { return }
-            self.displayController.handleDisplaySelectFromEngine(
-                displayID: displayID, placePointer: place, x: x, y: y, transport: transport)
-        }
-        engine.onDisplaySnapshotRequest = { [weak self, weak transport] maxSide in
-            guard let self, let transport else { return }
-            self.displayController.handleDisplaySnapshotRequestFromEngine(maxSide: maxSide, transport: transport)
-        }
-        engine.unlockAvailable = canRemoteUnlock(peer: transport.peerCertificate)
-        engine.onUnlockType = { [weak self, weak engine, weak transport] password in
-            guard let self else { password.wipe(); return }
-            self.remoteUnlock.handleRequest(password, from: transport) { state in
-                engine?.sendUnlockState(state)
-            }
-        }
-        engine.onWindowControl = { [weak self, weak transport] action, width, height in
-            guard let self, let transport else { return }
-            self.windowController.handleWindowControlFromEngine(
-                action: action, width: width, height: height, transport: transport)
-        }
-        engine.onViewerLog = { [weak self] name, offset, total, data in
-            guard let self, self.agentAccess.matches(transportID: tid) else { return }
-            self.logInbox.receive(name: name, offset: Int(offset), total: Int(total), data: data) { [weak self] text in
-                self?.onStatus(text)
-            }
-        }
-        engine.onScalePressureConstrained = { [weak self, weak engine, weak transport] in
-            let why = engine?.scaleReason ?? ""
-            DispatchQueue.main.async { [weak self, weak transport] in
-                guard let self, self.isLiveSession(transport) else { return }
-                self.displayController.handleScalePressureConstrained(why: why)
-            }
-        }
-        engine.onLinkRoomForFullResolution = { [weak self, weak engine, weak transport] in
-            let why = engine?.scaleReason ?? ""
-            DispatchQueue.main.async { [weak self, weak transport] in
-                guard let self, self.isLiveSession(transport) else { return }
-                self.displayController.handleScaleRecovery(why: why)
-            }
-        }
-        if let recovery = autoScaleRecovery {
-            engine.armScaleRecovery(fullPixels: recovery.pixels, holdUS: recovery.holdUS)
-        }
-        engine.onVideoEncoderStalled = { [weak self] codec, continues in
-            let name = VideoCodec.name(codec)
-            DispatchQueue.main.async {
-                self?.onStatus(continues
-                    ? "\(name) encoder stopped answering — other video codecs for the rest of this session"
-                    : "\(name) encoder stopped answering — lossless tiles for the rest of this session")
-            }
-        }
-        // Terminal engine failure: end the transport; its terminal state
-        // (identity-checked on main) tears the session down.
-        engine.onFailed = { [weak self, weak transport] reason in
-            self?.onStatus("session failed — \(reason)")
-            transport?.cancel()
-        }
-        return engine
-    }
-
-    /// In-session geometry change (§4.10): rebuild the engine at new
-    /// dimensions on the SAME transport (no reconnect). Seeds nextFrameSeq
-    /// from the outgoing engine so the LWW domain stays monotonic across the
-    /// swap, then re-HELLOs the viewer with the new size (it reconfigures its
-    /// canvas in place). encodeQueue only.
-    private func reconfigureEngineInSession(width: Int, height: Int) {
-        guard let transport = sessionTransport else { return }
-        engineAwaitsFrame = nil
-        engineStartPending = false
-        let seed = engine?.currentFrameSeq ?? 1
-        let newEngine = makeEngine(on: transport, width: width, height: height, startFrameSeq: seed)
-        if let engine { newEngine.continueSession(from: engine) }
-        engine = newEngine
-        captureScope.setCaptureSize(width: width, height: height)
-        newEngine.start(nowUS: MonotonicClock.nowUS) // HELLO at the new dims
-        onStatus("in-session geometry → \(width)×\(height) (seq \(seed))")
-    }
-
-    /// Main thread. A new viewer session. Anything left of a previous one
-    /// is torn down first — the server only hands us a new transport after
-    /// the old one ended (or was superseded while still establishing), so
-    /// this also cancels its tick timer, which would otherwise pile up (one
-    /// more 10 ms timer per reconnect, all ticking the engine).
-    private func adopt(_ transport: QUICTransport) {
-        guard isListening else {
-            transport.cancel()
-            return
-        }
-        endSession()
-        refreshScreenLockState()
-        let adoptedTID = ObjectIdentifier(transport)
-        self.transport = transport
-        captureScope.setLiveTransportID(adoptedTID)
-        endedHere = false
-        // Capture starts with the session (it's idle while nobody watches); a viewer back
-        // within the grace finds it still running.
-        pendingCaptureStop?.cancel()
-        pendingCaptureStop = nil
-        if !isRunning { beginCapture() }
-        encodeQueue.async { [weak self] in
-            guard let self else { return }
-            self.sessionTransport = transport
-            self.viewerByeSlot.clear()
-            if self.frameWidth > 0 {
-                // The engine must match the frames actually arriving.
-                self.engine = self.makeEngine(on: transport, width: self.frameWidth, height: self.frameHeight,
-                                              startFrameSeq: 1)
-            } else {
-                // Capture is starting: the engine is made at its first frame (drain).
-                self.engineAwaitsFrame = transport
-                self.engineStartPending = false
-                self.engineAwaitedSinceUS = MonotonicClock.nowUS
-            }
-        }
-        // Clipboard sync is session-scoped (one timer), not per engine rebuild.
-        startClipboardSync { [weak self, weak transport] fmt, data in
-            guard let self else { return }
-            // Not to a View Only key, nor an agent whose control is off, nor while locked/off-console.
-            guard !self.isScreenLockedNow, !self.isSessionOffScreenNow,
-                  self.agentAccess.admitShare(transportID: adoptedTID) == nil else { return }
-            self.encodeQueue.async { [weak self, weak transport] in
-                guard let self,
-                      let live = HostControlDelivery.engine(current: self.engine,
-                                                            sessionTransport: self.sessionTransport,
-                                                            deliveredBy: transport),
-                      !self.isScreenLockedNow,
-                      !self.isSessionOffScreenNow,
-                      self.agentAccess.admitShare(transportID: adoptedTID) == nil else { return }
-                live.sendClipboard(format: fmt, data: data)
-            }
-        }
-        // Route control through HostControlDelivery (not a bare self.engine) so
-        // an in-session geometry rebuild swaps the engine transparently while
-        // delayed bytes from a superseded transport are dropped before any
-        // deframer or handler sees them.
-        transport.onControl = { [weak self, weak transport] data in
-            guard let self else { return }
-            // Stamp ARRIVAL, on the transport queue: read after the hop, a
-            // message that lands during a slow encode tick (a cold start,
-            // a keyframe) would be timed at the tick's end — ACK delay and
-            // SRTT samples inflated by host CPU time, which the governor and
-            // auto-scale read as a congested path.
-            let arrivedUS = MonotonicClock.nowUS
-            self.encodeQueue.async { [weak self, weak transport] in
-                guard let self,
-                      let engine = HostControlDelivery.engine(current: self.engine,
-                                                              sessionTransport: self.sessionTransport,
-                                                              deliveredBy: transport) else { return }
-                let wasRunning = engine.state == .running
-                engine.handleControl(data, nowUS: arrivedUS)
-                if !wasRunning && engine.state == .running {
-                    self.onStatus("handshake complete — streaming to viewer")
-                    self.textFocusWatch.refreshGateNow()
-                    if let transport {
-                        self.displayController.flushPendingDisplaySwitchOnHandshakeComplete(for: transport)
-                    }
-                }
-            }
-        }
-        transport.onVideoReset = { [weak self, weak transport] in
-            guard let self else { return }
-            self.encodeQueue.async { [weak self, weak transport] in
-                guard let self else { return }
-                HostControlDelivery.engine(current: self.engine, sessionTransport: self.sessionTransport,
-                                           deliveredBy: transport)?.videoChannelReset()
-            }
-        }
-        transport.onState = { [weak self, weak transport] state in
-            switch state {
-            case .failed, .cancelled:
-                self?.captureScope.clearLiveTransportID(ifMatching: adoptedTID)
-            case .connecting, .ready:
-                break
-            }
-            DispatchQueue.main.async {
-                guard let self, let transport, self.transport === transport else { return }
-                self.transportStateChanged(state)
-            }
-        }
-        transport.start()
-
-        let timer = DispatchSource.makeTimerSource(queue: encodeQueue)
-        timer.schedule(deadline: .now(), repeating: .milliseconds(10))
-        // Handshake deadline + PONG liveness (package logic, tested there);
-        // timer handler only, i.e. encodeQueue.
-        var watchdog = HostSessionWatchdog()
-        timer.setEventHandler { [weak self] in
-            guard let self else { return }
-            guard let engine = self.engine else {
-                // Capture hasn't delivered a frame for this session (the display won't
-                // wake, capture failed): end it under the viewer's own handshake deadline.
-                if self.engineAwaitsFrame != nil,
-                   MonotonicClock.nowUS &- self.engineAwaitedSinceUS > Self.firstFrameDeadlineUS {
-                    self.engineAwaitsFrame = nil
-                    self.engineStartPending = false
-                    self.resetSessionFromTimer("no frame from capture in \(Self.firstFrameDeadlineUS / 1_000_000) s — session reset")
-                }
-                return
-            }
-            let now = MonotonicClock.nowUS
-            engine.tick(nowUS: now)
-            self.drainPendingWhileStatic(nowUS: now)
-            self.publishCursorState(engine)
-            if case let .reset(reason) = watchdog.check(engine, nowUS: now) {
-                self.resetSessionFromTimer("\(reason) — session reset")
-            }
-        }
-        timer.resume()
-        tickTimer = timer
-    }
-
-    /// How long a new session waits for capture's first frame (under the viewer's 15 s
-    /// handshake deadline, `Session.handshakeTimeoutUS`).
-    static let firstFrameDeadlineUS: UInt64 = 10_000_000
-
-    /// encodeQueue (tick timer). The transport's resulting terminal state
-    /// runs the normal teardown on main.
-    private func resetSessionFromTimer(_ status: String) {
-        engine = nil
-        DispatchQueue.main.async { [weak self] in
-            self?.server?.resetSession()
-            self?.onStatus(status)
-        }
-    }
-
-    /// Main thread; identity-checked by the caller (the live transport).
-    private func transportStateChanged(_ state: TransportState) {
-        switch state {
-        case .ready:
-            refreshScreenLockState()
-            guard let activeTransport = transport else { return }
-            let activeTID = ObjectIdentifier(activeTransport)
-            // If this transport was already locally disconnected during the
-            // handshake, cancel it directly (leaving `self.transport` intact so
-            // `.cancelled` runs normal teardown and schedules idle capture stop).
-            if disconnectingTransportID == activeTID {
-                activeTransport.revokeMedia()
-                activeTransport.cancel()
-                return
-            }
-            // Require a current approval entry atomically at `.ready`: a key
-            // revoked between TLS verification and `.ready` must never start a
-            // session. Cancel directly (leaving `self.transport` intact) so
-            // `.cancelled` runs teardown and stops idle capture.
-            guard let peer = activeTransport.peerCertificate,
-                  let entry = authorizedViewers.entry(for: peer.fingerprint) else {
-                onStatus("viewer approval revoked before session became ready — disconnecting")
-                disconnectingTransportID = activeTID
-                activeTransport.revokeMedia()
-                activeTransport.cancel()
-                return
-            }
-            if pendingLock == nil {
-                lockedWhenViewerArrived = isScreenLockedNow
-            }
-            displayController.cancelPendingRestore()
-            pendingLock?.cancel()
-            pendingLock = nil
-            viewerSessionLive = true
-            disconnectingTransportID = nil
-            disconnectingMeta = nil
-            holdDisplayAwake(true)
-            // The session's policy is in place before the engine starts: the
-            // engine acts on input only after the HELLO it is about to send
-            // is answered, and finds the policy loaded.
-            let isAgent = entry.isAgent || peer.isAgent
-            agentAccess.beginSession(transportID: activeTID, peer: peer,
-                                     viewOnly: entry.viewOnly, isAgent: isAgent)
-            // If a prior session ended because its shared window closed (so
-            // `singleWindowID` was cleared while `savedDisplayFilter` waited
-            // for teardown), restore full-display capture before starting the
-            // new session so we never retry the dead window filter.
-            var awaitingRebuiltCapture = false
-            if windowController.singleWindowID == 0, let display = windowController.takeSavedDisplayFilter() {
-                awaitingRebuiltCapture = displayController.prepareFullDisplayOnSessionReady(
-                    savedDisplayFilter: display, for: activeTransport)
-            }
-            // Capture died while nobody watched (display slept, screen
-            // locked): the display is waking now — try again right away.
-            if isRunning && !awaitingRebuiltCapture { capture.retryNow() }
-            let connectedUS = MonotonicClock.nowUS
-            encodeQueue.async { [weak self, weak activeTransport] in
-                guard let self, let activeTransport, self.sessionTransport === activeTransport else { return }
-                self.viewerConnectedUS = connectedUS
-                if awaitingRebuiltCapture {
-                    self.lastFrame = nil
-                    self.frameWidth = 0
-                    self.frameHeight = 0
-                    self.engine = nil
-                    self.engineAwaitsFrame = activeTransport
-                    self.engineStartPending = true
-                    self.engineAwaitedSinceUS = MonotonicClock.nowUS
-                } else if let engine = HostControlDelivery.engine(current: self.engine,
-                                                                  sessionTransport: self.sessionTransport,
-                                                                  deliveredBy: activeTransport) {
-                    let locked = self.isScreenLockedNow
-                    engine.setHostNotice(self.effectiveHostNotice(locked: locked))
-                    engine.unlockAvailable = self.canRemoteUnlock(peer: activeTransport.peerCertificate)
-                    if locked {
-                        engine.extraHelloCaps &= ~WireCaps.windowList
-                    } else {
-                        engine.extraHelloCaps |= WireCaps.windowList
-                    }
-                    engine.start(nowUS: MonotonicClock.nowUS)
-                } else if self.engineAwaitsFrame === activeTransport {
-                    self.engineStartPending = true // HELLO as the first frame makes the engine
-                }
-            }
-            viewerConnectedAt = Date()
-            phase = .viewerConnected
-            authorizedViewers.noteSeen(peer.fingerprint, kind: peer.isAgent ? .agent : .viewer,
-                                       address: activeTransport.remoteAddress)
-            approvalsChanged()
-            if isAgent { agentAudit.log("agent connected (\(sessionPeerSummary))") }
-            onStatus(isAgent ? "agent connected" : "viewer connected")
-            textFocusWatch.sessionStarted()
-        case .failed, .cancelled:
-            let closingTransport = transport
-            let closingID = closingTransport.map(ObjectIdentifier.init)
-            let reason = closingTransport?.lastFailReason ?? ""
-            let closedCleanly = closingTransport?.peerClosedCleanly ?? false
-            let hadSession = viewerSessionLive
-            let here = endedHere
-            endedHere = false
-            viewerSessionLive = false
-            disconnectingTransportID = nil
-            let meta = (disconnectingMeta?.id == closingID) ? disconnectingMeta : nil
-            disconnectingMeta = nil
-            viewerConnectedAt = nil
-            let wasAgentActive = meta?.agentActive ?? agentAccess.snapshot.agentActive
-            if wasAgentActive { agentAudit.log("\(meta?.agentTag ?? agentTag) disconnected") }
-            // A headless agent leaving isn't the person walking away: no lock.
-            let agentLeft = meta?.isSessionAgent
-                ?? closingID.map { agentAccess.isSessionAgent(for: $0) }
-                ?? agentAccess.sessionIsAgent
-            agentAccess.endSession(transportID: closingID)
-            if isListening { phase = .listening }
-            holdDisplayAwake(false)
-            endSession()
-            server?.resetSession()
-            onStatus("viewer disconnected" + (reason.isEmpty ? "" : " — \(reason)"))
-            // Decide after the engine has read everything that arrived: its
-            // VIEWER_BYE recorded on `encodeQueue` ahead of `endSession()`'s
-            // cleanup block; consume that retiring transport's reason here.
-            encodeQueue.async { [weak self] in
-                let bye = self?.viewerByeSlot.consume(for: closingID)
-                DispatchQueue.main.async {
-                    // A viewer back meanwhile cancels both anyway.
-                    guard let self, !self.viewerSessionLive else { return }
-                    let onPurpose = here || ViewerBye.leftOnPurpose(bye: bye, closedCleanly: closedCleanly)
-                    if self.isRunning {
-                        self.displayController.scheduleRestore(
-                            clean: onPurpose,
-                            windowState: self.windowController.restoreState,
-                            onPerformWindowRestore: { [weak self] in self?.windowController.completeDisconnectRestore() }
-                        )
-                    }
-                    if self.isListening && hadSession && !agentLeft && !here {
-                        self.scheduleLockAfterDisconnect(clean: onPurpose)
-                    }
-                    // Nobody watching: capture stops (unless a trace is being recorded).
-                    if self.isRunning { self.scheduleCaptureStop(clean: onPurpose) }
-                }
-            }
-        case .connecting:
-            break
-        }
-    }
-
-    /// Main thread. Drop the current session's transport, timer, and engine.
-    private func endSession() {
-        cancelPendingUnlock()
-        textFocusWatch.sessionEnded()
-        displayController.endSession()
-        disconnectingTransportID = nil
-        disconnectingMeta = nil
-        tickTimer?.cancel()
-        tickTimer = nil
-        clipboardBridge.stop()
-        cursorImageTracker.stop { self.capture.setShowsCursor(true) }
-        logInbox.endSession()
-        let ending = transport
-        if let ending {
-            agentAccess.endSession(transportID: ObjectIdentifier(ending))
-        }
-        transport = nil
-        captureScope.setLiveTransportID(nil)
-        ending?.cancel() // no-op if it already ended
-        encodeQueue.async { [weak self] in
-            self?.releaseHeldInput()
-            self?.engine = nil
-            self?.sessionTransport = nil
-            self?.engineAwaitsFrame = nil
-            self?.engineStartPending = false
-        }
-    }
-
-    // MARK: - §7 recorder (host-side flag)
-
-    private func record(frame: UnsafeRawBufferPointer, bytesPerRow: Int,
-                        width: Int, height: Int, rects: [DirtyRect], nowUS: UInt64) {
-        guard recordingArmed else { return }
-        // The trace format has one geometry per file: on a geometry change
-        // mid-recording (RESIZE, window pick, auto-scale, native restore),
-        // close this file and continue in a new one.
-        if let current = recorder, current.header.width != width || current.header.height != height {
-            closeRecorder(status: "geometry changed — trace saved: \(recordName); continuing in a new file")
-        }
-        if recorder == nil {
-            // Application Support/Glass Act/traces avoids the Desktop/Documents folder-access TCC
-            // prompts that silently eat writes from Xcode-launched builds.
-            let dir = AppPaths.dataDirectory.appendingPathComponent("traces")
-            let name = "glassact-\(Int(Date().timeIntervalSince1970)).scap"
-            do {
-                try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-                // raw to disk, compressed once the capture stops: a 5K frame of video takes ~55 ms of
-                // LZ4, and this queue dropping frames meanwhile would thin the trace to ~15 a second
-                let raw = dir.appendingPathComponent(name).deletingPathExtension()
-                    .appendingPathExtension(ScapRawWriter.fileExtension)
-                recorder = try ScapRawWriter(url: raw, width: width, height: height)
-                recordRaw = raw
-                recordName = name
-                onStatus("recording \(name)")
-            } catch {
-                disarmRecording(reason: "recording failed to start: \(error)")
-                return
-            }
-        }
-        guard let recorder else { return }
-        if recorder.frameCount % 60 == 59, !recorder.hasRoomToFinish {
-            disarmRecording(reason: "recording stopped, the disk is nearly full — trace saved: \(recordName)")
-            return
-        }
-        do {
-            try recorder.appendFrame(timestampUS: nowUS, dirtyRects: rects, frame: frame, bytesPerRow: bytesPerRow)
-        } catch {
-            disarmRecording(reason: "recording failed mid-trace (frame \(recorder.frameCount)): \(error)")
-        }
-    }
-
-    /// encodeQueue only.
-    private func disarmRecording(reason: String) {
-        recordingArmed = false
-        DispatchQueue.main.async {
-            self.isRecording = false
-            self.stopCaptureIfIdle() // the recording may have been all that wanted frames
-        }
-        closeRecorder(status: reason)
     }
 }
