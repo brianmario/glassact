@@ -196,7 +196,7 @@ let package = Package(
         .testTarget(name: "CodecTests", dependencies: ["GlassActCodec", "GlassActTestSupport"], swiftSettings: strict),
         .testTarget(name: "CoreTests", dependencies: ["GlassActSync", "GlassActCore", "GlassActTransport", "GlassActWire", "GlassActCodec", "GlassActTestSupport", "GlassActLibaom", "libaom"], swiftSettings: strict),
         .testTarget(name: "SessionTests", dependencies: ["GlassActSync", "GlassActSession", "GlassActCore", "GlassActTransport", "GlassActWire", "GlassActTestSupport"], swiftSettings: strict),
-        .testTarget(name: "ShareTests", dependencies: ["GlassActShare", "GlassActCodec", "GlassActCore", "GlassActTransport", "GlassActWire"], swiftSettings: strict),
+        .testTarget(name: "ShareTests", dependencies: ["GlassActShare", "GlassActSession", "GlassActCodec", "GlassActCore", "GlassActTransport", "GlassActWire", "GlassActTestSupport"], swiftSettings: strict),
         .testTarget(name: "AV1CoreTests", dependencies: ["AV1Core", "AV1CoreTestSupport", "GlassActTestSupport", "libaom"], swiftSettings: strict),
         .testTarget(name: "GlassActAV1Tests", dependencies: ["GlassActSync", "GlassActAV1", "AV1Core", "AV1CoreTestSupport", "AV1Encoder", "GlassActCore", "GlassActWire", "GlassActTestSupport", "libaom"],
                     exclude: ["Shaders"], swiftSettings: strict),

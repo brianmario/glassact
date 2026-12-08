@@ -1691,7 +1691,9 @@ Sources/
                            clipboard, log upload), SavedHosts (cross-interface deduplicated
                            history, thumbnails, per-host settings), SessionLog, AgentDriver,
                            HeadlessAgent, agent socket, MCP (socket/MCP/daemon are macOS only)
-  GlassActShare/           sharing: ScreenCapture (lifecycle, recovery), SCK backend, latest slot,
+  GlassActShare/           sharing: HostShareServer (embeddable capability-driven Host server),
+                           HostFramePipeline (§8.8 encodeQueue drain, static ticks, telemetry, .scap),
+                           ScreenCapture (lifecycle, recovery), SCK backend, latest slot,
                            VirtualDisplay, CaptureScopeState, ConsoleSession, DisplayAwakeAssertion,
                            NearbyAdvertiser/HostSystemInfo, AgentAudit, ChangeHotspots,
                            HostInputInjector, HostClipboardBridge, HostCursorPosition/ImageTracker,
@@ -1720,7 +1722,7 @@ rust/webp/                 Glass Act's own RFC 9649 WebP codec (decoder + VP8L l
 rust/native/               umbrella staticlib merging rust/av1 + rust/quic + rust/webp into libglassact_rust.a
 scripts/vendor-libaom      re-vendors libaom from a checkout
 Apps/GlassActApps.xcodeproj
-  Host/                    menu-bar app: capture, input, approvals, agents policy
+  Host/                    thin menu-bar shell over HostShareServer: approvals, sign-in, picker, setup, settings
   Viewer/                  window app: connect, render, input, settings
   iPad/                    iPad Viewer (iPadOS 27): connect, render, touch/pointer/keyboard input
   Shared/                  both apps: About panel, MetricKit crash reporter (§13)
