@@ -1520,8 +1520,13 @@ protocol GlassActTransport: AnyObject {
   var maxDatagramSize: Int { get }
   func sendControl(_ data: Data)          // reliable, ordered
   func sendDatagrams(_ batch: …)          // unreliable, paced
-  var onControl / onDatagram / onVideo / onState …
+  func sendVideo(_ data: Data)            // reliable, ordered video stream
+  var videoBacklogBytes: Int { get }
 }
+// Session-level contracts extending GlassActTransport for embedders (#42):
+// - HostSessionTransport + HostSessionListener (sender side: HostShareServer)
+// - ViewerSessionTransport (receiver side: ViewerSession / ViewerController / GlassActShareView)
+// Both QUICTransport and InProcTransport conform; embedders can map onto WebRTC, custom QUIC, or an SFU.
 ```
 
 **`QUICTransport`** (`rust/quic`, linked via `GlassActQUICC` / `libglassact_rust.a`,
@@ -1684,13 +1689,17 @@ Sources/
   GlassActCore/            HostEngine(+Acks/Encode/Keyframes/Scroll/Video), ViewerEngine,
                            TileLedger, governor/pacing/video rate, VT HEVC, HostVideoEncoderSuite,
                            ViewerVideoDecoders, presenter, .scap
-  GlassActTransport/       transport protocol, HostSessionTransport/HostSessionListener, QUICTransport,
-                           InProcTransport (+ InProcHostListener), identity, known hosts,
-                           authorized viewers, AppPaths, crash reports
+  GlassActTransport/       transport protocol, HostSessionTransport/HostSessionListener,
+                           ViewerSessionTransport, QUICTransport, InProcTransport (+ InProcHostListener),
+                           identity, known hosts, authorized viewers, AppPaths, crash reports
   GlassActSession/         ViewerSession, ViewerController (an app's session: telemetry,
-                           clipboard, log upload), SavedHosts (cross-interface deduplicated
-                           history, thumbnails, per-host settings), SessionLog, AgentDriver,
-                           HeadlessAgent, agent socket, MCP (socket/MCP/daemon are macOS only)
+                           clipboard, log upload), CanvasPresenter (view-independent §5 present
+                           coordinator + geometry/cursor/click helpers), GlassActCanvasView
+                           (AppKit + UIKit + iPad keyboard proxy) and SwiftUI GlassActShareView
+                           (embeddable receiver view with optional input forwarding),
+                           SavedHosts (cross-interface deduplicated history, thumbnails, per-host
+                           settings), SessionLog, AgentDriver, HeadlessAgent, agent socket, MCP
+                           (socket/MCP/daemon are macOS only)
   GlassActShare/           sharing: HostShareServer (embeddable capability-driven Host server),
                            HostFramePipeline (§8.8 encodeQueue drain, static ticks, telemetry, .scap),
                            ScreenCapture (lifecycle, recovery), SCK backend, latest slot,
@@ -1723,8 +1732,8 @@ rust/native/               umbrella staticlib merging rust/av1 + rust/quic + rus
 scripts/vendor-libaom      re-vendors libaom from a checkout
 Apps/GlassActApps.xcodeproj
   Host/                    thin menu-bar shell over HostShareServer: approvals, sign-in, picker, setup, settings
-  Viewer/                  window app: connect, render, input, settings
-  iPad/                    iPad Viewer (iPadOS 27): connect, render, touch/pointer/keyboard input
+  Viewer/                  thin window shell over ViewerController + GlassActCanvasView: connect, HUD notices, settings
+  iPad/                    thin iPad Viewer (iPadOS 27) over ViewerController + GlassActShareView: connect, HUD controls, sheets
   Shared/                  both apps: About panel, MetricKit crash reporter (§13)
   Signing.xcconfig         (+ git-ignored Signing.local.xcconfig), release.sh
 scripts/symbolicate-crash  a crash report's stacks → function names (§13)

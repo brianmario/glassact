@@ -6,6 +6,7 @@ import GlassActShare
 import GlassActTestSupport
 import GlassActTransport
 import GlassActWire
+import IOSurface
 import Testing
 
 @Suite("HostShareServer")
@@ -55,6 +56,16 @@ struct HostShareServerTests {
     }
 
     private static func waitUntil(_ seconds: Double, _ condition: () -> Bool) async -> Bool {
+        let deadline = Date().addingTimeInterval(seconds)
+        while Date() < deadline {
+            if condition() { return true }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        return condition()
+    }
+
+    @MainActor
+    private static func waitUntilMain(_ seconds: Double, _ condition: () -> Bool) async -> Bool {
         let deadline = Date().addingTimeInterval(seconds)
         while Date() < deadline {
             if condition() { return true }
@@ -222,6 +233,263 @@ struct HostShareServerTests {
         #expect(server.phase == .listening)
 
         await MainActor.run { server.stopAndDrainForUninstall() }
+    }
+
+    /// Thread-safe custom transport pair implementing both `HostSessionTransport`
+    /// and `ViewerSessionTransport` (proving an embedder's own channel — WebRTC,
+    /// custom QUIC, SFU — connects `HostShareServer` straight to `GlassActCanvasView`).
+    private final class CustomPipeEndpoint: HostSessionTransport, ViewerSessionTransport, @unchecked Sendable {
+        private let lock = NSLock()
+        private let queue: DispatchQueue
+        weak var peer: CustomPipeEndpoint?
+
+        private var _onControl: (Data) -> Void = { _ in }
+        private var _onDatagram: (Data) -> Void = { _ in }
+        private var _onVideo: (Data) -> Void = { _ in }
+        private var _onVideoReset: () -> Void = {}
+        private var _onState: (TransportState) -> Void = { _ in }
+        private var _state: TransportState = .connecting
+        private var _started = false
+        private var _closed = false
+        private var _mediaRevoked = false
+        private var _peerClosedCleanly = false
+
+        var peerCertificate: QUICTransport.PeerCertificate?
+        var observedHostFingerprint: String?
+        var remoteAddress = "custom-pipe"
+        var lastFailReason = ""
+
+        init(queue: DispatchQueue) { self.queue = queue }
+
+        var maxDatagramSize: Int { 1452 }
+        var videoBacklogBytes: Int { 0 }
+        var peerClosedCleanly: Bool { lock.withLock { _peerClosedCleanly } }
+
+        var onControl: (Data) -> Void {
+            get { lock.withLock { _onControl } }
+            set { lock.withLock { _onControl = newValue } }
+        }
+        var onDatagram: (Data) -> Void {
+            get { lock.withLock { _onDatagram } }
+            set { lock.withLock { _onDatagram = newValue } }
+        }
+        var onVideo: (Data) -> Void {
+            get { lock.withLock { _onVideo } }
+            set { lock.withLock { _onVideo = newValue } }
+        }
+        var onVideoReset: () -> Void {
+            get { lock.withLock { _onVideoReset } }
+            set { lock.withLock { _onVideoReset = newValue } }
+        }
+        var onState: (TransportState) -> Void {
+            get { lock.withLock { _onState } }
+            set { lock.withLock { _onState = newValue } }
+        }
+
+        func start() {
+            let shouldReady: Bool = lock.withLock {
+                guard !_started, !_closed else { return false }
+                _started = true
+                return true
+            }
+            guard shouldReady else { return }
+            emit(.ready)
+        }
+
+        func emit(_ next: TransportState) {
+            let shouldEmit: Bool = lock.withLock {
+                switch (_state, next) {
+                case (.connecting, .ready), (.connecting, .failed), (.connecting, .cancelled),
+                     (.ready, .failed), (.ready, .cancelled):
+                    _state = next
+                    return true
+                default:
+                    return false
+                }
+            }
+            if shouldEmit {
+                queue.async {
+                    let cb = self.lock.withLock { self._onState }
+                    cb(next)
+                }
+            }
+        }
+
+        func sendControl(_ data: Data) {
+            guard !lock.withLock({ _closed }), let peer else { return }
+            queue.async {
+                let cb = peer.lock.withLock { peer._closed ? nil : peer._onControl }
+                cb?(data)
+            }
+        }
+
+        func sendDatagram(_ data: Data) {
+            guard !lock.withLock({ _closed || _mediaRevoked }), let peer else { return }
+            queue.async {
+                let cb = peer.lock.withLock { peer._closed ? nil : peer._onDatagram }
+                cb?(data)
+            }
+        }
+
+        func sendVideo(_ data: Data) {
+            guard !lock.withLock({ _closed || _mediaRevoked }), let peer else { return }
+            queue.async {
+                let cb = peer.lock.withLock { peer._closed ? nil : peer._onVideo }
+                cb?(data)
+            }
+        }
+
+        func revokeMedia() {
+            lock.withLock { _mediaRevoked = true }
+        }
+
+        func cancel() {
+            lock.withLock { _closed = true }
+            emit(.cancelled)
+            peer?.lock.withLock { self.peer?._closed = true }
+            peer?.emit(.failed)
+        }
+
+        func close(after last: Data, grace: TimeInterval) {
+            let already: Bool = lock.withLock {
+                if _closed { return true }
+                _closed = true
+                return false
+            }
+            guard !already else { return }
+            let peerRef = peer
+            queue.async {
+                if let peerRef {
+                    let cb: ((Data) -> Void)? = peerRef.lock.withLock {
+                        peerRef._peerClosedCleanly = true
+                        return peerRef._closed ? nil : peerRef._onControl
+                    }
+                    cb?(last)
+                    self.emit(.cancelled)
+                    peerRef.lock.withLock { peerRef._closed = true }
+                    peerRef.emit(.failed)
+                } else {
+                    self.emit(.cancelled)
+                }
+            }
+        }
+    }
+
+    private final class CustomPipeListener: HostSessionListener, @unchecked Sendable {
+        private let lock = NSLock()
+        private var _onSessionTransport: (any HostSessionTransport) -> Void = { _ in }
+        private var _onReady: () -> Void = {}
+        private var _onFailed: (String) -> Void = { _ in }
+        private var current: CustomPipeEndpoint?
+
+        let port: UInt16? = nil
+        let datagramPort: UInt16? = nil
+
+        var onSessionTransport: (any HostSessionTransport) -> Void {
+            get { lock.withLock { _onSessionTransport } }
+            set { lock.withLock { _onSessionTransport = newValue } }
+        }
+        var onReady: () -> Void {
+            get { lock.withLock { _onReady } }
+            set { lock.withLock { _onReady = newValue } }
+        }
+        var onFailed: (String) -> Void {
+            get { lock.withLock { _onFailed } }
+            set { lock.withLock { _onFailed = newValue } }
+        }
+
+        func start() { onReady() }
+        func resetSession() {
+            let prev: CustomPipeEndpoint? = lock.withLock {
+                let p = current
+                current = nil
+                return p
+            }
+            prev?.cancel()
+        }
+        func cancel() { resetSession() }
+
+        func accept(_ endpoint: CustomPipeEndpoint) {
+            let handler: (any HostSessionTransport) -> Void = lock.withLock {
+                current = endpoint
+                return _onSessionTransport
+            }
+            handler(endpoint)
+        }
+    }
+
+    @Test("embeddable HostShareServer streams byte-exact IOSurface to GlassActCanvasView over a custom transport")
+    @MainActor
+    func embeddableServerToCanvasViewEndToEnd() async {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("glassact-embed-e2e-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let pipeQueue = DispatchQueue(label: "test.embed.pipe")
+        let hostEndpoint = CustomPipeEndpoint(queue: pipeQueue)
+        let viewerEndpoint = CustomPipeEndpoint(queue: pipeQueue)
+        hostEndpoint.peer = viewerEndpoint
+        viewerEndpoint.peer = hostEndpoint
+
+        let listener = CustomPipeListener()
+        let options = HostShareServer.Options(
+            videoEncoders: .tileOnly,
+            capabilities: [],
+            dataDirectory: dir,
+            viewerLogsDirectory: dir.appendingPathComponent("logs"),
+            startCaptureOnConnect: false,
+            requireScreenRecordingPreflight: false,
+            agentPolicyStore: InMemoryAgentPolicyStore()
+        )
+        let server = HostShareServer(options: options) { listener }
+        server.startListening()
+
+        let listening = await Self.waitUntilMain(2.0) { server.phase == .listening }
+        #expect(listening)
+
+        let viewerSession = ViewerSession(
+            transport: viewerEndpoint,
+            deliversOnQueue: false,
+            target: "custom-embed",
+            options: .init(cursorMetadata: false, video: false, deviceName: "EmbedCanvas")
+        )
+        let canvasView = GlassActCanvasView(session: viewerSession, isInputEnabled: false)
+        viewerSession.start()
+        listener.accept(hostEndpoint)
+
+        let connected = await Self.waitUntilMain(2.0) { server.phase == .viewerConnected }
+        #expect(connected)
+
+        let width = 128, height = 64
+        let frame = Self.makeBGRA(width: width, height: height, seed: 77)
+        server.submitBGRAFrame(frame, bytesPerRow: width * 4, width: width, height: height)
+
+        let surfaceMatched = await Self.waitUntilMain(3.0) {
+            canvasView.stepPresent()
+            guard let surface = canvasView.presenter.currentSurface,
+                  canvasView.grid?.width == width, canvasView.grid?.height == height else {
+                return false
+            }
+            surface.lock(options: .readOnly, seed: nil)
+            defer { surface.unlock(options: .readOnly, seed: nil) }
+            var out = [UInt8](repeating: 0, count: width * height * 4)
+            let srcBase = surface.baseAddress
+            let srcStride = surface.bytesPerRow
+            out.withUnsafeMutableBytes { dst in
+                let dstBase = dst.baseAddress!
+                for row in 0..<height {
+                    dstBase.advanced(by: row * width * 4)
+                        .copyMemory(from: srcBase.advanced(by: row * srcStride), byteCount: width * 4)
+                }
+            }
+            return out == frame
+        }
+        #expect(surfaceMatched)
+
+        viewerSession.stop()
+        _ = viewerSession.waitUntilClosed(timeout: 2.0)
+        server.stopAndDrainForUninstall()
+        #expect(server.phase == .stopped)
     }
 }
 

@@ -1,54 +1,54 @@
-import GlassActSession
-import UIKit
+#if os(iOS)
+public import UIKit
 
-/// The on-screen keyboard's end of a session: a hidden view that takes text
-/// while the keyboard is up. The host takes keys, not text (TEXT_INPUT is
-/// for agents, §14), so each character goes as the US-layout keystroke that
+/// The on-screen keyboard's end of an iPad session: a hidden view that takes
+/// text while the keyboard is up. The host takes keys, not text (`TEXT_INPUT`
+/// is for agents, §14), so each character goes as the US-layout keystroke that
 /// types it (`KeyMap.keystroke`), shift included. A bar above the keyboard
 /// has what it lacks: escape, tab, the arrows, and ⌃ ⌥ ⌘ that latch for the
 /// next key.
 ///
 /// Hardware keys pressed while it's first responder go to the canvas's
 /// handler (`onPresses`), so they reach the host as physical keys.
-final class KeyboardProxy: UIView, UIKeyInput {
+public final class GlassActKeyboardProxy: UIView, UIKeyInput {
     /// A key to send: (key code, down, flags).
-    var onKey: ((UInt16, Bool, UInt32) -> Void)?
+    public var onKey: ((UInt16, Bool, UInt32) -> Void)?
     /// Hardware presses: (presses, down) → whether they were handled.
-    var onPresses: ((Set<UIPress>, Bool) -> Bool)?
+    public var onPresses: ((Set<UIPress>, Bool) -> Bool)?
     /// Fired when the person explicitly taps Hide Keyboard in the accessory bar.
-    var onUserDismiss: (() -> Void)?
+    public var onUserDismiss: (() -> Void)?
 
-    private lazy var bar = KeyBar { [weak self] action in self?.perform(action) }
+    private lazy var bar = GlassActKeyBar { [weak self] action in self?.perform(action) }
     private var latched: KeyMap.Modifier = []
 
-    override init(frame: CGRect) {
+    public override init(frame: CGRect) {
         super.init(frame: CGRect(x: 0, y: 0, width: 1, height: 1))
         isHidden = true
         isAccessibilityElement = false
     }
 
     @available(*, unavailable)
-    required init?(coder: NSCoder) { fatalError("not used") }
+    public required init?(coder: NSCoder) { fatalError("not used") }
 
-    override var canBecomeFirstResponder: Bool { true }
-    override var inputAccessoryView: UIView? { bar }
+    public override var canBecomeFirstResponder: Bool { true }
+    public override var inputAccessoryView: UIView? { bar }
 
     // MARK: UITextInputTraits
 
-    var autocorrectionType: UITextAutocorrectionType = .no
-    var autocapitalizationType: UITextAutocapitalizationType = .none
-    var spellCheckingType: UITextSpellCheckingType = .no
-    var smartQuotesType: UITextSmartQuotesType = .no
-    var smartDashesType: UITextSmartDashesType = .no
-    var smartInsertDeleteType: UITextSmartInsertDeleteType = .no
-    var inlinePredictionType: UITextInlinePredictionType = .no
-    var keyboardType: UIKeyboardType = .asciiCapable
+    public var autocorrectionType: UITextAutocorrectionType = .no
+    public var autocapitalizationType: UITextAutocapitalizationType = .none
+    public var spellCheckingType: UITextSpellCheckingType = .no
+    public var smartQuotesType: UITextSmartQuotesType = .no
+    public var smartDashesType: UITextSmartDashesType = .no
+    public var smartInsertDeleteType: UITextSmartInsertDeleteType = .no
+    public var inlinePredictionType: UITextInlinePredictionType = .no
+    public var keyboardType: UIKeyboardType = .asciiCapable
 
     // MARK: UIKeyInput
 
-    var hasText: Bool { true } // delete always reaches the host
+    public var hasText: Bool { true } // delete always reaches the host
 
-    func insertText(_ text: String) {
+    public func insertText(_ text: String) {
         for ch in text {
             guard let stroke = KeyMap.keystroke(for: ch) else { continue }
             var mods = latched
@@ -58,22 +58,22 @@ final class KeyboardProxy: UIView, UIKeyInput {
         unlatch()
     }
 
-    func deleteBackward() {
+    public func deleteBackward() {
         tap(0x33, modifiers: latched) // delete
         unlatch()
     }
 
     // MARK: Hardware presses
 
-    override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+    public override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
         if onPresses?(presses, true) != true { super.pressesBegan(presses, with: event) }
     }
 
-    override func pressesEnded(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+    public override func pressesEnded(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
         if onPresses?(presses, false) != true { super.pressesEnded(presses, with: event) }
     }
 
-    override func pressesCancelled(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+    public override func pressesCancelled(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
         if onPresses?(presses, false) != true { super.pressesCancelled(presses, with: event) }
     }
 
@@ -96,7 +96,7 @@ final class KeyboardProxy: UIView, UIKeyInput {
         }
     }
 
-    private func perform(_ action: KeyBar.Action) {
+    private func perform(_ action: GlassActKeyBar.Action) {
         switch action {
         case let .key(code, flags):
             tap(code, modifiers: latched, extraFlags: flags)
@@ -117,12 +117,12 @@ final class KeyboardProxy: UIView, UIKeyInput {
         bar.show(latched: latched)
     }
 
-    func releaseHeldKeys() { unlatch() }
+    public func releaseHeldKeys() { unlatch() }
 }
 
 /// The bar above the on-screen keyboard: the keys a Mac needs that an iPad
 /// keyboard doesn't have.
-final class KeyBar: UIInputView {
+final class GlassActKeyBar: UIInputView {
     enum Action {
         case key(UInt16, flags: UInt32)
         case latch(KeyMap.Modifier)
@@ -208,3 +208,4 @@ private extension UIFont {
         UIFont.systemFont(ofSize: pointSize, weight: weight)
     }
 }
+#endif

@@ -27,7 +27,7 @@ jobs:
       # their own. A new real-network suite belongs here too.
       # (AV1SessionQUICTests needs Glass Act's AV1 encoder, a real Apple-silicon GPU: it skips
       # itself on a hosted runner's paravirtual one.)
-      QUIC_SUITES: AV1SessionQUICTests|AgentDriverTests|QUICBurstTests|QUICCompatTests|QUICLifecycleTests|QUICLoopbackTests|QUICSustainedSessionTests|SignInQUICTests|ViewerAuthTests
+      QUIC_SUITES: AV1SessionQUICTests|AgentDriverTests|HostShareServerQUICTests|QUICBurstTests|QUICCompatTests|QUICLifecycleTests|QUICLoopbackTests|QUICSustainedSessionTests|SignInQUICTests|ViewerAuthTests
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/rust-cache

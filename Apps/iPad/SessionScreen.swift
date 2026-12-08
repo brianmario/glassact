@@ -10,7 +10,7 @@ struct SessionScreen: View {
     @Bindable var model: SessionModel
     let controller: ViewerController
     let grid: TileGrid
-    @State private var canvas = CanvasHandle()
+    @State private var canvas = GlassActShareViewHandle()
     @State private var controlsShown = true
     @State private var hideWork: DispatchWorkItem?
     @State private var showingInfo = false
@@ -20,8 +20,13 @@ struct SessionScreen: View {
     var body: some View {
         ZStack(alignment: .top) {
             Color.black.ignoresSafeArea()
-            CanvasRepresentable(model: model, controller: controller, grid: grid,
-                                generation: model.gridGeneration, handle: canvas)
+            GlassActShareView(
+                controller: controller,
+                grid: grid,
+                gridGeneration: model.gridGeneration,
+                handle: canvas,
+                onSizeSettled: { [weak model] size in model?.viewportSettled(size) }
+            )
                 .ignoresSafeArea()
                 .accessibilityLabel("Screen of \(model.sessionName)")
                 // The Mac's screen is pixels, not elements: with VoiceOver on,
@@ -54,19 +59,19 @@ struct SessionScreen: View {
             IPadUnlockSheet(model: model)
         }
         .onChange(of: model.showingUnlockSheet) { _, open in
-            if open { canvas.view?.releaseHeldKeys() }
+            if open { canvas.releaseHeldInput() }
             scheduleHide()
         }
         .onChange(of: showingDisplays) { _, open in
             if open {
-                canvas.view?.releaseHeldKeys()
+                canvas.releaseHeldInput()
                 model.requestDisplaySnapshots()
             }
             scheduleHide()
         }
         .focusedSceneValue(\.sessionActions, SessionActions(
-            showKeyboard: { canvas.view?.showKeyboardManually() },
-            actualSize: { canvas.view?.resetZoom() },
+            showKeyboard: { canvas.showKeyboardManually() },
+            actualSize: { canvas.resetZoom() },
             showInfo: { controlsShown = true; showingInfo = true }))
         .animation(.smooth(duration: 0.35), value: controlsShown)
         .animation(.smooth, value: model.hostNotice)
@@ -81,14 +86,14 @@ struct SessionScreen: View {
             if controlsShown {
                 HStack(spacing: 6) {
                     Button("Keyboard", systemImage: "keyboard") {
-                        canvas.view?.showKeyboardManually()
+                        canvas.showKeyboardManually()
                         scheduleHide()
                     }
                     PasteToMac { text in model.sendClipboard(text) }
                         .frame(width: 44, height: 44)
                         .help("Paste to Mac: copies this iPad’s clipboard to the Mac, ready for ⌘V")
                     Button("Actual Size", systemImage: "arrow.down.right.and.arrow.up.left") {
-                        canvas.view?.resetZoom()
+                        canvas.resetZoom()
                         scheduleHide()
                     }
                     if model.displayPicker.isVisible { displays }
@@ -174,7 +179,7 @@ struct SessionScreen: View {
                     .padding(.horizontal, 6)
             } else if model.hasSavedUnlockPassword {
                 Button {
-                    canvas.view?.releaseHeldKeys()
+                    canvas.releaseHeldInput()
                     model.unlockWithSavedPassword()
                 } label: {
                     Label("Unlock", systemImage: model.unlockBiometry.symbolName)
@@ -250,45 +255,6 @@ struct SessionActions {
 
 extension FocusedValues {
     @Entry var sessionActions: SessionActions?
-}
-
-/// The canvas view, for SwiftUI buttons that act on it.
-@MainActor final class CanvasHandle {
-    weak var view: CanvasView?
-}
-
-struct CanvasRepresentable: UIViewRepresentable {
-    let model: SessionModel
-    let controller: ViewerController
-    let grid: TileGrid
-    let generation: Int
-    let handle: CanvasHandle
-
-    final class Coordinator {
-        var generation = 0
-    }
-
-    func makeCoordinator() -> Coordinator { Coordinator() }
-
-    func makeUIView(context: Context) -> CanvasView {
-        let view = CanvasView(controller: controller, grid: grid)
-        view.onSizeSettled = { [weak model] size in model?.viewportSettled(size) }
-        context.coordinator.generation = generation
-        handle.view = view
-        view.startPresenting()
-        return view
-    }
-
-    func updateUIView(_ view: CanvasView, context: Context) {
-        guard context.coordinator.generation != generation else { return }
-        context.coordinator.generation = generation
-        view.reconfigure(grid: grid)
-    }
-
-    static func dismantleUIView(_ view: CanvasView, coordinator: Coordinator) {
-        view.releaseHeldKeys()
-        view.stopPresenting()
-    }
 }
 
 /// Paste to Mac: this iPad's clipboard text, sent to the Mac's clipboard

@@ -1,10 +1,11 @@
 public import CoreGraphics
+public import Dispatch
 import Foundation
 #if os(macOS)
 import SystemConfiguration
 #endif
 public import GlassActCore
-import GlassActTransport
+public import GlassActTransport
 public import Security
 public import GlassActWire
 
@@ -56,7 +57,7 @@ public final class ViewerSession: @unchecked Sendable {
         #endif
     }
 
-    public let queue = DispatchQueue(label: "glassact.viewer.apply", qos: .userInteractive)
+    public let queue: DispatchQueue
     public let engine: ViewerEngine
 
     /// Status lines for logs and UI. Called on `queue` or main.
@@ -117,7 +118,8 @@ public final class ViewerSession: @unchecked Sendable {
     public let viewerFingerprint: String
     public let target: String
 
-    private let transport: QUICTransport
+    private let transport: any ViewerSessionTransport
+    private let deliversOnQueue: Bool
     private var tickTimer: (any DispatchSourceTimer)?
     /// Connect deadline + host liveness. `queue`.
     private var watchdog = ViewerSessionWatchdog(dialStartUS: MonotonicClock.nowUS)
@@ -135,13 +137,39 @@ public final class ViewerSession: @unchecked Sendable {
     /// empty = trust on first use.
     /// `datagramPort`: the host's datagram listener when it isn't `port + 1`
     /// (tests bind both to random ports).
-    public init(host: String, port: UInt16, fingerprint: String, identity: SecIdentity?,
-                datagramPort: UInt16? = nil, options: Options = Options()) {
-        pinnedHostFingerprint = QUICIdentity.normalize(fingerprint)
-        viewerFingerprint = identity.flatMap { try? QUICIdentity.fingerprint(of: $0) } ?? ""
-        target = "host=\(host) port=\(port)"
-        transport = QUICTransport.connect(host: host, port: port, fingerprint: fingerprint,
-                                          datagramPort: datagramPort, identity: identity, queue: queue)
+    public convenience init(host: String, port: UInt16, fingerprint: String, identity: SecIdentity?,
+                            datagramPort: UInt16? = nil, options: Options = Options()) {
+        let queue = DispatchQueue(label: "glassact.viewer.apply", qos: .userInteractive)
+        let quic = QUICTransport.connect(host: host, port: port, fingerprint: fingerprint,
+                                         datagramPort: datagramPort, identity: identity, queue: queue)
+        let viewerFP = identity.flatMap { try? QUICIdentity.fingerprint(of: $0) } ?? ""
+        self.init(transport: quic, queue: queue, deliversOnQueue: true,
+                  target: "host=\(host) port=\(port)",
+                  pinnedHostFingerprint: fingerprint, viewerFingerprint: viewerFP,
+                  options: options)
+    }
+
+    /// Creates a viewer session over any `ViewerSessionTransport` (§6, #42),
+    /// such as `InProcTransport` or an embedder's own channel (WebRTC, custom
+    /// QUIC, SFU) without requiring Glass Act's TLS identity.
+    ///
+    /// - Parameter deliversOnQueue: Pass `true` only when `transport` guarantees
+    ///   all inbound callbacks (`onControl`, `onDatagram`, `onVideo`,
+    ///   `onVideoReset`, `onState`) already run on `queue` (avoids an extra
+    ///   dispatch hop on the hot path). Default `false` hops onto `queue` safely.
+    public init(transport: any ViewerSessionTransport,
+                queue: DispatchQueue = DispatchQueue(label: "glassact.viewer.apply", qos: .userInteractive),
+                deliversOnQueue: Bool = false,
+                target: String = "custom",
+                pinnedHostFingerprint: String = "",
+                viewerFingerprint: String = "",
+                options: Options = Options()) {
+        self.queue = queue
+        self.transport = transport
+        self.deliversOnQueue = deliversOnQueue
+        self.pinnedHostFingerprint = QUICIdentity.normalize(pinnedHostFingerprint)
+        self.viewerFingerprint = viewerFingerprint
+        self.target = target
         engine = ViewerEngine(transport: transport, videoDecoders: options.video ? options.videoDecoders : nil,
                               advertiseCursor: options.cursorMetadata,
                               advertiseLossyTiles: options.video)
@@ -227,56 +255,41 @@ public final class ViewerSession: @unchecked Sendable {
         // form an engine ↔ transport cycle that leaks a whole session (canvas,
         // cache, VT session) per reconnect. (The transport also drops its
         // callbacks at teardown.)
-        transport.onControl = { [weak engine] data in
-            engine?.handleControl(data, nowUS: MonotonicClock.nowUS)
-        }
-        transport.onDatagram = { [weak engine] data in
-            engine?.handleDatagram(data, nowUS: MonotonicClock.nowUS)
-        }
-        transport.onVideo = { [weak engine] data in
-            engine?.handleVideo(data, nowUS: MonotonicClock.nowUS)
-        }
-        transport.onVideoReset = { [weak engine] in
-            engine?.resetVideoStream()
-        }
-        // All transport callbacks fire on `queue`.
-        transport.onState = { [weak self] state in
-            guard let self else { return }
-            switch state {
-            case .connecting:
-                self.onStatus("connecting…")
-            case .ready:
-                self.watchdog.transportReady(nowUS: MonotonicClock.nowUS)
-                self.everReady = true
-                self.onTransportReady?()
-                self.onStatus("connected — waiting for HELLO")
-            case .failed, .cancelled:
-                self.closed.signal()
-                self.tickTimer?.cancel()
-                self.tickTimer = nil
-                self.onTransportEnded?()
-                self.failPendingDisplaySelects()
-                guard !self.failureReported else { return }
-                self.failureReported = true
-                switch ViewerSessionEnd.classify(
-                    stopped: self.stopped, everReady: self.everReady,
-                    pinnedHostFingerprint: self.pinnedHostFingerprint,
-                    observedHostFingerprint: self.observedHostFingerprint,
-                    failReason: self.transportFailReason(), verificationCode: self.verificationCode()) {
-                case .stopped:
-                    break
-                case let .hostKeyChanged(expected, presented):
-                    self.onStatus("host key changed — expected \(expected.prefix(12))…, got \(presented.prefix(12))…")
-                    DispatchQueue.main.async { self.onHostKeyChanged?(expected, presented) }
-                case let .lost(reason, hint):
-                    self.onStatus("connection failed" + (reason.isEmpty ? "" : " — \(reason)")
-                                  + (hint.map { " — \($0)" } ?? ""))
-                    DispatchQueue.main.async {
-                        self.lastFailureReason = reason
-                        self.lastFailureAwaitsApproval = hint != nil
-                        self.onConnectionFailed?()
-                    }
-                }
+        if deliversOnQueue {
+            transport.onControl = { [weak engine] data in
+                engine?.handleControl(data, nowUS: MonotonicClock.nowUS)
+            }
+            transport.onDatagram = { [weak engine] data in
+                engine?.handleDatagram(data, nowUS: MonotonicClock.nowUS)
+            }
+            transport.onVideo = { [weak engine] data in
+                engine?.handleVideo(data, nowUS: MonotonicClock.nowUS)
+            }
+            transport.onVideoReset = { [weak engine] in
+                engine?.resetVideoStream()
+            }
+            transport.onState = { [weak self] state in
+                self?.handleTransportState(state)
+            }
+        } else {
+            let q = queue
+            transport.onControl = { [weak engine] data in
+                let now = MonotonicClock.nowUS
+                q.async { engine?.handleControl(data, nowUS: now) }
+            }
+            transport.onDatagram = { [weak engine] data in
+                let now = MonotonicClock.nowUS
+                q.async { engine?.handleDatagram(data, nowUS: now) }
+            }
+            transport.onVideo = { [weak engine] data in
+                let now = MonotonicClock.nowUS
+                q.async { engine?.handleVideo(data, nowUS: now) }
+            }
+            transport.onVideoReset = { [weak engine] in
+                q.async { engine?.resetVideoStream() }
+            }
+            transport.onState = { [weak self] state in
+                q.async { self?.handleTransportState(state) }
             }
         }
         transport.start()
@@ -302,6 +315,46 @@ public final class ViewerSession: @unchecked Sendable {
         }
         timer.resume()
         tickTimer = timer
+    }
+
+    /// `queue` only.
+    private func handleTransportState(_ state: TransportState) {
+        switch state {
+        case .connecting:
+            onStatus("connecting…")
+        case .ready:
+            watchdog.transportReady(nowUS: MonotonicClock.nowUS)
+            everReady = true
+            onTransportReady?()
+            onStatus("connected — waiting for HELLO")
+        case .failed, .cancelled:
+            closed.signal()
+            tickTimer?.cancel()
+            tickTimer = nil
+            onTransportEnded?()
+            failPendingDisplaySelects()
+            guard !failureReported else { return }
+            failureReported = true
+            switch ViewerSessionEnd.classify(
+                stopped: stopped, everReady: everReady,
+                pinnedHostFingerprint: pinnedHostFingerprint,
+                observedHostFingerprint: observedHostFingerprint,
+                failReason: transportFailReason(), verificationCode: verificationCode()) {
+            case .stopped:
+                break
+            case let .hostKeyChanged(expected, presented):
+                onStatus("host key changed — expected \(expected.prefix(12))…, got \(presented.prefix(12))…")
+                DispatchQueue.main.async { self.onHostKeyChanged?(expected, presented) }
+            case let .lost(reason, hint):
+                onStatus("connection failed" + (reason.isEmpty ? "" : " — \(reason)")
+                              + (hint.map { " — \($0)" } ?? ""))
+                DispatchQueue.main.async {
+                    self.lastFailureReason = reason
+                    self.lastFailureAwaitsApproval = hint != nil
+                    self.onConnectionFailed?()
+                }
+            }
+        }
     }
 
     /// Deliberate end of the session: no onConnectionFailed. Any thread.

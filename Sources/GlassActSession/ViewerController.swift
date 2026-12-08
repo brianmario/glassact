@@ -1,7 +1,8 @@
 public import CoreGraphics
+public import Dispatch
 public import Foundation
 public import GlassActCore
-import GlassActTransport
+public import GlassActTransport
 public import GlassActWire
 import os
 public import Security
@@ -152,12 +153,40 @@ public final class ViewerController: @unchecked Sendable {
     /// `videoDecoders`: what video is decoded with and offered (the apps:
     /// `ViewerVideoDecoders.glassAct(av1:)`, the user's AV1 opt-in).
     /// `deviceName`: what the host's approved-viewers list calls this device.
-    public init(host: String, port: UInt16, fingerprint: String, identity: SecIdentity?,
-                cursorMetadata: Bool = true, videoDecoders: ViewerVideoDecoders = .videoToolbox(av1: false),
-                deviceName: String = ViewerSession.computerName) {
-        session = ViewerSession(host: host, port: port, fingerprint: fingerprint, identity: identity,
-                                options: .init(cursorMetadata: cursorMetadata, video: true, videoDecoders: videoDecoders,
-                                               deviceName: deviceName))
+    public convenience init(host: String, port: UInt16, fingerprint: String, identity: SecIdentity?,
+                            cursorMetadata: Bool = true, videoDecoders: ViewerVideoDecoders = .videoToolbox(av1: false),
+                            deviceName: String = ViewerSession.computerName) {
+        let session = ViewerSession(host: host, port: port, fingerprint: fingerprint, identity: identity,
+                                    options: .init(cursorMetadata: cursorMetadata, video: true, videoDecoders: videoDecoders,
+                                                   deviceName: deviceName))
+        self.init(session: session, cursorMetadata: cursorMetadata)
+    }
+
+    /// Creates a viewer controller over any `ViewerSessionTransport` (§6, #42).
+    public convenience init(transport: any ViewerSessionTransport,
+                            queue: DispatchQueue = DispatchQueue(label: "glassact.viewer.apply", qos: .userInteractive),
+                            deliversOnQueue: Bool = false,
+                            target: String = "custom",
+                            pinnedHostFingerprint: String = "",
+                            viewerFingerprint: String = "",
+                            cursorMetadata: Bool = true,
+                            video: Bool = true,
+                            videoDecoders: ViewerVideoDecoders = .videoToolbox(av1: false),
+                            deviceName: String = ViewerSession.computerName) {
+        let session = ViewerSession(
+            transport: transport, queue: queue, deliversOnQueue: deliversOnQueue,
+            target: target, pinnedHostFingerprint: pinnedHostFingerprint,
+            viewerFingerprint: viewerFingerprint,
+            options: .init(cursorMetadata: cursorMetadata, video: video,
+                           videoDecoders: videoDecoders, deviceName: deviceName)
+        )
+        self.init(session: session, cursorMetadata: cursorMetadata)
+    }
+
+    /// Wraps an already-constructed `ViewerSession` with presenting telemetry,
+    /// clipboard sync, occlusion pausing, cursor state, and display picking.
+    public init(session: ViewerSession, cursorMetadata: Bool = true) {
+        self.session = session
         sessionTarget = session.target
         cursorMode = cursorMetadata ? "metadata" : "burned"
         engine.onVideoCodecChanged = { [weak self] codec in
