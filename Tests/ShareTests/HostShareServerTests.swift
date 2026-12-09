@@ -618,4 +618,138 @@ struct HostShareServerQUICTests {
         stopped.value = true
         await MainActor.run { server.stopAndDrainForUninstall() }
     }
+
+    #if os(macOS)
+    @Test("HostShareServer and ViewerSession exchange byte-exact frames over sandboxed XPCHostListener + HostNetworkService")
+    func loopbackXPCNetworkServiceEndToEnd() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("glassact-server-xpc-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let hostID = try QUICIdentity.loadOrCreate(directory: dir, name: "host", commonName: "glassact-host")
+        let hostFP = try QUICIdentity.fingerprint(of: hostID)
+        let viewerID = try QUICIdentity.loadOrCreate(directory: dir, name: "viewer", commonName: "glassact-viewer")
+        let viewerFP = try QUICIdentity.fingerprint(of: viewerID)
+
+        let networkService = HostNetworkService()
+        defer { networkService.stop() }
+        let endpoint = networkService.makeAnonymousEndpoint()
+
+        let deviceNames = Box<[String]>([])
+        let options = HostShareServer.Options(
+            videoEncoders: .tileOnly,
+            capabilities: [.viewerLogs],
+            dataDirectory: dir,
+            viewerLogsDirectory: dir.appendingPathComponent("logs"),
+            startCaptureOnConnect: false,
+            requireScreenRecordingPreflight: false,
+            agentPolicyStore: InMemoryAgentPolicyStore()
+        )
+        let server = HostShareServer(options: options) {
+            try XPCHostListener(
+                endpoint: endpoint,
+                port: 0,
+                identity: hostID,
+                approvedFingerprints: [viewerFP]
+            )
+        }
+        server.admitReadyPeer = { peer in
+            guard let peer, peer.fingerprint == viewerFP else { return nil }
+            return HostShareServer.SessionAdmission(viewOnly: false, isAgent: false, allowRemoteUnlock: false)
+        }
+        server.onViewerDeviceName = { _, name in deviceNames.value.append(name) }
+
+        await MainActor.run { server.startListening() }
+        let ready = await Self.waitUntil(5.0) {
+            server.phase == .listening && server.boundPort != nil && server.boundDatagramPort != nil
+        }
+        try #require(ready)
+        let port = try #require(server.boundPort)
+        let dgramPort = try #require(server.boundDatagramPort)
+
+        let session = ViewerSession(
+            host: "127.0.0.1",
+            port: port,
+            fingerprint: hostFP,
+            identity: viewerID,
+            datagramPort: dgramPort,
+            options: ViewerSession.Options(cursorMetadata: false, video: false, deviceName: "XPCLoopbackMac")
+        )
+        let sessionRunning = Box(false)
+        let hostEndedReason = Box<String?>(nil)
+        session.onRunning = { _ in sessionRunning.value = true }
+        session.onHostEndedSession = { reason in hostEndedReason.value = reason }
+        session.start()
+
+        let stopped = Box(false)
+        defer {
+            session.stop()
+            if !stopped.value {
+                DispatchQueue.main.async { server.stopAndDrainForUninstall() }
+            }
+        }
+
+        let connected = await Self.waitUntil(5.0) { server.phase == .viewerConnected }
+        #expect(connected)
+
+        let width = 128, height = 64
+        var frame1 = [UInt8](repeating: 0, count: width * height * 4)
+        var rng = SplitMix64(seed: 99)
+        for i in stride(from: 0, to: frame1.count, by: 4) {
+            let v = rng.next()
+            frame1[i + 0] = UInt8(truncatingIfNeeded: v)
+            frame1[i + 1] = UInt8(truncatingIfNeeded: v >> 8)
+            frame1[i + 2] = UInt8(truncatingIfNeeded: v >> 16)
+            frame1[i + 3] = 0xFF
+        }
+        server.submitBGRAFrame(frame1, bytesPerRow: width * 4, width: width, height: height)
+
+        let running = await Self.waitUntil(5.0) { sessionRunning.value }
+        #expect(running)
+
+        server.submitBGRAFrame(frame1, bytesPerRow: width * 4, width: width, height: height)
+        let exactPixels1 = await Self.waitUntil(5.0) {
+            session.queue.sync {
+                session.engine.grid?.width == width
+                    && session.engine.grid?.height == height
+                    && session.engine.withCanvas { Array($0) } == frame1
+            }
+        }
+        #expect(exactPixels1)
+
+        // Incremental dirty-rect update on tile (1, 0)
+        var frame2 = frame1
+        for y in 0..<64 {
+            for x in 64..<128 {
+                let i = (y * width + x) * 4
+                frame2[i + 0] = 0x22
+                frame2[i + 1] = 0x88
+                frame2[i + 2] = 0xCC
+                frame2[i + 3] = 0xFF
+            }
+        }
+        server.submitBGRAFrame(
+            frame2,
+            bytesPerRow: width * 4,
+            width: width,
+            height: height,
+            dirtyRects: [DirtyRect(x: 64, y: 0, width: 64, height: 64)]
+        )
+        let exactPixels2 = await Self.waitUntil(5.0) {
+            session.queue.sync { session.engine.withCanvas { Array($0) } == frame2 }
+        }
+        #expect(exactPixels2)
+
+        let gotName = await Self.waitUntil(2.0) { deviceNames.value.contains("XPCLoopbackMac") }
+        #expect(gotName)
+
+        await MainActor.run { server.disconnectViewer(status: "xpc test complete") }
+        let ended = await Self.waitUntil(5.0) { hostEndedReason.value != nil }
+        #expect(ended)
+
+        session.stop()
+        stopped.value = true
+        await MainActor.run { server.stopAndDrainForUninstall() }
+    }
+    #endif
 }

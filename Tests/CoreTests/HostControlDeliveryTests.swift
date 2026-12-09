@@ -343,4 +343,60 @@ import GlassActWire
         #expect(!rebuilt.contentPaused)
         #expect(pauseChanges == [false])
     }
+
+    /// Pre-validated control delivery (`handleControlMessage` / `handleControlStreamMalformed`,
+    /// used when inbound wire parsing runs inside the sandboxed network service, #35)
+    /// drives handshake, input, pause, clipboard, ping/pong, revokeMedia gating, and
+    /// malformed teardown identically to `handleControl`.
+    @Test func handleControlMessageAndMalformedMatchWirePath() {
+        let t = CaptureTransport()
+        let host = HostEngine(width: 64, height: 64, transport: t)
+        host.start(nowUS: 0)
+        #expect(host.state == .helloSent)
+
+        var inputs: [Int] = []
+        var clipboards: [String] = []
+        var pauseChanges: [Bool] = []
+        var viewerNames: [String] = []
+        var failReasons: [String] = []
+        host.onInput = { _, x, _, _, _ in inputs.append(x) }
+        host.onClipboard = { _, bytes in clipboards.append(String(decoding: bytes, as: UTF8.self)) }
+        host.onPausedChanged = { pauseChanges.append($0) }
+        host.onViewerInfo = { viewerNames.append($0) }
+        host.onFailed = { failReasons.append($0) }
+
+        host.handleControlMessage(
+            .helloOK(ver: WireVersion.current, caps: 0, geoMode: 0, geoWidth: 0, geoHeight: 0, geoScale: 0),
+            nowUS: 1_000
+        )
+        #expect(host.state == .running)
+
+        host.handleControlMessage(.viewerInfo(name: "SandboxedPeer"), nowUS: 2_000)
+        host.handleControlMessage(.input(kind: 5, x: 77, y: 0, a: 0, b: 0), nowUS: 3_000)
+        host.handleControlMessage(.clipboard(format: 1, data: Array("hi".utf8)), nowUS: 4_000)
+        host.handleControlMessage(.pauseHint(paused: true), nowUS: 5_000)
+        #expect(viewerNames == ["SandboxedPeer"])
+        #expect(inputs == [77])
+        #expect(clipboards == ["hi"])
+        #expect(host.contentPaused)
+        #expect(pauseChanges == [true])
+
+        // Malformed signal from sandbox fails the engine cleanly.
+        host.handleControlStreamMalformed()
+        #expect(host.state == .failed)
+        #expect(failReasons.count == 1)
+
+        // Revoked engine ignores late pre-validated controls and malformed notices.
+        let t2 = CaptureTransport()
+        let revoked = Self.running(on: t2)
+        var lateInput = 0
+        var lateFail = false
+        revoked.onInput = { _, _, _, _, _ in lateInput += 1 }
+        revoked.onFailed = { _ in lateFail = true }
+        revoked.revokeMedia()
+        revoked.handleControlMessage(.input(kind: 5, x: 1, y: 0, a: 0, b: 0), nowUS: 2_000)
+        revoked.handleControlStreamMalformed()
+        #expect(lateInput == 0)
+        #expect(!lateFail)
+    }
 }

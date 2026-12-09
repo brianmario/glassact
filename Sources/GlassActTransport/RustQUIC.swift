@@ -1,16 +1,76 @@
 import CryptoKit
 import Darwin
-import Foundation
+public import Foundation
 import GlassActQUICC
-import Security
+public import Security
+
+// MARK: - Domain-separated TLS 1.3 server handshake signer (#35)
+
+/// Domain-separated signing oracle for TLS 1.3 `CertificateVerify` (RFC 8446 §4.4.3).
+///
+/// Allows a sandboxed network service to complete mutual-TLS handshakes using only
+/// the Host's public certificate DER and a narrow signing callback: the sandboxed
+/// process sends the 32-byte SHA-256 handshake transcript hash over XPC, and the
+/// privileged Host app prepends the fixed 98-byte RFC 8446 server `CertificateVerify`
+/// context itself before invoking `SecKeyCreateSignature`. A compromised network
+/// service can never use the oracle to sign certificates, client proofs, or arbitrary data.
+public enum HostHandshakeSigner {
+    /// Fixed 98-byte RFC 8446 §4.4.3 prefix: 64 spaces + `"TLS 1.3, server CertificateVerify"` + `0x00`.
+    public static let serverCertificateVerifyPrefix: [UInt8] = {
+        var prefix = [UInt8](repeating: 0x20, count: 64)
+        prefix.append(contentsOf: Array("TLS 1.3, server CertificateVerify".utf8))
+        prefix.append(0x00)
+        return prefix
+    }()
+
+    /// Exact byte length of RFC 8446 §4.4.3 `CertificateVerify` input (98-byte prefix + 32-byte SHA-256 hash).
+    public static let certificateVerifyInputLength = 130
+    /// Expected length of a SHA-256 TLS 1.3 transcript hash.
+    public static let transcriptHashLength = 32
+
+    /// Extracts the 32-byte transcript hash iff `message` is a valid 130-byte
+    /// RFC 8446 §4.4.3 server `CertificateVerify` signing input.
+    public static func extractServerTranscriptHash(from message: Data) -> Data? {
+        guard message.count == certificateVerifyInputLength,
+              message.prefix(serverCertificateVerifyPrefix.count).elementsEqual(serverCertificateVerifyPrefix)
+        else { return nil }
+        return Data(message.suffix(transcriptHashLength))
+    }
+
+    /// Signs a 32-byte TLS 1.3 transcript hash as a server `CertificateVerify`
+    /// proof using `identity`'s private key (returns DER-encoded ECDSA P-256 signature).
+    public static func signServerTranscriptHash(_ transcriptHash: Data, identity: SecIdentity) -> Data? {
+        guard transcriptHash.count == transcriptHashLength else { return nil }
+        var key: SecKey?
+        guard SecIdentityCopyPrivateKey(identity, &key) == errSecSuccess, let key else { return nil }
+        return signServerTranscriptHash(transcriptHash, privateKey: key)
+    }
+
+    /// Signs a 32-byte TLS 1.3 transcript hash using an already-extracted `SecKey`.
+    public static func signServerTranscriptHash(_ transcriptHash: Data, privateKey: SecKey) -> Data? {
+        guard transcriptHash.count == transcriptHashLength else { return nil }
+        var input = Data(capacity: certificateVerifyInputLength)
+        input.append(contentsOf: serverCertificateVerifyPrefix)
+        input.append(transcriptHash)
+        let digest = Data(SHA256.hash(data: input))
+        return SecKeyCreateSignature(privateKey, .ecdsaSignatureDigestX962SHA256, digest as CFData, nil) as Data?
+    }
+
+    /// Public X.509 certificate DER of `identity` (safe to share with a sandboxed process).
+    public static func certificateDER(of identity: SecIdentity) -> Data {
+        QUICCryptoContext.certificateDER(of: identity)
+    }
+}
 
 // MARK: - Crypto bridge (Apple CryptoKit + Security.framework ↔ rust/quic C API)
 
-/// Handshake-lifetime context holding the local P-256 signing key, ephemeral ECDH key,
-/// and peer authorization closure. Owned by Rust via `Unmanaged.passRetained` and released
-/// once via `drop_ctx` as soon as the TLS 1.3 handshake completes (or on connection free).
+/// Handshake-lifetime context holding the local P-256 signing key (or external signing
+/// callback), ephemeral ECDH key, and peer authorization closure. Owned by Rust via
+/// `Unmanaged.passRetained` and released once via `drop_ctx` as soon as the TLS 1.3
+/// handshake completes (or on connection free).
 final class QUICCryptoContext {
     private let privateKey: SecKey?
+    private let signCallback: (@Sendable (Data) -> Data?)?
     private var ephemeralKey: P256.KeyAgreement.PrivateKey?
     private var ephemeralX25519Key: Curve25519.KeyAgreement.PrivateKey?
     private var ephemeralMLKEMKey: Any?
@@ -32,6 +92,18 @@ final class QUICCryptoContext {
         } else {
             self.privateKey = nil
         }
+        self.signCallback = nil
+        self.allowPostQuantum = allowPostQuantum
+        self.verifyPeer = verifyPeer
+    }
+
+    init(
+        signCallback: @escaping @Sendable (Data) -> Data?,
+        allowPostQuantum: Bool = true,
+        verifyPeer: @escaping (_ keyIDHex: String, _ commonName: String, _ alpn: String) -> Bool
+    ) {
+        self.privateKey = nil
+        self.signCallback = signCallback
         self.allowPostQuantum = allowPostQuantum
         self.verifyPeer = verifyPeer
     }
@@ -239,11 +311,19 @@ final class QUICCryptoContext {
             sign: { raw, msg, msgLen, sigOut, sigLen in
                 guard let raw, let msg, let sigOut, let sigLen else { return false }
                 let me = Unmanaged<QUICCryptoContext>.fromOpaque(raw).takeUnretainedValue()
-                guard let key = me.privateKey else { return false }
-                let digest = Data(SHA256.hash(data: Data(bytes: msg, count: msgLen)))
-                guard let sig = SecKeyCreateSignature(key, .ecdsaSignatureDigestX962SHA256, digest as CFData, nil) as Data?,
-                      sig.count <= sigLen.pointee
-                else { return false }
+                let sig: Data
+                if let signCallback = me.signCallback {
+                    guard let externalSig = signCallback(Data(bytes: msg, count: msgLen)) else { return false }
+                    sig = externalSig
+                } else {
+                    guard let key = me.privateKey else { return false }
+                    let digest = Data(SHA256.hash(data: Data(bytes: msg, count: msgLen)))
+                    guard let localSig = SecKeyCreateSignature(key, .ecdsaSignatureDigestX962SHA256, digest as CFData, nil) as Data? else {
+                        return false
+                    }
+                    sig = localSig
+                }
+                guard sig.count <= sigLen.pointee else { return false }
                 sig.withUnsafeBytes { src in
                     guard let base = src.baseAddress else { return }
                     memcpy(sigOut, base, sig.count)
@@ -772,11 +852,48 @@ final class RustQUICConnection: @unchecked Sendable {
         socket: UDPSocket,
         verifyPeer: @escaping (_ keyIDHex: String, _ commonName: String, _ alpn: String) -> Bool
     ) -> RustQUICConnection? {
-        let alpnsWire = QUICCryptoContext.encodeALPNs(alpns)
         let certDER = QUICCryptoContext.certificateDER(of: identity)
         guard !certDER.isEmpty else { return nil }
         let cryptoCtx = QUICCryptoContext(
             identity: identity, allowPostQuantum: allowPostQuantum, verifyPeer: verifyPeer)
+        return makeServerWithContext(
+            alpns: alpns, certDER: certDER, cryptoCtx: cryptoCtx,
+            requireClientAuth: requireClientAuth, idleTimeoutMS: idleTimeoutMS,
+            peerAddress: peerAddress, queue: queue, socket: socket)
+    }
+
+    static func makeServer(
+        alpns: [String],
+        certificateDER certDER: Data,
+        signHandshake: @escaping @Sendable (Data) -> Data?,
+        requireClientAuth: Bool,
+        idleTimeoutMS: UInt64 = UInt64(QUICTransport.idleTimeoutMS),
+        allowPostQuantum: Bool = true,
+        peerAddress: UDPAddress,
+        queue: DispatchQueue,
+        socket: UDPSocket,
+        verifyPeer: @escaping (_ keyIDHex: String, _ commonName: String, _ alpn: String) -> Bool
+    ) -> RustQUICConnection? {
+        guard !certDER.isEmpty else { return nil }
+        let cryptoCtx = QUICCryptoContext(
+            signCallback: signHandshake, allowPostQuantum: allowPostQuantum, verifyPeer: verifyPeer)
+        return makeServerWithContext(
+            alpns: alpns, certDER: certDER, cryptoCtx: cryptoCtx,
+            requireClientAuth: requireClientAuth, idleTimeoutMS: idleTimeoutMS,
+            peerAddress: peerAddress, queue: queue, socket: socket)
+    }
+
+    private static func makeServerWithContext(
+        alpns: [String],
+        certDER: Data,
+        cryptoCtx: QUICCryptoContext,
+        requireClientAuth: Bool,
+        idleTimeoutMS: UInt64,
+        peerAddress: UDPAddress,
+        queue: DispatchQueue,
+        socket: UDPSocket
+    ) -> RustQUICConnection? {
+        let alpnsWire = QUICCryptoContext.encodeALPNs(alpns)
         let callbacks = cryptoCtx.makeCallbacks()
 
         let ptr: OpaquePointer? = alpnsWire.withUnsafeBufferPointer { alpnBuf in

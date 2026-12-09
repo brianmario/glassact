@@ -1103,8 +1103,13 @@ public final class QUICServer: @unchecked Sendable {
         }
     }
 
+    private enum IdentitySource {
+        case local(SecIdentity)
+        case external(certificateDER: Data, signHandshake: @Sendable (Data) -> Data?)
+    }
+
     private let requestedPort: UInt16
-    private let identity: SecIdentity
+    private let identitySource: IdentitySource
     private let queue: DispatchQueue
     private let authorize: (@Sendable (QUICTransport.PeerCertificate) -> Bool)?
     private let signIn: SignInHandler?
@@ -1150,7 +1155,30 @@ public final class QUICServer: @unchecked Sendable {
         let authorize: (@Sendable (QUICTransport.PeerCertificate) -> Bool)? =
             authorizePeer ?? authorizeViewer.map { check in { @Sendable peer in check(peer.fingerprint) } }
         self.requestedPort = port
-        self.identity = identity
+        self.identitySource = .local(identity)
+        self.queue = queue
+        self.authorize = authorize
+        self.signIn = authorize == nil ? nil : signIn
+    }
+
+    /// Creates a QUIC server backed by a public certificate DER and an external
+    /// TLS 1.3 handshake signing callback (used by the sandboxed network XPC
+    /// service so the private key never leaves the privileged Host app, #35).
+    public init(
+        port: UInt16,
+        certificateDER: Data,
+        signHandshake: @escaping @Sendable (Data) -> Data?,
+        queue: DispatchQueue = DispatchQueue(label: "glassact.quic.server", qos: .userInteractive),
+        authorizeViewer: (@Sendable (String) -> Bool)? = nil,
+        authorizePeer: (@Sendable (QUICTransport.PeerCertificate) -> Bool)? = nil,
+        signIn: SignInHandler? = nil
+    ) throws {
+        guard port < UInt16.max else { throw QUICError.invalidPort }
+        guard !certificateDER.isEmpty else { throw QUICError.identityImportFailed }
+        let authorize: (@Sendable (QUICTransport.PeerCertificate) -> Bool)? =
+            authorizePeer ?? authorizeViewer.map { check in { @Sendable peer in check(peer.fingerprint) } }
+        self.requestedPort = port
+        self.identitySource = .external(certificateDER: certificateDER, signHandshake: signHandshake)
         self.queue = queue
         self.authorize = authorize
         self.signIn = authorize == nil ? nil : signIn
@@ -1331,13 +1359,10 @@ public final class QUICServer: @unchecked Sendable {
             : [QUICTransport.oneConnALPN, QUICTransport.alpn]
         let authorize = self.authorize
 
-        guard let conn = RustQUICConnection.makeServer(
+        guard let conn = makeServerConnection(
             alpns: alpns,
-            identity: identity,
             requireClientAuth: authorize != nil,
-            allowPostQuantum: allowPostQuantum,
             peerAddress: from,
-            queue: queue,
             socket: socket,
             verifyPeer: { keyID, commonName, alpn in
                 guard let authorize else { return true }
@@ -1402,13 +1427,10 @@ public final class QUICServer: @unchecked Sendable {
         guard classifying.count < Self.maxClassifying, let socket = datagramSocket else { return }
         let authorize = self.authorize
 
-        guard let conn = RustQUICConnection.makeServer(
+        guard let conn = makeServerConnection(
             alpns: [QUICTransport.alpn],
-            identity: identity,
             requireClientAuth: authorize != nil,
-            allowPostQuantum: allowPostQuantum,
             peerAddress: from,
-            queue: queue,
             socket: socket,
             verifyPeer: { keyID, commonName, _ in
                 guard let authorize else { return true }
@@ -1447,6 +1469,40 @@ public final class QUICServer: @unchecked Sendable {
             self.removeDatagramEntry(stale)
             stale.conn.closeAndFlush(app: true, error: 0)
             stale.conn.invalidate()
+        }
+    }
+
+    private func makeServerConnection(
+        alpns: [String],
+        requireClientAuth: Bool,
+        peerAddress: UDPAddress,
+        socket: UDPSocket,
+        verifyPeer: @escaping (_ keyIDHex: String, _ commonName: String, _ alpn: String) -> Bool
+    ) -> RustQUICConnection? {
+        switch identitySource {
+        case let .local(identity):
+            return RustQUICConnection.makeServer(
+                alpns: alpns,
+                identity: identity,
+                requireClientAuth: requireClientAuth,
+                allowPostQuantum: allowPostQuantum,
+                peerAddress: peerAddress,
+                queue: queue,
+                socket: socket,
+                verifyPeer: verifyPeer
+            )
+        case let .external(certificateDER, signHandshake):
+            return RustQUICConnection.makeServer(
+                alpns: alpns,
+                certificateDER: certificateDER,
+                signHandshake: signHandshake,
+                requireClientAuth: requireClientAuth,
+                allowPostQuantum: allowPostQuantum,
+                peerAddress: peerAddress,
+                queue: queue,
+                socket: socket,
+                verifyPeer: verifyPeer
+            )
         }
     }
 

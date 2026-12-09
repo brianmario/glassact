@@ -1,5 +1,6 @@
 public import Foundation
 import GlassActSync
+public import GlassActWire
 
 /// Session-level transport contract for a Host sharing a screen (§6, #42).
 ///
@@ -8,6 +9,14 @@ import GlassActSync
 /// `GlassActShare` and embedders are decoupled from `QUICTransport`.
 public protocol HostSessionTransport: GlassActTransport, Sendable {
     var onControl: (Data) -> Void { get set }
+    /// Optional validated-control callback used when wire deframing & parsing
+    /// happen inside a sandboxed network process (`XPCHostTransport`, #35).
+    /// When set on a transport that parses in-sandbox, raw `onControl` bytes
+    /// never enter the privileged Host process.
+    var onValidatedControl: ((ControlMessage) -> Void)? { get set }
+    /// Signals a malformed inbound control stream detected inside a sandboxed
+    /// transport (#35).
+    var onControlMalformed: (() -> Void)? { get set }
     var onVideoReset: () -> Void { get set }
     var onState: (TransportState) -> Void { get set }
 
@@ -29,6 +38,16 @@ public protocol HostSessionTransport: GlassActTransport, Sendable {
 }
 
 public extension HostSessionTransport {
+    var onValidatedControl: ((ControlMessage) -> Void)? {
+        get { nil }
+        set {}
+    }
+
+    var onControlMalformed: (() -> Void)? {
+        get { nil }
+        set {}
+    }
+
     func close(after last: Data) {
         close(after: last, grace: 1)
     }

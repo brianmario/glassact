@@ -30,6 +30,10 @@ let package = Package(
         // (GlassActShare, GlassActHybridVideo: macOS only): the iPad Viewer links this.
         .library(name: "GlassActViewer", targets: ["GlassActWire", "GlassActCodec", "GlassActCore", "GlassActTransport", "GlassActSession",
                                                    "GlassActAV1Decode"]),
+        // Minimal library for the Host's sandboxed network XPC service (#35):
+        // QUIC/TLS, wire deframing & validation, and flat C libxpc IPC — no AppKit,
+        // ScreenCaptureKit, Sparkle, codecs, or capture/input logic.
+        .library(name: "GlassActHostNetwork", targets: ["GlassActWire", "GlassActTransport", "GlassActSync"]),
         .executable(name: "glassact", targets: ["glassact"]),
         .executable(name: "glassact-bench", targets: ["glassact-bench"]),
         .executable(name: "glassact-trace", targets: ["glassact-trace"]),
