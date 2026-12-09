@@ -28,46 +28,47 @@ public final class HostNetworkService: @unchecked Sendable {
         /// Confined to `quicQueue` (where `transport.onControl` fires).
         var deframer = ControlDeframer()
         var malformed = false
-        /// Monotonic counters updated on `serviceQueue` (send) and read on `quicQueue`/`serviceQueue`.
-        let videoAcceptedBytes = Atomic<Int>(0)
-        let dgramAcceptedBytes = Atomic<Int>(0)
-        let maxVideoDrained = Atomic<Int>(0)
-        let maxDgramDrained = Atomic<Int>(0)
+        /// Confined to `quicQueue` (where `onControl` and `onStatsActivity` run).
         var lastPushedStats = HostXPCWire.TransportStats()
+        var lastStatsPushUS: UInt64 = 0
 
         init(id: UInt64, transport: QUICTransport) {
             self.id = id
             self.transport = transport
         }
 
-        func snapshotStats() -> HostXPCWire.TransportStats {
-            let vAccepted = videoAcceptedBytes.load(ordering: .relaxed)
+        func snapshotStatsWithBacklog() -> (stats: HostXPCWire.TransportStats, videoBacklog: Int, dgramBacklog: Int) {
             let vBacklog = max(0, transport.videoBacklogBytes)
-            let vDrainedNow = max(0, vAccepted - vBacklog)
-            var prevV = maxVideoDrained.load(ordering: .relaxed)
-            if vDrainedNow > prevV {
-                maxVideoDrained.store(vDrainedNow, ordering: .relaxed)
-                prevV = vDrainedNow
-            }
-
-            let dAccepted = dgramAcceptedBytes.load(ordering: .relaxed)
             let dBacklog = max(0, transport.queuedDatagramBytes)
-            let dDrainedNow = max(0, dAccepted - dBacklog)
-            var prevD = maxDgramDrained.load(ordering: .relaxed)
-            if dDrainedNow > prevD {
-                maxDgramDrained.store(dDrainedNow, ordering: .relaxed)
-                prevD = dDrainedNow
-            }
-
             let rtt = transport.transportRTT
-            return HostXPCWire.TransportStats(
-                videoDrainedBytes: UInt64(prevV),
-                dgramDrainedBytes: UInt64(prevD),
+            let stats = HostXPCWire.TransportStats(
+                videoDrainedBytes: UInt64(max(0, transport.videoDrainedBytes)),
+                dgramDrainedBytes: UInt64(max(0, transport.datagramDrainedBytes)),
                 maxDatagramSize: transport.maxDatagramSize,
                 hasRTT: rtt != nil,
                 rttSmoothedUS: rtt?.smoothedUS ?? 0,
                 rttMinUS: rtt?.minUS ?? 0
             )
+            return (stats, vBacklog, dBacklog)
+        }
+
+        /// Event-driven, coalesced stats push on `quicQueue` (zero timers, zero idle IPC).
+        func pushStatsIfNeeded(peer: xpc_connection_t) {
+            let (stats, vBacklog, dBacklog) = snapshotStatsWithBacklog()
+            guard stats != lastPushedStats else { return }
+            let nowUS = MonotonicClock.nowUS
+            let drainedJump = (stats.videoDrainedBytes &- lastPushedStats.videoDrainedBytes)
+                &+ (stats.dgramDrainedBytes &- lastPushedStats.dgramDrainedBytes)
+            let drainedToZero = vBacklog == 0 && dBacklog == 0
+            guard drainedToZero || drainedJump >= 65_536 || nowUS &- lastStatsPushUS >= 1_000 else {
+                return
+            }
+            lastPushedStats = stats
+            lastStatsPushUS = nowUS
+            let msg = HostXPCWire.makeMessage(.transportStats)
+            xpc_dictionary_set_uint64(msg, "sid", id)
+            HostXPCWire.writeStats(stats, to: msg)
+            xpc_connection_send_message(peer, msg)
         }
     }
 
@@ -83,7 +84,6 @@ public final class HostNetworkService: @unchecked Sendable {
     private var sessions: [UInt64: SessionSlot] = [:]
     private var activeSessionID: UInt64 = 0
     private var nextSessionID: UInt64 = 0
-    private var statsTimer: (any DispatchSourceTimer)?
 
     public init() {}
 
@@ -206,22 +206,12 @@ public final class HostNetworkService: @unchecked Sendable {
         case .sendDatagrams:
             let sid = xpc_dictionary_get_uint64(event, "sid")
             if let slot = sessions[sid], let batch = HostXPCWire.decodeDatagramBatch(from: event) {
-                var total = 0
-                for d in batch { total += d.count }
-                if total > 0 {
-                    _ = slot.dgramAcceptedBytes.add(total, ordering: .relaxed)
-                }
                 slot.transport.sendDatagrams(batch)
-                ensureStatsTimerRunningLocked()
             }
         case .sendVideo:
             let sid = xpc_dictionary_get_uint64(event, "sid")
             if let slot = sessions[sid], let data = HostXPCWire.getData(event, "data") {
-                if !data.isEmpty {
-                    _ = slot.videoAcceptedBytes.add(data.count, ordering: .relaxed)
-                }
                 slot.transport.sendVideo(data)
-                ensureStatsTimerRunningLocked()
             }
         case .setPaceRate:
             let sid = xpc_dictionary_get_uint64(event, "sid")
@@ -422,7 +412,15 @@ public final class HostNetworkService: @unchecked Sendable {
             while let event = slot.deframer.next() {
                 switch event {
                 case let .message(message):
-                    let stats = sentAny ? nil : slot.snapshotStats()
+                    let stats: HostXPCWire.TransportStats?
+                    if !sentAny {
+                        let snap = slot.snapshotStatsWithBacklog().stats
+                        slot.lastPushedStats = snap
+                        slot.lastStatsPushUS = MonotonicClock.nowUS
+                        stats = snap
+                    } else {
+                        stats = nil
+                    }
                     if let xpcMsg = HostXPCWire.makeInboundControlMessage(
                         sessionID: sid, message: message, stats: stats
                     ) {
@@ -448,6 +446,10 @@ public final class HostNetworkService: @unchecked Sendable {
             xpc_connection_send_message(peerBox.raw, msg)
         }
 
+        transport.onStatsActivity = { [weak slot] in
+            slot?.pushStatsIfNeeded(peer: peerBox.raw)
+        }
+
         transport.onState = { [weak self, weak transport] state in
             let failReason = transport?.lastFailReason ?? ""
             let cleanClose = transport?.peerClosedCleanly ?? false
@@ -467,9 +469,6 @@ public final class HostNetworkService: @unchecked Sendable {
                     if self.activeSessionID == sid {
                         self.activeSessionID = 0
                     }
-                    if self.sessions.isEmpty {
-                        self.stopStatsTimerLocked()
-                    }
                 }
             }
         }
@@ -487,38 +486,7 @@ public final class HostNetworkService: @unchecked Sendable {
         xpc_connection_send_message(peer, adopted)
     }
 
-    private func ensureStatsTimerRunningLocked() {
-        guard statsTimer == nil else { return }
-        let timer = DispatchSource.makeTimerSource(queue: serviceQueue)
-        timer.schedule(deadline: .now() + .milliseconds(20), repeating: .milliseconds(20))
-        timer.setEventHandler { [weak self] in
-            self?.pushChangedStatsLocked()
-        }
-        timer.resume()
-        statsTimer = timer
-    }
-
-    private func stopStatsTimerLocked() {
-        statsTimer?.cancel()
-        statsTimer = nil
-    }
-
-    private func pushChangedStatsLocked() {
-        guard let peer = clientPeer, activeSessionID != 0, let slot = sessions[activeSessionID] else {
-            stopStatsTimerLocked()
-            return
-        }
-        let stats = slot.snapshotStats()
-        guard stats != slot.lastPushedStats else { return }
-        slot.lastPushedStats = stats
-        let msg = HostXPCWire.makeMessage(.transportStats)
-        xpc_dictionary_set_uint64(msg, "sid", slot.id)
-        HostXPCWire.writeStats(stats, to: msg)
-        xpc_connection_send_message(peer, msg)
-    }
-
     private func teardownLocked() {
-        stopStatsTimerLocked()
         quicServer?.cancel()
         quicServer = nil
         for (_, slot) in sessions {

@@ -1539,9 +1539,12 @@ and inbound `ControlDeframer` parsing; it holds no keychain access or private ke
 instead calling `XPCHostListener`'s domain-separated RFC 8446 §4.4.3 server
 `CertificateVerify` signing oracle (`HostHandshakeSigner`, accepting only 32-byte
 transcript hashes) and forwarding only allowlisted, validated `ControlMessage`s
-over `onValidatedControl`. Outbound datagrams pack one tick per XPC message,
-hot-path backlog/RTT stats are cached lock-free from monotonic drained-byte
-counters pushed by the service (zero IPC when idle, INV-10), and service crashes
+over `onValidatedControl`. Outbound datagrams pack one tick per XPC message
+via single-copy `DispatchData` (`xpc_data_create_with_dispatch_data`) and
+decode into shared-storage slices on the service side; hot-path backlog/RTT
+stats are cached lock-free from event-driven, coalesced monotonic drained-byte
+counters pushed from `QUICTransport.onStatsActivity` (zero polling timers,
+zero IPC when idle, INV-10), and service crashes
 (`XPC_ERROR_CONNECTION_INTERRUPTED`) fail the active session cleanly before
 auto-restarting the listener with a bounded crash-loop guard (at most 5 restarts
 per 10 s).

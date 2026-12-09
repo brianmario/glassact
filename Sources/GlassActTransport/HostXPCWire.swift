@@ -1,4 +1,6 @@
 #if os(macOS)
+import Darwin
+import Dispatch
 import Foundation
 import GlassActWire
 import XPC
@@ -243,6 +245,7 @@ enum HostXPCWire {
 
     /// Packs a whole tick's datagram batch into one XPC message:
     /// `"lens"` = packed little-endian `UInt16` lengths, `"data"` = concatenated bytes.
+    /// Single-copy into a `dispatch_data_t` (no zero-fill, no second copy in `libxpc`).
     static func makeDatagramBatchMessage(sessionID: UInt64, batch: [Data]) -> (message: xpc_object_t, totalBytes: Int) {
         let msg = makeMessage(.sendDatagrams)
         xpc_dictionary_set_uint64(msg, "sid", sessionID)
@@ -252,28 +255,48 @@ enum HostXPCWire {
             total += d.count
             count += 1
         }
-        var lengths = [UInt8](repeating: 0, count: count * 2)
-        var payload = [UInt8](repeating: 0, count: total)
-        var lenIdx = 0
-        var offset = 0
-        for d in batch where d.count <= Int(UInt16.max) {
-            let n = UInt16(d.count)
-            lengths[lenIdx] = UInt8(n & 0xFF)
-            lengths[lenIdx + 1] = UInt8(n >> 8)
-            lenIdx += 2
-            if !d.isEmpty {
-                d.withUnsafeBytes { src in
-                    payload.withUnsafeMutableBytes { dst in
-                        if let s = src.baseAddress, let t = dst.baseAddress {
-                            memcpy(t.advanced(by: offset), s, d.count)
+        if count == 0 {
+            var empty: UInt8 = 0
+            xpc_dictionary_set_data(msg, "lens", &empty, 0)
+            xpc_dictionary_set_data(msg, "data", &empty, 0)
+            return (msg, 0)
+        }
+
+        let rawPayload: UnsafeMutableRawPointer? = total > 0 ? malloc(total) : nil
+
+        withUnsafeTemporaryAllocation(of: UInt8.self, capacity: count * 2) { lengths in
+            var lenIdx = 0
+            var offset = 0
+            for d in batch where d.count <= Int(UInt16.max) {
+                let n = UInt16(d.count)
+                lengths[lenIdx] = UInt8(n & 0xFF)
+                lengths[lenIdx + 1] = UInt8(n >> 8)
+                lenIdx += 2
+                if !d.isEmpty, let dst = rawPayload {
+                    d.withUnsafeBytes { src in
+                        if let s = src.baseAddress {
+                            memcpy(dst.advanced(by: offset), s, d.count)
                         }
                     }
+                    offset += d.count
                 }
-                offset += d.count
+            }
+            if let base = lengths.baseAddress {
+                xpc_dictionary_set_data(msg, "lens", base, count * 2)
             }
         }
-        setBytes(msg, "lens", lengths)
-        setBytes(msg, "data", payload)
+
+        if let rawPayload {
+            let dd = DispatchData(
+                bytesNoCopy: UnsafeRawBufferPointer(start: rawPayload, count: total),
+                deallocator: .free
+            )
+            let xpcData = xpc_data_create_with_dispatch_data(dd as __DispatchData)
+            xpc_dictionary_set_value(msg, "data", xpcData)
+        } else {
+            var empty: UInt8 = 0
+            xpc_dictionary_set_data(msg, "data", &empty, 0)
+        }
         return (msg, total)
     }
 
@@ -288,6 +311,14 @@ enum HostXPCWire {
         var dataLen = 0
         let dataPtr = xpc_dictionary_get_data(dict, "data", &dataLen)
         let lensBuf = UnsafeBufferPointer(start: lensPtr.assumingMemoryBound(to: UInt8.self), count: lensLen)
+        let storage: Data
+        if dataLen == 0 {
+            storage = Data()
+        } else if let dataPtr {
+            storage = Data(bytes: dataPtr, count: dataLen)
+        } else {
+            return nil
+        }
 
         var batch: [Data] = []
         batch.reserveCapacity(count)
@@ -297,10 +328,8 @@ enum HostXPCWire {
             guard offset + n <= dataLen else { return nil }
             if n == 0 {
                 batch.append(Data())
-            } else if let dataPtr {
-                batch.append(Data(bytes: dataPtr.advanced(by: offset), count: n))
             } else {
-                return nil
+                batch.append(storage[offset ..< offset + n])
             }
             offset += n
         }

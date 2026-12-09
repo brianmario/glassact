@@ -418,6 +418,26 @@ Newest first. Entries keep the names and numbers of their day: a later
 entry may supersede an earlier one, and the decisions table above says
 which.
 
+### Host network XPC boundary: event-driven drain stats and single-copy datagram batching (2026-12-08)
+
+Measured the flat C `libxpc` boundary (`XPCHostListener` + `HostNetworkService`, PR 1 of #35) against direct in-process `QUICServer` on loopback with `glassact-bench xpc` (Release, Apple M4 Pro, anonymous Mach `xpc_endpoint_t` + real loopback QUIC):
+
+- **Initial prototype (20 ms polling `statsTimer` + double-copy datagram packing):** while control PING/PONG RTT (`p50 68 µs`) and 2048×2048 sustained `HostEngine ↔ ViewerEngine` convergence (`8.15 s` vs `8.13 s`) were already at parity, high-rate bursts exposed two bottlenecks:
+  - Backpressure-gated tile datagram bursts stalled on the 20 ms stats poll (`602.4 ms` / `14.0 MiB/s` vs direct `59.7 ms` / `141.2 MiB/s`), and video streaming dropped from `146.0 MiB/s` to `93.7 MiB/s` — meaning `VideoSendGate` and tile pacing could see up to 20 ms of stale phantom backlog when no inbound ACKs arrived.
+  - `HostXPCWire.makeDatagramBatchMessage` zero-filled and copied batches twice on `encodeQueue`, and `decodeDatagramBatch` made one heap `Data` allocation per datagram.
+- **Fix:**
+  - Replaced the 20 ms polling timer with an event-driven `QUICTransport.onStatsActivity` hook backed by race-free `quicQueue`-confined monotonic drained counters (`videoDrainedBytes`, `datagramDrainedBytes` + synchronous `pendingDatagramBytesAtomic`), pushing `transportStats` immediately when backlogs hit 0 or coalesced at `>= 64 KiB` / `>= 1 ms` (still 0 timers and 0 IPC when idle, INV-10).
+  - Packed outbound datagram batches into a single uninitialized `malloc` + `DispatchData(..., deallocator: .free)` → `xpc_data_create_with_dispatch_data` buffer (single copy, stack-allocated `"lens"`), and decoded into slices of a single `Data` allocation on the service side.
+
+**Before / after (`swift run -c release glassact-bench xpc`, Apple M4 Pro):**
+
+| workload | direct `QUICServer` | XPC before (20 ms timer) | XPC after (event-driven + single-copy) | vs direct |
+|---|---:|---:|---:|---:|
+| Control PING/PONG RTT (`n = 300`, p50 / p95 / p99) | 84 / 100 / 118 µs | 68 / 105 / 123 µs | **67 / 86 / 95 µs** | within noise (≤ +15 µs) |
+| Tile datagram bursts (`120 × 64 × 1150 B = 8.42 MiB`, 0 % loss) | 66.0 ms (127.5 MiB/s), call p50 1 µs | 602.4 ms (14.0 MiB/s), call p50 21 µs | **59.8 ms (140.9 MiB/s)**, call p50 26 µs | **1.10×** (10.1× faster vs timer) |
+| Video stream (`200 × 64 KiB = 12.5 MiB`) | 92.5 ms (135.2 MiB/s), call p50 1 µs | 133.4 ms (93.7 MiB/s), call p50 12 µs | **109.0 ms (114.7 MiB/s / 962 Mbit/s)**, call p50 16 µs | ~1 Gbit/s (>9× 100 Mbit/s cap) |
+| `HostEngine ↔ ViewerEngine` 2048² noise (4 rounds, 61,440 dgrams, byte-exact) | 8.14 s (`encodeTick` p50 12.35 ms / p95 14.05 ms) | 8.15 s (`encodeTick` p50 12.37 ms / p95 14.23 ms) | **8.12 s (`encodeTick` p50 12.41 ms / p95 14.22 ms)** | **−0.2 % wall / +0.5 % encode p50** |
+
 ### AV1 post-skip rate cap, adaptive effort timing, and compute-triggered reduced frames (2026-12-07)
 
 Diagnosed from the remaining video-path stalls in the live `26.12.5` base M1 iMac capture (`Nicoles-iMac-3.local`, `2900×1578` and `3682×2380`):
