@@ -12,12 +12,39 @@
 		AA00000000000000000000B3 /* Sparkle in Frameworks */ = {isa = PBXBuildFile; productRef = AA00000000000000000000B1 /* Sparkle */; };
 		AA00000000000000000000B4 /* Sparkle in Frameworks */ = {isa = PBXBuildFile; productRef = AA00000000000000000000B2 /* Sparkle */; };
 		AA0000000000000000000057 /* GlassActViewer in Frameworks */ = {isa = PBXBuildFile; productRef = AA0000000000000000000055 /* GlassActViewer */; };
+		AA0000000000000000000067 /* GlassActHostNetwork in Frameworks */ = {isa = PBXBuildFile; productRef = AA0000000000000000000065 /* GlassActHostNetwork */; };
+		AA000000000000000000006C /* HostNetworkService.xpc in Embed XPC Services */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000066 /* HostNetworkService.xpc */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 /* End PBXBuildFile section */
+
+/* Begin PBXContainerItemProxy section */
+		AA000000000000000000006A /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = AA0000000000000000000001 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = AA0000000000000000000060;
+			remoteInfo = HostNetworkService;
+		};
+/* End PBXContainerItemProxy section */
+
+/* Begin PBXCopyFilesBuildPhase section */
+		AA000000000000000000006D /* Embed XPC Services */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = Contents/XPCServices;
+			dstSubfolderSpec = 1;
+			files = (
+				AA000000000000000000006C /* HostNetworkService.xpc in Embed XPC Services */,
+			);
+			name = "Embed XPC Services";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXCopyFilesBuildPhase section */
 
 /* Begin PBXFileReference section */
 		AA0000000000000000000016 /* Glass Act Host.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = "Glass Act Host.app"; sourceTree = BUILT_PRODUCTS_DIR; };
 		AA0000000000000000000026 /* Glass Act Viewer.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = "Glass Act Viewer.app"; sourceTree = BUILT_PRODUCTS_DIR; };
 		AA0000000000000000000056 /* Glass Act.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = "Glass Act.app"; sourceTree = BUILT_PRODUCTS_DIR; };
+		AA0000000000000000000066 /* HostNetworkService.xpc */ = {isa = PBXFileReference; explicitFileType = "wrapper.xpc-service"; includeInIndex = 0; path = HostNetworkService.xpc; sourceTree = BUILT_PRODUCTS_DIR; };
 		AA0000000000000000000040 /* Signing.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Signing.xcconfig; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
@@ -40,6 +67,11 @@
 		AA000000000000000000000B /* iPad */ = {
 			isa = PBXFileSystemSynchronizedRootGroup;
 			path = iPad;
+			sourceTree = "<group>";
+		};
+		AA000000000000000000000C /* HostNetworkService */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			path = HostNetworkService;
 			sourceTree = "<group>";
 		};
 /* End PBXFileSystemSynchronizedRootGroup section */
@@ -65,6 +97,12 @@
 				AA0000000000000000000057 /* GlassActViewer in Frameworks */,
 			);
 		};
+		AA0000000000000000000063 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			files = (
+				AA0000000000000000000067 /* GlassActHostNetwork in Frameworks */,
+			);
+		};
 /* End PBXFrameworksBuildPhase section */
 
 /* Begin PBXGroup section */
@@ -73,6 +111,7 @@
 			children = (
 				AA0000000000000000000040 /* Signing.xcconfig */,
 				AA0000000000000000000005 /* Host */,
+				AA000000000000000000000C /* HostNetworkService */,
 				AA0000000000000000000006 /* Viewer */,
 				AA0000000000000000000009 /* Shared */,
 				AA000000000000000000000B /* iPad */,
@@ -84,6 +123,7 @@
 			isa = PBXGroup;
 			children = (
 				AA0000000000000000000016 /* Glass Act Host.app */,
+				AA0000000000000000000066 /* HostNetworkService.xpc */,
 				AA0000000000000000000026 /* Glass Act Viewer.app */,
 				AA0000000000000000000056 /* Glass Act.app */,
 			);
@@ -101,8 +141,12 @@
 				AA0000000000000000000012 /* Sources */,
 				AA0000000000000000000013 /* Frameworks */,
 				AA0000000000000000000030 /* Resources */,
+				AA000000000000000000006D /* Embed XPC Services */,
 			);
 			buildRules = (
+			);
+			dependencies = (
+				AA000000000000000000006B /* PBXTargetDependency */,
 			);
 			fileSystemSynchronizedGroups = (
 				AA0000000000000000000005 /* Host */,
@@ -163,6 +207,28 @@
 			productReference = AA0000000000000000000056 /* Glass Act.app */;
 			productType = "com.apple.product-type.application";
 		};
+		AA0000000000000000000060 /* HostNetworkService */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = AA0000000000000000000061 /* Build configuration list for PBXNativeTarget "HostNetworkService" */;
+			buildPhases = (
+				AA00000000000000000000C4 /* Rust QUIC library */,
+				AA0000000000000000000062 /* Sources */,
+				AA0000000000000000000063 /* Frameworks */,
+				AA0000000000000000000064 /* Resources */,
+			);
+			buildRules = (
+			);
+			fileSystemSynchronizedGroups = (
+				AA000000000000000000000C /* HostNetworkService */,
+			);
+			name = HostNetworkService;
+			packageProductDependencies = (
+				AA0000000000000000000065 /* GlassActHostNetwork */,
+			);
+			productName = HostNetworkService;
+			productReference = AA0000000000000000000066 /* HostNetworkService.xpc */;
+			productType = "com.apple.product-type.xpc-service";
+		};
 /* End PBXNativeTarget section */
 
 /* Begin PBXProject section */
@@ -191,6 +257,7 @@
 			projectRoot = "";
 			targets = (
 				AA0000000000000000000010 /* Host */,
+				AA0000000000000000000060 /* HostNetworkService */,
 				AA0000000000000000000020 /* Viewer */,
 				AA0000000000000000000050 /* iPad */,
 			);
@@ -246,6 +313,22 @@
 			shellScript = "# The AV1 decoder (rust/av1), which the package links (scripts/build-rust).\nexec \"$SRCROOT/../scripts/build-rust\" --xcode\n";
 			showEnvVarsInLog = 0;
 		};
+		AA00000000000000000000C4 /* Rust QUIC library */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputPaths = (
+			);
+			name = "Rust QUIC library";
+			outputPaths = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "# The Rust QUIC transport (rust/quic via rust/native), which GlassActHostNetwork links (scripts/build-rust).\nexec \"$SRCROOT/../scripts/build-rust\" --xcode\n";
+			showEnvVarsInLog = 0;
+		};
 /* End PBXShellScriptBuildPhase section */
 
 /* Begin PBXSourcesBuildPhase section */
@@ -264,7 +347,20 @@
 			files = (
 			);
 		};
+		AA0000000000000000000062 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			files = (
+			);
+		};
 /* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		AA000000000000000000006B /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = AA0000000000000000000060 /* HostNetworkService */;
+			targetProxy = AA000000000000000000006A /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
 
 /* Begin PBXResourcesBuildPhase section */
 		AA0000000000000000000030 /* Resources */ = {
@@ -278,6 +374,11 @@
 			);
 		};
 		AA0000000000000000000054 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			files = (
+			);
+		};
+		AA0000000000000000000064 /* Resources */ = {
 			isa = PBXResourcesBuildPhase;
 			files = (
 			);
@@ -496,6 +597,54 @@
 			};
 			name = Release;
 		};
+		AA0000000000000000000068 /* Debug configuration for PBXNativeTarget "HostNetworkService" */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_IDENTITY = "Apple Development";
+				CURRENT_PROJECT_VERSION = "$(GLASSACT_BUILD)";
+				ENABLE_HARDENED_RUNTIME = YES;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = "HostNetworkService-Info.plist";
+				INFOPLIST_KEY_CFBundleDisplayName = "Glass Act Network Service";
+				INFOPLIST_KEY_NSHumanReadableCopyright = "Copyright © 2026 Brian Lopez. MIT License.";
+				LD_RUNPATH_SEARCH_PATHS = (
+					"@executable_path/../Frameworks",
+					"@executable_path/../../../../Frameworks",
+				);
+				MACOSX_DEPLOYMENT_TARGET = 14.4;
+				MARKETING_VERSION = "$(GLASSACT_VERSION)";
+				PRODUCT_BUNDLE_IDENTIFIER = "$(GLASSACT_BUNDLE_PREFIX).host.network";
+				PRODUCT_NAME = HostNetworkService;
+				SKIP_INSTALL = YES;
+				SWIFT_VERSION = 6.0;
+				WRAPPER_EXTENSION = xpc;
+			};
+			name = Debug;
+		};
+		AA0000000000000000000069 /* Release configuration for PBXNativeTarget "HostNetworkService" */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_IDENTITY = "Apple Development";
+				CURRENT_PROJECT_VERSION = "$(GLASSACT_BUILD)";
+				ENABLE_HARDENED_RUNTIME = YES;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = "HostNetworkService-Info.plist";
+				INFOPLIST_KEY_CFBundleDisplayName = "Glass Act Network Service";
+				INFOPLIST_KEY_NSHumanReadableCopyright = "Copyright © 2026 Brian Lopez. MIT License.";
+				LD_RUNPATH_SEARCH_PATHS = (
+					"@executable_path/../Frameworks",
+					"@executable_path/../../../../Frameworks",
+				);
+				MACOSX_DEPLOYMENT_TARGET = 14.4;
+				MARKETING_VERSION = "$(GLASSACT_VERSION)";
+				PRODUCT_BUNDLE_IDENTIFIER = "$(GLASSACT_BUNDLE_PREFIX).host.network";
+				PRODUCT_NAME = HostNetworkService;
+				SKIP_INSTALL = YES;
+				SWIFT_VERSION = 6.0;
+				WRAPPER_EXTENSION = xpc;
+			};
+			name = Release;
+		};
 /* End XCBuildConfiguration section */
 
 /* Begin XCConfigurationList section */
@@ -528,6 +677,14 @@
 			buildConfigurations = (
 				AA0000000000000000000058 /* Debug configuration for PBXNativeTarget "iPad" */,
 				AA0000000000000000000059 /* Release configuration for PBXNativeTarget "iPad" */,
+			);
+			defaultConfigurationName = Release;
+		};
+		AA0000000000000000000061 /* Build configuration list for PBXNativeTarget "HostNetworkService" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				AA0000000000000000000068 /* Debug configuration for PBXNativeTarget "HostNetworkService" */,
+				AA0000000000000000000069 /* Release configuration for PBXNativeTarget "HostNetworkService" */,
 			);
 			defaultConfigurationName = Release;
 		};
@@ -573,6 +730,10 @@
 		AA0000000000000000000055 /* GlassActViewer */ = {
 			isa = XCSwiftPackageProductDependency;
 			productName = GlassActViewer;
+		};
+		AA0000000000000000000065 /* GlassActHostNetwork */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = GlassActHostNetwork;
 		};
 /* End XCSwiftPackageProductDependency section */
 	};

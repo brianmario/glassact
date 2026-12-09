@@ -147,6 +147,8 @@ xcodebuild -project Apps/GlassActApps.xcodeproj -scheme Host build   # or Viewer
   rebuilding never prompts or changes a key.
 - **Env flags** (Host): `GLASSACT_TILE_ONLY=1` disables video (no video caps
   are offered; tiles only). `GLASSACT_NO_METAL_WEBP=1` forces all VP8L tile
-  encoding onto CPU `rust/webp` (disabling `MetalVP8LTileEncoder`). The
-  `*_DEBUG` flags add logging, and `GLASSACT_TRACE_TILE=<idx>` logs every
-  change to one tile.
+  encoding onto CPU `rust/webp` (disabling `MetalVP8LTileEncoder`).
+  `GLASSACT_IN_PROCESS_NETWORK=1` (Debug builds only) bypasses the sandboxed
+  `HostNetworkService.xpc` service to run `QUICServer` in-process for A/B
+  profiling. The `*_DEBUG` flags add logging, and `GLASSACT_TRACE_TILE=<idx>`
+  logs every change to one tile.
