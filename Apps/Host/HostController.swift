@@ -4,6 +4,7 @@ import GlassActCore
 import GlassActHybridVideo
 import GlassActShare
 import GlassActTransport
+import os
 import ScreenCaptureKit
 import Security
 
@@ -34,6 +35,21 @@ final class HostController: NSObject, SCContentSharingPickerObserver, @unchecked
         ProcessInfo.processInfo.environment["GLASSACT_TILE_ONLY"] == nil
     }
 
+    /// Bundle identifier of the embedded sandboxed network XPC service (§13, #35).
+    static var networkServiceBundleID: String {
+        (Bundle.main.bundleIdentifier ?? "app.glassact.host") + ".network"
+    }
+
+    /// Release builds always isolate the network stack in `HostNetworkService.xpc`.
+    /// Debug builds honor `GLASSACT_IN_PROCESS_NETWORK=1` for local A/B profiling.
+    static var usesSandboxedNetworkService: Bool {
+        #if DEBUG
+        return ProcessInfo.processInfo.environment["GLASSACT_IN_PROCESS_NETWORK"] == nil
+        #else
+        return true
+        #endif
+    }
+
     /// The Host's AV1 encoder (§4.6): Glass Act's own (`HybridRegionEncoder`), on Apple silicon;
     /// elsewhere HEVC only.
     static let av1Encoder: HostVideoEncoders.AV1 = .glassAct
@@ -54,6 +70,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver, @unchecked
 
     private var identity: SecIdentity?
     private(set) var fingerprint = ""
+    private let activeXPCListener = OSAllocatedUnfairLock<XPCHostListener?>(uncheckedState: nil)
 
     /// Viewer certificate fingerprints approved by the person at this Mac.
     let authorizedViewers = AuthorizedViewers(
@@ -103,16 +120,41 @@ final class HostController: NSObject, SCContentSharingPickerObserver, @unchecked
                               userInfo: [NSLocalizedDescriptionKey: "host identity not loaded"])
             }
             let gate = self.signInGate
-            return try QUICServer(
+            guard Self.usesSandboxedNetworkService else {
+                self.activeXPCListener.withLockUnchecked { $0 = nil }
+                return try QUICServer(
+                    port: Self.controlPort,
+                    identity: identity,
+                    authorizePeer: { [weak self] peer in
+                        self?.authorize(peer: peer) ?? false
+                    },
+                    signIn: { request, peer, address, reply in
+                        gate.handle(request, peer: peer, address: address, reply: reply)
+                    }
+                )
+            }
+            let approved = Set(self.authorizedViewers.all.map(\.fingerprint))
+            let listener = try XPCHostListener(
+                serviceName: Self.networkServiceBundleID,
                 port: Self.controlPort,
                 identity: identity,
-                authorizePeer: { [weak self] peer in
-                    self?.authorize(peer: peer) ?? false
+                approvedFingerprints: approved,
+                onUnapprovedPeer: { [weak self] peer in
+                    self?.handleUnapprovedPeer(peer)
                 },
                 signIn: { request, peer, address, reply in
-                    gate.handle(request, peer: peer, address: address, reply: reply)
+                    gate.handle(request, peer: peer, address: address) { response in
+                        reply(response, response.status == .approved ? peer.fingerprint : nil)
+                    }
                 }
             )
+            listener.onServiceRestarted = { [weak self] in
+                DispatchQueue.main.async {
+                    self?.onStatus("network service restarted — listening on port \(Self.controlPort)")
+                }
+            }
+            self.activeXPCListener.withLockUnchecked { $0 = listener }
+            return listener
         }
         server.onStatus = { [weak self] msg in self?.onStatus(msg) }
         server.onPhase = { [weak self] phase in self?.onPhase(phase) }
@@ -183,12 +225,14 @@ final class HostController: NSObject, SCContentSharingPickerObserver, @unchecked
     func stop() {
         SCContentSharingPicker.shared.isActive = false
         SCContentSharingPicker.shared.remove(self)
+        activeXPCListener.withLockUnchecked { $0 = nil }
         shareServer.stop()
     }
 
     func stopAndDrainForUninstall() {
         SCContentSharingPicker.shared.isActive = false
         SCContentSharingPicker.shared.remove(self)
+        activeXPCListener.withLockUnchecked { $0 = nil }
         shareServer.stopAndDrainForUninstall()
     }
 
@@ -253,15 +297,22 @@ final class HostController: NSObject, SCContentSharingPickerObserver, @unchecked
     // MARK: - Viewer authorization & sign-in (§13)
 
     private func approvalsChanged() {
+        let approved = Set(authorizedViewers.all.map(\.fingerprint))
+        activeXPCListener.withLockUnchecked { $0 }?.updateApprovedFingerprints(approved)
         DispatchQueue.main.async { [weak self] in self?.onApprovalsChanged?() }
     }
 
-    private func authorize(peer: QUICTransport.PeerCertificate) -> Bool {
-        if authorizedViewers.contains(peer.fingerprint) { return true }
+    private func handleUnapprovedPeer(_ peer: QUICTransport.PeerCertificate) {
+        guard !authorizedViewers.contains(peer.fingerprint) else { return }
         let policy = newViewerPolicy
         if policy == .ask || (peer.isAgent && policy != .closed) {
             DispatchQueue.main.async { [weak self] in self?.requestApproval(peer) }
         }
+    }
+
+    private func authorize(peer: QUICTransport.PeerCertificate) -> Bool {
+        if authorizedViewers.contains(peer.fingerprint) { return true }
+        handleUnapprovedPeer(peer)
         return false
     }
 

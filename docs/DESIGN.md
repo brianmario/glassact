@@ -1753,7 +1753,8 @@ rust/webp/                 Glass Act's own RFC 9649 WebP codec (decoder + VP8L l
 rust/native/               umbrella staticlib merging rust/av1 + rust/quic + rust/webp into libglassact_rust.a
 scripts/vendor-libaom      re-vendors libaom from a checkout
 Apps/GlassActApps.xcodeproj
-  Host/                    thin menu-bar shell over HostShareServer: approvals, sign-in, picker, setup, settings
+  Host/                    thin menu-bar shell over HostShareServer + XPCHostListener: approvals, sign-in, picker, setup, settings
+  HostNetworkService/      sandboxed XPC service (`Contents/XPCServices/HostNetworkService.xpc`, #35): links only GlassActHostNetwork
   Viewer/                  thin window shell over ViewerController + GlassActCanvasView: connect, HUD notices, settings
   iPad/                    thin iPad Viewer (iPadOS 27) over ViewerController + GlassActShareView: connect, HUD controls, sheets
   Shared/                  both apps: About panel, MetricKit crash reporter (§13)
@@ -1991,6 +1992,37 @@ What an observer still sees:
   to a superseding dial requires matching authenticated fingerprints (never bare
   source IP equality, which could cross-pair peers behind the same NAT).
 
+**The Host splits networking into a sandboxed XPC service (#35):**
+`Glass Act Host.app` stays unsandboxed because ScreenCaptureKit, CGVirtualDisplay,
+`SACLockScreenImmediate`, and desktop-wide input injection cannot run inside the
+App Sandbox — but every untrusted network byte terminates inside its embedded
+`Contents/XPCServices/HostNetworkService.xpc` (`$(GLASSACT_BUNDLE_PREFIX).host.network`,
+linking only `GlassActHostNetwork`: `GlassActWire`, `GlassActTransport`,
+`GlassActSync`, and `libglassact_rust.a`, with zero AppKit, ScreenCaptureKit,
+Metal, VideoToolbox, or Sparkle).
+- **Minimal entitlements:** `com.apple.security.app-sandbox`,
+  `com.apple.security.network.server`, and `com.apple.security.network.client`
+  only — zero keychain access, zero user-file access, zero mach-lookup
+  exceptions, and no separate provisioning profile.
+- **Signing oracle (`HostHandshakeSigner`):** the privileged Host app keeps
+  `SecIdentity` and the Secure Enclave private key; during TLS 1.3 handshakes
+  the sandboxed service sends only the 32-byte SHA-256 transcript hash over flat
+  C `libxpc` (`HostXPCWire`, zero `NSSecureCoding`), and the Host app prepends
+  the fixed 98-byte RFC 8446 §4.4.3 server `CertificateVerify` prefix before
+  signing. A compromised network service cannot sign certificates, client
+  proofs, or arbitrary payloads.
+- **In-sandbox wire parsing & defense in depth:** `HostNetworkService` runs
+  `QUICServer`, TLS 1.3 + post-quantum key exchange, cached fingerprint
+  filtering, `glassact-signin` framing, and `ControlDeframer` inside the
+  sandbox, forwarding only an explicit 25-case Viewer→Host `ControlMessage`
+  allowlist (re-validated on the app side) to `HostEngine.handleControlMessage`.
+  Outbound datagram batches pack one tick per XPC message via single-copy
+  `DispatchData`, backlog/RTT stats push event-driven on drain (zero timers and
+  zero IPC when idle, INV-10), and service crashes tear down the active session
+  cleanly before `XPCHostListener` auto-restarts the listener (capped at 5
+  restarts per 10 s). Release builds always use the sandboxed service; Debug
+  builds honor `GLASSACT_IN_PROCESS_NETWORK=1` for A/B profiling.
+
 **The Viewer is sandboxed** (App Sandbox, outgoing network only). It's the
 app that decodes untrusted data from any Host it connects to (tile codecs,
 video, the wire), so a flaw in its own code stays inside its container.
@@ -2145,9 +2177,11 @@ automatic checks.
   to 10 min (an Allow resets it; `ApprovalPromptGate`). A key turned away
   meanwhile is refused as usual and asks again on its next retry.
 - First contact is only as safe as the person comparing codes.
-- The Host is unsandboxed and uses two private APIs: CGVirtualDisplay, and
-  login.framework's `SACLockScreenImmediate` to lock the screen (below), plus
-  system-wide event injection and window control across the desktop.
+- The privileged Host app is unsandboxed (its network stack runs in the
+  sandboxed `HostNetworkService.xpc` service above) and uses two private APIs:
+  CGVirtualDisplay, and login.framework's `SACLockScreenImmediate` to lock the
+  screen (below), plus system-wide event injection and window control across
+  the desktop.
 - **When a viewer leaves**, the Host puts the Mac back the way it was:
   - The display comes back first: its own mode, the virtual display gone,
     or the shared window back in place. That happens at once when the
