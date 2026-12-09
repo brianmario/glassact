@@ -22,6 +22,7 @@ let allCommands: [Command] = [
     videoQualityCommand,
     videoCellsCommand,
     paceCommand,
+    xpcCommand,
 ]
 
 // MARK: - Errors

@@ -1834,12 +1834,32 @@ public final class HostShareServer: @unchecked Sendable {
                 let wasRunning = engine.state == .running
                 engine.handleControl(data, nowUS: arrivedUS)
                 if !wasRunning && engine.state == .running {
-                    self.emitStatus("handshake complete — streaming to viewer")
-                    if self.options.capabilities.contains(.textFocus) { self.textFocusWatch.refreshGateNow() }
-                    if let transport, self.options.capabilities.contains(.displayChoice) {
-                        self.displayController.flushPendingDisplaySwitchOnHandshakeComplete(for: transport)
-                    }
+                    self.noteHandshakeCompleteOnEncodeQueue(transport: transport)
                 }
+            }
+        }
+        transport.onValidatedControl = { [weak self, weak transport] message in
+            guard let self else { return }
+            let arrivedUS = MonotonicClock.nowUS
+            self.encodeQueue.async { [weak self, weak transport] in
+                guard let self,
+                      let engine = HostControlDelivery.engine(current: self.engine,
+                                                              sessionTransport: self.sessionTransport,
+                                                              deliveredBy: transport) else { return }
+                let wasRunning = engine.state == .running
+                engine.handleControlMessage(message, nowUS: arrivedUS)
+                if !wasRunning && engine.state == .running {
+                    self.noteHandshakeCompleteOnEncodeQueue(transport: transport)
+                }
+            }
+        }
+        transport.onControlMalformed = { [weak self, weak transport] in
+            guard let self else { return }
+            self.encodeQueue.async { [weak self, weak transport] in
+                guard let self else { return }
+                HostControlDelivery.engine(current: self.engine,
+                                           sessionTransport: self.sessionTransport,
+                                           deliveredBy: transport)?.handleControlStreamMalformed()
             }
         }
         transport.onVideoReset = { [weak self, weak transport] in
@@ -1889,6 +1909,14 @@ public final class HostShareServer: @unchecked Sendable {
         }
         timer.resume()
         tickTimer = timer
+    }
+
+    private func noteHandshakeCompleteOnEncodeQueue(transport: (any HostSessionTransport)?) {
+        emitStatus("handshake complete — streaming to viewer")
+        if options.capabilities.contains(.textFocus) { textFocusWatch.refreshGateNow() }
+        if let transport, options.capabilities.contains(.displayChoice) {
+            displayController.flushPendingDisplaySwitchOnHandshakeComplete(for: transport)
+        }
     }
 
     private func resetSessionFromTimer(_ status: String) {

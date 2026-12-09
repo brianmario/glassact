@@ -1136,29 +1136,48 @@ public final class HostEngine: @unchecked Sendable {
         guard state != .failed, !mediaRevoked else { return }
         deframer.append(data)
         while let item = nextControl() {
-            let message: ControlMessage
             switch item {
             case let .ack(frameSeq, dgramCnt):
                 lastControlNowUS = nowUS
                 applyAck(frameSeq: frameSeq, dgramCnt: dgramCnt, bitmap: ackBitmapScratch)
-                continue
             case let .scrollAck(frameSeq, digest):
                 repairAfterScrollAck(frameSeq: frameSeq, skipped: controlTilesScratch, digest: digest)
-                continue
             case let .deltaNack(frameSeq):
                 repairAfterDeltaNack(frameSeq: frameSeq, tiles: controlTilesScratch)
-                continue
             case .skipped:
                 continue
             case let .message(parsed):
-                message = parsed
+                dispatchControlMessage(parsed, nowUS: nowUS)
+                if state == .failed { return }
             }
-            // Input and the changes like it wait for the handshake (§13):
-            // the app loads this session's policy (View Only, agent access)
-            // as the session comes up, and a viewer sends none of these
-            // before its HELLO_OK.
-            if !sessionOpen && Self.waitsForHandshake(message) { continue }
-            switch message {
+        }
+        if deframer.isMalformed {
+            enterFailed("malformed control stream")
+        }
+    }
+
+    /// Delivers an already-parsed, sandbox-validated control message directly
+    /// into the engine without running `ControlStreamDeframer` on raw untrusted
+    /// network bytes in the privileged Host process (#35).
+    public func handleControlMessage(_ message: ControlMessage, nowUS: UInt64) {
+        guard state != .failed, !mediaRevoked else { return }
+        dispatchControlMessage(message, nowUS: nowUS)
+    }
+
+    /// Signals that the sandboxed network process detected a malformed inbound
+    /// control stream and is closing the session (#35).
+    public func handleControlStreamMalformed() {
+        guard state != .failed, !mediaRevoked else { return }
+        enterFailed("malformed control stream")
+    }
+
+    private func dispatchControlMessage(_ message: ControlMessage, nowUS: UInt64) {
+        // Input and the changes like it wait for the handshake (§13):
+        // the app loads this session's policy (View Only, agent access)
+        // as the session comes up, and a viewer sends none of these
+        // before its HELLO_OK.
+        if !sessionOpen && Self.waitsForHandshake(message) { return }
+        switch message {
             case let .helloOK(ver, caps, geoMode, geoWidth, geoHeight, geoScale):
                 guard state == .helloSent else { break }
                 guard WireVersion.isCompatible(ver) else {
@@ -1306,10 +1325,6 @@ public final class HostEngine: @unchecked Sendable {
                 noteSyncRequest(region: region, generation: generation)
             case .hello, .scroll, .cursorPos, .cursorImage, .windowList, .uiTree, .agentScope, .hostNotice, .hostDisplay, .displayList, .displaySelected, .displaySnapshot, .textFocus, .unlockState:
                 break // host-originated / not addressed to the host
-            }
-        }
-        if deframer.isMalformed {
-            enterFailed("malformed control stream")
         }
     }
 

@@ -1525,9 +1525,29 @@ protocol GlassActTransport: AnyObject {
 }
 // Session-level contracts extending GlassActTransport for embedders (#42):
 // - HostSessionTransport + HostSessionListener (sender side: HostShareServer)
+//   (also supports pre-validated ControlMessage delivery via onValidatedControl / onControlMalformed)
 // - ViewerSessionTransport (receiver side: ViewerSession / ViewerController / GlassActShareView)
-// Both QUICTransport and InProcTransport conform; embedders can map onto WebRTC, custom QUIC, or an SFU.
+// QUICTransport, XPCHostTransport/XPCHostListener (#35), and InProcTransport conform;
+// embedders can map onto WebRTC, custom QUIC, or an SFU.
 ```
+
+**`XPCHostListener` / `XPCHostTransport` + `HostNetworkService`** (macOS, #35):
+splits the Host's network stack across a flat C `libxpc` boundary (`HostXPCWire` —
+zero `NSSecureCoding`/`NSKeyedArchiver`). `HostNetworkService` owns `QUICServer`,
+UDP sockets, TLS 1.3 / post-quantum key exchange, cached approved fingerprints,
+and inbound `ControlDeframer` parsing; it holds no keychain access or private key,
+instead calling `XPCHostListener`'s domain-separated RFC 8446 §4.4.3 server
+`CertificateVerify` signing oracle (`HostHandshakeSigner`, accepting only 32-byte
+transcript hashes) and forwarding only allowlisted, validated `ControlMessage`s
+over `onValidatedControl`. Outbound datagrams pack one tick per XPC message
+via single-copy `DispatchData` (`xpc_data_create_with_dispatch_data`) and
+decode into shared-storage slices on the service side; hot-path backlog/RTT
+stats are cached lock-free from event-driven, coalesced monotonic drained-byte
+counters pushed from `QUICTransport.onStatsActivity` (zero polling timers,
+zero IPC when idle, INV-10), and service crashes
+(`XPC_ERROR_CONNECTION_INTERRUPTED`) fail the active session cleanly before
+auto-restarting the listener with a bounded crash-loop guard (at most 5 restarts
+per 10 s).
 
 **`QUICTransport`** (`rust/quic`, linked via `GlassActQUICC` / `libglassact_rust.a`,
 over POSIX UDP sockets, keeping asymmetric crypto — hybrid post-quantum
@@ -1690,7 +1710,9 @@ Sources/
                            TileLedger, governor/pacing/video rate, VT HEVC, HostVideoEncoderSuite,
                            ViewerVideoDecoders, presenter, .scap
   GlassActTransport/       transport protocol, HostSessionTransport/HostSessionListener,
-                           ViewerSessionTransport, QUICTransport, InProcTransport (+ InProcHostListener),
+                           ViewerSessionTransport, QUICTransport, HostHandshakeSigner,
+                           HostXPCWire / HostNetworkService / XPCHostListener (#35),
+                           InProcTransport (+ InProcHostListener),
                            identity, known hosts, authorized viewers, AppPaths, crash reports
   GlassActSession/         ViewerSession, ViewerController (an app's session: telemetry,
                            clipboard, log upload), CanvasPresenter (view-independent §5 present
@@ -1746,11 +1768,13 @@ AGENTS.md, CONTRIBUTING.md working guide and contributor setup
 The apps stay thin, with UI and wiring only. Logic lives in the package, so
 `swift test` covers it.
 
-Two library products: `GlassAct` (everything, for the Mac apps) and
+Three library products: `GlassAct` (everything, for the Mac apps),
 `GlassActViewer` (Wire, Codec, Core, Transport, Session and AV1Decode: what a
-viewer needs). The second also builds for iPadOS 27, for an iPad Viewer: Mac-only
-code there (sign-in's password check, the agent socket and MCP server, the
-Mac's computer name) sits behind `#if os(macOS)`, and CI builds the product
+viewer needs), and `GlassActHostNetwork` (Wire, Transport, Sync: the minimal
+network-only slice for the Host's sandboxed XPC service, #35). `GlassActViewer`
+also builds for iPadOS 27, for an iPad Viewer: Mac-only code there (sign-in's
+password check, the XPC network service bridge, the agent socket and MCP server,
+the Mac's computer name) sits behind `#if os(macOS)`, and CI builds the product
 for iPadOS so nothing slips past it.
 
 Both link the Rust library (GlassActHybridVideo and GlassActAV1Decode, through
