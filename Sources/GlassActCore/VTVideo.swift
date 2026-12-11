@@ -269,10 +269,42 @@ public final class VTHEVCRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
         CVPixelBufferLockBaseAddress(pixelBuffer, [])
         let dstStride = CVPixelBufferGetBytesPerRow(pixelBuffer)
         let dst = CVPixelBufferGetBaseAddress(pixelBuffer)!
+        let src = bgra.baseAddress!
         let rowBytes = width * 4
-        for row in 0..<height {
-            dst.advanced(by: row * dstStride)
-                .copyMemory(from: bgra.baseAddress!.advanced(by: row * rowBytes), byteCount: rowBytes)
+        let totalHeight = height
+        if totalHeight * rowBytes >= 1_048_576 {
+            let bands = 8
+            let rowsPerBand = (totalHeight + bands - 1) / bands
+            struct CopyJob: @unchecked Sendable {
+                let src: UnsafeRawPointer
+                let dst: UnsafeMutableRawPointer
+                let rowBytes: Int, dstStride: Int, height: Int, rowsPerBand: Int
+                func run(_ b: Int) {
+                    let r0 = b * rowsPerBand
+                    let r1 = min(r0 + rowsPerBand, height)
+                    guard r0 < r1 else { return }
+                    if dstStride == rowBytes {
+                        dst.advanced(by: r0 * rowBytes).copyMemory(
+                            from: src.advanced(by: r0 * rowBytes),
+                            byteCount: (r1 - r0) * rowBytes)
+                    } else {
+                        for row in r0..<r1 {
+                            dst.advanced(by: row * dstStride).copyMemory(
+                                from: src.advanced(by: row * rowBytes), byteCount: rowBytes)
+                        }
+                    }
+                }
+            }
+            let job = CopyJob(src: src, dst: dst, rowBytes: rowBytes, dstStride: dstStride,
+                              height: totalHeight, rowsPerBand: rowsPerBand)
+            DispatchQueue.concurrentPerform(iterations: bands) { job.run($0) }
+        } else if dstStride == rowBytes {
+            dst.copyMemory(from: src, byteCount: totalHeight * rowBytes)
+        } else {
+            for row in 0..<totalHeight {
+                dst.advanced(by: row * dstStride)
+                    .copyMemory(from: src.advanced(by: row * rowBytes), byteCount: rowBytes)
+            }
         }
         CVPixelBufferUnlockBaseAddress(pixelBuffer, [])
 

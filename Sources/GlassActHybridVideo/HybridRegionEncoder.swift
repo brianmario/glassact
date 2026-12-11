@@ -42,11 +42,13 @@ import QuartzCore
 /// under `rateLock`; the encoder is confined to `Shared.control`.
 ///
 /// ## Deviations
-/// - Reduced frames scale each picture's planes into new arrays too, on the caller's queue
+/// - Reduced frames scale each picture's planes into new arrays on the caller's queue
 ///   (vImage, ~3 ms at 5K), and measure the half-size round trip's loss on a queue of their own.
-/// - Each picture's planes are new arrays: `AV1HybridEncoder.Picture` holds them by value, and the
-///   encoder keeps past pictures (the copy finder's, the long-term references') for as long as it
-///   needs them; the encoder itself allocates per picture too (its Deviations).
+/// - Full-size 4:2:0 pictures reuse ref-counted shared `MTLBuffer` triples (`Shared.PlanePool` /
+///   `AV1HybridEncoder.PooledPlanes`) with incremental sub-rect `I420Converter.convertRect` and
+///   zero-copy binding into `AV1MetalEncoder` on 64×64-aligned regions; 4:4:4 pictures and reduced
+///   frames still allocate per-picture plane arrays, and `AV1HybridEncoder` still allocates per
+///   picture internally (its Deviations).
 public final class HybridRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
     /// An Apple-silicon GPU that runs the encoder's kernels.
     public static var isAvailable: Bool { AV1ShaderSource.hasCapableGPU }
@@ -158,6 +160,11 @@ public final class HybridRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
     private var marginInFlight = false
     private var picturesSinceMargin = 0
     private var roundTripMSE: Double?
+    /// Change-history ring (`encodeQueue`-confined) for incremental I420 conversion into
+    /// recycled `PlanePool` buffers: maps `frameID -> (fromID, changed superblocks)`.
+    private var lastSubmittedID: UInt64 = 0
+    private var changeHistory: [(id: UInt64, from: UInt64, changed: [UInt8])] = []
+    private static let maxChangeHistory = 12
 
     /// `callbackQueue` must be the host engine's confining queue (the VideoRegionEncoder threading
     /// contract).
@@ -198,6 +205,8 @@ public final class HybridRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
         }
         token = shared.claim()
         restartNext = false
+        lastSubmittedID = 0
+        changeHistory.removeAll(keepingCapacity: true)
         startStream()
         return true
     }
@@ -223,25 +232,79 @@ public final class HybridRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
             : (nil, nil)
         var reduceNow = policy != nil && codedWidth != w
         if let policy, reduceNow, policy.leavesReduced { reduceNow = false }
-        // (every sample is the conversion's)
-        // (`var`: a reduced stream's pictures are these scaled down)
-        var y = [UInt8](unsafeUninitializedCapacity: w * h) { _, n in n = w * h }
-        var u = [UInt8](unsafeUninitializedCapacity: cw * ch) { _, n in n = cw * ch }
-        var v = [UInt8](unsafeUninitializedCapacity: cw * ch) { _, n in n = cw * ch }
-        let ok = y.withUnsafeMutableBytes { yp in
-            u.withUnsafeMutableBytes { up in
-                v.withUnsafeMutableBytes { vp in
-                    if let converter444 {
+
+        var y: [UInt8] = [], u: [UInt8] = [], v: [UInt8] = []
+        var fullPooled: AV1HybridEncoder.PooledPlanes?
+
+        if let converter444 {
+            y = [UInt8](unsafeUninitializedCapacity: w * h) { _, n in n = w * h }
+            u = [UInt8](unsafeUninitializedCapacity: cw * ch) { _, n in n = cw * ch }
+            v = [UInt8](unsafeUninitializedCapacity: cw * ch) { _, n in n = cw * ch }
+            let ok = y.withUnsafeMutableBytes { yp in
+                u.withUnsafeMutableBytes { up in
+                    v.withUnsafeMutableBytes { vp in
                         converter444.convert(bgra: bgra, width: w, height: h, y: yp.baseAddress!, u: up.baseAddress!, v: vp.baseAddress!)
-                    } else {
-                        converter!.convert(bgra: bgra, width: w, height: h, y: yp.baseAddress!, u: up.baseAddress!, v: vp.baseAddress!)
                     }
                 }
             }
-        }
-        guard ok else {
-            deliverNothing()
-            return
+            guard ok else {
+                deliverNothing()
+                return
+            }
+        } else if let converter {
+            let yLen = w * h, uLen = cw * ch, vLen = cw * ch
+            let sbCols = (w + 63) / 64, sbRows = (h + 63) / 64, sbCount = sbCols * sbRows
+            guard let slot = shared.planePool.take(device: shared.device, yLen: yLen, uLen: uLen, vLen: vLen) else {
+                deliverNothing()
+                return
+            }
+            let newID = AV1HybridEncoder.Picture.newID()
+            let convertPlan: [UInt8]? = {
+                guard slot.heldID != 0, lastSubmittedID != 0,
+                      let cur = changes, cur.count == sbCount
+                else { return nil }
+                var union = cur
+                var at = lastSubmittedID
+                for _ in 0...Self.maxChangeHistory {
+                    if at == slot.heldID { return union }
+                    guard let step = changeHistory.last(where: { $0.id == at }),
+                          step.changed.count == sbCount else { return nil }
+                    for i in 0..<sbCount where step.changed[i] != 0 { union[i] = 1 }
+                    at = step.from
+                }
+                return nil
+            }()
+            let yDst = slot.yBuf.contents(), uDst = slot.uBuf.contents(), vDst = slot.vBuf.contents()
+            let ok: Bool
+            if let plan = convertPlan {
+                ok = Self.convertIncremental(converter: converter, bgra: bgra, width: w, height: h,
+                                             sbCols: sbCols, sbRows: sbRows, plan: plan,
+                                             yDst: yDst, uDst: uDst, vDst: vDst)
+            } else {
+                ok = converter.convert(bgra: bgra, width: w, height: h, y: yDst, u: uDst, v: vDst)
+            }
+            guard ok else {
+                shared.planePool.put(yBuf: slot.yBuf, uBuf: slot.uBuf, vBuf: slot.vBuf,
+                                     yLen: yLen, uLen: uLen, vLen: vLen, heldID: 0)
+                lastSubmittedID = 0
+                changeHistory.removeAll(keepingCapacity: true)
+                deliverNothing()
+                return
+            }
+            if let cur = changes, cur.count == sbCount, lastSubmittedID != 0 {
+                changeHistory.append((id: newID, from: lastSubmittedID, changed: cur))
+                if changeHistory.count > Self.maxChangeHistory { changeHistory.removeFirst() }
+            } else {
+                changeHistory.removeAll(keepingCapacity: true)
+            }
+            lastSubmittedID = newID
+            let pool = shared.planePool
+            fullPooled = AV1HybridEncoder.PooledPlanes(
+                yBuf: slot.yBuf, uBuf: slot.uBuf, vBuf: slot.vBuf,
+                yLen: yLen, uLen: uLen, vLen: vLen, frameID: newID
+            ) { yBuf, uBuf, vBuf, fid in
+                pool.put(yBuf: yBuf, uBuf: uBuf, vBuf: vBuf, yLen: yLen, uLen: uLen, vLen: vLen, heldID: fid)
+            }
         }
         // reduced frames: either sustained compute overload at the fastest effort tier
         // (4× fewer superblocks on slower GPUs, snapping back when motion pauses) or a
@@ -262,9 +325,19 @@ public final class HybridRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
             if !reduceNow, !marginInFlight, picturesSinceMargin >= Self.marginEvery {
                 picturesSinceMargin = 0
                 marginInFlight = true
-                let (w, h, luma) = (width, height, y)
+                let (w, h, pooledRef, lumaArr) = (width, height, fullPooled, y)
                 Self.marginQueue.async { [weak self] in
-                    let mse = Self.halfRoundTripMSE(luma, width: w, height: h)
+                    let mse: Double?
+                    if let pooledRef {
+                        mse = withExtendedLifetime(pooledRef) {
+                            let ptr = UnsafeBufferPointer(
+                                start: pooledRef.yBuf.contents().assumingMemoryBound(to: UInt8.self),
+                                count: pooledRef.yLen)
+                            return Self.halfRoundTripMSE(ptr, width: w, height: h)
+                        }
+                    } else {
+                        mse = Self.halfRoundTripMSE(lumaArr, width: w, height: h)
+                    }
                     guard let self else { return }
                     self.rateLock.withLock { self.roundTripMSE = mse }
                     self.callbackQueue.async { [weak self] in self?.marginInFlight = false }
@@ -289,21 +362,38 @@ public final class HybridRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
             }
             if sizeChanges { applyRate() }
         }
+        let picture: AV1HybridEncoder.Picture
         if codedWidth != w {
-            guard let small = Self.downscale([y, u, v], from: [(w, h), (cw, ch), (cw, ch)],
-                                             to: [(codedWidth, codedHeight), (codedWidth / 2, codedHeight / 2), (codedWidth / 2, codedHeight / 2)])
-            else {
+            let small: [[UInt8]]?
+            if let fullPooled {
+                small = withExtendedLifetime(fullPooled) {
+                    Self.downscale(
+                        pointers: [fullPooled.yBuf.contents(), fullPooled.uBuf.contents(), fullPooled.vBuf.contents()],
+                        from: [(w, h), (cw, ch), (cw, ch)],
+                        to: [(codedWidth, codedHeight), (codedWidth / 2, codedHeight / 2), (codedWidth / 2, codedHeight / 2)])
+                }
+            } else {
+                small = Self.downscale([y, u, v], from: [(w, h), (cw, ch), (cw, ch)],
+                                       to: [(codedWidth, codedHeight), (codedWidth / 2, codedHeight / 2), (codedWidth / 2, codedHeight / 2)])
+            }
+            guard let small else {
                 deliverNothing()
                 return
             }
-            (y, u, v) = (small[0], small[1], small[2])
             reducedPictures += 1
+            picture = AV1HybridEncoder.Picture(y: small[0], u: small[1], v: small[2],
+                                               width: codedWidth, height: codedHeight, chroma444: chroma444,
+                                               changed: nil)
+        } else if let fullPooled {
+            // (the engine's frames are the picture's: 64×64s of the frame are the picture's 64×64s,
+            // and the conversion is per pixel, 2×2 for 4:2:0's chroma, so an unchanged one converts
+            // to the same samples)
+            picture = AV1HybridEncoder.Picture(pooled: fullPooled, width: w, height: h, chroma444: false,
+                                               changed: !sizeChanges ? changes : nil)
+        } else {
+            picture = AV1HybridEncoder.Picture(y: y, u: u, v: v, width: codedWidth, height: codedHeight, chroma444: chroma444,
+                                               changed: !sizeChanges ? changes : nil)
         }
-        // (the engine's frames are the picture's: 64×64s of the frame are the picture's 64×64s,
-        // and the conversion is per pixel, 2×2 for 4:2:0's chroma, so an unchanged one converts
-        // to the same samples)
-        let picture = AV1HybridEncoder.Picture(y: y, u: u, v: v, width: codedWidth, height: codedHeight, chroma444: chroma444,
-                                               changed: codedWidth == w && !sizeChanges ? changes : nil)
         changesBroken = false
         let token = token, fixed = fixedQindex
         let effort: AV1HybridEncoder.EffortProfile? = rateLock.withLock {
@@ -575,6 +665,73 @@ public final class HybridRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
     /// Half a side, even (4:2:0's chroma is half of it again).
     static func half(_ n: Int) -> Int { max(2, (n / 2) & ~1) }
 
+    /// Converts only the changed 64×64 superblocks (`plan[sr * sbCols + sc] != 0`) from
+    /// tight BGRA into tight I420 planes, coalescing horizontal runs per row band and
+    /// fanning out across cores when `>= 4` bands have changes. Bit-exact with full-frame `convert`.
+    private static func convertIncremental(converter: I420Converter, bgra: UnsafeRawBufferPointer,
+                                           width: Int, height: Int, sbCols: Int, sbRows: Int,
+                                           plan: [UInt8], yDst: UnsafeMutableRawPointer,
+                                           uDst: UnsafeMutableRawPointer, vDst: UnsafeMutableRawPointer) -> Bool {
+        var changedBands = 0
+        var changedSBs = 0
+        for sr in 0..<sbRows {
+            let base = sr * sbCols
+            var rowHas = false
+            for sc in 0..<sbCols where plan[base + sc] != 0 {
+                changedSBs += 1
+                rowHas = true
+            }
+            if rowHas { changedBands += 1 }
+        }
+        guard changedSBs > 0 else { return true }
+        // When >= 75 % of superblocks changed (e.g. full-screen Photos swipe), one
+        // vectorized full-frame vImage pass beats dozens of fragmented sub-rect calls.
+        if changedSBs * 4 >= sbCols * sbRows * 3 {
+            return converter.convert(bgra: bgra, width: width, height: height, y: yDst, u: uDst, v: vDst)
+        }
+        struct Job: @unchecked Sendable {
+            let converter: I420Converter
+            let bgra: UnsafeRawBufferPointer
+            let width: Int, height: Int, sbCols: Int
+            let plan: UnsafeBufferPointer<UInt8>
+            let yDst: UnsafeMutableRawPointer, uDst: UnsafeMutableRawPointer, vDst: UnsafeMutableRawPointer
+            let failed: UnsafeMutablePointer<UInt8>
+            func run(_ sr: Int) {
+                let rowBase = sr * sbCols
+                let y = sr * 64
+                let rh = min(64, height - y)
+                var sc = 0
+                while sc < sbCols {
+                    guard plan[rowBase + sc] != 0 else { sc += 1; continue }
+                    let sc0 = sc
+                    while sc < sbCols && plan[rowBase + sc] != 0 { sc += 1 }
+                    let x = sc0 * 64
+                    let rw = min(sc * 64, width) - x
+                    if !converter.convertRect(bgra: bgra, frameWidth: width, frameHeight: height,
+                                              x: x, y: y, rectWidth: rw, rectHeight: rh,
+                                              yDst: yDst, uDst: uDst, vDst: vDst) {
+                        failed.pointee = 1
+                        return
+                    }
+                }
+            }
+        }
+        var failedFlag: UInt8 = 0
+        plan.withUnsafeBufferPointer { planBuf in
+            withUnsafeMutablePointer(to: &failedFlag) { failPtr in
+                let job = Job(converter: converter, bgra: bgra, width: width, height: height,
+                              sbCols: sbCols, plan: planBuf, yDst: yDst, uDst: uDst, vDst: vDst,
+                              failed: failPtr)
+                if changedBands >= 4 {
+                    DispatchQueue.concurrentPerform(iterations: sbRows) { job.run($0) }
+                } else {
+                    for sr in 0..<sbRows { job.run(sr) }
+                }
+            }
+        }
+        return failedFlag == 0
+    }
+
     /// Each plane scaled to its size (vImage's high-quality resampling, Lanczos); nil if vImage fails.
     static func downscale(_ planes: [[UInt8]], from: [(Int, Int)], to: [(Int, Int)]) -> [[UInt8]]? {
         var out: [[UInt8]] = []
@@ -595,6 +752,23 @@ public final class HybridRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
         return out
     }
 
+    static func downscale(pointers: [UnsafeMutableRawPointer], from: [(Int, Int)], to: [(Int, Int)]) -> [[UInt8]]? {
+        var out: [[UInt8]] = []
+        for k in pointers.indices {
+            let (fw, fh) = from[k], (tw, th) = to[k]
+            var d = [UInt8](unsafeUninitializedCapacity: tw * th) { _, n in n = tw * th }
+            let ok = d.withUnsafeMutableBufferPointer { dst in
+                var sb = vImage_Buffer(data: pointers[k], height: vImagePixelCount(fh),
+                                       width: vImagePixelCount(fw), rowBytes: fw)
+                var db = vImage_Buffer(data: dst.baseAddress!, height: vImagePixelCount(th), width: vImagePixelCount(tw), rowBytes: tw)
+                return vImageScale_Planar8(&sb, &db, nil, vImage_Flags(kvImageHighQualityResampling)) == kvImageNoError
+            }
+            guard ok else { return nil }
+            out.append(d)
+        }
+        return out
+    }
+
     /// Reduced frames: a run's pictures between margin measurements (~0.5 s at 60 fps), and the
     /// queue they're measured on (off the engine's).
     static let marginEvery = 30
@@ -604,38 +778,38 @@ public final class HybridRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
     /// the Viewer show it), as mean squared difference: over 8 bands of 64 rows spread down the
     /// picture, each scaled with 16 rows either side so its edges don't count; nil if vImage fails.
     static func halfRoundTripMSE(_ y: [UInt8], width w: Int, height h: Int) -> Double? {
+        y.withUnsafeBufferPointer { halfRoundTripMSE($0, width: w, height: h) }
+    }
+
+    static func halfRoundTripMSE(_ y: UnsafeBufferPointer<UInt8>, width w: Int, height h: Int) -> Double? {
         let bandRows = 64, apron = 16, bands = 8
-        guard w >= 4, h >= bandRows + 2 * apron, y.count == w * h else { return nil }
+        guard w >= 4, h >= bandRows + 2 * apron, y.count == w * h, let yBase = y.baseAddress else { return nil }
         let rows = bandRows + 2 * apron, hw = half(w)
         var small = [UInt8](repeating: 0, count: hw * rows / 2), back = [UInt8](repeating: 0, count: w * rows)
         let flags = vImage_Flags(kvImageHighQualityResampling)
         var sum: UInt64 = 0, count = 0
         for b in 0..<bands {
             let top = (h - rows) * b / max(1, bands - 1) & ~1
-            let ok = y.withUnsafeBufferPointer { src in
-                small.withUnsafeMutableBufferPointer { m in
-                    back.withUnsafeMutableBufferPointer { o in
-                        var s = vImage_Buffer(data: UnsafeMutableRawPointer(mutating: src.baseAddress! + top * w),
-                                              height: vImagePixelCount(rows), width: vImagePixelCount(w), rowBytes: w)
-                        var d = vImage_Buffer(data: m.baseAddress!, height: vImagePixelCount(rows / 2), width: vImagePixelCount(hw), rowBytes: hw)
-                        var u = vImage_Buffer(data: o.baseAddress!, height: vImagePixelCount(rows), width: vImagePixelCount(w), rowBytes: w)
-                        return vImageScale_Planar8(&s, &d, nil, flags) == kvImageNoError && vImageScale_Planar8(&d, &u, nil, flags) == kvImageNoError
-                    }
+            let ok = small.withUnsafeMutableBufferPointer { m in
+                back.withUnsafeMutableBufferPointer { o in
+                    var s = vImage_Buffer(data: UnsafeMutableRawPointer(mutating: yBase + top * w),
+                                          height: vImagePixelCount(rows), width: vImagePixelCount(w), rowBytes: w)
+                    var d = vImage_Buffer(data: m.baseAddress!, height: vImagePixelCount(rows / 2), width: vImagePixelCount(hw), rowBytes: hw)
+                    var u = vImage_Buffer(data: o.baseAddress!, height: vImagePixelCount(rows), width: vImagePixelCount(w), rowBytes: w)
+                    return vImageScale_Planar8(&s, &d, nil, flags) == kvImageNoError && vImageScale_Planar8(&d, &u, nil, flags) == kvImageNoError
                 }
             }
             guard ok else { return nil }
-            y.withUnsafeBufferPointer { a in
-                back.withUnsafeBufferPointer { o in
-                    for r in apron..<(apron + bandRows) {
-                        var row: UInt32 = 0
-                        let src = a.baseAddress! + (top + r) * w, got = o.baseAddress! + r * w
-                        for c in 0..<w {
-                            let e = Int32(src[c]) - Int32(got[c])
-                            row &+= UInt32(e * e)
-                        }
-                        sum &+= UInt64(row)
-                        count += w
+            back.withUnsafeBufferPointer { o in
+                for r in apron..<(apron + bandRows) {
+                    var row: UInt32 = 0
+                    let src = yBase + (top + r) * w, got = o.baseAddress! + r * w
+                    for c in 0..<w {
+                        let e = Int32(src[c]) - Int32(got[c])
+                        row &+= UInt32(e * e)
                     }
+                    sum &+= UInt64(row)
+                    count += w
                 }
             }
         }
@@ -719,8 +893,58 @@ public final class HybridRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
         /// (`trimWhenIdle`): a stream leaves its pictures' buffers in it (the analysis cache, the
         /// source pools, the filters' planes: about a gigabyte at 5K), which a Host between
         /// sessions shouldn't keep.
+        /// Thread-safe LIFO pool of shared `MTLBuffer` triples for zero-copy I420 conversion
+        /// and zero-upload binding into `AV1MetalEncoder`.
+        final class PlanePool: @unchecked Sendable {
+            struct Slot {
+                let yBuf: any MTLBuffer
+                let uBuf: any MTLBuffer
+                let vBuf: any MTLBuffer
+                let heldID: UInt64
+            }
+            private let lock = NSLock()
+            private var slots: [Slot] = []
+            private var geom = (yLen: 0, uLen: 0, vLen: 0)
+            private static let maxSlots = 8
+
+            func take(device: any MTLDevice, yLen: Int, uLen: Int, vLen: Int) -> Slot? {
+                let popped: Slot? = lock.withLock {
+                    if geom.yLen != yLen || geom.uLen != uLen || geom.vLen != vLen {
+                        slots.removeAll(keepingCapacity: true)
+                        geom = (yLen, uLen, vLen)
+                        return nil
+                    }
+                    return slots.popLast()
+                }
+                if let popped { return popped }
+                let opts: MTLResourceOptions = [.storageModeShared, .hazardTrackingModeUntracked]
+                guard let yb = device.makeBuffer(length: max(16, yLen), options: opts),
+                      let ub = device.makeBuffer(length: max(16, uLen), options: opts),
+                      let vb = device.makeBuffer(length: max(16, vLen), options: opts)
+                else { return nil }
+                return Slot(yBuf: yb, uBuf: ub, vBuf: vb, heldID: 0)
+            }
+
+            func put(yBuf: any MTLBuffer, uBuf: any MTLBuffer, vBuf: any MTLBuffer,
+                     yLen: Int, uLen: Int, vLen: Int, heldID: UInt64) {
+                lock.withLock {
+                    guard geom.yLen == yLen && geom.uLen == uLen && geom.vLen == vLen,
+                          slots.count < Self.maxSlots else { return }
+                    slots.append(Slot(yBuf: yBuf, uBuf: uBuf, vBuf: vBuf, heldID: heldID))
+                }
+            }
+
+            func clear() {
+                lock.withLock {
+                    slots.removeAll()
+                    geom = (0, 0, 0)
+                }
+            }
+        }
+
         private(set) var encoder: AV1HybridEncoder
         let device: any MTLDevice
+        let planePool = PlanePool()
         let control = DispatchQueue(label: "glassact.hybrid.control", qos: .userInteractive)
         /// The control queue's: whether a stream is under way, and whose.
         var streaming = false
@@ -767,6 +991,7 @@ public final class HybridRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
                         trimming = false
                         guard let fresh, !streaming, streams == started else { return }
                         encoder = fresh
+                        planePool.clear()
                         trims += 1
                         clearRememberedEffort()
                     }
