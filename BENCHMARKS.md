@@ -191,6 +191,8 @@ the numbers and the reasoning.
 | Session tile cache (P3b, 0x07) | kept | typing 159 → 134.6 KB/s; 67 % of changed scroll tiles are repeats | [entry](#p3b--session-tile-cache-opcode-0x07-2026-08-05) |
 | Try CACHE REF before DELTA | kept | −1.7 % bytes; REFs 16k → 50k | [entry](#cache-ref-now-beats-delta-2026-09-27) |
 | Hash-pinned DELTA records (P2′, 0x0B) | kept | typing 134.6 → 102.7 KB/s, scroll 9.17 → 5.49 MB/s | [entry](#p2--hash-pinned-delta-records-2026-08-06) |
+| Sparsity-gated VP8L on DELTA mode 0 (whole-tile XOR, `effort ≤ 1`, `webpTry == 1`) | kept (zero wire/caps change) | 5K encode replay (M4 Pro): `tabs` **−10.7 % B** (13.10 → 11.70 MB, +5.0 % CPU), `window-open-close` **−10.2 % B** (81.73 → 73.38 MB / −8.35 MB, +7.7 % CPU), `cursor-drag` −1.6 % B (+3.9 % CPU), `maps`/`photos` +1.2 % CPU; CPU-only / Intel proxy: `tabs` **−8.6 % B** (+3.3 % CPU), `cursor-drag` −1.3 % B (+1.6 % CPU); all 5K faulted goldens byte-exact | [entry](#sparsity-gated-vp8l-on-delta-mode-0-whole-tile-xor-and-ziv-prefix-dictionary-survey-2026-12-11) |
+| Ziv prefix-dictionary DELTA (`shadow` as LZ77 prefix: `dict-lz4`, `dict-lz4-hc`, `dict-px-huff`) | measured, deferred (needs new DELTA mode + caps bit) | warm-session `HostEngine` + video (post-SCROLL/CACHE/dissolve, 7 5K traces): `dict-px-huff` saves **−29.1 %** steady tile bytes on `ide` post-dissolve settle (83 % tile wins), −9.5 % (−40.3 MB) `photos`, −8.5 % `scroll-win`, −8.2 % `tabs`, −7.4 % `typing-cc`, −6.7 % `maps` (~95–153 µs enc / ~28–39 µs dec in Swift); bare `dict-lz4` (4–14 µs) saves −10.5 % `ide` / −6.0 % `photos` but only −0.5 to −1.4 % on text/UI | [entry](#sparsity-gated-vp8l-on-delta-mode-0-whole-tile-xor-and-ziv-prefix-dictionary-survey-2026-12-11) |
 | DELTA_NACK: NACK received-but-unapplied records | kept | photos loop: 18–47 divergent tiles → byte-identical | [entry](#delta_nack--the-first-real-divergence-found-and-fixed-2026-08-07) |
 | Verified scroll promotion (SCROLL_ACK digest) | kept | closes the last optimistic-belief hole; honest digests never false-fire | [entry](#p6d--region-formation-for-paging--verified-scroll-promotion-2026-08-07) |
 | Timeout sends tiles cold (`ackedHash = 0`) | kept | the first typing golden failed with 1 divergent tile without it | [entry](#golden-divergence-baselines-replay---mode-loop---golden-standard-faults-seeds-13-2026-08-05) |
@@ -417,6 +419,51 @@ answered; each result stays in the log.
 Newest first. Entries keep the names and numbers of their day: a later
 entry may supersede an earlier one, and the decisions table above says
 which.
+
+### Sparsity-gated VP8L on DELTA mode 0 (whole-tile XOR) and Ziv prefix-dictionary survey (2026-12-11)
+
+Investigated temporal tile-delta compression beyond current `DELTA` mode 0 (whole-tile XOR with `LZ4`/`LZBITMAP`) and mode 1 (absolute changed-bbox sub-rect with `RAW`/`LZ4`/`LZBITMAP`/`VP8L`).
+
+**1. Kept — sparsity-gated `Opcode.webpl` on `DELTA` mode 0 (zero wire/caps change):**
+
+`DeltaPayload.parse` (`InnerOpcode.isValid`) and `ViewerEngine.applyDelta` (`decodeInner`) have always decoded `DELTA` mode 0 with inner `Opcode.webpl` (and both `RustWebP` and legacy `WebPDecodeBGRAInto` preserve exact RGB when opaque BGRA pixels XOR to `alpha = 0x00`), but `HostEngine+Encode.tryDelta` only tried `LZ4` and `LZBITMAP` on whole-tile XOR. On sparse, non-rectangular, or translucent overlays (cursors + drop shadows, window open/close animations, scattered tab highlights), sub-rect's bounding box drags in unchanged textured background while LZ4 struggles on anti-aliased XOR residuals; `exact = 1` VP8L compresses the zero-heavy XOR tightly.
+
+**Gate (`HostEngine+Encode.swift`, single-file change, zero new buffers / `INV-7`):**
+- Runs only on CPU-VP8L-probed tiles (`webpTry[q] == 1` — `≤ 320` tiles on Intel/CPU-only and `< 768` on Apple silicon since `≥ 768` full tiles offload to Metal with `webpTry == 2`), evaluated after Candidate 1 (sub-rect) so `targetLen = min(bestLen, total0Cheap, total1)` is known.
+- Requires `targetLen > 96`, cheap XOR compression `< tightLen / 2` and `< targetLen * 3`, `changedPx ≤ 75 %` of the tile, and either a sparse bounding box (`changedPx / subPx ≤ 2/3`) or cheap XOR beating cheap sub-rect (`innerLen0 < subCheapLen`, catching translucent shadows/tints).
+- Encodes at `effort = min(vp8lEffort, 1)` to keep per-tile CPU low on small ticks without losing bytes.
+- **Rejected alternatives measured during tuning:**
+  - Sharing `ctx.webpSubPixelBudget` on bursts (`> 320` tiles) starved sub-rect VP8L on CPU-only `cursor-drag` (`65.49 → 75.06 MB`, +14.6 % regression).
+  - Adding a dedicated burst `webpXorPixelBudget` (32 tiles/worker) lifted `window-open-close` to `72.16 MB` (−11.7 %) but added +10.9 % CPU on `maps` (`175.43 → 194.54 s`) on 1,500-tile panning bursts.
+  - Gating purely on `webpTry[q] == 1` keeps the full `window-open-close` medium-burst win (`< 768` tiles on Apple silicon) while skipping `≥ 768`-tile Metal bursts (`maps`/`photos`) and Intel `> 320`-tile bursts completely.
+
+**Before / after (`glassact-bench replay --mode encode`, Apple M4 Pro, Release, 5120×2880 `.scap` traces):**
+
+| trace | steady bytes before | steady bytes after | byte Δ | encode CPU before | encode CPU after | CPU Δ | batch p95 before → after |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `tabs` | 13.10 MB | **11.70 MB** | **−10.7 %** (−1.40 MB) | 9.23 s | 9.69 s | +5.0 % | 2.59 → 2.93 ms |
+| `window-open-close` | 81.73 MB | **73.38 MB** | **−10.2 %** (−8.35 MB) | 28.03 s | 30.19 s | +7.7 % | 23.24 → 24.44 ms |
+| `cursor-drag` | 57.10 MB | **56.20 MB** | **−1.6 %** (−0.90 MB) | 13.38 s | 13.90 s | +3.9 % | 28.61 → 29.79 ms |
+| `typing-cc` | 68.7 KB | **68.0 KB** | **−1.0 %** | 2.11 s | 2.13 s | +0.9 % | 1.77 → 1.97 ms |
+| `scroll-win` | 59.92 MB | **59.67 MB** | **−0.4 %** | 16.93 s | 17.81 s | +5.2 % | 38.27 → 40.51 ms |
+| `ide` | 31.74 MB | **31.69 MB** | **−0.2 %** | 12.00 s | 12.65 s | +5.4 % | 9.64 → 10.60 ms |
+| `maps` | 1389.53 MB | **1387.65 MB** | **−0.1 %** (−1.88 MB) | 175.43 s | 177.47 s | +1.2 % | 57.29 → 62.02 ms |
+| `photos` | 1569.04 MB | **1567.94 MB** | **−0.1 %** (−1.10 MB) | 57.00 s | 57.68 s | +1.2 % | 55.38 → 60.74 ms |
+| `tabs` (`GLASSACT_NO_METAL_WEBP=1`) | 14.31 MB | **13.08 MB** | **−8.6 %** (−1.23 MB) | 12.26 s | 12.66 s | +3.3 % | 2.64 → 2.88 ms |
+| `cursor-drag` (`GLASSACT_NO_METAL_WEBP=1`) | 65.49 MB | **64.62 MB** | **−1.3 %** (−0.87 MB) | 16.41 s | 16.68 s | +1.6 % | 28.84 → 31.29 ms |
+| `scroll-win` (`GLASSACT_NO_METAL_WEBP=1`) | 60.14 MB | **59.56 MB** | **−1.0 %** | 23.43 s | 23.84 s | +1.7 % | 31.18 → 31.69 ms |
+| `photos` (`GLASSACT_NO_METAL_WEBP=1`) | 1619.98 MB | 1621.86 MB | +0.1 % | 117.45 s | 118.77 s | +1.1 % | 76.98 → 83.36 ms |
+
+Standard faulted goldens (`--mode loop --drop 5 --dup 1 --reorder 10 --latency 20-80 --golden`): `typing-cc` (7.67 MB), `tabs` (11.81 MB), `window-open-close` (37.19 MB), and `cursor-drag` (32.95 MB) all settled byte-identical (`INV-7` allocation checks unchanged).
+
+**2. Companion survey — LWW-safe Ziv prefix-dictionary `DELTA` (measured, deferred):**
+
+Also benchmarked pre-seeding an LZ77 sliding window with the Viewer's ACKed `shadow` tile (hash-pinned via `DELTA`'s existing `baseHash`) inside warm-session `HostEngine` + `ViewerEngine` (after `SCROLL`, `CACHE REF`, Metal VP8L, and video-region dissolve settles, 100 % bit-exact round-trip verified on every tile; prototype bench command removed before landing):
+- **Why it survives `SCROLL` + video:** while a video region covers a scroll (e.g. scrolling code in `ide`), `SCROLL` doesn't run. When motion stops and the region dissolves, post-dissolve lossless settle compares shifted text/UI against the pre-video `shadow` tile — where XOR/sub-rect fail and fall back to intra VP8L, whereas prefix-dict LZ77 matches shifted scanlines straight out of `shadow`.
+- **Warm-session `--video` steady tile-datagram byte savings (300 f, `photos` 120 f):**
+  - `dict-px-huff` (pixel-aligned LZ77 + SubtractGreen + 64-entry Color Cache + canonical Huffman, ~95–153 µs enc / ~28–39 µs dec in Swift): `ide` **−29.1 %** (83 % tile wins), `photos` **−9.5 %** (−40.3 MB), `scroll-win` **−8.5 %**, `tabs` **−8.2 %**, `typing-cc` **−7.4 %**, `maps` **−6.7 %**, `cursor-drag` **−6.1 %**.
+  - Bare byte-level `dict-lz4` (4–14 µs enc / 6–10 µs dec) / `dict-lz4-hc` (10–36 µs): `ide` **−10.5 % / −12.7 %**, `photos` **−6.0 % / −6.2 %** (−25.4 MB), but only −0.5 to −1.8 % on text/UI (`typing-cc`, `tabs`, `maps`, `cursor-drag`) where intra VP8L already uses Huffman + color cache.
+- Deferred for now because shipping a prefix-dict `DELTA` mode requires a new `DELTA` mode + caps bit (and careful measurement of `CACHE STORE` interaction); `delta-xor-vp8l` captures the zero-wire-change half immediately.
 
 ### Host network XPC boundary: event-driven drain stats and single-copy datagram batching (2026-12-08)
 

@@ -1071,6 +1071,11 @@ paint. They blit without advancing `tileSeq` and are never ACKed.
 **DELTA:**
 - The base must be ACKed with nothing in flight, and the payload carries the
   base hash.
+- Two modes compete against full-tile encodings: mode 0 (whole-tile XOR:
+  LZ4, LZBITMAP when not probing VP8L, and sparsity-/compressibility-gated
+  VP8L at effort ≤ 1 on CPU-VP8L-probed tiles) and mode 1 (absolute
+  changed-bbox sub-rect: RAW, LZ4, LZBITMAP, budgeted VP8L). Both modes use
+  `exact = 1` VP8L so opaque XOR pixels (`alpha = 0`) preserve exact RGB.
 - The viewer hashes its tile. On a mismatch it drops the record and sends
   DELTA_NACK.
 - The host's `repairAfterDeltaNack` zeroes `ackedHash` and clears the slot

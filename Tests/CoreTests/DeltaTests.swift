@@ -180,4 +180,138 @@ import GlassActTestSupport
         #expect(h.canvasMatchesFrame(), "seed \(seed): byte-exact with deltas under faults")
         #expect(h.viewer.stats.deltaBaseMisses == 0, "seed \(seed): quiescent discipline must hold")
     }
+
+    /// A sparse, non-rectangular edit over textured opaque pixels selects
+    /// `DELTA mode 0 (whole-tile XOR) + Opcode.webpl` and round-trips byte-exact.
+    /// Opaque BGRA pixels XOR to `alpha = 0x00`, so this pins `exact = 1` RGB
+    /// preservation across `RustWebPEncoder` → wire → `ViewerEngine.applyDelta`.
+    @Test func sparseOverlayUsesXorWebplAndRoundTripsExact() {
+        var rng = SplitMix64(seed: 1005)
+        let (host, capture) = makeRunningHost(width: 128, height: 64, deltas: true)
+        let (viewer, _) = makeRunningViewer(width: 128, height: 64)
+        var frame = TestFrame(width: 128, height: 64)
+        // High-entropy opaque background so intra / sub-rect codecs must carry
+        // complex background pixels across any large bounding box.
+        for py in 0..<64 {
+            for px in 0..<128 {
+                let o = (py * 128 + px) * 4
+                let r = rng.next()
+                frame.bytes[o] = UInt8(truncatingIfNeeded: r)
+                frame.bytes[o + 1] = UInt8(truncatingIfNeeded: r >> 8)
+                frame.bytes[o + 2] = UInt8(truncatingIfNeeded: r >> 16)
+                frame.bytes[o + 3] = 0xFF
+            }
+        }
+        frame.encode(host: host, nowUS: 10_000)
+        for d in capture.sentDatagrams { viewer.handleDatagram(d, nowUS: 10_000) }
+        for ack in fullAcks(for: capture.sentDatagrams) { host.handleControl(ack, nowUS: 20_000) }
+
+        // Diagonal smooth anti-aliased stroke across tile 0 ([4..60] × [4..60]):
+        // bbox covers ~3,249 px while only ~520 px actually change (sparse),
+        // and the smooth XOR gradient compresses much tighter in VP8L than LZ4.
+        let before = capture.sentDatagrams.count
+        for py in 4..<60 {
+            for px in 4..<60 where abs(px - py) <= 4 {
+                let o = (py * 128 + px) * 4
+                let delta = UInt8((px + py) & 0x1F) &+ 1
+                frame.bytes[o] ^= delta
+                frame.bytes[o + 1] ^= delta &+ 3
+                frame.bytes[o + 2] ^= delta &+ 7
+                // alpha stays 0xFF ⇒ XOR alpha == 0x00 everywhere
+            }
+        }
+        frame.encode(host: host, nowUS: 40_000)
+        let sent = Array(capture.sentDatagrams[before...])
+        #expect(!sent.isEmpty)
+
+        var sawXorWebpl = false
+        for d in sent {
+            viewer.handleDatagram(d, nowUS: 40_000)
+            _ = d.withUnsafeBytes { raw in
+                Datagram.parse(raw) { _, rec in
+                    if rec.tileIdx == 0 && rec.opcode == Opcode.delta && rec.fragCnt == 1,
+                       let delta = DeltaPayload.parse(rec.payload, tileWidth: 64, tileHeight: 64),
+                       delta.mode == 0 && delta.innerOpcode == Opcode.webpl {
+                        sawXorWebpl = true
+                    }
+                }
+            }
+        }
+        #expect(sawXorWebpl, "sparse diagonal edit over textured base must pick DELTA mode 0 + WEBPL")
+        #expect(viewer.stats.deltasApplied == 1)
+        #expect(viewer.stats.deltaBaseMisses == 0)
+
+        var expectedTile0 = [UInt8](repeating: 0, count: 64 * 64 * 4)
+        for row in 0..<64 {
+            let srcStart = row * 128 * 4
+            expectedTile0.replaceSubrange((row * 64 * 4)..<((row + 1) * 64 * 4),
+                                          with: frame.bytes[srcStart..<(srcStart + 64 * 4)])
+        }
+        #expect(canvasTile(viewer, 0) == expectedTile0,
+                "DELTA mode 0 + WEBPL must preserve exact RGB when XOR alpha == 0")
+    }
+
+    /// `DELTA mode 0 + Opcode.webpl` also preserves non-zero alpha XOR changes
+    /// alongside zero-alpha opaque XOR pixels.
+    @Test func translucentAlphaXorWebplPreservesAllChannels() {
+        var rng = SplitMix64(seed: 1006)
+        let (host, capture) = makeRunningHost(width: 128, height: 64, deltas: true)
+        let (viewer, _) = makeRunningViewer(width: 128, height: 64)
+        var frame = TestFrame(width: 128, height: 64)
+        // Structured high-detail background with varying alpha (VP8L beats RAW
+        // on frame 0 so positional routing keeps VP8L enabled, while a large
+        // sub-rect bbox still carries complex background pixels).
+        for py in 0..<64 {
+            for px in 0..<128 {
+                let o = (py * 128 + px) * 4
+                let r = rng.next()
+                frame.bytes[o] = UInt8((px &* 7 &+ py &* 13) & 0x7F) ^ UInt8(r & 0x1F)
+                frame.bytes[o + 1] = UInt8((px &* 11 ^ py &* 5) & 0x7F) ^ UInt8((r >> 8) & 0x1F)
+                frame.bytes[o + 2] = UInt8((px &* 3 &+ py &* 17) & 0x7F) ^ UInt8((r >> 16) & 0x1F)
+                frame.bytes[o + 3] = (py & 1 == 0) ? 0xFF : UInt8(0x80 | ((px &* 5) & 0x7F))
+            }
+        }
+        frame.encode(host: host, nowUS: 10_000)
+        for d in capture.sentDatagrams { viewer.handleDatagram(d, nowUS: 10_000) }
+        for ack in fullAcks(for: capture.sentDatagrams) { host.handleControl(ack, nowUS: 20_000) }
+
+        let before = capture.sentDatagrams.count
+        for py in 4..<60 {
+            for px in 4..<60 where abs(px - py) <= 4 {
+                let o = (py * 128 + px) * 4
+                let delta = UInt8((px + py) & 0x1F) &+ 1
+                frame.bytes[o] ^= delta
+                frame.bytes[o + 1] ^= delta &+ 5
+                frame.bytes[o + 2] ^= delta &+ 9
+                // Mix zero-alpha XOR and varying non-zero alpha XOR in the same tile.
+                frame.bytes[o + 3] ^= (px & 1 == 0) ? 0x00 : (delta &+ 0x40)
+            }
+        }
+        frame.encode(host: host, nowUS: 40_000)
+        let sent = Array(capture.sentDatagrams[before...])
+        var sawXorWebpl = false
+        for d in sent {
+            viewer.handleDatagram(d, nowUS: 40_000)
+            _ = d.withUnsafeBytes { raw in
+                Datagram.parse(raw) { _, rec in
+                    if rec.tileIdx == 0 && rec.opcode == Opcode.delta && rec.fragCnt == 1,
+                       let delta = DeltaPayload.parse(rec.payload, tileWidth: 64, tileHeight: 64),
+                       delta.mode == 0 && delta.innerOpcode == Opcode.webpl {
+                        sawXorWebpl = true
+                    }
+                }
+            }
+        }
+        #expect(sawXorWebpl, "sparse translucent edit over noisy base must pick DELTA mode 0 + WEBPL")
+        #expect(viewer.stats.deltasApplied == 1)
+
+        var expectedTile0 = [UInt8](repeating: 0, count: 64 * 64 * 4)
+        for row in 0..<64 {
+            let srcStart = row * 128 * 4
+            expectedTile0.replaceSubrange((row * 64 * 4)..<((row + 1) * 64 * 4),
+                                          with: frame.bytes[srcStart..<(srcStart + 64 * 4)])
+        }
+        #expect(canvasTile(viewer, 0) == expectedTile0,
+                "DELTA mode 0 + WEBPL must preserve all four BGRA channels bit-exact")
+    }
 }
