@@ -192,7 +192,8 @@ the numbers and the reasoning.
 | Try CACHE REF before DELTA | kept | −1.7 % bytes; REFs 16k → 50k | [entry](#cache-ref-now-beats-delta-2026-09-27) |
 | Hash-pinned DELTA records (P2′, 0x0B) | kept | typing 134.6 → 102.7 KB/s, scroll 9.17 → 5.49 MB/s | [entry](#p2--hash-pinned-delta-records-2026-08-06) |
 | Sparsity-gated VP8L on DELTA mode 0 (whole-tile XOR, `effort ≤ 1`, `webpTry == 1`) | kept (zero wire/caps change) | 5K encode replay (M4 Pro): `tabs` **−10.7 % B** (13.10 → 11.70 MB, +5.0 % CPU), `window-open-close` **−10.2 % B** (81.73 → 73.38 MB / −8.35 MB, +7.7 % CPU), `cursor-drag` −1.6 % B (+3.9 % CPU), `maps`/`photos` +1.2 % CPU; CPU-only / Intel proxy: `tabs` **−8.6 % B** (+3.3 % CPU), `cursor-drag` −1.3 % B (+1.6 % CPU); all 5K faulted goldens byte-exact | [entry](#sparsity-gated-vp8l-on-delta-mode-0-whole-tile-xor-and-ziv-prefix-dictionary-survey-2026-12-11) |
-| Ziv prefix-dictionary DELTA (`shadow` as LZ77 prefix: `dict-lz4`, `dict-lz4-hc`, `dict-px-huff`) | measured, deferred (needs new DELTA mode + caps bit) | warm-session `HostEngine` + video (post-SCROLL/CACHE/dissolve, 7 5K traces): `dict-px-huff` saves **−29.1 %** steady tile bytes on `ide` post-dissolve settle (83 % tile wins), −9.5 % (−40.3 MB) `photos`, −8.5 % `scroll-win`, −8.2 % `tabs`, −7.4 % `typing-cc`, −6.7 % `maps` (~95–153 µs enc / ~28–39 µs dec in Swift); bare `dict-lz4` (4–14 µs) saves −10.5 % `ide` / −6.0 % `photos` but only −0.5 to −1.4 % on text/UI | [entry](#sparsity-gated-vp8l-on-delta-mode-0-whole-tile-xor-and-ziv-prefix-dictionary-survey-2026-12-11) |
+| Ziv prefix-dictionary DELTA (`shadow` as LZ77 prefix: `dict-lz4`, `dict-lz4-hc`, `dict-px-huff`) | measured, superseded by `DELTA mode 2` Metal+Rust prototype below | warm-session `HostEngine` + video (post-SCROLL/CACHE/dissolve, 7 5K traces): `dict-px-huff` saves **−29.1 %** steady tile bytes on `ide` post-dissolve settle (83 % tile wins), −9.5 % (−40.3 MB) `photos`, −8.5 % `scroll-win`, −8.2 % `tabs`, −7.4 % `typing-cc`, −6.7 % `maps` (~95–153 µs enc / ~28–39 µs dec in Swift); bare `dict-lz4` (4–14 µs) saves −10.5 % `ide` / −6.0 % `photos` but only −0.5 to −1.4 % on text/UI | [entry](#sparsity-gated-vp8l-on-delta-mode-0-whole-tile-xor-and-ziv-prefix-dictionary-survey-2026-12-11) |
+| `DELTA mode 2`: Metal GPU + `rust/webp` prefix-seeded VP8L (`WireCaps.deltaPrefixDict`) | rejected (revisit only for video-off / lossless-only mode) | 5K GPU micro-bench (3,600 tiles, 6 px shift): **19.3 → 32.7 ms** (+3.7 µs/tile), **−94.7 % B**, bit-exact; 5K tile-only faulted loop (`gpu+cpu`): `cursor-drag` **−16.9 %** tile B (−8.3 % host CPU), `window-open-close` **−14.2 %**, `scroll-win` −3.6 %; 5K encode: `cursor-drag` −7.5 % (+5.0 % CPU), `photos` −2.0 % (−31.6 MB, +1.7 % CPU `gpu-only`); 2 Mbit/s `scroll-win` unchanged (4.83 MB / 28.25 s); shipping `--video vt` denominator + overlap with PR #246 don't justify ~2,200 LOC dual-encoder + permanent caps bit | [entry](#delta-mode-2-metal-gpu--rust-prefix-seeded-vp8l-prototype-2026-12-11) |
 | DELTA_NACK: NACK received-but-unapplied records | kept | photos loop: 18–47 divergent tiles → byte-identical | [entry](#delta_nack--the-first-real-divergence-found-and-fixed-2026-08-07) |
 | Verified scroll promotion (SCROLL_ACK digest) | kept | closes the last optimistic-belief hole; honest digests never false-fire | [entry](#p6d--region-formation-for-paging--verified-scroll-promotion-2026-08-07) |
 | Timeout sends tiles cold (`ackedHash = 0`) | kept | the first typing golden failed with 1 divergent tile without it | [entry](#golden-divergence-baselines-replay---mode-loop---golden-standard-faults-seeds-13-2026-08-05) |
@@ -419,6 +420,43 @@ answered; each result stays in the log.
 Newest first. Entries keep the names and numbers of their day: a later
 entry may supersede an earlier one, and the decisions table above says
 which.
+
+### DELTA mode 2: Metal GPU + Rust prefix-seeded VP8L prototype (2026-12-11)
+
+Prototyped and benchmarked the full end-to-end **Ziv prefix-dictionary `DELTA` (`DELTA mode 2`)** across `rust/webp` (CPU encoder + `INV-6`-checked `#![forbid(unsafe_code)]` decoder), `MetalVP8LTileEncoder` (3 MSL 3.1 compute passes appended to the same `MTLCommandBuffer` after intra VP8L, zero-copy `frame` + zero-copy `shadow`, zero extra TG SRAM `≤ 4,664 B` by packing 13-bit pos `0..8191` + 3-bit tag into the existing `ushort ht0/ht1[1024]`), `HostEngine`, and `ViewerEngine` behind an additive `WireCaps.deltaPrefixDict = 1 << 14`. Headerless bitstream (1-bit `sub_green` + color-cache + 5 RFC 9649 Huffman tables + single-group LZ77 over `[shadow, cur]` with `plane_code == 1` mapped to co-located `dist == N`), saving 25 B/tile over RIFF+VP8L.
+
+**5K Metal GPU micro-benchmark (`MetalVP8LTileEncoderTests`, M4 Pro, 3,600 64×64 tiles shifted 6 px, zero-copy `frame` + `shadow`):**
+- Intra GPU VP8L: `19.3 ms` (`5.67 MB`).
+- Intra + `DELTA mode 2` GPU VP8L: `32.7 ms` (`303 KB`, **−94.7 % bytes**, **+13.4 ms / 3.7 µs per tile** on GPU), 100 % bit-exact GPU → `RustWebPDecoder.decodePrefixDict` parity across shifted, sparse, and `alpha == 0` exact-RGB tiles (plus 700 fuzz cases).
+
+**Two tuning lessons recorded before dropping the prototype:**
+1. **`CACHE STORE` protection is mandatory:** an initial 6.25 % (`max(len >> 4, 24)`) margin over intra tiles let marginal mode-2 wins skip `CACHE STORE`, regressing repeat-visit tile-only faulted loops (`tabs` +3.0 %, `window-open-close` +2.11 MB vs `gpu-only`). Requiring **≥ 25 % savings (`≥ 48 B`)** to replace an intra tile (while keeping strict `< deltaTotal` over existing `DELTA mode 0/1`) fixed `tabs` (`7.30 → 7.29 MB`) and flipped `window-open-close` to **−14.2 %**.
+2. **Unrelated-tile early-out:** aborting before the serial ColorCache pass and Huffman emit whenever `< 12.5 %` of pixels matched `shadow` (`prefixPx < 512` on GPU, `prefix_px * 8 < total` on CPU) — plus skipping GPU pdict when intra VP8L already hit `≤ 128 B` and running CPU pdict at `effort = 0` — cut `cursor-drag` encode CPU overhead from +13.4 % to +5.0 % and kept Intel/CPU-only overhead to +0.5–3.4 %.
+
+**End-to-end 5K `--mode encode` (M4 Pro, Release, branched off pre-PR-#246 `main`):**
+
+| trace | base steady B / CPU | `gpu-only` (`≥ 768` tiles) | `gpu+cpu` (all VP8L tiles) | Intel/CPU-only proxy (`GLASSACT_NO_METAL_WEBP=1`) |
+|---|---|---|---|---|
+| `cursor-drag` | 57.10 MB / 13.45 s | **54.01 MB (−5.4 %)** / +0.2 % CPU | **52.83 MB (−7.5 %)** / +5.0 % CPU | **−1.3 % B** (65.49 → 64.62 MB) / +2.3 % CPU |
+| `window-open-close`* | 81.73 MB / 28.40 s | 81.00 MB (−0.9 %) / +0.5 % CPU | **73.96 MB (−9.5 %)** / +10.3 % CPU | **−2.7 % B** (84.82 → 82.56 MB) / +2.2 % CPU |
+| `tabs`* | 13.10 MB / 9.49 s | 13.01 MB (−0.7 %) / +0.6 % CPU | **11.93 MB (−8.9 %)** / +6.6 % CPU | **−5.3 % B** (14.31 → 13.55 MB) / +1.8 % CPU |
+| `scroll-win` | 59.92 MB / 17.41 s | 59.14 MB (−1.3 %) / +0.7 % CPU | **57.60 MB (−3.9 %)** / +5.5 % CPU | **−2.1 % B** (60.14 → 58.90 MB) / +3.4 % CPU |
+| `ide` | 31.74 MB / 12.37 s | 31.43 MB (−1.0 %) / +1.5 % CPU | **30.70 MB (−3.3 %)** / +5.5 % CPU | **−1.5 % B** (32.51 → 32.03 MB) / +0.5 % CPU |
+| `photos` | 1569.04 MB / 57.50 s | **1537.41 MB (−2.0 %, −31.6 MB)** / +1.7 % CPU | 1545.16 MB (−1.5 %) / +4.0 % CPU | — |
+| `typing-cc` | 68.7 KB / 2.10 s | 68.7 KB (0.0 %) | **66.6 KB (−3.1 %)** / +3.3 % CPU | — |
+
+*\*`window-open-close` and `tabs` gains overlap heavily with PR #246's zero-wire `DELTA mode 0` XOR+VP8L (−10.2 % / −10.7 %).*
+
+**Faulted 5K full-loop goldens (`--mode loop --drop 5 --dup 1 --reorder 10 --latency 20-80 --golden`, tile-only, `gpu+cpu`, all `settled: true` & `canvas byte-identical: true`):**
+- `cursor-drag`: tiles `29.33 → 24.37 MB` (**−16.9 % / −4.96 MB**), host encode `1648.9 → 1512.3 ms` (**−8.3 %**, p95 **−15.9 %**), viewer datagrams `397.0 → 369.5 ms` (**−6.9 %**).
+- `window-open-close`: tiles `33.00 → 28.31 MB` (**−14.2 % / −4.69 MB**), host encode `2047.1 → 2137.5 ms` (+4.4 %, p95 **−3.0 %**), viewer `562.2 → 537.7 ms` (**−4.4 %**).
+- `scroll-win`: tiles `23.42 → 22.57 MB` (**−3.6 %**), host encode +2.5 %, viewer −1.7 %, settle `950 → 600 ms`.
+- `ide`: tiles `7.69 → 7.59 MB` (−1.3 %; `gpu-only` `7.25 MB` / −5.7 %, 7/7 still periods exact), host encode **−22.4 %**, viewer −2.4 %.
+- `tabs`: tiles `7.30 → 7.29 MB` (−0.1 %).
+- **Thin link (`--link-mbit 2`, `scroll-win`):** `4.83 MB` / `28.25 s` unchanged (keyframe + governor/lossy tiles dominate).
+- **Shipping `--video vt` (single-pass cold-start traces):** `ide`, `scroll-win`, `tabs`, `window-open-close` changed by ≤ 10 KB because cold-start video leaves `ackedHash == 0` until the end; in live warm sessions, savings apply only to one-shot post-dissolve settles.
+
+**Verdict — rejected:** Shipping video regions already absorb active motion (`cursor-drag`, `scroll-win`, `photos`, `window-open-close`), and PR #246 captured the static/overlay `tabs` and `window-open-close` tile wins with ~45 LOC and zero wire changes. Carrying ~2,200 LOC of dual CPU+Metal prefix-dict VP8L plus a permanent `WireCaps` bit and non-standard decoder path isn't justified by the incremental post-dissolve savings. Revisit only if Glass Act adds a dedicated lossless-only / video-off mode.
 
 ### Sparsity-gated VP8L on DELTA mode 0 (whole-tile XOR) and Ziv prefix-dictionary survey (2026-12-11)
 
