@@ -67,6 +67,48 @@ public final class I420Converter {
         return vImageConvert_ARGB8888To420Yp8_Cb8_Cr8(&src, &yp, &cb, &cr, &conversion, &permuteMap,
                                                       vImage_Flags(kvImageNoFlags)) == kvImageNoError
     }
+
+    /// Converts an even-aligned sub-rect `(x, y, rectWidth, rectHeight)` of a tightly packed
+    /// `frameWidth × frameHeight` BGRA picture into the corresponding sub-rect of tightly packed
+    /// I420 planes (`Y` stride `frameWidth`, `U`/`V` stride `frameWidth / 2`).
+    /// Safe to invoke concurrently across disjoint sub-rects: reads immutable `conversion` and
+    /// `permuteMap` with `kvImageDoNotTile`.
+    public func convertRect(bgra: UnsafeRawBufferPointer, frameWidth: Int, frameHeight: Int,
+                            x: Int, y: Int, rectWidth: Int, rectHeight: Int,
+                            yDst: UnsafeMutableRawPointer, uDst: UnsafeMutableRawPointer,
+                            vDst: UnsafeMutableRawPointer) -> Bool {
+        guard frameWidth > 0, frameHeight > 0, (frameWidth & 1) == 0, (frameHeight & 1) == 0,
+              (x & 1) == 0, (y & 1) == 0, (rectWidth & 1) == 0, (rectHeight & 1) == 0,
+              rectWidth > 0, rectHeight > 0,
+              x >= 0, y >= 0, x + rectWidth <= frameWidth, y + rectHeight <= frameHeight,
+              bgra.count >= frameWidth * frameHeight * 4
+        else { return false }
+        let cw = frameWidth / 2
+        var src = vImage_Buffer(
+            data: UnsafeMutableRawPointer(mutating: bgra.baseAddress!.advanced(by: (y * frameWidth + x) * 4)),
+            height: vImagePixelCount(rectHeight), width: vImagePixelCount(rectWidth),
+            rowBytes: frameWidth * 4)
+        var yp = vImage_Buffer(
+            data: yDst.advanced(by: y * frameWidth + x),
+            height: vImagePixelCount(rectHeight), width: vImagePixelCount(rectWidth),
+            rowBytes: frameWidth)
+        var cb = vImage_Buffer(
+            data: uDst.advanced(by: (y / 2) * cw + (x / 2)),
+            height: vImagePixelCount(rectHeight / 2), width: vImagePixelCount(rectWidth / 2),
+            rowBytes: cw)
+        var cr = vImage_Buffer(
+            data: vDst.advanced(by: (y / 2) * cw + (x / 2)),
+            height: vImagePixelCount(rectHeight / 2), width: vImagePixelCount(rectWidth / 2),
+            rowBytes: cw)
+        return withUnsafePointer(to: conversion) { conv in
+            permuteMap.withUnsafeBufferPointer { map in
+                vImageConvert_ARGB8888To420Yp8_Cb8_Cr8(
+                    &src, &yp, &cb, &cr, conv, map.baseAddress!,
+                    vImage_Flags(kvImageDoNotTile)
+                ) == kvImageNoError
+            }
+        }
+    }
 }
 
 /// ISO/IEC 14496-15 `av1C` configuration record: what VIDEO_START carries

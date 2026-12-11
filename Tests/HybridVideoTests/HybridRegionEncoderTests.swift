@@ -183,4 +183,106 @@ struct HybridRegionEncoderTests {
             #expect(decoder.decode(frames[i].data, sync: frames[i].sync) { _, _ in }, "frame \(i) doesn't decode from the restart")
         }
     }
+
+    /// Exercises `PlanePool` recycling, incremental `I420Converter.convertRect` over partial
+    /// `changed` superblock masks (plus `changed: nil` full-frame fallback), and zero-copy
+    /// `PooledPlanes` handoff into `AV1MetalEncoder` on both 64×64-aligned (`640×384`) and
+    /// non-aligned (`334×202`) regions, verifying decoded luma matches the converted BGRA frames.
+    @Test func pooledIncrementalConversionMatchesConvertedFrames() throws {
+        let converter = try #require(I420Converter(.bt709Full))
+        for (width, height) in [(640, 384), (334, 202)] {
+            let engine = Engine()
+            let encoder = HybridRegionEncoder(callbackQueue: engine.queue)
+            encoder.fixedQindex = 24
+            let started = engine.queue.sync {
+                encoder.start(width: width, height: height) { data, sync, config in
+                    engine.frames.append((data, sync, config))
+                    engine.delivered.signal()
+                }
+            }
+            try #require(started)
+
+            let sbCols = (width + 63) / 64, sbRows = (height + 63) / 64
+            var cur = Self.picture(0, width: width, height: height)
+            var snapshots: [[UInt8]] = []
+            // Submit 12 frames so pooled MTLBuffers recycle multiple times across partial updates,
+            // a zero-change frame, a `changed: nil` full-frame reset, and a full-frame swipe.
+            for i in 0..<12 {
+                var mask: [UInt8]?
+                if i == 0 || i == 7 {
+                    if i == 7 { cur = Self.picture(7, width: width, height: height) }
+                    mask = nil
+                } else if i == 4 {
+                    mask = [UInt8](repeating: 0, count: sbCols * sbRows) // unchanged
+                } else if i == 10 {
+                    cur = Self.picture(10, width: width, height: height)
+                    mask = [UInt8](repeating: 1, count: sbCols * sbRows) // >= 75 % full-frame path
+                } else {
+                    var m = [UInt8](repeating: 0, count: sbCols * sbRows)
+                    let sc = i % sbCols, sr = (i / 2) % sbRows
+                    m[sr * sbCols + sc] = 1
+                    let x0 = sc * 64, y0 = sr * 64
+                    let x1 = min(x0 + 64, width), y1 = min(y0 + 64, height)
+                    for y in y0..<y1 {
+                        for x in x0..<x1 {
+                            let o = (y * width + x) * 4
+                            cur[o] = UInt8(truncatingIfNeeded: x &+ i * 29)
+                            cur[o + 1] = UInt8(truncatingIfNeeded: y &+ i * 17)
+                            cur[o + 2] = UInt8(truncatingIfNeeded: (x ^ y) &+ i * 11)
+                            cur[o + 3] = 255
+                        }
+                    }
+                    mask = m
+                }
+                snapshots.append(cur)
+                let frameBytes = cur
+                let changedMask = mask
+                engine.queue.sync {
+                    frameBytes.withUnsafeBytes { raw in
+                        if let changedMask {
+                            changedMask.withUnsafeBufferPointer { ch in
+                                encoder.encode(bgra: raw, forceSync: false, timeUS: UInt64(i) * 16_667, changed: ch)
+                            }
+                        } else {
+                            encoder.encode(bgra: raw, forceSync: false, timeUS: UInt64(i) * 16_667, changed: nil)
+                        }
+                    }
+                }
+                try #require(engine.delivered.wait(timeout: .now() + 20) == .success, "\(width)×\(height) frame \(i) stalled")
+            }
+            engine.queue.sync { encoder.stop() }
+            let frames = engine.queue.sync { engine.frames }
+            try #require(frames.count == 12 && frames.allSatisfy { !$0.data.isEmpty })
+
+            let decoder = try #require(av1g_decoder_create(2))
+            defer { av1g_decoder_destroy(decoder) }
+            var sy = [UInt8](repeating: 0, count: width * height)
+            var su = [UInt8](repeating: 0, count: (width / 2) * (height / 2))
+            var sv = [UInt8](repeating: 0, count: (width / 2) * (height / 2))
+            for (i, f) in frames.enumerated() {
+                var p = av1g_dec_picture()
+                try #require(f.data.withUnsafeBufferPointer {
+                    av1g_decoder_decode(decoder, $0.baseAddress, $0.count, &p, nil, 0)
+                } == AV1G_OK, "\(width)×\(height) frame \(i) failed decode")
+                let ok = snapshots[i].withUnsafeBytes { b in
+                    sy.withUnsafeMutableBytes { y in su.withUnsafeMutableBytes { u in sv.withUnsafeMutableBytes { v in
+                        converter.convert(bgra: b, width: width, height: height,
+                                          y: y.baseAddress!, u: u.baseAddress!, v: v.baseAddress!)
+                    } } }
+                }
+                try #require(ok)
+                let base = try #require(p.planes.0)
+                let stride = Int(p.stride.0)
+                var sse = 0
+                for r in 0..<height {
+                    for c in 0..<width {
+                        let d = Int(base[r * stride + c]) - Int(sy[r * width + c])
+                        sse += d * d
+                    }
+                }
+                let mse = Double(sse) / Double(width * height)
+                #expect(mse < 25, "\(width)×\(height) frame \(i): luma MSE \(mse) too high (stale pooled buffer?)")
+            }
+        }
+    }
 }

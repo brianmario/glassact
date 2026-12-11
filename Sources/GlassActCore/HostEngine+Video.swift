@@ -125,13 +125,19 @@ extension HostEngine {
         regionUpgradeFailed = false
         regionShownGeneration = nil
         beginRegionStream(encoder, codec: startedCodec, nowUS: nowUS)
-        regionPixels?.deallocate()
-        regionScratch?.deallocate()
-        regionChanged?.deallocate()
-        regionPixels = .allocate(byteCount: w * h * 4, alignment: 64)
-        regionScratch = .allocate(byteCount: w * h * 4, alignment: 64)
-        regionChanged = .allocate(capacity: ((w + 63) / 64) * ((h + 63) / 64))
-        regionChanged!.initialize(repeating: 0)
+        let neededBytes = w * h * 4
+        if regionPixels == nil || regionPixelsCapacity < neededBytes {
+            regionPixels?.deallocate()
+            regionPixels = .allocate(byteCount: neededBytes, alignment: 16_384)
+            regionPixelsCapacity = neededBytes
+        }
+        let neededChanged = ((w + 63) / 64) * ((h + 63) / 64)
+        if regionChanged == nil || regionChangedCapacity < neededChanged {
+            regionChanged?.deallocate()
+            regionChanged = .allocate(capacity: neededChanged)
+            regionChangedCapacity = neededChanged
+        }
+        regionChanged!.baseAddress!.initialize(repeating: 0, count: neededChanged)
         // Video never touches the viewer's canvas (it is an overlay), so the
         // ACKed belief stays true — late ACKs for pre-formation sends
         // describe the canvas correctly — and dissolve compares against it
@@ -248,17 +254,14 @@ extension HostEngine {
             }
         }
         var changedTiles = 0
-        if mayTouch, let scratch = regionScratch, let current = regionPixels {
-            // Extraction doubles as the change probe: comparing against the
-            // last region frame keeps quiescence detection independent of
-            // dirty rect quality (and of the excluded tiles' hash pipeline),
-            // and says per tile what changed (claims, handoff).
-            extractRegion(frame: frame, bytesPerRow: bytesPerRow, into: scratch)
-            changedTiles = diffRegionTiles(new: scratch, old: current, nowUS: nowUS)
-            if changedTiles > 0 {
-                regionPixels = scratch
-                regionScratch = current
-            }
+        if mayTouch, let current = regionPixels {
+            // Fused in-place diff + update: compares `frame` directly against
+            // `regionPixels` in parallel across all tile bands and writes only
+            // differing tiles (zero writes on unchanged rows; keeps quiescence
+            // and claims independent of dirty-rect accuracy, and feeds exact
+            // per-64×64 change maps to incremental YUV conversion).
+            changedTiles = diffAndUpdateRegion(frame: frame, bytesPerRow: bytesPerRow,
+                                               pixels: current, nowUS: nowUS)
         }
         let changed = changedTiles > 0
         // Re-sharpen bookkeeping: how much of the region this update touched
@@ -444,53 +447,112 @@ extension HostEngine {
         return total
     }
 
-    /// Counts the region tiles whose pixels differ between region frames
-    /// `new` and `old` (tight, region-sized); with handoff on, each one is
-    /// stamped changed now and queued to be claimed by the next frame.
-    /// Whole rows are compared first and only a differing row is split into
-    /// tile segments — about one whole-frame compare while a small area
-    /// animates, instead of a call per tile row.
-    func diffRegionTiles(new: UnsafeMutableRawBufferPointer, old: UnsafeMutableRawBufferPointer,
-                         nowUS: UInt64) -> Int {
-        let r = regionPixelRect
-        let (c0, r0, c1, r1) = regionTileBox
-        let stride = r.w * 4
-        let ts = TileGrid.tileSize
-        var count = 0
-        for row in r0...r1 {
-            let bandTop = max(row * ts, r.y), bandBottom = min((row + 1) * ts, r.y + r.h)
+    /// Parallel fused diff + in-place update job: each worker band owns disjoint
+    /// rows of `pixels`, disjoint slices of `tileFlags`, and its own `bandCounts[band]`.
+    private struct RegionDiffJob: @unchecked Sendable {
+        let frameBase: UnsafeRawPointer
+        let bytesPerRow: Int
+        let pixelsBase: UnsafeMutableRawPointer
+        let rx: Int, ry: Int, rw: Int, rh: Int
+        let c0: Int, r0: Int, cols: Int
+        let tileFlagsBase: UnsafeMutablePointer<UInt8>
+        let bandCountsBase: UnsafeMutablePointer<Int>
+
+        func run(_ band: Int) {
+            let ts = TileGrid.tileSize
+            let row = r0 + band
+            let bandTop = max(row * ts, ry)
+            let bandBottom = min((row + 1) * ts, ry + rh)
+            let dstStride = rw * 4
+            let bandFlags = tileFlagsBase.advanced(by: band * cols)
+            bandFlags.initialize(repeating: 0, count: cols)
             var marked = 0
-            let cols = c1 - c0 + 1
-            for i in 0..<cols { diffBandScratch[i] = false }
-            for y in bandTop..<bandBottom where marked < cols {
-                let rowOff = (y - r.y) * stride
-                guard memcmp(new.baseAddress! + rowOff, old.baseAddress! + rowOff, stride) != 0 else { continue }
-                for i in 0..<cols where !diffBandScratch[i] {
-                    let x0 = max((c0 + i) * ts, r.x), x1 = min((c0 + i + 1) * ts, r.x + r.w)
-                    let off = rowOff + (x0 - r.x) * 4
-                    if memcmp(new.baseAddress! + off, old.baseAddress! + off, (x1 - x0) * 4) != 0 {
-                        diffBandScratch[i] = true
+            for y in bandTop..<bandBottom {
+                let srcRow = frameBase.advanced(by: y * bytesPerRow + rx * 4)
+                let dstRow = pixelsBase.advanced(by: (y - ry) * dstStride)
+                if marked == cols {
+                    dstRow.copyMemory(from: srcRow, byteCount: dstStride)
+                    continue
+                }
+                guard memcmp(srcRow, dstRow, dstStride) != 0 else { continue }
+                var copyStart = -1
+                for i in 0..<cols {
+                    let x0 = max((c0 + i) * ts, rx) - rx
+                    let x1 = min((c0 + i + 1) * ts, rx + rw) - rx
+                    let off = x0 * 4
+                    let len = (x1 - x0) * 4
+                    var needCopy = bandFlags[i] != 0
+                    if !needCopy && memcmp(srcRow.advanced(by: off), dstRow.advanced(by: off), len) != 0 {
+                        bandFlags[i] = 1
                         marked += 1
+                        needCopy = true
+                    }
+                    if needCopy {
+                        if copyStart < 0 { copyStart = off }
+                    } else if copyStart >= 0 {
+                        dstRow.advanced(by: copyStart).copyMemory(
+                            from: srcRow.advanced(by: copyStart), byteCount: off - copyStart)
+                        copyStart = -1
                     }
                 }
+                if copyStart >= 0 {
+                    dstRow.advanced(by: copyStart).copyMemory(
+                        from: srcRow.advanced(by: copyStart), byteCount: dstStride - copyStart)
+                }
             }
+            bandCountsBase[band] = marked
+        }
+    }
+
+    /// Compares `frame` directly against `pixels` (`regionPixels`) across tile-row
+    /// bands in parallel, copying only differing tile spans into `pixels` in place.
+    /// Returns the number of changed region tiles and updates `regionChanged` plus
+    /// per-tile handoff claims.
+    func diffAndUpdateRegion(frame: UnsafeRawBufferPointer, bytesPerRow: Int,
+                             pixels: UnsafeMutableRawBufferPointer, nowUS: UInt64) -> Int {
+        let r = regionPixelRect
+        let (c0, r0, c1, r1) = regionTileBox
+        let rowCount = r1 - r0 + 1
+        let cols = c1 - c0 + 1
+        let ts = TileGrid.tileSize
+        regionTileChangedBuf.withUnsafeMutableBufferPointer { flagsBuf in
+            regionBandCounts.withUnsafeMutableBufferPointer { countsBuf in
+                let job = RegionDiffJob(
+                    frameBase: frame.baseAddress!, bytesPerRow: bytesPerRow,
+                    pixelsBase: pixels.baseAddress!,
+                    rx: r.x, ry: r.y, rw: r.w, rh: r.h,
+                    c0: c0, r0: r0, cols: cols,
+                    tileFlagsBase: flagsBuf.baseAddress!,
+                    bandCountsBase: countsBuf.baseAddress!
+                )
+                if rowCount >= 4 {
+                    DispatchQueue.concurrentPerform(iterations: rowCount) { job.run($0) }
+                } else {
+                    for band in 0..<rowCount { job.run(band) }
+                }
+            }
+        }
+        var count = 0
+        let sbCols = (r.w + 63) / 64
+        for band in 0..<rowCount {
+            let marked = regionBandCounts[band]
             guard marked > 0 else { continue }
             count += marked
-            // the encoder's map of what changed since its last frame: the 64×64s of the region's
-            // frame these tiles overlap
+            let row = r0 + band
+            let bandBase = band * cols
             if let map = regionChanged {
-                let sbCols = (r.w + 63) / 64
+                let bandTop = max(row * ts, r.y), bandBottom = min((row + 1) * ts, r.y + r.h)
                 let sy0 = (bandTop - r.y) / 64, sy1 = (bandBottom - 1 - r.y) / 64
-                for i in 0..<cols where diffBandScratch[i] {
-                    let x0 = max((c0 + i) * ts, r.x) - r.x, x1 = min((c0 + i + 1) * ts, r.x + r.w) - r.x
+                for c in 0..<cols where regionTileChangedBuf[bandBase + c] != 0 {
+                    let x0 = max((c0 + c) * ts, r.x) - r.x, x1 = min((c0 + c + 1) * ts, r.x + r.w) - r.x
                     for sy in sy0...sy1 {
                         for sx in x0 / 64...(x1 - 1) / 64 { map[sy * sbCols + sx] = 1 }
                     }
                 }
             }
             guard handoffActive else { continue }
-            for i in 0..<cols where diffBandScratch[i] {
-                let idx = row * grid.cols + c0 + i
+            for c in 0..<cols where regionTileChangedBuf[bandBase + c] != 0 {
+                let idx = row * grid.cols + c0 + c
                 regionTileChangedUS[idx] = nowUS
                 stillHash[idx] = 0
                 handoffDue[idx] = false
@@ -642,11 +704,14 @@ extension HostEngine {
             if answersRequest { reclaimShownTiles() }
             takePendingClaims()
         }
-        let changed = regionChangesKnown ? regionChanged.map { UnsafeBufferPointer($0) } : nil
-        encoder.encode(bgra: UnsafeRawBufferPointer(pixels), forceSync: forceSync, timeUS: lastEncodeNowUS, changed: changed)
+        let regionByteLen = regionPixelRect.w * regionPixelRect.h * 4
+        let changedCount = ((regionPixelRect.w + 63) / 64) * ((regionPixelRect.h + 63) / 64)
+        let changed = regionChangesKnown ? regionChanged.map { UnsafeBufferPointer(start: $0.baseAddress, count: changedCount) } : nil
+        encoder.encode(bgra: UnsafeRawBufferPointer(start: pixels.baseAddress, count: regionByteLen),
+                       forceSync: forceSync, timeUS: lastEncodeNowUS, changed: changed)
         // (what changes from here on is since this frame)
         if let map = regionChanged {
-            map.update(repeating: 0)
+            map.baseAddress!.initialize(repeating: 0, count: changedCount)
             regionChangesKnown = true
         }
         if forceSync {
@@ -1067,13 +1132,44 @@ extension HostEngine {
         return true
     }
 
+    private struct RegionExtractJob: @unchecked Sendable {
+        let srcBase: UnsafeRawPointer
+        let dstBase: UnsafeMutableRawPointer
+        let bytesPerRow: Int
+        let rx: Int, ry: Int, rw: Int, rh: Int
+        let bandRows: Int
+
+        func run(_ band: Int) {
+            let row0 = band * bandRows
+            let row1 = min(row0 + bandRows, rh)
+            let rowBytes = rw * 4
+            if rx == 0 && bytesPerRow == rowBytes {
+                dstBase.advanced(by: row0 * rowBytes).copyMemory(
+                    from: srcBase.advanced(by: (ry + row0) * bytesPerRow),
+                    byteCount: (row1 - row0) * rowBytes)
+            } else {
+                for row in row0..<row1 {
+                    dstBase.advanced(by: row * rowBytes).copyMemory(
+                        from: srcBase.advanced(by: (ry + row) * bytesPerRow + rx * 4),
+                        byteCount: rowBytes)
+                }
+            }
+        }
+    }
+
     func extractRegion(frame: UnsafeRawBufferPointer, bytesPerRow: Int,
-                               into buf: UnsafeMutableRawBufferPointer) {
+                       into buf: UnsafeMutableRawBufferPointer) {
         let r = regionPixelRect
-        let rowBytes = r.w * 4
-        for row in 0..<r.h {
-            let src = frame.baseAddress!.advanced(by: (r.y + row) * bytesPerRow + r.x * 4)
-            buf.baseAddress!.advanced(by: row * rowBytes).copyMemory(from: src, byteCount: rowBytes)
+        let bandRows = 64
+        let bands = (r.h + bandRows - 1) / bandRows
+        let job = RegionExtractJob(
+            srcBase: frame.baseAddress!, dstBase: buf.baseAddress!,
+            bytesPerRow: bytesPerRow, rx: r.x, ry: r.y, rw: r.w, rh: r.h,
+            bandRows: bandRows)
+        if bands >= 4 {
+            DispatchQueue.concurrentPerform(iterations: bands) { job.run($0) }
+        } else {
+            for b in 0..<bands { job.run(b) }
         }
     }
 }
