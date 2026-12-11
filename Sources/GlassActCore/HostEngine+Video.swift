@@ -9,15 +9,54 @@ import GlassActWire
 extension HostEngine {
     // MARK: - Video regions
 
+    /// Current link/policy snapshot for `CrispMotionGate`.
+    func crispLinkSnapshot(nowUS: UInt64) -> CrispMotionGate.LinkSnapshot {
+        let cap: Int?
+        if case let .capped(bytes) = rateLimit { cap = bytes } else { cap = nil }
+        return CrispMotionGate.LinkSnapshot(
+            srttUS: srttUS,
+            queueDelayUS: governor.queueDelayUS,
+            governorRate: governor.rate(rateLimit),
+            rateCap: cap,
+            linkCapacityBytesPerSecond: linkEstimate.recentCapacityBytesPerSecond(nowUS: nowUS),
+            inSlowStart: governor.slowStart,
+            inLossHold: governor.isInLossHold(nowUS: nowUS),
+            encodeBound: governor.isEncodeBound,
+            preferSharpness: policyPreferSharpness,
+            preferSmoothness: policyPreferSmoothness
+        )
+    }
+
+    func effectiveRegionQuietTicksLimit(nowUS: UInt64) -> Int {
+        if regionFromColdStart && crispLANMotionGating && crispGate.isEligible(crispLinkSnapshot(nowUS: nowUS)) {
+            return CrispMotionGate.coldStartQuietTicks
+        }
+        return regionQuietLimit
+    }
+
+    func effectiveRegionQuietUSLimit(nowUS: UInt64) -> UInt64 {
+        if regionFromColdStart && crispLANMotionGating && crispGate.isEligible(crispLinkSnapshot(nowUS: nowUS)) {
+            return CrispMotionGate.coldStartQuietUS
+        }
+        return Self.videoQuietUSLimit &* UInt64(regionQuietLimit) / UInt64(Self.videoQuietTicksLimit)
+    }
+
     /// Reduced video phase for INV-4-dropped ticks: no hashes exist, so there
     /// is no churn evidence and nothing forms — an active region keeps
     /// streaming (its frames don't ride batches) and can still dissolve.
     func videoSaturatedTick(frame: UnsafeRawBufferPointer, bytesPerRow: Int,
                             dirtyRects: [DirtyRect]?, nowUS: UInt64) {
         videoTickCounter += 1
-        guard regionActive else { return }
+        if !regionActive {
+            // Only count INV-4 drops during active lossless streaming, not
+            // while a static post-dissolve repaint is draining.
+            if crispLANMotionGating && ledger.pendingRepaintCount == 0 {
+                crispGate.noteDroppedBatch(nowUS: nowUS)
+            }
+            return
+        }
         serviceRegion(frame: frame, bytesPerRow: bytesPerRow, dirtyRects: dirtyRects, nowUS: nowUS)
-        if regionActive && regionQuietTicks >= regionQuietLimit {
+        if regionActive && regionQuietTicks >= effectiveRegionQuietTicksLimit(nowUS: nowUS) {
             dissolveRegion()
         }
     }
@@ -27,7 +66,10 @@ extension HostEngine {
     /// tiles alone, a thin (or just-starting) link's small budget would keep
     /// big motion off video, the cheaper path exactly there.
     func videoPhase(frame: UnsafeRawBufferPointer, bytesPerRow: Int,
-                    dirtyRects: [DirtyRect]?, demandCount: Int, nowUS: UInt64) {
+                    dirtyRects: [DirtyRect]?, demandCount: Int,
+                    packedBytes: Int = 0, heavyTiles: Int = 0,
+                    deferredTiles: Int = 0, encodeDurationUS: UInt64 = 0,
+                    nowUS: UInt64) {
         videoTickCounter += 1
         // A 3-tick guard after a dissolve only prevents same-instant thrash.
         // The trigger is CHURN, not qualification: a dissolve repaint's cold
@@ -39,13 +81,50 @@ extension HostEngine {
             && demandCount >= Self.pinnedFormMinTiles
             && videoTickCounter - lastDissolveTick >= 3
             && churningCandidateCount(atLeast: Self.pinnedFormMinTiles) {
-            formRegion(frame: frame, bytesPerRow: bytesPerRow, nowUS: nowUS)
-            if regionActive { return }
+            var shouldForm = true
+            var formedReason: CrispMotionGate.FormReason?
+            if crispLANMotionGating {
+                let decision = crispGate.evaluate(
+                    link: crispLinkSnapshot(nowUS: nowUS),
+                    tick: CrispMotionGate.TickMetrics(
+                        nowUS: nowUS,
+                        packedBytes: packedBytes,
+                        heavyTiles: heavyTiles,
+                        deferredTiles: deferredTiles,
+                        encodeDurationUS: encodeDurationUS,
+                        droppedBatchesSinceLastCheck: 0
+                    )
+                )
+                switch decision {
+                case .stayLossless:
+                    stats.crispTicksHeldLossless += 1
+                    shouldForm = false
+                case let .formVideo(reason):
+                    shouldForm = true
+                    if reason != .ineligibleLink { formedReason = reason }
+                }
+            }
+            if shouldForm {
+                formRegion(frame: frame, bytesPerRow: bytesPerRow, nowUS: nowUS, coldStart: false)
+                if regionActive {
+                    if let reason = formedReason {
+                        stats.crispVideoFormations += 1
+                        switch reason {
+                        case .sustainedBytes: stats.crispFormBytes += 1
+                        case .sustainedTiles: stats.crispFormTiles += 1
+                        case .sustainedEncodeTime: stats.crispFormEncode += 1
+                        case .backpressure: stats.crispFormBackpressure += 1
+                        case .ineligibleLink: break
+                        }
+                    }
+                    return
+                }
+            }
         }
         noteObservedHashes()
         if regionActive {
             serviceRegion(frame: frame, bytesPerRow: bytesPerRow, dirtyRects: dirtyRects, nowUS: nowUS)
-            if regionActive && regionQuietTicks >= regionQuietLimit {
+            if regionActive && regionQuietTicks >= effectiveRegionQuietTicksLimit(nowUS: nowUS) {
                 dissolveRegion()
             }
         }
@@ -79,7 +158,7 @@ extension HostEngine {
 
     /// Forms the full-screen region (trimmed to even pixel dimensions —
     /// HEVC 4:2:0 needs them) and submits its first frame as a sync frame.
-    func formRegion(frame: UnsafeRawBufferPointer, bytesPerRow: Int, nowUS: UInt64) {
+    func formRegion(frame: UnsafeRawBufferPointer, bytesPerRow: Int, nowUS: UInt64, coldStart: Bool = false) {
         guard let factory = videoEncoderFactory, !videoStalled else { return }
         let c0 = 0, r0 = 0
         var c1 = grid.cols - 1
@@ -92,11 +171,12 @@ extension HostEngine {
         let w = min((c1 + 1) * ts, grid.width) - x
         let h = min((r1 + 1) * ts, grid.height) - y
         guard c1 >= c0, r1 >= r0, w >= ts, h >= ts else { return }
-        // Paging anti-thrash: re-forming shortly after a dissolve means the
-        // quiet limit undershot the workload's gaps — escalate it so the
+        // Paging anti-thrash: re-forming shortly after a motion dissolve means
+        // the quiet limit undershot the workload's gaps — escalate it so the
         // region survives them (each avoided dissolve saves a lossless
-        // repaint); a re-form after a long calm resets the limit.
-        regionQuietLimit = videoTickCounter - lastDissolveTick <= Self.videoReformWindowTicks
+        // repaint); a re-form after a long calm (or a calm cold-start dissolve)
+        // keeps the baseline limit.
+        regionQuietLimit = !coldStart && videoTickCounter - lastMotionDissolveTick <= Self.videoReformWindowTicks
             ? Self.videoQuietTicksMax : Self.videoQuietTicksLimit
         // Try negotiated codecs in preference order; a codec whose encoder
         // won't start simply yields to the next.
@@ -118,6 +198,9 @@ extension HostEngine {
             stats.videoRegionsWithoutAV1 += 1
         }
         regionActive = true
+        regionFromColdStart = coldStart
+        regionColdStartHeavyStreak = 0
+        crispGate.reset()
         regionTileBox = (c0, r0, c1, r1)
         regionPixelRect = (x, y, w, h)
         regionQuietTicks = 0
@@ -287,7 +370,20 @@ extension HostEngine {
             // lossless tile path (a few KB/s for typing vs ~0.5 Mbps of
             // HEVC) takes over. Otherwise a blinking caret alone keeps a
             // full-screen region up for a whole session.
-            let lowActivity = changedTiles < Self.pinnedFormMinTiles
+            var quietThreshold = Self.pinnedFormMinTiles
+            if regionFromColdStart && crispLANMotionGating && crispGate.isEligible(crispLinkSnapshot(nowUS: nowUS)) {
+                let promoteTiles = min(768, max(Self.pinnedFormMinTiles, grid.count / 4))
+                quietThreshold = promoteTiles
+                if changedTiles >= promoteTiles {
+                    regionColdStartHeavyStreak += 1
+                    if regionColdStartHeavyStreak >= CrispMotionGate.coldStartPromoteStreak {
+                        regionFromColdStart = false
+                    }
+                } else {
+                    regionColdStartHeavyStreak = 0
+                }
+            }
+            let lowActivity = changedTiles < quietThreshold
             if lowActivity {
                 regionQuietTicks += 1
             } else {
@@ -296,6 +392,7 @@ extension HostEngine {
             }
             if submitRegionFrame(forceSync: forced) && refresh { stats.videoRefreshes += 1 }
         } else {
+            if regionFromColdStart { regionColdStartHeavyStreak = 0 }
             regionQuietTicks += 1
             if forced && submitRegionFrame(forceSync: true) && refresh { stats.videoRefreshes += 1 }
         }
@@ -1027,6 +1124,10 @@ extension HostEngine {
                 ledger.scheduleRepaint(idx)
             }
         }
+        if !regionFromColdStart { lastMotionDissolveTick = videoTickCounter }
+        regionFromColdStart = false
+        regionColdStartHeavyStreak = 0
+        crispGate.reset()
         lastDissolveTick = videoTickCounter
         qualityLevel = 0
         qualityWindowAttempts = 0

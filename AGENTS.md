@@ -148,6 +148,8 @@ xcodebuild -project Apps/GlassActApps.xcodeproj -scheme Host build   # or Viewer
 - **Env flags** (Host): `GLASSACT_TILE_ONLY=1` disables video (no video caps
   are offered; tiles only). `GLASSACT_NO_METAL_WEBP=1` forces all VP8L tile
   encoding onto CPU `rust/webp` (disabling `MetalVP8LTileEncoder`).
+  `GLASSACT_NO_CRISP_LAN=1` disables `CrispMotionGate` (LAN lossless-first
+  motion gating) for A/B profiling.
   `GLASSACT_IN_PROCESS_NETWORK=1` (Debug builds only) bypasses the sandboxed
   `HostNetworkService.xpc` service to run `QUICServer` in-process for A/B
   profiling. The `*_DEBUG` flags add logging, and `GLASSACT_TRACE_TILE=<idx>`

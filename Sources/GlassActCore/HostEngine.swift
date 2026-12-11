@@ -85,6 +85,15 @@ public struct HostStats: Sendable {
     public var sharpCeilingOff = 0
     public var smoothFloorOn = 0
     public var smoothFloorOff = 0
+    /// LAN lossless-first motion gate (§4.6): churning ticks kept on the
+    /// lossless tile path instead of forming video, and times sustained heavy
+    /// churn handed off to video.
+    public var crispTicksHeldLossless = 0
+    public var crispVideoFormations = 0
+    public var crispFormBytes = 0
+    public var crispFormTiles = 0
+    public var crispFormEncode = 0
+    public var crispFormBackpressure = 0
     public var governorDeferredTiles = 0
     /// Cache slots dropped after a viewer REF miss (DELTA_NACK on a REF).
     public var cacheSlotsPoisoned = 0
@@ -550,6 +559,19 @@ public final class HostEngine: @unchecked Sendable {
     var regionQuietLimit = HostEngine.videoQuietTicksLimit
     var videoTickCounter = 0
     var lastDissolveTick = Int.min / 2
+    /// Last dissolve of a motion-formed (non-cold-start) region, for
+    /// `videoReformWindowTicks` anti-thrash escalation.
+    var lastMotionDissolveTick = Int.min / 2
+    /// True while the active region came from cold start and hasn't yet seen
+    /// sustained heavy motion (dissolves faster on quiet LAN).
+    var regionFromColdStart = false
+    var regionColdStartHeavyStreak = 0
+    /// Self-regulating LAN lossless-first motion gate (§4.6).
+    static let crispLANEnvEnabled: Bool = {
+        ProcessInfo.processInfo.environment["GLASSACT_NO_CRISP_LAN"] != "1"
+    }()
+    public var crispLANMotionGating = HostEngine.crispLANEnvEnabled
+    var crispGate = CrispMotionGate()
     /// Wall-time quiet limit at `videoQuietTicksLimit`, scaled with the
     /// adaptive limit (captures may stop entirely on a static screen).
     static let videoQuietUSLimit: UInt64 = 2_100_000
@@ -1433,8 +1455,7 @@ public final class HostEngine: @unchecked Sendable {
         // Scaled by the same adaptive patience as the tick-based limit: an
         // unscaled 700 ms would fire in every Photos page gap (~2 s between
         // pages) and silently bypass the anti-thrash escalation.
-        let quietUS = Self.videoQuietUSLimit
-            &* UInt64(regionQuietLimit) / UInt64(Self.videoQuietTicksLimit)
+        let quietUS = effectiveRegionQuietUSLimit(nowUS: nowUS)
         // contentPaused: quiet is expected (nothing is fed to the encoder) —
         // dissolving would queue a settle repaint for a window nobody sees.
         if regionActive && !contentPaused && nowUS &- regionLastChangeUS >= quietUS {
@@ -1723,8 +1744,26 @@ public final class HostEngine: @unchecked Sendable {
         // residential uplink). Every tile stays cold (ackedHash = 0), so the
         // usual dissolve → pendingRepaint → governed tile path performs the
         // lossless settle behind the already-presented picture.
+        //
+        // In Prefer Sharpness on an eligible low-RTT LAN, try lossy VP8 first
+        // paint + striped VP8L keyframe directly (~200 ms to exact, 0 % video
+        // from frame 0), falling back to cold-start video if the frame is too
+        // incompressible for the keyframe budget.
         if !firstBatchSent && videoNegotiated && !regionActive {
-            formRegion(frame: frame, bytesPerRow: bytesPerRow, nowUS: nowUS)
+            let preferCrispKeyframe = policyPreferSharpness && coldStartKeyframes && !kfActive
+                && crispLANMotionGating && crispGate.isEligible(crispLinkSnapshot(nowUS: nowUS))
+            if preferCrispKeyframe {
+                sendLossyFirstPaint(c0: 0, r0: 0, c1: grid.cols - 1, r1: grid.rows - 1,
+                                    frame: frame, bytesPerRow: bytesPerRow)
+                if sendKeyframe(c0: 0, r0: 0, c1: grid.cols - 1, r1: grid.rows - 1,
+                                frame: frame, bytesPerRow: bytesPerRow, nowUS: nowUS) {
+                    firstBatchSent = true
+                    stats.lastTickQualifiedTiles = 0
+                    return
+                }
+                stats.keyframeFallbacks += 1
+            }
+            formRegion(frame: frame, bytesPerRow: bytesPerRow, nowUS: nowUS, coldStart: true)
             if regionActive {
                 firstBatchSent = true
                 stats.videoColdStarts += 1
@@ -1804,6 +1843,7 @@ public final class HostEngine: @unchecked Sendable {
         stats.encodeDutyPercent = Int((governor.encodeDuty ?? 0) * 100)
         var governorBudget = governor.tokens
         var governorDeferred = 0
+        var freshDeferred = 0
         let estimate = governor.admissionEstimate
         qualTiles.removeAll(keepingCapacity: true)
         qualHashes.removeAll(keepingCapacity: true)
@@ -1837,6 +1877,7 @@ public final class HostEngine: @unchecked Sendable {
                 if ledger.qualifies(idx, hash: h, allowLossy: allowLossy) {
                     guard governorBudget > 0 else {
                         governorDeferred += 1
+                        freshDeferred += 1
                         if exhaustedAt < 0 { exhaustedAt = idx }
                         // A deferred tile is owed a send that dirty rects may
                         // never volunteer again: capture only reports tiles whose
@@ -2100,6 +2141,8 @@ public final class HostEngine: @unchecked Sendable {
 
         // Pack (§4.3 step 7): serial fragmentation + packing (arena order matters).
         var capDeferred = 0
+        var packedPayloadBytes = 0
+        var heavyVP8LTiles = 0
         for q in 0..<qualCount {
             // dgram_cnt is a u16 and one tile can span up to 255 datagrams:
             // stop admitting before the count could overflow (a 6K/8K screen
@@ -2172,6 +2215,8 @@ public final class HostEngine: @unchecked Sendable {
             }
 
             let logicalLen = prefixLen + body.count
+            packedPayloadBytes += logicalLen
+            if cacheKind != 2 && meta.opcode == Opcode.webpl { heavyVP8LTiles += 1 }
             let fragCnt = max(1, (logicalLen + maxFragPayload - 1) / maxFragPayload)
             precondition(fragCnt <= 255, "tile payload cannot exceed 255 fragments")
             var firstDgram = Int32(-1)
@@ -2207,8 +2252,17 @@ public final class HostEngine: @unchecked Sendable {
         // `qualified` — a tick that is *pure* video churn has no records at
         // all, only encoder frames on the video stream.
         if videoNegotiated {
+            let tickEncodeUS: UInt64
+            if let encodeStartUS, let encodeTimer {
+                tickEncodeUS = Self.elapsedUS(encodeTimer(), since: encodeStartUS)
+            } else {
+                tickEncodeUS = 0
+            }
             videoPhase(frame: frame, bytesPerRow: bytesPerRow, dirtyRects: dirtyRects,
-                       demandCount: qualCount + governorDeferred, nowUS: nowUS)
+                       demandCount: qualCount + governorDeferred,
+                       packedBytes: packedPayloadBytes, heavyTiles: heavyVP8LTiles,
+                       deferredTiles: freshDeferred + capDeferred,
+                       encodeDurationUS: tickEncodeUS, nowUS: nowUS)
         }
 
         stats.lastTickQualifiedTiles = qualified + governorDeferred + capDeferred

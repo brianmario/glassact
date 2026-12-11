@@ -664,12 +664,44 @@ tiles only; headless agents (`video: false`) do the same from the viewer
 side.
 
 **Formation:**
-- A full-screen region forms on the very first tick (the cold start, §4.3).
+- A full-screen region forms on the very first tick (the cold start, §4.3),
+  except in **Prefer Sharpness** on an eligible low-RTT LAN (`CrispMotionGate`),
+  which starts with lossy VP8 first paint + striped VP8L keyframe directly and
+  falls back to cold-start video if the frame exceeds the keyframe budget. In
+  **Balanced** on an eligible LAN, a calm cold-start region dissolves faster
+  (`400 ms` / 20 ticks vs `2.1 s` / 90 ticks) unless sustained heavy motion
+  (`≥ 3` ticks touching `≥ 25 %` of the grid, capped at 768 tiles) promotes it
+  to a full-patience motion region; a calm cold-start dissolve does not arm the
+  `videoReformWindowTicks` paging escalation.
 - After that it forms when both demand and genuinely churning candidates are
   ≥ 32 tiles, at least 3 ticks after a dissolve. *Churning* means the hash
   changed since the tile's last observation (`lastObservedHash`), not merely
   that it differs from `ackedHash`: a dissolve repaint's cold tiles stay
   un-ACKed for a round trip and must not re-form the region.
+- **LAN lossless-first motion gate (`CrispMotionGate`, `GLASSACT_NO_CRISP_LAN=1`
+  to disable):** when the path has LAN-class headroom (`0 < srttUS ≤ 15 ms`,
+  standing `queueDelayUS < 20 ms`, `!inLossHold`, `governorRate ≥ 2 MB/s`,
+  no explicit cap or post-slow-start queued capacity `< 50 Mbit/s`, and not
+  **Prefer Smooth Motion**), `videoPhase` evaluates the already-packed tick
+  over a 500 ms sliding window (`INV-7` preallocated ring) and keeps discrete
+  UI switches (`tabs`, `app-switch`), `SCROLL`-assisted code/web scrolling
+  (`ide`, `scroll-win`), and light window moves 100 % lossless on the tile path
+  (`SCROLL` + `CACHE` + `DELTA` + `MetalVP8L`). Sustained heavy lossless churn
+  (`maps`, `photos`, `images-scroll`, `movie`, or a low-RTT thin link that
+  backpressures) hands off to video as soon as it breaches any physical budget:
+  - **Wire rate:** `≥ 4` churning ticks (`5` in Prefer Sharpness) totaling
+    `≥ 3.5 MB / 0.5 s` (`56 Mbit/s`; `5.0 MB / 0.5 s` = `80 Mbit/s` in Prefer
+    Sharpness).
+  - **Heavy VP8L decode rate:** `≥ 4`/`5` churning ticks totaling `≥ 5,000`
+    (`7,500` in Prefer Sharpness) VP8L-coded tiles / `0.5 s` (excluding 11-byte
+    `CACHE REF`s and cheap `LZ4`/`DELTA`).
+  - **Host encode time:** `≥ 4`/`5` slow churning ticks (`≥ 20 ms`) or
+    `governor.isEncodeBound`.
+  - **Backpressure:** `≥ 2` post-slow-start churning ticks with `≥ 256` fresh
+    Pass-0 deferrals (`4` during unqueued slow start so 1–3 frame bursts ramp
+    `SendGovernor` while continuous photo scrolls hand off by frame 4) or
+    `≥ 2` active (non-repaint) INV-4 capture drops in `500 ms`.
+  Thin/WAN links (`srttUS > 15 ms` or queued/capped) bypass the gate completely.
 - INV-4-skipped ticks have no hashes and never form a region; neither do
   paused ticks (§4.10).
 - Region edges are trimmed to even dimensions, because HEVC 4:2:0 needs them.
@@ -941,6 +973,11 @@ stale frames in flight. A frame waiting is latency only while the encoder is beh
 - The viewer's QUALITY message bounds the level: a downscaled presentation
   raises its minimum, and a quality floor of n (1–3) caps it at n.
 - **Prefer sharpness** (QUALITY `preferSharpness` = 1):
+  - On an eligible low-RTT LAN (`CrispMotionGate`, above), starts cold directly
+    with lossy VP8 first paint + striped VP8L keyframe (0 % video from frame 0,
+    falling back to video if incompressible) and raises the sustained lossless
+    motion budgets (`80 Mbit/s` / `7,500` VP8L tiles per 0.5 s / 5 ticks) before
+    handing off to video.
   - Under pressure, the level holds and frame rate absorbs it instead: the
     send gate skips frames, newest wins.
   - With headroom, the frame-QP ceiling drops from 34 to

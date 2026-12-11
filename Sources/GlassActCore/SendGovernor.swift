@@ -228,6 +228,11 @@ struct SendGovernor {
         return recent - base
     }
 
+    /// True while recent datagram loss is still holding rate growth back.
+    func isInLossHold(nowUS: UInt64) -> Bool {
+        lastLossEventUS != 0 && nowUS &- lastLossEventUS < Self.growthQuietAfterLossUS
+    }
+
     /// The rate the bucket refills at under `limit`.
     func rate(_ limit: RateLimit) -> Int {
         switch limit {
