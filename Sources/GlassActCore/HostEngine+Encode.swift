@@ -172,6 +172,7 @@ extension HostEngine {
                                     x: x, y: y, tw: tw, th: th, into: baseDst)
                 // XOR + changed bbox in one pass (u32 words).
                 var minX = tw, maxX = -1, minY = th, maxY = -1
+                var changedPx = 0
                 let curW = tight.bindMemory(to: UInt32.self)
                 let baseW = UnsafeRawBufferPointer(start: ctx.base.baseAddress, count: tightLen)
                     .bindMemory(to: UInt32.self)
@@ -182,13 +183,15 @@ extension HostEngine {
                         let d = curW[i] ^ baseW[i]
                         deltaW[i] = d
                         if d != 0 {
+                            changedPx += 1
                             minX = min(minX, col); maxX = max(maxX, col)
                             minY = min(minY, row); maxY = max(maxY, row)
                         }
                     }
                 }
                 guard maxX >= minX else { return } // identical to base (hash collision)
-                // Candidate 0: whole-tile XOR, best-of inner.
+                // Candidate 0: whole-tile XOR, best-of inner (cheap pass first;
+                // gated VP8L runs below once sub-rect's exact size is known).
                 let xorSrc = UnsafeRawBufferPointer(start: ctx.delta.baseAddress, count: tightLen)
                 var innerOp0: UInt8 = 0
                 var innerLen0 = Int.max
@@ -203,7 +206,6 @@ extension HostEngine {
                         innerOp0 = Opcode.lzbitmap; innerLen0 = xb
                     }
                 }
-                let total0 = innerLen0 == Int.max ? Int.max : DeltaPayload.wholeTileHeaderBytes + innerLen0
                 // Candidate 1: absolute sub-rect, best-of inner.
                 let sw = maxX - minX + 1
                 let sh = maxY - minY + 1
@@ -231,6 +233,7 @@ extension HostEngine {
                         innerOp1 = Opcode.lzbitmap; innerLen1 = sb; subInInner = true
                     }
                 }
+                let subCheapLen = innerLen1
                 // VP8L on the sub-rect draws from a per-worker pixel budget —
                 // sub-rect probes are where the scroll-residual win lives
                 // (measured 8.5 → 5.4 MB/s), but unbounded they double the
@@ -254,6 +257,36 @@ extension HostEngine {
                     innerOp1 = Opcode.webpl; innerLen1 = sww; subInInner = true
                 }
                 let total1 = DeltaPayload.subRectHeaderBytes + innerLen1
+                // Candidate 0 VP8L (whole-tile XOR + Opcode.webpl): shipped
+                // Viewers already decode DELTA mode 0 with inner VP8L (exact=1
+                // preserves RGB even when opaque XOR zeros alpha). Gated on
+                // CPU-VP8L-probed tiles (`webpTry[q] == 1`: ≤ 320 on Intel/CPU,
+                // < 768 on Apple silicon since ≥ 768 offloads to Metal with
+                // `webpTry == 2`) and sparsity/compressibility so giant pan/scroll
+                // bursts (maps, photos) and solid text sub-rects pay zero extra
+                // CPU, while sparse/non-rectangular or translucent overlays
+                // (cursors, drop shadows, window animations, tab highlights)
+                // compress tightly at effort ≤ 1 without starving sub-rect VP8L.
+                if webpTry[q] == 1 {
+                    let totalPx = tw * th
+                    let total0Cheap = innerLen0 == Int.max ? Int.max : DeltaPayload.wholeTileHeaderBytes + innerLen0
+                    let targetLen = min(bestLen, min(total0Cheap, total1))
+                    let xorBeatsSubCheap = innerLen0 < subCheapLen
+                    if targetLen > 96
+                        && innerLen0 < (tightLen >> 1)
+                        && innerLen0 < targetLen * 3
+                        && changedPx * 4 <= totalPx * 3
+                        && (changedPx * 3 <= subPx * 2 || xorBeatsSubCheap) {
+                        let xw = ctx.webp.encodeLossless(src: xorSrc, width: tw, height: th,
+                                                         effort: min(vp8lEffort, 1), dst: ctx.scratch)
+                        if xw > 0 && xw < innerLen0 {
+                            ctx.inner.baseAddress!.copyMemory(from: ctx.scratch.baseAddress!, byteCount: xw)
+                            innerOp0 = Opcode.webpl
+                            innerLen0 = xw
+                        }
+                    }
+                }
+                let total0 = innerLen0 == Int.max ? Int.max : DeltaPayload.wholeTileHeaderBytes + innerLen0
                 // Pick the winner (must beat the full-tile best strictly).
                 let useSub = total1 < total0
                 let total = useSub ? total1 : total0
