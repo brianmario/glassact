@@ -264,4 +264,7 @@ final class ScoringDecoder: VideoRegionDecoder {
     }
 
     func stop() { inner.stop() }
+    var lastDecodeStalled: Bool { inner.lastDecodeStalled }
+    func checkStall(nowUS: UInt64) -> Bool { inner.checkStall(nowUS: nowUS) }
+    func resetAfterStall() { inner.resetAfterStall() }
 }

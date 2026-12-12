@@ -38,9 +38,15 @@ struct VideoRegionTable {
         var decoder: (any VideoRegionDecoder)?
         var failingSinceUS: UInt64 = 0 // first undecodable frame of the current streak
         var syncRequestedUS: UInt64 = 0 // last SYNC_REQUEST of the current streak
-        /// The video stream was replaced under the region (`awaitSyncAll`):
-        /// frames until the next sync frame are undecodable.
+        /// The video stream was replaced under the region (`awaitSyncAll`), or
+        /// the decoder stalled and was reset: frames until the next sync frame
+        /// are undecodable.
         var awaitingSync = false
+        /// A silent stall occurred on this region and has not yet recovered
+        /// with a decoded frame: `checkStalls(nowUS:)` keeps pacing
+        /// `SYNC_REQUEST` and enforcing `undecodableLimitUS` on `tick` even if
+        /// no further video frames arrive.
+        var stalled = false
     }
 
     /// What one video FRAME did.
@@ -53,6 +59,9 @@ struct VideoRegionTable {
         var blits = 0
         /// The decoder reported success.
         var decoded = true
+        /// The frame failed because the decoder hit a silent stall (timeout,
+        /// dropped frame, or zero-delivery hang).
+        var stalled = false
         /// The region has now been undecodable for longer than
         /// `undecodableLimitUS`: the engine fails the session.
         var undecodableTooLong = false
@@ -127,7 +136,8 @@ struct VideoRegionTable {
         // After a stream reset, an inter frame may predict from frames lost
         // with the old stream, and a decoder can't tell (AV1's reference
         // slots, HEVC's DPB): only a sync frame is decodable then.
-        let decoded = !(slot.awaitingSync && !sync) && decoder.decode(data, sync: sync) { pixels, rowBytes in
+        let frameBlockedByResync = slot.awaitingSync && !sync
+        let decoded = !frameBlockedByResync && decoder.decode(data, sync: sync) { pixels, rowBytes in
             guard rowBytes >= slot.w * 4, pixels.count >= (slot.h - 1) * rowBytes + slot.w * 4 else { return }
             // Tile-wise blit, LWW-gated by the frame's stamp: a tile that a
             // NEWER record already wrote (dissolve repaint that crossed this
@@ -183,9 +193,14 @@ struct VideoRegionTable {
         var result = FrameResult(blits: blits, decoded: decoded)
         if decoded {
             slots[region].awaitingSync = false
+            slots[region].stalled = false
             slots[region].failingSinceUS = 0
             slots[region].syncRequestedUS = 0
             return result
+        }
+        if !frameBlockedByResync && decoder.lastDecodeStalled {
+            result.stalled = true
+            slots[region].stalled = true
         }
         if slots[region].failingSinceUS == 0 {
             slots[region].failingSinceUS = max(nowUS, 1)
@@ -199,6 +214,41 @@ struct VideoRegionTable {
             result.requestSync = true
         }
         return result
+    }
+
+    /// Watchdog poll called from `ViewerEngine.tick(nowUS:)` (§5): detects
+    /// active region decoders whose submitted frames have gone unanswered past
+    /// their stall threshold, resets the stalled session in place, paces
+    /// `SYNC_REQUEST`, and returns `true` if a stalled region outlives
+    /// `undecodableLimitUS`. Allocates nothing on the idle/healthy path.
+    mutating func checkStalls(nowUS: UInt64,
+                              onStall: () -> Void,
+                              onSyncRequest: (_ region: Int, _ generation: UInt32) -> Void) -> Bool {
+        for i in 0..<slots.count {
+            guard slots[i].active, let decoder = slots[i].decoder else { continue }
+            let newlyStalled = decoder.checkStall(nowUS: nowUS)
+            if newlyStalled {
+                decoder.resetAfterStall()
+                slots[i].awaitingSync = true
+                slots[i].stalled = true
+                onStall()
+            } else if !slots[i].stalled {
+                continue
+            }
+            if slots[i].failingSinceUS == 0 {
+                slots[i].failingSinceUS = max(nowUS, 1)
+            } else if nowUS >= slots[i].failingSinceUS
+                        && nowUS - slots[i].failingSinceUS > Self.undecodableLimitUS {
+                return true
+            }
+            if slots[i].syncRequestedUS == 0
+                || (nowUS >= slots[i].syncRequestedUS
+                    && nowUS - slots[i].syncRequestedUS >= Self.syncRequestIntervalUS) {
+                slots[i].syncRequestedUS = max(nowUS, 1)
+                onSyncRequest(i, slots[i].generation)
+            }
+        }
+        return false
     }
 
     /// STOP: tears the region down. False (ignored) unless (region,

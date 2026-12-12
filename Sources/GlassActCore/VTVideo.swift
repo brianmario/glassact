@@ -446,13 +446,162 @@ public final class VTHEVCRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
     }
 }
 
+/// Internal seam for `VTRegionDecoder` so unit tests can deterministically drive
+/// blocking XPC hangs, silent non-deliveries (`noErr` + nil image or
+/// `kVTDecodeInfo_FrameDropped`), late unblocking after timeout, and rebuilds
+/// without relying on a real wedged `VTDecoderXPCService`.
+enum VTDecodeOutcome: @unchecked Sendable {
+    case image(CVImageBuffer)
+    case rawPixels(bytes: [UInt8], bytesPerRow: Int)
+    case dropped(status: OSStatus, infoFlags: VTDecodeInfoFlags)
+    case error(OSStatus)
+}
+
+protocol VTDecodeSessionHandle: AnyObject {}
+
+protocol VTDecodeBackend: Sendable {
+    func createSession(formatDescription: CMVideoFormatDescription,
+                       width: Int, height: Int, scalesToRegion: Bool) -> (any VTDecodeSessionHandle)?
+    func decodeFrame(session: any VTDecodeSessionHandle,
+                     formatDescription: CMVideoFormatDescription,
+                     data: [UInt8]) -> VTDecodeOutcome
+    func invalidate(session: any VTDecodeSessionHandle)
+}
+
+private final class LiveVTDecodeSession: VTDecodeSessionHandle {
+    let session: VTDecompressionSession
+    init(_ session: VTDecompressionSession) { self.session = session }
+}
+
+private struct LiveVTDecodeBackend: VTDecodeBackend {
+    /// Written by VT's output handler, which runs synchronously inside
+    /// DecodeFrame (no async flag) on the session's `vtQueue` before
+    /// `DecodeFrame` returns.
+    private final class DecodeResult: @unchecked Sendable {
+        var called = false
+        var status: OSStatus = noErr
+        var infoFlags: VTDecodeInfoFlags = []
+        var image: CVImageBuffer?
+    }
+
+    func createSession(formatDescription: CMVideoFormatDescription,
+                       width: Int, height: Int, scalesToRegion: Bool) -> (any VTDecodeSessionHandle)? {
+        // AV1 at the region's size: VideoToolbox scales a reduced frame (coded smaller than the
+        // region, with the region as its render size) up to it itself, which it otherwise outputs
+        // at its coded size; its scaling scores as vImage's Lanczos (BENCHMARKS "reduced frames
+        // for video"). HEVC as it was.
+        var attrs: [CFString: Any] = [
+            kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_32BGRA,
+        ]
+        if scalesToRegion { (attrs[kCVPixelBufferWidthKey], attrs[kCVPixelBufferHeightKey]) = (width, height) }
+        var s: VTDecompressionSession?
+        guard VTDecompressionSessionCreate(
+            allocator: nil, formatDescription: formatDescription, decoderSpecification: nil,
+            imageBufferAttributes: attrs as CFDictionary, outputCallback: nil,
+            decompressionSessionOut: &s) == noErr, let s else { return nil }
+        return LiveVTDecodeSession(s)
+    }
+
+    func decodeFrame(session: any VTDecodeSessionHandle,
+                     formatDescription: CMVideoFormatDescription,
+                     data: [UInt8]) -> VTDecodeOutcome {
+        guard let live = session as? LiveVTDecodeSession else { return .error(-1) }
+        // Allocate a CoreMedia-owned block buffer so memory stays valid even if
+        // `VTDecompressionSessionDecodeFrame` hangs past the caller's timeout
+        // and outlives the caller's stack frame.
+        var blockBuffer: CMBlockBuffer?
+        let allocStatus = CMBlockBufferCreateWithMemoryBlock(
+            allocator: kCFAllocatorDefault, memoryBlock: nil,
+            blockLength: data.count, blockAllocator: kCFAllocatorDefault,
+            customBlockSource: nil, offsetToData: 0, dataLength: data.count,
+            flags: kCMBlockBufferAssureMemoryNowFlag, blockBufferOut: &blockBuffer)
+        guard allocStatus == noErr, let blockBuffer else { return .error(allocStatus) }
+        let copyStatus: OSStatus = data.withUnsafeBytes { src in
+            guard let base = src.baseAddress else { return -1 }
+            return CMBlockBufferReplaceDataBytes(
+                with: base, blockBuffer: blockBuffer,
+                offsetIntoDestination: 0, dataLength: data.count)
+        }
+        guard copyStatus == noErr else { return .error(copyStatus) }
+
+        var sampleBuffer: CMSampleBuffer?
+        var sampleSize = data.count
+        let sampleStatus = CMSampleBufferCreateReady(
+            allocator: nil, dataBuffer: blockBuffer, formatDescription: formatDescription,
+            sampleCount: 1, sampleTimingEntryCount: 0, sampleTimingArray: nil,
+            sampleSizeEntryCount: 1, sampleSizeArray: &sampleSize,
+            sampleBufferOut: &sampleBuffer)
+        guard sampleStatus == noErr, let sampleBuffer else { return .error(sampleStatus) }
+
+        let result = DecodeResult()
+        var submitInfoFlags: VTDecodeInfoFlags = []
+        let submit = VTDecompressionSessionDecodeFrame(
+            live.session, sampleBuffer: sampleBuffer, flags: [], infoFlagsOut: &submitInfoFlags
+        ) { status, cbInfoFlags, imageBuffer, _, _ in
+            // Synchronous decode on the session's dedicated vtQueue: runs inline
+            // before DecodeFrame returns.
+            result.called = true
+            result.status = status
+            result.infoFlags = cbInfoFlags
+            result.image = imageBuffer
+        }
+        if submit != noErr { return .error(submit) }
+        if result.status != noErr { return .error(result.status) }
+        let combinedFlags = submitInfoFlags.union(result.infoFlags)
+        if combinedFlags.contains(.frameDropped) || !result.called {
+            return .dropped(status: noErr, infoFlags: combinedFlags)
+        }
+        guard let imageBuffer = result.image else {
+            return .dropped(status: noErr, infoFlags: combinedFlags)
+        }
+        return .image(imageBuffer)
+    }
+
+    func invalidate(session: any VTDecodeSessionHandle) {
+        guard let live = session as? LiveVTDecodeSession else { return }
+        VTDecompressionSessionInvalidate(live.session)
+    }
+}
+
 /// Decode side: hardware HEVC (parameter-set config) and hardware AV1
 /// (`av1C` config; M3 and later — VideoToolbox has no software AV1 decoder,
 /// so `start` fails on older Macs).
-/// Synchronous decode (no async decompression flag), so `onPixels` fires
-/// inline on the caller's thread — the viewer engine's queue — honoring the
-/// VideoRegionDecoder contract without any hop.
-public final class VTRegionDecoder: VideoRegionDecoder {
+///
+/// Off-queue XPC isolation & silent-stall watchdog (§5): every VideoToolbox
+/// call (create, decode, invalidate) runs on a per-session serial queue
+/// (`glassact.vt.decode.<id>`), never directly on the viewer engine's
+/// `applyQueue`. `start` and `decode` wait with bounded timeouts
+/// (`startTimeout` / `decodeTimeout`), and `onPixels` still fires inline on
+/// the caller's thread (`applyQueue`). If `VTDecoderXPCService` hangs past
+/// `decodeTimeout`, silently drops a frame (`kVTDecodeInfo_FrameDropped`), or
+/// returns `noErr` with no image, the wedged session is abandoned
+/// asynchronously on its own queue, a fresh session is pre-warmed on a new
+/// queue while `SYNC_REQUEST` flies to the Host, and `decode` returns `false`
+/// with `lastDecodeStalled == true` so the viewer recovers in place without
+/// freezing `applyQueue`.
+public final class VTRegionDecoder: VideoRegionDecoder, @unchecked Sendable {
+    /// Submitted-vs-delivered watchdog counters for this decoder instance.
+    public struct Stats: Sendable, Equatable {
+        /// Frames submitted to the decompression session.
+        public var submitted: UInt64 = 0
+        /// Frames delivered with a valid pixel buffer of the expected size.
+        public var delivered: UInt64 = 0
+        /// Silent stalls detected (decode timeout, `kVTDecodeInfo_FrameDropped`,
+        /// or `noErr` without a delivered image buffer).
+        public var stalls: UInt64 = 0
+        /// Session rebuilds triggered after a stall, error, or watchdog reset.
+        public var rebuilds: UInt64 = 0
+    }
+
+    /// How long `start` waits for `VTDecompressionSessionCreate` before
+    /// reporting failure (matches `VTHEVCRegionEncoder.startTimeout`).
+    public static let defaultStartTimeout: DispatchTimeInterval = .seconds(2)
+    /// How long `decode` waits for one frame before treating the VideoToolbox
+    /// session as silently stalled (5K keyframe is ~20–27 ms, inter ~8–9 ms;
+    /// 500 ms matches `VideoRegionTable.syncRequestIntervalUS` and leaves room
+    /// for 3 recovery attempts before the 2 s `undecodableLimitUS` deadline).
+    public static let defaultDecodeTimeout: DispatchTimeInterval = .milliseconds(500)
+
     /// Hardware AV1 decode that actually works: Apple silicon M3 and later.
     /// VideoToolbox's own answer isn't enough: a macOS VM (the CI runner)
     /// reports hardware AV1 support and then fails to create a session, and a
@@ -478,24 +627,191 @@ public final class VTRegionDecoder: VideoRegionDecoder {
         av1 && canDecodeAV1 ? [VideoCodec.av1, VideoCodec.hevc] : [VideoCodec.hevc]
     }
 
-    private var session: VTDecompressionSession?
+    /// One decompression session confined to its own serial queue. Abandoning
+    /// a wedged box never blocks the engine queue or the replacement session's
+    /// fresh queue; whenever the hung XPC call eventually returns, the box
+    /// drops any late image buffer and invalidates the old session on its own
+    /// queue.
+    private final class SessionBox: @unchecked Sendable {
+        enum DecodeCallResult {
+            case outcome(VTDecodeOutcome)
+            case timedOut
+            case createFailed
+        }
+
+        private static let nextID = Atomic<Int>(0)
+        private let queue: DispatchQueue
+        private let backend: any VTDecodeBackend
+        /// Touched ONLY on `queue`.
+        private var session: (any VTDecodeSessionHandle)?
+
+        private struct State {
+            var abandoned = false
+            var createSucceeded = false
+        }
+        private let state = Mutex(State())
+        private let createReady = DispatchSemaphore(value: 0)
+        /// Engine-queue confined: once `createReady` has been consumed,
+        /// subsequent frames skip the semaphore wait completely.
+        private var readyConsumed = false
+        private var readySucceeded = false
+
+        init(backend: any VTDecodeBackend, formatDescription: CMVideoFormatDescription,
+             width: Int, height: Int, scalesToRegion: Bool) {
+            let id = Self.nextID.add(1, ordering: .relaxed).newValue
+            self.backend = backend
+            self.queue = DispatchQueue(label: "glassact.vt.decode.\(id)", qos: .userInteractive)
+            queue.async { [self] in
+                let created = backend.createSession(
+                    formatDescription: formatDescription, width: width, height: height, scalesToRegion: scalesToRegion)
+                let abandoned = state.withLock { s -> Bool in
+                    s.createSucceeded = created != nil
+                    return s.abandoned
+                }
+                if let created {
+                    if abandoned {
+                        backend.invalidate(session: created)
+                    } else {
+                        self.session = created
+                    }
+                }
+                createReady.signal()
+            }
+        }
+
+        enum ReadyResult {
+            case ready
+            case failed
+            case timedOut
+        }
+
+        /// Engine queue only.
+        func waitUntilReady(deadline: DispatchTime) -> ReadyResult {
+            if readyConsumed {
+                return readySucceeded ? .ready : .failed
+            }
+            guard createReady.wait(timeout: deadline) == .success else {
+                return .timedOut
+            }
+            readyConsumed = true
+            readySucceeded = state.withLock { $0.createSucceeded && !$0.abandoned }
+            return readySucceeded ? .ready : .failed
+        }
+
+        private final class Reply: @unchecked Sendable {
+            struct Payload {
+                var timedOut = false
+                var outcome: VTDecodeOutcome?
+            }
+            let state = Mutex(Payload())
+            let done = DispatchSemaphore(value: 0)
+        }
+
+        /// Engine queue only. Total wall time is strictly bounded by `timeout`
+        /// (shared across any pending background pre-warm + the decode call).
+        func decode(formatDescription: CMVideoFormatDescription,
+                    data: [UInt8], timeout: DispatchTimeInterval) -> DecodeCallResult {
+            let deadline = DispatchTime.now() + timeout
+            switch waitUntilReady(deadline: deadline) {
+            case .ready: break
+            case .failed: return .createFailed
+            case .timedOut: return .timedOut
+            }
+
+            let reply = Reply()
+            queue.async { [self] in
+                guard let active = self.session, !state.withLock({ $0.abandoned }) else {
+                    reply.state.withLock { $0.outcome = .error(-1) }
+                    reply.done.signal()
+                    return
+                }
+                let outcome = backend.decodeFrame(session: active, formatDescription: formatDescription, data: data)
+                let callerTimedOut = reply.state.withLock { payload -> Bool in
+                    if payload.timedOut { return true }
+                    payload.outcome = outcome
+                    return false
+                }
+                if callerTimedOut {
+                    // Caller already timed out and abandoned this box; drop any
+                    // late pixel buffer here and tear down the wedged session.
+                    self.invalidateOnQueue()
+                }
+                reply.done.signal()
+            }
+
+            if reply.done.wait(timeout: deadline) == .timedOut {
+                let lateOutcome: VTDecodeOutcome? = reply.state.withLock { payload in
+                    if let already = payload.outcome {
+                        // Decode finished right as the wait expired: use it.
+                        payload.outcome = nil
+                        return already
+                    }
+                    payload.timedOut = true
+                    return nil
+                }
+                if let lateOutcome { return .outcome(lateOutcome) }
+                return .timedOut
+            }
+            let outcome = reply.state.withLock { payload -> VTDecodeOutcome? in
+                let o = payload.outcome
+                payload.outcome = nil
+                return o
+            }
+            return outcome.map(DecodeCallResult.outcome) ?? .outcome(.error(-1))
+        }
+
+        /// Engine queue (or deinit). Never blocks the caller.
+        func abandon() {
+            let already = state.withLock { s -> Bool in
+                let prev = s.abandoned
+                s.abandoned = true
+                return prev
+            }
+            guard !already else { return }
+            queue.async { [self] in
+                self.invalidateOnQueue()
+            }
+        }
+
+        private func invalidateOnQueue() {
+            if let s = session {
+                session = nil
+                backend.invalidate(session: s)
+            }
+        }
+    }
+
+    public private(set) var stats = Stats()
+    public private(set) var lastDecodeStalled = false
+
+    private let backend: any VTDecodeBackend
+    private let startTimeout: DispatchTimeInterval
+    private let decodeTimeout: DispatchTimeInterval
+    private var sessionBox: SessionBox?
     private var formatDescription: CMVideoFormatDescription?
     private var width = 0
     private var height = 0
     private var awaitingSync = false
-    /// AV1: the session outputs at the region's size (see `createSession`).
+    /// AV1: the session outputs at the region's size (see `LiveVTDecodeBackend`).
     private var scalesToRegion = false
 
-    /// Written by VT's output handler, which runs synchronously inside
-    /// DecodeFrame (no async flag) — before `decode` reads it.
-    private final class DecodeResult: @unchecked Sendable {
-        var status: OSStatus = noErr
-        var image: CVImageBuffer?
+    public convenience init() {
+        self.init(backend: LiveVTDecodeBackend(),
+                  startTimeout: Self.defaultStartTimeout,
+                  decodeTimeout: Self.defaultDecodeTimeout)
     }
 
-    public init() {}
+    init(backend: any VTDecodeBackend,
+         startTimeout: DispatchTimeInterval = VTRegionDecoder.defaultStartTimeout,
+         decodeTimeout: DispatchTimeInterval = VTRegionDecoder.defaultDecodeTimeout) {
+        self.backend = backend
+        self.startTimeout = startTimeout
+        self.decodeTimeout = decodeTimeout
+    }
 
     public func start(codec: UInt8, config: [UInt8], width: Int, height: Int) -> Bool {
+        stop()
+        stats = Stats()
         self.width = width
         self.height = height
         scalesToRegion = codec == VideoCodec.av1
@@ -504,6 +820,21 @@ public final class VTRegionDecoder: VideoRegionDecoder {
         case VideoCodec.av1: return startAV1(config: config)
         default: return false
         }
+    }
+
+    /// Test helper: start with a synthetic format description so watchdog tests
+    /// run deterministically on every host (including Intel and CI VMs without
+    /// hardware AV1).
+    func startWithFormatDescriptionForTesting(_ desc: CMVideoFormatDescription,
+                                              width: Int, height: Int,
+                                              scalesToRegion: Bool = false) -> Bool {
+        stop()
+        stats = Stats()
+        self.width = width
+        self.height = height
+        self.scalesToRegion = scalesToRegion
+        formatDescription = desc
+        return createSessionSynchronously(with: desc)
     }
 
     /// AV1: the wire config is the av1C record. It becomes the format
@@ -521,7 +852,7 @@ public final class VTRegionDecoder: VideoRegionDecoder {
             extensions: extensions as CFDictionary, formatDescriptionOut: &desc) == noErr,
               let desc else { return false }
         formatDescription = desc
-        return createSession(with: desc)
+        return createSessionSynchronously(with: desc)
     }
 
     private func startHEVC(config: [UInt8]) -> Bool {
@@ -565,95 +896,116 @@ public final class VTRegionDecoder: VideoRegionDecoder {
         }
         guard status == noErr, let desc else { return false }
         formatDescription = desc
-        return createSession(with: desc)
+        return createSessionSynchronously(with: desc)
     }
 
-    private func createSession(with desc: CMVideoFormatDescription) -> Bool {
-        // AV1 at the region's size: VideoToolbox scales a reduced frame (coded smaller than the
-        // region, with the region as its render size) up to it itself, which it otherwise outputs
-        // at its coded size; its scaling scores as vImage's Lanczos (BENCHMARKS "reduced frames
-        // for video"). HEVC as it was.
-        var attrs: [CFString: Any] = [
-            kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_32BGRA,
-        ]
-        if scalesToRegion { (attrs[kCVPixelBufferWidthKey], attrs[kCVPixelBufferHeightKey]) = (width, height) }
-        var s: VTDecompressionSession?
-        guard VTDecompressionSessionCreate(
-            allocator: nil, formatDescription: desc, decoderSpecification: nil,
-            imageBufferAttributes: attrs as CFDictionary, outputCallback: nil,
-            decompressionSessionOut: &s) == noErr, let s else { return false }
-        session = s
-        return true
+    private func createSessionSynchronously(with desc: CMVideoFormatDescription) -> Bool {
+        let box = SessionBox(backend: backend, formatDescription: desc,
+                             width: width, height: height, scalesToRegion: scalesToRegion)
+        switch box.waitUntilReady(deadline: .now() + startTimeout) {
+        case .ready:
+            sessionBox = box
+            return true
+        case .failed, .timedOut:
+            box.abandon()
+            sessionBox = nil
+            formatDescription = nil
+            return false
+        }
     }
 
-    /// Recovery: any decode failure — a session invalidated under us
-    /// (kVTInvalidSessionErr after sleep/wake or a media-engine reset) or
-    /// corrupt data — rebuilds the session from the stored format
-    /// description and drops frames until the next sync frame (a P-frame
-    /// references state the new session doesn't have). Failures report
-    /// `false`, so the engine asks the host for a sync frame (SYNC_REQUEST,
-    /// §5) and, as a last resort, escalates a region that stays undecodable.
+    /// Abandons the current session asynchronously on its own queue and
+    /// pre-warms a replacement on a fresh queue while `SYNC_REQUEST` flies to
+    /// the Host — zero blocking on `applyQueue`.
+    private func rebuildAfterFailure() {
+        sessionBox?.abandon()
+        sessionBox = nil
+        awaitingSync = true
+        stats.rebuilds += 1
+        if let formatDescription {
+            sessionBox = SessionBox(backend: backend, formatDescription: formatDescription,
+                                    width: width, height: height, scalesToRegion: scalesToRegion)
+        }
+    }
+
+    public func resetAfterStall() {
+        rebuildAfterFailure()
+    }
+
+    /// Recovery: any decode failure — a silent stall (timeout, dropped frame,
+    /// or `noErr` with no image), a session invalidated under us
+    /// (`kVTInvalidSessionErr` after sleep/wake or a media-engine reset), or
+    /// corrupt data — abandons the old session off-queue, pre-warms a fresh
+    /// session from the stored format description on a new queue, and drops
+    /// frames until the next sync frame (a P-frame references state the new
+    /// session doesn't have). Failures report `false`, so the engine asks the
+    /// host for a sync frame (`SYNC_REQUEST`, §5) and, as a last resort,
+    /// escalates a region that stays undecodable.
     @discardableResult
     public func decode(_ data: [UInt8], sync: Bool,
                        onPixels: (_ pixels: UnsafeRawBufferPointer, _ bytesPerRow: Int) -> Void) -> Bool {
+        lastDecodeStalled = false
         guard let formatDescription, !data.isEmpty else { return false }
         if awaitingSync && !sync { return false }
-        if session == nil, !createSession(with: formatDescription) { return false }
-        guard let session else { return false }
-        // Decode is synchronous (the output handler runs before DecodeFrame
-        // returns), so the block buffer can borrow `data`'s storage instead
-        // of allocating and copying it (kCFAllocatorNull: never freed by CM).
-        let result = DecodeResult()
-        let status: OSStatus = data.withUnsafeBytes { src -> OSStatus in
-            var blockBuffer: CMBlockBuffer?
-            guard CMBlockBufferCreateWithMemoryBlock(
-                allocator: nil, memoryBlock: UnsafeMutableRawPointer(mutating: src.baseAddress!),
-                blockLength: data.count, blockAllocator: kCFAllocatorNull,
-                customBlockSource: nil, offsetToData: 0, dataLength: data.count,
-                flags: 0, blockBufferOut: &blockBuffer) == noErr, let blockBuffer else { return -1 }
-            var sampleBuffer: CMSampleBuffer?
-            var sampleSize = data.count
-            guard CMSampleBufferCreateReady(
-                allocator: nil, dataBuffer: blockBuffer, formatDescription: formatDescription,
-                sampleCount: 1, sampleTimingEntryCount: 0, sampleTimingArray: nil,
-                sampleSizeEntryCount: 1, sampleSizeArray: &sampleSize,
-                sampleBufferOut: &sampleBuffer) == noErr, let sampleBuffer else { return -1 }
-            let submit = VTDecompressionSessionDecodeFrame(
-                session, sampleBuffer: sampleBuffer, flags: [], infoFlagsOut: nil
-            ) { status, _, imageBuffer, _, _ in
-                // Synchronous decode: runs inline before DecodeFrame returns.
-                result.status = status
-                result.image = imageBuffer
-            }
-            return submit != noErr ? submit : result.status
+        if sessionBox == nil {
+            sessionBox = SessionBox(backend: backend, formatDescription: formatDescription,
+                                    width: width, height: height, scalesToRegion: scalesToRegion)
         }
-        guard status == noErr, let imageBuffer = result.image,
-              CVPixelBufferGetWidth(imageBuffer) == width,
-              CVPixelBufferGetHeight(imageBuffer) == height else {
-            VTDecompressionSessionInvalidate(session)
-            self.session = nil
-            awaitingSync = true
-            _ = createSession(with: formatDescription) // retried lazily if this fails
+        guard let box = sessionBox else { return false }
+
+        stats.submitted += 1
+        switch box.decode(formatDescription: formatDescription, data: data, timeout: decodeTimeout) {
+        case let .outcome(.image(imageBuffer)):
+            guard CVPixelBufferGetWidth(imageBuffer) == width,
+                  CVPixelBufferGetHeight(imageBuffer) == height else {
+                rebuildAfterFailure()
+                return false
+            }
+            CVPixelBufferLockBaseAddress(imageBuffer, .readOnly)
+            defer { CVPixelBufferUnlockBaseAddress(imageBuffer, .readOnly) }
+            guard let base = CVPixelBufferGetBaseAddress(imageBuffer) else {
+                stats.stalls += 1
+                lastDecodeStalled = true
+                rebuildAfterFailure()
+                return false
+            }
+            let stride = CVPixelBufferGetBytesPerRow(imageBuffer)
+            awaitingSync = false
+            stats.delivered += 1
+            // Hand the engine the decoder's own buffer and stride — it blits
+            // straight into the overlay (copying into a tight array first would
+            // be a full extra frame copy per frame).
+            onPixels(UnsafeRawBufferPointer(start: base, count: stride * (height - 1) + width * 4), stride)
+            return true
+
+        case let .outcome(.rawPixels(bytes, rowBytes)):
+            guard rowBytes >= width * 4, bytes.count >= (height - 1) * rowBytes + width * 4 else {
+                rebuildAfterFailure()
+                return false
+            }
+            awaitingSync = false
+            stats.delivered += 1
+            bytes.withUnsafeBytes { onPixels($0, rowBytes) }
+            return true
+
+        case .timedOut, .outcome(.dropped):
+            stats.stalls += 1
+            lastDecodeStalled = true
+            rebuildAfterFailure()
+            return false
+
+        case .createFailed, .outcome(.error):
+            rebuildAfterFailure()
             return false
         }
-        awaitingSync = false
-        // Hand the engine the decoder's own buffer and stride — it blits
-        // straight into the canvas (copying into a tight array first would
-        // be a full extra frame copy per frame).
-        CVPixelBufferLockBaseAddress(imageBuffer, .readOnly)
-        defer { CVPixelBufferUnlockBaseAddress(imageBuffer, .readOnly) }
-        guard let base = CVPixelBufferGetBaseAddress(imageBuffer) else { return false }
-        let stride = CVPixelBufferGetBytesPerRow(imageBuffer)
-        onPixels(UnsafeRawBufferPointer(start: base, count: stride * (height - 1) + width * 4), stride)
-        return true
     }
 
     public func stop() {
-        if let session {
-            VTDecompressionSessionInvalidate(session)
-        }
-        session = nil
+        sessionBox?.abandon()
+        sessionBox = nil
         formatDescription = nil
+        awaitingSync = false
+        lastDecodeStalled = false
     }
 
     deinit {

@@ -18,8 +18,10 @@ import Testing
         b.bytesIn += 2_500_000 // 2.5 MB in 2 s = 10 Mbit/s
         b.recordsApplied += 7
         b.videoFramesApplied = 120
+        b.videoDecoderStalls = 2
         let line = b.intervalFields(since: a, seconds: 2)
         #expect(line.hasPrefix("rx_mbps=10.0 rx_bytes=2500000"))
-        #expect(line.contains("records_applied=7") && line.contains("video_frames=120") && line.contains("malformed=0"))
+        #expect(line.contains("records_applied=7") && line.contains("video_frames=120")
+                && line.contains("video_decoder_stalls=2") && line.contains("malformed=0"))
     }
 }

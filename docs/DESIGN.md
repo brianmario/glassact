@@ -1524,6 +1524,21 @@ the bitmap ACK. That covers records that were:
   SYNC_REQUEST at once, and the viewer asks again at most every 500 ms
   while the region stays undecodable. The region recovers in place: no new
   START, and the session carries on.
+- **Off-queue VideoToolbox isolation and silent-stall watchdog
+  (`VTRegionDecoder`, `VideoRegionTable.checkStalls`):** every VideoToolbox
+  decompression call (create, decode, invalidate) runs on a per-session serial
+  queue (`glassact.vt.decode.<id>`) rather than directly on `applyQueue`, with
+  bounded `startTimeout` (2 s) and `decodeTimeout` (500 ms) and a
+  CoreMedia-owned `CMBlockBuffer` copy so a hung `VTDecoderXPCService` call
+  never blocks `applyQueue` or dereferences freed memory. Each decoder tracks
+  submitted vs. delivered frames (`VTRegionDecoder.Stats`); a decode timeout,
+  `kVTDecodeInfo_FrameDropped`, or `noErr` with no delivered image marks a
+  silent stall, abandons the wedged session asynchronously on its own queue,
+  pre-warms a fresh session on a new queue while `SYNC_REQUEST` flies to the
+  host, and increments `videoDecoderStalls` (`video_decoder_stalls`).
+  `ViewerEngine.tick` also polls `VideoRegionTable.checkStalls` so a stalled
+  decoder keeps pacing `SYNC_REQUEST` (every 500 ms) and escalates past the
+  2 s deadline even if no further video frames arrive.
 - **After a video stream reset** (§3.7) every live region takes only a sync
   frame: frames the Host sent before it heard of the loss go out on the new
   stream under the same generation, after the ones lost with the old stream,

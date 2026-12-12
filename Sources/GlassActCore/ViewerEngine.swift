@@ -43,6 +43,9 @@ public struct ViewerStats: Sendable {
     public var recordsRejectedNacked = 0
     /// Video frames a region decoder could not decode (see VideoRegionDecoder).
     public var videoDecodeFailures = 0
+    /// Video decoder silent stalls detected (decode timeout, dropped frame,
+    /// `noErr` with no image, or tick-polled stall watchdog — §5).
+    public var videoDecoderStalls = 0
     /// SYNC_REQUESTs sent: an undecodable region asking the host for a
     /// sync frame instead of failing the session (§5).
     public var videoSyncRequests = 0
@@ -731,6 +734,7 @@ public final class ViewerEngine: @unchecked Sendable {
         }
         if !result.decoded {
             stats.videoDecodeFailures += 1
+            if result.stalled { stats.videoDecoderStalls += 1 }
             if result.undecodableTooLong {
                 // Last resort: the sync frames asked for below never got
                 // the region decoding again.
@@ -966,9 +970,22 @@ public final class ViewerEngine: @unchecked Sendable {
         }
     }
 
-    /// ACK cadence (§3.5) + reassembly expiry. Call regularly (~1 ms in tests).
+    /// ACK cadence (§3.5) + reassembly expiry + decoder silent-stall watchdog (§5).
+    /// Call regularly (~1 ms in tests, 4 ms in ViewerSession).
     public func tick(nowUS: UInt64) {
         guard state == .running else { return }
+        let stalledTooLong = video.checkStalls(
+            nowUS: nowUS,
+            onStall: { stats.videoDecoderStalls += 1 },
+            onSyncRequest: { region, generation in
+                stats.videoSyncRequests += 1
+                sendControl(.syncRequest(region: UInt8(region), generation: generation))
+            }
+        )
+        if stalledTooLong {
+            enterFailed("video region stalled for > \(VideoRegionTable.undecodableLimitUS / 1000) ms")
+            return
+        }
         // What the link delivered, for the host's link estimate (§4.9). Only
         // when pixels arrived since the last report: idle sends nothing
         // (INV-10).

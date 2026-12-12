@@ -122,7 +122,30 @@ import GlassActTestSupport
         }
         decoder.stop()
         #expect(decodedCount == frameCount, "every frame must decode")
+        #expect(decoder.stats.submitted == UInt64(frameCount))
+        #expect(decoder.stats.delivered == UInt64(frameCount))
+        #expect(decoder.stats.stalls == 0)
+        #expect(decoder.stats.rebuilds == 0)
         #expect(lastPSNR > 30, "decoded quality on predictable content must be high (PSNR \(lastPSNR))")
+
+        // Corrupt frame mid-stream must trigger rebuild, drop non-sync frames,
+        // and recover cleanly on the next real IDR sync frame.
+        let recovery = VTRegionDecoder()
+        #expect(recovery.start(codec: VideoCodec.hevc, config: out[0].config ?? [],
+                               width: width, height: height))
+        #expect(recovery.decode(out[0].data, sync: true) { _, _ in })
+        #expect(!recovery.decode([0x00, 0x00, 0x00, 0x04, 0xFF, 0xFF, 0xFF, 0xFF], sync: false) { _, _ in })
+        #expect(recovery.stats.rebuilds == 1)
+        let submittedAfterFail = recovery.stats.submitted
+        // Non-sync frame while awaiting sync is dropped before hitting VT.
+        #expect(!recovery.decode(out[1].data, sync: false) { _, _ in })
+        #expect(recovery.stats.submitted == submittedAfterFail)
+        // Fresh IDR recovers the rebuilt session in place.
+        var recoveredPixels = false
+        #expect(recovery.decode(out[0].data, sync: true) { _, _ in recoveredPixels = true })
+        #expect(recoveredPixels)
+        #expect(recovery.stats.delivered == 2)
+        recovery.stop()
 
         // Wrong codec id and garbage config must be rejected cleanly.
         #expect(!VTRegionDecoder().start(codec: VideoCodec.reservedH264,
