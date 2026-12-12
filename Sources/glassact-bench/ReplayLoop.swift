@@ -373,10 +373,12 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
     host.start(nowUS: 0)
     drive(untilUS: 300_000)
     guard host.state == .running && viewer.state == .running else { throw BenchError("handshake failed") }
-    if opts.has("prefer-smoothness") {
-        // The Viewer's Prefer Smooth Motion: QUALITY preference 2, over the
-        // link, before the first region forms.
-        viewer.sendQualityPolicy(presentedScalePct: 100, floor: 0, preferSharpness: false, preferSmoothness: true)
+    if opts.has("prefer-sharpness") || opts.has("prefer-smoothness") {
+        // The Viewer's Moving content preference (QUALITY preference 1 or 2),
+        // over the link, before the first region forms.
+        let sharp = opts.has("prefer-sharpness")
+        viewer.sendQualityPolicy(presentedScalePct: 100, floor: 0, preferSharpness: sharp,
+                                 preferSmoothness: !sharp && opts.has("prefer-smoothness"))
         drive(untilUS: link.nowUS + 300_000)
     }
 
@@ -595,7 +597,8 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
     startup cap \(host.videoRate.startupCap.map { String(format: "%.1f Mbit/s", Double($0) / 1e6) } ?? "none")
       video coverage: \(String(format: "%.1f", coverageSamples == 0 ? 0 : 100 * Double(coverageVideoTiles) / Double(coverageSamples * TileGrid(width: width, height: height).count)))% of screen-time on video  \
     handoffs: reveal \(host.stats.overlayHandoffReveals)  record \(host.stats.overlayHandoffRecords)  \
-    re-sharpens \(host.stats.videoRefreshes)
+    re-sharpens \(host.stats.videoRefreshes)\
+    \(host.stats.crispTicksHeldLossless > 0 || host.stats.crispVideoFormations > 0 ? "  crisp LAN: held \(host.stats.crispTicksHeldLossless) formed \(host.stats.crispVideoFormations) (B:\(host.stats.crispFormBytes) T:\(host.stats.crispFormTiles) E:\(host.stats.crispFormEncode) BP:\(host.stats.crispFormBackpressure))" : "")
       rate: \(opts.has("limit-mbit") ? "limit \(opts.int("limit-mbit", 25)) Mbit/s" : "auto")  \
     governor \(String(format: "%.3f", Double(host.stats.governorRate) / 1e6)) MB/s at end  \
     tiles deferred \(host.stats.governorDeferredTiles)
