@@ -1,13 +1,17 @@
 // Updates through Sparkle (DESIGN §13, RELEASING.md).
 //
-// Each app reads its appcast from GitHub's /releases/latest/download/ redirect
-// (`cache-control: no-cache` straight to the release asset blob), avoiding
-// raw.githubusercontent.com's 5-minute Fastly CDN cache. Whenever a release or
-// pre-release is published, edited, or deleted, .github/workflows/appcast.yml
-// merges the newest stable release (default channel) with any newer pre-release
-// (`prerelease` channel) onto the latest stable release's *-appcast.xml assets
-// (and onto the legacy `appcast` branch for 26.12.1–26.12.4 builds).
+// Full-release updates (Pre-release Updates = Off) read GitHub's
+// /releases/latest/download/ redirect (`cache-control: no-cache` straight to
+// the latest stable immutable release's appcast, avoiding raw.githubusercontent.com's
+// Fastly CDN cache).
+//
+// Pre-release modes (Until Next Full Release / Always) switch via
+// AppUpdater.feedURLString(for:) to the combined `appcast` branch feed, which
+// .github/workflows/appcast.yml updates with both the newest published stable
+// release (default channel) and any newer published pre-release (`prerelease`
+// channel) without modifying immutable release assets.
 GLASSACT_UPDATE_FEED_URL = https:/$()/github.com/brianmario/glassact/releases/latest/download/$(TARGET_NAME:lower)-appcast.xml
+GLASSACT_PRERELEASE_FEED_URL = https:/$()/raw.githubusercontent.com/brianmario/glassact/appcast/$(TARGET_NAME:lower)-appcast.xml
 
 // The EdDSA public key updates are signed with (Sparkle's generate_keys;
 // the private half is the SPARKLE_ED_PRIVATE_KEY secret). A fork that

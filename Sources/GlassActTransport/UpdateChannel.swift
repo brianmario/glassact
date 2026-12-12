@@ -104,6 +104,28 @@ public enum UpdateChannel {
         }
     }
 
+    /// Feed URL override for Sparkle's `feedURLString(for:)`.
+    ///
+    /// - `.regular` returns `nil`, keeping Sparkle on `SUFeedURL`
+    ///   (`/releases/latest/download/<app>-appcast.xml`, zero CDN cache and native
+    ///   to GitHub Immutable Releases).
+    /// - `.prereleaseOnce` and `.prerelease` return `prereleaseFeedURL`
+    ///   (`raw.githubusercontent.com/.../appcast/<app>-appcast.xml`), which
+    ///   `.github/workflows/appcast.yml` keeps updated with both the newest stable
+    ///   and newest pre-release items without mutating immutable release assets.
+    public static func feedURLString(
+        for preference: Preference,
+        prereleaseFeedURL: String?
+    ) -> String? {
+        switch preference {
+        case .regular:
+            return nil
+        case .prereleaseOnce, .prerelease:
+            guard let url = prereleaseFeedURL, !url.isEmpty else { return nil }
+            return url
+        }
+    }
+
     /// Returns the index in `candidates` of the newest eligible stable release to
     /// prefer over Sparkle's default selection, or `nil` to let Sparkle pick natively.
     ///

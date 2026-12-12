@@ -66,7 +66,7 @@ final class FakeStream: CaptureStream {
     let index: Int
     let filter: String
     let settings: CaptureSettings
-    private unowned let backend: FakeBackend
+    private weak var backend: FakeBackend?
     private let onStop: @Sendable (CaptureStop) -> Void
     var failsToStart = false
     var held = false
@@ -88,7 +88,7 @@ final class FakeStream: CaptureStream {
     nonisolated func start() async throws { try await run() }
 
     private func run() async throws {
-        backend.log.append("start \(index)")
+        backend?.log.append("start \(index)")
         if failsToStart { throw FakeBackend.Failure() }
         if held { await withCheckedContinuation { waiting = $0 } }
         started = true
@@ -104,7 +104,7 @@ final class FakeStream: CaptureStream {
 
     private func markStopped() {
         stopped = true
-        backend.log.append("stop \(index)")
+        backend?.log.append("stop \(index)")
     }
 
     nonisolated func apply(_ settings: CaptureSettings) {
