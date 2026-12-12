@@ -672,7 +672,6 @@ final class UDPSocket: @unchecked Sendable {
 
     private func drainReadable() {
         guard !closed else { return }
-        let nowUS = MonotonicClock.nowUS
         var readAny = false
         if connected {
             for _ in 0..<Self.maxPacketsPerDrain {
@@ -682,7 +681,11 @@ final class UDPSocket: @unchecked Sendable {
                     break
                 }
                 readAny = true
-                onClientPacket?(rxBuf, n, nowUS)
+                // Sample a fresh timestamp per packet: during handshake `receiveOnly`
+                // steps and transmits synchronously inside the loop, so a loopback ACK
+                // read on a later iteration must not see a timestamp earlier than the
+                // packet it acknowledges.
+                onClientPacket?(rxBuf, n, MonotonicClock.nowUS)
                 if closed { return }
             }
         } else {
@@ -699,14 +702,15 @@ final class UDPSocket: @unchecked Sendable {
                     break
                 }
                 readAny = true
+                let packetNowUS = MonotonicClock.nowUS
                 withUnsafePointer(to: &from) { ptr in
-                    onServerPacket?(rxBuf, n, ptr, fromLen, nowUS)
+                    onServerPacket?(rxBuf, n, ptr, fromLen, packetNowUS)
                 }
                 if closed { return }
             }
         }
         if readAny && !closed {
-            onDrainComplete?(nowUS)
+            onDrainComplete?(MonotonicClock.nowUS)
         }
     }
 }
