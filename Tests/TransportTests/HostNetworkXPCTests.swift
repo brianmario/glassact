@@ -414,9 +414,12 @@ struct HostNetworkXPCQUICTests {
         #expect(viewerVideo.withLock { $0 } == videoPayload)
 
         // Wait for sandbox stats push to drain backlog counters back to 0 and report RTT.
-        #expect(await Self.waitUntil(2.0) {
-            host.queuedDatagramBytes == 0 && host.videoBacklogBytes == 0 && host.transportRTT != nil
-        })
+        #expect(
+            await Self.waitUntil(2.0) {
+                host.queuedDatagramBytes == 0 && host.videoBacklogBytes == 0 && host.transportRTT != nil
+            },
+            "queued=\(host.queuedDatagramBytes) video=\(host.videoBacklogBytes) rtt=\(String(describing: host.transportRTT))"
+        )
     }
 
     @Test("unapproved viewer is rejected in sandbox, signs in over XPC SignInGate, then immediately connects")

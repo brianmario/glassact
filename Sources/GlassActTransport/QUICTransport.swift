@@ -492,9 +492,11 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
     public func sendDatagram(_ data: Data) {
         pendingDatagramBytesAtomic.add(data.count, ordering: .relaxed)
         queue.async { [self] in
-            enqueueDatagram(data)
+            let dropped = enqueueDatagram(data)
             pendingDatagramBytesAtomic.subtract(data.count, ordering: .relaxed)
-            pumpDatagrams()
+            if !pumpDatagrams() && dropped {
+                onStatsActivity?()
+            }
         }
     }
 
@@ -507,9 +509,14 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
         let batchBytes = totalBytes
         pendingDatagramBytesAtomic.add(batchBytes, ordering: .relaxed)
         queue.async { [self] in
-            for data in batch { enqueueDatagram(data) }
+            var dropped = false
+            for data in batch {
+                if enqueueDatagram(data) { dropped = true }
+            }
             pendingDatagramBytesAtomic.subtract(batchBytes, ordering: .relaxed)
-            pumpDatagrams()
+            if !pumpDatagrams() && dropped {
+                onStatsActivity?()
+            }
         }
     }
 
@@ -518,12 +525,15 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
         oneConnection ? controlConn : datagramConn
     }
 
-    /// `queue` only.
-    private func enqueueDatagram(_ data: Data) {
+    /// `queue` only. Returns true if bytes were immediately counted as drained
+    /// (dropped on closed/revoked/unready state or ring overflow).
+    @discardableResult
+    private func enqueueDatagram(_ data: Data) -> Bool {
         guard !finished, !mediaRevoked, datagramReady, activeDatagramConn != nil else {
             dgramDrainedBytesAtomic.add(data.count, ordering: .relaxed)
-            return
+            return true
         }
+        var droppedOldest = false
         if datagramRingCount == Self.maxQueuedDatagrams { // full: drop the oldest (INV-5)
             let dropped = datagramRing[datagramRingHead]!
             datagramRing[datagramRingHead] = nil
@@ -532,16 +542,20 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
             queuedDatagramBytesAtomic.subtract(dropped.count, ordering: .relaxed)
             dgramDrainedBytesAtomic.add(dropped.count, ordering: .relaxed)
             pacingDroppedDatagrams += 1
+            droppedOldest = true
         }
         datagramRing[(datagramRingHead + datagramRingCount) % Self.maxQueuedDatagrams] = data
         datagramRingCount += 1
         queuedDatagramBytesAtomic.add(data.count, ordering: .relaxed)
+        return droppedOldest
     }
 
     /// Releases queued datagrams as far as the token bucket and QUIC congestion
     /// window room (above the control-stream reserve) allow. `queue` only.
-    private func pumpDatagrams() {
-        guard !finished, !mediaRevoked, datagramRingCount > 0, let dgConn = activeDatagramConn else { return }
+    /// Returns true if `onStatsActivity` was already triggered.
+    @discardableResult
+    private func pumpDatagrams() -> Bool {
+        guard !finished, !mediaRevoked, datagramRingCount > 0, let dgConn = activeDatagramConn else { return false }
         let now = DispatchTime.now().uptimeNanoseconds
         if paceRefillNS != 0 {
             let elapsed = min(now &- paceRefillNS, 1_000_000_000)
@@ -551,7 +565,7 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
         paceRefillNS = now
         guard paceTokens > 0 else {
             armPaceTimer()
-            return
+            return false
         }
         var sentAny = false
         let nowUS = now / 1_000
@@ -574,6 +588,7 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
             armPaceTimer()
         }
         // (If stopped on `datagramRoom == 0`, incoming ACKs / PTO fire `onAfterStep` and re-pump.)
+        return sentAny
     }
 
     /// `queue` only.
@@ -663,6 +678,7 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
         flushPendingControl()
         conn.drainPendingAppEvents()
         conn.flush()
+        refreshAfterStep()
         announceReadyIfComplete()
     }
 

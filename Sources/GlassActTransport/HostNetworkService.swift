@@ -60,7 +60,8 @@ public final class HostNetworkService: @unchecked Sendable {
             let drainedJump = (stats.videoDrainedBytes &- lastPushedStats.videoDrainedBytes)
                 &+ (stats.dgramDrainedBytes &- lastPushedStats.dgramDrainedBytes)
             let drainedToZero = vBacklog == 0 && dBacklog == 0
-            guard drainedToZero || drainedJump >= 65_536 || nowUS &- lastStatsPushUS >= 1_000 else {
+            let gainedRTT = !lastPushedStats.hasRTT && stats.hasRTT
+            guard drainedToZero || gainedRTT || drainedJump >= 65_536 || nowUS &- lastStatsPushUS >= 1_000 else {
                 return
             }
             lastPushedStats = stats

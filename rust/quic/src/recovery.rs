@@ -544,6 +544,10 @@ impl<C: Controller> Recovery<C> {
     }
 
     fn update_rtt(&mut self, latest: u64, ack_delay: u64) {
+        // Clamp to 1 µs: sub-microsecond loopback round trips or coarse VM clock
+        // ticks can yield `now == sent_time` (0 µs), which would permanently pin
+        // `min_rtt = 0` (treated as "unset" by `gq_rtt` and collapsing `DeliveryRate::target`).
+        let latest = latest.max(1);
         self.latest_rtt = latest;
         if !self.has_rtt {
             self.has_rtt = true;
@@ -714,5 +718,27 @@ impl<C: Controller> Recovery<C> {
 
     pub fn has_rtt(&self) -> bool {
         self.has_rtt
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zero_us_rtt_sample_never_collapses_min_rtt_to_zero() {
+        let mut rec = Recovery::new(DeliveryRate::new(1200), 25_000);
+        rec.update_rtt(0, 0);
+        assert!(rec.has_rtt());
+        assert_eq!(rec.min_rtt, 1);
+        assert_eq!(rec.smoothed_rtt, 1);
+
+        let mut rec2 = Recovery::new(DeliveryRate::new(1200), 25_000);
+        rec2.update_rtt(2_000, 0);
+        assert_eq!(rec2.min_rtt, 2_000);
+        rec2.update_rtt(0, 0);
+        assert!(rec2.has_rtt());
+        assert_eq!(rec2.min_rtt, 1);
+        assert!(rec2.smoothed_rtt >= 1);
     }
 }
