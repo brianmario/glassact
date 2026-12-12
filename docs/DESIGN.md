@@ -2110,20 +2110,25 @@ manager marks as concealed, transient or generated (the nspasteboard.org
 markers, `ClipboardSync`) stays on its own Mac in either direction.
 
 **Updates** (Sparkle 2.10.0, `Apps/Shared/AppUpdater.swift`, `UpdateChannel`; RELEASING.md):
-- Each app reads its combined appcast from GitHub's `/releases/latest/download/`
-  redirect: `https://github.com/brianmario/glassact/releases/latest/download/host-appcast.xml`
+- Stable updates (**Pre-release Updates = Off**) read GitHub's
+  `/releases/latest/download/` redirect:
+  `https://github.com/brianmario/glassact/releases/latest/download/host-appcast.xml`
   or `viewer-appcast.xml` (`SUFeedURL`, from `Apps/Updates.xcconfig`). Using
-  `/releases/latest/download/` (`cache-control: no-cache` straight to the
-  release asset blob) avoids `raw.githubusercontent.com`'s 5-minute Fastly CDN
-  cache and updates instantaneously when a full release is published. The
-  Release workflow writes each release's signed appcast with Sparkle's
+  `/releases/latest/download/` (`cache-control: no-cache` straight to the latest
+  immutable stable release's asset blob) avoids `raw.githubusercontent.com`'s
+  Fastly CDN cache and updates instantaneously when a full release is published.
+- Pre-release modes (**Until Next Full Release** / **Always**) switch via
+  `AppUpdater.feedURLString(for:)` (`UpdateChannel.feedURLString(for:prereleaseFeedURL:)`)
+  to `GlassActPrereleaseFeedURL` on the orphan `appcast` branch
+  (`https://raw.githubusercontent.com/brianmario/glassact/appcast/{host,viewer}-appcast.xml`).
+  The Release workflow writes each release's signed appcast with Sparkle's
   `generate_appcast` (`--channel prerelease` for `-rc` tags) and attaches it to
   the release; `.github/workflows/appcast.yml` (`scripts/merge-appcast`) merges
   the newest published stable release (default channel) and, when newer, the
-  newest published pre-release (`prerelease` channel) onto the latest stable
-  release's `*-appcast.xml` assets (and onto the legacy `appcast` branch for
-  `26.12.1`–`26.12.4` builds) whenever a release is published, edited, or
-  deleted. Drafts never enter the feed.
+  newest published pre-release (`prerelease` channel) onto the `appcast` branch
+  whenever a release is published, edited, or deleted — compatible with GitHub
+  Immutable Releases because published release assets are never modified. Drafts
+  never enter the feed.
 - **Pre-release updates (`UpdateChannel.Preference`):** a 3-way setting in
   the Host menu (**Pre-release Updates**) and Viewer (**Settings › Updates**):
   - **Off** (`.regular`): default (stable) channel only. Even on an `-rc`

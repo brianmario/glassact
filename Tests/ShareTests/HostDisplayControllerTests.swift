@@ -141,35 +141,35 @@ struct HostDisplayControllerTests {
                 agentAccess: agentAccess,
                 agentAudit: agentAudit,
                 environment: HostDisplayController.Environment(
-                    isRunning: { [unowned self] in self.isRunning },
-                    isLiveSession: { [unowned self] t in self.isLive && t === self.transport },
-                    activeTransport: { [unowned self] in self.isLive ? self.transport : nil },
-                    hasNoActiveViewer: { [unowned self] in self.hasNoActiveViewer },
-                    isCapturing: { [unowned self] in self.isCapturing },
-                    isScreenLocked: { [unowned self] in self.isLocked },
-                    isSessionOffScreen: { [unowned self] in self.isOffScreen },
-                    refreshScreenLockState: { [unowned self] in self.refreshLockCount += 1 },
+                    isRunning: { [weak self] in self?.isRunning ?? false },
+                    isLiveSession: { [weak self] t in (self?.isLive ?? false) && t === self?.transport },
+                    activeTransport: { [weak self] in (self?.isLive ?? false) ? self?.transport : nil },
+                    hasNoActiveViewer: { [weak self] in self?.hasNoActiveViewer ?? false },
+                    isCapturing: { [weak self] in self?.isCapturing ?? false },
+                    isScreenLocked: { [weak self] in self?.isLocked ?? false },
+                    isSessionOffScreen: { [weak self] in self?.isOffScreen ?? false },
+                    refreshScreenLockState: { [weak self] in self?.refreshLockCount += 1 },
                     restartCaptureStream: { _, _, _ in false },
                     retryCaptureNow: {},
                     displayMayBeBack: {},
                     onScopeChanged: {},
                     runOnEncodeQueue: { block in block() },
-                    isLiveEngine: { [unowned self] t in t === self.transport },
+                    isLiveEngine: { [weak self] t in t === self?.transport },
                     onCaptureRestartedOnEncodeQueue: { _, _, _ in },
-                    setAutoScaleRecoveryOnEncodeQueue: { [unowned self] r in self.autoScaleRecovery = r },
-                    updateAutoScaleRecoveryPixelsOnEncodeQueue: { [unowned self] px in
-                        if self.autoScaleRecovery != nil { self.autoScaleRecovery?.pixels = px }
+                    setAutoScaleRecoveryOnEncodeQueue: { [weak self] r in self?.autoScaleRecovery = r },
+                    updateAutoScaleRecoveryPixelsOnEncodeQueue: { [weak self] px in
+                        if self?.autoScaleRecovery != nil { self?.autoScaleRecovery?.pixels = px }
                     },
                     setHostDisplaySizeOnEncodeQueue: { _, _ in },
-                    sendDisplayListOnEncodeQueue: { [unowned self] list, _ in self.sentDisplayLists.append(list) },
-                    sendDisplaySelectedOnEncodeQueue: { [unowned self] sel, _ in self.sentSelections.append(sel) },
+                    sendDisplayListOnEncodeQueue: { [weak self] list, _ in self?.sentDisplayLists.append(list) },
+                    sendDisplaySelectedOnEncodeQueue: { [weak self] sel, _ in self?.sentSelections.append(sel) },
                     sendDisplaySnapshotOnEncodeQueue: { _, _ in },
-                    reofferGeometryFinalOnEncodeQueue: { [unowned self] _ in self.reofferedCount += 1 },
+                    reofferGeometryFinalOnEncodeQueue: { [weak self] _ in self?.reofferedCount += 1 },
                     placePointerOnEncodeQueue: { _ in },
                     disconnectViewer: { _ in },
-                    onStatus: { [unowned self] s in self.statuses.append(s) },
-                    scheduleMainAfter: { [unowned self] delay, work in
-                        self.scheduledWork.append((delay, work))
+                    onStatus: { [weak self] s in self?.statuses.append(s) },
+                    scheduleMainAfter: { [weak self] delay, work in
+                        self?.scheduledWork.append((delay, work))
                     }
                 )
             )

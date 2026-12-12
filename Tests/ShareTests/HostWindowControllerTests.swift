@@ -156,25 +156,25 @@ struct HostWindowControllerTests {
                 agentAccess: agentAccess,
                 agentAudit: agentAudit,
                 environment: HostWindowController.Environment(
-                    isRunning: { [unowned self] in self.isRunning },
-                    isLiveSession: { [unowned self] t in self.isLive && t === self.transport },
-                    isScreenLocked: { [unowned self] in self.isLocked },
-                    isSessionOffScreen: { [unowned self] in self.isOffScreen },
-                    refreshScreenLockState: { [unowned self] in self.refreshLockCount += 1 },
-                    hasScreenCaptureAccess: { [unowned self] in self.hasScreenCaptureAccess },
+                    isRunning: { [weak self] in self?.isRunning ?? false },
+                    isLiveSession: { [weak self] t in (self?.isLive ?? false) && t === self?.transport },
+                    isScreenLocked: { [weak self] in self?.isLocked ?? false },
+                    isSessionOffScreen: { [weak self] in self?.isOffScreen ?? false },
+                    refreshScreenLockState: { [weak self] in self?.refreshLockCount += 1 },
+                    hasScreenCaptureAccess: { [weak self] in self?.hasScreenCaptureAccess ?? false },
                     ensureAccessibility: { false },
-                    onPermissionProblem: { [unowned self] in self.permissionProblemCount += 1 },
+                    onPermissionProblem: { [weak self] in self?.permissionProblemCount += 1 },
                     onScopeChanged: {},
                     onRefreshTextFocusGate: {},
                     runOnEncodeQueue: { block in block() },
-                    isLiveEngine: { [unowned self] t in t === self.transport },
-                    sendWindowListOnEncodeQueue: { [unowned self] list, _ in self.sentWindowLists.append(list) },
+                    isLiveEngine: { [weak self] t in t === self?.transport },
+                    sendWindowListOnEncodeQueue: { [weak self] list, _ in self?.sentWindowLists.append(list) },
                     currentLastFilter: { nil },
                     setLastFilter: { _ in },
                     invalidateVirtualDisplayRequests: {},
                     restartCapture: { _, _, _, _, _ in false },
-                    restoreDisplayAfterWindow: { [unowned self] _, reason in self.restoredReasons.append(reason) },
-                    onStatus: { [unowned self] s in self.statuses.append(s) }
+                    restoreDisplayAfterWindow: { [weak self] _, reason in self?.restoredReasons.append(reason) },
+                    onStatus: { [weak self] s in self?.statuses.append(s) }
                 )
             )
         }

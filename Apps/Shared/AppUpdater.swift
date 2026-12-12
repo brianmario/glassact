@@ -4,13 +4,15 @@ import Sparkle
 
 /// Updates through Sparkle (§13), shared by both apps.
 ///
-/// Each app reads its combined appcast (`SUFeedURL`) from GitHub's
-/// `/releases/latest/download/<app>-appcast.xml` (`cache-control: no-cache`,
-/// avoiding `raw.githubusercontent.com`'s 5-minute Fastly cache; updated by
-/// `.github/workflows/appcast.yml` to carry the newest published stable release
-/// on the default channel and, when newer, the newest published pre-release on
-/// the `prerelease` channel), and installs only an update signed with the
-/// release key (`SUPublicEDKey`) and code-signed by the same team. Sparkle asks
+/// Stable updates (`.regular`) read GitHub's
+/// `/releases/latest/download/<app>-appcast.xml` (`SUFeedURL`, `cache-control:
+/// no-cache`, native to GitHub Immutable Releases). Pre-release modes
+/// (`.prereleaseOnce` and `.prerelease`) read `GlassActPrereleaseFeedURL` on
+/// the `appcast` branch, updated by `.github/workflows/appcast.yml` to carry
+/// the newest published stable release on the default channel and, when newer,
+/// the newest published pre-release on the `prerelease` channel without
+/// mutating immutable release assets. Each app installs only an update signed
+/// with the release key (`SUPublicEDKey`) and code-signed by the same team. Sparkle asks
 /// the person once whether to check automatically; **Check for Updates…** works
 /// either way. Silent background download/staging (`SUAllowsAutomaticUpdates =
 /// NO`) is disabled so Sparkle never stages an older archive that hijacks manual
@@ -76,6 +78,10 @@ final class AppUpdater: NSObject, SPUUpdaterDelegate {
 
     nonisolated static var isRunningPrerelease: Bool {
         UpdateChannel.isPrerelease(shortVersion: currentShortVersion)
+    }
+
+    nonisolated static var prereleaseFeedURL: String? {
+        Bundle.main.object(forInfoDictionaryKey: "GlassActPrereleaseFeedURL") as? String
     }
 
     private let log: (String) -> Void
@@ -220,17 +226,26 @@ final class AppUpdater: NSObject, SPUUpdaterDelegate {
         MainActor.assumeIsolated { log("updates: feed [\(items)] mode=\(mode)") }
     }
 
-    /// `GLASSACT_UPDATE_FEED`, for testing an update from a local server:
-    /// Debug builds only. In a release, any process of this user could set
-    /// it (`launchctl setenv`) and put its own release notes and links in
-    /// the trusted update dialog, even though the archive still needs the
-    /// release key's signature.
+    /// Selects the Sparkle feed URL for the current channel preference:
+    /// - `.regular`: `nil` → `SUFeedURL` (`/releases/latest/download/`, zero-cache
+    ///   and compatible with GitHub Immutable Releases).
+    /// - `.prereleaseOnce` / `.prerelease`: `GlassActPrereleaseFeedURL` on the
+    ///   `appcast` branch (combined stable + prerelease feed).
+    ///
+    /// `GLASSACT_UPDATE_FEED` overrides the feed in Debug builds only. In a
+    /// release, any process of this user could set it (`launchctl setenv`) and
+    /// put its own release notes and links in the trusted update dialog, even
+    /// though the archive still needs the release key's signature.
     nonisolated func feedURLString(for updater: SPUUpdater) -> String? {
         #if DEBUG
-        ProcessInfo.processInfo.environment["GLASSACT_UPDATE_FEED"]
-        #else
-        nil
+        if let override = ProcessInfo.processInfo.environment["GLASSACT_UPDATE_FEED"] {
+            return override
+        }
         #endif
+        return UpdateChannel.feedURLString(
+            for: Self.preference,
+            prereleaseFeedURL: Self.prereleaseFeedURL
+        )
     }
 
     /// Sparkle relaunches only when someone chose Install and Relaunch

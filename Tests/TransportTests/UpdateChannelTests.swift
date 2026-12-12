@@ -87,6 +87,15 @@ import GlassActTransport
         #expect(UpdateChannel.allowedChannels(for: .prerelease) == ["prerelease"])
     }
 
+    @Test func feedURLRoutesOnlyPrereleaseModesToCombinedAppcastBranch() {
+        let combined = "https://raw.githubusercontent.com/brianmario/glassact/appcast/host-appcast.xml"
+        #expect(UpdateChannel.feedURLString(for: .regular, prereleaseFeedURL: combined) == nil)
+        #expect(UpdateChannel.feedURLString(for: .prereleaseOnce, prereleaseFeedURL: combined) == combined)
+        #expect(UpdateChannel.feedURLString(for: .prerelease, prereleaseFeedURL: combined) == combined)
+        #expect(UpdateChannel.feedURLString(for: .prerelease, prereleaseFeedURL: nil) == nil)
+        #expect(UpdateChannel.feedURLString(for: .prerelease, prereleaseFeedURL: "") == nil)
+    }
+
     @Test func prereleaseOnceUpdatesToNewerRCWhenNoNewerStableExists() {
         let feed: [UpdateChannel.Candidate] = [
             .init(buildVersion: "202612011539", shortVersion: "26.12.0", channel: nil),
