@@ -58,8 +58,12 @@ public final class AV1MetalEncoder: @unchecked Sendable {
         /// (where the analysis ran: one that kept every SB's left `source`'s U and V as they were).
         /// They go back to the pool with `source` (`pooledSource`); empty for a 4:2:0 picture.
         public var sourceChroma: [any MTLBuffer] = []
-        /// Every buffer of the source, for `keepSource`.
-        public var pooledSource: [any MTLBuffer] { source + sourceChroma }
+        /// True when `source` came from an external pool (`sourceOwner`) rather than `AV1MetalEncoder.sourcePool`.
+        public var externalSource = false
+        /// Strong reference keeping externally pooled `MTLBuffer`s alive until every GPU/CPU reader drops this `Partition`.
+        public var sourceOwner: (any AnyObject & Sendable)?
+        /// Every buffer of the source, for `keepSource` (empty when externally pooled).
+        public var pooledSource: [any MTLBuffer] { externalSource ? [] : (source + sourceChroma) }
         /// The analysis's GPU time (`PendingPartition.wait`'s; 0 without GPU work).
         public var gpuSeconds = 0.0
     }
@@ -522,6 +526,8 @@ public final class AV1MetalEncoder: @unchecked Sendable {
     /// The padded source of the last analysis set up: the next inter frame's motion search
     /// predicts from it.
     var referenceSource: [any MTLBuffer]?
+    /// Keeps an externally pooled `referenceSource` alive while the next inter frame may still read it.
+    var referenceSourceOwner: (any AnyObject & Sendable)?
 
     /// The next inter frame's motion search predicts from this luma plane instead (padded as a
     /// source is): a decoded picture, for a frame that codes the same source again
@@ -537,6 +543,7 @@ public final class AV1MetalEncoder: @unchecked Sendable {
             (line + width).update(repeating: from[width - 1], count: aw - width)
         }
         referenceSource = planes
+        referenceSourceOwner = nil
         lastMotionSeed = nil
     }
 
@@ -1282,12 +1289,14 @@ public final class AV1MetalEncoder: @unchecked Sendable {
             let (blocks, types, inter) = run.leafBlocks()
             let source = run.source
             if !run.source.isEmpty {  // the GPU is done with it (or never used it)
-                if keepsSource { run.encoder.keepSource(run.source) }
+                if keepsSource && !run.externalSource { run.encoder.keepSource(run.source) }
                 run.source = []
             }
             return Partition(blocks: blocks, lumaTxTypes: types, hasChroma: run.decidesLeaves, tiles: run.tiles, inter: inter,
                              source: Array(source.prefix(3)), sourceStrides: [run.aw, run.aw / 2, run.aw / 2],
-                             sourceChroma: Array(source.dropFirst(3)), gpuSeconds: gpuSeconds)
+                             sourceChroma: Array(source.dropFirst(3)),
+                             externalSource: run.externalSource, sourceOwner: run.sourceOwner,
+                             gpuSeconds: gpuSeconds)
         }
     }
 
@@ -1309,6 +1318,8 @@ public final class AV1MetalEncoder: @unchecked Sendable {
                                newPicture: NewPictureAnalysis? = nil, shapes: Int32? = nil,
                                removesShapes: Int32 = 0, chroma444: Bool = false,
                                source: SourceChange? = nil,
+                               sourceBuffers: [any MTLBuffer]? = nil,
+                               sourceOwner: (any AnyObject & Sendable)? = nil,
                                applyNewPictureAlways: Bool = false,
                                learnedPruneMinSuperblocks: Int? = nil,
                                learnedPruneOverShare: Double? = nil,
@@ -1318,6 +1329,7 @@ public final class AV1MetalEncoder: @unchecked Sendable {
         let run = try Run(encoder: self, y: y, u: u, v: v, width: width, height: height, qindex: qindex, closedLoop: false,
                           skip: skip, motion: motion, sbQindex: sbQindex, newPicture: newPicture, shapes: shapes,
                           removesShapes: removesShapes, chroma444: chroma444, source: source,
+                          sourceBuffers: sourceBuffers, sourceOwner: sourceOwner,
                           applyNewPictureAlways: applyNewPictureAlways,
                           learnedPruneMinSuperblocks: learnedPruneMinSuperblocks,
                           learnedPruneOverShare: learnedPruneOverShare,
@@ -1351,6 +1363,11 @@ public final class AV1MetalEncoder: @unchecked Sendable {
         /// The padded source planes (the encoder's pool's, returned once a partition is read): Y, U
         /// and V as the analysis reads them, then a 4:4:4 picture's full-size U and V.
         var source: [any MTLBuffer] = []
+        /// True when `source` came directly from the caller's pooled shared `MTLBuffer`s (zero upload copy).
+        let externalSource: Bool
+        /// Strong references keeping externally pooled current and reference sources alive while GPU commands run.
+        let sourceOwner: (any AnyObject & Sendable)?
+        let keptRefOwner: (any AnyObject & Sendable)?
         /// `u` and `v` are full size (`beginPartition(chroma444:)`).
         let chroma444: Bool
         let leaves: any MTLBuffer, leafCount: any MTLBuffer
@@ -1431,6 +1448,8 @@ public final class AV1MetalEncoder: @unchecked Sendable {
              motion: [Int32]? = nil, sbQindex: [UInt8]? = nil, newPicture: NewPictureAnalysis? = nil,
              shapes: Int32? = nil, removesShapes: Int32 = 0, chroma444: Bool = false,
              source sourceChange: SourceChange? = nil,
+             sourceBuffers: [any MTLBuffer]? = nil,
+             sourceOwner: (any AnyObject & Sendable)? = nil,
              applyNewPictureAlways: Bool = false,
              learnedPruneMinSuperblocks: Int? = nil,
              learnedPruneOverShare: Double? = nil,
@@ -1483,73 +1502,92 @@ public final class AV1MetalEncoder: @unchecked Sendable {
                 made.append(b)
                 return b
             }
-            // source planes, padded to whole superblocks by edge replication (a 4:4:4 picture's
-            // chroma at full size, after the analysis's, which k_chroma420 makes from it)
+            // source planes: bind externally pooled 64×64-aligned 4:2:0 shared MTLBuffers directly
+            // with zero upload copy; otherwise pad to whole superblocks into `encoder.sourcePool`.
+            self.keptRefOwner = encoder.referenceSourceOwner
             let (cw, ch) = chroma444 ? (width, height) : ((width + 1) / 2, (height + 1) / 2)
             let planes = [(y, width, height), (u, cw, ch), (v, cw, ch)]
-            let src = try encoder.takeSource([aw * ah, aw / 2 * (ah / 2), aw / 2 * (ah / 2)] + (chroma444 ? [aw * ah, aw * ah] : []),
-                                             gpuWrites: chroma444 ? [1, 2] : [])
-            made += src
-            source = src
-            // all of it, or (a set that holds a picture before this one) only the 64×64s that
-            // changed since
-            let plan = encoder.sourcePlan(src, sourceChange, count: sbCols * sbRows)
+            let src: [any MTLBuffer]
             var recPlanes: [any MTLBuffer] = []
-            for (p, (pixels, w, h)) in planes.enumerated() {
-                let full = p == 0 || chroma444
-                let pw = full ? aw : aw / 2, ph = full ? ah : ah / 2
-                let b = p == 0 || !chroma444 ? src[p] : src[2 + p]
-                let d = b.contents().assumingMemoryBound(to: UInt8.self)
-                let lines = AV1MetalEncoder.Lines(to: d, from: pixels)
-                if let plan {
-                    // per row of 64×64s, its runs of changed ones (the padding with the last)
-                    let side = full ? 64 : 32, cols = sbCols, rows = sbRows
-                    plan.withUnsafeBufferPointer { changed in
-                        let changed = AV1MetalEncoder.Marks(changed)
-                        DispatchQueue.concurrentPerform(iterations: rows) { band in
-                            let (d, pixels, marks) = (lines.to, lines.from, changed.marks)
-                            // (a row of 64×64s mostly changed: its lines whole, one copy a line)
-                            var n = 0
-                            for c in 0..<cols where marks[band * cols + c] != 0 { n += 1 }
-                            if 2 * n > cols {
-                                for row in band * side..<min(ph, band * side + side) {
-                                    let sr = min(row, h - 1)
-                                    let line = d + row * pw
-                                    line.update(from: pixels + sr * w, count: w)
-                                    (line + w).update(repeating: pixels[sr * w + w - 1], count: pw - w)
-                                }
-                                return
-                            }
-                            var c = 0
-                            while c < cols {
-                                guard marks[band * cols + c] != 0 else { c += 1; continue }
-                                let c0 = c
-                                while c < cols && marks[band * cols + c] != 0 { c += 1 }
-                                let x0 = c0 * side, x1 = min(c * side, pw), copied = min(x1, w) - x0
-                                for row in band * side..<min(ph, band * side + side) {
-                                    let sr = min(row, h - 1)
-                                    let line = d + row * pw
-                                    if copied > 0 { (line + x0).update(from: pixels + sr * w + x0, count: copied) }
-                                    if x1 > w { (line + max(w, x0)).update(repeating: pixels[sr * w + w - 1], count: x1 - max(w, x0)) }
-                                }
-                            }
-                        }
-                    }
-                } else {
-                    // in bands of 64 lines on every core (a lone picture waits for this copy)
-                    DispatchQueue.concurrentPerform(iterations: (ph + 63) / 64) { band in
-                        let (d, pixels) = (lines.to, lines.from)
-                        for row in band * 64..<min(ph, band * 64 + 64) {
-                            let sr = min(row, h - 1)
-                            let line = d + row * pw
-                            line.update(from: pixels + sr * w, count: w)
-                            (line + w).update(repeating: pixels[sr * w + w - 1], count: pw - w)
-                        }
-                    }
+            if let ext = sourceBuffers, !chroma444, width == aw, height == ah,
+               ext.count == 3,
+               ext[0].length >= aw * ah,
+               ext[1].length >= (aw / 2) * (ah / 2),
+               ext[2].length >= (aw / 2) * (ah / 2) {
+                src = ext
+                self.externalSource = true
+                self.sourceOwner = sourceOwner
+                made += src
+                source = src
+                for p in 0..<3 {
+                    recPlanes.append(try make(closedLoop ? (p == 0 ? aw * ah : aw / 2 * (ah / 2)) : 16))
                 }
-                recPlanes.append(try make(closedLoop ? (p == 0 ? aw * ah : aw / 2 * (ah / 2)) : 16))
+            } else {
+                self.externalSource = false
+                self.sourceOwner = nil
+                src = try encoder.takeSource([aw * ah, aw / 2 * (ah / 2), aw / 2 * (ah / 2)] + (chroma444 ? [aw * ah, aw * ah] : []),
+                                             gpuWrites: chroma444 ? [1, 2] : [])
+                made += src
+                source = src
+                // all of it, or (a set that holds a picture before this one) only the 64×64s that
+                // changed since
+                let plan = encoder.sourcePlan(src, sourceChange, count: sbCols * sbRows)
+                for (p, (pixels, w, h)) in planes.enumerated() {
+                    let full = p == 0 || chroma444
+                    let pw = full ? aw : aw / 2, ph = full ? ah : ah / 2
+                    let b = p == 0 || !chroma444 ? src[p] : src[2 + p]
+                    let d = b.contents().assumingMemoryBound(to: UInt8.self)
+                    let lines = AV1MetalEncoder.Lines(to: d, from: pixels)
+                    if let plan {
+                        // per row of 64×64s, its runs of changed ones (the padding with the last)
+                        let side = full ? 64 : 32, cols = sbCols, rows = sbRows
+                        plan.withUnsafeBufferPointer { changed in
+                            let changed = AV1MetalEncoder.Marks(changed)
+                            DispatchQueue.concurrentPerform(iterations: rows) { band in
+                                let (d, pixels, marks) = (lines.to, lines.from, changed.marks)
+                                // (a row of 64×64s mostly changed: its lines whole, one copy a line)
+                                var n = 0
+                                for c in 0..<cols where marks[band * cols + c] != 0 { n += 1 }
+                                if 2 * n > cols {
+                                    for row in band * side..<min(ph, band * side + side) {
+                                        let sr = min(row, h - 1)
+                                        let line = d + row * pw
+                                        line.update(from: pixels + sr * w, count: w)
+                                        (line + w).update(repeating: pixels[sr * w + w - 1], count: pw - w)
+                                    }
+                                    return
+                                }
+                                var c = 0
+                                while c < cols {
+                                    guard marks[band * cols + c] != 0 else { c += 1; continue }
+                                    let c0 = c
+                                    while c < cols && marks[band * cols + c] != 0 { c += 1 }
+                                    let x0 = c0 * side, x1 = min(c * side, pw), copied = min(x1, w) - x0
+                                    for row in band * side..<min(ph, band * side + side) {
+                                        let sr = min(row, h - 1)
+                                        let line = d + row * pw
+                                        if copied > 0 { (line + x0).update(from: pixels + sr * w + x0, count: copied) }
+                                        if x1 > w { (line + max(w, x0)).update(repeating: pixels[sr * w + w - 1], count: x1 - max(w, x0)) }
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        // in bands of 64 lines on every core (a lone picture waits for this copy)
+                        DispatchQueue.concurrentPerform(iterations: (ph + 63) / 64) { band in
+                            let (d, pixels) = (lines.to, lines.from)
+                            for row in band * 64..<min(ph, band * 64 + 64) {
+                                let sr = min(row, h - 1)
+                                let line = d + row * pw
+                                line.update(from: pixels + sr * w, count: w)
+                                (line + w).update(repeating: pixels[sr * w + w - 1], count: pw - w)
+                            }
+                        }
+                    }
+                    recPlanes.append(try make(closedLoop ? (p == 0 ? aw * ah : aw / 2 * (ah / 2)) : 16))
+                }
+                encoder.noteSource(src, holds: sourceChange?.id)
             }
-            encoder.noteSource(src, holds: sourceChange?.id)
             rec = recPlanes
             var tl = av1g_tiles()
             guard av1g_tile_layout_ex(UInt32(width), UInt32(height), Int32(encoder.tiling.columnsLog2),
@@ -1754,6 +1792,7 @@ public final class AV1MetalEncoder: @unchecked Sendable {
             cacheRef = cache
             keptFlags = sbKeep
             encoder.referenceSource = src
+            encoder.referenceSourceOwner = externalSource ? sourceOwner : nil
             encoder.lastKeptSuperblocks = keptSuperblocks
             let out = closedLoop ? nSb : 0
             sbOut = try make(out * MemoryLayout<GpSbOut>.stride)

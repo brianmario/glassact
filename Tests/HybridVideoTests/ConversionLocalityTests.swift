@@ -78,4 +78,48 @@ import Testing
             #expect(wrong.isEmpty, "rect \(rect): \(wrong.prefix(4))")
         }
     }
+
+    /// `I420Converter.convertRect` over disjoint 64×64 superblock runs (including edge superblocks
+    /// on non-64-multiple dimensions) must match full-frame `convert` byte-for-byte.
+    @Test(arguments: I420Converter.Colour.allCases)
+    func i420ConvertRectMatchesFullFrameBitExact(_ colour: I420Converter.Colour) throws {
+        let c = try #require(I420Converter(colour))
+        for (w, h) in [(640, 384), (330, 194)] {
+            let bgra = Self.random(w * h * 4, seed: UInt64(w * 31 + h))
+            var fy = [UInt8](repeating: 0xAA, count: w * h)
+            var fu = [UInt8](repeating: 0xBB, count: (w / 2) * (h / 2))
+            var fv = [UInt8](repeating: 0xCC, count: (w / 2) * (h / 2))
+            let okFull = bgra.withUnsafeBytes { src in
+                fy.withUnsafeMutableBytes { yp in fu.withUnsafeMutableBytes { up in fv.withUnsafeMutableBytes { vp in
+                    c.convert(bgra: src, width: w, height: h, y: yp.baseAddress!, u: up.baseAddress!, v: vp.baseAddress!)
+                } } }
+            }
+            try #require(okFull)
+
+            var ry = [UInt8](repeating: 0x11, count: w * h)
+            var ru = [UInt8](repeating: 0x22, count: (w / 2) * (h / 2))
+            var rv = [UInt8](repeating: 0x33, count: (w / 2) * (h / 2))
+            let sbCols = (w + 63) / 64, sbRows = (h + 63) / 64
+            let okRects = bgra.withUnsafeBytes { src in
+                ry.withUnsafeMutableBytes { yp in ru.withUnsafeMutableBytes { up in rv.withUnsafeMutableBytes { vp in
+                    for sr in 0..<sbRows {
+                        let y = sr * 64, rh = min(64, h - y)
+                        for sc in 0..<sbCols {
+                            let x = sc * 64, rw = min(64, w - x)
+                            if !c.convertRect(bgra: src, frameWidth: w, frameHeight: h,
+                                              x: x, y: y, rectWidth: rw, rectHeight: rh,
+                                              yDst: yp.baseAddress!, uDst: up.baseAddress!, vDst: vp.baseAddress!) {
+                                return false
+                            }
+                        }
+                    }
+                    return true
+                } } }
+            }
+            #expect(okRects)
+            #expect(ry == fy, "\(colour) \(w)×\(h): Y mismatch")
+            #expect(ru == fu, "\(colour) \(w)×\(h): U mismatch")
+            #expect(rv == fv, "\(colour) \(w)×\(h): V mismatch")
+        }
+    }
 }

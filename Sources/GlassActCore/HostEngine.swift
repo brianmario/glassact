@@ -421,11 +421,12 @@ public final class HostEngine: @unchecked Sendable {
     var regionStartSent = false
     var regionFrameSeq: UInt32 = 0
     var regionPixels: UnsafeMutableRawBufferPointer?
-    var regionScratch: UnsafeMutableRawBufferPointer?
+    var regionPixelsCapacity = 0
     /// Per 64×64 of the region's frame (raster, `(w + 63) / 64` a row): changed since the frame
-    /// last passed to `regionEncoder`, from `diffRegionTiles` (exact, not dirty rects). Passed
+    /// last passed to `regionEncoder`, from `diffAndUpdateRegion` (exact, not dirty rects). Passed
     /// with each frame (`encode(…changed:)`) when `regionChangesKnown`: since that encoder's first.
     var regionChanged: UnsafeMutableBufferPointer<UInt8>?
+    var regionChangedCapacity = 0
     var regionChangesKnown = false
     var regionFramesPending = 0
     /// When the oldest input not yet followed by an update arrived; 0 none.
@@ -507,8 +508,9 @@ public final class HostEngine: @unchecked Sendable {
     /// Claims of submitted, undelivered frames (one per submit, in order).
     var claimsInFlight: [ContiguousArray<Int32>] = []
     var claimBufferPool: [ContiguousArray<Int32>] = []
-    /// Per-tile-column "changed" marks for one band of the region diff.
-    var diffBandScratch = ContiguousArray<Bool>()
+    /// Preallocated per-tile changed flags and per-row-band counts for parallel `diffAndUpdateRegion` (INV-7).
+    var regionTileChangedBuf = ContiguousArray<UInt8>()
+    var regionBandCounts = ContiguousArray<Int>()
     /// Per-tile handoff inside live regions (default on). Off only for
     /// bench comparisons: every frame then claims the whole region.
     public var overlayHandoff = true
@@ -1038,7 +1040,8 @@ public final class HostEngine: @unchecked Sendable {
         claimPending = ContiguousArray(repeating: false, count: grid.count)
         claimPendingTiles = ContiguousArray()
         claimPendingTiles.reserveCapacity(grid.count)
-        diffBandScratch = ContiguousArray(repeating: false, count: grid.cols)
+        regionTileChangedBuf = ContiguousArray(repeating: 0, count: grid.count)
+        regionBandCounts = ContiguousArray(repeating: 0, count: grid.rows)
         encodeWorkers = (0..<max(2, min(12, ProcessInfo.processInfo.activeProcessorCount - 2))).map { _ in EncodeWorker() }
         #if os(macOS)
         if grid.count >= Self.metalWebpMinTiles && Self.metalWebpEnabled {
@@ -1091,7 +1094,6 @@ public final class HostEngine: @unchecked Sendable {
         for r in retention { r.deallocate() }
         regionChanged?.deallocate()
         regionPixels?.deallocate()
-        regionScratch?.deallocate()
         kfPixels?.deallocate()
         kfOut?.deallocate()
     }

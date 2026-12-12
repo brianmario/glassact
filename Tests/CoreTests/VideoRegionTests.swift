@@ -333,4 +333,37 @@ import GlassActTestSupport
         #expect(h.settle(maxSimMS: 60_000))
         #expect(h.canvasMatchesFrame())
     }
+
+    /// Verifies fused parallel `diffAndUpdateRegion` and `regionPixels` reuse across region
+    /// dissolve + re-form: partial tile changes, full-band changes, zero-diff ticks, and
+    /// changes outside coarse dirty rects all update `regionPixels` and settle byte-exact.
+    @Test func fusedDiffAndRegionReuseConvergesAcrossReforms() {
+        var rng = SplitMix64(seed: 2601)
+        let h = settledSession(&rng)
+        // Round 1: form region, mix partial-row edits, unchanged ticks, and full-band edits, then dissolve.
+        churnTicks(h, &rng, ticks: 5)
+        #expect(h.host.activeVideoRegionCount == 1)
+        // Zero-diff ticks (identical pixels inside dirty rect) must not corrupt regionPixels.
+        for _ in 0..<3 {
+            h.encodeFrame(dirtyRects: [Self.box])
+            h.run(untilUS: h.now + 20_000)
+        }
+        // Single-tile edit at a non-zero offset + edit outside the dirty rect (simulating SCK under-report).
+        h.frame.fillRect(x: 0, y: 0, w: 64, h: 64, &rng)
+        h.frame.fillRect(x: 448, y: 448, w: 64, h: 64, &rng)
+        h.encodeFrame(dirtyRects: [DirtyRect(x: 0, y: 0, width: 64, height: 64)])
+        h.run(untilUS: h.now + 20_000)
+        #expect(h.settle(maxSimMS: 120_000))
+        #expect(h.canvasMatchesFrame(), "round 1 must converge byte-exact")
+
+        // Round 2: re-form the region (reusing `regionPixels` and `regionChanged`), churn again, settle.
+        let formedBefore = h.host.stats.videoRegionsFormed
+        churnTicks(h, &rng, ticks: 5)
+        #expect(h.host.stats.videoRegionsFormed == formedBefore + 1)
+        h.frame.fillRect(x: 0, y: 128, w: Self.side, h: 64, &rng) // full band changed
+        h.encodeFrame(dirtyRects: [DirtyRect(x: 0, y: 128, width: Self.side, height: 64)])
+        h.run(untilUS: h.now + 20_000)
+        #expect(h.settle(maxSimMS: 120_000))
+        #expect(h.canvasMatchesFrame(), "round 2 (reused regionPixels) must converge byte-exact")
+    }
 }
