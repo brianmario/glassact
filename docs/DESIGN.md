@@ -859,23 +859,38 @@ with its base cost predicted from the picture's spatial complexity
 (`AV1HybridEncoder.Picture.keyComplexity`, strided 2D minimum gradient on
 Y + 0.75 × (U + V)) and a bounded online residual so dense photos don't
 overshoot a thin link while text stays crisp under the 3 Mbit/s startup cap.
-BGRA → I420 (full range, BT.709, as its sequence header says) on the
-engine's queue; the encode runs on the encoder's own queues and threads,
-one delivery per submit, one encoder per process. It spends a third to a
-half of libaom's bytes at PSNR within 1–2 dB of it, and more frames get
-through a 6 Mbit/s link (BENCHMARKS "the hybrid as a live video encoder").
-- **The change map.** Each frame goes with a map of its 64×64s that changed
-  since the frame the engine passed before (`encode(…changed:)`; nil for a
-  stream's first). The engine builds it from the region's own tile
-  comparison (extraction's diff against the last region frame), not from
-  dirty rects, OR-ing every tick's changed tiles until a frame is passed, so
-  frames it skipped are covered. The AV1 encoder's copy finder then compares
-  only the 64×64s marked (`AV1HybridEncoder.Picture.changed`). That relies on
-  the conversion being local, which `ConversionLocalityTests` checks. The
-  adapter drops the map after a frame that didn't reach the stream. A 64×64
-  wrongly marked unchanged would be copied stale until it changes again or
-  its tile is handed off (debug builds of the encoder check every one).
-  HEVC ignores it.
+BGRA → I420 (full range, BT.709, as its sequence header says) runs on the
+engine's queue into ref-counted pooled shared `MTLBuffer` triples
+(`HybridRegionEncoder.Shared.PlanePool`, cleared on `trimWhenIdle`) using
+incremental 64×64 sub-rect conversion (`I420Converter.convertRect`, parallel
+across changed bands; single full-frame `vImage` pass when `≥ 75 %` of
+superblocks changed) driven by the engine's change map unioned across the
+slot's held frame history. On 64×64-aligned 4:2:0 regions (5K, 4K, QHD),
+`AV1MetalEncoder` binds the pooled shared `MTLBuffer`s directly as `image.src`
+with zero CPU→GPU upload copy (retaining `sourceOwner` / `keptRefOwner` until
+GPU and post-filter completion); unaligned and 4:4:4 regions fall back to
+`AV1MetalEncoder.sourcePool` padding. The encode runs on the encoder's own
+queues and threads, one delivery per submit, one encoder per process. It spends
+a third to a half of libaom's bytes at PSNR within 1–2 dB of it, and more
+frames get through a 6 Mbit/s link (BENCHMARKS "the hybrid as a live video
+encoder").
+- **The change map and fused region diff.** Each tick while a region is active,
+  `HostEngine.diffAndUpdateRegion` compares the capture directly against the
+  reusable 16 KB-aligned `regionPixels` buffer in parallel across tile-row
+  bands (`DispatchQueue.concurrentPerform`), copying only differing tile runs
+  in place (zero writes on unchanged rows, no `regionScratch`, preallocated
+  `regionTileChangedBuf` / `regionBandCounts` for `INV-7`). Each frame goes
+  with the resulting map of 64×64s that changed since the frame the engine
+  passed before (`encode(…changed:)`; nil for a stream's first), OR-ing every
+  tick's changed tiles until a frame is passed, so frames it skipped are
+  covered. The engine builds it from the region's own tile comparison, not from
+  dirty rects. Both `HybridRegionEncoder`'s incremental BGRA → I420 conversion
+  and the AV1 encoder's copy finder (`AV1HybridEncoder.Picture.changed`)
+  process only the marked 64×64s, relying on conversion locality checked by
+  `ConversionLocalityTests`. The adapter drops the map after a frame that
+  didn't reach the stream. A 64×64 wrongly marked unchanged would be copied
+  stale until it changes again or its tile is handed off (debug builds of the
+  encoder check every one). HEVC ignores it.
 - **Adaptive effort (`AdaptiveEffortPolicy`, `AV1HybridEncoder.EffortProfile`).**
   Fast Apple-silicon GPUs stay at Tier 0 (`nil` profile, bit-identical to the
   encoder's fixed defaults). When actual encode times on slower GPUs (e.g.
@@ -923,6 +938,9 @@ saving (BENCHMARKS "AV1 back, as a Viewer opt-in").
 
 **HEVC encoder** (`VTHEVCRegionEncoder`):
 - Realtime, no B-frames, IDR only on demand, capture-time PTS.
+- Large region frames (`≥ 1 MiB`) copy BGRA into the pooled `CVPixelBuffer` in
+  8 parallel bands (`DispatchQueue.concurrentPerform`, single contiguous
+  `copyMemory` per band when `dstStride == width * 4`).
 - `MaxAllowedFrameQP = 34` is the quality floor.
 - Bitrate is set by `VideoRateController` (§4.9). Quality levels 0–3 step it
   by about 0.66× each.

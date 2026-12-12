@@ -38,10 +38,55 @@ public final class AV1HybridEncoder: @unchecked Sendable {
     /// One 8-bit 4:2:0 picture, tightly packed: Y width × height, U and V
     /// half that each way, rounded up. Or, with `chroma444`, a 4:4:4 one: U and
     /// V width × height too.
+    /// Ref-counted shared `MTLBuffer` plane backing for zero-copy `Picture` handoff:
+    /// readable directly on CPU (`copyFinder`, `closedLoop`) via `.contents()`, bound
+    /// directly as `AV1MetalEncoder` `image.src` with zero upload copy when dimensions
+    /// are 64×64-aligned (5K, 4K, QHD), and returned to the caller's pool in `deinit`
+    /// only once every CPU and GPU reader has released its strong reference.
+    public final class PooledPlanes: @unchecked Sendable {
+        public let yBuf: any MTLBuffer
+        public let uBuf: any MTLBuffer
+        public let vBuf: any MTLBuffer
+        public let yLen: Int
+        public let uLen: Int
+        public let vLen: Int
+        public let frameID: UInt64
+        private let onDeinit: (@Sendable (any MTLBuffer, any MTLBuffer, any MTLBuffer, UInt64) -> Void)?
+
+        public init(yBuf: any MTLBuffer, uBuf: any MTLBuffer, vBuf: any MTLBuffer,
+                    yLen: Int, uLen: Int, vLen: Int, frameID: UInt64,
+                    onDeinit: (@Sendable (any MTLBuffer, any MTLBuffer, any MTLBuffer, UInt64) -> Void)? = nil) {
+            self.yBuf = yBuf; self.uBuf = uBuf; self.vBuf = vBuf
+            self.yLen = yLen; self.uLen = uLen; self.vLen = vLen
+            self.frameID = frameID
+            self.onDeinit = onDeinit
+        }
+
+        deinit {
+            onDeinit?(yBuf, uBuf, vBuf, frameID)
+        }
+
+        @inline(__always)
+        var yBufferPointer: UnsafeBufferPointer<UInt8> {
+            UnsafeBufferPointer(start: yBuf.contents().assumingMemoryBound(to: UInt8.self), count: yLen)
+        }
+        @inline(__always)
+        var uBufferPointer: UnsafeBufferPointer<UInt8> {
+            UnsafeBufferPointer(start: uBuf.contents().assumingMemoryBound(to: UInt8.self), count: uLen)
+        }
+        @inline(__always)
+        var vBufferPointer: UnsafeBufferPointer<UInt8> {
+            UnsafeBufferPointer(start: vBuf.contents().assumingMemoryBound(to: UInt8.self), count: vLen)
+        }
+    }
+
     public struct Picture: Sendable {
         public var y: [UInt8] { didSet { id = Self.newID() } }
         public var u: [UInt8] { didSet { id = Self.newID() } }
         public var v: [UInt8] { didSet { id = Self.newID() } }
+        /// Optional pooled shared `MTLBuffer` backing (`init(pooled:...)`); when non-nil,
+        /// `withY` / `withU` / `withV` read straight from the shared buffers with zero copy.
+        public let pooled: PooledPlanes?
         public var width: Int { didSet { id = Self.newID() } }
         public var height: Int { didSet { id = Self.newID() } }
         /// This picture's samples, among every picture's: a new one whenever its planes or size
@@ -49,7 +94,7 @@ public final class AV1HybridEncoder: @unchecked Sendable {
         /// buffer holds (`AV1MetalEncoder.SourceChange`).
         public private(set) var id: UInt64
         private static let ids = Atomic<UInt64>(0)
-        private static func newID() -> UInt64 { ids.add(1, ordering: .relaxed).newValue }
+        public static func newID() -> UInt64 { ids.add(1, ordering: .relaxed).newValue }
         /// The chroma planes are full size: the picture is coded 4:4:4 (AV1's High profile), and its
         /// decoded planes (`Frame.planes`) are full size too. In a stream with `interFrames` every
         /// picture after the first of a chroma format is an inter frame as 4:2:0's are, and a change
@@ -73,11 +118,48 @@ public final class AV1HybridEncoder: @unchecked Sendable {
             self.y = y
             self.u = u
             self.v = v
+            self.pooled = nil
             self.width = width
             self.height = height
             self.chroma444 = chroma444
             self.changed = changed
             id = Self.newID()
+        }
+
+        public init(pooled: PooledPlanes, width: Int, height: Int, chroma444: Bool = false,
+                    changed: [UInt8]? = nil) {
+            self.y = []
+            self.u = []
+            self.v = []
+            self.pooled = pooled
+            self.width = width
+            self.height = height
+            self.chroma444 = chroma444
+            self.changed = changed
+            id = pooled.frameID
+        }
+
+        @inline(__always)
+        public var yCount: Int { pooled?.yLen ?? y.count }
+        @inline(__always)
+        public var uCount: Int { pooled?.uLen ?? u.count }
+        @inline(__always)
+        public var vCount: Int { pooled?.vLen ?? v.count }
+
+        @inline(__always)
+        public func withY<R>(_ body: (UnsafeBufferPointer<UInt8>) throws -> R) rethrows -> R {
+            if let pooled { return try withExtendedLifetime(pooled) { try body(pooled.yBufferPointer) } }
+            return try y.withUnsafeBufferPointer(body)
+        }
+        @inline(__always)
+        public func withU<R>(_ body: (UnsafeBufferPointer<UInt8>) throws -> R) rethrows -> R {
+            if let pooled { return try withExtendedLifetime(pooled) { try body(pooled.uBufferPointer) } }
+            return try u.withUnsafeBufferPointer(body)
+        }
+        @inline(__always)
+        public func withV<R>(_ body: (UnsafeBufferPointer<UInt8>) throws -> R) rethrows -> R {
+            if let pooled { return try withExtendedLifetime(pooled) { try body(pooled.vBufferPointer) } }
+            return try v.withUnsafeBufferPointer(body)
         }
 
         /// The chroma planes' width and height.
@@ -87,31 +169,28 @@ public final class AV1HybridEncoder: @unchecked Sendable {
 
         /// Strided mean of `min(|p[r,c] - p[r,c-neighbor]|, |p[r,c] - p[r-neighbor,c]|)`:
         /// 2D spatial detail ignoring flat areas and straight horizontal/vertical UI edges.
-        private static func minGradient(_ plane: [UInt8], width: Int, height: Int,
+        private static func minGradient(_ buf: UnsafeBufferPointer<UInt8>, width: Int, height: Int,
                                         rowStride: Int, colStride: Int, neighbor: Int = 1) -> Double {
-            guard width > neighbor, height > neighbor, plane.count >= width * height else { return 0 }
+            guard width > neighbor, height > neighbor, buf.count >= width * height, let base = buf.baseAddress else { return 0 }
             let rStep = height > neighbor + rowStride * 2 ? rowStride : 1
             let cStep = width > neighbor + colStride * 2 ? colStride : 1
             var sum = 0
             var count = 0
-            plane.withUnsafeBufferPointer { buf in
-                guard let base = buf.baseAddress else { return }
-                let rowOff = neighbor * width
-                var r = neighbor
-                while r < height {
-                    let row = base + r * width
-                    let prev = row - rowOff
-                    var c = neighbor
-                    while c < width {
-                        let v = Int(row[c])
-                        let dx = abs(v - Int(row[c - neighbor]))
-                        let dy = abs(v - Int(prev[c]))
-                        sum &+= dx < dy ? dx : dy
-                        count += 1
-                        c += cStep
-                    }
-                    r += rStep
+            let rowOff = neighbor * width
+            var r = neighbor
+            while r < height {
+                let row = base + r * width
+                let prev = row - rowOff
+                var c = neighbor
+                while c < width {
+                    let v = Int(row[c])
+                    let dx = abs(v - Int(row[c - neighbor]))
+                    let dy = abs(v - Int(prev[c]))
+                    sum &+= dx < dy ? dx : dy
+                    count += 1
+                    c += cStep
                 }
+                r += rStep
             }
             return count > 0 ? Double(sum) / Double(count) : 0
         }
@@ -119,15 +198,15 @@ public final class AV1HybridEncoder: @unchecked Sendable {
         /// Spatial complexity for key-frame rate control (`HybridRateController`):
         /// `g_Y + 0.75 * (g_U + g_V)` on the strided 2D minimum gradient (~0.5 ms on 5K).
         public var keyComplexity: Double {
-            let gy = Self.minGradient(y, width: width, height: height, rowStride: 8, colStride: 2)
+            let gy = withY { Self.minGradient($0, width: width, height: height, rowStride: 8, colStride: 2) }
             let (cw, ch) = chromaSize
             // For 4:4:4 chroma, measure at neighbor distance 2 (same spatial scale as 4:2:0)
             // so the same prior applies on top of `defaultKey444`'s ratio.
             let cNeighbor = chroma444 ? 2 : 1
             let cRowStride = chroma444 ? 8 : 4
             let cColStride = chroma444 ? 4 : 2
-            let gu = Self.minGradient(u, width: cw, height: ch, rowStride: cRowStride, colStride: cColStride, neighbor: cNeighbor)
-            let gv = Self.minGradient(v, width: cw, height: ch, rowStride: cRowStride, colStride: cColStride, neighbor: cNeighbor)
+            let gu = withU { Self.minGradient($0, width: cw, height: ch, rowStride: cRowStride, colStride: cColStride, neighbor: cNeighbor) }
+            let gv = withV { Self.minGradient($0, width: cw, height: ch, rowStride: cRowStride, colStride: cColStride, neighbor: cNeighbor) }
             return gy + 0.75 * (gu + gv)
         }
     }
@@ -1606,11 +1685,13 @@ public final class AV1HybridEncoder: @unchecked Sendable {
 
         /// Whether `a` and `b` are one picture: the same planes' storage (so the same samples).
         private static func sameStorage(_ a: Picture, _ b: Picture) -> Bool {
+            guard a.width == b.width && a.height == b.height && a.chroma444 == b.chroma444 else { return false }
+            if let pa = a.pooled, let pb = b.pooled { return pa === pb }
+            guard a.pooled == nil && b.pooled == nil else { return false }
             func same(_ x: [UInt8], _ y: [UInt8]) -> Bool {
                 x.count == y.count && x.withUnsafeBufferPointer { px in y.withUnsafeBufferPointer { px.baseAddress == $0.baseAddress } }
             }
-            return a.width == b.width && a.height == b.height && a.chroma444 == b.chroma444
-                && same(a.y, b.y) && same(a.u, b.u) && same(a.v, b.v)
+            return same(a.y, b.y) && same(a.u, b.u) && same(a.v, b.v)
         }
 
         private func copies(of p: Picture, after prev: Picture, searchesMotion: Bool) -> Copies {
@@ -1781,8 +1862,8 @@ public final class AV1HybridEncoder: @unchecked Sendable {
         Self.trace("begin")
         // (a 4:4:4 picture's analysis decides on a 4:2:0 copy of its chroma, which the GPU makes)
         if p.chroma444 {
-            guard p.y.count == p.width * p.height, p.u.count == p.y.count, p.v.count == p.y.count else {
-                throw Failure.encode("4:4:4 picture \(p.width)×\(p.height): planes of \(p.y.count), \(p.u.count), \(p.v.count) samples")
+            guard p.yCount == p.width * p.height, p.uCount == p.yCount, p.vCount == p.yCount else {
+                throw Failure.encode("4:4:4 picture \(p.width)×\(p.height): planes of \(p.yCount), \(p.uCount), \(p.vCount) samples")
             }
         }
         let activeInter = fast ? (interEffort ?? newPictureEffort) : nil
@@ -1818,14 +1899,16 @@ public final class AV1HybridEncoder: @unchecked Sendable {
             copies.from == 0 ? nil : (0..<m.count / 3).map { i in m[3 * i] == 1 && m[3 * i + 1] == 0 && m[3 * i + 2] == 0 ? 0 : 1 }
         }
         let source = AV1MetalEncoder.SourceChange(id: p.id, from: changes == nil ? 0 : copies.from, changed: changes)
-        let partition = try p.y.withUnsafeBufferPointer { y in
-            try p.u.withUnsafeBufferPointer { u in
-                try p.v.withUnsafeBufferPointer { v in
+        let extSource: [any MTLBuffer]? = p.pooled.map { [$0.yBuf, $0.uBuf, $0.vBuf] }
+        let partition = try p.withY { y in
+            try p.withU { u in
+                try p.withV { v in
                     try metal.beginPartition(y: y.baseAddress!, u: u.baseAddress!, v: v.baseAddress!,
                                              width: p.width, height: p.height, qindex: qindex, skip: copies.skip,
                                              motion: copies.candidates, sbQindex: qmap, after: gateValue, newPicture: effort,
                                              removesShapes: p.chroma444 && chroma444Palettes && !fast ? Self.chroma444RemovedShapes : 0,
                                              chroma444: p.chroma444, source: source,
+                                             sourceBuffers: extSource, sourceOwner: p.pooled,
                                              applyNewPictureAlways: applyAlways,
                                              learnedPruneMinSuperblocks: profile?.learnedPruneMinSuperblocks,
                                              learnedPruneOverShare: profile?.interOverShare,
@@ -1839,7 +1922,7 @@ public final class AV1HybridEncoder: @unchecked Sendable {
         var hashes: IbcHashes?
         if intraBlockCopy && copies.motion == nil {
             let h = try takeHashes()
-            p.y.withUnsafeBufferPointer { av1enc_ibc_hashes_compute(h.handle, $0.baseAddress, UInt32(p.width), UInt32(p.height)) }
+            p.withY { av1enc_ibc_hashes_compute(h.handle, $0.baseAddress, UInt32(p.width), UInt32(p.height)) }
             hashes = h
         }
         return Pending(partition: partition, motion: copies.motion, searchesMotion: copies.candidates != nil,
@@ -1981,9 +2064,9 @@ public final class AV1HybridEncoder: @unchecked Sendable {
         av1enc_hybrid_set_chroma_444(cpu, p.chroma444 ? 1 : 0)
         // (palettes per picture: a 4:4:4 one's, or the stream's setting)
         av1enc_hybrid_set_palette(cpu, palette || (p.chroma444 && chroma444Palettes && !fast) ? 1 : 0)
-        let rc = p.y.withUnsafeBufferPointer { y in
-            p.u.withUnsafeBufferPointer { u in
-                p.v.withUnsafeBufferPointer { v in
+        let rc = p.withY { y in
+            p.withU { u in
+                p.withV { v in
                     blocks.withUnsafeBufferPointer { blocks in
                         lumaTx.withUnsafeBufferPointer { types in
                             inter.withUnsafeBufferPointer { inter in
@@ -2141,10 +2224,10 @@ public final class AV1HybridEncoder: @unchecked Sendable {
     private func decodedLumaMSE(_ p: Picture, _ planes: [[UInt8]]) -> Double {
         let (w, h) = (p.width, p.height)
         let fromGPU = planes.isEmpty && !postfilter.outputPlanes.isEmpty
-        guard fromGPU || planes.first?.count == w * h, p.y.count == w * h, h > 0 else { return -1 }
+        guard fromGPU || planes.first?.count == w * h, p.yCount == w * h, h > 0 else { return -1 }
         let stride = fromGPU ? postfilter.outputStrides[0] : w
         var sum: UInt64 = 0, rows = 0
-        p.y.withUnsafeBufferPointer { src in
+        p.withY { src in
             func measure(_ d: UnsafePointer<UInt8>) {
                 for r in Swift.stride(from: 0, to: h, by: 8) {
                     let a = src.baseAddress! + r * w, b = d + r * stride
@@ -2203,9 +2286,9 @@ public final class AV1HybridEncoder: @unchecked Sendable {
 
     /// A picture's planes as C pointers.
     static func planes<R>(_ p: Picture, _ body: ([UnsafePointer<UInt8>?]) throws -> R) rethrows -> R {
-        try p.y.withUnsafeBufferPointer { y in
-            try p.u.withUnsafeBufferPointer { u in
-                try p.v.withUnsafeBufferPointer { v in try body([y.baseAddress, u.baseAddress, v.baseAddress]) }
+        try p.withY { y in
+            try p.withU { u in
+                try p.withV { v in try body([y.baseAddress, u.baseAddress, v.baseAddress]) }
             }
         }
     }
