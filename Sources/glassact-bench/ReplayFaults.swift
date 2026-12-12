@@ -245,4 +245,7 @@ final class FaultingDecoder: VideoRegionDecoder {
         if let mirror { glassact_aom_dec_destroy(mirror) }
         mirror = nil
     }
+    var lastDecodeStalled: Bool { inner.lastDecodeStalled }
+    func checkStall(nowUS: UInt64) -> Bool { inner.checkStall(nowUS: nowUS) }
+    func resetAfterStall() { inner.resetAfterStall() }
 }

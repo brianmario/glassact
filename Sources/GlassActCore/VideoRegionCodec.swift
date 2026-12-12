@@ -89,13 +89,31 @@ public extension VideoRegionEncoder {
 public protocol VideoRegionDecoder: AnyObject {
     func start(codec: UInt8, config: [UInt8], width: Int, height: Int) -> Bool
     /// Returns false when the frame could not be decoded (corrupt data, a
-    /// dead hardware session, or a non-sync frame while re-synchronizing
-    /// after a failure). The engine then asks the host for a sync frame
-    /// (SYNC_REQUEST) and detects a region that stays undecodable.
+    /// dead hardware session, a silent decode stall, or a non-sync frame while
+    /// re-synchronizing after a failure). The engine then asks the host for a
+    /// sync frame (SYNC_REQUEST) and detects a region that stays undecodable.
     @discardableResult
     func decode(_ data: [UInt8], sync: Bool,
                 onPixels: (_ pixels: UnsafeRawBufferPointer, _ bytesPerRow: Int) -> Void) -> Bool
     func stop()
+    /// True when the most recent `decode` call failed because of a silent
+    /// stall (e.g. a hung VideoToolbox XPC call, `kVTDecodeInfo_FrameDropped`,
+    /// or `noErr` with no delivered image) rather than a normal bitstream or
+    /// resync failure. Default: false.
+    var lastDecodeStalled: Bool { get }
+    /// Watchdog poll called from `ViewerEngine.tick(nowUS:)` (§5) to catch
+    /// decoders whose submitted frames have gone unanswered past their stall
+    /// threshold even when no new frames arrive. Default: false.
+    func checkStall(nowUS: UInt64) -> Bool
+    /// Discard a stalled decoder session and rebuild from its stored config,
+    /// dropping frames until the next sync frame. Default: no-op.
+    func resetAfterStall()
+}
+
+public extension VideoRegionDecoder {
+    var lastDecodeStalled: Bool { false }
+    func checkStall(nowUS: UInt64) -> Bool { false }
+    func resetAfterStall() {}
 }
 
 /// Deterministic stand-in codec for the trace/golden rig (tests and
