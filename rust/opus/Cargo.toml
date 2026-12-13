@@ -1,0 +1,27 @@
+[package]
+name = "glassact-opus"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "MIT"
+description = "Glass Act's own RFC 6716 / RFC 8251 Opus codec (Stage 1: CELT decoder + encoder): std only"
+
+[lib]
+name = "glassact_opus"
+crate-type = ["rlib"]
+
+[features]
+default = []
+# C API exported for Swift (`Sources/GlassActOpusC/include/glassact_opus.h`).
+capi = []
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+
+[profile.test]
+opt-level = 3

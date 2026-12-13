@@ -31,6 +31,13 @@ retransmission.
   intra-only lossy first paints, thumbnails & overview snapshots; std-only Rust
   with NEON/SSE2 SIMD), linked into the same umbrella archive (`rust/native`)
   and exposed to Swift via `Sources/GlassActWebPC` and `RustWebP`.
+- **[rust/opus](rust/opus)** is Glass Act's in-house RFC 6716 / RFC 8251 Opus
+  codec (Stage 1: 48 kHz mono/stereo CELT decoder + PLC and `RESTRICTED_LOWDELAY`
+  CELT encoder with 2.5 ms lookahead; std-only Rust with NEON/SSE2 SIMD),
+  linked into the same umbrella archive (`rust/native`) and exposed to Swift
+  via `Sources/GlassActOpusC` and `RustOpus`. Stage 1 cuts over the Host Opus
+  encoder (`SystemAudioCodec.opus.makeEncoder`) while keeping decoding on
+  AudioToolbox until Stage 2 adds SILK + Hybrid decode for older Hosts.
 - **Dual VP8L 64×64 tile encoders (CPU + Metal):** `rust/webp` (`vp8l_enc*.rs`)
   is the primary CPU VP8L encoder (used for small/medium ticks, partial edge
   tiles, DELTA sub-rects, keyframes, and Intel/non-GPU hosts). On Apple-silicon

@@ -98,6 +98,15 @@ let package = Package(
                 .linkedLibrary("glassact_rust"),
             ]
         ),
+        // Glass Act's own RFC 6716 / RFC 8251 Opus codec C API (rust/opus, linked via
+        // the same umbrella static library libglassact_rust.a).
+        .target(
+            name: "GlassActOpusC",
+            linkerSettings: [
+                .unsafeFlags(["-L", Context.packageDirectory + "/.build/rust"], .when(platforms: [.macOS])),
+                .linkedLibrary("glassact_rust"),
+            ]
+        ),
         // The host half of the Metal encoder and the hybrid encoder's CPU closed
         // loop (also Rust): the structures the host fills for the kernels
         // (include/av1enc/gp.h).
@@ -152,7 +161,7 @@ let package = Package(
             dependencies: ["GlassActWebPC"],
             swiftSettings: strictLibrary
         ),
-        .target(name: "GlassActCore", dependencies: ["GlassActWire", "GlassActCodec", "GlassActTransport", "GlassActSync"],
+        .target(name: "GlassActCore", dependencies: ["GlassActWire", "GlassActCodec", "GlassActTransport", "GlassActSync", "GlassActOpusC"],
                 swiftSettings: strictLibrary),
         .target(name: "GlassActTransport", dependencies: ["GlassActWire", "GlassActSync", "GlassActQUICC"], swiftSettings: strictLibrary),
         // Mutex and Atomic for the macOS 14.4 floor (Synchronization's need 15).

@@ -11,9 +11,14 @@ name = "glassact-native"
 version = "0.1.0"
 dependencies = [
  "glassact-av1",
+ "glassact-opus",
  "glassact-quic",
  "glassact-webp",
 ]
+
+[[package]]
+name = "glassact-opus"
+version = "0.1.0"
 
 [[package]]
 name = "glassact-quic"
