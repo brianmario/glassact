@@ -80,21 +80,96 @@ import Testing
         #expect(blocks.isEmpty)
 
         let stereo = tone(500).flatMap { [$0, $0] }
+        let hangover = SystemAudioCodec.opus.trailingPackets
         push(Array(stereo.prefix(622)))
         #expect(blocks.isEmpty)
         push(Array(stereo.dropFirst(622)) + stereo)
         #expect(blocks == [true, false])
         push(quiet)
-        #expect(blocks == [true, false, false]) // flush the lookahead once
+        // Hold through the hangover window (draining lookahead), then emit zero idle packets.
+        #expect(blocks == [true, false] + [Bool](repeating: false, count: hangover))
         push(quiet)
+        #expect(blocks.count == 2 + hangover)
         push(stereo)
-        #expect(blocks == [true, false, false, true])
+        #expect(blocks.count == 3 + hangover && blocks.last == true)
         push(Array(stereo.prefix(958)))
         encoder.reset() // no samples from the previous capture survive
         push(quiet)
-        #expect(blocks.count == 4)
+        #expect(blocks.count == 3 + hangover)
         push(stereo)
-        #expect(blocks.last == true && blocks.count == 5)
+        #expect(blocks.last == true && blocks.count == 4 + hangover)
+    }
+
+    @Test func shortPauseStaysContinuousAndHangoverShrinksToIdle() throws {
+        let encoder = try #require(SystemAudioEncoder(codec: .opus))
+        let decoder = try #require(SystemAudioCodec.opus.makeDecoder())
+        let left = tone(500)
+        let right = tone(900)
+        let stereo = zip(left, right).flatMap { [$0, $1] }
+        let quietBlock = [Float](repeating: 0, count: SystemAudioCodec.opus.samples)
+        var pcm = [Float](repeating: 0, count: SystemAudioCodec.opus.samples)
+        var starts: [Bool] = []
+        var sizes: [Int] = []
+        func push(_ samples: [Float]) {
+            samples.withUnsafeBufferPointer { input in
+                encoder.push(input) { packet, first in
+                    if first { decoder.reset() }
+                    let ok = pcm.withUnsafeMutableBufferPointer { decoder.decode(packet, into: $0) }
+                    #expect(ok)
+                    starts.append(first)
+                    sizes.append(packet.count)
+                }
+            }
+        }
+
+        // 30 ms tone -> 150 ms pause (< 200 ms hangover) -> 50 ms tone: single continuous run.
+        for _ in 0..<3 { push(stereo) }
+        for _ in 0..<15 { push(quietBlock) }
+        for _ in 0..<5 { push(stereo) }
+        #expect(starts == [true] + [Bool](repeating: false, count: 22))
+        #expect(amplitude(pcm, 0, at: 500) > 0.25)
+        #expect(amplitude(pcm, 1, at: 900) > 0.25)
+
+        // 1 s of silence drains exactly the 200 ms hangover (shrinking to 3-byte frames), then idles.
+        sizes.removeAll()
+        starts.removeAll()
+        for _ in 0..<100 { push(quietBlock) }
+        #expect(starts == [Bool](repeating: false, count: SystemAudioCodec.opus.trailingPackets))
+        #expect((sizes.last ?? 999) <= 8)
+
+        // Sound after sustained silence starts a fresh generation.
+        push(stereo)
+        #expect(starts.last == true)
+    }
+
+    @Test func ditherStaysSilentAndHysteresisHoldsQuietTail() throws {
+        let encoder = try #require(SystemAudioEncoder(codec: .opus))
+        var starts: [Bool] = []
+        func push(_ block: [Float]) {
+            block.withUnsafeBufferPointer { input in
+                encoder.push(input) { _, first in starts.append(first) }
+            }
+        }
+        // 16-bit TPDF dither (~-84 dBFS) and noise inside the hysteresis band (-75 dBFS) must not wake idle capture.
+        let dither = (0..<SystemAudioCodec.opus.samples).map { i -> Float in
+            let sign: Float = i.isMultiple(of: 2) ? 1 : -1
+            return sign * (2.0 / 32_768.0)
+        }
+        let quietTail = [Float](repeating: 1.5 / 8_192.0, count: SystemAudioCodec.opus.samples)
+        let wake = [Float](repeating: 0.001, count: SystemAudioCodec.opus.samples)
+        for _ in 0..<10 { push(dither) }
+        for _ in 0..<10 { push(quietTail) }
+        #expect(starts.isEmpty)
+
+        // Once woken above wakeThreshold, signal in the hysteresis band stays active past the hangover window.
+        push(wake)
+        for _ in 0..<30 { push(quietTail) }
+        #expect(starts == [true] + [Bool](repeating: false, count: 30))
+
+        // Dropping back to 16-bit dither (below holdThreshold) drains hangover, then stops sending.
+        starts.removeAll()
+        for _ in 0..<100 { push(dither) }
+        #expect(starts == [Bool](repeating: false, count: SystemAudioCodec.opus.trailingPackets))
     }
 
     @Test func INV_6_mutatedOpusIsBounded() throws {

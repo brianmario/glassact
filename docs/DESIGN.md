@@ -514,10 +514,14 @@ never select a fallback on their own.
 On its own serial queue, `SystemAudioEncoder` groups planar or interleaved
 PCM into blocks of the selected size. Opus is the first implementation.
 It uses AudioToolbox at 96 kbit/s and encodes 480 frames per channel
-(10 ms) per packet. A block is quiet if neither channel exceeds 1/32768
-of full scale. Opus drains its lookahead with one trailing quiet block,
-then silence produces no packets (INV-10). The screen trace recorder
-continues to store pixels only.
+(10 ms) per packet. Silence gating uses hysteresis: capture wakes when
+either channel exceeds 1/4096 (-72.2 dBFS, ignoring 16-bit dither and app
+noise floors) and holds while active above 1/8192 (-78.3 dBFS). Opus
+continues encoding for a 200 ms hangover (20 quiet blocks, which drains
+lookahead and shrinks under VBR to 3-byte silence frames after ~40 ms)
+so brief speech or music pauses stay continuous without resetting the
+codec, then resets and emits zero packets during sustained silence
+(INV-10). The screen trace recorder continues to store pixels only.
 
 **When the Host captures.** The listener runs from launch (once the identity
 and Screen Recording are there) until the Host quits; there is no sharing
@@ -1671,7 +1675,10 @@ audio. `SystemAudioOutput` feeds an `AVAudioSourceNode` in `AVAudioEngine`
 from a fixed ring of at most three stereo blocks. Each render pulls the
 requested frames and zero-fills any shortfall. Offline tests render through
 the mixer without a physical output device. A one-shot timer drives decode
-deadlines and stops the output after the ring has drained during silence.
+deadlines; after playout goes silent it keeps `AVAudioEngine` warm
+(rendering silent zero buffers) for 5 s so short sounds and pauses avoid
+cold-starting the audio HAL, then stops the output during sustained idle.
+Explicit pause, lock, rebuild or teardown stops output immediately.
 
 **ACK generation:** per-batch receive bitmaps, at the cadence in §3.5.
 

@@ -3,10 +3,12 @@ import Foundation
 import GlassActWire
 
 extension SystemAudioCodec {
-    /// One 10 ms Opus frame per packet. A final quiet frame drains lookahead.
+    /// One 10 ms Opus frame per packet. Hold for 200 ms of quiet audio so brief
+    /// pauses stay continuous without resetting the codec; after ~40 ms VBR
+    /// shrinks quiet frames to 3 bytes, then silence stops sending (INV-10).
     package static let opus = SystemAudioCodec(
         id: AudioCodec.opus, capability: WireCaps.audioOpus,
-        frames: 480, maxPacketBytes: 1 + 1275, trailingPackets: 1,
+        frames: 480, maxPacketBytes: 1 + 1275, trailingPackets: 20,
         validate: { packet in
             // RFC 6716 §3.1 Table 2 and §3.2.2. The stereo encoder may
             // choose mono for a particular frame. Require a payload.

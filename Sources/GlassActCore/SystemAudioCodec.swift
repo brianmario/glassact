@@ -8,7 +8,7 @@ package struct SystemAudioCodec: Sendable {
     package let frames: Int
     package var samples: Int { frames * 2 }
     let maxPacketBytes: Int
-    let trailingPackets: Int
+    package let trailingPackets: Int
     let validate: @Sendable (UnsafeRawBufferPointer) -> Bool
     let makeEncoder: @Sendable () -> (any AudioPacketEncoder)?
     let makeDecoder: @Sendable () -> (any AudioPacketDecoder)?
@@ -33,12 +33,18 @@ protocol AudioPacketDecoder: AnyObject {
 /// On the capture audio queue. Accumulates arbitrary capture slices without
 /// retaining their backing buffers. The packet view expires when emit returns.
 package final class SystemAudioEncoder {
+    /// Wake above -72.2 dBFS (1/4096) so 16-bit dither and app noise floors
+    /// stay silent; hold above -78.3 dBFS (1/8192) once active so quiet tails
+    /// do not chatter across the gate.
+    package static let wakeThreshold: Float = 1 / 4096
+    package static let holdThreshold: Float = 1 / 8192
+
     private let codec: SystemAudioCodec
     private let encoder: any AudioPacketEncoder
     private var pcm: [Float]
     private var packet: [UInt8]
     private var filled = 0
-    private var audible = false
+    private var peak: Float = 0
     private var active = false
     private var trailing = 0
 
@@ -53,7 +59,7 @@ package final class SystemAudioEncoder {
     package func reset() {
         encoder.reset()
         filled = 0
-        audible = false
+        peak = 0
         active = false
         trailing = 0
     }
@@ -67,21 +73,24 @@ package final class SystemAudioEncoder {
         for i in 0..<(samples.count / stride) {
             let l = samples[i * stride]
             let r = right?[i] ?? samples[i * stride + 1]
-            pcm[filled] = l.isFinite ? l : 0
-            pcm[filled + 1] = r.isFinite ? r : 0
-            audible = audible || abs(pcm[filled]) > 1 / 32768 || abs(pcm[filled + 1]) > 1 / 32768
+            let lf = l.isFinite ? l : 0
+            let rf = r.isFinite ? r : 0
+            pcm[filled] = lf
+            pcm[filled + 1] = rf
+            peak = max(peak, max(abs(lf), abs(rf)))
             filled += 2
             if filled == pcm.count {
                 flush(emit)
                 filled = 0
-                audible = false
+                peak = 0
             }
         }
     }
 
     private func flush(_ emit: (UnsafeRawBufferPointer, Bool) -> Void) {
-        // Drain only the selected encoder's lookahead. No periodic
-        // packets while idle (INV-10).
+        let audible = peak > (active ? Self.holdThreshold : Self.wakeThreshold)
+        // Hold through brief pauses and drain encoder lookahead before
+        // returning to zero-packet silence (INV-10).
         guard audible || trailing > 0 else {
             if active { reset() }
             return

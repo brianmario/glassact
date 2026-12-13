@@ -41,11 +41,14 @@ private func runAudio(seed: UInt64) throws {
         }
         if index < blocks, packets.count != index + 1 { throw BenchError("missing tone at block \(index)") }
     }
-    guard packets.count == blocks + 1 else { throw BenchError("expected one trailing Opus packet") }
+    guard packets.count == blocks + codec.trailingPackets else {
+        throw BenchError("expected \(codec.trailingPackets) trailing Opus hangover packets, got \(packets.count - blocks)")
+    }
     let bytes = packets.prefix(blocks).reduce(0) { $0 + $1.count }
     let overhead = blocks * AudioDatagram.headerSize
+    let tailBytes = packets.dropFirst(blocks).reduce(0) { $0 + $1.count - AudioDatagram.headerSize }
     print("stereo-10s seed=\(seed) toneBytes=\(bytes - overhead) framedBytes=\(bytes) headerBytes=\(overhead) " +
-          "tailBytes=\(packets[blocks].count - AudioDatagram.headerSize) idlePackets=0")
+          "tailPackets=\(codec.trailingPackets) tailBytes=\(tailBytes) idlePackets=0")
     for faults in [false, true] {
         var rng = BenchRNG(seed: seed)
         var arrivals: [Arrival] = []

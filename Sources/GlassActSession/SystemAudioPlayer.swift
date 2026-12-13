@@ -13,19 +13,26 @@ extension SystemAudioOutput: SystemAudioRendering {}
 /// Apply queue → bounded handoff → playback queue → PCM ring. Neither
 /// device startup nor codec work can block the screen or control stream.
 final class SystemAudioPlayer: @unchecked Sendable {
+    /// Keep AVAudioEngine warm across short silences so notification sounds
+    /// and brief pauses do not cold-start the audio HAL (Bluetooth/HDMI).
+    static let defaultIdleStopDelayUS: UInt64 = 5_000_000
+
     private let queue = DispatchQueue(label: "glassact.viewer.audio", qos: .userInteractive)
     private let available = DispatchSemaphore(value: 8)
     private let receiver = SystemAudioReceiver()
     private let timer: any DispatchSourceTimer
+    private let idleStopDelayUS: UInt64
     private var pcm: [Float] = []
     private let makeOutput: @Sendable (SystemAudioCodec) -> (any SystemAudioRendering)?
     private var output: (any SystemAudioRendering)?
     private var outputCodec: UInt8?
     private var stopAt: UInt64?
 
-    init(makeOutput: @escaping @Sendable (SystemAudioCodec) -> (any SystemAudioRendering)? = {
+    init(idleStopDelayUS: UInt64 = defaultIdleStopDelayUS,
+         makeOutput: @escaping @Sendable (SystemAudioCodec) -> (any SystemAudioRendering)? = {
         SystemAudioOutput(codec: $0)
     }) {
+        self.idleStopDelayUS = idleStopDelayUS
         self.makeOutput = makeOutput
         timer = DispatchSource.makeTimerSource(queue: queue)
         timer.setEventHandler { [weak self] in self?.tick() }
@@ -65,14 +72,18 @@ final class SystemAudioPlayer: @unchecked Sendable {
         }
     }
 
-    private func schedule(_ us: UInt64) {
-        timer.schedule(deadline: DispatchTime(uptimeNanoseconds: us * 1_000), leeway: .microseconds(250))
+    private func schedule(_ us: UInt64, leeway: DispatchTimeInterval = .microseconds(250)) {
+        timer.schedule(deadline: DispatchTime(uptimeNanoseconds: us * 1_000), leeway: leeway)
+    }
+
+    private var idleLeeway: DispatchTimeInterval {
+        .microseconds(Int(min(50_000, max(250, idleStopDelayUS / 4))))
     }
 
     private func tick() {
         let now = MonotonicClock.nowUS
         if let stopAt {
-            guard now >= stopAt else { return schedule(stopAt) }
+            guard now >= stopAt else { return schedule(stopAt, leeway: idleLeeway) }
             self.stopAt = nil
             output?.stop()
             return
@@ -85,10 +96,11 @@ final class SystemAudioPlayer: @unchecked Sendable {
         if let next = playout.deadlineUS {
             schedule(next)
         } else {
-            // Let the three-block FIFO drain. Stop rendering during silence.
-            let stop = now + 100_000
+            // Let the ring drain and keep the engine warm across short pauses
+            // before stopping output during sustained silence.
+            let stop = now + idleStopDelayUS
             stopAt = stop
-            schedule(stop)
+            schedule(stop, leeway: idleLeeway)
         }
     }
 }

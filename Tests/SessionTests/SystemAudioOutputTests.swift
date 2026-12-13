@@ -1,6 +1,7 @@
 import AVFAudio
 import Foundation
 import GlassActCore
+import GlassActSync
 import GlassActTransport
 import GlassActWire
 @testable import GlassActSession
@@ -10,14 +11,19 @@ import Testing
     private final class Probe: SystemAudioRendering, @unchecked Sendable {
         let audible = DispatchSemaphore(value: 0)
         let stopped = DispatchSemaphore(value: 0)
+        let stopCount = Atomic(0)
         func play(_ pcm: UnsafeBufferPointer<Float>) throws -> Bool {
             if pcm.count == 960 && pcm.contains(where: { abs($0) > 0.01 }) { audible.signal() }
             return true
         }
-        func stop() { stopped.signal() }
+        func stop() {
+            stopCount.add(1, ordering: .sequentiallyConsistent)
+            stopped.signal()
+        }
     }
 
     @Test func negotiatedDatagramsReachPlaybackTimerAndPauseStopsOutput() throws {
+        #expect(SystemAudioPlayer.defaultIdleStopDelayUS == 5_000_000)
         let link = InProcLink()
         let viewer = ViewerEngine(transport: link.b)
         let probe = Probe()
@@ -43,6 +49,49 @@ import Testing
         #expect(probe.audible.wait(timeout: .now() + 2) == .success)
         viewer.setContentPaused(true)
         #expect(probe.stopped.wait(timeout: .now() + 2) == .success)
+    }
+
+    @Test func idleHoldKeepsOutputWarmAcrossShortPausesThenStops() throws {
+        let link = InProcLink()
+        let viewer = ViewerEngine(transport: link.b)
+        let probe = Probe()
+        SystemAudioPlayer(idleStopDelayUS: 400_000) { _ in probe }.attach(to: viewer)
+        defer { viewer.stopAudio() }
+        let hello = ControlMessage.hello(ver: WireVersion.current, width: 128, height: 64,
+                                         tileSize: 64, pixfmt: PixelFormat.bgra8sRGB,
+                                         caps: WireCaps.systemAudio | WireCaps.audioOpus)
+        viewer.handleControl(Data(hello.encoded()), nowUS: MonotonicClock.nowUS)
+        let encoder = try #require(SystemAudioEncoder(codec: .opus))
+        let pcm = (0..<1_440).flatMap { i -> [Float] in
+            let value = 0.25 * sin(Float(i) / 16)
+            return [value, -value]
+        }
+        var sender = SystemAudioPacketizer()
+        func sendBurst() {
+            encoder.reset()
+            pcm.withUnsafeBufferPointer { input in
+                encoder.push(input) { bytes, first in
+                    if let data = sender.packet(bytes, codec: .opus, first: first) {
+                        viewer.handleDatagram(data, nowUS: MonotonicClock.nowUS)
+                    }
+                }
+            }
+        }
+        sendBurst()
+        #expect(probe.audible.wait(timeout: .now() + 2) == .success)
+        // Let the 3-block burst + 30 ms PLC drain into silence, well within the 400 ms idle hold.
+        #expect(probe.stopped.wait(timeout: .now() + .milliseconds(120)) == .timedOut)
+        #expect(probe.stopCount.load(ordering: .sequentiallyConsistent) == 0)
+        // Drain any extra signals from the first burst before checking the warm resume.
+        while probe.audible.wait(timeout: .now()) == .success {}
+
+        sendBurst()
+        #expect(probe.audible.wait(timeout: .now() + 2) == .success)
+        #expect(probe.stopCount.load(ordering: .sequentiallyConsistent) == 0)
+
+        // Sustained silence past idleStopDelayUS stops the output engine.
+        #expect(probe.stopped.wait(timeout: .now() + 2) == .success)
+        #expect(probe.stopCount.load(ordering: .sequentiallyConsistent) == 1)
     }
 
     /// No speakers, microphone or screen capture. Exercise the real source

@@ -471,6 +471,15 @@ carried 178 payload bytes and idle traffic stayed at zero packets. All four
 rows above reproduced exactly with load averages of 4.14 / 4.17 / 4.00.
 This measures virtual playout and byte counts only.
 
+**Silence hangover and hysteresis (2026-12-13).** Widening Opus's silence
+tail from 10 ms (1 packet) to a 200 ms hangover (20 packets) with
+`-72.2 / -78.3 dBFS` wake/hold hysteresis kept `stereo-10s` at 119,827 tone
+payload bytes (129,827 framed). The 20 hangover packets carried 676 payload
+bytes total (876 framed, as VBR shrinks quiet frames to 3 bytes after ~40 ms),
+followed by zero idle packets across the remaining 800 ms of silence. All
+four playout rows above reproduced identically (load averages 4.18 / 4.18 /
+4.25). Virtual playout and byte counts only.
+
 **Rejected output path.** In the separate offline mixer test
 `offlineCaptureThroughPlaybackWithOneLostBlock`, the middle of three
 blocks was missing. Opus filled it with a peak of 0.290. Scheduling each
