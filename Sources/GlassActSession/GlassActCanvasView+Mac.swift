@@ -9,10 +9,8 @@ import QuartzCore
 
 /// Embeddable AppKit view presenting a Glass Act shared screen (§5, #42).
 ///
-/// Each display-link tick starts at most one blit on the engine's queue via
-/// `CanvasPresenter` (`SurfacePresenter` two-IOSurface flip pool), and the main
-/// thread only flips `contentLayer.contents` when it completes. Main never
-/// copies pixels or waits on apply work.
+/// The display link drives the shared Metal presenter and its IOSurface
+/// fallback. The cursor remains a separate sublayer above the picture.
 ///
 /// Two presentation modes share one content layer (so the cursor sublayer and
 /// input mapping are mode-agnostic):
@@ -208,6 +206,8 @@ open class GlassActCanvasView: NSView {
     public func startPresenting() {
         let alreadyRunning = cleanup.withLock { $0.link != nil }
         guard !alreadyRunning else { return }
+        binding.presenter.attachMetal(to: contentLayer)
+        layoutContent()
         let link = displayLink(target: self, selector: #selector(present))
         link.add(to: .main, forMode: .common)
         cleanup.withLock { $0.link = link }
@@ -267,6 +267,7 @@ open class GlassActCanvasView: NSView {
             contentZoom = 1
             return
         }
+        defer { binding.presenter.layoutMetal(in: contentLayer, scale: backingScale * contentZoom) }
         let cp = canvasPoints
         contentLayer.bounds = CGRect(origin: .zero, size: cp)
         contentLayer.contentsScale = backingScale

@@ -5,26 +5,23 @@ public import GlassActCore
 import GlassActTransport
 import GlassActWire
 public import IOSurface
+import QuartzCore
 
-/// View-independent §5 present coordinator (main-thread driven, blit on the
-/// engine's apply queue).
+/// §5 present coordinator. The Mac and iPad display links attach a Metal
+/// target. Standalone presenters, manual headless ticks and devices without
+/// Metal use the IOSurface flip pool and onFrame. Both routes share the
+/// single-flight gate, resize generation and presentation telemetry.
 ///
-/// Owns the double-buffered `SurfacePresenter` flip pool, generation counter
-/// for in-place in-session resize (§4.10), single-blit-in-flight gate, and
-/// present/glass-to-glass/first-picture telemetry reporting. Both the macOS
-/// and iPadOS canvas views (and custom renderers) drive `step()` from a
-/// display link and flip their layer/texture in `onFrame`.
-///
-/// Concurrency (§8.8): driven on the main thread; blits hop explicitly via
-/// `queue.async` onto the engine's serial apply queue and back via
-/// `DispatchQueue.main.async` — never actors or `await` in the pixel path.
+/// Main drives step(). The engine queue prepares pixels and main only
+/// presents a completed frame. Neither queue waits for a drawable or GPU.
 @MainActor
 public final class CanvasPresenter {
     public private(set) var grid: TileGrid?
     public private(set) var generation: Int = 0
     public private(set) var blitInFlight: Bool = false
     /// Most recently landed surface for the current generation, or nil until
-    /// a blit lands (or right after `reconfigure(grid:)`).
+    /// a blit lands (or right after `reconfigure(grid:)`). Metal display
+    /// links present drawables directly and leave this nil.
     public private(set) var currentSurface: IOSurface?
     /// When true, `step()` adopts the engine's initial grid (if `grid` starts
     /// nil) and automatically reconfigures when the engine's grid dimensions
@@ -46,6 +43,35 @@ public final class CanvasPresenter {
     private weak var controller: ViewerController?
     /// Blit state, engine-queue confined; replaced (never mutated) on main.
     private var surfacePresenter: SurfacePresenter?
+    private var metal: MetalCanvasTarget?
+    private var renderer: MetalCanvasRenderer?
+    private var pendingFirstPicture: SessionMilestones?
+
+    /// Called by the views when they start a display link. Defer allocating
+    /// the IOSurface pair until a caller actually takes the fallback path.
+    func attachMetal(to parent: CALayer) {
+        if let metal {
+            metal.redraw = true
+            return
+        }
+        guard let target = MetalCanvasTarget(parent: parent) else { return }
+        metal = target
+        surfacePresenter = nil
+        currentSurface = nil
+        let queue = self.queue
+        queue.async { [engine] in engine.enableNativeVideo(on: queue) }
+    }
+
+    func layoutMetal(in parent: CALayer, scale: CGFloat) {
+        guard let grid else { return }
+        metal?.layout(in: parent, grid: grid, scale: scale)
+    }
+
+    private func fallBack() {
+        metal?.layer.removeFromSuperlayer()
+        metal = nil
+        renderer = nil
+    }
 
     /// Creates a presenter backed by a `ViewerController` (recording first-picture,
     /// blit/flip-delay, and glass-to-glass telemetry automatically).
@@ -54,7 +80,6 @@ public final class CanvasPresenter {
         self.engine = controller.engine
         self.queue = controller.queue
         self.grid = grid
-        self.surfacePresenter = grid.map { SurfacePresenter(grid: $0) }
         self.autoAdoptGrid = autoAdoptGrid ?? (grid == nil)
     }
 
@@ -70,7 +95,6 @@ public final class CanvasPresenter {
         self.engine = engine
         self.queue = queue
         self.grid = grid
-        self.surfacePresenter = grid.map { SurfacePresenter(grid: $0) }
         self.autoAdoptGrid = autoAdoptGrid ?? (grid == nil)
     }
 
@@ -79,7 +103,9 @@ public final class CanvasPresenter {
     /// discarded when it lands.
     public func reconfigure(grid newGrid: TileGrid) {
         grid = newGrid
-        surfacePresenter = SurfacePresenter(grid: newGrid)
+        surfacePresenter = nil
+        renderer = nil
+        metal?.redraw = true
         generation += 1
         currentSurface = nil
         onGridChanged?(newGrid)
@@ -91,10 +117,17 @@ public final class CanvasPresenter {
     @discardableResult
     public func step() -> Bool {
         guard !blitInFlight else { return false }
-        let presenter = surfacePresenter
-        if presenter == nil && !autoAdoptGrid {
-            return false
+        guard grid != nil || autoAdoptGrid else { return false }
+        if let grid, let metal {
+            if renderer == nil { renderer = MetalCanvasRenderer(grid: grid) }
+            if let renderer {
+                stepMetal(metal, renderer: renderer)
+                return true
+            }
+            fallBack()
         }
+        if surfacePresenter == nil, let grid { surfacePresenter = SurfacePresenter(grid: grid) }
+        let presenter = surfacePresenter
         blitInFlight = true
         let gen = generation
         let engine = self.engine
@@ -121,19 +154,58 @@ public final class CanvasPresenter {
             let first = frame == nil ? nil : controller?.takeFirstPicture()
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
+                    if let first { self?.pendingFirstPicture = first }
                     self?.blitLanded(frame, resizedGrid: resizedGrid, generation: gen)
-                    if let first, let controller {
-                        controller.logFirstPicture(first, presentedUS: MonotonicClock.nowUS)
-                    }
                 }
             }
         }
         return true
     }
 
+    private func stepMetal(_ target: MetalCanvasTarget, renderer: MetalCanvasRenderer) {
+        blitInFlight = true
+        let gen = generation
+        let redraw = target.redraw
+        target.redraw = false
+        let shouldCheckGrid = autoAdoptGrid
+        queue.async { [weak self, engine, controller] in
+            let start = SurfacePresenter.uptimeUS()
+            switch renderer.prepare(from: engine, redraw: redraw) {
+            case .idle:
+                let resized = shouldCheckGrid && engine.grid != renderer.grid ? engine.grid : nil
+                DispatchQueue.main.async { self?.blitLanded(nil, resizedGrid: resized, generation: gen) }
+            case .failed:
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    self.blitInFlight = false
+                    if self.generation == gen { self.fallBack() }
+                }
+            case .ready:
+                let done = SurfacePresenter.uptimeUS()
+                let first = controller?.takeFirstPicture()
+                target.draw(renderer) { [weak self] result in
+                    DispatchQueue.main.async {
+                        guard let self else { return }
+                        self.blitInFlight = false
+                        if let first { self.pendingFirstPicture = first }
+                        guard self.generation == gen else { return }
+                        switch result {
+                        case .retry: target.redraw = true
+                        case .failed: self.fallBack()
+                        case let .ready(drawable):
+                            drawable.present()
+                            self.recordPresent(blitUS: done - start, completedUS: done,
+                                               timestamps: renderer.captureTimestampsUS)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     private func gridDiscoveryLanded(_ discovered: TileGrid?, generation: Int) {
         blitInFlight = false
-        guard generation == self.generation, surfacePresenter == nil, let discovered else { return }
+        guard generation == self.generation, grid == nil, let discovered else { return }
         reconfigure(grid: discovered)
     }
 
@@ -147,15 +219,23 @@ public final class CanvasPresenter {
         guard let frame else { return }
         currentSurface = frame.surface
         onFrame?(frame)
+        recordPresent(blitUS: frame.blitUS, completedUS: frame.completedUptimeUS, timestamps: frame.captureTimestampsUS)
+    }
+
+    private func recordPresent(blitUS: UInt64, completedUS: UInt64, timestamps: [UInt64]) {
         if let controller {
             let flippedUS = SurfacePresenter.uptimeUS()
+            if let first = pendingFirstPicture {
+                pendingFirstPicture = nil
+                controller.logFirstPicture(first, presentedUS: MonotonicClock.nowUS)
+            }
             controller.recordPresent(
-                blitUS: frame.blitUS,
-                flipDelayUS: flippedUS > frame.completedUptimeUS ? flippedUS - frame.completedUptimeUS : 0
+                blitUS: blitUS,
+                flipDelayUS: flippedUS > completedUS ? flippedUS - completedUS : 0
             )
-            if !frame.captureTimestampsUS.isEmpty {
+            if !timestamps.isEmpty {
                 controller.recordGlassToGlass(
-                    captureTimestampsUS: frame.captureTimestampsUS,
+                    captureTimestampsUS: timestamps,
                     presentedUS: MonotonicClock.nowUS
                 )
             }

@@ -1,0 +1,186 @@
+import CoreVideo
+import Foundation
+package import Metal
+
+/// §5. One persistent BGRA texture and one byte of source selection per
+/// tile. prepare() runs on the apply queue. From then until GPU completion
+/// the display link's single-flight gate gives the render queue and GPU
+/// exclusive use of these resources. No wait on either main or apply.
+package final class MetalCanvasRenderer: @unchecked Sendable {
+    private final class Pipeline: Sendable {
+        let device: any MTLDevice
+        let state: any MTLRenderPipelineState
+
+        init?() {
+            guard let device = MTLCreateSystemDefaultDevice(),
+                  let library = try? device.makeLibrary(source: MetalCanvasShader.source, options: nil) else { return nil }
+            let desc = MTLRenderPipelineDescriptor()
+            desc.vertexFunction = library.makeFunction(name: "canvasVertex")
+            desc.fragmentFunction = library.makeFunction(name: "canvasFragment")
+            desc.colorAttachments[0].pixelFormat = .bgra8Unorm
+            guard let state = try? device.makeRenderPipelineState(descriptor: desc) else { return nil }
+            self.device = device
+            self.state = state
+        }
+    }
+
+    private static let pipeline = Pipeline()
+    package static var device: (any MTLDevice)? { pipeline?.device }
+
+    private let pipeline: Pipeline
+    private let commands: any MTLCommandQueue
+    private let cache: CVMetalTextureCache
+    private let canvas: any MTLTexture
+    private let mask: any MTLBuffer
+    private let pass = MTLRenderPassDescriptor()
+    private var dirty: [Int] = []
+    private var primed = false
+    private var planes: Planes?
+    package var hasNativeVideo: Bool { planes != nil }
+    package let grid: TileGrid
+    package private(set) var captureTimestampsUS: [UInt64] = []
+    private(set) var uploadedTiles = 0
+
+    package init?(grid: TileGrid) {
+        guard let pipeline = Self.pipeline, let commands = pipeline.device.makeCommandQueue() else { return nil }
+        let device = pipeline.device
+        let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: grid.width,
+                                                           height: grid.height, mipmapped: false)
+        desc.usage = .shaderRead
+        desc.storageMode = .shared
+        #if os(macOS)
+        if !device.hasUnifiedMemory { desc.storageMode = .managed }
+        #endif
+        var cache: CVMetalTextureCache?
+        guard CVMetalTextureCacheCreate(nil, nil, device, nil, &cache) == kCVReturnSuccess, let cache,
+              let canvas = device.makeTexture(descriptor: desc),
+              let mask = device.makeBuffer(length: grid.count, options: .storageModeShared) else { return nil }
+        self.pipeline = pipeline
+        self.commands = commands
+        self.grid = grid
+        self.cache = cache
+        self.canvas = canvas
+        self.mask = mask
+        pass.colorAttachments[0].loadAction = .dontCare
+        pass.colorAttachments[0].storeAction = .store
+        dirty.reserveCapacity(grid.count)
+        captureTimestampsUS.reserveCapacity(8192)
+    }
+
+    /// Keep the CVMetalTexture wrappers as well as the image alive through
+    /// completion. Retaining only the MTLTextures lets VT reuse the surface.
+    private struct Planes {
+        let frame: NativeVideoFrame
+        let y: CVMetalTexture
+        let uv: CVMetalTexture
+
+        init?(_ frame: NativeVideoFrame, cache: CVMetalTextureCache) {
+            func plane(_ index: Int, _ format: MTLPixelFormat) -> CVMetalTexture? {
+                var texture: CVMetalTexture?
+                guard CVMetalTextureCacheCreateTextureFromImage(
+                    nil, cache, frame.buffer, nil, format,
+                    CVPixelBufferGetWidthOfPlane(frame.buffer, index), CVPixelBufferGetHeightOfPlane(frame.buffer, index),
+                    index, &texture) == kCVReturnSuccess, let texture, CVMetalTextureGetTexture(texture) != nil
+                else { return nil }
+                return texture
+            }
+            guard let y = plane(0, .r8Unorm), let uv = plane(1, .rg8Unorm) else { return nil }
+            self.frame = frame
+            self.y = y
+            self.uv = uv
+        }
+    }
+
+    package enum Preparation { case idle, ready, failed }
+
+    /// An obscured window can miss a drawable. Redraw the existing texture
+    /// on retry and on a change of drawable size even when the host is idle.
+    package func prepare(from engine: ViewerEngine, redraw: Bool = false) -> Preparation {
+        guard engine.grid == grid else { return .idle }
+        engine.drainDirtyTiles(into: &dirty)
+        uploadedTiles = 0
+        guard !primed || !dirty.isEmpty || redraw else { return .idle }
+        let ok = engine.withMetalSources { base, overlay, frame, shows in
+            if let frame {
+                if planes?.frame.buffer !== frame.buffer {
+                    guard let imported = Planes(frame, cache: cache) else { return false }
+                    planes = imported
+                }
+            } else {
+                planes = nil
+            }
+            let sources = mask.contents().assumingMemoryBound(to: UInt8.self)
+            let videoWidth = frame?.width ?? 0, videoHeight = frame?.height ?? 0
+            // A new tile record or REVEAL always marks its tile. Defer a
+            // hidden canvas upload until then. Coalesce adjacent tiles of
+            // the same source into one replace per horizontal span.
+            var i = 0
+            let n = primed ? dirty.count : grid.count
+            while i < n {
+                let first = primed ? dirty[i] : i
+                let (x, y, _, h) = grid.rect(of: first)
+                let video = shows(first)
+                if video && x < videoWidth && y < videoHeight {
+                    sources[first] = 1
+                    i += 1
+                    continue
+                }
+                guard let src = video ? overlay?.baseAddress : base.baseAddress else { return false }
+                var end = first
+                repeat {
+                    sources[end] = 0
+                    i += 1
+                    end += 1
+                } while i < n && end % grid.cols != 0 && (!primed || dirty[i] == end)
+                    && shows(end) == video
+                let w = min(grid.width - x, (end - first) * TileGrid.tileSize)
+                canvas.replace(region: MTLRegionMake2D(x, y, w, h), mipmapLevel: 0,
+                               withBytes: src + (y * grid.width + x) * 4, bytesPerRow: grid.width * 4)
+                uploadedTiles += end - first
+            }
+            return true
+        }
+        guard ok == true else { return .failed }
+        primed = true
+        engine.drainAppliedCaptureTimestamps(into: &captureTimestampsUS)
+        return .ready
+    }
+
+    private struct Parameters {
+        var coefficients: SIMD4<Float>
+        var range: SIMD4<Float>
+        var scale: SIMD2<Float>
+        var chromaOffset: SIMD2<Float>
+        var columns: UInt32
+        var nearest: UInt32
+        // MSL rounds the structure to float4 alignment. Initialize those
+        // bytes explicitly so a single Swift value owns the full 64 bytes.
+        var padding: SIMD2<UInt32> = .zero
+    }
+
+    /// Render queue. The caller schedules presentation and commits. The
+    /// same render pass can target a readable texture in tests and benches.
+    package func encode(into target: any MTLTexture) -> (any MTLCommandBuffer)? {
+        guard primed, let command = commands.makeCommandBuffer() else { return nil }
+        pass.colorAttachments[0].texture = target
+        defer { pass.colorAttachments[0].texture = nil }
+        guard let encoder = command.makeRenderCommandEncoder(descriptor: pass) else { return nil }
+        let nearest = target.width % grid.width == 0 && target.height % grid.height == 0
+        var params = Parameters(
+            coefficients: planes?.frame.coefficients ?? .zero,
+            range: planes?.frame.fullRange == true
+                ? SIMD4(0, 1, 128.0 / 255, 1) : SIMD4(16.0 / 255, 255.0 / 219, 128.0 / 255, 255.0 / 224),
+            scale: SIMD2(Float(grid.width) / Float(target.width), Float(grid.height) / Float(target.height)),
+            chromaOffset: planes?.frame.chromaOffset ?? .zero,
+            columns: UInt32(grid.cols), nearest: nearest ? 1 : 0)
+        encoder.setRenderPipelineState(pipeline.state)
+        encoder.setFragmentTexture(canvas, index: 0)
+        encoder.setFragmentTexture(planes.flatMap { CVMetalTextureGetTexture($0.y) } ?? canvas, index: 1)
+        encoder.setFragmentTexture(planes.flatMap { CVMetalTextureGetTexture($0.uv) } ?? canvas, index: 2)
+        encoder.setFragmentBuffer(mask, offset: 0, index: 0)
+        encoder.setFragmentBytes(&params, length: MemoryLayout<Parameters>.size, index: 1)
+        encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+        encoder.endEncoding()
+        return command
+    }
+}

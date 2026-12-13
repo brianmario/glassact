@@ -160,6 +160,11 @@ public final class ViewerController: @unchecked Sendable {
                                     options: .init(cursorMetadata: cursorMetadata, video: true, videoDecoders: videoDecoders,
                                                    deviceName: deviceName))
         self.init(session: session, cursorMetadata: cursorMetadata)
+        // Both apps construct their canvas after HELLO. Opt in before the
+        // first START so the cold-start region also uses native VT.
+        session.queue.async { [session] in
+            if MetalCanvasRenderer.device != nil { session.engine.enableNativeVideo(on: session.queue) }
+        }
     }
 
     /// Creates a viewer controller over any `ViewerSessionTransport` (§6, #42).
