@@ -498,6 +498,33 @@ vs Homebrew `libopus 1.6.1` `RESTRICTED_LOWDELAY`): `rust/opus` NEON **36.1 µs/
 mismatches against `libopus 1.6.1` across 21 test streams and 0 steady-state
 heap allocations (`INV-7`).
 
+**In-house Rust full Opus decoder (`rust/opus`, Stage 2, 2026-12-13).** Adding
+the RFC 6716 §4.2 / RFC 8251 SILK fixed-point decoder and RFC 6716 §4.5 Hybrid
++ unified `OpusDecoder` (including redundancy framing, mode-switch cross-fades,
+multi-frame packets and PLC) and cutting `SystemAudioCodec.opus.makeDecoder`
+over from AudioToolbox to `RustOpusDecoder` retired `AudioToolbox` from
+`GlassActCore` while preserving §12 backward compatibility with older Hosts.
+Replaying `glassact-bench audio --seed 255` reproduced Stage 1 identically:
+120,119 tone payload bytes (130,119 framed), 20 tail packets carrying 177
+payload bytes, zero idle packets, and identical decoded/concealed/skipped counts
+and virtual packet ages across all four playout rows (load averages
+4.36 / 5.81 / 5.31). Standalone decode throughput on the M4 Pro (2,000 frames
+each on identical pre-encoded streams, `OPUS_DECODE_BENCH_FILE` vs Homebrew
+`libopus 1.6.1`, load averages 12.59 / 7.93 / 6.14):
+
+| Stream | `rust/opus` NEON | `rust/opus` scalar | `libopus 1.6.1` |
+|---|---:|---:|---:|
+| CELT 10 ms stereo FB 96 kbit/s CVBR | **16.05 µs/frame** (623× RT) | 17.30 µs/frame (578× RT) | 11.11 µs/frame (900× RT) |
+| SILK 20 ms stereo WB 32 kbit/s | **15.54 µs/frame** (1,287× RT) | 15.58 µs/frame (1,284× RT) | 15.00 µs/frame (1,334× RT) |
+| Hybrid 20 ms stereo FB 64 kbit/s | **33.62 µs/frame** (595× RT) | 33.07 µs/frame (605× RT) | 28.49 µs/frame (702× RT) |
+
+Oracle verification against `libopus 1.6.1` passed with 0 / 1,855
+`OPUS_GET_FINAL_RANGE` mismatches across 61 streams (40 SILK/Hybrid/mode-switch
++ 21 CELT, both `aarch64` and `x86_64`), bit-exact `999.00 dB` (`max_err = 0.0`)
+on all 23 SILK streams (including PLC, DTX/CNG, LBRR and channel switches),
+`99.4–126.5 dB` SNR on Hybrid/CELT/mode-switch streams, and 0 steady-state heap
+allocations across CELT, SILK, Hybrid and PLC (`INV-7`).
+
 **Rejected output path.** In the separate offline mixer test
 `offlineCaptureThroughPlaybackWithOneLostBlock`, the middle of three
 blocks was missing. Opus filled it with a peak of 0.290. Scheduling each

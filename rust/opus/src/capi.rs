@@ -6,16 +6,17 @@ use core::ffi::c_int;
 use core::slice;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-use crate::{Bandwidth, CeltDecoder, CeltEncoder, CeltFrameSize};
+use crate::{Bandwidth, CeltEncoder, CeltFrameSize, OpusDecoder};
 
 /// Opaque reusable CELT encoder handle (zero per-frame allocations in steady state).
 pub struct GOpusEncoder {
     inner: CeltEncoder,
 }
 
-/// Opaque reusable CELT decoder handle with PLC (zero per-frame allocations in steady state).
+/// Opaque reusable full Opus (SILK + Hybrid + CELT) decoder handle with PLC
+/// (zero per-frame allocations in steady state).
 pub struct GOpusDecoder {
-    inner: CeltDecoder,
+    inner: OpusDecoder,
 }
 
 fn bandwidth_from_u8(bw: u8) -> Option<Bandwidth> {
@@ -220,7 +221,7 @@ pub extern "C" fn gopus_decoder_new(channels: c_int) -> *mut GOpusDecoder {
     if channels != 1 && channels != 2 {
         return core::ptr::null_mut();
     }
-    match catch_unwind(AssertUnwindSafe(|| CeltDecoder::new(channels as usize))) {
+    match catch_unwind(AssertUnwindSafe(|| OpusDecoder::new(channels as usize))) {
         Ok(Ok(inner)) => Box::into_raw(Box::new(GOpusDecoder { inner })),
         _ => core::ptr::null_mut(),
     }
@@ -259,8 +260,9 @@ pub unsafe extern "C" fn gopus_decoder_final_range(dec: *const GOpusDecoder) -> 
     unsafe { (*dec).inner.final_range() }
 }
 
-/// Decodes a CELT Opus packet (or runs PLC when `src` is null or `src_len == 0`) into interleaved
-/// 48 kHz `f32` PCM (`frame_samples * channels` capacity). Returns decoded samples per channel, or `0` on error.
+/// Decodes an Opus packet (SILK, Hybrid, or CELT; or runs PLC when `src` is null or `src_len == 0`)
+/// into interleaved 48 kHz `f32` PCM (`frame_samples * channels` capacity). Returns decoded samples
+/// per channel, or `0` on error.
 ///
 /// # Safety
 /// `dec` must be valid for exclusive access; if `src` is non-null and `src_len > 0`, `src` must be

@@ -123,13 +123,14 @@ extension RustOpusEncoder: AudioPacketEncoder {
     }
 }
 
-/// Dedicated single-owner 48 kHz RFC 6716 / RFC 8251 CELT decoder with PLC
-/// (`rust/opus`, Stage 1) and zero steady-state heap allocations (`INV-7`).
+/// Dedicated single-owner 48 kHz RFC 6716 / RFC 8251 Opus decoder (SILK + Hybrid + CELT
+/// with PLC, `rust/opus`) and zero steady-state heap allocations (`INV-7`).
 /// Serial-queue-confined (§8.8).
 public final class RustOpusDecoder: @unchecked Sendable {
     public let channels: Int
     public let framesPerPacket: Int
     private let raw: OpaquePointer
+    private var hasDecoded = false
 
     public init?(channels: Int = 2, framesPerPacket: Int = 480) {
         guard channels == 1 || channels == 2,
@@ -154,9 +155,10 @@ public final class RustOpusDecoder: @unchecked Sendable {
     /// Resets dynamic decoder history (`OPUS_RESET_STATE`).
     public func reset() {
         gopus_decoder_reset(raw)
+        hasDecoded = false
     }
 
-    /// Decodes a CELT-only Opus packet, or conceals a lost packet when `packet == nil`,
+    /// Decodes an Opus packet (SILK, Hybrid, or CELT), or conceals a lost packet when `packet == nil`,
     /// into interleaved 48 kHz `Float` PCM. Returns decoded samples per channel, or `0` on error.
     public func decode(
         _ packet: UnsafeRawBufferPointer?,
@@ -168,13 +170,17 @@ public final class RustOpusDecoder: @unchecked Sendable {
               let outBase = pcm.baseAddress else { return 0 }
         if let packet {
             guard !packet.isEmpty, let srcBase = packet.baseAddress else { return 0 }
-            return gopus_decode_float(
+            let decoded = gopus_decode_float(
                 raw,
                 srcBase.assumingMemoryBound(to: UInt8.self),
                 packet.count,
                 outBase,
                 frameSamples
             )
+            if decoded > 0 {
+                hasDecoded = true
+            }
+            return decoded
         }
         return gopus_decode_float(raw, nil, 0, outBase, frameSamples)
     }
@@ -183,9 +189,15 @@ public final class RustOpusDecoder: @unchecked Sendable {
 extension RustOpusDecoder: AudioPacketDecoder {
     func decode(_ packet: UnsafeRawBufferPointer?, into pcm: UnsafeMutableBufferPointer<Float>) -> Bool {
         guard pcm.count == framesPerPacket * channels else { return false }
-        if let packet, !SystemAudioCodec.opus.accepts(packet) {
+        if let packet {
+            guard SystemAudioCodec.opus.accepts(packet) else { return false }
+        } else if !hasDecoded {
             return false
         }
-        return decode(packet, into: pcm, frameSamples: framesPerPacket) == framesPerPacket
+        guard decode(packet, into: pcm, frameSamples: framesPerPacket) == framesPerPacket else {
+            reset()
+            return false
+        }
+        return true
     }
 }

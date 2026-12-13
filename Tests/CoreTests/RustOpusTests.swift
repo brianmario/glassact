@@ -1,7 +1,121 @@
+import AudioToolbox
 import Foundation
 import GlassActTestSupport
 import Testing
 @testable import GlassActCore
+
+/// Test-only AudioToolbox Opus wrapper used strictly for §12 backward-compatibility
+/// interop verification against older Glass Act Hosts and Viewers.
+private final class AudioToolboxOpus {
+    private let converter: AudioConverterRef
+    private let storage: UnsafeMutableRawBufferPointer
+    private let description: UnsafeMutablePointer<AudioStreamPacketDescription>
+    private let encoding: Bool
+    private static let needInput: OSStatus = 1
+
+    init?(encoding: Bool, bitrate: UInt32 = 96_000) {
+        let pcm = AudioStreamBasicDescription(
+            mSampleRate: Double(SystemAudioCodec.sampleRate), mFormatID: kAudioFormatLinearPCM,
+            mFormatFlags: kAudioFormatFlagsNativeFloatPacked, mBytesPerPacket: 8, mFramesPerPacket: 1,
+            mBytesPerFrame: 8, mChannelsPerFrame: 2, mBitsPerChannel: 32, mReserved: 0)
+        let opus = AudioStreamBasicDescription(
+            mSampleRate: pcm.mSampleRate, mFormatID: kAudioFormatOpus, mFormatFlags: 0,
+            mBytesPerPacket: 0, mFramesPerPacket: UInt32(SystemAudioCodec.opus.frames), mBytesPerFrame: 0,
+            mChannelsPerFrame: 2, mBitsPerChannel: 0, mReserved: 0)
+        var source = encoding ? pcm : opus
+        var target = encoding ? opus : pcm
+        var ref: AudioConverterRef?
+        guard AudioConverterNew(&source, &target, &ref) == noErr, let ref else { return nil }
+        if encoding {
+            var rate = bitrate
+            guard AudioConverterSetProperty(ref, kAudioConverterEncodeBitRate, 4, &rate) == noErr else {
+                AudioConverterDispose(ref)
+                return nil
+            }
+        }
+        self.encoding = encoding
+        self.converter = ref
+        self.storage = .allocate(
+            byteCount: encoding ? SystemAudioCodec.opus.samples * 4 : SystemAudioCodec.opus.maxPacketBytes,
+            alignment: 16
+        )
+        self.description = .allocate(capacity: 1)
+        self.description.initialize(to: AudioStreamPacketDescription())
+    }
+
+    deinit {
+        AudioConverterDispose(converter)
+        description.deinitialize(count: 1)
+        description.deallocate()
+        storage.deallocate()
+    }
+
+    private struct Input {
+        var bytes: UnsafeRawBufferPointer
+        var storage: UnsafeMutableRawBufferPointer
+        var description: UnsafeMutablePointer<AudioStreamPacketDescription>?
+        var consumed = false
+    }
+
+    private static let pull: AudioConverterComplexInputDataProc = { _, count, list, desc, context in
+        guard let input = context?.assumingMemoryBound(to: Input.self), !input.pointee.consumed else {
+            count.pointee = 0
+            return needInput
+        }
+        input.pointee.consumed = true
+        let bytes = input.pointee.bytes
+        let buffer = input.pointee.storage
+        if !bytes.isEmpty { buffer.copyMemory(from: bytes) }
+        list.pointee.mNumberBuffers = 1
+        list.pointee.mBuffers = AudioBuffer(
+            mNumberChannels: 2, mDataByteSize: UInt32(bytes.count), mData: buffer.baseAddress)
+        if let description = input.pointee.description {
+            description.pointee = AudioStreamPacketDescription(
+                mStartOffset: 0,
+                mVariableFramesInPacket: UInt32(SystemAudioCodec.opus.frames),
+                mDataByteSize: UInt32(bytes.count)
+            )
+            desc?.pointee = description
+            count.pointee = 1
+        } else {
+            count.pointee = UInt32(SystemAudioCodec.opus.frames)
+        }
+        return noErr
+    }
+
+    func encode(_ pcm: UnsafeBufferPointer<Float>, into packet: UnsafeMutableRawBufferPointer) -> Int {
+        guard encoding, pcm.count == SystemAudioCodec.opus.samples else { return 0 }
+        var input = Input(bytes: UnsafeRawBufferPointer(pcm), storage: storage, description: nil)
+        var list = AudioBufferList(
+            mNumberBuffers: 1,
+            mBuffers: AudioBuffer(mNumberChannels: 2, mDataByteSize: UInt32(packet.count), mData: packet.baseAddress)
+        )
+        var count: UInt32 = 1
+        var desc = AudioStreamPacketDescription()
+        let status = withUnsafeMutablePointer(to: &desc) { ptr in
+            AudioConverterFillComplexBuffer(converter, Self.pull, &input, &count, &list, ptr)
+        }
+        guard input.consumed, status == noErr || status == Self.needInput, count == 1 else { return 0 }
+        return Int(desc.mDataByteSize)
+    }
+
+    func decode(_ packet: UnsafeRawBufferPointer, into pcm: UnsafeMutableBufferPointer<Float>) -> Int {
+        guard !encoding, pcm.count == SystemAudioCodec.opus.samples else { return 0 }
+        var input = Input(bytes: packet, storage: storage, description: description)
+        var list = AudioBufferList(
+            mNumberBuffers: 1,
+            mBuffers: AudioBuffer(
+                mNumberChannels: 2,
+                mDataByteSize: UInt32(pcm.count * 4),
+                mData: pcm.baseAddress
+            )
+        )
+        var count = UInt32(SystemAudioCodec.opus.frames)
+        let status = AudioConverterFillComplexBuffer(converter, Self.pull, &input, &count, &list, nil)
+        guard input.consumed, status == noErr || status == Self.needInput else { return 0 }
+        return Int(count)
+    }
+}
 
 @Suite(.serialized) struct RustOpusTests {
     private func stereoTone(leftHz: Double, rightHz: Double, frames: Int = 480, startFrame: Int = 0) -> [Float] {
@@ -10,6 +124,21 @@ import Testing
             let t = Double(startFrame + i) / 48_000.0
             pcm[i * 2] = Float(0.4 * sin(2 * .pi * leftHz * t))
             pcm[i * 2 + 1] = Float(0.4 * sin(2 * .pi * rightHz * t))
+        }
+        return pcm
+    }
+
+    private func speechLikeStereo(frames: Int = 480, startFrame: Int = 0) -> [Float] {
+        var pcm = [Float](repeating: 0, count: frames * 2)
+        for i in 0..<frames {
+            let t = Double(startFrame + i) / 48_000.0
+            let f0 = 150.0 + 20.0 * sin(2 * .pi * 2.0 * t)
+            let s = 0.25 * sin(2 * .pi * f0 * t)
+                + 0.18 * sin(2 * .pi * 2.0 * f0 * t)
+                + 0.12 * sin(2 * .pi * 3.0 * f0 * t)
+                + 0.08 * sin(2 * .pi * 5.0 * f0 * t)
+            pcm[i * 2] = Float(s)
+            pcm[i * 2 + 1] = Float(0.9 * s)
         }
         return pcm
     }
@@ -68,10 +197,10 @@ import Testing
         }
     }
 
-    @Test func rustEncoderInteroperatesWithAudioToolboxDecoderAndViceVersa() throws {
-        // Direction 1: RustOpusEncoder (Host) -> AudioToolbox OpusConverter decoder (Viewer).
+    @Test func rustCodecInteroperatesWithAudioToolboxAcrossAllModes() throws {
+        // Direction 1 (§12): RustOpusEncoder (Host) -> AudioToolbox Opus decoder (older Viewer).
         let rustEnc = try #require(RustOpusEncoder(channels: 2, bitrate: 96_000, framesPerPacket: 480))
-        let atDec = try #require(OpusConverter(encoding: false))
+        let atDec = try #require(AudioToolboxOpus(encoding: false))
         var packet = [UInt8](repeating: 0, count: SystemAudioCodec.opus.maxPacketBytes)
         var decoded = [Float](repeating: 0, count: 480 * 2)
 
@@ -81,12 +210,12 @@ import Testing
                 packet.withUnsafeMutableBytes { rustEnc.encode(input, frameSamples: 480, into: $0) }
             }
             #expect(len >= 3)
-            let ok = packet.withUnsafeBytes { raw in
+            let frames = packet.withUnsafeBytes { raw in
                 decoded.withUnsafeMutableBufferPointer { out in
                     atDec.decode(UnsafeRawBufferPointer(rebasing: raw[..<len]), into: out)
                 }
             }
-            #expect(ok)
+            #expect(frames > 0 && (i == 0 || frames == 480))
             #expect(decoded.allSatisfy { $0.isFinite })
             if i == 24 {
                 #expect(amplitude(decoded, channel: 0, at: 500) > 0.30)
@@ -96,32 +225,60 @@ import Testing
             }
         }
 
-        // Direction 2: AudioToolbox OpusConverter encoder -> RustOpusDecoder (for CELT packets).
-        let atEnc = try #require(OpusConverter(encoding: true))
+        // Direction 2 (§12): AudioToolbox encoder (older Host) -> RustOpusDecoder (Viewer)
+        // across both high-bitrate CELT (96 kbit/s) and low-bitrate SILK/Hybrid (24 kbit/s).
+        let atEncHigh = try #require(AudioToolboxOpus(encoding: true, bitrate: 96_000))
         let rustDec = try #require(RustOpusDecoder(channels: 2, framesPerPacket: 480))
-        var celtPacketsDecoded = 0
         for i in 0..<25 {
-            // Stereo tonal + high-frequency content keeps AudioToolbox in Fullband CELT mode.
             let pcmIn = stereoTone(leftHz: 500, rightHz: 900, frames: 480, startFrame: i * 480)
             let len = pcmIn.withUnsafeBufferPointer { input in
-                packet.withUnsafeMutableBytes { atEnc.encode(input, into: $0) }
+                packet.withUnsafeMutableBytes { atEncHigh.encode(input, into: $0) }
+            }
+            #expect(len >= 2)
+            let n = packet.withUnsafeBytes { raw in
+                decoded.withUnsafeMutableBufferPointer { out in
+                    rustDec.decode(UnsafeRawBufferPointer(rebasing: raw[..<len]), into: out, frameSamples: 480)
+                }
+            }
+            #expect(n == 480)
+            #expect(decoded.allSatisfy { $0.isFinite })
+        }
+        #expect(amplitude(decoded, channel: 0, at: 500) > 0.25)
+        #expect(amplitude(decoded, channel: 1, at: 900) > 0.25)
+
+        // Low-bitrate voice-like signal forces AudioToolbox into SILK / Hybrid packets and mode transitions.
+        let atEncLow = try #require(AudioToolboxOpus(encoding: true, bitrate: 24_000))
+        let atDecLow = try #require(AudioToolboxOpus(encoding: false))
+        rustDec.reset()
+        var silkOrHybridSeen = 0
+        var atRef = [Float](repeating: 0, count: 480 * 2)
+        for i in 0..<35 {
+            let pcmIn = speechLikeStereo(frames: 480, startFrame: i * 480)
+            let len = pcmIn.withUnsafeBufferPointer { input in
+                packet.withUnsafeMutableBytes { atEncLow.encode(input, into: $0) }
             }
             #expect(len >= 2)
             let cfg = packet[0] >> 3
-            if cfg >= 16 {
-                let n = packet.withUnsafeBytes { raw in
-                    decoded.withUnsafeMutableBufferPointer { out in
-                        rustDec.decode(UnsafeRawBufferPointer(rebasing: raw[..<len]), into: out, frameSamples: 480)
-                    }
+            if cfg < 16 { silkOrHybridSeen += 1 }
+            let n = packet.withUnsafeBytes { raw in
+                decoded.withUnsafeMutableBufferPointer { out in
+                    rustDec.decode(UnsafeRawBufferPointer(rebasing: raw[..<len]), into: out, frameSamples: 480)
                 }
-                #expect(n == 480)
-                #expect(decoded.allSatisfy { $0.isFinite })
-                celtPacketsDecoded += 1
+            }
+            #expect(n == 480)
+            #expect(decoded.allSatisfy { $0.isFinite })
+            _ = packet.withUnsafeBytes { raw in
+                atRef.withUnsafeMutableBufferPointer { out in
+                    atDecLow.decode(UnsafeRawBufferPointer(rebasing: raw[..<len]), into: out)
+                }
             }
         }
-        #expect(celtPacketsDecoded > 0, "expected AudioToolbox 96 kbit/s stereo tone to emit CELT packets")
-        #expect(amplitude(decoded, channel: 0, at: 500) > 0.25)
-        #expect(amplitude(decoded, channel: 1, at: 900) > 0.25)
+        #expect(silkOrHybridSeen > 0, "expected AudioToolbox 24 kbit/s voice-like stream to emit SILK/Hybrid frames")
+        // Verify non-trivial reconstructed speech energy matching AudioToolbox's level.
+        let rustRMS = sqrt(decoded.reduce(0.0) { $0 + Double($1) * Double($1) } / Double(decoded.count))
+        let atRMS = sqrt(atRef.reduce(0.0) { $0 + Double($1) * Double($1) } / Double(atRef.count))
+        #expect(rustRMS > 0.08 && atRMS > 0.08)
+        #expect(abs(rustRMS - atRMS) < 0.04)
     }
 
     @Test func silenceDrainsToThreeByteFramesAndRecovers() throws {
@@ -160,12 +317,18 @@ import Testing
     @Test func INV_6_mutatedPacketsStayBoundedAndFinite() throws {
         let dec = try #require(RustOpusDecoder(channels: 2, framesPerPacket: 480))
         var rng = SplitMix64(seed: 0x0905_F022)
-        var scratch = [Float](repeating: 42, count: 960 * 2 + 4)
+        var scratch = [Float](repeating: 42, count: 5760 * 2 + 4)
 
         for i in 0..<1024 {
             var packet = rng.bytes(Int(rng.next() % 1_300))
-            if i.isMultiple(of: 2), !packet.isEmpty {
-                let cfg = UInt8(16 + (rng.next() % 16))
+            if !packet.isEmpty {
+                // Stress all 32 TOC configs: SILK (0..11), Hybrid (12..15), and CELT (16..31).
+                let cfg: UInt8 = switch i % 4 {
+                case 0: UInt8(rng.next() % 12)
+                case 1: UInt8(12 + (rng.next() % 4))
+                case 2: UInt8(16 + (rng.next() % 16))
+                default: UInt8(rng.next() % 32)
+                }
                 let stereo = UInt8((rng.next() & 1) << 2)
                 let code = UInt8(rng.next() & 3)
                 packet[0] = (cfg << 3) | stereo | code
@@ -178,13 +341,13 @@ import Testing
                 let inner = UnsafeMutableBufferPointer(rebasing: buf[2..<(buf.count - 2)])
                 inner.update(repeating: .nan)
                 return packet.withUnsafeBytes { raw in
-                    dec.decode(raw, into: inner, frameSamples: 960)
+                    dec.decode(raw, into: inner, frameSamples: 5760)
                 }
             }
             #expect(scratch[0] == 42 && scratch[1] == 42)
             #expect(scratch[scratch.count - 2] == 42 && scratch[scratch.count - 1] == 42)
             if decoded > 0 {
-                #expect(decoded <= 960)
+                #expect(decoded <= 5760)
                 #expect(scratch[2..<(2 + decoded * 2)].allSatisfy { $0.isFinite })
             }
         }
@@ -207,6 +370,10 @@ import Testing
         var packet = [UInt8](repeating: 0, count: SystemAudioCodec.opus.maxPacketBytes)
         var pcmOut = [Float](repeating: 0, count: 480 * 2)
 
+        // Also prepare representative 10 ms SILK WB and Hybrid FB stereo packets so all 3 decode modes are verified.
+        let silkPacket: [UInt8] = [0x44, 0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC, 0xDE]
+        let hybridPacket: [UInt8] = [0x74, 0x21, 0x43, 0x65, 0x87, 0xA9, 0xCB, 0xED, 0x11, 0x22, 0x33, 0x44]
+
         // Warm up OnceLock tables (MDCT trig + FFT twiddles).
         for _ in 0..<4 {
             let len = pcmIn.withUnsafeBufferPointer { input in
@@ -221,16 +388,27 @@ import Testing
             #expect(n == 480)
         }
 
-        // Steady-state encode + decode + PLC must perform 0 heap allocations in release builds (INV-7).
+        // Steady-state encode + decode (CELT, SILK, Hybrid) + PLC must perform 0 heap allocations in release builds (INV-7).
         var lastLen = 0
         let allocs = try #require(pcmIn.withUnsafeBufferPointer { input in
             packet.withUnsafeMutableBytes { pktBuf in
                 pcmOut.withUnsafeMutableBufferPointer { outBuf in
-                    MallocCounter.count {
-                        for i in 0..<50 {
-                            lastLen = enc.encode(input, frameSamples: 480, into: pktBuf)
-                            let slice = i == 25 ? nil : UnsafeRawBufferPointer(rebasing: pktBuf[..<lastLen])
-                            _ = dec.decode(slice, into: outBuf, frameSamples: 480)
+                    silkPacket.withUnsafeBytes { silkRaw in
+                        hybridPacket.withUnsafeBytes { hybRaw in
+                            MallocCounter.count {
+                                for i in 0..<60 {
+                                    lastLen = enc.encode(input, frameSamples: 480, into: pktBuf)
+                                    let slice: UnsafeRawBufferPointer? = switch i {
+                                    case 20: nil
+                                    case 30..<35: silkRaw
+                                    case 35: nil
+                                    case 40..<45: hybRaw
+                                    case 45: nil
+                                    default: UnsafeRawBufferPointer(rebasing: pktBuf[..<lastLen])
+                                    }
+                                    _ = dec.decode(slice, into: outBuf, frameSamples: 480)
+                                }
+                            }
                         }
                     }
                 }
@@ -239,7 +417,7 @@ import Testing
         #expect(lastLen >= 3)
         #if !DEBUG
         if boundary > 0 {
-            #expect(allocs == 0, "expected 0 steady-state heap allocations across 50 encode+decode frames, got \(allocs)")
+            #expect(allocs == 0, "expected 0 steady-state heap allocations across 60 encode+decode frames, got \(allocs)")
         }
         #else
         _ = (allocs, boundary)

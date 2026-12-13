@@ -138,6 +138,21 @@ impl CeltDecoder {
         self.postfilter_period
     }
 
+    #[inline]
+    pub(crate) fn set_start_band(&mut self, start: usize) {
+        self.start = start.min(NB_EBANDS);
+    }
+
+    #[inline]
+    pub(crate) fn set_end_band(&mut self, end: usize) {
+        self.end = end.min(NB_EBANDS);
+    }
+
+    #[inline]
+    pub(crate) fn set_stream_channels(&mut self, stream_channels: usize) {
+        self.stream_channels = stream_channels.clamp(1, 2);
+    }
+
     /// Decodes a complete RFC 6716 CELT-only Opus packet (or conceals a lost packet when `packet` is `None`)
     /// into interleaved 48 kHz `f32` PCM (`pcm.len() >= frame_samples * channels`).
     ///
@@ -221,15 +236,31 @@ impl CeltDecoder {
 
     /// Decodes a single raw CELT frame (`celt_decode_with_ec`, RFC 6716 §4.3).
     pub fn decode_celt_frame(&mut self, data: &[u8], frame_size: CeltFrameSize, pcm: &mut [f32]) -> Result<usize> {
+        self.decode_celt_frame_with_ec(Some(data), data.len(), frame_size, pcm, None)
+    }
+
+    /// Decodes a single CELT frame, optionally sharing an active `RangeDecoder` (used by Hybrid mode).
+    pub(crate) fn decode_celt_frame_with_ec<'a>(
+        &mut self,
+        data: Option<&'a [u8]>,
+        len: usize,
+        frame_size: CeltFrameSize,
+        pcm: &mut [f32],
+        external_dec: Option<&mut RangeDecoder<'a>>,
+    ) -> Result<usize> {
         let lm = frame_size.lm();
         let m = 1usize << lm;
         let n = SHORT_MDCT_SIZE << lm;
         let cc = self.channels;
         let c_stream = self.stream_channels;
-        if data.len() > 1275 || pcm.len() < n * cc {
+        if len > 1275 || pcm.len() < n * cc {
             return Err(Error::InvalidArgument);
         }
-        if data.len() <= 1 {
+        let Some(bytes) = data else {
+            self.range_final = 0;
+            return self.decode_lost_frame(pcm, frame_size);
+        };
+        if len <= 1 || bytes.len() < len {
             self.range_final = 0;
             return self.decode_lost_frame(pcm, frame_size);
         }
@@ -241,7 +272,14 @@ impl CeltDecoder {
             self.x_norm[base + m * EBANDS[eff_end]..base + n].fill(0.0);
         }
 
-        let mut dec = RangeDecoder::new(data);
+        let mut local_dec;
+        let dec: &mut RangeDecoder<'_> = match external_dec {
+            Some(rd) => rd,
+            None => {
+                local_dec = RangeDecoder::new(&bytes[..len]);
+                &mut local_dec
+            }
+        };
 
         if c_stream == 1 {
             for i in 0..NB_EBANDS {
@@ -249,7 +287,7 @@ impl CeltDecoder {
             }
         }
 
-        let mut total_bits = (data.len() * 8) as i32;
+        let mut total_bits = (len * 8) as i32;
         let mut tell = dec.tell();
 
         let silence = if tell >= total_bits {
@@ -300,13 +338,13 @@ impl CeltDecoder {
             self.end,
             &mut self.old_band_e,
             intra_ener,
-            &mut dec,
+            dec,
             c_stream,
             lm,
         );
 
         let mut tf_res = [0i32; NB_EBANDS];
-        tf_decode(self.start, self.end, is_transient, &mut tf_res, lm, &mut dec);
+        tf_decode(self.start, self.end, is_transient, &mut tf_res, lm, dec);
 
         tell = dec.tell();
         let spread_decision = if tell + 4 <= total_bits {
@@ -349,7 +387,7 @@ impl CeltDecoder {
             5
         };
 
-        let mut bits = ((data.len() as i32 * 8) << BITRES) - dec.tell_frac() - 1;
+        let mut bits = ((len as i32 * 8) << BITRES) - dec.tell_frac() - 1;
         let anti_collapse_rsv = if is_transient && lm >= 2 && bits >= (((lm + 2) as i32) << BITRES) {
             1 << BITRES
         } else {
@@ -365,7 +403,7 @@ impl CeltDecoder {
         let mut fine_priority = [0i32; NB_EBANDS];
 
         let coded_bands = {
-            let mut ec = EntropyCoder::Decode(&mut dec);
+            let mut ec = EntropyCoder::Decode(dec);
             compute_allocation(
                 self.start,
                 self.end,
@@ -388,20 +426,13 @@ impl CeltDecoder {
             )
         };
 
-        unquant_fine_energy(
-            self.start,
-            self.end,
-            &mut self.old_band_e,
-            &fine_quant,
-            &mut dec,
-            c_stream,
-        );
+        unquant_fine_energy(self.start, self.end, &mut self.old_band_e, &fine_quant, dec, c_stream);
 
         let mut collapse_masks = [0u8; 2 * NB_EBANDS];
         {
             let (x0, x1) = self.x_norm.split_at_mut(n);
             let y_opt = if c_stream == 2 { Some(&mut x1[..n]) } else { None };
-            let mut ec = EntropyCoder::Decode(&mut dec);
+            let mut ec = EntropyCoder::Decode(dec);
             quant_all_bands(
                 self.start,
                 self.end,
@@ -415,7 +446,7 @@ impl CeltDecoder {
                 dual_stereo != 0,
                 intensity,
                 &tf_res,
-                (data.len() as i32) * (8 << BITRES) - anti_collapse_rsv,
+                (len as i32) * (8 << BITRES) - anti_collapse_rsv,
                 balance,
                 &mut ec,
                 lm,
@@ -438,8 +469,8 @@ impl CeltDecoder {
             &mut self.old_band_e,
             &fine_quant,
             &fine_priority,
-            (data.len() as i32) * 8 - dec.tell(),
-            &mut dec,
+            (len as i32) * 8 - dec.tell(),
+            dec,
             c_stream,
         );
 
@@ -583,7 +614,7 @@ impl CeltDecoder {
         self.deemphasis(syn_start, pcm, n);
         self.loss_count = 0;
 
-        if dec.tell() > (data.len() as i32) * 8 {
+        if dec.tell() > (len as i32) * 8 {
             return Err(Error::CorruptedStream);
         }
         Ok(n)

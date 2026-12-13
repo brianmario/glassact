@@ -1,7 +1,7 @@
 use std::fs;
 use std::io::{Cursor, Read};
 
-use glassact_opus::{CeltDecoder, Error};
+use glassact_opus::{CeltDecoder, Error, OpusDecoder};
 
 fn read_u32(r: &mut impl Read) -> u32 {
     let mut b = [0u8; 4];
@@ -30,7 +30,7 @@ fn differential_against_libopus_oracle_when_provided() {
         let bitrate = read_u32(&mut cur);
         let num_frames = read_u32(&mut cur) as usize;
 
-        let mut dec = CeltDecoder::new(dec_ch).unwrap();
+        let mut dec = OpusDecoder::new(dec_ch).unwrap();
         let mut out_pcm = vec![0.0f32; frame_size * dec_ch];
         let mut ref_pcm = vec![0.0f32; frame_size * dec_ch];
         let mut pkt = Vec::new();
@@ -38,8 +38,9 @@ fn differential_against_libopus_oracle_when_provided() {
         let mut sig_e = 0.0f64;
         let mut err_e = 0.0f64;
         let mut max_err = 0.0f32;
-        let mut case_has_loss = false;
+        let mut case_has_plc = false;
         let mut case_range_bad = 0usize;
+        let mut prev_mode: Option<u8> = None;
 
         for fi in 0..num_frames {
             let pkt_len = read_u32(&mut cur) as usize;
@@ -48,13 +49,32 @@ fn differential_against_libopus_oracle_when_provided() {
             if pkt_len > 0 {
                 cur.read_exact(&mut pkt).unwrap();
             } else {
-                case_has_loss = true;
+                case_has_plc = true;
             }
             let mut raw = vec![0u8; frame_size * dec_ch * 4];
             cur.read_exact(&mut raw).unwrap();
             let (chunks, _) = raw.as_chunks::<4>();
             for (slot, &chunk) in ref_pcm.iter_mut().zip(chunks) {
                 *slot = f32::from_le_bytes(chunk);
+            }
+
+            let cur_mode = if pkt_len > 0 {
+                let toc = pkt[0];
+                Some(if (toc & 0x80) != 0 {
+                    2
+                } else if (toc & 0x60) == 0x60 {
+                    1
+                } else {
+                    0
+                })
+            } else {
+                None
+            };
+            // Unassisted CELT -> SILK/Hybrid splices (no redundancy) invoke CELT PLC for the
+            // opening 5 ms cross-fade; exclude only that 5 ms cross-fade from strict SNR check.
+            let celt_plc_transition = prev_mode == Some(2) && matches!(cur_mode, Some(0 | 1));
+            if let Some(m) = cur_mode {
+                prev_mode = Some(m);
             }
 
             let decoded = dec
@@ -74,12 +94,19 @@ fn differential_against_libopus_oracle_when_provided() {
                 range_mismatches += 1;
             }
 
-            for (&g, &r) in out_pcm.iter().zip(ref_pcm.iter()) {
+            let skip_samples = if celt_plc_transition {
+                (240 * dec_ch).min(out_pcm.len())
+            } else {
+                0
+            };
+            for (idx, (&g, &r)) in out_pcm.iter().zip(ref_pcm.iter()).enumerate() {
                 assert!(g.is_finite(), "non-finite output case={ci} frame={fi}");
-                let d = (g - r) as f64;
-                sig_e += (r as f64) * (r as f64);
-                err_e += d * d;
-                max_err = max_err.max((g - r).abs());
+                if idx >= skip_samples {
+                    let d = (g - r) as f64;
+                    sig_e += (r as f64) * (r as f64);
+                    err_e += d * d;
+                    max_err = max_err.max((g - r).abs());
+                }
             }
             total_frames += 1;
         }
@@ -90,9 +117,9 @@ fn differential_against_libopus_oracle_when_provided() {
             999.0
         };
         eprintln!(
-            "case {ci:2}: dec_ch={dec_ch} N={frame_size:3} br={bitrate:6} frames={num_frames:2} loss={case_has_loss:<5} range_bad={case_range_bad} SNR={snr:6.2} dB max_err={max_err:.2e}"
+            "case {ci:2}: dec_ch={dec_ch} N={frame_size:3} br={bitrate:6} frames={num_frames:2} loss={case_has_plc:<5} range_bad={case_range_bad} SNR={snr:6.2} dB max_err={max_err:.2e}"
         );
-        if !case_has_loss {
+        if !case_has_plc {
             worst_non_plc_snr = worst_non_plc_snr.min(snr);
             if snr <= 50.0 {
                 eprintln!(
@@ -160,7 +187,7 @@ fn hostile_input_is_bounded_and_finite() {
         assert_eq!(pcm[end - 1], 42.0);
     }
 
-    // Rejects SILK and Hybrid TOCs cleanly in Stage 1.
+    // CeltDecoder explicitly rejects SILK and Hybrid TOCs.
     assert_eq!(
         dec.decode_packet(Some(&[0x00, 0x01, 0x02]), &mut pcm[..960], 480),
         Err(Error::UnsupportedMode)
@@ -169,6 +196,59 @@ fn hostile_input_is_bounded_and_finite() {
         dec.decode_packet(Some(&[0x60, 0x01, 0x02]), &mut pcm[..960], 480),
         Err(Error::UnsupportedMode)
     );
+}
+
+#[test]
+fn opus_decoder_hostile_input_all_modes_bounded_and_finite() {
+    let mut dec = OpusDecoder::new(2).unwrap();
+    let mut pcm = [42.0f32; 5760 * 2 + 4];
+    let mut rng = 0x511C_47B7_CAFE_BABEu64;
+    let mut next_u64 = || {
+        rng = rng.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = rng;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    };
+
+    for i in 0..2048 {
+        let len = (next_u64() % 1300) as usize;
+        let mut pkt = vec![0u8; len];
+        for b in &mut pkt {
+            *b = next_u64() as u8;
+        }
+        // Stress all 32 TOC configs (SILK 0..11, Hybrid 12..15, CELT 16..31) including mode switches.
+        if !pkt.is_empty() {
+            let cfg = match i % 4 {
+                0 => (next_u64() % 12) as u8,      // SILK-only
+                1 => 12 + (next_u64() % 4) as u8,  // Hybrid
+                2 => 16 + (next_u64() % 16) as u8, // CELT-only
+                _ => (next_u64() % 32) as u8,      // Any
+            };
+            let stereo = ((next_u64() & 1) as u8) << 2;
+            let code = (next_u64() & 3) as u8;
+            pkt[0] = (cfg << 3) | stereo | code;
+        }
+        pcm[0] = 42.0;
+        pcm[1] = 42.0;
+        let end = pcm.len();
+        pcm[end - 2] = 42.0;
+        pcm[end - 1] = 42.0;
+        if let Ok(n) = dec.decode_packet(Some(&pkt), &mut pcm[2..end - 2], 5760) {
+            assert!(n <= 5760);
+            assert!(pcm[2..2 + n * 2].iter().all(|v| v.is_finite()));
+        }
+        // Interleave PLC calls after hostile SILK/Hybrid/CELT packets.
+        if i % 17 == 0 {
+            let n = dec.decode_packet(None, &mut pcm[2..end - 2], 480).unwrap();
+            assert_eq!(n, 480);
+            assert!(pcm[2..2 + n * 2].iter().all(|v| v.is_finite()));
+        }
+        assert_eq!(pcm[0], 42.0);
+        assert_eq!(pcm[1], 42.0);
+        assert_eq!(pcm[end - 2], 42.0);
+        assert_eq!(pcm[end - 1], 42.0);
+    }
 }
 
 #[test]
@@ -301,4 +381,100 @@ fn reset_restores_bit_exact_state_and_errors_are_checked() {
 
     assert_eq!(r1, r2);
     assert_eq!(run1, run2);
+}
+
+#[test]
+fn opus_decoder_reset_errors_and_silk_hybrid_plc() {
+    assert_eq!(OpusDecoder::new(0).err(), Some(Error::InvalidArgument));
+    assert_eq!(OpusDecoder::new(3).err(), Some(Error::InvalidArgument));
+
+    let mut dec = OpusDecoder::new(2).unwrap();
+    let mut pcm = vec![0.0f32; 2880 * 2];
+
+    // PLC before first packet returns exact zeros.
+    assert_eq!(dec.decode_packet(None, &mut pcm, 480).unwrap(), 480);
+    assert!(pcm[..480 * 2].iter().all(|&v| v == 0.0));
+    assert_eq!(dec.final_range(), 0);
+
+    // Invalid PLC lengths and undersized buffers rejected cleanly.
+    assert_eq!(dec.decode_packet(None, &mut pcm, 100), Err(Error::InvalidArgument));
+    assert_eq!(dec.decode_packet(None, &mut pcm, 0), Err(Error::InvalidArgument));
+    assert_eq!(dec.decode_packet(None, &mut pcm, 5880), Err(Error::InvalidArgument));
+    assert_eq!(
+        dec.decode_packet(Some(&[0x44, 0x00, 0x01]), &mut pcm[..100], 480),
+        Err(Error::BufferTooSmall)
+    );
+
+    // SILK WB 10 ms stereo packet followed by PLC, then Hybrid FB 10 ms stereo followed by PLC.
+    let silk_pkt = [0x44u8, 0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC, 0xDE];
+    let hyb_pkt = [0x74u8, 0x21, 0x43, 0x65, 0x87, 0xA9, 0xCB, 0xED, 0x11, 0x22, 0x33, 0x44];
+    let mut run1 = vec![0.0f32; 480 * 2];
+    let mut run2 = vec![0.0f32; 480 * 2];
+
+    dec.reset();
+    assert_eq!(dec.decode_packet(Some(&silk_pkt), &mut run1, 480).unwrap(), 480);
+    let r_silk = dec.final_range();
+    assert_ne!(r_silk, 0);
+    assert_eq!(dec.decode_packet(None, &mut pcm, 480).unwrap(), 480);
+    assert!(pcm[..480 * 2].iter().all(|v| v.is_finite()));
+
+    assert_eq!(dec.decode_packet(Some(&hyb_pkt), &mut pcm, 480).unwrap(), 480);
+    assert!(pcm[..480 * 2].iter().all(|v| v.is_finite()));
+    assert_eq!(dec.decode_packet(None, &mut pcm, 480).unwrap(), 480);
+    assert!(pcm[..480 * 2].iter().all(|v| v.is_finite()));
+
+    // Reset restores bit-exact output and final range.
+    dec.reset();
+    assert_eq!(dec.decode_packet(Some(&silk_pkt), &mut run2, 480).unwrap(), 480);
+    assert_eq!(dec.final_range(), r_silk);
+    assert_eq!(run1, run2);
+}
+
+#[test]
+fn bench_decode_when_requested() {
+    let Ok(path) = std::env::var("OPUS_DECODE_BENCH_FILE") else {
+        return;
+    };
+    let data = fs::read(&path).expect("failed to read OPUS_DECODE_BENCH_FILE");
+    let mut cur = Cursor::new(data.as_slice());
+    let num_cases = read_u32(&mut cur);
+    let mut black_box = 0.0f64;
+
+    for ci in 0..num_cases {
+        let dec_ch = read_u32(&mut cur) as usize;
+        let frame_size = read_u32(&mut cur) as usize;
+        let bitrate = read_u32(&mut cur);
+        let num_frames = read_u32(&mut cur) as usize;
+        let mut pkts = Vec::with_capacity(num_frames);
+        for _ in 0..num_frames {
+            let len = read_u32(&mut cur) as usize;
+            let mut buf = vec![0u8; len];
+            cur.read_exact(&mut buf).unwrap();
+            pkts.push(buf);
+        }
+
+        let mut dec = OpusDecoder::new(dec_ch).unwrap();
+        let mut pcm = vec![0.0f32; frame_size * dec_ch];
+        for p in &pkts {
+            let _ = dec.decode_packet(Some(p), &mut pcm, frame_size).unwrap();
+        }
+
+        let iters = 2000usize;
+        let t0 = std::time::Instant::now();
+        for i in 0..iters {
+            let n = dec
+                .decode_packet(Some(&pkts[i % pkts.len()]), &mut pcm, frame_size)
+                .unwrap();
+            black_box += pcm[n - 1] as f64;
+        }
+        let dt = t0.elapsed();
+        let us_per_frame = dt.as_secs_f64() * 1e6 / (iters as f64);
+        let frame_us = (frame_size as f64) * 1e6 / 48_000.0;
+        eprintln!(
+            "rust/opus decode case {ci} ({}, ch={dec_ch}, N={frame_size}, br={bitrate}): {us_per_frame:.2} us/frame ({:.1}x realtime)",
+            std::env::consts::ARCH,
+            frame_us / us_per_frame
+        );
+    }
+    assert!(black_box.is_finite());
 }

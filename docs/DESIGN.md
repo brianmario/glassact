@@ -91,11 +91,13 @@ a test checks is the rule in this document.
     the decoder is capped at the region's size before it allocates
     (`decoder_cap.rs`). Anything outside the writer's toolset is refused.
   - So is Glass Act's own Opus codec (`rust/opus`, `#![forbid(unsafe_code)]`
-    for packet framing, range coding, PVQ, MDCT, pitch, decoder, and encoder,
+    for packet framing, range coding, SILK fixed-point decoder/PLC/resampler,
+    Hybrid redundancy framing, CELT PVQ/MDCT/pitch decoder, and CELT encoder,
     audited NEON/SSE2 SIMD kernels tested against scalar references, and a
     `catch_unwind` C ABI). `RustOpusDecoder` is fuzzed with mutated and random
-    packets (`hostile_input_is_bounded_and_finite`, `RustOpusTests`) and rejects
-    malformed packets or unsupported modes cleanly.
+    packets across all 32 TOC configs (SILK, Hybrid, and CELT;
+    `opus_decoder_hostile_input_all_modes_bounded_and_finite`, `RustOpusTests`)
+    and rejects malformed packets cleanly.
 - **INV-7 No allocation / no ARC in per-frame tile paths** (§8). These
   exceptions are known and documented:
   - `DispatchQueue.concurrentPerform` makes ~4 internal GCD allocations per
@@ -110,9 +112,10 @@ a test checks is the rule in this document.
     paints (`HostEngine.EncodeWorker` / `kfWebpEncoders`) — and decode
     (`ViewerEngine` / `KeyframeApplier`) reuse dedicated `rust/webp` instances
     with zero steady-state heap allocations.
-  - Opus CELT encode and decode (`RustOpusEncoder` / `RustOpusDecoder` via
-    `rust/opus`) reuse fixed per-instance scratch buffers with zero steady-state
-    heap allocations (`RustOpusTests.INV_7_zeroSteadyStateAllocationsOnEncodeAndDecode`).
+  - Opus encode and decode (`RustOpusEncoder` / `RustOpusDecoder` via
+    `rust/opus`, covering CELT, SILK, Hybrid, and PLC) reuse fixed per-instance
+    scratch buffers with zero steady-state heap allocations
+    (`RustOpusTests.INV_7_zeroSteadyStateAllocationsOnEncodeAndDecode`).
 - **INV-8 Canvas is exactly-as-coded.** Nothing filters the canvas. Video and
   the cursor composite at present time from separate buffers.
   - Transient lossy paints (the cold-start first paint) do write
@@ -524,9 +527,10 @@ On its own serial queue, `SystemAudioEncoder` groups planar or interleaved
 PCM into blocks of the selected size. Opus is the first implementation.
 It encodes 480 frames per channel (10 ms) per packet at 96 kbit/s CVBR
 using Glass Act's in-house Rust CELT encoder (`rust/opus`,
-`RESTRICTED_LOWDELAY`, 2.5 ms lookahead; decoding stays on AudioToolbox in
-Stage 1 so Viewers remain compatible with older Hosts that emit SILK/Hybrid
-frames, §12). Silence gating uses hysteresis: capture wakes when
+`RESTRICTED_LOWDELAY`, 2.5 ms lookahead) and decodes with Glass Act's in-house
+Rust Opus decoder (`RustOpusDecoder`, supporting full SILK + Hybrid + CELT +
+PLC for §12 compatibility with older Hosts, with zero AudioToolbox dependency).
+Silence gating uses hysteresis: capture wakes when
 either channel exceeds 1/4096 (-72.2 dBFS, ignoring 16-bit dither and app
 noise floors) and holds while active above 1/8192 (-78.3 dBFS). Opus
 continues encoding for a 200 ms hangover (20 quiet blocks, which drains
@@ -1678,12 +1682,13 @@ arrivals are discarded. A stall spanning eight packets (80 ms for Opus)
 or a jump beyond the window discards the backlog. Resetting a run also
 clears decoder history.
 
-The Opus decoder accepts one 10 ms frame per packet
-([RFC 6716 §3.1 and §3.2.2](https://www.rfc-editor.org/rfc/rfc6716.html#section-3.1)).
-It pads a short first decode at the front to preserve continuity. A missing
-packet requests one zero-byte input packet from AudioToolbox for loss
-concealment. After three consecutive losses, playback waits for fresh
-audio. `SystemAudioOutput` feeds an `AVAudioSourceNode` in `AVAudioEngine`
+The Opus decoder (`RustOpusDecoder` via `rust/opus`) accepts one 10 ms frame
+per packet across all RFC 6716 modes (SILK, Hybrid, and CELT;
+[RFC 6716 §3.1 and §3.2.2](https://www.rfc-editor.org/rfc/rfc6716.html#section-3.1)).
+A missing packet invokes in-house Opus loss concealment (SILK pitch/LPC + CNG
+or CELT pitch/LPC + comfort-noise PLC). After three consecutive losses,
+playback waits for fresh audio. `SystemAudioOutput` feeds an `AVAudioSourceNode`
+in `AVAudioEngine`
 from a fixed ring of at most three stereo blocks. Each render pulls the
 requested frames and zero-fills any shortfall. Offline tests render through
 the mixer without a physical output device. A one-shot timer drives decode
