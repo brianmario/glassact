@@ -480,6 +480,24 @@ followed by zero idle packets across the remaining 800 ms of silence. All
 four playout rows above reproduced identically (load averages 4.18 / 4.18 /
 4.25). Virtual playout and byte counts only.
 
+**In-house Rust CELT encoder (`rust/opus`, Stage 1, 2026-12-13).** Replacing
+AudioToolbox on `SystemAudioCodec.opus.makeEncoder` with `RustOpusEncoder`
+(`rust/opus`, 48 kHz stereo, 10 ms, 96 kbit/s CVBR, `RESTRICTED_LOWDELAY`
+2.5 ms lookahead, NEON/SSE2 SIMD; decoding remains on AudioToolbox for §12
+SILK/Hybrid backward compatibility) kept `stereo-10s` at 120,119 tone payload
+bytes (130,119 framed, +0.24% vs AudioToolbox's 119,827 B) and shrank the 20
+hangover tail packets from 676 payload bytes to 177 payload bytes (-73.8%,
+draining the 120-sample overlap in 1 frame then emitting 19 × 3-byte
+`silence = 1` frames), with zero idle packets across the remaining 800 ms.
+All four playout rows reproduced identically (load averages 7.95 / 8.04 / 7.30;
+virtual playout and byte counts). Standalone 10 ms stereo 96 kbit/s CVBR encode
+throughput on the M4 Pro (2,000 frames mixed tonal/transient/noise, `OPUS_BENCH=1`
+vs Homebrew `libopus 1.6.1` `RESTRICTED_LOWDELAY`): `rust/opus` NEON **36.1 µs/frame**
+(277× realtime, scalar 40.1 µs/frame) vs `libopus 1.6.1` **45.9 µs/frame**
+(218× realtime; AudioToolbox ~48 µs/frame), with 0 / 680 `OPUS_GET_FINAL_RANGE`
+mismatches against `libopus 1.6.1` across 21 test streams and 0 steady-state
+heap allocations (`INV-7`).
+
 **Rejected output path.** In the separate offline mixer test
 `offlineCaptureThroughPlaybackWithOneLostBlock`, the middle of three
 blocks was missing. Opus filled it with a peak of 0.290. Scheduling each

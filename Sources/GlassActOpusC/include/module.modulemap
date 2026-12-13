@@ -1,0 +1,4 @@
+module GlassActOpusC {
+    header "glassact_opus.h"
+    export *
+}

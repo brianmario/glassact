@@ -195,3 +195,4 @@ jobs:
           cargo test --release --manifest-path rust/av1/Cargo.toml
           cargo test --release --all-features --manifest-path rust/quic/Cargo.toml
           cargo test --release --all-features --manifest-path rust/webp/Cargo.toml
+          cargo test --release --all-features --manifest-path rust/opus/Cargo.toml

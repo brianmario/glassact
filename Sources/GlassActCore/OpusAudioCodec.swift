@@ -4,9 +4,12 @@ import GlassActWire
 
 extension SystemAudioCodec {
     /// One 10 ms Opus frame per packet. Hold for 200 ms of quiet audio so brief
-    /// pauses stay continuous without resetting the codec; after ~40 ms VBR
+    /// pauses stay continuous without resetting the codec; after ~20 ms VBR
     /// shrinks quiet frames to 3 bytes, then silence stops sending (INV-10).
-    package static let opus = SystemAudioCodec(
+    /// Encodes with Glass Act's in-house Rust CELT encoder (`rust/opus`, 2.5 ms
+    /// `RESTRICTED_LOWDELAY` lookahead); decoding stays on AudioToolbox until
+    /// Stage 2 adds SILK + Hybrid decode for older Hosts (§12).
+    package static let opus: SystemAudioCodec = SystemAudioCodec(
         id: AudioCodec.opus, capability: WireCaps.audioOpus,
         frames: 480, maxPacketBytes: 1 + 1275, trailingPackets: 20,
         validate: { packet in
@@ -18,7 +21,13 @@ extension SystemAudioCodec {
             default: return false
             }
         },
-        makeEncoder: { OpusConverter(encoding: true) },
+        makeEncoder: {
+            RustOpusEncoder(
+                channels: 2, bitrate: 96_000, bandwidth: .fullband,
+                vbr: true, constrainedVBR: true, complexity: 10,
+                framesPerPacket: 480
+            )
+        },
         makeDecoder: { OpusConverter(encoding: false) }
     )
 }
@@ -26,7 +35,7 @@ extension SystemAudioCodec {
 /// One serial queue per converter. AudioConverter can keep the input from
 /// one pull until the *next* pull, even across FillComplexBuffer calls.
 /// Copy inside the callback into storage that lives as long as the converter.
-private final class OpusConverter: AudioPacketEncoder, AudioPacketDecoder {
+final class OpusConverter: AudioPacketEncoder, AudioPacketDecoder {
     private var priming = true
     private let converter: AudioConverterRef
     private let storage: UnsafeMutableRawBufferPointer

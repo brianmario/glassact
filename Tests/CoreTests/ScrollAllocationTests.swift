@@ -421,9 +421,18 @@ enum MallocCounter {
 
     enum Install { case installed, missing, busy }
 
+    private static let sessionLock = NSLock()
+
     static func install() -> Install {
-        guard let slot else { return .missing }
-        guard slot.pointee == nil else { return .busy }
+        sessionLock.lock()
+        guard let slot else {
+            sessionLock.unlock()
+            return .missing
+        }
+        guard slot.pointee == nil else {
+            sessionLock.unlock()
+            return .busy
+        }
         armed.store(0, ordering: .relaxed) // initialize the statics outside the hook
         _ = allocations.load(ordering: .relaxed)
         slot.pointee = hook
@@ -432,6 +441,7 @@ enum MallocCounter {
 
     static func uninstall() {
         slot?.pointee = nil
+        sessionLock.unlock()
     }
 
     static func count(_ body: () -> Void) -> Int? {

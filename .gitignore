@@ -21,3 +21,4 @@ rust/av1/target/
 rust/quic/target/
 rust/native/target/
 rust/webp/target/
+rust/opus/target/

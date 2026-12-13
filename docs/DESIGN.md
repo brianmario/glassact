@@ -90,6 +90,12 @@ a test checks is the rule in this document.
     frame is checked against the parser and the writer's reconstruction, and
     the decoder is capped at the region's size before it allocates
     (`decoder_cap.rs`). Anything outside the writer's toolset is refused.
+  - So is Glass Act's own Opus codec (`rust/opus`, `#![forbid(unsafe_code)]`
+    for packet framing, range coding, PVQ, MDCT, pitch, decoder, and encoder,
+    audited NEON/SSE2 SIMD kernels tested against scalar references, and a
+    `catch_unwind` C ABI). `RustOpusDecoder` is fuzzed with mutated and random
+    packets (`hostile_input_is_bounded_and_finite`, `RustOpusTests`) and rejects
+    malformed packets or unsupported modes cleanly.
 - **INV-7 No allocation / no ARC in per-frame tile paths** (§8). These
   exceptions are known and documented:
   - `DispatchQueue.concurrentPerform` makes ~4 internal GCD allocations per
@@ -104,6 +110,9 @@ a test checks is the rule in this document.
     paints (`HostEngine.EncodeWorker` / `kfWebpEncoders`) — and decode
     (`ViewerEngine` / `KeyframeApplier`) reuse dedicated `rust/webp` instances
     with zero steady-state heap allocations.
+  - Opus CELT encode and decode (`RustOpusEncoder` / `RustOpusDecoder` via
+    `rust/opus`) reuse fixed per-instance scratch buffers with zero steady-state
+    heap allocations (`RustOpusTests.INV_7_zeroSteadyStateAllocationsOnEncodeAndDecode`).
 - **INV-8 Canvas is exactly-as-coded.** Nothing filters the canvas. Video and
   the cursor composite at present time from separate buffers.
   - Transient lossy paints (the cold-start first paint) do write
@@ -513,12 +522,15 @@ never select a fallback on their own.
 
 On its own serial queue, `SystemAudioEncoder` groups planar or interleaved
 PCM into blocks of the selected size. Opus is the first implementation.
-It uses AudioToolbox at 96 kbit/s and encodes 480 frames per channel
-(10 ms) per packet. Silence gating uses hysteresis: capture wakes when
+It encodes 480 frames per channel (10 ms) per packet at 96 kbit/s CVBR
+using Glass Act's in-house Rust CELT encoder (`rust/opus`,
+`RESTRICTED_LOWDELAY`, 2.5 ms lookahead; decoding stays on AudioToolbox in
+Stage 1 so Viewers remain compatible with older Hosts that emit SILK/Hybrid
+frames, §12). Silence gating uses hysteresis: capture wakes when
 either channel exceeds 1/4096 (-72.2 dBFS, ignoring 16-bit dither and app
 noise floors) and holds while active above 1/8192 (-78.3 dBFS). Opus
 continues encoding for a 200 ms hangover (20 quiet blocks, which drains
-lookahead and shrinks under VBR to 3-byte silence frames after ~40 ms)
+lookahead and shrinks under VBR to 3-byte silence frames after ~20 ms)
 so brief speech or music pauses stay continuous without resetting the
 codec, then resets and emits zero packets during sustained silence
 (INV-10). The screen trace recorder continues to store pixels only.
