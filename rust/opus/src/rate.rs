@@ -26,28 +26,86 @@ pub const fn get_pulses(i: i32) -> i32 {
     if i < 8 { i } else { (8 + (i & 7)) << ((i >> 3) - 1) }
 }
 
-/// Finds nearest cached pseudo-pulse count for a given 1/8-bit allocation (`bits2pulses`).
-#[inline]
-pub fn bits2pulses(band: usize, lm: i32, mut bits: i32) -> i32 {
-    let idx = CACHE_INDEX50[((lm + 1) as usize) * NB_EBANDS + band] as usize;
-    let cache = &CACHE_BITS50[idx..];
+const NUM_BITS2PULSES_ROWS: usize = 23;
+
+struct Bits2PulsesTables {
+    /// Maps `((lm + 1) * NB_EBANDS + band)` -> compact row index in `0..23`.
+    row_for_slot: [u8; 5 * NB_EBANDS],
+    /// Direct lookup `table[row][bits.clamp(0, 256)]` matching RFC 6716 `bits2pulses`.
+    table: [[u8; 257]; NUM_BITS2PULSES_ROWS],
+}
+
+const fn bits2pulses_slow(idx: usize, mut bits: i32) -> u8 {
     let mut lo = 0usize;
-    let mut hi = cache[0] as usize;
+    let mut hi = CACHE_BITS50[idx] as usize;
     bits -= 1;
-    for _ in 0..LOG_MAX_PSEUDO {
+    let mut step = 0usize;
+    while step < LOG_MAX_PSEUDO {
         let mid = (lo + hi + 1) >> 1;
-        if (cache[mid] as i32) >= bits {
+        if (CACHE_BITS50[idx + mid] as i32) >= bits {
             hi = mid;
         } else {
             lo = mid;
         }
+        step += 1;
     }
-    let lo_bits = if lo == 0 { -1 } else { cache[lo] as i32 };
-    if bits - lo_bits <= (cache[hi] as i32) - bits {
-        lo as i32
+    let lo_bits = if lo == 0 { -1 } else { CACHE_BITS50[idx + lo] as i32 };
+    if bits - lo_bits <= (CACHE_BITS50[idx + hi] as i32) - bits {
+        lo as u8
     } else {
-        hi as i32
+        hi as u8
     }
+}
+
+const fn build_bits2pulses_tables() -> Bits2PulsesTables {
+    let mut unique_idx = [usize::MAX; NUM_BITS2PULSES_ROWS];
+    let mut count = 0usize;
+    let mut row_for_slot = [0u8; 5 * NB_EBANDS];
+    let mut table = [[0u8; 257]; NUM_BITS2PULSES_ROWS];
+
+    let mut slot = 0usize;
+    while slot < 5 * NB_EBANDS {
+        let raw = CACHE_INDEX50[slot];
+        if raw >= 0 {
+            let idx = raw as usize;
+            let mut found = usize::MAX;
+            let mut r = 0usize;
+            while r < count {
+                if unique_idx[r] == idx {
+                    found = r;
+                    break;
+                }
+                r += 1;
+            }
+            let row = if found != usize::MAX {
+                found
+            } else {
+                let r = count;
+                unique_idx[r] = idx;
+                let mut b = 0usize;
+                while b <= 256 {
+                    table[r][b] = bits2pulses_slow(idx, b as i32);
+                    b += 1;
+                }
+                count += 1;
+                r
+            };
+            row_for_slot[slot] = row as u8;
+        }
+        slot += 1;
+    }
+    assert!(count == NUM_BITS2PULSES_ROWS);
+    Bits2PulsesTables { row_for_slot, table }
+}
+
+static BITS2PULSES_TABLES: Bits2PulsesTables = build_bits2pulses_tables();
+
+/// Finds nearest cached pseudo-pulse count for a given 1/8-bit allocation (`bits2pulses`).
+#[inline(always)]
+pub fn bits2pulses(band: usize, lm: i32, bits: i32) -> i32 {
+    let slot = ((lm + 1) as usize) * NB_EBANDS + band;
+    let row = BITS2PULSES_TABLES.row_for_slot[slot] as usize;
+    BITS2PULSES_TABLES.table[row][bits.clamp(0, 256) as usize] as i32
 }
 
 /// Returns the cached 1/8-bit cost of coding `pulses` pseudo-pulses in `(band, lm)` (`pulses2bits`).
@@ -414,4 +472,29 @@ fn interp_bits2pulses(
     }
 
     coded_bands
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bits2pulses_table_matches_binary_search() {
+        for lm in -1..=3 {
+            for band in 0..NB_EBANDS {
+                let raw = CACHE_INDEX50[((lm + 1) as usize) * NB_EBANDS + band];
+                if raw < 0 {
+                    continue;
+                }
+                let idx = raw as usize;
+                for bits in -32..=320 {
+                    assert_eq!(
+                        bits2pulses(band, lm, bits),
+                        bits2pulses_slow(idx, bits) as i32,
+                        "bits2pulses mismatch band={band} lm={lm} bits={bits}"
+                    );
+                }
+            }
+        }
+    }
 }

@@ -360,7 +360,9 @@ impl OpusDecoder {
         // MUST be set after PLC / CELT->SILK redundancy.
         self.celt.set_start_band(start_band);
 
-        // --- CELT processing ---
+        // --- CELT processing & SILK/CELT output combine ---
+        const SCALE: f32 = 1.0 / 32768.0;
+        let total_samples = frame_size * cc;
         if mode != Mode::SilkOnly {
             let celt_fs = CeltFrameSize::from_samples_48k(F20.min(frame_size)).ok_or(Error::InvalidArgument)?;
             if self.prev_mode.is_some() && self.prev_mode != Some(mode) && !self.prev_redundancy {
@@ -368,26 +370,41 @@ impl OpusDecoder {
             }
             self.celt
                 .decode_celt_frame_with_ec(data, effective_len, celt_fs, pcm, dec.as_mut())?;
+            if mode == Mode::Hybrid {
+                for (dst, &s) in pcm[..total_samples]
+                    .iter_mut()
+                    .zip(self.pcm_silk[..total_samples].iter())
+                {
+                    *dst += SCALE * (s as f32);
+                }
+            }
         } else {
-            pcm[..frame_size * cc].fill(0.0);
-            // Hybrid -> SILK fade-out via a 2.5 ms CELT silence frame.
-            if self.prev_mode == Some(Mode::Hybrid) && !(redundancy && celt_to_silk && self.prev_redundancy) {
+            // Hybrid -> SILK fade-out via a 2.5 ms CELT silence frame on the opening 2.5 ms.
+            let need_fade =
+                self.prev_mode == Some(Mode::Hybrid) && !(redundancy && celt_to_silk && self.prev_redundancy);
+            if need_fade {
                 const SILENCE: [u8; 2] = [0xFF, 0xFF];
                 self.celt.set_start_band(0);
                 let _ = self
                     .celt
                     .decode_celt_frame_with_ec(Some(&SILENCE), 2, CeltFrameSize::Ms2_5, pcm, None);
-            }
-        }
-
-        // --- Combine SILK + CELT ---
-        if mode != Mode::CeltOnly {
-            const SCALE: f32 = 1.0 / 32768.0;
-            for (dst, &s) in pcm[..frame_size * cc]
-                .iter_mut()
-                .zip(self.pcm_silk[..frame_size * cc].iter())
-            {
-                *dst += SCALE * (s as f32);
+                let fade_samples = (F2_5 * cc).min(total_samples);
+                for (dst, &s) in pcm[..fade_samples].iter_mut().zip(self.pcm_silk[..fade_samples].iter()) {
+                    *dst += SCALE * (s as f32);
+                }
+                for (dst, &s) in pcm[fade_samples..total_samples]
+                    .iter_mut()
+                    .zip(self.pcm_silk[fade_samples..total_samples].iter())
+                {
+                    *dst = SCALE * (s as f32);
+                }
+            } else {
+                for (dst, &s) in pcm[..total_samples]
+                    .iter_mut()
+                    .zip(self.pcm_silk[..total_samples].iter())
+                {
+                    *dst = SCALE * (s as f32);
+                }
             }
         }
 

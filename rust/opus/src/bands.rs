@@ -58,23 +58,43 @@ pub fn normalise_bands(freq: &[f32], x: &mut [f32], band_e: &[f32], end: usize, 
     }
 }
 
-/// Scales normalized bands by their decoded linear amplitudes (`denormalise_bands`).
-pub fn denormalise_bands(x: &[f32], freq: &mut [f32], band_e: &[f32], end: usize, channels: usize, m: usize) {
+/// Scales normalized bands `start..end` by their decoded linear amplitudes (`denormalise_bands`),
+/// zeroing out-of-band prefix `0..m*EBANDS[start]` and tail `m*EBANDS[end]..n` once.
+pub fn denormalise_bands_range(
+    x: &[f32],
+    freq: &mut [f32],
+    band_e: &[f32],
+    start: usize,
+    end: usize,
+    channels: usize,
+    m: usize,
+) {
     let n = m * SHORT_MDCT_SIZE;
+    let prefix_end = m * EBANDS[start];
+    let tail_start = m * EBANDS[end];
     for c in 0..channels {
         let ch_x = &x[c * n..(c + 1) * n];
         let ch_f = &mut freq[c * n..(c + 1) * n];
-        for i in 0..end {
+        if prefix_end > 0 {
+            ch_f[..prefix_end].fill(0.0);
+        }
+        for i in start..end {
             let g = band_e[i + c * NB_EBANDS];
-            let start = m * EBANDS[i];
-            let stop = m * EBANDS[i + 1];
-            for j in start..stop {
-                ch_f[j] = ch_x[j] * g;
+            let s = m * EBANDS[i];
+            let e = m * EBANDS[i + 1];
+            for (dst, &src) in ch_f[s..e].iter_mut().zip(ch_x[s..e].iter()) {
+                *dst = src * g;
             }
         }
-        let tail_start = m * EBANDS[end];
-        ch_f[tail_start..n].fill(0.0);
+        if tail_start < n {
+            ch_f[tail_start..n].fill(0.0);
+        }
     }
+}
+
+/// Scales normalized bands by their decoded linear amplitudes (`denormalise_bands`).
+pub fn denormalise_bands(x: &[f32], freq: &mut [f32], band_e: &[f32], end: usize, channels: usize, m: usize) {
+    denormalise_bands_range(x, freq, band_e, 0, end, channels, m);
 }
 
 /// Prevents energy collapse in short-block transient frames (`anti_collapse`, RFC 6716 §4.3.5).
@@ -209,24 +229,20 @@ pub fn spreading_decision(
                 continue;
             }
             let x = &x_all[m * EBANDS[i] + c * n0..m * EBANDS[i + 1] + c * n0];
-            let mut tcount = [0usize; 3];
+            let mut t0 = 0usize;
+            let mut t1 = 0usize;
+            let mut t2 = 0usize;
             let nf = n as f32;
             for &v in x {
                 let x2n = v * v * nf;
-                if x2n < 0.25 {
-                    tcount[0] += 1;
-                }
-                if x2n < 0.0625 {
-                    tcount[1] += 1;
-                }
-                if x2n < 0.015_625 {
-                    tcount[2] += 1;
-                }
+                t0 += usize::from(x2n < 0.25);
+                t1 += usize::from(x2n < 0.0625);
+                t2 += usize::from(x2n < 0.015_625);
             }
             if i > NB_EBANDS - 4 {
-                hf_sum += (32 * (tcount[1] + tcount[0]) / n) as i32;
+                hf_sum += (32 * (t1 + t0) / n) as i32;
             }
-            let tmp = i32::from(2 * tcount[2] >= n) + i32::from(2 * tcount[1] >= n) + i32::from(2 * tcount[0] >= n);
+            let tmp = i32::from(2 * t2 >= n) + i32::from(2 * t1 >= n) + i32::from(2 * t0 >= n);
             sum += tmp * 256;
             nb_bands += 1;
         }
@@ -285,42 +301,94 @@ pub fn haar1(x: &mut [f32], n0: usize, stride: usize) {
     }
 }
 
-fn deinterleave_hadamard(x: &mut [f32], n0: usize, stride: usize, hadamard: bool) {
+/// Reusable per-frame band-coding scratch owned by `CeltEncoder` / `CeltDecoder`.
+pub struct BandsScratch {
+    pub norm: [f32; 800],
+    pub norm2: [f32; 800],
+    pub lb_buf1: [f32; 176],
+    pub lb_buf2: [f32; 176],
+    pub pvq: PvqScratch,
+}
+
+/// Scratch buffers passed into recursive `quant_band` -> `alg_quant`/`alg_unquant`.
+pub struct PvqScratch {
+    pub hadamard_tmp: [f32; 176],
+    pub y: [f32; 176],
+    pub iy: [i32; 176],
+}
+
+impl Default for PvqScratch {
+    fn default() -> Self {
+        Self {
+            hadamard_tmp: [0.0; 176],
+            y: [0.0; 176],
+            iy: [0; 176],
+        }
+    }
+}
+
+impl Default for BandsScratch {
+    fn default() -> Self {
+        Self {
+            norm: [0.0; 800],
+            norm2: [0.0; 800],
+            lb_buf1: [0.0; 176],
+            lb_buf2: [0.0; 176],
+            pvq: PvqScratch::default(),
+        }
+    }
+}
+
+fn deinterleave_hadamard(x: &mut [f32], n0: usize, stride: usize, hadamard: bool, tmp: &mut [f32; 176]) {
+    if stride == 4 || stride == 2 {
+        crate::simd::hadamard_deinterleave_2_4(x, n0, stride, hadamard, tmp);
+        return;
+    }
     let n = n0 * stride;
     debug_assert!(n <= 176);
-    let mut tmp = [0.0f32; 176];
+    let dst = &mut tmp[..n];
+    let src = &x[..n];
     if hadamard {
         let ordery = &ORDERY_TABLE[stride - 2..stride - 2 + stride];
-        for i in 0..stride {
+        for (i, &ord) in ordery.iter().enumerate() {
+            let row = &mut dst[ord * n0..(ord + 1) * n0];
             for j in 0..n0 {
-                tmp[ordery[i] * n0 + j] = x[j * stride + i];
+                row[j] = src[j * stride + i];
             }
         }
     } else {
         for i in 0..stride {
+            let row = &mut dst[i * n0..(i + 1) * n0];
             for j in 0..n0 {
-                tmp[i * n0 + j] = x[j * stride + i];
+                row[j] = src[j * stride + i];
             }
         }
     }
     x[..n].copy_from_slice(&tmp[..n]);
 }
 
-fn interleave_hadamard(x: &mut [f32], n0: usize, stride: usize, hadamard: bool) {
+fn interleave_hadamard(x: &mut [f32], n0: usize, stride: usize, hadamard: bool, tmp: &mut [f32; 176]) {
+    if stride == 4 || stride == 2 {
+        crate::simd::hadamard_interleave_2_4(x, n0, stride, hadamard, tmp);
+        return;
+    }
     let n = n0 * stride;
     debug_assert!(n <= 176);
-    let mut tmp = [0.0f32; 176];
+    let dst = &mut tmp[..n];
+    let src = &x[..n];
     if hadamard {
         let ordery = &ORDERY_TABLE[stride - 2..stride - 2 + stride];
-        for i in 0..stride {
+        for (i, &ord) in ordery.iter().enumerate() {
+            let row = &src[ord * n0..(ord + 1) * n0];
             for j in 0..n0 {
-                tmp[j * stride + i] = x[ordery[i] * n0 + j];
+                dst[j * stride + i] = row[j];
             }
         }
     } else {
         for i in 0..stride {
+            let row = &src[i * n0..(i + 1) * n0];
             for j in 0..n0 {
-                tmp[j * stride + i] = x[i * n0 + j];
+                dst[j * stride + i] = row[j];
             }
         }
     }
@@ -356,7 +424,7 @@ fn quant_band(
     mut b_blocks: usize,
     intensity: usize,
     mut tf_change: i32,
-    lowband: Option<&mut [f32]>,
+    mut lowband: Option<&mut [f32]>,
     ec: &mut EntropyCoder<'_, '_>,
     remaining_bits: &mut i32,
     mut lm: i32,
@@ -368,6 +436,7 @@ fn quant_band(
     mut fill: u32,
     resynth: bool,
     disable_inv: bool,
+    pvq_scratch: &mut PvqScratch,
 ) -> u32 {
     let encode = ec.is_encode();
     let n0 = n;
@@ -428,13 +497,8 @@ fn quant_band(
     }
 
     // Time-frequency transform at level 0 for non-stereo calls.
-    let mut lb_copy = [0.0f32; 176];
-    let use_lb_copy =
-        !stereo && level == 0 && lowband.is_some() && (tf_change > 0 || ((n_b & 1) == 0 && tf_change < 0) || b0 > 1);
-    if use_lb_copy && let Some(lb) = lowband.as_deref() {
-        lb_copy[..n].copy_from_slice(&lb[..n]);
-    }
-    let mut lowband: Option<&mut [f32]> = if use_lb_copy { Some(&mut lb_copy[..n]) } else { lowband };
+    // `lowband` is already a disjoint scratch copy from `quant_all_bands` (`lb_buf1`/`lb_buf2`),
+    // so transform it in place without a second 704-byte stack clear/copy.
     if !stereo && level == 0 {
         if tf_change > 0 {
             recombine = tf_change as usize;
@@ -471,10 +535,22 @@ fn quant_band(
 
         if b0 > 1 {
             if encode {
-                deinterleave_hadamard(x, n_b >> recombine, b0 << recombine, long_blocks);
+                deinterleave_hadamard(
+                    x,
+                    n_b >> recombine,
+                    b0 << recombine,
+                    long_blocks,
+                    &mut pvq_scratch.hadamard_tmp,
+                );
             }
             if let Some(lb) = lowband.as_deref_mut() {
-                deinterleave_hadamard(lb, n_b >> recombine, b0 << recombine, long_blocks);
+                deinterleave_hadamard(
+                    lb,
+                    n_b >> recombine,
+                    b0 << recombine,
+                    long_blocks,
+                    &mut pvq_scratch.hadamard_tmp,
+                );
             }
         }
     }
@@ -697,6 +773,7 @@ fn quant_band(
                     orig_fill,
                     resynth,
                     disable_inv,
+                    pvq_scratch,
                 );
                 y2[0] = -sign_f * x2[1];
                 y2[1] = sign_f * x2[0];
@@ -762,6 +839,7 @@ fn quant_band(
                     fill,
                     resynth,
                     disable_inv,
+                    pvq_scratch,
                 );
                 rebalance = mbits - (rebalance - *remaining_bits);
                 if rebalance > (3 << BITRES) && itheta != 0 {
@@ -789,6 +867,7 @@ fn quant_band(
                     fill >> b_blocks,
                     resynth,
                     disable_inv,
+                    pvq_scratch,
                 ) << side_cm_shift;
             } else {
                 cm = quant_band(
@@ -813,6 +892,7 @@ fn quant_band(
                     fill >> b_blocks,
                     resynth,
                     disable_inv,
+                    pvq_scratch,
                 ) << side_cm_shift;
                 rebalance = sbits - (rebalance - *remaining_bits);
                 if rebalance > (3 << BITRES) && itheta != 16384 {
@@ -840,6 +920,7 @@ fn quant_band(
                     fill,
                     resynth,
                     disable_inv,
+                    pvq_scratch,
                 );
             }
         }
@@ -858,8 +939,19 @@ fn quant_band(
         if q != 0 {
             let k = get_pulses(q) as usize;
             cm = match ec {
-                EntropyCoder::Encode(enc) => alg_quant(x, n, k, spread, b_blocks, enc, gain, resynth),
-                EntropyCoder::Decode(dec) => alg_unquant(x, n, k, spread, b_blocks, dec, gain),
+                EntropyCoder::Encode(enc) => alg_quant(
+                    x,
+                    n,
+                    k,
+                    spread,
+                    b_blocks,
+                    enc,
+                    gain,
+                    resynth,
+                    &mut pvq_scratch.y,
+                    &mut pvq_scratch.iy,
+                ),
+                EntropyCoder::Decode(dec) => alg_unquant(x, n, k, spread, b_blocks, dec, gain, &mut pvq_scratch.iy),
             };
         } else if resynth {
             let cm_mask = (1u32 << b_blocks) - 1;
@@ -902,7 +994,13 @@ fn quant_band(
             }
         } else if level == 0 {
             if b0 > 1 {
-                interleave_hadamard(x, n_b >> recombine, b0 << recombine, long_blocks);
+                interleave_hadamard(
+                    x,
+                    n_b >> recombine,
+                    b0 << recombine,
+                    long_blocks,
+                    &mut pvq_scratch.hadamard_tmp,
+                );
             }
             n_b = n_b0;
             b_blocks = b0;
@@ -931,9 +1029,10 @@ fn quant_band(
     cm
 }
 
-/// Encodes or decodes all critical bands `start..end` (`quant_all_bands`, RFC 6716 §4.3.4 + RFC 8251 §9).
+/// Encodes or decodes all critical bands `start..end` (`quant_all_bands`, RFC 6716 §4.3.4 + RFC 8251 §9),
+/// reusing caller-owned scratch buffers with zero per-frame stack initialization.
 #[allow(clippy::too_many_arguments)]
-pub fn quant_all_bands(
+pub fn quant_all_bands_with_scratch(
     start: usize,
     end: usize,
     x_all: &mut [f32],
@@ -954,14 +1053,16 @@ pub fn quant_all_bands(
     seed: &mut u32,
     resynth: bool,
     disable_inv: bool,
+    scratch: &mut BandsScratch,
 ) {
     let m = 1usize << lm;
     let b_blocks = if short_blocks != 0 { m } else { 1 };
     let channels = if y_all.is_some() { 2 } else { 1 };
-    let mut norm = [0.0f32; 800]; // max M * eBands[21] = 8 * 100 = 800
-    let mut norm2 = [0.0f32; 800];
-    let mut lb_buf1 = [0.0f32; 176];
-    let mut lb_buf2 = [0.0f32; 176];
+    let norm = &mut scratch.norm;
+    let norm2 = &mut scratch.norm2;
+    let lb_buf1 = &mut scratch.lb_buf1;
+    let lb_buf2 = &mut scratch.lb_buf2;
+    let pvq_scratch = &mut scratch.pvq;
 
     let mut lowband_offset = 0usize;
     let mut update_lowband = true;
@@ -1064,6 +1165,12 @@ pub fn quant_all_bands(
             } else {
                 None
             };
+            let lb_out1 = if resynth { Some(&mut norm[b_start..b_end]) } else { None };
+            let lb_out2 = if resynth {
+                Some(&mut norm2[b_start..b_end])
+            } else {
+                None
+            };
             x_cm = quant_band(
                 i,
                 &mut x_all[b_start..b_end],
@@ -1078,7 +1185,7 @@ pub fn quant_all_bands(
                 ec,
                 &mut remaining_bits,
                 lm as i32,
-                Some(&mut norm[b_start..b_end]),
+                lb_out1,
                 band_e,
                 0,
                 seed,
@@ -1086,6 +1193,7 @@ pub fn quant_all_bands(
                 x_cm,
                 resynth,
                 disable_inv,
+                pvq_scratch,
             );
             y_cm = quant_band(
                 i,
@@ -1101,7 +1209,7 @@ pub fn quant_all_bands(
                 ec,
                 &mut remaining_bits,
                 lm as i32,
-                Some(&mut norm2[b_start..b_end]),
+                lb_out2,
                 band_e,
                 0,
                 seed,
@@ -1109,9 +1217,11 @@ pub fn quant_all_bands(
                 y_cm,
                 resynth,
                 disable_inv,
+                pvq_scratch,
             );
         } else {
             let y_slice = y_all.as_deref_mut().map(|yv| &mut yv[b_start..b_end]);
+            let lb_out = if resynth { Some(&mut norm[b_start..b_end]) } else { None };
             x_cm = quant_band(
                 i,
                 &mut x_all[b_start..b_end],
@@ -1126,7 +1236,7 @@ pub fn quant_all_bands(
                 ec,
                 &mut remaining_bits,
                 lm as i32,
-                Some(&mut norm[b_start..b_end]),
+                lb_out,
                 band_e,
                 0,
                 seed,
@@ -1134,6 +1244,7 @@ pub fn quant_all_bands(
                 x_cm | y_cm,
                 resynth,
                 disable_inv,
+                pvq_scratch,
             );
             y_cm = x_cm;
         }

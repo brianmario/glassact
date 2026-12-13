@@ -7,8 +7,8 @@
 
 #![forbid(unsafe_code)]
 
-use crate::silk::math::{rshift_round, sat16, smlabb, smlawb, smulbb, smulwb, smulww};
-use crate::silk::tables::{RESAMPLER_FRAC_FIR_12, RESAMPLER_UP2_HQ_0, RESAMPLER_UP2_HQ_1};
+use crate::silk::math::{rshift_round, sat16, smlawb, smulwb, smulww};
+use crate::silk::tables::{RESAMPLER_UP2_HQ_0, RESAMPLER_UP2_HQ_1};
 
 const RESAMPLER_ORDER_FIR_12: usize = 8;
 const RESAMPLER_MAX_BATCH_SIZE_MS: usize = 10;
@@ -20,6 +20,7 @@ pub struct SilkResampler {
     s_iir: [i32; 6],
     s_fir: [i16; RESAMPLER_ORDER_FIR_12],
     delay_buf: [i16; RESAMPLER_MAX_IN_KHZ],
+    scratch_buf: [i16; 2 * RESAMPLER_MAX_BATCH_IN + RESAMPLER_ORDER_FIR_12],
     batch_size: usize,
     inv_ratio_q16: i32,
     fs_in_khz: usize,
@@ -33,6 +34,7 @@ impl Default for SilkResampler {
             s_iir: [0; 6],
             s_fir: [0; RESAMPLER_ORDER_FIR_12],
             delay_buf: [0; RESAMPLER_MAX_IN_KHZ],
+            scratch_buf: [0; 2 * RESAMPLER_MAX_BATCH_IN + RESAMPLER_ORDER_FIR_12],
             batch_size: 160,
             inv_ratio_q16: 43691,
             fs_in_khz: 16,
@@ -95,7 +97,7 @@ impl SilkResampler {
 
     fn private_iir_fir(&mut self, out: &mut [i16], mut input: &[i16]) -> usize {
         // RFC 8251 §5: buffer holds `2 * max_batch_in + RESAMPLER_ORDER_FIR_12` i16 samples.
-        let mut buf = [0i16; 2 * RESAMPLER_MAX_BATCH_IN + RESAMPLER_ORDER_FIR_12];
+        let buf = &mut self.scratch_buf;
         buf[..RESAMPLER_ORDER_FIR_12].copy_from_slice(&self.s_fir);
 
         let mut out_pos = 0usize;
@@ -106,9 +108,13 @@ impl SilkResampler {
             let n_in = input.len().min(self.batch_size);
             last_n_in = n_in;
 
-            up2_hq(&mut self.s_iir, &mut buf[RESAMPLER_ORDER_FIR_12..], &input[..n_in]);
+            up2_hq(
+                &mut self.s_iir,
+                &mut buf[RESAMPLER_ORDER_FIR_12..RESAMPLER_ORDER_FIR_12 + 2 * n_in],
+                &input[..n_in],
+            );
             let max_index_q16 = (n_in as i32) << 17;
-            out_pos += iir_fir_interpol(&mut out[out_pos..], &buf, max_index_q16, index_increment_q16);
+            out_pos += crate::simd::silk_resampler_fir12(&mut out[out_pos..], buf, max_index_q16, index_increment_q16);
             input = &input[n_in..];
 
             if !input.is_empty() {
@@ -124,68 +130,57 @@ impl SilkResampler {
 }
 
 fn up2_hq(s: &mut [i32; 6], out: &mut [i16], input: &[i16]) {
-    for (k, &sample) in input.iter().enumerate() {
+    let (mut s0, mut s1, mut s2, mut s3, mut s4, mut s5) = (s[0], s[1], s[2], s[3], s[4], s[5]);
+    let c0_0 = RESAMPLER_UP2_HQ_0[0] as i32;
+    let c0_1 = RESAMPLER_UP2_HQ_0[1] as i32;
+    let c0_2 = RESAMPLER_UP2_HQ_0[2] as i32;
+    let c1_0 = RESAMPLER_UP2_HQ_1[0] as i32;
+    let c1_1 = RESAMPLER_UP2_HQ_1[1] as i32;
+    let c1_2 = RESAMPLER_UP2_HQ_1[2] as i32;
+
+    for (pair, &sample) in out.as_chunks_mut::<2>().0.iter_mut().zip(input.iter()) {
         let in32 = (((sample as i32) as u32) << 10) as i32;
 
         // Even output sample: 3 allpass sections.
-        let mut y = in32.wrapping_sub(s[0]);
-        let mut x = smulwb(y, RESAMPLER_UP2_HQ_0[0] as i32);
-        let out32_1 = s[0].wrapping_add(x);
-        s[0] = in32.wrapping_add(x);
+        let y0 = in32.wrapping_sub(s0);
+        let x0 = smulwb(y0, c0_0);
+        let o0_1 = s0.wrapping_add(x0);
+        s0 = in32.wrapping_add(x0);
 
-        y = out32_1.wrapping_sub(s[1]);
-        x = smulwb(y, RESAMPLER_UP2_HQ_0[1] as i32);
-        let out32_2 = s[1].wrapping_add(x);
-        s[1] = out32_1.wrapping_add(x);
+        let y1 = o0_1.wrapping_sub(s1);
+        let x1 = smulwb(y1, c0_1);
+        let o0_2 = s1.wrapping_add(x1);
+        s1 = o0_1.wrapping_add(x1);
 
-        y = out32_2.wrapping_sub(s[2]);
-        x = smlawb(y, y, RESAMPLER_UP2_HQ_0[2] as i32);
-        let out32_even = s[2].wrapping_add(x);
-        s[2] = out32_2.wrapping_add(x);
+        let y2 = o0_2.wrapping_sub(s2);
+        let x2 = smlawb(y2, y2, c0_2);
+        let out32_even = s2.wrapping_add(x2);
+        s2 = o0_2.wrapping_add(x2);
 
-        out[2 * k] = sat16(rshift_round(out32_even, 10));
+        // Odd output sample: 3 independent allpass sections (executes concurrently with Even).
+        let z0 = in32.wrapping_sub(s3);
+        let w0 = smulwb(z0, c1_0);
+        let o1_1 = s3.wrapping_add(w0);
+        s3 = in32.wrapping_add(w0);
 
-        // Odd output sample: 3 allpass sections.
-        y = in32.wrapping_sub(s[3]);
-        x = smulwb(y, RESAMPLER_UP2_HQ_1[0] as i32);
-        let out32_1 = s[3].wrapping_add(x);
-        s[3] = in32.wrapping_add(x);
+        let z1 = o1_1.wrapping_sub(s4);
+        let w1 = smulwb(z1, c1_1);
+        let o1_2 = s4.wrapping_add(w1);
+        s4 = o1_1.wrapping_add(w1);
 
-        y = out32_1.wrapping_sub(s[4]);
-        x = smulwb(y, RESAMPLER_UP2_HQ_1[1] as i32);
-        let out32_2 = s[4].wrapping_add(x);
-        s[4] = out32_1.wrapping_add(x);
+        let z2 = o1_2.wrapping_sub(s5);
+        let w2 = smlawb(z2, z2, c1_2);
+        let out32_odd = s5.wrapping_add(w2);
+        s5 = o1_2.wrapping_add(w2);
 
-        y = out32_2.wrapping_sub(s[5]);
-        x = smlawb(y, y, RESAMPLER_UP2_HQ_1[2] as i32);
-        let out32_odd = s[5].wrapping_add(x);
-        s[5] = out32_2.wrapping_add(x);
-
-        out[2 * k + 1] = sat16(rshift_round(out32_odd, 10));
+        pair[0] = sat16(rshift_round(out32_even, 10));
+        pair[1] = sat16(rshift_round(out32_odd, 10));
     }
-}
 
-fn iir_fir_interpol(out: &mut [i16], buf: &[i16], max_index_q16: i32, index_increment_q16: i32) -> usize {
-    let mut count = 0usize;
-    let mut index_q16 = 0i32;
-    while index_q16 < max_index_q16 {
-        let table_index = smulwb(index_q16 & 0xFFFF, 12) as usize;
-        let b = &buf[(index_q16 >> 16) as usize..];
-        let f_lo = &RESAMPLER_FRAC_FIR_12[table_index];
-        let f_hi = &RESAMPLER_FRAC_FIR_12[11 - table_index];
-
-        let mut res_q15 = smulbb(b[0] as i32, f_lo[0] as i32);
-        res_q15 = smlabb(res_q15, b[1] as i32, f_lo[1] as i32);
-        res_q15 = smlabb(res_q15, b[2] as i32, f_lo[2] as i32);
-        res_q15 = smlabb(res_q15, b[3] as i32, f_lo[3] as i32);
-        res_q15 = smlabb(res_q15, b[4] as i32, f_hi[3] as i32);
-        res_q15 = smlabb(res_q15, b[5] as i32, f_hi[2] as i32);
-        res_q15 = smlabb(res_q15, b[6] as i32, f_hi[1] as i32);
-        res_q15 = smlabb(res_q15, b[7] as i32, f_hi[0] as i32);
-
-        out[count] = sat16(rshift_round(res_q15, 15));
-        count += 1;
-        index_q16 += index_increment_q16;
-    }
-    count
+    s[0] = s0;
+    s[1] = s1;
+    s[2] = s2;
+    s[3] = s3;
+    s[4] = s4;
+    s[5] = s5;
 }

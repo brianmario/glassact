@@ -195,13 +195,16 @@ pub fn quant_coarse_energy(
     if !intra {
         let tell_intra = enc.tell_frac();
         let enc_intra_state = enc.snapshot();
-        let nstart_bytes = enc_start_state_bytes(&enc_start_state, enc);
+        let nstart_bytes = enc_start_state.range_bytes();
         let nintra_bytes = enc.range_bytes();
         let intra_len = nintra_bytes.saturating_sub(nstart_bytes);
-        let mut intra_bits = [0u8; 1280];
-        if intra_len > 0 {
+        let mut intra_bits = [0u8; 160];
+        let mut intra_bits_overflow = [0u8; 0];
+        let saved_in_small = intra_len <= intra_bits.len();
+        if intra_len > 0 && saved_in_small {
             intra_bits[..intra_len].copy_from_slice(&enc.buffer()[nstart_bytes..nintra_bytes]);
         }
+        let _ = &mut intra_bits_overflow;
 
         enc.restore(enc_start_state);
 
@@ -222,12 +225,32 @@ pub fn quant_coarse_energy(
         );
 
         if two_pass && (badness1 < badness2 || (badness1 == badness2 && enc.tell_frac() + intra_bias > tell_intra)) {
-            enc.restore(enc_intra_state);
-            if intra_len > 0 {
-                enc.buffer_mut()[nstart_bytes..nintra_bytes].copy_from_slice(&intra_bits[..intra_len]);
+            if saved_in_small {
+                enc.restore(enc_intra_state);
+                if intra_len > 0 {
+                    enc.buffer_mut()[nstart_bytes..nintra_bytes].copy_from_slice(&intra_bits[..intra_len]);
+                }
+                old_ebands[..n_eb].copy_from_slice(&old_ebands_intra[..n_eb]);
+                error[..n_eb].copy_from_slice(&error_intra[..n_eb]);
+            } else {
+                // Extremely rare >160-byte coarse-energy fallback: re-encode intra cleanly.
+                enc.restore(enc_start_state);
+                let _ = quant_coarse_energy_impl(
+                    start,
+                    end,
+                    e_bands,
+                    old_ebands,
+                    budget,
+                    tell,
+                    &E_PROB_MODEL[lm][1],
+                    error,
+                    enc,
+                    channels,
+                    lm,
+                    true,
+                    max_decay,
+                );
             }
-            old_ebands[..n_eb].copy_from_slice(&old_ebands_intra[..n_eb]);
-            error[..n_eb].copy_from_slice(&error_intra[..n_eb]);
             intra = true;
         }
     } else {
@@ -241,15 +264,6 @@ pub fn quant_coarse_energy(
         let p = PRED_COEF[lm];
         *delayed_intra = p * p * (*delayed_intra) + new_distortion;
     }
-}
-
-#[inline]
-fn enc_start_state_bytes(state: &crate::entcode::RangeEncoderState, enc: &mut RangeEncoder<'_>) -> usize {
-    let cur = enc.snapshot();
-    enc.restore(*state);
-    let bytes = enc.range_bytes();
-    enc.restore(cur);
-    bytes
 }
 
 /// Encodes fine band energies (`quant_fine_energy`).

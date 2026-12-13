@@ -89,15 +89,21 @@ pub fn celt_iir_in_place(xy: &mut [f32], den: &[f32], n: usize, ord: usize, mem:
 
 /// Windowed autocorrelation (`_celt_autocorr`).
 pub fn celt_autocorr(x: &[f32], ac: &mut [f32], use_window: bool, overlap: usize, lag: usize, n: usize) {
+    if !use_window {
+        let xs = &x[..n];
+        for l in 0..=lag {
+            ac[l] = crate::simd::inner_prod(&xs[l..n], &xs[..n - l]);
+        }
+        ac[0] += 10.0;
+        return;
+    }
     debug_assert!(n <= 1024);
     let mut xx = [0.0f32; 1024];
     xx[..n].copy_from_slice(&x[..n]);
-    if use_window {
-        for i in 0..overlap {
-            let w = WINDOW120[i];
-            xx[i] = x[i] * w;
-            xx[n - 1 - i] = x[n - 1 - i] * w;
-        }
+    for i in 0..overlap {
+        let w = WINDOW120[i];
+        xx[i] = x[i] * w;
+        xx[n - 1 - i] = x[n - 1 - i] * w;
     }
     for l in 0..=lag {
         ac[l] = crate::simd::inner_prod(&xx[l..n], &xx[..n - l]);
@@ -108,16 +114,7 @@ pub fn celt_autocorr(x: &[f32], ac: &mut [f32], use_window: bool, overlap: usize
 /// Downsamples 1- or 2-channel signal by 2 and applies LPC whitening (`pitch_downsample`).
 pub fn pitch_downsample(x0: &[f32], x1: Option<&[f32]>, x_lp: &mut [f32], len: usize) {
     let half = len >> 1;
-    x_lp[0] = 0.5 * (0.5 * x0[1] + x0[0]);
-    for i in 1..half {
-        x_lp[i] = 0.5 * (0.5 * (x0[2 * i - 1] + x0[2 * i + 1]) + x0[2 * i]);
-    }
-    if let Some(ch1) = x1 {
-        x_lp[0] += 0.5 * (0.5 * ch1[1] + ch1[0]);
-        for i in 1..half {
-            x_lp[i] += 0.5 * (0.5 * (ch1[2 * i - 1] + ch1[2 * i + 1]) + ch1[2 * i]);
-        }
-    }
+    crate::simd::pitch_downsample_2x(x0, x1, x_lp, half);
 
     let mut ac = [0.0f32; 5];
     celt_autocorr(&x_lp[..half], &mut ac, false, 0, 4, half);
@@ -134,19 +131,19 @@ pub fn pitch_downsample(x0: &[f32], x1: Option<&[f32]>, x_lp: &mut [f32], len: u
         tmp *= 0.9;
         *coeff *= tmp;
     }
-    let mut mem = [0.0f32; 4];
-    celt_fir_in_place(&mut x_lp[..half], &lpc, half, 4, &mut mem);
-
-    let mut mem1 = [0.0f32; 1];
-    let pre = [0.8f32];
-    celt_fir_in_place(&mut x_lp[..half], &pre, half, 1, &mut mem1);
+    // Algebraically fuse 4-tap LPC whitening `(1 + sum lpc[k] z^{-(k+1)})` with 1-tap `(1 + 0.8 z^-1)`.
+    let c5 = [
+        lpc[0] + 0.8,
+        lpc[1] + 0.8 * lpc[0],
+        lpc[2] + 0.8 * lpc[1],
+        lpc[3] + 0.8 * lpc[2],
+        0.8 * lpc[3],
+    ];
+    crate::simd::fir5_in_place(&mut x_lp[..half], c5);
 }
 
 fn find_best_pitch(xcorr: &[f32], y: &[f32], len: usize, max_pitch: usize) -> [usize; 2] {
-    let mut syy = 1.0f32;
-    for &v in &y[..len] {
-        syy += v * v;
-    }
+    let mut syy = 1.0 + crate::simd::inner_prod(&y[..len], &y[..len]);
     let mut best_num = [-1.0f32; 2];
     let mut best_den = [0.0f32; 2];
     let mut best_pitch = [0usize, 1usize];
@@ -184,9 +181,9 @@ pub fn pitch_search(x_lp: &[f32], y: &[f32], len: usize, max_pitch: usize) -> us
     let mp2 = max_pitch >> 1;
     let len2 = len >> 1;
 
-    let mut x_lp4 = [0.0f32; 512];
-    let mut y_lp4 = [0.0f32; 1024];
-    let mut xcorr = [0.0f32; 512];
+    let mut x_lp4 = [0.0f32; 384];
+    let mut y_lp4 = [0.0f32; 512];
+    let mut xcorr = [0.0f32; 256];
 
     for j in 0..len4 {
         x_lp4[j] = x_lp[2 * j];
@@ -199,24 +196,65 @@ pub fn pitch_search(x_lp: &[f32], y: &[f32], len: usize, max_pitch: usize) -> us
     crate::simd::pitch_xcorr(&x_lp4[..len4], &y_lp4[..lag4], len4, mp4, &mut xcorr[..mp4]);
     let best_coarse = find_best_pitch(&xcorr[..mp4], &y_lp4[..lag4], len4, mp4);
 
-    // Fine 2x decimated search around top 2 coarse candidates.
-    xcorr[..mp2].fill(0.0);
-    for (i, slot) in xcorr.iter_mut().take(mp2).enumerate() {
-        let d0 = i.abs_diff(2 * best_coarse[0]);
-        let d1 = i.abs_diff(2 * best_coarse[1]);
-        if d0 > 2 && d1 > 2 {
-            continue;
+    // Fine 2x decimated search: evaluate only the <= 10 candidate lags around `2*best_coarse[0..2] +- 2`.
+    let c0 = 2 * best_coarse[0];
+    let c1 = 2 * best_coarse[1];
+    let r0 = (c0.saturating_sub(2), (c0 + 2).min(mp2.saturating_sub(1)));
+    let r1 = (c1.saturating_sub(2), (c1 + 2).min(mp2.saturating_sub(1)));
+    let (first, second) = if r0.0 <= r1.0 { (r0, r1) } else { (r1, r0) };
+    let mut intervals = [(0usize, 0usize); 2];
+    let n_intervals = if mp2 == 0 {
+        0
+    } else if first.1 + 1 >= second.0 {
+        intervals[0] = (first.0, first.1.max(second.1));
+        1
+    } else {
+        intervals[0] = first;
+        intervals[1] = second;
+        2
+    };
+
+    let mut eval_lags = [usize::MAX; 10];
+    let mut eval_xcs = [0.0f32; 10];
+    let mut n_eval = 0usize;
+    let mut best_num = -1.0f32;
+    let mut best_den = 0.0f32;
+    let mut p0 = 0usize;
+
+    for &(lo, hi) in &intervals[..n_intervals] {
+        let mut syy = (1.0 + crate::simd::inner_prod(&y[lo..lo + len2], &y[lo..lo + len2])).max(1.0);
+        for i in lo..=hi {
+            let xc = crate::simd::inner_prod(&x_lp[..len2], &y[i..i + len2]).max(-1.0);
+            eval_lags[n_eval] = i;
+            eval_xcs[n_eval] = xc;
+            n_eval += 1;
+            if xc > 0.0 {
+                let num = xc * xc;
+                if num * best_den > best_num * syy {
+                    best_num = num;
+                    best_den = syy;
+                    p0 = i;
+                }
+            }
+            if i < hi {
+                syy = (syy + y[i + len2] * y[i + len2] - y[i] * y[i]).max(1.0);
+            }
         }
-        let sum = crate::simd::inner_prod(&x_lp[..len2], &y[i..i + len2]);
-        *slot = sum.max(-1.0);
     }
-    let best_fine = find_best_pitch(&xcorr[..mp2], y, len2, mp2);
-    let p0 = best_fine[0];
+
+    let lookup_xc = |target: usize| -> f32 {
+        for idx in 0..n_eval {
+            if eval_lags[idx] == target {
+                return eval_xcs[idx];
+            }
+        }
+        0.0
+    };
 
     let offset = if p0 > 0 && p0 + 1 < mp2 {
-        let a = xcorr[p0 - 1];
-        let b = xcorr[p0];
-        let c = xcorr[p0 + 1];
+        let a = lookup_xc(p0 - 1);
+        let b = lookup_xc(p0);
+        let c = lookup_xc(p0 + 1);
         if (c - a) > 0.7 * (b - a) {
             1i32
         } else if (a - c) > 0.7 * (b - c) {
@@ -249,16 +287,11 @@ pub fn remove_doubling(
 
     let mut t = t0;
     let base = maxp;
-    let mut xx = 0.0f32;
-    let mut xy = 0.0f32;
-    let mut yy = 0.0f32;
-    for i in 0..n {
-        let xi = x_buf[base + i];
-        let xt = x_buf[base + i - t0];
-        xy += xi * xt;
-        xx += xi * xi;
-        yy += xt * xt;
-    }
+    let x_cur = &x_buf[base..base + n];
+    let x_t0 = &x_buf[base - t0..base - t0 + n];
+    let xx = crate::simd::inner_prod(x_cur, x_cur);
+    let xy = crate::simd::inner_prod(x_cur, x_t0);
+    let yy = crate::simd::inner_prod(x_t0, x_t0);
     let mut best_xy = xy;
     let mut best_yy = yy;
     let g0 = xy / (1.0 + xx * yy).sqrt();
@@ -274,15 +307,11 @@ pub fn remove_doubling(
         } else {
             (2 * sc * t0 + k) / (2 * k)
         };
-        let mut xy1 = 0.0f32;
-        let mut yy1 = 0.0f32;
-        for i in 0..n {
-            let xi = x_buf[base + i];
-            let a = x_buf[base + i - t1];
-            let b = x_buf[base + i - t1b];
-            xy1 += xi * a + xi * b;
-            yy1 += a * a + b * b;
-        }
+        let (xy1, yy1) = crate::simd::dual_inner_prod_sum(
+            x_cur,
+            &x_buf[base - t1..base - t1 + n],
+            &x_buf[base - t1b..base - t1b + n],
+        );
         let g1 = xy1 / (1.0 + 2.0 * xx * yy1).sqrt();
         let cont = if t1.abs_diff(prev_period) <= 1 {
             prev_gain

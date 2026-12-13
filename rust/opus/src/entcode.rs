@@ -14,7 +14,25 @@ const EC_SYM_MAX: u32 = (1u32 << EC_SYM_BITS) - 1;
 const EC_CODE_SHIFT: u32 = EC_CODE_BITS - EC_SYM_BITS - 1; // 23
 const EC_CODE_TOP: u32 = 1u32 << (EC_CODE_BITS - 1); // 0x8000_0000
 const EC_CODE_BOT: u32 = EC_CODE_TOP >> EC_SYM_BITS; // 0x0080_0000
-const EC_CODE_EXTRA: u32 = (EC_CODE_BITS - 2) % EC_SYM_BITS + 1; // 7
+const EC_CODE_EXTRA: u32 = (EC_CODE_BITS - 2) % EC_SYM_BITS + 1;
+
+/// Exact 64-bit ceiling reciprocals `ceil(2^64 / d)` for `d in 2..=256`.
+/// For any `x: u32` and `d in 2..=256`, `((x as u128 * UDIV256_RECIP[d] as u128) >> 64) as u32 == x / d`.
+const UDIV256_RECIP: [u64; 257] = {
+    let mut t = [0u64; 257];
+    let mut d = 2usize;
+    while d <= 256 {
+        t[d] = (1u128 << 64).div_ceil(d as u128) as u64;
+        d += 1;
+    }
+    t
+};
+
+#[inline(always)]
+fn udiv_le_256(x: u32, d: u32) -> u32 {
+    debug_assert!((2..=256).contains(&d));
+    (((x as u128) * (UDIV256_RECIP[d as usize] as u128)) >> 64) as u32
+} // 7
 const EC_UINT_BITS: u32 = 8;
 const EC_WINDOW_SIZE: u32 = 32;
 
@@ -111,8 +129,16 @@ impl<'a> RangeDecoder<'a> {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     fn normalize(&mut self) {
+        if self.rng <= EC_CODE_BOT {
+            self.normalize_cold();
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn normalize_cold(&mut self) {
         while self.rng <= EC_CODE_BOT {
             self.nbits_total += EC_SYM_BITS as i32;
             self.rng <<= EC_SYM_BITS;
@@ -179,6 +205,24 @@ impl<'a> RangeDecoder<'a> {
         i32::from(ret)
     }
 
+    /// Decodes a binary symbol from a 2-entry `[p0, 0]` iCDF table with `ftb = 8`.
+    #[inline(always)]
+    pub fn dec_bit_prob(&mut self, p0: u8) -> usize {
+        let r = self.rng;
+        let d = self.val;
+        let s = (r >> 8).wrapping_mul(p0 as u32);
+        if d >= s {
+            self.val = d - s;
+            self.rng = r - s;
+            self.normalize();
+            0
+        } else {
+            self.rng = s;
+            self.normalize();
+            1
+        }
+    }
+
     /// Decodes a symbol from an inverse CDF table (`ec_dec_icdf`).
     #[inline]
     pub fn dec_icdf(&mut self, icdf: &[u8], ftb: u32) -> usize {
@@ -186,15 +230,14 @@ impl<'a> RangeDecoder<'a> {
         let d = self.val;
         let r = s >> ftb;
         let mut ret = 0usize;
-        let mut t;
-        loop {
+        let mut t = s;
+        for (idx, &v) in icdf.iter().enumerate() {
             t = s;
-            let v = icdf[ret] as u32;
-            s = r.wrapping_mul(v);
+            s = r.wrapping_mul(v as u32);
             if d >= s {
+                ret = idx;
                 break;
             }
-            ret += 1;
         }
         self.val = d - s;
         self.rng = t - s;
@@ -235,7 +278,9 @@ impl<'a> RangeDecoder<'a> {
         if ftb > EC_UINT_BITS {
             let extra = ftb - EC_UINT_BITS;
             let top_ft = (ft_m1 >> extra) + 1;
-            let s = self.decode(top_ft);
+            let ext = udiv_le_256(self.rng, top_ft);
+            self.ext = ext;
+            let s = top_ft - (self.val / ext + 1).min(top_ft);
             self.update(s, s + 1, top_ft);
             let t = (s << extra) | self.dec_bits(extra);
             if t <= ft_m1 {
@@ -245,7 +290,9 @@ impl<'a> RangeDecoder<'a> {
                 ft_m1
             }
         } else {
-            let s = self.decode(ft);
+            let ext = udiv_le_256(self.rng, ft);
+            self.ext = ext;
+            let s = ft - (self.val / ext + 1).min(ft);
             self.update(s, s + 1, ft);
             s
         }
@@ -266,6 +313,13 @@ pub struct RangeEncoderState {
     ext: u32,
     rem: i32,
     error: bool,
+}
+
+impl RangeEncoderState {
+    #[inline(always)]
+    pub fn range_bytes(&self) -> usize {
+        self.offs
+    }
 }
 
 /// RFC 6716 §5.1 range encoder writing into a caller-supplied output slice.
@@ -513,6 +567,18 @@ impl<'a> RangeEncoder<'a> {
     }
 
     #[inline]
+    fn encode_unit_le_256(&mut self, fl: u32, ft: u32) {
+        let r = udiv_le_256(self.rng, ft);
+        if fl > 0 {
+            self.val = self.val.wrapping_add(self.rng - r.wrapping_mul(ft - fl));
+            self.rng = r;
+        } else {
+            self.rng -= r.wrapping_mul(ft - 1);
+        }
+        self.normalize();
+    }
+
+    #[inline]
     pub fn enc_uint(&mut self, fl: u32, ft: u32) {
         debug_assert!(ft > 1 && fl < ft);
         let ft_m1 = ft - 1;
@@ -521,10 +587,10 @@ impl<'a> RangeEncoder<'a> {
             let extra = ftb - EC_UINT_BITS;
             let top_ft = (ft_m1 >> extra) + 1;
             let top_fl = fl >> extra;
-            self.encode(top_fl, top_fl + 1, top_ft);
+            self.encode_unit_le_256(top_fl, top_ft);
             self.enc_bits(fl & ((1u32 << extra) - 1), extra);
         } else {
-            self.encode(fl, fl + 1, ft);
+            self.encode_unit_le_256(fl, ft);
         }
     }
 
@@ -591,18 +657,15 @@ impl<'a> RangeEncoder<'a> {
     }
 }
 
-#[inline]
+const TELL_FRAC_CORRECTION: [u32; 8] = [35733, 38967, 42495, 46340, 50535, 55109, 60097, 65535];
+
+#[inline(always)]
 fn tell_frac_impl(nbits_total: i32, rng: u32) -> i32 {
-    let nbits = nbits_total << BITRES;
-    let mut l = ec_ilog(rng) as i32;
-    let mut r = rng >> ((l - 16) as u32);
-    for _ in 0..BITRES {
-        r = (r * r) >> 15;
-        let b = (r >> 16) as i32;
-        l = (l << 1) | b;
-        r >>= b as u32;
-    }
-    nbits - l
+    let l = ec_ilog(rng);
+    let r = rng >> (l - 16);
+    let b = (r >> 12) - 8;
+    let frac = b + u32::from(r > TELL_FRAC_CORRECTION[b as usize]);
+    (nbits_total << BITRES) - ((l << BITRES) + frac) as i32
 }
 
 /// Shared trait so bit allocation (`compute_allocation`) and band coding
@@ -673,5 +736,37 @@ mod tests {
         assert_eq!(dec.tell(), enc_tell);
         assert_eq!(dec.tell_frac(), enc_tell_frac);
         assert!(!dec.error());
+    }
+
+    #[test]
+    fn tell_frac_table_and_udiv_recip_are_exact() {
+        for r in 32768u32..=65535u32 {
+            let rng = r << 15;
+            let mut l = ec_ilog(rng) as i32;
+            let mut rr = rng >> ((l - 16) as u32);
+            for _ in 0..BITRES {
+                rr = (rr * rr) >> 15;
+                let b = (rr >> 16) as i32;
+                l = (l << 1) | b;
+                rr >>= b as u32;
+            }
+            let expected = (100 << BITRES) - l;
+            assert_eq!(tell_frac_impl(100, rng), expected, "tell_frac mismatch r={r}");
+        }
+        for d in 2u32..=256u32 {
+            for &x in &[
+                0u32,
+                1,
+                d - 1,
+                d,
+                d + 1,
+                0x7FFF_FFFF,
+                0x8000_0000,
+                u32::MAX - 1,
+                u32::MAX,
+            ] {
+                assert_eq!(udiv_le_256(x, d), x / d, "udiv_le_256 mismatch x={x} d={d}");
+            }
+        }
     }
 }

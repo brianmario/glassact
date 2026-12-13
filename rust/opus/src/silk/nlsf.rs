@@ -236,18 +236,45 @@ pub fn lpc_inverse_pred_gain(a_q12: &[i16], order: usize) -> i32 {
 
         let old_row = new_row;
         new_row = k & 1;
-        for n in 0..k {
-            // RFC 8251 §6: saturating sub and 64-bit bounds check prevent wrap-around.
-            let tmp_qa = a_qa[old_row][n].saturating_sub(mul32_frac_q(a_qa[old_row][k - n - 1], rc_q31, 31));
-            let tmp64 = if mult2_q > 0 {
-                rshift_round64((tmp_qa as i64) * (rc_mult2 as i64), mult2_q as u32)
-            } else {
-                (tmp_qa as i64) * (rc_mult2 as i64)
-            };
-            if tmp64 > i32::MAX as i64 || tmp64 < i32::MIN as i64 {
-                return 0;
+        let rc64 = rc_q31 as i64;
+        let mult64 = rc_mult2 as i64;
+        // `rc_mult1_q30 > 0` guarantees `mult2_q in 1..=31`; hoist `mult2_q == 1` and pair mirror indices `(n, k-1-n)`.
+        if mult2_q > 1 {
+            let sh_m1 = (mult2_q - 1) as u32;
+            let half = k >> 1;
+            for n in 0..half {
+                let m = k - 1 - n;
+                let a = a_qa[old_row][n];
+                let b = a_qa[old_row][m];
+                let t0 = a.saturating_sub(((((b as i64) * rc64) >> 30).wrapping_add(1) >> 1) as i32);
+                let t1 = b.saturating_sub(((((a as i64) * rc64) >> 30).wrapping_add(1) >> 1) as i32);
+                let o0 = (((t0 as i64) * mult64) >> sh_m1).wrapping_add(1) >> 1;
+                let o1 = (((t1 as i64) * mult64) >> sh_m1).wrapping_add(1) >> 1;
+                if (o0 as i32 as i64 != o0) | (o1 as i32 as i64 != o1) {
+                    return 0;
+                }
+                a_qa[new_row][n] = o0 as i32;
+                a_qa[new_row][m] = o1 as i32;
             }
-            a_qa[new_row][n] = tmp64 as i32;
+            if (k & 1) != 0 {
+                let a = a_qa[old_row][half];
+                let t0 = a.saturating_sub(((((a as i64) * rc64) >> 30).wrapping_add(1) >> 1) as i32);
+                let o0 = (((t0 as i64) * mult64) >> sh_m1).wrapping_add(1) >> 1;
+                if o0 as i32 as i64 != o0 {
+                    return 0;
+                }
+                a_qa[new_row][half] = o0 as i32;
+            }
+        } else {
+            for n in 0..k {
+                let tmp_qa = a_qa[old_row][n].saturating_sub(mul32_frac_q(a_qa[old_row][k - n - 1], rc_q31, 31));
+                let prod = (tmp_qa as i64) * mult64;
+                let tmp64 = (prod >> 1).wrapping_add(prod & 1);
+                if tmp64 as i32 as i64 != tmp64 {
+                    return 0;
+                }
+                a_qa[new_row][n] = tmp64 as i32;
+            }
         }
     }
 
