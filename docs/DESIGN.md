@@ -391,6 +391,7 @@ byte t/8, LSB first. Missing trailing bytes count as 0.
 | 11 | agentControl | TEXT_INPUT, AGENT_STATE, UI_TREE*, agent-flagged INPUT |
 | 12 | hostDisplaySize | the viewer shows the shared display's size: a host sends it HOST_DISPLAY (§3.5). Only the viewer's bit matters |
 | 13 | lossyTiles | the viewer decodes `Opcode.webp` (`0x0C`, transient lossy VP8 tiles for churning motion when no video region can form, §4.3). Only the viewer's bit matters: interactive Viewers advertise it; lossless-only headless agents (`video: false`) and older Viewers omit it and never receive `0x0C` |
+| 14 | highRefresh | the Host offers capture up to 120 Hz. A Viewer on a display above 60 Hz echoes the offer in HELLO_OK, including its first geometry request. Both bits are required (§4.1, §4.10) |
 | 31 | displayList | the host lists its displays and shares the one the viewer picks (DISPLAY_LIST, DISPLAY_SELECT, §4.10). Only the host's bit matters. Bit 31 and types 0x60–0x62 are Duo Desktop's (github.com/Stratechery/duo-desktop), taken as its builds send them |
 
 **Enums:**
@@ -443,7 +444,12 @@ A viewer the host hasn't approved can sign in with the host Mac's account
 
 - `SCStream` on the chosen display (or a single window, §4.10):
   - format: BGRA, sRGB, native pixel size;
-  - `minimumFrameInterval = 1/60`, `queueDepth = 3`;
+  - `queueDepth = 3`. The minimum frame interval starts at 1/60 s and
+    changes to 1/120 s after both peers negotiate `highRefresh`. The
+    source display and its content determine how often frames arrive.
+    Physical display modes stay under the existing geometry policy.
+    The Host carries the rate through capture restarts and recovery and
+    returns to 60 Hz between sessions (§4.10 covers occlusion).
   - `showsCursor = false` when the `cursor` cap is active (CURSOR_POS/IMAGE
     instead), true otherwise.
 - The callback holds the newest sample in a one-deep **latest slot**: newest
@@ -669,12 +675,13 @@ side.
   which starts with lossy VP8 first paint + striped VP8L keyframe directly and
   falls back to cold-start video if the frame exceeds the keyframe budget. In
   **Balanced** on an eligible LAN, a calm cold-start region dissolves faster
-  (`400 ms` / 20 ticks vs `2.1 s` / 90 ticks) unless sustained heavy motion
+  (400 ms, with a 20-tick shortcut only without `highRefresh`) unless sustained heavy motion
   (`≥ 3` ticks touching `≥ 25 %` of the grid, capped at 768 tiles) promotes it
   to a full-patience motion region; a calm cold-start dissolve does not arm the
-  `videoReformWindowTicks` paging escalation.
+  paging escalation.
 - After that it forms when both demand and genuinely churning candidates are
-  ≥ 32 tiles, at least 3 ticks after a dissolve. *Churning* means the hash
+  ≥ 32 tiles, at least 50 ms after a dissolve with `highRefresh`, otherwise
+  at least 3 ticks. *Churning* means the hash
   changed since the tile's last observation (`lastObservedHash`), not merely
   that it differs from `ackedHash`: a dissolve repaint's cold tiles stay
   un-ACKed for a round trip and must not re-form the region.
@@ -860,13 +867,15 @@ first negotiated codec whose encoder starts; START carries its id.
   answering PINGs. Live, 2026-11-17: Glass Act's AV1 didn't deliver its
   first picture in time, and before this the session lost HEVC with it.)
 - A region dissolves:
-  - after `regionQuietLimit` quiet ticks: 90, or 270 when it re-formed within
-    120 ticks of the last dissolve (paging workloads). The wall-time limit
-    scales the same way (2.1 s, 6.3 s). A frame touching fewer than 32 tiles
-    counts as quiet, so typing returns to tiles;
-  - after 30 empty encodes, frames before START without the config START
-    needs (the first frame, which carries it, failed) counting as empty: each
-    predicts from a frame the viewer never gets;
+  - after 2.1 s of quiet, extended to 6.3 s for paging. With `highRefresh`,
+    re-forming within 2 s of a motion dissolve triggers the extension.
+    Ordinary capture, saturated capture and the timer use the same deadline.
+    Without the bit, the re-form window stays at 120 ticks and quiet can
+    also end the region at 90 ticks (270 for paging). A frame touching
+    fewer than 32 tiles counts as quiet, so typing returns to tiles.
+  - after consecutive empty encodes spanning 500 ms with `highRefresh`,
+    otherwise after 30 empty encodes. Frames before START without its
+    required config also count as empty.
   - when a frame is too large for the wire;
   - when the video stream resets.
 - While the viewer has paused content (§4.10) the region idles: nothing is
@@ -986,8 +995,10 @@ lowers its `maxPendingFrames` dynamically to 2 (EWMA ≥ 40 ms) and 1 (EWMA ≥ 
 via `AdaptiveEffortPolicy` so slower GPUs do not stack hundreds of milliseconds of
 stale frames in flight. A frame waiting is latency only while the encoder is behind.
 - A backlog skip with the encoder *not* full counts as bandwidth pressure. It
-  steps the quality ladder: one level per 30-frame window if ≥ 1/3 of the
-  window was pressured, and back after 4 healthy windows.
+  steps the quality ladder by one level if ≥ 1/3 of a window was pressured,
+  and back after 4 healthy windows. Each window needs 30 attempts and,
+  with `highRefresh`, at least 500 ms. The queue jitter filter retains a
+  full second of readings at 120 Hz. The pending-frame limits stay fixed.
 - The viewer's QUALITY message bounds the level: a downscaled presentation
   raises its minimum, and a quality floor of n (1–3) caps it at n.
 - **Prefer sharpness** (QUALITY `preferSharpness` = 1):
@@ -1311,6 +1322,10 @@ session never redials.
 - **Virtual display** (mode 4):
   - Uses the CGVirtualDisplay SPI: HiDPI 2×, up to 3840×2400 pt, mirrored
     `.forAppOnly`, so macOS undoes it when the Host exits.
+  - The Host reads `highRefresh` before handling the geometry request.
+    Creation and in-place resize request a 120 Hz mode when negotiated.
+    If macOS refuses the mode or it has not appeared halfway through
+    the 3 s startup deadline, the Host tries 60 Hz at the same size.
   - Falls back to client resolution, which switches the physical display
     mode.
 - **Display changes the Host didn't make** (someone at the Mac picks another
@@ -1485,8 +1500,10 @@ visible again.
   resume starts its rules over; recovery's count holds. Nothing sent means
   nothing measured: a streak held through minutes of pause completed
   three seconds after the resume and halved a LAN session's capture (#144).
-- The Host app drops capture to 1 fps while paused; the viewer releases its
-  App Nap exemption.
+- The Host app drops capture to 1 fps while paused and restores the negotiated
+  ceiling on resume, including across a resize. The Viewer releases its
+  App Nap exemption. High-refresh quality and empty-encode windows restart
+  on resume.
 
 ---
 
@@ -1568,6 +1585,10 @@ the bitmap ACK. That covers records that were:
 **ACK generation:** per-batch receive bitmaps, at the cadence in §3.5.
 
 **Present** (`CanvasPresenter`, shared by the Mac and iPad canvas views)
+- Both views request a 30–120 Hz display-link range, preferring 120.
+  The OS schedules the actual callbacks. At connect time the Mac uses
+  the destination screen's maximum rate and the iPad uses its window
+  scene's screen. Unknown screens and headless viewers default to 60 Hz.
 - Each display-link tick can start one draw. The apply queue drains dirty
   tiles into a persistent BGRA texture and a byte per tile selecting its
   source. Adjacent CPU tiles in a row share an upload. A tile showing

@@ -209,6 +209,26 @@ import GlassActShare
 
     // MARK: - Restarts
 
+    @Test func highRefreshSurvivesPauseResizeAndRecovery() async {
+        let rig = await Rig().started()
+        rig.capture.setFrameRate(120)
+        rig.capture.setFrameRate(120)
+        rig.capture.setFrameRate(1)
+        #expect(rig.backend.streams[0].applied.map(\.framesPerSecond) == [120, 1])
+        rig.capture.restart(filter: "window 7", width: 100, height: 50, framesPerSecond: 1)
+        rig.capture.setFrameRate(120) // resume before the replacement starts
+        await rig.settle()
+        #expect(rig.backend.streams[1].settings.framesPerSecond == 1)
+        #expect(rig.backend.streams[1].applied.last?.framesPerSecond == 120)
+        rig.backend.streams[1].systemStops(.system("display asleep"))
+        await rig.settle()
+        #expect(rig.backend.running.map { $0.settings.framesPerSecond } == [120])
+        rig.capture.restart(filter: "display 1", width: 200, height: 100, framesPerSecond: 120)
+        await rig.settle()
+        #expect(rig.backend.running.map { $0.settings.framesPerSecond } == [120])
+        await rig.finish()
+    }
+
     /// The old stream stops before the new one starts; the pointer setting
     /// carries over and the frame rate goes back to 60.
     @Test func aRestartReplacesTheStream() async {

@@ -366,6 +366,10 @@ public final class ViewerEngine: @unchecked Sendable {
     /// and re-offers. Nil = Native (accept whatever the host has).
     public var requestedGeometry: (mode: UInt8, widthPoints: Int, heightPoints: Int, scale: Int)?
 
+    /// Set before HELLO for an interactive display above 60 Hz. Headless
+    /// sessions and unknown displays keep the legacy capture ceiling.
+    public var requestHighRefresh = false
+
     /// Cursor as metadata: whether to advertise WireCaps.cursor. Client
     /// policy — metadata mode wins on pointer latency but can mis-report
     /// transient cursor shapes (drag badges); opting out keeps the host
@@ -1248,6 +1252,7 @@ public final class ViewerEngine: @unchecked Sendable {
     private var helloOKCaps: UInt32 {
         (advertiseCursor ? WireCaps.cursor : 0)
             | (advertiseLossyTiles ? WireCaps.lossyTiles : 0)
+            | (requestHighRefresh ? hostCaps & WireCaps.highRefresh : 0)
             | videoCaps
             | WireCaps.hostDisplaySize
     }

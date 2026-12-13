@@ -16,6 +16,9 @@ import os
 /// redials, bounded. Main thread.
 @MainActor @Observable
 final class SessionModel {
+    /// Each window can be on a different screen. Read its rate at dial time.
+    @ObservationIgnored weak var windowScene: UIWindowScene?
+
     /// How the host's screen meets this one. Raw values are persisted.
     enum Resolution: Int, CaseIterable, Identifiable {
         case fitToIPad = 0, scaleDown = 1, native = 2
@@ -396,7 +399,8 @@ final class SessionModel {
         note(trustingOnFirstUse ? "connecting to a new host (trust on first use)…" : "connecting…")
 
         let controller = ViewerController(host: host, port: port, fingerprint: fingerprint, identity: identity,
-                                          videoDecoders: .glassAct(av1: sessionSettings.videoAV1), deviceName: Self.deviceName)
+                                          videoDecoders: .glassAct(av1: sessionSettings.videoAV1), deviceName: Self.deviceName,
+                                          maximumFramesPerSecond: windowScene?.screen.maximumFramesPerSecond ?? 60)
         controller.pasteboard = IPadPasteboard()
         controller.onStatus = { text in
             Self.log.notice("\(text, privacy: .public)")

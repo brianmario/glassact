@@ -41,6 +41,27 @@ extension HostEngine {
         return Self.videoQuietUSLimit &* UInt64(regionQuietLimit) / UInt64(Self.videoQuietTicksLimit)
     }
 
+    /// With high refresh, use the same deadline on a capture, an INV-4
+    /// drop or a timer tick. Otherwise keep the released tick shortcut.
+    func regionQuietOnCapture(nowUS: UInt64) -> Bool {
+        if highRefreshNegotiated {
+            return Self.elapsedUS(nowUS, since: regionLastChangeUS) >= effectiveRegionQuietUSLimit(nowUS: nowUS)
+        }
+        return regionQuietTicks >= effectiveRegionQuietTicksLimit(nowUS: nowUS)
+    }
+
+    func canReformVideo(nowUS: UInt64) -> Bool {
+        guard highRefreshNegotiated else { return videoTickCounter - lastDissolveTick >= 3 }
+        guard let lastDissolveUS else { return true }
+        return Self.elapsedUS(nowUS, since: lastDissolveUS) >= Self.videoReformDelayUS
+    }
+
+    func recentlyDissolvedMotion(nowUS: UInt64) -> Bool {
+        guard highRefreshNegotiated else { return videoTickCounter - lastMotionDissolveTick <= Self.videoReformWindowTicks }
+        guard let lastMotionDissolveUS else { return false }
+        return Self.elapsedUS(nowUS, since: lastMotionDissolveUS) <= Self.videoReformWindowUS
+    }
+
     /// Reduced video phase for INV-4-dropped ticks: no hashes exist, so there
     /// is no churn evidence and nothing forms — an active region keeps
     /// streaming (its frames don't ride batches) and can still dissolve.
@@ -56,8 +77,8 @@ extension HostEngine {
             return
         }
         serviceRegion(frame: frame, bytesPerRow: bytesPerRow, dirtyRects: dirtyRects, nowUS: nowUS)
-        if regionActive && regionQuietTicks >= effectiveRegionQuietTicksLimit(nowUS: nowUS) {
-            dissolveRegion()
+        if regionActive && regionQuietOnCapture(nowUS: nowUS) {
+            dissolveRegion(nowUS: nowUS)
         }
     }
 
@@ -79,7 +100,7 @@ extension HostEngine {
         // screen.
         if !regionActive
             && demandCount >= Self.pinnedFormMinTiles
-            && videoTickCounter - lastDissolveTick >= 3
+            && canReformVideo(nowUS: nowUS)
             && churningCandidateCount(atLeast: Self.pinnedFormMinTiles) {
             var shouldForm = true
             var formedReason: CrispMotionGate.FormReason?
@@ -124,8 +145,8 @@ extension HostEngine {
         noteObservedHashes()
         if regionActive {
             serviceRegion(frame: frame, bytesPerRow: bytesPerRow, dirtyRects: dirtyRects, nowUS: nowUS)
-            if regionActive && regionQuietTicks >= effectiveRegionQuietTicksLimit(nowUS: nowUS) {
-                dissolveRegion()
+            if regionActive && regionQuietOnCapture(nowUS: nowUS) {
+                dissolveRegion(nowUS: nowUS)
             }
         }
     }
@@ -176,7 +197,7 @@ extension HostEngine {
         // region survives them (each avoided dissolve saves a lossless
         // repaint); a re-form after a long calm (or a calm cold-start dissolve)
         // keeps the baseline limit.
-        regionQuietLimit = !coldStart && videoTickCounter - lastMotionDissolveTick <= Self.videoReformWindowTicks
+        regionQuietLimit = !coldStart && recentlyDissolvedMotion(nowUS: nowUS)
             ? Self.videoQuietTicksMax : Self.videoQuietTicksLimit
         // Try negotiated codecs in preference order; a codec whose encoder
         // won't start simply yields to the next.
@@ -853,6 +874,7 @@ extension HostEngine {
     }
 
     func notePressure(bandwidth: Bool, cpu: Bool) {
+        if qualityWindowAttempts == 0 { qualityWindowStartUS = lastEncodeNowUS }
         qualityWindowAttempts += 1
         if bandwidth && !cpu { qualityWindowPressure += 1 } // network, not CPU
     }
@@ -861,6 +883,10 @@ extension HostEngine {
     /// pressure lowers quality one step; sustained health recovers a step.
     func evaluateQualityPressure() {
         guard qualityWindowAttempts >= Self.videoQualityWindow else { return }
+        // Keep enough samples on a slow link, but never climb or cut
+        // twice as fast just because the display is running at 120 Hz.
+        if highRefreshNegotiated,
+           Self.elapsedUS(lastEncodeNowUS, since: qualityWindowStartUS) < Self.videoQualityWindowUS { return }
         let pressured = qualityWindowPressure * 3 >= qualityWindowAttempts // ≥ 1/3 of the window
         qualityWindowAttempts = 0
         qualityWindowPressure = 0
@@ -985,11 +1011,7 @@ extension HostEngine {
         // encoder re-form it.
         guard !data.isEmpty else {
             if let claimed { returnClaims(claimed) }
-            regionEmptyDeliveries += 1
-            if regionEmptyDeliveries >= Self.videoMaxEmptyDeliveries {
-                stats.videoEncoderFailures += 1
-                dissolveRegion()
-            }
+            noteEmptyDelivery()
             return
         }
         // A generation's first frame claims every tile; later ones, what changed.
@@ -1002,11 +1024,7 @@ extension HostEngine {
                 // after it: a failed delivery, so a region that can't start
                 // dissolves instead of streaming nothing while motion lasts.
                 if let claimed { returnClaims(claimed) }
-                regionEmptyDeliveries += 1
-                if regionEmptyDeliveries >= Self.videoMaxEmptyDeliveries {
-                    stats.videoEncoderFailures += 1
-                    dissolveRegion()
-                }
+                noteEmptyDelivery()
                 return
             }
             let r = regionPixelRect
@@ -1085,6 +1103,20 @@ extension HostEngine {
         return others.isEmpty ? negotiatedVideoCodecs : others
     }
 
+    /// A successful delivery, a new stream or resuming after a pause
+    /// restarts this window. Use engine time, also on simulated links.
+    func noteEmptyDelivery() {
+        if regionEmptyDeliveries == 0 { regionEmptySinceUS = lastEncodeNowUS }
+        regionEmptyDeliveries += 1
+        let expired = highRefreshNegotiated
+            ? Self.elapsedUS(lastEncodeNowUS, since: regionEmptySinceUS) >= Self.videoEmptyLimitUS
+            : regionEmptyDeliveries >= Self.videoMaxEmptyDeliveries
+        if expired {
+            stats.videoEncoderFailures += 1
+            dissolveRegion()
+        }
+    }
+
     /// A frame in the encoder longer than this means the encoder stopped
     /// answering (a hardware encode takes ~15 ms; libaom at 5K under 50).
     static let videoEncoderStallUS: UInt64 = 3_000_000
@@ -1107,13 +1139,13 @@ extension HostEngine {
         videoStalled = negotiatedVideoCodecs.isEmpty
         stats.videoEncoderStalls += 1
         onVideoEncoderStalled?(codec, !videoStalled)
-        dissolveRegion(revealUnchanged: false)
+        dissolveRegion(revealUnchanged: false, nowUS: nowUS)
     }
 
     /// `revealUnchanged: false` repaints the whole region — for a lost video
     /// stream, where the STOP carrying the reveal bitmap may never arrive
     /// and only newer records are sure to clear the overlay.
-    func dissolveRegion(revealUnchanged: Bool = true) {
+    func dissolveRegion(revealUnchanged: Bool = true, nowUS: UInt64? = nil) {
         guard regionActive else { return }
         let (c0, r0, c1, r1) = regionTileBox
         // The viewer's canvas under the video still holds each
@@ -1189,7 +1221,11 @@ extension HostEngine {
                 ledger.scheduleRepaint(idx)
             }
         }
-        if !regionFromColdStart { lastMotionDissolveTick = videoTickCounter }
+        lastDissolveUS = nowUS ?? clock?() ?? lastEncodeNowUS
+        if !regionFromColdStart {
+            lastMotionDissolveTick = videoTickCounter
+            lastMotionDissolveUS = lastDissolveUS
+        }
         regionFromColdStart = false
         regionColdStartHeavyStreak = 0
         crispGate.reset()

@@ -24,7 +24,7 @@ struct SessionWindow: View {
         RootView(model: model)
             .tint(.green)
             .focusedSceneValue(\.sessionModel, model)
-            .background(SceneTitle(title: model.phase == .inSession ? model.sessionName : nil))
+            .background(SceneTitle(model: model, title: model.phase == .inSession ? model.sessionName : nil))
             .onChange(of: scenePhase) { old, new in
                 switch new {
                 case .background: model.didEnterBackground()
@@ -67,16 +67,22 @@ extension FocusedValues {
 
 /// Names the window after its Mac, in the app switcher and Stage Manager.
 private struct SceneTitle: UIViewRepresentable {
+    let model: SessionModel
     let title: String?
 
     final class Probe: UIView {
+        weak var model: SessionModel?
         var title: String? { didSet { apply() } }
         override func didMoveToWindow() { apply() }
-        private func apply() { window?.windowScene?.title = title }
+        private func apply() {
+            model?.windowScene = window?.windowScene
+            window?.windowScene?.title = title
+        }
     }
 
     func makeUIView(context: Context) -> Probe {
         let probe = Probe()
+        probe.model = model
         probe.isUserInteractionEnabled = false
         probe.isAccessibilityElement = false
         return probe

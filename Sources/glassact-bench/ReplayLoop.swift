@@ -256,6 +256,11 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
     if opts.has("lossy-tile-q") { host.lossyTileQuality = Float(opts.int("lossy-tile-q", 65)) }
     let viewer = ViewerEngine(transport: link.b, videoDecoderFactory: decoderFactory,
                               supportedVideoCodecs: viewerCodecs)
+    let captureHz = opts.string("capture-hz").flatMap { UInt64($0) }
+    if let captureHz {
+        host.extraHelloCaps |= WireCaps.highRefresh
+        viewer.requestHighRefresh = captureHz > 60
+    }
     var viewerFailure: String?
     viewer.onFailed = { reason in
         viewerFailure = reason
@@ -382,6 +387,10 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
     host.start(nowUS: 0)
     drive(untilUS: 300_000)
     guard host.state == .running && viewer.state == .running else { throw BenchError("handshake failed") }
+    if let captureHz {
+        guard host.captureFramesPerSecond == captureHz else { throw BenchError("capture rate negotiation failed") }
+        print("  retimed capture: \(captureHz) Hz (virtual time)")
+    }
     if opts.has("prefer-sharpness") || opts.has("prefer-smoothness") {
         // The Viewer's Moving content preference (QUALITY preference 1 or 2),
         // over the link, before the first region forms.
@@ -448,12 +457,14 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
     var reader = reader
     var passesLeft = opts.int("repeat", 1) - 1
     var passBaseTS: UInt64?, passOffsetUS: UInt64 = 0, lastTraceUS: UInt64 = 0
+    var passStartFrame = 0
     while frames < frameLimit {
         guard var meta = try reader.readFrame(rects: &rects, into: frameBuf) else {
             guard passesLeft > 0 else { break }
             passesLeft -= 1
             reader = try openTrace(traceName)
             passBaseTS = nil
+            passStartFrame = frames
             passOffsetUS = lastTraceUS + 50_000
             continue
         }
@@ -462,7 +473,8 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
         passBaseTS = passBase
         let base = baseTS ?? meta.timestampUS
         baseTS = base
-        meta.timestampUS = base + passOffsetUS + (meta.timestampUS &- passBase)
+        let elapsedUS = captureHz.map { UInt64(frames - passStartFrame) * 1_000_000 / $0 } ?? (meta.timestampUS &- passBase)
+        meta.timestampUS = base + passOffsetUS + elapsedUS
         lastTraceUS = meta.timestampUS - base
         if firstOfPass && passOffsetUS > 0 { rects.removeAll() }
         if let at = pauseAtUS, meta.timestampUS &- base >= at {

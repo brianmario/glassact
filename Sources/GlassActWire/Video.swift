@@ -68,6 +68,10 @@ public enum WireCaps {
     /// tiles for churning motion when no video region can form, #121). Only the viewer's bit
     /// matters: old Viewers and lossless-only headless agents omit it and never receive `0x0C`.
     public static let lossyTiles: UInt32 = 1 << 13
+    /// §3.8. A Host can capture at up to 120 Hz. A Viewer on a fast
+    /// display echoes the offer, including when requesting geometry.
+    /// Without both bits the capture ceiling stays at 60 Hz.
+    public static let highRefresh: UInt32 = 1 << 14
     /// The host lists its displays (DISPLAY_LIST) and shares the one the viewer picks
     /// (DISPLAY_SELECT), in session (§4.10). Bit 31 and types 0x60–0x62 are Duo Desktop's
     /// (github.com/Stratechery/duo-desktop), taken as they encode them so its app and this Host

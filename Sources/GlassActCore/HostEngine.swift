@@ -369,6 +369,7 @@ public final class HostEngine: @unchecked Sendable {
     var qualityLevel = 0
     var qualityWindowAttempts = 0
     var qualityWindowPressure = 0
+    var qualityWindowStartUS: UInt64 = 0
     var qualityHealthyStreak = 0
     // Client quality policy (§3.5 QUALITY TLV): bounds the bandwidth loop.
     var policyScaleLevel = 0      // floor from presented scale (<100% → shed detail)
@@ -543,6 +544,7 @@ public final class HostEngine: @unchecked Sendable {
     var syncRequestPending = false
     var lastRequestedSyncUS: UInt64 = 0
     var regionEmptyDeliveries = 0 // consecutive empty encoder deliveries
+    var regionEmptySinceUS: UInt64 = 0
     public static let videoMaxEmptyDeliveries = 30 // ~0.5 s of failed encodes at 60 Hz
     var regionLastChangeUS: UInt64 = 0
     var regionQuietTicks = 0
@@ -564,6 +566,14 @@ public final class HostEngine: @unchecked Sendable {
     /// Last dissolve of a motion-formed (non-cold-start) region, for
     /// `videoReformWindowTicks` anti-thrash escalation.
     var lastMotionDissolveTick = Int.min / 2
+    // A variable-rate capture may supply 120 ticks one second and none
+    // the next. Preserve the old tick thresholds for legacy sessions.
+    static let videoReformDelayUS: UInt64 = 50_000
+    static let videoReformWindowUS: UInt64 = 2_000_000
+    static let videoQualityWindowUS: UInt64 = 500_000
+    static let videoEmptyLimitUS: UInt64 = 500_000
+    var lastDissolveUS: UInt64?
+    var lastMotionDissolveUS: UInt64?
     /// True while the active region came from cold start and hasn't yet seen
     /// sustained heavy motion (dissolves faster on quiet LAN).
     var regionFromColdStart = false
@@ -728,6 +738,12 @@ public final class HostEngine: @unchecked Sendable {
     /// continuation and no settle repaint burns CPU for a window nobody can
     /// see.
     public private(set) var contentPaused = false
+    /// Known before the geometry callback, so a requested virtual display
+    /// can use the negotiated rate even on the first HELLO_OK.
+    public private(set) var highRefreshNegotiated = false
+    public var captureFramesPerSecond: Int {
+        contentPaused ? 1 : (highRefreshNegotiated ? 120 : 60)
+    }
     /// Set by `revokeMedia()` when the session is being disconnected/forgotten
     /// locally: stops all outbound pixels, video, cursor updates, and ticks
     /// immediately while allowing a final close notice to drain.
@@ -1208,6 +1224,7 @@ public final class HostEngine: @unchecked Sendable {
                     enterFailed("incompatible viewer version \(ver)")
                     return
                 }
+                highRefreshNegotiated = extraHelloCaps & caps & WireCaps.highRefresh != 0
                 if geoMode != GeometryMode.none {
                     // Geometry requested in the handshake: hold ALL pixel
                     // data (never enter .running), surface to the app — it
@@ -1290,6 +1307,11 @@ public final class HostEngine: @unchecked Sendable {
                     // Quiet accumulated while paused must not dissolve the
                     // region the instant we resume.
                     regionLastChangeUS = nowUS
+                    if highRefreshNegotiated {
+                        qualityWindowAttempts = 0
+                        qualityWindowPressure = 0
+                        regionEmptyDeliveries = 0
+                    }
                 }
                 onPausedChanged?(paused)
             case let .resize(mode, width, height, scale):
@@ -1378,6 +1400,7 @@ public final class HostEngine: @unchecked Sendable {
         deframer = previous.deframer
         previous.deframer = ControlDeframer()
         contentPaused = previous.contentPaused
+        highRefreshNegotiated = previous.highRefreshNegotiated && extraHelloCaps & WireCaps.highRefresh != 0
         mediaRevoked = previous.mediaRevoked
         textFocus = previous.textFocus
         textFocusDirty = previous.textFocusDirty
@@ -1460,8 +1483,8 @@ public final class HostEngine: @unchecked Sendable {
         let quietUS = effectiveRegionQuietUSLimit(nowUS: nowUS)
         // contentPaused: quiet is expected (nothing is fed to the encoder) —
         // dissolving would queue a settle repaint for a window nobody sees.
-        if regionActive && !contentPaused && nowUS &- regionLastChangeUS >= quietUS {
-            dissolveRegion()
+        if regionActive && !contentPaused && Self.elapsedUS(nowUS, since: regionLastChangeUS) >= quietUS {
+            dissolveRegion(nowUS: nowUS)
         }
         // Lossy tiles (#121): captures may stop while lossy tiles wait out their
         // stillness timer — promote settled lossy tiles into pendingRepaint here
