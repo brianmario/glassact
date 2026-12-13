@@ -278,6 +278,13 @@ pub struct SilkDecoder {
     n_channels_api: usize,
     n_channels_internal: usize,
     prev_decode_only_middle: i32,
+    // Reusable scratch buffers (eliminates ~19 KB/frame of stack zeroing).
+    lbrr_pulses: [i32; MAX_FRAME_LENGTH],
+    samples_out1_tmp: [[i16; MAX_FS_KHZ * MAX_FRAME_LENGTH_MS + 2]; 2],
+    samples_out2_tmp: [[i16; MAX_API_FS_KHZ * MAX_FRAME_LENGTH_MS]; 2],
+    s_ltp: [i16; MAX_FRAME_LENGTH],
+    s_ltp_q15: [i32; 2 * MAX_FRAME_LENGTH],
+    res_q14: [i32; MAX_SUB_FRAME_LENGTH],
 }
 
 impl Default for SilkDecoder {
@@ -294,6 +301,12 @@ impl SilkDecoder {
             n_channels_api: 0,
             n_channels_internal: 0,
             prev_decode_only_middle: 0,
+            lbrr_pulses: [0; MAX_FRAME_LENGTH],
+            samples_out1_tmp: [[0; MAX_FS_KHZ * MAX_FRAME_LENGTH_MS + 2]; 2],
+            samples_out2_tmp: [[0; MAX_API_FS_KHZ * MAX_FRAME_LENGTH_MS]; 2],
+            s_ltp: [0; MAX_FRAME_LENGTH],
+            s_ltp_q15: [0; 2 * MAX_FRAME_LENGTH],
+            res_q14: [0; MAX_SUB_FRAME_LENGTH],
         };
         dec.reset();
         dec
@@ -401,7 +414,6 @@ impl SilkDecoder {
             if lost_flag == FLAG_DECODE_NORMAL {
                 // Skip all LBRR payloads in normal decoding mode.
                 let n_fpp = self.channel_state[0].n_frames_per_packet;
-                let mut pulses = [0i32; MAX_FRAME_LENGTH];
                 for i in 0..n_fpp {
                     for n in 0..control.n_channels_internal {
                         if self.channel_state[n].lbrr_flags[i] != 0 {
@@ -419,7 +431,7 @@ impl SilkDecoder {
                             decode_indices(&mut self.channel_state[n], rd, i, true, cond_coding);
                             decode_pulses(
                                 rd,
-                                &mut pulses,
+                                &mut self.lbrr_pulses,
                                 self.channel_state[n].indices.signal_type,
                                 self.channel_state[n].indices.quant_offset_type,
                                 self.channel_state[n].frame_length,
@@ -471,7 +483,6 @@ impl SilkDecoder {
                     && self.channel_state[1].lbrr_flags[self.channel_state[1].n_frames_decoded] == 1)
         };
 
-        let mut samples_out1_tmp = [[0i16; MAX_FS_KHZ * MAX_FRAME_LENGTH_MS + 2]; 2];
         let mut n_samples_out_dec = 0usize;
 
         for n in 0..control.n_channels_internal {
@@ -493,19 +504,23 @@ impl SilkDecoder {
                 n_samples_out_dec = decode_frame(
                     &mut self.channel_state[n],
                     dec.as_deref_mut(),
-                    &mut samples_out1_tmp[n][2..],
+                    &mut self.samples_out1_tmp[n][2..],
                     lost_flag,
                     cond_coding,
+                    &mut self.lbrr_pulses,
+                    &mut self.s_ltp,
+                    &mut self.s_ltp_q15,
+                    &mut self.res_q14,
                 )?;
             } else {
-                samples_out1_tmp[n][2..2 + n_samples_out_dec].fill(0);
+                self.samples_out1_tmp[n][2..2 + n_samples_out_dec].fill(0);
             }
             self.channel_state[n].n_frames_decoded += 1;
         }
 
         let fs_khz = self.channel_state[0].fs_khz;
         if control.n_channels_api == 2 && control.n_channels_internal == 2 {
-            let (s0, s1) = samples_out1_tmp.split_at_mut(1);
+            let (s0, s1) = self.samples_out1_tmp.split_at_mut(1);
             stereo_ms_to_lr(
                 &mut self.stereo,
                 &mut s0[0],
@@ -515,10 +530,10 @@ impl SilkDecoder {
                 n_samples_out_dec,
             );
         } else {
-            samples_out1_tmp[0][..2].copy_from_slice(&self.stereo.s_mid);
+            self.samples_out1_tmp[0][..2].copy_from_slice(&self.stereo.s_mid);
             self.stereo
                 .s_mid
-                .copy_from_slice(&samples_out1_tmp[0][n_samples_out_dec..n_samples_out_dec + 2]);
+                .copy_from_slice(&self.samples_out1_tmp[0][n_samples_out_dec..n_samples_out_dec + 2]);
         }
 
         let n_samples_out = (n_samples_out_dec * control.api_sample_rate) / (fs_khz * 1000);
@@ -526,39 +541,42 @@ impl SilkDecoder {
             return Err(Error::BufferTooSmall);
         }
 
-        let mut samples_out2_tmp = [0i16; MAX_API_FS_KHZ * MAX_FRAME_LENGTH_MS];
         let min_ch = control.n_channels_api.min(control.n_channels_internal);
-        for n in 0..min_ch {
-            if control.n_channels_api == 2 {
+        if control.n_channels_api == 2 {
+            for n in 0..min_ch {
                 self.channel_state[n].resampler.resample(
-                    &mut samples_out2_tmp[..n_samples_out],
-                    &samples_out1_tmp[n][1..1 + n_samples_out_dec],
-                );
-                for i in 0..n_samples_out {
-                    samples_out[n + 2 * i] = samples_out2_tmp[i];
-                }
-            } else {
-                self.channel_state[n].resampler.resample(
-                    &mut samples_out[..n_samples_out],
-                    &samples_out1_tmp[n][1..1 + n_samples_out_dec],
+                    &mut self.samples_out2_tmp[n][..n_samples_out],
+                    &self.samples_out1_tmp[n][1..1 + n_samples_out_dec],
                 );
             }
-        }
-
-        if control.n_channels_api == 2 && control.n_channels_internal == 1 {
-            if stereo_to_mono {
+            if control.n_channels_internal == 2 {
+                crate::simd::interleave_stereo_i16(
+                    &self.samples_out2_tmp[0][..n_samples_out],
+                    &self.samples_out2_tmp[1][..n_samples_out],
+                    &mut samples_out[..n_samples_out * 2],
+                );
+            } else if stereo_to_mono {
                 self.channel_state[1].resampler.resample(
-                    &mut samples_out2_tmp[..n_samples_out],
-                    &samples_out1_tmp[0][1..1 + n_samples_out_dec],
+                    &mut self.samples_out2_tmp[1][..n_samples_out],
+                    &self.samples_out1_tmp[0][1..1 + n_samples_out_dec],
                 );
-                for i in 0..n_samples_out {
-                    samples_out[1 + 2 * i] = samples_out2_tmp[i];
-                }
+                crate::simd::interleave_stereo_i16(
+                    &self.samples_out2_tmp[0][..n_samples_out],
+                    &self.samples_out2_tmp[1][..n_samples_out],
+                    &mut samples_out[..n_samples_out * 2],
+                );
             } else {
-                for i in 0..n_samples_out {
-                    samples_out[1 + 2 * i] = samples_out[2 * i];
-                }
+                crate::simd::interleave_stereo_i16(
+                    &self.samples_out2_tmp[0][..n_samples_out],
+                    &self.samples_out2_tmp[0][..n_samples_out],
+                    &mut samples_out[..n_samples_out * 2],
+                );
             }
+        } else {
+            self.channel_state[0].resampler.resample(
+                &mut samples_out[..n_samples_out],
+                &self.samples_out1_tmp[0][1..1 + n_samples_out_dec],
+            );
         }
 
         // Export pitch lag measured at 48 kHz.
@@ -642,33 +660,25 @@ fn stereo_ms_to_lr(
         x2[n + 1] = sat16(rshift_round(sum, 8));
     }
 
-    pred0_q13 = pred_q13[0];
-    pred1_q13 = pred_q13[1];
-    for n in interp_len..frame_length {
-        let mid_sum = (x1[n] as i32) + (x1[n + 2] as i32) + ((x1[n + 1] as i32) << 1);
-        let sum = ((mid_sum as u32) << 9) as i32;
-        let sum = smlawb((x2[n + 1] as i32) << 8, sum, pred0_q13);
-        let sum = smlawb(sum, (x1[n + 1] as i32) << 11, pred1_q13);
-        x2[n + 1] = sat16(rshift_round(sum, 8));
-    }
+    crate::simd::silk_stereo_ms_to_lr_body(x1, x2, interp_len, frame_length, pred_q13[0], pred_q13[1]);
 
     state.pred_prev_q13[0] = pred_q13[0] as i16;
     state.pred_prev_q13[1] = pred_q13[1] as i16;
 
-    for n in 0..frame_length {
-        let sum = (x1[n + 1] as i32) + (x2[n + 1] as i32);
-        let diff = (x1[n + 1] as i32) - (x2[n + 1] as i32);
-        x1[n + 1] = sat16(sum);
-        x2[n + 1] = sat16(diff);
-    }
+    crate::simd::silk_stereo_ms_to_lr_sat16(&mut x1[1..1 + frame_length], &mut x2[1..1 + frame_length]);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn decode_frame(
     dec: &mut SilkChannelState,
     rd: Option<&mut RangeDecoder<'_>>,
     p_out: &mut [i16],
     lost_flag: i32,
     cond_coding: i32,
+    pulses: &mut [i32; MAX_FRAME_LENGTH],
+    s_ltp: &mut [i16; MAX_FRAME_LENGTH],
+    s_ltp_q15: &mut [i32; 2 * MAX_FRAME_LENGTH],
+    res_q14: &mut [i32; MAX_SUB_FRAME_LENGTH],
 ) -> Result<usize> {
     let mut ctrl = SilkDecoderControl::default();
     let l = dec.frame_length;
@@ -676,7 +686,6 @@ fn decode_frame(
 
     if lost_flag == FLAG_DECODE_NORMAL || (lost_flag == FLAG_DECODE_LBRR && dec.lbrr_flags[dec.n_frames_decoded] == 1) {
         let rd = rd.ok_or(Error::InvalidPacket)?;
-        let mut pulses = [0i32; MAX_FRAME_LENGTH];
 
         decode_indices(
             dec,
@@ -687,13 +696,13 @@ fn decode_frame(
         );
         decode_pulses(
             rd,
-            &mut pulses,
+            pulses,
             dec.indices.signal_type,
             dec.indices.quant_offset_type,
             dec.frame_length,
         );
         decode_parameters(dec, &mut ctrl, cond_coding);
-        decode_core(dec, &mut ctrl, p_out, &pulses);
+        decode_core(dec, &mut ctrl, p_out, pulses, s_ltp, s_ltp_q15, res_q14);
         silk_plc(dec, &mut ctrl, p_out, false);
 
         dec.loss_cnt = 0;
@@ -803,55 +812,57 @@ fn decode_indices(
     dec.indices.seed = rd.dec_icdf(&UNIFORM4_ICDF, 8) as i8;
 }
 
-#[inline]
+#[inline(always)]
 fn decode_split(rd: &mut RangeDecoder<'_>, p: i32, shell_table: &[u8; 152]) -> (i32, i32) {
-    if p > 0 {
+    if p <= 0 {
+        (0, 0)
+    } else if p == 1 {
+        let child1 = rd.dec_bit_prob(shell_table[0]) as i32;
+        (child1, 1 - child1)
+    } else {
         let offs = SHELL_CODE_TABLE_OFFSETS[p as usize] as usize;
         let child1 = rd.dec_icdf(&shell_table[offs..], 8) as i32;
         (child1, p - child1)
-    } else {
-        (0, 0)
     }
 }
 
+#[inline(always)]
+fn decode_leaf4(dst: &mut [i32], rd: &mut RangeDecoder<'_>, p2: i32) {
+    if p2 == 0 {
+        dst[0] = 0;
+        dst[1] = 0;
+        dst[2] = 0;
+        dst[3] = 0;
+        return;
+    }
+    let (p1_0, p1_1) = decode_split(rd, p2, &SHELL_CODE_TABLE1);
+    let (a, b) = decode_split(rd, p1_0, &SHELL_CODE_TABLE0);
+    dst[0] = a;
+    dst[1] = b;
+    let (c, d) = decode_split(rd, p1_1, &SHELL_CODE_TABLE0);
+    dst[2] = c;
+    dst[3] = d;
+}
+
 fn shell_decoder(pulses0: &mut [i32], rd: &mut RangeDecoder<'_>, pulses4: i32) {
+    let pulses0 = &mut pulses0[..16];
     let (p3_0, p3_1) = decode_split(rd, pulses4, &SHELL_CODE_TABLE3);
 
-    let (p2_0, p2_1) = decode_split(rd, p3_0, &SHELL_CODE_TABLE2);
+    if p3_0 == 0 {
+        pulses0[0..8].fill(0);
+    } else {
+        let (p2_0, p2_1) = decode_split(rd, p3_0, &SHELL_CODE_TABLE2);
+        decode_leaf4(&mut pulses0[0..4], rd, p2_0);
+        decode_leaf4(&mut pulses0[4..8], rd, p2_1);
+    }
 
-    let (p1_0, p1_1) = decode_split(rd, p2_0, &SHELL_CODE_TABLE1);
-    let (a, b) = decode_split(rd, p1_0, &SHELL_CODE_TABLE0);
-    pulses0[0] = a;
-    pulses0[1] = b;
-    let (a, b) = decode_split(rd, p1_1, &SHELL_CODE_TABLE0);
-    pulses0[2] = a;
-    pulses0[3] = b;
-
-    let (p1_2, p1_3) = decode_split(rd, p2_1, &SHELL_CODE_TABLE1);
-    let (a, b) = decode_split(rd, p1_2, &SHELL_CODE_TABLE0);
-    pulses0[4] = a;
-    pulses0[5] = b;
-    let (a, b) = decode_split(rd, p1_3, &SHELL_CODE_TABLE0);
-    pulses0[6] = a;
-    pulses0[7] = b;
-
-    let (p2_2, p2_3) = decode_split(rd, p3_1, &SHELL_CODE_TABLE2);
-
-    let (p1_4, p1_5) = decode_split(rd, p2_2, &SHELL_CODE_TABLE1);
-    let (a, b) = decode_split(rd, p1_4, &SHELL_CODE_TABLE0);
-    pulses0[8] = a;
-    pulses0[9] = b;
-    let (a, b) = decode_split(rd, p1_5, &SHELL_CODE_TABLE0);
-    pulses0[10] = a;
-    pulses0[11] = b;
-
-    let (p1_6, p1_7) = decode_split(rd, p2_3, &SHELL_CODE_TABLE1);
-    let (a, b) = decode_split(rd, p1_6, &SHELL_CODE_TABLE0);
-    pulses0[12] = a;
-    pulses0[13] = b;
-    let (a, b) = decode_split(rd, p1_7, &SHELL_CODE_TABLE0);
-    pulses0[14] = a;
-    pulses0[15] = b;
+    if p3_1 == 0 {
+        pulses0[8..16].fill(0);
+    } else {
+        let (p2_2, p2_3) = decode_split(rd, p3_1, &SHELL_CODE_TABLE2);
+        decode_leaf4(&mut pulses0[8..12], rd, p2_2);
+        decode_leaf4(&mut pulses0[12..16], rd, p2_3);
+    }
 }
 
 fn decode_signs(
@@ -865,15 +876,14 @@ fn decode_signs(
     let base = 7 * (quant_offset_type + (signal_type << 1)) as usize;
     let icdf_ptr = &SIGN_ICDF[base..];
     let n_blocks = (length + SHELL_CODEC_FRAME_LENGTH / 2) >> LOG2_SHELL_CODEC_FRAME_LENGTH;
-    let mut icdf = [0u8; 2];
 
     for (i, &p) in sum_pulses.iter().take(n_blocks).enumerate() {
         if p > 0 {
-            icdf[0] = icdf_ptr[(p & 0x1F).min(6) as usize];
+            let p0 = icdf_ptr[(p & 0x1F).min(6) as usize];
             let block = &mut pulses[i * SHELL_CODEC_FRAME_LENGTH..(i + 1) * SHELL_CODEC_FRAME_LENGTH];
             for q in block.iter_mut() {
                 if *q > 0 {
-                    let sign_bit = rd.dec_icdf(&icdf, 8) as i32;
+                    let sign_bit = rd.dec_bit_prob(p0) as i32;
                     *q *= (sign_bit << 1) - 1;
                 }
             }
@@ -925,7 +935,7 @@ fn decode_pulses(
             for q in &mut pulses[off..off + SHELL_CODEC_FRAME_LENGTH] {
                 let mut abs_q = *q;
                 for _ in 0..n_ls {
-                    abs_q = (abs_q << 1) + rd.dec_icdf(&LSB_ICDF, 8) as i32;
+                    abs_q = (abs_q << 1) + rd.dec_bit_prob(LSB_ICDF[0]) as i32;
                 }
                 *q = abs_q;
             }
@@ -1056,6 +1066,9 @@ fn decode_core(
     ctrl: &mut SilkDecoderControl,
     xq: &mut [i16],
     pulses: &[i32; MAX_FRAME_LENGTH],
+    s_ltp: &mut [i16; MAX_FRAME_LENGTH],
+    s_ltp_q15: &mut [i32; 2 * MAX_FRAME_LENGTH],
+    res_q14: &mut [i32; MAX_SUB_FRAME_LENGTH],
 ) {
     let offset_q10 = QUANTIZATION_OFFSETS_Q10[(dec.indices.signal_type >> 1) as usize]
         [dec.indices.quant_offset_type as usize] as i32;
@@ -1082,10 +1095,10 @@ fn decode_core(
     let mut s_lpc_q14 = [0i32; MAX_SUB_FRAME_LENGTH + MAX_LPC_ORDER];
     s_lpc_q14[..MAX_LPC_ORDER].copy_from_slice(&dec.s_lpc_q14_buf);
 
-    let mut s_ltp = [0i16; MAX_FRAME_LENGTH];
-    let mut s_ltp_q15 = [0i32; 2 * MAX_FRAME_LENGTH];
     let mut s_ltp_buf_idx = dec.ltp_mem_length;
     let mut lag = 0usize;
+    let subfr_len = dec.subfr_length;
+    let lpc_order = dec.lpc_order;
 
     for k in 0..dec.nb_subfr {
         let a_q12 = ctrl.pred_coef_q12[k >> 1];
@@ -1094,7 +1107,6 @@ fn decode_core(
 
         let mut signal_type = dec.indices.signal_type;
         let gain_q10 = ctrl.gains_q16[k] >> 6;
-        let mut inv_gain_q31 = inverse32_var_q(ctrl.gains_q16[k], 47);
 
         let gain_adj_q16 = if ctrl.gains_q16[k] != dec.prev_gain_q16 {
             let adj = div32_var_q(dec.prev_gain_q16, ctrl.gains_q16[k], 16);
@@ -1123,18 +1135,19 @@ fn decode_core(
         if signal_type == TYPE_VOICED {
             lag = ctrl.pitch_l[k] as usize;
             if k == 0 || (k == 2 && nlsf_interp_flag) {
-                let start_idx = dec.ltp_mem_length - lag - dec.lpc_order - LTP_ORDER / 2;
+                let mut inv_gain_q31 = inverse32_var_q(ctrl.gains_q16[k], 47);
+                let start_idx = dec.ltp_mem_length - lag - lpc_order - LTP_ORDER / 2;
                 if k == 2 {
-                    dec.out_buf[dec.ltp_mem_length..dec.ltp_mem_length + 2 * dec.subfr_length]
-                        .copy_from_slice(&xq[..2 * dec.subfr_length]);
+                    dec.out_buf[dec.ltp_mem_length..dec.ltp_mem_length + 2 * subfr_len]
+                        .copy_from_slice(&xq[..2 * subfr_len]);
                 }
-                let out_off = start_idx + k * dec.subfr_length;
+                let out_off = start_idx + k * subfr_len;
                 lpc_analysis_filter(
                     &mut s_ltp[start_idx..dec.ltp_mem_length],
                     &dec.out_buf[out_off..out_off + (dec.ltp_mem_length - start_idx)],
                     &a_q12,
                     dec.ltp_mem_length - start_idx,
-                    dec.lpc_order,
+                    lpc_order,
                 );
                 if k == 0 {
                     inv_gain_q31 = ((smulwb(inv_gain_q31, ctrl.ltp_scale_q14) as u32) << 2) as i32;
@@ -1149,55 +1162,46 @@ fn decode_core(
             }
         }
 
-        let exc_base = k * dec.subfr_length;
-        let mut res_q14 = [0i32; MAX_SUB_FRAME_LENGTH];
-        if signal_type == TYPE_VOICED {
+        let exc_base = k * subfr_len;
+        let res_slice: &[i32] = if signal_type == TYPE_VOICED {
             let pred_base = s_ltp_buf_idx - lag + LTP_ORDER / 2;
-            for (i, res_slot) in res_q14.iter_mut().enumerate().take(dec.subfr_length) {
-                let pred_lag_idx = pred_base + i;
-                let mut ltp_pred_q13 = 2i32;
-                ltp_pred_q13 = smlawb(ltp_pred_q13, s_ltp_q15[pred_lag_idx], b_q14[0] as i32);
-                ltp_pred_q13 = smlawb(ltp_pred_q13, s_ltp_q15[pred_lag_idx - 1], b_q14[1] as i32);
-                ltp_pred_q13 = smlawb(ltp_pred_q13, s_ltp_q15[pred_lag_idx - 2], b_q14[2] as i32);
-                ltp_pred_q13 = smlawb(ltp_pred_q13, s_ltp_q15[pred_lag_idx - 3], b_q14[3] as i32);
-                ltp_pred_q13 = smlawb(ltp_pred_q13, s_ltp_q15[pred_lag_idx - 4], b_q14[4] as i32);
+            let b0 = b_q14[0] as i32;
+            let b1 = b_q14[1] as i32;
+            let b2 = b_q14[2] as i32;
+            let b3 = b_q14[3] as i32;
+            let b4 = b_q14[4] as i32;
+            for (i, res_slot) in res_q14.iter_mut().enumerate().take(subfr_len) {
+                let p = pred_base + i;
+                let t0 = smulwb(s_ltp_q15[p], b0).wrapping_add(smulwb(s_ltp_q15[p - 1], b1));
+                let t1 = smulwb(s_ltp_q15[p - 2], b2).wrapping_add(smulwb(s_ltp_q15[p - 3], b3));
+                let ltp_pred_q13 = 2i32
+                    .wrapping_add(t0)
+                    .wrapping_add(t1)
+                    .wrapping_add(smulwb(s_ltp_q15[p - 4], b4));
 
-                *res_slot = dec.exc_q14[exc_base + i].wrapping_add(((ltp_pred_q13 as u32) << 1) as i32);
-                s_ltp_q15[s_ltp_buf_idx] = ((*res_slot as u32) << 1) as i32;
+                let r = dec.exc_q14[exc_base + i].wrapping_add(((ltp_pred_q13 as u32) << 1) as i32);
+                *res_slot = r;
+                s_ltp_q15[s_ltp_buf_idx] = ((r as u32) << 1) as i32;
                 s_ltp_buf_idx += 1;
             }
+            &res_q14[..subfr_len]
         } else {
-            res_q14[..dec.subfr_length].copy_from_slice(&dec.exc_q14[exc_base..exc_base + dec.subfr_length]);
+            &dec.exc_q14[exc_base..exc_base + subfr_len]
+        };
+
+        if lpc_order == 16 {
+            crate::simd::silk_lpc_synth_order16(&mut s_lpc_q14, res_slice, &a_q12);
+        } else {
+            crate::simd::silk_lpc_synth_order10(&mut s_lpc_q14, res_slice, &a_q12);
         }
 
-        let pxq = &mut xq[exc_base..exc_base + dec.subfr_length];
-        for i in 0..dec.subfr_length {
-            let p = MAX_LPC_ORDER + i;
-            let mut lpc_pred_q10 = (dec.lpc_order >> 1) as i32;
-            lpc_pred_q10 = smlawb(lpc_pred_q10, s_lpc_q14[p - 1], a_q12[0] as i32);
-            lpc_pred_q10 = smlawb(lpc_pred_q10, s_lpc_q14[p - 2], a_q12[1] as i32);
-            lpc_pred_q10 = smlawb(lpc_pred_q10, s_lpc_q14[p - 3], a_q12[2] as i32);
-            lpc_pred_q10 = smlawb(lpc_pred_q10, s_lpc_q14[p - 4], a_q12[3] as i32);
-            lpc_pred_q10 = smlawb(lpc_pred_q10, s_lpc_q14[p - 5], a_q12[4] as i32);
-            lpc_pred_q10 = smlawb(lpc_pred_q10, s_lpc_q14[p - 6], a_q12[5] as i32);
-            lpc_pred_q10 = smlawb(lpc_pred_q10, s_lpc_q14[p - 7], a_q12[6] as i32);
-            lpc_pred_q10 = smlawb(lpc_pred_q10, s_lpc_q14[p - 8], a_q12[7] as i32);
-            lpc_pred_q10 = smlawb(lpc_pred_q10, s_lpc_q14[p - 9], a_q12[8] as i32);
-            lpc_pred_q10 = smlawb(lpc_pred_q10, s_lpc_q14[p - 10], a_q12[9] as i32);
-            if dec.lpc_order == 16 {
-                lpc_pred_q10 = smlawb(lpc_pred_q10, s_lpc_q14[p - 11], a_q12[10] as i32);
-                lpc_pred_q10 = smlawb(lpc_pred_q10, s_lpc_q14[p - 12], a_q12[11] as i32);
-                lpc_pred_q10 = smlawb(lpc_pred_q10, s_lpc_q14[p - 13], a_q12[12] as i32);
-                lpc_pred_q10 = smlawb(lpc_pred_q10, s_lpc_q14[p - 14], a_q12[13] as i32);
-                lpc_pred_q10 = smlawb(lpc_pred_q10, s_lpc_q14[p - 15], a_q12[14] as i32);
-                lpc_pred_q10 = smlawb(lpc_pred_q10, s_lpc_q14[p - 16], a_q12[15] as i32);
-            }
+        crate::simd::silk_pxq_gain_sat16(
+            &mut xq[exc_base..exc_base + subfr_len],
+            &s_lpc_q14[MAX_LPC_ORDER..MAX_LPC_ORDER + subfr_len],
+            gain_q10,
+        );
 
-            s_lpc_q14[p] = res_q14[i].wrapping_add(((lpc_pred_q10 as u32) << 4) as i32);
-            pxq[i] = sat16(rshift_round(smulww(s_lpc_q14[p], gain_q10), 8));
-        }
-
-        s_lpc_q14.copy_within(dec.subfr_length..dec.subfr_length + MAX_LPC_ORDER, 0);
+        s_lpc_q14.copy_within(subfr_len..subfr_len + MAX_LPC_ORDER, 0);
     }
 
     dec.s_lpc_q14_buf.copy_from_slice(&s_lpc_q14[..MAX_LPC_ORDER]);

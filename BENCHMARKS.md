@@ -397,6 +397,13 @@ the numbers and the reasoning.
 | Allocation-free scroll path (preallocated signatures, votes, probe buffers; pooled marks) | kept | `maybeEmitScroll` 779–2,097 → 2 allocations per tick (the SCROLL `Data`); timing unchanged | [entry](#allocation-free-scroll-ticks-2026-10-18) |
 | av1gpu's C++ as the Rust AV1 crate's test reference (`oracle` feature, differential tests) | retired 2026-11-17: snapshot tests | 64 tests, 184 hash families on the same seeds and cases; 5,947 lines of C++ and build script gone; `just test-rust` 140 → 65 s (one build, not two) | [entry](#the-rust-av1-crates-c-reference-retired-snapshot-tests-2026-11-17) |
 
+**System audio**
+
+| idea | verdict | key number | entry |
+|---|---|---|---|
+| `rust/opus` performance pass (`perf/rust-opus`: `const fn` 6.3 KiB CWRS ROM + `BITS2PULSES_TABLES`, exact `u128` `UDIV256_RECIP`, `dec_bit_prob`, `TELL_FRAC_CORRECTION`, shell zero-subtree short-circuit, reused MDCT/bands/PVQ/SILK scratch, 8,192-sample sliding `decode_mem`/`pre_buf`, 3 → 26 NEON/SSE2 kernels, zero-libm transcendental polynomials) | kept | paired M4 Pro (2,000 f) vs `main` (`1271ba0`) and `libopus 1.6.1`: CELT enc `35.13 → 18.26 µs` (**1.92× / −48.0 %**, **2.47×** faster than `libopus` `45.02 µs`), CELT dec `16.39 → 8.85 µs` (**1.85× / −46.0 %**, **1.30×** faster than `libopus` `11.48 µs`), SILK dec `15.74 → 10.17 µs` (**1.55× / −35.4 %**, **1.51×** faster than `libopus` `15.39 µs`, bit-exact `0.0`), Hybrid dec `34.19 → 18.84 µs` (**1.81× / −44.9 %**, **1.57×** faster than `libopus` `29.50 µs`); `glassact-bench audio --seed 255` identical; 0 / 2,535 `OPUS_GET_FINAL_RANGE` mismatches; `INV-7` green | [entry](#offline-opus-playout-under-seeded-loss-2026-12-12) |
+| Metal GPU offload for single-stream 48 kHz Opus encode or decode | not built (rejected) | Metal command-buffer submit + fence latency (40–250+ µs warm, higher from idle) is **2–28×** the entire CPU frame (`8.85–18.84 µs`), the 10 ms stereo PCM (`3.8 KB`) and codec state fit in L1D, and range coding / SILK LPC / IIR stages are serial; only multi-hundred-stream offline batching could benefit | [entry](#offline-opus-playout-under-seeded-loss-2026-12-12) |
+
 ## Removed bench commands
 
 Experiment commands leave `glassact-bench` once their question is
@@ -512,11 +519,13 @@ and virtual packet ages across all four playout rows (load averages
 each on identical pre-encoded streams, `OPUS_DECODE_BENCH_FILE` vs Homebrew
 `libopus 1.6.1`, load averages 12.59 / 7.93 / 6.14):
 
-| Stream | `rust/opus` NEON | `rust/opus` scalar | `libopus 1.6.1` |
+| Stream | `rust/opus` NEON | `rust/opus` scalar\* | `libopus 1.6.1` |
 |---|---:|---:|---:|
 | CELT 10 ms stereo FB 96 kbit/s CVBR | **16.05 µs/frame** (623× RT) | 17.30 µs/frame (578× RT) | 11.11 µs/frame (900× RT) |
 | SILK 20 ms stereo WB 32 kbit/s | **15.54 µs/frame** (1,287× RT) | 15.58 µs/frame (1,284× RT) | 15.00 µs/frame (1,334× RT) |
 | Hybrid 20 ms stereo FB 64 kbit/s | **33.62 µs/frame** (595× RT) | 33.07 µs/frame (605× RT) | 28.49 µs/frame (702× RT) |
+
+\* *Erratum (2026-12-13):* `rust/opus/Cargo.toml` has no `simd` feature flag (`simd.rs` gates strictly on `#[cfg(target_arch)]`), so the Stage 2 "`rust/opus` scalar" column above was a second NEON run rather than a scalar-only build.
 
 Oracle verification against `libopus 1.6.1` passed with 0 / 1,855
 `OPUS_GET_FINAL_RANGE` mismatches across 61 streams (40 SILK/Hybrid/mode-switch
@@ -524,6 +533,52 @@ Oracle verification against `libopus 1.6.1` passed with 0 / 1,855
 on all 23 SILK streams (including PLC, DTX/CNG, LBRR and channel switches),
 `99.4–126.5 dB` SNR on Hybrid/CELT/mode-switch streams, and 0 steady-state heap
 allocations across CELT, SILK, Hybrid and PLC (`INV-7`).
+
+**`rust/opus` algorithmic, scratch-reuse & SIMD optimization pass (`perf/rust-opus`, 2026-12-13).**
+Four coordinated packages across `rust/opus/src/` (zero wire changes, `std`-only
+Rust, `#![forbid(unsafe_code)]` outside `simd.rs` and `capi.rs`): (1) `const fn`
+packed 6.3 KiB CWRS ROM (`CWRS_TABLE_LEN = 1,619`) and `BITS2PULSES_TABLES`,
+exact `u128` `UDIV256_RECIP` division in `enc_uint`/`dec_uint`, `dec_bit_prob`,
+`TELL_FRAC_CORRECTION`, and shell zero-subtree short-circuiting; (2) reused
+MDCT/bands/PVQ/SILK scratch buffers, 8,192-sample sliding `decode_mem` and
+`pre_buf`, and removal of redundant clears and history copies; (3) expanding
+`simd.rs` from 3 to **26 audited NEON / SSE2 kernels** (11 CELT DSP, 7 KissFFT /
+MDCT / Hadamard, and 8 bit-exact SILK integer kernels, with balanced-tree /
+unrolled scalar fallbacks on `x86_64` for the 3 `smulwb` kernels that baseline
+SSE2 lacks); and (4) zero-`libm` full-precision polynomials (`≤ 3e-7`) for
+`celt_log2`, `celt_exp2`, `celt_cos_norm`, and quadrant-1 `atan2`.
+
+Paired M4 Pro standalone benchmarks (2,000 frames per stream, `OPUS_BENCH=1` and
+`OPUS_DECODE_BENCH_FILE` vs `main` `1271ba0` and Homebrew `libopus 1.6.1`; load
+averages: `main` CELT enc 5.82 / 5.04 / 4.59, `perf/rust-opus` enc
+5.32 / 4.96 / 4.57, `libopus` enc 6.34 / 5.11 / 4.61; decode runs
+4.61 / 4.50 / 4.36):
+
+| Workload (2,000 frames) | `main` (`1271ba0`) | `perf/rust-opus` | vs `main` | `libopus 1.6.1` | vs `libopus` |
+|---|---:|---:|---:|---:|---:|
+| CELT enc 10 ms stereo FB 96 kbit/s CVBR | 35.13 µs (284.6× RT) | **18.26 µs (547.7× RT)** | **1.92× (−48.0 %)** | 45.02 µs (222.1× RT) | **2.47× faster** |
+| CELT dec 10 ms stereo FB 96 kbit/s CVBR | 16.39 µs (610.0× RT) | **8.85 µs (1,129.7× RT)** | **1.85× (−46.0 %)** | 11.48 µs (871.2× RT) | **1.30× faster** |
+| SILK dec 20 ms stereo WB 32 kbit/s (bit-exact) | 15.74 µs (1,270.8× RT) | **10.17 µs (1,966.0× RT)** | **1.55× (−35.4 %)** | 15.39 µs (1,299.6× RT) | **1.51× faster** |
+| Hybrid dec 20 ms stereo FB 64 kbit/s | 34.19 µs (585.0× RT) | **18.84 µs (1,061.7× RT)** | **1.81× (−44.9 %)** | 29.50 µs (678.0× RT) | **1.57× faster** |
+
+Replaying release `glassact-bench audio --seed 255` reproduced `main`
+identically: 120,119 tone payload bytes (130,119 framed), 20 tail packets
+carrying 177 payload bytes, zero idle packets, and identical counts and virtual
+packet ages across all four playout rows (load averages 6.49 / 5.52 / 4.85).
+All three `libopus 1.6.1` oracles passed on both `aarch64` and `x86_64` with
+0 / 1,190 SILK+Hybrid range mismatches (all 23 SILK streams bit-exact
+`999.00 dB`, `max_err = 0.0`, worst non-PLC `113.43 dB`), 0 / 665 CELT decoder
+range mismatches (worst `99.37 dB`), 0 / 680 CELT encoder range mismatches with
+exact SNR parity, and 0 steady-state heap allocations (`INV-7`).
+
+**Rejected GPU (Metal) offload for single-stream Opus.** Offloading single-stream
+48 kHz Opus encode or decode to Metal was evaluated and rejected: warm command-buffer
+submission plus fence synchronization takes 40–250+ µs (and higher when waking an
+idle GPU between 10 ms packets), which is **2–28×** slower than the entire CPU
+frame (`8.85–18.84 µs`), the 10 ms stereo working set (3.8 KB PCM + codec state)
+stays resident in L1D, and range coding, SILK AR LPC synthesis, and IIR filters
+are inherently serial. GPU offload would only pay off for multi-hundred-stream
+offline batching, which does not apply to live screen-sharing audio.
 
 **Rejected output path.** In the separate offline mixer test
 `offlineCaptureThroughPlaybackWithOneLostBlock`, the middle of three

@@ -3,10 +3,10 @@
 
 #![forbid(unsafe_code)]
 
-use crate::bands::{anti_collapse, denormalise_bands, quant_all_bands};
+use crate::bands::{BandsScratch, anti_collapse, denormalise_bands_range, quant_all_bands_with_scratch};
 use crate::entcode::{BITRES, EntropyCoder, RangeDecoder};
 use crate::math::celt_lcg_rand;
-use crate::mdct::compute_inv_mdcts;
+use crate::mdct::{MdctScratch, MdctTables, compute_inv_mdcts_with_scratch, mdct_tables};
 use crate::packet::{CeltFrameSize, Mode, parse_packet};
 use crate::pitch::{
     celt_fir_in_place, celt_iir_in_place, comb_filter_fir, comb_filter_iir, compute_plc_lpc, pitch_downsample,
@@ -20,6 +20,8 @@ use crate::tables::{
 };
 use crate::vq::renormalise_vector;
 use crate::{Error, Result};
+
+const DECODE_STORAGE_SIZE: usize = 8192;
 
 /// Reusable 48 kHz RFC 6716 CELT decoder with built-in PLC and zero per-frame allocations.
 pub struct CeltDecoder {
@@ -43,7 +45,9 @@ pub struct CeltDecoder {
     postfilter_tapset_old: usize,
 
     preemph_mem_d: [f32; 2],
-    decode_mem: [[f32; DECODE_BUFFER_SIZE]; 2],
+    /// Sliding decode history (`decode_mem[c][decode_pos - DECODE_BUFFER_SIZE .. decode_pos]` is current history).
+    decode_mem: [[f32; DECODE_STORAGE_SIZE]; 2],
+    decode_pos: usize,
     overlap_mem: [[f32; OVERLAP]; 2],
     lpc: [[f32; LPC_ORDER]; 2],
 
@@ -52,7 +56,10 @@ pub struct CeltDecoder {
     old_log_e2: [f32; 2 * NB_EBANDS],
     background_log_e: [f32; 2 * NB_EBANDS],
 
-    // Reusable per-frame scratch buffers (zero heap churn in steady state, INV-7).
+    // Cached static tables & reusable per-frame scratch (zero heap churn or stack zeroing, INV-7).
+    mdct_tables: &'static MdctTables,
+    mdct_scratch: MdctScratch,
+    bands_scratch: BandsScratch,
     freq: [f32; 2 * 960],
     x_norm: [f32; 2 * 960],
     band_e: [f32; 2 * NB_EBANDS],
@@ -82,13 +89,17 @@ impl CeltDecoder {
             postfilter_tapset: 0,
             postfilter_tapset_old: 0,
             preemph_mem_d: [0.0; 2],
-            decode_mem: [[0.0; DECODE_BUFFER_SIZE]; 2],
+            decode_mem: [[0.0; DECODE_STORAGE_SIZE]; 2],
+            decode_pos: DECODE_BUFFER_SIZE,
             overlap_mem: [[0.0; OVERLAP]; 2],
             lpc: [[0.0; LPC_ORDER]; 2],
             old_band_e: [0.0; 2 * NB_EBANDS],
             old_log_e: [-28.0; 2 * NB_EBANDS],
             old_log_e2: [-28.0; 2 * NB_EBANDS],
             background_log_e: [0.0; 2 * NB_EBANDS],
+            mdct_tables: mdct_tables(),
+            mdct_scratch: MdctScratch::default(),
+            bands_scratch: BandsScratch::default(),
             freq: [0.0; 2 * 960],
             x_norm: [0.0; 2 * 960],
             band_e: [0.0; 2 * NB_EBANDS],
@@ -112,13 +123,28 @@ impl CeltDecoder {
         self.postfilter_tapset = 0;
         self.postfilter_tapset_old = 0;
         self.preemph_mem_d = [0.0; 2];
-        self.decode_mem = [[0.0; DECODE_BUFFER_SIZE]; 2];
+        for mem in &mut self.decode_mem {
+            mem[..DECODE_BUFFER_SIZE].fill(0.0);
+        }
+        self.decode_pos = DECODE_BUFFER_SIZE;
         self.overlap_mem = [[0.0; OVERLAP]; 2];
         self.lpc = [[0.0; LPC_ORDER]; 2];
         self.old_band_e = [0.0; 2 * NB_EBANDS];
         self.old_log_e = [-28.0; 2 * NB_EBANDS];
         self.old_log_e2 = [-28.0; 2 * NB_EBANDS];
         self.background_log_e = [0.0; 2 * NB_EBANDS];
+    }
+
+    /// Compacts `decode_mem` back to `[0..DECODE_BUFFER_SIZE]` so rare PLC code sees canonical layout.
+    #[inline]
+    fn compact_decode_mem_to_origin(&mut self) {
+        if self.decode_pos != DECODE_BUFFER_SIZE {
+            let src = self.decode_pos - DECODE_BUFFER_SIZE;
+            for mem in self.decode_mem.iter_mut().take(self.channels) {
+                mem.copy_within(src..self.decode_pos, 0);
+            }
+            self.decode_pos = DECODE_BUFFER_SIZE;
+        }
     }
 
     #[inline]
@@ -433,7 +459,7 @@ impl CeltDecoder {
             let (x0, x1) = self.x_norm.split_at_mut(n);
             let y_opt = if c_stream == 2 { Some(&mut x1[..n]) } else { None };
             let mut ec = EntropyCoder::Decode(dec);
-            quant_all_bands(
+            quant_all_bands_with_scratch(
                 self.start,
                 self.end,
                 &mut x0[..n],
@@ -454,6 +480,7 @@ impl CeltDecoder {
                 &mut self.rng,
                 true,
                 cc == 1 && c_stream == 2,
+                &mut self.bands_scratch,
             );
         }
 
@@ -500,16 +527,27 @@ impl CeltDecoder {
             }
         }
 
-        denormalise_bands(&self.x_norm, &mut self.freq, &self.band_e, eff_end, c_stream, m);
+        denormalise_bands_range(
+            &self.x_norm,
+            &mut self.freq,
+            &self.band_e,
+            self.start,
+            eff_end,
+            c_stream,
+            m,
+        );
 
-        for mem in self.decode_mem.iter_mut().take(cc) {
-            mem.copy_within(n..DECODE_BUFFER_SIZE, 0);
+        // Advance sliding decode history cursor; compact only once per ~13 frames instead of every frame.
+        if self.decode_pos + n > DECODE_STORAGE_SIZE {
+            let keep = DECODE_BUFFER_SIZE - n;
+            let src = self.decode_pos - keep;
+            for mem in self.decode_mem.iter_mut().take(cc) {
+                mem.copy_within(src..self.decode_pos, 0);
+            }
+            self.decode_pos = keep;
         }
-
-        for c in 0..c_stream {
-            self.freq[c * n..c * n + m * EBANDS[self.start]].fill(0.0);
-            self.freq[c * n + m * EBANDS[eff_end]..c * n + n].fill(0.0);
-        }
+        let syn_start = self.decode_pos;
+        self.decode_pos += n;
 
         if cc == 2 && c_stream == 1 {
             let (f0, f1) = self.freq.split_at_mut(n);
@@ -520,16 +558,36 @@ impl CeltDecoder {
             }
         }
 
-        // Inverse MDCT into tail of `decode_mem[c][DECODE_BUFFER_SIZE - N .. DECODE_BUFFER_SIZE]`.
-        let syn_start = DECODE_BUFFER_SIZE - n;
+        // Inverse MDCT into `decode_mem[c][syn_start .. syn_start + n]`.
         {
             let (d0, d1) = self.decode_mem.split_at_mut(1);
             if cc == 1 {
-                let mut outs: [&mut [f32]; 1] = [&mut d0[0][syn_start..]];
-                compute_inv_mdcts(short_blocks, &self.freq, &mut outs, &mut self.overlap_mem, 1, lm);
+                let mut outs: [&mut [f32]; 1] = [&mut d0[0][syn_start..syn_start + n]];
+                compute_inv_mdcts_with_scratch(
+                    short_blocks,
+                    &self.freq,
+                    &mut outs,
+                    &mut self.overlap_mem,
+                    1,
+                    lm,
+                    self.mdct_tables,
+                    &mut self.mdct_scratch,
+                );
             } else {
-                let mut outs: [&mut [f32]; 2] = [&mut d0[0][syn_start..], &mut d1[0][syn_start..]];
-                compute_inv_mdcts(short_blocks, &self.freq, &mut outs, &mut self.overlap_mem, 2, lm);
+                let mut outs: [&mut [f32]; 2] = [
+                    &mut d0[0][syn_start..syn_start + n],
+                    &mut d1[0][syn_start..syn_start + n],
+                ];
+                compute_inv_mdcts_with_scratch(
+                    short_blocks,
+                    &self.freq,
+                    &mut outs,
+                    &mut self.overlap_mem,
+                    2,
+                    lm,
+                    self.mdct_tables,
+                    &mut self.mdct_scratch,
+                );
             }
         }
 
@@ -622,6 +680,7 @@ impl CeltDecoder {
 
     /// CELT Packet Loss Concealment (`celt_decode_lost`, RFC 6716 §4.4).
     fn decode_lost_frame(&mut self, pcm: &mut [f32], frame_size: CeltFrameSize) -> Result<usize> {
+        self.compact_decode_mem_to_origin();
         let lm = frame_size.lm();
         let m = 1usize << lm;
         let n = SHORT_MDCT_SIZE << lm;
@@ -662,30 +721,56 @@ impl CeltDecoder {
             }
             self.rng = seed;
 
-            denormalise_bands(&self.x_norm, &mut self.freq, &self.band_e, NB_EBANDS, cc, m);
-            for c in 0..cc {
-                self.freq[c * n..c * n + (EBANDS[self.start] << lm)].fill(0.0);
-                self.freq[c * n + (EBANDS[eff_end] << lm)..c * n + n].fill(0.0);
-            }
+            denormalise_bands_range(&self.x_norm, &mut self.freq, &self.band_e, self.start, eff_end, cc, m);
             // Shift history buffer so `out_syn` writes into tail.
             for mem in self.decode_mem.iter_mut().take(cc) {
                 mem.copy_within(n..DECODE_BUFFER_SIZE, 0);
             }
             let (d0, d1) = self.decode_mem.split_at_mut(1);
             if cc == 1 {
-                let mut outs: [&mut [f32]; 1] = [&mut d0[0][syn_start..]];
-                compute_inv_mdcts(0, &self.freq, &mut outs, &mut self.overlap_mem, 1, lm);
+                let mut outs: [&mut [f32]; 1] = [&mut d0[0][syn_start..syn_start + n]];
+                compute_inv_mdcts_with_scratch(
+                    0,
+                    &self.freq,
+                    &mut outs,
+                    &mut self.overlap_mem,
+                    1,
+                    lm,
+                    self.mdct_tables,
+                    &mut self.mdct_scratch,
+                );
             } else {
-                let mut outs: [&mut [f32]; 2] = [&mut d0[0][syn_start..], &mut d1[0][syn_start..]];
-                compute_inv_mdcts(0, &self.freq, &mut outs, &mut self.overlap_mem, 2, lm);
+                let mut outs: [&mut [f32]; 2] = [
+                    &mut d0[0][syn_start..syn_start + n],
+                    &mut d1[0][syn_start..syn_start + n],
+                ];
+                compute_inv_mdcts_with_scratch(
+                    0,
+                    &self.freq,
+                    &mut outs,
+                    &mut self.overlap_mem,
+                    2,
+                    lm,
+                    self.mdct_tables,
+                    &mut self.mdct_scratch,
+                );
             }
         } else {
             // Pitch + LPC based PLC with TDAC blending.
             let (pitch_index, fade) = if self.loss_count == 0 {
                 let mut pitch_buf = [0.0f32; DECODE_BUFFER_SIZE >> 1];
                 let poffset = 720usize;
-                let ch1 = if cc == 2 { Some(&self.decode_mem[1][..]) } else { None };
-                pitch_downsample(&self.decode_mem[0], ch1, &mut pitch_buf, DECODE_BUFFER_SIZE);
+                let ch1 = if cc == 2 {
+                    Some(&self.decode_mem[1][..DECODE_BUFFER_SIZE])
+                } else {
+                    None
+                };
+                pitch_downsample(
+                    &self.decode_mem[0][..DECODE_BUFFER_SIZE],
+                    ch1,
+                    &mut pitch_buf,
+                    DECODE_BUFFER_SIZE,
+                );
                 let found = pitch_search(
                     &pitch_buf[poffset >> 1..],
                     &pitch_buf,
@@ -767,7 +852,7 @@ impl CeltDecoder {
                 // Combine `decode_mem[c]` + `overlap_mem[c]` temporarily to apply postfilter to previous overlap,
                 // shift history, apply TDAC, and prefilter new overlap.
                 let mut full = [0.0f32; DECODE_BUFFER_SIZE + OVERLAP];
-                full[..DECODE_BUFFER_SIZE].copy_from_slice(&self.decode_mem[c]);
+                full[..DECODE_BUFFER_SIZE].copy_from_slice(&self.decode_mem[c][..DECODE_BUFFER_SIZE]);
                 full[DECODE_BUFFER_SIZE..].copy_from_slice(&self.overlap_mem[c]);
 
                 comb_filter_iir(
@@ -823,7 +908,7 @@ impl CeltDecoder {
                     self.postfilter_tapset,
                     0,
                 );
-                self.decode_mem[c].copy_from_slice(&full[..DECODE_BUFFER_SIZE]);
+                self.decode_mem[c][..DECODE_BUFFER_SIZE].copy_from_slice(&full[..DECODE_BUFFER_SIZE]);
                 self.overlap_mem[c].copy_from_slice(&pre_ov);
             }
         }
@@ -834,17 +919,30 @@ impl CeltDecoder {
     }
 
     fn deemphasis(&mut self, syn_start: usize, pcm: &mut [f32], n: usize) {
-        let cc = self.channels;
         let inv_scale = 1.0 / CELT_SIG_SCALE;
-        for c in 0..cc {
-            let mut m = self.preemph_mem_d[c];
-            let src = &self.decode_mem[c][syn_start..syn_start + n];
-            for j in 0..n {
-                let tmp = src[j] + m;
+        if self.channels == 2 {
+            let mut m0 = self.preemph_mem_d[0];
+            let mut m1 = self.preemph_mem_d[1];
+            crate::simd::deemphasis_stereo(
+                &self.decode_mem[0][syn_start..syn_start + n],
+                &self.decode_mem[1][syn_start..syn_start + n],
+                &mut pcm[..n * 2],
+                &mut m0,
+                &mut m1,
+                PREEMPH_COEF,
+                inv_scale,
+            );
+            self.preemph_mem_d[0] = m0;
+            self.preemph_mem_d[1] = m1;
+        } else {
+            let mut m = self.preemph_mem_d[0];
+            let src = &self.decode_mem[0][syn_start..syn_start + n];
+            for (dst, &s) in pcm[..n].iter_mut().zip(src.iter()) {
+                let tmp = s + m;
                 m = PREEMPH_COEF * tmp;
-                pcm[j * cc + c] = tmp * inv_scale;
+                *dst = tmp * inv_scale;
             }
-            self.preemph_mem_d[c] = m;
+            self.preemph_mem_d[0] = m;
         }
     }
 }

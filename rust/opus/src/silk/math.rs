@@ -288,24 +288,7 @@ pub fn bwexpander_32(ar: &mut [i32], mut chirp_q16: i32) {
 
 /// LPC whitening (MA) analysis filter (`silk_LPC_analysis_filter`).
 /// First `d` output samples are zeroed.
+#[inline]
 pub fn lpc_analysis_filter(out: &mut [i16], input: &[i16], b_q12: &[i16], len: usize, d: usize) {
-    debug_assert!(d >= 6 && (d & 1) == 0 && d <= len);
-    for ix in d..len {
-        let mut out32_q12 = smulbb(input[ix - 1] as i32, b_q12[0] as i32);
-        out32_q12 = smlabb(out32_q12, input[ix - 2] as i32, b_q12[1] as i32);
-        out32_q12 = smlabb(out32_q12, input[ix - 3] as i32, b_q12[2] as i32);
-        out32_q12 = smlabb(out32_q12, input[ix - 4] as i32, b_q12[3] as i32);
-        out32_q12 = smlabb(out32_q12, input[ix - 5] as i32, b_q12[4] as i32);
-        out32_q12 = smlabb(out32_q12, input[ix - 6] as i32, b_q12[5] as i32);
-        let mut j = 6usize;
-        while j < d {
-            out32_q12 = smlabb(out32_q12, input[ix - 1 - j] as i32, b_q12[j] as i32);
-            out32_q12 = smlabb(out32_q12, input[ix - 2 - j] as i32, b_q12[j + 1] as i32);
-            j += 2;
-        }
-        out32_q12 = ((((input[ix] as i32) as u32) << 12) as i32).wrapping_sub(out32_q12);
-        let out32 = rshift_round(out32_q12, 12);
-        out[ix] = sat16(out32);
-    }
-    out[..d].fill(0);
+    crate::simd::silk_lpc_analysis(out, input, b_q12, len, d);
 }

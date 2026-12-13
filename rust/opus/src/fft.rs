@@ -5,6 +5,7 @@
 
 use std::sync::OnceLock;
 
+#[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Cpx {
     pub r: f32,
@@ -12,51 +13,54 @@ pub struct Cpx {
 }
 
 impl Cpx {
-    #[inline]
+    #[inline(always)]
     pub const fn new(r: f32, i: f32) -> Self {
         Self { r, i }
     }
 }
 
-#[inline]
-fn c_mul(a: Cpx, b: Cpx) -> Cpx {
-    Cpx::new(a.r * b.r - a.i * b.i, a.r * b.i + a.i * b.r)
+pub struct Bfly4Twiddles<const M: usize> {
+    pub t1: [Cpx; M],
+    pub t2: [Cpx; M],
+    pub t3: [Cpx; M],
 }
 
-#[inline]
-fn c_mulc(a: Cpx, b: Cpx) -> Cpx {
-    Cpx::new(a.r * b.r + a.i * b.i, a.i * b.r - a.r * b.i)
-}
-
-#[inline]
-fn c_add(a: Cpx, b: Cpx) -> Cpx {
-    Cpx::new(a.r + b.r, a.i + b.i)
-}
-
-#[inline]
-fn c_sub(a: Cpx, b: Cpx) -> Cpx {
-    Cpx::new(a.r - b.r, a.i - b.i)
+fn make_bfly4_twiddles<const M: usize>(tw: &[Cpx; 480], fstride: usize) -> Bfly4Twiddles<M> {
+    let mut t1 = [Cpx::new(0.0, 0.0); M];
+    let mut t2 = [Cpx::new(0.0, 0.0); M];
+    let mut t3 = [Cpx::new(0.0, 0.0); M];
+    for j in 0..M {
+        t1[j] = tw[j * fstride];
+        t2[j] = tw[j * 2 * fstride];
+        t3[j] = tw[j * 3 * fstride];
+    }
+    Bfly4Twiddles { t1, t2, t3 }
 }
 
 pub struct FftPlan {
     pub nfft: usize,
     pub scale: f32,
     pub shift: usize,
-    pub factors: Vec<(usize, usize)>,
-    pub bitrev: Vec<usize>,
+    pub bitrev: [u16; 480],
 }
 
 pub struct CeltFftTables {
     pub twiddles: [Cpx; 480],
+    pub bfly3_tw1: [Cpx; 5],
+    pub bfly3_tw2: [Cpx; 5],
+    pub bfly4_15: Bfly4Twiddles<15>,
+    pub bfly4_30: Bfly4Twiddles<30>,
+    pub bfly4_60: Bfly4Twiddles<60>,
+    pub bfly4_120: Bfly4Twiddles<120>,
     /// Indexed by `shift = 0..=3` (`nfft = 480, 240, 120, 60`).
     pub plans: [FftPlan; 4],
 }
 
-fn compute_bitrev(mut fout: usize, f_offset: usize, fstride: usize, factors: &[(usize, usize)], bitrev: &mut [usize]) {
+fn compute_bitrev(mut fout: usize, f_offset: usize, fstride: usize, factors: &[(usize, usize)], bitrev: &mut [u16]) {
     let (p, m) = factors[0];
     if m == 1 {
         for j in 0..p {
-            bitrev[f_offset + j * fstride] = fout + j;
+            bitrev[f_offset + j * fstride] = (fout + j) as u16;
         }
     } else {
         for j in 0..p {
@@ -67,13 +71,12 @@ fn compute_bitrev(mut fout: usize, f_offset: usize, fstride: usize, factors: &[(
 }
 
 fn make_plan(nfft: usize, shift: usize, factors: &[(usize, usize)]) -> FftPlan {
-    let mut bitrev = vec![0usize; nfft];
-    compute_bitrev(0, 0, 1, factors, &mut bitrev);
+    let mut bitrev = [0u16; 480];
+    compute_bitrev(0, 0, 1, factors, &mut bitrev[..nfft]);
     FftPlan {
         nfft,
         scale: 1.0 / (nfft as f32),
         shift,
-        factors: factors.to_vec(),
         bitrev,
     }
 }
@@ -88,222 +91,183 @@ pub fn fft_tables() -> &'static CeltFftTables {
             let phase = (-2.0 * pi / 480.0) * (i as f64);
             *slot = Cpx::new(phase.cos() as f32, phase.sin() as f32);
         }
+        let bfly3_tw1 = [twiddles[0], twiddles[32], twiddles[64], twiddles[96], twiddles[128]];
+        let bfly3_tw2 = [twiddles[0], twiddles[64], twiddles[128], twiddles[192], twiddles[256]];
+        let bfly4_15 = make_bfly4_twiddles::<15>(&twiddles, 8);
+        let bfly4_30 = make_bfly4_twiddles::<30>(&twiddles, 4);
+        let bfly4_60 = make_bfly4_twiddles::<60>(&twiddles, 2);
+        let bfly4_120 = make_bfly4_twiddles::<120>(&twiddles, 1);
         let plans = [
             make_plan(480, 0, &[(4, 120), (4, 30), (2, 15), (3, 5), (5, 1)]),
             make_plan(240, 1, &[(4, 60), (4, 15), (3, 5), (5, 1)]),
             make_plan(120, 2, &[(4, 30), (2, 15), (3, 5), (5, 1)]),
             make_plan(60, 3, &[(4, 15), (3, 5), (5, 1)]),
         ];
-        CeltFftTables { twiddles, plans }
+        CeltFftTables {
+            twiddles,
+            bfly3_tw1,
+            bfly3_tw2,
+            bfly4_15,
+            bfly4_30,
+            bfly4_60,
+            bfly4_120,
+            plans,
+        }
     })
 }
 
-fn kf_bfly2(fout: &mut [Cpx], fstride: usize, tw: &[Cpx], m: usize, n: usize, mm: usize) {
-    for i in 0..n {
-        let base = i * mm;
-        let mut tw_idx = 0usize;
-        for j in 0..m {
-            let a = fout[base + j];
-            let b = fout[base + m + j];
-            let t = c_mul(b, tw[tw_idx]);
-            tw_idx += fstride;
-            fout[base + m + j] = c_sub(a, t);
-            fout[base + j] = c_add(a, t);
+/// Runs forward butterfly stages in place on already bit-reversed (and `1/N`-scaled) `fout`.
+#[inline]
+pub fn opus_fft_in_place(shift: usize, fout: &mut [Cpx], tables: &CeltFftTables) {
+    let ya = tables.twiddles[96];
+    let yb = tables.twiddles[192];
+    let epi3_i = tables.twiddles[160].i;
+    match shift {
+        0 => {
+            // N = 480: 5 -> 3 -> 2 -> 4 -> 4
+            crate::simd::fft_bfly5_m1::<false>(fout, ya, yb, 96);
+            crate::simd::fft_bfly3_m5::<false>(fout, &tables.bfly3_tw1, &tables.bfly3_tw2, epi3_i, 32);
+            crate::simd::fft_bfly2::<false>(fout, &tables.bfly4_15.t2, 15, 16);
+            crate::simd::fft_bfly4::<false>(
+                fout,
+                &tables.bfly4_30.t1,
+                &tables.bfly4_30.t2,
+                &tables.bfly4_30.t3,
+                30,
+                4,
+            );
+            crate::simd::fft_bfly4::<false>(
+                fout,
+                &tables.bfly4_120.t1,
+                &tables.bfly4_120.t2,
+                &tables.bfly4_120.t3,
+                120,
+                1,
+            );
+        }
+        1 => {
+            // N = 240: 5 -> 3 -> 4 -> 4
+            crate::simd::fft_bfly5_m1::<false>(fout, ya, yb, 48);
+            crate::simd::fft_bfly3_m5::<false>(fout, &tables.bfly3_tw1, &tables.bfly3_tw2, epi3_i, 16);
+            crate::simd::fft_bfly4::<false>(
+                fout,
+                &tables.bfly4_15.t1,
+                &tables.bfly4_15.t2,
+                &tables.bfly4_15.t3,
+                15,
+                4,
+            );
+            crate::simd::fft_bfly4::<false>(
+                fout,
+                &tables.bfly4_60.t1,
+                &tables.bfly4_60.t2,
+                &tables.bfly4_60.t3,
+                60,
+                1,
+            );
+        }
+        2 => {
+            // N = 120: 5 -> 3 -> 2 -> 4
+            crate::simd::fft_bfly5_m1::<false>(fout, ya, yb, 24);
+            crate::simd::fft_bfly3_m5::<false>(fout, &tables.bfly3_tw1, &tables.bfly3_tw2, epi3_i, 8);
+            crate::simd::fft_bfly2::<false>(fout, &tables.bfly4_15.t2, 15, 4);
+            crate::simd::fft_bfly4::<false>(
+                fout,
+                &tables.bfly4_30.t1,
+                &tables.bfly4_30.t2,
+                &tables.bfly4_30.t3,
+                30,
+                1,
+            );
+        }
+        _ => {
+            // N = 60: 5 -> 3 -> 4
+            crate::simd::fft_bfly5_m1::<false>(fout, ya, yb, 12);
+            crate::simd::fft_bfly3_m5::<false>(fout, &tables.bfly3_tw1, &tables.bfly3_tw2, epi3_i, 4);
+            crate::simd::fft_bfly4::<false>(
+                fout,
+                &tables.bfly4_15.t1,
+                &tables.bfly4_15.t2,
+                &tables.bfly4_15.t3,
+                15,
+                1,
+            );
         }
     }
 }
 
-fn ki_bfly2(fout: &mut [Cpx], fstride: usize, tw: &[Cpx], m: usize, n: usize, mm: usize) {
-    for i in 0..n {
-        let base = i * mm;
-        let mut tw_idx = 0usize;
-        for j in 0..m {
-            let a = fout[base + j];
-            let b = fout[base + m + j];
-            let t = c_mulc(b, tw[tw_idx]);
-            tw_idx += fstride;
-            fout[base + m + j] = c_sub(a, t);
-            fout[base + j] = c_add(a, t);
+/// Runs inverse butterfly stages in place on already bit-reversed `fout`.
+#[inline]
+pub fn opus_ifft_in_place(shift: usize, fout: &mut [Cpx], tables: &CeltFftTables) {
+    let ya = tables.twiddles[96];
+    let yb = tables.twiddles[192];
+    let epi3_i = tables.twiddles[160].i;
+    match shift {
+        0 => {
+            crate::simd::fft_bfly5_m1::<true>(fout, ya, yb, 96);
+            crate::simd::fft_bfly3_m5::<true>(fout, &tables.bfly3_tw1, &tables.bfly3_tw2, epi3_i, 32);
+            crate::simd::fft_bfly2::<true>(fout, &tables.bfly4_15.t2, 15, 16);
+            crate::simd::fft_bfly4::<true>(
+                fout,
+                &tables.bfly4_30.t1,
+                &tables.bfly4_30.t2,
+                &tables.bfly4_30.t3,
+                30,
+                4,
+            );
+            crate::simd::fft_bfly4::<true>(
+                fout,
+                &tables.bfly4_120.t1,
+                &tables.bfly4_120.t2,
+                &tables.bfly4_120.t3,
+                120,
+                1,
+            );
         }
-    }
-}
-
-fn kf_bfly4(fout: &mut [Cpx], fstride: usize, tw: &[Cpx], m: usize, n: usize, mm: usize) {
-    let m2 = 2 * m;
-    let m3 = 3 * m;
-    for i in 0..n {
-        let base = i * mm;
-        let mut t1 = 0usize;
-        let mut t2 = 0usize;
-        let mut t3 = 0usize;
-        for j in 0..m {
-            let s0 = c_mul(fout[base + m + j], tw[t1]);
-            let s1 = c_mul(fout[base + m2 + j], tw[t2]);
-            let s2 = c_mul(fout[base + m3 + j], tw[t3]);
-            t1 += fstride;
-            t2 += 2 * fstride;
-            t3 += 3 * fstride;
-
-            let f0 = fout[base + j];
-            let s5 = c_sub(f0, s1);
-            let f0_plus = c_add(f0, s1);
-            let s3 = c_add(s0, s2);
-            let s4 = c_sub(s0, s2);
-
-            fout[base + m2 + j] = c_sub(f0_plus, s3);
-            fout[base + j] = c_add(f0_plus, s3);
-            fout[base + m + j] = Cpx::new(s5.r + s4.i, s5.i - s4.r);
-            fout[base + m3 + j] = Cpx::new(s5.r - s4.i, s5.i + s4.r);
+        1 => {
+            crate::simd::fft_bfly5_m1::<true>(fout, ya, yb, 48);
+            crate::simd::fft_bfly3_m5::<true>(fout, &tables.bfly3_tw1, &tables.bfly3_tw2, epi3_i, 16);
+            crate::simd::fft_bfly4::<true>(
+                fout,
+                &tables.bfly4_15.t1,
+                &tables.bfly4_15.t2,
+                &tables.bfly4_15.t3,
+                15,
+                4,
+            );
+            crate::simd::fft_bfly4::<true>(
+                fout,
+                &tables.bfly4_60.t1,
+                &tables.bfly4_60.t2,
+                &tables.bfly4_60.t3,
+                60,
+                1,
+            );
         }
-    }
-}
-
-fn ki_bfly4(fout: &mut [Cpx], fstride: usize, tw: &[Cpx], m: usize, n: usize, mm: usize) {
-    let m2 = 2 * m;
-    let m3 = 3 * m;
-    for i in 0..n {
-        let base = i * mm;
-        let mut t1 = 0usize;
-        let mut t2 = 0usize;
-        let mut t3 = 0usize;
-        for j in 0..m {
-            let s0 = c_mulc(fout[base + m + j], tw[t1]);
-            let s1 = c_mulc(fout[base + m2 + j], tw[t2]);
-            let s2 = c_mulc(fout[base + m3 + j], tw[t3]);
-            t1 += fstride;
-            t2 += 2 * fstride;
-            t3 += 3 * fstride;
-
-            let f0 = fout[base + j];
-            let s5 = c_sub(f0, s1);
-            let f0_plus = c_add(f0, s1);
-            let s3 = c_add(s0, s2);
-            let s4 = c_sub(s0, s2);
-
-            fout[base + m2 + j] = c_sub(f0_plus, s3);
-            fout[base + j] = c_add(f0_plus, s3);
-            fout[base + m + j] = Cpx::new(s5.r - s4.i, s5.i + s4.r);
-            fout[base + m3 + j] = Cpx::new(s5.r + s4.i, s5.i - s4.r);
+        2 => {
+            crate::simd::fft_bfly5_m1::<true>(fout, ya, yb, 24);
+            crate::simd::fft_bfly3_m5::<true>(fout, &tables.bfly3_tw1, &tables.bfly3_tw2, epi3_i, 8);
+            crate::simd::fft_bfly2::<true>(fout, &tables.bfly4_15.t2, 15, 4);
+            crate::simd::fft_bfly4::<true>(
+                fout,
+                &tables.bfly4_30.t1,
+                &tables.bfly4_30.t2,
+                &tables.bfly4_30.t3,
+                30,
+                1,
+            );
         }
-    }
-}
-
-fn kf_bfly3(fout: &mut [Cpx], fstride: usize, tw: &[Cpx], m: usize, n: usize, mm: usize) {
-    let m2 = 2 * m;
-    let epi3_i = tw[fstride * m].i;
-    for i in 0..n {
-        let base = i * mm;
-        let mut t1 = 0usize;
-        let mut t2 = 0usize;
-        for j in 0..m {
-            let s1 = c_mul(fout[base + m + j], tw[t1]);
-            let s2 = c_mul(fout[base + m2 + j], tw[t2]);
-            t1 += fstride;
-            t2 += 2 * fstride;
-
-            let s3 = c_add(s1, s2);
-            let mut s0 = c_sub(s1, s2);
-            let f0 = fout[base + j];
-            let fm_r = f0.r - 0.5 * s3.r;
-            let fm_i = f0.i - 0.5 * s3.i;
-            s0.r *= epi3_i;
-            s0.i *= epi3_i;
-
-            fout[base + j] = c_add(f0, s3);
-            fout[base + m2 + j] = Cpx::new(fm_r + s0.i, fm_i - s0.r);
-            fout[base + m + j] = Cpx::new(fm_r - s0.i, fm_i + s0.r);
-        }
-    }
-}
-
-fn ki_bfly3(fout: &mut [Cpx], fstride: usize, tw: &[Cpx], m: usize, n: usize, mm: usize) {
-    let m2 = 2 * m;
-    let neg_epi3_i = -tw[fstride * m].i;
-    for i in 0..n {
-        let base = i * mm;
-        let mut t1 = 0usize;
-        let mut t2 = 0usize;
-        for j in 0..m {
-            let s1 = c_mulc(fout[base + m + j], tw[t1]);
-            let s2 = c_mulc(fout[base + m2 + j], tw[t2]);
-            t1 += fstride;
-            t2 += 2 * fstride;
-
-            let s3 = c_add(s1, s2);
-            let mut s0 = c_sub(s1, s2);
-            let f0 = fout[base + j];
-            let fm_r = f0.r - 0.5 * s3.r;
-            let fm_i = f0.i - 0.5 * s3.i;
-            s0.r *= neg_epi3_i;
-            s0.i *= neg_epi3_i;
-
-            fout[base + j] = c_add(f0, s3);
-            fout[base + m2 + j] = Cpx::new(fm_r + s0.i, fm_i - s0.r);
-            fout[base + m + j] = Cpx::new(fm_r - s0.i, fm_i + s0.r);
-        }
-    }
-}
-
-fn kf_bfly5(fout: &mut [Cpx], fstride: usize, tw: &[Cpx], m: usize, n: usize, mm: usize) {
-    let ya = tw[fstride * m];
-    let yb = tw[fstride * 2 * m];
-    for i in 0..n {
-        let base = i * mm;
-        for u in 0..m {
-            let s0 = fout[base + u];
-            let s1 = c_mul(fout[base + m + u], tw[u * fstride]);
-            let s2 = c_mul(fout[base + 2 * m + u], tw[2 * u * fstride]);
-            let s3 = c_mul(fout[base + 3 * m + u], tw[3 * u * fstride]);
-            let s4 = c_mul(fout[base + 4 * m + u], tw[4 * u * fstride]);
-
-            let s7 = c_add(s1, s4);
-            let s10 = c_sub(s1, s4);
-            let s8 = c_add(s2, s3);
-            let s9 = c_sub(s2, s3);
-
-            fout[base + u] = Cpx::new(s0.r + s7.r + s8.r, s0.i + s7.i + s8.i);
-
-            let s5 = Cpx::new(s0.r + s7.r * ya.r + s8.r * yb.r, s0.i + s7.i * ya.r + s8.i * yb.r);
-            let s6 = Cpx::new(s10.i * ya.i + s9.i * yb.i, -s10.r * ya.i - s9.r * yb.i);
-            fout[base + m + u] = c_sub(s5, s6);
-            fout[base + 4 * m + u] = c_add(s5, s6);
-
-            let s11 = Cpx::new(s0.r + s7.r * yb.r + s8.r * ya.r, s0.i + s7.i * yb.r + s8.i * ya.r);
-            let s12 = Cpx::new(-s10.i * yb.i + s9.i * ya.i, s10.r * yb.i - s9.r * ya.i);
-            fout[base + 2 * m + u] = c_add(s11, s12);
-            fout[base + 3 * m + u] = c_sub(s11, s12);
-        }
-    }
-}
-
-fn ki_bfly5(fout: &mut [Cpx], fstride: usize, tw: &[Cpx], m: usize, n: usize, mm: usize) {
-    let ya = tw[fstride * m];
-    let yb = tw[fstride * 2 * m];
-    for i in 0..n {
-        let base = i * mm;
-        for u in 0..m {
-            let s0 = fout[base + u];
-            let s1 = c_mulc(fout[base + m + u], tw[u * fstride]);
-            let s2 = c_mulc(fout[base + 2 * m + u], tw[2 * u * fstride]);
-            let s3 = c_mulc(fout[base + 3 * m + u], tw[3 * u * fstride]);
-            let s4 = c_mulc(fout[base + 4 * m + u], tw[4 * u * fstride]);
-
-            let s7 = c_add(s1, s4);
-            let s10 = c_sub(s1, s4);
-            let s8 = c_add(s2, s3);
-            let s9 = c_sub(s2, s3);
-
-            fout[base + u] = Cpx::new(s0.r + s7.r + s8.r, s0.i + s7.i + s8.i);
-
-            let s5 = Cpx::new(s0.r + s7.r * ya.r + s8.r * yb.r, s0.i + s7.i * ya.r + s8.i * yb.r);
-            let s6 = Cpx::new(-s10.i * ya.i - s9.i * yb.i, s10.r * ya.i + s9.r * yb.i);
-            fout[base + m + u] = c_sub(s5, s6);
-            fout[base + 4 * m + u] = c_add(s5, s6);
-
-            let s11 = Cpx::new(s0.r + s7.r * yb.r + s8.r * ya.r, s0.i + s7.i * yb.r + s8.i * ya.r);
-            let s12 = Cpx::new(s10.i * yb.i - s9.i * ya.i, -s10.r * yb.i + s9.r * ya.i);
-            fout[base + 2 * m + u] = c_add(s11, s12);
-            fout[base + 3 * m + u] = c_sub(s11, s12);
+        _ => {
+            crate::simd::fft_bfly5_m1::<true>(fout, ya, yb, 12);
+            crate::simd::fft_bfly3_m5::<true>(fout, &tables.bfly3_tw1, &tables.bfly3_tw2, epi3_i, 4);
+            crate::simd::fft_bfly4::<true>(
+                fout,
+                &tables.bfly4_15.t1,
+                &tables.bfly4_15.t2,
+                &tables.bfly4_15.t3,
+                15,
+                1,
+            );
         }
     }
 }
@@ -315,27 +279,9 @@ pub fn opus_fft(shift: usize, fin: &[Cpx], fout: &mut [Cpx]) {
     let scale = plan.scale;
     for i in 0..plan.nfft {
         let v = fin[i];
-        fout[plan.bitrev[i]] = Cpx::new(v.r * scale, v.i * scale);
+        fout[plan.bitrev[i] as usize] = Cpx::new(v.r * scale, v.i * scale);
     }
-
-    let mut fstride = [1usize; 8];
-    let l = plan.factors.len();
-    for idx in 0..l {
-        fstride[idx + 1] = fstride[idx] * plan.factors[idx].0;
-    }
-    let mut m = plan.factors[l - 1].1;
-    for i in (0..l).rev() {
-        let m2 = if i != 0 { plan.factors[i - 1].1 } else { 1 };
-        let stride = fstride[i] << plan.shift;
-        match plan.factors[i].0 {
-            2 => kf_bfly2(fout, stride, &tables.twiddles, m, fstride[i], m2),
-            4 => kf_bfly4(fout, stride, &tables.twiddles, m, fstride[i], m2),
-            3 => kf_bfly3(fout, stride, &tables.twiddles, m, fstride[i], m2),
-            5 => kf_bfly5(fout, stride, &tables.twiddles, m, fstride[i], m2),
-            _ => unreachable!(),
-        }
-        m = m2;
-    }
+    opus_fft_in_place(shift, &mut fout[..plan.nfft], tables);
 }
 
 /// Inverse complex FFT without scaling (RFC 6716 `opus_ifft`).
@@ -343,27 +289,9 @@ pub fn opus_ifft(shift: usize, fin: &[Cpx], fout: &mut [Cpx]) {
     let tables = fft_tables();
     let plan = &tables.plans[shift];
     for i in 0..plan.nfft {
-        fout[plan.bitrev[i]] = fin[i];
+        fout[plan.bitrev[i] as usize] = fin[i];
     }
-
-    let mut fstride = [1usize; 8];
-    let l = plan.factors.len();
-    for idx in 0..l {
-        fstride[idx + 1] = fstride[idx] * plan.factors[idx].0;
-    }
-    let mut m = plan.factors[l - 1].1;
-    for i in (0..l).rev() {
-        let m2 = if i != 0 { plan.factors[i - 1].1 } else { 1 };
-        let stride = fstride[i] << plan.shift;
-        match plan.factors[i].0 {
-            2 => ki_bfly2(fout, stride, &tables.twiddles, m, fstride[i], m2),
-            4 => ki_bfly4(fout, stride, &tables.twiddles, m, fstride[i], m2),
-            3 => ki_bfly3(fout, stride, &tables.twiddles, m, fstride[i], m2),
-            5 => ki_bfly5(fout, stride, &tables.twiddles, m, fstride[i], m2),
-            _ => unreachable!(),
-        }
-        m = m2;
-    }
+    opus_ifft_in_place(shift, &mut fout[..plan.nfft], tables);
 }
 
 #[cfg(test)]

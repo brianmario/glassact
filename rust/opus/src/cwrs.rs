@@ -1,10 +1,94 @@
 //! RFC 6716 §4.3.4.2 and §5.3.8.2 CWRS (Combinatorial With Replacement & Signs)
 //! pyramid vector quantizer pulse indexing.
+//!
+//! Uses a compile-time packed ROM table of `U(n, k)` rows for all codec dimensions
+//! `n = 5..=176` where `V(n, k) <= u32::MAX` (1,619 `u32` entries ≈ 6.3 KiB),
+//! eliminating per-call `ncwrs_urow` / `unext` / `uprev` reconstruction and stack
+//! zeroing on every PVQ band.
 
 #![forbid(unsafe_code)]
 
 use crate::entcode::{RangeDecoder, RangeEncoder};
 use crate::math::{ec_ilog, isqrt32};
+
+const MAX_TABLE_N: usize = 176;
+const MAX_TABLE_K: usize = 128;
+const CWRS_TABLE_LEN: usize = 1619;
+
+struct CwrsTables {
+    /// Start offset in `data` for each `n` in `0..=MAX_TABLE_N`.
+    offsets: [u16; MAX_TABLE_N + 1],
+    /// Maximum `k` stored in row `n` (row has `max_k[n] + 2` entries: `0..=max_k+1`).
+    max_k: [u8; MAX_TABLE_N + 1],
+    /// Packed `U(n, 0..=max_k(n)+1)` rows for `n = 5..=176`.
+    data: [u32; CWRS_TABLE_LEN],
+}
+
+const fn build_cwrs_tables() -> CwrsTables {
+    let mut offsets = [0u16; MAX_TABLE_N + 1];
+    let mut max_k = [0u8; MAX_TABLE_N + 1];
+    let mut data = [0u32; CWRS_TABLE_LEN];
+
+    // Row n = 2: U(2, 0) = 0, U(2, 1) = 1, U(2, k) = 2k - 1 for k >= 2.
+    let mut prev = [0u64; MAX_TABLE_K + 2];
+    prev[1] = 1;
+    let mut k = 2usize;
+    while k < MAX_TABLE_K + 2 {
+        prev[k] = (2 * k - 1) as u64;
+        k += 1;
+    }
+
+    let mut pos = 0usize;
+    let mut n = 2usize;
+    while n <= MAX_TABLE_N {
+        let mut km = 0usize;
+        let mut kk = 1usize;
+        while kk <= MAX_TABLE_K {
+            if prev[kk] + prev[kk + 1] <= (u32::MAX as u64) {
+                km = kk;
+            } else {
+                break;
+            }
+            kk += 1;
+        }
+        max_k[n] = km as u8;
+        if n >= 5 {
+            offsets[n] = pos as u16;
+            let row_len = km + 2;
+            let mut j = 0usize;
+            while j < row_len {
+                data[pos + j] = prev[j] as u32;
+                j += 1;
+            }
+            pos += row_len;
+        }
+
+        // Advance row n -> n + 1 using U(n+1, k) = U(n+1, k-1) + U(n, k) + U(n, k-1).
+        if n < MAX_TABLE_N {
+            let mut next = [0u64; MAX_TABLE_K + 2];
+            next[1] = 1;
+            let mut j = 2usize;
+            while j < MAX_TABLE_K + 2 {
+                let v = next[j - 1] + prev[j] + prev[j - 1];
+                next[j] = if v > (1u64 << 40) { 1u64 << 40 } else { v };
+                j += 1;
+            }
+            prev = next;
+        }
+        n += 1;
+    }
+    assert!(pos == CWRS_TABLE_LEN);
+    CwrsTables { offsets, max_k, data }
+}
+
+static CWRS_TABLES: CwrsTables = build_cwrs_tables();
+
+#[inline(always)]
+fn cwrs_row(n: usize) -> &'static [u32] {
+    let start = CWRS_TABLES.offsets[n] as usize;
+    let len = CWRS_TABLES.max_k[n] as usize + 2;
+    &CWRS_TABLES.data[start..start + len]
+}
 
 /// Multiplicative inverses of `(2*i + 1) mod 2^32` for `i = 0..=52`.
 #[rustfmt::skip]
@@ -77,6 +161,7 @@ const fn ncwrs4(k: u32) -> u32 {
 
 #[inline]
 fn unext(ui: &mut [u32], len: usize, mut ui0: u32) {
+    let ui = &mut ui[..len];
     let mut j = 1usize;
     while j < len {
         let ui1 = ui[j].wrapping_add(ui[j - 1]).wrapping_add(ui0);
@@ -89,6 +174,7 @@ fn unext(ui: &mut [u32], len: usize, mut ui0: u32) {
 
 #[inline]
 fn uprev(ui: &mut [u32], n: usize, mut ui0: u32) {
+    let ui = &mut ui[..n];
     let mut j = 1usize;
     while j < n {
         let ui1 = ui[j].wrapping_sub(ui[j - 1]).wrapping_sub(ui0);
@@ -99,8 +185,9 @@ fn uprev(ui: &mut [u32], n: usize, mut ui0: u32) {
     ui[j - 1] = ui0;
 }
 
-/// Computes `V(n, k)` and populates `u[0..=k+1]` with row `n` of `U(n, i)`.
-fn ncwrs_urow(n: usize, k: usize, u: &mut [u32]) -> u32 {
+/// Fallback row builder for inputs outside the `n <= 176` ROM table.
+#[cold]
+fn ncwrs_urow_fallback(n: usize, k: usize, u: &mut [u32]) -> u32 {
     let len = k + 2;
     debug_assert!(len >= 3 && n >= 2 && k > 0);
     u[0] = 0;
@@ -133,14 +220,16 @@ fn ncwrs_urow(n: usize, k: usize, u: &mut [u32]) -> u32 {
     u[k].wrapping_add(u[k + 1])
 }
 
-#[inline]
-fn cwrsi1(k: i32, i: u32, y: &mut [i32]) {
+#[inline(always)]
+fn cwrsi1(k: i32, i: u32, y: &mut [i32]) -> u32 {
     let s = -(i as i32);
-    y[0] = (k + s) ^ s;
+    let v = (k + s) ^ s;
+    y[0] = v;
+    (v * v) as u32
 }
 
-#[inline]
-fn cwrsi2(mut k: i32, mut i: u32, y: &mut [i32]) {
+#[inline(always)]
+fn cwrsi2(mut k: i32, mut i: u32, y: &mut [i32]) -> u32 {
     let mut p = ucwrs2((k as u32) + 1);
     let s = -i32::from(i >= p);
     i -= p & (s as u32);
@@ -148,11 +237,13 @@ fn cwrsi2(mut k: i32, mut i: u32, y: &mut [i32]) {
     k = ((i + 1) >> 1) as i32;
     p = if k != 0 { ucwrs2(k as u32) } else { 0 };
     i -= p;
-    y[0] = ((yj - k) + s) ^ s;
-    cwrsi1(k, i, &mut y[1..]);
+    let v = ((yj - k) + s) ^ s;
+    y[0] = v;
+    (v * v) as u32 + cwrsi1(k, i, &mut y[1..])
 }
 
-fn cwrsi3(mut k: i32, mut i: u32, y: &mut [i32]) {
+#[inline(always)]
+fn cwrsi3(mut k: i32, mut i: u32, y: &mut [i32]) -> u32 {
     let mut p = ucwrs3((k as u32) + 1);
     let s = -i32::from(i >= p);
     i -= p & (s as u32);
@@ -164,11 +255,13 @@ fn cwrsi3(mut k: i32, mut i: u32, y: &mut [i32]) {
     };
     p = if k != 0 { ucwrs3(k as u32) } else { 0 };
     i -= p;
-    y[0] = ((yj - k) + s) ^ s;
-    cwrsi2(k, i, &mut y[1..]);
+    let v = ((yj - k) + s) ^ s;
+    y[0] = v;
+    (v * v) as u32 + cwrsi2(k, i, &mut y[1..])
 }
 
-fn cwrsi4(mut k: i32, mut i: u32, y: &mut [i32]) {
+#[inline(always)]
+fn cwrsi4(mut k: i32, mut i: u32, y: &mut [i32]) -> u32 {
     let mut p = ucwrs4((k as u32) + 1);
     let s = -i32::from(i >= p);
     i -= p & (s as u32);
@@ -190,12 +283,67 @@ fn cwrsi4(mut k: i32, mut i: u32, y: &mut [i32]) {
         }
     }
     i -= p;
-    y[0] = ((yj - k) + s) ^ s;
-    cwrsi3(k, i, &mut y[1..]);
+    let v = ((yj - k) + s) ^ s;
+    y[0] = v;
+    (v * v) as u32 + cwrsi3(k, i, &mut y[1..])
 }
 
-fn cwrsi(n: usize, mut k: usize, mut i: u32, y: &mut [i32], u: &mut [u32]) {
-    for y_slot in y.iter_mut().take(n) {
+/// Fast table-backed CWRS decoder for `5 <= n <= 176` and `k <= max_k[n]`.
+/// Returns exact integer squared L2 norm `sum(y[j]^2)`.
+#[inline]
+fn cwrsi_table(n: usize, mut k: usize, mut i: u32, y: &mut [i32]) -> u32 {
+    let y = &mut y[..n];
+    let mut ryy = 0u32;
+    let mut pos = 0usize;
+    let mut rem_n = n;
+    while rem_n > 4 {
+        if k == 0 {
+            y[pos..n].fill(0);
+            return ryy;
+        }
+        if k == 1 {
+            y[pos..n].fill(0);
+            let idx = i as usize;
+            if idx < rem_n {
+                y[pos + idx] = 1;
+            } else {
+                y[pos + (2 * rem_n - 1 - idx)] = -1;
+            }
+            return ryy + 1;
+        }
+        let row = cwrs_row(rem_n);
+        let p_hi = row[k + 1];
+        let s = -i32::from(i >= p_hi);
+        i -= p_hi & (s as u32);
+        let yj = k as i32;
+        let mut p = row[k];
+        while p > i {
+            k -= 1;
+            p = row[k];
+        }
+        i -= p;
+        let v = ((yj - k as i32) + s) ^ s;
+        y[pos] = v;
+        ryy += (v * v) as u32;
+        pos += 1;
+        rem_n -= 1;
+    }
+    if k == 0 {
+        y[pos..n].fill(0);
+        ryy
+    } else {
+        ryy + cwrsi4(k as i32, i, &mut y[pos..])
+    }
+}
+
+#[cold]
+fn cwrsi_fallback(n: usize, mut k: usize, mut i: u32, y: &mut [i32], u: &mut [u32]) -> u32 {
+    let mut ryy = 0u32;
+    for (idx_pos, y_slot) in y.iter_mut().take(n).enumerate() {
+        if k == 0 {
+            *y_slot = 0;
+            continue;
+        }
         let p_hi = u[k + 1];
         let s = -i32::from(i >= p_hi);
         i -= p_hi & (s as u32);
@@ -206,17 +354,22 @@ fn cwrsi(n: usize, mut k: usize, mut i: u32, y: &mut [i32], u: &mut [u32]) {
             p = u[k];
         }
         i -= p;
-        *y_slot = ((yj - k as i32) + s) ^ s;
-        uprev(u, k + 2, 0);
+        let v = ((yj - k as i32) + s) ^ s;
+        *y_slot = v;
+        ryy += (v * v) as u32;
+        if idx_pos + 1 < n && k > 0 {
+            uprev(u, k + 2, 0);
+        }
     }
+    ryy
 }
 
-#[inline]
+#[inline(always)]
 fn icwrs1(y: &[i32]) -> (u32, u32) {
     (u32::from(y[0] < 0), y[0].unsigned_abs())
 }
 
-#[inline]
+#[inline(always)]
 fn icwrs2(y: &[i32]) -> (u32, u32) {
     let (mut i, mut k) = icwrs1(&y[1..]);
     if k != 0 {
@@ -229,7 +382,7 @@ fn icwrs2(y: &[i32]) -> (u32, u32) {
     (i, k)
 }
 
-#[inline]
+#[inline(always)]
 fn icwrs3(y: &[i32]) -> (u32, u32) {
     let (mut i, mut k) = icwrs2(&y[1..]);
     if k != 0 {
@@ -242,7 +395,7 @@ fn icwrs3(y: &[i32]) -> (u32, u32) {
     (i, k)
 }
 
-#[inline]
+#[inline(always)]
 fn icwrs4(y: &[i32]) -> (u32, u32) {
     let (mut i, mut k) = icwrs3(&y[1..]);
     if k != 0 {
@@ -255,7 +408,31 @@ fn icwrs4(y: &[i32]) -> (u32, u32) {
     (i, k)
 }
 
-fn icwrs(n: usize, k_max: usize, y: &[i32], u: &mut [u32]) -> (u32, u32) {
+/// Fast table-backed CWRS encoder for `5 <= n <= 176` and `k <= max_k[n]`.
+#[inline]
+fn icwrs_table(n: usize, y: &[i32]) -> (u32, u32) {
+    let y = &y[..n];
+    let (mut i, mut k) = icwrs4(&y[n - 4..]);
+    let mut j = n - 4;
+    let mut m = 5usize;
+    while j > 0 {
+        j -= 1;
+        let row = cwrs_row(m);
+        let yj = y[j];
+        i = i.wrapping_add(row[k as usize]);
+        k += yj.unsigned_abs();
+        if yj < 0 {
+            i = i.wrapping_add(row[(k + 1) as usize]);
+        }
+        m += 1;
+    }
+    let top = cwrs_row(n);
+    let nc = top[k as usize].wrapping_add(top[(k + 1) as usize]);
+    (i, nc)
+}
+
+#[cold]
+fn icwrs_fallback(n: usize, k_max: usize, y: &[i32], u: &mut [u32]) -> (u32, u32) {
     debug_assert!(n >= 2);
     u[0] = 0;
     for (idx, slot) in u.iter_mut().enumerate().skip(1).take(k_max + 1) {
@@ -281,9 +458,30 @@ fn icwrs(n: usize, k_max: usize, y: &[i32], u: &mut [u32]) -> (u32, u32) {
     (i, nc)
 }
 
+/// Encodes a single-pulse vector directly without materializing `y` (`k == 1`, O(1)).
+#[inline]
+pub fn encode_single_pulse(pos: usize, negative: bool, n: usize, enc: &mut RangeEncoder<'_>) {
+    debug_assert!(n >= 2 && pos < n);
+    let idx = if negative { 2 * n - 1 - pos } else { pos } as u32;
+    enc.enc_uint(idx, (2 * n) as u32);
+}
+
 /// Encodes a pulse vector `y[0..n]` with L1 norm `k` into the range encoder (`encode_pulses`).
 pub fn encode_pulses(y: &[i32], n: usize, k: usize, enc: &mut RangeEncoder<'_>) {
     debug_assert!(k > 0 && n >= 2);
+    if k == 1 {
+        let mut pos = 0usize;
+        let mut neg = false;
+        for (j, &v) in y.iter().take(n).enumerate() {
+            if v != 0 {
+                pos = j;
+                neg = v < 0;
+                break;
+            }
+        }
+        encode_single_pulse(pos, neg, n, enc);
+        return;
+    }
     match n {
         2 => {
             let (i, kk) = icwrs2(y);
@@ -297,36 +495,56 @@ pub fn encode_pulses(y: &[i32], n: usize, k: usize, enc: &mut RangeEncoder<'_>) 
             let (i, kk) = icwrs4(y);
             enc.enc_uint(i, ncwrs4(kk));
         }
+        _ if n <= MAX_TABLE_N && k <= CWRS_TABLES.max_k[n] as usize => {
+            let (i, nc) = icwrs_table(n, y);
+            enc.enc_uint(i, nc);
+        }
         _ => {
-            // Maximum K for n >= 5 in CELT is 128 (`MAX_PULSES`), so k + 2 <= 130.
             let mut u = [0u32; 130];
-            let (i, nc) = icwrs(n, k, y, &mut u[..k + 2]);
+            let (i, nc) = icwrs_fallback(n, k, y, &mut u[..k + 2]);
             enc.enc_uint(i, nc);
         }
     }
 }
 
-/// Decodes a pulse vector `y[0..n]` with L1 norm `k` from the range decoder (`decode_pulses`).
-pub fn decode_pulses(y: &mut [i32], n: usize, k: usize, dec: &mut RangeDecoder<'_>) {
+/// Decodes a pulse vector `y[0..n]` with L1 norm `k` from the range decoder (`decode_pulses`),
+/// returning the exact integer squared L2 norm `sum(y[j]^2)`.
+pub fn decode_pulses(y: &mut [i32], n: usize, k: usize, dec: &mut RangeDecoder<'_>) -> u32 {
     debug_assert!(k > 0 && n >= 2);
+    if k == 1 {
+        y[..n].fill(0);
+        let idx = dec.dec_uint((2 * n) as u32) as usize;
+        if idx < n {
+            y[idx] = 1;
+        } else {
+            y[2 * n - 1 - idx] = -1;
+        }
+        return 1;
+    }
     match n {
         2 => {
             let idx = dec.dec_uint(ncwrs2(k as u32));
-            cwrsi2(k as i32, idx, y);
+            cwrsi2(k as i32, idx, y)
         }
         3 => {
             let idx = dec.dec_uint(ncwrs3(k as u32));
-            cwrsi3(k as i32, idx, y);
+            cwrsi3(k as i32, idx, y)
         }
         4 => {
             let idx = dec.dec_uint(ncwrs4(k as u32));
-            cwrsi4(k as i32, idx, y);
+            cwrsi4(k as i32, idx, y)
+        }
+        _ if n <= MAX_TABLE_N && k <= CWRS_TABLES.max_k[n] as usize => {
+            let row = cwrs_row(n);
+            let nc = row[k].wrapping_add(row[k + 1]);
+            let idx = dec.dec_uint(nc);
+            cwrsi_table(n, k, idx, y)
         }
         _ => {
             let mut u = [0u32; 130];
-            let nc = ncwrs_urow(n, k, &mut u[..k + 2]);
+            let nc = ncwrs_urow_fallback(n, k, &mut u[..k + 2]);
             let idx = dec.dec_uint(nc);
-            cwrsi(n, k, idx, y, &mut u[..k + 2]);
+            cwrsi_fallback(n, k, idx, y, &mut u[..k + 2])
         }
     }
 }
@@ -344,6 +562,8 @@ mod tests {
             (&[1, -1, 0, 2, -1, 0], 5),
             (&[0, 0, -1, 0, 2, 0, -1, 1, 0, 0, 0, 1], 6),
             (&[1, 0, 0, 0, 0, 0, 0, 0, -1, 0, 0, 0, 0, 0, 0, 2], 4),
+            (&[0, 0, 0, 0, 0, -1, 0, 0], 1),
+            (&[0, 0, 1, 0, 0, 0, 0, 0], 1),
         ];
         let mut buf = [0u8; 256];
         let enc_rng;
@@ -358,9 +578,45 @@ mod tests {
         let mut dec = RangeDecoder::new(&buf);
         let mut out = [0i32; 32];
         for &(vec, k) in cases {
-            decode_pulses(&mut out[..vec.len()], vec.len(), k, &mut dec);
+            let ryy = decode_pulses(&mut out[..vec.len()], vec.len(), k, &mut dec);
             assert_eq!(&out[..vec.len()], vec);
+            let expected_ryy: u32 = vec.iter().map(|&v| (v * v) as u32).sum();
+            assert_eq!(ryy, expected_ryy);
         }
         assert_eq!(dec.rng(), enc_rng);
+    }
+
+    #[test]
+    fn cwrs_table_matches_fallback_across_all_dimensions() {
+        let mut u = [0u32; 130];
+        let mut y_tbl = [0i32; MAX_TABLE_N];
+        let mut y_ref = [0i32; MAX_TABLE_N];
+        let mut rng = 0xCAFE_BABE_1234_5678u64;
+        for n in 5..=MAX_TABLE_N {
+            let km = CWRS_TABLES.max_k[n] as usize;
+            let row = cwrs_row(n);
+            for k in [1usize, 2, km / 2, km] {
+                if k == 0 {
+                    continue;
+                }
+                let nc_ref = ncwrs_urow_fallback(n, k, &mut u[..k + 2]);
+                let nc_tbl = row[k].wrapping_add(row[k + 1]);
+                assert_eq!(nc_tbl, nc_ref, "V({n},{k}) mismatch");
+                if k >= 2 {
+                    for _ in 0..4 {
+                        rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                        let idx = (rng >> 32) as u32 % nc_tbl;
+                        let ryy_tbl = cwrsi_table(n, k, idx, &mut y_tbl[..n]);
+                        let mut u2 = [0u32; 130];
+                        let _ = ncwrs_urow_fallback(n, k, &mut u2[..k + 2]);
+                        let ryy_ref = cwrsi_fallback(n, k, idx, &mut y_ref[..n], &mut u2[..k + 2]);
+                        assert_eq!(&y_tbl[..n], &y_ref[..n], "cwrsi mismatch n={n} k={k} idx={idx}");
+                        assert_eq!(ryy_tbl, ryy_ref);
+                        let (enc_idx, enc_nc) = icwrs_table(n, &y_tbl[..n]);
+                        assert_eq!((enc_idx, enc_nc), (idx, nc_tbl));
+                    }
+                }
+            }
+        }
     }
 }

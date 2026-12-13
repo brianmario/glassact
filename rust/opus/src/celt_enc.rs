@@ -5,10 +5,12 @@
 
 #![forbid(unsafe_code)]
 
-use crate::bands::{compute_band_energies, haar1, normalise_bands, quant_all_bands, spreading_decision};
+use crate::bands::{
+    BandsScratch, compute_band_energies, haar1, normalise_bands, quant_all_bands_with_scratch, spreading_decision,
+};
 use crate::entcode::{BITRES, EntropyCoder, RangeEncoder};
 use crate::math::ec_ilog;
-use crate::mdct::compute_mdcts;
+use crate::mdct::{MdctScratch, MdctTables, compute_mdcts_with_scratch, mdct_tables};
 use crate::packet::{Bandwidth, CeltFrameSize, MAX_FRAME_BYTES, Toc};
 use crate::pitch::{comb_filter_fir, pitch_downsample, pitch_search, remove_doubling};
 use crate::quant_bands::{amp2_log2, quant_coarse_energy, quant_energy_finalise, quant_fine_energy};
@@ -20,6 +22,7 @@ use crate::tables::{
 use crate::{Error, Result};
 
 const MAX_FRAME_SAMPLES: usize = SHORT_MDCT_SIZE << MAX_LM; // 960
+const PRE_BUF_STORAGE: usize = 8192;
 
 /// Reusable 48 kHz RFC 6716 CELT encoder (`RESTRICTED_LOWDELAY`, 120-sample / 2.5 ms lookahead)
 /// with zero steady-state heap allocations.
@@ -60,14 +63,19 @@ pub struct CeltEncoder {
     vbr_count: i32,
 
     in_mem: [[f32; OVERLAP]; 2],
-    prefilter_mem: [[f32; COMBFILTER_MAXPERIOD]; 2],
     old_band_e: [f32; 2 * NB_EBANDS],
     old_log_e: [f32; 2 * NB_EBANDS],
     old_log_e2: [f32; 2 * NB_EBANDS],
 
-    // Reusable per-frame scratch buffers (zero heap churn in steady state, INV-7).
+    // Cached static tables & reusable per-frame scratch (zero heap churn or stack zeroing, INV-7).
+    mdct_tables: &'static MdctTables,
+    mdct_scratch: MdctScratch,
+    bands_scratch: BandsScratch,
+    /// Sliding prefilter history (`pre_buf[c][pre_pos - COMBFILTER_MAXPERIOD .. pre_pos]` is history).
+    pre_buf: [[f32; PRE_BUF_STORAGE]; 2],
+    pre_pos: usize,
+    pitch_buf: [f32; (COMBFILTER_MAXPERIOD + MAX_FRAME_SAMPLES) >> 1],
     in_buf: [f32; 2 * (MAX_FRAME_SAMPLES + OVERLAP)],
-    pre_buf: [[f32; COMBFILTER_MAXPERIOD + MAX_FRAME_SAMPLES]; 2],
     freq: [f32; 2 * MAX_FRAME_SAMPLES],
     x_norm: [f32; 2 * MAX_FRAME_SAMPLES],
 }
@@ -112,12 +120,16 @@ impl CeltEncoder {
             vbr_offset: 0,
             vbr_count: 0,
             in_mem: [[0.0; OVERLAP]; 2],
-            prefilter_mem: [[0.0; COMBFILTER_MAXPERIOD]; 2],
             old_band_e: [0.0; 2 * NB_EBANDS],
             old_log_e: [-28.0; 2 * NB_EBANDS],
             old_log_e2: [-28.0; 2 * NB_EBANDS],
+            mdct_tables: mdct_tables(),
+            mdct_scratch: MdctScratch::default(),
+            bands_scratch: BandsScratch::default(),
+            pre_buf: [[0.0; PRE_BUF_STORAGE]; 2],
+            pre_pos: COMBFILTER_MAXPERIOD,
+            pitch_buf: [0.0; (COMBFILTER_MAXPERIOD + MAX_FRAME_SAMPLES) >> 1],
             in_buf: [0.0; 2 * (MAX_FRAME_SAMPLES + OVERLAP)],
-            pre_buf: [[0.0; COMBFILTER_MAXPERIOD + MAX_FRAME_SAMPLES]; 2],
             freq: [0.0; 2 * MAX_FRAME_SAMPLES],
             x_norm: [0.0; 2 * MAX_FRAME_SAMPLES],
         };
@@ -144,7 +156,10 @@ impl CeltEncoder {
         self.vbr_offset = 0;
         self.vbr_count = 0;
         self.in_mem = [[0.0; OVERLAP]; 2];
-        self.prefilter_mem = [[0.0; COMBFILTER_MAXPERIOD]; 2];
+        for buf in &mut self.pre_buf {
+            buf[..COMBFILTER_MAXPERIOD].fill(0.0);
+        }
+        self.pre_pos = COMBFILTER_MAXPERIOD;
         self.old_band_e = [0.0; 2 * NB_EBANDS];
         self.old_log_e = [-28.0; 2 * NB_EBANDS];
         self.old_log_e2 = [-28.0; 2 * NB_EBANDS];
@@ -324,18 +339,45 @@ impl CeltEncoder {
         let eff_end = self.end.min(NB_EBANDS);
         let in_stride = n + OVERLAP;
 
-        // Pre-emphasis + NaN/clamp + silence detection (also verify `in_mem` overlap has drained).
-        let mut silence = true;
-        for c in 0..cc {
-            for &v in &self.in_mem[c] {
-                if v != 0.0 {
-                    silence = false;
-                }
+        // Slide prefilter history buffer once every ~14 frames instead of copying 8 KB/frame.
+        if self.pre_pos + n > PRE_BUF_STORAGE {
+            let src = self.pre_pos - COMBFILTER_MAXPERIOD;
+            for buf in self.pre_buf.iter_mut().take(cc) {
+                buf.copy_within(src..self.pre_pos, 0);
             }
-            let in_c = &mut self.in_buf[c * in_stride..(c + 1) * in_stride];
-            let mut mem = self.preemph_mem_e[c];
+            self.pre_pos = COMBFILTER_MAXPERIOD;
+        }
+        let pre_start = self.pre_pos;
+        let hist_start = pre_start - COMBFILTER_MAXPERIOD;
+
+        // Pre-emphasis + NaN/clamp + silence detection (also verify `in_mem` overlap has drained).
+        let mut silence = if cc == 2 {
+            let (in0_all, in1_all) = self.in_buf.split_at_mut(in_stride);
+            let (pre0_all, pre1_all) = self.pre_buf.split_at_mut(1);
+            let mut m0 = self.preemph_mem_e[0];
+            let mut m1 = self.preemph_mem_e[1];
+            let body_silent = crate::simd::preemphasis_stereo(
+                &pcm[..n * 2],
+                &mut in0_all[OVERLAP..OVERLAP + n],
+                &mut in1_all[OVERLAP..OVERLAP + n],
+                &mut pre0_all[0][pre_start..pre_start + n],
+                &mut pre1_all[0][pre_start..pre_start + n],
+                &mut m0,
+                &mut m1,
+                CELT_SIG_SCALE,
+                PREEMPH_COEF,
+                self.clip,
+            );
+            self.preemph_mem_e[0] = m0;
+            self.preemph_mem_e[1] = m1;
+            body_silent && !self.in_mem[0].iter().any(|&v| v != 0.0) && !self.in_mem[1].iter().any(|&v| v != 0.0)
+        } else {
+            let mut sil = !self.in_mem[0].iter().any(|&v| v != 0.0);
+            let in_c = &mut self.in_buf[..in_stride];
+            let pre_dst = &mut self.pre_buf[0][pre_start..pre_start + n];
+            let mut mem = self.preemph_mem_e[0];
             for i in 0..n {
-                let mut x = pcm[i * cc + c] * CELT_SIG_SCALE;
+                let mut x = pcm[i] * CELT_SIG_SCALE;
                 if !x.is_finite() {
                     x = 0.0;
                 }
@@ -345,15 +387,14 @@ impl CeltEncoder {
                 let y = x + mem;
                 mem = -PREEMPH_COEF * x;
                 in_c[OVERLAP + i] = y;
+                pre_dst[i] = y;
                 if y != 0.0 {
-                    silence = false;
+                    sil = false;
                 }
             }
-            self.preemph_mem_e[c] = mem;
-            self.pre_buf[c][..COMBFILTER_MAXPERIOD].copy_from_slice(&self.prefilter_mem[c]);
-            self.pre_buf[c][COMBFILTER_MAXPERIOD..COMBFILTER_MAXPERIOD + n]
-                .copy_from_slice(&in_c[OVERLAP..OVERLAP + n]);
-        }
+            self.preemph_mem_e[0] = mem;
+            sil
+        };
 
         // Encode silence flag (logp = 15, tell == 1).
         let mut tell = enc.tell();
@@ -381,19 +422,28 @@ impl CeltEncoder {
         let mut prefilter_tapset = 0usize;
         if nb_available_bytes > 12 * c_stream && self.start == 0 && !silence && !self.disable_pf && self.complexity >= 5
         {
-            let mut pitch_buf = [0.0f32; (COMBFILTER_MAXPERIOD + MAX_FRAME_SAMPLES) >> 1];
             let p_len = COMBFILTER_MAXPERIOD + n;
-            let ch1 = if cc == 2 { Some(&self.pre_buf[1][..p_len]) } else { None };
-            pitch_downsample(&self.pre_buf[0][..p_len], ch1, &mut pitch_buf[..p_len >> 1], p_len);
+            let p_half = p_len >> 1;
+            let ch1 = if cc == 2 {
+                Some(&self.pre_buf[1][hist_start..hist_start + p_len])
+            } else {
+                None
+            };
+            pitch_downsample(
+                &self.pre_buf[0][hist_start..hist_start + p_len],
+                ch1,
+                &mut self.pitch_buf[..p_half],
+                p_len,
+            );
             let raw_pitch = pitch_search(
-                &pitch_buf[COMBFILTER_MAXPERIOD >> 1..p_len >> 1],
-                &pitch_buf[..p_len >> 1],
+                &self.pitch_buf[COMBFILTER_MAXPERIOD >> 1..p_half],
+                &self.pitch_buf[..p_half],
                 n,
                 COMBFILTER_MAXPERIOD - COMBFILTER_MINPERIOD,
             );
             pitch_index = COMBFILTER_MAXPERIOD - raw_pitch;
             gain1 = remove_doubling(
-                &pitch_buf[..p_len >> 1],
+                &self.pitch_buf[..p_half],
                 COMBFILTER_MAXPERIOD,
                 COMBFILTER_MINPERIOD,
                 n,
@@ -462,7 +512,7 @@ impl CeltEncoder {
             pf_on = true;
         }
 
-        // Apply pitch prefilter (FIR comb) and advance `in_mem` & `prefilter_mem`.
+        // Apply pitch prefilter (FIR comb) and advance `in_mem` & sliding `pre_pos`.
         self.prefilter_period = self.prefilter_period.max(COMBFILTER_MINPERIOD);
         let pitch_clamped = pitch_index.clamp(COMBFILTER_MINPERIOD, COMBFILTER_MAXPERIOD - 2);
         for c in 0..cc {
@@ -472,7 +522,7 @@ impl CeltEncoder {
                 comb_filter_fir(
                     &mut in_c[OVERLAP..OVERLAP + n],
                     &self.pre_buf[c],
-                    COMBFILTER_MAXPERIOD,
+                    pre_start,
                     self.prefilter_period,
                     pitch_clamped,
                     n,
@@ -484,10 +534,8 @@ impl CeltEncoder {
                 );
             }
             self.in_mem[c].copy_from_slice(&in_c[n..n + OVERLAP]);
-            self.prefilter_mem[c].copy_within(n..COMBFILTER_MAXPERIOD, 0);
-            self.prefilter_mem[c][COMBFILTER_MAXPERIOD - n..COMBFILTER_MAXPERIOD]
-                .copy_from_slice(&self.pre_buf[c][COMBFILTER_MAXPERIOD..COMBFILTER_MAXPERIOD + n]);
         }
+        self.pre_pos += n;
 
         // Transient analysis and signaling.
         let mut is_transient = false;
@@ -503,12 +551,14 @@ impl CeltEncoder {
         }
 
         // Forward MDCTs.
-        compute_mdcts(
+        compute_mdcts_with_scratch(
             short_blocks,
             &self.in_buf[..cc * in_stride],
             &mut self.freq[..cc * n],
             cc,
             lm,
+            self.mdct_tables,
+            &mut self.mdct_scratch,
         );
 
         // Optional stereo -> mono downmix in MDCT domain.
@@ -793,7 +843,7 @@ impl CeltEncoder {
             let (x0, x1) = self.x_norm.split_at_mut(n);
             let y_opt = if c_stream == 2 { Some(&mut x1[..n]) } else { None };
             let mut ec = EntropyCoder::Encode(&mut enc);
-            quant_all_bands(
+            quant_all_bands_with_scratch(
                 self.start,
                 self.end,
                 &mut x0[..n],
@@ -814,6 +864,7 @@ impl CeltEncoder {
                 &mut self.rng,
                 false,
                 false,
+                &mut self.bands_scratch,
             );
         }
 
@@ -897,27 +948,61 @@ fn transient_analysis(input: &[f32], len: usize, channels: usize) -> bool {
     debug_assert!(len <= MAX_FRAME_SAMPLES + OVERLAP && n_bins <= 18);
 
     let mut bins = [0.0f32; 18];
-    let mut tmp = [0.0f32; MAX_FRAME_SAMPLES + OVERLAP];
 
-    for c in 0..channels {
-        let ch = &input[c * len..(c + 1) * len];
-        // High-pass filter: (1 - 2*z^-1 + z^-2) / (1 - z^-1 + 0.5*z^-2).
+    if channels == 2 {
+        let ch0 = &input[..len];
+        let ch1 = &input[len..2 * len];
+        let mut mem0_0 = 0.0f32;
+        let mut mem1_0 = 0.0f32;
+        let mut mem0_1 = 0.0f32;
+        let mut mem1_1 = 0.0f32;
+        for (bi, bin) in bins.iter_mut().take(n_bins).enumerate() {
+            let base = bi * BLOCK;
+            let start = if bi == 0 { 12.min(BLOCK) } else { 0 };
+            for j in 0..start {
+                let x0 = ch0[base + j];
+                let y0 = mem0_0 + x0;
+                mem0_0 = mem1_0 + y0 - 2.0 * x0;
+                mem1_0 = x0 - 0.5 * y0;
+                let x1 = ch1[base + j];
+                let y1 = mem0_1 + x1;
+                mem0_1 = mem1_1 + y1 - 2.0 * x1;
+                mem1_1 = x1 - 0.5 * y1;
+            }
+            let mut max_abs = 0.0f32;
+            for j in start..BLOCK {
+                let x0 = ch0[base + j];
+                let y0 = mem0_0 + x0;
+                mem0_0 = mem1_0 + y0 - 2.0 * x0;
+                mem1_0 = x0 - 0.5 * y0;
+                let x1 = ch1[base + j];
+                let y1 = mem0_1 + x1;
+                mem0_1 = mem1_1 + y1 - 2.0 * x1;
+                mem1_1 = x1 - 0.5 * y1;
+                max_abs = max_abs.max(y0.abs()).max(y1.abs());
+            }
+            *bin = max_abs;
+        }
+    } else {
+        let ch = &input[..len];
         let mut mem0 = 0.0f32;
         let mut mem1 = 0.0f32;
-        for (i, &x) in ch.iter().enumerate() {
-            let y = mem0 + x;
-            mem0 = mem1 + y - 2.0 * x;
-            mem1 = x - 0.5 * y;
-            tmp[i] = y;
-        }
-        // Discard startup transient from zeroed filter memory.
-        for slot in tmp.iter_mut().take(12.min(len)) {
-            *slot = 0.0;
-        }
-        for (i, bin) in bins.iter_mut().take(n_bins).enumerate() {
-            let mut max_abs = *bin;
-            for &v in &tmp[i * BLOCK..(i + 1) * BLOCK] {
-                max_abs = max_abs.max(v.abs());
+        for (bi, bin) in bins.iter_mut().take(n_bins).enumerate() {
+            let base = bi * BLOCK;
+            let start = if bi == 0 { 12.min(BLOCK) } else { 0 };
+            for j in 0..start {
+                let x = ch[base + j];
+                let y = mem0 + x;
+                mem0 = mem1 + y - 2.0 * x;
+                mem1 = x - 0.5 * y;
+            }
+            let mut max_abs = 0.0f32;
+            for j in start..BLOCK {
+                let x = ch[base + j];
+                let y = mem0 + x;
+                mem0 = mem1 + y - 2.0 * x;
+                mem1 = x - 0.5 * y;
+                max_abs = max_abs.max(y.abs());
             }
             *bin = max_abs;
         }
@@ -1123,15 +1208,8 @@ fn tf_encode(
 fn alloc_trim_analysis(x: &[f32], band_log_e: &[f32], end: usize, lm: usize, channels: usize, n0: usize) -> i32 {
     let mut trim_index = 5i32;
     if channels == 2 {
-        let mut sum = 0.0f32;
-        for i in 0..8 {
-            let mut partial = 0.0f32;
-            for j in (EBANDS[i] << lm)..(EBANDS[i + 1] << lm) {
-                partial += x[j] * x[n0 + j];
-            }
-            sum += partial;
-        }
-        sum *= 0.125;
+        let len = EBANDS[8] << lm;
+        let sum = 0.125 * crate::simd::inner_prod(&x[..len], &x[n0..n0 + len]);
         if sum > 0.995 {
             trim_index -= 4;
         } else if sum > 0.92 {
@@ -1171,20 +1249,17 @@ fn alloc_trim_analysis(x: &[f32], band_log_e: &[f32], end: usize, lm: usize, cha
 
 /// L1 mid/side vs left/right stereo entropy heuristic (`stereo_analysis`).
 fn stereo_analysis(x: &[f32], lm: usize, n0: usize) -> bool {
+    let len = EBANDS[13] << lm;
     let mut sum_lr = 1e-15_f32;
     let mut sum_ms = 1e-15_f32;
-    for i in 0..13 {
-        for j in (EBANDS[i] << lm)..(EBANDS[i + 1] << lm) {
-            let l = x[j];
-            let r = x[n0 + j];
-            let m = l + r;
-            let s = l - r;
-            sum_lr += l.abs() + r.abs();
-            sum_ms += m.abs() + s.abs();
-        }
+    for (&l, &r) in x[..len].iter().zip(x[n0..n0 + len].iter()) {
+        let m = l + r;
+        let s = l - r;
+        sum_lr += l.abs() + r.abs();
+        sum_ms += m.abs() + s.abs();
     }
     sum_ms *= std::f32::consts::FRAC_1_SQRT_2;
     let thetas = if lm <= 1 { 5 } else { 13 };
-    let bins = (EBANDS[13] << (lm + 1)) as f32;
+    let bins = (len << 1) as f32;
     (bins + thetas as f32) * sum_ms > bins * sum_lr
 }

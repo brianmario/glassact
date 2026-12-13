@@ -63,22 +63,67 @@ pub const fn celt_lcg_rand(seed: u32) -> u32 {
     seed.wrapping_mul(1664525).wrapping_add(1013904223)
 }
 
-/// `log2(x)` matching RFC 6716 float `celt_log2`.
+/// Fast full-precision `log2(x)` for positive `x` matching RFC 6716 float `celt_log2`
+/// (max error `< 2e-7` across positive normal floats; zero libm call).
 #[inline]
 pub fn celt_log2(x: f32) -> f32 {
-    (std::f64::consts::LOG2_E * (x as f64).ln()) as f32
+    if !x.is_finite() || x <= 0.0 {
+        return (std::f64::consts::LOG2_E * (x as f64).ln()) as f32;
+    }
+    let bits = x.to_bits();
+    let exp_bits = (bits >> 23) & 0xFF;
+    if exp_bits == 0 {
+        // Subnormal fallback.
+        return (std::f64::consts::LOG2_E * (x as f64).ln()) as f32;
+    }
+    let mut e = (exp_bits as i32) - 127;
+    let mut m = f32::from_bits((bits & 0x007F_FFFF) | 0x3F80_0000); // in [1.0, 2.0)
+    if m >= std::f32::consts::SQRT_2 {
+        m *= 0.5;
+        e += 1;
+    }
+    // `m in [sqrt(0.5), sqrt(2))` => `|y| = |(m - 1) / (m + 1)| <= 0.1716`, `y^9 < 1.3e-7`.
+    let y = (m - 1.0) / (m + 1.0);
+    let y2 = y * y;
+    let frac = y * (2.885_39 + y2 * (0.961_796_7 + y2 * (0.577_078_02 + y2 * 0.412_198_6)));
+    (e as f32) + frac
 }
 
-/// `2^x` matching RFC 6716 float `celt_exp2`.
+/// Fast full-precision `2^x` matching RFC 6716 float `celt_exp2`
+/// (max relative error `<= 2.5e-7` across `[-126, 126]`; zero libm call).
 #[inline]
 pub fn celt_exp2(x: f32) -> f32 {
-    (std::f64::consts::LN_2 * (x as f64)).exp() as f32
+    if x < -126.0 {
+        return 0.0;
+    }
+    if x.is_nan() || x > 126.0 {
+        return (std::f64::consts::LN_2 * (x as f64)).exp() as f32;
+    }
+    let int_f = x.round();
+    let frac = x - int_f; // in [-0.5, 0.5]
+    let int_i = int_f as i32;
+    let pow2_int = f32::from_bits(((int_i + 127) as u32) << 23);
+    // Degree-6 polynomial for `2^frac` on `[-0.5, 0.5]` (omitted term <= 1.2e-7 = 1 ULP).
+    let poly = 1.0
+        + frac
+            * (std::f32::consts::LN_2
+                + frac
+                    * (0.240_226_5
+                        + frac * (0.055_504_11 + frac * (0.009_618_13 + frac * (0.001_333_36 + frac * 0.000_154_04)))));
+    pow2_int * poly
 }
 
-/// `cos(pi/2 * x)` matching RFC 6716 float `celt_cos_norm`.
+/// Fast full-precision `cos(pi/2 * x)` for `x in [0, 1]` matching RFC 6716 `celt_cos_norm`
+/// (max error `< 2e-7`; zero libm call).
 #[inline]
 pub fn celt_cos_norm(x: f32) -> f32 {
-    (std::f32::consts::FRAC_PI_2 * x).cos()
+    if !(0.0..=1.0).contains(&x) {
+        return (std::f32::consts::FRAC_PI_2 * x).cos();
+    }
+    let u = x * x;
+    1.0 + u
+        * (-1.233_700_5
+            + u * (0.253_669_5 + u * (-0.020_863_48 + u * (0.000_919_26 + u * (-0.000_025_202 + u * 0.000_000_471)))))
 }
 
 #[cfg(test)]
@@ -101,5 +146,29 @@ mod tests {
         let mid = bitexact_cos(8192);
         assert!((mid - 23170).abs() <= 2);
         assert_eq!(bitexact_log2tan(mid, mid), 0);
+    }
+
+    #[test]
+    fn fast_celt_transcendentals_match_f64_libm() {
+        for i in 0..=1000 {
+            let t = (i as f32) / 1000.0;
+            let cos_got = celt_cos_norm(t);
+            let cos_ref = (std::f64::consts::FRAC_PI_2 * (t as f64)).cos() as f32;
+            assert!(
+                (cos_got - cos_ref).abs() <= 3e-7,
+                "cos t={t}: got={cos_got} ref={cos_ref}"
+            );
+
+            let x = -30.0 + 62.0 * t;
+            let exp_got = celt_exp2(x);
+            let exp_ref = (std::f64::consts::LN_2 * (x as f64)).exp() as f32;
+            let rel = (exp_got - exp_ref).abs() / exp_ref.abs().max(1e-30);
+            assert!(rel <= 3e-7, "exp2 x={x}: got={exp_got} ref={exp_ref} rel={rel}");
+
+            let v = 1e-6_f32 * (2.0_f32).powf(40.0 * t);
+            let log_got = celt_log2(v);
+            let log_ref = (std::f64::consts::LOG2_E * (v as f64).ln()) as f32;
+            assert!((log_got - log_ref).abs() <= 3e-7 * log_ref.abs().max(1.0), "log2 v={v}");
+        }
     }
 }
