@@ -131,8 +131,8 @@ public final class ScreenCapture<Backend: CaptureBackend>: @unchecked Sendable {
     }
 
     /// Main thread. Rebuild the stream of `filter` at a new output size,
-    /// keeping whether the pointer is drawn in. The frame rate goes back to
-    /// 60. False, with nothing changed but the old stream stopped, if the
+    /// keeping whether the pointer is drawn in. The caller supplies the
+    /// current session rate. False, with nothing changed but the old stream stopped, if the
     /// stream couldn't be made.
     ///
     /// The old stream is fully stopped before the new one starts, and a
@@ -141,13 +141,13 @@ public final class ScreenCapture<Backend: CaptureBackend>: @unchecked Sendable {
     /// leaving it capturing untracked. If the new one fails to start,
     /// recovery takes over.
     @discardableResult
-    public func restart(filter: Backend.Filter, width: Int, height: Int) -> Bool {
+    public func restart(filter: Backend.Filter, width: Int, height: Int, framesPerSecond: Int = 60) -> Bool {
         guard isActive else { return false }
         generation += 1
         let generation = generation
         let old = stream
         stream = nil
-        let settings = CaptureSettings(width: width, height: height,
+        let settings = CaptureSettings(width: width, height: height, framesPerSecond: framesPerSecond,
                                        showsCursor: self.settings?.showsCursor ?? true)
         let made: (stream: Backend.Stream, token: Int)
         do {
@@ -195,12 +195,10 @@ public final class ScreenCapture<Backend: CaptureBackend>: @unchecked Sendable {
         }
     }
 
-    /// Main thread: 1 fps while the viewer is occluded, 60 otherwise. A
-    /// stream mid-restart starts at 60 unless changed again while restarting;
-    /// updates arriving while a stream is starting, restarting, or recovering
+    /// Main thread. Updates arriving while a stream is starting, restarting, or recovering
     /// (`stream == nil`) are stored in `settings` and reconciled on `adopt`.
     public func setFrameRate(_ framesPerSecond: Int) {
-        guard var settings else { return }
+        guard var settings, settings.framesPerSecond != framesPerSecond else { return }
         settings.framesPerSecond = framesPerSecond
         self.settings = settings
         stream?.apply(settings)

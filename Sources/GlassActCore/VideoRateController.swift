@@ -122,8 +122,9 @@ public struct VideoRateController: Sendable {
     private var lastBackoffUS: UInt64 = 0
     private var tokens = 0
     private var tokensAtUS: UInt64 = 0
-    /// Recent network-queue readings (time, µs) for the jitter filter.
-    private var queueRing = [(UInt64, UInt64)](repeating: (0, 0), count: 64) // ~1 s of 60 Hz ticks
+    /// Keep a full second of queue readings even at 120 Hz. The filter
+    /// still expires readings by timestamp when capture slows or stops.
+    private var queueRing = [(UInt64, UInt64)](repeating: (0, 0), count: 128)
     private var queueRingNext = 0
     /// The queue signal is the MINIMUM reading over this window: a queue
     /// that stands shows in every sample; cellular jitter doesn't (the

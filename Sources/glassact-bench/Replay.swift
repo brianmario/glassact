@@ -9,7 +9,7 @@ private let loopOnlyFlags = ["drop", "dup", "reorder", "latency", "seed", "video
                              "link-mbit", "link-buffer-ms", "hybrid-q", "hybrid-colour", "hybrid-key-ms", "hybrid-key-link-ms", "hybrid-min-qindex", "hybrid-fast-cdef", "no-key-complexity", "frames", "score-every", "present-frames",
                              "fault-decode", "fault-reset", "fault-dissolve", "check-pictures",
                              "no-check-pictures", "fault-reset-untold", "decoder", "chroma", "score-rgb-every",
-                             "power-save", "power-save-idle-ms", "pause-at", "pause-s", "repeat"]
+                             "power-save", "power-save-idle-ms", "pause-at", "pause-s", "repeat", "capture-hz"]
 
 let replayCommand = Command(
     name: "replay",
@@ -38,6 +38,7 @@ let replayCommand = Command(
         .bool("hybrid-fast-cdef", "loop experiment, --video hybrid: the encoder's fast (mostly-new) pictures keep CDEF (AV1HybridEncoder.NewPictureEffort.cdef)"),
         .bool("no-key-complexity", "loop experiment, --video hybrid: disable the per-picture key-frame complexity prior"),
         .int("frames", "<n>", 1...1_000_000, "loop: feed only the trace's first n frames"),
+        .choice("capture-hz", ["60", "120"], "loop: retime the same input frames at a fixed Hz and negotiate that capture rate (default recorded timestamps)"),
         .string("fault-decode", "<n,…>", "loop, real codecs: the Viewer's nth frames (from 1, over the session) reach its decoder corrupted, which fails and is rebuilt (deterministic)"),
         .string("fault-reset", "<n,…>", "loop, real codecs: the video stream fails once the Host has sent n frames (what's in flight is lost; the Viewer hears at once, the Host 20 ms later)"),
         .string("fault-dissolve", "<n,…>", "loop, real codecs: the Host's region dissolves once it has sent n frames (it re-forms as the screen changes)"),

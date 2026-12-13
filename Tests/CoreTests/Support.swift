@@ -260,6 +260,7 @@ final class Harness {
          viewerDecoders: ViewerVideoDecoders? = nil,
          hostAV1FromGlassAct: Bool = false,
          fastLink: Bool = false,
+         highRefresh: Bool = false,
          sendClock: Bool = false,
          encodeTimer: (@Sendable () -> UInt64)? = nil,
          viewerQualityPolicy: (floor: Int, preferSharpness: Bool, preferSmoothness: Bool)? = nil) {
@@ -292,6 +293,10 @@ final class Harness {
                                   supportedVideoCodecs: viewerCodecs)
         }
         viewer.initialQualityPolicy = viewerQualityPolicy
+        if highRefresh {
+            host.extraHelloCaps |= WireCaps.highRefresh
+            viewer.requestHighRefresh = true
+        }
         link.a.onControl = { [weak self] data in
             guard let self else { return }
             self.host.handleControl(data, nowUS: self.link.nowUS)
@@ -329,6 +334,7 @@ final class Harness {
                           videoAV1FromGlassAct: hostAV1FromGlassAct,
                           startFrameSeq: seed,
                           clock: hostClock)
+        host.extraHelloCaps |= previous.extraHelloCaps & WireCaps.highRefresh
         host.continueSession(from: previous)
         link.a.onControl = { [weak self] data in
             guard let self else { return }

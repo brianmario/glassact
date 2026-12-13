@@ -248,6 +248,9 @@ public final class HostShareServer: @unchecked Sendable {
         }
     )
 
+    // Main-thread session rate, including a pause. A restart may precede
+    // the replacement engine's HELLO_OK or even the first capture frame.
+    private var captureFPS = 60
     private lazy var capture: ScreenCapture<ScreenCaptureKitBackend> = {
         let capture = ScreenCapture(backend: ScreenCaptureKitBackend(), frames: slot, onFrame: { [weak self] in
             self?.encodeQueue.async { [weak self] in self?.drainSlot() }
@@ -944,7 +947,7 @@ public final class HostShareServer: @unchecked Sendable {
         captureScope.setGeometry(origin: origin, pixelScale: scale * size.factor,
                                  captureWidth: size.w, captureHeight: size.h)
         displayController.lastFilter = filter
-        capture.start(filter: filter, settings: CaptureSettings(width: size.w, height: size.h))
+        capture.start(filter: filter, settings: CaptureSettings(width: size.w, height: size.h, framesPerSecond: captureFPS))
     }
 
     private func captureEvent(_ event: ScreenCapture<ScreenCaptureKitBackend>.Event) {
@@ -1134,11 +1137,12 @@ public final class HostShareServer: @unchecked Sendable {
         )
     }
 
-    private func applyCaptureRate(paused: Bool, transport: (any HostSessionTransport)?) {
+    private func applyCaptureRate(_ fps: Int, transport: (any HostSessionTransport)?) {
         guard options.startCaptureOnConnect else { return }
         DispatchQueue.main.async { [weak self, weak transport] in
             guard let self, self.isLiveSession(transport) else { return }
-            self.capture.setFrameRate(paused ? 1 : 60)
+            self.captureFPS = fps
+            self.capture.setFrameRate(fps)
         }
     }
 
@@ -1303,7 +1307,7 @@ public final class HostShareServer: @unchecked Sendable {
                 refreshScreenLockState: { [weak self] in self?.refreshScreenLockState() },
                 restartCaptureStream: { [weak self] filter, width, height in
                     guard let self, self.options.startCaptureOnConnect else { return false }
-                    return self.capture.restart(filter: filter, width: width, height: height)
+                    return self.capture.restart(filter: filter, width: width, height: height, framesPerSecond: self.captureFPS)
                 },
                 retryCaptureNow: { [weak self] in
                     guard let self, self.options.startCaptureOnConnect else { return }
@@ -1497,6 +1501,7 @@ public final class HostShareServer: @unchecked Sendable {
             ? displayController.resolveGeometryFinalForHello()
             : true
         engine.extraHelloCaps = (geometryFinal ? WireCaps.geometryFinal : 0)
+            | (options.startCaptureOnConnect ? WireCaps.highRefresh : 0)
             | ((options.capabilities.contains(.singleWindow) && !locked) ? WireCaps.windowList : 0)
             | (options.capabilities.contains(.viewerLogs) ? WireCaps.logUpload : 0)
             | (options.capabilities.contains(.agentControl) ? WireCaps.agentControl : 0)
@@ -1600,10 +1605,11 @@ public final class HostShareServer: @unchecked Sendable {
             }
         }
         if options.capabilities.contains(.resize) {
-            engine.onResizeRequested = { [weak self, weak transport] requested, w, h, scale in
-                guard let self, let transport else { return }
+            engine.onResizeRequested = { [weak self, weak engine, weak transport] requested, w, h, scale in
+                guard let self, let engine, let transport else { return }
                 self.displayController.handleResizeRequestFromEngine(
-                    mode: requested, widthPoints: w, heightPoints: h, scale: scale, transport: transport)
+                    mode: requested, widthPoints: w, heightPoints: h, scale: scale, transport: transport,
+                    highRefresh: engine.highRefreshNegotiated)
             }
             engine.onScalePressureConstrained = { [weak self, weak engine, weak transport] in
                 let why = engine?.scaleReason ?? ""
@@ -1623,9 +1629,9 @@ public final class HostShareServer: @unchecked Sendable {
                 engine.armScaleRecovery(fullPixels: recovery.pixels, holdUS: recovery.holdUS)
             }
         }
-        engine.onPausedChanged = { [weak self, weak transport] paused in
-            guard let self else { return }
-            self.applyCaptureRate(paused: paused, transport: transport)
+        engine.onPausedChanged = { [weak self, weak engine, weak transport] paused in
+            guard let self, let engine else { return }
+            self.applyCaptureRate(engine.captureFramesPerSecond, transport: transport)
             if self.options.capabilities.contains(.textFocus) { self.textFocusWatch.refreshGateNow() }
             self.emitStatus(paused ? "viewer occluded — content paused (keep-alives only)"
                                    : "viewer visible — capture at full rate")
@@ -1912,7 +1918,10 @@ public final class HostShareServer: @unchecked Sendable {
     }
 
     private func noteHandshakeCompleteOnEncodeQueue(transport: (any HostSessionTransport)?) {
-        emitStatus("handshake complete — streaming to viewer")
+        guard let engine else { return }
+        let fps = engine.captureFramesPerSecond
+        applyCaptureRate(fps, transport: transport)
+        emitStatus("handshake complete — streaming to viewer (capture up to \(fps) fps)")
         if options.capabilities.contains(.textFocus) { textFocusWatch.refreshGateNow() }
         if let transport, options.capabilities.contains(.displayChoice) {
             displayController.flushPendingDisplaySwitchOnHandshakeComplete(for: transport)
@@ -2073,6 +2082,12 @@ public final class HostShareServer: @unchecked Sendable {
     }
 
     private func endSession() {
+        // Capture can stay warm between viewers. Don't leak 120 Hz or
+        // the old viewer's pause into the next connection.
+        if captureFPS != 60 {
+            captureFPS = 60
+            capture.setFrameRate(60)
+        }
         cancelPendingUnlock()
         if options.capabilities.contains(.textFocus) { textFocusWatch.sessionEnded() }
         if options.capabilities.contains(.resize) || options.capabilities.contains(.displayChoice) {

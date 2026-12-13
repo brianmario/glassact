@@ -341,6 +341,19 @@ import GlassActCore
         #expect(c.rate == 0, "jitter read as a queue: rate \(c.rate)")
     }
 
+    @Test func highRefreshRetainsAFullSecondOfQueueReadings() {
+        var c = VideoRateController()
+        // Small offers keep the startup ramp at its first step. A 64-slot
+        // buffer loses the initial clean reading before the 750 ms check.
+        for i in 0...150 {
+            c.noteHanded(1_000)
+            c.observe(nowUS: 1_000_000 + UInt64(i) * 1_000_000 / 120,
+                      backlogBytes: 0, networkQueueUS: i == 0 ? 0 : 100_000)
+            if i == 120 { #expect(c.rate == 0) }
+        }
+        #expect(c.rate > 0)
+    }
+
     @Test func noQueueNoCap() {
         var c = VideoRateController()
         _ = drive(&c, from: 1_000_000, seconds: 3, perTick: 6_250, queue: { _ in 10_000 })

@@ -101,7 +101,7 @@ public enum CaptureStop: Sendable {
 public struct CaptureSettings: Equatable, Sendable {
     public var width: Int
     public var height: Int
-    /// 60, or 1 while the viewer is occluded (§4.9 pause hint).
+    /// 60 by default, up to 120 with highRefresh, 1 while occluded (§4.9).
     public var framesPerSecond: Int
     /// The pointer drawn into the pixels: true until the cursor cap is
     /// active (CURSOR_POS/IMAGE instead).

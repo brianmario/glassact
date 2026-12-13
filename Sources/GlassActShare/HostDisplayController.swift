@@ -588,7 +588,8 @@ public final class HostDisplayController: @unchecked Sendable {
         widthPoints w: Int,
         heightPoints h: Int,
         scale: Int,
-        transport: any HostSessionTransport
+        transport: any HostSessionTransport,
+        highRefresh: Bool = false
     ) {
         let tid = ObjectIdentifier(transport)
         guard agentAccess.matches(transportID: tid) else { return }
@@ -605,7 +606,8 @@ public final class HostDisplayController: @unchecked Sendable {
                 self.environment.onStatus("already native — proceeding")
                 self.reofferGeometryFinal(for: transport)
             } else {
-                self.applyResize(mode: mode, widthPoints: w, heightPoints: h, scale: scale, for: transport)
+                self.applyResize(mode: mode, widthPoints: w, heightPoints: h, scale: scale,
+                                 highRefresh: highRefresh, for: transport)
             }
         }
     }
@@ -616,6 +618,7 @@ public final class HostDisplayController: @unchecked Sendable {
         widthPoints: Int,
         heightPoints: Int,
         scale: Int,
+        highRefresh: Bool = false,
         for targetTransport: any HostSessionTransport
     ) {
         guard environment.isLiveSession(targetTransport) else { return }
@@ -637,7 +640,7 @@ public final class HostDisplayController: @unchecked Sendable {
         guard lastFilter != nil else { environment.onStatus("resize: ignored (no capture filter)"); return }
         if mode == Int(GeometryMode.virtualDisplay) {
             applyVirtualDisplay(widthPoints: widthPoints, heightPoints: heightPoints, scale: scale,
-                                for: targetTransport)
+                                highRefresh: highRefresh, for: targetTransport)
             return
         }
         if virtualDisplay != nil {
@@ -1370,6 +1373,7 @@ public final class HostDisplayController: @unchecked Sendable {
         widthPoints: Int,
         heightPoints: Int,
         scale: Int,
+        highRefresh: Bool,
         for targetTransport: any HostSessionTransport
     ) {
         guard environment.isLiveSession(targetTransport) else { return }
@@ -1386,13 +1390,13 @@ public final class HostDisplayController: @unchecked Sendable {
         let (w, h, s) = Self.virtualDisplaySize(widthPoints: widthPoints, heightPoints: heightPoints, scale: scale)
         let scope = captureScope.snapshot()
         if let vd = virtualDisplay, vd.widthPoints == w, vd.heightPoints == h, vd.scale == s,
-           vd.isMirrored, vd.isInMode, scope.captureWidth == w * s, scope.captureHeight == h * s {
+           (vd.refreshRate == 120) == highRefresh, vd.isMirrored, vd.isInMode, scope.captureWidth == w * s, scope.captureHeight == h * s {
             captureModified = true
             environment.onStatus("resize: virtual display already \(w)×\(h) — re-offering final")
             reofferGeometryFinal(for: targetTransport)
             return
         }
-        if let vd = virtualDisplay, vd.scale == s, vd.resize(widthPoints: w, heightPoints: h) {
+        if let vd = virtualDisplay, vd.scale == s, vd.resize(widthPoints: w, heightPoints: h, highRefresh: highRefresh) {
             captureModified = true
             appliedDisplaySize = (w, h)
             vd.mirror(false)
@@ -1407,11 +1411,11 @@ public final class HostDisplayController: @unchecked Sendable {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self, weak targetTransport] in
                 guard let self, let targetTransport, self.environment.isLiveSession(targetTransport) else { return }
                 self.applyVirtualDisplay(widthPoints: widthPoints, heightPoints: heightPoints, scale: scale,
-                                         for: targetTransport)
+                                         highRefresh: highRefresh, for: targetTransport)
             }
             return
         }
-        guard let vd = VirtualDisplay.make(widthPoints: w, heightPoints: h, scale: s) else {
+        guard let vd = VirtualDisplay.make(widthPoints: w, heightPoints: h, scale: s, highRefresh: highRefresh) else {
             environment.onStatus("virtual display unavailable — using Client Resolution")
             applyResize(mode: Int(GeometryMode.clientResolution), widthPoints: widthPoints,
                         heightPoints: heightPoints, scale: scale, for: targetTransport)
@@ -1462,6 +1466,14 @@ public final class HostDisplayController: @unchecked Sendable {
             }
             return
         }
+        // Settings can be accepted without the mode ever coming online.
+        // Leave half of the existing bring-up deadline for the 60 Hz mode.
+        if attempt == 15, vd.refreshRate == 120, !vd.isOnline || !vd.isInMode,
+           vd.resize(widthPoints: vd.widthPoints, heightPoints: vd.heightPoints, highRefresh: false) {
+            environment.onStatus("virtual display 120 Hz unavailable — falling back to 60 Hz")
+            retry()
+            return
+        }
         guard vd.isOnline, vd.selectMode() else { retry(); return }
         if !vd.isMirrored { vd.mirror(true) }
         Task { @MainActor [weak self, weak targetTransport] in
@@ -1486,7 +1498,7 @@ public final class HostDisplayController: @unchecked Sendable {
             }
             self.environment.onScopeChanged()
             let bounds = CGDisplayBounds(vd.displayID)
-            self.environment.onStatus("virtual display \(vd.widthPoints)×\(vd.heightPoints) online"
+            self.environment.onStatus("virtual display \(vd.widthPoints)×\(vd.heightPoints) at \(vd.refreshRate) Hz online"
                                       + (vd.isMirrored ? ", desktop mirrored to it" : " (mirroring refused)")
                                       + " — sharing it")
             self.restartCapture(pixelWidth: vd.widthPoints * vd.scale, pixelHeight: vd.heightPoints * vd.scale,

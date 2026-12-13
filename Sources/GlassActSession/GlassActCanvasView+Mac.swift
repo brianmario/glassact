@@ -209,6 +209,7 @@ open class GlassActCanvasView: NSView {
         binding.presenter.attachMetal(to: contentLayer)
         layoutContent()
         let link = displayLink(target: self, selector: #selector(present))
+        link.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: 120, preferred: 120)
         link.add(to: .main, forMode: .common)
         cleanup.withLock { $0.link = link }
     }

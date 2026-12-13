@@ -424,6 +424,60 @@ Newest first. Entries keep the names and numbers of their day: a later
 entry may supersede an earlier one, and the decisions table above says
 which.
 
+### 60 and 120 Hz capture (2026-12-12)
+
+Apple M4 Pro, release `glassact-bench`, HEVC. The previous capture ceiling
+was 60 Hz. With `highRefresh` both peers can select 120 Hz. Actual throughput
+depends on the source, encoder, link and display.
+
+**Real-time encoder pacing.** `pace` drives the encoder with the same frames
+and the shipping three-frame limit at each input cadence. It includes the
+region diff and newest-wins skips. It excludes ScreenCaptureKit, networking,
+decoding and display scheduling. Each cell is one run, including startup.
+
+| Input | 60 Hz delivered | 120 Hz delivered | Encode p50 / p95 at 60 Hz | Encode p50 / p95 at 120 Hz |
+|---|---:|---:|---:|---:|
+| 1920×1080 synthetic `panel`, seed 254, 240 frames | 59.7 fps (239) | 117.5 fps (235) | 8.1 / 8.7 ms | 8.6 / 10.9 ms |
+| 5120×2880 `movie` (`1793736335`), first 120 frames | 44.5 fps (89) | 56.0 fps (56) | 51.9 / 66.8 ms | 41.8 / 91.5 ms |
+
+The 5K encoder saturated. At twice the offered rate, 64 of 120 ticks
+skipped instead of 31. Both runs saw higher p95 encode times at 120 Hz.
+We keep the pending limit at three to bound work already queued behind
+a slow frame. These numbers measure throughput at each input cadence.
+They give no guarantee of 120 fps on a live connection.
+
+**Full loop in virtual time.** `replay --capture-hz` retimes each source
+frame once, preserving dirty rects, and exercises HELLO/HELLO_OK. Both
+rates settled byte-exact on both traces. The 5K run applied all 120 video
+frames at either rate and sent 15.59 MB each. Time to exact after the last
+frame rose from 2,200 to 2,880 ms. At 120 Hz quiet uses the full 2.1 s
+deadline instead of the earlier 90-tick shortcut, preserving the region
+across gaps in motion. The same input also gives the link less time to
+ramp up before the repaint.
+
+The panel sent 8.08 → 15.61 MB and reached exact pixels 16 → 2,128 ms
+after the last frame. Playing the changes in half the time crossed the
+existing 5,000 heavy tiles per 500 ms LAN budget. The Host re-formed
+video once (21 → 174 video frames). The physical decode budget stays
+fixed to protect the Viewer. Repeating the panel with 5% loss, 1%
+duplication, 10% reordering and a five-second pause also settled byte-exact
+at both rates (21 / 24 dropped datagrams, zero undecodable frames).
+
+```sh
+B=.build/release/glassact-bench
+P=/tmp/glassact-high-refresh-panel.scap
+"$B" synth --kind panel --seed 254 --width 1920 --height 1080 --frames 240 --out "$P"
+# Repeat with P="$T/glassact-1793736335.scap" and --frames 120.
+for ms in 16.667 8.333; do
+  "$B" pace --trace "$P" --codec hevc --pending 3 --every "$ms" --frames 240
+done
+# For the faulted panel add --drop 5 --dup 1 --reorder 10 --pause-at 1 --pause-s 5.
+for hz in 60 120; do
+  "$B" replay --trace "$P" --mode loop --video vt --latency 1-2 --link-mbit 200 \
+    --link-buffer-ms 50 --score-every 0 --seed 254 --capture-hz "$hz" --golden
+done
+```
+
 ### Native video and Metal presentation (2026-12-12)
 
 Apple M4 Pro, release `glassact-bench`, 5120×2880 `movie`, 120 frames.

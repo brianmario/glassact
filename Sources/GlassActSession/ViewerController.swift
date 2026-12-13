@@ -153,13 +153,15 @@ public final class ViewerController: @unchecked Sendable {
     /// `videoDecoders`: what video is decoded with and offered (the apps:
     /// `ViewerVideoDecoders.glassAct(av1:)`, the user's AV1 opt-in).
     /// `deviceName`: what the host's approved-viewers list calls this device.
+    /// `maximumFramesPerSecond`: the destination screen at connection time.
     public convenience init(host: String, port: UInt16, fingerprint: String, identity: SecIdentity?,
                             cursorMetadata: Bool = true, videoDecoders: ViewerVideoDecoders = .videoToolbox(av1: false),
-                            deviceName: String = ViewerSession.computerName) {
+                            deviceName: String = ViewerSession.computerName, maximumFramesPerSecond: Int = 60) {
         let session = ViewerSession(host: host, port: port, fingerprint: fingerprint, identity: identity,
                                     options: .init(cursorMetadata: cursorMetadata, video: true, videoDecoders: videoDecoders,
                                                    deviceName: deviceName))
         self.init(session: session, cursorMetadata: cursorMetadata)
+        session.engine.requestHighRefresh = maximumFramesPerSecond > 60
         // Both apps construct their canvas after HELLO. Opt in before the
         // first START so the cold-start region also uses native VT.
         session.queue.async { [session] in

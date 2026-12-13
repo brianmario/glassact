@@ -1,9 +1,28 @@
 import GlassActCore
-import GlassActShare
+@testable import GlassActShare
 import Testing
 
 /// `VirtualDisplay`: wire-bounded max-point calculations.
 @Suite struct VirtualDisplayTests {
+    @Test func refreshRateHonoursNegotiationAndFallsBackOnce() {
+        var attempts: [Int] = []
+        func apply(_ high: Bool, maxHz: Int) -> Int? {
+            attempts.removeAll()
+            return VirtualDisplay.applyRefreshRate(highRefresh: high) { hz in
+                attempts.append(hz)
+                return hz <= maxHz
+            }
+        }
+        #expect(apply(false, maxHz: 120) == 60)
+        #expect(attempts == [60])
+        #expect(apply(true, maxHz: 120) == 120)
+        #expect(attempts == [120])
+        #expect(apply(true, maxHz: 60) == 60)
+        #expect(attempts == [120, 60])
+        #expect(apply(true, maxHz: 0) == nil)
+        #expect(attempts == [120, 60])
+    }
+
     @Test func clampedMaxPointsBoundsToWireLimit() {
         let std2x = VirtualDisplay.clampedMaxPoints(widthPoints: 1470, heightPoints: 918, scale: 2)
         #expect(std2x.scale == 2)

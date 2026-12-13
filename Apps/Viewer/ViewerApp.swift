@@ -881,9 +881,11 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         if model.phase == .idle { model.phase = .connecting }
         note(trustingOnFirstUse ? "connecting to a new host (trust on first use)…" : "connecting…")
         let sessionSettings = model.activeSettings
+        let screen = NSScreen.main ?? connectWindow?.screen ?? NSScreen.screens.first
         let controller = ViewerController(host: host, port: port, fingerprint: fingerprint,
                                           identity: viewerIdentity, cursorMetadata: cursorMetadata,
-                                          videoDecoders: .glassAct(av1: sessionSettings.videoAV1))
+                                          videoDecoders: .glassAct(av1: sessionSettings.videoAV1),
+                                          maximumFramesPerSecond: screen?.maximumFramesPerSecond ?? 60)
         controller.pasteboard = MacPasteboard()
         controller.onStatus = { text in
             print("glassact-viewer: \(text)")
@@ -954,7 +956,7 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         // so there's no display resolution to negotiate.
         handshakeUsedRememberedSize = false
         if !singleWindowFlow.userChoseSingleWindow,
-           let screen = NSScreen.main ?? connectWindow?.screen ?? NSScreen.screens.first {
+           let screen {
             let mode = model.resolution.rawValue + 1 // 1=ClientRes 2=Scale 3=Native 4=Virtual
             let scale = Int(screen.backingScaleFactor)
             // frame, not visibleFrame: display MODES are full-screen sizes.
