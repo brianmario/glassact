@@ -1,5 +1,6 @@
 public import CoreMedia
 import Foundation
+import GlassActCore
 public import ScreenCaptureKit
 
 /// `CaptureBackend` over ScreenCaptureKit (§4.1).
@@ -7,7 +8,11 @@ public struct ScreenCaptureKitBackend: CaptureBackend {
     /// Every stream's sample handler queue.
     private let queue = DispatchQueue(label: "glassact.host.capture", qos: .userInteractive)
 
-    public init() {}
+    private let audio: SystemAudioCapture?
+
+    public init() { audio = nil }
+
+    init(audio: SystemAudioCapture?) { self.audio = audio }
 
     public func content(for target: CaptureTarget) async throws -> CaptureContent<SCContentFilter> {
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
@@ -28,7 +33,7 @@ public struct ScreenCaptureKitBackend: CaptureBackend {
     public func makeStream(filter: SCContentFilter, settings: CaptureSettings, frames: LatestFrameSlot,
                            onFrame: @escaping @Sendable () -> Void,
                            onStop: @escaping @Sendable (CaptureStop) -> Void) throws -> SCKCaptureStream {
-        try SCKCaptureStream(filter: filter, settings: settings, queue: queue,
+        try SCKCaptureStream(filter: filter, settings: settings, queue: queue, audio: audio,
                              frames: frames, onFrame: onFrame, onStop: onStop)
     }
 
@@ -38,28 +43,45 @@ public struct ScreenCaptureKitBackend: CaptureBackend {
 /// One `SCStream`.
 ///
 /// `@unchecked Sendable`: it's driven from main-actor tasks, and the output
-/// callback touches only `Output`.
+/// callbacks touch only the screen and audio output objects.
 public final class SCKCaptureStream: CaptureStream, @unchecked Sendable {
     private let stream: SCStream
     /// The stream's output and delegate. Its own object, holding nothing
     /// that holds the stream: a superseded stream that never started is
     /// simply released.
     private let output: Output
+    private let audio: SystemAudioCapture?
     /// `updateConfiguration` REPLACES the configuration, so changes mutate
     /// this original: a fresh SCStreamConfiguration would reset dimensions
     /// and pixel format to defaults and break capture.
     private let configuration = SCStreamConfiguration()
 
-    init(filter: SCContentFilter, settings: CaptureSettings, queue: DispatchQueue, frames: LatestFrameSlot,
+    init(filter: SCContentFilter, settings: CaptureSettings, queue: DispatchQueue,
+         audio: SystemAudioCapture?, frames: LatestFrameSlot,
          onFrame: @escaping @Sendable () -> Void, onStop: @escaping @Sendable (CaptureStop) -> Void) throws {
         configuration.pixelFormat = kCVPixelFormatType_32BGRA
         configuration.colorSpaceName = CGColorSpace.sRGB
         configuration.queueDepth = 3
+        configuration.capturesAudio = false
+        // Only a full display can share system audio. A window filter
+        // must never disclose sound from other apps.
+        let candidate = filter.style == .display ? audio : nil
+        if candidate != nil {
+            configuration.sampleRate = SystemAudioCodec.sampleRate
+            configuration.channelCount = 2
+            configuration.excludesCurrentProcessAudio = true
+        }
         Self.configure(configuration, settings)
         output = Output(frames: frames, onFrame: onFrame, onStop: onStop)
         // SCStream copies the configuration here: it must be complete first.
         stream = SCStream(filter: filter, configuration: configuration, delegate: output)
         try stream.addStreamOutput(output, type: .screen, sampleHandlerQueue: queue)
+        if let candidate, (try? stream.addStreamOutput(candidate, type: .audio,
+                                                      sampleHandlerQueue: candidate.queue)) != nil {
+            self.audio = candidate
+        } else {
+            self.audio = nil // audio unavailable must never prevent screen sharing
+        }
     }
 
     private static func configure(_ configuration: SCStreamConfiguration, _ settings: CaptureSettings) {
@@ -74,6 +96,7 @@ public final class SCKCaptureStream: CaptureStream, @unchecked Sendable {
     }
 
     public func stop() async {
+        audio?.select(ObjectIdentifier(stream), enabled: false)
         try? await stream.stopCapture()
     }
 
@@ -82,6 +105,8 @@ public final class SCKCaptureStream: CaptureStream, @unchecked Sendable {
     /// out of order still leave the stream at the latest settings.
     public func apply(_ settings: CaptureSettings) {
         Self.configure(configuration, settings)
+        configuration.capturesAudio = audio != nil && settings.capturesAudio
+        audio?.select(ObjectIdentifier(stream), enabled: configuration.capturesAudio)
         let update = Unchecked((stream, configuration))
         Task { @MainActor in try? await update.value.0.updateConfiguration(update.value.1) }
     }

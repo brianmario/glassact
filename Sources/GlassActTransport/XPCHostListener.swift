@@ -90,6 +90,16 @@ public final class XPCHostTransport: HostSessionTransport, @unchecked Sendable {
         xpc_connection_send_message(connection, msg)
     }
 
+    public func sendAudioDatagram(_ data: Data) {
+        guard data.count <= AudioDatagram.maximumSize,
+              !state.withLock({ $0.closed || $0.mediaRevoked }) else { return }
+        let msg = HostXPCWire.makeMessage(.sendAudio)
+        xpc_dictionary_set_uint64(msg, "sid", sessionID)
+        xpc_dictionary_set_uint64(msg, "createdUS", MonotonicClock.nowUS)
+        HostXPCWire.setData(msg, "data", data)
+        xpc_connection_send_message(connection, msg)
+    }
+
     public func sendDatagram(_ data: Data) {
         sendDatagrams([data])
     }
@@ -656,7 +666,7 @@ public final class XPCHostListener: HostSessionListener, @unchecked Sendable {
             let cb = callbacks.withLock { $0.onFailed }
             cb(err)
         case .startListener, .updateApproved, .resetSession, .stopListener, .startSession,
-             .sendControl, .sendDatagrams, .sendVideo, .setPaceRate, .revokeMedia,
+             .sendControl, .sendDatagrams, .sendAudio, .sendVideo, .setPaceRate, .revokeMedia,
              .closeSession, .cancelSession:
             break // App → Service ops
         }

@@ -26,6 +26,8 @@ public final class ViewerSession: @unchecked Sendable {
         /// Advertise video regions. Off, the host sends only lossless tiles —
         /// every settled pixel is exact (what an agent wants).
         public var video: Bool
+        /// Opt into playback of the Host's system output. Off for headless sessions.
+        public var systemAudio: Bool
         /// What video is decoded with and offered (§4.6): HEVC, and AV1 when
         /// the user opted in. The Host prefers AV1 whenever it's offered. The
         /// apps pass `ViewerVideoDecoders.glassAct(av1:)` (GlassActAV1Decode),
@@ -37,11 +39,12 @@ public final class ViewerSession: @unchecked Sendable {
         /// name this computer. Empty = say nothing.
         public var deviceName: String
 
-        public init(cursorMetadata: Bool = true, video: Bool = true,
+        public init(cursorMetadata: Bool = true, video: Bool = true, systemAudio: Bool = false,
                     videoDecoders: ViewerVideoDecoders = .videoToolbox(av1: false),
                     deviceName: String = ViewerSession.computerName) {
             self.cursorMetadata = cursorMetadata
             self.video = video
+            self.systemAudio = systemAudio
             self.videoDecoders = videoDecoders
             self.deviceName = deviceName
         }
@@ -174,6 +177,7 @@ public final class ViewerSession: @unchecked Sendable {
                               advertiseCursor: options.cursorMetadata,
                               advertiseLossyTiles: options.video)
         engine.deviceName = options.deviceName
+        if options.systemAudio { SystemAudioPlayer().attach(to: engine) }
     }
 
     /// The short code both screens show for this host/viewer pair, once the
@@ -328,6 +332,7 @@ public final class ViewerSession: @unchecked Sendable {
             onTransportReady?()
             onStatus("connected — waiting for HELLO")
         case .failed, .cancelled:
+            engine.stopAudio()
             closed.signal()
             tickTimer?.cancel()
             tickTimer = nil
@@ -364,6 +369,7 @@ public final class ViewerSession: @unchecked Sendable {
             // Ordered ahead of the transport's teardown block (same queue),
             // so its .cancelled sees `stopped`.
             stopped = true
+            engine.stopAudio()
             tickTimer?.cancel()
             tickTimer = nil
         }

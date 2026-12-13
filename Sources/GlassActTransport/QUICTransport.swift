@@ -140,6 +140,7 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
     /// grace so no further video or datagrams leave while a final control
     /// close notice drains.
     private var mediaRevoked = false
+    private let pendingAudio = DispatchSemaphore(value: 3)
     private let pendingVideoBytesAtomic = Atomic<Int>(0)
     private let streamUnsentVideoAtomic = Atomic<Int>(0)
 
@@ -403,6 +404,7 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
         queue.async { [self] in
             guard !finished else { return }
             mediaRevoked = true
+            activeDatagramConn?.discardAudio()
             var revokedDgramBytes = 0
             for i in 0..<datagramRingCount {
                 if let dropped = datagramRing[(datagramRingHead + i) % Self.maxQueuedDatagrams] {
@@ -486,6 +488,24 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
             conn.resetStream(vidID, error: 1)
             conn.flush()
             onVideoReset()
+        }
+    }
+
+    public func sendAudioDatagram(_ data: Data) {
+        sendAudioDatagram(data, createdUS: MonotonicClock.nowUS)
+    }
+
+    /// Bypass the tile pacer and its backlog counters. The QUIC scheduler
+    /// applies the congestion window and a 20 ms age limit, including IPC.
+    func sendAudioDatagram(_ data: Data, createdUS: UInt64) {
+        guard data.count <= AudioDatagram.maximumSize, pendingAudio.wait(timeout: .now()) == .success else { return }
+        queue.async { [self] in
+            defer { pendingAudio.signal() }
+            let now = MonotonicClock.nowUS
+            guard !finished, !mediaRevoked, role == .host, datagramReady, let conn = activeDatagramConn,
+                  createdUS <= now, now - createdUS < 20_000,
+                  conn.sendAudioDatagram(data, createdUS: createdUS) else { return }
+            conn.flush(nowUS: now)
         }
     }
 

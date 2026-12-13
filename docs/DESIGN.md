@@ -210,7 +210,7 @@ TileLedger / batches ◄────── QUIC control ─── ACK, NACKs, SC
 
 ### 3.3 Datagrams
 
-**Header** (17 bytes):
+**Tile header** (17 bytes)
 
 | off | field | type | notes |
 |---|---|---|---|
@@ -220,7 +220,26 @@ TileLedger / batches ◄────── QUIC control ─── ACK, NACKs, SC
 | 7 | dgram_cnt | u16 | ≥ 1 |
 | 9 | capture_ts_us | u64 | µs; telemetry only |
 
-**Records**, repeated until the datagram ends:
+**Audio datagrams** use a separate 10-byte header and one complete encoded
+packet. The entire datagram must fit both the transport limit and 1,200
+bytes. All multi-byte fields are little-endian.
+
+| off | field | type | notes |
+|---|---|---|---|
+| 0 | ver_flags | u8 | `0x41` for v4 audio |
+| 1 | sequence | u32 | starts at zero within a generation, advances per encoded block |
+| 5 | generation | u16 | advances on restart, codec switch or return from suppressed silence |
+| 7 | zero | u16 | invalid tile count, including for legacy readers that ignore the low flag bits |
+| 9 | codec_id | u8 | active codec, 1 for Opus, 0 invalid |
+| 10 | payload | bytes | nonempty, bounded and checked by the selected decoder |
+
+The Viewer recognizes audio before processing tiles. Audio has no tile
+ACKs, fragmentation or retransmission and contributes no bytes to the
+tile delivery estimate. The packet carries the codec ID even after a
+switch so the first packet can be lost. At 10 ms per packet the ID costs
+100 bytes/s and the entire header costs 1,000 bytes/s.
+
+**Tile records**, repeated until the datagram ends:
 
 `opcode u8 (≠0) | tile_idx u16 | frag_idx u8 | frag_cnt u8 (≥1, idx<cnt) | len varint | payload`
 
@@ -392,7 +411,17 @@ byte t/8, LSB first. Missing trailing bytes count as 0.
 | 12 | hostDisplaySize | the viewer shows the shared display's size: a host sends it HOST_DISPLAY (§3.5). Only the viewer's bit matters |
 | 13 | lossyTiles | the viewer decodes `Opcode.webp` (`0x0C`, transient lossy VP8 tiles for churning motion when no video region can form, §4.3). Only the viewer's bit matters: interactive Viewers advertise it; lossless-only headless agents (`video: false`) and older Viewers omit it and never receive `0x0C` |
 | 14 | highRefresh | the Host offers capture up to 120 Hz. A Viewer on a display above 60 Hz echoes the offer in HELLO_OK, including its first geometry request. Both bits are required (§4.1, §4.10) |
+| 15 | systemAudio | both peers support sharing system output, subject to Host consent (§4.1) |
+| 16 | audioOpus | Opus, codec ID 1, 48 kHz stereo, one 10 ms frame per packet |
 | 31 | displayList | the host lists its displays and shares the one the viewer picks (DISPLAY_LIST, DISPLAY_SELECT, §4.10). Only the host's bit matters. Bit 31 and types 0x60–0x62 are Duo Desktop's (github.com/Stratechery/duo-desktop), taken as its builds send them |
+
+Audio requires `systemAudio` and a common codec in the final HELLO and
+HELLO_OK. `audioCodecs` is the mask of known codec bits. Each codec has
+its own bit. The Host chooses in preference order and can switch within
+the intersection without another handshake. `HostShareServer.preferredAudioCodec`
+can request a codec ID during a session. An unavailable ID leaves selection
+in Host preference order. Peers without a common codec continue silently.
+A geometry request alone never starts audio.
 
 **Enums:**
 - **INPUT kinds** (low 7 bits): 1 move, 2 down / 3 up (a = clicks, b = button),
@@ -458,6 +487,41 @@ A viewer the host hasn't approved can sign in with the host Mac's account
 - Frames with no content (`.idle`, `.complete`) are skipped. `dirtyRects` are
   treated as hints.
 - **`bytesPerRow` is padded, so every tile address is stride-aware.**
+
+**System audio.** The Host's **Share System Audio** option is off by
+default. It can change mid-session. The Host advertises capability
+independently of this local preference. The built-in capture path needs
+both system audio and lock observation enabled. The Host withholds audio
+from headless agents, custom frame sources and single-window captures.
+The Mac Viewer omits audio from a One Window session from the first
+HELLO_OK, including while it displays the window picker.
+Pausing, locking, switching users, losing capture or ending the session
+revokes the destination. The audio queue checks the live transport,
+capture scope, lock state and destination generation before each send.
+
+`ScreenCaptureKitBackend` can register a separate `.audio` output for a
+display. The microphone, window capture and the Host process's own audio
+are excluded. Streams start with audio disabled. Only an adopted stream
+can enable it. `SystemAudioCapture` discards partial blocks when the source
+or destination changes, timestamps jump or the input format is invalid.
+
+Capture and playout share 48 kHz stereo Float32 PCM. An explicit
+`SystemAudioCodec` supplies the wire ID, capability bit, encoder and decoder factories, packet
+validator, byte limit, frames per packet and number of trailing packets.
+If either factory fails, that codec is unavailable. Capture and playout
+never select a fallback on their own.
+
+On its own serial queue, `SystemAudioEncoder` groups planar or interleaved
+PCM into blocks of the selected size. Opus is the first implementation.
+It uses AudioToolbox at 96 kbit/s and encodes 480 frames per channel
+(10 ms) per packet. Silence gating uses hysteresis: capture wakes when
+either channel exceeds 1/4096 (-72.2 dBFS, ignoring 16-bit dither and app
+noise floors) and holds while active above 1/8192 (-78.3 dBFS). Opus
+continues encoding for a 200 ms hangover (20 quiet blocks, which drains
+lookahead and shrinks under VBR to 3-byte silence frames after ~40 ms)
+so brief speech or music pauses stay continuous without resetting the
+codec, then resets and emits zero packets during sustained silence
+(INV-10). The screen trace recorder continues to store pixels only.
 
 **When the Host captures.** The listener runs from launch (once the identity
 and Screen Recording are there) until the Host quits; there is no sharing
@@ -1582,6 +1646,40 @@ the bitmap ACK. That covers records that were:
   first answer (a round trip plus a sync frame, which on a thin link can
   take most of a second) and for a re-ask or two if it fails too.
 
+**Audio playout.** The apps opt in through `ViewerController`. A bare
+`ViewerSession` defaults to silent. The apply queue passes at most eight
+pending packets to the playback queue. `SystemAudioReceiver` accepts only
+negotiated IDs. It compares generations modulo 2¹⁶, rejecting a backward
+or half-range jump and any codec change within a generation. It validates
+the next codec and payload before resetting the previous decoder. Pauses
+and Host lock notices stop output and preserve the generation cutoff.
+If the Mac unlocks or returns to the console during a geometry rebuild,
+the Host clears the previous notice after the final HELLO_OK.
+
+`SystemAudioPlayout` holds eight fixed slots
+on a separate playback queue. The selected codec bounds their size and
+checks each packet before it can change playout state. The first arrival
+anchors a local 20 ms startup delay. Deadlines advance by the selected
+frame count, carrying fractional microseconds across packets. A packet
+can overtake its predecessor, including at startup. Duplicates and late
+arrivals are discarded. A stall spanning eight packets (80 ms for Opus)
+or a jump beyond the window discards the backlog. Resetting a run also
+clears decoder history.
+
+The Opus decoder accepts one 10 ms frame per packet
+([RFC 6716 §3.1 and §3.2.2](https://www.rfc-editor.org/rfc/rfc6716.html#section-3.1)).
+It pads a short first decode at the front to preserve continuity. A missing
+packet requests one zero-byte input packet from AudioToolbox for loss
+concealment. After three consecutive losses, playback waits for fresh
+audio. `SystemAudioOutput` feeds an `AVAudioSourceNode` in `AVAudioEngine`
+from a fixed ring of at most three stereo blocks. Each render pulls the
+requested frames and zero-fills any shortfall. Offline tests render through
+the mixer without a physical output device. A one-shot timer drives decode
+deadlines; after playout goes silent it keeps `AVAudioEngine` warm
+(rendering silent zero buffers) for 5 s so short sounds and pauses avoid
+cold-starting the audio HAL, then stops the output during sustained idle.
+Explicit pause, lock, rebuild or teardown stops output immediately.
+
 **ACK generation:** per-batch receive bitmaps, at the cadence in §3.5.
 
 **Present** (`CanvasPresenter`, shared by the Mac and iPad canvas views)
@@ -1660,6 +1758,15 @@ protocol GlassActTransport: AnyObject {
 // embedders can map onto WebRTC, custom QUIC, or an SFU.
 ```
 
+`HostSessionTransport.sendAudioDatagram` defaults to ordinary datagram
+delivery for custom transports. The built-in path carries the original
+monotonic enqueue time across XPC and bypasses the Swift tile pacer.
+The Rust scheduler serves control first, audio second, then video and
+tiles. A separate three-packet audio queue drops its oldest entry on
+overflow. Packets expire after 20 ms including IPC time. Audio respects
+the congestion window and control reserve even on a probe. Revoking media
+discards queued audio.
+
 **`XPCHostListener` / `XPCHostTransport` + `HostNetworkService`** (macOS, #35):
 splits the Host's network stack across a flat C `libxpc` boundary (`HostXPCWire` —
 zero `NSSecureCoding`/`NSKeyedArchiver`). `HostNetworkService` owns `QUICServer`,
@@ -1668,7 +1775,7 @@ and inbound `ControlDeframer` parsing; it holds no keychain access or private ke
 instead calling `XPCHostListener`'s domain-separated RFC 8446 §4.4.3 server
 `CertificateVerify` signing oracle (`HostHandshakeSigner`, accepting only 32-byte
 transcript hashes) and forwarding only allowlisted, validated `ControlMessage`s
-over `onValidatedControl`. Outbound datagrams pack one tick per XPC message
+over `onValidatedControl`. Outbound tile datagrams pack one tick per XPC message
 via single-copy `DispatchData` (`xpc_data_create_with_dispatch_data`) and
 decode into shared-storage slices on the service side; hot-path backlog/RTT
 stats are cached lock-free from event-driven, coalesced monotonic drained-byte
@@ -1774,6 +1881,9 @@ the same inputs give the same outputs.
   pause the viewer for a stretch, and `--repeat n` plays the trace n times
   as one session; the summary gives the tile governor's rate and its cuts.
 - `synth`: synthetic traces.
+- `audio --seed 255` compares immediate and buffered Opus playout on
+  `stereo-10s`, a synthetic stereo tone followed by silence. The virtual
+  clock measures packet age at decode and excludes device and codec delay.
 - `glassact-bench help` lists the rest.
 
 **`glassact-trace`** inspects and diffs traces.
@@ -2005,7 +2115,7 @@ Open work is in GitHub issues (labels: `performance`, `security`, `research`,
   `secp256r1` key share in `ClientHello`, so peers running older Glass Act
   releases or macOS 14.4–15.x automatically fall back to classical `secp256r1`
   in 1-RTT without a `HelloRetryRequest`.
-- That covers the control stream, the video stream and the pixel datagrams.
+- That covers the control and video streams and the pixel and audio datagrams.
   QUIC datagrams get the same packet protection as streams.
 - Both tunnels (and one-connection `glassact-2`) run full mutual TLS.
 - Certificates travel after the handshake is encrypted, so a passive observer
@@ -2145,7 +2255,7 @@ Metal, VideoToolbox, or Sparkle).
   filtering, `glassact-signin` framing, and `ControlDeframer` inside the
   sandbox, forwarding only an explicit 25-case Viewer→Host `ControlMessage`
   allowlist (re-validated on the app side) to `HostEngine.handleControlMessage`.
-  Outbound datagram batches pack one tick per XPC message via single-copy
+  Outbound tile datagram batches pack one tick per XPC message via single-copy
   `DispatchData`, backlog/RTT stats push event-driven on drain (zero timers and
   zero IPC when idle, INV-10), and service crashes tear down the active session
   cleanly before `XPCHostListener` auto-restarts the listener (capped at 5

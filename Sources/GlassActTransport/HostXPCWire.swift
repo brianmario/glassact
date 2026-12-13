@@ -43,6 +43,7 @@ enum HostXPCWire {
         case closeSession = 10
         case cancelSession = 11
         case startSession = 12
+        case sendAudio = 13
 
         // Service → App
         case signHandshake = 100

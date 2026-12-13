@@ -106,6 +106,8 @@ public struct CaptureSettings: Equatable, Sendable {
     /// The pointer drawn into the pixels: true until the cursor cap is
     /// active (CURSOR_POS/IMAGE instead).
     public var showsCursor: Bool
+    /// System output only, disabled until a session requests it.
+    package var capturesAudio = false
 
     public init(width: Int, height: Int, framesPerSecond: Int = 60, showsCursor: Bool = true) {
         self.width = width

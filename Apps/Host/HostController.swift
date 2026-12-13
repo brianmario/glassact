@@ -22,6 +22,7 @@ private struct PickerFilterBox: @unchecked Sendable {
 final class HostController: NSObject, SCContentSharingPickerObserver, @unchecked Sendable {
     static let controlPort: UInt16 = 4433
     static let newViewerPolicyKey = "glassact.host.newViewers"
+    static let systemAudioKey = "glassact.shareSystemAudio"
     static let lockOnDisconnectKey = "glassact.lockOnDisconnect"
     static let lockGraceSeconds = HostShareServer.defaultLockGraceSeconds
     static let bandwidthDefaultsKey = "glassact.bandwidthLimitMbit"
@@ -156,6 +157,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver, @unchecked
             self.activeXPCListener.withLockUnchecked { $0 = listener }
             return listener
         }
+        server.sharesSystemAudio = UserDefaults.standard.bool(forKey: Self.systemAudioKey)
         server.onStatus = { [weak self] msg in self?.onStatus(msg) }
         server.onPhase = { [weak self] phase in self?.onPhase(phase) }
         server.onPermissionProblem = { [weak self] in self?.onPermissionProblem() }
@@ -270,6 +272,14 @@ final class HostController: NSObject, SCContentSharingPickerObserver, @unchecked
         set {
             UserDefaults.standard.set(newValue.rawValue, forKey: Self.newViewerPolicyKey)
             onStatus("new viewers: \(newValue.rawValue)")
+        }
+    }
+
+    var sharesSystemAudio: Bool {
+        get { shareServer.sharesSystemAudio }
+        set {
+            UserDefaults.standard.set(newValue, forKey: Self.systemAudioKey)
+            shareServer.sharesSystemAudio = newValue
         }
     }
 

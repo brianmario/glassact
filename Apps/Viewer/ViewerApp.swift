@@ -885,7 +885,9 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         let controller = ViewerController(host: host, port: port, fingerprint: fingerprint,
                                           identity: viewerIdentity, cursorMetadata: cursorMetadata,
                                           videoDecoders: .glassAct(av1: sessionSettings.videoAV1),
-                                          maximumFramesPerSecond: screen?.maximumFramesPerSecond ?? 60)
+                                          maximumFramesPerSecond: screen?.maximumFramesPerSecond ?? 60,
+                                          // The Host is still sharing a display while the picker opens.
+                                          systemAudio: model.shareMode != .window)
         controller.pasteboard = MacPasteboard()
         controller.onStatus = { text in
             print("glassact-viewer: \(text)")

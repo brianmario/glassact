@@ -56,6 +56,8 @@ const LOCAL_ACK_DELAY_EXPONENT: u32 = 3;
 /// The ACK frame carries at most this many ranges; older ones are forgotten.
 const ACK_RANGES: usize = 32;
 const DGRAM_QUEUE: usize = 512;
+const AUDIO_QUEUE: usize = 3;
+const AUDIO_MAX_WAIT_US: u64 = 20_000;
 
 /// Fixed 1-RTT keys for Gate 2/3 pre-keyed tests (`feature = "sim"`).
 pub struct Keys {
@@ -283,6 +285,7 @@ pub struct Connection<C = NewReno> {
     local_max_streams_uni: u64,
 
     dg_out: DgRing,
+    audio_out: DgRing,
     dg_in: DgRing,
     path_response: Option<[u8; 8]>,
     send_handshake_done: bool,
@@ -475,6 +478,7 @@ impl<C: Controller> Connection<C> {
             local_max_streams_bidi: 64,
             local_max_streams_uni: 64,
             dg_out: DgRing::new(DGRAM_QUEUE),
+            audio_out: DgRing::new(AUDIO_QUEUE),
             dg_in: DgRing::new(DGRAM_QUEUE),
             path_response: None,
             send_handshake_done: false,
@@ -582,6 +586,7 @@ impl<C: Controller> Connection<C> {
             local_max_streams_bidi: local_max_bidi,
             local_max_streams_uni: local_max_uni,
             dg_out: DgRing::new(DGRAM_QUEUE),
+            audio_out: DgRing::new(AUDIO_QUEUE),
             dg_in: DgRing::new(DGRAM_QUEUE),
             path_response: None,
             send_handshake_done: false,
@@ -685,6 +690,7 @@ impl<C: Controller> Connection<C> {
             local_max_streams_bidi: local_max_bidi,
             local_max_streams_uni: local_max_uni,
             dg_out: DgRing::new(DGRAM_QUEUE),
+            audio_out: DgRing::new(AUDIO_QUEUE),
             dg_in: DgRing::new(DGRAM_QUEUE),
             path_response: None,
             send_handshake_done: false,
@@ -760,6 +766,7 @@ impl<C: Controller> Connection<C> {
         self.rec
             .room()
             .saturating_sub(res)
+            .saturating_sub(self.audio_out.queued_bytes as u64)
             .saturating_sub(self.dg_out.queued_bytes as u64)
     }
 
@@ -1059,6 +1066,27 @@ impl<C: Controller> Connection<C> {
             self.stats.datagrams_dropped_send += 1;
         }
         ok
+    }
+
+    /// Audio is an unreliable DATAGRAM like a tile, with a short deadline
+    /// starting at the producer (including any time spent crossing XPC).
+    pub fn send_audio_datagram(&mut self, created: u64, d: &[u8]) -> bool {
+        if d.is_empty() || d.len() > self.max_datagram_payload() {
+            self.stats.datagrams_dropped_send += 1;
+            return false;
+        }
+        if self.audio_out.len == AUDIO_QUEUE {
+            self.audio_out.pop();
+            self.stats.datagrams_dropped_send += 1;
+        }
+        self.audio_out.push(created, d)
+    }
+
+    pub fn discard_audio(&mut self) {
+        while self.audio_out.len > 0 {
+            self.audio_out.pop();
+            self.stats.datagrams_dropped_send += 1;
+        }
     }
 
     pub fn recv_datagram(&mut self, out: &mut [u8]) -> Option<usize> {
@@ -1791,6 +1819,7 @@ impl<C: Controller> Connection<C> {
             rec_t,
             self.spaces[Space::App as usize].ack_deadline,
             dg,
+            self.audio_out.front().map(|(_, t)| t.saturating_add(AUDIO_MAX_WAIT_US)),
             key_discard,
             self.idle_deadline(),
         ]
@@ -2288,8 +2317,34 @@ impl<C: Controller> Connection<C> {
         }
 
         let fits = |floor: u64| room > floor;
-        // Two passes: Control streams first (floor 0), then Normal/Video streams (floor `res`).
+        // Control streams first, then live audio, normal/video streams and tiles.
+        // Even during a PTO probe audio must leave the control reserve intact.
         for (prio, floor) in [(StreamPriority::Control, 0u64), (StreamPriority::Normal, res)] {
+            if prio == StreamPriority::Normal {
+                while let Some((d, created)) = self.audio_out.front() {
+                    let need = 1 + frame::varint_len(d.len() as u64) + d.len();
+                    if now.saturating_sub(created) >= AUDIO_MAX_WAIT_US || need > self.peer_max_datagram_frame {
+                        self.audio_out.pop();
+                        self.stats.datagrams_dropped_send += 1;
+                        continue;
+                    }
+                    if self.rec.room().saturating_sub(res) < (w.pos + need + TAG_LEN) as u64 {
+                        blocked = true;
+                        break;
+                    }
+                    if w.left() < need {
+                        break;
+                    }
+                    w.varint(frame::DATAGRAM_LEN);
+                    w.varint(d.len() as u64);
+                    w.bytes(d);
+                    self.audio_out.pop();
+                    sent.has_datagram = true;
+                    sent.ack_eliciting = true;
+                    self.stats.datagrams_sent += 1;
+                    break;
+                }
+            }
             if !fits(floor) {
                 blocked |= self.streams.iter().any(|s| s.priority == prio && s.send.has_data());
                 continue;
@@ -2476,5 +2531,59 @@ impl Crypto for InertCrypto {
 
     fn verify(&mut self, _: &[u8; 65], _: &[u8], _: &[u8]) -> bool {
         false
+    }
+}
+
+#[cfg(all(test, feature = "sim"))]
+mod audio_tests {
+    use super::*;
+    use crate::sim::test_keys;
+
+    #[test]
+    fn control_then_audio_before_video_and_tiles() {
+        let (tx, rx) = test_keys(b"audio-priority").unwrap();
+        let mut host = Connection::new(tx, 1200);
+        let mut viewer = Connection::new(rx, 1200);
+        viewer.role = Role::Client; // VIDEO is server-initiated and unidirectional.
+        host.send_datagram(0, &[4; 90]);
+        host.write_video(&[5; 4096]);
+        host.send_audio_datagram(0, &[7; 120]);
+        host.write_control(&[1; 1100]);
+        let mut wire = [0; 1200];
+        let mut data = [0; 128];
+        let n = host.poll_transmit(0, &mut wire).unwrap();
+        viewer.recv(1, &mut wire[..n]);
+        assert_eq!(viewer.stream_readable(CONTROL).len(), 1100);
+        assert_eq!(host.audio_out.len, 1);
+        let n = host.poll_transmit(2, &mut wire).unwrap();
+        viewer.recv(3, &mut wire[..n]);
+        assert_eq!(viewer.recv_datagram(&mut data), Some(120));
+        assert_eq!(data[..120], [7; 120]);
+        assert!(!viewer.stream_readable(VIDEO).is_empty());
+        assert_eq!(host.dg_out.len, 1);
+    }
+
+    #[test]
+    fn audio_is_bounded_expires_and_leaves_control_reserve() {
+        let (tx, _) = test_keys(b"audio-expiry").unwrap();
+        let mut host = Connection::new(tx, 1200);
+        let mut wire = [0; 1200];
+        for i in 0..4 {
+            assert!(host.send_audio_datagram(i, &[i as u8; 120]));
+        }
+        assert_eq!(host.audio_out.len, AUDIO_QUEUE);
+        assert_eq!(host.audio_out.front().unwrap().1, 1);
+        let window = host.rec.cc.window();
+        host.rec.bytes_in_flight = window - reserve(1200, window);
+        assert_eq!(host.poll_transmit(4, &mut wire), None);
+        host.write_control(b"control");
+        assert!(host.poll_transmit(5, &mut wire).is_some());
+        assert_eq!(host.audio_out.len, AUDIO_QUEUE);
+        host.rec.bytes_in_flight = 0;
+        assert_eq!(host.poll_transmit(AUDIO_MAX_WAIT_US + 3, &mut wire), None);
+        assert_eq!(host.audio_out.len, 0);
+        host.send_audio_datagram(AUDIO_MAX_WAIT_US + 4, b"revoked");
+        host.discard_audio();
+        assert_eq!(host.poll_transmit(AUDIO_MAX_WAIT_US + 5, &mut wire), None);
     }
 }
