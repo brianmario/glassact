@@ -10,9 +10,8 @@ public import UIKit
 
 /// Embeddable UIKit view presenting a Glass Act shared screen on iPadOS (§5, #42).
 ///
-/// Each display-link tick starts at most one blit on the engine's queue via
-/// `CanvasPresenter` (`SurfacePresenter` two-IOSurface flip pool), and the main
-/// thread only flips `contentLayer.contents` when it lands.
+/// The display link drives the shared Metal presenter and its IOSurface
+/// fallback. The cursor remains a separate sublayer above the picture.
 ///
 /// The picture is fit to the view, and pinching zooms it locally (the host
 /// isn't asked for anything). When `isInputEnabled` is true:
@@ -186,6 +185,8 @@ open class GlassActCanvasView: UIView, UIGestureRecognizerDelegate {
     public func startPresenting() {
         let alreadyRunning = cleanup.withLock { $0.link != nil }
         guard !alreadyRunning else { return }
+        binding.presenter.attachMetal(to: contentLayer)
+        layoutContent()
         let link = CADisplayLink(target: self, selector: #selector(present))
         link.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: 120, preferred: 120)
         link.add(to: .main, forMode: .common)
@@ -238,6 +239,7 @@ open class GlassActCanvasView: UIView, UIGestureRecognizerDelegate {
         // pixels; smooth otherwise (as on the Mac).
         let perPixel = frame.width * max(screenScale, 1) / CGFloat(grid.width)
         contentLayer.magnificationFilter = abs(perPixel - perPixel.rounded()) < 0.001 ? .nearest : .linear
+        binding.presenter.layoutMetal(in: contentLayer, scale: max(screenScale, 1))
     }
 
     /// A zoomed picture can't be dragged off the view.

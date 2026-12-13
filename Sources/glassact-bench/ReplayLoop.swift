@@ -278,7 +278,16 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
     link.a.onControl = { data in timed(&timings.hostControl) { host.handleControl(data, nowUS: link.nowUS) } }
     link.b.onControl = { data in timed(&timings.viewerControl) { viewer.handleControl(data, nowUS: link.nowUS) } }
     link.b.onDatagram = { data in timed(&timings.viewerDatagram) { viewer.handleDatagram(data, nowUS: link.nowUS) } }
-    link.b.onVideo = { data in timed(&timings.viewerVideo) { viewer.handleVideo(data, nowUS: link.nowUS) } }
+    if opts.has("present-frames") {
+        guard !videoFaults.active, videoMode == "vt" ||
+            (videoMode == "hybrid" && !c444 && (viewerDecoder ?? "vt") == "vt" && VTRegionDecoder.canDecodeAV1)
+        else { throw BenchError("--present-frames requires --video vt or hardware-decoded hybrid without video faults") }
+    }
+    let presentation = opts.has("present-frames") ? ReplayPresentation(limit: opts.int("present-frames", 120)) : nil
+    link.b.onVideo = { data in
+        presentation?.observe(data)
+        timed(&timings.viewerVideo) { viewer.handleVideo(data, nowUS: link.nowUS) }
+    }
     // Mock delivers inside encode(); VT delivers later, from its own threads,
     // onto the main queue (this rig's engine queue). Every submitted frame is
     // delivered before virtual time moves on (BenchVTPipeline).
@@ -648,6 +657,7 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
         print(score.summary(videoBytes: host.stats.videoBytesSent))
         if score.rgbEvery > 0 { print(score.rgbSummary()) }
         print(score.decodeTimeSummary)
+        try presentation?.measure(width: width, height: height)
         if !ownDecoders.isEmpty {
             let st = ownDecoders.map(\.stats)
             func sum(_ f: (OwnAV1RegionDecoder.Stats) -> UInt64) -> Double { Double(st.map(f).reduce(0, +)) / 1e6 }

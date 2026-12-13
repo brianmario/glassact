@@ -4,11 +4,13 @@ import AppKit
 import CoreGraphics
 import Foundation
 import GlassActCore
-import GlassActSession
+@testable import GlassActSession
 import GlassActSync
 import GlassActTransport
 import GlassActWire
 import IOSurface
+import Metal
+import QuartzCore
 import Testing
 
 /// Thread-safe in-process `ViewerSessionTransport` + host-side peer for testing
@@ -315,6 +317,29 @@ struct CanvasHelperTests {
 
 @Suite("CanvasPresenter & Custom Transport")
 struct CanvasPresenterTests {
+    @Test @MainActor func metalLayerTracksBackingPixelsAndCursorOrder() throws {
+        guard MTLCreateSystemDefaultDevice() != nil else { return }
+        let parent = CALayer(), cursor = CALayer()
+        parent.bounds = CGRect(x: 0, y: 0, width: 640, height: 360)
+        parent.addSublayer(cursor)
+        let target = try #require(MetalCanvasTarget(parent: parent))
+        let grid = TileGrid(width: 1280, height: 720)
+        target.layout(in: parent, grid: grid, scale: 1)
+        #expect(parent.sublayers?.first === target.layer)
+        #expect(parent.sublayers?.last === cursor)
+        #expect(target.layer.colorspace?.name == CGColorSpace.sRGB)
+        #expect(target.layer.drawableSize == CGSize(width: 640, height: 360))
+        #expect(target.layer.frame == parent.bounds)
+        target.redraw = false
+        target.layout(in: parent, grid: grid, scale: 1)
+        #expect(!target.redraw)
+        parent.magnificationFilter = .nearest
+        target.layout(in: parent, grid: grid, scale: 4)
+        #expect(target.redraw)
+        #expect(target.layer.drawableSize == CGSize(width: 1280, height: 720))
+        #expect(target.layer.magnificationFilter == .nearest)
+    }
+
     @Test("ViewerSession over custom ViewerSessionTransport delivers byte-exact IOSurface via CanvasPresenter and auto-adopts resize")
     @MainActor
     func customTransportPresenterAndAutoResize() async throws {

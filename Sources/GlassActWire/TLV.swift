@@ -39,6 +39,8 @@ public struct TLVDeframer<M: TLVMessage> {
 
     private var buffer: [UInt8] = []
     private var readOffset = 0
+    /// Limit queued video bytes while an asynchronous decode is outstanding.
+    package var bufferedByteCount: Int { buffer.count - readOffset }
     public private(set) var isMalformed = false
 
     public init() {}

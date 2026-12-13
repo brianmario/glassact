@@ -390,6 +390,7 @@ the numbers and the reasoning.
 | Every hybrid kernel compiled before the Host offers AV1 (`AV1HybridEncoder.compileKernels`), and a stalled encoder gives up its codec, not video | kept (26.11.2) | 26.11.1 live on an M5 Ultra with a cold Metal cache: `prepare` 26 s, then the first picture 10 s compiling the analysis kernels, past the 3 s stall limit, and the session lost HEVC too (a moving lock screen as lossless tiles at 22 Mbit/s). With the fix the first picture waits on no compiler; a stall now re-forms on HEVC (`aStalledAV1EncoderLeavesHEVC`) | [entry](#glass-acts-av1-stalled-its-first-live-picture-on-a-cold-metal-cache-2026-11-17) |
 | `-Ounchecked` on GlassActCodec | removed | within run-to-run noise (≤ 1 % p50) | [entry](#-ounchecked-on-glassactcodec--measured-dropped-2026-09-26) |
 | In-place scroll, ACK walk, xxh64 fast path | kept | viewer scroll CPU 3224 → 1922 ms | [entry](#review-pass-section-5-performance-2026-09-26) |
+| Viewer native VT planes and Metal compositor | kept | 5K movie, mean decode through completed offscreen render, HEVC 16.00 → 3.97 ms, AV1 15.61 → 3.79 ms | [entry](#native-video-and-metal-presentation-2026-12-12) |
 | Present blit off the main thread | kept | Viewer main blocked 89–92 % → 0 % | [blit](#present-blit-off-the-main-thread-2026-09-27), [A/B](#live-ab-viewer-main-thread-same-machine-loopback-2026-09-27) |
 | Carry skipped captures' damage forward | kept | fixes tiles left stale until touched; bytes unchanged | [entry](#stale-tiles-damage-from-skipped-captures-is-carried-forward-2026-09-30) |
 | Hot-map churn keyed on hash changes, not "un-ACKed" | kept | 1 s RTT sessions converge; photos loop 14 → 9 regions | [entry](#high-rtt-convergence-hot-map-read-un-acked-as-churn-2026-08-10) |
@@ -422,6 +423,42 @@ answered; each result stays in the log.
 Newest first. Entries keep the names and numbers of their day: a later
 entry may supersede an earlier one, and the decisions table above says
 which.
+
+### Native video and Metal presentation (2026-12-12)
+
+Apple M4 Pro, release `glassact-bench`, 5120×2880 `movie`, 120 frames.
+The viewer now samples VideoToolbox's two native planes in Metal. The
+previous path asked VT for BGRA, copied it into the CPU overlay, then
+blitted the visible tiles into the back IOSurface. Both paths select the
+same tiles using the per-tile overlay stamp.
+
+```sh
+# Repeat with --video hybrid for hardware AV1 decode.
+glassact-bench replay --trace "$T/glassact-1793736335.scap" --mode loop --video vt \
+  --frames 120 --score-every 0 --latency 1-2 --link-mbit 200 --link-buffer-ms 50 \
+  --encode-headroom --golden --present-frames 120
+```
+
+The regular loop applied 120/120 video frames and settled byte-exact for
+each codec. `--present-frames` then fed the same region messages to two
+fresh viewers without datagrams, waiting for each frame before submitting
+the next. Results below are milliseconds over 118 frames after two warmups.
+
+| Codec and output | Decode + apply mean | Blit or prepare mean | GPU submission to completion mean | Total mean | Total p50 | Total p95 |
+|---|---:|---:|---:|---:|---:|---:|
+| HEVC BGRA + IOSurface | 12.127 | 3.874 | — | 16.001 | 16.401 | 16.699 |
+| HEVC native + Metal | 2.868 | 0.021 | 1.083 | 3.972 | 3.750 | 4.413 |
+| AV1 BGRA + IOSurface | 11.884 | 3.724 | — | 15.608 | 15.990 | 16.727 |
+| AV1 native + Metal | 2.887 | 0.021 | 0.878 | 3.785 | 3.716 | 4.142 |
+
+The native decode column includes the bench's 50 µs polling interval.
+The render column includes encoding the draw and waiting for the GPU to
+finish a full-size offscreen texture. The IOSurface measurement ends at
+the CPU blit. Both exclude drawable acquisition, display scheduling,
+scanout and network time. This trace spends 99.4% of screen time on video.
+It measures the full-screen video case. Mixed tile boundaries, REVEAL,
+STOP, and downscaling are covered by GPU readback in
+`MetalCanvasRendererTests`.
 
 ### LAN lossless-first motion gating (`CrispMotionGate`) (2026-12-11)
 

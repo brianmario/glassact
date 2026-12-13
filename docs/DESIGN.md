@@ -145,10 +145,10 @@ a test checks is the rule in this document.
 
 ```
 HOST                                          VIEWER
-ScreenCaptureKit                              present (CALayer + IOSurface flip pool)
+ScreenCaptureKit                              present (CAMetalLayer or IOSurface flip pool)
    │ CMSampleBuffer + dirtyRects                 ▲ display link; main only flips
    ▼                                             │
-latest-frame slot (newest wins)               blit: canvas ⊕ video overlay ⊕ cursor
+latest-frame slot (newest wins)               compose canvas ⊕ video overlay ⊕ cursor
    ▼ encodeQueue (.userInteractive)              ▲ applyQueue (.userInteractive)
 hash vs shadow → qualify → governor           Canvas (BGRA + per-tile seq)
    ├─ tile encode (RAW/LZ4/LZBITMAP/VP8L/WEBP/  ▲          ▲            ▲
@@ -1512,7 +1512,14 @@ the bitmap ACK. That covers records that were:
 - expired in reassembly (250 ms).
 
 **Video** (always an overlay; the canvas never holds video, INV-8):
-- Frames decode into the overlay buffer.
+- In the Mac and iPad apps, VideoToolbox decodes the pinned region into
+  IOSurface-backed, two-plane 8-bit 4:2:0 (`420v` or `420f`). The region starts
+  at (0,0) and covers the whole canvas except any edge tiles trimmed for
+  even dimensions (§4.6). The engine retains the latest image separately
+  from the canvas, including across STOP until repaint. The software decoder,
+  other region shapes, and headless engines use the BGRA overlay buffer.
+  A screenshot, resize seed, switch to BGRA or IOSurface fallback can
+  materialize the native image into that buffer with vImage.
 - Claimed tiles set `overlayOn` and `overlaySeq`.
 - A tile shows the overlay iff `overlayOn && newer(overlaySeq, tileSeq)`.
 - STOP and REVEAL bitmaps clear `overlayOn` for tiles whose canvas copy is
@@ -1527,12 +1534,20 @@ the bitmap ACK. That covers records that were:
 - **Off-queue VideoToolbox isolation and silent-stall watchdog
   (`VTRegionDecoder`, `VideoRegionTable.checkStalls`):** every VideoToolbox
   decompression call (create, decode, invalidate) runs on a per-session serial
-  queue (`glassact.vt.decode.<id>`) rather than directly on `applyQueue`, with
-  bounded `startTimeout` (2 s) and `decodeTimeout` (500 ms) and a
-  CoreMedia-owned `CMBlockBuffer` copy so a hung `VTDecoderXPCService` call
-  never blocks `applyQueue` or dereferences freed memory. Each decoder tracks
-  submitted vs. delivered frames (`VTRegionDecoder.Stats`); a decode timeout,
-  `kVTDecodeInfo_FrameDropped`, or `noErr` with no delivered image marks a
+  queue (`glassact.vt.decode.<id>`) with a CoreMedia-owned `CMBlockBuffer`
+  copy that survives abandonment. BGRA callers wait up to 2 s for startup
+  or 500 ms for decode. Native submission returns immediately. A single
+  outstanding frame has a 500 ms deadline including pending session
+  creation. While it decodes, tile application, ACKs and control continue.
+  Later video messages stay in the ordered deframer, bounded to two
+  maximum-sized TLVs, so REVEAL and STOP follow the frame they describe.
+  The completion returns to `applyQueue` and checks the session identity
+  before applying claims against **current** tile sequences. Stall recovery,
+  stream reset and resize invalidate old completions. A resize discards
+  complete queued messages for the old canvas and preserves partial framing.
+  If a device refuses native output, the rebuilt session uses BGRA.
+  Each decoder tracks submissions and deliveries (`VTRegionDecoder.Stats`).
+  A decode timeout, `kVTDecodeInfo_FrameDropped`, or `noErr` with no image marks a
   silent stall, abandons the wedged session asynchronously on its own queue,
   pre-warms a fresh session on a new queue while `SYNC_REQUEST` flies to the
   host, and increments `videoDecoderStalls` (`video_decoder_stalls`).
@@ -1552,16 +1567,34 @@ the bitmap ACK. That covers records that were:
 
 **ACK generation:** per-batch receive bitmaps, at the cadence in §3.5.
 
-**Present** (`SurfacePresenter`):
-- Two IOSurfaces form a flip pool. The blit runs on the apply queue and covers
-  the union of the last **two** dirty drains (buffer age).
-- Per tile it reads canvas or overlay, so video composites at present time
-  (INV-8).
-- The main thread only flips `layer.contents` on the display link.
-- The surfaces are tagged sRGB (§3.2). Core Animation shows an untagged
-  surface's values as the screen's own colours, which oversaturates sRGB
-  content on a P3 screen.
-- `magnificationFilter = .nearest` at whole-number zoom, linear otherwise.
+**Present** (`CanvasPresenter`, shared by the Mac and iPad canvas views)
+- Each display-link tick can start one draw. The apply queue drains dirty
+  tiles into a persistent BGRA texture and a byte per tile selecting its
+  source. Adjacent CPU tiles in a row share an upload. A tile showing
+  native video skips the upload until a new record or REVEAL exposes it.
+  A new grid primes every tile. Idle ticks issue no draw, except to retry
+  a missing drawable or redraw at a new display size.
+- `MetalCanvasRenderer` imports the Y and CbCr planes through
+  `CVMetalTextureCache`. It retains both wrappers and the pixel buffer
+  through GPU completion. The shader uses the image's range, chroma
+  location and matrix (BT.709 by default, also BT.601 and BT.2020).
+  The mask uses the same `overlayShows` gate as the CPU blit (INV-8).
+  Across tile edges each sample selects its source before interpolation.
+- A dedicated queue acquires the `CAMetalLayer` drawable and encodes a
+  full-screen triangle. The main thread presents the completed drawable
+  only for the current grid generation. The single-flight gate prevents
+  writes to the texture or mask while the GPU reads them. Neither main
+  nor the engine waits for a drawable or GPU completion.
+- The drawable matches the displayed pixel size up to 1:1. Downscaling
+  averages four bilinear taps offset by ±¼ of the source footprint along
+  each axis (`dfdx` and `dfdy`). Above 1:1 Core Animation magnifies the
+  native-size drawable, nearest at integer zoom and linear otherwise.
+- Standalone and manual presenters, unavailable Metal, and failed texture
+  imports or draws use `SurfacePresenter`. Its two IOSurfaces form a flip
+  pool. The apply queue blits the union of the last two dirty drains
+  (buffer age), choosing canvas or overlay per tile. Main flips
+  `layer.contents`. Both the Metal layer and the IOSurfaces are tagged
+  sRGB (§3.2) for correct colour matching on wide-gamut displays.
 
 **Cursor:** with the `cursor` cap, the pointer is a separate layer positioned
 from CURSOR_POS and drawn from CURSOR_IMAGE. It never touches the canvas.

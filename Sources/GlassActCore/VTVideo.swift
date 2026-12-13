@@ -474,6 +474,8 @@ private final class LiveVTDecodeSession: VTDecodeSessionHandle {
 }
 
 private struct LiveVTDecodeBackend: VTDecodeBackend {
+    var native = false
+
     /// Written by VT's output handler, which runs synchronously inside
     /// DecodeFrame (no async flag) on the session's `vtQueue` before
     /// `DecodeFrame` returns.
@@ -493,6 +495,16 @@ private struct LiveVTDecodeBackend: VTDecodeBackend {
         var attrs: [CFString: Any] = [
             kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_32BGRA,
         ]
+        if native {
+            // Let VT return the stream's native range. Bind both planes as
+            // Metal textures without mapping the IOSurface into CPU memory.
+            attrs[kCVPixelBufferPixelFormatTypeKey] = [
+                kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+                kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+            ]
+            attrs[kCVPixelBufferMetalCompatibilityKey] = true
+            attrs[kCVPixelBufferIOSurfacePropertiesKey] = [:] as CFDictionary
+        }
         if scalesToRegion { (attrs[kCVPixelBufferWidthKey], attrs[kCVPixelBufferHeightKey]) = (width, height) }
         var s: VTDecompressionSession?
         guard VTDecompressionSessionCreate(
@@ -570,7 +582,8 @@ private struct LiveVTDecodeBackend: VTDecodeBackend {
 /// Off-queue XPC isolation & silent-stall watchdog (§5): every VideoToolbox
 /// call (create, decode, invalidate) runs on a per-session serial queue
 /// (`glassact.vt.decode.<id>`), never directly on the viewer engine's
-/// `applyQueue`. `start` and `decode` wait with bounded timeouts
+/// `applyQueue`. Native VT submits asynchronously and tick checks a 500 ms
+/// deadline. For BGRA, `start` and `decode` wait with bounded timeouts
 /// (`startTimeout` / `decodeTimeout`), and `onPixels` still fires inline on
 /// the caller's thread (`applyQueue`). If `VTDecoderXPCService` hangs past
 /// `decodeTimeout`, silently drops a frame (`kVTDecodeInfo_FrameDropped`), or
@@ -760,6 +773,19 @@ public final class VTRegionDecoder: VideoRegionDecoder, @unchecked Sendable {
             return outcome.map(DecodeCallResult.outcome) ?? .outcome(.error(-1))
         }
 
+        // The serial queue already orders this behind creation. The native
+        // path never waits for a Reply on the engine queue.
+        func submit(formatDescription: CMVideoFormatDescription, data: [UInt8],
+                    callbackQueue: DispatchQueue, completion: @escaping @Sendable (VTDecodeOutcome) -> Void) {
+            queue.async { [self] in
+                guard !state.withLock({ $0.abandoned }) else { return }
+                let outcome = session.map {
+                    backend.decodeFrame(session: $0, formatDescription: formatDescription, data: data)
+                } ?? .error(-1)
+                callbackQueue.async { completion(outcome) }
+            }
+        }
+
         /// Engine queue (or deinit). Never blocks the caller.
         func abandon() {
             let already = state.withLock { s -> Bool in
@@ -784,7 +810,18 @@ public final class VTRegionDecoder: VideoRegionDecoder, @unchecked Sendable {
     public private(set) var stats = Stats()
     public private(set) var lastDecodeStalled = false
 
-    private let backend: any VTDecodeBackend
+    private var backend: any VTDecodeBackend
+    private(set) var nativeOutput = false
+    private var deadlineUS: UInt64?
+    var hasPendingDecode: Bool { deadlineUS != nil }
+
+    /// Select output before creating a session. Headless users and
+    /// unaligned regions keep BGRA.
+    func setNativeOutput(_ enabled: Bool) {
+        nativeOutput = enabled
+        if backend is LiveVTDecodeBackend { backend = LiveVTDecodeBackend(native: enabled) }
+    }
+
     private let startTimeout: DispatchTimeInterval
     private let decodeTimeout: DispatchTimeInterval
     private var sessionBox: SessionBox?
@@ -834,7 +871,7 @@ public final class VTRegionDecoder: VideoRegionDecoder, @unchecked Sendable {
         self.height = height
         self.scalesToRegion = scalesToRegion
         formatDescription = desc
-        return createSessionSynchronously(with: desc)
+        return createSession(with: desc)
     }
 
     /// AV1: the wire config is the av1C record. It becomes the format
@@ -852,7 +889,7 @@ public final class VTRegionDecoder: VideoRegionDecoder, @unchecked Sendable {
             extensions: extensions as CFDictionary, formatDescriptionOut: &desc) == noErr,
               let desc else { return false }
         formatDescription = desc
-        return createSessionSynchronously(with: desc)
+        return createSession(with: desc)
     }
 
     private func startHEVC(config: [UInt8]) -> Bool {
@@ -896,12 +933,17 @@ public final class VTRegionDecoder: VideoRegionDecoder, @unchecked Sendable {
         }
         guard status == noErr, let desc else { return false }
         formatDescription = desc
-        return createSessionSynchronously(with: desc)
+        return createSession(with: desc)
     }
 
-    private func createSessionSynchronously(with desc: CMVideoFormatDescription) -> Bool {
+    private func createSession(with desc: CMVideoFormatDescription) -> Bool {
         let box = SessionBox(backend: backend, formatDescription: desc,
                              width: width, height: height, scalesToRegion: scalesToRegion)
+        if nativeOutput {
+            // The first submit's watchdog covers a slow create as well.
+            sessionBox = box
+            return true
+        }
         switch box.waitUntilReady(deadline: .now() + startTimeout) {
         case .ready:
             sessionBox = box
@@ -918,6 +960,7 @@ public final class VTRegionDecoder: VideoRegionDecoder, @unchecked Sendable {
     /// pre-warms a replacement on a fresh queue while `SYNC_REQUEST` flies to
     /// the Host — zero blocking on `applyQueue`.
     private func rebuildAfterFailure() {
+        deadlineUS = nil
         sessionBox?.abandon()
         sessionBox = nil
         awaitingSync = true
@@ -930,6 +973,52 @@ public final class VTRegionDecoder: VideoRegionDecoder, @unchecked Sendable {
 
     public func resetAfterStall() {
         rebuildAfterFailure()
+    }
+
+    /// At most one outstanding native frame. All state transitions and the
+    /// completion run on applyQueue. Abandonment invalidates the identity
+    /// check even if VT replies after a timeout, stream reset or resize.
+    func submitNative(_ data: [UInt8], sync: Bool, nowUS: UInt64, callbackQueue: DispatchQueue,
+                      completion: @escaping @Sendable (NativeVideoFrame?) -> Void) -> Bool {
+        lastDecodeStalled = false
+        guard nativeOutput, !hasPendingDecode, !data.isEmpty, !awaitingSync || sync,
+              let box = sessionBox, let formatDescription else { return false }
+        stats.submitted += 1
+        let start = DispatchTime(uptimeNanoseconds: nowUS &* 1000)
+        deadlineUS = (start + decodeTimeout).uptimeNanoseconds / 1000
+        box.submit(formatDescription: formatDescription, data: data, callbackQueue: callbackQueue) {
+            [weak self, weak box] outcome in
+            guard let self, let box, sessionBox === box, hasPendingDecode else { return }
+            deadlineUS = nil
+            if case let .image(image) = outcome,
+               let frame = NativeVideoFrame(image, width: width, height: height) {
+                awaitingSync = false
+                stats.delivered += 1
+                completion(frame)
+                return
+            }
+            switch outcome {
+            case .dropped:
+                stats.stalls += 1
+                lastDecodeStalled = true
+            case .error where stats.delivered > 0:
+                break // recover an established native session in kind
+            default:
+                // Refused format or unexpected output (e.g. a reduced AV1
+                // picture at coded size). Retry via BGRA on the next IDR.
+                setNativeOutput(false)
+            }
+            rebuildAfterFailure()
+            completion(nil)
+        }
+        return true
+    }
+
+    public func checkStall(nowUS: UInt64) -> Bool {
+        guard let deadlineUS, nowUS >= deadlineUS else { return false }
+        stats.stalls += 1
+        lastDecodeStalled = true
+        return true
     }
 
     /// Recovery: any decode failure — a silent stall (timeout, dropped frame,
@@ -945,7 +1034,7 @@ public final class VTRegionDecoder: VideoRegionDecoder, @unchecked Sendable {
     public func decode(_ data: [UInt8], sync: Bool,
                        onPixels: (_ pixels: UnsafeRawBufferPointer, _ bytesPerRow: Int) -> Void) -> Bool {
         lastDecodeStalled = false
-        guard let formatDescription, !data.isEmpty else { return false }
+        guard !nativeOutput, let formatDescription, !data.isEmpty else { return false }
         if awaitingSync && !sync { return false }
         if sessionBox == nil {
             sessionBox = SessionBox(backend: backend, formatDescription: formatDescription,
@@ -1001,6 +1090,7 @@ public final class VTRegionDecoder: VideoRegionDecoder, @unchecked Sendable {
     }
 
     public func stop() {
+        deadlineUS = nil
         sessionBox?.abandon()
         sessionBox = nil
         formatDescription = nil
