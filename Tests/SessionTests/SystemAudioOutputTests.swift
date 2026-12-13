@@ -9,89 +9,178 @@ import Testing
 
 @Suite struct SystemAudioOutputTests {
     private final class Probe: SystemAudioRendering, @unchecked Sendable {
-        let audible = DispatchSemaphore(value: 0)
-        let stopped = DispatchSemaphore(value: 0)
+        let audibleCount = Atomic(0)
         let stopCount = Atomic(0)
         func play(_ pcm: UnsafeBufferPointer<Float>) throws -> Bool {
-            if pcm.count == 960 && pcm.contains(where: { abs($0) > 0.01 }) { audible.signal() }
+            if pcm.count == 960 && pcm.contains(where: { abs($0) > 0.01 }) {
+                audibleCount.add(1, ordering: .sequentiallyConsistent)
+            }
             return true
         }
         func stop() {
             stopCount.add(1, ordering: .sequentiallyConsistent)
-            stopped.signal()
         }
     }
 
-    @Test func negotiatedDatagramsReachPlaybackTimerAndPauseStopsOutput() throws {
+    private func stereoTone(frames: Int) -> [Float] {
+        (0..<frames).flatMap { i -> [Float] in
+            let value = 0.25 * sin(Float(i) / 16)
+            return [value, -value]
+        }
+    }
+
+    @Test func negotiatedDatagramsReachPlaybackTimerAndPauseStopsOutput() async throws {
         #expect(SystemAudioPlayer.defaultIdleStopDelayUS == 5_000_000)
         let link = InProcLink()
         let viewer = ViewerEngine(transport: link.b)
         let probe = Probe()
-        SystemAudioPlayer { _ in probe }.attach(to: viewer)
+        SystemAudioPlayer(makeOutput: { _ in probe }).attach(to: viewer)
         defer { viewer.stopAudio() }
         let hello = ControlMessage.hello(ver: WireVersion.current, width: 128, height: 64,
                                          tileSize: 64, pixfmt: PixelFormat.bgra8sRGB,
                                          caps: WireCaps.systemAudio | WireCaps.audioOpus)
         viewer.handleControl(Data(hello.encoded()), nowUS: MonotonicClock.nowUS)
         let encoder = try #require(SystemAudioEncoder(codec: .opus))
-        let pcm = (0..<1_440).flatMap { i -> [Float] in
-            let value = 0.25 * sin(Float(i) / 16)
-            return [value, -value]
-        }
+        let block = stereoTone(frames: SystemAudioCodec.opus.frames)
         var sender = SystemAudioPacketizer()
-        pcm.withUnsafeBufferPointer { input in
-            encoder.push(input) { bytes, first in
-                if let data = sender.packet(bytes, codec: .opus, first: first) {
-                    viewer.handleDatagram(data, nowUS: MonotonicClock.nowUS)
-                }
-            }
-        }
-        #expect(probe.audible.wait(timeout: .now() + 2) == .success)
-        viewer.setContentPaused(true)
-        #expect(probe.stopped.wait(timeout: .now() + 2) == .success)
-    }
 
-    @Test func idleHoldKeepsOutputWarmAcrossShortPausesThenStops() throws {
-        let link = InProcLink()
-        let viewer = ViewerEngine(transport: link.b)
-        let probe = Probe()
-        SystemAudioPlayer(idleStopDelayUS: 400_000) { _ in probe }.attach(to: viewer)
-        defer { viewer.stopAudio() }
-        let hello = ControlMessage.hello(ver: WireVersion.current, width: 128, height: 64,
-                                         tileSize: 64, pixfmt: PixelFormat.bgra8sRGB,
-                                         caps: WireCaps.systemAudio | WireCaps.audioOpus)
-        viewer.handleControl(Data(hello.encoded()), nowUS: MonotonicClock.nowUS)
-        let encoder = try #require(SystemAudioEncoder(codec: .opus))
-        let pcm = (0..<1_440).flatMap { i -> [Float] in
-            let value = 0.25 * sin(Float(i) / 16)
-            return [value, -value]
-        }
-        var sender = SystemAudioPacketizer()
-        func sendBurst() {
-            encoder.reset()
-            pcm.withUnsafeBufferPointer { input in
+        // Stream 10 ms blocks non-blocking until the real GCD playback timer
+        // decodes audible audio, surviving transient CI scheduling stalls without
+        // occupying Swift Testing's cooperative thread pool.
+        let playDeadline = MonotonicClock.nowUS + 3_000_000
+        while probe.audibleCount.load(ordering: .sequentiallyConsistent) == 0,
+              MonotonicClock.nowUS < playDeadline {
+            block.withUnsafeBufferPointer { input in
                 encoder.push(input) { bytes, first in
                     if let data = sender.packet(bytes, codec: .opus, first: first) {
                         viewer.handleDatagram(data, nowUS: MonotonicClock.nowUS)
                     }
                 }
             }
+            try await Task.sleep(for: .milliseconds(10))
         }
-        sendBurst()
-        #expect(probe.audible.wait(timeout: .now() + 2) == .success)
-        // Let the 3-block burst + 30 ms PLC drain into silence, well within the 400 ms idle hold.
-        #expect(probe.stopped.wait(timeout: .now() + .milliseconds(120)) == .timedOut)
-        #expect(probe.stopCount.load(ordering: .sequentiallyConsistent) == 0)
-        // Drain any extra signals from the first burst before checking the warm resume.
-        while probe.audible.wait(timeout: .now()) == .success {}
+        #expect(probe.audibleCount.load(ordering: .sequentiallyConsistent) > 0)
 
+        let stopsBeforePause = probe.stopCount.load(ordering: .sequentiallyConsistent)
+        viewer.setContentPaused(true)
+        let stopDeadline = MonotonicClock.nowUS + 2_000_000
+        while probe.stopCount.load(ordering: .sequentiallyConsistent) <= stopsBeforePause,
+              MonotonicClock.nowUS < stopDeadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(probe.stopCount.load(ordering: .sequentiallyConsistent) > stopsBeforePause)
+    }
+
+    @Test func idleHoldKeepsOutputWarmAcrossShortPausesThenStops() throws {
+        let clock = Atomic<UInt64>(1_000_000)
+        let link = InProcLink()
+        let viewer = ViewerEngine(transport: link.b)
+        let probe = Probe()
+        let player = SystemAudioPlayer(clock: { clock.load(ordering: .sequentiallyConsistent) },
+                                       useTimer: false) { _ in probe }
+        player.attach(to: viewer)
+        defer { viewer.stopAudio() }
+        let hello = ControlMessage.hello(ver: WireVersion.current, width: 128, height: 64,
+                                         tileSize: 64, pixfmt: PixelFormat.bgra8sRGB,
+                                         caps: WireCaps.systemAudio | WireCaps.audioOpus)
+        viewer.handleControl(Data(hello.encoded()), nowUS: clock.load(ordering: .sequentiallyConsistent))
+        let encoder = try #require(SystemAudioEncoder(codec: .opus))
+        let pcm = stereoTone(frames: 1_440)
+        var sender = SystemAudioPacketizer()
+
+        func sendBurst() {
+            encoder.reset()
+            let now = clock.load(ordering: .sequentiallyConsistent)
+            pcm.withUnsafeBufferPointer { input in
+                encoder.push(input) { bytes, first in
+                    if let data = sender.packet(bytes, codec: .opus, first: first) {
+                        viewer.handleDatagram(data, nowUS: now)
+                    }
+                }
+            }
+        }
+
+        func drainPlayout() throws -> UInt64 {
+            let start = clock.load(ordering: .sequentiallyConsistent)
+            // 3 queued blocks + 3 concealed blocks + final clear = 7 ticks (<= 100 ms).
+            for _ in 0..<10 {
+                let due = try #require(player.nextDeadlineForTesting())
+                if due >= start + SystemAudioPlayer.defaultIdleStopDelayUS { return due }
+                clock.store(due, ordering: .sequentiallyConsistent)
+                player.driveForTesting()
+            }
+            Issue.record("playout did not settle into idle hold")
+            return try #require(player.nextDeadlineForTesting())
+        }
+
+        // First burst drains into the 5 s idle hold without stopping output.
         sendBurst()
-        #expect(probe.audible.wait(timeout: .now() + 2) == .success)
+        let firstStopAt = try drainPlayout()
+        #expect(probe.audibleCount.load(ordering: .sequentiallyConsistent) > 0)
         #expect(probe.stopCount.load(ordering: .sequentiallyConsistent) == 0)
 
-        // Sustained silence past idleStopDelayUS stops the output engine.
-        #expect(probe.stopped.wait(timeout: .now() + 2) == .success)
+        // Just before the 5 s idle hold expires, output is still warm.
+        clock.store(firstStopAt - 1, ordering: .sequentiallyConsistent)
+        #expect(player.driveForTesting() == firstStopAt)
+        #expect(probe.stopCount.load(ordering: .sequentiallyConsistent) == 0)
+
+        // A fresh burst within the idle hold cancels the pending stop and resumes warm.
+        let audibleBeforeSecond = probe.audibleCount.load(ordering: .sequentiallyConsistent)
+        sendBurst()
+        let secondStopAt = try drainPlayout()
+        #expect(probe.audibleCount.load(ordering: .sequentiallyConsistent) > audibleBeforeSecond)
+        #expect(probe.stopCount.load(ordering: .sequentiallyConsistent) == 0)
+
+        // Sustained silence past defaultIdleStopDelayUS stops output once and disarms the timer.
+        clock.store(secondStopAt, ordering: .sequentiallyConsistent)
+        #expect(player.driveForTesting() == nil)
         #expect(probe.stopCount.load(ordering: .sequentiallyConsistent) == 1)
+
+        // Explicit pause during an active idle hold stops output immediately without waiting 5 s.
+        sendBurst()
+        _ = try drainPlayout()
+        #expect(probe.stopCount.load(ordering: .sequentiallyConsistent) == 1)
+        viewer.setContentPaused(true)
+        #expect(player.nextDeadlineForTesting() == nil)
+        #expect(probe.stopCount.load(ordering: .sequentiallyConsistent) == 2)
+    }
+
+    @Test func slowOutputCreationReanchorsOpeningBurst() throws {
+        let clock = Atomic<UInt64>(1_000_000)
+        let link = InProcLink()
+        let viewer = ViewerEngine(transport: link.b)
+        let probe = Probe()
+        // Simulate a 150 ms (> 80 ms playout stall window) cold AVAudioEngine setup.
+        let player = SystemAudioPlayer(clock: { clock.load(ordering: .sequentiallyConsistent) },
+                                       useTimer: false) { _ in
+            clock.add(150_000, ordering: .sequentiallyConsistent)
+            return probe
+        }
+        player.attach(to: viewer)
+        defer { viewer.stopAudio() }
+        let hello = ControlMessage.hello(ver: WireVersion.current, width: 128, height: 64,
+                                         tileSize: 64, pixfmt: PixelFormat.bgra8sRGB,
+                                         caps: WireCaps.systemAudio | WireCaps.audioOpus)
+        viewer.handleControl(Data(hello.encoded()), nowUS: clock.load(ordering: .sequentiallyConsistent))
+        let encoder = try #require(SystemAudioEncoder(codec: .opus))
+        let pcm = stereoTone(frames: 1_440)
+        var sender = SystemAudioPacketizer()
+        pcm.withUnsafeBufferPointer { input in
+            encoder.push(input) { bytes, first in
+                if let data = sender.packet(bytes, codec: .opus, first: first) {
+                    viewer.handleDatagram(data, nowUS: clock.load(ordering: .sequentiallyConsistent))
+                }
+            }
+        }
+        // Opening deadline anchored after the 150 ms output setup, so the first burst plays.
+        let due = try #require(player.nextDeadlineForTesting())
+        #expect(due == 1_170_000)
+        for step in 0..<3 {
+            clock.store(due + UInt64(step) * 10_000, ordering: .sequentiallyConsistent)
+            player.driveForTesting()
+        }
+        #expect(probe.audibleCount.load(ordering: .sequentiallyConsistent) > 0)
+        #expect(probe.stopCount.load(ordering: .sequentiallyConsistent) == 0)
     }
 
     /// No speakers, microphone or screen capture. Exercise the real source

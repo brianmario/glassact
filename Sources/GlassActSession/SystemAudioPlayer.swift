@@ -20,42 +20,59 @@ final class SystemAudioPlayer: @unchecked Sendable {
     private let queue = DispatchQueue(label: "glassact.viewer.audio", qos: .userInteractive)
     private let available = DispatchSemaphore(value: 8)
     private let receiver = SystemAudioReceiver()
-    private let timer: any DispatchSourceTimer
+    private let timer: (any DispatchSourceTimer)?
+    private let clock: @Sendable () -> UInt64
     private let idleStopDelayUS: UInt64
     private var pcm: [Float] = []
     private let makeOutput: @Sendable (SystemAudioCodec) -> (any SystemAudioRendering)?
     private var output: (any SystemAudioRendering)?
     private var outputCodec: UInt8?
+    private var outputActive = false
     private var stopAt: UInt64?
+    private var scheduledDeadlineUS: UInt64?
 
     init(idleStopDelayUS: UInt64 = defaultIdleStopDelayUS,
+         clock: @escaping @Sendable () -> UInt64 = { MonotonicClock.nowUS },
+         useTimer: Bool = true,
          makeOutput: @escaping @Sendable (SystemAudioCodec) -> (any SystemAudioRendering)? = {
         SystemAudioOutput(codec: $0)
     }) {
         self.idleStopDelayUS = idleStopDelayUS
+        self.clock = clock
         self.makeOutput = makeOutput
-        timer = DispatchSource.makeTimerSource(queue: queue)
-        timer.setEventHandler { [weak self] in self?.tick() }
-        timer.activate()
+        if useTimer {
+            let source = DispatchSource.makeTimerSource(queue: queue)
+            timer = source
+            source.schedule(deadline: .distantFuture)
+            source.setEventHandler { [weak self] in self?.tick() }
+            source.activate()
+        } else {
+            timer = nil
+        }
     }
 
-    deinit { timer.cancel() }
+    deinit { timer?.cancel() }
 
     func attach(to engine: ViewerEngine) {
         guard receiver.capabilities != 0 else { return }
         engine.audioCapabilities = WireCaps.systemAudio | receiver.capabilities
-        engine.onAudioPacket = { [self] header, data, codecs, nowUS in
+        engine.onAudioPacket = { [self] header, data, codecs, _ in
             guard available.wait(timeout: .now()) == .success else { return }
             queue.async { [self] in
                 defer { available.signal() }
-                guard receiver.insert(header, data: data, allowed: codecs, nowUS: nowUS),
-                      let codec = receiver.codec, let due = receiver.playout?.deadlineUS else { return }
+                guard receiver.insert(header, data: data, allowed: codecs, nowUS: clock()),
+                      let codec = receiver.codec, let playout = receiver.playout else { return }
                 if codec.id != outputCodec {
                     output?.stop()
+                    outputActive = false
                     output = makeOutput(codec)
                     outputCodec = codec.id
                     pcm = [Float](repeating: 0, count: codec.samples)
+                    // Cold-starting AVAudioEngine can take tens of milliseconds;
+                    // anchor the opening playout deadline after setup completes.
+                    playout.reanchor(nowUS: clock())
                 }
+                guard let due = playout.deadlineUS else { return }
                 stopAt = nil
                 schedule(due)
             }
@@ -63,9 +80,11 @@ final class SystemAudioPlayer: @unchecked Sendable {
         engine.onAudioReset = { [self] in
             queue.async { [self] in
                 receiver.reset()
-                timer.schedule(deadline: .distantFuture)
+                scheduledDeadlineUS = nil
+                timer?.schedule(deadline: .distantFuture)
                 stopAt = nil
                 output?.stop()
+                outputActive = false
                 output = nil
                 outputCodec = nil
             }
@@ -73,7 +92,8 @@ final class SystemAudioPlayer: @unchecked Sendable {
     }
 
     private func schedule(_ us: UInt64, leeway: DispatchTimeInterval = .microseconds(250)) {
-        timer.schedule(deadline: DispatchTime(uptimeNanoseconds: us * 1_000), leeway: leeway)
+        scheduledDeadlineUS = us
+        timer?.schedule(deadline: DispatchTime(uptimeNanoseconds: us * 1_000), leeway: leeway)
     }
 
     private var idleLeeway: DispatchTimeInterval {
@@ -81,26 +101,51 @@ final class SystemAudioPlayer: @unchecked Sendable {
     }
 
     private func tick() {
-        let now = MonotonicClock.nowUS
+        let now = clock()
         if let stopAt {
             guard now >= stopAt else { return schedule(stopAt, leeway: idleLeeway) }
             self.stopAt = nil
-            output?.stop()
+            scheduledDeadlineUS = nil
+            if outputActive {
+                output?.stop()
+                outputActive = false
+            }
             return
         }
-        guard let playout = receiver.playout, playout.deadlineUS != nil else { return }
+        guard let playout = receiver.playout, playout.deadlineUS != nil else {
+            scheduledDeadlineUS = nil
+            return
+        }
         let block = pcm.withUnsafeMutableBufferPointer { playout.read(nowUS: now, into: $0) }
         if block != nil, let output {
-            _ = try? pcm.withUnsafeBufferPointer { try output.play($0) }
+            if (try? pcm.withUnsafeBufferPointer { try output.play($0) }) != nil {
+                outputActive = true
+            }
         }
         if let next = playout.deadlineUS {
             schedule(next)
-        } else {
+        } else if outputActive {
             // Let the ring drain and keep the engine warm across short pauses
             // before stopping output during sustained silence.
             let stop = now + idleStopDelayUS
             stopAt = stop
             schedule(stop, leeway: idleLeeway)
+        } else {
+            scheduledDeadlineUS = nil
+        }
+    }
+
+    /// Synchronously flush queued packets/resets and return the next deadline.
+    func nextDeadlineForTesting() -> UInt64? {
+        queue.sync { scheduledDeadlineUS }
+    }
+
+    /// Synchronously flush queued work and run one tick (virtual-clock tests).
+    @discardableResult
+    func driveForTesting() -> UInt64? {
+        queue.sync {
+            tick()
+            return scheduledDeadlineUS
         }
     }
 }

@@ -117,4 +117,23 @@ import Testing
         }
         #expect(!dropped.isEmpty)
     }
+
+    @Test func reanchorOnlyShiftsOpeningDeadlineBeforeFirstRead() throws {
+        let f = try Fixture()
+        f.playout.reanchor(nowUS: 500_000)
+        #expect(f.playout.deadlineUS == nil)
+
+        #expect(f.insert(0, 1_000))
+        #expect(f.playout.deadlineUS == 21_000)
+        f.playout.reanchor(nowUS: 150_000)
+        #expect(f.playout.deadlineUS == 170_000)
+        #expect(f.insert(1, 151_000))
+        #expect(f.read(169_999) == nil)
+        #expect(f.read(170_000) == Block(index: 0, concealed: false))
+
+        // Once playback has started, reanchor must not disturb steady-state deadlines.
+        f.playout.reanchor(nowUS: 900_000)
+        #expect(f.playout.deadlineUS == 180_000)
+        #expect(f.read(180_000) == Block(index: 1, concealed: false))
+    }
 }

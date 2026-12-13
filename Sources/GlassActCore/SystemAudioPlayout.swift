@@ -51,6 +51,13 @@ package final class SystemAudioPlayout {
         playedThrough = nil
     }
 
+    /// Shift the opening playout deadline forward when lazy output setup
+    /// runs after the first packet arrives (only before any block is read).
+    package func reanchor(nowUS: UInt64) {
+        guard starting, deadlineUS != nil else { return }
+        deadlineUS = nowUS &+ delayUS
+    }
+
     private func clear() {
         decoder.reset()
         for i in lengths.indices { lengths[i] = 0 }
