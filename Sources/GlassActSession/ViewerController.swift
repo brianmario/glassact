@@ -156,9 +156,11 @@ public final class ViewerController: @unchecked Sendable {
     /// `maximumFramesPerSecond`: the destination screen at connection time.
     public convenience init(host: String, port: UInt16, fingerprint: String, identity: SecIdentity?,
                             cursorMetadata: Bool = true, videoDecoders: ViewerVideoDecoders = .videoToolbox(av1: false),
-                            deviceName: String = ViewerSession.computerName, maximumFramesPerSecond: Int = 60) {
+                            deviceName: String = ViewerSession.computerName, maximumFramesPerSecond: Int = 60,
+                            systemAudio: Bool = true) {
         let session = ViewerSession(host: host, port: port, fingerprint: fingerprint, identity: identity,
-                                    options: .init(cursorMetadata: cursorMetadata, video: true, videoDecoders: videoDecoders,
+                                    options: .init(cursorMetadata: cursorMetadata, video: true,
+                                                   systemAudio: systemAudio, videoDecoders: videoDecoders,
                                                    deviceName: deviceName))
         self.init(session: session, cursorMetadata: cursorMetadata)
         session.engine.requestHighRefresh = maximumFramesPerSecond > 60
@@ -177,14 +179,14 @@ public final class ViewerController: @unchecked Sendable {
                             pinnedHostFingerprint: String = "",
                             viewerFingerprint: String = "",
                             cursorMetadata: Bool = true,
-                            video: Bool = true,
+                            video: Bool = true, systemAudio: Bool = false,
                             videoDecoders: ViewerVideoDecoders = .videoToolbox(av1: false),
                             deviceName: String = ViewerSession.computerName) {
         let session = ViewerSession(
             transport: transport, queue: queue, deliversOnQueue: deliversOnQueue,
             target: target, pinnedHostFingerprint: pinnedHostFingerprint,
             viewerFingerprint: viewerFingerprint,
-            options: .init(cursorMetadata: cursorMetadata, video: video,
+            options: .init(cursorMetadata: cursorMetadata, video: video, systemAudio: systemAudio,
                            videoDecoders: videoDecoders, deviceName: deviceName)
         )
         self.init(session: session, cursorMetadata: cursorMetadata)

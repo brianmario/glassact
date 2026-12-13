@@ -780,6 +780,28 @@ pub unsafe extern "C" fn gq_send_datagram(conn: *mut GqConn, now_us: u64, data: 
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn gq_send_audio_datagram(
+    conn: *mut GqConn,
+    created_us: u64,
+    data: *const u8,
+    len: usize,
+) -> bool {
+    if conn.is_null() || data.is_null() {
+        return false;
+    }
+    // SAFETY: `conn` and `data[..len]` are valid for this call.
+    unsafe { &mut (*conn).0 }.send_audio_datagram(created_us, unsafe { opt_slice(data, len) })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gq_discard_audio(conn: *mut GqConn) {
+    if !conn.is_null() {
+        // SAFETY: `conn` is valid and exclusively borrowed.
+        unsafe { &mut (*conn).0 }.discard_audio();
+    }
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn gq_recv_datagram(conn: *mut GqConn, out: *mut u8, out_cap: usize) -> i32 {
     if conn.is_null() || (out_cap > 0 && out.is_null()) {
         return -1;

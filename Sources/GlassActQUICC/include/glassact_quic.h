@@ -110,6 +110,8 @@ bool gq_stream_finished(const gq_conn_t *conn, uint64_t stream_id);
 bool gq_stream_was_reset(const gq_conn_t *conn, uint64_t stream_id);
 
 bool gq_send_datagram(gq_conn_t *conn, uint64_t now_us, const uint8_t *data, size_t len);
+bool gq_send_audio_datagram(gq_conn_t *conn, uint64_t created_us, const uint8_t *data, size_t len);
+void gq_discard_audio(gq_conn_t *conn);
 int32_t gq_recv_datagram(gq_conn_t *conn, uint8_t *out, size_t out_cap);
 void gq_set_dg_max_wait_us(gq_conn_t *conn, uint64_t us);
 

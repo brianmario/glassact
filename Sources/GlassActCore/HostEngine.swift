@@ -741,6 +741,7 @@ public final class HostEngine: @unchecked Sendable {
     /// Known before the geometry callback, so a requested virtual display
     /// can use the negotiated rate even on the first HELLO_OK.
     public private(set) var highRefreshNegotiated = false
+    package private(set) var negotiatedAudioCodecs: UInt32 = 0
     public var captureFramesPerSecond: Int {
         contentPaused ? 1 : (highRefreshNegotiated ? 120 : 60)
     }
@@ -822,6 +823,7 @@ public final class HostEngine: @unchecked Sendable {
     /// What the viewer is told about the host (`HostNotice`), kept so a
     /// viewer that connects while one is in force hears it too.
     private var hostNotice = HostNotice.none
+    private var audioNoticePendingClear = false
     /// Last text-focus notice (`TEXT_FOCUS`, 0x64) owned by the engine so
     /// in-session rebuilds and handshakes stay in sync with the viewer.
     private var textFocus = WireTextFocus.none
@@ -1243,6 +1245,7 @@ public final class HostEngine: @unchecked Sendable {
                 if state == .helloSent {
                     state = .running
                     sessionOpen = true
+                    negotiatedAudioCodecs = WireCaps.commonAudio(extraHelloCaps, caps) & WireCaps.audioCodecs
                     negotiatedVideoCodecs = videoEncoderFactory == nil ? []
                         : videoCodecPreference.filter {
                             caps & WireCaps.viewerBits(forVideoCodec: $0, glassActAV1: videoAV1FromGlassAct) != 0
@@ -1265,7 +1268,12 @@ public final class HostEngine: @unchecked Sendable {
                         governor.start(roundTripUS: nowUS - helloSentUS, nowUS: nowUS)
                     }
                     lastPingUS = nowUS
-                    if hostNotice != HostNotice.none { sendControl(.hostNotice(code: hostNotice)) }
+                    // The Viewer mutes on a lock/off-screen notice. Its
+                    // clear can race a rebuild while control waits for HELLO_OK.
+                    if hostNotice != HostNotice.none || (audioNoticePendingClear && negotiatedAudioCodecs != 0) {
+                        sendControl(.hostNotice(code: hostNotice))
+                    }
+                    audioNoticePendingClear = false
                     hostDisplayNegotiated = caps & WireCaps.hostDisplaySize != 0
                     if hostDisplayNegotiated, let d = hostDisplaySize { sendControl(.hostDisplay(width: d.width, height: d.height)) }
                     if textFocusDirty || textFocus.hasText {
@@ -1400,6 +1408,7 @@ public final class HostEngine: @unchecked Sendable {
         deframer = previous.deframer
         previous.deframer = ControlDeframer()
         contentPaused = previous.contentPaused
+        audioNoticePendingClear = previous.audioNoticePendingClear || previous.hostNotice != HostNotice.none
         highRefreshNegotiated = previous.highRefreshNegotiated && extraHelloCaps & WireCaps.highRefresh != 0
         mediaRevoked = previous.mediaRevoked
         textFocus = previous.textFocus

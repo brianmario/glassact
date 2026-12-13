@@ -1069,6 +1069,17 @@ final class RustQUICConnection: @unchecked Sendable {
         }
     }
 
+    func sendAudioDatagram(_ data: Data, createdUS: UInt64) -> Bool {
+        guard let raw else { return false }
+        return data.withUnsafeBytes { bytes in
+            gq_send_audio_datagram(raw, createdUS, bytes.baseAddress?.assumingMemoryBound(to: UInt8.self), bytes.count)
+        }
+    }
+
+    func discardAudio() {
+        if let raw { gq_discard_audio(raw) }
+    }
+
     func setDatagramMaxWaitUS(_ us: UInt64) {
         guard let raw else { return }
         gq_set_dg_max_wait_us(raw, us)

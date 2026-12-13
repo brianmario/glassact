@@ -403,14 +403,16 @@ struct HostNetworkXPCQUICTests {
             Data(repeating: 0x33, count: 600),
         ]
         host.sendDatagrams(dgrams)
+        let audio = Data([0x41, 1, 0, 0, 0, 2, 0, 0, 0, 1, 0xf4, 1])
+        host.sendAudioDatagram(audio)
         let videoPayload = Data(repeating: 0x7A, count: 4096)
         host.sendVideo(videoPayload)
 
         #expect(await Self.waitUntil(3.0) {
-            viewerDatagrams.withLock { $0.count == dgrams.count }
+            viewerDatagrams.withLock { $0.count == dgrams.count + 1 }
                 && viewerVideo.withLock { $0.count == videoPayload.count }
         })
-        #expect(Set(viewerDatagrams.withLock { $0 }) == Set(dgrams))
+        #expect(Set(viewerDatagrams.withLock { $0 }) == Set(dgrams + [audio]))
         #expect(viewerVideo.withLock { $0 } == videoPayload)
 
         // Wait for sandbox stats push to drain backlog counters back to 0 and report RTT.

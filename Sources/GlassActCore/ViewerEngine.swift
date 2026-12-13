@@ -123,6 +123,21 @@ public final class ViewerEngine: @unchecked Sendable {
     /// The handshake is done and the session runs (once, not for in-session re-HELLOs),
     /// with what the host offers.
     public var onRunning: ((_ hostCaps: UInt32) -> Void)?
+
+    /// Playback is opt-in. Headless engines have no device or audio offer.
+    package var audioCapabilities: UInt32 = 0
+    package var onAudioPacket: ((AudioDatagram, Data, UInt32, UInt64) -> Void)?
+    package var onAudioReset: (() -> Void)?
+    private var audioPaused = false
+    private var audioBlocked = false
+    private var commonAudio: UInt32 { WireCaps.commonAudio(audioCapabilities, hostCaps) }
+
+    package func stopAudio() {
+        audioCapabilities = 0
+        onAudioReset?()
+        onAudioPacket = nil
+        onAudioReset = nil
+    }
     /// The host ended the session on purpose (someone at the Mac disconnected
     /// this viewer, or in single-window mode the shared window closed). The
     /// app shows why and does NOT redial.
@@ -493,6 +508,7 @@ public final class ViewerEngine: @unchecked Sendable {
                             return
                         }
                     }
+                    onAudioReset?()
                     reconfigure(width: Int(width), height: Int(height))
                     onGeometryChanged?(Int(width), Int(height))
                     // Accept unconditionally in-session (geoMode 0): window mode
@@ -590,6 +606,7 @@ public final class ViewerEngine: @unchecked Sendable {
                 // is gone (closed, or its app quit). Older hosts send it only for
                 // the window.
                 if action == WindowAction.endSession {
+                    stopAudio()
                     onHostEndedSession?("it was disconnected at the Mac, or the shared window closed")
                 }
             case let .agentScope(control, reason):
@@ -597,6 +614,8 @@ public final class ViewerEngine: @unchecked Sendable {
             case let .uiTree(requestID, status, json):
                 onUITree?(requestID, status, json)
             case let .hostNotice(code):
+                audioBlocked = code != HostNotice.none
+                if audioBlocked { onAudioReset?() }
                 onHostNotice?(code)
             case let .hostDisplay(width, height):
                 onHostDisplay?(Int(width), Int(height))
@@ -619,6 +638,7 @@ public final class ViewerEngine: @unchecked Sendable {
     private func enterFailed(_ reason: String) {
         guard state != .failed else { return }
         state = .failed
+        stopAudio()
         onFailed?(reason)
     }
 
@@ -1034,6 +1054,15 @@ public final class ViewerEngine: @unchecked Sendable {
     public func handleDatagram(_ data: Data, nowUS: UInt64) {
         rxNowUS = nowUS
         guard state == .running else { return }
+        // A tile can also have reserved flags set. Require the complete
+        // audio header, including the zero count, before diverting it.
+        if let audio = data.withUnsafeBytes({ AudioDatagram.parse($0) }) {
+            let codecs = commonAudio & WireCaps.audioCodecs
+            if codecs != 0 && !audioPaused && !audioBlocked {
+                onAudioPacket?(audio, data, codecs, nowUS)
+            }
+            return
+        }
         let signpostState = Signposts.viewer.beginInterval("apply", id: Signposts.viewer.makeSignpostID())
         defer { Signposts.viewer.endInterval("apply", signpostState) }
         stats.datagramsReceived += 1
@@ -1253,6 +1282,7 @@ public final class ViewerEngine: @unchecked Sendable {
         (advertiseCursor ? WireCaps.cursor : 0)
             | (advertiseLossyTiles ? WireCaps.lossyTiles : 0)
             | (requestHighRefresh ? hostCaps & WireCaps.highRefresh : 0)
+            | commonAudio
             | videoCaps
             | WireCaps.hostDisplaySize
     }
@@ -1408,6 +1438,8 @@ public final class ViewerEngine: @unchecked Sendable {
     /// or resume it. Call on the engine's confining queue.
     public func setContentPaused(_ paused: Bool) {
         guard state == .running else { return }
+        audioPaused = paused
+        if paused { onAudioReset?() }
         sendControl(.pauseHint(paused: paused))
     }
 

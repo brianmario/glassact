@@ -67,6 +67,9 @@ other.
    - The menu also has **Copy Address** and **Copy Host Key**, and under
      Options: bandwidth, Lock Screen When Viewer Leaves, Open at Login, and
      visibility to nearby viewers.
+   - Turn on **Share System Audio** under **Options** to send sound from
+     apps on this Mac while sharing an entire display. It's off by default.
+     The microphone stays off, and sharing one window never shares sound.
 2. **On the other Mac**, launch **Glass Act Viewer**.
    - Pick the Host under **Nearby**, or type its address.
    - Choose **Entire Display** or **One Window**, and a resolution: Match This

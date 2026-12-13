@@ -209,6 +209,30 @@ import GlassActShare
 
     // MARK: - Restarts
 
+    @Test func systemAudioStartsOffAndFollowsOnlyTheAdoptedStream() async {
+        let rig = await Rig().started()
+        #expect(!rig.backend.streams[0].settings.capturesAudio)
+        rig.capture.setSystemAudio(true)
+        rig.capture.setSystemAudio(true)
+        #expect(rig.backend.streams[0].applied.map(\.capturesAudio) == [true])
+        rig.capture.restart(filter: "display 1", width: 200, height: 100)
+        await rig.settle()
+        #expect(!rig.backend.streams[1].settings.capturesAudio)
+        #expect(rig.backend.streams[1].applied.last?.capturesAudio == true)
+        rig.backend.streams[1].systemStops(.system("display asleep"))
+        await rig.settle()
+        #expect(!rig.backend.streams[2].settings.capturesAudio)
+        #expect(rig.backend.streams[2].applied.last?.capturesAudio == true)
+        rig.capture.setSystemAudio(false)
+        rig.capture.restart(filter: "display 1", width: 100, height: 50)
+        rig.capture.setSystemAudio(true)
+        rig.capture.setSystemAudio(false)
+        await rig.settle()
+        #expect(!rig.backend.streams[3].settings.capturesAudio)
+        #expect(rig.backend.streams[3].applied.allSatisfy { !$0.capturesAudio })
+        await rig.finish()
+    }
+
     @Test func highRefreshSurvivesPauseResizeAndRecovery() async {
         let rig = await Rig().started()
         rig.capture.setFrameRate(120)

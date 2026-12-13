@@ -424,6 +424,61 @@ Newest first. Entries keep the names and numbers of their day: a later
 entry may supersede an earlier one, and the decisions table above says
 which.
 
+### Offline Opus playout under seeded loss (2026-12-12)
+
+Apple M4 Pro, release `glassact-bench audio --seed 255`, synthetic
+`stereo-10s`. The trace feeds AudioToolbox 10 seconds of 440 Hz left and
+660 Hz right at 48 kHz, then one second of silence. The 1,000 tone blocks
+encoded to 119,827 bytes at a 96 kbit/s target. A 178-byte tail drained the
+encoder. The remaining 99 quiet blocks emitted zero packets. These counts
+exclude transport headers.
+
+The same encoded tone packets run through the decoder twice per link,
+varying only the initial buffering delay. The clean link delays each
+packet by 10 ms. On the faulted link the first packet arrives at 10 ms,
+then a seeded 5% drop and uniform 2–28 ms delay allow reordering. Packet
+age is the virtual interval from packet availability to scheduled decode
+of received audio. It excludes capture, codec lookahead, real networking
+and hardware output. Load averages were 5.55 / 5.45 / 5.00. No wall-clock
+timings were taken.
+
+| Link | Buffer | Decoded | Concealed | Skipped | Packet age p50 / p95 |
+|---|---:|---:|---:|---:|---:|
+| Clean | 0 ms | 1,000 | 0 | 0 | 10 / 10 ms |
+| Clean | 20 ms | 1,000 | 0 | 0 | 30 / 30 ms |
+| 52 drops | 0 ms | 838 | 161 | 1 | 25 / 25 ms |
+| 52 drops | 20 ms | 948 | 52 | 0 | 30 / 30 ms |
+
+The 20 ms buffer recovered all 110 delivered blocks missed by immediate
+playout. It adds 20 ms on a clean link, a deliberate trade for fewer
+concealed blocks during jitter. With zero initial buffering the decoder
+can still restart at a later arrival after a long loss burst, which
+explains the 25 ms packet age on the faulted link. A repeat at load
+6.02 / 6.88 / 6.47 gave identical counts and virtual ages.
+
+**Per-codec selection (2026-12-13).** Replaying the same trace after
+moving packet validation, frame count, lookahead and codec construction
+into `SystemAudioCodec` produced the same 119,827 tone bytes and 178 tail
+bytes by count. The decoded, concealed and skipped counts and virtual
+packet ages matched all four rows. Load averages were 2.05 / 3.45 / 4.27.
+
+**Wire framing (2026-12-13).** The same release trace now runs through
+`SystemAudioPacketizer`, the checked wire parser and `SystemAudioReceiver`.
+The 1,000 tone packets grew from 119,827 payload bytes to 129,827 bytes
+before QUIC framing. Each 10-byte header includes a one-byte codec ID.
+The ID accounts for 100 bytes/s of the header's 1,000 bytes/s. The tail
+carried 178 payload bytes and idle traffic stayed at zero packets. All four
+rows above reproduced exactly with load averages of 4.14 / 4.17 / 4.00.
+This measures virtual playout and byte counts only.
+
+**Rejected output path.** In the separate offline mixer test
+`offlineCaptureThroughPlaybackWithOneLostBlock`, the middle of three
+blocks was missing. Opus filled it with a peak of 0.290. Scheduling each
+block on its deadline with `AVAudioPlayerNode` yielded a silent middle
+block on both channels. Pulling from a fixed ring via `AVAudioSourceNode`
+reproduced all three decoded blocks within 0.00001 per sample on both
+channels. Device latency remains unmeasured.
+
 ### 60 and 120 Hz capture (2026-12-12)
 
 Apple M4 Pro, release `glassact-bench`, HEVC. The previous capture ceiling

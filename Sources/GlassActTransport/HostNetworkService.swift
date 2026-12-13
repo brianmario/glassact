@@ -204,6 +204,11 @@ public final class HostNetworkService: @unchecked Sendable {
             if let slot = sessions[sid], let data = HostXPCWire.getData(event, "data") {
                 slot.transport.sendControl(data)
             }
+        case .sendAudio:
+            let sid = xpc_dictionary_get_uint64(event, "sid")
+            if let slot = sessions[sid], let data = HostXPCWire.getData(event, "data") {
+                slot.transport.sendAudioDatagram(data, createdUS: xpc_dictionary_get_uint64(event, "createdUS"))
+            }
         case .sendDatagrams:
             let sid = xpc_dictionary_get_uint64(event, "sid")
             if let slot = sessions[sid], let batch = HostXPCWire.decodeDatagramBatch(from: event) {

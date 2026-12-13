@@ -35,9 +35,14 @@ public protocol HostSessionTransport: GlassActTransport, Sendable {
     /// Stops accepting/pacing new media (datagrams and video) while leaving the
     /// control stream open so a final close notice can drain before teardown.
     func revokeMedia()
+    /// Latency-sensitive, never retransmitted. QUIC gives these priority
+    /// over video and tiles. Custom transports can share a datagram path.
+    func sendAudioDatagram(_ data: Data)
 }
 
 public extension HostSessionTransport {
+    func sendAudioDatagram(_ data: Data) { sendDatagram(data) }
+
     var onValidatedControl: ((ControlMessage) -> Void)? {
         get { nil }
         set {}

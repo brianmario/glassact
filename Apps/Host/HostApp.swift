@@ -437,6 +437,11 @@ final class HostAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NS
 
         menu.addItem(.sectionHeader(title: "Options"))
         menu.addItem(bandwidthItem())
+        let audio = item("Share System Audio", symbol: "speaker.wave.2",
+                         action: #selector(toggleSystemAudio))
+        audio.state = controller.sharesSystemAudio ? .on : .off
+        audio.toolTip = "Share sound from apps on this Mac while sharing a full display. The microphone stays off."
+        menu.addItem(audio)
         let lock = item("Lock Screen When Viewer Leaves", symbol: "lock",
                         action: #selector(toggleLockOnDisconnect))
         lock.state = controller.lockOnDisconnect ? .on : .off
@@ -702,6 +707,10 @@ final class HostAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NS
             FileManager.default.createFile(atPath: url.path, contents: nil, attributes: [.posixPermissions: 0o600])
         }
         NSWorkspace.shared.open(url)
+    }
+
+    @objc private func toggleSystemAudio() {
+        controller.sharesSystemAudio.toggle()
     }
 
     @objc private func toggleLockOnDisconnect() {

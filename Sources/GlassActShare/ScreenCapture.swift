@@ -147,8 +147,9 @@ public final class ScreenCapture<Backend: CaptureBackend>: @unchecked Sendable {
         let generation = generation
         let old = stream
         stream = nil
-        let settings = CaptureSettings(width: width, height: height, framesPerSecond: framesPerSecond,
+        var settings = CaptureSettings(width: width, height: height, framesPerSecond: framesPerSecond,
                                        showsCursor: self.settings?.showsCursor ?? true)
+        settings.capturesAudio = self.settings?.capturesAudio ?? false
         let made: (stream: Backend.Stream, token: Int)
         do {
             made = try makeStream(filter, settings)
@@ -200,6 +201,14 @@ public final class ScreenCapture<Backend: CaptureBackend>: @unchecked Sendable {
     public func setFrameRate(_ framesPerSecond: Int) {
         guard var settings, settings.framesPerSecond != framesPerSecond else { return }
         settings.framesPerSecond = framesPerSecond
+        self.settings = settings
+        stream?.apply(settings)
+    }
+
+    /// Main thread. A pause or disconnect can race a stream replacement.
+    package func setSystemAudio(_ enabled: Bool) {
+        guard var settings, settings.capturesAudio != enabled else { return }
+        settings.capturesAudio = enabled
         self.settings = settings
         stream?.apply(settings)
     }
@@ -323,8 +332,12 @@ public final class ScreenCapture<Backend: CaptureBackend>: @unchecked Sendable {
         -> (stream: Backend.Stream, token: Int) {
         tokens += 1
         let token = tokens
+        // A superseded start must never become an audio source. Adopt
+        // enables audio only after the generation check has succeeded.
+        var initial = settings
+        initial.capturesAudio = false
         let stream = try backend.makeStream(
-            filter: filter, settings: settings, frames: frames, onFrame: onFrame,
+            filter: filter, settings: initial, frames: frames, onFrame: onFrame,
             onStop: { [weak self] why in
                 DispatchQueue.main.async { self?.systemStopped(why, token: token) }
             })
@@ -335,7 +348,7 @@ public final class ScreenCapture<Backend: CaptureBackend>: @unchecked Sendable {
         self.stream = stream
         streamToken = token
         misses = 0
-        if let current = settings, current != appliedSettings {
+        if let current = settings, current.capturesAudio || current != appliedSettings {
             stream.apply(current)
         }
     }
