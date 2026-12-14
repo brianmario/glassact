@@ -257,6 +257,10 @@ void av1enc_motion_set_chroma_444(av1enc_motion *m, int on);
 // it again. The same candidates and copies. For that one classify only (off for each after it
 // unless set again).
 void av1enc_motion_set_continues(av1enc_motion *m, int on);
+// Monotonic nonzero picture IDs unique to each picture's samples for the next classify's cur,
+// prev, and `count` goldens (0 = anonymous / uncached), so GOLDEN_FRAME candidates already hashed
+// as cur/prev reuse their cached band hashes. One-shot: consumed by the next classify.
+void av1enc_motion_set_ids(av1enc_motion *m, uint64_t cur_id, uint64_t prev_id, const uint64_t *golden_ids, int count);
 // What the next classify's cur changed from its prev, as the caller knows it: `count` bytes, per
 // 64x64 (raster), 0 where cur equals prev in every sample of every plane, nonzero where it may
 // differ. Those marked 0 are unchanged without being compared. For that one classify only; null,

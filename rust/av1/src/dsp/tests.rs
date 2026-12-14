@@ -983,4 +983,154 @@ fn ten_bit_dsp_simd_matches_scalar() {
             assert_eq!(d_simd, d_ref, "10-bit mc {w}x{h} at ({x},{y}) mv={mv:?}");
         }
     }
+    // 5. 10-bit W10 hadd-saturation boundary stress (16-bit inputs that exceed 16 bits mid-DCT
+    //    but stay conformant in 18 bits: must fall back cleanly and match scalar bit-for-bit).
+    for &tx_sz in &[TX_8X8, TX_16X16, TX_16X8, TX_8X16, TX_32X32, TX_64X64] {
+        let n = tx_coeffs(tx_sz);
+        let area = (tx_w(tx_sz) * tx_h(tx_sz)) as usize;
+        for &val in &[32767i32, -32768, 25000, -25000] {
+            dq[..n].fill(0);
+            dq[0] = val;
+            dq[1] = val;
+            dq[tx_w(tx_sz).min(32) as usize] = -val;
+            r_simd[..area].fill(0);
+            r_ref[..area].fill(0);
+            let e_simd = inv_txfm2d_bd(&dq[..n], tx_sz, DCT_DCT, 10, &mut r_simd[..area]);
+            let e_ref = inv_txfm2d_scalar_bd(&dq[..n], tx_sz, DCT_DCT, 10, &mut r_ref[..area]);
+            assert_eq!(e_simd, e_ref, "10-bit itx boundary err tx={tx_sz} val={val}");
+            assert_eq!(&r_simd[..area], &r_ref[..area], "10-bit itx boundary res tx={tx_sz} val={val}");
+        }
+    }
+    // 6. add_residual_sample SIMD vs scalar (both 8-bit u8 and 10-bit u16, all 19 sizes x 16 types).
+    for tx_sz in ALL_TX {
+        let (w, h) = (tx_w(tx_sz) as usize, tx_h(tx_sz) as usize);
+        let res: Vec<i32> = (0..w * h)
+            .map(|i| match i % 7 {
+                0 => -100_000,
+                1 => 100_000,
+                _ => r.range(-1500, 1500),
+            })
+            .collect();
+        let stride = w + 13;
+        for tx_type in 0..16 {
+            let base8: Vec<u8> = (0..h * stride + 7).map(|_| r.below(256) as u8).collect();
+            let (mut a8, mut b8) = (base8.clone(), base8);
+            add_residual_sample(&mut a8[3..], stride, &res, tx_sz, tx_type);
+            add_residual_sample_scalar(&mut b8[3..], stride, &res, tx_sz, tx_type);
+            assert_eq!(a8, b8, "add_residual u8 tx={tx_sz} type={tx_type}");
+
+            let base16: Vec<u16> = (0..h * stride + 7).map(|_| r.below(1024) as u16).collect();
+            let (mut a16, mut b16) = (base16.clone(), base16);
+            add_residual_sample(&mut a16[3..], stride, &res, tx_sz, tx_type);
+            add_residual_sample_scalar(&mut b16[3..], stride, &res, tx_sz, tx_type);
+            assert_eq!(a16, b16, "add_residual u16 tx={tx_sz} type={tx_type}");
+        }
+    }
+    // 7. dequant_i32_bd SIMD vs exact i64 reference (8-bit and 10-bit, including |q| > 32767 & i32::MIN).
+    let dequant_i32_ref = |quant: &[i32], tx_sz: i32, dc_q: i32, ac_q: i32, qm: Option<&[u8]>, bd: i32| -> Vec<i32> {
+        let n = tx_coeffs(tx_sz);
+        let k = dq_denom(tx_sz).trailing_zeros();
+        let lim = 1i64 << (bd + 7);
+        let coef = |quant: i32, q: i32| -> i32 {
+            let dq = (quant as i64).wrapping_mul(q as i64);
+            let a = ((dq.unsigned_abs() & 0xFF_FFFF) >> k) as i64;
+            (if dq < 0 { -a } else { a }).clamp(-lim, lim - 1) as i32
+        };
+        let mut out = vec![0i32; n];
+        for i in 0..n {
+            let qstep = match qm {
+                None => ac_q,
+                Some(m) => round2(ac_q * m[i] as i32, 5),
+            };
+            out[i] = coef(quant[i], qstep);
+        }
+        out[0] = coef(quant[0], qm_step(dc_q, qm, 0));
+        out
+    };
+    for &bd in &[8, 10] {
+        for &tx_sz in &[TX_4X4, TX_8X8, TX_16X16, TX_32X32] {
+            let n = tx_coeffs(tx_sz);
+            for case in 0..4 {
+                let mut q32: Vec<i32> = (0..n).map(|_| r.range(-32767, 32767)).collect();
+                match case {
+                    1 => q32[n - 1] = -32768,
+                    2 => q32[n / 2] = 131072,
+                    3 => {
+                        q32[1] = i32::MIN;
+                        q32[2] = i32::MAX;
+                    }
+                    _ => {}
+                }
+                for &qi in &[1, 40, 255] {
+                    let (dc, ac) = (dc_q_bd(qi, bd), ac_q_bd(qi, bd));
+                    for &qm_lvl in &[0, 15] {
+                        let m = qm(qm_lvl < 15, qm_lvl, 0, tx_sz, DCT_DCT);
+                        let mut got = vec![0i32; n];
+                        dequant_i32_bd(&q32, &mut got, tx_sz, dc, ac, m, bd);
+                        let want = dequant_i32_ref(&q32, tx_sz, dc, ac, m, bd);
+                        assert_eq!(got, want, "dequant_i32 bd={bd} tx={tx_sz} case={case} qi={qi} qm={qm_lvl}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore]
+fn bench_10bit_dsp() {
+    let mut r = Rng(0x10B1_7B34);
+    let mut res = vec![0i32; 4096];
+    for (tx_sz, ty) in [
+        (TX_4X4, DCT_DCT),
+        (TX_8X8, DCT_DCT),
+        (TX_16X16, DCT_DCT),
+        (TX_16X8, DCT_DCT),
+        (TX_32X32, DCT_DCT),
+        (TX_64X64, DCT_DCT),
+        (TX_16X16, ADST_ADST),
+    ] {
+        let (tw, th) = (tx_w(tx_sz).min(32) as usize, tx_h(tx_sz).min(32) as usize);
+        let mut dq = vec![0i32; tw * th];
+        for i in 0..th.div_ceil(2) {
+            for j in 0..tw.div_ceil(2) {
+                dq[i * tw + j] = r.range(-2400, 2400);
+            }
+        }
+        let s = time_ns(20000, || {
+            std::hint::black_box(inv_txfm2d_scalar_bd(std::hint::black_box(&dq), tx_sz, ty, 10, &mut res));
+        });
+        let v = time_ns(20000, || {
+            std::hint::black_box(inv_txfm2d_bd(std::hint::black_box(&dq), tx_sz, ty, 10, &mut res));
+        });
+        println!(
+            "inv_txfm2d_10 {}x{} type {ty:2}: scalar {s:8.1} ns  simd {v:8.1} ns  ({:.1}x)",
+            tx_w(tx_sz),
+            tx_h(tx_sz),
+            s / v
+        );
+    }
+    let mut pl16: Vec<u16> = (0..80 * 80).map(|_| r.below(1024) as u16).collect();
+    let mut out = vec![0i32; 1024];
+    for (tx_sz, name) in [(TX_4X4, "4x4"), (TX_8X8, "8x8"), (TX_16X16, "16x16"), (TX_32X32, "32x32")] {
+        let n = tx_coeffs(tx_sz);
+        let q32: Vec<i32> = (0..n).map(|i| if i < n / 4 { r.range(-80, 80) } else { 0 }).collect();
+        let dq_ns = time_ns(50000, || {
+            dequant_i32_bd(std::hint::black_box(&q32), &mut out, tx_sz, 160, 192, None, 10);
+        });
+        let r_buf: Vec<i32> = (0..tx_w(tx_sz) * tx_h(tx_sz)).map(|_| r.range(-160, 160)).collect();
+        let add_s = time_ns(50000, || {
+            add_residual_sample_scalar(&mut pl16[81..], 80, std::hint::black_box(&r_buf), tx_sz, DCT_DCT);
+        });
+        let add_v = time_ns(50000, || {
+            add_residual_sample(&mut pl16[81..], 80, std::hint::black_box(&r_buf), tx_sz, DCT_DCT);
+        });
+        let add_f = time_ns(50000, || {
+            add_residual_sample(&mut pl16[81..], 80, std::hint::black_box(&r_buf), tx_sz, FLIPADST_FLIPADST);
+        });
+        println!(
+            "10-bit {name:5}: dequant_i32 {dq_ns:6.1} ns  add_res scalar {add_s:6.1} ns  simd {add_v:5.1} ns ({:.1}x)  flipped {add_f:5.1} ns",
+            add_s / add_v
+        );
+    }
 }

@@ -1844,6 +1844,10 @@ public final class AV1HybridEncoder: @unchecked Sendable {
                 keyPending = false
                 (longTerm, sceneSlot, keepsKey) = ([LongTerm(slot: 1, source: prev)], 1, 1)
             }
+            let goldenIDs = longTerm.map(\.source.id)
+            goldenIDs.withUnsafeBufferPointer { ids in
+                av1enc_motion_set_ids(motion, p.id, prev.id, ids.baseAddress, Int32(ids.count))
+            }
             let nsb = ((p.width + 63) / 64) * ((p.height + 63) / 64)
             // (the caller's map of what changed since prev, the picture submitted before it)
             if let changed = p.changed, changed.count == nsb {

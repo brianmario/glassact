@@ -3,6 +3,7 @@
 //! the block is conformant (see itx.rs); `inv_txfm2d` returns false when the scalar reference must
 //! redo the block.
 use super::itx::*;
+use super::{tx_h, tx_w};
 use crate::tables::*;
 use core::arch::aarch64::*;
 
@@ -66,7 +67,7 @@ impl Lane for V {
         }
     }
     #[inline(always)]
-    fn hadd(x: V, y: V, r: i32) -> (V, V) {
+    fn hadd(x: V, y: V, r: i32, _e: &mut E) -> (V, V) {
         // SAFETY: NEON is part of the aarch64 baseline; no memory access.
         unsafe {
             let (lo, hi) = (vdupq_n_s32(-(1 << (r - 1))), vdupq_n_s32((1 << (r - 1)) - 1));
@@ -331,7 +332,7 @@ impl Lane for W {
         }
     }
     #[inline(always)]
-    fn hadd(x: W, y: W, r: i32) -> (W, W) {
+    fn hadd(x: W, y: W, r: i32, _e: &mut E16) -> (W, W) {
         // SAFETY: NEON is part of the aarch64 baseline; no memory access.
         unsafe {
             debug_assert!(r == 16);
@@ -365,6 +366,102 @@ impl Lane for W {
     }
 }
 
+/// 8 lanes of `i16` for the 10-bit DCT row pass (`row_r = 18`): exact while every butterfly and
+/// every `hadd` sum/difference stays strictly inside `(-32768, 32767)`. Unlike 8-bit `W`, `hadd`
+/// saturation at 16 bits would differ from 18-bit clamping, so `W10::hadd` also records `min`/`max`
+/// into `E16`; any hit on `i16::MIN` / `i16::MAX` falls back to the 32-bit NEON 18-bit path.
+#[derive(Clone, Copy)]
+pub(crate) struct W10(int16x8_t);
+
+impl Lane for W10 {
+    type Wide = W10;
+    type Err = E16;
+    #[inline(always)]
+    fn zero() -> W10 {
+        // SAFETY: NEON is part of the aarch64 baseline; no memory access.
+        unsafe { W10(vdupq_n_s16(0)) }
+    }
+    #[inline(always)]
+    fn bfly(a: W10, b: W10, c: i32, s: i32, r: i32, e: &mut E16) -> (W10, W10) {
+        // SAFETY: NEON is part of the aarch64 baseline; no memory access.
+        unsafe {
+            debug_assert!(r == 18);
+            let (c, s) = (c as i16, s as i16);
+            let (al, bl) = (vget_low_s16(a.0), vget_low_s16(b.0));
+            let xl = vmlsl_n_s16(vmull_n_s16(al, c), bl, s);
+            let xh = vmlsl_high_n_s16(vmull_high_n_s16(a.0, c), b.0, s);
+            let yl = vmlal_n_s16(vmull_n_s16(al, s), bl, c);
+            let yh = vmlal_high_n_s16(vmull_high_n_s16(a.0, s), b.0, c);
+            let x = vqrshrn_high_n_s32::<12>(vqrshrn_n_s32::<12>(xl), xh);
+            let y = vqrshrn_high_n_s32::<12>(vqrshrn_n_s32::<12>(yl), yh);
+            e.max = vmaxq_s16(e.max, vmaxq_s16(x, y));
+            e.min = vminq_s16(e.min, vminq_s16(x, y));
+            (W10(x), W10(y))
+        }
+    }
+    #[inline(always)]
+    fn hadd(x: W10, y: W10, r: i32, e: &mut E16) -> (W10, W10) {
+        // SAFETY: NEON is part of the aarch64 baseline; no memory access.
+        unsafe {
+            debug_assert!(r == 18);
+            let s = vqaddq_s16(x.0, y.0);
+            let d = vqsubq_s16(x.0, y.0);
+            e.max = vmaxq_s16(e.max, vmaxq_s16(s, d));
+            e.min = vminq_s16(e.min, vminq_s16(s, d));
+            (W10(s), W10(d))
+        }
+    }
+    fn neg(_: W10) -> W10 {
+        unreachable!()
+    }
+    fn identity<const N: u32>(_: W10) -> W10 {
+        unreachable!()
+    }
+    fn wide(_: W10) -> W10 {
+        unreachable!()
+    }
+    fn wmul(_: W10, _: i32) -> W10 {
+        unreachable!()
+    }
+    fn wadd(_: W10, _: W10) -> W10 {
+        unreachable!()
+    }
+    fn wsub(_: W10, _: W10) -> W10 {
+        unreachable!()
+    }
+    fn wchk(_: W10, _: i32, _: u32, _: &mut E16) {
+        unreachable!()
+    }
+    fn wround12(_: W10) -> W10 {
+        unreachable!()
+    }
+}
+
+trait Lane16: Lane<Err = E16> {
+    fn from_s16(v: int16x8_t) -> Self;
+    fn into_s16(self) -> int16x8_t;
+}
+impl Lane16 for W {
+    #[inline(always)]
+    fn from_s16(v: int16x8_t) -> Self {
+        W(v)
+    }
+    #[inline(always)]
+    fn into_s16(self) -> int16x8_t {
+        self.0
+    }
+}
+impl Lane16 for W10 {
+    #[inline(always)]
+    fn from_s16(v: int16x8_t) -> Self {
+        W10(v)
+    }
+    #[inline(always)]
+    fn into_s16(self) -> int16x8_t {
+        self.0
+    }
+}
+
 #[inline(always)]
 fn transpose8(r: [int16x8_t; 8]) -> [int16x8_t; 8] {
     // SAFETY: NEON is part of the aarch64 baseline; no memory access.
@@ -389,7 +486,7 @@ fn transpose8(r: [int16x8_t; 8]) -> [int16x8_t; 8] {
 
 /// The DCT row pass on 8 rows at a time, into `buf` (h x w, i16).
 #[inline(always)]
-fn rows16<const N: u32, const M: usize>(
+fn rows16<L: Lane16, const N: u32, const M: usize, const R: i32>(
     dq: &[i32],
     tw: usize,
     th: usize,
@@ -403,7 +500,7 @@ fn rows16<const N: u32, const M: usize>(
     // slices of 8 elements.
     unsafe {
         let w = 1usize << N;
-        let mut t = [W::zero(); M];
+        let mut t = [L::zero(); M];
         let sh = vdupq_n_s16(-shift as i16);
         for i0 in (0..h).step_by(8) {
             let out = &mut buf[i0 * w..(i0 + 8) * w];
@@ -428,7 +525,7 @@ fn rows16<const N: u32, const M: usize>(
                 let c = transpose8(r);
                 for m in 0..8 {
                     // Round2(v * 2896, 12) is vqrdmulh's (2 * v * 23168 + 2^15) >> 16
-                    t[k + m] = W(if rect { vqrdmulhq_n_s16(c[m], 2896 * 8) } else { c[m] });
+                    t[k + m] = L::from_s16(if rect { vqrdmulhq_n_s16(c[m], 2896 * 8) } else { c[m] });
                 }
             }
             if vmaxvq_u16(vreinterpretq_u16_s16(nz)) == 0 {
@@ -436,12 +533,13 @@ fn rows16<const N: u32, const M: usize>(
                 continue;
             }
             for v in &mut t[tw..w] {
-                *v = W::zero();
+                *v = L::zero();
             }
-            idct::<W, N, M>(&mut t, 16, e);
+            idct::<L, N, M>(&mut t, R, e);
             for k in (0..w).step_by(8) {
-                // (a DCT's outputs are H's, within 16 bits: the shift needs no clamp)
-                let c = transpose8(core::array::from_fn(|m| vrshlq_s16(t[k + m].0, sh)));
+                // (for 8-bit W, outputs are clamped to 16 bits; for 10-bit W10, if !e.bad() every
+                // output is strictly within (-32768, 32767) and shift >= 1 for log2w,log2h >= 3)
+                let c = transpose8(core::array::from_fn(|m| vrshlq_s16(t[k + m].into_s16(), sh)));
                 for (m, &v) in c.iter().enumerate() {
                     let d = &mut out[m * w + k..m * w + k + 8];
                     vst1q_s16(d.as_mut_ptr(), v);
@@ -486,7 +584,20 @@ fn rows16_n<const N: u32, const M: usize>(
     buf: &mut [i16],
     e: &mut E16,
 ) {
-    rows16::<N, M>(dq, tw, th, h, rect, shift, buf, e)
+    rows16::<W, N, M, 16>(dq, tw, th, h, rect, shift, buf, e)
+}
+#[inline(never)]
+fn rows16_10_n<const N: u32, const M: usize>(
+    dq: &[i32],
+    tw: usize,
+    th: usize,
+    h: usize,
+    rect: bool,
+    shift: i32,
+    buf: &mut [i16],
+    e: &mut E16,
+) {
+    rows16::<W10, N, M, 18>(dq, tw, th, h, rect, shift, buf, e)
 }
 #[inline(never)]
 fn cols16_n<const N: u32, const M: usize>(w: usize, buf: &[i16], res: &mut [i32], e: &mut E16) {
@@ -498,24 +609,55 @@ fn inv_txfm2d_dct16(dq: &[i32], log2w: u32, log2h: u32, shift: i32, res: &mut [i
     // (the intermediate on the stack, as large as the block needs: zeroing 8 KB for an 8x8 costs
     // more than its transform)
     match log2w + log2h {
-        ..=8 => dct16_in::<256>(dq, log2w, log2h, shift, res),
-        9 | 10 => dct16_in::<1024>(dq, log2w, log2h, shift, res),
-        _ => dct16_in::<4096>(dq, log2w, log2h, shift, res),
+        ..=8 => dct16_in::<256, false>(dq, log2w, log2h, shift, res),
+        9 | 10 => dct16_in::<1024, false>(dq, log2w, log2h, shift, res),
+        _ => dct16_in::<4096, false>(dq, log2w, log2h, shift, res),
     }
 }
+
+/// 10-bit DCT_DCT blocks of 8x8 and more on 16-bit lanes (`W10` rows with `hadd` saturation check,
+/// then `W` cols since `col_r = 16`). Returns `false` if any 16-bit bound is touched so the caller
+/// falls back to the 32-bit NEON 18-bit path.
+fn inv_txfm2d_dct16_10(dq: &[i32], log2w: u32, log2h: u32, shift: i32, res: &mut [i32]) -> bool {
+    match log2w + log2h {
+        ..=8 => dct16_in::<256, true>(dq, log2w, log2h, shift, res),
+        9 | 10 => dct16_in::<1024, true>(dq, log2w, log2h, shift, res),
+        _ => dct16_in::<4096, true>(dq, log2w, log2h, shift, res),
+    }
+}
+
 #[inline(always)]
-fn dct16_in<const B: usize>(dq: &[i32], log2w: u32, log2h: u32, shift: i32, res: &mut [i32]) -> bool {
+fn dct16_in<const B: usize, const TEN_BIT: bool>(
+    dq: &[i32],
+    log2w: u32,
+    log2h: u32,
+    shift: i32,
+    res: &mut [i32],
+) -> bool {
     let (w, h) = (1usize << log2w, 1usize << log2h);
     let (tw, th) = (w.min(32), h.min(32));
     let rect = log2w.abs_diff(log2h) == 1;
     let mut buf = [0i16; B];
     let buf = &mut buf[..w * h];
     let mut e = E16::new();
-    match log2w {
-        3 => rows16_n::<3, 8>(dq, tw, th, h, rect, shift, buf, &mut e),
-        4 => rows16_n::<4, 16>(dq, tw, th, h, rect, shift, buf, &mut e),
-        5 => rows16_n::<5, 32>(dq, tw, th, h, rect, shift, buf, &mut e),
-        _ => rows16_n::<6, 64>(dq, tw, th, h, rect, shift, buf, &mut e),
+    if TEN_BIT {
+        match log2w {
+            3 => rows16_10_n::<3, 8>(dq, tw, th, h, rect, shift, buf, &mut e),
+            4 => rows16_10_n::<4, 16>(dq, tw, th, h, rect, shift, buf, &mut e),
+            5 => rows16_10_n::<5, 32>(dq, tw, th, h, rect, shift, buf, &mut e),
+            _ => rows16_10_n::<6, 64>(dq, tw, th, h, rect, shift, buf, &mut e),
+        }
+        if e.bad() {
+            return false;
+        }
+        e = E16::new();
+    } else {
+        match log2w {
+            3 => rows16_n::<3, 8>(dq, tw, th, h, rect, shift, buf, &mut e),
+            4 => rows16_n::<4, 16>(dq, tw, th, h, rect, shift, buf, &mut e),
+            5 => rows16_n::<5, 32>(dq, tw, th, h, rect, shift, buf, &mut e),
+            _ => rows16_n::<6, 64>(dq, tw, th, h, rect, shift, buf, &mut e),
+        }
     }
     match log2h {
         3 => cols16_n::<3, 8>(w, buf, res, &mut e),
@@ -593,11 +735,22 @@ pub(super) fn inv_txfm2d_10(dq: &[i32], tx_sz: i32, tx_type: i32, res: &mut [i32
             lo = vminq_s32(lo, v);
             hi = vmaxq_s32(hi, v);
         }
-        if vminvq_s32(lo) < -(1 << 17) || vmaxvq_s32(hi) > (1 << 17) - 1 {
+        let (vlo, vhi) = (vminvq_s32(lo), vmaxvq_s32(hi));
+        if vlo < -(1 << 17) || vhi > (1 << 17) - 1 {
             return false;
         }
         let rect = log2w.abs_diff(log2h) == 1;
         let shift = Transform_Row_Shift[tx_sz as usize] as i32;
+        if rk == K_DCT
+            && ck == K_DCT
+            && log2w >= 3
+            && log2h >= 3
+            && vlo >= -(1 << 15)
+            && vhi < (1 << 15)
+            && inv_txfm2d_dct16_10(dq, log2w, log2h, shift, res)
+        {
+            return true;
+        }
         let mut e = E::new();
         match log2w {
             2 => rows_n::<2, 4, 18>(dq, tw, th, h, rk, rect, shift, res, &mut e),
@@ -614,5 +767,138 @@ pub(super) fn inv_txfm2d_10(dq: &[i32], tx_sz: i32, tx_type: i32, res: &mut [i32
             _ => cols_n::<6, 64>(w, ck, res, &mut e),
         }
         !e.bad()
+    }
+}
+
+#[inline(always)]
+unsafe fn rev4_s32(v: int32x4_t) -> int32x4_t {
+    // SAFETY: NEON is baseline on aarch64.
+    unsafe {
+        let t = vrev64q_s32(v);
+        vextq_s32::<2>(t, t)
+    }
+}
+
+/// NEON 8-bit reconstruction add (`add_residual_sample::<u8>`).
+pub(super) fn add_residual_u8(dst: &mut [u8], stride: usize, res: &[i32], tx_sz: i32, tx_type: i32) {
+    let (w, h) = (tx_w(tx_sz) as usize, tx_h(tx_sz) as usize);
+    let (fud, flr) = (flip_ud(tx_type), flip_lr(tx_type));
+    assert!(h > 0 && w >= 4 && dst.len() >= (h - 1) * stride + w && res.len() >= h * w);
+    // SAFETY: NEON is baseline on aarch64; bounds checked once above.
+    unsafe {
+        let dbase = dst.as_mut_ptr();
+        let rbase = res.as_ptr();
+        if w == 4 {
+            for i in 0..h {
+                let yy = if fud { h - i - 1 } else { i };
+                let dp = dbase.add(yy * stride);
+                let rp = rbase.add(i * 4);
+                let p4 = u32::from_le((dp as *const u32).read_unaligned()) as u64;
+                let p = vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(vmovl_u8(vcreate_u8(p4)))));
+                let mut r = vld1q_s32(rp);
+                if flr {
+                    r = rev4_s32(r);
+                }
+                let s = vaddq_s32(p, r);
+                let u = vqmovn_u16(vcombine_u16(vqmovun_s32(s), vdup_n_u16(0)));
+                (dp as *mut u32).write_unaligned(vget_lane_u32::<0>(vreinterpret_u32_u8(u)).to_le());
+            }
+            return;
+        }
+        if !flr {
+            for i in 0..h {
+                let yy = if fud { h - i - 1 } else { i };
+                let dp = dbase.add(yy * stride);
+                let rp = rbase.add(i * w);
+                for j in (0..w).step_by(8) {
+                    let p16 = vmovl_u8(vld1_u8(dp.add(j)));
+                    let plo = vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(p16)));
+                    let phi = vreinterpretq_s32_u32(vmovl_high_u16(p16));
+                    let slo = vaddq_s32(plo, vld1q_s32(rp.add(j)));
+                    let shi = vaddq_s32(phi, vld1q_s32(rp.add(j + 4)));
+                    let u = vqmovn_u16(vcombine_u16(vqmovun_s32(slo), vqmovun_s32(shi)));
+                    vst1_u8(dp.add(j), u);
+                }
+            }
+        } else {
+            for i in 0..h {
+                let yy = if fud { h - i - 1 } else { i };
+                let dp = dbase.add(yy * stride);
+                let rp = rbase.add(i * w);
+                for j in (0..w).step_by(8) {
+                    let p16 = vmovl_u8(vld1_u8(dp.add(j)));
+                    let plo = vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(p16)));
+                    let phi = vreinterpretq_s32_u32(vmovl_high_u16(p16));
+                    let rlo = rev4_s32(vld1q_s32(rp.add(w - j - 4)));
+                    let rhi = rev4_s32(vld1q_s32(rp.add(w - j - 8)));
+                    let slo = vaddq_s32(plo, rlo);
+                    let shi = vaddq_s32(phi, rhi);
+                    let u = vqmovn_u16(vcombine_u16(vqmovun_s32(slo), vqmovun_s32(shi)));
+                    vst1_u8(dp.add(j), u);
+                }
+            }
+        }
+    }
+}
+
+/// NEON 10-bit reconstruction add (`add_residual_sample::<u16>`, clamped to `0..=1023`).
+pub(super) fn add_residual_u16(dst: &mut [u16], stride: usize, res: &[i32], tx_sz: i32, tx_type: i32) {
+    let (w, h) = (tx_w(tx_sz) as usize, tx_h(tx_sz) as usize);
+    let (fud, flr) = (flip_ud(tx_type), flip_lr(tx_type));
+    assert!(h > 0 && w >= 4 && dst.len() >= (h - 1) * stride + w && res.len() >= h * w);
+    // SAFETY: NEON is baseline on aarch64; bounds checked once above.
+    unsafe {
+        let dbase = dst.as_mut_ptr();
+        let rbase = res.as_ptr();
+        if w == 4 {
+            let max10 = vdup_n_u16(1023);
+            for i in 0..h {
+                let yy = if fud { h - i - 1 } else { i };
+                let dp = dbase.add(yy * stride);
+                let rp = rbase.add(i * 4);
+                let p = vreinterpretq_s32_u32(vmovl_u16(vld1_u16(dp)));
+                let mut r = vld1q_s32(rp);
+                if flr {
+                    r = rev4_s32(r);
+                }
+                let s = vaddq_s32(p, r);
+                vst1_u16(dp, vmin_u16(vqmovun_s32(s), max10));
+            }
+            return;
+        }
+        let max10 = vdupq_n_u16(1023);
+        if !flr {
+            for i in 0..h {
+                let yy = if fud { h - i - 1 } else { i };
+                let dp = dbase.add(yy * stride);
+                let rp = rbase.add(i * w);
+                for j in (0..w).step_by(8) {
+                    let p = vld1q_u16(dp.add(j));
+                    let plo = vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(p)));
+                    let phi = vreinterpretq_s32_u32(vmovl_high_u16(p));
+                    let slo = vaddq_s32(plo, vld1q_s32(rp.add(j)));
+                    let shi = vaddq_s32(phi, vld1q_s32(rp.add(j + 4)));
+                    let u = vminq_u16(vcombine_u16(vqmovun_s32(slo), vqmovun_s32(shi)), max10);
+                    vst1q_u16(dp.add(j), u);
+                }
+            }
+        } else {
+            for i in 0..h {
+                let yy = if fud { h - i - 1 } else { i };
+                let dp = dbase.add(yy * stride);
+                let rp = rbase.add(i * w);
+                for j in (0..w).step_by(8) {
+                    let p = vld1q_u16(dp.add(j));
+                    let plo = vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(p)));
+                    let phi = vreinterpretq_s32_u32(vmovl_high_u16(p));
+                    let rlo = rev4_s32(vld1q_s32(rp.add(w - j - 4)));
+                    let rhi = rev4_s32(vld1q_s32(rp.add(w - j - 8)));
+                    let slo = vaddq_s32(plo, rlo);
+                    let shi = vaddq_s32(phi, rhi);
+                    let u = vminq_u16(vcombine_u16(vqmovun_s32(slo), vqmovun_s32(shi)), max10);
+                    vst1q_u16(dp.add(j), u);
+                }
+            }
+        }
     }
 }

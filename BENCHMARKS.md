@@ -347,6 +347,7 @@ the numbers and the reasoning.
 | AV1 inter-frame interval/link burst cap (`HybridRateController`), clean-ramp `VideoRateController.queueLimitBytes`, `AdaptiveEffortPolicy` projected-full recovery & serial-latency escalation, and compute-triggered half-size reduced frames (`ReducedFramesPolicy.entersReducedForCompute`) | kept (tuned `interLinkUS` from 65 → 85 ms + clamped debt-correction step to avoid over-tightening 12 Mbit `photos` flips) | 5K `photos` 3 Mbit loop (`--video hybrid`): **140 → 146 frames (+4.3 %)**, backlog skips **49 → 42**, video **3.86 → 3.53 MB (−8.5 %)**, **g2g p95 787 → 721 ms (−66 ms)**; `images-scroll` 6 Mbit: **300 frames**, g2g p95 333 → 331 ms, PSNR 37.69 → **37.75 dB** (qindex p50 141 → 136); `photos` 12 Mbit: 266 → 262 frames, queue p95 **252 → 246 ms**, PSNR 41.37 → 41.26 dB (SSIM 0.9838 → 0.9836); Tier 0 5K `video` `av1seq` digest `5818bb314e7cbefe` unchanged; closed-loop 2944×1600 / 12.53 Mbit unit rig eliminates 2–3 fps post-skip spiral | [entry](#av1-post-skip-rate-cap-adaptive-effort-timing-and-compute-triggered-reduced-frames-2026-12-07) |
 | Video-region host prep: fused parallel in-place `diffAndUpdateRegion` (no `regionScratch`, reused `regionPixels`), incremental `I420Converter.convertRect` into pooled shared `MTLBuffer`s (`PlanePool` / `PooledPlanes`, zero-copy GPU binding on 64×64-aligned regions), and 8-band parallel `CVPixelBuffer` copy in `VTHEVCRegionEncoder` | kept (`dirtyRects` band scoping in `diffAndUpdateRegion` rejected: real macOS dirty rects occasionally under-report ~10 changed tiles inside scrolling windows; `>= 75 %` full-frame `vImage` fallback kept for `photos`) | 5K 300-frame `--mode loop` (M4 Pro, Release, byte-identical tiles & video): `--video hybrid` host encode **−38.6 to −46.9 %** (p50 **2.99–4.35×**: `tabs` 3329 → **766 µs**, `scroll-win` 3433 → **971 µs**, `photos` 4364 → **1458 µs**), submits **4.2–11.0×** (`tabs` 241.6 → **21.9 ms**, `window-open-close` 159.3 → **23.5 ms**, `scroll-win` 232.1 → **55.6 ms**, `photos` 146.8 → **150.3 ms** with 0 allocs); `--video vt` host encode **−36.4 to −47.3 %** (p50 **2.58–3.11×**), VT submits **1.44–1.78×**; deletes 59 MB `regionScratch` and 6.6 GB/300f `[UInt8]` churn | [entry](#fused-parallel-video-region-diff-zero-copy-pooled-i420-and-parallel-hevc-pixel-buffer-copy-2026-12-11) |
 | LAN lossless-first motion gate (`CrispMotionGate`: automatic on eligible LAN in `Balanced` & `Prefer Sharpness`; off in `Prefer Smooth Motion` and WAN) | kept (zero wire/UI changes; `GLASSACT_NO_CRISP_LAN=1` kill switch; initial prototype fixed stale repaint drops, Pass-1 owed deferrals, slow-start deferrals, and 60 s cold-start capacity latch) | 5K 200 Mbit/s LAN (`--video hybrid`, 30 s traces, M4 Pro): `Balanced` cuts video coverage `scroll-win` **99.2 → 2.5 %** (0 drops, Viewer video CPU **31× less**), `ide` **97.9 → 12.8 %** (9× less), `tabs` **96.3 → 26.1 %**, `cursor-drag` **40.3 → 16.0 %**, `window-open-close` **76.8 → 32.3 %**, `app-switch` **85.2 → 46.1 %**, `typing-cc` **9.9 → 4.2 %**; `Prefer Sharpness` reaches **0.0 % video** on `typing-cc`, `tabs` (Viewer CPU **73× less**), and `ide` (**7/7 exact in 50 ms**, **18× less**), `cursor-drag` **11.2 %** (3/3 exact in 0 ms), `scroll-win` **17.7 %**; heavy motion (`maps`, `photos`, `images-scroll`, `movie`) hands off cleanly to AV1 (0 ms queue p95); 3 Mbit/s WAN & 5 Mbit/s low-RTT adversarial stress unchanged/improved; faulted goldens byte-identical | [entry](#lan-lossless-first-motion-gating-crispmotiongate-2026-12-11) |
+| 10-bit AV1 CPU/SIMD speedups (`perf/av1-10bit`, zero wire changes): `motion.rs` `pack8_u16` + ID-keyed `GOLDEN_FRAME` hash cache (`av1enc_motion_set_ids`), range-checked `i16x8` `inv_txfm2d_10` (`W10`), NEON/SSE4.1 `add_residual_sample`, NEON `dequant_i32_bd`, `I420_10Converter` SIMD4/10-band, and `x86_64` SSE4.1 `deblock` + `cdef` (`lf_sse.rs`, `sse.rs`) | kept (`Metal`-fused `RGB10A2 → I420_10 + proxy8` not built: `k_proxy8` is only ~0.3 ms GPU and CPU `I420_10Converter` is `0.637 ms` parallel without a 59 MB copy or GPU queue stall) | bit-identical streams (`srgb` `9c062d68376040f8`, `10bit` `269c6d569bb64ba3`, `hdr` `797219f90f5cd84e`); M4 Pro 5K `video`: `10bit` `av1seq` **47.2 → 51.7 fps** (`deciding them` **10.34 → 6.94 ms**, `OwnAV1` **12.24 → 11.07 ms**), `hdr` **61.6 → 63.8 fps** (`OwnAV1` **9.81 → 8.65 ms**), `srgb` **54.8 → 60.7 fps**; 5K `pace` 60 Hz `10bit` **48.0 → 51.0–53.3 fps** (`ticks late` **26 → 0**, `engine's tick` **8.23 → 5.56–6.12 ms**), `hdr` **43.3 → 55.3 fps** (`ticks late 0`); 5K `movie` 120 Hz `10bit` **52.0 → 60.7 fps** (matches 8-bit `60.7 fps`); 5K `I420_10Converter` fwd **0.755 → 0.637 ms** / inv **0.955 → 0.678 ms**; `x86_64` Rosetta 1080p postfilter `deblock` **4.0×** (`9.01 → 2.23 ms` 8b, `9.32 → 2.34 ms` 10b) and `cdef` **21.3–21.4×** (`117.4–117.9 → 5.50 ms`) | [entry](#10-bit-av1-cpussimd-speedups-motion-hash-cache-16-bit-itx-residual-i420_10-and-x86_64-sse41-postfilters-2026-12-14) |
 
 **Rate control and transport**
 
@@ -435,6 +436,65 @@ answered; each result stays in the log.
 Newest first. Entries keep the names and numbers of their day: a later
 entry may supersede an earlier one, and the decisions table above says
 which.
+
+### 10-bit AV1 CPU/SIMD speedups: motion hash cache, 16-bit ITX, residual, I420_10, and x86_64 SSE4.1 postfilters (2026-12-14)
+
+Apple M4 Pro, Release `glassact-bench` (`perf/av1-10bit`, zero wire changes, 100 % bit-identical
+streams against `main` `9f955a9` / `1298cef`). Five targeted optimizations closing the 10-bit AV1
+CPU/SIMD gap on Apple Silicon and Intel (`x86_64`):
+
+1. **`rust/av1/src/motion.rs` + `av1enc_motion_set_ids`:** `pack8_u16` (`lo ^ hi.rotate_left(7)`)
+   halves the 10-bit `hash4_u16` multiply chain depth while preserving all 10 bits; `ShiftFinder`
+   now reuses `cur`'s already-computed `rows_cache`/`cols_cache` during `GOLDEN_FRAME` search and
+   keeps an MRU `PicHashes` cache (up to 5 pictures, keyed by monotonic `Picture.id` with recycled
+   buffers) so `GOLDEN_FRAME` candidates previously hashed as `cur`/`prev` are never re-hashed
+   (eliminating 2 of 3 full-5K hash passes per inter frame on both 8-bit and 10-bit).
+2. **`rust/av1/src/dsp/itx_neon.rs` + `itx_sse.rs` + `dequant_neon.rs`:**
+   - Added range-checked 8-lane `i16` NEON `W10` row pass + 8-bit `W` column pass (`inv_txfm2d_dct16_10`)
+     for 10-bit `DCT_DCT` (`log2w, log2h >= 3`), tracking saturation on both `bfly` and `hadd` with
+     automatic fallback to 32-bit 18-bit NEON on overflow.
+   - Vectorized `add_residual_sample` (`u8` and `u16`, normal and `flr`-flipped) in NEON (`aarch64`)
+     and SSE4.1 (`x86_64`).
+   - Added NEON `dequant_i32` (`dequant_neon.rs`) for `dequant_i32_bd` (used by `OwnAV1RegionDecoder`'s
+     `Rec::Parse` path for both 8-bit and 10-bit, previously 100 % scalar `i64`).
+3. **`Sources/GlassActCore/I420_10Converter.swift`:**
+   - Contiguous `SIMD8` unaligned loads/stores + `evenHalf &+ oddHalf` 2×2 chroma sums on forward
+     `RGB10A2 → I420_10`.
+   - Paired-row 4:2:0 chroma reuse + `SIMD4` inverse packing (`b &+ (g &<< 10) &+ (r &<< 20)`) on
+     `I420_10 → RGB10A2` (avoiding LLVM's AArch64 `rev64`/`trn2`/`ushl` combiner anti-optimization
+     on mixed `<< 20 | << 10` shifts), plus adaptive up-to-10-band parallel fan-out.
+   - **Evaluated and not built:** Metal-fused `RGB10A2 → (I420_10 + proxy8)` (`k_proxy8` is only
+     `~0.3 ms` on GPU, while vectorized CPU `I420_10Converter.convert` is `0.637 ms` parallel at
+     5K with zero 59 MB upload copy and zero GPU queue stall; also benefits Viewer `OwnAV1` decode).
+4. **`rust/av1/src/postfilter/lf_sse.rs` + `sse.rs`:** Runtime-gated (`is_x86_feature_detected!("sse4.1")`)
+   `x86_64` SSE4.1 `deblock` and `cdef` (direction search + 8×8/4×4 filters) for both 8-bit and
+   10-bit planes, bit-exact with scalar and NEON.
+
+**1. 5K `video` (`1795125212`, skip 220, 61 frames, `--width 5120 --tiles 3x0 --inter --q 36 --digest --vt-decode --own-decode`):**
+
+| Color mode | Stream digest (unchanged) | Baseline `9f955a9` fps (`deciding` / `closed loop` / `OwnAV1`) | After `perf/av1-10bit` fps (`deciding` / `closed loop` / `OwnAV1`) | VT exactness |
+|---|---|---:|---:|---:|
+| `srgb` (8-bit, no `--score-rgb`) | `9c062d68376040f8` | `54.8 fps` (`7.36 / 12.7 / 8.90 ms`) | **`60.7 fps`** (`5.60 / 10.2 / 8.51 ms`) | 61/61 `420f` |
+| `10bit` (`.p3_10`) | `269c6d569bb64ba3` | `47.2 fps` (`10.34 / 14.9 / 12.24 ms`) | **`51.7 fps`** (`6.94 / 13.2 / 11.07 ms`) | 61/61 `xf20` |
+| `hdr` (`.p3HDR10`) | `797219f90f5cd84e` | `61.6 fps` (`— / 10.9 / 9.81 ms`) | **`63.8 fps`** (`6.68 / 10.3 / 8.65 ms`) | 61/61 `xf20` |
+
+**2. Real-time `pace` (5K `video` 60 Hz & 5K `movie` 120 Hz, `--codec hybrid --pending 3`) and 5K `movie` faulted `OwnAV1` goldens:**
+
+| Benchmark | Color mode | Baseline `9f955a9` | After `perf/av1-10bit` |
+|---|---|---:|---:|
+| 5K `video` 60 Hz (`1795125212`, 180 f) | `10bit` | `38.7–48.0 fps`, p50 `44.2` / p95 `68.0 ms`, tick `8.23 ms`, `16–26` late | **`51.0–53.3 fps`**, p50 **`40.6–41.2`** / p95 **`52.7–54.0 ms`**, tick **`5.56–6.12 ms`**, **`0` late** |
+| 5K `video` 60 Hz (`1795125212`, 180 f) | `hdr` | `43.3 fps`, `8` late | **`55.3 fps`**, p50 **`37.9`** / p95 **`49.5 ms`**, tick **`5.23 ms`**, **`0` late** |
+| 5K `movie` 120 Hz (`1793736335`, 180 f) | `10bit` (vs `srgb`) | `52.0 fps` (vs `srgb 60.0 fps`) | **`60.7 fps`** (matches `srgb 60.7 fps`), p50 `37.9 ms`, tick `4.81 ms`, **`0` late** |
+| 5K `movie` `OwnAV1` faults (`80 f`, `15,40` + reset `25`) | `10bit` / `hdr` | `10.74 ms` / `10.29 ms` inter (`72/72` exact) | **`9.41 ms`** (`8.45 + 0.96`) / **`9.18 ms`** (`8.19 + 0.99`), **`72/72` exact, byte-identical settle** |
+| 5K `movie` 120 f loop + Metal P010 | `10bit` | `7.45 MB` video, `4.343 ms` Metal total | **`7.45 MB`** video, **`4.219 ms`** Metal total (p50 `4.010`), byte-identical settle |
+
+**3. Microbenchmarks (Release builds, M4 Pro native `arm64` & Rosetta `x86_64`):**
+- **5K `motion` (`bench_motion_5k`, 4 goldens):** 8-bit `2.49 → 1.93 ms`, 10-bit **`4.58 → 2.20 ms` (2.08×)**.
+- **10-bit `inv_txfm2d_10` (`DCT_DCT`, `bench_10bit_dsp`, arm64):** `8×8` `33.0 ns` (**6.8×**), `16×16` `140.5 ns` (**6.3×**), `32×32` `822.9 ns` (**4.7×**), `64×64` `2774.0 ns` (**5.5×**); 10-bit `add_residual_sample` NEON: `4×4` `4.5 → 1.9 ns` (**2.4×**), `8×8` `10.1 → 5.3 ns` (**1.9×**), `16×16` `27.4 → 14.6 ns` (**1.9×**).
+- **5K `I420_10Converter` (`5120×2880`, solo M4 Pro):** forward `0.755 → 0.637 ms` (`−15.6 %`, 1-thread `5.075 → 4.524 ms`), inverse `0.955 → 0.678 ms` (`−29.0 %`, 1-thread `7.387 → 5.930 ms`).
+- **1080p `x86_64` SSE4.1 postfilters (`bench_postfilter` under Rosetta 2):**
+  - 8-bit `deblock`: `9.01 → 2.23 ms` (**4.0×**); 10-bit `deblock10`: `9.32 → 2.34 ms` (**4.0×**).
+  - 8-bit `cdef`: `117.37 → 5.50 ms` (**21.3×**); 10-bit `cdef10`: `117.87 → 5.50 ms` (**21.4×**).
 
 ### Audio FEC bandwidth reduction: unrecovered-gated controller and piggybacked CELT RED (2026-12-14)
 

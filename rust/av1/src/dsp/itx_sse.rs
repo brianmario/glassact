@@ -1,6 +1,7 @@
 //! SSE4.1 inverse transforms: the same 4-lane scheme as itx_neon.rs (see itx.rs for why it is exact).
 //! The lane methods are inlined into `inv_txfm2d_sse41`, which enables SSE4.1.
 use super::itx::*;
+use super::{tx_h, tx_w};
 use crate::tables::*;
 use core::arch::x86_64::*;
 
@@ -54,7 +55,7 @@ impl Lane for V {
         }
     }
     #[inline(always)]
-    fn hadd(x: V, y: V, r: i32) -> (V, V) {
+    fn hadd(x: V, y: V, r: i32, _e: &mut E) -> (V, V) {
         // SAFETY: see above.
         unsafe {
             let (lo, hi) = (_mm_set1_epi32(-(1 << (r - 1))), _mm_set1_epi32((1 << (r - 1)) - 1));
@@ -369,4 +370,118 @@ pub(super) fn inv_txfm2d(dq: &[i32], tx_sz: i32, tx_type: i32, res: &mut [i32]) 
 pub(super) fn inv_txfm2d_10(dq: &[i32], tx_sz: i32, tx_type: i32, res: &mut [i32]) -> bool {
     // SAFETY: the caller checked available() (SSE4.1).
     unsafe { inv_txfm2d_10_sse41(dq, tx_sz, tx_type, res) }
+}
+
+#[target_feature(enable = "sse4.1")]
+unsafe fn add_residual_u8_sse41(dst: &mut [u8], stride: usize, res: &[i32], tx_sz: i32, tx_type: i32) {
+    let (w, h) = (tx_w(tx_sz) as usize, tx_h(tx_sz) as usize);
+    let (fud, flr) = (flip_ud(tx_type), flip_lr(tx_type));
+    assert!(h > 0 && w >= 4 && dst.len() >= (h - 1) * stride + w && res.len() >= h * w);
+    unsafe {
+        let dbase = dst.as_mut_ptr();
+        let rbase = res.as_ptr();
+        if w == 4 {
+            for i in 0..h {
+                let yy = if fud { h - i - 1 } else { i };
+                let dp = dbase.add(yy * stride);
+                let rp = rbase.add(i * 4);
+                let p4 = (dp as *const i32).read_unaligned();
+                let p = _mm_cvtepu8_epi32(_mm_cvtsi32_si128(p4));
+                let mut r = _mm_loadu_si128(rp as *const __m128i);
+                if flr {
+                    r = _mm_shuffle_epi32::<0x1B>(r);
+                }
+                let s = _mm_add_epi32(p, r);
+                let s16 = _mm_packs_epi32(s, s);
+                let u8v = _mm_packus_epi16(s16, s16);
+                (dp as *mut i32).write_unaligned(_mm_cvtsi128_si32(u8v));
+            }
+            return;
+        }
+        for i in 0..h {
+            let yy = if fud { h - i - 1 } else { i };
+            let dp = dbase.add(yy * stride);
+            let rp = rbase.add(i * w);
+            for j in (0..w).step_by(8) {
+                let p8 = _mm_loadl_epi64(dp.add(j) as *const __m128i);
+                let plo = _mm_cvtepu8_epi32(p8);
+                let phi = _mm_cvtepu8_epi32(_mm_srli_si128::<4>(p8));
+                let (rlo, rhi) = if !flr {
+                    (
+                        _mm_loadu_si128(rp.add(j) as *const __m128i),
+                        _mm_loadu_si128(rp.add(j + 4) as *const __m128i),
+                    )
+                } else {
+                    (
+                        _mm_shuffle_epi32::<0x1B>(_mm_loadu_si128(rp.add(w - j - 4) as *const __m128i)),
+                        _mm_shuffle_epi32::<0x1B>(_mm_loadu_si128(rp.add(w - j - 8) as *const __m128i)),
+                    )
+                };
+                let s16 = _mm_packs_epi32(_mm_add_epi32(plo, rlo), _mm_add_epi32(phi, rhi));
+                let u8v = _mm_packus_epi16(s16, s16);
+                _mm_storel_epi64(dp.add(j) as *mut __m128i, u8v);
+            }
+        }
+    }
+}
+
+#[target_feature(enable = "sse4.1")]
+unsafe fn add_residual_u16_sse41(dst: &mut [u16], stride: usize, res: &[i32], tx_sz: i32, tx_type: i32) {
+    let (w, h) = (tx_w(tx_sz) as usize, tx_h(tx_sz) as usize);
+    let (fud, flr) = (flip_ud(tx_type), flip_lr(tx_type));
+    assert!(h > 0 && w >= 4 && dst.len() >= (h - 1) * stride + w && res.len() >= h * w);
+    unsafe {
+        let dbase = dst.as_mut_ptr();
+        let rbase = res.as_ptr();
+        let max10 = _mm_set1_epi16(1023);
+        if w == 4 {
+            for i in 0..h {
+                let yy = if fud { h - i - 1 } else { i };
+                let dp = dbase.add(yy * stride);
+                let rp = rbase.add(i * 4);
+                let p = _mm_cvtepu16_epi32(_mm_loadl_epi64(dp as *const __m128i));
+                let mut r = _mm_loadu_si128(rp as *const __m128i);
+                if flr {
+                    r = _mm_shuffle_epi32::<0x1B>(r);
+                }
+                let s = _mm_add_epi32(p, r);
+                let u = _mm_min_epu16(_mm_packus_epi32(s, s), max10);
+                _mm_storel_epi64(dp as *mut __m128i, u);
+            }
+            return;
+        }
+        for i in 0..h {
+            let yy = if fud { h - i - 1 } else { i };
+            let dp = dbase.add(yy * stride);
+            let rp = rbase.add(i * w);
+            for j in (0..w).step_by(8) {
+                let p = _mm_loadu_si128(dp.add(j) as *const __m128i);
+                let plo = _mm_cvtepu16_epi32(p);
+                let phi = _mm_cvtepu16_epi32(_mm_srli_si128::<8>(p));
+                let (rlo, rhi) = if !flr {
+                    (
+                        _mm_loadu_si128(rp.add(j) as *const __m128i),
+                        _mm_loadu_si128(rp.add(j + 4) as *const __m128i),
+                    )
+                } else {
+                    (
+                        _mm_shuffle_epi32::<0x1B>(_mm_loadu_si128(rp.add(w - j - 4) as *const __m128i)),
+                        _mm_shuffle_epi32::<0x1B>(_mm_loadu_si128(rp.add(w - j - 8) as *const __m128i)),
+                    )
+                };
+                let u = _mm_min_epu16(_mm_packus_epi32(_mm_add_epi32(plo, rlo), _mm_add_epi32(phi, rhi)), max10);
+                _mm_storeu_si128(dp.add(j) as *mut __m128i, u);
+            }
+        }
+    }
+}
+
+pub(super) fn add_residual_u8(dst: &mut [u8], stride: usize, res: &[i32], tx_sz: i32, tx_type: i32) {
+    // SAFETY: the caller checked available() (SSE4.1).
+    unsafe { add_residual_u8_sse41(dst, stride, res, tx_sz, tx_type) }
+}
+
+pub(super) fn add_residual_u16(dst: &mut [u16], stride: usize, res: &[i32], tx_sz: i32, tx_type: i32) {
+    // SAFETY: the caller checked available() (SSE4.1).
+    unsafe { add_residual_u16_sse41(dst, stride, res, tx_sz, tx_type) }
 }

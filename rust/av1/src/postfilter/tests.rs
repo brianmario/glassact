@@ -403,9 +403,13 @@ fn cdef_zero_strengths_match_scalar() {
     assert!(quiet > 100 && changed > 40, "{quiet} {changed}");
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 #[test]
 fn cdef_direction_simd_matches_scalar() {
+    #[cfg(target_arch = "x86_64")]
+    if !sse::available() {
+        return;
+    }
     let mut r = Rng(35);
     for k in 0..200000 {
         let blk: Vec<u8> = match k % 4 {
@@ -419,7 +423,11 @@ fn cdef_direction_simd_matches_scalar() {
             }
             _ => (0..64).map(|_| r.range(120, 136) as u8).collect(),
         };
-        assert_eq!(neon::cdef_direction_neon(&blk, 8), cdef_direction(&blk, 8), "{blk:?}");
+        #[cfg(target_arch = "aarch64")]
+        let got = neon::cdef_direction_neon(&blk, 8);
+        #[cfg(target_arch = "x86_64")]
+        let got = sse::cdef_direction_sse(&blk, 8);
+        assert_eq!(got, cdef_direction(&blk, 8), "{blk:?}");
     }
 }
 
@@ -537,6 +545,32 @@ fn bench_postfilter() {
         cdef_frame(&f, &m, &src, &c.stride, &mut split(&mut d), &c.stride)
     });
     println!("  cdef {:.1}x", s / v);
+
+    // 10-bit 1080p frame with the same block layout
+    let mut fp10 = fp;
+    fp10.version = crate::types::DECISIONS_VERSION;
+    fp10.bit_depth = 10;
+    let f10 = PfFrame::new(&fp10);
+    let planes10: [Vec<u16>; 3] = core::array::from_fn(|p| c.planes[p].iter().map(|&v| (v as u16) << 2).collect());
+    let mut a10 = planes10.clone();
+    let s10 = time("deblock10 scl ", &mut || {
+        a10 = planes10.clone();
+        deblock_frame_scalar_sample(&f10, &m, &mut split16(&mut a10), &c.stride)
+    });
+    let v10 = time("deblock10 simd", &mut || {
+        a10 = planes10.clone();
+        deblock_frame_sample(&f10, &m, &mut split16(&mut a10), &c.stride)
+    });
+    println!("  deblock10 {:.1}x", s10 / v10);
+    let src10: [&[u16]; 3] = [&planes10[0], &planes10[1], &planes10[2]];
+    let mut d10 = planes10.clone();
+    let s10 = time("cdef10 scalar ", &mut || {
+        cdef_frame_scalar_sample(&f10, &m, &src10, &c.stride, &mut split16(&mut d10), &c.stride)
+    });
+    let v10 = time("cdef10 simd   ", &mut || {
+        cdef_frame_sample(&f10, &m, &src10, &c.stride, &mut split16(&mut d10), &c.stride)
+    });
+    println!("  cdef10 {:.1}x", s10 / v10);
 }
 
 mod snapshots {
@@ -883,9 +917,13 @@ fn cdef_10bit_simd_matches_scalar() {
     assert!(changed > 60, "{changed}");
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 #[test]
 fn cdef_10bit_direction_simd_matches_scalar() {
+    #[cfg(target_arch = "x86_64")]
+    if !sse::available() {
+        return;
+    }
     let mut r = Rng(135);
     for k in 0..100000 {
         let blk: Vec<u16> = match k % 4 {
@@ -899,11 +937,11 @@ fn cdef_10bit_direction_simd_matches_scalar() {
             }
             _ => (0..64).map(|_| r.range(480, 544) as u16).collect(),
         };
-        assert_eq!(
-            neon::cdef_direction_neon_16(&blk, 8),
-            cdef_direction_sample(&blk, 8),
-            "{blk:?}"
-        );
+        #[cfg(target_arch = "aarch64")]
+        let got = neon::cdef_direction_neon_16(&blk, 8);
+        #[cfg(target_arch = "x86_64")]
+        let got = sse::cdef_direction_sse_16(&blk, 8);
+        assert_eq!(got, cdef_direction_sample(&blk, 8), "{blk:?}");
     }
 }
 

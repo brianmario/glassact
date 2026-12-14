@@ -227,6 +227,14 @@ fn cover_node(mi_rows: i32, mi_cols: i32, r: i32, c: i32, n: i32, t: &Block, out
     }
 }
 
+/// Saved row/column band hashes for a past picture, keyed by caller-provided monotonic nonzero ID.
+struct PicHashes {
+    id: u64,
+    size: (usize, usize, i32),
+    rows: Vec<Vec<u64>>,
+    cols: Vec<Vec<u64>>,
+}
+
 /// Candidate shifts from the previous picture to this one, from 64-sample bands: per band of
 /// columns, row hashes (vertical motion), and per band of rows, column hashes (horizontal motion).
 /// Each band votes for the offsets at which its rows (columns) reappear; offsets that enough rows
@@ -240,7 +248,16 @@ pub struct ShiftFinder {
     rows_cache: Vec<Vec<u64>>,
     cols_cache: Vec<Vec<u64>>,
     cached_size: (usize, usize, i32),
+    /// Nonzero ID of the picture currently in `rows_cache`/`cols_cache` (`0` = anonymous).
+    cached_id: u64,
+    /// Recently hashed pictures (MRU first, up to 5) keyed by caller-provided monotonic nonzero ID,
+    /// so `GOLDEN_FRAME` candidates already hashed as `cur`/`prev` are not re-hashed.
+    saved: Vec<PicHashes>,
+    /// Recycled band-hash buffers to avoid steady-state heap allocations.
+    spare: Vec<Vec<u64>>,
 }
+
+const MAX_SAVED_HASH_PICS: usize = 5;
 
 impl Default for ShiftFinder {
     fn default() -> Self {
@@ -251,7 +268,9 @@ impl Default for ShiftFinder {
 /// One thread's buffers for [`ShiftFinder`].
 #[derive(Default)]
 struct BandScratch {
+    #[cfg(test)]
     now: Vec<u64>,
+    #[cfg(test)]
     before: Vec<u64>,
     #[cfg(test)]
     index: Vec<(u64, u32)>,
@@ -268,14 +287,80 @@ impl ShiftFinder {
             rows_cache: Vec::new(),
             cols_cache: Vec::new(),
             cached_size: (0, 0, 0),
+            cached_id: 0,
+            saved: Vec::new(),
+            spare: Vec::new(),
         }
+    }
+
+    fn recycle(&mut self, mut v: Vec<u64>) {
+        if v.capacity() > 0 && self.spare.len() < 512 {
+            v.clear();
+            self.spare.push(v);
+        }
+    }
+
+    fn take_spare(&mut self) -> Vec<u64> {
+        self.spare.pop().unwrap_or_default()
+    }
+
+    fn save_pic(&mut self, id: u64, size: (usize, usize, i32), rows: Vec<Vec<u64>>, cols: Vec<Vec<u64>>) {
+        if id == 0 {
+            for v in rows.into_iter().chain(cols) {
+                self.recycle(v);
+            }
+            return;
+        }
+        if let Some(pos) = self.saved.iter().position(|e| e.id == id && e.size == size) {
+            let mut entry = self.saved.remove(pos);
+            if entry.rows.len() < rows.len() {
+                entry.rows.resize_with(rows.len(), Vec::new);
+            }
+            if entry.cols.len() < cols.len() {
+                entry.cols.resize_with(cols.len(), Vec::new);
+            }
+            for (dst, src) in entry.rows.iter_mut().zip(rows) {
+                if !src.is_empty() {
+                    let old = std::mem::replace(dst, src);
+                    self.recycle(old);
+                } else {
+                    self.recycle(src);
+                }
+            }
+            for (dst, src) in entry.cols.iter_mut().zip(cols) {
+                if !src.is_empty() {
+                    let old = std::mem::replace(dst, src);
+                    self.recycle(old);
+                } else {
+                    self.recycle(src);
+                }
+            }
+            self.saved.insert(0, entry);
+            return;
+        }
+        if self.saved.len() >= MAX_SAVED_HASH_PICS
+            && let Some(evicted) = self.saved.pop()
+        {
+            for v in evicted.rows.into_iter().chain(evicted.cols) {
+                self.recycle(v);
+            }
+        }
+        self.saved.insert(0, PicHashes { id, size, rows, cols });
+    }
+
+    fn take_saved(&mut self, id: u64, size: (usize, usize, i32)) -> Option<PicHashes> {
+        if id == 0 {
+            return None;
+        }
+        let pos = self.saved.iter().position(|e| e.id == id && e.size == size)?;
+        Some(self.saved.remove(pos))
     }
 
     /// Up to `max` candidate shifts from `prev` to `cur` (luma planes of one size), best supported
     /// first, excluding no motion. Bands where `changed` (per 64x64, raster, `sb_cols` wide) is all
     /// zero are skipped.
     pub fn candidates(&mut self, cur: &Plane, prev: &Plane, changed: &[u8], sb_cols: usize, max: usize) -> Vec<Shift> {
-        self.search_sample(cur, prev, changed, sb_cols, max, None)
+        self.search_sample(cur, prev, changed, sb_cols, max, None, 0, 0)
     }
 
     /// 10-bit [`ShiftFinder::candidates`].
@@ -287,7 +372,7 @@ impl ShiftFinder {
         sb_cols: usize,
         max: usize,
     ) -> Vec<Shift> {
-        self.search_sample(cur, prev, changed, sb_cols, max, None)
+        self.search_sample(cur, prev, changed, sb_cols, max, None, 0, 0)
     }
 
     /// [`ShiftFinder::candidates`] for the next picture of a sequence: the same shifts, from less
@@ -305,7 +390,7 @@ impl ShiftFinder {
         max: usize,
         continues: bool,
     ) -> Vec<Shift> {
-        self.search_sample(cur, prev, changed, sb_cols, max, Some(continues))
+        self.search_sample(cur, prev, changed, sb_cols, max, Some(continues), 0, 0)
     }
 
     /// 10-bit [`ShiftFinder::candidates_next`].
@@ -318,15 +403,18 @@ impl ShiftFinder {
         max: usize,
         continues: bool,
     ) -> Vec<Shift> {
-        self.search_sample(cur, prev, changed, sb_cols, max, Some(continues))
+        self.search_sample(cur, prev, changed, sb_cols, max, Some(continues), 0, 0)
     }
 
     /// The kept hashes are no picture's: the next [`ShiftFinder::candidates_next`] hashes `prev`.
     pub fn forget(&mut self) {
         self.rows_cache.iter_mut().for_each(Vec::clear);
         self.cols_cache.iter_mut().for_each(Vec::clear);
+        self.cached_id = 0;
+        self.saved.clear();
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn search_sample<P: MotionSample>(
         &mut self,
         cur: &PlaneS<'_, P>,
@@ -335,6 +423,8 @@ impl ShiftFinder {
         sb_cols: usize,
         max: usize,
         cache: Option<bool>,
+        cur_id: u64,
+        prev_id: u64,
     ) -> Vec<Shift> {
         let (w, h) = (cur.width, cur.height);
         if prev.width != w || prev.height != h {
@@ -343,12 +433,30 @@ impl ShiftFinder {
             }
             return Vec::new();
         }
+        let size = (w, h, P::BD);
         let (nv, nh) = (w.div_ceil(64), h.div_ceil(64));
         if let Some(continues) = cache {
-            if !continues || self.cached_size != (w, h, P::BD) {
+            if self.cached_size != size {
                 self.forget();
+                self.spare.clear();
+            } else if !continues {
+                let old_id = self.cached_id;
+                if old_id != 0 {
+                    let old_rows = std::mem::take(&mut self.rows_cache);
+                    let old_cols = std::mem::take(&mut self.cols_cache);
+                    self.cached_id = 0;
+                    self.save_pic(old_id, size, old_rows, old_cols);
+                } else {
+                    self.rows_cache.iter_mut().for_each(Vec::clear);
+                    self.cols_cache.iter_mut().for_each(Vec::clear);
+                }
+                if let Some(hit) = self.take_saved(prev_id, size) {
+                    self.rows_cache = hit.rows;
+                    self.cols_cache = hit.cols;
+                    self.cached_id = prev_id;
+                }
             }
-            self.cached_size = (w, h, P::BD);
+            self.cached_size = size;
             self.rows_cache.resize_with(nv, Vec::new);
             self.cols_cache.resize_with(nh, Vec::new);
         }
@@ -356,73 +464,200 @@ impl ShiftFinder {
         let exact = cache.is_some();
         let sb_rows = changed.len() / sb_cols.max(1);
         let at = |r: usize, c: usize| changed.get(r * sb_cols + c).copied().unwrap_or(0) != 0;
-        // (vertical, band, its kept hashes: prev's or none): bands of columns vote for vertical
-        // shifts, bands of rows horizontal ones
-        let mut bands: Vec<(bool, usize, Vec<u64>)> = (0..nv)
-            .filter(|&b| (0..sb_rows).any(|r| at(r, b)))
-            .map(|b| (true, b, if exact { std::mem::take(&mut self.rows_cache[b]) } else { Vec::new() }))
-            .collect();
-        bands.extend(
-            (0..nh)
-                .filter(|&b| (0..sb_cols).any(|c| at(b, c)))
-                .map(|b| (false, b, if exact { std::mem::take(&mut self.cols_cache[b]) } else { Vec::new() })),
-        );
+        // (vertical, band, prev_hashes, cur_hashes): bands of columns vote for vertical
+        // shifts, bands of rows horizontal ones.
+        let mut bands: Vec<(bool, usize, Vec<u64>, Vec<u64>)> = Vec::with_capacity(nv + nh);
+        for b in 0..nv {
+            if (0..sb_rows).any(|r| at(r, b)) {
+                let prev_h = if exact { std::mem::take(&mut self.rows_cache[b]) } else { Vec::new() };
+                let cur_h = if exact { self.take_spare() } else { Vec::new() };
+                bands.push((true, b, prev_h, cur_h));
+            }
+        }
+        for b in 0..nh {
+            if (0..sb_cols).any(|c| at(b, c)) {
+                let prev_h = if exact { std::mem::take(&mut self.cols_cache[b]) } else { Vec::new() };
+                let cur_h = if exact { self.take_spare() } else { Vec::new() };
+                bands.push((false, b, prev_h, cur_h));
+            }
+        }
         let per = bands.len().div_ceil(self.threads.max(1)).max(1);
         let mut parts: Vec<_> = bands.chunks_mut(per).map(|p| (p, Vec::<(Shift, u32)>::new())).collect();
         crate::pool::each(&mut parts, |(part, out)| {
             let mut t = BandScratch::default();
-            for (vertical, b, kept) in part.iter_mut() {
+            for (vertical, b, prev_h, cur_h) in part.iter_mut() {
                 let (vertical, b) = (*vertical, *b);
                 let n = if vertical { h } else { w };
                 // prev's hashes: kept, or made
-                if kept.len() == n {
-                    std::mem::swap(&mut t.before, kept);
-                } else if vertical {
-                    row_hashes(prev, b * 64, w.min(b * 64 + 64), h, &mut t.before);
-                } else {
-                    t.col_hashes(prev, b * 64, h.min(b * 64 + 64), None);
-                    t.before.clear();
-                    t.before.extend(t.col_hash.iter().map(|&k| k as u64));
+                if prev_h.len() != n {
+                    if vertical {
+                        row_hashes(prev, b * 64, w.min(b * 64 + 64), h, prev_h);
+                    } else {
+                        t.col_hashes(prev, b * 64, h.min(b * 64 + 64), None);
+                        prev_h.clear();
+                        prev_h.extend(t.col_hash.iter().map(|&k| k as u64));
+                    }
                 }
                 if vertical {
                     let (x0, x1) = (b * 64, w.min(b * 64 + 64));
                     if exact {
-                        row_hashes_from(cur, x0, x1, h, &t.before, |j| !at(j, b), &mut t.now);
+                        row_hashes_from(cur, x0, x1, h, prev_h, |j| !at(j, b), cur_h);
                     } else {
-                        row_hashes(cur, x0, x1, h, &mut t.now);
+                        row_hashes(cur, x0, x1, h, cur_h);
                     }
-                    out.extend(t.vote().into_iter().map(|(s, n)| (Shift { dx: 0, dy: s }, n)));
+                    out.extend(t.vote_slices(cur_h, prev_h).into_iter().map(|(s, n)| (Shift { dx: 0, dy: s }, n)));
                 } else {
                     let (y0, y1) = (b * 64, h.min(b * 64 + 64));
                     if exact {
                         t.col_hashes(cur, y0, y1, Some(&|c| at(b, c)));
-                        t.now.clear();
-                        let (now, before, col) = (&mut t.now, &t.before, &t.col_hash);
-                        now.extend((0..w).map(|x| if at(b, x / 64) { col[x] as u64 } else { before[x] }));
+                        cur_h.clear();
+                        cur_h.reserve(w);
+                        let col = &t.col_hash;
+                        cur_h.extend((0..w).map(|x| if at(b, x / 64) { col[x] as u64 } else { prev_h[x] }));
                     } else {
                         t.col_hashes(cur, y0, y1, None);
-                        t.now.clear();
-                        t.now.extend(t.col_hash.iter().map(|&k| k as u64));
+                        cur_h.clear();
+                        cur_h.extend(t.col_hash.iter().map(|&k| k as u64));
                     }
-                    out.extend(t.vote().into_iter().map(|(s, n)| (Shift { dx: s, dy: 0 }, n)));
-                }
-                if exact {
-                    // cur's, for the next picture
-                    kept.clear();
-                    std::mem::swap(&mut t.now, kept);
+                    out.extend(t.vote_slices(cur_h, prev_h).into_iter().map(|(s, n)| (Shift { dx: s, dy: 0 }, n)));
                 }
             }
         });
-        let mut found: Vec<(Shift, u32)> = parts.into_iter().flat_map(|(_, out)| out).collect();
+        let found: Vec<(Shift, u32)> = parts.into_iter().flat_map(|(_, out)| out).collect();
         if exact {
-            for (vertical, b, kept) in bands {
+            let save_prev = prev_id != 0 && prev_id != cur_id;
+            let mut prev_rows = if save_prev { vec![Vec::new(); nv] } else { Vec::new() };
+            let mut prev_cols = if save_prev { vec![Vec::new(); nh] } else { Vec::new() };
+            for (vertical, b, prev_h, cur_h) in bands {
                 if vertical {
-                    self.rows_cache[b] = kept;
+                    self.rows_cache[b] = cur_h;
+                    if save_prev {
+                        prev_rows[b] = prev_h;
+                    } else {
+                        self.recycle(prev_h);
+                    }
                 } else {
-                    self.cols_cache[b] = kept;
+                    self.cols_cache[b] = cur_h;
+                    if save_prev {
+                        prev_cols[b] = prev_h;
+                    } else {
+                        self.recycle(prev_h);
+                    }
                 }
             }
+            if save_prev {
+                self.save_pic(prev_id, size, prev_rows, prev_cols);
+            }
+            self.cached_id = cur_id;
         }
+        Self::merge_votes(found, max)
+    }
+
+    /// Searches `cur` against a `GOLDEN_FRAME` picture `golden`, reusing `cur`'s hashes already
+    /// cached in `rows_cache`/`cols_cache` (from the preceding `classify_last_sample`) and looking
+    /// up `golden_id` in `saved` when nonzero. Never overwrites `rows_cache`/`cols_cache`.
+    fn search_golden_sample<P: MotionSample>(
+        &mut self,
+        cur: &PlaneS<'_, P>,
+        golden: &PlaneS<'_, P>,
+        changed: &[u8],
+        sb_cols: usize,
+        max: usize,
+        golden_id: u64,
+    ) -> Vec<Shift> {
+        let (w, h) = (cur.width, cur.height);
+        if golden.width != w || golden.height != h {
+            return Vec::new();
+        }
+        let size = (w, h, P::BD);
+        let (nv, nh) = (w.div_ceil(64), h.div_ceil(64));
+        let cur_cached = self.cached_size == size && self.rows_cache.len() == nv && self.cols_cache.len() == nh;
+        let mut g_entry = if golden_id != 0 {
+            let mut e = self.take_saved(golden_id, size).unwrap_or_else(|| PicHashes {
+                id: golden_id,
+                size,
+                rows: vec![Vec::new(); nv],
+                cols: vec![Vec::new(); nh],
+            });
+            e.rows.resize_with(nv, Vec::new);
+            e.cols.resize_with(nh, Vec::new);
+            Some(e)
+        } else {
+            None
+        };
+        let sb_rows = changed.len() / sb_cols.max(1);
+        let at = |r: usize, c: usize| changed.get(r * sb_cols + c).copied().unwrap_or(0) != 0;
+        let mut bands: Vec<(bool, usize, Vec<u64>)> = Vec::with_capacity(nv + nh);
+        for b in 0..nv {
+            if (0..sb_rows).any(|r| at(r, b)) {
+                let g_h = g_entry.as_mut().map_or_else(Vec::new, |e| std::mem::take(&mut e.rows[b]));
+                bands.push((true, b, g_h));
+            }
+        }
+        for b in 0..nh {
+            if (0..sb_cols).any(|c| at(b, c)) {
+                let g_h = g_entry.as_mut().map_or_else(Vec::new, |e| std::mem::take(&mut e.cols[b]));
+                bands.push((false, b, g_h));
+            }
+        }
+        let cur_rows = &self.rows_cache;
+        let cur_cols = &self.cols_cache;
+        let per = bands.len().div_ceil(self.threads.max(1)).max(1);
+        let mut parts: Vec<_> = bands.chunks_mut(per).map(|p| (p, Vec::<(Shift, u32)>::new())).collect();
+        crate::pool::each(&mut parts, |(part, out)| {
+            let mut t = BandScratch::default();
+            let mut cur_tmp = Vec::new();
+            for (vertical, b, g_h) in part.iter_mut() {
+                let (vertical, b) = (*vertical, *b);
+                let n = if vertical { h } else { w };
+                if g_h.len() != n {
+                    if vertical {
+                        row_hashes(golden, b * 64, w.min(b * 64 + 64), h, g_h);
+                    } else {
+                        t.col_hashes(golden, b * 64, h.min(b * 64 + 64), None);
+                        g_h.clear();
+                        g_h.extend(t.col_hash.iter().map(|&k| k as u64));
+                    }
+                }
+                let cached_now: &[u64] = if cur_cached {
+                    if vertical { &cur_rows[b] } else { &cur_cols[b] }
+                } else {
+                    &[]
+                };
+                let now_slice: &[u64] = if cached_now.len() == n {
+                    cached_now
+                } else {
+                    if vertical {
+                        row_hashes(cur, b * 64, w.min(b * 64 + 64), h, &mut cur_tmp);
+                    } else {
+                        t.col_hashes(cur, b * 64, h.min(b * 64 + 64), None);
+                        cur_tmp.clear();
+                        cur_tmp.extend(t.col_hash.iter().map(|&k| k as u64));
+                    }
+                    &cur_tmp
+                };
+                if vertical {
+                    out.extend(t.vote_slices(now_slice, g_h).into_iter().map(|(s, n)| (Shift { dx: 0, dy: s }, n)));
+                } else {
+                    out.extend(t.vote_slices(now_slice, g_h).into_iter().map(|(s, n)| (Shift { dx: s, dy: 0 }, n)));
+                }
+            }
+        });
+        let found: Vec<(Shift, u32)> = parts.into_iter().flat_map(|(_, out)| out).collect();
+        if let Some(mut e) = g_entry {
+            for (vertical, b, g_h) in bands {
+                if vertical {
+                    e.rows[b] = g_h;
+                } else {
+                    e.cols[b] = g_h;
+                }
+            }
+            self.save_pic(golden_id, size, e.rows, e.cols);
+        }
+        Self::merge_votes(found, max)
+    }
+
+    fn merge_votes(mut found: Vec<(Shift, u32)>, max: usize) -> Vec<Shift> {
         // merge: total support per shift, best first
         found.sort_by_key(|&(s, _)| (s.dx, s.dy));
         let mut merged: Vec<(Shift, u32)> = Vec::new();
@@ -482,8 +717,17 @@ impl BandScratch {
     /// is in `before` exactly once with one probe sequence: the same votes in the same order as
     /// [`BandScratch::vote_sorted`]'s sort and binary searches, which were most of the copy
     /// finder's time on a new picture.
+    #[cfg(test)]
     fn vote(&mut self) -> Vec<(i32, u32)> {
-        let (now, before) = (&self.now, &self.before);
+        let now = std::mem::take(&mut self.now);
+        let before = std::mem::take(&mut self.before);
+        let out = self.vote_slices(&now, &before);
+        self.now = now;
+        self.before = before;
+        out
+    }
+
+    fn vote_slices(&mut self, now: &[u64], before: &[u64]) -> Vec<(i32, u32)> {
         let bits = (2 * before.len()).max(16).next_power_of_two().trailing_zeros();
         let mask = (1usize << bits) - 1;
         let slot = |k: u64| (k.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - bits)) as usize;
@@ -596,6 +840,11 @@ pub struct Motion {
     /// [`Motion::set_changed`]: per 64x64 of the next classify's `cur`, 0 where it equals `prev`
     /// (empty: not known)
     changed_hint: Vec<u8>,
+    /// [`Motion::set_ids`]: one-shot monotonic nonzero picture IDs (`0` = anonymous) for caching
+    /// row/column hashes across `prev` and `GOLDEN_FRAME` lookups.
+    cur_id: u64,
+    prev_id: u64,
+    golden_ids: Vec<u64>,
 }
 
 impl Default for Motion {
@@ -620,7 +869,20 @@ impl Motion {
             ss: 1,
             continues: false,
             changed_hint: Vec::new(),
+            cur_id: 0,
+            prev_id: 0,
+            golden_ids: Vec::new(),
         }
+    }
+
+    /// av1enc_motion_set_ids: monotonic nonzero picture IDs unique to each picture's samples for
+    /// the next classify's `cur`, `prev`, and `goldens` (`0` = anonymous / uncached). One-shot:
+    /// consumed by the next classify.
+    pub fn set_ids(&mut self, cur_id: u64, prev_id: u64, golden_ids: &[u64]) {
+        self.cur_id = cur_id;
+        self.prev_id = prev_id;
+        self.golden_ids.clear();
+        self.golden_ids.extend_from_slice(golden_ids);
     }
 
     /// av1enc_motion_set_changed: what the next classify's `cur` changed from its `prev`, as the
@@ -706,10 +968,12 @@ impl Motion {
         planes: usize,
         max_candidates: usize,
     ) -> usize {
+        let golden_id = self.golden_ids.first().copied().unwrap_or(0);
+        self.golden_ids.clear();
         let n = self.classify_last_sample(cur, prev, planes, max_candidates);
         match golden {
             Some(g) if n < self.sbs.len() && g[0].width == cur[0].width && g[0].height == cur[0].height => {
-                n + self.classify_golden_sample(cur, g, planes, max_candidates)
+                n + self.classify_golden_sample(cur, g, golden_id, planes, max_candidates)
             }
             _ => n,
         }
@@ -752,6 +1016,7 @@ impl Motion {
         planes: usize,
         max_candidates: usize,
     ) -> (usize, Option<usize>) {
+        let golden_ids = std::mem::take(&mut self.golden_ids);
         let n = self.classify_last_sample(cur, prev, planes, max_candidates);
         if goldens.is_empty() {
             return (n, None);
@@ -766,8 +1031,12 @@ impl Motion {
             }
         }
         let g = &goldens[chosen];
+        let g_id = golden_ids.get(chosen).copied().unwrap_or(0);
         if n < self.sbs.len() && g[0].width == cur[0].width && g[0].height == cur[0].height {
-            return (n + self.classify_golden_sample(cur, g, planes, max_candidates), Some(chosen));
+            return (
+                n + self.classify_golden_sample(cur, g, g_id, planes, max_candidates),
+                Some(chosen),
+            );
         }
         (n, Some(chosen))
     }
@@ -800,6 +1069,7 @@ impl Motion {
         &mut self,
         cur: &[PlaneS<'_, P>; 3],
         g: &[PlaneS<'_, P>; 3],
+        golden_id: u64,
         planes: usize,
         max_candidates: usize,
     ) -> usize {
@@ -826,7 +1096,7 @@ impl Motion {
         };
         let cands: Vec<Shift> = if changed.contains(&1) && max_candidates > 0 {
             self.finder
-                .search_sample(&cur[0], &g[0], &changed, sb_cols, max_candidates, None)
+                .search_golden_sample(&cur[0], &g[0], &changed, sb_cols, max_candidates, golden_id)
                 .into_iter()
                 .filter(usable)
                 .collect()
@@ -872,6 +1142,8 @@ impl Motion {
         self.candidates.clear();
         let continues = std::mem::take(&mut self.continues);
         let hint = std::mem::take(&mut self.changed_hint);
+        let cur_id = std::mem::take(&mut self.cur_id);
+        let prev_id = std::mem::take(&mut self.prev_id);
         let same = cur[0].width == prev[0].width && cur[0].height == prev[0].height;
         if !same {
             self.finder.forget();
@@ -911,7 +1183,7 @@ impl Motion {
         };
         let cands: Vec<Shift> = self
             .finder
-            .search_sample(&cur[0], &prev[0], &changed, sb_cols, max_candidates, Some(continues))
+            .search_sample(&cur[0], &prev[0], &changed, sb_cols, max_candidates, Some(continues), cur_id, prev_id)
             .into_iter()
             .filter(usable)
             .collect();
@@ -1239,14 +1511,30 @@ fn pack4_u16(c: &[u16; 4]) -> u64 {
     (c[0] as u64) | ((c[1] as u64) << 16) | ((c[2] as u64) << 32) | ((c[3] as u64) << 48)
 }
 
+/// Folds 8 10-bit samples into 64 bits (6 unused high bits per 16-bit lane), halving the
+/// multiply chain of `hash4_u16` to match 8-bit `hash4` while retaining all 10 bits per sample.
+#[inline(always)]
+fn pack8_u16(c: &[u16; 8]) -> u64 {
+    let lo = pack4_u16(c[0..4].try_into().unwrap());
+    let hi = pack4_u16(c[4..8].try_into().unwrap());
+    lo ^ hi.rotate_left(7)
+}
+
 #[inline(always)]
 fn hash4_u16(b: [&[u16]; 4]) -> [u64; 4] {
     let n = b[0].len();
     debug_assert!(b.iter().all(|l| l.len() == n));
     let mut k = [0x9e37_79b9_7f4a_7c15u64 ^ n as u64; 4];
-    let full = n / 4 * 4;
+    let full8 = n & !7;
     let mut c = 0;
-    while c < full {
+    while c < full8 {
+        for i in 0..4 {
+            let v = pack8_u16(b[i][c..c + 8].try_into().unwrap());
+            k[i] = (k[i] ^ v).wrapping_mul(0xff51_afd7_ed55_8ccd).rotate_left(29);
+        }
+        c += 8;
+    }
+    if c + 4 <= n {
         for i in 0..4 {
             let v = pack4_u16(b[i][c..c + 4].try_into().unwrap());
             k[i] = (k[i] ^ v).wrapping_mul(0xff51_afd7_ed55_8ccd).rotate_left(29);
@@ -1254,7 +1542,7 @@ fn hash4_u16(b: [&[u16]; 4]) -> [u64; 4] {
         c += 4;
     }
     for (k, line) in k.iter_mut().zip(b) {
-        for &v in &line[full..] {
+        for &v in &line[c..] {
             *k = (*k ^ v as u64).wrapping_mul(0xc4ce_b9fe_1a85_ec53);
         }
     }
@@ -1263,8 +1551,13 @@ fn hash4_u16(b: [&[u16]; 4]) -> [u64; 4] {
 
 fn hash_u16(b: &[u16]) -> u64 {
     let mut k = 0x9e37_79b9_7f4a_7c15u64 ^ b.len() as u64;
-    let (chunks, rest) = b.as_chunks::<4>();
-    for c in chunks {
+    let (chunks8, tail8) = b.as_chunks::<8>();
+    for c in chunks8 {
+        let v = pack8_u16(c);
+        k = (k ^ v).wrapping_mul(0xff51_afd7_ed55_8ccd).rotate_left(29);
+    }
+    let (chunks4, rest) = tail8.as_chunks::<4>();
+    for c in chunks4 {
         let v = pack4_u16(c);
         k = (k ^ v).wrapping_mul(0xff51_afd7_ed55_8ccd).rotate_left(29);
     }
@@ -1808,5 +2101,199 @@ mod tests {
         assert_eq!((n3, &kept.sbs, &kept.candidates), (n4, &fresh2.sbs, &fresh2.candidates));
         // SB (0, 1) had 1-LSB flip vs prev (b) and wasn't exact in golden (a) either
         assert!(!kept.sbs[w.div_ceil(64)].copy);
+    }
+
+    #[test]
+    fn id_cached_golden_matches_fresh() {
+        let (w, h) = (320usize, 256usize);
+        let mut s = 0x1d_caceu64;
+        // 8-bit & 10-bit sequences with scrolls, partial edits, and returning to an older golden
+        let page8: Vec<u8> = (0..w * (h + 200)).map(|_| (rng(&mut s) & 0xff) as u8).collect();
+        let f0 = page8[..w * h].to_vec();
+        let f1 = page8[44 * w..(44 + h) * w].to_vec();
+        let mut f2 = page8[96 * w..(96 + h) * w].to_vec();
+        // Partially match f0 in the top half, scrolled in the bottom half
+        for r in 0..128 {
+            f2[r * w..(r + 1) * w].copy_from_slice(&f0[r * w..(r + 1) * w]);
+        }
+        let mut f3 = f1.clone();
+        f3[130 * w + 10] ^= 0x33;
+
+        fn p8(d: &[u8], w: usize, h: usize) -> [Plane<'_>; 3] {
+            let q = Plane { data: d, stride: w, width: w, height: h };
+            [q, q, q]
+        }
+        let frames8: [(&[u8], u64); 4] = [(&f0, 10), (&f1, 11), (&f2, 12), (&f3, 13)];
+        let mut cached = Motion::new();
+        for step in 1..frames8.len() {
+            let (cur, cid) = frames8[step];
+            let (prev, pid) = frames8[step - 1];
+            let goldens: Vec<[Plane<'_>; 3]> = (0..step - 1).rev().map(|k| p8(frames8[k].0, w, h)).collect();
+            let gids: Vec<u64> = (0..step - 1).rev().map(|k| frames8[k].1).collect();
+            cached.set_continues(step > 1);
+            cached.set_ids(cid, pid, &gids);
+            let r_cached = cached.classify_multi(&p8(cur, w, h), &p8(prev, w, h), &goldens, 1, 8);
+            let mut fresh = Motion::new();
+            let r_fresh = fresh.classify_multi(&p8(cur, w, h), &p8(prev, w, h), &goldens, 1, 8);
+            assert_eq!(r_cached, r_fresh, "8-bit step {step}");
+            assert_eq!((&cached.sbs, &cached.candidates), (&fresh.sbs, &fresh.candidates), "8-bit step {step}");
+        }
+
+        // 10-bit with 1-LSB edits
+        let to16 = |v: &[u8]| -> Vec<u16> { v.iter().map(|&x| (x as u16) << 2).collect() };
+        let g0 = to16(&f0);
+        let g1 = to16(&f1);
+        let mut g2 = to16(&f2);
+        g2[5 * w + 7] ^= 1;
+        let mut g3 = to16(&f3);
+        g3[130 * w + 10] ^= 1;
+        fn p16(d: &[u16], w: usize, h: usize) -> [Plane16<'_>; 3] {
+            let q = Plane16 { data: d, stride: w, width: w, height: h };
+            [q, q, q]
+        }
+        let frames16: [(&[u16], u64); 4] = [(&g0, 20), (&g1, 21), (&g2, 22), (&g3, 23)];
+        let mut cached16 = Motion::new();
+        for step in 1..frames16.len() {
+            let (cur, cid) = frames16[step];
+            let (prev, pid) = frames16[step - 1];
+            let goldens: Vec<[Plane16<'_>; 3]> = (0..step - 1).rev().map(|k| p16(frames16[k].0, w, h)).collect();
+            let gids: Vec<u64> = (0..step - 1).rev().map(|k| frames16[k].1).collect();
+            cached16.set_continues(step > 1);
+            cached16.set_ids(cid, pid, &gids);
+            let r_cached = cached16.classify_multi_16(&p16(cur, w, h), &p16(prev, w, h), &goldens, 1, 8);
+            let mut fresh = Motion::new();
+            let r_fresh = fresh.classify_multi_16(&p16(cur, w, h), &p16(prev, w, h), &goldens, 1, 8);
+            assert_eq!(r_cached, r_fresh, "10-bit step {step}");
+            assert_eq!((&cached16.sbs, &cached16.candidates), (&fresh.sbs, &fresh.candidates), "10-bit step {step}");
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_motion_5k() {
+        let (w, h) = (5120usize, 2880usize);
+        let (cw, ch) = (w / 2, h / 2);
+        let mut s = 0x5120_2880u64;
+        // 3 distinct noisy 5K frames (simulating video: 0% unchanged, golden = frame N-2)
+        let mk8 = |s: &mut u64| -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+            let mut mk = |n: usize| -> Vec<u8> {
+                let mut v = vec![0u8; n];
+                for chunk in v.as_chunks_mut::<8>().0 {
+                    let x = rng(s);
+                    *chunk = x.to_le_bytes();
+                }
+                v
+            };
+            (mk(w * h), mk(cw * ch), mk(cw * ch))
+        };
+        let f0 = mk8(&mut s);
+        let f1 = mk8(&mut s);
+        let f2 = mk8(&mut s);
+        fn p8(f: &(Vec<u8>, Vec<u8>, Vec<u8>), w: usize, h: usize) -> [Plane<'_>; 3] {
+            let (cw, ch) = (w / 2, h / 2);
+            [
+                Plane { data: &f.0, stride: w, width: w, height: h },
+                Plane { data: &f.1, stride: cw, width: cw, height: ch },
+                Plane { data: &f.2, stride: cw, width: cw, height: ch },
+            ]
+        }
+        let to16 = |f: &(Vec<u8>, Vec<u8>, Vec<u8>)| -> (Vec<u16>, Vec<u16>, Vec<u16>) {
+            (
+                f.0.iter().map(|&x| (x as u16) << 2).collect(),
+                f.1.iter().map(|&x| (x as u16) << 2).collect(),
+                f.2.iter().map(|&x| (x as u16) << 2).collect(),
+            )
+        };
+        let g0 = to16(&f0);
+        let g1 = to16(&f1);
+        let g2 = to16(&f2);
+        fn p16(f: &(Vec<u16>, Vec<u16>, Vec<u16>), w: usize, h: usize) -> [Plane16<'_>; 3] {
+            let (cw, ch) = (w / 2, h / 2);
+            [
+                Plane16 { data: &f.0, stride: w, width: w, height: h },
+                Plane16 { data: &f.1, stride: cw, width: cw, height: ch },
+                Plane16 { data: &f.2, stride: cw, width: cw, height: ch },
+            ]
+        }
+        let (a8, b8, c8) = (p8(&f0, w, h), p8(&f1, w, h), p8(&f2, w, h));
+        let (a16, b16, c16) = (p16(&g0, w, h), p16(&g1, w, h), p16(&g2, w, h));
+
+        let mut m8 = Motion::new();
+        m8.set_ids(2, 1, &[]);
+        m8.classify_multi(&b8, &a8, &[], 3, 8);
+        let t0 = std::time::Instant::now();
+        for _ in 0..10 {
+            m8.set_continues(true);
+            m8.set_ids(3, 2, &[1, 1, 1, 1]);
+            let _ = m8.classify_multi(&c8, &b8, &[a8, a8, a8, a8], 3, 8);
+            m8.set_continues(true);
+            m8.set_ids(2, 3, &[1, 1, 1, 1]);
+            let _ = m8.classify_multi(&b8, &c8, &[a8, a8, a8, a8], 3, 8);
+        }
+        let ms8 = t0.elapsed().as_secs_f64() * 1000.0 / 20.0;
+
+        let mut m16 = Motion::new();
+        m16.set_ids(12, 11, &[]);
+        m16.classify_multi_16(&b16, &a16, &[], 3, 8);
+        let t1 = std::time::Instant::now();
+        for _ in 0..10 {
+            m16.set_continues(true);
+            m16.set_ids(13, 12, &[11, 11, 11, 11]);
+            let _ = m16.classify_multi_16(&c16, &b16, &[a16, a16, a16, a16], 3, 8);
+            m16.set_continues(true);
+            m16.set_ids(12, 13, &[11, 11, 11, 11]);
+            let _ = m16.classify_multi_16(&b16, &c16, &[a16, a16, a16, a16], 3, 8);
+        }
+        let ms16 = t1.elapsed().as_secs_f64() * 1000.0 / 20.0;
+
+        // Also isolate classify without golden (last only)
+        let t2 = std::time::Instant::now();
+        for _ in 0..10 {
+            m8.set_continues(true);
+            let _ = m8.classify_multi(&c8, &b8, &[], 3, 8);
+            m8.set_continues(true);
+            let _ = m8.classify_multi(&b8, &c8, &[], 3, 8);
+        }
+        let ms8_last = t2.elapsed().as_secs_f64() * 1000.0 / 20.0;
+
+        let t3 = std::time::Instant::now();
+        for _ in 0..10 {
+            m16.set_continues(true);
+            let _ = m16.classify_multi_16(&c16, &b16, &[], 3, 8);
+            m16.set_continues(true);
+            let _ = m16.classify_multi_16(&b16, &c16, &[], 3, 8);
+        }
+        let ms16_last = t3.elapsed().as_secs_f64() * 1000.0 / 20.0;
+
+        // Isolate row_hashes & col_hashes alone (single thread, full 5K)
+        let mut buf = Vec::new();
+        let t4 = std::time::Instant::now();
+        for b in 0..w / 64 {
+            row_hashes(&c8[0], b * 64, b * 64 + 64, h, &mut buf);
+        }
+        let rh8 = t4.elapsed().as_secs_f64() * 1000.0;
+        let t5 = std::time::Instant::now();
+        for b in 0..w / 64 {
+            row_hashes(&c16[0], b * 64, b * 64 + 64, h, &mut buf);
+        }
+        let rh16 = t5.elapsed().as_secs_f64() * 1000.0;
+        let mut sc = BandScratch::default();
+        let t6 = std::time::Instant::now();
+        for b in 0..h / 64 {
+            sc.col_hashes(&c8[0], b * 64, b * 64 + 64, None);
+        }
+        let ch8 = t6.elapsed().as_secs_f64() * 1000.0;
+        let t7 = std::time::Instant::now();
+        for b in 0..h / 64 {
+            sc.col_hashes(&c16[0], b * 64, b * 64 + 64, None);
+        }
+        let ch16 = t7.elapsed().as_secs_f64() * 1000.0;
+
+        println!(
+            "5K motion (4 goldens, id-cached): 8-bit {ms8:.2} ms (last-only {ms8_last:.2} ms) | 10-bit {ms16:.2} ms (last-only {ms16_last:.2} ms)"
+        );
+        println!(
+            "5K 1-thread hash: row_hashes 8b {rh8:.2} ms vs 10b {rh16:.2} ms | col_hashes 8b {ch8:.2} ms vs 10b {ch16:.2} ms"
+        );
     }
 }
