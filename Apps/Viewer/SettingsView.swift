@@ -76,8 +76,19 @@ struct SettingsView: View {
             }
 
             Section {
+                let selectedLayout = AudioChannelLayout(rawValue: settings.audioChannelLayout) ?? .stereo
                 Picker("Channels", selection: $settings.audioChannelLayout) {
                     ForEach(AudioChannelLayout.allCases) { option in
+                        Text(option.title).tag(option.rawValue)
+                    }
+                }
+                Picker("Quality", selection: $settings.audioBitratePreset) {
+                    ForEach(AudioBitratePreset.allCases) { preset in
+                        Text(preset.label(for: selectedLayout)).tag(preset.rawValue)
+                    }
+                }
+                Picker("Latency", selection: $settings.audioFrameDuration) {
+                    ForEach(AudioFrameDuration.allCases) { option in
                         Text(option.title).tag(option.rawValue)
                     }
                 }
@@ -85,7 +96,10 @@ struct SettingsView: View {
                 Text("New Connection Defaults — Audio")
             } footer: {
                 Text("Stereo is used by default. 5.1 and 7.1 Surround use more audio bandwidth and require a host "
-                     + "offering surround audio; hosts without it fall back to stereo automatically.")
+                     + "offering surround audio; hosts without it fall back to stereo automatically. "
+                     + "Low Latency (5 ms) halves packetization delay on fast links. Adaptive playout buffering "
+                     + "and adaptive FEC run automatically with zero overhead on clean LANs. Quality and latency "
+                     + "can also be changed live in View › Audio.")
                     .settingsFooter()
             }
 

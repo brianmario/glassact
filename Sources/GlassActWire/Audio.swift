@@ -11,6 +11,11 @@ extension WireCaps {
     /// Opus Multistream 7.1 surround (RFC 7845 Mapping Family 1: 5 streams,
     /// 3 coupled, 48 kHz, 10 ms / 480 frames, codec ID 3).
     public static let audioOpus71: UInt32 = 1 << 21
+    /// Enhanced audio transport (§3.3, §3.5, §3.8): extended `0x42` audio datagrams
+    /// carrying Host monotonic capture timestamps and optional 5 ms packetization,
+    /// adaptive strided XOR FEC parity datagrams (`0x43`), `AUDIO_CONFIG` (`0x20`),
+    /// and `AUDIO_FEEDBACK` (`0x21`).
+    public static let audioEnhanced: UInt32 = 1 << 22
     public static let audioSurroundCodecs: UInt32 = audioOpus51 | audioOpus71
     public static let audioCodecs: UInt32 = audioOpus | audioOpus51 | audioOpus71
 
@@ -19,12 +24,212 @@ extension WireCaps {
         let codecs = common & audioCodecs
         return common & systemAudio != 0 && codecs != 0 ? systemAudio | codecs : 0
     }
+
+    package static func commonAudioEnhanced(_ local: UInt32, _ peer: UInt32) -> Bool {
+        commonAudio(local, peer) != 0 && (local & peer & audioEnhanced) != 0
+    }
 }
 
 public enum AudioCodec {
     public static let opus: UInt8 = 1
     public static let opus51: UInt8 = 2
     public static let opus71: UInt8 = 3
+}
+
+/// Opus packet frame duration (§3.3, §3.8, §4.1). Raw values match persisted
+/// `ConnectionSettings` and `AUDIO_CONFIG` wire codes.
+public enum AudioFrameDuration: Int, CaseIterable, Identifiable, Equatable, Hashable, Sendable {
+    /// 10 ms (480 samples/ch at 48 kHz, 100 pkt/s). Default.
+    case ms10 = 0
+    /// 5 ms (240 samples/ch at 48 kHz, 200 pkt/s). Cuts packetization latency by 5 ms
+    /// when both peers negotiate `WireCaps.audioEnhanced`.
+    case ms5 = 1
+
+    public var id: Int { rawValue }
+
+    public var wireCode: UInt8 { UInt8(rawValue) }
+
+    public var frames48k: Int {
+        switch self {
+        case .ms10: 480
+        case .ms5: 240
+        }
+    }
+
+    public var durationUS: UInt64 {
+        switch self {
+        case .ms10: 10_000
+        case .ms5: 5_000
+        }
+    }
+
+    /// Number of quiet blocks for the 200 ms silence-gate hangover (§4.1).
+    public var trailingPackets: Int {
+        switch self {
+        case .ms10: 20
+        case .ms5: 40
+        }
+    }
+
+    public var title: String {
+        switch self {
+        case .ms10: "Standard (10 ms)"
+        case .ms5: "Low Latency (5 ms)"
+        }
+    }
+
+    public var shortTitle: String {
+        switch self {
+        case .ms10: "10 ms"
+        case .ms5: "5 ms"
+        }
+    }
+
+    public static func from(wireCode: UInt8) -> Self {
+        wireCode == 1 ? .ms5 : .ms10
+    }
+}
+
+/// Adaptive audio FEC mode (§3.5, §4.1). Raw values match `AUDIO_CONFIG.fecMode`.
+public enum AudioFECMode: Int, CaseIterable, Identifiable, Equatable, Hashable, Sendable {
+    /// Zero overhead on clean LAN; activates strided XOR parity automatically when loss is observed.
+    case automatic = 0
+    /// Never send audio FEC parity packets (PLC only).
+    case off = 1
+    /// Keep at least light XOR parity enabled continuously, escalating on heavier loss.
+    case on = 2
+
+    public var id: Int { rawValue }
+
+    public var wireCode: UInt8 { UInt8(rawValue) }
+
+    public var title: String {
+        switch self {
+        case .automatic: "Automatic"
+        case .off: "Off"
+        case .on: "Always On"
+        }
+    }
+
+    public static func from(wireCode: UInt8) -> Self {
+        Self(rawValue: Int(wireCode)) ?? .automatic
+    }
+}
+
+/// User-selectable Opus bitrate preset, scaling proportionally across Stereo, 5.1, and 7.1 (§3.5, §4.1).
+/// Raw value `0` is `.balanced` (preserving exact existing defaults on upgrade).
+public enum AudioBitratePreset: Int, CaseIterable, Identifiable, Equatable, Hashable, Sendable {
+    /// Default balanced bitrates: 96 kbps (2.0), 256 kbps (5.1), 450 kbps (7.1).
+    case balanced = 0
+    /// Lower bandwidth for thin links: 64 kbps (2.0), 160 kbps (5.1), 256 kbps (7.1).
+    case low = 1
+    /// High fidelity: 160 kbps (2.0), 384 kbps (5.1), 512 kbps (7.1).
+    case high = 2
+    /// Transparent / studio LAN quality: 256 kbps (2.0), 512 kbps (5.1), 640 kbps (7.1).
+    case studio = 3
+
+    public static var allCases: [Self] { [.low, .balanced, .high, .studio] }
+
+    public var id: Int { rawValue }
+
+    public var title: String {
+        switch self {
+        case .low: "Low"
+        case .balanced: "Balanced"
+        case .high: "High"
+        case .studio: "Studio"
+        }
+    }
+
+    public func bitrateBPS(for layout: AudioChannelLayout) -> UInt32 {
+        bitrateBPS(forChannels: layout.channels)
+    }
+
+    public func bitrateBPS(forChannels channels: Int) -> UInt32 {
+        switch (self, channels) {
+        case (.low, 2): 64_000
+        case (.balanced, 2): 96_000
+        case (.high, 2): 160_000
+        case (.studio, 2): 256_000
+        case (.low, 6): 160_000
+        case (.balanced, 6): 256_000
+        case (.high, 6): 384_000
+        case (.studio, 6): 512_000
+        case (.low, 8): 256_000
+        case (.balanced, 8): 450_000
+        case (.high, 8): 512_000
+        case (.studio, 8): 640_000
+        default:
+            Self.clampBitrate(96_000, channels: channels)
+        }
+    }
+
+    public func label(for layout: AudioChannelLayout) -> String {
+        let kbps = bitrateBPS(for: layout) / 1_000
+        return "\(title) (\(kbps) kbps)"
+    }
+
+    /// Safe bitrate bounds (bits/sec) per channel layout so 10 ms & 5 ms VBR packets
+    /// always fit inside the 1,180-byte `AudioExtendedDatagram` payload ceiling.
+    public static func bounds(forChannels channels: Int) -> ClosedRange<UInt32> {
+        switch channels {
+        case 6: 128_000...512_000
+        case 8: 192_000...640_000
+        default: 32_000...320_000
+        }
+    }
+
+    public static func clampBitrate(_ bps: UInt32, channels: Int) -> UInt32 {
+        let range = bounds(forChannels: channels)
+        return min(max(bps, range.lowerBound), range.upperBound)
+    }
+}
+
+/// Live audio configuration sent Viewer → Host via `AUDIO_CONFIG` (`0x20`).
+public struct AudioConfig: Equatable, Hashable, Sendable {
+    /// Target Opus bitrate in bits/sec; `0` selects the active codec's default bitrate.
+    public var bitrateBPS: UInt32
+    public var frameDuration: AudioFrameDuration
+    public var fecMode: AudioFECMode
+
+    public static let `default` = AudioConfig()
+
+    public init(
+        bitrateBPS: UInt32 = 0,
+        frameDuration: AudioFrameDuration = .ms10,
+        fecMode: AudioFECMode = .automatic
+    ) {
+        self.bitrateBPS = bitrateBPS
+        self.frameDuration = frameDuration
+        self.fecMode = fecMode
+    }
+}
+
+/// Periodic / loss-triggered audio path telemetry sent Viewer → Host via `AUDIO_FEEDBACK` (`0x21`).
+public struct AudioFeedback: Equatable, Hashable, Sendable {
+    public var generation: UInt16
+    /// Observed media loss rate before FEC in permille (`0...1000`).
+    public var lossPermille: UInt16
+    /// Residual unrecovered loss rate after FEC in permille (`0...1000`).
+    public var unrecoveredPermille: UInt16
+    /// Measured arrival jitter in microseconds.
+    public var jitterUS: UInt32
+    /// Current adaptive playout delay target in microseconds.
+    public var playoutDelayUS: UInt32
+
+    public init(
+        generation: UInt16,
+        lossPermille: UInt16,
+        unrecoveredPermille: UInt16,
+        jitterUS: UInt32,
+        playoutDelayUS: UInt32
+    ) {
+        self.generation = generation
+        self.lossPermille = min(lossPermille, 1_000)
+        self.unrecoveredPermille = min(unrecoveredPermille, 1_000)
+        self.jitterUS = jitterUS
+        self.playoutDelayUS = playoutDelayUS
+    }
 }
 
 /// Viewer audio channel layout preference (§3.8). Raw integer values match persisted
@@ -137,5 +342,242 @@ package struct AudioDatagram: Equatable, Sendable {
             unsafe UnsafeMutableRawBufferPointer(rebasing: bytes[Self.headerSize...]).copyMemory(from: payload)
         }
         return data
+    }
+}
+
+package enum AudioDatagramFlags {
+    /// Bit 0 set = 5 ms (240 frames/ch at 48 kHz); clear = 10 ms (480 frames/ch).
+    package static let frame5ms: UInt8 = 1 << 0
+}
+
+/// §3.3. Extended audio media datagram (`0x42`), negotiated behind `WireCaps.audioEnhanced`.
+/// Carries frame-duration flags and the Host monotonic capture timestamp (same clock as
+/// video frames and tile datagrams) while preserving bytes `7..8 == 0x0000` so tile parsers
+/// always reject it.
+package struct AudioExtendedDatagram: Equatable, Sendable {
+    package static let headerSize = 20
+    package static let maximumSize = AudioDatagram.maximumSize
+    package static let maxPayloadBytes = maximumSize - headerSize
+    private static let marker = WireVersion.current << 4 | 2
+
+    package let sequence: UInt32
+    package let generation: UInt16
+    package let codec: UInt8
+    package let flags: UInt8
+    package let captureTimestampUS: UInt64
+
+    package var frameDuration: AudioFrameDuration {
+        (flags & AudioDatagramFlags.frame5ms) != 0 ? .ms5 : .ms10
+    }
+
+    package init(
+        sequence: UInt32,
+        generation: UInt16,
+        codec: UInt8,
+        frameDuration: AudioFrameDuration = .ms10,
+        flags: UInt8 = 0,
+        captureTimestampUS: UInt64
+    ) {
+        self.sequence = sequence
+        self.generation = generation
+        self.codec = codec
+        let durationFlag: UInt8 = frameDuration == .ms5 ? AudioDatagramFlags.frame5ms : 0
+        self.flags = (flags & ~AudioDatagramFlags.frame5ms) | durationFlag
+        self.captureTimestampUS = captureTimestampUS
+    }
+
+    private init(sequence: UInt32, generation: UInt16, codec: UInt8, rawFlags: UInt8, captureTimestampUS: UInt64) {
+        self.sequence = sequence
+        self.generation = generation
+        self.codec = codec
+        self.flags = rawFlags
+        self.captureTimestampUS = captureTimestampUS
+    }
+
+    package static func parse(_ bytes: UnsafeRawBufferPointer) -> Self? {
+        var reader = unsafe ByteReader(bytes)
+        guard reader.remaining <= maximumSize, reader.readU8() == marker,
+              let sequence = reader.readU32(), let generation = reader.readU16(),
+              reader.readU16() == 0, let codec = reader.readU8(), codec != 0,
+              let flags = reader.readU8(), reader.readU8() != nil,
+              let captureTimestampUS = reader.readU64(),
+              reader.remaining > 0 else { return nil }
+        return Self(
+            sequence: sequence, generation: generation, codec: codec,
+            rawFlags: flags, captureTimestampUS: captureTimestampUS
+        )
+    }
+
+    package func encode(_ payload: UnsafeRawBufferPointer) -> Data? {
+        let count = payload.count
+        guard codec != 0, count > 0, count <= Self.maxPayloadBytes else { return nil }
+        var data = Data(count: Self.headerSize + count)
+        unsafe data.withUnsafeMutableBytes { (bytes: UnsafeMutableRawBufferPointer) in
+            unsafe bytes[0] = Self.marker
+            unsafe bytes.storeBytes(of: sequence.littleEndian, toByteOffset: 1, as: UInt32.self)
+            unsafe bytes.storeBytes(of: generation.littleEndian, toByteOffset: 5, as: UInt16.self)
+            unsafe bytes.storeBytes(of: UInt16(0), toByteOffset: 7, as: UInt16.self)
+            unsafe bytes[9] = codec
+            unsafe bytes[10] = flags
+            unsafe bytes[11] = 0
+            unsafe bytes.storeBytes(of: captureTimestampUS.littleEndian, toByteOffset: 12, as: UInt64.self)
+            unsafe UnsafeMutableRawBufferPointer(rebasing: bytes[Self.headerSize...]).copyMemory(from: payload)
+        }
+        return data
+    }
+}
+
+/// §3.3. Strided XOR parity datagram (`0x43`) for adaptive audio FEC, negotiated behind
+/// `WireCaps.audioEnhanced`. Protects media sequences
+/// `baseSequence, baseSequence + stride, ..., baseSequence + (groupCount - 1) * stride`.
+/// Never sent on clean LAN (`0%` overhead when no loss is observed).
+package struct AudioFECDatagram: Equatable, Sendable {
+    package static let headerSize = 16
+    package static let maximumSize = AudioDatagram.maximumSize
+    package static let maxPayloadBytes = maximumSize - headerSize
+    package static let maxGroupCount: UInt8 = 8
+    package static let maxStride: UInt8 = 4
+    private static let marker = WireVersion.current << 4 | 3
+
+    package let baseSequence: UInt32
+    package let generation: UInt16
+    package let codec: UInt8
+    package let flags: UInt8
+    package let groupCount: UInt8
+    package let stride: UInt8
+    package let lengthXOR: UInt16
+
+    package var frameDuration: AudioFrameDuration {
+        (flags & AudioDatagramFlags.frame5ms) != 0 ? .ms5 : .ms10
+    }
+
+    package init(
+        baseSequence: UInt32,
+        generation: UInt16,
+        codec: UInt8,
+        frameDuration: AudioFrameDuration = .ms10,
+        flags: UInt8 = 0,
+        groupCount: UInt8,
+        stride: UInt8,
+        lengthXOR: UInt16
+    ) {
+        self.baseSequence = baseSequence
+        self.generation = generation
+        self.codec = codec
+        let durationFlag: UInt8 = frameDuration == .ms5 ? AudioDatagramFlags.frame5ms : 0
+        self.flags = (flags & ~AudioDatagramFlags.frame5ms) | durationFlag
+        self.groupCount = groupCount
+        self.stride = stride
+        self.lengthXOR = lengthXOR
+    }
+
+    private init(
+        baseSequence: UInt32,
+        generation: UInt16,
+        codec: UInt8,
+        rawFlags: UInt8,
+        groupCount: UInt8,
+        stride: UInt8,
+        lengthXOR: UInt16
+    ) {
+        self.baseSequence = baseSequence
+        self.generation = generation
+        self.codec = codec
+        self.flags = rawFlags
+        self.groupCount = groupCount
+        self.stride = stride
+        self.lengthXOR = lengthXOR
+    }
+
+    package static func parse(_ bytes: UnsafeRawBufferPointer) -> Self? {
+        var reader = unsafe ByteReader(bytes)
+        guard reader.remaining <= maximumSize, reader.readU8() == marker,
+              let baseSequence = reader.readU32(), let generation = reader.readU16(),
+              reader.readU16() == 0, let codec = reader.readU8(), codec != 0,
+              let flags = reader.readU8(),
+              let groupCount = reader.readU8(), groupCount >= 1, groupCount <= maxGroupCount,
+              let stride = reader.readU8(), stride >= 1, stride <= maxStride,
+              reader.readU8() != nil,
+              let lengthXOR = reader.readU16(),
+              reader.remaining > 0 else { return nil }
+        return Self(
+            baseSequence: baseSequence, generation: generation, codec: codec,
+            rawFlags: flags, groupCount: groupCount, stride: stride, lengthXOR: lengthXOR
+        )
+    }
+
+    package func encode(_ parityPayload: UnsafeRawBufferPointer) -> Data? {
+        let count = parityPayload.count
+        guard codec != 0, groupCount >= 1, groupCount <= Self.maxGroupCount,
+              stride >= 1, stride <= Self.maxStride,
+              count > 0, count <= Self.maxPayloadBytes else { return nil }
+        var data = Data(count: Self.headerSize + count)
+        unsafe data.withUnsafeMutableBytes { (bytes: UnsafeMutableRawBufferPointer) in
+            unsafe bytes[0] = Self.marker
+            unsafe bytes.storeBytes(of: baseSequence.littleEndian, toByteOffset: 1, as: UInt32.self)
+            unsafe bytes.storeBytes(of: generation.littleEndian, toByteOffset: 5, as: UInt16.self)
+            unsafe bytes.storeBytes(of: UInt16(0), toByteOffset: 7, as: UInt16.self)
+            unsafe bytes[9] = codec
+            unsafe bytes[10] = flags
+            unsafe bytes[11] = groupCount
+            unsafe bytes[12] = stride
+            unsafe bytes[13] = 0
+            unsafe bytes.storeBytes(of: lengthXOR.littleEndian, toByteOffset: 14, as: UInt16.self)
+            unsafe UnsafeMutableRawBufferPointer(rebasing: bytes[Self.headerSize...]).copyMemory(from: parityPayload)
+        }
+        return data
+    }
+}
+
+/// Zero-allocation classifier for all Glass Act audio datagram wire formats (`0x41`, `0x42`, `0x43`).
+package enum AudioWirePacket: Equatable, Sendable {
+    case legacy(AudioDatagram)
+    case extended(AudioExtendedDatagram)
+    case fec(AudioFECDatagram)
+
+    package static func parse(_ bytes: UnsafeRawBufferPointer) -> Self? {
+        guard let first = unsafe bytes.first else { return nil }
+        let version = WireVersion.current << 4
+        switch first {
+        case version | 1:
+            return unsafe AudioDatagram.parse(bytes).map(Self.legacy)
+        case version | 2:
+            return unsafe AudioExtendedDatagram.parse(bytes).map(Self.extended)
+        case version | 3:
+            return unsafe AudioFECDatagram.parse(bytes).map(Self.fec)
+        default:
+            return nil
+        }
+    }
+
+    package var headerSize: Int {
+        switch self {
+        case .legacy: AudioDatagram.headerSize
+        case .extended: AudioExtendedDatagram.headerSize
+        case .fec: AudioFECDatagram.headerSize
+        }
+    }
+
+    package var generation: UInt16 {
+        switch self {
+        case let .legacy(h): h.generation
+        case let .extended(h): h.generation
+        case let .fec(h): h.generation
+        }
+    }
+
+    package var codec: UInt8 {
+        switch self {
+        case let .legacy(h): h.codec
+        case let .extended(h): h.codec
+        case let .fec(h): h.codec
+        }
+    }
+
+    package var isEnhanced: Bool {
+        switch self {
+        case .legacy: false
+        case .extended, .fec: true
+        }
     }
 }

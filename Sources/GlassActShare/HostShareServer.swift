@@ -5,7 +5,7 @@ public import CoreMedia
 public import Foundation
 public import GlassActCore
 public import GlassActTransport
-import GlassActWire
+public import GlassActWire
 import IOKit.pwr_mgt
 public import ScreenCaptureKit
 
@@ -269,7 +269,10 @@ public final class HostShareServer: @unchecked Sendable {
     private let audioCapture: SystemAudioCapture?
     private let virtualAudio: VirtualAudioSessionController?
     private var audioCodecs: UInt32 = 0
+    private var audioEnhanced = false
+    private var activeAudioConfig = AudioConfig.default
     private var sendingAudio: UInt32 = 0
+    private var sendingAudioEnhanced = false
     private var surroundFallbackToStereoForSession = false
     private var audioEpoch: UInt64 = 0 // lockStateLock, also read from the audio queue
 
@@ -283,6 +286,15 @@ public final class HostShareServer: @unchecked Sendable {
     /// Changing this never enables capture or expands the negotiated set.
     public var preferredAudioCodec: UInt8? {
         didSet { refreshSystemAudio() }
+    }
+
+    /// Main thread. Optional local audio configuration override (bitrate, frame duration,
+    /// FEC mode). When nil, honors the connected Viewer's `AUDIO_CONFIG` (or defaults).
+    public var preferredAudioConfig: AudioConfig? {
+        didSet {
+            let effective = preferredAudioConfig ?? activeAudioConfig
+            audioCapture?.applyConfig(effective)
+        }
     }
 
     private lazy var capture: ScreenCapture<ScreenCaptureKitBackend> = {
@@ -1246,7 +1258,17 @@ public final class HostShareServer: @unchecked Sendable {
     }
 
     private func setAudioCodecs(_ codecs: UInt32) {
+        setAudioState(codecs: codecs, enhanced: codecs != 0 && audioEnhanced, config: codecs == 0 ? nil : activeAudioConfig)
+    }
+
+    private func setAudioState(codecs: UInt32, enhanced: Bool, config: AudioConfig?) {
         audioCodecs = codecs
+        audioEnhanced = enhanced
+        if let config {
+            activeAudioConfig = config
+        } else if codecs == 0 {
+            activeAudioConfig = .default
+        }
         refreshSystemAudio()
     }
 
@@ -1280,15 +1302,18 @@ public final class HostShareServer: @unchecked Sendable {
         }
         let codec = SystemAudioCodec.select(allowed: allowed, preferred: preferredAudioCodec)
         let selected = codec?.capability ?? 0
-        guard sendingAudio != selected else { return }
+        let selectedEnhanced = selected != 0 && audioEnhanced
+        let effectiveConfig = preferredAudioConfig ?? activeAudioConfig
+        guard sendingAudio != selected || sendingAudioEnhanced != selectedEnhanced else { return }
         sendingAudio = selected
+        sendingAudioEnhanced = selectedEnhanced
         let epoch = lockStateLock.withLock {
             audioEpoch &+= 1
             return audioEpoch
         }
         if selected != 0, let codec, let target {
             let id = ObjectIdentifier(target)
-            audioCapture.setSink(codecs: selected) { [weak self, weak target] data in
+            audioCapture.setSink(codecs: selected, enhanced: selectedEnhanced, config: effectiveConfig) { [weak self, weak target] data in
                 guard let self, let target, data.count <= target.maxDatagramSize else { return }
                 let scope = self.captureScope.snapshot()
                 guard self.lockStateLock.withLock({
@@ -1327,12 +1352,14 @@ public final class HostShareServer: @unchecked Sendable {
     private func applyCaptureSettings(_ engine: HostEngine, transport: (any HostSessionTransport)?) {
         let fps = engine.captureFramesPerSecond
         let codecs: UInt32 = engine.contentPaused ? 0 : engine.negotiatedAudioCodecs
+        let enhanced = !engine.contentPaused && engine.negotiatedAudioEnhanced
+        let config = engine.clientAudioConfig
         guard options.startCaptureOnConnect else { return }
         DispatchQueue.main.async { [weak self, weak transport] in
             guard let self, self.isLiveSession(transport) else { return }
             self.captureFPS = fps
             self.capture.setFrameRate(fps)
-            self.setAudioCodecs(codecs)
+            self.setAudioState(codecs: codecs, enhanced: enhanced, config: config)
         }
     }
 
@@ -1855,6 +1882,18 @@ public final class HostShareServer: @unchecked Sendable {
             self.emitStatus(paused ? "viewer occluded — content paused (keep-alives only)"
                                    : "viewer visible — capture at full rate")
         }
+        engine.onAudioConfig = { [weak self, weak transport] config in
+            DispatchQueue.main.async { [weak self, weak transport] in
+                guard let self, self.isLiveSession(transport) else { return }
+                self.activeAudioConfig = config
+                if self.preferredAudioConfig == nil {
+                    self.audioCapture?.applyConfig(config)
+                }
+            }
+        }
+        engine.onAudioFeedback = { [weak self] feedback in
+            self?.audioCapture?.applyFeedback(feedback)
+        }
         if options.capabilities.contains(.singleWindow) {
             engine.onWindowSelect = { [weak self, weak transport] windowID in
                 guard let self, let transport else { return }
@@ -2239,7 +2278,7 @@ public final class HostShareServer: @unchecked Sendable {
                     engine.setHostNotice(self.effectiveHostNotice(locked: locked))
                     engine.unlockAvailable = allowUnlock
                     // An engine can predate admission of the peer.
-                    if admission.isAgent { engine.extraHelloCaps &= ~(WireCaps.systemAudio | WireCaps.audioCodecs) }
+                    if admission.isAgent { engine.extraHelloCaps &= ~(WireCaps.systemAudio | WireCaps.audioCodecs | WireCaps.audioEnhanced) }
                     if self.options.capabilities.contains(.singleWindow) {
                         if locked {
                             engine.extraHelloCaps &= ~WireCaps.windowList

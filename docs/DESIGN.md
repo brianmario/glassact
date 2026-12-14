@@ -248,24 +248,57 @@ capture and re-offers a finalized `HELLO` (`geometryFinal`) with the active
 | 7 | dgram_cnt | u16 | ≥ 1 |
 | 9 | capture_ts_us | u64 | µs; telemetry only |
 
-**Audio datagrams** use a separate 10-byte header and one complete encoded
+**Audio datagrams** use a separate header and one complete encoded
 packet. The entire datagram must fit both the transport limit and 1,200
-bytes. All multi-byte fields are little-endian.
+bytes. All multi-byte fields are little-endian. Legacy peers (and any session
+without `WireCaps.audioEnhanced`) use the 10-byte `0x41` header:
 
 | off | field | type | notes |
 |---|---|---|---|
-| 0 | ver_flags | u8 | `0x41` for v4 audio |
+| 0 | ver_flags | u8 | `0x41` for legacy v4 audio |
 | 1 | sequence | u32 | starts at zero within a generation, advances per encoded block |
-| 5 | generation | u16 | advances on restart, codec switch or return from suppressed silence |
+| 5 | generation | u16 | advances on restart, codec/duration switch or return from suppressed silence |
 | 7 | zero | u16 | invalid tile count, including for legacy readers that ignore the low flag bits |
-| 9 | codec_id | u8 | active codec, 1 for Opus, 0 invalid |
-| 10 | payload | bytes | nonempty, bounded and checked by the selected decoder |
+| 9 | codec_id | u8 | active codec (`1` Opus 2.0, `2` Opus 5.1, `3` Opus 7.1, `0` invalid) |
+| 10 | payload | bytes | nonempty (≤ 1,190 B), bounded and checked by the selected decoder |
 
-The Viewer recognizes audio before processing tiles. Audio has no tile
-ACKs, fragmentation or retransmission and contributes no bytes to the
-tile delivery estimate. The packet carries the codec ID even after a
-switch so the first packet can be lost. At 10 ms per packet the ID costs
-100 bytes/s and the entire header costs 1,000 bytes/s.
+When both peers negotiate `WireCaps.audioEnhanced` (§3.8), the Host sends
+**extended audio datagrams** (`0x42`, 20-byte header) carrying optional 5 ms
+framing flags and Host monotonic capture timestamps for shared A/V sync (§5):
+
+| off | field | type | notes |
+|---|---|---|---|
+| 0 | ver_flags | u8 | `0x42` for v4 enhanced audio |
+| 1 | sequence | u32 | starts at zero within a generation, advances per encoded block |
+| 5 | generation | u16 | advances on restart, codec/duration switch or return from suppressed silence |
+| 7 | zero | u16 | invalid tile count so tile parsers reject it |
+| 9 | codec_id | u8 | active codec (`1` stereo, `2` 5.1, `3` 7.1) |
+| 10 | flags | u16 | bit 0: `frameDuration5ms` (`0` = 10 ms / 480 frames, `1` = 5 ms / 240 frames); bits 1–15 reserved 0 |
+| 12 | capture_ts_us | u64 | Host monotonic capture timestamp (µs; `0` if unavailable) |
+| 20 | payload | bytes | nonempty (≤ 1,180 B), bounded and checked by the selected decoder |
+
+When adaptive FEC activates under packet loss (§4.1), the Host also sends
+**audio FEC parity datagrams** (`0x43`, 16-byte header) covering `group_count`
+media packets at spacing `stride` (`base_sequence + k * stride` for `0 ≤ k < group_count`):
+
+| off | field | type | notes |
+|---|---|---|---|
+| 0 | ver_flags | u8 | `0x43` for v4 audio strided XOR parity |
+| 1 | base_sequence | u32 | sequence of the first covered media packet |
+| 5 | generation | u16 | matches covered media generation |
+| 7 | zero | u16 | invalid tile count so tile parsers reject it |
+| 9 | codec_id | u8 | active codec ID |
+| 10 | flags | u16 | bit 0: `frameDuration5ms`; bits 1–15 reserved 0 |
+| 12 | group_count | u8 | `1–8` media packets XOR'd into this parity |
+| 13 | stride | u8 | `1–4` sequence step (`K=2, S=2` recovers isolated and 2-packet bursts) |
+| 14 | length_xor | u16 | XOR of covered media payload byte lengths (exact VBR length recovery) |
+| 16 | parity_payload | bytes | nonempty (≤ 1,184 B), bytewise XOR of zero-padded media payloads |
+
+The Viewer recognizes audio (`0x41` / `0x42` / `0x43`) before processing tiles.
+Audio has no tile ACKs, fragmentation or retransmission and contributes no
+bytes to the tile delivery estimate. The packet carries the codec ID even after
+a switch so the first packet can be lost. On a clean LAN, FEC stays `.off` and
+emits zero `0x43` packets.
 
 **Tile records**, repeated until the datagram ends:
 
@@ -356,6 +389,8 @@ switch so the first packet can be lost. At 10 ms per packet the ID costs
 | 0x1D | HOST_NOTICE | H→V | code u8 (`HostNotice`: 0 none, 1 the host's session is off the screen, 2 the host's screen is locked). Sent on a change, and at the handshake while one is in force. Viewers ignore codes they don't know |
 | 0x1E | VIEWER_BYE | V→H | reason u8 (`ViewerBye`: 1 its user disconnected or closed the window, 2 its user quit, 3 nothing from the host, redialing, 4 the session failed at the viewer, redialing). The control stream's last message: the viewer then ends the stream and gives the host 1 s to hang up before closing (a quitting Viewer waits that long). Hosts treat codes they don't know as no goodbye |
 | 0x1F | HOST_DISPLAY | H→V | width u16, height u16: the pixel size of the display the host shares, its current mode's. Sent at the handshake and on a change, only to a viewer whose HELLO_OK carries `hostDisplaySize` (§3.8), never in single-window mode. The viewer shows it beside its picture's size where they differ (Scale Down, a halved capture). Display only |
+| 0x20 | AUDIO_CONFIG | V→H | bitrateBPS u32 (`0` = layout default, else clamped to layout bounds), frameDuration u8 (`0` = 10 ms, `1` = 5 ms), fecMode u8 (`0` = automatic, `1` = off, `2` = on), reserved u16 (`0`). Fixed 8 B. Sent at handshake and on live Viewer menu changes only when `audioEnhanced` (§3.8) is negotiated; preserved across in-session geometry rebuilds |
+| 0x21 | AUDIO_FEEDBACK | V→H | generation u16, lossPermille u16 (pre-FEC true network loss), unrecoveredPermille u16 (post-FEC concealments), jitterUS u32, playoutDelayUS u32. Fixed 14 B. Sent only while audio is actively playing (2 Hz steady, 100 ms fast trigger on loss; zero idle traffic, INV-10) when `audioEnhanced` (§3.8) is negotiated |
 | 0x60 | DISPLAY_LIST | H→V | count u8, then each display: id u32, name (varint length + UTF-8), x i32, y i32 (global points), width u16, height u16 (points), pixelsPerPoint×100 u16, rotation u16 (degrees), flags u8 (1 main, 2 shown now), thumbFormat u8 (as WINDOW_LIST's, ≤ 2), thumbWidth u16, thumbHeight u16, thumb (varint length + bytes). Sent on DISPLAY_SELECT 0 and again when displays change, to a viewer that asked (§4.10 display choice) |
 | 0x61 | DISPLAY_SELECT | V→H | displayID u32 (0 = send DISPLAY_LIST), placePointer u8 (0/1), pointerX i32, pointerY i32 (global points). Share that display, in session; with placePointer, put the pointer there, clamped inside it. Only to a host whose HELLO carries `displayList` (§3.8) |
 | 0x62 | DISPLAY_SELECTED | H→V | requestedID u32, status u8 (0 ok, 1 not offered, 2 not now, 3 failed; 255 is the viewer's own "connection lost", never sent), displayID u32 (now shared; on a refusal the one still shared), x i32, y i32, width u16, height u16 (its place, points), pictureWidth u16, pictureHeight u16 (the picture sent, pixels), pointerPlaced u8, pointerX i32, pointerY i32. The answer to each DISPLAY_SELECT but 0, once the new session runs |
@@ -445,7 +480,8 @@ byte t/8, LSB first. Missing trailing bytes count as 0.
 | 18 | color10Bit | 10-bit `PixelFormat.rgb10a2` (`pixfmt = 2`, `'l10r'`) lossless tiles and 10-bit HEVC (`Main10` / `P010`) video (§3.2, §4.6). Requires `colorP3` |
 | 19 | colorHDR | Display P3 PQ HDR/EDR (`CGColorSpace.displayP3_PQ`, ST 2084, 203-nit SDR white) over `pixfmt = 2` and HEVC Main10 PQ (§3.2, §4.6, §5). Requires `colorP3` and `color10Bit` |
 | 20 | audioOpus51 | Opus Multistream 5.1 surround, codec ID 2, RFC 7845 Mapping Family 1 (4 streams / 2 coupled: `(FL, FR)`, `(RL, RR)`, `FC`, `LFE`), 48 kHz, one 10 ms frame per packet |
-| 21 | audioOpus71 | Opus Multistream 7.1 surround, codec ID 3, RFC 7845 Mapping Family 1 (5 streams / 3 coupled: `(FL, FR)`, `(SL, SR)`, `(RL, RR)`, `FC`, `LFE`), 48 kHz, one 10 ms frame per packet |
+| 21 | audioOpus71 | Opus Multistream 7.1 surround, codec ID 3, RFC 7845 Mapping Family 1 (5 streams / 3 coupled: `(FL, FR)`, `(SL, SR)`, `(RL, RR)`, `FC`, `LFE`), 48 kHz, one 10 ms (or 5 ms with `audioEnhanced`) frame per packet |
+| 22 | audioEnhanced | Enhanced audio pipeline: `0x42` extended audio datagrams (5 ms packet option + Host capture timestamps), `0x43` strided XOR FEC parity datagrams, and `0x20 AUDIO_CONFIG` / `0x21 AUDIO_FEEDBACK` control TLVs. Both peers must advertise it; legacy peers stay on `0x41` (§12) |
 | 31 | displayList | the host lists its displays and shares the one the viewer picks (DISPLAY_LIST, DISPLAY_SELECT, §4.10). Only the host's bit matters. Bit 31 and types 0x60–0x62 are Duo Desktop's (github.com/Stratechery/duo-desktop), taken as its builds send them |
 
 **Color negotiation (`ColorMode`, `ColorPreference`).** Both peers compute the
@@ -470,7 +506,12 @@ The Host chooses the highest common codec in preference order (`7.1 > 5.1 > 2.0`
 and can switch within the intersection (for example, stepping down to stereo on
 a new `generation`) without another handshake. `HostShareServer.preferredAudioCodec`
 can request a codec ID during a session. An unavailable ID leaves selection
-in Host preference order. Peers without a common codec continue silently.
+in Host preference order. When both peers advertise `audioEnhanced`, the Viewer
+also sends `AUDIO_CONFIG` (`0x20`) specifying its `AudioBitratePreset` (`Low`,
+`Balanced`, `High`, or `Studio` — scaled per Stereo / 5.1 / 7.1 and resolved
+against the actually negotiated layout if the Host cannot supply surround),
+frame duration (`10 ms` default or `5 ms` Low Latency), and `AudioFECMode`
+(`Automatic` default, `Off`, `On`). Peers without a common codec continue silently.
 A geometry request alone never starts audio.
 
 **Enums:**
@@ -609,29 +650,52 @@ Host audio capture has two paths:
   change intact) and hides `GlassActAudio.driver`.
 
 On its own serial queue, `SystemAudioEncoder` groups planar or interleaved
-N-channel PCM into blocks of the selected size. Opus is the codec family:
-- **Stereo (`AudioCodec.opus`, ID 1):** 480 frames/ch (10 ms) at 96 kbit/s CVBR
-  via `RustOpusEncoder` (`rust/opus`, `RESTRICTED_LOWDELAY`, 2.5 ms lookahead),
-  decoded by `RustOpusDecoder` (full SILK + Hybrid + CELT + PLC for §12
-  compatibility with older Hosts, zero AudioToolbox dependency).
+N-channel PCM into blocks of the selected size (`480` frames = 10 ms default, or
+optional `240` frames = 5 ms Low Latency when `audioEnhanced` is negotiated,
+cutting packetization + framing + 2.5 ms CELT lookahead from 12.5 ms to 7.5 ms).
+Both capture backends attach Host monotonic capture timestamps (`capture_ts_us`
+on `0x42`): ScreenCaptureKit converts `CMSampleBuffer` PTS via an anchored
+monotonic offset, and Core Audio Process Tap converts `AudioTimeStamp.mHostTime`
+via `MachTimebase.hostTicksToUS` into lock-free `AudioPCMRingBuffer` sample
+anchors. Opus is the codec family:
+- **Stereo (`AudioCodec.opus`, ID 1):** 48 kHz at 96 kbit/s default CVBR
+  (`AudioBitratePreset`: Low 64 / Balanced 96 / High 160 / Studio 256 kbit/s;
+  clamped `32–510 kbit/s`) via `RustOpusEncoder` (`rust/opus`,
+  `RESTRICTED_LOWDELAY`, 2.5 ms lookahead), decoded by `RustOpusDecoder` (full
+  SILK + Hybrid + CELT + PLC for §12 compatibility with older Hosts, zero
+  AudioToolbox dependency).
 - **5.1 & 7.1 Surround (`AudioCodec.opus51` ID 2, `AudioCodec.opus71` ID 3):**
-  480 frames/ch (10 ms) at 256 kbit/s (5.1) and 450 kbit/s (7.1) default CVBR
-  via `RustOpusMultistreamEncoder` / `RustOpusMultistreamDecoder` (RFC 7845
+  48 kHz at 256 kbit/s (5.1: Low 192 / Balanced 256 / High 384 / Studio 512,
+  clamped `128–512 kbit/s`) and 450 kbit/s (7.1: Low 320 / Balanced 450 /
+  High 512 / Studio 640, clamped `192–640 kbit/s`) default CVBR via
+  `RustOpusMultistreamEncoder` / `RustOpusMultistreamDecoder` (RFC 7845
   Mapping Family 1 with self-delimiting substreams `0..N-2` + regular final
   substream, dedicated Narrowband LFE dynalloc coding on bands 0–1, and native
   platform channel mappings so Core Audio, PipeWire, and WASAPI emit identical
-  wire streams without an extra swizzle). Both encoders expose live
-  `setBitrate(_:)` for future user-adjustable or adaptive audio bitrates without
-  wire changes (packets stay within the 1,190-byte `AudioDatagram` ceiling).
+  wire streams without an extra swizzle). Both encoders apply live
+  `AUDIO_CONFIG` `setBitrate(_:)` with zero glitches and swap 10 ms ↔ 5 ms on a
+  new `generation`, keeping every packet inside the 1,180-byte `0x42` ceiling.
+
+**Adaptive strided XOR FEC (`AdaptiveAudioFECController` + `AudioFECEncoder`):**
+when `audioEnhanced` is negotiated and `fecMode == .automatic` (the default),
+FEC starts `.off` (**0 % bandwidth, packet, and latency tax on clean LAN**). On
+`AUDIO_FEEDBACK` loss, the controller fast-attacks through `.light` (`K=4, S=1`
+at 5 ms = 25 %; `K=3, S=1` at 10 ms = 33 %), `.burst` (`K=2, S=2` = 50 %,
+recovering isolated drops and 2-packet consecutive bursts), and `.heavy`
+(`K=1, S=1` delayed copy = 100 % under sustained ≥ 12 % loss), never jumping
+`.off → .heavy` on a single short-window trigger, and steps down one tier every
+5 s once loss falls below the active tier. Both encoder and decoder run with
+zero steady-state heap allocations (`INV-7`).
 
 Silence gating uses hysteresis across all channels: capture wakes when
 any channel exceeds 1/4096 (-72.2 dBFS, ignoring 16-bit dither and app
 noise floors) and holds while active above 1/8192 (-78.3 dBFS). Opus
-continues encoding for a 200 ms hangover (20 quiet blocks, which drains
-lookahead and shrinks under VBR to 3-byte stereo / 15-byte 5.1 / 19-byte 7.1
-silence frames after ~20 ms) so brief speech or music pauses stay continuous
-without resetting the codec, then resets and emits zero packets during
-sustained silence (INV-10). The screen trace recorder continues to store pixels only.
+continues encoding for a 200 ms hangover (20 quiet blocks at 10 ms, 40 at 5 ms,
+which drains lookahead and shrinks under VBR to 3-byte stereo / 15-byte 5.1 /
+19-byte 7.1 silence frames after ~20 ms) so brief speech or music pauses stay
+continuous without resetting the codec, then resets and emits zero packets
+during sustained silence (INV-10). The screen trace recorder continues to store
+pixels only.
 
 **When the Host captures.** The listener runs from launch (once the identity
 and Screen Recording are there) until the Host quits; there is no sharing
@@ -1792,34 +1856,61 @@ and Host lock notices stop output and preserve the generation cutoff.
 If the Mac unlocks or returns to the console during a geometry rebuild,
 the Host clears the previous notice after the final HELLO_OK.
 
-`SystemAudioPlayout` holds eight fixed slots
-on a separate playback queue. The selected codec bounds their size and
-checks each packet before it can change playout state. The first arrival
-anchors a local 20 ms startup delay. Deadlines advance by the selected
-frame count, carrying fractional microseconds across packets. A packet
-can overtake its predecessor, including at startup. Duplicates and late
-arrivals are discarded. A stall spanning eight packets (80 ms for Opus)
-or a jump beyond the window discards the backlog. Resetting a run also
-clears decoder history.
+`SystemAudioPlayout` runs an adaptive 16-slot jitter buffer on a dedicated
+playback queue (retaining a fixed-delay 8-slot mode for legacy unit tests and
+A/B benchmarks). The selected codec bounds slot size and checks each packet
+before it can change playout state. On a clean LAN, the opening playout target
+starts at **8 ms** for 10 ms packets and **5 ms** for 5 ms packets (vs. the
+legacy fixed 20 ms), expanding smoothly up to 60 ms / 50 ms on arrival-lateness
+jitter (`peakJitterUS` above a sliding minimum-transit baseline), active FEC
+recovery span (`fecLookaheadUS`), or shared A/V sync alignment
+(`avSyncExtraDelayUS`). Excess depth sheds instantaneously without clicks on
+quiet frames (`< -40 dBFS`), and during continuous loud audio `AudioTimeScaler`
+applies click-free ±0.2 % (`±1` PCM frame per 10 ms, endpoint-preserving linear
+micro-resampling) while `nudgeDeadline(byFrames:)` keeps the timer phase-locked
+to Core Audio's DAC clock (also tracking long-term Host/Viewer crystal drift).
+When `0x43` parity packets arrive, zero-allocation `AudioFECRecoverer` (16-slot
+media ring + 8-slot parity ring with timestamp extrapolation and cascaded
+recovery) reconstructs lost media payloads before their playout deadline. A
+64-packet direct-arrival bitmap audits true pre-FEC network loss 40 ms behind
+`highestDirectSeq` (past packet reordering) so `AUDIO_FEEDBACK` (`0x21`, 2 Hz
+active + 100 ms fast loss trigger, 0 idle) never falsely escalates FEC on
+reordered packets and holds FEC cleanly while network loss persists.
+
+**Shared A/V sync (`AVSyncClock` + `ClockOffsetEstimator`):** both video region
+frames (`VideoMessage.frame.captureUS`) and enhanced `0x42` audio datagrams
+(`capture_ts_us`) carry timestamps from the Host's monotonic clock. Comparing
+`L_a = audioPlayoutUS - audioCaptureUS` (including queued PCM, HAL output
+latency, and 2.5 ms Opus lookahead) against `L_v = videoPresentedUS - videoCaptureUS`
+cancels any cross-machine clock offset identically (`L_a - L_v = D_audio - D_video`).
+Interactive video is **never** delayed (`INV-4`); only while video regions are
+actively presenting (within 500 ms of the last presented frame) does
+`AVSyncClock` gently add up to 50 ms of audio playout delay when audio leads
+video past an 8 ms deadband, returning immediately to minimum LAN audio latency
+during static desktop work. `ViewerEngine`'s telemetry `ClockOffsetEstimator`
+uses sliding 30 s minimum buckets rather than an all-time minimum so multi-hour
+sessions track crystal drift accurately.
 
 The Opus decoders (`RustOpusDecoder` for 2.0 and `RustOpusMultistreamDecoder`
-for 5.1/7.1 via `rust/opus`) accept one 10 ms frame per packet across all RFC
-6716 / RFC 7845 modes (SILK, Hybrid, and CELT;
+for 5.1/7.1 via `rust/opus`) accept one 10 ms or 5 ms frame per packet across
+all RFC 6716 / RFC 7845 modes (SILK, Hybrid, and CELT;
 [RFC 6716 §3.1 and §3.2.2](https://www.rfc-editor.org/rfc/rfc6716.html#section-3.1),
 [RFC 7845 §5.1](https://www.rfc-editor.org/rfc/rfc7845.html#section-5.1)).
 A missing packet invokes in-house Opus loss concealment per substream (SILK
 pitch/LPC + CNG or CELT pitch/LPC + comfort-noise PLC). After three consecutive
-losses, playback waits for fresh audio. `SystemAudioOutput` feeds an
-`AVAudioSourceNode` in `AVAudioEngine` (`2ch`, `kAudioChannelLayoutTag_MPEG_5_1_A`,
+losses (six at 5 ms), playback waits for fresh audio. `SystemAudioOutput` feeds
+an `AVAudioSourceNode` in `AVAudioEngine` (`2ch`, `kAudioChannelLayoutTag_MPEG_5_1_A`,
 or `kAudioChannelLayoutTag_MPEG_7_1_C`, letting Core Audio route natively to
-multichannel/Spatial Audio hardware or downmix to stereo)
-from a fixed ring of at most three N-channel blocks. Each render pulls the
-requested frames and zero-fills any shortfall. Offline tests render through
-the mixer without a physical output device. A one-shot timer drives decode
-deadlines; after playout goes silent it keeps `AVAudioEngine` warm
-(rendering silent zero buffers) for 5 s so short sounds and pauses avoid
-cold-starting the audio HAL, then stops the output during sustained idle.
-Explicit pause, lock, rebuild or teardown stops output immediately.
+multichannel/Spatial Audio hardware or downmix to stereo) from a wrap-capable
+30 ms (`1,440`-frame) N-channel ring that absorbs 480-frame, 240-frame, and
+±1-frame micro-scaled blocks seamlessly without restarting `AVAudioEngine`
+(rebuilding only on channel count changes). Each render pulls the requested
+frames and zero-fills any shortfall. Offline tests render through the mixer
+without a physical output device. A one-shot timer drives decode deadlines;
+after playout goes silent it keeps `AVAudioEngine` warm (rendering silent zero
+buffers) for 5 s so short sounds and pauses avoid cold-starting the audio HAL,
+then stops the output during sustained idle. Explicit pause, lock, rebuild or
+teardown stops output immediately.
 
 **ACK generation:** per-batch receive bitmaps, at the cadence in §3.5.
 
@@ -1923,7 +2014,8 @@ protocol GlassActTransport: AnyObject {
 delivery for custom transports. The built-in path carries the original
 monotonic enqueue time across XPC and bypasses the Swift tile pacer.
 The Rust scheduler serves control first, audio second, then video and
-tiles. A separate three-packet audio queue drops its oldest entry on
+tiles. A separate eight-packet audio queue (`AUDIO_QUEUE = 8`, sizing for 5 ms
+packetization plus adaptive FEC bursts) drops its oldest entry on
 overflow. Packets expire after 20 ms including IPC time. Audio respects
 the congestion window and control reserve even on a probe. Revoking media
 discards queued audio.

@@ -30,6 +30,14 @@ public final class ViewerSession: @unchecked Sendable {
         public var systemAudio: Bool
         /// Maximum audio channel layout advertised to the Host (§3.8). Defaults to `.stereo`.
         public var audioChannelLayout: AudioChannelLayout
+        /// User-selected Opus bitrate preset (scaled to negotiated channel layout).
+        public var audioBitratePreset: AudioBitratePreset
+        /// Preferred Opus packet frame duration (10 ms standard or 5 ms low-latency).
+        public var audioFrameDuration: AudioFrameDuration
+        /// Adaptive audio FEC mode (`.automatic` = 0 % tax on clean LAN).
+        public var audioFECMode: AudioFECMode
+        /// Optional explicit bitrate override in bits/sec (`0` uses `audioBitratePreset`).
+        public var audioBitrateOverrideBPS: UInt32
         /// What video is decoded with and offered (§4.6): HEVC, and AV1 when
         /// the user opted in. The Host prefers AV1 whenever it's offered. The
         /// apps pass `ViewerVideoDecoders.glassAct(av1:)` (GlassActAV1Decode),
@@ -48,6 +56,10 @@ public final class ViewerSession: @unchecked Sendable {
 
         public init(cursorMetadata: Bool = true, video: Bool = true, systemAudio: Bool = false,
                     audioChannelLayout: AudioChannelLayout = .stereo,
+                    audioBitratePreset: AudioBitratePreset = .balanced,
+                    audioFrameDuration: AudioFrameDuration = .ms10,
+                    audioFECMode: AudioFECMode = .automatic,
+                    audioBitrateOverrideBPS: UInt32 = 0,
                     videoDecoders: ViewerVideoDecoders = .videoToolbox(av1: false),
                     deviceName: String = ViewerSession.computerName,
                     requestedColorCaps: UInt32 = 0) {
@@ -55,9 +67,21 @@ public final class ViewerSession: @unchecked Sendable {
             self.video = video
             self.systemAudio = systemAudio
             self.audioChannelLayout = audioChannelLayout
+            self.audioBitratePreset = audioBitratePreset
+            self.audioFrameDuration = audioFrameDuration
+            self.audioFECMode = audioFECMode
+            self.audioBitrateOverrideBPS = audioBitrateOverrideBPS
             self.videoDecoders = videoDecoders
             self.deviceName = deviceName
             self.requestedColorCaps = requestedColorCaps
+        }
+
+        package var resolvedAudioConfig: AudioConfig {
+            AudioConfig(
+                bitrateBPS: audioBitrateOverrideBPS,
+                frameDuration: audioFrameDuration,
+                fecMode: audioFECMode
+            )
         }
     }
 
@@ -73,6 +97,9 @@ public final class ViewerSession: @unchecked Sendable {
 
     public let queue: DispatchQueue
     public let engine: ViewerEngine
+    /// Shared A/V sync clock aligning audio playout onto active video presentation without stalling video.
+    public let avSyncClock = AVSyncClock()
+    private let audioPlayer: SystemAudioPlayer?
 
     /// Status lines for logs and UI. Called on `queue` or main.
     public var onStatus: @Sendable (String) -> Void = { _ in }
@@ -192,8 +219,30 @@ public final class ViewerSession: @unchecked Sendable {
         engine.deviceName = options.deviceName
         engine.requestedColorCaps = options.requestedColorCaps
         if options.systemAudio {
-            SystemAudioPlayer(channelLayout: options.audioChannelLayout).attach(to: engine)
+            let player = SystemAudioPlayer(
+                channelLayout: options.audioChannelLayout,
+                initialConfig: options.resolvedAudioConfig,
+                initialBitratePreset: options.audioBitratePreset,
+                adaptive: true,
+                avSyncClock: avSyncClock
+            )
+            player.attach(to: engine, engineQueue: queue)
+            audioPlayer = player
+        } else {
+            audioPlayer = nil
         }
+    }
+
+    /// Sends live `AUDIO_CONFIG` (`0x20`) to the Host without reconnecting.
+    public func sendAudioConfig(_ config: AudioConfig) {
+        queue.async { [engine] in
+            engine.sendAudioConfig(config)
+        }
+    }
+
+    /// Snapshot of active audio playout & FEC telemetry (`nil` if audio is disabled or inactive).
+    public func audioTelemetry() -> AudioSessionTelemetry? {
+        audioPlayer?.telemetrySnapshot()
     }
 
     /// The short code both screens show for this host/viewer pair, once the

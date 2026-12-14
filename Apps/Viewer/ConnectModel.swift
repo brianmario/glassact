@@ -432,6 +432,18 @@ final class ViewerSettings {
         didSet { UserDefaults.standard.set(audioChannelLayout, forKey: Self.audioChannelsKey) }
     }
 
+    private static let audioBitrateKey = "glassact.viewer.audioBitratePreset"
+    /// 0 = Balanced (default), 1 = Low, 2 = High, 3 = Studio (`AudioBitratePreset.rawValue`).
+    var audioBitratePreset: Int = UserDefaults.standard.integer(forKey: ViewerSettings.audioBitrateKey) {
+        didSet { UserDefaults.standard.set(audioBitratePreset, forKey: Self.audioBitrateKey) }
+    }
+
+    private static let audioFrameDurationKey = "glassact.viewer.audioFrameDuration"
+    /// 0 = Standard 10 ms (default), 1 = Low Latency 5 ms (`AudioFrameDuration.rawValue`).
+    var audioFrameDuration: Int = UserDefaults.standard.integer(forKey: ViewerSettings.audioFrameDurationKey) {
+        didSet { UserDefaults.standard.set(audioFrameDuration, forKey: Self.audioFrameDurationKey) }
+    }
+
     private static let fullScreenReshapeKey = "glassact.viewer.fullScreenReshapesHost"
     /// In full screen, ask the host to take this screen's shape (default for new connections).
     var fullScreenReshapesHost: Bool = UserDefaults.standard.bool(forKey: ViewerSettings.fullScreenReshapeKey) {
@@ -470,6 +482,8 @@ final class ViewerSettings {
             videoAV1: videoAV1,
             colorPreference: colorPreference,
             audioChannelLayout: audioChannelLayout,
+            audioBitratePreset: audioBitratePreset,
+            audioFrameDuration: audioFrameDuration,
             fullScreenReshapesHost: fullScreenReshapesHost,
             sendSystemShortcuts: sendSystemShortcuts
         )

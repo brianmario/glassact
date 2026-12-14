@@ -87,9 +87,11 @@ public final class ViewerEngine: @unchecked Sendable {
 
     public private(set) var state: EngineState = .awaitingHello
     public private(set) var stats = ViewerStats()
-    /// Viewer-clock minus host-clock (µs), min-filtered over PINGs; nil until
+    /// Viewer-clock minus host-clock (µs), sliding-window min-filtered over PINGs
+    /// (30 s buckets so clock drift over multi-hour sessions stays tracked); nil until
     /// the first PING. Telemetry only (glass-to-glass across machines).
-    public private(set) var hostClockOffsetEstimateUS: Int64?
+    private var clockOffsetEstimator = ClockOffsetEstimator()
+    public var hostClockOffsetEstimateUS: Int64? { clockOffsetEstimator.estimateUS }
     /// Host caps from the last HELLO (e.g. WireCaps.windowList gates
     /// single-window mode on the viewer UI).
     public private(set) var hostCaps: UInt32 = 0
@@ -130,16 +132,47 @@ public final class ViewerEngine: @unchecked Sendable {
 
     /// Playback is opt-in. Headless engines have no device or audio offer.
     package var audioCapabilities: UInt32 = 0
+    package var initialAudioConfig: AudioConfig?
+    /// Optional bitrate preset resolved against the negotiated channel layout once `HELLO` settles
+    /// (used when `initialAudioConfig.bitrateBPS == 0` so e.g. 7.1→Stereo fallback gets Stereo's preset kbps).
+    package var initialAudioBitratePreset: AudioBitratePreset = .balanced
     package var onAudioPacket: ((AudioDatagram, Data, UInt32, UInt64) -> Void)?
+    package var onAudioWirePacket: ((AudioWirePacket, Data, UInt32, Bool, UInt64) -> Void)?
     package var onAudioReset: (() -> Void)?
     private var audioPaused = false
     private var audioBlocked = false
     private var commonAudio: UInt32 { WireCaps.commonAudio(audioCapabilities, hostCaps) }
+    package var commonAudioEnhanced: Bool { WireCaps.commonAudioEnhanced(audioCapabilities, hostCaps) }
+
+    /// Sends live `AUDIO_CONFIG` (`0x20`) to the Host when `WireCaps.audioEnhanced` is negotiated.
+    package func sendAudioConfig(_ config: AudioConfig) {
+        initialAudioConfig = config
+        guard state == .running, commonAudioEnhanced else { return }
+        sendControl(.audioConfig(
+            bitrateBPS: config.bitrateBPS,
+            frameDuration: config.frameDuration.wireCode,
+            fecMode: config.fecMode.wireCode
+        ))
+    }
+
+    /// Sends `AUDIO_FEEDBACK` (`0x21`) to the Host when `WireCaps.audioEnhanced` is negotiated.
+    package func sendAudioFeedback(_ feedback: AudioFeedback) {
+        guard state == .running, commonAudioEnhanced else { return }
+        sendControl(.audioFeedback(
+            generation: feedback.generation,
+            lossPermille: feedback.lossPermille,
+            unrecoveredPermille: feedback.unrecoveredPermille,
+            jitterUS: feedback.jitterUS,
+            playoutDelayUS: feedback.playoutDelayUS
+        ))
+    }
 
     package func stopAudio() {
         audioCapabilities = 0
+        initialAudioConfig = nil
         onAudioReset?()
         onAudioPacket = nil
+        onAudioWirePacket = nil
         onAudioReset = nil
     }
     /// The host ended the session on purpose (someone at the Mac disconnected
@@ -334,6 +367,8 @@ public final class ViewerEngine: @unchecked Sendable {
     /// allocation left per message is the Data the transport API takes.
     private let controlScratch: UnsafeMutableRawBufferPointer
     private var appliedCaptureTS = ContiguousArray<UInt64>()
+    /// Host capture timestamp (µs) of the newest video region frame applied since the last present.
+    private var latestAppliedVideoCaptureUS: UInt64 = 0
     // Components: values stored inline (no per-datagram ARC or indirection),
     // confined to this engine's queue like everything else here. Canvas,
     // tileSeq, stats and the control stream stay with the engine; components
@@ -595,14 +630,29 @@ public final class ViewerEngine: @unchecked Sendable {
                                       preferSharpness: policy.preferSharpness,
                                       preferSmoothness: policy.preferSmoothness)
                 }
+                if let audioCfg = initialAudioConfig, commonAudioEnhanced {
+                    let effectiveBPS: UInt32
+                    if audioCfg.bitrateBPS > 0 {
+                        effectiveBPS = audioCfg.bitrateBPS
+                    } else if initialAudioBitratePreset != .balanced,
+                              let negotiatedLayout = AudioChannelLayout.highestSupported(in: commonAudio) {
+                        effectiveBPS = initialAudioBitratePreset.bitrateBPS(for: negotiatedLayout)
+                    } else {
+                        effectiveBPS = 0
+                    }
+                    sendControl(.audioConfig(
+                        bitrateBPS: effectiveBPS,
+                        frameDuration: audioCfg.frameDuration.wireCode,
+                        fecMode: audioCfg.fecMode.wireCode
+                    ))
+                }
                 onColorModeChanged?(resolvedColor)
                 onRunning?(hostCaps)
             case let .ping(nonce, tUS):
                 // Cross-machine clock offset estimate for glass-to-glass
                 // telemetry: (viewer now − host send time) = offset + one-way
-                // delay; the minimum over samples is the tightest bound.
-                let offsetSample = Int64(bitPattern: nowUS) &- Int64(bitPattern: tUS)
-                hostClockOffsetEstimateUS = min(hostClockOffsetEstimateUS ?? offsetSample, offsetSample)
+                // delay; windowed minimum filters RTT spikes while tracking drift.
+                clockOffsetEstimator.recordSample(viewerUS: nowUS, hostUS: tUS)
                 sendFrame { ControlFrames.pong(nonce: nonce, tUS: tUS, recvTUS: nowUS, into: $0) }
             case let .scroll(frameSeq, x, y, width, height, dx, dy):
                 applyScroll(seq: frameSeq, x: Int(x), y: Int(y),
@@ -648,7 +698,7 @@ public final class ViewerEngine: @unchecked Sendable {
             case .helloOK, .ack, .pong, .scrollAck, .pauseHint, .keyframeAck, .deltaNack,
                  .resize, .input, .quality, .windowSelect, .viewerLog, .textInput, .agentState, .uiTreeRequest,
                  .viewerInfo, .syncRequest, .received, .viewerBye, .displaySelect, .displaySnapshotRequest,
-                 .unlockType:
+                 .unlockType, .audioConfig, .audioFeedback:
                 break // viewer-originated / not addressed to the viewer
             }
         }
@@ -852,8 +902,13 @@ public final class ViewerEngine: @unchecked Sendable {
             // Video-path glass-to-glass: the frame is on the overlay; feed the
             // capture_ts to the same telemetry the tile path uses (present
             // stamps the on-glass time and the app corrects the host offset).
-            if captureUS > 0 && appliedCaptureTS.count < 8192 {
-                appliedCaptureTS.append(captureUS)
+            if captureUS > 0 {
+                if appliedCaptureTS.count < 8192 {
+                    appliedCaptureTS.append(captureUS)
+                }
+                if captureUS > latestAppliedVideoCaptureUS {
+                    latestAppliedVideoCaptureUS = captureUS
+                }
             }
         }
         if !result.decoded {
@@ -982,6 +1037,7 @@ public final class ViewerEngine: @unchecked Sendable {
         }
         old?.deallocate()
         appliedCaptureTS.removeAll(keepingCapacity: true)
+        latestAppliedVideoCaptureUS = 0
         acks.reset()
         // NB: the video stream is reliable + ordered and spans the engine swap
         // continuously — do NOT reset videoDeframer here (that
@@ -1097,10 +1153,17 @@ public final class ViewerEngine: @unchecked Sendable {
         guard state == .running else { return }
         // A tile can also have reserved flags set. Require the complete
         // audio header, including the zero count, before diverting it.
-        if let audio = data.withUnsafeBytes({ AudioDatagram.parse($0) }) {
+        if let wireAudio = data.withUnsafeBytes({ AudioWirePacket.parse($0) }) {
             let codecs = commonAudio & WireCaps.audioCodecs
+            let enhanced = commonAudioEnhanced
             if codecs != 0 && !audioPaused && !audioBlocked {
-                onAudioPacket?(audio, data, codecs, nowUS)
+                if let onAudioWirePacket {
+                    if !wireAudio.isEnhanced || enhanced {
+                        onAudioWirePacket(wireAudio, data, codecs, enhanced, nowUS)
+                    }
+                } else if case let .legacy(audio) = wireAudio {
+                    onAudioPacket?(audio, data, codecs, nowUS)
+                }
             }
             return
         }
@@ -1325,6 +1388,7 @@ public final class ViewerEngine: @unchecked Sendable {
             | (requestHighRefresh ? hostCaps & WireCaps.highRefresh : 0)
             | ColorMode.negotiate(hostCaps: hostCaps, viewerCaps: requestedColorCaps).requiredCaps
             | commonAudio
+            | (commonAudioEnhanced ? WireCaps.audioEnhanced : 0)
             | videoCaps
             | WireCaps.hostDisplaySize
     }
@@ -1533,6 +1597,14 @@ public final class ViewerEngine: @unchecked Sendable {
         out.removeAll(keepingCapacity: true)
         out.append(contentsOf: appliedCaptureTS)
         appliedCaptureTS.removeAll(keepingCapacity: true)
+    }
+
+    /// Consumes the Host capture timestamp (µs) of the newest video region frame
+    /// applied since the last present (`0` if no video frame was applied).
+    public func takeLatestAppliedVideoCaptureUS() -> UInt64 {
+        let v = latestAppliedVideoCaptureUS
+        latestAppliedVideoCaptureUS = 0
+        return v
     }
 
     /// Changes on every canvas or overlay write — compare two reads to tell

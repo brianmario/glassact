@@ -158,4 +158,96 @@ import os
         }
         #expect(received.withLock { $0 } == [true, true])
     }
+
+    @Test func enhancedCaptureTimestampsLiveBitrate5msSwitchAndAdaptiveFEC() throws {
+        let capture = try #require(SystemAudioCapture(codecs: SystemAudioCodec.supported))
+        let source = ObjectIdentifier(NSObject.self)
+        let received = OSAllocatedUnfairLock(initialState: [(AudioWirePacket, Data)]())
+        capture.setSink(
+            codecs: WireCaps.audioOpus,
+            enhanced: true,
+            config: AudioConfig(bitrateBPS: 96_000, frameDuration: .ms10, fecMode: .automatic)
+        ) { data in
+            if let parsed = data.withUnsafeBytes({ AudioWirePacket.parse($0) }) {
+                received.withLock { $0.append((parsed, data)) }
+            }
+        }
+        capture.select(source, enabled: true)
+
+        // 1) Clean LAN: emits 0x42 with capture timestamps and ZERO 0x43 FEC packets.
+        let block10ms = try sample(frames: 480, offset: 48_000) // PTS = 1_000_000 µs
+        capture.queue.sync { capture.receive(block10ms, from: source) }
+        let firstBatch = received.withLock { $0 }
+        #expect(firstBatch.count == 1)
+        guard case let .extended(h0) = firstBatch[0].0 else {
+            Issue.record("expected 0x42 extended datagram")
+            return
+        }
+        #expect(h0.frameDuration == .ms10)
+        #expect(h0.captureTimestampUS == 1_000_000)
+
+        // 2) Live bitrate update does NOT bump generation (zero-glitch live setBitrate).
+        capture.applyConfig(AudioConfig(bitrateBPS: 256_000, frameDuration: .ms10, fecMode: .automatic))
+        let nextBlock = try sample(frames: 480, offset: 48_480)
+        capture.queue.sync { capture.receive(nextBlock, from: source) }
+        let secondBatch = received.withLock { $0 }
+        #expect(secondBatch.count == 2)
+        guard case let .extended(h1) = secondBatch[1].0 else {
+            Issue.record("expected 0x42 extended datagram")
+            return
+        }
+        #expect(h1.generation == h0.generation)
+        #expect(h1.sequence == h0.sequence + 1)
+
+        // 3) Switching 10 ms -> 5 ms bumps generation and emits two 5 ms packets per 480 samples.
+        capture.applyConfig(AudioConfig(bitrateBPS: 160_000, frameDuration: .ms5, fecMode: .automatic))
+        let blockFor5ms = try sample(frames: 480, offset: 48_960)
+        capture.queue.sync { capture.receive(blockFor5ms, from: source) }
+        let thirdBatch = received.withLock { $0 }
+        #expect(thirdBatch.count == 4) // +2 five-ms packets, still 0 FEC packets
+        guard case let .extended(h5a) = thirdBatch[2].0, case let .extended(h5b) = thirdBatch[3].0 else {
+            Issue.record("expected 5ms extended datagrams")
+            return
+        }
+        #expect(h5a.generation != h0.generation)
+        #expect(h5a.frameDuration == .ms5 && h5b.frameDuration == .ms5)
+        #expect(h5b.captureTimestampUS == h5a.captureTimestampUS + 5_000)
+
+        // 4) Viewer reports 5% loss -> adaptive FEC activates and emits 0x43 parity packets!
+        capture.applyFeedback(
+            AudioFeedback(generation: h5a.generation, lossPermille: 50, unrecoveredPermille: 50,
+                          jitterUS: 10_000, playoutDelayUS: 20_000),
+            nowUS: 2_000_000
+        )
+        for i in 0..<4 {
+            let buf = try sample(frames: 480, offset: 49_440 + i * 480)
+            capture.queue.sync { capture.receive(buf, from: source) }
+        }
+        let fecCount = received.withLock { packets in
+            packets.filter { if case .fec = $0.0 { return true }; return false }.count
+        }
+        #expect(fecCount >= 2, "expected adaptive FEC parity packets after 5% loss feedback")
+    }
+
+    @Test func ringBufferReconstructsExactHostCaptureTimestampsAcrossPartialDrains() {
+        let ring = AudioPCMRingBuffer(capacity: 256)
+        let channels = 6
+        let writeFrames = 20 // 120 floats
+        let input = [Float](repeating: 0.25, count: writeFrames * channels)
+        let startHostUS: UInt64 = 5_000_000
+        #expect(input.withUnsafeBufferPointer { buf in
+            ring.writeInterleaved(buf.baseAddress!, count: buf.count, hostTimeUS: startHostUS)
+        })
+
+        // Drain first 12 frames (250 µs), then remaining 8 frames -> timestamps advance by exact 250 µs.
+        var dst1 = [Float](repeating: 0, count: 12 * channels)
+        let r1 = dst1.withUnsafeMutableBufferPointer { ring.drainWithTimestamp(into: $0, channels: channels) }
+        #expect(r1.sampleCount == 12 * channels)
+        #expect(r1.captureTimestampUS == startHostUS)
+
+        var dst2 = [Float](repeating: 0, count: 12 * channels)
+        let r2 = dst2.withUnsafeMutableBufferPointer { ring.drainWithTimestamp(into: $0, channels: channels) }
+        #expect(r2.sampleCount == 8 * channels)
+        #expect(r2.captureTimestampUS == startHostUS + 250)
+    }
 }

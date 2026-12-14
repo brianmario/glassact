@@ -217,7 +217,8 @@ public final class CanvasPresenter {
                         case let .ready(drawable):
                             drawable.present()
                             self.recordPresent(blitUS: done - start, completedUS: done,
-                                               timestamps: renderer.captureTimestampsUS)
+                                               timestamps: renderer.captureTimestampsUS,
+                                               videoCaptureUS: renderer.latestVideoCaptureUS)
                         }
                     }
                 }
@@ -246,24 +247,30 @@ public final class CanvasPresenter {
         guard let frame else { return }
         currentSurface = frame.surface
         onFrame?(frame)
-        recordPresent(blitUS: frame.blitUS, completedUS: frame.completedUptimeUS, timestamps: frame.captureTimestampsUS)
+        recordPresent(blitUS: frame.blitUS, completedUS: frame.completedUptimeUS,
+                      timestamps: frame.captureTimestampsUS,
+                      videoCaptureUS: frame.latestVideoCaptureUS)
     }
 
-    private func recordPresent(blitUS: UInt64, completedUS: UInt64, timestamps: [UInt64]) {
+    private func recordPresent(blitUS: UInt64, completedUS: UInt64, timestamps: [UInt64], videoCaptureUS: UInt64 = 0) {
         if let controller {
+            let nowUS = MonotonicClock.nowUS
             let flippedUS = SurfacePresenter.uptimeUS()
             if let first = pendingFirstPicture {
                 pendingFirstPicture = nil
-                controller.logFirstPicture(first, presentedUS: MonotonicClock.nowUS)
+                controller.logFirstPicture(first, presentedUS: nowUS)
             }
             controller.recordPresent(
                 blitUS: blitUS,
                 flipDelayUS: flippedUS > completedUS ? flippedUS - completedUS : 0
             )
+            if videoCaptureUS > 0 {
+                controller.recordVideoPresent(captureUS: videoCaptureUS, presentedUS: nowUS)
+            }
             if !timestamps.isEmpty {
                 controller.recordGlassToGlass(
                     captureTimestampsUS: timestamps,
-                    presentedUS: MonotonicClock.nowUS
+                    presentedUS: nowUS
                 )
             }
         }

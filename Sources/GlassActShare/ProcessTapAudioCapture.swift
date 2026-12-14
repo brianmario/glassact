@@ -89,7 +89,12 @@ private let processTapIOProc: AudioDeviceIOProc = { _, _, inInputData, inInputTi
         ctx.ring.noteDiscontinuity()
     }
 
-    let frames = ctx.ring.writeAudioBufferList(inInputData, expectedChannels: ctx.channels)
+    let hostTimeValid = (inInputTime.pointee.mFlags.rawValue & AudioTimeStampFlags.hostTimeValid.rawValue) != 0
+    let hostTimeUS = hostTimeValid ? MachTimebase.hostTicksToUS(inInputTime.pointee.mHostTime) : 0
+
+    let frames = ctx.ring.writeAudioBufferList(
+        inInputData, expectedChannels: ctx.channels, hostTimeUS: hostTimeUS
+    )
     if frames > 0 {
         if sampleTimeValid {
             ctx.expectedNextSampleTime = sampleTime + Double(frames)
@@ -546,7 +551,7 @@ package final class VirtualAudioSessionController: @unchecked Sendable {
     ) {
         while true {
             let drained = consumerScratch.withUnsafeMutableBufferPointer { buf in
-                ringBuffer.drain(into: buf, channels: channels)
+                ringBuffer.drainWithTimestamp(into: buf, channels: channels)
             }
             if drained.sampleCount == 0 {
                 if drained.discontinuity {
@@ -554,6 +559,7 @@ package final class VirtualAudioSessionController: @unchecked Sendable {
                         UnsafeBufferPointer(start: nil, count: 0),
                         channels: channels,
                         discontinuity: true,
+                        captureUS: 0,
                         from: sourceID
                     )
                 }
@@ -565,6 +571,7 @@ package final class VirtualAudioSessionController: @unchecked Sendable {
                     slice,
                     channels: channels,
                     discontinuity: drained.discontinuity,
+                    captureUS: drained.captureTimestampUS,
                     from: sourceID
                 )
             }

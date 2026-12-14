@@ -85,6 +85,8 @@ enum HostXPCWire {
         case syncRequest = 23
         case received = 24
         case viewerBye = 25
+        case audioConfig = 26
+        case audioFeedback = 27
     }
 
     struct TransportStats: Equatable, Sendable {
@@ -567,6 +569,20 @@ enum HostXPCWire {
             xpc_dictionary_set_uint64(dict, "k", InboundControlKind.viewerBye.rawValue)
             xpc_dictionary_set_uint64(dict, "a", UInt64(reason))
 
+        case let .audioConfig(bitrateBPS, frameDuration, fecMode):
+            xpc_dictionary_set_uint64(dict, "k", InboundControlKind.audioConfig.rawValue)
+            xpc_dictionary_set_uint64(dict, "a", UInt64(bitrateBPS))
+            xpc_dictionary_set_uint64(dict, "b", UInt64(frameDuration))
+            xpc_dictionary_set_uint64(dict, "c", UInt64(fecMode))
+
+        case let .audioFeedback(generation, lossPermille, unrecoveredPermille, jitterUS, playoutDelayUS):
+            xpc_dictionary_set_uint64(dict, "k", InboundControlKind.audioFeedback.rawValue)
+            xpc_dictionary_set_uint64(dict, "a", UInt64(generation))
+            xpc_dictionary_set_uint64(dict, "b", UInt64(lossPermille))
+            xpc_dictionary_set_uint64(dict, "c", UInt64(unrecoveredPermille))
+            xpc_dictionary_set_uint64(dict, "d", UInt64(jitterUS))
+            xpc_dictionary_set_uint64(dict, "e", UInt64(playoutDelayUS))
+
         // Host-originated messages are strictly disallowed from Service → App.
         case .hello, .scroll, .cursorPos, .cursorImage, .windowList, .uiTree, .agentScope,
              .hostNotice, .hostDisplay, .displayList, .displaySelected, .displaySnapshot,
@@ -770,6 +786,32 @@ enum HostXPCWire {
             let reason = xpc_dictionary_get_uint64(dict, "a")
             guard reason <= UInt64(UInt8.max) else { return nil }
             return .viewerBye(reason: UInt8(reason))
+
+        case .audioConfig:
+            let bitrate = xpc_dictionary_get_uint64(dict, "a")
+            let duration = xpc_dictionary_get_uint64(dict, "b")
+            let fec = xpc_dictionary_get_uint64(dict, "c")
+            guard bitrate <= UInt64(UInt32.max),
+                  duration <= UInt64(UInt8.max),
+                  fec <= UInt64(UInt8.max)
+            else { return nil }
+            return .audioConfig(bitrateBPS: UInt32(bitrate), frameDuration: UInt8(duration), fecMode: UInt8(fec))
+
+        case .audioFeedback:
+            let gen = xpc_dictionary_get_uint64(dict, "a")
+            let loss = xpc_dictionary_get_uint64(dict, "b")
+            let unrec = xpc_dictionary_get_uint64(dict, "c")
+            let jitter = xpc_dictionary_get_uint64(dict, "d")
+            let delay = xpc_dictionary_get_uint64(dict, "e")
+            guard gen <= UInt64(UInt16.max),
+                  loss <= 1_000,
+                  unrec <= 1_000,
+                  jitter <= UInt64(UInt32.max),
+                  delay <= UInt64(UInt32.max)
+            else { return nil }
+            return .audioFeedback(generation: UInt16(gen), lossPermille: UInt16(loss),
+                                  unrecoveredPermille: UInt16(unrec),
+                                  jitterUS: UInt32(jitter), playoutDelayUS: UInt32(delay))
         }
     }
 

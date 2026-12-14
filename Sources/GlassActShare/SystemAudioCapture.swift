@@ -2,6 +2,7 @@ import AudioToolbox
 import CoreMedia
 import Foundation
 import GlassActCore
+import GlassActTransport
 import GlassActWire
 import ScreenCaptureKit
 
@@ -10,12 +11,23 @@ import ScreenCaptureKit
 /// Keep one output across stream replacements and reject superseded sources.
 final class SystemAudioCapture: NSObject, SCStreamOutput, @unchecked Sendable {
     typealias Sink = @Sendable (Data) -> Void
+    private struct EncoderKey: Hashable {
+        let codecID: UInt8
+        let frameDuration: AudioFrameDuration
+    }
+
     let queue = DispatchQueue(label: "glassact.host.audio", qos: .userInteractive)
 
     let capabilities: UInt32
-    private let choices: [(codec: SystemAudioCodec, encoder: SystemAudioEncoder)]
+    private let baseCodecs: [SystemAudioCodec]
+    private var encoderCache: [EncoderKey: (codec: SystemAudioCodec, encoder: SystemAudioEncoder)] = [:]
     private var current: (codec: SystemAudioCodec, encoder: SystemAudioEncoder)?
+    private var selectedBaseCodec: SystemAudioCodec?
+    private var enhancedMode = false
+    private var activeConfig = AudioConfig.default
     private var packetizer = SystemAudioPacketizer()
+    private var fecController = AdaptiveAudioFECController()
+    private let fecEncoder = AudioFECEncoder()
     private var source: ObjectIdentifier?
     private var sink: Sink?
     private var nextPTS: CMTime = .invalid
@@ -28,22 +40,103 @@ final class SystemAudioCapture: NSObject, SCStreamOutput, @unchecked Sendable {
     }
 
     init?(codecs: [SystemAudioCodec] = SystemAudioCodec.stereoSupported) {
-        choices = codecs.compactMap { codec in
-            SystemAudioEncoder(codec: codec).map { (codec, $0) }
+        var loadedBase: [SystemAudioCodec] = []
+        for codec in codecs {
+            if let encoder = SystemAudioEncoder(codec: codec) {
+                encoderCache[EncoderKey(codecID: codec.id, frameDuration: codec.frameDuration)] = (codec, encoder)
+                loadedBase.append(codec)
+            }
         }
-        guard !choices.isEmpty else { return nil }
-        capabilities = choices.reduce(WireCaps.systemAudio) { $0 | $1.codec.capability }
+        guard !loadedBase.isEmpty else { return nil }
+        baseCodecs = loadedBase
+        capabilities = loadedBase.reduce(WireCaps.systemAudio | WireCaps.audioEnhanced) { $0 | $1.capability }
         super.init()
     }
 
     /// Replace or revoke the destination. Discard even a partial input block
     /// so that two sessions can never share one packet.
-    func setSink(codecs: UInt32, _ sink: Sink?) {
+    func setSink(
+        codecs: UInt32,
+        enhanced: Bool = false,
+        config: AudioConfig = .default,
+        _ sink: Sink?
+    ) {
         queue.async { [self] in
             reset()
-            current = choices.first { codecs & $0.codec.capability != 0 }
+            enhancedMode = enhanced
+            activeConfig = config
+            selectedBaseCodec = baseCodecs.first { codecs & $0.capability != 0 }
             self.sink = sink
+            if let base = selectedBaseCodec {
+                let effectiveDuration: AudioFrameDuration = enhanced ? config.frameDuration : .ms10
+                current = resolvedEncoder(for: base, duration: effectiveDuration)
+                fecController.reset(frameDuration: current?.codec.frameDuration ?? .ms10)
+                fecController.setMode(config.fecMode, frameDuration: current?.codec.frameDuration ?? .ms10)
+                applyBitrateAndLossToCurrent()
+            } else {
+                current = nil
+                fecController.reset(frameDuration: .ms10)
+            }
         }
+    }
+
+    /// Applies live Viewer `AUDIO_CONFIG` (`0x20`) without dropping the session.
+    /// Bitrate and FEC mode update in-place with zero audio glitch; switching
+    /// 10 ms ↔ 5 ms swaps encoders cleanly on a fresh packet generation.
+    func applyConfig(_ config: AudioConfig) {
+        queue.async { [self] in
+            let prevDuration = current?.codec.frameDuration
+            activeConfig = config
+            guard let base = selectedBaseCodec else { return }
+            let targetDuration: AudioFrameDuration = enhancedMode ? config.frameDuration : .ms10
+            if prevDuration != targetDuration || current == nil {
+                reset()
+                current = resolvedEncoder(for: base, duration: targetDuration)
+                fecController.setMode(config.fecMode, frameDuration: targetDuration)
+                applyBitrateAndLossToCurrent()
+            } else {
+                fecController.setMode(config.fecMode, frameDuration: targetDuration)
+                applyBitrateAndLossToCurrent()
+            }
+        }
+    }
+
+    /// Applies Viewer `AUDIO_FEEDBACK` (`0x21`) directly on the audio queue to drive
+    /// adaptive FEC (0 % tax on clean LAN, fast attack on loss, 5 s clean decay).
+    func applyFeedback(_ feedback: AudioFeedback, nowUS: UInt64 = MonotonicClock.nowUS) {
+        queue.async { [self] in
+            guard enhancedMode, let current else { return }
+            if fecController.update(feedback: feedback, frameDuration: current.codec.frameDuration, nowUS: nowUS) {
+                current.encoder.setPacketLossPercentage(fecController.recommendedPacketLossPercent)
+            }
+        }
+    }
+
+    private func resolvedEncoder(
+        for base: SystemAudioCodec,
+        duration: AudioFrameDuration
+    ) -> (codec: SystemAudioCodec, encoder: SystemAudioEncoder)? {
+        let key = EncoderKey(codecID: base.id, frameDuration: duration)
+        if let cached = encoderCache[key] { return cached }
+        let variant = base.withFrameDuration(duration)
+        guard let encoder = SystemAudioEncoder(codec: variant) else {
+            return encoderCache[EncoderKey(codecID: base.id, frameDuration: base.frameDuration)]
+        }
+        let entry = (variant, encoder)
+        encoderCache[key] = entry
+        return entry
+    }
+
+    private func applyBitrateAndLossToCurrent() {
+        guard let current else { return }
+        let targetBPS: UInt32
+        if activeConfig.bitrateBPS == 0 {
+            targetBPS = current.codec.defaultBitrate
+        } else {
+            targetBPS = AudioBitratePreset.clampBitrate(activeConfig.bitrateBPS, channels: current.codec.channels)
+        }
+        current.encoder.setBitrate(targetBPS)
+        current.encoder.setPacketLossPercentage(fecController.recommendedPacketLossPercent)
     }
 
     func select(_ stream: ObjectIdentifier, enabled: Bool) {
@@ -62,6 +155,39 @@ final class SystemAudioCapture: NSObject, SCStreamOutput, @unchecked Sendable {
     private func reset() {
         nextPTS = .invalid
         current?.encoder.reset()
+        fecEncoder.reset()
+    }
+
+    private func emitEncodedPacket(
+        _ bytes: UnsafeRawBufferPointer,
+        first: Bool,
+        codec: SystemAudioCodec,
+        captureUS: UInt64,
+        sink: Sink
+    ) {
+        if first {
+            fecEncoder.reset()
+        }
+        guard let data = packetizer.packet(
+            bytes, codec: codec, first: first, enhanced: enhancedMode, captureTimestampUS: captureUS
+        ) else { return }
+        sink(data)
+
+        // Adaptive audio FEC: 0 % overhead on clean LAN (`profile == .off`).
+        if enhancedMode, fecController.profile.isActive {
+            fecEncoder.feedMedia(
+                sequence: packetizer.lastSequence,
+                generation: packetizer.lastGeneration,
+                codec: codec.id,
+                frameDuration: codec.frameDuration,
+                payload: bytes,
+                profile: fecController.profile
+            ) { fecHeader, parityBytes in
+                if let fecData = fecHeader.encode(parityBytes) {
+                    sink(fecData)
+                }
+            }
+        }
     }
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer,
@@ -75,6 +201,7 @@ final class SystemAudioCapture: NSObject, SCStreamOutput, @unchecked Sendable {
         _ samples: UnsafeBufferPointer<Float>,
         channels: Int,
         discontinuity: Bool,
+        captureUS: UInt64 = 0,
         from stream: ObjectIdentifier
     ) {
         guard source == stream, let current, let sink else { return }
@@ -90,8 +217,11 @@ final class SystemAudioCapture: NSObject, SCStreamOutput, @unchecked Sendable {
             reset()
             return
         }
-        current.encoder.pushInterleaved(samples) { bytes, first in
-            if let data = packetizer.packet(bytes, codec: current.codec, first: first) { sink(data) }
+        current.encoder.pushInterleaved(samples, captureUS: captureUS) { bytes, first in
+            emitEncodedPacket(
+                bytes, first: first, codec: current.codec,
+                captureUS: current.encoder.lastEmittedCaptureUS, sink: sink
+            )
         }
     }
 
@@ -112,6 +242,7 @@ final class SystemAudioCapture: NSObject, SCStreamOutput, @unchecked Sendable {
         let pts = sample.presentationTimeStamp
         if nextPTS.isNumeric && pts.isNumeric && abs((pts - nextPTS).seconds) > 0.001 { reset() }
         nextPTS = pts + CMTime(value: Int64(sample.numSamples), timescale: Int32(SystemAudioCodec.sampleRate))
+        let captureUS: UInt64 = pts.isNumeric && pts.seconds > 0 ? UInt64(pts.seconds * 1_000_000) : 0
         let planar = format.mFormatFlags & kAudioFormatFlagIsNonInterleaved != 0
         let stride = planar ? 1 : 2
         let count = sample.numSamples * stride
@@ -126,8 +257,11 @@ final class SystemAudioCapture: NSObject, SCStreamOutput, @unchecked Sendable {
             guard let left = plane(0) else { return false }
             let right = planar ? plane(1) : nil
             guard !planar || right != nil else { return false }
-            current.encoder.push(left, right: right) { bytes, first in
-                if let data = packetizer.packet(bytes, codec: current.codec, first: first) { sink(data) }
+            current.encoder.push(left, right: right, captureUS: captureUS) { bytes, first in
+                emitEncodedPacket(
+                    bytes, first: first, codec: current.codec,
+                    captureUS: current.encoder.lastEmittedCaptureUS, sink: sink
+                )
             }
             return true
         }

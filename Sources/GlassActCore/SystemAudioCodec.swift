@@ -1,3 +1,5 @@
+package import GlassActWire
+
 /// A codec supplies both factories, its packet constraints, channel count, and
 /// the number of PCM frames per channel in a packet. Only a local implementation
 /// can set these bounds. Each factory creates independent, queue-confined state.
@@ -9,6 +11,8 @@ package struct SystemAudioCodec: Sendable {
     package let frames: Int
     package let defaultBitrate: UInt32
     package var samples: Int { frames * channels }
+    package var frameDuration: AudioFrameDuration { frames == 240 ? .ms5 : .ms10 }
+    package var framePeriodUS: UInt64 { UInt64(frames) * 1_000_000 / UInt64(Self.sampleRate) }
     let maxPacketBytes: Int
     package let trailingPackets: Int
     let validate: @Sendable (UnsafeRawBufferPointer) -> Bool
@@ -49,6 +53,9 @@ protocol AudioPacketEncoder: AnyObject {
     /// Adjust target bitrate in bits/sec live without resetting codec state.
     @discardableResult
     func setBitrate(_ bitrateBPS: UInt32) -> Bool
+    /// Inform encoder of expected packet loss percentage (0...100) for PLC resilience.
+    @discardableResult
+    func setPacketLossPercentage(_ percent: UInt32) -> Bool
     /// Encode one interleaved Float32 block. Return the byte count, zero on failure.
     func encode(_ pcm: UnsafeBufferPointer<Float>, into packet: UnsafeMutableRawBufferPointer) -> Int
 }
@@ -56,6 +63,8 @@ protocol AudioPacketEncoder: AnyObject {
 extension AudioPacketEncoder {
     @discardableResult
     func setBitrate(_ bitrateBPS: UInt32) -> Bool { false }
+    @discardableResult
+    func setPacketLossPercentage(_ percent: UInt32) -> Bool { false }
 }
 
 protocol AudioPacketDecoder: AnyObject {
@@ -81,6 +90,10 @@ package final class SystemAudioEncoder {
     private var peak: Float = 0
     private var active = false
     private var trailing = 0
+    private var blockCaptureUS: UInt64 = 0
+    /// Host monotonic capture timestamp (µs) of sample 0 of the most recently emitted block
+    /// (`0` when the caller supplied no timestamp). Valid inside and immediately after `emit`.
+    package private(set) var lastEmittedCaptureUS: UInt64 = 0
 
     package init?(codec: SystemAudioCodec) {
         guard codec.channels >= 1, let encoder = codec.makeEncoder() else { return nil }
@@ -96,6 +109,8 @@ package final class SystemAudioEncoder {
         peak = 0
         active = false
         trailing = 0
+        blockCaptureUS = 0
+        lastEmittedCaptureUS = 0
     }
 
     /// Adjusts the underlying encoder bitrate live (bits/sec) without resetting state.
@@ -104,14 +119,25 @@ package final class SystemAudioEncoder {
         encoder.setBitrate(bitrateBPS)
     }
 
+    /// Updates expected packet loss percentage (`0...100`) live for CELT PLC resilience.
+    @discardableResult
+    package func setPacketLossPercentage(_ percent: UInt32) -> Bool {
+        encoder.setPacketLossPercentage(percent)
+    }
+
     /// Supply interleaved stereo or two equal-length planes (for 2-channel codecs).
     /// The Bool marks the first packet after startup, a reset or a stretch of silence.
     package func push(_ samples: UnsafeBufferPointer<Float>, right: UnsafeBufferPointer<Float>? = nil,
+                      captureUS: UInt64 = 0,
                       emit: (UnsafeRawBufferPointer, Bool) -> Void) {
         guard codec.channels == 2,
               right.map({ $0.count == samples.count }) ?? samples.count.isMultiple(of: 2) else { return }
         let stride = right == nil ? 2 : 1
+        let rate = UInt64(SystemAudioCodec.sampleRate)
         for i in 0..<(samples.count / stride) {
+            if filled == 0 {
+                blockCaptureUS = captureUS > 0 ? captureUS &+ UInt64(i) * 1_000_000 / rate : 0
+            }
             let l = samples[i * stride]
             let r = right?[i] ?? samples[i * stride + 1]
             let lf = l.isFinite ? l : 0
@@ -130,11 +156,16 @@ package final class SystemAudioEncoder {
 
     /// Supply interleaved N-channel Float32 samples matching `codec.channels` (zero heap allocations).
     package func pushInterleaved(_ samples: UnsafeBufferPointer<Float>,
+                                 captureUS: UInt64 = 0,
                                  emit: (UnsafeRawBufferPointer, Bool) -> Void) {
         let ch = codec.channels
         guard ch >= 1, samples.count.isMultiple(of: ch) else { return }
         let frames = samples.count / ch
+        let rate = UInt64(SystemAudioCodec.sampleRate)
         for i in 0..<frames {
+            if filled == 0 {
+                blockCaptureUS = captureUS > 0 ? captureUS &+ UInt64(i) * 1_000_000 / rate : 0
+            }
             let base = i * ch
             for c in 0..<ch {
                 let s = samples[base + c]
@@ -153,12 +184,17 @@ package final class SystemAudioEncoder {
 
     /// Supply N equal-length planar Float32 buffers matching `codec.channels` (zero heap allocations).
     package func pushPlanar(_ planes: UnsafeBufferPointer<UnsafeBufferPointer<Float>>,
+                            captureUS: UInt64 = 0,
                             emit: (UnsafeRawBufferPointer, Bool) -> Void) {
         let ch = codec.channels
         guard planes.count == ch, let first = planes.first else { return }
         let frames = first.count
         for c in 1..<ch where planes[c].count != frames { return }
+        let rate = UInt64(SystemAudioCodec.sampleRate)
         for i in 0..<frames {
+            if filled == 0 {
+                blockCaptureUS = captureUS > 0 ? captureUS &+ UInt64(i) * 1_000_000 / rate : 0
+            }
             for c in 0..<ch {
                 let s = planes[c][i]
                 let f = s.isFinite ? s : 0
@@ -190,6 +226,7 @@ package final class SystemAudioEncoder {
             reset()
             return
         }
+        lastEmittedCaptureUS = blockCaptureUS
         packet.withUnsafeBytes { output in
             let bytes = UnsafeRawBufferPointer(rebasing: output[..<count])
             guard codec.accepts(bytes) else {

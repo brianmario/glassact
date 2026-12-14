@@ -27,6 +27,8 @@ public final class SurfacePresenter: @unchecked Sendable {
     public struct Frame: @unchecked Sendable {
         public let surface: IOSurface
         public let captureTimestampsUS: [UInt64]
+        /// Host capture timestamp (µs) of the newest video region frame included in this blit (`0` if tile-only).
+        public let latestVideoCaptureUS: UInt64
         /// How long the copy took, and when it finished (uptime µs) — the
         /// session log's blit cost and blit→flip delay.
         public let blitUS: UInt64
@@ -89,6 +91,7 @@ public final class SurfacePresenter: @unchecked Sendable {
               engine.colorMode == colorMode else { return nil }
         engine.drainDirtyTiles(into: &currentDirty)
         engine.drainAppliedCaptureTimestamps(into: &captureTimestamps)
+        let latestVideoCaptureUS = engine.takeLatestAppliedVideoCaptureUS()
         let fullBlit = !primed[back]
         guard fullBlit || !currentDirty.isEmpty || !previousDirty.isEmpty else { return nil }
         let startUS = Self.uptimeUS()
@@ -130,6 +133,7 @@ public final class SurfacePresenter: @unchecked Sendable {
         swap(&previousDirty, &currentDirty)
         let doneUS = Self.uptimeUS()
         let frame = Frame(surface: surface, captureTimestampsUS: captureTimestamps,
+                          latestVideoCaptureUS: latestVideoCaptureUS,
                           blitUS: doneUS - startUS, completedUptimeUS: doneUS)
         captureTimestamps.removeAll(keepingCapacity: true)
         return frame

@@ -191,7 +191,9 @@ extension RustOpusDecoder: AudioPacketDecoder {
     func decode(_ packet: UnsafeRawBufferPointer?, into pcm: UnsafeMutableBufferPointer<Float>) -> Bool {
         guard pcm.count == framesPerPacket * channels else { return false }
         if let packet {
-            guard SystemAudioCodec.opus.accepts(packet) else { return false }
+            guard SystemAudioCodec.acceptsOpusStereoPacket(packet, framesPerPacket: framesPerPacket) else {
+                return false
+            }
         } else if !hasDecoded {
             return false
         }

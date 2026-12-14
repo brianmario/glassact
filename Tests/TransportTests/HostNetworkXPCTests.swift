@@ -89,7 +89,7 @@ struct HostNetworkXPCUnitTests {
         #expect(HostHandshakeSigner.signServerTranscriptHash(Data(repeating: 0x11, count: 33), identity: identity) == nil)
     }
 
-    @Test("HostXPCWire round-trips all 25 Viewer→Host ControlMessage kinds and wipes unlock SecretBytes")
+    @Test("HostXPCWire round-trips all 27 Viewer→Host ControlMessage kinds and wipes unlock SecretBytes")
     func wireRoundTripsAllAllowedInboundControls() throws {
         let stats = HostXPCWire.TransportStats(
             videoDrainedBytes: 123_456,
@@ -128,6 +128,8 @@ struct HostNetworkXPCUnitTests {
             .syncRequest(region: 3, generation: 11),
             .received(bytes: 55_000_000, tUS: 123_456_789),
             .viewerBye(reason: ViewerBye.disconnected),
+            .audioConfig(bitrateBPS: 160_000, frameDuration: 1, fecMode: 0),
+            .audioFeedback(generation: 4, lossPermille: 50, unrecoveredPermille: 5, jitterUS: 3_500, playoutDelayUS: 10_000),
         ]
 
         for (index, original) in cases.enumerated() {

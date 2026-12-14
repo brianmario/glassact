@@ -172,9 +172,9 @@ import Testing
                 }
             }
         }
-        // Opening deadline anchored after the 150 ms output setup, so the first burst plays.
+        // Opening deadline anchored after the 150 ms output setup (+8 ms adaptive LAN floor for 10 ms Opus).
         let due = try #require(player.nextDeadlineForTesting())
-        #expect(due == 1_170_000)
+        #expect(due == 1_158_000)
         for step in 0..<3 {
             clock.store(due + UInt64(step) * 10_000, ordering: .sequentiallyConsistent)
             player.driveForTesting()
@@ -301,7 +301,7 @@ import Testing
             let viewer = ViewerEngine(transport: link.b)
             let player = SystemAudioPlayer(channelLayout: layout, useTimer: false) { _ in Probe() }
             player.attach(to: viewer)
-            #expect(viewer.audioCapabilities == (WireCaps.systemAudio | layout.allowedCapabilities))
+            #expect(viewer.audioCapabilities == (WireCaps.systemAudio | layout.allowedCapabilities | WireCaps.audioEnhanced))
             viewer.stopAudio()
         }
 
@@ -396,7 +396,178 @@ import Testing
         """
         let decoded = try JSONDecoder().decode(SavedHost.self, from: Data(legacyJSON.utf8))
         #expect(decoded.settings.audioChannelLayout == AudioChannelLayout.stereo.rawValue)
+        #expect(decoded.settings.audioBitratePreset == AudioBitratePreset.balanced.rawValue)
+        #expect(decoded.settings.audioFrameDuration == AudioFrameDuration.ms10.rawValue)
         #expect(decoded.hostSupportsSurround51 == nil)
         #expect(decoded.hostSupportsSurround71 == nil)
+    }
+
+    @Test func audioTimeScalerPreservesEndpointsAndSeamless10msTo5msOfflineRender() throws {
+        // Verify exact boundary continuity for ±1 frame linear micro-resampling across 2/6/8 channels.
+        let scaler = AudioTimeScaler()
+        for channels in [2, 6, 8] {
+            let frames = 480
+            var input = [Float](repeating: 0, count: frames * channels)
+            for i in 0..<frames {
+                for c in 0..<channels {
+                    input[i * channels + c] = Float(sin(Double(i) * 0.05 + Double(c)))
+                }
+            }
+            for delta in [-1, 0, 1] {
+                input.withUnsafeBufferPointer { buf in
+                    scaler.scale(buf, channels: channels, deltaFrames: delta) { out in
+                        let outFrames = frames + delta
+                        #expect(out.count == outFrames * channels)
+                        #expect(out.allSatisfy { $0.isFinite })
+                        for c in 0..<channels {
+                            #expect(out[c] == input[c])
+                            #expect(out[(outFrames - 1) * channels + c] == input[(frames - 1) * channels + c])
+                        }
+                    }
+                }
+            }
+        }
+
+        // Verify SystemAudioOutput accepts 10 ms (480), micro-scaled (479/481), and 5 ms (240)
+        // blocks seamlessly in the same offline AVAudioEngine without restarting.
+        let engine = AVAudioEngine()
+        let format = try #require(SystemAudioOutput.audioFormat(for: 2))
+        try engine.enableManualRenderingMode(.offline, format: format, maximumFrameCount: 480)
+        let output = try #require(SystemAudioOutput(codec: .opus, engine: engine))
+        defer { output.stop() }
+        let renderBuf = try #require(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 480))
+
+        for blockFrames in [480, 479, 481, 240, 239, 241, 240] {
+            let pcm = stereoTone(frames: blockFrames)
+            #expect(try pcm.withUnsafeBufferPointer { try output.play($0) })
+            if output.queuedDurationUS >= 10_000 {
+                #expect(try engine.renderOffline(480, to: renderBuf) == .success)
+                let left = try #require(renderBuf.floatChannelData?[0])
+                var peak: Float = 0
+                for i in 0..<480 { peak = max(peak, abs(left[i])) }
+                #expect(peak > 0.1 && peak.isFinite)
+            }
+        }
+    }
+
+    @Test func playerHandlesEnhanced5msFECRecoveryAVSyncAndFeedback() throws {
+        let clock = Atomic<UInt64>(1_000_000)
+        let avSync = AVSyncClock()
+        let link = InProcLink()
+        let viewer = ViewerEngine(transport: link.b)
+        let probe = Probe()
+
+        var feedbacks: [AudioFeedback] = []
+        link.a.onControl = { data in
+            var d = ControlDeframer()
+            d.append(Array(data))
+            while let ev = d.next() {
+                if case let .message(.audioFeedback(gen, loss, unrec, jitter, delay)) = ev {
+                    feedbacks.append(AudioFeedback(
+                        generation: gen, lossPermille: loss, unrecoveredPermille: unrec,
+                        jitterUS: jitter, playoutDelayUS: delay
+                    ))
+                }
+            }
+        }
+
+        let player = SystemAudioPlayer(
+            channelLayout: .stereo,
+            initialConfig: AudioConfig(bitrateBPS: 160_000, frameDuration: .ms5, fecMode: .automatic),
+            adaptive: true,
+            avSyncClock: avSync,
+            clock: { clock.load(ordering: .sequentiallyConsistent) },
+            useTimer: false
+        ) { _ in probe }
+        player.attach(to: viewer)
+        defer { viewer.stopAudio() }
+
+        let hello = ControlMessage.hello(
+            ver: WireVersion.current, width: 128, height: 64, tileSize: 64,
+            pixfmt: PixelFormat.bgra8sRGB,
+            caps: WireCaps.systemAudio | WireCaps.audioOpus | WireCaps.audioEnhanced
+        )
+        viewer.handleControl(Data(hello.encoded()), nowUS: clock.load(ordering: .sequentiallyConsistent))
+
+        // Encode 112 blocks at 5 ms (560 ms) + K=2 S=2 XOR parity so the 500 ms periodic
+        // AUDIO_FEEDBACK interval fires after the 8-packet audit horizon settles.
+        let encoder = try #require(SystemAudioEncoder(codec: .opus5ms))
+        var packetizer = SystemAudioPacketizer()
+        let fecEnc = AudioFECEncoder()
+        var media: [Data] = []
+        var parities: [Data] = []
+        let totalBlocks = 112
+        for idx in 0..<totalBlocks {
+            let pcm = stereoTone(frames: 240)
+            let capUS = 500_000 + UInt64(idx) * 5_000
+            pcm.withUnsafeBufferPointer { buf in
+                encoder.pushInterleaved(buf, captureUS: capUS) { bytes, first in
+                    if let d = packetizer.packet(bytes, codec: .opus5ms, first: first, enhanced: true, captureTimestampUS: capUS) {
+                        media.append(d)
+                    }
+                    fecEnc.feedMedia(
+                        sequence: packetizer.lastSequence, generation: packetizer.lastGeneration,
+                        codec: AudioCodec.opus, frameDuration: .ms5, payload: bytes, profile: .burstDefault
+                    ) { hdr, pBytes in
+                        if let fd = hdr.encode(pBytes) { parities.append(fd) }
+                    }
+                }
+            }
+        }
+        #expect(media.count == totalBlocks)
+        #expect(parities.count == totalBlocks / 2)
+
+        // Interleave packet arrivals and playout ticks in chronological order, dropping
+        // media packet #1 (recovered by parity (1, 3) before its playout deadline).
+        // Packet #0 arrives with a 15 ms initial transit (establishing ~18 ms buffer depth
+        // above the 2 ms steady OWD, just as happens on a jittery/FEC link), while active
+        // video presents at ~35 ms end-to-end latency to exercise AVSyncClock.
+        let baseNow: UInt64 = 1_000_000
+        let firstArrivalUS = baseNow + 15_000
+        clock.store(firstArrivalUS, ordering: .sequentiallyConsistent)
+        viewer.handleDatagram(media[0], nowUS: firstArrivalUS)
+
+        for idx in 1..<totalBlocks {
+            let arrivalUS = baseNow + UInt64(idx) * 5_000 + 2_000
+            if idx % 4 == 0 {
+                let videoCapUS = 500_000 + UInt64(idx) * 5_000
+                avSync.recordVideoPresent(captureUS: videoCapUS, presentedUS: baseNow + UInt64(idx) * 5_000 + 35_000)
+            }
+            // Drain any playout blocks due before or at this arrival.
+            while let due = player.nextDeadlineForTesting(), due <= arrivalUS {
+                clock.store(due, ordering: .sequentiallyConsistent)
+                player.driveForTesting()
+                link.advance(toUS: due)
+            }
+            if idx != 1 {
+                clock.store(arrivalUS, ordering: .sequentiallyConsistent)
+                viewer.handleDatagram(media[idx], nowUS: arrivalUS)
+            }
+            if idx == 3 {
+                // Deliver parity covering (1, 3) right after packet 3 arrives (8 ms before packet 1's deadline).
+                clock.store(arrivalUS, ordering: .sequentiallyConsistent)
+                viewer.handleDatagram(parities[1], nowUS: arrivalUS)
+            }
+        }
+
+        // Drain the remaining queued blocks (stop once all `totalBlocks` have been read).
+        for _ in 0..<totalBlocks {
+            guard let due = player.nextDeadlineForTesting() else { break }
+            if let t = player.telemetrySnapshot(), t.decodedBlocks >= UInt64(totalBlocks) { break }
+            clock.store(due, ordering: .sequentiallyConsistent)
+            player.driveForTesting()
+            link.advance(toUS: due)
+        }
+        link.advance(toUS: baseNow + 2_000_000)
+
+        let telemetry = try #require(player.telemetrySnapshot())
+        #expect(telemetry.frameDuration == .ms5)
+        #expect(telemetry.fecRecoveredBlocks == 1)
+        #expect(telemetry.decodedBlocks == UInt64(totalBlocks))
+        #expect(telemetry.concealedBlocks == 0)
+        #expect(telemetry.avSyncExtraDelayUS > 0)
+        // Feedback was emitted because audio was active (and reports pre-FEC loss > 0 so Host holds FEC!).
+        #expect(!feedbacks.isEmpty)
+        #expect(feedbacks.contains { $0.lossPermille > 0 && $0.unrecoveredPermille == 0 })
     }
 }

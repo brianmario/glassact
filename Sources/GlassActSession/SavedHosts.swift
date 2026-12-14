@@ -24,6 +24,10 @@ public struct ConnectionSettings: Codable, Equatable, Hashable, Sendable {
     public var colorPreference: Int
     /// `0` = Stereo (default), `1` = 5.1 Surround, `2` = 7.1 Surround (`AudioChannelLayout.rawValue`).
     public var audioChannelLayout: Int
+    /// `0` = Balanced (default), `1` = Low, `2` = High, `3` = Studio (`AudioBitratePreset.rawValue`).
+    public var audioBitratePreset: Int
+    /// `0` = Standard 10 ms (default), `1` = Low Latency 5 ms (`AudioFrameDuration.rawValue`).
+    public var audioFrameDuration: Int
     /// Ask the host to match this display's aspect in full screen (Scale Down / Match This Mac).
     public var fullScreenReshapesHost: Bool
     /// Forward macOS system shortcuts (⌘Space, ⌘Tab, F1–F16…) while a session window has focus.
@@ -39,6 +43,8 @@ public struct ConnectionSettings: Codable, Equatable, Hashable, Sendable {
         videoAV1: Bool = false,
         colorPreference: Int = 0,
         audioChannelLayout: Int = 0,
+        audioBitratePreset: Int = 0,
+        audioFrameDuration: Int = 0,
         fullScreenReshapesHost: Bool = false,
         sendSystemShortcuts: Bool = false
     ) {
@@ -49,13 +55,16 @@ public struct ConnectionSettings: Codable, Equatable, Hashable, Sendable {
         self.videoAV1 = videoAV1
         self.colorPreference = colorPreference
         self.audioChannelLayout = audioChannelLayout
+        self.audioBitratePreset = audioBitratePreset
+        self.audioFrameDuration = audioFrameDuration
         self.fullScreenReshapesHost = fullScreenReshapesHost
         self.sendSystemShortcuts = sendSystemShortcuts
     }
 
     private enum CodingKeys: String, CodingKey {
         case shareMode, resolution, qualityFloor, motionPreference
-        case videoAV1, colorPreference, audioChannelLayout, fullScreenReshapesHost, sendSystemShortcuts
+        case videoAV1, colorPreference, audioChannelLayout, audioBitratePreset, audioFrameDuration
+        case fullScreenReshapesHost, sendSystemShortcuts
     }
 
     public init(from decoder: any Decoder) throws {
@@ -67,6 +76,8 @@ public struct ConnectionSettings: Codable, Equatable, Hashable, Sendable {
         self.videoAV1 = try c.decodeIfPresent(Bool.self, forKey: .videoAV1) ?? false
         self.colorPreference = try c.decodeIfPresent(Int.self, forKey: .colorPreference) ?? 0
         self.audioChannelLayout = try c.decodeIfPresent(Int.self, forKey: .audioChannelLayout) ?? 0
+        self.audioBitratePreset = try c.decodeIfPresent(Int.self, forKey: .audioBitratePreset) ?? 0
+        self.audioFrameDuration = try c.decodeIfPresent(Int.self, forKey: .audioFrameDuration) ?? 0
         self.fullScreenReshapesHost = try c.decodeIfPresent(Bool.self, forKey: .fullScreenReshapesHost) ?? false
         self.sendSystemShortcuts = try c.decodeIfPresent(Bool.self, forKey: .sendSystemShortcuts) ?? false
     }

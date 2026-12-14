@@ -26,62 +26,256 @@ extension SystemAudioCodec {
 package struct SystemAudioPacketizer {
     private var generation: UInt16 = 0
     private var sequence: UInt32 = 0
-    private var active: UInt8?
+    private var activeCodec: UInt8?
+    private var activeDuration: AudioFrameDuration?
+    package private(set) var lastGeneration: UInt16 = 0
+    package private(set) var lastSequence: UInt32 = 0
     package init() {}
 
+    /// Legacy `0x41` datagram framing (for peers without `WireCaps.audioEnhanced`).
     package mutating func packet(_ bytes: UnsafeRawBufferPointer, codec: SystemAudioCodec,
                                  first: Bool) -> Data? {
-        if first || active != codec.id {
+        packet(bytes, codec: codec, first: first, enhanced: false, captureTimestampUS: 0)
+    }
+
+    /// Encodes one audio datagram (`0x42` with capture timestamp + duration flag when
+    /// `enhanced == true`, else legacy `0x41`). Bumps generation on startup, silence wake,
+    /// codec switch, or frame-duration switch.
+    package mutating func packet(
+        _ bytes: UnsafeRawBufferPointer,
+        codec: SystemAudioCodec,
+        first: Bool,
+        enhanced: Bool,
+        captureTimestampUS: UInt64
+    ) -> Data? {
+        let duration = codec.frameDuration
+        if first || activeCodec != codec.id || activeDuration != duration {
             generation &+= 1
             sequence = 0
-            active = codec.id
+            activeCodec = codec.id
+            activeDuration = duration
         }
-        defer { sequence &+= 1 }
-        return AudioDatagram(sequence: sequence, generation: generation, codec: codec.id).encode(bytes)
+        let seq = sequence
+        let gen = generation
+        lastSequence = seq
+        lastGeneration = gen
+        sequence &+= 1
+        if enhanced {
+            return AudioExtendedDatagram(
+                sequence: seq,
+                generation: gen,
+                codec: codec.id,
+                frameDuration: duration,
+                captureTimestampUS: captureTimestampUS
+            ).encode(bytes)
+        }
+        return AudioDatagram(sequence: seq, generation: gen, codec: codec.id).encode(bytes)
     }
 }
 
 /// Playback queue. Retain the generation fence across pauses and geometry
 /// changes, and never let an invalid future packet evict a working decoder.
+/// Supports both legacy `0x41` packets and enhanced `0x42` (5 ms / 10 ms +
+/// capture timestamps) + `0x43` strided XOR FEC parity recovery.
 package final class SystemAudioReceiver {
-    private let choices: [(codec: SystemAudioCodec, playout: SystemAudioPlayout)]
+    private struct ChoiceKey: Hashable {
+        let codecID: UInt8
+        let frameDuration: AudioFrameDuration
+    }
+
+    private let baseCodecs: [SystemAudioCodec]
+    private let adaptive: Bool
+    private let fixedDelayUS: UInt64
+    private var choices: [ChoiceKey: (codec: SystemAudioCodec, playout: SystemAudioPlayout)] = [:]
+    private let fecRecoverer = AudioFECRecoverer()
     package let capabilities: UInt32
     package private(set) var generation: UInt16?
     package private(set) var codec: SystemAudioCodec?
     package private(set) var playout: SystemAudioPlayout?
+    package private(set) var fecRecoveredCount: UInt64 = 0
 
+    /// Fixed-delay initializer (preserves exact legacy behavior for existing callers/tests).
     package init(codecs: [SystemAudioCodec] = SystemAudioCodec.supported, delayUS: UInt64 = 20_000) {
-        choices = codecs.compactMap { codec in
-            SystemAudioPlayout(codec: codec, delayUS: delayUS).map { (codec, $0) }
+        self.baseCodecs = codecs
+        self.adaptive = false
+        self.fixedDelayUS = delayUS
+        var caps: UInt32 = 0
+        for c in codecs {
+            if let playout = SystemAudioPlayout(codec: c, delayUS: delayUS) {
+                choices[ChoiceKey(codecID: c.id, frameDuration: c.frameDuration)] = (c, playout)
+                caps |= c.capability
+            }
         }
-        capabilities = choices.reduce(0) { $0 | $1.codec.capability }
+        capabilities = caps
+    }
+
+    /// Adaptive playout initializer (used by `SystemAudioPlayer` and adaptive benchmarks).
+    package init(codecs: [SystemAudioCodec] = SystemAudioCodec.supported, adaptive: Bool) {
+        self.baseCodecs = codecs
+        self.adaptive = adaptive
+        self.fixedDelayUS = 20_000
+        var caps: UInt32 = 0
+        for c in codecs {
+            if let playout = SystemAudioPlayout(codec: c, adaptive: adaptive) {
+                choices[ChoiceKey(codecID: c.id, frameDuration: c.frameDuration)] = (c, playout)
+                caps |= c.capability
+            }
+        }
+        capabilities = caps
     }
 
     package func reset() {
         playout?.reset()
+        fecRecoverer.reset()
         playout = nil
         codec = nil
     }
 
+    package func setAVSyncExtraDelayUS(_ extraUS: UInt64) {
+        playout?.setAVSyncExtraDelayUS(extraUS)
+    }
+
+    private func choice(codecID: UInt8, frameDuration: AudioFrameDuration) -> (codec: SystemAudioCodec, playout: SystemAudioPlayout)? {
+        let key = ChoiceKey(codecID: codecID, frameDuration: frameDuration)
+        if let existing = choices[key] { return existing }
+        // Lazily materialize 5 ms / 10 ms sibling variant only when requested by the peer.
+        guard let base = baseCodecs.first(where: { $0.id == codecID }) else { return nil }
+        let variant = base.withFrameDuration(frameDuration)
+        guard variant.frameDuration == frameDuration else { return nil }
+        let created: SystemAudioPlayout? = adaptive
+            ? SystemAudioPlayout(codec: variant, adaptive: true)
+            : SystemAudioPlayout(codec: variant, delayUS: fixedDelayUS)
+        guard let created else { return nil }
+        let entry = (variant, created)
+        choices[key] = entry
+        return entry
+    }
+
+    /// Legacy `0x41` datagram insertion (preserved for existing callers and tests).
     @discardableResult
     package func insert(_ header: AudioDatagram, data: Data, allowed: UInt32, nowUS: UInt64) -> Bool {
-        guard data.count > AudioDatagram.headerSize, data.count <= AudioDatagram.maximumSize else { return false }
-        return data.withUnsafeBytes { bytes in
-            let packet = UnsafeRawBufferPointer(rebasing: bytes[AudioDatagram.headerSize...])
-            if generation == header.generation {
-                guard let codec, codec.id == header.codec, allowed & codec.capability != 0, let playout else {
-                    return false
-                }
-                return playout.insert(packet, index: header.sequence, nowUS: nowUS)
+        insert(.legacy(header), data: data, allowed: allowed, enhancedAllowed: false, nowUS: nowUS)
+    }
+
+    /// Handles legacy `0x41`, enhanced `0x42` (5 ms / 10 ms + capture timestamps), and
+    /// `0x43` strided XOR FEC parity packets. Returns `true` when at least one media
+    /// packet (direct or FEC-recovered) was inserted into playout.
+    @discardableResult
+    package func insert(
+        _ wirePacket: AudioWirePacket,
+        data: Data,
+        allowed: UInt32,
+        enhancedAllowed: Bool,
+        nowUS: UInt64
+    ) -> Bool {
+        let hdrSize = wirePacket.headerSize
+        guard data.count > hdrSize, data.count <= AudioDatagram.maximumSize else { return false }
+        if wirePacket.isEnhanced && !enhancedAllowed { return false }
+
+        switch wirePacket {
+        case let .legacy(h):
+            return data.withUnsafeBytes { bytes in
+                let payload = UnsafeRawBufferPointer(rebasing: bytes[hdrSize...])
+                return insertMedia(
+                    sequence: h.sequence,
+                    generation: h.generation,
+                    codecID: h.codec,
+                    frameDuration: .ms10,
+                    captureTimestampUS: 0,
+                    payload: payload,
+                    allowed: allowed,
+                    nowUS: nowUS,
+                    recordForFEC: false
+                )
             }
-            if let generation, header.generation &- generation >= 0x8000 { return false }
-            guard let next = choices.first(where: { $0.codec.id == header.codec }),
-                  allowed & next.codec.capability != 0, next.codec.accepts(packet) else { return false }
-            reset()
-            generation = header.generation
-            codec = next.codec
-            playout = next.playout
-            return next.playout.insert(packet, index: header.sequence, nowUS: nowUS)
+
+        case let .extended(h):
+            return data.withUnsafeBytes { bytes in
+                let payload = UnsafeRawBufferPointer(rebasing: bytes[hdrSize...])
+                return insertMedia(
+                    sequence: h.sequence,
+                    generation: h.generation,
+                    codecID: h.codec,
+                    frameDuration: h.frameDuration,
+                    captureTimestampUS: h.captureTimestampUS,
+                    payload: payload,
+                    allowed: allowed,
+                    nowUS: nowUS,
+                    recordForFEC: true
+                )
+            }
+
+        case let .fec(h):
+            guard generation == h.generation,
+                  let codec, codec.id == h.codec, codec.frameDuration == h.frameDuration,
+                  allowed & codec.capability != 0,
+                  let playout else { return false }
+            let span = max(1, (Int(h.groupCount) - 1) * Int(h.stride))
+            playout.noteFECActivity(spanPackets: span, nowUS: nowUS)
+            var insertedAny = false
+            data.withUnsafeBytes { bytes in
+                let parity = UnsafeRawBufferPointer(rebasing: bytes[hdrSize...])
+                fecRecoverer.insertParity(header: h, parityPayload: parity) { seq, captureUS, recovered in
+                    if playout.insert(recovered, index: seq, nowUS: nowUS, captureTimestampUS: captureUS, fromFEC: true) {
+                        fecRecoveredCount &+= 1
+                        insertedAny = true
+                    }
+                }
+            }
+            return insertedAny
         }
+    }
+
+    private func insertMedia(
+        sequence: UInt32,
+        generation incomingGen: UInt16,
+        codecID: UInt8,
+        frameDuration: AudioFrameDuration,
+        captureTimestampUS: UInt64,
+        payload: UnsafeRawBufferPointer,
+        allowed: UInt32,
+        nowUS: UInt64,
+        recordForFEC: Bool
+    ) -> Bool {
+        if generation == incomingGen {
+            guard let codec, codec.id == codecID, codec.frameDuration == frameDuration,
+                  allowed & codec.capability != 0, let playout else {
+                return false
+            }
+            var inserted = playout.insert(
+                payload, index: sequence, nowUS: nowUS, captureTimestampUS: captureTimestampUS, fromFEC: false
+            )
+            if recordForFEC && codec.accepts(payload) {
+                fecRecoverer.recordMedia(
+                    sequence: sequence, generation: incomingGen, codec: codecID,
+                    frameDuration: frameDuration, captureTimestampUS: captureTimestampUS, payload: payload
+                ) { recSeq, recCaptureUS, recBytes in
+                    if playout.insert(recBytes, index: recSeq, nowUS: nowUS, captureTimestampUS: recCaptureUS, fromFEC: true) {
+                        fecRecoveredCount &+= 1
+                        inserted = true
+                    }
+                }
+            }
+            return inserted
+        }
+
+        if let generation, incomingGen &- generation >= 0x8000 { return false }
+        guard let next = choice(codecID: codecID, frameDuration: frameDuration),
+              allowed & next.codec.capability != 0,
+              next.codec.accepts(payload) else { return false }
+        reset()
+        generation = incomingGen
+        codec = next.codec
+        playout = next.playout
+        let inserted = next.playout.insert(
+            payload, index: sequence, nowUS: nowUS, captureTimestampUS: captureTimestampUS, fromFEC: false
+        )
+        if inserted && recordForFEC {
+            fecRecoverer.recordMedia(
+                sequence: sequence, generation: incomingGen, codec: codecID,
+                frameDuration: frameDuration, captureTimestampUS: captureTimestampUS, payload: payload
+            ) { _, _, _ in }
+        }
+        return inserted
     }
 }

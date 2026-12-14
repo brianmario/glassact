@@ -152,7 +152,13 @@ fn surround_51_and_71_quality_isolation_and_vbr_silence() {
             assert!(validate_multistream_packet(&pkt[..len], layout.streams(), Some(480)));
             let n = dec.decode_packet(Some(&pkt[..len]), out_slice, 480).unwrap();
             assert_eq!(n, 480);
-            assert_eq!(enc.final_range(), dec.final_range());
+            if enc.final_range() != dec.final_range() {
+                panic!(
+                    "layout={layout:?} f={f} len={len} enc_rng=0x{:08x} dec_rng=0x{:08x}",
+                    enc.final_range(),
+                    dec.final_range()
+                );
+            }
         }
 
         let lag = enc.lookahead();
@@ -226,6 +232,75 @@ fn surround_51_and_71_quality_isolation_and_vbr_silence() {
 }
 
 #[test]
+fn surround_51_and_71_5ms_quality_isolation_and_vbr_silence() {
+    let mut rng = Rng::new(0x5171_0005);
+    for (layout, bitrate, min_snr_db) in [
+        (SurroundLayout::Surround51, 256_000u32, 18.0),
+        (SurroundLayout::Surround71, 450_000u32, 18.0),
+    ] {
+        let ch = layout.channels();
+        let mut enc = OpusMultistreamEncoder::new_surround(layout).unwrap();
+        enc.set_bitrate(bitrate).unwrap();
+        let mut dec = OpusMultistreamDecoder::new_surround(layout).unwrap();
+
+        let frames = 60usize; // 300 ms at 5 ms/frame
+        let frame_samples = 240usize;
+        let mut all_in = vec![0.0f32; frames * frame_samples * ch];
+        let mut all_out = vec![0.0f32; frames * frame_samples * ch];
+        let mut pkt = [0u8; 1180];
+        let mut max_pkt = 0usize;
+
+        for f in 0..frames {
+            let in_slice = &mut all_in[f * frame_samples * ch..(f + 1) * frame_samples * ch];
+            let out_slice = &mut all_out[f * frame_samples * ch..(f + 1) * frame_samples * ch];
+            fill_surround_signal(&mut rng, layout, 0, f, frame_samples, in_slice);
+            let len = enc.encode_packet(in_slice, CeltFrameSize::Ms5, &mut pkt).unwrap();
+            assert!(len <= 1180, "5ms packet exceeded AudioExtendedDatagram limit: {len}");
+            max_pkt = max_pkt.max(len);
+            assert!(validate_multistream_packet(&pkt[..len], layout.streams(), Some(240)));
+            assert!(!validate_multistream_packet(&pkt[..len], layout.streams(), Some(480)));
+            let n = dec.decode_packet(Some(&pkt[..len]), out_slice, 240).unwrap();
+            assert_eq!(n, 240);
+            if enc.final_range() != dec.final_range() {
+                panic!(
+                    "layout={layout:?} f={f} len={len} enc_rng=0x{:08x} dec_rng=0x{:08x}",
+                    enc.final_range(),
+                    dec.final_range()
+                );
+            }
+        }
+
+        let lag = enc.lookahead();
+        for c in 0..ch {
+            let snr = channel_snr_db(&all_in, &all_out, ch, c, lag);
+            let floor = if c == ch - 1 { 13.0 } else { min_snr_db };
+            assert!(
+                snr >= floor,
+                "5ms layout={layout:?} ch={c} SNR={snr:.2} dB < {floor:.1} dB (max_pkt={max_pkt})"
+            );
+        }
+
+        // Verify 5 ms PLC produces finite samples without panicking.
+        let mut plc_out = vec![0.0f32; 240 * ch];
+        for _ in 0..6 {
+            let n = dec.decode_packet(None, &mut plc_out, 240).unwrap();
+            assert_eq!(n, 240);
+            assert!(plc_out.iter().all(|v| v.is_finite()));
+        }
+
+        // Verify VBR silence collapse at 5 ms across all substreams.
+        enc.reset();
+        let zeros = vec![0.0f32; 240 * ch];
+        let mut last_len = 0usize;
+        for _ in 0..10 {
+            last_len = enc.encode_packet(&zeros, CeltFrameSize::Ms5, &mut pkt).unwrap();
+        }
+        let expected_silent_len = (layout.streams() - 1) * 4 + 3;
+        assert_eq!(last_len, expected_silent_len);
+    }
+}
+
+#[test]
 fn multistream_fuzz_and_adversarial_packets_never_panic() {
     let mut rng = Rng::new(0xBAD0_5171);
     let mut dec51 = OpusMultistreamDecoder::new_surround(SurroundLayout::Surround51).unwrap();
@@ -278,20 +353,121 @@ fn export_encoder_packets_for_libopus_oracle_when_requested() {
     let mut w = BufWriter::new(File::create(&out_path).expect("create oracle out"));
     let mut rng = Rng::new(0x5171_E4C0);
     let cases = [
-        (SurroundLayout::Surround51, 256_000u32, true, true, 0usize, 25usize),
-        (SurroundLayout::Surround51, 256_000u32, true, true, 1usize, 25usize),
-        (SurroundLayout::Surround51, 256_000u32, true, true, 2usize, 25usize),
-        (SurroundLayout::Surround51, 320_000u32, false, false, 3usize, 25usize),
-        (SurroundLayout::Surround71, 384_000u32, true, true, 0usize, 25usize),
-        (SurroundLayout::Surround71, 384_000u32, true, true, 1usize, 25usize),
-        (SurroundLayout::Surround71, 384_000u32, true, true, 2usize, 25usize),
-        (SurroundLayout::Surround71, 450_000u32, false, false, 3usize, 25usize),
+        (
+            SurroundLayout::Surround51,
+            CeltFrameSize::Ms10,
+            256_000u32,
+            true,
+            true,
+            0usize,
+            25usize,
+        ),
+        (
+            SurroundLayout::Surround51,
+            CeltFrameSize::Ms10,
+            256_000u32,
+            true,
+            true,
+            1usize,
+            25usize,
+        ),
+        (
+            SurroundLayout::Surround51,
+            CeltFrameSize::Ms10,
+            256_000u32,
+            true,
+            true,
+            2usize,
+            25usize,
+        ),
+        (
+            SurroundLayout::Surround51,
+            CeltFrameSize::Ms10,
+            320_000u32,
+            false,
+            false,
+            3usize,
+            25usize,
+        ),
+        (
+            SurroundLayout::Surround71,
+            CeltFrameSize::Ms10,
+            384_000u32,
+            true,
+            true,
+            0usize,
+            25usize,
+        ),
+        (
+            SurroundLayout::Surround71,
+            CeltFrameSize::Ms10,
+            384_000u32,
+            true,
+            true,
+            1usize,
+            25usize,
+        ),
+        (
+            SurroundLayout::Surround71,
+            CeltFrameSize::Ms10,
+            384_000u32,
+            true,
+            true,
+            2usize,
+            25usize,
+        ),
+        (
+            SurroundLayout::Surround71,
+            CeltFrameSize::Ms10,
+            450_000u32,
+            false,
+            false,
+            3usize,
+            25usize,
+        ),
+        (
+            SurroundLayout::Surround51,
+            CeltFrameSize::Ms5,
+            256_000u32,
+            true,
+            true,
+            0usize,
+            40usize,
+        ),
+        (
+            SurroundLayout::Surround51,
+            CeltFrameSize::Ms5,
+            384_000u32,
+            true,
+            true,
+            1usize,
+            40usize,
+        ),
+        (
+            SurroundLayout::Surround71,
+            CeltFrameSize::Ms5,
+            450_000u32,
+            true,
+            true,
+            0usize,
+            40usize,
+        ),
+        (
+            SurroundLayout::Surround71,
+            CeltFrameSize::Ms5,
+            512_000u32,
+            true,
+            true,
+            1usize,
+            40usize,
+        ),
     ];
 
     w.write_all(&(cases.len() as u32).to_le_bytes()).unwrap();
     let mut pkt = [0u8; 1190];
-    for (layout, bitrate, vbr, cvbr, kind, num_frames) in cases {
+    for (layout, frame_size, bitrate, vbr, cvbr, kind, num_frames) in cases {
         let ch = layout.channels();
+        let frame_samples = frame_size.samples_48k();
         let mut enc = OpusMultistreamEncoder::new_surround(layout).unwrap();
         enc.set_bitrate(bitrate).unwrap();
         enc.set_bandwidth(Bandwidth::Fullband);
@@ -301,13 +477,13 @@ fn export_encoder_packets_for_libopus_oracle_when_requested() {
         w.write_all(&[ch as u8, layout.streams() as u8, layout.coupled_streams() as u8, 0u8])
             .unwrap();
         w.write_all(layout.mapping()).unwrap();
-        w.write_all(&(480u32).to_le_bytes()).unwrap();
+        w.write_all(&(frame_samples as u32).to_le_bytes()).unwrap();
         w.write_all(&(num_frames as u32).to_le_bytes()).unwrap();
 
-        let mut pcm = vec![0.0f32; 480 * ch];
+        let mut pcm = vec![0.0f32; frame_samples * ch];
         for f in 0..num_frames {
-            fill_surround_signal(&mut rng, layout, kind, f, 480, &mut pcm);
-            let len = enc.encode_packet(&pcm, CeltFrameSize::Ms10, &mut pkt).unwrap();
+            fill_surround_signal(&mut rng, layout, kind, f, frame_samples, &mut pcm);
+            let len = enc.encode_packet(&pcm, frame_size, &mut pkt).unwrap();
             w.write_all(&(len as u32).to_le_bytes()).unwrap();
             w.write_all(&enc.final_range().to_le_bytes()).unwrap();
             w.write_all(&pkt[..len]).unwrap();
@@ -406,18 +582,42 @@ fn bench_multistream_when_requested() {
     }
     let mut rng = Rng::new(0x5171_BEEF);
     let frames = 1_000usize;
-    for (name, layout, bitrate) in [
-        ("5.1 256k 10ms", SurroundLayout::Surround51, 256_000u32),
-        ("7.1 450k 10ms", SurroundLayout::Surround71, 450_000u32),
+    for (name, layout, frame_size, bitrate) in [
+        (
+            "5.1 256k 10ms",
+            SurroundLayout::Surround51,
+            CeltFrameSize::Ms10,
+            256_000u32,
+        ),
+        (
+            "7.1 450k 10ms",
+            SurroundLayout::Surround71,
+            CeltFrameSize::Ms10,
+            450_000u32,
+        ),
+        (
+            "5.1 256k 5ms",
+            SurroundLayout::Surround51,
+            CeltFrameSize::Ms5,
+            256_000u32,
+        ),
+        (
+            "7.1 450k 5ms",
+            SurroundLayout::Surround71,
+            CeltFrameSize::Ms5,
+            450_000u32,
+        ),
     ] {
         let ch = layout.channels();
+        let frame_samples = frame_size.samples_48k();
+        let frame_ms = frame_samples as f64 / 48.0;
         let mut enc = OpusMultistreamEncoder::new_surround(layout).unwrap();
         enc.set_bitrate(bitrate).unwrap();
         let mut dec = OpusMultistreamDecoder::new_surround(layout).unwrap();
         let mut inputs = Vec::with_capacity(frames);
         for f in 0..frames {
-            let mut pcm = vec![0.0f32; 480 * ch];
-            fill_surround_signal(&mut rng, layout, 0, f, 480, &mut pcm);
+            let mut pcm = vec![0.0f32; frame_samples * ch];
+            fill_surround_signal(&mut rng, layout, 0, f, frame_samples, &mut pcm);
             inputs.push(pcm);
         }
         let mut packets = Vec::with_capacity(frames);
@@ -426,24 +626,24 @@ fn bench_multistream_when_requested() {
 
         let t0 = Instant::now();
         for inp in &inputs {
-            let len = enc.encode_packet(inp, CeltFrameSize::Ms10, &mut pkt).unwrap();
+            let len = enc.encode_packet(inp, frame_size, &mut pkt).unwrap();
             total_bytes += len;
             packets.push(pkt[..len].to_vec());
         }
         let enc_us = t0.elapsed().as_secs_f64() * 1e6 / (frames as f64);
 
-        let mut out = vec![0.0f32; 480 * ch];
+        let mut out = vec![0.0f32; frame_samples * ch];
         let t1 = Instant::now();
         for p in &packets {
-            let n = dec.decode_packet(Some(p), &mut out, 480).unwrap();
-            assert_eq!(n, 480);
+            let n = dec.decode_packet(Some(p), &mut out, frame_samples).unwrap();
+            assert_eq!(n, frame_samples);
         }
         let dec_us = t1.elapsed().as_secs_f64() * 1e6 / (frames as f64);
         let avg_bytes = total_bytes as f64 / frames as f64;
         eprintln!(
-            "rust/opus MS {name}: enc={enc_us:.1} µs/10ms ({:.2}% RT)  dec={dec_us:.1} µs/10ms ({:.2}% RT)  avg={avg_bytes:.1} B/pkt",
-            enc_us / 100.0,
-            dec_us / 100.0
+            "rust/opus MS {name}: enc={enc_us:.1} µs/{frame_ms:.0}ms ({:.2}% RT)  dec={dec_us:.1} µs/{frame_ms:.0}ms ({:.2}% RT)  avg={avg_bytes:.1} B/pkt",
+            enc_us / (frame_ms * 10.0),
+            dec_us / (frame_ms * 10.0)
         );
     }
 }
