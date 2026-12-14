@@ -4,7 +4,7 @@ public import Foundation
 import GameController
 public import GlassActCore
 import GlassActSync
-import GlassActWire
+public import GlassActWire
 import QuartzCore
 public import UIKit
 
@@ -93,8 +93,10 @@ open class GlassActCanvasView: UIView, UIGestureRecognizerDelegate {
 
     /// Creates a canvas view backed by a `ViewerController`.
     public init(controller: ViewerController, grid: TileGrid? = nil,
+                colorMode: ColorMode? = nil,
                 isInputEnabled: Bool = true, autoAdoptGrid: Bool? = nil) {
-        self.binding = CanvasSessionBinding(controller: controller, grid: grid, autoAdoptGrid: autoAdoptGrid)
+        self.binding = CanvasSessionBinding(controller: controller, grid: grid,
+                                            colorMode: colorMode, autoAdoptGrid: autoAdoptGrid)
         self.isInputEnabled = isInputEnabled
         super.init(frame: .zero)
         configureView()
@@ -102,8 +104,10 @@ open class GlassActCanvasView: UIView, UIGestureRecognizerDelegate {
 
     /// Creates a canvas view backed directly by a `ViewerSession`.
     public init(session: ViewerSession, grid: TileGrid? = nil,
+                colorMode: ColorMode = .sRGB8,
                 isInputEnabled: Bool = true, autoAdoptGrid: Bool? = nil) {
-        self.binding = CanvasSessionBinding(session: session, grid: grid, autoAdoptGrid: autoAdoptGrid)
+        self.binding = CanvasSessionBinding(session: session, grid: grid,
+                                            colorMode: colorMode, autoAdoptGrid: autoAdoptGrid)
         self.isInputEnabled = isInputEnabled
         super.init(frame: .zero)
         configureView()
@@ -180,6 +184,10 @@ open class GlassActCanvasView: UIView, UIGestureRecognizerDelegate {
 
     public func reconfigure(grid newGrid: TileGrid) {
         binding.presenter.reconfigure(grid: newGrid)
+    }
+
+    public func reconfigure(grid newGrid: TileGrid, colorMode: ColorMode) {
+        binding.presenter.reconfigure(grid: newGrid, colorMode: colorMode)
     }
 
     public func startPresenting() {

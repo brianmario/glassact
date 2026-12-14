@@ -127,7 +127,15 @@ import GlassActWire
         #expect(WireCaps.agentControl == 1 << 11)
         #expect(WireCaps.hostDisplaySize == 1 << 12)
         #expect(WireCaps.lossyTiles == 1 << 13)
+        #expect(WireCaps.highRefresh == 1 << 14)
+        #expect(WireCaps.systemAudio == 1 << 15)
+        #expect(WireCaps.audioOpus == 1 << 16)
+        #expect(WireCaps.colorP3 == 1 << 17)
+        #expect(WireCaps.color10Bit == 1 << 18)
+        #expect(WireCaps.colorHDR == 1 << 19)
         #expect(WireCaps.displayList == 1 << 31) // Duo Desktop's, as its builds send it
+        #expect(PixelFormat.bgra8sRGB == 1)
+        #expect(PixelFormat.rgb10a2 == 2)
         // the released fixtures' caps are made of known bits only, and none of them is bit 7, 8 or 13
         #expect(0x0E71 & WireCaps.videoAV1GlassAct == 0 && 0x0011 & WireCaps.videoAV1GlassAct == 0)
         #expect(0x0E71 & WireCaps.videoReducedFrames == 0 && 0x0011 & WireCaps.videoReducedFrames == 0)

@@ -1,6 +1,7 @@
 public import CoreGraphics
 public import Foundation
 public import GlassActTransport
+import GlassActWire
 import ImageIO
 public import Observation
 import UniformTypeIdentifiers
@@ -19,6 +20,8 @@ public struct ConnectionSettings: Codable, Equatable, Hashable, Sendable {
     public var motionPreference: Int
     /// Opt in to AV1 video instead of hardware HEVC.
     public var videoAV1: Bool
+    /// `0` = Automatic (Display P3), `1` = 10-bit Color, `2` = HDR (`ColorPreference.rawValue`).
+    public var colorPreference: Int
     /// Ask the host to match this display's aspect in full screen (Scale Down / Match This Mac).
     public var fullScreenReshapesHost: Bool
     /// Forward macOS system shortcuts (⌘Space, ⌘Tab, F1–F16…) while a session window has focus.
@@ -32,6 +35,7 @@ public struct ConnectionSettings: Codable, Equatable, Hashable, Sendable {
         qualityFloor: Int = 0,
         motionPreference: Int = 0,
         videoAV1: Bool = false,
+        colorPreference: Int = 0,
         fullScreenReshapesHost: Bool = false,
         sendSystemShortcuts: Bool = false
     ) {
@@ -40,13 +44,14 @@ public struct ConnectionSettings: Codable, Equatable, Hashable, Sendable {
         self.qualityFloor = qualityFloor
         self.motionPreference = motionPreference
         self.videoAV1 = videoAV1
+        self.colorPreference = colorPreference
         self.fullScreenReshapesHost = fullScreenReshapesHost
         self.sendSystemShortcuts = sendSystemShortcuts
     }
 
     private enum CodingKeys: String, CodingKey {
         case shareMode, resolution, qualityFloor, motionPreference
-        case videoAV1, fullScreenReshapesHost, sendSystemShortcuts
+        case videoAV1, colorPreference, fullScreenReshapesHost, sendSystemShortcuts
     }
 
     public init(from decoder: any Decoder) throws {
@@ -56,6 +61,7 @@ public struct ConnectionSettings: Codable, Equatable, Hashable, Sendable {
         self.qualityFloor = try c.decodeIfPresent(Int.self, forKey: .qualityFloor) ?? 0
         self.motionPreference = try c.decodeIfPresent(Int.self, forKey: .motionPreference) ?? 0
         self.videoAV1 = try c.decodeIfPresent(Bool.self, forKey: .videoAV1) ?? false
+        self.colorPreference = try c.decodeIfPresent(Int.self, forKey: .colorPreference) ?? 0
         self.fullScreenReshapesHost = try c.decodeIfPresent(Bool.self, forKey: .fullScreenReshapesHost) ?? false
         self.sendSystemShortcuts = try c.decodeIfPresent(Bool.self, forKey: .sendSystemShortcuts) ?? false
     }
@@ -177,6 +183,10 @@ public struct SavedHost: Identifiable, Codable, Equatable, Sendable {
     /// on its last HELLO: `nil` before a connection observes it, `false` when it offered
     /// HEVC only (so the launcher hides the `AV1` badge and qualifies its tooltip).
     public var hostSupportsAV1: Bool?
+    /// Whether this host advertised 10-bit color (`WireCaps.color10Bit`) on its last HELLO.
+    public var hostSupports10Bit: Bool?
+    /// Whether this host advertised HDR (`WireCaps.colorHDR`) on its last HELLO.
+    public var hostSupportsHDR: Bool?
 
     public init(
         id: UUID = UUID(),
@@ -190,7 +200,9 @@ public struct SavedHost: Identifiable, Codable, Equatable, Sendable {
         isPinned: Bool = false,
         lastConnectedAt: Date? = nil,
         settings: ConnectionSettings = .standard,
-        hostSupportsAV1: Bool? = nil
+        hostSupportsAV1: Bool? = nil,
+        hostSupports10Bit: Bool? = nil,
+        hostSupportsHDR: Bool? = nil
     ) {
         self.id = id
         self.name = name
@@ -205,6 +217,8 @@ public struct SavedHost: Identifiable, Codable, Equatable, Sendable {
         self.lastConnectedAt = lastConnectedAt.map { Date(timeIntervalSince1970: floor($0.timeIntervalSince1970)) }
         self.settings = settings
         self.hostSupportsAV1 = hostSupportsAV1
+        self.hostSupports10Bit = hostSupports10Bit
+        self.hostSupportsHDR = hostSupportsHDR
     }
 
     public func matchesAddress(host: String, port: UInt16) -> Bool {
@@ -291,6 +305,8 @@ public struct SavedHostsLedger: Equatable, Sendable {
         settings: ConnectionSettings,
         updateSettings: Bool = false,
         hostSupportsAV1: Bool? = nil,
+        hostSupports10Bit: Bool? = nil,
+        hostSupportsHDR: Bool? = nil,
         now: Date = Date()
     ) -> UpsertResult? {
         let stamp = Date(timeIntervalSince1970: floor(now.timeIntervalSince1970))
@@ -337,6 +353,12 @@ public struct SavedHostsLedger: Equatable, Sendable {
                 if merged.hostSupportsAV1 == nil, let dupAV1 = dup.hostSupportsAV1 {
                     merged.hostSupportsAV1 = dupAV1
                 }
+                if merged.hostSupports10Bit == nil, let dup10 = dup.hostSupports10Bit {
+                    merged.hostSupports10Bit = dup10
+                }
+                if merged.hostSupportsHDR == nil, let dupHDR = dup.hostSupportsHDR {
+                    merged.hostSupportsHDR = dupHDR
+                }
                 merged.knownAddresses = SavedHost.deduplicatedEndpoints(
                     merged.knownAddresses + [dup.preferredAddress] + dup.knownAddresses
                 )
@@ -359,6 +381,12 @@ public struct SavedHostsLedger: Equatable, Sendable {
             }
             if let hostSupportsAV1 {
                 merged.hostSupportsAV1 = hostSupportsAV1
+            }
+            if let hostSupports10Bit {
+                merged.hostSupports10Bit = hostSupports10Bit
+            }
+            if let hostSupportsHDR {
+                merged.hostSupportsHDR = hostSupportsHDR
             }
 
             // Remove all old matching indices (descending) and insert updated record.
@@ -383,7 +411,9 @@ public struct SavedHostsLedger: Equatable, Sendable {
             isPinned: false,
             lastConnectedAt: stamp,
             settings: settings,
-            hostSupportsAV1: hostSupportsAV1
+            hostSupportsAV1: hostSupportsAV1,
+            hostSupports10Bit: hostSupports10Bit,
+            hostSupportsHDR: hostSupportsHDR
         )
         hosts.insert(created, at: 0)
         sortAndTrim()
@@ -595,7 +625,7 @@ public enum HostThumbnail {
         let outH = max(1, Int((Double(srcH) * scale).rounded()))
 
         let rendered: CGImage
-        if outW == srcW && outH == srcH {
+        if outW == srcW && outH == srcH && image.bitsPerComponent <= 8 {
             rendered = image
         } else {
             guard let ctx = CGContext(
@@ -629,7 +659,15 @@ public enum HostThumbnail {
         for y in stride(from: 0, to: h, by: stepY) {
             for x in stride(from: 0, to: w, by: stepX) {
                 let off = (y * w + x) * 4
-                if frame.bgra[off] > 4 || frame.bgra[off + 1] > 4 || frame.bgra[off + 2] > 4 {
+                if frame.colorMode.is10Bit {
+                    let word = UInt32(frame.bgra[off])
+                        | (UInt32(frame.bgra[off + 1]) << 8)
+                        | (UInt32(frame.bgra[off + 2]) << 16)
+                        | (UInt32(frame.bgra[off + 3]) << 24)
+                    if (word & 0x3FF) > 16 || ((word >> 10) & 0x3FF) > 16 || ((word >> 20) & 0x3FF) > 16 {
+                        return false
+                    }
+                } else if frame.bgra[off] > 4 || frame.bgra[off + 1] > 4 || frame.bgra[off + 2] > 4 {
                     return false
                 }
             }
@@ -699,6 +737,8 @@ public final class SavedHostStore {
         settings: ConnectionSettings,
         updateSettings: Bool = false,
         hostSupportsAV1: Bool? = nil,
+        hostSupports10Bit: Bool? = nil,
+        hostSupportsHDR: Bool? = nil,
         now: Date = Date()
     ) -> SavedHost? {
         guard let result = ledger.recordConnection(
@@ -711,6 +751,8 @@ public final class SavedHostStore {
             settings: settings,
             updateSettings: updateSettings,
             hostSupportsAV1: hostSupportsAV1,
+            hostSupports10Bit: hostSupports10Bit,
+            hostSupportsHDR: hostSupportsHDR,
             now: now
         ) else { return nil }
         for staleID in result.absorbedIDs {

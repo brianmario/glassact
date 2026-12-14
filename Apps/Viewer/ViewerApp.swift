@@ -245,6 +245,12 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         }
         if args.contains("--prefer-sharpness") { settings.motionPreference = 1 }
         if args.contains("--prefer-smoothness") { settings.motionPreference = 2 }
+        switch value(of: "--color") {
+        case "auto", "p3": settings.colorPreference = ColorPreference.automatic.rawValue
+        case "10bit": settings.colorPreference = ColorPreference.tenBit.rawValue
+        case "hdr": settings.colorPreference = ColorPreference.hdr.rawValue
+        default: break
+        }
         // Prefill from args, but only auto-dial when explicitly asked
         // (--auto-connect / --connect) — otherwise wait for the Connect button.
         if let host = value(of: "--host") {
@@ -254,7 +260,8 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         }
         if let port = value(of: "--port") { model.port = port }
         if let fp = value(of: "--fingerprint") { model.hostKey = fp }
-        if args.contains("--prefer-sharpness") || args.contains("--prefer-smoothness") || value(of: "--quality-floor") != nil {
+        if args.contains("--prefer-sharpness") || args.contains("--prefer-smoothness")
+            || value(of: "--quality-floor") != nil || value(of: "--color") != nil {
             model.activeSettings = settings.defaultConnectionSettings
         }
         let autoConnect = args.contains("--auto-connect") || args.contains("--connect")
@@ -882,12 +889,18 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         note(trustingOnFirstUse ? "connecting to a new host (trust on first use)…" : "connecting…")
         let sessionSettings = model.activeSettings
         let screen = NSScreen.main ?? connectWindow?.screen ?? NSScreen.screens.first
+        let colorPref = ColorPreference(rawValue: sessionSettings.colorPreference) ?? .automatic
+        let displaySupportsP3 = screen?.canRepresent(.p3) ?? false
+        let displaySupportsEDR = (screen?.maximumPotentialExtendedDynamicRangeColorComponentValue ?? 1.0) > 1.0
+        let requestedColorCaps = colorPref.requestedCaps(displaySupportsP3: displaySupportsP3,
+                                                         displaySupportsEDR: displaySupportsEDR)
         let controller = ViewerController(host: host, port: port, fingerprint: fingerprint,
                                           identity: viewerIdentity, cursorMetadata: cursorMetadata,
                                           videoDecoders: .glassAct(av1: sessionSettings.videoAV1),
                                           maximumFramesPerSecond: screen?.maximumFramesPerSecond ?? 60,
                                           // The Host is still sharing a display while the picker opens.
-                                          systemAudio: model.shareMode != .window)
+                                          systemAudio: model.shareMode != .window,
+                                          requestedColorCaps: requestedColorCaps)
         controller.pasteboard = MacPasteboard()
         controller.onStatus = { text in
             print("glassact-viewer: \(text)")
@@ -1278,7 +1291,8 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     /// Swapping the contentView here would crash AppKit's window-transform
     /// animation, so we reconfigure the existing view instead.
     private func rebuildCanvasContent(grid: TileGrid) {
-        (canvasWindow?.contentView as? CanvasView)?.reconfigure(grid: grid)
+        let colorMode = controller?.configuredColorMode() ?? .sRGB8
+        (canvasWindow?.contentView as? CanvasView)?.reconfigure(grid: grid, colorMode: colorMode)
         refitWindow(to: grid)
     }
 
@@ -2116,7 +2130,8 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             window.contentAspectRatio = natural
         }
         window.center()
-        let canvas = CanvasView(controller: controller, grid: grid, panMode: panMode)
+        let colorMode = controller.configuredColorMode()
+        let canvas = CanvasView(controller: controller, grid: grid, colorMode: colorMode, panMode: panMode)
         canvas.frame = NSRect(origin: .zero, size: size)
         canvas.autoresizingMask = [.width, .height]
         canvas.onFirstResponderChanged = { [weak self] in self?.updateSystemShortcutCapture() }
@@ -2153,7 +2168,9 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         displaysMenu.update(controller.displayPicker)
         model.phase = .inSession
         let saved = model.noteConnected(fingerprint: activeHostFingerprint,
-                                        hostSupportsAV1: controller.hostSupportsAV1())
+                                        hostSupportsAV1: controller.hostSupportsAV1(),
+                                        hostSupports10Bit: controller.hostSupports10Bit(),
+                                        hostSupportsHDR: controller.hostSupportsHDR())
         if let saved {
             sessionName = saved.name
             if !sharedWindow { window.title = saved.name }

@@ -3,7 +3,7 @@ public import Dispatch
 import Foundation
 public import GlassActCore
 import GlassActTransport
-import GlassActWire
+public import GlassActWire
 public import IOSurface
 import QuartzCore
 
@@ -17,6 +17,7 @@ import QuartzCore
 @MainActor
 public final class CanvasPresenter {
     public private(set) var grid: TileGrid?
+    public private(set) var colorMode: ColorMode = .sRGB8
     public private(set) var generation: Int = 0
     public private(set) var blitInFlight: Bool = false
     /// Most recently landed surface for the current generation, or nil until
@@ -54,7 +55,7 @@ public final class CanvasPresenter {
             metal.redraw = true
             return
         }
-        guard let target = MetalCanvasTarget(parent: parent) else { return }
+        guard let target = MetalCanvasTarget(parent: parent, colorMode: colorMode) else { return }
         metal = target
         surfacePresenter = nil
         currentSurface = nil
@@ -75,26 +76,32 @@ public final class CanvasPresenter {
 
     /// Creates a presenter backed by a `ViewerController` (recording first-picture,
     /// blit/flip-delay, and glass-to-glass telemetry automatically).
-    public init(controller: ViewerController, grid: TileGrid? = nil, autoAdoptGrid: Bool? = nil) {
+    public init(controller: ViewerController, grid: TileGrid? = nil,
+                colorMode: ColorMode? = nil, autoAdoptGrid: Bool? = nil) {
         self.controller = controller
         self.engine = controller.engine
         self.queue = controller.queue
         self.grid = grid
+        self.colorMode = colorMode ?? controller.colorMode
         self.autoAdoptGrid = autoAdoptGrid ?? (grid == nil)
     }
 
     /// Creates a presenter directly over a `ViewerSession` (for embedders using
     /// `ViewerSession` without `ViewerController`'s telemetry/clipboard layer).
-    public convenience init(session: ViewerSession, grid: TileGrid? = nil, autoAdoptGrid: Bool? = nil) {
-        self.init(engine: session.engine, queue: session.queue, grid: grid, autoAdoptGrid: autoAdoptGrid)
+    public convenience init(session: ViewerSession, grid: TileGrid? = nil,
+                            colorMode: ColorMode = .sRGB8, autoAdoptGrid: Bool? = nil) {
+        self.init(engine: session.engine, queue: session.queue, grid: grid,
+                  colorMode: colorMode, autoAdoptGrid: autoAdoptGrid)
     }
 
     /// Creates a presenter directly over a `ViewerEngine` and its apply queue.
-    public init(engine: ViewerEngine, queue: DispatchQueue, grid: TileGrid? = nil, autoAdoptGrid: Bool? = nil) {
+    public init(engine: ViewerEngine, queue: DispatchQueue, grid: TileGrid? = nil,
+                colorMode: ColorMode = .sRGB8, autoAdoptGrid: Bool? = nil) {
         self.controller = nil
         self.engine = engine
         self.queue = queue
         self.grid = grid
+        self.colorMode = colorMode
         self.autoAdoptGrid = autoAdoptGrid ?? (grid == nil)
     }
 
@@ -102,13 +109,22 @@ public final class CanvasPresenter {
     /// surfaces, bumped generation so any in-flight blit for the old grid is
     /// discarded when it lands.
     public func reconfigure(grid newGrid: TileGrid) {
+        reconfigure(grid: newGrid, colorMode: colorMode, notifyGrid: true)
+    }
+
+    /// In-session resize or color-mode change (§3.2, §4.10): adopt the new canvas
+    /// grid and color space in place — fresh renderer/flip surfaces, bumped generation
+    /// so any in-flight blit for the old configuration is discarded when it lands.
+    public func reconfigure(grid newGrid: TileGrid, colorMode newColorMode: ColorMode, notifyGrid: Bool = true) {
         grid = newGrid
+        colorMode = newColorMode
         surfacePresenter = nil
         renderer = nil
+        metal?.configure(colorMode: newColorMode)
         metal?.redraw = true
         generation += 1
         currentSurface = nil
-        onGridChanged?(newGrid)
+        if notifyGrid { onGridChanged?(newGrid) }
     }
 
     /// Starts at most one asynchronous blit on the engine's queue (called once
@@ -119,14 +135,14 @@ public final class CanvasPresenter {
         guard !blitInFlight else { return false }
         guard grid != nil || autoAdoptGrid else { return false }
         if let grid, let metal {
-            if renderer == nil { renderer = MetalCanvasRenderer(grid: grid) }
+            if renderer == nil { renderer = MetalCanvasRenderer(grid: grid, colorMode: colorMode) }
             if let renderer {
                 stepMetal(metal, renderer: renderer)
                 return true
             }
             fallBack()
         }
-        if surfacePresenter == nil, let grid { surfacePresenter = SurfacePresenter(grid: grid) }
+        if surfacePresenter == nil, let grid { surfacePresenter = SurfacePresenter(grid: grid, colorMode: colorMode) }
         let presenter = surfacePresenter
         blitInFlight = true
         let gen = generation
@@ -136,26 +152,29 @@ public final class CanvasPresenter {
         queue.async { [weak self] in
             guard let presenter else {
                 let discovered = engine.grid
+                let discoveredColor = engine.colorMode
                 DispatchQueue.main.async {
                     MainActor.assumeIsolated {
-                        self?.gridDiscoveryLanded(discovered, generation: gen)
+                        self?.gridDiscoveryLanded(discovered, colorMode: discoveredColor, generation: gen)
                     }
                 }
                 return
             }
             let frame = presenter.blit(from: engine)
             let resizedGrid: TileGrid?
-            if frame == nil, shouldCheckGrid, let eg = engine.grid,
-               eg.width != presenter.grid.width || eg.height != presenter.grid.height {
-                resizedGrid = eg
+            let changedColor: ColorMode?
+            if frame == nil, let eg = engine.grid {
+                resizedGrid = shouldCheckGrid && (eg.width != presenter.grid.width || eg.height != presenter.grid.height) ? eg : nil
+                changedColor = engine.colorMode != presenter.colorMode ? engine.colorMode : nil
             } else {
                 resizedGrid = nil
+                changedColor = nil
             }
             let first = frame == nil ? nil : controller?.takeFirstPicture()
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
                     if let first { self?.pendingFirstPicture = first }
-                    self?.blitLanded(frame, resizedGrid: resizedGrid, generation: gen)
+                    self?.blitLanded(frame, resizedGrid: resizedGrid, changedColor: changedColor, generation: gen)
                 }
             }
         }
@@ -173,7 +192,10 @@ public final class CanvasPresenter {
             switch renderer.prepare(from: engine, redraw: redraw) {
             case .idle:
                 let resized = shouldCheckGrid && engine.grid != renderer.grid ? engine.grid : nil
-                DispatchQueue.main.async { self?.blitLanded(nil, resizedGrid: resized, generation: gen) }
+                let changedColor = engine.colorMode != renderer.colorMode ? engine.colorMode : nil
+                DispatchQueue.main.async {
+                    self?.blitLanded(nil, resizedGrid: resized, changedColor: changedColor, generation: gen)
+                }
             case .failed:
                 DispatchQueue.main.async {
                     guard let self else { return }
@@ -203,17 +225,22 @@ public final class CanvasPresenter {
         }
     }
 
-    private func gridDiscoveryLanded(_ discovered: TileGrid?, generation: Int) {
+    private func gridDiscoveryLanded(_ discovered: TileGrid?, colorMode discoveredColor: ColorMode, generation: Int) {
         blitInFlight = false
         guard generation == self.generation, grid == nil, let discovered else { return }
-        reconfigure(grid: discovered)
+        reconfigure(grid: discovered, colorMode: discoveredColor)
     }
 
-    private func blitLanded(_ frame: SurfacePresenter.Frame?, resizedGrid: TileGrid?, generation: Int) {
+    private func blitLanded(_ frame: SurfacePresenter.Frame?, resizedGrid: TileGrid?,
+                            changedColor: ColorMode?, generation: Int) {
         blitInFlight = false
         guard generation == self.generation else { return }
         if let resizedGrid {
-            reconfigure(grid: resizedGrid)
+            reconfigure(grid: resizedGrid, colorMode: changedColor ?? colorMode)
+            return
+        }
+        if let changedColor, let grid {
+            reconfigure(grid: grid, colorMode: changedColor, notifyGrid: false)
             return
         }
         guard let frame else { return }
@@ -384,16 +411,18 @@ final class CanvasSessionBinding {
         didSet { installTextFocusHook() }
     }
 
-    init(controller: ViewerController, grid: TileGrid?, autoAdoptGrid: Bool?) {
+    init(controller: ViewerController, grid: TileGrid?, colorMode: ColorMode? = nil, autoAdoptGrid: Bool?) {
         self.controller = controller
         self.session = controller.session
-        self.presenter = CanvasPresenter(controller: controller, grid: grid, autoAdoptGrid: autoAdoptGrid)
+        self.presenter = CanvasPresenter(controller: controller, grid: grid,
+                                         colorMode: colorMode, autoAdoptGrid: autoAdoptGrid)
     }
 
-    init(session: ViewerSession, grid: TileGrid?, autoAdoptGrid: Bool?) {
+    init(session: ViewerSession, grid: TileGrid?, colorMode: ColorMode = .sRGB8, autoAdoptGrid: Bool?) {
         self.controller = nil
         self.session = session
-        self.presenter = CanvasPresenter(session: session, grid: grid, autoAdoptGrid: autoAdoptGrid)
+        self.presenter = CanvasPresenter(session: session, grid: grid,
+                                         colorMode: colorMode, autoAdoptGrid: autoAdoptGrid)
     }
 
     var cursorX: Int { controller?.cursorX ?? sessionCursorX }

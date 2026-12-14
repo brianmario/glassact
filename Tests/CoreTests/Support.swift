@@ -259,6 +259,8 @@ final class Harness {
          decoderFactory: (() -> any VideoRegionDecoder)? = nil,
          viewerDecoders: ViewerVideoDecoders? = nil,
          hostAV1FromGlassAct: Bool = false,
+         colorMode: ColorMode = .sRGB8,
+         viewerColorCaps: UInt32? = nil,
          fastLink: Bool = false,
          highRefresh: Bool = false,
          sendClock: Bool = false,
@@ -282,6 +284,7 @@ final class Harness {
                           videoEncoderFactory: video ? (encoderFactory ?? { MockVideoEncoder(codecID: $0) }) : nil,
                           videoCodecPreference: hostCodecs,
                           videoAV1FromGlassAct: hostAV1FromGlassAct,
+                          colorMode: colorMode,
                           clock: hostClock,
                           encodeTimer: encodeTimer)
         if fastLink { host.assumeFastLinkForTests() }
@@ -292,6 +295,7 @@ final class Harness {
                                   videoDecoderFactory: video ? (decoderFactory ?? { MockVideoDecoder() }) : nil,
                                   supportedVideoCodecs: viewerCodecs)
         }
+        viewer.requestedColorCaps = viewerColorCaps ?? colorMode.requiredCaps
         viewer.initialQualityPolicy = viewerQualityPolicy
         if highRefresh {
             host.extraHelloCaps |= WireCaps.highRefresh
@@ -325,13 +329,15 @@ final class Harness {
     /// `viewerBusyUS`: the Viewer answers nothing for that long after the
     /// re-HELLO goes out (it rebuilds its canvas first, #165): what reaches it
     /// meanwhile is handed over at the end, in order.
-    func reconfigure(width: Int, height: Int, viewerBusyUS: UInt64 = 0) {
+    func reconfigure(width: Int, height: Int, colorMode: ColorMode? = nil, viewerBusyUS: UInt64 = 0) {
         let seed = host.currentFrameSeq
         let previous = host
+        let nextColor = colorMode ?? previous.colorMode
         host = HostEngine(width: width, height: height, transport: link.a,
                           videoEncoderFactory: hostVideo ? (hostEncoderFactory ?? { MockVideoEncoder(codecID: $0) }) : nil,
                           videoCodecPreference: hostCodecPref,
                           videoAV1FromGlassAct: hostAV1FromGlassAct,
+                          colorMode: nextColor,
                           startFrameSeq: seed,
                           clock: hostClock)
         host.extraHelloCaps |= previous.extraHelloCaps & WireCaps.highRefresh

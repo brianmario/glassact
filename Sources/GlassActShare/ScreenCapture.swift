@@ -1,5 +1,6 @@
 public import CoreGraphics
 import Foundation
+public import GlassActWire
 
 /// The capture lifecycle (§4.1): starting a stream, rebuilding it at a new
 /// size or of new content, and keeping it alive when the system takes it
@@ -49,6 +50,9 @@ public final class ScreenCapture<Backend: CaptureBackend>: @unchecked Sendable {
     /// Main thread: fires whenever `isCapturing` transitions between `true` and
     /// `false` (stream adopted, restarted, stopped, stalled, or taken away by the system).
     public var onCapturingChanged: (Bool) -> Void = { _ in }
+    /// Main thread: fires when a color-mode stream fails to start and capture
+    /// steps down to a lower fallback mode (`p3HDR10 → p3_10 → p3_8 → sRGB8`).
+    public var onColorModeFallback: ((ColorMode) -> Void)?
     /// What recovery captures; asked on every attempt (main thread).
     public var target: () -> CaptureTarget = { .display(CGMainDisplayID()) }
 
@@ -141,14 +145,17 @@ public final class ScreenCapture<Backend: CaptureBackend>: @unchecked Sendable {
     /// leaving it capturing untracked. If the new one fails to start,
     /// recovery takes over.
     @discardableResult
-    public func restart(filter: Backend.Filter, width: Int, height: Int, framesPerSecond: Int = 60) -> Bool {
+    public func restart(filter: Backend.Filter, width: Int, height: Int, framesPerSecond: Int = 60,
+                        colorMode: ColorMode? = nil) -> Bool {
         guard isActive else { return false }
         generation += 1
         let generation = generation
         let old = stream
         stream = nil
+        let targetColor = colorMode ?? self.settings?.colorMode ?? .sRGB8
         var settings = CaptureSettings(width: width, height: height, framesPerSecond: framesPerSecond,
-                                       showsCursor: self.settings?.showsCursor ?? true)
+                                       showsCursor: self.settings?.showsCursor ?? true,
+                                       colorMode: targetColor)
         settings.capturesAudio = self.settings?.capturesAudio ?? false
         let made: (stream: Backend.Stream, token: Int)
         do {
@@ -159,22 +166,48 @@ public final class ScreenCapture<Backend: CaptureBackend>: @unchecked Sendable {
             return false
         }
         self.settings = settings
+        let boxedFilter = Unchecked(filter)
         Task { @MainActor in
             await old?.stop()
             guard generation == self.generation, self.isActive else { return }
-            do {
-                try await made.stream.start()
-            } catch {
-                guard generation == self.generation, self.isActive else { return }
-                self.onStatus("capture restart failed: \(error.localizedDescription) — recovering")
-                self.recover(attempt: 2)
-                return
+            var currentStream = made.stream
+            var currentToken = made.token
+            var currentSettings = settings
+            while true {
+                do {
+                    try await currentStream.start()
+                    break
+                } catch {
+                    guard generation == self.generation, self.isActive else { return }
+                    if let lower = currentSettings.colorMode.fallback {
+                        self.onStatus("capture failed in \(currentSettings.colorMode) (\(error.localizedDescription)) — falling back to \(lower)")
+                        currentSettings.colorMode = lower
+                        self.settings = currentSettings
+                        do {
+                            let next = try self.makeStream(boxedFilter.value, currentSettings)
+                            currentStream = next.stream
+                            currentToken = next.token
+                            continue
+                        } catch {
+                            // fall through to generic recovery
+                        }
+                    }
+                    if currentSettings.colorMode != settings.colorMode {
+                        self.onColorModeFallback?(currentSettings.colorMode)
+                    }
+                    self.onStatus("capture restart failed: \(error.localizedDescription) — recovering")
+                    self.recover(attempt: 2)
+                    return
+                }
             }
             guard generation == self.generation, self.isActive else {
-                await made.stream.stop()
+                await currentStream.stop()
                 return
             }
-            self.adopt(made.stream, made.token, appliedSettings: settings)
+            self.adopt(currentStream, currentToken, appliedSettings: currentSettings)
+            if currentSettings.colorMode != settings.colorMode {
+                self.onColorModeFallback?(currentSettings.colorMode)
+            }
         }
         return true
     }

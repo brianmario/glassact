@@ -68,13 +68,15 @@ func cmdReplayEncode(_ reader: ScapReader, traceName: String, opts: Options) thr
     let transport = BenchTransport()
     var realTimer: (@Sendable () -> UInt64)?
     if opts.has("encode-headroom") { realTimer = { DispatchTime.now().uptimeNanoseconds / 1000 } }
-    let host = HostEngine(width: width, height: height, transport: transport, encodeTimer: realTimer)
+    let colorMode = benchColorMode(opts.string("color"))
+    let host = HostEngine(width: width, height: height, transport: transport,
+                          colorMode: colorMode, encodeTimer: realTimer)
     if opts.has("limit-mbit") { host.rateLimit = .megabits(opts.int("limit-mbit", 25)) }
     if opts.has("vp8l-effort") { host.vp8lEffort = Int32(opts.int("vp8l-effort", 4)) }
     if opts.has("keyframe-effort") { host.keyframeEffort = Int32(opts.int("keyframe-effort", 4)) }
     if opts.has("no-lossy-tiles") { host.lossyTilesEnabled = false }
     if opts.has("lossy-tile-q") { host.lossyTileQuality = Float(opts.int("lossy-tile-q", 65)) }
-    let helloCaps: UInt32 = opts.has("lossy-tiles") ? WireCaps.lossyTiles : 0
+    let helloCaps: UInt32 = (opts.has("lossy-tiles") ? WireCaps.lossyTiles : 0) | colorMode.requiredCaps
     host.start(nowUS: 0)
     host.handleControl(Data(ControlMessage.helloOK(ver: WireVersion.current, caps: helloCaps, geoMode: 0, geoWidth: 0, geoHeight: 0, geoScale: 0).encoded()), nowUS: 0)
 
@@ -102,6 +104,7 @@ func cmdReplayEncode(_ reader: ScapReader, traceName: String, opts: Options) thr
     var tickAllocs: [(scrolled: Bool, counts: AllocCounter.Counts)] = []
 
     while let meta = try reader.readFrame(rects: &rects, into: frameBuf) {
+        if colorMode.is10Bit { convertBGRA8ToRGB10A2InPlace(frameBuf, hdrPQ: colorMode.isHDR) }
         let base = baseTS ?? meta.timestampUS
         baseTS = base
         lastTS = meta.timestampUS

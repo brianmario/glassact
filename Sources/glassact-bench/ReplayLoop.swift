@@ -232,10 +232,12 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
         let own = viewerDecoder == "own" || c444
         decoderFactory = { FaultingDecoder(real(), videoFaults, checking: own ? ownDecoders.last : nil) }
     }
+    let colorMode = benchColorMode(opts.string("color"))
     let host = HostEngine(width: width, height: height, transport: link.a,
                           videoEncoderFactory: encoderFactory,
                           videoCodecPreference: hostCodecs,
-                          videoAV1FromGlassAct: videoMode == "hybrid" || videoMode == "hybrid-hevc")
+                          videoAV1FromGlassAct: videoMode == "hybrid" || videoMode == "hybrid-hevc",
+                          colorMode: colorMode)
     if opts.has("no-handoff") { host.overlayHandoff = false }
     if opts.has("no-codec-upgrade") { host.upgradesLiveRegions = false }
     // The resolution rung (§4.9): the app would halve the capture here; the
@@ -256,6 +258,7 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
     if opts.has("lossy-tile-q") { host.lossyTileQuality = Float(opts.int("lossy-tile-q", 65)) }
     let viewer = ViewerEngine(transport: link.b, videoDecoderFactory: decoderFactory,
                               supportedVideoCodecs: viewerCodecs)
+    viewer.requestedColorCaps = colorMode.requiredCaps
     let captureHz = opts.string("capture-hz").flatMap { UInt64($0) }
     if let captureHz {
         host.extraHelloCaps |= WireCaps.highRefresh
@@ -468,6 +471,7 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
             passOffsetUS = lastTraceUS + 50_000
             continue
         }
+        if colorMode.is10Bit { convertBGRA8ToRGB10A2InPlace(frameBuf, hdrPQ: colorMode.isHDR) }
         let firstOfPass = passBaseTS == nil
         let passBase = passBaseTS ?? meta.timestampUS
         passBaseTS = passBase
@@ -669,7 +673,7 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
         print(score.summary(videoBytes: host.stats.videoBytesSent))
         if score.rgbEvery > 0 { print(score.rgbSummary()) }
         print(score.decodeTimeSummary)
-        try presentation?.measure(width: width, height: height)
+        try presentation?.measure(width: width, height: height, colorMode: colorMode)
         if !ownDecoders.isEmpty {
             let st = ownDecoders.map(\.stats)
             func sum(_ f: (OwnAV1RegionDecoder.Stats) -> UInt64) -> Double { Double(st.map(f).reduce(0, +)) / 1e6 }
@@ -816,6 +820,7 @@ final class BenchPipelinedEncoder: VideoRegionEncoder {
     }
     func setMaxFrameQP(_ qp: Int?) { inner.setMaxFrameQP(qp ?? pipeline.defaultMaxFrameQP) }
     func setSmoothMotion(_ on: Bool) { inner.setSmoothMotion(on) }
+    func setColorMode(_ mode: ColorMode) { inner.setColorMode(mode) }
 
     /// The stopped encoder drops deliveries still queued.
     func stop() {

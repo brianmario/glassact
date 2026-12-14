@@ -1,6 +1,8 @@
-/// §5. Textures and the sRGB-tagged layer hold *encoded* values throughout.
-/// Raster coordinates start at the top left. The tile decision applies at
-/// each source sample, including across a mixed video/lossless boundary.
+/// §5. Textures and SDR layers hold *encoded* values throughout; HDR/PQ
+/// sessions targeting an `rgba16Float` `extendedLinearDisplayP3` layer decode
+/// ST 2084 PQ into display-referred linear EDR (`1.0` = 203-nit canonical SDR
+/// white). Raster coordinates start at the top left. The tile decision applies
+/// at each source sample, including across a mixed video/lossless boundary.
 enum MetalCanvasShader {
     static let source = """
     #include <metal_stdlib>
@@ -13,11 +15,25 @@ enum MetalCanvasShader {
         float2 chromaOffset;
         uint columns;
         uint nearest;
-        uint2 padding;
+        uint decodePQ;
+        uint padding;
     };
 
     vertex float4 canvasVertex(uint id [[vertex_id]]) {
         return float4(id == 1 ? 3 : -1, id == 2 ? 3 : -1, 0, 1);
+    }
+
+    inline float3 pqToLinearEDR(float3 pq) {
+        constexpr float m1 = 2610.0f / 16384.0f;
+        constexpr float m2 = 2523.0f / 32.0f;
+        constexpr float c1 = 3424.0f / 4096.0f;
+        constexpr float c2 = 2413.0f / 128.0f;
+        constexpr float c3 = 2392.0f / 128.0f;
+        float3 ep = pow(max(pq, 0.0f), 1.0f / m2);
+        float3 num = max(ep - c1, 0.0f);
+        float3 den = max(c2 - c3 * ep, 1e-6f);
+        // ST 2084 peak is 10,000 nits; Apple canonical SDR reference white is 203 nits (1.0 EDR).
+        return pow(num / den, 1.0f / m1) * (10000.0f / 203.0f);
     }
 
     struct Picture {
@@ -33,11 +49,16 @@ enum MetalCanvasShader {
 
         float3 rgb(float2 pos, bool useVideo) const {
             constexpr sampler linear(coord::pixel, filter::linear, address::clamp_to_edge);
-            if (!useVideo) return canvas.sample(linear, pos).rgb;
-            float y = (luma.sample(linear, pos).r - p.range.x) * p.range.y;
-            float2 uv = (chroma.sample(linear, pos * 0.5f + p.chromaOffset).rg - p.range.z) * p.range.w;
-            float4 k = p.coefficients;
-            return saturate(y + float3(k.x * uv.y, k.y * uv.y + k.z * uv.x, k.w * uv.x));
+            float3 c;
+            if (!useVideo) {
+                c = canvas.sample(linear, pos).rgb;
+            } else {
+                float y = (luma.sample(linear, pos).r - p.range.x) * p.range.y;
+                float2 uv = (chroma.sample(linear, pos * 0.5f + p.chromaOffset).rg - p.range.z) * p.range.w;
+                float4 k = p.coefficients;
+                c = saturate(y + float3(k.x * uv.y, k.y * uv.y + k.z * uv.x, k.w * uv.x));
+            }
+            return p.decodePQ ? pqToLinearEDR(c) : c;
         }
 
         float3 point(uint2 xy) const {

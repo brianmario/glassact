@@ -206,6 +206,7 @@ extension HostEngine {
         var started: (encoder: any VideoRegionEncoder, codec: UInt8)?
         for codec in allowedVideoCodecs {
             guard let encoder = factory(codec) else { continue }
+            encoder.setColorMode(colorMode)
             if encoder.start(width: w, height: h, onFrame: { [weak self] data, sync, config in
                 self?.videoEncoderDelivered(generation: generation, data: data, sync: sync, config: config)
             }) {
@@ -323,6 +324,7 @@ extension HostEngine {
               let encoder = factory(best) else { return }
         let generation = regionGeneration &+ 1
         let r = regionPixelRect
+        encoder.setColorMode(colorMode)
         guard encoder.start(width: r.w, height: r.h, onFrame: { [weak self] data, sync, config in
             self?.videoEncoderDelivered(generation: generation, data: data, sync: sync, config: config)
         }) else {
@@ -1098,9 +1100,11 @@ extension HostEngine {
     /// Never empty while any is negotiated. A loss of room waits for the next region; a gain
     /// (or Glass Act's kernels finishing compilation) moves the live region up (`upgradeRegionCodec`).
     var allowedVideoCodecs: [UInt8] {
-        guard !videoAV1FromGlassAct && !linkRoom.hasRoom && !policyPreferSmoothness else { return negotiatedVideoCodecs }
-        let others = negotiatedVideoCodecs.filter { !LinkRoomPolicy.governs($0) }
-        return others.isEmpty ? negotiatedVideoCodecs : others
+        // 10-bit (`pixfmt = 2`) requires HEVC Main10; Glass Act's AV1 encoder is 8-bit only.
+        let pool = colorMode.is10Bit ? negotiatedVideoCodecs.filter { $0 != VideoCodec.av1 } : negotiatedVideoCodecs
+        guard !videoAV1FromGlassAct && !linkRoom.hasRoom && !policyPreferSmoothness else { return pool }
+        let others = pool.filter { !LinkRoomPolicy.governs($0) }
+        return others.isEmpty ? pool : others
     }
 
     /// A successful delivery, a new stream or resuming after a pause

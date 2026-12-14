@@ -105,6 +105,7 @@ final class SessionModel {
     var resolution: Resolution = .fitToIPad { didSet { save() } }
     var motion: MotionPreference = .balanced { didSet { save() } }
     var av1 = false { didSet { save() } }
+    var colorPreference: ColorPreference = .automatic { didSet { save() } }
     var phase: Phase = .idle
     var notice: Notice?
     var connectHint: String?
@@ -124,6 +125,7 @@ final class SessionModel {
             qualityFloor: 0,
             motionPreference: motion.rawValue,
             videoAV1: av1,
+            colorPreference: colorPreference.rawValue,
             fullScreenReshapesHost: false,
             sendSystemShortcuts: false
         )
@@ -284,6 +286,7 @@ final class SessionModel {
         resolution = Resolution(rawValue: d["resolution"] as? Int ?? 0) ?? .fitToIPad
         motion = MotionPreference(rawValue: d["motion"] as? Int ?? 0) ?? .balanced
         av1 = d["av1"] as? Bool ?? false
+        colorPreference = ColorPreference(rawValue: d["color"] as? Int ?? 0) ?? .automatic
         activeSettings = defaultConnectionSettings
 
         let legacyPort = UInt16(port.trimmingCharacters(in: .whitespaces)) ?? HostEndpoint.defaultPort
@@ -302,6 +305,7 @@ final class SessionModel {
         UserDefaults.standard.set([
             "host": host, "port": port, "recents": recents,
             "resolution": resolution.rawValue, "motion": motion.rawValue, "av1": av1,
+            "color": colorPreference.rawValue,
         ], forKey: Self.defaultsKey)
     }
 
@@ -398,9 +402,16 @@ final class SessionModel {
         if phase == .idle { phase = .connecting }
         note(trustingOnFirstUse ? "connecting to a new host (trust on first use)…" : "connecting…")
 
+        let screen = windowScene?.screen
+        let colorPref = ColorPreference(rawValue: sessionSettings.colorPreference) ?? .automatic
+        let displaySupportsP3 = screen?.traitCollection.displayGamut == .P3
+        let displaySupportsEDR = (screen?.potentialEDRHeadroom ?? 1.0) > 1.0
+        let requestedColorCaps = colorPref.requestedCaps(displaySupportsP3: displaySupportsP3,
+                                                         displaySupportsEDR: displaySupportsEDR)
         let controller = ViewerController(host: host, port: port, fingerprint: fingerprint, identity: identity,
                                           videoDecoders: .glassAct(av1: sessionSettings.videoAV1), deviceName: Self.deviceName,
-                                          maximumFramesPerSecond: windowScene?.screen.maximumFramesPerSecond ?? 60)
+                                          maximumFramesPerSecond: screen?.maximumFramesPerSecond ?? 60,
+                                          requestedColorCaps: requestedColorCaps)
         controller.pasteboard = IPadPasteboard()
         controller.onStatus = { text in
             Self.log.notice("\(text, privacy: .public)")
@@ -529,7 +540,9 @@ final class SessionModel {
                 isLaptop: matchedNearby?.isLaptop,
                 settings: self.activeSettings,
                 updateSettings: false,
-                hostSupportsAV1: controller.hostSupportsAV1()
+                hostSupportsAV1: controller.hostSupportsAV1(),
+                hostSupports10Bit: controller.hostSupports10Bit(),
+                hostSupportsHDR: controller.hostSupportsHDR()
             ) {
                 self.activeHostID = saved.id
                 self.sessionName = saved.name

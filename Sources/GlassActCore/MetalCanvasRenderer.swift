@@ -1,26 +1,48 @@
 import CoreVideo
 import Foundation
+import GlassActSync
+package import GlassActWire
 package import Metal
 
-/// §5. One persistent BGRA texture and one byte of source selection per
-/// tile. prepare() runs on the apply queue. From then until GPU completion
-/// the display link's single-flight gate gives the render queue and GPU
-/// exclusive use of these resources. No wait on either main or apply.
+/// §5. One persistent canvas texture (`bgra8Unorm` or `bgr10a2Unorm`) and one
+/// byte of source selection per tile. `prepare()` runs on the apply queue.
+/// From then until GPU completion the display link's single-flight gate gives
+/// the render queue and GPU exclusive use of these resources. No wait on
+/// either main or apply.
 package final class MetalCanvasRenderer: @unchecked Sendable {
-    private final class Pipeline: Sendable {
+    private final class Pipeline: @unchecked Sendable {
         let device: any MTLDevice
-        let state: any MTLRenderPipelineState
+        private let vertex: any MTLFunction
+        private let fragment: any MTLFunction
+        private let states: Mutex<[UInt: any MTLRenderPipelineState]>
 
         init?() {
             guard let device = MTLCreateSystemDefaultDevice(),
-                  let library = try? device.makeLibrary(source: MetalCanvasShader.source, options: nil) else { return nil }
+                  let library = try? device.makeLibrary(source: MetalCanvasShader.source, options: nil),
+                  let vertex = library.makeFunction(name: "canvasVertex"),
+                  let fragment = library.makeFunction(name: "canvasFragment") else { return nil }
             let desc = MTLRenderPipelineDescriptor()
-            desc.vertexFunction = library.makeFunction(name: "canvasVertex")
-            desc.fragmentFunction = library.makeFunction(name: "canvasFragment")
+            desc.vertexFunction = vertex
+            desc.fragmentFunction = fragment
             desc.colorAttachments[0].pixelFormat = .bgra8Unorm
-            guard let state = try? device.makeRenderPipelineState(descriptor: desc) else { return nil }
+            guard let bgraState = try? device.makeRenderPipelineState(descriptor: desc) else { return nil }
             self.device = device
-            self.state = state
+            self.vertex = vertex
+            self.fragment = fragment
+            self.states = Mutex([MTLPixelFormat.bgra8Unorm.rawValue: bgraState])
+        }
+
+        func state(for pixelFormat: MTLPixelFormat) -> (any MTLRenderPipelineState)? {
+            if let existing = states.withLock({ $0[pixelFormat.rawValue] }) {
+                return existing
+            }
+            let desc = MTLRenderPipelineDescriptor()
+            desc.vertexFunction = vertex
+            desc.fragmentFunction = fragment
+            desc.colorAttachments[0].pixelFormat = pixelFormat
+            guard let built = try? device.makeRenderPipelineState(descriptor: desc) else { return nil }
+            states.withLock { $0[pixelFormat.rawValue] = built }
+            return built
         }
     }
 
@@ -38,14 +60,16 @@ package final class MetalCanvasRenderer: @unchecked Sendable {
     private var planes: Planes?
     package var hasNativeVideo: Bool { planes != nil }
     package let grid: TileGrid
+    package let colorMode: ColorMode
     package private(set) var captureTimestampsUS: [UInt64] = []
     private(set) var uploadedTiles = 0
 
-    package init?(grid: TileGrid) {
+    package init?(grid: TileGrid, colorMode: ColorMode = .sRGB8) {
         guard let pipeline = Self.pipeline, let commands = pipeline.device.makeCommandQueue() else { return nil }
         let device = pipeline.device
-        let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: grid.width,
-                                                           height: grid.height, mipmapped: false)
+        let pixelFormat: MTLPixelFormat = colorMode.is10Bit ? .bgr10a2Unorm : .bgra8Unorm
+        let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: pixelFormat, width: grid.width,
+                                                            height: grid.height, mipmapped: false)
         desc.usage = .shaderRead
         desc.storageMode = .shared
         #if os(macOS)
@@ -58,6 +82,7 @@ package final class MetalCanvasRenderer: @unchecked Sendable {
         self.pipeline = pipeline
         self.commands = commands
         self.grid = grid
+        self.colorMode = colorMode
         self.cache = cache
         self.canvas = canvas
         self.mask = mask
@@ -84,7 +109,9 @@ package final class MetalCanvasRenderer: @unchecked Sendable {
                 else { return nil }
                 return texture
             }
-            guard let y = plane(0, .r8Unorm), let uv = plane(1, .rg8Unorm) else { return nil }
+            let yFmt: MTLPixelFormat = frame.is10Bit ? .r16Unorm : .r8Unorm
+            let uvFmt: MTLPixelFormat = frame.is10Bit ? .rg16Unorm : .rg8Unorm
+            guard let y = plane(0, yFmt), let uv = plane(1, uvFmt) else { return nil }
             self.frame = frame
             self.y = y
             self.uv = uv
@@ -96,7 +123,7 @@ package final class MetalCanvasRenderer: @unchecked Sendable {
     /// An obscured window can miss a drawable. Redraw the existing texture
     /// on retry and on a change of drawable size even when the host is idle.
     package func prepare(from engine: ViewerEngine, redraw: Bool = false) -> Preparation {
-        guard engine.grid == grid else { return .idle }
+        guard engine.grid == grid, engine.colorMode == colorMode else { return .idle }
         engine.drainDirtyTiles(into: &dirty)
         uploadedTiles = 0
         guard !primed || !dirty.isEmpty || redraw else { return .idle }
@@ -153,27 +180,30 @@ package final class MetalCanvasRenderer: @unchecked Sendable {
         var chromaOffset: SIMD2<Float>
         var columns: UInt32
         var nearest: UInt32
-        // MSL rounds the structure to float4 alignment. Initialize those
-        // bytes explicitly so a single Swift value owns the full 64 bytes.
-        var padding: SIMD2<UInt32> = .zero
+        var decodePQ: UInt32
+        // MSL rounds the structure to float4 alignment. Initialize explicitly
+        // so a single Swift value owns the full 64 bytes.
+        var padding: UInt32 = 0
     }
 
     /// Render queue. The caller schedules presentation and commits. The
     /// same render pass can target a readable texture in tests and benches.
     package func encode(into target: any MTLTexture) -> (any MTLCommandBuffer)? {
-        guard primed, let command = commands.makeCommandBuffer() else { return nil }
+        guard primed,
+              let renderState = pipeline.state(for: target.pixelFormat),
+              let command = commands.makeCommandBuffer() else { return nil }
         pass.colorAttachments[0].texture = target
         defer { pass.colorAttachments[0].texture = nil }
         guard let encoder = command.makeRenderCommandEncoder(descriptor: pass) else { return nil }
         let nearest = target.width % grid.width == 0 && target.height % grid.height == 0
+        let decodePQ: UInt32 = (colorMode.isHDR && target.pixelFormat == .rgba16Float) ? 1 : 0
         var params = Parameters(
             coefficients: planes?.frame.coefficients ?? .zero,
-            range: planes?.frame.fullRange == true
-                ? SIMD4(0, 1, 128.0 / 255, 1) : SIMD4(16.0 / 255, 255.0 / 219, 128.0 / 255, 255.0 / 224),
+            range: planes?.frame.range ?? SIMD4(0, 1, 128.0 / 255, 1),
             scale: SIMD2(Float(grid.width) / Float(target.width), Float(grid.height) / Float(target.height)),
             chromaOffset: planes?.frame.chromaOffset ?? .zero,
-            columns: UInt32(grid.cols), nearest: nearest ? 1 : 0)
-        encoder.setRenderPipelineState(pipeline.state)
+            columns: UInt32(grid.cols), nearest: nearest ? 1 : 0, decodePQ: decodePQ)
+        encoder.setRenderPipelineState(renderState)
         encoder.setFragmentTexture(canvas, index: 0)
         encoder.setFragmentTexture(planes.flatMap { CVMetalTextureGetTexture($0.y) } ?? canvas, index: 1)
         encoder.setFragmentTexture(planes.flatMap { CVMetalTextureGetTexture($0.uv) } ?? canvas, index: 2)

@@ -103,6 +103,9 @@ public final class HostDisplayController: @unchecked Sendable {
         public var disconnectViewer: (String) -> Void
         public var onStatus: (String) -> Void
         public var scheduleMainAfter: (TimeInterval, DispatchWorkItem) -> Void
+        public var activeCaptureColorMode: () -> ColorMode
+        public var setCaptureColorMode: (ColorMode) -> Void
+        public var displaySupportsHDR: (CGDirectDisplayID) -> Bool
 
         public init(
             isRunning: @escaping () -> Bool,
@@ -132,7 +135,10 @@ public final class HostDisplayController: @unchecked Sendable {
             onStatus: @escaping (String) -> Void,
             scheduleMainAfter: @escaping (TimeInterval, DispatchWorkItem) -> Void = { delay, work in
                 DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
-            }
+            },
+            activeCaptureColorMode: @escaping () -> ColorMode = { .sRGB8 },
+            setCaptureColorMode: @escaping (ColorMode) -> Void = { _ in },
+            displaySupportsHDR: @escaping (CGDirectDisplayID) -> Bool = HostDisplayController.displaySupportsHDR
         ) {
             self.isRunning = isRunning
             self.isLiveSession = isLiveSession
@@ -160,6 +166,9 @@ public final class HostDisplayController: @unchecked Sendable {
             self.disconnectViewer = disconnectViewer
             self.onStatus = onStatus
             self.scheduleMainAfter = scheduleMainAfter
+            self.activeCaptureColorMode = activeCaptureColorMode
+            self.setCaptureColorMode = setCaptureColorMode
+            self.displaySupportsHDR = displaySupportsHDR
         }
     }
 
@@ -195,6 +204,45 @@ public final class HostDisplayController: @unchecked Sendable {
     public private(set) var physicalFilter: SCContentFilter?
     /// Main-thread: whether the viewer subscribed to live display-list updates.
     public var viewerWantsDisplayList = false
+    /// Main-thread: color mode negotiated with the active viewer (before display/virtual/window clamping).
+    public private(set) var requestedColorMode: ColorMode = .sRGB8
+
+    /// Main-thread: whether `displayID` supports HDR/EDR capture on this Mac
+    /// (macOS 15+ Apple Silicon + display EDR headroom > 1.0).
+    public static func displaySupportsHDR(_ displayID: CGDirectDisplayID) -> Bool {
+        #if arch(arm64)
+        guard #available(macOS 15.0, *) else { return false }
+        let key = NSDeviceDescriptionKey("NSScreenNumber")
+        guard let screen = NSScreen.screens.first(where: {
+            ($0.deviceDescription[key] as? NSNumber)?.uint32Value == displayID
+        }) else { return false }
+        return screen.maximumPotentialExtendedDynamicRangeColorComponentValue > 1.0
+        #else
+        return false
+        #endif
+    }
+
+    /// Main-thread: whether any online display on this Mac supports HDR/EDR capture.
+    public static var anyDisplaySupportsHDR: Bool {
+        #if arch(arm64)
+        guard #available(macOS 15.0, *) else { return false }
+        return NSScreen.screens.contains { $0.maximumPotentialExtendedDynamicRangeColorComponentValue > 1.0 }
+        #else
+        return false
+        #endif
+    }
+
+    /// Main-thread: clamps `requested` to what the current capture target can deliver
+    /// (virtual displays, single-window mode, and SDR-only displays clamp `.p3HDR10 → .p3_10`).
+    public func effectiveColorMode(for requested: ColorMode) -> ColorMode {
+        guard requested == .p3HDR10 else { return requested }
+        guard captureScope.singleWindowID == 0,
+              virtualDisplay == nil,
+              environment.displaySupportsHDR(physicalDisplay) else {
+            return .p3_10
+        }
+        return .p3HDR10
+    }
     /// Main-thread: at most one display switch in flight at a time.
     public private(set) var displaySwitchInProgress = false
     /// Main-thread: at most one overview snapshot round in flight at a time.
@@ -589,7 +637,8 @@ public final class HostDisplayController: @unchecked Sendable {
         heightPoints h: Int,
         scale: Int,
         transport: any HostSessionTransport,
-        highRefresh: Bool = false
+        highRefresh: Bool = false,
+        colorMode: ColorMode = .sRGB8
     ) {
         let tid = ObjectIdentifier(transport)
         guard agentAccess.matches(transportID: tid) else { return }
@@ -602,13 +651,31 @@ public final class HostDisplayController: @unchecked Sendable {
         environment.onStatus("geometry requested: mode \(mode) \(w)×\(h) @\(scale)x")
         DispatchQueue.main.async { [weak self, weak transport] in
             guard let self, let transport, self.environment.isLiveSession(transport) else { return }
+            self.requestedColorMode = colorMode
             if mode == Int(GeometryMode.native) && !self.captureModified {
+                self.geometrySettled = true
                 self.environment.onStatus("already native — proceeding")
                 self.reofferGeometryFinal(for: transport)
             } else {
                 self.applyResize(mode: mode, widthPoints: w, heightPoints: h, scale: scale,
                                  highRefresh: highRefresh, for: transport)
             }
+        }
+    }
+
+    /// `encodeQueue` entrypoint for `HostEngine.onColorModeRequested` (when a viewer
+    /// negotiates a color upgrade with `geoMode == none`).
+    public func handleColorModeRequestFromEngine(
+        _ colorMode: ColorMode,
+        transport: any HostSessionTransport
+    ) {
+        let tid = ObjectIdentifier(transport)
+        guard agentAccess.matches(transportID: tid) else { return }
+        DispatchQueue.main.async { [weak self, weak transport] in
+            guard let self, let transport, self.environment.isLiveSession(transport) else { return }
+            self.requestedColorMode = colorMode
+            self.geometrySettled = true
+            self.reofferGeometryFinal(for: transport)
         }
     }
 
@@ -760,6 +827,8 @@ public final class HostDisplayController: @unchecked Sendable {
         let resolvedOrigin = origin ?? CGDisplayBounds(physicalDisplay).origin
         captureScope.setGeometry(origin: resolvedOrigin, pixelScale: pointScale * size.factor,
                                  captureWidth: pixelWidth, captureHeight: pixelHeight)
+        let desiredColor = effectiveColorMode(for: requestedColorMode)
+        environment.setCaptureColorMode(desiredColor)
         guard environment.restartCaptureStream(filter, pixelWidth, pixelHeight) else { return false }
         let finalW = pixelWidth, finalH = pixelHeight
         environment.runOnEncodeQueue { [environment] in
@@ -769,7 +838,24 @@ public final class HostDisplayController: @unchecked Sendable {
     }
 
     /// Main thread. Re-offers HELLO with `geometryFinal` on the live connection.
+    /// If the negotiated color mode requires switching capture format/color space
+    /// (e.g. `sRGB8 → p3_8 / p3_10 / p3HDR10`), restarts capture in-session first
+    /// so the final HELLO carries the exact active `pixfmt` and color caps.
     public func reofferGeometryFinal(for targetTransport: any HostSessionTransport) {
+        let desiredColor = effectiveColorMode(for: requestedColorMode)
+        if desiredColor != environment.activeCaptureColorMode(),
+           environment.isRunning(), lastFilter != nil {
+            let scope = captureScope.snapshot()
+            if scope.captureWidth > 0 && scope.captureHeight > 0 {
+                geometrySettled = true
+                environment.onStatus("color mode → \(desiredColor)")
+                if restartCapture(pixelWidth: scope.captureWidth, pixelHeight: scope.captureHeight,
+                                  pointScale: max(1, scope.pixelScale), origin: scope.contentOrigin,
+                                  inSession: true, atRung: true) {
+                    return
+                }
+            }
+        }
         environment.runOnEncodeQueue { [environment, weak targetTransport] in
             guard let targetTransport else { return }
             environment.reofferGeometryFinalOnEncodeQueue(targetTransport)
@@ -1577,6 +1663,7 @@ public final class HostDisplayController: @unchecked Sendable {
     /// Main thread. Clears per-session display-choice flags and pending switch state.
     public func endSession() {
         viewerWantsDisplayList = false
+        requestedColorMode = .sRGB8
         displaySwitchInProgress = false
         virtualDisplayRequestGen &+= 1
         environment.runOnEncodeQueue { [weak self] in

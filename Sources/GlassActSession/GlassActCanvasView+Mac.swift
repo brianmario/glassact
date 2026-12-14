@@ -4,7 +4,7 @@ import CoreGraphics
 public import Foundation
 public import GlassActCore
 import GlassActSync
-import GlassActWire
+public import GlassActWire
 import QuartzCore
 
 /// Embeddable AppKit view presenting a Glass Act shared screen (§5, #42).
@@ -121,9 +121,11 @@ open class GlassActCanvasView: NSView {
     /// Creates a canvas view backed by a `ViewerController` (full telemetry,
     /// cursor metadata, display picker, clipboard sync, held input tracking).
     public init(controller: ViewerController, grid: TileGrid? = nil,
+                colorMode: ColorMode? = nil,
                 panMode: Bool = false, isInputEnabled: Bool = true,
                 autoAdoptGrid: Bool? = nil) {
-        self.binding = CanvasSessionBinding(controller: controller, grid: grid, autoAdoptGrid: autoAdoptGrid)
+        self.binding = CanvasSessionBinding(controller: controller, grid: grid,
+                                            colorMode: colorMode, autoAdoptGrid: autoAdoptGrid)
         self.panMode = panMode
         self.isInputEnabled = isInputEnabled
         super.init(frame: .zero)
@@ -133,9 +135,11 @@ open class GlassActCanvasView: NSView {
     /// Creates a canvas view backed directly by a `ViewerSession` (for
     /// embedders bringing their own transport without `ViewerController`).
     public init(session: ViewerSession, grid: TileGrid? = nil,
+                colorMode: ColorMode = .sRGB8,
                 panMode: Bool = false, isInputEnabled: Bool = true,
                 autoAdoptGrid: Bool? = nil) {
-        self.binding = CanvasSessionBinding(session: session, grid: grid, autoAdoptGrid: autoAdoptGrid)
+        self.binding = CanvasSessionBinding(session: session, grid: grid,
+                                            colorMode: colorMode, autoAdoptGrid: autoAdoptGrid)
         self.panMode = panMode
         self.isInputEnabled = isInputEnabled
         super.init(frame: .zero)
@@ -200,6 +204,10 @@ open class GlassActCanvasView: NSView {
     /// blit still running for the old presenter is dropped when it lands.
     public func reconfigure(grid newGrid: TileGrid) {
         binding.presenter.reconfigure(grid: newGrid)
+    }
+
+    public func reconfigure(grid newGrid: TileGrid, colorMode: ColorMode) {
+        binding.presenter.reconfigure(grid: newGrid, colorMode: colorMode)
     }
 
     /// Starts the display link driving asynchronous blits on the engine queue.

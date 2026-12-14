@@ -116,6 +116,8 @@ struct HostDisplayControllerTests {
         var autoScaleRecovery: (pixels: Int, holdUS: UInt64)?
         var statuses: [String] = []
         var scheduledWork: [(delay: TimeInterval, work: DispatchWorkItem)] = []
+        var activeColorMode: ColorMode = .sRGB8
+        var hdrEnabled = false
 
         var controller: HostDisplayController!
 
@@ -170,7 +172,10 @@ struct HostDisplayControllerTests {
                     onStatus: { [weak self] s in self?.statuses.append(s) },
                     scheduleMainAfter: { [weak self] delay, work in
                         self?.scheduledWork.append((delay, work))
-                    }
+                    },
+                    activeCaptureColorMode: { [weak self] in self?.activeColorMode ?? .sRGB8 },
+                    setCaptureColorMode: { [weak self] mode in self?.activeColorMode = mode },
+                    displaySupportsHDR: { [weak self] _ in self?.hdrEnabled ?? false }
                 )
             )
         }
@@ -338,5 +343,41 @@ struct HostDisplayControllerTests {
         #expect(h.scheduledWork.count == 2)
         h.scheduledWork[1].work.perform()
         #expect(restoreCalls == 3)
+    }
+
+    @Test("effectiveColorMode clamps HDR on SDR displays and single-window mode, and passes through lower tiers")
+    func effectiveColorModeClampingAndSessionReset() {
+        let h = TestHarness()
+
+        // SDR display clamps p3HDR10 -> p3_10, leaves lower modes unchanged.
+        h.hdrEnabled = false
+        #expect(h.controller.effectiveColorMode(for: .p3HDR10) == .p3_10)
+        #expect(h.controller.effectiveColorMode(for: .p3_10) == .p3_10)
+        #expect(h.controller.effectiveColorMode(for: .p3_8) == .p3_8)
+        #expect(h.controller.effectiveColorMode(for: .sRGB8) == .sRGB8)
+
+        // HDR full display allows p3HDR10.
+        h.hdrEnabled = true
+        #expect(h.controller.effectiveColorMode(for: .p3HDR10) == .p3HDR10)
+
+        // Single-window mode clamps p3HDR10 -> p3_10 even on an HDR display.
+        h.scope.setSingleWindowID(99)
+        #expect(h.controller.effectiveColorMode(for: .p3HDR10) == .p3_10)
+        #expect(h.controller.effectiveColorMode(for: .p3_10) == .p3_10)
+        h.scope.setSingleWindowID(0)
+        #expect(h.controller.effectiveColorMode(for: .p3HDR10) == .p3HDR10)
+
+        // handleColorModeRequestFromEngine sets requestedColorMode, settles geometry, and re-offers final HELLO.
+        h.controller.handleColorModeRequestFromEngine(.p3_10, transport: h.transport)
+        let done = DispatchSemaphore(value: 0)
+        DispatchQueue.main.async { done.signal() }
+        _ = done.wait(timeout: .now() + 2)
+        #expect(h.controller.requestedColorMode == .p3_10)
+        #expect(h.controller.geometrySettled)
+        #expect(h.reofferedCount == 1)
+
+        // endSession resets requestedColorMode to sRGB8.
+        h.controller.endSession()
+        #expect(h.controller.requestedColorMode == .sRGB8)
     }
 }

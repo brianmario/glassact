@@ -2,6 +2,7 @@ import AppKit
 import GlassActCore
 import GlassActSession
 import GlassActTransport
+import GlassActWire
 import SwiftUI
 
 /// Glass Act Viewer › Settings…: global defaults for new connections, plus permissions,
@@ -42,6 +43,11 @@ struct SettingsView: View {
                     Text("Prefer Sharpness").tag(1)
                     Text("Prefer Smooth Motion").tag(2)
                 }
+                Picker("Color", selection: $settings.colorPreference) {
+                    ForEach(ColorPreference.allCases) { option in
+                        Text(option.title).tag(option.rawValue)
+                    }
+                }
                 Toggle("Fill the screen in full screen", isOn: $settings.fullScreenReshapesHost)
                 Toggle("Use AV1 video", isOn: $settings.videoAV1)
             } header: {
@@ -49,6 +55,9 @@ struct SettingsView: View {
             } footer: {
                 Text("Applied to all new connections. Existing saved hosts keep their own settings — click ⋯ on any "
                      + "host card to customize a host individually. "
+                     + "Color automatically uses Display P3 on wide-gamut screens with no extra bandwidth. "
+                     + "10-bit Color and HDR use HEVC Main10 and more bandwidth for smoother gradients and HDR highlights "
+                     + "(HDR requires an HDR display on both Macs; AV1 is turned off while 10-bit or HDR is active). "
                      + "Keeping quality high holds text crisp on a slow network, at the cost of fewer frames "
                      + "per second. Preferring sharpness also keeps moving content sharper whenever the "
                      + "network has room to spare, using more bandwidth. Preferring smooth motion lets "

@@ -1,6 +1,7 @@
 import AppKit
 import GlassActSession
 import GlassActTransport
+import GlassActWire
 import SwiftUI
 
 /// The Viewer's host launcher: visual cards for saved/recent hosts (deduplicated with
@@ -460,11 +461,17 @@ private struct SavedHostCard: View {
     @ViewBuilder
     private var settingBadges: some View {
         let s = item.host.settings
+        let colorPref = ColorPreference(rawValue: s.colorPreference) ?? .automatic
         HStack(spacing: 4) {
             if s.shareMode == 1 {
                 MicroBadge(text: "Window")
             }
-            if s.videoAV1 && item.host.hostSupportsAV1 != false {
+            if colorPref == .hdr && item.host.hostSupportsHDR != false {
+                MicroBadge(text: "HDR")
+            } else if colorPref == .tenBit && item.host.hostSupports10Bit != false {
+                MicroBadge(text: "10-bit")
+            }
+            if s.videoAV1 && colorPref == .automatic && item.host.hostSupportsAV1 != false {
                 MicroBadge(text: "AV1")
             }
             if s.sendSystemShortcuts {
@@ -527,11 +534,19 @@ private struct SavedHostCard: View {
     private var tooltipText: String {
         let s = item.host.settings
         let mode = s.shareMode == 1 ? "One Window" : (ConnectModel.Resolution(rawValue: s.resolution)?.title ?? "Display")
+        let colorPref = ColorPreference(rawValue: s.colorPreference) ?? .automatic
         let codec: String
-        if s.videoAV1 {
+        if colorPref != .automatic {
+            codec = "HEVC"
+        } else if s.videoAV1 {
             codec = item.host.hostSupportsAV1 == false ? "HEVC (host offers HEVC only)" : "AV1"
         } else {
             codec = "HEVC"
+        }
+        let colorLabel: String? = switch colorPref {
+        case .automatic: nil
+        case .tenBit: item.host.hostSupports10Bit == false ? "10-bit (host offered 8-bit)" : "10-bit"
+        case .hdr: item.host.hostSupportsHDR == false ? "HDR (host offered SDR)" : "HDR"
         }
         var lines = ["\(item.displayName) — \(item.effectiveEndpoint.displayAddress)"]
         if item.host.knownAddresses.count > 1 {
@@ -540,7 +555,8 @@ private struct SavedHostCard: View {
                 .map(\.displayAddress)
             if !others.isEmpty { lines.append("Also seen at: \(others.joined(separator: ", "))") }
         }
-        lines.append("\(mode) · \(codec)" + (s.sendSystemShortcuts ? " · System Shortcuts" : ""))
+        let parts = [mode, codec, colorLabel, s.sendSystemShortcuts ? "System Shortcuts" : nil].compactMap { $0 }
+        lines.append(parts.joined(separator: " · "))
         return lines.joined(separator: "\n")
     }
 }
@@ -706,6 +722,7 @@ private struct NewConnectionSheet: View {
         let d = ViewerSettings.shared.defaultConnectionSettings
         return settings.qualityFloor != d.qualityFloor
             || settings.motionPreference != d.motionPreference
+            || settings.colorPreference != d.colorPreference
             || settings.videoAV1 != d.videoAV1
             || settings.fullScreenReshapesHost != d.fullScreenReshapesHost
             || settings.sendSystemShortcuts != d.sendSystemShortcuts
@@ -950,7 +967,9 @@ private struct HostEditorSheet: View {
 
                 Section {
                     ConnectionOverridesFields(settings: $settings, permissions: permissions,
-                                              hostSupportsAV1: original.hostSupportsAV1)
+                                              hostSupportsAV1: original.hostSupportsAV1,
+                                              hostSupports10Bit: original.hostSupports10Bit,
+                                              hostSupportsHDR: original.hostSupportsHDR)
                 } header: {
                     Text("Picture & Keyboard")
                 } footer: {
@@ -1004,6 +1023,8 @@ private struct ConnectionOverridesFields: View {
     @Binding var settings: ConnectionSettings
     let permissions: ViewerPermissions
     var hostSupportsAV1: Bool? = nil
+    var hostSupports10Bit: Bool? = nil
+    var hostSupportsHDR: Bool? = nil
 
     var body: some View {
         Picker("When the network is slow", selection: $settings.qualityFloor) {
@@ -1018,9 +1039,27 @@ private struct ConnectionOverridesFields: View {
             Text("Prefer Sharpness").tag(1)
             Text("Prefer Smooth Motion").tag(2)
         }
+        Picker("Color", selection: $settings.colorPreference) {
+            ForEach(ColorPreference.allCases) { option in
+                Text(option.title).tag(option.rawValue)
+            }
+        }
+        if settings.colorPreference == ColorPreference.tenBit.rawValue && hostSupports10Bit == false {
+            Text("This host did not offer 10-bit color on the last connection.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        } else if settings.colorPreference == ColorPreference.hdr.rawValue && hostSupportsHDR == false {
+            Text("This host did not offer HDR on the last connection (requires an HDR display on Apple silicon).")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
         Toggle("Fill the screen in full screen", isOn: $settings.fullScreenReshapesHost)
         Toggle("Use AV1 video", isOn: $settings.videoAV1)
-        if settings.videoAV1 && hostSupportsAV1 == false {
+        if settings.videoAV1 && settings.colorPreference != ColorPreference.automatic.rawValue {
+            Text("10-bit and HDR use HEVC video; AV1 is disabled while active.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        } else if settings.videoAV1 && hostSupportsAV1 == false {
             Text("This host offered HEVC only on the last connection.")
                 .font(.caption)
                 .foregroundStyle(.secondary)

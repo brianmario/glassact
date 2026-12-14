@@ -154,14 +154,17 @@ public final class ViewerController: @unchecked Sendable {
     /// `ViewerVideoDecoders.glassAct(av1:)`, the user's AV1 opt-in).
     /// `deviceName`: what the host's approved-viewers list calls this device.
     /// `maximumFramesPerSecond`: the destination screen at connection time.
+    /// `requestedColorCaps`: color capability bits derived from the user's
+    /// `ColorPreference` and the destination display's gamut/EDR support (§3.2, §3.8).
     public convenience init(host: String, port: UInt16, fingerprint: String, identity: SecIdentity?,
                             cursorMetadata: Bool = true, videoDecoders: ViewerVideoDecoders = .videoToolbox(av1: false),
                             deviceName: String = ViewerSession.computerName, maximumFramesPerSecond: Int = 60,
-                            systemAudio: Bool = true) {
+                            systemAudio: Bool = true, requestedColorCaps: UInt32 = 0) {
         let session = ViewerSession(host: host, port: port, fingerprint: fingerprint, identity: identity,
                                     options: .init(cursorMetadata: cursorMetadata, video: true,
                                                    systemAudio: systemAudio, videoDecoders: videoDecoders,
-                                                   deviceName: deviceName))
+                                                   deviceName: deviceName,
+                                                   requestedColorCaps: requestedColorCaps))
         self.init(session: session, cursorMetadata: cursorMetadata)
         session.engine.requestHighRefresh = maximumFramesPerSecond > 60
         // Both apps construct their canvas after HELLO. Opt in before the
@@ -181,13 +184,15 @@ public final class ViewerController: @unchecked Sendable {
                             cursorMetadata: Bool = true,
                             video: Bool = true, systemAudio: Bool = false,
                             videoDecoders: ViewerVideoDecoders = .videoToolbox(av1: false),
-                            deviceName: String = ViewerSession.computerName) {
+                            deviceName: String = ViewerSession.computerName,
+                            requestedColorCaps: UInt32 = 0) {
         let session = ViewerSession(
             transport: transport, queue: queue, deliversOnQueue: deliversOnQueue,
             target: target, pinnedHostFingerprint: pinnedHostFingerprint,
             viewerFingerprint: viewerFingerprint,
             options: .init(cursorMetadata: cursorMetadata, video: video, systemAudio: systemAudio,
-                           videoDecoders: videoDecoders, deviceName: deviceName)
+                           videoDecoders: videoDecoders, deviceName: deviceName,
+                           requestedColorCaps: requestedColorCaps)
         )
         self.init(session: session, cursorMetadata: cursorMetadata)
     }
@@ -478,6 +483,9 @@ public final class ViewerController: @unchecked Sendable {
     public func hostSupportsDisplayList() -> Bool { session.hostSupportsDisplayList() }
 
     public func hostSupportsAV1() -> Bool { session.hostSupportsAV1() }
+    public func hostSupports10Bit() -> Bool { session.hostSupports10Bit() }
+    public func hostSupportsHDR() -> Bool { session.hostSupportsHDR() }
+    public func configuredColorMode() -> ColorMode { session.configuredColorMode() }
     /// Overview snapshots (§4.10): ask the host for a still of every offered display
     /// (long side at most `maxSide` px). Older hosts ignore the request.
     public func requestDisplaySnapshots(maxSide: UInt16 = 480) {
@@ -514,6 +522,10 @@ public final class ViewerController: @unchecked Sendable {
     /// was reconfigured to new dims without a reconnect. Fired on the main
     /// thread; the app opens or rebuilds the present surfaces to the new grid.
     public var onGeometryChanged: ((_ width: Int, _ height: Int) -> Void)?
+    /// Active negotiated color mode (main thread).
+    public private(set) var colorMode: ColorMode = .sRGB8
+    /// Main thread: negotiated color mode changed.
+    public var onColorModeChanged: ((ColorMode) -> Void)?
 
     /// Cursor as metadata: cursor state for the present-time composite (main thread).
     public var onCursorUpdate: (() -> Void)? // main thread
@@ -633,6 +645,12 @@ public final class ViewerController: @unchecked Sendable {
         session.onHostEndedSession = { [weak self] reason in self?.onHostEndedSession?(reason) }
         session.onIncompatibleHost = { [weak self] version in self?.onIncompatibleHost?(version) }
         session.onGeometryChanged = { [weak self] w, h in self?.onGeometryChanged?(w, h) }
+        session.onColorModeChanged = { [weak self] mode in
+            guard let self else { return }
+            self.colorMode = mode
+            self.onStatus("color mode: \(mode)")
+            self.onColorModeChanged?(mode)
+        }
         session.onConnectionFailed = { [weak self] in self?.onConnectionFailed?() }
         session.onHostKeyChanged = { [weak self] expected, presented in self?.onHostKeyChanged?(expected, presented) }
         DispatchQueue.main.async { [weak self] in
@@ -785,9 +803,15 @@ public final class ViewerController: @unchecked Sendable {
             var line = kbps >= 1000
                 ? String(format: "%.1f Mbps", kbps / 1000)
                 : String(format: "%.0f Kbps", kbps)
-            guard let codec = engine.activeVideoCodec else { return line }
-            let fps = Double(frames - bwLastVideoFrames) / dt
-            line += String(format: " · %.0f fps (%@)", fps.rounded(), VideoCodec.name(codec))
+            if let codec = engine.activeVideoCodec {
+                let fps = Double(frames - bwLastVideoFrames) / dt
+                line += String(format: " · %.0f fps (%@)", fps.rounded(), VideoCodec.name(codec))
+            }
+            switch engine.colorMode {
+            case .p3HDR10: line += " · HDR"
+            case .p3_10: line += " · 10-bit"
+            case .sRGB8, .p3_8: break
+            }
             return line
         }
     }

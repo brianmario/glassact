@@ -1,5 +1,6 @@
 public import CoreGraphics
 public import Foundation
+public import GlassActWire
 
 /// What `ScreenCapture` drives (§4.1): finding content to capture, and
 /// streams of it. `ScreenCaptureKitBackend` is the real one; tests use a
@@ -97,7 +98,7 @@ public enum CaptureStop: Sendable {
     case system(String)
 }
 
-/// A stream's output (§4.1): BGRA, sRGB, `queueDepth` 3.
+/// A stream's output (§4.1): `queueDepth` 3, color mode (`sRGB8` / `p3_8` / `p3_10` / `p3HDR10`).
 public struct CaptureSettings: Equatable, Sendable {
     public var width: Int
     public var height: Int
@@ -106,13 +107,17 @@ public struct CaptureSettings: Equatable, Sendable {
     /// The pointer drawn into the pixels: true until the cursor cap is
     /// active (CURSOR_POS/IMAGE instead).
     public var showsCursor: Bool
+    /// Active pixel format, color space, and dynamic range (§3.2, §4.1).
+    public var colorMode: ColorMode
     /// System output only, disabled until a session requests it.
     package var capturesAudio = false
 
-    public init(width: Int, height: Int, framesPerSecond: Int = 60, showsCursor: Bool = true) {
+    public init(width: Int, height: Int, framesPerSecond: Int = 60, showsCursor: Bool = true,
+                colorMode: ColorMode = .sRGB8) {
         self.width = width
         self.height = height
         self.framesPerSecond = framesPerSecond
         self.showsCursor = showsCursor
+        self.colorMode = colorMode
     }
 }

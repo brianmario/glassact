@@ -86,12 +86,15 @@ public final class HostFramePipeline: @unchecked Sendable {
         guard acceptsFrames else { return }
         let sampleBuffer = taken.buffer
         guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
-        CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
-        defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
-        guard let base = CVPixelBufferGetBaseAddress(pixelBuffer) else { return }
+        let pixelFormat = CVPixelBufferGetPixelFormatType(pixelBuffer)
         let width = CVPixelBufferGetWidth(pixelBuffer)
         let height = CVPixelBufferGetHeight(pixelBuffer)
         let bytesPerRow = CVPixelBufferGetBytesPerRow(pixelBuffer)
+        guard pixelFormat == kCVPixelFormatType_32BGRA
+            || pixelFormat == kCVPixelFormatType_ARGB2101010LEPacked else { return }
+        CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
+        guard let base = CVPixelBufferGetBaseAddress(pixelBuffer) else { return }
         let frame = UnsafeRawBufferPointer(start: base, count: bytesPerRow * height)
         var rects = dirtyRects(from: sampleBuffer, width: width, height: height)
         if taken.overflowed {
@@ -113,6 +116,7 @@ public final class HostFramePipeline: @unchecked Sendable {
             bytesPerRow: bytesPerRow,
             width: width,
             height: height,
+            pixelFormat: pixelFormat,
             dirtyRects: rects,
             captureUS: captureUS,
             nowUS: nowUS,
@@ -176,6 +180,7 @@ public final class HostFramePipeline: @unchecked Sendable {
         bytesPerRow: Int,
         width: Int,
         height: Int,
+        pixelFormat: OSType? = nil,
         dirtyRects rects: [DirtyRect]?,
         captureUS: UInt64,
         nowUS: UInt64,
@@ -192,9 +197,17 @@ public final class HostFramePipeline: @unchecked Sendable {
         frameWidth = width
         frameHeight = height
         let engine = engineProvider(width, height)
-        record(frame: frame, bytesPerRow: bytesPerRow, width: width, height: height,
-               rects: rects ?? [], nowUS: captureUS)
+        if pixelFormat == nil || pixelFormat == kCVPixelFormatType_32BGRA {
+            record(frame: frame, bytesPerRow: bytesPerRow, width: width, height: height,
+                   rects: rects ?? [], nowUS: captureUS)
+        }
         guard let engine, engine.grid.width == width, engine.grid.height == height else { return false }
+        if let pixelFormat {
+            let expected: OSType = engine.colorMode.is10Bit
+                ? kCVPixelFormatType_ARGB2101010LEPacked
+                : kCVPixelFormatType_32BGRA
+            guard pixelFormat == expected else { return false }
+        }
         changeHotspots.note(rects, verdict: lastRectsVerdict)
         engine.encodeTick(frame: frame, bytesPerRow: bytesPerRow, dirtyRects: rects,
                           captureTimestampUS: captureUS, nowUS: nowUS)
@@ -212,7 +225,11 @@ public final class HostFramePipeline: @unchecked Sendable {
               nowUS &- lastSyntheticTickUS > 33_000,
               engine.hasPendingWork else { return }
         if let sampleBuffer = lastFrame {
+            let expected: OSType = engine.colorMode.is10Bit
+                ? kCVPixelFormatType_ARGB2101010LEPacked
+                : kCVPixelFormatType_32BGRA
             guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer),
+                  CVPixelBufferGetPixelFormatType(pixelBuffer) == expected,
                   CVPixelBufferGetWidth(pixelBuffer) == engine.grid.width,
                   CVPixelBufferGetHeight(pixelBuffer) == engine.grid.height else { return }
             lastSyntheticTickUS = nowUS

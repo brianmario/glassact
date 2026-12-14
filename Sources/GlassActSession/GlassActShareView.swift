@@ -178,7 +178,13 @@ private struct ShareViewRepresentable: NSViewRepresentable {
         }
         if let gridGeneration, context.coordinator.gridGeneration != gridGeneration {
             context.coordinator.gridGeneration = gridGeneration
-            if let grid { view.reconfigure(grid: grid) }
+            if let grid {
+                if case let .controller(controller) = source {
+                    view.reconfigure(grid: grid, colorMode: controller.colorMode)
+                } else {
+                    view.reconfigure(grid: grid)
+                }
+            }
         }
     }
 
@@ -241,7 +247,13 @@ private struct ShareViewRepresentable: UIViewRepresentable {
         }
         if let gridGeneration, context.coordinator.gridGeneration != gridGeneration {
             context.coordinator.gridGeneration = gridGeneration
-            if let grid { view.reconfigure(grid: grid) }
+            if let grid {
+                if case let .controller(controller) = source {
+                    view.reconfigure(grid: grid, colorMode: controller.colorMode)
+                } else {
+                    view.reconfigure(grid: grid)
+                }
+            }
         }
     }
 

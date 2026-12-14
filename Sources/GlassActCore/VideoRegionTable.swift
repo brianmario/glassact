@@ -97,7 +97,8 @@ struct VideoRegionTable {
     /// for the codec, or a codec/config the decoder refuses (the host's
     /// dissolve repaint eventually restores the area losslessly).
     mutating func start(region: Int, generation: UInt32, x: Int, y: Int, w: Int, h: Int,
-                        codec: UInt8, config: [UInt8], grid: TileGrid, native: Bool = false) -> Bool {
+                        codec: UInt8, config: [UInt8], grid: TileGrid, native: Bool = false,
+                        colorMode: ColorMode = .sRGB8) -> Bool {
         guard region < Self.slotCount,
               w >= 1, h >= 1, x + w <= grid.width, y + h <= grid.height,
               let factory = decoderFactory else {
@@ -106,8 +107,9 @@ struct VideoRegionTable {
         slots[region].decoder?.stop()
         slots[region] = Slot()
         guard let decoder = factory(codec) else { return false }
+        decoder.setColorMode(colorMode)
         // §4.6: one pinned region. Odd-sized desktops exclude their last
-        // tile column/row. Other wire-legal rects use the BGRA overlay.
+        // tile column/row. Other wire-legal rects use the CPU overlay.
         if let vt = decoder as? VTRegionDecoder {
             func extent(_ n: Int) -> Int { n.isMultiple(of: 2) ? n : n / TileGrid.tileSize * TileGrid.tileSize }
             vt.setNativeOutput(native && region == 0 && x == 0 && y == 0 &&

@@ -91,6 +91,7 @@ extension HostEngine {
         let canvasWidth: Int
         let vp8lEffort: Int32
         let lossyQuality: Float
+        let allowVP8L: Bool
 
         func run(_ worker: Int) {
             let ctx = workers[worker]
@@ -242,8 +243,8 @@ extension HostEngine {
                 // stays bounded by the per-worker pixel budget rather than
                 // piggybacking on full-tile `webpTry`.
                 let subPx = sw * sh
-                var allowWebp = (webpTry[q] == 1 && count <= HostEngine.webpTileLimit) || subPx <= 1024
-                if !allowWebp && ctx.webpSubPixelBudget >= subPx {
+                var allowWebp = allowVP8L && ((webpTry[q] == 1 && count <= HostEngine.webpTileLimit) || subPx <= 1024)
+                if allowVP8L && !allowWebp && ctx.webpSubPixelBudget >= subPx {
                     ctx.webpSubPixelBudget -= subPx
                     allowWebp = true
                 }
@@ -267,7 +268,7 @@ extension HostEngine {
                 // CPU, while sparse/non-rectangular or translucent overlays
                 // (cursors, drop shadows, window animations, tab highlights)
                 // compress tightly at effort ≤ 1 without starving sub-rect VP8L.
-                if webpTry[q] == 1 {
+                if allowVP8L && webpTry[q] == 1 {
                     let totalPx = tw * th
                     let total0Cheap = innerLen0 == Int.max ? Int.max : DeltaPayload.wholeTileHeaderBytes + innerLen0
                     let targetLen = min(bestLen, min(total0Cheap, total1))
@@ -316,7 +317,7 @@ extension HostEngine {
 
             let cheapBestLen = bestLen
             var webpOutcome: UInt8 = 0
-            if webpTry[q] == 1 {
+            if allowVP8L && webpTry[q] == 1 {
                 let webpLen = ctx.webp.encodeLossless(src: tight, width: tw, height: th,
                                                       effort: vp8lEffort, dst: ctx.scratch)
                 if webpLen > 0 && webpLen < bestLen {

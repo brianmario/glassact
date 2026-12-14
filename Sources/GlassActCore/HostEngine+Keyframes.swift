@@ -174,7 +174,7 @@ extension HostEngine {
     @discardableResult
     func sendLossyFirstPaint(c0: Int, r0: Int, c1: Int, r1: Int,
                              frame: UnsafeRawBufferPointer, bytesPerRow: Int) -> Bool {
-        guard !mediaRevoked else { return false }
+        guard !mediaRevoked, !colorMode.is10Bit else { return false }
         let ts = TileGrid.tileSize
         let x = c0 * ts
         let y = r0 * ts

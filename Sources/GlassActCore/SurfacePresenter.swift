@@ -1,6 +1,8 @@
 public import IOSurface
 import CoreGraphics
+import CoreVideo
 import Dispatch
+public import GlassActWire
 
 /// §5 present path, blit half: two IOSurfaces as a flip pool. Each call
 /// blits the union of the last TWO drains' dirty tiles (buffer age: the
@@ -35,6 +37,7 @@ public final class SurfacePresenter: @unchecked Sendable {
     public static func uptimeUS() -> UInt64 { DispatchTime.now().uptimeNanoseconds / 1000 }
 
     public let grid: TileGrid
+    public let colorMode: ColorMode
     private let surfaces: [IOSurface]
     private var primed = [false, false]
     private var back = 0
@@ -44,16 +47,20 @@ public final class SurfacePresenter: @unchecked Sendable {
     private var captureTimestamps: [UInt64] = []
 
     /// Main thread or any: construction only. Everything else: engine queue.
-    public init(grid: TileGrid) {
+    public init(grid: TileGrid, colorMode: ColorMode = .sRGB8) {
         self.grid = grid
+        self.colorMode = colorMode
+        let pixelFormat: UInt32 = colorMode.is10Bit
+            ? kCVPixelFormatType_ARGB2101010LEPacked
+            : UInt32(0x4247_5241) // 'BGRA'
         surfaces = (0..<2).map { _ in
             let surface = IOSurface(properties: [
                 .width: grid.width,
                 .height: grid.height,
                 .bytesPerElement: 4,
-                .pixelFormat: UInt32(0x4247_5241), // 'BGRA'
+                .pixelFormat: pixelFormat,
             ])!
-            Self.tagSRGB(surface)
+            Self.tagColorSpace(surface, colorMode: colorMode)
             return surface
         }
         unionMark = [Bool](repeating: false, count: grid.count)
@@ -61,13 +68,15 @@ public final class SurfacePresenter: @unchecked Sendable {
         previousDirty.reserveCapacity(grid.count)
     }
 
-    /// The canvas is sRGB (§3.2), and the surface has to say so: Core
-    /// Animation doesn't colour-match an untagged surface, it shows the
-    /// values as the screen's own. On a P3 screen (every recent Mac) that
-    /// made every colour more saturated than on the host: sRGB red
-    /// (255, 0, 0) showed as P3 red instead of P3 (234, 51, 35).
-    static func tagSRGB(_ surface: IOSurface) {
-        guard let space = CGColorSpace(name: CGColorSpace.sRGB)?.copyPropertyList() else { return }
+    /// Tag the IOSurface with the active session color space (§3.2) so Core
+    /// Animation colour-matches it accurately on wide-gamut and EDR screens.
+    static func tagColorSpace(_ surface: IOSurface, colorMode: ColorMode) {
+        let name: CFString = switch colorMode {
+        case .sRGB8: CGColorSpace.sRGB
+        case .p3_8, .p3_10: CGColorSpace.displayP3
+        case .p3HDR10: CGColorSpace.displayP3_PQ
+        }
+        guard let space = CGColorSpace(name: name)?.copyPropertyList() else { return }
         IOSurfaceSetValue(surface, kIOSurfaceColorSpace, space)
     }
 
@@ -76,7 +85,8 @@ public final class SurfacePresenter: @unchecked Sendable {
     /// an in-session resize the canvas is reallocated one beat before the
     /// view adopts a new presenter).
     public func blit(from engine: ViewerEngine) -> Frame? {
-        guard let eg = engine.grid, eg.width == grid.width, eg.height == grid.height else { return nil }
+        guard let eg = engine.grid, eg.width == grid.width, eg.height == grid.height,
+              engine.colorMode == colorMode else { return nil }
         engine.drainDirtyTiles(into: &currentDirty)
         engine.drainAppliedCaptureTimestamps(into: &captureTimestamps)
         let fullBlit = !primed[back]
