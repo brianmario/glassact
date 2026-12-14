@@ -14,6 +14,8 @@
 		AA0000000000000000000057 /* GlassActViewer in Frameworks */ = {isa = PBXBuildFile; productRef = AA0000000000000000000055 /* GlassActViewer */; };
 		AA0000000000000000000067 /* GlassActHostNetwork in Frameworks */ = {isa = PBXBuildFile; productRef = AA0000000000000000000065 /* GlassActHostNetwork */; };
 		AA000000000000000000006C /* HostNetworkService.xpc in Embed XPC Services */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000066 /* HostNetworkService.xpc */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		AA0000000000000000000077 /* GlassActAudioDriver.c in Sources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000075 /* GlassActAudioDriver.c */; };
+		AA000000000000000000007C /* GlassActAudio.driver in Embed Audio Driver */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000076 /* GlassActAudio.driver */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -23,6 +25,13 @@
 			proxyType = 1;
 			remoteGlobalIDString = AA0000000000000000000060;
 			remoteInfo = HostNetworkService;
+		};
+		AA000000000000000000007A /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = AA0000000000000000000001 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = AA0000000000000000000070;
+			remoteInfo = GlassActAudio;
 		};
 /* End PBXContainerItemProxy section */
 
@@ -38,6 +47,17 @@
 			name = "Embed XPC Services";
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		AA000000000000000000007D /* Embed Audio Driver */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "Contents/Library/Audio/Plug-Ins/HAL";
+			dstSubfolderSpec = 1;
+			files = (
+				AA000000000000000000007C /* GlassActAudio.driver in Embed Audio Driver */,
+			);
+			name = "Embed Audio Driver";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXCopyFilesBuildPhase section */
 
 /* Begin PBXFileReference section */
@@ -45,6 +65,8 @@
 		AA0000000000000000000026 /* Glass Act Viewer.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = "Glass Act Viewer.app"; sourceTree = BUILT_PRODUCTS_DIR; };
 		AA0000000000000000000056 /* Glass Act.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = "Glass Act.app"; sourceTree = BUILT_PRODUCTS_DIR; };
 		AA0000000000000000000066 /* HostNetworkService.xpc */ = {isa = PBXFileReference; explicitFileType = "wrapper.xpc-service"; includeInIndex = 0; path = HostNetworkService.xpc; sourceTree = BUILT_PRODUCTS_DIR; };
+		AA0000000000000000000075 /* GlassActAudioDriver.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; name = GlassActAudioDriver.c; path = ../Sources/GlassActAudioDriverC/GlassActAudioDriver.c; sourceTree = "<group>"; };
+		AA0000000000000000000076 /* GlassActAudio.driver */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = GlassActAudio.driver; sourceTree = BUILT_PRODUCTS_DIR; };
 		AA0000000000000000000040 /* Signing.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Signing.xcconfig; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
@@ -103,6 +125,11 @@
 				AA0000000000000000000067 /* GlassActHostNetwork in Frameworks */,
 			);
 		};
+		AA0000000000000000000073 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			files = (
+			);
+		};
 /* End PBXFrameworksBuildPhase section */
 
 /* Begin PBXGroup section */
@@ -112,6 +139,7 @@
 				AA0000000000000000000040 /* Signing.xcconfig */,
 				AA0000000000000000000005 /* Host */,
 				AA000000000000000000000C /* HostNetworkService */,
+				AA0000000000000000000075 /* GlassActAudioDriver.c */,
 				AA0000000000000000000006 /* Viewer */,
 				AA0000000000000000000009 /* Shared */,
 				AA000000000000000000000B /* iPad */,
@@ -124,6 +152,7 @@
 			children = (
 				AA0000000000000000000016 /* Glass Act Host.app */,
 				AA0000000000000000000066 /* HostNetworkService.xpc */,
+				AA0000000000000000000076 /* GlassActAudio.driver */,
 				AA0000000000000000000026 /* Glass Act Viewer.app */,
 				AA0000000000000000000056 /* Glass Act.app */,
 			);
@@ -142,11 +171,13 @@
 				AA0000000000000000000013 /* Frameworks */,
 				AA0000000000000000000030 /* Resources */,
 				AA000000000000000000006D /* Embed XPC Services */,
+				AA000000000000000000007D /* Embed Audio Driver */,
 			);
 			buildRules = (
 			);
 			dependencies = (
 				AA000000000000000000006B /* PBXTargetDependency */,
+				AA000000000000000000007B /* PBXTargetDependency */,
 			);
 			fileSystemSynchronizedGroups = (
 				AA0000000000000000000005 /* Host */,
@@ -229,6 +260,21 @@
 			productReference = AA0000000000000000000066 /* HostNetworkService.xpc */;
 			productType = "com.apple.product-type.xpc-service";
 		};
+		AA0000000000000000000070 /* GlassActAudio */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = AA0000000000000000000071 /* Build configuration list for PBXNativeTarget "GlassActAudio" */;
+			buildPhases = (
+				AA0000000000000000000072 /* Sources */,
+				AA0000000000000000000073 /* Frameworks */,
+				AA0000000000000000000074 /* Resources */,
+			);
+			buildRules = (
+			);
+			name = GlassActAudio;
+			productName = GlassActAudio;
+			productReference = AA0000000000000000000076 /* GlassActAudio.driver */;
+			productType = "com.apple.product-type.bundle";
+		};
 /* End PBXNativeTarget section */
 
 /* Begin PBXProject section */
@@ -258,6 +304,7 @@
 			targets = (
 				AA0000000000000000000010 /* Host */,
 				AA0000000000000000000060 /* HostNetworkService */,
+				AA0000000000000000000070 /* GlassActAudio */,
 				AA0000000000000000000020 /* Viewer */,
 				AA0000000000000000000050 /* iPad */,
 			);
@@ -352,6 +399,12 @@
 			files = (
 			);
 		};
+		AA0000000000000000000072 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			files = (
+				AA0000000000000000000077 /* GlassActAudioDriver.c in Sources */,
+			);
+		};
 /* End PBXSourcesBuildPhase section */
 
 /* Begin PBXTargetDependency section */
@@ -359,6 +412,11 @@
 			isa = PBXTargetDependency;
 			target = AA0000000000000000000060 /* HostNetworkService */;
 			targetProxy = AA000000000000000000006A /* PBXContainerItemProxy */;
+		};
+		AA000000000000000000007B /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = AA0000000000000000000070 /* GlassActAudio */;
+			targetProxy = AA000000000000000000007A /* PBXContainerItemProxy */;
 		};
 /* End PBXTargetDependency section */
 
@@ -379,6 +437,11 @@
 			);
 		};
 		AA0000000000000000000064 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			files = (
+			);
+		};
+		AA0000000000000000000074 /* Resources */ = {
 			isa = PBXResourcesBuildPhase;
 			files = (
 			);
@@ -645,6 +708,68 @@
 			};
 			name = Release;
 		};
+		AA0000000000000000000078 /* Debug configuration for PBXNativeTarget "GlassActAudio" */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_ENTITLEMENTS = "";
+				CODE_SIGN_IDENTITY = "Apple Development";
+				CURRENT_PROJECT_VERSION = "$(GLASSACT_BUILD)";
+				ENABLE_HARDENED_RUNTIME = YES;
+				GCC_C_LANGUAGE_STANDARD = c11;
+				GCC_TREAT_WARNINGS_AS_ERRORS = YES;
+				GENERATE_INFOPLIST_FILE = NO;
+				HEADER_SEARCH_PATHS = "$(SRCROOT)/../Sources/GlassActAudioDriverC/include";
+				INFOPLIST_FILE = "GlassActAudio-Info.plist";
+				MACH_O_TYPE = mh_bundle;
+				MACOSX_DEPLOYMENT_TARGET = 14.4;
+				MARKETING_VERSION = "$(GLASSACT_VERSION)";
+				OTHER_CFLAGS = (
+					"-Wall",
+					"-Wextra",
+				);
+				OTHER_LDFLAGS = (
+					"-framework",
+					CoreFoundation,
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = "$(GLASSACT_BUNDLE_PREFIX).audio-driver";
+				PRODUCT_NAME = GlassActAudio;
+				PROVISIONING_PROFILE_SPECIFIER = "";
+				SKIP_INSTALL = YES;
+				WRAPPER_EXTENSION = driver;
+			};
+			name = Debug;
+		};
+		AA0000000000000000000079 /* Release configuration for PBXNativeTarget "GlassActAudio" */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_ENTITLEMENTS = "";
+				CODE_SIGN_IDENTITY = "Apple Development";
+				CURRENT_PROJECT_VERSION = "$(GLASSACT_BUILD)";
+				ENABLE_HARDENED_RUNTIME = YES;
+				GCC_C_LANGUAGE_STANDARD = c11;
+				GCC_TREAT_WARNINGS_AS_ERRORS = YES;
+				GENERATE_INFOPLIST_FILE = NO;
+				HEADER_SEARCH_PATHS = "$(SRCROOT)/../Sources/GlassActAudioDriverC/include";
+				INFOPLIST_FILE = "GlassActAudio-Info.plist";
+				MACH_O_TYPE = mh_bundle;
+				MACOSX_DEPLOYMENT_TARGET = 14.4;
+				MARKETING_VERSION = "$(GLASSACT_VERSION)";
+				OTHER_CFLAGS = (
+					"-Wall",
+					"-Wextra",
+				);
+				OTHER_LDFLAGS = (
+					"-framework",
+					CoreFoundation,
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = "$(GLASSACT_BUNDLE_PREFIX).audio-driver";
+				PRODUCT_NAME = GlassActAudio;
+				PROVISIONING_PROFILE_SPECIFIER = "";
+				SKIP_INSTALL = YES;
+				WRAPPER_EXTENSION = driver;
+			};
+			name = Release;
+		};
 /* End XCBuildConfiguration section */
 
 /* Begin XCConfigurationList section */
@@ -685,6 +810,14 @@
 			buildConfigurations = (
 				AA0000000000000000000068 /* Debug configuration for PBXNativeTarget "HostNetworkService" */,
 				AA0000000000000000000069 /* Release configuration for PBXNativeTarget "HostNetworkService" */,
+			);
+			defaultConfigurationName = Release;
+		};
+		AA0000000000000000000071 /* Build configuration list for PBXNativeTarget "GlassActAudio" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				AA0000000000000000000078 /* Debug configuration for PBXNativeTarget "GlassActAudio" */,
+				AA0000000000000000000079 /* Release configuration for PBXNativeTarget "GlassActAudio" */,
 			);
 			defaultConfigurationName = Release;
 		};

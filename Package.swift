@@ -173,10 +173,20 @@ let package = Package(
         // Shared by the Mac/iPad Viewer apps and the `glassact` CLI.
         .target(name: "GlassActSession", dependencies: ["GlassActWire", "GlassActCore", "GlassActTransport", "GlassActSync"],
                 swiftSettings: strictLibrary),
+        // Output-only Core Audio AudioServerPlugIn (`GlassActAudio.driver`).
+        // Built into the `.driver` bundle by Xcode (`Apps/GlassActApps.xcodeproj`)
+        // and linked directly by `ShareTests` for deterministic unit + ASan testing;
+        // never linked into `Host`, `Viewer`, `iPad`, or CLI executables.
+        .target(
+            name: "GlassActAudioDriverC",
+            cSettings: [
+                .unsafeFlags(["-Wall", "-Wextra", "-Werror"]),
+            ]
+        ),
         // Sender-side screen sharing (#42): HostShareServer, HostFramePipeline,
         // ScreenCaptureKit capture and recovery, display/window geometry, input
         // injection, clipboard, cursor metadata, agent access, and remote unlock.
-        .target(name: "GlassActShare", dependencies: ["GlassActCodec", "GlassActCore", "GlassActTransport", "GlassActWire"], swiftSettings: strictLibrary),
+        .target(name: "GlassActShare", dependencies: ["GlassActCodec", "GlassActCore", "GlassActTransport", "GlassActWire", "GlassActSync"], swiftSettings: strictLibrary),
         // `glassact`: drive a remote Mac from a shell or an MCP client —
         // through the Viewer app's live session, or a headless one of its own.
         .executableTarget(
@@ -209,7 +219,7 @@ let package = Package(
         .testTarget(name: "CodecTests", dependencies: ["GlassActCodec", "GlassActTestSupport"], swiftSettings: strict),
         .testTarget(name: "CoreTests", dependencies: ["GlassActSync", "GlassActCore", "GlassActTransport", "GlassActWire", "GlassActCodec", "GlassActTestSupport", "GlassActLibaom", "libaom"], swiftSettings: strict),
         .testTarget(name: "SessionTests", dependencies: ["GlassActSync", "GlassActSession", "GlassActCore", "GlassActTransport", "GlassActWire", "GlassActTestSupport"], swiftSettings: strict),
-        .testTarget(name: "ShareTests", dependencies: ["GlassActShare", "GlassActSession", "GlassActCodec", "GlassActCore", "GlassActTransport", "GlassActWire", "GlassActTestSupport"], swiftSettings: strict),
+        .testTarget(name: "ShareTests", dependencies: ["GlassActShare", "GlassActSession", "GlassActCodec", "GlassActCore", "GlassActTransport", "GlassActWire", "GlassActSync", "GlassActAudioDriverC", "GlassActTestSupport"], swiftSettings: strict),
         .testTarget(name: "AV1CoreTests", dependencies: ["AV1Core", "AV1CoreTestSupport", "GlassActTestSupport", "libaom"], swiftSettings: strict),
         .testTarget(name: "GlassActAV1Tests", dependencies: ["GlassActSync", "GlassActAV1", "AV1Core", "AV1CoreTestSupport", "AV1Encoder", "GlassActCore", "GlassActWire", "GlassActTestSupport", "libaom"],
                     exclude: ["Shaders"], swiftSettings: strict),

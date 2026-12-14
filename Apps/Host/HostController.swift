@@ -245,9 +245,68 @@ final class HostController: NSObject, SCContentSharingPickerObserver, @unchecked
     }
 
     func recoverInterruptedTraces() { shareServer.recoverInterruptedTraces() }
+    func recoverInterruptedAudioOutput() { shareServer.recoverInterruptedAudioOutput() }
     func agentPolicyChanged() { shareServer.agentPolicyChanged() }
     func pauseAgent() { shareServer.pauseAgent() }
     func resumeAgent() { shareServer.resumeAgent() }
+
+    // MARK: - Surround Audio Driver (`GlassActAudio.driver`)
+
+    func virtualAudioDriverStatus() -> VirtualAudioDriverStatus {
+        let status = VirtualAudioDriverInstaller.status()
+        _ = shareServer.refreshVirtualAudioDriverAvailability()
+        return status
+    }
+
+    func installSurroundAudioDriver(
+        completion: @escaping @MainActor (Result<VirtualAudioDriverStatus, VirtualAudioDriverError>) -> Void
+    ) {
+        shareServer.stopVirtualAudioForDriverChange()
+        let hostBundleURL = Bundle.main.bundleURL
+        let controller = self
+        DispatchQueue.global(qos: .userInitiated).async {
+            let result = VirtualAudioDriverInstaller.install(from: hostBundleURL)
+            DispatchQueue.main.async {
+                _ = controller.shareServer.refreshVirtualAudioDriverAvailability()
+                switch result {
+                case .success(let status):
+                    controller.onStatus("surround audio driver installed (\(status))")
+                case .failure(.cancelled):
+                    break
+                case .failure(let error):
+                    controller.onStatus("surround audio driver install failed: \(error.localizedDescription)")
+                }
+                MainActor.assumeIsolated {
+                    completion(result)
+                }
+            }
+        }
+    }
+
+    func uninstallSurroundAudioDriver(
+        completion: @escaping @MainActor (Result<Void, VirtualAudioDriverError>) -> Void
+    ) {
+        shareServer.stopVirtualAudioForDriverChange()
+        let hostBundleURL = Bundle.main.bundleURL
+        let controller = self
+        DispatchQueue.global(qos: .userInitiated).async {
+            let result = VirtualAudioDriverInstaller.uninstall(hostBundleURL: hostBundleURL)
+            DispatchQueue.main.async {
+                _ = controller.shareServer.refreshVirtualAudioDriverAvailability()
+                switch result {
+                case .success:
+                    controller.onStatus("surround audio driver uninstalled")
+                case .failure(.cancelled):
+                    break
+                case .failure(let error):
+                    controller.onStatus("surround audio driver uninstall failed: \(error.localizedDescription)")
+                }
+                MainActor.assumeIsolated {
+                    completion(result)
+                }
+            }
+        }
+    }
 
     // MARK: - Identity (§13)
 

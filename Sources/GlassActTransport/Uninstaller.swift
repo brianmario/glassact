@@ -38,6 +38,7 @@ public enum Uninstaller {
                     || name == "agent-audit.log.1"
                     || name == "traces"
                     || name == "identity.p12"
+                    || name == "saved-audio-output.json"
                     || isStagedKey(name, prefix: "identity")
             },
             removeParentIfEmpty: true,

@@ -12,6 +12,8 @@
 	<string>$(GLASSACT_SPARKLE_PUBLIC_KEY)</string>
 	<key>SUAllowsAutomaticUpdates</key>
 	<false/>
+	<key>NSAudioCaptureUsageDescription</key>
+	<string>Glass Act Host captures system audio when you enable Share System Audio so connected viewers can hear sound from apps on this Mac.</string>
 	<key>NSBonjourServices</key>
 	<array>
 		<string>_glassact._udp</string>
