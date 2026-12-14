@@ -962,22 +962,22 @@ struct VirtualAudioDriverTests {
         }
         defer { server.stop() }
 
-        // Driver NOT loaded: stereo + enhanced audio transport
+        // Driver NOT loaded: stereo + enhanced audio transport + piggybacked RED redundancy
         let stereoOnly = server.advertisedAudioCapabilities()
-        #expect(stereoOnly == (WireCaps.systemAudio | WireCaps.audioOpus | WireCaps.audioEnhanced))
+        #expect(stereoOnly == (WireCaps.systemAudio | WireCaps.audioOpus | WireCaps.audioEnhanced | WireCaps.audioRedundancy))
         #expect(!server.isVirtualAudioDriverLoaded)
 
-        // Driver becomes loaded: advertises stereo + 5.1 + 7.1 + enhanced audio transport
+        // Driver becomes loaded: advertises stereo + 5.1 + 7.1 + enhanced + RED
         hal.plugInLoaded = true
         #expect(server.refreshVirtualAudioDriverAvailability())
         #expect(server.isVirtualAudioDriverLoaded)
         let withSurround = server.advertisedAudioCapabilities()
-        #expect(withSurround == (WireCaps.systemAudio | WireCaps.audioOpus | WireCaps.audioOpus51 | WireCaps.audioOpus71 | WireCaps.audioEnhanced))
+        #expect(withSurround == (WireCaps.systemAudio | WireCaps.audioOpus | WireCaps.audioOpus51 | WireCaps.audioOpus71 | WireCaps.audioEnhanced | WireCaps.audioRedundancy))
 
-        // Driver uninstalled: drops back to stereo + enhanced only
+        // Driver uninstalled: drops back to stereo + enhanced + RED only
         hal.plugInLoaded = false
         #expect(!server.refreshVirtualAudioDriverAvailability())
-        #expect(server.advertisedAudioCapabilities() == (WireCaps.systemAudio | WireCaps.audioOpus | WireCaps.audioEnhanced))
+        #expect(server.advertisedAudioCapabilities() == (WireCaps.systemAudio | WireCaps.audioOpus | WireCaps.audioEnhanced | WireCaps.audioRedundancy))
 
         // Crash recovery hook restores stranded output device on launch
         hal.plugInLoaded = true

@@ -48,6 +48,67 @@ package struct SystemAudioPacketizer {
         enhanced: Bool,
         captureTimestampUS: UInt64
     ) -> Data? {
+        let (seq, gen) = advanceHeader(codec: codec, first: first)
+        if enhanced {
+            return AudioExtendedDatagram(
+                sequence: seq,
+                generation: gen,
+                codec: codec.id,
+                frameDuration: codec.frameDuration,
+                captureTimestampUS: captureTimestampUS
+            ).encode(bytes)
+        }
+        return AudioDatagram(sequence: seq, generation: gen, codec: codec.id).encode(bytes)
+    }
+
+    /// Encodes one `0x42` audio datagram with optional piggybacked RED blocks (`WireCaps.audioRedundancy`).
+    /// Falls back cleanly to a plain `0x42` datagram when no RED blocks are supplied or if the
+    /// combined datagram would exceed `AudioExtendedDatagram.maximumSize` (1,200 B).
+    package mutating func packetWithRedundancy(
+        _ primary: UnsafeRawBufferPointer,
+        codec: SystemAudioCodec,
+        first: Bool,
+        captureTimestampUS: UInt64,
+        redFirst: (offset: UInt8, payload: UnsafeRawBufferPointer)?,
+        redSecond: (offset: UInt8, payload: UnsafeRawBufferPointer)?,
+        redStereoFallback: Bool
+    ) -> Data? {
+        let (seq, gen) = advanceHeader(codec: codec, first: first)
+        if let redFirst,
+           let combined = AudioExtendedDatagram.encodeWithRedundancy(
+               sequence: seq,
+               generation: gen,
+               codec: codec.id,
+               frameDuration: codec.frameDuration,
+               captureTimestampUS: captureTimestampUS,
+               primary: primary,
+               redFirst: redFirst,
+               redSecond: redSecond,
+               redStereoFallback: redStereoFallback
+           )
+        {
+            return combined
+        }
+        return AudioExtendedDatagram(
+            sequence: seq,
+            generation: gen,
+            codec: codec.id,
+            frameDuration: codec.frameDuration,
+            captureTimestampUS: captureTimestampUS
+        ).encode(primary)
+    }
+
+    /// Previews the `(sequence, generation)` that the next `packet*` call will assign without
+    /// advancing the packetizer (used to feed `AudioREDEncoder` before framing).
+    package func nextIdentity(codec: SystemAudioCodec, first: Bool) -> (sequence: UInt32, generation: UInt16) {
+        let duration = codec.frameDuration
+        if first || activeCodec != codec.id || activeDuration != duration {
+            return (0, generation &+ 1)
+        }
+        return (sequence, generation)
+    }
+
+    private mutating func advanceHeader(codec: SystemAudioCodec, first: Bool) -> (sequence: UInt32, generation: UInt16) {
         let duration = codec.frameDuration
         if first || activeCodec != codec.id || activeDuration != duration {
             generation &+= 1
@@ -60,16 +121,7 @@ package struct SystemAudioPacketizer {
         lastSequence = seq
         lastGeneration = gen
         sequence &+= 1
-        if enhanced {
-            return AudioExtendedDatagram(
-                sequence: seq,
-                generation: gen,
-                codec: codec.id,
-                frameDuration: duration,
-                captureTimestampUS: captureTimestampUS
-            ).encode(bytes)
-        }
-        return AudioDatagram(sequence: seq, generation: gen, codec: codec.id).encode(bytes)
+        return (seq, gen)
     }
 }
 
@@ -157,15 +209,17 @@ package final class SystemAudioReceiver {
         insert(.legacy(header), data: data, allowed: allowed, enhancedAllowed: false, nowUS: nowUS)
     }
 
-    /// Handles legacy `0x41`, enhanced `0x42` (5 ms / 10 ms + capture timestamps), and
-    /// `0x43` strided XOR FEC parity packets. Returns `true` when at least one media
-    /// packet (direct or FEC-recovered) was inserted into playout.
+    /// Handles legacy `0x41`, enhanced `0x42` (5 ms / 10 ms + capture timestamps + optional
+    /// piggybacked RED behind `WireCaps.audioRedundancy`), and `0x43` strided XOR FEC parity
+    /// packets. Returns `true` when at least one media packet (direct or FEC-recovered) was
+    /// inserted into playout.
     @discardableResult
     package func insert(
         _ wirePacket: AudioWirePacket,
         data: Data,
         allowed: UInt32,
         enhancedAllowed: Bool,
+        redundancyAllowed: Bool = false,
         nowUS: UInt64
     ) -> Bool {
         let hdrSize = wirePacket.headerSize
@@ -190,19 +244,61 @@ package final class SystemAudioReceiver {
             }
 
         case let .extended(h):
+            if h.hasRedundancy && !redundancyAllowed { return false }
             return data.withUnsafeBytes { bytes in
-                let payload = UnsafeRawBufferPointer(rebasing: bytes[hdrSize...])
-                return insertMedia(
+                guard let layout = h.parsePayloadLayout(bytes) else { return false }
+                let primary = UnsafeRawBufferPointer(
+                    rebasing: bytes[layout.primaryStart..<(layout.primaryStart + layout.primaryLength)]
+                )
+                let insertedPrimary = insertMedia(
                     sequence: h.sequence,
                     generation: h.generation,
                     codecID: h.codec,
                     frameDuration: h.frameDuration,
                     captureTimestampUS: h.captureTimestampUS,
-                    payload: payload,
+                    payload: primary,
                     allowed: allowed,
                     nowUS: nowUS,
-                    recordForFEC: true
+                    recordForFEC: !h.hasRedundancy
                 )
+                guard h.hasRedundancy,
+                      generation == h.generation,
+                      let codec, codec.id == h.codec, codec.frameDuration == h.frameDuration,
+                      let playout else {
+                    return insertedPrimary
+                }
+                playout.noteFECActivity(spanPackets: Int(layout.maxRedOffset), nowUS: nowUS)
+                let frameUS = h.frameDuration.durationUS
+                var insertedAny = insertedPrimary
+                if layout.redCount >= 1 && h.sequence >= UInt32(layout.red0Offset) {
+                    let targetSeq = h.sequence &- UInt32(layout.red0Offset)
+                    let shiftUS = UInt64(layout.red0Offset) * frameUS
+                    let targetCapUS = h.captureTimestampUS > shiftUS ? h.captureTimestampUS - shiftUS : 0
+                    let redSlice = UnsafeRawBufferPointer(
+                        rebasing: bytes[layout.red0Start..<(layout.red0Start + layout.red0Length)]
+                    )
+                    if playout.insertRED(
+                        redSlice, index: targetSeq, nowUS: nowUS,
+                        captureTimestampUS: targetCapUS, stereoFallback: h.isRedStereoFallback
+                    ) {
+                        insertedAny = true
+                    }
+                }
+                if layout.redCount >= 2 && h.sequence >= UInt32(layout.red1Offset) {
+                    let targetSeq = h.sequence &- UInt32(layout.red1Offset)
+                    let shiftUS = UInt64(layout.red1Offset) * frameUS
+                    let targetCapUS = h.captureTimestampUS > shiftUS ? h.captureTimestampUS - shiftUS : 0
+                    let redSlice = UnsafeRawBufferPointer(
+                        rebasing: bytes[layout.red1Start..<(layout.red1Start + layout.red1Length)]
+                    )
+                    if playout.insertRED(
+                        redSlice, index: targetSeq, nowUS: nowUS,
+                        captureTimestampUS: targetCapUS, stereoFallback: h.isRedStereoFallback
+                    ) {
+                        insertedAny = true
+                    }
+                }
+                return insertedAny
             }
 
         case let .fec(h):

@@ -1,19 +1,34 @@
 package import GlassActWire
 
-/// Active strided XOR parity configuration for adaptive audio FEC (§3.3, §4.1).
-/// Clean LAN links run `.off` (`0%` bandwidth tax, zero extra packets).
+/// Active adaptive audio FEC configuration (§3.3, §4.1).
+/// Clean LAN links run `.off` (`0 %` bandwidth, packet, and CPU tax).
+/// Peers with `WireCaps.audioRedundancy` use compact piggybacked low-bitrate CELT
+/// redundancy (`RED`) inside `0x42` (zero extra UDP packets, 5–20 ms lookahead);
+/// peers with only `WireCaps.audioEnhanced` fall back to `0x43` strided XOR parity.
 package enum AudioFECProfile: Equatable, Hashable, Sendable {
-    /// Disabled: zero parity packets emitted.
+    /// Disabled: zero FEC overhead.
     case off
-    /// Light single-loss protection: 1 parity packet per `groupCount` consecutive frames
-    /// (`K = 4, S = 1` at 5 ms = 25 % overhead; `K = 3, S = 1` at 10 ms = 33 % overhead).
+    /// Legacy `0x43` light single-loss XOR parity (`K = 4, S = 1` at 5 ms = 25 %;
+    /// `K = 3, S = 1` at 10 ms = 33 %).
     case light(groupCount: UInt8, stride: UInt8)
-    /// Burst-resilient interleaved XOR (`K = 2, S = 2` = 50 % overhead): recovers any
-    /// isolated drop or 2-packet consecutive burst.
+    /// Legacy `0x43` burst-resilient interleaved XOR (`K = 3, S = 2` at 5 ms = 33 %;
+    /// `K = 2, S = 2` at 10 ms = 50 %): recovers isolated drops and 2-packet bursts.
     case burst(groupCount: UInt8, stride: UInt8)
-    /// Heavy delayed redundancy (`K = 1, S = 1` delayed by 1 media packet = 100 % overhead):
-    /// separates original and copy by one packet interval to survive burst drops on lossy paths.
+    /// Legacy `0x43` heavy delayed redundancy (`K = 1, S = 1` delayed by 1 media packet = 100 %):
+    /// reserved for sustained severe loss when burst XOR is overwhelmed.
     case heavy
+    /// Additive `WireCaps.audioRedundancy`: 1 piggybacked low-bitrate CELT block at
+    /// `seq - offset` (default `offset = 1`, `span = 1` pkt = 5/10 ms). Recovers ~95–98 %
+    /// of uniform drops with zero extra UDP packets.
+    case redSingle(offset: UInt8)
+    /// Additive `WireCaps.audioRedundancy`: 1 piggybacked low-bitrate CELT block at
+    /// `seq - offset` (default `offset = 2`, `span = 2` pkts = 10/20 ms). Recovers ~95–98 %
+    /// of isolated drops AND 2-packet consecutive bursts at the same bandwidth as `.redSingle`.
+    case redBurst(offset: UInt8)
+    /// Additive `WireCaps.audioRedundancy`: 2 piggybacked low-bitrate CELT blocks at
+    /// `seq - firstOffset` and `seq - secondOffset` (default `1, 3`, `span = 3` pkts = 15/30 ms).
+    /// Recovers isolated, 2-packet, and 3-packet bursts under severe loss (`>= 10 %`).
+    case redDouble(firstOffset: UInt8, secondOffset: UInt8)
 
     package static func lightDefault(for frameDuration: AudioFrameDuration) -> Self {
         switch frameDuration {
@@ -22,17 +37,50 @@ package enum AudioFECProfile: Equatable, Hashable, Sendable {
         }
     }
 
+    package static func burstDefault(for frameDuration: AudioFrameDuration) -> Self {
+        // K=2, S=2 (span = 2 pkts: 10 ms at 5 ms, 20 ms at 10 ms) fits comfortably inside
+        // adaptive playout headroom with 0 late parities; K=3/4 S=2 (span 4–6) pushes 5 ms
+        // and 10 ms playout age to the 50–60 ms ceiling and drops late recoveries.
+        .burst(groupCount: 2, stride: 2)
+    }
+
     package static var burstDefault: Self {
         .burst(groupCount: 2, stride: 2)
+    }
+
+    package static var redSingleDefault: Self {
+        .redSingle(offset: 1)
+    }
+
+    package static var redBurstDefault: Self {
+        .redBurst(offset: 2)
+    }
+
+    package static var redDoubleDefault: Self {
+        .redDouble(firstOffset: 1, secondOffset: 3)
     }
 
     package var isActive: Bool {
         self != .off
     }
 
+    package var isRED: Bool {
+        switch self {
+        case .redSingle, .redBurst, .redDouble: true
+        case .off, .light, .burst, .heavy: false
+        }
+    }
+
+    package var isXOR: Bool {
+        switch self {
+        case .light, .burst, .heavy: true
+        case .off, .redSingle, .redBurst, .redDouble: false
+        }
+    }
+
     package var groupCount: UInt8 {
         switch self {
-        case .off: 0
+        case .off, .redSingle, .redBurst, .redDouble: 0
         case let .light(k, _), let .burst(k, _): k
         case .heavy: 1
         }
@@ -40,43 +88,63 @@ package enum AudioFECProfile: Equatable, Hashable, Sendable {
 
     package var stride: UInt8 {
         switch self {
-        case .off: 0
+        case .off, .redSingle, .redBurst, .redDouble: 0
         case let .light(_, s), let .burst(_, s): s
         case .heavy: 1
         }
     }
 
-    /// Maximum packet intervals between the first protected media packet and its parity packet.
+    /// Maximum packet intervals between a protected media packet and its FEC recovery packet.
     package var recoverySpanPackets: Int {
         switch self {
         case .off: 0
         case let .light(k, s), let .burst(k, s): max(1, (Int(k) - 1) * Int(s))
         case .heavy: 1
+        case let .redSingle(d), let .redBurst(d): Int(d)
+        case let .redDouble(d1, d2): Int(max(d1, d2))
         }
     }
 }
 
 /// Host-side adaptive audio FEC controller (queue-confined on `glassact.host.audio`).
-/// Starts `.off` (`0%` tax on clean LAN), snaps up immediately when the Viewer reports
-/// audio loss via `AUDIO_FEEDBACK`, and steps back down smoothly after 5 s of clean feedback.
+/// Starts `.off` (`0 %` tax on clean LAN), fast-attacks to tier 1 on the first observed
+/// loss, gates higher-tier escalations on actual post-FEC `unrecoveredPermille` smoothed
+/// over time (preventing short 100 ms fast-trigger windows from falsely escalating), and
+/// steps down smoothly after 5 s of clean feedback.
 package struct AdaptiveAudioFECController: Sendable {
     package static let stepDownCleanWindowUS: UInt64 = 5_000_000
+    private static let ewmaTauUS: Double = 1_500_000.0
+    private static let tier1EscalationGraceUS: UInt64 = 400_000
+    private static let tier2EscalationGraceUS: UInt64 = 600_000
 
     package var mode: AudioFECMode = .automatic
+    package var supportsRedundancy: Bool = false
     package private(set) var profile: AudioFECProfile = .off
     package private(set) var recommendedPacketLossPercent: UInt32 = 0
     private var cleanSinceUS: UInt64?
+    private var lastFeedbackUS: UInt64?
+    private var lastEscalationUS: UInt64?
+    private var smoothedLossPermille: Double = 0
+    private var smoothedUnrecoveredPermille: Double = 0
     private var lastFrameDuration: AudioFrameDuration = .ms10
 
-    package init(mode: AudioFECMode = .automatic) {
+    package init(mode: AudioFECMode = .automatic, supportsRedundancy: Bool = false) {
         self.mode = mode
+        self.supportsRedundancy = supportsRedundancy
     }
 
-    package mutating func reset(frameDuration: AudioFrameDuration) {
+    package mutating func reset(frameDuration: AudioFrameDuration, supportsRedundancy: Bool? = nil) {
+        if let supportsRedundancy {
+            self.supportsRedundancy = supportsRedundancy
+        }
         lastFrameDuration = frameDuration
         cleanSinceUS = nil
+        lastFeedbackUS = nil
+        lastEscalationUS = nil
+        smoothedLossPermille = 0
+        smoothedUnrecoveredPermille = 0
         recommendedPacketLossPercent = 0
-        profile = mode == .on ? .lightDefault(for: frameDuration) : .off
+        profile = mode == .on ? tierProfile(rank: 1, frameDuration: frameDuration) : .off
     }
 
     @discardableResult
@@ -90,15 +158,16 @@ package struct AdaptiveAudioFECController: Sendable {
             profile = .off
             recommendedPacketLossPercent = 0
             cleanSinceUS = nil
+            lastEscalationUS = nil
+            smoothedLossPermille = 0
+            smoothedUnrecoveredPermille = 0
         case .on:
-            if profile == .off {
-                profile = .lightDefault(for: frameDuration)
-            } else if case .light = profile {
-                profile = .lightDefault(for: frameDuration)
-            }
+            let rank = max(1, tierRank(profile))
+            profile = tierProfile(rank: rank, frameDuration: frameDuration)
         case .automatic:
-            if case .light = profile {
-                profile = .lightDefault(for: frameDuration)
+            let rank = tierRank(profile)
+            if rank > 0 {
+                profile = tierProfile(rank: rank, frameDuration: frameDuration)
             }
         }
         return profile != oldProfile || recommendedPacketLossPercent != oldLoss
@@ -120,88 +189,416 @@ package struct AdaptiveAudioFECController: Sendable {
             profile = .off
             recommendedPacketLossPercent = 0
             cleanSinceUS = nil
+            lastFeedbackUS = nowUS
+            lastEscalationUS = nil
+            smoothedLossPermille = 0
+            smoothedUnrecoveredPermille = 0
             return profile != oldProfile || recommendedPacketLossPercent != oldLoss
         }
 
         let loss = feedback.lossPermille
-        let floorProfile: AudioFECProfile = mode == .on ? .lightDefault(for: frameDuration) : .off
-        let rawDesired: AudioFECProfile
-        if loss >= 120 {
-            // Never jump directly `.off -> .heavy` on a single short-window trigger;
-            // engage `.burst` first and escalate `.burst -> .heavy` if severe loss persists.
-            rawDesired = profile == .off ? .burstDefault : .heavy
-        } else if loss >= 30 {
-            rawDesired = .burstDefault
-        } else if loss >= 5 {
-            rawDesired = .lightDefault(for: frameDuration)
+        let unrec = feedback.unrecoveredPermille
+        let dtUS: UInt64
+        if let prev = lastFeedbackUS {
+            dtUS = nowUS >= prev ? min(2_000_000, max(50_000, nowUS - prev)) : 500_000
         } else {
-            rawDesired = floorProfile
+            dtUS = 500_000
         }
-        let desired = tierRank(rawDesired) < tierRank(floorProfile) ? floorProfile : rawDesired
+        lastFeedbackUS = nowUS
 
-        if tierRank(desired) > tierRank(profile) {
-            // Fast attack on rising loss.
-            profile = desired
-            cleanSinceUS = nil
-            let reportedPct = UInt32(min(50, (Int(loss) + 5) / 10))
-            recommendedPacketLossPercent = max(recommendedPacketLossPercent, max(1, reportedPct))
-        } else if tierRank(desired) == tierRank(profile) {
-            // Stable at the active tier.
-            cleanSinceUS = nil
-            if case .light = profile {
-                profile = .lightDefault(for: frameDuration)
-            }
-            if loss >= 5 {
-                let reportedPct = UInt32(min(50, (Int(loss) + 5) / 10))
-                recommendedPacketLossPercent = max(recommendedPacketLossPercent, max(1, reportedPct))
-            } else if profile == .off {
-                recommendedPacketLossPercent = 0
-            }
+        let currentRank = tierRank(profile)
+        let floorRank = mode == .on ? 1 : 0
+
+        // Time-weighted EWMA prevents tiny 100 ms fast-trigger windows (10 packets at 10 ms)
+        // from inflating a single concealment into a 100–200‰ spike.
+        let alpha = min(1.0, Double(dtUS) / Self.ewmaTauUS)
+        let inPostEscalationSettle: Bool
+        if let esc = lastEscalationUS {
+            inPostEscalationSettle = nowUS < esc || (nowUS - esc) < 200_000
         } else {
-            // Sustained loss below the active tier: step down one tier every `stepDownCleanWindowUS`.
-            if let since = cleanSinceUS {
-                if nowUS >= since, nowUS - since >= Self.stepDownCleanWindowUS {
-                    profile = stepDown(from: profile, floor: desired, frameDuration: frameDuration)
-                    cleanSinceUS = tierRank(profile) > tierRank(desired) ? nowUS : nil
-                    if profile == .off {
-                        recommendedPacketLossPercent = 0
-                    } else {
-                        let reportedPct = loss >= 5 ? UInt32(min(50, (Int(loss) + 5) / 10)) : 0
-                        recommendedPacketLossPercent = max(reportedPct, recommendedPacketLossPercent / 2)
+            inPostEscalationSettle = false
+        }
+
+        if currentRank == 0 && (loss >= 5 || unrec >= 5) {
+            smoothedLossPermille = min(Double(loss), 60.0)
+            smoothedUnrecoveredPermille = 0.0
+        } else {
+            smoothedLossPermille += alpha * (Double(loss) - smoothedLossPermille)
+            if !inPostEscalationSettle {
+                smoothedUnrecoveredPermille += alpha * (Double(unrec) - smoothedUnrecoveredPermille)
+            }
+        }
+
+        let graceElapsed: Bool
+        if let esc = lastEscalationUS {
+            let required = currentRank <= 1 ? Self.tier1EscalationGraceUS : Self.tier2EscalationGraceUS
+            graceElapsed = nowUS >= esc && (nowUS - esc) >= required
+        } else {
+            graceElapsed = true
+        }
+
+        var nextRank = currentRank
+        switch currentRank {
+        case 0:
+            // Fast attack from `.off` -> tier 1 on the first observed loss.
+            // Never jump straight past tier 1 on an opening window (which can include
+            // adaptive jitter-buffer startup expansion concealments).
+            if loss >= 5 || unrec >= 5 {
+                nextRank = 1
+            }
+        case 1:
+            // Escalate tier 1 -> tier 2 only when post-FEC residual concealments in the
+            // current window prove tier 1 is insufficient (e.g. 2-packet bursts defeating
+            // S=1 XOR or d=1 RED). Never escalate on an `unrec == 0` feedback.
+            // Switching `.redSingle(1) -> .redBurst(2)` costs 0 % extra bandwidth (still
+            // 1 RED block/pkt), so use a responsive threshold; XOR `.light -> .burst`
+            // increases parity overhead (25–33 % -> 50 %), so require sustained burst loss.
+            if graceElapsed && unrec > 0 {
+                if supportsRedundancy {
+                    if smoothedUnrecoveredPermille >= 8.0 || (dtUS >= 400_000 && unrec >= 18) {
+                        nextRank = 2
+                    }
+                } else {
+                    if smoothedUnrecoveredPermille >= 18.0 || (dtUS >= 400_000 && unrec >= 28) {
+                        nextRank = 2
                     }
                 }
+            }
+        case 2:
+            // Escalate tier 2 -> tier 3 only under sustained severe loss or 3+ packet bursts
+            // that overwhelm tier 2. Never escalate on an `unrec == 0` feedback.
+            if graceElapsed && unrec > 0
+                && ((smoothedUnrecoveredPermille >= 22.0 && smoothedLossPermille >= 80.0)
+                    || smoothedUnrecoveredPermille >= 32.0
+                    || (dtUS >= 400_000 && loss >= 120 && unrec >= 20))
+            {
+                nextRank = 3
+            }
+        default:
+            break
+        }
+
+        if nextRank > currentRank {
+            profile = tierProfile(rank: nextRank, frameDuration: frameDuration)
+            cleanSinceUS = nil
+            lastEscalationUS = nowUS
+            // Judge the newly engaged tier strictly on its own post-escalation recovery.
+            smoothedUnrecoveredPermille = 0.0
+        } else {
+            // Determine whether the link has improved enough to step down a tier.
+            let desiredHoldRank: Int
+            if loss < 5 && unrec == 0 && smoothedLossPermille < 5.0 && smoothedUnrecoveredPermille < 3.0 {
+                desiredHoldRank = floorRank
+            } else if currentRank == 3 && unrec == 0 && smoothedUnrecoveredPermille < 6.0
+                && smoothedLossPermille < 70.0
+            {
+                desiredHoldRank = 2
+            } else if currentRank == 2 && unrec == 0 && smoothedUnrecoveredPermille < 4.0
+                && smoothedLossPermille < 20.0
+            {
+                desiredHoldRank = max(floorRank, 1)
             } else {
-                cleanSinceUS = nowUS
+                desiredHoldRank = max(floorRank, currentRank)
+            }
+
+            if desiredHoldRank < currentRank {
+                if let since = cleanSinceUS {
+                    if nowUS >= since, nowUS - since >= Self.stepDownCleanWindowUS {
+                        let stepped = max(desiredHoldRank, currentRank - 1)
+                        profile = tierProfile(rank: stepped, frameDuration: frameDuration)
+                        cleanSinceUS = stepped > desiredHoldRank ? nowUS : nil
+                        if stepped == 0 {
+                            lastEscalationUS = nil
+                        }
+                    }
+                } else {
+                    cleanSinceUS = nowUS
+                }
+            } else {
+                cleanSinceUS = nil
+                let keptRank = max(floorRank, currentRank)
+                profile = tierProfile(rank: keptRank, frameDuration: frameDuration)
             }
         }
 
-        if mode == .on && profile == .off {
-            profile = .lightDefault(for: frameDuration)
+        if profile == .off {
+            recommendedPacketLossPercent = 0
+        } else {
+            let lossEstimate = max(smoothedLossPermille, Double(loss) * 0.5)
+            let pct = UInt32(min(50, max(1, Int((lossEstimate + 5.0) / 10.0))))
+            recommendedPacketLossPercent = pct
         }
+
         return profile != oldProfile || recommendedPacketLossPercent != oldLoss
     }
 
     private func tierRank(_ p: AudioFECProfile) -> Int {
         switch p {
         case .off: 0
-        case .light: 1
-        case .burst: 2
-        case .heavy: 3
+        case .light, .redSingle: 1
+        case .burst, .redBurst: 2
+        case .heavy, .redDouble: 3
         }
     }
 
-    private func stepDown(
-        from current: AudioFECProfile,
-        floor: AudioFECProfile,
-        frameDuration: AudioFrameDuration
-    ) -> AudioFECProfile {
-        let next: AudioFECProfile = switch current {
-        case .heavy: .burstDefault
-        case .burst: .lightDefault(for: frameDuration)
-        case .light: .off
-        case .off: .off
+    private func tierProfile(rank: Int, frameDuration: AudioFrameDuration) -> AudioFECProfile {
+        if supportsRedundancy {
+            switch rank {
+            case ...0: return .off
+            case 1: return .redSingleDefault
+            case 2: return .redBurstDefault
+            default: return .redDoubleDefault
+            }
         }
-        return tierRank(next) < tierRank(floor) ? floor : next
+        switch rank {
+        case ...0: return .off
+        case 1: return .lightDefault(for: frameDuration)
+        case 2: return .burstDefault(for: frameDuration)
+        default: return .heavy
+        }
+    }
+}
+
+/// Zero-allocation host-side piggybacked low-bitrate CELT redundancy encoder
+/// (`WireCaps.audioRedundancy`, §3.3, §4.1, INV-7).
+/// Stays completely idle (`0.0 µs` CPU, `0` bytes) while `profile == .off` on clean LAN.
+/// When active, encodes a compact 2.0 stereo CELT fallback frame (downmixing 5.1/7.1
+/// with unity-loudness headroom) into a fixed 16-slot ring and supplies zero-copy views
+/// for 1–2 delayed offsets (`seq - d`) to piggyback inside the outgoing `0x42` datagram.
+package final class AudioREDEncoder {
+    /// Unity headroom downmix factor (`1 / sqrt(2)`) matched by Viewer's `sqrt(2)` upmix.
+    package static let surroundDownmixScale: Float = 0.70710678
+    private static let ringCapacity = 16
+    private static let ringMask = ringCapacity - 1
+    private static let maxRedBytes = AudioExtendedDatagram.maxRedPayloadBytes
+
+    private let encoder10ms: RustOpusEncoder?
+    private let encoder5ms: RustOpusEncoder?
+    private var downmixPCM: [Float]
+    private var encodeScratch: [UInt8]
+    private var ringBytes: [UInt8]
+    private var ringSeq = [UInt32](repeating: 0, count: ringCapacity)
+    private var ringLen = [Int](repeating: 0, count: ringCapacity)
+    private var ringValid = [Bool](repeating: false, count: ringCapacity)
+
+    private var activeGeneration: UInt16 = 0
+    private var activeCodec: UInt8 = 0
+    private var activeFrameDuration: AudioFrameDuration = .ms10
+    private var configuredBitrateBPS: UInt32 = 0
+    private var configuredBandwidth: RustOpusBandwidth = .superwideband
+    private var hasStream = false
+
+    package init() {
+        encoder10ms = RustOpusEncoder(
+            channels: 2, bitrate: 32_000, bandwidth: .superwideband,
+            vbr: true, constrainedVBR: true, complexity: 5, framesPerPacket: 480
+        )
+        encoder10ms?.setPacketLossPercentage(15)
+        encoder5ms = RustOpusEncoder(
+            channels: 2, bitrate: 36_000, bandwidth: .wideband,
+            vbr: true, constrainedVBR: true, complexity: 5, framesPerPacket: 240
+        )
+        encoder5ms?.setPacketLossPercentage(15)
+        downmixPCM = [Float](repeating: 0, count: 480 * 2)
+        encodeScratch = [UInt8](repeating: 0, count: Self.maxRedBytes)
+        ringBytes = [UInt8](repeating: 0, count: Self.ringCapacity * Self.maxRedBytes)
+    }
+
+    package func reset() {
+        for i in 0..<Self.ringCapacity {
+            ringValid[i] = false
+            ringLen[i] = 0
+        }
+        encoder10ms?.reset()
+        encoder5ms?.reset()
+        hasStream = false
+    }
+
+    /// Selects the low-bitrate secondary CELT target `(bitrateBPS, bandwidth)` for the
+    /// active primary layout, bitrate, and packet duration.
+    package static func targetConfig(
+        channels: Int,
+        primaryBitrateBPS: UInt32,
+        frameDuration: AudioFrameDuration
+    ) -> (bitrateBPS: UInt32, bandwidth: RustOpusBandwidth) {
+        if channels > 2 {
+            switch frameDuration {
+            case .ms10: return (40_000, .superwideband)
+            case .ms5: return (48_000, .superwideband)
+            }
+        }
+        let halfPrimary = primaryBitrateBPS > 0 ? primaryBitrateBPS / 2 : 48_000
+        switch frameDuration {
+        case .ms10:
+            let scaled = primaryBitrateBPS > 0 ? (primaryBitrateBPS * 3) / 8 : 32_000
+            let bps = min(UInt32(32_000), max(UInt32(24_000), scaled))
+            return (bps, bps >= 32_000 ? .superwideband : .wideband)
+        case .ms5:
+            let base: UInt32 = primaryBitrateBPS >= 220_000 ? 48_000
+                : (primaryBitrateBPS >= 140_000 ? 40_000 : 36_000)
+            let bps = min(base, max(UInt32(24_000), halfPrimary))
+            return (bps, bps >= 44_000 ? .superwideband : .wideband)
+        }
+    }
+
+    /// Feeds the current block's PCM into the secondary RED encoder ring and invokes `body`
+    /// with zero-copy views of the 0, 1, or 2 delayed RED payloads matching `profile`.
+    package func feedMedia<R>(
+        sequence: UInt32,
+        generation: UInt16,
+        codec: SystemAudioCodec,
+        primaryBitrateBPS: UInt32,
+        primaryPayloadBytes: Int,
+        pcm: UnsafeBufferPointer<Float>,
+        profile: AudioFECProfile,
+        _ body: (
+            _ redFirst: (offset: UInt8, payload: UnsafeRawBufferPointer)?,
+            _ redSecond: (offset: UInt8, payload: UnsafeRawBufferPointer)?,
+            _ isStereoFallback: Bool
+        ) -> R
+    ) -> R {
+        guard profile.isRED else {
+            if hasStream { reset() }
+            return body(nil, nil, false)
+        }
+        let duration = codec.frameDuration
+        let channels = codec.channels
+        let frames = codec.frames
+        guard pcm.count == frames * channels,
+              let encoder = (duration == .ms5 ? encoder5ms : encoder10ms) else {
+            return body(nil, nil, false)
+        }
+
+        if !hasStream || activeGeneration != generation || activeCodec != codec.id || activeFrameDuration != duration {
+            reset()
+            activeGeneration = generation
+            activeCodec = codec.id
+            activeFrameDuration = duration
+            configuredBitrateBPS = 0
+            hasStream = true
+        }
+
+        let target = Self.targetConfig(
+            channels: channels, primaryBitrateBPS: primaryBitrateBPS, frameDuration: duration
+        )
+        if configuredBitrateBPS != target.bitrateBPS || configuredBandwidth != target.bandwidth {
+            encoder.setBitrate(target.bitrateBPS)
+            encoder.setBandwidth(target.bandwidth)
+            configuredBitrateBPS = target.bitrateBPS
+            configuredBandwidth = target.bandwidth
+        }
+
+        // Encode current block into the fixed ring (skip bloated RED on tiny DTX silence frames).
+        let encodedLen: Int
+        if channels == 2 {
+            encodedLen = encodeScratch.withUnsafeMutableBytes { dst in
+                encoder.encode(pcm, frameSamples: frames, into: dst)
+            }
+        } else {
+            downmixToStereo(pcm, channels: channels, frames: frames)
+            encodedLen = downmixPCM.withUnsafeBufferPointer { stBuf in
+                let view = UnsafeBufferPointer(rebasing: stBuf[0..<(frames * 2)])
+                return encodeScratch.withUnsafeMutableBytes { dst in
+                    encoder.encode(view, frameSamples: frames, into: dst)
+                }
+            }
+        }
+
+        let curSlot = Int(sequence) & Self.ringMask
+        if encodedLen >= AudioExtendedDatagram.minRedPayloadBytes,
+           encodedLen <= Self.maxRedBytes,
+           primaryPayloadBytes > encodedLen
+        {
+            let curBase = curSlot * Self.maxRedBytes
+            ringBytes.withUnsafeMutableBytes { dst in
+                encodeScratch.withUnsafeBytes { src in
+                    UnsafeMutableRawBufferPointer(rebasing: dst[curBase..<(curBase + encodedLen)])
+                        .copyMemory(from: UnsafeRawBufferPointer(rebasing: src[0..<encodedLen]))
+                }
+            }
+            ringSeq[curSlot] = sequence
+            ringLen[curSlot] = encodedLen
+            ringValid[curSlot] = true
+        } else {
+            ringValid[curSlot] = false
+            ringLen[curSlot] = 0
+        }
+
+        // Resolve requested delayed offset(s) from the ring (16 slots >> max offset 8).
+        let off1: UInt8
+        let off2: UInt8
+        switch profile {
+        case let .redSingle(d), let .redBurst(d):
+            off1 = d
+            off2 = 0
+        case let .redDouble(d1, d2):
+            off1 = d1
+            off2 = d2
+        default:
+            return body(nil, nil, false)
+        }
+
+        let isStereoFallback = channels > 2
+        return ringBytes.withUnsafeBytes { raw in
+            var first: (offset: UInt8, payload: UnsafeRawBufferPointer)?
+            var second: (offset: UInt8, payload: UnsafeRawBufferPointer)?
+
+            if off1 >= 1 && off1 <= AudioExtendedDatagram.maxRedOffset && sequence >= UInt32(off1) {
+                let targetSeq = sequence &- UInt32(off1)
+                let slot = Int(targetSeq) & Self.ringMask
+                if ringValid[slot] && ringSeq[slot] == targetSeq && ringLen[slot] >= AudioExtendedDatagram.minRedPayloadBytes {
+                    let start = slot * Self.maxRedBytes
+                    first = (off1, UnsafeRawBufferPointer(rebasing: raw[start..<(start + ringLen[slot])]))
+                }
+            }
+            if off2 >= 1 && off2 <= AudioExtendedDatagram.maxRedOffset && off2 != off1 && sequence >= UInt32(off2) {
+                let targetSeq = sequence &- UInt32(off2)
+                let slot = Int(targetSeq) & Self.ringMask
+                if ringValid[slot] && ringSeq[slot] == targetSeq && ringLen[slot] >= AudioExtendedDatagram.minRedPayloadBytes {
+                    let start = slot * Self.maxRedBytes
+                    let entry = (off2, UnsafeRawBufferPointer(rebasing: raw[start..<(start + ringLen[slot])]))
+                    if first == nil {
+                        first = entry
+                    } else {
+                        second = entry
+                    }
+                }
+            }
+            return body(first, second, isStereoFallback)
+        }
+    }
+
+    private func downmixToStereo(_ src: UnsafeBufferPointer<Float>, channels: Int, frames: Int) {
+        let scale = Self.surroundDownmixScale
+        let centerGain: Float = 0.70710678
+        let surroundGain: Float = 0.5
+        downmixPCM.withUnsafeMutableBufferPointer { dst in
+            if channels == 6 {
+                // Core Audio MPEG_5_1_A: 0=L, 1=R, 2=C, 3=LFE, 4=Ls, 5=Rs
+                for f in 0..<frames {
+                    let s = f * 6
+                    let l = (src[s] + centerGain * src[s + 2] + surroundGain * src[s + 4]) * scale
+                    let r = (src[s + 1] + centerGain * src[s + 2] + surroundGain * src[s + 5]) * scale
+                    dst[f * 2] = max(-1.0, min(1.0, l))
+                    dst[f * 2 + 1] = max(-1.0, min(1.0, r))
+                }
+            } else if channels == 8 {
+                // Core Audio MPEG_7_1_C: 0=L, 1=R, 2=C, 3=LFE, 4=Ls, 5=Rs, 6=Rls, 7=Rrs
+                for f in 0..<frames {
+                    let s = f * 8
+                    let l = (src[s] + centerGain * src[s + 2] + surroundGain * (src[s + 4] + src[s + 6])) * scale
+                    let r = (src[s + 1] + centerGain * src[s + 2] + surroundGain * (src[s + 5] + src[s + 7])) * scale
+                    dst[f * 2] = max(-1.0, min(1.0, l))
+                    dst[f * 2 + 1] = max(-1.0, min(1.0, r))
+                }
+            } else {
+                for f in 0..<frames {
+                    let s = f * channels
+                    dst[f * 2] = src[s]
+                    dst[f * 2 + 1] = channels > 1 ? src[s + 1] : src[s]
+                }
+            }
+        }
     }
 }
 
@@ -248,7 +645,7 @@ package final class AudioFECEncoder {
         profile: AudioFECProfile,
         emit: (AudioFECDatagram, UnsafeRawBufferPointer) -> Void
     ) {
-        guard profile.isActive else {
+        guard profile.isXOR else {
             if hasStream { reset() }
             return
         }
@@ -266,7 +663,7 @@ package final class AudioFECEncoder {
         }
 
         switch profile {
-        case .off:
+        case .off, .redSingle, .redBurst, .redDouble:
             return
 
         case .heavy:

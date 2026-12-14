@@ -137,12 +137,13 @@ public final class ViewerEngine: @unchecked Sendable {
     /// (used when `initialAudioConfig.bitrateBPS == 0` so e.g. 7.1→Stereo fallback gets Stereo's preset kbps).
     package var initialAudioBitratePreset: AudioBitratePreset = .balanced
     package var onAudioPacket: ((AudioDatagram, Data, UInt32, UInt64) -> Void)?
-    package var onAudioWirePacket: ((AudioWirePacket, Data, UInt32, Bool, UInt64) -> Void)?
+    package var onAudioWirePacket: ((AudioWirePacket, Data, UInt32, Bool, Bool, UInt64) -> Void)?
     package var onAudioReset: (() -> Void)?
     private var audioPaused = false
     private var audioBlocked = false
     private var commonAudio: UInt32 { WireCaps.commonAudio(audioCapabilities, hostCaps) }
     package var commonAudioEnhanced: Bool { WireCaps.commonAudioEnhanced(audioCapabilities, hostCaps) }
+    package var commonAudioRedundancy: Bool { WireCaps.commonAudioRedundancy(audioCapabilities, hostCaps) }
 
     /// Sends live `AUDIO_CONFIG` (`0x20`) to the Host when `WireCaps.audioEnhanced` is negotiated.
     package func sendAudioConfig(_ config: AudioConfig) {
@@ -1157,10 +1158,11 @@ public final class ViewerEngine: @unchecked Sendable {
         if let wireAudio = data.withUnsafeBytes({ AudioWirePacket.parse($0) }) {
             let codecs = commonAudio & WireCaps.audioCodecs
             let enhanced = commonAudioEnhanced
+            let redundancy = commonAudioRedundancy
             if codecs != 0 && !audioPaused && !audioBlocked {
                 if let onAudioWirePacket {
                     if !wireAudio.isEnhanced || enhanced {
-                        onAudioWirePacket(wireAudio, data, codecs, enhanced, nowUS)
+                        onAudioWirePacket(wireAudio, data, codecs, enhanced, redundancy, nowUS)
                     }
                 } else if case let .legacy(audio) = wireAudio {
                     onAudioPacket?(audio, data, codecs, nowUS)
@@ -1390,6 +1392,7 @@ public final class ViewerEngine: @unchecked Sendable {
             | ColorMode.negotiate(hostCaps: hostCaps, viewerCaps: requestedColorCaps).requiredCaps
             | commonAudio
             | (commonAudioEnhanced ? WireCaps.audioEnhanced : 0)
+            | (commonAudioRedundancy ? WireCaps.audioRedundancy : 0)
             | videoCaps
             | WireCaps.hostDisplaySize
     }

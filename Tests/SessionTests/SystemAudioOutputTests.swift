@@ -301,7 +301,7 @@ import Testing
             let viewer = ViewerEngine(transport: link.b)
             let player = SystemAudioPlayer(channelLayout: layout, useTimer: false) { _ in Probe() }
             player.attach(to: viewer)
-            #expect(viewer.audioCapabilities == (WireCaps.systemAudio | layout.allowedCapabilities | WireCaps.audioEnhanced))
+            #expect(viewer.audioCapabilities == (WireCaps.systemAudio | layout.allowedCapabilities | WireCaps.audioEnhanced | WireCaps.audioRedundancy))
             viewer.stopAudio()
         }
 
@@ -568,6 +568,105 @@ import Testing
         #expect(telemetry.avSyncExtraDelayUS > 0)
         // Feedback was emitted because audio was active (and reports pre-FEC loss > 0 so Host holds FEC!).
         #expect(!feedbacks.isEmpty)
+        #expect(feedbacks.contains { $0.lossPermille > 0 && $0.unrecoveredPermille == 0 })
+    }
+
+    @Test func playerNegotiatesRedundancyAndRecoversTwoPacketBurstWithoutConcealment() throws {
+        let clock = Atomic<UInt64>(1_000_000)
+        let link = InProcLink()
+        let viewer = ViewerEngine(transport: link.b)
+        let probe = Probe()
+
+        var feedbacks: [AudioFeedback] = []
+        link.a.onControl = { data in
+            var d = ControlDeframer()
+            d.append(Array(data))
+            while let ev = d.next() {
+                if case let .message(.audioFeedback(gen, loss, unrec, jitter, delay)) = ev {
+                    feedbacks.append(AudioFeedback(
+                        generation: gen, lossPermille: loss, unrecoveredPermille: unrec,
+                        jitterUS: jitter, playoutDelayUS: delay
+                    ))
+                }
+            }
+        }
+
+        let player = SystemAudioPlayer(
+            channelLayout: .stereo,
+            initialConfig: AudioConfig(bitrateBPS: 96_000, frameDuration: .ms5, fecMode: .automatic),
+            adaptive: true,
+            clock: { clock.load(ordering: .sequentiallyConsistent) },
+            useTimer: false
+        ) { _ in probe }
+        player.attach(to: viewer)
+        defer { viewer.stopAudio() }
+        #expect(viewer.audioCapabilities & WireCaps.audioRedundancy != 0)
+
+        let hello = ControlMessage.hello(
+            ver: WireVersion.current, width: 128, height: 64, tileSize: 64,
+            pixfmt: PixelFormat.bgra8sRGB,
+            caps: WireCaps.systemAudio | WireCaps.audioOpus | WireCaps.audioEnhanced | WireCaps.audioRedundancy
+        )
+        viewer.handleControl(Data(hello.encoded()), nowUS: clock.load(ordering: .sequentiallyConsistent))
+        #expect(viewer.commonAudioRedundancy)
+
+        let encoder = try #require(SystemAudioEncoder(codec: .opus5ms))
+        let redEnc = AudioREDEncoder()
+        var packetizer = SystemAudioPacketizer()
+        var packets: [Data] = []
+        let totalBlocks = 112
+        for idx in 0..<totalBlocks {
+            let pcm = stereoTone(frames: 240)
+            let capUS = 500_000 + UInt64(idx) * 5_000
+            pcm.withUnsafeBufferPointer { buf in
+                encoder.pushInterleaved(buf, captureUS: capUS) { bytes, first in
+                    let id = packetizer.nextIdentity(codec: .opus5ms, first: first)
+                    encoder.withLastEmittedPCM { lastPCM in
+                        redEnc.feedMedia(
+                            sequence: id.sequence, generation: id.generation, codec: .opus5ms,
+                            primaryBitrateBPS: 96_000, primaryPayloadBytes: bytes.count,
+                            pcm: lastPCM, profile: .redBurstDefault
+                        ) { r0, r1, isFallback in
+                            if let d = packetizer.packetWithRedundancy(
+                                bytes, codec: .opus5ms, first: first, captureTimestampUS: capUS,
+                                redFirst: r0, redSecond: r1, redStereoFallback: isFallback
+                            ) {
+                                packets.append(d)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        #expect(packets.count == totalBlocks)
+
+        let baseNow: UInt64 = 1_000_000
+        clock.store(baseNow + 18_000, ordering: .sequentiallyConsistent)
+        viewer.handleDatagram(packets[0], nowUS: baseNow + 18_000)
+        for idx in 1..<totalBlocks {
+            let arrivalUS = baseNow + UInt64(idx) * 5_000 + 2_000
+            while let due = player.nextDeadlineForTesting(), due <= arrivalUS {
+                clock.store(due, ordering: .sequentiallyConsistent)
+                player.driveForTesting()
+                link.advance(toUS: due)
+            }
+            if idx == 4 || idx == 5 { continue } // Drop 2-packet burst; recovered via RED in seq 6 & 7!
+            clock.store(arrivalUS, ordering: .sequentiallyConsistent)
+            viewer.handleDatagram(packets[idx], nowUS: arrivalUS)
+        }
+        for _ in 0..<totalBlocks {
+            guard let due = player.nextDeadlineForTesting() else { break }
+            if let t = player.telemetrySnapshot(), t.decodedBlocks >= UInt64(totalBlocks) { break }
+            clock.store(due, ordering: .sequentiallyConsistent)
+            player.driveForTesting()
+            link.advance(toUS: due)
+        }
+        link.advance(toUS: baseNow + 2_000_000)
+
+        let telemetry = try #require(player.telemetrySnapshot())
+        #expect(telemetry.fecRecoveredBlocks == 2)
+        #expect(telemetry.decodedBlocks == UInt64(totalBlocks))
+        #expect(telemetry.concealedBlocks == 0)
         #expect(feedbacks.contains { $0.lossPermille > 0 && $0.unrecoveredPermille == 0 })
     }
 }

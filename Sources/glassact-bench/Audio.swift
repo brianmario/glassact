@@ -63,9 +63,13 @@ private func runAudio(seed: UInt64, channels: Int, frameMS: Int, bitrateKBPS: In
     let codec = baseCodec.withFrameDuration(duration)
     let label = "\(baseLabel)-\(frameMS)ms"
     guard let encoder = SystemAudioEncoder(codec: codec) else { throw BenchError("Opus encoder unavailable") }
+    let effectiveBitrateBPS: UInt32
     if bitrateKBPS > 0 {
         let clamped = AudioBitratePreset.clampBitrate(UInt32(bitrateKBPS) * 1_000, channels: channels)
         encoder.setBitrate(clamped)
+        effectiveBitrateBPS = clamped
+    } else {
+        effectiveBitrateBPS = codec.defaultBitrate
     }
 
     let blocks = 10_000 / frameMS // 10 s of tone (1,000 at 10 ms; 2,000 at 5 ms)
@@ -74,6 +78,7 @@ private func runAudio(seed: UInt64, channels: Int, frameMS: Int, bitrateKBPS: In
     var sender = SystemAudioPacketizer()
     var mediaPackets: [Data] = []
     var rawPayloads: [[UInt8]] = []
+    var rawPCMs: [[Float]] = []
     let clock = ContinuousClock()
     var encodeNS: Double = 0
 
@@ -101,6 +106,9 @@ private func runAudio(seed: UInt64, channels: Int, frameMS: Int, bitrateKBPS: In
                 if let data {
                     mediaPackets.append(data)
                     rawPayloads.append(Array(bytes))
+                    if index < blocks {
+                        rawPCMs.append(Array(input))
+                    }
                 }
             }
         }
@@ -168,11 +176,12 @@ private func runAudio(seed: UInt64, channels: Int, frameMS: Int, bitrateKBPS: In
             }
         }
 
-        let configs: [(name: String, adaptive: Bool, fixedDelayUS: UInt64, autoFEC: Bool)] = [
-            ("fixed0", false, 0, false),
-            ("fixed20", false, 20_000, false),
-            ("adaptive", true, 0, false),
-            ("adaptive+fec", true, 0, true),
+        let configs: [(name: String, adaptive: Bool, fixedDelayUS: UInt64, autoFEC: Bool, redundancy: Bool)] = [
+            ("fixed0", false, 0, false, false),
+            ("fixed20", false, 20_000, false, false),
+            ("adaptive", true, 0, false, false),
+            ("adaptive+xor", true, 0, true, false),
+            ("adaptive+red", true, 0, true, true),
         ]
 
         for cfg in configs {
@@ -181,9 +190,13 @@ private func runAudio(seed: UInt64, channels: Int, frameMS: Int, bitrateKBPS: In
                 : SystemAudioReceiver(codecs: [codec], delayUS: cfg.fixedDelayUS)
             guard receiver.capabilities != 0 else { throw BenchError("Opus decoder unavailable") }
 
-            var fecCtrl = AdaptiveAudioFECController(mode: cfg.autoFEC ? .automatic : .off)
-            fecCtrl.reset(frameDuration: duration)
+            var fecCtrl = AdaptiveAudioFECController(
+                mode: cfg.autoFEC ? .automatic : .off,
+                supportsRedundancy: cfg.redundancy
+            )
+            fecCtrl.reset(frameDuration: duration, supportsRedundancy: cfg.redundancy)
             let fecEncoder = AudioFECEncoder()
+            let redEncoder = AudioREDEncoder()
             var fecRng = BenchRNG(seed: seed ^ 0xFEC0_1234)
 
             // Pre-schedule closed-loop arrivals using a simple event priority queue (sorted array).
@@ -192,26 +205,68 @@ private func runAudio(seed: UInt64, channels: Int, frameMS: Int, bitrateKBPS: In
             var lostMedia = 0
             var fecPacketsSent = 0
             var fecBytesSent = 0
+            var redBlocksSent = 0
             var decoded = 0
             var concealed = 0
             var ages: [Double] = []
             var decodeNS: Double = 0
+            var redEncodeNS: Double = 0
             var lastFeedbackUS: UInt64 = 0
             var scalePhaseToggle = false
 
             func enqueueMedia(at idx: Int) {
                 let sendTime = UInt64(idx) * frameUS
+                let captureUS = 1_000_000 + UInt64(idx) * frameUS
+                var outboundPacket = mediaPackets[idx]
+
+                if cfg.autoFEC, cfg.redundancy, fecCtrl.profile.isRED {
+                    let t0 = clock.now
+                    rawPCMs[idx].withUnsafeBufferPointer { pcmBuf in
+                        rawPayloads[idx].withUnsafeBytes { primaryBytes in
+                            redEncoder.feedMedia(
+                                sequence: UInt32(idx),
+                                generation: 1,
+                                codec: codec,
+                                primaryBitrateBPS: effectiveBitrateBPS,
+                                primaryPayloadBytes: primaryBytes.count,
+                                pcm: pcmBuf,
+                                profile: fecCtrl.profile
+                            ) { redFirst, redSecond, isStereoFallback in
+                                if let redFirst,
+                                   let combined = AudioExtendedDatagram.encodeWithRedundancy(
+                                       sequence: UInt32(idx),
+                                       generation: 1,
+                                       codec: codec.id,
+                                       frameDuration: duration,
+                                       captureTimestampUS: captureUS,
+                                       primary: primaryBytes,
+                                       redFirst: redFirst,
+                                       redSecond: redSecond,
+                                       redStereoFallback: isStereoFallback
+                                   )
+                                {
+                                    fecBytesSent += combined.count - outboundPacket.count
+                                    redBlocksSent += redSecond == nil ? 1 : 2
+                                    outboundPacket = combined
+                                }
+                            }
+                        }
+                    }
+                    let elapsed = clock.now - t0
+                    redEncodeNS += Double(elapsed.components.seconds) * 1e9 + Double(elapsed.components.attoseconds) * 1e-9
+                }
+
                 if !dropped[idx] {
                     arrivals.append(Arrival(
                         time: sendTime + owdUS[idx],
-                        data: mediaPackets[idx],
+                        data: outboundPacket,
                         isFEC: false,
                         mediaIndex: idx
                     ))
                 } else {
                     lostMedia += 1
                 }
-                if cfg.autoFEC, fecCtrl.profile.isActive {
+                if cfg.autoFEC, fecCtrl.profile.isXOR {
                     rawPayloads[idx].withUnsafeBytes { raw in
                         fecEncoder.feedMedia(
                             sequence: UInt32(idx),
@@ -275,7 +330,7 @@ private func runAudio(seed: UInt64, channels: Int, frameMS: Int, bitrateKBPS: In
                         throw BenchError("bad audio datagram")
                     }
                     receiver.insert(parsed, data: event.data, allowed: receiver.capabilities,
-                                    enhancedAllowed: true, nowUS: event.time)
+                                    enhancedAllowed: true, redundancyAllowed: cfg.redundancy, nowUS: event.time)
                     continue
                 }
                 if let playout = receiver.playout, let now = playout.deadlineUS, now == nextEvent {
@@ -320,15 +375,19 @@ private func runAudio(seed: UInt64, channels: Int, frameMS: Int, bitrateKBPS: In
             let skipped = max(0, blocks - decoded - concealed)
             let decUS = (decoded + concealed) > 0 ? decodeNS / 1_000.0 / Double(decoded + concealed) : 0
             let fecPct = tonePayloadBytes > 0 ? (Double(fecBytesSent) * 100.0 / Double(tonePayloadBytes)) : 0.0
+            let recoveredBlocks = receiver.playout?.telemetry.fecRecoveredBlocks ?? receiver.fecRecoveredCount
+            let redEncSuffix = cfg.redundancy && redBlocksSent > 0
+                ? " redEncUS=\(String(format: "%.1f", redEncodeNS / 1_000.0 / Double(blocks)))"
+                : ""
             print("profile=\(profile.rawValue) mode=\(cfg.name) lost=\(lostMedia) " +
                   "decoded=\(decoded) concealed=\(concealed) skipped=\(skipped) " +
-                  "fecPkts=\(fecPacketsSent) fecRec=\(receiver.fecRecoveredCount) " +
+                  "fecPkts=\(fecPacketsSent) redBlks=\(redBlocksSent) fecRec=\(recoveredBlocks) " +
                   "fecPct=\(String(format: "%.1f", fecPct))% " +
                   "ageMS(p50/p95)=\(String(format: "%.1f/%.1f", percentile(ages, 0.5), percentile(ages, 0.95))) " +
-                  "decUS=\(String(format: "%.1f", decUS))")
+                  "decUS=\(String(format: "%.1f", decUS))\(redEncSuffix)")
             if profile == .clean && cfg.autoFEC {
-                guard fecPacketsSent == 0 else {
-                    throw BenchError("adaptive FEC sent \(fecPacketsSent) packets on clean LAN (expected 0)")
+                guard fecPacketsSent == 0 && redBlocksSent == 0 && fecBytesSent == 0 else {
+                    throw BenchError("adaptive FEC sent \(fecPacketsSent) pkts / \(redBlocksSent) RED blocks on clean LAN (expected 0)")
                 }
             }
             if profile == .clean && (cfg.adaptive || cfg.fixedDelayUS == 20_000) {

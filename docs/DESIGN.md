@@ -273,9 +273,11 @@ framing flags and Host monotonic capture timestamps for shared A/V sync (§5):
 | 5 | generation | u16 | advances on restart, codec/duration switch or return from suppressed silence |
 | 7 | zero | u16 | invalid tile count so tile parsers reject it |
 | 9 | codec_id | u8 | active codec (`1` stereo, `2` 5.1, `3` 7.1) |
-| 10 | flags | u16 | bit 0: `frameDuration5ms` (`0` = 10 ms / 480 frames, `1` = 5 ms / 240 frames); bits 1–15 reserved 0 |
+| 10 | flags | u8 | bit 0: `frameDuration5ms` (`0` = 10 ms / 480 frames, `1` = 5 ms / 240 frames); bit 1: `hasRedundancy` (`WireCaps.audioRedundancy`); bit 2: `redStereoFallback` (RED blocks are 2.0 stereo downmix for 5.1/7.1, valid only with bit 1); bits 3–7 reserved 0 |
+| 11 | red_count | u8 | `0` when `hasRedundancy == 0`; `1–2` piggybacked RED block count when `hasRedundancy == 1` |
 | 12 | capture_ts_us | u64 | Host monotonic capture timestamp (µs; `0` if unavailable) |
-| 20 | payload | bytes | nonempty (≤ 1,180 B), bounded and checked by the selected decoder |
+| 20 | [red_blocks] | bytes | Present only when `hasRedundancy == 1`: `red_count` blocks of `{offset u8 (1–8), len u8 (≥ 2), celt_bytes[len]}` covering `sequence - offset` |
+| … | payload | bytes | primary Opus payload, nonempty (combined datagram ≤ 1,200 B), bounded and checked by the selected decoder |
 
 When adaptive FEC activates under packet loss (§4.1), the Host also sends
 **audio FEC parity datagrams** (`0x43`, 16-byte header) covering `group_count`
@@ -297,8 +299,8 @@ media packets at spacing `stride` (`base_sequence + k * stride` for `0 ≤ k < g
 The Viewer recognizes audio (`0x41` / `0x42` / `0x43`) before processing tiles.
 Audio has no tile ACKs, fragmentation or retransmission and contributes no
 bytes to the tile delivery estimate. The packet carries the codec ID even after
-a switch so the first packet can be lost. On a clean LAN, FEC stays `.off` and
-emits zero `0x43` packets.
+a switch so the first packet can be lost. On a clean LAN, FEC stays `.off`,
+emits zero `0x43` packets, and sets `hasRedundancy = 0` (0 % overhead).
 
 **Tile records**, repeated until the datagram ends:
 
@@ -483,6 +485,7 @@ byte t/8, LSB first. Missing trailing bytes count as 0.
 | 21 | audioOpus71 | Opus Multistream 7.1 surround, codec ID 3, RFC 7845 Mapping Family 1 (5 streams / 3 coupled: `(FL, FR)`, `(SL, SR)`, `(RL, RR)`, `FC`, `LFE`), 48 kHz, one 10 ms (or 5 ms with `audioEnhanced`) frame per packet |
 | 22 | audioEnhanced | Enhanced audio pipeline: `0x42` extended audio datagrams (5 ms packet option + Host capture timestamps), `0x43` strided XOR FEC parity datagrams, and `0x20 AUDIO_CONFIG` / `0x21 AUDIO_FEEDBACK` control TLVs. Both peers must advertise it; legacy peers stay on `0x41` (§12) |
 | 23 | videoAV1_10Bit | 10-bit AV1 Main Profile (`seq_profile = 0`, `high_bitdepth = 1`, 4:2:0, `av1C` byte 2 `0x4C`) for `.p3_10` SDR and `.p3HDR10` PQ HDR sessions (§4.6, §5). Advertised by Hosts with Glass Act's hybrid AV1 encoder and Viewers whose active AV1 decoder handles 10-bit (`VTRegionDecoder.canDecodeAV1_10Bit` P010 or `OwnAV1RegionDecoder`). Released peers omit it and fall back to HEVC Main10 |
+| 24 | audioRedundancy | Piggybacked low-bitrate secondary CELT redundancy (`RED`) inside `0x42` extended audio datagrams (`hasRedundancy` / `redStereoFallback` flags, 1–2 delayed `{offset, len, celt}` blocks ahead of the primary payload, §3.3, §4.1, §5). Requires `audioEnhanced`. Cuts 5 % loss FEC overhead to ~7–17 % on 5.1/7.1 and ~22–30 % on Stereo with zero extra UDP packets and 5–20 ms lookahead; peers without it fall back to `0x43` strided XOR (§12) |
 | 31 | displayList | the host lists its displays and shares the one the viewer picks (DISPLAY_LIST, DISPLAY_SELECT, §4.10). Only the host's bit matters. Bit 31 and types 0x60–0x62 are Duo Desktop's (github.com/Stratechery/duo-desktop), taken as its builds send them |
 
 **Color negotiation (`ColorMode`, `ColorPreference`).** Both peers compute the
@@ -677,16 +680,34 @@ anchors. Opus is the codec family:
   `AUDIO_CONFIG` `setBitrate(_:)` with zero glitches and swap 10 ms ↔ 5 ms on a
   new `generation`, keeping every packet inside the 1,180-byte `0x42` ceiling.
 
-**Adaptive strided XOR FEC (`AdaptiveAudioFECController` + `AudioFECEncoder`):**
+**Adaptive audio FEC (`AdaptiveAudioFECController` + `AudioREDEncoder` / `AudioFECEncoder`):**
 when `audioEnhanced` is negotiated and `fecMode == .automatic` (the default),
-FEC starts `.off` (**0 % bandwidth, packet, and latency tax on clean LAN**). On
-`AUDIO_FEEDBACK` loss, the controller fast-attacks through `.light` (`K=4, S=1`
-at 5 ms = 25 %; `K=3, S=1` at 10 ms = 33 %), `.burst` (`K=2, S=2` = 50 %,
-recovering isolated drops and 2-packet consecutive bursts), and `.heavy`
-(`K=1, S=1` delayed copy = 100 % under sustained ≥ 12 % loss), never jumping
-`.off → .heavy` on a single short-window trigger, and steps down one tier every
-5 s once loss falls below the active tier. Both encoder and decoder run with
-zero steady-state heap allocations (`INV-7`).
+FEC starts `.off` (**0 % bandwidth, packet, CPU, and latency tax on clean LAN**).
+`AdaptiveAudioFECController` smooths `AUDIO_FEEDBACK` pre-FEC `lossPermille`
+and post-FEC `unrecoveredPermille` with a time-weighted EWMA (`τ = 1.5 s`,
+preventing 100 ms fast-trigger windows from inflating single drops into false
+spikes), fast-attacks `.off → tier 1` on first loss, gates every higher-tier
+escalation strictly on actual residual `unrecoveredPermille > 0` after a
+post-escalation settling grace (400–600 ms), and steps down smoothly one tier
+every 5 s as the path improves:
+- **With `WireCaps.audioRedundancy` (default between current peers):**
+  `AudioREDEncoder` piggybacks 1–2 compact low-bitrate stereo CELT fallback
+  blocks (`24–48 kbit/s` for 2.0 Stereo scaled to primary bitrate/frame size;
+  `40–48 kbit/s` unity-loudness stereo downmix for 5.1/7.1 Surround;
+  complexity 5) right inside outgoing `0x42` datagrams with **zero extra
+  UDP/QUIC packets**, stepping through `.redSingle` (`offset = 1`, 5/10 ms
+  lookahead, ~95–98 % uniform recovery), `.redBurst` (`offset = 2`, 10/20 ms
+  lookahead, same bandwidth, recovers 2-packet consecutive bursts), and
+  `.redDouble` (`offsets = 1, 3`, 15/30 ms lookahead under sustained severe
+  loss or 3-packet bursts). Tiny DTX silence-tail frames skip RED
+  (`primaryPayloadBytes <= redBytes`) to preserve `INV-10`.
+- **With `WireCaps.audioEnhanced` only (zero-wire-change compatibility path):**
+  `AudioFECEncoder` emits `0x43` strided XOR parity stepping through `.light`
+  (`K=4, S=1` at 5 ms = 25 %; `K=3, S=1` at 10 ms = 33 %), `.burst` (`K=2, S=2`
+  = 50 %, recovering 2-packet bursts within playout headroom), and `.heavy`
+  (`K=1, S=1` delayed copy under sustained severe loss).
+
+Both paths run with zero steady-state heap allocations (`INV-7`).
 
 Silence gating uses hysteresis across all channels: capture wakes when
 any channel exceeds 1/4096 (-72.2 dBFS, ignoring 16-bit dither and app
@@ -1898,13 +1919,24 @@ quiet frames (`< -40 dBFS`), and during continuous loud audio `AudioTimeScaler`
 applies click-free ±0.2 % (`±1` PCM frame per 10 ms, endpoint-preserving linear
 micro-resampling) while `nudgeDeadline(byFrames:)` keeps the timer phase-locked
 to Core Audio's DAC clock (also tracking long-term Host/Viewer crystal drift).
-When `0x43` parity packets arrive, zero-allocation `AudioFECRecoverer` (16-slot
-media ring + 8-slot parity ring with timestamp extrapolation and cascaded
-recovery) reconstructs lost media payloads before their playout deadline. A
-64-packet direct-arrival bitmap audits true pre-FEC network loss 40 ms behind
-`highestDirectSeq` (past packet reordering) so `AUDIO_FEEDBACK` (`0x21`, 2 Hz
-active + 100 ms fast loss trigger, 0 idle) never falsely escalates FEC on
-reordered packets and holds FEC cleanly while network loss persists.
+When piggybacked RED blocks arrive inside `0x42` (`WireCaps.audioRedundancy`),
+`SystemAudioPlayout` stores them in a separate fixed 16-slot RED ring (zero
+allocations, `INV-7`) keyed by extrapolated sequence and Host capture timestamp,
+so any reordered primary packet arriving before its playout deadline always wins
+at full quality. If a primary packet is missing at its playout deadline, Stereo
+streams decode the RED CELT block directly through the primary `RustOpusDecoder`
+for seamless MDCT overlap-add continuity, while 5.1/7.1 streams decode the
+stereo-downmix RED through a pre-allocated phase-locked `RustOpusDecoder`,
+advance the primary multistream decoder via PLC (preserving surround history and
+LFE), and blend smoothly with a click-free ≤ 1 ms cosine edge window. When
+legacy `0x43` parity packets arrive, zero-allocation `AudioFECRecoverer`
+(16-slot media ring + 8-slot parity ring with timestamp extrapolation and
+cascaded recovery) reconstructs lost media payloads before their playout
+deadline. A 64-packet direct-arrival bitmap audits true pre-FEC network loss
+40 ms behind `highestDirectSeq` (past packet reordering and immune to RED/XOR
+recovery) so `AUDIO_FEEDBACK` (`0x21`, 2 Hz active + 100 ms fast loss trigger,
+0 idle) accurately separates pre-FEC `lossPermille` from post-FEC
+`unrecoveredPermille` without flapping or false escalations.
 
 **Shared A/V sync (`AVSyncClock` + `ClockOffsetEstimator`):** both video region
 frames (`VideoMessage.frame.captureUS`) and enhanced `0x42` audio datagrams

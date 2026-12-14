@@ -402,6 +402,9 @@ the numbers and the reasoning.
 
 | idea | verdict | key number | entry |
 |---|---|---|---|
+| Audio FEC bandwidth reduction: `unrecoveredPermille`-gated `AdaptiveAudioFECController` (zero wire change) + additive piggybacked low-bitrate CELT `RED` inside `0x42` (`WireCaps.audioRedundancy`, `1 << 24`, zero extra UDP packets) | kept | clean LAN unchanged (`0.0 %` FEC, `0` RED blocks, `0.0 µs` extra CPU, `9.0 / 6.0 ms` age); 5 % uniform/burst FEC overhead vs `9f955a9` (`54.3–83.3 %`): zero-wire `adaptive+xor` **26.1–33.3 %** uniform / **45.7–48.2 %** burst (**−38 to −57 %** FEC B); additive `adaptive+red` **29.6–30.1 %** Stereo 96k (**12.2–22.3 %** High/Studio, **0 extra UDP pkts**), **15.0–17.3 %** 5.1 (**−69 to −82 %**), **8.8–10.4 %** 7.1 (**−82 to −89 %**); uniform age **46.2 → 39.4 ms** (10 ms, −6.8 ms) / **39.8 → 34.7 ms** (5 ms, −5.1 ms); uniform concealed **7 → 6** (10 ms) / **19 → 15** (5 ms); Host RED enc `5.8–7.5 µs` (5 ms) / `10.7–12.9 µs` (10 ms); `INV-7` 0 steady-state allocs | [entry](#audio-fec-bandwidth-reduction-unrecovered-gated-controller-and-piggybacked-celt-red-2026-12-14) |
+| Systematic `RS(10, 8)` GF(256) / `RS(8, 6)` and wide-span XOR (`K=4, S=2`, `K=3, S=2`) for real-time audio | rejected | `span = 4–7` packets (`20–70 ms`) collides with the 50–60 ms interactive playout ceiling on 2–28 ms jitter: `RS(10, 8)` loses 12–18 recoveries late (only 48–61 % effective recovery on bursts, 52–62 ms age) and `K=4, S=2` drops 7–14 late (`K=3, S=2` at 5 ms pushes age `37 → 50 ms` and concealments `17 → 28`); `RS(6, 4)` arrives on time but costs 50 % overhead; piggybacked `RED` (`span = 1–2`) beats all of them on bandwidth, latency, and recovery simultaneously | [entry](#audio-fec-bandwidth-reduction-unrecovered-gated-controller-and-piggybacked-celt-red-2026-12-14) |
+| Transient-gated RED (attaching RED only on transient/onset frames) | rejected | CELT PLC phase-drifts to `−2.3 to +2.6 dB` even on steady modulated audio (`−3.6 dB` on 2-pkt bursts) vs **`14.4–19.5 dB`** with low-bitrate RED; skipping steady frames leaves ~60–70 % of drops unprotected; clean-LAN gating (0 % when loss-free) + skipping DTX silence tails (`primary <= red`) already eliminates idle overhead | [entry](#audio-fec-bandwidth-reduction-unrecovered-gated-controller-and-piggybacked-celt-red-2026-12-14) |
 | Low-latency 5 ms Opus, adaptive playout buffer, adaptive strided XOR FEC, shared A/V sync (`AVSyncClock`), and user-adjustable bitrates (`WireCaps.audioEnhanced`, `0x42`/`0x43`, `0x20`/`0x21`) | kept | clean LAN age `21.0 → 9.0 ms` (10 ms) / **`6.0 ms`** (5 ms) with **0 concealed** and **0.0 % FEC tax** (`fecPkts = 0`); 5 % uniform loss concealed `49 → 7` (−86 %, 10 ms) / `104 → 19` (−82 %, 5 ms); 2-packet burst concealed `54 → 11` (−80 %, 10 ms) / `110 → 17` (−85 %, 5 ms); 5 ms M4 Pro enc/dec `11.4 / 4.2 µs` (2.0), `31.1 / 14.5 µs` (5.1), `47.8 / 22.2 µs` (7.1); 0 / 360 `libopus 1.6.1` range mismatches; `INV-7` 0 steady-state allocs | [entry](#audio-low-latency-5-ms-opus-adaptive-playout-adaptive-xor-fec-and-av-sync-2026-12-14) |
 | `rust/opus` performance pass (`perf/rust-opus`: `const fn` 6.3 KiB CWRS ROM + `BITS2PULSES_TABLES`, exact `u128` `UDIV256_RECIP`, `dec_bit_prob`, `TELL_FRAC_CORRECTION`, shell zero-subtree short-circuit, reused MDCT/bands/PVQ/SILK scratch, 8,192-sample sliding `decode_mem`/`pre_buf`, 3 → 26 NEON/SSE2 kernels, zero-libm transcendental polynomials) | kept | paired M4 Pro (2,000 f) vs `main` (`1271ba0`) and `libopus 1.6.1`: CELT enc `35.13 → 18.26 µs` (**1.92× / −48.0 %**, **2.47×** faster than `libopus` `45.02 µs`), CELT dec `16.39 → 8.85 µs` (**1.85× / −46.0 %**, **1.30×** faster than `libopus` `11.48 µs`), SILK dec `15.74 → 10.17 µs` (**1.55× / −35.4 %**, **1.51×** faster than `libopus` `15.39 µs`, bit-exact `0.0`), Hybrid dec `34.19 → 18.84 µs` (**1.81× / −44.9 %**, **1.57×** faster than `libopus` `29.50 µs`); `glassact-bench audio --seed 255` identical; 0 / 2,535 `OPUS_GET_FINAL_RANGE` mismatches; `INV-7` green | [entry](#offline-opus-playout-under-seeded-loss-2026-12-12) |
 | Metal GPU offload for single-stream 48 kHz Opus encode or decode | not built (rejected) | Metal command-buffer submit + fence latency (40–250+ µs warm, higher from idle) is **2–28×** the entire CPU frame (`8.85–18.84 µs`), the 10 ms stereo PCM (`3.8 KB`) and codec state fit in L1D, and range coding / SILK LPC / IIR stages are serial; only multi-hundred-stream offline batching could benefit | [entry](#offline-opus-playout-under-seeded-loss-2026-12-12) |
@@ -432,6 +435,55 @@ answered; each result stays in the log.
 Newest first. Entries keep the names and numbers of their day: a later
 entry may supersede an earlier one, and the decisions table above says
 which.
+
+### Audio FEC bandwidth reduction: unrecovered-gated controller and piggybacked CELT RED (2026-12-14)
+
+Apple M4 Pro (load averages `4.27 / 6.23 / 5.71`), Release `glassact-bench audio --seed 255 --channels 2|6|8 --frame-ms 10|5`
+compared against `main` (`9f955a9`). Two complementary improvements:
+1. **Zero-wire-change controller pass (`adaptive+xor`, benefits all `WireCaps.audioEnhanced` peers):**
+   `AdaptiveAudioFECController` now smooths `lossPermille` and `unrecoveredPermille` with a
+   time-weighted EWMA (`τ = 1.5 s`, eliminating false 100–200 ‰ spikes from 100 ms fast-trigger
+   windows), always attacks `.off → tier 1` first, resets residual tracking during a 200 ms
+   post-escalation settle window + 400–600 ms escalation grace, and gates higher-tier escalation
+   strictly on actual post-FEC `unrecoveredPermille > 0`.
+2. **Additive piggybacked low-bitrate CELT redundancy (`adaptive+red`, `WireCaps.audioRedundancy`, `1 << 24`):**
+   `AudioREDEncoder` piggybacks 1–2 compact low-bitrate stereo CELT blocks (`24–36 kbit/s` for
+   Stereo, `40–48 kbit/s` unity-loudness stereo downmix for 5.1/7.1, complexity 5) inside outgoing
+   `0x42` datagrams (`hasRedundancy` / `redStereoFallback` flags, 2-byte `{offset, len}` prefix,
+   **zero extra UDP/QUIC packets**), stepping through `.redSingle(1)` (5/10 ms wait),
+   `.redBurst(2)` (10/20 ms wait, same bandwidth, recovers 2-pkt consecutive bursts), and
+   `.redDouble(1, 3)` (severe loss / 3-pkt bursts). `SystemAudioPlayout` stores RED in a separate
+   16-slot ring so reordered primary packets always win at full quality before playout deadlines.
+
+**1. 5 % uniform and 2-packet burst loss across 2.0 / 5.1 / 7.1 at 10 ms and 5 ms (`seed = 255`; clean LAN stays 0.0 % FEC, 0 RED blocks, 0 concealed, `9.0 / 6.0 ms` age across all configs):**
+
+| Layout & frame | Profile | Baseline `9f955a9` (`fecPct` / conc / age p50) | Zero-wire `adaptive+xor` (`fecPct` / conc / age p50) | Additive `adaptive+red` (`fecPct` / conc / age p50 / `0` extra pkts) | Host `redEncUS` / Viewer `decUS` |
+|---|---|---:|---:|---:|---:|
+| **Stereo 2.0** (96k) 10 ms | `uniform` | `74.9 %` / `7` / `46.2 ms` | **`31.9 %`** (−57 %) / `8` / `49.5 ms` | **`29.6 %`** (−60 %) / **`6`** / **`39.4 ms`** (−6.8 ms) | `10.8 / 7.9 µs` |
+| **Stereo 2.0** (96k) 10 ms | `burst` | `83.3 %` / `11` / `43.5 ms` | **`46.3 %`** (−44 %) / `13` / `48.7 ms` | **`29.6 %`** (−64 %) / **`11`** / `50.6 ms` | `10.7 / 7.9 µs` |
+| **Stereo 2.0** (96k) 5 ms | `uniform` | `54.3 %` / `19` / `39.8 ms` | **`26.1 %`** (−52 %) / `30` / `44.7 ms` | **`30.1 %`** (−45 %) / **`15`** (−21 %) / **`34.7 ms`** (−5.1 ms) | `5.9 / 4.3 µs` |
+| **Stereo 2.0** (96k) 5 ms | `burst` | `74.2 %` / `17` / `37.1 ms` | **`45.7 %`** (−38 %) / `27` / `40.5 ms` | **`30.1 %`** (−59 %) / `19` / `39.9 ms` | `5.8 / 4.3 µs` |
+| **5.1 Surround** (256k) 10 ms | `uniform` / `burst` | `~75 / 83 %` / `7 / 11` | **`32.8 / 47.4 %`** / `8 / 13` | **`15.0 / 15.0 %`** (−80 to −82 %) / **`6 / 11`** / **`39.4 / 50.6 ms`** | `13.0 / 39.3 µs` |
+| **5.1 Surround** (256k) 5 ms | `uniform` / `burst` | `55.8 / 76.3 %` / `19 / 17` | **`26.8 / 47.0 %`** / `30 / 27` | **`17.3 / 17.3 %`** (−69 to −77 %) / **`15 / 19`** / **`34.7 / 39.9 ms`** | `7.2 / 22.5 µs` |
+| **7.1 Surround** (450k) 10 ms | `uniform` / `burst` | `~75 / 83 %` / `7 / 11` | **`33.3 / 48.2 %`** / `8 / 13` | **`8.8 / 8.8 %`** (−88 to −89 %) / **`6 / 11`** / **`39.4 / 50.6 ms`** | `12.8 / 52.1 µs` |
+| **7.1 Surround** (450k) 5 ms | `uniform` / `burst` | `56.3 / 77.0 %` / `19 / 17` | **`27.0 / 47.3 %`** / `30 / 27` | **`10.4 / 10.4 %`** (−82 to −86 %) / **`15 / 19`** / **`34.7 / 39.9 ms`** | `7.5 / 30.0 µs` |
+
+- **Bitrate presets (`Stereo`, `adaptive+red`, seed 255):** `Low` 64k = `31.6 %` (10 ms) / `36.3 %` (5 ms); `High` 160k = **`18.9 %`** (10 ms) / **`22.3 %`** (5 ms); `Studio` 256k = **`12.2 %`** (10 ms) / **`17.6 %`** (5 ms) — and because RED piggybacks inside `0x42` with zero extra UDP/QUIC packets (~40 B transport header saved per parity packet), actual on-the-wire overhead on Stereo 96k is **~20–23 %**.
+- **Multi-seed check (`seeds 256, 257`, Stereo 96k `adaptive+red`):** 10 ms `uniform` `29.4–29.6 %` (`7–10` conc vs `56–58` adaptive), `burst` `29.6 %` (`8–9` conc vs `53–58`); 5 ms `uniform` `30.1–30.2 %` (`15–19` conc vs `110–114`, `34.8–35.0 ms` age), `burst` `30.1–30.2 %` (`13–20` conc vs `96–126`, `39.9–40.2 ms` age).
+- **Invariants:** `INV-6` hostile RED+XOR fuzzing green; `INV-7` **0** steady-state heap allocations in Release `-O` across both Stereo 5 ms and 5.1 Surround 5 ms RED encode + parse + playout recovery; `INV-10` 0 idle packets after 200 ms hangover; `WireCompatTests` pinned (`WireCaps.audioRedundancy = 1 << 24`).
+
+**2. Evaluated and rejected alternatives (3-seed averages on 2–28 ms OWD jitter + 50/60 ms adaptive playout cap):**
+- **Systematic `RS(10, 8)` GF(256) / `RS(8, 6)` & wide-span XOR (`K=4, S=2` / `K=3, S=2`):**
+  `RS(10, 8)` (`span = 7` = `35 ms` @ 5 ms / `70 ms` @ 10 ms) and `K=4, S=2` (`span = 6` = `30 / 60 ms`)
+  pushed playout age to the 52–62 ms cap and suffered `10–18` late parity drops per 10 s (effective burst
+  recovery fell to 47.8–60.6 % for `RS(10, 8)` and 57.1–72.5 % for `K=4, S=2`). Closed-loop 5 ms
+  `K=3, S=2` (`span = 4` = 20 ms) pushed age to `50.0 ms` and concealments to `28–32` (vs `K=2, S=2`
+  `40.5 ms` / `27` and `RED` `34.7–39.9 ms` / `15–19`). `RS(6, 4)` (`span = 3`) avoided late drops but
+  kept 50 % bandwidth overhead.
+- **Transient-gated RED:** direct splice SNR measurements on multi-harmonic modulated speech+music
+  showed CELT PLC degraded to `−2.27 to +2.63 dB` even on non-transient steady frames (`−3.59 dB` on
+  2-pkt bursts) vs **`14.41–19.46 dB`** for low-bitrate CELT RED (`32–48 kbps`), so omitting RED on
+  steady frames sacrifices ~60–70 % of recovery on lossy links without improving clean-LAN cost (already 0 %).
 
 ### 10-bit AV1 Main Profile (`.p3_10` SDR & `.p3HDR10` PQ HDR, 2026-12-14)
 

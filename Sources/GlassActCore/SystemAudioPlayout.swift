@@ -1,3 +1,4 @@
+import Foundation
 package import GlassActWire
 
 /// Incoming packets and playout both run on the playback queue. Only decoded
@@ -79,6 +80,20 @@ package final class SystemAudioPlayout {
     private var slotCaptureUS: [UInt64]
     private var slotFromFEC: [Bool]
 
+    // Fixed zero-allocation piggybacked RED fallback ring (`WireCaps.audioRedundancy`, INV-7).
+    // Stored separately from primary `bytes` so a late-arriving (reordered) primary packet
+    // always wins over lower-bitrate RED before the playout deadline.
+    private static let maxRedSlotBytes = AudioExtendedDatagram.maxRedPayloadBytes
+    private var redBytes: [UInt8]
+    private var redLengths: [Int]
+    private var redSeqs: [UInt32]
+    private var redCaptureUS: [UInt64]
+    private var redStereoFallback: [Bool]
+    private let stereoREDDecoder: RustOpusDecoder?
+    private var stereoREDPCM: [Float]
+    private var stereoREDDecoderActive = false
+    private var prevBlockWasStereoRED = false
+
     private var next: UInt32 = 0
     private var newest: UInt32 = 0
     private var playedThrough: UInt32?
@@ -150,6 +165,13 @@ package final class SystemAudioPlayout {
         self.lengths = [Int](repeating: 0, count: cap)
         self.slotCaptureUS = [UInt64](repeating: 0, count: cap)
         self.slotFromFEC = [Bool](repeating: false, count: cap)
+        self.redBytes = [UInt8](repeating: 0, count: cap * Self.maxRedSlotBytes)
+        self.redLengths = [Int](repeating: 0, count: cap)
+        self.redSeqs = [UInt32](repeating: 0, count: cap)
+        self.redCaptureUS = [UInt64](repeating: 0, count: cap)
+        self.redStereoFallback = [Bool](repeating: false, count: cap)
+        self.stereoREDDecoder = codec.channels > 2 ? RustOpusDecoder(channels: 2, framesPerPacket: codec.frames) : nil
+        self.stereoREDPCM = codec.channels > 2 ? [Float](repeating: 0, count: codec.frames * 2) : []
     }
 
     /// Adaptive LAN/WAN playout initializer (~5 ms floor at 5 ms packets, ~8 ms floor at 10 ms packets).
@@ -183,6 +205,13 @@ package final class SystemAudioPlayout {
         self.lengths = [Int](repeating: 0, count: cap)
         self.slotCaptureUS = [UInt64](repeating: 0, count: cap)
         self.slotFromFEC = [Bool](repeating: false, count: cap)
+        self.redBytes = [UInt8](repeating: 0, count: cap * Self.maxRedSlotBytes)
+        self.redLengths = [Int](repeating: 0, count: cap)
+        self.redSeqs = [UInt32](repeating: 0, count: cap)
+        self.redCaptureUS = [UInt64](repeating: 0, count: cap)
+        self.redStereoFallback = [Bool](repeating: false, count: cap)
+        self.stereoREDDecoder = codec.channels > 2 ? RustOpusDecoder(channels: 2, framesPerPacket: codec.frames) : nil
+        self.stereoREDPCM = codec.channels > 2 ? [Float](repeating: 0, count: codec.frames * 2) : []
     }
 
     package var telemetry: Telemetry {
@@ -322,10 +351,17 @@ package final class SystemAudioPlayout {
 
     private func clear() {
         decoder.reset()
+        stereoREDDecoder?.reset()
+        stereoREDDecoderActive = false
+        prevBlockWasStereoRED = false
         for i in 0..<capacity {
             lengths[i] = 0
             slotCaptureUS[i] = 0
             slotFromFEC[i] = false
+            redLengths[i] = 0
+            redSeqs[i] = 0
+            redCaptureUS[i] = 0
+            redStereoFallback[i] = false
         }
         starting = true
         consecutiveLosses = 0
@@ -549,6 +585,58 @@ package final class SystemAudioPlayout {
         return true
     }
 
+    /// Inserts a piggybacked low-bitrate CELT redundancy (`RED`) fallback payload for
+    /// sequence `index` into the separate RED ring (`WireCaps.audioRedundancy`, INV-6, INV-7).
+    /// Never overwrites a received primary payload; never feeds `recordDirectSequence` so
+    /// pre-FEC network loss accounting in `AUDIO_FEEDBACK` remains exact.
+    @discardableResult
+    package func insertRED(
+        _ packet: UnsafeRawBufferPointer,
+        index: UInt32,
+        nowUS: UInt64,
+        captureTimestampUS: UInt64 = 0,
+        stereoFallback: Bool
+    ) -> Bool {
+        guard packet.count >= AudioExtendedDatagram.minRedPayloadBytes,
+              packet.count <= Self.maxRedSlotBytes,
+              SystemAudioCodec.acceptsOpusStereoPacket(packet, framesPerPacket: codec.frames) else {
+            return false
+        }
+        if codec.channels > 2 && !stereoFallback { return false }
+        if let playedThrough, !Serial.newer(index, than: playedThrough) {
+            return false
+        }
+        if let due = deadlineUS {
+            if nowUS >= due, nowUS - due >= windowUS { return false }
+            if Serial.newer(next, than: index) {
+                guard starting, newest &- index < UInt32(capacity) else { return false }
+                next = index
+            } else if index &- next >= UInt32(capacity) {
+                return false
+            } else if Serial.newer(index, than: newest) {
+                newest = index
+            }
+        } else {
+            return false
+        }
+
+        let slot = Int(index) % capacity
+        // On stereo, if the primary packet is already buffered there is no need to copy RED.
+        if codec.channels == 2 && lengths[slot] > 0 { return false }
+        // Avoid duplicating if an earlier packet already supplied RED for `index`.
+        if redLengths[slot] > 0 && redSeqs[slot] == index { return false }
+
+        let start = slot * Self.maxRedSlotBytes
+        redBytes.withUnsafeMutableBytes { storage in
+            UnsafeMutableRawBufferPointer(rebasing: storage[start..<(start + packet.count)]).copyMemory(from: packet)
+        }
+        redLengths[slot] = packet.count
+        redSeqs[slot] = index
+        redCaptureUS[slot] = captureTimestampUS
+        redStereoFallback[slot] = stereoFallback
+        return true
+    }
+
     /// Pull one block when due. Nil leaves the output unused. Once the loss
     /// budget runs out, sleep until the next queued block or a fresh arrival.
     package func read(nowUS: UInt64, into pcm: UnsafeMutableBufferPointer<Float>) -> Block? {
@@ -571,7 +659,9 @@ package final class SystemAudioPlayout {
     ) -> Block? {
         let slot = Int(next) % capacity
         let count = lengths[slot]
-        if count == 0 {
+        let hasRED = redLengths[slot] > 0 && redSeqs[slot] == next
+        let hasAnyMedia = count > 0 || hasRED
+        if !hasAnyMedia {
             // Adaptive fast expansion: if the target buffer grew (jitter spike, FEC activation,
             // or A/V sync alignment) above our current buffer depth (`currentBufferDepthUS`),
             // conceal one frame while holding `next` so the in-flight packet or FEC recovery lands.
@@ -586,6 +676,7 @@ package final class SystemAudioPlayout {
                 consecutiveLosses += 1
                 totalExpansions &+= 1
                 totalConcealed &+= 1
+                prevBlockWasStereoRED = false
                 starting = false
                 advance(from: due, packets: 1)
                 // Shift depth estimate up by one packet since deadline moved forward.
@@ -598,11 +689,15 @@ package final class SystemAudioPlayout {
             if consecutiveLosses == concealLimit {
                 for skip in 1..<capacity {
                     let candidate = next &+ UInt32(skip)
-                    if lengths[Int(candidate) % capacity] > 0 {
+                    let cSlot = Int(candidate) % capacity
+                    if lengths[cSlot] > 0 || (redLengths[cSlot] > 0 && redSeqs[cSlot] == candidate) {
                         next = candidate
                         playedThrough = candidate &- 1
                         advance(from: due, packets: skip)
                         decoder.reset()
+                        stereoREDDecoder?.reset()
+                        stereoREDDecoderActive = false
+                        prevBlockWasStereoRED = false
                         consecutiveLosses = 0
                         consecutiveExpansions = 0
                         return nil
@@ -613,24 +708,115 @@ package final class SystemAudioPlayout {
             }
         }
 
-        let start = slot * codec.maxPacketBytes
-        let decoded = bytes.withUnsafeBytes { storage in
-            let packet = UnsafeRawBufferPointer(rebasing: storage[start..<(start + count)])
-            return decoder.decode(count == 0 ? nil : packet, into: pcm)
-        }
+        let decoded: Bool
         let index = next
-        let captureUS = slotCaptureUS[slot]
-        let fromFEC = slotFromFEC[slot]
+        let captureUS: UInt64
+        let fromFEC: Bool
+        let concealed: Bool
+
+        if count > 0 {
+            let start = slot * codec.maxPacketBytes
+            decoded = bytes.withUnsafeBytes { storage in
+                let packet = UnsafeRawBufferPointer(rebasing: storage[start..<(start + count)])
+                return decoder.decode(packet, into: pcm)
+            }
+            captureUS = slotCaptureUS[slot]
+            fromFEC = slotFromFEC[slot]
+            concealed = false
+            prevBlockWasStereoRED = false
+
+            // On multichannel streams, keep the dedicated stereo RED decoder phase-locked in
+            // strict sequence order while RED packets are arriving (~3.5–6.5 µs; 0 µs when clean).
+            if hasRED, codec.channels > 2, let redDec = stereoREDDecoder {
+                let redStart = slot * Self.maxRedSlotBytes
+                let redLen = redLengths[slot]
+                let redDecoded = redBytes.withUnsafeBytes { storage in
+                    let redPkt = UnsafeRawBufferPointer(rebasing: storage[redStart..<(redStart + redLen)])
+                    return stereoREDPCM.withUnsafeMutableBufferPointer { dst in
+                        redDec.decode(redPkt, into: dst, frameSamples: codec.frames) == codec.frames
+                    }
+                }
+                if redDecoded {
+                    stereoREDDecoderActive = true
+                }
+            } else if stereoREDDecoderActive, codec.channels > 2, let redDec = stereoREDDecoder {
+                if fecLookaheadUS == 0 {
+                    redDec.reset()
+                    stereoREDDecoderActive = false
+                } else {
+                    _ = stereoREDPCM.withUnsafeMutableBufferPointer { dst in
+                        redDec.decode(nil, into: dst, frameSamples: codec.frames)
+                    }
+                }
+            }
+        } else if hasRED {
+            let redStart = slot * Self.maxRedSlotBytes
+            let redLen = redLengths[slot]
+            captureUS = redCaptureUS[slot]
+            if codec.channels == 2 {
+                // Stereo RED decodes directly through the primary CELT decoder for seamless
+                // MDCT overlap-add continuity across the lost frame boundary.
+                decoded = redBytes.withUnsafeBytes { storage in
+                    let redPkt = UnsafeRawBufferPointer(rebasing: storage[redStart..<(redStart + redLen)])
+                    return decoder.decode(redPkt, into: pcm)
+                }
+                prevBlockWasStereoRED = false
+            } else if let redDec = stereoREDDecoder {
+                // Multichannel (5.1/7.1) stereo-downmix RED fallback: advance the primary
+                // multistream decoder via PLC (preserving surround history and LFE continuity),
+                // decode the stereo RED frame, and blend smoothly with a click-free cosine edge.
+                let plcOK = decoder.decode(nil, into: pcm)
+                let redOK = redBytes.withUnsafeBytes { storage in
+                    let redPkt = UnsafeRawBufferPointer(rebasing: storage[redStart..<(redStart + redLen)])
+                    return stereoREDPCM.withUnsafeMutableBufferPointer { dst in
+                        redDec.decode(redPkt, into: dst, frameSamples: codec.frames) == codec.frames
+                    }
+                }
+                if redOK {
+                    stereoREDDecoderActive = true
+                    if !plcOK {
+                        for i in 0..<pcm.count { pcm[i] = 0 }
+                    }
+                    blendStereoRED(into: pcm, channels: codec.channels, frames: codec.frames, continuousFromPrevRED: prevBlockWasStereoRED)
+                    prevBlockWasStereoRED = true
+                    decoded = true
+                } else {
+                    prevBlockWasStereoRED = false
+                    decoded = plcOK
+                }
+            } else {
+                prevBlockWasStereoRED = false
+                decoded = decoder.decode(nil, into: pcm)
+            }
+            fromFEC = decoded
+            concealed = !decoded
+        } else {
+            decoded = decoder.decode(nil, into: pcm)
+            if stereoREDDecoderActive, let redDec = stereoREDDecoder {
+                _ = stereoREDPCM.withUnsafeMutableBufferPointer { dst in
+                    redDec.decode(nil, into: dst, frameSamples: codec.frames)
+                }
+            }
+            captureUS = 0
+            fromFEC = false
+            concealed = true
+            prevBlockWasStereoRED = false
+        }
+
         lengths[slot] = 0
         slotCaptureUS[slot] = 0
         slotFromFEC[slot] = false
+        redLengths[slot] = 0
+        redSeqs[slot] = 0
+        redCaptureUS[slot] = 0
+        redStereoFallback[slot] = false
         playedThrough = index
         next &+= 1
         starting = false
         consecutiveExpansions = 0
 
         fbWindowPlayedBlocks &+= 1
-        if count == 0 {
+        if concealed {
             consecutiveLosses += 1
             totalConcealed &+= 1
             fbWindowPostFECLost &+= 1
@@ -645,10 +831,12 @@ package final class SystemAudioPlayout {
 
         // Click-free instant contraction on quiet frames when excess buffer > 1 full packet
         // and the next packet is already queued.
-        if allowQuietSkip, decoded, count > 0,
+        let nextSlot = Int(next) % capacity
+        let nextReady = lengths[nextSlot] > 0 || (redLengths[nextSlot] > 0 && redSeqs[nextSlot] == next)
+        if allowQuietSkip, decoded, !concealed,
            let depth = currentBufferDepthUS,
            depth > Int64(targetDelayUS) + Int64(framePeriodUS),
-           lengths[Int(next) % capacity] > 0,
+           nextReady,
            isQuiet(pcm)
         {
             totalQuietSkips &+= 1
@@ -673,7 +861,51 @@ package final class SystemAudioPlayout {
         } else {
             hint = 0
         }
-        return Block(index: index, concealed: count == 0, captureTimestampUS: captureUS, timeScaleHint: hint)
+        return Block(index: index, concealed: concealed, captureTimestampUS: captureUS, timeScaleHint: hint)
+    }
+
+    /// Blends decoded 2.0 stereo downmix RED PCM (`stereoREDPCM`) into a 5.1/7.1
+    /// PLC output buffer with unity-loudness restoration (`sqrt(2)`) and click-free
+    /// cosine edge crossfades, keeping LFE intact from primary PLC.
+    private func blendStereoRED(
+        into pcm: UnsafeMutableBufferPointer<Float>,
+        channels: Int,
+        frames: Int,
+        continuousFromPrevRED: Bool
+    ) {
+        let upmixScale: Float = 1.41421356 // inverse of AudioREDEncoder.surroundDownmixScale
+        let fade = min(48, frames / 6) // 1.0 ms @ 10 ms, 0.83 ms @ 5 ms
+        let invFade = fade > 0 ? Float.pi / Float(fade) : 0
+        stereoREDPCM.withUnsafeBufferPointer { red in
+            for f in 0..<frames {
+                let w: Float
+                if !continuousFromPrevRED && f < fade {
+                    w = 0.5 - 0.5 * cos(Float(f) * invFade)
+                } else if f >= frames - fade {
+                    w = 0.5 - 0.5 * cos(Float(frames - 1 - f) * invFade)
+                } else {
+                    w = 1.0
+                }
+                let omw = 1.0 - w
+                let base = f * channels
+                let redL = max(-1.0, min(1.0, red[f * 2] * upmixScale))
+                let redR = max(-1.0, min(1.0, red[f * 2 + 1] * upmixScale))
+                pcm[base] = pcm[base] * omw + redL * w
+                pcm[base + 1] = pcm[base + 1] * omw + redR * w
+                // Center and surround channels are already folded into `redL`/`redR`;
+                // attenuate their PLC copies by `1 - w` to avoid double loudness, while
+                // preserving channel 3 (LFE) from PLC.
+                if channels >= 6 {
+                    pcm[base + 2] *= omw
+                    pcm[base + 4] *= omw
+                    pcm[base + 5] *= omw
+                }
+                if channels >= 8 {
+                    pcm[base + 6] *= omw
+                    pcm[base + 7] *= omw
+                }
+            }
+        }
     }
 
     private func isQuiet(_ pcm: UnsafeMutableBufferPointer<Float>) -> Bool {
