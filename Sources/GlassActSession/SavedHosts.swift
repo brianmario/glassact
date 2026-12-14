@@ -22,6 +22,8 @@ public struct ConnectionSettings: Codable, Equatable, Hashable, Sendable {
     public var videoAV1: Bool
     /// `0` = Automatic (Display P3), `1` = 10-bit Color, `2` = HDR (`ColorPreference.rawValue`).
     public var colorPreference: Int
+    /// `0` = Stereo (default), `1` = 5.1 Surround, `2` = 7.1 Surround (`AudioChannelLayout.rawValue`).
+    public var audioChannelLayout: Int
     /// Ask the host to match this display's aspect in full screen (Scale Down / Match This Mac).
     public var fullScreenReshapesHost: Bool
     /// Forward macOS system shortcuts (⌘Space, ⌘Tab, F1–F16…) while a session window has focus.
@@ -36,6 +38,7 @@ public struct ConnectionSettings: Codable, Equatable, Hashable, Sendable {
         motionPreference: Int = 0,
         videoAV1: Bool = false,
         colorPreference: Int = 0,
+        audioChannelLayout: Int = 0,
         fullScreenReshapesHost: Bool = false,
         sendSystemShortcuts: Bool = false
     ) {
@@ -45,13 +48,14 @@ public struct ConnectionSettings: Codable, Equatable, Hashable, Sendable {
         self.motionPreference = motionPreference
         self.videoAV1 = videoAV1
         self.colorPreference = colorPreference
+        self.audioChannelLayout = audioChannelLayout
         self.fullScreenReshapesHost = fullScreenReshapesHost
         self.sendSystemShortcuts = sendSystemShortcuts
     }
 
     private enum CodingKeys: String, CodingKey {
         case shareMode, resolution, qualityFloor, motionPreference
-        case videoAV1, colorPreference, fullScreenReshapesHost, sendSystemShortcuts
+        case videoAV1, colorPreference, audioChannelLayout, fullScreenReshapesHost, sendSystemShortcuts
     }
 
     public init(from decoder: any Decoder) throws {
@@ -62,6 +66,7 @@ public struct ConnectionSettings: Codable, Equatable, Hashable, Sendable {
         self.motionPreference = try c.decodeIfPresent(Int.self, forKey: .motionPreference) ?? 0
         self.videoAV1 = try c.decodeIfPresent(Bool.self, forKey: .videoAV1) ?? false
         self.colorPreference = try c.decodeIfPresent(Int.self, forKey: .colorPreference) ?? 0
+        self.audioChannelLayout = try c.decodeIfPresent(Int.self, forKey: .audioChannelLayout) ?? 0
         self.fullScreenReshapesHost = try c.decodeIfPresent(Bool.self, forKey: .fullScreenReshapesHost) ?? false
         self.sendSystemShortcuts = try c.decodeIfPresent(Bool.self, forKey: .sendSystemShortcuts) ?? false
     }
@@ -187,6 +192,10 @@ public struct SavedHost: Identifiable, Codable, Equatable, Sendable {
     public var hostSupports10Bit: Bool?
     /// Whether this host advertised HDR (`WireCaps.colorHDR`) on its last HELLO.
     public var hostSupportsHDR: Bool?
+    /// Whether this host advertised 5.1 / 7.1 surround audio (`WireCaps.audioOpus51` / `audioOpus71`)
+    /// on its last HELLO: `nil` before observed, `false` when stereo-only.
+    public var hostSupportsSurround51: Bool?
+    public var hostSupportsSurround71: Bool?
 
     public init(
         id: UUID = UUID(),
@@ -202,7 +211,9 @@ public struct SavedHost: Identifiable, Codable, Equatable, Sendable {
         settings: ConnectionSettings = .standard,
         hostSupportsAV1: Bool? = nil,
         hostSupports10Bit: Bool? = nil,
-        hostSupportsHDR: Bool? = nil
+        hostSupportsHDR: Bool? = nil,
+        hostSupportsSurround51: Bool? = nil,
+        hostSupportsSurround71: Bool? = nil
     ) {
         self.id = id
         self.name = name
@@ -219,6 +230,8 @@ public struct SavedHost: Identifiable, Codable, Equatable, Sendable {
         self.hostSupportsAV1 = hostSupportsAV1
         self.hostSupports10Bit = hostSupports10Bit
         self.hostSupportsHDR = hostSupportsHDR
+        self.hostSupportsSurround51 = hostSupportsSurround51
+        self.hostSupportsSurround71 = hostSupportsSurround71
     }
 
     public func matchesAddress(host: String, port: UInt16) -> Bool {
@@ -307,6 +320,8 @@ public struct SavedHostsLedger: Equatable, Sendable {
         hostSupportsAV1: Bool? = nil,
         hostSupports10Bit: Bool? = nil,
         hostSupportsHDR: Bool? = nil,
+        hostSupportsSurround51: Bool? = nil,
+        hostSupportsSurround71: Bool? = nil,
         now: Date = Date()
     ) -> UpsertResult? {
         let stamp = Date(timeIntervalSince1970: floor(now.timeIntervalSince1970))
@@ -359,6 +374,12 @@ public struct SavedHostsLedger: Equatable, Sendable {
                 if merged.hostSupportsHDR == nil, let dupHDR = dup.hostSupportsHDR {
                     merged.hostSupportsHDR = dupHDR
                 }
+                if merged.hostSupportsSurround51 == nil, let dup51 = dup.hostSupportsSurround51 {
+                    merged.hostSupportsSurround51 = dup51
+                }
+                if merged.hostSupportsSurround71 == nil, let dup71 = dup.hostSupportsSurround71 {
+                    merged.hostSupportsSurround71 = dup71
+                }
                 merged.knownAddresses = SavedHost.deduplicatedEndpoints(
                     merged.knownAddresses + [dup.preferredAddress] + dup.knownAddresses
                 )
@@ -388,6 +409,12 @@ public struct SavedHostsLedger: Equatable, Sendable {
             if let hostSupportsHDR {
                 merged.hostSupportsHDR = hostSupportsHDR
             }
+            if let hostSupportsSurround51 {
+                merged.hostSupportsSurround51 = hostSupportsSurround51
+            }
+            if let hostSupportsSurround71 {
+                merged.hostSupportsSurround71 = hostSupportsSurround71
+            }
 
             // Remove all old matching indices (descending) and insert updated record.
             for idx in matchingIndices.reversed() {
@@ -413,7 +440,9 @@ public struct SavedHostsLedger: Equatable, Sendable {
             settings: settings,
             hostSupportsAV1: hostSupportsAV1,
             hostSupports10Bit: hostSupports10Bit,
-            hostSupportsHDR: hostSupportsHDR
+            hostSupportsHDR: hostSupportsHDR,
+            hostSupportsSurround51: hostSupportsSurround51,
+            hostSupportsSurround71: hostSupportsSurround71
         )
         hosts.insert(created, at: 0)
         sortAndTrim()
@@ -739,6 +768,8 @@ public final class SavedHostStore {
         hostSupportsAV1: Bool? = nil,
         hostSupports10Bit: Bool? = nil,
         hostSupportsHDR: Bool? = nil,
+        hostSupportsSurround51: Bool? = nil,
+        hostSupportsSurround71: Bool? = nil,
         now: Date = Date()
     ) -> SavedHost? {
         guard let result = ledger.recordConnection(
@@ -753,6 +784,8 @@ public final class SavedHostStore {
             hostSupportsAV1: hostSupportsAV1,
             hostSupports10Bit: hostSupports10Bit,
             hostSupportsHDR: hostSupportsHDR,
+            hostSupportsSurround51: hostSupportsSurround51,
+            hostSupportsSurround71: hostSupportsSurround71,
             now: now
         ) else { return nil }
         for staleID in result.absorbedIDs {

@@ -225,4 +225,178 @@ import Testing
         player.stop()
         #expect(!engine.isRunning)
     }
+
+    @Test func renderSurround51And71OfflineWithBoundedQueue() throws {
+        for codec in [SystemAudioCodec.opus51, SystemAudioCodec.opus71] {
+            let ch = codec.channels
+            let engine = AVAudioEngine()
+            let format = try #require(SystemAudioOutput.audioFormat(for: ch))
+            #expect(format.channelCount == AVAudioChannelCount(ch))
+            try engine.enableManualRenderingMode(.offline, format: format, maximumFrameCount: 480)
+            let player = try #require(SystemAudioOutput(codec: codec, engine: engine))
+            defer { player.stop() }
+            let buffer = try #require(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 480))
+
+            var pcm = [Float](repeating: 0, count: codec.samples)
+            for i in 0..<480 {
+                let s = Float(sin(Double(i) * .pi / 48))
+                for c in 0..<ch {
+                    let sign: Float = c.isMultiple(of: 2) ? 1 : -1
+                    let scale = Float(c + 1) / Float(ch * 2)
+                    pcm[i * ch + c] = sign * scale * s
+                }
+            }
+            for i in 0..<4 {
+                let accepted = try pcm.withUnsafeBufferPointer { try player.play($0) }
+                #expect(accepted == (i < 3))
+            }
+            for _ in 0..<3 {
+                let status = try engine.renderOffline(480, to: buffer)
+                #expect(status == .success)
+                #expect(buffer.frameLength == 480)
+                let planes = try #require(buffer.floatChannelData)
+                for c in 0..<ch {
+                    let expected = pcm[24 * ch + c]
+                    #expect(abs(planes[c][24] - expected) < 0.001)
+                }
+            }
+            // Underflow zero-fills missing suffix across every channel.
+            for count: UInt32 in [128, 256, 256] {
+                if count == 128 {
+                    let accepted = try pcm.withUnsafeBufferPointer { try player.play($0) }
+                    #expect(accepted)
+                }
+                let status = try engine.renderOffline(count, to: buffer)
+                #expect(status == .success)
+            }
+            let planes = try #require(buffer.floatChannelData)
+            for c in 0..<ch {
+                #expect(abs(planes[c][24] - pcm[(384 + 24) * ch + c]) < 0.001)
+                #expect(UnsafeBufferPointer(start: planes[c] + 96, count: 160).allSatisfy { $0 == 0 })
+            }
+            player.stop()
+            #expect(!engine.isRunning)
+
+            // Playing a 5.1/7.1 stream on a 2-channel stereo output connects and downmixes cleanly.
+            let stereoEngine = AVAudioEngine()
+            let stereoFmt = try #require(AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 2))
+            try stereoEngine.enableManualRenderingMode(.offline, format: stereoFmt, maximumFrameCount: 480)
+            let downmixPlayer = try #require(SystemAudioOutput(codec: codec, engine: stereoEngine))
+            defer { downmixPlayer.stop() }
+            let stereoBuf = try #require(AVAudioPCMBuffer(pcmFormat: stereoFmt, frameCapacity: 480))
+            let accepted = try pcm.withUnsafeBufferPointer { try downmixPlayer.play($0) }
+            #expect(accepted)
+            #expect(try stereoEngine.renderOffline(480, to: stereoBuf) == .success)
+            let stereoPlanes = try #require(stereoBuf.floatChannelData)
+            #expect(abs(stereoPlanes[0][24]) > 0.05 && stereoPlanes[0][24].isFinite)
+            #expect(abs(stereoPlanes[1][24]) > 0.05 && stereoPlanes[1][24].isFinite)
+            downmixPlayer.stop()
+        }
+    }
+
+    @Test func playerRespectsChannelLayoutPreferenceAndSwitchesLayouts() throws {
+        // Default stereo preference advertises stereo only (no surround bandwidth unless opted in).
+        for layout in AudioChannelLayout.allCases {
+            let link = InProcLink()
+            let viewer = ViewerEngine(transport: link.b)
+            let player = SystemAudioPlayer(channelLayout: layout, useTimer: false) { _ in Probe() }
+            player.attach(to: viewer)
+            #expect(viewer.audioCapabilities == (WireCaps.systemAudio | layout.allowedCapabilities))
+            viewer.stopAudio()
+        }
+
+        // Opting into 7.1 lets the Host stream 7.1 and step down to stereo mid-session cleanly.
+        let clock = Atomic<UInt64>(1_000_000)
+        let link = InProcLink()
+        let viewer = ViewerEngine(transport: link.b)
+        let createdChannels = Mutex<[Int]>([])
+        final class ChannelProbe: SystemAudioRendering, @unchecked Sendable {
+            let expectedSamples: Int
+            let plays = Atomic(0)
+            init(expectedSamples: Int) { self.expectedSamples = expectedSamples }
+            func play(_ pcm: UnsafeBufferPointer<Float>) throws -> Bool {
+                if pcm.count == expectedSamples { plays.add(1, ordering: .sequentiallyConsistent) }
+                return true
+            }
+            func stop() {}
+        }
+        let probes = Mutex<[ChannelProbe]>([])
+        let player = SystemAudioPlayer(channelLayout: .surround71,
+                                       clock: { clock.load(ordering: .sequentiallyConsistent) },
+                                       useTimer: false) { codec in
+            createdChannels.withLock { $0.append(codec.channels) }
+            let p = ChannelProbe(expectedSamples: codec.samples)
+            probes.withLock { $0.append(p) }
+            return p
+        }
+        player.attach(to: viewer)
+        defer { viewer.stopAudio() }
+
+        let hello = ControlMessage.hello(ver: WireVersion.current, width: 128, height: 64,
+                                         tileSize: 64, pixfmt: PixelFormat.bgra8sRGB,
+                                         caps: WireCaps.systemAudio | WireCaps.audioCodecs)
+        viewer.handleControl(Data(hello.encoded()), nowUS: clock.load(ordering: .sequentiallyConsistent))
+
+        var sender = SystemAudioPacketizer()
+        for codec in [SystemAudioCodec.opus71, .opus] {
+            let enc = try #require(SystemAudioEncoder(codec: codec))
+            let block = (0..<codec.samples).map { Float(0.3 * sin(Double($0) / 13.0)) }
+            let now = clock.load(ordering: .sequentiallyConsistent)
+            block.withUnsafeBufferPointer { inp in
+                enc.pushInterleaved(inp) { bytes, first in
+                    if let data = sender.packet(bytes, codec: codec, first: first) {
+                        viewer.handleDatagram(data, nowUS: now)
+                    }
+                }
+            }
+            let due = try #require(player.nextDeadlineForTesting())
+            clock.store(due, ordering: .sequentiallyConsistent)
+            player.driveForTesting()
+            clock.add(20_000, ordering: .sequentiallyConsistent)
+        }
+        #expect(createdChannels.withLock { $0 } == [8, 2])
+        #expect(probes.withLock { $0.map { $0.plays.load(ordering: .sequentiallyConsistent) } } == [1, 1])
+    }
+
+    @Test func savedHostsPersistsAudioChannelLayoutAndLegacyJSONDefaultsToStereo() throws {
+        var ledger = SavedHostsLedger()
+        let settings = ConnectionSettings(audioChannelLayout: AudioChannelLayout.surround71.rawValue)
+        let firstResult = ledger.recordConnection(
+            host: "studio.local", port: 4433, fingerprint: String(repeating: "a", count: 64),
+            settings: settings, hostSupportsSurround51: true, hostSupportsSurround71: false
+        )
+        let first = try #require(firstResult)
+        #expect(first.host.settings.audioChannelLayout == AudioChannelLayout.surround71.rawValue)
+        #expect(first.host.hostSupportsSurround51 == true)
+        #expect(first.host.hostSupportsSurround71 == false)
+
+        // Subsequent nil observations preserve previously recorded surround capabilities.
+        let secondResult = ledger.recordConnection(
+            host: "studio.local", port: 4433, fingerprint: String(repeating: "a", count: 64),
+            settings: .standard, updateSettings: false,
+            hostSupportsSurround51: nil, hostSupportsSurround71: nil
+        )
+        let second = try #require(secondResult)
+        #expect(second.host.hostSupportsSurround51 == true)
+        #expect(second.host.hostSupportsSurround71 == false)
+
+        // Legacy JSON written before audioChannelLayout / hostSupportsSurround51 / 71 existed decodes cleanly.
+        let legacyJSON = """
+        {
+          "id": "11111111-1111-1111-1111-111111111111",
+          "name": "Mac Studio",
+          "hasCustomName": false,
+          "pinnedKey": "",
+          "preferredAddress": { "host": "studio.local", "port": 4433 },
+          "knownAddresses": [{ "host": "studio.local", "port": 4433 }],
+          "deviceKind": "macDesktop",
+          "isPinned": false,
+          "settings": { "shareMode": 0, "resolution": 1, "qualityFloor": 0, "motionPreference": 0, "videoAV1": false }
+        }
+        """
+        let decoded = try JSONDecoder().decode(SavedHost.self, from: Data(legacyJSON.utf8))
+        #expect(decoded.settings.audioChannelLayout == AudioChannelLayout.stereo.rawValue)
+        #expect(decoded.hostSupportsSurround51 == nil)
+        #expect(decoded.hostSupportsSurround71 == nil)
+    }
 }

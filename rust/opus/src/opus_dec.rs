@@ -6,7 +6,7 @@
 
 use crate::celt_dec::CeltDecoder;
 use crate::entcode::RangeDecoder;
-use crate::packet::{Bandwidth, CeltFrameSize, MAX_PACKET_SAMPLES_48K, Mode, parse_packet};
+use crate::packet::{Bandwidth, CeltFrameSize, MAX_PACKET_SAMPLES_48K, Mode, ParsedPacket, parse_packet};
 use crate::silk::dec::{FLAG_DECODE_NORMAL, FLAG_PACKET_LOST, SilkDecControl, SilkDecoder};
 use crate::tables::WINDOW120;
 use crate::{Error, Result};
@@ -123,6 +123,17 @@ impl OpusDecoder {
         };
 
         let parsed = parse_packet(bytes)?;
+        self.decode_parsed_packet(&parsed, pcm, frame_samples)
+    }
+
+    /// Decodes a pre-parsed Opus packet (including self-delimiting substreams inside an
+    /// RFC 7845 multistream packet) into interleaved 48 kHz `f32` PCM.
+    pub(crate) fn decode_parsed_packet(
+        &mut self,
+        parsed: &ParsedPacket<'_>,
+        pcm: &mut [f32],
+        frame_samples: usize,
+    ) -> Result<usize> {
         let total_samples = parsed.total_samples_48k();
         if total_samples > frame_samples || pcm.len() < total_samples * self.channels {
             return Err(Error::BufferTooSmall);

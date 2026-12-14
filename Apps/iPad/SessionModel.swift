@@ -106,6 +106,7 @@ final class SessionModel {
     var motion: MotionPreference = .balanced { didSet { save() } }
     var av1 = false { didSet { save() } }
     var colorPreference: ColorPreference = .automatic { didSet { save() } }
+    var audioChannelLayout: AudioChannelLayout = .stereo { didSet { save() } }
     var phase: Phase = .idle
     var notice: Notice?
     var connectHint: String?
@@ -126,6 +127,7 @@ final class SessionModel {
             motionPreference: motion.rawValue,
             videoAV1: av1,
             colorPreference: colorPreference.rawValue,
+            audioChannelLayout: audioChannelLayout.rawValue,
             fullScreenReshapesHost: false,
             sendSystemShortcuts: false
         )
@@ -287,6 +289,7 @@ final class SessionModel {
         motion = MotionPreference(rawValue: d["motion"] as? Int ?? 0) ?? .balanced
         av1 = d["av1"] as? Bool ?? false
         colorPreference = ColorPreference(rawValue: d["color"] as? Int ?? 0) ?? .automatic
+        audioChannelLayout = AudioChannelLayout(rawValue: d["audioChannels"] as? Int ?? 0) ?? .stereo
         activeSettings = defaultConnectionSettings
 
         let legacyPort = UInt16(port.trimmingCharacters(in: .whitespaces)) ?? HostEndpoint.defaultPort
@@ -305,7 +308,7 @@ final class SessionModel {
         UserDefaults.standard.set([
             "host": host, "port": port, "recents": recents,
             "resolution": resolution.rawValue, "motion": motion.rawValue, "av1": av1,
-            "color": colorPreference.rawValue,
+            "color": colorPreference.rawValue, "audioChannels": audioChannelLayout.rawValue,
         ], forKey: Self.defaultsKey)
     }
 
@@ -408,9 +411,11 @@ final class SessionModel {
         let displaySupportsEDR = (screen?.potentialEDRHeadroom ?? 1.0) > 1.0
         let requestedColorCaps = colorPref.requestedCaps(displaySupportsP3: displaySupportsP3,
                                                          displaySupportsEDR: displaySupportsEDR)
+        let audioLayout = AudioChannelLayout(rawValue: sessionSettings.audioChannelLayout) ?? .stereo
         let controller = ViewerController(host: host, port: port, fingerprint: fingerprint, identity: identity,
                                           videoDecoders: .glassAct(av1: sessionSettings.videoAV1), deviceName: Self.deviceName,
                                           maximumFramesPerSecond: screen?.maximumFramesPerSecond ?? 60,
+                                          audioChannelLayout: audioLayout,
                                           requestedColorCaps: requestedColorCaps)
         controller.pasteboard = IPadPasteboard()
         controller.onStatus = { text in
@@ -542,7 +547,9 @@ final class SessionModel {
                 updateSettings: false,
                 hostSupportsAV1: controller.hostSupportsAV1(),
                 hostSupports10Bit: controller.hostSupports10Bit(),
-                hostSupportsHDR: controller.hostSupportsHDR()
+                hostSupportsHDR: controller.hostSupportsHDR(),
+                hostSupportsSurround51: controller.hostSupportsSurround51(),
+                hostSupportsSurround71: controller.hostSupportsSurround71()
             ) {
                 self.activeHostID = saved.id
                 self.sessionName = saved.name

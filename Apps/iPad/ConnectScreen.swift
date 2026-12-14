@@ -406,6 +406,20 @@ private struct IPadHostEditorSheet: View {
                             .font(.footnote)
                             .foregroundStyle(.secondary)
                     }
+                    Picker("Audio Channels", selection: $settings.audioChannelLayout) {
+                        ForEach(AudioChannelLayout.allCases) { option in
+                            Text(option.title).tag(option.rawValue)
+                        }
+                    }
+                    if settings.audioChannelLayout == AudioChannelLayout.surround51.rawValue && original.hostSupportsSurround51 == false {
+                        Text("This host did not offer 5.1 surround audio on the last connection.")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    } else if settings.audioChannelLayout == AudioChannelLayout.surround71.rawValue && original.hostSupportsSurround71 == false {
+                        Text("This host did not offer 7.1 surround audio on the last connection.")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
                 }
                 Section {
                     Button("Reset to Global Defaults") {
@@ -726,6 +740,17 @@ struct SettingsSheet: View {
                          + (VTRegionDecoder.canDecodeAV1
                             ? "AV1 keeps text sharper than HEVC and needs a Mac with Apple silicon; from an up-to-date one, it also uses less bandwidth."
                             : "AV1 keeps text sharper than HEVC on less bandwidth, and needs an up-to-date Mac with Apple silicon."))
+                }
+                Section {
+                    Picker("Audio Channels", selection: $model.audioChannelLayout) {
+                        ForEach(AudioChannelLayout.allCases) { option in
+                            Text(option.title).tag(option)
+                        }
+                    }
+                } header: {
+                    Text("Audio")
+                } footer: {
+                    Text("Stereo is used by default. 5.1 and 7.1 Surround use more audio bandwidth and require a host offering surround audio; hosts without it fall back to stereo automatically.")
                 }
                 Section {
                     LabeledContent("This iPad’s key") {

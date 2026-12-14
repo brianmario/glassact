@@ -1,17 +1,43 @@
-/// A codec supplies both factories, its packet constraints and the number
-/// of stereo PCM frames in a packet. Only a local implementation can set
-/// these bounds. Each factory creates independent, queue-confined state.
+/// A codec supplies both factories, its packet constraints, channel count, and
+/// the number of PCM frames per channel in a packet. Only a local implementation
+/// can set these bounds. Each factory creates independent, queue-confined state.
 package struct SystemAudioCodec: Sendable {
     package static let sampleRate = 48_000
     package let id: UInt8
     package let capability: UInt32
+    package let channels: Int
     package let frames: Int
-    package var samples: Int { frames * 2 }
+    package let defaultBitrate: UInt32
+    package var samples: Int { frames * channels }
     let maxPacketBytes: Int
     package let trailingPackets: Int
     let validate: @Sendable (UnsafeRawBufferPointer) -> Bool
     let makeEncoder: @Sendable () -> (any AudioPacketEncoder)?
     let makeDecoder: @Sendable () -> (any AudioPacketDecoder)?
+
+    init(
+        id: UInt8,
+        capability: UInt32,
+        channels: Int = 2,
+        frames: Int,
+        defaultBitrate: UInt32 = 0,
+        maxPacketBytes: Int,
+        trailingPackets: Int,
+        validate: @escaping @Sendable (UnsafeRawBufferPointer) -> Bool,
+        makeEncoder: @escaping @Sendable () -> (any AudioPacketEncoder)?,
+        makeDecoder: @escaping @Sendable () -> (any AudioPacketDecoder)?
+    ) {
+        self.id = id
+        self.capability = capability
+        self.channels = channels
+        self.frames = frames
+        self.defaultBitrate = defaultBitrate
+        self.maxPacketBytes = maxPacketBytes
+        self.trailingPackets = trailingPackets
+        self.validate = validate
+        self.makeEncoder = makeEncoder
+        self.makeDecoder = makeDecoder
+    }
 
     func accepts(_ packet: UnsafeRawBufferPointer) -> Bool {
         !packet.isEmpty && packet.count <= maxPacketBytes && validate(packet)
@@ -20,8 +46,16 @@ package struct SystemAudioCodec: Sendable {
 
 protocol AudioPacketEncoder: AnyObject {
     func reset()
+    /// Adjust target bitrate in bits/sec live without resetting codec state.
+    @discardableResult
+    func setBitrate(_ bitrateBPS: UInt32) -> Bool
     /// Encode one interleaved Float32 block. Return the byte count, zero on failure.
     func encode(_ pcm: UnsafeBufferPointer<Float>, into packet: UnsafeMutableRawBufferPointer) -> Int
+}
+
+extension AudioPacketEncoder {
+    @discardableResult
+    func setBitrate(_ bitrateBPS: UInt32) -> Bool { false }
 }
 
 protocol AudioPacketDecoder: AnyObject {
@@ -49,7 +83,7 @@ package final class SystemAudioEncoder {
     private var trailing = 0
 
     package init?(codec: SystemAudioCodec) {
-        guard let encoder = codec.makeEncoder() else { return nil }
+        guard codec.channels >= 1, let encoder = codec.makeEncoder() else { return nil }
         self.codec = codec
         self.encoder = encoder
         pcm = [Float](repeating: 0, count: codec.samples)
@@ -64,11 +98,18 @@ package final class SystemAudioEncoder {
         trailing = 0
     }
 
-    /// Supply interleaved stereo or two equal-length planes. The Bool marks
-    /// the first packet after startup, a reset or a stretch of silence.
+    /// Adjusts the underlying encoder bitrate live (bits/sec) without resetting state.
+    @discardableResult
+    package func setBitrate(_ bitrateBPS: UInt32) -> Bool {
+        encoder.setBitrate(bitrateBPS)
+    }
+
+    /// Supply interleaved stereo or two equal-length planes (for 2-channel codecs).
+    /// The Bool marks the first packet after startup, a reset or a stretch of silence.
     package func push(_ samples: UnsafeBufferPointer<Float>, right: UnsafeBufferPointer<Float>? = nil,
                       emit: (UnsafeRawBufferPointer, Bool) -> Void) {
-        guard right.map({ $0.count == samples.count }) ?? samples.count.isMultiple(of: 2) else { return }
+        guard codec.channels == 2,
+              right.map({ $0.count == samples.count }) ?? samples.count.isMultiple(of: 2) else { return }
         let stride = right == nil ? 2 : 1
         for i in 0..<(samples.count / stride) {
             let l = samples[i * stride]
@@ -79,6 +120,52 @@ package final class SystemAudioEncoder {
             pcm[filled + 1] = rf
             peak = max(peak, max(abs(lf), abs(rf)))
             filled += 2
+            if filled == pcm.count {
+                flush(emit)
+                filled = 0
+                peak = 0
+            }
+        }
+    }
+
+    /// Supply interleaved N-channel Float32 samples matching `codec.channels` (zero heap allocations).
+    package func pushInterleaved(_ samples: UnsafeBufferPointer<Float>,
+                                 emit: (UnsafeRawBufferPointer, Bool) -> Void) {
+        let ch = codec.channels
+        guard ch >= 1, samples.count.isMultiple(of: ch) else { return }
+        let frames = samples.count / ch
+        for i in 0..<frames {
+            let base = i * ch
+            for c in 0..<ch {
+                let s = samples[base + c]
+                let f = s.isFinite ? s : 0
+                pcm[filled + c] = f
+                peak = max(peak, abs(f))
+            }
+            filled += ch
+            if filled == pcm.count {
+                flush(emit)
+                filled = 0
+                peak = 0
+            }
+        }
+    }
+
+    /// Supply N equal-length planar Float32 buffers matching `codec.channels` (zero heap allocations).
+    package func pushPlanar(_ planes: UnsafeBufferPointer<UnsafeBufferPointer<Float>>,
+                            emit: (UnsafeRawBufferPointer, Bool) -> Void) {
+        let ch = codec.channels
+        guard planes.count == ch, let first = planes.first else { return }
+        let frames = first.count
+        for c in 1..<ch where planes[c].count != frames { return }
+        for i in 0..<frames {
+            for c in 0..<ch {
+                let s = planes[c][i]
+                let f = s.isFinite ? s : 0
+                pcm[filled + c] = f
+                peak = max(peak, abs(f))
+            }
+            filled += ch
             if filled == pcm.count {
                 flush(emit)
                 filled = 0

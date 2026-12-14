@@ -15,6 +15,11 @@ Glass Act's in-house RFC 6716 / RFC 8251 Opus codec in `std`-only Rust (no exter
   - Verified against Homebrew `libopus 1.6.1` on both `aarch64` and `x86_64` across 61 streams (1,855 frames: 40 SILK/Hybrid/mode-switch/multi-frame streams + 21 Stage 1 CELT streams): **0 `OPUS_GET_FINAL_RANGE` mismatches**, bit-exact (`0.0` max error) on all 23 SILK cases including PLC, DTX/CNG, LBRR, and channel switches, and 99.4–126.5 dB SNR on all non-PLC Hybrid, mode-switch, and CELT streams.
   - Replaces Apple AudioToolbox on the Viewer Opus decode path (`SystemAudioCodec.opus.makeDecoder` → `RustOpusDecoder`), retiring `AudioToolbox` from `GlassActCore` while retaining full §12 SILK/Hybrid compatibility with older Hosts.
 
+- **Stage 3 (RFC 7845 Multistream 5.1 / 7.1 Surround):**
+  - Full RFC 6716 Appendix B self-delimiting packet framing (`parse_self_delimited_packet` across all 4 frame-count codes, CBR/VBR, and padding; `encode_frame_length`) and zero-allocation `validate_multistream_packet` (`INV-6`/`INV-7`).
+  - `OpusMultistreamEncoder` and `OpusMultistreamDecoder` (`multistream.rs`, `#![forbid(unsafe_code)]`) supporting arbitrary RFC 7845 channel mappings plus Mapping Family 1 presets (5.1: 4 streams / 2 coupled, 256 kbit/s default; 7.1: 5 streams / 3 coupled, 450 kbit/s default), dedicated Narrowband LFE dynalloc coding on Bark bands 0–1, live bitrate adjustment (`set_bitrate`), per-substream SILK/Hybrid/CELT + PLC decoding, and `gopus_ms_*` C ABI (`capi.rs`).
+  - Verified against Homebrew `libopus 1.6.1` (`opus_multistream_surround_encoder_create` / `opus_multistream_decoder_create`) on both `aarch64` and `x86_64`: 0 `OPUS_GET_FINAL_RANGE` mismatches across 200 encoded frames and 175 decoded frames (`0.000007` max PCM abs diff across CELT/Hybrid/SILK 5.1 & 7.1).
+
 ## Architecture & Safety
 
 - All packet, range-coder, SILK, unified Opus decoder, Laplace, CWRS, bit-allocation, PVQ, band-energy, FFT, MDCT, pitch, CELT decoder, and CELT encoder modules compile with `#![forbid(unsafe_code)]`; `lib.rs` enforces `#![forbid(unsafe_op_in_unsafe_fn)]` crate-wide.

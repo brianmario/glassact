@@ -28,6 +28,8 @@ public final class ViewerSession: @unchecked Sendable {
         public var video: Bool
         /// Opt into playback of the Host's system output. Off for headless sessions.
         public var systemAudio: Bool
+        /// Maximum audio channel layout advertised to the Host (§3.8). Defaults to `.stereo`.
+        public var audioChannelLayout: AudioChannelLayout
         /// What video is decoded with and offered (§4.6): HEVC, and AV1 when
         /// the user opted in. The Host prefers AV1 whenever it's offered. The
         /// apps pass `ViewerVideoDecoders.glassAct(av1:)` (GlassActAV1Decode),
@@ -45,12 +47,14 @@ public final class ViewerSession: @unchecked Sendable {
         public var requestedColorCaps: UInt32
 
         public init(cursorMetadata: Bool = true, video: Bool = true, systemAudio: Bool = false,
+                    audioChannelLayout: AudioChannelLayout = .stereo,
                     videoDecoders: ViewerVideoDecoders = .videoToolbox(av1: false),
                     deviceName: String = ViewerSession.computerName,
                     requestedColorCaps: UInt32 = 0) {
             self.cursorMetadata = cursorMetadata
             self.video = video
             self.systemAudio = systemAudio
+            self.audioChannelLayout = audioChannelLayout
             self.videoDecoders = videoDecoders
             self.deviceName = deviceName
             self.requestedColorCaps = requestedColorCaps
@@ -187,7 +191,9 @@ public final class ViewerSession: @unchecked Sendable {
                               advertiseLossyTiles: options.video)
         engine.deviceName = options.deviceName
         engine.requestedColorCaps = options.requestedColorCaps
-        if options.systemAudio { SystemAudioPlayer().attach(to: engine) }
+        if options.systemAudio {
+            SystemAudioPlayer(channelLayout: options.audioChannelLayout).attach(to: engine)
+        }
     }
 
     /// The short code both screens show for this host/viewer pair, once the
@@ -541,6 +547,20 @@ public final class ViewerSession: @unchecked Sendable {
 
     public func hostSupportsHDR() -> Bool {
         queue.sync { engine.hostOfferedColorCaps & WireCaps.colorAll == WireCaps.colorAll }
+    }
+
+    public func hostSupportsSurround51() -> Bool {
+        queue.sync {
+            let need = WireCaps.systemAudio | WireCaps.audioOpus51
+            return engine.hostCaps & need == need
+        }
+    }
+
+    public func hostSupportsSurround71() -> Bool {
+        queue.sync {
+            let need = WireCaps.systemAudio | WireCaps.audioOpus71
+            return engine.hostCaps & need == need
+        }
     }
 
     /// The negotiated canvas color mode, synchronously.

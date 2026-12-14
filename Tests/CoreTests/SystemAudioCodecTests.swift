@@ -1,5 +1,6 @@
 import Foundation
 import GlassActTestSupport
+import GlassActWire
 import Testing
 @testable import GlassActCore
 
@@ -203,5 +204,88 @@ import Testing
             }
         }
         #expect(output.allSatisfy { $0 == 42 })
+    }
+
+    @Test func surround51And71EncoderSilenceGateAndLiveStepDown() throws {
+        // LFE-only signal wakes 5.1/7.1 silence gate, and all-channel silence drops to 0 idle packets (INV-10).
+        for codec in [SystemAudioCodec.opus51, SystemAudioCodec.opus71] {
+            let encoder = try #require(SystemAudioEncoder(codec: codec))
+            let decoder = try #require(codec.makeDecoder())
+            var starts: [Bool] = []
+            var decoded = [Float](repeating: 0, count: codec.samples)
+            let quiet = [Float](repeating: 0, count: codec.samples)
+            for _ in 0..<5 {
+                quiet.withUnsafeBufferPointer { inp in
+                    encoder.pushInterleaved(inp) { _, first in starts.append(first) }
+                }
+            }
+            #expect(starts.isEmpty)
+
+            // Feed planar signal on LFE channel (index 3 in MPEG_5_1_A / MPEG_7_1_C) only.
+            let zeros = [Float](repeating: 0, count: codec.frames)
+            let lfeTone = tone(100)
+            var planes = Array(repeating: zeros, count: codec.channels)
+            planes[3] = lfeTone
+            func pushPlanes() {
+                var ptrs: [UnsafeBufferPointer<Float>] = []
+                func recurse(_ idx: Int) {
+                    if idx == planes.count {
+                        ptrs.withUnsafeBufferPointer { buf in
+                            encoder.pushPlanar(buf) { pkt, first in
+                                #expect(codec.accepts(pkt))
+                                let ok = decoded.withUnsafeMutableBufferPointer { decoder.decode(pkt, into: $0) }
+                                #expect(ok)
+                                starts.append(first)
+                            }
+                        }
+                        return
+                    }
+                    planes[idx].withUnsafeBufferPointer { ptr in
+                        ptrs.append(ptr)
+                        recurse(idx + 1)
+                        ptrs.removeLast()
+                    }
+                }
+                recurse(0)
+            }
+            for _ in 0..<5 { pushPlanes() }
+            #expect(starts == [true, false, false, false, false])
+
+            // Drain hangover then verify zero idle packets.
+            starts.removeAll()
+            for _ in 0..<100 {
+                quiet.withUnsafeBufferPointer { inp in
+                    encoder.pushInterleaved(inp) { _, first in starts.append(first) }
+                }
+            }
+            #expect(starts.count == codec.trailingPackets)
+        }
+
+        // Receiver switches cleanly 7.1 -> 5.1 -> 2.0 across generations without reconnecting.
+        let receiver = SystemAudioReceiver(codecs: SystemAudioCodec.supported)
+        let allowed = WireCaps.audioCodecs
+        var sender = SystemAudioPacketizer()
+        var time: UInt64 = 0
+        for codec in [SystemAudioCodec.opus71, .opus51, .opus] {
+            let encoder = try #require(SystemAudioEncoder(codec: codec))
+            let block = (0..<codec.samples).map { Float(0.3 * sin(Double($0) / 17.0)) }
+            var emitted: Data?
+            block.withUnsafeBufferPointer { inp in
+                encoder.pushInterleaved(inp) { bytes, first in
+                    emitted = sender.packet(bytes, codec: codec, first: first)
+                }
+            }
+            let datagram = try #require(emitted)
+            let header = try #require(datagram.withUnsafeBytes { AudioDatagram.parse($0) })
+            #expect(receiver.insert(header, data: datagram, allowed: allowed, nowUS: time))
+            #expect(receiver.codec?.id == codec.id)
+            #expect(receiver.codec?.channels == codec.channels)
+            var out = [Float](repeating: 0, count: codec.samples)
+            let due = try #require(receiver.playout?.deadlineUS)
+            let blockOut = out.withUnsafeMutableBufferPointer { receiver.playout?.read(nowUS: due, into: $0) }
+            #expect(blockOut != nil)
+            #expect(out.allSatisfy { $0.isFinite })
+            time = due + 10_000
+        }
     }
 }

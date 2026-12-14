@@ -211,8 +211,38 @@ fn parse_frame_length(data: &[u8]) -> Result<(usize, usize)> {
     }
 }
 
+/// Encodes a single RFC 6716 §3.2.1 frame length (`0..=1275`) in 1 or 2 bytes.
+#[inline]
+pub fn encode_frame_length(len: usize, out: &mut [u8]) -> Result<usize> {
+    if len > MAX_FRAME_BYTES {
+        return Err(Error::InvalidArgument);
+    }
+    if len < 252 {
+        let first = out.first_mut().ok_or(Error::BufferTooSmall)?;
+        *first = len as u8;
+        Ok(1)
+    } else {
+        if out.len() < 2 {
+            return Err(Error::BufferTooSmall);
+        }
+        out[0] = (252 + (len & 3)) as u8;
+        out[1] = ((len - 252) >> 2) as u8;
+        Ok(2)
+    }
+}
+
 /// Parses an RFC 6716 §3 Opus packet enforcing rules [R1]..[R7] and RFC 8251 §4.
 pub fn parse_packet(packet: &[u8]) -> Result<ParsedPacket<'_>> {
+    parse_packet_impl(packet, false).map(|(parsed, _)| parsed)
+}
+
+/// Parses an RFC 6716 Appendix B self-delimiting Opus packet (used for streams
+/// `0..N-1` in RFC 7845 multistream packets) and returns `(parsed, bytes_consumed)`.
+pub fn parse_self_delimited_packet(packet: &[u8]) -> Result<(ParsedPacket<'_>, usize)> {
+    parse_packet_impl(packet, true)
+}
+
+fn parse_packet_impl(packet: &[u8], self_delimited: bool) -> Result<(ParsedPacket<'_>, usize)> {
     // [R1] Packets are at least one byte.
     let (&toc_byte, rest) = packet.split_first().ok_or(Error::InvalidPacket)?;
     let toc = Toc::parse(toc_byte);
@@ -226,40 +256,74 @@ pub fn parse_packet(packet: &[u8]) -> Result<ParsedPacket<'_>> {
     match toc.frame_count_code {
         0 => {
             // Code 0: 1 frame in packet.
-            if remaining > MAX_FRAME_BYTES {
-                return Err(Error::InvalidPacket); // [R2]
-            }
             frame_count = 1;
-            sizes[0] = remaining;
+            if self_delimited {
+                let (n0, hdr_len) = parse_frame_length(rest)?;
+                pos = hdr_len;
+                remaining = remaining.checked_sub(hdr_len).ok_or(Error::InvalidPacket)?;
+                if n0 > remaining {
+                    return Err(Error::InvalidPacket);
+                }
+                sizes[0] = n0;
+            } else {
+                if remaining > MAX_FRAME_BYTES {
+                    return Err(Error::InvalidPacket); // [R2]
+                }
+                sizes[0] = remaining;
+            }
         }
         1 => {
-            // Code 1: 2 equal-size frames; [R3] remaining must be even.
-            if (remaining & 1) != 0 {
-                return Err(Error::InvalidPacket);
-            }
-            let half = remaining / 2;
-            if half > MAX_FRAME_BYTES {
-                return Err(Error::InvalidPacket); // [R2]
-            }
+            // Code 1: 2 equal-size frames; [R3] remaining must be even when not self-delimited.
             frame_count = 2;
-            sizes[0] = half;
-            sizes[1] = half;
+            if self_delimited {
+                let (n0, hdr_len) = parse_frame_length(rest)?;
+                pos = hdr_len;
+                remaining = remaining.checked_sub(hdr_len).ok_or(Error::InvalidPacket)?;
+                let total = n0.checked_mul(2).ok_or(Error::InvalidPacket)?;
+                if total > remaining {
+                    return Err(Error::InvalidPacket);
+                }
+                sizes[0] = n0;
+                sizes[1] = n0;
+            } else {
+                if (remaining & 1) != 0 {
+                    return Err(Error::InvalidPacket);
+                }
+                let half = remaining / 2;
+                if half > MAX_FRAME_BYTES {
+                    return Err(Error::InvalidPacket); // [R2]
+                }
+                sizes[0] = half;
+                sizes[1] = half;
+            }
         }
         2 => {
-            // Code 2: 2 frames, explicit length for frame 1 [R4].
-            let (n1, hdr_len) = parse_frame_length(rest)?;
-            pos = hdr_len;
-            remaining = remaining.checked_sub(hdr_len).ok_or(Error::InvalidPacket)?;
-            if n1 > remaining {
-                return Err(Error::InvalidPacket);
-            }
-            let n2 = remaining - n1;
-            if n2 > MAX_FRAME_BYTES {
-                return Err(Error::InvalidPacket); // [R2]
-            }
+            // Code 2: 2 frames, explicit length for frame 1 [R4] (and frame 2 when self-delimited).
             frame_count = 2;
-            sizes[0] = n1;
-            sizes[1] = n2;
+            let (n1, hdr1) = parse_frame_length(rest)?;
+            pos = hdr1;
+            remaining = remaining.checked_sub(hdr1).ok_or(Error::InvalidPacket)?;
+            if self_delimited {
+                let (n2, hdr2) = parse_frame_length(&rest[pos..])?;
+                pos += hdr2;
+                remaining = remaining.checked_sub(hdr2).ok_or(Error::InvalidPacket)?;
+                let total = n1.checked_add(n2).ok_or(Error::InvalidPacket)?;
+                if total > remaining {
+                    return Err(Error::InvalidPacket);
+                }
+                sizes[0] = n1;
+                sizes[1] = n2;
+            } else {
+                if n1 > remaining {
+                    return Err(Error::InvalidPacket);
+                }
+                let n2 = remaining - n1;
+                if n2 > MAX_FRAME_BYTES {
+                    return Err(Error::InvalidPacket); // [R2]
+                }
+                sizes[0] = n1;
+                sizes[1] = n2;
+            }
         }
         _ => {
             // Code 3: arbitrary M frames, optional padding, CBR or VBR [R5][R6][R7].
@@ -303,9 +367,10 @@ pub fn parse_packet(packet: &[u8]) -> Result<ParsedPacket<'_>> {
 
             frame_count = count;
             if vbr {
-                // [R7] M - 1 explicit lengths; last frame takes remaining bytes before padding.
+                // [R7] M - 1 explicit lengths (or all M when self-delimited).
+                let explicit_count = if self_delimited { count } else { count - 1 };
                 let mut rem_payload = remaining;
-                for size_slot in sizes.iter_mut().take(count - 1) {
+                for size_slot in sizes.iter_mut().take(explicit_count) {
                     let (n, hdr_len) = parse_frame_length(&rest[pos..pos + rem_payload])?;
                     pos += hdr_len;
                     rem_payload = rem_payload.checked_sub(hdr_len).ok_or(Error::InvalidPacket)?;
@@ -315,10 +380,24 @@ pub fn parse_packet(packet: &[u8]) -> Result<ParsedPacket<'_>> {
                     *size_slot = n;
                     rem_payload -= n;
                 }
-                if rem_payload > MAX_FRAME_BYTES {
-                    return Err(Error::InvalidPacket); // [R2]
+                if !self_delimited {
+                    if rem_payload > MAX_FRAME_BYTES {
+                        return Err(Error::InvalidPacket); // [R2]
+                    }
+                    sizes[count - 1] = rem_payload;
                 }
-                sizes[count - 1] = rem_payload;
+            } else if self_delimited {
+                // Appendix B CBR: one explicit frame length shared by all M frames.
+                let (frame_len, hdr_len) = parse_frame_length(&rest[pos..pos + remaining])?;
+                pos += hdr_len;
+                remaining = remaining.checked_sub(hdr_len).ok_or(Error::InvalidPacket)?;
+                let total = frame_len.checked_mul(count).ok_or(Error::InvalidPacket)?;
+                if total > remaining {
+                    return Err(Error::InvalidPacket);
+                }
+                for size_slot in sizes.iter_mut().take(count) {
+                    *size_slot = frame_len;
+                }
             } else {
                 // [R6] CBR: remaining payload must be an exact multiple of M.
                 if !remaining.is_multiple_of(count) {
@@ -344,16 +423,28 @@ pub fn parse_packet(packet: &[u8]) -> Result<ParsedPacket<'_>> {
         frames[i] = &rest[pos..end];
         pos = end;
     }
-    if pos != payload_end {
-        return Err(Error::InvalidPacket);
-    }
+    let consumed = if self_delimited {
+        let end_with_pad = pos.checked_add(padding_bytes).ok_or(Error::InvalidPacket)?;
+        if end_with_pad > rest.len() {
+            return Err(Error::InvalidPacket);
+        }
+        1 + end_with_pad
+    } else {
+        if pos != payload_end {
+            return Err(Error::InvalidPacket);
+        }
+        packet.len()
+    };
 
-    Ok(ParsedPacket {
-        toc,
-        frame_count,
-        frames,
-        padding_bytes,
-    })
+    Ok((
+        ParsedPacket {
+            toc,
+            frame_count,
+            frames,
+            padding_bytes,
+        },
+        consumed,
+    ))
 }
 
 #[cfg(test)]
@@ -443,5 +534,52 @@ mod tests {
         let mut bad_pad = vec![0xF7, 0x41];
         bad_pad.extend(std::iter::repeat_n(255u8, 100));
         assert!(parse_packet(&bad_pad).is_err());
+    }
+
+    #[test]
+    fn self_delimited_framing_and_frame_length_roundtrip() {
+        let mut buf = [0u8; 2];
+        for len in 0..=MAX_FRAME_BYTES {
+            let n = encode_frame_length(len, &mut buf).unwrap();
+            assert_eq!(n, if len < 252 { 1 } else { 2 });
+            let (decoded, used) = parse_frame_length(&buf[..n]).unwrap();
+            assert_eq!(decoded, len);
+            assert_eq!(used, n);
+        }
+        assert!(encode_frame_length(MAX_FRAME_BYTES + 1, &mut buf).is_err());
+
+        // Code 0 self-delimited with trailing second stream.
+        let (p0, c0) = parse_self_delimited_packet(&[0xF4, 2, 0xAA, 0xBB, 0xF0, 0xCC]).unwrap();
+        assert_eq!(c0, 4);
+        assert_eq!(p0.frame_slices()[0], &[0xAA, 0xBB]);
+
+        // Code 1 self-delimited (2 equal frames).
+        let (p1, c1) = parse_self_delimited_packet(&[0xF5, 2, 1, 2, 3, 4, 0xFF]).unwrap();
+        assert_eq!(c1, 6);
+        assert_eq!(p1.frame_slices(), &[&[1, 2][..], &[3, 4][..]]);
+
+        // Code 2 self-delimited (2 variable frames).
+        let (p2, c2) = parse_self_delimited_packet(&[0xF6, 1, 2, 0x10, 0x20, 0x30, 0x99]).unwrap();
+        assert_eq!(c2, 6);
+        assert_eq!(p2.frame_slices(), &[&[0x10][..], &[0x20, 0x30][..]]);
+
+        // Code 3 CBR self-delimited with padding and trailing bytes.
+        let (p3c, c3c) = parse_self_delimited_packet(&[0xF7, 0x42, 0x02, 2, 10, 20, 30, 40, 0, 0, 0xEE]).unwrap();
+        assert_eq!(c3c, 10);
+        assert_eq!(p3c.padding_bytes, 2);
+        assert_eq!(p3c.frame_slices(), &[&[10, 20][..], &[30, 40][..]]);
+
+        // Code 3 VBR self-delimited with padding and trailing bytes.
+        let (p3v, c3v) = parse_self_delimited_packet(&[0xF7, 0xC2, 0x01, 2, 1, 0xAA, 0xBB, 0xCC, 0x00, 0xDD]).unwrap();
+        assert_eq!(c3v, 9);
+        assert_eq!(p3v.padding_bytes, 1);
+        assert_eq!(p3v.frame_slices(), &[&[0xAA, 0xBB][..], &[0xCC][..]]);
+
+        // Truncated self-delimited packets rejected.
+        assert!(parse_self_delimited_packet(&[0xF4]).is_err());
+        assert!(parse_self_delimited_packet(&[0xF4, 5, 1, 2]).is_err());
+        assert!(parse_self_delimited_packet(&[0xF5, 3, 1, 2, 3, 4]).is_err());
+        assert!(parse_self_delimited_packet(&[0xF6, 1, 2, 1, 2]).is_err());
+        assert!(parse_self_delimited_packet(&[0xF7, 0xC2, 0x03, 1, 1, 0xAA, 0xBB, 0]).is_err());
     }
 }

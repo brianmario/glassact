@@ -41,6 +41,7 @@ pub struct CeltEncoder {
     clip: bool,
     disable_pf: bool,
     force_intra: bool,
+    lfe: bool,
 
     // Persistent encoder state cleared by `reset()`.
     rng: u32,
@@ -103,6 +104,7 @@ impl CeltEncoder {
             clip: true,
             disable_pf: false,
             force_intra: false,
+            lfe: false,
             rng: 0,
             spread_decision: SPREAD_NORMAL,
             delayed_intra: 1.0,
@@ -252,6 +254,12 @@ impl CeltEncoder {
         Ok(())
     }
 
+    /// Marks this encoder as an LFE (Low-Frequency Effects) channel, restricting active
+    /// coding to the lowest two Bark bands (0–400 Hz) and skipping pitch/transient work.
+    pub fn set_lfe(&mut self, lfe: bool) {
+        self.lfe = lfe;
+    }
+
     /// Encodes one frame of interleaved 48 kHz `f32` PCM into a complete code-0 CELT Opus packet
     /// (1-byte TOC + CELT payload) and returns the total packet length in bytes.
     pub fn encode_packet(&mut self, pcm: &[f32], frame_size: CeltFrameSize, out: &mut [u8]) -> Result<usize> {
@@ -336,7 +344,11 @@ impl CeltEncoder {
             }
         }
         let mut total_bits = (nb_compressed_bytes * 8) as i32;
-        let eff_end = self.end.min(NB_EBANDS);
+        let eff_end = if self.lfe {
+            2.min(self.end)
+        } else {
+            self.end.min(NB_EBANDS)
+        };
         let in_stride = n + OVERLAP;
 
         // Slide prefilter history buffer once every ~14 frames instead of copying 8 KB/frame.
@@ -420,7 +432,12 @@ impl CeltEncoder {
         let mut pitch_index = COMBFILTER_MINPERIOD;
         let mut gain1 = 0.0f32;
         let mut prefilter_tapset = 0usize;
-        if nb_available_bytes > 12 * c_stream && self.start == 0 && !silence && !self.disable_pf && self.complexity >= 5
+        if nb_available_bytes > 12 * c_stream
+            && self.start == 0
+            && !silence
+            && !self.disable_pf
+            && !self.lfe
+            && self.complexity >= 5
         {
             let p_len = COMBFILTER_MAXPERIOD + n;
             let p_half = p_len >> 1;
@@ -541,7 +558,7 @@ impl CeltEncoder {
         let mut is_transient = false;
         let mut short_blocks = 0usize;
         if lm > 0 && enc.tell() + 3 <= total_bits {
-            if self.complexity > 1 {
+            if self.complexity > 1 && !self.lfe {
                 is_transient = transient_analysis(&self.in_buf[..cc * in_stride], in_stride, cc);
                 if is_transient {
                     short_blocks = m;
@@ -581,6 +598,13 @@ impl CeltEncoder {
             c_stream,
             m,
         );
+        if eff_end < self.end {
+            let start_bin = EBANDS[eff_end] << lm;
+            let end_bin = (EBANDS[self.end] << lm).min(n);
+            for c in 0..c_stream {
+                self.x_norm[c * n + start_bin..c * n + end_bin].fill(0.0);
+            }
+        }
 
         // Time-frequency resolution analysis.
         let mut tf_res = [0i32; NB_EBANDS];
@@ -624,9 +648,9 @@ impl CeltEncoder {
         tf_encode(self.start, self.end, is_transient, &mut tf_res, lm, tf_select, &mut enc);
 
         // Spreading analysis and signaling.
-        self.spread_decision = SPREAD_NORMAL;
+        self.spread_decision = if self.lfe { SPREAD_NONE } else { SPREAD_NORMAL };
         if enc.tell() + 4 <= total_bits {
-            if short_blocks != 0 || self.complexity < 3 || nb_available_bytes < 10 * c_stream {
+            if self.lfe || short_blocks != 0 || self.complexity < 3 || nb_available_bytes < 10 * c_stream {
                 if self.complexity == 0 {
                     self.spread_decision = SPREAD_NONE;
                 }
@@ -651,7 +675,13 @@ impl CeltEncoder {
         let mut offsets = [0i32; NB_EBANDS];
         init_caps(&mut cap, lm, c_stream);
 
-        if effective_bytes > 50 && lm >= 1 {
+        if self.lfe {
+            // Focus available PVQ bits into bands 0..2 (0-400 Hz) via standard RFC 6716 dynalloc.
+            offsets[0] = 8;
+            if self.end > 1 {
+                offsets[1] = 2;
+            }
+        } else if effective_bytes > 50 && lm >= 1 {
             let (t1, t2) = if lm <= 1 { (3.0f32, 5.0f32) } else { (2.0f32, 4.0f32) };
             for i in (self.start + 1)..(self.end - 1) {
                 let mut d2 = 2.0 * band_log_e[i] - band_log_e[i - 1] - band_log_e[i + 1];
@@ -699,9 +729,11 @@ impl CeltEncoder {
         }
 
         // Allocation trim (spectral tilt + stereo correlation).
-        let mut alloc_trim = 5i32;
+        let mut alloc_trim = if self.lfe { 0i32 } else { 5i32 };
         if tell_frac + (6 << BITRES) <= total_bits_frac - total_boost {
-            alloc_trim = alloc_trim_analysis(&self.x_norm[..c_stream * n], &band_log_e, self.end, lm, c_stream, n);
+            if !self.lfe {
+                alloc_trim = alloc_trim_analysis(&self.x_norm[..c_stream * n], &band_log_e, self.end, lm, c_stream, n);
+            }
             enc.enc_icdf(alloc_trim as usize, &TRIM_ICDF, 7);
             tell_frac = enc.tell_frac();
         }

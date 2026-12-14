@@ -5,7 +5,14 @@ extension WireCaps {
     /// are independent. A codec bit alone never enables capture.
     public static let systemAudio: UInt32 = 1 << 15
     public static let audioOpus: UInt32 = 1 << 16
-    public static let audioCodecs: UInt32 = audioOpus
+    /// Opus Multistream 5.1 surround (RFC 7845 Mapping Family 1: 4 streams,
+    /// 2 coupled, 48 kHz, 10 ms / 480 frames, codec ID 2).
+    public static let audioOpus51: UInt32 = 1 << 20
+    /// Opus Multistream 7.1 surround (RFC 7845 Mapping Family 1: 5 streams,
+    /// 3 coupled, 48 kHz, 10 ms / 480 frames, codec ID 3).
+    public static let audioOpus71: UInt32 = 1 << 21
+    public static let audioSurroundCodecs: UInt32 = audioOpus51 | audioOpus71
+    public static let audioCodecs: UInt32 = audioOpus | audioOpus51 | audioOpus71
 
     package static func commonAudio(_ local: UInt32, _ peer: UInt32) -> UInt32 {
         let common = local & peer
@@ -16,6 +23,79 @@ extension WireCaps {
 
 public enum AudioCodec {
     public static let opus: UInt8 = 1
+    public static let opus51: UInt8 = 2
+    public static let opus71: UInt8 = 3
+}
+
+/// Viewer audio channel layout preference (§3.8). Raw integer values match persisted
+/// `ConnectionSettings` and `UserDefaults` storage. Stereo is the default so surround
+/// bandwidth is strictly opt-in.
+public enum AudioChannelLayout: Int, CaseIterable, Identifiable, Equatable, Hashable, Sendable {
+    /// 2.0 Stereo (`AudioCodec.opus`, ~96 kbps VBR). Default.
+    case stereo = 0
+    /// 5.1 Surround (`AudioCodec.opus51`, ~256 kbps VBR) when the Host supports it; falls back to Stereo.
+    case surround51 = 1
+    /// 7.1 Surround (`AudioCodec.opus71`, ~384 kbps VBR) when the Host supports it; falls back to 5.1 → Stereo.
+    case surround71 = 2
+
+    public var id: Int { rawValue }
+
+    public var title: String {
+        switch self {
+        case .stereo: "Stereo"
+        case .surround51: "5.1 Surround"
+        case .surround71: "7.1 Surround"
+        }
+    }
+
+    public var shortBadge: String? {
+        switch self {
+        case .stereo: nil
+        case .surround51: "5.1"
+        case .surround71: "7.1"
+        }
+    }
+
+    public var channels: Int {
+        switch self {
+        case .stereo: 2
+        case .surround51: 6
+        case .surround71: 8
+        }
+    }
+
+    public var codecID: UInt8 {
+        switch self {
+        case .stereo: AudioCodec.opus
+        case .surround51: AudioCodec.opus51
+        case .surround71: AudioCodec.opus71
+        }
+    }
+
+    /// Codec capability bits the Viewer advertises in `HELLO_OK.caps` for this preference.
+    public var allowedCapabilities: UInt32 {
+        switch self {
+        case .stereo: WireCaps.audioOpus
+        case .surround51: WireCaps.audioOpus | WireCaps.audioOpus51
+        case .surround71: WireCaps.audioOpus | WireCaps.audioOpus51 | WireCaps.audioOpus71
+        }
+    }
+
+    public static func from(codecID: UInt8) -> Self? {
+        switch codecID {
+        case AudioCodec.opus: .stereo
+        case AudioCodec.opus51: .surround51
+        case AudioCodec.opus71: .surround71
+        default: nil
+        }
+    }
+
+    public static func highestSupported(in caps: UInt32) -> Self? {
+        if caps & WireCaps.audioOpus71 != 0 { return .surround71 }
+        if caps & WireCaps.audioOpus51 != 0 { return .surround51 }
+        if caps & WireCaps.audioOpus != 0 { return .stereo }
+        return nil
+    }
 }
 
 /// §3.3. One independently identified audio packet per QUIC datagram.

@@ -20,6 +20,7 @@ final class SystemAudioPlayer: @unchecked Sendable {
     private let queue = DispatchQueue(label: "glassact.viewer.audio", qos: .userInteractive)
     private let available = DispatchSemaphore(value: 8)
     private let receiver = SystemAudioReceiver()
+    private let channelLayout: AudioChannelLayout
     private let timer: (any DispatchSourceTimer)?
     private let clock: @Sendable () -> UInt64
     private let idleStopDelayUS: UInt64
@@ -31,12 +32,14 @@ final class SystemAudioPlayer: @unchecked Sendable {
     private var stopAt: UInt64?
     private var scheduledDeadlineUS: UInt64?
 
-    init(idleStopDelayUS: UInt64 = defaultIdleStopDelayUS,
+    init(channelLayout: AudioChannelLayout = .stereo,
+         idleStopDelayUS: UInt64 = defaultIdleStopDelayUS,
          clock: @escaping @Sendable () -> UInt64 = { MonotonicClock.nowUS },
          useTimer: Bool = true,
          makeOutput: @escaping @Sendable (SystemAudioCodec) -> (any SystemAudioRendering)? = {
         SystemAudioOutput(codec: $0)
     }) {
+        self.channelLayout = channelLayout
         self.idleStopDelayUS = idleStopDelayUS
         self.clock = clock
         self.makeOutput = makeOutput
@@ -54,8 +57,9 @@ final class SystemAudioPlayer: @unchecked Sendable {
     deinit { timer?.cancel() }
 
     func attach(to engine: ViewerEngine) {
-        guard receiver.capabilities != 0 else { return }
-        engine.audioCapabilities = WireCaps.systemAudio | receiver.capabilities
+        let offered = receiver.capabilities & channelLayout.allowedCapabilities
+        guard offered != 0 else { return }
+        engine.audioCapabilities = WireCaps.systemAudio | offered
         engine.onAudioPacket = { [self] header, data, codecs, _ in
             guard available.wait(timeout: .now()) == .success else { return }
             queue.async { [self] in

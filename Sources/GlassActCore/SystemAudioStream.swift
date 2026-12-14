@@ -2,9 +2,13 @@ package import Foundation
 package import GlassActWire
 
 extension SystemAudioCodec {
-    /// Host preference order. Factories that fail are omitted from that
-    /// endpoint's offer. Only codecs with a wire assignment belong here.
-    package static let supported: [Self] = [.opus]
+    /// Stereo-only capture sources (ScreenCaptureKit) offer only stereo codecs.
+    package static let stereoSupported: [Self] = [.opus]
+
+    /// Full codec preference order (highest negotiated channel layout first).
+    /// Factories that fail are omitted from that endpoint's offer. Only codecs
+    /// with a wire assignment belong here.
+    package static let supported: [Self] = [.opus71, .opus51, .opus]
 
     /// Preferences may change while streaming. An unavailable preference
     /// leaves selection in the original Host order within the common set.

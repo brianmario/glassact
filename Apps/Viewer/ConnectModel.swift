@@ -344,7 +344,8 @@ final class ConnectModel {
     /// A session came up: record/deduplicate the host in `SavedHostStore` and keep legacy recents updated.
     @discardableResult
     func noteConnected(fingerprint: String?, hostSupportsAV1: Bool? = nil,
-                       hostSupports10Bit: Bool? = nil, hostSupportsHDR: Bool? = nil) -> SavedHost? {
+                       hostSupports10Bit: Bool? = nil, hostSupportsHDR: Bool? = nil,
+                       hostSupportsSurround51: Bool? = nil, hostSupportsSurround71: Bool? = nil) -> SavedHost? {
         let address = trimmedHost
         guard !address.isEmpty else { return nil }
         let dialPort = UInt16(port.trimmingCharacters(in: .whitespaces)) ?? HostEndpoint.defaultPort
@@ -366,7 +367,9 @@ final class ConnectModel {
             updateSettings: persistActiveSettingsOnConnect,
             hostSupportsAV1: hostSupportsAV1,
             hostSupports10Bit: hostSupports10Bit,
-            hostSupportsHDR: hostSupportsHDR
+            hostSupportsHDR: hostSupportsHDR,
+            hostSupportsSurround51: hostSupportsSurround51,
+            hostSupportsSurround71: hostSupportsSurround71
         )
         persistActiveSettingsOnConnect = false
         if let saved {
@@ -423,6 +426,12 @@ final class ViewerSettings {
         didSet { UserDefaults.standard.set(colorPreference, forKey: Self.colorKey) }
     }
 
+    private static let audioChannelsKey = "glassact.viewer.audioChannelLayout"
+    /// 0 = Stereo (default), 1 = 5.1 Surround, 2 = 7.1 Surround (`AudioChannelLayout.rawValue`).
+    var audioChannelLayout: Int = UserDefaults.standard.integer(forKey: ViewerSettings.audioChannelsKey) {
+        didSet { UserDefaults.standard.set(audioChannelLayout, forKey: Self.audioChannelsKey) }
+    }
+
     private static let fullScreenReshapeKey = "glassact.viewer.fullScreenReshapesHost"
     /// In full screen, ask the host to take this screen's shape (default for new connections).
     var fullScreenReshapesHost: Bool = UserDefaults.standard.bool(forKey: ViewerSettings.fullScreenReshapeKey) {
@@ -460,6 +469,7 @@ final class ViewerSettings {
             motionPreference: motionPreference,
             videoAV1: videoAV1,
             colorPreference: colorPreference,
+            audioChannelLayout: audioChannelLayout,
             fullScreenReshapesHost: fullScreenReshapesHost,
             sendSystemShortcuts: sendSystemShortcuts
         )

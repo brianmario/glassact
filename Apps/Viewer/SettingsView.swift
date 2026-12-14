@@ -76,6 +76,20 @@ struct SettingsView: View {
             }
 
             Section {
+                Picker("Channels", selection: $settings.audioChannelLayout) {
+                    ForEach(AudioChannelLayout.allCases) { option in
+                        Text(option.title).tag(option.rawValue)
+                    }
+                }
+            } header: {
+                Text("New Connection Defaults — Audio")
+            } footer: {
+                Text("Stereo is used by default. 5.1 and 7.1 Surround use more audio bandwidth and require a host "
+                     + "offering surround audio; hosts without it fall back to stereo automatically.")
+                    .settingsFooter()
+            }
+
+            Section {
                 Toggle("Send system shortcuts", isOn: $settings.sendSystemShortcuts)
                 if settings.sendSystemShortcuts && !permissions.accessibility {
                     LabeledContent(ViewerPermissions.PaneName.deviceControl) {
