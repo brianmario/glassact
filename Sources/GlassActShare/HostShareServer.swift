@@ -270,9 +270,11 @@ public final class HostShareServer: @unchecked Sendable {
     private let virtualAudio: VirtualAudioSessionController?
     private var audioCodecs: UInt32 = 0
     private var audioEnhanced = false
+    private var audioRedundancy = false
     private var activeAudioConfig = AudioConfig.default
     private var sendingAudio: UInt32 = 0
     private var sendingAudioEnhanced = false
+    private var sendingAudioRedundancy = false
     private var surroundFallbackToStereoForSession = false
     private var audioEpoch: UInt64 = 0 // lockStateLock, also read from the audio queue
 
@@ -1258,12 +1260,18 @@ public final class HostShareServer: @unchecked Sendable {
     }
 
     private func setAudioCodecs(_ codecs: UInt32) {
-        setAudioState(codecs: codecs, enhanced: codecs != 0 && audioEnhanced, config: codecs == 0 ? nil : activeAudioConfig)
+        setAudioState(
+            codecs: codecs,
+            enhanced: codecs != 0 && audioEnhanced,
+            redundancy: codecs != 0 && audioRedundancy,
+            config: codecs == 0 ? nil : activeAudioConfig
+        )
     }
 
-    private func setAudioState(codecs: UInt32, enhanced: Bool, config: AudioConfig?) {
+    private func setAudioState(codecs: UInt32, enhanced: Bool, redundancy: Bool = false, config: AudioConfig?) {
         audioCodecs = codecs
         audioEnhanced = enhanced
+        audioRedundancy = enhanced && redundancy
         if let config {
             activeAudioConfig = config
         } else if codecs == 0 {
@@ -1303,17 +1311,26 @@ public final class HostShareServer: @unchecked Sendable {
         let codec = SystemAudioCodec.select(allowed: allowed, preferred: preferredAudioCodec)
         let selected = codec?.capability ?? 0
         let selectedEnhanced = selected != 0 && audioEnhanced
+        let selectedRedundancy = selectedEnhanced && audioRedundancy
         let effectiveConfig = preferredAudioConfig ?? activeAudioConfig
-        guard sendingAudio != selected || sendingAudioEnhanced != selectedEnhanced else { return }
+        guard sendingAudio != selected
+            || sendingAudioEnhanced != selectedEnhanced
+            || sendingAudioRedundancy != selectedRedundancy else { return }
         sendingAudio = selected
         sendingAudioEnhanced = selectedEnhanced
+        sendingAudioRedundancy = selectedRedundancy
         let epoch = lockStateLock.withLock {
             audioEpoch &+= 1
             return audioEpoch
         }
         if selected != 0, let codec, let target {
             let id = ObjectIdentifier(target)
-            audioCapture.setSink(codecs: selected, enhanced: selectedEnhanced, config: effectiveConfig) { [weak self, weak target] data in
+            audioCapture.setSink(
+                codecs: selected,
+                enhanced: selectedEnhanced,
+                redundancy: selectedRedundancy,
+                config: effectiveConfig
+            ) { [weak self, weak target] data in
                 guard let self, let target, data.count <= target.maxDatagramSize else { return }
                 let scope = self.captureScope.snapshot()
                 guard self.lockStateLock.withLock({
@@ -1353,13 +1370,14 @@ public final class HostShareServer: @unchecked Sendable {
         let fps = engine.captureFramesPerSecond
         let codecs: UInt32 = engine.contentPaused ? 0 : engine.negotiatedAudioCodecs
         let enhanced = !engine.contentPaused && engine.negotiatedAudioEnhanced
+        let redundancy = enhanced && engine.negotiatedAudioRedundancy
         let config = engine.clientAudioConfig
         guard options.startCaptureOnConnect else { return }
         DispatchQueue.main.async { [weak self, weak transport] in
             guard let self, self.isLiveSession(transport) else { return }
             self.captureFPS = fps
             self.capture.setFrameRate(fps)
-            self.setAudioState(codecs: codecs, enhanced: enhanced, config: config)
+            self.setAudioState(codecs: codecs, enhanced: enhanced, redundancy: redundancy, config: config)
         }
     }
 
@@ -2278,7 +2296,9 @@ public final class HostShareServer: @unchecked Sendable {
                     engine.setHostNotice(self.effectiveHostNotice(locked: locked))
                     engine.unlockAvailable = allowUnlock
                     // An engine can predate admission of the peer.
-                    if admission.isAgent { engine.extraHelloCaps &= ~(WireCaps.systemAudio | WireCaps.audioCodecs | WireCaps.audioEnhanced) }
+                    if admission.isAgent {
+                        engine.extraHelloCaps &= ~(WireCaps.systemAudio | WireCaps.audioCodecs | WireCaps.audioEnhanced | WireCaps.audioRedundancy)
+                    }
                     if self.options.capabilities.contains(.singleWindow) {
                         if locked {
                             engine.extraHelloCaps &= ~WireCaps.windowList

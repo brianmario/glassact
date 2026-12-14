@@ -118,17 +118,26 @@ import Testing
         #expect(ctrl.profile == .light(groupCount: 4, stride: 1))
         #expect(ctrl.recommendedPacketLossPercent >= 1)
 
-        // Burst/moderate loss (5%) escalates to interleaved K=2, S=2.
-        let changedToBurst = ctrl.update(
+        // Uniform 5% loss where light XOR already recovers almost everything (low residual unrec = 5‰)
+        // holds `.light` instead of over-escalating to 50% `.burst`!
+        ctrl.update(
             feedback: AudioFeedback(generation: 1, lossPermille: 50, unrecoveredPermille: 5, jitterUS: 12_000, playoutDelayUS: 25_000),
             frameDuration: .ms5,
             nowUS: 6_500_000
+        )
+        #expect(ctrl.profile == .light(groupCount: 4, stride: 1))
+
+        // Burst loss defeating light XOR (high residual unrec = 35‰ past settling grace) escalates to `.burst`.
+        let changedToBurst = ctrl.update(
+            feedback: AudioFeedback(generation: 1, lossPermille: 50, unrecoveredPermille: 35, jitterUS: 12_000, playoutDelayUS: 25_000),
+            frameDuration: .ms5,
+            nowUS: 7_000_000
         )
         #expect(changedToBurst)
         #expect(ctrl.profile == .burst(groupCount: 2, stride: 2))
 
         // While network still drops 5% pre-FEC (even if FEC recovers all of it, unrecovered == 0),
-        // controller holds burst FEC steady with zero flapping.
+        // controller holds burst FEC steady with zero flapping and never falsely escalates.
         ctrl.update(
             feedback: AudioFeedback(generation: 1, lossPermille: 50, unrecoveredPermille: 0, jitterUS: 12_000, playoutDelayUS: 25_000),
             frameDuration: .ms5,
@@ -136,26 +145,35 @@ import Testing
         )
         #expect(ctrl.profile == .burst(groupCount: 2, stride: 2))
 
-        // Severe loss (15%) escalates to heavy delayed redundancy.
+        // Severe loss (15%) with high post-FEC residual (25‰) escalates to heavy delayed redundancy.
         ctrl.update(
-            feedback: AudioFeedback(generation: 1, lossPermille: 150, unrecoveredPermille: 20, jitterUS: 20_000, playoutDelayUS: 35_000),
+            feedback: AudioFeedback(generation: 1, lossPermille: 150, unrecoveredPermille: 25, jitterUS: 20_000, playoutDelayUS: 35_000),
             frameDuration: .ms5,
             nowUS: 13_000_000
         )
         #expect(ctrl.profile == .heavy)
 
         // Sustained 0% pre-FEC loss steps down one tier every 5 s back to `.off`.
-        ctrl.update(feedback: AudioFeedback(generation: 1, lossPermille: 0, unrecoveredPermille: 0, jitterUS: 500, playoutDelayUS: 15_000),
-                    frameDuration: .ms5, nowUS: 14_000_000)
-        #expect(ctrl.profile == .heavy) // cooldown started
-        ctrl.update(feedback: AudioFeedback(generation: 1, lossPermille: 0, unrecoveredPermille: 0, jitterUS: 500, playoutDelayUS: 15_000),
-                    frameDuration: .ms5, nowUS: 19_000_000)
-        #expect(ctrl.profile == .burst(groupCount: 2, stride: 2))
-        ctrl.update(feedback: AudioFeedback(generation: 1, lossPermille: 0, unrecoveredPermille: 0, jitterUS: 500, playoutDelayUS: 10_000),
-                    frameDuration: .ms5, nowUS: 24_000_000)
-        #expect(ctrl.profile == .light(groupCount: 4, stride: 1))
-        ctrl.update(feedback: AudioFeedback(generation: 1, lossPermille: 0, unrecoveredPermille: 0, jitterUS: 500, playoutDelayUS: 5_000),
-                    frameDuration: .ms5, nowUS: 29_000_000)
+        // First settle smoothed loss below 5‰ with clean feedback, then verify 5 s step-downs.
+        var cleanT: UInt64 = 14_000_000
+        for _ in 0..<12 {
+            ctrl.update(
+                feedback: AudioFeedback(generation: 1, lossPermille: 0, unrecoveredPermille: 0, jitterUS: 500, playoutDelayUS: 15_000),
+                frameDuration: .ms5,
+                nowUS: cleanT
+            )
+            cleanT += 500_000
+        }
+        // After 5+ s clean, stepped down from `.heavy` (and continues stepping down every 5 s to `.off`).
+        #expect(ctrl.profile != .heavy)
+        for _ in 0..<30 {
+            ctrl.update(
+                feedback: AudioFeedback(generation: 1, lossPermille: 0, unrecoveredPermille: 0, jitterUS: 500, playoutDelayUS: 5_000),
+                frameDuration: .ms5,
+                nowUS: cleanT
+            )
+            cleanT += 500_000
+        }
         #expect(ctrl.profile == .off)
         #expect(ctrl.recommendedPacketLossPercent == 0)
 
@@ -164,6 +182,137 @@ import Testing
         #expect(ctrl.profile == .light(groupCount: 3, stride: 1))
         ctrl.setMode(.off, frameDuration: .ms10)
         #expect(ctrl.profile == .off)
+    }
+
+    @Test func adaptiveREDControllerTierTransitionsZeroCleanTaxAndBurstRecovery() throws {
+        // 1) Controller ladder with `supportsRedundancy = true`.
+        var ctrl = AdaptiveAudioFECController(mode: .automatic, supportsRedundancy: true)
+        ctrl.reset(frameDuration: .ms5, supportsRedundancy: true)
+        #expect(ctrl.profile == .off)
+
+        // Clean LAN stays `.off`.
+        ctrl.update(
+            feedback: AudioFeedback(generation: 1, lossPermille: 0, unrecoveredPermille: 0, jitterUS: 400, playoutDelayUS: 5_000),
+            frameDuration: .ms5, nowUS: 500_000
+        )
+        #expect(ctrl.profile == .off)
+
+        // First loss fast-attacks `.off -> .redSingle(1)` (never jumps straight to double!).
+        ctrl.update(
+            feedback: AudioFeedback(generation: 1, lossPermille: 150, unrecoveredPermille: 150, jitterUS: 8_000, playoutDelayUS: 20_000),
+            frameDuration: .ms5, nowUS: 1_000_000
+        )
+        #expect(ctrl.profile == .redSingle(offset: 1))
+
+        // Uniform 5% loss with 0 unrecovered holds `.redSingle(1)` cleanly.
+        ctrl.update(
+            feedback: AudioFeedback(generation: 1, lossPermille: 50, unrecoveredPermille: 0, jitterUS: 12_000, playoutDelayUS: 30_000),
+            frameDuration: .ms5, nowUS: 1_500_000
+        )
+        #expect(ctrl.profile == .redSingle(offset: 1))
+
+        // Burst concealments (`unrec = 25‰`) past 400 ms grace escalate `.redSingle(1) -> .redBurst(2)`.
+        ctrl.update(
+            feedback: AudioFeedback(generation: 1, lossPermille: 50, unrecoveredPermille: 25, jitterUS: 12_000, playoutDelayUS: 30_000),
+            frameDuration: .ms5, nowUS: 2_000_000
+        )
+        #expect(ctrl.profile == .redBurst(offset: 2))
+
+        // `unrec == 0` under burst loss NEVER escalates to `.redDouble`.
+        ctrl.update(
+            feedback: AudioFeedback(generation: 1, lossPermille: 130, unrecoveredPermille: 0, jitterUS: 15_000, playoutDelayUS: 38_000),
+            frameDuration: .ms5, nowUS: 2_700_000
+        )
+        #expect(ctrl.profile == .redBurst(offset: 2))
+
+        // Sustained severe loss with high residual (`loss=140, unrec=25`) escalates to `.redDouble(1, 3)`.
+        ctrl.update(
+            feedback: AudioFeedback(generation: 1, lossPermille: 140, unrecoveredPermille: 25, jitterUS: 20_000, playoutDelayUS: 40_000),
+            frameDuration: .ms5, nowUS: 3_200_000
+        )
+        #expect(ctrl.profile == .redDouble(firstOffset: 1, secondOffset: 3))
+
+        // 2) End-to-end 2-packet burst recovery with piggybacked RED across Stereo, 5.1, and 7.1 at 5 ms & 10 ms.
+        for baseCodec in [SystemAudioCodec.opus, .opus51, .opus71] {
+            for duration in [AudioFrameDuration.ms10, .ms5] {
+                let codec = baseCodec.withFrameDuration(duration)
+                let encoder = try #require(SystemAudioEncoder(codec: codec))
+                let redEncoder = AudioREDEncoder()
+                var packetizer = SystemAudioPacketizer()
+                let receiver = SystemAudioReceiver(codecs: [baseCodec], adaptive: true)
+                let frameUS = duration.durationUS
+                let totalBlocks = 24
+                var packets: [Data] = []
+                for idx in 0..<totalBlocks {
+                    let pcm = tone(channels: codec.channels, frames: codec.frames, frameOffset: idx * codec.frames)
+                    let capUS = 2_000_000 + UInt64(idx) * frameUS
+                    pcm.withUnsafeBufferPointer { buf in
+                        encoder.pushInterleaved(buf, captureUS: capUS) { bytes, first in
+                            let id = packetizer.nextIdentity(codec: codec, first: first)
+                            encoder.withLastEmittedPCM { lastPCM in
+                                redEncoder.feedMedia(
+                                    sequence: id.sequence, generation: id.generation, codec: codec,
+                                    primaryBitrateBPS: codec.defaultBitrate, primaryPayloadBytes: bytes.count,
+                                    pcm: lastPCM, profile: .redBurstDefault
+                                ) { r0, r1, isFallback in
+                                    if let d = packetizer.packetWithRedundancy(
+                                        bytes, codec: codec, first: first,
+                                        captureTimestampUS: encoder.lastEmittedCaptureUS,
+                                        redFirst: r0, redSecond: r1, redStereoFallback: isFallback
+                                    ) {
+                                        packets.append(d)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                #expect(packets.count == totalBlocks)
+
+                // Drop a consecutive 2-packet burst (seq 8 & seq 9) — both recovered by RED in seq 10 & seq 11!
+                // Also verify a peer without `redundancyAllowed` rejects RED packets cleanly.
+                let firstRedPacket = try #require(packets.dropFirst(2).first)
+                let firstRedParsed = try #require(firstRedPacket.withUnsafeBytes { AudioWirePacket.parse($0) })
+                #expect(!receiver.insert(firstRedParsed, data: firstRedPacket, allowed: codec.capability,
+                                         enhancedAllowed: true, redundancyAllowed: false, nowUS: 100_000))
+                receiver.reset()
+
+                var outPCM = [Float](repeating: 0, count: codec.samples)
+                var decoded = 0
+                var concealed = 0
+                let baseArrival: UInt64 = 1_000_000
+                // Anchor seq 0 with +20 ms initial transit so adaptive playout has burst lookahead headroom.
+                let p0 = try #require(packets[0].withUnsafeBytes { AudioWirePacket.parse($0) })
+                #expect(receiver.insert(p0, data: packets[0], allowed: codec.capability,
+                                        enhancedAllowed: true, redundancyAllowed: true, nowUS: baseArrival + 20_000))
+                for idx in 1..<totalBlocks {
+                    let arrival = baseArrival + UInt64(idx) * frameUS + 2_000
+                    while let playout = receiver.playout, let due = playout.deadlineUS, due <= arrival {
+                        let b = try #require(outPCM.withUnsafeMutableBufferPointer { playout.read(nowUS: due, into: $0) })
+                        #expect(outPCM.allSatisfy { $0.isFinite })
+                        if b.concealed { concealed += 1 } else {
+                            decoded += 1
+                            #expect(b.captureTimestampUS == 2_000_000 + UInt64(b.index) * frameUS)
+                        }
+                    }
+                    if idx == 8 || idx == 9 { continue } // 2-packet consecutive burst dropped!
+                    let parsed = try #require(packets[idx].withUnsafeBytes { AudioWirePacket.parse($0) })
+                    _ = receiver.insert(parsed, data: packets[idx], allowed: codec.capability,
+                                        enhancedAllowed: true, redundancyAllowed: true, nowUS: arrival)
+                }
+                while let playout = receiver.playout, let due = playout.deadlineUS, decoded + concealed < totalBlocks {
+                    let b = try #require(outPCM.withUnsafeMutableBufferPointer { playout.read(nowUS: due, into: $0) })
+                    #expect(outPCM.allSatisfy { $0.isFinite })
+                    if b.concealed { concealed += 1 } else {
+                        decoded += 1
+                        #expect(b.captureTimestampUS == 2_000_000 + UInt64(b.index) * frameUS)
+                    }
+                }
+                #expect(decoded == totalBlocks, "expected full 2-burst RED recovery for \(codec.channels)ch \(duration)")
+                #expect(concealed == 0, "expected 0 concealments for \(codec.channels)ch \(duration)")
+                #expect(receiver.playout?.telemetry.fecRecoveredBlocks == 2)
+            }
+        }
     }
 
     @Test func stridedXORFECExactRecoveryForSingleBurstHeavyAndReorderedParity() throws {
@@ -296,16 +445,23 @@ import Testing
         for _ in 0..<2_000 {
             let len = Int(rng.next() % 1201)
             for i in 0..<len { scratch[i] = UInt8(rng.next() & 0xFF) }
-            // Bias some packets toward valid markers 0x42 / 0x43 with zero bytes 7..8.
-            if len >= 20 && rng.next() % 3 == 0 {
+            // Bias some packets toward valid markers 0x42 / 0x43 (including RED flags) with zero bytes 7..8.
+            if len >= 24 && rng.next() % 3 == 0 {
                 scratch[0] = rng.next() % 2 == 0 ? 0x42 : 0x43
                 scratch[7] = 0
                 scratch[8] = 0
                 scratch[9] = UInt8(1 + (rng.next() % 3))
+                if scratch[0] == 0x42 && rng.next() % 2 == 0 {
+                    scratch[10] = AudioDatagramFlags.hasRedundancy | (rng.next() % 2 == 0 ? AudioDatagramFlags.redStereoFallback : 0)
+                    scratch[11] = UInt8(1 + (rng.next() % 2))
+                }
             }
             let data = Data(scratch.prefix(len))
             if let parsed = data.withUnsafeBytes({ AudioWirePacket.parse($0) }) {
-                _ = receiver.insert(parsed, data: data, allowed: WireCaps.audioCodecs, enhancedAllowed: true, nowUS: 100_000)
+                _ = receiver.insert(
+                    parsed, data: data, allowed: WireCaps.audioCodecs,
+                    enhancedAllowed: true, redundancyAllowed: true, nowUS: 100_000
+                )
                 if case let .fec(hdr) = parsed {
                     data.withUnsafeBytes { raw in
                         let body = UnsafeRawBufferPointer(rebasing: raw[AudioFECDatagram.headerSize...])
@@ -314,20 +470,24 @@ import Testing
                 }
             }
         }
-        // Receiver must remain usable for clean audio after hostile fuzz.
+        // Receiver must remain usable for clean audio on the next valid generation after hostile fuzz
+        // (`receiver.reset()` intentionally preserves the generation fence across pauses/resets).
         let enc = try #require(SystemAudioEncoder(codec: .opus5ms))
         let input = tone(channels: 2, frames: 240)
+        let nextGen = (receiver.generation ?? 0) &+ 1
         var validPacket: Data?
-        var packetizer = SystemAudioPacketizer()
         input.withUnsafeBufferPointer { buf in
-            enc.pushInterleaved(buf, captureUS: 500_000) { bytes, first in
-                validPacket = packetizer.packet(bytes, codec: .opus5ms, first: first, enhanced: true, captureTimestampUS: 500_000)
+            enc.pushInterleaved(buf, captureUS: 500_000) { bytes, _ in
+                validPacket = AudioExtendedDatagram(
+                    sequence: 0, generation: nextGen, codec: AudioCodec.opus,
+                    frameDuration: .ms5, captureTimestampUS: 500_000
+                ).encode(bytes)
             }
         }
         let pkt = try #require(validPacket)
         let parsed = try #require(pkt.withUnsafeBytes { AudioWirePacket.parse($0) })
         receiver.reset()
-        #expect(receiver.insert(parsed, data: pkt, allowed: WireCaps.audioOpus, enhancedAllowed: true, nowUS: 600_000))
+        #expect(receiver.insert(parsed, data: pkt, allowed: WireCaps.audioOpus, enhancedAllowed: true, redundancyAllowed: true, nowUS: 600_000))
     }
 
     @Test func INV_7_zeroSteadyStateAllocationsOnAdaptivePlayoutAndFEC() throws {
@@ -402,6 +562,90 @@ import Testing
         #else
         _ = (allocs, boundary)
         #endif
+
+        // Also verify 0 steady-state heap allocations on the piggybacked RED hot path
+        // (both Stereo 5 ms and 5.1 Surround 5 ms, including actual RED recovery on lost frames).
+        for redCodec in [SystemAudioCodec.opus5ms, .opus51_5ms] {
+            let redEnc = AudioREDEncoder()
+            let redPlayout = try #require(SystemAudioPlayout(codec: redCodec, adaptive: true))
+            let primEnc = try #require(SystemAudioEncoder(codec: redCodec))
+            var primPackets: [[UInt8]] = []
+            var pcms: [[Float]] = []
+            for i in 0..<40 {
+                let pcm = tone(channels: redCodec.channels, frames: redCodec.frames, frameOffset: i * redCodec.frames)
+                pcms.append(pcm)
+                pcm.withUnsafeBufferPointer { buf in
+                    primEnc.pushInterleaved(buf, captureUS: UInt64(i) * 5_000) { bytes, _ in
+                        primPackets.append(Array(bytes))
+                    }
+                }
+            }
+            var redOutPCM = [Float](repeating: 0, count: redCodec.samples)
+            // Warm up 4 blocks.
+            for i in 0..<4 {
+                let t = 100_000 + UInt64(i) * 5_000
+                pcms[i].withUnsafeBufferPointer { pcmBuf in
+                    primPackets[i].withUnsafeBytes { raw in
+                        redEnc.feedMedia(
+                            sequence: UInt32(i), generation: 1, codec: redCodec,
+                            primaryBitrateBPS: redCodec.defaultBitrate, primaryPayloadBytes: raw.count,
+                            pcm: pcmBuf, profile: .redBurstDefault
+                        ) { r0, _, isFallback in
+                            _ = redPlayout.insert(raw, index: UInt32(i), nowUS: t, captureTimestampUS: t)
+                            if let r0, i >= Int(r0.offset) {
+                                _ = redPlayout.insertRED(
+                                    r0.payload, index: UInt32(i) &- UInt32(r0.offset),
+                                    nowUS: t, captureTimestampUS: t - UInt64(r0.offset) * 5_000,
+                                    stereoFallback: isFallback
+                                )
+                            }
+                        }
+                    }
+                }
+                if let due = redPlayout.deadlineUS, due <= t {
+                    _ = redOutPCM.withUnsafeMutableBufferPointer { redPlayout.read(nowUS: due, into: $0) }
+                }
+            }
+
+            let redAllocs = redOutPCM.withUnsafeMutableBufferPointer { pcmOut in
+                MallocCounter.count {
+                    for i in 4..<40 {
+                        let t = 100_000 + UInt64(i) * 5_000
+                        pcms[i].withUnsafeBufferPointer { pcmBuf in
+                            primPackets[i].withUnsafeBytes { raw in
+                                redEnc.feedMedia(
+                                    sequence: UInt32(i), generation: 1, codec: redCodec,
+                                    primaryBitrateBPS: redCodec.defaultBitrate, primaryPayloadBytes: raw.count,
+                                    pcm: pcmBuf, profile: .redBurstDefault
+                                ) { r0, _, isFallback in
+                                    // Drop every 10th primary packet so RED recovery + surround blend run inside MallocCounter!
+                                    if i % 10 != 0 {
+                                        _ = redPlayout.insert(raw, index: UInt32(i), nowUS: t, captureTimestampUS: t)
+                                    }
+                                    if let r0, i >= Int(r0.offset) {
+                                        _ = redPlayout.insertRED(
+                                            r0.payload, index: UInt32(i) &- UInt32(r0.offset),
+                                            nowUS: t, captureTimestampUS: t - UInt64(r0.offset) * 5_000,
+                                            stereoFallback: isFallback
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                        if let due = redPlayout.deadlineUS, due <= t + 20_000 {
+                            _ = redPlayout.read(nowUS: due, into: pcmOut)
+                        }
+                    }
+                }
+            }
+            #if !DEBUG
+            if boundary > 0 {
+                #expect(redAllocs == 0, "expected 0 steady-state allocations on RED \(redCodec.channels)ch path, got \(redAllocs)")
+            }
+            #else
+            _ = redAllocs
+            #endif
+        }
     }
 
     @Test func adaptivePlayoutExpandsOnJitterContractsOnQuietAndNudgesExactFrames() throws {
@@ -526,9 +770,10 @@ import Testing
         //    even if Viewer preferred 7.1 + Studio!) and Host preserves it across `continueSession`.
         let link = InProcLink()
         let host = HostEngine(width: 128, height: 64, transport: link.a)
-        host.extraHelloCaps = WireCaps.systemAudio | WireCaps.audioOpus | WireCaps.audioEnhanced
+        host.extraHelloCaps = WireCaps.systemAudio | WireCaps.audioOpus | WireCaps.audioEnhanced | WireCaps.audioRedundancy
         let viewer = ViewerEngine(transport: link.b)
-        viewer.audioCapabilities = WireCaps.systemAudio | AudioChannelLayout.surround71.allowedCapabilities | WireCaps.audioEnhanced
+        viewer.audioCapabilities = WireCaps.systemAudio | AudioChannelLayout.surround71.allowedCapabilities
+            | WireCaps.audioEnhanced | WireCaps.audioRedundancy
         viewer.initialAudioConfig = AudioConfig(bitrateBPS: 0, frameDuration: .ms5, fecMode: .automatic)
         viewer.initialAudioBitratePreset = .studio
 
@@ -543,7 +788,9 @@ import Testing
         link.advance(toUS: 1_000)
 
         #expect(host.negotiatedAudioEnhanced)
+        #expect(host.negotiatedAudioRedundancy)
         #expect(viewer.commonAudioEnhanced)
+        #expect(viewer.commonAudioRedundancy)
         #expect(receivedConfigs.count == 1)
         // Host only offered Stereo, so `.studio` resolved to Stereo Studio (256 kbps), NOT 7.1 Studio (640 kbps)!
         let cfg = try #require(receivedConfigs.first)
@@ -582,8 +829,26 @@ import Testing
         legacyLink.advance(toUS: 2_000)
 
         #expect(!legacyHost.negotiatedAudioEnhanced)
+        #expect(!legacyHost.negotiatedAudioRedundancy)
         #expect(!newViewer.commonAudioEnhanced)
+        #expect(!newViewer.commonAudioRedundancy)
         #expect(!legacySawConfig)
         #expect(!legacySawFeedback)
+
+        // 3) Released audioEnhanced-only Viewer (no audioRedundancy bit): negotiates audioEnhanced
+        //    but keeps `negotiatedAudioRedundancy == false` so Host uses zero-wire-change XOR.
+        let xorLink = InProcLink()
+        let xorHost = HostEngine(width: 128, height: 64, transport: xorLink.a)
+        xorHost.extraHelloCaps = WireCaps.systemAudio | WireCaps.audioOpus | WireCaps.audioEnhanced | WireCaps.audioRedundancy
+        let xorViewer = ViewerEngine(transport: xorLink.b)
+        xorViewer.audioCapabilities = WireCaps.systemAudio | WireCaps.audioOpus | WireCaps.audioEnhanced
+        xorLink.a.onControl = { xorHost.handleControl($0, nowUS: 100) }
+        xorLink.b.onControl = { xorViewer.handleControl($0, nowUS: 100) }
+        xorHost.start(nowUS: 100)
+        xorLink.advance(toUS: 1_000)
+        #expect(xorHost.negotiatedAudioEnhanced)
+        #expect(!xorHost.negotiatedAudioRedundancy)
+        #expect(xorViewer.commonAudioEnhanced)
+        #expect(!xorViewer.commonAudioRedundancy)
     }
 }

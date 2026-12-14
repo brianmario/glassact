@@ -95,6 +95,12 @@ package final class SystemAudioEncoder {
     /// (`0` when the caller supplied no timestamp). Valid inside and immediately after `emit`.
     package private(set) var lastEmittedCaptureUS: UInt64 = 0
 
+    /// Borrows the interleaved Float32 PCM samples of the block currently being emitted
+    /// (zero copy, zero allocation). Valid inside and immediately after `emit`.
+    package func withLastEmittedPCM<R>(_ body: (UnsafeBufferPointer<Float>) -> R) -> R {
+        pcm.withUnsafeBufferPointer(body)
+    }
+
     package init?(codec: SystemAudioCodec) {
         guard codec.channels >= 1, let encoder = codec.makeEncoder() else { return nil }
         self.codec = codec

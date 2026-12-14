@@ -104,7 +104,7 @@ final class SystemAudioPlayer: @unchecked Sendable {
     func attach(to engine: ViewerEngine, engineQueue: DispatchQueue? = nil) {
         let offered = receiver.capabilities & channelLayout.allowedCapabilities
         guard offered != 0 else { return }
-        engine.audioCapabilities = WireCaps.systemAudio | offered | WireCaps.audioEnhanced
+        engine.audioCapabilities = WireCaps.systemAudio | offered | WireCaps.audioEnhanced | WireCaps.audioRedundancy
         engine.initialAudioConfig = initialConfig
         engine.initialAudioBitratePreset = initialBitratePreset
         onSendFeedback = { [weak engine] feedback in
@@ -115,13 +115,16 @@ final class SystemAudioPlayer: @unchecked Sendable {
                 engine.sendAudioFeedback(feedback)
             }
         }
-        engine.onAudioWirePacket = { [self] wirePacket, data, codecs, enhanced, _ in
+        engine.onAudioWirePacket = { [self] wirePacket, data, codecs, enhanced, redundancy, _ in
             guard available.wait(timeout: .now()) == .success else { return }
             queue.async { [self] in
                 defer { available.signal() }
                 enhancedActive = enhanced
                 let now = clock()
-                guard receiver.insert(wirePacket, data: data, allowed: codecs, enhancedAllowed: enhanced, nowUS: now),
+                guard receiver.insert(
+                    wirePacket, data: data, allowed: codecs,
+                    enhancedAllowed: enhanced, redundancyAllowed: redundancy, nowUS: now
+                ),
                       let codec = receiver.codec, let playout = receiver.playout else { return }
                 if codec.channels != outputChannels {
                     output?.stop()

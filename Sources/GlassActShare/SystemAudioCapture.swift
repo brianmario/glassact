@@ -24,10 +24,13 @@ final class SystemAudioCapture: NSObject, SCStreamOutput, @unchecked Sendable {
     private var current: (codec: SystemAudioCodec, encoder: SystemAudioEncoder)?
     private var selectedBaseCodec: SystemAudioCodec?
     private var enhancedMode = false
+    private var redundancyMode = false
     private var activeConfig = AudioConfig.default
+    private var activeBitrateBPS: UInt32 = 0
     private var packetizer = SystemAudioPacketizer()
     private var fecController = AdaptiveAudioFECController()
     private let fecEncoder = AudioFECEncoder()
+    private let redEncoder = AudioREDEncoder()
     private var source: ObjectIdentifier?
     private var sink: Sink?
     private var nextPTS: CMTime = .invalid
@@ -49,7 +52,9 @@ final class SystemAudioCapture: NSObject, SCStreamOutput, @unchecked Sendable {
         }
         guard !loadedBase.isEmpty else { return nil }
         baseCodecs = loadedBase
-        capabilities = loadedBase.reduce(WireCaps.systemAudio | WireCaps.audioEnhanced) { $0 | $1.capability }
+        capabilities = loadedBase.reduce(
+            WireCaps.systemAudio | WireCaps.audioEnhanced | WireCaps.audioRedundancy
+        ) { $0 | $1.capability }
         super.init()
     }
 
@@ -58,24 +63,29 @@ final class SystemAudioCapture: NSObject, SCStreamOutput, @unchecked Sendable {
     func setSink(
         codecs: UInt32,
         enhanced: Bool = false,
+        redundancy: Bool = false,
         config: AudioConfig = .default,
         _ sink: Sink?
     ) {
         queue.async { [self] in
             reset()
             enhancedMode = enhanced
+            redundancyMode = enhanced && redundancy
             activeConfig = config
             selectedBaseCodec = baseCodecs.first { codecs & $0.capability != 0 }
             self.sink = sink
             if let base = selectedBaseCodec {
                 let effectiveDuration: AudioFrameDuration = enhanced ? config.frameDuration : .ms10
                 current = resolvedEncoder(for: base, duration: effectiveDuration)
-                fecController.reset(frameDuration: current?.codec.frameDuration ?? .ms10)
+                fecController.reset(
+                    frameDuration: current?.codec.frameDuration ?? .ms10,
+                    supportsRedundancy: redundancyMode
+                )
                 fecController.setMode(config.fecMode, frameDuration: current?.codec.frameDuration ?? .ms10)
                 applyBitrateAndLossToCurrent()
             } else {
                 current = nil
-                fecController.reset(frameDuration: .ms10)
+                fecController.reset(frameDuration: .ms10, supportsRedundancy: false)
             }
         }
     }
@@ -136,6 +146,7 @@ final class SystemAudioCapture: NSObject, SCStreamOutput, @unchecked Sendable {
             targetBPS = AudioBitratePreset.clampBitrate(activeConfig.bitrateBPS, channels: current.codec.channels)
         }
         current.encoder.setBitrate(targetBPS)
+        activeBitrateBPS = targetBPS
         current.encoder.setPacketLossPercentage(fecController.recommendedPacketLossPercent)
     }
 
@@ -156,25 +167,59 @@ final class SystemAudioCapture: NSObject, SCStreamOutput, @unchecked Sendable {
         nextPTS = .invalid
         current?.encoder.reset()
         fecEncoder.reset()
+        redEncoder.reset()
     }
 
     private func emitEncodedPacket(
         _ bytes: UnsafeRawBufferPointer,
         first: Bool,
         codec: SystemAudioCodec,
+        encoder: SystemAudioEncoder,
         captureUS: UInt64,
         sink: Sink
     ) {
         if first {
             fecEncoder.reset()
+            redEncoder.reset()
         }
+
+        // Additive piggybacked low-bitrate CELT RED (`WireCaps.audioRedundancy`):
+        // 0 % overhead and 0 µs extra CPU on clean LAN (`profile == .off`).
+        if enhancedMode, redundancyMode, fecController.profile.isRED {
+            let nextID = packetizer.nextIdentity(codec: codec, first: first)
+            let data: Data? = encoder.withLastEmittedPCM { pcm in
+                redEncoder.feedMedia(
+                    sequence: nextID.sequence,
+                    generation: nextID.generation,
+                    codec: codec,
+                    primaryBitrateBPS: activeBitrateBPS,
+                    primaryPayloadBytes: bytes.count,
+                    pcm: pcm,
+                    profile: fecController.profile
+                ) { redFirst, redSecond, isStereoFallback in
+                    packetizer.packetWithRedundancy(
+                        bytes,
+                        codec: codec,
+                        first: first,
+                        captureTimestampUS: captureUS,
+                        redFirst: redFirst,
+                        redSecond: redSecond,
+                        redStereoFallback: isStereoFallback
+                    )
+                }
+            }
+            if let data { sink(data) }
+            return
+        }
+
         guard let data = packetizer.packet(
             bytes, codec: codec, first: first, enhanced: enhancedMode, captureTimestampUS: captureUS
         ) else { return }
         sink(data)
 
-        // Adaptive audio FEC: 0 % overhead on clean LAN (`profile == .off`).
-        if enhancedMode, fecController.profile.isActive {
+        // Legacy `0x43` strided XOR parity (`WireCaps.audioEnhanced` without `audioRedundancy`):
+        // 0 % overhead on clean LAN (`profile == .off`).
+        if enhancedMode, fecController.profile.isXOR {
             fecEncoder.feedMedia(
                 sequence: packetizer.lastSequence,
                 generation: packetizer.lastGeneration,
@@ -219,7 +264,7 @@ final class SystemAudioCapture: NSObject, SCStreamOutput, @unchecked Sendable {
         }
         current.encoder.pushInterleaved(samples, captureUS: captureUS) { bytes, first in
             emitEncodedPacket(
-                bytes, first: first, codec: current.codec,
+                bytes, first: first, codec: current.codec, encoder: current.encoder,
                 captureUS: current.encoder.lastEmittedCaptureUS, sink: sink
             )
         }
@@ -259,7 +304,7 @@ final class SystemAudioCapture: NSObject, SCStreamOutput, @unchecked Sendable {
             guard !planar || right != nil else { return false }
             current.encoder.push(left, right: right, captureUS: captureUS) { bytes, first in
                 emitEncodedPacket(
-                    bytes, first: first, codec: current.codec,
+                    bytes, first: first, codec: current.codec, encoder: current.encoder,
                     captureUS: current.encoder.lastEmittedCaptureUS, sink: sink
                 )
             }

@@ -16,6 +16,11 @@ extension WireCaps {
     /// adaptive strided XOR FEC parity datagrams (`0x43`), `AUDIO_CONFIG` (`0x20`),
     /// and `AUDIO_FEEDBACK` (`0x21`).
     public static let audioEnhanced: UInt32 = 1 << 22
+    /// Piggybacked low-bitrate secondary CELT audio redundancy (`RED`) inside `0x42`
+    /// extended audio datagrams (§3.3, §3.8, §4.1). Requires `audioEnhanced`. Cuts
+    /// 5 % loss FEC overhead to ~7–17 % on 5.1/7.1 and ~22–30 % on Stereo with zero
+    /// extra UDP packets and 5–20 ms recovery span.
+    public static let audioRedundancy: UInt32 = 1 << 24
     public static let audioSurroundCodecs: UInt32 = audioOpus51 | audioOpus71
     public static let audioCodecs: UInt32 = audioOpus | audioOpus51 | audioOpus71
 
@@ -27,6 +32,10 @@ extension WireCaps {
 
     package static func commonAudioEnhanced(_ local: UInt32, _ peer: UInt32) -> Bool {
         commonAudio(local, peer) != 0 && (local & peer & audioEnhanced) != 0
+    }
+
+    package static func commonAudioRedundancy(_ local: UInt32, _ peer: UInt32) -> Bool {
+        commonAudioEnhanced(local, peer) && (local & peer & audioRedundancy) != 0
     }
 }
 
@@ -348,26 +357,70 @@ package struct AudioDatagram: Equatable, Sendable {
 package enum AudioDatagramFlags {
     /// Bit 0 set = 5 ms (240 frames/ch at 48 kHz); clear = 10 ms (480 frames/ch).
     package static let frame5ms: UInt8 = 1 << 0
+    /// Bit 1 set = `0x42` datagram carries 1–2 piggybacked low-bitrate CELT RED blocks
+    /// ahead of the primary payload (`WireCaps.audioRedundancy`, §3.3).
+    package static let hasRedundancy: UInt8 = 1 << 1
+    /// Bit 2 set = piggybacked RED blocks are 2.0 stereo downmix CELT fallbacks for a
+    /// multichannel (5.1/7.1) primary stream. Must be clear unless `hasRedundancy` is set.
+    package static let redStereoFallback: UInt8 = 1 << 2
+}
+
+/// Zero-allocation byte-range layout of a parsed `AudioExtendedDatagram` (`0x42`),
+/// separating any piggybacked RED blocks (`0...2`) from the primary Opus payload (INV-6, INV-7).
+package struct AudioExtendedPayloadLayout: Equatable, Sendable {
+    package let redCount: UInt8
+    package let red0Offset: UInt8
+    package let red0Start: Int
+    package let red0Length: Int
+    package let red1Offset: UInt8
+    package let red1Start: Int
+    package let red1Length: Int
+    package let primaryStart: Int
+    package let primaryLength: Int
+
+    package var maxRedOffset: UInt8 {
+        switch redCount {
+        case 0: 0
+        case 1: red0Offset
+        default: max(red0Offset, red1Offset)
+        }
+    }
 }
 
 /// §3.3. Extended audio media datagram (`0x42`), negotiated behind `WireCaps.audioEnhanced`.
 /// Carries frame-duration flags and the Host monotonic capture timestamp (same clock as
 /// video frames and tile datagrams) while preserving bytes `7..8 == 0x0000` so tile parsers
-/// always reject it.
+/// always reject it. When `WireCaps.audioRedundancy` is also negotiated and adaptive FEC is
+/// active, bit 1 (`hasRedundancy`) prefixes 1–2 compact `{offset u8, len u8, celtBytes}`
+/// piggybacked redundancy blocks ahead of the primary payload with zero extra UDP packets.
 package struct AudioExtendedDatagram: Equatable, Sendable {
     package static let headerSize = 20
     package static let maximumSize = AudioDatagram.maximumSize
     package static let maxPayloadBytes = maximumSize - headerSize
+    package static let maxRedBlocks: UInt8 = 2
+    package static let maxRedOffset: UInt8 = 8
+    package static let minRedPayloadBytes = 2
+    package static let maxRedPayloadBytes = 255
+    package static let redBlockHeaderSize = 2
     private static let marker = WireVersion.current << 4 | 2
 
     package let sequence: UInt32
     package let generation: UInt16
     package let codec: UInt8
     package let flags: UInt8
+    package let redCount: UInt8
     package let captureTimestampUS: UInt64
 
     package var frameDuration: AudioFrameDuration {
         (flags & AudioDatagramFlags.frame5ms) != 0 ? .ms5 : .ms10
+    }
+
+    package var hasRedundancy: Bool {
+        (flags & AudioDatagramFlags.hasRedundancy) != 0
+    }
+
+    package var isRedStereoFallback: Bool {
+        (flags & AudioDatagramFlags.redStereoFallback) != 0
     }
 
     package init(
@@ -376,21 +429,37 @@ package struct AudioExtendedDatagram: Equatable, Sendable {
         codec: UInt8,
         frameDuration: AudioFrameDuration = .ms10,
         flags: UInt8 = 0,
+        redCount: UInt8 = 0,
         captureTimestampUS: UInt64
     ) {
         self.sequence = sequence
         self.generation = generation
         self.codec = codec
         let durationFlag: UInt8 = frameDuration == .ms5 ? AudioDatagramFlags.frame5ms : 0
-        self.flags = (flags & ~AudioDatagramFlags.frame5ms) | durationFlag
+        var resolvedFlags = (flags & ~AudioDatagramFlags.frame5ms) | durationFlag
+        if redCount > 0 {
+            resolvedFlags |= AudioDatagramFlags.hasRedundancy
+        } else {
+            resolvedFlags &= ~(AudioDatagramFlags.hasRedundancy | AudioDatagramFlags.redStereoFallback)
+        }
+        self.flags = resolvedFlags
+        self.redCount = redCount
         self.captureTimestampUS = captureTimestampUS
     }
 
-    private init(sequence: UInt32, generation: UInt16, codec: UInt8, rawFlags: UInt8, captureTimestampUS: UInt64) {
+    private init(
+        sequence: UInt32,
+        generation: UInt16,
+        codec: UInt8,
+        rawFlags: UInt8,
+        redCount: UInt8,
+        captureTimestampUS: UInt64
+    ) {
         self.sequence = sequence
         self.generation = generation
         self.codec = codec
         self.flags = rawFlags
+        self.redCount = redCount
         self.captureTimestampUS = captureTimestampUS
     }
 
@@ -399,18 +468,79 @@ package struct AudioExtendedDatagram: Equatable, Sendable {
         guard reader.remaining <= maximumSize, reader.readU8() == marker,
               let sequence = reader.readU32(), let generation = reader.readU16(),
               reader.readU16() == 0, let codec = reader.readU8(), codec != 0,
-              let flags = reader.readU8(), reader.readU8() != nil,
-              let captureTimestampUS = reader.readU64(),
-              reader.remaining > 0 else { return nil }
-        return Self(
-            sequence: sequence, generation: generation, codec: codec,
-            rawFlags: flags, captureTimestampUS: captureTimestampUS
+              let flags = reader.readU8(), let redCountByte = reader.readU8(),
+              let captureTimestampUS = reader.readU64() else { return nil }
+
+        let hasRed = (flags & AudioDatagramFlags.hasRedundancy) != 0
+        if hasRed {
+            guard redCountByte >= 1, redCountByte <= maxRedBlocks else { return nil }
+            for _ in 0..<redCountByte {
+                guard let offset = reader.readU8(), offset >= 1, offset <= maxRedOffset,
+                      let length = reader.readU8(), Int(length) >= minRedPayloadBytes,
+                      reader.remaining > Int(length) else { return nil }
+                guard unsafe reader.readBytes(Int(length)) != nil else { return nil }
+            }
+            guard reader.remaining > 0 else { return nil }
+            return Self(
+                sequence: sequence, generation: generation, codec: codec,
+                rawFlags: flags, redCount: redCountByte, captureTimestampUS: captureTimestampUS
+            )
+        } else {
+            guard (flags & AudioDatagramFlags.redStereoFallback) == 0,
+                  reader.remaining > 0 else { return nil }
+            return Self(
+                sequence: sequence, generation: generation, codec: codec,
+                rawFlags: flags, redCount: 0, captureTimestampUS: captureTimestampUS
+            )
+        }
+    }
+
+    /// Extracts zero-copy byte ranges for any piggybacked RED blocks and the primary
+    /// Opus payload from an already-parsed `0x42` datagram (INV-6, INV-7).
+    package func parsePayloadLayout(_ bytes: UnsafeRawBufferPointer) -> AudioExtendedPayloadLayout? {
+        let total = bytes.count
+        guard total > Self.headerSize, total <= Self.maximumSize else { return nil }
+        if !hasRedundancy {
+            return AudioExtendedPayloadLayout(
+                redCount: 0,
+                red0Offset: 0, red0Start: 0, red0Length: 0,
+                red1Offset: 0, red1Start: 0, red1Length: 0,
+                primaryStart: Self.headerSize, primaryLength: total - Self.headerSize
+            )
+        }
+        guard redCount >= 1, redCount <= Self.maxRedBlocks else { return nil }
+        var cursor = Self.headerSize
+        var r0Off: UInt8 = 0, r0Start = 0, r0Len = 0
+        var r1Off: UInt8 = 0, r1Start = 0, r1Len = 0
+        for idx in 0..<Int(redCount) {
+            guard cursor + Self.redBlockHeaderSize < total else { return nil }
+            let off = unsafe bytes[cursor]
+            let len = Int(unsafe bytes[cursor + 1])
+            cursor += Self.redBlockHeaderSize
+            guard off >= 1, off <= Self.maxRedOffset,
+                  len >= Self.minRedPayloadBytes,
+                  cursor + len < total else { return nil }
+            if idx == 0 {
+                r0Off = off; r0Start = cursor; r0Len = len
+            } else {
+                r1Off = off; r1Start = cursor; r1Len = len
+            }
+            cursor += len
+        }
+        let primaryLen = total - cursor
+        guard primaryLen > 0 else { return nil }
+        return AudioExtendedPayloadLayout(
+            redCount: redCount,
+            red0Offset: r0Off, red0Start: r0Start, red0Length: r0Len,
+            red1Offset: r1Off, red1Start: r1Start, red1Length: r1Len,
+            primaryStart: cursor, primaryLength: primaryLen
         )
     }
 
     package func encode(_ payload: UnsafeRawBufferPointer) -> Data? {
         let count = payload.count
-        guard codec != 0, count > 0, count <= Self.maxPayloadBytes else { return nil }
+        guard codec != 0, !hasRedundancy, redCount == 0,
+              count > 0, count <= Self.maxPayloadBytes else { return nil }
         var data = Data(count: Self.headerSize + count)
         unsafe data.withUnsafeMutableBytes { (bytes: UnsafeMutableRawBufferPointer) in
             unsafe bytes[0] = Self.marker
@@ -422,6 +552,83 @@ package struct AudioExtendedDatagram: Equatable, Sendable {
             unsafe bytes[11] = 0
             unsafe bytes.storeBytes(of: captureTimestampUS.littleEndian, toByteOffset: 12, as: UInt64.self)
             unsafe UnsafeMutableRawBufferPointer(rebasing: bytes[Self.headerSize...]).copyMemory(from: payload)
+        }
+        return data
+    }
+
+    /// Encodes a `0x42` datagram with 1 or 2 piggybacked RED blocks ahead of the primary payload.
+    /// Falls back to `nil` if any RED block is invalid or if the combined packet would exceed
+    /// `maximumSize` (1,200 B).
+    package static func encodeWithRedundancy(
+        sequence: UInt32,
+        generation: UInt16,
+        codec: UInt8,
+        frameDuration: AudioFrameDuration,
+        captureTimestampUS: UInt64,
+        primary: UnsafeRawBufferPointer,
+        redFirst: (offset: UInt8, payload: UnsafeRawBufferPointer),
+        redSecond: (offset: UInt8, payload: UnsafeRawBufferPointer)? = nil,
+        redStereoFallback: Bool
+    ) -> Data? {
+        let primaryCount = primary.count
+        let firstOffset = unsafe redFirst.offset
+        let firstCount = unsafe redFirst.payload.count
+        guard codec != 0, primaryCount > 0 else { return nil }
+        guard firstOffset >= 1, firstOffset <= maxRedOffset,
+              firstCount >= minRedPayloadBytes,
+              firstCount <= maxRedPayloadBytes else { return nil }
+
+        var totalBytes = headerSize + redBlockHeaderSize + firstCount + primaryCount
+        var count: UInt8 = 1
+        var secondOffset: UInt8 = 0
+        var secondCount = 0
+        if let second = unsafe redSecond {
+            secondOffset = unsafe second.offset
+            secondCount = unsafe second.payload.count
+            guard secondOffset >= 1, secondOffset <= maxRedOffset,
+                  secondCount >= minRedPayloadBytes,
+                  secondCount <= maxRedPayloadBytes else { return nil }
+            totalBytes += redBlockHeaderSize + secondCount
+            count = 2
+        }
+        guard totalBytes <= maximumSize else { return nil }
+
+        var flags: UInt8 = (frameDuration == .ms5 ? AudioDatagramFlags.frame5ms : 0)
+            | AudioDatagramFlags.hasRedundancy
+        if redStereoFallback {
+            flags |= AudioDatagramFlags.redStereoFallback
+        }
+
+        var data = Data(count: totalBytes)
+        unsafe data.withUnsafeMutableBytes { (bytes: UnsafeMutableRawBufferPointer) in
+            unsafe bytes[0] = Self.marker
+            unsafe bytes.storeBytes(of: sequence.littleEndian, toByteOffset: 1, as: UInt32.self)
+            unsafe bytes.storeBytes(of: generation.littleEndian, toByteOffset: 5, as: UInt16.self)
+            unsafe bytes.storeBytes(of: UInt16(0), toByteOffset: 7, as: UInt16.self)
+            unsafe bytes[9] = codec
+            unsafe bytes[10] = flags
+            unsafe bytes[11] = count
+            unsafe bytes.storeBytes(of: captureTimestampUS.littleEndian, toByteOffset: 12, as: UInt64.self)
+
+            var cursor = headerSize
+            unsafe bytes[cursor] = firstOffset
+            unsafe bytes[cursor + 1] = UInt8(firstCount)
+            cursor += redBlockHeaderSize
+            unsafe UnsafeMutableRawBufferPointer(rebasing: bytes[cursor..<(cursor + firstCount)])
+                .copyMemory(from: redFirst.payload)
+            cursor += firstCount
+
+            if let second = unsafe redSecond {
+                unsafe bytes[cursor] = secondOffset
+                unsafe bytes[cursor + 1] = UInt8(secondCount)
+                cursor += redBlockHeaderSize
+                unsafe UnsafeMutableRawBufferPointer(rebasing: bytes[cursor..<(cursor + secondCount)])
+                    .copyMemory(from: second.payload)
+                cursor += secondCount
+            }
+
+            unsafe UnsafeMutableRawBufferPointer(rebasing: bytes[cursor..<(cursor + primaryCount)])
+                .copyMemory(from: primary)
         }
         return data
     }

@@ -755,6 +755,7 @@ public final class HostEngine: @unchecked Sendable {
     public var onColorModeRequested: ((ColorMode) -> Void)?
     package private(set) var negotiatedAudioCodecs: UInt32 = 0
     package private(set) var negotiatedAudioEnhanced = false
+    package private(set) var negotiatedAudioRedundancy = false
     /// Most recent `AUDIO_CONFIG` received from the Viewer (carried across `continueSession` rebuilds).
     package private(set) var clientAudioConfig: AudioConfig?
     /// Fired on `encodeQueue` when the Viewer sends `AUDIO_CONFIG` (`0x20`).
@@ -1283,6 +1284,7 @@ public final class HostEngine: @unchecked Sendable {
                     sessionOpen = true
                     negotiatedAudioCodecs = WireCaps.commonAudio(extraHelloCaps, caps) & WireCaps.audioCodecs
                     negotiatedAudioEnhanced = WireCaps.commonAudioEnhanced(extraHelloCaps, caps)
+                    negotiatedAudioRedundancy = WireCaps.commonAudioRedundancy(extraHelloCaps, caps)
                     negotiatedVideoCodecs = videoEncoderFactory == nil ? []
                         : videoCodecPreference.filter {
                             let av1Allowed = !colorMode.is10Bit

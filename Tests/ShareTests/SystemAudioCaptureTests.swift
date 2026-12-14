@@ -229,6 +229,58 @@ import os
         #expect(fecCount >= 2, "expected adaptive FEC parity packets after 5% loss feedback")
     }
 
+    @Test func redundancyCaptureZeroCleanOverheadAndPiggybackedREDOnLoss() throws {
+        let capture = try #require(SystemAudioCapture(codecs: SystemAudioCodec.supported))
+        #expect(capture.capabilities & WireCaps.audioRedundancy != 0)
+        let source = ObjectIdentifier(NSObject.self)
+        let received = OSAllocatedUnfairLock(initialState: [(AudioWirePacket, Data)]())
+        capture.setSink(
+            codecs: WireCaps.audioOpus,
+            enhanced: true,
+            redundancy: true,
+            config: AudioConfig(bitrateBPS: 96_000, frameDuration: .ms5, fecMode: .automatic)
+        ) { data in
+            if let parsed = data.withUnsafeBytes({ AudioWirePacket.parse($0) }) {
+                received.withLock { $0.append((parsed, data)) }
+            }
+        }
+        capture.select(source, enabled: true)
+
+        // 1) Clean LAN: plain 0x42 packets with hasRedundancy == false and ZERO 0x43 packets.
+        for i in 0..<2 {
+            let buf = try sample(frames: 480, offset: 48_000 + i * 480)
+            capture.queue.sync { capture.receive(buf, from: source) }
+        }
+        let cleanBatch = received.withLock { $0 }
+        #expect(cleanBatch.count == 4)
+        for (pkt, _) in cleanBatch {
+            guard case let .extended(h) = pkt else {
+                Issue.record("expected plain 0x42 datagram on clean LAN")
+                return
+            }
+            #expect(!h.hasRedundancy)
+        }
+
+        // 2) Loss feedback activates piggybacked RED inside 0x42 with ZERO separate 0x43 packets.
+        let gen = cleanBatch[0].0.generation
+        capture.applyFeedback(
+            AudioFeedback(generation: gen, lossPermille: 50, unrecoveredPermille: 50,
+                          jitterUS: 10_000, playoutDelayUS: 20_000),
+            nowUS: 2_000_000
+        )
+        received.withLock { $0.removeAll() }
+        for i in 0..<3 {
+            let buf = try sample(frames: 480, offset: 48_960 + i * 480)
+            capture.queue.sync { capture.receive(buf, from: source) }
+        }
+        let lossBatch = received.withLock { $0 }
+        #expect(lossBatch.count == 6) // 6 media packets, 0 extra 0x43 UDP datagrams!
+        let xorCount = lossBatch.filter { if case .fec = $0.0 { return true }; return false }.count
+        let redCount = lossBatch.filter { if case let .extended(h) = $0.0 { return h.hasRedundancy }; return false }.count
+        #expect(xorCount == 0, "expected 0 separate 0x43 XOR packets when audioRedundancy is active")
+        #expect(redCount >= 4, "expected piggybacked RED blocks inside 0x42 after loss feedback")
+    }
+
     @Test func ringBufferReconstructsExactHostCaptureTimestampsAcrossPartialDrains() {
         let ring = AudioPCMRingBuffer(capacity: 256)
         let channels = 6
