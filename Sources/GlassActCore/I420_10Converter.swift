@@ -123,7 +123,8 @@ public struct I420_10Converter: Sendable, Equatable {
               rgb10a2.count >= width * height * 4, rgb10a2.baseAddress != nil
         else { return false }
         if width * height >= 262_144 && height >= 16 {
-            let bands = min(8, height / 2)
+            let maxBands = min(10, max(4, ProcessInfo.processInfo.activeProcessorCount))
+            let bands = min(maxBands, height / 2)
             let rowsPerBand = (((height / 2) + bands - 1) / bands) * 2
             struct Job: @unchecked Sendable {
                 let conv: I420_10Converter
@@ -168,16 +169,20 @@ public struct I420_10Converter: Sendable, Equatable {
               let srcBase = rgb10a2.baseAddress
         else { return false }
 
-        let srcWords = srcBase.assumingMemoryBound(to: UInt32.self)
+        let srcRaw = UnsafeRawPointer(srcBase)
+        let yRaw = UnsafeMutableRawPointer(yDst)
+        let uRaw = UnsafeMutableRawPointer(uDst)
+        let vRaw = UnsafeMutableRawPointer(vDst)
         let cw = frameWidth >> 1
         let cx0 = x >> 1
 
-        let vYR = SIMD4<Int32>(repeating: fYR)
-        let vYG = SIMD4<Int32>(repeating: fYG)
-        let vYB = SIMD4<Int32>(repeating: fYB)
-        let vYBias = SIMD4<Int32>(repeating: fYBias)
-        let vYMin = SIMD4<Int32>(repeating: fYMin)
-        let vYMax = SIMD4<Int32>(repeating: fYMax)
+        let vYR = SIMD8<Int32>(repeating: fYR)
+        let vYG = SIMD8<Int32>(repeating: fYG)
+        let vYB = SIMD8<Int32>(repeating: fYB)
+        let vYBias = SIMD8<Int32>(repeating: fYBias)
+        let vYMin = SIMD8<Int32>(repeating: fYMin)
+        let vYMax = SIMD8<Int32>(repeating: fYMax)
+        let mask10 = SIMD8<UInt32>(repeating: 0x3FF)
 
         let vCbR = SIMD4<Int32>(repeating: fCbR)
         let vCbG = SIMD4<Int32>(repeating: fCbG)
@@ -188,118 +193,98 @@ public struct I420_10Converter: Sendable, Equatable {
         let vCBias = SIMD4<Int32>(repeating: fCBias)
         let vCMin = SIMD4<Int32>(repeating: fCMin)
         let vCMax = SIMD4<Int32>(repeating: fCMax)
-        let mask10 = SIMD4<UInt32>(repeating: 0x3FF)
 
+        let srcRowBytes = frameWidth << 2
+        let yRowBytes = frameWidth << 1
         let vecEnd = rectWidth & ~7
 
         var row = 0
         while row < rectHeight {
             let py = y + row
             let cy = py >> 1
-            let s0 = srcWords.advanced(by: py * frameWidth + x)
-            let s1 = s0.advanced(by: frameWidth)
-            let y0 = yDst.advanced(by: py * frameWidth + x)
-            let y1 = y0.advanced(by: frameWidth)
-            let uRow = uDst.advanced(by: cy * cw + cx0)
-            let vRow = vDst.advanced(by: cy * cw + cx0)
+            let s0Raw = srcRaw.advanced(by: (py * frameWidth + x) << 2)
+            let s1Raw = s0Raw.advanced(by: srcRowBytes)
+            let y0Raw = yRaw.advanced(by: (py * frameWidth + x) << 1)
+            let y1Raw = y0Raw.advanced(by: yRowBytes)
+            let uRowRaw = uRaw.advanced(by: (cy * cw + cx0) << 1)
+            let vRowRaw = vRaw.advanced(by: (cy * cw + cx0) << 1)
 
             var col = 0
             while col < vecEnd {
-                // Load 8 pixels on row 0 and 8 pixels on row 1 (two SIMD4<UInt32> per row).
-                let p0a = SIMD4<UInt32>(s0[col], s0[col + 1], s0[col + 2], s0[col + 3])
-                let p0b = SIMD4<UInt32>(s0[col + 4], s0[col + 5], s0[col + 6], s0[col + 7])
-                let p1a = SIMD4<UInt32>(s1[col], s1[col + 1], s1[col + 2], s1[col + 3])
-                let p1b = SIMD4<UInt32>(s1[col + 4], s1[col + 5], s1[col + 6], s1[col + 7])
+                let sOff = col << 2
+                let p0 = s0Raw.loadUnaligned(fromByteOffset: sOff, as: SIMD8<UInt32>.self)
+                let p1 = s1Raw.loadUnaligned(fromByteOffset: sOff, as: SIMD8<UInt32>.self)
 
-                let r0a = SIMD4<Int32>(truncatingIfNeeded: (p0a &>> 20) & mask10)
-                let g0a = SIMD4<Int32>(truncatingIfNeeded: (p0a &>> 10) & mask10)
-                let b0a = SIMD4<Int32>(truncatingIfNeeded: p0a & mask10)
-                let r0b = SIMD4<Int32>(truncatingIfNeeded: (p0b &>> 20) & mask10)
-                let g0b = SIMD4<Int32>(truncatingIfNeeded: (p0b &>> 10) & mask10)
-                let b0b = SIMD4<Int32>(truncatingIfNeeded: p0b & mask10)
+                let r0 = SIMD8<Int32>(truncatingIfNeeded: (p0 &>> 20) & mask10)
+                let g0 = SIMD8<Int32>(truncatingIfNeeded: (p0 &>> 10) & mask10)
+                let b0 = SIMD8<Int32>(truncatingIfNeeded: p0 & mask10)
 
-                let r1a = SIMD4<Int32>(truncatingIfNeeded: (p1a &>> 20) & mask10)
-                let g1a = SIMD4<Int32>(truncatingIfNeeded: (p1a &>> 10) & mask10)
-                let b1a = SIMD4<Int32>(truncatingIfNeeded: p1a & mask10)
-                let r1b = SIMD4<Int32>(truncatingIfNeeded: (p1b &>> 20) & mask10)
-                let g1b = SIMD4<Int32>(truncatingIfNeeded: (p1b &>> 10) & mask10)
-                let b1b = SIMD4<Int32>(truncatingIfNeeded: p1b & mask10)
+                let r1 = SIMD8<Int32>(truncatingIfNeeded: (p1 &>> 20) & mask10)
+                let g1 = SIMD8<Int32>(truncatingIfNeeded: (p1 &>> 10) & mask10)
+                let b1 = SIMD8<Int32>(truncatingIfNeeded: p1 & mask10)
 
-                let y0a = ((vYR &* r0a &+ vYG &* g0a &+ vYB &* b0a &+ vYBias) &>> 15)
+                let y0v = ((vYR &* r0 &+ vYG &* g0 &+ vYB &* b0 &+ vYBias) &>> 15)
                     .clamped(lowerBound: vYMin, upperBound: vYMax)
-                let y0b = ((vYR &* r0b &+ vYG &* g0b &+ vYB &* b0b &+ vYBias) &>> 15)
-                    .clamped(lowerBound: vYMin, upperBound: vYMax)
-                let y1a = ((vYR &* r1a &+ vYG &* g1a &+ vYB &* b1a &+ vYBias) &>> 15)
-                    .clamped(lowerBound: vYMin, upperBound: vYMax)
-                let y1b = ((vYR &* r1b &+ vYG &* g1b &+ vYB &* b1b &+ vYBias) &>> 15)
+                let y1v = ((vYR &* r1 &+ vYG &* g1 &+ vYB &* b1 &+ vYBias) &>> 15)
                     .clamped(lowerBound: vYMin, upperBound: vYMax)
 
-                y0[col] = UInt16(truncatingIfNeeded: y0a[0])
-                y0[col + 1] = UInt16(truncatingIfNeeded: y0a[1])
-                y0[col + 2] = UInt16(truncatingIfNeeded: y0a[2])
-                y0[col + 3] = UInt16(truncatingIfNeeded: y0a[3])
-                y0[col + 4] = UInt16(truncatingIfNeeded: y0b[0])
-                y0[col + 5] = UInt16(truncatingIfNeeded: y0b[1])
-                y0[col + 6] = UInt16(truncatingIfNeeded: y0b[2])
-                y0[col + 7] = UInt16(truncatingIfNeeded: y0b[3])
-
-                y1[col] = UInt16(truncatingIfNeeded: y1a[0])
-                y1[col + 1] = UInt16(truncatingIfNeeded: y1a[1])
-                y1[col + 2] = UInt16(truncatingIfNeeded: y1a[2])
-                y1[col + 3] = UInt16(truncatingIfNeeded: y1a[3])
-                y1[col + 4] = UInt16(truncatingIfNeeded: y1b[0])
-                y1[col + 5] = UInt16(truncatingIfNeeded: y1b[1])
-                y1[col + 6] = UInt16(truncatingIfNeeded: y1b[2])
-                y1[col + 7] = UInt16(truncatingIfNeeded: y1b[3])
+                let yOff = col << 1
+                var y0Out = SIMD8<UInt16>(truncatingIfNeeded: y0v)
+                var y1Out = SIMD8<UInt16>(truncatingIfNeeded: y1v)
+                withUnsafeBytes(of: &y0Out) { y0Raw.advanced(by: yOff).copyMemory(from: $0.baseAddress!, byteCount: 16) }
+                withUnsafeBytes(of: &y1Out) { y1Raw.advanced(by: yOff).copyMemory(from: $0.baseAddress!, byteCount: 16) }
 
                 // 2x2 vertical + horizontal RGB sums for 4 chroma samples.
-                let ra = r0a &+ r1a, rb = r0b &+ r1b
-                let ga = g0a &+ g1a, gb = g0b &+ g1b
-                let ba = b0a &+ b1a, bb = b0b &+ b1b
-                let rSum = SIMD4<Int32>(ra[0] &+ ra[1], ra[2] &+ ra[3], rb[0] &+ rb[1], rb[2] &+ rb[3])
-                let gSum = SIMD4<Int32>(ga[0] &+ ga[1], ga[2] &+ ga[3], gb[0] &+ gb[1], gb[2] &+ gb[3])
-                let bSum = SIMD4<Int32>(ba[0] &+ ba[1], ba[2] &+ ba[3], bb[0] &+ bb[1], bb[2] &+ bb[3])
+                let rv = r0 &+ r1
+                let gv = g0 &+ g1
+                let bv = b0 &+ b1
+                let rSum = rv.evenHalf &+ rv.oddHalf
+                let gSum = gv.evenHalf &+ gv.oddHalf
+                let bSum = bv.evenHalf &+ bv.oddHalf
 
                 let cb = ((vCbR &* rSum &+ vCbG &* gSum &+ vCbB &* bSum &+ vCBias) &>> 15)
                     .clamped(lowerBound: vCMin, upperBound: vCMax)
                 let cr = ((vCrR &* rSum &+ vCrG &* gSum &+ vCrB &* bSum &+ vCBias) &>> 15)
                     .clamped(lowerBound: vCMin, upperBound: vCMax)
 
-                let cc = col >> 1
-                uRow[cc] = UInt16(truncatingIfNeeded: cb[0])
-                uRow[cc + 1] = UInt16(truncatingIfNeeded: cb[1])
-                uRow[cc + 2] = UInt16(truncatingIfNeeded: cb[2])
-                uRow[cc + 3] = UInt16(truncatingIfNeeded: cb[3])
-                vRow[cc] = UInt16(truncatingIfNeeded: cr[0])
-                vRow[cc + 1] = UInt16(truncatingIfNeeded: cr[1])
-                vRow[cc + 2] = UInt16(truncatingIfNeeded: cr[2])
-                vRow[cc + 3] = UInt16(truncatingIfNeeded: cr[3])
+                var uOut = SIMD4<UInt16>(truncatingIfNeeded: cb)
+                var vOut = SIMD4<UInt16>(truncatingIfNeeded: cr)
+                withUnsafeBytes(of: &uOut) { uRowRaw.advanced(by: col).copyMemory(from: $0.baseAddress!, byteCount: 8) }
+                withUnsafeBytes(of: &vOut) { vRowRaw.advanced(by: col).copyMemory(from: $0.baseAddress!, byteCount: 8) }
 
                 col += 8
             }
 
             // Scalar tail for remaining 2, 4, or 6 columns.
-            while col < rectWidth {
-                let p00 = s0[col], p01 = s0[col + 1]
-                let p10 = s1[col], p11 = s1[col + 1]
-                let r00 = Int32((p00 >> 20) & 0x3FF), g00 = Int32((p00 >> 10) & 0x3FF), b00 = Int32(p00 & 0x3FF)
-                let r01 = Int32((p01 >> 20) & 0x3FF), g01 = Int32((p01 >> 10) & 0x3FF), b01 = Int32(p01 & 0x3FF)
-                let r10 = Int32((p10 >> 20) & 0x3FF), g10 = Int32((p10 >> 10) & 0x3FF), b10 = Int32(p10 & 0x3FF)
-                let r11 = Int32((p11 >> 20) & 0x3FF), g11 = Int32((p11 >> 10) & 0x3FF), b11 = Int32(p11 & 0x3FF)
+            if col < rectWidth {
+                let s0 = s0Raw.assumingMemoryBound(to: UInt32.self)
+                let s1 = s1Raw.assumingMemoryBound(to: UInt32.self)
+                let y0 = y0Raw.assumingMemoryBound(to: UInt16.self)
+                let y1 = y1Raw.assumingMemoryBound(to: UInt16.self)
+                let uRow = uRowRaw.assumingMemoryBound(to: UInt16.self)
+                let vRow = vRowRaw.assumingMemoryBound(to: UInt16.self)
+                while col < rectWidth {
+                    let p00 = s0[col], p01 = s0[col + 1]
+                    let p10 = s1[col], p11 = s1[col + 1]
+                    let r00 = Int32((p00 >> 20) & 0x3FF), g00 = Int32((p00 >> 10) & 0x3FF), b00 = Int32(p00 & 0x3FF)
+                    let r01 = Int32((p01 >> 20) & 0x3FF), g01 = Int32((p01 >> 10) & 0x3FF), b01 = Int32(p01 & 0x3FF)
+                    let r10 = Int32((p10 >> 20) & 0x3FF), g10 = Int32((p10 >> 10) & 0x3FF), b10 = Int32(p10 & 0x3FF)
+                    let r11 = Int32((p11 >> 20) & 0x3FF), g11 = Int32((p11 >> 10) & 0x3FF), b11 = Int32(p11 & 0x3FF)
 
-                y0[col] = UInt16(truncatingIfNeeded: min(max((fYR &* r00 &+ fYG &* g00 &+ fYB &* b00 &+ fYBias) &>> 15, fYMin), fYMax))
-                y0[col + 1] = UInt16(truncatingIfNeeded: min(max((fYR &* r01 &+ fYG &* g01 &+ fYB &* b01 &+ fYBias) &>> 15, fYMin), fYMax))
-                y1[col] = UInt16(truncatingIfNeeded: min(max((fYR &* r10 &+ fYG &* g10 &+ fYB &* b10 &+ fYBias) &>> 15, fYMin), fYMax))
-                y1[col + 1] = UInt16(truncatingIfNeeded: min(max((fYR &* r11 &+ fYG &* g11 &+ fYB &* b11 &+ fYBias) &>> 15, fYMin), fYMax))
+                    y0[col] = UInt16(truncatingIfNeeded: min(max((fYR &* r00 &+ fYG &* g00 &+ fYB &* b00 &+ fYBias) &>> 15, fYMin), fYMax))
+                    y0[col + 1] = UInt16(truncatingIfNeeded: min(max((fYR &* r01 &+ fYG &* g01 &+ fYB &* b01 &+ fYBias) &>> 15, fYMin), fYMax))
+                    y1[col] = UInt16(truncatingIfNeeded: min(max((fYR &* r10 &+ fYG &* g10 &+ fYB &* b10 &+ fYBias) &>> 15, fYMin), fYMax))
+                    y1[col + 1] = UInt16(truncatingIfNeeded: min(max((fYR &* r11 &+ fYG &* g11 &+ fYB &* b11 &+ fYBias) &>> 15, fYMin), fYMax))
 
-                let rs = r00 &+ r01 &+ r10 &+ r11
-                let gs = g00 &+ g01 &+ g10 &+ g11
-                let bs = b00 &+ b01 &+ b10 &+ b11
-                let cc = col >> 1
-                uRow[cc] = UInt16(truncatingIfNeeded: min(max((fCbR &* rs &+ fCbG &* gs &+ fCbB &* bs &+ fCBias) &>> 15, fCMin), fCMax))
-                vRow[cc] = UInt16(truncatingIfNeeded: min(max((fCrR &* rs &+ fCrG &* gs &+ fCrB &* bs &+ fCBias) &>> 15, fCMin), fCMax))
+                    let rs = r00 &+ r01 &+ r10 &+ r11
+                    let gs = g00 &+ g01 &+ g10 &+ g11
+                    let bs = b00 &+ b01 &+ b10 &+ b11
+                    let cc = col >> 1
+                    uRow[cc] = UInt16(truncatingIfNeeded: min(max((fCbR &* rs &+ fCbG &* gs &+ fCbB &* bs &+ fCBias) &>> 15, fCMin), fCMax))
+                    vRow[cc] = UInt16(truncatingIfNeeded: min(max((fCrR &* rs &+ fCrG &* gs &+ fCrB &* bs &+ fCBias) &>> 15, fCMin), fCMax))
 
-                col += 2
+                    col += 2
+                }
             }
 
             row += 2
@@ -325,7 +310,8 @@ public struct I420_10Converter: Sendable, Equatable {
         else { return false }
 
         if parallel && width * height >= 262_144 && height >= 16 {
-            let bands = min(8, height / 2)
+            let maxBands = min(10, max(4, ProcessInfo.processInfo.activeProcessorCount))
+            let bands = min(maxBands, height / 2)
             let rowsPerBand = (((height / 2) + bands - 1) / bands) * 2
             struct Job: @unchecked Sendable {
                 let conv: I420_10Converter
@@ -364,66 +350,38 @@ public struct I420_10Converter: Sendable, Equatable {
                                       dst: UnsafeMutableRawPointer, dstBytesPerRow: Int) {
         let vYOff = SIMD4<Int32>(repeating: iYOff)
         let vYScale = SIMD4<Int32>(repeating: iYScale)
-        let vCrR = SIMD4<Int32>(repeating: iCrR)
-        let vCrG = SIMD4<Int32>(repeating: iCrG)
-        let vCbG = SIMD4<Int32>(repeating: iCbG)
-        let vCbB = SIMD4<Int32>(repeating: iCbB)
         let vHalf = SIMD4<Int32>(repeating: 1 << 13)
         let vZero = SIMD4<Int32>.zero
         let vMax10 = SIMD4<Int32>(repeating: 1023)
         let vAlpha = SIMD4<UInt32>(repeating: 3 << 30)
 
-        let vecEnd = width & ~7
+        let vCrR4 = SIMD4<Int32>(repeating: iCrR)
+        let vCrG4 = SIMD4<Int32>(repeating: iCrG)
+        let vCbG4 = SIMD4<Int32>(repeating: iCbG)
+        let vCbB4 = SIMD4<Int32>(repeating: iCbB)
+        let v512 = SIMD4<Int32>(repeating: 512)
 
-        for row in rowStart..<rowEnd {
-            let cy = row >> 1
-            let yRow = y.advanced(by: row * yByteStride).assumingMemoryBound(to: UInt16.self)
-            let uRow = u.advanced(by: cy * uByteStride).assumingMemoryBound(to: UInt16.self)
-            let vRow = v.advanced(by: cy * vByteStride).assumingMemoryBound(to: UInt16.self)
-            let dRow = dst.advanced(by: row * dstBytesPerRow).assumingMemoryBound(to: UInt32.self)
-            var col = 0
-            while col < vecEnd {
-                let cc = col >> 1
-                let u0 = Int32(uRow[cc]) &- 512, u1 = Int32(uRow[cc + 1]) &- 512
-                let u2 = Int32(uRow[cc + 2]) &- 512, u3 = Int32(uRow[cc + 3]) &- 512
-                let v0 = Int32(vRow[cc]) &- 512, v1 = Int32(vRow[cc + 1]) &- 512
-                let v2 = Int32(vRow[cc + 2]) &- 512, v3 = Int32(vRow[cc + 3]) &- 512
+        @inline(__always)
+        func pack4(_ yRowRaw: UnsafeRawPointer, _ dRowRaw: UnsafeMutableRawPointer,
+                   _ col: Int, _ cR: SIMD4<Int32>, _ cG: SIMD4<Int32>, _ cB: SIMD4<Int32>) {
+            let y16 = yRowRaw.loadUnaligned(fromByteOffset: col << 1, as: SIMD4<UInt16>.self)
+            let yv = (SIMD4<Int32>(truncatingIfNeeded: y16) &- vYOff) &* vYScale &+ vHalf
+            let r = ((yv &+ cR) &>> 14).clamped(lowerBound: vZero, upperBound: vMax10)
+            let g = ((yv &+ cG) &>> 14).clamped(lowerBound: vZero, upperBound: vMax10)
+            let b = ((yv &+ cB) &>> 14).clamped(lowerBound: vZero, upperBound: vMax10)
+            let rgb = b &+ (g &<< 10) &+ (r &<< 20)
+            var w = vAlpha | SIMD4<UInt32>(truncatingIfNeeded: rgb)
+            withUnsafeBytes(of: &w) { dRowRaw.advanced(by: col << 2).copyMemory(from: $0.baseAddress!, byteCount: 16) }
+        }
 
-                let cbA = SIMD4<Int32>(u0, u0, u1, u1)
-                let crA = SIMD4<Int32>(v0, v0, v1, v1)
-                let cbB = SIMD4<Int32>(u2, u2, u3, u3)
-                let crB = SIMD4<Int32>(v2, v2, v3, v3)
-
-                let yA = (SIMD4<Int32>(Int32(yRow[col]), Int32(yRow[col + 1]),
-                                       Int32(yRow[col + 2]), Int32(yRow[col + 3])) &- vYOff) &* vYScale &+ vHalf
-                let yB = (SIMD4<Int32>(Int32(yRow[col + 4]), Int32(yRow[col + 5]),
-                                       Int32(yRow[col + 6]), Int32(yRow[col + 7])) &- vYOff) &* vYScale &+ vHalf
-
-                let rA = ((yA &+ vCrR &* crA) &>> 14).clamped(lowerBound: vZero, upperBound: vMax10)
-                let gA = ((yA &+ vCrG &* crA &+ vCbG &* cbA) &>> 14).clamped(lowerBound: vZero, upperBound: vMax10)
-                let bA = ((yA &+ vCbB &* cbA) &>> 14).clamped(lowerBound: vZero, upperBound: vMax10)
-
-                let rB = ((yB &+ vCrR &* crB) &>> 14).clamped(lowerBound: vZero, upperBound: vMax10)
-                let gB = ((yB &+ vCrG &* crB &+ vCbG &* cbB) &>> 14).clamped(lowerBound: vZero, upperBound: vMax10)
-                let bB = ((yB &+ vCbB &* cbB) &>> 14).clamped(lowerBound: vZero, upperBound: vMax10)
-
-                let wA = vAlpha | (SIMD4<UInt32>(truncatingIfNeeded: rA) &<< 20)
-                    | (SIMD4<UInt32>(truncatingIfNeeded: gA) &<< 10)
-                    | SIMD4<UInt32>(truncatingIfNeeded: bA)
-                let wB = vAlpha | (SIMD4<UInt32>(truncatingIfNeeded: rB) &<< 20)
-                    | (SIMD4<UInt32>(truncatingIfNeeded: gB) &<< 10)
-                    | SIMD4<UInt32>(truncatingIfNeeded: bB)
-
-                dRow[col] = wA[0]
-                dRow[col + 1] = wA[1]
-                dRow[col + 2] = wA[2]
-                dRow[col + 3] = wA[3]
-                dRow[col + 4] = wB[0]
-                dRow[col + 5] = wB[1]
-                dRow[col + 6] = wB[2]
-                dRow[col + 7] = wB[3]
-                col += 8
-            }
+        @inline(__always)
+        func scalarTail(_ yRowRaw: UnsafeRawPointer, _ uRowRaw: UnsafeRawPointer, _ vRowRaw: UnsafeRawPointer,
+                        _ dRowRaw: UnsafeMutableRawPointer, from startCol: Int) {
+            let yRow = yRowRaw.assumingMemoryBound(to: UInt16.self)
+            let uRow = uRowRaw.assumingMemoryBound(to: UInt16.self)
+            let vRow = vRowRaw.assumingMemoryBound(to: UInt16.self)
+            let dRow = dRowRaw.assumingMemoryBound(to: UInt32.self)
+            var col = startCol
             while col < width {
                 let cc = col >> 1
                 let yv = (Int32(yRow[col]) &- iYOff) &* iYScale &+ (1 << 13)
@@ -437,6 +395,71 @@ public struct I420_10Converter: Sendable, Equatable {
                     | UInt32(truncatingIfNeeded: b)
                 col += 1
             }
+        }
+
+        let vecEnd = width & ~7
+        var row = rowStart
+        // Pair even/odd rows sharing each 4:2:0 chroma row (halves chroma loads and multiplies).
+        while row + 1 < rowEnd && (row & 1) == 0 {
+            let cy = row >> 1
+            let y0Raw = y.advanced(by: row * yByteStride)
+            let y1Raw = y0Raw.advanced(by: yByteStride)
+            let uRowRaw = u.advanced(by: cy * uByteStride)
+            let vRowRaw = v.advanced(by: cy * vByteStride)
+            let d0Raw = dst.advanced(by: row * dstBytesPerRow)
+            let d1Raw = d0Raw.advanced(by: dstBytesPerRow)
+            var col = 0
+            while col < vecEnd {
+                let cb4 = SIMD4<Int32>(truncatingIfNeeded: uRowRaw.loadUnaligned(fromByteOffset: col, as: SIMD4<UInt16>.self)) &- v512
+                let cr4 = SIMD4<Int32>(truncatingIfNeeded: vRowRaw.loadUnaligned(fromByteOffset: col, as: SIMD4<UInt16>.self)) &- v512
+                let cR4 = vCrR4 &* cr4
+                let cG4 = vCrG4 &* cr4 &+ vCbG4 &* cb4
+                let cB4 = vCbB4 &* cb4
+                let cRlo = SIMD4<Int32>(cR4[0], cR4[0], cR4[1], cR4[1])
+                let cRhi = SIMD4<Int32>(cR4[2], cR4[2], cR4[3], cR4[3])
+                let cGlo = SIMD4<Int32>(cG4[0], cG4[0], cG4[1], cG4[1])
+                let cGhi = SIMD4<Int32>(cG4[2], cG4[2], cG4[3], cG4[3])
+                let cBlo = SIMD4<Int32>(cB4[0], cB4[0], cB4[1], cB4[1])
+                let cBhi = SIMD4<Int32>(cB4[2], cB4[2], cB4[3], cB4[3])
+                pack4(y0Raw, d0Raw, col, cRlo, cGlo, cBlo)
+                pack4(y0Raw, d0Raw, col + 4, cRhi, cGhi, cBhi)
+                pack4(y1Raw, d1Raw, col, cRlo, cGlo, cBlo)
+                pack4(y1Raw, d1Raw, col + 4, cRhi, cGhi, cBhi)
+                col += 8
+            }
+            if col < width {
+                scalarTail(y0Raw, uRowRaw, vRowRaw, d0Raw, from: col)
+                scalarTail(y1Raw, uRowRaw, vRowRaw, d1Raw, from: col)
+            }
+            row += 2
+        }
+        while row < rowEnd {
+            let cy = row >> 1
+            let yRowRaw = y.advanced(by: row * yByteStride)
+            let uRowRaw = u.advanced(by: cy * uByteStride)
+            let vRowRaw = v.advanced(by: cy * vByteStride)
+            let dRowRaw = dst.advanced(by: row * dstBytesPerRow)
+            var col = 0
+            while col < vecEnd {
+                let cb4 = SIMD4<Int32>(truncatingIfNeeded: uRowRaw.loadUnaligned(fromByteOffset: col, as: SIMD4<UInt16>.self)) &- v512
+                let cr4 = SIMD4<Int32>(truncatingIfNeeded: vRowRaw.loadUnaligned(fromByteOffset: col, as: SIMD4<UInt16>.self)) &- v512
+                let cR4 = vCrR4 &* cr4
+                let cG4 = vCrG4 &* cr4 &+ vCbG4 &* cb4
+                let cB4 = vCbB4 &* cb4
+                let cRlo = SIMD4<Int32>(cR4[0], cR4[0], cR4[1], cR4[1])
+                let cRhi = SIMD4<Int32>(cR4[2], cR4[2], cR4[3], cR4[3])
+                let cGlo = SIMD4<Int32>(cG4[0], cG4[0], cG4[1], cG4[1])
+                let cGhi = SIMD4<Int32>(cG4[2], cG4[2], cG4[3], cG4[3])
+                let cBlo = SIMD4<Int32>(cB4[0], cB4[0], cB4[1], cB4[1])
+                let cBhi = SIMD4<Int32>(cB4[2], cB4[2], cB4[3], cB4[3])
+                pack4(yRowRaw, dRowRaw, col, cRlo, cGlo, cBlo)
+                pack4(yRowRaw, dRowRaw, col + 4, cRhi, cGhi, cBhi)
+                col += 8
+            }
+            if col < width {
+                scalarTail(yRowRaw, uRowRaw, vRowRaw, dRowRaw, from: col)
+            }
+            row += 1
         }
     }
 }

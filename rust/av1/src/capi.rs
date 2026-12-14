@@ -2078,6 +2078,28 @@ pub unsafe extern "C" fn av1enc_motion_set_continues(m: *mut crate::motion::Moti
     unsafe { (*m).set_continues(on != 0) };
 }
 
+/// av1enc_motion_set_ids: [`crate::motion::Motion::set_ids`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn av1enc_motion_set_ids(
+    m: *mut crate::motion::Motion,
+    cur_id: u64,
+    prev_id: u64,
+    golden_ids: *const u64,
+    count: c_int,
+) {
+    if m.is_null() {
+        return;
+    }
+    let g: &[u64] = if golden_ids.is_null() || count <= 0 {
+        &[]
+    } else {
+        // SAFETY: count u64 IDs (av1enc.h)
+        unsafe { slice::from_raw_parts(golden_ids, count as usize) }
+    };
+    // SAFETY: the handle
+    unsafe { (*m).set_ids(cur_id, prev_id, g) };
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn av1enc_motion_classify(
     m: *mut crate::motion::Motion,

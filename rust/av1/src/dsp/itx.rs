@@ -80,7 +80,7 @@ pub(crate) trait Lane: Copy {
     /// (Round2(a * c - b * s, 12), Round2(a * s + b * c, 12)), each checked to r bits.
     fn bfly(a: Self, b: Self, c: i32, s: i32, r: i32, e: &mut Self::Err) -> (Self, Self);
     /// (x + y, x - y), each clamped to r bits.
-    fn hadd(x: Self, y: Self, r: i32) -> (Self, Self);
+    fn hadd(x: Self, y: Self, r: i32, e: &mut Self::Err) -> (Self, Self);
     fn neg(x: Self) -> Self;
     fn identity<const N: u32>(x: Self) -> Self;
     fn wide(x: Self) -> Self::Wide;
@@ -109,7 +109,7 @@ impl Lane for i32 {
         (xa as i32, yb as i32)
     }
     #[inline(always)]
-    fn hadd(x: i32, y: i32, r: i32) -> (i32, i32) {
+    fn hadd(x: i32, y: i32, r: i32, _e: &mut u32) -> (i32, i32) {
         let (lo, hi) = (-(1i64 << (r - 1)), (1i64 << (r - 1)) - 1);
         let (x, y) = (x as i64, y as i64);
         ((x + y).clamp(lo, hi) as i32, (x - y).clamp(lo, hi) as i32)
@@ -167,9 +167,9 @@ fn bf<L: Lane, const M: usize>(t: &mut [L; M], a: usize, b: usize, angle: i32, f
 }
 /// H( a, b, flip, r )
 #[inline(always)]
-fn hf<L: Lane, const M: usize>(t: &mut [L; M], a: usize, b: usize, flip: bool, r: i32) {
+fn hf<L: Lane, const M: usize>(t: &mut [L; M], a: usize, b: usize, flip: bool, r: i32, e: &mut L::Err) {
     let (a, b) = if flip { (b, a) } else { (a, b) };
-    let (s, d) = L::hadd(t[a], t[b], r);
+    let (s, d) = L::hadd(t[a], t[b], r, e);
     t[a] = s;
     t[b] = d;
 }
@@ -195,7 +195,7 @@ pub(crate) fn idct<L: Lane, const N: u32, const M: usize>(t: &mut [L; M], r: i32
     }
     if n == 6 {
         for i in 0..16 {
-            hf(t, 32 + i * 2, 33 + i * 2, i & 1 != 0, r);
+            hf(t, 32 + i * 2, 33 + i * 2, i & 1 != 0, r, e);
         }
     }
     if n >= 4 {
@@ -205,7 +205,7 @@ pub(crate) fn idct<L: Lane, const N: u32, const M: usize>(t: &mut [L; M], r: i32
     }
     if n >= 5 {
         for i in 0..8 {
-            hf(t, 16 + 2 * i, 17 + 2 * i, i & 1 != 0, r);
+            hf(t, 16 + 2 * i, 17 + 2 * i, i & 1 != 0, r, e);
         }
     }
     if n == 6 {
@@ -230,7 +230,7 @@ pub(crate) fn idct<L: Lane, const N: u32, const M: usize>(t: &mut [L; M], r: i32
     }
     if n >= 4 {
         for i in 0..4 {
-            hf(t, 8 + 2 * i, 9 + 2 * i, i & 1 != 0, r);
+            hf(t, 8 + 2 * i, 9 + 2 * i, i & 1 != 0, r, e);
         }
     }
     if n >= 5 {
@@ -251,7 +251,7 @@ pub(crate) fn idct<L: Lane, const N: u32, const M: usize>(t: &mut [L; M], r: i32
     if n == 6 {
         for i in 0..8 {
             for j in 0..2 {
-                hf(t, 32 + i * 4 + j, 35 + i * 4 - j, i & 1 != 0, r);
+                hf(t, 32 + i * 4 + j, 35 + i * 4 - j, i & 1 != 0, r, e);
             }
         }
     }
@@ -260,7 +260,7 @@ pub(crate) fn idct<L: Lane, const N: u32, const M: usize>(t: &mut [L; M], r: i32
     }
     if n >= 3 {
         for i in 0..2 {
-            hf(t, 4 + 2 * i, 5 + 2 * i, i != 0, r);
+            hf(t, 4 + 2 * i, 5 + 2 * i, i != 0, r, e);
         }
     }
     if n >= 4 {
@@ -271,7 +271,7 @@ pub(crate) fn idct<L: Lane, const N: u32, const M: usize>(t: &mut [L; M], r: i32
     if n >= 5 {
         for i in 0..4 {
             for j in 0..2 {
-                hf(t, 16 + 4 * i + j, 19 + 4 * i - j, i & 1 != 0, r);
+                hf(t, 16 + 4 * i + j, 19 + 4 * i - j, i & 1 != 0, r, e);
             }
         }
     }
@@ -291,7 +291,7 @@ pub(crate) fn idct<L: Lane, const N: u32, const M: usize>(t: &mut [L; M], r: i32
         }
     }
     for i in 0..2 {
-        hf(t, i, 3 - i, false, r); // step 17
+        hf(t, i, 3 - i, false, r, e); // step 17
     }
     if n >= 3 {
         bf(t, 6, 5, 32, true, r, e);
@@ -299,7 +299,7 @@ pub(crate) fn idct<L: Lane, const N: u32, const M: usize>(t: &mut [L; M], r: i32
     if n >= 4 {
         for i in 0..2 {
             for j in 0..2 {
-                hf(t, 8 + 4 * i + j, 11 + 4 * i - j, i != 0, r);
+                hf(t, 8 + 4 * i + j, 11 + 4 * i - j, i != 0, r, e);
             }
         }
     }
@@ -311,13 +311,13 @@ pub(crate) fn idct<L: Lane, const N: u32, const M: usize>(t: &mut [L; M], r: i32
     if n == 6 {
         for i in 0..4 {
             for j in 0..4 {
-                hf(t, 32 + 8 * i + j, 39 + 8 * i - j, i & 1 != 0, r);
+                hf(t, 32 + 8 * i + j, 39 + 8 * i - j, i & 1 != 0, r, e);
             }
         }
     }
     if n >= 3 {
         for i in 0..4 {
-            hf(t, i, 7 - i, false, r); // step 22
+            hf(t, i, 7 - i, false, r, e); // step 22
         }
     }
     if n >= 4 {
@@ -328,7 +328,7 @@ pub(crate) fn idct<L: Lane, const N: u32, const M: usize>(t: &mut [L; M], r: i32
     if n >= 5 {
         for i in 0..2 {
             for j in 0..4 {
-                hf(t, 16 + i * 8 + j, 23 + i * 8 - j, i != 0, r);
+                hf(t, 16 + i * 8 + j, 23 + i * 8 - j, i != 0, r, e);
             }
         }
     }
@@ -339,7 +339,7 @@ pub(crate) fn idct<L: Lane, const N: u32, const M: usize>(t: &mut [L; M], r: i32
     }
     if n >= 4 {
         for i in 0..8 {
-            hf(t, i, 15 - i, false, r); // step 26
+            hf(t, i, 15 - i, false, r, e); // step 26
         }
     }
     if n >= 5 {
@@ -349,13 +349,13 @@ pub(crate) fn idct<L: Lane, const N: u32, const M: usize>(t: &mut [L; M], r: i32
     }
     if n == 6 {
         for i in 0..8 {
-            hf(t, 32 + i, 47 - i, false, r);
-            hf(t, 48 + i, 63 - i, true, r);
+            hf(t, 32 + i, 47 - i, false, r, e);
+            hf(t, 48 + i, 63 - i, true, r, e);
         }
     }
     if n >= 5 {
         for i in 0..16 {
-            hf(t, i, 31 - i, false, r);
+            hf(t, i, 31 - i, false, r, e);
         }
     }
     if n == 6 {
@@ -365,7 +365,7 @@ pub(crate) fn idct<L: Lane, const N: u32, const M: usize>(t: &mut [L; M], r: i32
     }
     if n == 6 {
         for i in 0..32 {
-            hf(t, i, 63 - i, false, r); // step 31
+            hf(t, i, 63 - i, false, r, e); // step 31
         }
     }
 }
@@ -449,14 +449,14 @@ pub(crate) fn iadst8<L: Lane, const M: usize>(t: &mut [L; M], r: i32, e: &mut L:
         bf(t, 2 * i, 2 * i + 1, 60 - 16 * i as i32, true, r, e);
     }
     for i in 0..4 {
-        hf(t, i, 4 + i, false, r);
+        hf(t, i, 4 + i, false, r, e);
     }
     for i in 0..2 {
         bf(t, 4 + 3 * i, 5 + i, 48 - 32 * i as i32, true, r, e);
     }
     for i in 0..2 {
         for j in 0..2 {
-            hf(t, 4 * j + i, 2 + 4 * j + i, false, r);
+            hf(t, 4 * j + i, 2 + 4 * j + i, false, r, e);
         }
     }
     for i in 0..2 {
@@ -473,7 +473,7 @@ pub(crate) fn iadst16<L: Lane, const M: usize>(t: &mut [L; M], r: i32, e: &mut L
         bf(t, 2 * i, 2 * i + 1, 62 - 8 * i as i32, true, r, e);
     }
     for i in 0..8 {
-        hf(t, i, 8 + i, false, r);
+        hf(t, i, 8 + i, false, r, e);
     }
     for i in 0..2 {
         bf(t, 8 + 2 * i, 9 + 2 * i, 56 - 32 * i as i32, true, r, e);
@@ -481,7 +481,7 @@ pub(crate) fn iadst16<L: Lane, const M: usize>(t: &mut [L; M], r: i32, e: &mut L
     }
     for i in 0..4 {
         for j in 0..2 {
-            hf(t, 8 * j + i, 4 + 8 * j + i, false, r);
+            hf(t, 8 * j + i, 4 + 8 * j + i, false, r, e);
         }
     }
     for i in 0..2 {
@@ -491,7 +491,7 @@ pub(crate) fn iadst16<L: Lane, const M: usize>(t: &mut [L; M], r: i32, e: &mut L
     }
     for i in 0..2 {
         for j in 0..4 {
-            hf(t, 4 * j + i, 2 + 4 * j + i, false, r);
+            hf(t, 4 * j + i, 2 + 4 * j + i, false, r, e);
         }
     }
     for i in 0..4 {
@@ -628,6 +628,35 @@ pub fn add_residual(dst: &mut [u8], stride: usize, res: &[i32], tx_sz: i32, tx_t
 
 /// Generic reconstruction add for 8-bit (`u8`) or 10-bit (`u16`) samples.
 pub fn add_residual_sample<P: Sample>(dst: &mut [P], stride: usize, res: &[i32], tx_sz: i32, tx_type: i32) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        if let Some(d8) = P::as_u8_slice_mut(dst) {
+            super::itx_neon::add_residual_u8(d8, stride, res, tx_sz, tx_type);
+            return;
+        }
+        if let Some(d16) = P::as_u16_slice_mut(dst) {
+            super::itx_neon::add_residual_u16(d16, stride, res, tx_sz, tx_type);
+            return;
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if super::itx_sse::available() {
+            if let Some(d8) = P::as_u8_slice_mut(dst) {
+                super::itx_sse::add_residual_u8(d8, stride, res, tx_sz, tx_type);
+                return;
+            }
+            if let Some(d16) = P::as_u16_slice_mut(dst) {
+                super::itx_sse::add_residual_u16(d16, stride, res, tx_sz, tx_type);
+                return;
+            }
+        }
+    }
+    add_residual_sample_scalar(dst, stride, res, tx_sz, tx_type);
+}
+
+/// Scalar reference for [`add_residual_sample`].
+pub fn add_residual_sample_scalar<P: Sample>(dst: &mut [P], stride: usize, res: &[i32], tx_sz: i32, tx_type: i32) {
     let (w, h) = (tx_w(tx_sz) as usize, tx_h(tx_sz) as usize);
     let (fud, flr) = (flip_ud(tx_type), flip_lr(tx_type));
     for i in 0..h {

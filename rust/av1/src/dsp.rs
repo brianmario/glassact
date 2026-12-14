@@ -446,6 +446,11 @@ pub fn dequant_i32_bd(quant: &[i32], out: &mut [i32], tx_sz: i32, dc_q: i32, ac_
         let a = ((dq.unsigned_abs() & 0xFF_FFFF) >> k) as i64;
         (if dq < 0 { -a } else { a }).clamp(-lim, lim - 1) as i32
     }
+    #[cfg(target_arch = "aarch64")]
+    if n >= 16 && dequant_neon::dequant_i32(quant, out, ac_q, qm, k, bd) {
+        out[0] = coef(quant[0], qm_step(dc_q, qm, 0), k, lim);
+        return;
+    }
     match qm {
         None => {
             for (o, &q) in out.iter_mut().zip(quant) {

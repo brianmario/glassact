@@ -18,8 +18,9 @@
 //! subsampling) whose direction is luma's (Cdef_Uv_Dir[0][0] is the identity), with chroma's filter
 //! lengths (at most 6 taps: 7.14.6.2) and damping (CdefDamping - 1) as in 4:2:0.
 //!
-//! On aarch64 the frame-level functions run NEON filters (postfilter/neon.rs) for whole edge rows
-//! and interior 8x8 blocks; the scalar functions stay the reference.
+//! On aarch64 the frame-level functions run NEON filters (postfilter/lf_neon.rs, postfilter/neon.rs)
+//! and on x86_64 they run SSE4.1 filters (postfilter/lf_sse.rs, postfilter/sse.rs) when available;
+//! the scalar functions stay the reference.
 #![allow(clippy::too_many_arguments, clippy::needless_range_loop)]
 
 use crate::blockinfo::*;
@@ -29,8 +30,12 @@ use crate::types::{Block, BlockInter, FrameParams};
 
 #[cfg(target_arch = "aarch64")]
 mod lf_neon;
+#[cfg(target_arch = "x86_64")]
+mod lf_sse;
 #[cfg(target_arch = "aarch64")]
 mod neon;
+#[cfg(target_arch = "x86_64")]
+mod sse;
 #[cfg(test)]
 mod tests;
 
@@ -107,23 +112,23 @@ impl PfFrame {
     }
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 #[inline(always)]
 fn planes_as_u8<'a, P: Sample>(p: &[&'a [P]; 3]) -> Option<[&'a [u8]; 3]> {
     Some([P::as_u8_slice(p[0])?, P::as_u8_slice(p[1])?, P::as_u8_slice(p[2])?])
 }
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 #[inline(always)]
 fn planes_as_u16<'a, P: Sample>(p: &[&'a [P]; 3]) -> Option<[&'a [u16]; 3]> {
     Some([P::as_u16_slice(p[0])?, P::as_u16_slice(p[1])?, P::as_u16_slice(p[2])?])
 }
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 #[inline(always)]
 fn planes_as_u8_mut<'a, P: Sample>(p: &'a mut [&mut [P]; 3]) -> Option<[&'a mut [u8]; 3]> {
     let [a, b, c] = p;
     Some([P::as_u8_slice_mut(a)?, P::as_u8_slice_mut(b)?, P::as_u8_slice_mut(c)?])
 }
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 #[inline(always)]
 fn planes_as_u16_mut<'a, P: Sample>(p: &'a mut [&mut [P]; 3]) -> Option<[&'a mut [u16]; 3]> {
     let [a, b, c] = p;
@@ -509,7 +514,7 @@ pub fn lf_edge_sample<P: Sample>(
 }
 
 /// [`lf_edge`] with `pl` holding the plane's rows from `y0` on.
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 pub(crate) fn lf_edge_at(
     f: &PfFrame,
     m: &PfMaps,
@@ -675,6 +680,17 @@ pub fn deblock_rect_sample<P: Sample>(
             return;
         }
     }
+    #[cfg(target_arch = "x86_64")]
+    if lf_sse::available() {
+        if let Some(p8) = P::as_u8_slice_mut(pl) {
+            lf_sse::deblock_rect(f, m, plane, pass, p8, y0, stride, rows, cols);
+            return;
+        }
+        if let Some(p16) = P::as_u16_slice_mut(pl) {
+            lf_sse::deblock_rect_16(f, m, plane, pass, p16, y0, stride, rows, cols);
+            return;
+        }
+    }
     deblock_rect_scalar_sample(f, m, plane, pass, pl, y0, stride, rows, cols);
 }
 
@@ -693,6 +709,17 @@ pub fn deblock_frame_sample<P: Sample>(f: &PfFrame, m: &PfMaps, planes: &mut [&m
         }
         if let Some(mut p16) = planes_as_u16_mut(planes) {
             lf_neon::deblock_frame_16(f, m, &mut p16, stride);
+            return;
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    if lf_sse::available() {
+        if let Some(mut p8) = planes_as_u8_mut(planes) {
+            lf_sse::deblock_frame(f, m, &mut p8, stride);
+            return;
+        }
+        if let Some(mut p16) = planes_as_u16_mut(planes) {
+            lf_sse::deblock_frame_16(f, m, &mut p16, stride);
             return;
         }
     }
@@ -1174,6 +1201,17 @@ pub fn cdef_rect_sample<P: Sample>(
             return;
         }
     }
+    #[cfg(target_arch = "x86_64")]
+    if sse::available() {
+        if let (Some(s8), Some(mut d8)) = (planes_as_u8(src), planes_as_u8_mut(dst)) {
+            sse::cdef_rect(f, m, &s8, sstride, &mut d8, dstride, dst_row, rows, cols);
+            return;
+        }
+        if let (Some(s16), Some(mut d16)) = (planes_as_u16(src), planes_as_u16_mut(dst)) {
+            sse::cdef_rect_16(f, m, &s16, sstride, &mut d16, dstride, dst_row, rows, cols);
+            return;
+        }
+    }
     if !cdef_rect_copy(f, m, src, sstride, dst, dstride, dst_row, rows, cols) {
         cdef_rect_scalar_sample(f, m, src, sstride, dst, dstride, dst_row, rows, cols);
     }
@@ -1209,6 +1247,17 @@ pub fn cdef_frame_sample<P: Sample>(
         }
         if let (Some(s16), Some(mut d16)) = (planes_as_u16(src), planes_as_u16_mut(dst)) {
             neon::cdef_frame_16(f, m, &s16, sstride, &mut d16, dstride);
+            return;
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    if sse::available() {
+        if let (Some(s8), Some(mut d8)) = (planes_as_u8(src), planes_as_u8_mut(dst)) {
+            sse::cdef_frame(f, m, &s8, sstride, &mut d8, dstride);
+            return;
+        }
+        if let (Some(s16), Some(mut d16)) = (planes_as_u16(src), planes_as_u16_mut(dst)) {
+            sse::cdef_frame_16(f, m, &s16, sstride, &mut d16, dstride);
             return;
         }
     }
