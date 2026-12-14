@@ -391,6 +391,7 @@ the numbers and the reasoning.
 | `-Ounchecked` on GlassActCodec | removed | within run-to-run noise (≤ 1 % p50) | [entry](#-ounchecked-on-glassactcodec--measured-dropped-2026-09-26) |
 | In-place scroll, ACK walk, xxh64 fast path | kept | viewer scroll CPU 3224 → 1922 ms | [entry](#review-pass-section-5-performance-2026-09-26) |
 | Viewer native VT planes and Metal compositor | kept | 5K movie, mean decode through completed offscreen render, HEVC 16.00 → 3.97 ms, AV1 15.61 → 3.79 ms | [entry](#native-video-and-metal-presentation-2026-12-12) |
+| Color Fidelity A (Display P3 8-bit default + opt-in 10-bit `RGB10A2` / HEVC Main10 P010 & PQ HDR/EDR) | kept | sRGB/P3 8-bit 0 % regression (5K `movie` Metal `3.957` vs `3.972 ms`, `typing-cc`/`scroll-win` identical bytes); 5K native P010 + Metal `4.220 ms` (10-bit SDR) / `4.367 ms` (HDR PQ→linear EDR); HEVC Main10 `pace` matches Main (`60.0 / 114.5 fps` 1080p, `46.0 fps` 5K); 10-bit lossless tiles without VP8L ~1.9–2.1× bytes on `scroll-win` (`SCROLL`/`CACHE` preserved), all 5K faulted goldens byte-exact | [entry](#color-fidelity-a-display-p3-10-bit-rgb10a2--hevc-main10-p010-and-pq-hdredr-2026-12-13) |
 | Present blit off the main thread | kept | Viewer main blocked 89–92 % → 0 % | [blit](#present-blit-off-the-main-thread-2026-09-27), [A/B](#live-ab-viewer-main-thread-same-machine-loopback-2026-09-27) |
 | Carry skipped captures' damage forward | kept | fixes tiles left stale until touched; bytes unchanged | [entry](#stale-tiles-damage-from-skipped-captures-is-carried-forward-2026-09-30) |
 | Hot-map churn keyed on hash changes, not "un-ACKed" | kept | 1 s RTT sessions converge; photos loop 14 → 9 regions | [entry](#high-rtt-convergence-hot-map-read-un-acked-as-churn-2026-08-10) |
@@ -430,6 +431,66 @@ answered; each result stays in the log.
 Newest first. Entries keep the names and numbers of their day: a later
 entry may supersede an earlier one, and the decisions table above says
 which.
+
+### Color Fidelity A: Display P3, 10-bit RGB10A2 / HEVC Main10 P010, and PQ HDR/EDR (2026-12-13)
+
+Apple M4 Pro, release `glassact-bench` (`--color srgb|p3|10bit|hdr`, converting
+8-bit `.scap` frames in-place to packed `'l10r'` `RGB10A2` SDR or ST 2084 PQ
+HDR before encode). Load averages: `5.47 / 4.69 / 4.46` (`movie` loop+present),
+`4.44 / 4.49 / 4.40` (`pace`), `4.41 / 4.42 / 4.37` (tile `encode` & faulted
+goldens).
+
+**1. 5K `movie` (`1793736335`, 120 frames) full-loop + Metal presentation (`--mode loop --video vt --frames 120 --score-every 0 --latency 1-2 --link-mbit 200 --link-buffer-ms 50 --encode-headroom --golden --present-frames 120`):**
+
+All four color modes applied 120/120 video frames and settled 100%
+byte-identical (`settled: true`, `canvas byte-identical: true`). Presentation
+timings are milliseconds over 118 warm frames after 2 warmups:
+
+| Color mode | Video bytes | Settle tile bytes | CPU VT + IOSurface mean | Native VT + Metal decode | Metal render | Native VT + Metal total mean (p50 / p95) |
+|---|---:|---:|---:|---:|---:|---:|
+| `srgb` (baseline) | 9.51 MB | 8.01 MB | 17.084 ms | 2.802 ms | 1.134 ms | **3.957 ms** (3.862 / 4.541) |
+| `p3` (Display P3 8-bit) | 9.51 MB | 8.01 MB | 17.839 ms | 3.255 ms | 0.969 ms | **4.245 ms** (4.082 / 5.283) |
+| `10bit` (`RGB10A2` + Main10 P010 + `.bgr10a2Unorm`) | 9.48 MB | 28.49 MB | 13.117 ms | 3.115 ms | 1.085 ms | **4.220 ms** (4.095 / 5.184) |
+| `hdr` (`RGB10A2` PQ + Main10 PQ P010 + `.rgba16Float` EDR) | 9.20 MB | 29.55 MB | 12.929 ms | 3.114 ms | 1.232 ms | **4.367 ms** (4.303 / 5.318) |
+
+- **Zero regression on default 8-bit:** `srgb` matched the 2026-12-12 baseline
+  (`3.957` vs `3.972 ms` Metal total; identical `17.52 MB` total bytes).
+  Display P3 8-bit (`p3`) adds **0.00% extra bytes** (identical `8,546`
+  datagrams / `9.51 MB` video / `8.01 MB` tiles).
+- **10-bit P010 + live ST 2084 PQ→linear EDR:** Metal render adds only ~0.10–
+  0.15 ms for `.rgba16Float` + PQ decode (`1.232` vs `1.085–1.134 ms`), keeping
+  full 5K HDR decode+present at **4.367 ms** mean (vs `12.929 ms` on CPU `'l10r'`
+  + `IOSurface`). Post-dissolve photographic settle tiles grow ~3.6× without
+  VP8L (`28.49–29.55` vs `8.01 MB`), while Viewer datagram decode CPU drops
+  ~3× (`37.0–38.4` vs `112.1 ms`).
+
+**2. Real-time HEVC Main vs. Main10 encoder pacing (`pace --codec hevc --pending 3`):**
+
+| Input | `srgb` (Main) | `10bit` (Main10 SDR) | `hdr` (Main10 PQ) |
+|---|---|---|---|
+| 1920×1080 `panel` (seed 254, 240 f) @ 60 Hz | 60.0 fps (0 skip), p50/p95 11.1 / 19.3 ms | 60.0 fps (0 skip), p50/p95 9.7 / 19.2 ms | 60.0 fps (0 skip), p50/p95 9.7 / 19.0 ms |
+| 1920×1080 `panel` (seed 254, 240 f) @ 120 Hz | 108.5 fps (23 skip), p50/p95 11.5 / 33.9 ms | 114.5 fps (11 skip), p50/p95 10.0 / 25.5 ms | 109.0 fps (22 skip), p50/p95 11.6 / 32.6 ms |
+| 5120×2880 `movie` (120 f) @ 60 Hz | 46.0 fps (28 skip), p50/p95 52.6 / 66.8 ms | 46.0 fps (28 skip), p50/p95 53.0 / 61.6 ms | 45.5 fps (29 skip), p50/p95 52.0 / 68.8 ms |
+
+HEVC Main10 matches 8-bit HEVC Main frame-for-frame on M4 Pro across 1080p
+60/120 Hz and 5K 60 Hz.
+
+**3. 5K lossless tile encode (`replay --mode encode`) & faulted 5K goldens (`typing-cc`, 5% drop / 1% dup / 10% reorder / 20–80 ms):**
+
+| Trace | `srgb` | `p3` | `10bit` (no VP8L) | `hdr` (no VP8L) |
+|---|---|---|---|---|
+| `typing-cc` (`1786116323`, 266 f) | 2.08 s CPU, 7.64 MB total (`2.2 KB/s` steady), p50/p95 1.21 / 2.05 ms | 2.13 s CPU, 7.64 MB total (`2.2 KB/s` steady), p50/p95 1.25 / 2.19 ms | 2.15 s CPU, 20.06 MB total (0 kf; 1–3 tile ticks 113.8 KB), p50/p95 1.01 / 2.83 ms | 2.13 s CPU, 19.61 MB total (0 kf; 1–3 tile ticks 105.8 KB), p50/p95 0.97 / 2.62 ms |
+| `scroll-win` (`1786116475`, 619 f) | 17.70 s CPU, 64.36 MB (`1.93 MB/s` steady), 268 scrolls, p50/p95 10.69 / 39.39 ms | 17.89 s CPU, 64.36 MB (`1.93 MB/s` steady), 268 scrolls, p50/p95 10.50 / 40.76 ms | 27.39 s CPU, 121.52 MB (`3.72 MB/s` steady), 268 scrolls, p50/p95 10.99 / 37.90 ms | 20.67 s CPU, 124.65 MB (`3.97 MB/s` steady), 268 scrolls, p50/p95 11.10 / 28.19 ms |
+
+- Display P3 8-bit (`p3`) produces byte-identical tile output and matching CPU
+  to `srgb`.
+- In 10-bit (`10bit` / `hdr`), `SCROLL` (268 scrolls, ~129.4k–130.5k satisfied
+  tiles) and `CACHE` (~183.5k–187.1k hits) stay intact while skipping VP8L
+  raises steady `scroll-win` bytes ~1.9–2.1× (`1.93 → 3.72–3.97 MB/s`), confirming
+  why 10-bit and HDR are opt-in while Display P3 8-bit is the zero-cost default.
+- Faulted 5K `typing-cc` goldens (`--drop 5 --dup 1 --reorder 10 --latency 20-80 --golden`)
+  settled 100% byte-identical in `srgb` (7.67 MB), `10bit` (32.82 MB, 1,531
+  dropped datagrams), and `hdr` (31.65 MB, 1,496 dropped datagrams).
 
 ### Offline Opus playout under seeded loss (2026-12-12)
 

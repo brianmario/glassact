@@ -1,6 +1,7 @@
 public import CoreMedia
 import Foundation
 import GlassActCore
+import GlassActWire
 public import ScreenCaptureKit
 
 /// `CaptureBackend` over ScreenCaptureKit (§4.1).
@@ -59,8 +60,6 @@ public final class SCKCaptureStream: CaptureStream, @unchecked Sendable {
     init(filter: SCContentFilter, settings: CaptureSettings, queue: DispatchQueue,
          audio: SystemAudioCapture?, frames: LatestFrameSlot,
          onFrame: @escaping @Sendable () -> Void, onStop: @escaping @Sendable (CaptureStop) -> Void) throws {
-        configuration.pixelFormat = kCVPixelFormatType_32BGRA
-        configuration.colorSpaceName = CGColorSpace.sRGB
         configuration.queueDepth = 3
         configuration.capturesAudio = false
         // Only a full display can share system audio. A window filter
@@ -89,6 +88,41 @@ public final class SCKCaptureStream: CaptureStream, @unchecked Sendable {
         configuration.height = settings.height
         configuration.minimumFrameInterval = CMTime(value: 1, timescale: Int32(clamping: settings.framesPerSecond))
         configuration.showsCursor = settings.showsCursor
+        switch settings.colorMode {
+        case .sRGB8:
+            if #available(macOS 15.0, *) {
+                configuration.captureDynamicRange = .SDR
+            }
+            configuration.pixelFormat = kCVPixelFormatType_32BGRA
+            configuration.colorSpaceName = CGColorSpace.sRGB
+        case .p3_8:
+            if #available(macOS 15.0, *) {
+                configuration.captureDynamicRange = .SDR
+            }
+            configuration.pixelFormat = kCVPixelFormatType_32BGRA
+            configuration.colorSpaceName = CGColorSpace.displayP3
+        case .p3_10:
+            if #available(macOS 15.0, *) {
+                configuration.captureDynamicRange = .SDR
+            }
+            configuration.pixelFormat = kCVPixelFormatType_ARGB2101010LEPacked
+            configuration.colorSpaceName = CGColorSpace.displayP3
+        case .p3HDR10:
+            // Set captureDynamicRange first: Apple's setter updates pixelFormat
+            // and colorSpaceName when switching to HDR, after which we pin our
+            // wire format ('l10r' RGB10A2 + Display P3 PQ).
+            #if arch(arm64)
+            if #available(macOS 15.0, *) {
+                configuration.captureDynamicRange = .hdrCanonicalDisplay
+            }
+            #else
+            if #available(macOS 15.0, *) {
+                configuration.captureDynamicRange = .SDR
+            }
+            #endif
+            configuration.pixelFormat = kCVPixelFormatType_ARGB2101010LEPacked
+            configuration.colorSpaceName = CGColorSpace.displayP3_PQ
+        }
     }
 
     public func start() async throws {

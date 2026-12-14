@@ -252,6 +252,18 @@ public final class HostShareServer: @unchecked Sendable {
     // Main-thread session rate, including a pause. A restart may precede
     // the replacement engine's HELLO_OK or even the first capture frame.
     private var captureFPS = 60
+    /// Color mode currently configured on ScreenCaptureKit (`lockStateLock`-guarded
+    /// so `makeEngine` on `encodeQueue` reads the exact mode that `restart` started).
+    private var _captureColorMode: ColorMode = .sRGB8
+    private var _hdrDisplayAvailable = false
+    private var captureColorMode: ColorMode {
+        get { lockStateLock.withLock { _captureColorMode } }
+        set { lockStateLock.withLock { _captureColorMode = newValue } }
+    }
+    private var hdrDisplayAvailable: Bool {
+        get { lockStateLock.withLock { _hdrDisplayAvailable } }
+        set { lockStateLock.withLock { _hdrDisplayAvailable = newValue } }
+    }
     private let audioCapture: SystemAudioCapture?
     private var audioCodecs: UInt32 = 0
     private var sendingAudio: UInt32 = 0
@@ -275,6 +287,18 @@ public final class HostShareServer: @unchecked Sendable {
         })
         capture.onStatus = { [weak self] msg in self?.emitStatus(msg) }
         capture.onEvent = { [weak self] event in self?.captureEvent(event) }
+        capture.onColorModeFallback = { [weak self] fallback in
+            guard let self else { return }
+            self.captureColorMode = fallback
+            let scope = self.captureScope.snapshot()
+            let w = scope.captureWidth, h = scope.captureHeight
+            guard w > 0, h > 0 else { return }
+            self.encodeQueue.async { [weak self] in
+                guard let self, self.sessionTransport != nil else { return }
+                self.pipeline.clearRetainedFrame()
+                self.reconfigureEngineInSession(width: w, height: h)
+            }
+        }
         capture.onCapturingChanged = { [weak self] capturing in
             guard let self else { return }
             self.captureScope.setCaptureActive(capturing)
@@ -1056,6 +1080,7 @@ public final class HostShareServer: @unchecked Sendable {
         if options.capabilities.contains(.resize) || options.capabilities.contains(.displayChoice) {
             displayController.resetCaptureState()
         }
+        captureColorMode = .sRGB8
         captureScope.setCaptureSize(width: 0, height: 0)
         captureScope.resetCapture(clearLiveTransport: false)
         if options.startCaptureOnConnect { capture.stop() }
@@ -1376,7 +1401,9 @@ public final class HostShareServer: @unchecked Sendable {
                 refreshScreenLockState: { [weak self] in self?.refreshScreenLockState() },
                 restartCaptureStream: { [weak self] filter, width, height in
                     guard let self, self.options.startCaptureOnConnect else { return false }
-                    return self.capture.restart(filter: filter, width: width, height: height, framesPerSecond: self.captureFPS)
+                    return self.capture.restart(filter: filter, width: width, height: height,
+                                                framesPerSecond: self.captureFPS,
+                                                colorMode: self.captureColorMode)
                 },
                 retryCaptureNow: { [weak self] in
                     guard let self, self.options.startCaptureOnConnect else { return }
@@ -1449,7 +1476,9 @@ public final class HostShareServer: @unchecked Sendable {
                 disconnectViewer: { [weak self] status in
                     self?.disconnectViewer(status: status)
                 },
-                onStatus: { [weak self] msg in self?.emitStatus(msg) }
+                onStatus: { [weak self] msg in self?.emitStatus(msg) },
+                activeCaptureColorMode: { [weak self] in self?.captureColorMode ?? .sRGB8 },
+                setCaptureColorMode: { [weak self] mode in self?.captureColorMode = mode }
             )
         )
     }
@@ -1553,13 +1582,22 @@ public final class HostShareServer: @unchecked Sendable {
                             startFrameSeq: UInt32) -> HostEngine {
         let encodeQueue = self.encodeQueue
         let encoders = options.videoEncoders
+        let activeColor = captureColorMode
         let engine = HostEngine(
             width: width, height: height, transport: transport,
             videoEncoderFactory: encoders.factory(callbackQueue: encodeQueue),
             videoCodecPreference: encoders.preference,
             videoAV1FromGlassAct: encoders.av1FromGlassAct,
+            colorMode: activeColor,
             startFrameSeq: startFrameSeq,
             clock: { MonotonicClock.nowUS })
+        if options.startCaptureOnConnect {
+            var offered = WireCaps.colorP3 | WireCaps.color10Bit
+            if hdrDisplayAvailable {
+                offered |= WireCaps.colorHDR
+            }
+            engine.offeredColorCaps = offered
+        }
         let locked = isScreenLockedNow
         let notice = effectiveHostNotice(locked: locked)
         if notice != HostNotice.none { engine.setHostNotice(notice) }
@@ -1682,12 +1720,19 @@ public final class HostShareServer: @unchecked Sendable {
                                           tid: tid, engine: engine, transport: transport)
             }
         }
+        if options.startCaptureOnConnect {
+            engine.onColorModeRequested = { [weak self, weak transport] colorMode in
+                guard let self, let transport else { return }
+                self.displayController.handleColorModeRequestFromEngine(colorMode, transport: transport)
+            }
+        }
         if options.capabilities.contains(.resize) {
             engine.onResizeRequested = { [weak self, weak engine, weak transport] requested, w, h, scale in
                 guard let self, let engine, let transport else { return }
                 self.displayController.handleResizeRequestFromEngine(
                     mode: requested, widthPoints: w, heightPoints: h, scale: scale, transport: transport,
-                    highRefresh: engine.highRefreshNegotiated)
+                    highRefresh: engine.highRefreshNegotiated,
+                    colorMode: engine.negotiatedColorMode)
             }
             engine.onScalePressureConstrained = { [weak self, weak engine, weak transport] in
                 let why = engine?.scaleReason ?? ""
@@ -1876,6 +1921,9 @@ public final class HostShareServer: @unchecked Sendable {
         endedHere = false
         pendingCaptureStop?.cancel()
         pendingCaptureStop = nil
+        if options.startCaptureOnConnect {
+            hdrDisplayAvailable = HostDisplayController.anyDisplaySupportsHDR
+        }
         if !isRunning && options.startCaptureOnConnect { beginCapture() }
         encodeQueue.async { [weak self] in
             guard let self else { return }
@@ -2005,7 +2053,7 @@ public final class HostShareServer: @unchecked Sendable {
         guard let engine else { return }
         let fps = engine.captureFramesPerSecond
         applyCaptureSettings(engine, transport: transport)
-        emitStatus("handshake complete — streaming to viewer (capture up to \(fps) fps)")
+        emitStatus("handshake complete — streaming to viewer (\(engine.colorMode), capture up to \(fps) fps)")
         if options.capabilities.contains(.textFocus) { textFocusWatch.refreshGateNow() }
         if let transport, options.capabilities.contains(.displayChoice) {
             displayController.flushPendingDisplaySwitchOnHandshakeComplete(for: transport)
@@ -2174,6 +2222,16 @@ public final class HostShareServer: @unchecked Sendable {
         if captureFPS != 60 {
             captureFPS = 60
             capture.setFrameRate(60)
+        }
+        if captureColorMode != .sRGB8 {
+            captureColorMode = .sRGB8
+            if isRunning, options.startCaptureOnConnect, let filter = displayController.lastFilter {
+                let scope = captureScope.snapshot()
+                if scope.captureWidth > 0 && scope.captureHeight > 0 {
+                    capture.restart(filter: filter, width: scope.captureWidth, height: scope.captureHeight,
+                                    framesPerSecond: captureFPS, colorMode: .sRGB8)
+                }
+            }
         }
         cancelPendingUnlock()
         if options.capabilities.contains(.textFocus) { textFocusWatch.sessionEnded() }

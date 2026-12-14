@@ -78,6 +78,12 @@ public final class VirtualDisplay: @unchecked Sendable {
         descriptor.vendorID = 0x5343 // "SC"
         descriptor.productID = 0x5644 // "VD"
         descriptor.serialNum = UInt32(widthPoints << 16 | heightPoints)
+        // Advertise D65 Display P3 chromaticities so WindowServer and NLEs
+        // recognize the virtual display as wide-gamut P3 (§4.10).
+        descriptor.redPrimary = CGPoint(x: 0.68, y: 0.32)
+        descriptor.greenPrimary = CGPoint(x: 0.265, y: 0.69)
+        descriptor.bluePrimary = CGPoint(x: 0.15, y: 0.06)
+        descriptor.whitePoint = CGPoint(x: 0.3127, y: 0.329)
         guard let descriptorObject = descriptor as? NSObject else { return nil }
         let display = unsafeBitCast(displayClass, to: (any VirtualDisplayObject.Type).self)
             .init(descriptor: descriptorObject)
@@ -201,6 +207,10 @@ public final class VirtualDisplay: @unchecked Sendable {
     var productID: UInt32 { get set }
     var vendorID: UInt32 { get set }
     var serialNum: UInt32 { get set }
+    var redPrimary: CGPoint { get set }
+    var greenPrimary: CGPoint { get set }
+    var bluePrimary: CGPoint { get set }
+    var whitePoint: CGPoint { get set }
 }
 
 @objc private protocol VirtualDisplayMode: NSObjectProtocol {

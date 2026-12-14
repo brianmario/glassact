@@ -1,7 +1,7 @@
 public import Foundation
 import CoreMedia
 import CoreVideo
-import GlassActWire
+public import GlassActWire
 import GlassActSync
 import VideoToolbox
 
@@ -42,6 +42,7 @@ public final class VTHEVCRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
     private var pool: CVPixelBufferPool?
     private var width = 0
     private var height = 0
+    private var colorMode: ColorMode = .sRGB8
     /// Last presentation time handed to VT (µs); PTS must strictly increase.
     private var lastPTSUS: Int64 = -1
     /// Claimed on VT's output thread when the parameter sets are extracted
@@ -103,6 +104,10 @@ public final class VTHEVCRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
         self.lowLatency = lowLatency
     }
 
+    public func setColorMode(_ mode: ColorMode) {
+        colorMode = mode
+    }
+
     public func start(width: Int, height: Int,
                       onFrame: @escaping ([UInt8], Bool, [UInt8]?) -> Void) -> Bool {
         let done = DispatchSemaphore(value: 0)
@@ -155,8 +160,16 @@ public final class VTHEVCRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
                                                      value: "HEVC_Main444_AutoLevel" as CFString) == noErr
         }
         if !chroma444Accepted {
+            let profile = colorMode.is10Bit
+                ? kVTProfileLevel_HEVC_Main10_AutoLevel
+                : kVTProfileLevel_HEVC_Main_AutoLevel
             VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ProfileLevel,
-                                 value: kVTProfileLevel_HEVC_Main_AutoLevel)
+                                 value: profile)
+        }
+        if let tags = Self.colorTags(for: colorMode) {
+            VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ColorPrimaries, value: tags.primaries)
+            VTSessionSetProperty(session, key: kVTCompressionPropertyKey_TransferFunction, value: tags.transfer)
+            VTSessionSetProperty(session, key: kVTCompressionPropertyKey_YCbCrMatrix, value: tags.matrix)
         }
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxKeyFrameInterval,
                              value: 3600 as CFNumber) // IDRs are on-demand, not periodic
@@ -182,8 +195,11 @@ public final class VTHEVCRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
                                         value: qp as CFNumber) == noErr
         }
 
+        let poolPixelFormat = colorMode.is10Bit
+            ? kCVPixelFormatType_ARGB2101010LEPacked
+            : kCVPixelFormatType_32BGRA
         let poolAttrs: [CFString: Any] = [
-            kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_32BGRA,
+            kCVPixelBufferPixelFormatTypeKey: poolPixelFormat,
             kCVPixelBufferWidthKey: width,
             kCVPixelBufferHeightKey: height,
             kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary,
@@ -307,6 +323,11 @@ public final class VTHEVCRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
             }
         }
         CVPixelBufferUnlockBaseAddress(pixelBuffer, [])
+        if let tags = Self.colorTags(for: colorMode) {
+            CVBufferSetAttachment(pixelBuffer, kCVImageBufferColorPrimariesKey, tags.primaries, .shouldPropagate)
+            CVBufferSetAttachment(pixelBuffer, kCVImageBufferTransferFunctionKey, tags.transfer, .shouldPropagate)
+            CVBufferSetAttachment(pixelBuffer, kCVImageBufferYCbCrMatrixKey, tags.matrix, .shouldPropagate)
+        }
 
         let us = max(Int64(clamping: timeUS), lastPTSUS + 1)
         lastPTSUS = us
@@ -427,6 +448,21 @@ public final class VTHEVCRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
     /// latency +2–10 ms). BENCHMARKS "three frames waiting".
     public var maxPendingFrames: Int { 3 }
 
+    private static func colorTags(for mode: ColorMode) -> (primaries: CFString, transfer: CFString, matrix: CFString)? {
+        switch mode {
+        case .sRGB8:
+            return nil
+        case .p3_8, .p3_10:
+            return (kCVImageBufferColorPrimaries_P3_D65,
+                    kCVImageBufferTransferFunction_sRGB,
+                    kCVImageBufferYCbCrMatrix_ITU_R_709_2)
+        case .p3HDR10:
+            return (kCVImageBufferColorPrimaries_P3_D65,
+                    kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ,
+                    kCVImageBufferYCbCrMatrix_ITU_R_2020)
+        }
+    }
+
     public func stop() {
         onFrame = nil
         teardown()
@@ -475,6 +511,7 @@ private final class LiveVTDecodeSession: VTDecodeSessionHandle {
 
 private struct LiveVTDecodeBackend: VTDecodeBackend {
     var native = false
+    var tenBit = false
 
     /// Written by VT's output handler, which runs synchronously inside
     /// DecodeFrame (no async flag) on the session's `vtQueue` before
@@ -493,15 +530,22 @@ private struct LiveVTDecodeBackend: VTDecodeBackend {
         // at its coded size; its scaling scores as vImage's Lanczos (BENCHMARKS "reduced frames
         // for video"). HEVC as it was.
         var attrs: [CFString: Any] = [
-            kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_32BGRA,
+            kCVPixelBufferPixelFormatTypeKey: tenBit
+                ? kCVPixelFormatType_ARGB2101010LEPacked
+                : kCVPixelFormatType_32BGRA,
         ]
         if native {
             // Let VT return the stream's native range. Bind both planes as
             // Metal textures without mapping the IOSurface into CPU memory.
-            attrs[kCVPixelBufferPixelFormatTypeKey] = [
-                kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
-                kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
-            ]
+            attrs[kCVPixelBufferPixelFormatTypeKey] = tenBit
+                ? [
+                    kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,
+                    kCVPixelFormatType_420YpCbCr10BiPlanarFullRange,
+                ]
+                : [
+                    kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+                    kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+                ]
             attrs[kCVPixelBufferMetalCompatibilityKey] = true
             attrs[kCVPixelBufferIOSurfacePropertiesKey] = [:] as CFDictionary
         }
@@ -812,14 +856,24 @@ public final class VTRegionDecoder: VideoRegionDecoder, @unchecked Sendable {
 
     private var backend: any VTDecodeBackend
     private(set) var nativeOutput = false
+    private(set) var colorMode: ColorMode = .sRGB8
     private var deadlineUS: UInt64?
     var hasPendingDecode: Bool { deadlineUS != nil }
 
     /// Select output before creating a session. Headless users and
-    /// unaligned regions keep BGRA.
+    /// unaligned regions keep CPU BGRA / RGB10A2.
     func setNativeOutput(_ enabled: Bool) {
         nativeOutput = enabled
-        if backend is LiveVTDecodeBackend { backend = LiveVTDecodeBackend(native: enabled) }
+        if backend is LiveVTDecodeBackend {
+            backend = LiveVTDecodeBackend(native: enabled, tenBit: colorMode.is10Bit)
+        }
+    }
+
+    public func setColorMode(_ mode: ColorMode) {
+        colorMode = mode
+        if backend is LiveVTDecodeBackend {
+            backend = LiveVTDecodeBackend(native: nativeOutput, tenBit: mode.is10Bit)
+        }
     }
 
     private let startTimeout: DispatchTimeInterval

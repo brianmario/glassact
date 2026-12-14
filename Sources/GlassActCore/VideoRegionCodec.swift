@@ -1,5 +1,6 @@
 import Foundation
 import GlassActCodec
+public import GlassActWire
 
 /// Video regions (§4.6) — host-side per-region encoder session. The engine
 /// creates one per region via the injected factory at formation and stops
@@ -57,6 +58,10 @@ public protocol VideoRegionEncoder: AnyObject {
     /// a region's video smaller than the region, its frames scaled up by the decoder. Set before
     /// the region's first frame. Default no-op: only Glass Act's AV1 codes them.
     func setReducedFrames(_ allowed: Bool)
+    /// Active session color mode (§3.2, §3.8): set before `start(...)` so
+    /// hardware encoders pick 8-bit vs 10-bit pixel buffers, HEVC Main vs
+    /// Main10, and color primaries/transfer/matrix tags. Default no-op.
+    func setColorMode(_ mode: ColorMode)
     /// Frames the engine may have waiting in this encoder before it skips new ones (newest
     /// wins): enough to keep the encoder's own pipeline full at the screen's rate, and no more,
     /// since each one waiting is a frame of latency. Default `HostEngine.videoMaxPendingFrames`
@@ -78,6 +83,7 @@ public extension VideoRegionEncoder {
     func setSmoothMotion(_ on: Bool) {}
     func setPreferSharpness(_ on: Bool) {}
     func setReducedFrames(_ allowed: Bool) {}
+    func setColorMode(_ mode: ColorMode) {}
     var maxPendingFrames: Int { HostEngine.videoMaxPendingFrames }
     var adaptiveEffortTier: Int { 0 }
 }
@@ -108,12 +114,17 @@ public protocol VideoRegionDecoder: AnyObject {
     /// Discard a stalled decoder session and rebuild from its stored config,
     /// dropping frames until the next sync frame. Default: no-op.
     func resetAfterStall()
+    /// Active session color mode (§3.2, §3.8): set before `start(...)` so
+    /// hardware decoders request 10-bit native P010 / `'l10r'` when 10-bit
+    /// mode is negotiated. Default no-op.
+    func setColorMode(_ mode: ColorMode)
 }
 
 public extension VideoRegionDecoder {
     var lastDecodeStalled: Bool { false }
     func checkStall(nowUS: UInt64) -> Bool { false }
     func resetAfterStall() {}
+    func setColorMode(_ mode: ColorMode) {}
 }
 
 /// Deterministic stand-in codec for the trace/golden rig (tests and

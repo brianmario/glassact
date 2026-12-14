@@ -22,14 +22,20 @@ final class ReplayPresentation {
         if frame { frames += 1 }
     }
 
-    func measure(width: Int, height: Int) throws {
+    func measure(width: Int, height: Int, colorMode: ColorMode = .sRGB8) throws {
         guard frames > 2 else { throw BenchError("--present-frames needs at least three delivered video frames") }
         let grid = TileGrid(width: width, height: height)
-        guard let device = MetalCanvasRenderer.device, let renderer = MetalCanvasRenderer(grid: grid) else {
+        guard let device = MetalCanvasRenderer.device,
+              let renderer = MetalCanvasRenderer(grid: grid, colorMode: colorMode) else {
             throw BenchError("Metal presentation unavailable")
         }
-        let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: width,
-                                                           height: height, mipmapped: false)
+        let targetFormat: MTLPixelFormat = switch colorMode {
+        case .sRGB8, .p3_8: .bgra8Unorm
+        case .p3_10: .bgr10a2Unorm
+        case .p3HDR10: .rgba16Float
+        }
+        let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: targetFormat, width: width,
+                                                            height: height, mipmapped: false)
         desc.usage = .renderTarget
         desc.storageMode = .private
         guard let target = device.makeTexture(descriptor: desc) else { throw BenchError("no render target") }
@@ -38,9 +44,10 @@ final class ReplayPresentation {
         for native in [false, true] {
             let link = InProcLink()
             let viewer = ViewerEngine(transport: link.b, videoDecoders: .videoToolbox(av1: true))
-            let surface = native ? nil : SurfacePresenter(grid: grid)
+            viewer.requestedColorCaps = colorMode.requiredCaps
+            let surface = native ? nil : SurfacePresenter(grid: grid, colorMode: colorMode)
             let hello = ControlMessage.hello(ver: WireVersion.current, width: UInt16(width), height: UInt16(height),
-                                             tileSize: 64, pixfmt: PixelFormat.bgra8sRGB, caps: 0)
+                                             tileSize: 64, pixfmt: colorMode.pixelFormat, caps: colorMode.requiredCaps)
             queue.sync {
                 if native { viewer.enableNativeVideo(on: queue) }
                 viewer.handleControl(Data(hello.encoded()), nowUS: MonotonicClock.nowUS)

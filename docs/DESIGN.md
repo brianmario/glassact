@@ -218,7 +218,23 @@ TileLedger / batches ◄────── QUIC control ─── ACK, NACKs, SC
 
 ### 3.2 Pixel format
 
-`pixfmt = 1`: BGRA8, sRGB. Values 2 (RGB10A2) and 3 (RGBA16F) are reserved.
+- `pixfmt = 1` (`PixelFormat.bgra8sRGB`): 8-bit BGRA (4 B/px). Uses sRGB by
+  default, or Display P3 when both peers negotiate `WireCaps.colorP3` (§3.8) —
+  zero bandwidth overhead over sRGB.
+- `pixfmt = 2` (`PixelFormat.rgb10a2`): 10-bit `RGB10A2` (`'l10r'`,
+  `kCVPixelFormatType_ARGB2101010LEPacked`, little-endian `A[31:30] R[29:20]
+  G[19:10] B[9:0]`, 4 B/px). Requires `WireCaps.colorP3 | WireCaps.color10Bit`
+  for Display P3 SDR, or `WireCaps.colorP3 | WireCaps.color10Bit |
+  WireCaps.colorHDR` for Display P3 PQ HDR (`CGColorSpace.displayP3_PQ`,
+  SMPTE ST 2084 with Apple's 203-nit canonical SDR reference white).
+- Value `3` (`RGBA16F`) is reserved.
+
+The Host's initial pre-finalization `HELLO` always carries `pixfmt = 1` (with
+the Host's offered color capability bits in `caps`) so older Viewers that only
+accept `pixfmt = 1` never fail the handshake (§12). If the Viewer's `HELLO_OK`
+negotiates a color upgrade (`p3_8`, `p3_10`, or `p3HDR10`), the Host switches
+capture and re-offers a finalized `HELLO` (`geometryFinal`) with the active
+`pixfmt` and exact `ColorMode.requiredCaps`.
 
 ### 3.3 Datagrams
 
@@ -281,7 +297,7 @@ switch so the first packet can be lost. At 10 ms per packet the ID costs
 
 | op | name | payload |
 |---|---|---|
-| 0x01 | RAW | cropped BGRA (§3.1) |
+| 0x01 | RAW | cropped canvas pixels (§3.1, §3.2: BGRA8 or RGB10A2, 4 B/px) |
 | 0x02 | LZ4 | Apple Compression `COMPRESSION_LZ4` (framed) of RAW |
 | 0x07 | CACHE | `sub=0 STORE_APPLY {slot u16, inner u8, inner…}`: apply, and store in `cache[slot]`; `sub=1 REF {slot u16, contentHash u64}` (11 B): tile := cache[slot] if its hash matches |
 | 0x09 | LZBITMAP | `COMPRESSION_LZBITMAP` of RAW |
@@ -425,7 +441,21 @@ byte t/8, LSB first. Missing trailing bytes count as 0.
 | 14 | highRefresh | the Host offers capture up to 120 Hz. A Viewer on a display above 60 Hz echoes the offer in HELLO_OK, including its first geometry request. Both bits are required (§4.1, §4.10) |
 | 15 | systemAudio | both peers support sharing system output, subject to Host consent (§4.1) |
 | 16 | audioOpus | Opus, codec ID 1, 48 kHz stereo, one 10 ms frame per packet |
+| 17 | colorP3 | Display P3 wide color gamut (§3.2). With `pixfmt = 1`, 8-bit BGRA pixels are Display P3; with `pixfmt = 2`, 10-bit `RGB10A2` pixels are Display P3 |
+| 18 | color10Bit | 10-bit `PixelFormat.rgb10a2` (`pixfmt = 2`, `'l10r'`) lossless tiles and 10-bit HEVC (`Main10` / `P010`) video (§3.2, §4.6). Requires `colorP3` |
+| 19 | colorHDR | Display P3 PQ HDR/EDR (`CGColorSpace.displayP3_PQ`, ST 2084, 203-nit SDR white) over `pixfmt = 2` and HEVC Main10 PQ (§3.2, §4.6, §5). Requires `colorP3` and `color10Bit` |
 | 31 | displayList | the host lists its displays and shares the one the viewer picks (DISPLAY_LIST, DISPLAY_SELECT, §4.10). Only the host's bit matters. Bit 31 and types 0x60–0x62 are Duo Desktop's (github.com/Stratechery/duo-desktop), taken as its builds send them |
+
+**Color negotiation (`ColorMode`, `ColorPreference`).** Both peers compute the
+intersection of `colorP3 | color10Bit | colorHDR`: `sRGB8` (none), `p3_8`
+(`colorP3`), `p3_10` (`colorP3 | color10Bit`), or `p3HDR10` (all three).
+Interactive Viewers advertise caps from their **Color** setting
+(`ColorPreference`: `0` Automatic Display P3, `1` 10-bit Color, `2` HDR;
+per-host overridable on Mac and iPad) gated by the destination display's P3
+gamut (`canRepresent(.p3)` / `.P3`) and EDR headroom (`> 1.0`). Display P3
+8-bit is automatic on P3 displays; 10-bit and HDR are opt-in. Headless sessions
+and agents leave `requestedColorCaps = 0` and stay on sRGB 8-bit. Older peers
+ignore bits 17–19 and remain on `pixfmt = 1` sRGB 8-bit.
 
 Audio requires `systemAudio` and a common codec in the final HELLO and
 HELLO_OK. `audioCodecs` is the mask of known codec bits. Each codec has
@@ -484,7 +514,19 @@ A viewer the host hasn't approved can sign in with the host Mac's account
 ### 4.1 Capture
 
 - `SCStream` on the chosen display (or a single window, §4.10):
-  - format: BGRA, sRGB, native pixel size;
+  - format: starts as `BGRA8` sRGB at native pixel size; once the Viewer's
+    `HELLO_OK` negotiates a `ColorMode` (§3.8), capture switches in-session to
+    `BGRA8` Display P3 (`p3_8`), `'l10r'` `RGB10A2` Display P3 (`p3_10`), or
+    `'l10r'` `RGB10A2` `displayP3_PQ` with `captureDynamicRange =
+    .hdrCanonicalDisplay` on Apple silicon macOS 15+ (`p3HDR10`, set before
+    `pixelFormat`/`colorSpaceName` because Apple's HDR setter rewrites both).
+    The Host clamps `p3HDR10 → p3_10` on SDR-only displays, single-window
+    capture, and virtual displays (`HostDisplayController.effectiveColorMode`).
+    If `SCStream.start()` fails in a higher color tier, `ScreenCapture.restart`
+    steps down `p3HDR10 → p3_10 → p3_8 → sRGB8` and rebuilds the session engine
+    in-place via `onColorModeFallback`. On disconnect, capture resets to sRGB
+    8-bit. `HostFramePipeline` drops any stale pixel buffer whose `OSType` does
+    not match the active engine's bit depth, and trace recording stays BGRA8-only;
   - `queueDepth = 3`. The minimum frame interval starts at 1/60 s and
     changes to 1/120 s after both peers negotiate `highRefresh`. The
     source display and its content determine how often frames arrive.
@@ -628,8 +670,8 @@ re-hashing the whole frame or re-diffing an active video region.
 - With video negotiated (§4.6) a full-screen region forms immediately, so the
   first picture is the video sync frame.
 - Otherwise (a video-less session, or the encoder refused to start) the host
-  sends a lossy q90 first paint followed by a lossless striped VP8L keyframe
-  (§4.7).
+  sends a lossy q90 first paint (8-bit modes only; skipped on `pixfmt = 2`)
+  followed by a lossless striped VP8L keyframe (§4.7).
 
 **4. Scroll detection** runs before the batch claims its seq (§4.8), scoped to
 fresh tiles outside any active video region (`worklistFresh >= scrollMinQualified`)
@@ -692,6 +734,12 @@ residuals into the fresh set (`worklistFresh`).
   `HostEngine.tick(nowUS:)` and `encodeTick` promote it into `pendingRepaint`
   (waking static drain even when captures stop), re-encoding it exact lossless
   (`INV-8`) and clearing `lossyPending` on ACK.
+- **10-bit tile coding (`pixfmt = 2`):** packed `RGB10A2` splits 10-bit
+  channels across byte boundaries, so `VP8L` (both CPU `rust/webp` and
+  `MetalVP8LTileEncoder`), lossy VP8 tiles (`0x0C WEBP`), and lossy VP8 first
+  paints are skipped on `colorMode.is10Bit`. All 10-bit tiles converge exact
+  bit-for-bit (`INV-8`) through `RAW`, `LZ4`, `LZBITMAP`, `DELTA`, `CACHE`, and
+  `SCROLL` (each operating on opaque 4-byte pixels / 32-bit words).
 - **DELTA** is tried only on settled tiles (§4.8), and it must strictly beat the
   best full-tile result.
 - **CACHE** applies to full 64×64 tiles only:
@@ -796,6 +844,13 @@ side.
 **Codecs:** the encoder factory is keyed by codec id. The host's preference
 list is intersected with the viewer's caps, and the region starts on the
 first negotiated codec whose encoder starts; START carries its id.
+- **Color modes and bit depth (`VideoRegionEncoder.setColorMode` /
+  `VideoRegionDecoder.setColorMode`):** Display P3 8-bit (`p3_8`) works with
+  both HEVC (`HEVC_Main`, tagged P3-D65 / sRGB / BT.709) and Glass Act's AV1.
+  10-bit modes (`p3_10` and `p3HDR10`, `pixfmt = 2`) gate off 8-bit AV1 (and
+  `videoReducedFrames`) so video runs on hardware `HEVC_Main10_AutoLevel`
+  fed from a `'l10r'` pixel-buffer pool and tagged P3-D65 / sRGB / BT.709 for
+  SDR or P3-D65 / SMPTE ST 2084 PQ / BT.2020 for HDR.
 - A Host whose AV1 encoder runs prefers AV1 (codec 3), then HEVC. A
   Viewer advertises AV1 only when its user opts in, so the choice is the
   Viewer's; every other session runs HEVC.
@@ -1384,7 +1439,10 @@ session never redials.
   viewer reconfigures with `tileSeq` reset. Its new canvas starts as what was
   on screen scaled to the new size (the canvas, with the video overlay where
   it showed), not black: the host re-sends every tile, which
-  on a thin link takes seconds (auto-scale, §4.9). Nothing references those
+  on a thin link takes seconds (auto-scale, §4.9). On `pixfmt = 2` (`RGB10A2`),
+  the temporary resize seed uses nearest-neighbor 32-bit word scaling instead
+  of 8-bit `vImageScale_ARGB8888`, and cross-depth switches (`8-bit ↔ 10-bit`)
+  start clean. Nothing references those
   pixels (DELTA checks the base's hash, the tile cache resets, SCROLL needs
   acked tiles), so the canvas still converges exactly.
 - The rebuilt engine keeps what the session already settled
@@ -1401,7 +1459,10 @@ session never redials.
   rate set by it (2.0 → 0.2 MB/s), so a resize's repaint took ~10 s (#165).
 - **Virtual display** (mode 4):
   - Uses the CGVirtualDisplay SPI: HiDPI 2×, up to 3840×2400 pt, mirrored
-    `.forAppOnly`, so macOS undoes it when the Host exits.
+    `.forAppOnly`, so macOS undoes it when the Host exits. The descriptor sets
+    D65 Display P3 chromaticities (`red (0.68, 0.32)`, `green (0.265, 0.69)`,
+    `blue (0.15, 0.06)`, `white (0.3127, 0.329)`) so WindowServer and creative
+    apps recognize the virtual display as wide-gamut Display P3.
   - The Host reads `highRefresh` before handling the geometry request.
     Creation and in-place resize request a 120 Hz mode when negotiated.
     If macOS refuses the mode or it has not appeared halfway through
@@ -1589,8 +1650,12 @@ visible again.
 
 ## 5. Viewer engine (`ViewerEngine`)
 
-**Canvas:** a contiguous BGRA buffer `w×h×4`, plus `tileSeq: [UInt32]` and a
-dirty-tile set.
+**Canvas:** a contiguous 4 B/px buffer `w×h×4` (`BGRA8` for `pixfmt = 1`,
+`'l10r'` `RGB10A2` for `pixfmt = 2`), plus `tileSeq: [UInt32]`, the active
+`colorMode`, and a dirty-tile set. `hostOfferedColorCaps` retains the union of
+color capability bits seen across pre-finalization and final `HELLO`s so
+launcher UI knows whether the Host supports 10-bit or HDR even when a session
+runs in Automatic Display P3.
 
 **Applying datagrams** (on `applyQueue`):
 1. Parse with checked reads (§3.3).
@@ -1610,13 +1675,16 @@ the bitmap ACK. That covers records that were:
 
 **Video** (always an overlay; the canvas never holds video, INV-8):
 - In the Mac and iPad apps, VideoToolbox decodes the pinned region into
-  IOSurface-backed, two-plane 8-bit 4:2:0 (`420v` or `420f`). The region starts
+  IOSurface-backed, two-plane 4:2:0 — 8-bit (`420v` / `420f`) for `pixfmt = 1`
+  or 10-bit P010 (`x420` / `xf20`, 10-bit samples in the high bits of `UInt16`)
+  for `pixfmt = 2`. The region starts
   at (0,0) and covers the whole canvas except any edge tiles trimmed for
   even dimensions (§4.6). The engine retains the latest image separately
   from the canvas, including across STOP until repaint. The software decoder,
-  other region shapes, and headless engines use the BGRA overlay buffer.
-  A screenshot, resize seed, switch to BGRA or IOSurface fallback can
-  materialize the native image into that buffer with vImage.
+  other region shapes, and headless engines use the CPU overlay buffer (`BGRA8`
+  or `'l10r'`). A screenshot, resize seed, switch to CPU overlay or IOSurface
+  fallback can materialize the native image into that buffer (`vImage` for
+  8-bit `420` → `BGRA8`, scalar YCbCr → `'l10r'`/`BGRA8` for 10-bit `P010`).
 - Claimed tiles set `overlayOn` and `overlaySeq`.
 - A tile shows the overlay iff `overlayOn && newer(overlaySeq, tileSeq)`.
 - STOP and REVEAL bitmaps clear `overlayOn` for tiles whose canvas copy is
@@ -1705,19 +1773,33 @@ Explicit pause, lock, rebuild or teardown stops output immediately.
   the destination screen's maximum rate and the iPad uses its window
   scene's screen. Unknown screens and headless viewers default to 60 Hz.
 - Each display-link tick can start one draw. The apply queue drains dirty
-  tiles into a persistent BGRA texture and a byte per tile selecting its
+  tiles into a persistent canvas texture (`bgra8Unorm` for `pixfmt = 1`,
+  `bgr10a2Unorm` for `pixfmt = 2`) and a byte per tile selecting its
   source. Adjacent CPU tiles in a row share an upload. A tile showing
   native video skips the upload until a new record or REVEAL exposes it.
-  A new grid primes every tile. Idle ticks issue no draw, except to retry
-  a missing drawable or redraw at a new display size.
+  A new grid or color mode primes every tile. Idle ticks issue no draw, except
+  to retry a missing drawable or redraw at a new display size.
 - `MetalCanvasRenderer` imports the Y and CbCr planes through
-  `CVMetalTextureCache`. It retains both wrappers and the pixel buffer
+  `CVMetalTextureCache` (`.r8Unorm`/`.rg8Unorm` for 8-bit 4:2:0;
+  `.r16Unorm`/`.rg16Unorm` with P010 10-in-16 bit normalization for 10-bit
+  P010). It retains both wrappers and the pixel buffer
   through GPU completion. The shader uses the image's range, chroma
   location and matrix (BT.709 by default, also BT.601 and BT.2020).
   The mask uses the same `overlayShows` gate as the CPU blit (INV-8).
   Across tile edges each sample selects its source before interpolation.
+  In HDR (`p3HDR10`), the fragment shader decodes ST 2084 PQ into display-referred
+  linear EDR (`1.0` = 203-nit canonical SDR white, `10000 / 203` scale) before
+  any 4-tap downscale average, preserving highlights above `1.0` unclamped.
 - A dedicated queue acquires the `CAMetalLayer` drawable and encodes a
-  full-screen triangle. The main thread presents the completed drawable
+  full-screen triangle using a pipeline state cached per drawable pixel format:
+  - `sRGB8`: `.bgra8Unorm`, `CGColorSpace.sRGB`;
+  - `p3_8`: `.bgra8Unorm`, `CGColorSpace.displayP3`;
+  - `p3_10`: `.bgr10a2Unorm` on macOS (`.rgba16Float` on iPadOS, where
+    `CAMetalLayer` rejects `.bgr10a2Unorm`), `CGColorSpace.displayP3`;
+  - `p3HDR10`: `.rgba16Float`, `CGColorSpace.extendedLinearDisplayP3`,
+    `wantsExtendedDynamicRangeContent = true`, and
+    `CAEDRMetadata.hdr10(displayInfo: nil, contentInfo: nil, opticalOutputScale: 203)`.
+  The main thread presents the completed drawable
   only for the current grid generation. The single-flight gate prevents
   writes to the texture or mask while the GPU reads them. Neither main
   nor the engine waits for a drawable or GPU completion.
@@ -1727,10 +1809,16 @@ Explicit pause, lock, rebuild or teardown stops output immediately.
   native-size drawable, nearest at integer zoom and linear otherwise.
 - Standalone and manual presenters, unavailable Metal, and failed texture
   imports or draws use `SurfacePresenter`. Its two IOSurfaces form a flip
-  pool. The apply queue blits the union of the last two dirty drains
-  (buffer age), choosing canvas or overlay per tile. Main flips
-  `layer.contents`. Both the Metal layer and the IOSurfaces are tagged
-  sRGB (§3.2) for correct colour matching on wide-gamut displays.
+  pool (`'BGRA'` for 8-bit, `'l10r'` for 10-bit), tagged via
+  `kIOSurfaceColorSpace` (`sRGB`, `displayP3`, or `displayP3_PQ`). The apply
+  queue blits the union of the last two dirty drains (buffer age), choosing
+  canvas or overlay per tile. Main flips `layer.contents`.
+- **Screenshots (`ScreenFrame.image()`):** 8-bit frames export 8-bit `CGImage`
+  tagged sRGB or Display P3; 10-bit frames unpack `'l10r'` into 16-bit RGBA
+  (`displayP3` or `displayP3_PQ`) so full 10-bit wide-gamut and HDR precision
+  survives PNG export (`ImageEncoding` preserves 16-bit depth and color space
+  when resizing). `HostThumbnail` down-converts 16-bit images to 8-bit sRGB
+  JPEG for launcher cards and checks 10-bit channels in `isBlank`.
 
 **Cursor:** with the `cursor` cap, the pointer is a separate layer positioned
 from CURSOR_POS and drawn from CURSOR_IMAGE. It never touches the canvas.

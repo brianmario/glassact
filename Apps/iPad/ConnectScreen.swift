@@ -1,6 +1,7 @@
 import GlassActCore
 import GlassActSession
 import GlassActTransport
+import GlassActWire
 import SwiftUI
 
 /// Pick a Mac and connect. Nearby Macs (Bonjour) come first as large
@@ -381,8 +382,26 @@ private struct IPadHostEditorSheet: View {
                             Text(m.title).tag(m.rawValue)
                         }
                     }
+                    Picker("Color", selection: $settings.colorPreference) {
+                        ForEach(ColorPreference.allCases) { option in
+                            Text(option.title).tag(option.rawValue)
+                        }
+                    }
+                    if settings.colorPreference == ColorPreference.tenBit.rawValue && original.hostSupports10Bit == false {
+                        Text("This host did not offer 10-bit color on the last connection.")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    } else if settings.colorPreference == ColorPreference.hdr.rawValue && original.hostSupportsHDR == false {
+                        Text("This host did not offer HDR on the last connection (requires an HDR display on Apple silicon).")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
                     Toggle("Use AV1 Video", isOn: $settings.videoAV1)
-                    if settings.videoAV1 && original.hostSupportsAV1 == false {
+                    if settings.videoAV1 && settings.colorPreference != ColorPreference.automatic.rawValue {
+                        Text("10-bit and HDR use HEVC video; AV1 is disabled while active.")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    } else if settings.videoAV1 && original.hostSupportsAV1 == false {
                         Text("This host offered HEVC only on the last connection.")
                             .font(.footnote)
                             .foregroundStyle(.secondary)
@@ -693,11 +712,16 @@ struct SettingsSheet: View {
                         }
                         .pickerStyle(.segmented)
                     }
+                    Picker("Color", selection: $model.colorPreference) {
+                        ForEach(ColorPreference.allCases) { option in
+                            Text(option.title).tag(option)
+                        }
+                    }
                     Toggle("Use AV1 Video", isOn: $model.av1)
                 } header: {
-                    Text("On a Slow Network")
+                    Text("Picture & Slow Network")
                 } footer: {
-                    Text("Balanced keeps text crisp at fewer frames per second. Sharp Text also keeps moving content sharper when the network has room. Smooth Motion lets moving content soften so more frames get through. AV1 is experimental. "
+                    Text("Color automatically uses Display P3 on wide-gamut displays with no extra bandwidth; 10-bit Color and HDR use HEVC Main10 and more bandwidth (AV1 is off while active). Balanced keeps text crisp at fewer frames per second. Sharp Text also keeps moving content sharper when the network has room. Smooth Motion lets moving content soften so more frames get through. AV1 is experimental. "
                          // (with AV1 hardware, older Macs' AV1 decodes here too; without, only an up-to-date Mac's)
                          + (VTRegionDecoder.canDecodeAV1
                             ? "AV1 keeps text sharper than HEVC and needs a Mac with Apple silicon; from an up-to-date one, it also uses less bandwidth."

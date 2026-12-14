@@ -741,6 +741,18 @@ public final class HostEngine: @unchecked Sendable {
     /// Known before the geometry callback, so a requested virtual display
     /// can use the negotiated rate even on the first HELLO_OK.
     public private(set) var highRefreshNegotiated = false
+    /// Active pixel format and color space of frames fed into this engine (§3.2, §3.8).
+    public let colorMode: ColorMode
+    /// Color capability bits advertised on the initial pre-finalization `HELLO`
+    /// (`pixfmt = 1`). Once `geometryFinal` is set (or when 0), `colorMode.requiredCaps`
+    /// is advertised instead so `HELLO` unambiguously identifies the active color mode.
+    public var offeredColorCaps: UInt32 = 0
+    /// Highest color mode mutually supported by the Host's offer and the Viewer's `HELLO_OK`.
+    public private(set) var negotiatedColorMode: ColorMode
+    /// Fired on `encodeQueue` when a Viewer's `HELLO_OK` (`geoMode == none`) negotiates
+    /// a different `ColorMode` than this engine's active capture format. While set,
+    /// streaming is held until the app restarts capture and re-offers the final `HELLO`.
+    public var onColorModeRequested: ((ColorMode) -> Void)?
     package private(set) var negotiatedAudioCodecs: UInt32 = 0
     public var captureFramesPerSecond: Int {
         contentPaused ? 1 : (highRefreshNegotiated ? 120 : 60)
@@ -1014,6 +1026,7 @@ public final class HostEngine: @unchecked Sendable {
                 videoEncoderFactory: ((UInt8) -> any VideoRegionEncoder?)? = nil,
                 videoCodecPreference: [UInt8] = [VideoCodec.hevc],
                 videoAV1FromGlassAct: Bool = false,
+                colorMode: ColorMode = .sRGB8,
                 startFrameSeq: UInt32 = 1,
                 maxBatchDatagrams: Int = HostEngine.wireMaxBatchDatagrams,
                 clock: (@Sendable () -> UInt64)? = nil,
@@ -1022,6 +1035,8 @@ public final class HostEngine: @unchecked Sendable {
         self.maxBatchDatagrams = maxBatchDatagrams
         self.clock = clock
         self.encodeTimer = encodeTimer ?? clock
+        self.colorMode = colorMode
+        self.negotiatedColorMode = colorMode
         grid = TileGrid(width: width, height: height)
         nextFrameSeq = startFrameSeq == 0 ? 1 : startFrameSeq
         self.transport = transport
@@ -1118,6 +1133,12 @@ public final class HostEngine: @unchecked Sendable {
 
     // MARK: - Control plane
 
+    private var helloColorCaps: UInt32 {
+        (extraHelloCaps & WireCaps.geometryFinal != 0 || offeredColorCaps == 0)
+            ? colorMode.requiredCaps
+            : offeredColorCaps
+    }
+
     public func start(nowUS: UInt64) {
         guard state == .idle else { return }
         state = .helloSent
@@ -1125,8 +1146,9 @@ public final class HostEngine: @unchecked Sendable {
         sendControl(.hello(ver: WireVersion.current,
                            width: UInt16(grid.width), height: UInt16(grid.height),
                            tileSize: UInt8(TileGrid.tileSize),
-                           pixfmt: PixelFormat.bgra8sRGB,
-                           caps: extraHelloCaps | videoCaps | deliveryReportsCaps | WireCaps.smoothnessPreference))
+                           pixfmt: colorMode.pixelFormat,
+                           caps: (extraHelloCaps & ~WireCaps.colorAll) | helloColorCaps | videoCaps
+                               | deliveryReportsCaps | WireCaps.smoothnessPreference))
     }
 
     private enum DecodedControl {
@@ -1227,6 +1249,7 @@ public final class HostEngine: @unchecked Sendable {
                     return
                 }
                 highRefreshNegotiated = extraHelloCaps & caps & WireCaps.highRefresh != 0
+                negotiatedColorMode = ColorMode.negotiate(hostCaps: helloColorCaps, viewerCaps: caps)
                 if geoMode != GeometryMode.none {
                     // Geometry requested in the handshake: hold ALL pixel
                     // data (never enter .running), surface to the app — it
@@ -1242,19 +1265,26 @@ public final class HostEngine: @unchecked Sendable {
                     onResizeRequested?(Int(mode), Int(geoWidth), Int(geoHeight), Int(geoScale))
                     break
                 }
+                if negotiatedColorMode != colorMode, let onColorModeRequested {
+                    // Viewer requested a color upgrade without a geometry change:
+                    // hold pixel data until capture switches and re-offers HELLO.
+                    onColorModeRequested(negotiatedColorMode)
+                    break
+                }
                 if state == .helloSent {
                     state = .running
                     sessionOpen = true
                     negotiatedAudioCodecs = WireCaps.commonAudio(extraHelloCaps, caps) & WireCaps.audioCodecs
                     negotiatedVideoCodecs = videoEncoderFactory == nil ? []
                         : videoCodecPreference.filter {
-                            caps & WireCaps.viewerBits(forVideoCodec: $0, glassActAV1: videoAV1FromGlassAct) != 0
+                            (!colorMode.is10Bit || $0 != VideoCodec.av1)
+                                && caps & WireCaps.viewerBits(forVideoCodec: $0, glassActAV1: videoAV1FromGlassAct) != 0
                                 && !stalledVideoCodecs.contains($0)
                         }
                     videoNegotiated = !negotiatedVideoCodecs.isEmpty
                     cursorNegotiated = caps & WireCaps.cursor != 0
-                    reducedFramesNegotiated = videoAV1FromGlassAct && caps & WireCaps.videoReducedFrames != 0
-                    lossyTilesNegotiated = caps & WireCaps.lossyTiles != 0
+                    reducedFramesNegotiated = !colorMode.is10Bit && videoAV1FromGlassAct && caps & WireCaps.videoReducedFrames != 0
+                    lossyTilesNegotiated = !colorMode.is10Bit && caps & WireCaps.lossyTiles != 0
                     // The handshake round trip seeds SRTT so the first batch
                     // timeout and tile-governor start are already RTT-aware.
                     // (An arrival stamp can predate a re-offered HELLO's
@@ -2028,7 +2058,9 @@ public final class HostEngine: @unchecked Sendable {
         metalActiveBurst = false
         #endif
         let webpLimit = (settleDrain || metalActiveBurst) ? Self.webpTileLimitSettleCap : Self.webpTileLimit
-        let tryWebP = qualCount > 0 && qualCount <= webpLimit
+        // Packed 10-bit `RGB10A2` splits 10-bit channels across 8-bit byte boundaries;
+        // skip VP8L tile probes so `LZBITMAP` + `LZ4` + `DELTA` + `CACHE` run without wasted work.
+        let tryWebP = !colorMode.is10Bit && qualCount > 0 && qualCount <= webpLimit
         if qualCount > 0 {
             // Routing memory gate: even inside the global time budget, tiles
             // whose recent VP8L probes lost sit out until their backoff
@@ -2112,7 +2144,8 @@ public final class HostEngine: @unchecked Sendable {
                                     deltaBases: basesBuf,
                                     shadow: UnsafeRawBufferPointer(shadow), canvasWidth: grid.width,
                                     vp8lEffort: tileEffort(qualifiedTiles: qualCount),
-                                    lossyQuality: lossyTileQuality)
+                                    lossyQuality: lossyTileQuality,
+                                    allowVP8L: !colorMode.is10Bit)
                                 if qualCount >= 8 {
                                     DispatchQueue.concurrentPerform(iterations: encodeWorkers.count) { job.run($0) }
                                 } else {
@@ -2429,8 +2462,9 @@ public final class HostEngine: @unchecked Sendable {
         sendControl(.hello(ver: WireVersion.current,
                            width: UInt16(grid.width), height: UInt16(grid.height),
                            tileSize: UInt8(TileGrid.tileSize),
-                           pixfmt: PixelFormat.bgra8sRGB,
-                           caps: extraHelloCaps | videoCaps | deliveryReportsCaps | WireCaps.smoothnessPreference))
+                           pixfmt: colorMode.pixelFormat,
+                           caps: (extraHelloCaps & ~WireCaps.colorAll) | colorMode.requiredCaps | videoCaps
+                               | deliveryReportsCaps | WireCaps.smoothnessPreference))
     }
     private var deliveryReportsCaps: UInt32 { requestDeliveryReports ? WireCaps.deliveryReports : 0 }
 
@@ -2438,9 +2472,11 @@ public final class HostEngine: @unchecked Sendable {
     /// asked for (none without a factory — `GLASSACT_TILE_ONLY`, agents),
     /// and `videoAV1GlassAct` beside `videoAV1` when the AV1 is Glass Act's.
     private var videoCaps: UInt32 {
-        videoEncoderFactory == nil ? 0
-            : videoCodecPreference.reduce(0) { $0 | WireCaps.viewerBits(forVideoCodec: $1, glassActAV1: videoAV1FromGlassAct) }
-                | (videoAV1FromGlassAct ? WireCaps.videoReducedFrames : 0)
+        guard videoEncoderFactory != nil else { return 0 }
+        let codecs = colorMode.is10Bit ? videoCodecPreference.filter { $0 != VideoCodec.av1 } : videoCodecPreference
+        let av1Active = !colorMode.is10Bit && videoAV1FromGlassAct
+        return codecs.reduce(0) { $0 | WireCaps.viewerBits(forVideoCodec: $1, glassActAV1: av1Active) }
+            | (av1Active ? WireCaps.videoReducedFrames : 0)
     }
     /// Reduced frames (§4.6): the Viewer shows them and the AV1 is Glass Act's, so its regions may
     /// code video smaller than the region (`VideoRegionEncoder.setReducedFrames`).

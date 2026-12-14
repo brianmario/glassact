@@ -2,7 +2,9 @@
 // Modes: encode-only (ReplayEncode.swift) and the full faulted host→viewer
 // loop with the golden divergence check (ReplayLoop.swift).
 import Compression
+import Foundation
 import GlassActCodec
+import GlassActWire
 
 /// Flags that only mean something in `--mode loop`.
 private let loopOnlyFlags = ["drop", "dup", "reorder", "latency", "seed", "video", "golden", "av1-vbr", "av1-target-pct", "no-fresh-queue", "no-link-reports", "av1-qmax", "max-qp", "settle-s", "min-encoder-cap", "prefer-sharpness", "prefer-smoothness", "no-codec-upgrade",
@@ -17,6 +19,7 @@ let replayCommand = Command(
     flags: [
         .trace,
         .choice("mode", ["encode", "loop"], "encode-only or full loop (default encode)"),
+        .choice("color", ["srgb", "p3", "10bit", "hdr"], "color mode: srgb (default), p3 (8-bit P3), 10bit (RGB10A2 P3), hdr (RGB10A2 P3 PQ)"),
         .int("drop", "<pct>", 0...100, "loop: datagram drop % (default 0)"),
         .int("dup", "<pct>", 0...100, "loop: datagram duplicate % (default 0)"),
         .int("reorder", "<pct>", 0...100, "loop: datagram reorder % (default 0)"),
@@ -100,6 +103,52 @@ let replayCommand = Command(
     },
     run: cmdReplay
 )
+
+func benchColorMode(_ name: String?) -> ColorMode {
+    switch name {
+    case "p3": .p3_8
+    case "10bit": .p3_10
+    case "hdr": .p3HDR10
+    default: .sRGB8
+    }
+}
+
+private let sdr10LUT: [UInt32] = (0..<256).map { v in
+    UInt32((v << 2) | (v >> 6))
+}
+
+private let pq10LUT: [UInt32] = (0..<256).map { v in
+    // Map 8-bit sRGB code value to linear Display P3 (0...1), scale by 203 nits
+    // (1.0 SDR white = 203 nits, boosting top highlights above 0.94 up to ~600 nits
+    // so PQ HDR exercises bright EDR highlights > 1.0 as well as SDR UI), then ST 2084 PQ.
+    let s = Double(v) / 255.0
+    let lin = s <= 0.04045 ? (s / 12.92) : pow((s + 0.055) / 1.055, 2.4)
+    let boost = s > 0.94 ? 1.0 + ((s - 0.94) / 0.06) * 2.0 : 1.0
+    let y = min(1.0, max(0.0, lin * boost * 203.0 / 10_000.0))
+    let m1 = 2610.0 / 16384.0
+    let m2 = 2523.0 / 32.0
+    let c1 = 3424.0 / 4096.0
+    let c2 = 2413.0 / 128.0
+    let c3 = 2392.0 / 128.0
+    let ym1 = pow(y, m1)
+    let pq = pow((c1 + c2 * ym1) / (1.0 + c3 * ym1), m2)
+    return UInt32(min(1023, max(0, Int((pq * 1023.0).rounded()))))
+}
+
+/// In-place BGRA8 -> little-endian RGB10A2 ('l10r': A[31:30] R[29:20] G[19:10] B[9:0]).
+func convertBGRA8ToRGB10A2InPlace(_ buf: UnsafeMutableRawBufferPointer, hdrPQ: Bool) {
+    let lut = hdrPQ ? pq10LUT : sdr10LUT
+    let count = buf.count / 4
+    let bytes = buf.bindMemory(to: UInt8.self)
+    let words = buf.bindMemory(to: UInt32.self)
+    for i in 0..<count {
+        let o = i * 4
+        let b = lut[Int(bytes[o])]
+        let g = lut[Int(bytes[o + 1])]
+        let r = lut[Int(bytes[o + 2])]
+        words[i] = ((3 << 30) | (r << 20) | (g << 10) | b).littleEndian
+    }
+}
 
 func cmdReplay(_ opts: Options) throws {
     let trace = opts.required("trace")

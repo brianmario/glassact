@@ -39,14 +39,21 @@ public final class ViewerSession: @unchecked Sendable {
         /// name this computer. Empty = say nothing.
         public var deviceName: String
 
+        /// Requested color capability bits (`WireCaps.colorP3`, `color10Bit`,
+        /// `colorHDR`, §3.2 / §3.8). Default `0` (sRGB 8-bit) keeps headless
+        /// sessions and agents on classic 8-bit BGRA sRGB.
+        public var requestedColorCaps: UInt32
+
         public init(cursorMetadata: Bool = true, video: Bool = true, systemAudio: Bool = false,
                     videoDecoders: ViewerVideoDecoders = .videoToolbox(av1: false),
-                    deviceName: String = ViewerSession.computerName) {
+                    deviceName: String = ViewerSession.computerName,
+                    requestedColorCaps: UInt32 = 0) {
             self.cursorMetadata = cursorMetadata
             self.video = video
             self.systemAudio = systemAudio
             self.videoDecoders = videoDecoders
             self.deviceName = deviceName
+            self.requestedColorCaps = requestedColorCaps
         }
     }
 
@@ -101,6 +108,8 @@ public final class ViewerSession: @unchecked Sendable {
     public var onIncompatibleHost: ((_ hostVersion: UInt8) -> Void)?
     /// Main: in-session geometry change (the canvas was reconfigured).
     public var onGeometryChanged: ((_ width: Int, _ height: Int) -> Void)?
+    /// Main: negotiated color mode changed (on HELLO or in-session color fallback/upgrade).
+    public var onColorModeChanged: ((ColorMode) -> Void)?
     /// Main: pointer position (canvas pixels) and visibility, metadata mode.
     public var onCursorPos: ((_ x: Int, _ y: Int, _ visible: Bool) -> Void)?
     /// Main: pointer image and hotspot (image pixels), metadata mode.
@@ -177,6 +186,7 @@ public final class ViewerSession: @unchecked Sendable {
                               advertiseCursor: options.cursorMetadata,
                               advertiseLossyTiles: options.video)
         engine.deviceName = options.deviceName
+        engine.requestedColorCaps = options.requestedColorCaps
         if options.systemAudio { SystemAudioPlayer().attach(to: engine) }
     }
 
@@ -254,6 +264,9 @@ public final class ViewerSession: @unchecked Sendable {
         }
         engine.onGeometryChanged = { [weak self] w, h in
             DispatchQueue.main.async { self?.onGeometryChanged?(w, h) }
+        }
+        engine.onColorModeChanged = { [weak self] mode in
+            DispatchQueue.main.async { self?.onColorModeChanged?(mode) }
         }
         // Weak: the engine holds the transport, so strong captures here would
         // form an engine ↔ transport cycle that leaks a whole session (canvas,
@@ -520,6 +533,19 @@ public final class ViewerSession: @unchecked Sendable {
 
     public func hostSupportsAV1() -> Bool {
         queue.sync { engine.hostCaps & (WireCaps.videoAV1 | WireCaps.videoAV1GlassAct) != 0 }
+    }
+
+    public func hostSupports10Bit() -> Bool {
+        queue.sync { engine.hostOfferedColorCaps & (WireCaps.colorP3 | WireCaps.color10Bit) == (WireCaps.colorP3 | WireCaps.color10Bit) }
+    }
+
+    public func hostSupportsHDR() -> Bool {
+        queue.sync { engine.hostOfferedColorCaps & WireCaps.colorAll == WireCaps.colorAll }
+    }
+
+    /// The negotiated canvas color mode, synchronously.
+    public func configuredColorMode() -> ColorMode {
+        queue.sync { engine.colorMode }
     }
 
     /// The configured canvas grid, synchronously — waits for the apply

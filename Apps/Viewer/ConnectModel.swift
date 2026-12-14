@@ -343,7 +343,8 @@ final class ConnectModel {
 
     /// A session came up: record/deduplicate the host in `SavedHostStore` and keep legacy recents updated.
     @discardableResult
-    func noteConnected(fingerprint: String?, hostSupportsAV1: Bool? = nil) -> SavedHost? {
+    func noteConnected(fingerprint: String?, hostSupportsAV1: Bool? = nil,
+                       hostSupports10Bit: Bool? = nil, hostSupportsHDR: Bool? = nil) -> SavedHost? {
         let address = trimmedHost
         guard !address.isEmpty else { return nil }
         let dialPort = UInt16(port.trimmingCharacters(in: .whitespaces)) ?? HostEndpoint.defaultPort
@@ -363,7 +364,9 @@ final class ConnectModel {
             isLaptop: matchedNearby?.isLaptop,
             settings: activeSettings,
             updateSettings: persistActiveSettingsOnConnect,
-            hostSupportsAV1: hostSupportsAV1
+            hostSupportsAV1: hostSupportsAV1,
+            hostSupports10Bit: hostSupports10Bit,
+            hostSupportsHDR: hostSupportsHDR
         )
         persistActiveSettingsOnConnect = false
         if let saved {
@@ -414,6 +417,12 @@ final class ViewerSettings {
         didSet { UserDefaults.standard.set(videoAV1, forKey: Self.av1Key) }
     }
 
+    private static let colorKey = "glassact.viewer.colorPreference"
+    /// 0 = Automatic (Display P3), 1 = 10-bit Color, 2 = HDR (`ColorPreference.rawValue`).
+    var colorPreference: Int = UserDefaults.standard.integer(forKey: ViewerSettings.colorKey) {
+        didSet { UserDefaults.standard.set(colorPreference, forKey: Self.colorKey) }
+    }
+
     private static let fullScreenReshapeKey = "glassact.viewer.fullScreenReshapesHost"
     /// In full screen, ask the host to take this screen's shape (default for new connections).
     var fullScreenReshapesHost: Bool = UserDefaults.standard.bool(forKey: ViewerSettings.fullScreenReshapeKey) {
@@ -450,6 +459,7 @@ final class ViewerSettings {
             qualityFloor: qualityFloor,
             motionPreference: motionPreference,
             videoAV1: videoAV1,
+            colorPreference: colorPreference,
             fullScreenReshapesHost: fullScreenReshapesHost,
             sendSystemShortcuts: sendSystemShortcuts
         )

@@ -93,6 +93,10 @@ public final class ViewerEngine: @unchecked Sendable {
     /// Host caps from the last HELLO (e.g. WireCaps.windowList gates
     /// single-window mode on the viewer UI).
     public private(set) var hostCaps: UInt32 = 0
+    /// Cumulative color capability bits advertised by the host across HELLO offers
+    /// (pre-finalization HELLO advertises all host-supported tiers; finalized HELLO
+    /// carries only the active `ColorMode.requiredCaps`).
+    public private(set) var hostOfferedColorCaps: UInt32 = 0
     /// When the last RECEIVED report went (`WireCaps.deliveryReports`), and
     /// the byte count it carried.
     private var lastReceivedReportUS: UInt64 = 0
@@ -385,6 +389,17 @@ public final class ViewerEngine: @unchecked Sendable {
     /// sessions and unknown displays keep the legacy capture ceiling.
     public var requestHighRefresh = false
 
+    /// Color capability bits this Viewer requests (`ColorPreference.requestedCaps(...)`).
+    /// Zero by default (headless agents and legacy tests stay in sRGB 8-bit).
+    public var requestedColorCaps: UInt32 = 0
+
+    /// Active pixel format and color space of the current canvas (§3.2, §3.8).
+    public private(set) var colorMode: ColorMode = .sRGB8
+
+    /// Fired on `applyQueue` when the active color mode changes (at initial
+    /// handshake or on an in-session re-HELLO).
+    public var onColorModeChanged: ((ColorMode) -> Void)?
+
     /// Cursor as metadata: whether to advertise WireCaps.cursor. Client
     /// policy — metadata mode wins on pointer latency but can mis-report
     /// transient cursor shapes (drag badges); opting out keeps the host
@@ -474,6 +489,7 @@ public final class ViewerEngine: @unchecked Sendable {
             switch message {
             case let .hello(ver, width, height, tileSize, pixfmt, hostCaps):
                 self.hostCaps = hostCaps
+                hostOfferedColorCaps |= hostCaps & WireCaps.colorAll
                 milestones.hellos += 1
                 if milestones.firstHelloUS == 0 { milestones.firstHelloUS = max(nowUS, 1) }
                 // In-session geometry change (§4.10): a HELLO while already running
@@ -485,13 +501,14 @@ public final class ViewerEngine: @unchecked Sendable {
                 if state == .running {
                     guard WireVersion.isCompatible(ver),
                           tileSize == UInt8(TileGrid.tileSize),
-                          pixfmt == PixelFormat.bgra8sRGB,
+                          let resolvedColor = ColorMode.fromHello(pixfmt: pixfmt, hostCaps: hostCaps,
+                                                                  viewerRequestedCaps: requestedColorCaps),
                           width >= 1, height >= 1, width <= TileGrid.maxDimension, height <= TileGrid.maxDimension
                     else {
                         // Ignoring it would leave the host holding pixels for
                         // a HELLO_OK that never comes — a silent wedge. Fail
                         // loudly so the app reconnects.
-                        enterFailed("in-session HELLO rejected (\(width)×\(height), ver \(ver))")
+                        enterFailed("in-session HELLO rejected (\(width)×\(height), ver \(ver), pixfmt \(pixfmt))")
                         return
                     }
                     // Every in-session HELLO comes from a freshly built HostEngine
@@ -509,7 +526,9 @@ public final class ViewerEngine: @unchecked Sendable {
                         }
                     }
                     onAudioReset?()
-                    reconfigure(width: Int(width), height: Int(height))
+                    let previousColor = colorMode
+                    reconfigure(width: Int(width), height: Int(height), colorMode: resolvedColor)
+                    if resolvedColor != previousColor { onColorModeChanged?(resolvedColor) }
                     onGeometryChanged?(Int(width), Int(height))
                     // Accept unconditionally in-session (geoMode 0): window mode
                     // is host-authoritative — no geometry to negotiate.
@@ -560,12 +579,14 @@ public final class ViewerEngine: @unchecked Sendable {
                 if !WireVersion.isCompatible(ver) { onIncompatibleHost?(ver) }
                 guard WireVersion.isCompatible(ver),
                       tileSize == UInt8(TileGrid.tileSize),
-                      pixfmt == PixelFormat.bgra8sRGB,
+                      let resolvedColor = ColorMode.fromHello(pixfmt: pixfmt, hostCaps: hostCaps,
+                                                              viewerRequestedCaps: requestedColorCaps),
                       width >= 1, height >= 1, width <= TileGrid.maxDimension, height <= TileGrid.maxDimension // INV-6: bound canvas allocation
                 else {
-                    enterFailed("HELLO rejected (\(width)×\(height), ver \(ver))")
+                    enterFailed("HELLO rejected (\(width)×\(height), ver \(ver), pixfmt \(pixfmt))")
                     return
                 }
+                colorMode = resolvedColor
                 configure(width: Int(width), height: Int(height))
                 state = .running
                 milestones.runningUS = max(nowUS, 1)
@@ -574,6 +595,7 @@ public final class ViewerEngine: @unchecked Sendable {
                                       preferSharpness: policy.preferSharpness,
                                       preferSmoothness: policy.preferSmoothness)
                 }
+                onColorModeChanged?(resolvedColor)
                 onRunning?(hostCaps)
             case let .ping(nonce, tUS):
                 // Cross-machine clock offset estimate for glass-to-glass
@@ -722,7 +744,8 @@ public final class ViewerEngine: @unchecked Sendable {
     /// successful lossless application.
     private func applyKeyframe(seq: UInt32, x: Int, y: Int, w: Int, h: Int,
                                codec: UInt8, stripes: [[UInt8]]) {
-        guard let grid, let canvas else {
+        guard let grid, let canvas,
+              !(codec == KeyframeCodec.webpLossyStriped && colorMode.is10Bit) else {
             stats.keyframesDropped += 1
             return
         }
@@ -747,7 +770,8 @@ public final class ViewerEngine: @unchecked Sendable {
         // Act's by what they offered.
         guard let grid, videoCaps & WireCaps.viewerBits(forVideoCodec: codec, glassActAV1: true) != 0,
               video.start(region: region, generation: generation, x: x, y: y, w: w, h: h,
-                          codec: codec, config: config, grid: grid, native: nativeQueue != nil) else {
+                          codec: codec, config: config, grid: grid, native: nativeQueue != nil,
+                          colorMode: colorMode) else {
             stats.videoDropped += 1
             return
         }
@@ -898,7 +922,8 @@ public final class ViewerEngine: @unchecked Sendable {
     /// Engine-queue confined. Correctness rests on the host keeping
     /// nextFrameSeq monotonic across its rebuild: tileSeq resets to 0 here, so
     /// every new record (larger seq) wins, and the host re-sends every tile.
-    private func reconfigure(width: Int, height: Int) {
+    private func reconfigure(width: Int, height: Int, colorMode newColorMode: ColorMode) {
+        let oldColorMode = colorMode
         // Live video regions are old-canvas scoped — stop their decoders.
         video.stopAll()
         pendingDecode = nil
@@ -923,20 +948,36 @@ public final class ViewerEngine: @unchecked Sendable {
         overlay?.deallocate()
         overlay = nil
         keyframes.releaseScratch()
+        colorMode = newColorMode
         configure(width: width, height: height)
-        if let old, let oldGrid, let canvas, let grid {
+        if let old, let oldGrid, let canvas, let grid, oldColorMode.is10Bit == newColorMode.is10Bit {
             // Until the host's re-sent tiles land, show the old picture scaled
             // to the new size rather than black: on a thin link the re-send
             // takes seconds (auto-scale halves the capture mid-session). The
             // host rebuilt its engine and re-sends every tile, and nothing
             // references these pixels: DELTA checks the base's hash, the tile
             // cache is reset, and SCROLL needs acked tiles.
-            var src = vImage_Buffer(data: old.baseAddress!, height: vImagePixelCount(oldGrid.height),
-                                    width: vImagePixelCount(oldGrid.width), rowBytes: oldGrid.width * 4)
-            var dst = vImage_Buffer(data: canvas.baseAddress!, height: vImagePixelCount(grid.height),
-                                    width: vImagePixelCount(grid.width), rowBytes: grid.width * 4)
-            if vImageScale_ARGB8888(&src, &dst, nil, vImage_Flags(kvImageNoFlags)) == kvImageNoError {
+            if newColorMode.is10Bit {
+                // Packed 10-bit RGB10A2 cannot use 8-bit ARGB8888 interpolation.
+                let srcWords = old.bindMemory(to: UInt32.self)
+                let dstWords = canvas.bindMemory(to: UInt32.self)
+                for y in 0..<grid.height {
+                    let sy = y * oldGrid.height / grid.height
+                    let srcRow = sy * oldGrid.width
+                    let dstRow = y * grid.width
+                    for x in 0..<grid.width {
+                        dstWords[dstRow + x] = srcWords[srcRow + (x * oldGrid.width / grid.width)]
+                    }
+                }
                 for t in 0..<grid.count { dirty.mark(t) }
+            } else {
+                var src = vImage_Buffer(data: old.baseAddress!, height: vImagePixelCount(oldGrid.height),
+                                        width: vImagePixelCount(oldGrid.width), rowBytes: oldGrid.width * 4)
+                var dst = vImage_Buffer(data: canvas.baseAddress!, height: vImagePixelCount(grid.height),
+                                        width: vImagePixelCount(grid.width), rowBytes: grid.width * 4)
+                if vImageScale_ARGB8888(&src, &dst, nil, vImage_Flags(kvImageNoFlags)) == kvImageNoError {
+                    for t in 0..<grid.count { dirty.mark(t) }
+                }
             }
         }
         old?.deallocate()
@@ -1282,6 +1323,7 @@ public final class ViewerEngine: @unchecked Sendable {
         (advertiseCursor ? WireCaps.cursor : 0)
             | (advertiseLossyTiles ? WireCaps.lossyTiles : 0)
             | (requestHighRefresh ? hostCaps & WireCaps.highRefresh : 0)
+            | ColorMode.negotiate(hostCaps: hostCaps, viewerCaps: requestedColorCaps).requiredCaps
             | commonAudio
             | videoCaps
             | WireCaps.hostDisplaySize
@@ -1305,6 +1347,7 @@ public final class ViewerEngine: @unchecked Sendable {
         case Opcode.webpl:
             decoded = webp.decodeLossless(src: payload, width: width, height: height, dst: decodeScratch)
         case Opcode.webp:
+            guard !colorMode.is10Bit else { return nil }
             decoded = webp.decodeBGRA(src: payload, width: width, height: height, dst: decodeScratch)
         default:
             return nil
@@ -1460,7 +1503,7 @@ public final class ViewerEngine: @unchecked Sendable {
         guard let nativeFrame, !nativeCopied, let grid else { return true }
         ensureOverlay()
         guard let overlay else { return false }
-        nativeCopied = nativeFrame.copyBGRA(into: overlay, grid: grid)
+        nativeCopied = nativeFrame.copyPixels(into: overlay, grid: grid, colorMode: colorMode)
         return nativeCopied
     }
 

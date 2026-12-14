@@ -7,6 +7,7 @@
 // wrapper (ScoringDecoder) meet on the frame's bytes.
 import Foundation
 import GlassActCore
+import GlassActWire
 import QuartzCore
 
 final class ReplayVideoScore {
@@ -241,6 +242,10 @@ final class ScoringDecoder: VideoRegionDecoder {
 
     func start(codec: UInt8, config: [UInt8], width: Int, height: Int) -> Bool {
         inner.start(codec: codec, config: config, width: width, height: height)
+    }
+
+    func setColorMode(_ mode: ColorMode) {
+        inner.setColorMode(mode)
     }
 
     @discardableResult
