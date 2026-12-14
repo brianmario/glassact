@@ -31,10 +31,10 @@
 #![allow(clippy::too_many_arguments, clippy::needless_range_loop)]
 
 use crate::blockinfo::{mi_cols, mi_rows};
-use crate::dsp::RefPlane;
+use crate::dsp::{RefPlane, RefPlane16, Sample};
 use crate::entropy::FrameCdfs;
 use crate::postfilter::{
-    LF_ZERO, PF_BLK_INTER, PF_BLK_LF_ZERO, PfFrame, PfMaps, cdef_rect, deblock_rect, pf_skip_value,
+    LF_ZERO, PF_BLK_INTER, PF_BLK_LF_ZERO, PfFrame, PfMaps, cdef_rect_sample, deblock_rect_sample, pf_skip_value,
 };
 use crate::tables::LAST_FRAME;
 use crate::types::{CHROMA_444, ERR_INVALID, GOLDEN};
@@ -80,6 +80,8 @@ struct Geo {
     /// the chroma subsampling: 1 (4:2:0) or 0 (4:4:4)
     ss: i32,
     mono: bool,
+    /// bit depth: 8 or 10
+    bd: u8,
 }
 
 impl Geo {
@@ -104,6 +106,7 @@ impl Geo {
 struct Pic {
     geo: Geo,
     planes: [Vec<u8>; 3],
+    planes16: [Vec<u16>; 3],
     stride: [usize; 3],
     /// per 64x64 (raster): its samples' id (0: unknown); equal ids, equal samples over the decoded
     /// area
@@ -134,8 +137,15 @@ impl Pic {
             } else {
                 0
             };
-            self.planes[p].clear();
-            self.planes[p].resize(n, 0);
+            if geo.bd == 10 {
+                self.planes[p].clear();
+                self.planes16[p].clear();
+                self.planes16[p].resize(n, 0);
+            } else {
+                self.planes16[p].clear();
+                self.planes[p].clear();
+                self.planes[p].resize(n, 0);
+            }
         }
         self.ids.clear();
         self.ids.resize(uc * ur, 0);
@@ -146,6 +156,26 @@ impl Pic {
             let sub = self.geo.sub(p) as u32;
             RefPlane {
                 data: &self.planes[p],
+                stride: self.stride[p],
+                w: if p < self.geo.planes() {
+                    ((self.geo.w + sub) >> sub) as i32
+                } else {
+                    0
+                },
+                h: if p < self.geo.planes() {
+                    ((self.geo.h + sub) >> sub) as i32
+                } else {
+                    0
+                },
+            }
+        })
+    }
+
+    fn ref_planes16(&self) -> [RefPlane16<'_>; 3] {
+        core::array::from_fn(|p| {
+            let sub = self.geo.sub(p) as u32;
+            RefPlane16 {
+                data: &self.planes16[p],
                 stride: self.stride[p],
                 w: if p < self.geo.planes() {
                     ((self.geo.w + sub) >> sub) as i32
@@ -176,12 +206,17 @@ pub struct Picture<'a> {
     pub monochrome: bool,
     /// a key frame (or still picture)
     pub key: bool,
+    /// 8 or 10
+    pub bit_depth: u8,
     /// the sequence header's color_primaries, transfer_characteristics, matrix_coefficients and
     /// color_range
     pub colour: [u32; 4],
-    /// Y, U, V: row r of plane p at `planes[p][r * stride[p]..]`, `plane_w[p]` x `plane_h[p]`
-    /// samples (monochrome: the chroma planes are empty)
+    /// 8-bit Y, U, V: row r of plane p at `planes[p][r * stride[p]..]`, `plane_w[p]` x `plane_h[p]`
+    /// samples (empty when `bit_depth == 10` or for chroma of monochrome pictures)
     pub planes: [&'a [u8]; 3],
+    /// 10-bit Y, U, V (`bit_depth == 10`), same geometry and sample stride (`stride[p]` in u16
+    /// samples); empty when `bit_depth == 8`
+    pub planes16: [&'a [u16]; 3],
     pub stride: [usize; 3],
     pub plane_w: [u32; 3],
     pub plane_h: [u32; 3],
@@ -237,6 +272,7 @@ pub struct Decoder {
     elide: Vec<u8>,
     /// the frame-level planes the filters run on, and each 64x64's id there (0: filtered, unknown)
     s: [Vec<u8>; 3],
+    s16: [Vec<u16>; 3],
     s_ids: Vec<u64>,
     s_geo: Geo,
     saved: Mutex<(bool, Box<FrameCdfs>)>,
@@ -288,10 +324,250 @@ fn bands<T>(v: &mut [T], row: usize, rows: usize) -> impl Iterator<Item = &mut [
 
 /// Copies the `w` x `h` samples at (x, y) of `src` (stride `ss`) to (x, y - dy) of `dst` (stride
 /// `ds`).
-fn copy_rect(src: &[u8], ss: usize, dst: &mut [u8], ds: usize, x: usize, y: usize, dy: usize, w: usize, h: usize) {
+fn copy_rect<P: Copy>(src: &[P], ss: usize, dst: &mut [P], ds: usize, x: usize, y: usize, dy: usize, w: usize, h: usize) {
     for i in 0..h {
         dst[(y - dy + i) * ds + x..][..w].copy_from_slice(&src[(y + i) * ss + x..][..w]);
     }
+}
+
+trait DecSample: Sample {
+    fn tile_planes(t: &TileBufs) -> &[Vec<Self>; 3];
+    fn pic_planes(p: &Pic) -> &[Vec<Self>; 3];
+    fn pic_planes_mut(p: &mut Pic) -> &mut [Vec<Self>; 3];
+}
+
+impl DecSample for u8 {
+    fn tile_planes(t: &TileBufs) -> &[Vec<u8>; 3] {
+        &t.plane
+    }
+    fn pic_planes(p: &Pic) -> &[Vec<u8>; 3] {
+        &p.planes
+    }
+    fn pic_planes_mut(p: &mut Pic) -> &mut [Vec<u8>; 3] {
+        &mut p.planes
+    }
+}
+
+impl DecSample for u16 {
+    fn tile_planes(t: &TileBufs) -> &[Vec<u16>; 3] {
+        &t.plane16
+    }
+    fn pic_planes(p: &Pic) -> &[Vec<u16>; 3] {
+        &p.planes16
+    }
+    fn pic_planes_mut(p: &mut Pic) -> &mut [Vec<u16>; 3] {
+        &mut p.planes16
+    }
+}
+
+/// Post-filter (deblock + CDEF) and output-unit copy stage, generic over 8-bit (`u8`) and 10-bit (`u16`).
+#[allow(clippy::too_many_arguments)]
+fn finish_planes<P: DecSample>(
+    threads: usize,
+    geo: Geo,
+    tiles: &TileInfo,
+    tbufs: &[TileBufs],
+    unit_tc: &[u16],
+    band_tr: &[u16],
+    t_ids: &[u64],
+    kind: &[u8],
+    pf: &PfFrame,
+    m: &PfMaps,
+    deblock: bool,
+    cdef: bool,
+    n_filter: u32,
+    s_planes: &mut [Vec<P>; 3],
+    s_ids: &mut Vec<u64>,
+    s_geo: &mut Geo,
+    lastp: Option<&Pic>,
+    goldp: Option<&Pic>,
+    d: &mut Pic,
+) -> (f64, f64, u32) {
+    let (uc, ur) = geo.units();
+    let nunits = uc * ur;
+    let nplanes = geo.planes();
+    let plane_rows: [usize; 3] = core::array::from_fn(|p| (ur * 64) >> geo.sub(p));
+    let stride: [usize; 3] = d.stride;
+    let k_of = |x: isize, y: isize| -> u8 {
+        if x < 0 || y < 0 || x >= uc as isize || y >= ur as isize {
+            K_CLEAN
+        } else {
+            kind[y as usize * uc + x as usize] & !K_DIRTY
+        }
+    };
+    let t3 = Instant::now();
+    if n_filter > 0 {
+        if *s_geo != geo || s_ids.len() != nunits {
+            for p in 0..3 {
+                s_planes[p].clear();
+                s_planes[p].resize(if p < nplanes { stride[p] * plane_rows[p] } else { 0 }, P::default());
+            }
+            s_ids.clear();
+            s_ids.resize(nunits, 0);
+            *s_geo = geo;
+        }
+        {
+            let [s0, s1, s2] = s_planes;
+            let rows: [usize; 3] = core::array::from_fn(|p| 64 >> geo.sub(p));
+            let items = bands(s0, stride[0], rows[0])
+                .zip(bands(s1, stride[1].max(1), rows[1]).chain(std::iter::repeat_with(|| &mut [][..])))
+                .zip(bands(s2, stride[2].max(1), rows[2]).chain(std::iter::repeat_with(|| &mut [][..])))
+                .zip(bands(s_ids, uc, 1));
+            par(threads, ur, items, |uy, (((a, b), c), sids)| {
+                let band: [&mut [P]; 3] = [a, b, c];
+                let t_row = band_tr[uy] as usize;
+                for ux in 0..uc {
+                    let k = k_of(ux as isize, uy as isize);
+                    let need = k == K_FILTER
+                        || (cdef
+                            && (-1..=1)
+                                .any(|dy| (-1..=1).any(|dx| k_of(ux as isize + dx, uy as isize + dy) == K_FILTER)));
+                    let u = uy * uc + ux;
+                    if !need || (k != K_FILTER && sids[ux] == t_ids[u]) {
+                        continue;
+                    }
+                    let t = &tbufs[t_row * tiles.cols as usize + unit_tc[ux] as usize];
+                    let tp = P::tile_planes(t);
+                    for p in 0..nplanes {
+                        let sub = geo.sub(p) as usize;
+                        let (n, ts) = (64 >> sub, t.stride[p]);
+                        let (tx, ty) = (
+                            (ux * 64 - t.c0 as usize * 4) >> sub,
+                            (uy * 64 - t.r0 as usize * 4) >> sub,
+                        );
+                        for i in 0..n {
+                            band[p][i * stride[p] + ((ux * 64) >> sub)..][..n]
+                                .copy_from_slice(&tp[p][(ty + i) * ts + tx..][..n]);
+                        }
+                    }
+                    sids[ux] = if k == K_FILTER { 0 } else { t_ids[u] };
+                }
+            });
+        }
+        if deblock {
+            for pass in 0..2 {
+                for phase in 0..1 + pass {
+                    let [s0, s1, s2] = s_planes;
+                    let mut rest: [&mut [P]; 3] = [s0, s1, s2];
+                    let mut at = [0usize; 3];
+                    let mut uys = (phase..ur).step_by(1 + pass);
+                    let items = std::iter::from_fn(move || {
+                        let uy = uys.next()?;
+                        let mut e: [(&mut [P], usize); 3] = Default::default();
+                        for pl in 0..nplanes {
+                            let rows = 64 >> geo.sub(pl);
+                            let y0 = (uy * rows).saturating_sub(8 * pass);
+                            let y1 = ((uy + 1) * rows).min(plane_rows[pl]);
+                            let r = core::mem::take(&mut rest[pl]);
+                            let (_, r) = r.split_at_mut((y0 - at[pl]) * stride[pl]);
+                            let (band, r) = r.split_at_mut((y1 - y0) * stride[pl]);
+                            rest[pl] = r;
+                            at[pl] = y1;
+                            e[pl] = (band, y0);
+                        }
+                        Some((uy, e))
+                    });
+                    let n = (ur - phase).div_ceil(1 + pass);
+                    par(threads, n, items, |_, (uy, mut e)| {
+                        for ux in 0..uc {
+                            if k_of(ux as isize, uy as isize) != K_FILTER {
+                                continue;
+                            }
+                            let rows = (16 * uy as i32, 16 * uy as i32 + 16);
+                            let cols = (16 * ux as i32, 16 * ux as i32 + 16);
+                            for (pl, (band, y0)) in e.iter_mut().enumerate().take(nplanes) {
+                                deblock_rect_sample(pf, m, pl, pass, band, *y0, stride[pl], rows, cols);
+                            }
+                        }
+                    });
+                }
+            }
+        }
+    }
+    let ms_filters = ms(t3);
+
+    let t4 = Instant::now();
+    let n_written = {
+        let src: [&[P]; 3] = [&s_planes[0], &s_planes[1], &s_planes[2]];
+        let [d0, d1, d2] = P::pic_planes_mut(d);
+        let rows: [usize; 3] = core::array::from_fn(|p| 64 >> geo.sub(p));
+        let items = bands(d0, stride[0], rows[0])
+            .zip(bands(d1, stride[1].max(1), rows[1]).chain(std::iter::repeat_with(|| &mut [][..])))
+            .zip(bands(d2, stride[2].max(1), rows[2]).chain(std::iter::repeat_with(|| &mut [][..])));
+        let written = AtomicUsize::new(0);
+        par(threads, ur, items, |uy, ((a, b), c)| {
+            let mut band: [&mut [P]; 3] = [a, b, c];
+            let t_row = band_tr[uy] as usize;
+            let mut nw = 0;
+            for ux in 0..uc {
+                let k = kind[uy * uc + ux];
+                if k & K_DIRTY == 0 {
+                    continue;
+                }
+                nw += 1;
+                match k & !K_DIRTY {
+                    K_FILTER if cdef => {
+                        let (r, c) = (16 * uy as i32, 16 * ux as i32);
+                        cdef_rect_sample(pf, m, &src, &stride, &mut band, &stride, r, (r, r + 16), (c, c + 16));
+                    }
+                    K_FILTER => {
+                        for p in 0..nplanes {
+                            let (n, sub) = (rows[p], geo.sub(p) as usize);
+                            copy_rect(
+                                src[p],
+                                stride[p],
+                                band[p],
+                                stride[p],
+                                (ux * 64) >> sub,
+                                uy * n,
+                                uy * n,
+                                n,
+                                n,
+                            );
+                        }
+                    }
+                    K_CLEAN => {
+                        let t = &tbufs[t_row * tiles.cols as usize + unit_tc[ux] as usize];
+                        let tp = P::tile_planes(t);
+                        for p in 0..nplanes {
+                            let (n, sub) = (rows[p], geo.sub(p) as usize);
+                            let (tx, ty) = (
+                                (ux * 64 - t.c0 as usize * 4) >> sub,
+                                (uy * 64 - t.r0 as usize * 4) >> sub,
+                            );
+                            for i in 0..n {
+                                band[p][i * stride[p] + ((ux * 64) >> sub)..][..n]
+                                    .copy_from_slice(&tp[p][(ty + i) * t.stride[p] + tx..][..n]);
+                            }
+                        }
+                    }
+                    k => {
+                        let r = if k == K_COPY_GOLDEN { goldp } else { lastp };
+                        if let Some(r) = r {
+                            let rp = P::pic_planes(r);
+                            for p in 0..nplanes {
+                                let (n, sub) = (rows[p], geo.sub(p) as usize);
+                                copy_rect(
+                                    &rp[p],
+                                    stride[p],
+                                    band[p],
+                                    stride[p],
+                                    (ux * 64) >> sub,
+                                    uy * n,
+                                    uy * n,
+                                    n,
+                                    n,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            written.fetch_add(nw, Ordering::Relaxed);
+        });
+        written.into_inner() as u32
+    };
+    (ms_filters, ms(t4), n_written)
 }
 
 impl Decoder {
@@ -333,6 +609,7 @@ impl Decoder {
             summ: Vec::new(),
             elide: Vec::new(),
             s: Default::default(),
+            s16: Default::default(),
             s_ids: Vec::new(),
             s_geo: Geo::default(),
             saved: Mutex::new((false, Box::new(FrameCdfs::new(0)))),
@@ -399,8 +676,10 @@ impl Decoder {
             },
             monochrome: g.mono,
             key: p.key,
+            bit_depth: g.bd,
             colour: p.colour,
-            planes: core::array::from_fn(|k| if k < nplanes { &p.planes[k][..] } else { &[] }),
+            planes: core::array::from_fn(|k| if g.bd == 8 && k < nplanes { &p.planes[k][..] } else { &[] }),
+            planes16: core::array::from_fn(|k| if g.bd == 10 && k < nplanes { &p.planes16[k][..] } else { &[] }),
             stride: core::array::from_fn(|k| if k < nplanes { p.stride[k] } else { 0 }),
             plane_w: core::array::from_fn(|k| {
                 if k < nplanes {
@@ -558,6 +837,7 @@ impl Decoder {
             h: fp.height,
             ss: crate::blockinfo::chroma_ss(&fp),
             mono: fp.monochrome != 0,
+            bd: sq.bit_depth,
         };
         let inter = hdr.inter;
         // the references: LAST_FRAME's slot, GOLDEN_FRAME's (its own, or LAST_FRAME's)
@@ -636,7 +916,6 @@ impl Decoder {
         let (mi_c, mi_r) = (mi_cols(fp.width as i32), mi_rows(fp.height as i32));
         let (uc, ur) = geo.units();
         let nunits = uc * ur;
-        let nplanes = geo.planes();
         let tiles: TileInfo = hdr.tiles;
         let ntiles = (tiles.cols * tiles.rows) as usize;
         tile_spans(hdr, p, &mut self.spans).map_err(|e| *e)?;
@@ -679,8 +958,11 @@ impl Decoder {
                 .unwrap_or(0) as u16
         }));
 
-        let refs = lastp.map(|l| l.ref_planes());
-        let refs_golden = goldp.map(|g| g.ref_planes());
+        let (refs, refs_golden, refs16, refs_golden16) = if geo.bd == 10 {
+            (None, None, lastp.map(|l| l.ref_planes16()), goldp.map(|g| g.ref_planes16()))
+        } else {
+            (lastp.map(|l| l.ref_planes()), goldp.map(|g| g.ref_planes()), None, None)
+        };
         let cdfs_in = if fp.cdf_from_ref != 0 {
             match lastp.and_then(|l| l.cdfs.as_deref()) {
                 Some(c) => Some(c),
@@ -698,6 +980,7 @@ impl Decoder {
             mi_rows: mi_r,
             mono,
             ss: geo.ss,
+            bd: geo.bd as i32,
             sb_cols: (mi_c + 15) >> 4,
             sb_rows: (mi_r + 15) >> 4,
             tiles,
@@ -718,6 +1001,8 @@ impl Decoder {
             intrabc: fp.allow_intrabc != 0,
             refs,
             refs_golden,
+            refs16,
+            refs_golden16,
             cdfs_in,
             cdfs_out: hdr.end_update.then_some(&self.saved),
             context_tile: hdr.context_tile,
@@ -928,195 +1213,56 @@ impl Decoder {
         };
         let ms_maps = ms(t2);
 
-        // ---- the filtered units: the tile planes into the frame-level planes, deblocked ----
-        let t3 = Instant::now();
+        // ---- the filtered units & output picture ----
         let m = PfMaps {
             skip: &self.pf_skip,
             lf_tx: [&self.lf_tx[0], &self.lf_tx[1], &self.lf_tx[2]],
             cdef_idx: &self.cdef_idx,
         };
-        let plane_rows: [usize; 3] = core::array::from_fn(|p| (ur * 64) >> geo.sub(p));
-        let stride: [usize; 3] = d.stride;
-        if n_filter > 0 {
-            if self.s_geo != geo || self.s_ids.len() != nunits {
-                for p in 0..3 {
-                    self.s[p].clear();
-                    self.s[p].resize(if p < nplanes { stride[p] * plane_rows[p] } else { 0 }, 0);
-                }
-                self.s_ids.clear();
-                self.s_ids.resize(nunits, 0);
-                self.s_geo = geo;
-            }
-            let kind = &self.kind;
-            let k_of = |x: isize, y: isize| -> u8 {
-                if x < 0 || y < 0 || x >= uc as isize || y >= ur as isize {
-                    K_CLEAN
-                } else {
-                    kind[y as usize * uc + x as usize] & !K_DIRTY
-                }
-            };
-            let (tbufs, unit_tc, band_tr, t_ids) = (&self.tiles[..ntiles], &self.unit_tc, &self.band_tr, &self.t_ids);
-            {
-                let [s0, s1, s2] = &mut self.s;
-                let rows: [usize; 3] = core::array::from_fn(|p| 64 >> geo.sub(p));
-                let items = bands(s0, stride[0], rows[0])
-                    .zip(bands(s1, stride[1].max(1), rows[1]).chain(std::iter::repeat_with(|| &mut [][..])))
-                    .zip(bands(s2, stride[2].max(1), rows[2]).chain(std::iter::repeat_with(|| &mut [][..])))
-                    .zip(bands(&mut self.s_ids, uc, 1));
-                par(threads, ur, items, |uy, (((a, b), c), sids)| {
-                    let band: [&mut [u8]; 3] = [a, b, c];
-                    let t_row = band_tr[uy] as usize;
-                    for ux in 0..uc {
-                        let k = k_of(ux as isize, uy as isize);
-                        let need = k == K_FILTER
-                            || (cdef
-                                && (-1..=1)
-                                    .any(|dy| (-1..=1).any(|dx| k_of(ux as isize + dx, uy as isize + dy) == K_FILTER)));
-                        let u = uy * uc + ux;
-                        if !need || (k != K_FILTER && sids[ux] == t_ids[u]) {
-                            continue;
-                        }
-                        let t = &tbufs[t_row * tiles.cols as usize + unit_tc[ux] as usize];
-                        for p in 0..nplanes {
-                            let sub = geo.sub(p) as usize;
-                            let (n, ts) = (64 >> sub, t.stride[p]);
-                            let (tx, ty) = (
-                                (ux * 64 - t.c0 as usize * 4) >> sub,
-                                (uy * 64 - t.r0 as usize * 4) >> sub,
-                            );
-                            for i in 0..n {
-                                band[p][i * stride[p] + ((ux * 64) >> sub)..][..n]
-                                    .copy_from_slice(&t.plane[p][(ty + i) * ts + tx..][..n]);
-                            }
-                        }
-                        sids[ux] = if k == K_FILTER { 0 } else { t_ids[u] };
-                    }
-                });
-            }
-            if deblock {
-                // pass 0 by bands; pass 1 by every other band, each with the 8 rows above it
-                for pass in 0..2 {
-                    for phase in 0..1 + pass {
-                        let [s0, s1, s2] = &mut self.s;
-                        // the bands of this phase, each split off the rest as it's taken
-                        let mut rest: [&mut [u8]; 3] = [s0, s1, s2];
-                        let mut at = [0usize; 3];
-                        let mut uys = (phase..ur).step_by(1 + pass);
-                        let items = std::iter::from_fn(move || {
-                            let uy = uys.next()?;
-                            let mut e: [(&mut [u8], usize); 3] = Default::default();
-                            for pl in 0..nplanes {
-                                let rows = 64 >> geo.sub(pl);
-                                let y0 = (uy * rows).saturating_sub(8 * pass);
-                                let y1 = ((uy + 1) * rows).min(plane_rows[pl]);
-                                let r = core::mem::take(&mut rest[pl]);
-                                let (_, r) = r.split_at_mut((y0 - at[pl]) * stride[pl]);
-                                let (band, r) = r.split_at_mut((y1 - y0) * stride[pl]);
-                                rest[pl] = r;
-                                at[pl] = y1;
-                                e[pl] = (band, y0);
-                            }
-                            Some((uy, e))
-                        });
-                        let n = (ur - phase).div_ceil(1 + pass);
-                        par(threads, n, items, |_, (uy, mut e)| {
-                            for ux in 0..uc {
-                                if k_of(ux as isize, uy as isize) != K_FILTER {
-                                    continue;
-                                }
-                                let rows = (16 * uy as i32, 16 * uy as i32 + 16);
-                                let cols = (16 * ux as i32, 16 * ux as i32 + 16);
-                                for (pl, (band, y0)) in e.iter_mut().enumerate().take(nplanes) {
-                                    deblock_rect(&pf, &m, pl, pass, band, *y0, stride[pl], rows, cols);
-                                }
-                            }
-                        });
-                    }
-                }
-            }
-        }
-        let ms_filters = ms(t3);
-
-        // ---- the output picture: filtered units through CDEF, copies where it differs ----
-        let t4 = Instant::now();
-        let n_written = {
-            let (tbufs, unit_tc, band_tr, kind) = (&self.tiles[..ntiles], &self.unit_tc, &self.band_tr, &self.kind);
-            let src: [&[u8]; 3] = [&self.s[0], &self.s[1], &self.s[2]];
-            let [d0, d1, d2] = &mut d.planes;
-            let rows: [usize; 3] = core::array::from_fn(|p| 64 >> geo.sub(p));
-            let items = bands(d0, stride[0], rows[0])
-                .zip(bands(d1, stride[1].max(1), rows[1]).chain(std::iter::repeat_with(|| &mut [][..])))
-                .zip(bands(d2, stride[2].max(1), rows[2]).chain(std::iter::repeat_with(|| &mut [][..])));
-            let written = AtomicUsize::new(0);
-            par(threads, ur, items, |uy, ((a, b), c)| {
-                let mut band: [&mut [u8]; 3] = [a, b, c];
-                let t_row = band_tr[uy] as usize;
-                let mut nw = 0;
-                for ux in 0..uc {
-                    let k = kind[uy * uc + ux];
-                    if k & K_DIRTY == 0 {
-                        continue;
-                    }
-                    nw += 1;
-                    match k & !K_DIRTY {
-                        K_FILTER if cdef => {
-                            let (r, c) = (16 * uy as i32, 16 * ux as i32);
-                            cdef_rect(&pf, &m, &src, &stride, &mut band, &stride, r, (r, r + 16), (c, c + 16));
-                        }
-                        K_FILTER => {
-                            for p in 0..nplanes {
-                                let (n, sub) = (rows[p], geo.sub(p) as usize);
-                                copy_rect(
-                                    src[p],
-                                    stride[p],
-                                    band[p],
-                                    stride[p],
-                                    (ux * 64) >> sub,
-                                    uy * n,
-                                    uy * n,
-                                    n,
-                                    n,
-                                );
-                            }
-                        }
-                        K_CLEAN => {
-                            let t = &tbufs[t_row * tiles.cols as usize + unit_tc[ux] as usize];
-                            for p in 0..nplanes {
-                                let (n, sub) = (rows[p], geo.sub(p) as usize);
-                                let (tx, ty) = (
-                                    (ux * 64 - t.c0 as usize * 4) >> sub,
-                                    (uy * 64 - t.r0 as usize * 4) >> sub,
-                                );
-                                for i in 0..n {
-                                    band[p][i * stride[p] + ((ux * 64) >> sub)..][..n]
-                                        .copy_from_slice(&t.plane[p][(ty + i) * t.stride[p] + tx..][..n]);
-                                }
-                            }
-                        }
-                        k => {
-                            let r = if k == K_COPY_GOLDEN { goldp } else { lastp };
-                            if let Some(r) = r {
-                                for p in 0..nplanes {
-                                    let (n, sub) = (rows[p], geo.sub(p) as usize);
-                                    copy_rect(
-                                        &r.planes[p],
-                                        stride[p],
-                                        band[p],
-                                        stride[p],
-                                        (ux * 64) >> sub,
-                                        uy * n,
-                                        uy * n,
-                                        n,
-                                        n,
-                                    );
-                                }
-                            }
-                        }
-                    }
-                }
-                written.fetch_add(nw, Ordering::Relaxed);
-            });
-            written.into_inner() as u32
+        let (ms_filters, ms_output, n_written) = if geo.bd == 10 {
+            finish_planes::<u16>(
+                threads,
+                geo,
+                &tiles,
+                &self.tiles[..ntiles],
+                &self.unit_tc,
+                &self.band_tr,
+                &self.t_ids,
+                &self.kind,
+                &pf,
+                &m,
+                deblock,
+                cdef,
+                n_filter,
+                &mut self.s16,
+                &mut self.s_ids,
+                &mut self.s_geo,
+                lastp,
+                goldp,
+                d,
+            )
+        } else {
+            finish_planes::<u8>(
+                threads,
+                geo,
+                &tiles,
+                &self.tiles[..ntiles],
+                &self.unit_tc,
+                &self.band_tr,
+                &self.t_ids,
+                &self.kind,
+                &pf,
+                &m,
+                deblock,
+                cdef,
+                n_filter,
+                &mut self.s,
+                &mut self.s_ids,
+                &mut self.s_geo,
+                lastp,
+                goldp,
+                d,
+            )
         };
         // the saved CDFs: the context tile's, or (no frame-end update) the ones it started from
         let cdfs = d.cdfs.get_or_insert_with(|| Box::new(FrameCdfs::new(0)));
@@ -1133,7 +1279,6 @@ impl Decoder {
         d.render = hdr.render;
         d.colour = sq.colour;
         self.t_key = Some(key);
-        let ms_output = ms(t4);
         self.stats = Stats {
             tiles: ntiles as u32,
             tile_threads: nw as u32,

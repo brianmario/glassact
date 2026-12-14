@@ -15,6 +15,9 @@
 #include "av1g/blockinfo.h"
 #include "av1g/postfilter.h"
 
+static_assert(sizeof(av1g_pf_frame) == 280, "av1g_pf_frame must match Rust GpuPfFrame (280 bytes)");
+static_assert(__builtin_offsetof(av1g_pf_frame, bitDepth) == 276, "av1g_pf_frame.bitDepth offset mismatch");
+
 // lfZero: per block, av1g_pf_mark_block_flags' flags: AV1G_PF_BLK_LF_ZERO (1) where its loop filter
 // level is 0 (an inter block with fp.lf_inter_off), AV1G_PF_BLK_INTER (2) for an inter block (with
 // 128x128 superblocks a skipped one larger than 64x64 has unfiltered tx edges inside)
@@ -35,6 +38,14 @@ kernel void p_deblock(constant av1g_pf_frame &f [[buffer(0)]], constant int32_t 
     av1g_lf_edge(&f, plane, pass, row << sub, col << sub);
 }
 
+kernel void p_deblock_16(constant av1g_pf_frame &f [[buffer(0)]], constant int32_t &pass [[buffer(2)]],
+                         uint3 g [[thread_position_in_grid]]) {
+    const int plane = (int)g.z, sub = av1g_pf_sub(&f, plane);
+    const int col = (int)g.x, row = (int)g.y;
+    if (col >= (f.MiCols >> sub) || row >= (f.MiRows >> sub)) return;
+    av1g_lf_edge_t<uint16_t, 10>(&f, plane, pass, row << sub, col << sub);
+}
+
 kernel void p_cdef_dir(constant av1g_pf_frame &f [[buffer(0)]], uint2 g [[thread_position_in_grid]]) {
     const int bx = (int)g.x, by = (int)g.y;
     const int n8c = f.MiCols >> 1;
@@ -45,26 +56,37 @@ kernel void p_cdef_dir(constant av1g_pf_frame &f [[buffer(0)]], uint2 g [[thread
     f.cdefDirVar[by * n8c + bx] = (var << 3) | yDir;
 }
 
+kernel void p_cdef_dir_16(constant av1g_pf_frame &f [[buffer(0)]], uint2 g [[thread_position_in_grid]]) {
+    const int bx = (int)g.x, by = (int)g.y;
+    const int n8c = f.MiCols >> 1;
+    if (bx >= n8c || by >= (f.MiRows >> 1)) return;
+    int yDir = 0, var = 0;
+    if (av1g_cdef_active_idx(&f, by * 2, bx * 2) >= 0)
+        av1g_cdef_direction_t<10>(((device const uint16_t *)f.plane[0]) + (by * 8) * f.stride[0] + bx * 8, f.stride[0], &yDir, &var);
+    f.cdefDirVar[by * n8c + bx] = (var << 3) | yDir;
+}
+
 // CDEF over the n samples of the 4-wide block at (bx, by) of a plane, all in one 8x8, whose
 // parameters are read once (a block CDEF leaves alone has strengths of 0: its samples as they are)
-static inline void pf_cdef_block(constant av1g_pf_frame &f, device uint8_t *out, int plane, int bx, int by, int n) {
+template <typename Sample, int BD>
+static inline void pf_cdef_block_t(constant av1g_pf_frame &f, device Sample *out, int plane, int bx, int by, int n) {
     const int sub = av1g_pf_sub(&f, plane);
     const int r = ((by << sub) >> 3) * 2, c = ((bx << sub) >> 3) * 2;
     const int idx = av1g_cdef_active_idx(&f, r, c);
-    device const uint8_t *src = f.plane[plane];
+    device const Sample *src = (device const Sample *)f.plane[plane];
     const int ss = f.stride[plane];
     int pri = 0, sec = 0, dir = 0;
     if (idx >= 0) {
         const int dv = f.cdefDirVar[(r >> 1) * (f.MiCols >> 1) + (c >> 1)];
-        const av1g_cdef_blk b = av1g_cdef_params(&f, idx, dv & 7, dv >> 3);
+        const av1g_cdef_blk b = av1g_cdef_params_t<BD>(&f, idx, dv & 7, dv >> 3);
         pri = plane ? b.uvPri : b.yPri;
         sec = plane ? b.uvSec : b.ySec;
         dir = plane ? b.uvDir : b.yDir;
     }
-    const int damping = plane ? f.cdefDamping - 1 : f.cdefDamping;
+    const int damping = f.cdefDamping + (BD - 8) - (plane ? 1 : 0);
     for (int i = 0; i < n; i++) {
         const int x = bx + (i & 3), y = by + (i >> 2);
-        out[y * ss + x] = (uint8_t)av1g_cdef_pixel(&f, src, ss, plane, x, y, pri, sec, damping, dir);
+        out[y * ss + x] = (Sample)av1g_cdef_pixel_t<BD>(&f, src, ss, plane, x, y, pri, sec, damping, dir);
     }
 }
 
@@ -79,11 +101,26 @@ kernel void p_cdef(constant av1g_pf_frame &f [[buffer(0)]], device uint8_t *outY
     int gx = (int)g.x;
     if (gx >= f.MiCols || (int)g.y >= f.MiRows) return;
     if (g.z == 0 || f.chroma444) {
-        pf_cdef_block(f, g.z == 0 ? outY : g.z == 1 ? outU : outV, (int)g.z, gx * 4, (int)g.y * 4, 16);
+        pf_cdef_block_t<uint8_t, 8>(f, g.z == 0 ? outY : g.z == 1 ? outU : outV, (int)g.z, gx * 4, (int)g.y * 4, 16);
     } else {
         const int plane = gx < nu ? 1 : 2;
         if (plane == 2) gx -= nu;
-        pf_cdef_block(f, plane == 1 ? outU : outV, plane, gx * 4, (int)g.y * 2, 8);
+        pf_cdef_block_t<uint8_t, 8>(f, plane == 1 ? outU : outV, plane, gx * 4, (int)g.y * 2, 8);
+    }
+}
+
+kernel void p_cdef_16(constant av1g_pf_frame &f [[buffer(0)]], device uint16_t *outY [[buffer(3)]],
+                      device uint16_t *outU [[buffer(4)]], device uint16_t *outV [[buffer(5)]],
+                      uint3 g [[thread_position_in_grid]]) {
+    const int nu = f.MiCols >> 1;
+    int gx = (int)g.x;
+    if (gx >= f.MiCols || (int)g.y >= f.MiRows) return;
+    if (g.z == 0 || f.chroma444) {
+        pf_cdef_block_t<uint16_t, 10>(f, g.z == 0 ? outY : g.z == 1 ? outU : outV, (int)g.z, gx * 4, (int)g.y * 4, 16);
+    } else {
+        const int plane = gx < nu ? 1 : 2;
+        if (plane == 2) gx -= nu;
+        pf_cdef_block_t<uint16_t, 10>(f, plane == 1 ? outU : outV, plane, gx * 4, (int)g.y * 2, 8);
     }
 }
 
@@ -117,15 +154,17 @@ struct LfTaps {
 };
 
 // inside: the sample is two or more from every edge of the frame, so every tap is in it
-static inline int lf_tap(device const uint8_t *src, int stride, int x, int y, int dy, int dx, int sub, int MiRows, int MiCols,
+template <typename Sample>
+static inline int lf_tap(device const Sample *src, int stride, int x, int y, int dy, int dx, int sub, int MiRows, int MiCols,
                          bool inside) {
     const int yy = y + dy, xx = x + dx;
-    if (inside) return src[yy * stride + xx];
+    if (inside) return (int)src[yy * stride + xx];
     if (yy < 0 || xx < 0 || ((yy << sub) >> 2) >= MiRows || ((xx << sub) >> 2) >= MiCols) return -1;
-    return src[yy * stride + xx];
+    return (int)src[yy * stride + xx];
 }
 
-static inline void lf_gather(thread LfTaps &t, device const uint8_t *src, int stride, int x, int y, int dir, int sub,
+template <typename Sample>
+static inline void lf_gather(thread LfTaps &t, device const Sample *src, int stride, int x, int y, int dir, int sub,
                              int MiRows, int MiCols, bool inside, int x0) {
     t.mn = t.mx = x0;
     for (int k = 0; k < 2; k++)
@@ -145,7 +184,8 @@ static inline void lf_gather(thread LfTaps &t, device const uint8_t *src, int st
 
 // A direction set's secondary taps alone: all that a candidate without a primary strength reads. It
 // needs no range either, since the clamp can't bind with one set of taps (av1g_cdef_pixel).
-static inline void lf_gather_sec(thread LfTaps &t, device const uint8_t *src, int stride, int x, int y, int dir, int sub,
+template <typename Sample>
+static inline void lf_gather_sec(thread LfTaps &t, device const Sample *src, int stride, int x, int y, int dir, int sub,
                                  int MiRows, int MiCols, bool inside) {
     for (int k = 0; k < 2; k++)
         for (int sg = 0; sg < 2; sg++) {
@@ -167,9 +207,11 @@ static inline int lf_sec_sum(thread const LfTaps &t, int x0, int sec, int dAdj) 
     return s;
 }
 
+template <int BD>
 static inline int lf_pri_sum(thread const LfTaps &t, int x0, int adj, int dAdj) {
     if (!adj) return 0;
-    const int w0 = (adj & 1) ? 3 : 4, w1 = (adj & 1) ? 3 : 2;  // Cdef_Pri_Taps[adj & 1]
+    const int odd = (adj >> (BD - 8)) & 1;
+    const int w0 = odd ? 3 : 4, w1 = odd ? 3 : 2;  // Cdef_Pri_Taps[(adj >> (BD - 8)) & 1]
     int s = 0;
     for (int i = 0; i < 4; i++)
         if (t.p[i] >= 0) s += (i < 2 ? w0 : w1) * av1g_cdef_constrain_adj(t.p[i] - x0, adj, dAdj);
@@ -183,8 +225,10 @@ static inline int lf_pri_sum(thread const LfTaps &t, int x0, int adj, int dAdj) 
 // Adds a block's samples' squared errors for every candidate to acc: the n samples of the 4-wide
 // block at (bx, by) of a plane, all of one 8x8 (whose parameters are read once). (The sums are
 // whole numbers: any order.)
-static inline void lf_cdef_sse_block(constant av1g_pf_frame &f, constant LfCand &cd, device const uint8_t *tg,
-                                     int plane, int bx, int by, int n, thread uint32_t (&acc)[LF_NC]) {
+template <typename Sample, int BD>
+static inline void lf_cdef_sse_block_t(constant av1g_pf_frame &f, constant LfCand &cd, device const Sample *tg,
+                                       int plane, int bx, int by, int n, thread uint32_t (&acc)[LF_NC]) {
+    constexpr int coeffShift = BD - 8;
     const int sub = av1g_pf_sub(&f, plane);
     const int ly = by << sub, lx = bx << sub;  // luma position of the samples' 8x8
     const int n8c = f.MiCols >> 1;
@@ -194,40 +238,43 @@ static inline void lf_cdef_sse_block(constant av1g_pf_frame &f, constant LfCand 
     const int yDir = dv & 7, var = dv >> 3;
     int varStr = 0;
     if (var >> 6) { varStr = av1g_floor_log2((uint32_t)(var >> 6)); if (varStr > 12) varStr = 12; }
-    device const uint8_t *src = f.plane[plane];
+    device const Sample *src = (device const Sample *)f.plane[plane];
     const int st = f.stride[plane];
-    const int damping = plane ? f.cdefDamping - 1 : f.cdefDamping;
+    const int damping = f.cdefDamping + coeffShift - (plane ? 1 : 0);
     const int MiRows = f.MiRows, MiCols = f.MiCols;
     const bool inside = bx >= 2 && by >= 2 && ((lx >> 2) + 1 + sub) < MiCols && ((ly >> 2) + 1 + sub) < MiRows;
     // the candidates' strengths, and their damping, are the block's: worked out once (chroma's
-    // primary strengths aren't luma's variance-adjusted ones)
-    int secAdj[LF_NSEC], priStr[LF_NPRI], priAdj[LF_NPRI];
-    for (int si = 0; si < LF_NSEC; si++) secAdj[si] = av1g_cdef_damping_adj(cd.sec[si], damping);
+    // primary strengths aren't luma's variance-adjusted ones; 10-bit shifts left before var_str)
+    int secStr[LF_NSEC], secAdj[LF_NSEC], priStr[LF_NPRI], priAdj[LF_NPRI];
+    for (int si = 0; si < LF_NSEC; si++) {
+        secStr[si] = cd.sec[si] << coeffShift;
+        secAdj[si] = av1g_cdef_damping_adj(secStr[si], damping);
+    }
     for (int pi = 0; pi < LF_NPRI; pi++) {
-        const int pri = cd.pri[pi];
+        const int pri = cd.pri[pi] << coeffShift;
         priStr[pi] = plane ? pri : (var ? (pri * (4 + varStr) + 8) >> 4 : 0);
         priAdj[pi] = av1g_cdef_damping_adj(priStr[pi], damping);
     }
     for (int i = 0; i < n; i++) {
         const int x = bx + (i & 3), y = by + (i >> 2);
-        const int target = tg[y * st + x];
-        const int x0 = src[y * st + x];
+        const int target = (int)tg[y * st + x];
+        const int x0 = (int)src[y * st + x];
         LfTaps tA, t0;
         lf_gather(tA, src, st, x, y, yDir, sub, MiRows, MiCols, inside, x0);
         lf_gather_sec(t0, src, st, x, y, 0, sub, MiRows, MiCols, inside);
         int SA[LF_NSEC], S0[LF_NSEC];
         for (int si = 0; si < LF_NSEC; si++) {
-            SA[si] = lf_sec_sum(tA, x0, cd.sec[si], secAdj[si]);
-            S0[si] = lf_sec_sum(t0, x0, cd.sec[si], secAdj[si]);
+            SA[si] = lf_sec_sum(tA, x0, secStr[si], secAdj[si]);
+            S0[si] = lf_sec_sum(t0, x0, secStr[si], secAdj[si]);
         }
         for (int pi = 0; pi < LF_NPRI; pi++) {
             const int pri = cd.pri[pi], adj = priStr[pi];
-            const int P = pri ? lf_pri_sum(tA, x0, adj, priAdj[pi]) : 0;
+            const int P = pri ? lf_pri_sum<BD>(tA, x0, adj, priAdj[pi]) : 0;
             for (int si = 0; si < LF_NSEC; si++) {
                 const int sum = P + (pri ? SA[si] : S0[si]);
                 int v = x0 + ((8 + sum - (sum < 0)) >> 4);
                 // the clamp binds only where both sets of taps are read (av1g_cdef_pixel)
-                if (adj && cd.sec[si]) v = v < tA.mn ? tA.mn : v > tA.mx ? tA.mx : v;
+                if (adj && secStr[si]) v = v < tA.mn ? tA.mn : v > tA.mx ? tA.mx : v;
                 const int e = v - target;
                 acc[pi * LF_NSEC + si] += (uint32_t)(e * e);
             }
@@ -236,11 +283,14 @@ static inline void lf_cdef_sse_block(constant av1g_pf_frame &f, constant LfCand 
 }
 
 // one threadgroup (256 threads) per 64x64: luma, then both chroma planes; targets are the source
-// planes, padded like the reconstruction, with its strides
-static void lf_cdef_sse_sb(constant av1g_pf_frame &f, constant LfCand &cd, device const uint8_t *s0,
-                           device const uint8_t *s1, device const uint8_t *s2, device uint32_t *mse_y,
-                           device uint32_t *mse_uv, uint sb, uint tid, uint lane, uint warp,
-                           threadgroup uint32_t (&red)[8][LF_NC]) {
+// planes, padded like the reconstruction, with its strides. In 10-bit each SIMD-group sum fits
+// uint32_t (<= 32 * 32 * 1023^2 < 2^31) and the 8 warps reduce in uint64_t then scale by
+// (t + 8) >> 4 to match 8-bit RD units (`rdmult`) and `pf444.rs`.
+template <typename Sample, int BD>
+static void lf_cdef_sse_sb_t(constant av1g_pf_frame &f, constant LfCand &cd, device const Sample *s0,
+                             device const Sample *s1, device const Sample *s2, device uint32_t *mse_y,
+                             device uint32_t *mse_uv, uint sb, uint tid, uint lane, uint warp,
+                             threadgroup uint32_t (&red)[8][LF_NC]) {
     const int sbr = (int)sb / f.sbCols, sbc = (int)sb % f.sbCols;
     const bool active = f.cdefIdx[sb] >= 0;
     // a thread's 4x4 of a 64x64 of luma (a SIMD-group's 32 threads take a 32x16 of it), and of a
@@ -254,14 +304,14 @@ static void lf_cdef_sse_sb(constant av1g_pf_frame &f, constant LfCand &cd, devic
             // A thread takes a 4x4 of luma (16 samples), then of both 4:4:4 chroma planes, or a 4x2
             // of one 4:2:0 chroma plane (8): samples of one 8x8, whose parameters it reads once.
             if (pass == 0) {
-                lf_cdef_sse_block(f, cd, s0, 0, bx4, by4, 16, acc);
+                lf_cdef_sse_block_t<Sample, BD>(f, cd, s0, 0, bx4, by4, 16, acc);
             } else if (f.chroma444) {
-                lf_cdef_sse_block(f, cd, s1, 1, bx4, by4, 16, acc);
-                lf_cdef_sse_block(f, cd, s2, 2, bx4, by4, 16, acc);
+                lf_cdef_sse_block_t<Sample, BD>(f, cd, s1, 1, bx4, by4, 16, acc);
+                lf_cdef_sse_block_t<Sample, BD>(f, cd, s2, 2, bx4, by4, 16, acc);
             } else {
                 const int plane = 1 + (int)(tid >> 7);
-                lf_cdef_sse_block(f, cd, plane == 1 ? s1 : s2, plane, sbc * 32 + (int)(tid & 7) * 4,
-                                  sbr * 32 + (int)((tid >> 3) & 15) * 2, 8, acc);
+                lf_cdef_sse_block_t<Sample, BD>(f, cd, plane == 1 ? s1 : s2, plane, sbc * 32 + (int)(tid & 7) * 4,
+                                                sbr * 32 + (int)((tid >> 3) & 15) * 2, 8, acc);
             }
         }
         for (int j = 0; j < LF_NC; j++) {
@@ -270,9 +320,15 @@ static void lf_cdef_sse_sb(constant av1g_pf_frame &f, constant LfCand &cd, devic
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (tid < LF_NC) {
-            uint32_t t = 0;
-            for (int w = 0; w < 8; w++) t += red[w][tid];
-            (pass == 0 ? mse_y : mse_uv)[sb * LF_NC + tid] = t;
+            if (BD == 10) {
+                uint64_t t = 0;
+                for (int w = 0; w < 8; w++) t += (uint64_t)red[w][tid];
+                (pass == 0 ? mse_y : mse_uv)[sb * LF_NC + tid] = (uint32_t)((t + 8) >> 4);
+            } else {
+                uint32_t t = 0;
+                for (int w = 0; w < 8; w++) t += red[w][tid];
+                (pass == 0 ? mse_y : mse_uv)[sb * LF_NC + tid] = t;
+            }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
@@ -285,7 +341,17 @@ kernel void l_cdef_sse(constant av1g_pf_frame &f [[buffer(0)]], constant LfCand 
                        uint tid [[thread_position_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
                        uint warp [[simdgroup_index_in_threadgroup]]) {
     threadgroup uint32_t red[8][LF_NC];
-    lf_cdef_sse_sb(f, cd, s0, s1, s2, mse_y, mse_uv, sb, tid, lane, warp, red);
+    lf_cdef_sse_sb_t<uint8_t, 8>(f, cd, s0, s1, s2, mse_y, mse_uv, sb, tid, lane, warp, red);
+}
+
+kernel void l_cdef_sse_16(constant av1g_pf_frame &f [[buffer(0)]], constant LfCand &cd [[buffer(1)]],
+                          device const uint16_t *s0 [[buffer(3)]], device const uint16_t *s1 [[buffer(4)]],
+                          device const uint16_t *s2 [[buffer(5)]], device uint32_t *mse_y [[buffer(6)]],
+                          device uint32_t *mse_uv [[buffer(7)]], uint sb [[threadgroup_position_in_grid]],
+                          uint tid [[thread_position_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+                          uint warp [[simdgroup_index_in_threadgroup]]) {
+    threadgroup uint32_t red[8][LF_NC];
+    lf_cdef_sse_sb_t<uint16_t, 10>(f, cd, s0, s1, s2, mse_y, mse_uv, sb, tid, lane, warp, red);
 }
 
 // every active 64x64's preset: the cheapest of the chosen ones (first on ties)
@@ -576,6 +642,21 @@ kernel void p_deblock_r(constant av1g_pf_frame &f [[buffer(0)]], constant int32_
     av1g_lf_edge(&f, plane, pass, row << sub, col << sub);
 }
 
+kernel void p_deblock_r_16(constant av1g_pf_frame &f [[buffer(0)]], constant int32_t &pass [[buffer(2)]],
+                           constant PfRegion &R [[buffer(8)]], device const uint32_t *list [[buffer(9)]],
+                           uint3 g [[thread_position_in_grid]]) {
+    const int plane = (int)g.z, sub = av1g_pf_sub(&f, plane);
+    const uint32_t j = g.x / 256, k = g.x % 256;
+    if (j >= R.n) return;
+    const int side = 16 >> sub;
+    if ((int)k >= side * side) return;
+    const uint32_t sb = list[j];
+    const int q = (int)k >> 6, i = (int)k & 63;
+    const int col = (int)(sb % R.sbCols) * side + (q & 1) * 8 + (i & 7), row = (int)(sb / R.sbCols) * side + (q >> 1) * 8 + (i >> 3);
+    if (col >= (f.MiCols >> sub) || row >= (f.MiRows >> sub)) return;
+    av1g_lf_edge_t<uint16_t, 10>(&f, plane, pass, row << sub, col << sub);
+}
+
 kernel void p_cdef_dir_r(constant av1g_pf_frame &f [[buffer(0)]], constant PfRegion &R [[buffer(8)]],
                          device const uint32_t *list [[buffer(9)]], uint gid [[thread_position_in_grid]]) {
     const uint32_t j = gid / 64, k = gid % 64;  // 8 x 8 blocks of 8x8 per SB
@@ -587,6 +668,20 @@ kernel void p_cdef_dir_r(constant av1g_pf_frame &f [[buffer(0)]], constant PfReg
     int yDir = 0, var = 0;
     if (av1g_cdef_active_idx(&f, by * 2, bx * 2) >= 0)
         av1g_cdef_direction(f.plane[0] + (by * 8) * f.stride[0] + bx * 8, f.stride[0], &yDir, &var);
+    f.cdefDirVar[by * n8c + bx] = (var << 3) | yDir;
+}
+
+kernel void p_cdef_dir_r_16(constant av1g_pf_frame &f [[buffer(0)]], constant PfRegion &R [[buffer(8)]],
+                            device const uint32_t *list [[buffer(9)]], uint gid [[thread_position_in_grid]]) {
+    const uint32_t j = gid / 64, k = gid % 64;
+    if (j >= R.n) return;
+    const uint32_t sb = list[j];
+    const int bx = (int)(sb % R.sbCols) * 8 + (int)k % 8, by = (int)(sb / R.sbCols) * 8 + (int)k / 8;
+    const int n8c = f.MiCols >> 1;
+    if (bx >= n8c || by >= (f.MiRows >> 1)) return;
+    int yDir = 0, var = 0;
+    if (av1g_cdef_active_idx(&f, by * 2, bx * 2) >= 0)
+        av1g_cdef_direction_t<10>(((device const uint16_t *)f.plane[0]) + (by * 8) * f.stride[0] + bx * 8, f.stride[0], &yDir, &var);
     f.cdefDirVar[by * n8c + bx] = (var << 3) | yDir;
 }
 
@@ -605,11 +700,31 @@ kernel void p_cdef_r(constant av1g_pf_frame &f [[buffer(0)]], device uint8_t *ou
     if (g.z == 0 || f.chroma444) {
         const int q = k >> 6, i = k & 63;
         const int c = sbc * 16 + (q & 1) * 8 + (i & 7), r = sbr * 16 + (q >> 1) * 8 + (i >> 3);
-        if (c < f.MiCols && r < f.MiRows) pf_cdef_block(f, g.z == 0 ? outY : g.z == 1 ? outU : outV, (int)g.z, c * 4, r * 4, 16);
+        if (c < f.MiCols && r < f.MiRows) pf_cdef_block_t<uint8_t, 8>(f, g.z == 0 ? outY : g.z == 1 ? outU : outV, (int)g.z, c * 4, r * 4, 16);
     } else {
         const int plane = 1 + (k >> 7), i = k & 127;
         const int c = sbc * 8 + (i & 7), r = sbr * 16 + (i >> 3);
-        if (c < (f.MiCols >> 1) && r < f.MiRows) pf_cdef_block(f, plane == 1 ? outU : outV, plane, c * 4, r * 2, 8);
+        if (c < (f.MiCols >> 1) && r < f.MiRows) pf_cdef_block_t<uint8_t, 8>(f, plane == 1 ? outU : outV, plane, c * 4, r * 2, 8);
+    }
+}
+
+kernel void p_cdef_r_16(constant av1g_pf_frame &f [[buffer(0)]], device uint16_t *outY [[buffer(3)]],
+                        device uint16_t *outU [[buffer(4)]], device uint16_t *outV [[buffer(5)]],
+                        constant PfRegion &R [[buffer(8)]], device const uint32_t *list [[buffer(9)]],
+                        uint3 g [[thread_position_in_grid]]) {
+    const uint32_t j = g.x >> 8;
+    const int k = (int)(g.x & 255);
+    if (j >= R.n) return;
+    const uint32_t sb = list[j];
+    const int sbc = (int)(sb % R.sbCols), sbr = (int)(sb / R.sbCols);
+    if (g.z == 0 || f.chroma444) {
+        const int q = k >> 6, i = k & 63;
+        const int c = sbc * 16 + (q & 1) * 8 + (i & 7), r = sbr * 16 + (q >> 1) * 8 + (i >> 3);
+        if (c < f.MiCols && r < f.MiRows) pf_cdef_block_t<uint16_t, 10>(f, g.z == 0 ? outY : g.z == 1 ? outU : outV, (int)g.z, c * 4, r * 4, 16);
+    } else {
+        const int plane = 1 + (k >> 7), i = k & 127;
+        const int c = sbc * 8 + (i & 7), r = sbr * 16 + (i >> 3);
+        if (c < (f.MiCols >> 1) && r < f.MiRows) pf_cdef_block_t<uint16_t, 10>(f, plane == 1 ? outU : outV, plane, c * 4, r * 2, 8);
     }
 }
 
@@ -632,6 +747,23 @@ kernel void p_copy_r(constant av1g_pf_frame &f [[buffer(0)]], device const uint8
     f.plane[plane][y * ss + x] = from[y * ss + x];
 }
 
+kernel void p_copy_r_16(constant av1g_pf_frame &f [[buffer(0)]], device const uint16_t *fromY [[buffer(3)]],
+                        device const uint16_t *fromU [[buffer(4)]], device const uint16_t *fromV [[buffer(5)]],
+                        constant PfRegion &R [[buffer(8)]], device const uint32_t *list [[buffer(9)]],
+                        uint3 g [[thread_position_in_grid]]) {
+    const int plane = (int)g.z, sub = av1g_pf_sub(&f, plane);
+    const uint32_t j = g.x / 4096, k = g.x % 4096;
+    if (j >= R.n) return;
+    const int side = 64 >> sub;
+    if ((int)k >= side * side) return;
+    const uint32_t sb = list[j];
+    const int x = (int)(sb % R.sbCols) * side + (int)k % side, y = (int)(sb / R.sbCols) * side + (int)k / side;
+    if (x >= (f.MiCols * 4) >> sub || y >= (f.MiRows * 4) >> sub) return;
+    const int ss = f.stride[plane];
+    device const uint16_t *from = plane == 0 ? fromY : plane == 1 ? fromU : fromV;
+    ((device uint16_t *)f.plane[plane])[y * ss + x] = from[y * ss + x];
+}
+
 kernel void l_cdef_sse_r(constant av1g_pf_frame &f [[buffer(0)]], constant LfCand &cd [[buffer(1)]],
                          device const uint8_t *s0 [[buffer(3)]], device const uint8_t *s1 [[buffer(4)]],
                          device const uint8_t *s2 [[buffer(5)]], device uint32_t *mse_y [[buffer(6)]],
@@ -641,5 +773,17 @@ kernel void l_cdef_sse_r(constant av1g_pf_frame &f [[buffer(0)]], constant LfCan
                          uint warp [[simdgroup_index_in_threadgroup]]) {
     threadgroup uint32_t red[8][LF_NC];
     if (tg >= R.n) return;
-    lf_cdef_sse_sb(f, cd, s0, s1, s2, mse_y, mse_uv, list[tg], tid, lane, warp, red);
+    lf_cdef_sse_sb_t<uint8_t, 8>(f, cd, s0, s1, s2, mse_y, mse_uv, list[tg], tid, lane, warp, red);
+}
+
+kernel void l_cdef_sse_r_16(constant av1g_pf_frame &f [[buffer(0)]], constant LfCand &cd [[buffer(1)]],
+                            device const uint16_t *s0 [[buffer(3)]], device const uint16_t *s1 [[buffer(4)]],
+                            device const uint16_t *s2 [[buffer(5)]], device uint32_t *mse_y [[buffer(6)]],
+                            device uint32_t *mse_uv [[buffer(7)]], constant PfRegion &R [[buffer(8)]],
+                            device const uint32_t *list [[buffer(9)]], uint tg [[threadgroup_position_in_grid]],
+                            uint tid [[thread_position_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+                            uint warp [[simdgroup_index_in_threadgroup]]) {
+    threadgroup uint32_t red[8][LF_NC];
+    if (tg >= R.n) return;
+    lf_cdef_sse_sb_t<uint16_t, 10>(f, cd, s0, s1, s2, mse_y, mse_uv, list[tg], tid, lane, warp, red);
 }

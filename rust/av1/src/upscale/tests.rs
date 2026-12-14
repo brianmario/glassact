@@ -231,6 +231,201 @@ fn refuses_what_it_cannot_scale() {
     assert!(u.scale(&src, 4, 4, 4, 1, &mut dst, 8, 8, 8).is_ok());
 }
 
+fn picture16(rng: &mut Rng, kind: u64, w: usize, h: usize, stride: usize, ch: usize) -> Vec<u16> {
+    let mut p = vec![0u16; (h - 1) * stride + w * ch];
+    for b in p.iter_mut() {
+        *b = (rng.next() & 1023) as u16;
+    }
+    for y in 0..h {
+        for x in 0..w {
+            for c in 0..ch {
+                p[y * stride + x * ch + c] = match kind {
+                    0 => (rng.next() & 1023) as u16,
+                    1 => (((x + y) & 1) * 1023) as u16,
+                    2 => ((x & 1) * 1023) as u16,
+                    3 => ((y & 1) * 1023) as u16,
+                    4 => ((x * 29 + y * 13 + c * 200) % 1024) as u16,
+                    _ => {
+                        if c == 3 {
+                            1023
+                        } else {
+                            (rng.next() & 1023) as u16
+                        }
+                    }
+                };
+            }
+        }
+    }
+    p
+}
+
+#[allow(clippy::too_many_arguments)]
+fn upscale16(
+    u: &mut Upscaler,
+    path: Path,
+    src: &[u16],
+    (sw, sh, ss): (usize, usize, usize),
+    ch: usize,
+    (dw, dh, ds): (usize, usize, usize),
+) -> Vec<u16> {
+    u.set_path(path);
+    let mut out = vec![0xA5A5u16; (dh - 1) * ds + dw * ch];
+    u.scale16(src, sw, sh, ss, ch, &mut out, dw, dh, ds).unwrap();
+    for y in 0..dh.saturating_sub(1) {
+        assert!(
+            out[y * ds + dw * ch..(y + 1) * ds].iter().all(|&b| b == 0xA5A5),
+            "wrote past a row"
+        );
+    }
+    out
+}
+
+#[test]
+fn simd_matches_scalar_16() {
+    let mut rng = Rng(17);
+    for filter in FILTERS {
+        for threads in [1, 3] {
+            let mut u = Upscaler::new(threads, filter);
+            for (sw, sh, dw, dh) in sizes() {
+                for ch in [1, 4] {
+                    for kind in 0..6 {
+                        let ss = sw * ch + rng.below(3) as usize * 7;
+                        let ds = dw * ch + rng.below(3) as usize * 5;
+                        let src = picture16(&mut rng, kind, sw, sh, ss, ch);
+                        let a = upscale16(&mut u, Path::Scalar, &src, (sw, sh, ss), ch, (dw, dh, ds));
+                        let b = upscale16(&mut u, Path::Simd, &src, (sw, sh, ss), ch, (dw, dh, ds));
+                        assert!(
+                            a == b,
+                            "{filter:?} {sw}x{sh} -> {dw}x{dh} ch {ch} kind {kind}: SIMD16 != scalar16"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn flat_stays_flat_16() {
+    for filter in FILTERS {
+        let mut u = Upscaler::new(2, filter);
+        for (sw, sh, dw, dh) in [(5, 3, 10, 6), (40, 9, 80, 18), (41, 9, 83, 19)] {
+            for ch in [1, 4] {
+                for v in (0..=1023u16).step_by(7).chain(core::iter::once(1023)) {
+                    let src = vec![v; sw * sh * ch];
+                    for path in [Path::Scalar, Path::Simd] {
+                        let out = upscale16(&mut u, path, &src, (sw, sh, sw * ch), ch, (dw, dh, dw * ch));
+                        assert!(
+                            out.iter().all(|&o| o == v),
+                            "{filter:?} {sw}x{sh} ch {ch}: {v} not flat"
+                        );
+                    }
+                }
+            }
+            let mut rng = Rng(13);
+            let src = picture16(&mut rng, 5, sw, sh, sw * 4, 4);
+            let out = upscale16(&mut u, Path::Simd, &src, (sw, sh, sw * 4), 4, (dw, dh, dw * 4));
+            assert!(out.chunks(4).all(|p| p[3] == 1023), "{filter:?}: 10-bit alpha moved");
+        }
+    }
+}
+
+fn float_reference16(
+    src: &[u16],
+    (sw, sh): (usize, usize),
+    ch: usize,
+    (dw, dh): (usize, usize),
+    f: Filter,
+) -> Vec<f64> {
+    let taps = |n: usize, d: usize| -> Vec<Vec<(usize, f64)>> {
+        (0..d)
+            .map(|x| {
+                let pos = (x as f64 + 0.5) * n as f64 / d as f64 - 0.5;
+                let fl = pos.floor();
+                let r = f.radius() as i64;
+                let mut t: Vec<(usize, f64)> = (fl as i64 - r + 1..=fl as i64 + r)
+                    .map(|j| (j.clamp(0, n as i64 - 1) as usize, f.kernel(j as f64 - pos)))
+                    .collect();
+                let s: f64 = t.iter().map(|e| e.1).sum();
+                t.iter_mut().for_each(|e| e.1 /= s);
+                t
+            })
+            .collect()
+    };
+    let (th, tv) = (taps(sw, dw), taps(sh, dh));
+    let mut out = vec![0.0; dw * dh * ch];
+    for y in 0..dh {
+        for x in 0..dw {
+            for c in 0..ch {
+                let mut s = 0.0;
+                for &(j, wy) in &tv[y] {
+                    for &(i, wx) in &th[x] {
+                        s += wy * wx * src[(j * sw + i) * ch + c] as f64;
+                    }
+                }
+                out[(y * dw + x) * ch + c] = s.clamp(0.0, 1023.0);
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn close_to_the_filter_in_floating_point_16() {
+    let mut rng = Rng(29);
+    for filter in FILTERS {
+        let mut u = Upscaler::new(1, filter);
+        for (sw, sh, dw, dh) in [(24, 16, 48, 32), (23, 15, 50, 34)] {
+            for kind in [0, 1, 4] {
+                let src = picture16(&mut rng, kind, sw, sh, sw * 4, 4);
+                let out = upscale16(&mut u, Path::Simd, &src, (sw, sh, sw * 4), 4, (dw, dh, dw * 4));
+                let want = float_reference16(&src, (sw, sh), 4, (dw, dh), filter);
+                let (mut worst, mut se) = (0.0f64, 0.0);
+                for (&o, &w) in out.iter().zip(&want) {
+                    let d = (o as f64 - w).abs();
+                    worst = worst.max(d);
+                    se += d * d;
+                }
+                let rmse = (se / out.len() as f64).sqrt();
+                // Pure 0/1023 checkerboard can hit many half-integer targets (rounding floor 0.5),
+                // so worst stays near 0.51 and rmse slightly above 0.35.
+                assert!(
+                    worst <= 0.75 && rmse <= 0.40,
+                    "{filter:?} {sw}x{sh} kind {kind}: worst {worst:.2}, rmse {rmse:.3}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn refuses_and_c_api_scale_16() {
+    use crate::capi::{av1g_upscaler_create, av1g_upscaler_destroy, av1g_upscaler_scale_16};
+    let mut u = Upscaler::new(1, Filter::Lanczos3);
+    let src = vec![0u16; 64];
+    let mut dst = vec![0u16; 256];
+    assert!(u.scale16(&src, 4, 4, 4, 2, &mut dst, 8, 8, 8).is_err(), "channels");
+    assert!(u.scale16(&src, 4, 4, 4, 1, &mut dst, 3, 8, 8).is_err(), "smaller");
+    assert!(u.scale16(&src, 0, 4, 4, 1, &mut dst, 8, 8, 8).is_err(), "empty");
+    assert!(u.scale16(&src, 4, 4, 3, 1, &mut dst, 8, 8, 8).is_err(), "stride");
+    assert!(u.scale16(&src, 4, 17, 4, 1, &mut dst, 8, 32, 8).is_err(), "source buffer");
+    assert!(u.scale16(&src, 4, 4, 4, 1, &mut dst, 16, 17, 16).is_err(), "destination buffer");
+
+    let mut rng = Rng(42);
+    let s = picture16(&mut rng, 0, 17, 9, 20, 1);
+    let want = upscale16(&mut u, Path::Simd, &s, (17, 9, 20), 1, (34, 18, 40));
+    let mut got = vec![0xA5A5u16; 17 * 40 + 34];
+    let cu = av1g_upscaler_create(2, 1); // 1 = Filter::Lanczos3
+    let rc = unsafe { av1g_upscaler_scale_16(cu, s.as_ptr(), 17, 9, 20, got.as_mut_ptr(), 34, 18, 40, 1) };
+    assert_eq!(rc, crate::types::OK);
+    assert_eq!(got, want);
+    assert_eq!(
+        unsafe { av1g_upscaler_scale_16(cu, core::ptr::null(), 17, 9, 20, got.as_mut_ptr(), 34, 18, 40, 1) },
+        crate::types::ERR_INVALID
+    );
+    unsafe { av1g_upscaler_destroy(cu) };
+}
+
 /// The outputs on fixed seeds, per filter: the same on aarch64 and x86_64 (the tables use no libm).
 #[test]
 fn snapshot() {

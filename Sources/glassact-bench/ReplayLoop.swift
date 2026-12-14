@@ -72,8 +72,10 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
     if viewerDecoder != nil && videoMode != "hybrid" { throw BenchError("--decoder: with --video hybrid") }
     var ownDecoders: [OwnAV1RegionDecoder] = []
     let vtPipeline = BenchVTPipeline()
+    let colorMode = benchColorMode(opts.string("color"))
     let score = ReplayVideoScore()
     score.now = { link.nowUS }
+    score.colorMode = colorMode
     score.scoreEvery = opts.int("score-every", 4)
     if opts.has("score-rgb-every") {
         score.rgbEvery = opts.int("score-rgb-every", 30)
@@ -168,8 +170,14 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
         switch viewerDecoder ?? (c444 ? "own" : VTRegionDecoder.canDecodeAV1 ? "vt" : "aom") {
         case "vt":
             guard VTRegionDecoder.canDecodeAV1 else { throw BenchError("--decoder vt: this Mac has no hardware AV1 decode") }
+            if colorMode.is10Bit && !VTRegionDecoder.canDecodeAV1_10Bit {
+                throw BenchError("--decoder vt --color 10bit/hdr: this Mac has no hardware 10-bit AV1 decode")
+            }
             decoderFactory = { scored(VTRegionDecoder()) }
         case "aom":
+            if colorMode.is10Bit {
+                throw BenchError("--decoder aom is 8-bit only (vendored libaom); use --decoder vt or --decoder own with --color 10bit/hdr")
+            }
             guard AOMRegionEncoder.isAvailable else { throw BenchError("--decoder aom needs Apple silicon (libaom is arm64 only)") }
             decoderFactory = { scored(AOMRegionDecoder()) }
         default:
@@ -232,7 +240,6 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
         let own = viewerDecoder == "own" || c444
         decoderFactory = { FaultingDecoder(real(), videoFaults, checking: own ? ownDecoders.last : nil) }
     }
-    let colorMode = benchColorMode(opts.string("color"))
     let host = HostEngine(width: width, height: height, transport: link.a,
                           videoEncoderFactory: encoderFactory,
                           videoCodecPreference: hostCodecs,
@@ -256,8 +263,21 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
     if opts.has("keyframe-effort") { host.keyframeEffort = Int32(opts.int("keyframe-effort", 4)) }
     if opts.has("no-lossy-tiles") { host.lossyTilesEnabled = false }
     if opts.has("lossy-tile-q") { host.lossyTileQuality = Float(opts.int("lossy-tile-q", 65)) }
-    let viewer = ViewerEngine(transport: link.b, videoDecoderFactory: decoderFactory,
-                              supportedVideoCodecs: viewerCodecs)
+    let viewer: ViewerEngine
+    if let decoderFactory {
+        var vCaps = viewerCodecs.reduce(UInt32(0)) { $0 | WireCaps.bit(forVideoCodec: $1) }
+        if videoMode == "hybrid" || videoMode == "hybrid-hevc" {
+            let decChoice = viewerDecoder ?? (c444 ? "own" : VTRegionDecoder.canDecodeAV1 ? "vt" : "aom")
+            vCaps |= WireCaps.videoAV1GlassAct
+            if (decChoice == "vt" && VTRegionDecoder.canDecodeAV1_10Bit) || decChoice == "own" {
+                vCaps |= WireCaps.videoAV1_10Bit
+            }
+        }
+        nonisolated(unsafe) let makeDec = decoderFactory
+        viewer = ViewerEngine(transport: link.b, videoDecoders: ViewerVideoDecoders(caps: vCaps) { _ in makeDec() })
+    } else {
+        viewer = ViewerEngine(transport: link.b, videoDecoders: nil)
+    }
     viewer.requestedColorCaps = colorMode.requiredCaps
     let captureHz = opts.string("capture-hz").flatMap { UInt64($0) }
     if let captureHz {

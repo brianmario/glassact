@@ -477,11 +477,12 @@ byte t/8, LSB first. Missing trailing bytes count as 0.
 | 15 | systemAudio | both peers support sharing system output, subject to Host consent (§4.1) |
 | 16 | audioOpus | Opus, codec ID 1, 48 kHz stereo, one 10 ms frame per packet |
 | 17 | colorP3 | Display P3 wide color gamut (§3.2). With `pixfmt = 1`, 8-bit BGRA pixels are Display P3; with `pixfmt = 2`, 10-bit `RGB10A2` pixels are Display P3 |
-| 18 | color10Bit | 10-bit `PixelFormat.rgb10a2` (`pixfmt = 2`, `'l10r'`) lossless tiles and 10-bit HEVC (`Main10` / `P010`) video (§3.2, §4.6). Requires `colorP3` |
-| 19 | colorHDR | Display P3 PQ HDR/EDR (`CGColorSpace.displayP3_PQ`, ST 2084, 203-nit SDR white) over `pixfmt = 2` and HEVC Main10 PQ (§3.2, §4.6, §5). Requires `colorP3` and `color10Bit` |
+| 18 | color10Bit | 10-bit `PixelFormat.rgb10a2` (`pixfmt = 2`, `'l10r'`) lossless tiles and 10-bit video (HEVC `Main10` / `P010`, or 10-bit AV1 Main Profile when `videoAV1_10Bit` is also negotiated, §3.2, §4.6). Requires `colorP3` |
+| 19 | colorHDR | Display P3 PQ HDR/EDR (`CGColorSpace.displayP3_PQ`, ST 2084, 203-nit SDR white) over `pixfmt = 2` and 10-bit PQ video (HEVC Main10 PQ, or 10-bit AV1 PQ when `videoAV1_10Bit` is also negotiated, §3.2, §4.6, §5). Requires `colorP3` and `color10Bit` |
 | 20 | audioOpus51 | Opus Multistream 5.1 surround, codec ID 2, RFC 7845 Mapping Family 1 (4 streams / 2 coupled: `(FL, FR)`, `(RL, RR)`, `FC`, `LFE`), 48 kHz, one 10 ms frame per packet |
 | 21 | audioOpus71 | Opus Multistream 7.1 surround, codec ID 3, RFC 7845 Mapping Family 1 (5 streams / 3 coupled: `(FL, FR)`, `(SL, SR)`, `(RL, RR)`, `FC`, `LFE`), 48 kHz, one 10 ms (or 5 ms with `audioEnhanced`) frame per packet |
 | 22 | audioEnhanced | Enhanced audio pipeline: `0x42` extended audio datagrams (5 ms packet option + Host capture timestamps), `0x43` strided XOR FEC parity datagrams, and `0x20 AUDIO_CONFIG` / `0x21 AUDIO_FEEDBACK` control TLVs. Both peers must advertise it; legacy peers stay on `0x41` (§12) |
+| 23 | videoAV1_10Bit | 10-bit AV1 Main Profile (`seq_profile = 0`, `high_bitdepth = 1`, 4:2:0, `av1C` byte 2 `0x4C`) for `.p3_10` SDR and `.p3HDR10` PQ HDR sessions (§4.6, §5). Advertised by Hosts with Glass Act's hybrid AV1 encoder and Viewers whose active AV1 decoder handles 10-bit (`VTRegionDecoder.canDecodeAV1_10Bit` P010 or `OwnAV1RegionDecoder`). Released peers omit it and fall back to HEVC Main10 |
 | 31 | displayList | the host lists its displays and shares the one the viewer picks (DISPLAY_LIST, DISPLAY_SELECT, §4.10). Only the host's bit matters. Bit 31 and types 0x60–0x62 are Duo Desktop's (github.com/Stratechery/duo-desktop), taken as its builds send them |
 
 **Color negotiation (`ColorMode`, `ColorPreference`).** Both peers compute the
@@ -962,11 +963,29 @@ list is intersected with the viewer's caps, and the region starts on the
 first negotiated codec whose encoder starts; START carries its id.
 - **Color modes and bit depth (`VideoRegionEncoder.setColorMode` /
   `VideoRegionDecoder.setColorMode`):** Display P3 8-bit (`p3_8`) works with
-  both HEVC (`HEVC_Main`, tagged P3-D65 / sRGB / BT.709) and Glass Act's AV1.
-  10-bit modes (`p3_10` and `p3HDR10`, `pixfmt = 2`) gate off 8-bit AV1 (and
-  `videoReducedFrames`) so video runs on hardware `HEVC_Main10_AutoLevel`
-  fed from a `'l10r'` pixel-buffer pool and tagged P3-D65 / sRGB / BT.709 for
-  SDR or P3-D65 / SMPTE ST 2084 PQ / BT.2020 for HDR.
+  both HEVC (`HEVC_Main`, tagged P3-D65 / sRGB / BT.709) and 8-bit Glass Act
+  AV1. In 10-bit modes (`p3_10` and `p3HDR10`, `pixfmt = 2`):
+  - **10-bit AV1 (`WireCaps.videoAV1_10Bit`, bit 23):** when the Host runs
+    Glass Act's hybrid AV1 encoder (`videoAV1FromGlassAct`) and the Viewer
+    advertises `videoAV1_10Bit` (plus `videoAV1` or `videoAV1GlassAct`), video
+    negotiates 10-bit AV1 Main Profile (`seq_profile = 0`, `high_bitdepth = 1`,
+    4:2:0, `av1C` byte 2 `0x4C`) ahead of HEVC Main10. `HybridRegionEncoder`
+    converts `'l10r'` (`RGB10A2`) directly into pooled 10-bit shared
+    `MTLBuffer` planes via zero-alloc SIMD `I420_10Converter` (with
+    incremental 64×64 superblock updates) and tags the AV1 sequence header
+    CICP `12 / 13 / 1 / full=1` (`.p3_10`, BT.709 full range) or
+    `12 / 16 / 9 / full=1` (`.p3HDR10`, ST 2084 PQ BT.2020 full range).
+    Inside `AV1HybridEncoder`, GPU mode/partition/motion analysis runs on an
+    8-bit (`sample >> 2`, `k_proxy8`) proxy so GPU speed, SRAM footprint, and
+    learned pruner weights match 8-bit, while the Rust closed loop, inverse
+    transforms, motion compensation, IntraBC, palettes, Metal `*_16`
+    deblocking/CDEF post-filters, and bitstream writer run bit-exact 10-bit.
+    `videoReducedFrames` stays disabled on 10-bit sessions.
+  - **HEVC Main10 fallback:** when `videoAV1_10Bit` is absent (released
+    Viewers, AV1 turned off, Intel/VM Hosts, or hardware without 10-bit AV1
+    decode), video runs on hardware `HEVC_Main10_AutoLevel` fed from a `'l10r'`
+    pixel-buffer pool and tagged P3-D65 / sRGB / BT.709 for SDR or P3-D65 /
+    SMPTE ST 2084 PQ / BT.2020 for HDR.
 - A Host whose AV1 encoder runs prefers AV1 (codec 3), then HEVC. A
   Viewer advertises AV1 only when its user opts in, so the choice is the
   Viewer's; every other session runs HEVC.
@@ -997,9 +1016,12 @@ first negotiated codec whose encoder starts; START carries its id.
     and `glassact` CLI) and kept strictly in tests and `glassact-bench` as an
     independent AV1 spec oracle and comparison baseline.
   - A Viewer with VideoToolbox's AV1 (M3 and later) decodes any AV1 and
-    offers caps bits 1 and 7. One without it decodes with Glass Act's own
-    decoder (`OwnAV1RegionDecoder`), which takes only the hybrid's toolset,
-    and offers bit 7 but not 1 (both offer bit 8, reduced frames, below).
+    offers caps bits 1 and 7 (plus bit 23 `videoAV1_10Bit` when
+    `VTRegionDecoder.canDecodeAV1_10Bit` verifies hardware 10-bit P010 and
+    `'l10r'` session creation). One without it decodes with Glass Act's own
+    decoder (`OwnAV1RegionDecoder`), which takes only the hybrid's toolset
+    (both 8-bit and 10-bit), and offers bits 7 and 23 but not 1 (both offer
+    bit 8, reduced frames, below, for 8-bit sessions).
     Its region decoder is VideoToolbox's whenever
     it has it, since only then can an older libaom Host's streams come.
   - A Host whose AV1 is Glass Act's sends it under bit 1 or 7; an older
@@ -1062,10 +1084,11 @@ first negotiated codec whose encoder starts; START carries its id.
   | released, Apple silicon (libaom) | libaom's AV1, VideoToolbox | HEVC | libaom's AV1, VideoToolbox | HEVC |
   | released, Intel | HEVC | HEVC | HEVC | HEVC |
 
-  `AV1PairingTests` runs every cell through the engines, the released
-  peers as the caps they send; `AV1SessionQUICTests` runs the first row's
-  first two over real QUIC, every frame Glass Act's decoder shows checked
-  against the encoder's reconstruction.
+  `AV1PairingTests` runs every cell through the engines (both 8-bit and
+  10-bit/HDR pairings), the released peers as the caps they send;
+  `AV1SessionQUICTests` runs the first row's first two over real QUIC, every
+  frame Glass Act's decoder shows checked against the encoder's
+  reconstruction.
 - **Link-room gate (`LinkRoomPolicy`):** Glass Act's AV1 (`videoAV1FromGlassAct`)
   runs regardless of `LinkRoomPolicy` — with complexity-predicted key frames it
   beats HEVC down to 2 Mbit/s as well as on fast links, so a session starts on
@@ -1790,13 +1813,19 @@ the bitmap ACK. That covers records that were:
 - expired in reassembly (250 ms).
 
 **Video** (always an overlay; the canvas never holds video, INV-8):
-- In the Mac and iPad apps, VideoToolbox decodes the pinned region into
-  IOSurface-backed, two-plane 4:2:0 — 8-bit (`420v` / `420f`) for `pixfmt = 1`
-  or 10-bit P010 (`x420` / `xf20`, 10-bit samples in the high bits of `UInt16`)
-  for `pixfmt = 2`. The region starts
+- In the Mac and iPad apps, VideoToolbox decodes the pinned region (HEVC or
+  AV1) into IOSurface-backed, two-plane 4:2:0 — 8-bit (`420v` / `420f`) for
+  `pixfmt = 1` or 10-bit P010 (`x420` / `xf20`, 10-bit samples in the high
+  bits of `UInt16`) for `pixfmt = 2`; `VTRegionDecoder.startAV1` attaches
+  explicit `CMVideoFormatDescription` color primaries, transfer function,
+  YCbCr matrix, and `FullRangeVideo` extensions matching `colorMode` and the
+  `av1C` sequence header. The region starts
   at (0,0) and covers the whole canvas except any edge tiles trimmed for
   even dimensions (§4.6). The engine retains the latest image separately
-  from the canvas, including across STOP until repaint. The software decoder,
+  from the canvas, including across STOP until repaint. The software decoder
+  (`OwnAV1RegionDecoder`, decoding 8-bit via vImage to `BGRA8` and 10-bit via
+  zero-alloc SIMD `I420_10Converter` to `'l10r'`, with `av1g_upscaler_scale_16`
+  for reduced 10-bit frames),
   other region shapes, and headless engines use the CPU overlay buffer (`BGRA8`
   or `'l10r'`). A screenshot, resize seed, switch to CPU overlay or IOSurface
   fallback can materialize the native image into that buffer (`vImage` for

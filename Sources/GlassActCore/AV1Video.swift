@@ -139,11 +139,12 @@ public enum AV1Config {
     }
 
     public static func build(sequenceHeaderOBU obu: [UInt8]) -> [UInt8]? {
-        guard let (profile, level, tier) = parse(obu) else { return nil }
+        guard let parsed = parse(obu) else { return nil }
         return [
             0x81, // marker 1, version 1
-            UInt8(profile << 5 | level & 0x1F), // seq_profile, seq_level_idx_0
-            UInt8(tier << 7) | 0x0C, // seq_tier_0; 8-bit, 4:2:0 (subsampling x and y)
+            UInt8(parsed.profile << 5 | parsed.level & 0x1F), // seq_profile, seq_level_idx_0
+            // seq_tier_0; high_bitdepth (0 = 8-bit, 1 = 10-bit); 4:2:0 (subsampling x and y)
+            UInt8(parsed.tier << 7) | (parsed.highBitDepth ? 0x4C : 0x0C),
             0x00, // no initial presentation delay
         ] + obu
     }
@@ -154,24 +155,43 @@ public enum AV1Config {
     /// hybrid's 4:4:4 streams' (`HybridRegionEncoder` with `chroma444`), which no Viewer is
     /// offered yet.
     public static func build444(sequenceHeaderOBU obu: [UInt8]) -> [UInt8]? {
-        guard let (profile, level, tier) = parse(obu), profile == 1 else { return nil }
+        guard let parsed = parse(obu), parsed.profile == 1 else { return nil }
         return [
             0x81, // marker 1, version 1
-            UInt8(profile << 5 | level & 0x1F), // seq_profile 1, seq_level_idx_0
-            UInt8(tier << 7), // seq_tier_0; 8-bit, not monochrome, no subsampling, sample position 0
+            UInt8(parsed.profile << 5 | parsed.level & 0x1F), // seq_profile 1, seq_level_idx_0
+            // seq_tier_0; 8/10-bit, not monochrome, no subsampling, sample position 0
+            UInt8(parsed.tier << 7) | (parsed.highBitDepth ? 0x40 : 0x00),
             0x00, // no initial presentation delay
         ] + obu
     }
 
-    /// (seq_profile, seq_level_idx[0], seq_tier[0]) from a sequence header
-    /// OBU. Checked reads; nil for any shape this doesn't handle.
-    static func parse(_ obu: [UInt8]) -> (Int, Int, Int)? {
+    struct SequenceInfo: Equatable {
+        let profile: Int
+        let level: Int
+        let tier: Int
+        let highBitDepth: Bool
+        let primaries: UInt8
+        let transfer: UInt8
+        let matrix: UInt8
+        let fullRange: Bool
+    }
+
+    /// Parses the sequence header OBU inside an `av1C` config record (bytes `4...`).
+    static func parseAV1C(_ config: [UInt8]) -> SequenceInfo? {
+        guard config.count >= 5, config[0] == 0x81 else { return nil }
+        return parse(Array(config[4...]))
+    }
+
+    /// Sequence header metadata (profile, level, tier, `high_bitdepth`, and CICP color description)
+    /// from a sequence header OBU. Checked reads; nil for any shape this doesn't handle.
+    static func parse(_ obu: [UInt8]) -> SequenceInfo? {
         guard let first = obu.first, first & 0x80 == 0, (first >> 3) & 0x0F == 1 else { return nil }
         var i = first & 0x04 != 0 ? 2 : 1
         if first & 0x02 != 0 { // leb128 size
             while i < obu.count, obu[i] & 0x80 != 0 { i += 1 }
             i += 1
         }
+        guard i < obu.count else { return nil }
         var bit = i * 8
         func read(_ n: Int) -> Int? {
             var value = 0
@@ -183,14 +203,91 @@ public enum AV1Config {
             return value
         }
         guard let profile = read(3), read(1) != nil, let reduced = read(1) else { return nil }
+        let level: Int
+        let tier: Int
         if reduced == 1 {
-            guard let level = read(5) else { return nil }
-            return (profile, level, 0)
+            guard let lv = read(5) else { return nil }
+            (level, tier) = (lv, 0)
+        } else {
+            // timing_info_present_flag == 0, initial_display_delay_present_flag, operating points.
+            guard read(1) == 0, let idd = read(1), let opCntMinus1 = read(5) else { return nil }
+            var lv0 = 0, tier0 = 0
+            for op in 0...(opCntMinus1) {
+                guard read(12) != nil, let lv = read(5) else { return nil }
+                let t: Int
+                if lv > 7 {
+                    guard let rt = read(1) else { return nil }
+                    t = rt
+                } else {
+                    t = 0
+                }
+                if op == 0 { (lv0, tier0) = (lv, t) }
+                if idd == 1 {
+                    guard let present = read(1) else { return nil }
+                    if present == 1, read(4) == nil { return nil }
+                }
+            }
+            (level, tier) = (lv0, tier0)
         }
-        // timing_info_present_flag 0, initial_display_delay_present_flag, then operating point 0.
-        guard read(1) == 0, read(1) != nil, read(5) != nil, read(12) != nil,
-              let level = read(5) else { return nil }
-        let tier = level > 7 ? read(1) ?? 0 : 0
-        return (profile, level, tier)
+        guard let wBitsMinus1 = read(4), let hBitsMinus1 = read(4),
+              read(wBitsMinus1 + 1) != nil, read(hBitsMinus1 + 1) != nil else { return nil }
+        if reduced == 0 {
+            guard let frameIds = read(1) else { return nil }
+            if frameIds == 1 {
+                guard read(4) != nil, read(3) != nil else { return nil }
+            }
+        }
+        // use_128x128_superblock, enable_filter_intra, enable_intra_edge_filter
+        guard read(1) != nil, read(1) != nil, read(1) != nil else { return nil }
+        if reduced == 0 {
+            // interintra, masked_compound, warped_motion, dual_filter, enable_order_hint
+            guard read(4) != nil, let orderHint = read(1) else { return nil }
+            if orderHint == 1 {
+                guard read(2) != nil else { return nil } // jnt_comp, ref_frame_mvs
+            }
+            guard let chooseSCT = read(1) else { return nil }
+            let forceSCT: Int
+            if chooseSCT == 1 {
+                forceSCT = 2
+            } else {
+                guard let f = read(1) else { return nil }
+                forceSCT = f
+            }
+            if forceSCT > 0 {
+                guard let chooseIntMV = read(1) else { return nil }
+                if chooseIntMV == 0, read(1) == nil { return nil }
+            }
+            if orderHint == 1, read(3) == nil { return nil }
+        }
+        // enable_superres, enable_cdef, enable_restoration
+        guard read(3) != nil, let hbd = read(1) else { return nil }
+        if profile == 2 && hbd == 1 {
+            guard read(1) != nil else { return nil } // twelve_bit
+        }
+        let mono: Int
+        if profile == 1 {
+            mono = 0
+        } else {
+            guard let m = read(1) else { return nil }
+            mono = m
+        }
+        guard let colorDescPresent = read(1) else { return nil }
+        var cp: UInt8 = 2, tc: UInt8 = 2, mc: UInt8 = 2
+        if colorDescPresent == 1 {
+            guard let p = read(8), let t = read(8), let m = read(8) else { return nil }
+            (cp, tc, mc) = (UInt8(p), UInt8(t), UInt8(m))
+        }
+        let fullRange: Bool
+        if mono == 1 {
+            guard let r = read(1) else { return nil }
+            fullRange = r != 0
+        } else if cp == 1 && tc == 13 && mc == 0 {
+            fullRange = true
+        } else {
+            guard let r = read(1) else { return nil }
+            fullRange = r != 0
+        }
+        return SequenceInfo(profile: profile, level: level, tier: tier, highBitDepth: hbd != 0,
+                            primaries: cp, transfer: tc, matrix: mc, fullRange: fullRange)
     }
 }

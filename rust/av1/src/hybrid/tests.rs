@@ -1925,6 +1925,1077 @@ fn intrabc_search_refuses_invalid_blocks() {
 }
 
 // ---------------------------------------------------------------------------------------------
+// 10-bit closed loop, motion, IntraBC, palette, CPU post-filter, and C API
+// ---------------------------------------------------------------------------------------------
+
+/// A 10-bit screen-like picture in 4:2:0 or 4:4:4 with full `0..=1023` dynamic range, fine 10-bit
+/// 1-step gradients, crisp UI/text panels, and optional noise.
+fn screen_pic_10(w: usize, h: usize, seed: u64, photo: bool, chroma444: bool) -> [Vec<u16>; 3] {
+    let base = screen_pic(w, h, seed, photo);
+    let (cw, _ch) = if chroma444 {
+        (w, h)
+    } else {
+        (w.div_ceil(2), h.div_ceil(2))
+    };
+    let (u8_src, v8_src) = if chroma444 {
+        to_444(&base)
+    } else {
+        (base.u.clone(), base.v.clone())
+    };
+    let mut rng = Rng(seed.wrapping_mul(0xD1B5_4A32_D192_ED03) | 1);
+    let mut y: Vec<u16> = base
+        .y
+        .iter()
+        .enumerate()
+        .map(|(i, &s)| {
+            let (px, py) = (i % w, i / w);
+            // Smooth 10-bit gradient on the left third (1-LSB steps), crisp text/UI on the right.
+            if px < w / 3 {
+                ((px * 7 + py * 3 + (seed as usize & 15)) & 1023) as u16
+            } else {
+                ((s as u16) << 2) | (if s == 235 || s == 250 { 2 } else { (s as u16) & 3 })
+            }
+        })
+        .collect();
+    let mut u: Vec<u16> = u8_src
+        .iter()
+        .enumerate()
+        .map(|(i, &s)| {
+            let (px, py) = (i % cw, i / cw);
+            if px < cw / 3 {
+                (128 + ((px * 5 + py * 2) & 767)) as u16
+            } else {
+                ((s as u16) << 2) | ((s as u16) & 3)
+            }
+        })
+        .collect();
+    let mut v: Vec<u16> = v8_src
+        .iter()
+        .enumerate()
+        .map(|(i, &s)| {
+            let (px, py) = (i % cw, i / cw);
+            if px < cw / 3 {
+                (895usize.saturating_sub((px * 3 + py * 5) & 767)) as u16
+            } else {
+                ((s as u16) << 2) | ((s as u16) & 3)
+            }
+        })
+        .collect();
+    // Crisp 4-color UI swatch with values spanning 0..=1023 (including > 255) for 10-bit palettes.
+    let (sx0, sy0) = ((w / 2).min(w.saturating_sub(32)), 16.min(h.saturating_sub(32)));
+    let (sx1, sy1) = ((sx0 + 64).min(w), (sy0 + 48).min(h));
+    let pal_y = [31u16, 377, 719, 1009];
+    let pal_u = [93u16, 411, 683, 947];
+    let pal_v = [981u16, 617, 349, 113];
+    for py in sy0..sy1 {
+        for px in sx0..sx1 {
+            let k = (((px - sx0) / 4) ^ ((py - sy0) / 4)) & 3;
+            y[py * w + px] = pal_y[k];
+            if chroma444 {
+                u[py * cw + px] = pal_u[k];
+                v[py * cw + px] = pal_v[k];
+            } else if px % 2 == 0 && py % 2 == 0 {
+                u[(py / 2) * cw + px / 2] = pal_u[k];
+                v[(py / 2) * cw + px / 2] = pal_v[k];
+            }
+        }
+    }
+    if photo {
+        for py in (h / 2)..(h * 3 / 4).min(h) {
+            for px in (w / 2)..(w * 3 / 4).min(w) {
+                let d = rng.range(-180, 180);
+                y[py * w + px] = (y[py * w + px] as i32 + d).clamp(0, 1023) as u16;
+            }
+        }
+    }
+    [y, u, v]
+}
+
+/// Crop `planes` (strides `rw`) to packed little-endian 16-bit planar bytes (as dav1d/aomdec emit).
+fn pack_u16_planes(planes: &[&[u16]; 3], strides: [usize; 3], w: usize, h: usize, chroma444: bool) -> Vec<u8> {
+    let (cw, ch) = if chroma444 {
+        (w, h)
+    } else {
+        (w.div_ceil(2), h.div_ceil(2))
+    };
+    let dims = [(w, h), (cw, ch), (cw, ch)];
+    let mut out = Vec::with_capacity(2 * (w * h + 2 * cw * ch));
+    for (p, &(pw, ph)) in dims.iter().enumerate() {
+        for y in 0..ph {
+            for &s in &planes[p][y * strides[p]..][..pw] {
+                out.extend_from_slice(&s.to_le_bytes());
+            }
+        }
+    }
+    out
+}
+
+/// Decode `obus` (w x h) with our Decoder (copy + full paths) and installed dav1d / aomdec,
+/// asserting every sample matches `want_le` (concatenated packed 16-bit LE frames). Returns the
+/// number of frames decoded by external tools.
+fn check_10bit_decoders(
+    obus: &[Vec<u8>],
+    w: usize,
+    h: usize,
+    chroma444: bool,
+    want_le: &[u8],
+    tag: &str,
+) -> usize {
+    let (cw, ch) = if chroma444 {
+        (w, h)
+    } else {
+        (w.div_ceil(2), h.div_ceil(2))
+    };
+    let mut d_fast = crate::decoder::Decoder::new(2);
+    let mut d_full = crate::decoder::Decoder::new(2);
+    d_full.set_full(true);
+    let mut got_fast = Vec::with_capacity(want_le.len());
+    let mut got_full = Vec::with_capacity(want_le.len());
+    for (fi, obu) in obus.iter().enumerate() {
+        for (d, acc, name) in [(&mut d_fast, &mut got_fast, "copy"), (&mut d_full, &mut got_full, "full")] {
+            let p = d
+                .decode(obu)
+                .unwrap_or_else(|e| panic!("{tag} frame {fi} ({name}): {e}"));
+            assert_eq!(p.bit_depth, 10, "{tag} frame {fi}");
+            assert_eq!(
+                (p.plane_w[0] as usize, p.plane_h[0] as usize, p.plane_w[1] as usize, p.plane_h[1] as usize),
+                (w, h, cw, ch),
+                "{tag} frame {fi}"
+            );
+            let pl = [p.planes16[0], p.planes16[1], p.planes16[2]];
+            acc.extend_from_slice(&pack_u16_planes(&pl, p.stride, w, h, chroma444));
+        }
+    }
+    assert!(got_fast == want_le, "{tag}: our decoder (copy) differs");
+    assert!(got_full == want_le, "{tag}: our decoder (full) differs");
+
+    let tools: [(&str, &[&str]); 2] = [
+        ("dav1d", &["-q", "-i", "IN", "-o", "OUT"]),
+        ("aomdec", &["--rawvideo", "-o", "OUT", "IN"]),
+    ];
+    let dir = std::env::temp_dir().join(format!(
+        "glassact-10bit-hy-{}-{}",
+        std::process::id(),
+        tag.bytes().fold(0u64, |a, b| a.wrapping_mul(131).wrapping_add(b as u64))
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let inp = dir.join("s.ivf");
+    std::fs::write(&inp, ivf_n(obus, w, h)).unwrap();
+    let mut decoded = 0usize;
+    for (tool, args) in tools {
+        let path = format!("/opt/homebrew/bin/{tool}");
+        if !std::path::Path::new(&path).exists() {
+            continue;
+        }
+        let out = dir.join(format!("{tool}.yuv"));
+        let args: Vec<String> = args
+            .iter()
+            .map(|a| match *a {
+                "IN" => inp.display().to_string(),
+                "OUT" => out.display().to_string(),
+                a => a.to_string(),
+            })
+            .collect();
+        let st = std::process::Command::new(&path).args(&args).output().unwrap();
+        assert!(
+            st.status.success(),
+            "{tag}: {tool}: {}",
+            String::from_utf8_lossy(&st.stderr)
+        );
+        let got = std::fs::read(&out).unwrap();
+        assert_eq!(got.len(), want_le.len(), "{tag}: {tool} output size");
+        if got != want_le {
+            let i = got
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .zip(want_le.as_chunks::<2>().0.iter())
+                .position(|(a, b)| a != b)
+                .unwrap();
+            panic!(
+                "{tag}: {tool} differs at sample {i}: got {} want {}",
+                u16::from_le_bytes([got[2 * i], got[2 * i + 1]]),
+                u16::from_le_bytes([want_le[2 * i], want_le[2 * i + 1]])
+            );
+        }
+        decoded += obus.len();
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    decoded
+}
+
+/// 10-bit key frames through [`Hybrid`]: 4:2:0 and 4:4:4, `.p3_10` and `.p3HDR10` CICP, IntraBC
+/// (with precomputed `hash_ibc_picture_16` matching un-precomputed), 10-bit palettes (> 255),
+/// RDOQ, quick tx trials, tx model, `delta_q`, `qindex = 1`, `postfilter_cpu_16`, 1-thread vs
+/// multi-thread parity, tile reuse sensitivity to a single 10-bit LSB flip, bit-depth switch
+/// invalidation, and bit-exact decode parity against our Decoder, dav1d, and aomdec.
+#[test]
+fn ten_bit_key_frames_and_reuse() {
+    use crate::writer::parse_with;
+    let cases = [
+        // (seed, w, h, c444, cl, rl, q, cicp, abc, pal, rdoq, delta_q)
+        // Case 11: 640x384 with 2x2 tiles (320x192 = 5x3 SBs/tile so IntraBC satisfies INTRABC_DELAY_SB64 = 4).
+        (11u64, 640usize, 384usize, false, 1i32, 1i32, 88i32, (12u8, 13u8, 1u8, true), true, false, true, true),
+        (12, 256, 192, false, 1, 0, 1, (12, 16, 9, true), false, true, false, false),
+        (13, 320, 256, true, 1, 1, 96, (12, 13, 1, true), false, true, true, false),
+        (14, 157, 99, true, 0, 0, 64, (12, 16, 9, true), false, true, false, false),
+    ];
+    let (mut pal_y_total, mut pal_uv_total, mut pal_gt255, mut ibc_frames, mut ext_decoded) = (0, 0, 0, 0, 0);
+    for (seed, w, h, c444, cl, rl, q, (cp, tc, mc, full), abc, pal, rdoq, delta_q) in cases {
+        let what = format!("10b-key-s{seed}-{w}x{h}-{}", if c444 { "444" } else { "420" });
+        let (cw, ch) = if c444 { (w, h) } else { (w.div_ceil(2), h.div_ceil(2)) };
+        let mut pic = screen_pic_10(w, h, seed, !abc, c444);
+        if abc {
+            // Repeat non-flat SB-row-0 content into SB-row-1 within each tile so IntraBC copies
+            // satisfy is_mv_valid (source ends above destination SB row) and pass MIN_BUSY_SHARE.
+            let tiles_tmp = tile_layout(w as u32, h as u32, cl, rl).unwrap();
+            for tr in 0..tiles_tmp.rows as usize {
+                for tc_i in 0..tiles_tmp.cols as usize {
+                    let (tx0, ty0) = (
+                        tiles_tmp.mi_col_starts[tc_i] as usize * 4,
+                        tiles_tmp.mi_row_starts[tr] as usize * 4,
+                    );
+                    let (tx1, ty1) = (
+                        (tiles_tmp.mi_col_starts[tc_i + 1] as usize * 4).min(w),
+                        (tiles_tmp.mi_row_starts[tr + 1] as usize * 4).min(h),
+                    );
+                    let (rw, rh) = (80usize, 56usize);
+                    if tx1 - tx0 >= 256 && ty1 - ty0 >= 192 {
+                        for (dx0, dy0) in [
+                            (tx0 + 8, ty0 + 68),
+                            (tx0 + 120, ty0 + 68),
+                            (tx0 + 200, ty0 + 130),
+                            (tx0 + 40, ty0 + 130),
+                        ] {
+                            for dy in 0..rh {
+                                let sy = ty0 + 4 + dy;
+                                let dst_y = dy0 + dy;
+                                for dx in 0..rw {
+                                    let sx = tx0 + 8 + dx;
+                                    let dst_x = dx0 + dx;
+                                    pic[0][dst_y * w + dst_x] = pic[0][sy * w + sx];
+                                    if c444 {
+                                        pic[1][dst_y * cw + dst_x] = pic[1][sy * cw + sx];
+                                        pic[2][dst_y * cw + dst_x] = pic[2][sy * cw + sx];
+                                    } else if dx % 2 == 0 && dy % 2 == 0 {
+                                        pic[1][(dst_y / 2) * cw + dst_x / 2] = pic[1][(sy / 2) * cw + sx / 2];
+                                        pic[2][(dst_y / 2) * cw + dst_x / 2] = pic[2][(sy / 2) * cw + sx / 2];
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let pic8_for_part = Pic {
+            w,
+            h,
+            y: pic[0].iter().map(|&s| (s >> 2) as u8).collect(),
+            u: vec![128; w.div_ceil(2) * h.div_ceil(2)],
+            v: vec![128; w.div_ceil(2) * h.div_ceil(2)],
+        };
+        let tiles = tile_layout(w as u32, h as u32, cl, rl).unwrap();
+        let blocks = partition(&pic8_for_part, &tiles, &mut Rng(seed * 17 + 3), Style::Variance, true);
+        let sbc = w.div_ceil(64);
+        let sbr = h.div_ceil(64);
+        let qmap: Vec<u8> = (0..sbc * sbr)
+            .map(|i| ((q - 12 + ((i as i32 * 7) % 25)).clamp(1, 255)) as u8)
+            .collect();
+
+        let make_hy = |threads: usize| {
+            let mut hy = Hybrid::new();
+            hy.threads = threads;
+            hy.set_bit_depth(10);
+            hy.set_chroma_444(c444);
+            hy.set_color(true, cp, tc, mc, full);
+            hy.set_intrabc(abc);
+            hy.set_palette(pal);
+            if rdoq {
+                hy.set_rdoq(true, true, 16, 16);
+                hy.set_quick_tx_trials(true);
+                hy.set_tx_model(0.05);
+            }
+            if delta_q {
+                hy.set_sb_qindex(&qmap);
+            }
+            hy
+        };
+
+        let mut hy = make_hy(Hybrid::new().threads);
+        if abc {
+            let mut hashes = Vec::new();
+            hash_ibc_picture_16(&pic[0], w as u32, h as u32, &mut hashes, hy.threads);
+            hy.use_ibc_hashes_bd(&mut hashes, w as u32, h as u32, 10);
+        }
+        hy.closed_loop_16(&pic[0], &pic[1], &pic[2], w as u32, h as u32, &blocks, None, 0, q, cl, rl)
+            .unwrap_or_else(|e| panic!("{what}: closed_loop_16: {e}"));
+
+        // 1-thread without precomputed IBC hashes must match multi-thread with precomputed hashes.
+        let mut one = make_hy(1);
+        one.closed_loop_16(&pic[0], &pic[1], &pic[2], w as u32, h as u32, &blocks, None, 0, q, cl, rl)
+            .unwrap();
+        assert_eq!(hy.record(), one.record(), "{what}: 1t vs mt record");
+        assert_eq!(hy.output().recon16, one.output().recon16, "{what}: 1t vs mt recon16");
+        assert!(hy.recon(0).is_none() && hy.recon_16(0).is_some(), "{what}: recon_16 active");
+        assert!(hy.source(0).is_none() && hy.source_16(0).is_some(), "{what}: source_16 active");
+
+        let rec = hy.record().clone();
+        assert_eq!(rec.fp.bit_depth, 10, "{what}");
+        assert_eq!(
+            (
+                rec.fp.color_description_present,
+                rec.fp.color_primaries,
+                rec.fp.transfer_characteristics,
+                rec.fp.matrix_coefficients,
+                rec.fp.color_range,
+            ),
+            (1, cp, tc, mc, full as u8),
+            "{what}: CICP"
+        );
+        if abc && rec.fp.allow_intrabc != 0 {
+            ibc_frames += 1;
+        }
+        if pal {
+            for p in &rec.palette {
+                if p.size_y != 0 {
+                    pal_y_total += 1;
+                    if p.colors[0][..p.size_y as usize].iter().any(|&c| c > 255) {
+                        pal_gt255 += 1;
+                    }
+                }
+                if p.size_uv != 0 {
+                    pal_uv_total += 1;
+                    if p.colors[1][..p.size_uv as usize]
+                        .iter()
+                        .chain(&p.colors[2][..p.size_uv as usize])
+                        .any(|&c| c > 255)
+                    {
+                        pal_gt255 += 1;
+                    }
+                }
+            }
+        }
+
+        // Post-filter via CPU 10-bit postfilter when IntraBC isn't active; otherwise write directly.
+        let (obu, want_le) = if rec.fp.allow_intrabc == 0 {
+            let mut pf_out = [vec![0u16; w * h], vec![0u16; cw * ch], vec![0u16; cw * ch]];
+            let mut sb_cdef = Vec::new();
+            let pfp = {
+                let [a, b, c] = &mut pf_out;
+                hy.postfilter_cpu_16([a, b, c], [w, cw, cw], &mut sb_cdef)
+                    .unwrap_or_else(|e| panic!("{what}: postfilter_cpu_16: {e}"))
+            };
+            if q >= 80 {
+                assert!(pfp.loop_filter_level[0] != 0, "{what}: expected deblock at q={q}");
+                assert!(
+                    pfp.cdef_y_pri.iter().chain(&pfp.cdef_uv_pri).any(|&v| v != 0),
+                    "{what}: expected CDEF at q={q}"
+                );
+            }
+            // Verify write_begin restores bit_depth=10, CICP, and DECISIONS_VERSION even if zeroed.
+            let mut wfp = pfp;
+            wfp.version = 0;
+            wfp.bit_depth = 0;
+            wfp.color_description_present = 0;
+            let obu = hy.write(&wfp, Some(&sb_cdef), sbc).unwrap().to_vec();
+            let parsed = parse_with(&obu, None).unwrap();
+            assert_eq!(parsed.rec.fp.bit_depth, 10, "{what}: parsed bd");
+            assert_eq!(
+                parsed.colour,
+                [cp as u32, tc as u32, mc as u32, full as u32],
+                "{what}: parsed CICP"
+            );
+            let pl = [&pf_out[0][..], &pf_out[1][..], &pf_out[2][..]];
+            (obu, pack_u16_planes(&pl, [w, cw, cw], w, h, c444))
+        } else {
+            let mut wfp = rec.fp;
+            (wfp.loop_filter_level, wfp.enable_cdef) = ([0; 4], 0);
+            let obu = hy.write(&wfp, None, sbc).unwrap().to_vec();
+            let rw = hy.output().recon_w;
+            let pl = [
+                hy.recon_16(0).unwrap(),
+                hy.recon_16(1).unwrap(),
+                hy.recon_16(2).unwrap(),
+            ];
+            (obu, pack_u16_planes(&pl, rw.map(|x| x as usize), w, h, c444))
+        };
+
+        ext_decoded += check_10bit_decoders(std::slice::from_ref(&obu), w, h, c444, &want_le, &what);
+
+        // Tile reuse: same 10-bit picture reuses every tile; a single 10-bit LSB flip invalidates
+        // only that tile and matches a fresh Hybrid bit-for-bit.
+        let ntiles = tiles.rows * tiles.cols;
+        hy.closed_loop_16(&pic[0], &pic[1], &pic[2], w as u32, h as u32, &blocks, None, 0, q, cl, rl)
+            .unwrap();
+        assert_eq!(hy.reused_tiles(), ntiles, "{what}: all tiles reused");
+        if ntiles > 1 {
+            let mut pic_lsb = pic.clone();
+            pic_lsb[0][(h - 1) * w + (w - 1)] ^= 1;
+            hy.closed_loop_16(
+                &pic_lsb[0],
+                &pic_lsb[1],
+                &pic_lsb[2],
+                w as u32,
+                h as u32,
+                &blocks,
+                None,
+                0,
+                q,
+                cl,
+                rl,
+            )
+            .unwrap();
+            assert_eq!(hy.reused_tiles(), ntiles - 1, "{what}: LSB flip re-codes only 1 tile");
+            let mut fresh = make_hy(Hybrid::new().threads);
+            fresh
+                .closed_loop_16(
+                    &pic_lsb[0],
+                    &pic_lsb[1],
+                    &pic_lsb[2],
+                    w as u32,
+                    h as u32,
+                    &blocks,
+                    None,
+                    0,
+                    q,
+                    cl,
+                    rl,
+                )
+                .unwrap();
+            assert_eq!(hy.record(), fresh.record(), "{what}: LSB flip reuse record");
+            assert_eq!(hy.output().recon16, fresh.output().recon16, "{what}: LSB flip reuse recon16");
+        }
+
+        // Switching 10-bit -> 8-bit -> 10-bit on the same Hybrid invalidates tile reuse cleanly.
+        hy.set_bit_depth(8);
+        let y8: Vec<u8> = pic[0].iter().map(|&s| (s >> 2) as u8).collect();
+        let u8p: Vec<u8> = pic[1].iter().map(|&s| (s >> 2) as u8).collect();
+        let v8p: Vec<u8> = pic[2].iter().map(|&s| (s >> 2) as u8).collect();
+        hy.closed_loop(&y8, &u8p, &v8p, w as u32, h as u32, &blocks, None, 0, q, cl, rl)
+            .unwrap();
+        assert_eq!(hy.reused_tiles(), 0, "{what}: 10->8 invalidates reuse");
+        assert!(hy.recon(0).is_some() && hy.recon_16(0).is_none());
+        hy.set_bit_depth(10);
+        hy.closed_loop_16(&pic[0], &pic[1], &pic[2], w as u32, h as u32, &blocks, None, 0, q, cl, rl)
+            .unwrap();
+        assert_eq!(hy.reused_tiles(), 0, "{what}: 8->10 invalidates reuse");
+    }
+    assert!(pal_y_total > 0 && pal_uv_total > 0 && pal_gt255 > 0, "10-bit palettes: y={pal_y_total} uv={pal_uv_total} gt255={pal_gt255}");
+    assert!(ibc_frames > 0, "no 10-bit IntraBC frame triggered");
+    eprintln!(
+        "10-bit hybrid keys: {pal_y_total} Y / {pal_uv_total} UV palettes ({pal_gt255} > 255), {ibc_frames} IntraBC frames, {ext_decoded} external decodes exact"
+    );
+}
+
+/// 10-bit video sequences through [`Hybrid`] + [`Motion::classify_multi_16`] + [`Hybrid::postfilter_cpu_16`]:
+/// 4:2:0 (`.p3_10`, `cdf_from_ref`, filtered references, external `recon_out`, async `write_begin`/`write_end`)
+/// and 4:4:4 (`.p3HDR10`, `sb128`, odd-shift scroll, GOLDEN copy, coded subpel inter blocks, CfL, 10-bit
+/// palettes, filtered references). Every frame matches 1-thread vs multi-thread, our Decoder (copy + full),
+/// dav1d, and aomdec bit-exact.
+#[test]
+fn ten_bit_inter_sequences_and_postfilter() {
+    use crate::motion::{Motion, Plane16};
+    use crate::writer::{ParseState, parse_with, tile_layout_ex};
+
+    let cases = [
+        // (seed, w, h, c444, sb128, cl, rl, cicp)
+        (21u64, 384usize, 256usize, false, false, 1i32, 0i32, (12u8, 13u8, 1u8, true)),
+        (22, 320, 256, true, true, 1, 0, (12, 16, 9, true)),
+    ];
+    let (mut copies_total, mut golden_total, mut coded_inter_total, mut ext_decoded) = (0, 0, 0, 0);
+    for (seed, w, h, c444, sb128, cl, rl, (cp, tc, mc_c, full)) in cases {
+        let what = format!("10b-seq-s{seed}-{w}x{h}-{}{}", if c444 { "444" } else { "420" }, if sb128 { "-sb128" } else { "" });
+        let (cw, ch) = if c444 { (w, h) } else { (w.div_ceil(2), h.div_ceil(2)) };
+        let f0 = screen_pic_10(w, h, seed, false, c444);
+        let other = screen_pic_10(w, h, seed + 100, true, c444);
+        let dy = if c444 { 13usize } else { 16usize };
+        let mut rng = Rng(seed * 37 + 9);
+        let mut f1 = f0.clone();
+        let mut f2 = f0.clone();
+        // Frame 1: bottom half scrolled up by `dy`, top-center overwritten.
+        // Frame 2: bottom half reverts to frame 0 (GOLDEN), top-center changed again.
+        for p in 0..3 {
+            let (pw, ph, pdy, split_y) = if p == 0 || c444 {
+                (w, h, dy, 128.min(h))
+            } else {
+                (cw, ch, dy / 2, 64.min(ch))
+            };
+            for y in split_y..ph {
+                for x in 0..pw {
+                    f1[p][y * pw + x] = if y + pdy < ph {
+                        f0[p][(y + pdy) * pw + x]
+                    } else {
+                        rng.below(1024) as u16
+                    };
+                }
+            }
+            for y in 4..(split_y.saturating_sub(4)) {
+                for x in (pw / 4)..(pw * 3 / 4) {
+                    f1[p][y * pw + x] = other[p][y * pw + x];
+                    f2[p][y * pw + x] = other[p][((y + 24) % ph) * pw + (x + 11) % pw];
+                }
+            }
+        }
+        let frames = [f0, f1, f2];
+        fn planes16(f: &[Vec<u16>; 3], w: usize, h: usize, cw: usize, ch: usize) -> [Plane16<'_>; 3] {
+            [
+                Plane16 { data: &f[0], stride: w, width: w, height: h },
+                Plane16 { data: &f[1], stride: cw, width: cw, height: ch },
+                Plane16 { data: &f[2], stride: cw, width: cw, height: ch },
+            ]
+        }
+        let (mc, mr) = (mi_cols(w as i32), mi_rows(h as i32));
+        let sb_cols = w.div_ceil(64);
+        let tiles64 = tile_layout(w as u32, h as u32, if sb128 { 0 } else { cl }, if sb128 { 0 } else { rl }).unwrap();
+        let tiles128 = sb128.then(|| tile_layout_ex(w as u32, h as u32, cl, rl, true).unwrap());
+
+        let run = |threads: usize, use_async_and_ext_recon: bool, stats: &mut [usize; 3]| -> (Vec<Vec<u8>>, Vec<u8>) {
+            let mut rng = Rng(seed * 101 + 5);
+            let mut m = Motion::new();
+            m.set_chroma_444(c444);
+            let mut hy = Hybrid::new();
+            hy.threads = threads;
+            hy.set_bit_depth(10);
+            hy.set_chroma_444(c444);
+            hy.set_color(true, cp, tc, mc_c, full);
+            hy.set_palette(true);
+            let mut ps = ParseState::default();
+            let mut refs: Vec<[Vec<u16>; 3]> = Vec::new();
+            let mut obus = Vec::new();
+            let mut want_le = Vec::new();
+            let rw_ext = [
+                (mc as usize * 4),
+                (mc as usize * 4) >> if c444 { 0 } else { 1 },
+                (mc as usize * 4) >> if c444 { 0 } else { 1 },
+            ];
+            let rh_ext = [
+                (mr as usize * 4),
+                (mr as usize * 4) >> if c444 { 0 } else { 1 },
+                (mr as usize * 4) >> if c444 { 0 } else { 1 },
+            ];
+            let mut ext_buf = [
+                vec![0u16; rw_ext[0] * rh_ext[0]],
+                vec![0u16; rw_ext[1] * rh_ext[1]],
+                vec![0u16; rw_ext[2] * rh_ext[2]],
+            ];
+            for (k, f) in frames.iter().enumerate() {
+                let pic8 = Pic {
+                    w,
+                    h,
+                    y: f[0].iter().map(|&s| (s >> 2) as u8).collect(),
+                    u: vec![128; w.div_ceil(2) * h.div_ceil(2)],
+                    v: vec![128; w.div_ceil(2) * h.div_ceil(2)],
+                };
+                let mut blocks = partition(&pic8, &tiles64, &mut rng, Style::Variance, true);
+                let mut inter = Vec::new();
+                let mut fp = FrameParams {
+                    video: 1,
+                    sb128: sb128 as u8,
+                    cdf_from_ref: (k > 0) as u8,
+                    ..Default::default()
+                };
+                if k > 0 {
+                    let cur = planes16(f, w, h, cw, ch);
+                    let prev = planes16(&frames[k - 1], w, h, cw, ch);
+                    let g0 = planes16(&frames[0], w, h, cw, ch);
+                    let goldens = if k == 2 { &[g0][..] } else { &[][..] };
+                    let (nc, chosen) = m.classify_multi_16(&cur, &prev, goldens, 3, 4);
+                    stats[0] += nc;
+                    if k == 2 && chosen == Some(0) {
+                        stats[1] += m.sbs.iter().filter(|s| s.golden).count();
+                    }
+                    let sbs = m.sbs.clone();
+                    m.apply_ex(&sbs, sb_cols, &blocks, None, None, mr, mc, tiles128.as_ref())
+                        .unwrap();
+                    (blocks, inter) = (m.blocks.clone(), m.inter.clone());
+                    for (i, (b, bi)) in blocks.iter_mut().zip(inter.iter_mut()).enumerate() {
+                        let bs = b.bsize as i32;
+                        if bi.is_inter == 0
+                            && i % 5 == 1
+                            && bw4(bs) >= 2
+                            && bh4(bs) >= 2
+                            && bw4(bs) <= 16
+                            && bh4(bs) <= 16
+                        {
+                            *b = Block {
+                                mi_row: b.mi_row,
+                                mi_col: b.mi_col,
+                                bsize: b.bsize,
+                                ..Block::default()
+                            };
+                            (bi.is_inter, bi.mv_row, bi.mv_col) = (1, -18 + 2 * (i % 5) as i16, 10 - 4 * (i % 3) as i16);
+                        }
+                    }
+                    (fp.frame_type, fp.refresh_frame_flags, fp.mv_precision, fp.allow_screen_content_tools) =
+                        (FRAME_INTER, 1, 1, 1);
+                    fp.golden_slot = if k == 2 && chosen == Some(0) { 2 } else { 0 };
+                } else if let Some(t) = tiles128.as_ref() {
+                    m.apply_ex(&[], 0, &blocks, None, None, mr, mc, Some(t)).unwrap();
+                    blocks = m.blocks.clone();
+                }
+                let ref_pic = (k > 0).then(|| RefPicture16 {
+                    plane: [&refs[k - 1][0], &refs[k - 1][1], &refs[k - 1][2]],
+                    stride: [w, cw, cw],
+                    cdfs: None,
+                });
+                let gold_pic = (k == 2 && fp.golden_slot != 0).then(|| RefPicture16 {
+                    plane: [&refs[0][0], &refs[0][1], &refs[0][2]],
+                    stride: [w, cw, cw],
+                    cdfs: None,
+                });
+                let video = Video16 {
+                    fp,
+                    inter: &inter,
+                    reference: ref_pic,
+                    golden: gold_pic,
+                    padded: None,
+                };
+                if use_async_and_ext_recon && !c444 && k > 0 {
+                    // Caller-supplied external recon_out on inter frame without postfilter.
+                    let [ea, eb, ec] = &mut ext_buf;
+                    hy.closed_loop_ex_16(
+                        &f[0],
+                        &f[1],
+                        &f[2],
+                        w as u32,
+                        h as u32,
+                        &blocks,
+                        None,
+                        0,
+                        88,
+                        cl,
+                        rl,
+                        Some(&video),
+                        Some([ea, eb, ec]),
+                    )
+                    .unwrap_or_else(|e| panic!("{what} frame {k}: {e}"));
+                    assert!(hy.recon_16(0).is_none());
+                    let mut wfp = hy.record().fp;
+                    // Sequence header enabled CDEF on frame 0: keep enable_cdef=1 with zeroed presets
+                    // so frame_header still codes cdef_params() while disabling filtering.
+                    wfp.loop_filter_level = [0; 4];
+                    wfp.enable_cdef = 1;
+                    wfp.cdef_bits = 0;
+                    wfp.cdef_y_pri = [0; 8];
+                    wfp.cdef_y_sec = [0; 8];
+                    wfp.cdef_uv_pri = [0; 8];
+                    wfp.cdef_uv_sec = [0; 8];
+                    let mut job = hy.write_begin(&wfp, None, sb_cols, ENC_NO_SEQ_HEADER).unwrap();
+                    job.run().unwrap();
+                    let obu = Hybrid::job_bitstream(&job).to_vec();
+                    hy.write_end(job).unwrap();
+                    let parsed = parse_with(&obu, Some(&mut ps)).unwrap();
+                    assert_eq!(parsed.rec.fp.bit_depth, 10);
+                    let pl = [&ext_buf[0][..], &ext_buf[1][..], &ext_buf[2][..]];
+                    want_le.extend_from_slice(&pack_u16_planes(&pl, rw_ext, w, h, c444));
+                    // Crop into tight w x h / cw x ch for next frame's reference.
+                    let mut tight = [vec![0u16; w * h], vec![0u16; cw * ch], vec![0u16; cw * ch]];
+                    for (pl_i, (pw, ph)) in [(w, h), (cw, ch), (cw, ch)].into_iter().enumerate() {
+                        for yy in 0..ph {
+                            tight[pl_i][yy * pw..][..pw]
+                                .copy_from_slice(&ext_buf[pl_i][yy * rw_ext[pl_i]..][..pw]);
+                        }
+                    }
+                    refs.push(tight);
+                    obus.push(obu);
+                } else {
+                    hy.closed_loop_ex_16(
+                        &f[0],
+                        &f[1],
+                        &f[2],
+                        w as u32,
+                        h as u32,
+                        &blocks,
+                        None,
+                        0,
+                        88,
+                        cl,
+                        rl,
+                        Some(&video),
+                        None,
+                    )
+                    .unwrap_or_else(|e| panic!("{what} frame {k}: {e}"));
+                    if k > 0 {
+                        let rec = hy.record();
+                        assert_eq!(rec.fp.cdf_from_ref, 1, "{what} frame {k}: cdf_from_ref");
+                        for (i, bi) in rec.inter.iter().enumerate() {
+                            if bi.is_inter != 0
+                                && (rec.block_txb[i]..rec.block_txb[i + 1]).any(|t| rec.txb[t as usize].eob > 0)
+                            {
+                                stats[2] += 1;
+                            }
+                        }
+                    }
+                    let mut filtered = [vec![0u16; w * h], vec![0u16; cw * ch], vec![0u16; cw * ch]];
+                    let mut sb_cdef = Vec::new();
+                    let pfp = {
+                        let [a, b, c] = &mut filtered;
+                        hy.postfilter_cpu_16([a, b, c], [w, cw, cw], &mut sb_cdef).unwrap()
+                    };
+                    let flags = if k > 0 { ENC_NO_SEQ_HEADER } else { 0 };
+                    let obu = if use_async_and_ext_recon {
+                        let mut job = hy.write_begin(&pfp, Some(&sb_cdef), sb_cols, flags).unwrap();
+                        job.run().unwrap();
+                        let b = Hybrid::job_bitstream(&job).to_vec();
+                        hy.write_end(job).unwrap();
+                        b
+                    } else {
+                        hy.write_ex(&pfp, Some(&sb_cdef), sb_cols, flags).unwrap().to_vec()
+                    };
+                    let parsed = parse_with(&obu, Some(&mut ps)).unwrap();
+                    assert_eq!(parsed.rec.fp.bit_depth, 10);
+                    assert_eq!(parsed.rec.fp.cdf_from_ref, (k > 0) as u8);
+                    let pl = [&filtered[0][..], &filtered[1][..], &filtered[2][..]];
+                    want_le.extend_from_slice(&pack_u16_planes(&pl, [w, cw, cw], w, h, c444));
+                    refs.push(filtered);
+                    obus.push(obu);
+                }
+            }
+            (obus, want_le)
+        };
+
+        let mut stats = [0usize; 3];
+        let (obus_mt, want_mt) = run(Hybrid::new().threads, false, &mut stats);
+        let (obus_1t, want_1t) = run(1, false, &mut [0; 3]);
+        assert!(obus_mt == obus_1t && want_mt == want_1t, "{what}: 1t vs mt");
+        ext_decoded += check_10bit_decoders(&obus_mt, w, h, c444, &want_mt, &what);
+
+        // Async write_begin/write_end (and external recon_out for 4:2:0) also decode bit-exact.
+        let (obus_async, want_async) = run(Hybrid::new().threads, true, &mut [0; 3]);
+        if c444 {
+            assert_eq!(obus_async, obus_mt, "{what}: async write matches sync");
+        }
+        ext_decoded += check_10bit_decoders(&obus_async, w, h, c444, &want_async, &format!("{what}-async"));
+
+        copies_total += stats[0];
+        golden_total += stats[1];
+        coded_inter_total += stats[2];
+    }
+    assert!(copies_total > 10, "copies {copies_total}");
+    assert!(golden_total > 0, "golden copies {golden_total}");
+    assert!(coded_inter_total > 10, "coded inter {coded_inter_total}");
+    eprintln!(
+        "10-bit hybrid sequences: {copies_total} copies, {golden_total} golden, {coded_inter_total} coded inter, {ext_decoded} external decodes exact"
+    );
+}
+
+/// 10-bit C API round-trip: exercises every Step 3 C entry point (`av1enc_hybrid_set_bit_depth`,
+/// `av1enc_hybrid_set_color`, `av1enc_ibc_hashes_compute_16`, `av1enc_motion_classify_multi_16`,
+/// `av1enc_hybrid_closed_loop_ex_16`, `av1enc_hybrid_recon_16`, `av1enc_hybrid_source_16`,
+/// `av1enc_hybrid_postfilter_cpu_16`, `av1g_postfilter_16`, and async `write_begin`/`write_end`).
+#[cfg(feature = "capi")]
+#[test]
+fn ten_bit_capi() {
+    use crate::capi::*;
+    use crate::types::RefPlanes16C;
+
+    let (w, h) = (192usize, 128usize);
+    let (cw, ch) = (w / 2, h / 2);
+    let f0 = screen_pic_10(w, h, 31, false, false);
+    let mut f1 = f0.clone();
+    // Scroll bottom half up 16 rows in luma / 8 in chroma so motion_classify_multi_16 finds copies.
+    for y in 64..h {
+        for x in 0..w {
+            f1[0][y * w + x] = if y + 16 < h { f0[0][(y + 16) * w + x] } else { 512 };
+        }
+    }
+    for p in 1..3 {
+        for y in 32..ch {
+            for x in 0..cw {
+                f1[p][y * cw + x] = if y + 8 < ch { f0[p][(y + 8) * cw + x] } else { 512 };
+            }
+        }
+    }
+    let pic8 = Pic {
+        w,
+        h,
+        y: f0[0].iter().map(|&s| (s >> 2) as u8).collect(),
+        u: vec![128; cw * ch],
+        v: vec![128; cw * ch],
+    };
+    let tiles = tile_layout(w as u32, h as u32, 0, 0).unwrap();
+    let blocks = partition(&pic8, &tiles, &mut Rng(42), Style::Variance, false);
+    let sb_cols = w.div_ceil(64);
+    let sb_count = sb_cols * h.div_ceil(64);
+
+    // Direct Rust reference for key frame.
+    let mut direct = Hybrid::new();
+    direct.set_bit_depth(10);
+    direct.set_color(true, 12, 16, 9, true);
+    direct.set_intrabc(true);
+    direct.set_palette(true);
+    let mut rust_hashes = Vec::new();
+    hash_ibc_picture_16(&f0[0], w as u32, h as u32, &mut rust_hashes, direct.threads);
+    direct.use_ibc_hashes_bd(&mut rust_hashes, w as u32, h as u32, 10);
+    let key_video_fp = FrameParams {
+        video: 1,
+        ..Default::default()
+    };
+    let key_video = Video16 {
+        fp: key_video_fp,
+        inter: &[],
+        reference: None,
+        golden: None,
+        padded: None,
+    };
+    direct
+        .closed_loop_ex_16(
+            &f0[0],
+            &f0[1],
+            &f0[2],
+            w as u32,
+            h as u32,
+            &blocks,
+            None,
+            0,
+            88,
+            0,
+            0,
+            Some(&key_video),
+            None,
+        )
+        .unwrap();
+
+    let mut err = [0 as core::ffi::c_char; 256];
+    // SAFETY: handles created/destroyed in this test; plane/block/output buffers cover the picture.
+    unsafe {
+        let hh = av1enc_hybrid_create();
+        let ibc_h = av1enc_ibc_hashes_create();
+        let mh = av1enc_motion_create();
+        av1enc_hybrid_set_bit_depth(hh, 10);
+        av1enc_hybrid_set_color(hh, 1, 12, 16, 9, 1);
+        av1enc_hybrid_set_intrabc(hh, 1);
+        av1enc_hybrid_set_palette(hh, 1);
+        av1enc_ibc_hashes_compute_16(ibc_h, f0[0].as_ptr(), w as u32, h as u32);
+        av1enc_hybrid_use_ibc_hashes(hh, ibc_h);
+
+        let rc = av1enc_hybrid_closed_loop_ex_16(
+            hh,
+            f0[0].as_ptr(),
+            f0[1].as_ptr(),
+            f0[2].as_ptr(),
+            w as u32,
+            h as u32,
+            blocks.as_ptr(),
+            blocks.len() as u32,
+            core::ptr::null(),
+            0,
+            88,
+            0,
+            0,
+            &key_video_fp,
+            core::ptr::null(),
+            core::ptr::null(),
+            core::ptr::null(),
+            core::ptr::null(),
+            err.as_mut_ptr(),
+            err.len(),
+        );
+        assert_eq!(rc, OK);
+        let r = &*av1enc_hybrid_record(hh);
+        assert_eq!(r.fp.bit_depth, 10);
+        assert_eq!(r.fp.color_primaries, 12);
+        assert_eq!(r.fp.transfer_characteristics, 16);
+        assert_eq!(r.fp.matrix_coefficients, 9);
+        assert_eq!(r.fp.color_range, 1);
+        assert_eq!(r.n_txb as usize, direct.record().txb.len());
+        assert_eq!(
+            core::slice::from_raw_parts(r.coeffs, r.n_coeffs as usize),
+            &direct.record().coeffs[..]
+        );
+        let recon0_y = core::slice::from_raw_parts(av1enc_hybrid_recon_16(hh, 0), w * h);
+        let recon0_u = core::slice::from_raw_parts(av1enc_hybrid_recon_16(hh, 1), cw * ch);
+        let recon0_v = core::slice::from_raw_parts(av1enc_hybrid_recon_16(hh, 2), cw * ch);
+        assert_eq!(recon0_y, direct.recon_16(0).unwrap());
+        assert_eq!(recon0_u, direct.recon_16(1).unwrap());
+        assert_eq!(recon0_v, direct.recon_16(2).unwrap());
+        let mut src_stride = 0;
+        let src_ptr = av1enc_hybrid_source_16(hh, 0, &mut src_stride);
+        assert!(!src_ptr.is_null() && src_stride as usize >= w);
+
+        // Postfilter via av1enc_hybrid_postfilter_cpu_16 + async write_begin/run/end, then verify
+        // standalone av1g_postfilter_16 produces bit-exact output on a copy of recon0.
+        let mut pf0 = [vec![0u16; w * h], vec![0u16; cw * ch], vec![0u16; cw * ch]];
+        let pf_ptrs = [pf0[0].as_mut_ptr(), pf0[1].as_mut_ptr(), pf0[2].as_mut_ptr()];
+        let pf_strides = [w as core::ffi::c_int, cw as core::ffi::c_int, cw as core::ffi::c_int];
+        let pf_lens = [w * h, cw * ch, cw * ch];
+        let mut pfp = FrameParams::default();
+        let mut sb_cdef = vec![0i8; sb_count];
+        let rc = av1enc_hybrid_postfilter_cpu_16(
+            hh,
+            pf_ptrs.as_ptr(),
+            pf_strides.as_ptr(),
+            pf_lens.as_ptr(),
+            &mut pfp,
+            sb_cdef.as_mut_ptr(),
+            sb_count,
+            err.as_mut_ptr(),
+            err.len(),
+        );
+        assert_eq!(rc, OK);
+        let mut job: *mut WriteJobHandle = core::ptr::null_mut();
+        let rc = av1enc_hybrid_write_begin(
+            hh,
+            &pfp,
+            sb_cdef.as_ptr(),
+            sb_cols as core::ffi::c_int,
+            0,
+            &mut job,
+            err.as_mut_ptr(),
+            err.len(),
+        );
+        assert_eq!(rc, OK);
+        assert_eq!(av1enc_write_job_run(job, err.as_mut_ptr(), err.len()), OK);
+        let (mut obu_ptr, mut obu_len) = (core::ptr::null(), 0usize);
+        av1enc_write_job_bitstream(job, &mut obu_ptr, &mut obu_len);
+        let obu0 = core::slice::from_raw_parts(obu_ptr, obu_len).to_vec();
+        assert_eq!(av1enc_hybrid_write_end(hh, job, err.as_mut_ptr(), err.len()), OK);
+
+        // Standalone av1g_postfilter_16 on a copy of pre-filter recon0 matches pf0 bit-exact.
+        let mut standalone = [recon0_y.to_vec(), recon0_u.to_vec(), recon0_v.to_vec()];
+        let st_ptrs = [
+            standalone[0].as_mut_ptr(),
+            standalone[1].as_mut_ptr(),
+            standalone[2].as_mut_ptr(),
+        ];
+        assert_eq!(
+            av1g_postfilter_16(av1enc_hybrid_record(hh), st_ptrs.as_ptr(), pf_strides.as_ptr()),
+            OK
+        );
+        assert_eq!(standalone, pf0, "av1g_postfilter_16 vs postfilter_cpu_16");
+
+        // Classify 10-bit motion (f1 vs f0, with f0 as golden) via av1enc_motion_classify_multi_16.
+        let cur_p = [f1[0].as_ptr(), f1[1].as_ptr(), f1[2].as_ptr()];
+        let prev_p = [f0[0].as_ptr(), f0[1].as_ptr(), f0[2].as_ptr()];
+        let strides = [w as core::ffi::c_int, cw as core::ffi::c_int, cw as core::ffi::c_int];
+        let mut sb_motion = vec![0i32; 3 * sb_count];
+        let mut chosen = -1;
+        let copies = av1enc_motion_classify_multi_16(
+            mh,
+            cur_p.as_ptr(),
+            strides.as_ptr(),
+            prev_p.as_ptr(),
+            strides.as_ptr(),
+            prev_p.as_ptr(),
+            strides.as_ptr(),
+            1,
+            w as core::ffi::c_int,
+            h as core::ffi::c_int,
+            3,
+            4,
+            sb_motion.as_mut_ptr(),
+            &mut chosen,
+        );
+        assert!(copies >= 2, "expected 10-bit motion copies, got {copies}");
+
+        // Inter frame with RefPlanes16C and caller-supplied recon_out.
+        let inter_fp = FrameParams {
+            video: 1,
+            frame_type: FRAME_INTER,
+            refresh_frame_flags: 1,
+            allow_screen_content_tools: 1,
+            cdf_from_ref: 1,
+            ..Default::default()
+        };
+        let inter_entries: Vec<BlockInter> = blocks
+            .iter()
+            .enumerate()
+            .map(|(i, _)| BlockInter {
+                is_inter: (i % 3 == 0) as u8,
+                ..Default::default()
+            })
+            .collect();
+        let mut inter_blocks = blocks.clone();
+        for (b, bi) in inter_blocks.iter_mut().zip(&inter_entries) {
+            if bi.is_inter != 0 {
+                *b = Block {
+                    mi_row: b.mi_row,
+                    mi_col: b.mi_col,
+                    bsize: b.bsize,
+                    ..Block::default()
+                };
+            }
+        }
+        let ref_c = RefPlanes16C {
+            plane: [pf0[0].as_ptr(), pf0[1].as_ptr(), pf0[2].as_ptr()],
+            stride: [w as core::ffi::c_int, cw as core::ffi::c_int, cw as core::ffi::c_int],
+            cdfs: core::ptr::null(),
+        };
+        let mut ext_recon1 = [vec![0u16; w * h], vec![0u16; cw * ch], vec![0u16; cw * ch]];
+        let ext_ptrs = [
+            ext_recon1[0].as_mut_ptr(),
+            ext_recon1[1].as_mut_ptr(),
+            ext_recon1[2].as_mut_ptr(),
+        ];
+        let rc = av1enc_hybrid_closed_loop_ex_16(
+            hh,
+            f1[0].as_ptr(),
+            f1[1].as_ptr(),
+            f1[2].as_ptr(),
+            w as u32,
+            h as u32,
+            inter_blocks.as_ptr(),
+            inter_blocks.len() as u32,
+            core::ptr::null(),
+            0,
+            88,
+            0,
+            0,
+            &inter_fp,
+            inter_entries.as_ptr(),
+            &ref_c,
+            core::ptr::null(),
+            ext_ptrs.as_ptr(),
+            err.as_mut_ptr(),
+            err.len(),
+        );
+        assert_eq!(rc, OK);
+        let mut wfp1 = (*av1enc_hybrid_record(hh)).fp;
+        // Sequence header enabled CDEF on frame 0: keep enable_cdef=1 with zeroed presets.
+        wfp1.loop_filter_level = [0; 4];
+        wfp1.enable_cdef = 1;
+        wfp1.cdef_bits = 0;
+        wfp1.cdef_y_pri = [0; 8];
+        wfp1.cdef_y_sec = [0; 8];
+        wfp1.cdef_uv_pri = [0; 8];
+        wfp1.cdef_uv_sec = [0; 8];
+        let (mut obu1_ptr, mut obu1_len) = (core::ptr::null_mut(), 0usize);
+        let rc = av1enc_hybrid_write_ex(
+            hh,
+            &wfp1,
+            core::ptr::null(),
+            sb_cols as core::ffi::c_int,
+            ENC_NO_SEQ_HEADER,
+            &mut obu1_ptr,
+            &mut obu1_len,
+            err.as_mut_ptr(),
+            err.len(),
+        );
+        assert_eq!(rc, OK);
+        unsafe extern "C" {
+            fn free(p: *mut core::ffi::c_void);
+        }
+        let obu1 = core::slice::from_raw_parts(obu1_ptr, obu1_len).to_vec();
+        free(obu1_ptr as *mut core::ffi::c_void);
+
+        let mut want_le = pack_u16_planes(&[&pf0[0], &pf0[1], &pf0[2]], [w, cw, cw], w, h, false);
+        want_le.extend_from_slice(&pack_u16_planes(
+            &[&ext_recon1[0], &ext_recon1[1], &ext_recon1[2]],
+            [w, cw, cw],
+            w,
+            h,
+            false,
+        ));
+        check_10bit_decoders(&[obu0, obu1], w, h, false, &want_le, "10b-capi");
+
+        av1enc_motion_destroy(mh);
+        av1enc_ibc_hashes_destroy(ibc_h);
+        av1enc_hybrid_destroy(hh);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
 // snapshots
 // ---------------------------------------------------------------------------------------------
 

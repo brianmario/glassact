@@ -472,7 +472,7 @@ private struct SavedHostCard: View {
             } else if colorPref == .tenBit && item.host.hostSupports10Bit != false {
                 MicroBadge(text: "10-bit")
             }
-            if s.videoAV1 && colorPref == .automatic && item.host.hostSupportsAV1 != false {
+            if s.videoAV1 && item.host.hostSupportsAV1 != false {
                 MicroBadge(text: "AV1")
             }
             if audioPref == .surround71 && item.host.hostSupportsSurround71 != false {
@@ -542,9 +542,7 @@ private struct SavedHostCard: View {
         let mode = s.shareMode == 1 ? "One Window" : (ConnectModel.Resolution(rawValue: s.resolution)?.title ?? "Display")
         let colorPref = ColorPreference(rawValue: s.colorPreference) ?? .automatic
         let codec: String
-        if colorPref != .automatic {
-            codec = "HEVC"
-        } else if s.videoAV1 {
+        if s.videoAV1 {
             codec = item.host.hostSupportsAV1 == false ? "HEVC (host offers HEVC only)" : "AV1"
         } else {
             codec = "HEVC"
@@ -1076,11 +1074,7 @@ private struct ConnectionOverridesFields: View {
         }
         Toggle("Fill the screen in full screen", isOn: $settings.fullScreenReshapesHost)
         Toggle("Use AV1 video", isOn: $settings.videoAV1)
-        if settings.videoAV1 && settings.colorPreference != ColorPreference.automatic.rawValue {
-            Text("10-bit and HDR use HEVC video; AV1 is disabled while active.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-        } else if settings.videoAV1 && hostSupportsAV1 == false {
+        if settings.videoAV1 && hostSupportsAV1 == false {
             Text("This host offered HEVC only on the last connection.")
                 .font(.caption)
                 .foregroundStyle(.secondary)

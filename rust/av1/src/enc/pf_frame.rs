@@ -33,7 +33,9 @@ pub struct GpuPfFrame {
     pub cdef_y_sec: [i32; 8],
     pub cdef_uv_pri: [i32; 8],
     pub cdef_uv_sec: [i32; 8],
-    pub _pad2: i32,
+    /// 10 for 10-bit uint16_t sample planes, 0 for 8-bit (matches legacy zero trailing pad so
+    /// 8-bit `pf_frame_snapshot` stays byte-identical).
+    pub bit_depth: i32,
 }
 
 const _: () = assert!(size_of::<GpuPfFrame>() == 280);
@@ -74,6 +76,7 @@ pub fn pf_frame(fp: &FrameParams, a: &GaPfAddrs) -> GpuPfFrame {
         cdef_y_sec: f.cdef_y_sec,
         cdef_uv_pri: f.cdef_uv_pri,
         cdef_uv_sec: f.cdef_uv_sec,
+        bit_depth: if f.bd() == 10 { 10 } else { 0 },
         ..Default::default()
     }
 }

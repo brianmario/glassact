@@ -48,12 +48,20 @@ impl Lane for V {
     fn bfly(a: V, b: V, c: i32, s: i32, r: i32, e: &mut E) -> (V, V) {
         // SAFETY: NEON is part of the aarch64 baseline; no memory access.
         unsafe {
-            debug_assert!(r == 16);
+            debug_assert!(r == 16 || r == 18);
             let x = vmlsq_n_s32(vmulq_n_s32(a.0, c), b.0, s);
             let y = vmlaq_n_s32(vmulq_n_s32(a.0, s), b.0, c);
             let (xa, yb) = (vrshrq_n_s32::<12>(x), vrshrq_n_s32::<12>(y));
-            let k = vdupq_n_s32(1 << 15);
-            e.a16 = vorrq_s32(e.a16, vorrq_s32(vaddq_s32(xa, k), vaddq_s32(yb, k)));
+            if r == 16 {
+                let k = vdupq_n_s32(1 << 15);
+                e.a16 = vorrq_s32(e.a16, vorrq_s32(vaddq_s32(xa, k), vaddq_s32(yb, k)));
+            } else {
+                let k = vdupq_n_s32(1 << 17);
+                e.any = vorrq_s32(
+                    e.any,
+                    vorrq_s32(vshrq_n_s32::<18>(vaddq_s32(xa, k)), vshrq_n_s32::<18>(vaddq_s32(yb, k))),
+                );
+            }
             (V(xa), V(yb))
         }
     }
@@ -157,7 +165,7 @@ fn st(d: &mut [i32], v: int32x4_t) {
 /// The row pass, 4 rows at a time: `res` (h x w) from `dq` (th x tw), rounded by the row shift and
 /// clamped to 16 bits.
 #[inline(always)]
-fn rows<const N: u32, const M: usize>(
+fn rows<const N: u32, const M: usize, const R: i32>(
     dq: &[i32],
     tw: usize,
     th: usize,
@@ -205,7 +213,7 @@ fn rows<const N: u32, const M: usize>(
             for v in &mut t[tw..w] {
                 *v = V::zero();
             }
-            inv_1d_n::<V, N, M>(&mut t, kind, 16, e);
+            inv_1d_n::<V, N, M>(&mut t, kind, R, e);
             for k in (0..w).step_by(4) {
                 let f = |v: V| vmovl_s16(vqmovn_s32(vrshlq_s32(v.0, sh)));
                 let c = transpose4(f(t[k]), f(t[k + 1]), f(t[k + 2]), f(t[k + 3]));
@@ -237,7 +245,7 @@ fn cols<const N: u32, const M: usize>(w: usize, kind: i32, res: &mut [i32], e: &
 }
 
 #[inline(never)]
-fn rows_n<const N: u32, const M: usize>(
+fn rows_n<const N: u32, const M: usize, const R: i32>(
     dq: &[i32],
     tw: usize,
     th: usize,
@@ -249,9 +257,9 @@ fn rows_n<const N: u32, const M: usize>(
     e: &mut E,
 ) {
     match kind {
-        K_DCT => rows::<N, M>(dq, tw, th, h, K_DCT, rect, shift, res, e),
-        K_ADST => rows::<N, M>(dq, tw, th, h, K_ADST, rect, shift, res, e),
-        _ => rows::<N, M>(dq, tw, th, h, K_IDT, rect, shift, res, e),
+        K_DCT => rows::<N, M, R>(dq, tw, th, h, K_DCT, rect, shift, res, e),
+        K_ADST => rows::<N, M, R>(dq, tw, th, h, K_ADST, rect, shift, res, e),
+        _ => rows::<N, M, R>(dq, tw, th, h, K_IDT, rect, shift, res, e),
     }
 }
 #[inline(never)]
@@ -547,11 +555,56 @@ pub(super) fn inv_txfm2d(dq: &[i32], tx_sz: i32, tx_type: i32, res: &mut [i32]) 
         }
         let mut e = E::new();
         match log2w {
-            2 => rows_n::<2, 4>(dq, tw, th, h, rk, rect, shift, res, &mut e),
-            3 => rows_n::<3, 8>(dq, tw, th, h, rk, rect, shift, res, &mut e),
-            4 => rows_n::<4, 16>(dq, tw, th, h, rk, rect, shift, res, &mut e),
-            5 => rows_n::<5, 32>(dq, tw, th, h, rk, rect, shift, res, &mut e),
-            _ => rows_n::<6, 64>(dq, tw, th, h, rk, rect, shift, res, &mut e),
+            2 => rows_n::<2, 4, 16>(dq, tw, th, h, rk, rect, shift, res, &mut e),
+            3 => rows_n::<3, 8, 16>(dq, tw, th, h, rk, rect, shift, res, &mut e),
+            4 => rows_n::<4, 16, 16>(dq, tw, th, h, rk, rect, shift, res, &mut e),
+            5 => rows_n::<5, 32, 16>(dq, tw, th, h, rk, rect, shift, res, &mut e),
+            _ => rows_n::<6, 64, 16>(dq, tw, th, h, rk, rect, shift, res, &mut e),
+        }
+        match log2h {
+            2 => cols_n::<2, 4>(w, ck, res, &mut e),
+            3 => cols_n::<3, 8>(w, ck, res, &mut e),
+            4 => cols_n::<4, 16>(w, ck, res, &mut e),
+            5 => cols_n::<5, 32>(w, ck, res, &mut e),
+            _ => cols_n::<6, 64>(w, ck, res, &mut e),
+        }
+        !e.bad()
+    }
+}
+
+/// 10-bit [`super::inv_txfm2d_bd`] in NEON (`row_r = 18`, `col_r = 16`). Falls back to scalar on
+/// 4-point ADST row passes (where 18-bit inputs can exceed `i32` before `wchk`) or range violations.
+pub(super) fn inv_txfm2d_10(dq: &[i32], tx_sz: i32, tx_type: i32, res: &mut [i32]) -> bool {
+    // SAFETY: NEON is part of the aarch64 baseline; no memory access.
+    unsafe {
+        let log2w = Tx_Width_Log2[tx_sz as usize] as u32;
+        let log2h = Tx_Height_Log2[tx_sz as usize] as u32;
+        let (rk, ck) = (row_kind(tx_type), col_kind(tx_type));
+        if rk == K_ADST && log2w == 2 {
+            return false;
+        }
+        let (w, h) = (1usize << log2w, 1usize << log2h);
+        let (tw, th) = (w.min(32), h.min(32));
+        let dq = &dq[..tw * th];
+        let res = &mut res[..w * h];
+        let (mut lo, mut hi) = (vdupq_n_s32(0), vdupq_n_s32(0));
+        for c in dq.as_chunks::<4>().0 {
+            let v = ld(c);
+            lo = vminq_s32(lo, v);
+            hi = vmaxq_s32(hi, v);
+        }
+        if vminvq_s32(lo) < -(1 << 17) || vmaxvq_s32(hi) > (1 << 17) - 1 {
+            return false;
+        }
+        let rect = log2w.abs_diff(log2h) == 1;
+        let shift = Transform_Row_Shift[tx_sz as usize] as i32;
+        let mut e = E::new();
+        match log2w {
+            2 => rows_n::<2, 4, 18>(dq, tw, th, h, rk, rect, shift, res, &mut e),
+            3 => rows_n::<3, 8, 18>(dq, tw, th, h, rk, rect, shift, res, &mut e),
+            4 => rows_n::<4, 16, 18>(dq, tw, th, h, rk, rect, shift, res, &mut e),
+            5 => rows_n::<5, 32, 18>(dq, tw, th, h, rk, rect, shift, res, &mut e),
+            _ => rows_n::<6, 64, 18>(dq, tw, th, h, rk, rect, shift, res, &mut e),
         }
         match log2h {
             2 => cols_n::<2, 4>(w, ck, res, &mut e),

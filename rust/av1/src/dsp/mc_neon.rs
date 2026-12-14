@@ -164,3 +164,97 @@ pub(super) fn v_pass(inter: &[i16], w: usize, h: usize, f: &[i16; 8], dst: &mut 
         }
     }
 }
+
+// ---- 10-bit NEON passes (i32 accumulation via `dot`; clamped to 0..=1023) ----
+
+/// 8 source vectors of 8 10-bit samples starting at `p` (tap t: p[t..t+8]) as i16.
+///
+/// # Safety
+/// p[0..15] must be readable.
+#[inline(always)]
+unsafe fn taps_u16(p: *const u16) -> [int16x8_t; 8] {
+    unsafe {
+        let a = vreinterpretq_s16_u16(vld1q_u16(p));
+        let b = vreinterpretq_s16_u16(vld1q_u16(p.add(7))); // p[7..15]
+        let b = vextq_s16::<1>(b, b); // p[8..15] in lanes 0..6
+        [
+            a,
+            vextq_s16::<1>(a, b),
+            vextq_s16::<2>(a, b),
+            vextq_s16::<3>(a, b),
+            vextq_s16::<4>(a, b),
+            vextq_s16::<5>(a, b),
+            vextq_s16::<6>(a, b),
+            vextq_s16::<7>(a, b),
+        ]
+    }
+}
+
+/// Clip1_10 (`0..=1023`) of two i32x4 halves into 8 `u16`s at `d`.
+#[inline(always)]
+unsafe fn store_u16(d: *mut u16, lo: int32x4_t, hi: int32x4_t) {
+    unsafe {
+        let max10 = vdupq_n_u16(1023);
+        let n = vcombine_u16(vqmovun_s32(lo), vqmovun_s32(hi));
+        vst1q_u16(d, vminq_u16(n, max10));
+    }
+}
+
+pub(super) fn h_only_16(src: &[u16], ss: usize, w: usize, h: usize, f: &[i16; 8], dst: &mut [u16], ds: usize) {
+    assert!(h > 0 && src.len() >= (h - 1) * ss + w + 7 && dst.len() >= (h - 1) * ds + w);
+    // SAFETY: NEON is baseline on aarch64; reads src[r * ss + c .. + 15] and writes dst[r * ds + c .. + 8].
+    unsafe {
+        for r in 0..h {
+            for c in (0..w).step_by(8) {
+                let (lo, hi) = dot(taps_u16(src.as_ptr().add(r * ss + c)), f);
+                let lo = vrshrq_n_s32::<4>(vrshrq_n_s32::<3>(lo));
+                let hi = vrshrq_n_s32::<4>(vrshrq_n_s32::<3>(hi));
+                store_u16(dst.as_mut_ptr().add(r * ds + c), lo, hi);
+            }
+        }
+    }
+}
+
+pub(super) fn v_only_16(src: &[u16], ss: usize, w: usize, h: usize, f: &[i16; 8], dst: &mut [u16], ds: usize) {
+    assert!(h > 0 && src.len() >= (h + 6) * ss + w && dst.len() >= (h - 1) * ds + w);
+    // SAFETY: as h_only_16; 8 u16 samples of rows r .. r + 7 at column c.
+    unsafe {
+        for c in (0..w).step_by(8) {
+            let p = src.as_ptr().add(c);
+            let d = dst.as_mut_ptr().add(c);
+            v_rows(h, |k| vreinterpretq_s16_u16(vld1q_u16(p.add(k * ss))), |r, v| {
+                let (lo, hi) = dot(v, f);
+                store_u16(d.add(r * ds), vrshrq_n_s32::<7>(lo), vrshrq_n_s32::<7>(hi));
+            });
+        }
+    }
+}
+
+pub(super) fn h_pass_16(src: &[u16], ss: usize, w: usize, rows: usize, f: &[i16; 8], inter: &mut [i16]) {
+    assert!(rows > 0 && src.len() >= (rows - 1) * ss + w + 7 && inter.len() >= rows * w);
+    // SAFETY: as h_only_16; inter holds (sum + 4) >> 3 in [-5115, 21227], which fits i16.
+    unsafe {
+        for r in 0..rows {
+            for c in (0..w).step_by(8) {
+                let (lo, hi) = dot(taps_u16(src.as_ptr().add(r * ss + c)), f);
+                let o = vcombine_s16(vmovn_s32(vrshrq_n_s32::<3>(lo)), vmovn_s32(vrshrq_n_s32::<3>(hi)));
+                vst1q_s16(inter.as_mut_ptr().add(r * w + c), o);
+            }
+        }
+    }
+}
+
+pub(super) fn v_pass_16(inter: &[i16], w: usize, h: usize, f: &[i16; 8], dst: &mut [u16], ds: usize) {
+    assert!(h > 0 && inter.len() >= (h + 7) * w && dst.len() >= (h - 1) * ds + w);
+    // SAFETY: reads inter[(r + t) * w + c .. + 8] and writes dst[r * ds + c .. + 8].
+    unsafe {
+        for c in (0..w).step_by(8) {
+            let p = inter.as_ptr().add(c);
+            let d = dst.as_mut_ptr().add(c);
+            v_rows(h, |k| vld1q_s16(p.add(k * w)), |r, v| {
+                let (lo, hi) = dot(v, f);
+                store_u16(d.add(r * ds), vrshrq_n_s32::<11>(lo), vrshrq_n_s32::<11>(hi));
+            });
+        }
+    }
+}

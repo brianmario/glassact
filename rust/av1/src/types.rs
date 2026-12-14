@@ -110,6 +110,15 @@ pub struct FrameParams {
     /// frames, inter frames and still pictures, not monochrome). Read from version 2 records on;
     /// it takes what was the structure's trailing padding byte, so its size is unchanged.
     pub chroma_format: u8,
+    /// Bit depth: 0 or 8 = 8-bit; 10 = 10-bit (`high_bitdepth = 1`).
+    pub bit_depth: u8,
+    /// 0: legacy default colour description (CP=1, TC=13, MC=video?1:6, full=1); 1: explicit CICP.
+    pub color_description_present: u8,
+    pub color_primaries: u8,
+    pub transfer_characteristics: u8,
+    pub matrix_coefficients: u8,
+    pub color_range: u8,
+    pub reserved_v3: [u8; 2],
 }
 
 /// AV1G_DECISIONS_VERSION: 2 adds video mode and inter blocks; version 1 records (still pictures)
@@ -141,7 +150,7 @@ pub struct BlockPalette {
     /// size_uv
     pub map_off: u32,
     /// palette_colors_y (strictly increasing), palette_colors_u (non-decreasing), palette_colors_v
-    pub colors: [[u8; 8]; 3],
+    pub colors: [[u16; 8]; 3],
 }
 
 /// av1g_block_inter: an inter block's motion (decisions.h "Inter blocks"). All zero: intra.
@@ -228,6 +237,15 @@ pub struct RefPlanesC {
     pub plane: [*const u8; 3],
     pub stride: [i32; 3],
     /// the frame's saved CDFs (av1g_output.cdfs), or null
+    pub cdfs: *const core::ffi::c_void,
+}
+
+/// av1g_ref_planes_16: 10-bit [`RefPlanesC`] (strides in `u16` samples).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct RefPlanes16C {
+    pub plane: [*const u16; 3],
+    pub stride: [i32; 3],
     pub cdfs: *const core::ffi::c_void,
 }
 
@@ -369,7 +387,7 @@ pub struct DecPicture {
     pub chroma_format: u8,
     pub monochrome: u8,
     pub key: u8,
-    pub reserved: u8,
+    pub bit_depth: u8,
     pub color_primaries: u32,
     pub transfer_characteristics: u32,
     pub matrix_coefficients: u32,
@@ -390,7 +408,7 @@ impl Default for DecPicture {
             chroma_format: 0,
             monochrome: 0,
             key: 0,
-            reserved: 0,
+            bit_depth: 0,
             color_primaries: 0,
             transfer_characteristics: 0,
             matrix_coefficients: 0,
@@ -401,8 +419,10 @@ impl Default for DecPicture {
 
 const _: () = {
     assert!(size_of::<DecPicture>() == 96);
-    assert!(size_of::<FrameParams>() == 88);
+    assert!(size_of::<FrameParams>() == 96);
     assert!(core::mem::offset_of!(FrameParams, chroma_format) == 87);
+    assert!(core::mem::offset_of!(FrameParams, bit_depth) == 88);
+    assert!(core::mem::offset_of!(FrameParams, color_range) == 93);
     assert!(size_of::<Block>() == 16);
     assert!(size_of::<Txb>() == 16);
     assert!(size_of::<BlockInter>() == 8);
@@ -470,11 +490,15 @@ pub(crate) mod tests {
                refresh_frame_flags: "refresh_frame_flags", error_resilient_mode: "error_resilient_mode", golden_slot: "golden_slot");
         check!(FrameParams, "FrameParams", lf_inter_off: "lf_inter_off", cdf_from_ref: "cdf_from_ref",
                mv_precision: "mv_precision", sb128: "sb128", allow_intrabc: "allow_intrabc");
-        check!(FrameParams, "FrameParams", stream_width: "stream_width", chroma_format: "chroma_format");
+        check!(FrameParams, "FrameParams", stream_width: "stream_width", chroma_format: "chroma_format",
+               bit_depth: "bit_depth", color_description_present: "color_description_present",
+               color_primaries: "color_primaries", transfer_characteristics: "transfer_characteristics",
+               matrix_coefficients: "matrix_coefficients", color_range: "color_range");
         check!(BlockInter, "BlockInter", mv_row: "mv_row", mv_col: "mv_col", is_inter: "is_inter", reserved: "reserved");
         check!(DecisionRecord, "DecisionRecord", n_blocks: "n_blocks", n_coeffs: "n_coeffs", blocks: "blocks", coeffs: "coeffs",
                inter: "inter");
         check!(RefPlanesC, "RefPlanes", plane: "plane", stride: "stride", cdfs: "cdfs");
+        check!(RefPlanes16C, "RefPlanes16", plane: "plane", stride: "stride", cdfs: "cdfs");
         check!(EncodeOpts, "EncodeOpts", seq_level_idx: "seq_level_idx");
         check!(Output, "Output", obu_size: "obu_size", recon: "recon", recon_h: "recon_h", tile_bytes: "tile_bytes",
                n_symbols: "n_symbols", n_fixed_txb: "n_fixed_txb", cdfs: "cdfs", error: "error");
@@ -487,7 +511,7 @@ pub(crate) mod tests {
         check!(GaEntFrame, "GaEntFrame", cdef_bits: "cdefBits", ctx_base: "ctxBase", ctx_total: "ctxTotal", tile_hsb: "tileHsb", sym_cap: "symCap");
         check!(GaEntTile, "GaEntTile", first_block: "firstBlock", sb_cols: "sbCols");
         check!(DecPicture, "DecPicture", planes: "planes", stride: "stride", plane_w: "plane_w", plane_h: "plane_h",
-               width: "width", render_width: "render_width", chroma_format: "chroma_format", key: "key");
+               width: "width", render_width: "render_width", chroma_format: "chroma_format", key: "key", bit_depth: "bit_depth");
         check!(DecPicture, "DecPicture", color_primaries: "color_primaries", color_range: "color_range");
     }
 }

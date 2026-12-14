@@ -360,6 +360,14 @@ typedef struct av1g_frame_params {
     uint8_t  golden_slot;          /* inter: GOLDEN_FRAME's slot + 1; 0 = fp.ref_slot's (see "Video mode") */
     /* ---- v2, 4:4:4 (in what was trailing padding: the structure's size is unchanged) ---- */
     uint8_t  chroma_format;        /* AV1G_CHROMA_420 (0) / AV1G_CHROMA_444 (see "4:4:4") */
+    /* ---- v2, 10-bit & CICP colour description (all 0 = legacy 8-bit BT.709/sRGB full) ---- */
+    uint8_t  bit_depth;                /* 0 or 8: 8-bit; 10: 10-bit (Main/High profile, high_bitdepth=1) */
+    uint8_t  color_description_present;/* 0: legacy default (CP=1, TC=13, MC=video?1:6, range=1); 1: explicit */
+    uint8_t  color_primaries;          /* CICP color_primaries (e.g. 1=BT.709, 12=Display P3) */
+    uint8_t  transfer_characteristics; /* CICP transfer_characteristics (e.g. 13=sRGB, 16=ST 2084 PQ) */
+    uint8_t  matrix_coefficients;      /* CICP matrix_coefficients (e.g. 1=BT.709, 6=BT.601, 9=BT.2020) */
+    uint8_t  color_range;              /* 0: studio/video range, 1: full range */
+    uint8_t  reserved_v3[2];           /* 0 */
 } av1g_frame_params;
 
 typedef struct av1g_block_inter {

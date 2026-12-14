@@ -9,7 +9,7 @@ use crate::types::{Block, BlockInter, ENC_FIX_RANGE, ENC_TD, EncodeOpts, FRAME_I
 use crate::writer::chroma444_tests::record_444;
 use crate::writer::inter_tests::{encode_seq, ivf, reduce, sb128_still};
 use crate::writer::palette_tests::{add_palettes, fuzz_record};
-use crate::writer::{Output, ParseState, Record, RefPicture, RefSlots, Writer, parse_with};
+use crate::writer::{Output, ParseState, Record, RefPicture, RefPicture16, RefSlots, RefSlots16, Writer, parse_with};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
@@ -57,11 +57,24 @@ fn same(pic: &Picture, out: &Output) -> Result<(), String> {
         if (pic.plane_w[p] as usize, pic.plane_h[p] as usize) != (w, h) {
             return Err(format!("plane {p}: {}x{} for {w}x{h}", pic.plane_w[p], pic.plane_h[p]));
         }
-        for y in 0..h {
-            let (a, b) = (&pic.planes[p][y * pic.stride[p]..][..w], &out.recon[p][y * w..][..w]);
-            if a != b {
-                let x = (0..w).find(|&x| a[x] != b[x]).unwrap();
-                return Err(format!("plane {p} differs first at ({x}, {y}): {} for {}", a[x], b[x]));
+        if pic.bit_depth == 10 {
+            for y in 0..h {
+                let (a, b) = (
+                    &pic.planes16[p][y * pic.stride[p]..][..w],
+                    &out.recon16[p][y * w..][..w],
+                );
+                if a != b {
+                    let x = (0..w).find(|&x| a[x] != b[x]).unwrap();
+                    return Err(format!("plane {p} differs first at ({x}, {y}): {} for {}", a[x], b[x]));
+                }
+            }
+        } else {
+            for y in 0..h {
+                let (a, b) = (&pic.planes[p][y * pic.stride[p]..][..w], &out.recon[p][y * w..][..w]);
+                if a != b {
+                    let x = (0..w).find(|&x| a[x] != b[x]).unwrap();
+                    return Err(format!("plane {p} differs first at ({x}, {y}): {} for {}", a[x], b[x]));
+                }
             }
         }
     }
@@ -315,7 +328,7 @@ fn stills_and_444_decode_as_written() {
 /// and maps, by rectangles of whole 64x64s in bands as the decoder runs them.
 #[test]
 fn region_filters_match_scalar() {
-    use crate::postfilter::{cdef_rect_scalar, deblock_rect_scalar};
+    use crate::postfilter::{cdef_rect, cdef_rect_scalar, deblock_rect, deblock_rect_scalar};
     let mut r = Rng(7);
     for case in 0..60 {
         let ss = if case % 4 == 3 { 0 } else { 1 };
@@ -659,15 +672,32 @@ impl Oracle {
     }
     fn decode(&mut self, tu: &[u8]) -> Result<Rc<Output>, String> {
         let mut parsed = parse_with(tu, Some(&mut self.ps)).map_err(|e| format!("parse: {e}"))?;
-        let refs: RefSlots = core::array::from_fn(|i| self.slots[i].as_deref().map(RefPicture::from_output));
         let mut out = Output::default();
         let opts = EncodeOpts {
             flags: 0,
             seq_level_idx: -1,
         };
-        self.w
-            .encode_ex(parsed.rec.as_mut(), &opts, &refs, &mut out)
-            .map_err(|e| format!("writer: {e}"))?;
+        if crate::blockinfo::bit_depth(&parsed.rec.fp) == 10 {
+            let refs16: RefSlots16 = core::array::from_fn(|i| {
+                self.slots[i]
+                    .as_deref()
+                    .filter(|o| !o.recon16[0].is_empty())
+                    .map(RefPicture16::from_output)
+            });
+            self.w
+                .encode_ex_16(parsed.rec.as_mut(), &opts, &refs16, &mut out)
+                .map_err(|e| format!("writer: {e}"))?;
+        } else {
+            let refs: RefSlots = core::array::from_fn(|i| {
+                self.slots[i]
+                    .as_deref()
+                    .filter(|o| !o.recon[0].is_empty())
+                    .map(RefPicture::from_output)
+            });
+            self.w
+                .encode_ex(parsed.rec.as_mut(), &opts, &refs, &mut out)
+                .map_err(|e| format!("writer: {e}"))?;
+        }
         let out = Rc::new(out);
         let refresh = if parsed.rec.fp.frame_type == FRAME_KEY {
             0xFF
@@ -1083,6 +1113,335 @@ fn decoders_agree() {
         "{} frames ({} 4:4:4 frames and pictures) decode identically here and in {}",
         frames.load(Relaxed),
         f444.load(Relaxed),
+        tools.join(", ")
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Random 10-bit sequence `seed`: sets `bit_depth = 10`, consistent sequence CICP (`.p3_10`,
+/// `.p3HDR10` full/limited, or unspecified), scales coefficients on half the seeds to exercise
+/// full 10-bit dynamic range, exercises `qindex = 1`, copy-heavy inter frames, optional reduced
+/// frames, and 10-bit palettes (`0..=1023`).
+fn test_seq_10(seed: u64, maxdim: i32, nframes: usize, c444: bool, allow_reduce: bool) -> Option<InterSeq> {
+    let copies = seed.is_multiple_of(2);
+    let maxdim = if copies { 2 * maxdim } else { maxdim };
+    let mut seq = if c444 {
+        InterSeq::make_444(seed, maxdim, nframes)?
+    } else {
+        InterSeq::make(seed, maxdim, nframes)?
+    };
+    let cicp = match seed % 4 {
+        0 => (1u8, 12u8, 13u8, 1u8, 1u8), // .p3_10 SDR
+        1 => (1, 12, 16, 9, 1),           // .p3HDR10 PQ full range
+        2 => (1, 12, 16, 9, 0),           // .p3HDR10 PQ limited range
+        _ => (0, 0, 0, 0, 0),             // unspecified default
+    };
+    for (k, rec) in seq.frames.iter_mut().enumerate() {
+        rec.fp.bit_depth = 10;
+        rec.fp.color_description_present = cicp.0;
+        rec.fp.color_primaries = cicp.1;
+        rec.fp.transfer_characteristics = cicp.2;
+        rec.fp.matrix_coefficients = cicp.3;
+        rec.fp.color_range = cicp.4;
+        if seed.is_multiple_of(7) && k == 0 {
+            rec.fp.base_q_idx = 1;
+            rec.fp.delta_q_present = 0;
+            rec.fp.delta_q_res = 0;
+            for b in &mut rec.blocks {
+                b.sb_qindex = 0;
+            }
+        }
+        if seed % 2 == 1 {
+            for c in &mut rec.coeffs {
+                *c = c.saturating_mul(4).clamp(-32767, 32767);
+            }
+        }
+    }
+    if copies {
+        copy_variant(&mut seq, seed);
+    }
+    if allow_reduce && seed % 3 == 1 {
+        reduce(&mut seq, seed);
+    }
+    if seed % 5 == 2 {
+        for (k, rec) in seq.frames.iter_mut().enumerate() {
+            add_palettes(rec, seed + 1000 * k as u64, 40);
+        }
+    }
+    Some(seq)
+}
+
+/// 10-bit sequences (4:2:0, 4:4:4, monochrome, still pictures, inter with LAST+GOLDEN, palettes
+/// 0..=1023, IntraBC, sb128, QM, delta_q, qindex=1, deblock+CDEF, CICP) round-trip through the
+/// parser, match single-threaded vs split-recon multi-threaded writer, decode bit-exact via both
+/// the fast copy path and full path, and round-trip through the 10-bit C API.
+#[test]
+fn ten_bit_sequences_decode_as_written() {
+    use crate::capi::{av1g_decoder_create, av1g_decoder_decode, av1g_decoder_destroy};
+    use crate::types::DecPicture;
+    let (fast, full) = (Cov::default(), Cov::default());
+    let frames = AtomicU64::new(0);
+    let mut c_api_checked = false;
+
+    seeds(80, |seed| {
+        for c444 in [false, true] {
+            if c444 && seed % 2 == 1 {
+                continue;
+            }
+            let Some(mut seq) = test_seq_10(seed, 160, 6, c444, true) else {
+                continue;
+            };
+            let mut w_par = Writer::with_threads(2);
+            let outs = encode_seq(&mut w_par, &mut seq, ENC_FIX_RANGE | ENC_TD)
+                .unwrap_or_else(|(k, e)| panic!("10-bit seed {seed} c444={c444} frame {k}: {e}"));
+            // Single-threaded vs multi-threaded split reconstruction parity on a subset
+            if seed < 12 {
+                let mut w1 = Writer::with_threads(1);
+                let mut seq1 = seq.clone();
+                let outs1 = encode_seq(&mut w1, &mut seq1, ENC_FIX_RANGE | ENC_TD).unwrap();
+                for (k, (a, b)) in outs.iter().zip(&outs1).enumerate() {
+                    assert_eq!(a.obu, b.obu, "10-bit seed {seed} frame {k}: par vs 1t obu");
+                    assert_eq!(a.recon16, b.recon16, "10-bit seed {seed} frame {k}: par vs 1t recon16");
+                }
+            }
+            let mut a = Decoder::new(1 + (seed % 3) as usize);
+            let mut b = Decoder::new(2);
+            b.set_full(true);
+            let mut ps = ParseState::default();
+            for (k, out) in outs.iter().enumerate() {
+                let inter = seq.frames[k].fp.frame_type == FRAME_INTER;
+                let parsed = parse_with(&out.obu, Some(&mut ps))
+                    .unwrap_or_else(|e| panic!("10-bit seed {seed} frame {k} parse: {e}"));
+                assert_eq!(parsed.rec.fp.bit_depth, 10);
+                for (d, cov, what) in [(&mut a, &fast, "copy path"), (&mut b, &full, "full path")] {
+                    let pic = d
+                        .decode(&out.obu)
+                        .unwrap_or_else(|e| panic!("10-bit seed {seed} frame {k} ({what}): {e}"));
+                    assert_eq!(pic.bit_depth, 10);
+                    assert!(pic.planes[0].is_empty());
+                    same(&pic, out).unwrap_or_else(|e| panic!("10-bit seed {seed} frame {k} ({what}): {e}"));
+                    cov.add(&d.stats(), inter);
+                }
+            }
+            frames.fetch_add(outs.len() as u64, Relaxed);
+        }
+    });
+
+    // Monochrome, 4:4:4, and palette 10-bit still pictures + C API verification
+    let mut w = Writer::with_threads(2);
+    let mut d = Decoder::new(2);
+    for seed in 0..24u64 {
+        let mut stills = Vec::new();
+        if let Some(mut r) = fuzz_record(seed, 128) {
+            r.fp.bit_depth = 10;
+            r.fp.color_description_present = 1;
+            r.fp.color_primaries = 12;
+            r.fp.transfer_characteristics = if seed % 2 == 0 { 13 } else { 16 };
+            r.fp.matrix_coefficients = if seed % 2 == 0 { 1 } else { 9 };
+            r.fp.color_range = 1;
+            if seed % 3 == 0 {
+                r.fp.monochrome = 1;
+                r.layout().unwrap();
+            }
+            for c in &mut r.coeffs {
+                *c = c.saturating_mul(4).clamp(-32767, 32767);
+            }
+            add_palettes(&mut r, seed + 77, 45);
+            stills.push(r);
+        }
+        if let Some(mut r) = sb128_still(seed, 200) {
+            r.fp.bit_depth = 10;
+            add_palettes(&mut r, seed + 99, 30);
+            stills.push(r);
+        }
+        for mut rec in stills {
+            let mut out = Output::default();
+            let opts = EncodeOpts {
+                flags: ENC_FIX_RANGE | ENC_TD,
+                seq_level_idx: -1,
+            };
+            w.encode(rec.as_mut(), &opts, &mut out).unwrap();
+            let pic = d.decode(&out.obu).unwrap();
+            assert_eq!(pic.bit_depth, 10);
+            same(&pic, &out).unwrap();
+            if !c_api_checked && !pic.monochrome && rec.fp.color_description_present != 0 {
+                let cd = av1g_decoder_create(2);
+                let mut cp = DecPicture::default();
+                let mut err = [0i8; 256];
+                let rc = unsafe {
+                    av1g_decoder_decode(cd, out.obu.as_ptr(), out.obu.len(), &mut cp, err.as_mut_ptr(), err.len())
+                };
+                assert_eq!(rc, crate::types::OK);
+                assert_eq!(cp.bit_depth, 10);
+                assert_eq!(cp.color_primaries, rec.fp.color_primaries as u32);
+                assert_eq!(cp.transfer_characteristics, rec.fp.transfer_characteristics as u32);
+                assert_eq!(cp.matrix_coefficients, rec.fp.matrix_coefficients as u32);
+                assert_eq!(cp.color_range, rec.fp.color_range as u32);
+                for pl in 0..3 {
+                    assert_eq!(cp.stride[pl] as usize, pic.stride[pl] * 2);
+                    assert!(!cp.planes[pl].is_null());
+                    let ptr = cp.planes[pl] as *const u16;
+                    let stride_u16 = cp.stride[pl] as usize / 2;
+                    for y in 0..cp.plane_h[pl] as usize {
+                        let row = unsafe { core::slice::from_raw_parts(ptr.add(y * stride_u16), cp.plane_w[pl] as usize) };
+                        assert_eq!(row, &out.recon16[pl][y * out.recon_w[pl] as usize..][..out.recon_w[pl] as usize]);
+                    }
+                }
+                unsafe { av1g_decoder_destroy(cd) };
+                c_api_checked = true;
+            }
+        }
+    }
+    assert!(c_api_checked);
+    assert!(frames.load(Relaxed) > 300);
+    assert!(fast.copy.load(Relaxed) > 50);
+    eprintln!(
+        "10-bit: {} sequence frames; copy path: {}\nfull path: {}",
+        frames.load(Relaxed),
+        fast.report(),
+        full.report()
+    );
+}
+
+/// 10-bit oracle gate: random 10-bit sequences (4:2:0, 4:4:4, key/inter, LAST+GOLDEN, subpel,
+/// copy-heavy, palettes 0..=1023, IntraBC, sb128, QM, delta_q, qindex=1, deblock, CDEF, CICP)
+/// plus 10-bit monochrome/4:4:4/sb128/palette still pictures decode identically across `Writer`,
+/// `Decoder` (fast & full), `/opt/homebrew/bin/dav1d`, and `/opt/homebrew/bin/aomdec`.
+#[test]
+#[ignore]
+fn decoders_10bit() {
+    let tools: Vec<String> = ["dav1d", "aomdec"].iter().filter_map(|t| tool(t)).collect();
+    assert!(!tools.is_empty(), "neither dav1d nor aomdec is installed");
+    let env = |k: &str, d: u64| std::env::var(k).map_or(d, |v| v.parse().unwrap());
+    let (n, maxdim) = (env("SEQS", 80), env("MAXDIM", 160) as i32);
+    let dir = std::env::temp_dir().join(format!("glassact-av1-decoder-10bit-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let frames = AtomicU64::new(0);
+    let f444 = AtomicU64::new(0);
+    let fmono = AtomicU64::new(0);
+    seeds(n, |seed| {
+        let mut w = Writer::with_threads(2);
+        let mut streams: Vec<(Vec<Output>, crate::types::FrameParams, String)> = Vec::new();
+        for c444 in [false, true] {
+            if let Some(mut seq) = test_seq_10(seed, maxdim, 6, c444, false) {
+                let outs = encode_seq(&mut w, &mut seq, ENC_FIX_RANGE | ENC_TD)
+                    .unwrap_or_else(|(k, e)| panic!("10-bit seq {seed} c444={c444} frame {k}: {e}"));
+                if c444 {
+                    f444.fetch_add(outs.len() as u64, Relaxed);
+                }
+                let what = format!("10-bit seq {seed}{}", if c444 { " 4:4:4" } else { "" });
+                streams.push((outs, seq.frames[0].fp, what));
+            }
+        }
+        // 10-bit still pictures: 4:4:4 (with & without filters), monochrome, sb128, palettes
+        for filters in [true, false] {
+            if let Some(mut rec) = record_444(seed, maxdim, filters) {
+                rec.fp.bit_depth = 10;
+                rec.fp.color_description_present = 1;
+                rec.fp.color_primaries = 12;
+                rec.fp.transfer_characteristics = 16;
+                rec.fp.matrix_coefficients = 9;
+                rec.fp.color_range = 1;
+                for c in &mut rec.coeffs {
+                    *c = c.saturating_mul(4).clamp(-32767, 32767);
+                }
+                add_palettes(&mut rec, seed + 333, 35);
+                let mut out = Output::default();
+                let opts = EncodeOpts {
+                    flags: ENC_FIX_RANGE | ENC_TD,
+                    seq_level_idx: -1,
+                };
+                w.encode(rec.as_mut(), &opts, &mut out).unwrap();
+                streams.push((vec![out], rec.fp, format!("10-bit 4:4:4 {seed} {filters}")));
+                f444.fetch_add(1, Relaxed);
+            }
+        }
+        if let Some(mut rec) = fuzz_record(seed, maxdim)
+            && rec.fp.width <= MAX_DIM
+            && rec.fp.height <= MAX_DIM
+        {
+            rec.fp.bit_depth = 10;
+            rec.fp.monochrome = 1;
+            rec.layout().unwrap();
+            for c in &mut rec.coeffs {
+                *c = c.saturating_mul(4).clamp(-32767, 32767);
+            }
+            add_palettes(&mut rec, seed + 555, 45);
+            let mut out = Output::default();
+            let opts = EncodeOpts {
+                flags: ENC_FIX_RANGE | ENC_TD,
+                seq_level_idx: -1,
+            };
+            w.encode(rec.as_mut(), &opts, &mut out).unwrap();
+            streams.push((vec![out], rec.fp, format!("10-bit mono {seed}")));
+            fmono.fetch_add(1, Relaxed);
+        }
+        if let Some(mut rec) = sb128_still(seed, maxdim.max(200)) {
+            rec.fp.bit_depth = 10;
+            for c in &mut rec.coeffs {
+                *c = c.saturating_mul(4).clamp(-32767, 32767);
+            }
+            add_palettes(&mut rec, seed + 777, 30);
+            let mut out = Output::default();
+            let opts = EncodeOpts {
+                flags: ENC_FIX_RANGE | ENC_TD,
+                seq_level_idx: -1,
+            };
+            w.encode(rec.as_mut(), &opts, &mut out).unwrap();
+            streams.push((vec![out], rec.fp, format!("10-bit sb128 still {seed}")));
+        }
+        for (k, (outs, fp, what)) in streams.into_iter().enumerate() {
+            let src = dir.join(format!("s{seed}-{k}.ivf"));
+            std::fs::write(&src, ivf(&outs, fp.width, fp.height)).unwrap();
+            let mut d = Decoder::new(2);
+            let mut d_full = Decoder::new(2);
+            d_full.set_full(true);
+            let mut all = Vec::new();
+            for (fi, o) in outs.iter().enumerate() {
+                let p = d.decode(&o.obu).unwrap_or_else(|e| panic!("{what} frame {fi}: {e}"));
+                let pf = d_full
+                    .decode(&o.obu)
+                    .unwrap_or_else(|e| panic!("{what} frame {fi} (full): {e}"));
+                same(&p, o).unwrap_or_else(|e| panic!("{what} frame {fi} (copy vs writer): {e}"));
+                same(&pf, o).unwrap_or_else(|e| panic!("{what} frame {fi} (full vs writer): {e}"));
+                for pl in 0..if p.monochrome { 1 } else { 3 } {
+                    for y in 0..p.plane_h[pl] as usize {
+                        for &s in &p.planes16[pl][y * p.stride[pl]..][..p.plane_w[pl] as usize] {
+                            all.extend_from_slice(&s.to_le_bytes());
+                        }
+                    }
+                }
+            }
+            for t in &tools {
+                let got = external(t, &src, &dir.join(format!("s{seed}-{k}.yuv")));
+                if got != all {
+                    let diff_pos = got
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .zip(all.as_chunks::<2>().0.iter())
+                        .position(|(a, b)| a != b);
+                    panic!(
+                        "{what}: {t} decodes it otherwise (len got {} vs ours {}, first sample diff {:?})",
+                        got.len(),
+                        all.len(),
+                        diff_pos.map(|i| (
+                            i,
+                            u16::from_le_bytes([got[2 * i], got[2 * i + 1]]),
+                            u16::from_le_bytes([all[2 * i], all[2 * i + 1]]),
+                        ))
+                    );
+                }
+            }
+            frames.fetch_add(outs.len() as u64, Relaxed);
+            let _ = std::fs::remove_file(&src);
+        }
+    });
+    eprintln!(
+        "10-bit oracle: {} frames ({} 4:4:4, {} monochrome) decode identically across Writer, Decoder, and {}",
+        frames.load(Relaxed),
+        f444.load(Relaxed),
+        fmono.load(Relaxed),
         tools.join(", ")
     );
     let _ = std::fs::remove_dir_all(&dir);

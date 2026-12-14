@@ -185,4 +185,11 @@ import Testing
         #expect(!target.layer.wantsExtendedDynamicRangeContent)
         #expect(target.layer.edrMetadata == nil)
     }
+
+    @Test func viewerSessionVideoToolboxDecodersAdvertiseTenBitAV1MatchingHardwareProbe() {
+        let off = ViewerVideoDecoders.videoToolbox(av1: false)
+        #expect(off.caps & WireCaps.videoAV1_10Bit == 0)
+        let on = ViewerVideoDecoders.videoToolbox(av1: true)
+        #expect((on.caps & WireCaps.videoAV1_10Bit != 0) == VTRegionDecoder.canDecodeAV1_10Bit)
+    }
 }

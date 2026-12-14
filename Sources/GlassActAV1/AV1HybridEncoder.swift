@@ -50,14 +50,16 @@ public final class AV1HybridEncoder: @unchecked Sendable {
         public let yLen: Int
         public let uLen: Int
         public let vLen: Int
+        public let bitDepth: Int
         public let frameID: UInt64
         private let onDeinit: (@Sendable (any MTLBuffer, any MTLBuffer, any MTLBuffer, UInt64) -> Void)?
 
         public init(yBuf: any MTLBuffer, uBuf: any MTLBuffer, vBuf: any MTLBuffer,
-                    yLen: Int, uLen: Int, vLen: Int, frameID: UInt64,
+                    yLen: Int, uLen: Int, vLen: Int, bitDepth: Int = 8, frameID: UInt64,
                     onDeinit: (@Sendable (any MTLBuffer, any MTLBuffer, any MTLBuffer, UInt64) -> Void)? = nil) {
             self.yBuf = yBuf; self.uBuf = uBuf; self.vBuf = vBuf
             self.yLen = yLen; self.uLen = uLen; self.vLen = vLen
+            self.bitDepth = bitDepth
             self.frameID = frameID
             self.onDeinit = onDeinit
         }
@@ -78,14 +80,34 @@ public final class AV1HybridEncoder: @unchecked Sendable {
         var vBufferPointer: UnsafeBufferPointer<UInt8> {
             UnsafeBufferPointer(start: vBuf.contents().assumingMemoryBound(to: UInt8.self), count: vLen)
         }
+        @inline(__always)
+        var yBufferPointer16: UnsafeBufferPointer<UInt16> {
+            UnsafeBufferPointer(start: yBuf.contents().assumingMemoryBound(to: UInt16.self), count: yLen)
+        }
+        @inline(__always)
+        var uBufferPointer16: UnsafeBufferPointer<UInt16> {
+            UnsafeBufferPointer(start: uBuf.contents().assumingMemoryBound(to: UInt16.self), count: uLen)
+        }
+        @inline(__always)
+        var vBufferPointer16: UnsafeBufferPointer<UInt16> {
+            UnsafeBufferPointer(start: vBuf.contents().assumingMemoryBound(to: UInt16.self), count: vLen)
+        }
     }
 
     public struct Picture: Sendable {
         public var y: [UInt8] { didSet { id = Self.newID() } }
         public var u: [UInt8] { didSet { id = Self.newID() } }
         public var v: [UInt8] { didSet { id = Self.newID() } }
+        /// 10-bit planes (0..=1023 samples in `UInt16`, tightly packed; empty for 8-bit or pooled).
+        public var y16: [UInt16] { didSet { id = Self.newID() } }
+        public var u16: [UInt16] { didSet { id = Self.newID() } }
+        public var v16: [UInt16] { didSet { id = Self.newID() } }
+        /// Sample bit depth: 8 (default) or 10 (Main Profile 4:2:0).
+        public var bitDepth: Int { didSet { id = Self.newID() } }
+        @inline(__always)
+        public var is10Bit: Bool { bitDepth == 10 }
         /// Optional pooled shared `MTLBuffer` backing (`init(pooled:...)`); when non-nil,
-        /// `withY` / `withU` / `withV` read straight from the shared buffers with zero copy.
+        /// `withY` / `withU` / `withV` (or `withY16` / `withU16` / `withV16`) read straight from the shared buffers with zero copy.
         public let pooled: PooledPlanes?
         public var width: Int { didSet { id = Self.newID() } }
         public var height: Int { didSet { id = Self.newID() } }
@@ -118,10 +140,31 @@ public final class AV1HybridEncoder: @unchecked Sendable {
             self.y = y
             self.u = u
             self.v = v
+            self.y16 = []
+            self.u16 = []
+            self.v16 = []
+            self.bitDepth = 8
             self.pooled = nil
             self.width = width
             self.height = height
             self.chroma444 = chroma444
+            self.changed = changed
+            id = Self.newID()
+        }
+
+        public init(y16: [UInt16], u16: [UInt16], v16: [UInt16], width: Int, height: Int,
+                    changed: [UInt8]? = nil) {
+            self.y = []
+            self.u = []
+            self.v = []
+            self.y16 = y16
+            self.u16 = u16
+            self.v16 = v16
+            self.bitDepth = 10
+            self.pooled = nil
+            self.width = width
+            self.height = height
+            self.chroma444 = false
             self.changed = changed
             id = Self.newID()
         }
@@ -131,6 +174,10 @@ public final class AV1HybridEncoder: @unchecked Sendable {
             self.y = []
             self.u = []
             self.v = []
+            self.y16 = []
+            self.u16 = []
+            self.v16 = []
+            self.bitDepth = pooled.bitDepth
             self.pooled = pooled
             self.width = width
             self.height = height
@@ -140,11 +187,11 @@ public final class AV1HybridEncoder: @unchecked Sendable {
         }
 
         @inline(__always)
-        public var yCount: Int { pooled?.yLen ?? y.count }
+        public var yCount: Int { pooled?.yLen ?? (is10Bit ? y16.count : y.count) }
         @inline(__always)
-        public var uCount: Int { pooled?.uLen ?? u.count }
+        public var uCount: Int { pooled?.uLen ?? (is10Bit ? u16.count : u.count) }
         @inline(__always)
-        public var vCount: Int { pooled?.vLen ?? v.count }
+        public var vCount: Int { pooled?.vLen ?? (is10Bit ? v16.count : v.count) }
 
         @inline(__always)
         public func withY<R>(_ body: (UnsafeBufferPointer<UInt8>) throws -> R) rethrows -> R {
@@ -160,6 +207,21 @@ public final class AV1HybridEncoder: @unchecked Sendable {
         public func withV<R>(_ body: (UnsafeBufferPointer<UInt8>) throws -> R) rethrows -> R {
             if let pooled { return try withExtendedLifetime(pooled) { try body(pooled.vBufferPointer) } }
             return try v.withUnsafeBufferPointer(body)
+        }
+        @inline(__always)
+        public func withY16<R>(_ body: (UnsafeBufferPointer<UInt16>) throws -> R) rethrows -> R {
+            if let pooled { return try withExtendedLifetime(pooled) { try body(pooled.yBufferPointer16) } }
+            return try y16.withUnsafeBufferPointer(body)
+        }
+        @inline(__always)
+        public func withU16<R>(_ body: (UnsafeBufferPointer<UInt16>) throws -> R) rethrows -> R {
+            if let pooled { return try withExtendedLifetime(pooled) { try body(pooled.uBufferPointer16) } }
+            return try u16.withUnsafeBufferPointer(body)
+        }
+        @inline(__always)
+        public func withV16<R>(_ body: (UnsafeBufferPointer<UInt16>) throws -> R) rethrows -> R {
+            if let pooled { return try withExtendedLifetime(pooled) { try body(pooled.vBufferPointer16) } }
+            return try v16.withUnsafeBufferPointer(body)
         }
 
         /// The chroma planes' width and height.
@@ -195,11 +257,45 @@ public final class AV1HybridEncoder: @unchecked Sendable {
             return count > 0 ? Double(sum) / Double(count) : 0
         }
 
+        /// 10-bit `minGradient` on the 8-bit (`>> 2`) scale so `HybridRateController`'s complexity
+        /// prior applies directly without rescaling.
+        private static func minGradient16(_ buf: UnsafeBufferPointer<UInt16>, width: Int, height: Int,
+                                          rowStride: Int, colStride: Int, neighbor: Int = 1) -> Double {
+            guard width > neighbor, height > neighbor, buf.count >= width * height, let base = buf.baseAddress else { return 0 }
+            let rStep = height > neighbor + rowStride * 2 ? rowStride : 1
+            let cStep = width > neighbor + colStride * 2 ? colStride : 1
+            var sum = 0
+            var count = 0
+            let rowOff = neighbor * width
+            var r = neighbor
+            while r < height {
+                let row = base + r * width
+                let prev = row - rowOff
+                var c = neighbor
+                while c < width {
+                    let v = Int(row[c] >> 2)
+                    let dx = abs(v - Int(row[c - neighbor] >> 2))
+                    let dy = abs(v - Int(prev[c] >> 2))
+                    sum &+= dx < dy ? dx : dy
+                    count += 1
+                    c += cStep
+                }
+                r += rStep
+            }
+            return count > 0 ? Double(sum) / Double(count) : 0
+        }
+
         /// Spatial complexity for key-frame rate control (`HybridRateController`):
         /// `g_Y + 0.75 * (g_U + g_V)` on the strided 2D minimum gradient (~0.5 ms on 5K).
         public var keyComplexity: Double {
-            let gy = withY { Self.minGradient($0, width: width, height: height, rowStride: 8, colStride: 2) }
             let (cw, ch) = chromaSize
+            if is10Bit {
+                let gy = withY16 { Self.minGradient16($0, width: width, height: height, rowStride: 8, colStride: 2) }
+                let gu = withU16 { Self.minGradient16($0, width: cw, height: ch, rowStride: 4, colStride: 2) }
+                let gv = withV16 { Self.minGradient16($0, width: cw, height: ch, rowStride: 4, colStride: 2) }
+                return gy + 0.75 * (gu + gv)
+            }
+            let gy = withY { Self.minGradient($0, width: width, height: height, rowStride: 8, colStride: 2) }
             // For 4:4:4 chroma, measure at neighbor distance 2 (same spatial scale as 4:2:0)
             // so the same prior applies on top of `defaultKey444`'s ratio.
             let cNeighbor = chroma444 ? 2 : 1
@@ -263,11 +359,35 @@ public final class AV1HybridEncoder: @unchecked Sendable {
     public struct Frame: Sendable {
         /// A temporal delimiter, the sequence header and the frame.
         public var obu: [UInt8]
-        /// What a decoder outputs for it (cropped like `Picture`).
+        /// What a decoder outputs for it (cropped like `Picture`; empty for 10-bit).
         public var planes: [[UInt8]]
+        /// What a decoder outputs for a 10-bit picture (0..=1023 samples, cropped like `Picture`; empty for 8-bit).
+        public var planes16: [[UInt16]] = []
         /// The frame's parameters, with the loop-filter levels and CDEF presets chosen.
         public var params: av1g_frame_params
         public var timing: Timing
+    }
+
+    /// Explicit CICP color metadata written into AV1 sequence headers (`av1enc_hybrid_set_color`).
+    public struct ColorDescription: Sendable, Equatable {
+        public var primaries: UInt8
+        public var transfer: UInt8
+        public var matrix: UInt8
+        public var fullRange: Bool
+        public init(primaries: UInt8, transfer: UInt8, matrix: UInt8, fullRange: Bool) {
+            (self.primaries, self.transfer, self.matrix, self.fullRange) = (primaries, transfer, matrix, fullRange)
+        }
+    }
+
+    /// Explicit CICP color description for sequence headers; nil restores the legacy 8-bit default.
+    public var colorDescription: ColorDescription? = nil {
+        didSet {
+            if let c = colorDescription {
+                av1enc_hybrid_set_color(cpu, 1, c.primaries, c.transfer, c.matrix, c.fullRange ? 1 : 0)
+            } else {
+                av1enc_hybrid_set_color(cpu, 0, 0, 0, 0, 0)
+            }
+        }
     }
 
     let metal: AV1MetalEncoder
@@ -850,6 +970,7 @@ public final class AV1HybridEncoder: @unchecked Sendable {
     /// The long-term pictures' decoded planes (tight) by AV1 slot ([] where there's none), for the
     /// inter frames whose copies choose them.
     private var slotPlanes: [[[UInt8]]] = Array(repeating: [], count: 8)
+    private var slotPlanes16: [[[UInt16]]] = Array(repeating: [], count: 8)
 
     /// The current stream's superblock size (set when it starts).
     private var streamSB128 = false
@@ -883,7 +1004,7 @@ public final class AV1HybridEncoder: @unchecked Sendable {
 
     /// The last picture, for the next inter frame: its source, decoded
     /// output and per-64×64 decisions (copy, dx, dy).
-    private var previous: (source: Picture, planes: [[UInt8]], motion: [Int32])?
+    private var previous: (source: Picture, planes: [[UInt8]], planes16: [[UInt16]], motion: [Int32])?
 
     /// Key frames copy what repeats inside them (AV1 intra block copy; on): a block whose source
     /// appears where the decoder has it already (spec is_mv_valid: at least 256 samples back, in
@@ -1195,6 +1316,7 @@ public final class AV1HybridEncoder: @unchecked Sendable {
         previous = nil
         previousInCPU = nil
         slotPlanes = Array(repeating: [], count: 8)
+        slotPlanes16 = Array(repeating: [], count: 8)
         copyFinder.golden = interFrames && goldenFrames
         copyFinder.limit = longTermReferences
         copyFinder.reset()
@@ -1242,8 +1364,10 @@ public final class AV1HybridEncoder: @unchecked Sendable {
     /// Whether picture `index` is a key frame, and an inter frame's copies (the copy queue).
     private func copyStep(_ s: Stream, _ index: Int, _ p: Picture, forceKey: Bool,
                           into out: Handoff<(copies: Copies, key: Bool)>) {
-        // (a change of size or chroma format is a key frame)
-        let sameSize = s.lastCopied.map { $0.width == p.width && $0.height == p.height && $0.chroma444 == p.chroma444 } ?? false
+        // (a change of size, chroma format, or bit depth is a key frame)
+        let sameSize = s.lastCopied.map {
+            $0.width == p.width && $0.height == p.height && $0.chroma444 == p.chroma444 && $0.bitDepth == p.bitDepth
+        } ?? false
         let key = !interFrames || index == 0 || forceKey || !sameSize
         var copies = Copies()
         if interFrames {
@@ -1388,6 +1512,7 @@ public final class AV1HybridEncoder: @unchecked Sendable {
         previous = nil
         previousInCPU = nil
         slotPlanes = Array(repeating: [], count: 8)
+        slotPlanes16 = Array(repeating: [], count: 8)
         copyFinder.golden = goldenFrames
         copyFinder.limit = longTermReferences
         copyFinder.reset()
@@ -1395,8 +1520,8 @@ public final class AV1HybridEncoder: @unchecked Sendable {
         metal.largeSuperblocks = streamSB128
         func code(_ p: Picture, _ copies: Copies, _ q: Int) throws -> Frame {
             // (the second step's motion search predicts from a decoded luma plane set as a 4:2:0
-            // source, `AV1MetalEncoder.setReference`, which a 4:4:4 picture's source doesn't match)
-            guard !p.chroma444 else { throw Failure.encode("encodeTwoSteps takes 4:2:0 pictures") }
+            // source, `AV1MetalEncoder.setReference`, which a 4:4:4 or 10-bit picture's source doesn't match)
+            guard !p.chroma444, !p.is10Bit else { throw Failure.encode("encodeTwoSteps takes 8-bit 4:2:0 pictures") }
             metal.forgetAnalysis()  // (the same source at another q, or against another reference)
             let pending = try begin(p, copies, qindex: q)
             let partition = try pending.partition.wait()
@@ -1465,6 +1590,7 @@ public final class AV1HybridEncoder: @unchecked Sendable {
         private var job: OpaquePointer?
         private let frameParams: av1g_frame_params
         private let planes: [[UInt8]]
+        private let planes16: [[UInt16]]
         private var timing: Timing
         private let t0: Double, t2: Double
         private var result: Result<Frame, any Error>?
@@ -1476,6 +1602,7 @@ public final class AV1HybridEncoder: @unchecked Sendable {
             self.cpu = cpu
             frameParams = search.params
             planes = search.planes
+            planes16 = search.planes16
             self.timing = timing
             self.t0 = t0
             self.t2 = t2
@@ -1496,7 +1623,7 @@ public final class AV1HybridEncoder: @unchecked Sendable {
 
         /// A picture already written.
         init(_ frame: Frame) {
-            (cpu, job, frameParams, planes, timing, t0, t2) = (nil, nil, frame.params, frame.planes, frame.timing, 0, 0)
+            (cpu, job, frameParams, planes, planes16, timing, t0, t2) = (nil, nil, frame.params, frame.planes, frame.planes16, frame.timing, 0, 0)
             result = .success(frame)
             done.signal()
         }
@@ -1532,7 +1659,7 @@ public final class AV1HybridEncoder: @unchecked Sendable {
             AV1HybridEncoder.trace("writer end")
             timing.writer = t3 - t2
             timing.wall = t3 - t0
-            return Frame(obu: obu, planes: planes, params: frameParams, timing: timing)
+            return Frame(obu: obu, planes: planes, planes16: planes16, params: frameParams, timing: timing)
         }
 
         static func text(_ message: [CChar]) -> String {
@@ -1685,9 +1812,15 @@ public final class AV1HybridEncoder: @unchecked Sendable {
 
         /// Whether `a` and `b` are one picture: the same planes' storage (so the same samples).
         private static func sameStorage(_ a: Picture, _ b: Picture) -> Bool {
-            guard a.width == b.width && a.height == b.height && a.chroma444 == b.chroma444 else { return false }
+            guard a.width == b.width && a.height == b.height && a.chroma444 == b.chroma444 && a.bitDepth == b.bitDepth else { return false }
             if let pa = a.pooled, let pb = b.pooled { return pa === pb }
             guard a.pooled == nil && b.pooled == nil else { return false }
+            if a.is10Bit {
+                func same16(_ x: [UInt16], _ y: [UInt16]) -> Bool {
+                    x.count == y.count && x.withUnsafeBufferPointer { px in y.withUnsafeBufferPointer { px.baseAddress == $0.baseAddress } }
+                }
+                return same16(a.y16, b.y16) && same16(a.u16, b.u16) && same16(a.v16, b.v16)
+            }
             func same(_ x: [UInt8], _ y: [UInt8]) -> Bool {
                 x.count == y.count && x.withUnsafeBufferPointer { px in y.withUnsafeBufferPointer { px.baseAddress == $0.baseAddress } }
             }
@@ -1695,7 +1828,7 @@ public final class AV1HybridEncoder: @unchecked Sendable {
         }
 
         private func copies(of p: Picture, after prev: Picture, searchesMotion: Bool) -> Copies {
-            guard prev.width == p.width, prev.height == p.height, prev.chroma444 == p.chroma444 else {
+            guard prev.width == p.width, prev.height == p.height, prev.chroma444 == p.chroma444, prev.bitDepth == p.bitDepth else {
                 reset()  // (a key frame, which every slot then holds)
                 return Copies()
             }
@@ -1721,13 +1854,25 @@ public final class AV1HybridEncoder: @unchecked Sendable {
             let cw = Int32(p.chromaSize.width)
             let strides: [Int32] = [Int32(p.width), cw, cw]
             var chosen: Int32 = -1
-            AV1HybridEncoder.planes(p) { cur in
-                AV1HybridEncoder.planes(prev) { before in
-                    AV1HybridEncoder.planes(longTerm.map(\.source)[...]) { olds in
-                        let oldStrides = [[Int32]](repeating: strides, count: longTerm.count).flatMap { $0 }
-                        _ = av1enc_motion_classify_multi(motion, cur, strides, before, strides, olds, oldStrides,
-                                                         Int32(longTerm.count), Int32(p.width), Int32(p.height), 3, 8,
-                                                         &m, &chosen)
+            let oldStrides = [[Int32]](repeating: strides, count: longTerm.count).flatMap { $0 }
+            if p.is10Bit {
+                AV1HybridEncoder.planes16(p) { cur in
+                    AV1HybridEncoder.planes16(prev) { before in
+                        AV1HybridEncoder.planes16(longTerm.map(\.source)[...]) { olds in
+                            _ = av1enc_motion_classify_multi_16(motion, cur, strides, before, strides, olds, oldStrides,
+                                                                Int32(longTerm.count), Int32(p.width), Int32(p.height), 3, 8,
+                                                                &m, &chosen)
+                        }
+                    }
+                }
+            } else {
+                AV1HybridEncoder.planes(p) { cur in
+                    AV1HybridEncoder.planes(prev) { before in
+                        AV1HybridEncoder.planes(longTerm.map(\.source)[...]) { olds in
+                            _ = av1enc_motion_classify_multi(motion, cur, strides, before, strides, olds, oldStrides,
+                                                             Int32(longTerm.count), Int32(p.width), Int32(p.height), 3, 8,
+                                                             &m, &chosen)
+                        }
                     }
                 }
             }
@@ -1861,7 +2006,13 @@ public final class AV1HybridEncoder: @unchecked Sendable {
                        keyEffort: EffortProfile.KeyEffort? = nil, profile: EffortProfile? = nil) throws -> Pending {
         Self.trace("begin")
         // (a 4:4:4 picture's analysis decides on a 4:2:0 copy of its chroma, which the GPU makes)
-        if p.chroma444 {
+        if p.is10Bit {
+            guard !p.chroma444 else { throw Failure.encode("10-bit 4:4:4 is not supported") }
+            let (cw, ch) = p.chromaSize
+            guard p.yCount == p.width * p.height, p.uCount == cw * ch, p.vCount == cw * ch else {
+                throw Failure.encode("10-bit picture \(p.width)×\(p.height): planes of \(p.yCount), \(p.uCount), \(p.vCount) samples")
+            }
+        } else if p.chroma444 {
             guard p.yCount == p.width * p.height, p.uCount == p.yCount, p.vCount == p.yCount else {
                 throw Failure.encode("4:4:4 picture \(p.width)×\(p.height): planes of \(p.yCount), \(p.uCount), \(p.vCount) samples")
             }
@@ -1900,21 +2051,41 @@ public final class AV1HybridEncoder: @unchecked Sendable {
         }
         let source = AV1MetalEncoder.SourceChange(id: p.id, from: changes == nil ? 0 : copies.from, changed: changes)
         let extSource: [any MTLBuffer]? = p.pooled.map { [$0.yBuf, $0.uBuf, $0.vBuf] }
-        let partition = try p.withY { y in
-            try p.withU { u in
-                try p.withV { v in
-                    try metal.beginPartition(y: y.baseAddress!, u: u.baseAddress!, v: v.baseAddress!,
-                                             width: p.width, height: p.height, qindex: qindex, skip: copies.skip,
-                                             motion: copies.candidates, sbQindex: qmap, after: gateValue, newPicture: effort,
-                                             removesShapes: p.chroma444 && chroma444Palettes && !fast ? Self.chroma444RemovedShapes : 0,
-                                             chroma444: p.chroma444, source: source,
-                                             sourceBuffers: extSource, sourceOwner: p.pooled,
-                                             applyNewPictureAlways: applyAlways,
-                                             learnedPruneMinSuperblocks: profile?.learnedPruneMinSuperblocks,
-                                             learnedPruneOverShare: profile?.interOverShare,
-                                             learnedPruneMinCoded: profile?.interMinCoded,
-                                             angleDeltasUpToShare: profile?.angleDeltasUpToShare,
-                                             interGateOverShare: profile?.interOverShare)
+        let partition: AV1MetalEncoder.PendingPartition
+        if p.is10Bit {
+            partition = try p.withY16 { y in
+                try p.withU16 { u in
+                    try p.withV16 { v in
+                        try metal.beginPartition16(y: y.baseAddress!, u: u.baseAddress!, v: v.baseAddress!,
+                                                   width: p.width, height: p.height, qindex: qindex, skip: copies.skip,
+                                                   motion: copies.candidates, sbQindex: qmap, after: gateValue, newPicture: effort,
+                                                   source: source, sourceBuffers: extSource, sourceOwner: p.pooled,
+                                                   applyNewPictureAlways: applyAlways,
+                                                   learnedPruneMinSuperblocks: profile?.learnedPruneMinSuperblocks,
+                                                   learnedPruneOverShare: profile?.interOverShare,
+                                                   learnedPruneMinCoded: profile?.interMinCoded,
+                                                   angleDeltasUpToShare: profile?.angleDeltasUpToShare,
+                                                   interGateOverShare: profile?.interOverShare)
+                    }
+                }
+            }
+        } else {
+            partition = try p.withY { y in
+                try p.withU { u in
+                    try p.withV { v in
+                        try metal.beginPartition(y: y.baseAddress!, u: u.baseAddress!, v: v.baseAddress!,
+                                                 width: p.width, height: p.height, qindex: qindex, skip: copies.skip,
+                                                 motion: copies.candidates, sbQindex: qmap, after: gateValue, newPicture: effort,
+                                                 removesShapes: p.chroma444 && chroma444Palettes && !fast ? Self.chroma444RemovedShapes : 0,
+                                                 chroma444: p.chroma444, source: source,
+                                                 sourceBuffers: extSource, sourceOwner: p.pooled,
+                                                 applyNewPictureAlways: applyAlways,
+                                                 learnedPruneMinSuperblocks: profile?.learnedPruneMinSuperblocks,
+                                                 learnedPruneOverShare: profile?.interOverShare,
+                                                 learnedPruneMinCoded: profile?.interMinCoded,
+                                                 angleDeltasUpToShare: profile?.angleDeltasUpToShare,
+                                                 interGateOverShare: profile?.interOverShare)
+                    }
                 }
             }
         }
@@ -1922,7 +2093,11 @@ public final class AV1HybridEncoder: @unchecked Sendable {
         var hashes: IbcHashes?
         if intraBlockCopy && copies.motion == nil {
             let h = try takeHashes()
-            p.withY { av1enc_ibc_hashes_compute(h.handle, $0.baseAddress, UInt32(p.width), UInt32(p.height)) }
+            if p.is10Bit {
+                p.withY16 { av1enc_ibc_hashes_compute_16(h.handle, $0.baseAddress, UInt32(p.width), UInt32(p.height)) }
+            } else {
+                p.withY { av1enc_ibc_hashes_compute(h.handle, $0.baseAddress, UInt32(p.width), UInt32(p.height)) }
+            }
             hashes = h
         }
         return Pending(partition: partition, motion: copies.motion, searchesMotion: copies.candidates != nil,
@@ -1951,6 +2126,7 @@ public final class AV1HybridEncoder: @unchecked Sendable {
         let reference = sbMotionIn != nil ? previous : nil
         if interFrames, reference == nil {
             slotPlanes = Array(repeating: [], count: 8)  // (a key frame: every slot holds it)
+            slotPlanes16 = Array(repeating: [], count: 8)
         }
         if interFrames {
             video.video = 1
@@ -1976,10 +2152,15 @@ public final class AV1HybridEncoder: @unchecked Sendable {
                 video.frame_type = UInt8(AV1G_FRAME_INTER)
                 let refs = refs ?? Refs()
                 if refs.keepsKey >= 0 {
-                    slotPlanes[refs.keepsKey] = previousDecoded(width: p.width, height: p.height)
+                    if p.is10Bit {
+                        slotPlanes16[refs.keepsKey] = previousDecoded16(width: p.width, height: p.height)
+                    } else {
+                        slotPlanes[refs.keepsKey] = previousDecoded(width: p.width, height: p.height)
+                    }
                 }
                 video.ref_slot = UInt8(refs.last)
-                video.golden_slot = refs.golden > 0 && slotPlanes[refs.golden - 1].count == 3 ? UInt8(refs.golden) : 0
+                let hasGolden = refs.golden > 0 && (p.is10Bit ? slotPlanes16[refs.golden - 1].count == 3 : slotPlanes[refs.golden - 1].count == 3)
+                video.golden_slot = hasGolden ? UInt8(refs.golden) : 0
                 timing.goldenRank = video.golden_slot != 0 ? refs.goldenRank : -1
                 timing.goldenSlot = Int(video.golden_slot) - 1
                 video.refresh_frame_flags = UInt8(refs.refresh)
@@ -2003,6 +2184,14 @@ public final class AV1HybridEncoder: @unchecked Sendable {
                 timing.shifted = Double((0..<nsb).filter { sbMotion[3 * $0] != 0 && (sbMotion[3 * $0 + 1] != 0 || sbMotion[3 * $0 + 2] != 0) }.count) / Double(nsb)
             }
         }
+        if p.is10Bit {
+            return try finish16(p, partition: partition, video: video, blocks: blocks, lumaTx: lumaTx, inter: inter,
+                                sbMotion: sbMotion, sbMotionIn: sbMotionIn, reference: reference, refs: refs,
+                                qindex: qindex, fast: fast, closedLoopEffort: closedLoopEffort,
+                                sbCols0: sbCols0, sbRows0: sbRows0, timing: timing, started: t0,
+                                writingBefore: writingBefore, written: written)
+        }
+        av1enc_hybrid_set_bit_depth(cpu, 8)
         // the filters read the analysis's padded source, and so does an inter frame's closed loop
         // (a key frame's pads its own, which the next picture's compares tiles with); a 4:4:4
         // picture's chroma not as the analysis read it (2×2 means) but at full size
@@ -2246,11 +2435,207 @@ public final class AV1HybridEncoder: @unchecked Sendable {
     }
 
     /// The picture the next inter frame references.
-    private func remember(_ p: Picture, _ planes: [[UInt8]], _ sbMotion: [Int32],
+    private func remember(_ p: Picture, _ planes: [[UInt8]], planes16: [[UInt16]] = [], _ sbMotion: [Int32],
                           inCPU: ([UnsafePointer<UInt8>], [Int])? = nil) {
-        previous = interFrames ? (p, planes, sbMotion) : nil
+        previous = interFrames ? (p, planes, planes16, sbMotion) : nil
         previousInCPU = interFrames ? inCPU.map { (planes: $0.0, strides: $0.1) } : nil
-        previousOnGPU = interFrames && planes.isEmpty && inCPU == nil
+        previousOnGPU = interFrames && (p.is10Bit ? planes16.isEmpty : planes.isEmpty) && inCPU == nil
+    }
+
+    /// 10-bit `finish` path: runs 10-bit CPU closed loop (`av1enc_hybrid_closed_loop_ex_16`) and
+    /// 10-bit Metal post-filters (`postfilter.search16`) directly on `partition.source16`.
+    private func finish16(_ p: Picture, partition: AV1MetalEncoder.Partition, video: av1g_frame_params,
+                          blocks: [av1g_block], lumaTx: [UInt8], inter: [av1g_block_inter],
+                          sbMotion: [Int32], sbMotionIn: [Int32]?,
+                          reference: (source: Picture, planes: [[UInt8]], planes16: [[UInt16]], motion: [Int32])?,
+                          refs: Refs?, qindex: Int, fast: Bool, closedLoopEffort: ClosedLoopEffort?,
+                          sbCols0: Int, sbRows0: Int, timing timingIn: Timing, started t0: Double,
+                          writingBefore: Writing?,
+                          written: (@Sendable (Result<Frame, any Error>) -> Void)?) throws -> (Writing, Frame?) {
+        var timing = timingIn
+        var message = [CChar](repeating: 0, count: 256)
+        let sourceBuffers = partition.source16.count == 3 ? partition.source16 : []
+        let sourceStrides = partition.sourceStrides16
+        let analysisSource: [UnsafePointer<UInt16>?] = sourceBuffers.map { UnsafePointer($0.contents().assumingMemoryBound(to: UInt16.self)) }
+        let gpuFilters = postfilters
+        let padded = reference != nil && sbMotionIn != nil ? analysisSource : []
+        var geometry = av1g_frame_params()
+        geometry.version = UInt32(AV1G_DECISIONS_VERSION)
+        (geometry.width, geometry.height) = (UInt32(p.width), UInt32(p.height))
+        geometry.bit_depth = 10
+        var store = interFrames && gpuFilters ? try postfilter.reconstructionBuffers(params: geometry) : []
+        var into: [UnsafeMutablePointer<UInt16>?] = store.map { $0.contents().assumingMemoryBound(to: UInt16.self) }
+        func aliases() -> Bool {
+            reference != nil && previousOnGPU && postfilter.outputPlanes16.contains { out in
+                into.contains { $0.map { UnsafePointer($0) == out } == true }
+            }
+        }
+        if !store.isEmpty, aliases() {
+            store = try postfilter.spareReconstructionBuffers(params: geometry)
+            into = store.map { $0.contents().assumingMemoryBound(to: UInt16.self) }
+        }
+        let aliased = aliases()
+        let ownReference = aliased ? previousDecoded16(width: p.width, height: p.height) : []
+        let refPlanes = ownReference.count == 3 ? ownReference : reference?.planes16 ?? []
+        let gpuRef = reference != nil && previousOnGPU && ownReference.count != 3
+            ? (postfilter.outputPlanes16, postfilter.outputStrides) : nil
+        let swapsOut = refs.map { $0.swaps } == true && reference != nil
+        let keeping: Later<[[UInt16]]>? = swapsOut && previousOnGPU && !aliased
+            ? Later { [width = p.width, height = p.height] in self.previousDecoded16(width: width, height: height) } : nil
+        let effort = closedLoopEffort ?? (fast ? newPictureEffort.map {
+            ClosedLoopEffort(searchesTxTypes: $0.searchesTxTypes, usesRDOQ: $0.usesRDOQ,
+                             rdoqMinCoefficients: $0.rdoqMinCoefficients, cdef: $0.cdef, subpel: $0.analysis.subpel)
+        } : nil)
+        if let effort {
+            av1enc_hybrid_set_tx_search(cpu, effort.searchesTxTypes && searchesTxTypes ? 1 : 0, effort.searchesTxTypes && searchesTxTypes ? 1 : 0)
+            av1enc_hybrid_set_rdoq(cpu, effort.usesRDOQ && usesRDOQ ? 1 : 0, rdoqInTrials ? 1 : 0, Int32(rdoqMinRange),
+                                   Int32(effort.rdoqMinCoefficients ?? rdoqMinCoefficients))
+        }
+        Self.trace("closed loop 16 start")
+        av1enc_hybrid_set_bit_depth(cpu, 10)
+        av1enc_hybrid_set_chroma_444(cpu, 0)
+        av1enc_hybrid_set_palette(cpu, palette ? 1 : 0)
+        let rc = p.withY16 { y in
+            p.withU16 { u in
+                p.withV16 { v in
+                    blocks.withUnsafeBufferPointer { blocks in
+                        lumaTx.withUnsafeBufferPointer { types in
+                            inter.withUnsafeBufferPointer { inter in
+                                Self.reference16(refPlanes, gpu: gpuRef, golden: video.golden_slot != 0 ? slotPlanes16[Int(video.golden_slot) - 1] : [],
+                                                 width: p.width, chromaWidth: p.chromaSize.width) { ref in
+                                    withUnsafePointer(to: video) { vp in
+                                        av1enc_hybrid_closed_loop_ex_16(cpu, y.baseAddress, u.baseAddress, v.baseAddress, UInt32(p.width),
+                                                                        UInt32(p.height), blocks.baseAddress, UInt32(blocks.count),
+                                                                        gpuDecides ? types.baseAddress : nil,
+                                                                        gpuDecides && partition.hasChroma ? Int32(AV1ENC_HYBRID_GIVEN_CHROMA) : 0,
+                                                                        Int32(qindex), Int32(tiling.columnsLog2), Int32(tiling.rowsLog2),
+                                                                        interFrames ? vp : nil, inter.isEmpty ? nil : inter.baseAddress,
+                                                                        ref, padded.isEmpty ? nil : padded, into.isEmpty ? nil : into,
+                                                                        &message, 256)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if effort != nil {
+            av1enc_hybrid_set_tx_search(cpu, searchesTxTypes ? 1 : 0, searchesTxTypes ? 1 : 0)
+            applyRDOQ()
+        }
+        guard rc == AV1G_OK, let record = av1enc_hybrid_record(cpu) else {
+            throw Failure.encode("closed loop 16 (\(rc)): \(String(decoding: message.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self))")
+        }
+        Self.trace("closed loop 16 end")
+        timing.chroma = av1enc_hybrid_seconds(cpu, 0)
+        timing.closedLoop = av1enc_hybrid_seconds(cpu, 1)
+        if let refs, swapsOut {
+            slotPlanes16[refs.last] = try keeping?.wait()
+                ?? (ownReference.count == 3 ? ownReference : previousDecoded16(width: p.width, height: p.height))
+            slotPlanes16[refs.refresh.trailingZeroBitCount] = []
+        }
+        let tileCount = (1 << max(0, tiling.columnsLog2)) * (1 << max(0, tiling.rowsLog2))
+        timing.keptTiles = Double(av1enc_hybrid_reused_tiles(cpu)) / Double(tileCount)
+
+        let t1 = CACurrentMediaTime()
+        let copies = record.pointee.fp.allow_intrabc != 0
+        if copies, let inter = record.pointee.inter {
+            var area = 0
+            for k in 0..<Int(record.pointee.n_blocks) where inter[k].is_inter != 0 {
+                let size = AV1MetalEncoder.blockSizes[Int(record.pointee.blocks[k].bsize)]
+                area += size.w * size.h
+            }
+            timing.intraCopied = Double(area) / Double(p.width * p.height)
+        }
+        var recon: [UnsafePointer<UInt16>] = [], source: [UnsafePointer<UInt16>] = [], strides: [Int] = []
+        let ownSource = analysisSource.isEmpty
+        for plane in 0..<3 {
+            var stride: Int32 = 0
+            guard let r = store.isEmpty || copies ? av1enc_hybrid_recon_16(cpu, Int32(plane)) : UnsafePointer(into[plane]),
+                  let s = ownSource ? av1enc_hybrid_source_16(cpu, Int32(plane), &stride) : analysisSource[plane]
+            else { throw Failure.encode("no 10-bit reconstruction") }
+            recon.append(r)
+            source.append(s)
+            strides.append(ownSource ? Int(stride) : sourceStrides[plane])
+        }
+        let n = Int(record.pointee.n_blocks)
+        guard gpuFilters, !copies else {
+            filtered()
+            let ended = try writingBefore?.end()
+            let frame = try write16(p, record: record, recon: recon, sequenceCDEF: postfilters && interFrames,
+                                    cropsPlanes: true, timing: timing, t0: t0, t1: t1)
+            filteredLast = false
+            remember(p, [], planes16: frame.planes16, sbMotion)
+            written?(.success(frame))
+            return (Writing(frame), ended)
+        }
+        var changed = [UInt8](repeating: 1, count: sbCols0 * sbRows0)
+        var direct: [UInt8]?
+        let known: Bool
+        if reference != nil {
+            var d = [UInt8](repeating: 0, count: sbCols0 * sbRows0)
+            known = reusesAnalysis && filteredLast
+                && Self.filterRegions(now: sbMotion, before: previous?.motion ?? [], sbCols: sbCols0,
+                                      sbRows: sbRows0, changed: &changed, direct: &d)
+            direct = d
+        } else {
+            known = reusesAnalysis && filteredLast
+                && av1enc_hybrid_changed_superblocks(cpu, &changed, Int32(sbCols0), Int32(sbRows0)) != 0
+        }
+        filteredLast = false
+        Self.trace("filters 16 start")
+        postfilter.signalsWhenDone = (metal.gate, filtersDone + 1)
+        Self.trace("filters signal \(filtersDone + 1)")
+        defer { postfilter.signalsWhenDone = nil }
+        let search = try postfilter.search16(params: record.pointee.fp,
+                                             blocks: UnsafeBufferPointer(start: record.pointee.blocks, count: n),
+                                             planes: recon, source: source, sourceStrides: strides,
+                                             sourceBuffers: ownSource ? nil : sourceBuffers,
+                                             changed: known ? changed : nil, direct: known ? direct : nil,
+                                             lfZero: inter.isEmpty ? nil : (0..<n).map { record.pointee.inter[$0].is_inter != 0 ? 3 : 0 },
+                                             cropsOutput: returnsPlanes, cdef: usesCDEF && (effort?.cdef ?? true))
+        filteredLast = true
+        let t2 = CACurrentMediaTime()
+        Self.trace("filters 16 end")
+        filtered()
+        timing.filters = t2 - t1
+        timing.filtered = postfilter.lastFilteredShare
+        timing.filtersGPU = postfilter.lastGPUSeconds
+
+        remember(p, [], planes16: search.planes16, sbMotion)
+        if measuresLumaError, reference != nil, 1 - timing.copied - timing.copiedGolden > 0.5 {
+            timing.lumaMSE = decodedLumaMSE16(p, search.planes16)
+        }
+        let ended = try writingBefore?.end()
+        let writing = try Writing(cpu: cpu, search: search, sbCols: sbCols0, flags: headerFlags(search.params), timing: timing,
+                                  t0: t0, t2: t2, written: written)
+        return (writing, ended)
+    }
+
+    private func decodedLumaMSE16(_ p: Picture, _ planes16: [[UInt16]]) -> Double {
+        let (w, h) = (p.width, p.height)
+        let fromGPU = planes16.isEmpty && !postfilter.outputPlanes16.isEmpty
+        guard fromGPU || planes16.first?.count == w * h, p.yCount == w * h, h > 0 else { return -1 }
+        let stride = fromGPU ? postfilter.outputStrides[0] : w
+        var sum: UInt64 = 0, rows = 0
+        p.withY16 { src in
+            func measure(_ d: UnsafePointer<UInt16>) {
+                for r in Swift.stride(from: 0, to: h, by: 8) {
+                    let a = src.baseAddress! + r * w, b = d + r * stride
+                    var row: UInt64 = 0
+                    for c in 0..<w {
+                        let e = Int32(a[c]) - Int32(b[c])
+                        row &+= UInt64(e * e)
+                    }
+                    sum &+= row
+                    rows += 1
+                }
+            }
+            if fromGPU { measure(postfilter.outputPlanes16[0]) } else { planes16[0].withUnsafeBufferPointer { measure($0.baseAddress!) } }
+        }
+        // Scaled to 8-bit MSE units (/ 16.0)
+        return rows == 0 ? -1 : Double(sum) / Double(rows * w * 16)
     }
 
     /// Per 64×64 of an inter frame, how the post-filters treat it. `changed`: the coded ones
@@ -2300,6 +2685,49 @@ public final class AV1HybridEncoder: @unchecked Sendable {
         return try planes(first) { try planes(ps.dropFirst(), before + $0, body) }
     }
 
+    static func planes16<R>(_ p: Picture, _ body: ([UnsafePointer<UInt16>?]) throws -> R) rethrows -> R {
+        try p.withY16 { y in
+            try p.withU16 { u in
+                try p.withV16 { v in try body([y.baseAddress, u.baseAddress, v.baseAddress]) }
+            }
+        }
+    }
+
+    static func planes16<R>(_ ps: ArraySlice<Picture>, _ before: [UnsafePointer<UInt16>?] = [],
+                            _ body: ([UnsafePointer<UInt16>?]) throws -> R) rethrows -> R {
+        guard let first = ps.first else { return try body(before) }
+        return try planes16(first) { try planes16(ps.dropFirst(), before + $0, body) }
+    }
+
+    static func reference16<R>(_ planes: [[UInt16]], gpu: ([UnsafePointer<UInt16>], [Int])?, golden: [[UInt16]] = [],
+                               width: Int, chromaWidth: Int? = nil, _ body: (UnsafePointer<av1g_ref_planes_16>?) -> R) -> R {
+        let cw = Int32(chromaWidth ?? (width + 1) / 2)
+        func tight(_ q: [[UInt16]], _ body: (av1g_ref_planes_16) -> R) -> R {
+            q[0].withUnsafeBufferPointer { y in
+                q[1].withUnsafeBufferPointer { u in
+                    q[2].withUnsafeBufferPointer { v in
+                        var r = av1g_ref_planes_16()
+                        r.plane = (y.baseAddress, u.baseAddress, v.baseAddress)
+                        r.stride = (Int32(width), cw, cw)
+                        return body(r)
+                    }
+                }
+            }
+        }
+        func with(_ last: av1g_ref_planes_16) -> R {
+            guard golden.count == 3 else { return withUnsafePointer(to: last) { body($0) } }
+            return tight(golden) { g in [last, g].withUnsafeBufferPointer { body($0.baseAddress) } }
+        }
+        if let (p, s) = gpu, p.count == 3, s.count == 3 {
+            var r = av1g_ref_planes_16()
+            r.plane = (p[0], p[1], p[2])
+            r.stride = (Int32(s[0]), Int32(s[1]), Int32(s[2]))
+            return with(r)
+        }
+        guard planes.count == 3 else { return body(nil) }
+        return tight(planes) { with($0) }
+    }
+
     /// The reference picture (cropped planes, tight; chroma `chromaWidth` wide, by default half
     /// `width` rounded up) as av1g_ref_planes; nil when there's none. With `golden` (tight
     /// planes), two: the reference's, then GOLDEN_FRAME's.
@@ -2343,6 +2771,20 @@ public final class AV1HybridEncoder: @unchecked Sendable {
         return (0..<3).map { k in
             let (w, h) = k == 0 || full ? (width, height) : ((width + 1) / 2, (height + 1) / 2)
             var out = [UInt8](repeating: 0, count: w * h)
+            out.withUnsafeMutableBufferPointer { o in
+                for row in 0..<h { (o.baseAddress! + row * w).update(from: p[k] + row * s[k], count: w) }
+            }
+            return out
+        }
+    }
+
+    private func previousDecoded16(width: Int, height: Int) -> [[UInt16]] {
+        guard previousOnGPU else { return previous?.planes16 ?? [] }
+        let p = postfilter.outputPlanes16, s = postfilter.outputStrides
+        guard p.count == 3, s.count == 3 else { return [] }
+        return (0..<3).map { k in
+            let (w, h) = k == 0 ? (width, height) : ((width + 1) / 2, (height + 1) / 2)
+            var out = [UInt16](repeating: 0, count: w * h)
             out.withUnsafeMutableBufferPointer { o in
                 for row in 0..<h { (o.baseAddress! + row * w).update(from: p[k] + row * s[k], count: w) }
             }
@@ -2425,5 +2867,38 @@ public final class AV1HybridEncoder: @unchecked Sendable {
         timing.writer = t3 - t1 - timing.filters
         timing.wall = t3 - t0
         return Frame(obu: obu, planes: planes, params: params, timing: timing)
+    }
+
+    private func write16(_ p: Picture, record: UnsafeMutablePointer<av1g_decision_record>, recon: [UnsafePointer<UInt16>],
+                         sequenceCDEF: Bool, cropsPlanes: Bool, timing: Timing,
+                         t0: Double, t1: Double) throws -> Frame {
+        var timing = timing
+        var params = record.pointee.fp
+        params.loop_filter_level = (0, 0, 0, 0)
+        params.enable_cdef = sequenceCDEF && params.allow_intrabc != 0 ? 1 : 0
+        params.cdef_bits = 0
+        var message = [CChar](repeating: 0, count: 256)
+        var bytes: UnsafeMutablePointer<UInt8>?
+        var size = 0
+        let wrc = av1enc_hybrid_write_ex(cpu, &params, nil, 0, headerFlags(params), &bytes, &size, &message, 256)
+        guard wrc == AV1G_OK, let bytes else {
+            throw Failure.encode("writer 16 (\(wrc)): \(String(decoding: message.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self))")
+        }
+        defer { free(bytes) }
+        let obu = Array(UnsafeBufferPointer(start: bytes, count: size))
+        let paddedWidth = 2 * ((p.width + 7) >> 3) * 4
+        let planes16 = !cropsPlanes ? [] : (0..<3).map { plane -> [UInt16] in
+            let w = plane == 0 ? p.width : p.chromaSize.width, h = plane == 0 ? p.height : p.chromaSize.height
+            let stride = plane == 0 ? paddedWidth : paddedWidth / 2
+            return [UInt16](unsafeUninitializedCapacity: w * h) { d, count in
+                for row in 0..<h { (d.baseAddress! + row * w).update(from: recon[plane] + row * stride, count: w) }
+                count = w * h
+            }
+        }
+        let t3 = CACurrentMediaTime()
+        timing.filters = 0
+        timing.writer = t3 - t1
+        timing.wall = t3 - t0
+        return Frame(obu: obu, planes: [], planes16: planes16, params: params, timing: timing)
     }
 }

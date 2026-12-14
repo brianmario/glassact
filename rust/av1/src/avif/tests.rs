@@ -199,6 +199,86 @@ fn boxes_are_consistent() {
     assert!(n_ok > 1000);
 }
 
+#[test]
+fn ten_bit_and_cicp_boxes() {
+    use crate::types::{EncodeOpts, FrameParams};
+    use crate::writer::{Output, Record, Writer};
+
+    let make_still = |bit_depth: u8, mono: u8, cdesc: u8, cp: u8, tc: u8, mc: u8, cr: u8| -> Vec<u8> {
+        let mut fp = FrameParams {
+            version: crate::types::DECISIONS_VERSION,
+            width: 16,
+            height: 16,
+            base_q_idx: 120,
+            monochrome: mono,
+            bit_depth,
+            color_description_present: cdesc,
+            color_primaries: cp,
+            transfer_characteristics: tc,
+            matrix_coefficients: mc,
+            color_range: cr,
+            ..Default::default()
+        };
+        fp.loop_filter_level = [0; 4];
+        let mut rec = Record::new(
+            fp,
+            vec![crate::types::Block {
+                bsize: crate::tables::BLOCK_16X16 as u8,
+                skip: 1,
+                ..Default::default()
+            }],
+        );
+        rec.layout().unwrap();
+        let mut w = Writer::with_threads(1);
+        let mut out = Output::default();
+        w.encode(
+            rec.as_mut(),
+            &EncodeOpts {
+                flags: 0,
+                seq_level_idx: -1,
+            },
+            &mut out,
+        )
+        .unwrap();
+        out.obu
+    };
+
+    let find_box = |file: &[u8], tag: &[u8; 4]| -> Vec<u8> {
+        let p = file.windows(4).position(|w| w == tag).expect("box present") - 4;
+        let len = u32::from_be_bytes(file[p..p + 4].try_into().unwrap()) as usize;
+        file[p + 8..p + len].to_vec()
+    };
+
+    // 8-bit legacy default (color_description_present = 0): pixi 8-bit, colr (1, 13, 6, full=1)
+    let obus8 = make_still(8, 0, 0, 0, 0, 0, 0);
+    let f8 = mux_avif(&obus8, 16, 16).unwrap();
+    assert_eq!(find_box(&f8, b"pixi"), [0, 0, 0, 0, 3, 8, 8, 8]);
+    assert_eq!(find_box(&f8, b"av1C")[2] & 0x40, 0); // high_bitdepth = 0
+    assert_eq!(find_box(&f8, b"colr"), [b'n', b'c', b'l', b'x', 0, 1, 0, 13, 0, 6, 0x80]);
+
+    // 10-bit .p3_10 SDR: CP 12, TC 13, MC 1, full=1
+    let obus_p3 = make_still(10, 0, 1, 12, 13, 1, 1);
+    let f_p3 = mux_avif(&obus_p3, 16, 16).unwrap();
+    assert_eq!(find_box(&f_p3, b"pixi"), [0, 0, 0, 0, 3, 10, 10, 10]);
+    assert_ne!(find_box(&f_p3, b"av1C")[2] & 0x40, 0); // high_bitdepth = 1
+    assert_eq!(find_box(&f_p3, b"colr"), [b'n', b'c', b'l', b'x', 0, 12, 0, 13, 0, 1, 0x80]);
+
+    // 10-bit .p3HDR10 PQ full range & limited range
+    let obus_hdr_full = make_still(10, 0, 1, 12, 16, 9, 1);
+    let f_hdr_full = mux_avif(&obus_hdr_full, 16, 16).unwrap();
+    assert_eq!(find_box(&f_hdr_full, b"pixi"), [0, 0, 0, 0, 3, 10, 10, 10]);
+    assert_eq!(find_box(&f_hdr_full, b"colr"), [b'n', b'c', b'l', b'x', 0, 12, 0, 16, 0, 9, 0x80]);
+
+    let obus_hdr_lim = make_still(10, 0, 1, 12, 16, 9, 0);
+    let f_hdr_lim = mux_avif(&obus_hdr_lim, 16, 16).unwrap();
+    assert_eq!(find_box(&f_hdr_lim, b"colr"), [b'n', b'c', b'l', b'x', 0, 12, 0, 16, 0, 9, 0x00]);
+
+    // 10-bit monochrome: pixi [1, 10]
+    let obus_mono = make_still(10, 1, 1, 12, 13, 1, 1);
+    let f_mono = mux_avif(&obus_mono, 16, 16).unwrap();
+    assert_eq!(find_box(&f_mono, b"pixi"), [0, 0, 0, 0, 1, 10]);
+}
+
 mod snapshots {
     use super::*;
     use crate::testsupport::snapshot::Snapshot;
@@ -285,6 +365,9 @@ mod snapshots {
             }
         }
         assert!(ok > compared / 2, "{ok} of {compared} valid");
-        s.check(&[("mux", 0x4ad16dd97a168a6c)]);
+        // Re-recorded from 0x4ad16dd97a168a6c when pixi gained 10/12-bit depth and colr nclx
+        // reflected explicit sequence-header CICP (8-bit color_description_present=0 unchanged;
+        // see ten_bit_and_cicp_boxes).
+        s.check(&[("mux", 0x5b2bf5c7fc294c74)]);
     }
 }

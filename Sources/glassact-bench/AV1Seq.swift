@@ -110,6 +110,7 @@ let av1SeqCommand = Command(
         .string("ml-over", "<share>", "with --ml-prune: only in pictures coding more than this share of their superblocks (default 0.5; key frames count as all)"),
         .string("dump-sse", "<dir>", "also write each decoded frame's squared error by 4x4 (UInt32, Y then U then V, rows of ceil(w/4)), the hybrid's as hNNN.sse and libaom's as aNNN.sse, and each picture's 64x64 luma statistics as sNNN.stats (Float32 per 64x64: variance, distinct values, share of strong horizontal or vertical edges), for per-block study"),
         .choice("colour", ["full", "video"], "4:2:0 pictures' range: full (default: BT.709 full range, the live encoder's I420Converter(.bt709Full), which its streams signal) or video (BT.709 video range, av1seq's before 2026-11-21: ~16 % fewer bytes on video at a q)"),
+        .choice("color", ["srgb", "p3", "10bit", "hdr"], "color mode: srgb (default, 8-bit), p3 (8-bit), 10bit (10-bit Main Profile BT.709 full), hdr (10-bit Main Profile PQ BT.2020 full)"),
         .string("chroma", "<420|444>", "the pictures' chroma: 420 (default; BT.709, --colour's range) or 444 (the High profile, BT.709 full range as a 4:4:4 stream signals; every frame checked against libaom's decode; not with --score-rgb, --stream-width, --ref-from-half, --two-steps, --vt-decode, --aom-speed, --dump-partition)"),
         .bool("cpu-filters", "with --chroma 444: deblock and CDEF the pictures on the CPU (AV1HybridEncoder.chroma444CPUFilters, research; off: on the GPU)"),
         .bool("444-cpu-chroma", "with --chroma 444: chroma modes decided on the CPU on the real planes (AV1HybridEncoder.chroma444CPUChroma), not by the GPU on the analysis's 4:2:0 copy"),
@@ -152,13 +153,41 @@ func cmdAV1Seq(_ reader: ScapReader, traceName: String, opts: Options) throws {
     defer { full.deallocate(); bgra.deallocate() }
     var rects: [DirtyRect] = []
     var pictures: [YUV420] = []
+    var pictures16: [[[UInt16]]] = []
+    let colorMode = benchColorMode(opts.string("color"))
+    let tenBit = colorMode.is10Bit
     // --chroma 444: the pictures 4:4:4, BT.709 full range (YCbCr444Converter, as the live encoder
     // converts them)
     let chroma = opts.string("chroma") ?? "420"
     guard chroma == "420" || chroma == "444" else { throw BenchError("--chroma \(chroma): not 420 or 444") }
     let c444 = chroma == "444"
+    if tenBit && c444 { throw BenchError("--color 10bit/hdr: 4:2:0 Main Profile only (not with --chroma 444)") }
+    if tenBit, let bad = ["score-rgb", "stream-width", "ref-from-half", "two-steps", "aom-speed", "dump-partition"].first(where: opts.has) {
+        throw BenchError("--color 10bit/hdr: not with --\(bad)")
+    }
     if c444, let bad = ["score-rgb", "stream-width", "ref-from-half", "two-steps", "vt-decode", "aom-speed", "dump-partition"].first(where: opts.has) {
         throw BenchError("--chroma 444: not with --\(bad)")
+    }
+    let converter10 = I420_10Converter(colorMode.isHDR ? .bt2020Full : .bt709Full)
+    func yuv16(_ b: UnsafeMutableRawBufferPointer) throws -> [[UInt16]] {
+        let scratch = UnsafeMutableRawBufferPointer.allocate(byteCount: width * height * 4, alignment: 64)
+        defer { scratch.deallocate() }
+        scratch.copyMemory(from: UnsafeRawBufferPointer(b))
+        convertBGRA8ToRGB10A2InPlace(scratch, hdrPQ: colorMode.isHDR)
+        let cw = width / 2, ch = height / 2
+        var y = [UInt16](repeating: 0, count: width * height)
+        var u = [UInt16](repeating: 0, count: cw * ch)
+        var v = [UInt16](repeating: 0, count: cw * ch)
+        let ok = y.withUnsafeMutableBufferPointer { yp in
+            u.withUnsafeMutableBufferPointer { up in
+                v.withUnsafeMutableBufferPointer { vp in
+                    converter10.convert(rgb10a2: UnsafeRawBufferPointer(scratch), width: width, height: height,
+                                        y: yp.baseAddress!, u: up.baseAddress!, v: vp.baseAddress!)
+                }
+            }
+        }
+        guard ok else { throw BenchError("I420_10Converter failed") }
+        return [y, u, v]
     }
     let converter444 = c444 ? YCbCr444Converter() : nil
     if c444, converter444 == nil { throw BenchError("vImage: no BGRA → 4:4:4 conversion") }
@@ -237,7 +266,12 @@ func cmdAV1Seq(_ reader: ScapReader, traceName: String, opts: Options) throws {
             resample(full, srcW, srcH, into: bgra, width, height)
         }
         if pictures.isEmpty, opts.has("ref-from-half") { firstBGRA = Array(UnsafeRawBufferPointer(bgra)) }
-        pictures.append(try yuv(bgra))
+        if tenBit {
+            pictures16.append(try yuv16(bgra))
+            pictures.append(YUV420(width: width, height: height, planes: [[], [], []]))
+        } else {
+            pictures.append(try yuv(bgra))
+        }
     }
     guard !pictures.isEmpty else { throw BenchError("no frames after --skip \(skip)") }
     // --then: the following traces' pictures, each from its own skip, after the first's
@@ -252,7 +286,12 @@ func cmdAV1Seq(_ reader: ScapReader, traceName: String, opts: Options) throws {
             defer { k += 1 }
             guard k >= t.skip, (k - t.skip) % every == 0 else { continue }
             resample(f, r.header.width, r.header.height, into: bgra, width, height)
-            pictures.append(try yuv(bgra))
+            if tenBit {
+                pictures16.append(try yuv16(bgra))
+                pictures.append(YUV420(width: width, height: height, planes: [[], [], []]))
+            } else {
+                pictures.append(try yuv(bgra))
+            }
             stamps.append(meta.timestampUS)
             taken += 1
         }
@@ -260,12 +299,40 @@ func cmdAV1Seq(_ reader: ScapReader, traceName: String, opts: Options) throws {
     }
     // --changes: per picture, its 64×64s that differ from the picture before's (nil for the first)
     let changeMaps: [[UInt8]?] = opts.has("changes") ? pictures.indices.map { i in
-        i == 0 ? nil : changeMap(pictures[i], from: pictures[i - 1])
+        if i == 0 { return nil }
+        if tenBit {
+            let (sbCols, sbRows) = ((width + 63) / 64, (height + 63) / 64)
+            var m = [UInt8](repeating: 0, count: sbCols * sbRows)
+            let a = pictures16[i], b = pictures16[i - 1], cw = width / 2
+            for sr in 0..<sbRows {
+                for sc in 0..<sbCols {
+                    var diff = false
+                    for r in (sr * 64)..<min(height, sr * 64 + 64) where !diff {
+                        let x0 = sc * 64, x1 = min(width, x0 + 64)
+                        for c in x0..<x1 where a[0][r * width + c] != b[0][r * width + c] { diff = true; break }
+                    }
+                    if !diff {
+                        for r in (sr * 32)..<min(height / 2, sr * 32 + 32) where !diff {
+                            let x0 = sc * 32, x1 = min(cw, x0 + 32)
+                            for c in x0..<x1 where a[1][r * cw + c] != b[1][r * cw + c] || a[2][r * cw + c] != b[2][r * cw + c] { diff = true; break }
+                        }
+                    }
+                    if diff { m[sr * sbCols + sc] = 1 }
+                }
+            }
+            return m
+        }
+        return changeMap(pictures[i], from: pictures[i - 1])
     } : []
     func picture(_ i: Int) -> AV1HybridEncoder.Picture {
-        AV1HybridEncoder.Picture(y: pictures[i].planes[0], u: pictures[i].planes[1], v: pictures[i].planes[2],
-                                 width: width, height: height, chroma444: c444,
-                                 changed: changeMaps.indices.contains(i) ? changeMaps[i] : nil)
+        if tenBit {
+            return AV1HybridEncoder.Picture(y16: pictures16[i][0], u16: pictures16[i][1], v16: pictures16[i][2],
+                                            width: width, height: height,
+                                            changed: changeMaps.indices.contains(i) ? changeMaps[i] : nil)
+        }
+        return AV1HybridEncoder.Picture(y: pictures[i].planes[0], u: pictures[i].planes[1], v: pictures[i].planes[2],
+                                        width: width, height: height, chroma444: c444,
+                                        changed: changeMaps.indices.contains(i) ? changeMaps[i] : nil)
     }
     let serial = opts.has("serial"), inter = opts.has("inter")
     if serial && inter { throw BenchError("--serial codes every picture alone: not with --inter") }
@@ -276,7 +343,7 @@ func cmdAV1Seq(_ reader: ScapReader, traceName: String, opts: Options) throws {
         guard inter, crop == nil, w >= width else { throw BenchError("--stream-width: with --inter, at least --width, not with --crop") }
         stream = (w, (srcH * w / srcW) & ~1)
     }
-    print("av1seq: \(traceName) frames \(skip)..<\(skip + pictures.count - thens.map(\.frames).reduce(0, +))\(thens.map { " then \(($0.path as NSString).lastPathComponent) \($0.skip)..<\($0.skip + $0.frames)" }.joined()), \(width)×\(height), q\(q), \(preset.rawValue), tiles \(tileParts[0])x\(tileParts[1])\(serial ? ", serial" : ", overlapped")\(opts.has("cpu-decides") ? ", CPU decides chroma and tx" : ", GPU decides chroma and tx")\(inter ? ", inter frames" : ", intra frames")")
+    print("av1seq: \(traceName) frames \(skip)..<\(skip + pictures.count - thens.map(\.frames).reduce(0, +))\(thens.map { " then \(($0.path as NSString).lastPathComponent) \($0.skip)..<\($0.skip + $0.frames)" }.joined()), \(width)×\(height)\(tenBit ? " [\(colorMode.description)]" : ""), q\(q), \(preset.rawValue), tiles \(tileParts[0])x\(tileParts[1])\(serial ? ", serial" : ", overlapped")\(opts.has("cpu-decides") ? ", CPU decides chroma and tx" : ", GPU decides chroma and tx")\(inter ? ", inter frames" : ", intra frames")")
 
     if let dir = opts.string("dump-partition") {
         try dumpPartitions(pictures, width: width, height: height, qindex: qindex, preset: preset, device: device, to: dir)
@@ -308,6 +375,11 @@ func cmdAV1Seq(_ reader: ScapReader, traceName: String, opts: Options) throws {
                      pictures[0].psnrY(try firstBGRA.withUnsafeMutableBytes { try yuv420($0, width, height) })))
     }
     let encoder = try AV1HybridEncoder(device: device)
+    if tenBit {
+        encoder.colorDescription = colorMode.isHDR
+            ? AV1HybridEncoder.ColorDescription(primaries: 12, transfer: 16, matrix: 9, fullRange: true)
+            : AV1HybridEncoder.ColorDescription(primaries: 12, transfer: 13, matrix: 1, fullRange: true)
+    }
     encoder.preset = preset
     encoder.tiling = (tileParts[0], tileParts[1])
     encoder.gpuDecides = !opts.has("cpu-decides")
@@ -562,10 +634,48 @@ func cmdAV1Seq(_ reader: ScapReader, traceName: String, opts: Options) throws {
     var psnrAgain = 0.0
     guard let decoder = glassact_aom_dec_create(4) else { throw BenchError("libaom: no decoder") }
     defer { glassact_aom_dec_destroy(decoder) }
+    let decoder10 = tenBit ? av1g_decoder_create(4) : nil
+    defer { if let decoder10 { av1g_decoder_destroy(decoder10) } }
     var psnrUV = (0.0, 0.0), keyPSNR = (Double.nan, Double.nan, Double.nan)
     var singles: OpaquePointer?
     defer { if let singles { glassact_aom_dec_destroy(singles) } }
     for (i, f) in frames.enumerated() {
+        if tenBit {
+            guard let dec = decoder10 else { throw BenchError("av1g_decoder_create failed") }
+            if !inter { av1g_decoder_reset(dec) }
+            var p = av1g_dec_picture()
+            let rc = f.obu.withUnsafeBufferPointer { av1g_decoder_decode(dec, $0.baseAddress, $0.count, &p, nil, 0) }
+            guard rc == AV1G_OK, p.bit_depth == 10 else { throw BenchError("frame \(i): av1g_decoder 10-bit decode failed (\(rc))") }
+            let planes = [p.planes.0, p.planes.1, p.planes.2], strides = [p.stride.0, p.stride.1, p.stride.2]
+            let ws = [p.plane_w.0, p.plane_w.1, p.plane_w.2], hs = [p.plane_h.0, p.plane_h.1, p.plane_h.2]
+            if !f.planes16.isEmpty {
+                for k in 0..<3 {
+                    guard let base = planes[k] else { throw BenchError("frame \(i): missing plane \(k)") }
+                    let (pw, ph, st) = (Int(ws[k]), Int(hs[k]), Int(strides[k]))
+                    for r in 0..<ph {
+                        let rowPtr = UnsafeRawPointer(base + r * st).assumingMemoryBound(to: UInt16.self)
+                        for c in 0..<pw where rowPtr[c] != f.planes16[k][r * pw + c] {
+                            throw BenchError("frame \(i): av1g_decoder 10-bit differs from encoder in plane \(k) at (\(c),\(r))")
+                        }
+                    }
+                }
+            }
+            if let yBase = planes[0] {
+                let yStride = Int(strides[0])
+                var sse = 0.0
+                let refY = pictures16[i][0]
+                for r in 0..<height {
+                    let rowPtr = UnsafeRawPointer(yBase + r * yStride).assumingMemoryBound(to: UInt16.self)
+                    for c in 0..<width {
+                        let d = Double(Int(rowPtr[c]) - Int(refY[r * width + c]))
+                        sse += d * d
+                    }
+                }
+                let mse = sse / Double(width * height)
+                psnr += mse == 0 ? 100 : 10 * log10(1023 * 1023 / mse)
+            }
+            continue
+        }
         // intra frames each alone; a stream in order
         let decoded: YUV420
         if inter {
@@ -666,6 +776,7 @@ func cmdAV1Seq(_ reader: ScapReader, traceName: String, opts: Options) throws {
         }
         for (way, filter, name) in ways {
             let own = OwnAV1RegionDecoder(threads: opts.int("own-threads", 0))
+            own.setColorMode(colorMode)
             (own.upscale, own.filter) = (way, filter)
             // with --score-rgb, what it shows scored against the trace at the stream's size
             let shownRGB = scoreRGB
@@ -700,9 +811,10 @@ func cmdAV1Seq(_ reader: ScapReader, traceName: String, opts: Options) throws {
     }
     if opts.has("vt-decode") {
         let vt = frames.map { f in
-            VTDecodeCheck.Frame(obu: f.obu, key: f.params.frame_type != UInt8(AV1G_FRAME_INTER), planes: f.planes)
+            VTDecodeCheck.Frame(obu: f.obu, key: f.params.frame_type != UInt8(AV1G_FRAME_INTER),
+                                planes: f.planes, planes16: f.planes16)
         }
-        for line in VTDecodeCheck.run(vt, width: stream?.width ?? width, height: stream?.height ?? height) { print(line) }
+        for line in VTDecodeCheck.run(vt, width: stream?.width ?? width, height: stream?.height ?? height, colorMode: colorMode) { print(line) }
         // reduced frames: VideoToolbox asked for the stream's size, scaling them up itself
         if let stream, scoreRGB {
             let scaled = VTDecodeCheck.scaled(vt, width: stream.width, height: stream.height)

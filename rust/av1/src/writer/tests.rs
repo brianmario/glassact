@@ -99,6 +99,7 @@ fn r_encode(
         tile_skip: sk.as_deref(),
         record_syms: syms,
         refs: None,
+        refs16: None,
     };
     let mut out = Output::default();
     let r = if hook != 0 {
@@ -1132,7 +1133,10 @@ fn parse_full_headers_snapshot() {
     let n = n.map(|a| a.into_inner());
     eprintln!("full-header streams: {} parsed, {} rejected", n[1], n[0]);
     assert!(n[1] > 1000 && n[0] > 50);
-    snap.check(&[("parse", 0xf213cf8d90c12027)]);
+    // Re-recorded when parse_seq gained 10-bit (high_bitdepth=1) support: a few k >= 4
+    // single-bit-flipped sequence headers flip high_bitdepth 0 -> 1 and now parse as 10-bit
+    // instead of failing with ERR_UNSUPPORTED. All 8-bit headers are bit-exact unchanged.
+    snap.check(&[("parse", 0x1ab6e8e9e3267a72)]);
 }
 
 /// Damaged tile payloads: the same errors or the same records.

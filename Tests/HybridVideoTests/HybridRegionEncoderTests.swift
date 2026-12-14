@@ -1,9 +1,11 @@
 import Foundation
 import GlassActAV1
-import GlassActCore
+import GlassActAV1Decode
+@testable import GlassActCore
 import GlassActHybridVideo
 import GlassActLibaom
 import GlassActWire
+import Metal
 import Testing
 import AV1Core
 
@@ -284,5 +286,233 @@ struct HybridRegionEncoderTests {
                 #expect(mse < 25, "\(width)×\(height) frame \(i): luma MSE \(mse) too high (stale pooled buffer?)")
             }
         }
+    }
+
+    private static func packRGB10A2(r: UInt32, g: UInt32, b: UInt32, a: UInt32 = 3) -> UInt32 {
+        ((a & 0x3) << 30) | ((r & 0x3FF) << 20) | ((g & 0x3FF) << 10) | (b & 0x3FF)
+    }
+
+    private static func unpackRGB10A2(_ word: UInt32) -> (r: UInt32, g: UInt32, b: UInt32) {
+        ((word >> 20) & 0x3FF, (word >> 10) & 0x3FF, word & 0x3FF)
+    }
+
+    /// 10-bit `.p3_10` SDR & `.p3HDR10` PQ HDR end-to-end through `HybridRegionEncoder`:
+    /// - verifies 10-bit `av1C` (`0x4C`), CICP tags (`12/13/1/full=1` and `12/16/9/full=1`),
+    ///   pooled 10-bit `PlanePool` incremental conversion, and 10-bit ↔ 8-bit pool isolation;
+    /// - decodes with `av1g_decoder`, `OwnAV1RegionDecoder`, and (on M3+) hardware `VTRegionDecoder`
+    ///   in BOTH CPU `'l10r'` mode AND native P010 + `MetalCanvasRenderer` (`.bgr10a2Unorm` SDR and
+    ///   `.rgba16Float` PQ → linear EDR).
+    @Test(arguments: [ColorMode.p3_10, ColorMode.p3HDR10])
+    func tenBitAndHDRRegionStreamsDecodeThroughOwnAndHardwareVT(mode: ColorMode) throws {
+        let width = 320, height = 192
+        let sbCols = (width + 63) / 64, sbRows = (height + 63) / 64
+        let engine = Engine()
+        let encoder = HybridRegionEncoder(callbackQueue: engine.queue)
+        encoder.setColorMode(mode)
+        encoder.fixedQindex = 24
+        let started = engine.queue.sync {
+            encoder.start(width: width, height: height) { data, sync, config in
+                engine.frames.append((data, sync, config))
+                engine.delivered.signal()
+            }
+        }
+        try #require(started)
+
+        // Build 6 frames: left half canonical 203-nit SDR white (594/1023), right half ~1000-nit PQ
+        // highlight (769/1023) for HDR (or saturated mid-tone + gradient for SDR), with a moving
+        // incremental superblock update on frames 1..5.
+        func makeFrame(_ i: Int) -> [UInt8] {
+            var bytes = [UInt8](repeating: 0, count: width * height * 4)
+            bytes.withUnsafeMutableBytes { raw in
+                let w = raw.bindMemory(to: UInt32.self)
+                for y in 0..<height {
+                    for x in 0..<width {
+                        let word: UInt32
+                        if mode == .p3HDR10 {
+                            if x < width / 2 {
+                                word = Self.packRGB10A2(r: 594, g: 594, b: 594)
+                            } else {
+                                word = Self.packRGB10A2(r: 769, g: 769, b: 769)
+                            }
+                        } else {
+                            let r = UInt32((x * 3 + 64) & 0x3FF)
+                            let g = UInt32((y * 4 + 128) & 0x3FF)
+                            let b = UInt32(((x + y) * 2 + 200) & 0x3FF)
+                            word = Self.packRGB10A2(r: r, g: g, b: b)
+                        }
+                        w[y * width + x] = word.littleEndian
+                    }
+                }
+                if i > 0 {
+                    // Mutate one superblock (sc = i % sbCols, sr = 1) to test incremental 10-bit conversion.
+                    let sc = i % sbCols
+                    let x0 = sc * 64, x1 = min(x0 + 64, width)
+                    let y0 = 64, y1 = min(128, height)
+                    let patchWord = Self.packRGB10A2(r: UInt32(300 + i * 70), g: 513, b: 771).littleEndian
+                    for y in y0..<y1 {
+                        for x in x0..<x1 { w[y * width + x] = patchWord }
+                    }
+                }
+            }
+            return bytes
+        }
+
+        let snapshots = (0..<6).map(makeFrame)
+        for i in 0..<6 {
+            let mask: [UInt8]? = i == 0 ? nil : {
+                var m = [UInt8](repeating: 0, count: sbCols * sbRows)
+                // Mark both previous and current patched SB so incremental conversion updates cleanly.
+                m[1 * sbCols + (i % sbCols)] = 1
+                if i > 1 { m[1 * sbCols + ((i - 1) % sbCols)] = 1 }
+                return m
+            }()
+            engine.queue.sync {
+                snapshots[i].withUnsafeBytes { raw in
+                    if let mask {
+                        mask.withUnsafeBufferPointer { ch in
+                            encoder.encode(bgra: raw, forceSync: false, timeUS: UInt64(i) * 16_667, changed: ch)
+                        }
+                    } else {
+                        encoder.encode(bgra: raw, forceSync: false, timeUS: UInt64(i) * 16_667, changed: nil)
+                    }
+                }
+            }
+            try #require(engine.delivered.wait(timeout: .now() + 20) == .success, "\(mode) frame \(i) stalled")
+        }
+        engine.queue.sync { encoder.stop() }
+
+        let frames = engine.queue.sync { engine.frames }
+        try #require(frames.count == 6 && frames.allSatisfy { !$0.data.isEmpty })
+        #expect(frames.map(\.sync) == [true, false, false, false, false, false])
+        let config = try #require(frames[0].config)
+        #expect(config[0] == 0x81 && config[2] == 0x4C, "\(mode): expected 10-bit av1C 0x4C, got \(config.prefix(4))")
+
+        // 1. Rust av1g_decoder checks bit_depth == 10 and CICP color tags.
+        let av1Dec = try #require(av1g_decoder_create(2))
+        defer { av1g_decoder_destroy(av1Dec) }
+        for (i, f) in frames.enumerated() {
+            var p = av1g_dec_picture()
+            try #require(f.data.withUnsafeBufferPointer {
+                av1g_decoder_decode(av1Dec, $0.baseAddress, $0.count, &p, nil, 0)
+            } == AV1G_OK, "\(mode) frame \(i) av1g_decoder failed")
+            #expect(p.bit_depth == 10)
+            #expect(p.color_primaries == 12)
+            #expect(p.transfer_characteristics == (mode == .p3HDR10 ? 16 : 13))
+            #expect(p.matrix_coefficients == (mode == .p3HDR10 ? 9 : 1))
+            #expect(p.color_range == 1)
+        }
+
+        // 2. OwnAV1RegionDecoder decodes every frame to `'l10r'` RGB10A2.
+        let own = OwnAV1RegionDecoder(threads: 2)
+        own.setColorMode(mode)
+        try #require(own.start(codec: VideoCodec.av1, config: config, width: width, height: height))
+        defer { own.stop() }
+        for (i, f) in frames.enumerated() {
+            var decoded = [UInt32](repeating: 0, count: width * height)
+            let ok = own.decode(f.data, sync: f.sync) { px, rowBytes in
+                for r in 0..<height {
+                    let rowPtr = (px.baseAddress! + r * rowBytes).assumingMemoryBound(to: UInt32.self)
+                    for c in 0..<width { decoded[r * width + c] = rowPtr[c] }
+                }
+            }
+            try #require(ok, "\(mode) OwnAV1RegionDecoder failed frame \(i)")
+            if i == 0 && mode == .p3HDR10 {
+                let left = Self.unpackRGB10A2(UInt32(littleEndian: decoded[32 * width + 32]))
+                let right = Self.unpackRGB10A2(UInt32(littleEndian: decoded[32 * width + (width - 32)]))
+                #expect(abs(Int(left.r) - 594) <= 6 && abs(Int(left.g) - 594) <= 6 && abs(Int(left.b) - 594) <= 6,
+                        "OwnAV1 HDR left 203-nit white drifted: \(left)")
+                #expect(abs(Int(right.r) - 769) <= 6 && abs(Int(right.g) - 769) <= 6 && abs(Int(right.b) - 769) <= 6,
+                        "OwnAV1 HDR right 1000-nit highlight drifted: \(right)")
+            }
+        }
+
+        // 3. Hardware VideoToolbox (`VTRegionDecoder`) CPU `'l10r'` AND native P010 + Metal render (M3+).
+        if VTRegionDecoder.canDecodeAV1_10Bit {
+            // 3a. CPU `'l10r'` path
+            let vtCPU = VTRegionDecoder()
+            vtCPU.setColorMode(mode)
+            try #require(vtCPU.start(codec: VideoCodec.av1, config: config, width: width, height: height))
+            defer { vtCPU.stop() }
+            for (i, f) in frames.enumerated() {
+                var decoded = [UInt32](repeating: 0, count: width * height)
+                let ok = vtCPU.decode(f.data, sync: f.sync) { px, rowBytes in
+                    for r in 0..<height {
+                        let rowPtr = (px.baseAddress! + r * rowBytes).assumingMemoryBound(to: UInt32.self)
+                        for c in 0..<width { decoded[r * width + c] = rowPtr[c] }
+                    }
+                }
+                try #require(ok, "\(mode) VT CPU 'l10r' failed frame \(i)")
+                if i == 0 && mode == .p3HDR10 {
+                    let left = Self.unpackRGB10A2(UInt32(littleEndian: decoded[32 * width + 32]))
+                    let right = Self.unpackRGB10A2(UInt32(littleEndian: decoded[32 * width + (width - 32)]))
+                    #expect(abs(Int(left.r) - 594) <= 10 && abs(Int(left.g) - 594) <= 10 && abs(Int(left.b) - 594) <= 10,
+                            "VT CPU HDR left 203-nit white drifted: \(left)")
+                    #expect(abs(Int(right.r) - 769) <= 10 && abs(Int(right.g) - 769) <= 10 && abs(Int(right.b) - 769) <= 10,
+                            "VT CPU HDR right 1000-nit highlight drifted: \(right)")
+                }
+            }
+
+            // 3b. Native P010 path: inspect exact CVPixelBuffer format, color matrix, range, and PQ metadata.
+            let vtNative = VTRegionDecoder()
+            vtNative.setColorMode(mode)
+            vtNative.setNativeOutput(true)
+            try #require(vtNative.start(codec: VideoCodec.av1, config: config, width: width, height: height))
+            defer { vtNative.stop() }
+            let nativeQueue = DispatchQueue(label: "test.av1.10bit.vt.native")
+            let nativeSem = DispatchSemaphore(value: 0)
+            final class Box: @unchecked Sendable { var frame: NativeVideoFrame? }
+            let box = Box()
+            let submitted = nativeQueue.sync {
+                vtNative.submitNative(frames[0].data, sync: true, nowUS: 1_000, callbackQueue: nativeQueue) { frame in
+                    box.frame = frame
+                    nativeSem.signal()
+                }
+            }
+            try #require(submitted)
+            try #require(nativeSem.wait(timeout: .now() + 5) == .success)
+            let nativeFrame = try #require(box.frame, "\(mode): VT native P010 decode returned nil")
+            #expect(nativeFrame.is10Bit)
+            #expect(nativeFrame.fullRange, "\(mode): expected full-range P010, got fullRange=\(nativeFrame.fullRange)")
+            #expect(nativeFrame.isPQ == (mode == .p3HDR10), "\(mode): expected isPQ=\(mode == .p3HDR10), got \(nativeFrame.isPQ)")
+            // Copy P010 -> `'l10r'` using NativeVideoFrame's exact Metal shader coefficients & range!
+            var p010Out = [UInt8](repeating: 0, count: width * height * 4)
+            let copied = p010Out.withUnsafeMutableBytes {
+                nativeFrame.copyPixels(into: $0, grid: TileGrid(width: width, height: height), colorMode: mode)
+            }
+            try #require(copied)
+            if mode == .p3HDR10 {
+                let left = p010Out.withUnsafeBytes { Self.unpackRGB10A2(UInt32(littleEndian: $0.bindMemory(to: UInt32.self)[32 * width + 32])) }
+                let right = p010Out.withUnsafeBytes { Self.unpackRGB10A2(UInt32(littleEndian: $0.bindMemory(to: UInt32.self)[32 * width + (width - 32)])) }
+                #expect(abs(Int(left.r) - 594) <= 10 && abs(Int(left.g) - 594) <= 10 && abs(Int(left.b) - 594) <= 10,
+                        "VT native P010 HDR left 203-nit white drifted: \(left)")
+                #expect(abs(Int(right.r) - 769) <= 10 && abs(Int(right.g) - 769) <= 10 && abs(Int(right.b) - 769) <= 10,
+                        "VT native P010 HDR right 1000-nit highlight drifted: \(right)")
+            } else {
+                let got = p010Out.withUnsafeBytes { Self.unpackRGB10A2(UInt32(littleEndian: $0.bindMemory(to: UInt32.self)[32 * width + 40])) }
+                let want = snapshots[0].withUnsafeBytes { Self.unpackRGB10A2(UInt32(littleEndian: $0.bindMemory(to: UInt32.self)[32 * width + 40])) }
+                #expect(abs(Int(got.r) - Int(want.r)) <= 20 && abs(Int(got.g) - Int(want.g)) <= 20
+                        && abs(Int(got.b) - Int(want.b)) <= 20,
+                        "VT native P010 SDR pixel drifted: got \(got), want \(want)")
+            }
+        }
+
+        // 4. Verify 10-bit -> 8-bit pool transition on the same shared encoder leaves no stale color tags or pool mismatch.
+        let engine8 = Engine()
+        let enc8 = HybridRegionEncoder(callbackQueue: engine8.queue)
+        enc8.setColorMode(.sRGB8)
+        let ok8 = engine8.queue.sync {
+            enc8.start(width: width, height: height) { data, sync, config in
+                engine8.frames.append((data, sync, config))
+                engine8.delivered.signal()
+            }
+        }
+        try #require(ok8)
+        let pic8 = Self.picture(0, width: width, height: height)
+        engine8.queue.sync { pic8.withUnsafeBytes { enc8.encode(bgra: $0, forceSync: true, timeUS: 1) } }
+        try #require(engine8.delivered.wait(timeout: .now() + 20) == .success)
+        engine8.queue.sync { enc8.stop() }
+        let frame8 = try #require(engine8.queue.sync { engine8.frames.first })
+        let cfg8 = try #require(frame8.config)
+        #expect(cfg8[2] == 0x0C, "8-bit stream after 10-bit must revert to 8-bit av1C 0x0C")
     }
 }

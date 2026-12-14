@@ -13,6 +13,7 @@
 //!   128x128 one).
 //! - [`Motion::classify_ex`] also finds copies of an older picture (GOLDEN_FRAME's).
 //! - [`Motion::apply`] / [`Motion::apply_ex`] make a picture's partition with its copies covered.
+use crate::dsp::Sample;
 use crate::types::{Block, BlockInter, ERR_INVALID, GOLDEN, Tiles};
 
 /// A whole-pixel offset into the previous picture: the superblock at (x, y) copies (x + dx, y + dy).
@@ -24,12 +25,17 @@ pub struct Shift {
 
 /// A plane: samples `stride` apart per row, `width` x `height` of them in use.
 #[derive(Clone, Copy, Debug)]
-pub struct Plane<'a> {
-    pub data: &'a [u8],
+pub struct PlaneS<'a, P> {
+    pub data: &'a [P],
     pub stride: usize,
     pub width: usize,
     pub height: usize,
 }
+
+/// An 8-bit plane.
+pub type Plane<'a> = PlaneS<'a, u8>;
+/// A 10-bit plane (`0..=1023` samples stored in `u16`; `stride` in samples).
+pub type Plane16<'a> = PlaneS<'a, u16>;
 
 /// Whether the 64x64 superblock (luma 64 x 64 at sb_x * 64, sb_y * 64; chroma 32 x 32 for 4:2:0,
 /// `planes` 1 or 3) of `cur` equals `prev` at `shift`, over the part inside the picture. The
@@ -39,12 +45,49 @@ pub fn sb_matches(cur: &[Plane; 3], prev: &[Plane; 3], planes: usize, sb_x: usiz
     sb_matches_ss(cur, prev, planes, 1, sb_x, sb_y, shift)
 }
 
+/// 10-bit [`sb_matches`].
+pub fn sb_matches_16(
+    cur: &[Plane16; 3],
+    prev: &[Plane16; 3],
+    planes: usize,
+    sb_x: usize,
+    sb_y: usize,
+    shift: Shift,
+) -> bool {
+    sb_matches_ss_sample(cur, prev, planes, 1, sb_x, sb_y, shift)
+}
+
 /// [`sb_matches`] with the chroma subsampling `ss`: 1 (4:2:0, as there) or 0 (4:4:4: chroma 64 x 64
 /// at the luma shift, odd ones too: a 4:4:4 inter block's chroma predicts at its luma motion
 /// vector, so a whole-sample one is an exact copy in every plane).
 pub fn sb_matches_ss(
     cur: &[Plane; 3],
     prev: &[Plane; 3],
+    planes: usize,
+    ss: usize,
+    sb_x: usize,
+    sb_y: usize,
+    shift: Shift,
+) -> bool {
+    sb_matches_ss_sample(cur, prev, planes, ss, sb_x, sb_y, shift)
+}
+
+/// 10-bit [`sb_matches_ss`].
+pub fn sb_matches_ss_16(
+    cur: &[Plane16; 3],
+    prev: &[Plane16; 3],
+    planes: usize,
+    ss: usize,
+    sb_x: usize,
+    sb_y: usize,
+    shift: Shift,
+) -> bool {
+    sb_matches_ss_sample(cur, prev, planes, ss, sb_x, sb_y, shift)
+}
+
+fn sb_matches_ss_sample<P: Sample>(
+    cur: &[PlaneS<'_, P>; 3],
+    prev: &[PlaneS<'_, P>; 3],
     planes: usize,
     ss: usize,
     sb_x: usize,
@@ -76,11 +119,11 @@ pub fn sb_matches_ss(
         let same = match w {
             64 => (0..h).all(|r| {
                 let (a, b) = rows(r);
-                <&[u8; 64]>::try_from(&a[..64]).unwrap() == <&[u8; 64]>::try_from(&b[..64]).unwrap()
+                <&[P; 64]>::try_from(&a[..64]).unwrap() == <&[P; 64]>::try_from(&b[..64]).unwrap()
             }),
             32 => (0..h).all(|r| {
                 let (a, b) = rows(r);
-                <&[u8; 32]>::try_from(&a[..32]).unwrap() == <&[u8; 32]>::try_from(&b[..32]).unwrap()
+                <&[P; 32]>::try_from(&a[..32]).unwrap() == <&[P; 32]>::try_from(&b[..32]).unwrap()
             }),
             _ => (0..h).all(|r| {
                 let (a, b) = rows(r);
@@ -99,6 +142,15 @@ pub fn sb_matches_ss(
 /// ([`Motion::classify_multi`]), not a copy's check ([`sb_matches`] is). Planes of another size
 /// don't match.
 pub fn golden_score(cur: &Plane, old: &Plane, sb_x: usize, sb_y: usize) -> bool {
+    golden_score_sample(cur, old, sb_x, sb_y)
+}
+
+/// 10-bit [`golden_score`].
+pub fn golden_score_16(cur: &Plane16, old: &Plane16, sb_x: usize, sb_y: usize) -> bool {
+    golden_score_sample(cur, old, sb_x, sb_y)
+}
+
+fn golden_score_sample<P: Sample>(cur: &PlaneS<'_, P>, old: &PlaneS<'_, P>, sb_x: usize, sb_y: usize) -> bool {
     if old.width != cur.width || old.height != cur.height {
         return false;
     }
@@ -187,7 +239,7 @@ pub struct ShiftFinder {
     /// they aren't known. A picture of another size than `cached_size` has none.
     rows_cache: Vec<Vec<u64>>,
     cols_cache: Vec<Vec<u64>>,
-    cached_size: (usize, usize),
+    cached_size: (usize, usize, i32),
 }
 
 impl Default for ShiftFinder {
@@ -215,7 +267,7 @@ impl ShiftFinder {
             threads: std::thread::available_parallelism().map_or(1, |n| n.get()).min(8),
             rows_cache: Vec::new(),
             cols_cache: Vec::new(),
-            cached_size: (0, 0),
+            cached_size: (0, 0, 0),
         }
     }
 
@@ -223,7 +275,19 @@ impl ShiftFinder {
     /// first, excluding no motion. Bands where `changed` (per 64x64, raster, `sb_cols` wide) is all
     /// zero are skipped.
     pub fn candidates(&mut self, cur: &Plane, prev: &Plane, changed: &[u8], sb_cols: usize, max: usize) -> Vec<Shift> {
-        self.search(cur, prev, changed, sb_cols, max, None)
+        self.search_sample(cur, prev, changed, sb_cols, max, None)
+    }
+
+    /// 10-bit [`ShiftFinder::candidates`].
+    pub fn candidates_16(
+        &mut self,
+        cur: &Plane16,
+        prev: &Plane16,
+        changed: &[u8],
+        sb_cols: usize,
+        max: usize,
+    ) -> Vec<Shift> {
+        self.search_sample(cur, prev, changed, sb_cols, max, None)
     }
 
     /// [`ShiftFinder::candidates`] for the next picture of a sequence: the same shifts, from less
@@ -241,7 +305,20 @@ impl ShiftFinder {
         max: usize,
         continues: bool,
     ) -> Vec<Shift> {
-        self.search(cur, prev, changed, sb_cols, max, Some(continues))
+        self.search_sample(cur, prev, changed, sb_cols, max, Some(continues))
+    }
+
+    /// 10-bit [`ShiftFinder::candidates_next`].
+    pub fn candidates_next_16(
+        &mut self,
+        cur: &Plane16,
+        prev: &Plane16,
+        changed: &[u8],
+        sb_cols: usize,
+        max: usize,
+        continues: bool,
+    ) -> Vec<Shift> {
+        self.search_sample(cur, prev, changed, sb_cols, max, Some(continues))
     }
 
     /// The kept hashes are no picture's: the next [`ShiftFinder::candidates_next`] hashes `prev`.
@@ -250,10 +327,10 @@ impl ShiftFinder {
         self.cols_cache.iter_mut().for_each(Vec::clear);
     }
 
-    fn search(
+    fn search_sample<P: MotionSample>(
         &mut self,
-        cur: &Plane,
-        prev: &Plane,
+        cur: &PlaneS<'_, P>,
+        prev: &PlaneS<'_, P>,
         changed: &[u8],
         sb_cols: usize,
         max: usize,
@@ -268,10 +345,10 @@ impl ShiftFinder {
         }
         let (nv, nh) = (w.div_ceil(64), h.div_ceil(64));
         if let Some(continues) = cache {
-            if !continues || self.cached_size != (w, h) {
+            if !continues || self.cached_size != (w, h, P::BD) {
                 self.forget();
             }
-            self.cached_size = (w, h);
+            self.cached_size = (w, h, P::BD);
             self.rows_cache.resize_with(nv, Vec::new);
             self.cols_cache.resize_with(nh, Vec::new);
         }
@@ -363,7 +440,7 @@ impl ShiftFinder {
 impl BandScratch {
     /// FNV-1a (32-bit) down each column of rows y0..y1, all columns at once (it vectorizes). With
     /// `only`, just the columns of the 64-wide pieces it picks (the rest are left at the basis).
-    fn col_hashes(&mut self, y: &Plane, y0: usize, y1: usize, only: Option<&dyn Fn(usize) -> bool>) {
+    fn col_hashes<P: Sample>(&mut self, y: &PlaneS<'_, P>, y0: usize, y1: usize, only: Option<&dyn Fn(usize) -> bool>) {
         let w = y.width;
         self.col_hash.clear();
         self.col_hash.resize(w, 0x811c_9dc5);
@@ -371,7 +448,7 @@ impl BandScratch {
             for row in y0..y1 {
                 let line = &y.data[row * y.stride..][..w];
                 for (k, &v) in self.col_hash.iter_mut().zip(line) {
-                    *k = (*k ^ v as u32).wrapping_mul(0x0100_0193);
+                    *k = (*k ^ v.to_i32() as u32).wrapping_mul(0x0100_0193);
                 }
             }
             return;
@@ -393,7 +470,7 @@ impl BandScratch {
             for row in y0..y1 {
                 let line = &y.data[row * y.stride + x0..][..x1 - x0];
                 for (k, &v) in ks.iter_mut().zip(line) {
-                    *k = (*k ^ v as u32).wrapping_mul(0x0100_0193);
+                    *k = (*k ^ v.to_i32() as u32).wrapping_mul(0x0100_0193);
                 }
             }
         }
@@ -583,6 +660,17 @@ impl Motion {
         self.classify_ex(cur, prev, None, planes, max_candidates)
     }
 
+    /// 10-bit [`Motion::classify`].
+    pub fn classify_16(
+        &mut self,
+        cur: &[Plane16; 3],
+        prev: &[Plane16; 3],
+        planes: usize,
+        max_candidates: usize,
+    ) -> usize {
+        self.classify_ex_16(cur, prev, None, planes, max_candidates)
+    }
+
     /// [`Motion::classify`], then the 64x64s that don't copy `prev` against `golden` (a picture
     /// before it, GOLDEN_FRAME's) the same way: unchanged, or at its left or upper neighbour's
     /// shift into it or one of `golden`'s own candidates. Its copies have [`SbMotion::golden`];
@@ -595,10 +683,33 @@ impl Motion {
         planes: usize,
         max_candidates: usize,
     ) -> usize {
-        let n = self.classify_last(cur, prev, planes, max_candidates);
+        self.classify_ex_sample(cur, prev, golden, planes, max_candidates)
+    }
+
+    /// 10-bit [`Motion::classify_ex`].
+    pub fn classify_ex_16(
+        &mut self,
+        cur: &[Plane16; 3],
+        prev: &[Plane16; 3],
+        golden: Option<&[Plane16; 3]>,
+        planes: usize,
+        max_candidates: usize,
+    ) -> usize {
+        self.classify_ex_sample(cur, prev, golden, planes, max_candidates)
+    }
+
+    fn classify_ex_sample<P: MotionSample>(
+        &mut self,
+        cur: &[PlaneS<'_, P>; 3],
+        prev: &[PlaneS<'_, P>; 3],
+        golden: Option<&[PlaneS<'_, P>; 3]>,
+        planes: usize,
+        max_candidates: usize,
+    ) -> usize {
+        let n = self.classify_last_sample(cur, prev, planes, max_candidates);
         match golden {
             Some(g) if n < self.sbs.len() && g[0].width == cur[0].width && g[0].height == cur[0].height => {
-                n + self.classify_golden(cur, g, planes, max_candidates)
+                n + self.classify_golden_sample(cur, g, planes, max_candidates)
             }
             _ => n,
         }
@@ -618,13 +729,36 @@ impl Motion {
         planes: usize,
         max_candidates: usize,
     ) -> (usize, Option<usize>) {
-        let n = self.classify_last(cur, prev, planes, max_candidates);
+        self.classify_multi_sample(cur, prev, goldens, planes, max_candidates)
+    }
+
+    /// 10-bit [`Motion::classify_multi`].
+    pub fn classify_multi_16(
+        &mut self,
+        cur: &[Plane16; 3],
+        prev: &[Plane16; 3],
+        goldens: &[[Plane16; 3]],
+        planes: usize,
+        max_candidates: usize,
+    ) -> (usize, Option<usize>) {
+        self.classify_multi_sample(cur, prev, goldens, planes, max_candidates)
+    }
+
+    fn classify_multi_sample<P: MotionSample>(
+        &mut self,
+        cur: &[PlaneS<'_, P>; 3],
+        prev: &[PlaneS<'_, P>; 3],
+        goldens: &[[PlaneS<'_, P>; 3]],
+        planes: usize,
+        max_candidates: usize,
+    ) -> (usize, Option<usize>) {
+        let n = self.classify_last_sample(cur, prev, planes, max_candidates);
         if goldens.is_empty() {
             return (n, None);
         }
         let mut chosen = 0;
         if goldens.len() > 1 && n < self.sbs.len() {
-            let scores = self.golden_scores(cur, goldens);
+            let scores = self.golden_scores_sample(cur, goldens);
             for (k, &s) in scores.iter().enumerate() {
                 if s > scores[chosen] {
                     chosen = k;
@@ -633,14 +767,14 @@ impl Motion {
         }
         let g = &goldens[chosen];
         if n < self.sbs.len() && g[0].width == cur[0].width && g[0].height == cur[0].height {
-            return (n + self.classify_golden(cur, g, planes, max_candidates), Some(chosen));
+            return (n + self.classify_golden_sample(cur, g, planes, max_candidates), Some(chosen));
         }
         (n, Some(chosen))
     }
 
     /// Per picture of `goldens`: how many of the 64x64s that aren't copies match it at no shift by
     /// [`golden_score`]'s sample (its rows of SB rows on several threads).
-    fn golden_scores(&self, cur: &[Plane; 3], goldens: &[[Plane; 3]]) -> Vec<u32> {
+    fn golden_scores_sample<P: Sample>(&self, cur: &[PlaneS<'_, P>; 3], goldens: &[[PlaneS<'_, P>; 3]]) -> Vec<u32> {
         let sb_cols = self.sb_cols;
         let rows_per = self.sb_rows.div_ceil(self.threads.max(1)).max(1);
         let sbs = &self.sbs;
@@ -651,7 +785,7 @@ impl Motion {
             let range = *k * rows_per * sb_cols..((*k + 1) * rows_per * sb_cols).min(sbs.len());
             for s in range.filter(|&s| !sbs[s].copy) {
                 for (o, g) in out.iter_mut().zip(goldens) {
-                    *o += golden_score(&cur[0], &g[0], s % sb_cols, s / sb_cols) as u32;
+                    *o += golden_score_sample(&cur[0], &g[0], s % sb_cols, s / sb_cols) as u32;
                 }
             }
         });
@@ -662,14 +796,20 @@ impl Motion {
     }
 
     /// The copies of `golden` among the 64x64s that aren't copies yet; returns how many.
-    fn classify_golden(&mut self, cur: &[Plane; 3], g: &[Plane; 3], planes: usize, max_candidates: usize) -> usize {
+    fn classify_golden_sample<P: MotionSample>(
+        &mut self,
+        cur: &[PlaneS<'_, P>; 3],
+        g: &[PlaneS<'_, P>; 3],
+        planes: usize,
+        max_candidates: usize,
+    ) -> usize {
         let (sb_cols, ss) = (self.sb_cols, self.ss);
         let rows_per = self.sb_rows.div_ceil(self.threads.max(1)).max(1);
         let mut parts: Vec<_> = self.sbs.chunks_mut(rows_per * sb_cols).enumerate().collect();
         crate::pool::each(&mut parts, |(k, part)| {
             for (i, m) in part.iter_mut().enumerate() {
                 let s = *k * rows_per * sb_cols + i;
-                if !m.copy && sb_matches_ss(cur, g, planes, ss, s % sb_cols, s / sb_cols, Shift::default()) {
+                if !m.copy && sb_matches_ss_sample(cur, g, planes, ss, s % sb_cols, s / sb_cols, Shift::default()) {
                     *m = SbMotion {
                         copy: true,
                         shift: Shift::default(),
@@ -686,7 +826,7 @@ impl Motion {
         };
         let cands: Vec<Shift> = if changed.contains(&1) && max_candidates > 0 {
             self.finder
-                .candidates(&cur[0], &g[0], &changed, sb_cols, max_candidates)
+                .search_sample(&cur[0], &g[0], &changed, sb_cols, max_candidates, None)
                 .into_iter()
                 .filter(usable)
                 .collect()
@@ -705,7 +845,7 @@ impl Motion {
                 .into_iter()
                 .chain(left)
                 .chain(cands.iter().copied())
-                .find(|&d| sb_matches_ss(cur, g, planes, ss, x, y, d));
+                .find(|&d| sb_matches_ss_sample(cur, g, planes, ss, x, y, d));
             if let Some(d) = found {
                 self.sbs[s] = SbMotion {
                     copy: true,
@@ -717,7 +857,13 @@ impl Motion {
         self.sbs.iter().filter(|m| m.copy && m.golden).count()
     }
 
-    fn classify_last(&mut self, cur: &[Plane; 3], prev: &[Plane; 3], planes: usize, max_candidates: usize) -> usize {
+    fn classify_last_sample<P: MotionSample>(
+        &mut self,
+        cur: &[PlaneS<'_, P>; 3],
+        prev: &[PlaneS<'_, P>; 3],
+        planes: usize,
+        max_candidates: usize,
+    ) -> usize {
         let ss = self.ss;
         let (sb_cols, sb_rows) = (cur[0].width.div_ceil(64), cur[0].height.div_ceil(64));
         (self.sb_cols, self.sb_rows) = (sb_cols, sb_rows);
@@ -742,12 +888,12 @@ impl Motion {
                 let (x, y) = (s % sb_cols, s / sb_cols);
                 m.copy = if hint.is_some_and(|h| h[s] == 0) {
                     debug_assert!(
-                        sb_matches_ss(cur, prev, planes, ss, x, y, Shift::default()),
+                        sb_matches_ss_sample(cur, prev, planes, ss, x, y, Shift::default()),
                         "64x64 ({x}, {y}) marked unchanged differs from the picture before"
                     );
                     true
                 } else {
-                    sb_matches_ss(cur, prev, planes, ss, x, y, Shift::default())
+                    sb_matches_ss_sample(cur, prev, planes, ss, x, y, Shift::default())
                 };
             }
         });
@@ -765,7 +911,7 @@ impl Motion {
         };
         let cands: Vec<Shift> = self
             .finder
-            .candidates_next(&cur[0], &prev[0], &changed, sb_cols, max_candidates, continues)
+            .search_sample(&cur[0], &prev[0], &changed, sb_cols, max_candidates, Some(continues))
             .into_iter()
             .filter(usable)
             .collect();
@@ -782,7 +928,7 @@ impl Motion {
                 .into_iter()
                 .chain(left)
                 .chain(cands.iter().copied())
-                .find(|&d| sb_matches_ss(cur, prev, planes, ss, x, y, d));
+                .find(|&d| sb_matches_ss_sample(cur, prev, planes, ss, x, y, d));
             if let Some(d) = found {
                 self.sbs[s] = SbMotion {
                     copy: true,
@@ -1011,10 +1157,37 @@ impl Motion {
     }
 }
 
+trait MotionSample: Sample {
+    fn hash_row(b: &[Self]) -> u64;
+    fn hash4_rows(b: [&[Self]; 4]) -> [u64; 4];
+}
+
+impl MotionSample for u8 {
+    #[inline(always)]
+    fn hash_row(b: &[u8]) -> u64 {
+        hash(b)
+    }
+    #[inline(always)]
+    fn hash4_rows(b: [&[u8]; 4]) -> [u64; 4] {
+        hash4(b)
+    }
+}
+
+impl MotionSample for u16 {
+    #[inline(always)]
+    fn hash_row(b: &[u16]) -> u64 {
+        hash_u16(b)
+    }
+    #[inline(always)]
+    fn hash4_rows(b: [&[u16]; 4]) -> [u64; 4] {
+        hash4_u16(b)
+    }
+}
+
 #[inline]
 /// [`hash`] of samples x0..x1 of each of rows 0..h, into `out`: four rows at a time
 /// ([`hash4`]), so that their chains of multiplies overlap. The same values as a row at a time.
-fn row_hashes(p: &Plane, x0: usize, x1: usize, h: usize, out: &mut Vec<u64>) {
+fn row_hashes<P: MotionSample>(p: &PlaneS<'_, P>, x0: usize, x1: usize, h: usize, out: &mut Vec<u64>) {
     out.clear();
     out.reserve(h);
     push_row_hashes(p, x0, x1, 0, h, out);
@@ -1022,7 +1195,15 @@ fn row_hashes(p: &Plane, x0: usize, x1: usize, h: usize, out: &mut Vec<u64>) {
 
 /// [`row_hashes`], except the 64-row pieces j where `same(j)`: those lines' hashes are `from`'s
 /// (a picture's that equals `p` there).
-fn row_hashes_from(p: &Plane, x0: usize, x1: usize, h: usize, from: &[u64], same: impl Fn(usize) -> bool, out: &mut Vec<u64>) {
+fn row_hashes_from<P: MotionSample>(
+    p: &PlaneS<'_, P>,
+    x0: usize,
+    x1: usize,
+    h: usize,
+    from: &[u64],
+    same: impl Fn(usize) -> bool,
+    out: &mut Vec<u64>,
+) {
     out.clear();
     out.reserve(h);
     for j in 0..h.div_ceil(64) {
@@ -1036,14 +1217,61 @@ fn row_hashes_from(p: &Plane, x0: usize, x1: usize, h: usize, from: &[u64], same
 }
 
 /// The hashes of rows r0..r1 of `p` (columns x0..x1), four at a time.
-fn push_row_hashes(p: &Plane, x0: usize, x1: usize, r0: usize, r1: usize, out: &mut Vec<u64>) {
+fn push_row_hashes<P: MotionSample>(
+    p: &PlaneS<'_, P>,
+    x0: usize,
+    x1: usize,
+    r0: usize,
+    r1: usize,
+    out: &mut Vec<u64>,
+) {
     let row = |r: usize| &p.data[r * p.stride..][x0..x1];
     let mut r = r0;
     while r + 4 <= r1 {
-        out.extend(hash4([row(r), row(r + 1), row(r + 2), row(r + 3)]));
+        out.extend(P::hash4_rows([row(r), row(r + 1), row(r + 2), row(r + 3)]));
         r += 4;
     }
-    out.extend((r..r1).map(|r| hash(row(r))));
+    out.extend((r..r1).map(|r| P::hash_row(row(r))));
+}
+
+#[inline(always)]
+fn pack4_u16(c: &[u16; 4]) -> u64 {
+    (c[0] as u64) | ((c[1] as u64) << 16) | ((c[2] as u64) << 32) | ((c[3] as u64) << 48)
+}
+
+#[inline(always)]
+fn hash4_u16(b: [&[u16]; 4]) -> [u64; 4] {
+    let n = b[0].len();
+    debug_assert!(b.iter().all(|l| l.len() == n));
+    let mut k = [0x9e37_79b9_7f4a_7c15u64 ^ n as u64; 4];
+    let full = n / 4 * 4;
+    let mut c = 0;
+    while c < full {
+        for i in 0..4 {
+            let v = pack4_u16(b[i][c..c + 4].try_into().unwrap());
+            k[i] = (k[i] ^ v).wrapping_mul(0xff51_afd7_ed55_8ccd).rotate_left(29);
+        }
+        c += 4;
+    }
+    for (k, line) in k.iter_mut().zip(b) {
+        for &v in &line[full..] {
+            *k = (*k ^ v as u64).wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+        }
+    }
+    k.map(|k| k ^ (k >> 32))
+}
+
+fn hash_u16(b: &[u16]) -> u64 {
+    let mut k = 0x9e37_79b9_7f4a_7c15u64 ^ b.len() as u64;
+    let (chunks, rest) = b.as_chunks::<4>();
+    for c in chunks {
+        let v = pack4_u16(c);
+        k = (k ^ v).wrapping_mul(0xff51_afd7_ed55_8ccd).rotate_left(29);
+    }
+    for &v in rest {
+        k = (k ^ v as u64).wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+    }
+    k ^ (k >> 32)
 }
 
 /// [`hash`] of four lines of one length, interleaved.
@@ -1536,5 +1764,49 @@ mod tests {
         // nothing to choose by: the first
         let (_, c) = m.classify_multi(&p(&prev, w, h), &p(&prev, w, h), &goldens, 1, 8);
         assert_eq!(c, Some(0));
+    }
+
+    #[test]
+    fn ten_bit_motion_scroll_kept_hashes_and_multi_golden() {
+        let mut s = 0x10b1_7a55u64;
+        // 1. row_hashes u16 matches hash_u16 at every length
+        for n in 0..40usize {
+            let (stride, h) = (n + 3, 1 + (rng(&mut s) % 9) as usize);
+            let data: Vec<u16> = (0..stride * h + 8).map(|_| (rng(&mut s) & 0x3ff) as u16).collect();
+            let p = Plane16 { data: &data, stride, width: n + 1, height: h };
+            let x0 = (rng(&mut s) % 3) as usize;
+            let x1 = x0 + n.min(stride - x0);
+            let mut got = Vec::new();
+            row_hashes(&p, x0, x1, h, &mut got);
+            let want: Vec<u64> = (0..h).map(|r| hash_u16(&data[r * stride..][x0..x1])).collect();
+            assert_eq!(got, want, "u16 row_hashes n {n} h {h}");
+        }
+        // 2. scroll & kept hashes & 10-bit LSB sensitivity (values differing only in bit 0)
+        let (w, h) = (320usize, 256usize);
+        let page: Vec<u16> = (0..w * (h + 200)).map(|_| (rng(&mut s) & 0x3ff) as u16).collect();
+        let a: Vec<u16> = page[..w * h].to_vec();
+        let mut b: Vec<u16> = page[74 * w..(74 + h) * w].to_vec();
+        fn p16(d: &[u16], w: usize, h: usize) -> [Plane16<'_>; 3] {
+            let q = Plane16 { data: d, stride: w, width: w, height: h };
+            [q, q, q]
+        }
+        let mut kept = Motion::new();
+        let mut fresh = Motion::new();
+        let (n1, c1) = kept.classify_multi_16(&p16(&b, w, h), &p16(&a, w, h), &[], 1, 8);
+        let (n2, c2) = fresh.classify_multi_16(&p16(&b, w, h), &p16(&a, w, h), &[], 1, 8);
+        assert_eq!((n1, c1), (n2, c2));
+        assert_eq!(kept.candidates.first(), Some(&Shift { dx: 0, dy: 74 }));
+        assert!(kept.sbs[0].copy && kept.sbs[0].shift == Shift { dx: 0, dy: 74 });
+        // Flip only 10-bit LSB in SB (0, 0): must NOT match as exact copy
+        b[3 * w + 5] ^= 1;
+        kept.set_continues(true);
+        let mut c = b.clone();
+        c[64 * w + 5] ^= 1;
+        let (n3, _) = kept.classify_multi_16(&p16(&c, w, h), &p16(&b, w, h), &[p16(&a, w, h)], 1, 8);
+        let mut fresh2 = Motion::new();
+        let (n4, _) = fresh2.classify_multi_16(&p16(&c, w, h), &p16(&b, w, h), &[p16(&a, w, h)], 1, 8);
+        assert_eq!((n3, &kept.sbs, &kept.candidates), (n4, &fresh2.sbs, &fresh2.candidates));
+        // SB (0, 1) had 1-LSB flip vs prev (b) and wasn't exact in golden (a) either
+        assert!(!kept.sbs[w.div_ceil(64)].copy);
     }
 }

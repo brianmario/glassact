@@ -34,6 +34,8 @@ pub(crate) struct Frame<'a> {
     pub mono: bool,
     /// the chroma planes' subsampling, both ways: 1 (4:2:0) or 0 (4:4:4)
     pub ss: i32,
+    /// bit depth: 8 or 10
+    pub bd: i32,
     pub sb_cols: i32,
     pub sb_rows: i32,
     pub tiles: TileInfo,
@@ -49,10 +51,13 @@ pub(crate) struct Frame<'a> {
     /// fp.allow_intrabc (an intra frame): use_intrabc, and the tiles keep [`TileBufs::ref0`] and
     /// [`TileBufs::mvs`]
     pub intrabc: bool,
-    /// an inter frame with a reconstruction: LAST_FRAME's planes
+    /// an inter frame with a reconstruction: LAST_FRAME's planes (8-bit)
     pub refs: Option<[RefPlane<'a>; 3]>,
-    /// and GOLDEN_FRAME's (LAST_FRAME's where fp.golden_slot is 0)
+    /// and GOLDEN_FRAME's (LAST_FRAME's where fp.golden_slot is 0, 8-bit)
     pub refs_golden: Option<[RefPlane<'a>; 3]>,
+    /// 10-bit reference planes (when `bd == 10`)
+    pub refs16: Option<[RefPlane16<'a>; 3]>,
+    pub refs_golden16: Option<[RefPlane16<'a>; 3]>,
     /// the CDFs every tile starts from (primary_ref_frame's saved ones); `None`: the defaults
     pub cdfs_in: Option<&'a FrameCdfs>,
     /// video mode: where tile `context_tile` (context_update_tile_id) leaves its CDFs, counters
@@ -104,6 +109,8 @@ pub(crate) struct TileBufs {
     pub sb_rows: i32,
     /// the tile's 64x64s' samples, stride sb_cols * 64 >> sub (sub: the plane's subsampling)
     pub plane: [Vec<u8>; 3],
+    /// 10-bit tile planes (when `f.bd == 10`; empty for 8-bit)
+    pub plane16: [Vec<u16>; 3],
     pub stride: [usize; 3],
     pub height: [usize; 3],
     pub has_planes: bool,
@@ -147,7 +154,12 @@ impl TileBufs {
             self.stride[p] = (self.sb_cols as usize * 64) >> sub;
             self.height[p] = (self.sb_rows as usize * 64) >> sub;
             if planes && p < f.planes() {
-                self.plane[p].resize(self.stride[p] * self.height[p], 0);
+                let n = self.stride[p] * self.height[p];
+                if f.bd == 10 {
+                    self.plane16[p].resize(n, 0);
+                } else {
+                    self.plane[p].resize(n, 0);
+                }
             }
         }
         let nmi = (self.mw * self.mh) as usize;
@@ -181,9 +193,15 @@ impl TileBufs {
     }
 
     /// A tile that isn't coded: zero samples and maps, as the C++'s zero-initialized frame has.
-    pub fn zero_planes(&mut self, nplanes: usize) {
-        for p in &mut self.plane[..nplanes] {
-            p.fill(0);
+    pub fn zero_planes(&mut self, nplanes: usize, bd: i32) {
+        if bd == 10 {
+            for p in &mut self.plane16[..nplanes] {
+                p.fill(0);
+            }
+        } else {
+            for p in &mut self.plane[..nplanes] {
+                p.fill(0);
+            }
         }
     }
 
@@ -249,8 +267,8 @@ pub(crate) struct ParseRec {
     /// block's levels go to `q`, and `n_blocks` counts the blocks
     pub decode: bool,
     pub n_blocks: u32,
-    /// decoding: the current tx block's levels (4096)
-    pub q: Vec<i16>,
+    /// decoding: the current tx block's levels (1024 i32s, accommodating 10-bit qindex <= 1)
+    pub q32: Vec<i32>,
     /// inter frames: one entry per block
     pub inter: Vec<BlockInter>,
     /// with allow_screen_content_tools: one entry per block, and the palette blocks' maps
@@ -293,6 +311,7 @@ pub(crate) struct TileState {
     /// inter frames' CDFs
     icdf: Box<InterCdfs>,
     mc: Box<McScratch>,
+    mc16: Option<Box<McScratch16>>,
     /// the current block's luma TxTypes (inter blocks: chroma derives from them), block-relative 4x4s
     tx_types: [[u8; 32]; 32],
     /// the current inter block's luma tx blocks in transform_tree order (of one 64x64 residual
@@ -322,6 +341,7 @@ pub(crate) struct TileState {
     current_q_index: i32,
     read_deltas: bool,
     block_q: i32,
+    block_bd: i32,
     dc_q: [i32; 3],
     ac_q: [i32; 3],
     // current block
@@ -352,6 +372,7 @@ impl Default for TileState {
             cdf: Cdfs::new(0),
             icdf: Box::default(),
             mc: Box::default(),
+            mc16: None,
             tx_types: [[0; 32]; 32],
             tree: [(0, 0); 16],
             n_tree: 0,
@@ -375,6 +396,7 @@ impl Default for TileState {
             current_q_index: 0,
             read_deltas: false,
             block_q: -1,
+            block_bd: 0,
             dc_q: [0; 3],
             ac_q: [0; 3],
             b_idx: 0,
@@ -419,20 +441,21 @@ impl TileState {
     }
 
     #[inline]
-    fn set_block_q(&mut self, fp: &FrameParams, qidx: i32) {
-        if qidx == self.block_q {
+    fn set_block_q(&mut self, fp: &FrameParams, qidx: i32, bd: i32) {
+        if qidx == self.block_q && bd == self.block_bd {
             return;
         }
         self.block_q = qidx;
+        self.block_bd = bd;
         self.dc_q = [
-            dc_q(qidx + fp.delta_q_y_dc as i32),
-            dc_q(qidx + fp.delta_q_u_dc as i32),
-            dc_q(qidx + fp.delta_q_v_dc as i32),
+            dc_q_bd(qidx + fp.delta_q_y_dc as i32, bd),
+            dc_q_bd(qidx + fp.delta_q_u_dc as i32, bd),
+            dc_q_bd(qidx + fp.delta_q_v_dc as i32, bd),
         ];
         self.ac_q = [
-            ac_q(qidx),
-            ac_q(qidx + fp.delta_q_u_ac as i32),
-            ac_q(qidx + fp.delta_q_v_ac as i32),
+            ac_q_bd(qidx, bd),
+            ac_q_bd(qidx + fp.delta_q_u_ac as i32, bd),
+            ac_q_bd(qidx + fp.delta_q_v_ac as i32, bd),
         ];
     }
 }
@@ -518,18 +541,20 @@ pub(super) struct InterMaps<'a> {
 }
 
 /// An inter block's motion-compensated prediction of every plane, into the tile's planes (at
-/// tile-local positions), from each (sub-8x8 chroma: each of its 8x8's blocks') reference: `f`'s
-/// LAST_FRAME or GOLDEN_FRAME planes, which an inter frame with a reconstruction has.
+/// tile-local positions), from each (sub-8x8 chroma: each of its 8x8's blocks') reference:
+/// LAST_FRAME or GOLDEN_FRAME planes. Generic over 8-bit (`u8`) and 10-bit (`u16`).
 #[allow(clippy::too_many_arguments)]
-pub(super) fn predict_inter_block(
+pub(super) fn predict_inter_block<P: Sample>(
     f: &Frame,
+    refs_last: Option<&[RefPlaneS<P>; 3]>,
+    refs_golden: Option<&[RefPlaneS<P>; 3]>,
     maps: &InterMaps,
-    planes: &mut [&mut [u8]; 3],
+    planes: &mut [&mut [P]; 3],
     r: i32,
     c: i32,
     bsize: i32,
     has_chroma: bool,
-    mc: &mut McScratch,
+    mc: &mut McScratchS<P>,
 ) {
     let mi = |y: i32, x: i32| ((y - maps.r0) * maps.mw + (x - maps.c0)) as usize;
     for plane in 0..1 + 2 * has_chroma as usize {
@@ -539,12 +564,8 @@ pub(super) fn predict_inter_block(
         let (base_x, base_y) = ((c >> sub) * 4, (r >> sub) * 4);
         let (mut cand_r, mut cand_c) = ((r >> sub) << sub, (c >> sub) << sub);
         let (mut pw, mut ph) = ((4 * bw4(bsize)) >> sub, (4 * bh4(bsize)) >> sub);
-        // (a block 8x8 and up's chroma covers its own luma area alone, which is this inter block's:
-        // the scan below can't find an intra position there, so it's done for the smaller ones only,
-        // and checked in debug builds. A copied 64x64 scanned 256 positions a chroma plane)
         let whole = bw4(bsize) >= 2 && bh4(bsize) >= 2;
         if sub != 0 && (!whole || cfg!(debug_assertions)) {
-            // someUseIntra over the 8x8 unit (positions past the coded area are this block's)
             let mut some_intra = false;
             for y in cand_r..(cand_r + (n4h << sub)).min(f.mi_rows) {
                 for x in cand_c..(cand_c + (n4w << sub)).min(f.mi_cols) {
@@ -573,11 +594,11 @@ pub(super) fn predict_inter_block(
                 let k = mi(cand_r + ri as i32, cand_c + ci as i32);
                 let m = maps.mvs[k];
                 let refs = if maps.ref0[k] == GOLDEN {
-                    &f.refs_golden
+                    refs_golden
                 } else {
-                    &f.refs
+                    refs_last
                 };
-                let Some(refs) = refs.as_ref() else { return };
+                let Some(refs) = refs else { return };
                 #[cfg(test)]
                 {
                     let (qx, qy) = crate::dsp::mc_position(px, py, [m[0] as i32, m[1] as i32], sub);
@@ -585,13 +606,11 @@ pub(super) fn predict_inter_block(
                     inter_stat(k + 16 * (filters[0] >= 4) as usize + (qx & 15) as usize);
                     inter_stat(k + 16 * (filters[1] >= 4) as usize + (qy & 15) as usize);
                 }
-                // blocks wider or taller than MC_MAX (128-sample ones) in parts: a sample's
-                // prediction depends only on its position and the block's filters
                 for dy in (0..h).step_by(MC_MAX) {
                     for dx in (0..w).step_by(MC_MAX) {
                         let (qx, qy) = (px + dx as i32, py + dy as i32);
                         let off = (qy - oy) as usize * stride + (qx - ox) as usize;
-                        predict_inter(
+                        predict_inter_sample(
                             &refs[plane],
                             sub,
                             qx,
@@ -611,16 +630,11 @@ pub(super) fn predict_inter_block(
     }
 }
 
-/// An intra block copy block's prediction (spec 7.11.3 with use_intrabc), the whole block: luma
-/// copies the tile's reconstruction at the displacement `dv` ([row, col], 1/8 luma sample, whole
-/// samples; the BILINEAR filter at position 0 is a copy), and 4:4:4 chroma does too, and 4:2:0
-/// chroma where the displacement is even, or averages two samples along an odd component (the
-/// BILINEAR filter at the half position: Round2(a + b, 1)), four where both are (Round2(a + b + c +
-/// d, 2)). The source (spec is_mv_valid, and with an odd component that one more chroma sample) is
-/// inside the tile, decoded and apart from the block. `ss`: the chroma subsampling.
+/// An intra block copy block's prediction (spec 7.11.3 with use_intrabc), generic over 8-bit (`u8`)
+/// and 10-bit (`u16`).
 #[allow(clippy::too_many_arguments)]
-pub(super) fn predict_intrabc_block(
-    planes: &mut [&mut [u8]; 3],
+pub(super) fn predict_intrabc_block<P: Sample>(
+    planes: &mut [&mut [P]; 3],
     stride: [usize; 3],
     r0: i32,
     c0: i32,
@@ -650,21 +664,21 @@ pub(super) fn predict_intrabc_block(
                 (false, false) => p.copy_within(src..src + w, dst),
                 (true, false) => {
                     for j in 0..w {
-                        p[dst + j] = ((p[src + j] as u32 + p[src + j + 1] as u32 + 1) >> 1) as u8;
+                        p[dst + j] = P::from_i32((p[src + j].to_i32() + p[src + j + 1].to_i32() + 1) >> 1);
                     }
                 }
                 (false, true) => {
                     for j in 0..w {
-                        p[dst + j] = ((p[src + j] as u32 + p[src + s + j] as u32 + 1) >> 1) as u8;
+                        p[dst + j] = P::from_i32((p[src + j].to_i32() + p[src + s + j].to_i32() + 1) >> 1);
                     }
                 }
                 (true, true) => {
                     for j in 0..w {
                         let (a, b) = (
-                            p[src + j] as u32 + p[src + j + 1] as u32,
-                            p[src + s + j] as u32 + p[src + s + j + 1] as u32,
+                            p[src + j].to_i32() + p[src + j + 1].to_i32(),
+                            p[src + s + j].to_i32() + p[src + s + j + 1].to_i32(),
                         );
-                        p[dst + j] = ((a + b + 2) >> 2) as u8;
+                        p[dst + j] = P::from_i32((a + b + 2) >> 2);
                     }
                 }
             }
@@ -703,11 +717,9 @@ impl TxbEdges {
     }
 }
 
-/// An intra tx block's prediction (with CfL, from the block's luma reconstructed so far: the
-/// luma extent `max_luma`, averaged over 2x2 in 4:2:0, `ss` 1) into `cur`, its plane, at tile-local
-/// sample (lx, ly); `luma` is the luma plane for a chroma tx block.
+/// An intra tx block's prediction (with CfL), generic over 8-bit (`u8`) and 10-bit (`u16`).
 #[allow(clippy::too_many_arguments)]
-pub(super) fn predict_intra_txb(
+pub(super) fn predict_intra_txb<P: Sample>(
     fp: &FrameParams,
     ss: i32,
     b: &Block,
@@ -716,9 +728,9 @@ pub(super) fn predict_intra_txb(
     e: TxbEdges,
     (lx, ly): (i32, i32),
     (max_x, max_y): (i32, i32),
-    cur: &mut [u8],
+    cur: &mut [P],
     stride: usize,
-    luma: &[u8],
+    luma: &[P],
     luma_stride: usize,
     max_luma: (i32, i32),
 ) {
@@ -732,9 +744,9 @@ pub(super) fn predict_intra_txb(
     };
     let log2w = t8(&Tx_Width_Log2, tx_sz);
     let log2h = t8(&Tx_Height_Log2, tx_sz);
-    let mut edge_a: Edge = [0; EDGE_LEN];
-    let mut edge_l: Edge = [0; EDGE_LEN];
-    build_edges(
+    let mut edge_a: EdgeS<P> = [P::default(); EDGE_LEN];
+    let mut edge_l: EdgeS<P> = [P::default(); EDGE_LEN];
+    build_edges_sample(
         cur,
         stride,
         lx,
@@ -757,7 +769,7 @@ pub(super) fn predict_intra_txb(
         -1
     };
     let off = ly as usize * stride + lx as usize;
-    predict_intra_ex(
+    predict_intra_ex_sample(
         mode,
         angle,
         fi,
@@ -777,7 +789,7 @@ pub(super) fn predict_intra_txb(
         stride,
     );
     if is_cfl {
-        cfl_predict(
+        cfl_predict_sample(
             cur,
             stride,
             luma,
@@ -848,8 +860,8 @@ pub(super) fn levels<H: TxbHook>(
     if nz && f.do_recon {
         let m = qm(fp.using_qmatrix != 0, f.qm_level[plane], plane as i32, tx_sz, *tx_type);
         loop {
-            dequant(q, &mut dq[..], tx_sz, ctx.dc_q, ctx.ac_q, m);
-            let err = inv_txfm2d(&dq[..], tx_sz, *tx_type, &mut res[..]);
+            dequant_bd(q, &mut dq[..], tx_sz, ctx.dc_q, ctx.ac_q, m, f.bd);
+            let err = inv_txfm2d_bd(&dq[..], tx_sz, *tx_type, f.bd, &mut res[..]);
             if err == 0 {
                 break;
             }
@@ -1000,6 +1012,54 @@ fn t8(t: &[u8], i: i32) -> i32 {
     t[i as usize] as i32
 }
 
+/// Element type for coefficient arrays in `txb`/`coeffs`: `i16` for records, `i32` for direct
+/// decoding (`ParseRec::decode`), where conformant 10-bit `qindex <= 1` levels can exceed `i16::MAX`.
+trait CoeffElem: Copy {
+    const MAX_MAG: i32;
+    fn to_i32(self) -> i32;
+    fn from_i32(v: i32) -> Self;
+    #[inline(always)]
+    fn as_i16_slice_mut(_s: &mut [Self]) -> Option<&mut [i16]> {
+        None
+    }
+    #[inline(always)]
+    fn as_i32_slice(_s: &[Self]) -> Option<&[i32]> {
+        None
+    }
+}
+
+impl CoeffElem for i16 {
+    const MAX_MAG: i32 = 32767;
+    #[inline(always)]
+    fn to_i32(self) -> i32 {
+        self as i32
+    }
+    #[inline(always)]
+    fn from_i32(v: i32) -> Self {
+        v as i16
+    }
+    #[inline(always)]
+    fn as_i16_slice_mut(s: &mut [Self]) -> Option<&mut [i16]> {
+        Some(s)
+    }
+}
+
+impl CoeffElem for i32 {
+    const MAX_MAG: i32 = 0xFFFFF;
+    #[inline(always)]
+    fn to_i32(self) -> i32 {
+        self
+    }
+    #[inline(always)]
+    fn from_i32(v: i32) -> Self {
+        v
+    }
+    #[inline(always)]
+    fn as_i32_slice(s: &[Self]) -> Option<&[i32]> {
+        Some(s)
+    }
+}
+
 impl<S: Sink, H: TxbHook, const SS: i32> Walk<'_, S, H, SS> {
     /// L(n): a literal, MSB first.
     #[inline]
@@ -1031,7 +1091,7 @@ impl<S: Sink, H: TxbHook, const SS: i32> Walk<'_, S, H, SS> {
         }
         st.current_q_index = f.fp.base_q_idx as i32;
         st.block_q = -1;
-        st.set_block_q(&f.fp, f.fp.base_q_idx as i32);
+        st.set_block_q(&f.fp, f.fp.base_q_idx as i32, f.bd);
         for p in 0..3 {
             st.above_level[p].fill(0);
             st.above_dc[p].fill(0);
@@ -1884,9 +1944,6 @@ impl<S: Sink, H: TxbHook, const SS: i32> Walk<'_, S, H, SS> {
     /// block of its 8x8 unit, unless one of them is intra.
     #[inline(never)]
     fn predict_inter_block(&mut self, bsize: i32, has_chroma: bool) {
-        if self.f.refs.is_none() {
-            return;
-        }
         let (st, bufs) = (&mut *self.st, &mut *self.bufs);
         let maps = InterMaps {
             ref0: &bufs.ref0,
@@ -1896,18 +1953,44 @@ impl<S: Sink, H: TxbHook, const SS: i32> Walk<'_, S, H, SS> {
             mw: bufs.mw,
             stride: bufs.stride,
         };
-        let [a, b, c] = &mut bufs.plane;
-        let mut planes: [&mut [u8]; 3] = [a, b, c];
-        predict_inter_block(
-            self.f,
-            &maps,
-            &mut planes,
-            st.mi_row,
-            st.mi_col,
-            bsize,
-            has_chroma,
-            &mut st.mc,
-        );
+        if self.f.bd == 10 {
+            if self.f.refs16.is_none() {
+                return;
+            }
+            let [a, b, c] = &mut bufs.plane16;
+            let mut planes: [&mut [u16]; 3] = [a, b, c];
+            let mc16 = st.mc16.get_or_insert_with(Box::default);
+            predict_inter_block(
+                self.f,
+                self.f.refs16.as_ref(),
+                self.f.refs_golden16.as_ref(),
+                &maps,
+                &mut planes,
+                st.mi_row,
+                st.mi_col,
+                bsize,
+                has_chroma,
+                mc16,
+            );
+        } else {
+            if self.f.refs.is_none() {
+                return;
+            }
+            let [a, b, c] = &mut bufs.plane;
+            let mut planes: [&mut [u8]; 3] = [a, b, c];
+            predict_inter_block(
+                self.f,
+                self.f.refs.as_ref(),
+                self.f.refs_golden.as_ref(),
+                &maps,
+                &mut planes,
+                st.mi_row,
+                st.mi_col,
+                bsize,
+                has_chroma,
+                &mut st.mc,
+            );
+        }
     }
 
     /// check_block_fields for a block with an inter entry (kept out of the intra path).
@@ -1988,10 +2071,15 @@ impl<S: Sink, H: TxbHook, const SS: i32> Walk<'_, S, H, SS> {
         if !ok_size(p.size_y) || !ok_size(p.size_uv) {
             fail!(ERR_INVALID, "block {b_idx}: palette sizes {} {}", p.size_y, p.size_uv);
         }
+        let max_c = ((1i32 << f.bd) - 1) as u16;
         let mut len = 0;
         if p.size_y != 0 {
             let c = &p.colors[0][..p.size_y as usize];
-            if b.y_mode as i32 != DC_PRED || b.filter_intra != 0 || c.windows(2).any(|w| w[0] >= w[1]) {
+            if b.y_mode as i32 != DC_PRED
+                || b.filter_intra != 0
+                || c.windows(2).any(|w| w[0] >= w[1])
+                || c.iter().any(|&v| v > max_c)
+            {
                 fail!(
                     ERR_INVALID,
                     "block {b_idx}: a luma palette needs y_mode DC_PRED, no filter intra and increasing colours"
@@ -2002,7 +2090,13 @@ impl<S: Sink, H: TxbHook, const SS: i32> Walk<'_, S, H, SS> {
         }
         if p.size_uv != 0 {
             let c = &p.colors[1][..p.size_uv as usize];
-            if !st.has_chroma || b.uv_mode as i32 != DC_PRED || c.windows(2).any(|w| w[0] > w[1]) {
+            let cv = &p.colors[2][..p.size_uv as usize];
+            if !st.has_chroma
+                || b.uv_mode as i32 != DC_PRED
+                || c.windows(2).any(|w| w[0] > w[1])
+                || c.iter().any(|&v| v > max_c)
+                || cv.iter().any(|&v| v > max_c)
+            {
                 fail!(
                     ERR_INVALID,
                     "block {b_idx}: a chroma palette needs chroma, uv_mode DC_PRED and non-decreasing U colours"
@@ -2311,7 +2405,7 @@ impl<S: Sink, H: TxbHook, const SS: i32> Walk<'_, S, H, SS> {
         } else {
             fp.base_q_idx as i32
         };
-        st.set_block_q(fp, q);
+        st.set_block_q(fp, q, f.bd);
         // ---- read_is_inter ----
         let is_inter = if f.inter {
             let bufs = &*self.bufs;
@@ -2533,21 +2627,38 @@ impl<S: Sink, H: TxbHook, const SS: i32> Walk<'_, S, H, SS> {
         if is_inter && f.do_recon {
             if f.intrabc {
                 let bufs = &mut *self.bufs;
-                let [a, b, c_] = &mut bufs.plane;
-                let mut planes: [&mut [u8]; 3] = [a, b, c_];
                 let dv = [bi.mv_row as i32, bi.mv_col as i32];
-                predict_intrabc_block(
-                    &mut planes,
-                    bufs.stride,
-                    bufs.r0,
-                    bufs.c0,
-                    r,
-                    c,
-                    bsize,
-                    has_chroma_,
-                    SS,
-                    dv,
-                );
+                if f.bd == 10 {
+                    let [a, b, c_] = &mut bufs.plane16;
+                    let mut planes: [&mut [u16]; 3] = [a, b, c_];
+                    predict_intrabc_block(
+                        &mut planes,
+                        bufs.stride,
+                        bufs.r0,
+                        bufs.c0,
+                        r,
+                        c,
+                        bsize,
+                        has_chroma_,
+                        SS,
+                        dv,
+                    );
+                } else {
+                    let [a, b, c_] = &mut bufs.plane;
+                    let mut planes: [&mut [u8]; 3] = [a, b, c_];
+                    predict_intrabc_block(
+                        &mut planes,
+                        bufs.stride,
+                        bufs.r0,
+                        bufs.c0,
+                        r,
+                        c,
+                        bsize,
+                        has_chroma_,
+                        SS,
+                        dv,
+                    );
+                }
             } else if S::WRITE || !self.elided(r, c, bsize, &bi) {
                 self.predict_inter_block(bsize, has_chroma_);
             }
@@ -2653,10 +2764,10 @@ impl<S: Sink, H: TxbHook, const SS: i32> Walk<'_, S, H, SS> {
                 }
             }
             Rec::Parse(p) if p.decode => {
-                // reconstructed as parsed: no record, each tx block's levels in `q` (zero on entry
-                // where they're coded)
-                if p.q.len() < 4096 {
-                    p.q.resize(4096, 0);
+                // reconstructed as parsed: no record, each tx block's levels in `q32` (1024 i32s,
+                // accommodating 10-bit qindex <= 1 where quantized levels can exceed i16::MAX)
+                if p.q32.len() < 1024 {
+                    p.q32.resize(1024, 0);
                 }
                 for_each_txb!(|plane, tx_sz, x, y, x4, y4| {
                     let n = tx_coeffs(tx_sz);
@@ -2667,7 +2778,7 @@ impl<S: Sink, H: TxbHook, const SS: i32> Walk<'_, S, H, SS> {
                         tx_size: tx_sz as u8,
                         ..Default::default()
                     };
-                    let q = &mut p.q[..n];
+                    let q = &mut p.q32[..n];
                     if b.skip == 0 {
                         q.fill(0);
                     }
@@ -2801,7 +2912,7 @@ impl<S: Sink, H: TxbHook, const SS: i32> Walk<'_, S, H, SS> {
 
     /// transform_block: prediction (write mode), the hook, the range check, coeffs(), the
     /// reconstruction. Planning, only the intra edges (and the maps).
-    fn txb(&mut self, b: &Block, t: &mut Txb, q: &mut [i16], xi: i32, yi: i32) -> Res<()> {
+    fn txb<C: CoeffElem>(&mut self, b: &Block, t: &mut Txb, q: &mut [C], xi: i32, yi: i32) -> Res<()> {
         let f = self.f;
         let fp = &f.fp;
         let plane = t.plane as usize;
@@ -2825,8 +2936,6 @@ impl<S: Sink, H: TxbHook, const SS: i32> Walk<'_, S, H, SS> {
             && b.skip == 0
             && let Some(p) = self.plan.as_mut()
         {
-            // a luma type outside its set fails coding (if the levels aren't all zero): such a
-            // record is coded in one pass
             let (ty, reduced) = (t.tx_type as i32, fp.reduced_tx_set != 0);
             p.plan.ok &= ty < TX_TYPES
                 && if is_inter {
@@ -2840,45 +2949,81 @@ impl<S: Sink, H: TxbHook, const SS: i32> Walk<'_, S, H, SS> {
             if let Some(p) = self.plan.as_ref() {
                 p.set_edges(self.st.cur_txb as usize, e.pack());
             } else if [self.st.pal.size_y, self.st.pal.size_uv][(plane > 0) as usize] != 0 {
-                // predict_palette (palette_tokens filled the maps)
                 let st = &*self.st;
                 let d = map_dims(st.mi_size, st.mi_row, st.mi_col, f.mi_rows, f.mi_cols, plane > 0, SS);
                 let (bx, by) = map_origin(st.mi_row, st.mi_col, sub);
-                predict_palette(
-                    &mut self.bufs.plane[plane],
-                    off,
-                    stride,
-                    (tx_w(tx_sz) as usize, tx_h(tx_sz) as usize),
-                    ((start_x - bx) as usize, (start_y - by) as usize),
-                    &st.pal.colors[plane],
-                    &st.maps.as_ref().unwrap().map[(plane > 0) as usize],
-                    d,
-                );
+                if f.bd == 10 {
+                    predict_palette(
+                        &mut self.bufs.plane16[plane],
+                        off,
+                        stride,
+                        (tx_w(tx_sz) as usize, tx_h(tx_sz) as usize),
+                        ((start_x - bx) as usize, (start_y - by) as usize),
+                        &st.pal.colors[plane],
+                        &st.maps.as_ref().unwrap().map[(plane > 0) as usize],
+                        d,
+                    );
+                } else {
+                    predict_palette(
+                        &mut self.bufs.plane[plane],
+                        off,
+                        stride,
+                        (tx_w(tx_sz) as usize, tx_h(tx_sz) as usize),
+                        ((start_x - bx) as usize, (start_y - by) as usize),
+                        &st.pal.colors[plane],
+                        &st.maps.as_ref().unwrap().map[(plane > 0) as usize],
+                        d,
+                    );
+                }
             } else {
                 let max = (((f.mi_cols * 4) >> sub) - 1 - ox, ((f.mi_rows * 4) >> sub) - 1 - oy);
                 let st = &*self.st;
-                let [l, u, v] = &mut self.bufs.plane;
-                let (cur, luma): (&mut [u8], &[u8]) = match plane {
-                    0 => (l, &[]),
-                    1 => (u, l),
-                    _ => (v, l),
-                };
                 let luma_stride = self.bufs.stride[0];
-                predict_intra_txb(
-                    fp,
-                    SS,
-                    b,
-                    plane,
-                    tx_sz,
-                    e,
-                    (lx, ly),
-                    max,
-                    cur,
-                    stride,
-                    luma,
-                    luma_stride,
-                    (st.max_luma_w, st.max_luma_h),
-                );
+                if f.bd == 10 {
+                    let [l, u, v] = &mut self.bufs.plane16;
+                    let (cur, luma): (&mut [u16], &[u16]) = match plane {
+                        0 => (l, &[]),
+                        1 => (u, l),
+                        _ => (v, l),
+                    };
+                    predict_intra_txb(
+                        fp,
+                        SS,
+                        b,
+                        plane,
+                        tx_sz,
+                        e,
+                        (lx, ly),
+                        max,
+                        cur,
+                        stride,
+                        luma,
+                        luma_stride,
+                        (st.max_luma_w, st.max_luma_h),
+                    );
+                } else {
+                    let [l, u, v] = &mut self.bufs.plane;
+                    let (cur, luma): (&mut [u8], &[u8]) = match plane {
+                        0 => (l, &[]),
+                        1 => (u, l),
+                        _ => (v, l),
+                    };
+                    predict_intra_txb(
+                        fp,
+                        SS,
+                        b,
+                        plane,
+                        tx_sz,
+                        e,
+                        (lx, ly),
+                        max,
+                        cur,
+                        stride,
+                        luma,
+                        luma_stride,
+                        (st.max_luma_w, st.max_luma_h),
+                    );
+                }
             }
         }
         if plane == 0 && !is_inter {
@@ -2890,12 +3035,9 @@ impl<S: Sink, H: TxbHook, const SS: i32> Walk<'_, S, H, SS> {
             let mut tx_type = if plane == 0 {
                 t.tx_type as i32
             } else if is_inter && b.skip != 0 {
-                // unused: the spec derives an inter block's chroma type only where it codes one,
-                // from the luma types its coded luma left (a skip block's would be another block's)
                 DCT_DCT
             } else {
                 let tt = if is_inter {
-                    // compute_tx_type: the luma type at Max(MiRow / MiCol, the chroma position << 1)
                     let st = &*self.st;
                     let (y4, x4) = (
                         ((t.y4 as i32) << sub).max(st.mi_row) - st.mi_row,
@@ -2916,11 +3058,18 @@ impl<S: Sink, H: TxbHook, const SS: i32> Walk<'_, S, H, SS> {
                 let mut eob = 0;
                 if S::WRITE {
                     let st = &mut *self.st;
+                    let (recon, recon16): (&[u8], &[u16]) = if f.bd == 10 {
+                        (&[], self.bufs.plane16[plane].get(off..).unwrap_or(&[]))
+                    } else {
+                        (self.bufs.plane[plane].get(off..).unwrap_or(&[]), &[])
+                    };
                     let ctx = TxbCtx {
                         block: b,
                         block_idx: st.b_idx,
-                        recon: self.bufs.plane[plane].get(off..).unwrap_or(&[]),
+                        recon,
+                        recon16,
                         recon_stride: stride,
+                        bit_depth: f.bd,
                         dc_q: st.dc_q[plane],
                         ac_q: st.ac_q[plane],
                         derived_tx_type: tx_type,
@@ -2928,12 +3077,13 @@ impl<S: Sink, H: TxbHook, const SS: i32> Walk<'_, S, H, SS> {
                         is_inter,
                     };
                     let hook = self.hook.map(|h| (h, &mut *self.hs));
+                    let q16 = C::as_i16_slice_mut(q).expect("write mode uses i16 coeffs");
                     eob = levels(
                         f,
                         hook,
                         &ctx,
                         t,
-                        q,
+                        q16,
                         &mut tx_type,
                         &mut st.dq,
                         &mut st.res,
@@ -2946,13 +3096,14 @@ impl<S: Sink, H: TxbHook, const SS: i32> Walk<'_, S, H, SS> {
                 }
                 t.eob = eob as u16;
                 if !S::WRITE && eob > 0 && f.do_recon {
-                    // decoding: the dequantized levels' inverse transform (the writer's levels()
-                    // without its hook and repair: a residual out of the transform's range is an
-                    // error, as the stream isn't conformant)
                     let st = &mut *self.st;
                     let m = qm(fp.using_qmatrix != 0, f.qm_level[plane], plane as i32, tx_sz, tx_type);
-                    dequant(q, &mut st.dq[..], tx_sz, st.dc_q[plane], st.ac_q[plane], m);
-                    if inv_txfm2d(&st.dq[..], tx_sz, tx_type, &mut st.res[..]) != 0 {
+                    if let Some(q32) = C::as_i32_slice(q) {
+                        dequant_i32_bd(q32, &mut st.dq[..], tx_sz, st.dc_q[plane], st.ac_q[plane], m, f.bd);
+                    } else if let Some(q16) = C::as_i16_slice_mut(q) {
+                        dequant_bd(q16, &mut st.dq[..], tx_sz, st.dc_q[plane], st.ac_q[plane], m, f.bd);
+                    }
+                    if inv_txfm2d_bd(&st.dq[..], tx_sz, tx_type, f.bd, &mut st.res[..]) != 0 {
                         fail!(
                             ERR_RANGE,
                             "block {} plane {plane} tx ({},{}): coefficients overflow the inverse transform's range",
@@ -2963,13 +3114,23 @@ impl<S: Sink, H: TxbHook, const SS: i32> Walk<'_, S, H, SS> {
                     }
                 }
                 if eob > 0 && f.do_recon {
-                    add_residual(
-                        &mut self.bufs.plane[plane][off..],
-                        stride,
-                        &self.st.res[..],
-                        tx_sz,
-                        tx_type,
-                    );
+                    if f.bd == 10 {
+                        add_residual_sample(
+                            &mut self.bufs.plane16[plane][off..],
+                            stride,
+                            &self.st.res[..],
+                            tx_sz,
+                            tx_type,
+                        );
+                    } else {
+                        add_residual_sample(
+                            &mut self.bufs.plane[plane][off..],
+                            stride,
+                            &self.st.res[..],
+                            tx_sz,
+                            tx_type,
+                        );
+                    }
                 }
             }
         }
@@ -3004,7 +3165,7 @@ impl<S: Sink, H: TxbHook, const SS: i32> Walk<'_, S, H, SS> {
     /// coeffs() (spec 5.11.39). Write: `q` holds the levels, `eob` was computed by the caller.
     /// Parse: `q` is zero on entry and receives the decoded levels. Returns eob; the luma
     /// `tx_type` is coded / decoded here.
-    fn coeffs(
+    fn coeffs<C: CoeffElem>(
         &mut self,
         b: &Block,
         plane: usize,
@@ -3012,7 +3173,7 @@ impl<S: Sink, H: TxbHook, const SS: i32> Walk<'_, S, H, SS> {
         tx_type: &mut i32,
         x4: i32,
         y4: i32,
-        q: &mut [i16],
+        q: &mut [C],
         mut eob: i32,
     ) -> Res<i32> {
         let f = self.f;
@@ -3200,7 +3361,7 @@ impl<S: Sink, H: TxbHook, const SS: i32> Walk<'_, S, H, SS> {
             let mut nn = 0;
             for c in (0..eob).rev() {
                 let pos = scan[c as usize] as usize;
-                let v = (q[pos] as i32).abs();
+                let v = q[pos].to_i32().abs();
                 let level_w = v.min(15);
                 let (row, col) = (pos >> bwl, pos & (width - 1));
                 let lp = row * ls + col;
@@ -3276,7 +3437,7 @@ impl<S: Sink, H: TxbHook, const SS: i32> Walk<'_, S, H, SS> {
                 let c = c as usize;
                 let pos = scan[c] as usize;
                 let lp = (pos >> bwl) * ls + (pos & (width - 1));
-                let v_w = q[pos] as i32;
+                let v_w = q[pos].to_i32();
                 let sign_w = (v_w < 0) as i32;
                 let a_w = v_w.abs();
                 let sign = if c == 0 {
@@ -3340,10 +3501,10 @@ impl<S: Sink, H: TxbHook, const SS: i32> Walk<'_, S, H, SS> {
                 }
                 a &= 0xFFFFF;
                 if !S::WRITE {
-                    if a > 32767 {
+                    if a > C::MAX_MAG {
                         fail!(ERR_INVALID, "coefficient {a} does not fit the int16 record");
                     }
-                    q[pos] = (if sign != 0 { -a } else { a }) as i16;
+                    q[pos] = C::from_i32(if sign != 0 { -a } else { a });
                 }
                 if pos == 0 {
                     dc_category = if sign != 0 { 1 } else { 2 };

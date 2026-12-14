@@ -744,3 +744,202 @@ mod snapshots {
         ]);
     }
 }
+
+// ---- 10-bit post-filter tests ----
+
+struct Case10 {
+    fp: FrameParams,
+    blocks: Vec<Block>,
+    planes: [Vec<u16>; 3],
+    stride: [usize; 3],
+    flags: Vec<u8>,
+}
+
+impl Case10 {
+    fn maps(&self, f: &PfFrame) -> PfMapsBuf {
+        let mut mb = PfMapsBuf::new(f);
+        for (i, b) in self.blocks.iter().enumerate() {
+            mb.mark_block_flags(f, b, self.flags.get(i).copied().unwrap_or(0));
+        }
+        mb
+    }
+}
+
+fn random_case_10(r: &mut Rng, max_dim: i32, sb128: bool, c444: bool) -> Case10 {
+    let base = random_case_fmt(r, max_dim, sb128, c444);
+    let mut fp = base.fp;
+    fp.version = crate::types::DECISIONS_VERSION;
+    fp.bit_depth = 10;
+    let (mr, mc) = (mi_rows(fp.height as i32), mi_cols(fp.width as i32));
+    let ss = chroma_ss(&fp);
+    let mut planes: [Vec<u16>; 3] = Default::default();
+    let stride = base.stride;
+    for p in 0..3 {
+        let sub = if p != 0 { ss } else { 0 };
+        let (w, h) = (((mc * 4) >> sub) as usize, ((mr * 4) >> sub) as usize);
+        let mut v = vec![0u16; stride[p] * h];
+        let mut lv = r.range(120, 900);
+        for by in (0..h).step_by(8) {
+            for bx in (0..w).step_by(8) {
+                lv = match r.below(10) {
+                    0 => r.range(0, 1023),
+                    1..=3 => clip3(0, 1023, lv + r.range(-48, 48)),
+                    4..=5 => [0, 1023][r.below(2) as usize],
+                    _ => clip3(0, 1023, lv + r.range(-4, 4)),
+                };
+                let noise = [0, 1, 4, 16][r.below(4) as usize];
+                let grad = r.range(-2, 2);
+                for y in by..(by + 8).min(h) {
+                    for x in bx..(bx + 8).min(w) {
+                        let g = grad * ((x - bx) as i32 + (y - by) as i32) / 4;
+                        v[y * stride[p] + x] = clip3(0, 1023, lv + g + r.range(-noise, noise)) as u16;
+                    }
+                }
+            }
+        }
+        planes[p] = v;
+    }
+    Case10 {
+        fp,
+        blocks: base.blocks,
+        planes,
+        stride,
+        flags: base.flags,
+    }
+}
+
+fn split16(p: &mut [Vec<u16>; 3]) -> [&mut [u16]; 3] {
+    let [a, b, c] = p;
+    [a, b, c]
+}
+
+#[test]
+fn deblock_10bit_simd_matches_scalar() {
+    let mut r = Rng(131);
+    let mut changed = 0;
+    for k in 0..300 {
+        let c = random_case_10(&mut r, 200, k >= 200, k % 3 == 2);
+        let f = PfFrame::new(&c.fp);
+        assert_eq!(f.bd(), 10);
+        let mb = c.maps(&f);
+        let m = mb.maps();
+        let (mut a, mut b) = (c.planes.clone(), c.planes.clone());
+        deblock_frame_sample(&f, &m, &mut split16(&mut a), &c.stride);
+        deblock_frame_scalar_sample(&f, &m, &mut split16(&mut b), &c.stride);
+        assert!(a == b, "{:?}", c.fp);
+        for p in 0..f.planes() {
+            assert!(a[p].iter().all(|&v| v <= 1023));
+        }
+        changed += (a != c.planes) as u32;
+    }
+    assert!(changed > 200, "{changed}");
+}
+
+#[test]
+fn cdef_10bit_simd_matches_scalar() {
+    let mut r = Rng(132);
+    let mut changed = 0;
+    for k in 0..100 {
+        let mut c = random_case_10(&mut r, 200, k >= 70, k % 3 == 2);
+        c.fp.enable_cdef = 1;
+        // Include zero-strength presets so all (PRI, SEC) specializations are tested.
+        for i in 0..8 {
+            match r.below(5) {
+                0 => (c.fp.cdef_y_pri[i], c.fp.cdef_y_sec[i], c.fp.cdef_uv_pri[i], c.fp.cdef_uv_sec[i]) = (0, 0, 0, 0),
+                1 => (c.fp.cdef_y_pri[i], c.fp.cdef_uv_pri[i]) = (0, 0),
+                2 => (c.fp.cdef_y_sec[i], c.fp.cdef_uv_sec[i]) = (0, 0),
+                _ => {}
+            }
+        }
+        let f = PfFrame::new(&c.fp);
+        assert_eq!(f.bd(), 10);
+        let mb = c.maps(&f);
+        let m = mb.maps();
+        let src: [&[u16]; 3] = [&c.planes[0], &c.planes[1], &c.planes[2]];
+        let (mut a, mut b) = (c.planes.clone(), c.planes.clone());
+        for p in 0..3 {
+            a[p].fill(0);
+            b[p].fill(0);
+        }
+        // Test both whole-frame and 64x64 rect tiling (as the decoder / CPU postfilter uses).
+        if k % 2 == 0 {
+            cdef_frame_sample(&f, &m, &src, &c.stride, &mut split16(&mut a), &c.stride);
+            cdef_frame_scalar_sample(&f, &m, &src, &c.stride, &mut split16(&mut b), &c.stride);
+        } else {
+            for r0 in (0..f.mi_rows).step_by(16) {
+                for c0 in (0..f.mi_cols).step_by(16) {
+                    let (rs, cs) = ((r0, r0 + 16), (c0, c0 + 16));
+                    cdef_rect_sample(&f, &m, &src, &c.stride, &mut split16(&mut a), &c.stride, 0, rs, cs);
+                    cdef_rect_scalar_sample(&f, &m, &src, &c.stride, &mut split16(&mut b), &c.stride, 0, rs, cs);
+                }
+            }
+        }
+        assert!(a == b, "{:?}", c.fp);
+        for p in 0..f.planes() {
+            assert!(a[p].iter().all(|&v| v <= 1023));
+        }
+        changed += (a[0] != c.planes[0]) as u32;
+    }
+    assert!(changed > 60, "{changed}");
+}
+
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn cdef_10bit_direction_simd_matches_scalar() {
+    let mut r = Rng(135);
+    for k in 0..100000 {
+        let blk: Vec<u16> = match k % 4 {
+            0 => (0..64).map(|_| (r.next() & 1023) as u16).collect(),
+            1 => (0..64).map(|_| [0u16, 1023][r.below(2) as usize]).collect(),
+            2 => {
+                let (a, b, c) = (r.range(-120, 120), r.range(-120, 120), r.range(0, 1023));
+                (0..64)
+                    .map(|i| clip3(0, 1023, c + a * (i % 8) / 4 + b * (i / 8) / 4 + r.range(-8, 8)) as u16)
+                    .collect()
+            }
+            _ => (0..64).map(|_| r.range(480, 544) as u16).collect(),
+        };
+        assert_eq!(
+            neon::cdef_direction_neon_16(&blk, 8),
+            cdef_direction_sample(&blk, 8),
+            "{blk:?}"
+        );
+    }
+}
+
+#[test]
+fn ten_bit_postfilter_spec_edge_cases() {
+    // Verify CDEF spec 7.15.1: pri shifted left by (bd - 8) BEFORE var_str modulation.
+    let mut fp = FrameParams {
+        version: crate::types::DECISIONS_VERSION,
+        width: 64,
+        height: 64,
+        bit_depth: 10,
+        enable_cdef: 1,
+        cdef_damping_minus_3: 2,
+        ..Default::default()
+    };
+    fp.cdef_y_pri[0] = 1;
+    fp.cdef_y_sec[0] = 2;
+    fp.cdef_uv_pri[0] = 3;
+    fp.cdef_uv_sec[0] = 4;
+    let f = PfFrame::new(&fp);
+    // var = 128 => var >> 6 = 2 => floor_log2(2) = 1 => var_str = 1
+    // Spec: ((1 << 2) * (4 + 1) + 8) >> 4 = 28 >> 4 = 1 (NOT ((1 * 5 + 8) >> 4) << 2 = 0!)
+    let blk = cdef_params(&f, 0, 5, 128);
+    assert_eq!(blk.y_pri, 1);
+    assert_eq!(blk.y_sec, 8);
+    assert_eq!(blk.uv_pri, 12);
+    assert_eq!(blk.uv_sec, 16);
+    assert_eq!(blk.y_dir, 5);
+    assert_eq!(blk.uv_dir, 5);
+
+    // Verify lf_limits scaling by << 2 for 10-bit.
+    fp.loop_filter_level = [20, 20, 16, 16];
+    fp.loop_filter_sharpness = 0;
+    let f10 = PfFrame::new(&fp);
+    assert_eq!(lf_limits(&f10, 0, 0), Some((80, 256, 4)));
+    fp.bit_depth = 8;
+    let f8 = PfFrame::new(&fp);
+    assert_eq!(lf_limits(&f8, 0, 0), Some((20, 64, 1)));
+}

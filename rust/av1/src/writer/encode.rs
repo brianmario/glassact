@@ -5,12 +5,15 @@ use super::recon::{PlanCtx, PlanOut, Ready, ReconBufs, ReconRec, ReconTile, Tile
 use super::sink::{EcSink, NullSink, TeeSink};
 use super::walk::{Frame, Rec, TileBufs, TileState, walk_tile};
 use super::*;
-use crate::blockinfo::{chroma_ss, mi_cols, mi_rows};
+use crate::blockinfo::{bit_depth, chroma_ss, mi_cols, mi_rows};
 use crate::dsp::{
-    RefPlane, get_tx_set_inter, get_tx_set_intra, tx_coeffs, tx_h, tx_type_in_set_inter, tx_type_in_set_intra, tx_w,
+    RefPlane, RefPlane16, Sample, get_tx_set_inter, get_tx_set_intra, tx_coeffs, tx_h, tx_type_in_set_inter,
+    tx_type_in_set_intra, tx_w,
 };
 use crate::entropy::{Ec, FrameCdfs};
-use crate::postfilter::{PF_BLK_INTER, PF_BLK_LF_ZERO, PfFrame, PfMaps, cdef_frame, deblock_frame, pf_skip_value};
+use crate::postfilter::{
+    PF_BLK_INTER, PF_BLK_LF_ZERO, PfFrame, PfMaps, cdef_frame_sample, deblock_frame_sample, pf_skip_value,
+};
 use crate::tables::{LAST_FRAME, TX_SIZES_ALL, TX_TYPES};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -45,6 +48,7 @@ struct Worker {
 #[derive(Default)]
 struct FrameBufs {
     plane: [Vec<u8>; 3],
+    plane16: [Vec<u16>; 3],
     skip: Vec<u8>,
     /// the post-filters' skip map with fp.lf_inter_off (postfilter::LF_ZERO on inter blocks)
     pf_skip: Vec<u8>,
@@ -61,9 +65,11 @@ pub struct Extras<'a> {
     /// record every coded tile's packed symbol stream ([`Writer::tile_syms`]; intra frames only:
     /// the GPU entropy coder's symbol streams have no inter syntax)
     pub record_syms: bool,
-    /// the reference pictures by slot (video mode): an inter frame predicts from
+    /// the reference pictures by slot (video mode, 8-bit): an inter frame predicts from
     /// `refs[fp.ref_slot]`, which must be present unless the reconstruction is skipped
     pub refs: Option<&'a RefSlots<'a>>,
+    /// 10-bit reference pictures by slot (video mode, `bit_depth == 10`)
+    pub refs16: Option<&'a RefSlots16<'a>>,
 }
 
 /// The DecisionRecord writer with its scratch: per-thread tile state, per-tile reconstruction
@@ -79,6 +85,7 @@ pub struct Writer {
     ranges: Vec<(usize, usize, usize, usize)>,
     frame: FrameBufs,
     cdef_out: [Vec<u8>; 3],
+    cdef_out16: [Vec<u16>; 3],
     seq: BitWriter,
     fh: BitWriter,
     threads: usize,
@@ -606,6 +613,7 @@ impl<H: TxbHook> Split<'_, H> {
             t1,
             self.unit,
             self.plan_f.ss,
+            self.plan_f.bd,
         );
         // SAFETY: from here on, only shared: the plan's walk writes its atomics, and the groups it
         // publishes read them
@@ -1089,9 +1097,25 @@ fn check_frame(fp: &FrameParams) -> Res<()> {
     if fp.allow_screen_content_tools > 1 {
         fail!(ERR_INVALID, "allow_screen_content_tools must be 0/1");
     }
-    // 4:4:4 (version 2): key frames, inter frames and still pictures, with chroma
-    if fp.version >= 2 && fp.chroma_format > CHROMA_444 {
-        fail!(ERR_INVALID, "chroma_format must be 0 (4:2:0) or 1 (4:4:4)");
+    // 4:4:4 and 10-bit (version 2)
+    if fp.version >= 2 {
+        if fp.chroma_format > CHROMA_444 {
+            fail!(ERR_INVALID, "chroma_format must be 0 (4:2:0) or 1 (4:4:4)");
+        }
+        if !matches!(fp.bit_depth, 0 | 8 | 10) {
+            fail!(ERR_INVALID, "bit_depth must be 0, 8 or 10");
+        }
+        if fp.color_description_present > 1 || fp.color_range > 1 {
+            fail!(ERR_INVALID, "color_description_present / color_range must be 0/1");
+        }
+    } else if fp.bit_depth != 0
+        || fp.color_description_present != 0
+        || fp.color_primaries != 0
+        || fp.transfer_characteristics != 0
+        || fp.matrix_coefficients != 0
+        || fp.color_range != 0
+    {
+        fail!(ERR_INVALID, "reserved frame_params fields must be 0 in interface v1");
     }
     if chroma_ss(fp) == 0 && fp.monochrome != 0 {
         fail!(ERR_INVALID, "4:4:4 (chroma_format 1) has chroma: not monochrome");
@@ -1214,6 +1238,38 @@ fn ref_planes<'a>(fp: &FrameParams, refs: Option<&RefSlots<'a>>, slot: u8) -> Re
     Ok(out)
 }
 
+/// A reference's planes for a 10-bit inter frame: slot `slot`'s, checked against the picture size.
+fn ref_planes_16<'a>(fp: &FrameParams, refs: Option<&RefSlots16<'a>>, slot: u8) -> Res<[RefPlane16<'a>; 3]> {
+    let Some(r) = refs.and_then(|r| r[slot as usize]) else {
+        fail!(ERR_INVALID, "inter frame: reference slot {slot} is empty");
+    };
+    let mut out = [RefPlane16 {
+        data: &[],
+        stride: 0,
+        w: 0,
+        h: 0,
+    }; 3];
+    for p in 0..if fp.monochrome != 0 { 1 } else { 3 } {
+        let sub = if p != 0 { chroma_ss(fp) as u32 } else { 0 };
+        let (w, h) = ((fp.width + sub) >> sub, (fp.height + sub) >> sub);
+        let (data, stride) = (r.plane[p], r.stride[p]);
+        if stride < w as usize || data.len() < (h as usize - 1) * stride + w as usize {
+            fail!(
+                ERR_INVALID,
+                "reference slot {slot} plane {p}: {} samples at stride {stride} don't hold {w}x{h}",
+                data.len()
+            );
+        }
+        out[p] = RefPlane16 {
+            data,
+            stride,
+            w: w as i32,
+            h: h as i32,
+        };
+    }
+    Ok(out)
+}
+
 /// The tx-block and coefficient ranges of each tile, if they are ordered and disjoint (always so
 /// for a layout from [`super::layout`]): then the tiles can own their parts of the record's arrays
 /// and run in parallel, exactly as they run one after the other. Per tile: (txb start, txb end,
@@ -1283,6 +1339,7 @@ impl Writer {
             ranges: Vec::new(),
             frame: FrameBufs::default(),
             cdef_out: Default::default(),
+            cdef_out16: Default::default(),
             saved: Mutex::new((false, Box::new(FrameCdfs::new(0)))),
             tile_order: Vec::new(),
             plans: Vec::new(),
@@ -1343,6 +1400,21 @@ impl Writer {
         self.encode_with_hook::<NoHook>(rec, opts, None, &extras, out)
     }
 
+    /// 10-bit [`Writer::encode_ex`]: inter frames with 10-bit reference slots.
+    pub fn encode_ex_16(
+        &mut self,
+        rec: RecordMut,
+        opts: &EncodeOpts,
+        refs16: &RefSlots16,
+        out: &mut Output,
+    ) -> Result<(), Error> {
+        let extras = Extras {
+            refs16: Some(refs16),
+            ..Extras::default()
+        };
+        self.encode_with_hook::<NoHook>(rec, opts, None, &extras, out)
+    }
+
     /// av1g::encode_with_hook: [`Writer::encode`] with the closed-loop hook, tile skips and the
     /// per-tile symbol streams.
     pub fn encode_with_hook<H: TxbHook>(
@@ -1370,7 +1442,25 @@ impl Writer {
         out: &mut Output,
     ) -> Result<(), Error> {
         out.clear();
-        let r = self.run(&mut rec, opts, hook, extras, recon_into, out);
+        let r = self.run(&mut rec, opts, hook, extras, recon_into, None, out);
+        r.map_err(|e| {
+            out.clear();
+            *e
+        })
+    }
+
+    /// 10-bit [`Writer::encode_into`]: writes [`ENC_PREFILTER_RECON`] into caller's 16-bit planes.
+    pub fn encode_into_16<H: TxbHook>(
+        &mut self,
+        mut rec: RecordMut,
+        opts: &EncodeOpts,
+        hook: Option<&H>,
+        extras: &Extras,
+        recon_into16: Option<[&mut [u16]; 3]>,
+        out: &mut Output,
+    ) -> Result<(), Error> {
+        out.clear();
+        let r = self.run(&mut rec, opts, hook, extras, None, recon_into16, out);
         r.map_err(|e| {
             out.clear();
             *e
@@ -1384,6 +1474,7 @@ impl Writer {
         hook: Option<&H>,
         extras: &Extras,
         recon_into: Option<[&mut [u8]; 3]>,
+        recon_into16: Option<[&mut [u16]; 3]>,
         out: &mut Output,
     ) -> Res<()> {
         let fp = rec.fp;
@@ -1435,16 +1526,30 @@ impl Writer {
                 "ENC_NO_SEQ_HEADER is for frames of a video stream (not still pictures or AVIF)"
             );
         }
-        let refs = if inter && do_recon {
-            Some(ref_planes(&fp, extras.refs, fp.ref_slot)?)
+        let bd = bit_depth(&fp);
+        if bd == 10 && extras.record_syms {
+            fail!(ERR_INVALID, "symbol streams are for 8-bit only (the GPU entropy coder's)");
+        }
+        let (refs, refs_golden, refs16, refs_golden16) = if inter && do_recon {
+            if bd == 10 {
+                let r = Some(ref_planes_16(&fp, extras.refs16, fp.ref_slot)?);
+                let g = if fp.golden_slot != 0 {
+                    Some(ref_planes_16(&fp, extras.refs16, fp.golden_slot - 1)?)
+                } else {
+                    r
+                };
+                (None, None, r, g)
+            } else {
+                let r = Some(ref_planes(&fp, extras.refs, fp.ref_slot)?);
+                let g = if fp.golden_slot != 0 {
+                    Some(ref_planes(&fp, extras.refs, fp.golden_slot - 1)?)
+                } else {
+                    r
+                };
+                (r, g, None, None)
+            }
         } else {
-            None
-        };
-        // GOLDEN_FRAME's: its own slot's, or LAST_FRAME's
-        let refs_golden = if inter && do_recon && fp.golden_slot != 0 {
-            Some(ref_planes(&fp, extras.refs, fp.golden_slot - 1)?)
-        } else {
-            refs
+            (None, None, None, None)
         };
         let (w, h) = (fp.width, fp.height);
         let mono = fp.monochrome != 0;
@@ -1553,7 +1658,12 @@ impl Writer {
         let ncoded = (0..ntiles).filter(|&i| !skipped(i)).count();
         // the frame's CDFs: its reference's saved ones, or the defaults
         let cdfs_in = if inter && fp.cdf_from_ref != 0 {
-            match extras.refs.and_then(|r| r[fp.ref_slot as usize]).and_then(|r| r.cdfs) {
+            let c = if bd == 10 {
+                extras.refs16.and_then(|r| r[fp.ref_slot as usize]).and_then(|r| r.cdfs)
+            } else {
+                extras.refs.and_then(|r| r[fp.ref_slot as usize]).and_then(|r| r.cdfs)
+            };
+            match c {
                 Some(c) => Some(c),
                 None => fail!(
                     ERR_INVALID,
@@ -1584,6 +1694,7 @@ impl Writer {
             mi_rows,
             mono,
             ss,
+            bd,
             sb_cols,
             sb_rows,
             tiles,
@@ -1596,6 +1707,8 @@ impl Writer {
             intrabc,
             refs,
             refs_golden,
+            refs16,
+            refs_golden16,
             cdfs_in,
             cdfs_out: (fp.video != 0).then_some(&self.saved),
             context_tile,
@@ -1632,7 +1745,7 @@ impl Writer {
                 }
                 let cols = tiles.cols as usize;
                 self.tiles[i].setup(&f, i / cols, i % cols, need_planes);
-                self.tiles[i].zero_planes(nplanes);
+                self.tiles[i].zero_planes(nplanes, bd);
             }
         }
 
@@ -1827,52 +1940,106 @@ impl Writer {
             }
         }
         if need_planes {
-            recon(
-                &mut self.tiles,
-                &mut self.frame,
-                &mut self.cdef_out,
-                &f,
-                ntiles,
-                opts.flags & ENC_PREFILTER_RECON != 0,
-                self.threads,
-                recon_into,
-                out,
-            );
+            if bd == 10 {
+                recon_sample::<u16>(
+                    &mut self.tiles,
+                    &mut self.frame,
+                    &mut self.cdef_out16,
+                    &f,
+                    ntiles,
+                    opts.flags & ENC_PREFILTER_RECON != 0,
+                    self.threads,
+                    recon_into16,
+                    out,
+                );
+            } else {
+                recon_sample::<u8>(
+                    &mut self.tiles,
+                    &mut self.frame,
+                    &mut self.cdef_out,
+                    &f,
+                    ntiles,
+                    opts.flags & ENC_PREFILTER_RECON != 0,
+                    self.threads,
+                    recon_into,
+                    out,
+                );
+            }
         }
         Ok(())
     }
 }
 
+#[allow(clippy::type_complexity)]
+trait ReconSample: Sample {
+    fn tile_planes(t: &TileBufs) -> &[Vec<Self>; 3];
+    fn tile_split(t: &mut TileBufs) -> (&mut [Vec<Self>; 3], &[u8], &[u8], &[Vec<u8>; 2], &[i8]);
+    fn frame_split(fb: &mut FrameBufs) -> (&mut [Vec<Self>; 3], &mut Vec<u8>, &mut Vec<u8>, &mut [Vec<u8>; 2], &mut Vec<i8>);
+    fn out_recon(out: &mut Output) -> &mut [Vec<Self>; 3];
+}
+
+impl ReconSample for u8 {
+    fn tile_planes(t: &TileBufs) -> &[Vec<u8>; 3] {
+        &t.plane
+    }
+    fn tile_split(t: &mut TileBufs) -> (&mut [Vec<u8>; 3], &[u8], &[u8], &[Vec<u8>; 2], &[i8]) {
+        (&mut t.plane, &t.skip, &t.tx_size, &t.lf_uv, &t.sb_cdef)
+    }
+    fn frame_split(fb: &mut FrameBufs) -> (&mut [Vec<u8>; 3], &mut Vec<u8>, &mut Vec<u8>, &mut [Vec<u8>; 2], &mut Vec<i8>) {
+        (&mut fb.plane, &mut fb.skip, &mut fb.tx, &mut fb.lf_uv, &mut fb.sb_cdef)
+    }
+    fn out_recon(out: &mut Output) -> &mut [Vec<u8>; 3] {
+        &mut out.recon
+    }
+}
+
+impl ReconSample for u16 {
+    fn tile_planes(t: &TileBufs) -> &[Vec<u16>; 3] {
+        &t.plane16
+    }
+    fn tile_split(t: &mut TileBufs) -> (&mut [Vec<u16>; 3], &[u8], &[u8], &[Vec<u8>; 2], &[i8]) {
+        (&mut t.plane16, &t.skip, &t.tx_size, &t.lf_uv, &t.sb_cdef)
+    }
+    fn frame_split(fb: &mut FrameBufs) -> (&mut [Vec<u16>; 3], &mut Vec<u8>, &mut Vec<u8>, &mut [Vec<u8>; 2], &mut Vec<i8>) {
+        (&mut fb.plane16, &mut fb.skip, &mut fb.tx, &mut fb.lf_uv, &mut fb.sb_cdef)
+    }
+    fn out_recon(out: &mut Output) -> &mut [Vec<u16>; 3] {
+        &mut out.recon16
+    }
+}
+
 /// The reconstruction outputs: the padded pre-filter frame, or the post-filtered, cropped one.
-fn recon(
+#[allow(clippy::too_many_arguments)]
+fn recon_sample<P: ReconSample>(
     tiles: &mut [TileBufs],
     frame: &mut FrameBufs,
-    cdef_out: &mut [Vec<u8>; 3],
+    cdef_out: &mut [Vec<P>; 3],
     f: &Frame,
     ntiles: usize,
     prefilter: bool,
     threads: usize,
-    recon_into: Option<[&mut [u8]; 3]>,
+    recon_into: Option<[&mut [P]; 3]>,
     out: &mut Output,
 ) {
     let fp = &f.fp;
     let nplanes = if f.mono { 1 } else { 3 };
     if prefilter {
-        // straight from the tiles: the decoded area up to MiCols * 4 x MiRows * 4 (the filters
-        // read it), in bands of rows on several threads (22 MB at 5K: 1.3 ms on one), into
-        // `out.recon` or the caller's planes
         let tiles = &tiles[..ntiles];
-        let mut bands: Vec<(usize, usize, &mut [u8])> = Vec::new();
+        let mut bands: Vec<(usize, usize, &mut [P])> = Vec::new();
         let mut into = recon_into.map(|p| p.into_iter());
-        for (p, o) in out.recon.iter_mut().enumerate().take(nplanes) {
+        for p in 0..nplanes {
             let sub = f.sub(p) as usize;
             let (w, h) = ((f.mi_cols as usize * 4) >> sub, (f.mi_rows as usize * 4) >> sub);
             out.recon_w[p] = w as u32;
             out.recon_h[p] = h as u32;
-            let plane: &mut [u8] = match into.as_mut().and_then(Iterator::next) {
+        }
+        for (p, o) in P::out_recon(out).iter_mut().enumerate().take(nplanes) {
+            let sub = f.sub(p) as usize;
+            let (w, h) = ((f.mi_cols as usize * 4) >> sub, (f.mi_rows as usize * 4) >> sub);
+            let plane: &mut [P] = match into.as_mut().and_then(Iterator::next) {
                 Some(d) => &mut d[..w * h],
                 None => {
-                    o.resize(w * h, 0);
+                    o.resize(w * h, P::default());
                     o
                 }
             };
@@ -1881,7 +2048,7 @@ fn recon(
                 bands.push((p, k * rows, band));
             }
         }
-        let copy = |(p, y0, band): &mut (usize, usize, &mut [u8])| {
+        let copy = |(p, y0, band): &mut (usize, usize, &mut [P])| {
             let sub = f.sub(*p) as usize;
             let w = (f.mi_cols as usize * 4) >> sub;
             let (b0, b1) = (*y0, *y0 + band.len() / w);
@@ -1889,8 +2056,9 @@ fn recon(
                 let (x0, ty0) = ((t.c0 as usize * 4) >> sub, (t.r0 as usize * 4) >> sub);
                 let (tw, th) = ((t.mw as usize * 4) >> sub, (t.mh as usize * 4) >> sub);
                 let s = t.stride[*p];
+                let tp = &P::tile_planes(t)[*p];
                 for y in b0.max(ty0)..b1.min(ty0 + th) {
-                    band[(y - b0) * w + x0..][..tw].copy_from_slice(&t.plane[*p][(y - ty0) * s..][..tw]);
+                    band[(y - b0) * w + x0..][..tw].copy_from_slice(&tp[(y - ty0) * s..][..tw]);
                 }
             }
         };
@@ -1905,9 +2073,6 @@ fn recon(
     let pheight: [usize; 3] = core::array::from_fn(|p| ((f.sb_rows as usize) * 64) >> f.sub(p));
     let ss = f.ss as usize;
     let (mc, mr) = (f.mi_cols as usize, f.mi_rows as usize);
-    // the post-filters' skip map: with lf_inter_off, inter blocks' level is 0; with 128x128
-    // superblocks, skipped inter blocks larger than 64x64 have unfiltered tx edges inside, and in
-    // 4:4:4 those 64 wide or high have them in chroma (its tx blocks are 32 at most)
     let lf_off = f.inter && fp.lf_inter_off != 0;
     let inner = f.inter && (f.sb128 || f.ss == 0);
     let mut pf_skip = core::mem::take(&mut frame.pf_skip);
@@ -1933,53 +2098,51 @@ fn recon(
             }
         }
     }
-    // the frame: one tile's buffers are it; several tiles' are merged
     let (planes, skip, tx, lf_uv, sb_cdef) = if ntiles == 1 {
-        let t = &mut tiles[0];
-        (&mut t.plane, &t.skip, &t.tx_size, &t.lf_uv, &t.sb_cdef)
+        P::tile_split(&mut tiles[0])
     } else {
-        let fb = &mut *frame;
-        fb.skip.resize(mr * mc, 0);
-        fb.tx.resize(mr * mc, 0);
-        for m in &mut fb.lf_uv {
+        let (fb_plane, fb_skip, fb_tx, fb_lf_uv, fb_sb_cdef) = P::frame_split(frame);
+        fb_skip.resize(mr * mc, 0);
+        fb_tx.resize(mr * mc, 0);
+        for m in fb_lf_uv.iter_mut() {
             m.resize((mr >> ss) * (mc >> ss), 0);
         }
-        fb.sb_cdef.resize((f.sb_cols * f.sb_rows) as usize, -1);
+        fb_sb_cdef.resize((f.sb_cols * f.sb_rows) as usize, -1);
         for p in 0..nplanes {
-            fb.plane[p].resize(pstride[p] * pheight[p], 0);
+            fb_plane[p].resize(pstride[p] * pheight[p], P::default());
         }
         for t in &tiles[..ntiles] {
             let (c0, r0, mw, mh) = (t.c0 as usize, t.r0 as usize, t.mw as usize, t.mh as usize);
             for y in 0..mh {
-                fb.skip[(r0 + y) * mc + c0..][..mw].copy_from_slice(&t.skip[y * mw..][..mw]);
-                fb.tx[(r0 + y) * mc + c0..][..mw].copy_from_slice(&t.tx_size[y * mw..][..mw]);
+                fb_skip[(r0 + y) * mc + c0..][..mw].copy_from_slice(&t.skip[y * mw..][..mw]);
+                fb_tx[(r0 + y) * mc + c0..][..mw].copy_from_slice(&t.tx_size[y * mw..][..mw]);
             }
             let (cc, cw) = (mc >> ss, mw >> ss);
             for k in 0..2 {
                 for y in 0..mh >> ss {
-                    fb.lf_uv[k][((r0 >> ss) + y) * cc + (c0 >> ss)..][..cw]
+                    fb_lf_uv[k][((r0 >> ss) + y) * cc + (c0 >> ss)..][..cw]
                         .copy_from_slice(&t.lf_uv[k][y * cw..][..cw]);
                 }
             }
             let (sc0, sr0, tsc) = (c0 >> 4, r0 >> 4, t.sb_cols as usize);
             for y in 0..t.sb_rows as usize {
-                fb.sb_cdef[(sr0 + y) * f.sb_cols as usize + sc0..][..tsc].copy_from_slice(&t.sb_cdef[y * tsc..][..tsc]);
+                fb_sb_cdef[(sr0 + y) * f.sb_cols as usize + sc0..][..tsc]
+                    .copy_from_slice(&t.sb_cdef[y * tsc..][..tsc]);
             }
+            let tp = P::tile_planes(t);
             for p in 0..nplanes {
                 let sub = f.sub(p) as usize;
                 let (x0, y0) = ((c0 * 4) >> sub, (r0 * 4) >> sub);
                 let (tw, th) = ((mw * 4) >> sub, (mh * 4) >> sub);
                 let s = t.stride[p];
                 for y in 0..th {
-                    fb.plane[p][(y0 + y) * pstride[p] + x0..][..tw].copy_from_slice(&t.plane[p][y * s..][..tw]);
+                    fb_plane[p][(y0 + y) * pstride[p] + x0..][..tw].copy_from_slice(&tp[p][y * s..][..tw]);
                 }
             }
         }
-        (&mut fb.plane, &fb.skip, &fb.tx, &fb.lf_uv, &fb.sb_cdef)
+        (fb_plane, &fb_skip[..], &fb_tx[..], &*fb_lf_uv, &fb_sb_cdef[..])
     };
     let skip: &[u8] = if lf_off || inner { &pf_skip } else { skip };
-    // Deblocking (spec 7.14) then CDEF (7.15): the decoder's output frame. The maps come from
-    // the walk.
     let pf = PfFrame::new(fp);
     let m = PfMaps {
         skip,
@@ -1988,17 +2151,17 @@ fn recon(
     };
     {
         let [p0, p1, p2] = &mut *planes;
-        let mut pl: [&mut [u8]; 3] = [p0, p1, p2];
-        deblock_frame(&pf, &m, &mut pl, &pstride);
+        let mut pl: [&mut [P]; 3] = [p0, p1, p2];
+        deblock_frame_sample(&pf, &m, &mut pl, &pstride);
     }
-    let result: &[Vec<u8>; 3] = if fp.enable_cdef != 0 && fp.allow_intrabc == 0 {
+    let result: &[Vec<P>; 3] = if fp.enable_cdef != 0 && fp.allow_intrabc == 0 {
         for p in 0..nplanes {
-            cdef_out[p].resize(planes[p].len(), 0);
+            cdef_out[p].resize(planes[p].len(), P::default());
         }
         let [d0, d1, d2] = cdef_out;
-        let mut dst: [&mut [u8]; 3] = [d0, d1, d2];
-        let src: [&[u8]; 3] = [&planes[0], &planes[1], &planes[2]];
-        cdef_frame(&pf, &m, &src, &pstride, &mut dst, &pstride);
+        let mut dst: [&mut [P]; 3] = [d0, d1, d2];
+        let src: [&[P]; 3] = [&planes[0], &planes[1], &planes[2]];
+        cdef_frame_sample(&pf, &m, &src, &pstride, &mut dst, &pstride);
         cdef_out
     } else {
         planes
@@ -2006,8 +2169,8 @@ fn recon(
     for p in 0..nplanes {
         let sub = f.sub(p) as u32;
         let (w, h) = ((fp.width + sub) >> sub, (fp.height + sub) >> sub);
-        let o = &mut out.recon[p];
-        o.resize((w * h) as usize, 0);
+        let o = &mut P::out_recon(out)[p];
+        o.resize((w * h) as usize, P::default());
         for y in 0..h as usize {
             o[y * w as usize..][..w as usize].copy_from_slice(&result[p][y * pstride[p]..][..w as usize]);
         }

@@ -23,7 +23,7 @@
 #![allow(clippy::too_many_arguments, clippy::needless_range_loop)]
 
 use crate::blockinfo::*;
-use crate::dsp::{clip3, round2};
+use crate::dsp::{Sample, clip3, round2};
 use crate::tables::*;
 use crate::types::{Block, BlockInter, FrameParams};
 
@@ -44,6 +44,8 @@ pub struct PfFrame {
     pub mono: bool,
     /// the chroma planes' subsampling, both ways: 1 (4:2:0) or 0 (4:4:4)
     pub ss: i32,
+    /// bit depth (8 or 10; 0 treated as 8 for Default)
+    pub bd: i32,
     pub sb_cols: i32,
     pub sb_rows: i32,
     /// effective loop filter levels Y vertical, Y horizontal, U, V (0..63); 0 = off
@@ -77,6 +79,7 @@ impl PfFrame {
             mi_cols,
             mono: fp.monochrome != 0,
             ss: chroma_ss(fp),
+            bd: bit_depth(fp),
             sb_cols: (mi_cols + 15) >> 4,
             sb_rows: (mi_rows + 15) >> 4,
             lf_level,
@@ -97,6 +100,34 @@ impl PfFrame {
     pub(crate) fn sub(&self, p: usize) -> i32 {
         if p != 0 { self.ss } else { 0 }
     }
+    /// Effective bit depth (8 or 10).
+    #[inline(always)]
+    pub fn bd(&self) -> i32 {
+        if self.bd == 10 { 10 } else { 8 }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+fn planes_as_u8<'a, P: Sample>(p: &[&'a [P]; 3]) -> Option<[&'a [u8]; 3]> {
+    Some([P::as_u8_slice(p[0])?, P::as_u8_slice(p[1])?, P::as_u8_slice(p[2])?])
+}
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+fn planes_as_u16<'a, P: Sample>(p: &[&'a [P]; 3]) -> Option<[&'a [u16]; 3]> {
+    Some([P::as_u16_slice(p[0])?, P::as_u16_slice(p[1])?, P::as_u16_slice(p[2])?])
+}
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+fn planes_as_u8_mut<'a, P: Sample>(p: &'a mut [&mut [P]; 3]) -> Option<[&'a mut [u8]; 3]> {
+    let [a, b, c] = p;
+    Some([P::as_u8_slice_mut(a)?, P::as_u8_slice_mut(b)?, P::as_u8_slice_mut(c)?])
+}
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+fn planes_as_u16_mut<'a, P: Sample>(p: &'a mut [&mut [P]; 3]) -> Option<[&'a mut [u16]; 3]> {
+    let [a, b, c] = p;
+    Some([P::as_u16_slice_mut(a)?, P::as_u16_slice_mut(b)?, P::as_u16_slice_mut(c)?])
 }
 
 /// The maps the filters read: `skip` (Skips) and `lf_tx[0]` (luma LoopfilterTxSizes) are MiRows x
@@ -264,7 +295,12 @@ pub fn lf_limits(f: &PfFrame, plane: usize, pass: usize) -> Option<(i32, i32, i3
     } else {
         (lvl >> shift).max(1)
     };
-    Some((limit, 2 * (lvl + 2) + limit, lvl >> 4))
+    let bd_shift = f.bd() - 8;
+    Some((
+        limit << bd_shift,
+        (2 * (lvl + 2) + limit) << bd_shift,
+        (lvl >> 4) << bd_shift,
+    ))
 }
 
 /// The sample filtering process (7.14.6) for one line across an edge: `q0` is the index of sample
@@ -279,8 +315,23 @@ pub fn lf_line(
     blimit: i32,
     thresh: i32,
 ) {
+    lf_line_sample(p, q0, step, plane, filter_size, limit, blimit, thresh);
+}
+
+/// Generic [`lf_line`] for 8-bit (`u8`) or 10-bit (`u16`) samples (`limit`/`blimit`/`thresh`
+/// already scaled by `BitDepth - 8`, as [`lf_limits`] returns).
+pub fn lf_line_sample<P: Sample>(
+    p: &mut [P],
+    q0: usize,
+    step: usize,
+    plane: usize,
+    filter_size: i32,
+    limit: i32,
+    blimit: i32,
+    thresh: i32,
+) {
     let at = |k: isize| (q0 as isize + k * step as isize) as usize;
-    let s = |p: &[u8], k: isize| p[at(k)] as i32;
+    let s = |p: &[P], k: isize| p[at(k)].to_i32();
     let (q0v, q1, p0, p1) = (s(p, 0), s(p, 1), s(p, -1), s(p, -2));
     let filter_len = if filter_size == 4 {
         4
@@ -307,38 +358,42 @@ pub fn lf_line(
         return; // filterMask == 0
     }
     let hev = (p1 - p0).abs() > thresh || (q1 - q0v).abs() > thresh;
+    let flat_thresh = 1 << P::SHIFT;
     let mut flat = false;
     let mut flat2 = false;
     if filter_size >= 8 {
-        let mut m = (p1 - p0).abs() > 1 || (q1 - q0v).abs() > 1 || (p2 - p0).abs() > 1 || (q2 - q0v).abs() > 1;
+        let mut m = (p1 - p0).abs() > flat_thresh
+            || (q1 - q0v).abs() > flat_thresh
+            || (p2 - p0).abs() > flat_thresh
+            || (q2 - q0v).abs() > flat_thresh;
         if filter_len >= 8 {
-            m |= (p3 - p0).abs() > 1 || (q3 - q0v).abs() > 1;
+            m |= (p3 - p0).abs() > flat_thresh || (q3 - q0v).abs() > flat_thresh;
         }
         flat = !m;
     }
     if filter_size >= 16 && flat {
         let (q4, q5, q6, p4, p5, p6) = (s(p, 4), s(p, 5), s(p, 6), s(p, -5), s(p, -6), s(p, -7));
-        flat2 = !((p6 - p0).abs() > 1
-            || (q6 - q0v).abs() > 1
-            || (p5 - p0).abs() > 1
-            || (q5 - q0v).abs() > 1
-            || (p4 - p0).abs() > 1
-            || (q4 - q0v).abs() > 1);
+        flat2 = !((p6 - p0).abs() > flat_thresh
+            || (q6 - q0v).abs() > flat_thresh
+            || (p5 - p0).abs() > flat_thresh
+            || (q5 - q0v).abs() > flat_thresh
+            || (p4 - p0).abs() > flat_thresh
+            || (q4 - q0v).abs() > flat_thresh);
     }
     if filter_size == 4 || !flat {
-        // narrow filter (7.14.6.3)
+        // narrow filter (7.14.6.3): +4 / +3 are independent of BitDepth
         stat(if hev { 1 } else { 2 });
-        let c4 = |v: i32| clip3(-128, 127, v);
-        let (ps1, ps0, qs0, qs1) = (p1 - 128, p0 - 128, q0v - 128, q1 - 128);
+        let c4 = |v: i32| clip3(-P::MID, P::MID - 1, v);
+        let (ps1, ps0, qs0, qs1) = (p1 - P::MID, p0 - P::MID, q0v - P::MID, q1 - P::MID);
         let filter = if hev { c4(ps1 - qs1) } else { 0 };
         let filter = c4(filter + 3 * (qs0 - ps0));
         let (filter1, filter2) = (c4(filter + 4) >> 3, c4(filter + 3) >> 3);
-        p[at(0)] = (c4(qs0 - filter1) + 128) as u8;
-        p[at(-1)] = (c4(ps0 + filter2) + 128) as u8;
+        p[at(0)] = P::from_i32(c4(qs0 - filter1) + P::MID);
+        p[at(-1)] = P::from_i32(c4(ps0 + filter2) + P::MID);
         if !hev {
             let fr = round2(filter1, 1);
-            p[at(1)] = (c4(qs1 - fr) + 128) as u8;
-            p[at(-2)] = (c4(ps1 + fr) + 128) as u8;
+            p[at(1)] = P::from_i32(c4(qs1 - fr) + P::MID);
+            p[at(-2)] = P::from_i32(c4(ps1 + fr) + P::MID);
         }
         return;
     }
@@ -371,7 +426,7 @@ pub fn lf_line(
         out[(i + n) as usize] = round2(t, log2_size);
     }
     for i in -n..n {
-        p[at(i)] = out[(i + n) as usize] as u8;
+        p[at(i)] = P::from_i32(out[(i + n) as usize]);
     }
 }
 
@@ -436,10 +491,25 @@ pub(crate) fn lf_filter_size_sub(
 /// of one edge segment. Callers visit row / col in steps of 2 for 4:2:0 chroma (1 << ss). `pl` is
 /// the plane.
 pub fn lf_edge(f: &PfFrame, m: &PfMaps, plane: usize, pass: usize, row: i32, col: i32, pl: &mut [u8], stride: usize) {
-    lf_edge_at(f, m, plane, pass, row, col, pl, 0, stride);
+    lf_edge_at_sample(f, m, plane, pass, row, col, pl, 0, stride);
+}
+
+/// Generic [`lf_edge`] for 8-bit (`u8`) or 10-bit (`u16`) samples.
+pub fn lf_edge_sample<P: Sample>(
+    f: &PfFrame,
+    m: &PfMaps,
+    plane: usize,
+    pass: usize,
+    row: i32,
+    col: i32,
+    pl: &mut [P],
+    stride: usize,
+) {
+    lf_edge_at_sample(f, m, plane, pass, row, col, pl, 0, stride);
 }
 
 /// [`lf_edge`] with `pl` holding the plane's rows from `y0` on.
+#[cfg(target_arch = "aarch64")]
 pub(crate) fn lf_edge_at(
     f: &PfFrame,
     m: &PfMaps,
@@ -451,6 +521,22 @@ pub(crate) fn lf_edge_at(
     y0: usize,
     stride: usize,
 ) {
+    lf_edge_at_sample(f, m, plane, pass, row, col, pl, y0, stride);
+}
+
+/// Generic [`lf_edge_at`] for 8-bit (`u8`) or 10-bit (`u16`) samples.
+pub(crate) fn lf_edge_at_sample<P: Sample>(
+    f: &PfFrame,
+    m: &PfMaps,
+    plane: usize,
+    pass: usize,
+    row: i32,
+    col: i32,
+    pl: &mut [P],
+    y0: usize,
+    stride: usize,
+) {
+    debug_assert_eq!(f.bd(), P::BD);
     let sub = f.sub(plane);
     let (x, y) = (col * 4, row * 4);
     if x >= f.w || y >= f.h || (pass == 0 && x == 0) || (pass == 1 && y == 0) {
@@ -470,12 +556,22 @@ pub(crate) fn lf_edge_at(
         } else {
             y_p * stride + x_p + i
         };
-        lf_line(pl, q0, step, plane, filter_size, limit, blimit, thresh);
+        lf_line_sample(pl, q0, step, plane, filter_size, limit, blimit, thresh);
     }
 }
 
 /// Whole-frame deblocking in the spec's order (the scalar reference).
 pub fn deblock_frame_scalar(f: &PfFrame, m: &PfMaps, planes: &mut [&mut [u8]; 3], stride: &[usize; 3]) {
+    deblock_frame_scalar_sample(f, m, planes, stride);
+}
+
+/// Generic [`deblock_frame_scalar`] for 8-bit (`u8`) or 10-bit (`u16`) samples.
+pub fn deblock_frame_scalar_sample<P: Sample>(
+    f: &PfFrame,
+    m: &PfMaps,
+    planes: &mut [&mut [P]; 3],
+    stride: &[usize; 3],
+) {
     if f.lf_level[0] == 0 && f.lf_level[1] == 0 {
         return;
     }
@@ -487,7 +583,7 @@ pub fn deblock_frame_scalar(f: &PfFrame, m: &PfMaps, planes: &mut [&mut [u8]; 3]
         for pass in 0..2 {
             for row in (0..f.mi_rows).step_by(step) {
                 for col in (0..f.mi_cols).step_by(step) {
-                    lf_edge(f, m, p, pass, row, col, planes[p], stride[p]);
+                    lf_edge_sample(f, m, p, pass, row, col, planes[p], stride[p]);
                 }
             }
         }
@@ -497,7 +593,7 @@ pub fn deblock_frame_scalar(f: &PfFrame, m: &PfMaps, planes: &mut [&mut [u8]; 3]
 /// One pass of a plane's deblocking over the luma 4x4 rows `rows` and columns `cols` (64x64
 /// aligned, or the frame's edges), `pl` holding the plane's rows from `y0` on; the scalar
 /// reference.
-#[cfg_attr(all(target_arch = "aarch64", not(test)), allow(dead_code))]
+#[cfg(test)]
 pub(crate) fn deblock_rect_scalar(
     f: &PfFrame,
     m: &PfMaps,
@@ -506,13 +602,29 @@ pub(crate) fn deblock_rect_scalar(
     pl: &mut [u8],
     y0: usize,
     stride: usize,
+    rows: (i32, i32),
+    cols: (i32, i32),
+) {
+    deblock_rect_scalar_sample(f, m, plane, pass, pl, y0, stride, rows, cols);
+}
+
+/// Generic [`deblock_rect_scalar`] for 8-bit (`u8`) or 10-bit (`u16`) samples.
+#[cfg_attr(all(target_arch = "aarch64", not(test)), allow(dead_code))]
+pub(crate) fn deblock_rect_scalar_sample<P: Sample>(
+    f: &PfFrame,
+    m: &PfMaps,
+    plane: usize,
+    pass: usize,
+    pl: &mut [P],
+    y0: usize,
+    stride: usize,
     (r0, r1): (i32, i32),
     (c0, c1): (i32, i32),
 ) {
     let step = 1 << f.sub(plane);
     for row in (r0..r1.min(f.mi_rows)).step_by(step) {
         for col in (c0..c1.min(f.mi_cols)).step_by(step) {
-            lf_edge_at(f, m, plane, pass, row, col, pl, y0, stride);
+            lf_edge_at_sample(f, m, plane, pass, row, col, pl, y0, stride);
         }
     }
 }
@@ -534,29 +646,57 @@ pub fn deblock_rect(
     rows: (i32, i32),
     cols: (i32, i32),
 ) {
+    deblock_rect_sample(f, m, plane, pass, pl, y0, stride, rows, cols);
+}
+
+/// Generic [`deblock_rect`] for 8-bit (`u8`) or 10-bit (`u16`) samples.
+pub fn deblock_rect_sample<P: Sample>(
+    f: &PfFrame,
+    m: &PfMaps,
+    plane: usize,
+    pass: usize,
+    pl: &mut [P],
+    y0: usize,
+    stride: usize,
+    rows: (i32, i32),
+    cols: (i32, i32),
+) {
     if (f.lf_level[0] == 0 && f.lf_level[1] == 0) || (plane > 0 && f.lf_level[1 + plane] == 0) {
         return;
     }
     #[cfg(target_arch = "aarch64")]
     {
-        lf_neon::deblock_rect(f, m, plane, pass, pl, y0, stride, rows, cols);
+        if let Some(p8) = P::as_u8_slice_mut(pl) {
+            lf_neon::deblock_rect(f, m, plane, pass, p8, y0, stride, rows, cols);
+            return;
+        }
+        if let Some(p16) = P::as_u16_slice_mut(pl) {
+            lf_neon::deblock_rect_16(f, m, plane, pass, p16, y0, stride, rows, cols);
+            return;
+        }
     }
-    #[cfg(not(target_arch = "aarch64"))]
-    {
-        deblock_rect_scalar(f, m, plane, pass, pl, y0, stride, rows, cols);
-    }
+    deblock_rect_scalar_sample(f, m, plane, pass, pl, y0, stride, rows, cols);
 }
 
 /// Whole-frame deblocking in the spec's order: planes as `f` / `m` describe them, filtered in place.
 pub fn deblock_frame(f: &PfFrame, m: &PfMaps, planes: &mut [&mut [u8]; 3], stride: &[usize; 3]) {
+    deblock_frame_sample(f, m, planes, stride);
+}
+
+/// Generic [`deblock_frame`] for 8-bit (`u8`) or 10-bit (`u16`) samples.
+pub fn deblock_frame_sample<P: Sample>(f: &PfFrame, m: &PfMaps, planes: &mut [&mut [P]; 3], stride: &[usize; 3]) {
     #[cfg(target_arch = "aarch64")]
     {
-        lf_neon::deblock_frame(f, m, planes, stride);
+        if let Some(mut p8) = planes_as_u8_mut(planes) {
+            lf_neon::deblock_frame(f, m, &mut p8, stride);
+            return;
+        }
+        if let Some(mut p16) = planes_as_u16_mut(planes) {
+            lf_neon::deblock_frame_16(f, m, &mut p16, stride);
+            return;
+        }
     }
-    #[cfg(not(target_arch = "aarch64"))]
-    {
-        deblock_frame_scalar(f, m, planes, stride);
-    }
+    deblock_frame_scalar_sample(f, m, planes, stride);
 }
 
 // ---------------- CDEF ----------------
@@ -569,12 +709,17 @@ pub fn floor_log2(x: u32) -> i32 {
 
 /// The CDEF direction process (7.15.2) for the 8x8 luma block at `src` (row stride): (yDir, var).
 pub fn cdef_direction(src: &[u8], stride: usize) -> (i32, i32) {
+    cdef_direction_sample(src, stride)
+}
+
+/// Generic [`cdef_direction`] for 8-bit (`u8`) or 10-bit (`u16`) samples.
+pub fn cdef_direction_sample<P: Sample>(src: &[P], stride: usize) -> (i32, i32) {
     let mut cost = [0i32; 8];
     let mut partial = [[0i32; 15]; 8];
     for i in 0..8 {
         let row = &src[i * stride..i * stride + 8];
         for (j, &v) in row.iter().enumerate() {
-            let x = v as i32 - 128;
+            let x = (v.to_i32() >> P::SHIFT) - 128;
             partial[0][i + j] += x;
             partial[1][i + j / 2] += x;
             partial[2][i] += x;
@@ -677,6 +822,7 @@ pub fn cdef_active_idx(f: &PfFrame, m: &PfMaps, r: i32, c: i32) -> i32 {
 
 /// The strengths / directions of an active block from its direction-process outputs (7.15.1).
 pub fn cdef_params(f: &PfFrame, idx: i32, y_dir: i32, var: i32) -> CdefBlk {
+    let coeff_shift = f.bd() - 8;
     let idx = idx as usize;
     let pri = f.cdef_y_pri[idx];
     let var_str = if var >> 6 != 0 {
@@ -684,14 +830,19 @@ pub fn cdef_params(f: &PfFrame, idx: i32, y_dir: i32, var: i32) -> CdefBlk {
     } else {
         0
     };
-    let uv_pri = f.cdef_uv_pri[idx];
+    let uv_pri = f.cdef_uv_pri[idx] << coeff_shift;
     CdefBlk {
         filtered: true,
         y_dir: if pri == 0 { 0 } else { y_dir },
-        y_pri: if var != 0 { (pri * (4 + var_str) + 8) >> 4 } else { 0 },
-        y_sec: f.cdef_y_sec[idx],
+        // Spec 7.15.1: shift pri_strength left by (BitDepth - 8) BEFORE var_str modulation.
+        y_pri: if var != 0 {
+            ((pri << coeff_shift) * (4 + var_str) + 8) >> 4
+        } else {
+            0
+        },
+        y_sec: f.cdef_y_sec[idx] << coeff_shift,
         uv_pri,
-        uv_sec: f.cdef_uv_sec[idx],
+        uv_sec: f.cdef_uv_sec[idx] << coeff_shift,
         // Cdef_Uv_Dir[1][1] (4:2:0) and [0][0] (4:4:4) are the identity
         uv_dir: if uv_pri == 0 { 0 } else { y_dir },
     }
@@ -699,11 +850,24 @@ pub fn cdef_params(f: &PfFrame, idx: i32, y_dir: i32, var: i32) -> CdefBlk {
 
 /// r, c: the 8x8 block's position in luma 4x4 units (even). `src0`: the deblocked luma plane.
 pub fn cdef_setup(f: &PfFrame, m: &PfMaps, src0: &[u8], stride0: usize, r: i32, c: i32) -> CdefBlk {
+    cdef_setup_sample(f, m, src0, stride0, r, c)
+}
+
+/// Generic [`cdef_setup`] for 8-bit (`u8`) or 10-bit (`u16`) samples.
+pub fn cdef_setup_sample<P: Sample>(
+    f: &PfFrame,
+    m: &PfMaps,
+    src0: &[P],
+    stride0: usize,
+    r: i32,
+    c: i32,
+) -> CdefBlk {
+    debug_assert_eq!(f.bd(), P::BD);
     let idx = cdef_active_idx(f, m, r, c);
     if idx < 0 {
         return CdefBlk::default();
     }
-    let (y_dir, var) = cdef_direction(&src0[(r * 4) as usize * stride0 + (c * 4) as usize..], stride0);
+    let (y_dir, var) = cdef_direction_sample(&src0[(r * 4) as usize * stride0 + (c * 4) as usize..], stride0);
     cdef_params(f, idx, y_dir, var)
 }
 
@@ -720,7 +884,7 @@ pub(crate) const CDEF_DIRS: [[[i32; 2]; 2]; 8] = [
 ];
 
 /// The CDEF filter process (7.15.3) for the sample at plane coordinates (x, y) of the deblocked
-/// plane `src`. `damping`: CdefDamping for luma, CdefDamping - 1 for chroma.
+/// plane `src`. `damping`: `CdefDamping + (BitDepth - 8)` for luma, `- 1` for chroma.
 pub fn cdef_pixel(
     f: &PfFrame,
     src: &[u8],
@@ -733,11 +897,28 @@ pub fn cdef_pixel(
     damping: i32,
     dir: i32,
 ) -> i32 {
+    cdef_pixel_sample(f, src, sstride, plane, x, y, pri_str, sec_str, damping, dir)
+}
+
+/// Generic [`cdef_pixel`] for 8-bit (`u8`) or 10-bit (`u16`) samples.
+pub fn cdef_pixel_sample<P: Sample>(
+    f: &PfFrame,
+    src: &[P],
+    sstride: usize,
+    plane: usize,
+    x: i32,
+    y: i32,
+    pri_str: i32,
+    sec_str: i32,
+    damping: i32,
+    dir: i32,
+) -> i32 {
     const PRI_TAPS: [[i32; 2]; 2] = [[4, 2], [3, 3]]; // Cdef_Pri_Taps
     const SEC_TAPS: [i32; 2] = [2, 1]; // Cdef_Sec_Taps
     let sub = f.sub(plane);
-    let x0v = src[y as usize * sstride + x as usize] as i32;
+    let x0v = src[y as usize * sstride + x as usize].to_i32();
     let (pri_adj, sec_adj) = (cdef_damping_adj(pri_str, damping), cdef_damping_adj(sec_str, damping));
+    let pri_taps = PRI_TAPS[((pri_str >> P::SHIFT) & 1) as usize];
     let (mut sum, mut mx, mut mn) = (0, x0v, x0v);
     for k in 0..2 {
         for sign in [-1, 1] {
@@ -753,9 +934,9 @@ pub fn cdef_pixel(
                 if yy < 0 || xx < 0 || ((yy << sub) >> 2) >= f.mi_rows || ((xx << sub) >> 2) >= f.mi_cols {
                     continue;
                 }
-                let p = src[yy as usize * sstride + xx as usize] as i32;
+                let p = src[yy as usize * sstride + xx as usize].to_i32();
                 if t == 0 {
-                    sum += PRI_TAPS[(pri_str & 1) as usize][k] * cdef_constrain_adj(p - x0v, pri_str, pri_adj);
+                    sum += pri_taps[k] * cdef_constrain_adj(p - x0v, pri_str, pri_adj);
                 } else {
                     sum += SEC_TAPS[k] * cdef_constrain_adj(p - x0v, sec_str, sec_adj);
                 }
@@ -783,25 +964,41 @@ pub fn cdef_block(
     r: i32,
     c: i32,
 ) {
-    cdef_block_at(f, m, src, sstride, dst, dstride, 0, r, c);
+    cdef_block_at_sample(f, m, src, sstride, dst, dstride, 0, r, c);
+}
+
+/// Generic [`cdef_block`] for 8-bit (`u8`) or 10-bit (`u16`) samples.
+pub fn cdef_block_sample<P: Sample>(
+    f: &PfFrame,
+    m: &PfMaps,
+    src: &[&[P]; 3],
+    sstride: &[usize; 3],
+    dst: &mut [&mut [P]; 3],
+    dstride: &[usize; 3],
+    r: i32,
+    c: i32,
+) {
+    cdef_block_at_sample(f, m, src, sstride, dst, dstride, 0, r, c);
 }
 
 /// [`cdef_block`] with `dst` holding the planes' rows from luma 4x4 row `dst_row` on.
-fn cdef_block_at(
+fn cdef_block_at_sample<P: Sample>(
     f: &PfFrame,
     m: &PfMaps,
-    src: &[&[u8]; 3],
+    src: &[&[P]; 3],
     sstride: &[usize; 3],
-    dst: &mut [&mut [u8]; 3],
+    dst: &mut [&mut [P]; 3],
     dstride: &[usize; 3],
     dst_row: i32,
     r: i32,
     c: i32,
 ) {
-    let o = cdef_setup(f, m, src[0], sstride[0], r, c);
+    let o = cdef_setup_sample(f, m, src[0], sstride[0], r, c);
     if o.filtered {
         stat(6);
     }
+    let y_damp = f.cdef_damping + P::SHIFT;
+    let uv_damp = y_damp - 1;
     for p in 0..f.planes() {
         let sub = f.sub(p);
         let (x0, y0, w) = ((c * 4) >> sub, (r * 4) >> sub, 8 >> sub);
@@ -809,15 +1006,15 @@ fn cdef_block_at(
         for i in 0..w {
             for j in 0..w {
                 let (x, y) = (x0 + j, y0 + i);
-                let mut v = s[y as usize * ss + x as usize] as i32;
+                let mut v = s[y as usize * ss + x as usize].to_i32();
                 if o.filtered {
                     v = if p == 0 {
-                        cdef_pixel(f, s, ss, 0, x, y, o.y_pri, o.y_sec, f.cdef_damping, o.y_dir)
+                        cdef_pixel_sample(f, s, ss, 0, x, y, o.y_pri, o.y_sec, y_damp, o.y_dir)
                     } else {
-                        cdef_pixel(f, s, ss, p, x, y, o.uv_pri, o.uv_sec, f.cdef_damping - 1, o.uv_dir)
+                        cdef_pixel_sample(f, s, ss, p, x, y, o.uv_pri, o.uv_sec, uv_damp, o.uv_dir)
                     };
                 }
-                dst[p][(y - ((dst_row * 4) >> sub)) as usize * ds + x as usize] = v as u8;
+                dst[p][(y - ((dst_row * 4) >> sub)) as usize * ds + x as usize] = P::from_i32(v);
             }
         }
     }
@@ -832,9 +1029,21 @@ pub fn cdef_frame_scalar(
     dst: &mut [&mut [u8]; 3],
     dstride: &[usize; 3],
 ) {
+    cdef_frame_scalar_sample(f, m, src, sstride, dst, dstride);
+}
+
+/// Generic [`cdef_frame_scalar`] for 8-bit (`u8`) or 10-bit (`u16`) samples.
+pub fn cdef_frame_scalar_sample<P: Sample>(
+    f: &PfFrame,
+    m: &PfMaps,
+    src: &[&[P]; 3],
+    sstride: &[usize; 3],
+    dst: &mut [&mut [P]; 3],
+    dstride: &[usize; 3],
+) {
     for r in (0..f.mi_rows).step_by(2) {
         for c in (0..f.mi_cols).step_by(2) {
-            cdef_block(f, m, src, sstride, dst, dstride, r, c);
+            cdef_block_sample(f, m, src, sstride, dst, dstride, r, c);
         }
     }
 }
@@ -842,7 +1051,7 @@ pub fn cdef_frame_scalar(
 /// CDEF of the 8x8 blocks of the luma 4x4 rows `rows` and columns `cols` (even): `src` = the
 /// deblocked frame, `dst` = the output planes' rows from luma 4x4 row `dst_row` on (the chroma
 /// planes' from that >> ss); the scalar reference.
-#[cfg_attr(all(target_arch = "aarch64", not(test)), allow(dead_code))]
+#[cfg(test)]
 pub(crate) fn cdef_rect_scalar(
     f: &PfFrame,
     m: &PfMaps,
@@ -851,12 +1060,28 @@ pub(crate) fn cdef_rect_scalar(
     dst: &mut [&mut [u8]; 3],
     dstride: &[usize; 3],
     dst_row: i32,
+    rows: (i32, i32),
+    cols: (i32, i32),
+) {
+    cdef_rect_scalar_sample(f, m, src, sstride, dst, dstride, dst_row, rows, cols);
+}
+
+/// Generic [`cdef_rect_scalar`] for 8-bit (`u8`) or 10-bit (`u16`) samples.
+#[cfg_attr(all(target_arch = "aarch64", not(test)), allow(dead_code))]
+pub(crate) fn cdef_rect_scalar_sample<P: Sample>(
+    f: &PfFrame,
+    m: &PfMaps,
+    src: &[&[P]; 3],
+    sstride: &[usize; 3],
+    dst: &mut [&mut [P]; 3],
+    dstride: &[usize; 3],
+    dst_row: i32,
     (r0, r1): (i32, i32),
     (c0, c1): (i32, i32),
 ) {
     for r in (r0..r1.min(f.mi_rows)).step_by(2) {
         for c in (c0..c1.min(f.mi_cols)).step_by(2) {
-            cdef_block_at(f, m, src, sstride, dst, dstride, dst_row, r, c);
+            cdef_block_at_sample(f, m, src, sstride, dst, dstride, dst_row, r, c);
         }
     }
 }
@@ -872,12 +1097,12 @@ pub(crate) fn cdef_quiet(f: &PfFrame, idx: i32) -> bool {
 /// [`cdef_rect`] where every 64x64 the rect touches is [`cdef_quiet`] (one 64x64 has one entry):
 /// one copy of the samples its blocks would write, and true; false (nothing written) otherwise.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn cdef_rect_copy(
+pub(crate) fn cdef_rect_copy<P: Sample>(
     f: &PfFrame,
     m: &PfMaps,
-    src: &[&[u8]; 3],
+    src: &[&[P]; 3],
     sstride: &[usize; 3],
-    dst: &mut [&mut [u8]; 3],
+    dst: &mut [&mut [P]; 3],
     dstride: &[usize; 3],
     dst_row: i32,
     (r0, r1): (i32, i32),
@@ -923,13 +1148,34 @@ pub fn cdef_rect(
     rows: (i32, i32),
     cols: (i32, i32),
 ) {
+    cdef_rect_sample(f, m, src, sstride, dst, dstride, dst_row, rows, cols);
+}
+
+/// Generic [`cdef_rect`] for 8-bit (`u8`) or 10-bit (`u16`) samples.
+pub fn cdef_rect_sample<P: Sample>(
+    f: &PfFrame,
+    m: &PfMaps,
+    src: &[&[P]; 3],
+    sstride: &[usize; 3],
+    dst: &mut [&mut [P]; 3],
+    dstride: &[usize; 3],
+    dst_row: i32,
+    rows: (i32, i32),
+    cols: (i32, i32),
+) {
     #[cfg(target_arch = "aarch64")]
     {
-        neon::cdef_rect(f, m, src, sstride, dst, dstride, dst_row, rows, cols);
+        if let (Some(s8), Some(mut d8)) = (planes_as_u8(src), planes_as_u8_mut(dst)) {
+            neon::cdef_rect(f, m, &s8, sstride, &mut d8, dstride, dst_row, rows, cols);
+            return;
+        }
+        if let (Some(s16), Some(mut d16)) = (planes_as_u16(src), planes_as_u16_mut(dst)) {
+            neon::cdef_rect_16(f, m, &s16, sstride, &mut d16, dstride, dst_row, rows, cols);
+            return;
+        }
     }
-    #[cfg(not(target_arch = "aarch64"))]
     if !cdef_rect_copy(f, m, src, sstride, dst, dstride, dst_row, rows, cols) {
-        cdef_rect_scalar(f, m, src, sstride, dst, dstride, dst_row, rows, cols);
+        cdef_rect_scalar_sample(f, m, src, sstride, dst, dstride, dst_row, rows, cols);
     }
 }
 
@@ -943,14 +1189,30 @@ pub fn cdef_frame(
     dst: &mut [&mut [u8]; 3],
     dstride: &[usize; 3],
 ) {
+    cdef_frame_sample(f, m, src, sstride, dst, dstride);
+}
+
+/// Generic [`cdef_frame`] for 8-bit (`u8`) or 10-bit (`u16`) samples.
+pub fn cdef_frame_sample<P: Sample>(
+    f: &PfFrame,
+    m: &PfMaps,
+    src: &[&[P]; 3],
+    sstride: &[usize; 3],
+    dst: &mut [&mut [P]; 3],
+    dstride: &[usize; 3],
+) {
     #[cfg(target_arch = "aarch64")]
     {
-        neon::cdef_frame(f, m, src, sstride, dst, dstride);
+        if let (Some(s8), Some(mut d8)) = (planes_as_u8(src), planes_as_u8_mut(dst)) {
+            neon::cdef_frame(f, m, &s8, sstride, &mut d8, dstride);
+            return;
+        }
+        if let (Some(s16), Some(mut d16)) = (planes_as_u16(src), planes_as_u16_mut(dst)) {
+            neon::cdef_frame_16(f, m, &s16, sstride, &mut d16, dstride);
+            return;
+        }
     }
-    #[cfg(not(target_arch = "aarch64"))]
-    {
-        cdef_frame_scalar(f, m, src, sstride, dst, dstride);
-    }
+    cdef_frame_scalar_sample(f, m, src, sstride, dst, dstride);
 }
 
 /// av1g_postfilter: deblocking then CDEF of a record's reconstruction, in place. The planes cover
@@ -958,7 +1220,17 @@ pub fn cdef_frame(
 /// the same in 4:4:4), with
 /// strides `stride`; the chroma planes are unused (and may be empty) for monochrome.
 pub fn postfilter(fp: &FrameParams, blocks: &[Block], planes: &mut [&mut [u8]; 3], stride: &[usize; 3]) {
-    postfilter_ex(fp, blocks, &[], planes, stride)
+    postfilter_ex_sample(fp, blocks, &[], planes, stride)
+}
+
+/// Generic [`postfilter`] for 8-bit (`u8`) or 10-bit (`u16`) samples.
+pub fn postfilter_sample<P: Sample>(
+    fp: &FrameParams,
+    blocks: &[Block],
+    planes: &mut [&mut [P]; 3],
+    stride: &[usize; 3],
+) {
+    postfilter_ex_sample(fp, blocks, &[], planes, stride)
 }
 
 /// [`postfilter`] of a record with inter blocks (`inter`: one per block, or empty: all intra), and
@@ -970,7 +1242,19 @@ pub fn postfilter_ex(
     planes: &mut [&mut [u8]; 3],
     stride: &[usize; 3],
 ) {
+    postfilter_ex_sample(fp, blocks, inter, planes, stride)
+}
+
+/// Generic [`postfilter_ex`] for 8-bit (`u8`) or 10-bit (`u16`) samples.
+pub fn postfilter_ex_sample<P: Sample>(
+    fp: &FrameParams,
+    blocks: &[Block],
+    inter: &[BlockInter],
+    planes: &mut [&mut [P]; 3],
+    stride: &[usize; 3],
+) {
     let f = PfFrame::new(fp);
+    debug_assert_eq!(f.bd(), P::BD);
     let mut maps = PfMapsBuf::new(&f);
     let lf_off = fp.frame_type == crate::types::FRAME_INTER && fp.lf_inter_off != 0;
     for (i, b) in blocks.iter().enumerate() {
@@ -985,22 +1269,22 @@ pub fn postfilter_ex(
         maps.mark_block_flags(&f, b, flags);
     }
     let m = maps.maps();
-    deblock_frame(&f, &m, planes, stride);
+    deblock_frame_sample(&f, &m, planes, stride);
     if !f.enable_cdef {
         return;
     }
-    let mut out: Vec<Vec<u8>> = (0..f.planes())
+    let mut out: Vec<Vec<P>> = (0..f.planes())
         .map(|p| {
             let h = ((f.mi_rows * 4) >> f.sub(p)) as usize;
-            vec![0u8; h * stride[p]]
+            vec![P::default(); h * stride[p]]
         })
         .collect();
     out.resize(3, Vec::new());
     {
         let [o0, o1, o2] = &mut out[..] else { unreachable!() };
-        let mut dst: [&mut [u8]; 3] = [o0, o1, o2];
-        let src: [&[u8]; 3] = [planes[0], planes[1], planes[2]];
-        cdef_frame(&f, &m, &src, stride, &mut dst, stride);
+        let mut dst: [&mut [P]; 3] = [o0, o1, o2];
+        let src: [&[P]; 3] = [planes[0], planes[1], planes[2]];
+        cdef_frame_sample(&f, &m, &src, stride, &mut dst, stride);
     }
     for p in 0..f.planes() {
         let sub = f.sub(p);

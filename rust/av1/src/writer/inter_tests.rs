@@ -14,17 +14,27 @@ pub(crate) fn encode_seq(w: &mut Writer, seq: &mut InterSeq, flags: u32) -> Resu
     for (k, rec) in seq.frames.iter_mut().enumerate() {
         let mut out = Output::default();
         {
-            let mut refs: RefSlots = [None; 8];
-            for (s, r) in refs.iter_mut().enumerate() {
-                if slot_of[s] != usize::MAX {
-                    *r = Some(RefPicture::from_output(&outs[slot_of[s]]));
-                }
-            }
             let opts = EncodeOpts {
                 flags: flags | seq.flags[k],
                 seq_level_idx: -1,
             };
-            w.encode_ex(rec.as_mut(), &opts, &refs, &mut out).map_err(|e| (k, e))?;
+            if crate::blockinfo::bit_depth(&rec.fp) == 10 {
+                let mut refs: RefSlots16 = [None; 8];
+                for (s, r) in refs.iter_mut().enumerate() {
+                    if slot_of[s] != usize::MAX {
+                        *r = Some(RefPicture16::from_output(&outs[slot_of[s]]));
+                    }
+                }
+                w.encode_ex_16(rec.as_mut(), &opts, &refs, &mut out).map_err(|e| (k, e))?;
+            } else {
+                let mut refs: RefSlots = [None; 8];
+                for (s, r) in refs.iter_mut().enumerate() {
+                    if slot_of[s] != usize::MAX {
+                        *r = Some(RefPicture::from_output(&outs[slot_of[s]]));
+                    }
+                }
+                w.encode_ex(rec.as_mut(), &opts, &refs, &mut out).map_err(|e| (k, e))?;
+            }
         }
         let refresh = if rec.fp.frame_type == FRAME_KEY {
             0xFF
@@ -1102,16 +1112,25 @@ pub(super) fn decode_check(
                 "{name} frame {k}"
             );
             for y in 0..o.recon_h[pl] as usize {
-                assert!(
-                    p.planes[pl][y * p.stride[pl]..][..w] == o.recon[pl][y * w..][..w],
-                    "{name} frame {k} ({}): the crate's decoder differs in plane {pl} row {y}",
-                    kinds[k]
-                );
+                if p.bit_depth == 10 {
+                    assert!(
+                        p.planes16[pl][y * p.stride[pl]..][..w] == o.recon16[pl][y * w..][..w],
+                        "{name} frame {k} ({}): the crate's decoder differs in plane {pl} row {y}",
+                        kinds[k]
+                    );
+                } else {
+                    assert!(
+                        p.planes[pl][y * p.stride[pl]..][..w] == o.recon[pl][y * w..][..w],
+                        "{name} frame {k} ({}): the crate's decoder differs in plane {pl} row {y}",
+                        kinds[k]
+                    );
+                }
             }
         }
     }
     let src = dir.join(format!("{name}.ivf"));
     std::fs::write(&src, ivf(outs, fp.width, fp.height)).unwrap();
+    let bd = crate::blockinfo::bit_depth(fp);
     for (tool, args) in tools {
         let path = format!("/opt/homebrew/bin/{tool}");
         if !std::path::Path::new(&path).exists() {
@@ -1137,29 +1156,50 @@ pub(super) fn decode_check(
         let ss = crate::blockinfo::chroma_ss(fp) as usize;
         let (cw, ch) = ((pw + ss) >> ss, (ph + ss) >> ss);
         let mono = fp.monochrome != 0;
-        let per = if mono { pw * ph } else { pw * ph + 2 * cw * ch };
+        let bps = if bd == 10 { 2 } else { 1 };
+        let per = if mono { pw * ph } else { pw * ph + 2 * cw * ch } * bps;
         assert_eq!(data.len(), per * outs.len(), "{name}: {tool} output size");
         for (k, o) in outs.iter().enumerate() {
             let f = &data[k * per..];
             let planes = if mono { 1 } else { 3 };
             let mut at = 0;
             for p in 0..planes {
-                let n = o.recon[p].len();
-                if f[at..at + n] != o.recon[p][..] {
-                    let i = (0..n).find(|&i| f[at + i] != o.recon[p][i]).unwrap();
-                    let ww = o.recon_w[p] as usize;
-                    panic!(
-                        "{name} {}x{} frame {k} ({}): {tool} plane {p} differs first at ({}, {}): writer {}, {tool} {}",
-                        fp.width,
-                        fp.height,
-                        kinds[k],
-                        i % ww,
-                        i / ww,
-                        o.recon[p][i],
-                        f[at + i]
-                    );
+                if bd == 10 {
+                    let n = o.recon16[p].len();
+                    for i in 0..n {
+                        let got = u16::from_le_bytes([f[at + 2 * i], f[at + 2 * i + 1]]);
+                        let want = o.recon16[p][i];
+                        if got != want {
+                            let ww = o.recon_w[p] as usize;
+                            panic!(
+                                "{name} {}x{} 10-bit frame {k} ({}): {tool} plane {p} differs first at ({}, {}): writer {want}, {tool} {got}",
+                                fp.width,
+                                fp.height,
+                                kinds[k],
+                                i % ww,
+                                i / ww,
+                            );
+                        }
+                    }
+                    at += n * 2;
+                } else {
+                    let n = o.recon[p].len();
+                    if f[at..at + n] != o.recon[p][..] {
+                        let i = (0..n).find(|&i| f[at + i] != o.recon[p][i]).unwrap();
+                        let ww = o.recon_w[p] as usize;
+                        panic!(
+                            "{name} {}x{} frame {k} ({}): {tool} plane {p} differs first at ({}, {}): writer {}, {tool} {}",
+                            fp.width,
+                            fp.height,
+                            kinds[k],
+                            i % ww,
+                            i / ww,
+                            o.recon[p][i],
+                            f[at + i]
+                        );
+                    }
+                    at += n;
                 }
-                at += n;
             }
         }
         let _ = std::fs::remove_file(&yuv);

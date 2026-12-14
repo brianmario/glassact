@@ -66,13 +66,13 @@ pub(crate) fn map_origin(mi_row: i32, mi_col: i32, sub: i32) -> (i32, i32) {
 /// The palette prediction of a tx block at (x0, y0) inside its block (plane samples), `tw x th`,
 /// into `cur` at offset `off` (rows `stride` apart).
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn predict_palette(
-    cur: &mut [u8],
+pub(crate) fn predict_palette<P: Sample>(
+    cur: &mut [P],
     off: usize,
     stride: usize,
     (tw, th): (usize, usize),
     (x0, y0): (usize, usize),
-    colors: &[u8; 8],
+    colors: &[u16; 8],
     map: &[u8],
     d: MapDims,
 ) {
@@ -80,7 +80,7 @@ pub(crate) fn predict_palette(
         let mrow = &map[(y0 + i).min(d.oh - 1) * d.w..];
         let row = &mut cur[off + i * stride..][..tw];
         for (j, v) in row.iter_mut().enumerate() {
-            *v = colors[mrow[(x0 + j).min(d.ow - 1)] as usize];
+            *v = P::from_i32(colors[mrow[(x0 + j).min(d.ow - 1)] as usize] as i32);
         }
     }
 }
@@ -152,7 +152,7 @@ impl<S: Sink, H: TxbHook, const SS: i32> Walk<'_, S, H, SS> {
 
     /// get_palette_cache: the above (inside the same 64-row) and left blocks' colours of plane
     /// type `uv`, merged in order without repeats.
-    fn palette_cache(&self, uv: usize) -> ([u8; 16], usize) {
+    fn palette_cache(&self, uv: usize) -> ([u16; 16], usize) {
         let (st, bufs) = (&*self.st, &*self.bufs);
         let (r, c) = (st.mi_row, st.mi_col);
         let colors = |k: u32| {
@@ -166,10 +166,10 @@ impl<S: Sink, H: TxbHook, const SS: i32> Walk<'_, S, H, SS> {
         let at = |y: i32, x: i32| bufs.pal_at.get(bufs.mi(y, x)).copied().unwrap_or(NO_PALETTE);
         let above = if (r * 4) % 64 != 0 { colors(at(r - 1, c)) } else { &[] };
         let left = if st.avail_l { colors(at(r, c - 1)) } else { &[] };
-        let mut cache = [0u8; 16];
+        let mut cache = [0u16; 16];
         let mut n = 0;
         let (mut a, mut l) = (0, 0);
-        let mut put = |v: u8, n: &mut usize| {
+        let mut put = |v: u16, n: &mut usize| {
             if *n == 0 || cache[*n - 1] != v {
                 cache[*n] = v;
                 *n += 1;
@@ -200,12 +200,15 @@ impl<S: Sink, H: TxbHook, const SS: i32> Walk<'_, S, H, SS> {
     /// The colours of a luma (`uv` 0) or U palette of `n` (write: `colors`, sorted; parse:
     /// decoded into it): those of the cache it uses, then the rest from a literal and deltas
     /// (luma: increasing, each at least 1; U: non-decreasing).
-    fn palette_colors(&mut self, uv: usize, n: usize, colors: &mut [u8; 8]) {
+    fn palette_colors(&mut self, uv: usize, n: usize, colors: &mut [u16; 8]) {
+        let bd = self.f.bd;
+        let range_max = 1i32 << bd;
+        let max_val = range_max - 1;
         let (cache, cache_n) = self.palette_cache(uv);
-        let mut got = [0u8; 8];
+        let mut got = [0u16; 8];
         let mut idx = 0;
         // write: what the cache doesn't give, in order
-        let mut rest = [0u8; 8];
+        let mut rest = [0u16; 8];
         let mut nrest = 0;
         if S::WRITE {
             let mut used = [false; 8];
@@ -234,12 +237,12 @@ impl<S: Sink, H: TxbHook, const SS: i32> Walk<'_, S, H, SS> {
         }
         let mut k = 0;
         if idx < n {
-            got[idx] = self.lit(rest[k] as i32, 8) as u8;
+            got[idx] = self.lit(rest[k] as i32, bd) as u16;
             idx += 1;
             k += 1;
         }
         if idx < n {
-            let min_bits = 8 - 3;
+            let min_bits = bd - 3;
             let (minus, mut bits) = (if uv == 0 { 1 } else { 0 }, 0);
             if S::WRITE {
                 let max_delta = (1..nrest)
@@ -257,8 +260,8 @@ impl<S: Sink, H: TxbHook, const SS: i32> Walk<'_, S, H, SS> {
                     0
                 };
                 let d = self.lit(d_w, palette_bits) + minus as i32;
-                got[idx] = (got[idx - 1] as i32 + d).min(255) as u8;
-                let range = 256 - got[idx] as i32 - minus as i32;
+                got[idx] = (got[idx - 1] as i32 + d).min(max_val) as u16;
+                let range = range_max - got[idx] as i32 - minus as i32;
                 palette_bits = palette_bits.min(ceil_log2(range));
                 idx += 1;
                 k += 1;
@@ -270,32 +273,35 @@ impl<S: Sink, H: TxbHook, const SS: i32> Walk<'_, S, H, SS> {
 
     /// The V palette of `n`: deltas from each previous colour (wrapping) or literals, whichever is
     /// shorter (write: `colors`; parse: decoded into it).
-    fn palette_colors_v(&mut self, n: usize, colors: &mut [u8; 8]) {
-        let min_bits = 8 - 4;
+    fn palette_colors_v(&mut self, n: usize, colors: &mut [u16; 8]) {
+        let bd = self.f.bd;
+        let range_max = 1i32 << bd;
+        let half = 1i32 << (bd - 1);
+        let min_bits = bd - 4;
         let (mut use_delta, mut extra_w) = (false, 0);
         let mut deltas = [0i32; 8];
         if S::WRITE {
             for i in 1..n {
                 let mut d = colors[i] as i32 - colors[i - 1] as i32;
-                if d > 128 {
-                    d -= 256;
-                } else if d < -128 {
-                    d += 256;
+                if d > half {
+                    d -= range_max;
+                } else if d < -half {
+                    d += range_max;
                 }
                 deltas[i] = d;
             }
             let max = deltas[1..n].iter().map(|d| d.unsigned_abs()).max().unwrap_or(0);
             let bits = bits_for(max).max(min_bits);
             if bits <= min_bits + 3 {
-                let cost = 2 + 8 + deltas[1..n].iter().map(|&d| bits + (d != 0) as i32).sum::<i32>();
-                use_delta = cost < 8 * n as i32;
+                let cost = 2 + bd + deltas[1..n].iter().map(|&d| bits + (d != 0) as i32).sum::<i32>();
+                use_delta = cost < bd * n as i32;
                 extra_w = bits - min_bits;
             }
         }
         if self.lit(use_delta as i32, 1) != 0 {
             let extra = self.lit(extra_w, 2);
             let bits = min_bits + extra;
-            colors[0] = self.lit(colors[0] as i32, 8) as u8;
+            colors[0] = self.lit(colors[0] as i32, bd) as u16;
             for i in 1..n {
                 let mut d = self.lit(deltas[i].abs(), bits);
                 if d != 0 && self.lit((deltas[i] < 0) as i32, 1) != 0 {
@@ -303,16 +309,16 @@ impl<S: Sink, H: TxbHook, const SS: i32> Walk<'_, S, H, SS> {
                 }
                 let mut v = colors[i - 1] as i32 + d;
                 if v < 0 {
-                    v += 256;
+                    v += range_max;
                 }
-                if v >= 256 {
-                    v -= 256;
+                if v >= range_max {
+                    v -= range_max;
                 }
-                colors[i] = v as u8;
+                colors[i] = v as u16;
             }
         } else {
             for c in colors.iter_mut().take(n) {
-                *c = self.lit(*c as i32, 8) as u8;
+                *c = self.lit(*c as i32, bd) as u16;
             }
         }
     }

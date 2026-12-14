@@ -20,10 +20,12 @@
 #![allow(clippy::too_many_arguments)]
 
 use super::decide::SrcView;
-use super::quant::{QuantHook, Scratch};
+use super::quant::{QuantHook, QuantSample, Scratch};
 use super::rdoq::sym_bits;
 use crate::blockinfo::{bh4, bw4, cfl_allowed, has_chroma, uv_tx_size};
-use crate::dsp::{EDGE_LEN, Edge, build_edges, chroma_tx_type, is_directional, predict_intra, round2signed};
+use crate::dsp::{
+    EDGE_LEN, EdgeS, Sample, build_edges_sample, chroma_tx_type, is_directional, predict_intra_sample, round2signed,
+};
 use crate::entropy::{Cdfs, InterCdfs};
 use crate::tables::*;
 use crate::types::{Block, BlockInter, BlockPalette};
@@ -203,11 +205,14 @@ pub(crate) struct PalScratch {
     /// the unit's blocks (unit-local indices) by 4x4, tile width x superblock height
     grid: Vec<u32>,
     pred: Vec<u8>,
+    pred16: Vec<u16>,
     map: Vec<u8>,
     best_map: Vec<u8>,
-    /// 4:4:4 chroma: U and V predictions, the (U, V) pairs a block has (sorted keys), with counts
+    /// 4:4:4 chroma: U and V predictions, the (U, V) pairs a block has (sorted keys: u << 16 | v),
+    /// with counts
     pred_uv: [Vec<u8>; 2],
-    pairs: Vec<u16>,
+    pred_uv16: [Vec<u16>; 2],
+    pairs: Vec<u32>,
     pair_n: Vec<u32>,
 }
 
@@ -217,19 +222,78 @@ impl PalScratch {
             q: Box::new(Scratch::new()),
             grid: Vec::new(),
             pred: vec![0; 64 * 64],
+            pred16: Vec::new(),
             map: vec![0; 64 * 64],
             best_map: vec![0; 64 * 64],
             pred_uv: [vec![0; 32 * 32], vec![0; 32 * 32]],
+            pred_uv16: [Vec::new(), Vec::new()],
             pairs: Vec::with_capacity(32 * 32),
             pair_n: Vec::with_capacity(32 * 32),
         }
     }
 }
 
+pub(crate) trait PalSample: QuantSample {
+    fn q_and_pred(sc: &mut PalScratch) -> (&mut Scratch, &mut [Self]);
+    fn pred_and_map(sc: &mut PalScratch) -> (&mut [Self], &[u8]);
+    fn q_and_pred_uv(sc: &mut PalScratch, pl: usize) -> (&mut Scratch, &mut [Self]);
+    fn pred_uv_and_map(sc: &mut PalScratch, pl: usize) -> (&mut [Self], &[u8]);
+}
+
+impl PalSample for u8 {
+    #[inline(always)]
+    fn q_and_pred(sc: &mut PalScratch) -> (&mut Scratch, &mut [u8]) {
+        (&mut sc.q, &mut sc.pred)
+    }
+    #[inline(always)]
+    fn pred_and_map(sc: &mut PalScratch) -> (&mut [u8], &[u8]) {
+        (&mut sc.pred, &sc.map)
+    }
+    #[inline(always)]
+    fn q_and_pred_uv(sc: &mut PalScratch, pl: usize) -> (&mut Scratch, &mut [u8]) {
+        (&mut sc.q, &mut sc.pred_uv[pl])
+    }
+    #[inline(always)]
+    fn pred_uv_and_map(sc: &mut PalScratch, pl: usize) -> (&mut [u8], &[u8]) {
+        (&mut sc.pred_uv[pl], &sc.map)
+    }
+}
+
+impl PalSample for u16 {
+    #[inline(always)]
+    fn q_and_pred(sc: &mut PalScratch) -> (&mut Scratch, &mut [u16]) {
+        if sc.pred16.len() < 64 * 64 {
+            sc.pred16.resize(64 * 64, 0);
+        }
+        (&mut sc.q, &mut sc.pred16)
+    }
+    #[inline(always)]
+    fn pred_and_map(sc: &mut PalScratch) -> (&mut [u16], &[u8]) {
+        if sc.pred16.len() < 64 * 64 {
+            sc.pred16.resize(64 * 64, 0);
+        }
+        (&mut sc.pred16, &sc.map)
+    }
+    #[inline(always)]
+    fn q_and_pred_uv(sc: &mut PalScratch, pl: usize) -> (&mut Scratch, &mut [u16]) {
+        if sc.pred_uv16[pl].len() < 32 * 32 {
+            sc.pred_uv16[pl].resize(32 * 32, 0);
+        }
+        (&mut sc.q, &mut sc.pred_uv16[pl])
+    }
+    #[inline(always)]
+    fn pred_uv_and_map(sc: &mut PalScratch, pl: usize) -> (&mut [u16], &[u8]) {
+        if sc.pred_uv16[pl].len() < 32 * 32 {
+            sc.pred_uv16[pl].resize(32 * 32, 0);
+        }
+        (&mut sc.pred_uv16[pl], &sc.map)
+    }
+}
+
 /// What every unit reads.
-pub(crate) struct Ctx<'a> {
-    pub hook: &'a QuantHook<'a>,
-    pub src: SrcView<'a>,
+pub(crate) struct Ctx<'a, P: PalSample = u8> {
+    pub hook: &'a QuantHook<'a, P>,
+    pub src: SrcView<'a, P>,
     pub costs: &'a PalCosts,
     pub inter_frame: bool,
     pub mi_rows: i32,
@@ -266,9 +330,10 @@ pub(crate) struct Unit<'a> {
 
 /// The colours' bits as palette_colors codes them (the writer's order: cache flags, a literal,
 /// then deltas; luma, `colors` strictly increasing).
-fn color_bits(cache: &[u8], colors: &[u8]) -> f32 {
+fn color_bits(cache: &[u16], colors: &[u16], bd: i32) -> f32 {
+    let range_max = 1i32 << bd;
     let n = colors.len();
-    let mut rest = [0u8; 8];
+    let mut rest = [0u16; 8];
     let mut nrest = 0;
     for &c in colors {
         if !cache.contains(&c) {
@@ -288,12 +353,12 @@ fn color_bits(cache: &[u8], colors: &[u8]) -> f32 {
     }
     let mut k = 0;
     if idx < n {
-        bits += 8;
+        bits += bd;
         idx += 1;
         k += 1;
     }
     if idx < n {
-        let min_bits = 5;
+        let min_bits = bd - 3;
         let max_delta = (1..nrest)
             .map(|i| (rest[i] - rest[i - 1]) as u32 - 1)
             .max()
@@ -303,7 +368,7 @@ fn color_bits(cache: &[u8], colors: &[u8]) -> f32 {
         let mut palette_bits = min_bits + extra;
         while idx < n {
             bits += palette_bits;
-            let range = 256 - rest[k] as i32 - 1;
+            let range = range_max - rest[k] as i32 - 1;
             let cl = if range < 2 {
                 0
             } else {
@@ -388,8 +453,8 @@ fn map_bits_with(color: &[[[f32; 8]; 5]; 7], map: &[u8], w: usize, ow: usize, oh
 
 /// A block's luma values: how many of each, and the values present in increasing order.
 pub(crate) struct Hist {
-    count: [u32; 256],
-    vals: [u8; 256],
+    count: [u32; 1024],
+    vals: [u16; 1024],
     n: usize,
     /// the samples that are exactly the gate's 8 values
     exact8: u32,
@@ -397,9 +462,9 @@ pub(crate) struct Hist {
 
 /// k-means of the block's values into at most `k` colours (strictly increasing into `out`);
 /// returns how many.
-fn cluster(h: &Hist, k: usize, out: &mut [u8; 8]) -> usize {
+fn cluster(h: &Hist, k: usize, max_val: f64, out: &mut [u16; 8]) -> usize {
     let vals = &h.vals[..h.n];
-    let cnt = |v: u8| h.count[v as usize];
+    let cnt = |v: u16| h.count[v as usize];
     let mut c = [0f64; 8];
     // seeds: the likeliest value, then each next the value with the most weight times squared
     // distance to the seeds so far
@@ -412,7 +477,7 @@ fn cluster(h: &Hist, k: usize, out: &mut [u8; 8]) -> usize {
     c[0] = best as f64;
     let mut n = 1;
     while n < k {
-        let (mut bv, mut bs) = (0u8, 0f64);
+        let (mut bv, mut bs) = (0u16, 0f64);
         for &v in vals {
             let d = c[..n].iter().map(|&x| (v as f64 - x).abs()).fold(f64::MAX, f64::min);
             let s = cnt(v) as f64 * d * d;
@@ -452,7 +517,7 @@ fn cluster(h: &Hist, k: usize, out: &mut [u8; 8]) -> usize {
     c[..n].sort_by(|a, b| a.total_cmp(b));
     let mut m = 0;
     for &x in &c[..n] {
-        let v = x.clamp(0.0, 255.0) as u8;
+        let v = x.clamp(0.0, max_val) as u16;
         if m == 0 || out[m - 1] != v {
             out[m] = v;
             m += 1;
@@ -462,7 +527,7 @@ fn cluster(h: &Hist, k: usize, out: &mut [u8; 8]) -> usize {
 }
 
 /// Decides one unit's blocks (in decode order).
-pub(crate) fn decide_unit(cx: &Ctx, sc: &mut PalScratch, u: &mut Unit) {
+pub(crate) fn decide_unit<P: PalSample>(cx: &Ctx<'_, P>, sc: &mut PalScratch, u: &mut Unit) {
     let (gw, gh) = ((u.c1 - u.c0) as usize, cx.sb_mi as usize);
     sc.grid.clear();
     sc.grid.resize(gw * gh, NONE);
@@ -491,32 +556,35 @@ pub(crate) fn decide_unit(cx: &Ctx, sc: &mut PalScratch, u: &mut Unit) {
 
 /// A block's luma source past the gate (not flat; most samples near at most 8 values): its
 /// values.
-fn gate(s: &[u8], ss: usize, w: usize, h: usize) -> Option<Hist> {
+fn gate<P: Sample>(s: &[P], ss: usize, w: usize, h: usize) -> Option<Hist> {
+    let levels = 1usize << P::BD;
+    let max_val = P::MAX as usize;
+    let rad = 2usize << P::SHIFT;
     let mut g = Hist {
-        count: [0; 256],
-        vals: [0; 256],
+        count: [0; 1024],
+        vals: [0; 1024],
         n: 0,
         exact8: 0,
     };
     for i in 0..h {
         for &v in &s[i * ss..][..w] {
-            g.count[v as usize] += 1;
+            g.count[(v.to_i32() as usize).min(max_val)] += 1;
         }
     }
-    for v in 0..256 {
+    for v in 0..levels {
         if g.count[v] != 0 {
-            g.vals[g.n] = v as u8;
+            g.vals[g.n] = v as u16;
             g.n += 1;
         }
     }
     if g.n < 2 {
         return None;
     }
-    // the 8 likeliest values' ±2 neighbourhoods
-    let mut taken = [false; 256];
+    // the 8 likeliest values' ±(2 << SHIFT) neighbourhoods
+    let mut taken = [false; 1024];
     let mut covered = 0u32;
     for _ in 0..8 {
-        let mut best: Option<(u32, u8)> = None;
+        let mut best: Option<(u32, u16)> = None;
         for &v in &g.vals[..g.n] {
             let c = g.count[v as usize];
             if !taken[v as usize] && best.is_none_or(|(bc, _)| c > bc) {
@@ -526,7 +594,7 @@ fn gate(s: &[u8], ss: usize, w: usize, h: usize) -> Option<Hist> {
         let Some((_, v)) = best else { break };
         let v = v as usize;
         g.exact8 += g.count[v];
-        for t in v.saturating_sub(2)..=(v + 2).min(255) {
+        for t in v.saturating_sub(rad)..=(v + rad).min(max_val) {
             if !taken[t] {
                 taken[t] = true;
                 covered += g.count[t];
@@ -566,14 +634,14 @@ fn neighbours(sc: &PalScratch, u: &Unit, r: i32, c: i32) -> Nb {
 
 /// The colour cache (get_palette_cache): the above (inside the same 64 rows) and left blocks'
 /// colours, merged.
-fn cache_of(u: &Unit, nb: &Nb, r: i32) -> ([u8; 16], usize) {
+fn cache_of(u: &Unit, nb: &Nb, r: i32) -> ([u16; 16], usize) {
     cache_of_plane(u, nb, r, 0)
 }
 
 /// [`cache_of`] for plane type `uv` (0 luma, 1 the U colours).
-fn cache_of_plane(u: &Unit, nb: &Nb, r: i32, uv: usize) -> ([u8; 16], usize) {
-    let (mut cache, mut cn) = ([0u8; 16], 0usize);
-    let colors = |j: u32| -> &[u8] {
+fn cache_of_plane(u: &Unit, nb: &Nb, r: i32, uv: usize) -> ([u16; 16], usize) {
+    let (mut cache, mut cn) = ([0u16; 16], 0usize);
+    let colors = |j: u32| -> &[u16] {
         if j == NONE {
             return &[];
         }
@@ -583,7 +651,7 @@ fn cache_of_plane(u: &Unit, nb: &Nb, r: i32, uv: usize) -> ([u8; 16], usize) {
     let a = if (r * 4) % 64 != 0 { colors(nb.above) } else { &[] };
     let l = colors(nb.left);
     let (mut i, mut j) = (0, 0);
-    let mut put = |v: u8| {
+    let mut put = |v: u16| {
         if cn == 0 || cache[cn - 1] != v {
             cache[cn] = v;
             cn += 1;
@@ -607,7 +675,7 @@ fn cache_of_plane(u: &Unit, nb: &Nb, r: i32, uv: usize) -> ([u8; 16], usize) {
 }
 
 /// The bits of luma mode `m` (angle delta `d`) and of chroma mode `uv` after it.
-fn mode_bits(cx: &Ctx, u: &Unit, nb: &Nb, bs: i32, chroma: bool, m: i32, d: i32, uv: u8) -> f32 {
+fn mode_bits<P: PalSample>(cx: &Ctx<'_, P>, u: &Unit, nb: &Nb, bs: i32, chroma: bool, m: i32, d: i32, uv: u8) -> f32 {
     let costs = cx.costs;
     let mode_of = |j: u32| {
         if j == NONE || u.inter.get(j as usize).is_some_and(|i| i.is_inter != 0) {
@@ -637,40 +705,40 @@ fn mode_bits(cx: &Ctx, u: &Unit, nb: &Nb, bs: i32, chroma: bool, m: i32, d: i32,
 }
 
 /// The quantizers and λ of a block.
-fn quant(cx: &Ctx, b: &Block) -> (i32, i32, f64) {
+fn quant<P: PalSample>(cx: &Ctx<'_, P>, b: &Block) -> (i32, i32, f64) {
     let q = cx.qindex.unwrap_or(b.sb_qindex as i32);
-    let (dc_q, ac_q) = (crate::dsp::dc_q(q), crate::dsp::ac_q(q));
+    let (dc_q, ac_q) = (crate::dsp::dc_q_bd(q, P::BD), crate::dsp::ac_q_bd(q, P::BD));
     (dc_q, ac_q, 0.12 * (ac_q as f64 / 8.0) * (ac_q as f64 / 8.0))
 }
 
 /// The best palette of a block (`bs` at 4x4 (r, c)) under `bound`: its J, colours and how many,
 /// with its map in `sc.best_map`; None if none is under it. `fixed`: the bits every palette of it
 /// codes besides its size, colours and map.
-fn best_palette(
-    cx: &Ctx,
+fn best_palette<P: PalSample>(
+    cx: &Ctx<'_, P>,
     sc: &mut PalScratch,
     bs: i32,
     r: i32,
     c: i32,
     g: &Hist,
     fixed: f32,
-    cache: &[u8],
+    cache: &[u16],
     (dc_q, ac_q, lambda): (i32, i32, f64),
     bound: f64,
-) -> Option<(f64, usize, [u8; 8])> {
+) -> Option<(f64, usize, [u16; 8])> {
     let (w, h) = (4 * bw4(bs) as usize, 4 * bh4(bs) as usize);
     let ss = cx.src.stride[0];
     let s = cx.src.at(0, c as usize * 4, r as usize * 4);
     let tx_sz = Max_Tx_Size_Rect[bs as usize] as i32;
     let bctx = (Mi_Width_Log2[bs as usize] + Mi_Height_Log2[bs as usize] - 2) as usize;
     let d = map_dims(bs, r, c, cx.mi_rows, cx.mi_cols, false, cx.ss);
-    let mut best: Option<(f64, usize, [u8; 8])> = None;
+    let mut best: Option<(f64, usize, [u16; 8])> = None;
     let mut best_j = bound;
-    let mut colors = [0u8; 8];
-    let mut lut = [0u8; 256];
+    let mut colors = [0u16; 8];
+    let mut lut = [0u8; 1024];
     let mut last_n = 0;
     for kk in 2..=8usize.min(g.n) {
-        let n = cluster(g, kk, &mut colors);
+        let n = cluster(g, kk, P::MAX as f64, &mut colors);
         if n < 2 || n == last_n {
             continue;
         }
@@ -684,25 +752,30 @@ fn best_palette(
             lut[v as usize] = j as u8;
         }
         // the map: the on-screen part from the source, repeated past it as the decoder does
+        let max_val = P::MAX as usize;
         for yy in 0..h {
             let sy = yy.min(d.oh - 1);
             for xx in 0..w {
                 let sx = xx.min(d.ow - 1);
-                sc.map[yy * w + xx] = lut[s[sy * ss + sx] as usize];
+                sc.map[yy * w + xx] = lut[(s[sy * ss + sx].to_i32() as usize).min(max_val)];
             }
         }
         let side = fixed
             + cx.costs.size_y[bctx][n - 2]
-            + color_bits(cache, &colors[..n])
+            + color_bits(cache, &colors[..n], P::BD)
             + map_bits(cx.costs, &sc.map, w, d.ow, d.oh, n);
         // (the side bits grow with the colours: more can't do better)
         if lambda * side as f64 >= best_j {
             break;
         }
-        for (p, &m) in sc.pred[..w * h].iter_mut().zip(&sc.map[..w * h]) {
-            *p = colors[m as usize];
+        {
+            let (pred, map) = P::pred_and_map(sc);
+            for (p, &m) in pred[..w * h].iter_mut().zip(&map[..w * h]) {
+                *p = P::from_i32(colors[m as usize] as i32);
+            }
         }
-        let jp = cx.hook.intra_luma_j(&mut sc.q, tx_sz, &sc.pred, w, s, ss, dc_q, ac_q) + lambda * side as f64;
+        let (q, pred) = P::q_and_pred(sc);
+        let jp = cx.hook.intra_luma_j(q, tx_sz, pred, w, s, ss, dc_q, ac_q) + lambda * side as f64;
         if jp < best_j {
             best_j = jp;
             best = Some((jp, n, colors));
@@ -714,7 +787,7 @@ fn best_palette(
 
 /// Decides block `k`: its own mode, or a palette (its map into the unit's map at `at`, which is
 /// the record's `map_off`).
-fn decide_block(cx: &Ctx, sc: &mut PalScratch, u: &mut Unit, k: usize, map_off: u32, at: usize) {
+fn decide_block<P: PalSample>(cx: &Ctx<'_, P>, sc: &mut PalScratch, u: &mut Unit, k: usize, map_off: u32, at: usize) {
     let b = u.blocks[k];
     let (bs, r, c) = (b.bsize as i32, b.mi_row as i32, b.mi_col as i32);
     let (w, h) = (4 * bw4(bs) as usize, 4 * bh4(bs) as usize);
@@ -755,10 +828,10 @@ fn decide_block(cx: &Ctx, sc: &mut PalScratch, u: &mut Unit, k: usize, map_off: 
     if uv_dc {
         intra_bits += costs.has_uv[0][0];
     }
-    {
-        let (mut ea, mut el): (Edge, Edge) = ([0; EDGE_LEN], [0; EDGE_LEN]);
+    let j_intra = {
+        let (mut ea, mut el): (EdgeS<P>, EdgeS<P>) = ([P::default(); EDGE_LEN], [P::default(); EDGE_LEN]);
         let (have_left, have_above) = (nb.avail_l, nb.avail_u);
-        build_edges(
+        build_edges_sample(
             cx.src.p[0],
             ss,
             x as i32,
@@ -774,7 +847,8 @@ fn decide_block(cx: &Ctx, sc: &mut PalScratch, u: &mut Unit, k: usize, map_off: 
             &mut ea,
             &mut el,
         );
-        predict_intra(
+        let (q, pred) = P::q_and_pred(sc);
+        predict_intra_sample(
             b.y_mode as i32,
             b.angle_delta_y as i32,
             have_left,
@@ -783,11 +857,11 @@ fn decide_block(cx: &Ctx, sc: &mut PalScratch, u: &mut Unit, k: usize, map_off: 
             lh,
             &ea,
             &el,
-            &mut sc.pred,
+            pred,
             w,
         );
-    }
-    let j_intra = cx.hook.intra_luma_j(&mut sc.q, tx_sz, &sc.pred, w, s, ss, qs.0, qs.1) + lambda * intra_bits as f64;
+        cx.hook.intra_luma_j(q, tx_sz, pred, w, s, ss, qs.0, qs.1) + lambda * intra_bits as f64
+    };
     let j_intra = if cx.ss == 0 && g.exact8 as f64 * 100.0 >= SCREEN_COVER * (w * h) as f64 {
         j_intra * SCREEN_BIAS_Y
     } else {
@@ -823,7 +897,8 @@ fn decide_block(cx: &Ctx, sc: &mut PalScratch, u: &mut Unit, k: usize, map_off: 
 
 /// The bits of the U colours of a chroma palette as palette_colors codes them (the writer's order:
 /// cache flags, a literal, then deltas; `colors` non-decreasing, deltas from 0).
-fn u_color_bits(cache: &[u8], colors: &[u8]) -> f32 {
+fn u_color_bits(cache: &[u16], colors: &[u16], bd: i32) -> f32 {
+    let range_max = 1i32 << bd;
     let n = colors.len();
     let mut used = [false; 8];
     for &cv in cache {
@@ -831,7 +906,7 @@ fn u_color_bits(cache: &[u8], colors: &[u8]) -> f32 {
             used[k] = true;
         }
     }
-    let (mut rest, mut nrest) = ([0u8; 8], 0);
+    let (mut rest, mut nrest) = ([0u16; 8], 0);
     for k in 0..n {
         if !used[k] {
             rest[nrest] = colors[k];
@@ -850,19 +925,19 @@ fn u_color_bits(cache: &[u8], colors: &[u8]) -> f32 {
     }
     let mut k = 0;
     if idx < n {
-        bits += 8;
+        bits += bd;
         idx += 1;
         k += 1;
     }
     if idx < n {
-        let min_bits = 5;
+        let min_bits = bd - 3;
         let max_delta = (1..nrest).map(|i| (rest[i] - rest[i - 1]) as u32).max().unwrap_or(0);
         let extra = ((32 - max_delta.leading_zeros() as i32) - min_bits).clamp(0, 3);
         bits += 2;
         let mut palette_bits = min_bits + extra;
         while idx < n {
             bits += palette_bits;
-            let range = 256 - rest[k.min(nrest - 1)] as i32;
+            let range = range_max - rest[k.min(nrest - 1)] as i32;
             let cl = if range < 2 {
                 0
             } else {
@@ -878,33 +953,36 @@ fn u_color_bits(cache: &[u8], colors: &[u8]) -> f32 {
 
 /// The bits of the V colours as palette_colors_v codes them: deltas (wrapping) or literals,
 /// whichever is shorter, and the flag that says which.
-fn v_color_bits(colors: &[u8]) -> f32 {
+fn v_color_bits(colors: &[u16], bd: i32) -> f32 {
+    let range_max = 1i32 << bd;
+    let half = 1i32 << (bd - 1);
+    let min_bits = bd - 4;
     let n = colors.len();
     let mut deltas = [0i32; 8];
     for i in 1..n {
         let mut d = colors[i] as i32 - colors[i - 1] as i32;
-        if d > 128 {
-            d -= 256;
-        } else if d < -128 {
-            d += 256;
+        if d > half {
+            d -= range_max;
+        } else if d < -half {
+            d += range_max;
         }
         deltas[i] = d;
     }
     let max = deltas[1..n].iter().map(|d| d.unsigned_abs()).max().unwrap_or(0);
-    let bits = (32 - max.leading_zeros() as i32).max(4);
-    let literal = 8 * n as i32;
-    let cost = if bits <= 7 {
-        (2 + 8 + deltas[1..n].iter().map(|&d| bits + (d != 0) as i32).sum::<i32>()).min(literal)
+    let bits = (32 - max.leading_zeros() as i32).max(min_bits);
+    let literal = bd * n as i32;
+    let cost = if bits <= min_bits + 3 {
+        (2 + bd + deltas[1..n].iter().map(|&d| bits + (d != 0) as i32).sum::<i32>()).min(literal)
     } else {
         literal
     };
     (1 + cost) as f32
 }
 
-/// 2-D k-means of the block's (U, V) pairs (`keys` U << 8 | V, distinct, with their counts) into at
-/// most `k` colours, sorted by U then V into `out`; returns how many.
-fn cluster_uv(keys: &[u16], cnt: &[u32], k: usize, out: &mut [(u8, u8); 8]) -> usize {
-    let at = |i: usize| ((keys[i] >> 8) as f64, (keys[i] & 0xFF) as f64);
+/// 2-D k-means of the block's (U, V) pairs (`keys` U << 16 | V, distinct, with their counts) into
+/// at most `k` colours, sorted by U then V into `out`; returns how many.
+fn cluster_uv(keys: &[u32], cnt: &[u32], k: usize, max_val: f64, out: &mut [(u16, u16); 8]) -> usize {
+    let at = |i: usize| ((keys[i] >> 16) as f64, (keys[i] & 0xFFFF) as f64);
     let d2 = |a: (f64, f64), b: (f64, f64)| (a.0 - b.0) * (a.0 - b.0) + (a.1 - b.1) * (a.1 - b.1);
     let mut c = [(0f64, 0f64); 8];
     let mut best = 0;
@@ -956,9 +1034,9 @@ fn cluster_uv(keys: &[u16], cnt: &[u32], k: usize, out: &mut [(u8, u8); 8]) -> u
             break;
         }
     }
-    let mut v: [(u8, u8); 8] = [(0, 0); 8];
+    let mut v: [(u16, u16); 8] = [(0, 0); 8];
     for i in 0..n {
-        v[i] = (c[i].0.clamp(0.0, 255.0) as u8, c[i].1.clamp(0.0, 255.0) as u8);
+        v[i] = (c[i].0.clamp(0.0, max_val) as u16, c[i].1.clamp(0.0, max_val) as u16);
     }
     v[..n].sort_unstable();
     let mut m = 0;
@@ -976,7 +1054,7 @@ fn cluster_uv(keys: &[u16], cnt: &[u32], k: usize, out: &mut [(u8, u8); 8]) -> u
 /// each plane's residual through the closed loop's quantizer, the symbols' bits from the default
 /// CDFs. Blocks up to 32x32 (one chroma tx block), after the luma decision (its palette is the
 /// context of has_palette_uv's).
-fn decide_uv(cx: &Ctx, sc: &mut PalScratch, u: &mut Unit, k: usize, map_off: u32, at: usize) {
+fn decide_uv<P: PalSample>(cx: &Ctx<'_, P>, sc: &mut PalScratch, u: &mut Unit, k: usize, map_off: u32, at: usize) {
     let b = u.blocks[k];
     let (bs, r, c) = (b.bsize as i32, b.mi_row as i32, b.mi_col as i32);
     let (w, h) = (4 * bw4(bs) as usize, 4 * bh4(bs) as usize);
@@ -993,7 +1071,7 @@ fn decide_uv(cx: &Ctx, sc: &mut PalScratch, u: &mut Unit, k: usize, map_off: u32
     for i in 0..h {
         for j in 0..w {
             sc.pairs
-                .push((sp[0][i * st[0] + j] as u16) << 8 | sp[1][i * st[1] + j] as u16);
+                .push((sp[0][i * st[0] + j].to_i32() as u32) << 16 | sp[1][i * st[1] + j].to_i32() as u32);
         }
     }
     sc.pairs.sort_unstable();
@@ -1013,8 +1091,9 @@ fn decide_uv(cx: &Ctx, sc: &mut PalScratch, u: &mut Unit, k: usize, map_off: u32
     if m < 2 {
         return;
     }
-    // the gate: most samples within ±2 (both ways) of the 8 likeliest pairs
-    let mut top = [u16::MAX; 8];
+    // the gate: most samples within ±(2 << SHIFT) (both ways) of the 8 likeliest pairs
+    let rad = 2i32 << P::SHIFT;
+    let mut top = [u32::MAX; 8];
     for t in 0..8.min(m) {
         let mut bi = usize::MAX;
         for i in 0..m {
@@ -1024,11 +1103,11 @@ fn decide_uv(cx: &Ctx, sc: &mut PalScratch, u: &mut Unit, k: usize, map_off: u32
         }
         top[t] = sc.pairs[bi];
     }
-    let near = |a: u16, b: u16| {
-        ((a >> 8) as i32 - (b >> 8) as i32).abs() <= 2 && ((a & 0xFF) as i32 - (b & 0xFF) as i32).abs() <= 2
+    let near = |a: u32, b: u32| {
+        ((a >> 16) as i32 - (b >> 16) as i32).abs() <= rad && ((a & 0xFFFF) as i32 - (b & 0xFFFF) as i32).abs() <= rad
     };
     let covered: u32 = (0..m)
-        .filter(|&i| top.iter().any(|&t| t != u16::MAX && near(sc.pairs[i], t)))
+        .filter(|&i| top.iter().any(|&t| t != u32::MAX && near(sc.pairs[i], t)))
         .map(|i| sc.pair_n[i])
         .sum();
     if covered * 100 < GATE_COVER * (w * h) as u32 {
@@ -1090,7 +1169,7 @@ fn decide_uv(cx: &Ctx, sc: &mut PalScratch, u: &mut Unit, k: usize, map_off: u32
         let mut sum = 0i64;
         for i in 0..h {
             for j in 0..w {
-                sum += (s0[i * ls + j] as i64) << 3;
+                sum += (s0[i * ls + j].to_i32() as i64) << 3;
             }
         }
         let n = (w * h) as i64;
@@ -1099,8 +1178,8 @@ fn decide_uv(cx: &Ctx, sc: &mut PalScratch, u: &mut Unit, k: usize, map_off: u32
     let ty = chroma_tx_type(tx_sz, uvm, false);
     let mut j_cur = lambda * cur_bits as f64;
     for pl in 0..2 {
-        let (mut ea, mut el): (Edge, Edge) = ([0; EDGE_LEN], [0; EDGE_LEN]);
-        build_edges(
+        let (mut ea, mut el): (EdgeS<P>, EdgeS<P>) = ([P::default(); EDGE_LEN], [P::default(); EDGE_LEN]);
+        build_edges_sample(
             cx.src.p[pl + 1],
             st[pl],
             x as i32,
@@ -1116,8 +1195,8 @@ fn decide_uv(cx: &Ctx, sc: &mut PalScratch, u: &mut Unit, k: usize, map_off: u32
             &mut ea,
             &mut el,
         );
-        let pred = &mut sc.pred_uv[pl];
-        predict_intra(
+        let (q, pred) = P::q_and_pred_uv(sc, pl);
+        predict_intra_sample(
             if cfl { DC_PRED } else { uvm },
             if cfl { 0 } else { b.angle_delta_uv as i32 },
             nb.avail_l,
@@ -1134,17 +1213,17 @@ fn decide_uv(cx: &Ctx, sc: &mut PalScratch, u: &mut Unit, k: usize, map_off: u32
             let (s0, ls) = (cx.src.at(0, x, y), cx.src.stride[0]);
             for i in 0..h {
                 for j in 0..w {
-                    let l = ((s0[i * ls + j] as i32) << 3) - l_avg;
-                    let v = pred[i * w + j] as i32 + round2signed(alpha * l, 6);
-                    pred[i * w + j] = v.clamp(0, 255) as u8;
+                    let l = (s0[i * ls + j].to_i32() << 3) - l_avg;
+                    let v = pred[i * w + j].to_i32() + round2signed(alpha * l, 6);
+                    pred[i * w + j] = P::clip(v);
                 }
             }
         }
         j_cur += cx.hook.intra_chroma_j(
-            &mut sc.q,
+            q,
             tx_sz,
             ty,
-            &sc.pred_uv[pl],
+            pred,
             w,
             sp[pl],
             st[pl],
@@ -1169,17 +1248,17 @@ fn decide_uv(cx: &Ctx, sc: &mut PalScratch, u: &mut Unit, k: usize, map_off: u32
     }
     let (cache, cn) = cache_of_plane(u, &nb, r, 1);
     let d = map_dims(bs, r, c, cx.mi_rows, cx.mi_cols, true, 0);
-    let mut best: Option<(usize, [(u8, u8); 8])> = None;
+    let mut best: Option<(usize, [(u16, u16); 8])> = None;
     let mut best_j = j_cur;
-    let mut cols = [(0u8, 0u8); 8];
+    let mut cols = [(0u16, 0u16); 8];
     let mut last_n = 0;
     for kk in 2..=8usize.min(m) {
-        let n = cluster_uv(&sc.pairs, &sc.pair_n, kk, &mut cols);
+        let n = cluster_uv(&sc.pairs, &sc.pair_n, kk, P::MAX as f64, &mut cols);
         if n < 2 || n == last_n {
             continue;
         }
         last_n = n;
-        let (mut us, mut vs) = ([0u8; 8], [0u8; 8]);
+        let (mut us, mut vs) = ([0u16; 8], [0u16; 8]);
         for i in 0..n {
             (us[i], vs[i]) = cols[i];
         }
@@ -1188,7 +1267,7 @@ fn decide_uv(cx: &Ctx, sc: &mut PalScratch, u: &mut Unit, k: usize, map_off: u32
             let sy = yy.min(d.oh - 1);
             for xx in 0..w {
                 let sx = xx.min(d.ow - 1);
-                let (pu, pv) = (sp[0][sy * st[0] + sx] as i32, sp[1][sy * st[1] + sx] as i32);
+                let (pu, pv) = (sp[0][sy * st[0] + sx].to_i32(), sp[1][sy * st[1] + sx].to_i32());
                 let mut bj = 0;
                 let mut bd = i32::MAX;
                 for (q, &(cu, cv)) in cols[..n].iter().enumerate() {
@@ -1202,8 +1281,8 @@ fn decide_uv(cx: &Ctx, sc: &mut PalScratch, u: &mut Unit, k: usize, map_off: u32
         }
         let side = fixed
             + costs.size_uv[bctx][n - 2]
-            + u_color_bits(&cache[..cn], &us[..n])
-            + v_color_bits(&vs[..n])
+            + u_color_bits(&cache[..cn], &us[..n], P::BD)
+            + v_color_bits(&vs[..n], P::BD)
             + map_bits_with(&costs.color_uv, &sc.map, w, d.ow, d.oh, n);
         if lambda * side as f64 >= best_j {
             break;
@@ -1211,14 +1290,18 @@ fn decide_uv(cx: &Ctx, sc: &mut PalScratch, u: &mut Unit, k: usize, map_off: u32
         let mut jp = lambda * side as f64;
         for pl in 0..2 {
             let colors = if pl == 0 { &us } else { &vs };
-            for (p, &mi) in sc.pred_uv[pl][..w * h].iter_mut().zip(&sc.map[..w * h]) {
-                *p = colors[mi as usize];
+            {
+                let (pred, map) = P::pred_uv_and_map(sc, pl);
+                for (p, &mi) in pred[..w * h].iter_mut().zip(&map[..w * h]) {
+                    *p = P::from_i32(colors[mi as usize] as i32);
+                }
             }
+            let (q, pred) = P::q_and_pred_uv(sc, pl);
             jp += cx.hook.intra_chroma_j(
-                &mut sc.q,
+                q,
                 tx_sz,
                 DCT_DCT,
-                &sc.pred_uv[pl],
+                pred,
                 w,
                 sp[pl],
                 st[pl],
@@ -1256,19 +1339,30 @@ mod tests {
     #[test]
     fn cluster_values() {
         let mut h = Hist {
-            count: [0; 256],
-            vals: [0; 256],
+            count: [0; 1024],
+            vals: [0; 1024],
             n: 3,
             exact8: 0,
         };
         (h.count[10], h.count[90], h.count[200]) = (30, 14, 20);
         h.vals[..3].copy_from_slice(&[10, 90, 200]);
-        let mut out = [0u8; 8];
-        assert_eq!(cluster(&h, 3, &mut out), 3);
+        let mut out = [0u16; 8];
+        assert_eq!(cluster(&h, 3, 255.0, &mut out), 3);
         assert_eq!(&out[..3], &[10, 90, 200]);
-        assert_eq!(cluster(&h, 8, &mut out), 3);
-        assert_eq!(cluster(&h, 2, &mut out), 2);
+        assert_eq!(cluster(&h, 8, 255.0, &mut out), 3);
+        assert_eq!(cluster(&h, 2, 255.0, &mut out), 2);
         assert_eq!(out[1], 200);
+        // 10-bit values > 255
+        let mut h10 = Hist {
+            count: [0; 1024],
+            vals: [0; 1024],
+            n: 3,
+            exact8: 0,
+        };
+        (h10.count[40], h10.count[512], h10.count[980]) = (30, 14, 20);
+        h10.vals[..3].copy_from_slice(&[40, 512, 980]);
+        assert_eq!(cluster(&h10, 3, 1023.0, &mut out), 3);
+        assert_eq!(&out[..3], &[40, 512, 980]);
     }
 
     /// The context and rank shortcut gives get_palette_color_context's, on random maps of every
@@ -1306,36 +1400,53 @@ mod tests {
     /// 2-D k-means finds a few exact (U, V) pairs exactly, sorted by U then V.
     #[test]
     fn cluster_pairs() {
-        let keys = [10u16 << 8 | 200, 10 << 8 | 30, 90 << 8 | 90];
+        let keys = [10u32 << 16 | 200, 10 << 16 | 30, 90 << 16 | 90];
         let cnt = [20u32, 30, 14];
-        let mut sorted: Vec<(u16, u32)> = keys.iter().copied().zip(cnt).collect();
+        let mut sorted: Vec<(u32, u32)> = keys.iter().copied().zip(cnt).collect();
         sorted.sort();
-        let (k, c): (Vec<u16>, Vec<u32>) = sorted.into_iter().unzip();
-        let mut out = [(0u8, 0u8); 8];
-        assert_eq!(cluster_uv(&k, &c, 3, &mut out), 3);
+        let (k, c): (Vec<u32>, Vec<u32>) = sorted.into_iter().unzip();
+        let mut out = [(0u16, 0u16); 8];
+        assert_eq!(cluster_uv(&k, &c, 3, 255.0, &mut out), 3);
         assert_eq!(&out[..3], &[(10, 30), (10, 200), (90, 90)]);
-        assert_eq!(cluster_uv(&k, &c, 8, &mut out), 3);
+        assert_eq!(cluster_uv(&k, &c, 8, 255.0, &mut out), 3);
+        // 10-bit (U, V) pairs > 255
+        let keys10 = [500u32 << 16 | 900, 500 << 16 | 120, 1000 << 16 | 1023];
+        let mut s10: Vec<(u32, u32)> = keys10.iter().copied().zip(cnt).collect();
+        s10.sort();
+        let (k10, c10): (Vec<u32>, Vec<u32>) = s10.into_iter().unzip();
+        assert_eq!(cluster_uv(&k10, &c10, 3, 1023.0, &mut out), 3);
+        assert_eq!(&out[..3], &[(500, 120), (500, 900), (1000, 1023)]);
     }
 
     /// The V colours' bits: deltas where shorter than literals, with their flag.
     #[test]
     fn v_colour_bits() {
         // a delta of 2 in 4 bits, its sign: 1 + 2 + 8 + 5 against 1 + 16
-        assert_eq!(v_color_bits(&[10, 12]), 16.0);
+        assert_eq!(v_color_bits(&[10, 12], 8), 16.0);
         // a delta of -56 takes 6 bits: literals
-        assert_eq!(v_color_bits(&[0, 200]), 17.0);
+        assert_eq!(v_color_bits(&[0, 200], 8), 17.0);
         // U's colours, non-decreasing: a literal and a zero delta (5 bits)
-        assert_eq!(u_color_bits(&[], &[40, 40]), 15.0);
+        assert_eq!(u_color_bits(&[], &[40, 40], 8), 15.0);
+        // 10-bit V: delta of 8 in 6 bits (min_bits = 6): 1 + (2 + 10 + 7) = 20 vs 1 + 20 literals -> 20
+        assert_eq!(v_color_bits(&[500, 508], 10), 20.0);
+        // 10-bit V: large delta (400 -> 9 bits): 1 + 20 literals = 21
+        assert_eq!(v_color_bits(&[100, 500], 10), 21.0);
+        // 10-bit U: literal (10) + 2 + delta (min_bits = 7) = 19
+        assert_eq!(u_color_bits(&[], &[400, 400], 10), 19.0);
     }
 
     /// The colours' bits: a literal, then deltas; cached colours a bit each.
     #[test]
     fn colour_bits() {
         // two colours: the cache is empty, 8 + 2 + the first delta's 5 bits (a delta below 32)
-        assert_eq!(color_bits(&[], &[10, 20]), 15.0);
+        assert_eq!(color_bits(&[], &[10, 20], 8), 15.0);
         // both cached: one flag each
-        assert_eq!(color_bits(&[10, 20, 30], &[10, 20]), 2.0);
+        assert_eq!(color_bits(&[10, 20, 30], &[10, 20], 8), 2.0);
         // one cached: a flag each for the two cache entries tried, then a literal
-        assert_eq!(color_bits(&[10, 30], &[10, 20]), 10.0);
+        assert_eq!(color_bits(&[10, 30], &[10, 20], 8), 10.0);
+        // 10-bit: 10 + 2 + 7 (min_bits = 7 for delta 40 < 128) = 19
+        assert_eq!(color_bits(&[], &[400, 440], 10), 19.0);
+        // 10-bit cached: 1 flag each
+        assert_eq!(color_bits(&[400, 800, 900], &[400, 800], 10), 2.0);
     }
 }

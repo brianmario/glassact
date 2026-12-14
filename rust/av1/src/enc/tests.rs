@@ -62,7 +62,11 @@ mod snapshots {
 
     fn random_fp(rnd: &mut Rng) -> FrameParams {
         let mut b = [0u8; size_of::<FrameParams>()];
-        b.iter_mut().for_each(|x| *x = rnd.next() as u8);
+        // Fill the original 88-byte v2 prefix so the snapshot RNG sequence and zero-default
+        // 10-bit/color fields match the recorded hashes.
+        b[..core::mem::offset_of!(FrameParams, bit_depth)]
+            .iter_mut()
+            .for_each(|x| *x = rnd.next() as u8);
         // SAFETY: FrameParams is repr(C) of integers only; any bit pattern is valid.
         unsafe { core::mem::transmute(b) }
     }
@@ -285,4 +289,28 @@ fn pf_frame_marks_444() {
     // a version 1 record is 4:2:0 whatever its chroma_format
     fp.version = 1;
     assert_eq!(pf_frame(&fp, &a).chroma444, 0);
+}
+
+#[test]
+fn pf_frame_marks_10bit() {
+    use crate::types::{DECISIONS_VERSION, FrameParams, GaPfAddrs};
+    let mut fp = FrameParams {
+        version: DECISIONS_VERSION,
+        width: 640,
+        height: 360,
+        ..Default::default()
+    };
+    let a = GaPfAddrs::default();
+    let f = pf_frame(&fp, &a);
+    assert_eq!(f.bit_depth, 0);
+    assert_eq!(&f.as_bytes()[276..280], &[0; 4]);
+    fp.bit_depth = 8;
+    assert_eq!(pf_frame(&fp, &a).bit_depth, 0);
+    fp.bit_depth = 10;
+    let f = pf_frame(&fp, &a);
+    assert_eq!(f.bit_depth, 10);
+    assert_eq!(&f.as_bytes()[276..280], &10i32.to_ne_bytes());
+    // version 1 ignores bit_depth
+    fp.version = 1;
+    assert_eq!(pf_frame(&fp, &a).bit_depth, 0);
 }

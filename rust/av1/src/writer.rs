@@ -252,8 +252,12 @@ pub struct Output {
     /// the reconstruction, `recon_w[p] x recon_h[p]` row-major: cropped (Y w x h, U / V ((w + 1) / 2)
     /// x ((h + 1) / 2); in 4:4:4 w x h too) or, with [`ENC_PREFILTER_RECON`], the padded pre-filter
     /// frame (MiCols * 4 x MiRows * 4, chroma half in 4:2:0). Empty with [`ENC_NO_RECON`] /
-    /// [`ENC_BITSTREAM_ONLY`] and for the chroma planes of monochrome pictures.
+    /// [`ENC_BITSTREAM_ONLY`], for 10-bit pictures (which use [`Output::recon16`]), and for the
+    /// chroma planes of monochrome pictures.
     pub recon: [Vec<u8>; 3],
+    /// 10-bit reconstruction (`bit_depth == 10`), same geometry as [`Output::recon`]; empty for
+    /// 8-bit pictures.
+    pub recon16: [Vec<u16>; 3],
     pub recon_w: [u32; 3],
     pub recon_h: [u32; 3],
     pub seq_level_idx: u32,
@@ -280,6 +284,7 @@ impl Output {
             obu,
             avif,
             recon,
+            recon16,
             recon_w,
             recon_h,
             seq_level_idx,
@@ -294,6 +299,7 @@ impl Output {
         obu.clear();
         avif.clear();
         recon.iter_mut().for_each(Vec::clear);
+        recon16.iter_mut().for_each(Vec::clear);
         (*recon_w, *recon_h) = ([0; 3], [0; 3]);
         (*seq_level_idx, *tile_cols, *tile_rows, *header_bytes) = (0, 0, 0, 0);
         (*tile_bytes, *n_symbols, *n_fixed_txb) = (0, 0, 0);
@@ -326,6 +332,27 @@ impl<'a> RefPicture<'a> {
 /// The 8 reference slots (NUM_REF_FRAMES); an inter frame reads `fp.ref_slot`'s.
 pub type RefSlots<'a> = [Option<RefPicture<'a>>; 8];
 
+/// 10-bit [`RefPicture`]: cropped 10-bit planes (`0..=1023`) at row stride in samples.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RefPicture16<'a> {
+    pub plane: [&'a [u16]; 3],
+    pub stride: [usize; 3],
+    pub cdfs: Option<&'a FrameCdfs>,
+}
+
+impl<'a> RefPicture16<'a> {
+    pub fn from_output(o: &'a Output) -> RefPicture16<'a> {
+        RefPicture16 {
+            plane: [&o.recon16[0], &o.recon16[1], &o.recon16[2]],
+            stride: [o.recon_w[0] as usize, o.recon_w[1] as usize, o.recon_w[2] as usize],
+            cdfs: o.saved_cdfs.as_deref(),
+        }
+    }
+}
+
+/// The 8 reference slots for 10-bit inter frames.
+pub type RefSlots16<'a> = [Option<RefPicture16<'a>>; 8];
+
 /// A tile the caller already has (its blocks unchanged since it was coded): the writer doesn't walk
 /// it and takes its payload as given (an empty payload if `None`). Its blocks' outputs (tx block
 /// eob, reconstruction: zeros in the output) are the caller's to fill.
@@ -343,9 +370,13 @@ pub struct TxbCtx<'a> {
     pub block_idx: u32,
     /// the tx block's exact prediction: sample (i, j) at `recon[i * recon_stride + j]`, i < tx
     /// height, j < tx width (the slice runs on through the tile's reconstruction: other samples
-    /// are not the picture's)
+    /// are not the picture's). Empty for 10-bit pictures (which fill `recon16`).
     pub recon: &'a [u8],
+    /// 10-bit prediction (`bit_depth == 10`); empty for 8-bit pictures.
+    pub recon16: &'a [u16],
     pub recon_stride: usize,
+    /// 8 or 10
+    pub bit_depth: i32,
     /// the block's quantizers of this plane (delta-q applied)
     pub dc_q: i32,
     pub ac_q: i32,

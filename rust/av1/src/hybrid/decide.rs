@@ -4,28 +4,40 @@
 //! contractions ([`fmac`]), so every decision is the C++'s.
 use super::fmac;
 use crate::blockinfo::{cfl_allowed, has_chroma, uv_tx_size};
-use crate::dsp::{EDGE_LEN, Edge, build_edges, is_directional, predict_intra, round2signed};
+use crate::dsp::{
+    EDGE_LEN, EdgeS, Sample, build_edges_sample, is_directional, predict_intra_sample, round2signed,
+};
 use crate::tables::*;
 use crate::types::{Block, Tiles};
 
 /// The source planes padded to whole superblocks by edge replication (`p[pl]`: `height[pl]` rows,
 /// `stride[pl]` apart).
-#[derive(Clone, Debug, Default)]
-pub(crate) struct Src {
+#[derive(Clone, Debug)]
+pub(crate) struct Src<P = u8> {
     pub stride: [usize; 3],
     pub height: [usize; 3],
-    pub p: [Vec<u8>; 3],
+    pub p: [Vec<P>; 3],
 }
 
-impl Src {
+impl<P> Default for Src<P> {
+    fn default() -> Self {
+        Src {
+            stride: [0; 3],
+            height: [0; 3],
+            p: [Vec::new(), Vec::new(), Vec::new()],
+        }
+    }
+}
+
+impl<P> Src<P> {
     /// Plane `pl` from sample (x, y) on.
     #[inline]
-    pub fn at(&self, pl: usize, x: usize, y: usize) -> &[u8] {
+    pub fn at(&self, pl: usize, x: usize, y: usize) -> &[P] {
         &self.p[pl][y * self.stride[pl] + x..]
     }
 
     /// The planes, borrowed.
-    pub fn view(&self) -> SrcView<'_> {
+    pub fn view(&self) -> SrcView<'_, P> {
         SrcView {
             stride: self.stride,
             p: [&self.p[0], &self.p[1], &self.p[2]],
@@ -36,15 +48,15 @@ impl Src {
 /// A source padded as [`pad_source`] pads one (to whole superblocks by edge replication; plane
 /// `pl`'s rows `stride[pl]` apart), borrowed: the encoder's own ([`Src::view`]) or its caller's.
 #[derive(Clone, Copy)]
-pub(crate) struct SrcView<'a> {
+pub(crate) struct SrcView<'a, P = u8> {
     pub stride: [usize; 3],
-    pub p: [&'a [u8]; 3],
+    pub p: [&'a [P]; 3],
 }
 
-impl SrcView<'_> {
+impl<P> SrcView<'_, P> {
     /// Plane `pl` from sample (x, y) on.
     #[inline]
-    pub fn at(&self, pl: usize, x: usize, y: usize) -> &[u8] {
+    pub fn at(&self, pl: usize, x: usize, y: usize) -> &[P] {
         &self.p[pl][y * self.stride[pl] + x..]
     }
 }
@@ -62,15 +74,15 @@ pub(crate) struct Compare<'a> {
 /// `ss` 1, the same in 4:4:4), padded to sb_cols x sb_rows superblocks into `s` (which keeps its
 /// capacity) on `threads` threads. With `cmp`, `s` must hold a picture of the same geometry, and
 /// each tile's coded area is compared with it.
-pub(crate) fn pad_source(
-    planes: [&[u8]; 3],
+pub(crate) fn pad_source<P: Sample>(
+    planes: [&[P]; 3],
     w: usize,
     h: usize,
     ss: usize,
     sb_cols: usize,
     sb_rows: usize,
     nplanes: usize,
-    s: &mut Src,
+    s: &mut Src<P>,
     threads: usize,
     mut cmp: Option<Compare>,
 ) {
@@ -80,11 +92,11 @@ pub(crate) fn pad_source(
         debug_assert!(cmp.is_none() || (s.stride[pl] == stride && s.p[pl].len() == stride * height));
         s.stride[pl] = stride;
         s.height[pl] = height;
-        s.p[pl].resize(stride * height, 0);
+        s.p[pl].resize(stride * height, P::default());
     }
     let threads = threads.max(1);
     // jobs: row ranges of each plane, `threads` per plane
-    let mut jobs: Vec<(usize, usize, &mut [u8])> = Vec::with_capacity(3 * threads);
+    let mut jobs: Vec<(usize, usize, &mut [P])> = Vec::with_capacity(3 * threads);
     for (pl, buf) in s.p.iter_mut().enumerate().take(nplanes) {
         let (stride, height) = (s.stride[pl], s.height[pl]);
         let rows = height.div_ceil(threads);
@@ -95,7 +107,7 @@ pub(crate) fn pad_source(
     let ntiles = cmp.as_ref().map_or(0, |c| c.changed.len());
     let cmpr = cmp.as_ref().map(|c| (c.tiles, c.mi_cols, c.mi_rows));
     let stride = s.stride;
-    let run = |jobs: &mut [(usize, usize, &mut [u8])], changed: &mut [bool]| {
+    let run = |jobs: &mut [(usize, usize, &mut [P])], changed: &mut [bool]| {
         for (pl, y0, buf) in jobs.iter_mut() {
             let pl = *pl;
             let sub = if pl > 0 { ss } else { 0 };
@@ -218,8 +230,8 @@ pub(crate) struct DecOpts {
 
 /// The pre-pass: open loop on source pixels, edges from the source within the tile.
 #[derive(Clone)]
-pub(crate) struct Decider<'a> {
-    pub src: SrcView<'a>,
+pub(crate) struct Decider<'a, P: Sample = u8> {
+    pub src: SrcView<'a, P>,
     pub o: DecOpts,
     pub mi_cols: i32,
     pub mi_rows: i32,
@@ -237,8 +249,16 @@ pub(crate) struct Decider<'a> {
     t: Box<[i32; 64 * 64]>,
 }
 
-impl<'a> Decider<'a> {
-    pub fn new(src: SrcView<'a>, o: DecOpts, mi_cols: i32, mi_rows: i32, mono: bool, step_y: f64, step_c: f64) -> Self {
+impl<'a, P: Sample> Decider<'a, P> {
+    pub fn new(
+        src: SrcView<'a, P>,
+        o: DecOpts,
+        mi_cols: i32,
+        mi_rows: i32,
+        mono: bool,
+        step_y: f64,
+        step_c: f64,
+    ) -> Self {
         Decider {
             src,
             o,
@@ -263,15 +283,15 @@ impl<'a> Decider<'a> {
     }
 
     /// Open-loop prediction of a (1 << lw) x (1 << lh) region at (x, y) of plane pl.
-    fn predict(&self, pl: usize, x: i32, y: i32, lw: i32, lh: i32, mode: i32, delta: i32, dst: &mut [u8]) {
+    fn predict(&self, pl: usize, x: i32, y: i32, lw: i32, lh: i32, mode: i32, delta: i32, dst: &mut [P]) {
         let sub = if pl > 0 { self.ss } else { 0 };
-        let (mut ea, mut el): (Edge, Edge) = ([0; EDGE_LEN], [0; EDGE_LEN]);
+        let (mut ea, mut el): (EdgeS<P>, EdgeS<P>) = ([P::default(); EDGE_LEN], [P::default(); EDGE_LEN]);
         let have_left = x > (self.tx0 >> sub);
         let have_above = y > (self.ty0 >> sub);
         let max_x = ((self.mi_cols * 4) >> sub) - 1;
         let max_y = ((self.mi_rows * 4) >> sub) - 1;
         let s = &self.src;
-        build_edges(
+        build_edges_sample(
             s.p[pl],
             s.stride[pl],
             x,
@@ -287,10 +307,10 @@ impl<'a> Decider<'a> {
             &mut ea,
             &mut el,
         );
-        predict_intra(mode, delta, have_left, have_above, lw, lh, &ea, &el, dst, 1 << lw);
+        predict_intra_sample(mode, delta, have_left, have_above, lw, lh, &ea, &el, dst, 1 << lw);
     }
 
-    fn pred_cost(&mut self, pl: usize, x: i32, y: i32, lw: i32, lh: i32, pred: &[u8], luma: bool) -> f64 {
+    fn pred_cost(&mut self, pl: usize, x: i32, y: i32, lw: i32, lh: i32, pred: &[P], luma: bool) -> f64 {
         let (w, h) = (1usize << lw, 1usize << lh);
         let ss = self.src.stride[pl];
         let s = self.src.at(pl, x as usize, y as usize);
@@ -301,7 +321,7 @@ impl<'a> Decider<'a> {
                 .zip(&s[i * ss..][..w])
                 .zip(&pred[i * w..][..w])
             {
-                *t = s as i32 - p as i32;
+                *t = s.to_i32() - p.to_i32();
             }
         }
         let px = if luma { self.luma } else { self.chroma };
@@ -312,7 +332,7 @@ impl<'a> Decider<'a> {
     pub fn best_luma(&mut self, x: i32, y: i32, bs: i32, b: &mut Block) -> f64 {
         let t = Max_Tx_Size_Rect[bs as usize] as usize;
         let (lw, lh) = (Tx_Width_Log2[t] as i32, Tx_Height_Log2[t] as i32);
-        let mut pred = [0u8; 64 * 64];
+        let mut pred = [P::default(); 64 * 64];
         let mut best = 1e300;
         let mut best_mode = 0;
         let lambda = self.luma.lambda;
@@ -355,7 +375,7 @@ impl<'a> Decider<'a> {
         // chroma block origin: (MiCol >> ss) * 4 (4:2:0's sub-8x8 blocks carry the chroma of the
         // 8x8 area)
         let (cx, cy) = (((x >> 2) >> ss) << 2, ((y >> 2) >> ss) << 2);
-        let mut pred = [[0u8; 32 * 32]; 2];
+        let mut pred = [[P::default(); 32 * 32]; 2];
         let mut best = 1e300;
         let mut best_mode = DC_PRED;
         let lambda = self.chroma.lambda;
@@ -386,7 +406,7 @@ impl<'a> Decider<'a> {
                 for i in 0..h {
                     for j in 0..w {
                         let s = self.src.at(0, (cx as usize + j) * 2, (cy as usize + i) * 2);
-                        let v = (s[0] as i32 + s[1] as i32 + s[s0] as i32 + s[s0 + 1] as i32) << 1;
+                        let v = (s[0].to_i32() + s[1].to_i32() + s[s0].to_i32() + s[s0 + 1].to_i32()) << 1;
                         l[i * w + j] = v;
                         sum += v as i64;
                     }
@@ -395,7 +415,7 @@ impl<'a> Decider<'a> {
                 for i in 0..h {
                     let s = self.src.at(0, cx as usize, cy as usize + i);
                     for j in 0..w {
-                        let v = (s[j] as i32) << 3;
+                        let v = s[j].to_i32() << 3;
                         l[i * w + j] = v;
                         sum += v as i64;
                     }
@@ -414,7 +434,7 @@ impl<'a> Decider<'a> {
                 for i in 0..h {
                     for j in 0..w {
                         let lv = (l[i * w + j] - avg) as f64 / 8.0;
-                        num = fmac((s[i * ss + j] as i32 - p[i * w + j] as i32) as f64, lv, num);
+                        num = fmac((s[i * ss + j].to_i32() - p[i * w + j].to_i32()) as f64, lv, num);
                         den = fmac(lv, lv, den);
                     }
                 }
@@ -426,8 +446,8 @@ impl<'a> Decider<'a> {
                 alpha[pl - 1] = a.clamp(-16, 16);
                 for i in 0..h {
                     for j in 0..w {
-                        let v = p[i * w + j] as i32 + round2signed(alpha[pl - 1] * (l[i * w + j] - avg), 6);
-                        p[i * w + j] = v.clamp(0, 255) as u8;
+                        let v = p[i * w + j].to_i32() + round2signed(alpha[pl - 1] * (l[i * w + j] - avg), 6);
+                        p[i * w + j] = P::clip(v);
                     }
                 }
                 let p = pred[pl - 1];

@@ -23,12 +23,12 @@ impl Rnd {
 }
 
 /// Distinct sorted colours from a small pool (so neighbours share some: the palette cache).
-fn colors(r: &mut Rnd, n: usize, pool: &[u8], distinct: bool) -> [u8; 8] {
-    let mut c = [0u8; 8];
+fn colors(r: &mut Rnd, n: usize, pool: &[u16], max_c: u32, distinct: bool) -> [u16; 8] {
+    let mut c = [0u16; 8];
     let mut k = 0;
     while k < n {
         let v = if r.below(3) == 0 {
-            r.below(256) as u8
+            r.below(max_c) as u16
         } else {
             pool[r.below(pool.len() as u32) as usize]
         };
@@ -64,7 +64,8 @@ pub(crate) fn add_palettes(rec: &mut Record, seed: u64, pct: u32) -> usize {
     rec.fp.allow_screen_content_tools = 1;
     let mono = rec.fp.monochrome != 0;
     let ss = crate::blockinfo::chroma_ss(&rec.fp);
-    let pool: Vec<u8> = (0..6).map(|_| r.below(256) as u8).collect();
+    let max_c = 1u32 << crate::blockinfo::bit_depth(&rec.fp);
+    let pool: Vec<u16> = (0..6).map(|_| r.below(max_c) as u16).collect();
     rec.palette = vec![BlockPalette::default(); rec.blocks.len()];
     rec.palette_map.clear();
     let mut n_pal = 0;
@@ -85,20 +86,20 @@ pub(crate) fn add_palettes(rec: &mut Record, seed: u64, pct: u32) -> usize {
         let (w, h) = ((4 * bw4(bs)) as usize, (4 * bh4(bs)) as usize);
         if luma {
             p.size_y = 2 + r.below(7) as u8;
-            p.colors[0] = colors(&mut r, p.size_y as usize, &pool, true);
+            p.colors[0] = colors(&mut r, p.size_y as usize, &pool, max_c, true);
             (b.y_mode, b.angle_delta_y, b.filter_intra) = (DC_PRED as u8, 0, 0);
             map(&mut r, p.size_y as usize, w, h, &mut rec.palette_map);
         }
         if uv {
             let n = 2 + r.below(7) as usize;
             p.size_uv = n as u8;
-            p.colors[1] = colors(&mut r, n, &pool, false);
+            p.colors[1] = colors(&mut r, n, &pool, max_c, false);
             // V near U half the time (its delta coding), else anything
             for k in 0..n {
                 p.colors[2][k] = if r.below(2) == 0 {
-                    p.colors[1][k].wrapping_add(r.below(9) as u8).wrapping_sub(4)
+                    ((p.colors[1][k] as u32 + r.below(9) + max_c - 4) % max_c) as u16
                 } else {
-                    r.below(256) as u8
+                    r.below(max_c) as u16
                 };
             }
             (b.uv_mode, b.angle_delta_uv, b.cfl_alpha_u, b.cfl_alpha_v) = (DC_PRED as u8, 0, 0, 0);

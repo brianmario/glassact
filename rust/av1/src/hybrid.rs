@@ -39,7 +39,7 @@ mod pf444;
 mod quant;
 mod rdoq;
 
-pub(crate) use intrabc::hash_picture as hash_ibc_picture;
+pub(crate) use intrabc::{hash_picture as hash_ibc_picture, hash_picture_16 as hash_ibc_picture_16};
 #[cfg(test)]
 pub(crate) mod tests;
 mod tx_model;
@@ -53,8 +53,8 @@ use crate::entropy::FrameCdfs;
 use crate::tables::{BLOCK_SIZES, DC_PRED, DCT_DCT};
 use crate::types::*;
 use crate::writer::{
-    Error, Extras, LayoutCounts, NoHook, Output, Record, RefPicture, RefSlots, TileSkip, Writer, layout_counts_ex,
-    tile_layout_ex,
+    Error, Extras, LayoutCounts, NoHook, Output, Record, RecordMut, RefPicture, RefPicture16, RefSlots, RefSlots16,
+    TileSkip, TxbHook, Writer, layout_counts_ex, tile_layout_ex,
 };
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -103,6 +103,150 @@ pub struct Video<'a> {
     /// source, say). A key frame pads its own, which the next one compares tiles with; the
     /// picture after an inter frame keeps no tiles anyway.
     pub padded: Option<[&'a [u8]; 3]>,
+}
+
+/// 10-bit [`Video`]: planes hold `0..=1023` samples in `u16` (strides in samples).
+#[derive(Clone, Copy, Debug)]
+pub struct Video16<'a> {
+    pub fp: FrameParams,
+    pub inter: &'a [BlockInter],
+    pub reference: Option<RefPicture16<'a>>,
+    pub golden: Option<RefPicture16<'a>>,
+    pub padded: Option<[&'a [u16]; 3]>,
+}
+
+trait HybridSample: palette::PalSample + intrabc::IbcSample {
+    type Ref<'a>: Copy + Default;
+    fn src_mut<'a>(src: &'a mut Src<u8>, src16: &'a mut Src<u16>) -> &'a mut Src<Self>;
+    fn out_recon(o: &Output) -> &[Vec<Self>; 3];
+    fn out_recon_mut(o: &mut Output) -> &mut [Vec<Self>; 3];
+    #[allow(clippy::too_many_arguments)]
+    fn encode_into<H: TxbHook>(
+        writer: &mut Writer,
+        rec: RecordMut<'_>,
+        opts: &EncodeOpts,
+        hook: Option<&H>,
+        tile_skip: Option<&[TileSkip<'_>]>,
+        inter_frame: bool,
+        ref_slot: usize,
+        golden_slot: u8,
+        reference: Option<Self::Ref<'_>>,
+        golden: Option<Self::Ref<'_>>,
+        slot_known: u8,
+        cl_cdfs: &FrameCdfs,
+        direct: Option<[&mut [Self]; 3]>,
+        out: &mut Output,
+    ) -> Result<(), Error>;
+}
+
+impl HybridSample for u8 {
+    type Ref<'a> = RefPicture<'a>;
+    #[inline(always)]
+    fn src_mut<'a>(src: &'a mut Src<u8>, _src16: &'a mut Src<u16>) -> &'a mut Src<u8> {
+        src
+    }
+    #[inline(always)]
+    fn out_recon(o: &Output) -> &[Vec<u8>; 3] {
+        &o.recon
+    }
+    #[inline(always)]
+    fn out_recon_mut(o: &mut Output) -> &mut [Vec<u8>; 3] {
+        &mut o.recon
+    }
+    fn encode_into<H: TxbHook>(
+        writer: &mut Writer,
+        rec: RecordMut<'_>,
+        opts: &EncodeOpts,
+        hook: Option<&H>,
+        tile_skip: Option<&[TileSkip<'_>]>,
+        inter_frame: bool,
+        ref_slot: usize,
+        golden_slot: u8,
+        reference: Option<RefPicture<'_>>,
+        golden: Option<RefPicture<'_>>,
+        slot_known: u8,
+        cl_cdfs: &FrameCdfs,
+        direct: Option<[&mut [u8]; 3]>,
+        out: &mut Output,
+    ) -> Result<(), Error> {
+        let mut slots: RefSlots = [None; 8];
+        if inter_frame {
+            slots[ref_slot] = reference.map(|r| RefPicture {
+                cdfs: (slot_known >> ref_slot & 1 != 0).then_some(cl_cdfs),
+                ..r
+            });
+            let g = (golden_slot as usize).wrapping_sub(1) & 7;
+            if golden_slot != 0 && g != ref_slot {
+                slots[g] = golden;
+            }
+        }
+        let extras = Extras {
+            tile_skip,
+            record_syms: false,
+            refs: inter_frame.then_some(&slots),
+            refs16: None,
+        };
+        writer.encode_into(rec, opts, hook, &extras, direct, out)
+    }
+}
+
+impl HybridSample for u16 {
+    type Ref<'a> = RefPicture16<'a>;
+    #[inline(always)]
+    fn src_mut<'a>(_src: &'a mut Src<u8>, src16: &'a mut Src<u16>) -> &'a mut Src<u16> {
+        src16
+    }
+    #[inline(always)]
+    fn out_recon(o: &Output) -> &[Vec<u16>; 3] {
+        &o.recon16
+    }
+    #[inline(always)]
+    fn out_recon_mut(o: &mut Output) -> &mut [Vec<u16>; 3] {
+        &mut o.recon16
+    }
+    fn encode_into<H: TxbHook>(
+        writer: &mut Writer,
+        rec: RecordMut<'_>,
+        opts: &EncodeOpts,
+        hook: Option<&H>,
+        tile_skip: Option<&[TileSkip<'_>]>,
+        inter_frame: bool,
+        ref_slot: usize,
+        golden_slot: u8,
+        reference: Option<RefPicture16<'_>>,
+        golden: Option<RefPicture16<'_>>,
+        slot_known: u8,
+        cl_cdfs: &FrameCdfs,
+        direct: Option<[&mut [u16]; 3]>,
+        out: &mut Output,
+    ) -> Result<(), Error> {
+        let mut slots16: RefSlots16 = [None; 8];
+        if inter_frame {
+            slots16[ref_slot] = reference.map(|r| RefPicture16 {
+                cdfs: (slot_known >> ref_slot & 1 != 0).then_some(cl_cdfs),
+                ..r
+            });
+            let g = (golden_slot as usize).wrapping_sub(1) & 7;
+            if golden_slot != 0 && g != ref_slot {
+                slots16[g] = golden;
+            }
+        }
+        let extras = Extras {
+            tile_skip,
+            record_syms: false,
+            refs: None,
+            refs16: inter_frame.then_some(&slots16),
+        };
+        writer.encode_into_16(rec, opts, hook, &extras, direct, out)
+    }
+}
+
+struct VideoView<'a, P: HybridSample> {
+    fp: FrameParams,
+    inter: &'a [BlockInter],
+    reference: Option<P::Ref<'a>>,
+    golden: Option<P::Ref<'a>>,
+    padded: Option<[&'a [P]; 3]>,
 }
 
 /// The closed loop's quantizer: the Metal analysis's dead zone (GpParams zbin) and a rounding
@@ -167,6 +311,16 @@ pub struct Hybrid {
     intrabc: bool,
     /// the pictures are 4:4:4 ([`Hybrid::set_chroma_444`]; off by default: 4:2:0)
     chroma444: bool,
+    /// configured bit depth: 8 (default) or 10 ([`Hybrid::set_bit_depth`])
+    bit_depth: u8,
+    /// bit depth of the last closed loop's reconstruction/source (8 or 10)
+    last_bd: u8,
+    /// explicit CICP color description for sequence headers ([`Hybrid::set_color`])
+    color_description_present: u8,
+    color_primaries: u8,
+    transfer_characteristics: u8,
+    matrix_coefficients: u8,
+    color_range: u8,
     /// the next pictures' qindex per 64x64 superblock (raster; empty: `qindex` everywhere), coded
     /// with delta_q_present; not with 128x128 superblocks ([`Hybrid::set_sb_qindex`])
     sb_qindex: Vec<u8>,
@@ -199,7 +353,8 @@ pub struct Hybrid {
     /// chosen type, appended to it after each picture (examples/prune_train.rs, MODEL=tx)
     tx_samples: Option<(std::sync::Mutex<Vec<u8>>, String)>,
     ibc: intrabc::IntraBc,
-    src: Src,
+    src: Src<u8>,
+    src16: Src<u16>,
     /// per-tile reuse, for one geometry and quantizer
     mem: Vec<TileMem>,
     /// this picture's tiles taken from the previous one
@@ -303,18 +458,28 @@ fn write_record(side: &mut WriteSide, rec: &mut Record, skips: Option<&[TileSkip
         flags: opts.flags | if *count_bits { crate::writer::ENC_BLOCK_BITS } else { 0 },
         ..opts
     };
+    let is10 = crate::blockinfo::bit_depth(&fp) == 10;
     let mut slots: RefSlots = [None; 8];
+    let mut slots16: RefSlots16 = [None; 8];
     if inter {
         let s = (fp.ref_slot & 7) as usize;
-        slots[s] = Some(RefPicture {
-            cdfs: slot_cdfs[s].as_deref(),
-            ..Default::default()
-        });
+        if is10 {
+            slots16[s] = Some(RefPicture16 {
+                cdfs: slot_cdfs[s].as_deref(),
+                ..Default::default()
+            });
+        } else {
+            slots[s] = Some(RefPicture {
+                cdfs: slot_cdfs[s].as_deref(),
+                ..Default::default()
+            });
+        }
     }
     let extras = Extras {
         tile_skip: skips,
         record_syms: false,
-        refs: inter.then_some(&slots),
+        refs: (inter && !is10).then_some(&slots),
+        refs16: (inter && is10).then_some(&slots16),
     };
     writer.encode_with_hook::<NoHook>(rec.as_mut(), &opts, None, &extras, obu)?;
     if *count_bits {
@@ -430,6 +595,13 @@ impl Hybrid {
             search_inter_tx: true,
             intrabc: false,
             chroma444: false,
+            bit_depth: 8,
+            last_bd: 8,
+            color_description_present: 0,
+            color_primaries: 0,
+            transfer_characteristics: 0,
+            matrix_coefficients: 0,
+            color_range: 0,
             sb_qindex: Vec::new(),
             tx_model_eps: None,
             quick_tx_trials: false,
@@ -451,6 +623,7 @@ impl Hybrid {
                 .map(|p| (std::sync::Mutex::new(Vec::new()), p)),
             ibc: intrabc::IntraBc::default(),
             src: Src::default(),
+            src16: Src::default(),
             mem: Vec::new(),
             reused: Vec::new(),
             reused_count: 0,
@@ -547,6 +720,118 @@ impl Hybrid {
         video: Option<&Video>,
         recon_into: Option<[&mut [u8]; 3]>,
     ) -> Result<(), Error> {
+        if self.bit_depth == 10 {
+            return Err(error(ERR_INVALID, "bit_depth is 10; use closed_loop_ex_16"));
+        }
+        let vid = video.map(|v| VideoView {
+            fp: v.fp,
+            inter: v.inter,
+            reference: v.reference,
+            golden: v.golden,
+            padded: v.padded,
+        });
+        self.closed_loop_sample(
+            [y, u, v],
+            width,
+            height,
+            blocks,
+            luma_tx,
+            flags,
+            qindex,
+            tile_cols_log2,
+            tile_rows_log2,
+            vid.as_ref(),
+            recon_into,
+        )
+    }
+
+    /// 10-bit [`Hybrid::closed_loop`]: `y`, `u`, `v` hold `0..=1023` samples in `u16`.
+    pub fn closed_loop_16(
+        &mut self,
+        y: &[u16],
+        u: &[u16],
+        v: &[u16],
+        width: u32,
+        height: u32,
+        blocks: &[Block],
+        luma_tx: Option<&[u8]>,
+        flags: i32,
+        qindex: i32,
+        tile_cols_log2: i32,
+        tile_rows_log2: i32,
+    ) -> Result<(), Error> {
+        self.closed_loop_ex_16(
+            y,
+            u,
+            v,
+            width,
+            height,
+            blocks,
+            luma_tx,
+            flags,
+            qindex,
+            tile_cols_log2,
+            tile_rows_log2,
+            None,
+            None,
+        )
+    }
+
+    /// 10-bit [`Hybrid::closed_loop_ex`]: `y`, `u`, `v`, `video.padded`, `video.reference`/
+    /// `golden` and `recon_into` hold `0..=1023` samples in `u16`.
+    pub fn closed_loop_ex_16(
+        &mut self,
+        y: &[u16],
+        u: &[u16],
+        v: &[u16],
+        width: u32,
+        height: u32,
+        blocks: &[Block],
+        luma_tx: Option<&[u8]>,
+        flags: i32,
+        qindex: i32,
+        tile_cols_log2: i32,
+        tile_rows_log2: i32,
+        video: Option<&Video16>,
+        recon_into: Option<[&mut [u16]; 3]>,
+    ) -> Result<(), Error> {
+        let vid = video.map(|v| VideoView {
+            fp: v.fp,
+            inter: v.inter,
+            reference: v.reference,
+            golden: v.golden,
+            padded: v.padded,
+        });
+        self.closed_loop_sample(
+            [y, u, v],
+            width,
+            height,
+            blocks,
+            luma_tx,
+            flags,
+            qindex,
+            tile_cols_log2,
+            tile_rows_log2,
+            vid.as_ref(),
+            recon_into,
+        )
+    }
+
+    fn closed_loop_sample<P: HybridSample>(
+        &mut self,
+        planes: [&[P]; 3],
+        width: u32,
+        height: u32,
+        blocks: &[Block],
+        luma_tx: Option<&[u8]>,
+        flags: i32,
+        qindex: i32,
+        tile_cols_log2: i32,
+        tile_rows_log2: i32,
+        video: Option<&VideoView<'_, P>>,
+        recon_into: Option<[&mut [P]; 3]>,
+    ) -> Result<(), Error> {
+        let [y, u, v] = planes;
         let (w, h) = (width as usize, height as usize);
         let ss = (!self.chroma444) as usize;
         let (cw, ch) = ((w + ss) >> ss, (h + ss) >> ss);
@@ -570,8 +855,8 @@ impl Hybrid {
         {
             return Err(error(ERR_INVALID, "bad arguments"));
         }
-        let r = self.run(
-            [y, u, v],
+        let r = self.run_sample(
+            planes,
             width,
             height,
             blocks,
@@ -593,9 +878,9 @@ impl Hybrid {
         r
     }
 
-    fn run(
+    fn run_sample<P: HybridSample>(
         &mut self,
-        planes: [&[u8]; 3],
+        planes: [&[P]; 3],
         width: u32,
         height: u32,
         given: &[Block],
@@ -604,26 +889,28 @@ impl Hybrid {
         qindex: i32,
         tile_cols_log2: i32,
         tile_rows_log2: i32,
-        video: Option<&Video>,
-        recon_into: Option<[&mut [u8]; 3]>,
+        video: Option<&VideoView<'_, P>>,
+        recon_into: Option<[&mut [P]; 3]>,
     ) -> Result<(), Error> {
         let t0 = Instant::now();
         let given_chroma = flags & GIVEN_CHROMA != 0;
         let ss = (!self.chroma444) as i32;
         let inter_frame = video.is_some_and(|v| v.fp.frame_type == FRAME_INTER);
-        if inter_frame || self.last_inter {
+        if inter_frame || self.last_inter || self.last_bd != P::BD as u8 {
             // tiles are kept by their decisions and source, which an inter block's reference
-            // isn't part of
+            // isn't part of (and never across bit-depth changes)
             for m in &mut self.mem {
                 m.valid = false;
                 m.payload_valid = false;
             }
         }
         self.last_inter = inter_frame;
+        self.last_bd = P::BD as u8;
         self.cur ^= 1;
         let cur = self.cur;
         let Hybrid {
             src,
+            src16,
             mem,
             reused,
             reused_count,
@@ -665,8 +952,14 @@ impl Hybrid {
             pal_stats,
             pal_seconds,
             pal_frames,
+            color_description_present,
+            color_primaries,
+            transfer_characteristics,
+            matrix_coefficients,
+            color_range,
             ..
         } = self;
+        let src_buf = P::src_mut(src, src16);
         let inter: &[BlockInter] = video.map_or(&[], |v| v.inter);
         let reuse = *reuse;
         let [r0, r1] = recs;
@@ -683,6 +976,12 @@ impl Hybrid {
             tile_cols_log2: tile_cols_log2 as i8,
             tile_rows_log2: tile_rows_log2 as i8,
             chroma_format: if ss == 0 { CHROMA_444 } else { CHROMA_420 },
+            bit_depth: if P::BD == 10 { 10 } else { 0 },
+            color_description_present: *color_description_present,
+            color_primaries: *color_primaries,
+            transfer_characteristics: *transfer_characteristics,
+            matrix_coefficients: *matrix_coefficients,
+            color_range: *color_range,
             ..FrameParams::default()
         };
         if let Some(v) = video {
@@ -692,6 +991,13 @@ impl Hybrid {
             (f.lf_inter_off, f.allow_screen_content_tools) = (v.fp.lf_inter_off, v.fp.allow_screen_content_tools);
             (f.mv_precision, f.sb128) = (v.fp.mv_precision, v.fp.sb128);
             (f.stream_width, f.stream_height) = (v.fp.stream_width, v.fp.stream_height);
+            if v.fp.color_description_present != 0 {
+                f.color_description_present = 1;
+                f.color_primaries = v.fp.color_primaries;
+                f.transfer_characteristics = v.fp.transfer_characteristics;
+                f.matrix_coefficients = v.fp.matrix_coefficients;
+                f.color_range = v.fp.color_range;
+            }
             f.golden_slot = if v.fp.frame_type == FRAME_INTER {
                 v.fp.golden_slot
             } else {
@@ -705,16 +1011,18 @@ impl Hybrid {
         let (mc, mr) = (mi_cols(width as i32), mi_rows(height as i32));
         let (sb_cols, sb_rows) = (((mc + 15) >> 4) as usize, ((mr + 15) >> 4) as usize);
         let (mcu, mru) = (mc as usize, mr as usize);
-        // rows of the source on several threads: a 5K picture is 22 MB
-        let pad_threads = ((sb_cols * sb_rows * 6144) >> 20).clamp(1, 8).min(*threads);
+        // rows of the source on several threads: a 5K picture is 22 MB (8-bit) / 44 MB (10-bit)
+        let pad_threads = ((sb_cols * sb_rows * 6144 * size_of::<P>()) >> 20)
+            .clamp(1, 8)
+            .min(*threads);
         let sb128 = rec.fp.sb128 != 0;
         let Ok(tiles) = tile_layout_ex(width, height, tile_cols_log2, tile_rows_log2, sb128) else {
-            pad_source(planes, w, h, ss as usize, sb_cols, sb_rows, 3, src, pad_threads, None);
+            pad_source(planes, w, h, ss as usize, sb_cols, sb_rows, 3, src_buf, pad_threads, None);
             return Err(error(ERR_INVALID, "tiling"));
         };
         let ntiles = (tiles.rows * tiles.cols) as usize;
         let key = [
-            width as u64 | (sb128 as u64) << 32 | (ss as u64) << 33,
+            width as u64 | (sb128 as u64) << 32 | (ss as u64) << 33 | ((P::BD == 10) as u64) << 34,
             height as u64,
             ((tile_cols_log2 as u32 as u64) << 32) | tile_rows_log2 as u32 as u64,
             qindex as i64 as u64,
@@ -742,14 +1050,14 @@ impl Hybrid {
                 })
         });
         *src_given = theirs.is_some();
-        let src: SrcView = match theirs {
+        let src: SrcView<'_, P> = match theirs {
             Some(p) => SrcView {
                 stride: [sb_cols * 64, (sb_cols * 64) >> ss, (sb_cols * 64) >> ss],
                 p,
             },
             None => {
-                pad_source(planes, w, h, ss as usize, sb_cols, sb_rows, 3, src, pad_threads, cmp);
-                src.view()
+                pad_source(planes, w, h, ss as usize, sb_cols, sb_rows, 3, src_buf, pad_threads, cmp);
+                src_buf.view()
             }
         };
         // every given block is a block size, inside the coded area, before anything reads its
@@ -774,7 +1082,7 @@ impl Hybrid {
             ibc.forget();
         }
         let abc = searches
-            && match ibc.again(width, height, sb128, ss, &tiles, given, luma_tx, qindex) {
+            && match ibc.again(width, height, sb128, ss, P::BD, &tiles, given, luma_tx, qindex) {
                 Some(copied) if compare && !src_changed.iter().any(|&c| c) => copied,
                 _ => ibc.search(
                     src, width, height, sb128, false, ss, &tiles, given, luma_tx, qindex, *threads,
@@ -910,7 +1218,7 @@ impl Hybrid {
                 }
             }
             chunks.extend(take_range(&mut rest, &mut at, tile_first[ntiles] as usize, n).chunks_mut(64));
-            let step = crate::dsp::ac_q(qindex) as f64 / 8.0;
+            let step = crate::dsp::ac_q_bd(qindex, P::BD) as f64 / 8.0;
             let mut dec = Decider::new(src, hybrid_dec_opts(), mc, mr, false, step, step);
             dec.ss = ss;
             par_for(
@@ -1153,24 +1461,9 @@ impl Hybrid {
             flags: ENC_FIX_RANGE | ENC_PREFILTER_RECON | crate::writer::ENC_NO_CODE,
             seq_level_idx: -1,
         };
-        let mut slots: RefSlots = [None; 8];
-        if let Some(v) = video
-            && inter_frame
-        {
-            let s = (v.fp.ref_slot & 7) as usize;
-            slots[s] = v.reference.map(|r| RefPicture {
-                cdfs: (*slot_known >> s & 1 != 0).then_some(&**cl_cdfs),
-                ..r
-            });
-            let g = (v.fp.golden_slot as usize).wrapping_sub(1) & 7;
-            if v.fp.golden_slot != 0 && g != s {
-                slots[g] = v.golden;
-            }
-        }
-        let extras = Extras {
-            tile_skip: Some(&skips),
-            record_syms: false,
-            refs: inter_frame.then_some(&slots),
+        let (ref_slot, golden_slot, reference, golden) = match video {
+            Some(v) if inter_frame => ((v.fp.ref_slot & 7) as usize, v.fp.golden_slot, v.reference, v.golden),
+            _ => (0, 0, None, None),
         };
         // an inter frame's reconstruction straight into its caller's planes (no tile is kept from
         // it); any other's kept here for the next picture's tiles, and copied there
@@ -1180,15 +1473,31 @@ impl Hybrid {
             (None, recon_into)
         };
         *recon_given = direct.is_some();
-        writer.encode_into(rec.as_mut(), &opts, Some(&hook), &extras, direct, out)?;
+        P::encode_into(
+            writer,
+            rec.as_mut(),
+            &opts,
+            Some(&hook),
+            Some(&skips),
+            inter_frame,
+            ref_slot,
+            golden_slot,
+            reference,
+            golden,
+            *slot_known,
+            cl_cdfs,
+            direct,
+            out,
+        )?;
         if *reused_count > 0 {
             // kept tiles' reconstruction, into the picture's: by plane and tile row
             let recon_w = out.recon_w;
-            let mut rows: Vec<(usize, usize, &mut [u8])> = Vec::new();
-            for (p, plane) in out.recon.iter_mut().enumerate() {
+            let prev_recon = P::out_recon(prev_out);
+            let mut rows: Vec<(usize, usize, &mut [P])> = Vec::new();
+            for (p, plane) in P::out_recon_mut(out).iter_mut().enumerate() {
                 let sub = if p > 0 { ss as usize } else { 0 };
                 let stride = recon_w[p] as usize;
-                let mut rest: &mut [u8] = plane;
+                let mut rest: &mut [P] = plane;
                 for tr in 0..tiles.rows as usize {
                     let y0 = (tiles.mi_row_starts[tr] as usize * 4) >> sub;
                     let y1 = ((tiles.mi_row_starts[tr + 1] as usize).min(mru) * 4) >> sub;
@@ -1216,7 +1525,7 @@ impl Hybrid {
                         let (px0, pw) = (x0 >> sub, (x1 - x0) >> sub);
                         for (y, row) in part.chunks_mut(stride).enumerate() {
                             let o = (y0 + y) * stride + px0;
-                            row[px0..px0 + pw].copy_from_slice(&prev_out.recon[p][o..o + pw]);
+                            row[px0..px0 + pw].copy_from_slice(&prev_recon[p][o..o + pw]);
                         }
                     }
                 },
@@ -1245,7 +1554,7 @@ impl Hybrid {
             m.cpu_chroma = !given_chroma;
         }
         if let Some(to) = copy_to {
-            for (to, from) in to.into_iter().zip(&out.recon) {
+            for (to, from) in to.into_iter().zip(P::out_recon(out)) {
                 to[..from.len()].copy_from_slice(from);
             }
         }
@@ -1322,13 +1631,33 @@ impl Hybrid {
         } = self;
         let rec = &mut recs[*cur];
         // a frame with intra block copies stays one: no post-filters, every cdef_idx 0; and the
-        // closed loop's chroma format stays (the caller's fp.chroma_format isn't read)
+        // closed loop's chroma format, bit depth, and color description stay
         let abc = rec.fp.allow_intrabc != 0;
         let chroma_format = rec.fp.chroma_format;
+        let bd = rec.fp.bit_depth;
+        let color = (
+            rec.fp.color_description_present,
+            rec.fp.color_primaries,
+            rec.fp.transfer_characteristics,
+            rec.fp.matrix_coefficients,
+            rec.fp.color_range,
+        );
         rec.fp = *fp;
         rec.fp.chroma_format = chroma_format;
-        if chroma_format != CHROMA_420 {
-            rec.fp.version = DECISIONS_VERSION; // (chroma_format is a version 2 field)
+        if bd == 10 {
+            rec.fp.bit_depth = 10;
+        }
+        if color.0 != 0 && rec.fp.color_description_present == 0 {
+            (
+                rec.fp.color_description_present,
+                rec.fp.color_primaries,
+                rec.fp.transfer_characteristics,
+                rec.fp.matrix_coefficients,
+                rec.fp.color_range,
+            ) = color;
+        }
+        if chroma_format != CHROMA_420 || rec.fp.bit_depth == 10 || rec.fp.color_description_present != 0 {
+            rec.fp.version = DECISIONS_VERSION; // (chroma_format, bit_depth and color are version 2 fields)
         }
         if rec.palette.iter().any(|p| p.size_y != 0 || p.size_uv != 0) {
             // palette blocks need screen content tools (a key frame's are otherwise off)
@@ -1491,6 +1820,34 @@ impl Hybrid {
         (!self.chroma444) as u32
     }
 
+    /// av1enc_hybrid_set_bit_depth: the next pictures' bit depth, 8 (default) or 10.
+    /// Tiles aren't kept across a change.
+    pub fn set_bit_depth(&mut self, bit_depth: i32) {
+        let bd = if bit_depth == 10 { 10 } else { 8 };
+        if self.bit_depth != bd {
+            self.bit_depth = bd;
+            for m in &mut self.mem {
+                m.valid = false;
+                m.payload_valid = false;
+            }
+        }
+    }
+
+    /// Configured bit depth (8 or 10).
+    pub fn bit_depth(&self) -> u8 {
+        self.bit_depth
+    }
+
+    /// av1enc_hybrid_set_color: explicit CICP color description written into sequence headers
+    /// (`present == false` restores the legacy default).
+    pub fn set_color(&mut self, present: bool, primaries: u8, transfer: u8, matrix: u8, full_range: bool) {
+        self.color_description_present = present as u8;
+        self.color_primaries = primaries;
+        self.transfer_characteristics = transfer;
+        self.matrix_coefficients = matrix;
+        self.color_range = full_range as u8;
+    }
+
     /// av1enc_hybrid_set_palette: intra blocks may be palette blocks (luma, and in 4:4:4 chroma),
     /// decided by cost before the closed loop ([`palette`]; off by default: the output is as
     /// without it).
@@ -1533,7 +1890,12 @@ impl Hybrid {
     /// `v` (intrabc::hash_picture of that call's picture, `width` x `height`), which gets the buffer
     /// they replace.
     pub fn use_ibc_hashes(&mut self, v: &mut Vec<u32>, width: u32, height: u32) {
-        self.ibc.use_hashes(v, width, height);
+        self.ibc.use_hashes_bd(v, width, height, 8);
+    }
+
+    /// [`Hybrid::use_ibc_hashes`] tagged with the bit depth (`8` or `10`) the hashes came from.
+    pub fn use_ibc_hashes_bd(&mut self, v: &mut Vec<u32>, width: u32, height: u32, bd: i32) {
+        self.ibc.use_hashes_bd(v, width, height, bd);
     }
 
     /// av1enc_hybrid_set_rdoq: the closed loop's levels optimized by rate and distortion ([`rdoq`])
@@ -1625,11 +1987,19 @@ impl Hybrid {
 
     /// av1enc_hybrid_recon: plane `plane`'s pre-filter reconstruction of the last closed loop,
     /// `MiCols * 4 >> sub` wide and `MiRows * 4 >> sub` high (sub = 1 for 4:2:0 chroma, else 0);
-    /// empty after a
-    /// failure, `None` for a plane > 2 or when the call wrote it into its caller's planes.
+    /// empty after a failure, `None` for a plane > 2, 10-bit pictures (use [`Hybrid::recon_16`]),
+    /// or when the call wrote it into its caller's planes.
     pub fn recon(&self, plane: usize) -> Option<&[u8]> {
-        (!self.recon_given)
+        (!self.recon_given && self.last_bd == 8)
             .then(|| self.outs[self.cur].recon.get(plane).map(|p| &p[..]))
+            .flatten()
+    }
+
+    /// 10-bit [`Hybrid::recon`]: `None` for 8-bit pictures, `plane > 2`, or when the call wrote
+    /// directly into the caller's planes.
+    pub fn recon_16(&self, plane: usize) -> Option<&[u16]> {
+        (!self.recon_given && self.last_bd == 10)
+            .then(|| self.outs[self.cur].recon16.get(plane).map(|p| &p[..]))
             .flatten()
     }
 
@@ -1640,9 +2010,16 @@ impl Hybrid {
 
     /// av1enc_hybrid_source: the source the last call coded, padded by edge replication to whole
     /// superblocks (at least the post-filters' MiCols * 4 x MiRows * 4, chroma half), and its
-    /// stride; `None` for a plane > 2, or when the call read its caller's ([`Video::padded`]).
+    /// stride; `None` for a plane > 2, 10-bit pictures (use [`Hybrid::source_16`]), or when the
+    /// call read its caller's ([`Video::padded`]).
     pub fn source(&self, plane: usize) -> Option<(&[u8], usize)> {
-        (plane < 3 && !self.src_given).then(|| (&self.src.p[plane][..], self.src.stride[plane]))
+        (plane < 3 && !self.src_given && self.last_bd == 8).then(|| (&self.src.p[plane][..], self.src.stride[plane]))
+    }
+
+    /// 10-bit [`Hybrid::source`]: stride is in `u16` samples.
+    pub fn source_16(&self, plane: usize) -> Option<(&[u16], usize)> {
+        (plane < 3 && !self.src_given && self.last_bd == 10)
+            .then(|| (&self.src16.p[plane][..], self.src16.stride[plane]))
     }
 
     /// av1enc_hybrid_seconds: the last call's seconds: 0 chroma decisions, 1 closed loop.

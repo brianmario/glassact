@@ -397,11 +397,7 @@ private struct IPadHostEditorSheet: View {
                             .foregroundStyle(.secondary)
                     }
                     Toggle("Use AV1 Video", isOn: $settings.videoAV1)
-                    if settings.videoAV1 && settings.colorPreference != ColorPreference.automatic.rawValue {
-                        Text("10-bit and HDR use HEVC video; AV1 is disabled while active.")
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
-                    } else if settings.videoAV1 && original.hostSupportsAV1 == false {
+                    if settings.videoAV1 && original.hostSupportsAV1 == false {
                         Text("This host offered HEVC only on the last connection.")
                             .font(.footnote)
                             .foregroundStyle(.secondary)
@@ -746,7 +742,7 @@ struct SettingsSheet: View {
                 } header: {
                     Text("Picture & Slow Network")
                 } footer: {
-                    Text("Color automatically uses Display P3 on wide-gamut displays with no extra bandwidth; 10-bit Color and HDR use HEVC Main10 and more bandwidth (AV1 is off while active). Balanced keeps text crisp at fewer frames per second. Sharp Text also keeps moving content sharper when the network has room. Smooth Motion lets moving content soften so more frames get through. AV1 is experimental. "
+                    Text("Color automatically uses Display P3 on wide-gamut displays with no extra bandwidth; 10-bit Color and HDR use more bandwidth (works with HEVC Main10 or 10-bit AV1 on up-to-date hosts). Balanced keeps text crisp at fewer frames per second. Sharp Text also keeps moving content sharper when the network has room. Smooth Motion lets moving content soften so more frames get through. AV1 is experimental. "
                          // (with AV1 hardware, older Macs' AV1 decodes here too; without, only an up-to-date Mac's)
                          + (VTRegionDecoder.canDecodeAV1
                             ? "AV1 keeps text sharper than HEVC and needs a Mac with Apple silicon; from an up-to-date one, it also uses less bandwidth."

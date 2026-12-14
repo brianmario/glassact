@@ -2,7 +2,7 @@ public import AV1Core
 import Accelerate
 import Darwin
 public import GlassActCore
-import GlassActWire
+public import GlassActWire
 
 /// Video regions (§4.6): Glass Act's own AV1 decoder (`rust/av1`'s, `av1g/decoder.h`) as a Viewer's
 /// region decoder, for the hybrid encoder's streams where VideoToolbox can't show them: 4:4:4 (which
@@ -71,6 +71,7 @@ public final class OwnAV1RegionDecoder: VideoRegionDecoder {
     private var decoder: OpaquePointer?
     private var upscaler: OpaquePointer?
     private var scaling = Upscale.planes
+    private var colorMode: ColorMode = .sRGB8
     private var width = 0
     private var height = 0
     private var awaitingSync = false
@@ -110,6 +111,10 @@ public final class OwnAV1RegionDecoder: VideoRegionDecoder {
         conversions.deallocate()
     }
 
+    public func setColorMode(_ mode: ColorMode) {
+        colorMode = mode
+    }
+
     public func start(codec: UInt8, config: [UInt8], width: Int, height: Int) -> Bool {
         stop()
         let maxSide = Int(AV1G_DEC_MAX_DIM)
@@ -119,7 +124,7 @@ public final class OwnAV1RegionDecoder: VideoRegionDecoder {
               let created = av1g_decoder_create_capped(Int32(clamping: threads), UInt32(width), UInt32(height))
         else { return false }
         scaling = upscale
-        if scaling != .vImage {
+        if scaling != .vImage || colorMode.is10Bit {
             guard let u = av1g_upscaler_create(Int32(clamping: threads), filter) else {
                 av1g_decoder_destroy(created)
                 return false
@@ -244,14 +249,65 @@ public final class OwnAV1RegionDecoder: VideoRegionDecoder {
         var base: UnsafePointer<UInt8>, stride: Int, w: Int, h: Int
     }
 
-    /// `picture` into the region's BGRA buffer; `scaleNS` the time a reduced frame's scaling took.
+    /// `picture` into the region's pixel buffer (BGRA8 or 10-bit `'l10r'` RGB10A2);
+    /// `scaleNS` the time a reduced frame's scaling took.
     private func convert(into out: UnsafeMutableRawPointer, scaleNS: inout UInt64) -> Bool {
         let p = picture
         let (w, h) = (Int(p.width), Int(p.height))
         let c444 = p.chroma_format == UInt8(AV1G_CHROMA_444)
         guard p.monochrome == 0, let yp = p.planes.0, let up = p.planes.1, let vp = p.planes.2,
               w >= 1, h >= 1, w <= width, h <= height,
-              Int(p.render_width) == width, Int(p.render_height) == height,
+              Int(p.render_width) == width, Int(p.render_height) == height
+        else { return false }
+        if colorMode.is10Bit {
+            guard p.bit_depth == 10, !c444,
+                  let colour = I420_10Converter.Colour.from(matrix: p.matrix_coefficients,
+                                                            fullRange: p.color_range != 0)
+            else { return false }
+            let s0 = Int(p.stride.0), s1 = Int(p.stride.1), s2 = Int(p.stride.2)
+            let w0 = Int(p.plane_w.0), h0 = Int(p.plane_h.0)
+            let w1 = Int(p.plane_w.1), h1 = Int(p.plane_h.1)
+            let w2 = Int(p.plane_w.2), h2 = Int(p.plane_h.2)
+            guard (s0 & 1) == 0, (s1 & 1) == 0, (s2 & 1) == 0,
+                  s0 >= w0 * 2, s1 >= w1 * 2, s2 >= w2 * 2
+            else { return false }
+            let converter10 = I420_10Converter(colour)
+            let parallel = threads != 1
+            guard w != width || h != height else {
+                return converter10.convertToRGB10A2(
+                    y: yp, yByteStride: s0, u: up, uByteStride: s1, v: vp, vByteStride: s2,
+                    width: width, height: height, dst: out, dstBytesPerRow: width * 4, parallel: parallel
+                )
+            }
+            let t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+            let cw = (width + 1) / 2, ch = (height + 1) / 2
+            let neededBytes = (width * height + 2 * cw * ch) * 2
+            if planesBytes < neededBytes {
+                planes?.deallocate()
+                planesBytes = neededBytes
+                planes = .allocate(byteCount: planesBytes, alignment: 64)
+            }
+            guard let upscaler, let planes else { return false }
+            let y16 = planes.assumingMemoryBound(to: UInt16.self)
+            let u16 = y16 + width * height
+            let v16 = u16 + cw * ch
+            let srcY = UnsafeRawPointer(yp).assumingMemoryBound(to: UInt16.self)
+            let srcU = UnsafeRawPointer(up).assumingMemoryBound(to: UInt16.self)
+            let srcV = UnsafeRawPointer(vp).assumingMemoryBound(to: UInt16.self)
+            guard av1g_upscaler_scale_16(upscaler, srcY, UInt32(w0), UInt32(h0), s0 / 2,
+                                         y16, UInt32(width), UInt32(height), width, 1) == AV1G_OK,
+                  av1g_upscaler_scale_16(upscaler, srcU, UInt32(w1), UInt32(h1), s1 / 2,
+                                         u16, UInt32(cw), UInt32(ch), cw, 1) == AV1G_OK,
+                  av1g_upscaler_scale_16(upscaler, srcV, UInt32(w2), UInt32(h2), s2 / 2,
+                                         v16, UInt32(cw), UInt32(ch), cw, 1) == AV1G_OK
+            else { return false }
+            scaleNS = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) &- t0
+            return converter10.convertToRGB10A2(
+                y: y16, yByteStride: width * 2, u: u16, uByteStride: cw * 2, v: v16, vByteStride: cw * 2,
+                width: width, height: height, dst: out, dstBytesPerRow: width * 4, parallel: parallel
+            )
+        }
+        guard p.bit_depth == 8,
               let index = Self.conversionIndex(matrix: p.matrix_coefficients, fullRange: p.color_range != 0,
                                                chroma444: c444)
         else { return false }

@@ -53,6 +53,7 @@ typedef struct av1g_pf_frame {
     int enableCdef;
     int cdefDamping;            /* CdefDamping = cdef_damping_minus_3 + 3 */
     int cdefYPri[8], cdefYSec[8], cdefUVPri[8], cdefUVSec[8];  /* sec strengths are 0, 1, 2, 4 */
+    int bitDepth;               /* Glass Act: 0 or 8 = 8-bit uint8_t samples, 10 = 10-bit uint16_t samples (stride in samples) */
 } av1g_pf_frame;
 
 /* Copies the frame-level parameters; pointers are left for the caller. */
@@ -77,11 +78,13 @@ AV1G_HD void av1g_pf_frame_init(FpPtr fp, FPtr f) {
         f->cdefUVPri[i] = fp->cdef_uv_pri[i];
         f->cdefUVSec[i] = fp->cdef_uv_sec[i];
     }
+    f->bitDepth = (fp->version >= 2 && fp->bit_depth == 10) ? 10 : 0;
 }
 
 /* The chroma planes' subsampling, both ways (1: 4:2:0, 0: 4:4:4), and plane p's (0 for luma). */
 AV1G_HD int av1g_pf_ss(AV1G_CONST const av1g_pf_frame *f) { return f->chroma444 ? 0 : 1; }
 AV1G_HD int av1g_pf_sub(AV1G_CONST const av1g_pf_frame *f, int plane) { return plane ? av1g_pf_ss(f) : 0; }
+AV1G_HD int av1g_pf_bd(AV1G_CONST const av1g_pf_frame *f) { return f->bitDepth == 10 ? 10 : 8; }
 
 /* The skip map's bit for a block whose loop filter level is 0: an inter block of an inter frame
  * with fp.lf_inter_off (Glass Act). */
@@ -164,25 +167,35 @@ AV1G_HD int av1g_iabs(int x) { return x < 0 ? -x : x; }
  * Glass Act: the samples are read once (a[k + n + 1]), and an output's sum slides to the next
  * one's: one sample leaves and one enters.  (The same whole-number sums as the spec's loop over
  * every tap of every output.)  Called with constants, so the loops unroll. */
-AV1G_HD void av1g_lf_wide(AV1G_DEV uint8_t *q0p, ptrdiff_t step, int n, int n2, int log2Size) {
+template <typename Sample>
+AV1G_HD void av1g_lf_wide_t(AV1G_DEV Sample *q0p, ptrdiff_t step, int n, int n2, int log2Size) {
     int a[14];
     AV1G_UNROLL
-    for (int k = 0; k < 2 * n + 2; k++) a[k] = q0p[(k - n - 1) * step];
+    for (int k = 0; k < 2 * n + 2; k++) a[k] = (int)q0p[(k - n - 1) * step];
     int box = n * a[0];
     AV1G_UNROLL
     for (int k = 1; k <= n + 1; k++) box += a[k];
     AV1G_UNROLL
     for (int i = 0; i < 2 * n; i++) {  /* the output at i - n: a[i + 1] */
         const int t = box + a[i + 1] + (n2 ? a[i] + a[i + 2] : 0);
-        q0p[(i - n) * step] = (uint8_t)av1g_round2(t, log2Size);
+        q0p[(i - n) * step] = (Sample)av1g_round2(t, log2Size);
         box += a[i + n + 2 < 2 * n + 1 ? i + n + 2 : 2 * n + 1] - a[i + 1 > n ? i + 1 - n : 0];
     }
 }
 
+AV1G_HD void av1g_lf_wide(AV1G_DEV uint8_t *q0p, ptrdiff_t step, int n, int n2, int log2Size) {
+    av1g_lf_wide_t<uint8_t>(q0p, step, n, n2, log2Size);
+}
+
 /* Sample filtering process (7.14.6) for one line across an edge.  q0p points at q0 and
- * step is the distance between successive samples across the edge (1 or the stride). */
-AV1G_HD void av1g_lf_line(AV1G_DEV uint8_t *q0p, ptrdiff_t step, int plane, int filterSize, int limit, int blimit, int thresh) {
+ * step is the distance between successive samples across the edge (1 or the stride).
+ * limit/blimit/thresh are already shifted left by (BD - 8). */
+template <typename Sample, int BD>
+AV1G_HD void av1g_lf_line_t(AV1G_DEV Sample *q0p, ptrdiff_t step, int plane, int filterSize, int limit, int blimit, int thresh) {
 #define S_(k) ((int)q0p[(k) * step])
+    constexpr int bdShift = BD - 8;
+    constexpr int flatThresh = 1 << bdShift;
+    constexpr int mid = 1 << (BD - 1);
     const int q0 = S_(0), q1 = S_(1), p0 = S_(-1), p1 = S_(-2);
     const int filterLen = filterSize == 4 ? 4 : plane ? 6 : filterSize == 8 ? 8 : 16;
     int mask = (av1g_iabs(p1 - p0) > limit) | (av1g_iabs(q1 - q0) > limit) |
@@ -194,29 +207,31 @@ AV1G_HD void av1g_lf_line(AV1G_DEV uint8_t *q0p, ptrdiff_t step, int plane, int 
     const int hevMask = (av1g_iabs(p1 - p0) > thresh) | (av1g_iabs(q1 - q0) > thresh);
     int flatMask = 0, flatMask2 = 0;
     if (filterSize >= 8) {
-        int m = (av1g_iabs(p1 - p0) > 1) | (av1g_iabs(q1 - q0) > 1) | (av1g_iabs(p2 - p0) > 1) | (av1g_iabs(q2 - q0) > 1);
-        if (filterLen >= 8) m |= (av1g_iabs(p3 - p0) > 1) | (av1g_iabs(q3 - q0) > 1);
+        int m = (av1g_iabs(p1 - p0) > flatThresh) | (av1g_iabs(q1 - q0) > flatThresh) |
+                (av1g_iabs(p2 - p0) > flatThresh) | (av1g_iabs(q2 - q0) > flatThresh);
+        if (filterLen >= 8) m |= (av1g_iabs(p3 - p0) > flatThresh) | (av1g_iabs(q3 - q0) > flatThresh);
         flatMask = !m;
     }
     if (filterSize >= 16 && flatMask) {
         const int q4 = S_(4), q5 = S_(5), q6 = S_(6), p4 = S_(-5), p5 = S_(-6), p6 = S_(-7);
-        const int m = (av1g_iabs(p6 - p0) > 1) | (av1g_iabs(q6 - q0) > 1) | (av1g_iabs(p5 - p0) > 1) | (av1g_iabs(q5 - q0) > 1) |
-                      (av1g_iabs(p4 - p0) > 1) | (av1g_iabs(q4 - q0) > 1);
+        const int m = (av1g_iabs(p6 - p0) > flatThresh) | (av1g_iabs(q6 - q0) > flatThresh) |
+                      (av1g_iabs(p5 - p0) > flatThresh) | (av1g_iabs(q5 - q0) > flatThresh) |
+                      (av1g_iabs(p4 - p0) > flatThresh) | (av1g_iabs(q4 - q0) > flatThresh);
         flatMask2 = !m;
     }
-    if (filterSize == 4 || !flatMask) {  /* narrow filter (7.14.6.3) */
+    if (filterSize == 4 || !flatMask) {  /* narrow filter (7.14.6.3): +4/+3 do not shift with BitDepth */
         AV1G_PF_STAT(hevMask ? AV1G_PF_LF_NARROW_HEV : AV1G_PF_LF_NARROW);
-#define C4(v) av1g_clip3(-128, 127, (v))
-        const int ps1 = p1 - 128, ps0 = p0 - 128, qs0 = q0 - 128, qs1 = q1 - 128;
+#define C4(v) av1g_clip3(-mid, mid - 1, (v))
+        const int ps1 = p1 - mid, ps0 = p0 - mid, qs0 = q0 - mid, qs1 = q1 - mid;
         int filter = hevMask ? C4(ps1 - qs1) : 0;
         filter = C4(filter + 3 * (qs0 - ps0));
         const int filter1 = C4(filter + 4) >> 3, filter2 = C4(filter + 3) >> 3;
-        q0p[0] = (uint8_t)(C4(qs0 - filter1) + 128);
-        q0p[-step] = (uint8_t)(C4(ps0 + filter2) + 128);
+        q0p[0] = (Sample)(C4(qs0 - filter1) + mid);
+        q0p[-step] = (Sample)(C4(ps0 + filter2) + mid);
         if (!hevMask) {
             const int fr = av1g_round2(filter1, 1);
-            q0p[step] = (uint8_t)(C4(qs1 - fr) + 128);
-            q0p[-2 * step] = (uint8_t)(C4(ps1 + fr) + 128);
+            q0p[step] = (Sample)(C4(qs1 - fr) + mid);
+            q0p[-2 * step] = (Sample)(C4(ps1 + fr) + mid);
         }
 #undef C4
         return;
@@ -225,15 +240,20 @@ AV1G_HD void av1g_lf_line(AV1G_DEV uint8_t *q0p, ptrdiff_t step, int plane, int 
     const int log2Size = (filterSize == 8 || !flatMask2) ? 3 : 4;
     const int n = log2Size == 4 ? 6 : plane == 0 ? 3 : 2;
     AV1G_PF_STAT(n == 6 ? AV1G_PF_LF_WIDE16 : n == 3 ? AV1G_PF_LF_WIDE8 : AV1G_PF_LF_WIDE6);
-    if (n == 6) av1g_lf_wide(q0p, step, 6, 1, 4);
-    else if (n == 3) av1g_lf_wide(q0p, step, 3, 0, 3);
-    else av1g_lf_wide(q0p, step, 2, 1, 3);
+    if (n == 6) av1g_lf_wide_t<Sample>(q0p, step, 6, 1, 4);
+    else if (n == 3) av1g_lf_wide_t<Sample>(q0p, step, 3, 0, 3);
+    else av1g_lf_wide_t<Sample>(q0p, step, 2, 1, 3);
 #undef S_
+}
+
+AV1G_HD void av1g_lf_line(AV1G_DEV uint8_t *q0p, ptrdiff_t step, int plane, int filterSize, int limit, int blimit, int thresh) {
+    av1g_lf_line_t<uint8_t, 8>(q0p, step, plane, filterSize, limit, blimit, thresh);
 }
 
 /* Edge loop filter process (7.14.2): plane, pass, luma 4x4 position (row, col) - the 4
  * lines of one edge segment.  Callers visit row/col in steps of 2 for 4:2:0 chroma (1 << ss). */
-AV1G_HD void av1g_lf_edge(AV1G_CONST const av1g_pf_frame *f, int plane, int pass, int row, int col) {
+template <typename Sample, int BD>
+AV1G_HD void av1g_lf_edge_t(AV1G_CONST const av1g_pf_frame *f, int plane, int pass, int row, int col) {
     const int sub = av1g_pf_sub(f, plane);
     const int x = col * 4, y = row * 4;
     if (x >= f->W || y >= f->H) return;
@@ -274,15 +294,22 @@ AV1G_HD void av1g_lf_edge(AV1G_CONST const av1g_pf_frame *f, int plane, int pass
     const int lvl = f->lfLevel[plane == 0 ? pass : plane + 1];
     if (lvl == 0) return;
     const int shift = f->sharpness > 4 ? 2 : f->sharpness > 0 ? 1 : 0;
-    const int limit = f->sharpness > 0 ? av1g_clip3(1, 9 - f->sharpness, lvl >> shift) : ((lvl >> shift) > 1 ? lvl >> shift : 1);
-    const int blimit = 2 * (lvl + 2) + limit, thresh = lvl >> 4;
-    AV1G_DEV uint8_t *pl = f->plane[plane];
+    const int rawLimit = f->sharpness > 0 ? av1g_clip3(1, 9 - f->sharpness, lvl >> shift) : ((lvl >> shift) > 1 ? lvl >> shift : 1);
+    constexpr int bdShift = BD - 8;
+    const int limit = rawLimit << bdShift;
+    const int blimit = (2 * (lvl + 2) + rawLimit) << bdShift;
+    const int thresh = (lvl >> 4) << bdShift;
+    AV1G_DEV Sample *pl = (AV1G_DEV Sample *)f->plane[plane];
     const int st = f->stride[plane];
     const ptrdiff_t step = pass == 0 ? 1 : st;
     for (int i = 0; i < 4; i++) {
-        AV1G_DEV uint8_t *q0 = pl + (size_t)(yP + (pass == 0) * i) * st + xP + (pass == 1) * i;
-        av1g_lf_line(q0, step, plane, filterSize, limit, blimit, thresh);
+        AV1G_DEV Sample *q0 = pl + (size_t)(yP + (pass == 0) * i) * st + xP + (pass == 1) * i;
+        av1g_lf_line_t<Sample, BD>(q0, step, plane, filterSize, limit, blimit, thresh);
     }
+}
+
+AV1G_HD void av1g_lf_edge(AV1G_CONST const av1g_pf_frame *f, int plane, int pass, int row, int col) {
+    av1g_lf_edge_t<uint8_t, 8>(f, plane, pass, row, col);
 }
 
 /* Whole-frame deblocking in the spec's order (host reference). */
@@ -309,8 +336,9 @@ AV1G_HD int av1g_floor_log2(uint32_t x) {  /* FloorLog2; -1 for 0 */
 }
 
 /* CDEF direction process (7.15.2) for the 8x8 luma block at src */
-template <typename SrcPtr>
-AV1G_HD void av1g_cdef_direction(SrcPtr src, int stride, AV1G_THR int *yDir, AV1G_THR int *var) {
+template <int BD, typename SrcPtr>
+AV1G_HD void av1g_cdef_direction_t(SrcPtr src, int stride, AV1G_THR int *yDir, AV1G_THR int *var) {
+    constexpr int bdShift = BD - 8;
     int cost[8] = {0, 0, 0, 0, 0, 0, 0, 0};
     int partial[8][15];
     AV1G_UNROLL
@@ -321,7 +349,7 @@ AV1G_HD void av1g_cdef_direction(SrcPtr src, int stride, AV1G_THR int *yDir, AV1
     for (int i = 0; i < 8; i++)
         AV1G_UNROLL
         for (int j = 0; j < 8; j++) {
-            const int x = src[i * stride + j] - 128;
+            const int x = ((int)src[i * stride + j] >> bdShift) - 128;
             partial[0][i + j] += x;
             partial[1][i + j / 2] += x;
             partial[2][i] += x;
@@ -363,6 +391,11 @@ AV1G_HD void av1g_cdef_direction(SrcPtr src, int stride, AV1G_THR int *yDir, AV1
     *var = (bestCost - cost[(d + 4) & 7]) >> 10;
 }
 
+template <typename SrcPtr>
+AV1G_HD void av1g_cdef_direction(SrcPtr src, int stride, AV1G_THR int *yDir, AV1G_THR int *var) {
+    av1g_cdef_direction_t<8>(src, stride, yDir, var);
+}
+
 /* constrain() of 7.15.3 with dampingAdj = Max(0, damping - FloorLog2(threshold)) precomputed */
 AV1G_HD int av1g_cdef_constrain_adj(int diff, int threshold, int dampingAdj) {
     if (!threshold) return 0;
@@ -396,19 +429,26 @@ AV1G_HD int av1g_cdef_active_idx(AV1G_CONST const av1g_pf_frame *f, int r, int c
 }
 
 /* Strengths / directions of an active block from its direction-process outputs (7.15.1). */
-AV1G_HD av1g_cdef_blk av1g_cdef_params(AV1G_CONST const av1g_pf_frame *f, int idx, int yDir, int var) {
+template <int BD>
+AV1G_HD av1g_cdef_blk av1g_cdef_params_t(AV1G_CONST const av1g_pf_frame *f, int idx, int yDir, int var) {
+    constexpr int coeffShift = BD - 8;
     av1g_cdef_blk o;
     o.filtered = 1;
     const int pri = f->cdefYPri[idx];
     o.yDir = pri == 0 ? 0 : yDir;
     int varStr = 0;
     if (var >> 6) { varStr = av1g_floor_log2((uint32_t)(var >> 6)); if (varStr > 12) varStr = 12; }
-    o.yPri = var ? (pri * (4 + varStr) + 8) >> 4 : 0;
-    o.ySec = f->cdefYSec[idx];
-    o.uvPri = f->cdefUVPri[idx];
-    o.uvSec = f->cdefUVSec[idx];
+    /* Spec 7.15.1: shift primary strength left by (BitDepth - 8) BEFORE var_str modulation. */
+    o.yPri = var ? (((pri << coeffShift) * (4 + varStr)) + 8) >> 4 : 0;
+    o.ySec = f->cdefYSec[idx] << coeffShift;
+    o.uvPri = f->cdefUVPri[idx] << coeffShift;
+    o.uvSec = f->cdefUVSec[idx] << coeffShift;
     o.uvDir = o.uvPri == 0 ? 0 : yDir;  /* Cdef_Uv_Dir[1][1] (4:2:0) and [0][0] (4:4:4) are the identity */
     return o;
+}
+
+AV1G_HD av1g_cdef_blk av1g_cdef_params(AV1G_CONST const av1g_pf_frame *f, int idx, int yDir, int var) {
+    return av1g_cdef_params_t<8>(f, idx, yDir, var);
 }
 
 /* r, c: 8x8 block position in luma 4x4 units (even).  src0: deblocked luma plane. */
@@ -431,12 +471,13 @@ AV1G_TABLE(int8_t, Cdef_Directions, [8][2][2], {-1, 1, -2, 2, 0, 1, -1, 2, 0, 1,
                                                1,  1, 2,  2, 1, 0, 2,  1, 1, 0, 2, 0, 1, 0, 2, -1})
 
 /* CDEF filter process (7.15.3) for the sample at plane coordinates (x, y) of the deblocked
- * plane src.  damping: CdefDamping for luma, CdefDamping - 1 for chroma. */
-template <typename SrcPtr>
-AV1G_HD int av1g_cdef_pixel(AV1G_CONST const av1g_pf_frame *f, SrcPtr src, int sstride, int plane, int x, int y, int priStr,
-                            int secStr, int damping, int dir) {
+ * plane src.  damping: CdefDamping + (BD - 8) for luma, minus 1 for chroma. */
+template <int BD, typename SrcPtr>
+AV1G_HD int av1g_cdef_pixel_t(AV1G_CONST const av1g_pf_frame *f, SrcPtr src, int sstride, int plane, int x, int y, int priStr,
+                              int secStr, int damping, int dir) {
+    constexpr int coeffShift = BD - 8;
     const int sub = av1g_pf_sub(f, plane);
-    const int x0v = src[(size_t)y * sstride + x];
+    const int x0v = (int)src[(size_t)y * sstride + x];
     /* Glass Act: a strength of 0 leaves its taps unread.  They add nothing to the sum, and the
      * clamp to every tap's range, theirs included, can't bind without them: a set's weights total
      * 12 (2 * (4 + 2) or 2 * (3 + 3) primary, 4 * (2 + 1) secondary) and a constrained difference
@@ -445,6 +486,7 @@ AV1G_HD int av1g_cdef_pixel(AV1G_CONST const av1g_pf_frame *f, SrcPtr src, int s
      * (8 + sum - (sum < 0)) >> 4 within [-D-, D+].  The same samples, fewer loads. */
     if (!priStr && !secStr) return x0v;
     const int priAdj = av1g_cdef_damping_adj(priStr, damping), secAdj = av1g_cdef_damping_adj(secStr, damping);
+    const int priOdd = (priStr >> coeffShift) & 1;
     int sum = 0, mx = x0v, mn = x0v;
     /* two samples or more from every edge of the frame: every tap is inside it */
     const int inside = x >= 2 && y >= 2 && (((y + 2) << sub) >> 2) < f->MiRows && (((x + 2) << sub) >> 2) < f->MiCols;
@@ -459,9 +501,9 @@ AV1G_HD int av1g_cdef_pixel(AV1G_CONST const av1g_pf_frame *f, SrcPtr src, int s
                 const int yy = y + sign * AV1G_T(Cdef_Directions)[dd][k][0], xx = x + sign * AV1G_T(Cdef_Directions)[dd][k][1];
                 /* is_inside_filter_region: the frame (MiRows x MiCols in luma 4x4 units) */
                 if (!inside && (yy < 0 || xx < 0 || ((yy << sub) >> 2) >= f->MiRows || ((xx << sub) >> 2) >= f->MiCols)) continue;
-                const int p = src[(size_t)yy * sstride + xx];
-                /* Cdef_Pri_Taps[priStr & 1][k] ({4, 2}, {3, 3}) and Cdef_Sec_Taps[k] ({2, 1}) */
-                if (t == 0) sum += ((priStr & 1) ? 3 : 4 - 2 * k) * av1g_cdef_constrain_adj(p - x0v, priStr, priAdj);
+                const int p = (int)src[(size_t)yy * sstride + xx];
+                /* Cdef_Pri_Taps[(priStr >> (BD - 8)) & 1][k] ({4, 2}, {3, 3}) and Cdef_Sec_Taps[k] ({2, 1}) */
+                if (t == 0) sum += (priOdd ? 3 : 4 - 2 * k) * av1g_cdef_constrain_adj(p - x0v, priStr, priAdj);
                 else sum += (2 - k) * av1g_cdef_constrain_adj(p - x0v, secStr, secAdj);
                 mx = p > mx ? p : mx;
                 mn = p < mn ? p : mn;
@@ -469,6 +511,12 @@ AV1G_HD int av1g_cdef_pixel(AV1G_CONST const av1g_pf_frame *f, SrcPtr src, int s
     const int v = x0v + ((8 + sum - (sum < 0)) >> 4);
     if (v < mn || v > mx) AV1G_PF_STAT(AV1G_PF_CDEF_CLAMPED);
     return av1g_clip3(mn, mx, v);
+}
+
+template <typename SrcPtr>
+AV1G_HD int av1g_cdef_pixel(AV1G_CONST const av1g_pf_frame *f, SrcPtr src, int sstride, int plane, int x, int y, int priStr,
+                            int secStr, int damping, int dir) {
+    return av1g_cdef_pixel_t<8>(f, src, sstride, plane, x, y, priStr, secStr, damping, dir);
 }
 
 /* CDEF block process (7.15.1) for the 8x8 luma block at 4x4 position (r, c), all planes:

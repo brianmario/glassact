@@ -12,7 +12,7 @@
 //! - only x: Clip1(Round2(Round2(sum, 3), 4));
 //! - only y: Clip1(Round2(sum, 7)) (the first pass is 16 * sample);
 //! - both: the two passes.
-use super::clip1;
+use super::Sample;
 use crate::tables::*;
 
 #[cfg(target_arch = "aarch64")]
@@ -20,29 +20,33 @@ use crate::tables::*;
 mod neon;
 
 /// A reference plane: `w` x `h` samples (the reference frame's plane size: lastX + 1, lastY + 1)
-/// at `stride`.
+/// at `stride` (in samples).
 #[derive(Clone, Copy, Debug)]
-pub struct RefPlane<'a> {
-    pub data: &'a [u8],
+pub struct RefPlaneS<'a, P: Sample> {
+    pub data: &'a [P],
     pub stride: usize,
     pub w: i32,
     pub h: i32,
 }
+pub type RefPlane<'a> = RefPlaneS<'a, u8>;
+pub type RefPlane16<'a> = RefPlaneS<'a, u16>;
 
 /// The largest block: 64 x 64 luma.
 pub const MC_MAX: usize = 64;
 const WIN: usize = MC_MAX + 7;
 
 /// [`predict_inter`]'s scratch: the edge-clamped source window and the first pass.
-pub struct McScratch {
-    patch: [u8; WIN * WIN],
+pub struct McScratchS<P: Sample> {
+    patch: [P; WIN * WIN],
     inter: [i16; WIN * MC_MAX],
 }
+pub type McScratch = McScratchS<u8>;
+pub type McScratch16 = McScratchS<u16>;
 
-impl Default for McScratch {
+impl<P: Sample> Default for McScratchS<P> {
     fn default() -> Self {
-        McScratch {
-            patch: [0; WIN * WIN],
+        McScratchS {
+            patch: [P::default(); WIN * WIN],
             inter: [0; WIN * MC_MAX],
         }
     }
@@ -87,6 +91,21 @@ pub fn predict_inter_ref(
     dst: &mut [u8],
     dst_stride: usize,
 ) {
+    predict_inter_ref_sample(r, sub, x, y, w, h, mv, filters, dst, dst_stride);
+}
+
+pub fn predict_inter_ref_sample<P: Sample>(
+    r: &RefPlaneS<P>,
+    sub: i32,
+    x: i32,
+    y: i32,
+    w: usize,
+    h: usize,
+    mv: [i32; 2],
+    filters: [usize; 2],
+    dst: &mut [P],
+    dst_stride: usize,
+) {
     // 7.11.3.3, with RefUpscaledWidth = FrameWidth and RefFrameHeight = FrameHeight
     let scale = 1i64 << REF_SCALE_SHIFT;
     let half = 1i64 << (SUBPEL_BITS - 1);
@@ -106,7 +125,7 @@ pub fn predict_inter_ref(
     let start_x = round2signed(base_x, sh) + off;
     let start_y = round2signed(base_y, sh) + off;
     let step = round2signed(scale, REF_SCALE_SHIFT - SCALE_SUBPEL_BITS);
-    // 7.11.3.4
+    // 7.11.3.4 (InterRound0 = 3, InterRound1 = 11 for both 8-bit and 10-bit single prediction)
     let (last_x, last_y) = (r.w as i64 - 1, r.h as i64 - 1);
     let ih = ((((h as i64 - 1) * step + (1 << SCALE_SUBPEL_BITS) - 1) >> SCALE_SUBPEL_BITS) + 8) as usize;
     let fh = &Subpel_Filters[filters[0]];
@@ -119,7 +138,7 @@ pub fn predict_inter_ref(
             for t in 0..8 {
                 let yy = ((start_y >> 10) + rr as i64 - 3).clamp(0, last_y) as usize;
                 let xx = ((p >> 10) + t as i64 - 3).clamp(0, last_x) as usize;
-                s += fh[((p >> 6) & SUBPEL_MASK as i64) as usize][t] as i32 * r.data[yy * r.stride + xx] as i32;
+                s += fh[((p >> 6) & SUBPEL_MASK as i64) as usize][t] as i32 * r.data[yy * r.stride + xx].to_i32();
             }
             inter[rr * w + c] = (s + 4) >> 3;
         }
@@ -131,14 +150,12 @@ pub fn predict_inter_ref(
             for t in 0..8 {
                 s += fv[((p >> 6) & SUBPEL_MASK as i64) as usize][t] as i32 * inter[((p >> 10) as usize + t) * w + c];
             }
-            dst[rr * dst_stride + c] = clip1((s + 1024) >> 11) as u8;
+            dst[rr * dst_stride + c] = P::clip((s + 1024) >> 11);
         }
     }
 }
 
-/// [`predict_inter_ref`]'s result, fast: whole-sample positions skip their pass, the source is
-/// read in place when the block's window is inside the reference (else from an edge-clamped
-/// copy), and the filters run on NEON vectors for blocks 8 or more wide.
+/// [`predict_inter_ref`]'s result, fast (8-bit).
 pub fn predict_inter(
     r: &RefPlane,
     sub: i32,
@@ -152,15 +169,30 @@ pub fn predict_inter(
     dst_stride: usize,
     s: &mut McScratch,
 ) {
+    predict_inter_sample(r, sub, x, y, w, h, mv, filters, dst, dst_stride, s);
+}
+
+pub fn predict_inter_sample<P: Sample>(
+    r: &RefPlaneS<P>,
+    sub: i32,
+    x: i32,
+    y: i32,
+    w: usize,
+    h: usize,
+    mv: [i32; 2],
+    filters: [usize; 2],
+    dst: &mut [P],
+    dst_stride: usize,
+    s: &mut McScratchS<P>,
+) {
     debug_assert!(w <= MC_MAX && h <= MC_MAX);
     let (px, py) = mc_position(x, y, mv, sub);
     let (ix, fx, iy, fy) = (px >> 4, (px & 15) as usize, py >> 4, (py & 15) as usize);
     let (mx, my) = ((fx != 0) as i32 * 3, (fy != 0) as i32 * 3);
-    // the source window: the block, with 3 samples before and 4 after along a filtered axis
     let (wx0, wy0) = (ix - mx, iy - my);
     let (ww, wh) = (w + 7 * (fx != 0) as usize, h + 7 * (fy != 0) as usize);
     let inside = wx0 >= 0 && wy0 >= 0 && wx0 + ww as i32 <= r.w && wy0 + wh as i32 <= r.h;
-    let (src, ss, base): (&[u8], usize, usize) = if inside {
+    let (src, ss, base): (&[P], usize, usize) = if inside {
         (r.data, r.stride, wy0 as usize * r.stride + wx0 as usize)
     } else {
         let p = &mut s.patch[..ww * wh];
@@ -179,13 +211,11 @@ pub fn predict_inter(
     };
     match (fx != 0, fy != 0) {
         (false, false) => match w {
-            // (rows of a block's width as fixed-size arrays: inline moves, not a memmove call a
-            // row, which a copied 64x64's 128 rows of 32 and 64 samples were mostly the cost of)
-            64 => copy_rows::<64>(src, ss, base, h, dst, dst_stride),
-            32 => copy_rows::<32>(src, ss, base, h, dst, dst_stride),
-            16 => copy_rows::<16>(src, ss, base, h, dst, dst_stride),
-            8 => copy_rows::<8>(src, ss, base, h, dst, dst_stride),
-            4 => copy_rows::<4>(src, ss, base, h, dst, dst_stride),
+            64 => copy_rows::<P, 64>(src, ss, base, h, dst, dst_stride),
+            32 => copy_rows::<P, 32>(src, ss, base, h, dst, dst_stride),
+            16 => copy_rows::<P, 16>(src, ss, base, h, dst, dst_stride),
+            8 => copy_rows::<P, 8>(src, ss, base, h, dst, dst_stride),
+            4 => copy_rows::<P, 4>(src, ss, base, h, dst, dst_stride),
             _ => {
                 for rr in 0..h {
                     dst[rr * dst_stride..rr * dst_stride + w].copy_from_slice(&src[base + rr * ss..base + rr * ss + w]);
@@ -194,101 +224,191 @@ pub fn predict_inter(
         },
         (true, false) => {
             let f = &Subpel_Filters[filters[0]][fx];
-            h_only(&src[base..], ss, w, h, f, dst, dst_stride);
+            h_only_sample(&src[base..], ss, w, h, f, dst, dst_stride);
         }
         (false, true) => {
             let f = &Subpel_Filters[filters[1]][fy];
-            v_only(&src[base..], ss, w, h, f, dst, dst_stride);
+            v_only_sample(&src[base..], ss, w, h, f, dst, dst_stride);
         }
         (true, true) => {
             let f0 = &Subpel_Filters[filters[0]][fx];
             let f1 = &Subpel_Filters[filters[1]][fy];
-            h_pass(&src[base..], ss, w, h + 7, f0, &mut s.inter);
-            v_pass(&s.inter, w, h, f1, dst, dst_stride);
+            h_pass_sample(&src[base..], ss, w, h + 7, f0, &mut s.inter);
+            v_pass_sample(&s.inter, w, h, f1, dst, dst_stride);
         }
     }
 }
 
 /// A whole-sample prediction: `h` rows of `W` samples from `src` at `base` (stride `ss`) to `dst`.
 #[inline(always)]
-fn copy_rows<const W: usize>(src: &[u8], ss: usize, base: usize, h: usize, dst: &mut [u8], ds: usize) {
+fn copy_rows<P: Copy, const W: usize>(src: &[P], ss: usize, base: usize, h: usize, dst: &mut [P], ds: usize) {
     for rr in 0..h {
-        let s: &[u8; W] = src[base + rr * ss..][..W].try_into().unwrap();
-        let d: &mut [u8; W] = (&mut dst[rr * ds..][..W]).try_into().unwrap();
+        let s: &[P; W] = src[base + rr * ss..][..W].try_into().unwrap();
+        let d: &mut [P; W] = (&mut dst[rr * ds..][..W]).try_into().unwrap();
         *d = *s;
     }
 }
 
 /// Horizontal only: `src` is the window's top-left (3 samples left of the block).
-fn h_only(src: &[u8], ss: usize, w: usize, h: usize, f: &[i16; 8], dst: &mut [u8], ds: usize) {
+fn h_only_sample<P: Sample>(src: &[P], ss: usize, w: usize, h: usize, f: &[i16; 8], dst: &mut [P], ds: usize) {
     #[cfg(target_arch = "aarch64")]
     if w.is_multiple_of(8) {
-        return neon::h_only(src, ss, w, h, f, dst, ds);
+        if let (Some(s8), Some(d8)) = (P::as_u8_slice(src), P::as_u8_slice_mut(dst)) {
+            return neon::h_only(s8, ss, w, h, f, d8, ds);
+        }
+        if let (Some(s16), Some(d16)) = (P::as_u16_slice(src), P::as_u16_slice_mut(dst)) {
+            return neon::h_only_16(s16, ss, w, h, f, d16, ds);
+        }
     }
-    h_only_scalar(src, ss, w, h, f, dst, ds)
+    h_only_scalar_sample(src, ss, w, h, f, dst, ds)
 }
 
+#[cfg(test)]
+fn h_only(src: &[u8], ss: usize, w: usize, h: usize, f: &[i16; 8], dst: &mut [u8], ds: usize) {
+    h_only_sample(src, ss, w, h, f, dst, ds);
+}
+
+#[cfg(test)]
 pub(crate) fn h_only_scalar(src: &[u8], ss: usize, w: usize, h: usize, f: &[i16; 8], dst: &mut [u8], ds: usize) {
+    h_only_scalar_sample(src, ss, w, h, f, dst, ds);
+}
+
+pub(crate) fn h_only_scalar_sample<P: Sample>(
+    src: &[P],
+    ss: usize,
+    w: usize,
+    h: usize,
+    f: &[i16; 8],
+    dst: &mut [P],
+    ds: usize,
+) {
     for r in 0..h {
         let s = &src[r * ss..];
         for c in 0..w {
-            let sum: i32 = (0..8).map(|t| f[t] as i32 * s[c + t] as i32).sum();
-            dst[r * ds + c] = clip1((((sum + 4) >> 3) + 8) >> 4) as u8;
+            let sum: i32 = (0..8).map(|t| f[t] as i32 * s[c + t].to_i32()).sum();
+            dst[r * ds + c] = P::clip((((sum + 4) >> 3) + 8) >> 4);
         }
     }
 }
 
 /// Vertical only: `src` is the window's top-left (3 rows above the block).
-fn v_only(src: &[u8], ss: usize, w: usize, h: usize, f: &[i16; 8], dst: &mut [u8], ds: usize) {
+fn v_only_sample<P: Sample>(src: &[P], ss: usize, w: usize, h: usize, f: &[i16; 8], dst: &mut [P], ds: usize) {
     #[cfg(target_arch = "aarch64")]
     if w.is_multiple_of(8) {
-        return neon::v_only(src, ss, w, h, f, dst, ds);
+        if let (Some(s8), Some(d8)) = (P::as_u8_slice(src), P::as_u8_slice_mut(dst)) {
+            return neon::v_only(s8, ss, w, h, f, d8, ds);
+        }
+        if let (Some(s16), Some(d16)) = (P::as_u16_slice(src), P::as_u16_slice_mut(dst)) {
+            return neon::v_only_16(s16, ss, w, h, f, d16, ds);
+        }
     }
-    v_only_scalar(src, ss, w, h, f, dst, ds)
+    v_only_scalar_sample(src, ss, w, h, f, dst, ds)
 }
 
+#[cfg(test)]
+fn v_only(src: &[u8], ss: usize, w: usize, h: usize, f: &[i16; 8], dst: &mut [u8], ds: usize) {
+    v_only_sample(src, ss, w, h, f, dst, ds);
+}
+
+#[cfg(test)]
 pub(crate) fn v_only_scalar(src: &[u8], ss: usize, w: usize, h: usize, f: &[i16; 8], dst: &mut [u8], ds: usize) {
+    v_only_scalar_sample(src, ss, w, h, f, dst, ds);
+}
+
+pub(crate) fn v_only_scalar_sample<P: Sample>(
+    src: &[P],
+    ss: usize,
+    w: usize,
+    h: usize,
+    f: &[i16; 8],
+    dst: &mut [P],
+    ds: usize,
+) {
     for r in 0..h {
         for c in 0..w {
-            let sum: i32 = (0..8).map(|t| f[t] as i32 * src[(r + t) * ss + c] as i32).sum();
-            dst[r * ds + c] = clip1((sum + 64) >> 7) as u8;
+            let sum: i32 = (0..8).map(|t| f[t] as i32 * src[(r + t) * ss + c].to_i32()).sum();
+            dst[r * ds + c] = P::clip((sum + 64) >> 7);
         }
     }
 }
 
 /// The first pass of both: `rows` rows of Round2(sum, 3) into `inter` (stride `w`).
-fn h_pass(src: &[u8], ss: usize, w: usize, rows: usize, f: &[i16; 8], inter: &mut [i16]) {
+fn h_pass_sample<P: Sample>(src: &[P], ss: usize, w: usize, rows: usize, f: &[i16; 8], inter: &mut [i16]) {
     #[cfg(target_arch = "aarch64")]
     if w.is_multiple_of(8) {
-        return neon::h_pass(src, ss, w, rows, f, inter);
+        if let Some(s8) = P::as_u8_slice(src) {
+            return neon::h_pass(s8, ss, w, rows, f, inter);
+        }
+        if let Some(s16) = P::as_u16_slice(src) {
+            return neon::h_pass_16(s16, ss, w, rows, f, inter);
+        }
     }
-    h_pass_scalar(src, ss, w, rows, f, inter)
+    h_pass_scalar_sample(src, ss, w, rows, f, inter)
 }
 
+#[cfg(test)]
+fn h_pass(src: &[u8], ss: usize, w: usize, rows: usize, f: &[i16; 8], inter: &mut [i16]) {
+    h_pass_sample(src, ss, w, rows, f, inter);
+}
+
+#[cfg(test)]
 pub(crate) fn h_pass_scalar(src: &[u8], ss: usize, w: usize, rows: usize, f: &[i16; 8], inter: &mut [i16]) {
+    h_pass_scalar_sample(src, ss, w, rows, f, inter);
+}
+
+pub(crate) fn h_pass_scalar_sample<P: Sample>(
+    src: &[P],
+    ss: usize,
+    w: usize,
+    rows: usize,
+    f: &[i16; 8],
+    inter: &mut [i16],
+) {
     for r in 0..rows {
         let s = &src[r * ss..];
         for c in 0..w {
-            let sum: i32 = (0..8).map(|t| f[t] as i32 * s[c + t] as i32).sum();
+            let sum: i32 = (0..8).map(|t| f[t] as i32 * s[c + t].to_i32()).sum();
             inter[r * w + c] = ((sum + 4) >> 3) as i16;
         }
     }
 }
 
 /// The second pass of both: Clip1(Round2(sum, 11)).
-fn v_pass(inter: &[i16], w: usize, h: usize, f: &[i16; 8], dst: &mut [u8], ds: usize) {
+fn v_pass_sample<P: Sample>(inter: &[i16], w: usize, h: usize, f: &[i16; 8], dst: &mut [P], ds: usize) {
     #[cfg(target_arch = "aarch64")]
     if w.is_multiple_of(8) {
-        return neon::v_pass(inter, w, h, f, dst, ds);
+        if let Some(d8) = P::as_u8_slice_mut(dst) {
+            return neon::v_pass(inter, w, h, f, d8, ds);
+        }
+        if let Some(d16) = P::as_u16_slice_mut(dst) {
+            return neon::v_pass_16(inter, w, h, f, d16, ds);
+        }
     }
-    v_pass_scalar(inter, w, h, f, dst, ds)
+    v_pass_scalar_sample(inter, w, h, f, dst, ds)
 }
 
+#[cfg(test)]
+fn v_pass(inter: &[i16], w: usize, h: usize, f: &[i16; 8], dst: &mut [u8], ds: usize) {
+    v_pass_sample(inter, w, h, f, dst, ds);
+}
+
+#[cfg(test)]
 pub(crate) fn v_pass_scalar(inter: &[i16], w: usize, h: usize, f: &[i16; 8], dst: &mut [u8], ds: usize) {
+    v_pass_scalar_sample(inter, w, h, f, dst, ds);
+}
+
+pub(crate) fn v_pass_scalar_sample<P: Sample>(
+    inter: &[i16],
+    w: usize,
+    h: usize,
+    f: &[i16; 8],
+    dst: &mut [P],
+    ds: usize,
+) {
     for r in 0..h {
         for c in 0..w {
             let sum: i32 = (0..8).map(|t| f[t] as i32 * inter[(r + t) * w + c] as i32).sum();
-            dst[r * ds + c] = clip1((sum + 1024) >> 11) as u8;
+            dst[r * ds + c] = P::clip((sum + 1024) >> 11);
         }
     }
 }
@@ -296,7 +416,7 @@ pub(crate) fn v_pass_scalar(inter: &[i16], w: usize, h: usize, f: &[i16; 8], dst
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dsp::Rng;
+    use crate::dsp::{Rng, clip1};
 
     fn plane(r: &mut Rng, w: usize, h: usize, stride: usize, smooth: bool) -> Vec<u8> {
         let mut p = vec![0u8; stride * h];

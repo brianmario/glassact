@@ -1100,8 +1100,9 @@ extension HostEngine {
     /// Never empty while any is negotiated. A loss of room waits for the next region; a gain
     /// (or Glass Act's kernels finishing compilation) moves the live region up (`upgradeRegionCodec`).
     var allowedVideoCodecs: [UInt8] {
-        // 10-bit (`pixfmt = 2`) requires HEVC Main10; Glass Act's AV1 encoder is 8-bit only.
-        let pool = colorMode.is10Bit ? negotiatedVideoCodecs.filter { $0 != VideoCodec.av1 } : negotiatedVideoCodecs
+        // `negotiatedVideoCodecs` already excludes AV1 in 10-bit mode unless
+        // Glass Act's hybrid encoder and `WireCaps.videoAV1_10Bit` were both negotiated.
+        let pool = negotiatedVideoCodecs
         guard !videoAV1FromGlassAct && !linkRoom.hasRoom && !policyPreferSmoothness else { return pool }
         let others = pool.filter { !LinkRoomPolicy.governs($0) }
         return others.isEmpty ? pool : others
