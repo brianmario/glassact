@@ -819,6 +819,7 @@ public final class ViewerEngine: @unchecked Sendable {
         // either AV1 bit (§3.8): the decoders pick VideoToolbox's or Glass
         // Act's by what they offered.
         guard let grid, videoCaps & WireCaps.viewerBits(forVideoCodec: codec, glassActAV1: true) != 0,
+              (!colorMode.is10Bit || codec != VideoCodec.av1 || videoCaps & WireCaps.videoAV1_10Bit != 0),
               video.start(region: region, generation: generation, x: x, y: y, w: w, h: h,
                           codec: codec, config: config, grid: grid, native: nativeQueue != nil,
                           colorMode: colorMode) else {

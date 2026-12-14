@@ -852,12 +852,135 @@ fn bench_build_edges() {
         for (which, f) in [("ref", build_edges_ref as F), ("new", build_edges as F)] {
             let tm = std::time::Instant::now();
             for i in 0..iters {
-                let (x, y) = (64 + (i % 5) as i32 * 64, 64 + (i % 3) as i32 * 64);
+                let (x, y) = (64 + (i % 5) * 64, 64 + (i % 3) * 64);
                 let f = std::hint::black_box(f);
                 f(&plane, PW, x, y, lw, lh, true, true, i % 2 == 0, i % 3 == 0, PW as i32 - 1, PW as i32 - 1, &mut a, &mut l);
                 std::hint::black_box((&a, &l));
             }
             println!("{name} {which}: {:.1} ns", tm.elapsed().as_nanos() as f64 / iters as f64);
+        }
+    }
+}
+
+/// 10-bit DSP parity: NEON/SSE paths match scalar reference across dequant, inv_txfm2d, intra pred, and MC.
+#[test]
+fn ten_bit_dsp_simd_matches_scalar() {
+    let mut r = Rng(0x10B1_7D59);
+    // 1. Dequantization (including high-q + QM where step > i16::MAX)
+    for tx_sz in ALL_TX {
+        let n = tx_coeffs(tx_sz);
+        let mut q = vec![0i16; n];
+        let mut q32 = vec![0i32; n];
+        for (a, b) in q.iter_mut().zip(q32.iter_mut()) {
+            let v = r.range(-32767, 32767) as i16;
+            *a = v;
+            *b = v as i32;
+        }
+        for &qi in &[1, 40, 128, 255] {
+            let dc = dc_q_bd(qi, 10);
+            let ac = ac_q_bd(qi, 10);
+            for &qm_lvl in &[0, 7, 15] {
+                let m = qm(qm_lvl < 15, qm_lvl, 0, tx_sz, DCT_DCT);
+                let mut out_simd = vec![0i32; n];
+                let mut out_ref = vec![0i32; n];
+                dequant_bd(&q, &mut out_simd, tx_sz, dc, ac, m, 10);
+                dequant_i32_bd(&q32, &mut out_ref, tx_sz, dc, ac, m, 10);
+                assert_eq!(out_simd, out_ref, "10-bit dequant tx={tx_sz} qi={qi} qm={qm_lvl}");
+            }
+        }
+    }
+    // 2. 2-D inverse transforms: all 19 sizes x 16 tx types, realistic + extreme 18-bit values.
+    let mut dq = vec![0i32; 1024];
+    let mut r_simd = vec![0i32; 4096];
+    let mut r_ref = vec![0i32; 4096];
+    for tx_sz in ALL_TX {
+        let n = tx_coeffs(tx_sz);
+        let area = (tx_w(tx_sz) * tx_h(tx_sz)) as usize;
+        for tx_type in 0..16 {
+            for mode in 0..3 {
+                for v in &mut dq[..n] {
+                    *v = match mode {
+                        0 => r.range(-4000, 4000),
+                        1 => if r.below(8) == 0 { r.range(-131072, 131071) } else { 0 },
+                        _ => if r.below(4) == 0 { r.range(-50000, 50000) } else { 0 },
+                    };
+                }
+                r_simd[..area].fill(0);
+                r_ref[..area].fill(0);
+                let e_simd = inv_txfm2d_bd(&dq[..n], tx_sz, tx_type, 10, &mut r_simd[..area]);
+                let e_ref = inv_txfm2d_scalar_bd(&dq[..n], tx_sz, tx_type, 10, &mut r_ref[..area]);
+                assert_eq!(e_simd, e_ref, "10-bit itx err tx={tx_sz} type={tx_type} mode={mode}");
+                assert_eq!(
+                    &r_simd[..area],
+                    &r_ref[..area],
+                    "10-bit itx res tx={tx_sz} type={tx_type} mode={mode}"
+                );
+            }
+        }
+    }
+    // 3. 10-bit intra prediction (directional + nondirectional + edge filter + upsample).
+    const PW: usize = 160;
+    let plane: Vec<u16> = (0..PW * PW).map(|_| r.below(1024) as u16).collect();
+    for &tx_sz in &[TX_4X4, TX_8X8, TX_16X16, TX_32X32, TX_4X8, TX_8X4, TX_16X8, TX_8X16, TX_32X16, TX_64X64] {
+        let (lw, lh) = (Tx_Width_Log2[tx_sz as usize] as i32, Tx_Height_Log2[tx_sz as usize] as i32);
+        let (w, h) = (1usize << lw, 1usize << lh);
+        let mut a0 = [0u16; EDGE_LEN];
+        let mut l0 = [0u16; EDGE_LEN];
+        build_edges_sample(&plane, PW, 32, 32, lw, lh, true, true, true, true, 127, 127, &mut a0, &mut l0);
+        for mode in 0..=PAETH_PRED {
+            let deltas: &[i32] = if is_directional(mode) { &[-3, 0, 2] } else { &[0] };
+            for &delta in deltas {
+                for &ef in &[false, true] {
+                    let (mut a1, mut l1) = (a0, l0);
+                    let (mut a2, mut l2) = (a0, l0);
+                    let mut d_simd = vec![0u16; w * h];
+                    let mut d_ref = vec![0u16; w * h];
+                    predict_intra_ex_sample(
+                        mode, delta, -1, ef, 0, true, true, lw, lh, 32, 32, 127, 127, &mut a1, &mut l1, &mut d_simd, w,
+                    );
+                    if mode == DC_PRED {
+                        let v = dc_value_sample(&a2, &l2, true, true, lw, lh) as u16;
+                        d_ref.fill(v);
+                    } else if is_directional(mode) {
+                        let pa = Mode_To_Angle[mode as usize] as i32 + delta * ANGLE_STEP;
+                        let (ua, ul) = if ef {
+                            edge_prepare_sample(pa, lw, lh, 0, true, true, 32, 32, 127, 127, &mut a2, &mut l2)
+                        } else {
+                            (0, 0)
+                        };
+                        for i in 0..h {
+                            for j in 0..w {
+                                d_ref[i * w + j] =
+                                    pred_pixel_up_sample(mode, pa, i as i32, j as i32, lw, lh, &a2, &l2, ua, ul) as u16;
+                            }
+                        }
+                    } else {
+                        nondirectional_scalar_sample(mode, lw, lh, &a2, &l2, &mut d_ref, w);
+                    }
+                    assert_eq!(d_simd, d_ref, "10-bit intra tx={tx_sz} mode={mode} delta={delta} ef={ef}");
+                }
+            }
+        }
+    }
+    // 4. 10-bit motion compensation vs spec reference.
+    let rp = RefPlane16 {
+        data: &plane,
+        stride: PW,
+        w: PW as i32,
+        h: PW as i32,
+    };
+    let mut scr = McScratch16::default();
+    for &(w, h) in &[(4, 4), (8, 8), (16, 8), (8, 16), (32, 32), (64, 64)] {
+        for _ in 0..16 {
+            let x = r.range(0, PW as i32 - w as i32);
+            let y = r.range(0, PW as i32 - h as i32);
+            let mv = [r.range(-64, 64), r.range(-64, 64)];
+            let flt = [subpel_filter(EIGHTTAP, w), subpel_filter(EIGHTTAP, h)];
+            let mut d_simd = vec![0u16; w * h];
+            let mut d_ref = vec![0u16; w * h];
+            predict_inter_sample(&rp, 0, x, y, w, h, mv, flt, &mut d_simd, w, &mut scr);
+            predict_inter_ref_sample(&rp, 0, x, y, w, h, mv, flt, &mut d_ref, w);
+            assert_eq!(d_simd, d_ref, "10-bit mc {w}x{h} at ({x},{y}) mv={mv:?}");
         }
     }
 }

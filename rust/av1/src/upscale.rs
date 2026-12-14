@@ -244,6 +244,12 @@ fn narrow(s: i32) -> u8 {
     ((s + 16) >> 5).clamp(0, 255) as u8
 }
 
+/// 10-bit final rounding from exact i32 Q18 accumulator: `(sum + 2^17) >> 18`, clamped to `0..=1023`.
+#[inline(always)]
+fn narrow16(s: i32) -> u16 {
+    ((s + (1 << 17)) >> 18).clamp(0, 1023) as u16
+}
+
 /// The vertical pass, scalar: lanes `from..` of the output row `y` (`ch` samples a pixel).
 fn vertical_scalar(src: &[u8], stride: usize, v: &Axis, y: usize, tmp: &mut [i16], from: usize) {
     let (ws, is) = (v.weights(y), v.indices(y));
@@ -253,6 +259,19 @@ fn vertical_scalar(src: &[u8], stride: usize, v: &Axis, y: usize, tmp: &mut [i16
             s += mulhrs((src[i as usize * stride + x] as i16) << 5, w);
         }
         *t = s as i16;
+    }
+}
+
+/// 10-bit vertical pass, scalar: exact i32 Q15 accumulation, rounded once to Q3 `i16`
+/// (`(sum + 2^11) >> 12`), so flat pictures stay bit-exact across all filters.
+fn vertical_scalar_16(src: &[u16], stride: usize, v: &Axis, y: usize, tmp: &mut [i16], from: usize) {
+    let (ws, is) = (v.weights(y), v.indices(y));
+    for (x, t) in tmp.iter_mut().enumerate().skip(from) {
+        let mut s = 0i32;
+        for (&w, &i) in ws.iter().zip(is) {
+            s += src[i as usize * stride + x] as i32 * w as i32;
+        }
+        *t = ((s + (1 << 11)) >> 12) as i16;
     }
 }
 
@@ -266,6 +285,20 @@ fn horizontal_scalar(tmp: &[i16], h: &Axis, ch: usize, out: &mut [u8], xs: core:
                 s += mulhrs(tmp[i as usize * ch + c], w);
             }
             out[x * ch + c] = narrow(s);
+        }
+    }
+}
+
+/// 10-bit horizontal pass, scalar: exact i32 Q18 accumulation from Q3 `tmp` and Q15 weights.
+fn horizontal_scalar_16(tmp: &[i16], h: &Axis, ch: usize, out: &mut [u16], xs: core::ops::Range<usize>) {
+    for x in xs {
+        let (ws, is) = (h.weights(x), h.indices(x));
+        for c in 0..ch {
+            let mut s = 0i32;
+            for (&w, &i) in ws.iter().zip(is) {
+                s += tmp[i as usize * ch + c] as i32 * w as i32;
+            }
+            out[x * ch + c] = narrow16(s);
         }
     }
 }
@@ -309,6 +342,36 @@ fn row(src: &[u8], stride: usize, ch: usize, h: &Axis, v: &Axis, y: usize, tmp: 
     };
     horizontal_scalar(tmp, h, ch, out, 0..lo);
     horizontal_scalar(tmp, h, ch, out, hi.max(lo)..h.dst);
+}
+
+/// One 10-bit output row: the vertical pass into `tmp`, then the horizontal into `out`.
+#[allow(clippy::too_many_arguments)]
+fn row16(
+    src: &[u16],
+    stride: usize,
+    ch: usize,
+    h: &Axis,
+    v: &Axis,
+    y: usize,
+    tmp: &mut [i16],
+    out: &mut [u16],
+    path: Path,
+) {
+    let n = h.src * ch;
+    let tmp = &mut tmp[..n + PAD];
+    let out = &mut out[..h.dst * ch];
+    let mut done = 0;
+    if path == Path::Simd {
+        done = simd::vertical_16(src, stride, v, y, &mut tmp[..n]);
+    }
+    vertical_scalar_16(src, stride, v, y, &mut tmp[..n], done);
+    let (lo, hi) = match path {
+        Path::Simd if h.two => simd::horizontal_two_16(tmp, h, ch, out),
+        Path::Simd => simd::horizontal_table_16(tmp, h, ch, out),
+        Path::Scalar => (0, 0),
+    };
+    horizontal_scalar_16(tmp, h, ch, out, 0..lo);
+    horizontal_scalar_16(tmp, h, ch, out, hi.max(lo)..h.dst);
 }
 
 /// Upscales pictures, keeping its tables and rows between them.
@@ -444,6 +507,72 @@ impl Upscaler {
         });
         Ok(())
     }
+
+    /// 10-bit [`Upscaler::scale`]: scales `src` (`sw` x `sh` pixels of `ch` interleaved 10-bit
+    /// samples in `0..=1023`, `src_stride` in `u16` samples) up to `dst` (`dw` x `dh`,
+    /// `dst_stride` in `u16` samples).
+    #[allow(clippy::too_many_arguments)]
+    pub fn scale16(
+        &mut self,
+        src: &[u16],
+        sw: usize,
+        sh: usize,
+        src_stride: usize,
+        ch: usize,
+        dst: &mut [u16],
+        dw: usize,
+        dh: usize,
+        dst_stride: usize,
+    ) -> Result<(), Invalid> {
+        if ch != 1 && ch != 4 {
+            return Err(Invalid("channels: 1 or 4"));
+        }
+        if sw == 0 || sh == 0 || dw < sw || dh < sh || dw > 1 << 15 || dh > 1 << 15 {
+            return Err(Invalid("sizes: 1 <= source <= destination <= 32768"));
+        }
+        let need = |w: usize, h: usize, s: usize| (h - 1).checked_mul(s).and_then(|n| n.checked_add(w * ch));
+        if src_stride < sw * ch || dst_stride < dw * ch {
+            return Err(Invalid("a stride shorter than its row"));
+        }
+        if need(sw, sh, src_stride).is_none_or(|n| src.len() < n)
+            || need(dw, dh, dst_stride).is_none_or(|n| dst.len() < n)
+        {
+            return Err(Invalid("a buffer shorter than its picture"));
+        }
+        self.touch(sw, dw);
+        self.touch(sh, dh);
+        let (h, v) = (self.axis(sw, dw), self.axis(sh, dh));
+        let (vpos, vneg) = ((1023 * v.pos + (1 << 11)) >> 12, (1023 * v.neg + (1 << 11)) >> 12);
+        let hpos = h.pos * vpos + h.neg * vneg;
+        let hneg = h.pos * vneg + h.neg * vpos;
+        assert!(
+            vpos.max(vneg) <= i16::MAX as i64 && hpos + (1 << 17) <= i32::MAX as i64 && hneg <= i32::MAX as i64,
+            "upscale16: weights overflow"
+        );
+        for r in &self.rows {
+            let mut r = r.lock().unwrap_or_else(|e| e.into_inner());
+            if r.len() < sw * 4 + PAD {
+                r.resize(sw * 4 + PAD, 0);
+            }
+        }
+        let path = self.path;
+        let bands = dh.div_ceil(BAND_ROWS);
+        let tasks = self.threads.min(bands).max(1);
+        let queue = Mutex::new(dst.chunks_mut(BAND_ROWS * dst_stride).enumerate());
+        let rows = &self.rows;
+        crate::pool::run(tasks, |t| {
+            let mut tmp = rows[t].lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                let next = queue.lock().unwrap_or_else(|e| e.into_inner()).next();
+                let Some((b, band)) = next else { break };
+                for (r, y) in (b * BAND_ROWS..dh.min((b + 1) * BAND_ROWS)).enumerate() {
+                    let out = &mut band[r * dst_stride..];
+                    row16(src, src_stride, ch, h, v, y, &mut tmp, out, path);
+                }
+            }
+        });
+        Ok(())
+    }
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -461,6 +590,15 @@ mod simd {
         (0, 0)
     }
     pub(super) fn horizontal_table(_: &[i16], _: &super::Axis, _: usize, _: &mut [u8]) -> (usize, usize) {
+        (0, 0)
+    }
+    pub(super) fn vertical_16(_: &[u16], _: usize, _: &super::Axis, _: usize, _: &mut [i16]) -> usize {
+        0
+    }
+    pub(super) fn horizontal_two_16(_: &[i16], _: &super::Axis, _: usize, _: &mut [u16]) -> (usize, usize) {
+        (0, 0)
+    }
+    pub(super) fn horizontal_table_16(_: &[i16], _: &super::Axis, _: usize, _: &mut [u16]) -> (usize, usize) {
         (0, 0)
     }
 }
@@ -593,6 +731,141 @@ mod neon {
                     let (c, d) = (vpaddq_s16(p[4], p[5]), vpaddq_s16(p[6], p[7]));
                     let s = vpaddq_s16(vpaddq_s16(a, b), vpaddq_s16(c, d));
                     vst1_u8(o.add(x0), vqrshrun_n_s16::<5>(s));
+                }
+            }
+        }
+        (lo, lo + count * group)
+    }
+
+    #[inline(always)]
+    unsafe fn narrow16_s32(lo: int32x4_t, hi: int32x4_t) -> uint16x8_t {
+        // SAFETY: NEON is baseline on aarch64.
+        unsafe {
+            let rlo = vrshrq_n_s32::<18>(lo);
+            let rhi = vrshrq_n_s32::<18>(hi);
+            vminq_u16(vcombine_u16(vqmovun_s32(rlo), vqmovun_s32(rhi)), vdupq_n_u16(1023))
+        }
+    }
+
+    pub(super) fn vertical_16(src: &[u16], stride: usize, v: &Axis, y: usize, tmp: &mut [i16]) -> usize {
+        let n = tmp.len() / 8 * 8;
+        let (ws, is) = (v.weights(y), v.indices(y));
+        let mut rows = [core::ptr::null::<u16>(); super::MAX_TAPS];
+        for (k, &i) in is.iter().enumerate() {
+            let r = &src[i as usize * stride..][..tmp.len()];
+            rows[k] = r.as_ptr();
+        }
+        let out = tmp.as_mut_ptr();
+        let mut x = 0;
+        while x < n {
+            // SAFETY: x + 8 <= tmp.len(), and each tap row has tmp.len() samples (above).
+            unsafe {
+                let (mut lo, mut hi) = (vdupq_n_s32(0), vdupq_n_s32(0));
+                for k in 0..ws.len() {
+                    // Input samples are in 0..=1023, so bit-cast to i16 is exact.
+                    let p = vreinterpretq_s16_u16(vld1q_u16(rows[k].add(x)));
+                    let w = ws[k];
+                    lo = vmlal_n_s16(lo, vget_low_s16(p), w);
+                    hi = vmlal_high_n_s16(hi, p, w);
+                }
+                vst1q_s16(out.add(x), vcombine_s16(vrshrn_n_s32::<12>(lo), vrshrn_n_s32::<12>(hi)));
+            }
+            x += 8;
+        }
+        n
+    }
+
+    pub(super) fn horizontal_two_16(tmp: &[i16], h: &Axis, ch: usize, out: &mut [u16]) -> (usize, usize) {
+        let r = h.taps / 2;
+        let step = if ch == 4 { 2 } else { 8 };
+        if h.src < 2 * r + step {
+            return (0, 0);
+        }
+        let last = h.src - 1 - r;
+        let count = (last + 1 - r) / step;
+        assert!(tmp.len() >= h.src * ch && out.len() >= h.dst * ch);
+        let t = tmp.as_ptr();
+        let o = out.as_mut_ptr();
+        let taps = h.taps;
+        let mut we = [0i16; super::MAX_TAPS];
+        let mut wo = [0i16; super::MAX_TAPS];
+        we.copy_from_slice(&h.even);
+        wo.copy_from_slice(&h.odd);
+        for s in 0..count {
+            let i = r + s * step;
+            // SAFETY: identical bounds to `horizontal_two`.
+            unsafe {
+                let (mut e0, mut e1) = (vdupq_n_s32(0), vdupq_n_s32(0));
+                let (mut o0, mut o1) = (vdupq_n_s32(0), vdupq_n_s32(0));
+                let (sh, base) = if ch == 4 { (4, i * 4) } else { (1, i) };
+                for k in 0..taps {
+                    let a = vld1q_s16(t.add(base - r * sh + k * sh));
+                    let b = vld1q_s16(t.add(base - r * sh + (k + 1) * sh));
+                    e0 = vmlal_n_s16(e0, vget_low_s16(a), we[k]);
+                    e1 = vmlal_high_n_s16(e1, a, we[k]);
+                    o0 = vmlal_n_s16(o0, vget_low_s16(b), wo[k]);
+                    o1 = vmlal_high_n_s16(o1, b, wo[k]);
+                }
+                if ch == 4 {
+                    vst1q_u16(o.add(2 * base), narrow16_s32(e0, o0));
+                    vst1q_u16(o.add(2 * base + 8), narrow16_s32(e1, o1));
+                } else {
+                    let a0 = vzip1q_s32(e0, o0);
+                    let a1 = vzip2q_s32(e0, o0);
+                    let b0 = vzip1q_s32(e1, o1);
+                    let b1 = vzip2q_s32(e1, o1);
+                    vst1q_u16(o.add(2 * base), narrow16_s32(a0, a1));
+                    vst1q_u16(o.add(2 * base + 8), narrow16_s32(b0, b1));
+                }
+            }
+        }
+        (2 * r, 2 * (r + count * step))
+    }
+
+    pub(super) fn horizontal_table_16(tmp: &[i16], h: &Axis, ch: usize, out: &mut [u16]) -> (usize, usize) {
+        let (lo, hi) = h.inner;
+        let group = if ch == 4 { 2 } else { 8 };
+        let count = hi.saturating_sub(lo) / group;
+        assert!(tmp.len() >= h.src * ch + super::PAD && out.len() >= h.dst * ch);
+        assert!(h.idx.len() >= h.dst * super::MAX_TAPS && h.w.len() >= h.dst * super::MAX_TAPS);
+        let (t, o, wp, ip) = (tmp.as_ptr(), out.as_mut_ptr(), h.w.as_ptr(), h.idx.as_ptr());
+        let taps = h.taps;
+        for g in 0..count {
+            let x0 = lo + g * group;
+            // SAFETY: identical bounds to `horizontal_table`.
+            unsafe {
+                if ch == 4 {
+                    let mut acc = [vdupq_n_s32(0); 2];
+                    for (j, a) in acc.iter_mut().enumerate() {
+                        let x = x0 + j;
+                        let f = *ip.add(x * super::MAX_TAPS) as usize;
+                        for k in 0..taps {
+                            let w = *wp.add(x * super::MAX_TAPS + k);
+                            *a = vmlal_n_s16(*a, vld1_s16(t.add((f + k) * 4)), w);
+                        }
+                    }
+                    vst1q_u16(o.add(x0 * 4), narrow16_s32(acc[0], acc[1]));
+                } else {
+                    let mut p = [vdupq_n_s32(0); 8];
+                    for (j, pj) in p.iter_mut().enumerate() {
+                        let x = x0 + j;
+                        let f = *ip.add(x * super::MAX_TAPS) as usize;
+                        let w = wp.add(x * super::MAX_TAPS);
+                        let tv = vld1q_s16(t.add(f));
+                        let wv = vld1q_s16(w);
+                        let mut acc = vmull_s16(vget_low_s16(tv), vget_low_s16(wv));
+                        acc = vmlal_high_s16(acc, tv, wv);
+                        if taps > 8 {
+                            let tv2 = vld1q_s16(t.add(f + 8));
+                            let wv2 = vld1q_s16(w.add(8));
+                            acc = vmlal_s16(acc, vget_low_s16(tv2), vget_low_s16(wv2));
+                            acc = vmlal_high_s16(acc, tv2, wv2);
+                        }
+                        *pj = acc;
+                    }
+                    let lo4 = vpaddq_s32(vpaddq_s32(p[0], p[1]), vpaddq_s32(p[2], p[3]));
+                    let hi4 = vpaddq_s32(vpaddq_s32(p[4], p[5]), vpaddq_s32(p[6], p[7]));
+                    vst1q_u16(o.add(x0), narrow16_s32(lo4, hi4));
                 }
             }
         }
@@ -751,6 +1024,165 @@ mod sse {
                 };
                 let s = _mm_srai_epi16::<5>(_mm_add_epi16(s, round));
                 _mm_storel_epi64(o.add(x0 * ch) as *mut __m128i, _mm_packus_epi16(s, s));
+            }
+        }
+        (lo, lo + count * group)
+    }
+
+    #[target_feature(enable = "sse4.1")]
+    unsafe fn narrow16_s32_sse41(lo: __m128i, hi: __m128i) -> __m128i {
+        let round = _mm_set1_epi32(1 << 17);
+        let max10 = _mm_set1_epi16(1023);
+        let rlo = _mm_srai_epi32::<18>(_mm_add_epi32(lo, round));
+        let rhi = _mm_srai_epi32::<18>(_mm_add_epi32(hi, round));
+        _mm_min_epu16(_mm_packus_epi32(rlo, rhi), max10)
+    }
+
+    pub(super) fn vertical_16(src: &[u16], stride: usize, v: &Axis, y: usize, tmp: &mut [i16]) -> usize {
+        if !available() {
+            return 0;
+        }
+        // SAFETY: SSE4.1 is available.
+        unsafe { vertical_16_sse41(src, stride, v, y, tmp) }
+    }
+
+    #[target_feature(enable = "sse4.1")]
+    unsafe fn vertical_16_sse41(src: &[u16], stride: usize, v: &Axis, y: usize, tmp: &mut [i16]) -> usize {
+        let n = tmp.len() / 8 * 8;
+        let (ws, is) = (v.weights(y), v.indices(y));
+        let mut rows = [core::ptr::null::<u16>(); super::MAX_TAPS];
+        for (k, &i) in is.iter().enumerate() {
+            let r = &src[i as usize * stride..][..tmp.len()];
+            rows[k] = r.as_ptr();
+        }
+        let out = tmp.as_mut_ptr();
+        let round = _mm_set1_epi32(1 << 11);
+        let mut x = 0;
+        while x < n {
+            // SAFETY: x + 8 <= tmp.len(), and each tap row has tmp.len() samples (above).
+            unsafe {
+                let (mut lo, mut hi) = (_mm_setzero_si128(), _mm_setzero_si128());
+                for k in 0..ws.len() {
+                    let a = _mm_loadu_si128(rows[k].add(x) as *const __m128i);
+                    let w = _mm_set1_epi32(ws[k] as i32);
+                    lo = _mm_add_epi32(lo, _mm_mullo_epi32(_mm_cvtepu16_epi32(a), w));
+                    hi = _mm_add_epi32(hi, _mm_mullo_epi32(_mm_cvtepu16_epi32(_mm_srli_si128::<8>(a)), w));
+                }
+                let rlo = _mm_srai_epi32::<12>(_mm_add_epi32(lo, round));
+                let rhi = _mm_srai_epi32::<12>(_mm_add_epi32(hi, round));
+                _mm_storeu_si128(out.add(x) as *mut __m128i, _mm_packs_epi32(rlo, rhi));
+            }
+            x += 8;
+        }
+        n
+    }
+
+    pub(super) fn horizontal_two_16(tmp: &[i16], h: &Axis, ch: usize, out: &mut [u16]) -> (usize, usize) {
+        if !available() {
+            return (0, 0);
+        }
+        // SAFETY: SSE4.1 is available.
+        unsafe { horizontal_two_16_sse41(tmp, h, ch, out) }
+    }
+
+    #[target_feature(enable = "sse4.1")]
+    unsafe fn horizontal_two_16_sse41(tmp: &[i16], h: &Axis, ch: usize, out: &mut [u16]) -> (usize, usize) {
+        let r = h.taps / 2;
+        let step = if ch == 4 { 2 } else { 8 };
+        if h.src < 2 * r + step {
+            return (0, 0);
+        }
+        let last = h.src - 1 - r;
+        let count = (last + 1 - r) / step;
+        assert!(tmp.len() >= h.src * ch && out.len() >= h.dst * ch);
+        let t = tmp.as_ptr();
+        let o = out.as_mut_ptr();
+        let taps = h.taps;
+        for s in 0..count {
+            let i = r + s * step;
+            // SAFETY: identical bounds to `horizontal_two_sse41`.
+            unsafe {
+                let (mut e0, mut e1) = (_mm_setzero_si128(), _mm_setzero_si128());
+                let (mut o0, mut o1) = (_mm_setzero_si128(), _mm_setzero_si128());
+                let (sh, base) = if ch == 4 { (4, i * 4) } else { (1, i) };
+                for k in 0..taps {
+                    let we = _mm_set1_epi32(h.even[k] as i32);
+                    let wo = _mm_set1_epi32(h.odd[k] as i32);
+                    let a = _mm_loadu_si128(t.add(base - r * sh + k * sh) as *const __m128i);
+                    let b = _mm_loadu_si128(t.add(base - r * sh + (k + 1) * sh) as *const __m128i);
+                    e0 = _mm_add_epi32(e0, _mm_mullo_epi32(_mm_cvtepi16_epi32(a), we));
+                    e1 = _mm_add_epi32(e1, _mm_mullo_epi32(_mm_cvtepi16_epi32(_mm_srli_si128::<8>(a)), we));
+                    o0 = _mm_add_epi32(o0, _mm_mullo_epi32(_mm_cvtepi16_epi32(b), wo));
+                    o1 = _mm_add_epi32(o1, _mm_mullo_epi32(_mm_cvtepi16_epi32(_mm_srli_si128::<8>(b)), wo));
+                }
+                if ch == 4 {
+                    _mm_storeu_si128(o.add(2 * base) as *mut __m128i, narrow16_s32_sse41(e0, o0));
+                    _mm_storeu_si128(o.add(2 * base + 8) as *mut __m128i, narrow16_s32_sse41(e1, o1));
+                } else {
+                    let a0 = _mm_unpacklo_epi32(e0, o0);
+                    let a1 = _mm_unpackhi_epi32(e0, o0);
+                    let b0 = _mm_unpacklo_epi32(e1, o1);
+                    let b1 = _mm_unpackhi_epi32(e1, o1);
+                    _mm_storeu_si128(o.add(2 * base) as *mut __m128i, narrow16_s32_sse41(a0, a1));
+                    _mm_storeu_si128(o.add(2 * base + 8) as *mut __m128i, narrow16_s32_sse41(b0, b1));
+                }
+            }
+        }
+        (2 * r, 2 * (r + count * step))
+    }
+
+    pub(super) fn horizontal_table_16(tmp: &[i16], h: &Axis, ch: usize, out: &mut [u16]) -> (usize, usize) {
+        if !available() {
+            return (0, 0);
+        }
+        // SAFETY: SSE4.1 is available.
+        unsafe { horizontal_table_16_sse41(tmp, h, ch, out) }
+    }
+
+    #[target_feature(enable = "sse4.1")]
+    unsafe fn horizontal_table_16_sse41(tmp: &[i16], h: &Axis, ch: usize, out: &mut [u16]) -> (usize, usize) {
+        let (lo, hi) = h.inner;
+        let group = if ch == 4 { 2 } else { 8 };
+        let count = hi.saturating_sub(lo) / group;
+        assert!(tmp.len() >= h.src * ch + super::PAD && out.len() >= h.dst * ch);
+        assert!(h.idx.len() >= h.dst * super::MAX_TAPS && h.w.len() >= h.dst * super::MAX_TAPS);
+        let (t, o, wp, ip) = (tmp.as_ptr(), out.as_mut_ptr(), h.w.as_ptr(), h.idx.as_ptr());
+        let taps = h.taps;
+        for g in 0..count {
+            let x0 = lo + g * group;
+            // SAFETY: identical bounds to `horizontal_table_sse41`.
+            unsafe {
+                let (lo4, hi4) = if ch == 4 {
+                    let mut acc = [_mm_setzero_si128(); 2];
+                    for (j, a) in acc.iter_mut().enumerate() {
+                        let x = x0 + j;
+                        let f = *ip.add(x * super::MAX_TAPS) as usize;
+                        for k in 0..taps {
+                            let w = _mm_set1_epi32(*wp.add(x * super::MAX_TAPS + k) as i32);
+                            let v = _mm_cvtepi16_epi32(_mm_loadl_epi64(t.add((f + k) * 4) as *const __m128i));
+                            *a = _mm_add_epi32(*a, _mm_mullo_epi32(v, w));
+                        }
+                    }
+                    (acc[0], acc[1])
+                } else {
+                    let mut p = [_mm_setzero_si128(); 8];
+                    for (j, pj) in p.iter_mut().enumerate() {
+                        let x = x0 + j;
+                        let f = *ip.add(x * super::MAX_TAPS) as usize;
+                        let v = _mm_loadu_si128(t.add(f) as *const __m128i);
+                        let w = wp.add(x * super::MAX_TAPS);
+                        let mut acc = _mm_madd_epi16(v, _mm_loadu_si128(w as *const __m128i));
+                        if taps > 8 {
+                            let v2 = _mm_loadu_si128(t.add(f + 8) as *const __m128i);
+                            acc = _mm_add_epi32(acc, _mm_madd_epi16(v2, _mm_loadu_si128(w.add(8) as *const __m128i)));
+                        }
+                        *pj = acc;
+                    }
+                    let lo4 = _mm_hadd_epi32(_mm_hadd_epi32(p[0], p[1]), _mm_hadd_epi32(p[2], p[3]));
+                    let hi4 = _mm_hadd_epi32(_mm_hadd_epi32(p[4], p[5]), _mm_hadd_epi32(p[6], p[7]));
+                    (lo4, hi4)
+                };
+                _mm_storeu_si128(o.add(x0 * ch) as *mut __m128i, narrow16_s32_sse41(lo4, hi4));
             }
         }
         (lo, lo + count * group)

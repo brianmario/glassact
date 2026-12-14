@@ -13,6 +13,8 @@ import QuartzCore
 final class ReplayVideoScore {
     /// Virtual now (the link's clock).
     var now: () -> UInt64 = { 0 }
+    /// Active session color mode (selects 8-bit BGRA vs 10-bit `'l10r'` RGB10A2 scoring).
+    var colorMode: ColorMode = .sRGB8
     /// Score every nth submitted frame (0: none).
     var scoreEvery = 4
     /// `--score-rgb-every`: score every nth submitted frame in colour too (0: none): RGB PSNR, and
@@ -24,8 +26,9 @@ final class ReplayVideoScore {
     private struct Submitted {
         var virtualUS: UInt64
         var luma: [UInt8]?
+        var luma10: [UInt16]?
         var w = 0, h = 0
-        /// `rgbEvery`'s: the submitted picture (tight BGRA)
+        /// `rgbEvery`'s: the submitted picture (tight BGRA or `'l10r'`)
         var bgra: [UInt8]?
     }
     /// Frames delivered by the encoder and not yet decoded, by their bytes' hash.
@@ -49,7 +52,11 @@ final class ReplayVideoScore {
     func submitted(bgra: UnsafeRawBufferPointer, width: Int, height: Int, timeUS: UInt64, target: Int) {
         var s = Submitted(virtualUS: now())
         if scoreEvery > 0 && submits % scoreEvery == 0 {
-            (s.luma, s.w, s.h) = (Self.halfLuma(bgra, width: width, height: height, bytesPerRow: width * 4), width / 2, height / 2)
+            if colorMode.is10Bit {
+                (s.luma10, s.w, s.h) = (Self.halfLuma10(bgra, width: width, height: height, bytesPerRow: width * 4), width / 2, height / 2)
+            } else {
+                (s.luma, s.w, s.h) = (Self.halfLuma(bgra, width: width, height: height, bytesPerRow: width * 4), width / 2, height / 2)
+            }
         }
         if rgbEvery > 0 && submits % rgbEvery == 0 {
             (s.bgra, s.w, s.h) = (Array(bgra.prefix(width * height * 4)), width / 2, height / 2)
@@ -101,16 +108,46 @@ final class ReplayVideoScore {
         guard let s = byHash.removeValue(forKey: h) else { return }
         g2g.append(Double(now() &- s.virtualUS) / 1000)
         if var ref = s.bgra, let pixels { rgbScore(&ref, pixels, width: 2 * s.w, height: 2 * s.h, bytesPerRow: bytesPerRow) }
-        guard let luma = s.luma, let pixels else { return }
+        guard let pixels else { return }
+        if let luma10 = s.luma10 {
+            let got = Self.halfLuma10(pixels, width: s.w * 2, height: s.h * 2, bytesPerRow: bytesPerRow)
+            let (p, q) = Self.psnrSSIM10(luma10, got, width: s.w, height: s.h)
+            psnrs.append(p)
+            ssims.append(q)
+            return
+        }
+        guard let luma = s.luma else { return }
         let got = Self.halfLuma(pixels, width: s.w * 2, height: s.h * 2, bytesPerRow: bytesPerRow)
         let (p, q) = Self.psnrSSIM(luma, got, width: s.w, height: s.h)
         psnrs.append(p)
         ssims.append(q)
     }
 
-    /// A shown picture (`pixels`, BGRA at `bytesPerRow`) against the submitted one (`ref`, tight):
-    /// PSNR over R, G and B, and the pair for SSIMULACRA2.
+    /// A shown picture (`pixels`, BGRA or `'l10r'` at `bytesPerRow`) against the submitted one (`ref`, tight):
+    /// PSNR over R, G and B, and (for 8-bit) the pair for SSIMULACRA2.
     private func rgbScore(_ ref: inout [UInt8], _ pixels: UnsafeRawBufferPointer, width: Int, height: Int, bytesPerRow: Int) {
+        if colorMode.is10Bit {
+            var sse: UInt64 = 0
+            ref.withUnsafeBytes { rRaw in
+                let rWords = rRaw.bindMemory(to: UInt32.self)
+                for y in 0..<height {
+                    let sRow = (pixels.baseAddress! + y * bytesPerRow).assumingMemoryBound(to: UInt32.self)
+                    var row: UInt64 = 0
+                    for x in 0..<width {
+                        let sw = UInt32(littleEndian: sRow[x])
+                        let rw = UInt32(littleEndian: rWords[y * width + x])
+                        let dr = Int((sw >> 20) & 0x3FF) - Int((rw >> 20) & 0x3FF)
+                        let dg = Int((sw >> 10) & 0x3FF) - Int((rw >> 10) & 0x3FF)
+                        let db = Int(sw & 0x3FF) - Int(rw & 0x3FF)
+                        row &+= UInt64(dr * dr + dg * dg + db * db)
+                    }
+                    sse &+= row
+                }
+            }
+            let mse = Double(sse) / Double(3 * width * height)
+            rgbPSNRs.append(mse == 0 ? 100 : 10 * log10(1023 * 1023 / mse))
+            return
+        }
         var shown = [UInt8](repeating: 0, count: width * height * 4)
         var sse = 0
         let src = pixels.bindMemory(to: UInt8.self)
@@ -191,6 +228,56 @@ final class ReplayVideoScore {
         let mse = sse / Double(a.count)
         let psnr = mse == 0 ? 100 : 10 * log10(255 * 255 / mse)
         let c1 = 6.5025, c2 = 58.5225
+        var total = 0.0, blocks = 0
+        for by in stride(from: 0, to: height - 7, by: 8) {
+            for bx in stride(from: 0, to: width - 7, by: 8) {
+                var sa = 0.0, sb = 0.0, saa = 0.0, sbb = 0.0, sab = 0.0
+                for y in by..<(by + 8) {
+                    for x in bx..<(bx + 8) {
+                        let p = Double(a[y * width + x]), q = Double(b[y * width + x])
+                        sa += p; sb += q; saa += p * p; sbb += q * q; sab += p * q
+                    }
+                }
+                let n = 64.0
+                let ma = sa / n, mb = sb / n
+                let va = saa / n - ma * ma, vb = sbb / n - mb * mb, cov = sab / n - ma * mb
+                total += ((2 * ma * mb + c1) * (2 * cov + c2)) / ((ma * ma + mb * mb + c1) * (va + vb + c2))
+                blocks += 1
+            }
+        }
+        return (psnr, blocks == 0 ? 1 : total / Double(blocks))
+    }
+
+    /// 10-bit BT.709 luma of 2×2 averages from packed `'l10r'` (`RGB10A2`) pixels.
+    static func halfLuma10(_ rgb10: UnsafeRawBufferPointer, width: Int, height: Int, bytesPerRow: Int) -> [UInt16] {
+        let w = width / 2, h = height / 2
+        return [UInt16](unsafeUninitializedCapacity: w * h) { out, n in
+            for y in 0..<h {
+                let r0 = (rgb10.baseAddress! + 2 * y * bytesPerRow).assumingMemoryBound(to: UInt32.self)
+                let r1 = (rgb10.baseAddress! + (2 * y + 1) * bytesPerRow).assumingMemoryBound(to: UInt32.self)
+                for x in 0..<w {
+                    @inline(__always) func luma(_ word: UInt32) -> Int {
+                        let p = UInt32(littleEndian: word)
+                        let r = Int((p >> 20) & 0x3FF)
+                        let g = Int((p >> 10) & 0x3FF)
+                        let b = Int(p & 0x3FF)
+                        return 218 * r + 732 * g + 74 * b // 0.2126, 0.7152, 0.0722 × 1024
+                    }
+                    let acc = luma(r0[2 * x]) + luma(r0[2 * x + 1]) + luma(r1[2 * x]) + luma(r1[2 * x + 1])
+                    out[y * w + x] = UInt16(min(1023, (acc + 2048) >> 12))
+                }
+            }
+            n = w * h
+        }
+    }
+
+    /// 10-bit PSNR and mean SSIM on 8×8 blocks (`L = 1023`).
+    static func psnrSSIM10(_ a: [UInt16], _ b: [UInt16], width: Int, height: Int) -> (Double, Double) {
+        var sse = 0.0
+        for i in a.indices { let d = Double(Int(a[i]) - Int(b[i])); sse += d * d }
+        let mse = sse / Double(a.count)
+        let psnr = mse == 0 ? 100 : 10 * log10(1023 * 1023 / mse)
+        let c1 = (0.01 * 1023.0) * (0.01 * 1023.0), c2 = (0.03 * 1023.0) * (0.03 * 1023.0)
         var total = 0.0, blocks = 0
         for by in stride(from: 0, to: height - 7, by: 8) {
             for bx in stride(from: 0, to: width - 7, by: 8) {

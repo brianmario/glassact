@@ -3,7 +3,9 @@ import Foundation
 import GlassActAV1
 import GlassActAV1Decode
 import GlassActCore
+import GlassActHybridVideo
 import GlassActTestSupport
+import GlassActTransport
 import GlassActWire
 import Metal
 import Testing
@@ -480,5 +482,218 @@ struct OwnAV1RegionDecoderTests {
             #expect(off <= (way == .vImage ? 2 : 0), "\(way): a flat picture scaled up varies by \(off)")
             #expect(first[3] == 255 && first[2] > first[0], "\(way): BGRA \(first): (120, 90, 170) is more red than blue")
         }
+    }
+
+    // MARK: - 10-bit decoding (`'l10r'` RGB10A2 + reduced 10-bit upscale)
+
+    static func shownPlanes16(_ d: OwnAV1RegionDecoder) -> [[UInt16]]? {
+        d.withShownPicture { p in
+            guard p.bit_depth == 10 else { return [] }
+            let planes = [p.planes.0, p.planes.1, p.planes.2], strides = [p.stride.0, p.stride.1, p.stride.2]
+            let ws = [p.plane_w.0, p.plane_w.1, p.plane_w.2], hs = [p.plane_h.0, p.plane_h.1, p.plane_h.2]
+            return (0..<3).map { k in
+                guard let base = planes[k] else { return [] }
+                var out: [UInt16] = []
+                out.reserveCapacity(Int(ws[k]) * Int(hs[k]))
+                for r in 0..<Int(hs[k]) {
+                    let rowPtr = UnsafeRawPointer(base + r * Int(strides[k])).assumingMemoryBound(to: UInt16.self)
+                    out.append(contentsOf: UnsafeBufferPointer(start: rowPtr, count: Int(ws[k])))
+                }
+                return out
+            }
+        }
+    }
+
+    @Test(.enabled(if: AV1ShaderSource.hasCapableGPU, "needs an Apple-silicon GPU (the hybrid encoder)"),
+          arguments: [ColorMode.p3_10, ColorMode.p3HDR10])
+    func tenBitKeyAndInterFramesDecodeToRGB10A2AndRejectBitDepthMismatch(mode: ColorMode) throws {
+        let (width, height) = (320, 192)
+        let (cw, ch) = (width / 2, height / 2)
+        let e = try Self.encoder(interFrames: true)
+        e.colorDescription = mode == .p3HDR10
+            ? AV1HybridEncoder.ColorDescription(primaries: 12, transfer: 16, matrix: 9, fullRange: true)
+            : AV1HybridEncoder.ColorDescription(primaries: 12, transfer: 13, matrix: 1, fullRange: true)
+        let pics: [AV1HybridEncoder.Picture] = (0..<5).map { i in
+            var y = [UInt16](repeating: 0, count: width * height)
+            var u = [UInt16](repeating: 512, count: cw * ch)
+            var v = [UInt16](repeating: 512, count: cw * ch)
+            for r in 0..<height {
+                for c in 0..<width {
+                    y[r * width + c] = UInt16(min(1023, 128 + ((c * 2 + r * 3 + i * 32) & 0x2FF)))
+                }
+            }
+            for r in 0..<ch {
+                for c in 0..<cw {
+                    u[r * cw + c] = UInt16(360 + ((c + i * 8) & 0xFF))
+                    v[r * cw + c] = UInt16(640 - ((r + i * 8) & 0xFF))
+                }
+            }
+            return AV1HybridEncoder.Picture(y16: y, u16: u, v16: v, width: width, height: height)
+        }
+        let frames = try Self.frames(e, pics, qindex: 40)
+        try #require(frames.count == 5 && Self.isKey(frames[0]) && !Self.isKey(frames[1]))
+        let av1C10: [UInt8] = [0x81, 0x00, 0x4C, 0x00]
+
+        let d = OwnAV1RegionDecoder(threads: 2)
+        d.setColorMode(mode)
+        try #require(d.start(codec: VideoCodec.av1, config: av1C10, width: width, height: height))
+        for (i, f) in frames.enumerated() {
+            let (ok, pixels) = Self.decode(d, f, width: width, height: height)
+            #expect(ok, "\(mode) frame \(i)")
+            #expect(pixels.count == width * height * 4)
+            #expect(Self.shownPlanes16(d) == f.planes16, "\(mode) frame \(i): 10-bit planes must match encoder bit-exact")
+            // Every `'l10r'` pixel has 2-bit alpha == 3.
+            let alphaOK = pixels.withUnsafeBytes { raw in
+                raw.bindMemory(to: UInt32.self).allSatisfy { (UInt32(littleEndian: $0) >> 30) == 3 }
+            }
+            #expect(alphaOK)
+        }
+        #expect(d.stats.framesShown == 5 && d.stats.keyFramesShown == 1 && d.stats.failures == 0)
+
+        // An 8-bit OwnAV1RegionDecoder must reject 10-bit frames rather than reading UInt16 as UInt8.
+        let d8 = OwnAV1RegionDecoder(threads: 2)
+        d8.setColorMode(.sRGB8)
+        try #require(d8.start(codec: VideoCodec.av1, config: Self.av1C, width: width, height: height))
+        #expect(!Self.decode(d8, frames[0], width: width, height: height).0)
+
+        // Reduced 10-bit frame scales cleanly via `av1g_upscaler_scale_16`.
+        let (rw, rh) = (320, 192)
+        let (sw, sh) = (160, 96)
+        let (scw, sch) = (sw / 2, sh / 2)
+        let eRed = try Self.encoder(interFrames: true)
+        eRed.streamSize = (rw, rh)
+        eRed.colorDescription = e.colorDescription
+        let flat10 = AV1HybridEncoder.Picture(
+            y16: .init(repeating: 600, count: sw * sh),
+            u16: .init(repeating: 512, count: scw * sch),
+            v16: .init(repeating: 512, count: scw * sch),
+            width: sw, height: sh
+        )
+        let redFrame = try Self.frames(eRed, [flat10], qindex: 20)[0]
+        let dRed = OwnAV1RegionDecoder(threads: 2)
+        dRed.setColorMode(mode)
+        try #require(dRed.start(codec: VideoCodec.av1, config: av1C10, width: rw, height: rh))
+        let (okRed, redPixels) = Self.decode(dRed, redFrame, width: rw, height: rh)
+        try #require(okRed && redPixels.count == rw * rh * 4)
+        let firstWord = redPixels.withUnsafeBytes { UInt32(littleEndian: $0.bindMemory(to: UInt32.self)[0]) }
+        let r = (firstWord >> 20) & 0x3FF, g = (firstWord >> 10) & 0x3FF, b = firstWord & 0x3FF
+        #expect(abs(Int(r) - 600) <= 4 && abs(Int(g) - 600) <= 4 && abs(Int(b) - 600) <= 4,
+                "reduced 10-bit neutral gray drifted: (\(r), \(g), \(b))")
+    }
+
+    /// Full end-to-end HDR AV1 pipeline through `HybridRegionEncoder` -> `ViewerEngine` ->
+    /// hardware `VTRegionDecoder` native P010 -> `MetalCanvasRenderer` (`rgba16Float` PQ -> linear EDR).
+    @Test(.enabled(if: AV1ShaderSource.hasCapableGPU && VTRegionDecoder.canDecodeAV1_10Bit,
+                   "needs Apple-silicon GPU + hardware 10-bit AV1 VideoToolbox"))
+    func metalHDRNativeP010AV1RendersUncappedLinearEDR() throws {
+        let width = 128, height = 64
+        let grid = TileGrid(width: width, height: height)
+        let encQueue = DispatchQueue(label: "test.metal.hdr.av1.enc")
+        let encoder = HybridRegionEncoder(callbackQueue: encQueue)
+        encoder.setColorMode(.p3HDR10)
+        encoder.fixedQindex = 20
+        final class Box: @unchecked Sendable { var config: [UInt8]?; var data: [UInt8]? }
+        let box = Box()
+        let ready = DispatchSemaphore(value: 0)
+        try #require(encQueue.sync {
+            encoder.start(width: width, height: height) { data, _, config in
+                if let config { box.config = config; box.data = data }
+                ready.signal()
+            }
+        })
+        defer { encQueue.sync { encoder.stop() } }
+
+        // Left half 203-nit canonical SDR white (PQ 594/1023 -> 1.0 EDR), right half ~1000-nit highlight (PQ 769/1023 -> ~4.93 EDR).
+        let sdrWord = ((UInt32(3) << 30) | (594 << 20) | (594 << 10) | 594).littleEndian
+        let hdrWord = ((UInt32(3) << 30) | (769 << 20) | (769 << 10) | 769).littleEndian
+        var frameBytes = [UInt8](repeating: 0, count: width * height * 4)
+        frameBytes.withUnsafeMutableBytes { raw in
+            let w = raw.bindMemory(to: UInt32.self)
+            for y in 0..<height {
+                for x in 0..<width { w[y * width + x] = x < width / 2 ? sdrWord : hdrWord }
+            }
+        }
+        encQueue.sync { frameBytes.withUnsafeBytes { encoder.encode(bgra: $0, forceSync: true, timeUS: 1) } }
+        try #require(ready.wait(timeout: .now() + 20) == .success)
+        let config = try #require(box.config)
+        let obu = try #require(box.data)
+        #expect(config[2] == 0x4C)
+
+        final class SinkTransport: GlassActTransport, @unchecked Sendable {
+            let maxDatagramSize = 1200
+            let videoBacklogBytes = 0
+            func sendControl(_ data: Data) {}
+            func sendDatagram(_ data: Data) {}
+            func sendVideo(_ data: Data) {}
+            func sendAudio(_ data: Data) {}
+            func close() {}
+        }
+        let applyQueue = DispatchQueue(label: "test.metal.hdr.av1.apply")
+        let viewer = ViewerEngine(transport: SinkTransport(), videoDecoders: .glassAct(av1: true))
+        viewer.requestedColorCaps = WireCaps.colorAll
+        let renderer = try #require(MetalCanvasRenderer(grid: grid, colorMode: .p3HDR10))
+        applyQueue.sync {
+            viewer.enableNativeVideo(on: applyQueue)
+            let hello = ControlMessage.hello(ver: WireVersion.current, width: UInt16(width), height: UInt16(height),
+                                             tileSize: 64, pixfmt: PixelFormat.rgb10a2, caps: WireCaps.colorAll)
+            viewer.handleControl(Data(hello.encoded()), nowUS: MonotonicClock.nowUS)
+            let start = VideoMessage.start(region: 0, generation: 1, x: 0, y: 0,
+                                           width: UInt16(width), height: UInt16(height),
+                                           codec: VideoCodec.av1, config: config)
+            viewer.handleVideo(Data(start.encoded()), nowUS: MonotonicClock.nowUS)
+            let vf = VideoMessage.frame(region: 0, generation: 1, seq: 10, sync: true,
+                                        captureUS: 10, claims: .all, data: obu)
+            viewer.handleVideo(Data(vf.encoded()), nowUS: MonotonicClock.nowUS)
+        }
+        let deadline = DispatchTime.now() + .seconds(5)
+        while DispatchTime.now() < deadline {
+            if applyQueue.sync(execute: { viewer.stats.videoFramesApplied == 1 }) { break }
+            Thread.sleep(forTimeInterval: 0.002)
+        }
+        try #require(applyQueue.sync { viewer.stats.videoFramesApplied == 1 })
+
+        try applyQueue.sync {
+            #expect(renderer.prepare(from: viewer) == .ready)
+            #expect(renderer.hasNativeVideo, "VT must decode 10-bit PQ AV1 to native P010 without CPU fallback")
+            let device = try #require(MetalCanvasRenderer.device)
+            let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba16Float,
+                                                                width: width, height: height, mipmapped: false)
+            desc.storageMode = .private
+            desc.usage = .renderTarget
+            let tex = try #require(device.makeTexture(descriptor: desc))
+            let stride = (width * 8 + 255) & ~255
+            let buf = try #require(device.makeBuffer(length: stride * height, options: .storageModeShared))
+            let cmd = try #require(renderer.encode(into: tex))
+            let blit = try #require(cmd.makeBlitCommandEncoder())
+            blit.copy(from: tex, sourceSlice: 0, sourceLevel: 0, sourceOrigin: .init(),
+                      sourceSize: .init(width: width, height: height, depth: 1),
+                      to: buf, destinationOffset: 0, destinationBytesPerRow: stride,
+                      destinationBytesPerImage: stride * height)
+            blit.endEncoding()
+            cmd.commit()
+            cmd.waitUntilCompleted()
+            try #require(cmd.status == .completed)
+            let rowPtr = (buf.contents() + 32 * stride).assumingMemoryBound(to: UInt16.self)
+            let leftR = Self.float16ToFloat(rowPtr[32 * 4])
+            let rightR = Self.float16ToFloat(rowPtr[96 * 4])
+            #expect(abs(leftR - 1.0) < 0.08, "AV1 native P010 PQ 594/1023 must render ~1.0 EDR, got \(leftR)")
+            #expect(rightR > 4.2 && rightR < 5.6, "AV1 native P010 PQ 769/1023 must render ~4.93 EDR, got \(rightR)")
+        }
+    }
+
+    /// Portable IEEE 754 binary16 -> Float32 (works on both arm64 and x86_64).
+    private static func float16ToFloat(_ h: UInt16) -> Float {
+        let sign = UInt32(h & 0x8000) << 16
+        let exp = Int((h >> 10) & 0x1F)
+        let mant = UInt32(h & 0x03FF)
+        if exp == 0 {
+            if mant == 0 { return Float(bitPattern: sign) }
+            let val = Float(mant) * (1.0 / 16_777_216.0)
+            return (h & 0x8000) != 0 ? -val : val
+        }
+        if exp == 31 {
+            return Float(bitPattern: sign | 0x7F80_0000 | (mant << 13))
+        }
+        return Float(bitPattern: sign | (UInt32(exp + 112) << 23) | (mant << 13))
     }
 }

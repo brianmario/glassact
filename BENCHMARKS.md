@@ -433,6 +433,98 @@ Newest first. Entries keep the names and numbers of their day: a later
 entry may supersede an earlier one, and the decisions table above says
 which.
 
+### 10-bit AV1 Main Profile (`.p3_10` SDR & `.p3HDR10` PQ HDR, 2026-12-14)
+
+Apple M4 Pro, Release `glassact-bench` (`--color srgb|10bit|hdr`, converting
+8-bit `.scap` frames in-place to packed `'l10r'` `RGB10A2` SDR or ST 2084 PQ
+HDR). Architecture: 8-bit (`sample >> 2`, `k_proxy8`) GPU analysis proxy in
+`AV1MetalEncoder` preserving 8-bit GPU speed/SRAM/learned-pruner weights, with
+100% normative bit-exact 10-bit in `rust/av1` (closed loop, inverse transforms,
+MC, IntraBC, palettes, bitstream writer, decoder, `av1g_upscaler_scale_16`) and
+Metal `*_16` deblocking/CDEF post-filters, plus hardware VideoToolbox P010 and
+software `OwnAV1RegionDecoder` (`'l10r'` via zero-alloc SIMD `I420_10Converter`),
+gated on additive `WireCaps.videoAV1_10Bit` (`1 << 23`).
+
+Load averages: `10.67–13.10 / 6.26–6.88 / 4.54–4.81` (`av1seq` + `movie`
+loop+present + `OwnAV1RegionDecoder` faults), `3.93–4.61 / 5.85–6.01 / 4.81–4.85`
+(faulted `typing-cc` goldens & `pace`).
+
+**1. 5K `video` (`1795125212`, skip 220, 61 frames, `--width 5120 --tiles 3x0 --inter --q 36 --digest --vt-decode --own-decode`):**
+
+| Color mode | Hybrid fps (inter fps) | Bytes / frame | PSNR-Y | GPU analysis / closed loop / filters (GPU) / writer | VT exactness (native) | VT Viewer inter (`'l10r'` / BGRA) | `OwnAV1` inter (dec + conv) |
+|---|---:|---:|---:|---|---:|---:|---:|
+| `srgb` (8-bit, `0x0C`) | **59.5** (63.9) | 227.3 KB | 36.36 dB | `16.0 / 10.3 / 5.2 (3.1) / 3.8 ms` | 61/61 `420f` exact | 9.34 ms (BGRA) | 8.86 ms (`8.32 + 0.54`) |
+| `10bit` (`.p3_10`, `0x4C`) | **53.1** (56.8) | 227.9 KB | 36.56 dB | `16.4 / 12.7 / 4.8 (0.9) / 4.1 ms` | **61/61 `xf20` (P010) exact** | **5.23 ms** (`'l10r'`) | 11.74 ms (`10.72 + 1.02`) |
+| `hdr` (`.p3HDR10`, `0x4C`) | **61.6** (65.7) | 95.7 KB | 38.83 dB | `14.0 / 10.9 / 4.3 (0.7) / 2.0 ms` | **61/61 `xf20` (P010) exact** | **4.45 ms** (`'l10r'`) | 9.81 ms (`8.80 + 1.01`) |
+
+- **Zero 8-bit regression:** 8-bit `srgb` produced the exact byte-identical
+  61-frame stream digest **`9c062d68376040f8`** pinned in `BENCHMARKS.md`
+  (2026-11-26).
+- **10-bit overhead & exactness:** `k_proxy8` adds only ~0.4 ms to 5K GPU
+  analysis (`16.0 → 16.4 ms`), keeping 10-bit SDR within ~11% of 8-bit
+  throughput at 5K (`53.1` vs `59.5 fps`, `+0.26%` bytes, `+0.20 dB` PSNR-Y).
+  Every single 10-bit SDR and PQ HDR frame decoded **sample-for-sample
+  bit-identical** in `av1g_decoder`, `dav1d`, `aomdec`, and Apple's hardware
+  VideoToolbox AV1 decoder (`xf20` full-range P010, `sample >> 6`). SIMD
+  `I420_10Converter.convertToRGB10A2` converts full 5K 10-bit frames in
+  **1.01–1.02 ms**.
+
+**2. 5K `movie` (`1793736335`, 120 frames) full-loop + Metal P010 presentation (`--mode loop --video hybrid --frames 120 --score-every 0 --latency 1-2 --link-mbit 200 --link-buffer-ms 50 --encode-headroom --golden --present-frames 120`):**
+
+All three modes applied 120/120 video frames and settled 100% byte-identical
+(`settled: true`, `canvas byte-identical: true`). Presentation timings are
+milliseconds over 118 warm frames after 2 warmups:
+
+| Color mode | Video bytes (vs HEVC Main10) | Settle tile bytes | CPU VT + IOSurface mean | Native VT + Metal decode | Metal render | Native VT + Metal total mean (p50 / p95) |
+|---|---:|---:|---:|---:|---:|---:|
+| `srgb` (8-bit AV1) | 7.43 MB (−21.9%) | 8.01 MB | 15.706 ms | 2.855 ms | 0.952 ms | **3.832 ms** (3.645 / 5.128) |
+| `10bit` (10-bit AV1 + P010 + `.bgr10a2Unorm`) | **7.45 MB (−21.4%)** | 28.49 MB | 12.291 ms | 3.188 ms | 1.120 ms | **4.343 ms** (4.098 / 6.232) |
+| `hdr` (10-bit AV1 PQ + P010 + `.rgba16Float` EDR) | **6.51 MB (−29.2%)** | 29.55 MB | 12.128 ms | 3.043 ms | 1.231 ms | **4.305 ms** (3.998 / 7.336) |
+
+- Compared against the 2026-12-13 HEVC Main10 baseline on the exact same trace
+  (`9.48 MB` `10bit`, `9.20 MB` `hdr`), 10-bit AV1 cuts 5K video bytes by
+  **21.4% (`10bit`)** and **29.2% (`hdr`)** while matching Metal P010
+  decode+present time (`4.343 / 4.305 ms` vs HEVC Main10's `4.220 / 4.367 ms`,
+  **2.8× faster** than CPU `'l10r'` + IOSurface).
+
+**3. Software `OwnAV1RegionDecoder` + fault recovery, real-time `pace`, thin-link, and faulted goldens:**
+
+- **5K `movie` (`1793736335`, 80 frames) `--video hybrid --decoder own --fault-decode 15,40 --fault-reset 25 --check-pictures --golden`:**
+  - `10bit`: **72/72** shown frames bit-exact to encoder (`0` mismatched, `0`
+    unchecked), **3/3** faults recovered (`p50 62 ms`, `max 276 ms` virtual),
+    inter decode **10.74 ms** (`9.71` dec + `1.03` conv), 10-bit PSNR
+    **44.85 dB** / SSIM **0.9836**, settled 100% byte-identical.
+  - `hdr`: **72/72** shown frames bit-exact (`0` mismatched, `0` unchecked),
+    **3/3** faults recovered (`p50 59 ms`, `max 272 ms` virtual), inter decode
+    **10.29 ms** (`9.30` dec + `0.99` conv), 10-bit PSNR **47.98 dB** / SSIM
+    **0.9897**, settled 100% byte-identical.
+- **5K `video` `pace --codec hybrid --skip 220 --pending 3` (180 frames @ 60 Hz):**
+  - Run 1 (warm): `srgb` 48.0 fps (p50 38.5 ms, 169.6 KB/f), `10bit` 38.7 fps
+    (p50 50.3 ms, 181.1 KB/f), `hdr` 52.3 fps (p50 41.4 ms, 70.6 KB/f).
+  - Run 2 (load ~4.5): `srgb` 41.3 fps (p50 49.6 ms), `10bit` 31.3 fps (p50
+    71.4 ms), `hdr` 44.3 fps (p50 43.8 ms).
+- **Faulted 5K `typing-cc` goldens (`1786116323`, `--video hybrid --drop 5 --dup 1 --reorder 10 --latency 20-80 --golden`):**
+  - `10bit`: 17/17 AV1 frames applied (0 undecodable, VT inter `4.96 ms`, PSNR
+    `45.92 dB` / SSIM `0.9931`), 1,548 dropped datagrams, **settled 100%
+    byte-identical** (`after last frame 50 ms`).
+  - `hdr`: 17/17 AV1 frames applied (0 undecodable, VT inter `5.00 ms`, PSNR
+    `54.95 dB` / SSIM `0.9983`), 1,509 dropped datagrams, **settled 100%
+    byte-identical** (`after last frame 50 ms`).
+- **Thin-link 2 Mbit/s 5K `photos` (`1786116654`, 150 frames, `--video hybrid-hevc --link-mbit 2 --link-buffer-ms 500 --latency 30-40`):**
+  - Stayed on AV1 (`regions without AV1: 0`, `0 undecodable`) across `srgb`
+    (43 f, `38.18 dB`, VT inter `8.66 ms`), `10bit` (41 f, `37.05 dB`, VT inter
+    `4.91 ms`), and `hdr` (112 f, `38.35 dB`, VT inter `4.73 ms`).
+
+**4. Rust snapshot updates (explicit audit):**
+
+- `writer::tests::parse_full_headers_snapshot`: updated for `av1g_frame_params`
+  `version = 2` (200 B, adding `bit_depth` and CICP color metadata fields); all
+  parsed 8-bit header values are unchanged.
+- `avif::tests::snapshots::mux_snapshot`: updated because `avif::mux` now writes
+  the standard `colr` (`nclx`) CICP box inside `iprp`/`ipco` alongside `av1C`.
+- All other 8-bit `rust/av1` and `pf_frame_snapshot` snapshots remained
+  byte-identical.
+
 ### Audio low-latency: 5 ms Opus, adaptive playout, adaptive XOR FEC, and A/V sync (2026-12-14)
 
 Apple M4 Pro (load averages `4.67 / 5.73 / 5.29`), Release `glassact-bench audio --seed 255 --channels 2|6|8 --frame-ms 10|5`

@@ -183,6 +183,39 @@ pub unsafe extern "C" fn av1g_postfilter(
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn av1g_postfilter_16(
+    rec: *const DecisionRecord,
+    planes: *const *mut u16,
+    stride: *const c_int,
+) -> c_int {
+    if rec.is_null() || planes.is_null() || stride.is_null() {
+        return ERR_INVALID;
+    }
+    // SAFETY: the record, and 10-bit planes of at least MiCols*4 x MiRows*4 (chroma half in 4:2:0)
+    // at their sample strides.
+    let rec = unsafe { &*rec };
+    let blocks = unsafe { opt_slice(rec.blocks, rec.n_blocks as usize) };
+    let nplanes = if rec.fp.monochrome != 0 { 1 } else { 3 };
+    let mi_rows = crate::blockinfo::mi_rows(rec.fp.height as i32) as usize;
+    let ss = crate::blockinfo::chroma_ss(&rec.fp) as usize;
+    let mut views: [&mut [u16]; 3] = [&mut [], &mut [], &mut []];
+    let mut strides = [0usize; 3];
+    for p in 0..nplanes {
+        let s = unsafe { *stride.add(p) } as usize;
+        let h = (mi_rows * 4) >> if p > 0 { ss } else { 0 };
+        strides[p] = s;
+        views[p] = unsafe { slice::from_raw_parts_mut(*planes.add(p), s * h) };
+    }
+    let inter = if rec.fp.version >= 2 {
+        unsafe { opt_slice(rec.inter, rec.n_blocks as usize) }
+    } else {
+        &[]
+    };
+    crate::postfilter::postfilter_ex_sample(&rec.fp, blocks, inter, &mut views, &strides);
+    OK
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn av1g_validate(rec: *const DecisionRecord, err: *mut c_char, errlen: usize) -> c_int {
     // SAFETY: the record's arrays (validation writes back eob and the derived chroma types, as
     // av1g_validate's encode does).
@@ -482,9 +515,20 @@ pub struct DecoderHandle {
 /// A decoded picture as av1g_dec_picture.
 fn dec_picture(p: &crate::decoder::Picture) -> DecPicture {
     let n = if p.monochrome { 1 } else { 3 };
+    let bpp = if p.bit_depth == 10 { 2usize } else { 1 };
     DecPicture {
-        planes: core::array::from_fn(|k| if k < n { p.planes[k].as_ptr() } else { ptr::null() }),
-        stride: p.stride.map(|s| s as u32),
+        planes: core::array::from_fn(|k| {
+            if k < n {
+                if p.bit_depth == 10 {
+                    p.planes16[k].as_ptr() as *const u8
+                } else {
+                    p.planes[k].as_ptr()
+                }
+            } else {
+                ptr::null()
+            }
+        }),
+        stride: p.stride.map(|s| (s * bpp) as u32),
         plane_w: p.plane_w,
         plane_h: p.plane_h,
         width: p.width,
@@ -494,7 +538,7 @@ fn dec_picture(p: &crate::decoder::Picture) -> DecPicture {
         chroma_format: p.chroma_format,
         monochrome: p.monochrome as u8,
         key: p.key as u8,
-        reserved: 0,
+        bit_depth: p.bit_depth,
         color_primaries: p.colour[0],
         transfer_characteristics: p.colour[1],
         matrix_coefficients: p.colour[2],
@@ -640,6 +684,54 @@ pub unsafe extern "C" fn av1g_upscaler_scale(
     // source's sl bytes and dst the destination's dl, which don't overlap (decoder.h).
     let (h, s, d) = unsafe { (&mut *u, core::slice::from_raw_parts(src, sl), core::slice::from_raw_parts_mut(dst, dl)) };
     match h.u.scale(s, sw, sh, src_stride, ch, d, dw, dh, dst_stride) {
+        Ok(()) => OK,
+        Err(_) => ERR_INVALID,
+    }
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn av1g_upscaler_scale_16(
+    u: *mut UpscalerHandle,
+    src: *const u16,
+    src_width: u32,
+    src_height: u32,
+    src_stride: usize,
+    dst: *mut u16,
+    dst_width: u32,
+    dst_height: u32,
+    dst_stride: usize,
+    channels: u32,
+) -> c_int {
+    let (sw, sh, dw, dh, ch) = (
+        src_width as usize,
+        src_height as usize,
+        dst_width as usize,
+        dst_height as usize,
+        channels as usize,
+    );
+    if u.is_null()
+        || src.is_null()
+        || dst.is_null()
+        || sw == 0
+        || sh == 0
+        || dw == 0
+        || dh == 0
+        || !(ch == 1 || ch == 4)
+    {
+        return ERR_INVALID;
+    }
+    let len = |w: usize, h: usize, s: usize| (h - 1).checked_mul(s).and_then(|n| n.checked_add(w * ch));
+    let (Some(sl), Some(dl)) = (len(sw, sh, src_stride), len(dw, dh, dst_stride)) else {
+        return ERR_INVALID;
+    };
+    if src_stride < sw * ch || dst_stride < dw * ch {
+        return ERR_INVALID;
+    }
+    // SAFETY: u is an upscaler from av1g_upscaler_create; src holds sl u16s and dst holds dl u16s,
+    // non-overlapping (decoder.h).
+    let (h, s, d) = unsafe { (&mut *u, core::slice::from_raw_parts(src, sl), core::slice::from_raw_parts_mut(dst, dl)) };
+    match h.u.scale16(s, sw, sh, src_stride, ch, d, dw, dh, dst_stride) {
         Ok(()) => OK,
         Err(_) => ERR_INVALID,
     }
@@ -1020,6 +1112,133 @@ pub unsafe extern "C" fn av1enc_hybrid_closed_loop_ex(
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn av1enc_hybrid_closed_loop_ex_16(
+    h: *mut HybridHandle,
+    y: *const u16,
+    u: *const u16,
+    v: *const u16,
+    w: u32,
+    hgt: u32,
+    blocks: *const Block,
+    n: u32,
+    luma_tx: *const u8,
+    flags: c_int,
+    qindex: c_int,
+    tile_cols_log2: c_int,
+    tile_rows_log2: c_int,
+    video: *const FrameParams,
+    inter: *const BlockInter,
+    reference: *const RefPlanes16C,
+    padded: *const *const u16,
+    recon: *const *mut u16,
+    err: *mut c_char,
+    errlen: usize,
+) -> c_int {
+    if h.is_null() || y.is_null() || u.is_null() || v.is_null() || blocks.is_null() || n == 0 || w < 1 || hgt < 1 {
+        unsafe { set_error_raw(err, errlen, "bad arguments") };
+        return ERR_INVALID;
+    }
+    // SAFETY: tight 4:2:0 (or 4:4:4) 10-bit planes, n blocks, n luma tx types & inter entries when
+    // given, and reference planes of the picture's size at their sample strides (av1enc.h).
+    let hh = unsafe { &mut *h };
+    let ss = hh.h.chroma_ss();
+    let (cw, ch) = (((w + ss) >> ss) as usize, ((hgt + ss) >> ss) as usize);
+    let (y, u, v, blocks) = unsafe {
+        (
+            slice::from_raw_parts(y, w as usize * hgt as usize),
+            slice::from_raw_parts(u, cw * ch),
+            slice::from_raw_parts(v, cw * ch),
+            slice::from_raw_parts(blocks, n as usize),
+        )
+    };
+    let luma_tx = (!luma_tx.is_null()).then(|| unsafe { slice::from_raw_parts(luma_tx, n as usize) });
+    let inter: &[BlockInter] = if inter.is_null() {
+        &[]
+    } else {
+        unsafe { slice::from_raw_parts(inter, n as usize) }
+    };
+    let golden = !video.is_null() && unsafe { (*video).golden_slot } != 0;
+    let mut pics = [None, None];
+    for (i, pic) in pics.iter_mut().enumerate().take(if golden { 2 } else { 1 }) {
+        if reference.is_null() {
+            break;
+        }
+        let r = unsafe { &*reference.add(i) };
+        let mut p = writer::RefPicture16::default();
+        for k in 0..3 {
+            let sub = if k != 0 { ss } else { 0 };
+            let (pw, ph) = ((w + sub) >> sub, (hgt + sub) >> sub);
+            let stride = r.stride[k].max(0) as usize;
+            if r.plane[k].is_null() || stride < pw as usize {
+                unsafe { set_error_raw(err, errlen, "reference: a plane is missing or its stride too small") };
+                return ERR_INVALID;
+            }
+            p.plane[k] = unsafe { slice::from_raw_parts(r.plane[k], (ph as usize - 1) * stride + pw as usize) };
+            p.stride[k] = stride;
+        }
+        *pic = Some(p);
+    }
+    let [pic, golden_pic] = pics;
+    let mut given = None;
+    if !padded.is_null() {
+        let p = unsafe { slice::from_raw_parts(padded, 3) };
+        if p.iter().any(|q| q.is_null()) {
+            unsafe { set_error_raw(err, errlen, "padded: a plane is missing") };
+            return ERR_INVALID;
+        }
+        let (sb_cols, sb_rows) = (
+            (2 * w.div_ceil(8) as usize).div_ceil(16),
+            (2 * hgt.div_ceil(8) as usize).div_ceil(16),
+        );
+        let sub = |pl: usize| if pl > 0 { ss as usize } else { 0 };
+        let len = |pl: usize| ((sb_cols * 64) >> sub(pl)) * ((sb_rows * 64) >> sub(pl));
+        given = Some(unsafe { [0, 1, 2].map(|pl| slice::from_raw_parts(p[pl], len(pl))) });
+    }
+    let mut recon_into = None;
+    if !recon.is_null() {
+        let p = unsafe { slice::from_raw_parts(recon, 3) };
+        if p.iter().any(|q| q.is_null()) {
+            unsafe { set_error_raw(err, errlen, "recon: a plane is missing") };
+            return ERR_INVALID;
+        }
+        let (rw, rh) = (2 * w.div_ceil(8) as usize * 4, 2 * hgt.div_ceil(8) as usize * 4);
+        let sub = |pl: usize| if pl > 0 { ss as usize } else { 0 };
+        let len = |pl: usize| (rw >> sub(pl)) * (rh >> sub(pl));
+        recon_into = Some(unsafe { [0, 1, 2].map(|pl| slice::from_raw_parts_mut(p[pl], len(pl))) });
+    }
+    let vid = (!video.is_null()).then(|| crate::hybrid::Video16 {
+        fp: unsafe { *video },
+        inter,
+        reference: pic,
+        golden: golden_pic,
+        padded: given,
+    });
+    let r = hh.h.closed_loop_ex_16(
+        y,
+        u,
+        v,
+        w,
+        hgt,
+        blocks,
+        luma_tx,
+        flags,
+        qindex,
+        tile_cols_log2,
+        tile_rows_log2,
+        vid.as_ref(),
+        recon_into,
+    );
+    hh.rec = hh.h.record_c();
+    match r {
+        Ok(()) => OK,
+        Err(e) => {
+            unsafe { set_error_raw(err, errlen, &e.msg) };
+            e.code
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn av1enc_hybrid_record(h: *mut HybridHandle) -> *mut DecisionRecord {
     // SAFETY: h came from av1enc_hybrid_create; the view stays valid until the next call.
     unsafe { &mut (*h).rec }
@@ -1257,6 +1476,7 @@ pub struct IbcHashes {
     v: Vec<u32>,
     width: u32,
     height: u32,
+    bit_depth: i32,
 }
 
 #[unsafe(no_mangle)]
@@ -1265,6 +1485,7 @@ pub extern "C" fn av1enc_ibc_hashes_create() -> *mut IbcHashes {
         v: Vec::new(),
         width: 0,
         height: 0,
+        bit_depth: 8,
     }))
 }
 
@@ -1291,7 +1512,25 @@ pub unsafe extern "C" fn av1enc_ibc_hashes_compute(p: *mut IbcHashes, y: *const 
     };
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
     crate::hybrid::hash_ibc_picture(y, width, height, &mut p.v, threads);
-    (p.width, p.height) = (width, height);
+    (p.width, p.height, p.bit_depth) = (width, height, 8);
+}
+
+/// 10-bit [`av1enc_ibc_hashes_compute`]: `y` holds `width * height` `u16` samples.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn av1enc_ibc_hashes_compute_16(p: *mut IbcHashes, y: *const u16, width: u32, height: u32) {
+    if p.is_null() || y.is_null() {
+        return;
+    }
+    // SAFETY: the handle, and the caller's 10-bit luma of width * height samples
+    let (p, y) = unsafe {
+        (
+            &mut *p,
+            core::slice::from_raw_parts(y, width as usize * height as usize),
+        )
+    };
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+    crate::hybrid::hash_ibc_picture_16(y, width, height, &mut p.v, threads);
+    (p.width, p.height, p.bit_depth) = (width, height, 10);
 }
 
 /// The next av1enc_hybrid_closed_loop_ex takes `p`'s hashes (of its picture); `p` gets the buffer
@@ -1303,7 +1542,7 @@ pub unsafe extern "C" fn av1enc_hybrid_use_ibc_hashes(h: *mut HybridHandle, p: *
     }
     // SAFETY: the handles
     let (h, p) = unsafe { (&mut *h, &mut *p) };
-    h.h.use_ibc_hashes(&mut p.v, p.width, p.height);
+    h.h.use_ibc_hashes_bd(&mut p.v, p.width, p.height, p.bit_depth);
 }
 
 #[unsafe(no_mangle)]
@@ -1322,6 +1561,31 @@ pub unsafe extern "C" fn av1enc_hybrid_set_postfilter_cpu_cdef(h: *mut HybridHan
 pub unsafe extern "C" fn av1enc_hybrid_set_chroma_444(h: *mut HybridHandle, on: c_int) {
     // SAFETY: the handle
     unsafe { (*h).h.set_chroma_444(on != 0) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn av1enc_hybrid_set_bit_depth(h: *mut HybridHandle, bit_depth: c_int) {
+    if h.is_null() {
+        return;
+    }
+    // SAFETY: the handle
+    unsafe { (*h).h.set_bit_depth(bit_depth) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn av1enc_hybrid_set_color(
+    h: *mut HybridHandle,
+    present: c_int,
+    primaries: u8,
+    transfer: u8,
+    matrix: u8,
+    full_range: c_int,
+) {
+    if h.is_null() {
+        return;
+    }
+    // SAFETY: the handle
+    unsafe { (*h).h.set_color(present != 0, primaries, transfer, matrix, full_range != 0) }
 }
 
 #[unsafe(no_mangle)]
@@ -1352,6 +1616,18 @@ pub unsafe extern "C" fn av1enc_hybrid_recon(h: *const HybridHandle, plane: c_in
     }
     // SAFETY: the handle; the plane stays valid until the next call.
     match unsafe { (*h).h.recon(plane as usize) } {
+        Some(p) if !p.is_empty() => p.as_ptr(),
+        _ => ptr::null(),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn av1enc_hybrid_recon_16(h: *const HybridHandle, plane: c_int) -> *const u16 {
+    if h.is_null() || plane < 0 {
+        return ptr::null();
+    }
+    // SAFETY: the handle; the plane stays valid until the next call.
+    match unsafe { (*h).h.recon_16(plane as usize) } {
         Some(p) if !p.is_empty() => p.as_ptr(),
         _ => ptr::null(),
     }
@@ -1406,6 +1682,50 @@ pub unsafe extern "C" fn av1enc_hybrid_postfilter_cpu(
     }
 }
 
+/// 10-bit [`av1enc_hybrid_postfilter_cpu`]: `out_stride` and `out_len` are in `u16` samples.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn av1enc_hybrid_postfilter_cpu_16(
+    h: *mut HybridHandle,
+    out: *const *mut u16,
+    out_stride: *const c_int,
+    out_len: *const usize,
+    fp: *mut FrameParams,
+    sb_cdef: *mut i8,
+    sb_count: usize,
+    err: *mut c_char,
+    errlen: usize,
+) -> c_int {
+    if h.is_null() || out.is_null() || out_stride.is_null() || out_len.is_null() || fp.is_null() || sb_cdef.is_null() {
+        return ERR_INVALID;
+    }
+    // SAFETY: the caller's three 10-bit planes of out_len samples each, at their sample strides.
+    let (planes, strides) = unsafe {
+        (
+            [0, 1, 2].map(|p| slice::from_raw_parts_mut(*out.add(p), *out_len.add(p))),
+            [0, 1, 2].map(|p| (*out_stride.add(p)).max(0) as usize),
+        )
+    };
+    let mut sb = Vec::new();
+    let r = unsafe { (*h).h.postfilter_cpu_16(planes, strides, &mut sb) };
+    match r {
+        Ok(f) if sb.len() == sb_count => {
+            unsafe {
+                *fp = f;
+                slice::from_raw_parts_mut(sb_cdef, sb_count).copy_from_slice(&sb);
+            }
+            OK
+        }
+        Ok(_) => {
+            unsafe { set_error_raw(err, errlen, "sb_count isn't the picture's 64x64s") };
+            ERR_INVALID
+        }
+        Err(e) => {
+            unsafe { set_error_raw(err, errlen, &e.msg) };
+            e.code
+        }
+    }
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn av1enc_hybrid_source(h: *const HybridHandle, plane: c_int, stride: *mut c_int) -> *const u8 {
     if plane < 0 {
@@ -1413,6 +1733,27 @@ pub unsafe extern "C" fn av1enc_hybrid_source(h: *const HybridHandle, plane: c_i
     }
     // SAFETY: the handle; the plane stays valid until the next call.
     match unsafe { (*h).h.source(plane as usize) } {
+        Some((p, s)) => {
+            if !stride.is_null() {
+                unsafe { *stride = s as c_int };
+            }
+            p.as_ptr()
+        }
+        None => ptr::null(),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn av1enc_hybrid_source_16(
+    h: *const HybridHandle,
+    plane: c_int,
+    stride: *mut c_int,
+) -> *const u16 {
+    if h.is_null() || plane < 0 {
+        return ptr::null();
+    }
+    // SAFETY: the handle; the plane stays valid until the next call.
+    match unsafe { (*h).h.source_16(plane as usize) } {
         Some((p, s)) => {
             if !stride.is_null() {
                 unsafe { *stride = s as c_int };
@@ -1671,6 +2012,35 @@ unsafe fn motion_planes<'a>(
     [mk(0), mk(if three { 1 } else { 0 }), mk(if three { 2 } else { 0 })]
 }
 
+unsafe fn motion_planes_16<'a>(
+    p: *const *const u16,
+    s: *const c_int,
+    width: c_int,
+    height: c_int,
+    planes: c_int,
+    c444: bool,
+) -> [crate::motion::Plane16<'a>; 3] {
+    let mk = |i: usize| {
+        let (w, h) = if i == 0 || c444 {
+            (width as usize, height as usize)
+        } else {
+            ((width as usize).div_ceil(2), (height as usize).div_ceil(2))
+        };
+        // SAFETY: the caller's 10-bit planes (strides in u16 samples)
+        unsafe {
+            let st = *s.add(i) as usize;
+            crate::motion::Plane16 {
+                data: slice::from_raw_parts(*p.add(i), st * (h - 1) + w),
+                stride: st,
+                width: w,
+                height: h,
+            }
+        }
+    };
+    let three = planes == 3;
+    [mk(0), mk(if three { 1 } else { 0 }), mk(if three { 2 } else { 0 })]
+}
+
 /// av1enc_motion_set_chroma_444: [`crate::motion::Motion::set_chroma_444`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn av1enc_motion_set_chroma_444(m: *mut crate::motion::Motion, on: c_int) {
@@ -1840,6 +2210,64 @@ pub unsafe extern "C" fn av1enc_motion_classify_multi(
     }
     if !chosen.is_null() {
         // SAFETY: the caller's int
+        unsafe { *chosen = k.map_or(-1, |k| k as c_int) };
+    }
+    n as c_int
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn av1enc_motion_classify_multi_16(
+    m: *mut crate::motion::Motion,
+    cur: *const *const u16,
+    cur_stride: *const c_int,
+    prev: *const *const u16,
+    prev_stride: *const c_int,
+    goldens: *const *const u16,
+    golden_strides: *const c_int,
+    count: c_int,
+    width: c_int,
+    height: c_int,
+    planes: c_int,
+    max_candidates: c_int,
+    out: *mut i32,
+    chosen: *mut c_int,
+) -> c_int {
+    if m.is_null() || width < 1 || height < 1 || (planes != 1 && planes != 3) || count < 0 {
+        return -1;
+    }
+    if count > 0 && (goldens.is_null() || golden_strides.is_null()) {
+        return -1;
+    }
+    let (c, q, c444) = unsafe {
+        let c444 = (*m).chroma_444();
+        (
+            motion_planes_16(cur, cur_stride, width, height, planes, c444),
+            motion_planes_16(prev, prev_stride, width, height, planes, c444),
+            c444,
+        )
+    };
+    let g: Vec<[crate::motion::Plane16; 3]> = (0..count as usize)
+        .map(|k| unsafe {
+            motion_planes_16(
+                goldens.add(3 * k),
+                golden_strides.add(3 * k),
+                width,
+                height,
+                planes,
+                c444,
+            )
+        })
+        .collect();
+    let m = unsafe { &mut *m };
+    let (n, k) = m.classify_multi_16(&c, &q, &g, planes as usize, max_candidates.max(0) as usize);
+    if !out.is_null() {
+        let o = unsafe { slice::from_raw_parts_mut(out, 3 * m.sbs.len()) };
+        for (i, s) in m.sbs.iter().enumerate() {
+            let copy = if s.golden { 2 } else { s.copy as i32 };
+            o[3 * i..3 * i + 3].copy_from_slice(&[copy, s.shift.dx, s.shift.dy]);
+        }
+    }
+    if !chosen.is_null() {
         unsafe { *chosen = k.map_or(-1, |k| k as c_int) };
     }
     n as c_int

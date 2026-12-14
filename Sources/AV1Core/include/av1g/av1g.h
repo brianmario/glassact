@@ -104,6 +104,8 @@ int av1g_apply_sb_qindex(av1g_decision_record *rec, const uint8_t *sb_map);
  * (U/V ignored for monochrome), each at least MiCols*4 x MiRows*4 (>> 1 for chroma) with the
  * given strides.  Building blocks for GPU kernels are in av1g/postfilter.h (host + device). */
 int av1g_postfilter(const av1g_decision_record *rec, uint8_t *const planes[3], const int stride[3]);
+/* 10-bit av1g_postfilter: planes hold 0..=1023 samples in uint16_t; stride is in uint16_t samples. */
+int av1g_postfilter_16(const av1g_decision_record *rec, uint16_t *const planes[3], const int stride[3]);
 
 /* Validate a record (block sequence / partition derivation, field ranges).
  * err may be NULL.  Returns AV1G_OK or AV1G_ERR_INVALID. */
@@ -126,6 +128,13 @@ typedef struct av1g_ref_planes {
     const void *cdfs;         /* the slot's saved CDFs (its frame's av1g_output.cdfs): needed by
                                  fp.cdf_from_ref frames; NULL otherwise */
 } av1g_ref_planes;
+
+/* 10-bit av1g_ref_planes: planes hold 0..=1023 samples in uint16_t; stride is in uint16_t samples. */
+typedef struct av1g_ref_planes_16 {
+    const uint16_t *plane[3];
+    int32_t stride[3];
+    const void *cdfs;
+} av1g_ref_planes_16;
 
 /* av1g_encode with the reference pictures, by slot (video mode, decisions.h): an inter
  * frame predicts from refs[fp.ref_slot], which must be present; other slots are not read.

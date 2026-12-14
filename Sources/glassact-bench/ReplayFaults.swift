@@ -6,6 +6,7 @@ import GlassActAV1
 import GlassActAV1Decode
 import GlassActCodec
 import GlassActCore
+import GlassActWire
 import libaom
 
 /// The faults a Viewer's video can meet, and what came of them:
@@ -45,7 +46,9 @@ final class ReplayVideoFaults: @unchecked Sendable {
     private var keySeconds: [Double] = []
 
     func written(_ frame: AV1HybridEncoder.Frame, key: Bool, seconds: Double) {
-        let picture = frame.planes.count == 3 ? Self.hash(frame.planes) : nil
+        let picture: UInt64? = frame.planes16.count == 3
+            ? Self.hash16(frame.planes16)
+            : (frame.planes.count == 3 ? Self.hash(frame.planes) : nil)
         let bytes = XXH64.hash(frame.obu)
         lock.withLock {
             for b in frame.obu { writtenDigest = (writtenDigest ^ UInt64(b)) &* 0x100_0000_01b3 }
@@ -62,21 +65,30 @@ final class ReplayVideoFaults: @unchecked Sendable {
         XXH64.hash(planes[2], seed: XXH64.hash(planes[1], seed: XXH64.hash(planes[0])))
     }
 
-    /// The frame `decoder` showed last, hashed as `hash` hashes the encoder's planes (cropped); nil
+    static func hash16(_ planes: [[UInt16]]) -> UInt64 {
+        var h: UInt64 = 0
+        for plane in planes {
+            h = plane.withUnsafeBytes { XXH64.hash($0, seed: h) }
+        }
+        return h
+    }
+
+    /// The frame `decoder` showed last, hashed as `hash`/`hash16` hashes the encoder's planes (cropped); nil
     /// when it showed none.
     static func hash(shownBy decoder: OwnAV1RegionDecoder, scratch: inout [UInt8]) -> UInt64? {
         decoder.withShownPicture { p -> UInt64? in
             let planes = [p.planes.0, p.planes.1, p.planes.2], strides = [p.stride.0, p.stride.1, p.stride.2]
             let ws = [p.plane_w.0, p.plane_w.1, p.plane_w.2], hs = [p.plane_h.0, p.plane_h.1, p.plane_h.2]
+            let bpp = p.bit_depth == 10 ? 2 : 1
             var h: UInt64 = 0
             for k in 0..<3 {
                 guard let base = planes[k] else { return nil }
-                let (w, rows) = (Int(ws[k]), Int(hs[k]))
-                if scratch.count < w * rows { scratch = [UInt8](repeating: 0, count: w * rows) }
+                let (rowBytes, rows) = (Int(ws[k]) * bpp, Int(hs[k]))
+                if scratch.count < rowBytes * rows { scratch = [UInt8](repeating: 0, count: rowBytes * rows) }
                 scratch.withUnsafeMutableBytes { dst in
-                    for r in 0..<rows { (dst.baseAddress! + r * w).copyMemory(from: base + r * Int(strides[k]), byteCount: w) }
+                    for r in 0..<rows { (dst.baseAddress! + r * rowBytes).copyMemory(from: base + r * Int(strides[k]), byteCount: rowBytes) }
                 }
-                h = scratch.withUnsafeBytes { XXH64.hash(UnsafeRawBufferPointer(rebasing: $0[0..<(w * rows)]), seed: h) }
+                h = scratch.withUnsafeBytes { XXH64.hash(UnsafeRawBufferPointer(rebasing: $0[0..<(rowBytes * rows)]), seed: h) }
             }
             return h
         } ?? nil
@@ -157,8 +169,10 @@ final class FaultingDecoder: VideoRegionDecoder {
     private var codec: UInt8 = 0, config: [UInt8] = [], width = 0, height = 0
     /// A decoder rebuilt here (the corrupted frame decoded): nothing until a sync frame.
     private var awaitsSync = false
-    /// The libaom decoder that holds what `inner` holds.
+    /// The libaom (8-bit) or Rust `av1g_decoder` (10-bit) mirror that holds what `inner` holds.
     private var mirror: OpaquePointer?
+    private var mirror10: OpaquePointer?
+    private var tenBit = false
     private var scratch: [UInt8] = []
     /// `--decoder own`: the decoder whose planes are checked (no mirror then).
     private let own: OwnAV1RegionDecoder?
@@ -169,6 +183,11 @@ final class FaultingDecoder: VideoRegionDecoder {
         self.own = own
     }
 
+    func setColorMode(_ mode: ColorMode) {
+        tenBit = mode.is10Bit
+        inner.setColorMode(mode)
+    }
+
     func start(codec: UInt8, config: [UInt8], width: Int, height: Int) -> Bool {
         (self.codec, self.config, self.width, self.height) = (codec, config, width, height)
         rebuildMirror()
@@ -177,7 +196,15 @@ final class FaultingDecoder: VideoRegionDecoder {
 
     private func rebuildMirror() {
         if let mirror { glassact_aom_dec_destroy(mirror) }
-        mirror = faults.checksPictures && own == nil ? glassact_aom_dec_create(4) : nil
+        mirror = nil
+        if let mirror10 { av1g_decoder_destroy(mirror10) }
+        mirror10 = nil
+        guard faults.checksPictures && own == nil else { return }
+        if tenBit {
+            mirror10 = av1g_decoder_create(4)
+        } else {
+            mirror = glassact_aom_dec_create(4)
+        }
     }
 
     @discardableResult
@@ -219,8 +246,27 @@ final class FaultingDecoder: VideoRegionDecoder {
         return true
     }
 
-    /// The mirror's picture of `data`, hashed as `ReplayVideoFaults.hash` hashes the encoder's.
+    /// The mirror's picture of `data`, hashed as `ReplayVideoFaults.hash`/`hash16` hashes the encoder's.
     private func mirrorPicture(_ data: [UInt8]) -> UInt64? {
+        if let mirror10 {
+            var p = av1g_dec_picture()
+            let rc = data.withUnsafeBufferPointer { av1g_decoder_decode(mirror10, $0.baseAddress, $0.count, &p, nil, 0) }
+            guard rc == AV1G_OK else { return 0 }
+            let planes = [p.planes.0, p.planes.1, p.planes.2], strides = [p.stride.0, p.stride.1, p.stride.2]
+            let ws = [p.plane_w.0, p.plane_w.1, p.plane_w.2], hs = [p.plane_h.0, p.plane_h.1, p.plane_h.2]
+            let bpp = p.bit_depth == 10 ? 2 : 1
+            var h: UInt64 = 0
+            for k in 0..<3 {
+                guard let base = planes[k] else { return 0 }
+                let (rowBytes, rows) = (Int(ws[k]) * bpp, Int(hs[k]))
+                if scratch.count < rowBytes * rows { scratch = [UInt8](repeating: 0, count: rowBytes * rows) }
+                scratch.withUnsafeMutableBytes { dst in
+                    for r in 0..<rows { (dst.baseAddress! + r * rowBytes).copyMemory(from: base + r * Int(strides[k]), byteCount: rowBytes) }
+                }
+                h = scratch.withUnsafeBytes { XXH64.hash(UnsafeRawBufferPointer(rebasing: $0[0..<(rowBytes * rows)]), seed: h) }
+            }
+            return h
+        }
         guard let mirror else { return nil }
         var f = glassact_aom_frame()
         guard glassact_aom_dec_decode(mirror, data, data.count, &f) == 0 else { return 0 }  // (a mismatch)
@@ -244,6 +290,8 @@ final class FaultingDecoder: VideoRegionDecoder {
         inner.stop()
         if let mirror { glassact_aom_dec_destroy(mirror) }
         mirror = nil
+        if let mirror10 { av1g_decoder_destroy(mirror10) }
+        mirror10 = nil
     }
     var lastDecodeStalled: Bool { inner.lastDecodeStalled }
     func checkStall(nowUS: UInt64) -> Bool { inner.checkStall(nowUS: nowUS) }

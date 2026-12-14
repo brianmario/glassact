@@ -221,3 +221,23 @@ kernel void k_chroma420(device const uint8_t *fullU [[buffer(2)]], device const 
     const uint sum = (uint)s[0] + s[1] + s[fw] + s[fw + 1];
     (g.z ? halfV : halfU)[g.y * hw + g.x] = (uint8_t)((sum + 2) >> 2);
 }
+
+// Glass Act: 10-bit (uint16_t 0..1023) padded 4:2:0 planes -> 8-bit (uint8_t, sample >> 2)
+// GPU analysis proxy (AV1MetalEncoder.beginPartition16): counts = (aw*ah/4, (aw/2)*(ah/2)/4).
+// Uses buffers 2..8 (leaving 0/1 = GpBatch/GpParams intact in the analysis command encoder).
+// Each thread converts 4 horizontal samples (ushort4 -> uchar4) across Y, U, then V.
+kernel void k_proxy8(device const ushort4 *srcY [[buffer(2)]], device const ushort4 *srcU [[buffer(3)]],
+                     device const ushort4 *srcV [[buffer(4)]], device uchar4 *dstY [[buffer(5)]],
+                     device uchar4 *dstU [[buffer(6)]], device uchar4 *dstV [[buffer(7)]],
+                     constant uint2 &counts [[buffer(8)]], uint tid [[thread_position_in_grid]]) {
+    const uint nY = counts.x, nUV = counts.y;
+    if (tid < nY) {
+        dstY[tid] = uchar4(min(srcY[tid] >> 2, ushort4(255)));
+    } else if (tid < nY + nUV) {
+        const uint i = tid - nY;
+        dstU[i] = uchar4(min(srcU[i] >> 2, ushort4(255)));
+    } else if (tid < nY + 2 * nUV) {
+        const uint i = tid - nY - nUV;
+        dstV[i] = uchar4(min(srcV[i] >> 2, ushort4(255)));
+    }
+}

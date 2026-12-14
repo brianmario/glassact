@@ -36,6 +36,12 @@ pub fn chroma_ss(fp: &crate::types::FrameParams) -> i32 {
     (fp.version < 2 || fp.chroma_format != crate::types::CHROMA_444) as i32
 }
 
+/// The bit depth of a frame: 8 (default, `bit_depth` 0 or 8) or 10 (`bit_depth == 10`).
+#[inline]
+pub fn bit_depth(fp: &crate::types::FrameParams) -> i32 {
+    if fp.version >= 2 && fp.bit_depth == 10 { 10 } else { 8 }
+}
+
 /// HasChroma (spec decode_block; libaom is_chroma_reference): 4:2:0's sub-8x8 blocks at an even
 /// row (a 4-high one) or column (a 4-wide one) carry none; in 4:4:4 every block has chroma.
 pub fn has_chroma(bsize: i32, mi_row: i32, mi_col: i32, mono: bool, ss: i32) -> bool {

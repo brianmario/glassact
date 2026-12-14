@@ -30,11 +30,15 @@ public struct ViewerVideoDecoders: Sendable {
     /// Glass Act's encoder's only. With neither, HEVC alone. Reduced frames (`videoReducedFrames`)
     /// with VideoToolbox's AV1, and with `glassActAV1` where it shows them for less than a
     /// full-size frame (`glassActReducedFrames`: `OwnAV1RegionDecoder.showsReducedFramesCheaply`).
+    /// 10-bit AV1 (`videoAV1_10Bit`) when `hardwareAV1 && (hardwareAV1TenBit ?? hardwareAV1)` or
+    /// when falling back to `glassActAV1` (`OwnAV1RegionDecoder`).
     public static func offer(av1: Bool, hardwareAV1: Bool,
+                             hardwareAV1TenBit: Bool? = nil,
                              hardware: @escaping @Sendable () -> any VideoRegionDecoder,
                              glassActAV1: (@Sendable () -> any VideoRegionDecoder)?,
                              glassActReducedFrames: Bool = false) -> ViewerVideoDecoders {
         let av1Decoder: (@Sendable () -> any VideoRegionDecoder)? = !av1 ? nil : hardwareAV1 ? hardware : glassActAV1
+        let hwTenBit = hardwareAV1TenBit ?? hardwareAV1
         var caps = WireCaps.videoHEVC
         if av1Decoder != nil { caps |= WireCaps.videoAV1GlassAct }
         // reduced frames: VideoToolbox scales them for free (8.8 ms a 5K frame against 10.1 at
@@ -42,6 +46,9 @@ public struct ViewerVideoDecoders: Sendable {
         // scales reduced frames up itself")
         if av1 && hardwareAV1 { caps |= WireCaps.videoAV1 | WireCaps.videoReducedFrames }
         if av1 && !hardwareAV1 && glassActAV1 != nil && glassActReducedFrames { caps |= WireCaps.videoReducedFrames }
+        if av1 && ((hardwareAV1 && hwTenBit) || (!hardwareAV1 && glassActAV1 != nil)) {
+            caps |= WireCaps.videoAV1_10Bit
+        }
         return ViewerVideoDecoders(caps: caps) { codec in
             switch codec {
             case VideoCodec.hevc: hardware()
@@ -54,6 +61,8 @@ public struct ViewerVideoDecoders: Sendable {
     /// VideoToolbox alone: HEVC, and AV1 when the user opted in and this Mac or iPad decodes it in
     /// hardware. What a Viewer without Glass Act's decoder offers.
     public static func videoToolbox(av1: Bool) -> ViewerVideoDecoders {
-        offer(av1: av1, hardwareAV1: VTRegionDecoder.canDecodeAV1, hardware: { VTRegionDecoder() }, glassActAV1: nil)
+        offer(av1: av1, hardwareAV1: VTRegionDecoder.canDecodeAV1,
+              hardwareAV1TenBit: VTRegionDecoder.canDecodeAV1_10Bit,
+              hardware: { VTRegionDecoder() }, glassActAV1: nil)
     }
 }

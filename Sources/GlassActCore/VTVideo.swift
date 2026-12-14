@@ -448,7 +448,7 @@ public final class VTHEVCRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
     /// latency +2–10 ms). BENCHMARKS "three frames waiting".
     public var maxPendingFrames: Int { 3 }
 
-    private static func colorTags(for mode: ColorMode) -> (primaries: CFString, transfer: CFString, matrix: CFString)? {
+    static func colorTags(for mode: ColorMode) -> (primaries: CFString, transfer: CFString, matrix: CFString)? {
         switch mode {
         case .sRGB8:
             return nil
@@ -676,6 +676,35 @@ public final class VTRegionDecoder: VideoRegionDecoder, @unchecked Sendable {
     /// libaom (`AV1Config.build` of its sequence header).
     static let probeAV1C: [UInt8] = [0x81, 0x00, 0x0C, 0x00, 0x0A, 0x09, 0x00, 0x00, 0x00, 0x02, 0xAF, 0xFF,
                                      0x80, 0x34, 0x01]
+
+    /// The av1C record of a 64×64, 10-bit Main Profile 4:2:0 stream (`high_bitdepth = 1`, byte 2 `0x4C`).
+    static let probeAV1C_10Bit: [UInt8] = [0x81, 0x00, 0x4C, 0x00, 0x0A, 0x09, 0x00, 0x00, 0x00, 0x02, 0xAF, 0xFF,
+                                           0x80, 0x35, 0x01]
+
+    /// Hardware 10-bit AV1 Main Profile (`av1C` `0x4C`) decode that actually creates
+    /// both P010 native and `'l10r'` RGB10A2 decompression sessions on this device.
+    public static let canDecodeAV1_10Bit: Bool = {
+        guard canDecodeAV1 else { return false }
+        var desc: CMVideoFormatDescription?
+        let extensions: [CFString: Any] = [
+            kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms: ["av1C": Data(probeAV1C_10Bit)] as CFDictionary,
+            kCMFormatDescriptionExtension_ColorPrimaries: kCVImageBufferColorPrimaries_P3_D65,
+            kCMFormatDescriptionExtension_TransferFunction: kCVImageBufferTransferFunction_sRGB,
+            kCMFormatDescriptionExtension_YCbCrMatrix: kCVImageBufferYCbCrMatrix_ITU_R_709_2,
+        ]
+        guard CMVideoFormatDescriptionCreate(
+            allocator: nil, codecType: kCMVideoCodecType_AV1, width: 64, height: 64,
+            extensions: extensions as CFDictionary, formatDescriptionOut: &desc) == noErr,
+              let desc else { return false }
+        let p010Box = SessionBox(backend: LiveVTDecodeBackend(native: true, tenBit: true),
+                                 formatDescription: desc, width: 64, height: 64, scalesToRegion: true)
+        defer { p010Box.abandon() }
+        guard p010Box.waitUntilReady(deadline: .now() + defaultStartTimeout) == .ready else { return false }
+        let probe = VTRegionDecoder()
+        probe.setColorMode(.p3_10)
+        defer { probe.stop() }
+        return probe.start(codec: VideoCodec.av1, config: probeAV1C_10Bit, width: 64, height: 64)
+    }()
 
     /// What this Viewer advertises, in Glass Act codec ids. AV1 only when the
     /// user opted in and this Mac decodes it: the Host prefers AV1 whenever
@@ -935,9 +964,17 @@ public final class VTRegionDecoder: VideoRegionDecoder, @unchecked Sendable {
             return false
         }
         var desc: CMVideoFormatDescription?
-        let extensions: [CFString: Any] = [
+        var extensions: [CFString: Any] = [
             kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms: ["av1C": Data(config)] as CFDictionary,
         ]
+        if let tags = VTHEVCRegionEncoder.colorTags(for: colorMode) {
+            extensions[kCMFormatDescriptionExtension_ColorPrimaries] = tags.primaries
+            extensions[kCMFormatDescriptionExtension_TransferFunction] = tags.transfer
+            extensions[kCMFormatDescriptionExtension_YCbCrMatrix] = tags.matrix
+        }
+        if colorMode.is10Bit, let seq = AV1Config.parseAV1C(config) {
+            extensions[kCMFormatDescriptionExtension_FullRangeVideo] = seq.fullRange ? kCFBooleanTrue! : kCFBooleanFalse!
+        }
         guard CMVideoFormatDescriptionCreate(
             allocator: nil, codecType: kCMVideoCodecType_AV1, width: Int32(width), height: Int32(height),
             extensions: extensions as CFDictionary, formatDescriptionOut: &desc) == noErr,

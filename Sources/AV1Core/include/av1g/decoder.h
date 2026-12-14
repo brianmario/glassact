@@ -39,9 +39,9 @@ typedef struct av1g_decoder av1g_decoder;
 
 /* A decoded frame: valid until the decoder's next decode, reset or destroy. */
 typedef struct av1g_dec_picture {
-    const uint8_t *planes[3];  /* Y, U, V: row r of plane p at planes[p] + r * stride[p]; U and V
-                                  NULL for monochrome */
-    uint32_t stride[3];
+    const uint8_t *planes[3];  /* Y, U, V: row r of plane p at planes[p] + r * stride[p] (in bytes;
+                                  uint16_t* samples when bit_depth == 10); U and V NULL for monochrome */
+    uint32_t stride[3];        /* row stride in bytes */
     uint32_t plane_w[3];       /* each plane's size: Y width x height, 4:2:0 chroma (w+1)/2 x (h+1)/2,
                                   4:4:4 chroma w x h */
     uint32_t plane_h[3];
@@ -51,7 +51,7 @@ typedef struct av1g_dec_picture {
     uint8_t  chroma_format;    /* AV1G_CHROMA_420 / AV1G_CHROMA_444 */
     uint8_t  monochrome;
     uint8_t  key;              /* a key frame or still picture */
-    uint8_t  reserved;
+    uint8_t  bit_depth;        /* 8 or 10 */
     /* the sequence header's colour description (2, 2, 2 when it has none) and color_range */
     uint32_t color_primaries, transfer_characteristics, matrix_coefficients, color_range;
 } av1g_dec_picture;
@@ -115,6 +115,11 @@ av1g_upscaler *av1g_upscaler_create(int threads, int filter);
 int av1g_upscaler_scale(av1g_upscaler *u, const uint8_t *src, uint32_t src_width, uint32_t src_height,
                         size_t src_stride, uint8_t *dst, uint32_t dst_width, uint32_t dst_height,
                         size_t dst_stride, uint32_t channels);
+
+/* 10-bit av1g_upscaler_scale: samples in 0..=1023 stored in uint16_t, strides in uint16_t samples. */
+int av1g_upscaler_scale_16(av1g_upscaler *u, const uint16_t *src, uint32_t src_width, uint32_t src_height,
+                           size_t src_stride, uint16_t *dst, uint32_t dst_width, uint32_t dst_height,
+                           size_t dst_stride, uint32_t channels);
 
 void av1g_upscaler_destroy(av1g_upscaler *u);
 

@@ -40,8 +40,10 @@ public final class AV1MetalPostfilter: @unchecked Sendable {
         /// Every 64×64's preset, in raster order (-1: every block skipped).
         /// Each block takes its 64×64's as `cdef_idx`.
         public var superblockCDEF: [Int8]
-        /// The filtered picture, cropped like `filter`'s.
+        /// The filtered picture, cropped like `filter`'s (empty for 10-bit).
         public var planes: [[UInt8]]
+        /// The filtered 10-bit picture (0..=1023 samples, cropped like `filter16`'s; empty for 8-bit).
+        public var planes16: [[UInt16]] = []
         /// Per 64×64 and candidate strength, CDEF's SSE in luma and in both
         /// chroma planes (the search's input; empty when CDEF is off).
         public var lumaSSE: [UInt32], chromaSSE: [UInt32]
@@ -73,19 +75,28 @@ public final class AV1MetalPostfilter: @unchecked Sendable {
     public private(set) var lastFilteredShare = 1.0
 
     /// av1g_frame_params up to its last field (the rest is padding).
-    private static let keyBytes = MemoryLayout<av1g_frame_params>.offset(of: \av1g_frame_params.chroma_format)!
-        + MemoryLayout.size(ofValue: av1g_frame_params().chroma_format)
+    private static let keyBytes = MemoryLayout<av1g_frame_params>.offset(of: \av1g_frame_params.color_range)!
+        + MemoryLayout.size(ofValue: av1g_frame_params().color_range)
     /// The last `search`'s filtered picture where it lives (MiCols·4 wide rows, 4:2:0 chroma half;
     /// the picture's samples at the top left), valid until the next call: what a caller that
     /// doesn't take `Search.planes` reads instead.
     public private(set) var outputPlanes: [UnsafePointer<UInt8>] = [], outputStrides: [Int] = []
+    /// As `outputPlanes`, for a 10-bit `search16` (empty after an 8-bit search).
+    public private(set) var outputPlanes16: [UnsafePointer<UInt16>] = []
 
-    /// A search's planes: `planes` cropped into arrays, or (crop false) none; either way it's
-    /// `outputPlanes`.
-    private func output(_ job: Job, _ planes: [any MTLBuffer], crop: Bool) -> [[UInt8]] {
-        outputPlanes = (0..<job.nPlanes).map { UnsafePointer(planes[$0].contents().assumingMemoryBound(to: UInt8.self)) }
+    /// A search's planes: `planes` cropped into arrays, or (crop false) none; either way it sets
+    /// `outputPlanes` / `outputPlanes16` and `outputStrides`.
+    private func output(_ job: Job, _ planes: [any MTLBuffer], crop: Bool) -> (planes: [[UInt8]], planes16: [[UInt16]]) {
         outputStrides = Array(job.pw.prefix(job.nPlanes))
-        return crop ? job.cropped(planes) : []
+        if job.is10Bit {
+            outputPlanes = []
+            outputPlanes16 = (0..<job.nPlanes).map { UnsafePointer(planes[$0].contents().assumingMemoryBound(to: UInt16.self)) }
+            return ([], crop ? job.cropped16(planes) : [])
+        } else {
+            outputPlanes = (0..<job.nPlanes).map { UnsafePointer(planes[$0].contents().assumingMemoryBound(to: UInt8.self)) }
+            outputPlanes16 = []
+            return (crop ? job.cropped(planes) : [], [])
+        }
     }
 
     public init(device: any MTLDevice, kernels: AV1Kernels = .shipped) throws {
@@ -94,7 +105,9 @@ public final class AV1MetalPostfilter: @unchecked Sendable {
         self.queue = queue
         let library = try kernels.library("postfilter", device: device)
         let names = ["p_mark", "p_deblock", "p_cdef_dir", "p_cdef", "l_cdef_idx_norm", "l_cdef_sse", "l_select", "l_choose", "l_assign",
-                     "l_finish", "p_deblock_r", "p_cdef_dir_r", "p_cdef_r", "p_copy_r", "l_cdef_sse_r", "l_assign_c"]
+                     "l_finish", "p_deblock_r", "p_cdef_dir_r", "p_cdef_r", "p_copy_r", "l_cdef_sse_r", "l_assign_c",
+                     "p_deblock_16", "p_cdef_dir_16", "p_cdef_16", "l_cdef_sse_16",
+                     "p_deblock_r_16", "p_cdef_dir_r_16", "p_cdef_r_16", "p_copy_r_16", "l_cdef_sse_r_16"]
         let functions = try names.map { name -> any MTLFunction in
             guard let function = library.makeFunction(name: name) else { throw Failure.metal("no \(name)") }
             return function
@@ -137,6 +150,22 @@ public final class AV1MetalPostfilter: @unchecked Sendable {
     /// Nil: every block intra, as in a key frame.
     public func filter(params fp: av1g_frame_params, blocks: UnsafeBufferPointer<av1g_block>,
                        planes: [UnsafePointer<UInt8>], lfZero: [UInt8]? = nil) throws -> [[UInt8]] {
+        guard Job.bitDepth(fp) == 8 else { throw Failure.metal("filter requires 8-bit params") }
+        let job = try filterRaw(params: fp, blocks: blocks, planes: planes.map(UnsafeRawPointer.init), lfZero: lfZero)
+        return job.cropped(fp.enable_cdef != 0 ? job.output : job.source)
+    }
+
+    /// 10-bit `filter`: `planes` hold 0..=1023 samples in `UInt16`, `MiCols·4 × MiRows·4` (4:2:0
+    /// chroma half), tightly packed; `fp.version >= 2 && fp.bit_depth == 10`.
+    public func filter16(params fp: av1g_frame_params, blocks: UnsafeBufferPointer<av1g_block>,
+                         planes: [UnsafePointer<UInt16>], lfZero: [UInt8]? = nil) throws -> [[UInt16]] {
+        guard Job.bitDepth(fp) == 10 else { throw Failure.metal("filter16 requires 10-bit params") }
+        let job = try filterRaw(params: fp, blocks: blocks, planes: planes.map(UnsafeRawPointer.init), lfZero: lfZero)
+        return job.cropped16(fp.enable_cdef != 0 ? job.output : job.source)
+    }
+
+    private func filterRaw(params fp: av1g_frame_params, blocks: UnsafeBufferPointer<av1g_block>,
+                           planes: [UnsafeRawPointer], lfZero: [UInt8]?) throws -> Job {
         let job = try self.job(params: fp, blocks: blocks, planes: planes, lfZero: lfZero)
         lastGPUSeconds = 0
         try run { compute in
@@ -147,7 +176,7 @@ public final class AV1MetalPostfilter: @unchecked Sendable {
                 job.cdef(compute)
             }
         }
-        return job.cropped(fp.enable_cdef != 0 ? job.output : job.source)
+        return job
     }
 
     /// Chooses the deblocking levels and the CDEF presets for a picture as
@@ -183,6 +212,33 @@ public final class AV1MetalPostfilter: @unchecked Sendable {
                        sourceStrides: [Int]? = nil, sourceBuffers: [any MTLBuffer]? = nil, changed: [UInt8]? = nil,
                        direct: [UInt8]? = nil, lfZero: [UInt8]? = nil, cropsOutput: Bool = true,
                        cdef: Bool = true) throws -> Search {
+        guard Job.bitDepth(params) == 8 else { throw Failure.metal("search requires 8-bit params") }
+        return try searchRaw(params: params, blocks: blocks, planes: planes.map(UnsafeRawPointer.init),
+                             source: source.map(UnsafeRawPointer.init), sourceStrides: sourceStrides,
+                             sourceBuffers: sourceBuffers, changed: changed, direct: direct,
+                             lfZero: lfZero, cropsOutput: cropsOutput, cdef: cdef)
+    }
+
+    /// 10-bit `search`: `planes` and `source` hold 0..=1023 samples in `UInt16`, strides in samples;
+    /// `params.version >= 2 && params.bit_depth == 10`. Returns cropped planes in `Search.planes16`
+    /// and sets `outputPlanes16` / `outputStrides`.
+    public func search16(params: av1g_frame_params, blocks: UnsafeBufferPointer<av1g_block>,
+                         planes: [UnsafePointer<UInt16>], source: [UnsafePointer<UInt16>],
+                         sourceStrides: [Int]? = nil, sourceBuffers: [any MTLBuffer]? = nil, changed: [UInt8]? = nil,
+                         direct: [UInt8]? = nil, lfZero: [UInt8]? = nil, cropsOutput: Bool = true,
+                         cdef: Bool = true) throws -> Search {
+        guard Job.bitDepth(params) == 10 else { throw Failure.metal("search16 requires 10-bit params") }
+        return try searchRaw(params: params, blocks: blocks, planes: planes.map(UnsafeRawPointer.init),
+                             source: source.map(UnsafeRawPointer.init), sourceStrides: sourceStrides,
+                             sourceBuffers: sourceBuffers, changed: changed, direct: direct,
+                             lfZero: lfZero, cropsOutput: cropsOutput, cdef: cdef)
+    }
+
+    private func searchRaw(params: av1g_frame_params, blocks: UnsafeBufferPointer<av1g_block>,
+                           planes: [UnsafeRawPointer], source: [UnsafeRawPointer],
+                           sourceStrides: [Int]?, sourceBuffers: [any MTLBuffer]?, changed: [UInt8]?,
+                           direct: [UInt8]?, lfZero: [UInt8]?, cropsOutput: Bool,
+                           cdef: Bool) throws -> Search {
         var fp = params
         var tf = GaTuneiqFrame()
         av1enc_tuneiq_frame(Int32(fp.base_q_idx), Int32(fp.monochrome), &tf)
@@ -207,7 +263,8 @@ public final class AV1MetalPostfilter: @unchecked Sendable {
         // the fields' bytes, not the struct's padding (the record's is whatever its writer left)
         let key = withUnsafeBytes(of: fp) { Array($0.prefix(Self.keyBytes)) }
         if let changed, tf.cdef_mode != 0, let job = lastJob, job.width == Int(fp.width), job.height == Int(fp.height),
-           job.nPlanes == (mono ? 1 : 3), job.previousKey == key, changed.count == job.sbCols * job.sbRows,
+           job.nPlanes == (mono ? 1 : 3), job.ss == Job.chromaSubsampling(fp), job.bitDepth == Job.bitDepth(fp),
+           job.previousKey == key, changed.count == job.sbCols * job.sbRows,
            let result = try searchChanged(job, fp: fp, tf: tf, blocks: blocks, planes: planes, source: source,
                                           sourceStrides: sourceStrides, sourceBuffers: sourceBuffers, changed: changed,
                                           direct: direct, lfZero: lfZero, cropsOutput: cropsOutput) {
@@ -226,14 +283,18 @@ public final class AV1MetalPostfilter: @unchecked Sendable {
                 job.normalizeCDEF(compute)
                 job.deblock(compute)
             }
-            return Search(params: fp, superblockCDEF: job.superblockCDEF(), planes: output(job, job.source, crop: cropsOutput),
+            let out = output(job, job.source, crop: cropsOutput)
+            return Search(params: fp, superblockCDEF: job.superblockCDEF(), planes: out.planes, planes16: out.planes16,
                           lumaSSE: [], chromaSSE: [], presets: [], presetSSE: [])
         }
 
         let target = try (0..<3).map { p -> any MTLBuffer in
             if let b = Self.target(sourceBuffers, sourceStrides, plane: p, job) { return b }
-            let b = try job.scratch("target\(p)", job.pw[p] * job.ph[p])
-            if p < job.nPlanes { Self.copy(source[p], stride: sourceStrides?[p] ?? job.pw[p], into: b, width: job.pw[p], height: job.ph[p]) }
+            let b = try job.scratch("target\(p)", job.pw[p] * job.ph[p] * job.sampleBytes)
+            if p < job.nPlanes {
+                Self.copyBytes(source[p], stride: sourceStrides?[p] ?? job.pw[p], into: b,
+                               width: job.pw[p], height: job.ph[p], sampleBytes: job.sampleBytes)
+            }
             return b
         }
         let lumaSSE = try job.scratch("lumaSSE", 4 * nsb * nc), chromaSSE = try job.scratch("chromaSSE", 4 * nsb * nc)
@@ -246,7 +307,7 @@ public final class AV1MetalPostfilter: @unchecked Sendable {
             job.deblock(compute)
             job.cdefDirections(compute)
             compute.memoryBarrier(scope: .buffers)
-            compute.setComputePipelineState(pipelines["l_cdef_sse"]!)
+            compute.setComputePipelineState(pipelines[job.k("l_cdef_sse")]!)
             compute.setBytes(&candidates, length: MemoryLayout<GaCdefCand>.stride, index: 1)
             for p in 0..<3 { compute.setBuffer(target[p], offset: 0, index: 3 + p) }
             compute.setBuffer(lumaSSE, offset: 0, index: 6)
@@ -266,7 +327,8 @@ public final class AV1MetalPostfilter: @unchecked Sendable {
             Array(UnsafeBufferPointer(start: b.contents().assumingMemoryBound(to: UInt32.self), count: nsb * nc))
         }
         try job.remember(key: key, params: fp)
-        return Search(params: fp, superblockCDEF: job.superblockCDEF(), planes: output(job, job.output, crop: cropsOutput),
+        let out = output(job, job.output, crop: cropsOutput)
+        return Search(params: fp, superblockCDEF: job.superblockCDEF(), planes: out.planes, planes16: out.planes16,
                       lumaSSE: words(lumaSSE), chromaSSE: words(chromaSSE), presets: chosen.presets, presetSSE: chosen.totals)
     }
 
@@ -276,15 +338,15 @@ public final class AV1MetalPostfilter: @unchecked Sendable {
     /// CDEF wherever new presets change a 64×64's strengths, which the GPU
     /// lists). Nil without a previous picture.
     private func searchChanged(_ job: Job, fp base: av1g_frame_params, tf: GaTuneiqFrame,
-                               blocks: UnsafeBufferPointer<av1g_block>, planes: [UnsafePointer<UInt8>],
-                               source: [UnsafePointer<UInt8>], sourceStrides: [Int]?, sourceBuffers: [any MTLBuffer]?,
+                               blocks: UnsafeBufferPointer<av1g_block>, planes: [UnsafeRawPointer],
+                               source: [UnsafeRawPointer], sourceStrides: [Int]?, sourceBuffers: [any MTLBuffer]?,
                                changed: [UInt8],
                                direct: [UInt8]?, lfZero: [UInt8]?, cropsOutput: Bool) throws -> Search? {
         // the reconstruction in the deblocking buffers, which hold none of the previous picture's
         // deblocking then: only `direct`'s promise (everything outside the changed 64×64s'
         // surroundings is deblocked as it was reconstructed) makes that enough
         let inPlace = planes.count >= job.nPlanes
-            && (0..<job.nPlanes).allSatisfy { planes[$0] == UnsafePointer(job.source[$0].contents().assumingMemoryBound(to: UInt8.self)) }
+            && (0..<job.nPlanes).allSatisfy { planes[$0] == UnsafeRawPointer(job.source[$0].contents()) }
         if inPlace, direct?.count != job.sbCols * job.sbRows { return nil }
         guard job.previousParams != nil else { return nil }
         var fp = base
@@ -306,27 +368,13 @@ public final class AV1MetalPostfilter: @unchecked Sendable {
         let inner = dilate(changed), outer = dilate(inner)
         let innerList = (0..<nsb).filter { inner[$0] != 0 }.map(UInt32.init)
         let outerList = (0..<nsb).filter { outer[$0] != 0 }.map(UInt32.init)
-        // Deblocking outer goes wrong near its edge: it reads neighbours that are deblocked
-        // already, and filters theirs a second time (an edge's filter reaches 7 samples into
-        // both sides). Those 64×64s, outer's that aren't inner's and the ones bordering outer,
-        // are unchanged, so their deblocked samples are the previous picture's: kept aside and
-        // put back (p_copy_r), so the whole deblocked frame stays exact for whatever reads it
-        // later (CDEF where new presets change a strength, in this picture or a later one). In
-        // place, the whole buffer is this picture's reconstruction, which only outer's edges
-        // change: nothing is deblocked twice, and nothing needs keeping.
         let lumaSSE = try job.scratch("lumaSSE", 4 * nsb * nc), chromaSSE = try job.scratch("chromaSSE", 4 * nsb * nc)
         let around = dilate(outer)
-        // direct copies: their filtered and deblocked samples are their reconstruction, and their
-        // SSE rows a full search's (CDEF is inactive in them: zero), set before the GPU's search
-        // reads them. Those the GPU's deblocking reads (around the changed ones) are copied before
-        // it, the rest while it runs and before CDEF, which reads them around the 64×64s it redoes;
-        // in place, their deblocked samples are there already, and their output's are written
-        // while it runs
         func copyDirect(_ list: [UInt32]) {
             for p in 0..<job.nPlanes {
                 for target in inPlace ? [job.output[p]] : [job.source[p], job.output[p]] {
-                    Self.copy(planes[p], stride: job.pw[p], into: target, width: job.pw[p], height: job.ph[p],
-                              superblocks: list, side: job.side(p), sbCols: sbCols)
+                    Self.copyBytes(planes[p], stride: job.pw[p], into: target, width: job.pw[p], height: job.ph[p],
+                                   superblocks: list, side: job.side(p), sbCols: sbCols, sampleBytes: job.sampleBytes)
                 }
             }
         }
@@ -339,8 +387,6 @@ public final class AV1MetalPostfilter: @unchecked Sendable {
                 (luv + sb * nc).update(repeating: 0, count: nc)
             }
             if inPlace {
-                // (not those beside a changed one, `inner`: the GPU's deblocking, which runs as these
-                // are copied, reaches into them, and CDEF writes their output after it anyway)
                 farDirect = (0..<nsb).filter { direct[$0] != 0 && inner[$0] == 0 }.map(UInt32.init)
             } else {
                 copyDirect((0..<nsb).filter { direct[$0] != 0 && around[$0] != 0 }.map(UInt32.init))
@@ -348,18 +394,19 @@ public final class AV1MetalPostfilter: @unchecked Sendable {
             }
         }
         let ringList = inPlace ? [] : (0..<nsb).filter { around[$0] != 0 && inner[$0] == 0 }.map(UInt32.init)
-        let ring = try (0..<job.nPlanes).map { try job.scratch("ring\($0)", inPlace ? 0 : job.pw[$0] * job.ph[$0]) }
+        let ring = try (0..<job.nPlanes).map { try job.scratch("ring\($0)", inPlace ? 0 : job.pw[$0] * job.ph[$0] * job.sampleBytes) }
         for p in 0..<job.nPlanes where !ringList.isEmpty {
-            Self.copy(job.source[p].contents().assumingMemoryBound(to: UInt8.self), stride: job.pw[p], into: ring[p],
-                      width: job.pw[p], height: job.ph[p], superblocks: ringList, side: job.side(p), sbCols: sbCols)
+            Self.copyBytes(UnsafeRawPointer(job.source[p].contents()), stride: job.pw[p], into: ring[p],
+                           width: job.pw[p], height: job.ph[p], superblocks: ringList, side: job.side(p),
+                           sbCols: sbCols, sampleBytes: job.sampleBytes)
         }
         try job.load(params: fp, blocks: blocks, planes: planes, lfZero: lfZero, only: outerList)
         let target = try (0..<3).map {
-            try Self.target(sourceBuffers, sourceStrides, plane: $0, job) ?? job.scratch("target\($0)", job.pw[$0] * job.ph[$0])
+            try Self.target(sourceBuffers, sourceStrides, plane: $0, job) ?? job.scratch("target\($0)", job.pw[$0] * job.ph[$0] * job.sampleBytes)
         }
         for p in 0..<job.nPlanes where target[p] !== sourceBuffers?[p] {
-            Self.copy(source[p], stride: sourceStrides?[p] ?? job.pw[p], into: target[p], width: job.pw[p], height: job.ph[p],
-                      superblocks: innerList, side: job.side(p), sbCols: sbCols)
+            Self.copyBytes(source[p], stride: sourceStrides?[p] ?? job.pw[p], into: target[p], width: job.pw[p], height: job.ph[p],
+                           superblocks: innerList, side: job.side(p), sbCols: sbCols, sampleBytes: job.sampleBytes)
         }
         let innerBuffer = try job.scratch("innerList", 4 * max(1, innerList.count))
         let outerBuffer = try job.scratch("outerList", 4 * max(1, outerList.count))
@@ -381,7 +428,7 @@ public final class AV1MetalPostfilter: @unchecked Sendable {
             job.normalizeCDEF(compute)
             for pass in Int32(0)..<2 where !outerList.isEmpty {
                 var pass = pass
-                job.begin(compute, "p_deblock_r")
+                job.begin(compute, job.k("p_deblock_r"))
                 compute.setBytes(&pass, length: 4, index: 2)
                 compute.setBytes(&outerRegion, length: 8, index: 8)
                 compute.setBuffer(outerBuffer, offset: 0, index: 9)
@@ -389,12 +436,12 @@ public final class AV1MetalPostfilter: @unchecked Sendable {
                                         threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1))
             }
             if !innerList.isEmpty {
-                job.begin(compute, "p_cdef_dir_r")
+                job.begin(compute, job.k("p_cdef_dir_r"))
                 compute.setBytes(&innerRegion, length: 8, index: 8)
                 compute.setBuffer(innerBuffer, offset: 0, index: 9)
                 compute.dispatchThreads(MTLSize(width: innerList.count * 64, height: 1, depth: 1),
                                         threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1))
-                job.begin(compute, "l_cdef_sse_r")
+                job.begin(compute, job.k("l_cdef_sse_r"))
                 compute.setBytes(&candidates, length: MemoryLayout<GaCdefCand>.stride, index: 1)
                 for p in 0..<3 { compute.setBuffer(target[p], offset: 0, index: 3 + p) }
                 compute.setBuffer(lumaSSE, offset: 0, index: 6)
@@ -405,7 +452,7 @@ public final class AV1MetalPostfilter: @unchecked Sendable {
                                              threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
             }
             if !ringList.isEmpty {
-                job.begin(compute, "p_copy_r")
+                job.begin(compute, job.k("p_copy_r"))
                 for p in 0..<3 { compute.setBuffer(ring[min(p, job.nPlanes - 1)], offset: 0, index: 3 + p) }
                 compute.setBytes(&ringRegion, length: 8, index: 8)
                 compute.setBuffer(ringBuffer, offset: 0, index: 9)
@@ -423,7 +470,7 @@ public final class AV1MetalPostfilter: @unchecked Sendable {
             job.finish(compute, selection, tf)
         }, meanwhile: farDirect.isEmpty ? nil : { copyDirect(farDirect) }, then: { compute in
             // CDEF over the listed 64×64s (it reads the far direct copies' samples around them)
-            job.begin(compute, "p_cdef_r")
+            job.begin(compute, job.k("p_cdef_r"))
             for p in 0..<3 { compute.setBuffer(job.output[p], offset: 0, index: 3 + p) }
             compute.setBuffer(selection.buffer, offset: Job.Selection.regionOffset, index: 8)
             compute.setBuffer(redoBuffer, offset: 0, index: 9)
@@ -436,7 +483,8 @@ public final class AV1MetalPostfilter: @unchecked Sendable {
         }
         try job.remember(key: job.previousKey!, params: fp)
         lastFilteredShare = Double(chosen.redone) / Double(nsb)
-        return Search(params: fp, superblockCDEF: job.superblockCDEF(), planes: output(job, job.output, crop: cropsOutput),
+        let out = output(job, job.output, crop: cropsOutput)
+        return Search(params: fp, superblockCDEF: job.superblockCDEF(), planes: out.planes, planes16: out.planes16,
                       lumaSSE: words(lumaSSE), chromaSSE: words(chromaSSE), presets: chosen.presets, presetSSE: chosen.totals)
     }
 
@@ -472,46 +520,56 @@ public final class AV1MetalPostfilter: @unchecked Sendable {
     /// place (rows the job's plane width apart, and at least its height); nil otherwise.
     static func target(_ buffers: [any MTLBuffer]?, _ strides: [Int]?, plane p: Int, _ job: Job) -> (any MTLBuffer)? {
         guard let buffers, let strides, buffers.count == 3, strides.count == 3, strides[p] == job.pw[p],
-              buffers[p].length >= job.pw[p] * job.ph[p] else { return nil }
+              buffers[p].length >= job.pw[p] * job.ph[p] * job.sampleBytes else { return nil }
         return buffers[p]
     }
 
     /// The listed 64×64s' rectangles of a plane (`side` pixels square) from rows
-    /// `stride` apart into `buffer` (`width` × `height`, tight).
-    static func copy(_ plane: UnsafePointer<UInt8>, stride: Int, into buffer: any MTLBuffer, width: Int, height: Int,
-                     superblocks: [UInt32], side: Int, sbCols: Int) {
+    /// `stride` samples apart into `buffer` (`width` × `height` samples, tight).
+    static func copyBytes(_ plane: UnsafeRawPointer, stride: Int, into buffer: any MTLBuffer, width: Int, height: Int,
+                          superblocks: [UInt32], side: Int, sbCols: Int, sampleBytes: Int) {
         // many 64×64s (a moving 5K picture's copies are tens of MB): in parallel
-        let chunks = superblocks.count * side * side >= 1 << 20 ? min(8, superblocks.count / 64) : 1
+        let chunks = superblocks.count * side * side * sampleBytes >= 1 << 20 ? max(1, min(8, superblocks.count / 64)) : 1
         superblocks.withUnsafeBufferPointer { list in
-            let job = CopyJob(plane: plane, stride: stride, into: buffer.contents().assumingMemoryBound(to: UInt8.self),
-                              width: width, height: height, superblocks: list, side: side, sbCols: sbCols, chunks: chunks)
+            let job = CopyJob(plane: plane.assumingMemoryBound(to: UInt8.self), strideBytes: stride * sampleBytes,
+                              into: buffer.contents().assumingMemoryBound(to: UInt8.self),
+                              widthBytes: width * sampleBytes, width: width, height: height,
+                              superblocks: list, side: side, sbCols: sbCols, sampleBytes: sampleBytes, chunks: chunks)
             DispatchQueue.concurrentPerform(iterations: chunks) { job.run($0) }
         }
     }
 
-    /// `copy(_:stride:into:width:height:superblocks:side:sbCols:)`'s work, a chunk at a time.
+    /// `copyBytes(_:stride:into:width:height:superblocks:side:sbCols:sampleBytes:)`'s work, a chunk at a time.
     private struct CopyJob: @unchecked Sendable {
-        let plane: UnsafePointer<UInt8>, stride: Int, into: UnsafeMutablePointer<UInt8>, width: Int, height: Int
-        let superblocks: UnsafeBufferPointer<UInt32>, side: Int, sbCols: Int, chunks: Int
+        let plane: UnsafePointer<UInt8>, strideBytes: Int, into: UnsafeMutablePointer<UInt8>
+        let widthBytes: Int, width: Int, height: Int
+        let superblocks: UnsafeBufferPointer<UInt32>, side: Int, sbCols: Int, sampleBytes: Int, chunks: Int
 
         func run(_ c: Int) {
             for i in Swift.stride(from: c, to: superblocks.count, by: chunks) {
                 let sb = Int(superblocks[i])
                 let x0 = sb % sbCols * side, y0 = sb / sbCols * side
                 guard x0 < width, y0 < height else { continue }
-                let w = min(side, width - x0)
-                for row in y0..<min(y0 + side, height) { (into + row * width + x0).update(from: plane + row * stride + x0, count: w) }
+                let wBytes = min(side, width - x0) * sampleBytes
+                let x0Bytes = x0 * sampleBytes
+                for row in y0..<min(y0 + side, height) {
+                    (into + row * widthBytes + x0Bytes).update(from: plane + row * strideBytes + x0Bytes, count: wBytes)
+                }
             }
         }
     }
 
-    /// A plane of `width` × `height` from rows `stride` apart, tightly into `buffer`.
-    static func copy(_ plane: UnsafePointer<UInt8>, stride: Int, into buffer: any MTLBuffer, width: Int, height: Int) {
+    /// A plane of `width` × `height` samples from rows `stride` samples apart, tightly into `buffer`.
+    static func copyBytes(_ plane: UnsafeRawPointer, stride: Int, into buffer: any MTLBuffer, width: Int, height: Int,
+                          sampleBytes: Int) {
         let d = buffer.contents().assumingMemoryBound(to: UInt8.self)
+        let s = plane.assumingMemoryBound(to: UInt8.self)
+        let rowBytes = width * sampleBytes
+        let strideBytes = stride * sampleBytes
         if stride == width {
-            d.update(from: plane, count: width * height)
+            d.update(from: s, count: rowBytes * height)
         } else {
-            for row in 0..<height { (d + row * width).update(from: plane + row * stride, count: width) }
+            for row in 0..<height { (d + row * rowBytes).update(from: s + row * strideBytes, count: rowBytes) }
         }
     }
 
@@ -519,7 +577,7 @@ public final class AV1MetalPostfilter: @unchecked Sendable {
     /// the same (nothing allocated or cleared per picture), loaded with its inputs.
     private var lastJob: Job?
     private func job(params fp: av1g_frame_params, blocks: UnsafeBufferPointer<av1g_block>,
-                     planes: [UnsafePointer<UInt8>], lfZero: [UInt8]?) throws -> Job {
+                     planes: [UnsafeRawPointer], lfZero: [UInt8]?) throws -> Job {
         let job = try job(geometry: fp)
         try job.load(params: fp, blocks: blocks, planes: planes, lfZero: lfZero)
         return job
@@ -527,7 +585,7 @@ public final class AV1MetalPostfilter: @unchecked Sendable {
 
     private func job(geometry fp: av1g_frame_params) throws -> Job {
         if let j = lastJob, j.width == Int(fp.width), j.height == Int(fp.height), j.nPlanes == (fp.monochrome != 0 ? 1 : 3),
-           j.ss == Job.chromaSubsampling(fp) {
+           j.ss == Job.chromaSubsampling(fp), j.bitDepth == Job.bitDepth(fp) {
             return j
         }
         let job = try Job(self, params: fp)
@@ -535,7 +593,7 @@ public final class AV1MetalPostfilter: @unchecked Sendable {
         return job
     }
 
-    /// The buffers `search` deblocks a picture of `fp`'s size (and monochrome and chroma format) in:
+    /// The buffers `search` deblocks a picture of `fp`'s size (and monochrome, chroma format, and bit depth) in:
     /// MiCols·4 × MiRows·4 (4:2:0 chroma half), tight. A closed loop that reconstructs into them saves `search`
     /// copying its reconstruction there. They stay this geometry's until `search` filters
     /// another.
@@ -550,7 +608,7 @@ public final class AV1MetalPostfilter: @unchecked Sendable {
     /// deblocking buffers (they and `reconstructionBuffers` trade places), without a copy.
     public func spareReconstructionBuffers(params fp: av1g_frame_params) throws -> [any MTLBuffer] {
         let job = try job(geometry: fp)
-        if job.spare.isEmpty { job.spare = try (0..<3).map { try job.make(job.pw[$0] * job.ph[$0]) } }
+        if job.spare.isEmpty { job.spare = try (0..<3).map { try job.make(job.pw[$0] * job.ph[$0] * job.sampleBytes) } }
         return Array(job.spare.prefix(job.nPlanes))
     }
 
@@ -606,6 +664,11 @@ public final class AV1MetalPostfilter: @unchecked Sendable {
         let width: Int, height: Int, miCols: Int, miRows: Int, sbCols: Int, sbRows: Int, nPlanes: Int
         /// The chroma planes' subsampling, both ways: 1 (4:2:0) or 0 (4:4:4).
         let ss: Int
+        /// Bit depth (8 or 10).
+        let bitDepth: Int
+        var is10Bit: Bool { bitDepth == 10 }
+        var sampleBytes: Int { is10Bit ? 2 : 1 }
+        func k(_ base: String) -> String { is10Bit ? "\(base)_16" : base }
         /// The planes' widths and heights (MiCols·4 × MiRows·4, 4:2:0 chroma half).
         let pw: [Int], ph: [Int]
         var made: [any MTLBuffer] = []
@@ -637,10 +700,12 @@ public final class AV1MetalPostfilter: @unchecked Sendable {
             sbRows = (miRows + 15) >> 4
             nPlanes = fp.monochrome != 0 ? 1 : 3
             ss = Self.chromaSubsampling(fp)
+            bitDepth = Self.bitDepth(fp)
             pw = [miCols * 4, (miCols * 4) >> ss, (miCols * 4) >> ss]
             ph = [miRows * 4, (miRows * 4) >> ss, (miRows * 4) >> ss]
-            source = try (0..<3).map { try make(pw[$0] * ph[$0]) }
-            output = try (0..<3).map { try make(pw[$0] * ph[$0]) }
+            let bpp = bitDepth == 10 ? 2 : 1
+            source = try (0..<3).map { try make(pw[$0] * ph[$0] * bpp) }
+            output = try (0..<3).map { try make(pw[$0] * ph[$0] * bpp) }
             let nmi = miRows * miCols, nuv = (miRows >> ss) * (miCols >> ss)
             let skip = try make(nmi), txY = try make(nmi), txU = try make(nuv), txV = try make(nuv)
             cdefIdx = try make(sbCols * sbRows)
@@ -662,33 +727,38 @@ public final class AV1MetalPostfilter: @unchecked Sendable {
             fp.version >= 2 && fp.chroma_format == UInt8(AV1G_CHROMA_444) ? 0 : 1
         }
 
+        /// The bit depth of a picture of `fp`: 10 for version >= 2 and bit_depth == 10, else 8.
+        static func bitDepth(_ fp: av1g_frame_params) -> Int {
+            fp.version >= 2 && fp.bit_depth == 10 ? 10 : 8
+        }
+
         /// A 64×64's side in plane `p`.
         func side(_ p: Int) -> Int { p == 0 ? 64 : 64 >> ss }
 
         /// A picture's reconstruction before the filters (there already when `planes` are the
         /// buffers' contents), blocks and parameters.
-        func load(params fp: av1g_frame_params, blocks: UnsafeBufferPointer<av1g_block>, planes: [UnsafePointer<UInt8>],
+        func load(params fp: av1g_frame_params, blocks: UnsafeBufferPointer<av1g_block>, planes: [UnsafeRawPointer],
                   lfZero: [UInt8]?) throws {
             guard planes.count >= nPlanes else { throw Failure.metal("\(nPlanes) planes needed") }
             // the spare buffers' contents: they become the deblocking buffers, the others the spare
             if spare.count == 3,
-               (0..<nPlanes).allSatisfy({ planes[$0] == UnsafePointer(spare[$0].contents().assumingMemoryBound(to: UInt8.self)) }) {
+               (0..<nPlanes).allSatisfy({ planes[$0] == UnsafeRawPointer(spare[$0].contents()) }) {
                 swap(&source, &spare)
                 addrs.plane = (source[0].gpuAddress, source[1].gpuAddress, source[2].gpuAddress)
             }
-            for p in 0..<nPlanes where planes[p] != UnsafePointer(source[p].contents().assumingMemoryBound(to: UInt8.self)) {
-                source[p].contents().copyMemory(from: planes[p], byteCount: pw[p] * ph[p])
+            for p in 0..<nPlanes where planes[p] != UnsafeRawPointer(source[p].contents()) {
+                source[p].contents().copyMemory(from: planes[p], byteCount: pw[p] * ph[p] * sampleBytes)
             }
             try load(params: fp, blocks: blocks, lfZero: lfZero)
         }
 
         /// As `load`, but the reconstruction of the listed 64×64s only.
-        func load(params fp: av1g_frame_params, blocks: UnsafeBufferPointer<av1g_block>, planes: [UnsafePointer<UInt8>],
+        func load(params fp: av1g_frame_params, blocks: UnsafeBufferPointer<av1g_block>, planes: [UnsafeRawPointer],
                   lfZero: [UInt8]?, only superblocks: [UInt32]) throws {
             guard planes.count >= nPlanes else { throw Failure.metal("\(nPlanes) planes needed") }
-            for p in 0..<nPlanes where planes[p] != UnsafePointer(source[p].contents().assumingMemoryBound(to: UInt8.self)) {
-                AV1MetalPostfilter.copy(planes[p], stride: pw[p], into: source[p], width: pw[p], height: ph[p],
-                                        superblocks: superblocks, side: side(p), sbCols: sbCols)
+            for p in 0..<nPlanes where planes[p] != UnsafeRawPointer(source[p].contents()) {
+                AV1MetalPostfilter.copyBytes(planes[p], stride: pw[p], into: source[p], width: pw[p], height: ph[p],
+                                             superblocks: superblocks, side: side(p), sbCols: sbCols, sampleBytes: sampleBytes)
             }
             try load(params: fp, blocks: blocks, lfZero: lfZero)
         }
@@ -872,19 +942,19 @@ public final class AV1MetalPostfilter: @unchecked Sendable {
             guard params.loop_filter_level.0 != 0 || params.loop_filter_level.1 != 0 else { return }
             for pass in Int32(0)..<2 {
                 var pass = pass
-                begin(compute, "p_deblock")
+                begin(compute, k("p_deblock"))
                 compute.setBytes(&pass, length: 4, index: 2)
                 grid(compute, miCols, miRows, nPlanes, tw: 8, th: 8)  // (8 x 8: −11 % against 32 x 4, BENCHMARKS)
             }
         }
 
         func cdefDirections(_ compute: any MTLComputeCommandEncoder) {
-            begin(compute, "p_cdef_dir")
+            begin(compute, k("p_cdef_dir"))
             grid(compute, miCols / 2, miRows / 2, 1, tw: 16, th: 8)
         }
 
         func cdef(_ compute: any MTLComputeCommandEncoder) {
-            begin(compute, "p_cdef")
+            begin(compute, k("p_cdef"))
             for p in 0..<3 { compute.setBuffer(output[p], offset: 0, index: 3 + p) }
             // a thread a 4x4 of luma, or a 4x2 of 4:2:0 chroma: U beside V in the second layer (4:4:4:
             // a 4x4, U and V in a layer each)
@@ -900,6 +970,17 @@ public final class AV1MetalPostfilter: @unchecked Sendable {
                 let w = p == 0 ? width : (width + ss) >> ss, h = p == 0 ? height : (height + ss) >> ss
                 let base = planes[p].contents().assumingMemoryBound(to: UInt8.self)
                 return [UInt8](unsafeUninitializedCapacity: w * h) { d, count in
+                    for row in 0..<h { (d.baseAddress! + row * w).update(from: base + row * pw[p], count: w) }
+                    count = w * h
+                }
+            }
+        }
+
+        func cropped16(_ planes: [any MTLBuffer]) -> [[UInt16]] {
+            (0..<nPlanes).map { p in
+                let w = p == 0 ? width : (width + ss) >> ss, h = p == 0 ? height : (height + ss) >> ss
+                let base = planes[p].contents().assumingMemoryBound(to: UInt16.self)
+                return [UInt16](unsafeUninitializedCapacity: w * h) { d, count in
                     for row in 0..<h { (d.baseAddress! + row * w).update(from: base + row * pw[p], count: w) }
                     count = w * h
                 }

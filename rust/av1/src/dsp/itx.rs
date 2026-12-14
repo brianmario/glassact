@@ -538,29 +538,51 @@ pub fn inv_1d(t: &mut [i32; 64], kind: i32, n: i32, r: i32, err: &mut u32) {
 /// tw row-major (tw = min(32, w), th = min(32, h)); `res` receives the Residual, h x w row-major (up
 /// to 64 x 64). Returns the OR-ed ERR_* flags of conformance violations (0 = conformant).
 pub fn inv_txfm2d(dq: &[i32], tx_sz: i32, tx_type: i32, res: &mut [i32]) -> u32 {
+    inv_txfm2d_bd(dq, tx_sz, tx_type, 8, res)
+}
+
+/// 2-D inverse transform (spec 7.13.3, Lossless = 0) for `bd` = 8 or 10.
+pub fn inv_txfm2d_bd(dq: &[i32], tx_sz: i32, tx_type: i32, bd: i32, res: &mut [i32]) -> u32 {
     #[cfg(target_arch = "aarch64")]
     {
-        if super::itx_neon::inv_txfm2d(dq, tx_sz, tx_type, res) {
+        let ok = if bd == 8 {
+            super::itx_neon::inv_txfm2d(dq, tx_sz, tx_type, res)
+        } else {
+            super::itx_neon::inv_txfm2d_10(dq, tx_sz, tx_type, res)
+        };
+        if ok {
             return 0;
         }
     }
     #[cfg(target_arch = "x86_64")]
     {
-        if super::itx_sse::available() && super::itx_sse::inv_txfm2d(dq, tx_sz, tx_type, res) {
-            return 0;
+        if super::itx_sse::available() {
+            let ok = if bd == 8 {
+                super::itx_sse::inv_txfm2d(dq, tx_sz, tx_type, res)
+            } else {
+                super::itx_sse::inv_txfm2d_10(dq, tx_sz, tx_type, res)
+            };
+            if ok {
+                return 0;
+            }
         }
     }
-    inv_txfm2d_scalar(dq, tx_sz, tx_type, res)
+    inv_txfm2d_scalar_bd(dq, tx_sz, tx_type, bd, res)
 }
 
-/// The scalar reference of [`inv_txfm2d`], step by step as the spec.
+/// The scalar reference of [`inv_txfm2d`] (8-bit), step by step as the spec.
 pub fn inv_txfm2d_scalar(dq: &[i32], tx_sz: i32, tx_type: i32, res: &mut [i32]) -> u32 {
+    inv_txfm2d_scalar_bd(dq, tx_sz, tx_type, 8, res)
+}
+
+/// The scalar reference of [`inv_txfm2d_bd`] for `bd` = 8 or 10.
+pub fn inv_txfm2d_scalar_bd(dq: &[i32], tx_sz: i32, tx_type: i32, bd: i32, res: &mut [i32]) -> u32 {
     let log2w = Tx_Width_Log2[tx_sz as usize] as i32;
     let log2h = Tx_Height_Log2[tx_sz as usize] as i32;
     let (w, h) = (1usize << log2w, 1usize << log2h);
     let (tw, th) = (w.min(32), h.min(32));
     let row_shift = Transform_Row_Shift[tx_sz as usize] as i32;
-    let (row_r, col_r) = (16, 16); // BitDepth + 8, Max(BitDepth + 6, 16)
+    let (row_r, col_r) = (bd + 8, (bd + 6).max(16)); // BitDepth + 8, Max(BitDepth + 6, 16)
     let (rk, ck) = (row_kind(tx_type), col_kind(tx_type));
     let rect = (log2w - log2h).abs() == 1;
     let dq = &dq[..tw * th];
@@ -601,6 +623,11 @@ pub fn inv_txfm2d_scalar(dq: &[i32], tx_sz: i32, tx_type: i32, res: &mut [i32]) 
 
 /// Reconstruction add (spec 7.12.3 step 3): `dst` at the tx block's top-left sample.
 pub fn add_residual(dst: &mut [u8], stride: usize, res: &[i32], tx_sz: i32, tx_type: i32) {
+    add_residual_sample(dst, stride, res, tx_sz, tx_type);
+}
+
+/// Generic reconstruction add for 8-bit (`u8`) or 10-bit (`u16`) samples.
+pub fn add_residual_sample<P: Sample>(dst: &mut [P], stride: usize, res: &[i32], tx_sz: i32, tx_type: i32) {
     let (w, h) = (tx_w(tx_sz) as usize, tx_h(tx_sz) as usize);
     let (fud, flr) = (flip_ud(tx_type), flip_lr(tx_type));
     for i in 0..h {
@@ -609,11 +636,11 @@ pub fn add_residual(dst: &mut [u8], stride: usize, res: &[i32], tx_sz: i32, tx_t
         let r = &res[i * w..(i + 1) * w];
         if flr {
             for (p, &v) in d.iter_mut().rev().zip(r) {
-                *p = clip1(*p as i32 + v) as u8;
+                *p = P::clip(p.to_i32() + v);
             }
         } else {
             for (p, &v) in d.iter_mut().zip(r) {
-                *p = clip1(*p as i32 + v) as u8;
+                *p = P::clip(p.to_i32() + v);
             }
         }
     }

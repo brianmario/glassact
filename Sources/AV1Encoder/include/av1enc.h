@@ -117,6 +117,14 @@ int av1enc_hybrid_closed_loop_ex(av1enc_hybrid *h, const uint8_t *y, const uint8
                                  int qindex, int tile_cols_log2, int tile_rows_log2, const av1g_frame_params *video,
                                  const av1g_block_inter *inter, const av1g_ref_planes *ref,
                                  const uint8_t *const *padded, uint8_t *const *recon, char *err, size_t errlen);
+// 10-bit av1enc_hybrid_closed_loop_ex: y, u, v, ref->plane[], padded[] and recon[] hold 0..=1023
+// samples in uint16_t (strides in uint16_t samples).
+int av1enc_hybrid_closed_loop_ex_16(av1enc_hybrid *h, const uint16_t *y, const uint16_t *u, const uint16_t *v,
+                                    uint32_t w, uint32_t hgt, const av1g_block *blocks, uint32_t n,
+                                    const uint8_t *luma_tx, int flags, int qindex, int tile_cols_log2,
+                                    int tile_rows_log2, const av1g_frame_params *video, const av1g_block_inter *inter,
+                                    const av1g_ref_planes_16 *ref, const uint16_t *const *padded,
+                                    uint16_t *const *recon, char *err, size_t errlen);
 av1g_decision_record *av1enc_hybrid_record(av1enc_hybrid *h);
 // The bitstream of the last closed loop's picture with the post-filter parameters chosen (fp, its
 // other fields as the closed loop's: video fields, sb128) and every 64x64's cdef_idx (raster,
@@ -191,6 +199,11 @@ void av1enc_hybrid_set_intrabc(av1enc_hybrid *h, int on);
 // (av1g_ref_planes) are w x h in every plane, and their inter blocks' chroma predicts at the luma
 // motion vector. Tiles aren't kept across a change.
 void av1enc_hybrid_set_chroma_444(av1enc_hybrid *h, int on);
+// Bit depth of the next pictures: 8 (default) or 10. Tiles aren't kept across a change.
+void av1enc_hybrid_set_bit_depth(av1enc_hybrid *h, int bit_depth);
+// Explicit CICP color description for sequence headers (present == 0 restores legacy default).
+void av1enc_hybrid_set_color(av1enc_hybrid *h, int present, uint8_t primaries, uint8_t transfer, uint8_t matrix,
+                             int full_range);
 // A picture's intra block copy hashes, taken ahead of its closed loop on any thread (each handle
 // on one at a time): av1enc_ibc_hashes_compute of its luma (rows width apart), then
 // av1enc_hybrid_use_ibc_hashes right before that picture's av1enc_hybrid_closed_loop_ex, which
@@ -199,6 +212,7 @@ typedef struct av1enc_ibc_hashes av1enc_ibc_hashes;
 av1enc_ibc_hashes *av1enc_ibc_hashes_create(void);
 void av1enc_ibc_hashes_destroy(av1enc_ibc_hashes *p);
 void av1enc_ibc_hashes_compute(av1enc_ibc_hashes *p, const uint8_t *y, uint32_t width, uint32_t height);
+void av1enc_ibc_hashes_compute_16(av1enc_ibc_hashes *p, const uint16_t *y, uint32_t width, uint32_t height);
 void av1enc_hybrid_use_ibc_hashes(av1enc_hybrid *h, av1enc_ibc_hashes *p);
 // Tiles the last closed loop kept.
 uint32_t av1enc_hybrid_reused_tiles(const av1enc_hybrid *h);
@@ -206,9 +220,11 @@ uint32_t av1enc_hybrid_reused_tiles(const av1enc_hybrid *h);
 // reconstruction, blocks and source are the previous picture's. Returns 0 if unknown.
 int av1enc_hybrid_changed_superblocks(const av1enc_hybrid *h, uint8_t *out, int sb_cols, int sb_rows);
 const uint8_t *av1enc_hybrid_recon(const av1enc_hybrid *h, int plane);
+const uint16_t *av1enc_hybrid_recon_16(const av1enc_hybrid *h, int plane);
 // the source the last call coded, padded by edge replication to whole superblocks (at least the
-// post-filters' MiCols*4 x MiRows*4, chroma half): rows *stride apart
+// post-filters' MiCols*4 x MiRows*4, chroma half): rows *stride apart (samples)
 const uint8_t *av1enc_hybrid_source(const av1enc_hybrid *h, int plane, int *stride);
+const uint16_t *av1enc_hybrid_source_16(const av1enc_hybrid *h, int plane, int *stride);
 // The last closed loop's picture post-filtered on the CPU (rust/av1 hybrid::pf444: deblocking at
 // tune=iq's level, CDEF by the GPU search's rule on the crate's filters), for pictures the GPU's
 // filters don't take (4:4:4): out (3 planes of out_len bytes, cropped to the picture, rows
@@ -218,6 +234,10 @@ const uint8_t *av1enc_hybrid_source(const av1enc_hybrid *h, int plane, int *stri
 // was its caller's.
 int av1enc_hybrid_postfilter_cpu(av1enc_hybrid *h, uint8_t *const out[3], const int out_stride[3], const size_t out_len[3],
                                  av1g_frame_params *fp, int8_t *sb_cdef, size_t sb_count, char *err, size_t errlen);
+// 10-bit av1enc_hybrid_postfilter_cpu: out_stride and out_len are in uint16_t samples.
+int av1enc_hybrid_postfilter_cpu_16(av1enc_hybrid *h, uint16_t *const out[3], const int out_stride[3],
+                                    const size_t out_len[3], av1g_frame_params *fp, int8_t *sb_cdef, size_t sb_count,
+                                    char *err, size_t errlen);
 // Whether av1enc_hybrid_postfilter_cpu searches CDEF (on, the default) or deblocks alone, CDEF
 // signalled inactive (off).
 void av1enc_hybrid_set_postfilter_cpu_cdef(av1enc_hybrid *h, int on);
@@ -267,6 +287,11 @@ int av1enc_motion_classify_multi(av1enc_motion *m, const uint8_t *const cur[3], 
                                  const uint8_t *const prev[3], const int prev_stride[3],
                                  const uint8_t *const *goldens, const int *golden_strides, int count, int width,
                                  int height, int planes, int max_candidates, int32_t *out, int *chosen);
+// 10-bit av1enc_motion_classify_multi: planes hold 0..=1023 samples in uint16_t; strides in samples.
+int av1enc_motion_classify_multi_16(av1enc_motion *m, const uint16_t *const cur[3], const int cur_stride[3],
+                                    const uint16_t *const prev[3], const int prev_stride[3],
+                                    const uint16_t *const *goldens, const int *golden_strides, int count, int width,
+                                    int height, int planes, int max_candidates, int32_t *out, int *chosen);
 // The last classify's shift candidates (dx, dy pairs, best first), up to max; returns the count.
 int av1enc_motion_candidates(const av1enc_motion *m, int32_t *out, int max);
 // A classify's decisions (sb_motion, as its out) applied to a partition in coding order (and its

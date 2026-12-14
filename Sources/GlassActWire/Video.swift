@@ -72,6 +72,14 @@ public enum WireCaps {
     /// display echoes the offer, including when requesting geometry.
     /// Without both bits the capture ceiling stays at 60 Hz.
     public static let highRefresh: UInt32 = 1 << 14
+    /// 10-bit AV1 Main Profile (`seq_profile = 0`, `high_bitdepth = 1`, 4:2:0)
+    /// for `.p3_10` SDR and `.p3HDR10` PQ HDR sessions (§3.8, §4.6). A Host
+    /// with Glass Act's hybrid AV1 encoder advertises it alongside `videoAV1`
+    /// and `videoAV1GlassAct`; a Viewer advertises it when AV1 is enabled and
+    /// its active AV1 decoder handles 10-bit (VideoToolbox hardware P010 or
+    /// `OwnAV1RegionDecoder`). Released peers omit it and fall back to HEVC
+    /// Main10 in 10-bit/HDR sessions.
+    public static let videoAV1_10Bit: UInt32 = 1 << 23
     /// The host lists its displays (DISPLAY_LIST) and shares the one the viewer picks
     /// (DISPLAY_SELECT), in session (§4.10). Bit 31 and types 0x60–0x62 are Duo Desktop's
     /// (github.com/Stratechery/duo-desktop), taken as they encode them so its app and this Host

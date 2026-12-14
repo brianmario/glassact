@@ -275,7 +275,8 @@ import VideoToolbox
             caps: WireCaps.videoHEVC | WireCaps.videoAV1 | WireCaps.videoAV1GlassAct | WireCaps.videoReducedFrames,
             decoder: { _ in MockVideoDecoder() }
         )
-        // 10-bit session with AV1 + HEVC offered: AV1, lossy tiles, reduced frames, VP8L all gated off.
+        // 10-bit session with AV1 + HEVC offered, WITHOUT `videoAV1_10Bit` (released Viewer):
+        // AV1, lossy tiles, reduced frames, VP8L all gated off.
         let h10 = Harness(
             width: 320, height: 256, video: true,
             hostCodecs: [VideoCodec.av1, VideoCodec.hevc],
@@ -289,6 +290,30 @@ import VideoToolbox
         #expect(h10.host.allowedVideoCodecs == [VideoCodec.hevc])
         #expect(!h10.host.lossyTilesNegotiated)
         #expect(!h10.host.reducedFramesNegotiated)
+
+        // With `videoAV1_10Bit` advertised by the Viewer: Glass Act's hybrid Host negotiates
+        // 10-bit AV1 ahead of HEVC in both `.p3_10` and `.p3HDR10`, while keeping reduced frames
+        // and lossy VP8 tiles disabled.
+        let av1TenBitDecoders = ViewerVideoDecoders(
+            caps: WireCaps.videoHEVC | WireCaps.videoAV1 | WireCaps.videoAV1GlassAct
+                | WireCaps.videoReducedFrames | WireCaps.videoAV1_10Bit,
+            decoder: { _ in MockVideoDecoder() }
+        )
+        for mode in [ColorMode.p3_10, .p3HDR10] {
+            let h10AV1 = Harness(
+                width: 320, height: 256, video: true,
+                hostCodecs: [VideoCodec.av1, VideoCodec.hevc],
+                encoderFactory: { MockVideoEncoder(codecID: $0) },
+                viewerDecoders: av1TenBitDecoders,
+                hostAV1FromGlassAct: true,
+                colorMode: mode,
+                fastLink: true
+            )
+            #expect(h10AV1.host.negotiatedVideoCodecs == [VideoCodec.av1, VideoCodec.hevc], "\(mode)")
+            #expect(h10AV1.host.allowedVideoCodecs == [VideoCodec.av1, VideoCodec.hevc], "\(mode)")
+            #expect(!h10AV1.host.lossyTilesNegotiated)
+            #expect(!h10AV1.host.reducedFramesNegotiated)
+        }
 
         // Video-less 10-bit cold start must skip lossy first paint (codec 3) and never emit WEBPL/WEBP tiles.
         let cap10 = CaptureTransport()
@@ -717,5 +742,170 @@ import VideoToolbox
         // Mismatched colorMode presenter returns nil.
         let wrong = SurfacePresenter(grid: grid, colorMode: .sRGB8)
         #expect(wrong.blit(from: h.viewer) == nil)
+    }
+
+    // MARK: - I420_10Converter SIMD round-trip & incremental rect parity
+
+    @Test(arguments: I420_10Converter.Colour.allCases)
+    func i420TenBitConverterRoundTripAndIncrementalRectParity(colour: I420_10Converter.Colour) {
+        let conv = I420_10Converter(colour)
+
+        // 1. Neutral gray ramp 0...1023 must round-trip with exact zero chroma drift (Cb == Cr == 512)
+        //    and <= 1 LSB luma error (0 LSB on full range).
+        let gw = 1024, gh = 2
+        var graySrc = [UInt32](repeating: 0, count: gw * gh)
+        for x in 0..<gw {
+            let v = UInt32(x)
+            let w = Self.packRGB10A2(r: v, g: v, b: v).littleEndian
+            graySrc[x] = w
+            graySrc[gw + x] = w
+        }
+        var gy = [UInt16](repeating: 0, count: gw * gh)
+        var gu = [UInt16](repeating: 0, count: (gw / 2) * (gh / 2))
+        var gv = [UInt16](repeating: 0, count: (gw / 2) * (gh / 2))
+        let okGray = graySrc.withUnsafeBytes { raw in
+            gy.withUnsafeMutableBufferPointer { yp in
+                gu.withUnsafeMutableBufferPointer { up in
+                    gv.withUnsafeMutableBufferPointer { vp in
+                        conv.convert(rgb10a2: raw, width: gw, height: gh,
+                                     y: yp.baseAddress!, u: up.baseAddress!, v: vp.baseAddress!)
+                    }
+                }
+            }
+        }
+        #expect(okGray)
+        #expect(gu.allSatisfy { $0 == 512 }, "\(colour): neutral gray U must stay 512")
+        #expect(gv.allSatisfy { $0 == 512 }, "\(colour): neutral gray V must stay 512")
+        var grayOut = [UInt32](repeating: 0, count: gw * gh)
+        let okInv = gy.withUnsafeBytes { yp in
+            gu.withUnsafeBytes { up in
+                gv.withUnsafeBytes { vp in
+                    grayOut.withUnsafeMutableBytes { dst in
+                        conv.convertToRGB10A2(y: yp.baseAddress!, yByteStride: gw * 2,
+                                              u: up.baseAddress!, uByteStride: (gw / 2) * 2,
+                                              v: vp.baseAddress!, vByteStride: (gw / 2) * 2,
+                                              width: gw, height: gh,
+                                              dst: dst.baseAddress!, dstBytesPerRow: gw * 4)
+                    }
+                }
+            }
+        }
+        #expect(okInv)
+        var maxGrayErr = 0
+        for x in 0..<gw {
+            let p = Self.unpackRGB10A2(UInt32(littleEndian: grayOut[x]))
+            let err = max(abs(Int(p.r) - x), max(abs(Int(p.g) - x), abs(Int(p.b) - x)))
+            maxGrayErr = max(maxGrayErr, err)
+        }
+        #expect(maxGrayErr <= (colour.isFullRange ? 0 : 1), "\(colour): gray ramp max err \(maxGrayErr)")
+
+        // 2. 2×2 uniform color blocks across SIMD + scalar tail widths (including large parallel size):
+        //    convert vs tiled convertRect must be bit-exact and round-trip within <= 2 LSB.
+        for (w, h) in [(2, 2), (6, 4), (10, 6), (18, 12), (640, 448)] {
+            let cw = w / 2, ch = h / 2
+            var src = [UInt32](repeating: 0, count: w * h)
+            for by in 0..<ch {
+                for bx in 0..<cw {
+                    let r = UInt32((bx * 17 + by * 31) & 0x3FF)
+                    let g = UInt32((bx * 23 + by * 13 + 111) & 0x3FF)
+                    let b = UInt32((bx * 7 + by * 29 + 333) & 0x3FF)
+                    let word = Self.packRGB10A2(r: r, g: g, b: b).littleEndian
+                    src[(by * 2) * w + (bx * 2)] = word
+                    src[(by * 2) * w + (bx * 2 + 1)] = word
+                    src[(by * 2 + 1) * w + (bx * 2)] = word
+                    src[(by * 2 + 1) * w + (bx * 2 + 1)] = word
+                }
+            }
+            var yFull = [UInt16](repeating: 0, count: w * h)
+            var uFull = [UInt16](repeating: 0, count: cw * ch)
+            var vFull = [UInt16](repeating: 0, count: cw * ch)
+            let okFull = src.withUnsafeBytes { raw in
+                yFull.withUnsafeMutableBufferPointer { yp in
+                    uFull.withUnsafeMutableBufferPointer { up in
+                        vFull.withUnsafeMutableBufferPointer { vp in
+                            conv.convert(rgb10a2: raw, width: w, height: h,
+                                         y: yp.baseAddress!, u: up.baseAddress!, v: vp.baseAddress!)
+                        }
+                    }
+                }
+            }
+            #expect(okFull)
+
+            // Tiled convertRect parity (bit-exact with full-frame convert).
+            var yTile = [UInt16](repeating: 0, count: w * h)
+            var uTile = [UInt16](repeating: 0, count: cw * ch)
+            var vTile = [UInt16](repeating: 0, count: cw * ch)
+            let step = w >= 64 ? 64 : 2
+            let okTiled = src.withUnsafeBytes { raw in
+                yTile.withUnsafeMutableBufferPointer { yp in
+                    uTile.withUnsafeMutableBufferPointer { up in
+                        vTile.withUnsafeMutableBufferPointer { vp in
+                            var allOK = true
+                            for ry in stride(from: 0, to: h, by: step) {
+                                let rh = min(step, h - ry)
+                                for rx in stride(from: 0, to: w, by: step) {
+                                    let rw = min(step, w - rx)
+                                    allOK = allOK && conv.convertRect(
+                                        rgb10a2: raw, frameWidth: w, frameHeight: h,
+                                        x: rx, y: ry, rectWidth: rw, rectHeight: rh,
+                                        yDst: yp.baseAddress!, uDst: up.baseAddress!, vDst: vp.baseAddress!
+                                    )
+                                }
+                            }
+                            return allOK
+                        }
+                    }
+                }
+            }
+            #expect(okTiled)
+            #expect(yFull == yTile && uFull == uTile && vFull == vTile, "\(colour) \(w)×\(h): convertRect mismatch")
+
+            // Round-trip back to RGB10A2.
+            var dst = [UInt32](repeating: 0, count: w * h)
+            let okBack = yFull.withUnsafeBytes { yp in
+                uFull.withUnsafeBytes { up in
+                    vFull.withUnsafeBytes { vp in
+                        dst.withUnsafeMutableBytes { out in
+                            conv.convertToRGB10A2(y: yp.baseAddress!, yByteStride: w * 2,
+                                                  u: up.baseAddress!, uByteStride: cw * 2,
+                                                  v: vp.baseAddress!, vByteStride: cw * 2,
+                                                  width: w, height: h,
+                                                  dst: out.baseAddress!, dstBytesPerRow: w * 4)
+                        }
+                    }
+                }
+            }
+            #expect(okBack)
+            var maxErr = 0
+            for i in 0..<(w * h) {
+                let s = Self.unpackRGB10A2(UInt32(littleEndian: src[i]))
+                let d = Self.unpackRGB10A2(UInt32(littleEndian: dst[i]))
+                maxErr = max(maxErr, max(abs(Int(s.r) - Int(d.r)), max(abs(Int(s.g) - Int(d.g)), abs(Int(s.b) - Int(d.b)))))
+            }
+            #expect(maxErr <= 3, "\(colour) \(w)×\(h): 10-bit RGB->YUV->RGB max channel err \(maxErr)")
+        }
+
+        // 3. Odd dimensions in inverse `convertToRGB10A2` (e.g. 13×9) work safely without overrun.
+        let (ow, oh) = (13, 9)
+        let (ocw, och) = ((ow + 1) / 2, (oh + 1) / 2)
+        let oy = [UInt16](repeating: 512, count: ow * oh)
+        let ou = [UInt16](repeating: 512, count: ocw * och)
+        let ov = [UInt16](repeating: 512, count: ocw * och)
+        var odst = [UInt32](repeating: 0, count: ow * oh)
+        let okOdd = oy.withUnsafeBytes { yp in
+            ou.withUnsafeBytes { up in
+                ov.withUnsafeBytes { vp in
+                    odst.withUnsafeMutableBytes { out in
+                        conv.convertToRGB10A2(y: yp.baseAddress!, yByteStride: ow * 2,
+                                              u: up.baseAddress!, uByteStride: ocw * 2,
+                                              v: vp.baseAddress!, vByteStride: ocw * 2,
+                                              width: ow, height: oh,
+                                              dst: out.baseAddress!, dstBytesPerRow: ow * 4, parallel: false)
+                    }
+                }
+            }
+        }
+        #expect(okOdd)
+        #expect(odst.allSatisfy { ($0 >> 30) == 3 })
     }
 }

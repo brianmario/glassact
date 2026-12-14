@@ -208,61 +208,80 @@ snap_struct!(Txb {
     eob,
     reserved,
 });
-snap_struct!(FrameParams {
-    version,
-    width,
-    height,
-    monochrome,
-    base_q_idx,
-    tx_mode_select,
-    reduced_tx_set,
-    tile_cols_log2,
-    tile_rows_log2,
-    delta_q_y_dc,
-    delta_q_u_dc,
-    delta_q_u_ac,
-    delta_q_v_dc,
-    delta_q_v_ac,
-    enable_filter_intra,
-    enable_intra_edge_filter,
-    delta_q_present,
-    delta_q_res,
-    using_qmatrix,
-    qm_y,
-    qm_u,
-    qm_v,
-    loop_filter_level,
-    loop_filter_sharpness,
-    enable_cdef,
-    cdef_damping_minus_3,
-    cdef_bits,
-    cdef_y_pri,
-    cdef_y_sec,
-    cdef_uv_pri,
-    cdef_uv_sec,
-    allow_screen_content_tools,
-    video,
-    frame_type,
-    ref_slot,
-    refresh_frame_flags,
-    error_resilient_mode,
-    lf_inter_off,
-    cdf_from_ref,
-    mv_precision,
-    sb128,
-    allow_intrabc,
-    stream_width,
-    stream_height,
-    golden_slot,
-    chroma_format,
-});
-snap_struct!(BlockPalette {
-    size_y,
-    size_uv,
-    reserved,
-    map_off,
-    colors,
-});
+impl Snap for FrameParams {
+    fn snap(&self, h: &mut Fnv) {
+        self.version.snap(h);
+        self.width.snap(h);
+        self.height.snap(h);
+        self.monochrome.snap(h);
+        self.base_q_idx.snap(h);
+        self.tx_mode_select.snap(h);
+        self.reduced_tx_set.snap(h);
+        self.tile_cols_log2.snap(h);
+        self.tile_rows_log2.snap(h);
+        self.delta_q_y_dc.snap(h);
+        self.delta_q_u_dc.snap(h);
+        self.delta_q_u_ac.snap(h);
+        self.delta_q_v_dc.snap(h);
+        self.delta_q_v_ac.snap(h);
+        self.enable_filter_intra.snap(h);
+        self.enable_intra_edge_filter.snap(h);
+        self.delta_q_present.snap(h);
+        self.delta_q_res.snap(h);
+        self.using_qmatrix.snap(h);
+        self.qm_y.snap(h);
+        self.qm_u.snap(h);
+        self.qm_v.snap(h);
+        self.loop_filter_level.snap(h);
+        self.loop_filter_sharpness.snap(h);
+        self.enable_cdef.snap(h);
+        self.cdef_damping_minus_3.snap(h);
+        self.cdef_bits.snap(h);
+        self.cdef_y_pri.snap(h);
+        self.cdef_y_sec.snap(h);
+        self.cdef_uv_pri.snap(h);
+        self.cdef_uv_sec.snap(h);
+        self.allow_screen_content_tools.snap(h);
+        self.video.snap(h);
+        self.frame_type.snap(h);
+        self.ref_slot.snap(h);
+        self.refresh_frame_flags.snap(h);
+        self.error_resilient_mode.snap(h);
+        self.lf_inter_off.snap(h);
+        self.cdf_from_ref.snap(h);
+        self.mv_precision.snap(h);
+        self.sb128.snap(h);
+        self.allow_intrabc.snap(h);
+        self.stream_width.snap(h);
+        self.stream_height.snap(h);
+        self.golden_slot.snap(h);
+        self.chroma_format.snap(h);
+        // Preserve 8-bit legacy snapshot hashes identically when v3 fields are zeroed.
+        if self.bit_depth != 0 || self.color_description_present != 0 {
+            self.bit_depth.snap(h);
+            self.color_description_present.snap(h);
+            self.color_primaries.snap(h);
+            self.transfer_characteristics.snap(h);
+            self.matrix_coefficients.snap(h);
+            self.color_range.snap(h);
+        }
+    }
+}
+impl Snap for BlockPalette {
+    fn snap(&self, h: &mut Fnv) {
+        self.size_y.snap(h);
+        self.size_uv.snap(h);
+        self.reserved.snap(h);
+        self.map_off.snap(h);
+        // Keep 8-bit snapshots unchanged by hashing u8 when all colors fit in 0..=255.
+        if self.colors.iter().flatten().all(|&v| v <= 255) {
+            let c8: [[u8; 8]; 3] = self.colors.map(|r| r.map(|v| v as u8));
+            c8.snap(h);
+        } else {
+            self.colors.snap(h);
+        }
+    }
+}
 snap_struct!(BlockInter {
     mv_row,
     mv_col,
@@ -423,6 +442,7 @@ pub fn put_output(s: &mut Snapshot, o: &crate::writer::Output) {
         obu,
         avif,
         recon,
+        recon16,
         recon_w,
         recon_h,
         seq_level_idx,
@@ -436,7 +456,11 @@ pub fn put_output(s: &mut Snapshot, o: &crate::writer::Output) {
     } = o;
     s.put("obu", obu);
     s.put("avif", avif);
-    s.put("recon", &(recon, recon_w, recon_h));
+    if recon16.iter().all(Vec::is_empty) {
+        s.put("recon", &(recon, recon_w, recon_h));
+    } else {
+        s.put("recon", &(recon, recon16, recon_w, recon_h));
+    }
     s.put(
         "stats",
         &(

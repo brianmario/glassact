@@ -20,11 +20,13 @@ enum VTDecodeCheck {
     struct Frame {
         var obu: [UInt8]
         var key: Bool
-        /// Y, U, V, cropped: Y width × height, chroma (w+1)/2 × (h+1)/2.
-        var planes: [[UInt8]]
+        /// Y, U, V, cropped: Y width × height, chroma (w+1)/2 × (h+1)/2 (8-bit).
+        var planes: [[UInt8]] = []
+        /// 10-bit Y, U, V, cropped (`UInt16` in `0...1023`).
+        var planes16: [[UInt16]] = []
     }
 
-    static func run(_ frames: [Frame], width: Int, height: Int) -> [String] {
+    static func run(_ frames: [Frame], width: Int, height: Int, colorMode: ColorMode = .sRGB8) -> [String] {
         var lines: [String] = []
         guard let first = frames.first, first.key, let seq = AV1Config.sequenceHeaderOBU(inTemporalUnit: first.obu) else {
             return ["vt-decode: the first frame isn't a key frame with a sequence header"]
@@ -33,13 +35,16 @@ enum VTDecodeCheck {
             return ["vt-decode: AV1Config.build refused this sequence header (\(seq.count) bytes) — "
                     + "the Viewer's VIDEO_START path would fail before VideoToolbox sees a frame"]
         }
+        let is10Bit = (config[2] & 0x40) != 0 || colorMode.is10Bit
+        let effectiveColorMode: ColorMode = is10Bit ? (colorMode.is10Bit ? colorMode : .p3_10) : colorMode
         let profile = Int(config[1] >> 5), level = Int(config[1] & 0x1F), tier = Int(config[2] >> 7)
-        lines.append("vt-decode: av1C profile \(profile), seq_level_idx \(level), tier \(tier) · "
+        lines.append("vt-decode: av1C profile \(profile), seq_level_idx \(level), tier \(tier), \(is10Bit ? "10-bit (0x4C)" : "8-bit (0x0C)") · "
                      + "hardware AV1 decode \(VTIsHardwareDecodeSupported(kCMVideoCodecType_AV1) ? "reported" : "NOT reported") · "
-                     + "VTRegionDecoder.canDecodeAV1 \(VTRegionDecoder.canDecodeAV1)")
+                     + "canDecodeAV1 \(VTRegionDecoder.canDecodeAV1) · canDecodeAV1_10Bit \(VTRegionDecoder.canDecodeAV1_10Bit)")
 
         // 1. As the Viewer does.
         let viewer = VTRegionDecoder()
+        viewer.setColorMode(effectiveColorMode)
         if !viewer.start(codec: VideoCodec.av1, config: config, width: width, height: height) {
             lines.append("  Viewer path: the session wasn't created (start failed)")
         } else {
@@ -52,8 +57,9 @@ enum VTDecodeCheck {
             }
             viewer.stop()
             if failed.isEmpty {
-                lines.append(String(format: "  Viewer path: all %d frames decoded · inter frames %.2f ms a frame (decode, BGRA at %d×%d)",
-                                    frames.count, interSeconds / Double(max(1, inter)) * 1000, width, height))
+                lines.append(String(format: "  Viewer path: all %d frames decoded · inter frames %.2f ms a frame (decode, %@ at %d×%d)",
+                                    frames.count, interSeconds / Double(max(1, inter)) * 1000,
+                                    is10Bit ? "'l10r' RGB10A2" : "BGRA", width, height))
             } else {
                 let firstFail = failed[0]
                 lines.append("  Viewer path: \(failed.count) of \(frames.count) frames failed; the first is frame \(firstFail) "
@@ -64,9 +70,17 @@ enum VTDecodeCheck {
 
         // 2. Exactness: the decoder's own output format.
         var desc: CMVideoFormatDescription?
-        let extensions: [CFString: Any] = [
+        var extensions: [CFString: Any] = [
             kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms: ["av1C": Data(config)] as CFDictionary,
         ]
+        if is10Bit {
+            extensions[kCMFormatDescriptionExtension_ColorPrimaries] = kCVImageBufferColorPrimaries_P3_D65
+            extensions[kCMFormatDescriptionExtension_TransferFunction] = effectiveColorMode.isHDR
+                ? kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ : kCVImageBufferTransferFunction_sRGB
+            extensions[kCMFormatDescriptionExtension_YCbCrMatrix] = effectiveColorMode.isHDR
+                ? kCVImageBufferYCbCrMatrix_ITU_R_2020 : kCVImageBufferYCbCrMatrix_ITU_R_709_2
+            extensions[kCMFormatDescriptionExtension_FullRangeVideo] = kCFBooleanTrue!
+        }
         guard CMVideoFormatDescriptionCreate(allocator: nil, codecType: kCMVideoCodecType_AV1,
                                              width: Int32(width), height: Int32(height),
                                              extensions: extensions as CFDictionary, formatDescriptionOut: &desc) == noErr,
@@ -75,8 +89,14 @@ enum VTDecodeCheck {
             return lines
         }
         var made: VTDecompressionSession?
+        let nativeAttrs: CFDictionary? = is10Bit
+            ? [kCVPixelBufferPixelFormatTypeKey: [
+                kCVPixelFormatType_420YpCbCr10BiPlanarFullRange,
+                kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,
+            ]] as CFDictionary
+            : nil
         guard VTDecompressionSessionCreate(allocator: nil, formatDescription: desc, decoderSpecification: nil,
-                                           imageBufferAttributes: nil, outputCallback: nil,
+                                           imageBufferAttributes: nativeAttrs, outputCallback: nil,
                                            decompressionSessionOut: &made) == noErr, let session = made else {
             lines.append("  exactness: the native-format session wasn't created")
             return lines
@@ -120,14 +140,23 @@ enum VTDecodeCheck {
             outputs += 1
             let format = CVPixelBufferGetPixelFormatType(image)
             formats.insert(fourCC(format))
-            guard !f.planes.isEmpty else { continue } // --no-planes: decode only
-            if let diff = compare(image, f.planes, width: width, height: height) {
-                problems.append("frame \(i) (\(f.key ? "key" : "inter")): \(diff)")
+            if is10Bit {
+                guard !f.planes16.isEmpty else { continue }
+                if let diff = compare16(image, f.planes16, width: width, height: height) {
+                    problems.append("frame \(i) (\(f.key ? "key" : "inter")): \(diff)")
+                } else {
+                    exact += 1
+                }
             } else {
-                exact += 1
+                guard !f.planes.isEmpty else { continue } // --no-planes: decode only
+                if let diff = compare(image, f.planes, width: width, height: height) {
+                    problems.append("frame \(i) (\(f.key ? "key" : "inter")): \(diff)")
+                } else {
+                    exact += 1
+                }
             }
         }
-        let checked = frames.first?.planes.isEmpty == false
+        let checked = is10Bit ? (frames.first?.planes16.isEmpty == false) : (frames.first?.planes.isEmpty == false)
         lines.append("  exactness: \(outputs) of \(frames.count) frames output (\(formats.sorted().joined(separator: ", ")))"
                      + (checked ? ", \(exact) identical to the encoder's picture" : ", not compared (--no-planes)"))
         for p in problems.prefix(12) { lines.append("    \(p)") }
@@ -244,5 +273,52 @@ enum VTDecodeCheck {
         }
         if lumaRows == 0 && chromaRows == 0 { return nil }
         return "luma differs on \(lumaRows) rows (first \(firstLuma)), chroma on \(chromaRows) (first \(firstChroma))"
+    }
+
+    /// 10-bit P010 (`sample >> 6`) sample-for-sample comparison against the encoder's 10-bit planes.
+    private static func compare16(_ image: CVImageBuffer, _ planes: [[UInt16]], width: Int, height: Int) -> String? {
+        CVPixelBufferLockBaseAddress(image, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(image, .readOnly) }
+        guard CVPixelBufferGetWidth(image) >= width, CVPixelBufferGetHeight(image) >= height else {
+            return "output \(CVPixelBufferGetWidth(image))×\(CVPixelBufferGetHeight(image)), expected \(width)×\(height)"
+        }
+        let fmt = CVPixelBufferGetPixelFormatType(image)
+        guard fmt == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange
+            || fmt == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange else {
+            return "unexpected 10-bit pixel format \(fourCC(fmt)), expected P010 (xf20/x420)"
+        }
+        let cw = (width + 1) / 2, ch = (height + 1) / 2
+        let count = CVPixelBufferGetPlaneCount(image)
+        guard count == 2,
+              let yBase = CVPixelBufferGetBaseAddressOfPlane(image, 0),
+              let uvBase = CVPixelBufferGetBaseAddressOfPlane(image, 1) else {
+            return "output has \(count) planes (\(fourCC(fmt))), expected biplanar P010"
+        }
+        let yStride = CVPixelBufferGetBytesPerRowOfPlane(image, 0)
+        let uvStride = CVPixelBufferGetBytesPerRowOfPlane(image, 1)
+        guard yStride >= width * 2, uvStride >= cw * 4 else {
+            return "P010 stride too small (y \(yStride), uv \(uvStride) for \(width)×\(height))"
+        }
+        var lumaRows = 0, chromaRows = 0, firstLuma = -1, firstChroma = -1
+        for r in 0..<height {
+            let row = (yBase + r * yStride).assumingMemoryBound(to: UInt16.self)
+            var differs = false
+            for c in 0..<width where (row[c] >> 6) != planes[0][r * width + c] {
+                differs = true
+                break
+            }
+            if differs { lumaRows += 1; if firstLuma < 0 { firstLuma = r } }
+        }
+        for r in 0..<ch {
+            let row = (uvBase + r * uvStride).assumingMemoryBound(to: UInt16.self)
+            var differs = false
+            for c in 0..<cw where (row[2 * c] >> 6) != planes[1][r * cw + c] || (row[2 * c + 1] >> 6) != planes[2][r * cw + c] {
+                differs = true
+                break
+            }
+            if differs { chromaRows += 1; if firstChroma < 0 { firstChroma = r } }
+        }
+        if lumaRows == 0 && chromaRows == 0 { return nil }
+        return "10-bit luma differs on \(lumaRows) rows (first \(firstLuma)), chroma on \(chromaRows) (first \(firstChroma))"
     }
 }

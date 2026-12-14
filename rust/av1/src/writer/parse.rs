@@ -90,6 +90,8 @@ pub(crate) struct Seq {
     pub(crate) mono: bool,
     /// seq_profile 1 (High): 4:4:4
     pub(crate) chroma444: bool,
+    /// 8 or 10 (profile 0/1 high_bitdepth)
+    pub(crate) bit_depth: u8,
     pub(crate) separate_uv: bool,
     pub(crate) force_sct: u32,
     pub(crate) force_int_mv: u32,
@@ -103,6 +105,7 @@ impl Seq {
     /// Before a sequence header is parsed into it.
     pub(crate) fn new() -> Seq {
         Seq {
+            bit_depth: 8,
             force_sct: 2,
             force_int_mv: 2,
             ..Default::default()
@@ -225,7 +228,8 @@ fn parse_seq(br: &mut BitReader, sq: &mut Seq) -> Res<()> {
     sq.superres = br.b()?;
     sq.cdef = br.b()?;
     sq.restoration = br.b()?;
-    need!(br.f(1)? == 0, "only 8-bit supported");
+    let hbd = br.b()?;
+    sq.bit_depth = if hbd { 10 } else { 8 };
     // color_config: the High profile has no mono_chrome (0), and its subsampling is 0, 0
     sq.mono = !sq.chroma444 && br.b()?;
     let (mut cp, mut tc, mut mc) = (2, 2, 2);
@@ -495,6 +499,7 @@ pub(crate) fn parse_frame_header(
     fp.height = fh;
     fp.monochrome = sq.mono as u8;
     fp.chroma_format = if sq.chroma444 { CHROMA_444 } else { CHROMA_420 };
+    fp.bit_depth = if sq.bit_depth == 10 { 10 } else { 0 };
     let mut tile_size_bytes = 4;
     let mut context_tile = 0usize;
     // tile_info
@@ -767,6 +772,7 @@ fn parse_frame(
         mi_rows,
         mono,
         ss: crate::blockinfo::chroma_ss(fp),
+        bd: crate::blockinfo::bit_depth(fp),
         sb_cols: (mi_cols + 15) >> 4,
         sb_rows: (mi_rows + 15) >> 4,
         tiles,
@@ -787,6 +793,8 @@ fn parse_frame(
         intrabc: fp.allow_intrabc != 0,
         refs: None,
         refs_golden: None,
+        refs16: None,
+        refs_golden16: None,
         cdfs_in: cdfs_in.as_deref(),
         cdfs_out: (state.is_some() && end_update).then_some(&saved),
         context_tile,

@@ -2,7 +2,7 @@ public import Foundation
 public import GlassActCore
 import AV1Core
 public import GlassActAV1
-import GlassActWire
+public import GlassActWire
 import Accelerate
 import Metal
 import QuartzCore
@@ -119,6 +119,7 @@ public final class HybridRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
     public let chroma444: Bool
     private let converter444: YCbCr444Converter?
     // the caller's queue
+    private var colorMode: ColorMode = .sRGB8
     private var width = 0
     private var height = 0
     private var onFrame: (([UInt8], Bool, [UInt8]?) -> Void)?
@@ -176,9 +177,32 @@ public final class HybridRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
         if chroma444 { rate = HybridRateController(bitsPerSecond: 8_000_000, inter: HybridRateController.defaultInter444, key: HybridRateController.defaultKey444) }
     }
 
+    public func setColorMode(_ mode: ColorMode) {
+        colorMode = mode
+    }
+
+    private var tenBitColorDescription: AV1HybridEncoder.ColorDescription? {
+        switch colorMode {
+        case .sRGB8, .p3_8:
+            return nil
+        case .p3_10:
+            // Display P3 primaries (12), sRGB transfer (13), BT.709 matrix (1), full range.
+            return AV1HybridEncoder.ColorDescription(primaries: 12, transfer: 13, matrix: 1, fullRange: true)
+        case .p3HDR10:
+            // Display P3 primaries (12), ST 2084 PQ transfer (16), BT.2020 NCL matrix (9), full range.
+            return AV1HybridEncoder.ColorDescription(primaries: 12, transfer: 16, matrix: 9, fullRange: true)
+        }
+    }
+
+    private var tenBitConverter: I420_10Converter {
+        colorMode.isHDR ? I420_10Converter(.bt2020Full) : I420_10Converter(.bt709Full)
+    }
+
     public func start(width: Int, height: Int,
                       onFrame: @escaping ([UInt8], Bool, [UInt8]?) -> Void) -> Bool {
-        guard Self.isAvailable, converter != nil || converter444 != nil, width > 0, height > 0, width & 1 == 0, height & 1 == 0,
+        guard Self.isAvailable, !(chroma444 && colorMode.is10Bit),
+              colorMode.is10Bit || converter != nil || converter444 != nil,
+              width > 0, height > 0, width & 1 == 0, height & 1 == 0,
               let shared = Shared.instance else { return false }
         self.width = width
         self.height = height
@@ -222,12 +246,12 @@ public final class HybridRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
     public func encode(bgra: UnsafeRawBufferPointer, forceSync: Bool, timeUS: UInt64, changed: UnsafeBufferPointer<UInt8>?) {
         let changes = changesBroken ? nil : changed.map { Array($0) }
         changesBroken = true  // (until this frame reaches the stream)
-        guard let shared, converter != nil || converter444 != nil, onFrame != nil else { return }
+        guard let shared, colorMode.is10Bit || converter != nil || converter444 != nil, onFrame != nil else { return }
         let (w, h) = (width, height)
         let (cw, ch) = chroma444 ? (w, h) : (w / 2, h / 2)
-        // reduced frames: a run that ended goes back to the region's size (a new stream)
+        // reduced frames: a run that ended goes back to the region's size (a new stream); disabled on 10-bit.
         let (policy, effortSnapshot): (ReducedFramesPolicy?, AdaptiveEffortPolicy?) =
-            reducedAllowed && !chroma444
+            reducedAllowed && !chroma444 && !colorMode.is10Bit
             ? rateLock.withLock { (reducedPolicy, effortPolicy) }
             : (nil, nil)
         var reduceNow = policy != nil && codedWidth != w
@@ -236,7 +260,64 @@ public final class HybridRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
         var y: [UInt8] = [], u: [UInt8] = [], v: [UInt8] = []
         var fullPooled: AV1HybridEncoder.PooledPlanes?
 
-        if let converter444 {
+        if colorMode.is10Bit {
+            let yLen = w * h, uLen = cw * ch, vLen = cw * ch
+            let sbCols = (w + 63) / 64, sbRows = (h + 63) / 64, sbCount = sbCols * sbRows
+            guard let slot = shared.planePool.take(device: shared.device, yLen: yLen, uLen: uLen, vLen: vLen, bitDepth: 10) else {
+                deliverNothing()
+                return
+            }
+            let newID = AV1HybridEncoder.Picture.newID()
+            let convertPlan: [UInt8]? = {
+                guard slot.heldID != 0, lastSubmittedID != 0,
+                      let cur = changes, cur.count == sbCount
+                else { return nil }
+                var union = cur
+                var at = lastSubmittedID
+                for _ in 0...Self.maxChangeHistory {
+                    if at == slot.heldID { return union }
+                    guard let step = changeHistory.last(where: { $0.id == at }),
+                          step.changed.count == sbCount else { return nil }
+                    for i in 0..<sbCount where step.changed[i] != 0 { union[i] = 1 }
+                    at = step.from
+                }
+                return nil
+            }()
+            let yDst = slot.yBuf.contents().assumingMemoryBound(to: UInt16.self)
+            let uDst = slot.uBuf.contents().assumingMemoryBound(to: UInt16.self)
+            let vDst = slot.vBuf.contents().assumingMemoryBound(to: UInt16.self)
+            let conv10 = tenBitConverter
+            let ok: Bool
+            if let plan = convertPlan {
+                ok = Self.convertIncremental10(converter: conv10, rgb10a2: bgra, width: w, height: h,
+                                               sbCols: sbCols, sbRows: sbRows, plan: plan,
+                                               yDst: yDst, uDst: uDst, vDst: vDst)
+            } else {
+                ok = conv10.convert(rgb10a2: bgra, width: w, height: h, y: yDst, u: uDst, v: vDst)
+            }
+            guard ok else {
+                shared.planePool.put(yBuf: slot.yBuf, uBuf: slot.uBuf, vBuf: slot.vBuf,
+                                     yLen: yLen, uLen: uLen, vLen: vLen, bitDepth: 10, heldID: 0)
+                lastSubmittedID = 0
+                changeHistory.removeAll(keepingCapacity: true)
+                deliverNothing()
+                return
+            }
+            if let cur = changes, cur.count == sbCount, lastSubmittedID != 0 {
+                changeHistory.append((id: newID, from: lastSubmittedID, changed: cur))
+                if changeHistory.count > Self.maxChangeHistory { changeHistory.removeFirst() }
+            } else {
+                changeHistory.removeAll(keepingCapacity: true)
+            }
+            lastSubmittedID = newID
+            let pool = shared.planePool
+            fullPooled = AV1HybridEncoder.PooledPlanes(
+                yBuf: slot.yBuf, uBuf: slot.uBuf, vBuf: slot.vBuf,
+                yLen: yLen, uLen: uLen, vLen: vLen, bitDepth: 10, frameID: newID
+            ) { yBuf, uBuf, vBuf, fid in
+                pool.put(yBuf: yBuf, uBuf: uBuf, vBuf: vBuf, yLen: yLen, uLen: uLen, vLen: vLen, bitDepth: 10, heldID: fid)
+            }
+        } else if let converter444 {
             y = [UInt8](unsafeUninitializedCapacity: w * h) { _, n in n = w * h }
             u = [UInt8](unsafeUninitializedCapacity: cw * ch) { _, n in n = cw * ch }
             v = [UInt8](unsafeUninitializedCapacity: cw * ch) { _, n in n = cw * ch }
@@ -420,7 +501,7 @@ public final class HybridRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
         reducedAllowed = allowed
         // (the stream under way measures its frames' coding loss from now on, or stops)
         guard let shared else { return }
-        let token = token, measures = allowed && !chroma444
+        let token = token, measures = allowed && !chroma444 && !colorMode.is10Bit
         shared.control.async {
             guard shared.owner == token else { return }
             shared.encoder.measuresLumaError = measures
@@ -580,7 +661,8 @@ public final class HybridRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
         let token = token, epoch = epoch, configure = configure
         let w = codedWidth
         let stream: (width: Int, height: Int)? = codedWidth != width ? (width, height) : nil
-        let measures = reducedAllowed && !chroma444
+        let measures = reducedAllowed && !chroma444 && !colorMode.is10Bit
+        let colorDesc = tenBitColorDescription
         shared.control.async { [weak self] in
             guard shared.owner == token else { return }
             if shared.streaming { shared.encoder.endStream() }
@@ -594,6 +676,7 @@ public final class HybridRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
             // loss, which the policy weighs)
             e.streamSize = stream
             e.measuresLumaError = measures
+            e.colorDescription = colorDesc
             configure?(e)
             e.startStream { [weak self] _, result in self?.written(result, token: token, epoch: epoch) }
             shared.streaming = true
@@ -720,6 +803,74 @@ public final class HybridRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
         plan.withUnsafeBufferPointer { planBuf in
             withUnsafeMutablePointer(to: &failedFlag) { failPtr in
                 let job = Job(converter: converter, bgra: bgra, width: width, height: height,
+                              sbCols: sbCols, plan: planBuf, yDst: yDst, uDst: uDst, vDst: vDst,
+                              failed: failPtr)
+                if changedBands >= 4 {
+                    DispatchQueue.concurrentPerform(iterations: sbRows) { job.run($0) }
+                } else {
+                    for sr in 0..<sbRows { job.run(sr) }
+                }
+            }
+        }
+        return failedFlag == 0
+    }
+
+    /// Converts only the changed 64×64 superblocks (`plan[sr * sbCols + sc] != 0`) from
+    /// tight `'l10r'` (`RGB10A2`) into tight 10-bit I420 planes (`UInt16`), coalescing horizontal
+    /// runs per row band and fanning out across cores when `>= 4` bands have changes.
+    private static func convertIncremental10(converter: I420_10Converter, rgb10a2: UnsafeRawBufferPointer,
+                                             width: Int, height: Int, sbCols: Int, sbRows: Int,
+                                             plan: [UInt8], yDst: UnsafeMutablePointer<UInt16>,
+                                             uDst: UnsafeMutablePointer<UInt16>,
+                                             vDst: UnsafeMutablePointer<UInt16>) -> Bool {
+        var changedBands = 0
+        var changedSBs = 0
+        for sr in 0..<sbRows {
+            let base = sr * sbCols
+            var rowHas = false
+            for sc in 0..<sbCols where plan[base + sc] != 0 {
+                changedSBs += 1
+                rowHas = true
+            }
+            if rowHas { changedBands += 1 }
+        }
+        guard changedSBs > 0 else { return true }
+        if changedSBs * 4 >= sbCols * sbRows * 3 {
+            return converter.convert(rgb10a2: rgb10a2, width: width, height: height, y: yDst, u: uDst, v: vDst)
+        }
+        struct Job: @unchecked Sendable {
+            let converter: I420_10Converter
+            let rgb10a2: UnsafeRawBufferPointer
+            let width: Int, height: Int, sbCols: Int
+            let plan: UnsafeBufferPointer<UInt8>
+            let yDst: UnsafeMutablePointer<UInt16>
+            let uDst: UnsafeMutablePointer<UInt16>
+            let vDst: UnsafeMutablePointer<UInt16>
+            let failed: UnsafeMutablePointer<UInt8>
+            func run(_ sr: Int) {
+                let rowBase = sr * sbCols
+                let y = sr * 64
+                let rh = min(64, height - y)
+                var sc = 0
+                while sc < sbCols {
+                    guard plan[rowBase + sc] != 0 else { sc += 1; continue }
+                    let sc0 = sc
+                    while sc < sbCols && plan[rowBase + sc] != 0 { sc += 1 }
+                    let x = sc0 * 64
+                    let rw = min(sc * 64, width) - x
+                    if !converter.convertRect(rgb10a2: rgb10a2, frameWidth: width, frameHeight: height,
+                                              x: x, y: y, rectWidth: rw, rectHeight: rh,
+                                              yDst: yDst, uDst: uDst, vDst: vDst) {
+                        failed.pointee = 1
+                        return
+                    }
+                }
+            }
+        }
+        var failedFlag: UInt8 = 0
+        plan.withUnsafeBufferPointer { planBuf in
+            withUnsafeMutablePointer(to: &failedFlag) { failPtr in
+                let job = Job(converter: converter, rgb10a2: rgb10a2, width: width, height: height,
                               sbCols: sbCols, plan: planBuf, yDst: yDst, uDst: uDst, vDst: vDst,
                               failed: failPtr)
                 if changedBands >= 4 {
@@ -904,31 +1055,32 @@ public final class HybridRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
             }
             private let lock = NSLock()
             private var slots: [Slot] = []
-            private var geom = (yLen: 0, uLen: 0, vLen: 0)
+            private var geom = (yLen: 0, uLen: 0, vLen: 0, bitDepth: 0)
             private static let maxSlots = 8
 
-            func take(device: any MTLDevice, yLen: Int, uLen: Int, vLen: Int) -> Slot? {
+            func take(device: any MTLDevice, yLen: Int, uLen: Int, vLen: Int, bitDepth: Int = 8) -> Slot? {
                 let popped: Slot? = lock.withLock {
-                    if geom.yLen != yLen || geom.uLen != uLen || geom.vLen != vLen {
+                    if geom.yLen != yLen || geom.uLen != uLen || geom.vLen != vLen || geom.bitDepth != bitDepth {
                         slots.removeAll(keepingCapacity: true)
-                        geom = (yLen, uLen, vLen)
+                        geom = (yLen, uLen, vLen, bitDepth)
                         return nil
                     }
                     return slots.popLast()
                 }
                 if let popped { return popped }
+                let sampleBytes = bitDepth == 10 ? 2 : 1
                 let opts: MTLResourceOptions = [.storageModeShared, .hazardTrackingModeUntracked]
-                guard let yb = device.makeBuffer(length: max(16, yLen), options: opts),
-                      let ub = device.makeBuffer(length: max(16, uLen), options: opts),
-                      let vb = device.makeBuffer(length: max(16, vLen), options: opts)
+                guard let yb = device.makeBuffer(length: max(16, yLen * sampleBytes), options: opts),
+                      let ub = device.makeBuffer(length: max(16, uLen * sampleBytes), options: opts),
+                      let vb = device.makeBuffer(length: max(16, vLen * sampleBytes), options: opts)
                 else { return nil }
                 return Slot(yBuf: yb, uBuf: ub, vBuf: vb, heldID: 0)
             }
 
             func put(yBuf: any MTLBuffer, uBuf: any MTLBuffer, vBuf: any MTLBuffer,
-                     yLen: Int, uLen: Int, vLen: Int, heldID: UInt64) {
+                     yLen: Int, uLen: Int, vLen: Int, bitDepth: Int = 8, heldID: UInt64) {
                 lock.withLock {
-                    guard geom.yLen == yLen && geom.uLen == uLen && geom.vLen == vLen,
+                    guard geom.yLen == yLen && geom.uLen == uLen && geom.vLen == vLen && geom.bitDepth == bitDepth,
                           slots.count < Self.maxSlots else { return }
                     slots.append(Slot(yBuf: yBuf, uBuf: uBuf, vBuf: vBuf, heldID: heldID))
                 }
@@ -937,7 +1089,7 @@ public final class HybridRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
             func clear() {
                 lock.withLock {
                     slots.removeAll()
-                    geom = (0, 0, 0)
+                    geom = (0, 0, 0, 0)
                 }
             }
         }

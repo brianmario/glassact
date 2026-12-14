@@ -1285,7 +1285,9 @@ public final class HostEngine: @unchecked Sendable {
                     negotiatedAudioEnhanced = WireCaps.commonAudioEnhanced(extraHelloCaps, caps)
                     negotiatedVideoCodecs = videoEncoderFactory == nil ? []
                         : videoCodecPreference.filter {
-                            (!colorMode.is10Bit || $0 != VideoCodec.av1)
+                            let av1Allowed = !colorMode.is10Bit
+                                || (videoAV1FromGlassAct && caps & WireCaps.videoAV1_10Bit != 0)
+                            return ($0 != VideoCodec.av1 || av1Allowed)
                                 && caps & WireCaps.viewerBits(forVideoCodec: $0, glassActAV1: videoAV1FromGlassAct) != 0
                                 && !stalledVideoCodecs.contains($0)
                         }
@@ -2496,13 +2498,18 @@ public final class HostEngine: @unchecked Sendable {
 
     /// Video caps for HELLO: one bit per codec the encoder factory may be
     /// asked for (none without a factory — `GLASSACT_TILE_ONLY`, agents),
-    /// and `videoAV1GlassAct` beside `videoAV1` when the AV1 is Glass Act's.
+    /// `videoAV1GlassAct` and `videoAV1_10Bit` beside `videoAV1` when the AV1
+    /// is Glass Act's.
     private var videoCaps: UInt32 {
         guard videoEncoderFactory != nil else { return 0 }
-        let codecs = colorMode.is10Bit ? videoCodecPreference.filter { $0 != VideoCodec.av1 } : videoCodecPreference
-        let av1Active = !colorMode.is10Bit && videoAV1FromGlassAct
-        return codecs.reduce(0) { $0 | WireCaps.viewerBits(forVideoCodec: $1, glassActAV1: av1Active) }
-            | (av1Active ? WireCaps.videoReducedFrames : 0)
+        let av1TenBit = videoAV1FromGlassAct && videoCodecPreference.contains(VideoCodec.av1)
+        let codecs = (colorMode.is10Bit && !av1TenBit)
+            ? videoCodecPreference.filter { $0 != VideoCodec.av1 }
+            : videoCodecPreference
+        let av1Reduced = !colorMode.is10Bit && av1TenBit
+        return codecs.reduce(0) { $0 | WireCaps.viewerBits(forVideoCodec: $1, glassActAV1: videoAV1FromGlassAct) }
+            | (av1Reduced ? WireCaps.videoReducedFrames : 0)
+            | (av1TenBit ? WireCaps.videoAV1_10Bit : 0)
     }
     /// Reduced frames (§4.6): the Viewer shows them and the AV1 is Glass Act's, so its regions may
     /// code video smaller than the region (`VideoRegionEncoder.setReducedFrames`).

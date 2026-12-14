@@ -136,19 +136,33 @@ pub(crate) fn write_headers(
     seq.put(fp.enable_cdef as u32, 1);
     seq.put(0, 1); // enable_restoration
     // color_config
-    seq.put(0, 1); // high_bitdepth
+    let hbd = (crate::blockinfo::bit_depth(fp) == 10) as u32;
+    seq.put(hbd, 1); // high_bitdepth (profile 0/1: 0 = 8-bit, 1 = 10-bit; no twelve_bit)
     if !high {
         seq.put(mono, 1); // mono_chrome
     }
+    let (cp, tc, mc, full_range) = if fp.version >= 2 && fp.color_description_present != 0 {
+        (
+            fp.color_primaries as u32,
+            fp.transfer_characteristics as u32,
+            fp.matrix_coefficients as u32,
+            (fp.color_range != 0) as u32,
+        )
+    } else {
+        // Legacy default: BT.709 primaries, sRGB transfer, BT.709 (video) / BT.601 (still), full range.
+        (1u32, 13u32, if video { 1u32 } else { 6u32 }, 1u32)
+    };
     seq.put(1, 1); // color_description_present_flag
-    seq.put(1, 8); // color_primaries = CP_BT_709
-    seq.put(13, 8); // transfer_characteristics = TC_SRGB
-    // A still picture's samples are sYCC (BT.601's matrix, as the C++ writes it); a stream's are
-    // converted from the screen's BGRA with BT.709's (Glass Act's adapter), which is also what
-    // VideoToolbox's decoder shows a stream with, whatever its header says.
-    seq.put(if video { 1 } else { 6 }, 8); // matrix_coefficients = MC_BT_709 / MC_BT_601
-    seq.put(1, 1); // color_range = full
-    if mono == 0 {
+    seq.put(cp, 8); // color_primaries
+    seq.put(tc, 8); // transfer_characteristics
+    seq.put(mc, 8); // matrix_coefficients
+    if mono != 0 {
+        seq.put(full_range, 1);
+    } else if cp == 1 && tc == 13 && mc == 0 {
+        // Spec 5.5.2: sRGB identity matrix implies full range, subsampling 0, 0 (no color_range bit).
+        seq.put(separate_uv, 1);
+    } else {
+        seq.put(full_range, 1); // color_range
         if !high {
             seq.put(0, 2); // chroma_sample_position = CSP_UNKNOWN (subsampling_x && subsampling_y)
         }

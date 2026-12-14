@@ -58,12 +58,18 @@ public final class AV1MetalEncoder: @unchecked Sendable {
         /// (where the analysis ran: one that kept every SB's left `source`'s U and V as they were).
         /// They go back to the pool with `source` (`pooledSource`); empty for a 4:2:0 picture.
         public var sourceChroma: [any MTLBuffer] = []
-        /// True when `source` came from an external pool (`sourceOwner`) rather than `AV1MetalEncoder.sourcePool`.
+        /// A 10-bit picture's (`beginPartition16`): Y, U and V padded to whole 64×64s in `UInt16`
+        /// (strides `sourceStrides16` in samples), from which `k_proxy8` produced the 8-bit `source`
+        /// analysis proxy; empty for 8-bit pictures.
+        public var source16: [any MTLBuffer] = []
+        public var sourceStrides16: [Int] = []
+        /// True when the primary source (`source` for 8-bit, `source16` for 10-bit) came from an
+        /// external pool (`sourceOwner`) rather than `AV1MetalEncoder.sourcePool`.
         public var externalSource = false
         /// Strong reference keeping externally pooled `MTLBuffer`s alive until every GPU/CPU reader drops this `Partition`.
         public var sourceOwner: (any AnyObject & Sendable)?
-        /// Every buffer of the source, for `keepSource` (empty when externally pooled).
-        public var pooledSource: [any MTLBuffer] { externalSource ? [] : (source + sourceChroma) }
+        /// Every buffer belonging to `AV1MetalEncoder.sourcePool`, for `keepSource` (empty for 8-bit external sources).
+        public var pooledSource: [any MTLBuffer] = []
         /// The analysis's GPU time (`PendingPartition.wait`'s; 0 without GPU work).
         public var gpuSeconds = 0.0
     }
@@ -265,6 +271,8 @@ public final class AV1MetalEncoder: @unchecked Sendable {
     let candidateSAD: any MTLComputePipelineState
     /// k_chroma420: a 4:4:4 picture's analysis chroma, from its full-size planes (`beginPartition(chroma444:)`).
     let chroma420: any MTLComputePipelineState
+    /// k_proxy8: a 10-bit picture's 8-bit analysis proxy (`u16 >> 2 -> u8`, `beginPartition16`).
+    let proxy8: any MTLComputePipelineState
     /// k_inter_sad's tables (GpMeU and the SADs, per SB of the picture), kept across pictures: the
     /// kernel writes every entry k_inter reads, so they're neither cleared nor reallocated.
     private var interTables: (candidates: any MTLBuffer, sad: any MTLBuffer)?
@@ -318,7 +326,12 @@ public final class AV1MetalEncoder: @unchecked Sendable {
         var made: [any MTLBuffer] = []
         // LIFO: prefer the most recently returned source set so `sourcePlan` sees the smallest diff
         // and reaches across key frames instead of pulling an older, unreachable pre-keyframe set.
-        if let i = sourcePool.lastIndex(where: { $0.map(\.length) == lengths.map { max(16, $0) } }) {
+        if let i = sourcePool.lastIndex(where: { buf in
+            buf.count == lengths.count && buf.indices.allSatisfy {
+                buf[$0].length == max(16, lengths[$0])
+                    && (buf[$0].hazardTrackingMode == .untracked) == !gpuWrites.contains($0)
+            }
+        }) {
             return sourcePool.remove(at: i)
         }
         // (new buffers hold no picture, whatever a set that had their identity held)
@@ -501,7 +514,7 @@ public final class AV1MetalEncoder: @unchecked Sendable {
     func keepSource(_ planes: [any MTLBuffer]) {
         poolLock.lock()
         defer { poolLock.unlock() }
-        if let old = lastSource {
+        if let old = lastSource, !old.isEmpty {
             // (sets of another geometry or chroma format, from before a change, give way: they'd
             // otherwise hold the pool's places and every later picture make its own)
             var i = 0
@@ -513,13 +526,17 @@ public final class AV1MetalEncoder: @unchecked Sendable {
             if sourcePool.count >= 2 { sourcePool.removeFirst() }
             sourcePool.append(old)
         }
-        lastSource = planes
+        lastSource = planes.isEmpty ? nil : planes
     }
 
-    /// Whether two source sets have the same buffers' lengths (without allocating: on every picture).
+    /// Whether two source sets have the same buffers' lengths and hazard tracking (without allocating: on every picture).
     static func sameLengths(_ a: [any MTLBuffer], _ b: [any MTLBuffer]) -> Bool {
         guard a.count == b.count else { return false }
-        for k in a.indices where a[k].length != b[k].length { return false }
+        for k in a.indices {
+            if a[k].length != b[k].length || (a[k].hazardTrackingMode == .untracked) != (b[k].hazardTrackingMode == .untracked) {
+                return false
+            }
+        }
         return true
     }
 
@@ -677,9 +694,10 @@ public final class AV1MetalEncoder: @unchecked Sendable {
         /// Sets `keep` from the new source against the previous one, and remembers the new one.
         /// `skip` (per SB, raster): SBs the caller won't use the analysis of (an inter frame's
         /// copies), kept without analysis; one whose source changed keeps the source its analysis
-        /// is of, so that a later picture analyzes it.
-        func markUnchanged(y: UnsafePointer<UInt8>, u: UnsafePointer<UInt8>, v: UnsafePointer<UInt8>,
-                           width: Int, height: Int, chroma444: Bool = false, sbCols: Int, sbRows: Int, skip: [UInt8]? = nil,
+        /// is of, so that a later picture analyzes it. `sampleBytes`: 1 (8-bit) or 2 (10-bit).
+        func markUnchanged(y: UnsafeRawPointer, u: UnsafeRawPointer, v: UnsafeRawPointer,
+                           width: Int, height: Int, chroma444: Bool = false, sampleBytes: Int = 1,
+                           sbCols: Int, sbRows: Int, skip: [UInt8]? = nil,
                            sbQindex: [UInt8]? = nil) {
             // a 64x64 whose qindex changed is analyzed again, as one whose source did
             let qmap = sbQindex?.count == sbCols * sbRows ? sbQindex : nil
@@ -689,17 +707,13 @@ public final class AV1MetalEncoder: @unchecked Sendable {
             // (a 4:4:4 picture's chroma is full size: an SB whose chroma changed is analyzed again, as
             // its 2×2 means, which the analysis reads, may have)
             let (cw, ch) = chroma444 ? (width, height) : ((width + 1) / 2, (height + 1) / 2)
-            let planes = [(y, width, height), (u, cw, ch), (v, cw, ch)]
+            let planes = [(y.assumingMemoryBound(to: UInt8.self), width, height),
+                          (u.assumingMemoryBound(to: UInt8.self), cw, ch),
+                          (v.assumingMemoryBound(to: UInt8.self), cw, ch)]
             let k = keep.contents().assumingMemoryBound(to: UInt8.self)
             let list = stale.contents().assumingMemoryBound(to: UInt32.self)
             let nSb = sbCols * sbRows
             guard let prev = previous else {
-                // The cache's first picture. With `skip` (an inter frame) only the SBs it codes are
-                // analyzed, as in every later inter frame: a skipped SB's analysis is never read (the
-                // partition stands one block for it), and the choices made by how much is analyzed
-                // are made as for every SB (`Run.choiceSuperblocks`), so the coded SBs' results are
-                // those of analyzing them all. Those it skips are marked unanalyzed, so that a
-                // picture without `skip` analyzes them.
                 staleCount = 0
                 analyzed = [Bool](repeating: true, count: nSb)
                 for i in 0..<nSb {
@@ -713,28 +727,26 @@ public final class AV1MetalEncoder: @unchecked Sendable {
                 }
                 keptCount = nSb - staleCount
                 firstWithSkip = skip != nil
-                previous = planes.map { Array(UnsafeBufferPointer(start: $0.0, count: $0.1 * $0.2)) }
+                previous = planes.map { Array(UnsafeBufferPointer(start: $0.0, count: $0.1 * $0.2 * sampleBytes)) }
                 return
             }
             firstWithSkip = false
             var changed = [Bool](repeating: false, count: nSb)
             if let skip {
-                // the mask decides: every SB not skipped is analyzed (and its source remembered, which
-                // for an unchanged one changes nothing), with no comparison
                 for i in changed.indices { changed[i] = skip[i] == 0 }
             } else {
-                // an SB a first picture skipped has no analysis to keep
                 for i in changed.indices where !analyzed[i] { changed[i] = true }
             }
             for (p, (pixels, w, h)) in planes.enumerated() where skip == nil {
                 let side = p == 0 || chroma444 ? 64 : 32
+                let wBytes = w * sampleBytes
                 prev[p].withUnsafeBufferPointer { old in
                     for sr in 0..<sbRows {
                         for sc in 0..<sbCols where !changed[sr * sbCols + sc] {
                             let x0 = sc * side, y0 = sr * side
                             guard x0 < w, y0 < h else { continue }
-                            let n = min(side, w - x0)
-                            for row in y0..<min(y0 + side, h) where memcmp(pixels + row * w + x0, old.baseAddress! + row * w + x0, n) != 0 {
+                            let x0Bytes = x0 * sampleBytes, nBytes = min(side, w - x0) * sampleBytes
+                            for row in y0..<min(y0 + side, h) where memcmp(pixels + row * wBytes + x0Bytes, old.baseAddress! + row * wBytes + x0Bytes, nBytes) != 0 {
                                 changed[sr * sbCols + sc] = true
                                 break
                             }
@@ -748,8 +760,6 @@ public final class AV1MetalEncoder: @unchecked Sendable {
             staleCount = 0
             for r in 0..<sbRows {
                 for c in 0..<sbCols {
-                    // with `skip` (an inter frame), every SB not skipped is analyzed: its kept
-                    // analysis could hold motion against an older picture
                     let isStale = skip.map { $0[r * sbCols + c] == 0 }
                         ?? (changedAt(r, c) || changedAt(r, c - 1) || changedAt(r - 1, c) || changedAt(r - 1, c - 1)
                             || changedAt(r - 1, c + 1) || changedAt(r + 1, c - 1))
@@ -763,12 +773,10 @@ public final class AV1MetalEncoder: @unchecked Sendable {
                     }
                 }
             }
-            // the rest of the previous source equals this one already. A row of SBs at a time on
-            // every core, each run of neighbouring SBs to copy as one span a line (on the critical
-            // path of a lone picture: a new 5K picture's 22 MB were 230,000 copies of 64 bytes)
             let copies = changed.indices.map { i in changed[i] && (skip.map { $0[i] == 0 } ?? true) }
             for (p, (pixels, w, h)) in planes.enumerated() {
                 let side = p == 0 || chroma444 ? 64 : 32
+                let wBytes = w * sampleBytes
                 previous![p].withUnsafeMutableBufferPointer { old in
                     let planes = AV1MetalEncoder.Lines(to: old.baseAddress!, from: pixels)
                     DispatchQueue.concurrentPerform(iterations: sbRows) { sr in
@@ -782,8 +790,9 @@ public final class AV1MetalEncoder: @unchecked Sendable {
                             while end < sbCols && copies[sr * sbCols + end] { end += 1 }
                             let x0 = sc * side, n = min(end * side, w) - x0
                             if n > 0 {
+                                let x0Bytes = x0 * sampleBytes, nBytes = n * sampleBytes
                                 for row in y0..<min(y0 + side, h) {
-                                    (base + row * w + x0).update(from: pixels + row * w + x0, count: n)
+                                    (base + row * wBytes + x0Bytes).update(from: pixels + row * wBytes + x0Bytes, count: nBytes)
                                 }
                             }
                             sc = end
@@ -796,9 +805,9 @@ public final class AV1MetalEncoder: @unchecked Sendable {
 
     /// The cache for a picture of this geometry and these settings (made anew
     /// when they change, so its first picture keeps nothing); nil unless
-    /// `reusesAnalysis`. (`chroma444`: the source it compares has full-size chroma.)
+    /// `reusesAnalysis`. (`chroma444`: the source it compares has full-size chroma; `tenBit`: 10-bit.)
     func analysisCache(width: Int, height: Int, qindex: Int, shapeMask: Int32, blocks: Int, superblocks: Int,
-                       newPicture: NewPictureAnalysis? = nil, chroma444: Bool = false) throws -> AnalysisCache? {
+                       newPicture: NewPictureAnalysis? = nil, chroma444: Bool = false, tenBit: Bool = false) throws -> AnalysisCache? {
         guard reusesAnalysis else { cache = nil; return nil }
         var p = params
         var key = withUnsafeBytes(of: &p) { Array($0) }
@@ -807,7 +816,7 @@ public final class AV1MetalEncoder: @unchecked Sendable {
                   leafChromaAngledModes ? 1 : 0, Int(shapeMask),
                   Int(newPicture?.eps?.bitPattern ?? 0xFFFF_FFFF), Int(newPicture?.modeEps?.bitPattern ?? 0xFFFF_FFFF),
                   (newPicture?.preset).map { Int(AV1MetalEncoder.params(for: $0).txSearchCL) * 16 + Int(AV1MetalEncoder.params(for: $0).uvK) } ?? -1,
-                  (newPicture?.subpel).map { $0 ? 1 : 0 } ?? -1, chroma444 ? 1 : 0] {
+                  (newPicture?.subpel).map { $0 ? 1 : 0 } ?? -1, chroma444 ? 1 : 0, tenBit ? 1 : 0] {
             withUnsafeBytes(of: v) { key += $0 }
         }
         if let cache, cache.key == key { return cache }
@@ -1005,7 +1014,7 @@ public final class AV1MetalEncoder: @unchecked Sendable {
         let meFunction = try library.makeFunction(name: "k_me", constantValues: MTLFunctionConstantValues())
         let namedSpecs: [(name: String, threads: Int)] = [
             ("k_proj_sums", 128), ("k_inter_sad", 128), ("k_proj", 256),
-            ("k_leaf_out", 256), ("k_chroma420", 256), ("k_leaf_scan", 1024),
+            ("k_leaf_out", 256), ("k_chroma420", 256), ("k_proxy8", 256), ("k_leaf_scan", 1024),
             ("k_leaf_small", Self.leafSmallThreads), ("k_leaf", Self.leafThreads),
             ("k_ml_stats", 64), ("k_ml_cell", 64), ("k_ml_tree", 64), ("k_ml_list", 64), ("k_ml_mode", 64),
             ("k_dp", 128),
@@ -1030,11 +1039,12 @@ public final class AV1MetalEncoder: @unchecked Sendable {
         projectionSearch = built[base + 3]
         leafOut = built[base + 4]
         chroma420 = built[base + 5]
-        leafScan = built[base + 6]
-        leafSmall = built[base + 7]
-        leaf = built[base + 8]
-        (mlStats, mlCell, mlTree, mlList, mlMode) = (built[base + 9], built[base + 10], built[base + 11], built[base + 12], built[base + 13])
-        dp = built[base + 14]
+        proxy8 = built[base + 6]
+        leafScan = built[base + 7]
+        leafSmall = built[base + 8]
+        leaf = built[base + 9]
+        (mlStats, mlCell, mlTree, mlList, mlMode) = (built[base + 10], built[base + 11], built[base + 12], built[base + 13], built[base + 14])
+        dp = built[base + 15]
         params = Self.defaultParams()
     }
 
@@ -1129,6 +1139,9 @@ public final class AV1MetalEncoder: @unchecked Sendable {
     /// lines of its own, so they don't race.
     struct Lines: @unchecked Sendable {
         let to: UnsafeMutablePointer<UInt8>, from: UnsafePointer<UInt8>
+    }
+    struct Lines16: @unchecked Sendable {
+        let to: UnsafeMutablePointer<UInt16>, from: UnsafePointer<UInt16>
     }
     /// A source plan's marks (`sourcePlan`), across the copy's threads.
     struct Marks: @unchecked Sendable {
@@ -1288,14 +1301,20 @@ public final class AV1MetalEncoder: @unchecked Sendable {
             }
             let (blocks, types, inter) = run.leafBlocks()
             let source = run.source
-            if !run.source.isEmpty {  // the GPU is done with it (or never used it)
-                if keepsSource && !run.externalSource { run.encoder.keepSource(run.source) }
-                run.source = []
+            let source16 = run.source16
+            let pooled = run.poolSet
+            if !pooled.isEmpty {  // the GPU is done with it (or never used it)
+                if keepsSource { run.encoder.keepSource(pooled) }
+                run.poolSet = []
             }
+            run.source = []
+            run.source16 = []
             return Partition(blocks: blocks, lumaTxTypes: types, hasChroma: run.decidesLeaves, tiles: run.tiles, inter: inter,
                              source: Array(source.prefix(3)), sourceStrides: [run.aw, run.aw / 2, run.aw / 2],
                              sourceChroma: Array(source.dropFirst(3)),
+                             source16: source16, sourceStrides16: run.tenBit ? [run.aw, run.aw / 2, run.aw / 2] : [],
                              externalSource: run.externalSource, sourceOwner: run.sourceOwner,
+                             pooledSource: pooled,
                              gpuSeconds: gpuSeconds)
         }
     }
@@ -1340,6 +1359,39 @@ public final class AV1MetalEncoder: @unchecked Sendable {
         return PendingPartition(run: run, commands: try run.execute(closedLoop: false, wait: false))
     }
 
+    /// Starts `partition` for a 10-bit 4:2:0 picture (`UInt16` samples 0..=1023): `k_proxy8` converts
+    /// the padded 10-bit planes to an 8-bit (`sample >> 2`) analysis proxy on the GPU so the analysis,
+    /// DP, motion search, and learned pruner run at full 8-bit speed while `Partition.source16` carries
+    /// the 10-bit padded buffers directly into the CPU closed loop and 10-bit Metal post-filters.
+    public func beginPartition16(y: UnsafePointer<UInt16>, u: UnsafePointer<UInt16>, v: UnsafePointer<UInt16>,
+                                 width: Int, height: Int, qindex: Int, skip: [UInt8]? = nil,
+                                 motion: [Int32]? = nil, sbQindex: [UInt8]? = nil, after gateValue: UInt64 = 0,
+                                 newPicture: NewPictureAnalysis? = nil, shapes: Int32? = nil,
+                                 removesShapes: Int32 = 0,
+                                 source: SourceChange? = nil,
+                                 sourceBuffers: [any MTLBuffer]? = nil,
+                                 sourceOwner: (any AnyObject & Sendable)? = nil,
+                                 applyNewPictureAlways: Bool = false,
+                                 learnedPruneMinSuperblocks: Int? = nil,
+                                 learnedPruneOverShare: Double? = nil,
+                                 learnedPruneMinCoded: Int? = nil,
+                                 angleDeltasUpToShare: Double? = nil,
+                                 interGateOverShare: Double? = nil) throws -> PendingPartition {
+        let run = try Run(encoder: self, yRaw: UnsafeRawPointer(y), uRaw: UnsafeRawPointer(u), vRaw: UnsafeRawPointer(v),
+                          width: width, height: height, qindex: qindex, closedLoop: false,
+                          skip: skip, motion: motion, sbQindex: sbQindex, newPicture: newPicture, shapes: shapes,
+                          removesShapes: removesShapes, chroma444: false, tenBit: true, source: source,
+                          sourceBuffers: sourceBuffers, sourceOwner: sourceOwner,
+                          applyNewPictureAlways: applyNewPictureAlways,
+                          learnedPruneMinSuperblocks: learnedPruneMinSuperblocks,
+                          learnedPruneOverShare: learnedPruneOverShare,
+                          learnedPruneMinCoded: learnedPruneMinCoded,
+                          angleDeltasUpToShare: angleDeltasUpToShare,
+                          interGateOverShare: interGateOverShare)
+        run.gateValue = gateValue
+        return PendingPartition(run: run, commands: try run.execute(closedLoop: false, wait: false))
+    }
+
     /// The whole encoder on one picture: decisions and reconstruction.
     public func encode(y: UnsafePointer<UInt8>, u: UnsafePointer<UInt8>, v: UnsafePointer<UInt8>,
                        width: Int, height: Int, qindex: Int) throws -> Encoded {
@@ -1361,15 +1413,21 @@ public final class AV1MetalEncoder: @unchecked Sendable {
         var shTotal = [UInt32](repeating: 0, count: Int(GP_NSHAPES))
         let rec: [any MTLBuffer]
         /// The padded source planes (the encoder's pool's, returned once a partition is read): Y, U
-        /// and V as the analysis reads them, then a 4:4:4 picture's full-size U and V.
+        /// and V as the analysis reads them (8-bit proxy for 10-bit), then a 4:4:4 picture's full-size U and V.
         var source: [any MTLBuffer] = []
-        /// True when `source` came directly from the caller's pooled shared `MTLBuffer`s (zero upload copy).
+        /// 10-bit padded `UInt16` source planes (`tenBit == true`), empty for 8-bit.
+        var source16: [any MTLBuffer] = []
+        /// The exact set of buffers owned by `encoder.sourcePool` to hand to `keepSource`.
+        var poolSet: [any MTLBuffer] = []
+        /// True when the primary source came directly from the caller's pooled shared `MTLBuffer`s (zero upload copy).
         let externalSource: Bool
         /// Strong references keeping externally pooled current and reference sources alive while GPU commands run.
         let sourceOwner: (any AnyObject & Sendable)?
         let keptRefOwner: (any AnyObject & Sendable)?
         /// `u` and `v` are full size (`beginPartition(chroma444:)`).
         let chroma444: Bool
+        /// True when inputs are 10-bit `UInt16` planes converted on-GPU via `k_proxy8` to 8-bit analysis proxy.
+        let tenBit: Bool
         let leaves: any MTLBuffer, leafCount: any MTLBuffer
         let sbOut: any MTLBuffer, oBlocks: any MTLBuffer, oBlockTxb: any MTLBuffer, oTxb: any MTLBuffer
         let oCoeffs: any MTLBuffer
@@ -1443,10 +1501,36 @@ public final class AV1MetalEncoder: @unchecked Sendable {
 
         /// With `closedLoop` false the closed loop's buffers (reconstruction,
         /// maps, contexts, outputs, scratch) are left out: a partition needs none.
-        init(encoder: AV1MetalEncoder, y: UnsafePointer<UInt8>, u: UnsafePointer<UInt8>, v: UnsafePointer<UInt8>,
+        convenience init(encoder: AV1MetalEncoder, y: UnsafePointer<UInt8>, u: UnsafePointer<UInt8>, v: UnsafePointer<UInt8>,
+                         width: Int, height: Int, qindex: Int, closedLoop: Bool = true, skip: [UInt8]? = nil,
+                         motion: [Int32]? = nil, sbQindex: [UInt8]? = nil, newPicture: NewPictureAnalysis? = nil,
+                         shapes: Int32? = nil, removesShapes: Int32 = 0, chroma444: Bool = false,
+                         source sourceChange: SourceChange? = nil,
+                         sourceBuffers: [any MTLBuffer]? = nil,
+                         sourceOwner: (any AnyObject & Sendable)? = nil,
+                         applyNewPictureAlways: Bool = false,
+                         learnedPruneMinSuperblocks: Int? = nil,
+                         learnedPruneOverShare: Double? = nil,
+                         learnedPruneMinCoded: Int? = nil,
+                         angleDeltasUpToShare: Double? = nil,
+                         interGateOverShare: Double? = nil) throws {
+            try self.init(encoder: encoder, yRaw: UnsafeRawPointer(y), uRaw: UnsafeRawPointer(u), vRaw: UnsafeRawPointer(v),
+                          width: width, height: height, qindex: qindex, closedLoop: closedLoop, skip: skip,
+                          motion: motion, sbQindex: sbQindex, newPicture: newPicture, shapes: shapes,
+                          removesShapes: removesShapes, chroma444: chroma444, tenBit: false, source: sourceChange,
+                          sourceBuffers: sourceBuffers, sourceOwner: sourceOwner,
+                          applyNewPictureAlways: applyNewPictureAlways,
+                          learnedPruneMinSuperblocks: learnedPruneMinSuperblocks,
+                          learnedPruneOverShare: learnedPruneOverShare,
+                          learnedPruneMinCoded: learnedPruneMinCoded,
+                          angleDeltasUpToShare: angleDeltasUpToShare,
+                          interGateOverShare: interGateOverShare)
+        }
+
+        init(encoder: AV1MetalEncoder, yRaw: UnsafeRawPointer, uRaw: UnsafeRawPointer, vRaw: UnsafeRawPointer,
              width: Int, height: Int, qindex: Int, closedLoop: Bool = true, skip: [UInt8]? = nil,
              motion: [Int32]? = nil, sbQindex: [UInt8]? = nil, newPicture: NewPictureAnalysis? = nil,
-             shapes: Int32? = nil, removesShapes: Int32 = 0, chroma444: Bool = false,
+             shapes: Int32? = nil, removesShapes: Int32 = 0, chroma444: Bool = false, tenBit: Bool = false,
              source sourceChange: SourceChange? = nil,
              sourceBuffers: [any MTLBuffer]? = nil,
              sourceOwner: (any AnyObject & Sendable)? = nil,
@@ -1456,10 +1540,12 @@ public final class AV1MetalEncoder: @unchecked Sendable {
              learnedPruneMinCoded: Int? = nil,
              angleDeltasUpToShare: Double? = nil,
              interGateOverShare: Double? = nil) throws {
-            // (the GPU's closed loop codes 4:2:0)
+            // (the GPU's closed loop codes 8-bit 4:2:0)
             guard !(chroma444 && closedLoop) else { throw Failure.metal("the GPU's closed loop is 4:2:0 only") }
+            guard !(tenBit && (closedLoop || chroma444)) else { throw Failure.metal("10-bit analysis proxy is 4:2:0 partition only") }
             self.encoder = encoder
             self.chroma444 = chroma444
+            self.tenBit = tenBit
             self.applyNewPictureAlways = applyNewPictureAlways
             self.effectiveAngleDeltasUpToShare = angleDeltasUpToShare ?? encoder.angleDeltasUpToShare
             self.effectiveInterGateOverShare = interGateOverShare ?? encoder.interGateOverShare
@@ -1506,10 +1592,90 @@ public final class AV1MetalEncoder: @unchecked Sendable {
             // with zero upload copy; otherwise pad to whole superblocks into `encoder.sourcePool`.
             self.keptRefOwner = encoder.referenceSourceOwner
             let (cw, ch) = chroma444 ? (width, height) : ((width + 1) / 2, (height + 1) / 2)
-            let planes = [(y, width, height), (u, cw, ch), (v, cw, ch)]
             let src: [any MTLBuffer]
             var recPlanes: [any MTLBuffer] = []
-            if let ext = sourceBuffers, !chroma444, width == aw, height == ah,
+            if tenBit {
+                let yBytes = aw * ah * 2, uvBytes = (aw / 2) * (ah / 2) * 2
+                let proxyLengths = [aw * ah, aw / 2 * (ah / 2), aw / 2 * (ah / 2)]
+                if let ext = sourceBuffers, width == aw, height == ah, ext.count == 3,
+                   ext[0].length >= yBytes, ext[1].length >= uvBytes, ext[2].length >= uvBytes {
+                    let proxy = try encoder.takeSource(proxyLengths, gpuWrites: [0, 1, 2])
+                    src = proxy
+                    source = proxy
+                    source16 = ext
+                    poolSet = proxy
+                    self.externalSource = true
+                    self.sourceOwner = sourceOwner
+                    made += proxy
+                    made += ext
+                } else {
+                    let all = try encoder.takeSource(proxyLengths + [yBytes, uvBytes, uvBytes], gpuWrites: [0, 1, 2])
+                    let proxy = Array(all[0..<3]), planes16 = Array(all[3..<6])
+                    src = proxy
+                    source = proxy
+                    source16 = planes16
+                    poolSet = all
+                    self.externalSource = false
+                    self.sourceOwner = nil
+                    made += all
+                    let plan = encoder.sourcePlan(all, sourceChange, count: sbCols * sbRows)
+                    let srcPlanes16: [(UnsafePointer<UInt16>, Int, Int)] = [
+                        (yRaw.assumingMemoryBound(to: UInt16.self), width, height),
+                        (uRaw.assumingMemoryBound(to: UInt16.self), cw, ch),
+                        (vRaw.assumingMemoryBound(to: UInt16.self), cw, ch),
+                    ]
+                    for (p, (pixels, w, h)) in srcPlanes16.enumerated() {
+                        let pw = p == 0 ? aw : aw / 2, ph = p == 0 ? ah : ah / 2
+                        let d = planes16[p].contents().assumingMemoryBound(to: UInt16.self)
+                        let lines = AV1MetalEncoder.Lines16(to: d, from: pixels)
+                        if let plan {
+                            let side = p == 0 ? 64 : 32, cols = sbCols, rows = sbRows
+                            plan.withUnsafeBufferPointer { changed in
+                                let changed = AV1MetalEncoder.Marks(changed)
+                                DispatchQueue.concurrentPerform(iterations: rows) { band in
+                                    let (d, pixels, marks) = (lines.to, lines.from, changed.marks)
+                                    var n = 0
+                                    for c in 0..<cols where marks[band * cols + c] != 0 { n += 1 }
+                                    if 2 * n > cols {
+                                        for row in band * side..<min(ph, band * side + side) {
+                                            let sr = min(row, h - 1)
+                                            let line = d + row * pw
+                                            line.update(from: pixels + sr * w, count: w)
+                                            (line + w).update(repeating: pixels[sr * w + w - 1], count: pw - w)
+                                        }
+                                        return
+                                    }
+                                    var c = 0
+                                    while c < cols {
+                                        guard marks[band * cols + c] != 0 else { c += 1; continue }
+                                        let c0 = c
+                                        while c < cols && marks[band * cols + c] != 0 { c += 1 }
+                                        let x0 = c0 * side, x1 = min(c * side, pw), copied = min(x1, w) - x0
+                                        for row in band * side..<min(ph, band * side + side) {
+                                            let sr = min(row, h - 1)
+                                            let line = d + row * pw
+                                            if copied > 0 { (line + x0).update(from: pixels + sr * w + x0, count: copied) }
+                                            if x1 > w { (line + max(w, x0)).update(repeating: pixels[sr * w + w - 1], count: x1 - max(w, x0)) }
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            DispatchQueue.concurrentPerform(iterations: (ph + 63) / 64) { band in
+                                let (d, pixels) = (lines.to, lines.from)
+                                for row in band * 64..<min(ph, band * 64 + 64) {
+                                    let sr = min(row, h - 1)
+                                    let line = d + row * pw
+                                    line.update(from: pixels + sr * w, count: w)
+                                    (line + w).update(repeating: pixels[sr * w + w - 1], count: pw - w)
+                                }
+                            }
+                        }
+                    }
+                    encoder.noteSource(all, holds: sourceChange?.id)
+                }
+                for _ in 0..<3 { recPlanes.append(try make(16)) }
+            } else if let ext = sourceBuffers, !chroma444, width == aw, height == ah,
                ext.count == 3,
                ext[0].length >= aw * ah,
                ext[1].length >= (aw / 2) * (ah / 2),
@@ -1519,16 +1685,21 @@ public final class AV1MetalEncoder: @unchecked Sendable {
                 self.sourceOwner = sourceOwner
                 made += src
                 source = src
+                poolSet = []
                 for p in 0..<3 {
                     recPlanes.append(try make(closedLoop ? (p == 0 ? aw * ah : aw / 2 * (ah / 2)) : 16))
                 }
             } else {
                 self.externalSource = false
                 self.sourceOwner = nil
+                let planes = [(yRaw.assumingMemoryBound(to: UInt8.self), width, height),
+                              (uRaw.assumingMemoryBound(to: UInt8.self), cw, ch),
+                              (vRaw.assumingMemoryBound(to: UInt8.self), cw, ch)]
                 src = try encoder.takeSource([aw * ah, aw / 2 * (ah / 2), aw / 2 * (ah / 2)] + (chroma444 ? [aw * ah, aw * ah] : []),
                                              gpuWrites: chroma444 ? [1, 2] : [])
                 made += src
                 source = src
+                poolSet = src
                 // all of it, or (a set that holds a picture before this one) only the 64×64s that
                 // changed since
                 let plan = encoder.sourcePlan(src, sourceChange, count: sbCols * sbRows)
@@ -1671,7 +1842,8 @@ public final class AV1MetalEncoder: @unchecked Sendable {
 
             // an inter frame: motion from the last picture's source (padded the same way)
             let last = motion == nil ? nil : encoder.referenceSource.flatMap { last in
-                last.map(\.length) == src.map(\.length) && last[0] !== src[0] ? last : nil
+                last.count >= 3 && last[0].length == src[0].length && last[1].length == src[1].length
+                    && last[2].length == src[2].length && last[0] !== src[0] ? last : nil
             }
             // analysis grids: every enabled shape over the coded area (inter frames': interPreset's)
             let newPictureMask = newPictureAnalysis?.shapeMask ?? encoder.newPictureShapeMask
@@ -1750,7 +1922,8 @@ public final class AV1MetalEncoder: @unchecked Sendable {
             imageIsFixed = image.edgeFilter == 0 && (image.usingQm == 0 || image.qm.0 >= 15)
             // the analysis's results: the previous picture's, kept where its source is unchanged
             let cache = try encoder.analysisCache(width: width, height: height, qindex: qindex, shapeMask: shapeMask, blocks: Int(blkTotal),
-                                                  superblocks: sbCols * sbRows, newPicture: newPictureAnalysis, chroma444: chroma444)
+                                                  superblocks: sbCols * sbRows, newPicture: newPictureAnalysis, chroma444: chroma444,
+                                                  tenBit: tenBit)
             func keep(_ b: any MTLBuffer) -> any MTLBuffer { made.append(b); return b }
             let blk = try cache.map { keep($0.blockResults) } ?? make(Int(blkTotal) * MemoryLayout<GpBlockRes>.stride)
             blockResults = blk
@@ -1773,7 +1946,8 @@ public final class AV1MetalEncoder: @unchecked Sendable {
             let sbJ = try cache.map { keep($0.sbJ) } ?? make(nSb * 4)
             var sbKeep: (any MTLBuffer)?, sbList: (any MTLBuffer)?
             if let cache {
-                cache.markUnchanged(y: y, u: u, v: v, width: width, height: height, chroma444: chroma444,
+                cache.markUnchanged(y: yRaw, u: uRaw, v: vRaw, width: width, height: height, chroma444: chroma444,
+                                    sampleBytes: tenBit ? 2 : 1,
                                     sbCols: (miCols + 15) >> 4, sbRows: (miRows + 15) >> 4,
                                     skip: skip?.count == ((miCols + 15) >> 4) * ((miRows + 15) >> 4) ? skip : nil,
                                     sbQindex: sbQindex)
@@ -1792,7 +1966,7 @@ public final class AV1MetalEncoder: @unchecked Sendable {
             cacheRef = cache
             keptFlags = sbKeep
             encoder.referenceSource = src
-            encoder.referenceSourceOwner = externalSource ? sourceOwner : nil
+            encoder.referenceSourceOwner = (!tenBit && externalSource) ? sourceOwner : nil
             encoder.lastKeptSuperblocks = keptSuperblocks
             let out = closedLoop ? nSb : 0
             sbOut = try make(out * MemoryLayout<GpSbOut>.stride)
@@ -1937,14 +2111,46 @@ public final class AV1MetalEncoder: @unchecked Sendable {
                 compute = nil
                 return c.gpuEndTime - c.gpuStartTime
             }
+            func encodeProxy8(_ e: any MTLComputeCommandEncoder) {
+                let nY = UInt32((aw * ah) / 4)
+                let nUV = UInt32(((aw / 2) * (ah / 2)) / 4)
+                var counts = SIMD2<UInt32>(nY, nUV)
+                e.setComputePipelineState(encoder.proxy8)
+                for k in 0..<3 {
+                    e.setBuffer(source16[k], offset: 0, index: 2 + k)
+                    e.setBuffer(source[k], offset: 0, index: 5 + k)
+                }
+                e.setBytes(&counts, length: MemoryLayout.size(ofValue: counts), index: 8)
+                e.dispatchThreads(MTLSize(width: Int(nY + 2 * nUV), height: 1, depth: 1),
+                                  threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+            }
             // every SB keeps the previous picture's analysis, and its results are in the cache
             if !closedLoop, !profiling, staleSuperblocks == 0 {
+                if tenBit {
+                    // Still populate the 8-bit proxy so `referenceSource[0]` stays current for the
+                    // next inter frame's GPU motion search.
+                    guard let c = encoder.queue.makeCommandBuffer(),
+                          let e = c.makeComputeCommandEncoder() else { throw Failure.metal("no command encoder") }
+                    c.label = "AV1 proxy8"
+                    encodeProxy8(e)
+                    e.endEncoding()
+                    c.commit()
+                    if !wait { return c }
+                    c.waitUntilCompleted()
+                    if let error = c.error { throw Failure.metal("\(error)") }
+                    encoder.lastGPUSeconds = c.gpuEndTime - c.gpuStartTime
+                    return nil
+                }
                 if wait { encoder.lastGPUSeconds = 0 }
                 return nil
             }
             let kernels = try encoder.analysisKernels(fixed: analysisIsFixed(params))  // (compiled the first time)
             let t0 = CACurrentMediaTime()
             var e = try open()
+            if tenBit {  // 10-bit source -> 8-bit analysis proxy before any motion search or analysis reads it
+                encodeProxy8(e)
+                e.memoryBarrier(scope: .buffers)
+            }
             if chroma444 {  // the analysis's chroma, from the full-size planes, before anything reads it
                 var dims = SIMD4<UInt32>(UInt32(aw), UInt32(ah), UInt32(width), UInt32(height))
                 e.setComputePipelineState(encoder.chroma420)

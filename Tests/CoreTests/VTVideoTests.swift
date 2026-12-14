@@ -192,4 +192,22 @@ import GlassActTestSupport
         #expect(encoder.maxFrameQPAccepted)
         encoder.stop()
     }
+
+    @Test func av1ConfigAndTenBitHardwareProbeAgree() throws {
+        // 8-bit probe sequence header produces 0x0C; 10-bit probe sequence header produces 0x4C.
+        let seq8 = Array(VTRegionDecoder.probeAV1C.dropFirst(4))
+        let seq10 = Array(VTRegionDecoder.probeAV1C_10Bit.dropFirst(4))
+        let built8 = try #require(AV1Config.build(sequenceHeaderOBU: seq8))
+        let built10 = try #require(AV1Config.build(sequenceHeaderOBU: seq10))
+        #expect(built8 == VTRegionDecoder.probeAV1C)
+        #expect(built8[2] == 0x0C)
+        #expect(built10 == VTRegionDecoder.probeAV1C_10Bit)
+        #expect(built10[2] == 0x4C)
+        // On Apple silicon M3+ (where hardware AV1 exists), 10-bit hardware AV1 probe succeeds too.
+        if VTRegionDecoder.canDecodeAV1 {
+            #expect(VTRegionDecoder.canDecodeAV1_10Bit, "M3+ hardware AV1 must support 10-bit Main Profile")
+        } else {
+            #expect(!VTRegionDecoder.canDecodeAV1_10Bit)
+        }
+    }
 }

@@ -60,6 +60,93 @@ pub fn clip3(lo: i32, hi: i32, x: i32) -> i32 {
 pub fn clip1(x: i32) -> i32 {
     x.clamp(0, 255)
 }
+#[inline(always)]
+pub fn clip1_bd(x: i32, bd: i32) -> i32 {
+    x.clamp(0, (1 << bd) - 1)
+}
+
+/// Sample storage type: `u8` (8-bit, 0..=255) or `u16` (10-bit, 0..=1023).
+/// Monomorphizing on `Sample` keeps 8-bit codegen and memory footprint unchanged.
+pub trait Sample: Copy + Default + PartialEq + Eq + Send + Sync + 'static {
+    const BD: i32;
+    const MAX: i32;
+    const MID: i32;
+    const SHIFT: i32;
+    fn to_i32(self) -> i32;
+    fn from_i32(v: i32) -> Self;
+    fn clip(v: i32) -> Self;
+    /// Slice view as `&[u8]` when `Self = u8` (for existing 8-bit NEON dispatch).
+    #[inline(always)]
+    fn as_u8_slice(_s: &[Self]) -> Option<&[u8]> {
+        None
+    }
+    #[inline(always)]
+    fn as_u8_slice_mut(_s: &mut [Self]) -> Option<&mut [u8]> {
+        None
+    }
+    #[inline(always)]
+    fn as_u16_slice(_s: &[Self]) -> Option<&[u16]> {
+        None
+    }
+    #[inline(always)]
+    fn as_u16_slice_mut(_s: &mut [Self]) -> Option<&mut [u16]> {
+        None
+    }
+}
+
+impl Sample for u8 {
+    const BD: i32 = 8;
+    const MAX: i32 = 255;
+    const MID: i32 = 128;
+    const SHIFT: i32 = 0;
+    #[inline(always)]
+    fn to_i32(self) -> i32 {
+        self as i32
+    }
+    #[inline(always)]
+    fn from_i32(v: i32) -> Self {
+        v as u8
+    }
+    #[inline(always)]
+    fn clip(v: i32) -> Self {
+        v.clamp(0, 255) as u8
+    }
+    #[inline(always)]
+    fn as_u8_slice(s: &[Self]) -> Option<&[u8]> {
+        Some(s)
+    }
+    #[inline(always)]
+    fn as_u8_slice_mut(s: &mut [Self]) -> Option<&mut [u8]> {
+        Some(s)
+    }
+}
+
+impl Sample for u16 {
+    const BD: i32 = 10;
+    const MAX: i32 = 1023;
+    const MID: i32 = 512;
+    const SHIFT: i32 = 2;
+    #[inline(always)]
+    fn to_i32(self) -> i32 {
+        self as i32
+    }
+    #[inline(always)]
+    fn from_i32(v: i32) -> Self {
+        v as u16
+    }
+    #[inline(always)]
+    fn clip(v: i32) -> Self {
+        v.clamp(0, 1023) as u16
+    }
+    #[inline(always)]
+    fn as_u16_slice(s: &[Self]) -> Option<&[u16]> {
+        Some(s)
+    }
+    #[inline(always)]
+    fn as_u16_slice_mut(s: &mut [Self]) -> Option<&mut [u16]> {
+        Some(s)
+    }
+}
 /// Round2 for n >= 0 with arithmetic shift (spec 4.7).
 #[inline(always)]
 pub fn round2(x: i32, n: i32) -> i32 {
@@ -235,6 +322,14 @@ pub fn dc_q(b: i32) -> i32 {
 pub fn ac_q(b: i32) -> i32 {
     Ac_Qlookup[0][clip3(0, 255, b) as usize] as i32
 }
+#[inline]
+pub fn dc_q_bd(b: i32, bd: i32) -> i32 {
+    Dc_Qlookup[(bd == 10) as usize][clip3(0, 255, b) as usize] as i32
+}
+#[inline]
+pub fn ac_q_bd(b: i32, bd: i32) -> i32 {
+    Ac_Qlookup[(bd == 10) as usize][clip3(0, 255, b) as usize] as i32
+}
 
 pub fn dq_denom(tx_sz: i32) -> i32 {
     match tx_sz {
@@ -244,16 +339,20 @@ pub fn dq_denom(tx_sz: i32) -> i32 {
     }
 }
 
-/// Dequantizes one coefficient (spec 7.12.3 step 1 c..f, no quantizer matrix).
+/// Dequantizes one coefficient (spec 7.12.3 step 1 c..f, no quantizer matrix), 8-bit.
 #[inline(always)]
 pub fn dequant_coef(quant: i32, q: i32, dq_denom: i32) -> i32 {
-    let dq = quant.wrapping_mul(q);
-    let a = dq.wrapping_abs() & 0xFFFFFF;
-    let mut dq2 = a / dq_denom;
-    if dq < 0 {
-        dq2 = -dq2;
-    }
-    clip3(-(1 << 15), (1 << 15) - 1, dq2)
+    dequant_coef_bd(quant, q, dq_denom, 8)
+}
+
+/// Dequantizes one coefficient (spec 7.12.3 step 1 c..f) for `bd` = 8 or 10.
+#[inline(always)]
+pub fn dequant_coef_bd(quant: i32, q: i32, dq_denom: i32, bd: i32) -> i32 {
+    let dq = (quant as i64).wrapping_mul(q as i64);
+    let a = (dq.unsigned_abs() & 0xFF_FFFF) / dq_denom as u64;
+    let dq2 = if dq < 0 { -(a as i64) } else { a as i64 };
+    let lim = 1i64 << (bd + 7);
+    dq2.clamp(-lim, lim - 1) as i32
 }
 
 /// The weight matrix of a tx block (spec 7.12.3 step 1b), `tw x th` row-major (tw = min(32, w),
@@ -290,40 +389,76 @@ pub fn tx_coeffs(tx_sz: i32) -> usize {
     (tx_w(tx_sz).min(32) * tx_h(tx_sz).min(32)) as usize
 }
 
-/// Dequantizes a whole tx block: `quant` / `out` are th x tw row-major (tw, th <= 32).
+/// Dequantizes a whole tx block: `quant` / `out` are th x tw row-major (tw, th <= 32), 8-bit.
 /// `qm`: [`qm`] of the tx block, or `None`.
 pub fn dequant(quant: &[i16], out: &mut [i32], tx_sz: i32, dc_q: i32, ac_q: i32, qm: Option<&[u8]>) {
+    dequant_bd(quant, out, tx_sz, dc_q, ac_q, qm, 8);
+}
+
+/// Dequantizes a whole tx block (`i16` levels) for `bd` = 8 or 10.
+pub fn dequant_bd(quant: &[i16], out: &mut [i32], tx_sz: i32, dc_q: i32, ac_q: i32, qm: Option<&[u8]>, bd: i32) {
     let n = tx_coeffs(tx_sz);
     let k = dq_denom(tx_sz).trailing_zeros(); // dqDenom is 1, 2 or 4
     let (quant, out) = (&quant[..n], &mut out[..n]);
-    // dequant_coef without the division (|dq| >= 0, so / dqDenom is >> k) and without the
-    // per-coefficient branch (a zero level dequantizes to 0 either way): the same values, and the
-    // loops vectorize
+    let lim = 1i32 << (bd + 7);
     #[inline(always)]
-    fn coef(quant: i16, q: i32, k: u32) -> i32 {
+    fn coef(quant: i16, q: i32, k: u32, lim: i32) -> i32 {
+        // |quant| <= 32768 and q <= 55297 (10-bit max ac_q * max qm / 32) -> fits i32 (<= 1.81e9).
         let dq = (quant as i32).wrapping_mul(q);
         let a = (dq.wrapping_abs() & 0xFFFFFF) >> k;
-        (if dq < 0 { -a } else { a }).clamp(-(1 << 15), (1 << 15) - 1)
+        (if dq < 0 { -a } else { a }).clamp(-lim, lim - 1)
     }
     #[cfg(target_arch = "aarch64")]
     if n >= 16 {
-        dequant_neon::dequant(quant, out, ac_q, qm, k);
-        out[0] = coef(quant[0], qm_step(dc_q, qm, 0), k);
+        if bd == 8 {
+            dequant_neon::dequant(quant, out, ac_q, qm, k);
+        } else {
+            dequant_neon::dequant_10(quant, out, ac_q, qm, k);
+        }
+        out[0] = coef(quant[0], qm_step(dc_q, qm, 0), k, lim);
         return;
     }
     match qm {
         None => {
             for (o, &q) in out.iter_mut().zip(quant) {
-                *o = coef(q, ac_q, k);
+                *o = coef(q, ac_q, k, lim);
             }
         }
         Some(m) => {
             for ((o, &q), &w) in out.iter_mut().zip(quant).zip(&m[..n]) {
-                *o = coef(q, round2(ac_q * w as i32, 5), k);
+                *o = coef(q, round2(ac_q * w as i32, 5), k, lim);
             }
         }
     }
-    out[0] = coef(quant[0], qm_step(dc_q, qm, 0), k);
+    out[0] = coef(quant[0], qm_step(dc_q, qm, 0), k, lim);
+}
+
+/// Dequantizes a whole tx block from `i32` levels (decoder path: handles conformant 10-bit
+/// bitstreams whose quantized levels can exceed `i16::MAX` at `qindex <= 1`).
+pub fn dequant_i32_bd(quant: &[i32], out: &mut [i32], tx_sz: i32, dc_q: i32, ac_q: i32, qm: Option<&[u8]>, bd: i32) {
+    let n = tx_coeffs(tx_sz);
+    let k = dq_denom(tx_sz).trailing_zeros();
+    let (quant, out) = (&quant[..n], &mut out[..n]);
+    let lim = 1i64 << (bd + 7);
+    #[inline(always)]
+    fn coef(quant: i32, q: i32, k: u32, lim: i64) -> i32 {
+        let dq = (quant as i64).wrapping_mul(q as i64);
+        let a = ((dq.unsigned_abs() & 0xFF_FFFF) >> k) as i64;
+        (if dq < 0 { -a } else { a }).clamp(-lim, lim - 1) as i32
+    }
+    match qm {
+        None => {
+            for (o, &q) in out.iter_mut().zip(quant) {
+                *o = coef(q, ac_q, k, lim);
+            }
+        }
+        Some(m) => {
+            for ((o, &q), &w) in out.iter_mut().zip(quant).zip(&m[..n]) {
+                *o = coef(q, round2(ac_q * w as i32, 5), k, lim);
+            }
+        }
+    }
+    out[0] = coef(quant[0], qm_step(dc_q, qm, 0), k, lim);
 }
 
 /// A small xorshift generator for the tests and benchmarks (fixed seeds).

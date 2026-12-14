@@ -9,8 +9,8 @@ use super::decide::SrcView;
 use super::fmac;
 use super::fwd::{FWD_F_TMP, FWD_TMP, FwdTx, Stage1Cache, forward, forward_f, forward_f_cached, fwd};
 use crate::dsp::{
-    clip1, dequant, dq_denom, flip_lr, flip_ud, get_scan, get_tx_set_inter, get_tx_set_intra, inv_txfm2d, qm, qm_step,
-    tx_coeffs, tx_h, tx_type_in_set_inter, tx_type_in_set_intra, tx_w,
+    Sample, dequant_bd, dq_denom, flip_lr, flip_ud, get_scan, get_tx_set_inter, get_tx_set_intra, inv_txfm2d_bd, qm,
+    qm_step, tx_coeffs, tx_h, tx_type_in_set_inter, tx_type_in_set_intra, tx_w,
 };
 use crate::tables::{DCT_DCT, TX_SET_DCTONLY, TX_TYPES};
 use super::{rdoq, tx_model};
@@ -53,7 +53,7 @@ pub(crate) struct Work {
     /// the residual's energy (sum of squares; not with `double_fwd`)
     energy: u64,
     /// the source block's smallest and largest values (not with `double_fwd`)
-    span: (u8, u8),
+    span: (u16, u16),
     /// the residual's first forward products, shared by the types a search tries
     s1: Stage1Cache,
     /// RDOQ's level map
@@ -96,8 +96,52 @@ impl Scratch {
     }
 }
 
-pub(crate) struct QuantHook<'a> {
-    pub src: SrcView<'a>,
+pub(crate) trait QuantSample: Sample {
+    fn ctx_recon<'a>(ctx: &TxbCtx<'a>) -> &'a [Self];
+    fn residual_f(
+        s: &[Self],
+        ss: usize,
+        p: &[Self],
+        ps: usize,
+        tw: usize,
+        th: usize,
+        out: &mut [f32],
+    ) -> (u64, u16, u16);
+}
+
+impl QuantSample for u8 {
+    #[inline(always)]
+    fn ctx_recon<'a>(ctx: &TxbCtx<'a>) -> &'a [u8] {
+        ctx.recon
+    }
+    #[inline(always)]
+    fn residual_f(s: &[u8], ss: usize, p: &[u8], ps: usize, tw: usize, th: usize, out: &mut [f32]) -> (u64, u16, u16) {
+        let (e, lo, hi) = residual_f(s, ss, p, ps, tw, th, out);
+        (e as u64, lo as u16, hi as u16)
+    }
+}
+
+impl QuantSample for u16 {
+    #[inline(always)]
+    fn ctx_recon<'a>(ctx: &TxbCtx<'a>) -> &'a [u16] {
+        ctx.recon16
+    }
+    #[inline(always)]
+    fn residual_f(
+        s: &[u16],
+        ss: usize,
+        p: &[u16],
+        ps: usize,
+        tw: usize,
+        th: usize,
+        out: &mut [f32],
+    ) -> (u64, u16, u16) {
+        residual_f_16(s, ss, p, ps, tw, th, out)
+    }
+}
+
+pub(crate) struct QuantHook<'a, P: QuantSample = u8> {
+    pub src: SrcView<'a, P>,
     pub o: HookOpts,
     pub f: &'static FwdTx,
     /// the learned tx type pruning's weights and eps (super::tx_model), or None: every type of the set
@@ -205,8 +249,8 @@ fn coeff_gain(f: &FwdTx, tx_sz: i32) -> f32 {
     })[tx_sz as usize]
 }
 
-impl<'a> QuantHook<'a> {
-    pub fn new(src: SrcView<'a>, o: HookOpts) -> QuantHook<'a> {
+impl<'a, P: QuantSample> QuantHook<'a, P> {
+    pub fn new(src: SrcView<'a, P>, o: HookOpts) -> QuantHook<'a, P> {
         QuantHook {
             src,
             o,
@@ -243,7 +287,21 @@ impl<'a> QuantHook<'a> {
     /// `w.df` (the trial's); quantizer matrices and the double forward leave them be.
     /// `trialed`: the levels are a compared trial's, which `rdoq_trials` optimized already.
     #[allow(clippy::too_many_arguments)]
-    fn optimize(&self, w: &mut Work, q: &mut [i16], s: &[u8], ss: usize, tx_sz: i32, ty: i32, plane: usize, dc_q: i32, ac_q: i32, qm_level: i32, lam: f64, trialed: bool) {
+    fn optimize(
+        &self,
+        w: &mut Work,
+        q: &mut [i16],
+        s: &[P],
+        ss: usize,
+        tx_sz: i32,
+        ty: i32,
+        plane: usize,
+        dc_q: i32,
+        ac_q: i32,
+        qm_level: i32,
+        lam: f64,
+        trialed: bool,
+    ) {
         let Some(cc) = self.rdoq else { return };
         if self.rdoq_trials && plane == 0 && trialed {
             return;
@@ -275,14 +333,15 @@ impl<'a> QuantHook<'a> {
     /// Whether RDOQ applies to the tx block (`s`, its source): asked once a tx block, and only
     /// where levels would be optimized.
     #[inline]
-    fn rdoq_here(&self, w: &mut Work, s: &[u8], ss: usize, tx_sz: i32) -> bool {
+    fn rdoq_here(&self, w: &mut Work, s: &[P], ss: usize, tx_sz: i32) -> bool {
         if w.rdoq_here == 0 {
             let (tw, th) = (tx_w(tx_sz) as usize, tx_h(tx_sz) as usize);
+            let min_range = (self.rdoq_range as u16) << P::SHIFT;
             let spans = || {
                 if self.o.double_fwd {
-                    spans(s, ss, tw, th, self.rdoq_range)
+                    spans_sample(s, ss, tw, th, min_range)
                 } else {
-                    w.span.1.saturating_sub(w.span.0) >= self.rdoq_range
+                    w.span.1.saturating_sub(w.span.0) >= min_range
                 }
             };
             let on = self.rdoq.is_some()
@@ -302,13 +361,12 @@ impl<'a> QuantHook<'a> {
     }
 }
 
-/// One coefficient: q = |v| < zbin ? 0 : floor(|v| + rnd), at most 32767, with v's sign.
-#[inline(always)]
 /// Whether a tw x th source block's values span at least `min_range`.
-fn spans(s: &[u8], ss: usize, tw: usize, th: usize, min_range: u8) -> bool {
-    let (mut lo, mut hi) = (255u8, 0u8);
+fn spans_sample<P: Sample>(s: &[P], ss: usize, tw: usize, th: usize, min_range: u16) -> bool {
+    let (mut lo, mut hi) = (u16::MAX, 0u16);
     for i in 0..th {
         for &v in &s[i * ss..][..tw] {
+            let v = v.to_i32() as u16;
             lo = lo.min(v);
             hi = hi.max(v);
         }
@@ -398,6 +456,124 @@ fn residual_f_neon(s: &[u8], ss: usize, p: &[u8], ps: usize, tw: usize, th: usiz
     unsafe { (vaddvq_s32(acc) as u32, vminv_u8(lo), vmaxv_u8(hi)) }
 }
 
+/// 10-bit [`residual_f`]: residual `s - p` as floats, `u64` energy (up to 64x64x1023^2 = 4.29e9)
+/// and source min/max.
+#[inline]
+fn residual_f_16(s: &[u16], ss: usize, p: &[u16], ps: usize, tw: usize, th: usize, out: &mut [f32]) -> (u64, u16, u16) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        residual_f_16_neon(s, ss, p, ps, tw, th, out)
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        residual_f_16_scalar(s, ss, p, ps, tw, th, out)
+    }
+}
+
+/// [`residual_f_16`]'s scalar reference (and the path off aarch64).
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
+fn residual_f_16_scalar(
+    s: &[u16],
+    ss: usize,
+    p: &[u16],
+    ps: usize,
+    tw: usize,
+    th: usize,
+    out: &mut [f32],
+) -> (u64, u16, u16) {
+    let (mut e, mut lo, mut hi) = (0u64, u16::MAX, 0u16);
+    for i in 0..th {
+        let (sr, pr, d) = (&s[i * ss..][..tw], &p[i * ps..][..tw], &mut out[i * tw..][..tw]);
+        for ((d, &s), &p) in d.iter_mut().zip(sr).zip(pr) {
+            let v = s as i32 - p as i32;
+            e += (v * v) as u64;
+            *d = v as f32;
+            lo = lo.min(s);
+            hi = hi.max(s);
+        }
+    }
+    (e, lo, hi)
+}
+
+#[cfg(target_arch = "aarch64")]
+fn residual_f_16_neon(
+    s: &[u16],
+    ss: usize,
+    p: &[u16],
+    ps: usize,
+    tw: usize,
+    th: usize,
+    out: &mut [f32],
+) -> (u64, u16, u16) {
+    use core::arch::aarch64::*;
+    // 8 10-bit samples (0..=1023): diff fits s16 ([-1023, 1023]), squares fit non-negative i32.
+    #[inline(always)]
+    fn eight(
+        sv: uint16x8_t,
+        pv: uint16x8_t,
+        d: &mut [f32],
+        acc: &mut int32x4_t,
+        lo: &mut uint16x8_t,
+        hi: &mut uint16x8_t,
+    ) {
+        let d = &mut d[..8];
+        // SAFETY: NEON is part of the aarch64 baseline; `d` holds 8 floats.
+        unsafe {
+            let r = vsubq_s16(vreinterpretq_s16_u16(sv), vreinterpretq_s16_u16(pv));
+            let (rl, rh) = (vget_low_s16(r), vget_high_s16(r));
+            *acc = vmlal_s16(vmlal_s16(*acc, rl, rl), rh, rh);
+            vst1q_f32(d.as_mut_ptr(), vcvtq_f32_s32(vmovl_s16(rl)));
+            vst1q_f32(d.as_mut_ptr().add(4), vcvtq_f32_s32(vmovl_s16(rh)));
+            *lo = vminq_u16(*lo, sv);
+            *hi = vmaxq_u16(*hi, sv);
+        }
+    }
+    // SAFETY: NEON is part of the aarch64 baseline.
+    let (mut lo, mut hi) = unsafe { (vdupq_n_u16(u16::MAX), vdupq_n_u16(0)) };
+    let mut energy = 0u64;
+    if tw == 4 {
+        // th <= 16 -> at most 64 samples, max sum 64 * 1023^2 = 67M << i32::MAX
+        let mut acc = unsafe { vdupq_n_s32(0) };
+        for i in (0..th).step_by(2) {
+            let (s0, s1): (&[u16; 4], &[u16; 4]) = (
+                s[i * ss..][..4].try_into().unwrap(),
+                s[(i + 1) * ss..][..4].try_into().unwrap(),
+            );
+            let (p0, p1): (&[u16; 4], &[u16; 4]) = (
+                p[i * ps..][..4].try_into().unwrap(),
+                p[(i + 1) * ps..][..4].try_into().unwrap(),
+            );
+            // SAFETY: NEON is baseline; each array holds 4 u16s.
+            let (sv, pv) = unsafe {
+                (
+                    vcombine_u16(vld1_u16(s0.as_ptr()), vld1_u16(s1.as_ptr())),
+                    vcombine_u16(vld1_u16(p0.as_ptr()), vld1_u16(p1.as_ptr())),
+                )
+            };
+            eight(sv, pv, &mut out[i * 4..], &mut acc, &mut lo, &mut hi);
+        }
+        energy = unsafe { vaddvq_s32(acc) as u32 as u64 };
+    } else {
+        // Accumulate per row (tw <= 64 -> max 67M << i32::MAX) into u64 so 64x64 never overflows i32.
+        for i in 0..th {
+            let (sr, pr) = (&s[i * ss..][..tw], &p[i * ps..][..tw]);
+            let mut row_acc = unsafe { vdupq_n_s32(0) };
+            for c in (0..tw).step_by(8) {
+                let (sx, px): (&[u16; 8], &[u16; 8]) =
+                    (sr[c..c + 8].try_into().unwrap(), pr[c..c + 8].try_into().unwrap());
+                // SAFETY: NEON is baseline; 8 u16s each.
+                let (sv, pv) = unsafe { (vld1q_u16(sx.as_ptr()), vld1q_u16(px.as_ptr())) };
+                eight(sv, pv, &mut out[i * tw + c..], &mut row_acc, &mut lo, &mut hi);
+            }
+            energy += unsafe { vaddvq_s32(row_acc) as u32 as u64 };
+        }
+    }
+    // SAFETY: NEON is part of the aarch64 baseline.
+    unsafe { (energy, vminvq_u16(lo), vmaxvq_u16(hi)) }
+}
+
+/// One coefficient: q = |v| < zbin ? 0 : floor(|v| + rnd), at most 32767, with v's sign.
+#[inline(always)]
 fn qcoef(v: f64, rnd: f64, zbin: f64) -> i16 {
     let a = v.abs();
     let qi = if a < zbin {
@@ -551,7 +727,7 @@ fn quantize_d(d: &[f64], q: &mut [i16], den: i32, dc_q: i32, ac_q: i32, m: Optio
     nz
 }
 
-impl QuantHook<'_> {
+impl<P: QuantSample> QuantHook<'_, P> {
     /// Quantizes one tx type's coefficients into `q` and, with `need_j`, returns exact
     /// reconstruction SSE + lambda * rate proxy (else 0: the caller doesn't compare it).
     fn trial(
@@ -562,9 +738,9 @@ impl QuantHook<'_> {
         dc_q: i32,
         ac_q: i32,
         q: &mut [i16],
-        pred: &[u8],
+        pred: &[P],
         ps: usize,
-        s: &[u8],
+        s: &[P],
         ss: usize,
         plane: i32,
         qm_level: i32,
@@ -615,23 +791,23 @@ impl QuantHook<'_> {
             return fmac(lambda, r, d.max(0.0));
         }
         if nz {
-            dequant(q, &mut w.dq, tx_sz, dc_q, ac_q, m);
-            if inv_txfm2d(&w.dq, tx_sz, ty, &mut w.rr) != 0 {
+            dequant_bd(q, &mut w.dq, tx_sz, dc_q, ac_q, m, P::BD);
+            if inv_txfm2d_bd(&w.dq, tx_sz, ty, P::BD, &mut w.rr) != 0 {
                 return 1e300;
             }
             let (fud, flr) = (flip_ud(ty), flip_lr(ty));
             for i in 0..th {
                 let yy = if fud { th - 1 - i } else { i };
                 let (p, sr, rr) = (&pred[yy * ps..][..tw], &s[yy * ss..][..tw], &w.rr[i * tw..][..tw]);
-                let d = |(&rr, (&p, &s)): (&i32, (&u8, &u8))| {
-                    let d = s as i32 - clip1(p as i32 + rr);
-                    (d * d) as u32
+                let d = |(&rr, (&p, &s)): (&i32, (&P, &P))| {
+                    let d = s.to_i32() - P::clip(p.to_i32() + rr).to_i32();
+                    (d * d) as u64
                 };
                 sse += if flr {
-                    rr.iter().zip(p.iter().zip(sr).rev()).map(d).sum::<u32>()
+                    rr.iter().zip(p.iter().zip(sr).rev()).map(d).sum::<u64>()
                 } else {
-                    rr.iter().zip(p.iter().zip(sr)).map(d).sum::<u32>()
-                } as u64;
+                    rr.iter().zip(p.iter().zip(sr)).map(d).sum::<u64>()
+                };
             }
             r = self.rate(q, tx_sz, ty, n);
         } else if self.td_dist && !self.o.double_fwd {
@@ -643,17 +819,17 @@ impl QuantHook<'_> {
                     .iter()
                     .zip(sr)
                     .map(|(&p, &s)| {
-                        let d = s as i32 - p as i32;
-                        (d * d) as u32
+                        let d = s.to_i32() - p.to_i32();
+                        (d * d) as u64
                     })
-                    .sum::<u32>() as u64;
+                    .sum::<u64>();
             }
         }
         fmac(lambda, r, sse as f64)
     }
 }
 
-impl QuantHook<'_> {
+impl<P: QuantSample> QuantHook<'_, P> {
     /// The trials' rate proxy: 1 + 2 + 2 floor(log2 |level|) a nonzero level, 0.3 a zero one
     /// before the last in scan order. In raster order (the scan's position of each coefficient
     /// gives the last), so a loop LLVM vectorizes; the same sums as walking the scan.
@@ -674,16 +850,16 @@ impl QuantHook<'_> {
     }
 }
 
-impl QuantHook<'_> {
+impl<P: QuantSample> QuantHook<'_, P> {
     /// Zeroes `q` where coding nothing (the prediction's error, and a txb_skip bit) costs less than
     /// `j`, the coded residual's cost from [`QuantHook::trial`].
     fn skip_if_cheaper(
         &self,
         j: f64,
         q: &mut [i16],
-        pred: &[u8],
+        pred: &[P],
         ps: usize,
-        s: &[u8],
+        s: &[P],
         ss: usize,
         tw: usize,
         th: usize,
@@ -704,7 +880,7 @@ impl QuantHook<'_> {
                     .iter()
                     .zip(&s[i * ss..][..tw])
                     .map(|(&p, &v)| {
-                        let d = v as i32 - p as i32;
+                        let d = v.to_i32() - p.to_i32();
                         (d * d) as u64
                     })
                     .sum::<u64>();
@@ -717,7 +893,7 @@ impl QuantHook<'_> {
     }
 }
 
-impl QuantHook<'_> {
+impl<P: QuantSample> QuantHook<'_, P> {
     /// An intra luma tx block's cost as the closed loop's search would compare it, open loop: the
     /// residual `s - pred` (`tx_sz`'s whole block), the types [`TxbHook::on_txb`] tries for an intra
     /// luma tx block (its set, the mask, the learned pruning, the stop at an all-zero DCT_DCT), and
@@ -728,9 +904,9 @@ impl QuantHook<'_> {
         &self,
         sc: &mut Scratch,
         tx_sz: i32,
-        pred: &[u8],
+        pred: &[P],
         ps: usize,
-        s: &[u8],
+        s: &[P],
         ss: usize,
         dc_q: i32,
         ac_q: i32,
@@ -742,7 +918,7 @@ impl QuantHook<'_> {
             for i in 0..th {
                 let (sr, p, d) = (&s[i * ss..][..tw], &pred[i * ps..][..tw], &mut w.resi[i * tw..][..tw]);
                 for ((d, &s), &p) in d.iter_mut().zip(sr).zip(p) {
-                    *d = s as i32 - p as i32;
+                    *d = s.to_i32() - p.to_i32();
                 }
             }
         } else {
@@ -750,7 +926,7 @@ impl QuantHook<'_> {
             for i in 0..th {
                 let (sr, p, d) = (&s[i * ss..][..tw], &pred[i * ps..][..tw], &mut w.resf[i * tw..][..tw]);
                 for ((d, &s), &p) in d.iter_mut().zip(sr).zip(p) {
-                    let v = s as i32 - p as i32;
+                    let v = s.to_i32() - p.to_i32();
                     e += (v * v) as u64;
                     *d = v as f32;
                 }
@@ -758,9 +934,10 @@ impl QuantHook<'_> {
             w.energy = e;
             w.s1.reset();
         }
+        let min_range = (self.rdoq_range as u16) << P::SHIFT;
         let on = self.rdoq.is_some()
             && tw * th >= self.rdoq_min_coeffs as usize
-            && (self.rdoq_range == 0 || spans(s, ss, tw, th, self.rdoq_range));
+            && (self.rdoq_range == 0 || spans_sample(s, ss, tw, th, min_range));
         w.rdoq_here = 1 + on as u8;
         let set = get_tx_set_intra(tx_sz, self.o.reduced_tx_set);
         if self.o.given_luma_tx != 0 || set == TX_SET_DCTONLY || !self.o.tx_types {
@@ -786,7 +963,7 @@ impl QuantHook<'_> {
     }
 }
 
-impl QuantHook<'_> {
+impl<P: QuantSample> QuantHook<'_, P> {
     /// An intra chroma tx block's cost (4:4:4 palette decisions, [`super::palette`]), open loop: the
     /// residual `s - pred` (`tx_sz`'s whole block) at type `ty` (the chroma's, from its mode) and
     /// plane `plane`'s quantizers, its J as the trials compare them.
@@ -795,9 +972,9 @@ impl QuantHook<'_> {
         sc: &mut Scratch,
         tx_sz: i32,
         ty: i32,
-        pred: &[u8],
+        pred: &[P],
         ps: usize,
-        s: &[u8],
+        s: &[P],
         ss: usize,
         dc_q: i32,
         ac_q: i32,
@@ -809,7 +986,7 @@ impl QuantHook<'_> {
             for i in 0..th {
                 let (sr, p, d) = (&s[i * ss..][..tw], &pred[i * ps..][..tw], &mut w.resi[i * tw..][..tw]);
                 for ((d, &s), &p) in d.iter_mut().zip(sr).zip(p) {
-                    *d = s as i32 - p as i32;
+                    *d = s.to_i32() - p.to_i32();
                 }
             }
         } else {
@@ -817,7 +994,7 @@ impl QuantHook<'_> {
             for i in 0..th {
                 let (sr, p, d) = (&s[i * ss..][..tw], &pred[i * ps..][..tw], &mut w.resf[i * tw..][..tw]);
                 for ((d, &s), &p) in d.iter_mut().zip(sr).zip(p) {
-                    let v = s as i32 - p as i32;
+                    let v = s.to_i32() - p.to_i32();
                     e += (v * v) as u64;
                     *d = v as f32;
                 }
@@ -830,12 +1007,13 @@ impl QuantHook<'_> {
     }
 }
 
-impl TxbHook for QuantHook<'_> {
+impl<P: QuantSample> TxbHook for QuantHook<'_, P> {
     type Scratch = Option<Box<Scratch>>;
     // a given type outside its set becomes DCT_DCT; searched ones are in it
     const KEEPS_TX_SETS: bool = true;
 
     fn on_txb(&self, scratch: &mut Option<Box<Scratch>>, ctx: &TxbCtx<'_>, t: &mut Txb, coeffs: &mut [i16]) {
+        debug_assert_eq!(ctx.bit_depth, P::BD);
         let sc = &mut **scratch.get_or_insert_with(|| Box::new(Scratch::new()));
         let Scratch { w, cur, best, best_df, dct } = sc;
         let (dc_q, ac_q, qm_level) = (ctx.dc_q, ctx.ac_q, ctx.qm_level);
@@ -845,17 +1023,17 @@ impl TxbHook for QuantHook<'_> {
         let (tw, th) = (tx_w(tx_sz) as usize, tx_h(tx_sz) as usize);
         let ss = self.src.stride[plane];
         let s = self.src.at(plane, t.x4 as usize * 4, t.y4 as usize * 4);
-        let (pred, ps) = (ctx.recon, ctx.recon_stride);
+        let (pred, ps) = (P::ctx_recon(ctx), ctx.recon_stride);
         if self.o.double_fwd {
             for i in 0..th {
                 let (sr, p, d) = (&s[i * ss..][..tw], &pred[i * ps..][..tw], &mut w.resi[i * tw..][..tw]);
                 for ((d, &s), &p) in d.iter_mut().zip(sr).zip(p) {
-                    *d = s as i32 - p as i32;
+                    *d = s.to_i32() - p.to_i32();
                 }
             }
         } else {
-            let (e, lo, hi) = residual_f(s, ss, pred, ps, tw, th, &mut w.resf);
-            w.energy = e as u64;
+            let (e, lo, hi) = P::residual_f(s, ss, pred, ps, tw, th, &mut w.resf);
+            w.energy = e;
             w.span = (lo, hi);
             w.s1.reset();
         }
@@ -1094,6 +1272,48 @@ mod tests {
         }
     }
 
+    /// 10-bit residual_f_16 (NEON) matches scalar across all tx sizes including max-contrast 64x64
+    /// (energy = 4096 * 1023^2 = 4,286,582,784 > i32::MAX).
+    #[test]
+    fn residual_16_matches_the_reference() {
+        let mut r = 0x10b1_7c15u32;
+        let mut next = || {
+            r ^= r << 13;
+            r ^= r >> 17;
+            r ^= r << 5;
+            r
+        };
+        let (mut a, mut b) = (vec![0f32; 64 * 64], vec![0f32; 64 * 64]);
+        // Max-contrast 64x64 overflow check
+        let s_max = vec![1023u16; 64 * 64];
+        let p_zero = vec![0u16; 64 * 64];
+        let (e, lo, hi) = residual_f_16(&s_max, 64, &p_zero, 64, 64, 64, &mut a);
+        assert_eq!((e, lo, hi), (4096u64 * 1023 * 1023, 1023, 1023));
+        assert_eq!(residual_f_16_scalar(&s_max, 64, &p_zero, 64, 64, 64, &mut b), (e, lo, hi));
+        for case in 0..5_000 {
+            let tx = (next() % TX_SIZES_ALL as u32) as i32;
+            let (tw, th) = (tx_w(tx) as usize, tx_h(tx) as usize);
+            let (ss, ps) = (tw + (next() % 70) as usize, tw + (next() % 70) as usize);
+            let (base, amp) = ((next() % 1024) as i32, 1 + next() % 1024);
+            let mut px = |n: usize| -> Vec<u16> {
+                (0..n)
+                    .map(|_| (base + (next() % amp) as i32 - amp as i32 / 2).clamp(0, 1023) as u16)
+                    .collect()
+            };
+            let (s, p) = (px(ss * (th - 1) + tw), px(ps * (th - 1) + tw));
+            let x = residual_f_16(&s, ss, &p, ps, tw, th, &mut a);
+            let y = residual_f_16_scalar(&s, ss, &p, ps, tw, th, &mut b);
+            assert_eq!(x, y, "case {case} tx {tx}");
+            assert!(
+                a[..tw * th]
+                    .iter()
+                    .zip(&b[..tw * th])
+                    .all(|(x, y)| x.to_bits() == y.to_bits()),
+                "case {case} tx {tx}"
+            );
+        }
+    }
+
     /// td_taken's grouped sum is bit for bit the coded coefficients' one by one, on quantized
     /// residuals of every density (and -0 coefficients).
     #[test]
@@ -1249,8 +1469,8 @@ mod tests {
             let mut rr = vec![0i32; 64 * 64];
             let t = std::time::Instant::now();
             for _ in 0..iters {
-                dequant(&q, &mut dq, tx, dcq, acq, None);
-                std::hint::black_box(inv_txfm2d(&dq, tx, DCT_DCT, &mut rr));
+                dequant_bd(&q, &mut dq, tx, dcq, acq, None, 8);
+                std::hint::black_box(inv_txfm2d_bd(&dq, tx, DCT_DCT, 8, &mut rr));
             }
             let ti = t.elapsed().as_nanos() as f64 / iters as f64;
             println!(

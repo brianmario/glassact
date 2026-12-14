@@ -27,6 +27,7 @@
 //! Displacements stay under 1024 samples each way, so that a difference to any prediction (another
 //! displacement, or the spec's default) fits read_mv's range.
 use crate::blockinfo::{bh4, bw4};
+use crate::dsp::Sample;
 use crate::tables::*;
 use crate::types::{Block, BlockInter, Tiles};
 
@@ -86,8 +87,9 @@ pub(crate) struct IntraBc {
     given: Vec<Block>,
     given_tx: Vec<u8>,
     copied: bool,
-    /// `h8` holds the next search's hashes already, for a picture of this size ([`IntraBc::use_hashes`])
-    pre: Option<(u32, u32)>,
+    /// `h8` holds the next search's hashes already, for a picture of this size & bit depth
+    /// ([`IntraBc::use_hashes_bd`])
+    pre: Option<(u32, u32, i32)>,
 }
 
 /// One tile's search: its chains, and the blocks it gives.
@@ -125,8 +127,8 @@ fn dv_cost(dv: [i32; 2]) -> u32 {
 }
 
 /// What the search knows of the frame.
-struct Frame<'a> {
-    src: SrcView<'a>,
+struct Frame<'a, P: IbcSample> {
+    src: SrcView<'a, P>,
     /// the coded area, luma samples
     w: i32,
     h: i32,
@@ -143,7 +145,7 @@ struct Frame<'a> {
     lambda: f64,
 }
 
-impl Frame<'_> {
+impl<P: IbcSample> Frame<'_, P> {
     /// The hash of the 8x8 at (x, y) (even, its whole 8x8 inside the coded area).
     #[inline]
     fn hash_at(&self, x: i32, y: i32) -> u32 {
@@ -211,17 +213,19 @@ impl Frame<'_> {
                 let c = self.src.at(p, sx as usize, (sy + i + hy as i32) as usize);
                 let (ox, row) = (hx as usize, a.iter().enumerate());
                 e += match (hx, hy) {
-                    (false, false) => row.map(|(j, &v)| (v as i32 - b[j] as i32).pow(2) as u64).sum::<u64>(),
+                    (false, false) => row
+                        .map(|(j, &v)| (v.to_i32() - b[j].to_i32()).pow(2) as u64)
+                        .sum::<u64>(),
                     (_, false) => row
-                        .map(|(j, &v)| (v as i32 - ((b[j] as i32 + b[j + ox] as i32 + 1) >> 1)).pow(2) as u64)
+                        .map(|(j, &v)| (v.to_i32() - ((b[j].to_i32() + b[j + ox].to_i32() + 1) >> 1)).pow(2) as u64)
                         .sum(),
                     (false, true) => row
-                        .map(|(j, &v)| (v as i32 - ((b[j] as i32 + c[j] as i32 + 1) >> 1)).pow(2) as u64)
+                        .map(|(j, &v)| (v.to_i32() - ((b[j].to_i32() + c[j].to_i32() + 1) >> 1)).pow(2) as u64)
                         .sum(),
                     (true, true) => row
                         .map(|(j, &v)| {
-                            let s = b[j] as i32 + b[j + 1] as i32 + c[j] as i32 + c[j + 1] as i32;
-                            (v as i32 - ((s + 2) >> 2)).pow(2) as u64
+                            let s = b[j].to_i32() + b[j + 1].to_i32() + c[j].to_i32() + c[j + 1].to_i32();
+                            (v.to_i32() - ((s + 2) >> 2)).pow(2) as u64
                         })
                         .sum(),
                 };
@@ -249,17 +253,17 @@ impl Frame<'_> {
                     (true, false) => a
                         .iter()
                         .enumerate()
-                        .all(|(j, &v)| v as u32 == (b[j] as u32 + b[j + 1] as u32 + 1) >> 1),
+                        .all(|(j, &v)| v.to_i32() == (b[j].to_i32() + b[j + 1].to_i32() + 1) >> 1),
                     (false, true) => {
                         let c = self.src.at(p, sx as usize, (sy + i + 1) as usize);
                         a.iter()
                             .enumerate()
-                            .all(|(j, &v)| v as u32 == (b[j] as u32 + c[j] as u32 + 1) >> 1)
+                            .all(|(j, &v)| v.to_i32() == (b[j].to_i32() + c[j].to_i32() + 1) >> 1)
                     }
                     (true, true) => {
                         let c = self.src.at(p, sx as usize, (sy + i + 1) as usize);
                         a.iter().enumerate().all(|(j, &v)| {
-                            v as u32 == (b[j] as u32 + b[j + 1] as u32 + c[j] as u32 + c[j + 1] as u32 + 2) >> 2
+                            v.to_i32() == (b[j].to_i32() + b[j + 1].to_i32() + c[j].to_i32() + c[j + 1].to_i32() + 2) >> 2
                         })
                     }
                 };
@@ -272,16 +276,72 @@ impl Frame<'_> {
     }
 }
 
-/// The 8 luma samples at (x, y) as one word.
-#[inline(always)]
-fn row8(src: &SrcView, x: usize, y: usize) -> u64 {
-    u64::from_le_bytes(src.at(0, x, y)[..8].try_into().unwrap())
+pub(crate) trait IbcSample: Sample {
+    fn hash8(src: &SrcView<'_, Self>, x: usize, y: usize) -> u32;
+    fn hash_pic_at(y: &[Self], pw: usize, ph: usize, x0: usize, y0: usize) -> u32;
 }
 
-/// The hash of the luma 8x8 at (x, y), or [`FLAT`].
-#[inline]
-fn hash8(src: &SrcView, x: usize, y: usize) -> u32 {
-    hash_rows(|k| row8(src, x, y + k))
+impl IbcSample for u8 {
+    #[inline]
+    fn hash8(src: &SrcView<'_, u8>, x: usize, y: usize) -> u32 {
+        hash_rows(|k| u64::from_le_bytes(src.at(0, x, y + k)[..8].try_into().unwrap()))
+    }
+    #[inline]
+    fn hash_pic_at(y: &[u8], pw: usize, ph: usize, x0: usize, y0: usize) -> u32 {
+        if x0 + 8 <= pw && y0 + 8 <= ph {
+            hash_rows(|k| u64::from_le_bytes(y[(y0 + k) * pw + x0..][..8].try_into().unwrap()))
+        } else {
+            hash_rows(|k| {
+                let r = &y[(y0 + k).min(ph - 1) * pw..][..pw];
+                u64::from_le_bytes(core::array::from_fn(|c| r[(x0 + c).min(pw - 1)]))
+            })
+        }
+    }
+}
+
+#[inline(always)]
+fn pack4_u16(s: &[u16]) -> u64 {
+    (s[0] as u64) | ((s[1] as u64) << 16) | ((s[2] as u64) << 32) | ((s[3] as u64) << 48)
+}
+
+#[inline(always)]
+fn hash_rows_16(row: impl Fn(usize) -> (u64, u64)) -> u32 {
+    let (lo0, hi0) = row(0);
+    let rep = (lo0 & 0xFFFF).wrapping_mul(0x0001_0001_0001_0001);
+    let mut flat = lo0 == rep && hi0 == rep;
+    let mut h: u64 = 0x9E37_79B9_7F4A_7C15;
+    for k in 0..8 {
+        let (lo, hi) = if k == 0 { (lo0, hi0) } else { row(k) };
+        flat &= lo == lo0 && hi == hi0;
+        h = (h ^ lo).wrapping_mul(0xFF51_AFD7_ED55_8CCD).rotate_left(29);
+        h = (h ^ hi).wrapping_mul(0xFF51_AFD7_ED55_8CCD).rotate_left(29);
+    }
+    if flat { FLAT } else { ((h >> 32) as u32).max(1) }
+}
+
+impl IbcSample for u16 {
+    #[inline]
+    fn hash8(src: &SrcView<'_, u16>, x: usize, y: usize) -> u32 {
+        hash_rows_16(|k| {
+            let r = src.at(0, x, y + k);
+            (pack4_u16(&r[..4]), pack4_u16(&r[4..8]))
+        })
+    }
+    #[inline]
+    fn hash_pic_at(y: &[u16], pw: usize, ph: usize, x0: usize, y0: usize) -> u32 {
+        if x0 + 8 <= pw && y0 + 8 <= ph {
+            hash_rows_16(|k| {
+                let r = &y[(y0 + k) * pw + x0..];
+                (pack4_u16(&r[..4]), pack4_u16(&r[4..8]))
+            })
+        } else {
+            hash_rows_16(|k| {
+                let r = &y[(y0 + k).min(ph - 1) * pw..][..pw];
+                let a: [u16; 8] = core::array::from_fn(|c| r[(x0 + c).min(pw - 1)]);
+                (pack4_u16(&a[..4]), pack4_u16(&a[4..8]))
+            })
+        }
+    }
 }
 
 /// The hash of an 8x8 from its rows (`row(k)`: row k's 8 samples, little-endian), or [`FLAT`].
@@ -303,6 +363,15 @@ fn hash_rows(row: impl Fn(usize) -> u64) -> u32 {
 /// position's 8x8, into `out`, on `threads` threads. A search given them ([`IntraBc::use_hashes`])
 /// needn't take them itself, so they can be taken on another thread beforehand.
 pub(crate) fn hash_picture(y: &[u8], width: u32, height: u32, out: &mut Vec<u32>, threads: usize) {
+    hash_picture_sample(y, width, height, out, threads);
+}
+
+/// 10-bit [`hash_picture`].
+pub(crate) fn hash_picture_16(y: &[u16], width: u32, height: u32, out: &mut Vec<u32>, threads: usize) {
+    hash_picture_sample(y, width, height, out, threads);
+}
+
+fn hash_picture_sample<P: IbcSample>(y: &[P], width: u32, height: u32, out: &mut Vec<u32>, threads: usize) {
     let (pw, ph) = (width as usize, height as usize);
     let (w, h) = (
         crate::blockinfo::mi_cols(width as i32) as usize * 4,
@@ -322,16 +391,7 @@ pub(crate) fn hash_picture(y: &[u8], width: u32, height: u32, out: &mut Vec<u32>
         |_, (j, o)| {
             let y0 = *j * 2;
             for (i, v) in o.iter_mut().enumerate() {
-                let x0 = i * 2;
-                *v = if x0 + 8 <= pw && y0 + 8 <= ph {
-                    hash_rows(|k| u64::from_le_bytes(y[(y0 + k) * pw + x0..][..8].try_into().unwrap()))
-                } else {
-                    // past the picture's edge: its last column and row repeated, as the padding does
-                    hash_rows(|k| {
-                        let r = &y[(y0 + k).min(ph - 1) * pw..][..pw];
-                        u64::from_le_bytes(core::array::from_fn(|c| r[(x0 + c).min(pw - 1)]))
-                    })
-                };
+                *v = P::hash_pic_at(y, pw, ph, i * 2, y0);
             }
         },
     );
@@ -340,7 +400,7 @@ pub(crate) fn hash_picture(y: &[u8], width: u32, height: u32, out: &mut Vec<u32>
 impl TileSearch {
     /// Adds position (x, y) to the chains.
     #[inline]
-    fn add(&mut self, f: &Frame, x: i32, y: i32) {
+    fn add<P: IbcSample>(&mut self, f: &Frame<'_, P>, x: i32, y: i32) {
         let v = f.hash_at(x, y);
         if v != FLAT {
             let b = (v as usize) & (self.heads.len() - 1);
@@ -352,7 +412,7 @@ impl TileSearch {
 
     /// Adds the tile's even positions whose 8x8 ends at or above row `to` (luma samples), the
     /// superblock row's then from the next column on.
-    fn add_rows(&mut self, f: &Frame, to: i32, sb: i32) {
+    fn add_rows<P: IbcSample>(&mut self, f: &Frame<'_, P>, to: i32, sb: i32) {
         let (_, _, col0, col1) = self.t;
         let mut y = self.added;
         while y + 8 <= to {
@@ -372,7 +432,7 @@ impl TileSearch {
 
     /// Adds the positions of the superblock row from `added` that end 256 samples or more left of
     /// column `sx` (the delay is_mv_valid asks of a source in the block's superblock row).
-    fn add_band(&mut self, f: &Frame, sx: i32, sb: i32) {
+    fn add_band<P: IbcSample>(&mut self, f: &Frame<'_, P>, sx: i32, sb: i32) {
         let (_, row1, _, col1) = self.t;
         let x1 = (sx - INTRABC_DELAY_PIXELS - 8).min(col1 * 4 - 8);
         if x1 < self.band_x {
@@ -388,7 +448,7 @@ impl TileSearch {
 
     /// The best exact copy of the block (x, y, bw, bh), if any: the tile's last displacement if it
     /// is one, else the cheapest found.
-    fn find(&self, f: &Frame, x: i32, y: i32, bw: i32, bh: i32) -> Option<[i32; 2]> {
+    fn find<P: IbcSample>(&self, f: &Frame<'_, P>, x: i32, y: i32, bw: i32, bh: i32) -> Option<[i32; 2]> {
         let t = self.t;
         if bw < 8 || bh < 8 || x + bw > f.w || y + bh > f.h {
             return None;
@@ -415,7 +475,7 @@ impl TileSearch {
             let hb = if px | py == 0 {
                 f.hash_at(kx, ky)
             } else {
-                hash8(&f.src, kx as usize, ky as usize)
+                P::hash8(&f.src, kx as usize, ky as usize)
             };
             if hb == FLAT {
                 continue;
@@ -446,7 +506,7 @@ impl TileSearch {
     /// matches of the block's first [`NEAR_KEYS`] 8x8s that aren't flat (at each parity), the one
     /// of least cost (residual SSE, and [`Frame::lambda`] per displacement bit) whose residual is
     /// within [`Frame::near`].
-    fn lossy(&self, f: &Frame, x: i32, y: i32, bw: i32, bh: i32) -> Option<[i32; 2]> {
+    fn lossy<P: IbcSample>(&self, f: &Frame<'_, P>, x: i32, y: i32, bw: i32, bh: i32) -> Option<[i32; 2]> {
         let t = self.t;
         if f.near <= 0.0 || bw < 8 || bh < 8 || x + bw > f.w || y + bh > f.h {
             return None;
@@ -476,7 +536,7 @@ impl TileSearch {
                     let hb = if px | py == 0 {
                         f.hash_at(kx, ky)
                     } else {
-                        hash8(&f.src, kx as usize, ky as usize)
+                        P::hash8(&f.src, kx as usize, ky as usize)
                     };
                     if hb == FLAT {
                         continue;
@@ -518,7 +578,7 @@ impl TileSearch {
     }
 
     /// The tile's search over the analysis's blocks (its blocks[b0..b1]), superblock by superblock.
-    fn run(&mut self, f: &Frame, blocks: &[Block], luma_tx: Option<&[u8]>) {
+    fn run<P: IbcSample>(&mut self, f: &Frame<'_, P>, blocks: &[Block], luma_tx: Option<&[u8]>) {
         self.blocks.clear();
         self.inter.clear();
         self.tx.clear();
@@ -559,9 +619,9 @@ impl TileSearch {
     /// its 4x4s), exact, else lossy; else its quadrants (a split), else each block (a copy, exact
     /// or lossy, or the analysis's).
     #[allow(clippy::too_many_arguments)]
-    fn node(
+    fn node<P: IbcSample>(
         &mut self,
-        f: &Frame,
+        f: &Frame<'_, P>,
         blocks: &[Block],
         luma_tx: Option<&[u8]>,
         i: usize,
@@ -639,7 +699,16 @@ impl TileSearch {
     /// A copy block of `bsize` at (x, y), at displacement `dv` (samples, `exact` or not), with
     /// `like`'s quantizer.
     #[allow(clippy::too_many_arguments)]
-    fn copy(&mut self, f: &Frame, like: &Block, x: i32, y: i32, bsize: i32, dv: [i32; 2], exact: bool) {
+    fn copy<P: IbcSample>(
+        &mut self,
+        f: &Frame<'_, P>,
+        like: &Block,
+        x: i32,
+        y: i32,
+        bsize: i32,
+        dv: [i32; 2],
+        exact: bool,
+    ) {
         self.blocks.push(Block {
             mi_row: (y >> 2) as u16,
             mi_col: (x >> 2) as u16,
@@ -682,6 +751,7 @@ impl IntraBc {
         height: u32,
         sb128: bool,
         ss: i32,
+        bd: i32,
         tiles: &Tiles,
         blocks: &[Block],
         luma_tx: Option<&[u8]>,
@@ -690,7 +760,7 @@ impl IntraBc {
         let key = [
             width,
             height,
-            sb128 as u32 | (ss as u32) << 1,
+            sb128 as u32 | (ss as u32) << 1 | ((bd == 10) as u32) << 2,
             tiles.cols,
             tiles.rows,
             qindex as u32,
@@ -700,10 +770,10 @@ impl IntraBc {
     }
 
     /// The next search's hashes, taken beforehand ([`hash_picture`]) of the picture it will search,
-    /// `width` x `height`: swapped in, `v` getting the buffer they replace.
-    pub fn use_hashes(&mut self, v: &mut Vec<u32>, width: u32, height: u32) {
+    /// `width` x `height` at `bd` bits (8 or 10): swapped in, `v` getting the buffer they replace.
+    pub fn use_hashes_bd(&mut self, v: &mut Vec<u32>, width: u32, height: u32, bd: i32) {
         core::mem::swap(&mut self.h8, v);
-        self.pre = Some((width, height));
+        self.pre = Some((width, height, bd));
     }
 
     /// Hashes given for a picture are its alone: the next picture's search takes its own.
@@ -723,9 +793,9 @@ impl IntraBc {
     /// `luma_tx`, a copy's DCT_DCT), and returns whether the frame should copy: its exact copies
     /// cover at least [`MIN_BUSY_SHARE`] of its non-flat 8x8s.
     #[allow(clippy::too_many_arguments)]
-    pub fn search(
+    pub fn search<P: IbcSample>(
         &mut self,
-        src: SrcView,
+        src: SrcView<'_, P>,
         width: u32,
         height: u32,
         sb128: bool,
@@ -751,7 +821,7 @@ impl IntraBc {
         }
         // every even position's hash (unless given: use_hashes)
         let (hw, hh) = (((w - 8) / 2 + 1) as usize, ((h - 8) / 2 + 1) as usize);
-        let given = self.pre.take() == Some((width, height)) && self.h8.len() == hw * hh;
+        let given = self.pre.take() == Some((width, height, P::BD)) && self.h8.len() == hw * hh;
         if !given {
             self.h8.clear();
             self.h8.resize(hw * hh, FLAT);
@@ -765,13 +835,13 @@ impl IntraBc {
                 || (),
                 |_, (j, out)| {
                     for (i, o) in out.iter_mut().enumerate() {
-                        *o = hash8(src, i * 2, *j * 2);
+                        *o = P::hash8(src, i * 2, *j * 2);
                     }
                 },
             );
         }
         // the quantizer step, and lambda as the closed loop's (quant.rs)
-        let step = crate::dsp::ac_q(qindex) as f64 / 8.0;
+        let step = crate::dsp::ac_q_bd(qindex, P::BD) as f64 / 8.0;
         let f = Frame {
             src,
             w,
@@ -829,7 +899,7 @@ impl IntraBc {
         self.given_key = [
             width,
             height,
-            sb128 as u32 | (ss as u32) << 1,
+            sb128 as u32 | (ss as u32) << 1 | ((P::BD == 10) as u32) << 2,
             tiles.cols,
             tiles.rows,
             qindex as u32,

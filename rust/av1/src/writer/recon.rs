@@ -38,7 +38,10 @@ use super::walk::{
 };
 use super::{Res, TxbCtx, TxbHook};
 use crate::blockinfo::{bh4, bw4};
-use crate::dsp::{McScratch, ac_q, add_residual, chroma_tx_type, chroma_tx_type_inter, dc_q, tx_coeffs, tx_h, tx_w};
+use crate::dsp::{
+    McScratch, McScratch16, McScratchS, RefPlaneS, Sample, ac_q_bd, add_residual_sample, chroma_tx_type,
+    chroma_tx_type_inter, dc_q_bd, tx_coeffs, tx_h, tx_w,
+};
 use crate::tables::DCT_DCT;
 use crate::types::{Block, BlockPalette, Txb};
 use std::sync::atomic::{AtomicU8, AtomicU32, AtomicUsize, Ordering};
@@ -181,12 +184,24 @@ impl TilePlan {
         txb1: usize,
         unit: i32,
         ss: i32,
+        bd: i32,
     ) {
         self.ss = ss;
         (self.r0, self.c0, self.mw, self.mh) = (bufs.r0, bufs.c0, bufs.mw, bufs.mh);
+        let (planes, lens) = if bd == 10 {
+            (
+                core::array::from_fn(|p| bufs.plane16[p].as_mut_ptr() as usize),
+                core::array::from_fn(|p| bufs.plane16[p].len()),
+            )
+        } else {
+            (
+                core::array::from_fn(|p| bufs.plane[p].as_mut_ptr() as usize),
+                core::array::from_fn(|p| bufs.plane[p].len()),
+            )
+        };
         *out.view.get_mut().unwrap_or_else(|e| e.into_inner()) = TileView {
-            planes: core::array::from_fn(|p| bufs.plane[p].as_mut_ptr() as usize),
-            lens: core::array::from_fn(|p| bufs.plane[p].len()),
+            planes,
+            lens,
             r0: bufs.r0,
             c0: bufs.c0,
             mw: bufs.mw,
@@ -391,6 +406,7 @@ impl PlanCtx<'_> {
 /// One reconstruction thread's scratch. Reused.
 pub(super) struct ReconBufs {
     mc: Box<McScratch>,
+    mc16: Option<Box<McScratch16>>,
     dq: Box<[i32; 1024]>,
     res: Box<[i32; 4096]>,
     /// the current inter block's luma TxTypes (its chroma derives from them), block-relative 4x4s
@@ -401,6 +417,7 @@ impl Default for ReconBufs {
     fn default() -> Self {
         ReconBufs {
             mc: Box::default(),
+            mc16: None,
             dq: Box::new([0; 1024]),
             res: Box::new([0; 4096]),
             tx_types: [[0; 32]; 32],
@@ -411,9 +428,8 @@ impl Default for ReconBufs {
 /// A planned tile as its blocks' reconstructions share it.
 #[derive(Clone, Copy)]
 pub(super) struct ReconTile<'a> {
-    /// the tile's planes (its `TileBufs`', which nothing else touches while they are
-    /// reconstructed)
-    pub planes: [*mut u8; 3],
+    /// the tile's planes (its `TileBufs`', as raw addresses of `u8` for 8-bit or `u16` for 10-bit)
+    pub planes: [usize; 3],
     pub lens: [usize; 3],
     /// its geometry, and its RefFrames and Mvs maps, which the plan's walk fills in walk order:
     /// a published block's entries, and those of the blocks before it, are final
@@ -434,7 +450,7 @@ impl ReconTile<'_> {
     pub fn new(out: &PlanOut) -> ReconTile<'_> {
         let v = *out.view.lock().unwrap_or_else(|e| e.into_inner());
         ReconTile {
-            planes: core::array::from_fn(|p| v.planes[p] as *mut u8),
+            planes: v.planes,
             lens: v.lens,
             r0: v.r0,
             c0: v.c0,
@@ -483,6 +499,64 @@ pub(super) unsafe fn recon_block<H: TxbHook, const SS: i32>(
     hs: &mut H::Scratch,
     n_fixed: &mut u64,
 ) -> Res<()> {
+    if f.bd == 10 {
+        let mc16 = ws.mc16.get_or_insert_with(Box::default);
+        // SAFETY: caller's contract; `t.planes` holds `u16` buffers when `f.bd == 10`.
+        unsafe {
+            recon_block_sample::<H, u16, SS>(
+                f,
+                f.refs16.as_ref(),
+                f.refs_golden16.as_ref(),
+                hook,
+                rec,
+                t,
+                k,
+                mc16,
+                &mut ws.dq,
+                &mut ws.res,
+                &mut ws.tx_types,
+                hs,
+                n_fixed,
+            )
+        }
+    } else {
+        // SAFETY: caller's contract; `t.planes` holds `u8` buffers when `f.bd == 8`.
+        unsafe {
+            recon_block_sample::<H, u8, SS>(
+                f,
+                f.refs.as_ref(),
+                f.refs_golden.as_ref(),
+                hook,
+                rec,
+                t,
+                k,
+                &mut ws.mc,
+                &mut ws.dq,
+                &mut ws.res,
+                &mut ws.tx_types,
+                hs,
+                n_fixed,
+            )
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn recon_block_sample<H: TxbHook, P: Sample, const SS: i32>(
+    f: &Frame,
+    refs_last: Option<&[RefPlaneS<P>; 3]>,
+    refs_golden: Option<&[RefPlaneS<P>; 3]>,
+    hook: Option<&H>,
+    rec: ReconRec,
+    t: ReconTile,
+    k: usize,
+    mc: &mut McScratchS<P>,
+    dq: &mut [i32; 1024],
+    res: &mut [i32; 4096],
+    tx_types: &mut [[u8; 32]; 32],
+    hs: &mut H::Scratch,
+    n_fixed: &mut u64,
+) -> Res<()> {
     let fp = &f.fp;
     let j = k - t.first;
     let b = &rec.blocks[k];
@@ -492,20 +566,20 @@ pub(super) unsafe fn recon_block<H: TxbHook, const SS: i32>(
     let (r, c, bsize) = (b.mi_row as i32, b.mi_col as i32, b.bsize as i32);
     let qidx = t.out.q[j].load(Ordering::Relaxed) as i32;
     let dcq = [
-        dc_q(qidx + fp.delta_q_y_dc as i32),
-        dc_q(qidx + fp.delta_q_u_dc as i32),
-        dc_q(qidx + fp.delta_q_v_dc as i32),
+        dc_q_bd(qidx + fp.delta_q_y_dc as i32, P::BD),
+        dc_q_bd(qidx + fp.delta_q_u_dc as i32, P::BD),
+        dc_q_bd(qidx + fp.delta_q_v_dc as i32, P::BD),
     ];
     let acq = [
-        ac_q(qidx),
-        ac_q(qidx + fp.delta_q_u_ac as i32),
-        ac_q(qidx + fp.delta_q_v_ac as i32),
+        ac_q_bd(qidx, P::BD),
+        ac_q_bd(qidx + fp.delta_q_u_ac as i32, P::BD),
+        ac_q_bd(qidx + fp.delta_q_v_ac as i32, P::BD),
     ];
     // SAFETY: (the caller's) block k reads and writes only samples no running reconstruction
     // writes. Other threads' slices of the same planes overlap these, but no sample is accessed
     // through two at once.
-    let mut planes: [&mut [u8]; 3] =
-        core::array::from_fn(|p| unsafe { core::slice::from_raw_parts_mut(t.planes[p], t.lens[p]) });
+    let mut planes: [&mut [P]; 3] =
+        core::array::from_fn(|p| unsafe { core::slice::from_raw_parts_mut(t.planes[p] as *mut P, t.lens[p]) });
     // SAFETY: (the caller's) the maps' entries block k reads are its own and its 8x8's earlier
     // blocks', which the plan's walk wrote before it published k; it writes only later blocks'
     // entries meanwhile, so no entry read here is written while it is read
@@ -519,7 +593,7 @@ pub(super) unsafe fn recon_block<H: TxbHook, const SS: i32>(
         let dv = mvs[((r - t.r0) * t.mw + c - t.c0) as usize];
         let dv = [dv[0] as i32, dv[1] as i32];
         predict_intrabc_block(&mut planes, t.stride, t.r0, t.c0, r, c, bsize, has_chroma, SS, dv);
-    } else if is_inter && f.refs.is_some() {
+    } else if is_inter && refs_last.is_some() {
         let maps = InterMaps {
             ref0,
             mvs,
@@ -528,7 +602,7 @@ pub(super) unsafe fn recon_block<H: TxbHook, const SS: i32>(
             mw: t.mw,
             stride: t.stride,
         };
-        predict_inter_block(f, &maps, &mut planes, r, c, bsize, has_chroma, &mut ws.mc);
+        predict_inter_block(f, refs_last, refs_golden, &maps, &mut planes, r, c, bsize, has_chroma, mc);
     }
     let mut max_luma = (0, 0);
     for ti in rec.block_txb[k] as usize..rec.block_txb[k + 1] as usize {
@@ -544,7 +618,6 @@ pub(super) unsafe fn recon_block<H: TxbHook, const SS: i32>(
         let pal = rec.palette.get(k).copied().unwrap_or_default();
         let pal_n = [pal.size_y, pal.size_uv][(plane > 0) as usize];
         if !is_inter && pal_n != 0 {
-            // the maps start at map_off: luma, then chroma (the plan's walk checked them)
             let d = map_dims(bsize, r, c, f.mi_rows, f.mi_cols, plane > 0, SS);
             let at = pal.map_off as usize
                 + if plane > 0 && pal.size_y != 0 {
@@ -568,7 +641,7 @@ pub(super) unsafe fn recon_block<H: TxbHook, const SS: i32>(
             let e = TxbEdges::unpack(t.out.edges[ti - t.txb_base].load(Ordering::Relaxed));
             let max = (((f.mi_cols * 4) >> sub) - 1 - ox, ((f.mi_rows * 4) >> sub) - 1 - oy);
             let [l, u, v] = &mut planes;
-            let (cur, luma): (&mut [u8], &[u8]) = match plane {
+            let (cur, luma): (&mut [P], &[P]) = match plane {
                 0 => (l, &[]),
                 1 => (u, l),
                 _ => (v, l),
@@ -603,7 +676,7 @@ pub(super) unsafe fn recon_block<H: TxbHook, const SS: i32>(
                 let (y4, x4) = (((tx.y4 as i32) << sub).max(r) - r, ((tx.x4 as i32) << sub).max(c) - c);
                 chroma_tx_type_inter(
                     tx_sz,
-                    ws.tx_types[y4 as usize][x4 as usize] as i32,
+                    tx_types[y4 as usize][x4 as usize] as i32,
                     fp.reduced_tx_set != 0,
                 )
             } else {
@@ -616,11 +689,14 @@ pub(super) unsafe fn recon_block<H: TxbHook, const SS: i32>(
         // SAFETY: (the caller's) these are tx block ti's coefficients, inside the record, which
         // nothing else touches.
         let q = unsafe { core::slice::from_raw_parts_mut(rec.coeffs.add(tx.coeff_off as usize), n) };
+        let pred = &planes[plane][off..];
         let ctx = TxbCtx {
             block: b,
             block_idx: k as u32,
-            recon: &planes[plane][off..],
+            recon: P::as_u8_slice(pred).unwrap_or(&[]),
+            recon16: P::as_u16_slice(pred).unwrap_or(&[]),
             recon_stride: stride,
+            bit_depth: P::BD,
             dc_q: dcq[plane],
             ac_q: acq[plane],
             derived_tx_type: tx_type,
@@ -628,9 +704,8 @@ pub(super) unsafe fn recon_block<H: TxbHook, const SS: i32>(
             is_inter,
         };
         let hook = hook.map(|h| (h, &mut *hs));
-        let eob = levels(f, hook, &ctx, tx, q, &mut tx_type, &mut ws.dq, &mut ws.res, n_fixed)?;
+        let eob = levels(f, hook, &ctx, tx, q, &mut tx_type, dq, res, n_fixed)?;
         if plane == 0 {
-            // coeffs(): an all-zero luma tx block's type is DCT_DCT
             if eob == 0 {
                 tx_type = DCT_DCT;
             }
@@ -638,14 +713,14 @@ pub(super) unsafe fn recon_block<H: TxbHook, const SS: i32>(
             if is_inter {
                 let (y0, x0) = ((tx.y4 as i32 - r) as usize, (tx.x4 as i32 - c) as usize);
                 let (h4, w4) = (tx_h(tx_sz) as usize >> 2, tx_w(tx_sz) as usize >> 2);
-                for row in &mut ws.tx_types[y0..(y0 + h4).min(32)] {
+                for row in &mut tx_types[y0..(y0 + h4).min(32)] {
                     row[x0..(x0 + w4).min(32)].fill(tx_type as u8);
                 }
             }
         }
         tx.eob = eob as u16;
         if eob > 0 {
-            add_residual(&mut planes[plane][off..], stride, &ws.res[..], tx_sz, tx_type);
+            add_residual_sample(&mut planes[plane][off..], stride, &res[..], tx_sz, tx_type);
         }
     }
     Ok(())

@@ -200,17 +200,18 @@ import GlassActTestSupport
     @Test func viewersOfferWhatTheyDecode() {
         let shown = Shown()
         let reduced = WireCaps.videoReducedFrames
+        let tenBit = WireCaps.videoAV1_10Bit
         let (hevc, av1, ours) = (WireCaps.videoHEVC, WireCaps.videoAV1 | reduced, WireCaps.videoAV1GlassAct)
-        #expect(ViewerKind.newHardware.decoders(shown).caps == hevc | av1 | ours)
-        #expect(ViewerKind.newNoHardware.decoders(shown).caps == hevc | ours | reduced)
+        #expect(ViewerKind.newHardware.decoders(shown).caps == hevc | av1 | ours | tenBit)
+        #expect(ViewerKind.newNoHardware.decoders(shown).caps == hevc | ours | reduced | tenBit)
         #expect(ViewerKind.newOff.decoders(shown).caps == hevc)
         let own: @Sendable () -> any VideoRegionDecoder = { MockVideoDecoder() }
         #expect(ViewerVideoDecoders.offer(av1: true, hardwareAV1: false, hardware: { MockVideoDecoder() },
-                                          glassActAV1: own).caps == hevc | ours,
+                                          glassActAV1: own).caps == hevc | ours | tenBit,
                 "Glass Act's decoder where reduced frames cost it more than full-size ones")
         #expect(ViewerVideoDecoders.offer(av1: false, hardwareAV1: false, hardware: { MockVideoDecoder() },
                                           glassActAV1: own, glassActReducedFrames: true).caps == hevc,
-                "no reduced frames without AV1")
+                "no reduced frames or 10-bit AV1 without AV1")
         #expect(ViewerVideoDecoders.offer(av1: true, hardwareAV1: false, hardware: { MockVideoDecoder() },
                                           glassActAV1: nil, glassActReducedFrames: true).caps == hevc,
                 "nor without an AV1 decoder")
@@ -218,8 +219,11 @@ import GlassActTestSupport
                                           glassActAV1: nil).caps == hevc,
                 "VideoToolbox alone, without the hardware: HEVC")
         #expect(ViewerVideoDecoders.offer(av1: true, hardwareAV1: true, hardware: { MockVideoDecoder() },
-                                          glassActAV1: nil).caps == hevc | av1 | ours,
+                                          glassActAV1: nil).caps == hevc | av1 | ours | tenBit,
                 "VideoToolbox's AV1 decodes the hybrid's streams too")
+        #expect(ViewerVideoDecoders.offer(av1: true, hardwareAV1: true, hardwareAV1TenBit: false,
+                                          hardware: { MockVideoDecoder() }, glassActAV1: own).caps == hevc | av1 | ours,
+                "hardware AV1 without 10-bit omits videoAV1_10Bit")
     }
 
     /// The decoder a region gets: VideoToolbox whenever it decodes AV1 (a libaom stream can
@@ -261,9 +265,9 @@ import GlassActTestSupport
             if case let .hello(_, _, _, _, _, caps) = message { return caps }
             return nil
         }.first
-        let video = caps.map { $0 & (WireCaps.videoHEVC | WireCaps.videoAV1 | WireCaps.videoAV1GlassAct) }
+        let video = caps.map { $0 & (WireCaps.videoHEVC | WireCaps.videoAV1 | WireCaps.videoAV1GlassAct | WireCaps.videoAV1_10Bit) }
         switch kind {
-        case .newGlassAct: #expect(video == 0x83)
+        case .newGlassAct: #expect(video == (0x83 | WireCaps.videoAV1_10Bit))
         case .newLibaom, .old: #expect(video == 0x03, "as released Hosts on Apple silicon")
         case .newHEVCOnly, .oldIntel: #expect(video == 0x01, "as released Hosts on Intel")
         }
@@ -309,5 +313,59 @@ import GlassActTestSupport
         #expect(starts(.newNoHardware, maker: .libaom) == 0, "Glass Act's decoder refuses libaom's stream")
         #expect(starts(.newOff, maker: .glassAct) == 0, "AV1 wasn't offered")
         #expect(starts(.oldNoAV1, maker: .glassAct) == 0, "as a released Viewer: AV1 wasn't offered")
+
+        // In 10-bit mode, a Viewer that did NOT advertise `videoAV1_10Bit` rejects an unsolicited AV1 START.
+        let cap10 = CaptureTransport()
+        let shown10 = Shown()
+        let oldViewer = ViewerEngine(transport: cap10, videoDecoders: ViewerKind.oldHardware.decoders(shown10))
+        oldViewer.requestedColorCaps = WireCaps.colorP3 | WireCaps.color10Bit
+        let hello10 = ControlMessage.hello(ver: WireVersion.current, width: 128, height: 64,
+                                           tileSize: 64, pixfmt: PixelFormat.rgb10a2,
+                                           caps: WireCaps.colorP3 | WireCaps.color10Bit)
+        oldViewer.handleControl(Data(hello10.encoded()), nowUS: 0)
+        let start10 = VideoMessage.start(region: 0, generation: 1, x: 0, y: 0, width: 128, height: 64,
+                                         codec: VideoCodec.av1,
+                                         config: [Maker.glassAct.rawValue] + MockVideoEncoder.config(width: 128, height: 64))
+        oldViewer.handleVideo(Data(start10.encoded()), nowUS: 0)
+        #expect(oldViewer.stats.videoStarts == 0 && oldViewer.stats.videoDropped == 1)
+    }
+
+    /// 10-bit & HDR AV1 pairings (§3.8, §4.6): Glass Act's hybrid Host sends 10-bit AV1 ONLY to
+    /// Viewers advertising `videoAV1_10Bit` (never to released Viewers without it, and never from
+    /// legacy libaom Hosts); reduced frames stay disabled on 10-bit.
+    @Test(arguments: [ColorMode.p3_10, ColorMode.p3HDR10])
+    func tenBitPairingsNegotiateAV1OnlyWithVideoAV1_10Bit(mode: ColorMode) {
+        for host in HostKind.allCases {
+            for viewer in ViewerKind.allCases {
+                let shown = Shown()
+                var rng = SplitMix64(seed: 1010)
+                let h = Harness(width: 320, height: 320, video: true, hostCodecs: host.preference,
+                                encoderFactory: { codec in
+                                    codec == VideoCodec.av1 ? TaggedEncoder(codecID: codec, maker: host.av1Maker, shown: shown)
+                                        : TaggedEncoder(codecID: codec, maker: .hevc, shown: shown)
+                                },
+                                viewerDecoders: viewer.decoders(shown),
+                                hostAV1FromGlassAct: host.av1FromGlassAct,
+                                colorMode: mode)
+                _ = h.host.linkRoom.noteSecond(deliveredBytesPerSecond: LinkRoomPolicy.roomyBitsPerSecond / 8,
+                                               recentCapacityBytesPerSecond: 0, reports: 1)
+                h.frame.fillRandom(&rng)
+                h.encodeFrame()
+                h.run(untilUS: h.now + 200_000)
+
+                let want: Maker = (host == .newGlassAct && (viewer == .newHardware || viewer == .newNoHardware))
+                    ? .glassAct : .hevc
+                let codec = want == .hevc ? VideoCodec.hevc : VideoCodec.av1
+                #expect(h.host.activeVideoRegionCount == 1, "\(mode) \(host)×\(viewer)")
+                #expect(h.host.activeVideoCodec == codec, "\(mode) \(host)×\(viewer)")
+                #expect(h.viewer.activeVideoCodec == codec, "\(mode) \(host)×\(viewer)")
+                #expect(shown.started == [want], "\(mode) \(host)×\(viewer)")
+                #expect(shown.refused.isEmpty, "\(mode) \(host)×\(viewer)")
+                #expect(shown.reducedFrames == [false], "\(mode) \(host)×\(viewer): reduced frames must stay off on 10-bit")
+                #expect(!h.host.reducedFramesNegotiated)
+                #expect(h.settle())
+                #expect(h.canvasMatchesFrame())
+            }
+        }
     }
 }

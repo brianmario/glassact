@@ -71,6 +71,11 @@ struct Cfg {
     ssx: u32,
     ssy: u32,
     csp: u32,
+    color_desc: u32,
+    cp: u32,
+    tc: u32,
+    mc: u32,
+    full_range: u32,
 }
 
 fn read_leb128(p: &[u8], pos: &mut usize) -> Option<u64> {
@@ -124,6 +129,11 @@ fn parse_seq(obus: &[u8]) -> Option<Cfg> {
                 ssx: 1,
                 ssy: 1,
                 csp: 0,
+                color_desc: 0,
+                cp: 1,
+                tc: 13,
+                mc: 6,
+                full_range: 1,
             };
             br.get(1); // still_picture
             if br.get(1) == 0 {
@@ -147,16 +157,20 @@ fn parse_seq(obus: &[u8]) -> Option<Cfg> {
             c.mono = if c.profile == 1 { 0 } else { br.get(1) };
             let (mut cp, mut tc, mut mc) = (2, 2, 2);
             if br.get(1) != 0 {
+                c.color_desc = 1;
                 cp = br.get(8);
                 tc = br.get(8);
                 mc = br.get(8);
+                (c.cp, c.tc, c.mc) = (cp, tc, mc);
             }
             if c.mono != 0 {
+                c.full_range = br.get(1);
                 (c.ssx, c.ssy, c.csp) = (1, 1, 0);
             } else if cp == 1 && tc == 13 && mc == 0 {
+                c.full_range = 1;
                 (c.ssx, c.ssy, c.csp) = (0, 0, 0);
             } else {
-                br.get(1); // color_range
+                c.full_range = br.get(1); // color_range
                 (c.ssx, c.ssy) = match c.profile {
                     0 => (1, 1),
                     1 => (0, 0),
@@ -221,13 +235,29 @@ pub fn mux_avif_ex(obus: &[u8], width: u32, height: u32, md: Option<&Meta>) -> R
         0x00,
     ];
     let av1c = bx(b"av1C", &av1c_d);
-    let pixi_d: &[u8] = if cfg.mono != 0 { &[1, 8] } else { &[3, 8, 8, 8] };
+    let depth: u8 = if cfg.twelve != 0 {
+        12
+    } else if cfg.hbd != 0 {
+        10
+    } else {
+        8
+    };
+    let pixi_d: &[u8] = if cfg.mono != 0 {
+        &[1, depth]
+    } else {
+        &[3, depth, depth, depth]
+    };
     let pixi = fullbox(b"pixi", 0, 0, pixi_d);
     let mut colr_d = b"nclx".to_vec();
-    be16(&mut colr_d, 1); // BT.709 primaries
-    be16(&mut colr_d, 13); // sRGB TC
-    be16(&mut colr_d, 6); // BT.601 matrix
-    colr_d.push(0x80); // full range
+    let (cp, tc, mc, full_range) = if cfg.color_desc != 0 {
+        (cfg.cp, cfg.tc, cfg.mc, cfg.full_range)
+    } else {
+        (1, 13, 6, 1) // legacy default: BT.709 / sRGB / BT.601 / full range
+    };
+    be16(&mut colr_d, cp);
+    be16(&mut colr_d, tc);
+    be16(&mut colr_d, mc);
+    colr_d.push(if full_range != 0 { 0x80 } else { 0x00 });
     let colr = bx(b"colr", &colr_d);
     // property order: ispe, av1C, pixi, [colr prof], colr nclx, [irot], [imir]
     // (descriptive before transformative; irot before imir as in libavif)
