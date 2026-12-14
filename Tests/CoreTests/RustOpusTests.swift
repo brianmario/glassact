@@ -423,4 +423,190 @@ private final class AudioToolboxOpus {
         _ = (allocs, boundary)
         #endif
     }
+
+    private func channelAmplitude(_ samples: [Float], channels: Int, channel: Int, at hz: Double, frames: Int = 480) -> Double {
+        var real = 0.0
+        var imag = 0.0
+        for i in 0..<frames {
+            let angle = 2 * .pi * hz * Double(i) / 48_000.0
+            let sample = Double(samples[i * channels + channel])
+            real += sample * cos(angle)
+            imag += sample * sin(angle)
+        }
+        return 2 * hypot(real, imag) / Double(frames)
+    }
+
+    @Test func rustMultistream51And71RoundTripLiveBitrateAndVorbisWireParity() throws {
+        // Core Audio order -> Vorbis order index maps for wire-parity check:
+        // 5.1 CA [FL, FR, FC, LFE, Ls, Rs] vs Vorbis [FL, FC, FR, RL, RR, LFE]
+        // 7.1 CA [FL, FR, FC, LFE, Ls, Rs, Rls, Rrs] vs Vorbis [FL, FC, FR, SL, SR, RL, RR, LFE]
+        let configs: [(RustOpusMultistreamLayout, RustOpusMultistreamLayout, UInt32, [Double], [Int])] = [
+            (.surround51, .vorbis51, 256_000, [400, 600, 500, 75, 700, 900], [0, 2, 1, 4, 5, 3]),
+            (.surround71, .vorbis71, 450_000, [400, 600, 500, 75, 700, 800, 900, 1000], [0, 2, 1, 4, 5, 6, 7, 3]),
+        ]
+
+        for (caLayout, vorbisLayout, bitrate, freqs, vorbisFromCA) in configs {
+            let ch = caLayout.channels
+            let encCA = try #require(RustOpusMultistreamEncoder(layout: caLayout, bitrate: bitrate))
+            let encVorbis = try #require(RustOpusMultistreamEncoder(layout: vorbisLayout, bitrate: bitrate))
+            let decCA = try #require(RustOpusMultistreamDecoder(layout: caLayout))
+            #expect(encCA.lookahead == 120)
+
+            var pktCA = [UInt8](repeating: 0, count: 1190)
+            var pktVorbis = [UInt8](repeating: 0, count: 1190)
+            var pcmOut = [Float](repeating: 0, count: 480 * ch)
+
+            for frame in 0..<20 {
+                var pcmCA = [Float](repeating: 0, count: 480 * ch)
+                var pcmVorbis = [Float](repeating: 0, count: 480 * ch)
+                for i in 0..<480 {
+                    let t = Double(frame * 480 + i) / 48_000.0
+                    for c in 0..<ch {
+                        pcmCA[i * ch + c] = Float(0.35 * sin(2 * .pi * freqs[c] * t))
+                    }
+                    for v in 0..<ch {
+                        pcmVorbis[i * ch + v] = pcmCA[i * ch + vorbisFromCA[v]]
+                    }
+                }
+                // Exercise live bitrate adjustment mid-stream without reset.
+                if frame == 12 {
+                    #expect(encCA.setBitrate(bitrate - 32_000))
+                    #expect(encVorbis.setBitrate(bitrate - 32_000))
+                }
+                let lenCA = pcmCA.withUnsafeBufferPointer { inp in
+                    pktCA.withUnsafeMutableBytes { encCA.encode(inp, frameSamples: 480, into: $0) }
+                }
+                let lenVorbis = pcmVorbis.withUnsafeBufferPointer { inp in
+                    pktVorbis.withUnsafeMutableBytes { encVorbis.encode(inp, frameSamples: 480, into: $0) }
+                }
+                #expect(lenCA > 0 && lenCA <= 1190)
+                // Core Audio native mapping must emit the BIT-FOR-BIT identical RFC 7845 wire packet as Vorbis.
+                #expect(lenCA == lenVorbis)
+                #expect(Array(pktCA.prefix(lenCA)) == Array(pktVorbis.prefix(lenVorbis)))
+
+                let valid = pktCA.withUnsafeBytes { raw in
+                    RustOpusMultistream.validatePacket(
+                        UnsafeRawBufferPointer(rebasing: raw[..<lenCA]),
+                        streams: caLayout.streams, expectedSamples: 480
+                    )
+                }
+                #expect(valid)
+
+                let lost = frame == 10
+                let n = pcmOut.withUnsafeMutableBufferPointer { out in
+                    if lost {
+                        return decCA.decode(nil, into: out, frameSamples: 480)
+                    }
+                    return pktCA.withUnsafeBytes { raw in
+                        decCA.decode(UnsafeRawBufferPointer(rebasing: raw[..<lenCA]), into: out, frameSamples: 480)
+                    }
+                }
+                #expect(n == 480)
+                #expect(pcmOut.allSatisfy { $0.isFinite })
+                if !lost {
+                    #expect(decCA.finalRange == encCA.finalRange)
+                }
+            }
+            for c in 0..<ch {
+                #expect(channelAmplitude(pcmOut, channels: ch, channel: c, at: freqs[c]) > 0.22)
+            }
+        }
+    }
+
+    @Test func INV_6_mutatedMultistreamPacketsStayBoundedAndFinite() throws {
+        var rng = SplitMix64(seed: 0x5171_F022)
+        for layout in [RustOpusMultistreamLayout.surround51, .surround71] {
+            let dec = try #require(RustOpusMultistreamDecoder(layout: layout))
+            let ch = layout.channels
+            var scratch = [Float](repeating: 42, count: 480 * ch + 4)
+            for _ in 0..<512 {
+                let packet = rng.bytes(Int(rng.next() % 1_200))
+                scratch[0] = 42; scratch[1] = 42
+                scratch[scratch.count - 2] = 42; scratch[scratch.count - 1] = 42
+                let decoded = scratch.withUnsafeMutableBufferPointer { buf in
+                    let inner = UnsafeMutableBufferPointer(rebasing: buf[2..<(buf.count - 2)])
+                    inner.update(repeating: .nan)
+                    return packet.withUnsafeBytes { dec.decode($0, into: inner, frameSamples: 480) }
+                }
+                #expect(scratch[0] == 42 && scratch[1] == 42)
+                #expect(scratch[scratch.count - 2] == 42 && scratch[scratch.count - 1] == 42)
+                if decoded > 0 {
+                    #expect(decoded <= 480)
+                    #expect(scratch[2..<(2 + decoded * ch)].allSatisfy { $0.isFinite })
+                }
+            }
+        }
+    }
+
+    @Test func INV_7_zeroSteadyStateAllocationsOnMultistreamEncodeAndDecode() throws {
+        switch MallocCounter.install() {
+        case .installed: break
+        case .missing:
+            Issue.record("libmalloc exports no malloc_logger")
+            return
+        case .busy: return
+        }
+        defer { MallocCounter.uninstall() }
+        let boundary = try #require(ScrollAllocationTests.boundaryAllocations())
+
+        for (layout, bitrate) in [(RustOpusMultistreamLayout.surround51, UInt32(256_000)),
+                                  (RustOpusMultistreamLayout.surround71, UInt32(450_000))] {
+            let ch = layout.channels
+            let enc = try #require(RustOpusMultistreamEncoder(layout: layout, bitrate: bitrate))
+            let dec = try #require(RustOpusMultistreamDecoder(layout: layout))
+            var pcmIn = [Float](repeating: 0, count: 480 * ch)
+            for i in 0..<480 {
+                let t = Double(i) / 48_000.0
+                for c in 0..<ch {
+                    pcmIn[i * ch + c] = Float(0.35 * sin(2 * .pi * (200.0 + 90.0 * Double(c)) * t))
+                }
+            }
+            var packet = [UInt8](repeating: 0, count: 1190)
+            var pcmOut = [Float](repeating: 0, count: 480 * ch)
+
+            // Warm up tables.
+            for _ in 0..<4 {
+                let len = pcmIn.withUnsafeBufferPointer { inp in
+                    packet.withUnsafeMutableBytes { enc.encode(inp, frameSamples: 480, into: $0) }
+                }
+                #expect(len > 0)
+                let n = packet.withUnsafeBytes { raw in
+                    pcmOut.withUnsafeMutableBufferPointer { out in
+                        dec.decode(UnsafeRawBufferPointer(rebasing: raw[..<len]), into: out, frameSamples: 480)
+                    }
+                }
+                #expect(n == 480)
+            }
+
+            var lastLen = 0
+            let allocs = try #require(pcmIn.withUnsafeBufferPointer { inp in
+                packet.withUnsafeMutableBytes { pktBuf in
+                    pcmOut.withUnsafeMutableBufferPointer { outBuf in
+                        MallocCounter.count {
+                            for i in 0..<60 {
+                                lastLen = enc.encode(inp, frameSamples: 480, into: pktBuf)
+                                let slice: UnsafeRawBufferPointer? = i == 25
+                                    ? nil
+                                    : UnsafeRawBufferPointer(rebasing: pktBuf[..<lastLen])
+                                if let slice {
+                                    _ = RustOpusMultistream.validatePacket(
+                                        slice, streams: layout.streams, expectedSamples: 480
+                                    )
+                                }
+                                _ = dec.decode(slice, into: outBuf, frameSamples: 480)
+                            }
+                        }
+                    }
+                }
+            })
+            #expect(lastLen > 0)
+            #if !DEBUG
+            if boundary > 0 {
+                #expect(allocs == 0, "expected 0 steady-state allocations for \(ch)ch multistream, got \(allocs)")
+            }
+            #else
+            _ = (allocs, boundary)
+            #endif
+        }
+    }
 }

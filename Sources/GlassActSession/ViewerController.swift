@@ -159,11 +159,12 @@ public final class ViewerController: @unchecked Sendable {
     public convenience init(host: String, port: UInt16, fingerprint: String, identity: SecIdentity?,
                             cursorMetadata: Bool = true, videoDecoders: ViewerVideoDecoders = .videoToolbox(av1: false),
                             deviceName: String = ViewerSession.computerName, maximumFramesPerSecond: Int = 60,
-                            systemAudio: Bool = true, requestedColorCaps: UInt32 = 0) {
+                            systemAudio: Bool = true, audioChannelLayout: AudioChannelLayout = .stereo,
+                            requestedColorCaps: UInt32 = 0) {
         let session = ViewerSession(host: host, port: port, fingerprint: fingerprint, identity: identity,
                                     options: .init(cursorMetadata: cursorMetadata, video: true,
-                                                   systemAudio: systemAudio, videoDecoders: videoDecoders,
-                                                   deviceName: deviceName,
+                                                   systemAudio: systemAudio, audioChannelLayout: audioChannelLayout,
+                                                   videoDecoders: videoDecoders, deviceName: deviceName,
                                                    requestedColorCaps: requestedColorCaps))
         self.init(session: session, cursorMetadata: cursorMetadata)
         session.engine.requestHighRefresh = maximumFramesPerSecond > 60
@@ -183,6 +184,7 @@ public final class ViewerController: @unchecked Sendable {
                             viewerFingerprint: String = "",
                             cursorMetadata: Bool = true,
                             video: Bool = true, systemAudio: Bool = false,
+                            audioChannelLayout: AudioChannelLayout = .stereo,
                             videoDecoders: ViewerVideoDecoders = .videoToolbox(av1: false),
                             deviceName: String = ViewerSession.computerName,
                             requestedColorCaps: UInt32 = 0) {
@@ -191,6 +193,7 @@ public final class ViewerController: @unchecked Sendable {
             target: target, pinnedHostFingerprint: pinnedHostFingerprint,
             viewerFingerprint: viewerFingerprint,
             options: .init(cursorMetadata: cursorMetadata, video: video, systemAudio: systemAudio,
+                           audioChannelLayout: audioChannelLayout,
                            videoDecoders: videoDecoders, deviceName: deviceName,
                            requestedColorCaps: requestedColorCaps)
         )
@@ -485,6 +488,8 @@ public final class ViewerController: @unchecked Sendable {
     public func hostSupportsAV1() -> Bool { session.hostSupportsAV1() }
     public func hostSupports10Bit() -> Bool { session.hostSupports10Bit() }
     public func hostSupportsHDR() -> Bool { session.hostSupportsHDR() }
+    public func hostSupportsSurround51() -> Bool { session.hostSupportsSurround51() }
+    public func hostSupportsSurround71() -> Bool { session.hostSupportsSurround71() }
     public func configuredColorMode() -> ColorMode { session.configuredColorMode() }
     /// Overview snapshots (§4.10): ask the host for a still of every offered display
     /// (long side at most `maxSide` px). Older hosts ignore the request.

@@ -432,6 +432,44 @@ Newest first. Entries keep the names and numbers of their day: a later
 entry may supersede an earlier one, and the decisions table above says
 which.
 
+### RFC 7845 Opus Multistream 5.1 / 7.1 Surround (`rust/opus` Stage 3) (2026-12-13)
+
+Apple M4 Pro, idle load averages `3.86 / 4.73 / 4.43` → `3.00 / 4.47 / 4.35`.
+Adds RFC 7845 Mapping Family 1 multistream encoding and decoding (`4` streams /
+`2` coupled for 5.1 at 256 kbit/s default; `5` streams / `3` coupled for 7.1 at
+450 kbit/s default; Narrowband LFE dynalloc coding on Bark bands 0–1; live
+`setBitrate` support; zero steady-state heap allocations verified by `INV-7`),
+additive `WireCaps.audioOpus51` (`1 << 20`, codec ID `2`) and
+`WireCaps.audioOpus71` (`1 << 21`, codec ID `3`), and multichannel
+`AVAudioEngine` playback (`MPEG_5_1_A` / `MPEG_7_1_C`, Stereo default).
+
+**1. Standalone `rust/opus` Multistream vs. Homebrew `libopus 1.6.1` (1,000 × 10 ms frames, `RESTRICTED_LOWDELAY`, 48 kHz):**
+
+| Layout | `rust/opus` enc (µs / % RT) | `libopus 1.6.1` enc (µs / % RT) | Enc speedup | `rust/opus` dec (µs / % RT) | `libopus 1.6.1` dec (µs / % RT) | Dec speedup | Avg packet |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **5.1** (256 kbit/s) | **49.7 µs** (0.50%) | 127.2 µs (1.27%) | **2.56×** | **24.1 µs** (0.24%) | 31.3 µs (0.31%) | **1.30×** | 323.3 B (vs 326.5 B) |
+| **7.1** (450 kbit/s) | **77.6 µs** (0.78%) | 193.1 µs (1.93%) | **2.49×** | **38.4 µs** (0.38%) | 50.4 µs (0.50%) | **1.31×** | 567.0 B (vs 571.3 B) |
+
+Differential verification against `libopus 1.6.1` on both `aarch64` (NEON) and
+`x86_64` (SSE2 via Rosetta): **0 `OPUS_GET_FINAL_RANGE` mismatches** across 200
+encoded frames (8 cases, 5.1 + 7.1, CVBR/CBR) and 175 decoded frames (8 cases,
+5.1 + 7.1, CELT/Hybrid/SILK + PLC; `0.000007` max abs PCM diff).
+
+**2. Release `glassact-bench audio --seed 255 --channels 2|6|8` (10 s tone + 1 s silence, `SystemAudioEncoder` → `AudioDatagram` → `SystemAudioReceiver` → `SystemAudioPlayout`):**
+
+| Trace | Tone bytes | Framed bytes | Tail (20 pkts) | Idle pkts | Enc µs/10ms | Clean dec µs | Faulted 20 ms dec µs (decoded / concealed / skipped) |
+|---|---:|---:|---:|---:|---:|---:|---|
+| `stereo-10s` (2 ch, 96k) | 120,119 | 130,119 | 177 B | 0 | 22.9 µs | 7.8 µs | 9.3 µs (`948 / 52 / 0`, p50/p95 `30 / 30 ms`) |
+| `surround51-10s` (6 ch, 256k) | 323,299 | 333,299 | 607 B | 0 | 55.2 µs | 26.3 µs | 31.1 µs (`948 / 52 / 0`, p50/p95 `30 / 30 ms`) |
+| `surround71-10s` (8 ch, 450k) | 567,018 | 577,018 | 958 B | 0 | 84.7 µs | 40.3 µs | 45.7 µs (`948 / 52 / 0`, p50/p95 `30 / 30 ms`) |
+
+- Zero regression on `stereo-10s` (exact byte match with `088ee18`: `120,119`
+  tone / `130,119` framed / `177 B` tail / `0` idle).
+- Both 5.1 and 7.1 pack every 10 ms frame comfortably inside one 1,200-byte QUIC
+  `AudioDatagram` (`323 B` and `567 B` average vs `1,190 B` payload limit),
+  drain cleanly to 0 idle packets (`INV-10`), and stay under 0.85% real-time CPU
+  on M4 Pro.
+
 ### Color Fidelity A: Display P3, 10-bit RGB10A2 / HEVC Main10 P010, and PQ HDR/EDR (2026-12-13)
 
 Apple M4 Pro, release `glassact-bench` (`--color srgb|p3|10bit|hdr`, converting

@@ -14,6 +14,7 @@ pub mod fft;
 pub mod laplace;
 pub mod math;
 pub mod mdct;
+pub mod multistream;
 pub mod opus_dec;
 pub mod packet;
 pub mod pitch;
@@ -26,9 +27,11 @@ pub mod vq;
 
 pub use celt_dec::CeltDecoder;
 pub use celt_enc::CeltEncoder;
+pub use multistream::{OpusMultistreamDecoder, OpusMultistreamEncoder, SurroundLayout, validate_multistream_packet};
 pub use opus_dec::OpusDecoder;
 pub use packet::{
-    Bandwidth, CeltFrameSize, MAX_FRAME_BYTES, MAX_FRAMES_PER_PACKET, Mode, ParsedPacket, Toc, parse_packet,
+    Bandwidth, CeltFrameSize, MAX_FRAME_BYTES, MAX_FRAMES_PER_PACKET, Mode, ParsedPacket, Toc, encode_frame_length,
+    parse_packet, parse_self_delimited_packet,
 };
 
 /// Codec error returned for invalid arguments, malformed packets, unsupported modes, or undersized buffers.

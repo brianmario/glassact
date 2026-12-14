@@ -444,6 +444,8 @@ byte t/8, LSB first. Missing trailing bytes count as 0.
 | 17 | colorP3 | Display P3 wide color gamut (§3.2). With `pixfmt = 1`, 8-bit BGRA pixels are Display P3; with `pixfmt = 2`, 10-bit `RGB10A2` pixels are Display P3 |
 | 18 | color10Bit | 10-bit `PixelFormat.rgb10a2` (`pixfmt = 2`, `'l10r'`) lossless tiles and 10-bit HEVC (`Main10` / `P010`) video (§3.2, §4.6). Requires `colorP3` |
 | 19 | colorHDR | Display P3 PQ HDR/EDR (`CGColorSpace.displayP3_PQ`, ST 2084, 203-nit SDR white) over `pixfmt = 2` and HEVC Main10 PQ (§3.2, §4.6, §5). Requires `colorP3` and `color10Bit` |
+| 20 | audioOpus51 | Opus Multistream 5.1 surround, codec ID 2, RFC 7845 Mapping Family 1 (4 streams / 2 coupled: `(FL, FR)`, `(RL, RR)`, `FC`, `LFE`), 48 kHz, one 10 ms frame per packet |
+| 21 | audioOpus71 | Opus Multistream 7.1 surround, codec ID 3, RFC 7845 Mapping Family 1 (5 streams / 3 coupled: `(FL, FR)`, `(SL, SR)`, `(RL, RR)`, `FC`, `LFE`), 48 kHz, one 10 ms frame per packet |
 | 31 | displayList | the host lists its displays and shares the one the viewer picks (DISPLAY_LIST, DISPLAY_SELECT, §4.10). Only the host's bit matters. Bit 31 and types 0x60–0x62 are Duo Desktop's (github.com/Stratechery/duo-desktop), taken as its builds send them |
 
 **Color negotiation (`ColorMode`, `ColorPreference`).** Both peers compute the
@@ -458,9 +460,15 @@ and agents leave `requestedColorCaps = 0` and stay on sRGB 8-bit. Older peers
 ignore bits 17–19 and remain on `pixfmt = 1` sRGB 8-bit.
 
 Audio requires `systemAudio` and a common codec in the final HELLO and
-HELLO_OK. `audioCodecs` is the mask of known codec bits. Each codec has
-its own bit. The Host chooses in preference order and can switch within
-the intersection without another handshake. `HostShareServer.preferredAudioCodec`
+HELLO_OK. `audioCodecs` (`audioOpus | audioOpus51 | audioOpus71`) is the mask
+of known codec bits. Each codec has its own bit and datagram `codec` ID
+(`1` stereo, `2` 5.1, `3` 7.1). Interactive Viewers default to **Stereo**
+(`AudioChannelLayout.stereo`, advertising `audioOpus` only so surround bandwidth
+is strictly opt-in) and can opt in per host or globally to **5.1 Surround**
+(`audioOpus | audioOpus51`) or **7.1 Surround** (`audioOpus | audioOpus51 | audioOpus71`).
+The Host chooses the highest common codec in preference order (`7.1 > 5.1 > 2.0`)
+and can switch within the intersection (for example, stepping down to stereo on
+a new `generation`) without another handshake. `HostShareServer.preferredAudioCodec`
 can request a codec ID during a session. An unavailable ID leaves selection
 in Host preference order. Peers without a common codec continue silently.
 A geometry request alone never starts audio.
@@ -559,27 +567,40 @@ are excluded. Streams start with audio disabled. Only an adopted stream
 can enable it. `SystemAudioCapture` discards partial blocks when the source
 or destination changes, timestamps jump or the input format is invalid.
 
-Capture and playout share 48 kHz stereo Float32 PCM. An explicit
-`SystemAudioCodec` supplies the wire ID, capability bit, encoder and decoder factories, packet
-validator, byte limit, frames per packet and number of trailing packets.
-If either factory fails, that codec is unavailable. Capture and playout
-never select a fallback on their own.
+Capture and playout share 48 kHz Float32 PCM (2-channel stereo, 6-channel 5.1
+in Core Audio `MPEG_5_1_A` order `L, R, C, LFE, Ls, Rs`, or 8-channel 7.1 in
+Core Audio `MPEG_7_1_C` order `L, R, C, LFE, Ls, Rs, Rls, Rrs`). An explicit
+`SystemAudioCodec` supplies the wire ID, capability bit, channel count, default
+bitrate, encoder and decoder factories, packet validator, byte limit, frames
+per packet and number of trailing packets. If either factory fails, that codec
+is unavailable. Capture and playout never select a fallback on their own.
+ScreenCaptureKit capture (`SystemAudioCapture`) offers stereo only
+(`SystemAudioCodec.stereoSupported`).
 
 On its own serial queue, `SystemAudioEncoder` groups planar or interleaved
-PCM into blocks of the selected size. Opus is the first implementation.
-It encodes 480 frames per channel (10 ms) per packet at 96 kbit/s CVBR
-using Glass Act's in-house Rust CELT encoder (`rust/opus`,
-`RESTRICTED_LOWDELAY`, 2.5 ms lookahead) and decodes with Glass Act's in-house
-Rust Opus decoder (`RustOpusDecoder`, supporting full SILK + Hybrid + CELT +
-PLC for §12 compatibility with older Hosts, with zero AudioToolbox dependency).
-Silence gating uses hysteresis: capture wakes when
-either channel exceeds 1/4096 (-72.2 dBFS, ignoring 16-bit dither and app
+N-channel PCM into blocks of the selected size. Opus is the codec family:
+- **Stereo (`AudioCodec.opus`, ID 1):** 480 frames/ch (10 ms) at 96 kbit/s CVBR
+  via `RustOpusEncoder` (`rust/opus`, `RESTRICTED_LOWDELAY`, 2.5 ms lookahead),
+  decoded by `RustOpusDecoder` (full SILK + Hybrid + CELT + PLC for §12
+  compatibility with older Hosts, zero AudioToolbox dependency).
+- **5.1 & 7.1 Surround (`AudioCodec.opus51` ID 2, `AudioCodec.opus71` ID 3):**
+  480 frames/ch (10 ms) at 256 kbit/s (5.1) and 450 kbit/s (7.1) default CVBR
+  via `RustOpusMultistreamEncoder` / `RustOpusMultistreamDecoder` (RFC 7845
+  Mapping Family 1 with self-delimiting substreams `0..N-2` + regular final
+  substream, dedicated Narrowband LFE dynalloc coding on bands 0–1, and native
+  platform channel mappings so Core Audio, PipeWire, and WASAPI emit identical
+  wire streams without an extra swizzle). Both encoders expose live
+  `setBitrate(_:)` for future user-adjustable or adaptive audio bitrates without
+  wire changes (packets stay within the 1,190-byte `AudioDatagram` ceiling).
+
+Silence gating uses hysteresis across all channels: capture wakes when
+any channel exceeds 1/4096 (-72.2 dBFS, ignoring 16-bit dither and app
 noise floors) and holds while active above 1/8192 (-78.3 dBFS). Opus
 continues encoding for a 200 ms hangover (20 quiet blocks, which drains
-lookahead and shrinks under VBR to 3-byte silence frames after ~20 ms)
-so brief speech or music pauses stay continuous without resetting the
-codec, then resets and emits zero packets during sustained silence
-(INV-10). The screen trace recorder continues to store pixels only.
+lookahead and shrinks under VBR to 3-byte stereo / 15-byte 5.1 / 19-byte 7.1
+silence frames after ~20 ms) so brief speech or music pauses stay continuous
+without resetting the codec, then resets and emits zero packets during
+sustained silence (INV-10). The screen trace recorder continues to store pixels only.
 
 **When the Host captures.** The listener runs from launch (once the identity
 and Screen Recording are there) until the Host quits; there is no sharing
@@ -1750,14 +1771,18 @@ arrivals are discarded. A stall spanning eight packets (80 ms for Opus)
 or a jump beyond the window discards the backlog. Resetting a run also
 clears decoder history.
 
-The Opus decoder (`RustOpusDecoder` via `rust/opus`) accepts one 10 ms frame
-per packet across all RFC 6716 modes (SILK, Hybrid, and CELT;
-[RFC 6716 §3.1 and §3.2.2](https://www.rfc-editor.org/rfc/rfc6716.html#section-3.1)).
-A missing packet invokes in-house Opus loss concealment (SILK pitch/LPC + CNG
-or CELT pitch/LPC + comfort-noise PLC). After three consecutive losses,
-playback waits for fresh audio. `SystemAudioOutput` feeds an `AVAudioSourceNode`
-in `AVAudioEngine`
-from a fixed ring of at most three stereo blocks. Each render pulls the
+The Opus decoders (`RustOpusDecoder` for 2.0 and `RustOpusMultistreamDecoder`
+for 5.1/7.1 via `rust/opus`) accept one 10 ms frame per packet across all RFC
+6716 / RFC 7845 modes (SILK, Hybrid, and CELT;
+[RFC 6716 §3.1 and §3.2.2](https://www.rfc-editor.org/rfc/rfc6716.html#section-3.1),
+[RFC 7845 §5.1](https://www.rfc-editor.org/rfc/rfc7845.html#section-5.1)).
+A missing packet invokes in-house Opus loss concealment per substream (SILK
+pitch/LPC + CNG or CELT pitch/LPC + comfort-noise PLC). After three consecutive
+losses, playback waits for fresh audio. `SystemAudioOutput` feeds an
+`AVAudioSourceNode` in `AVAudioEngine` (`2ch`, `kAudioChannelLayoutTag_MPEG_5_1_A`,
+or `kAudioChannelLayoutTag_MPEG_7_1_C`, letting Core Audio route natively to
+multichannel/Spatial Audio hardware or downmix to stereo)
+from a fixed ring of at most three N-channel blocks. Each render pulls the
 requested frames and zero-fills any shortfall. Offline tests render through
 the mixer without a physical output device. A one-shot timer drives decode
 deadlines; after playout goes silent it keeps `AVAudioEngine` warm

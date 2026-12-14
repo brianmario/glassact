@@ -894,12 +894,14 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         let displaySupportsEDR = (screen?.maximumPotentialExtendedDynamicRangeColorComponentValue ?? 1.0) > 1.0
         let requestedColorCaps = colorPref.requestedCaps(displaySupportsP3: displaySupportsP3,
                                                          displaySupportsEDR: displaySupportsEDR)
+        let audioLayout = AudioChannelLayout(rawValue: sessionSettings.audioChannelLayout) ?? .stereo
         let controller = ViewerController(host: host, port: port, fingerprint: fingerprint,
                                           identity: viewerIdentity, cursorMetadata: cursorMetadata,
                                           videoDecoders: .glassAct(av1: sessionSettings.videoAV1),
                                           maximumFramesPerSecond: screen?.maximumFramesPerSecond ?? 60,
                                           // The Host is still sharing a display while the picker opens.
                                           systemAudio: model.shareMode != .window,
+                                          audioChannelLayout: audioLayout,
                                           requestedColorCaps: requestedColorCaps)
         controller.pasteboard = MacPasteboard()
         controller.onStatus = { text in
@@ -2170,7 +2172,9 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         let saved = model.noteConnected(fingerprint: activeHostFingerprint,
                                         hostSupportsAV1: controller.hostSupportsAV1(),
                                         hostSupports10Bit: controller.hostSupports10Bit(),
-                                        hostSupportsHDR: controller.hostSupportsHDR())
+                                        hostSupportsHDR: controller.hostSupportsHDR(),
+                                        hostSupportsSurround51: controller.hostSupportsSurround51(),
+                                        hostSupportsSurround71: controller.hostSupportsSurround71())
         if let saved {
             sessionName = saved.name
             if !sharedWindow { window.title = saved.name }

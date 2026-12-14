@@ -462,6 +462,7 @@ private struct SavedHostCard: View {
     private var settingBadges: some View {
         let s = item.host.settings
         let colorPref = ColorPreference(rawValue: s.colorPreference) ?? .automatic
+        let audioPref = AudioChannelLayout(rawValue: s.audioChannelLayout) ?? .stereo
         HStack(spacing: 4) {
             if s.shareMode == 1 {
                 MicroBadge(text: "Window")
@@ -473,6 +474,11 @@ private struct SavedHostCard: View {
             }
             if s.videoAV1 && colorPref == .automatic && item.host.hostSupportsAV1 != false {
                 MicroBadge(text: "AV1")
+            }
+            if audioPref == .surround71 && item.host.hostSupportsSurround71 != false {
+                MicroBadge(text: "7.1")
+            } else if audioPref == .surround51 && item.host.hostSupportsSurround51 != false {
+                MicroBadge(text: "5.1")
             }
             if s.sendSystemShortcuts {
                 MicroBadge(text: "⌘")
@@ -548,6 +554,14 @@ private struct SavedHostCard: View {
         case .tenBit: item.host.hostSupports10Bit == false ? "10-bit (host offered 8-bit)" : "10-bit"
         case .hdr: item.host.hostSupportsHDR == false ? "HDR (host offered SDR)" : "HDR"
         }
+        let audioPref = AudioChannelLayout(rawValue: s.audioChannelLayout) ?? .stereo
+        let audioLabel: String? = switch audioPref {
+        case .stereo: nil
+        case .surround51:
+            item.host.hostSupportsSurround51 == false ? "5.1 (host offered stereo)" : "5.1"
+        case .surround71:
+            item.host.hostSupportsSurround71 == false ? "7.1 (host offered stereo)" : "7.1"
+        }
         var lines = ["\(item.displayName) — \(item.effectiveEndpoint.displayAddress)"]
         if item.host.knownAddresses.count > 1 {
             let others = item.host.knownAddresses
@@ -555,7 +569,7 @@ private struct SavedHostCard: View {
                 .map(\.displayAddress)
             if !others.isEmpty { lines.append("Also seen at: \(others.joined(separator: ", "))") }
         }
-        let parts = [mode, codec, colorLabel, s.sendSystemShortcuts ? "System Shortcuts" : nil].compactMap { $0 }
+        let parts = [mode, codec, colorLabel, audioLabel, s.sendSystemShortcuts ? "System Shortcuts" : nil].compactMap { $0 }
         lines.append(parts.joined(separator: " · "))
         return lines.joined(separator: "\n")
     }
@@ -723,6 +737,7 @@ private struct NewConnectionSheet: View {
         return settings.qualityFloor != d.qualityFloor
             || settings.motionPreference != d.motionPreference
             || settings.colorPreference != d.colorPreference
+            || settings.audioChannelLayout != d.audioChannelLayout
             || settings.videoAV1 != d.videoAV1
             || settings.fullScreenReshapesHost != d.fullScreenReshapesHost
             || settings.sendSystemShortcuts != d.sendSystemShortcuts
@@ -969,7 +984,9 @@ private struct HostEditorSheet: View {
                     ConnectionOverridesFields(settings: $settings, permissions: permissions,
                                               hostSupportsAV1: original.hostSupportsAV1,
                                               hostSupports10Bit: original.hostSupports10Bit,
-                                              hostSupportsHDR: original.hostSupportsHDR)
+                                              hostSupportsHDR: original.hostSupportsHDR,
+                                              hostSupportsSurround51: original.hostSupportsSurround51,
+                                              hostSupportsSurround71: original.hostSupportsSurround71)
                 } header: {
                     Text("Picture & Keyboard")
                 } footer: {
@@ -1025,6 +1042,8 @@ private struct ConnectionOverridesFields: View {
     var hostSupportsAV1: Bool? = nil
     var hostSupports10Bit: Bool? = nil
     var hostSupportsHDR: Bool? = nil
+    var hostSupportsSurround51: Bool? = nil
+    var hostSupportsSurround71: Bool? = nil
 
     var body: some View {
         Picker("When the network is slow", selection: $settings.qualityFloor) {
@@ -1061,6 +1080,20 @@ private struct ConnectionOverridesFields: View {
                 .foregroundStyle(.secondary)
         } else if settings.videoAV1 && hostSupportsAV1 == false {
             Text("This host offered HEVC only on the last connection.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+        Picker("Audio channels", selection: $settings.audioChannelLayout) {
+            ForEach(AudioChannelLayout.allCases) { option in
+                Text(option.title).tag(option.rawValue)
+            }
+        }
+        if settings.audioChannelLayout == AudioChannelLayout.surround51.rawValue && hostSupportsSurround51 == false {
+            Text("This host did not offer 5.1 surround audio on the last connection.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        } else if settings.audioChannelLayout == AudioChannelLayout.surround71.rawValue && hostSupportsSurround71 == false {
+            Text("This host did not offer 7.1 surround audio on the last connection.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }

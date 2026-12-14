@@ -27,7 +27,7 @@ final class SystemAudioCapture: NSObject, SCStreamOutput, @unchecked Sendable {
         scope.liveTransportID == id && scope.captureActive && scope.singleWindowID == 0 && !locked && !offScreen
     }
 
-    init?(codecs: [SystemAudioCodec] = SystemAudioCodec.supported) {
+    init?(codecs: [SystemAudioCodec] = SystemAudioCodec.stereoSupported) {
         choices = codecs.compactMap { codec in
             SystemAudioEncoder(codec: codec).map { (codec, $0) }
         }
