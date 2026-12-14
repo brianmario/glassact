@@ -111,6 +111,8 @@ public final class HostShareServer: @unchecked Sendable {
         public var pasteboard: (any HostPasteboard)?
         /// Optional custom unlock HID sink (defaults to `CGEventUnlockSink`).
         public var unlockSink: (any HostUnlockSink)?
+        /// Optional injected virtual audio controller for deterministic tests.
+        package var virtualAudioController: VirtualAudioSessionController?
 
         public init(
             videoEncoders: HostVideoEncoderSuite = .hevcOnly(),
@@ -265,8 +267,10 @@ public final class HostShareServer: @unchecked Sendable {
         set { lockStateLock.withLock { _hdrDisplayAvailable = newValue } }
     }
     private let audioCapture: SystemAudioCapture?
+    private let virtualAudio: VirtualAudioSessionController?
     private var audioCodecs: UInt32 = 0
     private var sendingAudio: UInt32 = 0
+    private var surroundFallbackToStereoForSession = false
     private var audioEpoch: UInt64 = 0 // lockStateLock, also read from the audio queue
 
     /// Main thread. Negotiate capability up front so a local change can
@@ -369,8 +373,12 @@ public final class HostShareServer: @unchecked Sendable {
         listenerFactory: @escaping () throws -> any HostSessionListener
     ) {
         self.options = options
-        audioCapture = options.startCaptureOnConnect && options.capabilities.contains([.systemAudio, .screenLockObservation])
-            ? SystemAudioCapture() : nil
+        let audioEnabled = options.startCaptureOnConnect
+            && options.capabilities.contains([.systemAudio, .screenLockObservation])
+        audioCapture = audioEnabled ? SystemAudioCapture(codecs: SystemAudioCodec.supported) : nil
+        virtualAudio = audioCapture != nil
+            ? (options.virtualAudioController ?? VirtualAudioSessionController(dataDirectory: options.dataDirectory))
+            : nil
         self.listenerFactory = listenerFactory
         self.lockOnDisconnect = options.lockOnDisconnect
         self.rateLimit = options.rateLimit
@@ -515,13 +523,62 @@ public final class HostShareServer: @unchecked Sendable {
         if options.startCaptureOnConnect {
             capture.checkHealth()
         }
+        _ = virtualAudio?.refreshDriverAvailability()
+    }
+
+    /// Main thread. Called at Host startup to restore any default output device
+    /// stranded on `GlassActAudio.driver` by a prior crash or `SIGKILL`.
+    public func recoverInterruptedAudioOutput() {
+        let result: AudioOutputRestoreResult
+        if let virtualAudio {
+            result = virtualAudio.recoverOnLaunch()
+        } else {
+            let store = VirtualAudioOutputStore(dataDirectory: options.dataDirectory)
+            result = store.recoverOnLaunch(
+                hal: SystemVirtualAudioHAL(),
+                driverBundleID: VirtualAudioDriverConstants.driverBundleID()
+            )
+        }
+        switch result {
+        case .nothingToRestore:
+            break
+        case .restored(let uid):
+            emitStatus("restored audio output after unexpected exit (\(uid))")
+        case .restoredFallback(let uid):
+            emitStatus("restored fallback audio output after unexpected exit (\(uid))")
+        case .alreadyOnPhysicalDevice:
+            emitStatus("cleared Glass Act Audio virtual device after unexpected exit")
+        case .clearedWithoutFallback:
+            emitStatus("hid Glass Act Audio virtual device after unexpected exit")
+        }
+    }
+
+    /// Re-checks Core Audio HAL for `GlassActAudio.driver` so subsequent sessions
+    /// advertise (or withhold) 5.1 / 7.1 surround capabilities immediately.
+    @discardableResult
+    public func refreshVirtualAudioDriverAvailability() -> Bool {
+        virtualAudio?.refreshDriverAvailability() ?? VirtualAudioDriverInstaller.isDriverLoaded()
+    }
+
+    /// Lock-free snapshot of whether `GlassActAudio.driver` is loaded in `coreaudiod`.
+    public var isVirtualAudioDriverLoaded: Bool {
+        virtualAudio?.isDriverAvailable ?? false
+    }
+
+    /// Stops any active virtual audio tap and restores the user's speakers before
+    /// installing, updating, or uninstalling `GlassActAudio.driver`.
+    public func stopVirtualAudioForDriverChange() {
+        setAudioCodecs(0)
+        virtualAudio?.stopSync()
     }
 
     /// Main thread. Stops capture, any active session, and the listener.
     public func stop() {
         isRunning = false
         isListening = false
+        surroundFallbackToStereoForSession = false
         setAudioCodecs(0)
+        virtualAudio?.stopSync()
         pendingCaptureStop?.cancel()
         pendingCaptureStop = nil
         phase = .stopped
@@ -579,6 +636,7 @@ public final class HostShareServer: @unchecked Sendable {
         guard let targetTransport = transport else { return }
         let tid = ObjectIdentifier(targetTransport)
         disconnectingTransportID = tid
+        surroundFallbackToStereoForSession = false
         setAudioCodecs(0)
         if disconnectingMeta?.id != tid {
             disconnectingMeta = (tid, agentAccess.isSessionAgent(for: tid),
@@ -1192,6 +1250,19 @@ public final class HostShareServer: @unchecked Sendable {
         refreshSystemAudio()
     }
 
+    /// Thread-safe: `encodeQueue` reads this in `makeEngine`. Offers stereo
+    /// (`audioOpus`) unconditionally when system audio is enabled, and adds
+    /// discrete 5.1 / 7.1 (`audioOpus51 | audioOpus71`) only when `GlassActAudio.driver`
+    /// is loaded in `coreaudiod`.
+    package func advertisedAudioCapabilities() -> UInt32 {
+        guard let audioCapture else { return 0 }
+        let all = audioCapture.capabilities
+        if virtualAudio?.isDriverAvailable == true {
+            return all
+        }
+        return all & ~WireCaps.audioSurroundCodecs
+    }
+
     /// Main thread. Revoke the old sink immediately, even if a previous
     /// stream still has samples queued or SCK is updating its configuration.
     private func refreshSystemAudio() {
@@ -1203,7 +1274,11 @@ public final class HostShareServer: @unchecked Sendable {
                     captureScope.snapshot(), for: ObjectIdentifier(transport),
                     locked: isScreenLockedNow, offScreen: isSessionOffScreenNow)
             } == true
-        let codec = SystemAudioCodec.select(allowed: permitted ? audioCodecs : 0, preferred: preferredAudioCodec)
+        var allowed = permitted ? audioCodecs : 0
+        if surroundFallbackToStereoForSession {
+            allowed &= ~WireCaps.audioSurroundCodecs
+        }
+        let codec = SystemAudioCodec.select(allowed: allowed, preferred: preferredAudioCodec)
         let selected = codec?.capability ?? 0
         guard sendingAudio != selected else { return }
         sendingAudio = selected
@@ -1211,7 +1286,7 @@ public final class HostShareServer: @unchecked Sendable {
             audioEpoch &+= 1
             return audioEpoch
         }
-        if selected != 0, let target {
+        if selected != 0, let codec, let target {
             let id = ObjectIdentifier(target)
             audioCapture.setSink(codecs: selected) { [weak self, weak target] data in
                 guard let self, let target, data.count <= target.maxDatagramSize else { return }
@@ -1222,10 +1297,31 @@ public final class HostShareServer: @unchecked Sendable {
                 }) else { return }
                 target.sendAudioDatagram(data)
             }
+            if codec.channels > 2, let virtualAudio {
+                capture.setSystemAudio(false)
+                virtualAudio.startSurround(channels: codec.channels, audioCapture: audioCapture) { [weak self] error in
+                    DispatchQueue.main.async {
+                        guard let self else { return }
+                        let stillCurrent = self.lockStateLock.withLock { self.audioEpoch == epoch }
+                        guard stillCurrent else { return }
+                        let canFallbackStereo = (self.audioCodecs & WireCaps.audioOpus) != 0
+                        self.emitStatus(
+                            "surround audio unavailable (\(error.summary))"
+                                + (canFallbackStereo ? " — falling back to stereo" : "")
+                        )
+                        self.surroundFallbackToStereoForSession = true
+                        self.refreshSystemAudio()
+                    }
+                }
+            } else {
+                virtualAudio?.stop(wait: false)
+                capture.setSystemAudio(true)
+            }
         } else {
             audioCapture.setSink(codecs: 0, nil)
+            capture.setSystemAudio(false)
+            virtualAudio?.stop(wait: false)
         }
-        capture.setSystemAudio(selected != 0)
     }
 
     private func applyCaptureSettings(_ engine: HostEngine, transport: (any HostSessionTransport)?) {
@@ -1621,7 +1717,7 @@ public final class HostShareServer: @unchecked Sendable {
             | (options.capabilities.contains(.displayChoice) ? WireCaps.displayList : 0)
             | ((options.capabilities.contains(.resize) && VirtualDisplay.isAvailable) ? WireCaps.virtualDisplay : 0)
         if !agentAccess.isSessionAgent(for: ObjectIdentifier(transport)) {
-            engine.extraHelloCaps |= audioCapture?.capabilities ?? 0
+            engine.extraHelloCaps |= advertisedAudioCapabilities()
         }
         engine.rateLimit = rateLimit
         if !encoders.videoEnabled {
@@ -2216,6 +2312,7 @@ public final class HostShareServer: @unchecked Sendable {
     }
 
     private func endSession() {
+        surroundFallbackToStereoForSession = false
         setAudioCodecs(0)
         // Capture can stay warm between viewers. Don't leak 120 Hz or
         // the old viewer's pause into the next connection.

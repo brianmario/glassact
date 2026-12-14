@@ -69,6 +69,32 @@ final class SystemAudioCapture: NSObject, SCStreamOutput, @unchecked Sendable {
         if type == .audio { receive(sampleBuffer, from: ObjectIdentifier(stream)) }
     }
 
+    /// Confined to queue. Ingests packed N-channel interleaved 48 kHz Float32 PCM
+    /// drained from Core Audio Process Tap's lock-free SPSC ring buffer (INV-7).
+    func receiveInterleavedPCM(
+        _ samples: UnsafeBufferPointer<Float>,
+        channels: Int,
+        discontinuity: Bool,
+        from stream: ObjectIdentifier
+    ) {
+        guard source == stream, let current, let sink else { return }
+        guard current.codec.channels == channels else {
+            reset()
+            return
+        }
+        if discontinuity {
+            reset()
+        }
+        guard !samples.isEmpty else { return }
+        guard samples.count.isMultiple(of: channels) else {
+            reset()
+            return
+        }
+        current.encoder.pushInterleaved(samples) { bytes, first in
+            if let data = packetizer.packet(bytes, codec: current.codec, first: first) { sink(data) }
+        }
+    }
+
     /// Confined to queue. Both planar and interleaved Float32 occur in
     /// audio buffers. Borrow each plane only for the duration of this call.
     func receive(_ sample: CMSampleBuffer, from stream: ObjectIdentifier) {

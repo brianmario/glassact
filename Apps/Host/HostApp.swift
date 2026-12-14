@@ -72,6 +72,7 @@ final class HostAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NS
     private var uninstallHosting: NSHostingController<UninstallView>?
     private var uninstallRefitPending = false
     private var isUninstalling = false
+    private var isUpdatingAudioDriver = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
@@ -85,6 +86,7 @@ final class HostAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NS
             DispatchQueue.main.async { self?.statusLine = text }
         }
         controller.recoverInterruptedTraces()
+        controller.recoverInterruptedAudioOutput()
         controller.onPhase = { [weak self] _ in
             MainActor.assumeIsolated {
                 self?.phaseChanged()
@@ -437,11 +439,7 @@ final class HostAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NS
 
         menu.addItem(.sectionHeader(title: "Options"))
         menu.addItem(bandwidthItem())
-        let audio = item("Share System Audio", symbol: "speaker.wave.2",
-                         action: #selector(toggleSystemAudio))
-        audio.state = controller.sharesSystemAudio ? .on : .off
-        audio.toolTip = "Share sound from apps on this Mac while sharing a full display. The microphone stays off."
-        menu.addItem(audio)
+        menu.addItem(systemAudioItem())
         let lock = item("Lock Screen When Viewer Leaves", symbol: "lock",
                         action: #selector(toggleLockOnDisconnect))
         lock.state = controller.lockOnDisconnect ? .on : .off
@@ -494,6 +492,121 @@ final class HostAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NS
         }
         item.subtitle = subtitle
         return item
+    }
+
+    private func systemAudioItem() -> NSMenuItem {
+        let sharing = controller.sharesSystemAudio
+        let driverStatus = controller.virtualAudioDriverStatus()
+        let summary: String = switch (sharing, driverStatus) {
+        case (false, _): "Off"
+        case (true, .ready): "On · Stereo & 5.1 / 7.1 Surround"
+        case (true, .updateAvailable): "On · Driver Update Available"
+        case (true, _): "On · Stereo"
+        }
+        let holder = item("System Audio", symbol: "speaker.wave.2", action: nil, subtitle: summary)
+        let sub = NSMenu()
+        sub.autoenablesItems = false
+
+        let share = item("Share System Audio", symbol: nil, action: #selector(toggleSystemAudio),
+                         subtitle: "Share sound from apps on this Mac while sharing a full display. The microphone stays off.")
+        share.state = sharing ? .on : .off
+        sub.addItem(share)
+
+        sub.addItem(.separator())
+        sub.addItem(.sectionHeader(title: "Surround Sound (5.1 / 7.1)"))
+
+        let busyOrConnected = isUpdatingAudioDriver || controller.hasViewer
+        let disabledReason: String? = isUpdatingAudioDriver
+            ? "Updating audio driver…"
+            : (controller.hasViewer ? "Disconnect the viewer before changing the audio driver" : nil)
+
+        switch driverStatus {
+        case .notBundled:
+            let note = NSMenuItem(title: "Surround Audio Driver Unavailable", action: nil, keyEquivalent: "")
+            note.subtitle = "Not embedded in this build"
+            note.isEnabled = false
+            sub.addItem(note)
+
+        case .notInstalled:
+            let install = item(
+                "Install Surround Audio Driver…",
+                symbol: "arrow.down.circle",
+                action: #selector(installSurroundAudioDriver),
+                subtitle: disabledReason ?? "Output-only virtual speaker for discrete 5.1 and 7.1 sound (no microphone)"
+            )
+            install.isEnabled = !busyOrConnected
+            sub.addItem(install)
+
+        case .installedNotLoaded(let version):
+            let reload = item(
+                "Reload Surround Audio Driver…",
+                symbol: "arrow.clockwise.circle",
+                action: #selector(installSurroundAudioDriver),
+                subtitle: disabledReason ?? "Version \(version) is on disk but not loaded by macOS yet"
+            )
+            reload.isEnabled = !busyOrConnected
+            sub.addItem(reload)
+
+            let uninstall = item(
+                "Uninstall Surround Audio Driver…",
+                symbol: "trash",
+                action: #selector(uninstallSurroundAudioDriver),
+                subtitle: disabledReason ?? "Removes /Library/Audio/Plug-Ins/HAL/GlassActAudio.driver"
+            )
+            uninstall.isEnabled = !busyOrConnected
+            sub.addItem(uninstall)
+
+        case .updateAvailable(let installed, let bundled):
+            let update = item(
+                "Update Surround Audio Driver…",
+                symbol: "arrow.triangle.2.circlepath.circle",
+                action: #selector(installSurroundAudioDriver),
+                subtitle: disabledReason ?? "Installed \(installed) → \(bundled)"
+            )
+            update.isEnabled = !busyOrConnected
+            sub.addItem(update)
+
+            let uninstall = item(
+                "Uninstall Surround Audio Driver…",
+                symbol: "trash",
+                action: #selector(uninstallSurroundAudioDriver),
+                subtitle: disabledReason ?? "Removes /Library/Audio/Plug-Ins/HAL/GlassActAudio.driver"
+            )
+            uninstall.isEnabled = !busyOrConnected
+            sub.addItem(uninstall)
+
+        case .ready(let version):
+            let statusRow = item(
+                "Surround Audio Driver Installed",
+                symbol: "checkmark.circle.fill",
+                tint: .systemGreen,
+                action: nil,
+                subtitle: "Version \(version) · Output-only (no microphone)"
+            )
+            statusRow.isEnabled = false
+            sub.addItem(statusRow)
+
+            let uninstall = item(
+                "Uninstall Surround Audio Driver…",
+                symbol: "trash",
+                action: #selector(uninstallSurroundAudioDriver),
+                subtitle: disabledReason ?? "Removes /Library/Audio/Plug-Ins/HAL/GlassActAudio.driver"
+            )
+            uninstall.isEnabled = !busyOrConnected
+            sub.addItem(uninstall)
+        }
+
+        sub.addItem(.separator())
+        let note = NSMenuItem(
+            title: "Stereo needs no driver. Surround activates only when requested and restores your speakers afterward.",
+            action: nil,
+            keyEquivalent: ""
+        )
+        note.isEnabled = false
+        sub.addItem(note)
+
+        holder.submenu = sub
+        return holder
     }
 
     private func bandwidthItem() -> NSMenuItem {
@@ -713,6 +826,61 @@ final class HostAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NS
         controller.sharesSystemAudio.toggle()
     }
 
+    @objc private func installSurroundAudioDriver() {
+        guard !isUpdatingAudioDriver, !controller.hasViewer else { return }
+        isUpdatingAudioDriver = true
+        let delegate = self
+        controller.installSurroundAudioDriver { result in
+            delegate.isUpdatingAudioDriver = false
+            switch result {
+            case .success(.ready), .success(.updateAvailable),
+                 .success(.notInstalled), .success(.notBundled):
+                break
+            case .success(.installedNotLoaded):
+                delegate.showAudioDriverAlert(
+                    title: "Surround Audio Driver Installed",
+                    message: "GlassActAudio.driver was copied into /Library/Audio/Plug-Ins/HAL, "
+                        + "but macOS hasn’t finished loading it yet. Try Reload Surround Audio Driver or restart this Mac."
+                )
+            case .failure(.cancelled):
+                break
+            case .failure(let error):
+                delegate.showAudioDriverAlert(
+                    title: "Couldn’t Install Surround Audio Driver",
+                    message: error.localizedDescription
+                )
+            }
+        }
+    }
+
+    @objc private func uninstallSurroundAudioDriver() {
+        guard !isUpdatingAudioDriver, !controller.hasViewer else { return }
+        isUpdatingAudioDriver = true
+        let delegate = self
+        controller.uninstallSurroundAudioDriver { result in
+            delegate.isUpdatingAudioDriver = false
+            switch result {
+            case .success, .failure(.cancelled):
+                break
+            case .failure(let error):
+                delegate.showAudioDriverAlert(
+                    title: "Couldn’t Uninstall Surround Audio Driver",
+                    message: error.localizedDescription
+                )
+            }
+        }
+    }
+
+    private func showAudioDriverAlert(title: String, message: String) {
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = title
+        alert.informativeText = message
+        alert.addButton(withTitle: "OK")
+        NSApp.activate()
+        alert.runModal()
+    }
+
     @objc private func toggleLockOnDisconnect() {
         controller.lockOnDisconnect.toggle()
     }
@@ -766,22 +934,31 @@ final class HostAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NS
         } else {
             nil
         }
+        var uninstallItems: [UninstallConfig.Item] = [
+            .init(symbol: "key.fill", tint: .orange, title: "Keychain Identity",
+                  detail: "This Mac’s host key in the keychain. If you reinstall later, viewers will see a new key."),
+            .init(symbol: "folder.fill", tint: .blue, title: "Host Data & Logs",
+                  detail: "Approved viewers, agent activity log, recorded traces, uploaded viewer logs, and crash reports. Your glassact CLI files are kept."),
+            .init(symbol: "gearshape.fill", tint: .gray, title: "Preferences & Login Item",
+                  detail: "Glass Act Host settings and its Open at Login entry."),
+        ]
+        if controller.virtualAudioDriverStatus().isInstalledOnDisk {
+            uninstallItems.append(
+                .init(symbol: "speaker.wave.3.fill", tint: .purple, title: "Surround Audio Driver",
+                      detail: "Removes /Library/Audio/Plug-Ins/HAL/GlassActAudio.driver and reloads macOS audio (prompts for admin permission).")
+            )
+        }
+        uninstallItems.append(
+            .init(symbol: "trash.fill", tint: .red, title: "Glass Act Host.app",
+                  detail: "Moved to the Trash.")
+        )
         let config = UninstallConfig(
             appName: "Glass Act Host",
             subtitle: "Removes Glass Act Host’s key, data, preferences, and login item, and moves the app to the Trash.",
             activeSessionWarning: controller.hasViewer
                 ? "A viewer is currently connected and will be disconnected."
                 : nil,
-            items: [
-                .init(symbol: "key.fill", tint: .orange, title: "Keychain Identity",
-                      detail: "This Mac’s host key in the keychain. If you reinstall later, viewers will see a new key."),
-                .init(symbol: "folder.fill", tint: .blue, title: "Host Data & Logs",
-                      detail: "Approved viewers, agent activity log, recorded traces, uploaded viewer logs, and crash reports. Your glassact CLI files are kept."),
-                .init(symbol: "gearshape.fill", tint: .gray, title: "Preferences & Login Item",
-                      detail: "Glass Act Host settings and its Open at Login entry."),
-                .init(symbol: "trash.fill", tint: .red, title: "Glass Act Host.app",
-                      detail: "Moved to the Trash."),
-            ],
+            items: uninstallItems,
             privacyDetail: "macOS doesn’t let apps remove their own privacy permissions. Remove Glass Act Host from "
                 + "\(HostPermissions.PaneName.screenRecording) and \(UninstallConfig.deviceControlPaneName) in System Settings.",
             privacyActions: [
@@ -844,25 +1021,38 @@ final class HostAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NS
         approvalsWindow?.close()
         crashNoticeWindow?.close()
 
-        Uninstaller.removeKeychainIdentity(name: "identity")
-        _ = Uninstaller.removeHostData()
-        OpenAtLogin.unregisterIfNeeded()
-        Uninstaller.removePreferences()
-
+        let removeDriver = controller.virtualAudioDriverStatus().isInstalledOnDisk
         let bundleURL = Bundle.main.bundleURL
-        NSWorkspace.shared.recycle([bundleURL]) { _, error in
-            Task { @MainActor in
-                if openPrivacy {
-                    UninstallView.openPrivacyPane(privacyAnchor)
-                }
-                if error == nil {
-                    finish(true)
-                    NSApp.terminate(nil)
-                } else {
-                    NSWorkspace.shared.activateFileViewerSelecting([bundleURL])
-                    finish(false)
+        let finishRecycle: @MainActor () -> Void = {
+            Uninstaller.removeKeychainIdentity(name: "identity")
+            _ = Uninstaller.removeHostData()
+            OpenAtLogin.unregisterIfNeeded()
+            Uninstaller.removePreferences()
+
+            NSWorkspace.shared.recycle([bundleURL]) { _, error in
+                Task { @MainActor in
+                    if openPrivacy {
+                        UninstallView.openPrivacyPane(privacyAnchor)
+                    }
+                    if error == nil {
+                        finish(true)
+                        NSApp.terminate(nil)
+                    } else {
+                        NSWorkspace.shared.activateFileViewerSelecting([bundleURL])
+                        finish(false)
+                    }
                 }
             }
+        }
+        if removeDriver {
+            DispatchQueue.global(qos: .userInitiated).async {
+                _ = VirtualAudioDriverInstaller.uninstall(hostBundleURL: bundleURL)
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated { finishRecycle() }
+                }
+            }
+        } else {
+            finishRecycle()
         }
     }
 }

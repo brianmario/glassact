@@ -28,6 +28,7 @@ import GlassActTransport
             try touch(data.appendingPathComponent("agent-audit.log.1"))
             try touch(data.appendingPathComponent("identity.p12"))
             try touch(data.appendingPathComponent(".identity-1234.p12"))
+            try touch(data.appendingPathComponent("saved-audio-output.json"))
             try touch(data.appendingPathComponent("traces/sample.scap"))
             try touch(logs.appendingPathComponent("from-viewer/viewer.log"))
             try touch(logs.appendingPathComponent("CrashReports/host-crash-20261101-120000-abcdef.json"))
@@ -56,6 +57,7 @@ import GlassActTransport
             #expect(!FileManager.default.fileExists(atPath: data.appendingPathComponent("agent-audit.log.1").path))
             #expect(!FileManager.default.fileExists(atPath: data.appendingPathComponent("identity.p12").path))
             #expect(!FileManager.default.fileExists(atPath: data.appendingPathComponent(".identity-1234.p12").path))
+            #expect(!FileManager.default.fileExists(atPath: data.appendingPathComponent("saved-audio-output.json").path))
             #expect(!FileManager.default.fileExists(atPath: data.appendingPathComponent("traces").path))
             #expect(!FileManager.default.fileExists(atPath: logs.path))
 

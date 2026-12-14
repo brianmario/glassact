@@ -574,8 +574,39 @@ Core Audio `MPEG_7_1_C` order `L, R, C, LFE, Ls, Rs, Rls, Rrs`). An explicit
 bitrate, encoder and decoder factories, packet validator, byte limit, frames
 per packet and number of trailing packets. If either factory fails, that codec
 is unavailable. Capture and playout never select a fallback on their own.
-ScreenCaptureKit capture (`SystemAudioCapture`) offers stereo only
-(`SystemAudioCodec.stereoSupported`).
+
+Host audio capture has two paths:
+- **Zero-install Stereo (default):** ScreenCaptureKit (`SystemAudioCapture`)
+  captures 48 kHz stereo directly with no driver install and without switching
+  the Mac's speakers. When `GlassActAudio.driver` is not installed (or when the
+  Viewer negotiates Stereo, which is the Viewer's default), the Host uses this
+  path exclusively.
+- **Discrete 5.1 / 7.1 Surround (opt-in):** An optional universal (`arm64` +
+  `x86_64`) pure-C `AudioServerPlugIn` (`GlassActAudio.driver`, embedded under
+  `Contents/Library/Audio/Plug-Ins/HAL/` inside `Glass Act Host.app` and
+  installed into `/Library/Audio/Plug-Ins/HAL/GlassActAudio.driver` from the
+  Host menu's **System Audio** submenu). The plug-in is **strictly output-only**
+  (zero input streams, `CanBeDefaultDevice(input) == 0`) so macOS never creates
+  a fake microphone and never prompts for Microphone permission, and stays
+  **hidden by default** (`kAudioPlugInPropertyDeviceList` empty) on `coreaudiod`
+  startup. Only when `GlassActAudio.driver` is loaded in `coreaudiod` does
+  `HostShareServer` advertise `WireCaps.audioOpus51 | WireCaps.audioOpus71` in
+  `HELLO`. When a Viewer negotiates 5.1 or 7.1, `VirtualAudioSessionController`
+  atomically persists the Mac's current physical default output device UID to
+  `saved-audio-output.json` (`VirtualAudioOutputStore`), publishes
+  `GlassActAudio.driver` in `MPEG_5_1_A` or `MPEG_7_1_C` layout via its custom
+  HAL property (`'gacg'`), switches macOS's default output device, and captures
+  discrete multichannel PCM via **Core Audio Process Tap**
+  (`AudioHardwareCreateProcessTap` + `CATapDescription(excludingProcesses:deviceUID:stream:)`
+  with `NSAudioCaptureUsageDescription`) through a lock-free SPSC ring buffer
+  (`AudioPCMRingBuffer`, zero real-time allocations, INV-7) into
+  `SystemAudioCapture`. If Process Tap startup fails (for example, System Audio
+  Recording permission denied), the Host immediately restores the Mac's speakers,
+  hides the virtual device, and falls back to ScreenCaptureKit stereo if
+  `WireCaps.audioOpus` was negotiated. On disconnect, pause, lock, single-window,
+  Host quit, or startup after a crash (`recoverInterruptedAudioOutput`), the Host
+  restores the saved physical output device (leaving any manual user speaker
+  change intact) and hides `GlassActAudio.driver`.
 
 On its own serial queue, `SystemAudioEncoder` groups planar or interleaved
 N-channel PCM into blocks of the selected size. Opus is the codec family:
@@ -2094,11 +2125,16 @@ Sources/
   GlassActShare/           sharing: HostShareServer (embeddable capability-driven Host server),
                            HostFramePipeline (§8.8 encodeQueue drain, static ticks, telemetry, .scap),
                            ScreenCapture (lifecycle, recovery), SCK backend, latest slot,
+                           SystemAudioCapture, VirtualAudioDriver (HAL + installer),
+                           VirtualAudioOutputStore (crash-safe speaker restore), AudioPCMRingBuffer,
+                           ProcessTapAudioCapture (Core Audio Process Tap surround),
                            VirtualDisplay, CaptureScopeState, ConsoleSession, DisplayAwakeAssertion,
                            NearbyAdvertiser/HostSystemInfo, AgentAudit, ChangeHotspots,
                            HostInputInjector, HostClipboardBridge, HostCursorPosition/ImageTracker,
                            AgentAccess, UITreeBuilder, TextFocusWatch, HostRemoteUnlock,
                            HostImageEncoder, HostDisplayController, HostWindowController
+  GlassActAudioDriverC/    pure-C output-only Core Audio AudioServerPlugIn (`GlassActAudio.driver`,
+                           built by Xcode for Host.app and linked only by ShareTests)
   GlassActSync/ …SyncC/    Mutex and Atomic for the macOS 14.4 floor (Synchronization's are 15+)
   AV1Core/ AV1Encoder/     the AV1 code's C API and the kernels' shared headers; implemented by
                            rust/av1 (linked via rust/native → .build/rust/libglassact_rust.a)
@@ -2124,6 +2160,7 @@ scripts/vendor-libaom      re-vendors libaom from a checkout
 Apps/GlassActApps.xcodeproj
   Host/                    thin menu-bar shell over HostShareServer + XPCHostListener: approvals, sign-in, picker, setup, settings
   HostNetworkService/      sandboxed XPC service (`Contents/XPCServices/HostNetworkService.xpc`, #35): links only GlassActHostNetwork
+  GlassActAudio-Info.plist universal output-only HAL driver (`Contents/Library/Audio/Plug-Ins/HAL/GlassActAudio.driver`, empty entitlements/profile)
   Viewer/                  thin window shell over ViewerController + GlassActCanvasView: connect, HUD notices, settings
   iPad/                    thin iPad Viewer (iPadOS 27) over ViewerController + GlassActShareView: connect, HUD controls, sheets
   Shared/                  both apps: About panel, MetricKit crash reporter (§13)
@@ -2566,6 +2603,12 @@ automatic checks.
     goodbye (an older Viewer, or one lost on the way) a cleanly closed
     control stream counts as on purpose. The Host logs the reason
     ("viewer leaving — the user disconnected").
+  - If discrete surround audio was active on `GlassActAudio.driver`, the
+    Host tears down the Core Audio Process Tap, restores the persisted
+    previous physical output device from `saved-audio-output.json` (unless
+    the user already switched to another physical device), and hides
+    `GlassActAudio.driver` immediately on disconnect or Host quit — and
+    repeats this restoration at Host launch if a prior process crashed.
   - **Lock Screen When Viewer Leaves** then puts back a lock that was there:
     it locks only if the screen was locked when that run of sessions began
     (a reconnect within the grace keeps the first answer), so a Mac someone
