@@ -402,6 +402,7 @@ the numbers and the reasoning.
 
 | idea | verdict | key number | entry |
 |---|---|---|---|
+| Low-latency 5 ms Opus, adaptive playout buffer, adaptive strided XOR FEC, shared A/V sync (`AVSyncClock`), and user-adjustable bitrates (`WireCaps.audioEnhanced`, `0x42`/`0x43`, `0x20`/`0x21`) | kept | clean LAN age `21.0 → 9.0 ms` (10 ms) / **`6.0 ms`** (5 ms) with **0 concealed** and **0.0 % FEC tax** (`fecPkts = 0`); 5 % uniform loss concealed `49 → 7` (−86 %, 10 ms) / `104 → 19` (−82 %, 5 ms); 2-packet burst concealed `54 → 11` (−80 %, 10 ms) / `110 → 17` (−85 %, 5 ms); 5 ms M4 Pro enc/dec `11.4 / 4.2 µs` (2.0), `31.1 / 14.5 µs` (5.1), `47.8 / 22.2 µs` (7.1); 0 / 360 `libopus 1.6.1` range mismatches; `INV-7` 0 steady-state allocs | [entry](#audio-low-latency-5-ms-opus-adaptive-playout-adaptive-xor-fec-and-av-sync-2026-12-14) |
 | `rust/opus` performance pass (`perf/rust-opus`: `const fn` 6.3 KiB CWRS ROM + `BITS2PULSES_TABLES`, exact `u128` `UDIV256_RECIP`, `dec_bit_prob`, `TELL_FRAC_CORRECTION`, shell zero-subtree short-circuit, reused MDCT/bands/PVQ/SILK scratch, 8,192-sample sliding `decode_mem`/`pre_buf`, 3 → 26 NEON/SSE2 kernels, zero-libm transcendental polynomials) | kept | paired M4 Pro (2,000 f) vs `main` (`1271ba0`) and `libopus 1.6.1`: CELT enc `35.13 → 18.26 µs` (**1.92× / −48.0 %**, **2.47×** faster than `libopus` `45.02 µs`), CELT dec `16.39 → 8.85 µs` (**1.85× / −46.0 %**, **1.30×** faster than `libopus` `11.48 µs`), SILK dec `15.74 → 10.17 µs` (**1.55× / −35.4 %**, **1.51×** faster than `libopus` `15.39 µs`, bit-exact `0.0`), Hybrid dec `34.19 → 18.84 µs` (**1.81× / −44.9 %**, **1.57×** faster than `libopus` `29.50 µs`); `glassact-bench audio --seed 255` identical; 0 / 2,535 `OPUS_GET_FINAL_RANGE` mismatches; `INV-7` green | [entry](#offline-opus-playout-under-seeded-loss-2026-12-12) |
 | Metal GPU offload for single-stream 48 kHz Opus encode or decode | not built (rejected) | Metal command-buffer submit + fence latency (40–250+ µs warm, higher from idle) is **2–28×** the entire CPU frame (`8.85–18.84 µs`), the 10 ms stereo PCM (`3.8 KB`) and codec state fit in L1D, and range coding / SILK LPC / IIR stages are serial; only multi-hundred-stream offline batching could benefit | [entry](#offline-opus-playout-under-seeded-loss-2026-12-12) |
 
@@ -431,6 +432,52 @@ answered; each result stays in the log.
 Newest first. Entries keep the names and numbers of their day: a later
 entry may supersede an earlier one, and the decisions table above says
 which.
+
+### Audio low-latency: 5 ms Opus, adaptive playout, adaptive XOR FEC, and A/V sync (2026-12-14)
+
+Apple M4 Pro (load averages `4.67 / 5.73 / 5.29`), Release `glassact-bench audio --seed 255 --channels 2|6|8 --frame-ms 10|5`
+(10 s tone + 1 s silence, closed-loop `SystemAudioEncoder` → `0x42`/`0x43` → `SystemAudioReceiver` → `SystemAudioPlayout` + `AudioTimeScaler` slew + `AUDIO_FEEDBACK` → `AdaptiveAudioFECController`):
+
+1. **Codec & framing throughput (10 s tone + 1 s silence, `INV-10` 0 idle packets):**
+
+| Trace | Tone bytes | Framed (`0x42`) | Tail (200 ms) | Idle pkts | Enc µs/pkt | Clean dec µs/pkt |
+|---|---:|---:|---:|---:|---:|---:|
+| `stereo-10s-10ms` (2 ch, 96k) | 120,119 | 140,119 | 177 B (20 pkts) | 0 | 27.2 µs | 7.9 µs |
+| `stereo-10s-5ms` (2 ch, 96k) | 120,059 | 160,059 | 177 B (40 pkts) | 0 | **11.4 µs** | **4.2 µs** |
+| `surround51-10s-10ms` (6 ch, 256k) | 323,299 | 343,299 | 607 B (20 pkts) | 0 | 58.0 µs | 26.5 µs |
+| `surround51-10s-5ms` (6 ch, 256k) | 326,155 | 366,155 | 797 B (40 pkts) | 0 | **31.1 µs** | **14.5 µs** |
+| `surround71-10s-10ms` (8 ch, 450k) | 567,018 | 587,018 | 958 B (20 pkts) | 0 | 86.3 µs | 40.9 µs |
+| `surround71-10s-5ms` (8 ch, 450k) | 570,772 | 610,772 | 1,165 B (40 pkts) | 0 | **47.8 µs** | **22.2 µs** |
+
+2. **Playout age and loss concealment across link profiles (`stereo-10s` — identical packet schedules across 2.0 / 5.1 / 7.1):**
+
+| Profile | Frame | Mode | Lost | Decoded | Concealed | FEC pkts (`%` bytes) | Age p50 / p95 |
+|---|---|---|---:|---:|---:|---:|---:|
+| `clean` (1.0–2.5 ms OWD, 0 % loss) | 10 ms | `fixed20` | 0 | 1,000 | 0 | 0 (0.0 %) | 21.0 / 21.0 ms |
+| `clean` (1.0–2.5 ms OWD, 0 % loss) | 10 ms | `adaptive` / `adaptive+fec` | 0 | 1,000 | **0** | **0 (0.0 %)** | **9.0 / 9.0 ms** |
+| `clean` (1.0–2.5 ms OWD, 0 % loss) | 5 ms | `fixed20` | 0 | 2,000 | 0 | 0 (0.0 %) | 21.0 / 21.0 ms |
+| `clean` (1.0–2.5 ms OWD, 0 % loss) | 5 ms | `adaptive` / `adaptive+fec` | 0 | 2,000 | **0** | **0 (0.0 %)** | **6.0 / 6.0 ms** |
+| `uniform` (5 % drop, 2–28 ms OWD) | 10 ms | `fixed20` | 49 | 951 | 49 | 0 (0.0 %) | 30.0 / 30.0 ms |
+| `uniform` (5 % drop, 2–28 ms OWD) | 10 ms | `adaptive` | 49 | 950 | 51 | 0 (0.0 %) | 28.7 / 28.8 ms |
+| `uniform` (5 % drop, 2–28 ms OWD) | 10 ms | `adaptive+fec` | 49 | **996** | **7** (−86 %) | 772 (74.9 %) | 46.2 / 49.4 ms |
+| `uniform` (5 % drop, 2–28 ms OWD) | 5 ms | `fixed20` | 104 | 1,896 | 104 | 0 (0.0 %) | 30.0 / 30.0 ms |
+| `uniform` (5 % drop, 2–28 ms OWD) | 5 ms | `adaptive` | 104 | 1,891 | 112 | 0 (0.0 %) | 29.6 / 30.1 ms |
+| `uniform` (5 % drop, 2–28 ms OWD) | 5 ms | `adaptive+fec` | 104 | **1,986** | **19** (−82 %) | 1,139 (54.3 %) | 39.8 / 41.1 ms |
+| `burst` (2-pkt bursts ~5 %, 2–28 ms OWD) | 10 ms | `fixed20` | 54 | 946 | 54 | 0 (0.0 %) | 30.0 / 30.0 ms |
+| `burst` (2-pkt bursts ~5 %, 2–28 ms OWD) | 10 ms | `adaptive` | 54 | 945 | 57 | 0 (0.0 %) | 32.1 / 37.0 ms |
+| `burst` (2-pkt bursts ~5 %, 2–28 ms OWD) | 10 ms | `adaptive+fec` | 54 | **992** | **11** (−80 %) | 858 (83.3 %) | 43.5 / 48.5 ms |
+| `burst` (2-pkt bursts ~5 %, 2–28 ms OWD) | 5 ms | `fixed20` | 110 | 1,890 | 110 | 0 (0.0 %) | 30.0 / 30.0 ms |
+| `burst` (2-pkt bursts ~5 %, 2–28 ms OWD) | 5 ms | `adaptive` | 110 | 1,886 | 114 | 0 (0.0 %) | 30.3 / 34.4 ms |
+| `burst` (2-pkt bursts ~5 %, 2–28 ms OWD) | 5 ms | `adaptive+fec` | 110 | **1,985** | **17** (−85 %) | 1,560 (74.2 %) | 37.1 / 40.8 ms |
+
+3. **5 ms `rust/opus` Multistream verification:** fixed an RFC 6716 LFE 5 ms
+   budget-omission bug in `rust/opus/src/celt_enc.rs` (`spread_decision` /
+   `alloc_trim` defaults when budget-omitted); verified **0 / 360**
+   `OPUS_GET_FINAL_RANGE` mismatches against out-of-tree `libopus 1.6.1` across
+   12 cases (10 ms + 5 ms, 5.1 + 7.1, CVBR/CBR), standalone 5 ms throughput
+   `10.8 / 4.1 µs` (2.0), `27.8 / 14.9 µs` (5.1, `0.56 % / 0.30 %` RT), and
+   `42.9 / 21.7 µs` (7.1, `0.86 % / 0.43 %` RT), and **0** steady-state heap
+   allocations (`INV-7`) across FEC + adaptive playout in Release builds.
 
 ### RFC 7845 Opus Multistream 5.1 / 7.1 Surround (`rust/opus` Stage 3) (2026-12-13)
 

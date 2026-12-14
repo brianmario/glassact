@@ -648,9 +648,11 @@ impl CeltEncoder {
         tf_encode(self.start, self.end, is_transient, &mut tf_res, lm, tf_select, &mut enc);
 
         // Spreading analysis and signaling.
-        self.spread_decision = if self.lfe { SPREAD_NONE } else { SPREAD_NORMAL };
+        self.spread_decision = SPREAD_NORMAL;
         if enc.tell() + 4 <= total_bits {
-            if self.lfe || short_blocks != 0 || self.complexity < 3 || nb_available_bytes < 10 * c_stream {
+            if self.lfe {
+                self.spread_decision = SPREAD_NONE;
+            } else if short_blocks != 0 || self.complexity < 3 || nb_available_bytes < 10 * c_stream {
                 if self.complexity == 0 {
                     self.spread_decision = SPREAD_NONE;
                 }
@@ -729,9 +731,12 @@ impl CeltEncoder {
         }
 
         // Allocation trim (spectral tilt + stereo correlation).
-        let mut alloc_trim = if self.lfe { 0i32 } else { 5i32 };
+        // RFC 6716 §4.3.2.2: when omitted due to bit budget, decoder defaults to 5.
+        let mut alloc_trim = 5i32;
         if tell_frac + (6 << BITRES) <= total_bits_frac - total_boost {
-            if !self.lfe {
+            if self.lfe {
+                alloc_trim = 0;
+            } else {
                 alloc_trim = alloc_trim_analysis(&self.x_norm[..c_stream * n], &band_log_e, self.end, lm, c_stream, n);
             }
             enc.enc_icdf(alloc_trim as usize, &TRIM_ICDF, 7);

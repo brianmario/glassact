@@ -140,7 +140,7 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
     /// grace so no further video or datagrams leave while a final control
     /// close notice drains.
     private var mediaRevoked = false
-    private let pendingAudio = DispatchSemaphore(value: 3)
+    private let pendingAudio = DispatchSemaphore(value: 8)
     private let pendingVideoBytesAtomic = Atomic<Int>(0)
     private let streamUnsentVideoAtomic = Atomic<Int>(0)
 

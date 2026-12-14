@@ -530,6 +530,17 @@ public enum ControlMessage: Equatable, Sendable {
     /// the handshake and whenever it changes, to a viewer whose HELLO_OK carries the bit; never in
     /// single-window mode. Display only.
     case hostDisplay(width: UInt16, height: UInt16)
+    /// Viewer → host (`WireCaps.audioEnhanced`, `0x20`): live audio configuration.
+    /// `bitrateBPS == 0` selects the active codec's default bitrate; non-zero is clamped by
+    /// the host to safe bounds for the active layout. `frameDuration` (`0` = 10 ms, `1` = 5 ms)
+    /// and `fecMode` (`0` = automatic, `1` = off, `2` = always on); unknown values fall back
+    /// to defaults (§12).
+    case audioConfig(bitrateBPS: UInt32, frameDuration: UInt8, fecMode: UInt8)
+    /// Viewer → host (`WireCaps.audioEnhanced`, `0x21`): periodic / loss-triggered audio path
+    /// telemetry driving adaptive audio FEC (0 % overhead on clean LAN). Never sent while audio
+    /// is idle (INV-10).
+    case audioFeedback(generation: UInt16, lossPermille: UInt16, unrecoveredPermille: UInt16,
+                       jitterUS: UInt32, playoutDelayUS: UInt32)
 
     public static let maxViewerLogChunk = 64 << 10
     public static let maxTextInputBytes = 4096
@@ -581,6 +592,8 @@ public enum ControlMessage: Equatable, Sendable {
         case .hostNotice: 0x1D
         case .viewerBye: 0x1E
         case .hostDisplay: 0x1F
+        case .audioConfig: 0x20
+        case .audioFeedback: 0x21
         case .displayList: 0x60
         case .displaySelect: 0x61
         case .displaySelected: 0x62
@@ -773,6 +786,17 @@ public enum ControlMessage: Equatable, Sendable {
         case let .hostDisplay(width, height):
             body.writeU16(width)
             body.writeU16(height)
+        case let .audioConfig(bitrateBPS, frameDuration, fecMode):
+            body.writeU32(bitrateBPS)
+            body.writeU8(frameDuration)
+            body.writeU8(fecMode)
+            body.writeU16(0)
+        case let .audioFeedback(generation, lossPermille, unrecoveredPermille, jitterUS, playoutDelayUS):
+            body.writeU16(generation)
+            body.writeU16(lossPermille)
+            body.writeU16(unrecoveredPermille)
+            body.writeU32(jitterUS)
+            body.writeU32(playoutDelayUS)
         case let .displayList(displays):
             precondition(displays.count <= 255)
             body.writeU8(UInt8(displays.count))
@@ -1005,6 +1029,17 @@ public enum ControlMessage: Equatable, Sendable {
         case 0x1F:
             guard let w = r.readU16(), let h = r.readU16() else { return nil }
             return .hostDisplay(width: w, height: h)
+        case 0x20:
+            guard let bitrateBPS = r.readU32(), let frameDuration = r.readU8(),
+                  let fecMode = r.readU8(), r.readU16() != nil else { return nil }
+            return .audioConfig(bitrateBPS: bitrateBPS, frameDuration: frameDuration, fecMode: fecMode)
+        case 0x21:
+            guard let gen = r.readU16(),
+                  let loss = r.readU16(), loss <= 1_000,
+                  let unrec = r.readU16(), unrec <= 1_000,
+                  let jitter = r.readU32(), let delay = r.readU32() else { return nil }
+            return .audioFeedback(generation: gen, lossPermille: loss, unrecoveredPermille: unrec,
+                                  jitterUS: jitter, playoutDelayUS: delay)
         case 0x60:
             // Every screen is ≥ 26 bytes: bound the reservation by the body.
             guard let count = r.readU8(), Int(count) <= r.remaining / 26 else { return nil }
@@ -1077,7 +1112,7 @@ public enum ControlMessage: Equatable, Sendable {
     /// Known TLV types. Everything beyond is skipped by the deframer
     /// using its declared length.
     public static func isKnownType(_ t: UInt8) -> Bool {
-        (0x01...0x1F).contains(t) || (0x60...0x62).contains(t) || (0x64...0x68).contains(t)
+        (0x01...0x21).contains(t) || (0x60...0x62).contains(t) || (0x64...0x68).contains(t)
     }
 
     public static func isSensitiveType(_ t: UInt8) -> Bool {

@@ -699,6 +699,16 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         displaysMenu.onRequestSnapshots = { [weak self] in self?.controller?.requestDisplaySnapshots(maxSide: 640) }
         displaysMenu.onWillShowPopover = { [weak self] in self?.controller?.releaseHeldInput() }
         wireUnlockModel()
+        let audioMenu = NSMenu(title: "Audio")
+        for preset in AudioBitratePreset.allCases {
+            let mi = item("Quality: \(preset.title)", #selector(selectAudioBitratePreset(_:)), target: self)
+            mi.tag = preset.rawValue
+            audioMenu.addItem(mi)
+        }
+        audioMenu.addItem(.separator())
+        audioMenu.addItem(item("Low-Latency 5 ms Packets", #selector(toggleAudioLowLatency5ms), target: self))
+        let audioMenuItem = NSMenuItem(title: "Audio", action: nil, keyEquivalent: "")
+        audioMenuItem.submenu = audioMenu
         submenu("View", [
             // Hidden unless the host has displays to pick from (DisplaysMenu).
             displaysMenu.viewMenuItem,
@@ -706,6 +716,7 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             // goes to the host (CanvasView.performKeyEquivalent).
             item("Enter Full Screen", #selector(NSWindow.toggleFullScreen(_:)), "f", [.command, .control]),
             .separator(),
+            audioMenuItem,
             item("Send System Shortcuts", #selector(toggleSendSystemShortcuts), target: self),
         ])
         let window = submenu("Window", [
@@ -743,6 +754,15 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         case #selector(toggleSendSystemShortcuts):
             menuItem.state = effectiveSendSystemShortcuts ? .on : .off
             return true
+        case #selector(selectAudioBitratePreset(_:)):
+            let preset = AudioBitratePreset(rawValue: menuItem.tag) ?? .balanced
+            let activeLayout = currentEffectiveAudioLayout()
+            menuItem.title = preset.label(for: activeLayout)
+            menuItem.state = effectiveAudioBitratePreset == preset ? .on : .off
+            return true
+        case #selector(toggleAudioLowLatency5ms):
+            menuItem.state = effectiveAudioFrameDuration == .ms5 ? .on : .off
+            return true
         default:
             return true
         }
@@ -750,6 +770,63 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
 
     private var effectiveSendSystemShortcuts: Bool {
         controller != nil ? model.activeSettings.sendSystemShortcuts : settings.sendSystemShortcuts
+    }
+
+    private var effectiveAudioBitratePreset: AudioBitratePreset {
+        let raw = controller != nil ? model.activeSettings.audioBitratePreset : settings.audioBitratePreset
+        return AudioBitratePreset(rawValue: raw) ?? .balanced
+    }
+
+    private var effectiveAudioFrameDuration: AudioFrameDuration {
+        let raw = controller != nil ? model.activeSettings.audioFrameDuration : settings.audioFrameDuration
+        return AudioFrameDuration(rawValue: raw) ?? .ms10
+    }
+
+    private func currentEffectiveAudioLayout() -> AudioChannelLayout {
+        if let telemetry = controller?.audioTelemetry() {
+            switch telemetry.channels {
+            case 8: return .surround71
+            case 6: return .surround51
+            default: return .stereo
+            }
+        }
+        let raw = controller != nil ? model.activeSettings.audioChannelLayout : settings.audioChannelLayout
+        return AudioChannelLayout(rawValue: raw) ?? .stereo
+    }
+
+    private func applyLiveAudioConfig() {
+        guard let controller else { return }
+        let preset = effectiveAudioBitratePreset
+        let duration = effectiveAudioFrameDuration
+        let layout = currentEffectiveAudioLayout()
+        let bps: UInt32 = preset == .balanced ? 0 : preset.bitrateBPS(for: layout)
+        controller.sendAudioConfig(AudioConfig(bitrateBPS: bps, frameDuration: duration, fecMode: .automatic))
+    }
+
+    @objc private func selectAudioBitratePreset(_ sender: NSMenuItem) {
+        let raw = sender.tag
+        if controller != nil {
+            model.activeSettings.audioBitratePreset = raw
+            if let hostID = model.activeHostID {
+                savedHosts.updateSettings(id: hostID) { $0.audioBitratePreset = raw }
+            }
+            applyLiveAudioConfig()
+        } else {
+            settings.audioBitratePreset = raw
+        }
+    }
+
+    @objc private func toggleAudioLowLatency5ms() {
+        let next: AudioFrameDuration = effectiveAudioFrameDuration == .ms5 ? .ms10 : .ms5
+        if controller != nil {
+            model.activeSettings.audioFrameDuration = next.rawValue
+            if let hostID = model.activeHostID {
+                savedHosts.updateSettings(id: hostID) { $0.audioFrameDuration = next.rawValue }
+            }
+            applyLiveAudioConfig()
+        } else {
+            settings.audioFrameDuration = next.rawValue
+        }
     }
 
     @objc private func toggleSendSystemShortcuts() {
@@ -895,6 +972,8 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         let requestedColorCaps = colorPref.requestedCaps(displaySupportsP3: displaySupportsP3,
                                                          displaySupportsEDR: displaySupportsEDR)
         let audioLayout = AudioChannelLayout(rawValue: sessionSettings.audioChannelLayout) ?? .stereo
+        let audioBitrate = AudioBitratePreset(rawValue: sessionSettings.audioBitratePreset) ?? .balanced
+        let audioFrameDuration = AudioFrameDuration(rawValue: sessionSettings.audioFrameDuration) ?? .ms10
         let controller = ViewerController(host: host, port: port, fingerprint: fingerprint,
                                           identity: viewerIdentity, cursorMetadata: cursorMetadata,
                                           videoDecoders: .glassAct(av1: sessionSettings.videoAV1),
@@ -902,6 +981,8 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
                                           // The Host is still sharing a display while the picker opens.
                                           systemAudio: model.shareMode != .window,
                                           audioChannelLayout: audioLayout,
+                                          audioBitratePreset: audioBitrate,
+                                          audioFrameDuration: audioFrameDuration,
                                           requestedColorCaps: requestedColorCaps)
         controller.pasteboard = MacPasteboard()
         controller.onStatus = { text in

@@ -160,10 +160,16 @@ public final class ViewerController: @unchecked Sendable {
                             cursorMetadata: Bool = true, videoDecoders: ViewerVideoDecoders = .videoToolbox(av1: false),
                             deviceName: String = ViewerSession.computerName, maximumFramesPerSecond: Int = 60,
                             systemAudio: Bool = true, audioChannelLayout: AudioChannelLayout = .stereo,
+                            audioBitratePreset: AudioBitratePreset = .balanced,
+                            audioFrameDuration: AudioFrameDuration = .ms10,
+                            audioFECMode: AudioFECMode = .automatic,
                             requestedColorCaps: UInt32 = 0) {
         let session = ViewerSession(host: host, port: port, fingerprint: fingerprint, identity: identity,
                                     options: .init(cursorMetadata: cursorMetadata, video: true,
                                                    systemAudio: systemAudio, audioChannelLayout: audioChannelLayout,
+                                                   audioBitratePreset: audioBitratePreset,
+                                                   audioFrameDuration: audioFrameDuration,
+                                                   audioFECMode: audioFECMode,
                                                    videoDecoders: videoDecoders, deviceName: deviceName,
                                                    requestedColorCaps: requestedColorCaps))
         self.init(session: session, cursorMetadata: cursorMetadata)
@@ -185,6 +191,9 @@ public final class ViewerController: @unchecked Sendable {
                             cursorMetadata: Bool = true,
                             video: Bool = true, systemAudio: Bool = false,
                             audioChannelLayout: AudioChannelLayout = .stereo,
+                            audioBitratePreset: AudioBitratePreset = .balanced,
+                            audioFrameDuration: AudioFrameDuration = .ms10,
+                            audioFECMode: AudioFECMode = .automatic,
                             videoDecoders: ViewerVideoDecoders = .videoToolbox(av1: false),
                             deviceName: String = ViewerSession.computerName,
                             requestedColorCaps: UInt32 = 0) {
@@ -194,6 +203,9 @@ public final class ViewerController: @unchecked Sendable {
             viewerFingerprint: viewerFingerprint,
             options: .init(cursorMetadata: cursorMetadata, video: video, systemAudio: systemAudio,
                            audioChannelLayout: audioChannelLayout,
+                           audioBitratePreset: audioBitratePreset,
+                           audioFrameDuration: audioFrameDuration,
+                           audioFECMode: audioFECMode,
                            videoDecoders: videoDecoders, deviceName: deviceName,
                            requestedColorCaps: requestedColorCaps)
         )
@@ -705,6 +717,24 @@ public final class ViewerController: @unchecked Sendable {
     public private(set) var hostClockOffsetUS: Int64?
     /// Main thread: an offset fetch is on its way back from the engine's queue.
     private var offsetFetchPending = false
+
+    /// Shared A/V sync clock for lip-sync alignment and telemetry.
+    public var avSyncClock: AVSyncClock { session.avSyncClock }
+
+    /// Sends live `AUDIO_CONFIG` (`0x20`) to the Host without reconnecting.
+    public func sendAudioConfig(_ config: AudioConfig) {
+        session.sendAudioConfig(config)
+    }
+
+    /// Active audio playout & FEC telemetry (`nil` if audio is disabled or inactive).
+    public func audioTelemetry() -> AudioSessionTelemetry? {
+        session.audioTelemetry()
+    }
+
+    /// Feeds presented video region frame timestamps into the shared A/V sync clock.
+    public func recordVideoPresent(captureUS: UInt64, presentedUS: UInt64) {
+        session.avSyncClock.recordVideoPresent(captureUS: captureUS, presentedUS: presentedUS)
+    }
 
     /// Called by the present path (main thread) as a frame flips, with its
     /// capture timestamps (the Host's clock) and the Viewer's `MonotonicClock`

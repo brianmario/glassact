@@ -738,6 +738,8 @@ private struct NewConnectionSheet: View {
             || settings.motionPreference != d.motionPreference
             || settings.colorPreference != d.colorPreference
             || settings.audioChannelLayout != d.audioChannelLayout
+            || settings.audioBitratePreset != d.audioBitratePreset
+            || settings.audioFrameDuration != d.audioFrameDuration
             || settings.videoAV1 != d.videoAV1
             || settings.fullScreenReshapesHost != d.fullScreenReshapesHost
             || settings.sendSystemShortcuts != d.sendSystemShortcuts
@@ -1083,6 +1085,7 @@ private struct ConnectionOverridesFields: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }
+        let selectedLayout = AudioChannelLayout(rawValue: settings.audioChannelLayout) ?? .stereo
         Picker("Audio channels", selection: $settings.audioChannelLayout) {
             ForEach(AudioChannelLayout.allCases) { option in
                 Text(option.title).tag(option.rawValue)
@@ -1096,6 +1099,16 @@ private struct ConnectionOverridesFields: View {
             Text("This host did not offer 7.1 surround audio on the last connection.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
+        }
+        Picker("Audio quality", selection: $settings.audioBitratePreset) {
+            ForEach(AudioBitratePreset.allCases) { preset in
+                Text(preset.label(for: selectedLayout)).tag(preset.rawValue)
+            }
+        }
+        Picker("Audio latency", selection: $settings.audioFrameDuration) {
+            ForEach(AudioFrameDuration.allCases) { option in
+                Text(option.title).tag(option.rawValue)
+            }
         }
         Toggle("Send system shortcuts", isOn: $settings.sendSystemShortcuts)
         if settings.sendSystemShortcuts && !permissions.accessibility {

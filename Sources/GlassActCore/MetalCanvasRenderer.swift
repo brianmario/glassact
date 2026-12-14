@@ -62,6 +62,8 @@ package final class MetalCanvasRenderer: @unchecked Sendable {
     package let grid: TileGrid
     package let colorMode: ColorMode
     package private(set) var captureTimestampsUS: [UInt64] = []
+    /// Host capture timestamp (µs) of the newest video region frame prepared for this draw (`0` if tile-only).
+    package private(set) var latestVideoCaptureUS: UInt64 = 0
     private(set) var uploadedTiles = 0
 
     package init?(grid: TileGrid, colorMode: ColorMode = .sRGB8) {
@@ -170,6 +172,7 @@ package final class MetalCanvasRenderer: @unchecked Sendable {
         guard ok == true else { return .failed }
         primed = true
         engine.drainAppliedCaptureTimestamps(into: &captureTimestampsUS)
+        latestVideoCaptureUS = engine.takeLatestAppliedVideoCaptureUS()
         return .ready
     }
 

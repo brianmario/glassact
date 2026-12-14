@@ -754,6 +754,13 @@ public final class HostEngine: @unchecked Sendable {
     /// streaming is held until the app restarts capture and re-offers the final `HELLO`.
     public var onColorModeRequested: ((ColorMode) -> Void)?
     package private(set) var negotiatedAudioCodecs: UInt32 = 0
+    package private(set) var negotiatedAudioEnhanced = false
+    /// Most recent `AUDIO_CONFIG` received from the Viewer (carried across `continueSession` rebuilds).
+    package private(set) var clientAudioConfig: AudioConfig?
+    /// Fired on `encodeQueue` when the Viewer sends `AUDIO_CONFIG` (`0x20`).
+    package var onAudioConfig: ((AudioConfig) -> Void)?
+    /// Fired on `encodeQueue` when the Viewer sends `AUDIO_FEEDBACK` (`0x21`).
+    package var onAudioFeedback: ((AudioFeedback) -> Void)?
     public var captureFramesPerSecond: Int {
         contentPaused ? 1 : (highRefreshNegotiated ? 120 : 60)
     }
@@ -1275,6 +1282,7 @@ public final class HostEngine: @unchecked Sendable {
                     state = .running
                     sessionOpen = true
                     negotiatedAudioCodecs = WireCaps.commonAudio(extraHelloCaps, caps) & WireCaps.audioCodecs
+                    negotiatedAudioEnhanced = WireCaps.commonAudioEnhanced(extraHelloCaps, caps)
                     negotiatedVideoCodecs = videoEncoderFactory == nil ? []
                         : videoCodecPreference.filter {
                             (!colorMode.is10Bit || $0 != VideoCodec.av1)
@@ -1407,6 +1415,23 @@ public final class HostEngine: @unchecked Sendable {
                                           limitedSinceUS: limitedSinceUS)
             case let .syncRequest(region, generation):
                 noteSyncRequest(region: region, generation: generation)
+            case let .audioConfig(bitrateBPS, frameDuration, fecMode):
+                let cfg = AudioConfig(
+                    bitrateBPS: bitrateBPS,
+                    frameDuration: AudioFrameDuration.from(wireCode: frameDuration),
+                    fecMode: AudioFECMode.from(wireCode: fecMode)
+                )
+                clientAudioConfig = cfg
+                onAudioConfig?(cfg)
+            case let .audioFeedback(generation, lossPermille, unrecoveredPermille, jitterUS, playoutDelayUS):
+                let fb = AudioFeedback(
+                    generation: generation,
+                    lossPermille: lossPermille,
+                    unrecoveredPermille: unrecoveredPermille,
+                    jitterUS: jitterUS,
+                    playoutDelayUS: playoutDelayUS
+                )
+                onAudioFeedback?(fb)
             case .hello, .scroll, .cursorPos, .cursorImage, .windowList, .uiTree, .agentScope, .hostNotice, .hostDisplay, .displayList, .displaySelected, .displaySnapshot, .textFocus, .unlockState:
                 break // host-originated / not addressed to the host
         }
@@ -1466,6 +1491,7 @@ public final class HostEngine: @unchecked Sendable {
             applyQualityPolicy(scalePct: q.scalePct, floor: q.floor, preferSharpness: q.preferSharpness,
                                preferSmoothness: q.preferSmoothness)
         }
+        clientAudioConfig = previous.clientAudioConfig
     }
 
     /// Messages that act on this Mac, held back until `sessionOpen`.

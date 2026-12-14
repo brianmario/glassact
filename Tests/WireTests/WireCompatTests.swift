@@ -41,6 +41,8 @@ import GlassActWire
         "1d0101",
         "1e0101",
         "1f040014400b",
+        "20080071020001000000",
+        "210e030032000500a00f0000e02e0000",
         // display choice, text focus, overview snapshots & remote unlock, as Duo Desktop's builds send them
         // (github.com/Stratechery/duo-desktop); 0x63 remains reserved (Glass Act uses 0x1D HOST_NOTICE)
         "602401010000000653747564696fffffffff00000000000aa005c80000000301020001000107",
@@ -76,7 +78,7 @@ import GlassActWire
     @Test func everyTypeIsPinned() {
         #expect(WireCompatSamples.control.count == Self.control.count)
         #expect(Set(Self.control.map { Self.bytes($0)[0] })
-                == Set(UInt8(0x01)...UInt8(0x1F)).union(0x60...0x62).union(0x64...0x68),
+                == Set(UInt8(0x01)...UInt8(0x21)).union(0x60...0x62).union(0x64...0x68),
                 "a control type without a fixture; add one")
         #expect(WireCompatSamples.video.count == Self.video.count)
     }
@@ -133,6 +135,9 @@ import GlassActWire
         #expect(WireCaps.colorP3 == 1 << 17)
         #expect(WireCaps.color10Bit == 1 << 18)
         #expect(WireCaps.colorHDR == 1 << 19)
+        #expect(WireCaps.audioOpus51 == 1 << 20)
+        #expect(WireCaps.audioOpus71 == 1 << 21)
+        #expect(WireCaps.audioEnhanced == 1 << 22)
         #expect(WireCaps.displayList == 1 << 31) // Duo Desktop's, as its builds send it
         #expect(PixelFormat.bgra8sRGB == 1)
         #expect(PixelFormat.rgb10a2 == 2)

@@ -56,7 +56,7 @@ const LOCAL_ACK_DELAY_EXPONENT: u32 = 3;
 /// The ACK frame carries at most this many ranges; older ones are forgotten.
 const ACK_RANGES: usize = 32;
 const DGRAM_QUEUE: usize = 512;
-const AUDIO_QUEUE: usize = 3;
+const AUDIO_QUEUE: usize = 8;
 const AUDIO_MAX_WAIT_US: u64 = 20_000;
 
 /// Fixed 1-RTT keys for Gate 2/3 pre-keyed tests (`feature = "sim"`).
@@ -2568,22 +2568,28 @@ mod audio_tests {
         let (tx, _) = test_keys(b"audio-expiry").unwrap();
         let mut host = Connection::new(tx, 1200);
         let mut wire = [0; 1200];
-        for i in 0..4 {
+        for i in 0..=(AUDIO_QUEUE as u64) {
             assert!(host.send_audio_datagram(i, &[i as u8; 120]));
         }
         assert_eq!(host.audio_out.len, AUDIO_QUEUE);
         assert_eq!(host.audio_out.front().unwrap().1, 1);
         let window = host.rec.cc.window();
         host.rec.bytes_in_flight = window - reserve(1200, window);
-        assert_eq!(host.poll_transmit(4, &mut wire), None);
+        assert_eq!(host.poll_transmit(AUDIO_QUEUE as u64 + 1, &mut wire), None);
         host.write_control(b"control");
-        assert!(host.poll_transmit(5, &mut wire).is_some());
+        assert!(host.poll_transmit(AUDIO_QUEUE as u64 + 2, &mut wire).is_some());
         assert_eq!(host.audio_out.len, AUDIO_QUEUE);
         host.rec.bytes_in_flight = 0;
-        assert_eq!(host.poll_transmit(AUDIO_MAX_WAIT_US + 3, &mut wire), None);
+        assert_eq!(
+            host.poll_transmit(AUDIO_MAX_WAIT_US + AUDIO_QUEUE as u64 + 1, &mut wire),
+            None
+        );
         assert_eq!(host.audio_out.len, 0);
-        host.send_audio_datagram(AUDIO_MAX_WAIT_US + 4, b"revoked");
+        host.send_audio_datagram(AUDIO_MAX_WAIT_US + AUDIO_QUEUE as u64 + 2, b"revoked");
         host.discard_audio();
-        assert_eq!(host.poll_transmit(AUDIO_MAX_WAIT_US + 5, &mut wire), None);
+        assert_eq!(
+            host.poll_transmit(AUDIO_MAX_WAIT_US + AUDIO_QUEUE as u64 + 3, &mut wire),
+            None
+        );
     }
 }

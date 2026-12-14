@@ -406,6 +406,7 @@ private struct IPadHostEditorSheet: View {
                             .font(.footnote)
                             .foregroundStyle(.secondary)
                     }
+                    let selectedLayout = AudioChannelLayout(rawValue: settings.audioChannelLayout) ?? .stereo
                     Picker("Audio Channels", selection: $settings.audioChannelLayout) {
                         ForEach(AudioChannelLayout.allCases) { option in
                             Text(option.title).tag(option.rawValue)
@@ -419,6 +420,16 @@ private struct IPadHostEditorSheet: View {
                         Text("This host did not offer 7.1 surround audio on the last connection.")
                             .font(.footnote)
                             .foregroundStyle(.secondary)
+                    }
+                    Picker("Audio Quality", selection: $settings.audioBitratePreset) {
+                        ForEach(AudioBitratePreset.allCases) { preset in
+                            Text(preset.label(for: selectedLayout)).tag(preset.rawValue)
+                        }
+                    }
+                    Picker("Audio Latency", selection: $settings.audioFrameDuration) {
+                        ForEach(AudioFrameDuration.allCases) { option in
+                            Text(option.title).tag(option.rawValue)
+                        }
                     }
                 }
                 Section {
@@ -747,10 +758,20 @@ struct SettingsSheet: View {
                             Text(option.title).tag(option)
                         }
                     }
+                    Picker("Audio Quality", selection: $model.audioBitratePreset) {
+                        ForEach(AudioBitratePreset.allCases) { preset in
+                            Text(preset.label(for: model.audioChannelLayout)).tag(preset)
+                        }
+                    }
+                    Picker("Audio Latency", selection: $model.audioFrameDuration) {
+                        ForEach(AudioFrameDuration.allCases) { option in
+                            Text(option.title).tag(option)
+                        }
+                    }
                 } header: {
                     Text("Audio")
                 } footer: {
-                    Text("Stereo is used by default. 5.1 and 7.1 Surround use more audio bandwidth and require a host offering surround audio; hosts without it fall back to stereo automatically.")
+                    Text("Stereo is used by default. 5.1 and 7.1 Surround use more audio bandwidth and require a host offering surround audio; hosts without it fall back to stereo automatically. Low Latency (5 ms) halves packetization delay on fast links. Adaptive playout buffering and adaptive FEC run automatically with zero overhead on clean LANs.")
                 }
                 Section {
                     LabeledContent("This iPad’s key") {

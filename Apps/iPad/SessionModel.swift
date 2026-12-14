@@ -107,6 +107,8 @@ final class SessionModel {
     var av1 = false { didSet { save() } }
     var colorPreference: ColorPreference = .automatic { didSet { save() } }
     var audioChannelLayout: AudioChannelLayout = .stereo { didSet { save() } }
+    var audioBitratePreset: AudioBitratePreset = .balanced { didSet { save() } }
+    var audioFrameDuration: AudioFrameDuration = .ms10 { didSet { save() } }
     var phase: Phase = .idle
     var notice: Notice?
     var connectHint: String?
@@ -128,6 +130,8 @@ final class SessionModel {
             videoAV1: av1,
             colorPreference: colorPreference.rawValue,
             audioChannelLayout: audioChannelLayout.rawValue,
+            audioBitratePreset: audioBitratePreset.rawValue,
+            audioFrameDuration: audioFrameDuration.rawValue,
             fullScreenReshapesHost: false,
             sendSystemShortcuts: false
         )
@@ -290,6 +294,8 @@ final class SessionModel {
         av1 = d["av1"] as? Bool ?? false
         colorPreference = ColorPreference(rawValue: d["color"] as? Int ?? 0) ?? .automatic
         audioChannelLayout = AudioChannelLayout(rawValue: d["audioChannels"] as? Int ?? 0) ?? .stereo
+        audioBitratePreset = AudioBitratePreset(rawValue: d["audioBitrate"] as? Int ?? 0) ?? .balanced
+        audioFrameDuration = AudioFrameDuration(rawValue: d["audioFrameDuration"] as? Int ?? 0) ?? .ms10
         activeSettings = defaultConnectionSettings
 
         let legacyPort = UInt16(port.trimmingCharacters(in: .whitespaces)) ?? HostEndpoint.defaultPort
@@ -309,6 +315,7 @@ final class SessionModel {
             "host": host, "port": port, "recents": recents,
             "resolution": resolution.rawValue, "motion": motion.rawValue, "av1": av1,
             "color": colorPreference.rawValue, "audioChannels": audioChannelLayout.rawValue,
+            "audioBitrate": audioBitratePreset.rawValue, "audioFrameDuration": audioFrameDuration.rawValue,
         ], forKey: Self.defaultsKey)
     }
 
@@ -412,10 +419,14 @@ final class SessionModel {
         let requestedColorCaps = colorPref.requestedCaps(displaySupportsP3: displaySupportsP3,
                                                          displaySupportsEDR: displaySupportsEDR)
         let audioLayout = AudioChannelLayout(rawValue: sessionSettings.audioChannelLayout) ?? .stereo
+        let audioBitrate = AudioBitratePreset(rawValue: sessionSettings.audioBitratePreset) ?? .balanced
+        let audioFrameDuration = AudioFrameDuration(rawValue: sessionSettings.audioFrameDuration) ?? .ms10
         let controller = ViewerController(host: host, port: port, fingerprint: fingerprint, identity: identity,
                                           videoDecoders: .glassAct(av1: sessionSettings.videoAV1), deviceName: Self.deviceName,
                                           maximumFramesPerSecond: screen?.maximumFramesPerSecond ?? 60,
                                           audioChannelLayout: audioLayout,
+                                          audioBitratePreset: audioBitrate,
+                                          audioFrameDuration: audioFrameDuration,
                                           requestedColorCaps: requestedColorCaps)
         controller.pasteboard = IPadPasteboard()
         controller.onStatus = { text in
