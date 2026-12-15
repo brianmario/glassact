@@ -16,8 +16,8 @@
 pub const LANES: usize = 32;
 pub const PROB_BITS: u32 = 12;
 pub const PROB_SCALE: u32 = 1 << PROB_BITS; // 4096
-const PROB_MASK: u32 = PROB_SCALE - 1;
-const RANS_L: u32 = 1 << 16;
+pub(crate) const PROB_MASK: u32 = PROB_SCALE - 1;
+pub(crate) const RANS_L: u32 = 1 << 16;
 
 /// A normalized static frequency table for one context (`sum(freqs) == 4096`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -673,6 +673,186 @@ impl<'a> RansDecoder<'a> {
     #[inline]
     pub fn decode(&mut self, ctx: usize) -> Result<u8, &'static str> {
         let tbl = &self.model.tables[ctx];
+        let lane = if self.active_lanes == 1 {
+            0
+        } else {
+            self.token_idx & (LANES - 1)
+        };
+        self.token_idx += 1;
+
+        let mut x = self.states[lane];
+        let slot = (x & PROB_MASK) as usize;
+        let sym = tbl.lut[slot];
+        let f = tbl.freqs[sym as usize] as u32;
+        if f == PROB_SCALE {
+            return Ok(sym as u8);
+        }
+        let c = tbl.cum[sym as usize] as u32;
+        x = f * (x >> PROB_BITS) + (slot as u32 - c);
+        while x < RANS_L {
+            if self.word_pos + 2 > self.words.len() {
+                return Err("rans underflow");
+            }
+            let w = u16::from_le_bytes([self.words[self.word_pos], self.words[self.word_pos + 1]]);
+            self.word_pos += 2;
+            x = (x << 16) | (w as u32);
+        }
+        self.states[lane] = x;
+        Ok(sym as u8)
+    }
+
+    pub fn finish(&self) -> Result<(), &'static str> {
+        if self.word_pos != self.words.len() {
+            return Err("unconsumed rans words");
+        }
+        for &st in &self.states[..self.active_lanes] {
+            if st != RANS_L {
+                return Err("non-terminal rans lane state");
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Zero-copy persistent rANS prior table store for high-throughput frame decoding.
+///
+/// Reuses `priors` in place without cloning unchanged 8 KiB LUTs on every inter frame,
+/// staging any per-frame custom tables in `custom_tables` and only committing them to
+/// `priors` after the entire frame validates cleanly (`INV-6`).
+#[cfg(target_os = "macos")]
+pub(crate) struct FastRansState {
+    priors: Vec<SymbolTable>,
+    custom_tables: Vec<Option<SymbolTable>>,
+    active_is_custom: Vec<bool>,
+}
+
+#[cfg(target_os = "macos")]
+impl FastRansState {
+    pub fn new(initial_priors: &RansModel) -> Self {
+        let n = initial_priors.tables.len();
+        Self {
+            priors: initial_priors.tables.clone(),
+            custom_tables: vec![None; n],
+            active_is_custom: vec![false; n],
+        }
+    }
+
+    pub fn begin_frame<'a>(
+        &'a mut self,
+        data: &'a [u8],
+        pos: &mut usize,
+        alphabet_sizes: &[usize],
+    ) -> Result<FastRansDecoder<'a>, &'static str> {
+        let num_ctx = alphabet_sizes.len();
+        if self.priors.len() != num_ctx {
+            return Err("prior context count mismatch");
+        }
+        let mask_bytes = num_ctx.div_ceil(8);
+        if *pos + mask_bytes > data.len() {
+            return Err("truncated context mask");
+        }
+        let mask = &data[*pos..*pos + mask_bytes];
+        *pos += mask_bytes;
+
+        self.active_is_custom.fill(false);
+        for (c, &alpha) in alphabet_sizes.iter().enumerate() {
+            let is_custom = (mask[c >> 3] & (1 << (c & 7))) != 0;
+            if is_custom {
+                let tbl = SymbolTable::deserialize(alpha, data, pos)?;
+                self.custom_tables[c] = Some(tbl);
+                self.active_is_custom[c] = true;
+            }
+        }
+
+        if *pos >= data.len() {
+            return Err("truncated lane count");
+        }
+        let active_lanes = data[*pos] as usize;
+        *pos += 1;
+        if active_lanes == 0 {
+            return Ok(FastRansDecoder {
+                priors: &self.priors,
+                custom_tables: &self.custom_tables,
+                active_is_custom: &self.active_is_custom,
+                active_lanes: 1,
+                states: [RANS_L; LANES],
+                words: &[],
+                word_pos: 0,
+                token_idx: 0,
+            });
+        }
+        if active_lanes != 1 && active_lanes != LANES {
+            return Err("invalid lane count");
+        }
+
+        let state_bytes = active_lanes * 4;
+        if *pos + state_bytes + 4 > data.len() {
+            return Err("truncated rans states");
+        }
+        let mut states = [RANS_L; LANES];
+        for st in states.iter_mut().take(active_lanes) {
+            let v = u32::from_le_bytes(data[*pos..*pos + 4].try_into().unwrap());
+            if v < RANS_L {
+                return Err("corrupt rans initial state");
+            }
+            *st = v;
+            *pos += 4;
+        }
+        let word_count = u32::from_le_bytes(data[*pos..*pos + 4].try_into().unwrap()) as usize;
+        *pos += 4;
+        let words_bytes = word_count.checked_mul(2).ok_or("word count overflow")?;
+        if *pos + words_bytes > data.len() {
+            return Err("truncated rans word stream");
+        }
+        let words = &data[*pos..*pos + words_bytes];
+        *pos += words_bytes;
+
+        Ok(FastRansDecoder {
+            priors: &self.priors,
+            custom_tables: &self.custom_tables,
+            active_is_custom: &self.active_is_custom,
+            active_lanes,
+            states,
+            words,
+            word_pos: 0,
+            token_idx: 0,
+        })
+    }
+
+    /// Commit non-singleton custom tables from the validated frame into `priors` in O(1).
+    pub fn commit_frame(&mut self) {
+        for c in 0..self.priors.len() {
+            if self.active_is_custom[c]
+                && let Some(tbl) = self.custom_tables[c].take()
+                && !tbl.is_singleton()
+            {
+                self.priors[c] = tbl;
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) struct FastRansDecoder<'a> {
+    priors: &'a [SymbolTable],
+    custom_tables: &'a [Option<SymbolTable>],
+    active_is_custom: &'a [bool],
+    active_lanes: usize,
+    states: [u32; LANES],
+    words: &'a [u8],
+    word_pos: usize,
+    token_idx: usize,
+}
+
+#[cfg(target_os = "macos")]
+impl FastRansDecoder<'_> {
+    #[inline]
+    pub fn decode(&mut self, ctx: usize) -> Result<u8, &'static str> {
+        let tbl = if self.active_is_custom[ctx] {
+            self.custom_tables[ctx].as_ref().unwrap()
+        } else {
+            &self.priors[ctx]
+        };
         let lane = if self.active_lanes == 1 {
             0
         } else {

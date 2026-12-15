@@ -612,10 +612,36 @@ impl PatchCache {
     /// Deterministically insert a decoded 8x8 patch into the cache if it has sharp screen-like
     /// contrast (edge/glyph candidate) and isn't already flat. Called identically on enc & dec!
     pub fn maybe_insert(&mut self, recon: &YCoCgFrame, x0: usize, y0: usize, index_for_enc: bool) {
-        if x0 + 8 > recon.width || y0 + 8 > recon.height {
-            return;
+        let _ = self.maybe_insert_slices(
+            &recon.y,
+            &recon.co,
+            &recon.cg,
+            recon.width,
+            recon.height,
+            x0,
+            y0,
+            index_for_enc,
+        );
+    }
+
+    /// Same as `maybe_insert`, reading directly from planar slices (e.g., unified GPU memory)
+    /// and returning `Some(slot_index)` when a new patch was written.
+    #[allow(clippy::too_many_arguments)]
+    pub fn maybe_insert_slices(
+        &mut self,
+        y_plane: &[i16],
+        co_plane: &[i16],
+        cg_plane: &[i16],
+        width: usize,
+        height: usize,
+        x0: usize,
+        y0: usize,
+        index_for_enc: bool,
+    ) -> Option<usize> {
+        if x0 + 8 > width || y0 + 8 > height {
+            return None;
         }
-        let w = recon.width;
+        let w = width;
         let mut min_y = 255i16;
         let mut max_y = 0i16;
         let mut py = [0i16; 64];
@@ -625,10 +651,10 @@ impl PatchCache {
             let row = (y0 + r) * w + x0;
             for c in 0..8 {
                 let k = r * 8 + c;
-                let yv = recon.y[row + c];
+                let yv = y_plane[row + c];
                 py[k] = yv;
-                pco[k] = recon.co[row + c];
-                pcg[k] = recon.cg[row + c];
+                pco[k] = co_plane[row + c];
+                pcg[k] = cg_plane[row + c];
                 if yv < min_y {
                     min_y = yv;
                 }
@@ -639,7 +665,7 @@ impl PatchCache {
         }
         // Only cache high-contrast patches (glyphs, UI edges, icons — range >= 24).
         if max_y - min_y < 24 {
-            return;
+            return None;
         }
         let slot = self.cursor;
         self.y[slot] = py;
@@ -655,6 +681,7 @@ impl PatchCache {
             self.exact_map.insert(eh, slot as u16);
             self.coarse_map.insert(ch, slot as u16);
         }
+        Some(slot)
     }
 }
 

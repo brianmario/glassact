@@ -89,6 +89,33 @@ fn dct32() -> &'static [[i32; 32]; 32] {
     M.get_or_init(build_dct_matrix::<32>)
 }
 
+/// Emit exact fixed-point `Q=13` DCT-II constant matrices as MSL source so Metal kernels
+/// share bit-identical tables with the Rust CPU reference.
+#[cfg(target_os = "macos")]
+pub(crate) fn msl_dct_tables() -> String {
+    use std::fmt::Write;
+    fn emit<const N: usize>(out: &mut String, name: &str, m: &[[i32; N]; N]) {
+        let _ = writeln!(out, "constant int {name}[{N}][{N}] = {{");
+        for row in m {
+            out.push_str("    {");
+            for (i, &v) in row.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                let _ = write!(out, "{v}");
+            }
+            out.push_str("},\n");
+        }
+        out.push_str("};\n");
+    }
+    let mut s = String::with_capacity(10_000);
+    emit(&mut s, "DCT4", dct4());
+    emit(&mut s, "DCT8", dct8());
+    emit(&mut s, "DCT16", dct16());
+    emit(&mut s, "DCT32", dct32());
+    s
+}
+
 #[inline]
 fn round_shift(v: i64, bits: i32) -> i32 {
     if v >= 0 {

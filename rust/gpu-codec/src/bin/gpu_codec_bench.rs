@@ -12,13 +12,16 @@ use std::process::Command;
 use std::time::Instant;
 
 use glassact_gpu_codec::color::score_bgra;
+#[cfg(target_os = "macos")]
+use glassact_gpu_codec::metal_decoder::MetalDecoderSession;
 use glassact_gpu_codec::scap::{ScapReader, write_bgra_as_png};
 use glassact_gpu_codec::{DecoderSession, EncoderConfig, EncoderSession, FrameModeBreakdown};
 
 fn usage() -> ! {
     eprintln!(
         "usage: gpu-codec-bench --trace <file.scap> [--frames N] [--q Q1,Q2,...] \
-         [--threads N] [--ssimulacra2-every K] [--no-ibc] [--no-cache] [--no-palette] \
+         [--threads N] [--ssimulacra2-every K] [--metal-dec] [--verify-cpu] \
+         [--no-ibc] [--no-cache] [--no-palette] \
          [--no-checker] [--no-tx-skip] [--no-adaptive-chroma] [--no-filter] [--no-qpel] \
          [--no-golden] [--no-key-boost] [--per-frame]"
     );
@@ -32,6 +35,8 @@ fn main() {
     let mut qs: Vec<u8> = vec![12, 20, 28, 36];
     let mut ssimu2_every: Option<usize> = None;
     let mut per_frame = false;
+    let mut metal_dec = false;
+    let mut verify_cpu = false;
     let mut base_cfg = EncoderConfig::default();
 
     let mut i = 1;
@@ -82,6 +87,8 @@ fn main() {
             "--no-golden" => base_cfg.enable_golden = false,
             "--no-key-boost" => base_cfg.enable_key_boost = false,
             "--per-frame" => per_frame = true,
+            "--metal-dec" => metal_dec = true,
+            "--verify-cpu" => verify_cpu = true,
             _ => usage(),
         }
         i += 1;
@@ -116,6 +123,16 @@ fn main() {
         cfg.q = q;
         let mut enc = EncoderSession::new(cfg.clone());
         let mut dec = DecoderSession::new(cfg.enable_patch_cache);
+        #[cfg(target_os = "macos")]
+        let mut gpu_dec_opt = if metal_dec {
+            Some(
+                MetalDecoderSession::new(cfg.enable_patch_cache).expect("MetalDecoderSession::new"),
+            )
+        } else {
+            None
+        };
+        #[cfg(not(target_os = "macos"))]
+        let _ = (metal_dec, verify_cpu);
 
         let mut total_bytes = 0usize;
         let mut key_bytes = 0usize;
@@ -126,6 +143,13 @@ fn main() {
         let mut s2_scores: Vec<f64> = Vec::new();
         let mut enc_s = 0.0_f64;
         let mut dec_s = 0.0_f64;
+        let mut gpu_parse_s = 0.0_f64;
+        let mut gpu_exec_s = 0.0_f64;
+        let mut gpu_wall_s = 0.0_f64;
+        let mut gpu_cache_s = 0.0_f64;
+        let mut gpu_total_s = 0.0_f64;
+        let mut gpu_inter_s = 0.0_f64;
+        let mut gpu_inter_exec_s = 0.0_f64;
         let mut agg = FrameModeBreakdown::default();
 
         for (fi, bgra) in frames_bgra.iter().enumerate() {
@@ -133,28 +157,66 @@ fn main() {
             let res = enc.encode_bgra(bgra, w, h, fi == 0);
             enc_s += t0.elapsed().as_secs_f64();
 
-            let t1 = Instant::now();
-            let decoded = dec.decode_frame(&res.bytes).expect("decoder must succeed");
-            dec_s += t1.elapsed().as_secs_f64();
-
-            if res.recon != decoded {
-                let first_y = res.recon.y.iter().zip(&decoded.y).position(|(a, b)| a != b);
-                let first_co = res
-                    .recon
-                    .co
-                    .iter()
-                    .zip(&decoded.co)
-                    .position(|(a, b)| a != b);
-                let first_cg = res
-                    .recon
-                    .cg
-                    .iter()
-                    .zip(&decoded.cg)
-                    .position(|(a, b)| a != b);
-                panic!(
-                    "BIT-EXACT MISMATCH at q={q} frame={fi} (y={first_y:?}, co={first_co:?}, cg={first_cg:?})"
-                );
-            }
+            let dec_bgra: Vec<u8> = {
+                #[cfg(target_os = "macos")]
+                if let Some(gpu_dec) = gpu_dec_opt.as_mut() {
+                    let (gbgra, gt) = gpu_dec
+                        .decode_frame_bgra(&res.bytes)
+                        .expect("metal decoder must succeed");
+                    gpu_parse_s += gt.cpu_parse_s;
+                    gpu_exec_s += gt.gpu_exec_s;
+                    gpu_wall_s += gt.gpu_wall_s;
+                    gpu_cache_s += gt.cache_update_s;
+                    gpu_total_s += gt.total_s;
+                    if fi > 0 {
+                        gpu_inter_s += gt.total_s;
+                        gpu_inter_exec_s += gt.gpu_exec_s;
+                    }
+                    dec_s += gt.total_s;
+                    if verify_cpu {
+                        let cpu_ycc = dec.decode_frame(&res.bytes).expect("cpu dec");
+                        assert_eq!(res.recon, cpu_ycc, "enc!=cpu_dec at q={q} f={fi}");
+                        let cpu_bgra = cpu_ycc.to_bgra();
+                        assert_eq!(
+                            gbgra,
+                            &cpu_bgra[..],
+                            "METAL DEC BGRA MISMATCH at q={q} f={fi}"
+                        );
+                    }
+                    gbgra.to_vec()
+                } else {
+                    let t1 = Instant::now();
+                    let decoded = dec.decode_frame(&res.bytes).expect("decoder must succeed");
+                    dec_s += t1.elapsed().as_secs_f64();
+                    if res.recon != decoded {
+                        let first_y = res.recon.y.iter().zip(&decoded.y).position(|(a, b)| a != b);
+                        let first_co = res
+                            .recon
+                            .co
+                            .iter()
+                            .zip(&decoded.co)
+                            .position(|(a, b)| a != b);
+                        let first_cg = res
+                            .recon
+                            .cg
+                            .iter()
+                            .zip(&decoded.cg)
+                            .position(|(a, b)| a != b);
+                        panic!(
+                            "BIT-EXACT MISMATCH at q={q} frame={fi} (y={first_y:?}, co={first_co:?}, cg={first_cg:?})"
+                        );
+                    }
+                    decoded.to_bgra()
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    let t1 = Instant::now();
+                    let decoded = dec.decode_frame(&res.bytes).expect("decoder must succeed");
+                    dec_s += t1.elapsed().as_secs_f64();
+                    assert_eq!(res.recon, decoded);
+                    decoded.to_bgra()
+                }
+            };
 
             if fi == 0 {
                 key_bytes = res.bytes.len();
@@ -162,7 +224,6 @@ fn main() {
             total_bytes += res.bytes.len();
             add_breakdown(&mut agg, &res.breakdown);
 
-            let dec_bgra = decoded.to_bgra();
             let m = score_bgra(bgra, &dec_bgra, w, h);
             if per_frame {
                 let b = &res.breakdown;
@@ -250,6 +311,27 @@ fn main() {
             enc_s,
             dec_s,
         );
+        if metal_dec {
+            let nf = n as f64;
+            let n_inter = (n.saturating_sub(1)).max(1) as f64;
+            println!(
+                "     metal-dec: total {:.2} ms/f ({:.0} fps) · inter {:.2} ms/f ({:.0} fps, gpu {:.2} ms/f) · breakdown: parse {:.2} + gpu_wall {:.2} (hw {:.2}) + cache {:.2} ms/f{}",
+                gpu_total_s * 1000.0 / nf,
+                nf / gpu_total_s.max(1e-9),
+                gpu_inter_s * 1000.0 / n_inter,
+                n_inter / gpu_inter_s.max(1e-9),
+                gpu_inter_exec_s * 1000.0 / n_inter,
+                gpu_parse_s * 1000.0 / nf,
+                gpu_wall_s * 1000.0 / nf,
+                gpu_exec_s * 1000.0 / nf,
+                gpu_cache_s * 1000.0 / nf,
+                if verify_cpu {
+                    " [bit-exact vs CPU verified]"
+                } else {
+                    ""
+                },
+            );
+        }
         println!(
             "     modes: sb32(skip={} gold={} glob={} inter={} intra={} solid={}) mb16(skip={} inter={} intra={} solid={}) b8(skip={} inter={} coarse={} check={} ibc={} cache={} pal={}) chroma(0={} 420={} 444={})",
             agg.sb32_skip,
