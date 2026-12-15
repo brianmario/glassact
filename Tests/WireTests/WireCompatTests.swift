@@ -141,16 +141,18 @@ import GlassActWire
         #expect(WireCaps.videoAV1_10Bit == 1 << 23)
         #expect(WireCaps.audioRedundancy == 1 << 24)
         #expect(WireCaps.webpl10 == 1 << 25)
+        #expect(WireCaps.videoMultiRegion == 1 << 26)
         #expect(WireCaps.displayList == 1 << 31) // Duo Desktop's, as its builds send it
         #expect(PixelFormat.bgra8sRGB == 1)
         #expect(PixelFormat.rgb10a2 == 2)
-        // the released fixtures' caps are made of known bits only, and none of them is bit 7, 8, 13, 23, 24 or 25
+        // the released fixtures' caps are made of known bits only, and none of them is bit 7, 8, 13, 23, 24, 25 or 26
         #expect(0x0E71 & WireCaps.videoAV1GlassAct == 0 && 0x0011 & WireCaps.videoAV1GlassAct == 0)
         #expect(0x0E71 & WireCaps.videoReducedFrames == 0 && 0x0011 & WireCaps.videoReducedFrames == 0)
         #expect(0x0E71 & WireCaps.lossyTiles == 0 && 0x0011 & WireCaps.lossyTiles == 0)
         #expect(0x0E71 & WireCaps.videoAV1_10Bit == 0 && 0x0011 & WireCaps.videoAV1_10Bit == 0)
         #expect(0x0E71 & WireCaps.audioRedundancy == 0 && 0x0011 & WireCaps.audioRedundancy == 0)
         #expect(0x0E71 & WireCaps.webpl10 == 0 && 0x0011 & WireCaps.webpl10 == 0)
+        #expect(0x0E71 & WireCaps.videoMultiRegion == 0 && 0x0011 & WireCaps.videoMultiRegion == 0)
         // Transient lossy VP8 (`0x0C`) is never valid inside DELTA or CACHE (INV-3, INV-8);
         // lossless 10-bit bit-split VP8L (`0x0D`) is valid both top-level and inside DELTA / CACHE.
         #expect(Opcode.webp == 0x0C)

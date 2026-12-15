@@ -120,6 +120,7 @@ public final class HybridRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
     private let converter444: YCbCr444Converter?
     // the caller's queue
     private var colorMode: ColorMode = .sRGB8
+    private var targetFrameRate = 0
     private var width = 0
     private var height = 0
     private var onFrame: (([UInt8], Bool, [UInt8]?) -> Void)?
@@ -179,6 +180,10 @@ public final class HybridRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
 
     public func setColorMode(_ mode: ColorMode) {
         colorMode = mode
+    }
+
+    public func setTargetFrameRate(_ hz: Int) {
+        targetFrameRate = hz
     }
 
     private var tenBitColorDescription: AV1HybridEncoder.ColorDescription? {
@@ -663,12 +668,20 @@ public final class HybridRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
         let stream: (width: Int, height: Int)? = codedWidth != width ? (width, height) : nil
         let measures = reducedAllowed && !chroma444 && !colorMode.is10Bit
         let colorDesc = tenBitColorDescription
+        let highRefresh = targetFrameRate > 60
         shared.control.async { [weak self] in
             guard shared.owner == token else { return }
             if shared.streaming { shared.encoder.endStream() }
             let e = shared.encoder
             e.interFrames = true
             e.returnsPlanes = false
+            // At high refresh (> 60 Hz, including 5K 120 Hz tandem halves of 1,760–1,840 SBs),
+            // lower `newPictureEffort.minSuperblocks` from 2400 to 900 (matching
+            // `learnedPruneMinSuperblocks`) so half-5K slices keep fast inter effort instead
+            // of dropping back to full RDOQ+CDEF (~75 fps). 60 Hz streams stay bit-identical.
+            var effort = AV1HybridEncoder.NewPictureEffort.standard
+            if highRefresh { effort.minSuperblocks = 900 }
+            e.newPictureEffort = effort
             // eight tile columns, as the encoder was measured (fewer where the picture is narrower)
             let sb128 = (w + 127) / 128
             e.tiling = (min(3, sb128 <= 1 ? 0 : Int(ceil(log2(Double(sb128))))), 0)

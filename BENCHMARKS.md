@@ -354,6 +354,8 @@ the numbers and the reasoning.
 | Video-region host prep: fused parallel in-place `diffAndUpdateRegion` (no `regionScratch`, reused `regionPixels`), incremental `I420Converter.convertRect` into pooled shared `MTLBuffer`s (`PlanePool` / `PooledPlanes`, zero-copy GPU binding on 64×64-aligned regions), and 8-band parallel `CVPixelBuffer` copy in `VTHEVCRegionEncoder` | kept (`dirtyRects` band scoping in `diffAndUpdateRegion` rejected: real macOS dirty rects occasionally under-report ~10 changed tiles inside scrolling windows; `>= 75 %` full-frame `vImage` fallback kept for `photos`) | 5K 300-frame `--mode loop` (M4 Pro, Release, byte-identical tiles & video): `--video hybrid` host encode **−38.6 to −46.9 %** (p50 **2.99–4.35×**: `tabs` 3329 → **766 µs**, `scroll-win` 3433 → **971 µs**, `photos` 4364 → **1458 µs**), submits **4.2–11.0×** (`tabs` 241.6 → **21.9 ms**, `window-open-close` 159.3 → **23.5 ms**, `scroll-win` 232.1 → **55.6 ms**, `photos` 146.8 → **150.3 ms** with 0 allocs); `--video vt` host encode **−36.4 to −47.3 %** (p50 **2.58–3.11×**), VT submits **1.44–1.78×**; deletes 59 MB `regionScratch` and 6.6 GB/300f `[UInt8]` churn | [entry](#fused-parallel-video-region-diff-zero-copy-pooled-i420-and-parallel-hevc-pixel-buffer-copy-2026-12-11) |
 | LAN lossless-first motion gate (`CrispMotionGate`: automatic on eligible LAN in `Balanced` & `Prefer Sharpness`; off in `Prefer Smooth Motion` and WAN) | kept (zero wire/UI changes; `GLASSACT_NO_CRISP_LAN=1` kill switch; initial prototype fixed stale repaint drops, Pass-1 owed deferrals, slow-start deferrals, and 60 s cold-start capacity latch) | 5K 200 Mbit/s LAN (`--video hybrid`, 30 s traces, M4 Pro): `Balanced` cuts video coverage `scroll-win` **99.2 → 2.5 %** (0 drops, Viewer video CPU **31× less**), `ide` **97.9 → 12.8 %** (9× less), `tabs` **96.3 → 26.1 %**, `cursor-drag` **40.3 → 16.0 %**, `window-open-close` **76.8 → 32.3 %**, `app-switch` **85.2 → 46.1 %**, `typing-cc` **9.9 → 4.2 %**; `Prefer Sharpness` reaches **0.0 % video** on `typing-cc`, `tabs` (Viewer CPU **73× less**), and `ide` (**7/7 exact in 50 ms**, **18× less**), `cursor-drag` **11.2 %** (3/3 exact in 0 ms), `scroll-win` **17.7 %**; heavy motion (`maps`, `photos`, `images-scroll`, `movie`) hands off cleanly to AV1 (0 ms queue p95); 3 Mbit/s WAN & 5 Mbit/s low-RTT adversarial stress unchanged/improved; faulted goldens byte-identical | [entry](#lan-lossless-first-motion-gating-crispmotiongate-2026-12-11) |
 | 10-bit AV1 CPU/SIMD speedups (`perf/av1-10bit`, zero wire changes): `motion.rs` `pack8_u16` + ID-keyed `GOLDEN_FRAME` hash cache (`av1enc_motion_set_ids`), range-checked `i16x8` `inv_txfm2d_10` (`W10`), NEON/SSE4.1 `add_residual_sample`, NEON `dequant_i32_bd`, `I420_10Converter` SIMD4/10-band, and `x86_64` SSE4.1 `deblock` + `cdef` (`lf_sse.rs`, `sse.rs`) | kept (`Metal`-fused `RGB10A2 → I420_10 + proxy8` not built: `k_proxy8` is only ~0.3 ms GPU and CPU `I420_10Converter` is `0.637 ms` parallel without a 59 MB copy or GPU queue stall) | bit-identical streams (`srgb` `9c062d68376040f8`, `10bit` `269c6d569bb64ba3`, `hdr` `797219f90f5cd84e`); M4 Pro 5K `video`: `10bit` `av1seq` **47.2 → 51.7 fps** (`deciding them` **10.34 → 6.94 ms**, `OwnAV1` **12.24 → 11.07 ms**), `hdr` **61.6 → 63.8 fps** (`OwnAV1` **9.81 → 8.65 ms**), `srgb` **54.8 → 60.7 fps**; 5K `pace` 60 Hz `10bit` **48.0 → 51.0–53.3 fps** (`ticks late` **26 → 0**, `engine's tick` **8.23 → 5.56–6.12 ms**), `hdr` **43.3 → 55.3 fps** (`ticks late 0`); 5K `movie` 120 Hz `10bit` **52.0 → 60.7 fps** (matches 8-bit `60.7 fps`); 5K `I420_10Converter` fwd **0.755 → 0.637 ms** / inv **0.955 → 0.678 ms**; `x86_64` Rosetta 1080p postfilter `deblock` **4.0×** (`9.01 → 2.23 ms` 8b, `9.32 → 2.34 ms` 10b) and `cdef` **21.3–21.4×** (`117.4–117.9 → 5.50 ms`) | [entry](#10-bit-av1-cpussimd-speedups-motion-hash-cache-16-bit-itx-residual-i420_10-and-x86_64-sse41-postfilters-2026-12-14) |
+| 5K @ 120 Hz 2-region spatial tandem (`feat/5k-120fps-tandem`, `WireCaps.videoMultiRegion = 1 << 26`): top 22 tile rows VT HEVC + bottom 23 tile rows Glass Act Hybrid AV1, `VideoRegionEncoder.setTargetFrameRate` (`ExpectedFrameRate = 120` on VT + `minSuperblocks = 900` on Hybrid at `> 60 Hz`), 2-slot concurrent VT decode + single-pass Metal compositor, LAN-RTT cold-start gate | kept (horizontal 22/23 split; `GLASSACT_NO_TANDEM=1` opt-out; 60 Hz & 2 Mbit/s thin links unchanged) | M4 Pro 5K `pace` @ 120 Hz (idle load 1.7–2.4): `movie` sRGB solo `57.3` HEVC / `60.7` Hybrid → **`112.0` (180 f) / `118.7` fps (540 f, 4.5 s)** (`HEVC 119.1`, `Hybrid 118.7`, p50 `20.9 / 17.6 ms`, `1.42 ms` tick, 0 late); `movie` HDR10 solo `56.7 / 66.0` → **`109.3` (180 f) / `111.6` fps (540 f)** (`43.2 KB/f`); `video` HDR10 solo `54.0 / 54.7` → **`110.0` fps** (`70.8 KB/f`); warm back-to-back matrix (load 3.4–8.9): `movie` sRGB `49.3 / 61.3 → 91.3–98.2 fps`, HDR10 `51.3 / 60.7 → 94.0–98.4 fps`, `video` sRGB `50.7 / 51.3 → 95.3 fps` (−18 % B), `video` HDR10 `52.0 / 54.0 → 97.3 fps`; 5K `replay --capture-hz 120 --present-frames 120`: Host enc p50 **23.5 / 31.9 → 18.5 ms** (sRGB), **33.1 → 20.3 ms** (HDR10), 2-slot `native VT + Metal` **`4.310 ms`** sRGB (**4.05×** vs BGRA IOSurface `17.461 ms`, render `0.904 ms`) / **`4.561 ms`** HDR10 (**3.18×** vs `14.492 ms`), all faulted goldens byte-exact (`PSNR 43.50 dB`, `SSIM 0.9818`), 2 Mbit/s thin-link bit-identical to `--no-tandem` | [entry](#5k--120-hz-spatial-tandem-concurrent-vt-hevc--hybrid-av1-and-2-slot-metal-compositing-2026-12-14) |
+| `VTHEVCRegionEncoder` CPU `vImage` BGRA→NV12 input & `kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality` at 120 Hz; vertical 50/50 split | measured, not kept | on 5K `movie` sRGB 540 f @ 120 Hz, `kVTCompressionPropertyKey_ExpectedFrameRate = 120` alone already lifted sustained HEVC from `93.3 → 119.1 fps` (`118.7` combined) with zero quality compromise, zero Intel CPU conversion cost, and zero color-matrix drift; `vt-nv12` matched `119.1 fps` without raising combined fps, and `PrioritizeEncodingSpeedOverQuality` shaved ~2.6 ms p50 at potential quality cost; vertical split gained +8 fps on bottom-heavy `video` sRGB (`103.3` vs `95.3`) but lost contiguous zero-copy `regionPixels` slices | [entry](#5k--120-hz-spatial-tandem-concurrent-vt-hevc--hybrid-av1-and-2-slot-metal-compositing-2026-12-14) |
 
 **Rate control and transport**
 
@@ -446,6 +448,86 @@ answered; each result stays in the log.
 Newest first. Entries keep the names and numbers of their day: a later
 entry may supersede an earlier one, and the decisions table above says
 which.
+
+### 5K @ 120 Hz Spatial Tandem: concurrent VT HEVC + Hybrid AV1 and 2-slot Metal compositing (2026-12-14)
+
+Apple M4 Pro, Release `glassact-bench` (`feat/5k-120fps-tandem`). A single 5K (`5120×2880`)
+encoder peaks around 50–65 fps on Apple Silicon whether on the hardware HEVC Media Engine or
+Glass Act's GPU+CPU Hybrid AV1 encoder, because each engine hits its own independent silicon
+ceiling (Media Engine vs GPU+CPU). Splitting 5K horizontally into two disjoint regions —
+region 0 top 22 tile rows (`5120×1408`) on hardware VT HEVC + region 1 bottom 23 tile rows
+(`5120×1472`) on Glass Act Hybrid AV1 — behind additive `WireCaps.videoMultiRegion = 1 << 26`
+doubles full-5K throughput into the 100–120 fps regime in both 8-bit sRGB/P3 and 10-bit P3 HDR10.
+
+**Two 120 Hz tuning bottlenecks found and resolved before landing:**
+1. **`NewPictureEffort.standard.minSuperblocks = 2400` threshold cliff:** full 5K (`3,600` SBs)
+   engaged fast inter effort, but splitting it in half dropped the Hybrid AV1 slice to `1,840` SBs
+   (`< 2,400`), silently turning off `NewPictureEffort` (`fast = 0/111`, full RDOQ + CDEF,
+   GPU `17.94 ms` + CPU `11.77 ms` → `74.7 fps`, p50 `33.2 ms`). Adding
+   `VideoRegionEncoder.setTargetFrameRate(_ hz:)` and lowering `minSuperblocks` to `900` (matching
+   `learnedPruneMinSuperblocks`) when `hz > 60` cut Hybrid AV1 stage times to GPU `8.40 ms` +
+   CPU `6.06 ms` (`wall 7.13 ms`), lifting half-5K Hybrid AV1 from `74.7 → 112.0–118.7 fps` at
+   identical bytes (`33.7 → 33.7 KB/f` sRGB; `24.5 → 21.3 KB/f` HDR10) while keeping 60 Hz streams
+   100 % bit-identical.
+2. **VideoToolbox sustained 120 Hz DVFS clock hint:** without
+   `kVTCompressionPropertyKey_ExpectedFrameRate`, M4 Pro's HEVC Media Engine ran `5120×1408` at
+   `113.3 fps` for ~1.5 s then downclocked to `93.3 fps` (p50 `26.9 ms`) over 4.5 s (540 frames).
+   Setting `ExpectedFrameRate = targetFrameRate` when `hz > 60` sustained **`119.1 fps`**
+   (`536 / 540` frames, p50 `20.9 ms`, p95 `22.0 ms`) in sRGB and **`115.1 fps`** in HDR10 with
+   zero quality compromise. Alternatives tested and rejected over 540 frames (`5K movie` sRGB):
+   - CPU `vImage` BGRA→NV12 input (`--vt-nv12`): matched `119.1 fps` (p50 `18.4 ms`, `118.2`
+     combined) without beating `ExpectedFrameRate = 120` alone (`118.7` combined), so skipped to
+     avoid extra Intel CPU cost and color-matrix risk.
+   - `kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality`: lowered p50 to `17.3 ms`
+     (`118.7 fps` HEVC / `117.6` combined), unneeded alongside `ExpectedFrameRate = 120`.
+   - Split-ratio sweep on 5K (`45` tile rows): `22/23` (`5120×1408` HEVC = 128-aligned +
+     `5120×1472` Hybrid) hit `118.7 fps` steady-state on `movie` sRGB and `110.0 fps` on `video`
+     HDR10; `23/22` (`5120×1472` HEVC + `5120×1408` Hybrid) raised bottom-dense `video` sRGB
+     (`89.3 → 111.3 fps`) at the cost of `movie` sRGB steady-state (`118.7 → 111.1 fps`) and
+     `video` HDR10 (`110.0 → 106.7 fps`); `24/21` and `25/20` pushed HEVC down to `100–101 fps`.
+     Kept `22/23` (`floor(rows/2)` HEVC + `ceil(rows/2)` Hybrid) for contiguous zero-copy
+     `regionPixels` slices, lower bytes, and 118+ fps steady-state on symmetric 5K content.
+3. **Cold-start thin-link guard:** unmeasured cold start (`videoRate.rate == 0 && linkCap == 0`)
+   originally formed tandem on 30–40 ms WAN links before link capacity was known (2 keyframes on
+   2 Mbit/s `photos`, PSNR `37.59 dB`). Gating unmeasured cold-start tandem on LAN-class RTT
+   (`srttUS ≤ 15 ms`, upgrading in place via `upgradeRegionCodec` once a higher-RTT link proves
+   `≥ 20 Mbit/s`) made 2 Mbit/s `photos` 100 % bit-identical to `--no-tandem` (`PSNR 38.44 dB`,
+   `SSIM 0.9741`, 1 keyframe).
+
+**Real-time 5K @ 120 Hz `pace` (`--every 8.333 --pending 3`, M4 Pro):**
+
+Idle runs (`uptime` load `1.7–2.4`):
+
+| trace & color | solo VT HEVC | solo Hybrid AV1 | **tandem horiz (5120×1408 HEVC + 5120×1472 AV1)** | tick avg / late |
+|---|---|---|---|---|
+| 5K `movie` sRGB (180 f, 1.5 s) | `57.3 fps` (p50 `41.9 ms`, `165.1 KB/f`) | `60.7 fps` (p50 `36.9 ms`, `61.1 KB/f`) | **`112.0 fps`** (`113.3` HEVC p50 `20.7 ms` + `112.0` AV1 p50 `17.6 ms`, `111.7 KB/f`) | `1.83 ms` / `0` |
+| 5K `movie` sRGB steady (540 f, 4.5 s) | — | — | **`118.7 fps`** (`119.1` HEVC p50 `20.9 ms` + `118.7` AV1 p50 `17.6 ms`, `109.9 KB/f`) | `1.42 ms` / `0` |
+| 5K `movie` HDR10 (180 f, 1.5 s) | `56.7 fps` (p50 `43.2 ms`, `56.8 KB/f`) | `66.0 fps` (p50 `35.3 ms`, `37.5 KB/f`) | **`109.3 fps`** (`109.3` HEVC p50 `20.6 ms` + `110.0` AV1 p50 `19.2 ms`, `46.5 KB/f`) | `2.30 ms` / `0` |
+| 5K `movie` HDR10 steady (540 f, 4.5 s) | — | — | **`111.6 fps`** (`115.1` HEVC p50 `20.9 ms` + `111.6` AV1 p50 `18.8 ms`, `43.2 KB/f`) | `1.85 ms` / `0` |
+| 5K `video` sRGB (180 f, skip 220) | `58.0 fps` (p50 `41.7 ms`, `198.5 KB/f`) | `45.3 fps` (p50 `47.4 ms`, `194.6 KB/f`) | **`89.3 fps`** (`113.3` HEVC p50 `17.9 ms` + `89.3` AV1 p50 `24.4 ms`, `166.0 KB/f`) | `2.96 ms` / `0` |
+| 5K `video` HDR10 (180 f, skip 220) | `54.0 fps` (p50 `44.8 ms`, `74.1 KB/f`) | `54.7 fps` (p50 `41.2 ms`, `90.6 KB/f`) | **`110.0 fps`** (`116.7` HEVC p50 `17.0 ms` + `110.0` AV1 p50 `19.9 ms`, `70.8 KB/f`) | `2.20 ms` / `0` |
+
+Serialized back-to-back matrix (`uptime` load `3.39 → 8.96`, all runs from final binary):
+- 5K `movie` sRGB: solo HEVC `49.3 fps` / solo Hybrid `61.3 fps` → tandem horiz **`91.3 fps`** (`91.3` / `104.7`, `112.9 KB/f`, tick `1.87 ms`, 0 late), tandem vert `90.0 fps` (`90.0` / `110.7`), steady 540 f **`98.2 fps`** (`98.2` / `113.6`, tick `1.47 ms`, 0 late).
+- 5K `movie` HDR10: solo HEVC `51.3 fps` / solo Hybrid `60.7 fps` → tandem horiz **`94.0 fps`** (`94.0` / `111.3`, `50.3 KB/f`, tick `1.91 ms`, 0 late), steady 540 f **`98.4 fps`** (`98.4` / `117.3`, tick `1.81 ms`, 0 late).
+- 5K `video` sRGB (skip 220): solo HEVC `50.7 fps` (`202.7 KB/f`, 107 late) / solo Hybrid `51.3 fps` (`203.5 KB/f`) → tandem horiz **`95.3 fps`** (`96.7` / `95.3`, **`166.9 KB/f`**, −18 % bytes, tick `2.10 ms`, 0 late), tandem vert **`103.3 fps`** (`103.3` / `104.7`, `183.0 KB/f`).
+- 5K `video` HDR10 (skip 220): solo HEVC `52.0 fps` (`72.8 KB/f`) / solo Hybrid `54.0 fps` (`92.0 KB/f`) → tandem horiz **`97.3 fps`** (`98.0` / `97.3`, `75.6 KB/f`, −18 % vs AV1, tick `2.25 ms`, 0 late).
+
+**Full-loop 5K @ 120 Hz `replay` + 2-slot concurrent VT decode & Metal presentation (`movie`, 120 f, 200 Mbit/s LAN, `--encode-headroom --golden --present-frames 120`):**
+
+| mode & color | Host enc p50 / p95 | Host CPU enc | video bytes | real VT inter dec mean / p50 | BGRA VT + IOSurface mean | **native VT + Metal mean (p50 / p95, render)** | golden |
+|---|---|---|---|---|---|---|---|
+| `vt` sRGB | `23.5 / 25.5 ms` | `264.4 ms` | `7.58 MB` | `9.58 / 9.20 ms` | `17.058 ms` | `4.343 ms` (`4.331 / 5.353`, `0.943 ms`) | byte-exact |
+| `hybrid` sRGB | `31.9 / 36.9 ms` | `647.0 ms` | `7.43 MB` | `10.45 / 10.49 ms` | `18.260 ms` | `4.264 ms` (`4.026 / 5.683`, `1.023 ms`) | byte-exact |
+| `hybrid-hevc --no-tandem` sRGB | `30.9 / 37.2 ms` | `167.1 ms` | `7.43 MB` | `10.16 / 9.62 ms` | `17.499 ms` | `4.270 ms` (`4.057 / 5.906`, `1.019 ms`) | byte-exact |
+| **`hybrid-hevc` (2-slot tandem) sRGB** | **`18.5 / 34.9 ms`** | **`230.4 ms`** | `7.77 MB` | **`5.58 / 5.22 ms`** (per half) | `17.461 ms` | **`4.310 ms`** (`4.275 / 5.089`, **`0.904 ms`**) | byte-exact |
+| `vt` HDR10 | `18.5 / 19.1 ms` | `265.9 ms` | `5.41 MB` | `4.70 / 4.34 ms` | `12.855 ms` | `4.405 ms` (`4.135 / 5.438`, `1.246 ms`) | byte-exact |
+| `hybrid` HDR10 | `33.1 / 39.1 ms` | `245.8 ms` | `4.51 MB` | `4.69 / 4.35 ms` | `13.039 ms` | `4.547 ms` (`4.168 / 7.815`, `1.246 ms`) | byte-exact |
+| **`hybrid-hevc` (2-slot tandem) HDR10** | **`20.3 / 32.8 ms`** | **`257.0 ms`** | `4.85 MB` | **`3.07 / 2.70 ms`** (per half) | `14.492 ms` | **`4.561 ms`** (`4.154 / 6.840`, **`1.343 ms`**) | byte-exact |
+
+- **2-slot Metal compositing overhead:** zero added render cost vs 1-slot (`0.904` vs `0.943–1.023 ms` in sRGB; `1.343` vs `1.246 ms` in HDR10 PQ→linear EDR), **4.05×** faster than BGRA IOSurface in sRGB and **3.18×** in HDR10, finishing in **4.3–4.6 ms** (3.7–4.0 ms headroom inside the `8.333 ms` 120 Hz budget).
+- **Faulted 120 Hz tandem golden** (`movie`, `drop 5% / dup 1% / reorder 10%`, `latency 2-6 ms`, seed 1): `240/240` tandem frames applied, `0` undecodable, **`PSNR 43.50 dB`**, **`SSIM 0.9818`** (`min 0.9773`), `settled: true`, `canvas byte-identical: true`.
+- **Thin-link non-regression** (`photos`, `2 Mbit/s`, `500 ms` buffer, `latency 30-40 ms`, `--capture-hz 120`): default `hybrid-hevc` and `--no-tandem` are **100 % bit-identical** (`9,493` datagrams, `10.00 MB`, `2` video frames / `1` keyframe, `PSNR 38.44 dB`, `SSIM 0.9741`, byte-exact settle).
 
 ### 8+2 bit-split 10-bit lossless VP8L tiles, keyframes, Metal GPU offload, and HDR AVIF stills (2026-12-14)
 

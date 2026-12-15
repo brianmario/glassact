@@ -493,6 +493,7 @@ byte t/8, LSB first. Missing trailing bytes count as 0.
 | 23 | videoAV1_10Bit | 10-bit AV1 Main Profile (`seq_profile = 0`, `high_bitdepth = 1`, 4:2:0, `av1C` byte 2 `0x4C`) for `.p3_10` SDR and `.p3HDR10` PQ HDR sessions (§4.6, §5). Advertised by Hosts with Glass Act's hybrid AV1 encoder and Viewers whose active AV1 decoder handles 10-bit (`VTRegionDecoder.canDecodeAV1_10Bit` P010 or `OwnAV1RegionDecoder`). Released peers omit it and fall back to HEVC Main10 |
 | 24 | audioRedundancy | Piggybacked low-bitrate secondary CELT redundancy (`RED`) inside `0x42` extended audio datagrams (`hasRedundancy` / `redStereoFallback` flags, 1–2 delayed `{offset, len, celt}` blocks ahead of the primary payload, §3.3, §4.1, §5). Requires `audioEnhanced`. Cuts 5 % loss FEC overhead to ~7–17 % on 5.1/7.1 and ~22–30 % on Stereo with zero extra UDP packets and 5–20 ms lookahead; peers without it fall back to `0x43` strided XOR (§12) |
 | 25 | webpl10 | Viewer → host in `HELLO_OK`: the viewer decodes 8+2 bit-split 10-bit lossless VP8L tiles (`Opcode.webpl10 = 0x0D`, top-level and inside `DELTA`/`CACHE`), striped 10-bit lossless keyframes (`KeyframeCodec.webpl10Striped = 4`), and MSB8 striped 10-bit lossy cold-start first paints (`KeyframeCodec.webpLossy10Striped = 5`, §3.4, §3.7, §4.3, §4.7). Only the viewer's bit matters: older 10-bit Viewers omit it and stay on `LZ4`/`LZBITMAP`/`RAW` tiles without 10-bit WebP keyframes (§12) |
+| 26 | videoMultiRegion | 2-region spatial tandem video (§4.6, §5): the Host may split a large high-refresh display (≥ 8 MP, e.g. 4K/5K at 120 Hz) horizontally into two disjoint regions (region 0 top VT HEVC + region 1 bottom Glass Act Hybrid AV1) decoded concurrently on the Viewer and composited in one Metal pass. Advertised by Hosts with Glass Act AV1 + HEVC (`tandemEnabled`) and Viewers with hardware AV1 + HEVC decode; released peers omit it and stay on 1-region video (§12) |
 | 31 | displayList | the host lists its displays and shares the one the viewer picks (DISPLAY_LIST, DISPLAY_SELECT, §4.10). Only the host's bit matters. Bit 31 and types 0x60–0x62 are Duo Desktop's (github.com/Stratechery/duo-desktop), taken as its builds send them |
 
 **Color negotiation (`ColorMode`, `ColorPreference`).** Both peers compute the
@@ -1037,6 +1038,37 @@ first negotiated codec whose encoder starts; START carries its id.
 - A Host whose AV1 encoder runs prefers AV1 (codec 3), then HEVC. A
   Viewer advertises AV1 only when its user opts in, so the choice is the
   Viewer's; every other session runs HEVC.
+- **2-region spatial tandem (`WireCaps.videoMultiRegion`, bit 26; `GLASSACT_NO_TANDEM=1`
+  to opt out):** a single 5K encoder peaks around 55–65 fps on Apple Silicon
+  (either hardware VT HEVC on the Media Engine or Hybrid AV1 on GPU+CPU). When
+  both sides negotiate `videoMultiRegion`, `highRefresh`, Glass Act Hybrid AV1,
+  and HEVC on a display ≥ 8 MP (`defaultTandemMinPixels = 8_000_000`, ≥ 4 tile
+  rows) over a fast link (`≥ 20 Mbit/s` measured/capped rate, or unmeasured cold
+  start on LAN-class RTT `srttUS ≤ 15 ms`; higher-RTT WAN paths start on
+  single-region AV1 and upgrade in place via `upgradeRegionCodec` once
+  throughput proves `≥ 20 Mbit/s` or once Hybrid AV1 kernels finish compiling),
+  `HostEngine` splits the pinned full-screen region horizontally at
+  `splitRow = r0 + (r1 - r0 + 1) / 2` (at 5K `5120×2880`: region 0 top 22 tile
+  rows = `5120×1408` on hardware VT HEVC + region 1 bottom 23 tile rows =
+  `5120×1472` on Glass Act Hybrid AV1).
+  - Both halves share one page-aligned `regionPixels` buffer (`slot1.pixelByteOffset = h0 * w * 4`,
+    zero extra copy or allocation) and one parallel `diffAndUpdateRegion` pass;
+    if only one half changes on a tick, only that half's encoder submits.
+  - Each slot owns independent `generation`, `framesPending`, `claimsInFlight`,
+    `syncRequestPending`, `refreshQuietSinceUS`, and proportional bitrate cap
+    under a tandem `videoRate.maxRateBytesPerSecond = 2 × VideoRateController.maxRate`
+    (40 Mbit/s). A stall in either slot drops that codec from
+    `negotiatedVideoCodecs`, dissolves both slots cleanly, and re-forms on the
+    surviving codec as a single region.
+  - **High-refresh encoder tuning (`VideoRegionEncoder.setTargetFrameRate`):**
+    `HostEngine` calls `setTargetFrameRate(highRefreshNegotiated ? 120 : 60)`
+    before `start(...)`. For `hz > 60`, `VTHEVCRegionEncoder` sets
+    `kVTCompressionPropertyKey_ExpectedFrameRate` so Apple Silicon's Media
+    Engine sustains its 120 Hz clock instead of DVFS-downclocking after ~1.5 s,
+    and `HybridRegionEncoder` lowers `NewPictureEffort.standard.minSuperblocks`
+    from `2400` to `900` (matching `learnedPruneMinSuperblocks`) so half-5K
+    (`1,840` SBs) slices stay on fast inter effort rather than falling back to
+    full RDOQ+CDEF; 60 Hz sessions stay bit-identical.
 - **Whose AV1** (`HostVideoEncoders`, `ViewerVideoDecoders`; the table
   below):
   - The Host's AV1 is Glass Act's own encoder (`HybridRegionEncoder`, the
@@ -1877,23 +1909,26 @@ the bitmap ACK. That covers records that were:
 - expired in reassembly (250 ms).
 
 **Video** (always an overlay; the canvas never holds video, INV-8):
-- In the Mac and iPad apps, VideoToolbox decodes the pinned region (HEVC or
-  AV1) into IOSurface-backed, two-plane 4:2:0 — 8-bit (`420v` / `420f`) for
-  `pixfmt = 1` or 10-bit P010 (`x420` / `xf20`, 10-bit samples in the high
-  bits of `UInt16`) for `pixfmt = 2`; `VTRegionDecoder.startAV1` attaches
-  explicit `CMVideoFormatDescription` color primaries, transfer function,
-  YCbCr matrix, and `FullRangeVideo` extensions matching `colorMode` and the
-  `av1C` sequence header. The region starts
-  at (0,0) and covers the whole canvas except any edge tiles trimmed for
-  even dimensions (§4.6). The engine retains the latest image separately
-  from the canvas, including across STOP until repaint. The software decoder
-  (`OwnAV1RegionDecoder`, decoding 8-bit via vImage to `BGRA8` and 10-bit via
-  zero-alloc SIMD `I420_10Converter` to `'l10r'`, with `av1g_upscaler_scale_16`
-  for reduced 10-bit frames),
+- In the Mac and iPad apps, VideoToolbox decodes the pinned region (or up to
+  two disjoint spatial tandem regions when `WireCaps.videoMultiRegion` is
+  negotiated: slot 0 top HEVC + slot 1 bottom AV1, each on its own per-session
+  VT decode queue and stall watchdog) into IOSurface-backed, two-plane 4:2:0 —
+  8-bit (`420v` / `420f`) for `pixfmt = 1` or 10-bit P010 (`x420` / `xf20`,
+  10-bit samples in the high bits of `UInt16`) for `pixfmt = 2`;
+  `VTRegionDecoder.startAV1` attaches explicit `CMVideoFormatDescription` color
+  primaries, transfer function, YCbCr matrix, and `FullRangeVideo` extensions
+  matching `colorMode` and the `av1C` sequence header. Each native slot covers
+  its declared pixel rect (covering the whole canvas together except any edge
+  tiles trimmed for even dimensions, §4.6). The engine retains the latest
+  image per slot separately from the canvas, including across STOP until
+  repaint. The software decoder (`OwnAV1RegionDecoder`, decoding 8-bit via
+  vImage to `BGRA8` and 10-bit via zero-alloc SIMD `I420_10Converter` to
+  `'l10r'`, with `av1g_upscaler_scale_16` for reduced 10-bit frames),
   other region shapes, and headless engines use the CPU overlay buffer (`BGRA8`
   or `'l10r'`). A screenshot, resize seed, switch to CPU overlay or IOSurface
-  fallback can materialize the native image into that buffer (`vImage` for
-  8-bit `420` → `BGRA8`, scalar YCbCr → `'l10r'`/`BGRA8` for 10-bit `P010`).
+  fallback can materialize all active native slots into that buffer (`vImage`
+  for 8-bit `420` → `BGRA8`, scalar YCbCr → `'l10r'`/`BGRA8` for 10-bit
+  `P010`).
 - Claimed tiles set `overlayOn` and `overlaySeq`.
 - A tile shows the overlay iff `overlayOn && newer(overlaySeq, tileSeq)`.
 - STOP and REVEAL bitmaps clear `overlayOn` for tiles whose canvas copy is
@@ -2030,17 +2065,20 @@ teardown stops output immediately.
   native video skips the upload until a new record or REVEAL exposes it.
   A new grid or color mode primes every tile. Idle ticks issue no draw, except
   to retry a missing drawable or redraw at a new display size.
-- `MetalCanvasRenderer` imports the Y and CbCr planes through
-  `CVMetalTextureCache` (`.r8Unorm`/`.rg8Unorm` for 8-bit 4:2:0;
+- `MetalCanvasRenderer` imports up to two native slots' Y and CbCr planes
+  through `CVMetalTextureCache` (`.r8Unorm`/`.rg8Unorm` for 8-bit 4:2:0;
   `.r16Unorm`/`.rg16Unorm` with P010 10-in-16 bit normalization for 10-bit
-  P010). It retains both wrappers and the pixel buffer
-  through GPU completion. The shader uses the image's range, chroma
-  location and matrix (BT.709 by default, also BT.601 and BT.2020).
-  The mask uses the same `overlayShows` gate as the CPU blit (INV-8).
-  Across tile edges each sample selects its source before interpolation.
-  In HDR (`p3HDR10`), the fragment shader decodes ST 2084 PQ into display-referred
-  linear EDR (`1.0` = 203-nit canonical SDR white, `10000 / 203` scale) before
-  any 4-tap downscale average, preserving highlights above `1.0` unclamped.
+  P010) and retains every slot's wrappers and pixel buffers through GPU
+  completion. Each slot carries its own pixel-rect origin/extent, range, chroma
+  location, and YCbCr matrix uniforms (BT.709 by default, also BT.601 and
+  BT.2020), so a tandem frame composites mixed video-range HEVC (slot 0) and
+  full-range AV1 (slot 1) in a single full-screen pass with seam-clean
+  cross-tile bilinear filtering. The mask uses the same `overlayShows` gate as
+  the CPU blit (INV-8). Across tile and slot edges each sample selects its
+  source before interpolation. In HDR (`p3HDR10`), the fragment shader decodes
+  ST 2084 PQ into display-referred linear EDR (`1.0` = 203-nit canonical SDR
+  white, `10000 / 203` scale) before any 4-tap downscale average, preserving
+  highlights above `1.0` unclamped.
 - A dedicated queue acquires the `CAMetalLayer` drawable and encodes a
   full-screen triangle using a pipeline state cached per drawable pixel format:
   - `sRGB8`: `.bgra8Unorm`, `CGColorSpace.sRGB`;

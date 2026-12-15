@@ -70,6 +70,9 @@ public struct VideoRateController: Sendable {
     public static let minRate = 37_500
     /// The encoder's own ceiling (20 Mbps) — no point estimating past it.
     public static let maxRate = 2_500_000
+    /// Active upper ceiling in bytes/s; defaults to `maxRate` (20 Mbps) for a
+    /// single region and doubles to 40 Mbps while 2 tandem regions run concurrently.
+    public var maxRateBytesPerSecond: Int = VideoRateController.maxRate
     /// Startup: until the link is measured, the encoder is capped here
     /// instead of running at its 20 Mbps base (on a phone tether, a first
     /// keyframe and the frames behind it sized for 20 Mbps queue in the path
@@ -262,7 +265,7 @@ public struct VideoRateController: Sendable {
             // past a link that has shown its size.
             startupCap = min(startupCap ?? Int.max, Int(Double(linkCapacity * 8) * Self.linkHeadroom))
         }
-        if rate > 0 { rate = min(Self.maxRate, max(Self.minRate, rate)) }
+        if rate > 0 { rate = min(maxRateBytesPerSecond, max(Self.minRate, rate)) }
         // Recovery mode: entered by a cut deep below the pushback rate (a
         // hiccup), left once most of the way back.
         pushbackRate *= Self.pushbackDecayPerWindow
@@ -278,7 +281,7 @@ public struct VideoRateController: Sendable {
             if let cap = startupCap, !backlogged, (networkQueueUS ?? 0) < Self.queueLowUS,
                queue < Self.queueLowUS, sample * 8 * 2 >= cap {
                 let next = Int(Double(cap) * Self.startupProbeFactor)
-                startupCap = next >= Self.maxRate * 8 ? nil : next
+                startupCap = next >= maxRateBytesPerSecond * 8 ? nil : next
             }
         }
         startWindow(nowUS, backlogBytes)
@@ -335,7 +338,7 @@ public struct VideoRateController: Sendable {
         // proves higher headroom (> 8.7 Mbit/s, up to uncapped 20 Mbit/s), scale
         // to `targetQueueUS` of that proven ramp rate so 70–120 KB full-screen
         // frames on fast Wi-Fi/LAN don't trigger false `.backlog` skips.
-        let rampBytesPerSec = (startupCap ?? Self.maxRate * 8) / 8
+        let rampBytesPerSec = (startupCap ?? maxRateBytesPerSecond * 8) / 8
         return max(Self.initialQueueBytes, rampBytesPerSec * Self.targetQueueUS / 1_000_000)
     }
 

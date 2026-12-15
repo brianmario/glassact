@@ -160,6 +160,8 @@ xcodebuild -project Apps/GlassActApps.xcodeproj -scheme Host build   # or Viewer
   encoding onto CPU `rust/webp` (disabling `MetalVP8LTileEncoder`).
   `GLASSACT_NO_CRISP_LAN=1` disables `CrispMotionGate` (LAN lossless-first
   motion gating) for A/B profiling.
+  `GLASSACT_NO_TANDEM=1` disables 2-region spatial VT HEVC + Hybrid AV1 tandem
+  (`HostEngine.tandemEnabled`) for A/B profiling.
   `GLASSACT_IN_PROCESS_NETWORK=1` (Debug builds only) bypasses the sandboxed
   `HostNetworkService.xpc` service to run `QUICServer` in-process for A/B
   profiling. The `*_DEBUG` flags add logging, and `GLASSACT_TRACE_TILE=<idx>`

@@ -80,6 +80,13 @@ public enum WireCaps {
     /// `OwnAV1RegionDecoder`). Released peers omit it and fall back to HEVC
     /// Main10 in 10-bit/HDR sessions.
     public static let videoAV1_10Bit: UInt32 = 1 << 23
+    /// Concurrent multi-region video compositing (§3.8, §4.6, §5): 2 tile-aligned
+    /// regions decoded concurrently (e.g. spatial tandem half-5K VT HEVC +
+    /// half-5K Hybrid AV1 at 120 Hz) and composited natively in Metal across 2
+    /// Y/UV slots (8-bit NV12 and 10-bit P010 / PQ EDR). Both peers must
+    /// advertise it; released Viewers omit it and stay on one pinned full-screen
+    /// region (`region 0`).
+    public static let videoMultiRegion: UInt32 = 1 << 26
     /// The host lists its displays (DISPLAY_LIST) and shares the one the viewer picks
     /// (DISPLAY_SELECT), in session (§4.10). Bit 31 and types 0x60–0x62 are Duo Desktop's
     /// (github.com/Stratechery/duo-desktop), taken as they encode them so its app and this Host

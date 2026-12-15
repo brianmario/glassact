@@ -10,12 +10,13 @@ import GlassActWire
     @Test func withAV1HardwareVideoToolboxDecodesEverything() {
         let d = ViewerVideoDecoders.glassAct(av1: true, hardwareAV1: true)
         #expect(d.caps == WireCaps.videoHEVC | WireCaps.videoAV1 | WireCaps.videoAV1GlassAct
-                | WireCaps.videoReducedFrames | WireCaps.videoAV1_10Bit)
+                | WireCaps.videoReducedFrames | WireCaps.videoAV1_10Bit | WireCaps.videoMultiRegion)
         #expect(d.decoder(forCodec: VideoCodec.av1) is VTRegionDecoder)
         #expect(d.decoder(forCodec: VideoCodec.hevc) is VTRegionDecoder)
 
         let no10 = ViewerVideoDecoders.glassAct(av1: true, hardwareAV1: true, hardwareAV1TenBit: false)
-        #expect(no10.caps == WireCaps.videoHEVC | WireCaps.videoAV1 | WireCaps.videoAV1GlassAct | WireCaps.videoReducedFrames)
+        #expect(no10.caps == WireCaps.videoHEVC | WireCaps.videoAV1 | WireCaps.videoAV1GlassAct
+                | WireCaps.videoReducedFrames | WireCaps.videoMultiRegion)
     }
 
     /// Reduced frames too, where Glass Act's decoder shows them for less than a full-size frame.

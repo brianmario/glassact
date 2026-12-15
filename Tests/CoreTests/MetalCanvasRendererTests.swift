@@ -213,7 +213,9 @@ import VideoToolbox
             let fit = try render(renderer, width: 127, height: 85)
             #expect(abs(Int(fit[84 * 4]) - (full ? 74 : 80)) <= 2)
             #expect(viewer.withCanvas { $0[0] == 43 && $0[128 * 4] == 0 } == true)
-            #expect(viewer.withMetalSources { _, overlay, native, _ in overlay == nil && native != nil } == true)
+            #expect(viewer.withMetalSources { _, overlay, native0, native1, _ in
+                overlay == nil && native0 != nil && native1 == nil
+            } == true)
         }
         s.frame(12, [0, 16], sync: false, claims: .runs([]))
         s.send(.stop(region: 0, generation: 1, reveal: [4]))
@@ -339,6 +341,268 @@ import VideoToolbox
             for (i, expected) in reference.enumerated() {
                 #expect(abs(Int(image[i]) - Int(expected)) <= 2)
             }
+        }
+    }
+
+    private static func f16ToFloat(_ bits: UInt16) -> Float {
+        let sign: UInt32 = (UInt32(bits) & 0x8000) << 16
+        let exp = Int((bits >> 10) & 0x1F)
+        let frac = UInt32(bits & 0x03FF)
+        if exp == 0 {
+            if frac == 0 { return Float(bitPattern: sign) }
+            var f = frac
+            var e = 127 - 14
+            while (f & 0x0400) == 0 { f <<= 1; e -= 1 }
+            f &= 0x03FF
+            return Float(bitPattern: sign | (UInt32(e) << 23) | (f << 13))
+        }
+        if exp == 31 {
+            return Float(bitPattern: sign | 0x7F80_0000 | (frac << 13))
+        }
+        let e = UInt32(exp + (127 - 15))
+        return Float(bitPattern: sign | (e << 23) | (frac << 13))
+    }
+
+    private func renderRGBA16Float(_ renderer: MetalCanvasRenderer, width: Int, height: Int) throws -> [SIMD4<Float>] {
+        let device = try #require(MetalCanvasRenderer.device)
+        let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba16Float, width: width,
+                                                           height: height, mipmapped: false)
+        desc.storageMode = .private
+        desc.usage = .renderTarget
+        let texture = try #require(device.makeTexture(descriptor: desc))
+        let stride = (width * 8 + 255) & ~255
+        let bytes = try #require(device.makeBuffer(length: stride * height, options: .storageModeShared))
+        let command = try #require(renderer.encode(into: texture))
+        let blit = try #require(command.makeBlitCommandEncoder())
+        blit.copy(from: texture, sourceSlice: 0, sourceLevel: 0, sourceOrigin: .init(),
+                  sourceSize: .init(width: width, height: height, depth: 1), to: bytes, destinationOffset: 0,
+                  destinationBytesPerRow: stride, destinationBytesPerImage: stride * height)
+        blit.endEncoding()
+        command.commit()
+        command.waitUntilCompleted()
+        try #require(command.status == .completed)
+        var out: [SIMD4<Float>] = []
+        out.reserveCapacity(width * height)
+        for row in 0..<height {
+            let ptr = (bytes.contents() + row * stride).assumingMemoryBound(to: UInt16.self)
+            for col in 0..<width {
+                let i = col * 4
+                out.append(SIMD4(Self.f16ToFloat(ptr[i]), Self.f16ToFloat(ptr[i + 1]),
+                                 Self.f16ToFloat(ptr[i + 2]), Self.f16ToFloat(ptr[i + 3])))
+            }
+        }
+        return out
+    }
+
+    private final class SizedNativeBackend: VTDecodeBackend, @unchecked Sendable {
+        let width: Int
+        let height: Int
+        let tenBit: Bool
+        let fullRange: Bool
+        let bt2020PQ: Bool
+        let entered = DispatchSemaphore(value: 0)
+        let gate = DispatchSemaphore(value: 0)
+
+        init(width: Int, height: Int, tenBit: Bool = false, fullRange: Bool = false, bt2020PQ: Bool = false) {
+            self.width = width
+            self.height = height
+            self.tenBit = tenBit
+            self.fullRange = fullRange
+            self.bt2020PQ = bt2020PQ
+        }
+
+        func createSession(formatDescription: CMVideoFormatDescription, width: Int, height: Int,
+                           scalesToRegion: Bool) -> (any VTDecodeSessionHandle)? { Handle() }
+        func invalidate(session: any VTDecodeSessionHandle) {}
+
+        func decodeFrame(session: any VTDecodeSessionHandle, formatDescription: CMVideoFormatDescription,
+                         data: [UInt8]) -> VTDecodeOutcome {
+            if data.first == 1 {
+                entered.signal()
+                guard gate.wait(timeout: .now() + 5) == .success else { return .error(-1) }
+            }
+            let format: OSType
+            if tenBit {
+                format = fullRange
+                    ? kCVPixelFormatType_420YpCbCr10BiPlanarFullRange
+                    : kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+            } else {
+                format = fullRange
+                    ? kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+                    : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+            }
+            let attrs: [CFString: Any] = [kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary,
+                                         kCVPixelBufferMetalCompatibilityKey: true]
+            var image: CVPixelBuffer?
+            guard CVPixelBufferCreate(nil, width, height, format, attrs as CFDictionary, &image) == 0,
+                  let image, CVPixelBufferLockBaseAddress(image, []) == 0 else { return .error(-1) }
+            defer { CVPixelBufferUnlockBaseAddress(image, []) }
+            if tenBit {
+                let y10 = UInt16(data[1]) | (UInt16(data[2]) << 8)
+                let y16 = y10 << 6
+                let uv16: UInt16 = 512 << 6
+                let yBase = CVPixelBufferGetBaseAddressOfPlane(image, 0)!.assumingMemoryBound(to: UInt16.self)
+                let yWords = CVPixelBufferGetBytesPerRowOfPlane(image, 0) / 2
+                for r in 0..<height {
+                    for c in 0..<width { yBase[r * yWords + c] = y16 }
+                }
+                let uvBase = CVPixelBufferGetBaseAddressOfPlane(image, 1)!.assumingMemoryBound(to: UInt16.self)
+                let uvWords = CVPixelBufferGetBytesPerRowOfPlane(image, 1) / 2
+                for r in 0..<(height / 2) {
+                    for c in 0..<width { uvBase[r * uvWords + c] = uv16 }
+                }
+                if bt2020PQ {
+                    CVBufferSetAttachment(image, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_P3_D65, .shouldPropagate)
+                    CVBufferSetAttachment(image, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ, .shouldPropagate)
+                    CVBufferSetAttachment(image, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_2020, .shouldPropagate)
+                }
+            } else {
+                for plane in 0...1 {
+                    let value = plane == 0 ? data.last! : 128
+                    CVPixelBufferGetBaseAddressOfPlane(image, plane)!.initializeMemory(
+                        as: UInt8.self, repeating: value, count: CVPixelBufferGetHeightOfPlane(image, plane)
+                            * CVPixelBufferGetBytesPerRowOfPlane(image, plane))
+                }
+            }
+            return .image(image)
+        }
+    }
+
+    @Test func twoSlotConcurrentNativeDecodeMetalCompositeAndPerRegionReveal() throws {
+        guard MTLCreateSystemDefaultDevice() != nil else { return }
+        let config = try #require(Self.encoded?.config)
+        let queue = DispatchQueue(label: "test.metal.tandem8")
+        // Slot 0: top half 192×64 video-range; Slot 1: bottom half 192×64 full-range.
+        let b0 = SizedNativeBackend(width: 192, height: 64, fullRange: false)
+        let b1 = SizedNativeBackend(width: 192, height: 64, fullRange: true)
+        defer { b0.gate.signal(); b1.gate.signal() }
+        let dec0 = VTRegionDecoder(backend: b0)
+        let dec1 = VTRegionDecoder(backend: b1)
+        let nextSlot = Mutex(0)
+        let decoders = ViewerVideoDecoders(caps: WireCaps.videoHEVC | WireCaps.videoAV1 | WireCaps.videoMultiRegion) { _ in
+            let idx = nextSlot.withLock { v -> Int in defer { v += 1 }; return v }
+            return idx == 0 ? dec0 : dec1
+        }
+        let viewer = ViewerEngine(transport: CaptureTransport(), videoDecoders: decoders)
+        let renderer = try #require(MetalCanvasRenderer(grid: Self.grid))
+        queue.sync {
+            viewer.enableNativeVideo(on: queue)
+            viewer.handleControl(Self.hello, nowUS: MonotonicClock.nowUS)
+            viewer.handleVideo(Data(VideoMessage.start(region: 0, generation: 1, x: 0, y: 0, width: 192, height: 64,
+                                                       codec: VideoCodec.hevc, config: config).encoded()), nowUS: MonotonicClock.nowUS)
+            viewer.handleVideo(Data(VideoMessage.start(region: 1, generation: 2, x: 0, y: 64, width: 192, height: 64,
+                                                       codec: VideoCodec.hevc, config: config).encoded()), nowUS: MonotonicClock.nowUS)
+            // Submit BOTH gated frames back-to-back in one video stream burst:
+            // slot 0 and slot 1 must enter decodeFrame concurrently without serializing!
+            viewer.handleVideo(Data(VideoMessage.frame(region: 0, generation: 1, seq: 10, sync: true,
+                                                       captureUS: 10, claims: .all, data: [1, 235]).encoded()), nowUS: MonotonicClock.nowUS)
+            viewer.handleVideo(Data(VideoMessage.frame(region: 1, generation: 2, seq: 11, sync: true,
+                                                       captureUS: 11, claims: .all, data: [1, 128]).encoded()), nowUS: MonotonicClock.nowUS)
+        }
+        try #require(b0.entered.wait(timeout: .now() + 2) == .success, "slot 0 must start decoding")
+        try #require(b1.entered.wait(timeout: .now() + 2) == .success, "slot 1 must decode concurrently while slot 0 is in flight")
+        b1.gate.signal()
+        b0.gate.signal()
+
+        let end = DispatchTime.now() + .seconds(3)
+        while DispatchTime.now() < end && queue.sync(execute: { viewer.stats.videoFramesApplied < 2 }) {
+            Thread.sleep(forTimeInterval: 0.001)
+        }
+        try #require(queue.sync { viewer.stats.videoFramesApplied == 2 })
+
+        try queue.sync {
+            #expect(viewer.overlayVisibleTileCount == 6)
+            #expect(renderer.prepare(from: viewer) == .ready)
+            #expect(renderer.activeNativeVideoSlots == 2)
+            #expect(renderer.uploadedTiles == 0, "both halves composite natively with zero CPU upload")
+            #expect(viewer.withMetalSources { _, overlay, n0, n1, _ in
+                overlay == nil && n0 != nil && n1 != nil
+            } == true)
+
+            let image = try render(renderer)
+            // Top half (slot 0, video-range Y=235 -> 255)
+            #expect(image[(10 * 192 + 10) * 4] == 255)
+            // Bottom half (slot 1, full-range Y=128 -> 128)
+            #expect(abs(Int(image[(74 * 192 + 10) * 4]) - 128) <= 1)
+
+            // Non-integer downscale across the y=63/64 seam blends slot 0 and slot 1 cleanly.
+            let down = try render(renderer, width: 127, height: 85)
+            #expect(down[(5 * 127 + 10) * 4] == 255)
+            #expect(abs(Int(down[(70 * 127 + 10) * 4]) - 128) <= 2)
+
+            // REVEAL on region 0 must not disturb region 1's tiles (even if bit 3 is set in bitmap).
+            viewer.handleVideo(Data(VideoMessage.reveal(region: 0, generation: 1, tiles: [0b0000_1001]).encoded()),
+                               nowUS: MonotonicClock.nowUS)
+            #expect(viewer.overlayVisibleTileCount == 5, "only tile 0 (slot 0) revealed; tile 3 (slot 1) kept")
+            #expect(renderer.prepare(from: viewer) == .ready)
+            let afterReveal = try render(renderer)
+            #expect(afterReveal[0] == 0, "tile 0 back to lossless black canvas")
+            #expect(abs(Int(afterReveal[(74 * 192 + 10) * 4]) - 128) <= 1, "tile 3 still shows slot 1 video")
+
+            // STOP both slots and verify CPU fallback materializes both frames at their exact origins.
+            viewer.handleVideo(Data(VideoMessage.stop(region: 0, generation: 1, reveal: []).encoded()), nowUS: MonotonicClock.nowUS)
+            viewer.handleVideo(Data(VideoMessage.stop(region: 1, generation: 2, reveal: []).encoded()), nowUS: MonotonicClock.nowUS)
+            #expect(viewer.withPresentSources { _, overlay, shows in
+                !shows(0) && shows(1) && shows(3)
+                    && overlay?[(10 * 192 + 70) * 4] == 255
+                    && abs(Int(overlay?[(74 * 192 + 10) * 4] ?? 0) - 128) <= 1
+            } == true)
+        }
+    }
+
+    @Test func twoSlotNativeP010PQHDRComposite() throws {
+        guard MTLCreateSystemDefaultDevice() != nil else { return }
+        let config = try #require(Self.encoded?.config)
+        let queue = DispatchQueue(label: "test.metal.tandem10")
+        // Slot 0: P010 video-range BT.2020 PQ (~1000 nits -> Y10 ≈ 725 -> ~4.9 EDR)
+        // Slot 1: P010 full-range BT.2020 PQ (~203 nits SDR white -> Y10 = 594 -> ~1.0 EDR)
+        let b0 = SizedNativeBackend(width: 192, height: 64, tenBit: true, fullRange: false, bt2020PQ: true)
+        let b1 = SizedNativeBackend(width: 192, height: 64, tenBit: true, fullRange: true, bt2020PQ: true)
+        let dec0 = VTRegionDecoder(backend: b0)
+        let dec1 = VTRegionDecoder(backend: b1)
+        let nextSlot = Mutex(0)
+        let decoders = ViewerVideoDecoders(caps: WireCaps.videoHEVC | WireCaps.videoAV1 | WireCaps.videoAV1_10Bit | WireCaps.videoMultiRegion) { _ in
+            let idx = nextSlot.withLock { v -> Int in defer { v += 1 }; return v }
+            return idx == 0 ? dec0 : dec1
+        }
+        let viewer = ViewerEngine(transport: CaptureTransport(), videoDecoders: decoders)
+        viewer.requestedColorCaps = WireCaps.colorAll
+        let renderer = try #require(MetalCanvasRenderer(grid: Self.grid, colorMode: .p3HDR10))
+        let helloHDR = Data(ControlMessage.hello(
+            ver: WireVersion.current, width: 192, height: 128, tileSize: 64,
+            pixfmt: PixelFormat.rgb10a2, caps: WireCaps.colorAll | WireCaps.videoMultiRegion).encoded())
+
+        // Video-range P010 Y for PQ 0.7518 (1000 nits): 64 + 876 * 0.7518 ≈ 723.
+        let y0: UInt16 = 723
+        // Full-range P010 Y for PQ 0.5807 (203 nits): 1023 * 0.5807 ≈ 594.
+        let y1: UInt16 = 594
+        queue.sync {
+            viewer.enableNativeVideo(on: queue)
+            viewer.handleControl(helloHDR, nowUS: MonotonicClock.nowUS)
+            viewer.handleVideo(Data(VideoMessage.start(region: 0, generation: 1, x: 0, y: 0, width: 192, height: 64,
+                                                       codec: VideoCodec.hevc, config: config).encoded()), nowUS: MonotonicClock.nowUS)
+            viewer.handleVideo(Data(VideoMessage.start(region: 1, generation: 2, x: 0, y: 64, width: 192, height: 64,
+                                                       codec: VideoCodec.hevc, config: config).encoded()), nowUS: MonotonicClock.nowUS)
+            viewer.handleVideo(Data(VideoMessage.frame(region: 0, generation: 1, seq: 10, sync: true, captureUS: 10,
+                                                       claims: .all, data: [0, UInt8(y0 & 0xFF), UInt8(y0 >> 8)]).encoded()), nowUS: MonotonicClock.nowUS)
+            viewer.handleVideo(Data(VideoMessage.frame(region: 1, generation: 2, seq: 11, sync: true, captureUS: 11,
+                                                       claims: .all, data: [0, UInt8(y1 & 0xFF), UInt8(y1 >> 8)]).encoded()), nowUS: MonotonicClock.nowUS)
+        }
+        let end = DispatchTime.now() + .seconds(3)
+        while DispatchTime.now() < end && queue.sync(execute: { viewer.stats.videoFramesApplied < 2 }) {
+            Thread.sleep(forTimeInterval: 0.001)
+        }
+        try #require(queue.sync { viewer.stats.videoFramesApplied == 2 })
+
+        try queue.sync {
+            #expect(renderer.prepare(from: viewer) == .ready)
+            #expect(renderer.activeNativeVideoSlots == 2)
+            #expect(renderer.uploadedTiles == 0)
+            let hdr = try renderRGBA16Float(renderer, width: 192, height: 128)
+            let topPx = hdr[20 * 192 + 20]
+            let botPx = hdr[90 * 192 + 20]
+            #expect(topPx.x > 4.4 && topPx.x < 5.4, "slot 0 PQ 1000-nit highlight should render ~4.93 EDR, got \(topPx.x)")
+            #expect(abs(botPx.x - 1.0) < 0.05, "slot 1 PQ 203-nit white should render ~1.0 EDR, got \(botPx.x)")
         }
     }
 }

@@ -35,6 +35,7 @@ import GlassActWire
         var tileSeq: ContiguousArray<UInt32> = [0, 0, 0, 0]
         var overlaySeq: ContiguousArray<UInt32> = [0, 0, 0, 0]
         var overlayOn: ContiguousArray<Bool> = [false, false, false, false]
+        var overlayRegion: ContiguousArray<UInt8> = [0, 0, 0, 0]
         var dirty = DirtyTiles()
         let decoder = ScriptedDecoder()
         var table: VideoRegionTable
@@ -53,7 +54,8 @@ import GlassActWire
                    claims: VideoClaims = .all, nowUS: UInt64 = 0) -> VideoRegionTable.FrameResult {
             table.applyFrame(region: region, generation: generation, stamp: stamp, sync: true,
                              claims: claims, data: [0], nowUS: nowUS, overlay: overlay, grid: grid,
-                             tileSeq: tileSeq, dirty: &dirty, overlaySeq: &overlaySeq, overlayOn: &overlayOn)
+                             tileSeq: tileSeq, dirty: &dirty, overlaySeq: &overlaySeq, overlayOn: &overlayOn,
+                             overlayRegion: &overlayRegion)
         }
 
         // Class-method wrappers: `#expect` can't call a mutating member.

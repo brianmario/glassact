@@ -284,7 +284,8 @@ public final class HostFramePipeline: @unchecked Sendable {
         }
         let p = telePrevStats
         if s.videoRegionsFormed != p.videoRegionsFormed {
-            onStatus("▶ video region FORMED — codec \(VideoCodec.name(engine.activeVideoCodec))")
+            let label = engine.isVideoTandem ? "HEVC+AV1 tandem" : VideoCodec.name(engine.activeVideoCodec)
+            onStatus("▶ video region FORMED — codec \(label)")
         }
         if s.videoRegionsDissolved != p.videoRegionsDissolved {
             onStatus("■ video region DISSOLVED — lossless repaint queued")
@@ -307,12 +308,12 @@ public final class HostFramePipeline: @unchecked Sendable {
                 ? String(format: "bw %.1f Mbps", kbps / 1000)
                 : String(format: "bw %.0f Kbps", kbps)
             if engine.activeVideoRegionCount > 0 {
-                let fps = Double(s.videoFramesSent - p.videoFramesSent) / dt
+                let fps = Double(s.videoFramesSent - p.videoFramesSent) / dt / Double(max(1, engine.activeVideoRegionCount))
                 let video = videoKbps >= 1000
                     ? String(format: "%.1f Mbps", videoKbps / 1000)
                     : String(format: "%.0f Kbps", videoKbps)
-                line += String(format: " (video %@, %.0f fps, %@)",
-                               video, fps, VideoCodec.name(engine.activeVideoCodec))
+                let label = engine.isVideoTandem ? "HEVC+AV1 tandem" : VideoCodec.name(engine.activeVideoCodec)
+                line += String(format: " (video %@, %.0f fps, %@)", video, fps, label)
             }
             line += " · tiles \(tiles)"
             if refs > 0 { line += " · cache-refs \(refs)" }

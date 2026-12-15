@@ -345,12 +345,18 @@ public final class ViewerEngine: @unchecked Sendable {
     // host's STOP reveal, hands it back to the canvas. Canvas-sized,
     // allocated on the first overlay frame.
     private var overlay: UnsafeMutableRawBufferPointer?
-    private var nativeFrame: NativeVideoFrame?
-    private var nativeCopied = false
+    private var nativeFrames = [NativeVideoFrame?](repeating: nil, count: VideoRegionTable.nativeSlotCount)
+    private var nativeCopied = [Bool](repeating: false, count: VideoRegionTable.nativeSlotCount)
+    private var nativeStamps = [UInt32](repeating: 0, count: VideoRegionTable.nativeSlotCount)
     private var nativeQueue: DispatchQueue?
-    private var pendingDecode: VTRegionDecoder?
+    private var pendingDecodes = [VTRegionDecoder?](repeating: nil, count: VideoRegionTable.nativeSlotCount)
+    private var deferredVideoMessage: VideoMessage?
 
-    /// Enable native VT output for subsequent pinned regions. The caller
+    private var hasAnyPendingDecode: Bool {
+        pendingDecodes.contains(where: { $0 != nil })
+    }
+
+    /// Enable native VT output for subsequent pinned/tandem regions. The caller
     /// provides this engine's own queue and drives tick() in uptime µs.
     /// Headless engines keep the synchronous, deterministic BGRA path.
     package func enableNativeVideo(on applyQueue: DispatchQueue) {
@@ -359,6 +365,9 @@ public final class ViewerEngine: @unchecked Sendable {
 
     private var overlaySeq = ContiguousArray<UInt32>()
     private var overlayOn = ContiguousArray<Bool>()
+    /// Per-tile owning region slot (`0..<slotCount`), with bit `0x80` set while
+    /// the tile reads directly from `nativeFrames[slot]` instead of CPU `overlay`.
+    private var overlayRegion = ContiguousArray<UInt8>()
     private var decodeScratch: UnsafeMutableRawBufferPointer
     private let lsbDecodeScratch: UnsafeMutableRawBufferPointer
     private var scrollWrites: ContiguousArray<Bool> = [] // SCROLL op: per-tile "this op writes it"
@@ -388,6 +397,11 @@ public final class ViewerEngine: @unchecked Sendable {
     /// Engine-queue confined, like everything else here.
     public var activeVideoCodec: UInt8? {
         video.activeCodec
+    }
+
+    /// Number of currently active video regions on this Viewer.
+    public var activeVideoRegionCount: Int {
+        video.activeRegionCount
     }
     /// Fired on the engine queue when a video START lands (codec id) or the
     /// last region STOPs (nil) — status/log surface for the app.
@@ -457,8 +471,10 @@ public final class ViewerEngine: @unchecked Sendable {
                             videoDecoderFactory: (() -> any VideoRegionDecoder)? = nil,
                             supportedVideoCodecs: [UInt8] = [VideoCodec.hevc],
                             advertiseCursor: Bool = true,
-                            advertiseLossyTiles: Bool = true) {
+                            advertiseLossyTiles: Bool = true,
+                            advertiseMultiRegion: Bool = false) {
         let caps = supportedVideoCodecs.reduce(UInt32(0)) { $0 | WireCaps.bit(forVideoCodec: $1) }
+            | (advertiseMultiRegion ? WireCaps.videoMultiRegion : 0)
         self.init(transport: transport, videoCaps: videoDecoderFactory == nil ? 0 : caps,
                   decoders: videoDecoderFactory.map { f in { _ in f() } },
                   advertiseCursor: advertiseCursor, advertiseLossyTiles: advertiseLossyTiles)
@@ -559,9 +575,10 @@ public final class ViewerEngine: @unchecked Sendable {
                     // identical display — has the same pixel dimensions as before).
                     // Reconfigure unconditionally so decoders, cache and picture-ready
                     // state reset with the host, and onGeometryChanged always fires.
-                    if pendingDecode != nil {
+                    if hasAnyPendingDecode || deferredVideoMessage != nil {
                         // Every complete message already queued is scoped to
                         // the old HELLO. Retain any partial TLV for framing.
+                        deferredVideoMessage = nil
                         while videoDeframer.next() != nil {}
                         guard !videoDeframer.isMalformed else {
                             enterFailed("malformed video stream")
@@ -745,8 +762,34 @@ public final class ViewerEngine: @unchecked Sendable {
     private func drainVideo(nowUS: UInt64) {
         // `state` re-checked per message: a region escalating to .failed
         // mid-chunk must not let a later keyframe apply and ACK.
-        while state == .running, pendingDecode == nil, let event = videoDeframer.next() {
-            guard case let .message(message) = event else { continue }
+        // Multiple native slots (`0..<nativeSlotCount`) may decode in parallel
+        // (e.g. half-5K HEVC + half-5K AV1 on separate hardware media engines),
+        // while every region's own START/FRAME/REVEAL/STOP stays strictly ordered.
+        while state == .running {
+            let message: VideoMessage
+            if let deferred = deferredVideoMessage {
+                message = deferred
+            } else {
+                guard let event = videoDeframer.next() else { break }
+                guard case let .message(nextMessage) = event else { continue }
+                message = nextMessage
+            }
+            let blocked: Bool
+            switch message {
+            case let .start(region, _, _, _, _, _, _, _),
+                 let .frame(region, _, _, _, _, _, _),
+                 let .stop(region, _, _),
+                 let .reveal(region, _, _):
+                let r = Int(region)
+                blocked = r < pendingDecodes.count ? pendingDecodes[r] != nil : hasAnyPendingDecode
+            case .keyframe:
+                blocked = hasAnyPendingDecode
+            }
+            if blocked {
+                deferredVideoMessage = message
+                break
+            }
+            deferredVideoMessage = nil
             switch message {
             case let .start(region, generation, x, y, w, h, codec, config):
                 if milestones.videoStartUS == 0 { milestones.videoStartUS = max(nowUS, 1) }
@@ -794,7 +837,8 @@ public final class ViewerEngine: @unchecked Sendable {
     /// from ones lost with the old stream aren't shown (`awaitSyncAll`).
     public func resetVideoStream() {
         videoDeframer = VideoDeframer()
-        pendingDecode = nil
+        deferredVideoMessage = nil
+        for i in 0..<pendingDecodes.count { pendingDecodes[i] = nil }
         video.awaitSyncAll()
     }
 
@@ -846,18 +890,19 @@ public final class ViewerEngine: @unchecked Sendable {
             stats.videoDropped += 1
             return
         }
-        if let nativeQueue, let decoder = video.nativeDecoder(region: region, generation: generation) {
+        if let nativeQueue, region < pendingDecodes.count,
+           let decoder = video.nativeDecoder(region: region, generation: generation) {
             let submitted = decoder.submitNative(data, sync: sync, nowUS: nowUS, callbackQueue: nativeQueue) {
                 [weak self] frame in
-                guard let self, state == .running, let decoder = pendingDecode else { return }
-                pendingDecode = nil
+                guard let self, state == .running, let pending = pendingDecodes[region], pending === decoder else { return }
+                pendingDecodes[region] = nil
                 let now = MonotonicClock.nowUS
                 finishNative(frame, region: region, generation: generation, stamp: stamp, claims: claims,
                              captureUS: captureUS, stalled: decoder.lastDecodeStalled, nowUS: now)
                 drainVideo(nowUS: now)
             }
             if submitted {
-                pendingDecode = decoder
+                pendingDecodes[region] = decoder
             } else {
                 finishNative(nil, region: region, generation: generation, stamp: stamp, claims: claims,
                              captureUS: captureUS, stalled: false, nowUS: nowUS)
@@ -865,32 +910,52 @@ public final class ViewerEngine: @unchecked Sendable {
             return
         }
         // On a codec/region transition the first BGRA frame may only
-        // partially cover the prior image. Preserve the rest of it.
+        // partially cover this slot's prior image. Preserve it without
+        // disturbing any other active native slot.
         ensureOverlay()
-        if nativeFrame != nil {
-            guard copyNativeOverlay() else {
+        if region < nativeFrames.count, nativeFrames[region] != nil {
+            guard materializeNativeSlot(region) else {
                 enterFailed("could not read video overlay")
                 return
             }
-            nativeFrame = nil
-            for t in 0..<grid.count where overlayShows(t) { dirty.mark(t) }
         }
         let result = video.applyFrame(region: region, generation: generation, stamp: stamp,
                                       sync: sync, claims: claims, data: data, nowUS: nowUS,
                                       overlay: overlay!, grid: grid, tileSeq: tileSeq, dirty: &dirty,
-                                      overlaySeq: &overlaySeq, overlayOn: &overlayOn)
+                                      overlaySeq: &overlaySeq, overlayOn: &overlayOn,
+                                      overlayRegion: &overlayRegion)
         recordVideo(result, region: region, generation: generation, captureUS: captureUS, nowUS: nowUS)
     }
 
     private func finishNative(_ frame: NativeVideoFrame?, region: Int, generation: UInt32, stamp: UInt32,
                               claims: VideoClaims, captureUS: UInt64, stalled: Bool, nowUS: UInt64) {
         guard let grid else { return }
+        if let frame, region < nativeFrames.count, let old = nativeFrames[region],
+           (old.x != frame.x || old.y != frame.y || old.width != frame.width || old.height != frame.height) {
+            // Slot rect changed (e.g. tandem <-> full-screen): preserve any visible
+            // tiles still backed by `old` outside the new frame's bounds.
+            let nativeTag = VideoRegionTable.overlayRegionNativeBit | UInt8(region)
+            var hasOutside = false
+            for t in 0..<grid.count where overlayShows(t) && overlayRegion[t] == nativeTag {
+                let (tx, ty, _, _) = grid.rect(of: t)
+                if tx < frame.x || ty < frame.y || tx >= frame.x + frame.width || ty >= frame.y + frame.height {
+                    hasOutside = true
+                    break
+                }
+            }
+            if hasOutside, !materializeNativeSlot(region) {
+                enterFailed("could not read video overlay")
+                return
+            }
+        }
         let result = video.finishNative(region: region, generation: generation, stamp: stamp, claims: claims,
                                         decoded: frame != nil, stalled: stalled, nowUS: nowUS, grid: grid,
-                                        tileSeq: tileSeq, dirty: &dirty, overlaySeq: &overlaySeq, overlayOn: &overlayOn)
-        if result.blits > 0 {
-            nativeFrame = frame
-            nativeCopied = false
+                                        tileSeq: tileSeq, dirty: &dirty, overlaySeq: &overlaySeq, overlayOn: &overlayOn,
+                                        overlayRegion: &overlayRegion)
+        if result.blits > 0, region < nativeFrames.count {
+            nativeFrames[region] = frame
+            nativeCopied[region] = false
+            nativeStamps[region] = stamp
         }
         recordVideo(result, region: region, generation: generation, captureUS: captureUS, nowUS: nowUS)
     }
@@ -941,8 +1006,10 @@ public final class ViewerEngine: @unchecked Sendable {
     /// while the region keeps running (see VideoMessage.reveal).
     private func applyVideoReveal(region: Int, generation: UInt32, tiles: [UInt8]) {
         guard video.isCurrent(region: region, generation: generation) else { return }
+        let reg = UInt8(region)
         for t in 0..<min(overlayOn.count, tiles.count * 8)
-        where overlayOn[t] && tiles[t >> 3] & (1 << UInt8(t & 7)) != 0 {
+        where overlayOn[t] && (overlayRegion[t] & VideoRegionTable.overlayRegionMask) == reg
+            && tiles[t >> 3] & (1 << UInt8(t & 7)) != 0 {
             overlayOn[t] = false
             dirty.mark(t)
         }
@@ -953,8 +1020,10 @@ public final class ViewerEngine: @unchecked Sendable {
         // Tiles the host says are unchanged under the video show the canvas
         // again now; the rest keep the last video frame until their (newer)
         // repaint record lands.
+        let reg = UInt8(region)
         for t in 0..<min(overlayOn.count, reveal.count * 8)
-        where overlayOn[t] && reveal[t >> 3] & (1 << UInt8(t & 7)) != 0 {
+        where overlayOn[t] && (overlayRegion[t] & VideoRegionTable.overlayRegionMask) == reg
+            && reveal[t >> 3] & (1 << UInt8(t & 7)) != 0 {
             overlayOn[t] = false
             dirty.mark(t)
         }
@@ -972,6 +1041,7 @@ public final class ViewerEngine: @unchecked Sendable {
         tileSeq = ContiguousArray(repeating: 0, count: g.count)
         overlaySeq = ContiguousArray(repeating: 0, count: g.count)
         overlayOn = ContiguousArray(repeating: false, count: g.count)
+        overlayRegion = ContiguousArray(repeating: 0, count: g.count)
         dirty.reset(tileCount: g.count)
         reassembler.reset(tileCount: g.count)
         scrollWrites = ContiguousArray(repeating: false, count: g.count)
@@ -991,9 +1061,14 @@ public final class ViewerEngine: @unchecked Sendable {
         let oldColorMode = colorMode
         // Live video regions are old-canvas scoped — stop their decoders.
         video.stopAll()
-        pendingDecode = nil
+        deferredVideoMessage = nil
+        for i in 0..<pendingDecodes.count { pendingDecodes[i] = nil }
         let haveOverlay = copyNativeOverlay()
-        nativeFrame = nil
+        for i in 0..<nativeFrames.count {
+            nativeFrames[i] = nil
+            nativeCopied[i] = false
+            nativeStamps[i] = 0
+        }
         // Free everything configure() reallocates (else the pointers leak);
         // the old canvas first seeds the new one.
         let old = canvas, oldGrid = grid
@@ -1213,10 +1288,16 @@ public final class ViewerEngine: @unchecked Sendable {
             enterFailed("video region stalled for > \(VideoRegionTable.undecodableLimitUS / 1000) ms")
             return
         }
-        if let pendingDecode, !pendingDecode.hasPendingDecode {
-            // checkStalls abandoned the box, so its completion cannot run.
-            self.pendingDecode = nil
-            stats.videoDecodeFailures += 1
+        var unblockedNative = false
+        for slot in 0..<pendingDecodes.count {
+            if let pending = pendingDecodes[slot], !pending.hasPendingDecode {
+                // checkStalls abandoned the box, so its completion cannot run.
+                pendingDecodes[slot] = nil
+                stats.videoDecodeFailures += 1
+                unblockedNative = true
+            }
+        }
+        if unblockedNative {
             drainVideo(nowUS: nowUS)
             guard state == .running else { return }
         }
@@ -1583,20 +1664,69 @@ public final class ViewerEngine: @unchecked Sendable {
         overlay = o
     }
 
+    private func materializeNativeSlot(_ slot: Int) -> Bool {
+        guard slot < nativeFrames.count, let frame = nativeFrames[slot], let grid else { return true }
+        if !nativeCopied[slot] {
+            ensureOverlay()
+            guard let overlay else { return false }
+            guard frame.copyPixels(into: overlay, grid: grid, colorMode: colorMode) else { return false }
+            nativeCopied[slot] = true
+        }
+        nativeFrames[slot] = nil
+        nativeCopied[slot] = false
+        let nativeTag = VideoRegionTable.overlayRegionNativeBit | UInt8(slot)
+        for t in 0..<grid.count where overlayRegion[t] == nativeTag {
+            overlayRegion[t] = UInt8(slot)
+            if overlayShows(t) { dirty.mark(t) }
+        }
+        return true
+    }
+
     private func copyNativeOverlay() -> Bool {
-        guard let nativeFrame, !nativeCopied, let grid else { return true }
+        guard let grid else { return true }
+        let hasUncopied = (0..<nativeFrames.count).contains { nativeFrames[$0] != nil && !nativeCopied[$0] }
+        guard hasUncopied else { return true }
         ensureOverlay()
         guard let overlay else { return false }
-        nativeCopied = nativeFrame.copyPixels(into: overlay, grid: grid, colorMode: colorMode)
-        return nativeCopied
+        // Copy older-stamped slot before newer-stamped slot so any hypothetical
+        // overlapping rect preserves the newer slot's pixels.
+        let order: [Int]
+        if nativeFrames.count == 2, nativeFrames[0] != nil, nativeFrames[1] != nil,
+           Serial.newer(nativeStamps[0], than: nativeStamps[1]) {
+            order = [1, 0]
+        } else {
+            order = Array(0..<nativeFrames.count)
+        }
+        for slot in order {
+            guard let frame = nativeFrames[slot], !nativeCopied[slot] else { continue }
+            guard frame.copyPixels(into: overlay, grid: grid, colorMode: colorMode) else { return false }
+            nativeCopied[slot] = true
+        }
+        return true
+    }
+
+    /// Tile source classification for `MetalCanvasRenderer`:
+    /// `0` = lossless canvas, `1` = native slot 0, `2` = native slot 1, `3` = CPU overlay.
+    @inline(__always)
+    private func metalTileSource(_ t: Int) -> UInt8 {
+        guard overlayShows(t) else { return 0 }
+        let reg = overlayRegion[t]
+        if reg & VideoRegionTable.overlayRegionNativeBit != 0 {
+            let slot = Int(reg & VideoRegionTable.overlayRegionMask)
+            if slot < nativeFrames.count, nativeFrames[slot] != nil {
+                return UInt8(slot + 1)
+            }
+        }
+        return 3
     }
 
     /// Same gate as withPresentSources, without converting native video.
+    /// Hands out up to two concurrent native frames (slots 0 & 1) and per-tile source selection.
     func withMetalSources<R>(_ body: (UnsafeRawBufferPointer, UnsafeRawBufferPointer?,
-                                      NativeVideoFrame?, (Int) -> Bool) -> R) -> R? {
+                                      NativeVideoFrame?, NativeVideoFrame?, (Int) -> UInt8) -> R) -> R? {
         guard let canvas else { return nil }
         return body(UnsafeRawBufferPointer(canvas), overlay.map(UnsafeRawBufferPointer.init),
-                    nativeFrame, overlayShows)
+                    nativeFrames[0], nativeFrames[1], metalTileSource)
     }
 
     /// Present: the buffer each tile shows from — the overlay while it holds

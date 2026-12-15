@@ -34,8 +34,9 @@ final class ReplayVideoScore {
     /// Frames delivered by the encoder and not yet decoded, by their bytes' hash.
     private var byHash: [UInt64: Submitted] = [:]
     private var order: [UInt64] = []
-    /// The submit being delivered: its virtual time and luma (one at a time: the loop drains each).
-    private var pendingSubmits: [Submitted] = []
+    /// Pending submits per encoder instance (`ObjectIdentifier`) so concurrent
+    /// tandem encoders (HEVC + Hybrid AV1) match deliveries out of submit order.
+    private var pendingSubmits: [ObjectIdentifier: [Submitted]] = [:]
     private var submits = 0
     private(set) var encodeLatencies: [Double] = []
     private(set) var g2g: [Double] = []
@@ -49,7 +50,7 @@ final class ReplayVideoScore {
     /// The first and last submit (virtual).
     private(set) var firstSubmitUS: UInt64?, lastSubmitUS: UInt64 = 0
 
-    func submitted(bgra: UnsafeRawBufferPointer, width: Int, height: Int, timeUS: UInt64, target: Int) {
+    func submitted(source: ObjectIdentifier, bgra: UnsafeRawBufferPointer, width: Int, height: Int, timeUS: UInt64, target: Int) {
         var s = Submitted(virtualUS: now())
         if scoreEvery > 0 && submits % scoreEvery == 0 {
             if colorMode.is10Bit {
@@ -62,16 +63,17 @@ final class ReplayVideoScore {
             (s.bgra, s.w, s.h) = (Array(bgra.prefix(width * height * 4)), width / 2, height / 2)
         }
         submits += 1
-        pendingSubmits.append(s)
+        pendingSubmits[source, default: []].append(s)
         targetSum += Double(target)
         targetCount += 1
         if firstSubmitUS == nil { firstSubmitUS = s.virtualUS }
         lastSubmitUS = s.virtualUS
     }
 
-    func delivered(_ data: [UInt8], latency: Double) {
-        guard !pendingSubmits.isEmpty else { return }
-        let s = pendingSubmits.removeFirst()
+    func delivered(source: ObjectIdentifier, _ data: [UInt8], latency: Double) {
+        guard var queue = pendingSubmits[source], !queue.isEmpty else { return }
+        let s = queue.removeFirst()
+        pendingSubmits[source] = queue
         guard !data.isEmpty else { return }
         encodeLatencies.append(latency)
         let h = Self.hash(data)
@@ -80,8 +82,11 @@ final class ReplayVideoScore {
         if order.count > 240 { byHash[order.removeFirst()] = nil }
     }
 
-    func dropped() {
-        if !pendingSubmits.isEmpty { pendingSubmits.removeFirst() }
+    func dropped(source: ObjectIdentifier) {
+        if var queue = pendingSubmits[source], !queue.isEmpty {
+            queue.removeFirst()
+            pendingSubmits[source] = queue
+        }
     }
 
     /// Each frame the Viewer's decoder showed: its time in the decoder (real, ns; without the blit

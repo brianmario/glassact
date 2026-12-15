@@ -17,6 +17,12 @@ import GlassActWire // Serial
 /// pixels on it, inline for BGRA and by a queue hop for native VT.
 struct VideoRegionTable {
     static let slotCount = 4
+    /// Concurrent native VideoToolbox + Metal compositing slots (§4.6, §5).
+    static let nativeSlotCount = 2
+    /// High bit of `overlayRegion[t]`: tile `t` reads from native Metal slot `reg & 0x7F`;
+    /// when clear, tile `t` reads from the CPU `overlay` buffer.
+    static let overlayRegionNativeBit: UInt8 = 0x80
+    static let overlayRegionMask: UInt8 = 0x7F
     /// An undecodable frame asks the host for a sync frame (SYNC_REQUEST,
     /// §3.5) at once, and again at most this often while the region stays
     /// undecodable — encoders send sync frames only on demand, so without
@@ -92,6 +98,11 @@ struct VideoRegionTable {
         slots.first(where: { $0.active })?.codec
     }
 
+    /// Number of currently active video regions.
+    var activeRegionCount: Int {
+        slots.reduce(0) { $0 + ($1.active ? 1 : 0) }
+    }
+
     /// START: (re)builds the region's decoder. Returns false — region
     /// dropped — for an out-of-range slot or rect, no decoder factory or none
     /// for the codec, or a codec/config the decoder refuses (the host's
@@ -108,12 +119,18 @@ struct VideoRegionTable {
         slots[region] = Slot()
         guard let decoder = factory(codec) else { return false }
         decoder.setColorMode(colorMode)
-        // §4.6: one pinned region. Odd-sized desktops exclude their last
-        // tile column/row. Other wire-legal rects use the CPU overlay.
+        // §4.6, §5: up to `nativeSlotCount` tile-aligned regions (e.g. one
+        // pinned full-screen region, or two spatial tandem halves) decode
+        // natively to NV12/P010 for zero-copy Metal compositing. Unaligned or
+        // higher-slot wire-legal rects use the CPU overlay.
         if let vt = decoder as? VTRegionDecoder {
-            func extent(_ n: Int) -> Int { n.isMultiple(of: 2) ? n : n / TileGrid.tileSize * TileGrid.tileSize }
-            vt.setNativeOutput(native && region == 0 && x == 0 && y == 0 &&
-                               w == extent(grid.width) && h == extent(grid.height))
+            let ts = TileGrid.tileSize
+            let tileAligned = x.isMultiple(of: ts) && y.isMultiple(of: ts)
+                && w.isMultiple(of: 2) && h.isMultiple(of: 2)
+                && (x + w == grid.width || w.isMultiple(of: ts))
+                && (y + h == grid.height || h.isMultiple(of: ts))
+            vt.setRegionOrigin(x: x, y: y)
+            vt.setNativeOutput(native && region < Self.nativeSlotCount && tileAligned)
         }
         guard decoder.start(codec: codec, config: config, width: w, height: h) else { return false }
         slots[region] = Slot(active: true, generation: generation,
@@ -132,7 +149,8 @@ struct VideoRegionTable {
                              tileSeq: ContiguousArray<UInt32>,
                              dirty: inout DirtyTiles,
                              overlaySeq: inout ContiguousArray<UInt32>,
-                             overlayOn: inout ContiguousArray<Bool>) -> FrameResult {
+                             overlayOn: inout ContiguousArray<Bool>,
+                             overlayRegion: inout ContiguousArray<UInt8>) -> FrameResult {
         guard region < Self.slotCount,
               slots[region].active,
               slots[region].generation == generation,
@@ -147,8 +165,9 @@ struct VideoRegionTable {
         let frameBlockedByResync = slot.awaitingSync && !sync
         let decoded = !frameBlockedByResync && decoder.decode(data, sync: sync) { pixels, rowBytes in
             guard rowBytes >= slot.w * 4, pixels.count >= (slot.h - 1) * rowBytes + slot.w * 4 else { return }
-            Self.apply(slot: slot, stamp: stamp, claims: claims, grid: grid, tileSeq: tileSeq,
+            Self.apply(region: region, slot: slot, stamp: stamp, claims: claims, grid: grid, tileSeq: tileSeq,
                        dirty: &dirty, overlaySeq: &overlaySeq, overlayOn: &overlayOn,
+                       overlayRegion: &overlayRegion,
                        pixels: pixels, rowBytes: rowBytes, overlay: overlay)
             blits += 1
         }
@@ -157,7 +176,8 @@ struct VideoRegionTable {
     }
 
     func nativeDecoder(region: Int, generation: UInt32) -> VTRegionDecoder? {
-        guard isCurrent(region: region, generation: generation),
+        guard region < Self.nativeSlotCount,
+              isCurrent(region: region, generation: generation),
               let vt = slots[region].decoder as? VTRegionDecoder, vt.nativeOutput else { return nil }
         return vt
     }
@@ -168,19 +188,22 @@ struct VideoRegionTable {
                                decoded: Bool, stalled: Bool, nowUS: UInt64, grid: TileGrid,
                                tileSeq: ContiguousArray<UInt32>, dirty: inout DirtyTiles,
                                overlaySeq: inout ContiguousArray<UInt32>,
-                               overlayOn: inout ContiguousArray<Bool>) -> FrameResult {
+                               overlayOn: inout ContiguousArray<Bool>,
+                               overlayRegion: inout ContiguousArray<UInt8>) -> FrameResult {
         guard isCurrent(region: region, generation: generation) else { return FrameResult(dropped: true) }
         if decoded {
-            Self.apply(slot: slots[region], stamp: stamp, claims: claims, grid: grid, tileSeq: tileSeq,
+            Self.apply(region: region, slot: slots[region], stamp: stamp, claims: claims, grid: grid, tileSeq: tileSeq,
                        dirty: &dirty, overlaySeq: &overlaySeq, overlayOn: &overlayOn,
+                       overlayRegion: &overlayRegion,
                        pixels: nil, rowBytes: 0, overlay: nil)
         }
         return record(region: region, decoded: decoded, blits: decoded ? 1 : 0, nowUS: nowUS, stalled: stalled)
     }
 
-    private static func apply(slot: Slot, stamp: UInt32, claims: VideoClaims, grid: TileGrid,
+    private static func apply(region: Int, slot: Slot, stamp: UInt32, claims: VideoClaims, grid: TileGrid,
                               tileSeq: ContiguousArray<UInt32>, dirty: inout DirtyTiles,
                               overlaySeq: inout ContiguousArray<UInt32>, overlayOn: inout ContiguousArray<Bool>,
+                              overlayRegion: inout ContiguousArray<UInt8>,
                               pixels: UnsafeRawBufferPointer?, rowBytes: Int, overlay: UnsafeMutableRawBufferPointer?) {
         // Tile-wise blit, LWW-gated by the frame's stamp: a tile that a
         // NEWER record already wrote (dissolve repaint that crossed this
@@ -189,6 +212,7 @@ struct VideoRegionTable {
         let ts = TileGrid.tileSize
         let boxC0 = slot.x / ts, boxR0 = slot.y / ts
         let boxCols = (slot.x + slot.w - 1) / ts - boxC0 + 1
+        let regTag: UInt8 = pixels == nil ? (Self.overlayRegionNativeBit | UInt8(region)) : UInt8(region)
         // Claims are ascending runs over the same row-major order this
         // loop walks: one cursor, no per-frame allocation.
         var runIndex = 0
@@ -229,6 +253,10 @@ struct VideoRegionTable {
                 if claimed {
                     overlaySeq[idx] = stamp
                     overlayOn[idx] = true
+                    overlayRegion[idx] = regTag
+                } else if pixels != nil && overlayOn[idx]
+                    && (overlayRegion[idx] & Self.overlayRegionMask) == UInt8(region) {
+                    overlayRegion[idx] = UInt8(region)
                 }
                 // Hidden native pixels need no upload. REVEAL and
                 // newer canvas writes mark the tile independently.

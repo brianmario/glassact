@@ -43,6 +43,7 @@ public final class VTHEVCRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
     private var width = 0
     private var height = 0
     private var colorMode: ColorMode = .sRGB8
+    private var targetFrameRate = 0
     /// Last presentation time handed to VT (µs); PTS must strictly increase.
     private var lastPTSUS: Int64 = -1
     /// Claimed on VT's output thread when the parameter sets are extracted
@@ -108,6 +109,10 @@ public final class VTHEVCRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
         colorMode = mode
     }
 
+    public func setTargetFrameRate(_ hz: Int) {
+        targetFrameRate = hz
+    }
+
     public func start(width: Int, height: Int,
                       onFrame: @escaping ([UInt8], Bool, [UInt8]?) -> Void) -> Bool {
         let done = DispatchSemaphore(value: 0)
@@ -155,6 +160,13 @@ public final class VTHEVCRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
                              value: realTime ? kCFBooleanTrue : kCFBooleanFalse)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AllowFrameReordering,
                              value: kCFBooleanFalse)
+        if targetFrameRate > 60 {
+            // Hints the Apple Silicon media engine DVFS governor to sustain its
+            // high-refresh operating point (without it, 5K half-height tandem
+            // HEVC downclocks from ~119 fps to ~93 fps after ~1.5 s).
+            VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ExpectedFrameRate,
+                                 value: targetFrameRate as CFNumber)
+        }
         if chroma444 {
             chroma444Accepted = VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ProfileLevel,
                                                      value: "HEVC_Main444_AutoLevel" as CFString) == noErr
@@ -909,8 +921,15 @@ public final class VTRegionDecoder: VideoRegionDecoder, @unchecked Sendable {
     private let decodeTimeout: DispatchTimeInterval
     private var sessionBox: SessionBox?
     private var formatDescription: CMVideoFormatDescription?
+    private var originX = 0
+    private var originY = 0
     private var width = 0
     private var height = 0
+
+    func setRegionOrigin(x: Int, y: Int) {
+        originX = x
+        originY = y
+    }
     private var awaitingSync = false
     /// AV1: the session outputs at the region's size (see `LiveVTDecodeBackend`).
     private var scalesToRegion = false
@@ -1082,7 +1101,7 @@ public final class VTRegionDecoder: VideoRegionDecoder, @unchecked Sendable {
             guard let self, let box, sessionBox === box, hasPendingDecode else { return }
             deadlineUS = nil
             if case let .image(image) = outcome,
-               let frame = NativeVideoFrame(image, width: width, height: height) {
+               let frame = NativeVideoFrame(image, x: originX, y: originY, width: width, height: height) {
                 awaitingSync = false
                 stats.delivered += 1
                 completion(frame)
