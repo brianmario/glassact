@@ -387,6 +387,19 @@ public enum KeyframeCodec {
     /// that follows on the same ordered stream overwrites it and carries
     /// the real state. Purely transient; exactness is untouched.
     public static let webpLossyStriped: UInt8 = 3
+    /// Striped 8+2 bit-split lossless VP8L for 10-bit `'l10r'` (`RGB10A2`)
+    /// sessions (`WireCaps.webpl10`, §3.7, §4.7). Each stripe is a
+    /// `WebPL10Payload` of `width × stripeHeight` pixels. Definitive write:
+    /// advances `tileSeq` under LWW and sends `KEYFRAME_ACK`.
+    public static let webpl10Striped: UInt8 = 4
+    /// Striped MSB8 WebP *lossy* (VP8, q90) cold-start first paint for 10-bit
+    /// `'l10r'` (`RGB10A2`) sessions (`WireCaps.webpl10`, §3.7, §4.7). Each
+    /// stripe encodes the top 8 bits of R/G/B and expands on decode via
+    /// `(v8 << 2) | (v8 >> 6)`, `a2 = 3` (41.5–44.8 dB 10-bit PSNR, preserving
+    /// Display P3 gamut and ST 2084 PQ HDR headroom). Transient video-frame
+    /// semantics: never advances `tileSeq`, never ACKs, erased by lossless
+    /// content behind it (`INV-8`).
+    public static let webpLossy10Striped: UInt8 = 5
 }
 
 /// Deframer for the video stream.

@@ -292,6 +292,10 @@ public final class HostEngine: @unchecked Sendable {
     private var lossyTryFlags: ContiguousArray<UInt8>
     /// Negotiated from the viewer's HELLO_OK `WireCaps.lossyTiles` bit.
     public private(set) var lossyTilesNegotiated = false
+    /// Negotiated from the viewer's HELLO_OK `WireCaps.webpl10` bit in 10-bit/HDR sessions.
+    public private(set) var webpl10Negotiated = false
+    /// Test / bench knob: disable 8+2 bit-split VP8L in 10-bit sessions for A/B comparison.
+    public var webpl10Enabled = true
     /// Enable lossy-first churning tiles when no video region can form (#121).
     /// Off only for A/B benchmarking (`--no-lossy-tiles`) or tests.
     public var lossyTilesEnabled = true
@@ -319,12 +323,22 @@ public final class HostEngine: @unchecked Sendable {
     /// Tiles currently showing (or awaiting ACK of) transient lossy pixels that
     /// still owe an exact lossless settle (`INV-8`).
     public var pendingLossyTiles: Int { ledger.lossyPendingCount }
+    /// Per-tile compressed 6-bit LSB metadata written by CPU workers while Metal GPU
+    /// encodes the MSB8 VP8L batch for 10-bit/HDR ticks (`>= metalWebpMinTiles`).
+    struct MetalLsbMeta {
+        var mode: UInt8 = WebPL10LSBMode.msbTop2
+        var constByte: UInt8 = 0
+        var length: UInt16 = 0
+    }
     #if os(macOS)
     /// Apple-silicon Metal VP8L 64×64 tile encoder for large bursts & settles (`>= metalWebpMinTiles`),
     /// overlapping GPU VP8L with CPU `extract + LZ4 + LZBITMAP + DELTA` (`INV-7`: grow-only buffers).
     private var metalVP8L: MetalVP8LTileEncoder?
     private var metalTileXY = ContiguousArray<(x: Int, y: Int)>()
     private var metalTileSlots = ContiguousArray<Int32>()
+    /// Lazily allocated only in 10-bit/HDR sessions when `metalVP8L != nil` (`INV-7`).
+    private var metalLsbOut: UnsafeMutableRawBufferPointer?
+    private var metalLsbMeta = ContiguousArray<MetalLsbMeta>()
     static let metalWebpEnabled: Bool = {
         ProcessInfo.processInfo.environment["GLASSACT_NO_METAL_WEBP"] != "1"
             && MetalVP8LTileEncoder.hasCapableGPU
@@ -634,6 +648,11 @@ public final class HostEngine: @unchecked Sendable {
         let delta: UnsafeMutableRawBufferPointer
         let sub: UnsafeMutableRawBufferPointer
         let inner: UnsafeMutableRawBufferPointer
+        // 10-bit 8+2 bit-split VP8L scratch (MSB8 VP8L + packed6 raw/LZ4/LZBITMAP).
+        let msbScratch: UnsafeMutableRawBufferPointer
+        let lsbRaw: UnsafeMutableRawBufferPointer
+        let lsbLz4: UnsafeMutableRawBufferPointer
+        let lsbBm: UnsafeMutableRawBufferPointer
         init() {
             scratch = .allocate(byteCount: HostEngine.tileBytes, alignment: 64)
             base = .allocate(byteCount: HostEngine.tileBytes, alignment: 64)
@@ -642,6 +661,10 @@ public final class HostEngine: @unchecked Sendable {
             // Two full-tile halves: mode-0 inner at [0, tileBytes),
             // mode-1 inner at [tileBytes, 2×tileBytes).
             inner = .allocate(byteCount: 2 * HostEngine.tileBytes, alignment: 64)
+            msbScratch = .allocate(byteCount: HostEngine.tileBytes, alignment: 64)
+            lsbRaw = .allocate(byteCount: WebPL10Codec.fullTileLsbBytes, alignment: 64)
+            lsbLz4 = .allocate(byteCount: WebPL10Codec.fullTileLsbBytes, alignment: 64)
+            lsbBm = .allocate(byteCount: WebPL10Codec.fullTileLsbBytes, alignment: 64)
         }
         deinit {
             scratch.deallocate()
@@ -649,6 +672,10 @@ public final class HostEngine: @unchecked Sendable {
             delta.deallocate()
             sub.deallocate()
             inner.deallocate()
+            msbScratch.deallocate()
+            lsbRaw.deallocate()
+            lsbLz4.deallocate()
+            lsbBm.deallocate()
         }
     }
     private let encodeWorkers: [EncodeWorker]
@@ -983,6 +1010,8 @@ public final class HostEngine: @unchecked Sendable {
     /// Grow-only per-stripe Rust VP8L encoders so parallel keyframe stripes
     /// share zero locks and reuse their scratch buffers (`INV-7`).
     var kfWebpEncoders: [RustWebPEncoder] = []
+    /// Grow-only per-stripe `LZ4Codec` instances for 10-bit striped lossless keyframes.
+    var kfLZ4Codecs: [LZ4Codec] = []
     static let keyframeStripes = 8
     static let keyframeMaxBytes = 7 << 20 // fits the 8 MB video-TLV bound with headroom
     public var keyframeInFlight: Bool { kfActive }
@@ -1090,6 +1119,10 @@ public final class HostEngine: @unchecked Sendable {
             if metalVP8L != nil {
                 metalTileXY.reserveCapacity(grid.count)
                 metalTileSlots.reserveCapacity(grid.count)
+                if colorMode.is10Bit {
+                    metalLsbOut = .allocate(byteCount: grid.count * WebPL10Codec.fullTileLsbBytes, alignment: 64)
+                    metalLsbMeta = ContiguousArray(repeating: MetalLsbMeta(), count: grid.count)
+                }
             }
         }
         #endif
@@ -1137,6 +1170,9 @@ public final class HostEngine: @unchecked Sendable {
         regionPixels?.deallocate()
         kfPixels?.deallocate()
         kfOut?.deallocate()
+        #if os(macOS)
+        metalLsbOut?.deallocate()
+        #endif
     }
 
     // MARK: - Control plane
@@ -1297,6 +1333,7 @@ public final class HostEngine: @unchecked Sendable {
                     cursorNegotiated = caps & WireCaps.cursor != 0
                     reducedFramesNegotiated = !colorMode.is10Bit && videoAV1FromGlassAct && caps & WireCaps.videoReducedFrames != 0
                     lossyTilesNegotiated = !colorMode.is10Bit && caps & WireCaps.lossyTiles != 0
+                    webpl10Negotiated = colorMode.is10Bit && webpl10Enabled && caps & WireCaps.webpl10 != 0
                     // The handshake round trip seeds SRTT so the first batch
                     // timeout and tile-governor start are already RTT-aware.
                     // (An arrival stamp can predate a re-offered HELLO's
@@ -1491,6 +1528,7 @@ public final class HostEngine: @unchecked Sendable {
         lossyTilesEnabled = previous.lossyTilesEnabled
         lossySettleStillUS = previous.lossySettleStillUS
         lossyTileQuality = previous.lossyTileQuality
+        webpl10Enabled = previous.webpl10Enabled
         if let q = previous.clientQuality {
             applyQualityPolicy(scalePct: q.scalePct, floor: q.floor, preferSharpness: q.preferSharpness,
                                preferSmoothness: q.preferSmoothness)
@@ -2088,9 +2126,10 @@ public final class HostEngine: @unchecked Sendable {
         metalActiveBurst = false
         #endif
         let webpLimit = (settleDrain || metalActiveBurst) ? Self.webpTileLimitSettleCap : Self.webpTileLimit
-        // Packed 10-bit `RGB10A2` splits 10-bit channels across 8-bit byte boundaries;
-        // skip VP8L tile probes so `LZBITMAP` + `LZ4` + `DELTA` + `CACHE` run without wasted work.
-        let tryWebP = !colorMode.is10Bit && qualCount > 0 && qualCount <= webpLimit
+        // 8-bit uses `Opcode.webpl` (0x0A); 10-bit/HDR uses 8+2 bit-split `Opcode.webpl10` (0x0D)
+        // when the Viewer advertises `WireCaps.webpl10` (older 10-bit Viewers stay on LZ4/LZBITMAP).
+        let useWebPL = !colorMode.is10Bit || webpl10Negotiated
+        let tryWebP = useWebPL && qualCount > 0 && qualCount <= webpLimit
         if qualCount > 0 {
             // Routing memory gate: even inside the global time budget, tiles
             // whose recent VP8L probes lost sit out until their backoff
@@ -2127,7 +2166,8 @@ public final class HostEngine: @unchecked Sendable {
 
             // On Apple Silicon, offload large batches (`>= metalWebpMinTiles`) of full 64×64
             // VP8L tiles asynchronously to the Metal GPU so GPU VP8L overlaps with CPU
-            // `extract + LZ4 + LZBITMAP + DELTA`. Partial edge tiles stay on CPU `RustWebPEncoder`.
+            // `extract + LZ4 + LZBITMAP + DELTA` (and 6-bit LSB extraction in 10-bit/HDR mode).
+            // Partial edge tiles stay on CPU `RustWebPEncoder`.
             #if os(macOS)
             var metalPending: MetalVP8LTileEncoder.PendingBatch?
             if let metal = metalVP8L, vp8lEffort == nil, webpCandidateCount >= Self.metalWebpMinTiles {
@@ -2141,8 +2181,10 @@ public final class HostEngine: @unchecked Sendable {
                     }
                 }
                 if metalTileXY.count >= Self.metalWebpMinTiles {
+                    let pixelFmt: MetalVP8LTileEncoder.PixelInputFormat = colorMode.is10Bit ? .rgb10a2 : .bgra8
                     metalPending = metalTileXY.withUnsafeBufferPointer { xyBuf in
-                        metal.beginBatchStrided(frame: frame, bytesPerRow: bytesPerRow, tileXY: xyBuf)
+                        metal.beginBatchStrided(frame: frame, bytesPerRow: bytesPerRow,
+                                                tileXY: xyBuf, pixelFormat: pixelFmt)
                     }
                     if metalPending != nil {
                         stats.metalWebpBatches += 1
@@ -2155,62 +2197,121 @@ public final class HostEngine: @unchecked Sendable {
             }
             #endif
 
-            qualTiles.withUnsafeBufferPointer { tilesBuf in
-                encodeMeta.withUnsafeMutableBufferPointer { metaBuf in
-                    webpTryFlags.withUnsafeBufferPointer { flagsBuf in
-                        lossyTryFlags.withUnsafeBufferPointer { lossyBuf in
-                            for worker in encodeWorkers {
-                                worker.webpSubPixelBudget = Self.deltaWebpPixelBudgetPerWorker
-                            }
-                            deltaBases.withUnsafeBufferPointer { basesBuf in
-                                let job = PayloadEncodeJob(
-                                    frame: frame, bytesPerRow: bytesPerRow, grid: grid,
-                                    tiles: tilesBuf,
-                                    retentionBase: retention[slot].baseAddress!,
-                                    outBase: encodeOut.baseAddress!,
-                                    meta: metaBuf,
-                                    count: qualCount, workers: encodeWorkers, webpTry: flagsBuf,
-                                    lossyTry: lossyBuf,
-                                    deltaBases: basesBuf,
-                                    shadow: UnsafeRawBufferPointer(shadow), canvasWidth: grid.width,
-                                    vp8lEffort: tileEffort(qualifiedTiles: qualCount),
-                                    lossyQuality: lossyTileQuality,
-                                    allowVP8L: !colorMode.is10Bit)
-                                if qualCount >= 8 {
-                                    DispatchQueue.concurrentPerform(iterations: encodeWorkers.count) { job.run($0) }
-                                } else {
-                                    job.runSerially()
+            let runPayloadEncode: (UnsafeMutableRawPointer?, UnsafeMutableBufferPointer<MetalLsbMeta>?) -> Void = {
+                metalLsbOutBase, metalLsbMetaBuf in
+                self.qualTiles.withUnsafeBufferPointer { tilesBuf in
+                    self.encodeMeta.withUnsafeMutableBufferPointer { metaBuf in
+                        self.webpTryFlags.withUnsafeBufferPointer { flagsBuf in
+                            self.lossyTryFlags.withUnsafeBufferPointer { lossyBuf in
+                                for worker in self.encodeWorkers {
+                                    worker.webpSubPixelBudget = Self.deltaWebpPixelBudgetPerWorker
+                                }
+                                self.deltaBases.withUnsafeBufferPointer { basesBuf in
+                                    let job = PayloadEncodeJob(
+                                        frame: frame, bytesPerRow: bytesPerRow, grid: self.grid,
+                                        tiles: tilesBuf,
+                                        retentionBase: self.retention[slot].baseAddress!,
+                                        outBase: self.encodeOut.baseAddress!,
+                                        meta: metaBuf,
+                                        count: qualCount, workers: self.encodeWorkers, webpTry: flagsBuf,
+                                        lossyTry: lossyBuf,
+                                        deltaBases: basesBuf,
+                                        shadow: UnsafeRawBufferPointer(self.shadow), canvasWidth: self.grid.width,
+                                        vp8lEffort: self.tileEffort(qualifiedTiles: qualCount),
+                                        lossyQuality: self.lossyTileQuality,
+                                        allowVP8L: !self.colorMode.is10Bit,
+                                        allowWebPL10: self.webpl10Negotiated,
+                                        metalLsbOut: metalLsbOutBase,
+                                        metalLsbMeta: metalLsbMetaBuf)
+                                    if qualCount >= 8 {
+                                        DispatchQueue.concurrentPerform(iterations: self.encodeWorkers.count) { job.run($0) }
+                                    } else {
+                                        job.runSerially()
+                                    }
                                 }
                             }
                         }
                     }
                 }
             }
+            #if os(macOS)
+            if webpl10Negotiated, metalPending != nil, let lsbOut = metalLsbOut {
+                metalLsbMeta.withUnsafeMutableBufferPointer { lsbMetaBuf in
+                    runPayloadEncode(lsbOut.baseAddress!, lsbMetaBuf)
+                }
+            } else {
+                runPayloadEncode(nil, nil)
+            }
+            #else
+            runPayloadEncode(nil, nil)
+            #endif
 
             #if os(macOS)
             if let pending = metalPending, let metal = metalVP8L {
                 if let batch = metal.finish(pending) {
                     let outBase = encodeOut.baseAddress!
-                    for bi in 0..<metalTileSlots.count {
-                        let q = Int(metalTileSlots[bi])
-                        let cheapLen = Int(encodeMeta[q].cheapLength)
-                        let curBestLen = Int(encodeMeta[q].length)
-                        if let payload = batch.payload(at: bi) {
-                            let webpLen = payload.count
-                            if webpLen < cheapLen {
-                                encodeMeta[q].webpOutcome =
-                                    (webpLen + max(cheapLen >> 4, 32) <= cheapLen) ? 1 : 2
+                    if webpl10Negotiated, let lsbOutBase = metalLsbOut?.baseAddress {
+                        for bi in 0..<metalTileSlots.count {
+                            let q = Int(metalTileSlots[bi])
+                            let cheapLen = Int(encodeMeta[q].cheapLength)
+                            let curBestLen = Int(encodeMeta[q].length)
+                            if let msbPayload = batch.payload(at: bi) {
+                                let lm = metalLsbMeta[q]
+                                let lsb = WebPL10Codec.CompressedLSB(
+                                    mode: lm.mode,
+                                    ptr: lm.length > 0 && lm.mode != WebPL10LSBMode.const
+                                        ? UnsafeRawPointer(lsbOutBase.advanced(by: q * WebPL10Codec.fullTileLsbBytes))
+                                        : nil,
+                                    length: Int(lm.length),
+                                    constByte: lm.constByte
+                                )
+                                let totalLen = WebPL10Payload.headerBytes(msbLen: msbPayload.count)
+                                    + msbPayload.count + lsb.length
+                                if totalLen < cheapLen {
+                                    encodeMeta[q].webpOutcome =
+                                        (totalLen + max(cheapLen >> 4, 32) <= cheapLen) ? 1 : 2
+                                } else {
+                                    encodeMeta[q].webpOutcome = 2
+                                }
+                                if totalLen < curBestLen && totalLen < Self.tileBytes {
+                                    let dst = UnsafeMutableRawBufferPointer(
+                                        start: outBase.advanced(by: q * Self.tileBytes),
+                                        count: Self.tileBytes
+                                    )
+                                    let written = WebPL10Codec.assemble(
+                                        msb: msbPayload, lsb: lsb, into: dst, maxTotal: Self.tileBytes - 1
+                                    )
+                                    if written > 0 {
+                                        encodeMeta[q].opcode = Opcode.webpl10
+                                        encodeMeta[q].length = Int32(written)
+                                    }
+                                }
                             } else {
                                 encodeMeta[q].webpOutcome = 2
                             }
-                            if webpLen < curBestLen {
-                                outBase.advanced(by: q * Self.tileBytes)
-                                    .copyMemory(from: payload.baseAddress!, byteCount: webpLen)
-                                encodeMeta[q].opcode = Opcode.webpl
-                                encodeMeta[q].length = Int32(webpLen)
+                        }
+                    } else {
+                        for bi in 0..<metalTileSlots.count {
+                            let q = Int(metalTileSlots[bi])
+                            let cheapLen = Int(encodeMeta[q].cheapLength)
+                            let curBestLen = Int(encodeMeta[q].length)
+                            if let payload = batch.payload(at: bi) {
+                                let webpLen = payload.count
+                                if webpLen < cheapLen {
+                                    encodeMeta[q].webpOutcome =
+                                        (webpLen + max(cheapLen >> 4, 32) <= cheapLen) ? 1 : 2
+                                } else {
+                                    encodeMeta[q].webpOutcome = 2
+                                }
+                                if webpLen < curBestLen {
+                                    outBase.advanced(by: q * Self.tileBytes)
+                                        .copyMemory(from: payload.baseAddress!, byteCount: webpLen)
+                                    encodeMeta[q].opcode = Opcode.webpl
+                                    encodeMeta[q].length = Int32(webpLen)
+                                }
+                            } else {
+                                encodeMeta[q].webpOutcome = 2
                             }
-                        } else {
-                            encodeMeta[q].webpOutcome = 2
                         }
                     }
                 } else {
@@ -2313,7 +2414,7 @@ public final class HostEngine: @unchecked Sendable {
 
             let logicalLen = prefixLen + body.count
             packedPayloadBytes += logicalLen
-            if cacheKind != 2 && meta.opcode == Opcode.webpl { heavyVP8LTiles += 1 }
+            if cacheKind != 2 && (meta.opcode == Opcode.webpl || meta.opcode == Opcode.webpl10) { heavyVP8LTiles += 1 }
             let fragCnt = max(1, (logicalLen + maxFragPayload - 1) / maxFragPayload)
             precondition(fragCnt <= 255, "tile payload cannot exceed 255 fragments")
             var firstDgram = Int32(-1)

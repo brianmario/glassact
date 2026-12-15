@@ -35,9 +35,9 @@ import GlassActTestSupport
         let viewerOut: CaptureTransport
         var now: UInt64 = 10_000
 
-        init(width: Int, height: Int) {
-            (host, hostOut) = makeRunningHost(width: width, height: height)
-            (viewer, viewerOut) = makeRunningViewer(width: width, height: height)
+        init(width: Int, height: Int, colorMode: ColorMode = .sRGB8) {
+            (host, hostOut) = makeRunningHost(width: width, height: height, colorMode: colorMode)
+            (viewer, viewerOut) = makeRunningViewer(width: width, height: height, colorMode: colorMode)
         }
 
         /// Delivers everything both ways until quiet: datagrams and SCROLLs
@@ -398,6 +398,167 @@ import GlassActTestSupport
             #expect(decAllocs == 0, "decodeBGRA allocated \(decAllocs) times in steady state")
             #expect(viewerAllocs <= rawAllocs,
                     "ViewerEngine Opcode.webp apply allocated \(viewerAllocs) vs RAW baseline \(rawAllocs)")
+        }
+    }
+
+    /// INV-7: Steady-state 10-bit 8+2 bit-split VP8L (`WebPL10Codec.encode`,
+    /// `WebPL10Codec.decode`, `ViewerEngine` `Opcode.webpl10` apply, and 10-bit
+    /// scroll + SCROLL_ACK repair) allocate zero heap memory in Release `-O`.
+    @Test func INV_7_webpl10TileEncodeDecodeAndTenBitScrollAllocateNothing() throws {
+        switch MallocCounter.install() {
+        case .installed: break
+        case .missing:
+            Issue.record("libmalloc exports no malloc_logger")
+            return
+        case .busy: return
+        }
+        defer { MallocCounter.uninstall() }
+        let boundary = try #require(Self.boundaryAllocations())
+
+        let w = 64, h = 64
+        let tightBytes = w * h * 4
+        func makeTile(kind: Int) -> [UInt8] {
+            var buf = [UInt8](repeating: 0, count: tightBytes)
+            buf.withUnsafeMutableBytes { raw in
+                let words = raw.bindMemory(to: UInt32.self)
+                for y in 0..<h {
+                    for x in 0..<w {
+                        let word: UInt32
+                        if kind == 0 {
+                            // msbTop2
+                            let r8 = UInt32((x * 4) & 0xFF), g8 = UInt32((y * 4) & 0xFF), b8 = UInt32(((x + y) * 2) & 0xFF)
+                            word = (3 << 30) | (((r8 << 2) | (r8 >> 6)) << 20)
+                                | (((g8 << 2) | (g8 >> 6)) << 10) | ((b8 << 2) | (b8 >> 6))
+                        } else if kind == 1 {
+                            // const
+                            let r8 = UInt32((x * 4) & 0xFF), g8 = UInt32((y * 4) & 0xFF), b8 = UInt32(((x ^ y) * 2) & 0xFF)
+                            word = (UInt32((x + y) & 3) << 30) | (((r8 << 2) | 1) << 20) | (((g8 << 2) | 2) << 10) | ((b8 << 2) | 3)
+                        } else {
+                            // packed6LZ4 / packed6LZBITMAP
+                            let r10 = UInt32((x * 13 + y * 5) & 0x3FF)
+                            let g10 = UInt32((y * 11 + x * 3) & 0x3FF)
+                            let b10 = UInt32(((x + y) * 7) & 0x3FF)
+                            word = (UInt32((x / 4) & 3) << 30) | (r10 << 20) | (g10 << 10) | b10
+                        }
+                        words[y * w + x] = word.littleEndian
+                    }
+                }
+            }
+            return buf
+        }
+        let tiles = [makeTile(kind: 0), makeTile(kind: 1), makeTile(kind: 2)]
+        let enc = RustWebPEncoder()
+        let dec = RustWebPDecoder()
+        let lz4 = LZ4Codec()
+        let msbScratch = UnsafeMutableRawBufferPointer.allocate(byteCount: tightBytes, alignment: 64)
+        let lsbRaw = UnsafeMutableRawBufferPointer.allocate(byteCount: WebPL10Codec.fullTileLsbBytes, alignment: 64)
+        let lsbLz4 = UnsafeMutableRawBufferPointer.allocate(byteCount: WebPL10Codec.fullTileLsbBytes, alignment: 64)
+        let lsbBm = UnsafeMutableRawBufferPointer.allocate(byteCount: WebPL10Codec.fullTileLsbBytes, alignment: 64)
+        let lsbDecScratch = UnsafeMutableRawBufferPointer.allocate(byteCount: WebPL10Codec.fullTileLsbBytes + 1, alignment: 64)
+        let encDst = UnsafeMutableRawBufferPointer.allocate(byteCount: tightBytes, alignment: 64)
+        let decDst = UnsafeMutableRawBufferPointer.allocate(byteCount: tightBytes, alignment: 64)
+        defer {
+            msbScratch.deallocate(); lsbRaw.deallocate(); lsbLz4.deallocate(); lsbBm.deallocate()
+            lsbDecScratch.deallocate(); encDst.deallocate(); decDst.deallocate()
+        }
+
+        // Warm encoder + decoder + LZ4/LZBITMAP scratch across all 3 LSB modes.
+        var encodedTiles: [[UInt8]] = []
+        for tile in tiles {
+            let n = tile.withUnsafeBytes { raw in
+                WebPL10Codec.encode(
+                    src: raw, width: w, height: h, effort: 2, tryBitmap: true,
+                    webp: enc, lz4: lz4,
+                    msbScratch: msbScratch, lsbRawScratch: lsbRaw, lsbLz4Scratch: lsbLz4, lsbBmScratch: lsbBm,
+                    into: encDst, maxTotal: tightBytes - 1
+                )
+            }
+            #expect(n > 0 && n < tightBytes)
+            let d = WebPL10Codec.decode(
+                payload: UnsafeRawBufferPointer(rebasing: encDst[0..<n]),
+                width: w, height: h, webp: dec, lz4: lz4, lsbScratch: lsbDecScratch, into: decDst
+            )
+            #expect(d == tightBytes)
+            encodedTiles.append(Array(encDst[0..<n]))
+        }
+
+        let encAllocs = try #require(MallocCounter.count {
+            for tile in tiles {
+                tile.withUnsafeBytes { raw in
+                    for _ in 0..<4 {
+                        _ = WebPL10Codec.encode(
+                            src: raw, width: w, height: h, effort: 2, tryBitmap: true,
+                            webp: enc, lz4: lz4,
+                            msbScratch: msbScratch, lsbRawScratch: lsbRaw, lsbLz4Scratch: lsbLz4, lsbBmScratch: lsbBm,
+                            into: encDst, maxTotal: tightBytes - 1
+                        )
+                    }
+                }
+            }
+        })
+        let decAllocs = try #require(MallocCounter.count {
+            for payload in encodedTiles {
+                payload.withUnsafeBytes { raw in
+                    for _ in 0..<4 {
+                        _ = WebPL10Codec.decode(
+                            payload: raw, width: w, height: h, webp: dec, lz4: lz4,
+                            lsbScratch: lsbDecScratch, into: decDst
+                        )
+                    }
+                }
+            }
+        })
+
+        // ViewerEngine.handleDatagram applying Opcode.webpl10 in .p3HDR10.
+        let (viewer, viewerOut) = makeRunningViewer(width: 128, height: 128, colorMode: .p3HDR10)
+        func makeDgram(seq: UInt32, opcode: UInt8, payload: [UInt8]) -> Data {
+            var writer = ByteWriter()
+            DatagramHeader(frameSeq: seq, dgramIdx: 0, dgramCnt: 2, captureTimestampUS: UInt64(seq) * 16_000)
+                .encode(into: &writer)
+            Datagram.appendRecord(opcode: opcode, tileIdx: 0, fragIdx: 0, fragCnt: 1,
+                                  payload: payload, into: &writer)
+            return Data(writer.bytes)
+        }
+        for s in UInt32(1)...8 {
+            viewer.handleDatagram(makeDgram(seq: s, opcode: Opcode.webpl10, payload: encodedTiles[Int(s) % encodedTiles.count]),
+                                  nowUS: UInt64(s) * 16_000)
+        }
+        var tsScratch: [UInt64] = []
+        viewer.drainAppliedCaptureTimestamps(into: &tsScratch)
+        viewerOut.sentControl.removeAll()
+        let rawDgram = makeDgram(seq: 9, opcode: Opcode.raw, payload: tiles[2])
+        let webpl10Dgram = makeDgram(seq: 10, opcode: Opcode.webpl10, payload: encodedTiles[2])
+        let rawAllocs = try #require(MallocCounter.count {
+            viewer.handleDatagram(rawDgram, nowUS: 9 * 16_000)
+        })
+        let appliedBefore = viewer.stats.recordsApplied
+        let viewerAllocs = try #require(MallocCounter.count {
+            viewer.handleDatagram(webpl10Dgram, nowUS: 10 * 16_000)
+        })
+        #expect(viewer.stats.recordsApplied == appliedBefore + 1)
+
+        // Steady-state 10-bit scroll + SCROLL_ACK repair allocates only the boundary SCROLL Data.
+        var rng = SplitMix64(seed: 2026_12_14)
+        let loop10 = Loop(width: Self.width, height: Self.height, colorMode: .p3HDR10)
+        var frame10 = Self.noise(&rng)
+        loop10.encode(frame10)
+        for _ in 0..<3 { loop10.encode(frame10) }
+        for _ in 0..<3 {
+            frame10 = Self.moved(frame10, mx: 0, my: -64, &rng)
+            loop10.encode(frame10)
+            for _ in 0..<3 { loop10.encode(frame10) }
+        }
+        #expect(loop10.host.stats.scrollsSent >= 2)
+        frame10 = Self.moved(frame10, mx: 0, my: -64, &rng)
+        let scroll10Allocs = try #require(loop10.countScrollTick(frame10))
+
+        if Self.assertsCounts && boundary > 0 {
+            #expect(encAllocs == 0, "WebPL10Codec.encode allocated \(encAllocs) times in steady state")
+            #expect(decAllocs == 0, "WebPL10Codec.decode allocated \(decAllocs) times in steady state")
+            #expect(viewerAllocs <= rawAllocs,
+                    "ViewerEngine Opcode.webpl10 apply allocated \(viewerAllocs) vs RAW baseline \(rawAllocs)")
+            #expect(scroll10Allocs == boundary,
+                    "10-bit scroll tick allocated \(scroll10Allocs), allowed \(boundary)")
         }
     }
 }

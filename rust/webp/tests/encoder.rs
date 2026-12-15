@@ -781,3 +781,201 @@ fn vp8_fast_lossy_tiles_round_trip_cleanly() {
         }
     }
 }
+
+#[test]
+fn rgb10a2_bit_split_vp8l_round_trips_all_sizes_modes_and_efforts() {
+    use glassact_webp::rgb10a2::{
+        LSB_MODE_CONST, LSB_MODE_MSB_TOP2, LSB_MODE_PACKED6_RAW, Lsb6Kind, extract_rgb10a2_lsb6,
+        extract_rgb10a2_msb8_bgra, packed6_byte_count,
+    };
+
+    let mut enc = Encoder::new();
+    let mut dec = Decoder::new();
+    let mut state = 0x10B1_7A2C_9900_3311u64;
+
+    let pack = |r: u32, g: u32, b: u32, a: u32| -> [u8; 4] {
+        (((a & 3) << 30) | ((r & 0x3FF) << 20) | ((g & 0x3FF) << 10) | (b & 0x3FF)).to_le_bytes()
+    };
+
+    for &(w, h) in &[(1u32, 1u32), (7, 5), (17, 13), (64, 64), (128, 32)] {
+        let pixels = (w * h) as usize;
+        let byte_len = pixels * 4;
+        let p6_len = packed6_byte_count(pixels);
+        let mut msb_buf = vec![0u8; byte_len + 4096];
+        let mut lsb_buf = vec![0u8; p6_len];
+        let mut out = vec![0u8; byte_len];
+
+        // 0 = msbTop2 (8-bit SDR promoted to 10-bit), 1 = const non-top2, 2 = true 10-bit + varying alpha
+        for kind_idx in 0..3 {
+            let mut src = vec![0u8; byte_len];
+            for y in 0..h as usize {
+                for x in 0..w as usize {
+                    let i = y * w as usize + x;
+                    let word = match kind_idx {
+                        0 => {
+                            let r8 = ((x * 5 + y * 3) & 0xFF) as u32;
+                            let g8 = ((x * 7 + y * 2) & 0xFF) as u32;
+                            let b8 = ((x * 3 + y * 11) & 0xFF) as u32;
+                            pack((r8 << 2) | (r8 >> 6), (g8 << 2) | (g8 >> 6), (b8 << 2) | (b8 >> 6), 3)
+                        }
+                        1 => {
+                            let r8 = ((x * 4 + 3) & 0xFF) as u32;
+                            let g8 = ((y * 4 + 5) & 0xFF) as u32;
+                            let b8 = (((x + y) * 2 + 7) & 0xFF) as u32;
+                            pack((r8 << 2) | 1, (g8 << 2) | 2, (b8 << 2) | 3, 3)
+                        }
+                        _ => {
+                            let r = ((x * 13 + y * 7 + (splitmix64(&mut state) as usize & 3)) & 0x3FF) as u32;
+                            let g = ((x * 5 + y * 11 + (splitmix64(&mut state) as usize & 3)) & 0x3FF) as u32;
+                            let b = ((x * 9 + y * 3 + (splitmix64(&mut state) as usize & 3)) & 0x3FF) as u32;
+                            let a = ((x + y) & 3) as u32;
+                            pack(r, g, b, a)
+                        }
+                    };
+                    src[i * 4..i * 4 + 4].copy_from_slice(&word);
+                }
+            }
+
+            for &effort in &[0u8, 1, 4] {
+                let (msb_len, kind) = enc
+                    .encode_lossless_rgb10a2_msb(&src, w, h, effort, &mut msb_buf, &mut lsb_buf)
+                    .unwrap();
+                assert!(msb_len > 20);
+                if kind_idx == 0 {
+                    assert_eq!(kind, Lsb6Kind::MsbTop2);
+                } else if kind_idx == 1 {
+                    assert_eq!(kind, Lsb6Kind::Const((1 << 4) | (2 << 2) | 3));
+                }
+
+                // Standalone extract_rgb10a2_lsb6 must match identically.
+                let mut lsb_check = vec![0u8; p6_len];
+                let kind2 = extract_rgb10a2_lsb6(&src, pixels, &mut lsb_check).unwrap();
+                assert_eq!(kind2, kind);
+                if matches!(kind, Lsb6Kind::Packed6(_)) {
+                    assert_eq!(lsb_check, lsb_buf);
+                }
+
+                let (mode, lsb_slice): (u8, &[u8]) = match kind {
+                    Lsb6Kind::MsbTop2 => (LSB_MODE_MSB_TOP2, &[]),
+                    Lsb6Kind::Const(v) => {
+                        lsb_check[0] = v;
+                        (LSB_MODE_CONST, &lsb_check[..1])
+                    }
+                    Lsb6Kind::Packed6(len) => (LSB_MODE_PACKED6_RAW, &lsb_buf[..len]),
+                };
+                out.fill(0);
+                let dn = dec
+                    .decode_lossless_rgb10a2(&msb_buf[..msb_len], mode, lsb_slice, w, h, &mut out)
+                    .unwrap();
+                assert_eq!(dn, byte_len);
+                assert_eq!(out, src, "rgb10a2 roundtrip mismatch {w}x{h} kind={kind_idx} e={effort}");
+            }
+        }
+    }
+
+    // Transient MSB8 lossy VP8 first-paint helper round-trip.
+    let w = 64u32;
+    let h = 64u32;
+    let pixels = (w * h) as usize;
+    let mut src10 = vec![0u8; pixels * 4];
+    for y in 0..64 {
+        for x in 0..64 {
+            let v = (((x + y) * 8) & 0x3FF) as u32;
+            src10[(y * 64 + x) * 4..(y * 64 + x) * 4 + 4].copy_from_slice(&pack(v, v, v, 3));
+        }
+    }
+    let mut msb_bgra = vec![0u8; pixels * 4];
+    assert_eq!(extract_rgb10a2_msb8_bgra(&src10, pixels, &mut msb_bgra).unwrap(), pixels * 4);
+    let mut vp8_out = vec![0u8; pixels * 4];
+    let n = enc.encode_lossy_bgra(&msb_bgra, w, h, 90.0, &mut vp8_out).unwrap();
+    let mut dec10 = vec![0u8; pixels * 4];
+    assert_eq!(dec.decode_bgra_to_rgb10a2(&vp8_out[..n], w, h, &mut dec10).unwrap(), pixels * 4);
+    for px in dec10.as_chunks::<4>().0 {
+        let word = u32::from_le_bytes(*px);
+        assert_eq!(word >> 30, 3, "expanded 10-bit lossy pixel must be opaque");
+    }
+
+    #[cfg(feature = "capi")]
+    {
+        use glassact_webp::capi::*;
+        unsafe {
+            let e = gwebp_encoder_new();
+            let d = gwebp_decoder_new();
+            let mut msb = vec![0u8; pixels * 4 + 4096];
+            let mut lsb = vec![0u8; packed6_byte_count(pixels)];
+            let mut mode = 0u8;
+            let mut meta = 0usize;
+            let n = gwebp_encode_lossless_rgb10a2_msb(
+                e,
+                src10.as_ptr(),
+                src10.len(),
+                w,
+                h,
+                1,
+                msb.as_mut_ptr(),
+                msb.len(),
+                lsb.as_mut_ptr(),
+                lsb.len(),
+                &mut mode,
+                &mut meta,
+            );
+            assert!(n > 20);
+            let mut out = vec![0u8; pixels * 4];
+            let const_byte = meta as u8;
+            let (lsb_ptr, lsb_len) = match mode {
+                LSB_MODE_MSB_TOP2 => (core::ptr::null(), 0),
+                LSB_MODE_CONST => (&const_byte as *const u8, 1),
+                _ => (lsb.as_ptr(), meta),
+            };
+            let dn = gwebp_decode_lossless_rgb10a2(
+                d,
+                msb.as_ptr(),
+                n,
+                mode,
+                lsb_ptr,
+                lsb_len,
+                w,
+                h,
+                out.as_mut_ptr(),
+                out.len(),
+            );
+            assert_eq!(dn, src10.len());
+            assert_eq!(out, src10);
+            // Null safety checks
+            assert_eq!(
+                gwebp_encode_lossless_rgb10a2_msb(
+                    core::ptr::null_mut(),
+                    src10.as_ptr(),
+                    src10.len(),
+                    w,
+                    h,
+                    1,
+                    msb.as_mut_ptr(),
+                    msb.len(),
+                    lsb.as_mut_ptr(),
+                    lsb.len(),
+                    &mut mode,
+                    &mut meta,
+                ),
+                0
+            );
+            assert_eq!(
+                gwebp_decode_lossless_rgb10a2(
+                    d,
+                    msb.as_ptr(),
+                    n,
+                    LSB_MODE_PACKED6_RAW,
+                    core::ptr::null(),
+                    10,
+                    w,
+                    h,
+                    out.as_mut_ptr(),
+                    out.len(),
+                ),
+                0
+            );
+            gwebp_decoder_free(d);
+            gwebp_encoder_free(e);
+        }
+    }
+}

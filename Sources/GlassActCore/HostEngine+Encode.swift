@@ -92,6 +92,9 @@ extension HostEngine {
         let vp8lEffort: Int32
         let lossyQuality: Float
         let allowVP8L: Bool
+        let allowWebPL10: Bool
+        let metalLsbOut: UnsafeMutableRawPointer?
+        let metalLsbMeta: UnsafeMutableBufferPointer<MetalLsbMeta>?
 
         func run(_ worker: Int) {
             let ctx = workers[worker]
@@ -243,22 +246,39 @@ extension HostEngine {
                 // stays bounded by the per-worker pixel budget rather than
                 // piggybacking on full-tile `webpTry`.
                 let subPx = sw * sh
-                var allowWebp = allowVP8L && ((webpTry[q] == 1 && count <= HostEngine.webpTileLimit) || subPx <= 1024)
-                if allowVP8L && !allowWebp && ctx.webpSubPixelBudget >= subPx {
+                let allowAnyVP8L = allowVP8L || allowWebPL10
+                var allowWebp = allowAnyVP8L && ((webpTry[q] == 1 && count <= HostEngine.webpTileLimit) || subPx <= 1024)
+                if allowAnyVP8L && !allowWebp && ctx.webpSubPixelBudget >= subPx {
                     ctx.webpSubPixelBudget -= subPx
                     allowWebp = true
                 }
-                let sww = allowWebp
-                    ? ctx.webp.encodeLossless(src: subSrc, width: sw, height: sh,
-                                              effort: vp8lEffort, dst: ctx.scratch)
-                    : 0
+                let sww: Int
+                let subWebpOp: UInt8
+                if allowWebp && allowVP8L {
+                    sww = ctx.webp.encodeLossless(src: subSrc, width: sw, height: sh,
+                                                  effort: vp8lEffort, dst: ctx.scratch)
+                    subWebpOp = Opcode.webpl
+                } else if allowWebp && allowWebPL10 {
+                    sww = WebPL10Codec.encode(
+                        src: subSrc, width: sw, height: sh, effort: vp8lEffort,
+                        tryBitmap: count <= HostEngine.webpTileLimit,
+                        webp: ctx.webp, lz4: ctx.codec,
+                        msbScratch: ctx.msbScratch, lsbRawScratch: ctx.lsbRaw,
+                        lsbLz4Scratch: ctx.lsbLz4, lsbBmScratch: ctx.lsbBm,
+                        into: ctx.scratch, maxTotal: subLen - 1
+                    )
+                    subWebpOp = Opcode.webpl10
+                } else {
+                    sww = 0
+                    subWebpOp = Opcode.webpl
+                }
                 if sww > 0 && sww < innerLen1 {
                     ctx.inner.baseAddress!.advanced(by: HostEngine.tileBytes)
                         .copyMemory(from: ctx.scratch.baseAddress!, byteCount: sww)
-                    innerOp1 = Opcode.webpl; innerLen1 = sww; subInInner = true
+                    innerOp1 = subWebpOp; innerLen1 = sww; subInInner = true
                 }
                 let total1 = DeltaPayload.subRectHeaderBytes + innerLen1
-                // Candidate 0 VP8L (whole-tile XOR + Opcode.webpl): shipped
+                // Candidate 0 VP8L (whole-tile XOR + Opcode.webpl / Opcode.webpl10): shipped
                 // Viewers already decode DELTA mode 0 with inner VP8L (exact=1
                 // preserves RGB even when opaque XOR zeros alpha). Gated on
                 // CPU-VP8L-probed tiles (`webpTry[q] == 1`: ≤ 320 on Intel/CPU,
@@ -268,7 +288,7 @@ extension HostEngine {
                 // CPU, while sparse/non-rectangular or translucent overlays
                 // (cursors, drop shadows, window animations, tab highlights)
                 // compress tightly at effort ≤ 1 without starving sub-rect VP8L.
-                if allowVP8L && webpTry[q] == 1 {
+                if allowAnyVP8L && webpTry[q] == 1 {
                     let totalPx = tw * th
                     let total0Cheap = innerLen0 == Int.max ? Int.max : DeltaPayload.wholeTileHeaderBytes + innerLen0
                     let targetLen = min(bestLen, min(total0Cheap, total1))
@@ -278,11 +298,26 @@ extension HostEngine {
                         && innerLen0 < targetLen * 3
                         && changedPx * 4 <= totalPx * 3
                         && (changedPx * 3 <= subPx * 2 || xorBeatsSubCheap) {
-                        let xw = ctx.webp.encodeLossless(src: xorSrc, width: tw, height: th,
+                        let xw: Int
+                        let xorWebpOp: UInt8
+                        if allowVP8L {
+                            xw = ctx.webp.encodeLossless(src: xorSrc, width: tw, height: th,
                                                          effort: min(vp8lEffort, 1), dst: ctx.scratch)
+                            xorWebpOp = Opcode.webpl
+                        } else {
+                            xw = WebPL10Codec.encode(
+                                src: xorSrc, width: tw, height: th, effort: min(vp8lEffort, 1),
+                                tryBitmap: count <= HostEngine.webpTileLimit,
+                                webp: ctx.webp, lz4: ctx.codec,
+                                msbScratch: ctx.msbScratch, lsbRawScratch: ctx.lsbRaw,
+                                lsbLz4Scratch: ctx.lsbLz4, lsbBmScratch: ctx.lsbBm,
+                                into: ctx.scratch, maxTotal: tightLen - 1
+                            )
+                            xorWebpOp = Opcode.webpl10
+                        }
                         if xw > 0 && xw < innerLen0 {
                             ctx.inner.baseAddress!.copyMemory(from: ctx.scratch.baseAddress!, byteCount: xw)
-                            innerOp0 = Opcode.webpl
+                            innerOp0 = xorWebpOp
                             innerLen0 = xw
                         }
                     }
@@ -329,6 +364,43 @@ extension HostEngine {
                     bestLen = webpLen
                 } else {
                     webpOutcome = 2 // failed the RAW gate or lost to a cheap codec
+                }
+            } else if allowWebPL10 && webpTry[q] == 1 {
+                let webpLen = WebPL10Codec.encode(
+                    src: tight, width: tw, height: th, effort: vp8lEffort,
+                    tryBitmap: count <= HostEngine.webpTileLimit,
+                    webp: ctx.webp, lz4: ctx.codec,
+                    msbScratch: ctx.msbScratch, lsbRawScratch: ctx.lsbRaw,
+                    lsbLz4Scratch: ctx.lsbLz4, lsbBmScratch: ctx.lsbBm,
+                    into: ctx.scratch, maxTotal: tightLen - 1
+                )
+                if webpLen > 0 && webpLen < bestLen {
+                    out.baseAddress!.copyMemory(from: ctx.scratch.baseAddress!, byteCount: webpLen)
+                    bestOp = Opcode.webpl10
+                    webpOutcome = webpLen + max(bestLen >> 4, 32) <= bestLen ? 1 : 2
+                    bestLen = webpLen
+                } else {
+                    webpOutcome = 2
+                }
+            } else if allowWebPL10 && webpTry[q] == 2, let lsbOutBase = metalLsbOut, let lsbMetaBuf = metalLsbMeta {
+                // Overlapped with Metal GPU MSB8 VP8L: extract & LZ4-compress the 6-bit LSBs
+                // on CPU workers (zero extra DRAM traffic since `tight` is hot in L1 cache).
+                if let info = RustWebP.extractRGB10A2LSB6(src: tight, pixelCount: tw * th, lsbDst: ctx.lsbRaw) {
+                    let comp = WebPL10Codec.compressLSB6(
+                        info: info,
+                        rawPacked6: UnsafeRawBufferPointer(ctx.lsbRaw),
+                        lz4: ctx.codec,
+                        lz4Scratch: ctx.lsbLz4,
+                        bmScratch: nil,
+                        tryBitmap: false
+                    )
+                    if comp.length > 0 && comp.mode != WebPL10LSBMode.const, let srcPtr = comp.ptr {
+                        lsbOutBase.advanced(by: q * WebPL10Codec.fullTileLsbBytes)
+                            .copyMemory(from: srcPtr, byteCount: comp.length)
+                    }
+                    lsbMetaBuf[q] = MetalLsbMeta(
+                        mode: comp.mode, constByte: comp.constByte, length: UInt16(comp.length)
+                    )
                 }
             }
             tryDelta(&bestLen, &bestOp)

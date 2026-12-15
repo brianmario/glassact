@@ -432,7 +432,44 @@ impl Vp8lEncoder {
         for (px, chunk) in self.orig_pixels.iter_mut().zip(bgra[..src_bytes].as_chunks::<4>().0) {
             *px = u32::from_le_bytes(*chunk);
         }
+        self.encode_orig_pixels(w, h, effort, dst)
+    }
 
+    /// Splits tight `'l10r'` `RGB10A2` pixels directly into `self.orig_pixels` (MSB8 + `A8 = 0xFC | a2`)
+    /// and packed 6-bit LSBs (`lsb_dst`), then encodes the MSB8 plane as an RFC 9649 `RIFF/WEBP/VP8L`.
+    pub fn encode_rgb10a2_msb(
+        &mut self,
+        rgb10a2: &[u8],
+        width: u32,
+        height: u32,
+        effort: u8,
+        msb_dst: &mut [u8],
+        lsb_dst: &mut [u8],
+    ) -> Result<(usize, crate::rgb10a2::Lsb6Kind)> {
+        if width == 0 || height == 0 || width > MAX_DIMENSION || height > MAX_DIMENSION {
+            return Err(Error::DimensionMismatch);
+        }
+        let w = width as usize;
+        let h = height as usize;
+        let total = w.checked_mul(h).ok_or(Error::DimensionMismatch)?;
+        if total > MAX_PIXELS {
+            return Err(Error::DimensionMismatch);
+        }
+        let src_bytes = total.checked_mul(4).ok_or(Error::BufferTooSmall)?;
+        if rgb10a2.len() < src_bytes {
+            return Err(Error::Truncated);
+        }
+
+        self.orig_pixels.clear();
+        self.orig_pixels.resize(total, 0);
+        let lsb_kind =
+            crate::rgb10a2::split_rgb10a2_to_argb_and_lsb6(&rgb10a2[..src_bytes], &mut self.orig_pixels, lsb_dst)?;
+        let msb_len = self.encode_orig_pixels(w, h, effort, msb_dst)?;
+        Ok((msb_len, lsb_kind))
+    }
+
+    fn encode_orig_pixels(&mut self, w: usize, h: usize, effort: u8, dst: &mut [u8]) -> Result<usize> {
+        let total = w * h;
         let has_alpha = simd_vp8l_enc::has_non_opaque_alpha(&self.orig_pixels);
         let effort = effort.min(9);
 

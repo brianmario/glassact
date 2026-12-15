@@ -1166,7 +1166,53 @@ public final class HostDisplayController: @unchecked Sendable {
         }
     }
 
-    /// Main thread. `DISPLAY_SNAPSHOT` (0x66): lossy WebP still of every offered physical display.
+    /// Configures `SCScreenshotManager` capture for SDR (`32BGRA` sRGB) or 10-bit
+    /// Display P3 PQ HDR (`RGB10A2` + `.hdrCanonicalDisplay` on macOS 15+ Apple silicon).
+    private static func configureScreenshot(_ config: SCStreamConfiguration, width: Int, height: Int, hdr: Bool) {
+        config.width = width
+        config.height = height
+        config.showsCursor = false
+        if hdr {
+            // Set captureDynamicRange first: Apple's setter resets pixelFormat and
+            // colorSpaceName when switching to HDR, after which we pin Display P3 PQ
+            // without touching colorMatrix.
+            #if arch(arm64)
+            if #available(macOS 15.0, *) {
+                config.captureDynamicRange = .hdrCanonicalDisplay
+            }
+            #else
+            if #available(macOS 15.0, *) {
+                config.captureDynamicRange = .SDR
+            }
+            #endif
+            config.pixelFormat = kCVPixelFormatType_ARGB2101010LEPacked
+            config.colorSpaceName = CGColorSpace.displayP3_PQ
+        } else {
+            if #available(macOS 15.0, *) {
+                config.captureDynamicRange = .SDR
+            }
+            config.pixelFormat = kCVPixelFormatType_32BGRA
+            config.colorSpaceName = CGColorSpace.sRGB
+        }
+    }
+
+    /// Main thread. Returns online display IDs that should capture HDR stills
+    /// (only when the active capture session itself is HDR and the display has EDR headroom).
+    private func hdrStillDisplayIDs() -> Set<CGDirectDisplayID> {
+        guard environment.activeCaptureColorMode().isHDR else { return [] }
+        var ids: Set<CGDirectDisplayID> = []
+        let key = NSDeviceDescriptionKey("NSScreenNumber")
+        for screen in NSScreen.screens {
+            if let n = screen.deviceDescription[key] as? NSNumber {
+                let id = CGDirectDisplayID(n.uint32Value)
+                if environment.displaySupportsHDR(id) { ids.insert(id) }
+            }
+        }
+        return ids
+    }
+
+    /// Main thread. `DISPLAY_SNAPSHOT` (0x66): still of every offered physical display
+    /// (HDR AVIF on HDR displays during HDR sessions, otherwise lossy WebP).
     public func sendDisplaySnapshots(maxSide: Int, transport: (any HostSessionTransport)?) {
         guard let transport, environment.isLiveSession(transport),
               !snapshotInFlight, captureScope.singleWindowID == 0,
@@ -1175,6 +1221,7 @@ public final class HostDisplayController: @unchecked Sendable {
         guard agentAccess.admitShare(transportID: tid) == nil else { return }
         snapshotInFlight = true
         let own = virtualDisplay?.displayID
+        let hdrDisplays = hdrStillDisplayIDs()
         Task { [weak self, weak transport] in
             defer {
                 DispatchQueue.main.async { [weak self] in self?.snapshotInFlight = false }
@@ -1182,7 +1229,7 @@ public final class HostDisplayController: @unchecked Sendable {
             guard let self, let transport else { return }
             guard let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
             else { return }
-            var total = 0, sent = 0
+            var total = 0, sent = 0, avifSent = 0, webpSent = 0
             for d in content.displays.prefix(16) where d.displayID != own {
                 guard !self.environment.isScreenLocked(),
                       !self.environment.isSessionOffScreen(),
@@ -1190,22 +1237,29 @@ public final class HostDisplayController: @unchecked Sendable {
                       self.agentAccess.admitShare(transportID: tid) == nil else { break }
                 let (tw, th) = HostImageEncoder.snapshotSize(
                     sourceWidth: CGFloat(d.width), sourceHeight: CGFloat(d.height), requestedMaxSide: maxSide)
+                let filter = SCContentFilter(display: d, excludingWindows: [])
+                var useHDR = hdrDisplays.contains(d.displayID)
                 let config = SCStreamConfiguration()
-                config.width = tw
-                config.height = th
-                config.pixelFormat = kCVPixelFormatType_32BGRA
-                config.colorSpaceName = CGColorSpace.sRGB
-                config.showsCursor = false
-                guard let cg = try? await SCScreenshotManager.captureImage(
-                        contentFilter: SCContentFilter(display: d, excludingWindows: []), configuration: config),
-                      let bytes = HostImageEncoder.encodeWebP(cg, quality: 65),
-                      bytes.count <= Int(ControlMessage.maxBodyLength) - 16
+                Self.configureScreenshot(config, width: tw, height: th, hdr: useHDR)
+                var captured = try? await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+                if captured == nil && useHDR {
+                    useHDR = false
+                    let sdrConfig = SCStreamConfiguration()
+                    Self.configureScreenshot(sdrConfig, width: tw, height: th, hdr: false)
+                    captured = try? await SCScreenshotManager.captureImage(contentFilter: filter, configuration: sdrConfig)
+                }
+                guard let cg = captured,
+                      let encoded = HostImageEncoder.encodeSnapshot(
+                          cg, preferHDR: useHDR, quality: 65,
+                          maxBytes: Int(ControlMessage.maxBodyLength) - 16)
                 else { continue }
-                let snap = WireDisplaySnapshot(displayID: d.displayID, format: WindowThumbFormat.webpLossy,
-                                               width: UInt16(clamping: cg.width), height: UInt16(clamping: cg.height),
-                                               bytes: bytes)
-                total += bytes.count
+                let snap = WireDisplaySnapshot(displayID: d.displayID, format: encoded.format,
+                                               width: UInt16(clamping: encoded.width),
+                                               height: UInt16(clamping: encoded.height),
+                                               bytes: encoded.bytes)
+                total += encoded.bytes.count
                 sent += 1
+                if encoded.format == WindowThumbFormat.avif { avifSent += 1 } else { webpSent += 1 }
                 self.environment.runOnEncodeQueue { [weak self, weak transport] in
                     guard let self, let transport,
                           self.environment.isLiveEngine(transport),
@@ -1217,7 +1271,12 @@ public final class HostDisplayController: @unchecked Sendable {
                 }
             }
             if sent > 0 {
-                self.environment.onStatus("sent display snapshots: \(sent) display(s), \(total) bytes (WebP)")
+                let codecLabel: String = switch (avifSent > 0, webpSent > 0) {
+                case (true, false): "HDR AVIF"
+                case (true, true): "HDR AVIF/WebP"
+                default: "WebP"
+                }
+                self.environment.onStatus("sent display snapshots: \(sent) display(s), \(total) bytes (\(codecLabel))")
             }
         }
     }
@@ -1231,6 +1290,7 @@ public final class HostDisplayController: @unchecked Sendable {
         let tid = ObjectIdentifier(targetTransport)
         guard agentAccess.admitShare(transportID: tid) == nil else { return }
         let shown = physicalDisplay, main = CGMainDisplayID(), own = virtualDisplay?.displayID
+        let hdrDisplays = hdrStillDisplayIDs()
         var names: [CGDirectDisplayID: String] = [:]
         for screen in NSScreen.screens {
             if let n = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber {
@@ -1249,7 +1309,7 @@ public final class HostDisplayController: @unchecked Sendable {
                       self.agentAccess.admitShare(transportID: tid) == nil else { return }
                 let id = d.displayID
                 let b = CGDisplayBounds(id)
-                let thumb = await Self.displayThumbnail(d)
+                let thumb = await Self.displayThumbnail(d, preferHDR: hdrDisplays.contains(id))
                 list.append(WireDisplay(displayID: id, name: names[id] ?? "Display \(id)",
                                         x: Int32(b.minX), y: Int32(b.minY),
                                         width: UInt16(clamping: Int(b.width)), height: UInt16(clamping: Int(b.height)),
@@ -1277,19 +1337,22 @@ public final class HostDisplayController: @unchecked Sendable {
     }
 
     /// A small still of a whole display (at most 320 × 200), matching window list thumbnails.
-    private static func displayThumbnail(_ display: SCDisplay) async -> HostImageEncoder.EncodedThumbnail? {
+    private static func displayThumbnail(_ display: SCDisplay, preferHDR: Bool) async -> HostImageEncoder.EncodedThumbnail? {
         let (tw, th) = HostImageEncoder.thumbnailSize(sourceWidth: CGFloat(display.width),
                                                       sourceHeight: CGFloat(display.height))
+        let filter = SCContentFilter(display: display, excludingWindows: [])
+        var useHDR = preferHDR
         let config = SCStreamConfiguration()
-        config.width = tw
-        config.height = th
-        config.pixelFormat = kCVPixelFormatType_32BGRA
-        config.colorSpaceName = CGColorSpace.sRGB
-        config.showsCursor = false
-        guard let cg = try? await SCScreenshotManager.captureImage(
-                contentFilter: SCContentFilter(display: display, excludingWindows: []), configuration: config)
-        else { return nil }
-        return HostImageEncoder.encodeThumbnail(cg)
+        Self.configureScreenshot(config, width: tw, height: th, hdr: useHDR)
+        var captured = try? await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+        if captured == nil && useHDR {
+            useHDR = false
+            let sdrConfig = SCStreamConfiguration()
+            Self.configureScreenshot(sdrConfig, width: tw, height: th, hdr: false)
+            captured = try? await SCScreenshotManager.captureImage(contentFilter: filter, configuration: sdrConfig)
+        }
+        guard let cg = captured else { return nil }
+        return HostImageEncoder.encodeThumbnail(cg, preferHDR: useHDR)
     }
 
     // MARK: - Single-window handoff helpers

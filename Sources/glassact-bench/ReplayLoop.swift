@@ -263,6 +263,7 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
     if opts.has("keyframe-effort") { host.keyframeEffort = Int32(opts.int("keyframe-effort", 4)) }
     if opts.has("no-lossy-tiles") { host.lossyTilesEnabled = false }
     if opts.has("lossy-tile-q") { host.lossyTileQuality = Float(opts.int("lossy-tile-q", 65)) }
+    if opts.has("no-webpl10") { host.webpl10Enabled = false }
     let viewer: ViewerEngine
     if let decoderFactory {
         var vCaps = viewerCodecs.reduce(UInt32(0)) { $0 | WireCaps.bit(forVideoCodec: $1) }
@@ -279,6 +280,7 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
         viewer = ViewerEngine(transport: link.b, videoDecoders: nil)
     }
     viewer.requestedColorCaps = colorMode.requiredCaps
+    if opts.has("no-webpl10") { viewer.advertiseWebPL10 = false }
     let captureHz = opts.string("capture-hz").flatMap { UInt64($0) }
     if let captureHz {
         host.extraHelloCaps |= WireCaps.highRefresh

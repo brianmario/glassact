@@ -24,25 +24,28 @@ final class CaptureTransport: GlassActTransport {
 /// keyframe and DELTA records are always on in a real session; here they are
 /// off unless asked for, so a test sees its first frame as plain tile
 /// records and can decode every payload on its own.
-func makeRunningHost(width: Int, height: Int, keyframes: Bool = false, deltas: Bool = false)
+func makeRunningHost(width: Int, height: Int, keyframes: Bool = false, deltas: Bool = false,
+                     colorMode: ColorMode = .sRGB8, webpl10: Bool = true)
     -> (HostEngine, CaptureTransport) {
     let capture = CaptureTransport()
-    let host = HostEngine(width: width, height: height, transport: capture)
+    let host = HostEngine(width: width, height: height, transport: capture, colorMode: colorMode)
     host.assumeFastLinkForTests() // no path to measure: logic tests, not governor tests
     host.coldStartKeyframes = keyframes
     host.deltaRecords = deltas
     host.start(nowUS: 0)
-    let helloOK = ControlMessage.helloOK(ver: WireVersion.current, caps: 0, geoMode: 0, geoWidth: 0, geoHeight: 0, geoScale: 0)
+    let caps = colorMode.requiredCaps | (colorMode.is10Bit && webpl10 ? WireCaps.webpl10 : 0)
+    let helloOK = ControlMessage.helloOK(ver: WireVersion.current, caps: caps, geoMode: 0, geoWidth: 0, geoHeight: 0, geoScale: 0)
     host.handleControl(Data(helloOK.encoded()), nowUS: 1_000)
     return (host, capture)
 }
 
-func makeRunningViewer(width: Int, height: Int) -> (ViewerEngine, CaptureTransport) {
+func makeRunningViewer(width: Int, height: Int, colorMode: ColorMode = .sRGB8) -> (ViewerEngine, CaptureTransport) {
     let capture = CaptureTransport()
     let viewer = ViewerEngine(transport: capture)
+    viewer.requestedColorCaps = colorMode.requiredCaps
     let hello = ControlMessage.hello(ver: WireVersion.current,
                                      width: UInt16(width), height: UInt16(height),
-                                     tileSize: 64, pixfmt: PixelFormat.bgra8sRGB, caps: 0)
+                                     tileSize: 64, pixfmt: colorMode.pixelFormat, caps: colorMode.requiredCaps)
     viewer.handleControl(Data(hello.encoded()), nowUS: 0)
     return (viewer, capture)
 }
@@ -261,6 +264,7 @@ final class Harness {
          hostAV1FromGlassAct: Bool = false,
          colorMode: ColorMode = .sRGB8,
          viewerColorCaps: UInt32? = nil,
+         advertiseWebPL10: Bool = true,
          fastLink: Bool = false,
          highRefresh: Bool = false,
          sendClock: Bool = false,
@@ -296,6 +300,7 @@ final class Harness {
                                   supportedVideoCodecs: viewerCodecs)
         }
         viewer.requestedColorCaps = viewerColorCaps ?? colorMode.requiredCaps
+        viewer.advertiseWebPL10 = advertiseWebPL10
         viewer.initialQualityPolicy = viewerQualityPolicy
         if highRefresh {
             host.extraHelloCaps |= WireCaps.highRefresh

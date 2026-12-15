@@ -72,6 +72,7 @@ let replayCommand = Command(
         .bool("encode-headroom", "measure real encode time so Auto is bounded by this machine's encode headroom"),
         .int("vp8l-effort", "<0-9>", 0...9, "VP8L lossless effort for tiles (default: tick-size policy)"),
         .int("keyframe-effort", "<0-9>", 0...9, "VP8L lossless effort for keyframe stripes (default 4)"),
+        .bool("no-webpl10", "experiment: disable 8+2 bit-split VP8L for 10-bit/HDR tiles and keyframes (WireCaps.webpl10)"),
         .bool("no-lzbitmap", "experiment: drop LZBITMAP from the encoder's best-of (Apple-only payload)"),
         .bool("lossy-tiles", "encode mode: advertise WireCaps.lossyTiles so churning tiles go lossy-first (#121)"),
         .bool("no-lossy-tiles", "experiment: disable lossy-first churning tiles when video is off (#121)"),

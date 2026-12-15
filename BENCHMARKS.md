@@ -133,6 +133,8 @@ the numbers and the reasoning.
 
 | idea | verdict | key number | entry |
 |---|---|---|---|
+| 8+2 bit-split 10-bit lossless VP8L (`Opcode.webpl10 = 0x0D`, `WireCaps.webpl10` bit 25, CPU `rust/webp` NEON/SSE2 + Metal `k_vp8l_transform` `pixelMode = 1`, `KeyframeCodec` 4/5, HDR AVIF stills) | kept (additive behind `WireCaps.webpl10`; older 10-bit Viewers keep `LZ4`/`LZBITMAP` fallback) | M4 Pro 5K `encode` A/B vs `--no-webpl10`: `typing-cc` `10bit` **20.06 → 7.64 MB (−61.9 %, matches sRGB `7.64 MB`)** / `hdr` **19.61 → 11.91 MB (−39.3 %)**; `scroll-win` `10bit` **125.87 → 64.55 MB (−48.7 %, −33.9 % CPU)** / `hdr` **124.65 → 121.89 MB (−6.1 % excl cold start, +6.00 MB KF)**; `photos` `10bit` **1,750.8 → 1,584.5 MB (−9.5 %)** / `hdr` **1,749.7 → 1,657.1 MB (−5.3 %, Metal GPU −41.6 % CPU vs CPU-only `95.9 → 56.0 s`)**; 5K `movie` post-dissolve 3,600-tile settle (`--video vt` & `--video hybrid`): `10bit` **28.49 → 8.02 MB (−71.8 %, 0 drops, −840 ms settle)** / `hdr` **29.55 → 14.77 MB (−50.0 %, −97.1 % drops, −576 ms settle)**; faulted goldens: `typing-cc` `hdr` **31.65 → 15.23 MB (−51.9 %, time-to-exact 100 → 50 ms)**, `scroll-win` `hdr` **50.63 → 38.88 MB (−23.2 %, settle 1,000 → 650 ms)**; sRGB 0 % regression; `INV-7` 0 steady-state allocs | [entry](#82-bit-split-10-bit-lossless-vp8l-tiles-keyframes-metal-gpu-offload-and-hdr-avif-stills-2026-12-14) |
+| 1-frame 10-bit AV1 intra (`AV1HybridEncoder`) as 10-bit cold-start lossy first paint | not built (chose 8-stripe MSB8 VP8 `q90`, `KeyframeCodec = 5`) | 5K HDR PQ probe: AV1 intra `263–588 KB` (`26–27 ms`, `42.7–47.0 dB` PSNR-Y) vs 8-stripe MSB8 VP8 `q90` `665–1,264 KB` (`37–54 ms` enc, `9–12 ms` dec, `41.5–44.8 dB` 10-bit PSNR); MSB8 VP8 runs everywhere (Apple Silicon, Intel, iPad, `GLASSACT_TILE_ONLY=1`) with zero `GlassActCore` AV1 dependency and zero Metal JIT latency | [entry](#82-bit-split-10-bit-lossless-vp8l-tiles-keyframes-metal-gpu-offload-and-hdr-avif-stills-2026-12-14) |
 | Bounded owed-tile draining (`TileLedger.popOwed`), fresh-only scroll/churn gating, and `dirtyRects: []` static drain | kept | `app-switch` (5K, 4 Mbit cap) encode duty 62 % → **12 %**, p50 11.4 → **2.8 ms** (**4.0×**); `scroll-win` duty 58 % → **10 %**, p50 26.1 → **8.9 ms**, scrolls 153 → **224**; `cursor-drag` duty 23 % → **5 %**, p50 6.4 → **1.9 ms**, drag ops 14 → **37**; `photos` 4 Mbit loop encode 12.2 → **7.5 s** (−38.5 %) | [entry](#bounded-owed-tile-draining-fresh-only-scroll-gating-and-empty-rect-static-drain-2026-12-07) |
 | LZBITMAP tile codec (0x09) | kept, for Mac-only peers | typing 514 → 313 KB/s at adoption; dropping it now costs 1–11 % of tile bytes and saves ~20 % encode CPU. For non-Apple peers a platform-agnostic codec (zlib or Brotli) would replace it, with VP8L routing re-tuned | [adoption](#codec-evaluation--lzbitmap-baseline-2026-08-05), [re-check](#lzbitmap-is-the-apple-only-codec-worth-keeping-2026-10-06) |
 | VP8L tiles (vendored libwebp, 0x0A) | kept | scroll 14.6 → 9.83 MB/s, typing 313 → 159 KB/s | [entry](#vp8l-tile-codec-vendored-libwebp-opcode-0x0a--in-house-exploration-2026-08-05) |
@@ -184,6 +186,8 @@ the numbers and the reasoning.
 
 | idea | verdict | key number | entry |
 |---|---|---|---|
+| 8+2 bit-split 10-bit lossless VP8L (`Opcode.webpl10 = 0x0D`, `WireCaps.webpl10` bit 25, CPU `rust/webp` NEON/SSE2 + Metal `k_vp8l_transform` `pixelMode = 1`, `KeyframeCodec` 4/5, HDR AVIF stills) | kept (additive behind `WireCaps.webpl10`; older 10-bit Viewers keep `LZ4`/`LZBITMAP` fallback) | M4 Pro 5K `encode` A/B vs `--no-webpl10`: `typing-cc` `10bit` **20.06 → 7.64 MB (−61.9 %, matches sRGB `7.64 MB`)** / `hdr` **19.61 → 11.91 MB (−39.3 %)**; `scroll-win` `10bit` **125.87 → 64.55 MB (−48.7 %, −33.9 % CPU)** / `hdr` **124.65 → 121.89 MB (−6.1 % excl cold start, +6.00 MB KF)**; `photos` `10bit` **1,750.8 → 1,584.5 MB (−9.5 %)** / `hdr` **1,749.7 → 1,657.1 MB (−5.3 %, Metal GPU −41.6 % CPU vs CPU-only `95.9 → 56.0 s`)**; 5K `movie` post-dissolve 3,600-tile settle (`--video vt` & `--video hybrid`): `10bit` **28.49 → 8.02 MB (−71.8 %, 0 drops, −840 ms settle)** / `hdr` **29.55 → 14.77 MB (−50.0 %, −97.1 % drops, −576 ms settle)**; faulted goldens: `typing-cc` `hdr` **31.65 → 15.23 MB (−51.9 %, time-to-exact 100 → 50 ms)**, `scroll-win` `hdr` **50.63 → 38.88 MB (−23.2 %, settle 1,000 → 650 ms)**; sRGB 0 % regression; `INV-7` 0 steady-state allocs | [entry](#82-bit-split-10-bit-lossless-vp8l-tiles-keyframes-metal-gpu-offload-and-hdr-avif-stills-2026-12-14) |
+| 1-frame 10-bit AV1 intra (`AV1HybridEncoder`) as 10-bit cold-start lossy first paint | not built (chose 8-stripe MSB8 VP8 `q90`, `KeyframeCodec = 5`) | 5K HDR PQ probe: AV1 intra `263–588 KB` (`26–27 ms`, `42.7–47.0 dB` PSNR-Y) vs 8-stripe MSB8 VP8 `q90` `665–1,264 KB` (`37–54 ms` enc, `9–12 ms` dec, `41.5–44.8 dB` 10-bit PSNR); MSB8 VP8 runs everywhere (Apple Silicon, Intel, iPad, `GLASSACT_TILE_ONLY=1`) with zero `GlassActCore` AV1 dependency and zero Metal JIT latency | [entry](#82-bit-split-10-bit-lossless-vp8l-tiles-keyframes-metal-gpu-offload-and-hdr-avif-stills-2026-12-14) |
 | Bounded owed-tile draining (`TileLedger.popOwed`), fresh-only scroll/churn gating, and `dirtyRects: []` static drain | kept | `app-switch` (5K, 4 Mbit cap) encode duty 62 % → **12 %**, p50 11.4 → **2.8 ms** (**4.0×**); `scroll-win` duty 58 % → **10 %**, p50 26.1 → **8.9 ms**, scrolls 153 → **224**; `cursor-drag` duty 23 % → **5 %**, p50 6.4 → **1.9 ms**, drag ops 14 → **37**; `photos` 4 Mbit loop encode 12.2 → **7.5 s** (−38.5 %) | [entry](#bounded-owed-tile-draining-fresh-only-scroll-gating-and-empty-rect-static-drain-2026-12-07) |
 | SCROLL as a control op (P3) | kept | full-screen scroll 53.6 → 15.45 MB/s | [entry](#p3--scroll-pipeline-wire-v2-2026-08-05) |
 | Window-scoped and horizontal scroll (P3′) | kept | 34 ops, 19,823 tiles satisfied on scroll-win | [entry](#p3--window-scoped--horizontal-scroll-2026-08-06) |
@@ -205,6 +209,8 @@ the numbers and the reasoning.
 
 | idea | verdict | key number | entry |
 |---|---|---|---|
+| 8+2 bit-split 10-bit lossless VP8L (`Opcode.webpl10 = 0x0D`, `WireCaps.webpl10` bit 25, CPU `rust/webp` NEON/SSE2 + Metal `k_vp8l_transform` `pixelMode = 1`, `KeyframeCodec` 4/5, HDR AVIF stills) | kept (additive behind `WireCaps.webpl10`; older 10-bit Viewers keep `LZ4`/`LZBITMAP` fallback) | M4 Pro 5K `encode` A/B vs `--no-webpl10`: `typing-cc` `10bit` **20.06 → 7.64 MB (−61.9 %, matches sRGB `7.64 MB`)** / `hdr` **19.61 → 11.91 MB (−39.3 %)**; `scroll-win` `10bit` **125.87 → 64.55 MB (−48.7 %, −33.9 % CPU)** / `hdr` **124.65 → 121.89 MB (−6.1 % excl cold start, +6.00 MB KF)**; `photos` `10bit` **1,750.8 → 1,584.5 MB (−9.5 %)** / `hdr` **1,749.7 → 1,657.1 MB (−5.3 %, Metal GPU −41.6 % CPU vs CPU-only `95.9 → 56.0 s`)**; 5K `movie` post-dissolve 3,600-tile settle (`--video vt` & `--video hybrid`): `10bit` **28.49 → 8.02 MB (−71.8 %, 0 drops, −840 ms settle)** / `hdr` **29.55 → 14.77 MB (−50.0 %, −97.1 % drops, −576 ms settle)**; faulted goldens: `typing-cc` `hdr` **31.65 → 15.23 MB (−51.9 %, time-to-exact 100 → 50 ms)**, `scroll-win` `hdr` **50.63 → 38.88 MB (−23.2 %, settle 1,000 → 650 ms)**; sRGB 0 % regression; `INV-7` 0 steady-state allocs | [entry](#82-bit-split-10-bit-lossless-vp8l-tiles-keyframes-metal-gpu-offload-and-hdr-avif-stills-2026-12-14) |
+| 1-frame 10-bit AV1 intra (`AV1HybridEncoder`) as 10-bit cold-start lossy first paint | not built (chose 8-stripe MSB8 VP8 `q90`, `KeyframeCodec = 5`) | 5K HDR PQ probe: AV1 intra `263–588 KB` (`26–27 ms`, `42.7–47.0 dB` PSNR-Y) vs 8-stripe MSB8 VP8 `q90` `665–1,264 KB` (`37–54 ms` enc, `9–12 ms` dec, `41.5–44.8 dB` 10-bit PSNR); MSB8 VP8 runs everywhere (Apple Silicon, Intel, iPad, `GLASSACT_TILE_ONLY=1`) with zero `GlassActCore` AV1 dependency and zero Metal JIT latency | [entry](#82-bit-split-10-bit-lossless-vp8l-tiles-keyframes-metal-gpu-offload-and-hdr-avif-stills-2026-12-14) |
 | Bounded owed-tile draining (`TileLedger.popOwed`), fresh-only scroll/churn gating, and `dirtyRects: []` static drain | kept | `app-switch` (5K, 4 Mbit cap) encode duty 62 % → **12 %**, p50 11.4 → **2.8 ms** (**4.0×**); `scroll-win` duty 58 % → **10 %**, p50 26.1 → **8.9 ms**, scrolls 153 → **224**; `cursor-drag` duty 23 % → **5 %**, p50 6.4 → **1.9 ms**, drag ops 14 → **37**; `photos` 4 Mbit loop encode 12.2 → **7.5 s** (−38.5 %) | [entry](#bounded-owed-tile-draining-fresh-only-scroll-gating-and-empty-rect-static-drain-2026-12-07) |
 | Video regions over hardware HEVC (P6) | kept | ~60× on a churning region (40.8 MB/s lossless → ~4.5 Mbit/s) | [entry](#p6--video-regions-over-hardware-hevc-2026-08-05) |
 | Software AV1 (libaom) for regions (P6b) | retired 2026-10-10; revisit with hardware AV1 | −34 % bytes vs HEVC on photos at 5K, but no Apple chip through M6 encodes AV1, and loading libaom forced `disable-library-validation` | [feasibility](#av1-software-encode-feasibility-on-m4-2026-08-05), [re-check](#av1-encoder-re-check-libaom-3151-vs-svt-av1-420-2026-10-10) |
@@ -353,6 +359,8 @@ the numbers and the reasoning.
 
 | idea | verdict | key number | entry |
 |---|---|---|---|
+| 8+2 bit-split 10-bit lossless VP8L (`Opcode.webpl10 = 0x0D`, `WireCaps.webpl10` bit 25, CPU `rust/webp` NEON/SSE2 + Metal `k_vp8l_transform` `pixelMode = 1`, `KeyframeCodec` 4/5, HDR AVIF stills) | kept (additive behind `WireCaps.webpl10`; older 10-bit Viewers keep `LZ4`/`LZBITMAP` fallback) | M4 Pro 5K `encode` A/B vs `--no-webpl10`: `typing-cc` `10bit` **20.06 → 7.64 MB (−61.9 %, matches sRGB `7.64 MB`)** / `hdr` **19.61 → 11.91 MB (−39.3 %)**; `scroll-win` `10bit` **125.87 → 64.55 MB (−48.7 %, −33.9 % CPU)** / `hdr` **124.65 → 121.89 MB (−6.1 % excl cold start, +6.00 MB KF)**; `photos` `10bit` **1,750.8 → 1,584.5 MB (−9.5 %)** / `hdr` **1,749.7 → 1,657.1 MB (−5.3 %, Metal GPU −41.6 % CPU vs CPU-only `95.9 → 56.0 s`)**; 5K `movie` post-dissolve 3,600-tile settle (`--video vt` & `--video hybrid`): `10bit` **28.49 → 8.02 MB (−71.8 %, 0 drops, −840 ms settle)** / `hdr` **29.55 → 14.77 MB (−50.0 %, −97.1 % drops, −576 ms settle)**; faulted goldens: `typing-cc` `hdr` **31.65 → 15.23 MB (−51.9 %, time-to-exact 100 → 50 ms)**, `scroll-win` `hdr` **50.63 → 38.88 MB (−23.2 %, settle 1,000 → 650 ms)**; sRGB 0 % regression; `INV-7` 0 steady-state allocs | [entry](#82-bit-split-10-bit-lossless-vp8l-tiles-keyframes-metal-gpu-offload-and-hdr-avif-stills-2026-12-14) |
+| 1-frame 10-bit AV1 intra (`AV1HybridEncoder`) as 10-bit cold-start lossy first paint | not built (chose 8-stripe MSB8 VP8 `q90`, `KeyframeCodec = 5`) | 5K HDR PQ probe: AV1 intra `263–588 KB` (`26–27 ms`, `42.7–47.0 dB` PSNR-Y) vs 8-stripe MSB8 VP8 `q90` `665–1,264 KB` (`37–54 ms` enc, `9–12 ms` dec, `41.5–44.8 dB` 10-bit PSNR); MSB8 VP8 runs everywhere (Apple Silicon, Intel, iPad, `GLASSACT_TILE_ONLY=1`) with zero `GlassActCore` AV1 dependency and zero Metal JIT latency | [entry](#82-bit-split-10-bit-lossless-vp8l-tiles-keyframes-metal-gpu-offload-and-hdr-avif-stills-2026-12-14) |
 | Bounded owed-tile draining (`TileLedger.popOwed`), fresh-only scroll/churn gating, and `dirtyRects: []` static drain | kept | `app-switch` (5K, 4 Mbit cap) encode duty 62 % → **12 %**, p50 11.4 → **2.8 ms** (**4.0×**); `scroll-win` duty 58 % → **10 %**, p50 26.1 → **8.9 ms**, scrolls 153 → **224**; `cursor-drag` duty 23 % → **5 %**, p50 6.4 → **1.9 ms**, drag ops 14 → **37**; `photos` 4 Mbit loop encode 12.2 → **7.5 s** (−38.5 %) | [entry](#bounded-owed-tile-draining-fresh-only-scroll-gating-and-empty-rect-static-drain-2026-12-07) |
 | Global send governor (P6e) | kept | photos loop 63 → 17.1 Mbit | [entry](#p6e--global-send-governor--full-screen-region-snap-2026-08-07) |
 | Auto send rate instead of a fixed 25 Mbit cap | kept | loopback rounds 2.35–3.98 s → 0.74–0.77 s | [entry](#auto-send-rate-replaces-the-fixed-25-mbit-ladder-2026-09-27) |
@@ -386,6 +394,8 @@ the numbers and the reasoning.
 
 | idea | verdict | key number | entry |
 |---|---|---|---|
+| 8+2 bit-split 10-bit lossless VP8L (`Opcode.webpl10 = 0x0D`, `WireCaps.webpl10` bit 25, CPU `rust/webp` NEON/SSE2 + Metal `k_vp8l_transform` `pixelMode = 1`, `KeyframeCodec` 4/5, HDR AVIF stills) | kept (additive behind `WireCaps.webpl10`; older 10-bit Viewers keep `LZ4`/`LZBITMAP` fallback) | M4 Pro 5K `encode` A/B vs `--no-webpl10`: `typing-cc` `10bit` **20.06 → 7.64 MB (−61.9 %, matches sRGB `7.64 MB`)** / `hdr` **19.61 → 11.91 MB (−39.3 %)**; `scroll-win` `10bit` **125.87 → 64.55 MB (−48.7 %, −33.9 % CPU)** / `hdr` **124.65 → 121.89 MB (−6.1 % excl cold start, +6.00 MB KF)**; `photos` `10bit` **1,750.8 → 1,584.5 MB (−9.5 %)** / `hdr` **1,749.7 → 1,657.1 MB (−5.3 %, Metal GPU −41.6 % CPU vs CPU-only `95.9 → 56.0 s`)**; 5K `movie` post-dissolve 3,600-tile settle (`--video vt` & `--video hybrid`): `10bit` **28.49 → 8.02 MB (−71.8 %, 0 drops, −840 ms settle)** / `hdr` **29.55 → 14.77 MB (−50.0 %, −97.1 % drops, −576 ms settle)**; faulted goldens: `typing-cc` `hdr` **31.65 → 15.23 MB (−51.9 %, time-to-exact 100 → 50 ms)**, `scroll-win` `hdr` **50.63 → 38.88 MB (−23.2 %, settle 1,000 → 650 ms)**; sRGB 0 % regression; `INV-7` 0 steady-state allocs | [entry](#82-bit-split-10-bit-lossless-vp8l-tiles-keyframes-metal-gpu-offload-and-hdr-avif-stills-2026-12-14) |
+| 1-frame 10-bit AV1 intra (`AV1HybridEncoder`) as 10-bit cold-start lossy first paint | not built (chose 8-stripe MSB8 VP8 `q90`, `KeyframeCodec = 5`) | 5K HDR PQ probe: AV1 intra `263–588 KB` (`26–27 ms`, `42.7–47.0 dB` PSNR-Y) vs 8-stripe MSB8 VP8 `q90` `665–1,264 KB` (`37–54 ms` enc, `9–12 ms` dec, `41.5–44.8 dB` 10-bit PSNR); MSB8 VP8 runs everywhere (Apple Silicon, Intel, iPad, `GLASSACT_TILE_ONLY=1`) with zero `GlassActCore` AV1 dependency and zero Metal JIT latency | [entry](#82-bit-split-10-bit-lossless-vp8l-tiles-keyframes-metal-gpu-offload-and-hdr-avif-stills-2026-12-14) |
 | Bounded owed-tile draining (`TileLedger.popOwed`), fresh-only scroll/churn gating, and `dirtyRects: []` static drain | kept | `app-switch` (5K, 4 Mbit cap) encode duty 62 % → **12 %**, p50 11.4 → **2.8 ms** (**4.0×**); `scroll-win` duty 58 % → **10 %**, p50 26.1 → **8.9 ms**, scrolls 153 → **224**; `cursor-drag` duty 23 % → **5 %**, p50 6.4 → **1.9 ms**, drag ops 14 → **37**; `photos` 4 Mbit loop encode 12.2 → **7.5 s** (−38.5 %) | [entry](#bounded-owed-tile-draining-fresh-only-scroll-gating-and-empty-rect-static-drain-2026-12-07) |
 | The Host's hybrid encoder swapped for a fresh one after 60 s with no AV1 stream (`HybridRegionEncoder.Shared.trimWhenIdle`) | kept | a stream leaves its pictures' buffers in the process's one encoder: `av1seq --push` peaks at 1.55 GB footprint at 5K, 0.75 GB at 2900 (the bench's frames included), which an idle Host would otherwise keep until it quits; the fresh encoder's kernels come from Metal's cache; `anIdleEncoderIsReplacedAndReleased` checks the old one is freed | — |
 | Every hybrid kernel compiled before the Host offers AV1 (`AV1HybridEncoder.compileKernels`), and a stalled encoder gives up its codec, not video | kept (26.11.2) | 26.11.1 live on an M5 Ultra with a cold Metal cache: `prepare` 26 s, then the first picture 10 s compiling the analysis kernels, past the 3 s stall limit, and the session lost HEVC too (a moving lock screen as lossless tiles at 22 Mbit/s). With the fix the first picture waits on no compiler; a stall now re-forms on HEVC (`aStalledAV1EncoderLeavesHEVC`) | [entry](#glass-acts-av1-stalled-its-first-live-picture-on-a-cold-metal-cache-2026-11-17) |
@@ -436,6 +446,78 @@ answered; each result stays in the log.
 Newest first. Entries keep the names and numbers of their day: a later
 entry may supersede an earlier one, and the decisions table above says
 which.
+
+### 8+2 bit-split 10-bit lossless VP8L tiles, keyframes, Metal GPU offload, and HDR AVIF stills (2026-12-14)
+
+Apple M4 Pro, Release `glassact-bench` (`feat/10bit-tiles-vp8l`, base `main` @ `8e09eba`,
+idle Mac `load 2.25–4.97`). Brings VP8L lossless compression, striped cold-start keyframes +
+instant lossy first paint, Apple-silicon Metal GPU tile batching (`≥ 768` full 64×64 tiles),
+and HDR AVIF display snapshots/thumbnails to 10-bit SDR (`.p3_10`) and Display P3 PQ HDR
+(`.p3HDR10`) sessions behind additive capability `WireCaps.webpl10` (`1 << 25`):
+
+- **Tile & keyframe split (`rust/webp/src/rgb10a2.rs` NEON/SSE2 + `WebPL10Codec` + `MetalVP8LShaderSource` `pixelMode = 1`):**
+  Every `'l10r'` (`A2R10G10B10 LE`) pixel splits into MSB8 BGRA (`A8 = 0xFC | a2`) carried by
+  RFC 9649 `exact = 1` VP8L and 6-bit RGB LSBs carried in `WebPL10LSBMode` (`0=const` 1 B,
+  `1=packed6Raw`, `2=packed6LZ4`, `3=packed6LZBITMAP`, `4=msbTop2` 0 B). `msbTop2` detects
+  `(w ^ (w >> 8)) & 0x0030_0C03 == 0` (`c10 == (c8 << 2) | (c8 >> 6)`), eliminating LSB
+  overhead completely on 8-bit-origin 10-bit SDR tiles and canonical PQ levels.
+- **10-bit cold-start lossy first paint design choice (`KeyframeCodec = 5` vs 10-bit AV1 intra):**
+  An offline 5K HDR PQ probe (`probe_10bit`) compared 8-stripe MSB8 VP8 `q90` (`665–1,264 KB`,
+  `37–54 ms` encode, `9–12 ms` decode, `41.5–44.8 dB` 10-bit PSNR) against 1-frame 10-bit AV1
+  intra (`263–588 KB`, `26–27 ms`, `42.7–47.0 dB` PSNR-Y). We chose MSB8 striped VP8 `q90`
+  (`KeyframeCodec.webpLossy10Striped = 5`): it works identically across Apple Silicon, Intel,
+  iPad, and `GLASSACT_TILE_ONLY=1` with zero `GlassActCore` AV1 dependency and zero cold
+  Metal shader JIT latency.
+
+**1. 5K `--mode encode` A/B (`webpl10` default vs `--no-webpl10`, plus `srgb` regression check and CPU-only `GLASSACT_NO_METAL_WEBP=1`):**
+
+| Trace (5K) | Mode | Total bytes | Excl cold start | Keyframe | Encode CPU | Batch p50 / p95 | Delta vs `--no-webpl10` |
+|---|---|---:|---:|---:|---:|---:|---|
+| `typing-cc` (266 f) | `srgb` | 7.64 MB | 68.0 KB | 6.56 MB | 2.11 s | 1.15 / 1.99 ms | 0 % regression |
+| `typing-cc` (266 f) | `10bit` (`webpl10`) | **7.64 MB** | **68.9 KB** | **6.56 MB** | 2.09 s | 1.17 / 2.02 ms | **−61.9 % total / −99.5 % steady** (matches `srgb`) |
+| `typing-cc` (266 f) | `10bit` (`--no-webpl10`) | 20.06 MB | 14.50 MB | 0 B | 1.84 s | 0.93 / 1.84 ms | baseline |
+| `typing-cc` (266 f) | `hdr` (`webpl10`) | **11.91 MB** | **8.29 MB** | 0 B (>7 MB cap) | 2.80 s | 1.00 / 2.42 ms | **−39.3 % total / −41.0 % steady** |
+| `typing-cc` (266 f) | `hdr` (`--no-webpl10`) | 19.61 MB | 14.05 MB | 0 B | 1.83 s | 0.90 / 1.72 ms | baseline |
+| `scroll-win` (619 f) | `srgb` | 64.36 MB | 59.67 MB | 3.87 MB | 17.51 s | 10.15 / 40.85 ms | 0 % regression |
+| `scroll-win` (619 f) | `10bit` (`webpl10`) | **64.55 MB** | **59.86 MB** | **3.87 MB** | **18.38 s** | 10.19 / 41.73 ms | **−48.7 % total / −51.8 % steady / −33.9 % CPU** |
+| `scroll-win` (619 f) | `10bit` (`--no-webpl10`) | 125.87 MB | 124.09 MB | 0 B | 27.81 s | 11.33 / 36.92 ms | baseline |
+| `scroll-win` (619 f) | `hdr` (`webpl10`, Metal) | **121.89 MB** | **115.29 MB** | **6.00 MB** | **20.08 s** | 9.97 / 34.89 ms | **−6.1 % steady / −2.6 % CPU** (vs CPU-only: **−11.7 % CPU**) |
+| `scroll-win` (619 f) | `hdr` (`webpl10`, CPU-only) | 121.08 MB | 114.48 MB | 6.00 MB | 22.74 s | 10.23 / 27.60 ms | `GLASSACT_NO_METAL_WEBP=1` |
+| `scroll-win` (619 f) | `hdr` (`--no-webpl10`) | 124.65 MB | 122.75 MB | 0 B | 20.61 s | 10.49 / 27.46 ms | baseline |
+| `photos` (603 f) | `srgb` | 1,578.44 MB | 1,567.94 MB | 0 B | 57.12 s | 30.10 / 58.29 ms | 0 % regression |
+| `photos` (603 f) | `10bit` (`webpl10`) | **1,584.46 MB** | **1,573.95 MB** | 0 B | 56.82 s | 31.05 / 61.80 ms | **−9.5 % total** (2.29× more tiles sent w/ 2.45× more scroll hits) |
+| `photos` (603 f) | `10bit` (`--no-webpl10`) | 1,750.82 MB | 1,726.67 MB | 0 B | 44.04 s | 17.88 / 40.06 ms | baseline |
+| `photos` (603 f) | `hdr` (`webpl10`, Metal) | **1,657.13 MB** | **1,641.04 MB** | 0 B | **56.02 s** | 27.57 / 53.40 ms | **−5.3 % total** (vs CPU-only: **−41.6 % CPU**, **−19.8 % p95**) |
+| `photos` (603 f) | `hdr` (`webpl10`, CPU-only) | 1,669.04 MB | 1,646.31 MB | 0 B | 95.90 s | 28.28 / 66.54 ms | `GLASSACT_NO_METAL_WEBP=1` |
+| `photos` (603 f) | `hdr` (`--no-webpl10`) | 1,749.69 MB | 1,724.06 MB | 0 B | 42.61 s | 17.82 / 40.60 ms | baseline |
+
+- **`--count-allocs` (`scroll-win`, 619 f, Release `-O`):** `hdr webpl10` emitted `294,555`
+  total transport-boundary allocs across `134,799` datagrams (`2.18`/dgram) vs `303,547`
+  across `142,394` datagrams (`2.13`/dgram) for `hdr --no-webpl10` and `163,488` across
+  `68,793` (`2.38`/dgram) for `srgb`. `ScrollAllocationTests.INV_7_webpl10TileEncodeDecodeAndTenBitScrollAllocateNothing`
+  asserts **0** steady-state heap allocations for `WebPL10Codec.encode`/`decode`, `ViewerEngine`
+  `Opcode.webpl10` apply, and 10-bit scroll + `SCROLL_ACK` repair.
+
+**2. 5K faulted goldens (`--mode loop --drop 5 --dup 1 --reorder 10 --latency 20-80 --golden`, all 100 % byte-exact):**
+
+| Trace | Mode | Total bytes | Tile / KF bytes | Datagrams | Time to exact / after last | Host enc / Viewer dg CPU |
+|---|---|---:|---:|---:|---:|---:|
+| `typing-cc` | `10bit` (`webpl10`) | **7.67 MB** | 99.4 KB / 6.56 MB | 241 | — / 100 ms | 407 ms / 6.7 ms (+37 ms KF) |
+| `typing-cc` | `hdr` (`webpl10`) | **15.23 MB (−51.9 %)** | 14.55 MB / 0 B | **14,249 (−51.9 %)** | **50 ms (2× faster)** / 50 ms | 574 ms / 91.3 ms |
+| `typing-cc` | `hdr` (`--no-webpl10`) | 31.65 MB | 31.65 MB / 0 B | 29,653 | 100 ms / 50 ms | 420 ms / 66.4 ms |
+| `scroll-win` | `hdr` (`webpl10`) | **38.88 MB (−23.2 %)** | 32.28 MB / 6.00 MB | **37,260 (−31.9 %)** | — / **650 ms (−35.0 %)** | 2,031 ms / 348.5 ms |
+| `scroll-win` | `hdr` (`--no-webpl10`) | 50.63 MB | 50.63 MB / 0 B | 54,716 | — / 1,000 ms | 1,698 ms / 256.6 ms |
+
+**3. 5K `movie` (`1793736335`, 120 frames, 200 Mbit/s LAN, `--present-frames 120 --golden`, 100 % byte-exact) — post-dissolve 3,600-tile settle:**
+
+| Video codec | Color mode | Settle tile bytes | Total bytes | Link q p95 (drops) | After-last settle | Host enc CPU | Native VT + Metal mean |
+|---|---|---:|---:|---:|---:|---:|---:|
+| `--video vt` | `10bit` (`webpl10`) | **8.02 MB (−71.8 %)** | **17.50 MB (−53.9 %)** | **1 ms (0 drops)** | **2,200 ms (−840 ms)** | 267.0 ms | 3.943 ms |
+| `--video vt` | `10bit` (`--no-webpl10`) | 28.49 MB | 37.97 MB | 63 ms (1,095 drops) | 3,040 ms | 263.0 ms | 4.398 ms |
+| `--video vt` | `hdr` (`webpl10`) | **14.77 MB (−50.0 %)** | **23.96 MB (−38.2 %)** | **5 ms (65 drops)** | **2,480 ms (−576 ms)** | 249.8 ms | 4.070 ms |
+| `--video vt` | `hdr` (`--no-webpl10`) | 29.55 MB | 38.75 MB | 60 ms (2,238 drops) | 3,056 ms | 267.3 ms | 4.037 ms |
+| `--video hybrid` | `10bit` (`webpl10`) | **8.02 MB (−71.8 %)** | **15.47 MB** | **1 ms (0 drops)** | **2,200 ms** | 245.2 ms | 4.153 ms |
+| `--video hybrid` | `hdr` (`webpl10`) | **14.77 MB (−50.0 %)** | **21.28 MB** | **5 ms (65 drops)** | **2,480 ms** | 235.0 ms | 4.304 ms |
 
 ### 10-bit AV1 CPU/SIMD speedups: motion hash cache, 16-bit ITX, residual, I420_10, and x86_64 SSE4.1 postfilters (2026-12-14)
 

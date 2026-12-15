@@ -1,8 +1,11 @@
 import CoreGraphics
+import Foundation
 import GlassActCodec
 import GlassActShare
 import GlassActWire
+import ImageIO
 import Testing
+import UniformTypeIdentifiers
 
 @Suite("HostImageEncoder")
 struct HostImageEncoderTests {
@@ -91,5 +94,86 @@ struct HostImageEncoderTests {
         let centerIdx = (height / 2) * bpr + (width / 2) * 4
         let decodedR = Int(decoded[centerIdx + 2])
         #expect(abs(decodedR - 180) <= 25)
+    }
+
+    /// Constructs a 16-bpc Display P3 PQ HDR `CGImage` via `CGDataProvider`
+    /// (`CGContext` rejects `RGB101010` directly on macOS).
+    private static func makeHDRPQImage(width: Int, height: Int) throws -> CGImage {
+        let colorSpace = try #require(CGColorSpace(name: CGColorSpace.displayP3_PQ))
+        let bpr = width * 8 // 4 × UInt16 (RGBA16)
+        var words = [UInt16](repeating: 0, count: width * height * 4)
+        for y in 0..<height {
+            for x in 0..<width {
+                let idx = (y * width + x) * 4
+                if x < width / 2 {
+                    // Apple canonical 203-nit SDR white (~0.5807 PQ) + gentle gradient.
+                    let v = UInt16(38_055 + (y * 20))
+                    words[idx + 0] = v
+                    words[idx + 1] = v
+                    words[idx + 2] = v
+                    words[idx + 3] = UInt16.max
+                } else {
+                    // ~1000-nit HDR highlight (~0.7518 PQ).
+                    words[idx + 0] = 49_270
+                    words[idx + 1] = UInt16(32_000 + (x * 40))
+                    words[idx + 2] = 24_000
+                    words[idx + 3] = UInt16.max
+                }
+            }
+        }
+        let data = words.withUnsafeBytes { Data($0) }
+        let provider = try #require(CGDataProvider(data: data as CFData))
+        let bitmapInfo = CGBitmapInfo(
+            rawValue: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder16Little.rawValue
+        )
+        return try #require(CGImage(
+            width: width, height: height, bitsPerComponent: 16, bitsPerPixel: 64,
+            bytesPerRow: bpr, space: colorSpace, bitmapInfo: bitmapInfo,
+            provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent
+        ))
+    }
+
+    @Test("encodeAVIF and encodeSnapshot(preferHDR:) emit valid Display P3 PQ AVIF and fall back cleanly to WebP")
+    func encodeHDRPQAVIFAndWebPFallback() throws {
+        let width = 128, height = 96
+        let hdrImage = try Self.makeHDRPQImage(width: width, height: height)
+
+        // 1. SDR preference (`preferHDR: false`) always produces lossy WebP.
+        let sdrSnap = try #require(HostImageEncoder.encodeSnapshot(hdrImage, preferHDR: false))
+        #expect(sdrSnap.format == WindowThumbFormat.webpLossy)
+        #expect(sdrSnap.width == width && sdrSnap.height == height)
+        #expect(Array(sdrSnap.bytes[0..<4]) == Array("RIFF".utf8))
+
+        // 2. HDR AVIF (`ImageIO` `public.avif`): produces decodable AVIF with matching dimensions
+        //    and Display P3 PQ color metadata. (Note: ImageIO AVIF finalize requires unsandboxed execution.)
+        let avifBytes = try #require(HostImageEncoder.encodeAVIF(hdrImage, quality: 0.70),
+                                     "ImageIO public.avif encode returned nil (run unsandboxed)")
+        #expect(avifBytes.count > 32)
+
+        let avifType = UTType("public.avif")?.identifier ?? "public.avif"
+        let hint: [CFString: Any] = [kCGImageSourceTypeIdentifierHint: avifType]
+        let source = try #require(CGImageSourceCreateWithData(Data(avifBytes) as CFData, hint as CFDictionary))
+        #expect(CGImageSourceGetType(source) as String? == avifType)
+        let decoded = try #require(CGImageSourceCreateImageAtIndex(source, 0, nil))
+        #expect(decoded.width == width && decoded.height == height)
+
+        // 3. `encodeSnapshot(preferHDR: true)` and `encodeThumbnail(preferHDR: true)` select AVIF.
+        let hdrSnap = try #require(HostImageEncoder.encodeSnapshot(hdrImage, preferHDR: true))
+        #expect(hdrSnap.format == WindowThumbFormat.avif)
+        #expect(hdrSnap.width == width && hdrSnap.height == height)
+
+        let hdrThumb = try #require(HostImageEncoder.encodeThumbnail(hdrImage, preferHDR: true))
+        #expect(hdrThumb.format == WindowThumbFormat.avif)
+        #expect(hdrThumb.width == width && hdrThumb.height == height)
+
+        // 4. `maxBytes` tighter than both AVIF and WebP cleanly returns nil; tighter than AVIF
+        //    alone falls back to WebP if WebP fits.
+        #expect(HostImageEncoder.encodeSnapshot(hdrImage, preferHDR: true, maxBytes: 16) == nil)
+        if sdrSnap.bytes.count < hdrSnap.bytes.count {
+            let fallback = try #require(
+                HostImageEncoder.encodeSnapshot(hdrImage, preferHDR: true, maxBytes: sdrSnap.bytes.count)
+            )
+            #expect(fallback.format == WindowThumbFormat.webpLossy)
+        }
     }
 }

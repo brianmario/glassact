@@ -1,6 +1,8 @@
 public import CoreGraphics
+import Foundation
 import GlassActCodec
 import GlassActWire
+import ImageIO
 
 /// Internal transfer box for non-Sendable framework objects (`SCContentFilter`,
 /// `SCWindow`, `AXUIElement`) moved across explicit queue hops inside `GlassActShare`.
@@ -10,8 +12,9 @@ internal struct ShareSendableBox<T>: @unchecked Sendable {
 }
 
 /// Encodes Host still images (window picker thumbnails, display list thumbnails,
-/// and overview snapshots, §4.10) to lossy WebP via `rust/webp` (`WebPTile`),
-/// plus computes aspect-preserving, even-dimension target sizes.
+/// and overview snapshots, §4.10) to lossy WebP via `rust/webp` (`WebPTile`) or
+/// HDR AVIF via macOS `ImageIO` (`public.avif`), plus computes aspect-preserving,
+/// even-dimension target sizes.
 public enum HostImageEncoder {
     public struct EncodedThumbnail: Sendable, Equatable {
         public let format: UInt8
@@ -83,8 +86,65 @@ public enum HostImageEncoder {
         }
     }
 
-    /// Encodes a `CGImage` as a lossy WebP thumbnail (`WindowThumbFormat.webpLossy`).
-    public static func encodeThumbnail(_ image: CGImage, quality: Float = 70) -> EncodedThumbnail? {
+    /// Encodes a `CGImage` as a standalone AVIF (`public.avif`, `WindowThumbFormat.avif`)
+    /// using macOS `ImageIO`, preserving 10-bit Display P3 PQ HDR metadata when present.
+    /// Returns `nil` if `ImageIO` cannot encode AVIF in the current environment.
+    public static func encodeAVIF(_ image: CGImage, quality: Float = 0.70) -> [UInt8]? {
+        guard image.width > 0, image.height > 0 else { return nil }
+        let out = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(out as CFMutableData, "public.avif" as CFString, 1, nil)
+        else { return nil }
+        let q = min(max(quality, 0.0), 1.0)
+        let options: [CFString: Any] = [kCGImageDestinationLossyCompressionQuality: q]
+        CGImageDestinationAddImage(dest, image, options as CFDictionary)
+        guard CGImageDestinationFinalize(dest), out.length > 0 else { return nil }
+        return [UInt8](out as Data)
+    }
+
+    /// Encodes a display overview snapshot (`DISPLAY_SNAPSHOT 0x66`). When `preferHDR`
+    /// is true, tries 10-bit HDR AVIF (`WindowThumbFormat.avif`) first and falls back
+    /// to lossy WebP (`WindowThumbFormat.webpLossy`) if AVIF fails or exceeds `maxBytes`.
+    public static func encodeSnapshot(
+        _ image: CGImage,
+        preferHDR: Bool,
+        quality: Float = 65,
+        maxBytes: Int? = nil
+    ) -> EncodedThumbnail? {
+        let limit = maxBytes ?? (Int(ControlMessage.maxBodyLength) - 16)
+        if preferHDR,
+           let avif = encodeAVIF(image, quality: quality / 100.0),
+           avif.count <= limit {
+            return EncodedThumbnail(
+                format: WindowThumbFormat.avif,
+                width: image.width,
+                height: image.height,
+                bytes: avif
+            )
+        }
+        guard let webp = encodeWebP(image, quality: quality), webp.count <= limit else { return nil }
+        return EncodedThumbnail(
+            format: WindowThumbFormat.webpLossy,
+            width: image.width,
+            height: image.height,
+            bytes: webp
+        )
+    }
+
+    /// Encodes a `CGImage` as a thumbnail. Uses HDR AVIF (`WindowThumbFormat.avif`) when
+    /// `preferHDR` is true and available, falling back to lossy WebP (`WindowThumbFormat.webpLossy`).
+    public static func encodeThumbnail(
+        _ image: CGImage,
+        quality: Float = 70,
+        preferHDR: Bool = false
+    ) -> EncodedThumbnail? {
+        if preferHDR, let avif = encodeAVIF(image, quality: quality / 100.0) {
+            return EncodedThumbnail(
+                format: WindowThumbFormat.avif,
+                width: image.width,
+                height: image.height,
+                bytes: avif
+            )
+        }
         guard let bytes = encodeWebP(image, quality: quality) else { return nil }
         return EncodedThumbnail(
             format: WindowThumbFormat.webpLossy,

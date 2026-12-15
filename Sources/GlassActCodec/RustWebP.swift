@@ -228,6 +228,64 @@ public enum RustWebP {
             )
         }
     }
+
+    /// Result of splitting a 10-bit `'l10r'` (`RGB10A2`) rect's 6-bit LSBs.
+    public struct RGB10A2LSBInfo: Equatable, Sendable {
+        /// `0` = const (`meta` holds `0...63`), `1` = packed6 (`meta` holds byte count),
+        /// `4` = msbTop2 (`meta == 0`).
+        public var lsbMode: UInt8
+        public var meta: Int
+
+        public init(lsbMode: UInt8, meta: Int) {
+            self.lsbMode = lsbMode
+            self.meta = meta
+        }
+    }
+
+    /// Extracts and packs only the 6-bit LSB stream from tight `'l10r'` `RGB10A2` pixels
+    /// (for CPU workers paired with Apple-silicon Metal GPU MSB8 VP8L). Returns `nil` on error.
+    @inline(__always)
+    public static func extractRGB10A2LSB6(
+        src: UnsafeRawBufferPointer, pixelCount: Int, lsbDst: UnsafeMutableRawBufferPointer
+    ) -> RGB10A2LSBInfo? {
+        guard pixelCount > 0,
+              let srcBase = src.baseAddress, src.count >= pixelCount * 4,
+              let lsbBase = lsbDst.baseAddress, lsbDst.count >= (pixelCount * 6 + 7) / 8 else {
+            return nil
+        }
+        var mode: UInt8 = 0
+        var meta: Int = 0
+        let ok = gwebp_rgb10a2_extract_lsb6(
+            srcBase.assumingMemoryBound(to: UInt8.self),
+            pixelCount * 4,
+            pixelCount,
+            lsbBase.assumingMemoryBound(to: UInt8.self),
+            lsbDst.count,
+            &mode,
+            &meta
+        )
+        return ok != 0 ? RGB10A2LSBInfo(lsbMode: mode, meta: meta) : nil
+    }
+
+    /// Extracts the top 8 bits of R/G/B from tight `'l10r'` `RGB10A2` into opaque BGRA8
+    /// (`A = 0xFF`), for 10-bit transient lossy cold-start first paints.
+    @inline(__always)
+    public static func extractRGB10A2MSB8BGRA(
+        src: UnsafeRawBufferPointer, pixelCount: Int, dstBGRA: UnsafeMutableRawBufferPointer
+    ) -> Int {
+        guard pixelCount > 0,
+              let srcBase = src.baseAddress, src.count >= pixelCount * 4,
+              let dstBase = dstBGRA.baseAddress, dstBGRA.count >= pixelCount * 4 else {
+            return 0
+        }
+        return gwebp_rgb10a2_extract_msb8_bgra(
+            srcBase.assumingMemoryBound(to: UInt8.self),
+            pixelCount * 4,
+            pixelCount,
+            dstBase.assumingMemoryBound(to: UInt8.self),
+            dstBGRA.count
+        )
+    }
 }
 
 /// Dedicated single-owner reusable Rust WebP decoder for zero-lock callers
@@ -279,6 +337,50 @@ public final class RustWebPDecoder {
             UInt32(width),
             UInt32(height),
             0,
+            dstBase.assumingMemoryBound(to: UInt8.self),
+            dst.count
+        )
+    }
+
+    /// Decodes a lossless VP8L MSB8 bitstream and merges it with `lsbMode` (`0` = const,
+    /// `1` = packed6Raw, `4` = msbTop2) directly into tight `'l10r'` `RGB10A2` (`width * height * 4`).
+    public func decodeLosslessRGB10A2(
+        msb: UnsafeRawBufferPointer, lsbMode: UInt8, lsb: UnsafeRawBufferPointer,
+        width: Int, height: Int, dst: UnsafeMutableRawBufferPointer
+    ) -> Int {
+        guard width > 0, height > 0,
+              let msbBase = msb.baseAddress, msb.count > 0,
+              let dstBase = dst.baseAddress, dst.count >= width * height * 4 else { return 0 }
+        let lsbPtr = lsb.count > 0 ? lsb.baseAddress?.assumingMemoryBound(to: UInt8.self) : nil
+        return gwebp_decode_lossless_rgb10a2(
+            raw,
+            msbBase.assumingMemoryBound(to: UInt8.self),
+            msb.count,
+            lsbMode,
+            lsbPtr,
+            lsb.count,
+            UInt32(width),
+            UInt32(height),
+            dstBase.assumingMemoryBound(to: UInt8.self),
+            dst.count
+        )
+    }
+
+    /// Decodes a lossy or lossless WebP image and expands 8-bit channels into opaque `'l10r'`
+    /// `RGB10A2` (`(v8 << 2) | (v8 >> 6)`, `a2 = 3`) for transient 10-bit lossy first paints.
+    public func decodeBGRAToRGB10A2(
+        src: UnsafeRawBufferPointer, width: Int, height: Int,
+        dst: UnsafeMutableRawBufferPointer
+    ) -> Int {
+        guard width > 0, height > 0,
+              let srcBase = src.baseAddress, src.count > 0,
+              let dstBase = dst.baseAddress, dst.count >= width * height * 4 else { return 0 }
+        return gwebp_decode_bgra_to_rgb10a2(
+            raw,
+            srcBase.assumingMemoryBound(to: UInt8.self),
+            src.count,
+            UInt32(width),
+            UInt32(height),
             dstBase.assumingMemoryBound(to: UInt8.self),
             dst.count
         )
@@ -392,5 +494,45 @@ public final class RustWebPEncoder {
             dstBase.assumingMemoryBound(to: UInt8.self),
             limit
         )
+    }
+
+    /// Splits tight `'l10r'` `RGB10A2` pixels into MSB8 VP8L (`exact = 1`, written into `msbDst`)
+    /// and packed 6-bit LSBs (`lsbDst`) in a single SIMD pass, zero-allocation in steady state (`INV-7`).
+    /// Returns `(msbLen, lsbInfo)` with `msbLen > 0`, or `nil` on error / if MSB8 exceeds `msbDst.count`
+    /// (or `tightLen - 1` when `enforceSmallerThanRaw` is true).
+    public func encodeLosslessRGB10A2MSB(
+        src: UnsafeRawBufferPointer, width: Int, height: Int,
+        effort: Int32,
+        msbDst: UnsafeMutableRawBufferPointer,
+        lsbDst: UnsafeMutableRawBufferPointer,
+        enforceSmallerThanRaw: Bool = true
+    ) -> (msbLen: Int, lsb: RustWebP.RGB10A2LSBInfo)? {
+        guard width > 0, height > 0 else { return nil }
+        let pixels = width * height
+        let tightLen = pixels * 4
+        let packed6Len = (pixels * 6 + 7) / 8
+        guard let srcBase = src.baseAddress, src.count >= tightLen,
+              let msbBase = msbDst.baseAddress, msbDst.count > 0,
+              let lsbBase = lsbDst.baseAddress, lsbDst.count >= packed6Len else { return nil }
+        let limit = enforceSmallerThanRaw ? min(msbDst.count, tightLen - 1) : msbDst.count
+        guard limit > 0 else { return nil }
+        var mode: UInt8 = 0
+        var meta: Int = 0
+        let msbLen = gwebp_encode_lossless_rgb10a2_msb(
+            raw,
+            srcBase.assumingMemoryBound(to: UInt8.self),
+            tightLen,
+            UInt32(width),
+            UInt32(height),
+            effort,
+            msbBase.assumingMemoryBound(to: UInt8.self),
+            limit,
+            lsbBase.assumingMemoryBound(to: UInt8.self),
+            lsbDst.count,
+            &mode,
+            &meta
+        )
+        guard msbLen > 0 else { return nil }
+        return (msbLen, RustWebP.RGB10A2LSBInfo(lsbMode: mode, meta: meta))
     }
 }

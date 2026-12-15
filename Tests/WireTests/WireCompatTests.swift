@@ -140,18 +140,25 @@ import GlassActWire
         #expect(WireCaps.audioEnhanced == 1 << 22)
         #expect(WireCaps.videoAV1_10Bit == 1 << 23)
         #expect(WireCaps.audioRedundancy == 1 << 24)
+        #expect(WireCaps.webpl10 == 1 << 25)
         #expect(WireCaps.displayList == 1 << 31) // Duo Desktop's, as its builds send it
         #expect(PixelFormat.bgra8sRGB == 1)
         #expect(PixelFormat.rgb10a2 == 2)
-        // the released fixtures' caps are made of known bits only, and none of them is bit 7, 8, 13, 23 or 24
+        // the released fixtures' caps are made of known bits only, and none of them is bit 7, 8, 13, 23, 24 or 25
         #expect(0x0E71 & WireCaps.videoAV1GlassAct == 0 && 0x0011 & WireCaps.videoAV1GlassAct == 0)
         #expect(0x0E71 & WireCaps.videoReducedFrames == 0 && 0x0011 & WireCaps.videoReducedFrames == 0)
         #expect(0x0E71 & WireCaps.lossyTiles == 0 && 0x0011 & WireCaps.lossyTiles == 0)
         #expect(0x0E71 & WireCaps.videoAV1_10Bit == 0 && 0x0011 & WireCaps.videoAV1_10Bit == 0)
         #expect(0x0E71 & WireCaps.audioRedundancy == 0 && 0x0011 & WireCaps.audioRedundancy == 0)
-        // Transient lossy VP8 (`0x0C`) is never valid inside DELTA or CACHE (INV-3, INV-8).
+        #expect(0x0E71 & WireCaps.webpl10 == 0 && 0x0011 & WireCaps.webpl10 == 0)
+        // Transient lossy VP8 (`0x0C`) is never valid inside DELTA or CACHE (INV-3, INV-8);
+        // lossless 10-bit bit-split VP8L (`0x0D`) is valid both top-level and inside DELTA / CACHE.
         #expect(Opcode.webp == 0x0C)
         #expect(!InnerOpcode.isValid(Opcode.webp))
+        #expect(Opcode.webpl10 == 0x0D)
+        #expect(InnerOpcode.isValid(Opcode.webpl10))
+        #expect(KeyframeCodec.webpl10Striped == 4)
+        #expect(KeyframeCodec.webpLossy10Striped == 5)
         // AV1 stays codec 3 under both AV1 bits; a codec's own bit is unchanged
         #expect(WireCaps.bit(forVideoCodec: VideoCodec.av1) == WireCaps.videoAV1)
         #expect(WireCaps.viewerBits(forVideoCodec: VideoCodec.av1, glassActAV1: true)
