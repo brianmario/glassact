@@ -62,6 +62,12 @@ public protocol VideoRegionEncoder: AnyObject {
     /// hardware encoders pick 8-bit vs 10-bit pixel buffers, HEVC Main vs
     /// Main10, and color primaries/transfer/matrix tags. Default no-op.
     func setColorMode(_ mode: ColorMode)
+    /// Target capture/delivery refresh rate in Hz (e.g. 60 or 120): set before
+    /// `start(...)` so encoders can scale speed/effort thresholds (e.g. Hybrid
+    /// AV1's `NewPictureEffort.minSuperblocks` on half-5K 120 Hz tandem slices,
+    /// and VideoToolbox's `ExpectedFrameRate` media-engine clock hint).
+    /// Default no-op.
+    func setTargetFrameRate(_ hz: Int)
     /// Frames the engine may have waiting in this encoder before it skips new ones (newest
     /// wins): enough to keep the encoder's own pipeline full at the screen's rate, and no more,
     /// since each one waiting is a frame of latency. Default `HostEngine.videoMaxPendingFrames`
@@ -84,6 +90,7 @@ public extension VideoRegionEncoder {
     func setPreferSharpness(_ on: Bool) {}
     func setReducedFrames(_ allowed: Bool) {}
     func setColorMode(_ mode: ColorMode) {}
+    func setTargetFrameRate(_ hz: Int) {}
     var maxPendingFrames: Int { HostEngine.videoMaxPendingFrames }
     var adaptiveEffortTier: Int { 0 }
 }
@@ -125,6 +132,7 @@ public extension VideoRegionDecoder {
     func checkStall(nowUS: UInt64) -> Bool { false }
     func resetAfterStall() {}
     func setColorMode(_ mode: ColorMode) {}
+    func setTargetFrameRate(_ hz: Int) {}
 }
 
 /// Deterministic stand-in codec for the trace/golden rig (tests and

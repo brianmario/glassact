@@ -247,6 +247,7 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
                           colorMode: colorMode)
     if opts.has("no-handoff") { host.overlayHandoff = false }
     if opts.has("no-codec-upgrade") { host.upgradesLiveRegions = false }
+    if opts.has("no-tandem") { host.tandemEnabled = false }
     // The resolution rung (§4.9): the app would halve the capture here; the
     // loop only reports when it would have.
     nonisolated(unsafe) var autoScaleUS: UInt64?
@@ -272,6 +273,9 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
             vCaps |= WireCaps.videoAV1GlassAct
             if (decChoice == "vt" && VTRegionDecoder.canDecodeAV1_10Bit) || decChoice == "own" {
                 vCaps |= WireCaps.videoAV1_10Bit
+            }
+            if videoMode == "hybrid-hevc" && decChoice == "vt" && VTRegionDecoder.canDecodeAV1 {
+                vCaps |= WireCaps.videoMultiRegion
             }
         }
         nonisolated(unsafe) let makeDec = decoderFactory
@@ -310,8 +314,8 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
     link.b.onDatagram = { data in timed(&timings.viewerDatagram) { viewer.handleDatagram(data, nowUS: link.nowUS) } }
     if opts.has("present-frames") {
         guard !videoFaults.active, videoMode == "vt" ||
-            (videoMode == "hybrid" && !c444 && (viewerDecoder ?? "vt") == "vt" && VTRegionDecoder.canDecodeAV1)
-        else { throw BenchError("--present-frames requires --video vt or hardware-decoded hybrid without video faults") }
+            ((videoMode == "hybrid" || videoMode == "hybrid-hevc") && !c444 && (viewerDecoder ?? "vt") == "vt" && VTRegionDecoder.canDecodeAV1)
+        else { throw BenchError("--present-frames requires --video vt or hardware-decoded hybrid/hybrid-hevc without video faults") }
     }
     let presentation = opts.has("present-frames") ? ReplayPresentation(limit: opts.int("present-frames", 120)) : nil
     link.b.onVideo = { data in
@@ -808,7 +812,7 @@ final class BenchPipelinedEncoder: VideoRegionEncoder {
                 self.pending -= 1
                 self.pipeline.outstanding = max(0, self.pipeline.outstanding - 1)
                 let t0 = self.submittedNS.isEmpty ? DispatchTime.now().uptimeNanoseconds : self.submittedNS.removeFirst()
-                self.pipeline.score?.delivered(data, latency: Double(DispatchTime.now().uptimeNanoseconds &- t0) / 1e9)
+                self.pipeline.score?.delivered(source: ObjectIdentifier(self), data, latency: Double(DispatchTime.now().uptimeNanoseconds &- t0) / 1e9)
             }
             onFrame(data, sync, config)
         }
@@ -822,7 +826,7 @@ final class BenchPipelinedEncoder: VideoRegionEncoder {
     func encode(bgra: UnsafeRawBufferPointer, forceSync: Bool, timeUS: UInt64, changed: UnsafeBufferPointer<UInt8>?) {
         pending += 1
         pipeline.outstanding += 1
-        pipeline.score?.submitted(bgra: bgra, width: width, height: height, timeUS: timeUS,
+        pipeline.score?.submitted(source: ObjectIdentifier(self), bgra: bgra, width: width, height: height, timeUS: timeUS,
                                   target: AV1Rate.target(base: AV1Rate.baseBitrate(width: width, height: height),
                                                          level: level, cap: cap))
         let t0 = DispatchTime.now().uptimeNanoseconds
@@ -847,7 +851,7 @@ final class BenchPipelinedEncoder: VideoRegionEncoder {
     /// The stopped encoder drops deliveries still queued.
     func stop() {
         pipeline.outstanding = max(0, pipeline.outstanding - pending)
-        for _ in 0..<pending { pipeline.score?.dropped() }
+        for _ in 0..<pending { pipeline.score?.dropped(source: ObjectIdentifier(self)) }
         submittedNS = []
         pending = 0
         inner.stop()

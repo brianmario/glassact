@@ -57,8 +57,10 @@ package final class MetalCanvasRenderer: @unchecked Sendable {
     private let pass = MTLRenderPassDescriptor()
     private var dirty: [Int] = []
     private var primed = false
-    private var planes: Planes?
-    package var hasNativeVideo: Bool { planes != nil }
+    private var planes0: Planes?
+    private var planes1: Planes?
+    package var hasNativeVideo: Bool { planes0 != nil || planes1 != nil }
+    package var activeNativeVideoSlots: Int { (planes0 != nil ? 1 : 0) + (planes1 != nil ? 1 : 0) }
     package let grid: TileGrid
     package let colorMode: ColorMode
     package private(set) var captureTimestampsUS: [UInt64] = []
@@ -129,39 +131,62 @@ package final class MetalCanvasRenderer: @unchecked Sendable {
         engine.drainDirtyTiles(into: &dirty)
         uploadedTiles = 0
         guard !primed || !dirty.isEmpty || redraw else { return .idle }
-        let ok = engine.withMetalSources { base, overlay, frame, shows in
-            if let frame {
-                if planes?.frame.buffer !== frame.buffer {
-                    guard let imported = Planes(frame, cache: cache) else { return false }
-                    planes = imported
+        let ok = engine.withMetalSources { base, overlay, frame0, frame1, tileSource in
+            if let frame0 {
+                if planes0?.frame.buffer !== frame0.buffer {
+                    guard let imported = Planes(frame0, cache: cache) else { return false }
+                    planes0 = imported
                 }
             } else {
-                planes = nil
+                planes0 = nil
+            }
+            if let frame1 {
+                if planes1?.frame.buffer !== frame1.buffer {
+                    guard let imported = Planes(frame1, cache: cache) else { return false }
+                    planes1 = imported
+                }
+            } else {
+                planes1 = nil
             }
             let sources = mask.contents().assumingMemoryBound(to: UInt8.self)
-            let videoWidth = frame?.width ?? 0, videoHeight = frame?.height ?? 0
+            @inline(__always)
+            func resolvedMask(tile: Int, x: Int, y: Int) -> UInt8 {
+                let kind = tileSource(tile)
+                if kind == 1, let f = frame0,
+                   x >= f.x && y >= f.y && x < f.x + f.width && y < f.y + f.height {
+                    return 1
+                }
+                if kind == 2, let f = frame1,
+                   x >= f.x && y >= f.y && x < f.x + f.width && y < f.y + f.height {
+                    return 2
+                }
+                return kind == 0 ? 0 : 3
+            }
             // A new tile record or REVEAL always marks its tile. Defer a
             // hidden canvas upload until then. Coalesce adjacent tiles of
-            // the same source into one replace per horizontal span.
+            // the same CPU source into one replace per horizontal span.
             var i = 0
             let n = primed ? dirty.count : grid.count
             while i < n {
                 let first = primed ? dirty[i] : i
                 let (x, y, _, h) = grid.rect(of: first)
-                let video = shows(first)
-                if video && x < videoWidth && y < videoHeight {
-                    sources[first] = 1
+                let kind = resolvedMask(tile: first, x: x, y: y)
+                if kind == 1 || kind == 2 {
+                    sources[first] = kind
                     i += 1
                     continue
                 }
-                guard let src = video ? overlay?.baseAddress : base.baseAddress else { return false }
+                guard let src = kind == 3 ? overlay?.baseAddress : base.baseAddress else { return false }
                 var end = first
                 repeat {
                     sources[end] = 0
                     i += 1
                     end += 1
                 } while i < n && end % grid.cols != 0 && (!primed || dirty[i] == end)
-                    && shows(end) == video
+                    && {
+                        let (ex, ey, _, _) = grid.rect(of: end)
+                        return resolvedMask(tile: end, x: ex, y: ey) == kind
+                    }()
                 let w = min(grid.width - x, (end - first) * TileGrid.tileSize)
                 canvas.replace(region: MTLRegionMake2D(x, y, w, h), mipmapLevel: 0,
                                withBytes: src + (y * grid.width + x) * 4, bytesPerRow: grid.width * 4)
@@ -176,17 +201,33 @@ package final class MetalCanvasRenderer: @unchecked Sendable {
         return .ready
     }
 
-    private struct Parameters {
+    private struct VideoSlotParams {
         var coefficients: SIMD4<Float>
         var range: SIMD4<Float>
-        var scale: SIMD2<Float>
+        var origin: SIMD2<Float>
         var chromaOffset: SIMD2<Float>
+
+        static func from(_ frame: NativeVideoFrame?) -> VideoSlotParams {
+            VideoSlotParams(
+                coefficients: frame?.coefficients ?? .zero,
+                range: frame?.range ?? SIMD4(0, 1, 128.0 / 255, 1),
+                origin: frame.map { SIMD2(Float($0.x), Float($0.y)) } ?? .zero,
+                chromaOffset: frame?.chromaOffset ?? .zero
+            )
+        }
+    }
+
+    private struct Parameters {
+        var slot0: VideoSlotParams
+        var slot1: VideoSlotParams
+        var scale: SIMD2<Float>
         var columns: UInt32
         var nearest: UInt32
         var decodePQ: UInt32
-        // MSL rounds the structure to float4 alignment. Initialize explicitly
-        // so a single Swift value owns the full 64 bytes.
-        var padding: UInt32 = 0
+        // MSL rounds the structure to float4 alignment (128 bytes total).
+        var pad0: UInt32 = 0
+        var pad1: UInt32 = 0
+        var pad2: UInt32 = 0
     }
 
     /// Render queue. The caller schedules presentation and commits. The
@@ -201,15 +242,16 @@ package final class MetalCanvasRenderer: @unchecked Sendable {
         let nearest = target.width % grid.width == 0 && target.height % grid.height == 0
         let decodePQ: UInt32 = (colorMode.isHDR && target.pixelFormat == .rgba16Float) ? 1 : 0
         var params = Parameters(
-            coefficients: planes?.frame.coefficients ?? .zero,
-            range: planes?.frame.range ?? SIMD4(0, 1, 128.0 / 255, 1),
+            slot0: .from(planes0?.frame),
+            slot1: .from(planes1?.frame),
             scale: SIMD2(Float(grid.width) / Float(target.width), Float(grid.height) / Float(target.height)),
-            chromaOffset: planes?.frame.chromaOffset ?? .zero,
             columns: UInt32(grid.cols), nearest: nearest ? 1 : 0, decodePQ: decodePQ)
         encoder.setRenderPipelineState(renderState)
         encoder.setFragmentTexture(canvas, index: 0)
-        encoder.setFragmentTexture(planes.flatMap { CVMetalTextureGetTexture($0.y) } ?? canvas, index: 1)
-        encoder.setFragmentTexture(planes.flatMap { CVMetalTextureGetTexture($0.uv) } ?? canvas, index: 2)
+        encoder.setFragmentTexture(planes0.flatMap { CVMetalTextureGetTexture($0.y) } ?? canvas, index: 1)
+        encoder.setFragmentTexture(planes0.flatMap { CVMetalTextureGetTexture($0.uv) } ?? canvas, index: 2)
+        encoder.setFragmentTexture(planes1.flatMap { CVMetalTextureGetTexture($0.y) } ?? canvas, index: 3)
+        encoder.setFragmentTexture(planes1.flatMap { CVMetalTextureGetTexture($0.uv) } ?? canvas, index: 4)
         encoder.setFragmentBuffer(mask, offset: 0, index: 0)
         encoder.setFragmentBytes(&params, length: MemoryLayout<Parameters>.size, index: 1)
         encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)

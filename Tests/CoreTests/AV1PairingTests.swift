@@ -201,7 +201,8 @@ import GlassActTestSupport
         let shown = Shown()
         let reduced = WireCaps.videoReducedFrames
         let tenBit = WireCaps.videoAV1_10Bit
-        let (hevc, av1, ours) = (WireCaps.videoHEVC, WireCaps.videoAV1 | reduced, WireCaps.videoAV1GlassAct)
+        let multi = WireCaps.videoMultiRegion
+        let (hevc, av1, ours) = (WireCaps.videoHEVC, WireCaps.videoAV1 | reduced | multi, WireCaps.videoAV1GlassAct)
         #expect(ViewerKind.newHardware.decoders(shown).caps == hevc | av1 | ours | tenBit)
         #expect(ViewerKind.newNoHardware.decoders(shown).caps == hevc | ours | reduced | tenBit)
         #expect(ViewerKind.newOff.decoders(shown).caps == hevc)

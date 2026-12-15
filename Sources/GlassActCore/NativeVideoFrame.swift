@@ -3,11 +3,13 @@ import CoreVideo
 import Foundation
 import GlassActWire
 
-/// The pinned region (§4.6) starts at (0,0) and ends on tile or canvas
-/// edges. The decoder owns this immutable image. Holding it keeps the
+/// A tile-aligned native video region (§4.6, §5) at canvas origin `(x, y)`.
+/// The decoder owns this immutable image. Holding it keeps the
 /// IOSurface out of VT's pool until the last reader (including Metal) is done.
 struct NativeVideoFrame: @unchecked Sendable {
     let buffer: CVPixelBuffer
+    let x: Int
+    let y: Int
     let width: Int
     let height: Int
     let is10Bit: Bool
@@ -19,7 +21,7 @@ struct NativeVideoFrame: @unchecked Sendable {
     /// Normalized Metal texture sample bias & scale: `(yBias, yScale, cbcrBias, cbcrScale)`.
     let range: SIMD4<Float>
 
-    init?(_ buffer: CVPixelBuffer, width: Int, height: Int) {
+    init?(_ buffer: CVPixelBuffer, x: Int = 0, y: Int = 0, width: Int, height: Int) {
         switch CVPixelBufferGetPixelFormatType(buffer) {
         case kCVPixelFormatType_420YpCbCr8BiPlanarFullRange:
             is10Bit = false
@@ -36,7 +38,8 @@ struct NativeVideoFrame: @unchecked Sendable {
         default:
             return nil
         }
-        guard width > 0, height > 0, width.isMultiple(of: 2), height.isMultiple(of: 2),
+        guard x >= 0, y >= 0, x.isMultiple(of: 2), y.isMultiple(of: 2),
+              width > 0, height > 0, width.isMultiple(of: 2), height.isMultiple(of: 2),
               CVPixelBufferGetWidth(buffer) == width, CVPixelBufferGetHeight(buffer) == height,
               CVPixelBufferGetPlaneCount(buffer) == 2,
               CVPixelBufferGetWidthOfPlane(buffer, 0) == width,
@@ -44,6 +47,8 @@ struct NativeVideoFrame: @unchecked Sendable {
               CVPixelBufferGetWidthOfPlane(buffer, 1) == width / 2,
               CVPixelBufferGetHeightOfPlane(buffer, 1) == height / 2 else { return nil }
         self.buffer = buffer
+        self.x = x
+        self.y = y
         self.width = width
         self.height = height
         if is10Bit {
@@ -87,7 +92,7 @@ struct NativeVideoFrame: @unchecked Sendable {
     /// Never lock the pixel buffer or visit its pixels for a Metal draw.
     func copyPixels(into overlay: UnsafeMutableRawBufferPointer, grid: TileGrid,
                     colorMode: ColorMode = .sRGB8) -> Bool {
-        guard width <= grid.width, height <= grid.height, overlay.count >= grid.width * grid.height * 4,
+        guard x + width <= grid.width, y + height <= grid.height, overlay.count >= grid.width * grid.height * 4,
               CVPixelBufferLockBaseAddress(buffer, .readOnly) == kCVReturnSuccess else { return false }
         defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
         guard let yBase = CVPixelBufferGetBaseAddressOfPlane(buffer, 0),
@@ -110,7 +115,8 @@ struct NativeVideoFrame: @unchecked Sendable {
                                      rowBytes: CVPixelBufferGetBytesPerRowOfPlane(buffer, 0))
             var chroma = vImage_Buffer(data: uvBase, height: h / 2, width: w / 2,
                                        rowBytes: CVPixelBufferGetBytesPerRowOfPlane(buffer, 1))
-            var dst = vImage_Buffer(data: overlay.baseAddress, height: h, width: w, rowBytes: grid.width * 4)
+            let dstOrigin = overlay.baseAddress!.advanced(by: (y * grid.width + x) * 4)
+            var dst = vImage_Buffer(data: dstOrigin, height: h, width: w, rowBytes: grid.width * 4)
             var bgra: (UInt8, UInt8, UInt8, UInt8) = (3, 2, 1, 0)
             return withUnsafeBytes(of: &bgra) {
                 vImageConvert_420Yp8_CbCr8ToARGB8888(&luma, &chroma, &dst, &conversion,
@@ -131,7 +137,7 @@ struct NativeVideoFrame: @unchecked Sendable {
 
         for row in 0..<height {
             let cy = row >> 1
-            let dstRow = row * grid.width
+            let dstRow = (y + row) * grid.width + x
             if is10Bit {
                 let yPtr = yBase.advanced(by: row * yStride).assumingMemoryBound(to: UInt16.self)
                 let uvPtr = uvBase.advanced(by: cy * uvStride).assumingMemoryBound(to: UInt16.self)

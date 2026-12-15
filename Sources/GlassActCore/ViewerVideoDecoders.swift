@@ -43,8 +43,9 @@ public struct ViewerVideoDecoders: Sendable {
         if av1Decoder != nil { caps |= WireCaps.videoAV1GlassAct }
         // reduced frames: VideoToolbox scales them for free (8.8 ms a 5K frame against 10.1 at
         // full size); Glass Act's decoder with its own upscaler (BENCHMARKS "Glass Act's decoder
-        // scales reduced frames up itself")
-        if av1 && hardwareAV1 { caps |= WireCaps.videoAV1 | WireCaps.videoReducedFrames }
+        // scales reduced frames up itself"). Hardware HEVC + hardware AV1 also advertise
+        // `videoMultiRegion` for concurrent 2-slot native Metal compositing (§4.6, §5).
+        if av1 && hardwareAV1 { caps |= WireCaps.videoAV1 | WireCaps.videoReducedFrames | WireCaps.videoMultiRegion }
         if av1 && !hardwareAV1 && glassActAV1 != nil && glassActReducedFrames { caps |= WireCaps.videoReducedFrames }
         if av1 && ((hardwareAV1 && hwTenBit) || (!hardwareAV1 && glassActAV1 != nil)) {
             caps |= WireCaps.videoAV1_10Bit

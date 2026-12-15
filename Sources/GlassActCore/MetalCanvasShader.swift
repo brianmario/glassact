@@ -8,15 +8,23 @@ enum MetalCanvasShader {
     #include <metal_stdlib>
     using namespace metal;
 
-    struct Parameters {
+    struct VideoSlot {
         float4 coefficients;
         float4 range; // Y bias, Y scale, CbCr bias, CbCr scale
-        float2 scale;
+        float2 origin;
         float2 chromaOffset;
+    };
+
+    struct Parameters {
+        VideoSlot slot0;
+        VideoSlot slot1;
+        float2 scale;
         uint columns;
         uint nearest;
         uint decodePQ;
-        uint padding;
+        uint pad0;
+        uint pad1;
+        uint pad2;
     };
 
     vertex float4 canvasVertex(uint id [[vertex_id]]) {
@@ -38,31 +46,40 @@ enum MetalCanvasShader {
 
     struct Picture {
         texture2d<float> canvas;
-        texture2d<float> luma;
-        texture2d<float> chroma;
+        texture2d<float> luma0;
+        texture2d<float> chroma0;
+        texture2d<float> luma1;
+        texture2d<float> chroma1;
         const device uchar *mask;
         constant Parameters &p;
 
-        bool video(uint2 xy) const {
-            return mask[(xy.y >> 6) * p.columns + (xy.x >> 6)] != 0;
+        uchar source(uint2 xy) const {
+            return mask[(xy.y >> 6) * p.columns + (xy.x >> 6)];
         }
 
-        float3 rgb(float2 pos, bool useVideo) const {
+        float3 rgb(float2 pos, uchar src) const {
             constexpr sampler linear(coord::pixel, filter::linear, address::clamp_to_edge);
             float3 c;
-            if (!useVideo) {
+            if (src == 0) {
                 c = canvas.sample(linear, pos).rgb;
+            } else if (src == 1) {
+                float2 local = pos - p.slot0.origin;
+                float y = (luma0.sample(linear, local).r - p.slot0.range.x) * p.slot0.range.y;
+                float2 uv = (chroma0.sample(linear, local * 0.5f + p.slot0.chromaOffset).rg - p.slot0.range.z) * p.slot0.range.w;
+                float4 k = p.slot0.coefficients;
+                c = saturate(y + float3(k.x * uv.y, k.y * uv.y + k.z * uv.x, k.w * uv.x));
             } else {
-                float y = (luma.sample(linear, pos).r - p.range.x) * p.range.y;
-                float2 uv = (chroma.sample(linear, pos * 0.5f + p.chromaOffset).rg - p.range.z) * p.range.w;
-                float4 k = p.coefficients;
+                float2 local = pos - p.slot1.origin;
+                float y = (luma1.sample(linear, local).r - p.slot1.range.x) * p.slot1.range.y;
+                float2 uv = (chroma1.sample(linear, local * 0.5f + p.slot1.chromaOffset).rg - p.slot1.range.z) * p.slot1.range.w;
+                float4 k = p.slot1.coefficients;
                 c = saturate(y + float3(k.x * uv.y, k.y * uv.y + k.z * uv.x, k.w * uv.x));
             }
             return p.decodePQ ? pqToLinearEDR(c) : c;
         }
 
         float3 point(uint2 xy) const {
-            return rgb(float2(xy) + 0.5f, video(xy));
+            return rgb(float2(xy) + 0.5f, source(xy));
         }
 
         float3 tap(float2 pos) const {
@@ -72,7 +89,7 @@ enum MetalCanvasShader {
             float2 limit = float2(canvas.get_width(), canvas.get_height()) - 1;
             float2 s = clamp(pos - 0.5f, 0.0f, limit);
             uint2 a = uint2(s), b = uint2(min(s + 1, limit));
-            if (all((a >> 6) == (b >> 6))) return rgb(pos, video(a));
+            if (all((a >> 6) == (b >> 6))) return rgb(pos, source(a));
             float2 f = fract(s);
             return mix(mix(point(a), point(uint2(b.x, a.y)), f.x),
                        mix(point(uint2(a.x, b.y)), point(b), f.x), f.y);
@@ -81,11 +98,13 @@ enum MetalCanvasShader {
 
     fragment float4 canvasFragment(float4 screen [[position]],
                                    texture2d<float> canvas [[texture(0)]],
-                                   texture2d<float> luma [[texture(1)]],
-                                   texture2d<float> chroma [[texture(2)]],
+                                   texture2d<float> luma0 [[texture(1)]],
+                                   texture2d<float> chroma0 [[texture(2)]],
+                                   texture2d<float> luma1 [[texture(3)]],
+                                   texture2d<float> chroma1 [[texture(4)]],
                                    const device uchar *mask [[buffer(0)]],
                                    constant Parameters &p [[buffer(1)]]) {
-        Picture image = { canvas, luma, chroma, mask, p };
+        Picture image = { canvas, luma0, chroma0, luma1, chroma1, mask, p };
         float2 pos = screen.xy * p.scale;
         if (p.nearest) return float4(image.point(uint2(pos)), 1);
         if (all(p.scale <= 1.0f)) return float4(image.tap(pos), 1);

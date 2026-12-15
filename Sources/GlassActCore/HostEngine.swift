@@ -428,28 +428,78 @@ public final class HostEngine: @unchecked Sendable {
     // the ledger's repaint queue, so the settle-drain probe widening below
     // needs the per-tick snapshot).
     private var tickSettleVolunteers = 0
-    var regionActive = false
+    struct VideoRegionSlot {
+        var id: UInt8
+        var active = false
+        var generation: UInt32 = 0
+        var tileBox = (c0: 0, r0: 0, c1: 0, r1: 0)
+        var pixelRect = (x: 0, y: 0, w: 0, h: 0)
+        var encoder: (any VideoRegionEncoder)?
+        var codec: UInt8 = 0
+        var startSent = false
+        var shownGeneration: UInt32?
+        var frameSeq: UInt32 = 0
+        var changesKnown = false
+        var framesPending = 0
+        var pendingSyncs = 0
+        var pendingSinceUS: UInt64 = 0
+        var submitUS = [UInt64](repeating: 0, count: HostEngine.videoPendingFramesCap)
+        var submitSync = [Bool](repeating: false, count: HostEngine.videoPendingFramesCap)
+        var submitHead = 0
+        var frameBytesEWMA = 0.0
+        var syncBytesEWMA = 0.0
+        var lastFrameEstimateCodec: UInt8 = 0
+        var emptyDeliveries = 0
+        var emptySinceUS: UInt64 = 0
+        var syncRequestPending = false
+        var lastRequestedSyncUS: UInt64 = 0
+        var refreshDamagePixels = 0
+        var refreshQuietSinceUS: UInt64 = 0
+        var lastRegionSyncUS: UInt64 = 0
+        var capAtLastSync = 0
+        var claimPendingTiles = ContiguousArray<Int32>()
+        var claimsInFlight: [ContiguousArray<Int32>] = []
+        var claimBufferPool: [ContiguousArray<Int32>] = []
+        var pixelByteOffset = 0
+        var changedOffset = 0
+        var changedCount = 0
+
+        init(id: UInt8) {
+            self.id = id
+        }
+
+        var pendingVideoBytes: Int {
+            guard framesPending > 0 else { return 0 }
+            let syncs = min(pendingSyncs, framesPending)
+            let inters = framesPending - syncs
+            let syncEst = syncBytesEWMA > 0 ? syncBytesEWMA : frameBytesEWMA
+            return Int(Double(syncs) * syncEst + Double(inters) * frameBytesEWMA)
+        }
+    }
+
+    /// Number of active video regions (`0` = none, `1` = single pinned, `2` = spatial tandem).
+    var regionActiveCount = 0
+    var regionActive: Bool { regionActiveCount > 0 }
+    var tandemActive: Bool { regionActiveCount == 2 }
+    /// Monotonic generation counter shared across region slots so every START is globally unique.
     var regionGeneration: UInt32 = 0
+    /// Overall video-covered tile box and pixel rect (union of active slots).
     var regionTileBox = (c0: 0, r0: 0, c1: 0, r1: 0)
     var regionPixelRect = (x: 0, y: 0, w: 0, h: 0)
-    var regionEncoder: any VideoRegionEncoder?
-    var regionStartSent = false
-    var regionFrameSeq: UInt32 = 0
+    /// Tile row splitting slot 0 (`r < splitRow`) and slot 1 (`r >= splitRow`) when `tandemActive`.
+    var regionSplitRow = 0
+    var regionSlots = [VideoRegionSlot(id: 0), VideoRegionSlot(id: 1)]
+    /// Shared full-region pixel buffer; in tandem mode, slot 0 owns `[0..<splitByte]`
+    /// and slot 1 owns `[splitByte..<total]` with zero extra copies or allocations.
     var regionPixels: UnsafeMutableRawBufferPointer?
     var regionPixelsCapacity = 0
-    /// Per 64×64 of the region's frame (raster, `(w + 63) / 64` a row): changed since the frame
-    /// last passed to `regionEncoder`, from `diffAndUpdateRegion` (exact, not dirty rects). Passed
-    /// with each frame (`encode(…changed:)`) when `regionChangesKnown`: since that encoder's first.
+    /// Per 64×64 of the overall region's frame (raster, `(w + 63) / 64` a row): changed since
+    /// the owning slot's last submitted frame, from `diffAndUpdateRegion` (exact, not dirty rects).
     var regionChanged: UnsafeMutableBufferPointer<UInt8>?
     var regionChangedCapacity = 0
-    var regionChangesKnown = false
-    var regionFramesPending = 0
     /// When the oldest input not yet followed by an update arrived; 0 none.
     var inputPendingSinceUS: UInt64 = 0
     static let inputUpdateGiveUpUS: UInt64 = 5_000_000
-    /// When the oldest frame still in the encoder went in (engine time); 0
-    /// with none pending.
-    var regionPendingSinceUS: UInt64 = 0
     /// Every negotiated codec's encoder stopped answering this session
     /// (`checkEncoderStall`): no more regions form; lossless tiles carry
     /// everything.
@@ -457,34 +507,31 @@ public final class HostEngine: @unchecked Sendable {
     /// Codecs whose encoder stopped answering this session, dropped from
     /// `negotiatedVideoCodecs`: regions form on the next codec instead.
     var stalledVideoCodecs: [UInt8] = []
-    /// The codec the live region's stream runs (its last VIDEO_START's).
-    var regionCodec: UInt8 = 0
-    /// The live region tried to move to a better codec and its encoder wouldn't start
-    /// (`upgradeRegionCodec`): no more tries until the next region.
+    /// The live region tried to move to a better codec (or tandem) and an encoder
+    /// wouldn't start (`upgradeRegionCodec`): no more tries until the next region.
     var regionUpgradeFailed = false
-    /// After an upgrade, until the new stream's VIDEO_START goes: the generation the Viewer
-    /// still shows (its last START), which a dissolve in that window stops.
-    var regionShownGeneration: UInt32?
     /// Experiment (the bench's `--no-codec-upgrade`): false keeps a live region's codec until it
     /// dissolves, as before 26.11.3.
     public var upgradesLiveRegions = true
     /// An encoder stopped answering (engine queue): its codec, and whether
     /// video goes on with another (false: lossless tiles from now on).
     public var onVideoEncoderStalled: ((_ codec: UInt8, _ videoContinues: Bool) -> Void)?
-    /// Submit times of the frames in flight, oldest at `regionSubmitHead`
-    /// (deliveries come back in order). Fixed size: no allocation per frame.
-    var regionSubmitUS = [UInt64](repeating: 0, count: HostEngine.videoPendingFramesCap)
-    /// Whether each frame in `regionSubmitUS` was submitted as a sync frame.
-    var regionSubmitSync = [Bool](repeating: false, count: HostEngine.videoPendingFramesCap)
-    var regionPendingSyncs = 0
-    /// EWMA of delivered encoded frame sizes (inter and sync tracked separately
-    /// so keyframes don't inflate normal P-frame estimates); reset on codec change.
-    var regionFrameBytesEWMA = 0.0
-    var regionSyncBytesEWMA = 0.0
-    var lastFrameEstimateCodec: UInt8 = 0
-    var regionSubmitHead = 0
     /// Whether the link has room for AV1, judged once a second.
     var linkRoom = LinkRoomPolicy()
+    /// Spatial tandem (2-region VT HEVC + Hybrid AV1) for large high-refresh displays (§4.6).
+    static let tandemEnvEnabled: Bool = {
+        ProcessInfo.processInfo.environment["GLASSACT_NO_TANDEM"] != "1"
+    }()
+    public var tandemEnabled = HostEngine.tandemEnvEnabled
+    /// Minimum pixel area to split into 2 tandem regions (4K+ = 8,294,400 px; 1080p/3K stay single).
+    public static let defaultTandemMinPixels = 8_000_000
+    var tandemMinPixels = HostEngine.defaultTandemMinPixels
+    /// Minimum link rate (20 Mbit/s) for tandem; thin links keep single-region AV1.
+    static let tandemMinLinkBytesPerSecond = 2_500_000
+    /// Maximum handshake SRTT (15 ms, LAN class) for immediate unmeasured cold-start tandem.
+    /// Higher-RTT paths start on single-region AV1 and upgrade in place once proven >= 20 Mbit/s.
+    static let tandemColdStartMaxSrttUS: UInt64 = 15_000
+    public private(set) var multiRegionNegotiated = false
     // Re-sharpen (engine queue): VideoToolbox never re-codes content that
     // stops changing, so whatever a large change got coded at — the startup
     // cap, a thin moment, the frame after a blank first capture — is what
@@ -492,8 +539,6 @@ public final class HostEngine: @unchecked Sendable {
     // text while a 704×1024 strip animates; BENCHMARKS 'Soft video for
     // minutes: capture-time PTS, QP 34 floor, re-sharpen'). One keyframe
     // once things settle re-codes it at the budget the gap earned.
-    /// Region pixels changed by large updates since the last keyframe.
-    var refreshDamagePixels = 0
     // Per-tile handoff inside a live region (engine queue). A tile that
     // stops changing goes back to its exact canvas copy while the region
     // keeps running — REVEAL when the canvas already holds its content, else
@@ -517,12 +562,8 @@ public final class HostEngine: @unchecked Sendable {
     /// changing) doubles it — the record was bytes thrown away.
     var recordHandoffUS = ContiguousArray<UInt64>()
     var handoffBackoffUS = ContiguousArray<UInt64>()
-    /// Changed since the last submitted frame: claims ride the next one.
+    /// Changed since the owning slot's last submitted frame: claims ride the next one.
     var claimPending = ContiguousArray<Bool>()
-    var claimPendingTiles = ContiguousArray<Int32>()
-    /// Claims of submitted, undelivered frames (one per submit, in order).
-    var claimsInFlight: [ContiguousArray<Int32>] = []
-    var claimBufferPool: [ContiguousArray<Int32>] = []
     /// Preallocated per-tile changed flags and per-row-band counts for parallel `diffAndUpdateRegion` (INV-7).
     var regionTileChangedBuf = ContiguousArray<UInt8>()
     var regionBandCounts = ContiguousArray<Int>()
@@ -548,17 +589,8 @@ public final class HostEngine: @unchecked Sendable {
     static let handoffRecordActiveUS: UInt64 = 1_000_000
     /// See `defaultHandoffStillUS` (a bench knob).
     public var handoffStillUS = HostEngine.defaultHandoffStillUS
-    /// When the region last went quiet (only small updates since); 0 = busy.
-    var refreshQuietSinceUS: UInt64 = 0
-    /// When the last keyframe went to the encoder, and the cap it had then.
-    var lastRegionSyncUS: UInt64 = 0
-    var capAtLastSync = 0
-    /// The viewer asked for a sync frame (SYNC_REQUEST) and none has gone
-    /// to the encoder since; and when the last answer did (0 = never).
-    var syncRequestPending = false
-    var lastRequestedSyncUS: UInt64 = 0
-    var regionEmptyDeliveries = 0 // consecutive empty encoder deliveries
-    var regionEmptySinceUS: UInt64 = 0
+    /// Consecutive empty encoder deliveries on slot 0 (read by unit tests).
+    var regionEmptyDeliveries: Int { regionSlots[0].emptyDeliveries }
     public static let videoMaxEmptyDeliveries = 30 // ~0.5 s of failed encodes at 60 Hz
     var regionLastChangeUS: UInt64 = 0
     var regionQuietTicks = 0
@@ -608,16 +640,26 @@ public final class HostEngine: @unchecked Sendable {
     /// Video send gate + encoder bitrate cap from the measured drain rate.
     public internal(set) var videoRate = VideoRateController()
 
-    public var activeVideoRegionCount: Int { regionActive ? 1 : 0 }
+    public var activeVideoRegionCount: Int { regionActiveCount }
+    public var isVideoTandem: Bool { tandemActive }
     public var activeVideoRegionRect: (x: Int, y: Int, width: Int, height: Int)? {
         regionActive
             ? (regionPixelRect.x, regionPixelRect.y, regionPixelRect.w, regionPixelRect.h)
             : nil
     }
-    /// Codec id currently carrying the active region (0 = no region).
-    public var activeVideoCodec: UInt8 { regionActive ? regionEncoder?.codecID ?? 0 : 0 }
-    /// Current runtime-adaptive effort tier of the active video encoder (0 = standard, > 0 = faster).
-    public var activeVideoEffortTier: Int { regionActive ? regionEncoder?.adaptiveEffortTier ?? 0 : 0 }
+    /// Codec id currently carrying the active region (0 = no region; in tandem, AV1).
+    public var activeVideoCodec: UInt8 {
+        guard regionActive else { return 0 }
+        return tandemActive ? regionSlots[1].codec : (regionSlots[0].encoder?.codecID ?? 0)
+    }
+    /// Current runtime-adaptive effort tier across active video encoders (0 = standard, > 0 = faster).
+    public var activeVideoEffortTier: Int {
+        var tier = 0
+        for s in 0..<regionActiveCount {
+            tier = max(tier, regionSlots[s].encoder?.adaptiveEffortTier ?? 0)
+        }
+        return tier
+    }
     /// Tiles owed a lossless send that dirty rects won't volunteer (dissolve
     /// repaint, timeout invalidation). The settle loop must drain this to
     /// zero before declaring convergence.
@@ -802,10 +844,13 @@ public final class HostEngine: @unchecked Sendable {
     public func revokeMedia() {
         mediaRevoked = true
         deframer.wipeBuffer()
-        regionEncoder?.stop()
-        regionEncoder = nil
-        regionActive = false
-        syncRequestPending = false
+        for s in 0..<regionSlots.count {
+            regionSlots[s].encoder?.stop()
+            regionSlots[s].encoder = nil
+            regionSlots[s].active = false
+            regionSlots[s].syncRequestPending = false
+        }
+        regionActiveCount = 0
     }
     /// Fired on the engine queue when the viewer pauses or resumes — the
     /// app can drop the capture rate itself (SCK reconfigure), which is
@@ -1108,8 +1153,9 @@ public final class HostEngine: @unchecked Sendable {
         recordHandoffUS = ContiguousArray(repeating: 0, count: grid.count)
         handoffBackoffUS = ContiguousArray(repeating: 0, count: grid.count)
         claimPending = ContiguousArray(repeating: false, count: grid.count)
-        claimPendingTiles = ContiguousArray()
-        claimPendingTiles.reserveCapacity(grid.count)
+        for s in 0..<regionSlots.count {
+            regionSlots[s].claimPendingTiles.reserveCapacity(grid.count)
+        }
         regionTileChangedBuf = ContiguousArray(repeating: 0, count: grid.count)
         regionBandCounts = ContiguousArray(repeating: 0, count: grid.rows)
         encodeWorkers = (0..<max(2, min(12, ProcessInfo.processInfo.activeProcessorCount - 2))).map { _ in EncodeWorker() }
@@ -1332,6 +1378,7 @@ public final class HostEngine: @unchecked Sendable {
                     videoNegotiated = !negotiatedVideoCodecs.isEmpty
                     cursorNegotiated = caps & WireCaps.cursor != 0
                     reducedFramesNegotiated = !colorMode.is10Bit && videoAV1FromGlassAct && caps & WireCaps.videoReducedFrames != 0
+                    multiRegionNegotiated = tandemEnabled && videoCaps & caps & WireCaps.videoMultiRegion != 0
                     lossyTilesNegotiated = !colorMode.is10Bit && caps & WireCaps.lossyTiles != 0
                     webpl10Negotiated = colorMode.is10Bit && webpl10Enabled && caps & WireCaps.webpl10 != 0
                     // The handshake round trip seeds SRTT so the first batch
@@ -1397,7 +1444,9 @@ public final class HostEngine: @unchecked Sendable {
                     if highRefreshNegotiated {
                         qualityWindowAttempts = 0
                         qualityWindowPressure = 0
-                        regionEmptyDeliveries = 0
+                        for s in 0..<regionActiveCount {
+                            regionSlots[s].emptyDeliveries = 0
+                        }
                     }
                 }
                 onPausedChanged?(paused)
@@ -1529,6 +1578,8 @@ public final class HostEngine: @unchecked Sendable {
         lossySettleStillUS = previous.lossySettleStillUS
         lossyTileQuality = previous.lossyTileQuality
         webpl10Enabled = previous.webpl10Enabled
+        tandemEnabled = previous.tandemEnabled
+        tandemMinPixels = previous.tandemMinPixels
         if let q = previous.clientQuality {
             applyQualityPolicy(scalePct: q.scalePct, floor: q.floor, preferSharpness: q.preferSharpness,
                                preferSmoothness: q.preferSmoothness)
@@ -2610,9 +2661,11 @@ public final class HostEngine: @unchecked Sendable {
             ? videoCodecPreference.filter { $0 != VideoCodec.av1 }
             : videoCodecPreference
         let av1Reduced = !colorMode.is10Bit && av1TenBit
+        let multiRegion = tandemEnabled && av1TenBit && videoCodecPreference.contains(VideoCodec.hevc)
         return codecs.reduce(0) { $0 | WireCaps.viewerBits(forVideoCodec: $1, glassActAV1: videoAV1FromGlassAct) }
             | (av1Reduced ? WireCaps.videoReducedFrames : 0)
             | (av1TenBit ? WireCaps.videoAV1_10Bit : 0)
+            | (multiRegion ? WireCaps.videoMultiRegion : 0)
     }
     /// Reduced frames (§4.6): the Viewer shows them and the AV1 is Glass Act's, so its regions may
     /// code video smaller than the region (`VideoRegionEncoder.setReducedFrames`).
