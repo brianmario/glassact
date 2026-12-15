@@ -5,6 +5,7 @@
 
 pub mod bitreader;
 pub mod bitwriter;
+pub mod rgb10a2;
 pub mod riff;
 pub mod simd_vp8_dsp;
 pub mod simd_vp8_enc;
@@ -149,6 +150,90 @@ impl Decoder {
         self.decode_bgra_inner(data, expected_width, expected_height, dst, false)
     }
 
+    /// Decodes a lossless VP8L MSB8 bitstream and merges it with `lsb_mode`/`lsb_bytes`
+    /// (`LSB_MODE_CONST`, `LSB_MODE_PACKED6_RAW`, or `LSB_MODE_MSB_TOP2`) directly into
+    /// tight `'l10r'` `RGB10A2` (`width * height * 4` bytes) with zero intermediate copy.
+    pub fn decode_lossless_rgb10a2(
+        &mut self,
+        msb_webp: &[u8],
+        lsb_mode: u8,
+        lsb_bytes: &[u8],
+        expected_width: u32,
+        expected_height: u32,
+        dst: &mut [u8],
+    ) -> Result<usize> {
+        if expected_width == 0
+            || expected_height == 0
+            || expected_width > MAX_DIMENSION
+            || expected_height > MAX_DIMENSION
+        {
+            return Err(Error::DimensionMismatch);
+        }
+        let pixels = (expected_width as usize)
+            .checked_mul(expected_height as usize)
+            .ok_or(Error::DimensionMismatch)?;
+        if pixels > MAX_PIXELS {
+            return Err(Error::DimensionMismatch);
+        }
+        let needed = pixels.checked_mul(4).ok_or(Error::BufferTooSmall)?;
+        if dst.len() < needed {
+            return Err(Error::BufferTooSmall);
+        }
+        // Validate LSB shape before decoding VP8L so malformed packets reject fast.
+        match lsb_mode {
+            rgb10a2::LSB_MODE_MSB_TOP2 => {
+                if !lsb_bytes.is_empty() {
+                    return Err(Error::InvalidBitstream);
+                }
+            }
+            rgb10a2::LSB_MODE_CONST => {
+                if lsb_bytes.len() != 1 || lsb_bytes[0] >= 64 {
+                    return Err(Error::InvalidBitstream);
+                }
+            }
+            rgb10a2::LSB_MODE_PACKED6_RAW => {
+                if lsb_bytes.len() != rgb10a2::packed6_byte_count(pixels) {
+                    return Err(Error::InvalidBitstream);
+                }
+            }
+            _ => return Err(Error::InvalidBitstream),
+        }
+
+        let parsed = riff::parse_container(msb_webp)?;
+        if parsed.has_animation {
+            return Err(Error::Unsupported);
+        }
+        if parsed.is_extended && (parsed.canvas_width != expected_width || parsed.canvas_height != expected_height) {
+            return Err(Error::DimensionMismatch);
+        }
+        match parsed.stream {
+            riff::Stream::Lossless(payload) => {
+                let hdr = vp8l::parse_header(payload)?;
+                if hdr.width != expected_width || hdr.height != expected_height {
+                    return Err(Error::DimensionMismatch);
+                }
+                let argb = self.vp8l.decode_to_argb_slice(payload)?;
+                rgb10a2::merge_argb_and_lsb6_to_rgb10a2(argb, lsb_mode, lsb_bytes, &mut dst[..needed])
+            }
+            riff::Stream::Lossy { .. } => Err(Error::InvalidBitstream),
+        }
+    }
+
+    /// Decodes a lossy or lossless WebP image and expands its 8-bit channels in-place
+    /// into opaque `'l10r'` `RGB10A2` (`(v8 << 2) | (v8 >> 6)`, `a2 = 3`) for transient
+    /// 10-bit lossy cold-start first paints (`KeyframeCodec.webpLossy10Striped`).
+    pub fn decode_bgra_to_rgb10a2(
+        &mut self,
+        data: &[u8],
+        expected_width: u32,
+        expected_height: u32,
+        dst: &mut [u8],
+    ) -> Result<usize> {
+        let n = self.decode_bgra_inner(data, expected_width, expected_height, dst, false)?;
+        rgb10a2::expand_bgra8_to_rgb10a2_inplace(&mut dst[..n]);
+        Ok(n)
+    }
+
     fn decode_bgra_inner(
         &mut self,
         data: &[u8],
@@ -247,6 +332,24 @@ impl Encoder {
         dst: &mut [u8],
     ) -> Result<usize> {
         self.vp8l.encode_bgra(bgra, width, height, effort, dst)
+    }
+
+    /// Splits tight `'l10r'` `RGB10A2` pixels directly into internal VP8L ARGB (MSB8 + `A8 = 0xFC | a2`)
+    /// and packed 6-bit LSBs (`lsb_dst`), encoding the MSB8 plane as an RFC 9649 lossless
+    /// `RIFF/WEBP/VP8L` image (`exact = 1`).
+    ///
+    /// Returns `(msb_bytes_written, lsb_kind)`.
+    pub fn encode_lossless_rgb10a2_msb(
+        &mut self,
+        rgb10a2: &[u8],
+        width: u32,
+        height: u32,
+        effort: u8,
+        msb_dst: &mut [u8],
+        lsb_dst: &mut [u8],
+    ) -> Result<(usize, rgb10a2::Lsb6Kind)> {
+        self.vp8l
+            .encode_rgb10a2_msb(rgb10a2, width, height, effort, msb_dst, lsb_dst)
     }
 
     /// Encodes tight BGRA pixels (`width * height * 4` bytes) as an RFC 9649 lossy

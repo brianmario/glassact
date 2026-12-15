@@ -104,6 +104,76 @@ import GlassActTestSupport
         }
     }
 
+    @Test func webpl10PayloadRoundTripsAndRejectsMalformed() {
+        var hdr = [UInt8](repeating: 0, count: WebPL10Payload.maxHeaderBytes)
+        let msb = [UInt8](repeating: 0xAB, count: 300) // 2-byte varint msbLen
+        let cases: [(UInt8, [UInt8])] = [
+            (WebPL10LSBMode.const, [0x2A]),
+            (WebPL10LSBMode.packed6Raw, [1, 2, 3]),
+            (WebPL10LSBMode.packed6LZ4, [4, 5, 6, 7]),
+            (WebPL10LSBMode.packed6LZBITMAP, [8, 9]),
+            (WebPL10LSBMode.msbTop2, []),
+        ]
+        for (mode, lsb) in cases {
+            let n = hdr.withUnsafeMutableBytes {
+                WebPL10Payload.writeHeader(lsbMode: mode, msbLen: msb.count, into: $0)
+            }
+            #expect(n == WebPL10Payload.headerBytes(msbLen: msb.count))
+            #expect(n == 3)
+            let bytes = Array(hdr.prefix(n)) + msb + lsb
+            withBuffer(bytes) { buf in
+                guard let p = WebPL10Payload.parse(buf) else {
+                    Issue.record("valid WEBPL10 mode \(mode) rejected")
+                    return
+                }
+                #expect(p.lsbMode == mode)
+                #expect(Array(p.msb) == msb)
+                #expect(Array(p.lsb) == lsb)
+            }
+        }
+
+        // Structural rejections (INV-6).
+        let bad: [(String, [UInt8])] = [
+            ("empty", []),
+            ("mode only", [0]),
+            ("unknown mode 5", [5, 1, 0xAA]),
+            ("zero msbLen", [WebPL10LSBMode.msbTop2, 0]),
+            ("truncated msb", [WebPL10LSBMode.msbTop2, 5, 1, 2]),
+            ("const empty lsb", [WebPL10LSBMode.const, 1, 0xAA]),
+            ("const 2 bytes", [WebPL10LSBMode.const, 1, 0xAA, 1, 2]),
+            ("const >= 64", [WebPL10LSBMode.const, 1, 0xAA, 64]),
+            ("msbTop2 trailing lsb", [WebPL10LSBMode.msbTop2, 1, 0xAA, 0]),
+            ("packed6Raw empty lsb", [WebPL10LSBMode.packed6Raw, 1, 0xAA]),
+            ("packed6LZ4 empty lsb", [WebPL10LSBMode.packed6LZ4, 1, 0xAA]),
+            ("packed6LZBITMAP empty lsb", [WebPL10LSBMode.packed6LZBITMAP, 1, 0xAA]),
+            ("overlong 5-byte varint", [WebPL10LSBMode.msbTop2, 0x80, 0x80, 0x80, 0x80, 1]),
+        ]
+        for (name, bytes) in bad {
+            withBuffer(bytes) { buf in
+                #expect(WebPL10Payload.parse(buf) == nil, "\(name) must be rejected")
+            }
+        }
+
+        // Also valid inside DELTA and CACHE STORE_APPLY.
+        let delta = deltaBytes(baseHash: 99, subRect: (x: 2, y: 3, width: 8, height: 8),
+                               inner: Opcode.webpl10, payload: [WebPL10LSBMode.msbTop2, 1, 0xAA])
+        withBuffer(delta) { buf in
+            let parsed = DeltaPayload.parse(buf, tileWidth: 64, tileHeight: 64)
+            #expect(parsed?.innerOpcode == Opcode.webpl10)
+        }
+        var cachePref = [UInt8](repeating: 0, count: 16)
+        let cn = cachePref.withUnsafeMutableBytes {
+            CachePayload.writeStoreApplyPrefix(slot: 12, innerOpcode: Opcode.webpl10, into: $0)
+        }
+        withBuffer(Array(cachePref.prefix(cn)) + [WebPL10LSBMode.msbTop2, 1, 0xAA]) { buf in
+            guard case let .storeApply(slot, inner, _)? = CachePayload.parse(buf) else {
+                Issue.record("CACHE STORE_APPLY with webpl10 rejected")
+                return
+            }
+            #expect(slot == 12 && inner == Opcode.webpl10)
+        }
+    }
+
     /// INV-6: random and mutated payloads never crash or over-read either
     /// parser (run under `just test-asan` for over-read detection), and any
     /// view they return stays inside the input.
@@ -114,6 +184,9 @@ import GlassActTestSupport
             deltaBytes(baseHash: 4, subRect: (x: 1, y: 2, width: 3, height: 4), inner: Opcode.raw, payload: rng.bytes(48)),
             [0, 5, 0, Opcode.raw] + rng.bytes(64),
             [1, 5, 0] + rng.bytes(8),
+            [WebPL10LSBMode.packed6Raw, 16] + rng.bytes(16) + rng.bytes(12),
+            [WebPL10LSBMode.const, 8] + rng.bytes(8) + [0x15],
+            [WebPL10LSBMode.msbTop2, 8] + rng.bytes(8),
         ]
         for i in 0..<40_000 {
             var bytes: [UInt8]
@@ -138,6 +211,12 @@ import GlassActTestSupport
                 if case let .storeApply(_, _, inner)? = CachePayload.parse(buf) {
                     let p = UInt(bitPattern: inner.baseAddress)
                     #expect(inner.isEmpty || (p >= base && p + UInt(inner.count) <= end))
+                }
+                if let w = WebPL10Payload.parse(buf) {
+                    let mp = UInt(bitPattern: w.msb.baseAddress)
+                    #expect(mp >= base && mp + UInt(w.msb.count) <= end)
+                    let lp = UInt(bitPattern: w.lsb.baseAddress)
+                    #expect(w.lsb.isEmpty || (lp >= base && lp + UInt(w.lsb.count) <= end))
                 }
             }
         }

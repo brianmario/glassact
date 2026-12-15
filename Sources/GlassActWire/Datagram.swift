@@ -12,6 +12,7 @@
 /// | 0x0A | WEBPL    | VP8L lossless (`rust/webp`) of RAW                  |
 /// | 0x0B | DELTA    | hash-pinned delta vs ACKed content — `DeltaPayload` |
 /// | 0x0C | WEBP     | VP8 lossy (`rust/webp`) of RAW — transient (#121)   |
+/// | 0x0D | WEBPL10  | 8+2 bit-split VP8L + 6b LSB of `RGB10A2` (`WebPL10Payload`) |
 ///
 /// Reserved, never reused: 0x03–0x06 and 0x08. Scrolls ship as control TLVs
 /// and video rides its own stream, so neither has a datagram opcode. The
@@ -42,6 +43,15 @@ public enum Opcode {
     /// Advances `tileSeq` under LWW (INV-2) and is overwritten by a lossless
     /// record once the tile holds still (INV-8).
     public static let webp: UInt8 = 0x0C
+    /// 8+2 bit-split lossless VP8L for 10-bit `'l10r'` (`RGB10A2`) pixels
+    /// (`WebPL10Payload`: `{lsbMode u8, msbLen varint, msbVP8L, lsbData}`).
+    /// Top 8 bits of R/G/B plus `A8 = 0xFC | a2` ride standard `exact = 1`
+    /// VP8L (`rust/webp` CPU or `MetalVP8LTileEncoder` GPU); the bottom 6 bits
+    /// `(r2<<4 | g2<<2 | b2)` ride `WebPL10LSBMode` (const / packed6 RAW /
+    /// packed6 LZ4 / packed6 LZBITMAP / msbTop2). Valid top-level and as an
+    /// `InnerOpcode` inside `DELTA` and `CACHE STORE_APPLY`. Gated on
+    /// `WireCaps.webpl10` and `PixelFormat.rgb10a2`.
+    public static let webpl10: UInt8 = 0x0D
     /// Session tile cache (§4.8). Payload sub-format:
     ///   sub u8 = 0 STORE_APPLY {slot u16 LE, inner-opcode u8, inner payload…}
     ///     — apply like the inner opcode AND store the decoded 64×64 tile

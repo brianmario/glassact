@@ -360,6 +360,7 @@ public final class ViewerEngine: @unchecked Sendable {
     private var overlaySeq = ContiguousArray<UInt32>()
     private var overlayOn = ContiguousArray<Bool>()
     private var decodeScratch: UnsafeMutableRawBufferPointer
+    private let lsbDecodeScratch: UnsafeMutableRawBufferPointer
     private var scrollWrites: ContiguousArray<Bool> = [] // SCROLL op: per-tile "this op writes it"
     private var scrollSkipped = ContiguousArray<UInt16>() // SCROLL_ACK report, capacity = tile count
     /// Encode buffer for the per-batch control frames (ACK, NACK, SCROLL_ACK,
@@ -445,6 +446,10 @@ public final class ViewerEngine: @unchecked Sendable {
     /// interactive viewers enable it so video-less motion goes lossy-first;
     /// lossless-only headless agents (`video: false`) disable it.
     private let advertiseLossyTiles: Bool
+    /// Whether to advertise `WireCaps.webpl10` (8+2 bit-split 10-bit VP8L tiles and
+    /// 10-bit keyframes) when negotiating a 10-bit/HDR session. Default `true`; tests
+    /// may disable it to emulate older 10-bit Viewers.
+    public var advertiseWebPL10 = true
 
     /// One decoder for every codec it offers: `supportedVideoCodecs`, one caps bit each
     /// (`WireCaps.bit(forVideoCodec:)`; the rig's mock codecs, and VideoToolbox's).
@@ -482,6 +487,7 @@ public final class ViewerEngine: @unchecked Sendable {
         // checks with truncated content. With the spare byte it decodes to
         // tightLen + 1 and fails them.
         decodeScratch = .allocate(byteCount: Self.maxTilePayload + 1, alignment: 64)
+        lsbDecodeScratch = .allocate(byteCount: WebPL10Codec.fullTileLsbBytes + 1, alignment: 64)
         let maxTiles = (TileGrid.maxDimension / TileGrid.tileSize) * (TileGrid.maxDimension / TileGrid.tileSize)
         controlScratch = .allocate(byteCount: max(ControlFrames.maxAckBytes,
                                                   ControlFrames.scrollAckBytes(skippedCount: maxTiles)),
@@ -490,6 +496,7 @@ public final class ViewerEngine: @unchecked Sendable {
 
     deinit {
         controlScratch.deallocate()
+        lsbDecodeScratch.deallocate()
         decodeScratch.deallocate()
         canvas?.deallocate()
         overlay?.deallocate()
@@ -801,6 +808,7 @@ public final class ViewerEngine: @unchecked Sendable {
             return
         }
         switch keyframes.apply(seq: seq, x: x, y: y, w: w, h: h, codec: codec, stripes: stripes,
+                               colorMode: colorMode,
                                canvas: canvas, grid: grid, tileSeq: &tileSeq, dirty: &dirty) {
         case .dropped:
             stats.keyframesDropped += 1
@@ -1386,10 +1394,12 @@ public final class ViewerEngine: @unchecked Sendable {
     }
 
     private var helloOKCaps: UInt32 {
-        (advertiseCursor ? WireCaps.cursor : 0)
+        let negotiatedColor = ColorMode.negotiate(hostCaps: hostCaps, viewerCaps: requestedColorCaps)
+        return (advertiseCursor ? WireCaps.cursor : 0)
             | (advertiseLossyTiles ? WireCaps.lossyTiles : 0)
             | (requestHighRefresh ? hostCaps & WireCaps.highRefresh : 0)
-            | ColorMode.negotiate(hostCaps: hostCaps, viewerCaps: requestedColorCaps).requiredCaps
+            | negotiatedColor.requiredCaps
+            | (advertiseWebPL10 && negotiatedColor.is10Bit ? WireCaps.webpl10 : 0)
             | commonAudio
             | (commonAudioEnhanced ? WireCaps.audioEnhanced : 0)
             | (commonAudioRedundancy ? WireCaps.audioRedundancy : 0)
@@ -1397,8 +1407,8 @@ public final class ViewerEngine: @unchecked Sendable {
             | WireCaps.hostDisplaySize
     }
 
-    /// Decodes an absolute-codec payload (RAW / LZ4 / LZBITMAP / VP8L / VP8) of
-    /// a `width × height` BGRA rect; nil unless it decodes to exactly that
+    /// Decodes an absolute-codec payload (RAW / LZ4 / LZBITMAP / VP8L / VP8 / WEBPL10) of
+    /// a `width × height` rect; nil unless it decodes to exactly that
     /// many bytes. RAW is returned in place; the rest land in `decodeScratch`
     /// (valid until the next decode).
     private func decodeInner(_ opcode: UInt8, _ payload: UnsafeRawBufferPointer,
@@ -1417,6 +1427,12 @@ public final class ViewerEngine: @unchecked Sendable {
         case Opcode.webp:
             guard !colorMode.is10Bit else { return nil }
             decoded = webp.decodeBGRA(src: payload, width: width, height: height, dst: decodeScratch)
+        case Opcode.webpl10:
+            guard colorMode.is10Bit else { return nil }
+            decoded = WebPL10Codec.decode(
+                payload: payload, width: width, height: height,
+                webp: webp, lz4: lz4, lsbScratch: lsbDecodeScratch, into: decodeScratch
+            )
         default:
             return nil
         }

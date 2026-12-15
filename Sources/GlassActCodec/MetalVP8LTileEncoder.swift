@@ -28,6 +28,15 @@ public final class MetalVP8LTileEncoder: @unchecked Sendable {
     public static let tileSize = 64
     public static let tileByteCount = 64 * 64 * 4 // 16,384 B
 
+    /// Source pixel layout read by `k_vp8l_transform`.
+    public enum PixelInputFormat: UInt32, Sendable {
+        /// Standard 8-bit little-endian BGRA (`pixfmt = 1`, `Opcode.webpl`).
+        case bgra8 = 0
+        /// Packed 10-bit `'l10r'` `RGB10A2` (`pixfmt = 2`, MSB8 plane of `Opcode.webpl10`:
+        /// extracts `B8/G8/R8 = c10 >> 2`, `A8 = 0xFC | a2` on the fly in register).
+        case rgb10a2 = 1
+    }
+
     /// Layout-matched mirror of MSL `TileDesc` (8 bytes).
     private struct TileDesc {
         var srcOffsetBytes: UInt32
@@ -205,10 +214,12 @@ public final class MetalVP8LTileEncoder: @unchecked Sendable {
         return true
     }
 
-    /// Submits a batch of `count` tightly-packed 64×64 BGRA tiles (`count * 16384` bytes) to the GPU.
+    /// Submits a batch of `count` tightly-packed 64×64 tiles (`count * 16384` bytes) to the GPU.
     /// Uses zero-copy `makeBuffer(bytesNoCopy:)` when `tiles` is page-aligned; otherwise copies into
     /// the preallocated shared staging buffer.
-    public func beginBatchTight(tiles: UnsafeRawBufferPointer, count: Int) -> PendingBatch? {
+    public func beginBatchTight(
+        tiles: UnsafeRawBufferPointer, count: Int, pixelFormat: PixelInputFormat = .bgra8
+    ) -> PendingBatch? {
         guard count > 0, let base = tiles.baseAddress, tiles.count >= count * Self.tileByteCount else {
             return nil
         }
@@ -237,18 +248,19 @@ public final class MetalVP8LTileEncoder: @unchecked Sendable {
             for i in 0..<count {
                 descPtr[i] = TileDesc(srcOffsetBytes: UInt32(i * Self.tileByteCount), srcRowStride: 256)
             }
-            return submit(inBuffer: inBuffer, count: count)
+            return submit(inBuffer: inBuffer, count: count, pixelFormat: pixelFormat)
         }
     }
 
     /// Submits a batch of `count` 64×64 tiles referenced by `(x, y)` pixel coordinates inside a
-    /// strided BGRA `frame`. Uses zero-copy `makeBuffer(bytesNoCopy:)` when `frame` is page-aligned
-    /// (live `IOSurface` base pointers on macOS); otherwise extracts only the requested tiles into
-    /// the preallocated shared staging buffer.
+    /// strided `frame` (`BGRA8` or `'l10r'` `RGB10A2`). Uses zero-copy `makeBuffer(bytesNoCopy:)`
+    /// when `frame` is page-aligned (live `IOSurface` base pointers on macOS); otherwise extracts
+    /// only the requested tiles into the preallocated shared staging buffer.
     public func beginBatchStrided(
         frame: UnsafeRawBufferPointer,
         bytesPerRow: Int,
-        tileXY: UnsafeBufferPointer<(x: Int, y: Int)>
+        tileXY: UnsafeBufferPointer<(x: Int, y: Int)>,
+        pixelFormat: PixelInputFormat = .bgra8
     ) -> PendingBatch? {
         let count = tileXY.count
         guard count > 0, let base = frame.baseAddress, bytesPerRow >= Self.tileSize * 4 else { return nil }
@@ -289,7 +301,7 @@ public final class MetalVP8LTileEncoder: @unchecked Sendable {
                 }
                 inBuffer = stagingInBuf
             }
-            return submit(inBuffer: inBuffer, count: count)
+            return submit(inBuffer: inBuffer, count: count, pixelFormat: pixelFormat)
         }
     }
 
@@ -309,19 +321,23 @@ public final class MetalVP8LTileEncoder: @unchecked Sendable {
                            gpuUS: gpuUS, schedUS: schedUS)
     }
 
-    /// Synchronous convenience wrapper encoding `count` tightly-packed 64×64 BGRA tiles.
-    public func encodeBatchTight(tiles: UnsafeRawBufferPointer, count: Int) -> BatchResult? {
-        guard let pending = beginBatchTight(tiles: tiles, count: count) else { return nil }
+    /// Synchronous convenience wrapper encoding `count` tightly-packed 64×64 tiles.
+    public func encodeBatchTight(
+        tiles: UnsafeRawBufferPointer, count: Int, pixelFormat: PixelInputFormat = .bgra8
+    ) -> BatchResult? {
+        guard let pending = beginBatchTight(tiles: tiles, count: count, pixelFormat: pixelFormat) else { return nil }
         return finish(pending)
     }
 
-    /// Synchronous convenience wrapper encoding `tileXY.count` 64×64 tiles from a strided BGRA frame.
+    /// Synchronous convenience wrapper encoding `tileXY.count` 64×64 tiles from a strided frame.
     public func encodeBatchStrided(
         frame: UnsafeRawBufferPointer,
         bytesPerRow: Int,
-        tileXY: UnsafeBufferPointer<(x: Int, y: Int)>
+        tileXY: UnsafeBufferPointer<(x: Int, y: Int)>,
+        pixelFormat: PixelInputFormat = .bgra8
     ) -> BatchResult? {
-        guard let pending = beginBatchStrided(frame: frame, bytesPerRow: bytesPerRow, tileXY: tileXY) else {
+        guard let pending = beginBatchStrided(frame: frame, bytesPerRow: bytesPerRow,
+                                              tileXY: tileXY, pixelFormat: pixelFormat) else {
             return nil
         }
         return finish(pending)
@@ -355,6 +371,7 @@ public final class MetalVP8LTileEncoder: @unchecked Sendable {
         }
 
         var countU32 = UInt32(count)
+        var modeU32 = PixelInputFormat.bgra8.rawValue
         let tgGrid = MTLSize(width: count, height: 1, depth: 1)
         let tgSize = MTLSize(width: 32, height: 1, depth: 1)
 
@@ -387,6 +404,7 @@ public final class MetalVP8LTileEncoder: @unchecked Sendable {
             enc.setBuffer(bucket2Buf, offset: 0, index: 10)
             enc.setBuffer(bucketCntsBuf, offset: 0, index: 11)
             enc.setBytes(&countU32, length: MemoryLayout<UInt32>.stride, index: 12)
+            enc.setBytes(&modeU32, length: MemoryLayout<UInt32>.stride, index: 13)
             enc.dispatchThreadgroups(tgGrid, threadsPerThreadgroup: tgSize)
         }
         let t2 = runPass { enc in
@@ -417,7 +435,7 @@ public final class MetalVP8LTileEncoder: @unchecked Sendable {
         return (t1, t2, t3)
     }
 
-    private func submit(inBuffer: any MTLBuffer, count: Int) -> PendingBatch? {
+    private func submit(inBuffer: any MTLBuffer, count: Int, pixelFormat: PixelInputFormat) -> PendingBatch? {
         guard let descsBuf, let workPixelsBuf, let metasBuf, let scratchesBuf,
               let tokensBuf, let outBytesBuf, let outLensBuf,
               let bucket0Buf, let bucket1Buf, let bucket2Buf, let bucketCntsBuf,
@@ -432,6 +450,7 @@ public final class MetalVP8LTileEncoder: @unchecked Sendable {
         guard let enc = cmdBuf.makeComputeCommandEncoder() else { return nil }
 
         var countU32 = UInt32(count)
+        var modeU32 = pixelFormat.rawValue
         let tgGrid = MTLSize(width: count, height: 1, depth: 1)
         let tgSize = MTLSize(width: 32, height: 1, depth: 1)
 
@@ -450,6 +469,7 @@ public final class MetalVP8LTileEncoder: @unchecked Sendable {
         enc.setBuffer(bucket2Buf, offset: 0, index: 10)
         enc.setBuffer(bucketCntsBuf, offset: 0, index: 11)
         enc.setBytes(&countU32, length: MemoryLayout<UInt32>.stride, index: 12)
+        enc.setBytes(&modeU32, length: MemoryLayout<UInt32>.stride, index: 13)
         enc.dispatchThreadgroups(tgGrid, threadsPerThreadgroup: tgSize)
 
         // Pass 2: k_vp8l_lz77 (bucketed)

@@ -15,6 +15,14 @@ extension WireCaps {
     public static let colorHDR: UInt32 = 1 << 19
     /// Mask of all color capability bits.
     public static let colorAll: UInt32 = colorP3 | color10Bit | colorHDR
+    /// Viewer → host in `HELLO_OK`: the viewer decodes 8+2 bit-split 10-bit VP8L
+    /// lossless tiles (`Opcode.webpl10 = 0x0D`, top-level and inside `DELTA`/`CACHE`),
+    /// striped 10-bit lossless keyframes (`KeyframeCodec.webpl10Striped = 4`), and
+    /// MSB8 striped 10-bit lossy cold-start first paints
+    /// (`KeyframeCodec.webpLossy10Striped = 5`, §3.4, §3.7, §3.8).
+    /// Only the viewer's bit matters: older 10-bit Viewers omit it and receive
+    /// `LZ4`/`LZBITMAP` tiles without 10-bit lossy first paint.
+    public static let webpl10: UInt32 = 1 << 25
 }
 
 /// Active session pixel format and color space (§3.2, §3.8).

@@ -517,5 +517,135 @@ struct MetalVP8LTileEncoderTests {
             }
         }
     }
+
+    /// Verifies Metal GPU `PixelInputFormat.rgb10a2` MSB8 VP8L encoding (both tight and zero-copy
+    /// strided) paired with CPU `RustWebP.extractRGB10A2LSB6` decodes bit-exact to original 10-bit
+    /// `'l10r'` pixels via `RustWebPDecoder` and validates RFC 9649 MSB8 parity against Apple `ImageIO`.
+    @Test func metalVP8LRGB10A2BitExactParityTightAndStrided() throws {
+        let encoder = try #require(MetalVP8LTileEncoder(initialCapacity: 16))
+        let decoder = RustWebPDecoder()
+        let tileW = 64, tileH = 64
+        let tileCount = 6
+
+        func pack10(_ r: UInt32, _ g: UInt32, _ b: UInt32, _ a: UInt32 = 3) -> UInt32 {
+            (((a & 3) << 30) | ((r & 0x3FF) << 20) | ((g & 0x3FF) << 10) | (b & 0x3FF)).littleEndian
+        }
+
+        // Build 6 diverse 64×64 RGB10A2 tiles: solid opaque, solid alpha=0, SDR msbTop2,
+        // PQ const-LSB, true-10bit smooth gradient, and varying 2-bit alpha palette.
+        var tight = [UInt8](repeating: 0, count: tileCount * 64 * 64 * 4)
+        var rng = XorShift64(state: 0x10B1_7E57_4242_9999)
+        tight.withUnsafeMutableBytes { raw in
+            let w = raw.bindMemory(to: UInt32.self)
+            for t in 0..<tileCount {
+                let base = t * 4096
+                for y in 0..<64 {
+                    for x in 0..<64 {
+                        let px: UInt32
+                        switch t {
+                        case 0: // solid opaque PQ SDR white (594)
+                            px = pack10(594, 594, 594, 3)
+                        case 1: // solid non-opaque alpha=0 with non-zero 10-bit RGB
+                            px = pack10(769, 513, 257, 0)
+                        case 2: // 8-bit SDR promoted to 10-bit (msbTop2)
+                            let r8 = UInt32((x * 4) & 0xFF), g8 = UInt32((y * 4) & 0xFF), b8 = UInt32(((x + y) * 2) & 0xFF)
+                            px = pack10((r8 << 2) | (r8 >> 6), (g8 << 2) | (g8 >> 6), (b8 << 2) | (b8 >> 6), 3)
+                        case 3: // constant non-top2 LSB (1, 2, 3)
+                            let r8 = UInt32((x * 3 + 5) & 0xFF), g8 = UInt32((y * 3 + 7) & 0xFF), b8 = UInt32(((x ^ y) * 2 + 1) & 0xFF)
+                            px = pack10((r8 << 2) | 1, (g8 << 2) | 2, (b8 << 2) | 3, 3)
+                        case 4: // smooth true-10bit HDR gradient with 2-bit sub-LSB variation
+                            let r = UInt32((x * 15 + y + Int(rng.next() & 3)) & 0x3FF)
+                            let g = UInt32((y * 15 + x + Int(rng.next() & 3)) & 0x3FF)
+                            let b = UInt32(((x + y) * 7 + Int(rng.next() & 3)) & 0x3FF)
+                            px = pack10(r, g, b, 3)
+                        default: // 4-level alpha + 16-color UI palette
+                            let idx = UInt32(((x / 8) + (y / 8) * 3) & 15)
+                            px = pack10(idx * 63 + 1, (15 - idx) * 61 + 2, idx * 59 + 3, UInt32((x + y) & 3))
+                        }
+                        w[base + y * 64 + x] = px
+                    }
+                }
+            }
+        }
+
+        // 1. Tight batch encode + RustWebPDecoder 10-bit bit-exact decode + ImageIO MSB8 check.
+        let batch = try #require(tight.withUnsafeBytes {
+            encoder.encodeBatchTight(tiles: $0, count: tileCount, pixelFormat: .rgb10a2)
+        })
+        var lsbBuf = [UInt8](repeating: 0, count: (4096 * 6 + 7) / 8)
+        var dec10 = [UInt8](repeating: 0, count: 16384)
+        var decMSB = [UInt8](repeating: 0, count: 16384)
+        for i in 0..<tileCount {
+            let msbPayload = try #require(batch.payload(at: i), "10-bit tile \(i) should compress")
+            let tileSlice = Array(tight[(i * 16384)..<((i + 1) * 16384)])
+            let lsbInfo = try #require(tileSlice.withUnsafeBytes { src in
+                lsbBuf.withUnsafeMutableBytes { dst in
+                    RustWebP.extractRGB10A2LSB6(src: src, pixelCount: 4096, lsbDst: dst)
+                }
+            })
+            if i == 2 { #expect(lsbInfo.lsbMode == 4) }
+            if i == 3 { #expect(lsbInfo.lsbMode == 0 && lsbInfo.meta == ((1 << 4) | (2 << 2) | 3)) }
+
+            var constByte = UInt8(truncatingIfNeeded: lsbInfo.meta)
+            let dn: Int = dec10.withUnsafeMutableBytes { out in
+                switch lsbInfo.lsbMode {
+                case 4:
+                    return decoder.decodeLosslessRGB10A2(
+                        msb: msbPayload, lsbMode: 4, lsb: UnsafeRawBufferPointer(start: nil, count: 0),
+                        width: tileW, height: tileH, dst: out)
+                case 0:
+                    return withUnsafeBytes(of: &constByte) { cb in
+                        decoder.decodeLosslessRGB10A2(msb: msbPayload, lsbMode: 0, lsb: cb,
+                                                      width: tileW, height: tileH, dst: out)
+                    }
+                default:
+                    return lsbBuf.withUnsafeBytes { lb in
+                        decoder.decodeLosslessRGB10A2(
+                            msb: msbPayload, lsbMode: 1,
+                            lsb: UnsafeRawBufferPointer(rebasing: lb[0..<lsbInfo.meta]),
+                            width: tileW, height: tileH, dst: out)
+                    }
+                }
+            }
+            #expect(dn == 16384, "10-bit tile \(i) decode length")
+            #expect(dec10 == tileSlice, "10-bit tile \(i) must round-trip bit-exact")
+
+            // Apple ImageIO parity on opaque MSB8 tiles (tiles 0, 2, 3, 4 have A8 == 0xFF).
+            if i != 1 && i != 5 {
+                let mn = decMSB.withUnsafeMutableBytes {
+                    decoder.decodeLossless(src: msbPayload, width: tileW, height: tileH, dst: $0)
+                }
+                #expect(mn == 16384)
+                let io = try #require(Self.imageIODecodeBGRA(Array(msbPayload), width: tileW, height: tileH))
+                #expect(io == decMSB, "Apple ImageIO MSB8 parity mismatch on 10-bit tile \(i)")
+            }
+        }
+
+        // 2. Strided zero-copy page-aligned frame encode matches tight encode byte-for-byte.
+        let frameW = tileCount * 64, frameH = 64
+        let frameBytes = frameW * frameH * 4
+        let alignedLen = (frameBytes + 16_383) & ~16_383
+        let pageBuf = UnsafeMutableRawBufferPointer.allocate(byteCount: alignedLen, alignment: 16_384)
+        defer { pageBuf.deallocate() }
+        pageBuf.initializeMemory(as: UInt8.self, repeating: 0)
+        tight.withUnsafeBytes { src in
+            for t in 0..<tileCount {
+                for row in 0..<64 {
+                    pageBuf.baseAddress!.advanced(by: (row * frameW + t * 64) * 4)
+                        .copyMemory(from: src.baseAddress!.advanced(by: t * 16384 + row * 256), byteCount: 256)
+                }
+            }
+        }
+        let coords = (0..<tileCount).map { (x: $0 * 64, y: 0) }
+        let stridedBatch = try #require(coords.withUnsafeBufferPointer { xy in
+            encoder.encodeBatchStrided(frame: UnsafeRawBufferPointer(pageBuf),
+                                       bytesPerRow: frameW * 4, tileXY: xy, pixelFormat: .rgb10a2)
+        })
+        for i in 0..<tileCount {
+            let a = try #require(batch.payload(at: i))
+            let b = try #require(stridedBatch.payload(at: i))
+            #expect(Array(a) == Array(b), "Strided RGB10A2 Metal output must match tight output on tile \(i)")
+        }
+    }
 }
 #endif

@@ -1,6 +1,7 @@
 import CoreGraphics
 import CoreVideo
 import Foundation
+import GlassActCodec
 import GlassActSync
 import GlassActTestSupport
 import GlassActTransport
@@ -266,7 +267,8 @@ import VideoToolbox
         #expect(h.canvasMatchesFrame())
 
         if mode.is10Bit {
-            #expect(h.host.stats.webpProbes == 0, "VP8L probes must be skipped in 10-bit mode")
+            #expect(h.host.webpl10Negotiated, "10-bit mode with capable Viewer must negotiate WireCaps.webpl10")
+            #expect(h.host.stats.webpProbes > 0, "10-bit mode must probe 8+2 bit-split VP8L")
         }
     }
 
@@ -328,6 +330,7 @@ import VideoToolbox
         )
         host10.handleControl(Data(ok10.encoded()), nowUS: 1_000)
         #expect(!host10.lossyTilesNegotiated)
+        #expect(!host10.webpl10Negotiated)
         let f10 = Self.make10BitFrame(width: 128, height: 128, variant: 3)
         f10.withUnsafeBytes {
             host10.encodeTick(frame: $0, bytesPerRow: 128 * 4, dirtyRects: nil,
@@ -338,13 +341,16 @@ import VideoToolbox
         for chunk in cap10.sentVideo { vDeframer.append(chunk) }
         while let event = vDeframer.next() {
             if case let .message(.keyframe(_, _, _, _, _, codec, _)) = event {
-                #expect(codec != KeyframeCodec.webpLossyStriped, "10-bit cold start must not emit lossy WebP first paint")
+                #expect(codec != KeyframeCodec.webpLossyStriped
+                        && codec != KeyframeCodec.webpLossy10Striped
+                        && codec != KeyframeCodec.webpl10Striped,
+                        "legacy 10-bit cold start without webpl10 cap must not emit 10-bit WebP keyframes")
             }
         }
         for d in cap10.sentDatagrams {
             _ = d.withUnsafeBytes { raw in
                 Datagram.parse(raw) { _, rec in
-                    #expect(rec.opcode != Opcode.webpl && rec.opcode != Opcode.webp)
+                    #expect(rec.opcode != Opcode.webpl && rec.opcode != Opcode.webp && rec.opcode != Opcode.webpl10)
                 }
             }
         }
@@ -907,5 +913,463 @@ import VideoToolbox
         }
         #expect(okOdd)
         #expect(odst.allSatisfy { ($0 >> 30) == 3 })
+    }
+
+    // MARK: - 10-bit 8+2 bit-split VP8L (Opcode.webpl10 & Keyframes)
+
+    /// Builds a diverse 10-bit RGB10A2 canvas (`width × height`) exercising:
+    /// - `msbTop2` (`lsbMode = 4`, 0 B): 8-bit-origin SDR pixels `(c8 << 2) | (c8 >> 6)`;
+    /// - `const` (`lsbMode = 0`, 1 B): uniform non-msbTop2 6-bit LSB + varying 2-bit alpha (`0...3`);
+    /// - `packed6` (`packed6Raw`/`packed6LZ4`/`packed6LZBITMAP`): true 10-bit gradients + varying 2-bit alpha
+    ///   including `alpha == 0` with non-zero RGB (`exact = 1`).
+    private static func makeDiverse10BitCanvas(width: Int, height: Int, variant: Int = 0) -> [UInt8] {
+        var bytes = [UInt8](repeating: 0, count: width * height * 4)
+        bytes.withUnsafeMutableBytes { raw in
+            let words = raw.bindMemory(to: UInt32.self)
+            for y in 0..<height {
+                for x in 0..<width {
+                    let tc = x / TileGrid.tileSize
+                    let tr = y / TileGrid.tileSize
+                    let word: UInt32
+                    switch (tc + tr) % 3 {
+                    case 0:
+                        // 8-bit-origin SDR (`msbTop2`, 0 LSB bytes) with smooth 2D gradient.
+                        let r8 = UInt32((x * 3 + y + variant * 11) & 0xFF)
+                        let g8 = UInt32((y * 4 + x + variant * 7) & 0xFF)
+                        let b8 = UInt32(((x + y) * 2 + variant * 5) & 0xFF)
+                        let r10 = (r8 << 2) | (r8 >> 6)
+                        let g10 = (g8 << 2) | (g8 >> 6)
+                        let b10 = (b8 << 2) | (b8 >> 6)
+                        let a2: UInt32 = (x == y) ? 0 : 3 // includes alpha == 0 with non-zero RGB
+                        word = packRGB10A2(r: r10, g: g10, b: b10, a: a2)
+                    case 1:
+                        // Constant non-msbTop2 6-bit LSB (`const`, 1 LSB byte) + varying 2-bit alpha.
+                        let r8 = UInt32((x * 4 + variant * 13) & 0xFF)
+                        let g8 = UInt32((y * 3 + variant * 19) & 0xFF)
+                        let b8 = UInt32(((x ^ y) * 2 + variant * 3) & 0xFF)
+                        let r10 = (r8 << 2) | 1
+                        let g10 = (g8 << 2) | 2
+                        let b10 = (b8 << 2) | 3
+                        let a2 = UInt32((x / 8 + y / 8 + variant) & 3)
+                        word = packRGB10A2(r: r10, g: g10, b: b10, a: a2)
+                    default:
+                        // True 10-bit gradient with structured varying 6-bit LSBs (`packed6*`) + varying alpha.
+                        let r10 = UInt32((x * 13 + y * 5 + variant * 23) & 0x3FF)
+                        let g10 = UInt32((y * 11 + x * 3 + variant * 17) & 0x3FF)
+                        let b10 = UInt32(((x + y) * 7 + variant * 29) & 0x3FF)
+                        let a2 = UInt32((x / 4 + y / 4) & 3)
+                        word = packRGB10A2(r: r10, g: g10, b: b10, a: a2)
+                    }
+                    words[y * width + x] = word.littleEndian
+                }
+            }
+        }
+        return bytes
+    }
+
+    @Test(arguments: [ColorMode.p3_10, ColorMode.p3HDR10])
+    func webpl10FullPartialEdgeCacheDeltaModesVaryingAlphaAndAllLSBModesUnderLoss(mode: ColorMode) throws {
+        // Odd dimensions: 220×150 -> 4×3 = 12 tiles (6 full 64×64 + 6 partial right/bottom edge tiles).
+        let width = 220, height = 150
+
+        // 1. Inspect emitted wire payloads from a standalone running 10-bit HostEngine to confirm
+        //    Opcode.webpl10, CACHE STORE_APPLY/REF, DELTA modes 0/1, and all LSB modes appear on the wire.
+        let (host, cap) = makeRunningHost(width: width, height: height, keyframes: false, deltas: true,
+                                          colorMode: mode, webpl10: true)
+        #expect(host.webpl10Negotiated)
+        var now: UInt64 = 10_000
+        func encodeAndAck(_ bytes: [UInt8], dirtyRects: [DirtyRect]? = nil) -> [Data] {
+            let start = cap.sentDatagrams.count
+            bytes.withUnsafeBytes { raw in
+                host.encodeTick(frame: raw, bytesPerRow: width * 4, dirtyRects: dirtyRects,
+                                captureTimestampUS: now, nowUS: now)
+            }
+            let sent = Array(cap.sentDatagrams[start...])
+            for ack in fullAcks(for: sent) {
+                host.handleControl(ack, nowUS: now + 2_000)
+            }
+            now += 50_000
+            return sent
+        }
+
+        let frame1 = Self.makeDiverse10BitCanvas(width: width, height: height, variant: 1)
+        let d1 = encodeAndAck(frame1)
+        var seenTopWebPL10 = false
+        var seenCacheStoreWebPL10 = false
+        var seenLSBModes = Set<UInt8>()
+        for d in d1 {
+            _ = d.withUnsafeBytes { raw in
+                Datagram.parse(raw) { _, rec in
+                    guard rec.fragIdx == 0 && rec.fragCnt == 1 else { return }
+                    if rec.opcode == Opcode.webpl10 {
+                        seenTopWebPL10 = true
+                        if let p = WebPL10Payload.parse(rec.payload) { seenLSBModes.insert(p.lsbMode) }
+                    } else if rec.opcode == Opcode.cache,
+                              case let .storeApply(_, inner, payload)? = CachePayload.parse(rec.payload),
+                              inner == Opcode.webpl10 {
+                        seenCacheStoreWebPL10 = true
+                        if let p = WebPL10Payload.parse(payload) { seenLSBModes.insert(p.lsbMode) }
+                    }
+                }
+            }
+        }
+        #expect(seenTopWebPL10, "\(mode): expected top-level Opcode.webpl10 on partial edge tiles")
+        #expect(seenCacheStoreWebPL10, "\(mode): expected CACHE STORE_APPLY with inner Opcode.webpl10 on full tiles")
+        #expect(seenLSBModes.contains(WebPL10LSBMode.msbTop2), "\(mode): expected msbTop2 LSB mode, got \(seenLSBModes)")
+        #expect(seenLSBModes.contains(WebPL10LSBMode.const), "\(mode): expected const LSB mode, got \(seenLSBModes)")
+        let packedModes: Set<UInt8> = [WebPL10LSBMode.packed6Raw, WebPL10LSBMode.packed6LZ4, WebPL10LSBMode.packed6LZBITMAP]
+        #expect(!seenLSBModes.isDisjoint(with: packedModes), "\(mode): expected packed6* LSB mode, got \(seenLSBModes)")
+
+        // Sub-rect edit inside tile 0 -> DELTA mode 1 (with inner Opcode.webpl10 on 24×24 smooth patch).
+        var frame2 = frame1
+        frame2.withUnsafeMutableBytes { raw in
+            let words = raw.bindMemory(to: UInt32.self)
+            for y in 16..<40 {
+                for x in 16..<40 {
+                    let r8 = UInt32((x * 7 + y * 3) & 0xFF)
+                    let g8 = UInt32((y * 5 + x * 2) & 0xFF)
+                    let b8 = UInt32(((x + y) * 4) & 0xFF)
+                    words[y * width + x] = Self.packRGB10A2(
+                        r: (r8 << 2) | (r8 >> 6), g: (g8 << 2) | (g8 >> 6), b: (b8 << 2) | (b8 >> 6),
+                        a: UInt32((x + y) & 3)
+                    ).littleEndian
+                }
+            }
+        }
+        let d2 = encodeAndAck(frame2, dirtyRects: [DirtyRect(x: 16, y: 16, width: 24, height: 24)])
+        var seenDeltaSubRect = false
+        for d in d2 {
+            _ = d.withUnsafeBytes { raw in
+                Datagram.parse(raw) { _, rec in
+                    if rec.opcode == Opcode.delta,
+                       let delta = DeltaPayload.parse(rec.payload, tileWidth: 64, tileHeight: 64),
+                       delta.mode == 1 {
+                        seenDeltaSubRect = true
+                    }
+                }
+            }
+        }
+        #expect(seenDeltaSubRect, "\(mode): expected DELTA mode 1 on 24×24 sub-rect edit")
+
+        // Verify ViewerEngine explicitly decodes BOTH DELTA mode 0 (whole-tile XOR) and DELTA mode 1
+        // (sub-rect) with inner `Opcode.webpl10` bit-exact, including varying 2-bit alpha.
+        let (vDelta, _) = makeRunningViewer(width: 128, height: 64, colorMode: mode)
+        let baseTile = Self.makeDiverse10BitCanvas(width: 64, height: 64, variant: 3)
+        let baseHash = baseTile.withUnsafeBytes { XXH64.hash($0) }
+        vDelta.handleDatagram(makeDatagram(seq: 1, records: [(0, baseTile), (1, baseTile)]), nowUS: 1_000)
+
+        let webpEnc = RustWebPEncoder()
+        let lz4 = LZ4Codec()
+        let msbScratch = UnsafeMutableRawBufferPointer.allocate(byteCount: 64 * 64 * 4, alignment: 64)
+        let lsbRaw = UnsafeMutableRawBufferPointer.allocate(byteCount: WebPL10Codec.fullTileLsbBytes, alignment: 64)
+        let lsbLz4 = UnsafeMutableRawBufferPointer.allocate(byteCount: WebPL10Codec.fullTileLsbBytes, alignment: 64)
+        let lsbBm = UnsafeMutableRawBufferPointer.allocate(byteCount: WebPL10Codec.fullTileLsbBytes, alignment: 64)
+        let encodedInner = UnsafeMutableRawBufferPointer.allocate(byteCount: 64 * 64 * 4, alignment: 64)
+        defer {
+            msbScratch.deallocate(); lsbRaw.deallocate(); lsbLz4.deallocate()
+            lsbBm.deallocate(); encodedInner.deallocate()
+        }
+
+        // DELTA mode 0 (whole-tile XOR) with inner Opcode.webpl10 on tile 0.
+        var target0 = baseTile
+        target0.withUnsafeMutableBytes { raw in
+            let w = raw.bindMemory(to: UInt32.self)
+            for (px, py) in [(2, 2), (61, 3), (4, 60), (59, 58), (31, 32)] {
+                w[py * 64 + px] = Self.packRGB10A2(r: 901, g: 317, b: 615, a: UInt32(px & 3)).littleEndian
+            }
+        }
+        var xorTile = [UInt8](repeating: 0, count: 64 * 64 * 4)
+        for i in 0..<xorTile.count { xorTile[i] = baseTile[i] ^ target0[i] }
+        let xorLen = xorTile.withUnsafeBytes { src in
+            WebPL10Codec.encode(
+                src: src, width: 64, height: 64, effort: 1, tryBitmap: true,
+                webp: webpEnc, lz4: lz4,
+                msbScratch: msbScratch, lsbRawScratch: lsbRaw, lsbLz4Scratch: lsbLz4, lsbBmScratch: lsbBm,
+                into: encodedInner, maxTotal: 64 * 64 * 4 - 1
+            )
+        }
+        try #require(xorLen > 0)
+        var d0Hdr = [UInt8](repeating: 0, count: DeltaPayload.subRectHeaderBytes)
+        let d0HdrLen = d0Hdr.withUnsafeMutableBytes {
+            DeltaPayload.writeHeader(baseHash: baseHash, subRect: nil, innerOpcode: Opcode.webpl10, into: $0)
+        }
+        let d0Payload = Array(d0Hdr.prefix(d0HdrLen)) + Array(encodedInner[0..<xorLen])
+        vDelta.handleDatagram(makeDatagram(seq: 2, records: [(0, d0Payload)], opcode: Opcode.delta), nowUS: 2_000)
+        #expect(canvasTile(vDelta, 0) == target0, "\(mode): DELTA mode 0 + Opcode.webpl10 must match bit-exact")
+
+        // DELTA mode 1 (sub-rect) with inner Opcode.webpl10 on tile 1.
+        var target1 = baseTile
+        var subPixels = [UInt8](repeating: 0, count: 20 * 16 * 4)
+        subPixels.withUnsafeMutableBytes { raw in
+            let sw = raw.bindMemory(to: UInt32.self)
+            for sy in 0..<16 {
+                for sx in 0..<20 {
+                    sw[sy * 20 + sx] = Self.packRGB10A2(
+                        r: UInt32((sx * 41 + sy * 17) & 0x3FF),
+                        g: UInt32((sy * 53 + sx * 9) & 0x3FF),
+                        b: UInt32((sx * 19 + sy * 23) & 0x3FF),
+                        a: UInt32((sx + sy) & 3)
+                    ).littleEndian
+                }
+            }
+        }
+        for sy in 0..<16 {
+            let dstOff = ((10 + sy) * 64 + 12) * 4
+            target1.replaceSubrange(dstOff..<(dstOff + 20 * 4), with: subPixels[(sy * 20 * 4)..<((sy + 1) * 20 * 4)])
+        }
+        let subLen = subPixels.withUnsafeBytes { src in
+            WebPL10Codec.encode(
+                src: src, width: 20, height: 16, effort: 2, tryBitmap: true,
+                webp: webpEnc, lz4: lz4,
+                msbScratch: msbScratch, lsbRawScratch: lsbRaw, lsbLz4Scratch: lsbLz4, lsbBmScratch: lsbBm,
+                into: encodedInner, maxTotal: subPixels.count - 1
+            )
+        }
+        try #require(subLen > 0)
+        var d1Hdr = [UInt8](repeating: 0, count: DeltaPayload.subRectHeaderBytes)
+        let d1HdrLen = d1Hdr.withUnsafeMutableBytes {
+            DeltaPayload.writeHeader(baseHash: baseHash, subRect: (x: 12, y: 10, width: 20, height: 16),
+                                     innerOpcode: Opcode.webpl10, into: $0)
+        }
+        let d1Payload = Array(d1Hdr.prefix(d1HdrLen)) + Array(encodedInner[0..<subLen])
+        vDelta.handleDatagram(makeDatagram(seq: 3, records: [(1, d1Payload)], opcode: Opcode.delta), nowUS: 3_000)
+        #expect(canvasTile(vDelta, 1) == target1, "\(mode): DELTA mode 1 + Opcode.webpl10 must match bit-exact")
+
+        // 2. Full-loop seeded-loss convergence (INV-8) across all LSB modes, edge tiles, DELTA, and CACHE REF.
+        var faults = FaultConfig()
+        faults.dropPermille = 50
+        faults.dupPermille = 10
+        faults.reorderPermille = 100
+        faults.latencyMinUS = 20_000
+        faults.latencyMaxUS = 80_000
+        faults.seed = 2026_12_14
+        let h = Harness(width: width, height: height, faults: faults, colorMode: mode, fastLink: true)
+        h.host.coldStartKeyframes = false
+        #expect(h.host.webpl10Negotiated)
+
+        h.frame.bytes = frame1
+        h.encodeFrame()
+        #expect(h.settle(), "\(mode): initial diverse 10-bit frame failed to converge under loss")
+        #expect(h.canvasMatchesFrame())
+
+        h.frame.bytes = frame2
+        h.encodeFrame(dirtyRects: [DirtyRect(x: 16, y: 16, width: 24, height: 24)])
+        #expect(h.settle(), "\(mode): sub-rect DELTA frame failed to converge under loss")
+        #expect(h.canvasMatchesFrame())
+
+        // Sparse scattered edits across full and partial edge tiles.
+        var frame3 = frame2
+        frame3.withUnsafeMutableBytes { raw in
+            let words = raw.bindMemory(to: UInt32.self)
+            for (px, py) in [(66, 4), (125, 60), (200, 10), (218, 148), (10, 140)] {
+                words[py * width + px] = Self.packRGB10A2(r: 1021, g: 513, b: 17, a: UInt32(px & 3)).littleEndian
+            }
+        }
+        h.frame.bytes = frame3
+        h.encodeFrame()
+        #expect(h.settle(), "\(mode): sparse edit frame failed to converge under loss")
+        #expect(h.canvasMatchesFrame())
+
+        // Revert back to frame1 (exercises CACHE REF hits on stored webpl10 tiles).
+        h.frame.bytes = frame1
+        h.encodeFrame()
+        #expect(h.settle(), "\(mode): cache-revert frame failed to converge under loss")
+        #expect(h.canvasMatchesFrame())
+    }
+
+    @Test func webpl10LegacyTenBitFallbackAndOpcodeColorModeGating() throws {
+        // Viewer with `advertiseWebPL10 = false` simulates a released 10-bit Viewer:
+        // Host must skip webpl10 probes and keyframes, yet still converge bit-exact under loss.
+        var faults = FaultConfig()
+        faults.dropPermille = 50
+        faults.dupPermille = 10
+        faults.reorderPermille = 100
+        faults.latencyMinUS = 20_000
+        faults.latencyMaxUS = 80_000
+        faults.seed = 2026_12_15
+        let h = Harness(width: 220, height: 150, faults: faults, colorMode: .p3HDR10,
+                        advertiseWebPL10: false, fastLink: true)
+        #expect(h.viewer.colorMode == .p3HDR10)
+        #expect(!h.host.webpl10Negotiated)
+
+        h.frame.bytes = Self.makeDiverse10BitCanvas(width: 220, height: 150, variant: 2)
+        h.encodeFrame()
+        #expect(h.settle())
+        #expect(h.canvasMatchesFrame())
+        #expect(h.host.stats.webpProbes == 0)
+        #expect(h.host.stats.keyframesSent == 0)
+        #expect(h.host.stats.lossyFirstPaintsSent == 0)
+
+        // Viewer color-mode opcode gating:
+        // - 8-bit Viewer rejects Opcode.webpl10 cleanly without touching the canvas.
+        // - 10-bit Viewer rejects Opcode.webpl and Opcode.webp cleanly without touching the canvas.
+        let tile = Self.makeDiverse10BitCanvas(width: 64, height: 64, variant: 1)
+        let enc = RustWebPEncoder()
+        let lz4 = LZ4Codec()
+        let msbScratch = UnsafeMutableRawBufferPointer.allocate(byteCount: 64 * 64 * 4, alignment: 64)
+        let lsbRaw = UnsafeMutableRawBufferPointer.allocate(byteCount: WebPL10Codec.fullTileLsbBytes, alignment: 64)
+        let lsbLz4 = UnsafeMutableRawBufferPointer.allocate(byteCount: WebPL10Codec.fullTileLsbBytes, alignment: 64)
+        let out = UnsafeMutableRawBufferPointer.allocate(byteCount: 64 * 64 * 4, alignment: 64)
+        defer { msbScratch.deallocate(); lsbRaw.deallocate(); lsbLz4.deallocate(); out.deallocate() }
+
+        let w10Len = tile.withUnsafeBytes { src in
+            WebPL10Codec.encode(
+                src: src, width: 64, height: 64, effort: 2, tryBitmap: false,
+                webp: enc, lz4: lz4,
+                msbScratch: msbScratch, lsbRawScratch: lsbRaw, lsbLz4Scratch: lsbLz4, lsbBmScratch: nil,
+                into: out, maxTotal: 64 * 64 * 4 - 1
+            )
+        }
+        try #require(w10Len > 0)
+        let w10Payload = Array(out[0..<w10Len])
+
+        let (v8, _) = makeRunningViewer(width: 64, height: 64, colorMode: .p3_8)
+        v8.handleDatagram(makeDatagram(seq: 1, records: [(0, w10Payload)], opcode: Opcode.webpl10), nowUS: 1_000)
+        #expect(v8.stats.recordsApplied == 0, "8-bit Viewer must reject Opcode.webpl10")
+        #expect(canvasTile(v8, 0) == [UInt8](repeating: 0, count: 64 * 64 * 4))
+
+        let w8Len = tile.withUnsafeBytes { src in
+            enc.encodeLossless(src: src, width: 64, height: 64, effort: 2, dst: out)
+        }
+        try #require(w8Len > 0)
+        let w8Payload = Array(out[0..<w8Len])
+        let lossyLen = tile.withUnsafeBytes { src in
+            enc.encodeLossyFast(src: src, width: 64, height: 64, quality: 70, dst: out)
+        }
+        try #require(lossyLen > 0)
+        let lossyPayload = Array(out[0..<lossyLen])
+
+        let (v10, _) = makeRunningViewer(width: 64, height: 64, colorMode: .p3HDR10)
+        v10.handleDatagram(makeDatagram(seq: 1, records: [(0, lossyPayload)], opcode: Opcode.webp), nowUS: 1_000)
+        #expect(v10.stats.recordsApplied == 0, "10-bit Viewer must reject 8-bit lossy Opcode.webp")
+        #expect(canvasTile(v10, 0) == [UInt8](repeating: 0, count: 64 * 64 * 4))
+        // Lossless exact=1 Opcode.webpl remains byte-exact on 32-bit words in 10-bit mode too.
+        v10.handleDatagram(makeDatagram(seq: 2, records: [(0, w8Payload)], opcode: Opcode.webpl), nowUS: 2_000)
+        #expect(v10.stats.recordsApplied == 1)
+        #expect(canvasTile(v10, 0) == tile)
+    }
+
+    @Test(arguments: [ColorMode.p3_10, ColorMode.p3HDR10])
+    func tenBitKeyframesColdStartLWWAndColorGating(mode: ColorMode) throws {
+        let width = 320, height = 256
+        let canvas = Self.makeDiverse10BitCanvas(width: width, height: height, variant: 4)
+
+        // 1. Inspect emitted video messages on cold start: lossy first paint (codec 5) then lossless (codec 4).
+        let (capHost, cap) = makeRunningHost(width: width, height: height, keyframes: true, deltas: true,
+                                             colorMode: mode, webpl10: true)
+        canvas.withUnsafeBytes { raw in
+            capHost.encodeTick(frame: raw, bytesPerRow: width * 4, dirtyRects: nil,
+                               captureTimestampUS: 10_000, nowUS: 10_000)
+        }
+        var deframer = VideoDeframer()
+        for chunk in cap.sentVideo { deframer.append(chunk) }
+        var kfCodecs: [UInt8] = []
+        while let ev = deframer.next() {
+            if case let .message(.keyframe(_, _, _, _, _, codec, _)) = ev { kfCodecs.append(codec) }
+        }
+        #expect(kfCodecs == [KeyframeCodec.webpLossy10Striped, KeyframeCodec.webpl10Striped],
+                "\(mode): expected lossy10 (5) followed by webpl10 (4), got \(kfCodecs)")
+
+        // 2. Full-loop cold start with keyframes converges bit-exact and seeds Host shadow.
+        let h = Harness(width: width, height: height, colorMode: mode, fastLink: true)
+        h.frame.bytes = canvas
+        h.encodeFrame()
+        h.run(untilUS: h.now + 300_000)
+        #expect(h.host.stats.lossyFirstPaintsSent == 1)
+        #expect(h.viewer.stats.lossyPaintsApplied == 1)
+        #expect(h.host.stats.keyframesSent == 1)
+        #expect(h.viewer.stats.keyframesApplied == 1)
+        #expect(!h.host.keyframeInFlight)
+        #expect(h.settle())
+        #expect(h.canvasMatchesFrame())
+
+        // Incremental 1-tile edit sends only 1 tile (proving 10-bit keyframe promoted shadow/ACKed state).
+        let tilesBefore = h.host.stats.tilesSent
+        h.frame.bytes.withUnsafeMutableBytes { raw in
+            let w = raw.bindMemory(to: UInt32.self)
+            for y in 0..<64 {
+                for x in 0..<64 {
+                    w[y * width + x] = Self.packRGB10A2(r: 811, g: 411, b: 211, a: 2).littleEndian
+                }
+            }
+        }
+        h.encodeFrame()
+        h.run(untilUS: h.now + 200_000)
+        #expect(h.host.stats.tilesSent - tilesBefore == 1, "\(mode): 10-bit keyframe must promote Host shadow")
+        #expect(h.settle())
+        #expect(h.canvasMatchesFrame())
+
+        // 3. Direct LWW, ACK, and color-gating on ViewerEngine & KeyframeApplier (`128 × 64`, 2 tiles).
+        let (encHost, _) = makeRunningHost(width: 128, height: 64, colorMode: mode, webpl10: true)
+        let kfImg = Self.makeDiverse10BitCanvas(width: 128, height: 64, variant: 7)
+        let kfOut = UnsafeMutableRawBufferPointer.allocate(byteCount: 128 * 64 * 4 * 2, alignment: 64)
+        defer { kfOut.deallocate() }
+        let losslessStripes = try #require(kfImg.withUnsafeBytes {
+            encHost.encodeStripes10Bit(pixels: $0, width: 128, height: 64, into: kfOut)
+        })
+        let lossyStripes = try #require(kfImg.withUnsafeBytes {
+            encHost.encodeLossy10Stripes(pixels: $0, width: 128, height: 64, into: kfOut, quality: 90)
+        })
+
+        // 3a. Lossless webpl10Striped (4): LWW skips tile 0 (newer seq 10), applies tile 1 bit-exact, ACKs seq 5.
+        let (v10, v10Cap) = makeRunningViewer(width: 128, height: 64, colorMode: mode)
+        let newerTile0 = Self.makeDiverse10BitCanvas(width: 64, height: 64, variant: 9)
+        v10.handleDatagram(makeDatagram(seq: 10, records: [(0, newerTile0)]), nowUS: 1_000)
+        let kf4 = VideoMessage.keyframe(seq: 5, x: 0, y: 0, width: 128, height: 64,
+                                        codec: KeyframeCodec.webpl10Striped, stripes: losslessStripes)
+        v10.handleVideo(Data(kf4.encoded()), nowUS: 2_000)
+        #expect(v10.stats.keyframesApplied == 1)
+        #expect(canvasTile(v10, 0) == newerTile0, "tile 0: newer record must beat webpl10Striped")
+        var expectTile1 = [UInt8]()
+        for r in 0..<64 { expectTile1 += kfImg[(r * 128 * 4 + 64 * 4)..<((r + 1) * 128 * 4)] }
+        #expect(canvasTile(v10, 1) == expectTile1, "tile 1: webpl10Striped must apply bit-exact")
+        let acks4 = controlMessages(v10Cap.sentControl).filter {
+            if case .keyframeAck(seq: 5) = $0 { return true } else { return false }
+        }
+        #expect(acks4.count == 1)
+
+        // 3b. Lossy webpLossy10Striped (5): LWW skips tile 0 (seq 10), blits tile 1 transiently (no ACK, no tileSeq advance),
+        //     and a lossless record with seq 6 (> 0, < 10) overwrites tile 1 cleanly.
+        let (vLossy, vLossyCap) = makeRunningViewer(width: 128, height: 64, colorMode: mode)
+        vLossy.handleDatagram(makeDatagram(seq: 10, records: [(0, newerTile0)]), nowUS: 1_000)
+        let kf5 = VideoMessage.keyframe(seq: 5, x: 0, y: 0, width: 128, height: 64,
+                                        codec: KeyframeCodec.webpLossy10Striped, stripes: lossyStripes)
+        vLossy.handleVideo(Data(kf5.encoded()), nowUS: 2_000)
+        #expect(vLossy.stats.lossyPaintsApplied == 1)
+        #expect(canvasTile(vLossy, 0) == newerTile0, "tile 0: newer record must survive lossy10 paint")
+        #expect(canvasTile(vLossy, 1) != [UInt8](repeating: 0, count: 64 * 64 * 4), "tile 1: lossy10 must paint pixels")
+        let acks5 = controlMessages(vLossyCap.sentControl).filter {
+            if case .keyframeAck = $0 { return true } else { return false }
+        }
+        #expect(acks5.isEmpty, "lossy10 paint must never send KEYFRAME_ACK")
+        // Overwrite tile 1 with seq = 4 (older than lossy stamp 5!) to prove tileSeq stayed 0.
+        vLossy.handleDatagram(makeDatagram(seq: 4, records: [(1, expectTile1)]), nowUS: 3_000)
+        #expect(canvasTile(vLossy, 1) == expectTile1, "lossy10 paint must not advance tileSeq")
+
+        // 3c. Color-mode gating in KeyframeApplier:
+        //     codecs 4 & 5 drop in 8-bit modes; codec 3 drops in 10-bit modes.
+        let grid = TileGrid(width: 128, height: 64)
+        let buf = UnsafeMutableRawBufferPointer.allocate(byteCount: 128 * 64 * 4, alignment: 64)
+        defer { buf.deallocate() }
+        buf.initializeMemory(as: UInt8.self, repeating: 0)
+        var tileSeq: ContiguousArray<UInt32> = [0, 0]
+        var dirty = DirtyTiles()
+        dirty.reset(tileCount: 2)
+        var applier = KeyframeApplier()
+        for eightBit in [ColorMode.sRGB8, .p3_8] {
+            #expect(applier.apply(seq: 1, x: 0, y: 0, w: 128, h: 64, codec: KeyframeCodec.webpl10Striped,
+                                  stripes: losslessStripes, colorMode: eightBit,
+                                  canvas: buf, grid: grid, tileSeq: &tileSeq, dirty: &dirty) == .dropped)
+            #expect(applier.apply(seq: 2, x: 0, y: 0, w: 128, h: 64, codec: KeyframeCodec.webpLossy10Striped,
+                                  stripes: lossyStripes, colorMode: eightBit,
+                                  canvas: buf, grid: grid, tileSeq: &tileSeq, dirty: &dirty) == .dropped)
+        }
+        let lossy8Stripes = try #require(kfImg.withUnsafeBytes {
+            encHost.encodeStripes(pixels: $0, width: 128, height: 64, into: kfOut, lossyQuality: 90)
+        })
+        #expect(applier.apply(seq: 3, x: 0, y: 0, w: 128, h: 64, codec: KeyframeCodec.webpLossyStriped,
+                              stripes: lossy8Stripes, colorMode: mode,
+                              canvas: buf, grid: grid, tileSeq: &tileSeq, dirty: &dirty) == .dropped)
+        #expect(tileSeq == [0, 0] && dirty.count == 0)
     }
 }

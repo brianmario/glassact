@@ -218,6 +218,21 @@ impl Vp8lDecoder {
         Ok(())
     }
 
+    /// Decodes a VP8L bitstream into internal ARGB scratch (`0xAA_RR_GG_BB`) and
+    /// returns a slice view of the decoded `width * height` pixels.
+    pub fn decode_to_argb_slice(&mut self, data: &[u8]) -> Result<&[u32]> {
+        let hdr = parse_header(data)?;
+        let width = hdr.width as usize;
+        let height = hdr.height as usize;
+        let total = width.checked_mul(height).ok_or(Error::InvalidHeader)?;
+        if total > MAX_PIXELS {
+            return Err(Error::DimensionMismatch);
+        }
+        let mut br = BitReader::new(&data[5..]);
+        self.decode_image_with_transforms(&mut br, width, height)?;
+        Ok(&self.pixels[..total])
+    }
+
     /// Decodes a lossless `ALPH` chunk's VP8L bitstream (no 5-byte VP8L header!)
     /// and writes its green channel into `out[0..width*height]`.
     pub fn decode_alpha_plane(&mut self, data: &[u8], width: u32, height: u32, out: &mut [u8]) -> Result<()> {

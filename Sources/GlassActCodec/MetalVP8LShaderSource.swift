@@ -388,6 +388,14 @@ static inline uint lookup_pal_ht_tg(
     return 0u;
 }
 
+static inline uint rgb10a2_to_msb8_argb(uint w) {
+    uint b8 = (w >>  2) & 0xFFu;
+    uint g8 = (w >> 12) & 0xFFu;
+    uint r8 = (w >> 22) & 0xFFu;
+    uint a8 = 0xFCu | (w >> 30);
+    return (a8 << 24) | (r8 << 16) | (g8 << 8) | b8;
+}
+
 kernel void k_vp8l_transform(
     device const uchar*    inBuf       [[buffer(0)]],
     device const TileDesc* descs       [[buffer(1)]],
@@ -402,6 +410,7 @@ kernel void k_vp8l_transform(
     device uint*           bucket2     [[buffer(10)]],
     device atomic_uint*    bucketCnts  [[buffer(11)]],
     constant uint&         tileCount   [[buffer(12)]],
+    constant uint&         pixelMode   [[buffer(13)]], // 0 = BGRA8, 1 = RGB10A2 ('l10r') MSB8 split
     uint                   tileIdx     [[threadgroup_position_in_grid]],
     uint                   lane        [[thread_index_in_simdgroup]]
 ) {
@@ -413,8 +422,9 @@ kernel void k_vp8l_transform(
     device uint* outWork = workPixels + tileIdx * VP8L_TILE_PIXELS;
     device T1DevScratch& sc = scratches[tileIdx].t1;
 
-    // 1. 100% coalesced row-wise load of 64x64 BGRA -> ARGB into `orig` (stays hot in L1d).
+    // 1. 100% coalesced row-wise load of 64x64 BGRA8 (or RGB10A2 MSB8) -> ARGB into `orig` (stays hot in L1d).
     bool aligned4 = (((desc.srcOffsetBytes | desc.srcRowStride) & 3u) == 0u);
+    bool is10Bit  = (pixelMode != 0u);
     uint pix0;
     if (aligned4) {
         pix0 = *(device const uint*)(inBuf + desc.srcOffsetBytes);
@@ -422,21 +432,37 @@ kernel void k_vp8l_transform(
         device const uchar* p0 = inBuf + desc.srcOffsetBytes;
         pix0 = uint(p0[0]) | (uint(p0[1]) << 8) | (uint(p0[2]) << 16) | (uint(p0[3]) << 24);
     }
+    if (is10Bit) {
+        pix0 = rgb10a2_to_msb8_argb(pix0);
+    }
 
     uint alphaAnd = 0xFF000000u;
     uint diffOr   = 0u;
     if (aligned4) {
         uint rowStrideU32 = desc.srcRowStride >> 2;
         device const uint* srcU32 = (device const uint*)(inBuf + desc.srcOffsetBytes);
-        for (uint y = 0u; y < 64u; ++y) {
-            device const uint* srow = srcU32 + y * rowStrideU32;
-            device uint* drow = orig + y * 64u;
-            uint pL = srow[lane];
-            uint pR = srow[lane + 32u];
-            drow[lane]       = pL;
-            drow[lane + 32u] = pR;
-            alphaAnd &= (pL & pR);
-            diffOr   |= ((pL ^ pix0) | (pR ^ pix0));
+        if (is10Bit) {
+            for (uint y = 0u; y < 64u; ++y) {
+                device const uint* srow = srcU32 + y * rowStrideU32;
+                device uint* drow = orig + y * 64u;
+                uint pL = rgb10a2_to_msb8_argb(srow[lane]);
+                uint pR = rgb10a2_to_msb8_argb(srow[lane + 32u]);
+                drow[lane]       = pL;
+                drow[lane + 32u] = pR;
+                alphaAnd &= (pL & pR);
+                diffOr   |= ((pL ^ pix0) | (pR ^ pix0));
+            }
+        } else {
+            for (uint y = 0u; y < 64u; ++y) {
+                device const uint* srow = srcU32 + y * rowStrideU32;
+                device uint* drow = orig + y * 64u;
+                uint pL = srow[lane];
+                uint pR = srow[lane + 32u];
+                drow[lane]       = pL;
+                drow[lane + 32u] = pR;
+                alphaAnd &= (pL & pR);
+                diffOr   |= ((pL ^ pix0) | (pR ^ pix0));
+            }
         }
     } else {
         for (uint y = 0u; y < 64u; ++y) {
@@ -446,6 +472,10 @@ kernel void k_vp8l_transform(
             uint oR = (lane + 32u) * 4u;
             uint pL = uint(srow[oL]) | (uint(srow[oL + 1u]) << 8) | (uint(srow[oL + 2u]) << 16) | (uint(srow[oL + 3u]) << 24);
             uint pR = uint(srow[oR]) | (uint(srow[oR + 1u]) << 8) | (uint(srow[oR + 2u]) << 16) | (uint(srow[oR + 3u]) << 24);
+            if (is10Bit) {
+                pL = rgb10a2_to_msb8_argb(pL);
+                pR = rgb10a2_to_msb8_argb(pR);
+            }
             drow[lane]       = pL;
             drow[lane + 32u] = pR;
             alphaAnd &= (pL & pR);

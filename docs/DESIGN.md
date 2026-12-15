@@ -338,14 +338,15 @@ emits zero `0x43` packets, and sets `hasRedundancy = 0` (0 % overhead).
 | 0x09 | LZBITMAP | `COMPRESSION_LZBITMAP` of RAW |
 | 0x0A | WEBPL | VP8L lossless (`exact = 1`, encoded by `rust/webp` on CPU or `MetalVP8LTileEncoder` on Apple-silicon GPU; decoded by `rust/webp`) of RAW |
 | 0x0B | DELTA | `mode u8, baseHash u64, [x,y,w,h u8 if mode 1], inner u8, inner…`. Mode 0 = whole-tile XOR against the base; mode 1 = an absolute sub-rect. The viewer applies it only if its tile hashes to `baseHash`, else it NACKs |
-| 0x0C | WEBP | VP8 lossy (`rust/webp`, single-pass fast mode) of RAW — transient paint for actively churning tiles when no video region can form (§4.3). Sent only to viewers advertising `lossyTiles` (§3.8); advances `tileSeq` under LWW and is overwritten by a lossless record once the tile holds still (INV-8) |
+| 0x0C | WEBP | VP8 lossy (`rust/webp`, single-pass fast mode) of RAW — transient paint for actively churning tiles when no video region can form (§4.3). Sent only to viewers advertising `lossyTiles` (§3.8) in 8-bit modes; advances `tileSeq` under LWW and is overwritten by a lossless record once the tile holds still (INV-8) |
+| 0x0D | WEBPL10 | `{lsbMode u8, msbLen varint, msbVP8L[msbLen], lsbData…}` — 8+2 bit-split lossless VP8L for 10-bit `'l10r'` (`RGB10A2`, `pixfmt = 2`) tiles and sub-rects (§4.3). MSB8 BGRA (`B8 = b10 >> 2`, `G8 = g10 >> 2`, `R8 = r10 >> 2`, `A8 = 0xFC \| a2`) is encoded as RFC 9649 `exact = 1` VP8L (`rust/webp` CPU or `MetalVP8LTileEncoder` `pixelMode = 1` on Apple-silicon GPU); 6-bit RGB LSBs `((r10 & 3) << 4) \| ((g10 & 3) << 2) \| (b10 & 3)` follow per `WebPL10LSBMode`: `0` = `const` (1 B `0...63`), `1` = `packed6Raw` (`(px × 6 + 7) / 8` B, 4 px → 3 LE bytes), `2` = `packed6LZ4`, `3` = `packed6LZBITMAP`, `4` = `msbTop2` (0 B: every pixel satisfies `c10 == (c8 << 2) \| (c8 >> 6)`). Sent only in 10-bit/HDR sessions when the viewer advertises `WireCaps.webpl10` (§3.8); rejected in 8-bit modes |
 
-- **Inner opcodes** (inside DELTA and CACHE STORE) are one of 0x01, 0x02, 0x09 or 0x0A (`0x0C WEBP` is never valid as an inner opcode).
+- **Inner opcodes** (inside DELTA and CACHE STORE) are one of 0x01, 0x02, 0x09, 0x0A or 0x0D (`0x0C WEBP` is never valid as an inner opcode).
 - **Cache** has 4096 slots on each end. The host allocates slots.
 - **Reserved, never reuse:** `0x03 COPY`, `0x04 PALETTE`, `0x05 DCT`,
   `0x06 REFINE`, `0x08 VIDEO_REGION`. Scroll is a control TLV (§3.5) and
   video has its own stream (§3.7).
-- **Invalid:** `0x00`. Opcodes 0x0D+ are unassigned, and the viewer skips
+- **Invalid:** `0x00`. Opcodes 0x0E+ are unassigned, and the viewer skips
   opcodes it doesn't know.
 - **SKIP** is the absence of a record.
 
@@ -452,8 +453,13 @@ byte t/8, LSB first. Missing trailing bytes count as 0.
   and the pairings). 2 (H.264) is reserved. 0x7E and 0x7F are mock codecs
   for tests.
 - `KeyframeCodec`: 1 = striped VP8L (lossless), 2 = reserved (JXL),
-  3 = striped WebP-lossy. Codec 3 is a transient paint: it never advances
-  `tileSeq` and is never ACKed.
+  3 = striped WebP-lossy (8-bit transient paint), 4 = striped `WEBPL10`
+  (10-bit 8+2 bit-split lossless, `pixfmt = 2` + `WireCaps.webpl10`),
+  5 = striped MSB8 WebP-lossy (10-bit transient first paint, `pixfmt = 2` +
+  `WireCaps.webpl10`; decoded 8-bit BGRA expands via `(c8 << 2) | (c8 >> 6)`
+  with `a = 3`). Codecs 3 and 5 are transient paints: they never advance
+  `tileSeq` and are never ACKed. `KeyframeApplier` drops codecs 4 and 5 in
+  8-bit sessions and drops codec 3 in 10-bit sessions.
 
 ### 3.8 Capabilities and enums
 
@@ -486,6 +492,7 @@ byte t/8, LSB first. Missing trailing bytes count as 0.
 | 22 | audioEnhanced | Enhanced audio pipeline: `0x42` extended audio datagrams (5 ms packet option + Host capture timestamps), `0x43` strided XOR FEC parity datagrams, and `0x20 AUDIO_CONFIG` / `0x21 AUDIO_FEEDBACK` control TLVs. Both peers must advertise it; legacy peers stay on `0x41` (§12) |
 | 23 | videoAV1_10Bit | 10-bit AV1 Main Profile (`seq_profile = 0`, `high_bitdepth = 1`, 4:2:0, `av1C` byte 2 `0x4C`) for `.p3_10` SDR and `.p3HDR10` PQ HDR sessions (§4.6, §5). Advertised by Hosts with Glass Act's hybrid AV1 encoder and Viewers whose active AV1 decoder handles 10-bit (`VTRegionDecoder.canDecodeAV1_10Bit` P010 or `OwnAV1RegionDecoder`). Released peers omit it and fall back to HEVC Main10 |
 | 24 | audioRedundancy | Piggybacked low-bitrate secondary CELT redundancy (`RED`) inside `0x42` extended audio datagrams (`hasRedundancy` / `redStereoFallback` flags, 1–2 delayed `{offset, len, celt}` blocks ahead of the primary payload, §3.3, §4.1, §5). Requires `audioEnhanced`. Cuts 5 % loss FEC overhead to ~7–17 % on 5.1/7.1 and ~22–30 % on Stereo with zero extra UDP packets and 5–20 ms lookahead; peers without it fall back to `0x43` strided XOR (§12) |
+| 25 | webpl10 | Viewer → host in `HELLO_OK`: the viewer decodes 8+2 bit-split 10-bit lossless VP8L tiles (`Opcode.webpl10 = 0x0D`, top-level and inside `DELTA`/`CACHE`), striped 10-bit lossless keyframes (`KeyframeCodec.webpl10Striped = 4`), and MSB8 striped 10-bit lossy cold-start first paints (`KeyframeCodec.webpLossy10Striped = 5`, §3.4, §3.7, §4.3, §4.7). Only the viewer's bit matters: older 10-bit Viewers omit it and stay on `LZ4`/`LZBITMAP`/`RAW` tiles without 10-bit WebP keyframes (§12) |
 | 31 | displayList | the host lists its displays and shares the one the viewer picks (DISPLAY_LIST, DISPLAY_SELECT, §4.10). Only the host's bit matters. Bit 31 and types 0x60–0x62 are Duo Desktop's (github.com/Stratechery/duo-desktop), taken as its builds send them |
 
 **Color negotiation (`ColorMode`, `ColorPreference`).** Both peers compute the
@@ -808,8 +815,11 @@ re-hashing the whole frame or re-diffing an active video region.
 - With video negotiated (§4.6) a full-screen region forms immediately, so the
   first picture is the video sync frame.
 - Otherwise (a video-less session, or the encoder refused to start) the host
-  sends a lossy q90 first paint (8-bit modes only; skipped on `pixfmt = 2`)
-  followed by a lossless striped VP8L keyframe (§4.7).
+  sends a lossy q90 first paint (`KeyframeCodec` 3 in 8-bit modes;
+  `KeyframeCodec` 5 MSB8-VP8 in 10-bit/HDR modes when `WireCaps.webpl10` is
+  negotiated) followed by a lossless striped keyframe (`KeyframeCodec` 1 in
+  8-bit modes; `KeyframeCodec` 4 `WEBPL10` in 10-bit/HDR with `webpl10`,
+  §4.7). Older 10-bit Viewers without `webpl10` fall straight through to tiles.
 
 **4. Scroll detection** runs before the batch claims its seq (§4.8), scoped to
 fresh tiles outside any active video region (`worklistFresh >= scrollMinQualified`)
@@ -873,11 +883,28 @@ residuals into the fresh set (`worklistFresh`).
   (waking static drain even when captures stop), re-encoding it exact lossless
   (`INV-8`) and clearing `lossyPending` on ACK.
 - **10-bit tile coding (`pixfmt = 2`):** packed `RGB10A2` splits 10-bit
-  channels across byte boundaries, so `VP8L` (both CPU `rust/webp` and
-  `MetalVP8LTileEncoder`), lossy VP8 tiles (`0x0C WEBP`), and lossy VP8 first
-  paints are skipped on `colorMode.is10Bit`. All 10-bit tiles converge exact
-  bit-for-bit (`INV-8`) through `RAW`, `LZ4`, `LZBITMAP`, `DELTA`, `CACHE`, and
-  `SCROLL` (each operating on opaque 4-byte pixels / 32-bit words).
+  channels across byte boundaries, so plain 8-bit `VP8L` (`0x0A`) and lossy
+  VP8 churning tiles (`0x0C WEBP`) are skipped on `colorMode.is10Bit`. When
+  the viewer advertises `WireCaps.webpl10` (§3.8), the host enables 8+2
+  bit-split lossless VP8L (`Opcode.webpl10 = 0x0D`, `WebPL10Codec` + NEON/SSE2
+  `rust/webp/src/rgb10a2.rs`) across full tiles, partial edge tiles, `CACHE
+  STORE_APPLY`, and `DELTA` modes 0/1:
+  - each `'l10r'` word splits into an MSB8 BGRA pixel (`A8 = 0xFC | a2`)
+    coded with `exact = 1` VP8L and a 6-bit RGB LSB stream (`WebPL10LSBMode`).
+    `msbTop2` (`lsbMode = 4`, 0 bytes) triggers automatically whenever every
+    pixel satisfies `c10 == (c8 << 2) | (c8 >> 6)`, reducing 8-bit-origin
+    10-bit SDR tiles (and PQ black / canonical white / peak) to pure 8-bit
+    VP8L size; `const` (`1` B) handles constant low bits, and
+    `packed6{Raw,LZ4,LZBITMAP}` carries true 10-bit gradients losslessly;
+  - on Apple-silicon macOS Hosts, large 10-bit ticks (`≥ 768` full 64×64
+    tiles, including post-dissolve settles) offload MSB8 VP8L to
+    `MetalVP8LTileEncoder` (`pixelMode = 1` reading `'l10r'` words directly in
+    `k_vp8l_transform`) overlapped with CPU `extractRGB10A2LSB6` + LZ4
+    compression (`MetalLsbMeta`), assembling `0x0D` payloads in the merge pass
+    with zero steady-state heap allocations (`INV-7`).
+  - older 10-bit Viewers without `WireCaps.webpl10` skip `webpl10` probes and
+    converge exact bit-for-bit (`INV-8`) through `RAW`, `LZ4`, `LZBITMAP`,
+    `DELTA`, `CACHE`, and `SCROLL`.
 - **DELTA** is tried only on settled tiles (§4.8), and it must strictly beat the
   best full-tile result.
 - **CACHE** applies to full 64×64 tiles only:
@@ -1378,13 +1405,19 @@ serviced tick, even if the region didn't change.
 
 ### 4.7 Lossless keyframes (`HostEngine+Keyframes`, `KeyframeApplier`)
 
-**Encoding:** a rect is encoded as 8 parallel VP8L stripes (≤ 7 MB; effort 0
-at ≥ 1.8 MB/s send rate, effort 1 below) and sent as KEYFRAME on the reliable
-video stream. The covered tiles go in flight under the keyframe's seq.
+**Encoding:** a rect is encoded as 8 parallel stripes (≤ 7 MB; effort 0 at
+≥ 1.8 MB/s send rate, effort 1 below) and sent as KEYFRAME on the reliable
+video stream: `KeyframeCodec.vp8lStriped` (1) in 8-bit sessions, or
+`KeyframeCodec.webpl10Striped` (4, 8+2 bit-split `WebPL10Codec` per stripe) in
+10-bit/HDR sessions when `WireCaps.webpl10` is negotiated (older 10-bit
+Viewers without `webpl10` fall straight through to tiles). The covered tiles
+go in flight under the keyframe's seq.
 
 **Applying:**
-- The viewer applies the keyframe tile by tile under LWW, advances `tileSeq`
-  and sends KEYFRAME_ACK.
+- The viewer validates codec vs active `colorMode` (`4`/`5` require 10-bit,
+  `3` requires 8-bit), decodes the stripes in parallel into reusable scratch
+  (`INV-7`), applies tile by tile under LWW, advances `tileSeq` (lossless
+  codecs `1`/`4` only), and sends KEYFRAME_ACK.
 - The host then commits through the seq guard.
 - Timeout is `max(5·SRTT, 2 s) + bytes/50`. A timed-out keyframe sends its
   tiles cold.
@@ -1394,8 +1427,12 @@ video stream. The covered tiles go in flight under the keyframe's seq.
   `GLASSACT_TILE_ONLY`), behind a lossy first paint;
 - the cold-start fallback when the video encoder fails to start.
 
-**Transient lossy paints** (`KeyframeCodec` 3) are the cold-start first
-paint. They blit without advancing `tileSeq` and are never ACKed.
+**Transient lossy paints** (`KeyframeCodec` 3 in 8-bit, `KeyframeCodec` 5
+MSB8-VP8 in 10-bit/HDR with `webpl10`) are the cold-start first paint. They
+blit without advancing `tileSeq` and are never ACKed; codec 5 decodes MSB8
+VP8 into `'l10r'` RGB10A2 via `(c8 << 2) | (c8 >> 6)` (`a = 3`) so the
+Viewer shows an immediate full-resolution picture while the lossless
+`webpl10Striped` keyframe (or tile flood) converges bit-exact behind it.
 
 ### 4.8 Scroll, cache and DELTA
 
@@ -1711,13 +1748,19 @@ for byte so its iPhone app works with this Host.
   physical display with `DISPLAY_SNAPSHOT_REQUEST` (`0x65`, `maxSide` clamped
   to 64–960 px) without switching the live display or changing its resolution.
   The host answers with one `DISPLAY_SNAPSHOT` (`0x66`) per display — lossy
-  WebP (`format = 1`, encoded with `rust/webp`), at most one round in
-  flight at a time, and refused while the screen is locked, in single-window
-  mode, for a View Only key, or for an agent without control. Both the Mac and
-  iPad Viewers present offered displays in a spatial Display Overview popover
-  (`DisplayOverviewLayout`), requesting fresh snapshots on open and decoding
-  each still strictly as its wire-claimed codec (`DisplaySnapshotImage`: WebP,
-  AVIF, or JPEG, dimension-bounded).
+  WebP (`format = 1`, encoded with `rust/webp`), or 10-bit Display P3 PQ HDR
+  AVIF (`format = 2`, `WindowThumbFormat.avif`, via macOS `ImageIO`
+  `public.avif`) when the live session is in `.p3HDR10` and the target
+  physical display supports HDR (falling back automatically to lossy WebP if
+  AVIF encoding is unavailable or exceeds the control body cap; inline
+  `DISPLAY_LIST` display thumbnails follow the same HDR AVIF rule). At most
+  one round runs in flight at a time, and requests are refused while the
+  screen is locked, in single-window mode, for a View Only key, or for an
+  agent without control. Both the Mac and iPad Viewers present offered
+  displays in a spatial Display Overview popover (`DisplayOverviewLayout`),
+  requesting fresh snapshots on open and decoding each still strictly as its
+  wire-claimed codec (`DisplaySnapshotImage`: WebP, AVIF, or JPEG,
+  dimension-bounded).
 - **Text focus (`TEXT_FOCUS`, `0x64`):** while a controlling viewer is watching a
   full display (not locked, on console, not paused, not single-window mode, not
   View Only, capture active), the host reports focused text-field and caret
