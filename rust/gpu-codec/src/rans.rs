@@ -894,9 +894,278 @@ impl FastRansDecoder<'_> {
     }
 }
 
+/// Zero-alloc, reciprocal-multiply 32-lane interleaved static-table rANS encoder.
+///
+/// Produces output **100% byte-identical** to `encode_tokens`, while reusing `priors`,
+/// histograms, renorm word buffers, and precomputed integer reciprocals across frames.
+pub struct FastRansEncoder {
+    alphabet_sizes: Vec<usize>,
+    priors: Vec<SymbolTable>,
+    default_priors: Vec<SymbolTable>,
+    counts: Vec<Vec<u64>>,
+    words: Vec<u16>,
+    /// Flat per-context `(freq: u16, cum: u16, rcp: u32)` for active frame tables.
+    /// `rcp = ((1u64 << 32) / freq) as u32` for `freq >= 2` (exact quotient with 1 fixup).
+    active_f: Vec<Vec<u16>>,
+    active_c: Vec<Vec<u16>>,
+    active_rcp: Vec<Vec<u64>>,
+}
+
+impl FastRansEncoder {
+    pub fn new(alphabet_sizes: &[usize], default_model: &RansModel) -> Self {
+        assert_eq!(alphabet_sizes.len(), default_model.tables.len());
+        let counts = alphabet_sizes.iter().map(|&n| vec![0u64; n]).collect();
+        let active_f = alphabet_sizes.iter().map(|&n| vec![0u16; n]).collect();
+        let active_c = alphabet_sizes.iter().map(|&n| vec![0u16; n]).collect();
+        let active_rcp = alphabet_sizes.iter().map(|&n| vec![0u64; n]).collect();
+        Self {
+            alphabet_sizes: alphabet_sizes.to_vec(),
+            priors: default_model.tables.clone(),
+            default_priors: default_model.tables.clone(),
+            counts,
+            words: Vec::with_capacity(65_536),
+            active_f,
+            active_c,
+            active_rcp,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        for (dst, src) in self.priors.iter_mut().zip(self.default_priors.iter()) {
+            dst.freqs.copy_from_slice(&src.freqs);
+            dst.cum.copy_from_slice(&src.cum);
+            dst.lut.copy_from_slice(&src.lut);
+        }
+    }
+
+    /// Compute the Laplace-smoothed R-D model for the upcoming frame and write
+    /// `(ctx_offsets, sym_bits)` directly into caller-provided buffers (zero heap alloc).
+    pub fn fill_rd_cost_lut(&self, ctx_offsets: &mut [u16], sym_bits: &mut [f32]) {
+        let mut off = 0usize;
+        for (c, (cur, fb)) in self
+            .priors
+            .iter()
+            .zip(self.default_priors.iter())
+            .enumerate()
+        {
+            ctx_offsets[c] = off as u16;
+            let n = cur.alphabet_size;
+            let cur_singleton = cur.is_singleton();
+            let mut counts = [0u64; 64];
+            debug_assert!(n <= 64);
+            for i in 0..n {
+                let cf = cur.freqs[i] as u64;
+                let ff = fb.freqs[i] as u64;
+                let blended = if cur_singleton {
+                    (cf + ff * 3) / 4
+                } else {
+                    (cf * 4 + ff) / 5
+                };
+                counts[i] = blended.max(8);
+            }
+            let tbl = SymbolTable::from_counts(&counts[..n]);
+            for i in 0..n {
+                sym_bits[off + i] = tbl.symbol_bits(i as u8) as f32;
+            }
+            off += n;
+        }
+    }
+
+    /// Encode `tokens` into `out` (appending to `out`, leaving prefix intact) and update
+    /// internal `priors` identically to `encode_tokens`.
+    pub fn encode_into(&mut self, tokens: &[Token], out: &mut Vec<u8>) {
+        let num_ctx = self.alphabet_sizes.len();
+        for hist in &mut self.counts {
+            hist.fill(0);
+        }
+        for &t in tokens {
+            self.counts[t.ctx as usize][t.sym as usize] += 1;
+        }
+
+        let mask_bytes = num_ctx.div_ceil(8);
+        let mask_start = out.len();
+        out.resize(mask_start + mask_bytes, 0u8);
+
+        for c in 0..num_ctx {
+            let total: u64 = self.counts[c].iter().sum();
+            let use_custom = if total == 0 {
+                false
+            } else {
+                let custom = SymbolTable::from_counts(&self.counts[c]);
+                let custom_bits =
+                    custom.payload_bits(&self.counts[c]) + (custom.serialized_len() * 8) as f64;
+                let prior_bits = if self.priors[c].covers(&self.counts[c]) {
+                    self.priors[c].payload_bits(&self.counts[c])
+                } else {
+                    f64::INFINITY
+                };
+                if custom_bits + 0.5 < prior_bits {
+                    out[mask_start + (c >> 3)] |= 1 << (c & 7);
+                    custom.serialize(out);
+                    self.active_f[c].copy_from_slice(&custom.freqs);
+                    self.active_c[c].copy_from_slice(&custom.cum);
+                    if !custom.is_singleton() {
+                        self.priors[c] = custom;
+                    }
+                    true
+                } else {
+                    false
+                }
+            };
+            if !use_custom {
+                self.active_f[c].copy_from_slice(&self.priors[c].freqs);
+                self.active_c[c].copy_from_slice(&self.priors[c].cum);
+            }
+            for i in 0..self.alphabet_sizes[c] {
+                let f = self.active_f[c][i] as u64;
+                self.active_rcp[c][i] = (1u64 << 32).checked_div(f).unwrap_or(0);
+            }
+        }
+
+        if tokens.is_empty() {
+            out.push(0);
+            return;
+        }
+
+        let active_lanes = if tokens.len() < LANES * 8 { 1 } else { LANES };
+        let mut states = [RANS_L; LANES];
+        self.words.clear();
+
+        #[inline(always)]
+        fn rans_step(x_in: u32, f: u32, c: u32, rcp: u64, words: &mut Vec<u16>) -> u32 {
+            let mut x = x_in;
+            let x_max = ((RANS_L >> PROB_BITS) << 16) * f;
+            while x >= x_max {
+                words.push((x & 0xFFFF) as u16);
+                x >>= 16;
+            }
+            let mut q = ((x as u64 * rcp) >> 32) as u32;
+            let mut r = x - q * f;
+            if r >= f {
+                q += 1;
+                r -= f;
+            }
+            (q << PROB_BITS) + r + c
+        }
+
+        if active_lanes == 1 {
+            let mut st = RANS_L;
+            for tok in tokens.iter().rev() {
+                let ctx = tok.ctx as usize;
+                let sym = tok.sym as usize;
+                let f = self.active_f[ctx][sym] as u32;
+                if f == PROB_SCALE {
+                    continue;
+                }
+                let c = self.active_c[ctx][sym] as u32;
+                let rcp = self.active_rcp[ctx][sym];
+                st = rans_step(st, f, c, rcp, &mut self.words);
+            }
+            states[0] = st;
+        } else {
+            for idx in (0..tokens.len()).rev() {
+                let lane = idx & (LANES - 1);
+                let tok = tokens[idx];
+                let ctx = tok.ctx as usize;
+                let sym = tok.sym as usize;
+                let f = self.active_f[ctx][sym] as u32;
+                if f == PROB_SCALE {
+                    continue;
+                }
+                let c = self.active_c[ctx][sym] as u32;
+                let rcp = self.active_rcp[ctx][sym];
+                states[lane] = rans_step(states[lane], f, c, rcp, &mut self.words);
+            }
+        }
+
+        if self.words.is_empty() && states[..active_lanes].iter().all(|&s| s == RANS_L) {
+            out.push(0);
+            return;
+        }
+
+        if active_lanes == LANES && self.words.len() < 64 {
+            let mut st = RANS_L;
+            self.words.clear();
+            for tok in tokens.iter().rev() {
+                let ctx = tok.ctx as usize;
+                let sym = tok.sym as usize;
+                let f = self.active_f[ctx][sym] as u32;
+                if f == PROB_SCALE {
+                    continue;
+                }
+                let c = self.active_c[ctx][sym] as u32;
+                let rcp = self.active_rcp[ctx][sym];
+                st = rans_step(st, f, c, rcp, &mut self.words);
+            }
+            out.push(1);
+            out.extend_from_slice(&st.to_le_bytes());
+            let word_count = self.words.len() as u32;
+            out.extend_from_slice(&word_count.to_le_bytes());
+            out.reserve(self.words.len() * 2);
+            for &w in self.words.iter().rev() {
+                out.extend_from_slice(&w.to_le_bytes());
+            }
+            return;
+        }
+
+        out.push(active_lanes as u8);
+        for &st in &states[..active_lanes] {
+            out.extend_from_slice(&st.to_le_bytes());
+        }
+        let word_count = self.words.len() as u32;
+        out.extend_from_slice(&word_count.to_le_bytes());
+        out.reserve(self.words.len() * 2);
+        for &w in self.words.iter().rev() {
+            out.extend_from_slice(&w.to_le_bytes());
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fast_rans_encoder_matches_reference_byte_exact() {
+        let sizes = [2, 8, 16, 33, 64];
+        let priors = RansModel::uniform(&sizes);
+        let mut fast = FastRansEncoder::new(&sizes, &priors);
+        let mut ref_priors = priors.clone();
+        let mut rng = 0xCAFE_BABE_1234_5678u64;
+
+        for frame in 0..5 {
+            let ntok = match frame {
+                0 => 25_000,
+                1 => 40,
+                2 => 0,
+                3 => 300, // singleton
+                _ => 4_000,
+            };
+            let mut tokens = Vec::with_capacity(ntok);
+            for i in 0..ntok {
+                rng = rng
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let (ctx, sym) = if frame == 3 {
+                    (0u16, 1u8)
+                } else {
+                    let c = (i % sizes.len()) as u16;
+                    let s = if (rng >> 60) < 10 {
+                        0
+                    } else {
+                        ((rng >> 32) as usize % sizes[c as usize]) as u8
+                    };
+                    (c, s)
+                };
+                tokens.push(Token { ctx, sym });
+            }
+            let (expected, _, next_p) = encode_tokens(&tokens, &sizes, &ref_priors);
+            let mut got = Vec::new();
+            fast.encode_into(&tokens, &mut got);
+            assert_eq!(got, expected, "frame {frame} mismatch");
+            ref_priors = next_p;
+        }
+    }
 
     #[test]
     fn rans_32_lane_roundtrip_multi_context() {

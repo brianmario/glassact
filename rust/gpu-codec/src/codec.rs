@@ -610,7 +610,7 @@ fn eob_class_and_bits(v: usize) -> (u8, u16, u8) {
     }
 }
 
-fn emit_last_cg(tokens: &mut Vec<Token>, n: usize, last_cg: usize) {
+pub(crate) fn emit_last_cg(tokens: &mut Vec<Token>, n: usize, last_cg: usize) {
     match n {
         4 => {} // single 4x4 CG; last_cg is always 0
         8 => tokens.push(Token {
@@ -728,7 +728,7 @@ fn solid_class_and_bits(abs_v: u16) -> (u8, u16, u8) {
     }
 }
 
-fn emit_nonzero_level(tokens: &mut Vec<Token>, ctx: usize, v: i16) {
+pub(crate) fn emit_nonzero_level(tokens: &mut Vec<Token>, ctx: usize, v: i16) {
     let abs = v.unsigned_abs();
     debug_assert!(abs >= 1);
     let (cls, rem, nbits) = lvl_class_and_bits(abs - 1);
@@ -796,7 +796,7 @@ fn cost_coeff_cg(
     bits
 }
 
-fn emit_solid_val(tokens: &mut Vec<Token>, v: i16) {
+pub(crate) fn emit_solid_val(tokens: &mut Vec<Token>, v: i16) {
     let abs = v.unsigned_abs();
     let (cls, rem, nbits) = solid_class_and_bits(abs);
     tokens.push(Token {
@@ -852,7 +852,7 @@ fn cost_solid_val(model: &RansModel, v: i16) -> f64 {
     model.symbol_bits(CTX_SOLID_VAL, cls) + nbits as f64 + if abs > 0 { 1.0 } else { 0.0 }
 }
 
-fn emit_mv_comp(tokens: &mut Vec<Token>, v: i16) {
+pub(crate) fn emit_mv_comp(tokens: &mut Vec<Token>, v: i16) {
     let abs = v.unsigned_abs();
     if abs == 0 {
         tokens.push(Token {
@@ -912,7 +912,7 @@ fn cost_mv_comp(model: &RansModel, v: i16) -> f64 {
     model.symbol_bits(CTX_MV_CLASS, cls) + (cls - 1) as f64 + 1.0
 }
 
-fn emit_mv_spec(tokens: &mut Vec<Token>, mv: &MvSpec, has_globals: bool) {
+pub(crate) fn emit_mv_spec(tokens: &mut Vec<Token>, mv: &MvSpec, has_globals: bool) {
     if has_globals {
         tokens.push(Token {
             ctx: CTX_GLOBAL_MV_IDX as u16,
@@ -1217,7 +1217,7 @@ fn cost_coeff_block(
     bits
 }
 
-fn emit_solid_color(tokens: &mut Vec<Token>, color: (i16, i16, i16)) {
+pub(crate) fn emit_solid_color(tokens: &mut Vec<Token>, color: (i16, i16, i16)) {
     emit_solid_val(tokens, color.0 - 128);
     emit_solid_val(tokens, color.1);
     emit_solid_val(tokens, color.2);

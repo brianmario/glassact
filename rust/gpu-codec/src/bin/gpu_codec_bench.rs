@@ -14,13 +14,15 @@ use std::time::Instant;
 use glassact_gpu_codec::color::score_bgra;
 #[cfg(target_os = "macos")]
 use glassact_gpu_codec::metal_decoder::MetalDecoderSession;
+#[cfg(target_os = "macos")]
+use glassact_gpu_codec::metal_encoder::MetalEncoderSession;
 use glassact_gpu_codec::scap::{ScapReader, write_bgra_as_png};
 use glassact_gpu_codec::{DecoderSession, EncoderConfig, EncoderSession, FrameModeBreakdown};
 
 fn usage() -> ! {
     eprintln!(
         "usage: gpu-codec-bench --trace <file.scap> [--frames N] [--q Q1,Q2,...] \
-         [--threads N] [--ssimulacra2-every K] [--metal-dec] [--verify-cpu] \
+         [--threads N] [--ssimulacra2-every K] [--metal-enc] [--metal-dec] [--metal] [--verify-cpu] \
          [--no-ibc] [--no-cache] [--no-palette] \
          [--no-checker] [--no-tx-skip] [--no-adaptive-chroma] [--no-filter] [--no-qpel] \
          [--no-golden] [--no-key-boost] [--per-frame]"
@@ -35,6 +37,7 @@ fn main() {
     let mut qs: Vec<u8> = vec![12, 20, 28, 36];
     let mut ssimu2_every: Option<usize> = None;
     let mut per_frame = false;
+    let mut metal_enc = false;
     let mut metal_dec = false;
     let mut verify_cpu = false;
     let mut base_cfg = EncoderConfig::default();
@@ -87,7 +90,12 @@ fn main() {
             "--no-golden" => base_cfg.enable_golden = false,
             "--no-key-boost" => base_cfg.enable_key_boost = false,
             "--per-frame" => per_frame = true,
+            "--metal-enc" => metal_enc = true,
             "--metal-dec" => metal_dec = true,
+            "--metal" => {
+                metal_enc = true;
+                metal_dec = true;
+            }
             "--verify-cpu" => verify_cpu = true,
             _ => usage(),
         }
@@ -124,6 +132,12 @@ fn main() {
         let mut enc = EncoderSession::new(cfg.clone());
         let mut dec = DecoderSession::new(cfg.enable_patch_cache);
         #[cfg(target_os = "macos")]
+        let mut gpu_enc_opt = if metal_enc {
+            Some(MetalEncoderSession::new(cfg.clone()).expect("MetalEncoderSession::new"))
+        } else {
+            None
+        };
+        #[cfg(target_os = "macos")]
         let mut gpu_dec_opt = if metal_dec {
             Some(
                 MetalDecoderSession::new(cfg.enable_patch_cache).expect("MetalDecoderSession::new"),
@@ -132,7 +146,7 @@ fn main() {
             None
         };
         #[cfg(not(target_os = "macos"))]
-        let _ = (metal_dec, verify_cpu);
+        let _ = (metal_enc, metal_dec, verify_cpu);
 
         let mut total_bytes = 0usize;
         let mut key_bytes = 0usize;
@@ -143,6 +157,15 @@ fn main() {
         let mut s2_scores: Vec<f64> = Vec::new();
         let mut enc_s = 0.0_f64;
         let mut dec_s = 0.0_f64;
+        let mut menc_up_s = 0.0_f64;
+        let mut menc_gpu_wall_s = 0.0_f64;
+        let mut menc_gpu_exec_s = 0.0_f64;
+        let mut menc_gmv_s = 0.0_f64;
+        let mut menc_ser_s = 0.0_f64;
+        let mut menc_cache_s = 0.0_f64;
+        let mut menc_total_s = 0.0_f64;
+        let mut menc_inter_s = 0.0_f64;
+        let mut menc_inter_exec_s = 0.0_f64;
         let mut gpu_parse_s = 0.0_f64;
         let mut gpu_exec_s = 0.0_f64;
         let mut gpu_wall_s = 0.0_f64;
@@ -153,15 +176,46 @@ fn main() {
         let mut agg = FrameModeBreakdown::default();
 
         for (fi, bgra) in frames_bgra.iter().enumerate() {
-            let t0 = Instant::now();
-            let res = enc.encode_bgra(bgra, w, h, fi == 0);
-            enc_s += t0.elapsed().as_secs_f64();
+            let (bytes, breakdown, cpu_enc_recon) = {
+                #[cfg(target_os = "macos")]
+                if let Some(gpu_enc) = gpu_enc_opt.as_mut() {
+                    let mres = gpu_enc
+                        .encode_bgra(bgra, w, h, fi == 0)
+                        .expect("metal encoder must succeed");
+                    let mt = mres.timing;
+                    menc_up_s += mt.upload_s;
+                    menc_gpu_wall_s += mt.gpu_wall_s;
+                    menc_gpu_exec_s += mt.gpu_exec_s;
+                    menc_gmv_s += mt.cpu_gmv_s;
+                    menc_ser_s += mt.cpu_serialize_s;
+                    menc_cache_s += mt.cache_update_s;
+                    menc_total_s += mt.total_s;
+                    if fi > 0 {
+                        menc_inter_s += mt.total_s;
+                        menc_inter_exec_s += mt.gpu_exec_s;
+                    }
+                    enc_s += mt.total_s;
+                    (mres.bytes, mres.breakdown, None)
+                } else {
+                    let t0 = Instant::now();
+                    let res = enc.encode_bgra(bgra, w, h, fi == 0);
+                    enc_s += t0.elapsed().as_secs_f64();
+                    (res.bytes, res.breakdown, Some(res.recon))
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    let t0 = Instant::now();
+                    let res = enc.encode_bgra(bgra, w, h, fi == 0);
+                    enc_s += t0.elapsed().as_secs_f64();
+                    (res.bytes, res.breakdown, Some(res.recon))
+                }
+            };
 
             let dec_bgra: Vec<u8> = {
                 #[cfg(target_os = "macos")]
                 if let Some(gpu_dec) = gpu_dec_opt.as_mut() {
                     let (gbgra, gt) = gpu_dec
-                        .decode_frame_bgra(&res.bytes)
+                        .decode_frame_bgra(&bytes)
                         .expect("metal decoder must succeed");
                     gpu_parse_s += gt.cpu_parse_s;
                     gpu_exec_s += gt.gpu_exec_s;
@@ -174,8 +228,13 @@ fn main() {
                     }
                     dec_s += gt.total_s;
                     if verify_cpu {
-                        let cpu_ycc = dec.decode_frame(&res.bytes).expect("cpu dec");
-                        assert_eq!(res.recon, cpu_ycc, "enc!=cpu_dec at q={q} f={fi}");
+                        let cpu_ycc = dec.decode_frame(&bytes).expect("cpu dec");
+                        if let Some(gpu_enc) = gpu_enc_opt.as_ref() {
+                            let enc_ycc = gpu_enc.recon_ycc();
+                            assert_eq!(enc_ycc, cpu_ycc, "metal_enc!=cpu_dec at q={q} f={fi}");
+                        } else if let Some(ref enc_ycc) = cpu_enc_recon {
+                            assert_eq!(enc_ycc, &cpu_ycc, "enc!=cpu_dec at q={q} f={fi}");
+                        }
                         let cpu_bgra = cpu_ycc.to_bgra();
                         assert_eq!(
                             gbgra,
@@ -186,18 +245,25 @@ fn main() {
                     gbgra.to_vec()
                 } else {
                     let t1 = Instant::now();
-                    let decoded = dec.decode_frame(&res.bytes).expect("decoder must succeed");
+                    let decoded = dec.decode_frame(&bytes).expect("decoder must succeed");
                     dec_s += t1.elapsed().as_secs_f64();
-                    if res.recon != decoded {
-                        let first_y = res.recon.y.iter().zip(&decoded.y).position(|(a, b)| a != b);
-                        let first_co = res
-                            .recon
+                    let expected_recon = if let Some(gpu_enc) = gpu_enc_opt.as_ref() {
+                        gpu_enc.recon_ycc()
+                    } else {
+                        cpu_enc_recon.unwrap()
+                    };
+                    if expected_recon != decoded {
+                        let first_y = expected_recon
+                            .y
+                            .iter()
+                            .zip(&decoded.y)
+                            .position(|(a, b)| a != b);
+                        let first_co = expected_recon
                             .co
                             .iter()
                             .zip(&decoded.co)
                             .position(|(a, b)| a != b);
-                        let first_cg = res
-                            .recon
+                        let first_cg = expected_recon
                             .cg
                             .iter()
                             .zip(&decoded.cg)
@@ -211,25 +277,25 @@ fn main() {
                 #[cfg(not(target_os = "macos"))]
                 {
                     let t1 = Instant::now();
-                    let decoded = dec.decode_frame(&res.bytes).expect("decoder must succeed");
+                    let decoded = dec.decode_frame(&bytes).expect("decoder must succeed");
                     dec_s += t1.elapsed().as_secs_f64();
-                    assert_eq!(res.recon, decoded);
+                    assert_eq!(cpu_enc_recon.unwrap(), decoded);
                     decoded.to_bgra()
                 }
             };
 
             if fi == 0 {
-                key_bytes = res.bytes.len();
+                key_bytes = bytes.len();
             }
-            total_bytes += res.bytes.len();
-            add_breakdown(&mut agg, &res.breakdown);
+            total_bytes += bytes.len();
+            add_breakdown(&mut agg, &breakdown);
 
             let m = score_bgra(bgra, &dec_bgra, w, h);
             if per_frame {
-                let b = &res.breakdown;
+                let b = &breakdown;
                 println!(
                     "  f={fi:02}: {:6.1} KB · PSNR-Y {:5.2} · sb(s={} g={} m={} c={}) mb(s={} i={} n={}) b8(s={} i={} c={} k={} ibc={} ca={} p={}) · B(crs={:.1} mod={:.1} mv={:.1} y={:.1} c={:.1} oh={:.1}) gmvs={:?}",
-                    res.bytes.len() as f64 / 1024.0,
+                    bytes.len() as f64 / 1024.0,
                     m.luma_psnr,
                     b.sb32_skip,
                     b.sb32_golden,
@@ -311,6 +377,29 @@ fn main() {
             enc_s,
             dec_s,
         );
+        if metal_enc {
+            let nf = n as f64;
+            let n_inter = (n.saturating_sub(1)).max(1) as f64;
+            println!(
+                "     metal-enc: total {:.2} ms/f ({:.1} fps) · inter {:.2} ms/f ({:.1} fps, gpu {:.2} ms/f) · breakdown: up {:.2} + gpu_wall {:.2} (hw {:.2}) + gmv {:.2} + ser {:.2} + cache {:.2} ms/f{}",
+                menc_total_s * 1000.0 / nf,
+                nf / menc_total_s.max(1e-9),
+                menc_inter_s * 1000.0 / n_inter,
+                n_inter / menc_inter_s.max(1e-9),
+                menc_inter_exec_s * 1000.0 / n_inter,
+                menc_up_s * 1000.0 / nf,
+                menc_gpu_wall_s * 1000.0 / nf,
+                menc_gpu_exec_s * 1000.0 / nf,
+                menc_gmv_s * 1000.0 / nf,
+                menc_ser_s * 1000.0 / nf,
+                menc_cache_s * 1000.0 / nf,
+                if verify_cpu || !metal_dec {
+                    " [bit-exact vs CPU verified]"
+                } else {
+                    ""
+                },
+            );
+        }
         if metal_dec {
             let nf = n as f64;
             let n_inter = (n.saturating_sub(1)).max(1) as f64;

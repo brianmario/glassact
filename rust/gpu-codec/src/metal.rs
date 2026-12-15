@@ -650,6 +650,26 @@ impl<'a> MetalComputeEncoder<'a> {
     }
 
     #[inline]
+    pub fn dispatch_threadgroups_indirect(
+        &self,
+        indirect_buf: &MetalBuffer,
+        indirect_offset: usize,
+        tpg: MTLSize,
+    ) {
+        let f: unsafe extern "C" fn(Id, Sel, Id, usize, MTLSize) =
+            unsafe { mem::transmute(objc_msgSend as *const ()) };
+        unsafe {
+            f(
+                self.raw,
+                sel(c"dispatchThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerThreadgroup:"),
+                indirect_buf.raw,
+                indirect_offset,
+                tpg,
+            )
+        };
+    }
+
+    #[inline]
     pub fn dispatch_threads(&self, grid: MTLSize, tpg: MTLSize) {
         let f: unsafe extern "C" fn(Id, Sel, MTLSize, MTLSize) =
             unsafe { mem::transmute(objc_msgSend as *const ()) };

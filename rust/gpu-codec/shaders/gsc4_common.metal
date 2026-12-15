@@ -166,37 +166,62 @@ inline void tg_forward_tx(
         if (tid < n) {
             uint row = tid * n;
             for (uint k = 0u; k < n; ++k) {
-                long acc = 0L;
+                // Row pass: |s| <= 1024, |dct| <= 8192, half_n <= 16 => |acc| <= 1.34e8 (always fits int32!)
+                int acc = 0;
                 if ((k & 1u) == 0u) {
                     for (uint i = 0u; i < half_n; ++i) {
-                        long s = long(residual[row + i]) + long(residual[row + (n - 1u - i)]);
-                        acc += long(dct_coeff(n, k, i)) * s;
+                        int s = int(residual[row + i]) + int(residual[row + (n - 1u - i)]);
+                        acc += dct_coeff(n, k, i) * s;
                     }
                 } else {
                     for (uint i = 0u; i < half_n; ++i) {
-                        long d = long(residual[row + i]) - long(residual[row + (n - 1u - i)]);
-                        acc += long(dct_coeff(n, k, i)) * d;
+                        int d = int(residual[row + i]) - int(residual[row + (n - 1u - i)]);
+                        acc += dct_coeff(n, k, i) * d;
                     }
                 }
-                tmp[row + k] = round_shift_i64(acc, GSC_FIX_BITS - GSC_TX_SCALE_SHIFT);
+                tmp[row + k] = round_shift_i32(acc, GSC_FIX_BITS - GSC_TX_SCALE_SHIFT);
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (tid < n) {
-            for (uint k = 0u; k < n; ++k) {
-                long acc = 0L;
-                if ((k & 1u) == 0u) {
-                    for (uint i = 0u; i < half_n; ++i) {
-                        long s = long(tmp[i * n + tid]) + long(tmp[(n - 1u - i) * n + tid]);
-                        acc += long(dct_coeff(n, k, i)) * s;
+            int col_lim = (n == 32u) ? 8000 : ((n == 16u) ? 16000 : 32000);
+            bool cfit32 = true;
+            for (uint i = 0u; i < n; ++i) {
+                int v = tmp[i * n + tid];
+                if (v <= -col_lim || v >= col_lim) cfit32 = false;
+            }
+            if (cfit32) {
+                for (uint k = 0u; k < n; ++k) {
+                    int acc = 0;
+                    if ((k & 1u) == 0u) {
+                        for (uint i = 0u; i < half_n; ++i) {
+                            int s = tmp[i * n + tid] + tmp[(n - 1u - i) * n + tid];
+                            acc += dct_coeff(n, k, i) * s;
+                        }
+                    } else {
+                        for (uint i = 0u; i < half_n; ++i) {
+                            int d = tmp[i * n + tid] - tmp[(n - 1u - i) * n + tid];
+                            acc += dct_coeff(n, k, i) * d;
+                        }
                     }
-                } else {
-                    for (uint i = 0u; i < half_n; ++i) {
-                        long d = long(tmp[i * n + tid]) - long(tmp[(n - 1u - i) * n + tid]);
-                        acc += long(dct_coeff(n, k, i)) * d;
-                    }
+                    coeffs[k * n + tid] = round_shift_i32(acc, GSC_FIX_BITS);
                 }
-                coeffs[k * n + tid] = round_shift_i64(acc, GSC_FIX_BITS);
+            } else {
+                for (uint k = 0u; k < n; ++k) {
+                    long acc = 0L;
+                    if ((k & 1u) == 0u) {
+                        for (uint i = 0u; i < half_n; ++i) {
+                            long s = long(tmp[i * n + tid]) + long(tmp[(n - 1u - i) * n + tid]);
+                            acc += long(dct_coeff(n, k, i)) * s;
+                        }
+                    } else {
+                        for (uint i = 0u; i < half_n; ++i) {
+                            long d = long(tmp[i * n + tid]) - long(tmp[(n - 1u - i) * n + tid]);
+                            acc += long(dct_coeff(n, k, i)) * d;
+                        }
+                    }
+                    coeffs[k * n + tid] = round_shift_i64(acc, GSC_FIX_BITS);
+                }
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -206,19 +231,19 @@ inline void tg_forward_tx(
         if (tid < n) {
             uint row = tid * n;
             for (uint k = 0u; k < n; ++k) {
-                long acc = 0L;
+                int acc = 0;
                 if ((k & 1u) == 0u) {
                     for (uint i = 0u; i < half_n; ++i) {
-                        long s = long(residual[row + i]) + long(residual[row + (n - 1u - i)]);
-                        acc += long(dct_coeff(n, k, i)) * s;
+                        int s = int(residual[row + i]) + int(residual[row + (n - 1u - i)]);
+                        acc += dct_coeff(n, k, i) * s;
                     }
                 } else {
                     for (uint i = 0u; i < half_n; ++i) {
-                        long d = long(residual[row + i]) - long(residual[row + (n - 1u - i)]);
-                        acc += long(dct_coeff(n, k, i)) * d;
+                        int d = int(residual[row + i]) - int(residual[row + (n - 1u - i)]);
+                        acc += dct_coeff(n, k, i) * d;
                     }
                 }
-                coeffs[row + k] = round_shift_i64(acc, GSC_FIX_BITS - GSC_TX_SCALE_SHIFT);
+                coeffs[row + k] = round_shift_i32(acc, GSC_FIX_BITS - GSC_TX_SCALE_SHIFT);
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -227,19 +252,19 @@ inline void tg_forward_tx(
     // TX_V_DCT
     if (tid < n) {
         for (uint k = 0u; k < n; ++k) {
-            long acc = 0L;
+            int acc = 0;
             if ((k & 1u) == 0u) {
                 for (uint i = 0u; i < half_n; ++i) {
-                    long s = long(residual[i * n + tid]) + long(residual[(n - 1u - i) * n + tid]);
-                    acc += long(dct_coeff(n, k, i)) * s;
+                    int s = int(residual[i * n + tid]) + int(residual[(n - 1u - i) * n + tid]);
+                    acc += dct_coeff(n, k, i) * s;
                 }
             } else {
                 for (uint i = 0u; i < half_n; ++i) {
-                    long d = long(residual[i * n + tid]) - long(residual[(n - 1u - i) * n + tid]);
-                    acc += long(dct_coeff(n, k, i)) * d;
+                    int d = int(residual[i * n + tid]) - int(residual[(n - 1u - i) * n + tid]);
+                    acc += dct_coeff(n, k, i) * d;
                 }
             }
-            coeffs[k * n + tid] = round_shift_i64(acc, GSC_FIX_BITS - GSC_TX_SCALE_SHIFT);
+            coeffs[k * n + tid] = round_shift_i32(acc, GSC_FIX_BITS - GSC_TX_SCALE_SHIFT);
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);

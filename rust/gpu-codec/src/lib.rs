@@ -23,6 +23,8 @@ pub mod filter;
 pub mod metal;
 #[cfg(target_os = "macos")]
 pub mod metal_decoder;
+#[cfg(target_os = "macos")]
+pub mod metal_encoder;
 pub mod predict;
 pub mod rans;
 pub mod scap;
