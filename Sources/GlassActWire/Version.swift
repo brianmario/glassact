@@ -25,8 +25,10 @@ public enum WireVersion {
     }
 }
 
-/// §3.2 pixel formats. Only BGRA8 sRGB is defined; 2 (RGB10A2) and 3
-/// (RGBA16F) are reserved.
+/// §3.2 pixel formats. `1` = BGRA8 (sRGB, or Display P3 with `WireCaps.colorP3`),
+/// `2` = RGB10A2 (`'l10r'` little-endian `A2R10G10B10`, Display P3 SDR or PQ HDR
+/// with `WireCaps.color10Bit` / `colorHDR`), `3` (RGBA16F) reserved.
 public enum PixelFormat {
     public static let bgra8sRGB: UInt8 = 1
+    public static let rgb10a2: UInt8 = 2
 }

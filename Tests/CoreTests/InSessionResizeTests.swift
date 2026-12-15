@@ -118,6 +118,36 @@ import GlassActTestSupport
     /// The same with video showing: a session that just connected shows the
     /// pinned region's video while the canvas under it may still be black, so
     /// the placeholder is what was on screen, video included.
+    /// A resize keeps what the session learned of the link (#165). The re-HELLO's round
+    /// trip waits on the Viewer rebuilding its canvas (205 ms live, on a LAN at ~10 ms):
+    /// seeded from it, SRTT took ~20 s to decay and the tile governor started over at a
+    /// rate set by it (2.0 → 0.2 MB/s), so the resize's repaint took ~10 s.
+    @Test func aResizeKeepsTheLinksReadings() {
+        var rng = SplitMix64(seed: 165)
+        var faults = FaultConfig.none
+        (faults.latencyMinUS, faults.latencyMaxUS) = (5_000, 5_000)  // ~10 ms round trips
+        let h = Harness(width: 640, height: 384, faults: faults)
+        for _ in 0..<20 {
+            h.frame.fillRandom(&rng)
+            h.encodeFrame()
+            h.run(untilUS: h.now + 100_000)
+        }
+        #expect(h.settle())
+        let srtt = h.host.srttUS, rate = h.host.stats.governorRate
+        #expect(srtt > 0 && srtt < 150_000 && rate > 0, "setup: srtt \(srtt) µs, rate \(rate) B/s")
+
+        h.reconfigure(width: 512, height: 384, viewerBusyUS: 200_000)
+        h.frame.fillRandom(&rng)
+        h.encodeFrame()  // (the governor's rate as the first tick at the new size reads it)
+        #expect(h.viewer.grid?.width == 512, "the resize went through")
+        // (a PING answered late during the rebuild may move SRTT an eighth of the way)
+        #expect(h.host.srttUS < srtt + 60_000, "SRTT \(h.host.srttUS) µs, from \(srtt) before the resize")
+        #expect(h.host.stats.governorRate >= rate * 9 / 10,
+                "the governor kept its rate: \(h.host.stats.governorRate) B/s, from \(rate)")
+        #expect(h.settle())
+        #expect(h.canvasMatchesFrame())
+    }
+
     @Test func thePlaceholderIncludesTheVideoThatWasShowing() {
         let h = Harness(width: 512, height: 384, video: true)
         for i in stride(from: 0, to: h.frame.bytes.count, by: 4) {
@@ -136,5 +166,42 @@ import GlassActTestSupport
                 "what was on screen, scaled (canvas under the video: \(String(describing: canvasUnder))): \(String(describing: seeded))")
         #expect(h.settle())
         #expect(h.canvasMatchesFrame())
+    }
+
+    /// An in-session rebuild at the *same* pixel dimensions (e.g. picking a
+    /// fullscreen/display-sized window after unlocking, or switching between two
+    /// identical displays) must still reconfigure, fire `onGeometryChanged`,
+    /// reset `hasCurrentPicture` until real frames of the new target land (so no
+    /// stale Lock Screen frame flashes), and settle byte-exact.
+    @Test func sameDimensionReconfigureFiresGeometryChangedAndResetsCurrentPicture() {
+        var rng = SplitMix64(seed: 77)
+        let h = Harness(width: 320, height: 240)
+        #expect(!h.viewer.hasCurrentPicture)
+        h.frame.fillRandom(&rng)
+        h.encodeFrame()
+        #expect(h.settle())
+        #expect(h.viewer.hasCurrentPicture)
+        let initialFirstContent = h.viewer.milestones.firstContentUS
+        #expect(initialFirstContent > 0)
+
+        var geometryEvents: [(Int, Int)] = []
+        var pictureDuringCallback: Bool?
+        h.viewer.onGeometryChanged = { [viewer = h.viewer] w, h in
+            geometryEvents.append((w, h))
+            pictureDuringCallback = viewer.hasCurrentPicture
+        }
+
+        h.reconfigure(width: 320, height: 240)
+        #expect(geometryEvents.count == 1 && geometryEvents[0] == (320, 240))
+        #expect(pictureDuringCallback == false, "hasCurrentPicture resets on reconfigure until fresh content lands")
+        #expect(!h.viewer.hasCurrentPicture, "still false before the new engine sends any frame")
+        #expect(h.viewer.milestones.firstContentUS == initialFirstContent,
+                "session-wide connect milestone stays intact across reconfigure")
+
+        h.frame.fillRandom(&rng)
+        h.encodeFrame()
+        #expect(h.settle())
+        #expect(h.viewer.hasCurrentPicture, "becomes true once the new target's picture arrives")
+        #expect(h.canvasMatchesFrame(), "byte-exact at the same dimensions after target switch")
     }
 }

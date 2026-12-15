@@ -150,10 +150,11 @@ import GlassActTestSupport
             return
         }
 
-        // Dial 1: correct control port, dead datagram port.
+        // Dial 1: legacy two-tunnel dial with correct control port, dead datagram port.
         let brokenLog = StateLog()
         let broken = QUICTransport.connect(host: "127.0.0.1", port: port, fingerprint: fingerprint,
                                            datagramPort: 9, queue: DispatchQueue(label: "test.broken"))
+        broken.forceLegacyTwoTunnel = true
         broken.onState = { brokenLog.append($0) }
         broken.start()
         let limit = QUICTransport.establishTimeoutS + 5

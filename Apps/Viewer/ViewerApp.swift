@@ -1,4 +1,5 @@
 import AppKit
+import GlassActAV1Decode
 import GlassActCore
 import GlassActSession
 import GlassActTransport
@@ -14,7 +15,7 @@ import os
 /// itself gets its own window, titled with the host's name.
 @main
 @MainActor
-final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuItemValidation {
+final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuItemValidation, NSMenuDelegate {
     /// Status paper trail. stdout only exists under Xcode/terminal; os_log
     /// makes `log show --predicate 'subsystem == "app.glassact.viewer"'` work
     /// for Finder-launched instances too.
@@ -42,14 +43,36 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         app.run()
     }
 
-    private let model = ConnectModel()
+    private let settings = ViewerSettings.shared
+    private let permissions = ViewerPermissions()
+    /// Remembered host keys (trust on first use, ~/Library/Application Support/Glass Act/known_host_keys).
+    private let knownHosts = KnownHosts(
+        url: AppPaths.dataDirectory.appendingPathComponent(IdentityFiles.knownHosts))
+    /// Saved/recent hosts with cross-interface deduplication, thumbnails, and per-host settings.
+    private let savedHosts = SavedHostStore(directory: AppPaths.dataDirectoryURL)
+    private lazy var model = ConnectModel(savedHosts: savedHosts, knownHosts: knownHosts, permissions: permissions)
+    private let recentHostsMenu = NSMenu(title: "Connect to Recent")
+    private var thumbnailTimer: Timer?
     /// MetricKit crash and hang reports, and the notice after one (§13).
     private var crashReporter: CrashReporter!
     /// Sparkle updates (§13).
     private var updater: AppUpdater!
-    private let settings = ViewerSettings.shared
-    private var connectWindow: NSWindow!
+    private var connectWindow: NSWindow?
+    private var connectHosting: NSHostingController<ConnectView>?
+    private var setupWindow: NSWindow?
+    private var setupHosting: NSHostingController<SetupView>?
+    private var setupTimer: Timer?
+    private var setupRefitPending = false
+    /// True while showing first-launch / upgrade Setup before Connect has appeared.
+    private var isInitialSetup = false
+    private static let setupVersionKey = "glassact.viewer.setupVersion"
+    private static let currentSetupVersion = 1
     private var settingsWindow: NSWindow?
+    private var settingsTimer: Timer?
+    private var uninstallWindow: NSWindow?
+    private var uninstallHosting: NSHostingController<UninstallView>?
+    private var uninstallRefitPending = false
+    private var isUninstalling = false
     private var canvasWindow: NSWindow?
     private var controller: ViewerController?
     private var configurePoll: Timer?
@@ -57,6 +80,8 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     /// window (`presentOnFirstPicture`).
     private var picturePoll: Timer?
     private var picturePollInFlight = false
+    private var picturePollGeneration = 0
+    private var picturePollSharedWindow = false
     /// The scheduled automatic redial, cancellable from the connect window.
     private var pendingRedial: DispatchWorkItem?
     /// When this run of approval-wait redials began (nil when not waiting).
@@ -68,9 +93,8 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     private var viewerIdentity: SecIdentity?
     private var viewerIdentitySource = ""
     private var viewerFingerprint = ""
-    /// Remembered host keys (trust on first use, ~/Library/Application Support/Glass Act/known_host_keys).
-    private let knownHosts = KnownHosts(
-        url: AppPaths.dataDirectory.appendingPathComponent(IdentityFiles.knownHosts))
+    /// Remembered session window content sizes per host and display mode (#194).
+    private let windowSizes = SessionWindowSizeStore()
     private var dialHost = ""
     private var dialPort: UInt16 = 0
     /// The key this dial pinned ("" = trust on first use).
@@ -90,20 +114,35 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     private var noPause = false
     private var cursorMetadata = true
     private var reconnect = ReconnectPolicy()
-    // Single-window mode
-    private var singleWindowMode = false
-    private var selectedWindowID: UInt32 = 0
+    // Single-window mode + Host screen-lock flow (§4.10)
+    private var singleWindowFlow = SingleWindowFlow()
+    private var singleWindowMode: Bool { singleWindowFlow.sharingSingleWindow }
+    private var selectedWindowID: UInt32 { singleWindowFlow.selectedWindowID }
     private var selectedWindowTitle = ""
     private var windowPicker: WindowPicker?
-    /// The app asked for the host's window list (the picker opens for those
-    /// answers only — an agent's list_windows mustn't pop UI at the person).
-    private var windowListRequested = false
+    /// Display choice (§4.10): the title bar's Displays overview popover and View ▸ Displays.
+    private let displaysMenu = DisplaysMenu()
+    // Remote unlock (§4.10): interactive Lock Screen banner + optional sheet + pending Keychain save.
+    private let unlockModel = RemoteUnlockModel()
+    private var unlockSheetWindow: NSWindow?
+    private var pendingUnlockSaveSecret: SecretBytes?
+    private var pendingUnlockSaveFingerprint: String?
+    private var pendingUnlockSaveTimer: Timer?
+    private var unlockSendTimeoutWork: DispatchWorkItem?
+    private var pendingSignInSecret: SecretBytes?
+    /// The picture's grid now: the window's first, then each in-session change (a display
+    /// pick, a refit), for the live subtitle's size.
+    private var shownGrid: TileGrid?
     // Agents (Settings › Agents): the socket other programs on this Mac use
     // to drive this session, and whether one is driving right now.
     private let agentTarget = AgentTarget()
     private var agentServer: AgentSocketServer?
     private var agentActive = false
     private var agentIdleTimer: Timer?
+    // System shortcuts (View › Send System Shortcuts, Settings › Keyboard, #47).
+    private let systemShortcutTap = SystemShortcutTap()
+    private var menuTracking = false
+    private var voiceOverObserver: NSKeyValueObservation?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         do {
@@ -132,16 +171,53 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         updater = AppUpdater { [weak self] text in self?.note(text) }
         updater.start()
         model.restore()
+        let isUpgrade = !model.host.isEmpty || !model.recents.isEmpty || !savedHosts.hosts.isEmpty
         model.onConnect = { [weak self] in self?.connect() }
         model.onCancel = { [weak self] in self?.cancelConnecting() }
         model.onSignIn = { [weak self] in self?.signIn() }
+        model.onOpenSettings = { [weak self] in self?.showSettings() }
+        model.onForgetHostKey = { [weak self] host in self?.forgetKeysForSavedHost(host) }
+        permissions.onAccessibilityGranted = { [weak self] in
+            guard let self else { return }
+            if (self.setupWindow != nil || self.settingsWindow?.isVisible == true)
+                && !self.settings.sendSystemShortcuts {
+                self.settings.sendSystemShortcuts = true
+            }
+            self.updateSystemShortcutCapture()
+        }
         buildMainMenu()
-        buildConnectWindow()
-        NSApp.activate()
         NotificationCenter.default.addObserver(forName: ViewerSettings.allowAgentsChanged, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.updateAgentSharing() }
         }
         updateAgentSharing()
+        systemShortcutTap.onKey = { [weak self] key in
+            self?.handleCapturedSystemKey(key)
+        }
+        systemShortcutTap.onEvent = { detail in
+            SessionLog.shared.write("system_shortcuts", detail)
+        }
+        NotificationCenter.default.addObserver(forName: ViewerSettings.sendSystemShortcutsChanged, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.updateSystemShortcutCapture(promptIfNeeded: self.settings.sendSystemShortcuts)
+            }
+        }
+        NotificationCenter.default.addObserver(forName: NSMenu.didBeginTrackingNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.menuTracking = true
+                self?.controller?.releaseHeldInput()
+                self?.updateSystemShortcutCapture()
+            }
+        }
+        NotificationCenter.default.addObserver(forName: NSMenu.didEndTrackingNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.menuTracking = false
+                self?.updateSystemShortcutCapture()
+            }
+        }
+        voiceOverObserver = NSWorkspace.shared.observe(\.isVoiceOverEnabled) { [weak self] _, _ in
+            DispatchQueue.main.async { MainActor.assumeIsolated { self?.updateSystemShortcutCapture() } }
+        }
         if viewerFingerprint.isEmpty {
             model.notice = .init(kind: .problem,
                                  text: "This viewer has no identity, so hosts will refuse it. See the session log.")
@@ -169,19 +245,54 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         }
         if args.contains("--prefer-sharpness") { settings.motionPreference = 1 }
         if args.contains("--prefer-smoothness") { settings.motionPreference = 2 }
+        switch value(of: "--color") {
+        case "auto", "p3": settings.colorPreference = ColorPreference.automatic.rawValue
+        case "10bit": settings.colorPreference = ColorPreference.tenBit.rawValue
+        case "hdr": settings.colorPreference = ColorPreference.hdr.rawValue
+        default: break
+        }
         // Prefill from args, but only auto-dial when explicitly asked
         // (--auto-connect / --connect) — otherwise wait for the Connect button.
-        if let host = value(of: "--host") { model.host = host }
+        if let host = value(of: "--host") {
+            model.host = host
+            model.activeHostID = nil
+            model.activeSettings = settings.defaultConnectionSettings
+        }
         if let port = value(of: "--port") { model.port = port }
         if let fp = value(of: "--fingerprint") { model.hostKey = fp }
-        if args.contains("--auto-connect") || args.contains("--connect") {
-            connect()
+        if args.contains("--prefer-sharpness") || args.contains("--prefer-smoothness")
+            || value(of: "--quality-floor") != nil || value(of: "--color") != nil {
+            model.activeSettings = settings.defaultConnectionSettings
+        }
+        let autoConnect = args.contains("--auto-connect") || args.contains("--connect")
+        let seenSetup = UserDefaults.standard.integer(forKey: Self.setupVersionKey)
+        let needsSetup = seenSetup < Self.currentSetupVersion
+            && !autoConnect
+            && !(isUpgrade && permissions.accessibility)
+        if needsSetup {
+            isInitialSetup = true
+            // Upgrading users likely already granted Local Network; check silently
+            // so the Setup row starts green instead of showing Allow….
+            if isUpgrade { model.nearby.start() }
+            showSetup(mode: isUpgrade ? .upgrade : .firstLaunch)
+        } else {
+            if seenSetup < Self.currentSetupVersion && !autoConnect {
+                UserDefaults.standard.set(Self.currentSetupVersion, forKey: Self.setupVersionKey)
+            }
+            showConnectWindow()
+            if autoConnect { connect() }
         }
     }
 
     /// Clicking the Dock icon with nothing on screen brings back the connect window.
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        if !flag { showConnectWindow() }
+        if !flag {
+            if isInitialSetup, let setupWindow {
+                setupWindow.makeKeyAndOrderFront(nil)
+            } else {
+                showConnectWindow()
+            }
+        }
         return true
     }
 
@@ -295,20 +406,104 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     }
 
     @objc private func showConnectWindow() {
+        if connectWindow == nil {
+            buildConnectWindow()
+        }
         connectWindow?.makeKeyAndOrderFront(nil)
         NSApp.activate()
     }
 
+    @objc private func showNewConnectionSheet() {
+        showConnectWindow()
+        if model.phase == .idle {
+            model.showingNewConnection = true
+        }
+    }
+
+    @objc private func showPermissions() {
+        showSetup(mode: .manage)
+    }
+
+    private func showSetup(mode: SetupView.Mode) {
+        permissions.refresh()
+        if let setupWindow {
+            setupWindow.makeKeyAndOrderFront(nil)
+            NSApp.activate()
+            return
+        }
+        let view = SetupView(permissions: permissions, nearby: model.nearby, mode: mode,
+                             onContentSizeChanged: { [weak self] in self?.scheduleSetupWindowRefit() },
+                             onDone: { [weak self] in self?.finishSetup() })
+        let hosting = NSHostingController(rootView: view)
+        hosting.sizingOptions = HostedWindowSizing.sizingOptions
+        let window = NSWindow(contentViewController: hosting)
+        window.styleMask = [.titled, .closable, .fullSizeContentView]
+        window.titlebarAppearsTransparent = true
+        window.titleVisibility = .hidden
+        window.title = mode == .manage ? "Permissions" : "Set Up Glass Act Viewer"
+        window.isMovableByWindowBackground = true
+        window.isReleasedWhenClosed = false
+        window.delegate = self
+        HostedWindowSizing.fitInitial(window, hosting)
+        window.center()
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate()
+        setupWindow = window
+        setupHosting = hosting
+        setupTimer?.invalidate()
+        setupTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.permissions.refresh()
+                self?.scheduleSetupWindowRefit()
+            }
+        }
+    }
+
+    private func finishSetup() {
+        setupWindow?.close() // windowWillClose marks completion and opens Connect on initial setup
+    }
+
+    private func scheduleSetupWindowRefit() {
+        guard !HostedWindowSizing.swiftUISizesWindows, !setupRefitPending else { return }
+        setupRefitPending = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.setupRefitPending = false
+            guard let window = self.setupWindow, let hosting = self.setupHosting else { return }
+            HostedWindowSizing.fit(window, hosting)
+        }
+    }
+
     @objc private func showSettings() {
+        permissions.refresh()
         if settingsWindow == nil {
-            let view = SettingsView(settings: settings, viewerFingerprint: viewerFingerprint, knownHosts: knownHosts,
-                                    nearby: model.nearby)
-            let window = NSWindow(contentViewController: NSHostingController(rootView: view))
+            let view = SettingsView(settings: settings, permissions: permissions, viewerFingerprint: viewerFingerprint,
+                                    knownHosts: knownHosts, nearby: model.nearby) { [weak self] key, fingerprint in
+                self?.forgetRememberedWindowSizes(addressKey: key, fingerprint: fingerprint)
+            }
+            let hosting = NSHostingController(rootView: view)
+            // A scrolling grouped Form shouldn't fight user resizing (or trip
+            // the macOS < 27 update-constraints loop, #173): give the window
+            // explicit bounds and let the user resize freely.
+            hosting.sizingOptions = []
+            let window = NSWindow(contentViewController: hosting)
             window.title = "Settings"
-            window.styleMask = [.titled, .closable]
+            window.styleMask = [.titled, .closable, .resizable]
+            window.contentMinSize = NSSize(width: 460, height: 380)
+            let initialHeight = min(640, (NSScreen.main?.visibleFrame.height ?? 720) - 80)
+            window.setContentSize(NSSize(width: 540, height: max(420, initialHeight)))
+            if !window.setFrameUsingName("GlassActViewerSettings") {
+                window.center()
+            }
+            window.setFrameAutosaveName("GlassActViewerSettings")
             window.isReleasedWhenClosed = false
-            window.center()
+            window.delegate = self
             settingsWindow = window
+        }
+        if settingsTimer == nil {
+            settingsTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+                MainActor.assumeIsolated { self?.permissions.refresh() }
+            }
         }
         settingsWindow?.makeKeyAndOrderFront(nil)
         NSApp.activate()
@@ -316,6 +511,122 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
 
     @objc private func showAbout() {
         AboutPanel.show(tagline: "Shows and controls another Mac’s screen — pixel-exact, over a lossy network.")
+    }
+
+    @objc private func showUninstall() {
+        if let uninstallWindow {
+            uninstallWindow.makeKeyAndOrderFront(nil)
+            NSApp.activate()
+            return
+        }
+        permissions.refresh()
+        let privacyAnchor: String? = permissions.accessibility ? "Privacy_Accessibility" : nil
+        let privacyActions: [UninstallConfig.PrivacyAction] = permissions.accessibility
+            ? [
+                .init(title: "Device Control…", anchor: "Privacy_Accessibility"),
+                .init(title: "Privacy & Security…", anchor: nil),
+            ]
+            : [.init(title: "Privacy & Security…", anchor: nil)]
+        let config = UninstallConfig(
+            appName: "Glass Act Viewer",
+            subtitle: "Removes Glass Act Viewer’s key, data, logs, and preferences, then reveals the app in Finder so you can drag it to the Trash.",
+            activeSessionWarning: controller != nil
+                ? "Your active session will be disconnected."
+                : nil,
+            items: [
+                .init(symbol: "key.fill", tint: .orange, title: "Keychain Identity & Passwords",
+                      detail: "This Mac’s viewer key and any saved Remote Unlock passwords in the keychain. If you reinstall later, hosts will ask you to sign in or approve again."),
+                .init(symbol: "folder.fill", tint: .blue, title: "Viewer Data & Logs",
+                      detail: "Remembered host keys, session logs, crash reports, and the local agent socket."),
+                .init(symbol: "gearshape.fill", tint: .gray, title: "Preferences",
+                      detail: "Saved hosts, recent connections, window sizes, and Viewer settings."),
+                .init(symbol: "folder.fill", tint: .red, title: "Glass Act Viewer.app",
+                      detail: "Revealed in Finder so you can drag it to the Trash (macOS doesn’t let sandboxed apps trash themselves)."),
+            ],
+            privacyDetail: "macOS doesn’t let apps remove their own privacy permissions. If you granted Glass Act Viewer "
+                + "permissions (such as \(UninstallConfig.deviceControlPaneName), Local Network, or Paste from Other Apps), "
+                + "remove them in System Settings.",
+            privacyActions: privacyActions,
+            defaultOpenPrivacy: permissions.accessibility
+                || model.nearby.access == .allowed
+                || permissions.clipboard == .alwaysAllow,
+            defaultPrivacyAnchor: privacyAnchor,
+            fallbackTitle: "Glass Act Viewer Data Removed",
+            fallbackDetail: "Drag Glass Act Viewer from Finder to the Trash, then quit."
+        )
+        let view = UninstallView(
+            config: config,
+            onContentSizeChanged: { [weak self] in self?.scheduleUninstallWindowRefit() },
+            onCancel: { [weak self] in self?.uninstallWindow?.close() },
+            onUninstall: { [weak self] openPrivacy, finish in
+                self?.performUninstall(openPrivacy: openPrivacy, privacyAnchor: privacyAnchor, finish: finish)
+            },
+            onQuit: { NSApp.terminate(nil) }
+        )
+        let hosting = NSHostingController(rootView: view)
+        hosting.sizingOptions = HostedWindowSizing.sizingOptions
+        let window = NSWindow(contentViewController: hosting)
+        window.styleMask = [.titled, .closable, .fullSizeContentView]
+        window.titlebarAppearsTransparent = true
+        window.titleVisibility = .hidden
+        window.title = "Uninstall Glass Act Viewer"
+        window.isMovableByWindowBackground = true
+        window.isReleasedWhenClosed = false
+        window.delegate = self
+        HostedWindowSizing.fitInitial(window, hosting)
+        window.center()
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate()
+        uninstallWindow = window
+        uninstallHosting = hosting
+    }
+
+    private func scheduleUninstallWindowRefit() {
+        guard !HostedWindowSizing.swiftUISizesWindows, !uninstallRefitPending else { return }
+        uninstallRefitPending = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.uninstallRefitPending = false
+            guard let window = self.uninstallWindow, let hosting = self.uninstallHosting else { return }
+            HostedWindowSizing.fit(window, hosting)
+        }
+    }
+
+    private func performUninstall(openPrivacy: Bool, privacyAnchor: String?,
+                                  finish: @escaping @MainActor (Bool) -> Void) {
+        isUninstalling = true
+        pendingRedial?.cancel(); pendingRedial = nil
+        configurePoll?.invalidate(); configurePoll = nil
+        stopPicturePoll()
+        setupTimer?.invalidate(); setupTimer = nil
+        settingsTimer?.invalidate(); settingsTimer = nil
+        agentIdleTimer?.invalidate(); agentIdleTimer = nil
+        model.nearby.stop()
+        systemShortcutTap.stop()
+        controller?.agentDriver?.endAgentSession()
+        agentServer?.stop(); agentServer = nil
+        controller?.stop(bye: ViewerBye.quit)
+        controller?.waitUntilClosed(timeout: 1)
+        controller = nil
+        crashReporter.stop()
+        SessionLog.shared.close()
+        windowPicker?.close(); windowPicker = nil
+        teardownCanvasWindow()
+        connectWindow?.close()
+        settingsWindow?.close()
+        setupWindow?.close()
+
+        Uninstaller.removeKeychainIdentity(name: "viewer-identity")
+        HostUnlockCredentials.deleteAllPasswords()
+        _ = Uninstaller.removeViewerData(viewerSocket: AgentPaths.viewerSocket)
+        Uninstaller.removePreferences()
+
+        if openPrivacy {
+            UninstallView.openPrivacyPane(privacyAnchor)
+        }
+        NSWorkspace.shared.activateFileViewerSelecting([Bundle.main.bundleURL])
+        finish(true)
+        NSApp.terminate(nil)
     }
 
     /// The standard menus. Key equivalents are safe while a session has
@@ -349,6 +660,7 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         ] + (updater.isEnabled ? [updater.menuItem()] : []) + [
             .separator(),
             item("Settings…", #selector(showSettings), ",", target: self),
+            item("Permissions…", #selector(showPermissions), target: self),
             .separator(),
             servicesItem,
             .separator(),
@@ -357,10 +669,18 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
                  target: NSApp),
             item("Show All", #selector(NSApplication.unhideAllApplications(_:)), target: NSApp),
             .separator(),
+            item("Uninstall Glass Act…", #selector(showUninstall), target: self),
+            .separator(),
             item("Quit Glass Act Viewer", #selector(NSApplication.terminate(_:)), "q", target: NSApp),
         ])
+        recentHostsMenu.delegate = self
+        let recentItem = NSMenuItem(title: "Connect to Recent", action: nil, keyEquivalent: "")
+        recentItem.submenu = recentHostsMenu
         submenu("Connection", [
-            item("Connect…", #selector(showConnectWindow), "k", target: self),
+            item("Hosts…", #selector(showConnectWindow), "k", target: self),
+            item("New Connection…", #selector(showNewConnectionSheet), "n", target: self),
+            recentItem,
+            .separator(),
             item("Disconnect", #selector(disconnect), "d", [.command, .shift], target: self),
             item("Stop Agent", #selector(stopAgent), "", target: self),
             .separator(),
@@ -375,10 +695,29 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             item("Paste", #selector(NSText.paste(_:)), "v"),
             item("Select All", #selector(NSText.selectAll(_:)), "a"),
         ])
+        displaysMenu.onPick = { [weak self] id in self?.controller?.selectDisplay(id) }
+        displaysMenu.onRequestSnapshots = { [weak self] in self?.controller?.requestDisplaySnapshots(maxSide: 640) }
+        displaysMenu.onWillShowPopover = { [weak self] in self?.controller?.releaseHeldInput() }
+        wireUnlockModel()
+        let audioMenu = NSMenu(title: "Audio")
+        for preset in AudioBitratePreset.allCases {
+            let mi = item("Quality: \(preset.title)", #selector(selectAudioBitratePreset(_:)), target: self)
+            mi.tag = preset.rawValue
+            audioMenu.addItem(mi)
+        }
+        audioMenu.addItem(.separator())
+        audioMenu.addItem(item("Low-Latency 5 ms Packets", #selector(toggleAudioLowLatency5ms), target: self))
+        let audioMenuItem = NSMenuItem(title: "Audio", action: nil, keyEquivalent: "")
+        audioMenuItem.submenu = audioMenu
         submenu("View", [
+            // Hidden unless the host has displays to pick from (DisplaysMenu).
+            displaysMenu.viewMenuItem,
             // Mouse-driven while a session has focus: every key equivalent
             // goes to the host (CanvasView.performKeyEquivalent).
             item("Enter Full Screen", #selector(NSWindow.toggleFullScreen(_:)), "f", [.command, .control]),
+            .separator(),
+            audioMenuItem,
+            item("Send System Shortcuts", #selector(toggleSendSystemShortcuts), target: self),
         ])
         let window = submenu("Window", [
             item("Minimize", #selector(NSWindow.performMiniaturize(_:)), "m"),
@@ -408,8 +747,166 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             return agentActive
         case #selector(copyViewerFingerprint):
             return !viewerFingerprint.isEmpty
+        case #selector(showNewConnectionSheet):
+            return model.phase == .idle
+        case #selector(connectToRecentMenuItem(_:)):
+            return controller == nil && model.phase == .idle
+        case #selector(toggleSendSystemShortcuts):
+            menuItem.state = effectiveSendSystemShortcuts ? .on : .off
+            return true
+        case #selector(selectAudioBitratePreset(_:)):
+            let preset = AudioBitratePreset(rawValue: menuItem.tag) ?? .balanced
+            let activeLayout = currentEffectiveAudioLayout()
+            menuItem.title = preset.label(for: activeLayout)
+            menuItem.state = effectiveAudioBitratePreset == preset ? .on : .off
+            return true
+        case #selector(toggleAudioLowLatency5ms):
+            menuItem.state = effectiveAudioFrameDuration == .ms5 ? .on : .off
+            return true
         default:
             return true
+        }
+    }
+
+    private var effectiveSendSystemShortcuts: Bool {
+        controller != nil ? model.activeSettings.sendSystemShortcuts : settings.sendSystemShortcuts
+    }
+
+    private var effectiveAudioBitratePreset: AudioBitratePreset {
+        let raw = controller != nil ? model.activeSettings.audioBitratePreset : settings.audioBitratePreset
+        return AudioBitratePreset(rawValue: raw) ?? .balanced
+    }
+
+    private var effectiveAudioFrameDuration: AudioFrameDuration {
+        let raw = controller != nil ? model.activeSettings.audioFrameDuration : settings.audioFrameDuration
+        return AudioFrameDuration(rawValue: raw) ?? .ms10
+    }
+
+    private func currentEffectiveAudioLayout() -> AudioChannelLayout {
+        if let telemetry = controller?.audioTelemetry() {
+            switch telemetry.channels {
+            case 8: return .surround71
+            case 6: return .surround51
+            default: return .stereo
+            }
+        }
+        let raw = controller != nil ? model.activeSettings.audioChannelLayout : settings.audioChannelLayout
+        return AudioChannelLayout(rawValue: raw) ?? .stereo
+    }
+
+    private func applyLiveAudioConfig() {
+        guard let controller else { return }
+        let preset = effectiveAudioBitratePreset
+        let duration = effectiveAudioFrameDuration
+        let layout = currentEffectiveAudioLayout()
+        let bps: UInt32 = preset == .balanced ? 0 : preset.bitrateBPS(for: layout)
+        controller.sendAudioConfig(AudioConfig(bitrateBPS: bps, frameDuration: duration, fecMode: .automatic))
+    }
+
+    @objc private func selectAudioBitratePreset(_ sender: NSMenuItem) {
+        let raw = sender.tag
+        if controller != nil {
+            model.activeSettings.audioBitratePreset = raw
+            if let hostID = model.activeHostID {
+                savedHosts.updateSettings(id: hostID) { $0.audioBitratePreset = raw }
+            }
+            applyLiveAudioConfig()
+        } else {
+            settings.audioBitratePreset = raw
+        }
+    }
+
+    @objc private func toggleAudioLowLatency5ms() {
+        let next: AudioFrameDuration = effectiveAudioFrameDuration == .ms5 ? .ms10 : .ms5
+        if controller != nil {
+            model.activeSettings.audioFrameDuration = next.rawValue
+            if let hostID = model.activeHostID {
+                savedHosts.updateSettings(id: hostID) { $0.audioFrameDuration = next.rawValue }
+            }
+            applyLiveAudioConfig()
+        } else {
+            settings.audioFrameDuration = next.rawValue
+        }
+    }
+
+    @objc private func toggleSendSystemShortcuts() {
+        if controller != nil {
+            model.activeSettings.sendSystemShortcuts.toggle()
+            if let hostID = model.activeHostID {
+                savedHosts.updateSettings(id: hostID) { $0.sendSystemShortcuts = model.activeSettings.sendSystemShortcuts }
+            }
+            updateSystemShortcutCapture(promptIfNeeded: model.activeSettings.sendSystemShortcuts)
+        } else {
+            settings.sendSystemShortcuts.toggle()
+        }
+    }
+
+    // MARK: - Recent Connections menu & Dock menu
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        guard menu === recentHostsMenu else { return }
+        populateRecentHostsMenu(menu, limit: 15)
+    }
+
+    func applicationDockMenu(_ sender: NSApplication) -> NSMenu? {
+        let menu = NSMenu(title: "Glass Act")
+        let saved = model.resolvedLists.saved
+        if !saved.isEmpty {
+            let header = NSMenuItem(title: "Recent Connections", action: nil, keyEquivalent: "")
+            header.isEnabled = false
+            menu.addItem(header)
+            populateRecentHostsMenu(menu, limit: 8, clearFirst: false)
+            menu.addItem(.separator())
+        }
+        let newItem = NSMenuItem(title: "New Connection…", action: #selector(showNewConnectionSheet), keyEquivalent: "")
+        newItem.target = self
+        newItem.isEnabled = model.phase == .idle
+        menu.addItem(newItem)
+        return menu
+    }
+
+    private func populateRecentHostsMenu(_ menu: NSMenu, limit: Int, clearFirst: Bool = true) {
+        if clearFirst { menu.removeAllItems() }
+        let saved = Array(model.resolvedLists.saved.prefix(limit))
+        if saved.isEmpty {
+            let empty = NSMenuItem(title: "No Recent Connections", action: nil, keyEquivalent: "")
+            empty.isEnabled = false
+            menu.addItem(empty)
+            return
+        }
+        for resolved in saved {
+            let title = resolved.displayName
+            let item = NSMenuItem(title: title, action: #selector(connectToRecentMenuItem(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = resolved.id
+            item.image = NSImage(systemSymbolName: resolved.symbol, accessibilityDescription: nil)
+            if resolved.host.id == model.activeHostID, controller != nil {
+                item.state = .on
+            }
+            menu.addItem(item)
+        }
+    }
+
+    @objc private func connectToRecentMenuItem(_ sender: NSMenuItem) {
+        guard controller == nil, model.phase == .idle,
+              let id = sender.representedObject as? UUID,
+              let resolved = model.resolvedLists.saved.first(where: { $0.id == id })
+        else { return }
+        showConnectWindow()
+        model.connectToSaved(resolved)
+    }
+
+    private func forgetKeysForSavedHost(_ host: SavedHost) {
+        for ep in host.knownAddresses {
+            try? knownHosts.forget(host: ep.host, port: ep.port)
+            windowSizes.forget(fingerprint: host.fingerprint, addressKey: ep.normalizedKey)
+        }
+        if let fp = host.fingerprint {
+            for entry in knownHosts.all where entry.fingerprint == fp {
+                try? knownHosts.forget(key: entry.key)
+            }
+            windowSizes.forget(fingerprint: fp, addressKey: nil)
+            HostUnlockCredentials.deletePassword(forFingerprint: fp)
         }
     }
 
@@ -419,23 +916,27 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
-        true
+        !isInitialSetup && !isUninstalling
     }
 
     private func buildConnectWindow() {
-        let hosting = NSHostingController(rootView: ConnectView(model: model))
-        hosting.sizingOptions = [.preferredContentSize]
+        let view = ConnectView(model: model)
+        let hosting = NSHostingController(rootView: view)
+        hosting.sizingOptions = []
         let window = NSWindow(contentViewController: hosting)
-        window.styleMask = [.titled, .closable, .miniaturizable, .fullSizeContentView]
+        window.styleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
         window.titlebarAppearsTransparent = true
         window.titleVisibility = .hidden
-        window.title = "Connect" // Window menu
+        window.title = "Glass Act" // Window menu
+        window.minSize = NSSize(width: 580, height: 440)
+        window.setContentSize(NSSize(width: 780, height: 560))
         window.isMovableByWindowBackground = true
         window.isReleasedWhenClosed = false // ARC owns it; avoid AppKit double-release on close
-        window.setContentSize(hosting.view.fittingSize) // its real size, so centering is centered
         window.center()
+        window.setFrameAutosaveName("GlassActConnectWindow")
         window.makeKeyAndOrderFront(nil)
         connectWindow = window
+        connectHosting = hosting
     }
 
     @objc private func connect() {
@@ -463,19 +964,46 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         model.notice = nil
         if model.phase == .idle { model.phase = .connecting }
         note(trustingOnFirstUse ? "connecting to a new host (trust on first use)…" : "connecting…")
+        let sessionSettings = model.activeSettings
+        let screen = NSScreen.main ?? connectWindow?.screen ?? NSScreen.screens.first
+        let colorPref = ColorPreference(rawValue: sessionSettings.colorPreference) ?? .automatic
+        let displaySupportsP3 = screen?.canRepresent(.p3) ?? false
+        let displaySupportsEDR = (screen?.maximumPotentialExtendedDynamicRangeColorComponentValue ?? 1.0) > 1.0
+        let requestedColorCaps = colorPref.requestedCaps(displaySupportsP3: displaySupportsP3,
+                                                         displaySupportsEDR: displaySupportsEDR)
+        let audioLayout = AudioChannelLayout(rawValue: sessionSettings.audioChannelLayout) ?? .stereo
+        let audioBitrate = AudioBitratePreset(rawValue: sessionSettings.audioBitratePreset) ?? .balanced
+        let audioFrameDuration = AudioFrameDuration(rawValue: sessionSettings.audioFrameDuration) ?? .ms10
         let controller = ViewerController(host: host, port: port, fingerprint: fingerprint,
                                           identity: viewerIdentity, cursorMetadata: cursorMetadata,
-                                          av1: settings.videoAV1)
+                                          videoDecoders: .glassAct(av1: sessionSettings.videoAV1),
+                                          maximumFramesPerSecond: screen?.maximumFramesPerSecond ?? 60,
+                                          // The Host is still sharing a display while the picker opens.
+                                          systemAudio: model.shareMode != .window,
+                                          audioChannelLayout: audioLayout,
+                                          audioBitratePreset: audioBitrate,
+                                          audioFrameDuration: audioFrameDuration,
+                                          requestedColorCaps: requestedColorCaps)
         controller.pasteboard = MacPasteboard()
         controller.onStatus = { text in
             print("glassact-viewer: \(text)")
             SessionLog.shared.text("status", text)
             Self.log.notice("\(text, privacy: .public)")
         }
-        hostNoticeText = nil
+        canvasNotice = nil
+        resetRemoteUnlockForNewDial()
+        displaysMenu.clearSnapshots()
         controller.onHostNotice = { [weak self, weak controller] code in
             guard let self, let controller, self.controller === controller else { return }
             self.hostNoticeChanged(code)
+        }
+        controller.onUnlockState = { [weak self, weak controller] state in
+            guard let self, let controller, self.controller === controller else { return }
+            self.handleUnlockState(state)
+        }
+        controller.onDisplaySnapshot = { [weak self, weak controller] snapshot in
+            guard let self, let controller, self.controller === controller else { return }
+            self.displaysMenu.receiveSnapshot(snapshot)
         }
         // Identity-checked: a late failure from a controller we already
         // replaced must not tear down the new session.
@@ -487,9 +1015,9 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             guard let self, let controller, self.controller === controller else { return }
             self.handleHostKeyChanged(expected: expected, presented: presented)
         }
-        controller.onWindowList = { [weak self] windows in
-            guard let self, self.windowListRequested else { return }
-            self.windowListRequested = false
+        controller.onWindowList = { [weak self, weak controller] windows in
+            guard let self, let controller, self.controller === controller,
+                  self.singleWindowFlow.receivedWindowList() else { return }
             self.showWindowPicker(windows)
         }
         controller.onHostEndedSession = { [weak self, weak controller] reason in
@@ -500,9 +1028,18 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             guard let self, let controller, self.controller === controller else { return }
             self.handleIncompatibleHost(version)
         }
-        controller.onGeometryChanged = { [weak self] w, h in self?.handleGeometryChanged(w, h) }
-        singleWindowMode = model.shareMode == .window
-        controller.setQualityPrefs(floor: settings.qualityFloor, motionPreference: settings.motionPreference)
+        controller.onGeometryChanged = { [weak self, weak controller] w, h in
+            guard let self, let controller, self.controller === controller else { return }
+            self.handleGeometryChanged(w, h)
+        }
+        controller.onDisplayPickerChanged = { [weak self, weak controller] in
+            guard let self, let controller, self.controller === controller else { return }
+            self.displaysMenu.update(controller.displayPicker)
+        }
+        singleWindowFlow.beginSession(singleWindow: model.shareMode == .window)
+        controller.singleWindow = singleWindowFlow.userChoseSingleWindow
+        controller.setQualityPrefs(floor: sessionSettings.qualityFloor,
+                                   motionPreference: sessionSettings.motionPreference)
         self.controller = controller
         updateAgentSharing() // a new dial gets a new driver; agents keep their socket
         if noPause {
@@ -515,7 +1052,9 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         // the host holds pixels until settled — no data at a rejected size.
         // Single-window mode skips this: the canvas is the window's own pixels,
         // so there's no display resolution to negotiate.
-        if !singleWindowMode, let screen = NSScreen.main {
+        handshakeUsedRememberedSize = false
+        if !singleWindowFlow.userChoseSingleWindow,
+           let screen {
             let mode = model.resolution.rawValue + 1 // 1=ClientRes 2=Scale 3=Native 4=Virtual
             let scale = Int(screen.backingScaleFactor)
             // frame, not visibleFrame: display MODES are full-screen sizes.
@@ -523,14 +1062,27 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             if mode == Int(GeometryMode.virtualDisplay) || mode == Int(GeometryMode.scale) {
                 // A virtual display the size of the session window (it then
                 // follows the window — see requestVirtualDisplaySize): the
-                // last windowed size on this screen, else most of the screen.
-                // Scale Down fits the same window, so its picture shows 1:1:
-                // scaled to the full screen, it overflowed the visible area
-                // (menu bar, Dock) and opened a pan viewport instead.
-                pts = Self.largestWindowContentSize(on: screen)
+                // remembered windowed size clamped to this screen, else most of
+                // the screen. Scale Down fits the same window, so its picture
+                // shows 1:1: scaled to the full screen, it overflowed the
+                // visible area (menu bar, Dock) and opened a pan viewport instead.
+                let screenMax = Self.largestWindowContentSize(on: screen)
+                if let windowMode = SessionWindowMode(geometryMode: UInt8(mode)),
+                   let remembered = windowSizes.size(fingerprint: activeHostFingerprint,
+                                                     addressKey: activeAddressKey,
+                                                     mode: windowMode) {
+                    windowSizes.promote(fingerprint: activeHostFingerprint, addressKey: activeAddressKey, mode: windowMode)
+                    pts = SessionWindowSizing.handshakeContentSize(remembered: remembered,
+                                                                   mode: windowMode,
+                                                                   screenMax: screenMax)
+                    handshakeUsedRememberedSize = true
+                } else {
+                    pts = screenMax
+                }
             }
             let name = ["", "Client Resolution", "Scale", "Native", "Virtual Display"][mode]
-            print("glassact-viewer: geometry request: \(name) \(Int(pts.width))×\(Int(pts.height)) @\(scale)x")
+            print("glassact-viewer: geometry request: \(name) \(Int(pts.width))×\(Int(pts.height)) @\(scale)x"
+                  + (handshakeUsedRememberedSize ? " (remembered)" : ""))
             controller.setRequestedGeometry(mode: UInt8(mode),
                                             widthPoints: Int(pts.width),
                                             heightPoints: Int(pts.height), scale: scale)
@@ -562,25 +1114,20 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         configurePoll = nil
         approvalWaitStarted = nil
         rememberHostKeyIfNew()
-        if singleWindowMode && selectedWindowID == 0 {
-            // Connected, but no window chosen yet: ask the host for its
-            // window list and wait for the picker instead of presenting the
-            // (full-display) canvas.
-            if controller?.hostSupportsWindowList() == true {
-                note("loading window list…")
-                model.phase = .choosingWindow
-                windowListRequested = true
-                controller?.requestWindowList()
-            } else {
-                note("host can't share a single window (needs Screen Recording) — showing full display")
-                singleWindowMode = false
-                openCanvasWindow(grid: grid, sharedWindow: false)
-            }
-        } else {
-            // Full display, or reconnecting after a pick → present the window
-            // once there's a picture to show.
-            presentOnFirstPicture(sharedWindow: singleWindowMode)
+        let supportsWindowList = controller?.hostSupportsWindowList() == true
+        if singleWindowFlow.userChoseSingleWindow && singleWindowFlow.selectedWindowID == 0
+            && !supportsWindowList && singleWindowFlow.hostNotice != HostNotice.screenLocked {
+            note("host did not offer window list — showing full display")
         }
+        let actions = singleWindowFlow.sessionConfigured(hostSupportsWindowList: supportsWindowList)
+        applySingleWindowActions(actions)
+    }
+
+    private func stopPicturePoll() {
+        picturePoll?.invalidate()
+        picturePoll = nil
+        picturePollInFlight = false
+        picturePollGeneration += 1
     }
 
     /// Show the session window only once the canvas has content: on a slow
@@ -589,24 +1136,29 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     /// what's happening until then. Uses the canvas as configured when the
     /// picture arrives (an in-session resize before it only changes the size).
     private func presentOnFirstPicture(sharedWindow: Bool) {
-        picturePoll?.invalidate()
+        if picturePoll != nil && picturePollSharedWindow == sharedWindow { return }
+        stopPicturePoll()
+        picturePollSharedWindow = sharedWindow
+        let generation = picturePollGeneration
         model.phase = .loadingPicture
         picturePoll = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated { self?.picturePollFired(sharedWindow: sharedWindow) }
+            MainActor.assumeIsolated {
+                self?.picturePollFired(sharedWindow: sharedWindow, generation: generation)
+            }
         }
     }
 
-    private func picturePollFired(sharedWindow: Bool) {
+    private func picturePollFired(sharedWindow: Bool, generation: Int) {
         guard !picturePollInFlight, let controller else { return }
         picturePollInFlight = true
         controller.hasPicture { [weak self] ready in
-            guard let self else { return }
+            guard let self, self.picturePollGeneration == generation else { return }
             self.picturePollInFlight = false
             guard ready, self.controller === controller, self.picturePoll != nil,
                   let grid = controller.configuredGrid() else { return }
-            self.picturePoll?.invalidate()
-            self.picturePoll = nil
+            self.stopPicturePoll()
             self.openCanvasWindow(grid: grid, sharedWindow: sharedWindow)
+            if sharedWindow { self.maybeRequestHostFit(grid: grid) }
         }
     }
 
@@ -617,6 +1169,8 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         trustingOnFirstUse = false
         do {
             try knownHosts.remember(host: dialHost, port: dialPort, fingerprint: presented)
+            windowSizes.migrateAddressToFingerprint(addressKey: KnownHosts.key(host: dialHost, port: dialPort),
+                                                    fingerprint: presented)
             let code = controller?.verificationCode().map { " · code \($0)" } ?? ""
             note("trusted new host key \(presented) for \(dialHost):\(dialPort)\(code)")
         } catch {
@@ -688,6 +1242,9 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         }
         guard alert.runModal() == .alertSecondButtonReturn else { return }
         try? knownHosts.forget(host: dialHost, port: dialPort)
+        HostUnlockCredentials.deletePassword(forFingerprint: expected)
+        forgetRememberedWindowSizes(addressKey: KnownHosts.key(host: dialHost, port: dialPort),
+                                    fingerprint: expected)
         model.notice = .init(kind: .info,
                              text: "Forgot the saved key. Connect again to trust the host’s new key — "
                                 + "then check the code it shows matches.")
@@ -712,9 +1269,13 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     /// Drop the session (whatever stage it reached) and return to the
     /// connect window, ready for the next Connect.
     private func endSession() {
+        thumbnailTimer?.invalidate(); thumbnailTimer = nil
+        if !isUninstalling, canvasWindow != nil, !singleWindowFlow.awaitingUnlockForPicker {
+            captureActiveHostThumbnail()
+        }
         pendingRedial?.cancel(); pendingRedial = nil
         configurePoll?.invalidate(); configurePoll = nil
-        picturePoll?.invalidate(); picturePoll = nil
+        stopPicturePoll()
         windowPicker?.close(); windowPicker = nil
         teardownCanvasWindow()
         controller?.agentDriver?.endAgentSession()
@@ -724,13 +1285,20 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         approvalWaitStarted = nil
         askedHowToJoin = false
         signInGeneration += 1
+        pendingSignInSecret?.wipe()
+        pendingSignInSecret = nil
         model.signInPassword = ""
+        model.signInSaveUnlockPassword = false
         model.signInError = nil
         model.signInBusy = false
         model.signInHostKey = nil
         model.connectHint = nil
-        selectedWindowID = 0 // the next Connect re-picks a window
-        singleWindowMode = false
+        singleWindowFlow.reset() // the next Connect re-picks a window
+        selectedWindowTitle = ""
+        canvasNotice = nil
+        resetRemoteUnlockForNewDial()
+        displaysMenu.clearSnapshots()
+        handshakeUsedRememberedSize = false
         model.phase = .idle
         showConnectWindow()
     }
@@ -738,40 +1306,45 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     /// The host sent its shareable-window list → show the picker. On pick, tell
     /// the host to swap its capture to that window: the host reconfigures in
     /// place (no reconnect) and re-HELLOs at the window's dimensions, which
-    /// arrives as onGeometryChanged and opens the presentation window.
+    /// arrives as onGeometryChanged and waits for the picked window's first
+    /// frame before opening the presentation window.
     private func showWindowPicker(_ windows: [WireWindow]) {
         let picker = WindowPicker()
         windowPicker = picker
         picker.show(windows: windows, hostName: sessionName, onPick: { [weak self] id in
             guard let self else { return }
             self.windowPicker = nil
-            self.selectedWindowID = id
+            self.singleWindowFlow.pickedWindow(id)
+            self.syncSingleWindowControllerFlag()
             self.selectedWindowTitle = windows.first { $0.windowID == id }.map {
                 [$0.appName, $0.title].filter { !$0.isEmpty }.joined(separator: " — ")
             } ?? "Shared window"
             self.note("sharing \(self.selectedWindowTitle)…")
-            self.model.phase = .connecting
+            self.model.phase = .loadingPicture
             self.controller?.selectWindow(id)
         }, onCancel: { [weak self] in
             guard let self else { return }
             self.windowPicker = nil
+            self.singleWindowFlow.cancelledPicker()
             self.cancelConnecting()
         })
     }
 
     /// In-session geometry change (§4.10; window pick / resize / fullscreen /
-    /// revert): the canvas was reconfigured on the live connection. Open the
-    /// presentation window the first time (after a pick, when the picker was
-    /// showing and no canvas is up yet); otherwise rebuild its present surfaces
-    /// to the new grid in place — no reconnect, no window recreation.
+    /// revert): the canvas was reconfigured on the live connection. After a
+    /// pick (when no canvas is up yet), wait for the picked window's first
+    /// real frame so no stale Lock Screen frame flashes; otherwise rebuild its
+    /// present surfaces to the new grid in place — no reconnect, no window
+    /// recreation.
     private func handleGeometryChanged(_ width: Int, _ height: Int) {
         guard let grid = controller?.configuredGrid() else { return }
         note("geometry \(width)×\(height)")
         if canvasWindow == nil {
-            guard picturePoll == nil else { return } // opens at the first picture, at the size then
-            openCanvasWindow(grid: grid, sharedWindow: singleWindowMode)
-            if singleWindowMode { maybeRequestHostFit(grid: grid) }
+            if let action = singleWindowFlow.receivedGeometryChanged(canvasOpen: false) {
+                applySingleWindowActions([action])
+            }
         } else {
+            shownGrid = grid
             rebuildCanvasContent(grid: grid)
         }
     }
@@ -801,7 +1374,8 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     /// Swapping the contentView here would crash AppKit's window-transform
     /// animation, so we reconfigure the existing view instead.
     private func rebuildCanvasContent(grid: TileGrid) {
-        (canvasWindow?.contentView as? CanvasView)?.reconfigure(grid: grid)
+        let colorMode = controller?.configuredColorMode() ?? .sRGB8
+        (canvasWindow?.contentView as? CanvasView)?.reconfigure(grid: grid, colorMode: colorMode)
         refitWindow(to: grid)
     }
 
@@ -841,17 +1415,20 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             allowUpscale: true)
         var frame = window.frameRect(forContentRect: NSRect(origin: .zero, size: target))
         frame.origin = NSPoint(x: window.frame.minX, y: window.frame.maxY - frame.height) // keep the top-left
+        isProgrammaticResize = true
         window.setFrame(frame, display: true, animate: false)
+        openedCanvasSize = window.contentView?.bounds.size
+        isProgrammaticResize = false
+        // Reshaped programmatically for a new display aspect (e.g. Displays menu);
+        // don't overwrite the user's saved size on teardown unless they resize again.
+        windowSizeEditedByUser = false
     }
 
     /// The largest size with `natural`'s aspect that fits `bound`, never
     /// past 1:1 unless `allowUpscale`. The height follows the rounded width, so the aspect is
     /// exact to the point and no sliver of the window goes uncovered.
     static func aspectFitSize(_ natural: NSSize, within bound: NSSize, allowUpscale: Bool = false) -> NSSize {
-        let fit = min(allowUpscale ? .greatestFiniteMagnitude : 1,
-                      min(bound.width / natural.width, bound.height / natural.height))
-        let width = floor(natural.width * fit)
-        return NSSize(width: width, height: (width * natural.height / natural.width).rounded())
+        SessionWindowSizing.aspectFitSize(natural, within: bound, allowUpscale: allowUpscale)
     }
 
     /// A flaky radio should cost seconds, not a manual re-dial: tear the
@@ -873,10 +1450,11 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         let reason = failed.lastFailureReason
         configurePoll?.invalidate()
         configurePoll = nil
-        picturePoll?.invalidate()
-        picturePoll = nil
+        stopPicturePoll()
         windowPicker?.close()
         windowPicker = nil
+        singleWindowFlow.connectionLost()
+        canvasNotice = nil
         teardownCanvasWindow()
         failed.stop()
         controller = nil
@@ -972,7 +1550,10 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         case .signInAvailable?:
             model.signInHostKey = trustingOnFirstUse ? (outcome.hostFingerprint ?? pin) : nil
             if model.signInUser.isEmpty { model.signInUser = NSUserName() }
+            pendingSignInSecret?.wipe()
+            pendingSignInSecret = nil
             model.signInPassword = ""
+            model.signInSaveUnlockPassword = false
             model.signInError = nil
             model.phase = .signingIn
             showConnectWindow()
@@ -997,8 +1578,15 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         guard model.canSignIn else { return }
         let generation = signInGeneration
         let pin = dialPin.isEmpty ? (model.signInHostKey ?? "") : dialPin
+        let password = model.signInPassword
         let request = SignInRequest(op: .signIn, user: model.signInUser.trimmingCharacters(in: .whitespaces),
-                                    password: model.signInPassword, device: ViewerSession.computerName)
+                                    password: password, device: ViewerSession.computerName)
+        pendingSignInSecret?.wipe()
+        if model.signInSaveUnlockPassword, case let .success(secret) = HostUnlockCredentials.secretBytes(fromPassword: password) {
+            pendingSignInSecret = secret
+        } else {
+            pendingSignInSecret = nil
+        }
         model.signInPassword = ""
         model.signInBusy = true
         model.signInError = nil
@@ -1015,6 +1603,9 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     }
 
     private func handleSignIn(_ outcome: SignInClient.Outcome, pin: String) {
+        let signInSecret = pendingSignInSecret
+        pendingSignInSecret = nil
+        defer { signInSecret?.wipe() }
         model.signInBusy = false
         note("sign in: \(outcome.response.map { "\($0.status)" } ?? "no answer (\(outcome.error ?? "?"))")")
         if outcome.hostKeyMismatch, let presented = outcome.hostFingerprint {
@@ -1024,9 +1615,20 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         case .approved?:
             // The key the password went to is this host's: remember it now
             // (a first connection would otherwise wait for the session).
+            let verifiedKey = outcome.hostFingerprint ?? (pin.isEmpty ? nil : pin)
             if trustingOnFirstUse, let key = outcome.hostFingerprint {
                 try? knownHosts.remember(host: dialHost, port: dialPort, fingerprint: key)
+                windowSizes.migrateAddressToFingerprint(addressKey: KnownHosts.key(host: dialHost, port: dialPort),
+                                                        fingerprint: key)
             }
+            if let signInSecret, let verifiedKey {
+                if case let .failure(err) = HostUnlockCredentials.savePassword(signInSecret, forFingerprint: verifiedKey) {
+                    note("remote unlock password not saved: \(err)")
+                } else {
+                    note("saved remote unlock password in Keychain")
+                }
+            }
+            model.signInSaveUnlockPassword = false
             model.signInHostKey = nil
             model.signInError = nil
             model.phase = .connecting
@@ -1060,6 +1662,14 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     /// the title timer and occlusion observer would pile up across
     /// reconnects and keep polling the old session).
     private func teardownCanvasWindow() {
+        saveWindowSizeOnTeardown()
+        activeWindowMode = nil
+        windowSizeEditedByUser = false
+        openedCanvasSize = nil
+        virtualResizeWork?.cancel()
+        virtualResizeWork = nil
+        scaleRefitWork?.cancel()
+        scaleRefitWork = nil
         fullScreenReshaped = false
         titleTimer?.invalidate()
         titleTimer = nil
@@ -1067,9 +1677,16 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             NotificationCenter.default.removeObserver(occlusionObserver)
             self.occlusionObserver = nil
         }
+        dismissUnlockSheet()
         (canvasWindow?.contentView as? CanvasView)?.stopPresenting()
+        canvasWindow?.delegate = nil
         canvasWindow?.orderOut(nil)
         canvasWindow = nil
+        displaysMenu.attach(to: nil)
+        if systemShortcutTap.isRunning {
+            systemShortcutTap.stop()
+            SessionLog.shared.write("system_shortcuts", "started=0")
+        }
     }
 
     // MARK: - Agents (Settings › Agents)
@@ -1135,22 +1752,329 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         }
     }
 
-    /// What the host's HOST_NOTICE asks this window to show (nil: nothing).
-    private var hostNoticeText: String?
+    /// What the host's HOST_NOTICE / Remote Unlock state asks this window to show (nil: nothing).
+    private var canvasNotice: CanvasNotice?
+
+    private func syncSingleWindowControllerFlag() {
+        controller?.singleWindow = singleWindowFlow.sharingSingleWindow || singleWindowFlow.awaitingUnlockForPicker
+    }
+
+    private func applyCanvasBanner(_ banner: SingleWindowFlow.CanvasBanner?) {
+        updateCanvasNotice(singleWindowBanner: banner)
+    }
+
+    private func updateCanvasNotice(singleWindowBanner: SingleWindowFlow.CanvasBanner? = nil) {
+        let banner = singleWindowBanner ?? singleWindowFlow.banner
+        switch banner {
+        case .sessionOffScreen?:
+            canvasNotice = CanvasNotice(
+                text: "This Mac switched to another user, so its screen can't be shared right now. "
+                    + "Switch back at the Mac, or use Screen Sharing to reach its login window.",
+                placement: .center)
+        default:
+            if unlockModel.state.canShowUnlockBanner {
+                unlockModel.hostName = sessionName
+                unlockModel.hostFingerprint = activeHostFingerprint
+                unlockModel.refreshSavedStatus()
+                let title = banner == .unlockToChooseWindow
+                    ? "This Mac is locked — unlock it to choose a window."
+                    : "This Mac is locked."
+                let detail = unlockSheetWindow == nil ? unlockModel.state.feedback?.text : nil
+                let detailIsError = unlockModel.state.feedback?.isError ?? false
+                var actions: [CanvasNoticeAction] = []
+                if unlockModel.isBusy {
+                    actions.append(CanvasNoticeAction(
+                        title: unlockModel.isAuthenticatingBiometry ? "Authenticating…" : "Unlocking…",
+                        symbolName: nil, isPrimary: true, isEnabled: false, handler: {}
+                    ))
+                } else if unlockModel.hasSavedPassword {
+                    actions.append(CanvasNoticeAction(
+                        title: "Unlock with \(unlockModel.biometry.label)",
+                        symbolName: unlockModel.biometry.symbolName,
+                        isPrimary: true,
+                        handler: { [weak self] in self?.unlockWithSavedPassword() }
+                    ))
+                    actions.append(CanvasNoticeAction(
+                        title: "Password…",
+                        symbolName: nil,
+                        isPrimary: false,
+                        handler: { [weak self] in self?.presentUnlockSheet() }
+                    ))
+                } else {
+                    actions.append(CanvasNoticeAction(
+                        title: "Unlock…",
+                        symbolName: "lock.open.fill",
+                        isPrimary: true,
+                        handler: { [weak self] in self?.presentUnlockSheet() }
+                    ))
+                }
+                canvasNotice = CanvasNotice(
+                    text: title,
+                    detail: detail,
+                    detailIsError: detailIsError,
+                    placement: .topBanner,
+                    actions: actions
+                )
+            } else if banner == .unlockToChooseWindow {
+                canvasNotice = CanvasNotice(
+                    text: "This Mac is locked — unlock it to choose a window.",
+                    placement: .topBanner)
+            } else {
+                canvasNotice = nil
+            }
+        }
+        (canvasWindow?.contentView as? CanvasView)?.showNotice(canvasNotice)
+    }
+
+    // MARK: - Remote Unlock (§4.10)
+
+    private func wireUnlockModel() {
+        unlockModel.onSubmitPassword = { [weak self] password, save in
+            self?.submitTypedUnlockPassword(password, saveInKeychain: save)
+        }
+        unlockModel.onUnlockWithSaved = { [weak self] in
+            self?.unlockWithSavedPassword()
+        }
+        unlockModel.onRemoveSaved = { [weak self] in
+            guard let self else { return }
+            HostUnlockCredentials.deletePassword(forFingerprint: self.unlockModel.hostFingerprint)
+            self.unlockModel.refreshSavedStatus()
+            self.updateCanvasNotice()
+        }
+        unlockModel.onCancel = { [weak self] in
+            self?.dismissUnlockSheet()
+        }
+    }
+
+    private func resetRemoteUnlockForNewDial() {
+        dismissUnlockSheet()
+        clearPendingUnlockSave()
+        unlockSendTimeoutWork?.cancel()
+        unlockSendTimeoutWork = nil
+        unlockModel.reset()
+    }
+
+    private func clearPendingUnlockSave() {
+        pendingUnlockSaveTimer?.invalidate()
+        pendingUnlockSaveTimer = nil
+        pendingUnlockSaveSecret?.wipe()
+        pendingUnlockSaveSecret = nil
+        pendingUnlockSaveFingerprint = nil
+    }
+
+    private func presentUnlockSheet() {
+        guard let window = canvasWindow, unlockSheetWindow == nil, unlockModel.state.canShowUnlockBanner else { return }
+        controller?.releaseHeldInput()
+        unlockModel.hostName = sessionName
+        unlockModel.hostFingerprint = activeHostFingerprint
+        unlockModel.passwordInput = ""
+        unlockModel.saveInKeychain = false
+        unlockModel.refreshSavedStatus()
+        let hosting = NSHostingController(rootView: UnlockSheetView(model: unlockModel))
+        let sheet = NSWindow(contentViewController: hosting)
+        sheet.styleMask = [.titled]
+        sheet.isReleasedWhenClosed = false
+        unlockSheetWindow = sheet
+        updateCanvasNotice()
+        window.beginSheet(sheet) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.unlockSheetWindow = nil
+                self.unlockModel.passwordInput = ""
+                self.updateCanvasNotice()
+            }
+        }
+    }
+
+    private func dismissUnlockSheet() {
+        guard let sheet = unlockSheetWindow else { return }
+        if let parent = sheet.sheetParent {
+            parent.endSheet(sheet)
+        } else {
+            sheet.orderOut(nil)
+        }
+        unlockSheetWindow = nil
+        unlockModel.passwordInput = ""
+    }
+
+    private func submitTypedUnlockPassword(_ password: String, saveInKeychain: Bool) {
+        guard let controller else { return }
+        switch HostUnlockCredentials.secretBytes(fromPassword: password) {
+        case let .failure(err):
+            unlockModel.state.showError(err.userMessage)
+            updateCanvasNotice()
+        case let .success(sendSecret):
+            clearPendingUnlockSave()
+            if saveInKeychain, let fp = HostUnlockCredentials.accountKey(forFingerprint: activeHostFingerprint) {
+                let saveCopy = sendSecret.withUnsafeBytes { SecretBytes(copying: $0) }
+                pendingUnlockSaveSecret = saveCopy
+                pendingUnlockSaveFingerprint = fp
+            }
+            sendUnlockSecret(sendSecret, via: controller)
+        }
+    }
+
+    private func unlockWithSavedPassword() {
+        guard let controller, !unlockModel.isBusy else { return }
+        let fp = activeHostFingerprint
+        guard let normalized = HostUnlockCredentials.accountKey(forFingerprint: fp) else {
+            unlockModel.state.showError(HostUnlockCredentials.Failure.invalidHostKey.userMessage ?? "Host key unavailable.")
+            updateCanvasNotice()
+            return
+        }
+        controller.releaseHeldInput()
+        unlockModel.isAuthenticatingBiometry = true
+        unlockModel.state.clearFeedback()
+        updateCanvasNotice()
+        let name = sessionName.isEmpty ? "your Mac" : sessionName
+        HostUnlockCredentials.loadPassword(forFingerprint: normalized, reason: "Unlock “\(name)”") { [weak self, weak controller] result in
+            guard let self else { return }
+            self.unlockModel.isAuthenticatingBiometry = false
+            guard let controller, self.controller === controller else {
+                if case let .success(secret) = result { secret.wipe() }
+                return
+            }
+            switch result {
+            case let .success(secret):
+                guard self.unlockModel.state.canShowUnlockBanner else {
+                    secret.wipe()
+                    return
+                }
+                self.clearPendingUnlockSave()
+                self.sendUnlockSecret(secret, via: controller)
+            case .failure(.cancelled):
+                self.updateCanvasNotice()
+            case let .failure(err):
+                if err == .notFound { self.unlockModel.refreshSavedStatus() }
+                if let msg = err.userMessage {
+                    self.unlockModel.state.showError(msg)
+                }
+                self.updateCanvasNotice()
+            }
+        }
+    }
+
+    private func sendUnlockSecret(_ secret: SecretBytes, via controller: ViewerController) {
+        unlockModel.state.beginSend()
+        updateCanvasNotice()
+        controller.sendUnlockPassword(secret)
+        unlockSendTimeoutWork?.cancel()
+        let timeout = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.clearPendingUnlockSave()
+                self.unlockModel.state.sendTimedOut()
+                self.updateCanvasNotice()
+            }
+        }
+        unlockSendTimeoutWork = timeout
+        DispatchQueue.main.asyncAfter(deadline: .now() + 12, execute: timeout)
+    }
+
+    private func handleUnlockState(_ state: UInt8) {
+        let outcome = unlockModel.state.receivedUnlockState(state)
+        switch outcome {
+        case .available:
+            note("remote unlock is available for this session")
+            unlockModel.hostFingerprint = activeHostFingerprint
+            unlockModel.refreshSavedStatus()
+        case .typed:
+            unlockSendTimeoutWork?.cancel()
+            unlockSendTimeoutWork = nil
+            note("remote unlock password typed on host")
+            if pendingUnlockSaveSecret != nil {
+                pendingUnlockSaveTimer?.invalidate()
+                pendingUnlockSaveTimer = Timer.scheduledTimer(withTimeInterval: 8, repeats: false) { [weak self] _ in
+                    MainActor.assumeIsolated { self?.clearPendingUnlockSave() }
+                }
+            }
+        case .notLocked:
+            unlockSendTimeoutWork?.cancel()
+            unlockSendTimeoutWork = nil
+            clearPendingUnlockSave()
+            dismissUnlockSheet()
+        case .failed:
+            unlockSendTimeoutWork?.cancel()
+            unlockSendTimeoutWork = nil
+            clearPendingUnlockSave()
+            note("remote unlock refused or not ready on host")
+        case .ignored:
+            return
+        }
+        updateCanvasNotice()
+    }
+
+    private func applySingleWindowActions(_ actions: [SingleWindowFlow.Action]) {
+        syncSingleWindowControllerFlag()
+        for action in actions {
+            switch action {
+            case let .updateBanner(banner):
+                applyCanvasBanner(banner)
+            case .closeWindowPicker:
+                windowPicker?.close()
+                windowPicker = nil
+            case let .requestWindowList(closeTemporaryCanvas):
+                stopPicturePoll()
+                if closeTemporaryCanvas {
+                    teardownCanvasWindow()
+                    controller?.windowVisibilityChanged(visible: true)
+                    showConnectWindow()
+                }
+                note("loading window list…")
+                model.phase = .choosingWindow
+                controller?.requestWindowList()
+            case let .presentFullDisplay(closeExistingCanvas):
+                if closeExistingCanvas {
+                    stopPicturePoll()
+                    teardownCanvasWindow()
+                    controller?.windowVisibilityChanged(visible: true)
+                    showConnectWindow()
+                }
+                presentOnFirstPicture(sharedWindow: false)
+            case .presentPickedWindow:
+                presentOnFirstPicture(sharedWindow: true)
+            }
+        }
+    }
 
     private func hostNoticeChanged(_ code: UInt8) {
+        let previous = singleWindowFlow.hostNotice
         switch code {
         case HostNotice.sessionOffScreen:
-            note("the host's session went off the screen (another user)")
-            hostNoticeText = "This Mac switched to another user, so its screen can't be shared right now. "
-                + "Switch back at the Mac, or use Screen Sharing to reach its login window."
+            if previous != code { note("the host's session went off the screen (another user)") }
+        case HostNotice.screenLocked:
+            if previous != code { note("the host's screen is locked") }
         case HostNotice.none:
-            if hostNoticeText != nil { note("the host's session is back on the screen") }
-            hostNoticeText = nil
+            if previous == HostNotice.sessionOffScreen {
+                note("the host's session is back on the screen")
+            } else if previous == HostNotice.screenLocked {
+                note("the host's screen unlocked")
+            }
         default:
             return // a newer host's notice this viewer doesn't know
         }
-        (canvasWindow?.contentView as? CanvasView)?.showNotice(hostNoticeText)
+        let unlocked = unlockModel.state.receivedHostNotice(code)
+        displaysMenu.setHostScreenLocked(code == HostNotice.screenLocked)
+        if unlocked {
+            unlockSendTimeoutWork?.cancel()
+            unlockSendTimeoutWork = nil
+            if let secret = pendingUnlockSaveSecret, let fp = pendingUnlockSaveFingerprint {
+                if case let .failure(err) = HostUnlockCredentials.savePassword(secret, forFingerprint: fp) {
+                    note("remote unlock password not saved: \(err)")
+                } else {
+                    note("saved remote unlock password in Keychain after confirmed unlock")
+                }
+            }
+            clearPendingUnlockSave()
+            dismissUnlockSheet()
+            unlockModel.refreshSavedStatus()
+        } else if code == HostNotice.sessionOffScreen {
+            clearPendingUnlockSave()
+            dismissUnlockSheet()
+        }
+        let actions = singleWindowFlow.receivedHostNotice(code, canvasOpen: canvasWindow != nil)
+        applySingleWindowActions(actions)
+        updateCanvasNotice()
     }
 
     private func agentActiveChanged(_ active: Bool) {
@@ -1178,6 +2102,9 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     /// liveness timeout before accepting the next viewer), saying why: the
     /// wait (normally one round trip) lets the goodbye out before exit.
     func applicationWillTerminate(_ notification: Notification) {
+        if isUninstalling { return }
+        systemShortcutTap.stop()
+        saveWindowSizeOnTeardown()
         controller?.agentDriver?.endAgentSession()
         agentServer?.stop()
         controller?.stop(bye: ViewerBye.quit)
@@ -1192,38 +2119,58 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         reconnect.sessionEstablished() // a configured session resets the retry budget
         print("glassact-viewer: HELLO applied — canvas \(grid.width)×\(grid.height), presenting"
               + (sharedWindow ? " (single window)" : ""))
-        SessionLog.shared.write("presenting", "canvas=\(grid.width)x\(grid.height) single_window=\(sharedWindow ? 1 : 0)")
-        let scale = NSScreen.main?.backingScaleFactor ?? 2
+        let screen = NSScreen.main ?? connectWindow?.screen ?? NSScreen.screens.first
+        let scale = screen?.backingScaleFactor ?? 2
         let natural = NSSize(width: CGFloat(grid.width) / scale, height: CGFloat(grid.height) / scale)
         // Native mode and the canvas doesn't fit this screen at 1:1 → pan
         // viewport (1:1, edge-scroll). Otherwise fit-scale the whole canvas:
         // only Native promises every pixel at full size, and any other mode's
         // picture that turns out a little too big (the menu bar and Dock
         // aren't part of a display mode) should shrink, not scroll.
-        let visible = NSScreen.main?.visibleFrame.size ?? natural
+        let visible = screen?.visibleFrame.size ?? natural
+        let screenMax = screen.map(Self.largestWindowContentSize(on:))
         // Windowed mode always fit-scales into the viewer's screen — never pan
         // (pan is for a full display that exceeds the screen at 1:1). We also
         // ask the host to shrink the real window to fit (see maybeRequestHostFit),
         // so the fit-scale is transient and it settles crisp at native pixels.
-        var panMode = model.resolution == .native
+        // A temporary full-display Lock Screen while waiting to pick a window
+        // also fit-scales cleanly (no pan viewport, no virtual-display resize).
+        let temporaryLockDisplay = !sharedWindow && singleWindowFlow.userChoseSingleWindow
+        var panMode = !temporaryLockDisplay && model.resolution == .native
             && (natural.width > visible.width || natural.height > visible.height)
         // Virtual Display: the canvas IS the window's size (1:1), never a
         // pan viewport; the window's size drives the host display's.
-        virtualMode = !sharedWindow && model.resolution.rawValue + 1 == Int(GeometryMode.virtualDisplay)
+        virtualMode = !sharedWindow && !temporaryLockDisplay
+            && model.resolution.rawValue + 1 == Int(GeometryMode.virtualDisplay)
             && controller.hostSupportsVirtualDisplay()
         lastVirtualRequest = virtualMode ? (Int(natural.width.rounded()), Int(natural.height.rounded())) : nil
-        if sharedWindow || virtualMode { panMode = false }
+        if sharedWindow || virtualMode || temporaryLockDisplay { panMode = false }
         canvasPanMode = panMode
-        var size = natural
-        if virtualMode {
-            size = natural // requested to fit this screen; exactly the host display, 1:1
-        } else if panMode {
-            // Open as a free-aspect viewport filling most of the screen; the
-            // pointer pans into the full-resolution pixels near the edges.
-            size = NSSize(width: floor(visible.width * 0.9), height: floor(visible.height * 0.9))
-        } else if let vis = NSScreen.main?.visibleFrame {
-            size = Self.aspectFitSize(natural, within: NSSize(width: vis.width - 40, height: vis.height - 40))
+        let sessionMode: SessionWindowMode? = (!sharedWindow && !temporaryLockDisplay)
+            ? SessionWindowMode(geometryMode: UInt8(model.resolution.rawValue + 1))
+            : nil
+        let remembered: CGSize? = sessionMode.flatMap { mode in
+            let saved = windowSizes.size(fingerprint: activeHostFingerprint,
+                                         addressKey: activeAddressKey,
+                                         mode: mode)
+            if saved != nil {
+                windowSizes.promote(fingerprint: activeHostFingerprint, addressKey: activeAddressKey, mode: mode)
+            }
+            return saved
         }
+        let size = SessionWindowSizing.initialContentSize(
+            natural: natural,
+            visibleFrameSize: screen?.visibleFrame.size,
+            screenMax: screenMax,
+            mode: sessionMode,
+            virtualMode: virtualMode,
+            panMode: panMode,
+            remembered: remembered,
+            handshakeAppliedRemembered: handshakeUsedRememberedSize
+        )
+        SessionLog.shared.write("presenting",
+                                "canvas=\(grid.width)x\(grid.height) single_window=\(sharedWindow ? 1 : 0)"
+                                    + " window=\(Int(size.width))x\(Int(size.height)) remembered=\(remembered != nil ? 1 : 0)")
         let window = NSWindow(contentRect: NSRect(origin: .zero, size: size),
                               styleMask: [.titled, .closable, .miniaturizable, .resizable],
                               backing: .buffered, defer: false)
@@ -1266,23 +2213,56 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             window.contentAspectRatio = natural
         }
         window.center()
-        let canvas = CanvasView(controller: controller, grid: grid, panMode: panMode)
+        let colorMode = controller.configuredColorMode()
+        let canvas = CanvasView(controller: controller, grid: grid, colorMode: colorMode, panMode: panMode)
         canvas.frame = NSRect(origin: .zero, size: size)
         canvas.autoresizingMask = [.width, .height]
-        if virtualMode {
-            canvas.onSizeSettled = { [weak self] _ in self?.scheduleVirtualDisplayResize() }
-        } else if !sharedWindow && !panMode && model.resolution == .scaleToFit {
-            canvas.onSizeSettled = { [weak self] _ in self?.scheduleScaleRefit() }
+        canvas.onFirstResponderChanged = { [weak self] in self?.updateSystemShortcutCapture() }
+        if !sharedWindow && !temporaryLockDisplay {
+            canvas.onSizeSettled = { [weak self] settledSize in
+                self?.handleCanvasSizeSettled(settledSize)
+            }
         }
+        activeWindowMode = sessionMode
+        windowSizeEditedByUser = false
+        openedCanvasSize = size
+        isProgrammaticResize = true
         window.contentView = canvas
-        canvas.showNotice(hostNoticeText)
+        canvas.showNotice(canvasNotice)
         window.makeKeyAndOrderFront(nil)
         window.makeFirstResponder(canvas) // keyboard/mouse capture
         window.acceptsMouseMovedEvents = true
         canvas.startPresenting()
         canvasWindow = window
+        updateSystemShortcutCapture()
+        openedCanvasSize = canvas.bounds.size
+        isProgrammaticResize = false
+        if !handshakeUsedRememberedSize, remembered != nil {
+            if virtualMode {
+                let target = (Int(size.width.rounded()), Int(size.height.rounded()))
+                if lastVirtualRequest.map({ $0 != target }) ?? true {
+                    scheduleVirtualDisplayResize()
+                }
+            } else if !virtualMode && !panMode && model.resolution == .scaleToFit {
+                scheduleScaleRefit()
+            }
+        }
+        displaysMenu.attach(to: window)
+        displaysMenu.update(controller.displayPicker)
         model.phase = .inSession
-        model.noteConnected()
+        let saved = model.noteConnected(fingerprint: activeHostFingerprint,
+                                        hostSupportsAV1: controller.hostSupportsAV1(),
+                                        hostSupports10Bit: controller.hostSupports10Bit(),
+                                        hostSupportsHDR: controller.hostSupportsHDR(),
+                                        hostSupportsSurround51: controller.hostSupportsSurround51(),
+                                        hostSupportsSurround71: controller.hostSupportsSurround71())
+        if let saved {
+            sessionName = saved.name
+            if !sharedWindow { window.title = saved.name }
+        }
+        displaysMenu.setHostScreenLocked(unlockModel.state.isHostScreenLocked)
+        updateCanvasNotice()
+        scheduleInitialThumbnailCapture()
         // Content pauses while the window can't be seen (minimized, hidden,
         // fully covered).
         occlusionObserver = NotificationCenter.default.addObserver(
@@ -1294,13 +2274,21 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
                     visible: window.occlusionState.contains(.visible))
             }
         }
-        connectWindow.orderOut(nil)
+        connectWindow?.orderOut(nil)
         // Live subtitle: bandwidth (+ codec) for every session; g2g appended
         // on full-display sessions. The title stays the host's (or the shared
         // window's) name.
+        shownGrid = grid
         titleTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated { self?.refreshSubtitle(grid: grid, sharedWindow: sharedWindow) }
+            MainActor.assumeIsolated { self?.refreshSubtitle(grid: self?.shownGrid ?? grid, sharedWindow: sharedWindow) }
         }
+    }
+
+    /// The picture's size, and the host display's beside it where they differ (HOST_DISPLAY: Scale
+    /// Down, a halved capture): "5120 × 2880 shown at 2896 × 1628".
+    private static func sizeText(_ grid: TileGrid, hostDisplay: (width: Int, height: Int)?) -> String {
+        guard let d = hostDisplay, d.width != grid.width || d.height != grid.height else { return "\(grid.width) × \(grid.height)" }
+        return "\(d.width) × \(d.height) shown at \(grid.width) × \(grid.height)"
     }
 
     private static func sizeSubtitle(_ grid: TileGrid, panMode: Bool) -> String {
@@ -1309,7 +2297,7 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
 
     private func refreshSubtitle(grid: TileGrid, sharedWindow: Bool) {
         guard let window = canvasWindow else { return }
-        let base = (agentActive ? "Agent active · " : "") + (sharedWindow ? sessionName : "\(grid.width) × \(grid.height)")
+        let base = (agentActive ? "Agent active · " : "") + (sharedWindow ? sessionName : Self.sizeText(grid, hostDisplay: controller?.hostDisplaySize))
         let g2g = sharedWindow ? nil : controller?.glassToGlassMedianMS().map { String(format: "%.0f ms latency", $0) }
         controller?.bandwidthSummary { [weak window] bw in
             window?.subtitle = ([base] + [bw, g2g].compactMap { $0 }).joined(separator: " · ")
@@ -1383,6 +2371,8 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         SessionLog.shared.write("full_screen", "on=1 size=\(Int(window.frame.width))x\(Int(window.frame.height))")
         scheduleVirtualDisplayResize()
         reshapeHostForFullScreen(window)
+        // Scale Down re-fits to the full-screen window (unless the host took the screen's shape)
+        if model.resolution == .scaleToFit, !fullScreenReshaped { scheduleScaleRefit() }
     }
 
     /// Full screen with a picture of another shape: ask the host to take
@@ -1391,7 +2381,8 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     /// Resolution. Not Native ("every pixel at full size"), Fit to Window
     /// (it already follows the window) or a single shared window.
     private func reshapeHostForFullScreen(_ window: NSWindow) {
-        guard settings.fullScreenReshapesHost, !virtualMode, !singleWindowMode, !canvasPanMode,
+        guard model.activeSettings.fullScreenReshapesHost, !virtualMode, !singleWindowMode,
+              !singleWindowFlow.userChoseSingleWindow, !canvasPanMode,
               model.resolution != .native, let controller, let screen = window.screen,
               let grid = controller.configuredGrid() else { return }
         let screenSize = screen.frame.size
@@ -1433,7 +2424,11 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         (window.contentView as? CanvasView)?.startPresenting()
         SessionLog.shared.write("full_screen", "on=0")
         scheduleVirtualDisplayResize()
+        // (after a reshape, its restore asks for the session's own geometry; else Scale Down re-fits
+        // to the window it's back in)
+        let reshaped = fullScreenReshaped
         restoreHostShapeAfterFullScreen()
+        if model.resolution == .scaleToFit, !reshaped { scheduleScaleRefit() }
     }
 
     func windowDidFailToEnterFullScreen(_ window: NSWindow) {
@@ -1459,6 +2454,82 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     private var lastVirtualRequest: (Int, Int)?
     private var virtualResizeWork: DispatchWorkItem?
     private var inFullScreenTransition = false
+    /// The display mode of the open session window whose size should be remembered
+    /// (nil for single-window sessions and the temporary Lock Screen before picking).
+    private var activeWindowMode: SessionWindowMode?
+    /// True once a non-programmatic resize settled on the current session window, so moving
+    /// to a smaller display (clamped on open) doesn't overwrite a larger saved size on close.
+    private var windowSizeEditedByUser = false
+    /// Guards programmatic frame changes (initial open, aspect refit on display switch) so
+    /// they don't look like manual user resizes.
+    private var isProgrammaticResize = false
+    /// True when `connect()` already applied a remembered size to `setRequestedGeometry`.
+    private var handshakeUsedRememberedSize = false
+    /// Initial content size of the open canvas window (points), to ignore zero-delta live-resize ends.
+    private var openedCanvasSize: CGSize?
+
+    private var activeHostFingerprint: String? {
+        controller?.observedHostFingerprint ?? (dialPin.isEmpty ? nil : dialPin)
+    }
+
+    private var activeAddressKey: String? {
+        guard !dialHost.isEmpty, dialPort > 0 else { return nil }
+        return KnownHosts.key(host: dialHost, port: dialPort)
+    }
+
+    private func forgetRememberedWindowSizes(addressKey: String, fingerprint: String) {
+        let stillKnown = knownHosts.all.contains { $0.fingerprint == fingerprint }
+        windowSizes.forget(fingerprint: stillKnown ? nil : fingerprint, addressKey: addressKey)
+        if !stillKnown, let norm = SavedHost.normalizeFingerprint(fingerprint) {
+            for var saved in savedHosts.hosts where saved.fingerprint == norm {
+                saved.fingerprint = nil
+                savedHosts.update(saved)
+            }
+        }
+    }
+
+    private func canSaveCanvasWindowSize(_ window: NSWindow) -> Bool {
+        activeWindowMode != nil
+            && !singleWindowMode
+            && !singleWindowFlow.userChoseSingleWindow
+            && !inFullScreenTransition
+            && !window.styleMask.contains(.fullScreen)
+            && !window.isMiniaturized
+    }
+
+    private func handleCanvasSizeSettled(_ size: CGSize) {
+        if virtualMode {
+            scheduleVirtualDisplayResize()
+        } else if !singleWindowMode, !singleWindowFlow.userChoseSingleWindow, !canvasPanMode,
+                  model.resolution == .scaleToFit {
+            scheduleScaleRefit()
+        }
+        guard !isProgrammaticResize else { return }
+        recordWindowSizeIfEligible(size)
+    }
+
+    private func recordWindowSizeIfEligible(_ size: CGSize) {
+        guard let window = canvasWindow, canSaveCanvasWindowSize(window),
+              let mode = activeWindowMode else { return }
+        if !windowSizeEditedByUser, let opened = openedCanvasSize,
+           Int(size.width.rounded()) == Int(opened.width.rounded()),
+           Int(size.height.rounded()) == Int(opened.height.rounded()) {
+            return
+        }
+        windowSizeEditedByUser = true
+        windowSizes.save(size, fingerprint: activeHostFingerprint, addressKey: activeAddressKey, mode: mode)
+    }
+
+    private func saveWindowSizeOnTeardown() {
+        guard !isUninstalling,
+              let window = canvasWindow,
+              windowSizeEditedByUser || window.inLiveResize,
+              canSaveCanvasWindowSize(window),
+              let mode = activeWindowMode,
+              let size = window.contentView?.bounds.size
+        else { return }
+        windowSizes.save(size, fingerprint: activeHostFingerprint, addressKey: activeAddressKey, mode: mode)
+    }
 
     /// Once the window's size has settled (end of a drag, full screen in or
     /// out), ask the host for a virtual display that size. Until it arrives
@@ -1491,13 +2562,13 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         guard model.resolution == .scaleToFit, !fullScreenReshaped, !inFullScreenTransition,
               let window = canvasWindow, let size = window.contentView?.bounds.size,
               let screen = window.screen, let controller else { return }
-        // Only when it matters: the window outgrew the picture (it would
-        // upscale) or is far smaller (pixels nobody sees). A small
+        // Only when it matters (`ScaleRefit`): the window outgrew the picture
+        // (it would upscale) or is clearly smaller, either way. A small
         // difference, like the window's first layout, isn't worth a capture
         // rebuild.
-        guard let grid = controller.configuredGrid(), grid.width > 0 else { return }
-        let ratio = size.width * screen.backingScaleFactor / CGFloat(grid.width)
-        guard ratio > 1.02 || ratio < 0.75 else { return }
+        guard let grid = controller.configuredGrid() else { return }
+        let px = (width: Double(size.width * screen.backingScaleFactor), height: Double(size.height * screen.backingScaleFactor))
+        guard ScaleRefit.shouldRefit(window: px, picture: (grid.width, grid.height)) else { return }
         let w = Int(size.width.rounded()), h = Int(size.height.rounded())
         let scale = Int(screen.backingScaleFactor)
         if let g = requestedGeometry, g.mode == GeometryMode.scale, g.w == w, g.h == h, g.scale == scale { return }
@@ -1532,10 +2603,35 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         return NSSize(width: (vis.width - 20).rounded(.down), height: (vis.height - chromeH - 20).rounded(.down))
     }
 
-    /// Closing the session window ends the session and returns to the
-    /// connect window (whose own close quits the app).
+    /// Closing Setup finishes onboarding (opening Connect on first launch);
+    /// closing the session window ends the session and returns to Connect.
     func windowWillClose(_ notification: Notification) {
-        guard let window = notification.object as? NSWindow, window == canvasWindow else { return }
+        guard let window = notification.object as? NSWindow else { return }
+        if window === settingsWindow {
+            settingsTimer?.invalidate()
+            settingsTimer = nil
+            return
+        }
+        if window === uninstallWindow {
+            uninstallWindow = nil
+            uninstallHosting = nil
+            return
+        }
+        if window === setupWindow {
+            setupTimer?.invalidate()
+            setupTimer = nil
+            setupWindow = nil
+            setupHosting = nil
+            if !isUninstalling {
+                UserDefaults.standard.set(Self.currentSetupVersion, forKey: Self.setupVersionKey)
+                if isInitialSetup {
+                    isInitialSetup = false
+                    showConnectWindow()
+                }
+            }
+            return
+        }
+        guard !isUninstalling, window == canvasWindow else { return }
         disconnect()
     }
 
@@ -1554,10 +2650,147 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     /// snaps crisp — one round-trip per drag, not per mouse-move.
     func windowDidEndLiveResize(_ notification: Notification) {
         guard let window = notification.object as? NSWindow, window == canvasWindow else { return }
-        guard selectedWindowID != 0 else { return }
-        let size = window.contentView?.frame.size ?? window.frame.size
-        controller?.windowControl(action: WindowAction.resize,
-                                  width: Int(size.width.rounded()),
-                                  height: Int(size.height.rounded()))
+        if selectedWindowID != 0 {
+            let size = window.contentView?.frame.size ?? window.frame.size
+            controller?.windowControl(action: WindowAction.resize,
+                                      width: Int(size.width.rounded()),
+                                      height: Int(size.height.rounded()))
+            return
+        }
+        if let size = window.contentView?.bounds.size,
+           windowSizeEditedByUser || size != openedCanvasSize {
+            recordWindowSizeIfEligible(size)
+        }
+    }
+
+    // MARK: - System shortcuts (View › Send System Shortcuts, #47)
+
+    func applicationDidBecomeActive(_ notification: Notification) {
+        permissions.refresh()
+        updateSystemShortcutCapture()
+    }
+
+    func applicationWillResignActive(_ notification: Notification) {
+        controller?.releaseHeldInput()
+        updateSystemShortcutCapture(forceInactive: true)
+    }
+
+    func applicationDidResignActive(_ notification: Notification) {
+        controller?.releaseHeldInput()
+        updateSystemShortcutCapture()
+    }
+
+    func windowDidBecomeKey(_ notification: Notification) {
+        guard let window = notification.object as? NSWindow else { return }
+        if window === setupWindow || window === settingsWindow {
+            permissions.refresh()
+            return
+        }
+        guard window === canvasWindow else { return }
+        updateSystemShortcutCapture()
+    }
+
+    func windowDidResignKey(_ notification: Notification) {
+        guard let window = notification.object as? NSWindow, window === canvasWindow else { return }
+        controller?.releaseHeldInput()
+        updateSystemShortcutCapture()
+    }
+
+    func windowWillBeginSheet(_ notification: Notification) {
+        guard let window = notification.object as? NSWindow, window === canvasWindow else { return }
+        controller?.releaseHeldInput()
+        updateSystemShortcutCapture(forceInactive: true)
+    }
+
+    func windowDidEndSheet(_ notification: Notification) {
+        guard let window = notification.object as? NSWindow, window === canvasWindow else { return }
+        updateSystemShortcutCapture()
+    }
+
+    private func scheduleInitialThumbnailCapture() {
+        thumbnailTimer?.invalidate()
+        thumbnailTimer = Timer.scheduledTimer(withTimeInterval: 2.5, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, self.canvasWindow != nil, !self.singleWindowFlow.awaitingUnlockForPicker else { return }
+                self.captureActiveHostThumbnail()
+            }
+        }
+    }
+
+    private func captureActiveHostThumbnail() {
+        guard let controller, let hostID = model.activeHostID else { return }
+        let store = savedHosts
+        controller.captureThumbnail { jpeg in
+            guard let jpeg else { return }
+            store.saveThumbnail(jpeg, for: hostID)
+        }
+    }
+
+    private var isSessionAcceptingSystemShortcuts: Bool {
+        guard effectiveSendSystemShortcuts,
+              controller != nil,
+              NSApp.isActive,
+              !menuTracking,
+              let window = canvasWindow,
+              window.isKeyWindow,
+              window.attachedSheet == nil,
+              let canvas = window.contentView as? CanvasView,
+              window.firstResponder === canvas
+        else { return false }
+        return true
+    }
+
+    private func updateSystemShortcutCapture(promptIfNeeded: Bool = false, forceInactive: Bool = false) {
+        permissions.refresh()
+        guard effectiveSendSystemShortcuts else {
+            if systemShortcutTap.isRunning {
+                systemShortcutTap.stop()
+                SessionLog.shared.write("system_shortcuts", "started=0")
+            }
+            return
+        }
+        if promptIfNeeded && !permissions.accessibility {
+            permissions.requestAccessibility()
+        }
+        guard canvasWindow != nil, controller != nil else {
+            if systemShortcutTap.isRunning {
+                systemShortcutTap.stop()
+                SessionLog.shared.write("system_shortcuts", "started=0")
+            }
+            return
+        }
+        let capturing = !forceInactive && isSessionAcceptingSystemShortcuts
+        let a11y = ViewerPermissions.localAccessibility()
+        if systemShortcutTap.isRunning {
+            if !permissions.accessibility {
+                // Permission was revoked while the session was open.
+                systemShortcutTap.stop()
+                SessionLog.shared.write("system_shortcuts", "started=0 revoked=1")
+                return
+            }
+            systemShortcutTap.update(capturing: capturing, localAccessibility: a11y)
+            if capturing { systemShortcutTap.checkHealth() }
+        } else if permissions.accessibility {
+            let started = systemShortcutTap.start(capturing: capturing, localAccessibility: a11y)
+            SessionLog.shared.write("system_shortcuts", "started=\(started ? 1 : 0) ax=1")
+        }
+    }
+
+    private func handleCapturedSystemKey(_ key: SystemShortcutTap.CapturedKey) {
+        guard let controller, isSessionAcceptingSystemShortcuts else { return }
+        if key.isKeyDown {
+            for event in SystemShortcuts.reconcileModifiers(modifierFlags: key.modifierFlags, heldKeys: controller.held.keys) {
+                controller.sendInput(kind: event.kind, x: event.x, y: event.y, a: event.a, b: event.b)
+            }
+        }
+        let forwarded = Int(Int32(bitPattern: KeyModifiers.forwarded(key.modifierFlags)))
+        controller.sendInput(kind: key.isKeyDown ? 5 : 6, x: Int(key.keyCode), y: 0, a: forwarded, b: 0)
+        if !key.isKeyDown {
+            // The tap delivers keyDown/keyUp on DispatchQueue.main.async while AppKit delivers
+            // flagsChanged on its own event queue. If ⌘/⇧/⌥/⌃ was already let go before keyDown
+            // ran, reconcileModifiers re-pressed it for the shortcut; release any modifier no
+            // longer held locally right after the shortcut key goes up.
+            controller.releaseStaleModifiers(modifierFlags: NSEvent.modifierFlags.rawValue)
+        }
     }
 }

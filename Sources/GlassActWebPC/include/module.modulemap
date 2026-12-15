@@ -1,0 +1,4 @@
+module GlassActWebPC {
+    header "glassact_webp.h"
+    export *
+}

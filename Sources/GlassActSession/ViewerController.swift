@@ -1,7 +1,8 @@
 public import CoreGraphics
+public import Dispatch
 public import Foundation
 public import GlassActCore
-import GlassActTransport
+public import GlassActTransport
 public import GlassActWire
 import os
 public import Security
@@ -149,18 +150,81 @@ public final class ViewerController: @unchecked Sendable {
     /// `identity`: this viewer's certificate, presented to the host (mutual
     /// TLS). The host admits only viewer fingerprints its user approved.
     /// `fingerprint` pins the host; empty = trust on first use.
+    /// `videoDecoders`: what video is decoded with and offered (the apps:
+    /// `ViewerVideoDecoders.glassAct(av1:)`, the user's AV1 opt-in).
     /// `deviceName`: what the host's approved-viewers list calls this device.
-    public init(host: String, port: UInt16, fingerprint: String, identity: SecIdentity?,
-                cursorMetadata: Bool = true, av1: Bool = false, deviceName: String = ViewerSession.computerName) {
-        session = ViewerSession(host: host, port: port, fingerprint: fingerprint, identity: identity,
-                                options: .init(cursorMetadata: cursorMetadata, video: true, av1: av1,
-                                               deviceName: deviceName))
+    /// `maximumFramesPerSecond`: the destination screen at connection time.
+    /// `requestedColorCaps`: color capability bits derived from the user's
+    /// `ColorPreference` and the destination display's gamut/EDR support (§3.2, §3.8).
+    public convenience init(host: String, port: UInt16, fingerprint: String, identity: SecIdentity?,
+                            cursorMetadata: Bool = true, videoDecoders: ViewerVideoDecoders = .videoToolbox(av1: false),
+                            deviceName: String = ViewerSession.computerName, maximumFramesPerSecond: Int = 60,
+                            systemAudio: Bool = true, audioChannelLayout: AudioChannelLayout = .stereo,
+                            audioBitratePreset: AudioBitratePreset = .balanced,
+                            audioFrameDuration: AudioFrameDuration = .ms10,
+                            audioFECMode: AudioFECMode = .automatic,
+                            requestedColorCaps: UInt32 = 0) {
+        let session = ViewerSession(host: host, port: port, fingerprint: fingerprint, identity: identity,
+                                    options: .init(cursorMetadata: cursorMetadata, video: true,
+                                                   systemAudio: systemAudio, audioChannelLayout: audioChannelLayout,
+                                                   audioBitratePreset: audioBitratePreset,
+                                                   audioFrameDuration: audioFrameDuration,
+                                                   audioFECMode: audioFECMode,
+                                                   videoDecoders: videoDecoders, deviceName: deviceName,
+                                                   requestedColorCaps: requestedColorCaps))
+        self.init(session: session, cursorMetadata: cursorMetadata)
+        session.engine.requestHighRefresh = maximumFramesPerSecond > 60
+        // Both apps construct their canvas after HELLO. Opt in before the
+        // first START so the cold-start region also uses native VT.
+        session.queue.async { [session] in
+            if MetalCanvasRenderer.device != nil { session.engine.enableNativeVideo(on: session.queue) }
+        }
+    }
+
+    /// Creates a viewer controller over any `ViewerSessionTransport` (§6, #42).
+    public convenience init(transport: any ViewerSessionTransport,
+                            queue: DispatchQueue = DispatchQueue(label: "glassact.viewer.apply", qos: .userInteractive),
+                            deliversOnQueue: Bool = false,
+                            target: String = "custom",
+                            pinnedHostFingerprint: String = "",
+                            viewerFingerprint: String = "",
+                            cursorMetadata: Bool = true,
+                            video: Bool = true, systemAudio: Bool = false,
+                            audioChannelLayout: AudioChannelLayout = .stereo,
+                            audioBitratePreset: AudioBitratePreset = .balanced,
+                            audioFrameDuration: AudioFrameDuration = .ms10,
+                            audioFECMode: AudioFECMode = .automatic,
+                            videoDecoders: ViewerVideoDecoders = .videoToolbox(av1: false),
+                            deviceName: String = ViewerSession.computerName,
+                            requestedColorCaps: UInt32 = 0) {
+        let session = ViewerSession(
+            transport: transport, queue: queue, deliversOnQueue: deliversOnQueue,
+            target: target, pinnedHostFingerprint: pinnedHostFingerprint,
+            viewerFingerprint: viewerFingerprint,
+            options: .init(cursorMetadata: cursorMetadata, video: video, systemAudio: systemAudio,
+                           audioChannelLayout: audioChannelLayout,
+                           audioBitratePreset: audioBitratePreset,
+                           audioFrameDuration: audioFrameDuration,
+                           audioFECMode: audioFECMode,
+                           videoDecoders: videoDecoders, deviceName: deviceName,
+                           requestedColorCaps: requestedColorCaps)
+        )
+        self.init(session: session, cursorMetadata: cursorMetadata)
+    }
+
+    /// Wraps an already-constructed `ViewerSession` with presenting telemetry,
+    /// clipboard sync, occlusion pausing, cursor state, and display picking.
+    public init(session: ViewerSession, cursorMetadata: Bool = true) {
+        self.session = session
         sessionTarget = session.target
         cursorMode = cursorMetadata ? "metadata" : "burned"
         engine.onVideoCodecChanged = { [weak self] codec in
             let msg = codec.map { "video codec: \(VideoCodec.name($0))" }
                 ?? "video off — lossless tiles"
             DispatchQueue.main.async { self?.onStatus(msg) }
+        }
+        engine.onHostDisplay = { [weak self] width, height in
+            DispatchQueue.main.async { self?.hostDisplaySize = (width, height) }
         }
         engine.onHostNotice = { [weak self] code in
             DispatchQueue.main.async { self?.onHostNotice?(code) }
@@ -171,6 +235,9 @@ public final class ViewerController: @unchecked Sendable {
     public var onConnectionFailed: (() -> Void)?
     /// The host's HOST_NOTICE changed (main thread).
     public var onHostNotice: ((UInt8) -> Void)?
+    /// Main thread: the pixel size of the display the host shares (HOST_DISPLAY), or nil (a host
+    /// without it, or none heard yet).
+    public private(set) var hostDisplaySize: (width: Int, height: Int)?
 
     // MARK: - Clipboard sync (main thread)
 
@@ -208,26 +275,111 @@ public final class ViewerController: @unchecked Sendable {
     /// at this viewer touching the session — an attached agent yields.
     public func sendInput(kind: UInt8, x: Int, y: Int, a: Int, b: Int) {
         agentDriver?.noteHumanInput()
+        held.sent(kind: kind, x: x, y: y, b: b)
         session.sendInput(kind: kind, x: x, y: y, a: a, b: b)
     }
+
+    /// Main thread: what this Viewer's person has pressed on the Host and not released (`HeldInput`).
+    public private(set) var held = HeldInput()
+
+    /// Main thread: release every key and button this Viewer holds on the Host. The app calls it as
+    /// its canvas stops taking input (window resigns key, app resigns active, local menu opens,
+    /// sheet begins, or canvas resigns first responder).
+    public func releaseHeldInput() {
+        for e in held.releaseAll() { session.sendInput(kind: e.kind, x: e.x, y: e.y, a: e.a, b: e.b) }
+    }
+
+    /// Main thread: release any chord modifier (⌘/⇧/⌥/⌃) still recorded as held on the Host that
+    /// is no longer down in `modifierFlags` (from an `NSEvent` or live hardware modifier state).
+    public func releaseStaleModifiers(modifierFlags: UInt) {
+        for e in held.releaseStaleModifiers(modifierFlags: modifierFlags) {
+            session.sendInput(kind: e.kind, x: e.x, y: e.y, a: e.a, b: e.b)
+        }
+    }
+
+    /// Main thread: a mouse button's release where the pointer has left the picture: at the last
+    /// position sent, so the Host doesn't keep the button down (nil: none sent yet).
+    public var lastInputPosition: (x: Int, y: Int)? { held.position }
     /// An agent using this session (Settings › Agents), if any. It sends
     /// through `session` directly, so its input never counts as the person's.
     public var agentDriver: AgentDriver?
 
     /// Handshake geometry (main thread → engine queue, BEFORE HELLO lands).
     public func setRequestedGeometry(mode: UInt8, widthPoints: Int, heightPoints: Int, scale: Int) {
+        updateRequestedVirtualDisplaySize(mode: mode, widthPoints: widthPoints, heightPoints: heightPoints)
         session.setRequestedGeometry(mode: mode, widthPoints: widthPoints, heightPoints: heightPoints, scale: scale)
+        noteGeometryRequest(mode)
     }
 
     /// RESIZE request (main thread → engine queue).
     public func requestResize(mode: UInt8, widthPoints: Int, heightPoints: Int, scale: Int) {
+        updateRequestedVirtualDisplaySize(mode: mode, widthPoints: widthPoints, heightPoints: heightPoints)
         session.requestResize(mode: mode, widthPoints: widthPoints, heightPoints: heightPoints, scale: scale)
+        noteGeometryRequest(mode)
+    }
+
+    /// Point size of the requested virtual display, when `GeometryMode.virtualDisplay` is active
+    /// (main thread). Used as fallback global bounds for `TEXT_FOCUS` when `DISPLAY_LIST` isn't
+    /// active in virtual-display mode.
+    public private(set) var requestedVirtualDisplayPointSize: CGSize?
+
+    private func updateRequestedVirtualDisplaySize(mode: UInt8, widthPoints: Int, heightPoints: Int) {
+        if mode == GeometryMode.virtualDisplay, widthPoints > 0, heightPoints > 0 {
+            requestedVirtualDisplayPointSize = CGSize(width: widthPoints, height: heightPoints)
+        } else {
+            requestedVirtualDisplayPointSize = nil
+        }
+    }
+
+    /// Best known global-point bounds of the display currently shared (main thread), for
+    /// mapping `TEXT_FOCUS` coordinates onto the canvas.
+    public var sharedDisplayPointBounds: CGRect? {
+        if let d = displayPicker.shownDisplay, d.width > 0, d.height > 0 {
+            return CGRect(x: Int(d.x), y: Int(d.y), width: Int(d.width), height: Int(d.height))
+        }
+        if let size = requestedVirtualDisplayPointSize, size.width > 0, size.height > 0 {
+            return CGRect(origin: .zero, size: size)
+        }
+        return nil
+    }
+
+    /// Main thread: a geometry that lets a pick take effect asks for the list, if it hasn't one.
+    private func noteGeometryRequest(_ mode: UInt8) {
+        let before = displayPicker
+        if displayPicker.geometryRequested(mode: mode, singleWindow: singleWindow), sessionRunning {
+            session.selectDisplay(0)
+        }
+        if displayPicker != before { onDisplayPickerChanged?() }
     }
 
     // MARK: - Single-window mode (main thread → engine queue)
 
     /// Fired when the host's pickable-window snapshot arrives.
     public var onWindowList: (([WireWindow]) -> Void)?
+    /// The host's screen list (main thread).
+    public var onDisplayList: (([WireDisplay]) -> Void)?
+    /// The host's answer to each screen choice
+    /// (main thread): the screen now shared, its place, the picture size, the
+    /// pointer it placed, or a refusal. Choices are serialized until each answer.
+    public var onDisplaySelected: ((WireDisplaySelection) -> Void)?
+    /// Overview snapshots (§4.10): one display's still (main thread).
+    public var onDisplaySnapshot: ((WireDisplaySnapshot) -> Void)?
+    /// Text focus (§4.10): where typing goes on the host (main thread).
+    public var onTextFocus: ((WireTextFocus) -> Void)?
+    /// Remote unlock (§4.10): UNLOCK_STATE (main thread). An older host never sends it.
+    public var onUnlockState: ((UInt8) -> Void)?
+    /// Display choice (§4.10), main thread: the host's displays and when to show the picker.
+    /// The controller asks for the list itself, once the session runs and whenever the
+    /// geometry asked for lets a pick take effect; `selectDisplay` picks.
+    public private(set) var displayPicker = DisplayPicker()
+    /// Main thread: `displayPicker` changed.
+    public var onDisplayPickerChanged: (() -> Void)?
+    /// Single-window mode (no display to pick): set by the app before `start`, and cleared if
+    /// it falls back to the whole display.
+    public var singleWindow = false {
+        didSet { if singleWindow != oldValue { noteGeometryRequest(displayPicker.geometryMode) } }
+    }
+    private var sessionRunning = false
     /// Main thread: the host ended the session on purpose (shared window
     /// closed) — show why, don't redial.
     public var onHostEndedSession: ((String) -> Void)?
@@ -342,6 +494,42 @@ public final class ViewerController: @unchecked Sendable {
     /// Pick a window (the host swaps its capture filter and re-HELLOs in
     /// place — see onGeometryChanged).
     public func selectWindow(_ id: UInt32) { session.selectWindow(id) }
+    /// Display choice (§4.10): True when the host lists screens.
+    public func hostSupportsDisplayList() -> Bool { session.hostSupportsDisplayList() }
+
+    public func hostSupportsAV1() -> Bool { session.hostSupportsAV1() }
+    public func hostSupports10Bit() -> Bool { session.hostSupports10Bit() }
+    public func hostSupportsHDR() -> Bool { session.hostSupportsHDR() }
+    public func hostSupportsSurround51() -> Bool { session.hostSupportsSurround51() }
+    public func hostSupportsSurround71() -> Bool { session.hostSupportsSurround71() }
+    public func configuredColorMode() -> ColorMode { session.configuredColorMode() }
+    /// Overview snapshots (§4.10): ask the host for a still of every offered display
+    /// (long side at most `maxSide` px). Older hosts ignore the request.
+    public func requestDisplaySnapshots(maxSide: UInt16 = 480) {
+        session.requestDisplaySnapshots(maxSide: maxSide)
+    }
+    /// Remote unlock (§4.10): send the Mac password; the host types it with
+    /// Return only if its session is on console and still locked.
+    public func sendUnlockPassword(_ bytes: [UInt8]) {
+        session.sendUnlockType(bytes)
+    }
+
+    /// Remote unlock (§4.10): send a `SecretBytes` password without intermediate
+    /// `[UInt8]` copies; `secret` is wiped in place once queued onto the transport.
+    public func sendUnlockPassword(_ secret: SecretBytes) {
+        session.sendUnlockType(secret)
+    }
+    /// A screen choice is waiting for its answer.
+    public func displaySelectPending() -> Bool { session.displaySelectPending() }
+    /// 0 = ask for the list; else share that screen,
+    /// with the host placing the pointer at `pointerAt` (global points) if given.
+    public func selectDisplay(_ id: UInt32, pointerAt point: (x: Int32, y: Int32)? = nil) {
+        if id != 0 {
+            guard displayPicker.pick(id) else { return }
+            onDisplayPickerChanged?()
+        }
+        session.selectDisplay(id, pointerAt: point)
+    }
     /// A window-chrome action (fullscreen / resize / endSession).
     public func windowControl(action: UInt8, width: Int = 0, height: Int = 0) {
         session.windowControl(action: action, width: width, height: height)
@@ -351,6 +539,10 @@ public final class ViewerController: @unchecked Sendable {
     /// was reconfigured to new dims without a reconnect. Fired on the main
     /// thread; the app opens or rebuilds the present surfaces to the new grid.
     public var onGeometryChanged: ((_ width: Int, _ height: Int) -> Void)?
+    /// Active negotiated color mode (main thread).
+    public private(set) var colorMode: ColorMode = .sRGB8
+    /// Main thread: negotiated color mode changed.
+    public var onColorModeChanged: ((ColorMode) -> Void)?
 
     /// Cursor as metadata: cursor state for the present-time composite (main thread).
     public var onCursorUpdate: (() -> Void)? // main thread
@@ -359,6 +551,9 @@ public final class ViewerController: @unchecked Sendable {
     public private(set) var cursorVisible = false
     public private(set) var cursorImage: CGImage?
     public private(set) var cursorHotspot = CGPoint.zero // image pixels
+    /// The pointer image's pixels per point on the host (1 or 2): its size on screen is
+    /// `cursorImage`'s pixels divided by this, whatever the picture's zoom.
+    public private(set) var cursorScale: CGFloat = 1
 
     /// First-picture timing (see SessionMilestones): session start and
     /// transport-ready times (MonotonicClock µs), and whether the one-time
@@ -405,6 +600,13 @@ public final class ViewerController: @unchecked Sendable {
             }
         }
         session.onTransportEnded = { [weak self] in // queue
+            DispatchQueue.main.async { [weak self] in // nothing to pick until the next session's list
+                guard let self else { return }
+                self.sessionRunning = false
+                self.requestedVirtualDisplayPointSize = nil
+                self.displayPicker.sessionEnded()
+                self.onDisplayPickerChanged?()
+            }
             guard let self, let token = self.sessionActivity else { return }
             ProcessInfo.processInfo.endActivity(token)
             self.sessionActivity = nil
@@ -416,15 +618,42 @@ public final class ViewerController: @unchecked Sendable {
             self.cursorVisible = visible
             self.onCursorUpdate?()
         }
-        session.onCursorImage = { [weak self] image, hotspot in
+        session.onCursorImage = { [weak self] image, hotspot, scale in
             guard let self else { return }
             self.cursorImage = image
             self.cursorHotspot = hotspot
+            self.cursorScale = CGFloat(scale)
             self.onCursorUpdate?()
         }
         session.onClipboard = { [weak self] format, data in
             self?.agentDriver?.noteHostClipboard(format: format, data: data)
             self?.applyInboundClipboard(format, data)
+        }
+        session.onDisplayList = { [weak self] displays in
+            guard let self else { return }
+            self.displayPicker.received(displays)
+            SessionLog.shared.write("display_list", "count=\(displays.count) shown=\(self.displayPicker.shownID)"
+                + " visible=\(self.displayPicker.isVisible ? 1 : 0)")
+            self.onDisplayList?(displays)
+            self.onDisplayPickerChanged?()
+        }
+        session.onDisplaySelected = { [weak self] result in
+            guard let self else { return }
+            self.displayPicker.received(result)
+            SessionLog.shared.write("display_selected", "requested=\(result.requestedID) status=\(result.status.rawValue)"
+                + " shown=\(result.displayID) picture=\(result.pictureWidth)x\(result.pictureHeight)")
+            self.onDisplaySelected?(result)
+            self.onDisplayPickerChanged?()
+        }
+        session.onDisplaySnapshot = { [weak self] snapshot in self?.onDisplaySnapshot?(snapshot) }
+        session.onTextFocus = { [weak self] focus in self?.onTextFocus?(focus) }
+        session.onUnlockState = { [weak self] state in self?.onUnlockState?(state) }
+        session.onRunning = { [weak self] caps in
+            guard let self else { return }
+            self.sessionRunning = true
+            if self.displayPicker.sessionStarted(hostLists: caps & WireCaps.displayList != 0) {
+                self.session.selectDisplay(0)
+            }
         }
         session.onWindowList = { [weak self] windows in
             self?.agentDriver?.noteWindowList(windows)
@@ -433,6 +662,12 @@ public final class ViewerController: @unchecked Sendable {
         session.onHostEndedSession = { [weak self] reason in self?.onHostEndedSession?(reason) }
         session.onIncompatibleHost = { [weak self] version in self?.onIncompatibleHost?(version) }
         session.onGeometryChanged = { [weak self] w, h in self?.onGeometryChanged?(w, h) }
+        session.onColorModeChanged = { [weak self] mode in
+            guard let self else { return }
+            self.colorMode = mode
+            self.onStatus("color mode: \(mode)")
+            self.onColorModeChanged?(mode)
+        }
         session.onConnectionFailed = { [weak self] in self?.onConnectionFailed?() }
         session.onHostKeyChanged = { [weak self] expected, presented in self?.onHostKeyChanged?(expected, presented) }
         DispatchQueue.main.async { [weak self] in
@@ -474,11 +709,73 @@ public final class ViewerController: @unchecked Sendable {
     public func hasPicture(_ done: @escaping @MainActor (Bool) -> Void) { session.hasPicture(done) }
 
     /// Main-thread cache of the engine's PING-derived clock offset (the
-    /// engine is queue-confined; the present path must not hop queues).
-    public private(set) var hostClockOffsetUS: Int64 = 0
+    /// engine is queue-confined; the present path must not hop queues). Nil
+    /// until the engine has one: a frame's capture time rides the Host's
+    /// clock, so without it a latency sample is the two Macs' clock difference
+    /// (days of uptime apart, which the window title showed for the first
+    /// second or two of a session).
+    public private(set) var hostClockOffsetUS: Int64?
+    /// Main thread: an offset fetch is on its way back from the engine's queue.
+    private var offsetFetchPending = false
 
-    /// Called by the present path with capture→present latency samples.
-    public func recordGlassToGlass(_ samples: [UInt64]) {
+    /// Shared A/V sync clock for lip-sync alignment and telemetry.
+    public var avSyncClock: AVSyncClock { session.avSyncClock }
+
+    /// Sends live `AUDIO_CONFIG` (`0x20`) to the Host without reconnecting.
+    public func sendAudioConfig(_ config: AudioConfig) {
+        session.sendAudioConfig(config)
+    }
+
+    /// Active audio playout & FEC telemetry (`nil` if audio is disabled or inactive).
+    public func audioTelemetry() -> AudioSessionTelemetry? {
+        session.audioTelemetry()
+    }
+
+    /// Feeds presented video region frame timestamps into the shared A/V sync clock.
+    public func recordVideoPresent(captureUS: UInt64, presentedUS: UInt64) {
+        session.avSyncClock.recordVideoPresent(captureUS: captureUS, presentedUS: presentedUS)
+    }
+
+    /// Called by the present path (main thread) as a frame flips, with its
+    /// capture timestamps (the Host's clock) and the Viewer's `MonotonicClock`
+    /// at the flip. Dropped until the clock offset is known, which this then
+    /// fetches at once rather than at the next 2 s refresh.
+    public func recordGlassToGlass(captureTimestampsUS: [UInt64], presentedUS: UInt64) {
+        guard !captureTimestampsUS.isEmpty else { return }
+        guard let offset = hostClockOffsetUS else {
+            fetchHostClockOffset()
+            return
+        }
+        recordGlassToGlass(Self.glassToGlassUS(captureTimestampsUS: captureTimestampsUS, presentedUS: presentedUS,
+                                               hostClockOffsetUS: offset))
+    }
+
+    /// Capture → present latency per timestamp: the Viewer's time at the
+    /// present minus the capture time moved onto the Viewer's clock (0 where
+    /// the offset's error puts it before the capture).
+    static func glassToGlassUS(captureTimestampsUS: [UInt64], presentedUS: UInt64, hostClockOffsetUS offset: Int64) -> [UInt64] {
+        let now = Int64(bitPattern: presentedUS)
+        return captureTimestampsUS.map {
+            let g2g = now &- (Int64(bitPattern: $0) &+ offset)
+            return g2g > 0 ? UInt64(g2g) : 0
+        }
+    }
+
+    private func fetchHostClockOffset() {
+        guard !offsetFetchPending else { return }
+        offsetFetchPending = true
+        queue.async { [weak self] in
+            guard let self else { return }
+            let offset = self.engine.hostClockOffsetEstimateUS
+            DispatchQueue.main.async {
+                self.offsetFetchPending = false
+                if let offset { self.hostClockOffsetUS = offset }
+            }
+        }
+    }
+
+    /// Capture→present latency samples (µs).
+    func recordGlassToGlass(_ samples: [UInt64]) {
         telemetryG2G.append(contentsOf: samples)
         g2gLock.lock()
         g2gSamplesUS.append(contentsOf: samples)
@@ -492,9 +789,9 @@ public final class ViewerController: @unchecked Sendable {
             // window, stats for the diagnostic line.
             queue.async { [weak self] in
                 guard let self else { return }
-                let offset = self.engine.hostClockOffsetEstimateUS ?? 0
+                let offset = self.engine.hostClockOffsetEstimateUS
                 let s = self.engine.stats
-                DispatchQueue.main.async { self.hostClockOffsetUS = offset }
+                DispatchQueue.main.async { if let offset { self.hostClockOffsetUS = offset } }
                 let codec = self.engine.activeVideoCodec.map(VideoCodec.name) ?? "off"
                 let diag = "applied \(s.recordsApplied) · stale \(s.recordsStale)"
                     + " · deltas \(s.deltasApplied)/\(s.deltaBaseMisses) miss"
@@ -541,9 +838,15 @@ public final class ViewerController: @unchecked Sendable {
             var line = kbps >= 1000
                 ? String(format: "%.1f Mbps", kbps / 1000)
                 : String(format: "%.0f Kbps", kbps)
-            guard let codec = engine.activeVideoCodec else { return line }
-            let fps = Double(frames - bwLastVideoFrames) / dt
-            line += String(format: " · %.0f fps (%@)", fps.rounded(), VideoCodec.name(codec))
+            if let codec = engine.activeVideoCodec {
+                let fps = Double(frames - bwLastVideoFrames) / dt
+                line += String(format: " · %.0f fps (%@)", fps.rounded(), VideoCodec.name(codec))
+            }
+            switch engine.colorMode {
+            case .p3HDR10: line += " · HDR"
+            case .p3_10: line += " · 10-bit"
+            case .sRGB8, .p3_8: break
+            }
             return line
         }
     }
@@ -641,6 +944,23 @@ public final class ViewerController: @unchecked Sendable {
                 self.telemetryPrevStats = stats
                 SessionLog.shared.write("stats", String(format: "interval_s=%.1f", seconds)
                     + " \(engineFields) \(local) codec=\(codec) canvas=\(grid) host_offset_ms=\(offset)")
+            }
+        }
+    }
+
+    /// Snapshot the current rendered picture and encode a compact JPEG thumbnail off the main
+    /// thread (never called on the per-frame hot path). Delivers `nil` when no picture is ready
+    /// or the frame is blank.
+    public func captureThumbnail(completion: @escaping @Sendable @MainActor (Data?) -> Void) {
+        let engine = self.engine
+        queue.async {
+            guard let frame = ScreenFrame.capture(engine) else {
+                DispatchQueue.main.async { completion(nil) }
+                return
+            }
+            DispatchQueue.global(qos: .utility).async {
+                let jpeg = HostThumbnail.encodeJPEG(from: frame)
+                DispatchQueue.main.async { completion(jpeg) }
             }
         }
     }

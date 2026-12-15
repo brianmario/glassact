@@ -1,5 +1,6 @@
 import Foundation
 import GlassActCodec
+public import GlassActWire
 
 /// Video regions (§4.6) — host-side per-region encoder session. The engine
 /// creates one per region via the injected factory at formation and stops
@@ -25,6 +26,13 @@ public protocol VideoRegionEncoder: AnyObject {
     /// thin link) must not shrink each submitted frame's share. The mock
     /// rig is clock-free and ignores the time.
     func encode(bgra: UnsafeRawBufferPointer, forceSync: Bool, timeUS: UInt64)
+    /// `encode(bgra:forceSync:timeUS:)` with what changed since the frame the engine passed
+    /// before it (to this encoder, since its `start`): per 64×64 of the frame, raster
+    /// (`(width + 63) / 64` a row), 0 where every pixel is the same as that frame's, nonzero where
+    /// any may differ; nil when it isn't known. Valid for the call. The engine knows it from its
+    /// own comparison of the region's frames (§4.6), not from capture's dirty rects. An encoder
+    /// may skip comparing what's marked 0. Default: ignores it.
+    func encode(bgra: UnsafeRawBufferPointer, forceSync: Bool, timeUS: UInt64, changed: UnsafeBufferPointer<UInt8>?)
     /// Adaptive quality: 0 = best, higher = lower quality / fewer bytes.
     /// HEVC maps it to average bitrate. Runtime, no re-init.
     /// Default no-op (the mock rig is deterministic and ignores it).
@@ -40,16 +48,51 @@ public protocol VideoRegionEncoder: AnyObject {
     /// Prefer smooth motion on a thin link (§4.6): the encoder's own trade
     /// of quality for frames, on top of the frame-QP ceiling the engine
     /// already set. Runtime. Default no-op: HEVC's trade is that ceiling
-    /// alone (`smoothMaxFrameQP`); AV1 uses its own (`AOMRegionEncoder`).
+    /// alone (`smoothMaxFrameQP`); AV1 uses its own (`HybridRegionEncoder`).
     func setSmoothMotion(_ on: Bool)
+    /// Prefer sharpness (§4.6): suppresses compute-triggered resolution reduction
+    /// so slow GPUs trade frame rate rather than sharpness when requested.
+    /// Runtime. Default no-op.
+    func setPreferSharpness(_ on: Bool)
+    /// The Viewer shows reduced frames (`WireCaps.videoReducedFrames`, §4.6): the encoder may code
+    /// a region's video smaller than the region, its frames scaled up by the decoder. Set before
+    /// the region's first frame. Default no-op: only Glass Act's AV1 codes them.
+    func setReducedFrames(_ allowed: Bool)
+    /// Active session color mode (§3.2, §3.8): set before `start(...)` so
+    /// hardware encoders pick 8-bit vs 10-bit pixel buffers, HEVC Main vs
+    /// Main10, and color primaries/transfer/matrix tags. Default no-op.
+    func setColorMode(_ mode: ColorMode)
+    /// Target capture/delivery refresh rate in Hz (e.g. 60 or 120): set before
+    /// `start(...)` so encoders can scale speed/effort thresholds (e.g. Hybrid
+    /// AV1's `NewPictureEffort.minSuperblocks` on half-5K 120 Hz tandem slices,
+    /// and VideoToolbox's `ExpectedFrameRate` media-engine clock hint).
+    /// Default no-op.
+    func setTargetFrameRate(_ hz: Int)
+    /// Frames the engine may have waiting in this encoder before it skips new ones (newest
+    /// wins): enough to keep the encoder's own pipeline full at the screen's rate, and no more,
+    /// since each one waiting is a frame of latency. Default `HostEngine.videoMaxPendingFrames`
+    /// (2); at most `HostEngine.videoPendingFramesCap`.
+    var maxPendingFrames: Int { get }
+    /// Current runtime-adaptive effort tier (0 = standard defaults, > 0 = faster tier for
+    /// compute-constrained GPUs), for Host telemetry. Default 0.
+    var adaptiveEffortTier: Int { get }
     func stop()
 }
 
 public extension VideoRegionEncoder {
+    func encode(bgra: UnsafeRawBufferPointer, forceSync: Bool, timeUS: UInt64, changed: UnsafeBufferPointer<UInt8>?) {
+        encode(bgra: bgra, forceSync: forceSync, timeUS: timeUS)
+    }
     func setQualityLevel(_ level: Int) {}
     func setBitrateCap(_ bitsPerSecond: Int?) {}
     func setMaxFrameQP(_ qp: Int?) {}
     func setSmoothMotion(_ on: Bool) {}
+    func setPreferSharpness(_ on: Bool) {}
+    func setReducedFrames(_ allowed: Bool) {}
+    func setColorMode(_ mode: ColorMode) {}
+    func setTargetFrameRate(_ hz: Int) {}
+    var maxPendingFrames: Int { HostEngine.videoMaxPendingFrames }
+    var adaptiveEffortTier: Int { 0 }
 }
 
 /// Video regions — viewer-side per-region decoder session. Same threading contract:
@@ -59,13 +102,37 @@ public extension VideoRegionEncoder {
 public protocol VideoRegionDecoder: AnyObject {
     func start(codec: UInt8, config: [UInt8], width: Int, height: Int) -> Bool
     /// Returns false when the frame could not be decoded (corrupt data, a
-    /// dead hardware session, or a non-sync frame while re-synchronizing
-    /// after a failure). The engine then asks the host for a sync frame
-    /// (SYNC_REQUEST) and detects a region that stays undecodable.
+    /// dead hardware session, a silent decode stall, or a non-sync frame while
+    /// re-synchronizing after a failure). The engine then asks the host for a
+    /// sync frame (SYNC_REQUEST) and detects a region that stays undecodable.
     @discardableResult
     func decode(_ data: [UInt8], sync: Bool,
                 onPixels: (_ pixels: UnsafeRawBufferPointer, _ bytesPerRow: Int) -> Void) -> Bool
     func stop()
+    /// True when the most recent `decode` call failed because of a silent
+    /// stall (e.g. a hung VideoToolbox XPC call, `kVTDecodeInfo_FrameDropped`,
+    /// or `noErr` with no delivered image) rather than a normal bitstream or
+    /// resync failure. Default: false.
+    var lastDecodeStalled: Bool { get }
+    /// Watchdog poll called from `ViewerEngine.tick(nowUS:)` (§5) to catch
+    /// decoders whose submitted frames have gone unanswered past their stall
+    /// threshold even when no new frames arrive. Default: false.
+    func checkStall(nowUS: UInt64) -> Bool
+    /// Discard a stalled decoder session and rebuild from its stored config,
+    /// dropping frames until the next sync frame. Default: no-op.
+    func resetAfterStall()
+    /// Active session color mode (§3.2, §3.8): set before `start(...)` so
+    /// hardware decoders request 10-bit native P010 / `'l10r'` when 10-bit
+    /// mode is negotiated. Default no-op.
+    func setColorMode(_ mode: ColorMode)
+}
+
+public extension VideoRegionDecoder {
+    var lastDecodeStalled: Bool { false }
+    func checkStall(nowUS: UInt64) -> Bool { false }
+    func resetAfterStall() {}
+    func setColorMode(_ mode: ColorMode) {}
+    func setTargetFrameRate(_ hz: Int) {}
 }
 
 /// Deterministic stand-in codec for the trace/golden rig (tests and

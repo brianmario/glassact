@@ -70,6 +70,9 @@ public struct VideoRateController: Sendable {
     public static let minRate = 37_500
     /// The encoder's own ceiling (20 Mbps) — no point estimating past it.
     public static let maxRate = 2_500_000
+    /// Active upper ceiling in bytes/s; defaults to `maxRate` (20 Mbps) for a
+    /// single region and doubles to 40 Mbps while 2 tandem regions run concurrently.
+    public var maxRateBytesPerSecond: Int = VideoRateController.maxRate
     /// Startup: until the link is measured, the encoder is capped here
     /// instead of running at its 20 Mbps base (on a phone tether, a first
     /// keyframe and the frames behind it sized for 20 Mbps queue in the path
@@ -122,8 +125,9 @@ public struct VideoRateController: Sendable {
     private var lastBackoffUS: UInt64 = 0
     private var tokens = 0
     private var tokensAtUS: UInt64 = 0
-    /// Recent network-queue readings (time, µs) for the jitter filter.
-    private var queueRing = [(UInt64, UInt64)](repeating: (0, 0), count: 64) // ~1 s of 60 Hz ticks
+    /// Keep a full second of queue readings even at 120 Hz. The filter
+    /// still expires readings by timestamp when capture slows or stops.
+    private var queueRing = [(UInt64, UInt64)](repeating: (0, 0), count: 128)
     private var queueRingNext = 0
     /// The queue signal is the MINIMUM reading over this window: a queue
     /// that stands shows in every sample; cellular jitter doesn't (the
@@ -261,7 +265,7 @@ public struct VideoRateController: Sendable {
             // past a link that has shown its size.
             startupCap = min(startupCap ?? Int.max, Int(Double(linkCapacity * 8) * Self.linkHeadroom))
         }
-        if rate > 0 { rate = min(Self.maxRate, max(Self.minRate, rate)) }
+        if rate > 0 { rate = min(maxRateBytesPerSecond, max(Self.minRate, rate)) }
         // Recovery mode: entered by a cut deep below the pushback rate (a
         // hiccup), left once most of the way back.
         pushbackRate *= Self.pushbackDecayPerWindow
@@ -277,7 +281,7 @@ public struct VideoRateController: Sendable {
             if let cap = startupCap, !backlogged, (networkQueueUS ?? 0) < Self.queueLowUS,
                queue < Self.queueLowUS, sample * 8 * 2 >= cap {
                 let next = Int(Double(cap) * Self.startupProbeFactor)
-                startupCap = next >= Self.maxRate * 8 ? nil : next
+                startupCap = next >= maxRateBytesPerSecond * 8 ? nil : next
             }
         }
         startWindow(nowUS, backlogBytes)
@@ -291,14 +295,51 @@ public struct VideoRateController: Sendable {
         return m == .max ? 0 : m
     }
 
-    /// May a new frame be submitted with `backlogBytes` still unsent?
-    public func allowsFrame(backlogBytes: Int) -> Bool {
-        backlogBytes < queueLimitBytes && (rate == 0 || tokens > 0)
+    /// Why the send gate admitted or withheld a frame.
+    public enum FrameGate: Equatable, Sendable {
+        /// Transport backlog and pacing budget both have room.
+        case allow
+        /// Real unsent bytes in the transport reached `queueLimitBytes`: the
+        /// path itself is backing up (`hostLimited` + bandwidth pressure).
+        case backlog
+        /// Transport backlog is under `queueLimitBytes`; withheld only by
+        /// self-imposed pacing (the token bucket or estimated bytes already in
+        /// flight inside an async encoder). Must not mark `hostLimited` or
+        /// bandwidth pressure, or the sender ratchets its own ceiling down.
+        case pacing
+    }
+
+    /// Gate decision for submitting a new frame with `backlogBytes` unsent in
+    /// the transport and `pendingBytes` estimated bytes already in flight
+    /// inside an async encoder.
+    public func frameGate(backlogBytes: Int, pendingBytes: Int = 0) -> FrameGate {
+        if backlogBytes >= queueLimitBytes { return .backlog }
+        if rate > 0 {
+            let pending = max(0, pendingBytes)
+            if tokens - pending <= 0 || backlogBytes + pending >= queueLimitBytes {
+                return .pacing
+            }
+        }
+        return .allow
+    }
+
+    /// May a new frame be submitted with `backlogBytes` still unsent and
+    /// `pendingBytes` estimated in flight inside an async encoder?
+    public func allowsFrame(backlogBytes: Int, pendingBytes: Int = 0) -> Bool {
+        frameGate(backlogBytes: backlogBytes, pendingBytes: pendingBytes) == .allow
     }
 
     public var queueLimitBytes: Int {
-        rate == 0 ? Self.initialQueueBytes
-            : max(Self.minQueueBytes, rate * Self.targetQueueUS / 1_000_000)
+        if rate > 0 {
+            return max(Self.minQueueBytes, rate * Self.targetQueueUS / 1_000_000)
+        }
+        // Start at `initialQueueBytes` (64 KB) while `startupCap` is still low,
+        // so a thin link never piles up startup lag; once the clean startup ramp
+        // proves higher headroom (> 8.7 Mbit/s, up to uncapped 20 Mbit/s), scale
+        // to `targetQueueUS` of that proven ramp rate so 70–120 KB full-screen
+        // frames on fast Wi-Fi/LAN don't trigger false `.backlog` skips.
+        let rampBytesPerSec = (startupCap ?? maxRateBytesPerSecond * 8) / 8
+        return max(Self.initialQueueBytes, rampBytesPerSec * Self.targetQueueUS / 1_000_000)
     }
 
     /// Encoder average-bitrate cap in bits/s: from the measured rate, else

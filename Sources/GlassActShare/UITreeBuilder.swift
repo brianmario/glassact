@@ -1,0 +1,231 @@
+import AppKit
+public import ApplicationServices
+import Carbon.HIToolbox
+import CoreGraphics
+import Foundation
+public import GlassActCore
+import GlassActWire
+
+/// The accessibility tree of one window, flattened for agents: each node's
+/// role, subrole, title, description, value, enabled/focused state and
+/// frame (canvas pixels), with its parent's index. Breadth-first, so a
+/// node budget keeps the outer structure.
+public enum UITreeBuilder {
+    /// Cached AX identity of the single shared window, bound when capture picks
+    /// the window so `.exactWindow` walks only that window (never guessing by
+    /// origin among stacked windows of the same app).
+    public struct PinnedWindow: @unchecked Sendable {
+        public let windowID: UInt32
+        public let app: AXUIElement
+        public let window: AXUIElement
+        public let appName: String
+
+        public init(windowID: UInt32, app: AXUIElement, window: AXUIElement, appName: String) {
+            self.windowID = windowID
+            self.app = app
+            self.window = window
+            self.appName = appName
+        }
+    }
+
+    /// Runs AX queries — call off main and off the engine queue.
+    /// `scope` restricts which window may be walked (single-window sessions may
+    /// never read an unshared window; full-display sessions only walk windows
+    /// intersecting the shared display).
+    /// `toCanvas` maps a global (top-left origin) rect in points to canvas pixels.
+    public static func build(windowID: UInt32, scope: UITreeAccessScope,
+                             pinnedWindow: PinnedWindow? = nil, maxNodes: Int,
+                             toCanvas: @escaping (CGRect) -> CGRect) -> (status: UInt8, json: [UInt8]) {
+        build(windowID: windowID, scope: scope, pinnedWindow: pinnedWindow, maxNodes: maxNodes,
+              isTrusted: AXIsProcessTrusted(), toCanvas: toCanvas)
+    }
+
+    static func build(windowID: UInt32, scope: UITreeAccessScope,
+                      pinnedWindow: PinnedWindow? = nil, maxNodes: Int,
+                      isTrusted: Bool,
+                      toCanvas: @escaping (CGRect) -> CGRect) -> (status: UInt8, json: [UInt8]) {
+        guard isTrusted else { return (UITreeStatus.notPermitted, []) }
+        let resolved = scope.resolve(requestedWindowID: windowID)
+        guard resolved != .refused else { return (UITreeStatus.refused, []) }
+        guard let (app, window, appName) = target(resolved, pinnedWindow: pinnedWindow) else {
+            return (UITreeStatus.noWindow, [])
+        }
+        AXUIElementSetMessagingTimeout(app, 0.3)
+
+        var nodes: [[String: Any]] = []
+        var queue: [(AXUIElement, Int, Int)] = [(window, -1, 0)]
+        var head = 0
+        var truncated = false
+        let budget = max(1, min(maxNodes, 2000))
+        while head < queue.count {
+            guard nodes.count < budget else { truncated = true; break }
+            let (element, parent, depth) = queue[head]
+            head += 1
+            let index = nodes.count
+            nodes.append(describe(element, index: index, parent: parent, toCanvas: toCanvas))
+            guard depth < 40 else { continue }
+            var children: CFTypeRef?
+            if AXUIElementCopyAttributeValue(element, kAXChildrenAttribute as CFString, &children) == .success,
+               let list = children as? [AXUIElement] {
+                for child in list { queue.append((child, index, depth + 1)) }
+            }
+        }
+        var windowTitle: CFTypeRef?
+        AXUIElementCopyAttributeValue(window, kAXTitleAttribute as CFString, &windowTitle)
+        let doc: [String: Any] = ["app": appName, "window": (windowTitle as? String) ?? "",
+                                  "nodes": nodes, "truncated": truncated]
+        guard let data = try? JSONSerialization.data(withJSONObject: doc) else { return (UITreeStatus.noWindow, []) }
+        return (UITreeStatus.ok, [UInt8](data))
+    }
+
+    private static func target(_ resolved: UITreeAccessScope.Target,
+                               pinnedWindow: PinnedWindow?) -> (AXUIElement, AXUIElement, String)? {
+        switch resolved {
+        case .refused:
+            return nil
+        case let .frontmostOnDisplay(dx, dy, dw, dh):
+            guard let front = NSWorkspace.shared.frontmostApplication else { return nil }
+            let app = AXUIElementCreateApplication(front.processIdentifier)
+            AXUIElementSetMessagingTimeout(app, 0.3)
+            var focused: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(app, kAXFocusedWindowAttribute as CFString, &focused) == .success,
+                  let focused, CFGetTypeID(focused) == AXUIElementGetTypeID() else { return nil }
+            let win = focused as! AXUIElement
+            guard let f = frame(of: win),
+                  UITreeAccessScope.windowIntersectsDisplay(axMinX: f.minX, axMinY: f.minY,
+                                                            axWidth: f.width, axHeight: f.height,
+                                                            displayMinX: dx, displayMinY: dy,
+                                                            displayWidth: dw, displayHeight: dh) else { return nil }
+            return (app, win, front.localizedName ?? "")
+        case let .windowOnDisplay(windowID, dx, dy, dw, dh):
+            return windowByID(windowID, requiredDisplay: (dx, dy, dw, dh))
+        case let .exactWindow(windowID):
+            guard let pinned = pinnedWindow, pinned.windowID == windowID else { return nil }
+            AXUIElementSetMessagingTimeout(pinned.app, 0.3)
+            var role: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(pinned.window, kAXRoleAttribute as CFString, &role) == .success else {
+                return nil
+            }
+            return (pinned.app, pinned.window, pinned.appName)
+        }
+    }
+
+    private static func windowByID(_ windowID: UInt32,
+                                   requiredDisplay: (Double, Double, Double, Double)) -> (AXUIElement, AXUIElement, String)? {
+        // A specific on-screen window intersecting the shared display: match
+        // origin + size within 2 pt, disambiguate ties by title, and refuse if
+        // the AX match is still ambiguous.
+        guard let info = (CGWindowListCopyWindowInfo([.optionIncludingWindow], CGWindowID(windowID)) as? [[String: Any]])?.first,
+              (info[kCGWindowIsOnscreen as String] as? NSNumber)?.boolValue == true,
+              let pid = info[kCGWindowOwnerPID as String] as? pid_t,
+              let boundsDict = info[kCGWindowBounds as String] as? NSDictionary,
+              let bounds = CGRect(dictionaryRepresentation: boundsDict) else { return nil }
+        let (dx, dy, dw, dh) = requiredDisplay
+        guard UITreeAccessScope.windowIntersectsDisplay(axMinX: bounds.minX, axMinY: bounds.minY,
+                                                        axWidth: bounds.width, axHeight: bounds.height,
+                                                        displayMinX: dx, displayMinY: dy,
+                                                        displayWidth: dw, displayHeight: dh) else {
+            return nil
+        }
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, 0.3)
+        var windows: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(app, kAXWindowsAttribute as CFString, &windows) == .success,
+              let list = windows as? [AXUIElement] else { return nil }
+        let name = (info[kCGWindowOwnerName as String] as? String) ?? ""
+        var matches = list.filter {
+            guard let f = frame(of: $0) else { return false }
+            return abs(f.minX - bounds.minX) < 2 && abs(f.minY - bounds.minY) < 2
+                && abs(f.width - bounds.width) < 2 && abs(f.height - bounds.height) < 2
+        }
+        if matches.count > 1, let cgTitle = info[kCGWindowName as String] as? String, !cgTitle.isEmpty {
+            let titled = matches.filter { candidate in
+                var t: CFTypeRef?
+                return AXUIElementCopyAttributeValue(candidate, kAXTitleAttribute as CFString, &t) == .success
+                    && (t as? String) == cgTitle
+            }
+            if !titled.isEmpty { matches = titled }
+        }
+        guard matches.count == 1, let match = matches.first else { return nil }
+        return (app, match, name)
+    }
+
+    private static func frame(of element: AXUIElement) -> CGRect? {
+        var pos: CFTypeRef?, size: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, kAXPositionAttribute as CFString, &pos) == .success,
+              AXUIElementCopyAttributeValue(element, kAXSizeAttribute as CFString, &size) == .success,
+              let pos, let size,
+              CFGetTypeID(pos) == AXValueGetTypeID(), CFGetTypeID(size) == AXValueGetTypeID() else { return nil }
+        var p = CGPoint.zero, s = CGSize.zero
+        guard AXValueGetValue(pos as! AXValue, .cgPoint, &p),
+              AXValueGetValue(size as! AXValue, .cgSize, &s),
+              p.x.isFinite, p.y.isFinite, s.width.isFinite, s.height.isFinite else { return nil }
+        return CGRect(origin: p, size: s)
+    }
+
+    static func clampedFrameInts(_ c: CGRect) -> [Int]? {
+        guard c.minX.isFinite, c.minY.isFinite, c.width.isFinite, c.height.isFinite else { return nil }
+        func clamp(_ v: CGFloat) -> Int {
+            Int(min(max(v.rounded(), -1_000_000), 1_000_000))
+        }
+        return [clamp(c.minX), clamp(c.minY), clamp(c.width), clamp(c.height)]
+    }
+
+    private static func describe(_ element: AXUIElement, index: Int, parent: Int,
+                                 toCanvas: (CGRect) -> CGRect) -> [String: Any] {
+        // Query non-value attributes first so `kAXValueAttribute` is never even
+        // requested on secure password fields or when AX metadata fails.
+        let names = [kAXRoleAttribute, kAXSubroleAttribute, kAXTitleAttribute, kAXDescriptionAttribute,
+                     kAXEnabledAttribute, kAXFocusedAttribute, kAXIdentifierAttribute] as [CFString]
+        var values: CFArray?
+        var node: [String: Any] = ["i": index, "p": parent]
+        var subroleStatus: AXError = .failure
+        var focusedStatus: AXError = .failure
+        let batchStatus = AXUIElementCopyMultipleAttributeValues(element, names as CFArray, [], &values)
+        if batchStatus == .success, let values = values as? [Any], values.count == names.count {
+            let keys = ["role", "subrole", "title", "description", "enabled", "focused", "identifier"]
+            for (idx, (key, value)) in zip(keys, values).enumerated() {
+                if CFGetTypeID(value as AnyObject) == AXValueGetTypeID(),
+                   AXValueGetType(value as! AXValue) == .axError {
+                    var err: AXError = .failure
+                    AXValueGetValue(value as! AXValue, .axError, &err)
+                    if idx == 1 { subroleStatus = err }
+                    if idx == 5 { focusedStatus = err }
+                    continue
+                }
+                if idx == 1 { subroleStatus = .success }
+                if idx == 5 { focusedStatus = .success }
+                switch value {
+                case let s as String where !s.isEmpty: node[key] = String(s.prefix(200))
+                case let n as NSNumber: node[key] = (key == "enabled" || key == "focused") ? n.boolValue as Any : n
+                default: break
+                }
+            }
+        }
+        let subroleKnown = batchStatus == .success
+            && (subroleStatus == .success || subroleStatus == .noValue || subroleStatus == .attributeUnsupported)
+        let focusedKnown = batchStatus == .success
+            && (focusedStatus == .success || focusedStatus == .noValue || focusedStatus == .attributeUnsupported)
+        let subrole = node["subrole"] as? String
+        // Keep focus tri-state (`Bool?`): only explicitly known `false` passes
+        // when Secure Event Input is active; `.noValue`/`.attributeUnsupported`
+        // yields `nil`, which fails closed under Secure Event Input.
+        let focused: Bool? = (focusedStatus == .success) ? (node["focused"] as? Bool) : nil
+        if UITreeAccessScope.mayReadValue(subrole: subrole, focused: focused,
+                                          secureInputEnabled: IsSecureEventInputEnabled(),
+                                          subroleKnown: subroleKnown, focusedKnown: focusedKnown) {
+            var val: CFTypeRef?
+            if AXUIElementCopyAttributeValue(element, kAXValueAttribute as CFString, &val) == .success, let val {
+                switch val {
+                case let s as String where !s.isEmpty: node["value"] = String(s.prefix(200))
+                case let n as NSNumber: node["value"] = n
+                default: break
+                }
+            }
+        }
+        if let f = frame(of: element), let clamped = clampedFrameInts(toCanvas(f)) {
+            node["frame"] = clamped
+        }
+        return node
+    }
+}

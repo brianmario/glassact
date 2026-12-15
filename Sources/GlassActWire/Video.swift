@@ -6,10 +6,11 @@ import Foundation
 public enum WireCaps {
     /// Video regions (§4.6) over the dedicated reliable video stream, HEVC.
     public static let videoHEVC: UInt32 = 1 << 0
-    /// AV1 video regions (§4.6). The Host advertises it on Apple silicon
-    /// (software libaom, vendored); a Viewer advertises it only when its
-    /// user opts in and it can decode AV1. The rig's alternate mock codec
-    /// (0x7E) maps here too, to test codec negotiation.
+    /// AV1 video regions (§4.6), codec 3. The Host advertises it when it
+    /// has an AV1 encoder (Glass Act's, or libaom in older releases); a
+    /// Viewer advertises it only when its user opts in and it decodes any
+    /// AV1 stream (VideoToolbox, in hardware). The rig's alternate mock
+    /// codec (0x7E) maps here too, to test codec negotiation.
     public static let videoAV1: UInt32 = 1 << 1
     /// Host → viewer in HELLO: send RECEIVED reports (bytes received, every
     /// 250 ms), so the host can see the rate the link actually delivers.
@@ -30,7 +31,22 @@ public enum WireCaps {
     /// Screen Recording permission) and therefore supports single-window mode.
     /// The viewer greys out the mode when this bit is absent.
     public static let windowList: UInt32 = 1 << 6
-    // Bits 7 and 8 are unassigned.
+    /// AV1 from Glass Act's own encoder (§4.6), codec 3 as `videoAV1`. A
+    /// Viewer advertises it when its user opts in and it decodes the hybrid
+    /// encoder's streams (VideoToolbox, or Glass Act's decoder, which takes
+    /// only that encoder's toolset); a Host advertises it when its AV1 is
+    /// Glass Act's encoder. A Host whose AV1 is Glass Act's sends it to a
+    /// Viewer with either AV1 bit; one whose AV1 is libaom's only to a
+    /// Viewer with `videoAV1`. (Bit 7 was `videoOverlay` before wire
+    /// version 4, which no peer this one can talk to ever sent.)
+    public static let videoAV1GlassAct: UInt32 = 1 << 7
+    /// Reduced frames (§4.6): AV1 frames coded smaller than their region, with the region as
+    /// their render size, which the Viewer shows scaled up to it. A Viewer advertises it with
+    /// either AV1 decoder, each of which shows a reduced frame for less than a full-size one:
+    /// VideoToolbox's scales them as it decodes, Glass Act's with its own upscaler;
+    /// a Host whose AV1 is Glass Act's, which codes video softer than its region at half size
+    /// (`ReducedFramesPolicy`). Released Viewers before it fail on such a frame.
+    public static let videoReducedFrames: UInt32 = 1 << 8
     /// Host → viewer in HELLO: the host saves VIEWER_LOG uploads (the
     /// viewer's "Send Logs to Host").
     public static let logUpload: UInt32 = 1 << 9
@@ -44,12 +60,53 @@ public enum WireCaps {
     /// TEXT_INPUT, AGENT_STATE, UI_TREE_REQUEST and agent-flagged INPUT, and
     /// answers with AGENT_SCOPE / UI_TREE.
     public static let agentControl: UInt32 = 1 << 11
+    /// Viewer → host in HELLO_OK: the viewer shows the size of the display the host shares
+    /// (HOST_DISPLAY), beside its picture's when they differ (Scale Down, a halved capture). Only
+    /// the viewer's bit matters: a host sends HOST_DISPLAY to a viewer whose HELLO_OK carries it.
+    public static let hostDisplaySize: UInt32 = 1 << 12
+    /// Viewer → host in HELLO_OK: the viewer decodes `Opcode.webp` (0x0C, transient lossy VP8
+    /// tiles for churning motion when no video region can form, #121). Only the viewer's bit
+    /// matters: old Viewers and lossless-only headless agents omit it and never receive `0x0C`.
+    public static let lossyTiles: UInt32 = 1 << 13
+    /// §3.8. A Host can capture at up to 120 Hz. A Viewer on a fast
+    /// display echoes the offer, including when requesting geometry.
+    /// Without both bits the capture ceiling stays at 60 Hz.
+    public static let highRefresh: UInt32 = 1 << 14
+    /// 10-bit AV1 Main Profile (`seq_profile = 0`, `high_bitdepth = 1`, 4:2:0)
+    /// for `.p3_10` SDR and `.p3HDR10` PQ HDR sessions (§3.8, §4.6). A Host
+    /// with Glass Act's hybrid AV1 encoder advertises it alongside `videoAV1`
+    /// and `videoAV1GlassAct`; a Viewer advertises it when AV1 is enabled and
+    /// its active AV1 decoder handles 10-bit (VideoToolbox hardware P010 or
+    /// `OwnAV1RegionDecoder`). Released peers omit it and fall back to HEVC
+    /// Main10 in 10-bit/HDR sessions.
+    public static let videoAV1_10Bit: UInt32 = 1 << 23
+    /// Concurrent multi-region video compositing (§3.8, §4.6, §5): 2 tile-aligned
+    /// regions decoded concurrently (e.g. spatial tandem half-5K VT HEVC +
+    /// half-5K Hybrid AV1 at 120 Hz) and composited natively in Metal across 2
+    /// Y/UV slots (8-bit NV12 and 10-bit P010 / PQ EDR). Both peers must
+    /// advertise it; released Viewers omit it and stay on one pinned full-screen
+    /// region (`region 0`).
+    public static let videoMultiRegion: UInt32 = 1 << 26
+    /// The host lists its displays (DISPLAY_LIST) and shares the one the viewer picks
+    /// (DISPLAY_SELECT), in session (§4.10). Bit 31 and types 0x60–0x62 are Duo Desktop's
+    /// (github.com/Stratechery/duo-desktop), taken as they encode them so its app and this Host
+    /// work together; only the host's bit matters.
+    public static let displayList: UInt32 = 1 << 31
 
     /// Caps bit advertising support for a given region codec id. The rig-only
     /// mock ids map onto the real bits (0x7F → HEVC bit, 0x7E → AV1 bit) so
     /// negotiation logic is testable without real codecs.
     public static func bit(forVideoCodec codec: UInt8) -> UInt32 {
         codec == VideoCodec.av1 || codec == 0x7E ? videoAV1 : videoHEVC
+    }
+
+    /// The Viewer caps bits under which a Host may send `codec`: AV1 from
+    /// Glass Act's encoder (`glassActAV1`) to a Viewer with `videoAV1` or
+    /// `videoAV1GlassAct`; any other codec under its one bit
+    /// (`bit(forVideoCodec:)`), libaom's AV1 included.
+    public static func viewerBits(forVideoCodec codec: UInt8, glassActAV1: Bool) -> UInt32 {
+        let bit = bit(forVideoCodec: codec)
+        return glassActAV1 && bit == videoAV1 ? videoAV1 | videoAV1GlassAct : bit
     }
 }
 
@@ -60,8 +117,10 @@ public enum VideoCodec {
     public static let hevc: UInt8 = 1
     /// Reserved: 2 = H.264. Do not reuse.
     public static let reservedH264: UInt8 = 2
-    /// AV1, software-encoded with libaom on Apple silicon Hosts, for a
-    /// Viewer that opts in. The config record is the ISO `av1C` box.
+    /// AV1, for a Viewer that opts in: from Glass Act's own encoder (the
+    /// hybrid, Hosts with an Apple-silicon GPU), or libaom's in
+    /// older releases; the same id for both (§4.6 has the pairings). The
+    /// config record is the ISO `av1C` box.
     public static let av1: UInt8 = 3
 
     /// Human-readable name for status lines and logs.
@@ -335,6 +394,19 @@ public enum KeyframeCodec {
     /// that follows on the same ordered stream overwrites it and carries
     /// the real state. Purely transient; exactness is untouched.
     public static let webpLossyStriped: UInt8 = 3
+    /// Striped 8+2 bit-split lossless VP8L for 10-bit `'l10r'` (`RGB10A2`)
+    /// sessions (`WireCaps.webpl10`, §3.7, §4.7). Each stripe is a
+    /// `WebPL10Payload` of `width × stripeHeight` pixels. Definitive write:
+    /// advances `tileSeq` under LWW and sends `KEYFRAME_ACK`.
+    public static let webpl10Striped: UInt8 = 4
+    /// Striped MSB8 WebP *lossy* (VP8, q90) cold-start first paint for 10-bit
+    /// `'l10r'` (`RGB10A2`) sessions (`WireCaps.webpl10`, §3.7, §4.7). Each
+    /// stripe encodes the top 8 bits of R/G/B and expands on decode via
+    /// `(v8 << 2) | (v8 >> 6)`, `a2 = 3` (41.5–44.8 dB 10-bit PSNR, preserving
+    /// Display P3 gamut and ST 2084 PQ HDR headroom). Transient video-frame
+    /// semantics: never advances `tileSeq`, never ACKs, erased by lossless
+    /// content behind it (`INV-8`).
+    public static let webpLossy10Striped: UInt8 = 5
 }
 
 /// Deframer for the video stream.

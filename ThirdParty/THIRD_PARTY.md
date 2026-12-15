@@ -4,38 +4,6 @@ Dependencies are adopted deliberately: pinned version, recorded provenance,
 license review, and a written rationale with the measurements that justified
 the exception to the default no-dependencies posture.
 
-## libwebp v1.5.0 (`ThirdParty/libwebp`)
-
-- **Upstream:** https://github.com/webmproject/libwebp, tag `v1.5.0`
-  (release tarball sha256 prefix `668c9aba45565e24c27e…`)
-- **License:** BSD-3-Clause (`COPYING`); additional patent grant (`PATENTS`).
-- **Scope used:** the encoder and decoder, through `WebPTile`
-  (`Sources/GlassActCodec/WebPTile.swift`):
-  - VP8L lossless: opcode `0x0A WEBPL` tile payloads and striped lossless
-    keyframes (`KeyframeCodec` 1);
-  - lossy WebP: the striped cold-start first paint (`KeyframeCodec` 3),
-    sent ahead of the lossless keyframe in video-less sessions.
-
-  `mux`/`demux`/tools/tests are stripped; `enc`/`dec`/`dsp`/`utils`/
-  `sharpyuv` are compiled as a SwiftPM C target. (Window-picker thumbnails
-  don't use libwebp: the Host encodes them with ImageIO.)
-- **Why:** measured on real capture tile corpora (see BENCHMARKS.md):
-  VP8L lossless z4 achieves **379 B/tile on text content — 2× smaller than
-  the best system-framework codec (LZBITMAP, 737 B)** — round-trip
-  byte-lossless, ~66 MB/s single-core and embarrassingly parallel per tile.
-  No system framework offers a WebP encoder (ImageIO is decode-only), and
-  every system alternative was measured and dominated.
-- **Update procedure:** replace the directory from the upstream release
-  tarball, re-strip non-library paths, record the new tag + tarball hash
-  here, and re-run `swift test`, the golden replays, and
-  `glassact-bench keyframe` plus `glassact-bench replay --mode encode` on a
-  named trace (VP8L size and speed). If `COPYING` or `PATENTS` changed,
-  update `Apps/Shared/Acknowledgements.txt` to match.
-- **Notices in the apps:** the BSD license requires binary distributions to
-  reproduce the copyright notice. Both apps bundle
-  `Apps/Shared/Acknowledgements.txt` (Glass Act's MIT license, libwebp's
-  `COPYING` and `PATENTS`) and show it in their About panel.
-
 ## libaom, main at 9ace39e (`ThirdParty/libaom`, arm64 only)
 
 - **Upstream:** https://aomedia.googlesource.com/aom, commit
@@ -47,10 +15,18 @@ the exception to the default no-dependencies posture.
   on screen text"). Move to the first release that has them.
 - **License:** BSD-2-Clause (`LICENSE`), plus the Alliance for Open Media
   Patent License 1.0 (`PATENTS`).
-- **Scope used:** the AV1 encoder in realtime mode, for video regions a
-  Viewer has opted in to (§4.6). The decoder is compiled too, for tests and
-  the bench. Swift calls only Glass Act's C API
-  (`glassact/include/glassact_aom.h`, `glassact/shim/glassact_aom.c`).
+- **Scope used:** **test and benchmark oracle only** (`GlassActLibaom` and
+  `libaom` targets, linked only by `glassact-bench`, `CoreTests`,
+  `AV1CoreTests`, `GlassActAV1Tests`, and `HybridVideoTests`; never compiled
+  or linked into `GlassAct`, `GlassActViewer`, macOS `Host`, macOS `Viewer`,
+  iPad `Viewer`, or the `glassact` CLI). Until 2026-11-17 libaom was the
+  Host's AV1 encoder; Glass Act's own Metal+Rust AV1 encoder and Rust AV1
+  decoder replaced it across all shipping binaries. The vendored decoder
+  stays as an independent AV1 specification oracle verifying bit-exact
+  reconstruction for `AV1CoreTests` and `GlassActAV1Tests`, and the encoder
+  stays for head-to-head `glassact-bench` comparisons. Swift calls only Glass
+  Act's C API (`glassact/include/glassact_aom.h`,
+  `glassact/shim/glassact_aom.c`).
 - **Build:** a SwiftPM C target of the files `scripts/vendor-libaom`
   copies: exactly the sources an arm64 build of `libaom.a` compiles
   (realtime only, 8-bit, NEON without the dotprod/i8mm/SVE extensions, no
@@ -105,3 +81,45 @@ the exception to the default no-dependencies posture.
   `Package.resolved`. Replace the Sparkle section of
   `Apps/Shared/Acknowledgements.txt` with the new `LICENSE`. Build both apps
   and run the local update test in RELEASING.md before landing.
+
+## av1gpu at a30b4e8 (`Sources/AV1Core`, `Sources/AV1CoreTestSupport`, `Sources/AV1Encoder`, `Sources/GlassActAV1/Shaders`, `rust/av1`)
+
+- **Upstream:** https://github.com/maddog107/av1gpu, commit `a30b4e8`
+  (main, 2026-10-30). A CUDA AV1 still-image encoder; its CPU core is
+  plain C++.
+- **License:** BSD-2-Clause (`Sources/AV1Core/LICENSE`). Parts derive from
+  libaom (the range encoder in `entenc.h`, and the `tune=iq` decisions not
+  yet ported), under libaom's BSD-2-Clause; see
+  `Sources/AV1Core/THIRD_PARTY_NOTICES.md`.
+- **Scope used:** ported to Metal, owner's decision (2026-10-30): still
+  images first, then video. Since 2026-11-17 the apps' AV1 is built on it
+  (DESIGN §4.6): the Host's encoder (Metal kernels and the Rust CPU half,
+  `rust/av1`) and the Viewers' decoder (`rust/av1`); its license is in
+  `Apps/Shared/Acknowledgements.txt`. `AV1Core` is av1gpu's `av1core`: the DecisionRecord interface, the CPU
+  bitstream writer with the decoder's exact reconstruction, the AVIF muxer,
+  and the spec-mirroring DSP headers that the CPU and the GPU kernels share
+  (`include/av1g`). `AV1CoreTestSupport` is its fuzzer's record generator
+  and its CPU reference engine, for tests. Their tests ran dav1d and aomdec
+  through `system()`; ours decode in-process with the vendored libaom.
+  `AV1Encoder` and `Sources/GlassActAV1/Shaders` port its CUDA encoder
+  (`encoder/src`) and GPU entropy coder (`av1core/src/gpu_entropy.cu`,
+  `encoder/src/entropy_gpu.cpp`) to Metal and C++ hosts.
+- **Changes:** `internal.h` moved into `include/av1g`; module maps expose
+  only the C API to Swift; the tests' tool paths, file I/O and JPEG input
+  dropped. Files changed beyond include paths say so at the top. The CPU
+  C++ is ported to Rust (`rust/av1`, behind the same C API); the C++ itself
+  was kept frozen in `rust/av1/oracle/cpp` as the port's test reference
+  until 2026-11-17, when snapshot tests replaced it (BENCHMARKS). The C
+  headers in `Sources/*/include`, the Metal kernels and the Rust port stay
+  derived from av1gpu, under its license.
+- **Update procedure:** none while it's a fork in progress. Record here
+  which upstream commit a change was taken from.
+
+## Retired dependencies
+
+- **libwebp v1.6.0 (`ThirdParty/libwebp`, removed 2026-12-05):** replaced
+  across all live decode, lossless VP8L encode, and lossy VP8 encode paths by
+  Glass Act's in-house `std`-only Rust RFC 9649 WebP codec (`rust/webp`,
+  Stages 1–4; see `BENCHMARKS.md`). Differential tests now verify `rust/webp`
+  against Apple's system `ImageIO` decoder plus pinned `libwebp` v1.6.0 golden
+  vectors (`Tests/CodecTests/WebPGoldenVectors.swift`).

@@ -11,7 +11,7 @@ import Foundation
 import GlassActSession
 import GlassActTransport
 
-let version = "26.10.6" // = GLASSACT_VERSION in Apps/Version.xcconfig (scripts/check-version)
+let version = "26.12.7" // = GLASSACT_VERSION in Apps/Version.xcconfig (scripts/check-version)
 /// The commit a release was built from: Apps/ci-release.sh links it into the
 /// binary's embedded Info.plist. A build from source has none.
 let commit = Bundle.main.object(forInfoDictionaryKey: "GlassActCommit") as? String
@@ -27,7 +27,7 @@ struct Parsed {
     var options: [String: String] = [:]
     var switches: Set<String> = []
 
-    static let switchNames: Set<String> = ["json", "no-settle", "help", "wait"]
+    static let switchNames: Set<String> = ["json", "no-settle", "help", "wait", "dry-run"]
 
     init(_ args: ArraySlice<String>) throws {
         var it = args.makeIterator()
@@ -79,7 +79,7 @@ let usage = """
     Look
       glassact screenshot [-o FILE] [--region x,y,w,h] [--no-settle]
       glassact zoom x,y,w,h [-o FILE]
-      glassact wait-settle [--timeout S]  glassact wait-change [--region x,y,w,h] [--timeout S]
+      glassact wait-settle [--timeout S]  glassact wait-change [--region x,y,w,h] [--since VERSION] [--timeout S]
       glassact ui-tree [--window ID] [--max-nodes N]
       glassact windows                    glassact cursor
 
@@ -95,6 +95,7 @@ let usage = """
     Agents
       glassact mcp                        Model Context Protocol server on stdio
                                        (claude mcp add glassact -- \(CommandLine.arguments[0]) mcp)
+      glassact uninstall [--dry-run]      stop headless sessions and remove CLI key, known hosts and sockets
 
     Add --json for raw replies.
     """
@@ -273,6 +274,51 @@ func run() throws {
         let known = KnownHosts(url: AgentPaths.dataDirectory.appendingPathComponent(IdentityFiles.knownHosts))
         try known.forget(host: String(parts[0]), port: port)
         print("forgot \(parts[0]):\(port)")
+    case "uninstall":
+        let dryRun = p.switches.contains("dry-run")
+        let sessions = dryRun
+            ? AgentLauncher.liveHeadlessSessions()
+            : AgentLauncher.disconnectAllHeadless()
+        let report = Uninstaller.removeCLIData(dryRun: dryRun)
+        let binary = executablePath()
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        func displayPath(_ path: String) -> String {
+            path.hasPrefix(home + "/") ? "~" + path.dropFirst(home.count) : path
+        }
+        func shellQuote(_ path: String) -> String {
+            path.contains(" ") || path.contains("'") ? "'\(path.replacingOccurrences(of: "'", with: "'\\''"))'" : path
+        }
+        let payload: [String: Any] = [
+            "binary": binary,
+            "disconnected_sessions": sessions,
+            "dry_run": dryRun,
+            "errors": report.errors,
+            "removed": report.removed.map(\.path),
+        ]
+        emit(payload, json: json) {
+            var lines: [String] = []
+            if !sessions.isEmpty {
+                lines.append((dryRun ? "would disconnect: " : "disconnected: ") + sessions.joined(separator: ", "))
+            }
+            if !report.removed.isEmpty {
+                lines.append(dryRun ? "would remove:" : "removed:")
+                for url in report.removed {
+                    lines.append("  \(displayPath(url.path))")
+                }
+            } else {
+                lines.append("nothing to remove in \(displayPath(AppPaths.dataDirectoryURL.path))")
+            }
+            for error in report.errors {
+                lines.append("error: \(error)")
+            }
+            lines.append("")
+            lines.append("To remove the CLI binary itself:")
+            lines.append("  rm \(shellQuote(binary))")
+            lines.append("If you registered the MCP server with Claude Code:")
+            lines.append("  claude mcp remove glassact")
+            return lines.joined(separator: "\n")
+        }
+        if !report.errors.isEmpty { exit(1) }
     case "screenshot", "zoom":
         var a: [String: Any] = ["settled": !p.switches.contains("no-settle")]
         if command == "zoom" {
@@ -286,7 +332,7 @@ func run() throws {
         let out = p.options["o"] ?? "screenshot-\(Int(Date().timeIntervalSince1970)).png"
         try png.write(to: URL(fileURLWithPath: out))
         emit(r.merging(["file": out]) { $1 }, json: json) {
-            "\(out) (\(r["width"] ?? "?")×\(r["height"] ?? "?")\((r["settled"] as? Bool) == false ? ", still changing" : ""))"
+            "\(out) (\(r["width"] ?? "?")×\(r["height"] ?? "?")\((r["settled"] as? Bool) == false ? ", still changing" : ""); version \(r["version"] ?? "?"))"
         }
     case "click", "double-click", "right-click":
         var a: [String: Any] = ["x": try p.number(0, "X"), "y": try p.number(1, "Y")]
@@ -320,6 +366,10 @@ func run() throws {
     case "wait-change":
         var a: [String: Any] = ["timeout": Double(p.options["timeout"] ?? "10") ?? 10]
         if let r = p.options["region"] { a["region"] = try p.rect(r) }
+        if let since = p.options["since"] {
+            guard let v = Int(since), v >= 0 else { throw Usage("--since needs a version from an earlier command") }
+            a["since"] = v
+        }
         try act("wait_for_change", a)
     case "cursor":
         try act("cursor_position", [:])

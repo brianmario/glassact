@@ -1,0 +1,27 @@
+[package]
+name = "glassact-webp"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "MIT"
+description = "Glass Act's own RFC 9649 WebP codec (VP8L lossless + VP8 intra-only): std only"
+
+[lib]
+name = "glassact_webp"
+crate-type = ["rlib"]
+
+[features]
+default = []
+# C API exported for Swift (`Sources/GlassActWebPC/include/glassact_webp.h`).
+capi = []
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+
+[profile.test]
+opt-level = 3

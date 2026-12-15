@@ -1,4 +1,5 @@
 import AppKit
+import GlassActShare
 import GlassActTransport
 import ScreenCaptureKit
 import SwiftUI
@@ -66,6 +67,12 @@ final class HostAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NS
     /// Sparkle updates (§13). An update waits while a viewer is connected.
     private var updater: AppUpdater!
     private var crashNoticeWindow: NSWindow?
+    private var permissionTimer: Timer?
+    private var uninstallWindow: NSWindow?
+    private var uninstallHosting: NSHostingController<UninstallView>?
+    private var uninstallRefitPending = false
+    private var isUninstalling = false
+    private var isUpdatingAudioDriver = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
@@ -78,6 +85,8 @@ final class HostAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NS
             Self.log.notice("\(text, privacy: .public)")
             DispatchQueue.main.async { self?.statusLine = text }
         }
+        controller.recoverInterruptedTraces()
+        controller.recoverInterruptedAudioOutput()
         controller.onPhase = { [weak self] _ in
             MainActor.assumeIsolated {
                 self?.phaseChanged()
@@ -85,9 +94,6 @@ final class HostAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NS
         }
         controller.onPermissionProblem = { [weak self] in
             MainActor.assumeIsolated { self?.showSetup(recheck: true) }
-        }
-        header.onToggle = { [weak self] on in
-            MainActor.assumeIsolated { on ? self?.startSharing() : self?.stopSharing() }
         }
         controller.agentAccess.onChange = { [weak self] in
             MainActor.assumeIsolated {
@@ -106,7 +112,7 @@ final class HostAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NS
         requiredWereGranted = permissions.requiredGranted
         // Cheap no-prompt checks; catches a permission switched off in
         // System Settings while the Host runs, instead of failing quietly.
-        Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+        permissionTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.checkPermissions() }
         }
         if let error = OpenAtLogin.applyDefault() { controller.onStatus(error) }
@@ -115,7 +121,8 @@ final class HostAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NS
         }
         do {
             try controller.loadIdentity()
-            controller.startDefaultDisplay() // auto-share the main display
+            // Listening from launch; the screen is captured only while a viewer is connected.
+            controller.startListening()
         } catch {
             identityError = error.localizedDescription
             statusLine = "identity error: \(error)"
@@ -124,6 +131,7 @@ final class HostAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NS
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        if isUninstalling { return }
         advertiser.stop()
         controller.stop() // restores a switched display mode (RESIZE)
     }
@@ -143,6 +151,20 @@ final class HostAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NS
         let granted = permissions.requiredGranted
         if requiredWereGranted && !granted { showSetup(recheck: true) }
         requiredWereGranted = granted
+        refitHandSizedWindows()
+    }
+
+    /// Below macOS 27, from the one-second check: the setup and crash-notice
+    /// windows follow rows that grew or shrank, as SwiftUI does on 27
+    /// (`HostedWindowSizing`).
+    private func refitHandSizedWindows() {
+        guard !HostedWindowSizing.swiftUISizesWindows else { return }
+        if let window = setupWindow, let hosting = window.contentViewController as? NSHostingController<SetupView> {
+            HostedWindowSizing.fit(window, hosting)
+        }
+        if let window = crashNoticeWindow, let hosting = window.contentViewController as? NSHostingController<AnyView> {
+            HostedWindowSizing.fit(window, hosting)
+        }
     }
 
     private func showSetup(recheck: Bool) {
@@ -153,7 +175,7 @@ final class HostAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NS
         }
         let view = SetupView(permissions: permissions, isRecheck: recheck) { [weak self] in self?.finishSetup() }
         let hosting = NSHostingController(rootView: view)
-        hosting.sizingOptions = [.preferredContentSize]
+        hosting.sizingOptions = HostedWindowSizing.sizingOptions
         let window = NSWindow(contentViewController: hosting)
         window.styleMask = [.titled, .closable, .fullSizeContentView]
         window.titlebarAppearsTransparent = true
@@ -162,7 +184,7 @@ final class HostAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NS
         window.isMovableByWindowBackground = true
         window.isReleasedWhenClosed = false
         window.delegate = self
-        window.setContentSize(hosting.view.fittingSize)
+        HostedWindowSizing.fitInitial(window, hosting)
         window.center()
         window.makeKeyAndOrderFront(nil)
         NSApp.activate()
@@ -174,6 +196,12 @@ final class HostAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NS
     }
 
     func windowWillClose(_ notification: Notification) {
+        if let window = notification.object as? NSWindow, window === uninstallWindow {
+            uninstallWindow = nil
+            uninstallHosting = nil
+            if isUninstalling { NSApp.terminate(nil) }
+            return
+        }
         if let window = notification.object as? NSWindow, window === crashNoticeWindow {
             crashNoticeWindow = nil // closed unanswered: the menu keeps it, and so does the next launch
             return
@@ -187,7 +215,7 @@ final class HostAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NS
             return
         }
         guard let window = notification.object as? NSWindow, window === setupWindow else { return }
-        if permissions.requiredGranted { UserDefaults.standard.set(true, forKey: Self.setupDoneKey) }
+        if !isUninstalling && permissions.requiredGranted { UserDefaults.standard.set(true, forKey: Self.setupDoneKey) }
         setupWindow = nil
     }
 
@@ -211,10 +239,11 @@ final class HostAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NS
             .fixedSize(horizontal: false, vertical: true)
         if let window = crashNoticeWindow, let hosting = window.contentViewController as? NSHostingController<AnyView> {
             hosting.rootView = AnyView(view)
+            HostedWindowSizing.fit(window, hosting)
             return
         }
         let hosting = NSHostingController(rootView: AnyView(view))
-        hosting.sizingOptions = [.preferredContentSize]
+        hosting.sizingOptions = HostedWindowSizing.sizingOptions
         let window = NSWindow(contentViewController: hosting)
         window.styleMask = [.titled, .closable, .fullSizeContentView]
         window.titlebarAppearsTransparent = true
@@ -223,7 +252,7 @@ final class HostAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NS
         window.isMovableByWindowBackground = true
         window.isReleasedWhenClosed = false
         window.delegate = self
-        window.setContentSize(hosting.view.fittingSize)
+        HostedWindowSizing.fitInitial(window, hosting)
         window.center()
         window.orderFrontRegardless()
         crashNoticeWindow = window
@@ -277,7 +306,7 @@ final class HostAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NS
         case (_, .stopped):
             (symbol, description) = ("rectangle.on.rectangle.slash", "Glass Act Host — sharing is off")
         case (_, .starting), (_, .listening):
-            (symbol, description) = ("rectangle.on.rectangle", "Glass Act Host — ready to share")
+            (symbol, description) = ("rectangle.on.rectangle", "Glass Act Host — ready; not capturing until a viewer connects")
         }
         let image = NSImage(systemSymbolName: symbol, accessibilityDescription: description)
         image?.isTemplate = true
@@ -304,14 +333,15 @@ final class HostAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NS
             switch controller.phase {
             case .starting:
                 (tint, symbol, title, subtitle) = (.systemGray, "ellipsis", "Starting…",
-                                                   "Getting this screen ready to share")
+                                                   "Getting ready for viewers")
             case .needsScreenRecording:
                 (tint, symbol, title, subtitle) = (.systemOrange, "exclamationmark", "Screen Recording Is Off",
                                                    "Allow Glass Act Host in Privacy & Security")
             case .listening:
                 let reach = HostPresence.visibleNearby ? "Viewers nearby can connect to “\(HostPresence.computerName)”"
                                                        : "Viewers can connect to \(HostPresence.localAddress)"
-                (tint, symbol, title, subtitle) = (.controlAccentColor, "rectangle.on.rectangle", "Ready to Share", reach)
+                (tint, symbol, title, subtitle) = (.controlAccentColor, "rectangle.on.rectangle", "Ready to Share",
+                                                   reach + " · nothing is recorded until one does")
             case .viewerConnected where controller.agentAccess.snapshot.agentActive:
                 let agent = controller.agentAccess.snapshot
                 let name = agent.label.isEmpty || agent.label == "agent" ? "An agent" : "“\(agent.label)”"
@@ -332,13 +362,11 @@ final class HostAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NS
                 (tint, symbol, title, subtitle) = (.systemGreen, "rectangle.fill.on.rectangle.fill",
                                                    "Sharing This Screen", "A viewer connected \(since)")
             case .stopped:
-                (tint, symbol, title, subtitle) = (.systemGray, "pause.fill", "Sharing Is Off",
-                                                   "Turn it on to let viewers connect")
+                (tint, symbol, title, subtitle) = (.systemGray, "pause.fill", "Not Listening",
+                                                   "Quit and reopen Glass Act Host to let viewers connect")
             }
         }
-        header.update(symbol: symbol, tint: tint, title: title, subtitle: subtitle,
-                      sharing: controller.isRunning || controller.phase == .needsScreenRecording,
-                      switchEnabled: identityError == nil)
+        header.update(symbol: symbol, tint: tint, title: title, subtitle: subtitle)
         chooseDisplayItem?.isHidden = controller.isRunning
     }
 
@@ -394,10 +422,15 @@ final class HostAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NS
                                   subtitle: Self.abbreviated(controller.fingerprint)))
             }
             menu.addItem(.separator())
-            // Sharing itself is the header's switch. While it's off, pick what
-            // to share first (shown or hidden in place as the switch flips).
+            // No on/off switch: the Host listens while it runs (quitting it stops sharing),
+            // and captures only while a viewer is connected.
+            if controller.hasViewer {
+                menu.addItem(item("Disconnect Viewer", symbol: "xmark.circle", action: #selector(disconnectViewer),
+                                  subtitle: "Ends the session; the viewer can connect again"))
+            }
+            // What the next session shares (not while capture runs).
             let choose = item("Choose Display…", symbol: "display", action: #selector(chooseDisplay),
-                              subtitle: "Pick a display, then share it")
+                              subtitle: "The display a viewer sees when it connects")
             choose.isHidden = controller.isRunning
             chooseDisplayItem = choose
             menu.addItem(choose)
@@ -406,6 +439,7 @@ final class HostAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NS
 
         menu.addItem(.sectionHeader(title: "Options"))
         menu.addItem(bandwidthItem())
+        menu.addItem(systemAudioItem())
         let lock = item("Lock Screen When Viewer Leaves", symbol: "lock",
                         action: #selector(toggleLockOnDisconnect))
         lock.state = controller.lockOnDisconnect ? .on : .off
@@ -434,7 +468,12 @@ final class HostAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NS
         menu.addItem(developerItem())
         menu.addItem(.separator())
         menu.addItem(item("About Glass Act Host", symbol: nil, action: #selector(showAbout)))
-        if updater?.isEnabled == true { menu.addItem(updater.menuItem()) }
+        if updater?.isEnabled == true {
+            menu.addItem(updater.menuItem())
+            menu.addItem(updater.prereleaseMenuItem())
+        }
+        menu.addItem(item("Uninstall Glass Act…", symbol: nil, action: #selector(showUninstall)))
+        menu.addItem(.separator())
         let quit = NSMenuItem(title: "Quit Glass Act Host", action: #selector(NSApplication.terminate(_:)),
                               keyEquivalent: "q")
         menu.addItem(quit)
@@ -453,6 +492,121 @@ final class HostAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NS
         }
         item.subtitle = subtitle
         return item
+    }
+
+    private func systemAudioItem() -> NSMenuItem {
+        let sharing = controller.sharesSystemAudio
+        let driverStatus = controller.virtualAudioDriverStatus()
+        let summary: String = switch (sharing, driverStatus) {
+        case (false, _): "Off"
+        case (true, .ready): "On · Stereo & 5.1 / 7.1 Surround"
+        case (true, .updateAvailable): "On · Driver Update Available"
+        case (true, _): "On · Stereo"
+        }
+        let holder = item("System Audio", symbol: "speaker.wave.2", action: nil, subtitle: summary)
+        let sub = NSMenu()
+        sub.autoenablesItems = false
+
+        let share = item("Share System Audio", symbol: nil, action: #selector(toggleSystemAudio),
+                         subtitle: "Share sound from apps on this Mac while sharing a full display. The microphone stays off.")
+        share.state = sharing ? .on : .off
+        sub.addItem(share)
+
+        sub.addItem(.separator())
+        sub.addItem(.sectionHeader(title: "Surround Sound (5.1 / 7.1)"))
+
+        let busyOrConnected = isUpdatingAudioDriver || controller.hasViewer
+        let disabledReason: String? = isUpdatingAudioDriver
+            ? "Updating audio driver…"
+            : (controller.hasViewer ? "Disconnect the viewer before changing the audio driver" : nil)
+
+        switch driverStatus {
+        case .notBundled:
+            let note = NSMenuItem(title: "Surround Audio Driver Unavailable", action: nil, keyEquivalent: "")
+            note.subtitle = "Not embedded in this build"
+            note.isEnabled = false
+            sub.addItem(note)
+
+        case .notInstalled:
+            let install = item(
+                "Install Surround Audio Driver…",
+                symbol: "arrow.down.circle",
+                action: #selector(installSurroundAudioDriver),
+                subtitle: disabledReason ?? "Output-only virtual speaker for discrete 5.1 and 7.1 sound (no microphone)"
+            )
+            install.isEnabled = !busyOrConnected
+            sub.addItem(install)
+
+        case .installedNotLoaded(let version):
+            let reload = item(
+                "Reload Surround Audio Driver…",
+                symbol: "arrow.clockwise.circle",
+                action: #selector(installSurroundAudioDriver),
+                subtitle: disabledReason ?? "Version \(version) is on disk but not loaded by macOS yet"
+            )
+            reload.isEnabled = !busyOrConnected
+            sub.addItem(reload)
+
+            let uninstall = item(
+                "Uninstall Surround Audio Driver…",
+                symbol: "trash",
+                action: #selector(uninstallSurroundAudioDriver),
+                subtitle: disabledReason ?? "Removes /Library/Audio/Plug-Ins/HAL/GlassActAudio.driver"
+            )
+            uninstall.isEnabled = !busyOrConnected
+            sub.addItem(uninstall)
+
+        case .updateAvailable(let installed, let bundled):
+            let update = item(
+                "Update Surround Audio Driver…",
+                symbol: "arrow.triangle.2.circlepath.circle",
+                action: #selector(installSurroundAudioDriver),
+                subtitle: disabledReason ?? "Installed \(installed) → \(bundled)"
+            )
+            update.isEnabled = !busyOrConnected
+            sub.addItem(update)
+
+            let uninstall = item(
+                "Uninstall Surround Audio Driver…",
+                symbol: "trash",
+                action: #selector(uninstallSurroundAudioDriver),
+                subtitle: disabledReason ?? "Removes /Library/Audio/Plug-Ins/HAL/GlassActAudio.driver"
+            )
+            uninstall.isEnabled = !busyOrConnected
+            sub.addItem(uninstall)
+
+        case .ready(let version):
+            let statusRow = item(
+                "Surround Audio Driver Installed",
+                symbol: "checkmark.circle.fill",
+                tint: .systemGreen,
+                action: nil,
+                subtitle: "Version \(version) · Output-only (no microphone)"
+            )
+            statusRow.isEnabled = false
+            sub.addItem(statusRow)
+
+            let uninstall = item(
+                "Uninstall Surround Audio Driver…",
+                symbol: "trash",
+                action: #selector(uninstallSurroundAudioDriver),
+                subtitle: disabledReason ?? "Removes /Library/Audio/Plug-Ins/HAL/GlassActAudio.driver"
+            )
+            uninstall.isEnabled = !busyOrConnected
+            sub.addItem(uninstall)
+        }
+
+        sub.addItem(.separator())
+        let note = NSMenuItem(
+            title: "Stereo needs no driver. Surround activates only when requested and restores your speakers afterward.",
+            action: nil,
+            keyEquivalent: ""
+        )
+        note.isEnabled = false
+        sub.addItem(note)
+
+        holder.submenu = sub
+        return holder
     }
 
     private func bandwidthItem() -> NSMenuItem {
@@ -518,7 +672,7 @@ final class HostAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NS
     /// Options › Approved Viewers…: opens the window that lists them.
     private func approvedViewersItem() -> NSMenuItem {
         let entries = controller.authorizedViewers.all
-        let agents = entries.filter { $0.kind == .agent }.count
+        let agents = entries.filter(\.isAgent).count
         let viewers = entries.count - agents
         func count(_ n: Int, _ one: String, _ many: String) -> String { n == 1 ? "1 \(one)" : "\(n) \(many)" }
         let summary = [viewers == 0 ? nil : count(viewers, "viewer", "viewers"),
@@ -537,6 +691,9 @@ final class HostAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NS
         let model = ApprovedViewersModel(controller: controller)
         let view = ApprovedViewersView(model: model) { [weak self] in self?.approvalsWindow?.close() }
         let hosting = NSHostingController(rootView: view)
+        // SwiftUI sizes this one on every macOS: the loop below 27 was seen in
+        // the full-size-content, fixed-size windows, and this list would ask
+        // the hand sizing for all the height it's offered.
         hosting.sizingOptions = [.preferredContentSize]
         let window = NSWindow(contentViewController: hosting)
         window.styleMask = [.titled, .closable, .resizable]
@@ -617,24 +774,12 @@ final class HostAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NS
 
     // MARK: - Actions
 
-    @objc private func startSharing() {
-        // Screen Recording off: sharing can't start — say how to fix it.
-        permissions.refresh()
-        guard permissions.screenRecording || CGPreflightScreenCaptureAccess() else {
-            phaseChanged()
-            showSetup(recheck: false)
-            return
-        }
-        controller.startDefaultDisplay()
-        phaseChanged()
-    }
-
     @objc private func chooseDisplay() {
         controller.presentPicker()
     }
 
-    @objc private func stopSharing() {
-        controller.stop()
+    @objc private func disconnectViewer() {
+        controller.disconnectViewer()
         phaseChanged()
     }
 
@@ -677,6 +822,65 @@ final class HostAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NS
         NSWorkspace.shared.open(url)
     }
 
+    @objc private func toggleSystemAudio() {
+        controller.sharesSystemAudio.toggle()
+    }
+
+    @objc private func installSurroundAudioDriver() {
+        guard !isUpdatingAudioDriver, !controller.hasViewer else { return }
+        isUpdatingAudioDriver = true
+        let delegate = self
+        controller.installSurroundAudioDriver { result in
+            delegate.isUpdatingAudioDriver = false
+            switch result {
+            case .success(.ready), .success(.updateAvailable),
+                 .success(.notInstalled), .success(.notBundled):
+                break
+            case .success(.installedNotLoaded):
+                delegate.showAudioDriverAlert(
+                    title: "Surround Audio Driver Installed",
+                    message: "GlassActAudio.driver was copied into /Library/Audio/Plug-Ins/HAL, "
+                        + "but macOS hasn’t finished loading it yet. Try Reload Surround Audio Driver or restart this Mac."
+                )
+            case .failure(.cancelled):
+                break
+            case .failure(let error):
+                delegate.showAudioDriverAlert(
+                    title: "Couldn’t Install Surround Audio Driver",
+                    message: error.localizedDescription
+                )
+            }
+        }
+    }
+
+    @objc private func uninstallSurroundAudioDriver() {
+        guard !isUpdatingAudioDriver, !controller.hasViewer else { return }
+        isUpdatingAudioDriver = true
+        let delegate = self
+        controller.uninstallSurroundAudioDriver { result in
+            delegate.isUpdatingAudioDriver = false
+            switch result {
+            case .success, .failure(.cancelled):
+                break
+            case .failure(let error):
+                delegate.showAudioDriverAlert(
+                    title: "Couldn’t Uninstall Surround Audio Driver",
+                    message: error.localizedDescription
+                )
+            }
+        }
+    }
+
+    private func showAudioDriverAlert(title: String, message: String) {
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = title
+        alert.informativeText = message
+        alert.addButton(withTitle: "OK")
+        NSApp.activate()
+        alert.runModal()
+    }
+
     @objc private func toggleLockOnDisconnect() {
         controller.lockOnDisconnect.toggle()
     }
@@ -715,6 +919,142 @@ final class HostAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NS
         NSApp.activate()
         AboutPanel.show(tagline: "Shares this Mac’s screen with Glass Act Viewer — pixel-exact, over a lossy network.")
     }
+
+    @objc private func showUninstall() {
+        if let uninstallWindow {
+            uninstallWindow.makeKeyAndOrderFront(nil)
+            NSApp.activate()
+            return
+        }
+        permissions.refresh()
+        let privacyAnchor: String? = if permissions.screenRecording {
+            "Privacy_ScreenCapture"
+        } else if permissions.accessibility {
+            "Privacy_Accessibility"
+        } else {
+            nil
+        }
+        var uninstallItems: [UninstallConfig.Item] = [
+            .init(symbol: "key.fill", tint: .orange, title: "Keychain Identity",
+                  detail: "This Mac’s host key in the keychain. If you reinstall later, viewers will see a new key."),
+            .init(symbol: "folder.fill", tint: .blue, title: "Host Data & Logs",
+                  detail: "Approved viewers, agent activity log, recorded traces, uploaded viewer logs, and crash reports. Your glassact CLI files are kept."),
+            .init(symbol: "gearshape.fill", tint: .gray, title: "Preferences & Login Item",
+                  detail: "Glass Act Host settings and its Open at Login entry."),
+        ]
+        if controller.virtualAudioDriverStatus().isInstalledOnDisk {
+            uninstallItems.append(
+                .init(symbol: "speaker.wave.3.fill", tint: .purple, title: "Surround Audio Driver",
+                      detail: "Removes /Library/Audio/Plug-Ins/HAL/GlassActAudio.driver and reloads macOS audio (prompts for admin permission).")
+            )
+        }
+        uninstallItems.append(
+            .init(symbol: "trash.fill", tint: .red, title: "Glass Act Host.app",
+                  detail: "Moved to the Trash.")
+        )
+        let config = UninstallConfig(
+            appName: "Glass Act Host",
+            subtitle: "Removes Glass Act Host’s key, data, preferences, and login item, and moves the app to the Trash.",
+            activeSessionWarning: controller.hasViewer
+                ? "A viewer is currently connected and will be disconnected."
+                : nil,
+            items: uninstallItems,
+            privacyDetail: "macOS doesn’t let apps remove their own privacy permissions. Remove Glass Act Host from "
+                + "\(HostPermissions.PaneName.screenRecording) and \(UninstallConfig.deviceControlPaneName) in System Settings.",
+            privacyActions: [
+                .init(title: "Screen Recording…", anchor: "Privacy_ScreenCapture"),
+                .init(title: "Device Control…", anchor: "Privacy_Accessibility"),
+            ],
+            defaultOpenPrivacy: permissions.screenRecording || permissions.accessibility,
+            defaultPrivacyAnchor: privacyAnchor,
+            fallbackTitle: "Glass Act Host Data Removed",
+            fallbackDetail: "All Host data, preferences, and keys were removed, but macOS couldn’t move the app "
+                + "to the Trash automatically. Drag Glass Act Host from Finder to the Trash, then quit."
+        )
+        let view = UninstallView(
+            config: config,
+            onContentSizeChanged: { [weak self] in self?.scheduleUninstallWindowRefit() },
+            onCancel: { [weak self] in self?.uninstallWindow?.close() },
+            onUninstall: { [weak self] openPrivacy, finish in
+                self?.performUninstall(openPrivacy: openPrivacy, privacyAnchor: privacyAnchor, finish: finish)
+            },
+            onQuit: { NSApp.terminate(nil) }
+        )
+        let hosting = NSHostingController(rootView: view)
+        hosting.sizingOptions = HostedWindowSizing.sizingOptions
+        let window = NSWindow(contentViewController: hosting)
+        window.styleMask = [.titled, .closable, .fullSizeContentView]
+        window.titlebarAppearsTransparent = true
+        window.titleVisibility = .hidden
+        window.title = "Uninstall Glass Act Host"
+        window.isMovableByWindowBackground = true
+        window.isReleasedWhenClosed = false
+        window.delegate = self
+        HostedWindowSizing.fitInitial(window, hosting)
+        window.center()
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate()
+        uninstallWindow = window
+        uninstallHosting = hosting
+    }
+
+    private func scheduleUninstallWindowRefit() {
+        guard !HostedWindowSizing.swiftUISizesWindows, !uninstallRefitPending else { return }
+        uninstallRefitPending = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.uninstallRefitPending = false
+            guard let window = self.uninstallWindow, let hosting = self.uninstallHosting else { return }
+            HostedWindowSizing.fit(window, hosting)
+        }
+    }
+
+    private func performUninstall(openPrivacy: Bool, privacyAnchor: String?,
+                                  finish: @escaping @MainActor (Bool) -> Void) {
+        isUninstalling = true
+        permissionTimer?.invalidate()
+        permissionTimer = nil
+        advertiser.stop()
+        controller.stopAndDrainForUninstall()
+        crashReporter.stop()
+        setupWindow?.close()
+        approvalsWindow?.close()
+        crashNoticeWindow?.close()
+
+        let removeDriver = controller.virtualAudioDriverStatus().isInstalledOnDisk
+        let bundleURL = Bundle.main.bundleURL
+        let finishRecycle: @MainActor () -> Void = {
+            Uninstaller.removeKeychainIdentity(name: "identity")
+            _ = Uninstaller.removeHostData()
+            OpenAtLogin.unregisterIfNeeded()
+            Uninstaller.removePreferences()
+
+            NSWorkspace.shared.recycle([bundleURL]) { _, error in
+                Task { @MainActor in
+                    if openPrivacy {
+                        UninstallView.openPrivacyPane(privacyAnchor)
+                    }
+                    if error == nil {
+                        finish(true)
+                        NSApp.terminate(nil)
+                    } else {
+                        NSWorkspace.shared.activateFileViewerSelecting([bundleURL])
+                        finish(false)
+                    }
+                }
+            }
+        }
+        if removeDriver {
+            DispatchQueue.global(qos: .userInitiated).async {
+                _ = VirtualAudioDriverInstaller.uninstall(hostBundleURL: bundleURL)
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated { finishRecycle() }
+                }
+            }
+        } else {
+            finishRecycle()
+        }
+    }
 }
 
 /// The menu's first row: what the Host is doing, and the switch that turns
@@ -725,9 +1065,6 @@ final class StatusHeaderView: NSView {
     private let glyph = NSImageView()
     private let titleLabel = NSTextField(labelWithString: "")
     private let subtitleLabel = NSTextField(labelWithString: "")
-    private let toggle = NSSwitch()
-    /// The person flipped the switch (on = share).
-    var onToggle: ((Bool) -> Void)?
 
     init() {
         super.init(frame: NSRect(x: 0, y: 0, width: 300, height: 62))
@@ -740,19 +1077,14 @@ final class StatusHeaderView: NSView {
         subtitleLabel.textColor = .secondaryLabelColor
         subtitleLabel.lineBreakMode = .byWordWrapping
         subtitleLabel.maximumNumberOfLines = 2
-        subtitleLabel.preferredMaxLayoutWidth = 182
-        toggle.controlSize = .small
-        toggle.target = self
-        toggle.action = #selector(flipped)
-        toggle.setAccessibilityLabel("Share This Screen")
-        for v in [badge, glyph, titleLabel, subtitleLabel, toggle] as [NSView] {
+        subtitleLabel.preferredMaxLayoutWidth = 230
+        for v in [badge, glyph, titleLabel, subtitleLabel] as [NSView] {
             v.translatesAutoresizingMaskIntoConstraints = false
         }
         addSubview(badge)
         badge.addSubview(glyph)
         addSubview(titleLabel)
         addSubview(subtitleLabel)
-        addSubview(toggle)
         NSLayoutConstraint.activate([
             badge.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 14),
             badge.centerYAnchor.constraint(equalTo: centerYAnchor),
@@ -761,33 +1093,25 @@ final class StatusHeaderView: NSView {
             glyph.centerXAnchor.constraint(equalTo: badge.centerXAnchor),
             glyph.centerYAnchor.constraint(equalTo: badge.centerYAnchor),
             titleLabel.leadingAnchor.constraint(equalTo: badge.trailingAnchor, constant: 10),
-            titleLabel.trailingAnchor.constraint(lessThanOrEqualTo: toggle.leadingAnchor, constant: -10),
+            titleLabel.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -14),
             titleLabel.topAnchor.constraint(equalTo: topAnchor, constant: 10),
             subtitleLabel.leadingAnchor.constraint(equalTo: titleLabel.leadingAnchor),
-            subtitleLabel.widthAnchor.constraint(equalToConstant: 182),
+            subtitleLabel.widthAnchor.constraint(equalToConstant: 230),
             subtitleLabel.topAnchor.constraint(equalTo: titleLabel.bottomAnchor, constant: 1),
-            toggle.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -14),
-            toggle.centerYAnchor.constraint(equalTo: centerYAnchor),
         ])
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
 
-    func update(symbol: String, tint: NSColor, title: String, subtitle: String,
-                sharing: Bool, switchEnabled: Bool) {
+    func update(symbol: String, tint: NSColor, title: String, subtitle: String) {
         badge.layer?.backgroundColor = tint.cgColor
         glyph.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
         titleLabel.stringValue = title
         subtitleLabel.stringValue = subtitle
         subtitleLabel.toolTip = subtitle
-        toggle.state = sharing ? .on : .off
-        toggle.isEnabled = switchEnabled
-        toggle.setAccessibilityValueDescription(sharing ? "on" : "off")
-        toggle.toolTip = sharing ? "Stop sharing — anyone connected is disconnected" : "Share this screen with viewers"
-    }
-
-    @objc private func flipped() {
-        onToggle?(toggle.state == .on)
+        setAccessibilityElement(true)
+        setAccessibilityRole(.staticText)
+        setAccessibilityLabel("\(title). \(subtitle)")
     }
 
     override func viewDidChangeEffectiveAppearance() {

@@ -14,9 +14,15 @@ import GlassActWire // Serial
 ///
 /// Queue confinement: stored inline in `ViewerEngine` and called only on
 /// the engine's confining queue (the app's `applyQueue`); decoders deliver
-/// pixels synchronously on it.
+/// pixels on it, inline for BGRA and by a queue hop for native VT.
 struct VideoRegionTable {
     static let slotCount = 4
+    /// Concurrent native VideoToolbox + Metal compositing slots (§4.6, §5).
+    static let nativeSlotCount = 2
+    /// High bit of `overlayRegion[t]`: tile `t` reads from native Metal slot `reg & 0x7F`;
+    /// when clear, tile `t` reads from the CPU `overlay` buffer.
+    static let overlayRegionNativeBit: UInt8 = 0x80
+    static let overlayRegionMask: UInt8 = 0x7F
     /// An undecodable frame asks the host for a sync frame (SYNC_REQUEST,
     /// §3.5) at once, and again at most this often while the region stays
     /// undecodable — encoders send sync frames only on demand, so without
@@ -38,6 +44,15 @@ struct VideoRegionTable {
         var decoder: (any VideoRegionDecoder)?
         var failingSinceUS: UInt64 = 0 // first undecodable frame of the current streak
         var syncRequestedUS: UInt64 = 0 // last SYNC_REQUEST of the current streak
+        /// The video stream was replaced under the region (`awaitSyncAll`), or
+        /// the decoder stalled and was reset: frames until the next sync frame
+        /// are undecodable.
+        var awaitingSync = false
+        /// A silent stall occurred on this region and has not yet recovered
+        /// with a decoded frame: `checkStalls(nowUS:)` keeps pacing
+        /// `SYNC_REQUEST` and enforcing `undecodableLimitUS` on `tick` even if
+        /// no further video frames arrive.
+        var stalled = false
     }
 
     /// What one video FRAME did.
@@ -50,6 +65,9 @@ struct VideoRegionTable {
         var blits = 0
         /// The decoder reported success.
         var decoded = true
+        /// The frame failed because the decoder hit a silent stall (timeout,
+        /// dropped frame, or zero-delivery hang).
+        var stalled = false
         /// The region has now been undecodable for longer than
         /// `undecodableLimitUS`: the engine fails the session.
         var undecodableTooLong = false
@@ -58,11 +76,17 @@ struct VideoRegionTable {
         var requestSync = false
     }
 
-    private let decoderFactory: (() -> any VideoRegionDecoder)?
+    /// A region's decoder for the codec its START names (nil: one this viewer doesn't decode).
+    private let decoderFactory: ((UInt8) -> (any VideoRegionDecoder)?)?
     private var slots = [Slot](repeating: Slot(), count: slotCount)
 
+    init(decoders: ((UInt8) -> (any VideoRegionDecoder)?)?) {
+        decoderFactory = decoders
+    }
+
+    /// One decoder for every codec.
     init(decoderFactory: (() -> any VideoRegionDecoder)?) {
-        self.decoderFactory = decoderFactory
+        self.init(decoders: decoderFactory.map { f in { _ in f() } })
     }
 
     /// Whether region video can be decoded at all (a decoder factory was
@@ -74,23 +98,41 @@ struct VideoRegionTable {
         slots.first(where: { $0.active })?.codec
     }
 
+    /// Number of currently active video regions.
+    var activeRegionCount: Int {
+        slots.reduce(0) { $0 + ($1.active ? 1 : 0) }
+    }
+
     /// START: (re)builds the region's decoder. Returns false — region
-    /// dropped — for an out-of-range slot or rect, no decoder factory, or a
-    /// codec/config the decoder refuses (the host's dissolve repaint
-    /// eventually restores the area losslessly).
+    /// dropped — for an out-of-range slot or rect, no decoder factory or none
+    /// for the codec, or a codec/config the decoder refuses (the host's
+    /// dissolve repaint eventually restores the area losslessly).
     mutating func start(region: Int, generation: UInt32, x: Int, y: Int, w: Int, h: Int,
-                        codec: UInt8, config: [UInt8], grid: TileGrid) -> Bool {
+                        codec: UInt8, config: [UInt8], grid: TileGrid, native: Bool = false,
+                        colorMode: ColorMode = .sRGB8) -> Bool {
         guard region < Self.slotCount,
               w >= 1, h >= 1, x + w <= grid.width, y + h <= grid.height,
               let factory = decoderFactory else {
             return false
         }
         slots[region].decoder?.stop()
-        let decoder = factory()
-        guard decoder.start(codec: codec, config: config, width: w, height: h) else {
-            slots[region] = Slot()
-            return false
+        slots[region] = Slot()
+        guard let decoder = factory(codec) else { return false }
+        decoder.setColorMode(colorMode)
+        // §4.6, §5: up to `nativeSlotCount` tile-aligned regions (e.g. one
+        // pinned full-screen region, or two spatial tandem halves) decode
+        // natively to NV12/P010 for zero-copy Metal compositing. Unaligned or
+        // higher-slot wire-legal rects use the CPU overlay.
+        if let vt = decoder as? VTRegionDecoder {
+            let ts = TileGrid.tileSize
+            let tileAligned = x.isMultiple(of: ts) && y.isMultiple(of: ts)
+                && w.isMultiple(of: 2) && h.isMultiple(of: 2)
+                && (x + w == grid.width || w.isMultiple(of: ts))
+                && (y + h == grid.height || h.isMultiple(of: ts))
+            vt.setRegionOrigin(x: x, y: y)
+            vt.setNativeOutput(native && region < Self.nativeSlotCount && tileAligned)
         }
+        guard decoder.start(codec: codec, config: config, width: w, height: h) else { return false }
         slots[region] = Slot(active: true, generation: generation,
                              x: x, y: y, w: w, h: h, codec: codec, decoder: decoder)
         return true
@@ -107,7 +149,8 @@ struct VideoRegionTable {
                              tileSeq: ContiguousArray<UInt32>,
                              dirty: inout DirtyTiles,
                              overlaySeq: inout ContiguousArray<UInt32>,
-                             overlayOn: inout ContiguousArray<Bool>) -> FrameResult {
+                             overlayOn: inout ContiguousArray<Bool>,
+                             overlayRegion: inout ContiguousArray<UInt8>) -> FrameResult {
         guard region < Self.slotCount,
               slots[region].active,
               slots[region].generation == generation,
@@ -116,31 +159,77 @@ struct VideoRegionTable {
         }
         let slot = slots[region]
         var blits = 0
-        let decoded = decoder.decode(data, sync: sync) { pixels, rowBytes in
+        // After a stream reset, an inter frame may predict from frames lost
+        // with the old stream, and a decoder can't tell (AV1's reference
+        // slots, HEVC's DPB): only a sync frame is decodable then.
+        let frameBlockedByResync = slot.awaitingSync && !sync
+        let decoded = !frameBlockedByResync && decoder.decode(data, sync: sync) { pixels, rowBytes in
             guard rowBytes >= slot.w * 4, pixels.count >= (slot.h - 1) * rowBytes + slot.w * 4 else { return }
-            // Tile-wise blit, LWW-gated by the frame's stamp: a tile that a
-            // NEWER record already wrote (dissolve repaint that crossed this
-            // frame on the datagram path) is left alone; the video write does
-            // NOT advance tileSeq — any newer record takes the tile back.
-            let ts = TileGrid.tileSize
-            let boxC0 = slot.x / ts, boxR0 = slot.y / ts
-            let boxCols = (slot.x + slot.w - 1) / ts - boxC0 + 1
-            // Claims are ascending runs over the same row-major order this
-            // loop walks: one cursor, no per-frame allocation.
-            var runIndex = 0
-            for tr in boxR0...((slot.y + slot.h - 1) / ts) {
-                for tc in boxC0...((slot.x + slot.w - 1) / ts) {
-                    let idx = tr * grid.cols + tc
-                    var claimed = true
-                    if case let .runs(runs) = claims {
-                        let rel = UInt32((tr - boxR0) * boxCols + (tc - boxC0))
-                        while runIndex < runs.count,
-                              UInt64(runs[runIndex].start) + UInt64(runs[runIndex].count) <= UInt64(rel) {
-                            runIndex += 1
-                        }
-                        claimed = runIndex < runs.count && runs[runIndex].start <= rel
+            Self.apply(region: region, slot: slot, stamp: stamp, claims: claims, grid: grid, tileSeq: tileSeq,
+                       dirty: &dirty, overlaySeq: &overlaySeq, overlayOn: &overlayOn,
+                       overlayRegion: &overlayRegion,
+                       pixels: pixels, rowBytes: rowBytes, overlay: overlay)
+            blits += 1
+        }
+        return record(region: region, decoded: decoded, blits: blits, nowUS: nowUS,
+                      stalled: !frameBlockedByResync && decoder.lastDecodeStalled)
+    }
+
+    func nativeDecoder(region: Int, generation: UInt32) -> VTRegionDecoder? {
+        guard region < Self.nativeSlotCount,
+              isCurrent(region: region, generation: generation),
+              let vt = slots[region].decoder as? VTRegionDecoder, vt.nativeOutput else { return nil }
+        return vt
+    }
+
+    /// Native completions use exactly the same claim cursor, LWW gate and
+    /// recovery state as synchronous decoders. Only the pixel copy differs.
+    mutating func finishNative(region: Int, generation: UInt32, stamp: UInt32, claims: VideoClaims,
+                               decoded: Bool, stalled: Bool, nowUS: UInt64, grid: TileGrid,
+                               tileSeq: ContiguousArray<UInt32>, dirty: inout DirtyTiles,
+                               overlaySeq: inout ContiguousArray<UInt32>,
+                               overlayOn: inout ContiguousArray<Bool>,
+                               overlayRegion: inout ContiguousArray<UInt8>) -> FrameResult {
+        guard isCurrent(region: region, generation: generation) else { return FrameResult(dropped: true) }
+        if decoded {
+            Self.apply(region: region, slot: slots[region], stamp: stamp, claims: claims, grid: grid, tileSeq: tileSeq,
+                       dirty: &dirty, overlaySeq: &overlaySeq, overlayOn: &overlayOn,
+                       overlayRegion: &overlayRegion,
+                       pixels: nil, rowBytes: 0, overlay: nil)
+        }
+        return record(region: region, decoded: decoded, blits: decoded ? 1 : 0, nowUS: nowUS, stalled: stalled)
+    }
+
+    private static func apply(region: Int, slot: Slot, stamp: UInt32, claims: VideoClaims, grid: TileGrid,
+                              tileSeq: ContiguousArray<UInt32>, dirty: inout DirtyTiles,
+                              overlaySeq: inout ContiguousArray<UInt32>, overlayOn: inout ContiguousArray<Bool>,
+                              overlayRegion: inout ContiguousArray<UInt8>,
+                              pixels: UnsafeRawBufferPointer?, rowBytes: Int, overlay: UnsafeMutableRawBufferPointer?) {
+        // Tile-wise blit, LWW-gated by the frame's stamp: a tile that a
+        // NEWER record already wrote (dissolve repaint that crossed this
+        // frame on the datagram path) is left alone; the video write does
+        // NOT advance tileSeq — any newer record takes the tile back.
+        let ts = TileGrid.tileSize
+        let boxC0 = slot.x / ts, boxR0 = slot.y / ts
+        let boxCols = (slot.x + slot.w - 1) / ts - boxC0 + 1
+        let regTag: UInt8 = pixels == nil ? (Self.overlayRegionNativeBit | UInt8(region)) : UInt8(region)
+        // Claims are ascending runs over the same row-major order this
+        // loop walks: one cursor, no per-frame allocation.
+        var runIndex = 0
+        for tr in boxR0...((slot.y + slot.h - 1) / ts) {
+            for tc in boxC0...((slot.x + slot.w - 1) / ts) {
+                let idx = tr * grid.cols + tc
+                var claimed = true
+                if case let .runs(runs) = claims {
+                    let rel = UInt32((tr - boxR0) * boxCols + (tc - boxC0))
+                    while runIndex < runs.count,
+                          UInt64(runs[runIndex].start) + UInt64(runs[runIndex].count) <= UInt64(rel) {
+                        runIndex += 1
                     }
-                    guard Serial.newer(stamp, than: tileSeq[idx]) else { continue }
+                    claimed = runIndex < runs.count && runs[runIndex].start <= rel
+                }
+                guard Serial.newer(stamp, than: tileSeq[idx]) else { continue }
+                if let pixels, let overlay {
                     let tx = tc * ts
                     let ty = tr * ts
                     let copyX = max(tx, slot.x)
@@ -155,38 +244,91 @@ struct VideoRegionTable {
                                 .advanced(by: (copyY - slot.y + row) * rowBytes + (copyX - slot.x) * 4),
                                         byteCount: copyW * 4)
                     }
-                    // Remember which video this tile shows — only where the
-                    // frame claims it. An unclaimed tile's overlay pixels
-                    // still refresh (a re-sharpen shows on tiles still on
-                    // video), but a tile showing its exact canvas copy stays
-                    // on it.
-                    if claimed {
-                        overlaySeq[idx] = stamp
-                        overlayOn[idx] = true
-                    }
+                }
+                // Remember which video this tile shows — only where the
+                // frame claims it. An unclaimed tile's overlay pixels
+                // still refresh (a re-sharpen shows on tiles still on
+                // video), but a tile showing its exact canvas copy stays
+                // on it.
+                if claimed {
+                    overlaySeq[idx] = stamp
+                    overlayOn[idx] = true
+                    overlayRegion[idx] = regTag
+                } else if pixels != nil && overlayOn[idx]
+                    && (overlayRegion[idx] & Self.overlayRegionMask) == UInt8(region) {
+                    overlayRegion[idx] = UInt8(region)
+                }
+                // Hidden native pixels need no upload. REVEAL and
+                // newer canvas writes mark the tile independently.
+                if pixels != nil || (overlayOn[idx] && Serial.newer(overlaySeq[idx], than: tileSeq[idx])) {
                     dirty.mark(idx)
                 }
             }
-            blits += 1
         }
+    }
+
+    private mutating func record(region: Int, decoded: Bool, blits: Int, nowUS: UInt64, stalled: Bool) -> FrameResult {
         var result = FrameResult(blits: blits, decoded: decoded)
         if decoded {
+            slots[region].awaitingSync = false
+            slots[region].stalled = false
             slots[region].failingSinceUS = 0
             slots[region].syncRequestedUS = 0
             return result
         }
+        if stalled {
+            result.stalled = true
+            slots[region].stalled = true
+        }
         if slots[region].failingSinceUS == 0 {
             slots[region].failingSinceUS = max(nowUS, 1)
-        } else if nowUS &- slots[region].failingSinceUS > Self.undecodableLimitUS {
+        } else if nowUS >= slots[region].failingSinceUS,
+                  nowUS - slots[region].failingSinceUS > Self.undecodableLimitUS {
             result.undecodableTooLong = true
             return result
         }
         if slots[region].syncRequestedUS == 0
-            || nowUS &- slots[region].syncRequestedUS >= Self.syncRequestIntervalUS {
+            || (nowUS >= slots[region].syncRequestedUS
+                && nowUS - slots[region].syncRequestedUS >= Self.syncRequestIntervalUS) {
             slots[region].syncRequestedUS = max(nowUS, 1)
             result.requestSync = true
         }
         return result
+    }
+
+    /// Watchdog poll called from `ViewerEngine.tick(nowUS:)` (§5): detects
+    /// active region decoders whose submitted frames have gone unanswered past
+    /// their stall threshold, resets the stalled session in place, paces
+    /// `SYNC_REQUEST`, and returns `true` if a stalled region outlives
+    /// `undecodableLimitUS`. Allocates nothing on the idle/healthy path.
+    mutating func checkStalls(nowUS: UInt64,
+                              onStall: () -> Void,
+                              onSyncRequest: (_ region: Int, _ generation: UInt32) -> Void) -> Bool {
+        for i in 0..<slots.count {
+            guard slots[i].active, let decoder = slots[i].decoder else { continue }
+            let newlyStalled = decoder.checkStall(nowUS: nowUS)
+            if newlyStalled {
+                decoder.resetAfterStall()
+                slots[i].awaitingSync = true
+                slots[i].stalled = true
+                onStall()
+            } else if !slots[i].stalled {
+                continue
+            }
+            if slots[i].failingSinceUS == 0 {
+                slots[i].failingSinceUS = max(nowUS, 1)
+            } else if nowUS >= slots[i].failingSinceUS
+                        && nowUS - slots[i].failingSinceUS > Self.undecodableLimitUS {
+                return true
+            }
+            if slots[i].syncRequestedUS == 0
+                || (nowUS >= slots[i].syncRequestedUS
+                    && nowUS - slots[i].syncRequestedUS >= Self.syncRequestIntervalUS) {
+                slots[i].syncRequestedUS = max(nowUS, 1)
+                onSyncRequest(i, slots[i].generation)
+            }
+        }
+        return false
     }
 
     /// STOP: tears the region down. False (ignored) unless (region,
@@ -203,6 +345,20 @@ struct VideoRegionTable {
         slots[region].decoder?.stop()
         slots[region] = Slot()
         return true
+    }
+
+    /// The video stream was replaced (§5): frames in flight on the old one are
+    /// gone, so every live region's next decodable frame is a sync frame. A
+    /// Host that saw the loss dissolves the region (its STOP and repaint, then
+    /// a new START, follow on the new stream); one that didn't answers the
+    /// region's SYNC_REQUEST, and it recovers in place.
+    mutating func awaitSyncAll() {
+        for i in 0..<slots.count where slots[i].active {
+            slots[i].awaitingSync = true
+            if let vt = slots[i].decoder as? VTRegionDecoder, vt.nativeOutput {
+                vt.resetAfterStall()
+            }
+        }
     }
 
     /// Stops every region's decoder and clears all slots (in-session

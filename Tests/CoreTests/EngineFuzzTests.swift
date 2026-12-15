@@ -86,6 +86,7 @@ import GlassActTestSupport
     static func codecRecords(width: Int, height: Int) -> [Data] {
         var rng = SplitMix64(seed: 0xC0DE)
         let codec = LZ4Codec()
+        let webp = RustWebPEncoder()
         var out: [Data] = []
         var dst = [UInt8](repeating: 0, count: 64 * 64 * 4 * 2)
         for tile in 0..<6 {
@@ -101,6 +102,15 @@ import GlassActTestSupport
                 guard n > 0, n <= 1100 else { continue } // one unfragmented record
                 out.append(Self.frame([Record(opcode: opcode, tile: UInt16(tile), fragIdx: 0, fragCnt: 1,
                                               payload: Array(dst.prefix(n)))], seq: UInt32(900 + out.count)))
+            }
+            let wn = tight.withUnsafeBytes { src in
+                dst.withUnsafeMutableBytes { d in
+                    webp.encodeLossyFast(src: src, width: 64, height: 64, quality: 65, dst: d)
+                }
+            }
+            if wn > 0 && wn <= 1100 {
+                out.append(Self.frame([Record(opcode: Opcode.webp, tile: UInt16(tile), fragIdx: 0, fragCnt: 1,
+                                              payload: Array(dst.prefix(wn)))], seq: UInt32(900 + out.count)))
             }
         }
         return out
@@ -135,6 +145,7 @@ import GlassActTestSupport
         }
         let absolute: Set<UInt8> = [Opcode.raw, Opcode.lz4, Opcode.lzbitmap, Opcode.webpl]
         #expect(!topLevel.isDisjoint(with: absolute), "no plain records: \(topLevel.sorted())")
+        #expect(topLevel.contains(Opcode.webp), "no lossy VP8 records covered")
         #expect(topLevel.contains(Opcode.delta), "no DELTA records")
         #expect(cacheOps == [0, 1], "CACHE sub-ops covered: \(cacheOps.sorted())")
         #expect(inner.union(topLevel).isSuperset(of: absolute),
@@ -162,7 +173,7 @@ import GlassActTestSupport
                 case 3: // extend
                     p += rng.bytes(rng.int(1..<64))
                 default: // swap the opcode under the same payload
-                    let all = [Opcode.raw, Opcode.lz4, Opcode.lzbitmap, Opcode.webpl, Opcode.delta, Opcode.cache]
+                    let all = [Opcode.raw, Opcode.lz4, Opcode.lzbitmap, Opcode.webpl, Opcode.webp, Opcode.delta, Opcode.cache]
                     picked[i].opcode = all[rng.int(0..<all.count)]
                 }
                 picked[i].payload = p
@@ -174,5 +185,103 @@ import GlassActTestSupport
         // Survival is the bar (INV-6); ASan (`just test-asan`) checks over-reads.
         #expect(viewer.state == .running)
         #expect(viewer.stats.malformedDatagrams == 0, "re-framing must keep every datagram well-formed")
+    }
+
+    @Test func INV_6_mutatedTenBitWebPL10PayloadsNeverCrashTheViewer() {
+        let width = 300, height = 210 // odd dims: full tiles + partial edge tiles
+        var rng = SplitMix64(seed: 0x10B1_F0CC)
+        let (host, capture) = makeRunningHost(width: width, height: height, deltas: true,
+                                              colorMode: .p3HDR10, webpl10: true)
+        var frame = TestFrame(width: width, height: height)
+        var now: UInt64 = 10_000
+        func encodeAndAck() {
+            let before = capture.sentDatagrams.count
+            frame.encode(host: host, nowUS: now)
+            for ack in fullAcks(for: Array(capture.sentDatagrams[before...])) {
+                host.handleControl(ack, nowUS: now + 2_000)
+            }
+            now += 50_000
+        }
+        func paint10BitUI(variant: Int) {
+            frame.bytes.withUnsafeMutableBytes { raw in
+                let w = raw.bindMemory(to: UInt32.self)
+                for y in 0..<height {
+                    for x in 0..<width {
+                        let band = ((x / 64) + (y / 64)) % 3
+                        let word: UInt32
+                        if band == 0 {
+                            let c8 = UInt32(((x * 3 + y * 2 + variant * 11) & 0xFF))
+                            let c10 = (c8 << 2) | (c8 >> 6)
+                            word = (3 << 30) | (c10 << 20) | (c10 << 10) | c10
+                        } else if band == 1 {
+                            let r8 = UInt32((x * 2 + variant * 7) & 0xFF)
+                            let g8 = UInt32((y * 3 + variant * 5) & 0xFF)
+                            word = (UInt32((x + y) & 3) << 30) | (((r8 << 2) | 1) << 20) | (((g8 << 2) | 2) << 10) | 3
+                        } else {
+                            let r10 = UInt32((x * 7 + y * 3 + variant * 13) & 0x3FF)
+                            let g10 = UInt32((y * 5 + x * 2 + variant * 17) & 0x3FF)
+                            let b10 = UInt32(((x ^ y) * 3 + variant * 19) & 0x3FF)
+                            word = (UInt32((x / 4) & 3) << 30) | (r10 << 20) | (g10 << 10) | b10
+                        }
+                        w[y * width + x] = word.littleEndian
+                    }
+                }
+            }
+        }
+        paint10BitUI(variant: 0)
+        encodeAndAck()
+        for v in 1...3 {
+            frame.fillRect(x: rng.int(0..<width - 20), y: rng.int(0..<height - 20), w: 12, h: 10, &rng)
+            encodeAndAck()
+            _ = v
+        }
+        paint10BitUI(variant: 1)
+        encodeAndAck()
+        paint10BitUI(variant: 0)
+        encodeAndAck()
+
+        let records = capture.sentDatagrams.flatMap(Self.records(of:))
+        let sawWebPL10 = records.contains { r in
+            if r.opcode == Opcode.webpl10 { return true }
+            if r.opcode == Opcode.cache, r.payload.count > 3, r.payload[0] == 0, r.payload[3] == Opcode.webpl10 { return true }
+            if r.opcode == Opcode.delta, let m = r.payload.first {
+                let at = m == 0 ? 9 : 13
+                if r.payload.count > at && r.payload[at] == Opcode.webpl10 { return true }
+            }
+            return false
+        }
+        #expect(sawWebPL10, "10-bit fuzz corpus must cover Opcode.webpl10")
+
+        let (viewer, _) = makeRunningViewer(width: width, height: height, colorMode: .p3HDR10)
+        for d in capture.sentDatagrams { viewer.handleDatagram(d, nowUS: 1_000) }
+        #expect(viewer.stats.recordsApplied > 0)
+
+        var seq: UInt32 = 1_000_000
+        let allOpcodes = [Opcode.raw, Opcode.lz4, Opcode.lzbitmap, Opcode.webpl, Opcode.webp,
+                          Opcode.webpl10, Opcode.delta, Opcode.cache]
+        for _ in 0..<4_000 {
+            var picked = (0..<rng.int(1..<4)).map { _ in records[rng.int(0..<records.count)] }
+            for i in picked.indices {
+                var p = picked[i].payload
+                switch rng.int(0..<5) {
+                case 0, 1:
+                    for _ in 0..<rng.int(1..<9) where !p.isEmpty {
+                        p[rng.int(0..<p.count)] ^= UInt8(truncatingIfNeeded: rng.next() | 1)
+                    }
+                case 2:
+                    p = Array(p.prefix(rng.int(0..<p.count + 1)))
+                case 3:
+                    p += rng.bytes(rng.int(1..<64))
+                default:
+                    picked[i].opcode = allOpcodes[rng.int(0..<allOpcodes.count)]
+                }
+                picked[i].payload = p
+                if rng.int(0..<8) == 0 { picked[i].tile = UInt16(rng.int(0..<200)) }
+            }
+            seq &+= 1
+            viewer.handleDatagram(Self.frame(picked, seq: seq), nowUS: 2_000)
+        }
+        #expect(viewer.state == .running)
+        #expect(viewer.stats.malformedDatagrams == 0)
     }
 }

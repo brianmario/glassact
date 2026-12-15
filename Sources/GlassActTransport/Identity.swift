@@ -1,7 +1,7 @@
 import CryptoKit
 public import Foundation
 public import Security
-import Synchronization
+import GlassActSync
 
 /// TLS identities for both ends. Each side has a self-signed certificate;
 /// the peer is authenticated by its key ID, the SHA-256 of the leaf's
@@ -27,6 +27,10 @@ public enum QUICIdentity {
     }
 
     static func importPKCS12(_ data: Data, passphrase: String = containerPassphrase) throws -> SecIdentity {
+        // Memory-only import is macOS 15+; without it SecPKCS12Import adds
+        // the key to the login keychain, which this file identity exists to
+        // avoid (no prompts, nothing left behind).
+        guard #available(macOS 15, iOS 18, *) else { throw QUICError.fileIdentityNeedsMacOS15 }
         let options: [String: Any] = [
             kSecImportExportPassphrase as String: passphrase,
             kSecImportToMemoryOnly as String: true,
@@ -49,6 +53,9 @@ public enum QUICIdentity {
     /// viewers get the changed-key refusal, and a viewer or agent is approved
     /// again like a new one.
     public static func loadOrCreate(directory: URL, name: String, commonName: String) throws -> SecIdentity {
+        // Before anything is written: below macOS 15 the import can't succeed,
+        // and the unreadable-file path below would replace a good key.
+        guard #available(macOS 15, iOS 18, *) else { throw QUICError.fileIdentityNeedsMacOS15 }
         let fm = FileManager.default
         try fm.createDirectory(at: directory, withIntermediateDirectories: true,
                                attributes: [.posixPermissions: 0o700])
@@ -193,7 +200,9 @@ public enum IdentityFiles {
 
 /// The host's allowlist of viewer key IDs (`QUICIdentity.fingerprint`), persisted one per
 /// line (file 0600): `<fingerprint>` then optional space-separated fields —
-/// `view` (approved to watch only; offered for agents), `kind=agent|viewer`,
+/// `view` (approved to watch only; offered for agents), `kind=agent|viewer`
+/// (what the key last presented), `as=agent|viewer` (what the host's user
+/// approved the key as; never changed by what it presents later),
 /// `label=…` (an agent's name), `device=…` (the computer it said it runs
 /// on), `name=…` (what the host's user called it), `addr=…` (where it last
 /// connected from), `approved=…` / `seen=…` (Unix seconds). Values are
@@ -206,6 +215,12 @@ public final class AuthorizedViewers: Sendable {
         public var fingerprint: String
         public var viewOnly = false
         public var kind = Kind.unknown
+        /// What the host's user approved this key as, set only by `add`. `kind`
+        /// follows the certificate the key presents at each connection, which
+        /// its holder can reissue with any CN; this does not. Security checks
+        /// consult this so an approved agent can never present a viewer cert to
+        /// escape agent controls.
+        public var approvedAs = Kind.unknown
         public var label = ""
         /// The computer it runs on, as it reported (VIEWER_INFO).
         public var device = ""
@@ -215,12 +230,18 @@ public final class AuthorizedViewers: Sendable {
         public var approvedAt: Date?
         public var lastSeenAt: Date?
 
+        /// Whether this approval is treated as an agent: pinned once approved
+        /// as `.agent`, carrying an agent `label`, or currently presenting an
+        /// agent certificate (stricter only).
+        public var isAgent: Bool { approvedAs == .agent || kind == .agent || !label.isEmpty }
+
         public init(fingerprint: String) { self.fingerprint = fingerprint }
 
         var line: String {
             var fields = [fingerprint]
             if viewOnly { fields.append("view") }
             if kind != .unknown { fields.append("kind=\(kind.rawValue)") }
+            if approvedAs != .unknown { fields.append("as=\(approvedAs.rawValue)") }
             if !label.isEmpty { fields.append("label=\(Self.encode(label))") }
             if !device.isEmpty { fields.append("device=\(Self.encode(device))") }
             if !name.isEmpty { fields.append("name=\(Self.encode(name))") }
@@ -236,12 +257,23 @@ public final class AuthorizedViewers: Sendable {
             let fp = QUICIdentity.normalize(String(first))
             guard fp.count == 64, fp.allSatisfy(\.isHexDigit) else { return nil }
             fingerprint = fp
+            var sawApprovedAs = false
+            defer {
+                // Legacy entries saved before `as=` existed: `kind` and `label`
+                // are only what the key last presented, so they can only make
+                // rules stricter. A recorded agent (or any entry with an agent
+                // `label=`) stays pinned as an agent; anything else stays
+                // `.unknown` (never granting new trust from a self-reported
+                // `kind=viewer`).
+                if !sawApprovedAs, kind == .agent || !label.isEmpty { approvedAs = .agent }
+            }
             for field in fields.dropFirst() {
                 if field == "view" { viewOnly = true; continue }
                 guard let eq = field.firstIndex(of: "=") else { continue }
                 let key = field[..<eq], value = String(field[field.index(after: eq)...])
                 switch key {
                 case "kind": kind = Kind(rawValue: value) ?? .unknown
+                case "as": approvedAs = Kind(rawValue: value) ?? .unknown; sawApprovedAs = true
                 case "label": label = Self.decode(value)
                 case "device": device = Self.decode(value)
                 case "name": name = Self.decode(value)
@@ -262,6 +294,10 @@ public final class AuthorizedViewers: Sendable {
 
     private let url: URL
     private let entries: Mutex<[String: Entry]>
+    /// Serializes mutations and disk persistence in commit order so an older
+    /// `noteSeen`/`noteDevice` write can never finish after a newer `remove`
+    /// or `setViewOnly` and resurrect revoked permissions on restart.
+    private let writeLock = Mutex<Void>(())
 
     public init(url: URL) {
         self.url = url
@@ -277,9 +313,33 @@ public final class AuthorizedViewers: Sendable {
         entries.withLock { $0[QUICIdentity.normalize(fingerprint)] != nil }
     }
 
+    /// Atomic snapshot of one approved entry, or nil if not on the list.
+    /// Use this when deriving multiple permissions (view-only + agent pin)
+    /// for a newly-ready session so a concurrent revocation cannot split them.
+    public func entry(for fingerprint: String) -> Entry? {
+        entries.withLock { $0[QUICIdentity.normalize(fingerprint)] }
+    }
+
     /// Approved to watch only (no input, clipboard or window changes).
     public func isViewOnly(_ fingerprint: String) -> Bool {
         entries.withLock { $0[QUICIdentity.normalize(fingerprint)]?.viewOnly ?? false }
+    }
+
+    /// What the host's user approved this key as (`.unknown` if not on the list
+    /// or a legacy non-agent approval saved before `as=` existed).
+    public func approvedAs(_ fingerprint: String) -> Entry.Kind {
+        entries.withLock { $0[QUICIdentity.normalize(fingerprint)]?.approvedAs ?? .unknown }
+    }
+
+    /// Whether a connected peer must be treated as an agent: either the host's
+    /// own approval recorded it as `.agent` (cannot be bypassed by reissuing a
+    /// viewer certificate for the same key), or its current certificate
+    /// declares `glassact-agent` (stricter only).
+    public func isAgentPeer(_ peer: QUICTransport.PeerCertificate?) -> Bool {
+        guard let peer else { return false }
+        if peer.isAgent { return true }
+        guard let entry = entry(for: peer.fingerprint) else { return false }
+        return entry.approvedAs == .agent || !entry.label.isEmpty
     }
 
     public var count: Int { entries.withLock { $0.count } }
@@ -300,25 +360,68 @@ public final class AuthorizedViewers: Sendable {
         }
         try update(normalized, create: true) { e in
             e.viewOnly = viewOnly
-            if kind != .unknown { e.kind = kind }
+            if kind != .unknown {
+                e.kind = kind
+                // Once pinned as `.agent`, stay `.agent` until explicitly
+                // forgotten with `remove`: never silently loosen an agent key.
+                if e.approvedAs != .agent {
+                    e.approvedAs = kind
+                }
+            }
             e.approvedAt = Date()
         }
     }
 
     /// A session with this key went live: remember what it is and where it
     /// came from. No-op for keys not on the list.
+    /// When a legacy `.unknown` key proves itself as an agent, retains the
+    /// stricter `.agent` pin in memory even if disk persistence fails (e.g.
+    /// full disk) so a subsequent connection cannot wash agent status.
     public func noteSeen(_ fingerprint: String, kind: Entry.Kind, address: String) {
-        try? update(QUICIdentity.normalize(fingerprint), create: false) { e in
-            if kind != .unknown { e.kind = kind }
-            if !address.isEmpty { e.address = address }
-            e.lastSeenAt = Date()
+        let normalized = QUICIdentity.normalize(fingerprint)
+        do {
+            try update(normalized, create: false) { e in
+                if kind != .unknown {
+                    e.kind = kind
+                    if kind == .agent, e.approvedAs == .unknown {
+                        e.approvedAs = .agent
+                    }
+                }
+                if !address.isEmpty { e.address = address }
+                e.lastSeenAt = Date()
+            }
+        } catch {
+            if kind == .agent {
+                pinAgentInMemory(normalized)
+            }
         }
     }
 
-    /// An agent named itself.
+    /// An agent named itself. Retains the stricter `.agent` pin in memory even
+    /// if disk persistence fails.
     public func noteLabel(_ fingerprint: String, label: String) {
         guard !label.isEmpty else { return }
-        try? update(QUICIdentity.normalize(fingerprint), create: false) { e in e.label = label }
+        let normalized = QUICIdentity.normalize(fingerprint)
+        do {
+            try update(normalized, create: false) { e in
+                e.label = label
+                if e.approvedAs == .unknown { e.approvedAs = .agent }
+            }
+        } catch {
+            pinAgentInMemory(normalized, label: label)
+        }
+    }
+
+    private func pinAgentInMemory(_ normalized: String, label: String? = nil) {
+        writeLock.withLock { _ in
+            entries.withLock { map in
+                guard var e = map[normalized] else { return }
+                if e.approvedAs == .unknown { e.approvedAs = .agent }
+                e.kind = .agent
+                if let label, !label.isEmpty { e.label = label }
+                map[normalized] = e
+            }
+        }
     }
 
     /// The computer it runs on, as reported.
@@ -339,31 +442,59 @@ public final class AuthorizedViewers: Sendable {
         try update(QUICIdentity.normalize(fingerprint), create: false) { e in e.viewOnly = viewOnly }
     }
 
+    /// Confirms a legacy pre-`as=` entry (`approvedAs == .unknown`, not an
+    /// agent) as a human viewer (`approvedAs = .viewer`) so it qualifies for
+    /// human-only privileges such as remote unlock. Never loosens an `.agent`
+    /// pin; returns true only when an entry was upgraded from `.unknown`.
+    @discardableResult
+    public func confirmAsViewer(_ fingerprint: String) throws -> Bool {
+        let normalized = QUICIdentity.normalize(fingerprint)
+        return try writeLock.withLock { _ in
+            var map = entries.withLock { $0 }
+            guard var entry = map[normalized],
+                  entry.approvedAs == .unknown,
+                  entry.kind != .agent,
+                  entry.label.isEmpty else { return false }
+            entry.approvedAs = .viewer
+            map[normalized] = entry
+            let snapshot = map.keys.sorted().map { map[$0]!.line }
+            try persist(snapshot)
+            entries.withLock { $0 = map }
+            return true
+        }
+    }
+
     /// Forget one key. True if it was there.
     @discardableResult
     public func remove(_ fingerprint: String) throws -> Bool {
         let normalized = QUICIdentity.normalize(fingerprint)
-        let (removed, snapshot) = entries.withLock { map -> (Bool, [String]) in
-            let removed = map.removeValue(forKey: normalized) != nil
-            return (removed, map.keys.sorted().map { map[$0]!.line })
+        return try writeLock.withLock { _ in
+            var map = entries.withLock { $0 }
+            guard map.removeValue(forKey: normalized) != nil else { return false }
+            let snapshot = map.keys.sorted().map { map[$0]!.line }
+            try persist(snapshot)
+            entries.withLock { $0 = map }
+            return true
         }
-        if removed { try persist(snapshot) }
-        return removed
     }
 
     public func removeAll() throws {
-        entries.withLock { $0.removeAll() }
-        try persist([])
+        try writeLock.withLock { _ in
+            try persist([])
+            entries.withLock { $0.removeAll() }
+        }
     }
 
     private func update(_ fingerprint: String, create: Bool, _ change: (inout Entry) -> Void) throws {
-        let snapshot = entries.withLock { map -> [String]? in
-            guard var entry = map[fingerprint] ?? (create ? Entry(fingerprint: fingerprint) : nil) else { return nil }
+        try writeLock.withLock { _ in
+            var map = entries.withLock { $0 }
+            guard var entry = map[fingerprint] ?? (create ? Entry(fingerprint: fingerprint) : nil) else { return }
             change(&entry)
             map[fingerprint] = entry
-            return map.keys.sorted().map { map[$0]!.line }
+            let snapshot = map.keys.sorted().map { map[$0]!.line }
+            try persist(snapshot)
+            entries.withLock { $0 = map }
         }
-        if let snapshot { try persist(snapshot) }
     }
 
     private func persist(_ list: [String]) throws {

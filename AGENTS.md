@@ -20,15 +20,52 @@ retransmission.
 - **[RELEASING.md](RELEASING.md)** is versions, tagging a release, and the
   release workflow's one-time setup.
 - **GitHub issues** hold the open work.
+- **[rust/av1](rust/av1)** is the AV1 encoder's CPU code in Rust (the bitstream
+  writer, post-filters, the hybrid encoder's closed loop) and the AV1 decoder;
+  the apps link it. Swift reaches it through the C API in `Sources/AV1Core`,
+  `AV1Encoder` and `AV1CoreTestSupport`; the Metal kernels are in
+  `Sources/GlassActAV1`.
+- **[rust/webp](rust/webp)** is Glass Act's in-house RFC 9649 WebP codec
+  (Stage 1 decoder: VP8L lossless + VP8 intra-only + `VP8X`/`ALPH`; Stage 2
+  encoder: VP8L `exact = 1` lossless tiles & keyframes; Stage 3 encoder: VP8
+  intra-only lossy first paints, thumbnails & overview snapshots; std-only Rust
+  with NEON/SSE2 SIMD), linked into the same umbrella archive (`rust/native`)
+  and exposed to Swift via `Sources/GlassActWebPC` and `RustWebP`.
+- **[rust/opus](rust/opus)** is Glass Act's in-house RFC 6716 / RFC 8251 Opus
+  codec (Stage 1: 48 kHz mono/stereo CELT decoder + PLC and `RESTRICTED_LOWDELAY`
+  CELT encoder with 2.5 ms lookahead; Stage 2: full SILK + Hybrid + CELT decoder
+  with redundancy framing, mode-switch cross-fades, and PLC; std-only Rust with
+  NEON/SSE2 SIMD), linked into the same umbrella archive (`rust/native`) and
+  exposed to Swift via `Sources/GlassActOpusC` and `RustOpus`. Both Host Opus
+  encoding (`SystemAudioCodec.opus.makeEncoder` → `RustOpusEncoder`) and Viewer
+  Opus decoding (`SystemAudioCodec.opus.makeDecoder` → `RustOpusDecoder`,
+  retaining §12 SILK/Hybrid compatibility with older Hosts) run in `rust/opus`
+  with zero AudioToolbox dependency.
+- **Dual VP8L 64×64 tile encoders (CPU + Metal):** `rust/webp` (`vp8l_enc*.rs`)
+  is the primary CPU VP8L encoder (used for small/medium ticks, partial edge
+  tiles, DELTA sub-rects, keyframes, and Intel/non-GPU hosts). On Apple-silicon
+  macOS Hosts (`MetalVP8LTileEncoder` + `MetalVP8LShaderSource` in
+  `Sources/GlassActCodec`), large ticks (`>= 768` full 64×64 VP8L tiles,
+  including post-dissolve settles) offload full-tile VP8L asynchronously to an
+  MSL 3.1 GPU encoder overlapped with CPU `extract + LZ4 + LZBITMAP + DELTA`.
+  **Keep both implementations synchronized:** any change to RFC 9649 framing,
+  `exact = 1` semantics, VP8L transform behaviour, or tile wire rules in
+  `rust/webp/src/vp8l_enc*.rs` MUST be mirrored in
+  `Sources/GlassActCodec/MetalVP8LShaderSource.swift` + `MetalVP8LTileEncoder.swift`
+  (and vice versa), with `MetalVP8LTileEncoderTests` and
+  `MetalVP8LHostIntegrationTests` verifying bit-exact decode parity against
+  `RustWebPDecoder` and Apple `ImageIO`.
 - `## Deviations` notes at the top of a file (e.g. `QUICTransport.swift`)
   explain where the code departs from the SDK docs or the design.
 
 ## Constraints
 
-- Runs on macOS 15.5+, Apple silicon and Intel (universal Release builds).
-  Built with Xcode 27 / Swift 6.4, Swift 6 strict concurrency, warnings as
-  errors. Anything newer than macOS 15.5 goes behind `#available` with a
-  sensible fallback; the CI build at the 15.5 target catches misses.
+- The Host runs on macOS 14.4+ and the Viewer on 15.5+, Apple silicon and
+  Intel (universal Release builds). Built with Xcode 27 / Swift 6.4, Swift 6
+  strict concurrency, warnings as errors. The package targets 14.4: anything
+  newer goes behind `#available` with a sensible fallback, and the CI build
+  at the 14.4 target catches misses. Synchronization's `Mutex` and `Atomic`
+  are macOS 15: import `GlassActSync` for its stand-ins instead.
 - The `GlassActViewer` product (everything but GlassActShare) also builds
   for iPadOS 27+ (the latest only: the older macOS floor is for Intel Macs,
   which iPads don't need). Mac-only APIs in it go behind `#if os(macOS)`,
@@ -36,17 +73,24 @@ retransmission.
   iPadOS.
 - Perf work is measured on Apple silicon; check that big changes don't
   regress on Intel, where the Host's tile encoding costs more CPU.
-- System frameworks only. The exceptions are the vendored libwebp, the
-  vendored libaom (AV1, arm64 only), and, in the apps only, Sparkle for
-  updates (all in `ThirdParty/THIRD_PARTY.md`). Add no dependencies.
+- System frameworks only. The exceptions are the vendored libaom (AV1, arm64
+  only, test and bench oracle only — never linked into shipping apps or the
+  `glassact` CLI) and, in the apps only, Sparkle for updates (all in
+  `ThirdParty/THIRD_PARTY.md`). Add no dependencies.
+- New CPU code for the AV1 encoder is Rust, in `rust/av1`: std only, no crates.
+  Building the package needs a Rust toolchain (rustup); `scripts/build-rust`
+  makes the static library the package links, and `just` runs it first.
+  Its rules (bit-exact, SIMD with a scalar reference, safe by default) are in
+  `rust/av1/README.md`.
 - The apps (`Apps/Host`, `Apps/Viewer`) are thin: UI and wiring only. Logic
   lives in the package, where `swift test` covers it.
 
 ## Rules
 
-- **Changes land through pull requests.** `main` is protected: CI (tests,
-  the release allocation-count tests, both app builds and the Intel build)
-  must pass, and the branch must be up to date with `main`.
+- **Changes land through pull requests.** `main` is protected: CI (the
+  tests in a release build, which assert the allocation counts too; the Rust
+  crate's tests; both app builds and the Intel build) must pass, and the
+  branch must be up to date with `main`.
 - **Invariants are frozen** (DESIGN §1). Each keeps an `INV_*` test, and a
   failing one blocks the change. Don't weaken an invariant to make something
   work; ask instead.
@@ -75,10 +119,12 @@ retransmission.
 
 ```sh
 just test-fast        # skips real-QUIC and slow tests (~40 s); run this while iterating
+just test-rust        # the Rust AV1 crate's tests, including the snapshots that pin its outputs
 just test             # everything; must be green before landing
 just test-asan        # AddressSanitizer
 just bench <args>     # release glassact-bench (replay, synth, goldens)
 just install-cli      # glassact → ~/.local/bin
+scripts/train-pruner all   # retrain the AV1 encoder's learned pruning from scripts/pruner-traces.txt; then `install`
 just release [Host|Viewer]   # Developer ID archive → notarize → staple → zip
 xcodebuild -project Apps/GlassActApps.xcodeproj -scheme Host build   # or Viewer; "(Release)" schemes for perf
 ```
@@ -110,5 +156,13 @@ xcodebuild -project Apps/GlassActApps.xcodeproj -scheme Host build   # or Viewer
   team, Debug and Release alike, share the apps' keychain keys, so
   rebuilding never prompts or changes a key.
 - **Env flags** (Host): `GLASSACT_TILE_ONLY=1` disables video (no video caps
-  are offered; tiles only). The `*_DEBUG` flags add logging, and
-  `GLASSACT_TRACE_TILE=<idx>` logs every change to one tile.
+  are offered; tiles only). `GLASSACT_NO_METAL_WEBP=1` forces all VP8L tile
+  encoding onto CPU `rust/webp` (disabling `MetalVP8LTileEncoder`).
+  `GLASSACT_NO_CRISP_LAN=1` disables `CrispMotionGate` (LAN lossless-first
+  motion gating) for A/B profiling.
+  `GLASSACT_NO_TANDEM=1` disables 2-region spatial VT HEVC + Hybrid AV1 tandem
+  (`HostEngine.tandemEnabled`) for A/B profiling.
+  `GLASSACT_IN_PROCESS_NETWORK=1` (Debug builds only) bypasses the sandboxed
+  `HostNetworkService.xpc` service to run `QUICServer` in-process for A/B
+  profiling. The `*_DEBUG` flags add logging, and `GLASSACT_TRACE_TILE=<idx>`
+  logs every change to one tile.

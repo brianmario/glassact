@@ -217,14 +217,14 @@ import GlassActTestSupport
 
     @Test func unknownTypesAreSkipped() {
         var unknown = ByteWriter()
-        unknown.writeU8(0x1F) // beyond the assigned range (deframer skips by length)
+        unknown.writeU8(0x7F) // beyond the assigned range (deframer skips by length)
         unknown.writeVarint(3)
         unknown.writeBytes([1, 2, 3] as [UInt8])
         var stream = unknown.bytes
         stream.append(contentsOf: ControlMessage.ping(nonce: 1, tUS: 2).encoded())
         var d = ControlDeframer()
         d.append(stream)
-        #expect(d.next() == .skippedUnknown(type: 0x1F))
+        #expect(d.next() == .skippedUnknown(type: 0x7F))
         #expect(d.next() == .message(.ping(nonce: 1, tUS: 2)))
         #expect(d.next() == nil)
         #expect(!d.isMalformed)
@@ -363,6 +363,21 @@ import GlassActTestSupport
     @Test func malformedSyncRequestsAreRejected() {
         rejects(type: 0x1B, body: [], "empty SYNC_REQUEST")
         rejects(type: 0x1B, body: [0, 1, 0, 0], "generation truncated")
+    }
+
+    @Test func hostNoticeRoundTripAndPrecedence() {
+        roundTrip(.hostNotice(code: HostNotice.none))
+        roundTrip(.hostNotice(code: HostNotice.sessionOffScreen))
+        roundTrip(.hostNotice(code: HostNotice.screenLocked))
+        roundTrip(.hostNotice(code: 99)) // additive: unknown future codes parse cleanly
+        #expect(ControlMessage.hostNotice(code: HostNotice.screenLocked).encoded() == [0x1D, 1, 2])
+        rejects(type: 0x1D, body: [], "empty HOST_NOTICE")
+
+        // Precedence: sessionOffScreen > screenLocked > none.
+        #expect(HostNotice.effective(sessionOffScreen: false, screenLocked: false) == HostNotice.none)
+        #expect(HostNotice.effective(sessionOffScreen: false, screenLocked: true) == HostNotice.screenLocked)
+        #expect(HostNotice.effective(sessionOffScreen: true, screenLocked: false) == HostNotice.sessionOffScreen)
+        #expect(HostNotice.effective(sessionOffScreen: true, screenLocked: true) == HostNotice.sessionOffScreen)
     }
 
     @Test func textChunksStayUnderTheBoundAtCharacterBoundaries() {

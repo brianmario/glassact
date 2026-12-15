@@ -12,5 +12,7 @@
 	<array>
 		<string>_glassact._udp</string>
 	</array>
+	<key>NSFaceIDUsageDescription</key>
+	<string>Glass Act uses Face ID to unlock saved passwords for remote Macs.</string>
 </dict>
 </plist>

@@ -63,6 +63,24 @@ import GlassActTestSupport
         #expect(!LinkRoomPolicy.governs(MockVideoEncoder.mockCodecID))
     }
 
+    /// Glass Act's own AV1 (`videoAV1FromGlassAct`) runs regardless of
+    /// `LinkRoomPolicy`: it forms on AV1 immediately (without waiting for 6 Mbit/s)
+    /// and keeps forming on AV1 on a thin link.
+    @Test func glassActAV1RunsWithoutLinkRoom() {
+        var rng = SplitMix64(seed: 911)
+        let both = [MockVideoEncoder.mockAltCodecID, MockVideoEncoder.mockCodecID]
+        let h = Harness(width: 640, height: 384, video: true, hostCodecs: both, viewerCodecs: both,
+                        hostAV1FromGlassAct: true)
+        h.frame.fillRandom(&rng)
+        h.encodeFrame()
+        h.run(untilUS: h.now + 100_000)
+        #expect(!h.host.linkRoom.hasRoom, "no room proven yet")
+        #expect(h.host.allowedVideoCodecs == both)
+        #expect(h.host.activeVideoCodec == MockVideoEncoder.mockAltCodecID)
+        #expect(h.viewer.activeVideoCodec == MockVideoEncoder.mockAltCodecID)
+        #expect(h.host.stats.videoRegionsWithoutAV1 == 0)
+    }
+
     /// A viewer that prefers smooth motion gets the AV1 stand-in on a link
     /// without room: under smooth motion's trade AV1 beats HEVC there too.
     /// The viewer sends its preference right behind HELLO_OK, so even the
@@ -83,9 +101,10 @@ import GlassActTestSupport
     }
 
     /// A session asking for the AV1 stand-in starts on the other codec. Once
-    /// the link has delivered room, the next region forms on AV1; once a
-    /// bottleneck makes it thin, the region after that is back on the other
-    /// codec. A live region keeps its codec (no mid-motion switch), and the
+    /// the link has delivered room, the live region moves to AV1 in place
+    /// (`upgradeRegionCodec`) and the next region forms on it; once a
+    /// bottleneck makes it thin, the live region keeps AV1 (no switch down
+    /// mid-motion) and the region after that is back on the other codec. The
     /// canvas still settles byte-identical.
     @Test(.tags(.slow), .notInFastLane) func theNextRegionFollowsTheLink() {
         var rng = SplitMix64(seed: 909)
@@ -109,8 +128,10 @@ import GlassActTestSupport
             }
         }
         move(seconds: 3)
-        #expect(h.host.activeVideoCodec == MockVideoEncoder.mockCodecID, "starts off AV1, and a live region keeps its codec")
         #expect(h.host.linkRoom.hasRoom, "the link has delivered room")
+        #expect(h.host.activeVideoCodec == MockVideoEncoder.mockAltCodecID, "the live region moved up to AV1")
+        #expect(h.host.stats.videoRegionsFormed == 1 && h.host.stats.videoCodecUpgrades == 1, "in place")
+        #expect(h.viewer.activeVideoCodec == MockVideoEncoder.mockAltCodecID)
         rest(seconds: 4)
         #expect(h.host.activeVideoRegionCount == 0)
         move(seconds: 1)

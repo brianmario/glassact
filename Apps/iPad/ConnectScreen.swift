@@ -1,6 +1,7 @@
 import GlassActCore
 import GlassActSession
 import GlassActTransport
+import GlassActWire
 import SwiftUI
 
 /// Pick a Mac and connect. Nearby Macs (Bonjour) come first as large
@@ -18,13 +19,14 @@ struct ConnectScreen: View {
     private static let hostDownload = URL(string: "https://github.com/brianmario/glassact/releases/latest")!
 
     var body: some View {
+        let lists = model.resolvedLists
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 32) {
                     header
                     if let notice = model.notice { NoticeBanner(notice: notice, model: model) }
-                    nearbySection
-                    if !model.recents.isEmpty { recentSection }
+                    if !lists.saved.isEmpty { savedSection(lists.saved) }
+                    nearbySection(unvisited: lists.unvisitedNearby, hasSaved: !lists.saved.isEmpty)
                     addressSection
                 }
                 .frame(maxWidth: 880)
@@ -41,6 +43,14 @@ struct ConnectScreen: View {
                 }
             }
             .sheet(isPresented: $showingSettings) { SettingsSheet(model: model) }
+            .sheet(item: $model.editingHost) { host in
+                IPadHostEditorSheet(host: host, defaultSettings: model.defaultConnectionSettings) { updated in
+                    model.savedHosts.update(updated)
+                    model.editingHost = nil
+                } onCancel: {
+                    model.editingHost = nil
+                }
+            }
         }
         .accessibilityHidden(model.phase.isBusy) // the card is modal
         .overlay {
@@ -65,12 +75,36 @@ struct ConnectScreen: View {
         .accessibilityElement(children: .combine)
     }
 
+    // MARK: Saved & Recent
+
+    private func savedSection(_ saved: [ResolvedSavedHost]) -> some View {
+        VStack(alignment: .leading, spacing: 14) {
+            SectionTitle("Recent")
+            GlassEffectContainer(spacing: 16) {
+                LazyVGrid(columns: columns, spacing: 16) {
+                    ForEach(saved) { item in
+                        SavedMacCard(
+                            item: item,
+                            store: model.savedHosts,
+                            onConnect: { model.choose(saved: item) },
+                            onEdit: { model.editingHost = item.host },
+                            onTogglePin: { withAnimation { model.savedHosts.togglePinned(id: item.id) } },
+                            onRemove: { withAnimation { model.removeSavedHost(item.host, forgetKey: false) } },
+                            onForgetAll: { withAnimation { model.removeSavedHost(item.host, forgetKey: true) } }
+                        )
+                    }
+                }
+            }
+        }
+    }
+
     // MARK: Nearby
 
-    private var nearbySection: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            SectionTitle("Nearby")
-            if model.nearby.isBlocked {
+    @ViewBuilder
+    private func nearbySection(unvisited: [NearbyHost], hasSaved: Bool) -> some View {
+        if model.nearby.isBlocked {
+            VStack(alignment: .leading, spacing: 14) {
+                SectionTitle("Nearby")
                 ContentUnavailableView {
                     Label("Local Network Is Off", systemImage: "wifi.exclamationmark")
                 } description: {
@@ -83,7 +117,21 @@ struct ConnectScreen: View {
                 }
                 .frame(maxWidth: .infinity)
                 .glassEffect(.regular, in: .rect(cornerRadius: 28))
-            } else if model.nearby.hosts.isEmpty {
+            }
+        } else if !unvisited.isEmpty {
+            VStack(alignment: .leading, spacing: 14) {
+                SectionTitle("Nearby")
+                GlassEffectContainer(spacing: 16) {
+                    LazyVGrid(columns: columns, spacing: 16) {
+                        ForEach(unvisited) { host in
+                            MacCard(host: host) { model.choose(host) }
+                        }
+                    }
+                }
+            }
+        } else if !hasSaved {
+            VStack(alignment: .leading, spacing: 14) {
+                SectionTitle("Nearby")
                 HStack(spacing: 14) {
                     ProgressView()
                     VStack(alignment: .leading, spacing: 2) {
@@ -99,41 +147,6 @@ struct ConnectScreen: View {
                 .padding(20)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .glassEffect(.regular, in: .rect(cornerRadius: 24))
-            } else {
-                GlassEffectContainer(spacing: 16) {
-                    LazyVGrid(columns: columns, spacing: 16) {
-                        ForEach(model.nearby.hosts) { host in
-                            MacCard(host: host) { model.choose(host) }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // MARK: Recent
-
-    private var recentSection: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            SectionTitle("Recent")
-            ScrollView(.horizontal, showsIndicators: false) {
-                GlassEffectContainer(spacing: 10) {
-                    HStack(spacing: 10) {
-                        ForEach(model.recents, id: \.self) { address in
-                            Button { model.choose(recent: address) } label: {
-                                Label(address, systemImage: "clock.arrow.circlepath")
-                                    .lineLimit(1)
-                            }
-                            .buttonStyle(.glass)
-                            .contextMenu {
-                                Button("Remove from Recents", systemImage: "trash", role: .destructive) {
-                                    withAnimation { model.forgetRecent(address) }
-                                }
-                            }
-                        }
-                    }
-                    .padding(.vertical, 2)
-                }
             }
         }
     }
@@ -202,6 +215,247 @@ private struct SectionTitle: View {
         Text(text)
             .font(.title3.weight(.semibold))
             .accessibilityAddTraits(.isHeader)
+    }
+}
+
+/// A saved host card with optional last-screen thumbnail, live Nearby indicator,
+/// and per-host settings via context menu.
+private struct SavedMacCard: View {
+    let item: ResolvedSavedHost
+    let store: SavedHostStore
+    let onConnect: () -> Void
+    let onEdit: () -> Void
+    let onTogglePin: () -> Void
+    let onRemove: () -> Void
+    let onForgetAll: () -> Void
+
+    @State private var thumbnail: UIImage?
+
+    var body: some View {
+        Button(action: onConnect) {
+            VStack(alignment: .leading, spacing: 0) {
+                ZStack {
+                    if let thumbnail {
+                        // Keep layout width strictly bound to the grid column so wide display
+                        // thumbnails never expand the card past its LazyVGrid cell.
+                        Color.clear
+                            .overlay {
+                                Image(uiImage: thumbnail)
+                                    .resizable()
+                                    .aspectRatio(contentMode: .fill)
+                            }
+                            .clipped()
+                    } else {
+                        Rectangle()
+                            .fill(Color.accentColor.opacity(0.14))
+                        Image(systemName: item.symbol)
+                            .font(.system(size: 38, weight: .light))
+                            .symbolRenderingMode(.hierarchical)
+                            .foregroundStyle(.tint)
+                    }
+                    VStack {
+                        HStack {
+                            if item.host.isPinned {
+                                Image(systemName: "star.fill")
+                                    .font(.caption2)
+                                    .foregroundStyle(.yellow)
+                                    .padding(5)
+                                    .background(.black.opacity(0.45), in: Circle())
+                            }
+                            Spacer()
+                            if item.isNearby {
+                                HStack(spacing: 4) {
+                                    Circle().fill(Color.green).frame(width: 7, height: 7)
+                                    Text("Nearby")
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(.white)
+                                }
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4)
+                                .background(.black.opacity(0.48), in: Capsule())
+                            }
+                        }
+                        Spacer()
+                    }
+                    .padding(10)
+                }
+                .frame(maxWidth: .infinity)
+                .frame(height: 112)
+                .clipped()
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(item.displayName)
+                        .font(.headline)
+                        .lineLimit(1)
+                    Text(item.effectiveEndpoint.displayAddress)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 12)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .clipShape(.rect(cornerRadius: 28))
+            .contentShape(.rect(cornerRadius: 28))
+        }
+        .buttonStyle(.plain)
+        .glassEffect(.regular.interactive(), in: .rect(cornerRadius: 28))
+        .hoverEffect(.lift)
+        .contextMenu {
+            Button("Connect", systemImage: "play.fill", action: onConnect)
+            Button("Host Settings…", systemImage: "slider.horizontal.3", action: onEdit)
+            Button(item.host.isPinned ? "Unpin" : "Pin to Top",
+                   systemImage: item.host.isPinned ? "star.slash" : "star",
+                   action: onTogglePin)
+            Divider()
+            Button("Remove from Recents", systemImage: "xmark.circle", action: onRemove)
+            Button("Forget Host & Key", systemImage: "trash", role: .destructive, action: onForgetAll)
+        }
+        .task(id: "\(item.id.uuidString)-\(store.thumbnailRevision)") {
+            thumbnail = store.thumbnailData(for: item.id).flatMap(UIImage.init(data:))
+        }
+        .accessibilityLabel("Connect to \(item.displayName)")
+    }
+}
+
+private struct IPadHostEditorSheet: View {
+    let original: SavedHost
+    let defaultSettings: ConnectionSettings
+    let onSave: (SavedHost) -> Void
+    let onCancel: () -> Void
+
+    @State private var name: String
+    @State private var address: String
+    @State private var port: String
+    @State private var isPinned: Bool
+    @State private var settings: ConnectionSettings
+    @State private var hasSavedUnlockPassword: Bool
+
+    init(
+        host: SavedHost,
+        defaultSettings: ConnectionSettings,
+        onSave: @escaping (SavedHost) -> Void,
+        onCancel: @escaping () -> Void
+    ) {
+        self.original = host
+        self.defaultSettings = defaultSettings
+        self.onSave = onSave
+        self.onCancel = onCancel
+        _name = State(initialValue: host.name)
+        _address = State(initialValue: host.preferredAddress.host)
+        _port = State(initialValue: String(host.preferredAddress.port))
+        _isPinned = State(initialValue: host.isPinned)
+        _settings = State(initialValue: host.settings)
+        _hasSavedUnlockPassword = State(initialValue: HostUnlockCredentials.hasSavedPassword(forFingerprint: host.fingerprint))
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("Host") {
+                    TextField("Name", text: $name)
+                    TextField("Address", text: $address)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                    TextField("Port", text: $port)
+                        .keyboardType(.numberPad)
+                    Toggle("Pin to Top", isOn: $isPinned)
+                }
+                if hasSavedUnlockPassword, let fp = original.fingerprint {
+                    Section("Remote Unlock") {
+                        Button("Remove Saved Unlock Password", role: .destructive) {
+                            HostUnlockCredentials.deletePassword(forFingerprint: fp)
+                            hasSavedUnlockPassword = false
+                        }
+                    }
+                }
+                Section("Display & Picture") {
+                    Picker("Resolution", selection: $settings.resolution) {
+                        ForEach(SessionModel.Resolution.allCases) { r in
+                            Text(r.title).tag(r.rawValue)
+                        }
+                    }
+                    Picker("On a Slow Network", selection: $settings.motionPreference) {
+                        ForEach(SessionModel.MotionPreference.allCases) { m in
+                            Text(m.title).tag(m.rawValue)
+                        }
+                    }
+                    Picker("Color", selection: $settings.colorPreference) {
+                        ForEach(ColorPreference.allCases) { option in
+                            Text(option.title).tag(option.rawValue)
+                        }
+                    }
+                    if settings.colorPreference == ColorPreference.tenBit.rawValue && original.hostSupports10Bit == false {
+                        Text("This host did not offer 10-bit color on the last connection.")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    } else if settings.colorPreference == ColorPreference.hdr.rawValue && original.hostSupportsHDR == false {
+                        Text("This host did not offer HDR on the last connection (requires an HDR display on Apple silicon).")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                    Toggle("Use AV1 Video", isOn: $settings.videoAV1)
+                    if settings.videoAV1 && original.hostSupportsAV1 == false {
+                        Text("This host offered HEVC only on the last connection.")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                    let selectedLayout = AudioChannelLayout(rawValue: settings.audioChannelLayout) ?? .stereo
+                    Picker("Audio Channels", selection: $settings.audioChannelLayout) {
+                        ForEach(AudioChannelLayout.allCases) { option in
+                            Text(option.title).tag(option.rawValue)
+                        }
+                    }
+                    if settings.audioChannelLayout == AudioChannelLayout.surround51.rawValue && original.hostSupportsSurround51 == false {
+                        Text("This host did not offer 5.1 surround audio on the last connection.")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    } else if settings.audioChannelLayout == AudioChannelLayout.surround71.rawValue && original.hostSupportsSurround71 == false {
+                        Text("This host did not offer 7.1 surround audio on the last connection.")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                    Picker("Audio Quality", selection: $settings.audioBitratePreset) {
+                        ForEach(AudioBitratePreset.allCases) { preset in
+                            Text(preset.label(for: selectedLayout)).tag(preset.rawValue)
+                        }
+                    }
+                    Picker("Audio Latency", selection: $settings.audioFrameDuration) {
+                        ForEach(AudioFrameDuration.allCases) { option in
+                            Text(option.title).tag(option.rawValue)
+                        }
+                    }
+                }
+                Section {
+                    Button("Reset to Global Defaults") {
+                        settings = defaultSettings
+                    }
+                }
+            }
+            .navigationTitle("Host Settings")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Cancel", action: onCancel) }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Save") {
+                        let trimmedAddr = address.trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard !trimmedAddr.isEmpty, let p = UInt16(port.trimmingCharacters(in: .whitespaces)), p > 0 else { return }
+                        var updated = original
+                        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+                        updated.name = trimmedName.isEmpty ? trimmedAddr : trimmedName
+                        updated.hasCustomName = original.hasCustomName || trimmedName != original.name
+                        updated.preferredAddress = HostEndpoint(host: trimmedAddr, port: p)
+                        updated.knownAddresses = SavedHost.deduplicatedEndpoints([updated.preferredAddress] + original.knownAddresses)
+                        updated.isPinned = isPinned
+                        updated.settings = settings
+                        onSave(updated)
+                    }
+                    .disabled(address.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+        }
     }
 }
 
@@ -377,6 +631,19 @@ private struct ProgressCard: View {
                 shakes += 1
                 focus = .password
             }
+            if HostUnlockCredentials.isAvailable {
+                let biometry = HostUnlockCredentials.currentBiometryKind().label
+                Toggle(isOn: $model.signInSaveUnlockPassword) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Save for Remote Unlock (\(biometry))")
+                            .font(.subheadline)
+                        Text("Stored in Keychain on this iPad only; requires \(biometry) to unlock.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .disabled(model.signInBusy)
+            }
             if let error = model.signInError {
                 Label(error, systemImage: "exclamationmark.circle.fill")
                     .font(.callout)
@@ -447,9 +714,9 @@ struct SettingsSheet: View {
                     .pickerStyle(.inline)
                     .labelsHidden()
                 } header: {
-                    Text("Resolution")
+                    Text("New Connection Defaults — Resolution")
                 } footer: {
-                    Text(model.resolution.explanation)
+                    Text("Applied to new connections; long-press any saved host card to customize its settings individually. " + model.resolution.explanation)
                 }
                 Section {
                     // Segments don't grow with the text size, so the
@@ -466,15 +733,41 @@ struct SettingsSheet: View {
                         }
                         .pickerStyle(.segmented)
                     }
+                    Picker("Color", selection: $model.colorPreference) {
+                        ForEach(ColorPreference.allCases) { option in
+                            Text(option.title).tag(option)
+                        }
+                    }
                     Toggle("Use AV1 Video", isOn: $model.av1)
-                        .disabled(!VTRegionDecoder.canDecodeAV1)
                 } header: {
-                    Text("On a Slow Network")
+                    Text("Picture & Slow Network")
                 } footer: {
-                    Text("Balanced keeps text crisp at fewer frames per second. Sharp Text also keeps moving content sharper when the network has room. Smooth Motion lets moving content soften so more frames get through. "
+                    Text("Color automatically uses Display P3 on wide-gamut displays with no extra bandwidth; 10-bit Color and HDR use more bandwidth (works with HEVC Main10 or 10-bit AV1 on up-to-date hosts). Balanced keeps text crisp at fewer frames per second. Sharp Text also keeps moving content sharper when the network has room. Smooth Motion lets moving content soften so more frames get through. AV1 is experimental. "
+                         // (with AV1 hardware, older Macs' AV1 decodes here too; without, only an up-to-date Mac's)
                          + (VTRegionDecoder.canDecodeAV1
-                            ? "AV1 keeps moving text sharper than HEVC but uses more bandwidth, and needs a Mac with Apple silicon."
-                            : "AV1 needs an iPad with an M3 chip or later."))
+                            ? "AV1 keeps text sharper than HEVC and needs a Mac with Apple silicon; from an up-to-date one, it also uses less bandwidth."
+                            : "AV1 keeps text sharper than HEVC on less bandwidth, and needs an up-to-date Mac with Apple silicon."))
+                }
+                Section {
+                    Picker("Audio Channels", selection: $model.audioChannelLayout) {
+                        ForEach(AudioChannelLayout.allCases) { option in
+                            Text(option.title).tag(option)
+                        }
+                    }
+                    Picker("Audio Quality", selection: $model.audioBitratePreset) {
+                        ForEach(AudioBitratePreset.allCases) { preset in
+                            Text(preset.label(for: model.audioChannelLayout)).tag(preset)
+                        }
+                    }
+                    Picker("Audio Latency", selection: $model.audioFrameDuration) {
+                        ForEach(AudioFrameDuration.allCases) { option in
+                            Text(option.title).tag(option)
+                        }
+                    }
+                } header: {
+                    Text("Audio")
+                } footer: {
+                    Text("Stereo is used by default. 5.1 and 7.1 Surround use more audio bandwidth and require a host offering surround audio; hosts without it fall back to stereo automatically. Low Latency (5 ms) halves packetization delay on fast links. Adaptive playout buffering and adaptive FEC run automatically with zero overhead on clean LANs.")
                 }
                 Section {
                     LabeledContent("This iPad’s key") {

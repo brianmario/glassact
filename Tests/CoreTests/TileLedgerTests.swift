@@ -59,4 +59,42 @@ import Testing
         l.clearInflight(0)
         #expect(l.isSettled(0))
     }
+
+    @Test func popOwedRotatesAndRespectsLimitSkipAndDrop() {
+        var l = TileLedger(count: 10)
+        // Warm tiles 2, 7 in carry; cold tiles 1, 2, 5, 8 in pendingRepaint.
+        for idx in [2, 7] {
+            l.markInflight(idx, hash: UInt64(idx + 1), seq: 1)
+            _ = l.commit(idx, seq: 1, hash: UInt64(idx + 1))
+            l.deferTile(idx)
+        }
+        for idx in [1, 2, 5, 8] { l.scheduleRepaint(idx) }
+
+        // Start from rotor=5, limit=2, skip 7, drop 8 (e.g. held by video).
+        // Carry visits 7 (skipped, stays in carry), wraps to 2 (popped, also clears repaint[2]);
+        // then repaint starts at 3, pops 5 (popped=2, stops).
+        var batch1: [Int] = []
+        let r1 = l.popOwed(limit: 2, from: 5, skip: { $0 == 7 }, drop: { $0 == 8 }) { batch1.append($0) }
+        #expect(batch1 == [2, 5])
+        #expect(r1.popped == 2)
+        #expect(r1.settlePopped == 2, "tile 2 was also in pendingRepaint, tile 5 was in pendingRepaint")
+        #expect(r1.nextRotor == 6)
+        #expect(l.carryCount == 1, "skipped tile 7 remains in carry")
+        #expect(l.pendingRepaintCount == 2, "tiles 1 and 8 remain until visited")
+
+        // Count remaining from rotor=6, dropping 8 and skipping nothing.
+        let rem = l.countRemainingOwed(from: r1.nextRotor, skip: { _ in false }, drop: { $0 == 8 })
+        #expect(rem.count == 2, "only carry[7] and repaint[1] remain after dropping 8")
+        #expect(rem.firstIndex == 7, "carry takes priority at or after rotor=6")
+        #expect(l.pendingRepaintCount == 1, "dropped tile 8 was cleared from pendingRepaint")
+
+        // Pop the remaining two.
+        var batch2: [Int] = []
+        let r2 = l.popOwed(limit: 10, from: rem.firstIndex, skip: { _ in false }, drop: { _ in false }) {
+            batch2.append($0)
+        }
+        #expect(batch2 == [7, 1])
+        #expect(r2.popped == 2 && r2.settlePopped == 1)
+        #expect(!l.hasOwed)
+    }
 }

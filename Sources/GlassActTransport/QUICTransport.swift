@@ -1,47 +1,42 @@
 import CryptoKit
 public import Foundation
+import GlassActQUICC
+import GlassActSync
 public import GlassActWire
 import Network
 public import Security
-import Synchronization
 
 // ## Deviations
 //
-// A session runs on **two QUIC tunnels** (§6), where one connection carrying
-// streams and datagrams together would do:
+// Glass Act runs its own sans-IO QUIC v1 + TLS 1.3 transport (`rust/quic`,
+// linked via `GlassActQUICC` / `libglassact_rust.a`) over POSIX UDP sockets,
+// keeping asymmetric crypto (`X25519MLKEM768` hybrid post-quantum key exchange
+// on macOS 26+ / iPadOS 26+, classical P-256 ECDH fallback, and P-256 ECDSA)
+// on Apple CryptoKit + Security.framework (so Secure Enclave and keychain
+// identities stay native).
 //
-//   - control: NWConnectionGroup on `port` — the host extracts the stream and
-//     speaks first (HELLO), which surfaces at the viewer via
-//     `newConnectionHandler` (verified: host-first delivery works only through
-//     the group shape; on a plain client-dialed connection the server's first
-//     send opens a server-initiated stream the client never sees).
-//   - datagrams: a datagram-only QUIC connection (`isDatagram`) on
-//     `port + 1`; host-first datagram delivery verified.
+// Negotiation is additive (DESIGN §12):
+//   - New peers negotiate ALPN `glassact-2` on `port`: **one QUIC connection**
+//     carrying control (stream 1, priority Control), video (stream 5+, priority
+//     Normal, 0x56 'V' preamble), and RFC 9221 datagrams together, with
+//     `DeliveryRate` congestion control and control-stream cwnd reservation.
+//   - Legacy peers (older releases on Apple `Network.framework`) negotiate ALPN
+//     `glassact`: two QUIC tunnels (`port` for control + video streams,
+//     `port + 1` for datagrams), paired by host address or mutual-TLS viewer key.
+//   - Sign-in (`glassact-signin`, §3.9) rides the same `port` on its own short
+//     connection; `SignInClient` continues to interoperate directly with it.
 //
-// Why two: this transport is built on the NWConnectionGroup /
-// NWMultiplexGroup API, which doesn't model QUIC datagrams alongside
-// streams — `group.extract(using: isDatagram options)` fails with ENETDOWN,
-// and Apple DTS guidance is that only the `NetworkConnection` API models
-// datagrams correctly (https://developer.apple.com/forums/thread/813467).
-// That API's datagram send is async-only, with no batch or idempotent send,
-// and its `usableDatagramFrameSize` reads 0 after establishment (BENCHMARKS
-// "`NetworkConnection<QUIC>` spike"), so the pixel path stays on the group
-// API for now. Issue #10 tracks moving to one tunnel via `NetworkConnection`
-// (one port, one handshake, no tunnel pairing).
-//
-// The *video stream* is a second stream extracted from the control group
-// (host → viewer, reliable, ordered, head-of-line isolated from control).
-// Because the viewer sees host-opened streams as anonymous inbound
-// connections, each video stream announces itself with a one-byte preamble
-// (0x56 'V') before its first TLV; the control stream needs no tag — it
-// always speaks HELLO (TLV type 0x01) first, so the first byte demuxes.
-//
-// Both tunnels run full mutual TLS with the same identities (§13): the
-// viewer pins the host's certificate fingerprint, and the host admits only
-// approved viewer keys to a session, on each tunnel.
+// The *video stream* (§3.7) is a host-opened bidirectional stream prefixed with
+// `0x56` ('V') before its first TLV (bidirectional so older Apple
+// `NWConnectionGroup` viewers, which advertise 0 unidirectional streams, accept
+// it too). Control speaks HELLO (TLV 0x01) first, so the first byte demuxes.
 
 public enum QUICError: Error {
     case identityImportFailed
+    /// A file identity (`QUICIdentity.loadOrCreate`) needs macOS 15: before
+    /// it, importing the PKCS#12 would add the key to the login keychain
+    /// (no memory-only import). Team-signed apps use the keychain identity.
+    case fileIdentityNeedsMacOS15
     case invalidPort
     case invalidFingerprint
 }
@@ -63,16 +58,18 @@ func quicDebug(_ message: @autoclosure () -> String) {
     }
 }
 
-/// §6 — QUIC transport over Network.framework. See the Deviations note above
-/// for the two-tunnel topology.
+/// §6 — QUIC v1 transport backed by `rust/quic` (`GlassActQUICC`).
 ///
-/// Threading: all callbacks (`onControl`/`onDatagram`/`onState`) fire on the
-/// `queue` passed at construction — the app hops to engine queues from there.
-/// Obtain via `QUICServer` (host) or `connect` (viewer), set callbacks, then
-/// call `start()`.
+/// Threading: all callbacks (`onControl`/`onDatagram`/`onVideo`/`onState`) fire
+/// on the `queue` passed at construction — the app hops to engine queues from
+/// there. Obtain via `QUICServer` (host) or `connect` (viewer), set callbacks,
+/// then call `start()`.
 public final class QUICTransport: GlassActTransport, @unchecked Sendable {
+    /// One-connection ALPN: control + video streams + RFC 9221 datagrams on `port`.
+    static let oneConnALPN = "glassact-2"
+    /// Legacy two-tunnel ALPN (interop with released Apple Network.framework peers).
     static let alpn = "glassact"
-    /// §3.9 — the sign-in connection's ALPN (same port as the control tunnel).
+    /// §3.9 — the sign-in connection's ALPN (same port as the session port).
     static let signInALPN = "glassact-signin"
     static let requestedDatagramFrameSize = 1400
 
@@ -96,17 +93,14 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
     /// terminal state every callback is released (breaking owner → transport
     /// → closure → owner cycles) and nothing fires again.
     static let establishTimeoutS = 10.0
-    /// QUIC idle timeout with keepalives every `keepAliveS` on both tunnels:
-    /// a dead peer, a dead path, or a half-open session (one tunnel lost)
-    /// fails within ~idleTimeout instead of lingering. A long timeout with
-    /// no keepalive would let a crashed host freeze the viewer for hours,
-    /// and a viewer that vanished mid-handshake would wedge the listener.
+    /// QUIC idle timeout with keepalives every `keepAliveS`: a dead peer, a
+    /// dead path, or a half-open legacy session fails within ~idleTimeout
+    /// instead of lingering.
     public static let idleTimeoutMS = 30_000
     static let keepAliveS = 5
 
-    /// Effective QUIC datagram frame size, read back from the flow metadata
-    /// (`usableDatagramFrameSize`) once ready; conservative until then.
-    /// Written on `queue`, read by the engine on its own queue every tick.
+    /// Effective QUIC datagram payload size, updated from the peer's negotiated
+    /// transport parameters once ready; conservative until then.
     public var maxDatagramSize: Int {
         maxDatagramSizeAtomic.load(ordering: .relaxed)
     }
@@ -119,64 +113,67 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
     /// `close(after:)` ended the control stream: nothing more goes on it.
     private var closing = false
 
-    // Control tunnel
-    private var controlGroup: NWConnectionGroup?
-    private var controlCandidates: [NWConnection] = [] // viewer: inbound streams awaiting first bytes
-    private var control: NWConnection?
+    // Primary QUIC connection (`glassact-2` carries everything; legacy `glassact` carries control + video).
+    private var controlConn: RustQUICConnection?
+    private var controlSocket: UDPSocket? // viewer-owned; server owns its listener socket
+    private var controlCleanup: (@Sendable () -> Void)?
+    private var controlConnConfirmed = false
+    private var controlStreamID: UInt64?
     private var controlReady = false
-    private var controlGroupReady = false
     private var pendingControl: [Data] = []
+    private var ignoredStreams: Set<UInt64> = []
+    private(set) var oneConnection = false
 
-    // Path RTT sampler (host): consecutive data-transfer reports on the
-    // control stream, collected every `rttSampleInterval`. The thin-link
-    // rig (VideoSendGateTests) shows the report's smoothed RTT tracks a
-    // bottleneck queue per ACK while PING-derived SRTT lags seconds.
-    private var rttReport: NWConnection.PendingDataTransferReport?
+    /// Negotiated ALPN once established (`queue` only; internal for tests).
+    var negotiatedALPN: String? { controlConn?.negotiatedALPN }
+    /// Negotiated TLS 1.3 key-exchange NamedGroup once established (`queue` only; internal for tests).
+    var negotiatedKeyExchangeGroup: UInt16 { controlConn?.negotiatedGroup ?? 0 }
+
+    // Path RTT updated on every ACK from `rust/quic`'s RFC 9002 recovery estimator.
     private let rttSmoothedUS = Atomic<UInt64>(0)
     private let rttMinUS = Atomic<UInt64>(0)
-    private static let rttSampleInterval: DispatchTimeInterval = .milliseconds(250)
 
     // Video stream (§3.7): opened lazily by the host on first sendVideo; the
     // viewer adopts the inbound stream whose first byte is the preamble.
-    private var video: NWConnection?
-    private var videoReady = false
-    private var pendingVideo: [Data] = []
-    private let videoBacklogLock = NSLock()
-    private var videoBacklogBytesLocked = 0
+    private var videoStreamID: UInt64?
+    /// `queue` only: set by `revokeMedia()` during local disconnect/revocation
+    /// grace so no further video or datagrams leave while a final control
+    /// close notice drains.
+    private var mediaRevoked = false
+    private let pendingAudio = DispatchSemaphore(value: 8)
+    private let pendingVideoBytesAtomic = Atomic<Int>(0)
+    private let streamUnsentVideoAtomic = Atomic<Int>(0)
 
-    // Datagram tunnel. Sends are paced by a token bucket on `queue`, at the
-    // rate the host engine sets (starting at `DatagramPacing.bytesPerSecond`).
-    // Released unpaced, a batch would leave in microseconds and the viewer's
-    // UDP receive buffer would keep only ~675 datagrams of it (83 % of a
-    // 4000-datagram burst lost on loopback); a synchronous blast would
-    // overflow NW's send path and starve the control stream.
-    // `contentProcessed` fires at stack handoff, not at the wire, so
-    // it bounds NW's backlog (the in-flight cap below) but cannot pace.
-    // Overflow of the (batch-sized) queue drops the oldest — correct by
-    // contract (INV-5: affected tiles re-qualify and re-encode).
-    private var datagramReceiveErrorStreak = 0
-    static let maxInflightDatagrams = 256
-    /// A full-screen batch the engine admits whole must queue whole: the
-    /// governor's 16 MB bucket plus admission slack is up to ~20 MB, ~18k
-    /// datagrams of ~1.15 KB. The engine stops encoding while the pacer is
-    /// backlogged, so beyond one batch the queue stays near empty.
-    static let maxQueuedDatagrams = 32_768
-    private var datagram: NWConnection?
+    // Legacy datagram tunnel (`glassact` fallback only; nil when `oneConnection == true`).
+    private var datagramConn: RustQUICConnection?
+    private var datagramSocket: UDPSocket?
+    private var datagramCleanup: (@Sendable () -> Void)?
     private var datagramReady = false
-    private var datagramInflight = 0
-    // Fixed ring (never grows, and a sent slot is released at once — a
-    // growing array would keep every consumed Data alive until it fully
-    // drained, which never happens under sustained load). Overflow drops the
-    // OLDEST queued datagram: by then its batch has likely timed out and its
-    // tiles are re-encoded fresh, so sending it late only duplicates work
-    // (INV-5).
+
+    // Sender-side datagram pacing ring (32,768 slots; overflow drops oldest per INV-5).
+    static let maxQueuedDatagrams = 32_768
     private var datagramRing = [Data?](repeating: nil, count: QUICTransport.maxQueuedDatagrams)
     private var datagramRingHead = 0
     private var datagramRingCount = 0
+    private let pendingDatagramBytesAtomic = Atomic<Int>(0)
     private let queuedDatagramBytesAtomic = Atomic<Int>(0)
-    public var queuedDatagramBytes: Int { queuedDatagramBytesAtomic.load(ordering: .relaxed) }
-    // Pacer: byte tokens, refilled from the monotonic clock; a one-shot
-    // timer wakes the pump when the bucket runs dry with datagrams queued.
+    private let dgramDrainedBytesAtomic = Atomic<Int>(0)
+    private var videoProcessedBytes = 0
+    private let videoDrainedBytesAtomic = Atomic<Int>(0)
+
+    public var queuedDatagramBytes: Int {
+        max(0, pendingDatagramBytesAtomic.load(ordering: .relaxed)
+            + queuedDatagramBytesAtomic.load(ordering: .relaxed))
+    }
+
+    /// Monotonic count of video bytes accepted and drained onto the wire (or discarded on close/revoke).
+    var videoDrainedBytes: Int { videoDrainedBytesAtomic.load(ordering: .relaxed) }
+    /// Monotonic count of datagram bytes sent onto the wire (or discarded on overflow/close/revoke).
+    var datagramDrainedBytes: Int { dgramDrainedBytesAtomic.load(ordering: .relaxed) }
+
+    /// Internal hook for `HostNetworkService` (#35): fired on `queue` whenever
+    /// outbound backlog or RTT updates after sending/flushing. Zero cost when nil.
+    var onStatsActivity: (() -> Void)?
     private var paceTokens = DatagramPacing.burstBytes
     private let paceRateAtomic = Atomic<Int>(DatagramPacing.bytesPerSecond)
     public var pacesDatagrams: Bool { true }
@@ -190,20 +187,13 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
     public private(set) var pacingDroppedDatagrams = 0
 
     private var announcedReady = false
-    /// Server pairing: remote host of the control tunnel (host role).
-    var remoteHost: NWEndpoint.Host?
-    /// Host side: the viewer's address as dialed from ("100.64.0.7",
-    /// "fe80::…"), for the approved-viewers list. Empty when unknown.
-    public var remoteAddress: String { Self.addressString(remoteHost) }
+    /// Server pairing: remote host string of the control connection (host role).
+    var remoteHostString: String = ""
+    /// Host side: viewer SPKI key ID from the control connection, for legacy two-tunnel pairing.
+    var pairingKey: String?
+    /// Host side: the viewer's address as dialed from ("100.64.0.7", "fe80::…").
+    public var remoteAddress: String { remoteHostString }
 
-    static func addressString(_ host: NWEndpoint.Host?) -> String {
-        switch host {
-        case let .name(name, _)?: name
-        case let .ipv4(a)?: "\(a)"
-        case let .ipv6(a)?: "\(a)"
-        default: ""
-        }
-    }
     /// Server bookkeeping hook (internal): fires once, after the terminal state.
     var onTeardown: ((QUICTransport) -> Void)?
     /// `queue` only.
@@ -214,21 +204,26 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
     public private(set) var lastFailReason = ""
     /// The peer ended the session on purpose: it closed the control stream
     /// cleanly (Disconnect, or quitting), rather than the connection failing
-    /// or timing out. The Host acts on a clean close at once and gives a
-    /// dropped connection a grace to come back.
+    /// or timing out.
     public private(set) var peerClosedCleanly = false
 
     // Viewer dial target
     private var dialHost: String = ""
     private var dialControlPort: UInt16 = 0
     private var dialDatagramPort: UInt16 = 0
+    /// Tests: dial the legacy datagram tunnel at another address than the control
+    /// tunnel (`dialHost`), forcing legacy two-tunnel ALPN `"glassact"`.
+    var dialDatagramHost: String?
+    /// Tests: force legacy two-tunnel ALPN `"glassact"` even when the peer supports `"glassact-2"`.
+    var forceLegacyTwoTunnel = false
+    /// Tests: disable hybrid post-quantum `X25519MLKEM768` to exercise classical `secp256r1` fallback.
+    var allowPostQuantum = true
     private var pinnedFingerprint: String = ""
     private var clientIdentity: SecIdentity?
     private let observedHost = ObservedFingerprint()
 
     /// The certificate fingerprint the host actually presented on this dial
-    /// (nil until its TLS handshake got that far) — recorded whether or not
-    /// it matched the pin, so a changed host key can be reported as such.
+    /// (nil until its TLS handshake got that far).
     public var observedHostFingerprint: String? { observedHost.value.withLock { $0 } }
 
     private final class ObservedFingerprint: Sendable {
@@ -236,10 +231,7 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
     }
 
     /// Host side: the certificate the viewer presented on the control
-    /// tunnel (mutual TLS) — its SHA-256 fingerprint and subject common name
-    /// — read from the established connection, so it names exactly this
-    /// session's peer. Nil until the control group is ready (`.ready` is
-    /// announced after it), or when the viewer sent no certificate.
+    /// connection (mutual TLS) — its SHA-256 SPKI fingerprint and subject CN.
     public var peerCertificate: PeerCertificate? { peer.withLock { $0 } }
     private let peer = Mutex<PeerCertificate?>(nil)
 
@@ -254,31 +246,11 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
         public var isAgent: Bool { commonName == "glassact-agent" }
     }
 
-    /// `queue`: the leaf certificate of an established QUIC connection (its
-    /// TLS 1.3 handshake lives in the QUIC metadata — the group exposes no
-    /// separate TLS layer).
-    static func peerCertificate(of metadata: NWProtocolMetadata?) -> PeerCertificate? {
-        guard let quic = metadata as? NWProtocolQUIC.Metadata else { return nil }
-        var leaf: SecCertificate?
-        sec_protocol_metadata_access_peer_certificate_chain(quic.securityProtocolMetadata) { cert in
-            if leaf == nil { leaf = sec_certificate_copy_ref(cert).takeRetainedValue() }
-        }
-        guard let leaf else { return nil }
-        var cn: CFString?
-        SecCertificateCopyCommonName(leaf, &cn)
-        return PeerCertificate(fingerprint: QUICIdentity.fingerprint(of: leaf), commonName: (cn as String?) ?? "")
-    }
-
     // MARK: - Construction
 
-    /// Viewer side: dial `host:port` (control) and `host:datagramPort`
-    /// (datagram flow, defaults to `port + 1`), pinning the host's certificate
-    /// fingerprint on both tunnels. Set callbacks, then `start()`.
-    /// `fingerprint` pins the host's certificate; empty means trust on first
-    /// use (accept whatever the host presents — the caller records
-    /// `observedHostFingerprint` once the session proves out).
-    /// `identity` is the viewer's own certificate, presented on both tunnels
-    /// (mutual TLS) — a host that authorizes viewers refuses dials without it.
+    /// Viewer side: dial `host:port` offering `glassact-2` (one connection) with
+    /// automatic fallback to legacy `glassact` + `datagramPort` (`port + 1`),
+    /// pinning the host's certificate fingerprint. Set callbacks, then `start()`.
     public static func connect(
         host: String, port: UInt16, fingerprint: String,
         datagramPort: UInt16? = nil, identity: SecIdentity? = nil,
@@ -298,46 +270,59 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
         self.queue = queue
     }
 
-    /// Host side (called by QUICServer): adopt the accepted control tunnel,
-    /// which the server has already started and seen become ready (it
-    /// classifies tunnels by ALPN once their handshake completes).
-    func attachControlGroup(_ group: NWConnectionGroup) {
-        controlGroup = group
+    /// Host side (called by QUICServer): adopt the established control connection.
+    func attachControl(_ conn: RustQUICConnection, oneConnection: Bool, cleanup: @escaping @Sendable () -> Void) {
+        self.controlConn = conn
+        self.oneConnection = oneConnection
+        self.controlCleanup = cleanup
+        // Populate peerCertificate immediately so callers reading it right
+        // after `onTransport` (e.g., warm-capture engine creation before
+        // `start()`) never observe a transient nil.
+        self.peer.withLock { $0 = conn.peerCertificate }
     }
 
-    /// Host side (server, `queue`): an establishing session hands its
-    /// datagram flow to the newer dial replacing it — the flow may belong to
-    /// that newer dial (it can complete its handshake first). Newest-wins
-    /// attachment corrects a stale one.
-    func takeDatagramForHandoff() -> NWConnection? {
-        guard !announcedReady, let flow = datagram else { return nil }
-        datagram = nil
+    /// Host side (server, `queue`): an establishing legacy session hands its
+    /// datagram tunnel to a newer dial replacing it from the same host.
+    func takeDatagramForHandoff() -> (RustQUICConnection, @Sendable () -> Void)? {
+        guard !announcedReady, !oneConnection, let conn = datagramConn, let cleanup = datagramCleanup else {
+            return nil
+        }
+        datagramConn = nil
+        datagramCleanup = nil
         datagramReady = false
-        flow.stateUpdateHandler = nil // its later cancel must not fail us
-        return flow
+        conn.onClosed = nil
+        conn.onDatagram = nil
+        conn.onAfterStep = nil
+        return (conn, cleanup)
     }
 
-    /// Host side (called by QUICServer): adopt the accepted datagram tunnel.
-    /// Before establishment the newest flow wins: a flow left over from an
-    /// abandoned dial attempt must not hold the slot against the live one.
-    func attachDatagram(_ connection: NWConnection) {
+    /// Host side (called by QUICServer): adopt an established legacy datagram tunnel.
+    func attachDatagram(_ conn: RustQUICConnection, cleanup: @escaping @Sendable () -> Void) {
         queue.async { [self] in
-            guard !finished else {
-                connection.cancel()
+            guard !finished, !oneConnection else {
+                conn.closeAndFlush(app: true, error: 0)
+                conn.invalidate()
+                cleanup()
                 return
             }
-            if let existing = datagram {
-                guard !announcedReady, existing !== connection else {
-                    connection.cancel()
+            if let existing = datagramConn {
+                guard !announcedReady, existing !== conn else {
+                    conn.closeAndFlush(app: true, error: 0)
+                    conn.invalidate()
+                    cleanup()
                     return
                 }
-                existing.stateUpdateHandler = nil // its cancel must not fail us
-                existing.cancel()
+                existing.onClosed = nil
+                existing.closeAndFlush(app: true, error: 0)
+                existing.invalidate()
+                datagramCleanup?()
+                datagramCleanup = nil
                 datagramReady = false
             }
-            datagram = connection
+            datagramConn = conn
+            datagramCleanup = cleanup
             if started {
-                configureDatagram(connection)
+                configureHostDatagram(conn)
             }
         }
     }
@@ -352,9 +337,6 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
             case .viewer:
                 startViewer()
             }
-            // Both tunnels must come up together. A missing datagram tunnel
-            // (port + 1 blocked or not forwarded) or a peer that vanishes
-            // mid-handshake otherwise leaves the session half-built forever.
             queue.asyncAfter(deadline: .now() + Self.establishTimeoutS) { [weak self] in
                 guard let self, !self.finished, !self.announcedReady else { return }
                 self.fail("not established within \(Int(Self.establishTimeoutS)) s")
@@ -362,10 +344,7 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
         }
     }
 
-    /// Local teardown. Emits `.cancelled` exactly once (unless the session
-    /// already ended), like every other end of the session — owners must
-    /// tell their own stale transports apart (identity check), not rely on
-    /// silence.
+    /// Local teardown. Emits `.cancelled` exactly once (unless already ended).
     public func cancel() {
         queue.async { [self] in
             if lastFailReason.isEmpty { lastFailReason = "cancelled locally" }
@@ -373,18 +352,19 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
         }
     }
 
-    /// Graceful local end: `last` goes out as the control stream's final
-    /// bytes, then the stream ends, and the peer gets `grace` to hang up
-    /// before the connection is torn down here — cancelling at once could
-    /// discard `last` before QUIC sent it. Ends like `cancel()`.
+    /// Graceful local end: `last` goes out as the control stream's final bytes,
+    /// then the stream ends (FIN), giving the peer `grace` to hang up cleanly.
     public func close(after last: Data, grace: TimeInterval = 1) {
         queue.async { [self] in
             guard !finished, !closing else { return }
-            guard controlReady, let control else { return cancel() }
+            guard controlReady, let ctlID = controlStreamID, let conn = controlConn else { return cancel() }
             closing = true
             if lastFailReason.isEmpty { lastFailReason = "closed locally" }
-            control.send(content: last, contentContext: .finalMessage, isComplete: true,
-                         completion: .contentProcessed { _ in })
+            if !last.isEmpty {
+                conn.writeStream(ctlID, data: last)
+            }
+            conn.finishStream(ctlID)
+            conn.flush()
             // Strong: the owner may drop this transport now; it lives out the grace.
             queue.asyncAfter(deadline: .now() + grace) { [self] in teardown(.cancelled) }
         }
@@ -395,99 +375,102 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
     public func sendControl(_ data: Data) {
         queue.async { [self] in
             guard !finished, !closing else { return }
-            if controlReady, let control {
-                control.send(content: data, completion: .contentProcessed { [weak self] error in
-                    // The reliable stream failing is the session failing.
-                    if let error { self?.fail("control send error: \(error)") }
-                })
-                quicDebug("\(role) control send \(data.count) B")
+            let redacted = data.first == 0x67
+            if controlReady, let ctlID = controlStreamID, let conn = controlConn {
+                conn.writeStream(ctlID, data: data)
+                conn.flush()
+                quicDebug(redacted ? "\(role) control send <redacted>" : "\(role) control send \(data.count) B")
             } else {
-                pendingControl.append(data) // flushed once the stream exists
-                quicDebug("\(role) control send \(data.count) B -> pending (stream not ready)")
+                pendingControl.append(data)
+                quicDebug(redacted ? "\(role) control send <redacted> -> pending (stream not ready)"
+                                   : "\(role) control send \(data.count) B -> pending (stream not ready)")
             }
         }
     }
 
-    /// Bytes handed to the video stream but not yet accepted by the network
-    /// (send completions outstanding + pre-ready buffer). Thread-safe — the
-    /// engine polls this from its own queue as the newest-wins pacing gate.
+    /// Bytes handed to the video stream but not yet sent onto the wire
+    /// (queued before dispatch + unsent/retransmit bytes waiting on QUIC's
+    /// congestion window). Excludes bytes already in flight awaiting peer ACK
+    /// so `VideoRateController` does not mistake propagation BDP for backlog.
     public var videoBacklogBytes: Int {
-        videoBacklogLock.lock()
-        defer { videoBacklogLock.unlock() }
-        return videoBacklogBytesLocked
+        max(0, pendingVideoBytesAtomic.load(ordering: .relaxed)
+            + streamUnsentVideoAtomic.load(ordering: .relaxed))
     }
 
-    private func addVideoBacklog(_ delta: Int) {
-        videoBacklogLock.lock()
-        videoBacklogBytesLocked += delta
-        videoBacklogLock.unlock()
+    /// Stops accepting or pacing new media (datagrams and video), drops queued
+    /// datagrams, and resets the video stream while leaving the control stream
+    /// open so a final close notice can drain before `cancel()`.
+    public func revokeMedia() {
+        queue.async { [self] in
+            guard !finished else { return }
+            mediaRevoked = true
+            activeDatagramConn?.discardAudio()
+            var revokedDgramBytes = 0
+            for i in 0..<datagramRingCount {
+                if let dropped = datagramRing[(datagramRingHead + i) % Self.maxQueuedDatagrams] {
+                    revokedDgramBytes += dropped.count
+                }
+                datagramRing[(datagramRingHead + i) % Self.maxQueuedDatagrams] = nil
+            }
+            if revokedDgramBytes > 0 {
+                dgramDrainedBytesAtomic.add(revokedDgramBytes, ordering: .relaxed)
+            }
+            datagramRingHead = 0
+            datagramRingCount = 0
+            queuedDatagramBytesAtomic.store(0, ordering: .relaxed)
+            paceTimer?.cancel()
+            paceTimer = nil
+            if role == .host, let conn = controlConn, let vidID = videoStreamID {
+                videoStreamID = nil
+                streamUnsentVideoAtomic.store(0, ordering: .relaxed)
+                videoDrainedBytesAtomic.store(videoProcessedBytes, ordering: .relaxed)
+                conn.resetStream(vidID, error: 1)
+                conn.flush()
+            }
+            onStatsActivity?()
+        }
     }
 
     public func sendVideo(_ data: Data) {
-        addVideoBacklog(data.count)
+        pendingVideoBytesAtomic.add(data.count, ordering: .relaxed)
         queue.async { [self] in
-            guard !finished, role == .host else {
-                addVideoBacklog(-data.count)
+            videoProcessedBytes += data.count
+            guard !finished, !mediaRevoked, role == .host, let conn = controlConn else {
+                pendingVideoBytesAtomic.subtract(data.count, ordering: .relaxed)
+                videoDrainedBytesAtomic.store(videoProcessedBytes, ordering: .relaxed)
+                onStatsActivity?()
                 return
             }
-            if video == nil {
-                openHostVideoStream()
-            }
-            if videoReady, let video {
-                transmitVideo(video, data)
-            } else {
-                pendingVideo.append(data)
-            }
-        }
-    }
-
-    /// `queue` only.
-    private func transmitVideo(_ stream: NWConnection, _ data: Data) {
-        stream.send(content: data, completion: .contentProcessed { [weak self] error in
-            self?.addVideoBacklog(-data.count)
-            if let error { quicDebug("video send error: \(error)") }
-        })
-    }
-
-    /// `queue` only. Host: extract a second stream from the control group and
-    /// tag it with the video preamble.
-    private func openHostVideoStream() {
-        guard video == nil, let group = controlGroup else { return }
-        guard let stream = group.extract() else {
-            quicDebug("host: video stream extract failed")
-            return // video is optional — the session survives without it
-        }
-        video = stream
-        stream.stateUpdateHandler = { [weak self] state in
-            guard let self else { return }
-            quicDebug("host video stream: \(state)")
-            switch state {
-            case .ready:
-                stream.send(content: Data([Self.videoPreamble]),
-                            completion: .contentProcessed { _ in })
-                self.videoReady = true
-                let backlog = self.pendingVideo
-                self.pendingVideo.removeAll()
-                for data in backlog {
-                    self.transmitVideo(stream, data)
+            if videoStreamID == nil {
+                // Bidirectional so older Apple NWConnectionGroup viewers (which advertise
+                // 0 unidirectional streams) accept the stream too.
+                guard let vidID = conn.openStream(bidi: true, controlPriority: false) else {
+                    pendingVideoBytesAtomic.subtract(data.count, ordering: .relaxed)
+                    videoDrainedBytesAtomic.store(videoProcessedBytes, ordering: .relaxed)
+                    quicDebug("host: video stream open failed")
+                    onStatsActivity?()
+                    return
                 }
-            case .failed, .cancelled:
-                // Video-stream loss degrades, it does not end the session:
-                // the next sendVideo opens a fresh stream (the viewer adopts
-                // the newest preamble stream) and the engine is told so it
-                // restarts its region cleanly.
-                guard self.video === stream else { return }
-                self.videoReady = false
-                self.video = nil
-                stream.cancel() // a failed NWConnection still holds resources
-                for data in self.pendingVideo { self.addVideoBacklog(-data.count) }
-                self.pendingVideo.removeAll()
-                if !self.finished { self.onVideoReset() }
-            default:
-                break
+                videoStreamID = vidID
+                conn.writeStream(vidID, data: Data([Self.videoPreamble]))
+            }
+            if let vidID = videoStreamID {
+                conn.writeStream(vidID, data: data)
+                conn.flush()
+                // Update unsent BEFORE clearing pending so a concurrent reader never
+                // sees a transient zero dip when bytes remain queued behind cwnd.
+                let unsent = Int(conn.streamUnsent(vidID))
+                streamUnsentVideoAtomic.store(unsent, ordering: .relaxed)
+                let drained = max(videoDrainedBytesAtomic.load(ordering: .relaxed), max(0, videoProcessedBytes - unsent))
+                videoDrainedBytesAtomic.store(drained, ordering: .relaxed)
+                pendingVideoBytesAtomic.subtract(data.count, ordering: .relaxed)
+                onStatsActivity?()
+            } else {
+                pendingVideoBytesAtomic.subtract(data.count, ordering: .relaxed)
+                videoDrainedBytesAtomic.store(videoProcessedBytes, ordering: .relaxed)
+                onStatsActivity?()
             }
         }
-        stream.start(queue: queue)
     }
 
     public var transportRTT: (smoothedUS: UInt64, minUS: UInt64)? {
@@ -496,93 +479,103 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
         return (smoothed, rttMinUS.load(ordering: .relaxed))
     }
 
-    /// `queue` only. Collects the running report and starts the next, until
-    /// teardown or the stream is replaced.
-    private func sampleTransportRTT(_ stream: NWConnection) {
-        guard !finished, control === stream else { return }
-        if let pending = rttReport {
-            pending.collect(queue: queue) { [weak self] report in
-                let path = report.aggregatePathReport
-                guard let self, path.transportSmoothedRTT > 0 else { return }
-                self.rttSmoothedUS.store(UInt64(path.transportSmoothedRTT * 1_000_000), ordering: .relaxed)
-                self.rttMinUS.store(UInt64(path.transportMinimumRTT * 1_000_000), ordering: .relaxed)
-            }
-        }
-        rttReport = stream.startDataTransferReport()
-        queue.asyncAfter(deadline: .now() + Self.rttSampleInterval) { [weak self] in
-            self?.sampleTransportRTT(stream)
-        }
-    }
-
-    /// Tests only: kill the host's video stream as a network failure would.
+    /// Tests only: reset the host's video stream as a mid-session stream failure would.
     func testKillVideoStream() {
-        queue.async { [self] in video?.cancel() }
+        queue.async { [self] in
+            guard !finished, let conn = controlConn, let vidID = videoStreamID else { return }
+            videoStreamID = nil
+            streamUnsentVideoAtomic.store(0, ordering: .relaxed)
+            conn.resetStream(vidID, error: 1)
+            conn.flush()
+            onVideoReset()
+        }
     }
 
-    /// `queue` only. Viewer: pump an adopted video stream.
-    private func receiveVideo(_ connection: NWConnection) {
-        connection.receive(minimumIncompleteLength: 1, maximumLength: 1 << 20) { [weak self] data, _, isComplete, error in
-            guard let self, !self.finished else { return }
-            if let data, !data.isEmpty {
-                self.onVideo(data)
-            }
-            if error != nil || isComplete {
-                quicDebug("viewer video stream ended")
-                // Degraded, not fatal. Drop it so the host's replacement
-                // stream is adopted, and discard any partial TLV.
-                if self.video === connection {
-                    self.video = nil
-                    self.videoReady = false
-                    connection.cancel()
-                    self.onVideoReset()
-                }
-                return
-            }
-            self.receiveVideo(connection)
+    public func sendAudioDatagram(_ data: Data) {
+        sendAudioDatagram(data, createdUS: MonotonicClock.nowUS)
+    }
+
+    /// Bypass the tile pacer and its backlog counters. The QUIC scheduler
+    /// applies the congestion window and a 20 ms age limit, including IPC.
+    func sendAudioDatagram(_ data: Data, createdUS: UInt64) {
+        guard data.count <= AudioDatagram.maximumSize, pendingAudio.wait(timeout: .now()) == .success else { return }
+        queue.async { [self] in
+            defer { pendingAudio.signal() }
+            let now = MonotonicClock.nowUS
+            guard !finished, !mediaRevoked, role == .host, datagramReady, let conn = activeDatagramConn,
+                  createdUS <= now, now - createdUS < 20_000,
+                  conn.sendAudioDatagram(data, createdUS: createdUS) else { return }
+            conn.flush(nowUS: now)
         }
     }
 
     public func sendDatagram(_ data: Data) {
+        pendingDatagramBytesAtomic.add(data.count, ordering: .relaxed)
         queue.async { [self] in
-            enqueueDatagram(data)
-            pumpDatagrams()
+            let dropped = enqueueDatagram(data)
+            pendingDatagramBytesAtomic.subtract(data.count, ordering: .relaxed)
+            if !pumpDatagrams() && dropped {
+                onStatsActivity?()
+            }
         }
     }
 
-    /// One hop onto the transport queue for a whole batch (a 5K cold-start
-    /// batch is ~12k datagrams — one `queue.async` each would be that many
-    /// dispatches on the engine's queue); the pacer releases it.
+    /// One hop onto the transport queue for a whole batch; the pacer + QUIC
+    /// congestion window release it without overflowing UDP receive buffers.
     public func sendDatagrams(_ batch: [Data]) {
         guard !batch.isEmpty else { return }
+        var totalBytes = 0
+        for data in batch { totalBytes += data.count }
+        let batchBytes = totalBytes
+        pendingDatagramBytesAtomic.add(batchBytes, ordering: .relaxed)
         queue.async { [self] in
-            for data in batch { enqueueDatagram(data) }
-            pumpDatagrams()
+            var dropped = false
+            for data in batch {
+                if enqueueDatagram(data) { dropped = true }
+            }
+            pendingDatagramBytesAtomic.subtract(batchBytes, ordering: .relaxed)
+            if !pumpDatagrams() && dropped {
+                onStatsActivity?()
+            }
         }
     }
 
     /// `queue` only.
-    private func enqueueDatagram(_ data: Data) {
-        // Before the flow is ready, dropping is correct — datagrams are
-        // unreliable by contract (INV-5) and content re-qualifies via ACKs.
-        guard !finished, datagramReady, datagram != nil else { return }
-        if datagramRingCount == Self.maxQueuedDatagrams { // full: drop the oldest
+    private var activeDatagramConn: RustQUICConnection? {
+        oneConnection ? controlConn : datagramConn
+    }
+
+    /// `queue` only. Returns true if bytes were immediately counted as drained
+    /// (dropped on closed/revoked/unready state or ring overflow).
+    @discardableResult
+    private func enqueueDatagram(_ data: Data) -> Bool {
+        guard !finished, !mediaRevoked, datagramReady, activeDatagramConn != nil else {
+            dgramDrainedBytesAtomic.add(data.count, ordering: .relaxed)
+            return true
+        }
+        var droppedOldest = false
+        if datagramRingCount == Self.maxQueuedDatagrams { // full: drop the oldest (INV-5)
             let dropped = datagramRing[datagramRingHead]!
             datagramRing[datagramRingHead] = nil
             datagramRingHead = (datagramRingHead + 1) % Self.maxQueuedDatagrams
             datagramRingCount -= 1
             queuedDatagramBytesAtomic.subtract(dropped.count, ordering: .relaxed)
+            dgramDrainedBytesAtomic.add(dropped.count, ordering: .relaxed)
             pacingDroppedDatagrams += 1
+            droppedOldest = true
         }
         datagramRing[(datagramRingHead + datagramRingCount) % Self.maxQueuedDatagrams] = data
         datagramRingCount += 1
         queuedDatagramBytesAtomic.add(data.count, ordering: .relaxed)
+        return droppedOldest
     }
 
-    /// Releases queued datagrams as far as the token bucket and the
-    /// in-flight cap allow; if tokens ran out first, arms the timer for the
-    /// moment the deficit refills. `queue` only.
-    private func pumpDatagrams() {
-        guard !finished, datagramRingCount > 0, let datagram else { return }
+    /// Releases queued datagrams as far as the token bucket and QUIC congestion
+    /// window room (above the control-stream reserve) allow. `queue` only.
+    /// Returns true if `onStatsActivity` was already triggered.
+    @discardableResult
+    private func pumpDatagrams() -> Bool {
+        guard !finished, !mediaRevoked, datagramRingCount > 0, let dgConn = activeDatagramConn else { return false }
         let now = DispatchTime.now().uptimeNanoseconds
         if paceRefillNS != 0 {
             let elapsed = min(now &- paceRefillNS, 1_000_000_000)
@@ -590,23 +583,32 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
             paceTokens = min(paceTokens + Int(elapsed) * rate / 1_000_000_000, DatagramPacing.burstBytes)
         }
         paceRefillNS = now
-        guard paceTokens > 0, datagramInflight < Self.maxInflightDatagrams else {
+        guard paceTokens > 0 else {
             armPaceTimer()
-            return
+            return false
         }
-        datagram.batch {
-            while paceTokens > 0, datagramInflight < Self.maxInflightDatagrams, datagramRingCount > 0 {
-                let next = datagramRing[datagramRingHead]!
-                datagramRing[datagramRingHead] = nil
-                datagramRingHead = (datagramRingHead + 1) % Self.maxQueuedDatagrams
-                datagramRingCount -= 1
-                queuedDatagramBytesAtomic.subtract(next.count, ordering: .relaxed)
-                paceTokens -= next.count // may dip below zero by one datagram
-                transmitDatagram(next)
-            }
+        var sentAny = false
+        let nowUS = now / 1_000
+        while paceTokens > 0, datagramRingCount > 0, dgConn.datagramRoom > 0 {
+            let next = datagramRing[datagramRingHead]!
+            datagramRing[datagramRingHead] = nil
+            datagramRingHead = (datagramRingHead + 1) % Self.maxQueuedDatagrams
+            datagramRingCount -= 1
+            queuedDatagramBytesAtomic.subtract(next.count, ordering: .relaxed)
+            dgramDrainedBytesAtomic.add(next.count, ordering: .relaxed)
+            paceTokens -= next.count // may dip below zero by one datagram
+            _ = dgConn.sendDatagram(next, nowUS: nowUS)
+            sentAny = true
         }
-        if datagramRingCount > 0 && paceTokens <= 0 { armPaceTimer() }
-        // (Blocked on the in-flight cap instead: a completion re-pumps.)
+        if sentAny {
+            dgConn.flush(nowUS: nowUS)
+            onStatsActivity?()
+        }
+        if datagramRingCount > 0 && paceTokens <= 0 {
+            armPaceTimer()
+        }
+        // (If stopped on `datagramRoom == 0`, incoming ACKs / PTO fire `onAfterStep` and re-pump.)
+        return sentAny
     }
 
     /// `queue` only.
@@ -626,213 +628,351 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
             timer.resume()
             paceTimer = timer
         }
-        // Wait until the deficit refills plus one typical datagram, at least
-        // 1 ms (timer granularity; 1 ms at 50 MB/s is ~43 datagrams).
         let deficit = 1 - paceTokens + 1200
         let waitNS = max(1_000_000, deficit * 1_000_000_000 / paceRateAtomic.load(ordering: .relaxed))
         paceTimerArmed = true
         timer.schedule(deadline: .now() + .nanoseconds(waitNS), leeway: .microseconds(250))
     }
 
-    /// `queue` only.
-    private func transmitDatagram(_ data: Data) {
-        guard !finished, let datagram else { return }
-        datagramInflight += 1
-        datagram.send(content: data, completion: .contentProcessed { [weak self] _ in
-            guard let self, !self.finished else { return } // completion fires on `queue`
-            self.datagramInflight -= 1
-            if self.datagramRingCount > 0 && !self.paceTimerArmed { self.pumpDatagrams() }
-        })
-    }
-
     // MARK: - Host
 
     private func startHost() {
-        guard let group = controlGroup else {
-            fail("host: no control group")
+        guard let conn = controlConn else {
+            fail("host: no control connection")
             return
         }
-        group.stateUpdateHandler = { [weak self] state in
-            guard let self else { return }
-            quicDebug("host control group: \(state)")
-            switch state {
-            case .ready:
-                self.hostControlGroupReady(group)
-            case .failed, .cancelled:
-                self.fail("control group state \(state)")
-            default:
-                self.onState(.connecting)
-            }
-        }
-        group.newConnectionHandler = { connection in
-            quicDebug("host control group: unexpected inbound stream")
-            connection.cancel() // the host owns the control and video streams
-        }
-        // The server started the group to read its ALPN; it is ready by now
-        // (and a group's state handler doesn't replay a state it has passed).
-        hostControlGroupReady(group)
-        if let datagram {
-            configureDatagram(datagram)
-        }
-    }
-
-    /// `queue` only. Idempotent.
-    private func hostControlGroupReady(_ group: NWConnectionGroup) {
-        guard !controlGroupReady, !finished else { return }
-        controlGroupReady = true
-        let peer = Self.peerCertificate(of: group.metadata(definition: NWProtocolQUIC.definition))
-        self.peer.withLock { $0 = peer }
-        enableKeepAlive(group.metadata(definition: NWProtocolQUIC.definition))
-        openHostControlStream()
-    }
-
-    private func openHostControlStream() {
-        guard control == nil, let group = controlGroup else { return }
-        guard let stream = group.extract() else {
-            quicDebug("host: control stream extract failed")
-            fail("host: control stream extract failed")
+        if conn.isClosed {
+            fail("host: control connection closed before start")
             return
         }
-        control = stream
-        stream.stateUpdateHandler = { [weak self] state in
-            guard let self else { return }
-            quicDebug("host control stream: \(state)")
-            switch state {
-            case .ready:
-                self.controlReady = true
-                self.flushPendingControl()
-                self.receiveControl(stream)
-                self.announceReadyIfComplete()
-                self.sampleTransportRTT(stream)
-            case .failed, .cancelled:
-                self.fail("control stream state \(state)")
-            default:
-                break
+        self.peer.withLock { $0 = conn.peerCertificate }
+        conn.enableKeepAlive()
+        controlConnConfirmed = true
+
+        guard let ctlID = conn.openStream(bidi: true, controlPriority: true) else {
+            fail("host: control stream open failed")
+            return
+        }
+        controlStreamID = ctlID
+        conn.scrubReadStreamID = ctlID
+        controlReady = true
+
+        conn.onStreamData = { [weak self] streamID, data in
+            guard let self, !self.finished else { return }
+            if streamID == self.controlStreamID {
+                self.onControl(data)
             }
         }
-        stream.start(queue: queue)
+        conn.onStreamFinished = { [weak self] streamID, wasReset in
+            guard let self, !self.finished else { return }
+            if streamID == self.controlStreamID {
+                if !wasReset { self.peerClosedCleanly = true }
+                self.fail("control stream ended (reset=\(wasReset))")
+            } else if streamID == self.videoStreamID {
+                self.videoStreamID = nil
+                self.streamUnsentVideoAtomic.store(0, ordering: .relaxed)
+                self.onVideoReset()
+            }
+        }
+        conn.onClosed = { [weak self] info, reason in
+            self?.fail("control connection closed (kind=\(info.kind) err=\(info.error) \(reason))")
+        }
+        conn.onAfterStep = { [weak self] in
+            self?.refreshAfterStep()
+        }
+
+        if oneConnection {
+            conn.onDatagram = { [weak self] data in
+                guard let self, !self.finished else { return }
+                self.onDatagram(data)
+            }
+            let maxDg = conn.maxDatagramPayload
+            if maxDg > 0 {
+                maxDatagramSizeAtomic.store(maxDg, ordering: .relaxed)
+            }
+            datagramReady = true
+        } else if let dgConn = datagramConn {
+            configureHostDatagram(dgConn)
+        }
+
+        flushPendingControl()
+        conn.drainPendingAppEvents()
+        conn.flush()
+        refreshAfterStep()
+        announceReadyIfComplete()
+    }
+
+    private func configureHostDatagram(_ conn: RustQUICConnection) {
+        guard !finished, datagramConn === conn else { return }
+        if conn.isClosed {
+            fail("host: datagram connection already closed")
+            return
+        }
+        conn.enableKeepAlive()
+        conn.onDatagram = { [weak self] data in
+            guard let self, !self.finished else { return }
+            self.onDatagram(data)
+        }
+        conn.onClosed = { [weak self] info, reason in
+            guard let self, self.datagramConn === conn else { return }
+            self.fail("datagram connection closed (kind=\(info.kind) err=\(info.error) \(reason))")
+        }
+        conn.onAfterStep = { [weak self] in
+            guard let self, !self.finished else { return }
+            if self.datagramRingCount > 0 && !self.paceTimerArmed {
+                self.pumpDatagrams()
+            }
+        }
+        let maxDg = conn.maxDatagramPayload
+        if maxDg > 0 {
+            maxDatagramSizeAtomic.store(maxDg, ordering: .relaxed)
+        }
+        datagramReady = true
+        conn.drainPendingAppEvents()
+        announceReadyIfComplete()
     }
 
     // MARK: - Viewer
 
     private func startViewer() {
-        let controlOptions = Self.tunnelOptions(datagram: false)
-        pinFingerprint(on: controlOptions)
-        let endpoint = NWEndpoint.hostPort(host: NWEndpoint.Host(dialHost),
-                                           port: NWEndpoint.Port(rawValue: dialControlPort) ?? 4433)
-        let group = NWConnectionGroup(with: NWMultiplexGroup(to: endpoint),
-                                      using: NWParameters(quic: controlOptions))
-        controlGroup = group
-        group.stateUpdateHandler = { [weak self] state in
-            guard let self else { return }
-            quicDebug("viewer control group: \(state)")
-            switch state {
-            case .ready:
-                self.controlGroupReady = true
-                self.enableKeepAlive(group.metadata(definition: NWProtocolQUIC.definition))
-                self.announceReadyIfComplete()
-            case .failed, .cancelled:
-                self.fail("viewer control connection state \(state)")
-            default:
-                self.onState(.connecting)
-            }
-        }
-        group.newConnectionHandler = { [weak self] connection in
-            guard let self else { return }
-            self.queue.async { self.adoptControlCandidate(connection) }
-        }
-        group.start(queue: queue)
-
-        let datagramOptions = Self.tunnelOptions(datagram: true)
-        pinFingerprint(on: datagramOptions)
-        let datagramEndpoint = NWEndpoint.hostPort(host: NWEndpoint.Host(dialHost),
-                                                   port: NWEndpoint.Port(rawValue: dialDatagramPort) ?? 4434)
-        let flow = NWConnection(to: datagramEndpoint, using: NWParameters(quic: datagramOptions))
-        datagram = flow
-        configureDatagram(flow)
-    }
-
-    /// The host opens the control and video streams; both surface here as
-    /// anonymous inbound connections. Streams that never deliver bytes
-    /// (tunnel artifacts) are left idle; the first data byte demuxes — the
-    /// video preamble adopts the video stream, anything else promotes THE
-    /// control stream (HELLO's TLV type 0x01 can never collide with 0x56).
-    private func adoptControlCandidate(_ connection: NWConnection) {
-        quicDebug("viewer: inbound stream candidate")
-        controlCandidates.append(connection)
-        connection.stateUpdateHandler = { [weak self] state in
-            guard let self else { return }
-            quicDebug("viewer stream candidate: \(state)")
-            if case .ready = state {
-                self.receiveCandidateFirstData(connection)
-            }
-        }
-        connection.start(queue: queue)
-    }
-
-    /// `queue` only. First delivery decides the stream's identity.
-    private func receiveCandidateFirstData(_ connection: NWConnection) {
-        connection.receive(minimumIncompleteLength: 1, maximumLength: 1 << 16) { [weak self] data, _, isComplete, error in
+        onState(.connecting)
+        let host = dialHost
+        let port = dialControlPort
+        UDPAddress.resolve(host: host, port: port, queue: queue) { [weak self] address in
             guard let self, !self.finished else { return }
-            if let data, !data.isEmpty {
-                if data[data.startIndex] == Self.videoPreamble, connection !== self.control {
-                    quicDebug("viewer: adopted video stream")
-                    // The host only opens a new video stream after its old one
-                    // failed — the newest always wins, and the old one's
-                    // partial TLV (if any) must not prefix the new bytes.
-                    if let old = self.video, old !== connection {
-                        old.cancel()
-                        self.onVideoReset()
-                    }
-                    self.video = connection
-                    self.videoReady = true
-                    let rest = data.dropFirst()
-                    if !rest.isEmpty { self.onVideo(Data(rest)) }
-                    self.receiveVideo(connection)
-                    return
-                }
-                if self.control == nil {
-                    self.control = connection
-                    self.controlReady = true
-                    self.flushPendingControl()
-                }
-                if connection === self.control {
-                    self.onControl(data)
-                    self.receiveControl(connection)
-                    return
-                }
-                // A third data-bearing stream: ignore its payload, keep draining.
+            guard let address else {
+                self.fail("failed to resolve \(host):\(port)")
+                return
             }
-            if error != nil || isComplete { return }
-            self.receiveCandidateFirstData(connection)
+            self.dialViewerControl(to: address)
+        }
+    }
+
+    private func dialViewerControl(to address: UDPAddress) {
+        let socket: UDPSocket
+        do {
+            socket = try UDPSocket.dial(to: address, queue: queue)
+        } catch {
+            fail("viewer control socket failed: \(error)")
+            return
+        }
+        let expected = pinnedFingerprint
+        let observed = observedHost
+        let useLegacyOnly = forceLegacyTwoTunnel || dialDatagramHost != nil
+        let alpns = useLegacyOnly ? [Self.alpn] : [Self.oneConnALPN, Self.alpn]
+        let sni = UDPAddress.parseLiteral(host: dialHost, port: 0) == nil ? dialHost : nil
+
+        guard let conn = RustQUICConnection.makeClient(
+            alpns: alpns,
+            identity: clientIdentity,
+            serverName: sni,
+            allowPostQuantum: allowPostQuantum,
+            peerAddress: address,
+            queue: queue,
+            socket: socket,
+            verifyPeer: { keyID, _, _ in
+                observed.value.withLock { $0 = keyID }
+                return expected.isEmpty || keyID == expected
+            }
+        ) else {
+            socket.cancel()
+            fail("viewer QUIC client init failed (AES hardware required)")
+            return
+        }
+        controlSocket = socket
+        controlConn = conn
+
+        conn.onEstablished = { [weak self] in
+            guard let self, !self.finished else { return }
+            let alpn = conn.negotiatedALPN
+            quicDebug("viewer control established, alpn=\(alpn ?? "none") kex=\(RustQUICConnection.groupName(conn.negotiatedGroup))")
+            if alpn == Self.oneConnALPN {
+                self.oneConnection = true
+                let maxDg = conn.maxDatagramPayload
+                if maxDg > 0 {
+                    self.maxDatagramSizeAtomic.store(maxDg, ordering: .relaxed)
+                }
+                conn.onDatagram = { [weak self] data in
+                    guard let self, !self.finished else { return }
+                    self.onDatagram(data)
+                }
+            } else {
+                self.oneConnection = false
+                self.startViewerLegacyDatagram()
+            }
+        }
+        conn.onConfirmed = { [weak self] in
+            guard let self, !self.finished else { return }
+            self.controlConnConfirmed = true
+            conn.enableKeepAlive()
+            if self.oneConnection {
+                let maxDg = conn.maxDatagramPayload
+                if maxDg > 0 {
+                    self.maxDatagramSizeAtomic.store(maxDg, ordering: .relaxed)
+                }
+                self.datagramReady = true
+            }
+            self.announceReadyIfComplete()
+        }
+        conn.onStreamData = { [weak self] streamID, data in
+            self?.viewerReceiveStreamData(streamID, data)
+        }
+        conn.onStreamFinished = { [weak self] streamID, wasReset in
+            self?.viewerReceiveStreamFinished(streamID, wasReset: wasReset)
+        }
+        conn.onClosed = { [weak self] info, reason in
+            self?.fail("viewer control closed (kind=\(info.kind) err=\(info.error) \(reason))")
+        }
+        conn.onAfterStep = { [weak self] in
+            self?.refreshAfterStep()
+        }
+
+        socket.onClientPacket = { [weak conn] ptr, count, nowUS in
+            conn?.receiveOnly(ptr, count: count, nowUS: nowUS)
+        }
+        socket.onDrainComplete = { [weak conn] nowUS in
+            conn?.finishReceiveBatch(nowUS: nowUS)
+        }
+        socket.start()
+        conn.flush()
+    }
+
+    /// Fallback when dialing an older Host that only supports legacy ALPN `"glassact"`.
+    private func startViewerLegacyDatagram() {
+        guard !finished, datagramConn == nil else { return }
+        let host = dialDatagramHost ?? dialHost
+        let port = dialDatagramPort
+        UDPAddress.resolve(host: host, port: port, queue: queue) { [weak self] address in
+            guard let self, !self.finished else { return }
+            guard let address else {
+                self.fail("failed to resolve datagram host \(host):\(port)")
+                return
+            }
+            self.dialViewerLegacyDatagram(to: address)
+        }
+    }
+
+    private func dialViewerLegacyDatagram(to address: UDPAddress) {
+        let socket: UDPSocket
+        do {
+            socket = try UDPSocket.dial(to: address, queue: queue)
+        } catch {
+            fail("viewer datagram socket failed: \(error)")
+            return
+        }
+        let expected = pinnedFingerprint
+        let observed = observedHost
+        let dgHost = dialDatagramHost ?? dialHost
+        let sni = UDPAddress.parseLiteral(host: dgHost, port: 0) == nil ? dgHost : nil
+
+        guard let conn = RustQUICConnection.makeClient(
+            alpns: [Self.alpn],
+            identity: clientIdentity,
+            serverName: sni,
+            allowPostQuantum: allowPostQuantum,
+            peerAddress: address,
+            queue: queue,
+            socket: socket,
+            verifyPeer: { keyID, _, _ in
+                observed.value.withLock { if $0 == nil { $0 = keyID } }
+                return expected.isEmpty || keyID == expected
+            }
+        ) else {
+            socket.cancel()
+            fail("viewer datagram QUIC client init failed")
+            return
+        }
+        datagramSocket = socket
+        datagramConn = conn
+
+        conn.onConfirmed = { [weak self] in
+            guard let self, !self.finished else { return }
+            conn.enableKeepAlive()
+            let maxDg = conn.maxDatagramPayload
+            if maxDg > 0 {
+                self.maxDatagramSizeAtomic.store(maxDg, ordering: .relaxed)
+            }
+            self.datagramReady = true
+            self.announceReadyIfComplete()
+        }
+        conn.onDatagram = { [weak self] data in
+            guard let self, !self.finished else { return }
+            self.onDatagram(data)
+        }
+        conn.onClosed = { [weak self] info, reason in
+            self?.fail("viewer datagram closed (kind=\(info.kind) err=\(info.error) \(reason))")
+        }
+        conn.onAfterStep = { [weak self] in
+            guard let self, !self.finished else { return }
+            if self.datagramRingCount > 0 && !self.paceTimerArmed {
+                self.pumpDatagrams()
+            }
+        }
+
+        socket.onClientPacket = { [weak conn] ptr, count, nowUS in
+            conn?.receiveOnly(ptr, count: count, nowUS: nowUS)
+        }
+        socket.onDrainComplete = { [weak conn] nowUS in
+            conn?.finishReceiveBatch(nowUS: nowUS)
+        }
+        socket.start()
+        conn.flush()
+    }
+
+    /// `queue` only. First byte on a host-opened stream demuxes video (`0x56`) vs control.
+    private func viewerReceiveStreamData(_ streamID: UInt64, _ data: Data) {
+        guard !finished, !data.isEmpty else { return }
+        if streamID == controlStreamID {
+            onControl(data)
+            return
+        }
+        if streamID == videoStreamID {
+            onVideo(data)
+            return
+        }
+        if ignoredStreams.contains(streamID) {
+            return
+        }
+        if data[data.startIndex] == Self.videoPreamble {
+            quicDebug("viewer: adopted video stream \(streamID)")
+            if let old = videoStreamID, old != streamID {
+                ignoredStreams.insert(old)
+                onVideoReset()
+            }
+            videoStreamID = streamID
+            let rest = data.dropFirst()
+            if !rest.isEmpty { onVideo(Data(rest)) }
+            return
+        }
+        if controlStreamID == nil {
+            quicDebug("viewer: adopted control stream \(streamID)")
+            controlStreamID = streamID
+            controlConn?.scrubReadStreamID = streamID
+            controlConn?.setStreamPriority(streamID, controlPriority: true)
+            controlReady = true
+            flushPendingControl()
+            onControl(data)
+            return
+        }
+        ignoredStreams.insert(streamID)
+    }
+
+    private func viewerReceiveStreamFinished(_ streamID: UInt64, wasReset: Bool) {
+        guard !finished else { return }
+        if streamID == controlStreamID {
+            if !wasReset { peerClosedCleanly = true }
+            fail("control stream ended (reset=\(wasReset))")
+        } else if streamID == videoStreamID {
+            quicDebug("viewer video stream \(streamID) ended (reset=\(wasReset))")
+            ignoredStreams.insert(streamID)
+            videoStreamID = nil
+            onVideoReset()
         }
     }
 
     // MARK: - Shared plumbing
 
-    static func tunnelOptions(datagram: Bool, alpns: [String] = [alpn]) -> NWProtocolQUIC.Options {
-        let options = NWProtocolQUIC.Options(alpn: alpns)
-        // Pinned video mode leaves the datagram tunnel completely silent
-        // (video + control + cursor all ride the other tunnel), so each
-        // tunnel runs QUIC keepalives (enableKeepAlive, set once ready); the
-        // idle timeout then only fires on a genuinely dead peer or path.
-        options.idleTimeout = idleTimeoutMS
-        if datagram {
-            options.isDatagram = true
-            options.maxDatagramFrameSize = requestedDatagramFrameSize
-        } else {
-            // Flow-control room for the video stream: one keyframe TLV is
-            // up to 8 MiB, and a replacement stream can open while the old
-            // one drains.
-            options.initialMaxStreamsBidirectional = 64
-            options.initialMaxData = 64 * 1024 * 1024 // control + video share
-            options.initialMaxStreamDataBidirectionalLocal = 24 * 1024 * 1024
-            options.initialMaxStreamDataBidirectionalRemote = 24 * 1024 * 1024
-        }
-        return options
-    }
-
-    /// §3.9 — a sign-in connection: one short request/response stream.
+    /// §3.9 — sign-in options used by `SignInClient` (`NWConnection`).
     static func signInOptions() -> NWProtocolQUIC.Options {
         let options = NWProtocolQUIC.Options(alpn: [signInALPN])
         options.idleTimeout = 15_000
@@ -843,156 +983,44 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
         return options
     }
 
-    /// The ALPN a QUIC connection negotiated, from its metadata.
-    static func negotiatedALPN(_ metadata: NWProtocolMetadata?) -> String? {
-        guard let quic = metadata as? NWProtocolQUIC.Metadata else { return nil }
-        return negotiatedALPN(quic.securityProtocolMetadata)
-    }
-
-    static func negotiatedALPN(_ metadata: sec_protocol_metadata_t) -> String? {
-        guard let p = sec_protocol_metadata_copy_negotiated_protocol(metadata) else { return nil }
-        defer { free(UnsafeMutablePointer(mutating: p)) }
-        return String(cString: p)
-    }
-
-    private func enableKeepAlive(_ metadata: NWProtocolMetadata?) {
-        (metadata as? NWProtocolQUIC.Metadata)?.keepAlive = .seconds(Self.keepAliveS)
-    }
-
-    /// Viewer side of both tunnels: pin the host's certificate and, when
-    /// configured, present our own (mutual TLS).
-    private func pinFingerprint(on options: NWProtocolQUIC.Options) {
-        let expected = pinnedFingerprint
-        let observed = observedHost
-        sec_protocol_options_set_verify_block(options.securityProtocolOptions, { _, trustRef, complete in
-            let presented = QUICIdentity.leafFingerprint(of: trustRef)
-            observed.value.withLock { $0 = presented }
-            guard let presented else { return complete(false) }
-            complete(expected.isEmpty || presented == expected) // empty pin: TOFU
-        }, queue)
-        if let clientIdentity, let secIdentity = sec_identity_create(clientIdentity) {
-            sec_protocol_options_set_local_identity(options.securityProtocolOptions, secIdentity)
+    private func refreshAfterStep() {
+        guard !finished, let conn = controlConn else { return }
+        if let rtt = conn.rtt {
+            rttSmoothedUS.store(rtt.smoothedUS, ordering: .relaxed)
+            rttMinUS.store(rtt.minUS, ordering: .relaxed)
         }
-    }
-
-    /// `queue` only. The connection may already be started (the server
-    /// starts a pending flow to watch it die) — even already ready.
-    private func configureDatagram(_ connection: NWConnection) {
-        connection.stateUpdateHandler = { [weak self] state in
-            guard let self, self.datagram === connection else { return }
-            quicDebug("\(self.role) datagram: \(state)")
-            switch state {
-            case .ready:
-                self.datagramBecameReady(connection)
-            case .failed, .cancelled:
-                self.fail("datagram connection state \(state)")
-            default:
-                break
-            }
+        if let vidID = videoStreamID {
+            let unsent = Int(conn.streamUnsent(vidID))
+            streamUnsentVideoAtomic.store(unsent, ordering: .relaxed)
+            let drained = max(videoDrainedBytesAtomic.load(ordering: .relaxed), max(0, videoProcessedBytes - unsent))
+            videoDrainedBytesAtomic.store(drained, ordering: .relaxed)
         }
-        switch connection.state {
-        case .setup:
-            connection.start(queue: queue)
-        case .ready:
-            datagramBecameReady(connection)
-        case .failed, .cancelled:
-            fail("datagram connection already \(connection.state)")
-        default:
-            // A flow the server parked can finish its handshake while it is
-            // handed over: that `.ready` may already be queued for the
-            // parking handler, which ignores it. Look again once the queue
-            // has delivered it.
-            queue.async { [weak self] in
-                guard let self, self.datagram === connection, !self.finished else { return }
-                if connection.state == .ready { self.datagramBecameReady(connection) }
-            }
+        if oneConnection && datagramRingCount > 0 && !paceTimerArmed {
+            pumpDatagrams()
         }
-    }
-
-    private func datagramBecameReady(_ connection: NWConnection) {
-        guard !datagramReady else { return }
-        datagramReady = true
-        let metadata = connection.metadata(definition: NWProtocolQUIC.definition)
-        enableKeepAlive(metadata)
-        if let quic = metadata as? NWProtocolQUIC.Metadata, quic.usableDatagramFrameSize > 0 {
-            maxDatagramSizeAtomic.store(quic.usableDatagramFrameSize, ordering: .relaxed)
-        }
-        receiveDatagrams(connection)
-        announceReadyIfComplete()
-    }
-
-    private func receiveControl(_ connection: NWConnection) {
-        connection.receive(minimumIncompleteLength: 1, maximumLength: 1 << 16) { [weak self] data, _, isComplete, error in
-            guard let self, !self.finished else { return }
-            if let data, !data.isEmpty {
-                quicDebug("\(self.role) control recv \(data.count) B (promoted: \(self.control == nil))")
-                if self.control == nil {
-                    self.control = connection
-                    self.controlReady = true
-                    self.flushPendingControl()
-                }
-                if connection === self.control {
-                    self.onControl(data)
-                }
-            }
-            if error != nil || isComplete {
-                quicDebug("\(self.role) control stream ended: error=\(String(describing: error)) complete=\(isComplete)")
-                if connection === self.control {
-                    if error == nil && isComplete && !self.finished { self.peerClosedCleanly = true }
-                    self.fail("control stream ended: \(String(describing: error)) complete=\(isComplete)")
-                }
-                return
-            }
-            self.receiveControl(connection)
-        }
-    }
-
-    private func receiveDatagrams(_ connection: NWConnection) {
-        connection.receiveMessage { [weak self] data, _, _, error in
-            guard let self, !self.finished else { return }
-            if let data, !data.isEmpty {
-                self.datagramReceiveErrorStreak = 0
-                self.onDatagram(data)
-            }
-            if let error {
-                // A transient receive error on the UNRELIABLE flow is loss,
-                // not session death: a full-screen burst (9.3 MB/s) can
-                // surface one, and treating it as fatal would tear down an
-                // otherwise healthy session. Genuine connection death arrives
-                // separately via the state handler (.failed). Only a solid
-                // error streak (nothing readable at all) ends the session.
-                quicDebug("\(self.role) datagram receive error: \(error)")
-                self.datagramReceiveErrorStreak += 1
-                if self.datagramReceiveErrorStreak >= 64 {
-                    self.fail("datagram receive error streak: \(error)")
-                    return
-                }
-            }
-            self.receiveDatagrams(connection)
-        }
+        onStatsActivity?()
     }
 
     private func flushPendingControl() {
-        guard controlReady, let control else { return }
+        guard controlReady, let ctlID = controlStreamID, let conn = controlConn, !pendingControl.isEmpty else {
+            return
+        }
         for data in pendingControl {
-            quicDebug("\(role) control flush \(data.count) B")
-            control.send(content: data, completion: .contentProcessed { [weak self] error in
-                if let error { self?.fail("control flush error: \(error)") }
-            })
+            let sensitive = data.first == 0x67
+            quicDebug(sensitive ? "\(role) control flush (sensitive)" : "\(role) control flush \(data.count) B")
+            conn.writeStream(ctlID, data: data)
         }
         pendingControl.removeAll()
+        conn.flush()
     }
 
-    /// Host: control stream + datagram flow ready. Viewer: control tunnel +
-    /// datagram flow ready (the control *stream* only materializes when HELLO
-    /// arrives, so it does not gate readiness).
     private func announceReadyIfComplete() {
         guard !announcedReady, datagramReady else { return }
         switch role {
         case .host:
             guard controlReady else { return }
         case .viewer:
-            guard controlGroupReady else { return }
+            guard controlConnConfirmed else { return }
         }
         announcedReady = true
         onState(.ready)
@@ -1002,28 +1030,41 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
         guard !finished else { return }
         if lastFailReason.isEmpty { lastFailReason = reason }
         quicDebug("\(role) FAIL: \(reason)")
-        teardown(announcedReady ? .failed : .cancelled)
+        teardown(closing ? .cancelled : (announcedReady ? .failed : .cancelled))
     }
 
-    /// `queue` only. The single end-of-session path (see the lifecycle
-    /// contract on `onVideoReset`'s neighbours): emit the terminal state
-    /// once, cancel every NW object, release every callback.
+    /// `queue` only. Single end-of-session path: emit terminal state once,
+    /// flush QUIC `CONNECTION_CLOSE`, invalidate connections & sockets, release callbacks.
     private func teardown(_ terminal: TransportState) {
         guard !finished else { return }
         finished = true
-        rttReport = nil
         onState(terminal)
-        control?.cancel()
-        for candidate in controlCandidates where candidate !== control && candidate !== video {
-            candidate.cancel()
+
+        if let conn = controlConn {
+            conn.closeAndFlush(app: true, error: 0)
+            conn.invalidate()
         }
-        controlCandidates.removeAll()
-        video?.cancel()
-        datagram?.cancel()
-        controlGroup?.cancel()
-        for data in pendingVideo { addVideoBacklog(-data.count) }
-        pendingVideo.removeAll()
+        controlConn = nil
+        controlCleanup?()
+        controlCleanup = nil
+        controlSocket?.cancel()
+        controlSocket = nil
+
+        if let dg = datagramConn {
+            dg.closeAndFlush(app: true, error: 0)
+            dg.invalidate()
+        }
+        datagramConn = nil
+        datagramCleanup?()
+        datagramCleanup = nil
+        datagramSocket?.cancel()
+        datagramSocket = nil
+
+        videoStreamID = nil
+        pendingVideoBytesAtomic.store(0, ordering: .relaxed)
+        streamUnsentVideoAtomic.store(0, ordering: .relaxed)
         pendingControl.removeAll()
+        ignoredStreams.removeAll()
         for i in datagramRing.indices { datagramRing[i] = nil }
         datagramRingHead = 0
         datagramRingCount = 0
@@ -1035,131 +1076,162 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
         onVideo = { _ in }
         onVideoReset = {}
         onState = { _ in }
+        onStatsActivity = nil
         let hook = onTeardown
         onTeardown = nil
         hook?(self)
     }
 }
 
-/// Host side of one sign-in connection (§3.9). Confined to the server's
-/// queue; the server holds it until `end`. It never installs handlers on the
-/// group: the server's (set once, at accept) route to it, so nothing that
-/// arrives during the hand-off is lost.
+// MARK: - Sign-in exchange (Host side)
+
+/// Host side of one sign-in connection (§3.9) over `RustQUICConnection`.
 private final class SignInExchange: @unchecked Sendable {
     typealias Handler = (SignInRequest, @escaping @Sendable (SignInResponse) -> Void) -> Void
 
-    private let group: NWConnectionGroup
+    private let conn: RustQUICConnection
     private let queue: DispatchQueue
     private let onEnd: () -> Void
     private var handle: Handler?
-    private var stream: NWConnection?
+    private var streamID: UInt64?
     private var received: [UInt8] = []
     private var ended = false
 
-    init(group: NWConnectionGroup, queue: DispatchQueue, handle: @escaping Handler, onEnd: @escaping () -> Void) {
-        self.group = group
+    init(conn: RustQUICConnection, queue: DispatchQueue, handle: @escaping Handler, onEnd: @escaping () -> Void) {
+        self.conn = conn
         self.queue = queue
         self.handle = handle
         self.onEnd = onEnd
     }
 
-    func take(_ candidate: NWConnection) {
-        guard stream == nil, !ended else { return candidate.cancel() } // one request per connection
-        stream = candidate
-        if candidate.state == .setup { candidate.start(queue: queue) }
-        receive()
+    func start() {
+        conn.onStreamData = { [weak self] id, data in
+            self?.receiveData(streamID: id, data: data)
+        }
+        conn.onStreamFinished = { [weak self] id, wasReset in
+            self?.receiveFinished(streamID: id, wasReset: wasReset)
+        }
+        conn.onClosed = { [weak self] _, _ in
+            self?.end()
+        }
+        conn.drainPendingAppEvents()
     }
 
-    private func receive() {
-        guard let stream else { return }
-        stream.receive(minimumIncompleteLength: 1, maximumLength: SignInRequest.maxEncodedBytes + 1) {
-            [self] data, _, isComplete, error in
-            if let data { received.append(contentsOf: data) }
-            guard !ended, received.count <= SignInRequest.maxEncodedBytes, error == nil else { return end() }
-            guard isComplete else { return receive() }
-            let request = SignInRequest.parse(received)
-            received = [] // don't keep the password around
-            guard let request, let handle else { return end() }
-            handle(request) { [self] response in
-                queue.async { [self] in send(response) }
-            }
+    private func receiveData(streamID id: UInt64, data: Data) {
+        guard !ended else { return }
+        if streamID == nil { streamID = id }
+        guard streamID == id else { return }
+        received.append(contentsOf: data)
+        if received.count > SignInRequest.maxEncodedBytes {
+            end()
+        }
+    }
+
+    private func receiveFinished(streamID id: UInt64, wasReset: Bool) {
+        guard !ended else { return }
+        if streamID == nil { streamID = id }
+        guard streamID == id else { return }
+        guard !wasReset, received.count <= SignInRequest.maxEncodedBytes else { return end() }
+        let request = SignInRequest.parse(received)
+        received = [] // don't keep the password around
+        guard let request, let handle else { return end() }
+        self.handle = nil
+        handle(request) { [self] response in
+            queue.async { [self] in send(response) }
         }
     }
 
     private func send(_ response: SignInResponse) {
-        guard !ended, let stream else { return }
-        stream.send(content: Data(response.encoded()), contentContext: .finalMessage, isComplete: true,
-                    completion: .contentProcessed { [self] _ in
-            // Give the answer time to reach the viewer before closing.
-            queue.asyncAfter(deadline: .now() + 1) { [self] in end() }
-        })
+        guard !ended, let streamID else { return }
+        conn.writeStream(streamID, data: Data(response.encoded()))
+        conn.finishStream(streamID)
+        conn.flush()
+        // Give the answer time to reach the viewer before closing.
+        queue.asyncAfter(deadline: .now() + 1) { [self] in end() }
     }
 
     func end() {
         guard !ended else { return }
         ended = true
         handle = nil
-        stream?.cancel()
-        group.cancel()
+        conn.closeAndFlush(app: true, error: 0)
+        conn.invalidate()
         onEnd()
     }
 }
 
-/// Host-side QUIC listener pair (control on `port`, datagram flow on
-/// `port + 1`; with port 0 both are ephemeral — read `port`/`datagramPort`).
-/// It serves a single viewer session at a time; each accepted session arrives
-/// as an unstarted `QUICTransport` via `onTransport` — set callbacks, then
-/// `start()` it.
-///
-/// Pairing: the two tunnels are matched by remote host, newest first. A
-/// session that has not finished establishing yields to a newer dial from
-/// any viewer (the old one is cancelled): a dial that stalled half-built must
-/// never hold the only session slot. An established session is exclusive.
+// MARK: - Host server
+
+/// Host-side QUIC listener (`port` for `glassact-2`, legacy `glassact` control,
+/// and `glassact-signin`; `port + 1` for legacy `glassact` datagram tunnels).
+/// With `port == 0`, both are ephemeral — read `port` / `datagramPort` once
+/// `onReady` fires.
 public final class QUICServer: @unchecked Sendable {
-    /// §3.9 — a sign-in request on its own connection: answer through
-    /// `reply` (any thread, once). The peer is the key that connection
-    /// presented, which is what gets approved.
     public typealias SignInHandler = @Sendable (
         _ request: SignInRequest, _ peer: QUICTransport.PeerCertificate, _ address: String,
         _ reply: @escaping @Sendable (SignInResponse) -> Void) -> Void
 
     public var onTransport: (QUICTransport) -> Void = { _ in }
+    public var onSessionTransport: (any HostSessionTransport) -> Void = { _ in }
     public var onReady: () -> Void = {}
-    /// A listener failed (e.g. port in use, interface loss). Both listeners
-    /// are cancelled; build a new server to listen again. Fires on `queue`.
     public var onFailed: (String) -> Void = { _ in }
 
-    public var port: UInt16? { controlListener.port?.rawValue }
-    public var datagramPort: UInt16? { datagramListener.port?.rawValue }
+    public var port: UInt16? {
+        let p = boundControlPort.load(ordering: .relaxed)
+        return p == 0 ? nil : UInt16(p)
+    }
+    public var datagramPort: UInt16? {
+        let p = boundDatagramPort.load(ordering: .relaxed)
+        return p == 0 ? nil : UInt16(p)
+    }
 
-    private let controlListener: NWListener
-    private let datagramListener: NWListener
+    private final class ConnEntry: @unchecked Sendable {
+        let conn: RustQUICConnection
+        let cids: [Data]
+        init(conn: RustQUICConnection, cids: [Data]) {
+            self.conn = conn
+            self.cids = cids
+        }
+    }
+
+    private enum IdentitySource {
+        case local(SecIdentity)
+        case external(certificateDER: Data, signHandshake: @Sendable (Data) -> Data?)
+    }
+
+    private let requestedPort: UInt16
+    private let identitySource: IdentitySource
     private let queue: DispatchQueue
-    private var current: QUICTransport?
-    private var pendingDatagram: NWConnection?
-    private var controlListenerReady = false
-    private var datagramListenerReady = false
-    private var announcedReady = false
-    private var failed = false
+    private let authorize: (@Sendable (QUICTransport.PeerCertificate) -> Bool)?
     private let signIn: SignInHandler?
-    /// Control tunnels mid-handshake, by group, with any streams that arrived
-    /// before classification (a sign-in request can). `queue` only.
-    private var classifying: [ObjectIdentifier: [NWConnection]] = [:]
-    /// Sign-in connections being answered. `queue` only.
+    /// Tests: disable hybrid post-quantum `X25519MLKEM768` to exercise classical `secp256r1` fallback.
+    var allowPostQuantum = true
+
+    private let boundControlPort = Atomic<Int>(0)
+    private let boundDatagramPort = Atomic<Int>(0)
+    private var controlSocket: UDPSocket?
+    private var datagramSocket: UDPSocket?
+    private var started = false
+    private var failed = false
+
+    private var controlConnsByCID: [Data: ConnEntry] = [:]
+    private var datagramConnsByCID: [Data: ConnEntry] = [:]
+    private var fastControlCID: UInt64 = 0
+    private var fastControlConn: RustQUICConnection?
+    private var fastDatagramCID: UInt64 = 0
+    private var fastDatagramConn: RustQUICConnection?
+    private var pendingControlBatch: RustQUICConnection?
+    private var pendingDatagramBatch: RustQUICConnection?
+    private var classifying: [ObjectIdentifier: ConnEntry] = [:]
     private var signIns: [ObjectIdentifier: SignInExchange] = [:]
+    private var current: QUICTransport?
+    private var pendingDatagram: ConnEntry?
+
     static let maxClassifying = 16
     static let maxSignIns = 4
     static let classifyTimeoutS = 10.0
     static let signInTimeoutS = 15.0
 
-    /// `authorizeViewer`: when set, both listeners require a client
-    /// certificate (mutual TLS) and admit a dial only if this returns true
-    /// for its SHA-256 leaf fingerprint — before any application data flows.
-    /// Called on `queue` during the TLS handshake; must not block.
-    /// Nil admits any client (tests, and the pre-auth posture).
-    /// `signIn` (requires an authorize callback): the control port also
-    /// accepts sign-in connections (`glassact-signin`) from any key — they
-    /// can only carry one sign-in exchange, never a session.
     public init(
         port: UInt16, identity: SecIdentity,
         queue: DispatchQueue = DispatchQueue(label: "glassact.quic.server", qos: .userInteractive),
@@ -1167,260 +1239,524 @@ public final class QUICServer: @unchecked Sendable {
         authorizePeer: (@Sendable (QUICTransport.PeerCertificate) -> Bool)? = nil,
         signIn: SignInHandler? = nil
     ) throws {
-        // One check either way: the peer form also tells the host what the
-        // certificate calls itself (an agent, say) before it asks its user.
-        let authorize: (@Sendable (QUICTransport.PeerCertificate) -> Bool)? =
-            authorizePeer ?? authorizeViewer.map { check in { @Sendable peer in check(peer.fingerprint) } }
-        self.queue = queue
-        let signIn = authorize == nil ? nil : signIn
-        self.signIn = signIn
-        guard let secIdentity = sec_identity_create(identity) else {
+        guard port < UInt16.max else { throw QUICError.invalidPort }
+        guard !QUICCryptoContext.certificateDER(of: identity).isEmpty else {
             throw QUICError.identityImportFailed
         }
-        // port + 1 must exist: 65535 would wrap the datagram port to 0.
+        let authorize: (@Sendable (QUICTransport.PeerCertificate) -> Bool)? =
+            authorizePeer ?? authorizeViewer.map { check in { @Sendable peer in check(peer.fingerprint) } }
+        self.requestedPort = port
+        self.identitySource = .local(identity)
+        self.queue = queue
+        self.authorize = authorize
+        self.signIn = authorize == nil ? nil : signIn
+    }
+
+    /// Creates a QUIC server backed by a public certificate DER and an external
+    /// TLS 1.3 handshake signing callback (used by the sandboxed network XPC
+    /// service so the private key never leaves the privileged Host app, #35).
+    public init(
+        port: UInt16,
+        certificateDER: Data,
+        signHandshake: @escaping @Sendable (Data) -> Data?,
+        queue: DispatchQueue = DispatchQueue(label: "glassact.quic.server", qos: .userInteractive),
+        authorizeViewer: (@Sendable (String) -> Bool)? = nil,
+        authorizePeer: (@Sendable (QUICTransport.PeerCertificate) -> Bool)? = nil,
+        signIn: SignInHandler? = nil
+    ) throws {
         guard port < UInt16.max else { throw QUICError.invalidPort }
-
-        func makeListener(datagram: Bool, on listenPort: UInt16) throws -> NWListener {
-            let acceptsSignIn = !datagram && signIn != nil
-            let options = QUICTransport.tunnelOptions(
-                datagram: datagram,
-                alpns: acceptsSignIn ? [QUICTransport.alpn, QUICTransport.signInALPN] : [QUICTransport.alpn])
-            sec_protocol_options_set_local_identity(options.securityProtocolOptions, secIdentity)
-            if let authorize {
-                let sec = options.securityProtocolOptions
-                sec_protocol_options_set_peer_authentication_required(sec, true)
-                sec_protocol_options_set_verify_block(sec, { metadata, trustRef, complete in
-                    guard let peer = QUICIdentity.leafPeer(of: trustRef) else {
-                        complete(false)
-                        return
-                    }
-                    // Any key may open a sign-in connection — all it can do
-                    // is sign in. The session ALPN admits approved keys only.
-                    if acceptsSignIn, QUICTransport.negotiatedALPN(metadata) == QUICTransport.signInALPN {
-                        complete(true)
-                        return
-                    }
-                    complete(authorize(peer))
-                }, queue)
-            }
-            guard let nwPort = NWEndpoint.Port(rawValue: listenPort) else { throw QUICError.invalidPort }
-            return try NWListener(using: NWParameters(quic: options), on: nwPort)
-        }
-
-        controlListener = try makeListener(datagram: false, on: port)
-        datagramListener = try makeListener(datagram: true, on: port == 0 ? 0 : port + 1)
-
-        controlListener.newConnectionGroupHandler = { [weak self] group in
-            self?.acceptControlGroup(group)
-        }
-        datagramListener.newConnectionHandler = { [weak self] connection in
-            self?.acceptDatagram(connection)
-        }
-        controlListener.stateUpdateHandler = { [weak self] state in
-            self?.listenerStateChanged(state, control: true)
-        }
-        datagramListener.stateUpdateHandler = { [weak self] state in
-            self?.listenerStateChanged(state, control: false)
-        }
-    }
-
-    static func host(of endpoint: NWEndpoint?) -> NWEndpoint.Host? {
-        if case let .hostPort(host, _)? = endpoint { return host }
-        return nil
-    }
-
-    /// Unknown on either side is permissive (pairing still falls back to
-    /// newest-wins); a known mismatch never pairs.
-    static func sameHost(_ a: NWEndpoint.Host?, _ b: NWEndpoint.Host?) -> Bool {
-        guard let a, let b else { return true }
-        return a == b
-    }
-
-    /// `queue` only. A control tunnel's ALPN is known only once its
-    /// handshake completes, so the server starts it and classifies it then:
-    /// the session ALPN becomes a session, the sign-in ALPN gets one sign-in
-    /// exchange. A dial whose handshake fails (an unapproved key) never gets
-    /// as far as displacing a session that is still establishing.
-    private func acceptControlGroup(_ group: NWConnectionGroup) {
-        guard classifying.count < Self.maxClassifying else {
-            group.cancel()
-            return
-        }
-        let id = ObjectIdentifier(group)
-        classifying[id] = []
-        // Set once and never swapped while the server owns the group (a
-        // swapped handler can lose an event already queued for the old one):
-        // streams go to whoever owns the group now.
-        group.newConnectionHandler = { [weak self] stream in
-            guard let self else { return stream.cancel() }
-            if self.classifying[id] != nil {
-                self.classifying[id]?.append(stream)
-            } else if let exchange = self.signIns[id] {
-                exchange.take(stream)
-            } else {
-                stream.cancel()
-            }
-        }
-        group.stateUpdateHandler = { [weak self] state in
-            guard let self else { return group.cancel() }
-            switch state {
-            case .ready:
-                guard let early = self.classifying.removeValue(forKey: id) else { return }
-                let alpn = QUICTransport.negotiatedALPN(group.metadata(definition: NWProtocolQUIC.definition))
-                quicDebug("server: control tunnel ready, alpn \(alpn ?? "none")")
-                switch alpn {
-                case QUICTransport.alpn?:
-                    early.forEach { $0.cancel() }
-                    self.adoptSessionGroup(group)
-                case QUICTransport.signInALPN? where self.signIn != nil:
-                    self.answerSignIn(on: group, early: early)
-                default:
-                    early.forEach { $0.cancel() }
-                    group.cancel()
-                }
-            case .failed, .cancelled:
-                self.classifying.removeValue(forKey: id)?.forEach { $0.cancel() }
-                self.signIns[id]?.end()
-            default:
-                break
-            }
-        }
-        group.start(queue: queue)
-        queue.asyncAfter(deadline: .now() + Self.classifyTimeoutS) { [weak self] in
-            guard let self, self.classifying[id] != nil else { return }
-            group.cancel() // its .cancelled clears the entry
-        }
-    }
-
-    /// `queue` only. A ready session-ALPN tunnel (its key is approved).
-    private func adoptSessionGroup(_ group: NWConnectionGroup) {
-        let remoteHost = Self.host(of: (group.descriptor as? NWMultiplexGroup)?.members.first)
-        var handoff: NWConnection?
-        if let current, !current.isFinished {
-            guard !current.isEstablished else {
-                group.cancel() // one established session at a time
-                return
-            }
-            quicDebug("server: newer dial supersedes a session still establishing")
-            if Self.sameHost(current.remoteHost, remoteHost) { handoff = current.takeDatagramForHandoff() }
-            current.cancel()
-        }
-        let transport = QUICTransport(role: .host, queue: queue)
-        transport.remoteHost = remoteHost
-        transport.attachControlGroup(group)
-        if let pending = pendingDatagram,
-           Self.sameHost(Self.host(of: pending.endpoint), transport.remoteHost) {
-            pendingDatagram = nil
-            handoff?.cancel()
-            transport.attachDatagram(pending)
-        } else if let handoff {
-            transport.attachDatagram(handoff)
-        }
-        transport.onTeardown = { [weak self] finished in
-            if self?.current === finished { self?.current = nil }
-        }
-        current = transport
-        onTransport(transport)
-    }
-
-    /// `queue` only. Read one request from the viewer's stream, answer, hang up.
-    private func answerSignIn(on group: NWConnectionGroup, early: [NWConnection]) {
-        guard let signIn, signIns.count < Self.maxSignIns,
-              let peer = QUICTransport.peerCertificate(of: group.metadata(definition: NWProtocolQUIC.definition))
-        else {
-            early.forEach { $0.cancel() }
-            group.cancel()
-            return
-        }
-        let id = ObjectIdentifier(group)
-        let address = QUICTransport.addressString(
-            Self.host(of: (group.descriptor as? NWMultiplexGroup)?.members.first))
-        let exchange = SignInExchange(group: group, queue: queue, handle: { request, reply in
-            signIn(request, peer, address, reply)
-        }, onEnd: { [weak self] in self?.signIns[id] = nil })
-        signIns[id] = exchange
-        early.forEach { exchange.take($0) }
-        queue.asyncAfter(deadline: .now() + Self.signInTimeoutS) { [weak exchange] in exchange?.end() }
-    }
-
-    /// `queue` only.
-    private func acceptDatagram(_ connection: NWConnection) {
-        let host = Self.host(of: connection.endpoint)
-        if let current, !current.isFinished, !current.isEstablished,
-           Self.sameHost(host, current.remoteHost) {
-            current.attachDatagram(connection) // newest wins while establishing
-            return
-        }
-        // Park it (newest wins) for the next control tunnel, and watch it so
-        // a flow abandoned by its viewer doesn't sit here to be mis-paired.
-        pendingDatagram?.cancel()
-        pendingDatagram = connection
-        connection.stateUpdateHandler = { [weak self] state in
-            switch state {
-            case .failed, .cancelled:
-                if self?.pendingDatagram === connection { self?.pendingDatagram = nil }
-            default:
-                break
-            }
-        }
-        connection.start(queue: queue)
-    }
-
-    private func listenerStateChanged(_ state: NWListener.State, control: Bool) {
-        switch state {
-        case .ready:
-            if control { controlListenerReady = true } else { datagramListenerReady = true }
-            if controlListenerReady && datagramListenerReady && !announcedReady {
-                announcedReady = true
-                onReady()
-            }
-        case let .failed(error):
-            guard !failed else { return }
-            failed = true
-            controlListener.cancel()
-            datagramListener.cancel()
-            onFailed("\(control ? "control" : "datagram") listener failed: \(error)")
-        case .cancelled:
-            if control { controlListenerReady = false } else { datagramListenerReady = false }
-        default:
-            break
-        }
+        guard !certificateDER.isEmpty else { throw QUICError.identityImportFailed }
+        let authorize: (@Sendable (QUICTransport.PeerCertificate) -> Bool)? =
+            authorizePeer ?? authorizeViewer.map { check in { @Sendable peer in check(peer.fingerprint) } }
+        self.requestedPort = port
+        self.identitySource = .external(certificateDER: certificateDER, signHandshake: signHandshake)
+        self.queue = queue
+        self.authorize = authorize
+        self.signIn = authorize == nil ? nil : signIn
     }
 
     public func start() {
-        controlListener.start(queue: queue)
-        datagramListener.start(queue: queue)
+        queue.async { [self] in
+            guard !started, !failed else { return }
+            started = true
+            do {
+                let ctl = try UDPSocket.listen(port: requestedPort, queue: queue)
+                let dgPort: UInt16 = requestedPort == 0 ? 0 : requestedPort + 1
+                let dg: UDPSocket
+                do {
+                    dg = try UDPSocket.listen(port: dgPort, queue: queue)
+                } catch {
+                    ctl.cancel()
+                    throw error
+                }
+                controlSocket = ctl
+                datagramSocket = dg
+                boundControlPort.store(Int(ctl.boundPort), ordering: .relaxed)
+                boundDatagramPort.store(Int(dg.boundPort), ordering: .relaxed)
+
+                ctl.onServerPacket = { [weak self] ptr, count, from, fromLen, nowUS in
+                    self?.handlePacket(ptr, count: count, from: from, fromLen: fromLen, nowUS: nowUS, isDatagramPort: false)
+                }
+                ctl.onDrainComplete = { [weak self] nowUS in
+                    guard let self, let conn = self.pendingControlBatch else { return }
+                    self.pendingControlBatch = nil
+                    conn.finishReceiveBatch(nowUS: nowUS)
+                }
+                dg.onServerPacket = { [weak self] ptr, count, from, fromLen, nowUS in
+                    self?.handlePacket(ptr, count: count, from: from, fromLen: fromLen, nowUS: nowUS, isDatagramPort: true)
+                }
+                dg.onDrainComplete = { [weak self] nowUS in
+                    guard let self, let conn = self.pendingDatagramBatch else { return }
+                    self.pendingDatagramBatch = nil
+                    conn.finishReceiveBatch(nowUS: nowUS)
+                }
+                ctl.start()
+                dg.start()
+                onReady()
+            } catch {
+                failed = true
+                onFailed("listener failed: \(error)")
+            }
+        }
     }
 
-    /// Call when the active session's transport reports failed/cancelled so
-    /// the listener accepts the next viewer (one session at a time).
     public func resetSession() {
         queue.async { [self] in
-            // Cancel — not just drop — the active transport: a geometry apply
-            // resets mid-session while the viewer's connection is still open
-            // and merely waiting for the re-offered HELLO. Nil'ing the pointer
-            // abandons the host engine but leaves the socket alive, so the
-            // viewer waits forever ("waiting for HELLO") and its auto-reconnect
-            // (fail-triggered) never fires. Cancelling drops the socket → the
-            // viewer sees the failure and re-dials into the fresh session.
             current?.cancel()
             current = nil
-            pendingDatagram?.cancel()
-            pendingDatagram = nil
+            if let pending = pendingDatagram {
+                pendingDatagram = nil
+                removeDatagramEntry(pending)
+                pending.conn.closeAndFlush(app: true, error: 0)
+                pending.conn.invalidate()
+            }
         }
     }
 
     public func cancel() {
         queue.async { [self] in
-            failed = true // a deliberate stop is not a failure to report
-            controlListener.cancel()
-            datagramListener.cancel()
+            failed = true
+            controlSocket?.cancel()
+            controlSocket = nil
+            datagramSocket?.cancel()
+            datagramSocket = nil
+            boundControlPort.store(0, ordering: .relaxed)
+            boundDatagramPort.store(0, ordering: .relaxed)
+
             signIns.values.forEach { $0.end() }
             signIns.removeAll()
+            for entry in classifying.values {
+                entry.conn.invalidate()
+            }
+            classifying.removeAll()
             current?.cancel()
             current = nil
-            pendingDatagram?.cancel()
-            pendingDatagram = nil
+            if let pending = pendingDatagram {
+                pendingDatagram = nil
+                pending.conn.invalidate()
+            }
+            controlConnsByCID.removeAll()
+            datagramConnsByCID.removeAll()
+            fastControlConn = nil
+            fastControlCID = 0
+            fastDatagramConn = nil
+            fastDatagramCID = 0
+            pendingControlBatch = nil
+            pendingDatagramBatch = nil
+        }
+    }
+
+    // MARK: - Packet demux & handshake classification
+
+    private func handlePacket(
+        _ ptr: UnsafeMutablePointer<UInt8>, count: Int,
+        from: UnsafePointer<sockaddr_storage>, fromLen: socklen_t,
+        nowUS: UInt64, isDatagramPort: Bool
+    ) {
+        guard !failed else { return }
+
+        // Steady-state fast path: 1-RTT short header (`0x40` set, `0x80` clear) with our
+        // 8-byte local CID at offset 1. Zero allocation, zero FFI peek, zero dictionary lookup.
+        if count >= 9 && (ptr[0] & 0xC0) == 0x40 {
+            let cid64 = UnsafeRawPointer(ptr).loadUnaligned(fromByteOffset: 1, as: UInt64.self)
+            if !isDatagramPort {
+                if let fast = fastControlConn, cid64 == fastControlCID {
+                    fast.peerAddress.updateIfDifferent(from: from, length: fromLen)
+                    if let prev = pendingControlBatch, prev !== fast {
+                        pendingControlBatch = nil
+                        prev.finishReceiveBatch(nowUS: nowUS)
+                    }
+                    pendingControlBatch = fast
+                    _ = fast.receiveOnly(ptr, count: count, nowUS: nowUS)
+                    return
+                }
+            } else if let fast = fastDatagramConn, cid64 == fastDatagramCID {
+                fast.peerAddress.updateIfDifferent(from: from, length: fromLen)
+                if let prev = pendingDatagramBatch, prev !== fast {
+                    pendingDatagramBatch = nil
+                    prev.finishReceiveBatch(nowUS: nowUS)
+                }
+                pendingDatagramBatch = fast
+                _ = fast.receiveOnly(ptr, count: count, nowUS: nowUS)
+                return
+            }
+        }
+
+        guard let (dcid, isInitial) = RustQUICConnection.peekDCID(ptr, count: count) else { return }
+
+        if isDatagramPort {
+            if let entry = datagramConnsByCID[dcid] {
+                entry.conn.peerAddress.updateIfDifferent(from: from, length: fromLen)
+                if let prev = pendingDatagramBatch, prev !== entry.conn {
+                    pendingDatagramBatch = nil
+                    prev.finishReceiveBatch(nowUS: nowUS)
+                }
+                pendingDatagramBatch = entry.conn
+                _ = entry.conn.receiveOnly(ptr, count: count, nowUS: nowUS)
+                return
+            }
+            guard isInitial, count >= 1200, dcid.count >= 8 else { return }
+            acceptNewDatagramConnection(
+                initialPacket: ptr, count: count, clientDCID: dcid,
+                from: UDPAddress(storage: from.pointee, length: fromLen), nowUS: nowUS
+            )
+        } else {
+            if let entry = controlConnsByCID[dcid] {
+                entry.conn.peerAddress.updateIfDifferent(from: from, length: fromLen)
+                if let prev = pendingControlBatch, prev !== entry.conn {
+                    pendingControlBatch = nil
+                    prev.finishReceiveBatch(nowUS: nowUS)
+                }
+                pendingControlBatch = entry.conn
+                _ = entry.conn.receiveOnly(ptr, count: count, nowUS: nowUS)
+                return
+            }
+            guard isInitial, count >= 1200, dcid.count >= 8 else { return }
+            acceptNewControlConnection(
+                initialPacket: ptr, count: count, clientDCID: dcid,
+                from: UDPAddress(storage: from.pointee, length: fromLen), nowUS: nowUS
+            )
+        }
+    }
+
+    private func acceptNewControlConnection(
+        initialPacket: UnsafeMutablePointer<UInt8>, count: Int,
+        clientDCID: Data, from: UDPAddress, nowUS: UInt64
+    ) {
+        guard classifying.count < Self.maxClassifying, let socket = controlSocket else { return }
+        let acceptsSignIn = signIn != nil
+        let alpns = acceptsSignIn
+            ? [QUICTransport.oneConnALPN, QUICTransport.alpn, QUICTransport.signInALPN]
+            : [QUICTransport.oneConnALPN, QUICTransport.alpn]
+        let authorize = self.authorize
+
+        guard let conn = makeServerConnection(
+            alpns: alpns,
+            requireClientAuth: authorize != nil,
+            peerAddress: from,
+            socket: socket,
+            verifyPeer: { keyID, commonName, alpn in
+                guard let authorize else { return true }
+                if acceptsSignIn && alpn == QUICTransport.signInALPN {
+                    return true
+                }
+                return authorize(QUICTransport.PeerCertificate(fingerprint: keyID, commonName: commonName))
+            }
+        ) else { return }
+
+        let entry = ConnEntry(conn: conn, cids: [conn.localCID, clientDCID])
+        let id = ObjectIdentifier(conn)
+        for cid in entry.cids { controlConnsByCID[cid] = entry }
+        classifying[id] = entry
+
+        conn.onEstablished = { [weak self] in
+            guard let self, let readyEntry = self.classifying.removeValue(forKey: id) else { return }
+            let alpn = conn.negotiatedALPN
+            quicDebug("server: control connection established, alpn=\(alpn ?? "none") kex=\(RustQUICConnection.groupName(conn.negotiatedGroup))")
+            switch alpn {
+            case QUICTransport.oneConnALPN?:
+                self.adoptSession(readyEntry, oneConnection: true)
+            case QUICTransport.alpn?:
+                self.adoptSession(readyEntry, oneConnection: false)
+            case QUICTransport.signInALPN? where self.signIn != nil:
+                self.answerSignIn(readyEntry)
+            default:
+                self.removeControlEntry(readyEntry)
+                conn.closeAndFlush(app: true, error: 0)
+                conn.invalidate()
+            }
+        }
+        conn.onClosed = { [weak self] _, _ in
+            guard let self else { return }
+            if let stale = self.classifying.removeValue(forKey: id) {
+                self.removeControlEntry(stale)
+                stale.conn.invalidate()
+            }
+        }
+
+        let accepted = conn.receive(initialPacket, count: count, nowUS: nowUS)
+        if !accepted {
+            if let stale = classifying.removeValue(forKey: id) {
+                removeControlEntry(stale)
+                stale.conn.invalidate()
+            }
+            return
+        }
+
+        queue.asyncAfter(deadline: .now() + Self.classifyTimeoutS) { [weak self] in
+            guard let self, let stale = self.classifying.removeValue(forKey: id) else { return }
+            self.removeControlEntry(stale)
+            stale.conn.closeAndFlush(app: true, error: 0)
+            stale.conn.invalidate()
+        }
+    }
+
+    private func acceptNewDatagramConnection(
+        initialPacket: UnsafeMutablePointer<UInt8>, count: Int,
+        clientDCID: Data, from: UDPAddress, nowUS: UInt64
+    ) {
+        guard classifying.count < Self.maxClassifying, let socket = datagramSocket else { return }
+        let authorize = self.authorize
+
+        guard let conn = makeServerConnection(
+            alpns: [QUICTransport.alpn],
+            requireClientAuth: authorize != nil,
+            peerAddress: from,
+            socket: socket,
+            verifyPeer: { keyID, commonName, _ in
+                guard let authorize else { return true }
+                return authorize(QUICTransport.PeerCertificate(fingerprint: keyID, commonName: commonName))
+            }
+        ) else { return }
+
+        let entry = ConnEntry(conn: conn, cids: [conn.localCID, clientDCID])
+        let id = ObjectIdentifier(conn)
+        for cid in entry.cids { datagramConnsByCID[cid] = entry }
+        classifying[id] = entry
+
+        conn.onEstablished = { [weak self] in
+            guard let self, let readyEntry = self.classifying.removeValue(forKey: id) else { return }
+            self.acceptEstablishedDatagram(readyEntry)
+        }
+        conn.onClosed = { [weak self] _, _ in
+            guard let self else { return }
+            if let stale = self.classifying.removeValue(forKey: id) {
+                self.removeDatagramEntry(stale)
+                stale.conn.invalidate()
+            }
+        }
+
+        let accepted = conn.receive(initialPacket, count: count, nowUS: nowUS)
+        if !accepted {
+            if let stale = classifying.removeValue(forKey: id) {
+                removeDatagramEntry(stale)
+                stale.conn.invalidate()
+            }
+            return
+        }
+
+        queue.asyncAfter(deadline: .now() + Self.classifyTimeoutS) { [weak self] in
+            guard let self, let stale = self.classifying.removeValue(forKey: id) else { return }
+            self.removeDatagramEntry(stale)
+            stale.conn.closeAndFlush(app: true, error: 0)
+            stale.conn.invalidate()
+        }
+    }
+
+    private func makeServerConnection(
+        alpns: [String],
+        requireClientAuth: Bool,
+        peerAddress: UDPAddress,
+        socket: UDPSocket,
+        verifyPeer: @escaping (_ keyIDHex: String, _ commonName: String, _ alpn: String) -> Bool
+    ) -> RustQUICConnection? {
+        switch identitySource {
+        case let .local(identity):
+            return RustQUICConnection.makeServer(
+                alpns: alpns,
+                identity: identity,
+                requireClientAuth: requireClientAuth,
+                allowPostQuantum: allowPostQuantum,
+                peerAddress: peerAddress,
+                queue: queue,
+                socket: socket,
+                verifyPeer: verifyPeer
+            )
+        case let .external(certificateDER, signHandshake):
+            return RustQUICConnection.makeServer(
+                alpns: alpns,
+                certificateDER: certificateDER,
+                signHandshake: signHandshake,
+                requireClientAuth: requireClientAuth,
+                allowPostQuantum: allowPostQuantum,
+                peerAddress: peerAddress,
+                queue: queue,
+                socket: socket,
+                verifyPeer: verifyPeer
+            )
+        }
+    }
+
+    // MARK: - Session adoption & legacy pairing
+
+    private static func sameHost(_ a: String, _ b: String) -> Bool {
+        if a.isEmpty || b.isEmpty { return true }
+        return a == b
+    }
+
+    /// Whether a legacy two-tunnel datagram connection or superseding control
+    /// dial belongs to the same peer. When client authentication is enabled (or
+    /// either side presents an authenticated key ID), matching requires equal
+    /// authenticated fingerprints so two approved peers behind the same NAT
+    /// never pair each other's control and datagram tunnels.
+    static func legacyPeerMatches(requireClientAuth: Bool, hostA: String, keyA: String?,
+                                  hostB: String, keyB: String?) -> Bool {
+        if requireClientAuth || keyA != nil || keyB != nil {
+            guard let keyA, let keyB else { return false }
+            return keyA == keyB
+        }
+        return sameHost(hostA, hostB)
+    }
+
+    private func pairs(_ entry: ConnEntry, with transport: QUICTransport) -> Bool {
+        Self.legacyPeerMatches(requireClientAuth: authorize != nil,
+                               hostA: entry.conn.peerAddress.hostString,
+                               keyA: entry.conn.peerCertificate?.fingerprint,
+                               hostB: transport.remoteHostString,
+                               keyB: transport.pairingKey)
+    }
+
+    private func adoptSession(_ entry: ConnEntry, oneConnection: Bool) {
+        let remoteHost = entry.conn.peerAddress.hostString
+        var handoff: (RustQUICConnection, @Sendable () -> Void)?
+        if let current, !current.isFinished {
+            guard !current.isEstablished else {
+                removeControlEntry(entry)
+                entry.conn.closeAndFlush(app: true, error: 0)
+                entry.conn.invalidate()
+                return
+            }
+            quicDebug("server: newer dial supersedes a session still establishing")
+            if !oneConnection,
+               Self.legacyPeerMatches(requireClientAuth: authorize != nil,
+                                      hostA: current.remoteHostString,
+                                      keyA: current.pairingKey,
+                                      hostB: remoteHost,
+                                      keyB: entry.conn.peerCertificate?.fingerprint) {
+                handoff = current.takeDatagramForHandoff()
+            }
+            current.cancel()
+        }
+
+        let transport = QUICTransport(role: .host, queue: queue)
+        transport.remoteHostString = remoteHost
+        transport.pairingKey = entry.conn.peerCertificate?.fingerprint
+        fastControlCID = entry.conn.localCID64
+        fastControlConn = entry.conn
+        transport.attachControl(entry.conn, oneConnection: oneConnection) { [weak self] in
+            self?.removeControlEntry(entry)
+        }
+
+        if !oneConnection {
+            if let pending = pendingDatagram, pairs(pending, with: transport) {
+                pendingDatagram = nil
+                if let (oldConn, oldCleanup) = handoff {
+                    oldConn.closeAndFlush(app: true, error: 0)
+                    oldConn.invalidate()
+                    oldCleanup()
+                }
+                fastDatagramCID = pending.conn.localCID64
+                fastDatagramConn = pending.conn
+                transport.attachDatagram(pending.conn) { [weak self] in
+                    self?.removeDatagramEntry(pending)
+                }
+            } else if let (hConn, hCleanup) = handoff {
+                fastDatagramCID = hConn.localCID64
+                fastDatagramConn = hConn
+                transport.attachDatagram(hConn, cleanup: hCleanup)
+            }
+        }
+
+        transport.onTeardown = { [weak self] finished in
+            if self?.current === finished { self?.current = nil }
+        }
+        current = transport
+        onTransport(transport)
+        onSessionTransport(transport)
+    }
+
+    private func acceptEstablishedDatagram(_ entry: ConnEntry) {
+        if let current, !current.isFinished, !current.isEstablished, !current.oneConnection,
+           pairs(entry, with: current) {
+            quicDebug("server: legacy datagram tunnel paired")
+            fastDatagramCID = entry.conn.localCID64
+            fastDatagramConn = entry.conn
+            current.attachDatagram(entry.conn) { [weak self] in
+                self?.removeDatagramEntry(entry)
+            }
+            return
+        }
+        if let old = pendingDatagram {
+            removeDatagramEntry(old)
+            old.conn.closeAndFlush(app: true, error: 0)
+            old.conn.invalidate()
+        }
+        pendingDatagram = entry
+        entry.conn.onClosed = { [weak self] _, _ in
+            guard let self, self.pendingDatagram === entry else { return }
+            self.pendingDatagram = nil
+            self.removeDatagramEntry(entry)
+            entry.conn.invalidate()
+        }
+    }
+
+    private func answerSignIn(_ entry: ConnEntry) {
+        guard let signIn, signIns.count < Self.maxSignIns,
+              let peer = entry.conn.peerCertificate
+        else {
+            removeControlEntry(entry)
+            entry.conn.closeAndFlush(app: true, error: 0)
+            entry.conn.invalidate()
+            return
+        }
+        let id = ObjectIdentifier(entry.conn)
+        let address = entry.conn.peerAddress.hostString
+        let exchange = SignInExchange(conn: entry.conn, queue: queue, handle: { request, reply in
+            signIn(request, peer, address, reply)
+        }, onEnd: { [weak self] in
+            self?.signIns[id] = nil
+            self?.removeControlEntry(entry)
+        })
+        signIns[id] = exchange
+        exchange.start()
+        queue.asyncAfter(deadline: .now() + Self.signInTimeoutS) { [weak exchange] in
+            exchange?.end()
+        }
+    }
+
+    private func removeControlEntry(_ entry: ConnEntry) {
+        if fastControlConn === entry.conn {
+            fastControlConn = nil
+            fastControlCID = 0
+        }
+        if pendingControlBatch === entry.conn {
+            pendingControlBatch = nil
+        }
+        for cid in entry.cids where controlConnsByCID[cid] === entry {
+            controlConnsByCID[cid] = nil
+        }
+    }
+
+    private func removeDatagramEntry(_ entry: ConnEntry) {
+        if fastDatagramConn === entry.conn {
+            fastDatagramConn = nil
+            fastDatagramCID = 0
+        }
+        if pendingDatagramBatch === entry.conn {
+            pendingDatagramBatch = nil
+        }
+        for cid in entry.cids where datagramConnsByCID[cid] === entry {
+            datagramConnsByCID[cid] = nil
         }
     }
 }

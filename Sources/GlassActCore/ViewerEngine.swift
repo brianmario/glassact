@@ -1,4 +1,5 @@
 import Accelerate
+import Darwin
 public import Foundation
 public import GlassActWire
 import GlassActCodec
@@ -42,6 +43,9 @@ public struct ViewerStats: Sendable {
     public var recordsRejectedNacked = 0
     /// Video frames a region decoder could not decode (see VideoRegionDecoder).
     public var videoDecodeFailures = 0
+    /// Video decoder silent stalls detected (decode timeout, dropped frame,
+    /// `noErr` with no image, or tick-polled stall watchdog — §5).
+    public var videoDecoderStalls = 0
     /// SYNC_REQUESTs sent: an undecodable region asking the host for a
     /// sync frame instead of failing the session (§5).
     public var videoSyncRequests = 0
@@ -56,6 +60,8 @@ public struct ViewerStats: Sendable {
     public var deltaBaseMisses = 0
     public var reasmExpired = 0
     public var lossyPaintsApplied = 0
+    /// Transient lossy VP8 tiles (`Opcode.webp`, #121) applied to the canvas.
+    public var lossyTilesApplied = 0
     /// Total wire bytes received (control + datagrams + video stream) —
     /// the app samples this for the title-bar bandwidth readout.
     public var bytesIn = 0
@@ -81,12 +87,18 @@ public final class ViewerEngine: @unchecked Sendable {
 
     public private(set) var state: EngineState = .awaitingHello
     public private(set) var stats = ViewerStats()
-    /// Viewer-clock minus host-clock (µs), min-filtered over PINGs; nil until
+    /// Viewer-clock minus host-clock (µs), sliding-window min-filtered over PINGs
+    /// (30 s buckets so clock drift over multi-hour sessions stays tracked); nil until
     /// the first PING. Telemetry only (glass-to-glass across machines).
-    public private(set) var hostClockOffsetEstimateUS: Int64?
+    private var clockOffsetEstimator = ClockOffsetEstimator()
+    public var hostClockOffsetEstimateUS: Int64? { clockOffsetEstimator.estimateUS }
     /// Host caps from the last HELLO (e.g. WireCaps.windowList gates
     /// single-window mode on the viewer UI).
     public private(set) var hostCaps: UInt32 = 0
+    /// Cumulative color capability bits advertised by the host across HELLO offers
+    /// (pre-finalization HELLO advertises all host-supported tiers; finalized HELLO
+    /// carries only the active `ColorMode.requiredCaps`).
+    public private(set) var hostOfferedColorCaps: UInt32 = 0
     /// When the last RECEIVED report went (`WireCaps.deliveryReports`), and
     /// the byte count it carried.
     private var lastReceivedReportUS: UInt64 = 0
@@ -110,8 +122,63 @@ public final class ViewerEngine: @unchecked Sendable {
     /// Single-window mode: host → viewer, the pickable-window snapshot.
     /// The app shows the picker; the choice comes back via sendWindowSelect.
     public var onWindowList: ((_ windows: [WireWindow]) -> Void)?
-    /// The host ended the session on purpose (single-window mode: the shared
-    /// window closed). The app shows why and does NOT redial.
+    /// Host → viewer, the screen list.
+    public var onDisplayList: ((_ displays: [WireDisplay]) -> Void)?
+    /// Host → viewer, the answer to a DISPLAY_SELECT.
+    public var onDisplaySelected: ((_ result: WireDisplaySelection) -> Void)?
+    /// The handshake is done and the session runs (once, not for in-session re-HELLOs),
+    /// with what the host offers.
+    public var onRunning: ((_ hostCaps: UInt32) -> Void)?
+
+    /// Playback is opt-in. Headless engines have no device or audio offer.
+    package var audioCapabilities: UInt32 = 0
+    package var initialAudioConfig: AudioConfig?
+    /// Optional bitrate preset resolved against the negotiated channel layout once `HELLO` settles
+    /// (used when `initialAudioConfig.bitrateBPS == 0` so e.g. 7.1→Stereo fallback gets Stereo's preset kbps).
+    package var initialAudioBitratePreset: AudioBitratePreset = .balanced
+    package var onAudioPacket: ((AudioDatagram, Data, UInt32, UInt64) -> Void)?
+    package var onAudioWirePacket: ((AudioWirePacket, Data, UInt32, Bool, Bool, UInt64) -> Void)?
+    package var onAudioReset: (() -> Void)?
+    private var audioPaused = false
+    private var audioBlocked = false
+    private var commonAudio: UInt32 { WireCaps.commonAudio(audioCapabilities, hostCaps) }
+    package var commonAudioEnhanced: Bool { WireCaps.commonAudioEnhanced(audioCapabilities, hostCaps) }
+    package var commonAudioRedundancy: Bool { WireCaps.commonAudioRedundancy(audioCapabilities, hostCaps) }
+
+    /// Sends live `AUDIO_CONFIG` (`0x20`) to the Host when `WireCaps.audioEnhanced` is negotiated.
+    package func sendAudioConfig(_ config: AudioConfig) {
+        initialAudioConfig = config
+        guard state == .running, commonAudioEnhanced else { return }
+        sendControl(.audioConfig(
+            bitrateBPS: config.bitrateBPS,
+            frameDuration: config.frameDuration.wireCode,
+            fecMode: config.fecMode.wireCode
+        ))
+    }
+
+    /// Sends `AUDIO_FEEDBACK` (`0x21`) to the Host when `WireCaps.audioEnhanced` is negotiated.
+    package func sendAudioFeedback(_ feedback: AudioFeedback) {
+        guard state == .running, commonAudioEnhanced else { return }
+        sendControl(.audioFeedback(
+            generation: feedback.generation,
+            lossPermille: feedback.lossPermille,
+            unrecoveredPermille: feedback.unrecoveredPermille,
+            jitterUS: feedback.jitterUS,
+            playoutDelayUS: feedback.playoutDelayUS
+        ))
+    }
+
+    package func stopAudio() {
+        audioCapabilities = 0
+        initialAudioConfig = nil
+        onAudioReset?()
+        onAudioPacket = nil
+        onAudioWirePacket = nil
+        onAudioReset = nil
+    }
+    /// The host ended the session on purpose (someone at the Mac disconnected
+    /// this viewer, or in single-window mode the shared window closed). The
+    /// app shows why and does NOT redial.
     public var onHostEndedSession: ((_ reason: String) -> Void)?
     /// The engine entered `.failed` (terminal: incompatible or malformed
     /// peer, undecodable video). It sends nothing more; the app must tear
@@ -129,6 +196,52 @@ public final class ViewerEngine: @unchecked Sendable {
     /// queue AFTER the canvas is reallocated; the app rebuilds its present
     /// surfaces to the new grid. Not fired for the first HELLO.
     public var onGeometryChanged: ((_ width: Int, _ height: Int) -> Void)?
+    /// Display choice (§4.10): viewer → host, share this display (0 = send the list),
+    /// optionally placing the pointer at a global point as part of the switch.
+    public func sendDisplaySelect(displayID: UInt32, placePointer: Bool = false, x: Int32 = 0, y: Int32 = 0) {
+        guard state == .running else { return }
+        sendControl(.displaySelect(displayID: displayID, placePointer: placePointer, pointerX: x, pointerY: y))
+    }
+    /// Overview snapshots (§4.10): one display's still arrived (DISPLAY_SNAPSHOT, 0x66).
+    public var onDisplaySnapshot: ((WireDisplaySnapshot) -> Void)?
+    /// Overview snapshots (§4.10): ask the host for a still of every offered display.
+    public func sendDisplaySnapshotRequest(maxSide: UInt16) {
+        guard state == .running else { return }
+        sendControl(.displaySnapshotRequest(maxSide: maxSide))
+    }
+    /// Text focus (§4.10): where typing goes on the host (TEXT_FOCUS, 0x64).
+    public var onTextFocus: ((WireTextFocus) -> Void)?
+    /// Remote unlock (§4.10): UNLOCK_STATE (0x68).
+    public var onUnlockState: ((UInt8) -> Void)?
+    /// Remote unlock (§4.10): UNLOCK_TYPE (0x67) — typed by the host only if
+    /// its session is on console and still locked. Encodes directly into a
+    /// wiped raw buffer (no intermediate `[UInt8]` arrays). Returns false if
+    /// the session is not running or `secret` is empty / exceeds
+    /// `UnlockState.maxPasswordBytes`.
+    @discardableResult
+    public func sendUnlockType(_ secret: SecretBytes) -> Bool {
+        guard state == .running else { return false }
+        let scratch = UnsafeMutableRawBufferPointer.allocate(byteCount: ControlFrames.maxUnlockTypeBytes, alignment: 1)
+        defer {
+            if let base = scratch.baseAddress {
+                _ = memset_s(base, scratch.count, 0, scratch.count)
+            }
+            scratch.deallocate()
+        }
+        guard let n = ControlFrames.unlockType(password: secret, into: scratch) else { return false }
+        transport.sendControl(Data(bytes: scratch.baseAddress!, count: n))
+        return true
+    }
+
+    /// Convenience overload copying `[UInt8]` into a wiped `SecretBytes`.
+    @discardableResult
+    public func sendUnlockType(_ bytes: [UInt8]) -> Bool {
+        guard state == .running, (1...UnlockState.maxPasswordBytes).contains(bytes.count) else { return false }
+        let secret = SecretBytes(copying: bytes)
+        defer { secret.wipe() }
+        return sendUnlockType(secret)
+    }
+
     /// Single-window mode: viewer → host, pick a window from the last
     /// WINDOW_LIST (0 reverts to full display).
     public func sendWindowSelect(windowID: UInt32) {
@@ -219,6 +332,10 @@ public final class ViewerEngine: @unchecked Sendable {
     private let transport: any GlassActTransport
     private var deframer = ControlDeframer()
     private let lz4 = LZ4Codec()
+    /// Dedicated single-owner Rust WebP decoder for the tile hot path:
+    /// zero lock overhead, zero steady-state allocations (INV-7), and keeps
+    /// 64×64 tile scratch separate from keyframe stripe scratch.
+    private let webp = RustWebPDecoder()
     private var canvas: UnsafeMutableRawBufferPointer?
     private var tileSeq = ContiguousArray<UInt32>()
     // Video overlay: region video decodes here, never
@@ -228,9 +345,31 @@ public final class ViewerEngine: @unchecked Sendable {
     // host's STOP reveal, hands it back to the canvas. Canvas-sized,
     // allocated on the first overlay frame.
     private var overlay: UnsafeMutableRawBufferPointer?
+    private var nativeFrames = [NativeVideoFrame?](repeating: nil, count: VideoRegionTable.nativeSlotCount)
+    private var nativeCopied = [Bool](repeating: false, count: VideoRegionTable.nativeSlotCount)
+    private var nativeStamps = [UInt32](repeating: 0, count: VideoRegionTable.nativeSlotCount)
+    private var nativeQueue: DispatchQueue?
+    private var pendingDecodes = [VTRegionDecoder?](repeating: nil, count: VideoRegionTable.nativeSlotCount)
+    private var deferredVideoMessage: VideoMessage?
+
+    private var hasAnyPendingDecode: Bool {
+        pendingDecodes.contains(where: { $0 != nil })
+    }
+
+    /// Enable native VT output for subsequent pinned/tandem regions. The caller
+    /// provides this engine's own queue and drives tick() in uptime µs.
+    /// Headless engines keep the synchronous, deterministic BGRA path.
+    package func enableNativeVideo(on applyQueue: DispatchQueue) {
+        nativeQueue = applyQueue
+    }
+
     private var overlaySeq = ContiguousArray<UInt32>()
     private var overlayOn = ContiguousArray<Bool>()
+    /// Per-tile owning region slot (`0..<slotCount`), with bit `0x80` set while
+    /// the tile reads directly from `nativeFrames[slot]` instead of CPU `overlay`.
+    private var overlayRegion = ContiguousArray<UInt8>()
     private var decodeScratch: UnsafeMutableRawBufferPointer
+    private let lsbDecodeScratch: UnsafeMutableRawBufferPointer
     private var scrollWrites: ContiguousArray<Bool> = [] // SCROLL op: per-tile "this op writes it"
     private var scrollSkipped = ContiguousArray<UInt16>() // SCROLL_ACK report, capacity = tile count
     /// Encode buffer for the per-batch control frames (ACK, NACK, SCROLL_ACK,
@@ -239,6 +378,8 @@ public final class ViewerEngine: @unchecked Sendable {
     /// allocation left per message is the Data the transport API takes.
     private let controlScratch: UnsafeMutableRawBufferPointer
     private var appliedCaptureTS = ContiguousArray<UInt64>()
+    /// Host capture timestamp (µs) of the newest video region frame applied since the last present.
+    private var latestAppliedVideoCaptureUS: UInt64 = 0
     // Components: values stored inline (no per-datagram ARC or indirection),
     // confined to this engine's queue like everything else here. Canvas,
     // tileSeq, stats and the control stream stay with the engine; components
@@ -249,19 +390,34 @@ public final class ViewerEngine: @unchecked Sendable {
     private var keyframes = KeyframeApplier()
     private var video: VideoRegionTable
     private var acks = AckTracker()
-    private let supportedVideoCodecs: [UInt8]
+    /// Video caps for HELLO_OK: one bit per codec this viewer decodes (`ViewerVideoDecoders`),
+    /// none without decoders (headless agents run video-less).
+    private let videoCaps: UInt32
     /// Codec of the (first) active video region, nil when none is live.
     /// Engine-queue confined, like everything else here.
     public var activeVideoCodec: UInt8? {
         video.activeCodec
+    }
+
+    /// Number of currently active video regions on this Viewer.
+    public var activeVideoRegionCount: Int {
+        video.activeRegionCount
     }
     /// Fired on the engine queue when a video START lands (codec id) or the
     /// last region STOPs (nil) — status/log surface for the app.
     public var onVideoCodecChanged: ((UInt8?) -> Void)?
     /// The host's `HostNotice` changed (`HostNotice.none`: nothing to show).
     public var onHostNotice: ((UInt8) -> Void)?
+    /// HOST_DISPLAY: the pixel size of the display the host shares (`WireCaps.hostDisplaySize`,
+    /// which this viewer always asks for). Engine queue.
+    public var onHostDisplay: ((_ width: Int, _ height: Int) -> Void)?
     /// Connect milestones (see SessionMilestones). Engine-queue.
     public private(set) var milestones = SessionMilestones()
+    /// True once real content (a tile, keyframe or video frame) has arrived
+    /// for the *current* canvas grid (reset to false on every `configure` /
+    /// `reconfigure`, unlike `milestones` which records connect-to-first-picture
+    /// once per session). Engine-queue confined.
+    public private(set) var hasCurrentPicture = false
     /// `nowUS` of the datagram being applied (tile milestones).
     private var rxNowUS: UInt64 = 0
     private var videoDeframer = VideoDeframer()
@@ -280,26 +436,74 @@ public final class ViewerEngine: @unchecked Sendable {
     /// and re-offers. Nil = Native (accept whatever the host has).
     public var requestedGeometry: (mode: UInt8, widthPoints: Int, heightPoints: Int, scale: Int)?
 
+    /// Set before HELLO for an interactive display above 60 Hz. Headless
+    /// sessions and unknown displays keep the legacy capture ceiling.
+    public var requestHighRefresh = false
+
+    /// Color capability bits this Viewer requests (`ColorPreference.requestedCaps(...)`).
+    /// Zero by default (headless agents and legacy tests stay in sRGB 8-bit).
+    public var requestedColorCaps: UInt32 = 0
+
+    /// Active pixel format and color space of the current canvas (§3.2, §3.8).
+    public private(set) var colorMode: ColorMode = .sRGB8
+
+    /// Fired on `applyQueue` when the active color mode changes (at initial
+    /// handshake or on an in-session re-HELLO).
+    public var onColorModeChanged: ((ColorMode) -> Void)?
+
     /// Cursor as metadata: whether to advertise WireCaps.cursor. Client
     /// policy — metadata mode wins on pointer latency but can mis-report
     /// transient cursor shapes (drag badges); opting out keeps the host
     /// burning the pointer into pixels.
     private let advertiseCursor: Bool
+    /// Whether to advertise `WireCaps.lossyTiles` (`Opcode.webp`, #121):
+    /// interactive viewers enable it so video-less motion goes lossy-first;
+    /// lossless-only headless agents (`video: false`) disable it.
+    private let advertiseLossyTiles: Bool
+    /// Whether to advertise `WireCaps.webpl10` (8+2 bit-split 10-bit VP8L tiles and
+    /// 10-bit keyframes) when negotiating a 10-bit/HDR session. Default `true`; tests
+    /// may disable it to emulate older 10-bit Viewers.
+    public var advertiseWebPL10 = true
 
-    public init(transport: any GlassActTransport,
-                videoDecoderFactory: (() -> any VideoRegionDecoder)? = nil,
-                supportedVideoCodecs: [UInt8] = [VideoCodec.hevc],
-                advertiseCursor: Bool = true) {
+    /// One decoder for every codec it offers: `supportedVideoCodecs`, one caps bit each
+    /// (`WireCaps.bit(forVideoCodec:)`; the rig's mock codecs, and VideoToolbox's).
+    public convenience init(transport: any GlassActTransport,
+                            videoDecoderFactory: (() -> any VideoRegionDecoder)? = nil,
+                            supportedVideoCodecs: [UInt8] = [VideoCodec.hevc],
+                            advertiseCursor: Bool = true,
+                            advertiseLossyTiles: Bool = true,
+                            advertiseMultiRegion: Bool = false) {
+        let caps = supportedVideoCodecs.reduce(UInt32(0)) { $0 | WireCaps.bit(forVideoCodec: $1) }
+            | (advertiseMultiRegion ? WireCaps.videoMultiRegion : 0)
+        self.init(transport: transport, videoCaps: videoDecoderFactory == nil ? 0 : caps,
+                  decoders: videoDecoderFactory.map { f in { _ in f() } },
+                  advertiseCursor: advertiseCursor, advertiseLossyTiles: advertiseLossyTiles)
+    }
+
+    /// A decoder a codec, and the caps `videoDecoders` offers (nil: no video).
+    public convenience init(transport: any GlassActTransport, videoDecoders: ViewerVideoDecoders?,
+                            advertiseCursor: Bool = true,
+                            advertiseLossyTiles: Bool = true) {
+        self.init(transport: transport, videoCaps: videoDecoders?.caps ?? 0,
+                  decoders: videoDecoders.map { d in { d.decoder(forCodec: $0) } },
+                  advertiseCursor: advertiseCursor, advertiseLossyTiles: advertiseLossyTiles)
+    }
+
+    private init(transport: any GlassActTransport, videoCaps: UInt32,
+                 decoders: ((UInt8) -> (any VideoRegionDecoder)?)?,
+                 advertiseCursor: Bool, advertiseLossyTiles: Bool) {
         self.transport = transport
         self.advertiseCursor = advertiseCursor
-        self.video = VideoRegionTable(decoderFactory: videoDecoderFactory)
-        self.supportedVideoCodecs = supportedVideoCodecs
+        self.advertiseLossyTiles = advertiseLossyTiles
+        self.video = VideoRegionTable(decoders: decoders)
+        self.videoCaps = decoders == nil ? 0 : videoCaps
         // One spare byte: the Compression framework returns dst.count for a
         // stream that decodes to MORE than fits, so with an exactly-sized
         // buffer an oversize LZ4/LZBITMAP payload would pass the `== tightLen`
         // checks with truncated content. With the spare byte it decodes to
         // tightLen + 1 and fails them.
         decodeScratch = .allocate(byteCount: Self.maxTilePayload + 1, alignment: 64)
+        lsbDecodeScratch = .allocate(byteCount: WebPL10Codec.fullTileLsbBytes + 1, alignment: 64)
         let maxTiles = (TileGrid.maxDimension / TileGrid.tileSize) * (TileGrid.maxDimension / TileGrid.tileSize)
         controlScratch = .allocate(byteCount: max(ControlFrames.maxAckBytes,
                                                   ControlFrames.scrollAckBytes(skippedCount: maxTiles)),
@@ -308,15 +512,10 @@ public final class ViewerEngine: @unchecked Sendable {
 
     deinit {
         controlScratch.deallocate()
+        lsbDecodeScratch.deallocate()
         decodeScratch.deallocate()
         canvas?.deallocate()
         overlay?.deallocate()
-    }
-
-    /// Video caps for HELLO_OK: one bit per supported codec, none without a
-    /// decoder factory (headless agents run video-less).
-    private var videoCaps: UInt32 {
-        video.decodesRegions ? supportedVideoCodecs.reduce(0) { $0 | WireCaps.bit(forVideoCodec: $1) } : 0
     }
 
     /// Tiles currently presenting video from the overlay (0 once a dissolve
@@ -349,6 +548,7 @@ public final class ViewerEngine: @unchecked Sendable {
             switch message {
             case let .hello(ver, width, height, tileSize, pixfmt, hostCaps):
                 self.hostCaps = hostCaps
+                hostOfferedColorCaps |= hostCaps & WireCaps.colorAll
                 milestones.hellos += 1
                 if milestones.firstHelloUS == 0 { milestones.firstHelloUS = max(nowUS, 1) }
                 // In-session geometry change (§4.10): a HELLO while already running
@@ -360,23 +560,40 @@ public final class ViewerEngine: @unchecked Sendable {
                 if state == .running {
                     guard WireVersion.isCompatible(ver),
                           tileSize == UInt8(TileGrid.tileSize),
-                          pixfmt == PixelFormat.bgra8sRGB,
+                          let resolvedColor = ColorMode.fromHello(pixfmt: pixfmt, hostCaps: hostCaps,
+                                                                  viewerRequestedCaps: requestedColorCaps),
                           width >= 1, height >= 1, width <= TileGrid.maxDimension, height <= TileGrid.maxDimension
                     else {
                         // Ignoring it would leave the host holding pixels for
                         // a HELLO_OK that never comes — a silent wedge. Fail
                         // loudly so the app reconnects.
-                        enterFailed("in-session HELLO rejected (\(width)×\(height), ver \(ver))")
+                        enterFailed("in-session HELLO rejected (\(width)×\(height), ver \(ver), pixfmt \(pixfmt))")
                         return
                     }
-                    if Int(width) != grid?.width || Int(height) != grid?.height {
-                        reconfigure(width: Int(width), height: Int(height))
-                        onGeometryChanged?(Int(width), Int(height))
+                    // Every in-session HELLO comes from a freshly built HostEngine
+                    // (even when the new target — e.g. a fullscreen window or a second
+                    // identical display — has the same pixel dimensions as before).
+                    // Reconfigure unconditionally so decoders, cache and picture-ready
+                    // state reset with the host, and onGeometryChanged always fires.
+                    if hasAnyPendingDecode || deferredVideoMessage != nil {
+                        // Every complete message already queued is scoped to
+                        // the old HELLO. Retain any partial TLV for framing.
+                        deferredVideoMessage = nil
+                        while videoDeframer.next() != nil {}
+                        guard !videoDeframer.isMalformed else {
+                            enterFailed("malformed video stream")
+                            return
+                        }
                     }
+                    onAudioReset?()
+                    let previousColor = colorMode
+                    reconfigure(width: Int(width), height: Int(height), colorMode: resolvedColor)
+                    if resolvedColor != previousColor { onColorModeChanged?(resolvedColor) }
+                    onGeometryChanged?(Int(width), Int(height))
                     // Accept unconditionally in-session (geoMode 0): window mode
                     // is host-authoritative — no geometry to negotiate.
                     sendControl(.helloOK(ver: WireVersion.current,
-                                         caps: (advertiseCursor ? WireCaps.cursor : 0) | videoCaps,
+                                         caps: helloOKCaps,
                                          geoMode: GeometryMode.none, geoWidth: 0, geoHeight: 0, geoScale: 0))
                     break
                 }
@@ -403,7 +620,7 @@ public final class ViewerEngine: @unchecked Sendable {
                 // Reply first so the host learns our version even on mismatch;
                 // both sides then fail symmetrically.
                 sendControl(.helloOK(ver: WireVersion.current,
-                                     caps: (advertiseCursor ? WireCaps.cursor : 0) | videoCaps,
+                                     caps: helloOKCaps,
                                      geoMode: geo?.mode ?? GeometryMode.none,
                                      geoWidth: UInt16(clamping: geo?.w ?? 0),
                                      geoHeight: UInt16(clamping: geo?.h ?? 0),
@@ -422,12 +639,14 @@ public final class ViewerEngine: @unchecked Sendable {
                 if !WireVersion.isCompatible(ver) { onIncompatibleHost?(ver) }
                 guard WireVersion.isCompatible(ver),
                       tileSize == UInt8(TileGrid.tileSize),
-                      pixfmt == PixelFormat.bgra8sRGB,
+                      let resolvedColor = ColorMode.fromHello(pixfmt: pixfmt, hostCaps: hostCaps,
+                                                              viewerRequestedCaps: requestedColorCaps),
                       width >= 1, height >= 1, width <= TileGrid.maxDimension, height <= TileGrid.maxDimension // INV-6: bound canvas allocation
                 else {
-                    enterFailed("HELLO rejected (\(width)×\(height), ver \(ver))")
+                    enterFailed("HELLO rejected (\(width)×\(height), ver \(ver), pixfmt \(pixfmt))")
                     return
                 }
+                colorMode = resolvedColor
                 configure(width: Int(width), height: Int(height))
                 state = .running
                 milestones.runningUS = max(nowUS, 1)
@@ -436,12 +655,29 @@ public final class ViewerEngine: @unchecked Sendable {
                                       preferSharpness: policy.preferSharpness,
                                       preferSmoothness: policy.preferSmoothness)
                 }
+                if let audioCfg = initialAudioConfig, commonAudioEnhanced {
+                    let effectiveBPS: UInt32
+                    if audioCfg.bitrateBPS > 0 {
+                        effectiveBPS = audioCfg.bitrateBPS
+                    } else if initialAudioBitratePreset != .balanced,
+                              let negotiatedLayout = AudioChannelLayout.highestSupported(in: commonAudio) {
+                        effectiveBPS = initialAudioBitratePreset.bitrateBPS(for: negotiatedLayout)
+                    } else {
+                        effectiveBPS = 0
+                    }
+                    sendControl(.audioConfig(
+                        bitrateBPS: effectiveBPS,
+                        frameDuration: audioCfg.frameDuration.wireCode,
+                        fecMode: audioCfg.fecMode.wireCode
+                    ))
+                }
+                onColorModeChanged?(resolvedColor)
+                onRunning?(hostCaps)
             case let .ping(nonce, tUS):
                 // Cross-machine clock offset estimate for glass-to-glass
                 // telemetry: (viewer now − host send time) = offset + one-way
-                // delay; the minimum over samples is the tightest bound.
-                let offsetSample = Int64(bitPattern: nowUS) &- Int64(bitPattern: tUS)
-                hostClockOffsetEstimateUS = min(hostClockOffsetEstimateUS ?? offsetSample, offsetSample)
+                // delay; windowed minimum filters RTT spikes while tracking drift.
+                clockOffsetEstimator.recordSample(viewerUS: nowUS, hostUS: tUS)
                 sendFrame { ControlFrames.pong(nonce: nonce, tUS: tUS, recvTUS: nowUS, into: $0) }
             case let .scroll(frameSeq, x, y, width, height, dx, dy):
                 applyScroll(seq: frameSeq, x: Int(x), y: Int(y),
@@ -455,21 +691,39 @@ public final class ViewerEngine: @unchecked Sendable {
                 onClipboard?(format, data)
             case let .windowList(windows):
                 onWindowList?(windows)
+            case let .displayList(displays):
+                onDisplayList?(displays)
+            case let .displaySelected(result):
+                onDisplaySelected?(result)
+            case let .displaySnapshot(snapshot):
+                onDisplaySnapshot?(snapshot)
             case let .windowControl(action, _, _):
-                // Host → viewer endSession: the shared window is gone (closed,
-                // or its app quit) — the session is over, not interrupted.
+                // Host → viewer endSession: the session is over, not interrupted —
+                // someone at the Mac disconnected this viewer, or the shared window
+                // is gone (closed, or its app quit). Older hosts send it only for
+                // the window.
                 if action == WindowAction.endSession {
-                    onHostEndedSession?("the shared window was closed on the host")
+                    stopAudio()
+                    onHostEndedSession?("it was disconnected at the Mac, or the shared window closed")
                 }
             case let .agentScope(control, reason):
                 onAgentScope?(control, reason)
             case let .uiTree(requestID, status, json):
                 onUITree?(requestID, status, json)
             case let .hostNotice(code):
+                audioBlocked = code != HostNotice.none
+                if audioBlocked { onAudioReset?() }
                 onHostNotice?(code)
+            case let .hostDisplay(width, height):
+                onHostDisplay?(Int(width), Int(height))
+            case let .textFocus(focus):
+                onTextFocus?(focus)
+            case let .unlockState(state):
+                onUnlockState?(state)
             case .helloOK, .ack, .pong, .scrollAck, .pauseHint, .keyframeAck, .deltaNack,
                  .resize, .input, .quality, .windowSelect, .viewerLog, .textInput, .agentState, .uiTreeRequest,
-                 .viewerInfo, .syncRequest, .received, .viewerBye:
+                 .viewerInfo, .syncRequest, .received, .viewerBye, .displaySelect, .displaySnapshotRequest,
+                 .unlockType, .audioConfig, .audioFeedback:
                 break // viewer-originated / not addressed to the viewer
             }
         }
@@ -481,6 +735,7 @@ public final class ViewerEngine: @unchecked Sendable {
     private func enterFailed(_ reason: String) {
         guard state != .failed else { return }
         state = .failed
+        stopAudio()
         onFailed?(reason)
     }
 
@@ -492,11 +747,49 @@ public final class ViewerEngine: @unchecked Sendable {
         guard state == .running else { return }
         stats.bytesIn += data.count
         deliveredBytes += data.count
+        // While VT is busy, leave later messages (especially REVEAL
+        // and STOP) in stream order in the existing deframer. Bound that
+        // backlog independently of the per-message cap (INV-6).
+        let backlogLimit = 2 * (Int(VideoDeframer.maxBodyLength) + 5)
+        if nativeQueue != nil, data.count > backlogLimit - videoDeframer.bufferedByteCount {
+            enterFailed("video decode backlog exceeded")
+            return
+        }
         videoDeframer.append(data)
+        drainVideo(nowUS: nowUS)
+    }
+
+    private func drainVideo(nowUS: UInt64) {
         // `state` re-checked per message: a region escalating to .failed
         // mid-chunk must not let a later keyframe apply and ACK.
-        while state == .running, let event = videoDeframer.next() {
-            guard case let .message(message) = event else { continue }
+        // Multiple native slots (`0..<nativeSlotCount`) may decode in parallel
+        // (e.g. half-5K HEVC + half-5K AV1 on separate hardware media engines),
+        // while every region's own START/FRAME/REVEAL/STOP stays strictly ordered.
+        while state == .running {
+            let message: VideoMessage
+            if let deferred = deferredVideoMessage {
+                message = deferred
+            } else {
+                guard let event = videoDeframer.next() else { break }
+                guard case let .message(nextMessage) = event else { continue }
+                message = nextMessage
+            }
+            let blocked: Bool
+            switch message {
+            case let .start(region, _, _, _, _, _, _, _),
+                 let .frame(region, _, _, _, _, _, _),
+                 let .stop(region, _, _),
+                 let .reveal(region, _, _):
+                let r = Int(region)
+                blocked = r < pendingDecodes.count ? pendingDecodes[r] != nil : hasAnyPendingDecode
+            case .keyframe:
+                blocked = hasAnyPendingDecode
+            }
+            if blocked {
+                deferredVideoMessage = message
+                break
+            }
+            deferredVideoMessage = nil
             switch message {
             case let .start(region, generation, x, y, w, h, codec, config):
                 if milestones.videoStartUS == 0 { milestones.videoStartUS = max(nowUS, 1) }
@@ -520,8 +813,11 @@ public final class ViewerEngine: @unchecked Sendable {
                 let painted = stats.keyframesApplied + stats.lossyPaintsApplied
                 applyKeyframe(seq: seq, x: Int(x), y: Int(y), w: Int(w), h: Int(h),
                               codec: codec, stripes: stripes)
-                if milestones.firstKeyframeUS == 0, stats.keyframesApplied + stats.lossyPaintsApplied > painted {
-                    milestones.firstKeyframeUS = max(nowUS, 1)
+                if stats.keyframesApplied + stats.lossyPaintsApplied > painted {
+                    hasCurrentPicture = true
+                    if milestones.firstKeyframeUS == 0 {
+                        milestones.firstKeyframeUS = max(nowUS, 1)
+                    }
                 }
             }
         }
@@ -536,20 +832,27 @@ public final class ViewerEngine: @unchecked Sendable {
 
     /// The transport replaced or lost the video stream (see QUICTransport
     /// `onVideoReset`): discard any partial TLV so the new stream's bytes
-    /// frame from scratch. Regions resynchronize from the host's next START.
+    /// frame from scratch. Regions resynchronize from the host's next START,
+    /// or in place from a sync frame: frames of a live region that predict
+    /// from ones lost with the old stream aren't shown (`awaitSyncAll`).
     public func resetVideoStream() {
         videoDeframer = VideoDeframer()
+        deferredVideoMessage = nil
+        for i in 0..<pendingDecodes.count { pendingDecodes[i] = nil }
+        video.awaitSyncAll()
     }
 
     /// Lossless keyframe apply (§4.7, see KeyframeApplier); the ACK goes out only on
     /// successful lossless application.
     private func applyKeyframe(seq: UInt32, x: Int, y: Int, w: Int, h: Int,
                                codec: UInt8, stripes: [[UInt8]]) {
-        guard let grid, let canvas else {
+        guard let grid, let canvas,
+              !(codec == KeyframeCodec.webpLossyStriped && colorMode.is10Bit) else {
             stats.keyframesDropped += 1
             return
         }
         switch keyframes.apply(seq: seq, x: x, y: y, w: w, h: h, codec: codec, stripes: stripes,
+                               colorMode: colorMode,
                                canvas: canvas, grid: grid, tileSeq: &tileSeq, dirty: &dirty) {
         case .dropped:
             stats.keyframesDropped += 1
@@ -565,10 +868,14 @@ public final class ViewerEngine: @unchecked Sendable {
                                  x: Int, y: Int, w: Int, h: Int,
                                  codec: UInt8, config: [UInt8]) {
         // Only a codec this viewer offered in HELLO_OK: a host can't wake a
-        // decoder (hardware AV1, say) the person never opted into.
-        guard let grid, videoCaps & WireCaps.bit(forVideoCodec: codec) != 0,
+        // decoder (hardware AV1, say) the person never opted into. AV1 under
+        // either AV1 bit (§3.8): the decoders pick VideoToolbox's or Glass
+        // Act's by what they offered.
+        guard let grid, videoCaps & WireCaps.viewerBits(forVideoCodec: codec, glassActAV1: true) != 0,
+              (!colorMode.is10Bit || codec != VideoCodec.av1 || videoCaps & WireCaps.videoAV1_10Bit != 0),
               video.start(region: region, generation: generation, x: x, y: y, w: w, h: h,
-                          codec: codec, config: config, grid: grid) else {
+                          codec: codec, config: config, grid: grid, native: nativeQueue != nil,
+                          colorMode: colorMode) else {
             stats.videoDropped += 1
             return
         }
@@ -579,37 +886,109 @@ public final class ViewerEngine: @unchecked Sendable {
     private func applyVideoFrame(region: Int, generation: UInt32, stamp: UInt32,
                                  sync: Bool, captureUS: UInt64, claims: VideoClaims,
                                  data: [UInt8], nowUS: UInt64) {
-        guard let canvas, let grid else {
+        guard let grid, video.isCurrent(region: region, generation: generation) else {
             stats.videoDropped += 1
             return
         }
-        if overlay == nil {
-            let o = UnsafeMutableRawBufferPointer.allocate(byteCount: canvas.count, alignment: 16_384)
-            o.baseAddress!.initializeMemory(as: UInt8.self, repeating: 0, count: canvas.count)
-            overlay = o
+        if let nativeQueue, region < pendingDecodes.count,
+           let decoder = video.nativeDecoder(region: region, generation: generation) {
+            let submitted = decoder.submitNative(data, sync: sync, nowUS: nowUS, callbackQueue: nativeQueue) {
+                [weak self] frame in
+                guard let self, state == .running, let pending = pendingDecodes[region], pending === decoder else { return }
+                pendingDecodes[region] = nil
+                let now = MonotonicClock.nowUS
+                finishNative(frame, region: region, generation: generation, stamp: stamp, claims: claims,
+                             captureUS: captureUS, stalled: decoder.lastDecodeStalled, nowUS: now)
+                drainVideo(nowUS: now)
+            }
+            if submitted {
+                pendingDecodes[region] = decoder
+            } else {
+                finishNative(nil, region: region, generation: generation, stamp: stamp, claims: claims,
+                             captureUS: captureUS, stalled: false, nowUS: nowUS)
+            }
+            return
+        }
+        // On a codec/region transition the first BGRA frame may only
+        // partially cover this slot's prior image. Preserve it without
+        // disturbing any other active native slot.
+        ensureOverlay()
+        if region < nativeFrames.count, nativeFrames[region] != nil {
+            guard materializeNativeSlot(region) else {
+                enterFailed("could not read video overlay")
+                return
+            }
         }
         let result = video.applyFrame(region: region, generation: generation, stamp: stamp,
                                       sync: sync, claims: claims, data: data, nowUS: nowUS,
                                       overlay: overlay!, grid: grid, tileSeq: tileSeq, dirty: &dirty,
-                                      overlaySeq: &overlaySeq, overlayOn: &overlayOn)
+                                      overlaySeq: &overlaySeq, overlayOn: &overlayOn,
+                                      overlayRegion: &overlayRegion)
+        recordVideo(result, region: region, generation: generation, captureUS: captureUS, nowUS: nowUS)
+    }
+
+    private func finishNative(_ frame: NativeVideoFrame?, region: Int, generation: UInt32, stamp: UInt32,
+                              claims: VideoClaims, captureUS: UInt64, stalled: Bool, nowUS: UInt64) {
+        guard let grid else { return }
+        if let frame, region < nativeFrames.count, let old = nativeFrames[region],
+           (old.x != frame.x || old.y != frame.y || old.width != frame.width || old.height != frame.height) {
+            // Slot rect changed (e.g. tandem <-> full-screen): preserve any visible
+            // tiles still backed by `old` outside the new frame's bounds.
+            let nativeTag = VideoRegionTable.overlayRegionNativeBit | UInt8(region)
+            var hasOutside = false
+            for t in 0..<grid.count where overlayShows(t) && overlayRegion[t] == nativeTag {
+                let (tx, ty, _, _) = grid.rect(of: t)
+                if tx < frame.x || ty < frame.y || tx >= frame.x + frame.width || ty >= frame.y + frame.height {
+                    hasOutside = true
+                    break
+                }
+            }
+            if hasOutside, !materializeNativeSlot(region) {
+                enterFailed("could not read video overlay")
+                return
+            }
+        }
+        let result = video.finishNative(region: region, generation: generation, stamp: stamp, claims: claims,
+                                        decoded: frame != nil, stalled: stalled, nowUS: nowUS, grid: grid,
+                                        tileSeq: tileSeq, dirty: &dirty, overlaySeq: &overlaySeq, overlayOn: &overlayOn,
+                                        overlayRegion: &overlayRegion)
+        if result.blits > 0, region < nativeFrames.count {
+            nativeFrames[region] = frame
+            nativeCopied[region] = false
+            nativeStamps[region] = stamp
+        }
+        recordVideo(result, region: region, generation: generation, captureUS: captureUS, nowUS: nowUS)
+    }
+
+    private func recordVideo(_ result: VideoRegionTable.FrameResult, region: Int, generation: UInt32,
+                             captureUS: UInt64, nowUS: UInt64) {
         guard !result.dropped else {
             stats.videoDropped += 1
             return
         }
-        if result.blits > 0 && milestones.firstVideoAppliedUS == 0 {
-            milestones.firstVideoAppliedUS = max(nowUS, 1)
+        if result.blits > 0 {
+            hasCurrentPicture = true
+            if milestones.firstVideoAppliedUS == 0 {
+                milestones.firstVideoAppliedUS = max(nowUS, 1)
+            }
         }
         for _ in 0..<result.blits {
             stats.videoFramesApplied += 1
             // Video-path glass-to-glass: the frame is on the overlay; feed the
             // capture_ts to the same telemetry the tile path uses (present
             // stamps the on-glass time and the app corrects the host offset).
-            if captureUS > 0 && appliedCaptureTS.count < 8192 {
-                appliedCaptureTS.append(captureUS)
+            if captureUS > 0 {
+                if appliedCaptureTS.count < 8192 {
+                    appliedCaptureTS.append(captureUS)
+                }
+                if captureUS > latestAppliedVideoCaptureUS {
+                    latestAppliedVideoCaptureUS = captureUS
+                }
             }
         }
         if !result.decoded {
             stats.videoDecodeFailures += 1
+            if result.stalled { stats.videoDecoderStalls += 1 }
             if result.undecodableTooLong {
                 // Last resort: the sync frames asked for below never got
                 // the region decoding again.
@@ -627,8 +1006,10 @@ public final class ViewerEngine: @unchecked Sendable {
     /// while the region keeps running (see VideoMessage.reveal).
     private func applyVideoReveal(region: Int, generation: UInt32, tiles: [UInt8]) {
         guard video.isCurrent(region: region, generation: generation) else { return }
+        let reg = UInt8(region)
         for t in 0..<min(overlayOn.count, tiles.count * 8)
-        where overlayOn[t] && tiles[t >> 3] & (1 << UInt8(t & 7)) != 0 {
+        where overlayOn[t] && (overlayRegion[t] & VideoRegionTable.overlayRegionMask) == reg
+            && tiles[t >> 3] & (1 << UInt8(t & 7)) != 0 {
             overlayOn[t] = false
             dirty.mark(t)
         }
@@ -639,8 +1020,10 @@ public final class ViewerEngine: @unchecked Sendable {
         // Tiles the host says are unchanged under the video show the canvas
         // again now; the rest keep the last video frame until their (newer)
         // repaint record lands.
+        let reg = UInt8(region)
         for t in 0..<min(overlayOn.count, reveal.count * 8)
-        where overlayOn[t] && reveal[t >> 3] & (1 << UInt8(t & 7)) != 0 {
+        where overlayOn[t] && (overlayRegion[t] & VideoRegionTable.overlayRegionMask) == reg
+            && reveal[t >> 3] & (1 << UInt8(t & 7)) != 0 {
             overlayOn[t] = false
             dirty.mark(t)
         }
@@ -658,12 +1041,14 @@ public final class ViewerEngine: @unchecked Sendable {
         tileSeq = ContiguousArray(repeating: 0, count: g.count)
         overlaySeq = ContiguousArray(repeating: 0, count: g.count)
         overlayOn = ContiguousArray(repeating: false, count: g.count)
+        overlayRegion = ContiguousArray(repeating: 0, count: g.count)
         dirty.reset(tileCount: g.count)
         reassembler.reset(tileCount: g.count)
         scrollWrites = ContiguousArray(repeating: false, count: g.count)
         scrollSkipped.removeAll(keepingCapacity: true)
         scrollSkipped.reserveCapacity(g.count)
         tileCache.reset()
+        hasCurrentPicture = false
     }
 
     /// In-session canvas resize (re-HELLO on the live connection, §4.10). Frees
@@ -672,13 +1057,22 @@ public final class ViewerEngine: @unchecked Sendable {
     /// Engine-queue confined. Correctness rests on the host keeping
     /// nextFrameSeq monotonic across its rebuild: tileSeq resets to 0 here, so
     /// every new record (larger seq) wins, and the host re-sends every tile.
-    private func reconfigure(width: Int, height: Int) {
+    private func reconfigure(width: Int, height: Int, colorMode newColorMode: ColorMode) {
+        let oldColorMode = colorMode
         // Live video regions are old-canvas scoped — stop their decoders.
         video.stopAll()
+        deferredVideoMessage = nil
+        for i in 0..<pendingDecodes.count { pendingDecodes[i] = nil }
+        let haveOverlay = copyNativeOverlay()
+        for i in 0..<nativeFrames.count {
+            nativeFrames[i] = nil
+            nativeCopied[i] = false
+            nativeStamps[i] = 0
+        }
         // Free everything configure() reallocates (else the pointers leak);
         // the old canvas first seeds the new one.
         let old = canvas, oldGrid = grid
-        if let old, let oldGrid, let overlay {
+        if haveOverlay, let old, let oldGrid, let overlay {
             // Seed from what was on screen: video, where it showed. A session
             // that just connected shows mostly the pinned region's video, and
             // the canvas under it may still be black (live, 2026-10-26: the
@@ -694,24 +1088,41 @@ public final class ViewerEngine: @unchecked Sendable {
         overlay?.deallocate()
         overlay = nil
         keyframes.releaseScratch()
+        colorMode = newColorMode
         configure(width: width, height: height)
-        if let old, let oldGrid, let canvas, let grid {
+        if let old, let oldGrid, let canvas, let grid, oldColorMode.is10Bit == newColorMode.is10Bit {
             // Until the host's re-sent tiles land, show the old picture scaled
             // to the new size rather than black: on a thin link the re-send
             // takes seconds (auto-scale halves the capture mid-session). The
             // host rebuilt its engine and re-sends every tile, and nothing
             // references these pixels: DELTA checks the base's hash, the tile
             // cache is reset, and SCROLL needs acked tiles.
-            var src = vImage_Buffer(data: old.baseAddress!, height: vImagePixelCount(oldGrid.height),
-                                    width: vImagePixelCount(oldGrid.width), rowBytes: oldGrid.width * 4)
-            var dst = vImage_Buffer(data: canvas.baseAddress!, height: vImagePixelCount(grid.height),
-                                    width: vImagePixelCount(grid.width), rowBytes: grid.width * 4)
-            if vImageScale_ARGB8888(&src, &dst, nil, vImage_Flags(kvImageNoFlags)) == kvImageNoError {
+            if newColorMode.is10Bit {
+                // Packed 10-bit RGB10A2 cannot use 8-bit ARGB8888 interpolation.
+                let srcWords = old.bindMemory(to: UInt32.self)
+                let dstWords = canvas.bindMemory(to: UInt32.self)
+                for y in 0..<grid.height {
+                    let sy = y * oldGrid.height / grid.height
+                    let srcRow = sy * oldGrid.width
+                    let dstRow = y * grid.width
+                    for x in 0..<grid.width {
+                        dstWords[dstRow + x] = srcWords[srcRow + (x * oldGrid.width / grid.width)]
+                    }
+                }
                 for t in 0..<grid.count { dirty.mark(t) }
+            } else {
+                var src = vImage_Buffer(data: old.baseAddress!, height: vImagePixelCount(oldGrid.height),
+                                        width: vImagePixelCount(oldGrid.width), rowBytes: oldGrid.width * 4)
+                var dst = vImage_Buffer(data: canvas.baseAddress!, height: vImagePixelCount(grid.height),
+                                        width: vImagePixelCount(grid.width), rowBytes: grid.width * 4)
+                if vImageScale_ARGB8888(&src, &dst, nil, vImage_Flags(kvImageNoFlags)) == kvImageNoError {
+                    for t in 0..<grid.count { dirty.mark(t) }
+                }
             }
         }
         old?.deallocate()
         appliedCaptureTS.removeAll(keepingCapacity: true)
+        latestAppliedVideoCaptureUS = 0
         acks.reset()
         // NB: the video stream is reliable + ordered and spans the engine swap
         // continuously — do NOT reset videoDeframer here (that
@@ -825,6 +1236,23 @@ public final class ViewerEngine: @unchecked Sendable {
     public func handleDatagram(_ data: Data, nowUS: UInt64) {
         rxNowUS = nowUS
         guard state == .running else { return }
+        // A tile can also have reserved flags set. Require the complete
+        // audio header, including the zero count, before diverting it.
+        if let wireAudio = data.withUnsafeBytes({ AudioWirePacket.parse($0) }) {
+            let codecs = commonAudio & WireCaps.audioCodecs
+            let enhanced = commonAudioEnhanced
+            let redundancy = commonAudioRedundancy
+            if codecs != 0 && !audioPaused && !audioBlocked {
+                if let onAudioWirePacket {
+                    if !wireAudio.isEnhanced || enhanced {
+                        onAudioWirePacket(wireAudio, data, codecs, enhanced, redundancy, nowUS)
+                    }
+                } else if case let .legacy(audio) = wireAudio {
+                    onAudioPacket?(audio, data, codecs, nowUS)
+                }
+            }
+            return
+        }
         let signpostState = Signposts.viewer.beginInterval("apply", id: Signposts.viewer.makeSignpostID())
         defer { Signposts.viewer.endInterval("apply", signpostState) }
         stats.datagramsReceived += 1
@@ -844,9 +1272,35 @@ public final class ViewerEngine: @unchecked Sendable {
         }
     }
 
-    /// ACK cadence (§3.5) + reassembly expiry. Call regularly (~1 ms in tests).
+    /// ACK cadence (§3.5) + reassembly expiry + decoder silent-stall watchdog (§5).
+    /// Call regularly (~1 ms in tests, 4 ms in ViewerSession).
     public func tick(nowUS: UInt64) {
         guard state == .running else { return }
+        let stalledTooLong = video.checkStalls(
+            nowUS: nowUS,
+            onStall: { stats.videoDecoderStalls += 1 },
+            onSyncRequest: { region, generation in
+                stats.videoSyncRequests += 1
+                sendControl(.syncRequest(region: UInt8(region), generation: generation))
+            }
+        )
+        if stalledTooLong {
+            enterFailed("video region stalled for > \(VideoRegionTable.undecodableLimitUS / 1000) ms")
+            return
+        }
+        var unblockedNative = false
+        for slot in 0..<pendingDecodes.count {
+            if let pending = pendingDecodes[slot], !pending.hasPendingDecode {
+                // checkStalls abandoned the box, so its completion cannot run.
+                pendingDecodes[slot] = nil
+                stats.videoDecodeFailures += 1
+                unblockedNative = true
+            }
+        }
+        if unblockedNative {
+            drainVideo(nowUS: nowUS)
+            guard state == .running else { return }
+        }
         // What the link delivered, for the host's link estimate (§4.9). Only
         // when pixels arrived since the last report: idle sends nothing
         // (INV-10).
@@ -1015,12 +1469,27 @@ public final class ViewerEngine: @unchecked Sendable {
         }
         // INV-8: straight into the canvas rect, exactly as coded.
         TileOps.apply(tight: source, into: canvas, canvasWidth: grid.width, x: x, y: y, tw: tw, th: th)
+        if opcode == Opcode.webp { stats.lossyTilesApplied += 1 }
         traceTile(tile, "viewer apply seq=\(seq) hash=\(String(XXH64.hash([UInt8](source)), radix: 16))")
         commitTile(tile, seq: seq, captureTimestampUS: captureTimestampUS)
     }
 
-    /// Decodes an absolute-codec payload (RAW / LZ4 / LZBITMAP / VP8L) of a
-    /// `width × height` BGRA rect; nil unless it decodes to exactly that
+    private var helloOKCaps: UInt32 {
+        let negotiatedColor = ColorMode.negotiate(hostCaps: hostCaps, viewerCaps: requestedColorCaps)
+        return (advertiseCursor ? WireCaps.cursor : 0)
+            | (advertiseLossyTiles ? WireCaps.lossyTiles : 0)
+            | (requestHighRefresh ? hostCaps & WireCaps.highRefresh : 0)
+            | negotiatedColor.requiredCaps
+            | (advertiseWebPL10 && negotiatedColor.is10Bit ? WireCaps.webpl10 : 0)
+            | commonAudio
+            | (commonAudioEnhanced ? WireCaps.audioEnhanced : 0)
+            | (commonAudioRedundancy ? WireCaps.audioRedundancy : 0)
+            | videoCaps
+            | WireCaps.hostDisplaySize
+    }
+
+    /// Decodes an absolute-codec payload (RAW / LZ4 / LZBITMAP / VP8L / VP8 / WEBPL10) of
+    /// a `width × height` rect; nil unless it decodes to exactly that
     /// many bytes. RAW is returned in place; the rest land in `decodeScratch`
     /// (valid until the next decode).
     private func decodeInner(_ opcode: UInt8, _ payload: UnsafeRawBufferPointer,
@@ -1035,7 +1504,16 @@ public final class ViewerEngine: @unchecked Sendable {
         case Opcode.lzbitmap:
             decoded = lz4.decodeBitmap(src: payload, dst: decodeScratch)
         case Opcode.webpl:
-            decoded = WebPTile.decodeLossless(src: payload, width: width, height: height, dst: decodeScratch)
+            decoded = webp.decodeLossless(src: payload, width: width, height: height, dst: decodeScratch)
+        case Opcode.webp:
+            guard !colorMode.is10Bit else { return nil }
+            decoded = webp.decodeBGRA(src: payload, width: width, height: height, dst: decodeScratch)
+        case Opcode.webpl10:
+            guard colorMode.is10Bit else { return nil }
+            decoded = WebPL10Codec.decode(
+                payload: payload, width: width, height: height,
+                webp: webp, lz4: lz4, lsbScratch: lsbDecodeScratch, into: decodeScratch
+            )
         default:
             return nil
         }
@@ -1051,6 +1529,7 @@ public final class ViewerEngine: @unchecked Sendable {
             appliedCaptureTS.append(captureTimestampUS)
         }
         stats.recordsApplied += 1
+        hasCurrentPicture = true
         if milestones.firstTileUS == 0 { milestones.firstTileUS = max(rxNowUS, 1) }
     }
 
@@ -1167,6 +1646,8 @@ public final class ViewerEngine: @unchecked Sendable {
     /// or resume it. Call on the engine's confining queue.
     public func setContentPaused(_ paused: Bool) {
         guard state == .running else { return }
+        audioPaused = paused
+        if paused { onAudioReset?() }
         sendControl(.pauseHint(paused: paused))
     }
 
@@ -1176,12 +1657,85 @@ public final class ViewerEngine: @unchecked Sendable {
         return body(UnsafeRawBufferPointer(canvas))
     }
 
+    private func ensureOverlay() {
+        guard overlay == nil, let canvas else { return }
+        let o = UnsafeMutableRawBufferPointer.allocate(byteCount: canvas.count, alignment: 16_384)
+        o.baseAddress!.initializeMemory(as: UInt8.self, repeating: 0, count: canvas.count)
+        overlay = o
+    }
+
+    private func materializeNativeSlot(_ slot: Int) -> Bool {
+        guard slot < nativeFrames.count, let frame = nativeFrames[slot], let grid else { return true }
+        if !nativeCopied[slot] {
+            ensureOverlay()
+            guard let overlay else { return false }
+            guard frame.copyPixels(into: overlay, grid: grid, colorMode: colorMode) else { return false }
+            nativeCopied[slot] = true
+        }
+        nativeFrames[slot] = nil
+        nativeCopied[slot] = false
+        let nativeTag = VideoRegionTable.overlayRegionNativeBit | UInt8(slot)
+        for t in 0..<grid.count where overlayRegion[t] == nativeTag {
+            overlayRegion[t] = UInt8(slot)
+            if overlayShows(t) { dirty.mark(t) }
+        }
+        return true
+    }
+
+    private func copyNativeOverlay() -> Bool {
+        guard let grid else { return true }
+        let hasUncopied = (0..<nativeFrames.count).contains { nativeFrames[$0] != nil && !nativeCopied[$0] }
+        guard hasUncopied else { return true }
+        ensureOverlay()
+        guard let overlay else { return false }
+        // Copy older-stamped slot before newer-stamped slot so any hypothetical
+        // overlapping rect preserves the newer slot's pixels.
+        let order: [Int]
+        if nativeFrames.count == 2, nativeFrames[0] != nil, nativeFrames[1] != nil,
+           Serial.newer(nativeStamps[0], than: nativeStamps[1]) {
+            order = [1, 0]
+        } else {
+            order = Array(0..<nativeFrames.count)
+        }
+        for slot in order {
+            guard let frame = nativeFrames[slot], !nativeCopied[slot] else { continue }
+            guard frame.copyPixels(into: overlay, grid: grid, colorMode: colorMode) else { return false }
+            nativeCopied[slot] = true
+        }
+        return true
+    }
+
+    /// Tile source classification for `MetalCanvasRenderer`:
+    /// `0` = lossless canvas, `1` = native slot 0, `2` = native slot 1, `3` = CPU overlay.
+    @inline(__always)
+    private func metalTileSource(_ t: Int) -> UInt8 {
+        guard overlayShows(t) else { return 0 }
+        let reg = overlayRegion[t]
+        if reg & VideoRegionTable.overlayRegionNativeBit != 0 {
+            let slot = Int(reg & VideoRegionTable.overlayRegionMask)
+            if slot < nativeFrames.count, nativeFrames[slot] != nil {
+                return UInt8(slot + 1)
+            }
+        }
+        return 3
+    }
+
+    /// Same gate as withPresentSources, without converting native video.
+    /// Hands out up to two concurrent native frames (slots 0 & 1) and per-tile source selection.
+    func withMetalSources<R>(_ body: (UnsafeRawBufferPointer, UnsafeRawBufferPointer?,
+                                      NativeVideoFrame?, NativeVideoFrame?, (Int) -> UInt8) -> R) -> R? {
+        guard let canvas else { return nil }
+        return body(UnsafeRawBufferPointer(canvas), overlay.map(UnsafeRawBufferPointer.init),
+                    nativeFrames[0], nativeFrames[1], metalTileSource)
+    }
+
     /// Present: the buffer each tile shows from — the overlay while it holds
     /// newer video, else the canvas.
     public func withPresentSources<R>(_ body: (_ canvas: UnsafeRawBufferPointer,
                                                _ overlay: UnsafeRawBufferPointer?,
                                                _ showsOverlay: (Int) -> Bool) -> R) -> R? {
         guard let canvas else { return nil }
+        guard copyNativeOverlay() else { return nil }
         guard let overlay else { return body(UnsafeRawBufferPointer(canvas), nil, { _ in false }) }
         return body(UnsafeRawBufferPointer(canvas), UnsafeRawBufferPointer(overlay)) { self.overlayShows($0) }
     }
@@ -1195,6 +1749,14 @@ public final class ViewerEngine: @unchecked Sendable {
         appliedCaptureTS.removeAll(keepingCapacity: true)
     }
 
+    /// Consumes the Host capture timestamp (µs) of the newest video region frame
+    /// applied since the last present (`0` if no video frame was applied).
+    public func takeLatestAppliedVideoCaptureUS() -> UInt64 {
+        let v = latestAppliedVideoCaptureUS
+        latestAppliedVideoCaptureUS = 0
+        return v
+    }
+
     /// Changes on every canvas or overlay write — compare two reads to tell
     /// whether the picture moved in between (without consuming the present
     /// path's dirty set). Engine queue.
@@ -1203,6 +1765,19 @@ public final class ViewerEngine: @unchecked Sendable {
     /// How many tiles changed after `contentVersion` was `since`, and of how many.
     public func tilesChanged(since: UInt64) -> (changed: Int, total: Int) {
         (dirty.changed(since: since), dirty.tileCount)
+    }
+
+    /// Whether the picture changed after `contentVersion` was `since`: anywhere,
+    /// or in the tiles touching a rect of canvas pixels.
+    public func contentChanged(since: UInt64, x: Int = 0, y: Int = 0, width: Int? = nil, height: Int? = nil) -> Bool {
+        guard let grid, width != nil || height != nil else { return since != dirty.version }
+        let tile = TileGrid.tileSize
+        let x0 = max(0, x), y0 = max(0, y)
+        let x1 = min(grid.width, x + (width ?? grid.width)), y1 = min(grid.height, y + (height ?? grid.height))
+        guard x1 > x0, y1 > y0 else { return false }
+        return dirty.anyChanged(since: since, rows: (y0 / tile)..<((y1 + tile - 1) / tile),
+                                columns: (x0 / tile)..<((x1 + tile - 1) / tile),
+                                stride: (grid.width + tile - 1) / tile)
     }
 
     /// Drains the dirty-tile set (present-side consumption).

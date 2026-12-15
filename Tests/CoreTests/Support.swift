@@ -24,25 +24,28 @@ final class CaptureTransport: GlassActTransport {
 /// keyframe and DELTA records are always on in a real session; here they are
 /// off unless asked for, so a test sees its first frame as plain tile
 /// records and can decode every payload on its own.
-func makeRunningHost(width: Int, height: Int, keyframes: Bool = false, deltas: Bool = false)
+func makeRunningHost(width: Int, height: Int, keyframes: Bool = false, deltas: Bool = false,
+                     colorMode: ColorMode = .sRGB8, webpl10: Bool = true)
     -> (HostEngine, CaptureTransport) {
     let capture = CaptureTransport()
-    let host = HostEngine(width: width, height: height, transport: capture)
+    let host = HostEngine(width: width, height: height, transport: capture, colorMode: colorMode)
     host.assumeFastLinkForTests() // no path to measure: logic tests, not governor tests
     host.coldStartKeyframes = keyframes
     host.deltaRecords = deltas
     host.start(nowUS: 0)
-    let helloOK = ControlMessage.helloOK(ver: WireVersion.current, caps: 0, geoMode: 0, geoWidth: 0, geoHeight: 0, geoScale: 0)
+    let caps = colorMode.requiredCaps | (colorMode.is10Bit && webpl10 ? WireCaps.webpl10 : 0)
+    let helloOK = ControlMessage.helloOK(ver: WireVersion.current, caps: caps, geoMode: 0, geoWidth: 0, geoHeight: 0, geoScale: 0)
     host.handleControl(Data(helloOK.encoded()), nowUS: 1_000)
     return (host, capture)
 }
 
-func makeRunningViewer(width: Int, height: Int) -> (ViewerEngine, CaptureTransport) {
+func makeRunningViewer(width: Int, height: Int, colorMode: ColorMode = .sRGB8) -> (ViewerEngine, CaptureTransport) {
     let capture = CaptureTransport()
     let viewer = ViewerEngine(transport: capture)
+    viewer.requestedColorCaps = colorMode.requiredCaps
     let hello = ControlMessage.hello(ver: WireVersion.current,
                                      width: UInt16(width), height: UInt16(height),
-                                     tileSize: 64, pixfmt: PixelFormat.bgra8sRGB, caps: 0)
+                                     tileSize: 64, pixfmt: colorMode.pixelFormat, caps: colorMode.requiredCaps)
     viewer.handleControl(Data(hello.encoded()), nowUS: 0)
     return (viewer, capture)
 }
@@ -247,6 +250,7 @@ final class Harness {
     private var hostVideo: Bool
     private var hostEncoderFactory: ((UInt8) -> any VideoRegionEncoder?)?
     private var hostCodecPref: [UInt8]
+    private var hostAV1FromGlassAct: Bool
     private var hostClock: (@Sendable () -> UInt64)?
 
     var now: UInt64 { link.nowUS }
@@ -256,7 +260,13 @@ final class Harness {
          viewerCodecs: [UInt8] = [MockVideoEncoder.mockCodecID],
          encoderFactory: ((UInt8) -> any VideoRegionEncoder?)? = nil,
          decoderFactory: (() -> any VideoRegionDecoder)? = nil,
+         viewerDecoders: ViewerVideoDecoders? = nil,
+         hostAV1FromGlassAct: Bool = false,
+         colorMode: ColorMode = .sRGB8,
+         viewerColorCaps: UInt32? = nil,
+         advertiseWebPL10: Bool = true,
          fastLink: Bool = false,
+         highRefresh: Bool = false,
          sendClock: Bool = false,
          encodeTimer: (@Sendable () -> UInt64)? = nil,
          viewerQualityPolicy: (floor: Int, preferSharpness: Bool, preferSmoothness: Bool)? = nil) {
@@ -273,16 +283,29 @@ final class Harness {
         hostVideo = video
         hostEncoderFactory = encoderFactory
         hostCodecPref = hostCodecs
+        self.hostAV1FromGlassAct = hostAV1FromGlassAct
         host = HostEngine(width: width, height: height, transport: link.a,
                           videoEncoderFactory: video ? (encoderFactory ?? { MockVideoEncoder(codecID: $0) }) : nil,
                           videoCodecPreference: hostCodecs,
+                          videoAV1FromGlassAct: hostAV1FromGlassAct,
+                          colorMode: colorMode,
                           clock: hostClock,
                           encodeTimer: encodeTimer)
         if fastLink { host.assumeFastLinkForTests() }
-        viewer = ViewerEngine(transport: link.b,
-                              videoDecoderFactory: video ? (decoderFactory ?? { MockVideoDecoder() }) : nil,
-                              supportedVideoCodecs: viewerCodecs)
+        if let viewerDecoders {
+            viewer = ViewerEngine(transport: link.b, videoDecoders: video ? viewerDecoders : nil)
+        } else {
+            viewer = ViewerEngine(transport: link.b,
+                                  videoDecoderFactory: video ? (decoderFactory ?? { MockVideoDecoder() }) : nil,
+                                  supportedVideoCodecs: viewerCodecs)
+        }
+        viewer.requestedColorCaps = viewerColorCaps ?? colorMode.requiredCaps
+        viewer.advertiseWebPL10 = advertiseWebPL10
         viewer.initialQualityPolicy = viewerQualityPolicy
+        if highRefresh {
+            host.extraHelloCaps |= WireCaps.highRefresh
+            viewer.requestHighRefresh = true
+        }
         link.a.onControl = { [weak self] data in
             guard let self else { return }
             self.host.handleControl(data, nowUS: self.link.nowUS)
@@ -308,20 +331,37 @@ final class Harness {
     /// for LWW continuity, and re-point the control route. The viewer
     /// reconfigures its canvas in place on the re-HELLO. Mirrors
     /// HostController.reconfigureEngineInSession — no reconnect.
-    func reconfigure(width: Int, height: Int) {
+    /// `viewerBusyUS`: the Viewer answers nothing for that long after the
+    /// re-HELLO goes out (it rebuilds its canvas first, #165): what reaches it
+    /// meanwhile is handed over at the end, in order.
+    func reconfigure(width: Int, height: Int, colorMode: ColorMode? = nil, viewerBusyUS: UInt64 = 0) {
         let seed = host.currentFrameSeq
         let previous = host
+        let nextColor = colorMode ?? previous.colorMode
         host = HostEngine(width: width, height: height, transport: link.a,
                           videoEncoderFactory: hostVideo ? (hostEncoderFactory ?? { MockVideoEncoder(codecID: $0) }) : nil,
                           videoCodecPreference: hostCodecPref,
+                          videoAV1FromGlassAct: hostAV1FromGlassAct,
+                          colorMode: nextColor,
                           startFrameSeq: seed,
                           clock: hostClock)
+        host.extraHelloCaps |= previous.extraHelloCaps & WireCaps.highRefresh
         host.continueSession(from: previous)
         link.a.onControl = { [weak self] data in
             guard let self else { return }
             self.host.handleControl(data, nowUS: self.link.nowUS)
         }
-        host.start(nowUS: link.nowUS) // HELLO at new dims → viewer reconfigures
+        if viewerBusyUS > 0 {
+            let deliver = link.b.onControl
+            var held: [Data] = []
+            link.b.onControl = { held.append($0) }
+            host.start(nowUS: link.nowUS)
+            run(untilUS: now + viewerBusyUS)
+            link.b.onControl = deliver
+            for data in held { deliver(data) }
+        } else {
+            host.start(nowUS: link.nowUS) // HELLO at new dims → viewer reconfigures
+        }
         frame = TestFrame(width: width, height: height)
         run(untilUS: now + 300_000)   // let the re-HELLO / HELLO_OK settle
     }
@@ -379,6 +419,7 @@ final class Harness {
                     && host.stats.lastTickQualifiedTiles == 0
                     && host.activeVideoRegionCount == 0
                     && host.pendingRepaintTiles == 0
+                    && host.pendingLossyTiles == 0
                     && !host.keyframeInFlight
                     && link.pendingDatagramCount == 0
                     && link.pendingVideoCount == 0 {

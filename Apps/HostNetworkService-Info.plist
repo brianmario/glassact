@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>GlassActCommit</key>
+	<string>$(GLASSACT_COMMIT)</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>Glass Act Host listens for Glass Act Viewers on your local network to share this screen.</string>
+	<key>XPCService</key>
+	<dict>
+		<key>ServiceType</key>
+		<string>Application</string>
+		<key>RunLoopType</key>
+		<string>dispatch_main</string>
+		<key>JoinExistingSession</key>
+		<true/>
+	</dict>
+</dict>
+</plist>

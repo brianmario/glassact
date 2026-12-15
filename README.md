@@ -20,7 +20,8 @@ headless connection of their own.
 
 ## Requirements
 
-- macOS 15.5 or later, on Apple silicon or Intel. That applies to both ends.
+- On Apple silicon or Intel: macOS 14.4 or later for the Host, macOS 15.5 or
+  later for the Viewer. The Host on macOS 14 is new and lightly tested.
   Intel Macs are newly supported and still need performance testing; expect
   a heavier CPU load on the Host than on Apple silicon.
 - A few extras need macOS 27: the Host noticing a capture stream that stopped
@@ -66,6 +67,9 @@ other.
    - The menu also has **Copy Address** and **Copy Host Key**, and under
      Options: bandwidth, Lock Screen When Viewer Leaves, Open at Login, and
      visibility to nearby viewers.
+   - Turn on **Share System Audio** under **Options** to send sound from
+     apps on this Mac while sharing an entire display. It's off by default.
+     The microphone stays off, and sharing one window never shares sound.
 2. **On the other Mac**, launch **Glass Act Viewer**.
    - Pick the Host under **Nearby**, or type its address.
    - Choose **Entire Display** or **One Window**, and a resolution: Match This
@@ -118,8 +122,12 @@ glassact --session viewer status       # drive your open Viewer session instead
 To use it from an MCP client such as Claude Code, run
 `claude mcp add glassact -- ~/.local/bin/glassact mcp`. The tools mirror
 computer use: `screenshot`, `zoom`, `click`, `drag`, `scroll`, `key`, `type`,
-`wait_for_settle`, `ui_tree`, `list_windows`, `clipboard_get` and
-`clipboard_set`.
+`wait_for_settle`, `wait_for_change`, `ui_tree`, `list_windows`,
+`clipboard_get` and `clipboard_set`.
+
+To wait for what an action caused, pass the `version` it returned as `since`:
+`glassact click 200 100` prints a version, and `glassact wait-change --since
+<version>` returns at once if the change has already happened.
 
 Agents work two ways:
 - **Headless:** the agent connects with its own key. The Host asks you once,
@@ -152,6 +160,53 @@ the project's release key and by the same developer as the app you have.
 - Host and Viewer don't have to be the same version: each updates on its own
   schedule. In the rare case a release can't talk to an older one, the Viewer
   says which one to update.
+- **Pre-releases:** turn on **Include Pre-release Updates** (Host menu or
+  Viewer › Settings › Updates) to get release candidates automatically. If you
+  install a release candidate by hand with that setting off, Sparkle keeps
+  updating it to newer release candidates until the next full release ships,
+  then updates to the full release and returns to regular releases.
+
+## Uninstall
+
+macOS runs no code when an app is dragged straight to the Trash, so a plain
+delete leaves behind data, preferences, keychain keys, login items, and privacy
+grants.
+
+- **Glass Act Host:** choose **Uninstall Glass Act…** from the menu bar item.
+  It shows what will be removed, clears Host data, logs, preferences, keychain
+  key, and Open at Login, opens System Settings › Privacy & Security so you can
+  remove its privacy entries, and moves the app to the Trash. (Your `glassact`
+  CLI files aren't touched.)
+- **Glass Act Viewer:** choose **Glass Act Viewer › Uninstall Glass Act…**. It
+  clears the Viewer's container data, logs, preferences, and keychain key, opens
+  System Settings › Privacy & Security if permissions were granted, and reveals
+  the app in Finder so you can drag it to the Trash (macOS doesn't let
+  sandboxed apps trash themselves).
+- **`glassact` CLI:** run `glassact uninstall` (or `glassact uninstall --dry-run`
+  first). It disconnects any headless agent sessions, removes the CLI's key,
+  known hosts, and agent sockets without touching Host data, and prints the
+  commands to remove the binary and Claude Code MCP registration.
+
+If you already dragged an app to the Trash, you can clean up by hand:
+
+```sh
+# Host data, logs, and preferences (skip the first line if you still use the CLI)
+rm -rf ~/Library/Application\ Support/Glass\ Act
+rm -rf ~/Library/Logs/Glass\ Act
+defaults delete app.glassact.host
+
+# Viewer container and preferences (sandboxed)
+rm -rf ~/Library/Containers/app.glassact.viewer
+defaults delete app.glassact.viewer
+
+# CLI binary (if installed with `just install-cli`)
+rm -f ~/.local/bin/glassact
+```
+
+Then remove any remaining entries in **Keychain Access** (search `Glass Act`),
+**System Settings › General › Login Items** (Glass Act Host), and **System
+Settings › Privacy & Security** (Screen & System Audio Recording, Device Control
+and Data Access / Accessibility, Local Network, and Paste from Other Apps).
 
 ## Security
 
@@ -180,9 +235,11 @@ the project's release key and by the same developer as the app you have.
   - Other programs running as your user can read the CLI's key file and use
     the agent sockets.
   - Agent status is declared by the client.
-  - The Viewer is sandboxed. The Host can't be: remote input needs
-    Accessibility, which sandboxed apps can't have. It also uses one private
-    API, for the virtual display.
+  - The Viewer is sandboxed (macOS lets a sandboxed app request Device Control /
+    Accessibility to forward system shortcuts, while keeping it in its container).
+    The Host can't be sandboxed: remote input needs system-wide event injection
+    and window control across the desktop, and it uses private API for the
+    virtual display and for locking the screen.
 
 See [docs/DESIGN.md §13](docs/DESIGN.md#13-security-model) for the full
 model.
@@ -223,7 +280,8 @@ Developer tools:
 
 ## License
 
-MIT — see [LICENSE](LICENSE). The bundled libwebp keeps its BSD-3-Clause
-license and patent grant, libaom its BSD-2-Clause license and the AOM
-patent license, and Sparkle (updates) its MIT license; see
-[ThirdParty/THIRD_PARTY.md](ThirdParty/THIRD_PARTY.md).
+MIT — see [LICENSE](LICENSE). av1gpu (which Glass Act's AV1 encoder and
+decoder are ported from) keeps its BSD-2-Clause license, the libaom-derived
+portions and test/bench-only vendored libaom keep libaom's BSD-2-Clause
+license and the AOM patent license, and Sparkle (updates) keeps its MIT
+license; see [ThirdParty/THIRD_PARTY.md](ThirdParty/THIRD_PARTY.md).

@@ -16,7 +16,8 @@ public final class SessionLog: @unchecked Sendable {
     public let url: URL
     private static let unified = Logger(subsystem: "app.glassact.viewer", category: "session")
     private let queue = DispatchQueue(label: "glassact.viewer.sessionlog", qos: .utility)
-    private let handle: FileHandle?
+    private var handle: FileHandle?
+    private var closed = false
     private let startUptimeUS = SurfacePresenter.uptimeUS()
 
     public static var directory: URL { AppPaths.logsDirectory }
@@ -43,14 +44,27 @@ public final class SessionLog: @unchecked Sendable {
         let entry = "\(kind)" + (fields.isEmpty ? "" : " \(fields)")
         Self.unified.notice("\(entry, privacy: .public)")
         let line = String(format: "t=%.3f", t) + " wall=\(wall) \(entry)" + "\n"
-        queue.async { [handle] in
+        queue.async { [self] in
+            guard !closed else { return }
             try? handle?.write(contentsOf: Data(line.utf8))
         }
     }
 
     /// Blocks until every queued line is on disk (app termination).
     public func flush() {
-        queue.sync { try? handle?.synchronize() }
+        queue.sync {
+            guard !closed else { return }
+            try? handle?.synchronize()
+        }
+    }
+
+    /// Stops accepting writes and closes the underlying file handle (uninstall).
+    public func close() {
+        queue.sync {
+            closed = true
+            try? handle?.close()
+            handle = nil
+        }
     }
 
     public func text(_ kind: String, _ message: String) {

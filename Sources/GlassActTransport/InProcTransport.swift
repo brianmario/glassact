@@ -14,6 +14,18 @@ public struct FaultConfig: Sendable {
     /// Uniform per-datagram latency range. Control uses the midpoint, FIFO.
     public var latencyMinUS: UInt64 = 0
     public var latencyMaxUS: UInt64 = 0
+    /// Wi-Fi power save on the viewer's downlink (host → viewer: datagrams,
+    /// video and control alike): once nothing has reached the viewer for
+    /// `powerSaveIdleUS`, its radio sleeps, and the next packet for it waits
+    /// at the access point until it wakes, a uniform `powerSaveWakeMinUS`–
+    /// `powerSaveWakeMaxUS` later; everything that arrives meanwhile goes
+    /// with it. An idle path's latency swings while a busy one stays fast:
+    /// a jittery LAN with no bottleneck. The modeled transport RTT
+    /// (`InProcTransport.transportRTT`) sees the wait. 0: off. Its own RNG
+    /// stream (from `seed`), so the other faults' sequences don't move.
+    public var powerSaveWakeMinUS: UInt64 = 0
+    public var powerSaveWakeMaxUS: UInt64 = 0
+    public var powerSaveIdleUS: UInt64 = 50_000
     public var seed: UInt64 = 1
 
     public init() {}
@@ -56,10 +68,20 @@ public final class InProcTransport: GlassActTransport, @unchecked Sendable {
     public var onControl: (Data) -> Void = { _ in }
     public var onDatagram: (Data) -> Void = { _ in }
     public var onVideo: (Data) -> Void = { _ in }
+    public var onVideoReset: () -> Void = {}
     public var onState: (TransportState) -> Void = { _ in }
+    public var peerCertificate: QUICTransport.PeerCertificate?
+    public var observedHostFingerprint: String?
+    public var remoteAddress = "inproc"
+    public var lastFailReason = ""
+    public var peerClosedCleanly = false
+    public private(set) var mediaRevoked = false
+    public var onStart: (() -> Void)?
 
     weak var link: InProcLink?
     let isA: Bool
+    private var started = false
+    var closing = false
     /// Lifecycle, like QUICTransport's contract: `.ready` at most once, then
     /// exactly one terminal state (`.cancelled` locally, `.failed` when the
     /// peer or the link ended it).
@@ -67,6 +89,20 @@ public final class InProcTransport: GlassActTransport, @unchecked Sendable {
 
     init(isA: Bool) {
         self.isA = isA
+    }
+
+    public func start() {
+        guard !started else { return }
+        started = true
+        onStart?()
+    }
+
+    public func triggerVideoReset() {
+        onVideoReset()
+    }
+
+    public func revokeMedia() {
+        mediaRevoked = true
     }
 
     func emit(_ next: TransportState) {
@@ -83,18 +119,30 @@ public final class InProcTransport: GlassActTransport, @unchecked Sendable {
     /// Ends the session: this side reports `.cancelled`, the peer `.failed`
     /// (a QUIC close), and nothing more is delivered either way.
     public func cancel() {
+        if lastFailReason.isEmpty { lastFailReason = "cancelled locally" }
         link?.sever(cancelledByA: isA)
     }
 
+    /// Graceful local end: delivers `last` on the control channel, marks the
+    /// peer's `peerClosedCleanly`, then closes the link.
+    public func close(after last: Data, grace: TimeInterval = 1) {
+        guard !closing else { return }
+        if lastFailReason.isEmpty { lastFailReason = "closed locally" }
+        link?.closeControl(fromA: isA, last: last, graceUS: UInt64(max(0, grace) * 1_000_000))
+    }
+
     public func sendControl(_ data: Data) {
+        guard !closing else { return }
         link?.enqueueControl(fromA: isA, data)
     }
 
     public func sendDatagram(_ data: Data) {
+        guard !mediaRevoked else { return }
         link?.enqueueDatagram(fromA: isA, data)
     }
 
     public func sendVideo(_ data: Data) {
+        guard !mediaRevoked else { return }
         link?.enqueueVideo(fromA: isA, data)
     }
 
@@ -118,7 +166,7 @@ public final class InProcLink: @unchecked Sendable {
     /// Viewer side by convention.
     public let b: InProcTransport
 
-    enum Channel { case control, datagram, video }
+    enum Channel { case control, controlClose, datagram, video }
 
     private struct Event {
         var deliverUS: UInt64
@@ -174,6 +222,22 @@ public final class InProcLink: @unchecked Sendable {
         (cancelledByA ? b : a).emit(.failed)
     }
 
+    /// The video stream fails, as QUICTransport's can mid-session: host →
+    /// viewer video still in flight or waiting for the bottleneck is lost;
+    /// later sends go out on its replacement. Neither side is told: the
+    /// caller tells each one (`ViewerEngine.resetVideoStream`,
+    /// `HostEngine.videoChannelReset`), as QUICTransport's `onVideoReset`
+    /// would, when it chooses. Returns the messages lost.
+    @discardableResult
+    public func dropVideoInFlight() -> Int {
+        let before = pending.count
+        pending.removeAll { $0.channel == .video && !$0.toA }
+        let lost = before - pending.count + videoSendQueue.count
+        videoSendQueue.removeAll()
+        videoSendBufferBytes = 0
+        return lost
+    }
+
     /// True if a send from this side must be dropped (severed or silenced).
     private func blocked(fromA: Bool) -> Bool {
         severed || (fromA ? silenceAToB : silenceBToA)
@@ -221,7 +285,50 @@ public final class InProcLink: @unchecked Sendable {
     private var rttSmoothedUS: UInt64 = 0
     private var rttMinUS: UInt64 = 0
     var modeledRTT: (smoothedUS: UInt64, minUS: UInt64)? {
-        bottleneck != nil && rttSampled ? (rttSmoothedUS, rttMinUS) : nil
+        (bottleneck != nil || powerSaves) && rttSampled ? (rttSmoothedUS, rttMinUS) : nil
+    }
+
+    // Wi-Fi power save (`FaultConfig.powerSaveWakeMinUS`).
+    private var powerSaveRNG: SeededRNG
+    private var stationAwakeUntilUS: UInt64 = 0
+    private var stationWakeUS: UInt64 = 0
+    private var powerSaves: Bool { faults.powerSaveWakeMaxUS > 0 }
+    /// Wakes the modeled station made (each held what arrived while it slept).
+    public private(set) var powerSaveWakes = 0
+
+    /// When a host → viewer packet that reaches the viewer's access point
+    /// at `arriveUS` is delivered: with a wake pending, at that wake; at once
+    /// while the station is awake; else at a new wake.
+    private func powerSaveDeliver(_ arriveUS: UInt64) -> UInt64 {
+        guard powerSaves else { return arriveUS }
+        var deliver = arriveUS
+        if stationWakeUS > arriveUS {
+            deliver = stationWakeUS
+        } else if arriveUS > stationAwakeUntilUS {
+            stationWakeUS = arriveUS &+ powerSaveRNG.uniform(faults.powerSaveWakeMinUS, faults.powerSaveWakeMaxUS)
+            powerSaveWakes += 1
+            deliver = stationWakeUS
+        }
+        stationAwakeUntilUS = max(stationAwakeUntilUS, deliver &+ faults.powerSaveIdleUS)
+        return deliver
+    }
+
+    private func noteRTT(_ sample: UInt64) {
+        if rttSampled {
+            rttSmoothedUS = (rttSmoothedUS &* 7 &+ sample) / 8
+            rttMinUS = min(rttMinUS, sample)
+        } else {
+            rttSampled = true
+            rttSmoothedUS = sample
+            rttMinUS = sample
+        }
+    }
+
+    /// With power save, a reliable host → viewer send's RTT sample, once its
+    /// delivery is known: there and back (the reply at control's latency).
+    private func notePowerSaveRTT(deliverUS: UInt64) {
+        guard powerSaves else { return }
+        noteRTT((deliverUS > nowUS ? deliverUS - nowUS : 0) &+ (faults.latencyMinUS + faults.latencyMaxUS) / 2)
     }
     /// Time the modeled bottleneck still needs to drain what it holds (its
     /// queueing delay right now; 0 when idle or unmodeled).
@@ -258,6 +365,7 @@ public final class InProcLink: @unchecked Sendable {
     public init(faults: FaultConfig = .none) {
         self.faults = faults
         rng = SeededRNG(seed: faults.seed)
+        powerSaveRNG = SeededRNG(seed: faults.seed ^ 0x5057_5253_4156_4531)
         a = InProcTransport(isA: true)
         b = InProcTransport(isA: false)
         a.link = self
@@ -271,14 +379,40 @@ public final class InProcLink: @unchecked Sendable {
         if fromA, let bottleneck { departUS = bottleneckAdmit(data.count, bottleneck) }
         var deliver = departUS &+ latency
         if fromA {
-            deliver = max(deliver, lastControlDeliverToB)
+            deliver = max(powerSaveDeliver(deliver), lastControlDeliverToB)
             lastControlDeliverToB = deliver
+            notePowerSaveRTT(deliverUS: deliver)
         } else {
             deliver = max(deliver, lastControlDeliverToA)
             lastControlDeliverToA = deliver
         }
         seqNo &+= 1
         pending.append(Event(deliverUS: deliver, seq: seqNo, channel: .control, toA: !fromA, data: data))
+    }
+
+    func closeControl(fromA: Bool, last: Data, graceUS: UInt64) {
+        guard !severed else { return }
+        let sender = fromA ? a : b
+        sender.closing = true
+        if !blocked(fromA: fromA) {
+            if !last.isEmpty {
+                enqueueControl(fromA: fromA, last)
+            }
+            let latency = (faults.latencyMinUS + faults.latencyMaxUS) / 2
+            let deliver: UInt64
+            if fromA {
+                deliver = max(nowUS &+ latency, lastControlDeliverToB)
+                lastControlDeliverToB = deliver
+            } else {
+                deliver = max(nowUS &+ latency, lastControlDeliverToA)
+                lastControlDeliverToA = deliver
+            }
+            seqNo &+= 1
+            pending.append(Event(deliverUS: deliver, seq: seqNo, channel: .controlClose, toA: !fromA, data: Data()))
+        } else {
+            seqNo &+= 1
+            pending.append(Event(deliverUS: nowUS &+ graceUS, seq: seqNo, channel: .controlClose, toA: !fromA, data: Data()))
+        }
     }
 
     /// Reliable, ordered, never dropped — same latency model as control but an
@@ -294,8 +428,9 @@ public final class InProcLink: @unchecked Sendable {
         let latency = (faults.latencyMinUS + faults.latencyMaxUS) / 2
         var deliver = nowUS &+ latency
         if fromA {
-            deliver = max(deliver, lastVideoDeliverToB)
+            deliver = max(powerSaveDeliver(deliver), lastVideoDeliverToB)
             lastVideoDeliverToB = deliver
+            notePowerSaveRTT(deliverUS: deliver)
         } else {
             deliver = max(deliver, lastVideoDeliverToA)
             lastVideoDeliverToA = deliver
@@ -314,15 +449,8 @@ public final class InProcLink: @unchecked Sendable {
     /// they have left it. The queue ahead of them is this send's RTT sample.
     private func bottleneckAdmit(_ bytes: Int, _ b: Bottleneck) -> UInt64 {
         let aheadUS = bottleneckFreeUS > nowUS ? bottleneckFreeUS - nowUS : 0
-        let sample = faults.latencyMinUS &+ faults.latencyMaxUS &+ aheadUS // 2 × one way + queue
-        if rttSampled {
-            rttSmoothedUS = (rttSmoothedUS &* 7 &+ sample) / 8
-            rttMinUS = min(rttMinUS, sample)
-        } else {
-            rttSampled = true
-            rttSmoothedUS = sample
-            rttMinUS = sample
-        }
+        // (with power save, the caller samples once the delivery is known)
+        if !powerSaves { noteRTT(faults.latencyMinUS &+ faults.latencyMaxUS &+ aheadUS) } // 2 × one way + queue
         bottleneckFreeUS = max(nowUS, bottleneckFreeUS) &+ UInt64(bytes) * 1_000_000 / UInt64(b.bytesPerSecond)
         return bottleneckFreeUS
     }
@@ -336,7 +464,7 @@ public final class InProcLink: @unchecked Sendable {
             // The bottleneck was lifted with video still waiting for it:
             // all of it goes now (else `advance` waits forever for room).
             for queued in videoSendQueue {
-                let deliver = max(nowUS &+ latency, lastVideoDeliverToB)
+                let deliver = max(powerSaveDeliver(nowUS &+ latency), lastVideoDeliverToB)
                 lastVideoDeliverToB = deliver
                 seqNo &+= 1
                 pending.append(Event(deliverUS: deliver, seq: seqNo, channel: .video, toA: false, data: queued.data))
@@ -359,8 +487,9 @@ public final class InProcLink: @unchecked Sendable {
             videoSendBufferBytes -= take
             if videoSendQueue[0].unadmitted == 0 {
                 let data = videoSendQueue.removeFirst().data
-                let deliver = max(departUS &+ latency, lastVideoDeliverToB)
+                let deliver = max(powerSaveDeliver(departUS &+ latency), lastVideoDeliverToB)
                 lastVideoDeliverToB = deliver
+                notePowerSaveRTT(deliverUS: deliver)
                 seqNo &+= 1
                 pending.append(Event(deliverUS: deliver, seq: seqNo, channel: .video, toA: false, data: data))
             }
@@ -402,6 +531,7 @@ public final class InProcLink: @unchecked Sendable {
             if faults.reorderPermille > 0 && rng.permille() < faults.reorderPermille {
                 deliver &+= rng.uniform(0, faults.reorderExtraMaxUS)
             }
+            if fromA { deliver = powerSaveDeliver(deliver) }
             seqNo &+= 1
             pending.append(Event(deliverUS: deliver, seq: seqNo, channel: .datagram, toA: !fromA, data: data))
         }
@@ -448,6 +578,11 @@ public final class InProcLink: @unchecked Sendable {
                 switch event.channel {
                 case .control:
                     target.onControl(event.data)
+                case .controlClose:
+                    if !blocked(fromA: !event.toA) {
+                        target.peerClosedCleanly = true
+                    }
+                    sever(cancelledByA: !event.toA)
                 case .video:
                     target.onVideo(event.data)
                 case .datagram:

@@ -131,12 +131,15 @@ extension HostEngine {
     }
 
     func maybeEmitScroll(frame: UnsafeRawBufferPointer, bytesPerRow: Int) {
-        guard state == .running else { return }
-        // Only bother on heavy ticks.
+        guard state == .running, worklistFresh >= scrollMinQualified else { return }
+        // Only bother on heavy fresh ticks outside an active video region.
+        // Owed repaint/carry tiles are drained after scroll detection and do
+        // not trigger 1-D/2-D shift searches on static or small-change ticks.
         for i in 0..<scrollQualified.count { scrollQualified[i] = false }
         var qualifyCount = 0
-        for i in 0..<worklist.count {
+        for i in 0..<worklistFresh {
             let idx = Int(worklist[i])
+            guard !inRegion[idx] else { continue }
             let h = hashResults[i]
             if ledger.qualifies(idx, hash: h) {
                 scrollQualified[idx] = true
@@ -144,6 +147,16 @@ extension HostEngine {
             }
         }
         guard qualifyCount >= scrollMinQualified else { return }
+        // A scroll shifts pixels from settled (ACKed, idle) shadow tiles: if
+        // too few exist (e.g. cold start or post-dissolve repaint), verify
+        // cannot reach `scrollMinSatisfied`, so skip signatures and 2-D probes.
+        let minSettled = max(1, scrollMinSatisfied / 2)
+        var settled = 0
+        for i in 0..<grid.count where ledger.isSettled(i) {
+            settled += 1
+            if settled >= minSettled { break }
+        }
+        guard settled >= minSettled else { return }
 
         // Scope detection to the churn bounding box: terminal/window scrolls
         // — measured at 95 % of the typing trace's bytes — move a sub-rect,
@@ -839,6 +852,7 @@ extension HostEngine {
             }
         }
         hashCandidates(frame: frame, bytesPerRow: bytesPerRow, from: firstAdded)
+        worklistFresh = worklist.count
     }
 
     static func makeMarksBuffer(capacity: Int) -> ContiguousArray<UInt64> {

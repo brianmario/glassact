@@ -16,6 +16,10 @@ import Testing
     @Test func keyframeEffortFollowsTheSendRate() {
         let (host, _) = makeRunningHost(width: 256, height: 256)
         #expect(host.currentKeyframeEffort == HostEngine.keyframeFastEffort, "auto starts at 8.4 MB/s")
+        host.rateLimit = .capped(bytesPerSecond: SendGovernor.initialAutoRate) // 2.0 MB/s default cold start ≥ 1.8 MB/s
+        #expect(host.currentKeyframeEffort == HostEngine.keyframeFastEffort, "2.0 MB/s cold start uses effort 0")
+        host.rateLimit = .capped(bytesPerSecond: HostEngine.keyframeFastRateBytesPerSecond - 1)
+        #expect(host.currentKeyframeEffort == HostEngine.keyframeSlowEffort, "below 1.8 MB/s uses effort 1")
         host.rateLimit = .megabits(8) // 1 MB/s: bytes dominate time to exact
         #expect(host.currentKeyframeEffort == HostEngine.keyframeSlowEffort)
         host.keyframeEffort = 4

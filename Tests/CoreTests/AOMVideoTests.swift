@@ -2,6 +2,7 @@ import Foundation
 import Testing
 import GlassActWire
 @testable import GlassActCore
+@testable import GlassActLibaom
 import GlassActTestSupport
 
 /// Software AV1 (vendored libaom, arm64) through the region codec

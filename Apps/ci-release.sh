@@ -35,7 +35,7 @@ if (( NOTARIZE )); then : ${ASC_KEY_PATH:?} ${ASC_KEY_ID:?}; fi
 BUILD_NUMBER=${BUILD_NUMBER:-$(date -u +%Y%m%d%H%M)}
 COMMIT=$(git rev-parse --short=7 HEAD)
 OUT=${OUT:-build/ci-release}
-VERSION=$(sed -n 's/^GLASSACT_VERSION *= *\([0-9.]*\).*/\1/p' Version.xcconfig)
+VERSION=$(sed -n 's/^GLASSACT_VERSION *= *\([0-9a-z.-]*\).*/\1/p' Version.xcconfig)
 TAG=${TAG:-v$VERSION}
 REPO=${REPO:-brianmario/glassact}
 IDENTITY="Developer ID Application"
@@ -52,12 +52,16 @@ notarize() { # <zip>
 	xcrun notarytool submit "$1" --key "$ASC_KEY_PATH" --key-id "$ASC_KEY_ID" $issuer --wait --timeout 30m
 }
 
+echo "▸ packages: resolving"
+../scripts/resolve-packages "$OUT/packages"
+
 for SCHEME in Host Viewer; do
 	if [[ $SCHEME == Host ]]; then PROFILE=$HOST_PROFILE; else PROFILE=$VIEWER_PROFILE; fi
 	ARCHIVE=$OUT/$SCHEME.xcarchive
 	echo "▸ $SCHEME: archiving"
 	xcodebuild archive -quiet -project GlassActApps.xcodeproj -scheme $SCHEME -configuration Release \
 		-destination 'generic/platform=macOS' -archivePath $ARCHIVE -clonedSourcePackagesDirPath $OUT/packages \
+		-onlyUsePackageVersionsFromResolvedFile \
 		DEVELOPMENT_TEAM=$TEAM CODE_SIGN_STYLE=Manual CODE_SIGN_IDENTITY="$IDENTITY" \
 		GLASSACT_PROFILE_$SCHEME="$PROFILE" \
 		GLASSACT_VERSION=$VERSION CURRENT_PROJECT_VERSION=$BUILD_NUMBER GLASSACT_COMMIT=$COMMIT
@@ -105,7 +109,10 @@ PL
 		echo "▸ $SCHEME: appcast"
 		FEED=$OUT/feed-${(L)SCHEME}
 		mkdir -p $FEED && cp "$ZIP" $FEED/
+		CHANNEL_ARGS=()
+		[[ $TAG == *-rc* ]] && CHANNEL_ARGS=(--channel prerelease)
 		$OUT/packages/artifacts/sparkle/Sparkle/bin/generate_appcast --ed-key-file "$SPARKLE_KEY_FILE" \
+			$CHANNEL_ARGS \
 			--download-url-prefix "https://github.com/$REPO/releases/download/$TAG/" \
 			--full-release-notes-url "https://github.com/$REPO/releases/tag/$TAG" \
 			--link "https://github.com/$REPO" -o "$OUT/dist/${(L)SCHEME}-appcast.xml" $FEED

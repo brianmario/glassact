@@ -1,8 +1,12 @@
 // replay --mode loop: host engine -> seeded faults -> viewer engine over
 // virtual time, then the §7 settle and the golden canvas check.
 import Foundation
+import GlassActAV1
+import GlassActAV1Decode
 import GlassActCodec
 import GlassActCore
+import GlassActHybridVideo
+import GlassActLibaom
 import GlassActTransport
 import GlassActWire
 
@@ -15,6 +19,13 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
     if let latency = opts.span("latency") {
         faults.latencyMinUS = UInt64(latency.lo) * 1000
         faults.latencyMaxUS = UInt64(latency.hi) * 1000
+    }
+    // --power-save lo-hi: Wi-Fi power save on the viewer's downlink, a
+    // jittery path with no bottleneck (FaultConfig.powerSaveWakeMinUS).
+    if let wake = opts.span("power-save") {
+        faults.powerSaveWakeMinUS = UInt64(wake.lo) * 1000
+        faults.powerSaveWakeMaxUS = UInt64(wake.hi) * 1000
+        faults.powerSaveIdleUS = UInt64(opts.int("power-save-idle-ms", 50)) * 1000
     }
 
     let width = reader.header.width
@@ -34,8 +45,51 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
     var encoderFactory: ((UInt8) -> any VideoRegionEncoder?)?
     var decoderFactory: (() -> any VideoRegionDecoder)?
     var hostCodecs: [UInt8] = []
+    // --video hybrid: each frame's qindex and whether it's a key frame (the encoder's threads)
+    final class HybridLog: @unchecked Sendable {
+        let lock = NSLock()
+        var qindex: [Int] = [], keys = 0, keyQindex: [Int] = []
+    }
+    let hybridLog = HybridLog()
+    // --fault-decode / --fault-reset / --fault-dissolve (ReplayVideoFaults), and with the hybrid
+    // the check that every frame shown is the encoder's picture (also --check-pictures)
+    let videoFaults = ReplayVideoFaults()
+    func counts(_ name: String) -> [Int] {
+        (opts.string(name) ?? "").split(separator: ",").compactMap { Int($0.trimmingCharacters(in: .whitespaces)) }
+    }
+    videoFaults.decodeAt = Set(counts("fault-decode"))
+    videoFaults.resetAt = counts("fault-reset").sorted()
+    videoFaults.dissolveAt = counts("fault-dissolve").sorted()
+    videoFaults.armed()
+    videoFaults.checksPictures = videoMode == "hybrid" && (videoFaults.active || opts.has("check-pictures"))
+        && !opts.has("no-check-pictures")
+    let resetUntold = opts.has("fault-reset-untold")
+    videoFaults.armed()
+    videoFaults.now = { link.nowUS }
     var viewerCodecs: [UInt8] = []
+    // --decoder: the Viewer's AV1 decoder (--video hybrid); the own decoders made, for their stats
+    let viewerDecoder = opts.string("decoder")
+    if viewerDecoder != nil && videoMode != "hybrid" { throw BenchError("--decoder: with --video hybrid") }
+    var ownDecoders: [OwnAV1RegionDecoder] = []
     let vtPipeline = BenchVTPipeline()
+    let colorMode = benchColorMode(opts.string("color"))
+    let score = ReplayVideoScore()
+    score.now = { link.nowUS }
+    score.colorMode = colorMode
+    score.scoreEvery = opts.int("score-every", 4)
+    if opts.has("score-rgb-every") {
+        score.rgbEvery = opts.int("score-rgb-every", 30)
+        score.ssimu2 = try SSIMULACRA2Scorer.make(setting: nil)
+    }
+    // --chroma 444: the hybrid's 4:4:4 streams (our decoder shows them)
+    let chroma = opts.string("chroma") ?? "420"
+    guard chroma == "420" || chroma == "444" else { throw BenchError("--chroma \(chroma): 420 or 444") }
+    let c444 = chroma == "444"
+    if c444 && videoMode != "hybrid" { throw BenchError("--chroma 444: with --video hybrid") }
+    if c444 && (opts.string("decoder") ?? "own") != "own" { throw BenchError("--chroma 444: --decoder own (VideoToolbox decodes no 4:4:4)") }
+    vtPipeline.score = score
+    // the Viewer's decoder, scored (real codecs)
+    func scored(_ d: any VideoRegionDecoder) -> any VideoRegionDecoder { ScoringDecoder(d, score) }
     if opts.has("max-qp") { vtPipeline.defaultMaxFrameQP = opts.int("max-qp", 34) }
     if opts.has("min-encoder-cap") { vtPipeline.minEncoderCap = opts.int("min-encoder-cap", 2000) * 1000 }
     switch videoMode {
@@ -50,7 +104,7 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
         encoderFactory = {
             $0 == VideoCodec.hevc ? BenchPipelinedEncoder(VTHEVCRegionEncoder(callbackQueue: .main), vtPipeline) : nil
         }
-        decoderFactory = { VTRegionDecoder() }
+        decoderFactory = { scored(VTRegionDecoder()) }
         hostCodecs = [VideoCodec.hevc]
         viewerCodecs = [VideoCodec.hevc]
     case "av1":
@@ -64,7 +118,75 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
             return BenchPipelinedEncoder(aom, vtPipeline)
         }
         // The Viewer's path, hardware decode, where this Mac has it.
-        decoderFactory = { VTRegionDecoder.canDecodeAV1 ? VTRegionDecoder() as any VideoRegionDecoder : AOMRegionDecoder() }
+        decoderFactory = { scored(VTRegionDecoder.canDecodeAV1 ? VTRegionDecoder() as any VideoRegionDecoder : AOMRegionDecoder()) }
+        hostCodecs = [VideoCodec.av1]
+        viewerCodecs = [VideoCodec.av1]
+    case "hybrid":
+        // The Metal/CPU hybrid AV1 encoder (GlassActHybridVideo) in libaom's place, at libaom's
+        // aim; decoded as the Viewer decodes AV1.
+        guard HybridRegionEncoder.isAvailable else {
+            throw BenchError("--video hybrid needs an Apple-silicon GPU")
+        }
+        let fixed = opts.has("hybrid-q") ? opts.int("hybrid-q", 20) : nil
+        guard let colour = I420Converter.Colour(rawValue: opts.string("hybrid-colour") ?? "bt709Full") else {
+            throw BenchError("--hybrid-colour: \(I420Converter.Colour.allCases.map(\.rawValue).joined(separator: ", "))")
+        }
+        let targetPct: Int? = opts.has("av1-target-pct") ? opts.int("av1-target-pct", 40) : nil
+        let qmax = opts.has("av1-qmax") ? opts.int("av1-qmax", 42) : nil
+        let keyBudgetMS = opts.int("hybrid-key-ms", 0), minQ = opts.int("hybrid-min-qindex", -1)
+        let keyLinkMS = opts.int("hybrid-key-link-ms", 0)
+        let fastCDEF = opts.has("hybrid-fast-cdef")
+        let useComplexity = !opts.has("no-key-complexity")
+        encoderFactory = {
+            guard $0 == VideoCodec.av1 else { return nil }
+            let h = HybridRegionEncoder(callbackQueue: .main, colour: colour, chroma444: c444)
+            h.fixedQindex = fixed.map { $0 == 63 ? 255 : 4 * $0 }
+            h.targetPercent = targetPct
+            h.quantizerCeiling = qmax
+            if keyBudgetMS > 0 { h.keyBudgetUS = UInt64(keyBudgetMS) * 1000 }
+            if minQ >= 0 { h.minQindex = minQ }
+            if keyLinkMS > 0 { h.keyLinkUS = UInt64(keyLinkMS) * 1000 }
+            h.useKeyComplexity = useComplexity
+            let planes = videoFaults.checksPictures  // (the reconstruction too)
+            if planes || fastCDEF {
+                h.configure = { e in
+                    if planes { e.returnsPlanes = true }
+                    if fastCDEF { e.newPictureEffort?.cdef = true }
+                }
+            }
+            h.onWritten = { frame, key, seconds in
+                videoFaults.written(frame, key: key, seconds: seconds)
+                let q = frame.timing.qindex
+                hybridLog.lock.withLock {
+                    hybridLog.qindex.append(q)
+                    if key {
+                        hybridLog.keys += 1
+                        hybridLog.keyQindex.append(q)
+                    }
+                }
+            }
+            return BenchPipelinedEncoder(h, vtPipeline)
+        }
+        switch viewerDecoder ?? (c444 ? "own" : VTRegionDecoder.canDecodeAV1 ? "vt" : "aom") {
+        case "vt":
+            guard VTRegionDecoder.canDecodeAV1 else { throw BenchError("--decoder vt: this Mac has no hardware AV1 decode") }
+            if colorMode.is10Bit && !VTRegionDecoder.canDecodeAV1_10Bit {
+                throw BenchError("--decoder vt --color 10bit/hdr: this Mac has no hardware 10-bit AV1 decode")
+            }
+            decoderFactory = { scored(VTRegionDecoder()) }
+        case "aom":
+            if colorMode.is10Bit {
+                throw BenchError("--decoder aom is 8-bit only (vendored libaom); use --decoder vt or --decoder own with --color 10bit/hdr")
+            }
+            guard AOMRegionEncoder.isAvailable else { throw BenchError("--decoder aom needs Apple silicon (libaom is arm64 only)") }
+            decoderFactory = { scored(AOMRegionDecoder()) }
+        default:
+            decoderFactory = {
+                let d = OwnAV1RegionDecoder()
+                ownDecoders.append(d)
+                return scored(d)
+            }
+        }
         hostCodecs = [VideoCodec.av1]
         viewerCodecs = [VideoCodec.av1]
     case "av1-hevc":
@@ -86,28 +208,88 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
                 return nil
             }
         }
-        decoderFactory = { VTRegionDecoder() }
+        decoderFactory = { scored(VTRegionDecoder()) }
+        hostCodecs = [VideoCodec.av1, VideoCodec.hevc]
+        viewerCodecs = [VideoCodec.av1, VideoCodec.hevc]
+    case "hybrid-hevc":
+        // The shipping pair: the Host prefers Glass Act's AV1 (the hybrid) and falls back to
+        // HEVC on a thin link (LinkRoomPolicy); the Viewer decodes both in hardware. The hybrid's
+        // kernels compile before the replay (the Host offers it only once they have).
+        guard HybridRegionEncoder.isAvailable, VTRegionDecoder.canDecodeAV1 else {
+            throw BenchError("--video hybrid-hevc needs an Apple-silicon GPU and hardware AV1 decode")
+        }
+        let prepared = DispatchSemaphore(value: 0)
+        HybridRegionEncoder.prepare { _ in prepared.signal() }
+        prepared.wait()
+        guard HybridRegionEncoder.isReady else { throw BenchError("--video hybrid-hevc: the hybrid's kernels didn't compile") }
+        encoderFactory = {
+            switch $0 {
+            case VideoCodec.av1: BenchPipelinedEncoder(HybridRegionEncoder(callbackQueue: .main), vtPipeline)
+            case VideoCodec.hevc: BenchPipelinedEncoder(VTHEVCRegionEncoder(callbackQueue: .main), vtPipeline)
+            default: nil
+            }
+        }
+        decoderFactory = { scored(VTRegionDecoder()) }
         hostCodecs = [VideoCodec.av1, VideoCodec.hevc]
         viewerCodecs = [VideoCodec.av1, VideoCodec.hevc]
     default:
-        throw BenchError("--video expects mock, vt, av1 or av1-hevc")
+        throw BenchError("--video expects mock, vt, av1, hybrid, av1-hevc or hybrid-hevc")
+    }
+    if videoFaults.active, let real = decoderFactory {
+        // (real() made the own decoder last, when it's ours)
+        let own = viewerDecoder == "own" || c444
+        decoderFactory = { FaultingDecoder(real(), videoFaults, checking: own ? ownDecoders.last : nil) }
     }
     let host = HostEngine(width: width, height: height, transport: link.a,
                           videoEncoderFactory: encoderFactory,
-                          videoCodecPreference: hostCodecs)
+                          videoCodecPreference: hostCodecs,
+                          videoAV1FromGlassAct: videoMode == "hybrid" || videoMode == "hybrid-hevc",
+                          colorMode: colorMode)
     if opts.has("no-handoff") { host.overlayHandoff = false }
+    if opts.has("no-codec-upgrade") { host.upgradesLiveRegions = false }
+    if opts.has("no-tandem") { host.tandemEnabled = false }
     // The resolution rung (§4.9): the app would halve the capture here; the
     // loop only reports when it would have.
     nonisolated(unsafe) var autoScaleUS: UInt64?
-    host.onScalePressureConstrained = { if autoScaleUS == nil { autoScaleUS = link.nowUS } }
+    host.onScalePressureConstrained = {
+        guard autoScaleUS == nil else { return }
+        autoScaleUS = link.nowUS
+        print("  auto-scale at \(String(format: "%.1f", Double(link.nowUS) / 1e6)) s: \(host.scaleReason)")
+    }
     if opts.has("no-fresh-queue") { host.freshQueueSignal = false }
     if opts.has("no-link-reports") { host.requestDeliveryReports = false }
     if opts.has("handoff-ms") { host.handoffStillUS = UInt64(opts.int("handoff-ms", 1000)) * 1000 }
     if opts.has("limit-mbit") { host.rateLimit = .megabits(opts.int("limit-mbit", 25)) }
     if opts.has("vp8l-effort") { host.vp8lEffort = Int32(opts.int("vp8l-effort", 4)) }
     if opts.has("keyframe-effort") { host.keyframeEffort = Int32(opts.int("keyframe-effort", 4)) }
-    let viewer = ViewerEngine(transport: link.b, videoDecoderFactory: decoderFactory,
-                              supportedVideoCodecs: viewerCodecs)
+    if opts.has("no-lossy-tiles") { host.lossyTilesEnabled = false }
+    if opts.has("lossy-tile-q") { host.lossyTileQuality = Float(opts.int("lossy-tile-q", 65)) }
+    if opts.has("no-webpl10") { host.webpl10Enabled = false }
+    let viewer: ViewerEngine
+    if let decoderFactory {
+        var vCaps = viewerCodecs.reduce(UInt32(0)) { $0 | WireCaps.bit(forVideoCodec: $1) }
+        if videoMode == "hybrid" || videoMode == "hybrid-hevc" {
+            let decChoice = viewerDecoder ?? (c444 ? "own" : VTRegionDecoder.canDecodeAV1 ? "vt" : "aom")
+            vCaps |= WireCaps.videoAV1GlassAct
+            if (decChoice == "vt" && VTRegionDecoder.canDecodeAV1_10Bit) || decChoice == "own" {
+                vCaps |= WireCaps.videoAV1_10Bit
+            }
+            if videoMode == "hybrid-hevc" && decChoice == "vt" && VTRegionDecoder.canDecodeAV1 {
+                vCaps |= WireCaps.videoMultiRegion
+            }
+        }
+        nonisolated(unsafe) let makeDec = decoderFactory
+        viewer = ViewerEngine(transport: link.b, videoDecoders: ViewerVideoDecoders(caps: vCaps) { _ in makeDec() })
+    } else {
+        viewer = ViewerEngine(transport: link.b, videoDecoders: nil)
+    }
+    viewer.requestedColorCaps = colorMode.requiredCaps
+    if opts.has("no-webpl10") { viewer.advertiseWebPL10 = false }
+    let captureHz = opts.string("capture-hz").flatMap { UInt64($0) }
+    if let captureHz {
+        host.extraHelloCaps |= WireCaps.highRefresh
+        viewer.requestHighRefresh = captureHz > 60
+    }
     var viewerFailure: String?
     viewer.onFailed = { reason in
         viewerFailure = reason
@@ -130,12 +312,21 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
     link.a.onControl = { data in timed(&timings.hostControl) { host.handleControl(data, nowUS: link.nowUS) } }
     link.b.onControl = { data in timed(&timings.viewerControl) { viewer.handleControl(data, nowUS: link.nowUS) } }
     link.b.onDatagram = { data in timed(&timings.viewerDatagram) { viewer.handleDatagram(data, nowUS: link.nowUS) } }
-    link.b.onVideo = { data in timed(&timings.viewerVideo) { viewer.handleVideo(data, nowUS: link.nowUS) } }
+    if opts.has("present-frames") {
+        guard !videoFaults.active, videoMode == "vt" ||
+            ((videoMode == "hybrid" || videoMode == "hybrid-hevc") && !c444 && (viewerDecoder ?? "vt") == "vt" && VTRegionDecoder.canDecodeAV1)
+        else { throw BenchError("--present-frames requires --video vt or hardware-decoded hybrid/hybrid-hevc without video faults") }
+    }
+    let presentation = opts.has("present-frames") ? ReplayPresentation(limit: opts.int("present-frames", 120)) : nil
+    link.b.onVideo = { data in
+        presentation?.observe(data)
+        timed(&timings.viewerVideo) { viewer.handleVideo(data, nowUS: link.nowUS) }
+    }
     // Mock delivers inside encode(); VT delivers later, from its own threads,
     // onto the main queue (this rig's engine queue). Every submitted frame is
     // delivered before virtual time moves on (BenchVTPipeline).
     func drainVTOutput() {
-        if videoMode == "vt" || videoMode == "av1" || videoMode == "av1-hevc" { vtPipeline.drain() }
+        if videoMode == "vt" || videoMode == "av1" || videoMode == "av1-hevc" || videoMode == "hybrid" || videoMode == "hybrid-hevc" { vtPipeline.drain() }
     }
 
     // Video coverage: how much of the replay's screen-time the viewer
@@ -148,12 +339,43 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
     var nextBacklogSampleUS: UInt64 = 0
     let timeline = opts.has("timeline")
     var nextTimelineUS: UInt64 = 0
+    // The governor's rate every 100 ms of virtual time while frames play.
+    var governorSamples: [Int] = []
+    var nextGovernorSampleUS: UInt64 = 0
+    // the video faults that come by the Host's frame count
+    var hostResetDueUS: UInt64?
+    func videoFaultsTick() {
+        let sent = host.stats.videoFramesSent
+        if let n = videoFaults.resetAt.first, sent >= n {
+            videoFaults.resetAt.removeFirst()
+            // the stream fails: what's in flight is lost, the Viewer hears of it now, the Host
+            // (its encode queue) later; what it sends meanwhile goes on the replacement stream
+            videoFaults.noteReset(lost: link.dropVideoInFlight())
+            viewer.resetVideoStream()
+            // (--fault-reset-untold: never; the region recovers in place from a sync request)
+            hostResetDueUS = resetUntold ? nil : link.nowUS + 20_000
+        }
+        if let due = hostResetDueUS, link.nowUS >= due {
+            hostResetDueUS = nil
+            host.videoChannelReset()
+        }
+        if let n = videoFaults.dissolveAt.first, sent >= n {
+            videoFaults.dissolveAt.removeFirst()
+            if host.activeVideoRegionCount > 0 {
+                videoFaults.noteDissolve()
+                // (the Host's dissolve on a lost stream, with the stream kept: a full repaint, and
+                // the region re-forms on the next churn)
+                host.videoChannelReset()
+            }
+        }
+    }
     func drive(untilUS: UInt64) {
         var t = link.nowUS
         while t < untilUS {
             t = min(t + 1_000, untilUS)
             link.advance(toUS: t)
             drainVTOutput()
+            if videoFaults.active { videoFaultsTick() }
             timed(&timings.viewerTick) { viewer.tick(nowUS: link.nowUS) }
             timed(&timings.hostTick) { host.tick(nowUS: link.nowUS) }
             if timeline && t >= nextTimelineUS {
@@ -167,9 +389,17 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
                       + "viewer \(viewer.state) acks \(viewer.stats.acksSent) rx \(viewer.stats.datagramsReceived) "
                       + "vrate \(String(format: "%.2f", Double(host.videoRate.rate * 8) / 1e6)) Mbit/s "
                       + "vcap \(host.videoRate.bitrateCap.map { String(format: "%.2f", Double($0) / 1e6) } ?? "none") "
-                      + "backoffs \(host.videoRate.backoffs) vskips \(host.stats.videoBacklogSkips) "
+                      + "backoffs \(host.videoRate.backoffs) vskips \(host.stats.videoBacklogSkips) vpace \(host.stats.videoPacingSkips) "
                       + "netq \((host.videoNetworkQueueUS ?? 0) / 1000) ms "
-                      + "ldeliv \(String(format: "%.2f", Double(host.linkDeliveredBytesPerSecond * 8) / 1e6)) lcap \(String(format: "%.2f", Double(host.linkCapacityBytesPerSecond * 8) / 1e6))")
+                      + "ldeliv \(String(format: "%.2f", Double(host.linkDeliveredBytesPerSecond * 8) / 1e6)) lcap \(String(format: "%.2f", Double(host.linkCapacityBytesPerSecond * 8) / 1e6))",
+                      terminator: "")
+                let gov: String = " deferred \(host.stats.governorDeferredTiles) govq \(host.stats.governorQueueUS / 1000) ms "
+                    + "cuts \(host.stats.governorQueueCuts)/\(host.stats.governorSevereCuts)/\(host.stats.governorLossCuts)"
+                print(gov + (host.contentPaused ? " PAUSED" : ""))
+            }
+            if sampling && !host.contentPaused && host.stats.governorRate > 0 && t >= nextGovernorSampleUS {
+                nextGovernorSampleUS = t + 100_000
+                governorSamples.append(host.stats.governorRate)
             }
             if link.bottleneck != nil && t >= nextBacklogSampleUS {
                 nextBacklogSampleUS = t + 10_000
@@ -186,20 +416,26 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
     host.start(nowUS: 0)
     drive(untilUS: 300_000)
     guard host.state == .running && viewer.state == .running else { throw BenchError("handshake failed") }
-    if opts.has("prefer-smoothness") {
-        // The Viewer's Prefer Smooth Motion: QUALITY preference 2, over the
-        // link, before the first region forms.
-        viewer.sendQualityPolicy(presentedScalePct: 100, floor: 0, preferSharpness: false, preferSmoothness: true)
+    if let captureHz {
+        guard host.captureFramesPerSecond == captureHz else { throw BenchError("capture rate negotiation failed") }
+        print("  retimed capture: \(captureHz) Hz (virtual time)")
+    }
+    if opts.has("prefer-sharpness") || opts.has("prefer-smoothness") {
+        // The Viewer's Moving content preference (QUALITY preference 1 or 2),
+        // over the link, before the first region forms.
+        let sharp = opts.has("prefer-sharpness")
+        viewer.sendQualityPolicy(presentedScalePct: 100, floor: 0, preferSharpness: sharp,
+                                 preferSmoothness: !sharp && opts.has("prefer-smoothness"))
         drive(untilUS: link.nowUS + 300_000)
     }
 
-    let frameBuf = UnsafeMutableRawBufferPointer.allocate(byteCount: width * height * 4, alignment: 64)
+    let frameBuf = UnsafeMutableRawBufferPointer.allocate(byteCount: width * height * 4, alignment: 16_384)
     defer { frameBuf.deallocate() }
     var lastFrame = [UInt8](repeating: 0, count: width * height * 4)
     var rects: [DirtyRect] = []
     var baseTS: UInt64?
     var frames = 0
-    let replayStartUS = link.nowUS + 16_000
+    var replayStartUS = link.nowUS + 16_000
     sampling = true
 
     // Time to exact: once the screen stops changing for `stillGapUS`, how
@@ -237,9 +473,51 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
     }
     var lastFeedUS = link.nowUS
 
-    while let meta = try reader.readFrame(rects: &rects, into: frameBuf) {
+    // --pause-at s: the Viewer's window hides at that point of the trace
+    // (PAUSE_HINT 1, §4.10) for --pause-s seconds of virtual time, then shows
+    // again (PAUSE_HINT 0); the trace's clock stops meanwhile, so the screen
+    // picks up where it left off.
+    var pauseAtUS: UInt64? = opts.has("pause-at") ? UInt64(opts.int("pause-at", 0)) * 1_000_000 : nil
+    let pauseUS = UInt64(opts.int("pause-s", 120)) * 1_000_000
+    var resumedAtUS: UInt64?
+    let frameLimit = opts.has("frames") ? opts.int("frames", 0) : Int.max
+    // --repeat n: the trace n times over, end to end (a longer session); each
+    // pass starts 50 ms after the last ended, its first frame fully scanned.
+    var reader = reader
+    var passesLeft = opts.int("repeat", 1) - 1
+    var passBaseTS: UInt64?, passOffsetUS: UInt64 = 0, lastTraceUS: UInt64 = 0
+    var passStartFrame = 0
+    while frames < frameLimit {
+        guard var meta = try reader.readFrame(rects: &rects, into: frameBuf) else {
+            guard passesLeft > 0 else { break }
+            passesLeft -= 1
+            reader = try openTrace(traceName)
+            passBaseTS = nil
+            passStartFrame = frames
+            passOffsetUS = lastTraceUS + 50_000
+            continue
+        }
+        if colorMode.is10Bit { convertBGRA8ToRGB10A2InPlace(frameBuf, hdrPQ: colorMode.isHDR) }
+        let firstOfPass = passBaseTS == nil
+        let passBase = passBaseTS ?? meta.timestampUS
+        passBaseTS = passBase
         let base = baseTS ?? meta.timestampUS
         baseTS = base
+        let elapsedUS = captureHz.map { UInt64(frames - passStartFrame) * 1_000_000 / $0 } ?? (meta.timestampUS &- passBase)
+        meta.timestampUS = base + passOffsetUS + elapsedUS
+        lastTraceUS = meta.timestampUS - base
+        if firstOfPass && passOffsetUS > 0 { rects.removeAll() }
+        if let at = pauseAtUS, meta.timestampUS &- base >= at {
+            pauseAtUS = nil
+            driveStill(since: lastFeedUS, untilUS: replayStartUS + at)
+            print("  paused at \(String(format: "%.1f", Double(link.nowUS) / 1e6)) s (trace \(at / 1_000_000) s) for \(pauseUS / 1_000_000) s")
+            viewer.setContentPaused(true)
+            drive(untilUS: link.nowUS + pauseUS)
+            viewer.setContentPaused(false)
+            resumedAtUS = link.nowUS
+            replayStartUS += pauseUS
+            lastFeedUS = link.nowUS
+        }
         driveStill(since: lastFeedUS, untilUS: replayStartUS + (meta.timestampUS &- base))
         lastFeedUS = link.nowUS
         lastFrame.withUnsafeMutableBytes { dst in
@@ -272,8 +550,12 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
             sinceEncodeMS = 0
             if host.openBatchCount == 0 && host.stats.lastTickQualifiedTiles == 0
                 && host.activeVideoRegionCount == 0 && host.pendingRepaintTiles == 0
+                && host.pendingLossyTiles == 0
                 && !host.keyframeInFlight
                 && link.pendingDatagramCount == 0 {
+                if finalExactUS == nil && frames > 0 && viewerExact() {
+                    finalExactUS = link.nowUS - lastFeedUS
+                }
                 settled = true
                 break
             }
@@ -352,21 +634,22 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
       datagrams: sent \(host.stats.datagramsSent)  dropped \(link.droppedDatagrams)  \
     duplicated \(link.duplicatedDatagrams)  bytes \(formatBytes(host.stats.bytesOut))
       viewer: applied \(viewer.stats.recordsApplied)  stale \(viewer.stats.recordsStale)  \
-    acks \(viewer.stats.acksSent)
+    acks \(viewer.stats.acksSent)  lossy tiles \(host.stats.lossyTilesSent)/\(viewer.stats.lossyTilesApplied)
       video: regions formed \(host.stats.videoRegionsFormed) dissolved \(host.stats.videoRegionsDissolved)  \
     frames \(host.stats.videoFramesSent)  video bytes \(formatBytes(host.stats.videoBytesSent))  \
     viewer applied \(viewer.stats.videoFramesApplied)  undecodable \(viewer.stats.videoDecodeFailures)  \
     sync requests \(viewer.stats.videoSyncRequests) (answered \(host.stats.videoSyncRequestSyncs))  \
-    gate skips: backlog \(host.stats.videoBacklogSkips) encoder-full \(host.stats.videoEncoderFullSkips)  \
+    gate skips: backlog \(host.stats.videoBacklogSkips) pacing \(host.stats.videoPacingSkips) encoder-full \(host.stats.videoEncoderFullSkips)  \
     link: \(host.linkReports) reports, capacity \(String(format: "%.2f", Double(host.linkCapacityBytesPerSecond * 8) / 1e6)) Mbit/s  \
-    regions without AV1 (thin link) \(host.stats.videoRegionsWithoutAV1)  \
+    regions without AV1 (thin link) \(host.stats.videoRegionsWithoutAV1)  codec upgrades \(host.stats.videoCodecUpgrades)  \
     auto-scale \(autoScaleUS.map { String(format: "at %.1f s", Double($0) / 1e6) } ?? "never")  \
     gate at end: rate \(String(format: "%.2f", Double(host.videoRate.rate * 8) / 1e6)) Mbit/s, \
     \(host.videoRate.linkMeasurements) link measurements, \(host.videoRate.backoffs) backoffs, \
     startup cap \(host.videoRate.startupCap.map { String(format: "%.1f Mbit/s", Double($0) / 1e6) } ?? "none")
       video coverage: \(String(format: "%.1f", coverageSamples == 0 ? 0 : 100 * Double(coverageVideoTiles) / Double(coverageSamples * TileGrid(width: width, height: height).count)))% of screen-time on video  \
     handoffs: reveal \(host.stats.overlayHandoffReveals)  record \(host.stats.overlayHandoffRecords)  \
-    re-sharpens \(host.stats.videoRefreshes)
+    re-sharpens \(host.stats.videoRefreshes)\
+    \(host.stats.crispTicksHeldLossless > 0 || host.stats.crispVideoFormations > 0 ? "  crisp LAN: held \(host.stats.crispTicksHeldLossless) formed \(host.stats.crispVideoFormations) (B:\(host.stats.crispFormBytes) T:\(host.stats.crispFormTiles) E:\(host.stats.crispFormEncode) BP:\(host.stats.crispFormBackpressure))" : "")
       rate: \(opts.has("limit-mbit") ? "limit \(opts.int("limit-mbit", 25)) Mbit/s" : "auto")  \
     governor \(String(format: "%.3f", Double(host.stats.governorRate) / 1e6)) MB/s at end  \
     tiles deferred \(host.stats.governorDeferredTiles)
@@ -385,6 +668,17 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
               + "buffer \(formatBytes(bottleneck.bufferBytes))  queue p95 \(p95 / 1000) ms  "
               + "worst \((sorted.last ?? 0) / 1000) ms  datagrams dropped \(link.bottleneckDroppedDatagrams)")
     }
+    // The tile governor over the trace (§4.9; DESIGN's #143 case): where its
+    // rate sat and what cut it.
+    let govSorted = governorSamples.sorted()
+    func govAt(_ p: Double) -> String {
+        govSorted.isEmpty ? "-" : String(format: "%.2f", Double(govSorted[min(govSorted.count - 1, Int(Double(govSorted.count) * p))]) / 1e6)
+    }
+    print("  governor while frames played (MB/s): min \(govAt(0)) p10 \(govAt(0.1)) p50 \(govAt(0.5)) max \(govAt(1))  "
+          + "cuts: queue \(host.stats.governorQueueCuts) severe \(host.stats.governorSevereCuts) loss \(host.stats.governorLossCuts) "
+          + "(held \(host.stats.governorQueueHolds))"
+          + (faults.powerSaveWakeMaxUS > 0 ? "  power-save wakes \(link.powerSaveWakes)" : "")
+          + (resumedAtUS.map { r in "  auto-scale after the resume: " + (autoScaleUS.map { $0 >= r ? String(format: "%.1f s", Double($0 - r) / 1e6) : "before it" } ?? "never") } ?? ""))
     let exact = exactAfterUS.sorted()
     let exactP50 = exact.isEmpty ? "-" : "\(exact[exact.count / 2] / 1000) ms"
     let exactMax = exact.isEmpty ? "-" : "\(exact.last! / 1000) ms"
@@ -401,7 +695,29 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
       cpu viewer: datagrams \(ms(timings.viewerDatagram))  video \(ms(timings.viewerVideo))  \
     control \(ms(timings.viewerControl))  tick \(ms(timings.viewerTick))
     """)
-    if videoMode == "vt" || videoMode == "av1" || videoMode == "av1-hevc" {
+    if videoMode == "vt" || videoMode == "av1" || videoMode == "av1-hevc" || videoMode == "hybrid" || videoMode == "hybrid-hevc" {
+        print(score.summary(videoBytes: host.stats.videoBytesSent))
+        if score.rgbEvery > 0 { print(score.rgbSummary()) }
+        print(score.decodeTimeSummary)
+        try presentation?.measure(width: width, height: height, colorMode: colorMode)
+        if !ownDecoders.isEmpty {
+            let st = ownDecoders.map(\.stats)
+            func sum(_ f: (OwnAV1RegionDecoder.Stats) -> UInt64) -> Double { Double(st.map(f).reduce(0, +)) / 1e6 }
+            let (n, k) = (st.map(\.framesShown).reduce(0, +), st.map(\.keyFramesShown).reduce(0, +))
+            func each(_ total: Double, _ count: Int) -> String { count == 0 ? "-" : String(format: "%.2f", total / Double(count)) }
+            print("  own decoder: \(ownDecoders.count) started, \(n) frames shown (\(k) key), \(st.map(\.failures).reduce(0, +)) failed · "
+                  + "ms a frame: key decode \(each(sum(\.keyDecodeNS), k)) + conversion \(each(sum(\.keyConvertNS), k)) · "
+                  + "inter decode \(each(sum(\.decodeNS) - sum(\.keyDecodeNS), n - k)) + conversion \(each(sum(\.convertNS) - sum(\.keyConvertNS), n - k))")
+        }
+        if videoFaults.active {
+            print(videoFaults.summary + " · sync requests ignored by the Host \(host.stats.videoSyncRequestsIgnored)"
+                  + " · stream resets the Host saw \(host.stats.videoChannelResets)")
+        }
+        if videoMode == "hybrid" {
+            let (qs, keys, keyQ) = hybridLog.lock.withLock { (hybridLog.qindex.sorted(), hybridLog.keys, hybridLog.keyQindex) }
+            func at(_ p: Double) -> Int { qs.isEmpty ? -1 : qs[min(qs.count - 1, Int(Double(qs.count) * p))] }
+            print("  hybrid: \(qs.count) frames, \(keys) key frames at qindex \(keyQ) · qindex p10 \(at(0.1)) p50 \(at(0.5)) p90 \(at(0.9)) max \(qs.last ?? -1)")
+        }
         print("  \(videoMode!): \(vtPipeline.submits) submits took \(ms(vtPipeline.submitNS)) of host encode  "
               + "waited \(ms(vtPipeline.waitNS)) for output (max \(ms(vtPipeline.maxWaitNS)) at one step)  "
               + "stalls \(vtPipeline.stalls)")
@@ -442,6 +758,8 @@ final class BenchVTPipeline {
     /// part of the host's encode time.
     fileprivate(set) var submitNS: UInt64 = 0
     fileprivate(set) var submits = 0
+    /// What the Viewer was given (`ReplayVideoScore`).
+    var score: ReplayVideoScore?
     static let stallLimitNS: UInt64 = 5_000_000_000
 
     func drain() {
@@ -472,6 +790,10 @@ final class BenchPipelinedEncoder: VideoRegionEncoder {
     private let inner: any VideoRegionEncoder
     private let pipeline: BenchVTPipeline
     private var pending = 0
+    /// The submits' real times, and what the target was (`ReplayVideoScore`).
+    private var submittedNS: [UInt64] = []
+    private var width = 0, height = 0, level = 0
+    private var cap: Int?
 
     init(_ inner: any VideoRegionEncoder, _ pipeline: BenchVTPipeline) {
         self.inner = inner
@@ -480,37 +802,57 @@ final class BenchPipelinedEncoder: VideoRegionEncoder {
     }
 
     var codecID: UInt8 { inner.codecID }
+    var maxPendingFrames: Int { inner.maxPendingFrames }
 
     func start(width: Int, height: Int,
                onFrame: @escaping ([UInt8], Bool, [UInt8]?) -> Void) -> Bool {
-        inner.start(width: width, height: height) { [weak self] data, sync, config in
+        (self.width, self.height) = (width, height)
+        return inner.start(width: width, height: height) { [weak self] data, sync, config in
             if let self, self.pending > 0 {
                 self.pending -= 1
                 self.pipeline.outstanding = max(0, self.pipeline.outstanding - 1)
+                let t0 = self.submittedNS.isEmpty ? DispatchTime.now().uptimeNanoseconds : self.submittedNS.removeFirst()
+                self.pipeline.score?.delivered(source: ObjectIdentifier(self), data, latency: Double(DispatchTime.now().uptimeNanoseconds &- t0) / 1e9)
             }
             onFrame(data, sync, config)
         }
     }
 
     func encode(bgra: UnsafeRawBufferPointer, forceSync: Bool, timeUS: UInt64) {
+        encode(bgra: bgra, forceSync: forceSync, timeUS: timeUS, changed: nil)
+    }
+
+    /// (the engine's change map goes on to the encoder, as the Host's does)
+    func encode(bgra: UnsafeRawBufferPointer, forceSync: Bool, timeUS: UInt64, changed: UnsafeBufferPointer<UInt8>?) {
         pending += 1
         pipeline.outstanding += 1
+        pipeline.score?.submitted(source: ObjectIdentifier(self), bgra: bgra, width: width, height: height, timeUS: timeUS,
+                                  target: AV1Rate.target(base: AV1Rate.baseBitrate(width: width, height: height),
+                                                         level: level, cap: cap))
         let t0 = DispatchTime.now().uptimeNanoseconds
-        inner.encode(bgra: bgra, forceSync: forceSync, timeUS: timeUS)
+        submittedNS.append(t0)
+        inner.encode(bgra: bgra, forceSync: forceSync, timeUS: timeUS, changed: changed)
         pipeline.submitNS &+= DispatchTime.now().uptimeNanoseconds &- t0
         pipeline.submits += 1
     }
 
-    func setQualityLevel(_ level: Int) { inner.setQualityLevel(level) }
+    func setQualityLevel(_ level: Int) {
+        self.level = level
+        inner.setQualityLevel(level)
+    }
     func setBitrateCap(_ bitsPerSecond: Int?) {
-        inner.setBitrateCap(bitsPerSecond.map { max($0, pipeline.minEncoderCap ?? 0) })
+        cap = bitsPerSecond.map { max($0, pipeline.minEncoderCap ?? 0) }
+        inner.setBitrateCap(cap)
     }
     func setMaxFrameQP(_ qp: Int?) { inner.setMaxFrameQP(qp ?? pipeline.defaultMaxFrameQP) }
     func setSmoothMotion(_ on: Bool) { inner.setSmoothMotion(on) }
+    func setColorMode(_ mode: ColorMode) { inner.setColorMode(mode) }
 
     /// The stopped encoder drops deliveries still queued.
     func stop() {
         pipeline.outstanding = max(0, pipeline.outstanding - pending)
+        for _ in 0..<pending { pipeline.score?.dropped(source: ObjectIdentifier(self)) }
+        submittedNS = []
         pending = 0
         inner.stop()
     }

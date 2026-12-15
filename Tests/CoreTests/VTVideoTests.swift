@@ -122,7 +122,30 @@ import GlassActTestSupport
         }
         decoder.stop()
         #expect(decodedCount == frameCount, "every frame must decode")
+        #expect(decoder.stats.submitted == UInt64(frameCount))
+        #expect(decoder.stats.delivered == UInt64(frameCount))
+        #expect(decoder.stats.stalls == 0)
+        #expect(decoder.stats.rebuilds == 0)
         #expect(lastPSNR > 30, "decoded quality on predictable content must be high (PSNR \(lastPSNR))")
+
+        // Corrupt frame mid-stream must trigger rebuild, drop non-sync frames,
+        // and recover cleanly on the next real IDR sync frame.
+        let recovery = VTRegionDecoder()
+        #expect(recovery.start(codec: VideoCodec.hevc, config: out[0].config ?? [],
+                               width: width, height: height))
+        #expect(recovery.decode(out[0].data, sync: true) { _, _ in })
+        #expect(!recovery.decode([0x00, 0x00, 0x00, 0x04, 0xFF, 0xFF, 0xFF, 0xFF], sync: false) { _, _ in })
+        #expect(recovery.stats.rebuilds == 1)
+        let submittedAfterFail = recovery.stats.submitted
+        // Non-sync frame while awaiting sync is dropped before hitting VT.
+        #expect(!recovery.decode(out[1].data, sync: false) { _, _ in })
+        #expect(recovery.stats.submitted == submittedAfterFail)
+        // Fresh IDR recovers the rebuilt session in place.
+        var recoveredPixels = false
+        #expect(recovery.decode(out[0].data, sync: true) { _, _ in recoveredPixels = true })
+        #expect(recoveredPixels)
+        #expect(recovery.stats.delivered == 2)
+        recovery.stop()
 
         // Wrong codec id and garbage config must be rejected cleanly.
         #expect(!VTRegionDecoder().start(codec: VideoCodec.reservedH264,
@@ -168,5 +191,23 @@ import GlassActTestSupport
         #expect(encoder.maxFrameQP == VTHEVCRegionEncoder.defaultMaxFrameQP)
         #expect(encoder.maxFrameQPAccepted)
         encoder.stop()
+    }
+
+    @Test func av1ConfigAndTenBitHardwareProbeAgree() throws {
+        // 8-bit probe sequence header produces 0x0C; 10-bit probe sequence header produces 0x4C.
+        let seq8 = Array(VTRegionDecoder.probeAV1C.dropFirst(4))
+        let seq10 = Array(VTRegionDecoder.probeAV1C_10Bit.dropFirst(4))
+        let built8 = try #require(AV1Config.build(sequenceHeaderOBU: seq8))
+        let built10 = try #require(AV1Config.build(sequenceHeaderOBU: seq10))
+        #expect(built8 == VTRegionDecoder.probeAV1C)
+        #expect(built8[2] == 0x0C)
+        #expect(built10 == VTRegionDecoder.probeAV1C_10Bit)
+        #expect(built10[2] == 0x4C)
+        // On Apple silicon M3+ (where hardware AV1 exists), 10-bit hardware AV1 probe succeeds too.
+        if VTRegionDecoder.canDecodeAV1 {
+            #expect(VTRegionDecoder.canDecodeAV1_10Bit, "M3+ hardware AV1 must support 10-bit Main Profile")
+        } else {
+            #expect(!VTRegionDecoder.canDecodeAV1_10Bit)
+        }
     }
 }

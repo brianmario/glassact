@@ -18,10 +18,13 @@ works for builds you hand out yourself.
   The version promises nothing by itself; compatibility comes from the
   wire rules instead. Releases work with older and newer ones unless
   `WireVersion.current` changes, which is a rare, deliberate break (AGENTS.md).
+- A release candidate adds `-rcK` (`26.11.5-rc1`, `-rc2`, …) and doesn't use
+  up its number: the release that follows is plain `26.11.5`. See
+  [Release candidates](#release-candidates).
 - The version lives in `Apps/Version.xcconfig` (`GLASSACT_VERSION`) and in the
   CLI (`let version` in `Sources/glassact/main.swift`). `scripts/check-version`
-  checks they agree and are `YY.M.N`, and the workflow checks the tag names
-  that version.
+  checks they agree and are `YY.M.N` or `YY.M.N-rcK`, and the workflow checks
+  the tag names that version.
 - The build number is a UTC timestamp (`YYYYMMDDHHMM`), set at build time. It
   only increases, which update checks rely on. Finder's Get Info shows it
   after the version: `26.10.0 (202610222020)`.
@@ -45,12 +48,54 @@ works for builds you hand out yourself.
    of it).
 4. Open the draft release, edit the notes, and publish it.
 
+### Release candidates
+
+A build for a few people to try before everyone gets it: a change that
+hasn't merged yet, or a Mac no one has tested on.
+
+1. On the commit to try (a branch is fine, pushed), set the version in both
+   places to the next release's number plus `-rcK`: `26.11.5-rc1`.
+2. Tag that commit `v26.11.5-rc1` and push the tag, as above.
+3. The workflow makes the draft a **pre-release** and tags its appcasts with
+   `<sparkle:channel>prerelease</sparkle:channel>`. Edit its notes and publish
+   it; it stays a pre-release.
+4. Publishing triggers `.github/workflows/appcast.yml` (`scripts/merge-appcast`),
+   which updates `host-appcast.xml` and `viewer-appcast.xml` on the `appcast`
+   branch, combining the newest published stable release (default channel) plus
+   the newest published pre-release (`prerelease` channel, when newer than
+   stable) without modifying immutable release assets. Stable users
+   (**Pre-release Updates = Off**) read `/releases/latest/download/*-appcast.xml`
+   directly (`cache-control: no-cache`), while pre-release modes (*Until Next
+   Full Release* / *Always*) read the combined `appcast` branch feed. Drafts
+   never appear until published.
+5. Check that stable users still see only the full release:
+   ```sh
+   gh api repos/brianmario/glassact/releases/latest --jq .tag_name
+   ```
+   That should still name the last full release.
+
+How testers update (**Pre-release Updates** in the Host menu or Viewer ›
+Settings › Updates):
+- **Off:** full releases only. If currently running an `-rc` build, stays on
+  it until the next full release ships instead of offering further RCs.
+- **Until Next Full Release:** default when launching an `-rc` build with no
+  preference stored yet (or selectable anytime from a full release to try the
+  next release's RCs). Updates `rc1 → rc2 → 26.11.5`, preferring the newest
+  full release even if a newer RC for a later cycle already exists, and
+  automatically switches back to **Off** once that full release launches.
+- **Always:** offered every published RC across release cycles
+  (`rc1 → rc2 → 26.11.5 → 26.11.6-rc1`).
+
+Don't publish a candidate without the pre-release box ticked: it would become
+"latest", and every Mac (including older builds on `/releases/latest/download/`)
+would be offered it.
+
 Each release attaches:
 
 | file | what |
 |---|---|
 | `Glass-Act-Host-YY.M.N.zip`, `Glass-Act-Viewer-YY.M.N.zip` | the notarized, stapled apps (universal) |
-| `host-appcast.xml`, `viewer-appcast.xml` | each app's Sparkle update feed, pointing at the zips above |
+| `host-appcast.xml`, `viewer-appcast.xml` | each app's signed Sparkle appcast (stable users read `/releases/latest/download/`; pre-release modes read the merged `appcast` branch updated on publish) |
 | `glassact-cli-YY.M.N.zip` | the `glassact` CLI, universal, Developer ID–signed and notarized |
 | `Glass-Act-Host-YY.M.N-dSYMs.zip`, `Glass-Act-Viewer-YY.M.N-dSYMs.zip` | symbols, to turn crash reports into function names |
 | `SHA256SUMS` | checksums of the zips |
@@ -58,9 +103,11 @@ Each release attaches:
 File names have no spaces: GitHub renames those in release assets, and the
 appcasts link to the zips by name.
 
-**Updates go out when you publish.** The apps read
-`releases/latest/download/<app>-appcast.xml`, and "latest" means the newest
-*published* release. A draft changes nothing until you publish it.
+**Updates go out when you publish.** Publishing a full release immediately
+updates GitHub's `/releases/latest/download/*-appcast.xml` (`no-cache`) for
+stable users, and publishing any release or pre-release triggers
+`.github/workflows/appcast.yml` to refresh the combined `appcast` branch feed
+for pre-release subscribers. A draft changes nothing until you publish it.
 
 ## One-time setup
 
@@ -218,6 +265,11 @@ TEAM=VJ4FHSCMNE HOST_PROFILE="Glass Act Host Developer ID" \
 
 The output lands in `Apps/build/ci-release/dist`. Add
 `SPARKLE_KEY_FILE=<private key file>` to also write the appcasts.
+
+Both apps link the Rust AV1 library, which their archive builds themselves
+(`scripts/build-rust --xcode`, universal), so either path needs rustup with
+`aarch64-apple-darwin` and `x86_64-apple-darwin` (the release workflow adds
+them).
 
 ## Trying an update locally
 

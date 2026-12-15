@@ -17,6 +17,11 @@ extension HostEngine {
     func sendKeyframe(c0: Int, r0: Int, c1: Int, r1: Int,
                               frame: UnsafeRawBufferPointer, bytesPerRow: Int,
                               nowUS: UInt64) -> Bool {
+        guard !mediaRevoked else { return false }
+        // 10-bit/HDR keyframes use 8+2 bit-split stripes (`KeyframeCodec.webpl10Striped`);
+        // older 10-bit Viewers without `WireCaps.webpl10` fall straight through to tiles.
+        let use10Bit = colorMode.is10Bit
+        guard !use10Bit || webpl10Negotiated else { return false }
         let ts = TileGrid.tileSize
         let x = c0 * ts
         let y = r0 * ts
@@ -45,8 +50,15 @@ extension HostEngine {
         // Parallel striped encode (a stripe that cannot beat its own RAW size
         // fails the whole keyframe — the tile path handles incompressible
         // content).
-        guard let blobs = encodeStripes(pixels: UnsafeRawBufferPointer(start: pixels.baseAddress, count: rectBytes),
-                                        width: w, height: h, into: out, lossyQuality: nil) else {
+        let blobs: [[UInt8]]?
+        if use10Bit {
+            blobs = encodeStripes10Bit(pixels: UnsafeRawBufferPointer(start: pixels.baseAddress, count: rectBytes),
+                                       width: w, height: h, into: out)
+        } else {
+            blobs = encodeStripes(pixels: UnsafeRawBufferPointer(start: pixels.baseAddress, count: rectBytes),
+                                  width: w, height: h, into: out, lossyQuality: nil)
+        }
+        guard let blobs else {
             return false
         }
 
@@ -73,9 +85,10 @@ extension HostEngine {
             }
         }
 
+        let kfCodec = use10Bit ? KeyframeCodec.webpl10Striped : KeyframeCodec.vp8lStriped
         let message = VideoMessage.keyframe(seq: seq, x: UInt16(x), y: UInt16(y),
                                             width: UInt16(w), height: UInt16(h),
-                                            codec: KeyframeCodec.vp8lStriped, stripes: blobs)
+                                            codec: kfCodec, stripes: blobs)
         guard let encoded = message.encodedForSend() else {
             return false // tile path
         }
@@ -106,9 +119,15 @@ extension HostEngine {
         let sizes = UnsafeMutableBufferPointer<Int>.allocate(capacity: stripes)
         sizes.initialize(repeating: 0)
         defer { sizes.deallocate() }
+        if kfWebpEncoders.count < stripes {
+            kfWebpEncoders.reserveCapacity(stripes)
+            while kfWebpEncoders.count < stripes {
+                kfWebpEncoders.append(RustWebPEncoder())
+            }
+        }
         let job = StripeEncodeJob(pixels: pixels, out: out, sizes: sizes, width: width, height: height,
                                   bandH: bandH, bandCap: bandCap, lossyQuality: lossyQuality,
-                                  effort: currentKeyframeEffort)
+                                  effort: currentKeyframeEffort, webpEncoders: kfWebpEncoders)
         DispatchQueue.concurrentPerform(iterations: stripes) { job.encode($0) }
         var total = 0
         for i in 0..<stripes {
@@ -125,9 +144,9 @@ extension HostEngine {
         return blobs
     }
 
-    /// `@unchecked Sendable`: each worker reads its own row band of `pixels`
-    /// and writes only its own `bandCap` slice of `out` and its own `sizes`
-    /// slot; encodeStripes blocks until all finish.
+    /// `@unchecked Sendable`: each worker reads its own row band of `pixels`,
+    /// owns its own `webpEncoders[i]`, and writes only its own `bandCap` slice
+    /// of `out` and its own `sizes` slot; encodeStripes blocks until all finish.
     struct StripeEncodeJob: @unchecked Sendable {
         let pixels: UnsafeRawBufferPointer
         let out: UnsafeMutableRawBufferPointer
@@ -138,6 +157,7 @@ extension HostEngine {
         let bandCap: Int
         let lossyQuality: Float?
         let effort: Int32
+        let webpEncoders: [RustWebPEncoder]
 
         func encode(_ i: Int) {
             let y0 = i * bandH
@@ -149,8 +169,151 @@ extension HostEngine {
             let dst = UnsafeMutableRawBufferPointer(start: out.baseAddress!.advanced(by: i * bandCap),
                                                     count: bandCap)
             sizes[i] = lossyQuality.map {
-                WebPTile.encodeLossy(src: band, width: width, height: bh, quality: $0, dst: dst)
-            } ?? WebPTile.encodeLossless(src: band, width: width, height: bh, effort: effort, dst: dst)
+                webpEncoders[i].encodeLossy(src: band, width: width, height: bh, quality: $0, dst: dst)
+            } ?? webpEncoders[i].encodeLossless(src: band, width: width, height: bh, effort: effort, dst: dst)
+        }
+    }
+
+    /// Striped 8+2 bit-split lossless VP8L of a tight `width`×`height` `'l10r'` `RGB10A2`
+    /// image (`KeyframeCodec.webpl10Striped`), encoded in parallel across 8 horizontal stripes.
+    func encodeStripes10Bit(pixels: UnsafeRawBufferPointer, width: Int, height: Int,
+                            into out: UnsafeMutableRawBufferPointer) -> [[UInt8]]? {
+        let stripes = min(Self.keyframeStripes, height)
+        let rowBytes = width * 4
+        let bandH = (height + stripes - 1) / stripes
+        let bandCap = bandH * rowBytes
+        let sizes = UnsafeMutableBufferPointer<Int>.allocate(capacity: stripes)
+        sizes.initialize(repeating: 0)
+        defer { sizes.deallocate() }
+        while kfWebpEncoders.count < stripes { kfWebpEncoders.append(RustWebPEncoder()) }
+        while kfLZ4Codecs.count < stripes { kfLZ4Codecs.append(LZ4Codec()) }
+        let job = StripeEncode10BitJob(
+            pixels: pixels, out: out, sizes: sizes, width: width, height: height,
+            bandH: bandH, bandCap: bandCap, effort: currentKeyframeEffort,
+            webpEncoders: kfWebpEncoders, lz4Codecs: kfLZ4Codecs
+        )
+        DispatchQueue.concurrentPerform(iterations: stripes) { job.encode($0) }
+        var total = 0
+        for i in 0..<stripes {
+            guard sizes[i] > 0 || min(bandH, height - i * bandH) <= 0 else { return nil }
+            total += sizes[i]
+        }
+        guard total > 0, total <= Self.keyframeMaxBytes else { return nil }
+        var blobs: [[UInt8]] = []
+        blobs.reserveCapacity(stripes)
+        for i in 0..<stripes where sizes[i] > 0 {
+            blobs.append([UInt8](UnsafeRawBufferPointer(
+                start: out.baseAddress!.advanced(by: i * bandCap), count: sizes[i])))
+        }
+        return blobs
+    }
+
+    struct StripeEncode10BitJob: @unchecked Sendable {
+        let pixels: UnsafeRawBufferPointer
+        let out: UnsafeMutableRawBufferPointer
+        let sizes: UnsafeMutableBufferPointer<Int>
+        let width: Int
+        let height: Int
+        let bandH: Int
+        let bandCap: Int
+        let effort: Int32
+        let webpEncoders: [RustWebPEncoder]
+        let lz4Codecs: [LZ4Codec]
+
+        func encode(_ i: Int) {
+            let y0 = i * bandH
+            let bh = min(bandH, height - y0)
+            guard bh > 0 else { return }
+            let rowBytes = width * 4
+            let bandBytes = bh * rowBytes
+            let band = UnsafeRawBufferPointer(start: pixels.baseAddress!.advanced(by: y0 * rowBytes),
+                                              count: bandBytes)
+            let dst = UnsafeMutableRawBufferPointer(start: out.baseAddress!.advanced(by: i * bandCap),
+                                                    count: bandCap)
+            let lsbLen = WebPL10Payload.packed6ByteCount(pixels: width * bh)
+            let msbBuf = UnsafeMutableRawBufferPointer.allocate(byteCount: bandBytes, alignment: 64)
+            let lsbRaw = UnsafeMutableRawBufferPointer.allocate(byteCount: lsbLen, alignment: 64)
+            let lsbLz4 = UnsafeMutableRawBufferPointer.allocate(byteCount: lsbLen, alignment: 64)
+            let lsbBm = UnsafeMutableRawBufferPointer.allocate(byteCount: lsbLen, alignment: 64)
+            defer {
+                msbBuf.deallocate()
+                lsbRaw.deallocate()
+                lsbLz4.deallocate()
+                lsbBm.deallocate()
+            }
+            sizes[i] = WebPL10Codec.encode(
+                src: band, width: width, height: bh, effort: effort, tryBitmap: true,
+                webp: webpEncoders[i], lz4: lz4Codecs[i],
+                msbScratch: msbBuf, lsbRawScratch: lsbRaw,
+                lsbLz4Scratch: lsbLz4, lsbBmScratch: lsbBm,
+                into: dst, maxTotal: bandBytes - 1
+            )
+        }
+    }
+
+    /// Striped MSB8 lossy VP8 (`q90`) of a tight `width`×`height` `'l10r'` `RGB10A2` image
+    /// (`KeyframeCodec.webpLossy10Striped`) for instant 10-bit/HDR cold-start first paints.
+    func encodeLossy10Stripes(pixels: UnsafeRawBufferPointer, width: Int, height: Int,
+                              into out: UnsafeMutableRawBufferPointer, quality: Float) -> [[UInt8]]? {
+        let stripes = min(Self.keyframeStripes, height)
+        let rowBytes = width * 4
+        let bandH = (height + stripes - 1) / stripes
+        let bandCap = bandH * rowBytes
+        let sizes = UnsafeMutableBufferPointer<Int>.allocate(capacity: stripes)
+        sizes.initialize(repeating: 0)
+        defer { sizes.deallocate() }
+        while kfWebpEncoders.count < stripes { kfWebpEncoders.append(RustWebPEncoder()) }
+        let job = StripeLossy10Job(
+            pixels: pixels, out: out, sizes: sizes, width: width, height: height,
+            bandH: bandH, bandCap: bandCap, quality: quality, webpEncoders: kfWebpEncoders
+        )
+        DispatchQueue.concurrentPerform(iterations: stripes) { job.encode($0) }
+        var total = 0
+        for i in 0..<stripes {
+            guard sizes[i] > 0 || min(bandH, height - i * bandH) <= 0 else { return nil }
+            total += sizes[i]
+        }
+        guard total > 0, total <= Self.keyframeMaxBytes else { return nil }
+        var blobs: [[UInt8]] = []
+        blobs.reserveCapacity(stripes)
+        for i in 0..<stripes where sizes[i] > 0 {
+            blobs.append([UInt8](UnsafeRawBufferPointer(
+                start: out.baseAddress!.advanced(by: i * bandCap), count: sizes[i])))
+        }
+        return blobs
+    }
+
+    struct StripeLossy10Job: @unchecked Sendable {
+        let pixels: UnsafeRawBufferPointer
+        let out: UnsafeMutableRawBufferPointer
+        let sizes: UnsafeMutableBufferPointer<Int>
+        let width: Int
+        let height: Int
+        let bandH: Int
+        let bandCap: Int
+        let quality: Float
+        let webpEncoders: [RustWebPEncoder]
+
+        func encode(_ i: Int) {
+            let y0 = i * bandH
+            let bh = min(bandH, height - y0)
+            guard bh > 0 else { return }
+            let rowBytes = width * 4
+            let bandBytes = bh * rowBytes
+            let band = UnsafeRawBufferPointer(start: pixels.baseAddress!.advanced(by: y0 * rowBytes),
+                                              count: bandBytes)
+            let dst = UnsafeMutableRawBufferPointer(start: out.baseAddress!.advanced(by: i * bandCap),
+                                                    count: bandCap)
+            let msbBGRA = UnsafeMutableRawBufferPointer.allocate(byteCount: bandBytes, alignment: 64)
+            defer { msbBGRA.deallocate() }
+            guard RustWebP.extractRGB10A2MSB8BGRA(src: band, pixelCount: width * bh, dstBGRA: msbBGRA) == bandBytes else {
+                sizes[i] = 0
+                return
+            }
+            sizes[i] = webpEncoders[i].encodeLossy(
+                src: UnsafeRawBufferPointer(msbBGRA), width: width, height: bh,
+                quality: quality, dst: dst
+            )
         }
     }
 
@@ -166,6 +329,9 @@ extension HostEngine {
     @discardableResult
     func sendLossyFirstPaint(c0: Int, r0: Int, c1: Int, r1: Int,
                              frame: UnsafeRawBufferPointer, bytesPerRow: Int) -> Bool {
+        guard !mediaRevoked else { return false }
+        let use10Bit = colorMode.is10Bit
+        guard !use10Bit || webpl10Negotiated else { return false }
         let ts = TileGrid.tileSize
         let x = c0 * ts
         let y = r0 * ts
@@ -196,13 +362,21 @@ extension HostEngine {
                 .copyMemory(from: frame.baseAddress!.advanced(by: (y + row) * bytesPerRow + x * 4),
                             byteCount: rowBytes)
         }
-        guard let blobs = encodeStripes(pixels: UnsafeRawBufferPointer(start: pixels.baseAddress, count: rectBytes),
-                                        width: w, height: h, into: out, lossyQuality: 90) else {
+        let blobs: [[UInt8]]?
+        if use10Bit {
+            blobs = encodeLossy10Stripes(pixels: UnsafeRawBufferPointer(start: pixels.baseAddress, count: rectBytes),
+                                         width: w, height: h, into: out, quality: 90)
+        } else {
+            blobs = encodeStripes(pixels: UnsafeRawBufferPointer(start: pixels.baseAddress, count: rectBytes),
+                                  width: w, height: h, into: out, lossyQuality: 90)
+        }
+        guard let blobs else {
             return false
         }
+        let fpCodec = use10Bit ? KeyframeCodec.webpLossy10Striped : KeyframeCodec.webpLossyStriped
         let message = VideoMessage.keyframe(seq: nextFrameSeq, x: UInt16(x), y: UInt16(y),
                                             width: UInt16(w), height: UInt16(h),
-                                            codec: KeyframeCodec.webpLossyStriped, stripes: blobs)
+                                            codec: fpCodec, stripes: blobs)
         guard let encoded = message.encodedForSend() else {
             return false
         }

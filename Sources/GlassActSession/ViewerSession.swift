@@ -1,10 +1,11 @@
 public import CoreGraphics
+public import Dispatch
 import Foundation
 #if os(macOS)
 import SystemConfiguration
 #endif
 public import GlassActCore
-import GlassActTransport
+public import GlassActTransport
 public import Security
 public import GlassActWire
 
@@ -22,22 +23,65 @@ public final class ViewerSession: @unchecked Sendable {
         /// Advertise WireCaps.cursor: the host sends the pointer as metadata
         /// instead of burning it into pixels.
         public var cursorMetadata: Bool
-        /// Advertise hardware HEVC video regions. Off, the host sends only
-        /// lossless tiles — every settled pixel is exact (what an agent wants).
+        /// Advertise video regions. Off, the host sends only lossless tiles —
+        /// every settled pixel is exact (what an agent wants).
         public var video: Bool
-        /// Also advertise AV1 (when this Mac decodes it in hardware): the
-        /// Viewer's opt-in. The Host prefers it whenever it's offered.
-        public var av1: Bool
+        /// Opt into playback of the Host's system output. Off for headless sessions.
+        public var systemAudio: Bool
+        /// Maximum audio channel layout advertised to the Host (§3.8). Defaults to `.stereo`.
+        public var audioChannelLayout: AudioChannelLayout
+        /// User-selected Opus bitrate preset (scaled to negotiated channel layout).
+        public var audioBitratePreset: AudioBitratePreset
+        /// Preferred Opus packet frame duration (10 ms standard or 5 ms low-latency).
+        public var audioFrameDuration: AudioFrameDuration
+        /// Adaptive audio FEC mode (`.automatic` = 0 % tax on clean LAN).
+        public var audioFECMode: AudioFECMode
+        /// Optional explicit bitrate override in bits/sec (`0` uses `audioBitratePreset`).
+        public var audioBitrateOverrideBPS: UInt32
+        /// What video is decoded with and offered (§4.6): HEVC, and AV1 when
+        /// the user opted in. The Host prefers AV1 whenever it's offered. The
+        /// apps pass `ViewerVideoDecoders.glassAct(av1:)` (GlassActAV1Decode),
+        /// with Glass Act's own AV1 decoder where VideoToolbox has none; this
+        /// target doesn't link it.
+        public var videoDecoders: ViewerVideoDecoders
+
         /// Sent to the host (VIEWER_INFO) so its approved-viewers list can
         /// name this computer. Empty = say nothing.
         public var deviceName: String
 
-        public init(cursorMetadata: Bool = true, video: Bool = true, av1: Bool = false,
-                    deviceName: String = ViewerSession.computerName) {
+        /// Requested color capability bits (`WireCaps.colorP3`, `color10Bit`,
+        /// `colorHDR`, §3.2 / §3.8). Default `0` (sRGB 8-bit) keeps headless
+        /// sessions and agents on classic 8-bit BGRA sRGB.
+        public var requestedColorCaps: UInt32
+
+        public init(cursorMetadata: Bool = true, video: Bool = true, systemAudio: Bool = false,
+                    audioChannelLayout: AudioChannelLayout = .stereo,
+                    audioBitratePreset: AudioBitratePreset = .balanced,
+                    audioFrameDuration: AudioFrameDuration = .ms10,
+                    audioFECMode: AudioFECMode = .automatic,
+                    audioBitrateOverrideBPS: UInt32 = 0,
+                    videoDecoders: ViewerVideoDecoders = .videoToolbox(av1: false),
+                    deviceName: String = ViewerSession.computerName,
+                    requestedColorCaps: UInt32 = 0) {
             self.cursorMetadata = cursorMetadata
             self.video = video
-            self.av1 = av1
+            self.systemAudio = systemAudio
+            self.audioChannelLayout = audioChannelLayout
+            self.audioBitratePreset = audioBitratePreset
+            self.audioFrameDuration = audioFrameDuration
+            self.audioFECMode = audioFECMode
+            self.audioBitrateOverrideBPS = audioBitrateOverrideBPS
+            self.videoDecoders = videoDecoders
             self.deviceName = deviceName
+            self.requestedColorCaps = requestedColorCaps
+        }
+
+        package var resolvedAudioConfig: AudioConfig {
+            AudioConfig(
+                bitrateBPS: audioBitrateOverrideBPS,
+                frameDuration: audioFrameDuration,
+                fecMode: audioFECMode
+            )
         }
     }
 
@@ -51,8 +95,11 @@ public final class ViewerSession: @unchecked Sendable {
         #endif
     }
 
-    public let queue = DispatchQueue(label: "glassact.viewer.apply", qos: .userInteractive)
+    public let queue: DispatchQueue
     public let engine: ViewerEngine
+    /// Shared A/V sync clock aligning audio playout onto active video presentation without stalling video.
+    public let avSyncClock = AVSyncClock()
+    private let audioPlayer: SystemAudioPlayer?
 
     /// Status lines for logs and UI. Called on `queue` or main.
     public var onStatus: @Sendable (String) -> Void = { _ in }
@@ -67,6 +114,24 @@ public final class ViewerSession: @unchecked Sendable {
     public var onHostKeyChanged: ((_ expected: String, _ presented: String) -> Void)?
     /// Main: the host's pickable-window snapshot.
     public var onWindowList: (([WireWindow]) -> Void)?
+    /// The host's screen list (main thread).
+    public var onDisplayList: (([WireDisplay]) -> Void)?
+    /// The answer to each screen choice (main
+    /// thread), in order. A choice still waiting when the connection ends is
+    /// answered `.connectionLost`.
+    public var onDisplaySelected: ((WireDisplaySelection) -> Void)?
+    /// Overview snapshots (§4.10): one display's still (main thread).
+    public var onDisplaySnapshot: ((WireDisplaySnapshot) -> Void)?
+    /// Text focus (§4.10): where typing goes on the host (main thread).
+    public var onTextFocus: ((WireTextFocus) -> Void)?
+    /// Remote unlock (§4.10): UNLOCK_STATE (main thread).
+    public var onUnlockState: ((UInt8) -> Void)?
+    /// Main thread: the session runs (once a connection), with the host's caps.
+    public var onRunning: ((_ hostCaps: UInt32) -> Void)?
+    /// `queue`: the choice sent and not yet answered, and the one waiting behind
+    /// it (a newer one replaces an older waiting one). Selections are serialized.
+    private var displaySelectInFlight: (id: UInt32, point: (x: Int32, y: Int32)?)?
+    private var displaySelectQueued: (id: UInt32, point: (x: Int32, y: Int32)?)?
     /// Main: the host ended the session on purpose — show why, don't redial.
     public var onHostEndedSession: ((String) -> Void)?
     /// Main thread: the host runs a different build (its wire version);
@@ -74,10 +139,14 @@ public final class ViewerSession: @unchecked Sendable {
     public var onIncompatibleHost: ((_ hostVersion: UInt8) -> Void)?
     /// Main: in-session geometry change (the canvas was reconfigured).
     public var onGeometryChanged: ((_ width: Int, _ height: Int) -> Void)?
+    /// Main: negotiated color mode changed (on HELLO or in-session color fallback/upgrade).
+    public var onColorModeChanged: ((ColorMode) -> Void)?
     /// Main: pointer position (canvas pixels) and visibility, metadata mode.
     public var onCursorPos: ((_ x: Int, _ y: Int, _ visible: Bool) -> Void)?
     /// Main: pointer image and hotspot (image pixels), metadata mode.
-    public var onCursorImage: ((_ image: CGImage, _ hotspot: CGPoint) -> Void)?
+    /// `scale`: the image's pixels per point on the host (CURSOR_IMAGE's), so the pointer can be
+    /// drawn at its own size.
+    public var onCursorImage: ((_ image: CGImage, _ hotspot: CGPoint, _ scale: Int) -> Void)?
     /// Main: the host's clipboard changed (format 1 = UTF-8 text).
     public var onClipboard: ((_ format: UInt8, _ data: [UInt8]) -> Void)?
 
@@ -92,7 +161,8 @@ public final class ViewerSession: @unchecked Sendable {
     public let viewerFingerprint: String
     public let target: String
 
-    private let transport: QUICTransport
+    private let transport: any ViewerSessionTransport
+    private let deliversOnQueue: Bool
     private var tickTimer: (any DispatchSourceTimer)?
     /// Connect deadline + host liveness. `queue`.
     private var watchdog = ViewerSessionWatchdog(dialStartUS: MonotonicClock.nowUS)
@@ -110,18 +180,69 @@ public final class ViewerSession: @unchecked Sendable {
     /// empty = trust on first use.
     /// `datagramPort`: the host's datagram listener when it isn't `port + 1`
     /// (tests bind both to random ports).
-    public init(host: String, port: UInt16, fingerprint: String, identity: SecIdentity?,
-                datagramPort: UInt16? = nil, options: Options = Options()) {
-        pinnedHostFingerprint = QUICIdentity.normalize(fingerprint)
-        viewerFingerprint = identity.flatMap { try? QUICIdentity.fingerprint(of: $0) } ?? ""
-        target = "host=\(host) port=\(port)"
-        transport = QUICTransport.connect(host: host, port: port, fingerprint: fingerprint,
-                                          datagramPort: datagramPort, identity: identity, queue: queue)
-        engine = ViewerEngine(transport: transport,
-                              videoDecoderFactory: options.video ? { VTRegionDecoder() } : nil,
-                              supportedVideoCodecs: options.video ? VTRegionDecoder.supportedCodecs(av1: options.av1) : [],
-                              advertiseCursor: options.cursorMetadata)
+    public convenience init(host: String, port: UInt16, fingerprint: String, identity: SecIdentity?,
+                            datagramPort: UInt16? = nil, options: Options = Options()) {
+        let queue = DispatchQueue(label: "glassact.viewer.apply", qos: .userInteractive)
+        let quic = QUICTransport.connect(host: host, port: port, fingerprint: fingerprint,
+                                         datagramPort: datagramPort, identity: identity, queue: queue)
+        let viewerFP = identity.flatMap { try? QUICIdentity.fingerprint(of: $0) } ?? ""
+        self.init(transport: quic, queue: queue, deliversOnQueue: true,
+                  target: "host=\(host) port=\(port)",
+                  pinnedHostFingerprint: fingerprint, viewerFingerprint: viewerFP,
+                  options: options)
+    }
+
+    /// Creates a viewer session over any `ViewerSessionTransport` (§6, #42),
+    /// such as `InProcTransport` or an embedder's own channel (WebRTC, custom
+    /// QUIC, SFU) without requiring Glass Act's TLS identity.
+    ///
+    /// - Parameter deliversOnQueue: Pass `true` only when `transport` guarantees
+    ///   all inbound callbacks (`onControl`, `onDatagram`, `onVideo`,
+    ///   `onVideoReset`, `onState`) already run on `queue` (avoids an extra
+    ///   dispatch hop on the hot path). Default `false` hops onto `queue` safely.
+    public init(transport: any ViewerSessionTransport,
+                queue: DispatchQueue = DispatchQueue(label: "glassact.viewer.apply", qos: .userInteractive),
+                deliversOnQueue: Bool = false,
+                target: String = "custom",
+                pinnedHostFingerprint: String = "",
+                viewerFingerprint: String = "",
+                options: Options = Options()) {
+        self.queue = queue
+        self.transport = transport
+        self.deliversOnQueue = deliversOnQueue
+        self.pinnedHostFingerprint = QUICIdentity.normalize(pinnedHostFingerprint)
+        self.viewerFingerprint = viewerFingerprint
+        self.target = target
+        engine = ViewerEngine(transport: transport, videoDecoders: options.video ? options.videoDecoders : nil,
+                              advertiseCursor: options.cursorMetadata,
+                              advertiseLossyTiles: options.video)
         engine.deviceName = options.deviceName
+        engine.requestedColorCaps = options.requestedColorCaps
+        if options.systemAudio {
+            let player = SystemAudioPlayer(
+                channelLayout: options.audioChannelLayout,
+                initialConfig: options.resolvedAudioConfig,
+                initialBitratePreset: options.audioBitratePreset,
+                adaptive: true,
+                avSyncClock: avSyncClock
+            )
+            player.attach(to: engine, engineQueue: queue)
+            audioPlayer = player
+        } else {
+            audioPlayer = nil
+        }
+    }
+
+    /// Sends live `AUDIO_CONFIG` (`0x20`) to the Host without reconnecting.
+    public func sendAudioConfig(_ config: AudioConfig) {
+        queue.async { [engine] in
+            engine.sendAudioConfig(config)
+        }
+    }
+
+    /// Snapshot of active audio playout & FEC telemetry (`nil` if audio is disabled or inactive).
+    public func audioTelemetry() -> AudioSessionTelemetry? {
+        audioPlayer?.telemetrySnapshot()
     }
 
     /// The short code both screens show for this host/viewer pair, once the
@@ -145,7 +266,7 @@ public final class ViewerSession: @unchecked Sendable {
         engine.onCursorPos = { [weak self] x, y, visible in
             DispatchQueue.main.async { self?.onCursorPos?(x, y, visible) }
         }
-        engine.onCursorImage = { [weak self] w, h, hx, hy, _, bgra in
+        engine.onCursorImage = { [weak self] w, h, hx, hy, scale, bgra in
             var bytes = bgra
             let image: CGImage? = bytes.withUnsafeMutableBytes { buf in
                 guard let ctx = CGContext(data: buf.baseAddress, width: w, height: h,
@@ -158,10 +279,34 @@ public final class ViewerSession: @unchecked Sendable {
             }
             guard let image else { return }
             let box = UnsafeSendable(image)
-            DispatchQueue.main.async { self?.onCursorImage?(box.value, CGPoint(x: hx, y: hy)) }
+            DispatchQueue.main.async { self?.onCursorImage?(box.value, CGPoint(x: hx, y: hy), max(1, scale)) }
         }
         engine.onClipboard = { [weak self] format, data in
             DispatchQueue.main.async { self?.onClipboard?(format, data) }
+        }
+        engine.onDisplayList = { [weak self] displays in
+            DispatchQueue.main.async { self?.onDisplayList?(displays) }
+        }
+        engine.onDisplaySnapshot = { [weak self] snapshot in
+            DispatchQueue.main.async { self?.onDisplaySnapshot?(snapshot) }
+        }
+        engine.onTextFocus = { [weak self] focus in
+            DispatchQueue.main.async { self?.onTextFocus?(focus) }
+        }
+        engine.onUnlockState = { [weak self] state in
+            DispatchQueue.main.async { self?.onUnlockState?(state) }
+        }
+        engine.onRunning = { [weak self] caps in
+            DispatchQueue.main.async { self?.onRunning?(caps) }
+        }
+        engine.onDisplaySelected = { [weak self] result in // engine queue = `queue`
+            guard let self else { return }
+            self.displaySelectInFlight = nil
+            DispatchQueue.main.async { self.onDisplaySelected?(result) }
+            if let next = self.displaySelectQueued {
+                self.displaySelectQueued = nil
+                self.sendDisplaySelectNow(next.id, next.point)
+            }
         }
         engine.onWindowList = { [weak self] windows in
             DispatchQueue.main.async { self?.onWindowList?(windows) }
@@ -175,59 +320,48 @@ public final class ViewerSession: @unchecked Sendable {
         engine.onGeometryChanged = { [weak self] w, h in
             DispatchQueue.main.async { self?.onGeometryChanged?(w, h) }
         }
+        engine.onColorModeChanged = { [weak self] mode in
+            DispatchQueue.main.async { self?.onColorModeChanged?(mode) }
+        }
         // Weak: the engine holds the transport, so strong captures here would
         // form an engine ↔ transport cycle that leaks a whole session (canvas,
         // cache, VT session) per reconnect. (The transport also drops its
         // callbacks at teardown.)
-        transport.onControl = { [weak engine] data in
-            engine?.handleControl(data, nowUS: MonotonicClock.nowUS)
-        }
-        transport.onDatagram = { [weak engine] data in
-            engine?.handleDatagram(data, nowUS: MonotonicClock.nowUS)
-        }
-        transport.onVideo = { [weak engine] data in
-            engine?.handleVideo(data, nowUS: MonotonicClock.nowUS)
-        }
-        transport.onVideoReset = { [weak engine] in
-            engine?.resetVideoStream()
-        }
-        // All transport callbacks fire on `queue`.
-        transport.onState = { [weak self] state in
-            guard let self else { return }
-            switch state {
-            case .connecting:
-                self.onStatus("connecting…")
-            case .ready:
-                self.watchdog.transportReady(nowUS: MonotonicClock.nowUS)
-                self.everReady = true
-                self.onTransportReady?()
-                self.onStatus("connected — waiting for HELLO")
-            case .failed, .cancelled:
-                self.closed.signal()
-                self.tickTimer?.cancel()
-                self.tickTimer = nil
-                self.onTransportEnded?()
-                guard !self.failureReported else { return }
-                self.failureReported = true
-                switch ViewerSessionEnd.classify(
-                    stopped: self.stopped, everReady: self.everReady,
-                    pinnedHostFingerprint: self.pinnedHostFingerprint,
-                    observedHostFingerprint: self.observedHostFingerprint,
-                    failReason: self.transportFailReason(), verificationCode: self.verificationCode()) {
-                case .stopped:
-                    break
-                case let .hostKeyChanged(expected, presented):
-                    self.onStatus("host key changed — expected \(expected.prefix(12))…, got \(presented.prefix(12))…")
-                    DispatchQueue.main.async { self.onHostKeyChanged?(expected, presented) }
-                case let .lost(reason, hint):
-                    self.onStatus("connection failed" + (reason.isEmpty ? "" : " — \(reason)")
-                                  + (hint.map { " — \($0)" } ?? ""))
-                    DispatchQueue.main.async {
-                        self.lastFailureReason = reason
-                        self.lastFailureAwaitsApproval = hint != nil
-                        self.onConnectionFailed?()
-                    }
-                }
+        if deliversOnQueue {
+            transport.onControl = { [weak engine] data in
+                engine?.handleControl(data, nowUS: MonotonicClock.nowUS)
+            }
+            transport.onDatagram = { [weak engine] data in
+                engine?.handleDatagram(data, nowUS: MonotonicClock.nowUS)
+            }
+            transport.onVideo = { [weak engine] data in
+                engine?.handleVideo(data, nowUS: MonotonicClock.nowUS)
+            }
+            transport.onVideoReset = { [weak engine] in
+                engine?.resetVideoStream()
+            }
+            transport.onState = { [weak self] state in
+                self?.handleTransportState(state)
+            }
+        } else {
+            let q = queue
+            transport.onControl = { [weak engine] data in
+                let now = MonotonicClock.nowUS
+                q.async { engine?.handleControl(data, nowUS: now) }
+            }
+            transport.onDatagram = { [weak engine] data in
+                let now = MonotonicClock.nowUS
+                q.async { engine?.handleDatagram(data, nowUS: now) }
+            }
+            transport.onVideo = { [weak engine] data in
+                let now = MonotonicClock.nowUS
+                q.async { engine?.handleVideo(data, nowUS: now) }
+            }
+            transport.onVideoReset = { [weak engine] in
+                q.async { engine?.resetVideoStream() }
+            }
+            transport.onState = { [weak self] state in
+                q.async { self?.handleTransportState(state) }
             }
         }
         transport.start()
@@ -255,6 +389,47 @@ public final class ViewerSession: @unchecked Sendable {
         tickTimer = timer
     }
 
+    /// `queue` only.
+    private func handleTransportState(_ state: TransportState) {
+        switch state {
+        case .connecting:
+            onStatus("connecting…")
+        case .ready:
+            watchdog.transportReady(nowUS: MonotonicClock.nowUS)
+            everReady = true
+            onTransportReady?()
+            onStatus("connected — waiting for HELLO")
+        case .failed, .cancelled:
+            engine.stopAudio()
+            closed.signal()
+            tickTimer?.cancel()
+            tickTimer = nil
+            onTransportEnded?()
+            failPendingDisplaySelects()
+            guard !failureReported else { return }
+            failureReported = true
+            switch ViewerSessionEnd.classify(
+                stopped: stopped, everReady: everReady,
+                pinnedHostFingerprint: pinnedHostFingerprint,
+                observedHostFingerprint: observedHostFingerprint,
+                failReason: transportFailReason(), verificationCode: verificationCode()) {
+            case .stopped:
+                break
+            case let .hostKeyChanged(expected, presented):
+                onStatus("host key changed — expected \(expected.prefix(12))…, got \(presented.prefix(12))…")
+                DispatchQueue.main.async { self.onHostKeyChanged?(expected, presented) }
+            case let .lost(reason, hint):
+                onStatus("connection failed" + (reason.isEmpty ? "" : " — \(reason)")
+                              + (hint.map { " — \($0)" } ?? ""))
+                DispatchQueue.main.async {
+                    self.lastFailureReason = reason
+                    self.lastFailureAwaitsApproval = hint != nil
+                    self.onConnectionFailed?()
+                }
+            }
+        }
+    }
+
     /// Deliberate end of the session: no onConnectionFailed. Any thread.
     /// `bye`: why, for the host (`ViewerBye`) — its user left, not a drop.
     public func stop(bye: UInt8 = ViewerBye.disconnected) {
@@ -262,6 +437,7 @@ public final class ViewerSession: @unchecked Sendable {
             // Ordered ahead of the transport's teardown block (same queue),
             // so its .cancelled sees `stopped`.
             stopped = true
+            engine.stopAudio()
             tickTimer?.cancel()
             tickTimer = nil
         }
@@ -314,6 +490,78 @@ public final class ViewerSession: @unchecked Sendable {
         queue.async { [weak self] in self?.engine.sendWindowSelect(windowID: 0) }
     }
 
+    /// Overview snapshots (§4.10): ask the host for a still of every offered display.
+    public func requestDisplaySnapshots(maxSide: UInt16) {
+        queue.async { [weak self] in self?.engine.sendDisplaySnapshotRequest(maxSide: maxSide) }
+    }
+
+    /// Remote unlock (§4.10): send the Mac password (typed only if on console and still locked).
+    public func sendUnlockType(_ bytes: [UInt8]) {
+        queue.async { [weak self] in self?.engine.sendUnlockType(bytes) }
+    }
+
+    /// Remote unlock (§4.10): send a `SecretBytes` password without intermediate `[UInt8]`
+    /// copies, wiping `secret` in place once queued onto the transport.
+    public func sendUnlockType(_ secret: SecretBytes) {
+        queue.async { [weak self] in
+            defer { secret.wipe() }
+            self?.engine.sendUnlockType(secret)
+        }
+    }
+
+    /// Share this screen (0 = just send the
+    /// list); with a point, the host places the pointer there (global points).
+    /// A real screen choice is serialized: while one waits for its
+    /// DISPLAY_SELECTED, the next waits (only the newest), then goes.
+    public func selectDisplay(_ id: UInt32, pointerAt point: (x: Int32, y: Int32)? = nil) {
+        queue.async { [weak self] in
+            guard let self else { return }
+            if id == 0 {
+                self.engine.sendDisplaySelect(displayID: 0)
+            } else if let waiting = self.displaySelectInFlight {
+                if let dropped = self.displaySelectQueued {
+                    self.onStatus("screen choice \(dropped.id) replaced by \(id) while \(waiting.id) is pending")
+                }
+                self.displaySelectQueued = (id, point)
+            } else {
+                self.sendDisplaySelectNow(id, point)
+            }
+        }
+    }
+
+    /// `queue`.
+    private func sendDisplaySelectNow(_ id: UInt32, _ point: (x: Int32, y: Int32)?) {
+        guard engine.state == .running else {
+            let result = WireDisplaySelection(requestedID: id, status: .connectionLost, displayID: 0)
+            DispatchQueue.main.async { self.onDisplaySelected?(result) }
+            return
+        }
+        displaySelectInFlight = (id, point)
+        engine.sendDisplaySelect(displayID: id, placePointer: point != nil, x: point?.x ?? 0, y: point?.y ?? 0)
+    }
+
+    /// `queue`: the connection ended; answer what was waiting.
+    private func failPendingDisplaySelects() {
+        let ids = [displaySelectInFlight?.id, displaySelectQueued?.id].compactMap { $0 }
+        displaySelectInFlight = nil
+        displaySelectQueued = nil
+        guard !ids.isEmpty else { return }
+        DispatchQueue.main.async {
+            for id in ids {
+                self.onDisplaySelected?(WireDisplaySelection(requestedID: id, status: .connectionLost, displayID: 0))
+            }
+        }
+    }
+
+    /// True while a screen choice waits for its answer (`queue`-safe from any thread).
+    public func displaySelectPending() -> Bool {
+        queue.sync { displaySelectInFlight != nil || displaySelectQueued != nil }
+    }
+
+    public func hostSupportsDisplayList() -> Bool {
+        queue.sync { engine.hostCaps & WireCaps.displayList != 0 }
+    }
+
     /// Share one window (0 = back to the whole display).
     public func selectWindow(_ id: UInt32) {
         queue.async { [weak self] in self?.engine.sendWindowSelect(windowID: id) }
@@ -338,6 +586,37 @@ public final class ViewerSession: @unchecked Sendable {
         queue.sync { engine.hostCaps & WireCaps.windowList != 0 }
     }
 
+    public func hostSupportsAV1() -> Bool {
+        queue.sync { engine.hostCaps & (WireCaps.videoAV1 | WireCaps.videoAV1GlassAct) != 0 }
+    }
+
+    public func hostSupports10Bit() -> Bool {
+        queue.sync { engine.hostOfferedColorCaps & (WireCaps.colorP3 | WireCaps.color10Bit) == (WireCaps.colorP3 | WireCaps.color10Bit) }
+    }
+
+    public func hostSupportsHDR() -> Bool {
+        queue.sync { engine.hostOfferedColorCaps & WireCaps.colorAll == WireCaps.colorAll }
+    }
+
+    public func hostSupportsSurround51() -> Bool {
+        queue.sync {
+            let need = WireCaps.systemAudio | WireCaps.audioOpus51
+            return engine.hostCaps & need == need
+        }
+    }
+
+    public func hostSupportsSurround71() -> Bool {
+        queue.sync {
+            let need = WireCaps.systemAudio | WireCaps.audioOpus71
+            return engine.hostCaps & need == need
+        }
+    }
+
+    /// The negotiated canvas color mode, synchronously.
+    public func configuredColorMode() -> ColorMode {
+        queue.sync { engine.colorMode }
+    }
+
     /// The configured canvas grid, synchronously — waits for the apply
     /// queue, so only for one-off events, never for polling.
     public func configuredGrid() -> TileGrid? {
@@ -353,11 +632,12 @@ public final class ViewerSession: @unchecked Sendable {
         }
     }
 
-    /// Main-thread poll: true once anything has reached the canvas (a tile, a
-    /// keyframe or a video frame), so a window shown now isn't black.
+    /// Main-thread poll: true once real content (a tile, keyframe or video
+    /// frame) has reached the current canvas grid, so a window shown now isn't
+    /// black or a stale placeholder from before an in-session reconfigure.
     public func hasPicture(_ done: @escaping @MainActor (Bool) -> Void) {
         queue.async { [engine] in
-            let ready = engine.milestones.firstContentUS != 0
+            let ready = engine.hasCurrentPicture
             DispatchQueue.main.async { MainActor.assumeIsolated { done(ready) } }
         }
     }

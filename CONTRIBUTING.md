@@ -8,16 +8,27 @@ works is in [docs/DESIGN.md](docs/DESIGN.md).
 ## Requirements
 
 - To build: Xcode 27 (Swift 6.4), on a Mac that runs it.
-- To run: macOS 15.5 or later, on Apple silicon or Intel. The Host and the
-  Viewer both need it. One Mac is enough to start: the Viewer can connect
+- To run: on Apple silicon or Intel, the Host needs macOS 14.4 or later and
+  the Viewer macOS 15.5 or later. One Mac is enough to start: the Viewer can connect
   to a Host on the same machine. Release builds are universal; Debug builds
   are for the Mac you build on.
 - The iPad Viewer: iPadOS 27 or later.
 - [`just`](https://github.com/casey/just).
+- Rust, from [rustup](https://rustup.rs) (stable). The AV1 encoder's CPU code
+  and the decoder are in `rust/av1`, and every app links them. The apps' builds
+  add the Rust targets they need themselves (`rustup target add`, once):
+  `x86_64-apple-darwin` for universal Mac builds and the Intel build,
+  `aarch64-apple-ios` and `aarch64-apple-ios-sim` (and `x86_64-apple-ios` for
+  a generic Simulator build) for the iPad Viewer.
+- The Metal toolchain (`xcodebuild -downloadComponent MetalToolchain`, once):
+  the Host's build compiles the AV1 encoder's kernels with it, to check that
+  they compile (the Host still compiles them when it starts). Without it the
+  build warns and skips the check.
 
-The package uses system frameworks only, plus the vendored libwebp and
-libaom in `ThirdParty/`; the apps also use Sparkle for updates. Don't add
-dependencies.
+The shipping apps and CLI use system frameworks only (plus Sparkle for app
+updates); `ThirdParty/libaom` (arm64 only) is linked strictly into tests and
+`glassact-bench` as an independent AV1 spec oracle. Don't add dependencies:
+the Rust crates use std only.
 
 ## Building
 
@@ -29,6 +40,13 @@ xcodebuild -project Apps/GlassActApps.xcodeproj -scheme Host build
 xcodebuild -project Apps/GlassActApps.xcodeproj -scheme Viewer build
 xcodebuild -project Apps/GlassActApps.xcodeproj -scheme iPad -destination 'generic/platform=iOS Simulator' build
 ```
+
+`just` builds the Rust library (`scripts/build-rust`) before every Swift build
+and test. Run it yourself before a bare `swift build` or `swift test`; add
+`--universal` for an x86_64 build. Xcode builds it too: each app target's
+first build phase runs `scripts/build-rust --xcode` for the platform and
+architectures being built (the Host's also copies the AV1 kernels' sources
+into the app), so the apps need nothing run beforehand.
 
 You can also open `Apps/GlassActApps.xcodeproj` in Xcode. The "(Release)"
 schemes are for anything performance-related. `just bench <args>` runs the

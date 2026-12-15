@@ -35,6 +35,25 @@ enum WireCompatSamples {
         .received(bytes: 1_000_000, tUS: 2_000_000),
         .hostNotice(code: HostNotice.sessionOffScreen),
         .viewerBye(reason: ViewerBye.disconnected),
+        .hostDisplay(width: 5120, height: 2880),
+        .audioConfig(bitrateBPS: 160_000, frameDuration: 1, fecMode: 0),
+        .audioFeedback(generation: 3, lossPermille: 50, unrecoveredPermille: 5, jitterUS: 4_000, playoutDelayUS: 12_000),
+        // display choice (0x60–0x62), text focus (0x64), overview snapshots (0x65–0x66), and remote unlock (0x67–0x68):
+        // as Duo Desktop's builds encode them
+        .displayList(displays: [WireDisplay(displayID: 1, name: "Studio", x: -1, y: 0, width: 2560, height: 1440,
+                                            pixelsPerPoint100: 200, rotation: 0, isMain: true, isShown: true,
+                                            thumbFormat: 1, thumbWidth: 2, thumbHeight: 1, thumb: [7])]),
+        .displaySelect(displayID: 3, placePointer: true, pointerX: -10, pointerY: 20),
+        .displaySelected(WireDisplaySelection(requestedID: 3, status: .ok, displayID: 3, x: -1920, y: 0,
+                                              width: 1920, height: 1080, pictureWidth: 3840, pictureHeight: 2160,
+                                              pointerPlaced: true, pointerX: -10, pointerY: 20)),
+        .textFocus(WireTextFocus(hasText: true, fieldX: -1900, fieldY: 118, fieldW: 656, fieldH: 384,
+                                 caretX: 223, caretY: 130, caretW: 1, caretH: 13)),
+        .displaySnapshotRequest(maxSide: 480),
+        .displaySnapshot(WireDisplaySnapshot(displayID: 3, format: WindowThumbFormat.webpLossy,
+                                             width: 480, height: 270, bytes: [0x52, 0x49, 0x46, 0x46])),
+        .unlockType(password: SecretBytes(copying: Array("pw".utf8))),
+        .unlockState(state: UnlockState.available),
     ]
 
     static let video: [VideoMessage] = [

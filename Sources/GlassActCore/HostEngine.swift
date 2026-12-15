@@ -19,6 +19,10 @@ public struct HostStats: Sendable {
     public var acksReceived = 0
     public var webpProbes = 0
     public var webpProbesSkipped = 0
+    /// Number of large ticks whose full 64×64 VP8L batch ran on the Apple-silicon Metal GPU.
+    public var metalWebpBatches = 0
+    /// Total 64×64 tiles encoded via the Metal GPU VP8L path.
+    public var metalWebpTiles = 0
     public var videoRegionsFormed = 0
     public var videoRegionsDissolved = 0
     /// Re-sharpening keyframes: the region went quiet after a large change.
@@ -34,8 +38,12 @@ public struct HostStats: Sendable {
     /// re-sharpens, answered sync requests).
     public var videoSyncBytesSent = 0
     public var videoBacklogSkips = 0
-    /// Frames the gate skipped because the encoder still had
-    /// `videoMaxPendingFrames` in flight: the encoder, not the link, is
+    /// Video frames skipped by self-imposed pacing (token bucket or estimated
+    /// in-flight async encoder bytes), while real transport backlog was under
+    /// `queueLimitBytes`.
+    public var videoPacingSkips = 0
+    /// Frames the gate skipped because the encoder still had its
+    /// `maxPendingFrames` in flight: the encoder, not the link, is
     /// behind.
     public var videoEncoderFullSkips = 0
     /// Sessions' video given up because a frame stayed in the encoder past
@@ -51,6 +59,9 @@ public struct HostStats: Sendable {
     /// Regions formed on another codec because the link had no room for the
     /// preferred AV1 (`LinkRoomPolicy`).
     public var videoRegionsWithoutAV1 = 0
+    /// Live regions moved to a codec the link came to allow ahead of theirs
+    /// (`upgradeRegionCodec`: AV1 once the link has room or its encoder is ready).
+    public var videoCodecUpgrades = 0
     /// Submit → delivery time of encoded frames, summed (with `clock`;
     /// virtual-time rigs record 0), and how many.
     public var videoEncodeUSSum: UInt64 = 0
@@ -74,6 +85,15 @@ public struct HostStats: Sendable {
     public var sharpCeilingOff = 0
     public var smoothFloorOn = 0
     public var smoothFloorOff = 0
+    /// LAN lossless-first motion gate (§4.6): churning ticks kept on the
+    /// lossless tile path instead of forming video, and times sustained heavy
+    /// churn handed off to video.
+    public var crispTicksHeldLossless = 0
+    public var crispVideoFormations = 0
+    public var crispFormBytes = 0
+    public var crispFormTiles = 0
+    public var crispFormEncode = 0
+    public var crispFormBackpressure = 0
     public var governorDeferredTiles = 0
     /// Cache slots dropped after a viewer REF miss (DELTA_NACK on a REF).
     public var cacheSlotsPoisoned = 0
@@ -93,8 +113,20 @@ public struct HostStats: Sendable {
     public var batchCapDeferredTiles = 0
     public var tileBytesOut = 0 // datagram (tile-record) bytes only — the governed path
     public var lossyFirstPaintsSent = 0
+    /// Churning tiles encoded with transient lossy VP8 (`Opcode.webp`) when no
+    /// video region can form (#121).
+    public var lossyTilesSent = 0
     /// The governor's current refill rate (bytes/s) under the rate policy.
     public var governorRate = 0
+    /// The governor's decreases so far, by cause (§4.9): a building queue
+    /// (> 60 ms), a severe one (> 200 ms), a loss event.
+    public var governorQueueCuts = 0
+    public var governorSevereCuts = 0
+    public var governorLossCuts = 0
+    /// Building-queue readings it held as not its own (app-limited, #143).
+    public var governorQueueHolds = 0
+    /// The governor's standing-queue estimate at its last decision (µs).
+    public var governorQueueUS: UInt64 = 0
     /// Encode time as a share of the capture interval (EWMA, %; 0 when the
     /// host doesn't measure it) — Auto's headroom bound.
     public var encodeDutyPercent = 0
@@ -130,6 +162,8 @@ public final class HostEngine: @unchecked Sendable {
         /// Tile-cache involvement: 0 none, 1 this send STOREs into cacheSlot,
         /// 2 this send is a REF to cacheSlot.
         var cacheKind: UInt8 = 0
+        /// True when this send carries transient lossy VP8 (`Opcode.webp`, #121).
+        var lossy: Bool = false
         var cacheSlot: UInt16 = 0
         /// Unconfirmed datagrams still carrying fragments of this tile. The
         /// tile's send is ACK-confirmed only when this reaches zero — for a
@@ -186,8 +220,19 @@ public final class HostEngine: @unchecked Sendable {
     /// measure against (the bench).
     public var requestDeliveryReports = true
     var linkEstimate = LinkEstimate()
+    /// When the host last held back something it had to send, and when the
+    /// stretch of that it's in began (`hostLimited`).
+    var lastLimitedUS: UInt64 = 0
+    var limitedSinceUS: UInt64 = 0
     public var linkDeliveredBytesPerSecond: Int { linkEstimate.deliveredBytesPerSecond(nowUS: lastEncodeNowUS) }
-    public var linkCapacityBytesPerSecond: Int { linkEstimate.capacityBytesPerSecond(nowUS: lastEncodeNowUS) }
+    /// Viewer-reported link capacity (queued spans over ~60 s), never under
+    /// what the link delivered in the last ~10 s (matching `thinLinkEvidence`):
+    /// a stale or momentary low queued sample must not pin `videoRate` below
+    /// recent delivered throughput. 0 with no queued reading.
+    public var linkCapacityBytesPerSecond: Int {
+        let capacity = linkEstimate.capacityBytesPerSecond(nowUS: lastEncodeNowUS)
+        return capacity == 0 ? 0 : max(capacity, linkEstimate.deliveredBytesPerSecond(nowUS: lastEncodeNowUS))
+    }
     public var linkReports: Int { linkEstimate.reports }
 
     let transport: any GlassActTransport
@@ -196,6 +241,11 @@ public final class HostEngine: @unchecked Sendable {
     var batches = [OpenBatch(), OpenBatch()]
     var nextFrameSeq: UInt32 = 1
     private var deframer = ControlDeframer()
+    /// Reused decode buffers for per-batch ACK / SCROLL_ACK / DELTA_NACK
+    /// frames so host-side control parsing allocates nothing in steady state
+    /// (INV-7, #28).
+    private var ackBitmapScratch: [UInt8] = []
+    private var controlTilesScratch: [UInt16] = []
     let tileScratch: UnsafeMutableRawBufferPointer
     private let lz4Out: UnsafeMutableRawBufferPointer
     private let bitmapOut: UnsafeMutableRawBufferPointer
@@ -203,6 +253,10 @@ public final class HostEngine: @unchecked Sendable {
     struct EncodedMeta {
         var opcode: UInt8 = 0
         var length: Int32 = 0
+        /// Best payload length among cheap full-tile codecs (RAW / LZ4 / LZBITMAP)
+        /// before VP8L and DELTA, used to evaluate VP8L decisiveness consistently
+        /// whether full-tile VP8L ran on CPU workers or asynchronously on Metal GPU.
+        var cheapLength: Int32 = 0
         /// VP8L probe result for routing memory: 0 = not attempted,
         /// 1 = won decisively (≥ 1/16 below the cheap best — worth the probe
         /// time), 2 = lost, failed the smaller-than-RAW gate, or won by a
@@ -230,6 +284,66 @@ public final class HostEngine: @unchecked Sendable {
     private var webpSkips: ContiguousArray<UInt8>
     private var webpBackoff: ContiguousArray<UInt8>
     private var webpTryFlags: ContiguousArray<UInt8>
+    /// Lossy-first churning tiles when no video region can form (#121):
+    /// per-tile last change timestamp (µs), consecutive churn count within
+    /// `lossyChurnWindowUS`, and per-qualifying-tile lossy encode flags.
+    private var tileChangedUS: ContiguousArray<UInt64>
+    private var tileChurnCount: ContiguousArray<UInt8>
+    private var lossyTryFlags: ContiguousArray<UInt8>
+    /// Negotiated from the viewer's HELLO_OK `WireCaps.lossyTiles` bit.
+    public private(set) var lossyTilesNegotiated = false
+    /// Negotiated from the viewer's HELLO_OK `WireCaps.webpl10` bit in 10-bit/HDR sessions.
+    public private(set) var webpl10Negotiated = false
+    /// Test / bench knob: disable 8+2 bit-split VP8L in 10-bit sessions for A/B comparison.
+    public var webpl10Enabled = true
+    /// Enable lossy-first churning tiles when no video region can form (#121).
+    /// Off only for A/B benchmarking (`--no-lossy-tiles`) or tests.
+    public var lossyTilesEnabled = true
+    /// How long a lossy tile must hold still before settling to exact lossless
+    /// (matches video's `defaultHandoffStillUS`, 1 s).
+    public var lossySettleStillUS: UInt64 = HostEngine.defaultLossySettleStillUS
+    /// Lossy VP8 quality (0–100) for churning tiles.
+    public var lossyTileQuality: Float = HostEngine.defaultLossyTileQuality
+    public static let lossyChurnWindowUS: UInt64 = 500_000
+    /// Consecutive repeat changes within `lossyChurnWindowUS` before a tile
+    /// enters lossy-first mode (`2` = 3rd change, keeping 1–2 frame UI switches
+    /// lossless while sustained 60 Hz motion enters lossy in ~50 ms).
+    public static let lossyChurnMinRepeats: UInt8 = 2
+    /// Minimum churning tiles on a tick before lossy-first engages (mirrors
+    /// video's `pinnedFormMinTiles = 32` so typing, carets, and small spinners
+    /// stay 100 % lossless).
+    public static let lossyChurnMinTiles = HostEngine.pinnedFormMinTiles
+    public static let defaultLossySettleStillUS: UInt64 = 1_000_000
+    public static let defaultLossyTileQuality: Float = 65
+    /// True when churning tiles should go lossy-first: viewer supports
+    /// `Opcode.webp`, feature is enabled, and no video region can form.
+    var lossyTileModeActive: Bool {
+        lossyTilesEnabled && lossyTilesNegotiated && (!videoNegotiated || videoStalled) && !regionActive
+    }
+    /// Tiles currently showing (or awaiting ACK of) transient lossy pixels that
+    /// still owe an exact lossless settle (`INV-8`).
+    public var pendingLossyTiles: Int { ledger.lossyPendingCount }
+    /// Per-tile compressed 6-bit LSB metadata written by CPU workers while Metal GPU
+    /// encodes the MSB8 VP8L batch for 10-bit/HDR ticks (`>= metalWebpMinTiles`).
+    struct MetalLsbMeta {
+        var mode: UInt8 = WebPL10LSBMode.msbTop2
+        var constByte: UInt8 = 0
+        var length: UInt16 = 0
+    }
+    #if os(macOS)
+    /// Apple-silicon Metal VP8L 64×64 tile encoder for large bursts & settles (`>= metalWebpMinTiles`),
+    /// overlapping GPU VP8L with CPU `extract + LZ4 + LZBITMAP + DELTA` (`INV-7`: grow-only buffers).
+    private var metalVP8L: MetalVP8LTileEncoder?
+    private var metalTileXY = ContiguousArray<(x: Int, y: Int)>()
+    private var metalTileSlots = ContiguousArray<Int32>()
+    /// Lazily allocated only in 10-bit/HDR sessions when `metalVP8L != nil` (`INV-7`).
+    private var metalLsbOut: UnsafeMutableRawBufferPointer?
+    private var metalLsbMeta = ContiguousArray<MetalLsbMeta>()
+    static let metalWebpEnabled: Bool = {
+        ProcessInfo.processInfo.environment["GLASSACT_NO_METAL_WEBP"] != "1"
+            && MetalVP8LTileEncoder.hasCapableGPU
+    }()
+    #endif
     // DELTA (§4.8) — per-qualifying-tile ACKed base hash (0 = delta ineligible). A
     // tile qualifies for a delta only when quiescent-acked: the viewer's
     // content is then provably the ACKed shadow, which the encoder holds
@@ -258,6 +372,10 @@ public final class HostEngine: @unchecked Sendable {
     // first of them whose encoder starts, and VIDEO_START carries its id.
     let videoEncoderFactory: ((UInt8) -> any VideoRegionEncoder?)?
     private let videoCodecPreference: [UInt8]
+    /// The factory's AV1 is Glass Act's encoder (the hybrid), not libaom's:
+    /// it goes to a viewer offering `videoAV1` or `videoAV1GlassAct`, and
+    /// HELLO says so (§3.8). libaom's only to `videoAV1`.
+    let videoAV1FromGlassAct: Bool
     var negotiatedVideoCodecs: [UInt8] = []
     // Adaptive quality (bandwidth pressure): level 0 = best; raise on
     // bandwidth pressure (backlog high while the ENCODER keeps up —
@@ -265,6 +383,7 @@ public final class HostEngine: @unchecked Sendable {
     var qualityLevel = 0
     var qualityWindowAttempts = 0
     var qualityWindowPressure = 0
+    var qualityWindowStartUS: UInt64 = 0
     var qualityHealthyStreak = 0
     // Client quality policy (§3.5 QUALITY TLV): bounds the bandwidth loop.
     var policyScaleLevel = 0      // floor from presented scale (<100% → shed detail)
@@ -309,33 +428,110 @@ public final class HostEngine: @unchecked Sendable {
     // the ledger's repaint queue, so the settle-drain probe widening below
     // needs the per-tick snapshot).
     private var tickSettleVolunteers = 0
-    var regionActive = false
+    struct VideoRegionSlot {
+        var id: UInt8
+        var active = false
+        var generation: UInt32 = 0
+        var tileBox = (c0: 0, r0: 0, c1: 0, r1: 0)
+        var pixelRect = (x: 0, y: 0, w: 0, h: 0)
+        var encoder: (any VideoRegionEncoder)?
+        var codec: UInt8 = 0
+        var startSent = false
+        var shownGeneration: UInt32?
+        var frameSeq: UInt32 = 0
+        var changesKnown = false
+        var framesPending = 0
+        var pendingSyncs = 0
+        var pendingSinceUS: UInt64 = 0
+        var submitUS = [UInt64](repeating: 0, count: HostEngine.videoPendingFramesCap)
+        var submitSync = [Bool](repeating: false, count: HostEngine.videoPendingFramesCap)
+        var submitHead = 0
+        var frameBytesEWMA = 0.0
+        var syncBytesEWMA = 0.0
+        var lastFrameEstimateCodec: UInt8 = 0
+        var emptyDeliveries = 0
+        var emptySinceUS: UInt64 = 0
+        var syncRequestPending = false
+        var lastRequestedSyncUS: UInt64 = 0
+        var refreshDamagePixels = 0
+        var refreshQuietSinceUS: UInt64 = 0
+        var lastRegionSyncUS: UInt64 = 0
+        var capAtLastSync = 0
+        var claimPendingTiles = ContiguousArray<Int32>()
+        var claimsInFlight: [ContiguousArray<Int32>] = []
+        var claimBufferPool: [ContiguousArray<Int32>] = []
+        var pixelByteOffset = 0
+        var changedOffset = 0
+        var changedCount = 0
+
+        init(id: UInt8) {
+            self.id = id
+        }
+
+        var pendingVideoBytes: Int {
+            guard framesPending > 0 else { return 0 }
+            let syncs = min(pendingSyncs, framesPending)
+            let inters = framesPending - syncs
+            let syncEst = syncBytesEWMA > 0 ? syncBytesEWMA : frameBytesEWMA
+            return Int(Double(syncs) * syncEst + Double(inters) * frameBytesEWMA)
+        }
+    }
+
+    /// Number of active video regions (`0` = none, `1` = single pinned, `2` = spatial tandem).
+    var regionActiveCount = 0
+    var regionActive: Bool { regionActiveCount > 0 }
+    var tandemActive: Bool { regionActiveCount == 2 }
+    /// Monotonic generation counter shared across region slots so every START is globally unique.
     var regionGeneration: UInt32 = 0
+    /// Overall video-covered tile box and pixel rect (union of active slots).
     var regionTileBox = (c0: 0, r0: 0, c1: 0, r1: 0)
     var regionPixelRect = (x: 0, y: 0, w: 0, h: 0)
-    var regionEncoder: any VideoRegionEncoder?
-    var regionStartSent = false
-    var regionFrameSeq: UInt32 = 0
+    /// Tile row splitting slot 0 (`r < splitRow`) and slot 1 (`r >= splitRow`) when `tandemActive`.
+    var regionSplitRow = 0
+    var regionSlots = [VideoRegionSlot(id: 0), VideoRegionSlot(id: 1)]
+    /// Shared full-region pixel buffer; in tandem mode, slot 0 owns `[0..<splitByte]`
+    /// and slot 1 owns `[splitByte..<total]` with zero extra copies or allocations.
     var regionPixels: UnsafeMutableRawBufferPointer?
-    var regionScratch: UnsafeMutableRawBufferPointer?
-    var regionFramesPending = 0
+    var regionPixelsCapacity = 0
+    /// Per 64×64 of the overall region's frame (raster, `(w + 63) / 64` a row): changed since
+    /// the owning slot's last submitted frame, from `diffAndUpdateRegion` (exact, not dirty rects).
+    var regionChanged: UnsafeMutableBufferPointer<UInt8>?
+    var regionChangedCapacity = 0
     /// When the oldest input not yet followed by an update arrived; 0 none.
     var inputPendingSinceUS: UInt64 = 0
     static let inputUpdateGiveUpUS: UInt64 = 5_000_000
-    /// When the oldest frame still in the encoder went in (engine time); 0
-    /// with none pending.
-    var regionPendingSinceUS: UInt64 = 0
-    /// The encoder stopped answering this session (`checkEncoderStall`):
-    /// no more regions form; lossless tiles carry everything.
+    /// Every negotiated codec's encoder stopped answering this session
+    /// (`checkEncoderStall`): no more regions form; lossless tiles carry
+    /// everything.
     var videoStalled = false
-    /// Video was given up for the session (engine queue).
-    public var onVideoEncoderStalled: (() -> Void)?
-    /// Submit times of the frames in flight, oldest at `regionSubmitHead`
-    /// (deliveries come back in order). Fixed size: no allocation per frame.
-    var regionSubmitUS = [UInt64](repeating: 0, count: HostEngine.videoMaxPendingFrames)
-    var regionSubmitHead = 0
+    /// Codecs whose encoder stopped answering this session, dropped from
+    /// `negotiatedVideoCodecs`: regions form on the next codec instead.
+    var stalledVideoCodecs: [UInt8] = []
+    /// The live region tried to move to a better codec (or tandem) and an encoder
+    /// wouldn't start (`upgradeRegionCodec`): no more tries until the next region.
+    var regionUpgradeFailed = false
+    /// Experiment (the bench's `--no-codec-upgrade`): false keeps a live region's codec until it
+    /// dissolves, as before 26.11.3.
+    public var upgradesLiveRegions = true
+    /// An encoder stopped answering (engine queue): its codec, and whether
+    /// video goes on with another (false: lossless tiles from now on).
+    public var onVideoEncoderStalled: ((_ codec: UInt8, _ videoContinues: Bool) -> Void)?
     /// Whether the link has room for AV1, judged once a second.
     var linkRoom = LinkRoomPolicy()
+    /// Spatial tandem (2-region VT HEVC + Hybrid AV1) for large high-refresh displays (§4.6).
+    static let tandemEnvEnabled: Bool = {
+        ProcessInfo.processInfo.environment["GLASSACT_NO_TANDEM"] != "1"
+    }()
+    public var tandemEnabled = HostEngine.tandemEnvEnabled
+    /// Minimum pixel area to split into 2 tandem regions (4K+ = 8,294,400 px; 1080p/3K stay single).
+    public static let defaultTandemMinPixels = 8_000_000
+    var tandemMinPixels = HostEngine.defaultTandemMinPixels
+    /// Minimum link rate (20 Mbit/s) for tandem; thin links keep single-region AV1.
+    static let tandemMinLinkBytesPerSecond = 2_500_000
+    /// Maximum handshake SRTT (15 ms, LAN class) for immediate unmeasured cold-start tandem.
+    /// Higher-RTT paths start on single-region AV1 and upgrade in place once proven >= 20 Mbit/s.
+    static let tandemColdStartMaxSrttUS: UInt64 = 15_000
+    public private(set) var multiRegionNegotiated = false
     // Re-sharpen (engine queue): VideoToolbox never re-codes content that
     // stops changing, so whatever a large change got coded at — the startup
     // cap, a thin moment, the frame after a blank first capture — is what
@@ -343,8 +539,6 @@ public final class HostEngine: @unchecked Sendable {
     // text while a 704×1024 strip animates; BENCHMARKS 'Soft video for
     // minutes: capture-time PTS, QP 34 floor, re-sharpen'). One keyframe
     // once things settle re-codes it at the budget the gap earned.
-    /// Region pixels changed by large updates since the last keyframe.
-    var refreshDamagePixels = 0
     // Per-tile handoff inside a live region (engine queue). A tile that
     // stops changing goes back to its exact canvas copy while the region
     // keeps running — REVEAL when the canvas already holds its content, else
@@ -368,14 +562,11 @@ public final class HostEngine: @unchecked Sendable {
     /// changing) doubles it — the record was bytes thrown away.
     var recordHandoffUS = ContiguousArray<UInt64>()
     var handoffBackoffUS = ContiguousArray<UInt64>()
-    /// Changed since the last submitted frame: claims ride the next one.
+    /// Changed since the owning slot's last submitted frame: claims ride the next one.
     var claimPending = ContiguousArray<Bool>()
-    var claimPendingTiles = ContiguousArray<Int32>()
-    /// Claims of submitted, undelivered frames (one per submit, in order).
-    var claimsInFlight: [ContiguousArray<Int32>] = []
-    var claimBufferPool: [ContiguousArray<Int32>] = []
-    /// Per-tile-column "changed" marks for one band of the region diff.
-    var diffBandScratch = ContiguousArray<Bool>()
+    /// Preallocated per-tile changed flags and per-row-band counts for parallel `diffAndUpdateRegion` (INV-7).
+    var regionTileChangedBuf = ContiguousArray<UInt8>()
+    var regionBandCounts = ContiguousArray<Int>()
     /// Per-tile handoff inside live regions (default on). Off only for
     /// bench comparisons: every frame then claims the whole region.
     public var overlayHandoff = true
@@ -398,16 +589,8 @@ public final class HostEngine: @unchecked Sendable {
     static let handoffRecordActiveUS: UInt64 = 1_000_000
     /// See `defaultHandoffStillUS` (a bench knob).
     public var handoffStillUS = HostEngine.defaultHandoffStillUS
-    /// When the region last went quiet (only small updates since); 0 = busy.
-    var refreshQuietSinceUS: UInt64 = 0
-    /// When the last keyframe went to the encoder, and the cap it had then.
-    var lastRegionSyncUS: UInt64 = 0
-    var capAtLastSync = 0
-    /// The viewer asked for a sync frame (SYNC_REQUEST) and none has gone
-    /// to the encoder since; and when the last answer did (0 = never).
-    var syncRequestPending = false
-    var lastRequestedSyncUS: UInt64 = 0
-    var regionEmptyDeliveries = 0 // consecutive empty encoder deliveries
+    /// Consecutive empty encoder deliveries on slot 0 (read by unit tests).
+    var regionEmptyDeliveries: Int { regionSlots[0].emptyDeliveries }
     public static let videoMaxEmptyDeliveries = 30 // ~0.5 s of failed encodes at 60 Hz
     var regionLastChangeUS: UInt64 = 0
     var regionQuietTicks = 0
@@ -426,28 +609,76 @@ public final class HostEngine: @unchecked Sendable {
     var regionQuietLimit = HostEngine.videoQuietTicksLimit
     var videoTickCounter = 0
     var lastDissolveTick = Int.min / 2
+    /// Last dissolve of a motion-formed (non-cold-start) region, for
+    /// `videoReformWindowTicks` anti-thrash escalation.
+    var lastMotionDissolveTick = Int.min / 2
+    // A variable-rate capture may supply 120 ticks one second and none
+    // the next. Preserve the old tick thresholds for legacy sessions.
+    static let videoReformDelayUS: UInt64 = 50_000
+    static let videoReformWindowUS: UInt64 = 2_000_000
+    static let videoQualityWindowUS: UInt64 = 500_000
+    static let videoEmptyLimitUS: UInt64 = 500_000
+    var lastDissolveUS: UInt64?
+    var lastMotionDissolveUS: UInt64?
+    /// True while the active region came from cold start and hasn't yet seen
+    /// sustained heavy motion (dissolves faster on quiet LAN).
+    var regionFromColdStart = false
+    var regionColdStartHeavyStreak = 0
+    /// Self-regulating LAN lossless-first motion gate (§4.6).
+    static let crispLANEnvEnabled: Bool = {
+        ProcessInfo.processInfo.environment["GLASSACT_NO_CRISP_LAN"] != "1"
+    }()
+    public var crispLANMotionGating = HostEngine.crispLANEnvEnabled
+    var crispGate = CrispMotionGate()
     /// Wall-time quiet limit at `videoQuietTicksLimit`, scaled with the
     /// adaptive limit (captures may stop entirely on a static screen).
     static let videoQuietUSLimit: UInt64 = 2_100_000
-    static let videoMaxPendingFrames = 2
+    /// Frames waiting in a region's encoder before the engine skips new ones, unless the encoder
+    /// says otherwise (`VideoRegionEncoder.maxPendingFrames`, at most `videoPendingFramesCap`).
+    public static let videoMaxPendingFrames = 2
+    public static let videoPendingFramesCap = 4
     /// Video send gate + encoder bitrate cap from the measured drain rate.
     public internal(set) var videoRate = VideoRateController()
 
-    public var activeVideoRegionCount: Int { regionActive ? 1 : 0 }
+    public var activeVideoRegionCount: Int { regionActiveCount }
+    public var isVideoTandem: Bool { tandemActive }
     public var activeVideoRegionRect: (x: Int, y: Int, width: Int, height: Int)? {
         regionActive
             ? (regionPixelRect.x, regionPixelRect.y, regionPixelRect.w, regionPixelRect.h)
             : nil
     }
-    /// Codec id currently carrying the active region (0 = no region).
-    public var activeVideoCodec: UInt8 { regionActive ? regionEncoder?.codecID ?? 0 : 0 }
+    /// Codec id currently carrying the active region (0 = no region; in tandem, AV1).
+    public var activeVideoCodec: UInt8 {
+        guard regionActive else { return 0 }
+        return tandemActive ? regionSlots[1].codec : (regionSlots[0].encoder?.codecID ?? 0)
+    }
+    /// Current runtime-adaptive effort tier across active video encoders (0 = standard, > 0 = faster).
+    public var activeVideoEffortTier: Int {
+        var tier = 0
+        for s in 0..<regionActiveCount {
+            tier = max(tier, regionSlots[s].encoder?.adaptiveEffortTier ?? 0)
+        }
+        return tier
+    }
     /// Tiles owed a lossless send that dirty rects won't volunteer (dissolve
     /// repaint, timeout invalidation). The settle loop must drain this to
     /// zero before declaring convergence.
     public var pendingRepaintTiles: Int { ledger.pendingRepaintCount }
+    /// True while the engine has deliverable tile work or in-flight batches
+    /// that a static drain tick should service when captures go quiet.
+    public var hasPendingWork: Bool {
+        !firstBatchSent
+            || stats.lastTickQualifiedTiles > 0
+            || ledger.pendingRepaintCount > 0
+            || ledger.carryCount > 0
+            || !missedDirtyTiles.isEmpty
+            || missedScanAll
+            || openBatchCount > 0
+    }
     /// Per-worker codec state for the parallel payload-encode phase.
     final class EncodeWorker {
         let codec = LZ4Codec()
+        let webp = RustWebPEncoder()
         let scratch: UnsafeMutableRawBufferPointer
         // DELTA: per-tick budget for VP8L trials on delta sub-rects, in pixels
         // (worker-local ⇒ deterministic under the strided assignment). Reset
@@ -459,6 +690,11 @@ public final class HostEngine: @unchecked Sendable {
         let delta: UnsafeMutableRawBufferPointer
         let sub: UnsafeMutableRawBufferPointer
         let inner: UnsafeMutableRawBufferPointer
+        // 10-bit 8+2 bit-split VP8L scratch (MSB8 VP8L + packed6 raw/LZ4/LZBITMAP).
+        let msbScratch: UnsafeMutableRawBufferPointer
+        let lsbRaw: UnsafeMutableRawBufferPointer
+        let lsbLz4: UnsafeMutableRawBufferPointer
+        let lsbBm: UnsafeMutableRawBufferPointer
         init() {
             scratch = .allocate(byteCount: HostEngine.tileBytes, alignment: 64)
             base = .allocate(byteCount: HostEngine.tileBytes, alignment: 64)
@@ -467,6 +703,10 @@ public final class HostEngine: @unchecked Sendable {
             // Two full-tile halves: mode-0 inner at [0, tileBytes),
             // mode-1 inner at [tileBytes, 2×tileBytes).
             inner = .allocate(byteCount: 2 * HostEngine.tileBytes, alignment: 64)
+            msbScratch = .allocate(byteCount: HostEngine.tileBytes, alignment: 64)
+            lsbRaw = .allocate(byteCount: WebPL10Codec.fullTileLsbBytes, alignment: 64)
+            lsbLz4 = .allocate(byteCount: WebPL10Codec.fullTileLsbBytes, alignment: 64)
+            lsbBm = .allocate(byteCount: WebPL10Codec.fullTileLsbBytes, alignment: 64)
         }
         deinit {
             scratch.deallocate()
@@ -474,6 +714,10 @@ public final class HostEngine: @unchecked Sendable {
             delta.deallocate()
             sub.deallocate()
             inner.deallocate()
+            msbScratch.deallocate()
+            lsbRaw.deallocate()
+            lsbLz4.deallocate()
+            lsbBm.deallocate()
         }
     }
     private let encodeWorkers: [EncodeWorker]
@@ -563,6 +807,51 @@ public final class HostEngine: @unchecked Sendable {
     /// continuation and no settle repaint burns CPU for a window nobody can
     /// see.
     public private(set) var contentPaused = false
+    /// Known before the geometry callback, so a requested virtual display
+    /// can use the negotiated rate even on the first HELLO_OK.
+    public private(set) var highRefreshNegotiated = false
+    /// Active pixel format and color space of frames fed into this engine (§3.2, §3.8).
+    public let colorMode: ColorMode
+    /// Color capability bits advertised on the initial pre-finalization `HELLO`
+    /// (`pixfmt = 1`). Once `geometryFinal` is set (or when 0), `colorMode.requiredCaps`
+    /// is advertised instead so `HELLO` unambiguously identifies the active color mode.
+    public var offeredColorCaps: UInt32 = 0
+    /// Highest color mode mutually supported by the Host's offer and the Viewer's `HELLO_OK`.
+    public private(set) var negotiatedColorMode: ColorMode
+    /// Fired on `encodeQueue` when a Viewer's `HELLO_OK` (`geoMode == none`) negotiates
+    /// a different `ColorMode` than this engine's active capture format. While set,
+    /// streaming is held until the app restarts capture and re-offers the final `HELLO`.
+    public var onColorModeRequested: ((ColorMode) -> Void)?
+    package private(set) var negotiatedAudioCodecs: UInt32 = 0
+    package private(set) var negotiatedAudioEnhanced = false
+    package private(set) var negotiatedAudioRedundancy = false
+    /// Most recent `AUDIO_CONFIG` received from the Viewer (carried across `continueSession` rebuilds).
+    package private(set) var clientAudioConfig: AudioConfig?
+    /// Fired on `encodeQueue` when the Viewer sends `AUDIO_CONFIG` (`0x20`).
+    package var onAudioConfig: ((AudioConfig) -> Void)?
+    /// Fired on `encodeQueue` when the Viewer sends `AUDIO_FEEDBACK` (`0x21`).
+    package var onAudioFeedback: ((AudioFeedback) -> Void)?
+    public var captureFramesPerSecond: Int {
+        contentPaused ? 1 : (highRefreshNegotiated ? 120 : 60)
+    }
+    /// Set by `revokeMedia()` when the session is being disconnected/forgotten
+    /// locally: stops all outbound pixels, video, cursor updates, and ticks
+    /// immediately while allowing a final close notice to drain.
+    public private(set) var mediaRevoked = false
+
+    /// Immediately stops media production for a retiring/revoked session while
+    /// keeping the control path open so a final close notice can drain.
+    public func revokeMedia() {
+        mediaRevoked = true
+        deframer.wipeBuffer()
+        for s in 0..<regionSlots.count {
+            regionSlots[s].encoder?.stop()
+            regionSlots[s].encoder = nil
+            regionSlots[s].active = false
+            regionSlots[s].syncRequestPending = false
+        }
+        regionActiveCount = 0
+    }
     /// Fired on the engine queue when the viewer pauses or resumes — the
     /// app can drop the capture rate itself (SCK reconfigure), which is
     /// where most of the host-side battery lives.
@@ -590,6 +879,24 @@ public final class HostEngine: @unchecked Sendable {
     /// Single-window mode (§4.10): the viewer picked a window (0 = revert to full
     /// display). The app rebuilds its SCK capture filter around that window.
     public var onWindowSelect: ((_ windowID: UInt32) -> Void)?
+    /// DISPLAY_SELECT — share this screen
+    /// (0 = send the list), optionally placing the pointer (global points).
+    public var onDisplaySelect: ((_ displayID: UInt32, _ placePointer: Bool, _ x: Int32, _ y: Int32) -> Void)?
+    /// Overview snapshots (§4.10): DISPLAY_SNAPSHOT_REQUEST — send a still of every offered display.
+    public var onDisplaySnapshotRequest: ((_ maxSide: UInt16) -> Void)?
+    /// Remote unlock (§4.10): when true, `UNLOCK_STATE(available)` is sent
+    /// after each handshake. Set only for approved controlling human viewers.
+    public var unlockAvailable = false
+    /// Remote unlock (§4.10): UNLOCK_TYPE — UTF-8 password bytes in a
+    /// non-COW, `memset_s`-wiped `SecretBytes` owner. Never log.
+    public var onUnlockType: ((SecretBytes) -> Void)?
+    /// Whether this engine is in `.running` state (the Host skips Accessibility
+    /// focus queries otherwise).
+    public var isRunning: Bool { state == .running }
+    /// Whether this engine was created on `other` — the only transport whose
+    /// delivered control bytes and resets it may read (`HostControlDelivery`).
+    public func isBound(to other: AnyObject) -> Bool { transport === other }
+
     /// Single-window mode: the viewer issued a window-chrome action (see
     /// WindowAction). The app drives the host window via Accessibility
     /// (fullscreen / resize) or ends the single-window session.
@@ -608,6 +915,16 @@ public final class HostEngine: @unchecked Sendable {
     /// What the viewer is told about the host (`HostNotice`), kept so a
     /// viewer that connects while one is in force hears it too.
     private var hostNotice = HostNotice.none
+    private var audioNoticePendingClear = false
+    /// Last text-focus notice (`TEXT_FOCUS`, 0x64) owned by the engine so
+    /// in-session rebuilds and handshakes stay in sync with the viewer.
+    private var textFocus = WireTextFocus.none
+    /// True when `textFocus` changed while not `.running` (e.g. cleared to
+    /// `.none` during an in-session rebuild) and must flush on `HELLO_OK`.
+    private var textFocusDirty = false
+    /// Terminal `UNLOCK_STATE` (`.typed`/`.failed`/`.notLocked`) buffered if
+    /// an unlock finishes while an in-session rebuild is mid-`HELLO_OK`.
+    private var pendingUnlockState: UInt8?
     /// Agents: UI_TREE_REQUEST — the app answers with `sendUITree`.
     public var onUITreeRequest: ((_ requestID: UInt32, _ windowID: UInt32, _ maxNodes: Int) -> Void)?
     /// Agents: answer a UI_TREE_REQUEST. A tree too big for one control
@@ -630,6 +947,21 @@ public final class HostEngine: @unchecked Sendable {
     /// under maxBodyLength — the app caps count and thumbnail size.
     /// Single-window mode, host → viewer: the shared window is gone, the session is over
     /// (WINDOW_CONTROL endSession, the viewer's own close message, reversed).
+    /// HOST_DISPLAY (`WireCaps.hostDisplaySize`): the shared display's pixel size, and whether
+    /// this session's viewer asked for it.
+    private var hostDisplaySize: (width: UInt16, height: UInt16)?
+    private var hostDisplayNegotiated = false
+    /// The pixel size of the display this session shares (its current mode's), or nil (single-window
+    /// mode, or unknown): the viewer shows it beside its picture's when they differ. Sent on a
+    /// change, and at the handshake, to a viewer that asked (`WireCaps.hostDisplaySize`).
+    public func setHostDisplaySize(width: Int, height: Int) {
+        let d = width > 0 && height > 0 ? (width: UInt16(clamping: width), height: UInt16(clamping: height)) : nil
+        guard d?.width != hostDisplaySize?.width || d?.height != hostDisplaySize?.height else { return }
+        hostDisplaySize = d
+        guard let d, state == .running, hostDisplayNegotiated else { return }
+        sendControl(.hostDisplay(width: d.width, height: d.height))
+    }
+
     /// Tell the viewer (now, and any that connects later) a `HostNotice`.
     /// Sent only on a change: an unchanged notice costs nothing (INV-10).
     public func setHostNotice(_ code: UInt8) {
@@ -641,6 +973,55 @@ public final class HostEngine: @unchecked Sendable {
 
     public func sendSharedWindowClosed() {
         sendControl(.windowControl(action: WindowAction.endSession, width: 0, height: 0))
+    }
+
+    /// Push the screen list (DISPLAY_LIST).
+    /// Dropped, not sent, if it would exceed maxBodyLength (sendControl's bound).
+    public func sendDisplayList(_ displays: [WireDisplay]) {
+        guard state == .running else { return }
+        sendControl(.displayList(displays: displays))
+    }
+
+    /// Push one display's overview snapshot (DISPLAY_SNAPSHOT, 0x66).
+    public func sendDisplaySnapshot(_ snapshot: WireDisplaySnapshot) {
+        guard state == .running else { return }
+        sendControl(.displaySnapshot(snapshot))
+    }
+
+    /// Update text-focus geometry (TEXT_FOCUS, 0x64). Numbers only. Stored on
+    /// the engine so in-session rebuilds never drop a transition or leave the
+    /// viewer with a stale focus rect.
+    public func setTextFocus(_ focus: WireTextFocus) {
+        guard focus != textFocus else { return }
+        textFocus = focus
+        if state == .running {
+            textFocusDirty = false
+            sendControl(.textFocus(focus))
+        } else {
+            textFocusDirty = true
+        }
+    }
+
+    /// Push text-focus geometry (TEXT_FOCUS, 0x64). Numbers only.
+    public func sendTextFocus(_ focus: WireTextFocus) {
+        setTextFocus(focus)
+    }
+
+    /// Push remote unlock status (UNLOCK_STATE, 0x68). Terminal outcomes
+    /// (`.typed`, `.failed`, `.notLocked`) arriving while an in-session
+    /// rebuild awaits `HELLO_OK` are retained and flushed once `.running`.
+    public func sendUnlockState(_ unlockState: UInt8) {
+        if state == .running {
+            sendControl(.unlockState(state: unlockState))
+        } else if state == .helloSent, unlockState != UnlockState.available {
+            pendingUnlockState = unlockState
+        }
+    }
+
+    /// Answer one DISPLAY_SELECT (DISPLAY_SELECTED).
+    public func sendDisplaySelected(_ result: WireDisplaySelection) {
+        guard state == .running else { return }
+        sendControl(.displaySelected(result))
     }
 
     public func sendWindowList(_ windows: [WireWindow]) {
@@ -671,10 +1052,18 @@ public final class HostEngine: @unchecked Sendable {
     var kfPixelsCapacity = 0
     var kfOut: UnsafeMutableRawBufferPointer?
     var kfOutCapacity = 0
+    /// Grow-only per-stripe Rust VP8L encoders so parallel keyframe stripes
+    /// share zero locks and reuse their scratch buffers (`INV-7`).
+    var kfWebpEncoders: [RustWebPEncoder] = []
+    /// Grow-only per-stripe `LZ4Codec` instances for 10-bit striped lossless keyframes.
+    var kfLZ4Codecs: [LZ4Codec] = []
     static let keyframeStripes = 8
     static let keyframeMaxBytes = 7 << 20 // fits the 8 MB video-TLV bound with headroom
     public var keyframeInFlight: Bool { kfActive }
     private var helloSentUS: UInt64 = 0
+    /// `continueSession` carried the link's readings over: the re-HELLO's
+    /// round trip doesn't seed SRTT or the governor.
+    private var linkCarriedOver = false
     private var lastPingUS: UInt64 = 0
     var currentCaptureUS: UInt64 = 0 // capture_ts of the frame being processed (video g2g)
     /// Liveness: time of the last PONG (0 until the first). PINGs go out 1/s;
@@ -718,6 +1107,8 @@ public final class HostEngine: @unchecked Sendable {
     public init(width: Int, height: Int, transport: any GlassActTransport,
                 videoEncoderFactory: ((UInt8) -> any VideoRegionEncoder?)? = nil,
                 videoCodecPreference: [UInt8] = [VideoCodec.hevc],
+                videoAV1FromGlassAct: Bool = false,
+                colorMode: ColorMode = .sRGB8,
                 startFrameSeq: UInt32 = 1,
                 maxBatchDatagrams: Int = HostEngine.wireMaxBatchDatagrams,
                 clock: (@Sendable () -> UInt64)? = nil,
@@ -726,11 +1117,14 @@ public final class HostEngine: @unchecked Sendable {
         self.maxBatchDatagrams = maxBatchDatagrams
         self.clock = clock
         self.encodeTimer = encodeTimer ?? clock
+        self.colorMode = colorMode
+        self.negotiatedColorMode = colorMode
         grid = TileGrid(width: width, height: height)
         nextFrameSeq = startFrameSeq == 0 ? 1 : startFrameSeq
         self.transport = transport
         self.videoEncoderFactory = videoEncoderFactory
         self.videoCodecPreference = videoCodecPreference
+        self.videoAV1FromGlassAct = videoAV1FromGlassAct
         ledger = TileLedger(count: grid.count)
         hashResults = ContiguousArray(repeating: 0, count: grid.count)
         candidateMark = ContiguousArray(repeating: 0, count: grid.count)
@@ -745,6 +1139,9 @@ public final class HostEngine: @unchecked Sendable {
         webpSkips = ContiguousArray(repeating: 0, count: grid.count)
         webpBackoff = ContiguousArray(repeating: 0, count: grid.count)
         webpTryFlags = ContiguousArray(repeating: 0, count: grid.count)
+        tileChangedUS = ContiguousArray(repeating: 0, count: grid.count)
+        tileChurnCount = ContiguousArray(repeating: 0, count: grid.count)
+        lossyTryFlags = ContiguousArray(repeating: 0, count: grid.count)
         deltaBases = ContiguousArray(repeating: 0, count: grid.count)
         lastObservedHash = ContiguousArray(repeating: 0, count: grid.count)
         inRegion = ContiguousArray(repeating: false, count: grid.count)
@@ -756,10 +1153,25 @@ public final class HostEngine: @unchecked Sendable {
         recordHandoffUS = ContiguousArray(repeating: 0, count: grid.count)
         handoffBackoffUS = ContiguousArray(repeating: 0, count: grid.count)
         claimPending = ContiguousArray(repeating: false, count: grid.count)
-        claimPendingTiles = ContiguousArray()
-        claimPendingTiles.reserveCapacity(grid.count)
-        diffBandScratch = ContiguousArray(repeating: false, count: grid.cols)
+        for s in 0..<regionSlots.count {
+            regionSlots[s].claimPendingTiles.reserveCapacity(grid.count)
+        }
+        regionTileChangedBuf = ContiguousArray(repeating: 0, count: grid.count)
+        regionBandCounts = ContiguousArray(repeating: 0, count: grid.rows)
         encodeWorkers = (0..<max(2, min(12, ProcessInfo.processInfo.activeProcessorCount - 2))).map { _ in EncodeWorker() }
+        #if os(macOS)
+        if grid.count >= Self.metalWebpMinTiles && Self.metalWebpEnabled {
+            metalVP8L = MetalVP8LTileEncoder(initialCapacity: 0)
+            if metalVP8L != nil {
+                metalTileXY.reserveCapacity(grid.count)
+                metalTileSlots.reserveCapacity(grid.count)
+                if colorMode.is10Bit {
+                    metalLsbOut = .allocate(byteCount: grid.count * WebPL10Codec.fullTileLsbBytes, alignment: 64)
+                    metalLsbMeta = ContiguousArray(repeating: MetalLsbMeta(), count: grid.count)
+                }
+            }
+        }
+        #endif
         qualTiles.reserveCapacity(grid.count)
         qualHashes.reserveCapacity(grid.count)
         // §3.3: budget queried from the transport at runtime.
@@ -791,6 +1203,7 @@ public final class HostEngine: @unchecked Sendable {
     }
 
     deinit {
+        deframer.wipeBuffer()
         cachePrefix.deallocate()
         scrollScratch.deallocate()
         tileScratch.deallocate()
@@ -799,13 +1212,22 @@ public final class HostEngine: @unchecked Sendable {
         encodeOut.deallocate()
         shadow.deallocate()
         for r in retention { r.deallocate() }
+        regionChanged?.deallocate()
         regionPixels?.deallocate()
-        regionScratch?.deallocate()
         kfPixels?.deallocate()
         kfOut?.deallocate()
+        #if os(macOS)
+        metalLsbOut?.deallocate()
+        #endif
     }
 
     // MARK: - Control plane
+
+    private var helloColorCaps: UInt32 {
+        (extraHelloCaps & WireCaps.geometryFinal != 0 || offeredColorCaps == 0)
+            ? colorMode.requiredCaps
+            : offeredColorCaps
+    }
 
     public func start(nowUS: UInt64) {
         guard state == .idle else { return }
@@ -814,26 +1236,110 @@ public final class HostEngine: @unchecked Sendable {
         sendControl(.hello(ver: WireVersion.current,
                            width: UInt16(grid.width), height: UInt16(grid.height),
                            tileSize: UInt8(TileGrid.tileSize),
-                           pixfmt: PixelFormat.bgra8sRGB,
-                           caps: extraHelloCaps | videoCaps | deliveryReportsCaps | WireCaps.smoothnessPreference))
+                           pixfmt: colorMode.pixelFormat,
+                           caps: (extraHelloCaps & ~WireCaps.colorAll) | helloColorCaps | videoCaps
+                               | deliveryReportsCaps | WireCaps.smoothnessPreference))
+    }
+
+    private enum DecodedControl {
+        case ack(frameSeq: UInt32, dgramCnt: UInt16)
+        case scrollAck(frameSeq: UInt32, digest: UInt64)
+        case deltaNack(frameSeq: UInt32)
+        case message(ControlMessage)
+        case skipped
+    }
+
+    private func nextControl() -> DecodedControl? {
+        var decoded: DecodedControl?
+        let consumed = deframer.nextRaw { type, body in
+            switch type {
+            case 0x03:
+                guard let (seq, cnt) = ControlFrames.decodeAck(body, bitmap: &ackBitmapScratch) else {
+                    return .malformed
+                }
+                decoded = .ack(frameSeq: seq, dgramCnt: cnt)
+                return .handled
+            case 0x07:
+                guard let (seq, digest) = ControlFrames.decodeScrollAck(body, skipped: &controlTilesScratch) else {
+                    return .malformed
+                }
+                decoded = .scrollAck(frameSeq: seq, digest: digest)
+                return .handled
+            case 0x0A:
+                guard let seq = ControlFrames.decodeDeltaNack(body, tiles: &controlTilesScratch) else {
+                    return .malformed
+                }
+                decoded = .deltaNack(frameSeq: seq)
+                return .handled
+            default:
+                if let message = ControlMessage.parseBody(type: type, body) {
+                    decoded = .message(message)
+                    return .handled
+                }
+                if ControlMessage.isKnownType(type) {
+                    return .malformed
+                }
+                decoded = .skipped
+                return .handled
+            }
+        }
+        return consumed ? decoded : nil
     }
 
     public func handleControl(_ data: Data, nowUS: UInt64) {
-        guard state != .failed else { return }
+        guard state != .failed, !mediaRevoked else { return }
         deframer.append(data)
-        while let event = deframer.next() {
-            guard case let .message(message) = event else { continue }
-            // Input and the changes like it wait for the handshake (§13):
-            // the app loads this session's policy (View Only, agent access)
-            // as the session comes up, and a viewer sends none of these
-            // before its HELLO_OK.
-            if !sessionOpen && Self.waitsForHandshake(message) { continue }
-            switch message {
+        while let item = nextControl() {
+            switch item {
+            case let .ack(frameSeq, dgramCnt):
+                lastControlNowUS = nowUS
+                applyAck(frameSeq: frameSeq, dgramCnt: dgramCnt, bitmap: ackBitmapScratch)
+            case let .scrollAck(frameSeq, digest):
+                repairAfterScrollAck(frameSeq: frameSeq, skipped: controlTilesScratch, digest: digest)
+            case let .deltaNack(frameSeq):
+                repairAfterDeltaNack(frameSeq: frameSeq, tiles: controlTilesScratch)
+            case .skipped:
+                continue
+            case let .message(parsed):
+                dispatchControlMessage(parsed, nowUS: nowUS)
+                if state == .failed { return }
+            }
+        }
+        if deframer.isMalformed {
+            enterFailed("malformed control stream")
+        }
+    }
+
+    /// Delivers an already-parsed, sandbox-validated control message directly
+    /// into the engine without running `ControlStreamDeframer` on raw untrusted
+    /// network bytes in the privileged Host process (#35).
+    public func handleControlMessage(_ message: ControlMessage, nowUS: UInt64) {
+        guard state != .failed, !mediaRevoked else { return }
+        dispatchControlMessage(message, nowUS: nowUS)
+    }
+
+    /// Signals that the sandboxed network process detected a malformed inbound
+    /// control stream and is closing the session (#35).
+    public func handleControlStreamMalformed() {
+        guard state != .failed, !mediaRevoked else { return }
+        enterFailed("malformed control stream")
+    }
+
+    private func dispatchControlMessage(_ message: ControlMessage, nowUS: UInt64) {
+        // Input and the changes like it wait for the handshake (§13):
+        // the app loads this session's policy (View Only, agent access)
+        // as the session comes up, and a viewer sends none of these
+        // before its HELLO_OK.
+        if !sessionOpen && Self.waitsForHandshake(message) { return }
+        switch message {
             case let .helloOK(ver, caps, geoMode, geoWidth, geoHeight, geoScale):
+                guard state == .helloSent else { break }
                 guard WireVersion.isCompatible(ver) else {
                     enterFailed("incompatible viewer version \(ver)")
                     return
                 }
+                highRefreshNegotiated = extraHelloCaps & caps & WireCaps.highRefresh != 0
+                negotiatedColorMode = ColorMode.negotiate(hostCaps: helloColorCaps, viewerCaps: caps)
                 if geoMode != GeometryMode.none {
                     // Geometry requested in the handshake: hold ALL pixel
                     // data (never enter .running), surface to the app — it
@@ -849,24 +1355,62 @@ public final class HostEngine: @unchecked Sendable {
                     onResizeRequested?(Int(mode), Int(geoWidth), Int(geoHeight), Int(geoScale))
                     break
                 }
+                if negotiatedColorMode != colorMode, let onColorModeRequested {
+                    // Viewer requested a color upgrade without a geometry change:
+                    // hold pixel data until capture switches and re-offers HELLO.
+                    onColorModeRequested(negotiatedColorMode)
+                    break
+                }
                 if state == .helloSent {
                     state = .running
                     sessionOpen = true
+                    negotiatedAudioCodecs = WireCaps.commonAudio(extraHelloCaps, caps) & WireCaps.audioCodecs
+                    negotiatedAudioEnhanced = WireCaps.commonAudioEnhanced(extraHelloCaps, caps)
+                    negotiatedAudioRedundancy = WireCaps.commonAudioRedundancy(extraHelloCaps, caps)
                     negotiatedVideoCodecs = videoEncoderFactory == nil ? []
-                        : videoCodecPreference.filter { caps & WireCaps.bit(forVideoCodec: $0) != 0 }
+                        : videoCodecPreference.filter {
+                            let av1Allowed = !colorMode.is10Bit
+                                || (videoAV1FromGlassAct && caps & WireCaps.videoAV1_10Bit != 0)
+                            return ($0 != VideoCodec.av1 || av1Allowed)
+                                && caps & WireCaps.viewerBits(forVideoCodec: $0, glassActAV1: videoAV1FromGlassAct) != 0
+                                && !stalledVideoCodecs.contains($0)
+                        }
                     videoNegotiated = !negotiatedVideoCodecs.isEmpty
                     cursorNegotiated = caps & WireCaps.cursor != 0
+                    reducedFramesNegotiated = !colorMode.is10Bit && videoAV1FromGlassAct && caps & WireCaps.videoReducedFrames != 0
+                    multiRegionNegotiated = tandemEnabled && videoCaps & caps & WireCaps.videoMultiRegion != 0
+                    lossyTilesNegotiated = !colorMode.is10Bit && caps & WireCaps.lossyTiles != 0
+                    webpl10Negotiated = colorMode.is10Bit && webpl10Enabled && caps & WireCaps.webpl10 != 0
                     // The handshake round trip seeds SRTT so the first batch
                     // timeout and tile-governor start are already RTT-aware.
                     // (An arrival stamp can predate a re-offered HELLO's
                     // stamp only for a stale reply; no sample beats a
                     // wrapped one.)
-                    if nowUS > helloSentUS {
+                    // (Not after an in-session rebuild: `continueSession` kept the
+                    // session's readings, and this exchange waited on the Viewer
+                    // rebuilding its canvas.)
+                    if nowUS > helloSentUS, !linkCarriedOver {
                         updateSRTT(sample: nowUS - helloSentUS)
                         governor.start(roundTripUS: nowUS - helloSentUS, nowUS: nowUS)
                     }
                     lastPingUS = nowUS
-                    if hostNotice != HostNotice.none { sendControl(.hostNotice(code: hostNotice)) }
+                    // The Viewer mutes on a lock/off-screen notice. Its
+                    // clear can race a rebuild while control waits for HELLO_OK.
+                    if hostNotice != HostNotice.none || (audioNoticePendingClear && negotiatedAudioCodecs != 0) {
+                        sendControl(.hostNotice(code: hostNotice))
+                    }
+                    audioNoticePendingClear = false
+                    hostDisplayNegotiated = caps & WireCaps.hostDisplaySize != 0
+                    if hostDisplayNegotiated, let d = hostDisplaySize { sendControl(.hostDisplay(width: d.width, height: d.height)) }
+                    if textFocusDirty || textFocus.hasText {
+                        textFocusDirty = false
+                        sendControl(.textFocus(textFocus))
+                    }
+                    if unlockAvailable { sendControl(.unlockState(state: UnlockState.available)) }
+                    if let pending = pendingUnlockState {
+                        pendingUnlockState = nil
+                        sendControl(.unlockState(state: pending))
+                    }
                 }
             case let .ack(frameSeq, dgramCnt, bitmap):
                 lastControlNowUS = nowUS
@@ -890,10 +1434,20 @@ public final class HostEngine: @unchecked Sendable {
             case let .pauseHint(paused):
                 guard paused != contentPaused else { break }
                 contentPaused = paused
+                // The resolution rung starts over either way (§4.9): what
+                // the paused stretch read is no evidence about the link.
+                scalePressure.restart()
                 if !paused && regionActive {
                     // Quiet accumulated while paused must not dissolve the
                     // region the instant we resume.
                     regionLastChangeUS = nowUS
+                    if highRefreshNegotiated {
+                        qualityWindowAttempts = 0
+                        qualityWindowPressure = 0
+                        for s in 0..<regionActiveCount {
+                            regionSlots[s].emptyDeliveries = 0
+                        }
+                    }
                 }
                 onPausedChanged?(paused)
             case let .resize(mode, width, height, scale):
@@ -913,6 +1467,17 @@ public final class HostEngine: @unchecked Sendable {
                                    preferSmoothness: pref == 2)
             case let .windowSelect(windowID):
                 onWindowSelect?(windowID)
+            case let .displaySelect(displayID, place, x, y):
+                onDisplaySelect?(displayID, place, x, y)
+            case let .displaySnapshotRequest(maxSide):
+                onDisplaySnapshotRequest?(maxSide)
+            case let .unlockType(password):
+                guard unlockAvailable else {
+                    password.wipe()
+                    sendUnlockState(UnlockState.failed)
+                    break
+                }
+                onUnlockType?(password)
             case let .windowControl(action, width, height):
                 onWindowControl?(action, width, height)
             case let .viewerLog(name, offset, total, data):
@@ -932,16 +1497,33 @@ public final class HostEngine: @unchecked Sendable {
                 // The smoothed reading: a PING between bursts reads empty
                 // while the link is full. Its lag after a burst only marks
                 // slow spans, which the max filter passes over.
-                let queued = (videoSmoothedQueueUS ?? 0) >= VideoRateController.queueLowUS
-                linkEstimate.noteReceived(bytes: bytes, viewerTUS: tUS, nowUS: nowUS, queued: queued)
+                // Queued: a standing queue on the path, and the host holding
+                // back what it had to send (§4.9, #144).
+                if transport.videoBacklogBytes > 0 { noteLimited(nowUS: nowUS) }
+                let queued = (videoSmoothedQueueUS ?? 0) >= VideoRateController.queueLowUS && hostLimited(nowUS: nowUS)
+                linkEstimate.noteReceived(bytes: bytes, viewerTUS: tUS, nowUS: nowUS, queued: queued,
+                                          limitedSinceUS: limitedSinceUS)
             case let .syncRequest(region, generation):
                 noteSyncRequest(region: region, generation: generation)
-            case .hello, .scroll, .cursorPos, .cursorImage, .windowList, .uiTree, .agentScope, .hostNotice:
+            case let .audioConfig(bitrateBPS, frameDuration, fecMode):
+                let cfg = AudioConfig(
+                    bitrateBPS: bitrateBPS,
+                    frameDuration: AudioFrameDuration.from(wireCode: frameDuration),
+                    fecMode: AudioFECMode.from(wireCode: fecMode)
+                )
+                clientAudioConfig = cfg
+                onAudioConfig?(cfg)
+            case let .audioFeedback(generation, lossPermille, unrecoveredPermille, jitterUS, playoutDelayUS):
+                let fb = AudioFeedback(
+                    generation: generation,
+                    lossPermille: lossPermille,
+                    unrecoveredPermille: unrecoveredPermille,
+                    jitterUS: jitterUS,
+                    playoutDelayUS: playoutDelayUS
+                )
+                onAudioFeedback?(fb)
+            case .hello, .scroll, .cursorPos, .cursorImage, .windowList, .uiTree, .agentScope, .hostNotice, .hostDisplay, .displayList, .displaySelected, .displaySnapshot, .textFocus, .unlockState:
                 break // host-originated / not addressed to the host
-            }
-        }
-        if deframer.isMalformed {
-            enterFailed("malformed control stream")
         }
     }
 
@@ -958,12 +1540,51 @@ public final class HostEngine: @unchecked Sendable {
     /// auto-scale dropped Prefer Smooth Motion for the rest of the session:
     /// the next region formed on HEVC, and the one after on AV1 at its
     /// default ceiling, on a 0.3–0.8 Mbit/s link.
+    ///
+    /// It keeps what it learned of the link, too: the round trip (SRTT and the
+    /// PING readings), the tile governor, the datagram pacer, and what the
+    /// link delivered. The link didn't change, only the picture did, and the
+    /// re-HELLO's round trip is no reading of it: the Viewer rebuilds its
+    /// canvas before it answers. Seeded from that exchange (205 ms live on a LAN
+    /// at ~10 ms, #165), SRTT took ~20 s to decay, and the governor started over
+    /// at a rate set by it (2.0 → 0.2 MB/s), so a resize's repaint took ~10 s.
     public func continueSession(from previous: HostEngine) {
         sessionOpen = previous.sessionOpen
+        deframer = previous.deframer
+        previous.deframer = ControlDeframer()
+        contentPaused = previous.contentPaused
+        audioNoticePendingClear = previous.audioNoticePendingClear || previous.hostNotice != HostNotice.none
+        highRefreshNegotiated = previous.highRefreshNegotiated && extraHelloCaps & WireCaps.highRefresh != 0
+        mediaRevoked = previous.mediaRevoked
+        textFocus = previous.textFocus
+        textFocusDirty = previous.textFocusDirty
+        unlockAvailable = previous.unlockAvailable
+        pendingUnlockState = previous.pendingUnlockState
+        if previous.sessionOpen {
+            srttUS = previous.srttUS
+            pingRTTLatestUS = previous.pingRTTLatestUS
+            pingRTTAtUS = previous.pingRTTAtUS
+            pingRTTMinUS = previous.pingRTTMinUS
+            governor = previous.governor
+            pace = previous.pace
+            linkEstimate = previous.linkEstimate
+            linkRoom = previous.linkRoom
+            linkCarriedOver = true
+        }
+        // (an encoder that stopped answering stays given up: a resize doesn't revive it)
+        stalledVideoCodecs = previous.stalledVideoCodecs
+        videoStalled = previous.videoStalled
+        lossyTilesEnabled = previous.lossyTilesEnabled
+        lossySettleStillUS = previous.lossySettleStillUS
+        lossyTileQuality = previous.lossyTileQuality
+        webpl10Enabled = previous.webpl10Enabled
+        tandemEnabled = previous.tandemEnabled
+        tandemMinPixels = previous.tandemMinPixels
         if let q = previous.clientQuality {
             applyQualityPolicy(scalePct: q.scalePct, floor: q.floor, preferSharpness: q.preferSharpness,
                                preferSmoothness: q.preferSmoothness)
         }
+        clientAudioConfig = previous.clientAudioConfig
     }
 
     /// Messages that act on this Mac, held back until `sessionOpen`.
@@ -973,9 +1594,9 @@ public final class HostEngine: @unchecked Sendable {
         case let .input(kind, _, _, _, _):
             let k = kind & 0x7F
             return k != 3 && k != 6 // mouse-up, key-up
-        case let .windowControl(action, _, _):
-            return action != WindowAction.endSession
-        case .clipboard, .textInput, .windowSelect, .uiTreeRequest, .agentState, .resize:
+        case .clipboard, .textInput, .windowSelect, .windowControl, .uiTreeRequest,
+             .agentState, .resize, .displaySelect, .displaySnapshotRequest,
+             .viewerLog, .unlockType:
             return true
         default:
             return false
@@ -988,6 +1609,7 @@ public final class HostEngine: @unchecked Sendable {
     /// gives up.
     private func enterFailed(_ reason: String) {
         guard state != .failed else { return }
+        deframer.wipeBuffer()
         state = .failed
         onFailed?(reason)
     }
@@ -1006,6 +1628,7 @@ public final class HostEngine: @unchecked Sendable {
 
     /// Timeout resolution + PING cadence (1/s). Call regularly.
     public func tick(nowUS: UInt64) {
+        guard !mediaRevoked else { return }
         resolveTimeouts(nowUS: nowUS)
         // An input nothing followed (it changed nothing on screen).
         if inputPendingSinceUS != 0, nowUS &- inputPendingSinceUS > Self.inputUpdateGiveUpUS { inputPendingSinceUS = 0 }
@@ -1015,13 +1638,17 @@ public final class HostEngine: @unchecked Sendable {
         // Scaled by the same adaptive patience as the tick-based limit: an
         // unscaled 700 ms would fire in every Photos page gap (~2 s between
         // pages) and silently bypass the anti-thrash escalation.
-        let quietUS = Self.videoQuietUSLimit
-            &* UInt64(regionQuietLimit) / UInt64(Self.videoQuietTicksLimit)
+        let quietUS = effectiveRegionQuietUSLimit(nowUS: nowUS)
         // contentPaused: quiet is expected (nothing is fed to the encoder) —
         // dissolving would queue a settle repaint for a window nobody sees.
-        if regionActive && !contentPaused && nowUS &- regionLastChangeUS >= quietUS {
-            dissolveRegion()
+        if regionActive && !contentPaused && Self.elapsedUS(nowUS, since: regionLastChangeUS) >= quietUS {
+            dissolveRegion(nowUS: nowUS)
         }
+        // Lossy tiles (#121): captures may stop while lossy tiles wait out their
+        // stillness timer — promote settled lossy tiles into pendingRepaint here
+        // so the host app's static drain (`pendingRepaintTiles > 0`) fires and
+        // settles them back to exact lossless (INV-8).
+        promoteLossySettles(nowUS: nowUS)
         // No application keepalive datagrams (INV-10 holds exactly): QUIC's
         // own keepalive on both tunnels (QUICTransport.keepAliveS) keeps an
         // idle flow — pinned mode can idle it for minutes — alive through
@@ -1039,6 +1666,9 @@ public final class HostEngine: @unchecked Sendable {
                                    reports: linkReports) {
                 updateSmoothFloor()
             }
+            // A region that formed before AV1 was allowed (a session starts without room) or
+            // ready (its kernels compiling) moves to it: a moving screen never dissolves.
+            upgradeRegionCodec(nowUS: nowUS)
         }
     }
 
@@ -1087,6 +1717,25 @@ public final class HostEngine: @unchecked Sendable {
         return capacity == 0 ? 0 : max(capacity, linkEstimate.deliveredBytesPerSecond(nowUS: nowUS))
     }
 
+    /// The host had more to send than went (§4.9): within the last
+    /// `limitedHoldUS` the tile governor deferred tiles, a tick waited on
+    /// the pacer, the video gate skipped a frame, or video waited in the
+    /// transport. Otherwise it is app-limited, sending well
+    /// under its budget: what arrives is what it chose to send, whatever the
+    /// path's queue reads, and it says nothing about the link (#144).
+    func hostLimited(nowUS: UInt64) -> Bool {
+        lastLimitedUS != 0 && Self.elapsedUS(nowUS, since: lastLimitedUS) <= Self.limitedHoldUS
+    }
+    static let limitedHoldUS: UInt64 = 1_000_000
+
+    /// The host held something back just now: extends the limited stretch,
+    /// or starts one after a break longer than `limitedHoldUS`.
+    func noteLimited(nowUS: UInt64) {
+        let t = max(nowUS, 1)
+        if !hostLimited(nowUS: t) { limitedSinceUS = t }
+        lastLimitedUS = max(lastLimitedUS, t)
+    }
+
     /// Why the resolution rung last moved, with the numbers behind it, for
     /// the app's log. Set just before `onScalePressureConstrained` or
     /// `onLinkRoomForFullResolution` fires (engine queue).
@@ -1126,9 +1775,11 @@ public final class HostEngine: @unchecked Sendable {
     }
 
     private func evaluateScaleRecovery(nowUS: UInt64) {
-        guard var recovery = scaleRecovery else { return }
+        // (nor is a paused second evidence of room: the count holds)
+        guard var recovery = scaleRecovery, !contentPaused else { return }
         let queued = (videoSmoothedQueueUS ?? 0) >= VideoRateController.queueLowUS
-        let capacity = linkEstimate.capacityBytesPerSecond(nowUS: nowUS)
+        let rawCapacity = linkEstimate.capacityBytesPerSecond(nowUS: nowUS)
+        let capacity = rawCapacity == 0 ? 0 : max(rawCapacity, linkEstimate.deliveredBytesPerSecond(nowUS: nowUS))
         if recovery.noteSecond(nowUS: nowUS, linkCapacityBytesPerSecond: capacity, queued: queued) {
             let room = ScaleRecovery.roomFactor * ScalePressure.thinBitsPerSecond(pixels: recovery.fullPixels) / 8
             scaleReason = "\(ScaleRecovery.roomySeconds) s without a queue after a \(recovery.holdUS / 1_000_000) s hold; "
@@ -1140,6 +1791,9 @@ public final class HostEngine: @unchecked Sendable {
     }
 
     private func evaluateScalePressure(nowUS: UInt64) {
+        // Paused (the viewer can't be seen): the host sends nothing, and
+        // nothing it reads is evidence (#144).
+        guard !contentPaused else { return }
         let evidence = thinLinkEvidence(nowUS: nowUS)
         let pixels = grid.width * grid.height
         guard scalePressure.noteSecond(ackSampleUS: ackDelaySampleUS, ackDelayUS: ackDelayUS,
@@ -1201,7 +1855,7 @@ public final class HostEngine: @unchecked Sendable {
             budget = live
         }
         resolveTimeouts(nowUS: nowUS)
-        guard state == .running else { return }
+        guard state == .running, !mediaRevoked else { return }
         // Paused: viewer invisible — ship nothing at all. Changed pixels
         // still differ from the ACKed map and re-qualify on resume (INV-4's
         // argument); the active region idles un-dissolved.
@@ -1226,7 +1880,12 @@ public final class HostEngine: @unchecked Sendable {
             && transport.queuedDatagramBytes > pace.rate / 1_000_000 * Self.pacerBacklogLimitUS
         guard openBatchCount < 2 && !pacerBacklogged else {
             stats.batchesDropped += 1
-            if pacerBacklogged { stats.pacerBacklogSkips += 1 }
+            if pacerBacklogged {
+                stats.pacerBacklogSkips += 1
+                // (Waiting on two open batches is latency, not the link's
+                // rate: on Wi-Fi power save every ACK can wait for a wake.)
+                noteLimited(nowUS: nowUS)
+            }
             noteSkippedRects(dirtyRects)
             // Video: the path is exempt from record-pipeline saturation —
             // an active region keeps streaming (its frames don't ride
@@ -1244,6 +1903,7 @@ public final class HostEngine: @unchecked Sendable {
         let signpostState = Signposts.host.beginInterval("encode", id: Signposts.host.makeSignpostID())
         defer { Signposts.host.endInterval("encode", signpostState) }
 
+        promoteLossySettles(nowUS: nowUS)
         collectCandidates(dirtyRects: dirtyRects)
 
         let slot = batches[0].active ? 1 : 0
@@ -1267,8 +1927,26 @@ public final class HostEngine: @unchecked Sendable {
         // residential uplink). Every tile stays cold (ackedHash = 0), so the
         // usual dissolve → pendingRepaint → governed tile path performs the
         // lossless settle behind the already-presented picture.
+        //
+        // In Prefer Sharpness on an eligible low-RTT LAN, try lossy VP8 first
+        // paint + striped VP8L keyframe directly (~200 ms to exact, 0 % video
+        // from frame 0), falling back to cold-start video if the frame is too
+        // incompressible for the keyframe budget.
         if !firstBatchSent && videoNegotiated && !regionActive {
-            formRegion(frame: frame, bytesPerRow: bytesPerRow, nowUS: nowUS)
+            let preferCrispKeyframe = policyPreferSharpness && coldStartKeyframes && !kfActive
+                && crispLANMotionGating && crispGate.isEligible(crispLinkSnapshot(nowUS: nowUS))
+            if preferCrispKeyframe {
+                sendLossyFirstPaint(c0: 0, r0: 0, c1: grid.cols - 1, r1: grid.rows - 1,
+                                    frame: frame, bytesPerRow: bytesPerRow)
+                if sendKeyframe(c0: 0, r0: 0, c1: grid.cols - 1, r1: grid.rows - 1,
+                                frame: frame, bytesPerRow: bytesPerRow, nowUS: nowUS) {
+                    firstBatchSent = true
+                    stats.lastTickQualifiedTiles = 0
+                    return
+                }
+                stats.keyframeFallbacks += 1
+            }
+            formRegion(frame: frame, bytesPerRow: bytesPerRow, nowUS: nowUS, coldStart: true)
             if regionActive {
                 firstBatchSent = true
                 stats.videoColdStarts += 1
@@ -1303,7 +1981,20 @@ public final class HostEngine: @unchecked Sendable {
         // 2-D drag); on success the SCROLL op ships via control, the
         // shadow/acked maps shift, and qualification sees most tiles already
         // satisfied.
+        let scrollsBefore = stats.scrollsSent
         maybeEmitScroll(frame: frame, bytesPerRow: bytesPerRow)
+        let scrolledThisTick = stats.scrollsSent > scrollsBefore
+
+        // Lossy-first churn tracking (#121): run AFTER scroll detection. If a
+        // SCROLL was emitted this tick, keep the exposed residual strip lossless
+        // (`ackedHash` stays exact so the next scroll frame can shift it via
+        // 16-byte SCROLL instead of falling out of scroll detection). Also gate
+        // on `lossyChurnMinTiles` (32, matching `pinnedFormMinTiles`) so typing,
+        // streamed terminal output, and small spinners stay 100 % lossless.
+        let churningCount = lossyTileModeActive
+            ? updateTileChurn(nowUS: nowUS, scrolled: scrolledThisTick) : 0
+        let lossyMode = lossyTileModeActive && !scrolledThisTick
+            && churningCount >= Self.lossyChurnMinTiles
 
         // The batch seq is claimed AFTER any scroll emission: the scroll
         // consumes a seq of its own, and the residual batch must be strictly
@@ -1327,9 +2018,15 @@ public final class HostEngine: @unchecked Sendable {
                        ceiling: transport.pacesDatagrams ? pace.rate : SendGovernor.maxAutoRate)
         governor.refill(nowUS: nowUS, limit: rateLimit)
         stats.governorRate = governor.rate(rateLimit)
+        stats.governorQueueCuts = governor.queueCuts
+        stats.governorSevereCuts = governor.severeCuts
+        stats.governorLossCuts = governor.lossCuts
+        stats.governorQueueHolds = governor.queueHolds
+        stats.governorQueueUS = governor.queueDelayUS
         stats.encodeDutyPercent = Int((governor.encodeDuty ?? 0) * 100)
         var governorBudget = governor.tokens
         var governorDeferred = 0
+        var freshDeferred = 0
         let estimate = governor.admissionEstimate
         qualTiles.removeAll(keepingCapacity: true)
         qualHashes.removeAll(keepingCapacity: true)
@@ -1337,56 +2034,125 @@ public final class HostEngine: @unchecked Sendable {
         // just typed, a dissolve's repaint — hundreds of owed tiles — would
         // queue a keystroke behind up to 1.8 s of catch-up on a 150 ms
         // tether (BENCHMARKS 'Fresh-before-owed admission; video cap on an
-        // unmeasured queue'). Pass 0 admits this tick's dirty
-        // rects; pass 1 the owed tiles, capped at `owedBurstUS` of the rate
-        // per tick so a repaint trickles instead of bursting into the path
-        // ahead of the next keystroke. Rotating admission (SendGovernor.rotor)
-        // within each pass.
+        // unmeasured queue'). Pass 0 admits this tick's dirty rects; pass 1
+        // pulls owed tiles from `ledger` lazily, bounded to the remaining
+        // budget (`min(governorBudget, owedCap)`), so a 2,200–3,600 tile
+        // post-dissolve backlog on a thin link hashes only the handful of
+        // tiles admitted this tick instead of the entire screen every 16–33 ms.
         var exhaustedAt = -1
         let owedCap = max(estimate, governor.rate(rateLimit) * Self.owedBurstUS / 1_000_000)
-        for pass in 0..<2 {
-        let lo = pass == 0 ? 0 : worklistFresh
-        let span = (pass == 0 ? worklistFresh : worklist.count) - lo
-        guard span > 0 else { continue }
-        var start = 0
-        if governor.rotor > 0 {
-            while start < span && Int(worklist[lo + start]) < governor.rotor { start += 1 }
-            if start == span { start = 0 }
-        }
-        let passBudgetStart = governorBudget
-        for n in 0..<span {
-            let i = lo + (start + n) % span
-            let idx = Int(worklist[i])
-            let h = hashResults[i]
-            if ledger.qualifies(idx, hash: h) {
-                let owedSpent = passBudgetStart - governorBudget
-                guard governorBudget > 0, pass == 0 || owedSpent < owedCap else {
-                    governorDeferred += 1
-                    if exhaustedAt < 0 { exhaustedAt = idx }
-                    // A deferred tile is owed a send that dirty rects may
-                    // never volunteer again: capture only reports tiles whose
-                    // pixels CHANGE, and "qualified" means "differs from the
-                    // ACKed copy", not "still changing" — a tile that changed
-                    // once and lost the budget would otherwise sit stale for
-                    // as long as captures stay busy elsewhere (the app's
-                    // quiet-gap full scans never fire). COLD tiles (cold
-                    // start, dissolve repaint, timeout, NACK) re-arm
-                    // pendingRepaint — they are settle work. WARM tiles ride
-                    // the separate carry mask, which re-volunteers them
-                    // without counting as settle volunteers: churn overload
-                    // is not a settle drain (tickSettleVolunteers gates VP8L
-                    // probing).
-                    deferQualifiedTile(idx)
-                    continue
+
+        // Pass 0: fresh dirty-rect (or full-scan) tiles in `worklist[0..<worklistFresh]`.
+        if worklistFresh > 0 {
+            var start = 0
+            if governor.rotor > 0 {
+                while start < worklistFresh && Int(worklist[start]) < governor.rotor { start += 1 }
+                if start == worklistFresh { start = 0 }
+            }
+            for n in 0..<worklistFresh {
+                let i = (start + n) % worklistFresh
+                let idx = Int(worklist[i])
+                let h = hashResults[i]
+                if ledger.isPendingRepaint(idx) { tickSettleVolunteers += 1 }
+                let allowLossy = lossyMode
+                    && tileChurnCount[idx] >= Self.lossyChurnMinRepeats
+                    && Self.elapsedUS(nowUS, since: tileChangedUS[idx]) < lossySettleStillUS
+                if ledger.qualifies(idx, hash: h, allowLossy: allowLossy) {
+                    guard governorBudget > 0 else {
+                        governorDeferred += 1
+                        freshDeferred += 1
+                        if exhaustedAt < 0 { exhaustedAt = idx }
+                        // A deferred tile is owed a send that dirty rects may
+                        // never volunteer again: capture only reports tiles whose
+                        // pixels CHANGE, and "qualified" means "differs from the
+                        // ACKed copy", not "still changing" — a tile that changed
+                        // once and lost the budget would otherwise sit stale for
+                        // as long as captures stay busy elsewhere. COLD tiles
+                        // (cold start, dissolve repaint, timeout, NACK) re-arm
+                        // pendingRepaint — they are settle work. WARM tiles ride
+                        // the separate carry mask, which re-volunteers them
+                        // without counting as settle volunteers.
+                        deferQualifiedTile(idx)
+                        continue
+                    }
+                    governorBudget -= estimate
+                    ledger.clearOwed(idx)
+                    lossyTryFlags[qualTiles.count] = allowLossy ? 1 : 0
+                    qualTiles.append(worklist[i])
+                    qualHashes.append(h)
+                } else if !allowLossy || h == ledger[idx].ackedHash {
+                    ledger.clearOwed(idx)
                 }
-                governorBudget -= estimate
-                qualTiles.append(worklist[i])
-                qualHashes.append(h)
             }
         }
+
+        // Pass 1: owed tiles (carry, then pendingRepaint), popped and hashed
+        // in bounded batches matching the remaining budget. If any popped tile
+        // reverted to its ACKed copy (doesn't qualify), it drops out and the
+        // loop pulls another small batch until budget or owed queues empty.
+        var owedSpent = 0
+        var owedRotor = exhaustedAt >= 0 ? exhaustedAt : governor.rotor
+        while ledger.hasOwed {
+            let owedBudget = min(governorBudget, owedCap - owedSpent)
+            guard owedBudget > 0 else { break }
+            let need = (owedBudget + estimate - 1) / estimate
+            let batchStart = worklist.count
+            let (popped, settlePopped, nextRotor) = ledger.popOwed(
+                limit: need,
+                from: owedRotor,
+                skip: { candidateMark[$0] == candidateEpoch },
+                drop: { videoHolds($0) },
+                into: { idx in
+                    candidateMark[idx] = candidateEpoch
+                    worklist.append(Int32(idx))
+                }
+            )
+            tickSettleVolunteers += settlePopped
+            owedRotor = nextRotor
+            guard popped > 0 else { break }
+            hashCandidates(frame: frame, bytesPerRow: bytesPerRow, from: batchStart)
+            for i in batchStart..<worklist.count {
+                let idx = Int(worklist[i])
+                let h = hashResults[i]
+                if ledger.qualifies(idx, hash: h, allowLossy: false) {
+                    guard governorBudget > 0, owedSpent < owedCap else {
+                        governorDeferred += 1
+                        if exhaustedAt < 0 { exhaustedAt = idx }
+                        deferQualifiedTile(idx)
+                        continue
+                    }
+                    governorBudget -= estimate
+                    owedSpent += estimate
+                    lossyTryFlags[qualTiles.count] = 0
+                    qualTiles.append(worklist[i])
+                    qualHashes.append(h)
+                }
+            }
+        }
+        if ledger.hasOwed {
+            let (remaining, firstRemaining) = ledger.countRemainingOwed(
+                from: owedRotor,
+                skip: { candidateMark[$0] == candidateEpoch },
+                drop: { videoHolds($0) }
+            )
+            if remaining > 0 {
+                governorDeferred += remaining
+                if exhaustedAt < 0 { exhaustedAt = firstRemaining }
+            }
         }
         governor.rotor = exhaustedAt >= 0 ? exhaustedAt : 0
-        if governorDeferred > 0 { governor.noteDeferred() }
+        if governorDeferred > 0 {
+            governor.noteDeferred()
+            // Only mark the host link-limited when the governor is pacing for
+            // the network — not when CPU/encode duty or an explicit user
+            // bandwidth cap held tiles back (otherwise LinkEstimate reads our
+            // CPU-limited send rate as the link's capacity).
+            let userCapped: Bool
+            if case let .capped(cap) = rateLimit { userCapped = cap < governor.autoRate } else { userCapped = false }
+            if !governor.isEncodeBound && !userCapped {
+                noteLimited(nowUS: nowUS)
+            }
+        }
         stats.governorDeferredTiles += governorDeferred
         let qualCount = qualTiles.count
 
@@ -1394,27 +2160,42 @@ public final class HostEngine: @unchecked Sendable {
         // encode. Each qualifying tile is extracted into its retention slot
         // (which doubles as the RAW payload and the shadow-promotion source)
         // and compressed best-of:
-        // RAW/LZ4/LZBITMAP always; WEBPL (VP8L, ~240 µs/tile at z4) only when
-        // the tick is small enough that its fanned-out cost fits the 60 Hz
-        // tick interval.
-        // Settle drain (post-dissolve repaint, captures quiet): the content
-        // is static and the CPU idle, so probe VP8L at the settle cap
-        // instead of the 60 Hz limit — the governor's burst bucket admits a
-        // dissolve repaint in ticks of 1000s of tiles, and the all-or-
-        // nothing gate below would ship ENTIRE settles as LZ4 (~3× the
-        // bytes on text; measured in BENCHMARKS.md "Settle coalescing").
-        // A full 5K settle (3,600 tiles) fits the 4096 cap ≈ 100 ms fanned
-        // out — a one-time stall on a quiet queue.
+        // RAW/LZ4 always; LZBITMAP when the tile is not already probing VP8L;
+        // WEBPL (VP8L) when the tick fits the VP8L limit.
+        // On Apple silicon with `metalVP8L` active (and no explicit CPU effort
+        // override), active bursts widen to `webpTileLimitSettleCap` (4096)
+        // alongside settle drains — Metal handles large bursts (`>= 768` full
+        // tiles) in 12–15 ms while CPU `tryDelta` sub-rects stay bounded by
+        // `deltaWebpPixelBudgetPerWorker`. On CPU-only / Intel hosts, active
+        // ticks stay capped at `webpTileLimit` (320) while settle drains widen
+        // to 4096 so post-dissolve repaints still compress with VP8L.
         let settleDrain = !regionActive && tickSettleVolunteers > 0
-        let webpLimit = settleDrain ? Self.webpTileLimitSettleCap : Self.webpTileLimit
-        let tryWebP = qualCount > 0 && qualCount <= webpLimit
+        let metalActiveBurst: Bool
+        #if os(macOS)
+        metalActiveBurst = metalVP8L != nil && vp8lEffort == nil
+        #else
+        metalActiveBurst = false
+        #endif
+        let webpLimit = (settleDrain || metalActiveBurst) ? Self.webpTileLimitSettleCap : Self.webpTileLimit
+        // 8-bit uses `Opcode.webpl` (0x0A); 10-bit/HDR uses 8+2 bit-split `Opcode.webpl10` (0x0D)
+        // when the Viewer advertises `WireCaps.webpl10` (older 10-bit Viewers stay on LZ4/LZBITMAP).
+        let useWebPL = !colorMode.is10Bit || webpl10Negotiated
+        let tryWebP = useWebPL && qualCount > 0 && qualCount <= webpLimit
         if qualCount > 0 {
             // Routing memory gate: even inside the global time budget, tiles
             // whose recent VP8L probes lost sit out until their backoff
             // countdown re-probes them. Countdown ticks only when the global
             // gate is open (a heavy tick probes nobody and teaches nothing).
+            #if os(macOS)
+            var webpCandidateCount = 0
+            #endif
             for q in 0..<qualCount {
                 let idx = Int(qualTiles[q])
+                if lossyTryFlags[q] != 0 {
+                    deltaBases[q] = 0
+                    webpTryFlags[q] = 0
+                    continue
+                }
                 deltaBases[q] = deltaRecords && ledger[idx].inflightSeq == 0
                     ? ledger[idx].ackedHash : 0
                 if tryWebP {
@@ -1424,38 +2205,175 @@ public final class HostEngine: @unchecked Sendable {
                         stats.webpProbesSkipped += 1
                     } else {
                         webpTryFlags[q] = 1
+                        #if os(macOS)
+                        webpCandidateCount += 1
+                        #endif
                         stats.webpProbes += 1
                     }
                 } else {
                     webpTryFlags[q] = 0
                 }
             }
-            qualTiles.withUnsafeBufferPointer { tilesBuf in
-                encodeMeta.withUnsafeMutableBufferPointer { metaBuf in
-                    webpTryFlags.withUnsafeBufferPointer { flagsBuf in
-                        for worker in encodeWorkers {
-                            worker.webpSubPixelBudget = Self.deltaWebpPixelBudgetPerWorker
+
+            // On Apple Silicon, offload large batches (`>= metalWebpMinTiles`) of full 64×64
+            // VP8L tiles asynchronously to the Metal GPU so GPU VP8L overlaps with CPU
+            // `extract + LZ4 + LZBITMAP + DELTA` (and 6-bit LSB extraction in 10-bit/HDR mode).
+            // Partial edge tiles stay on CPU `RustWebPEncoder`.
+            #if os(macOS)
+            var metalPending: MetalVP8LTileEncoder.PendingBatch?
+            if let metal = metalVP8L, vp8lEffort == nil, webpCandidateCount >= Self.metalWebpMinTiles {
+                metalTileXY.removeAll(keepingCapacity: true)
+                metalTileSlots.removeAll(keepingCapacity: true)
+                for q in 0..<qualCount where webpTryFlags[q] == 1 {
+                    let (x, y, tw, th) = grid.rect(of: Int(qualTiles[q]))
+                    if tw == TileGrid.tileSize && th == TileGrid.tileSize {
+                        metalTileXY.append((x: x, y: y))
+                        metalTileSlots.append(Int32(q))
+                    }
+                }
+                if metalTileXY.count >= Self.metalWebpMinTiles {
+                    let pixelFmt: MetalVP8LTileEncoder.PixelInputFormat = colorMode.is10Bit ? .rgb10a2 : .bgra8
+                    metalPending = metalTileXY.withUnsafeBufferPointer { xyBuf in
+                        metal.beginBatchStrided(frame: frame, bytesPerRow: bytesPerRow,
+                                                tileXY: xyBuf, pixelFormat: pixelFmt)
+                    }
+                    if metalPending != nil {
+                        stats.metalWebpBatches += 1
+                        stats.metalWebpTiles += metalTileSlots.count
+                        for slotIdx in metalTileSlots {
+                            webpTryFlags[Int(slotIdx)] = 2 // handled by Metal GPU batch
                         }
-                        deltaBases.withUnsafeBufferPointer { basesBuf in
-                            let job = PayloadEncodeJob(
-                                frame: frame, bytesPerRow: bytesPerRow, grid: grid,
-                                tiles: tilesBuf,
-                                retentionBase: retention[slot].baseAddress!,
-                                outBase: encodeOut.baseAddress!,
-                                meta: metaBuf,
-                                count: qualCount, workers: encodeWorkers, webpTry: flagsBuf,
-                                deltaBases: basesBuf,
-                                shadow: UnsafeRawBufferPointer(shadow), canvasWidth: grid.width,
-                                vp8lEffort: tileEffort(qualifiedTiles: qualCount))
-                            if qualCount >= 8 {
-                                DispatchQueue.concurrentPerform(iterations: encodeWorkers.count) { job.run($0) }
-                            } else {
-                                job.runSerially()
+                    }
+                }
+            }
+            #endif
+
+            let runPayloadEncode: (UnsafeMutableRawPointer?, UnsafeMutableBufferPointer<MetalLsbMeta>?) -> Void = {
+                metalLsbOutBase, metalLsbMetaBuf in
+                self.qualTiles.withUnsafeBufferPointer { tilesBuf in
+                    self.encodeMeta.withUnsafeMutableBufferPointer { metaBuf in
+                        self.webpTryFlags.withUnsafeBufferPointer { flagsBuf in
+                            self.lossyTryFlags.withUnsafeBufferPointer { lossyBuf in
+                                for worker in self.encodeWorkers {
+                                    worker.webpSubPixelBudget = Self.deltaWebpPixelBudgetPerWorker
+                                }
+                                self.deltaBases.withUnsafeBufferPointer { basesBuf in
+                                    let job = PayloadEncodeJob(
+                                        frame: frame, bytesPerRow: bytesPerRow, grid: self.grid,
+                                        tiles: tilesBuf,
+                                        retentionBase: self.retention[slot].baseAddress!,
+                                        outBase: self.encodeOut.baseAddress!,
+                                        meta: metaBuf,
+                                        count: qualCount, workers: self.encodeWorkers, webpTry: flagsBuf,
+                                        lossyTry: lossyBuf,
+                                        deltaBases: basesBuf,
+                                        shadow: UnsafeRawBufferPointer(self.shadow), canvasWidth: self.grid.width,
+                                        vp8lEffort: self.tileEffort(qualifiedTiles: qualCount),
+                                        lossyQuality: self.lossyTileQuality,
+                                        allowVP8L: !self.colorMode.is10Bit,
+                                        allowWebPL10: self.webpl10Negotiated,
+                                        metalLsbOut: metalLsbOutBase,
+                                        metalLsbMeta: metalLsbMetaBuf)
+                                    if qualCount >= 8 {
+                                        DispatchQueue.concurrentPerform(iterations: self.encodeWorkers.count) { job.run($0) }
+                                    } else {
+                                        job.runSerially()
+                                    }
+                                }
                             }
                         }
                     }
                 }
             }
+            #if os(macOS)
+            if webpl10Negotiated, metalPending != nil, let lsbOut = metalLsbOut {
+                metalLsbMeta.withUnsafeMutableBufferPointer { lsbMetaBuf in
+                    runPayloadEncode(lsbOut.baseAddress!, lsbMetaBuf)
+                }
+            } else {
+                runPayloadEncode(nil, nil)
+            }
+            #else
+            runPayloadEncode(nil, nil)
+            #endif
+
+            #if os(macOS)
+            if let pending = metalPending, let metal = metalVP8L {
+                if let batch = metal.finish(pending) {
+                    let outBase = encodeOut.baseAddress!
+                    if webpl10Negotiated, let lsbOutBase = metalLsbOut?.baseAddress {
+                        for bi in 0..<metalTileSlots.count {
+                            let q = Int(metalTileSlots[bi])
+                            let cheapLen = Int(encodeMeta[q].cheapLength)
+                            let curBestLen = Int(encodeMeta[q].length)
+                            if let msbPayload = batch.payload(at: bi) {
+                                let lm = metalLsbMeta[q]
+                                let lsb = WebPL10Codec.CompressedLSB(
+                                    mode: lm.mode,
+                                    ptr: lm.length > 0 && lm.mode != WebPL10LSBMode.const
+                                        ? UnsafeRawPointer(lsbOutBase.advanced(by: q * WebPL10Codec.fullTileLsbBytes))
+                                        : nil,
+                                    length: Int(lm.length),
+                                    constByte: lm.constByte
+                                )
+                                let totalLen = WebPL10Payload.headerBytes(msbLen: msbPayload.count)
+                                    + msbPayload.count + lsb.length
+                                if totalLen < cheapLen {
+                                    encodeMeta[q].webpOutcome =
+                                        (totalLen + max(cheapLen >> 4, 32) <= cheapLen) ? 1 : 2
+                                } else {
+                                    encodeMeta[q].webpOutcome = 2
+                                }
+                                if totalLen < curBestLen && totalLen < Self.tileBytes {
+                                    let dst = UnsafeMutableRawBufferPointer(
+                                        start: outBase.advanced(by: q * Self.tileBytes),
+                                        count: Self.tileBytes
+                                    )
+                                    let written = WebPL10Codec.assemble(
+                                        msb: msbPayload, lsb: lsb, into: dst, maxTotal: Self.tileBytes - 1
+                                    )
+                                    if written > 0 {
+                                        encodeMeta[q].opcode = Opcode.webpl10
+                                        encodeMeta[q].length = Int32(written)
+                                    }
+                                }
+                            } else {
+                                encodeMeta[q].webpOutcome = 2
+                            }
+                        }
+                    } else {
+                        for bi in 0..<metalTileSlots.count {
+                            let q = Int(metalTileSlots[bi])
+                            let cheapLen = Int(encodeMeta[q].cheapLength)
+                            let curBestLen = Int(encodeMeta[q].length)
+                            if let payload = batch.payload(at: bi) {
+                                let webpLen = payload.count
+                                if webpLen < cheapLen {
+                                    encodeMeta[q].webpOutcome =
+                                        (webpLen + max(cheapLen >> 4, 32) <= cheapLen) ? 1 : 2
+                                } else {
+                                    encodeMeta[q].webpOutcome = 2
+                                }
+                                if webpLen < curBestLen {
+                                    outBase.advanced(by: q * Self.tileBytes)
+                                        .copyMemory(from: payload.baseAddress!, byteCount: webpLen)
+                                    encodeMeta[q].opcode = Opcode.webpl
+                                    encodeMeta[q].length = Int32(webpLen)
+                                }
+                            } else {
+                                encodeMeta[q].webpOutcome = 2
+                            }
+                        }
+                    }
+                } else {
+                    // Rare GPU command-buffer failure: mark probes unsuccessful (CPU cheap/DELTA already valid!).
+                    for bi in 0..<metalTileSlots.count {
+                        encodeMeta[Int(metalTileSlots[bi])].webpOutcome = 2
+                    }
+                }
+            }
+            #endif
+
             for q in 0..<qualCount where encodeMeta[q].webpOutcome != 0 {
                 let idx = Int(qualTiles[q])
                 if encodeMeta[q].webpOutcome == 1 {
@@ -1472,6 +2390,8 @@ public final class HostEngine: @unchecked Sendable {
 
         // Pack (§4.3 step 7): serial fragmentation + packing (arena order matters).
         var capDeferred = 0
+        var packedPayloadBytes = 0
+        var heavyVP8LTiles = 0
         for q in 0..<qualCount {
             // dgram_cnt is a u16 and one tile can span up to 255 datagrams:
             // stop admitting before the count could overflow (a 6K/8K screen
@@ -1508,7 +2428,8 @@ public final class HostEngine: @unchecked Sendable {
                     cacheSlot = UInt16(hit)
                     cache.pinRef(hit)
                     stats.cacheRefsSent += 1
-                } else if meta.opcode != Opcode.delta, let slot = cache.beginStore(hash: hash) {
+                } else if meta.opcode != Opcode.delta && meta.opcode != Opcode.webp,
+                          let slot = cache.beginStore(hash: hash) {
                     cacheKind = 1
                     cacheSlot = UInt16(slot)
                     stats.cacheStoresSent += 1
@@ -1543,6 +2464,8 @@ public final class HostEngine: @unchecked Sendable {
             }
 
             let logicalLen = prefixLen + body.count
+            packedPayloadBytes += logicalLen
+            if cacheKind != 2 && (meta.opcode == Opcode.webpl || meta.opcode == Opcode.webpl10) { heavyVP8LTiles += 1 }
             let fragCnt = max(1, (logicalLen + maxFragPayload - 1) / maxFragPayload)
             precondition(fragCnt <= 255, "tile payload cannot exceed 255 fragments")
             var firstDgram = Int32(-1)
@@ -1559,14 +2482,16 @@ public final class HostEngine: @unchecked Sendable {
                 offset += fragLen
             }
 
+            let isLossy = cacheKind == 0 && opcode == Opcode.webp
+            if isLossy { stats.lossyTilesSent += 1 }
             batches[slot].tiles.append(BatchTile(tileIdx: UInt16(idx), hash: hash,
                                                  firstDgram: firstDgram, lastDgram: lastDgram,
-                                                 cacheKind: cacheKind, cacheSlot: cacheSlot,
-                                                 remaining: 0))
+                                                 cacheKind: cacheKind, lossy: isLossy,
+                                                 cacheSlot: cacheSlot, remaining: 0))
             // INV-9: one in-flight slot per tile — overwrites any prior send;
             // ACKs for the overwritten send are ignored by the seq guard.
-            ledger.markInflight(idx, hash: hash, seq: frameSeq)
-            traceTile(idx, "host send seq=\(frameSeq) hash=\(String(hash, radix: 16)) op=\(opcode)")
+            ledger.markInflight(idx, hash: hash, seq: frameSeq, lossy: isLossy)
+            traceTile(idx, "host send seq=\(frameSeq) hash=\(String(hash, radix: 16)) op=\(opcode)\(isLossy ? " lossy" : "")")
             qualified += 1
             stats.tilesSent += 1
         }
@@ -1576,8 +2501,17 @@ public final class HostEngine: @unchecked Sendable {
         // `qualified` — a tick that is *pure* video churn has no records at
         // all, only encoder frames on the video stream.
         if videoNegotiated {
+            let tickEncodeUS: UInt64
+            if let encodeStartUS, let encodeTimer {
+                tickEncodeUS = Self.elapsedUS(encodeTimer(), since: encodeStartUS)
+            } else {
+                tickEncodeUS = 0
+            }
             videoPhase(frame: frame, bytesPerRow: bytesPerRow, dirtyRects: dirtyRects,
-                       demandCount: qualCount + governorDeferred, nowUS: nowUS)
+                       demandCount: qualCount + governorDeferred,
+                       packedBytes: packedPayloadBytes, heavyTiles: heavyVP8LTiles,
+                       deferredTiles: freshDeferred + capDeferred,
+                       encodeDurationUS: tickEncodeUS, nowUS: nowUS)
         }
 
         stats.lastTickQualifiedTiles = qualified + governorDeferred + capDeferred
@@ -1649,7 +2583,7 @@ public final class HostEngine: @unchecked Sendable {
     /// The tile path's send-rate policy (the host app's Bandwidth setting).
     /// Engine queue.
     public var rateLimit: RateLimit = .auto
-    /// libwebp lossless preset (0–9) overrides; nil = the measured policy
+    /// VP8L lossless effort (0–9) overrides; nil = the measured policy
     /// below (BENCHMARKS "VP8L effort sweep"). Engine queue.
     public var vp8lEffort: Int32?
     public var keyframeEffort: Int32?
@@ -1661,12 +2595,14 @@ public final class HostEngine: @unchecked Sendable {
     static let vp8lSmallTickEffort: Int32 = 4
     static let vp8lBurstEffort: Int32 = 1
     static let vp8lBurstTiles = 32
-    /// Keyframes: time to exact ≈ encode + bytes / rate. Effort 0 encodes a
-    /// 5K cold start in ~190 ms vs ~730–920 ms at 4 (+11 % bytes), winning
-    /// above ~2.2 MB/s; effort 1 (~425 ms, +2.6 %) wins below that.
+    /// Keyframes: time to exact ≈ encode + bytes / rate. With `rust/webp`
+    /// Pass 2, effort 0 encodes a 5K cold start in ~107–126 ms vs ~192–230 ms
+    /// at effort 1 for only +2.7–5.2 % bytes (crossover 1.6–2.2 MB/s, avg
+    /// ~1.8 MB/s — below `SendGovernor.initialAutoRate` of 2.0 MB/s so fast /
+    /// LAN cold starts use effort 0 while thin/high-RTT links keep effort 1).
     static let keyframeFastEffort: Int32 = 0
     static let keyframeSlowEffort: Int32 = 1
-    static let keyframeFastRateBytesPerSecond = 2_500_000
+    static let keyframeFastRateBytesPerSecond = 1_800_000
 
     /// This tick's tile effort.
     func tileEffort(qualifiedTiles: Int) -> Int32 {
@@ -1708,17 +2644,32 @@ public final class HostEngine: @unchecked Sendable {
         sendControl(.hello(ver: WireVersion.current,
                            width: UInt16(grid.width), height: UInt16(grid.height),
                            tileSize: UInt8(TileGrid.tileSize),
-                           pixfmt: PixelFormat.bgra8sRGB,
-                           caps: extraHelloCaps | videoCaps | deliveryReportsCaps | WireCaps.smoothnessPreference))
+                           pixfmt: colorMode.pixelFormat,
+                           caps: (extraHelloCaps & ~WireCaps.colorAll) | colorMode.requiredCaps | videoCaps
+                               | deliveryReportsCaps | WireCaps.smoothnessPreference))
     }
     private var deliveryReportsCaps: UInt32 { requestDeliveryReports ? WireCaps.deliveryReports : 0 }
 
     /// Video caps for HELLO: one bit per codec the encoder factory may be
-    /// asked for (none without a factory — `GLASSACT_TILE_ONLY`, agents).
+    /// asked for (none without a factory — `GLASSACT_TILE_ONLY`, agents),
+    /// `videoAV1GlassAct` and `videoAV1_10Bit` beside `videoAV1` when the AV1
+    /// is Glass Act's.
     private var videoCaps: UInt32 {
-        videoEncoderFactory == nil ? 0
-            : videoCodecPreference.reduce(0) { $0 | WireCaps.bit(forVideoCodec: $1) }
+        guard videoEncoderFactory != nil else { return 0 }
+        let av1TenBit = videoAV1FromGlassAct && videoCodecPreference.contains(VideoCodec.av1)
+        let codecs = (colorMode.is10Bit && !av1TenBit)
+            ? videoCodecPreference.filter { $0 != VideoCodec.av1 }
+            : videoCodecPreference
+        let av1Reduced = !colorMode.is10Bit && av1TenBit
+        let multiRegion = tandemEnabled && av1TenBit && videoCodecPreference.contains(VideoCodec.hevc)
+        return codecs.reduce(0) { $0 | WireCaps.viewerBits(forVideoCodec: $1, glassActAV1: videoAV1FromGlassAct) }
+            | (av1Reduced ? WireCaps.videoReducedFrames : 0)
+            | (av1TenBit ? WireCaps.videoAV1_10Bit : 0)
+            | (multiRegion ? WireCaps.videoMultiRegion : 0)
     }
+    /// Reduced frames (§4.6): the Viewer shows them and the AV1 is Glass Act's, so its regions may
+    /// code video smaller than the region (`VideoRegionEncoder.setReducedFrames`).
+    public private(set) var reducedFramesNegotiated = false
     /// Cursor as metadata: the viewer composites the pointer from control messages; while
     /// negotiated the host should capture with showsCursor = false.
     public private(set) var cursorNegotiated = false
@@ -1726,19 +2677,23 @@ public final class HostEngine: @unchecked Sendable {
     /// Cursor as metadata: publish pointer state (encodeQueue-confined, like everything).
     /// No-ops until negotiated; the app polls position and calls on change.
     public func publishCursor(x: Int, y: Int, visible: Bool) {
-        guard state == .running, cursorNegotiated else { return }
+        guard state == .running, !mediaRevoked, cursorNegotiated else { return }
         sendControl(.cursorPos(x: UInt16(clamping: x), y: UInt16(clamping: y), visible: visible))
     }
 
     public func publishCursorImage(width: Int, height: Int, hotspotX: Int, hotspotY: Int,
                                    scale: Int, bgra: [UInt8]) {
-        guard state == .running, cursorNegotiated,
-              width >= 1, height >= 1, width <= 512, height <= 512,
-              bgra.count == width * height * 4 else { return }
+        guard state == .running, !mediaRevoked, cursorNegotiated,
+              width >= 1, height >= 1,
+              width <= ControlMessage.maxCursorDimension,
+              height <= ControlMessage.maxCursorDimension,
+              scale >= 1, scale <= ControlMessage.maxCursorScale,
+              bgra.count == width * height * 4,
+              bgra.count <= ControlMessage.maxCursorImageBytes else { return }
         sendControl(.cursorImage(width: UInt16(width), height: UInt16(height),
                                  hotspotX: UInt16(clamping: hotspotX),
                                  hotspotY: UInt16(clamping: hotspotY),
-                                 scale: UInt8(clamping: scale), bgra: bgra))
+                                 scale: UInt8(scale), bgra: bgra))
     }
     /// Formation: this many tiles churning in one tick form the region; a
     /// frame touching fewer counts as quiet (typing returns to tiles).
@@ -1778,6 +2733,7 @@ public final class HostEngine: @unchecked Sendable {
         // First frame after connect scans all tiles (cold start; ackedHash == 0
         // guarantees send). Dirty rects are hints and only trusted after that.
         // Skipped ticks' damage is this tick's damage too (missedDirty).
+        tickSettleVolunteers = 0
         let scanAll = missedScanAll
         missedScanAll = false
         tickMissedDamage = scanAll || !missedDirtyTiles.isEmpty
@@ -1788,7 +2744,6 @@ public final class HostEngine: @unchecked Sendable {
                 worklist.append(Int32(i))
             }
             worklistFresh = worklist.count
-            drainPendingRepaint()
             return
         }
         let ts = TileGrid.tileSize
@@ -1819,7 +2774,6 @@ public final class HostEngine: @unchecked Sendable {
         }
         missedDirtyTiles.removeAll(keepingCapacity: true)
         worklistFresh = worklist.count
-        drainPendingRepaint()
     }
 
     /// A tick is returning before `collectCandidates`: keep its damage for
@@ -1857,14 +2811,61 @@ public final class HostEngine: @unchecked Sendable {
         missedDirtyTiles.removeAll(keepingCapacity: true)
     }
 
-    /// Tiles owed a send that dirty rects will not volunteer (TileLedger's
-    /// repaint + carry queues) join this tick's candidates; the repaint
-    /// count is this tick's settle work.
-    private func drainPendingRepaint() {
-        tickSettleVolunteers = ledger.drainOwed { i in
-            if candidateMark[i] != candidateEpoch && !videoHolds(i) {
-                candidateMark[i] = candidateEpoch
-                worklist.append(Int32(i))
+    /// Updates per-tile churn tracking (`lastObservedHash`, `tileChangedUS`,
+    /// `tileChurnCount`) when lossy-first tile mode is active (#121), returning
+    /// how many tiles on this tick are actively churning. A tile enters churn
+    /// after `lossyChurnMinRepeats` repeat changes within `lossyChurnWindowUS`,
+    /// keeping one-shot / 2-frame UI edits on the lossless path. When a SCROLL
+    /// op was emitted this tick, churn streaks reset so newly exposed scroll
+    /// strips stay lossless and scroll-eligible.
+    private func updateTileChurn(nowUS: UInt64, scrolled: Bool) -> Int {
+        let stamp = max(nowUS, 1)
+        let still = lossySettleStillUS
+        var churning = 0
+        for i in 0..<worklist.count {
+            let idx = Int(worklist[i])
+            let h = hashResults[i]
+            let prev = lastObservedHash[idx]
+            if scrolled {
+                lastObservedHash[idx] = h
+                tileChurnCount[idx] = 0
+                if prev != 0 && h != prev { tileChangedUS[idx] = stamp }
+                continue
+            }
+            if prev == 0 {
+                lastObservedHash[idx] = h
+                tileChangedUS[idx] = 0
+                tileChurnCount[idx] = 0
+            } else if h != prev {
+                lastObservedHash[idx] = h
+                if tileChangedUS[idx] != 0 && Self.elapsedUS(stamp, since: tileChangedUS[idx]) <= Self.lossyChurnWindowUS {
+                    tileChurnCount[idx] = tileChurnCount[idx] == .max ? .max : tileChurnCount[idx] + 1
+                } else {
+                    tileChurnCount[idx] = 0
+                }
+                tileChangedUS[idx] = stamp
+            }
+            if tileChurnCount[idx] >= Self.lossyChurnMinRepeats
+                && Self.elapsedUS(stamp, since: tileChangedUS[idx]) < still {
+                churning += 1
+            }
+        }
+        return churning
+    }
+
+    /// Schedules exact lossless settle repaints for lossy tiles that have held
+    /// still for `lossySettleStillUS` (or if lossy tile mode turned off),
+    /// ensuring no tile is ever stranded lossy once motion stops (INV-8, #121).
+    func promoteLossySettles(nowUS: UInt64) {
+        guard ledger.lossyPendingCount > 0, !contentPaused else { return }
+        let still = lossySettleStillUS
+        let modeActive = lossyTileModeActive
+        for idx in 0..<grid.count where ledger.lossyPending[idx] {
+            // Skip tiles that already have an exact lossless settle in flight.
+            if ledger[idx].inflightSeq != 0 && !ledger[idx].inflightLossy { continue }
+            if !modeActive || Self.elapsedUS(nowUS, since: tileChangedUS[idx]) >= still {
+                tileChurnCount[idx] = 0
+                ledger.scheduleRepaint(idx)
             }
         }
     }

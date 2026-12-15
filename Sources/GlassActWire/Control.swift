@@ -1,3 +1,96 @@
+/// Display choice (§4.10) — one of the host's displays, in DISPLAY_LIST (0x60). Place and
+/// size are in global points (macOS display space: the main display's top-left is 0,0;
+/// others may be negative). `pixelsPerPoint100` is the backing scale × 100 (200 = Retina);
+/// `rotation` in degrees; the thumbnail as WireWindow's. The wire form is Duo Desktop's
+/// (github.com/Stratechery/duo-desktop), byte for byte.
+public struct WireDisplay: Equatable, Sendable {
+    public var displayID: UInt32
+    public var name: String
+    public var x: Int32
+    public var y: Int32
+    public var width: UInt16
+    public var height: UInt16
+    public var pixelsPerPoint100: UInt16
+    public var rotation: UInt16
+    public var isMain: Bool
+    /// The screen being shared right now.
+    public var isShown: Bool
+    public var thumbFormat: UInt8
+    public var thumbWidth: UInt16
+    public var thumbHeight: UInt16
+    public var thumb: [UInt8]
+
+    public init(displayID: UInt32, name: String, x: Int32, y: Int32, width: UInt16, height: UInt16,
+                pixelsPerPoint100: UInt16 = 100, rotation: UInt16 = 0, isMain: Bool, isShown: Bool,
+                thumbFormat: UInt8 = 0, thumbWidth: UInt16 = 0, thumbHeight: UInt16 = 0, thumb: [UInt8] = []) {
+        self.displayID = displayID
+        self.name = name
+        self.x = x
+        self.y = y
+        self.width = width
+        self.height = height
+        self.pixelsPerPoint100 = pixelsPerPoint100
+        self.rotation = rotation
+        self.isMain = isMain
+        self.isShown = isShown
+        self.thumbFormat = thumbFormat
+        self.thumbWidth = thumbWidth
+        self.thumbHeight = thumbHeight
+        self.thumb = thumb
+    }
+}
+
+/// Display choice (§4.10) — the host's answer to one DISPLAY_SELECT
+/// (DISPLAY_SELECTED, type 0x62). Sent once the switch is committed (the new
+/// session is running at the new screen's size) or refused. It says which
+/// screen is now shared (on a refusal: the one still shared), where it sits
+/// (global points), the picture size it is sent at (pixels; the mapping is
+/// picture → that rect), and where the host put the pointer (global points).
+/// Picture-ready is separate: the first frame of the new screen.
+public struct WireDisplaySelection: Equatable, Sendable {
+    public enum Status: UInt8, Sendable {
+        case ok = 0
+        /// The screen is not offered (unknown, gone, or hidden): nothing changed.
+        case notOffered = 1
+        /// Not now (window sharing, no capture): nothing changed.
+        case notNow = 2
+        /// The host tried and the capture could not be rebuilt.
+        case failed = 3
+        /// Viewer-side only: the connection ended before an answer.
+        case connectionLost = 255
+    }
+    public var requestedID: UInt32
+    public var status: Status
+    public var displayID: UInt32
+    public var x: Int32
+    public var y: Int32
+    public var width: UInt16
+    public var height: UInt16
+    public var pictureWidth: UInt16
+    public var pictureHeight: UInt16
+    public var pointerPlaced: Bool
+    public var pointerX: Int32
+    public var pointerY: Int32
+
+    public init(requestedID: UInt32, status: Status, displayID: UInt32, x: Int32 = 0, y: Int32 = 0,
+                width: UInt16 = 0, height: UInt16 = 0, pictureWidth: UInt16 = 0, pictureHeight: UInt16 = 0,
+                pointerPlaced: Bool = false, pointerX: Int32 = 0, pointerY: Int32 = 0) {
+        self.requestedID = requestedID
+        self.status = status
+        self.displayID = displayID
+        self.x = x
+        self.y = y
+        self.width = width
+        self.height = height
+        self.pictureWidth = pictureWidth
+        self.pictureHeight = pictureHeight
+        self.pointerPlaced = pointerPlaced
+        self.pointerX = pointerX
+        self.pointerY = pointerY
+    }
+    public var succeeded: Bool { status == .ok }
+}
+
 /// Single-window mode (§4.10) — one pickable window in a WINDOW_LIST. `appName`
 /// and `title` are UTF-8 for display; `thumb` is a small lossy image in
 /// `thumbFormat` (1 = WebP-lossy, 2 = AVIF-still, 0 = none) at
@@ -24,11 +117,79 @@ public struct WireWindow: Equatable, Sendable {
     }
 }
 
-/// Single-window mode: thumbnail codecs for WireWindow.thumbFormat.
+/// Overview snapshots (§4.10) — DISPLAY_SNAPSHOT (type 0x66), host → viewer:
+/// one still picture of one offered display, sent in answer to
+/// DISPLAY_SNAPSHOT_REQUEST (0x65). `format` uses `WindowThumbFormat`
+/// (1 = WebP-lossy, 2 = AVIF, 3 = JPEG); advisory display data only.
+/// Wire format matches Duo Desktop (github.com/Stratechery/duo-desktop), byte for byte.
+public struct WireDisplaySnapshot: Equatable, Sendable {
+    public var displayID: UInt32
+    public var format: UInt8
+    public var width: UInt16
+    public var height: UInt16
+    public var bytes: [UInt8]
+
+    public init(displayID: UInt32, format: UInt8, width: UInt16, height: UInt16, bytes: [UInt8]) {
+        self.displayID = displayID
+        self.format = format
+        self.width = width
+        self.height = height
+        self.bytes = bytes
+    }
+
+    /// JPEG format byte (`WindowThumbFormat.jpeg`).
+    public static let jpeg: UInt8 = WindowThumbFormat.jpeg
+}
+
+/// Thumbnail and display-snapshot codecs (`WireWindow.thumbFormat`, `WireDisplay.thumbFormat`,
+/// `WireDisplaySnapshot.format`).
 public enum WindowThumbFormat {
     public static let none: UInt8 = 0
     public static let webpLossy: UInt8 = 1
     public static let avif: UInt8 = 2
+    public static let jpeg: UInt8 = 3
+}
+
+/// Text focus (§4.10) — host → viewer, TEXT_FOCUS (type 0x64): where typing
+/// goes on the host. Numbers only: no text, value, title, or selection of the
+/// element ever crosses the wire. `hasText` false = no text field is focused
+/// (or focus reporting is suppressed). Frames are in global points (top-left
+/// of the menu-bar screen); width 0 = unknown. Wire format matches Duo Desktop
+/// (github.com/Stratechery/duo-desktop), byte for byte.
+public struct WireTextFocus: Equatable, Sendable {
+    public var hasText: Bool
+    public var fieldX: Int32, fieldY: Int32, fieldW: UInt16, fieldH: UInt16
+    public var caretX: Int32, caretY: Int32, caretW: UInt16, caretH: UInt16
+
+    public init(hasText: Bool, fieldX: Int32 = 0, fieldY: Int32 = 0, fieldW: UInt16 = 0, fieldH: UInt16 = 0,
+                caretX: Int32 = 0, caretY: Int32 = 0, caretW: UInt16 = 0, caretH: UInt16 = 0) {
+        self.hasText = hasText
+        self.fieldX = fieldX; self.fieldY = fieldY; self.fieldW = fieldW; self.fieldH = fieldH
+        self.caretX = caretX; self.caretY = caretY; self.caretW = caretW; self.caretH = caretH
+    }
+
+    public static let none = WireTextFocus(hasText: false)
+    /// Body is always this many bytes: 1 flag + 2 × (4 + 4 + 2 + 2).
+    public static let bodyLength = 25
+}
+
+/// Remote unlock (§4.10) — UNLOCK_STATE (type 0x68), host → viewer.
+/// `available` is sent once after the handshake when the host accepts
+/// UNLOCK_TYPE (0x67) for this session; an older host or one refusing unlock
+/// never sends it. Wire format matches Duo Desktop
+/// (github.com/Stratechery/duo-desktop), byte for byte.
+public enum UnlockState {
+    public static let available: UInt8 = 0
+    /// The host verified this session is on console and still locked, then
+    /// typed the password and Return.
+    public static let typed: UInt8 = 1
+    /// The screen was not locked when checked: nothing was typed.
+    public static let notLocked: UInt8 = 2
+    /// The host refused or could not type (not permitted, off console, no
+    /// Accessibility, busy/cooldown, or lock screen did not become ready).
+    public static let failed: UInt8 = 3
+    /// Longest password accepted on the wire, in UTF-8 bytes.
+    public static let maxPasswordBytes = 256
 }
 
 /// Single-window mode: WINDOW_CONTROL actions.
@@ -94,6 +255,17 @@ public enum HostNotice {
     /// login window, has it): the host can't capture, so the picture stays
     /// frozen until it comes back.
     public static let sessionOffScreen: UInt8 = 1
+    /// The host's screen is locked: single-window sharing and window/UI-tree
+    /// inspection are refused until the screen is unlocked.
+    public static let screenLocked: UInt8 = 2
+
+    /// Effective notice to advertise: `sessionOffScreen` takes precedence over
+    /// `screenLocked`, which takes precedence over `none`.
+    public static func effective(sessionOffScreen: Bool, screenLocked: Bool) -> UInt8 {
+        if sessionOffScreen { return self.sessionOffScreen }
+        if screenLocked { return self.screenLocked }
+        return none
+    }
 }
 
 /// VIEWER_BYE reasons (§3.5): why the viewer is closing the session.
@@ -252,6 +424,36 @@ public enum ControlMessage: Equatable, Sendable {
     /// window; the pinned-video path takes over unchanged. `windowID == 0`
     /// reverts to full-display.
     case windowSelect(windowID: UInt32)
+    /// host → viewer: every screen the host
+    /// offers, with place, size and a small picture. Sent on DISPLAY_SELECT 0
+    /// and again whenever screens are added, removed or moved. Type 0x60.
+    case displayList(displays: [WireDisplay])
+    /// viewer → host: share this screen
+    /// (`displayID` from DISPLAY_LIST); 0 = just send the list. When `placePointer`
+    /// is set the host, as part of the switch, puts the pointer at (`pointerX`,
+    /// `pointerY`) in global points, clamped inside the new screen (a drag if a
+    /// button is held). Type 0x61.
+    case displaySelect(displayID: UInt32, placePointer: Bool, pointerX: Int32, pointerY: Int32)
+    /// host → viewer: the answer to one
+    /// DISPLAY_SELECT (not to 0, which is answered by DISPLAY_LIST). Type 0x62.
+    case displaySelected(WireDisplaySelection)
+    /// Overview snapshots (§4.10) — viewer → host: send a still of every offered
+    /// display, long side at most `maxSide` pixels (64–960). Type 0x65. Older
+    /// hosts skip unknown TLVs with no error.
+    case displaySnapshotRequest(maxSide: UInt16)
+    /// Overview snapshots (§4.10) — host → viewer: one display's still
+    /// (`WireDisplaySnapshot`). Type 0x66.
+    case displaySnapshot(WireDisplaySnapshot)
+    /// Text focus (§4.10) — host → viewer: where typing goes (`WireTextFocus`).
+    /// Numbers only, never text content. Type 0x64.
+    case textFocus(WireTextFocus)
+    /// Remote unlock (§4.10) — viewer → host: UTF-8 Mac password (1...256
+    /// bytes), typed with Return only if this session is on console and still
+    /// locked. Carried in `SecretBytes` (non-COW, `memset_s`-wiped, redacted).
+    /// Type 0x67.
+    case unlockType(password: SecretBytes)
+    /// Remote unlock (§4.10) — host → viewer (`UnlockState`). Type 0x68.
+    case unlockState(state: UInt8)
     /// Single-window mode — viewer → host: a window-chrome action on the
     /// shared window:
     ///   1 fullscreen  — toggle the host window full-screen (via Accessibility);
@@ -323,6 +525,22 @@ public enum ControlMessage: Equatable, Sendable {
     /// leaving from a drop, which a closed stream alone can't (the viewer's
     /// watchdog closes it cleanly too). Hosts ignore codes they don't know.
     case viewerBye(reason: UInt8)
+    /// Host → viewer (`WireCaps.hostDisplaySize`): the pixel size of the display the host shares,
+    /// its current mode's (a 5K display at 5120 × 2880 however its picture is scaled). Sent after
+    /// the handshake and whenever it changes, to a viewer whose HELLO_OK carries the bit; never in
+    /// single-window mode. Display only.
+    case hostDisplay(width: UInt16, height: UInt16)
+    /// Viewer → host (`WireCaps.audioEnhanced`, `0x20`): live audio configuration.
+    /// `bitrateBPS == 0` selects the active codec's default bitrate; non-zero is clamped by
+    /// the host to safe bounds for the active layout. `frameDuration` (`0` = 10 ms, `1` = 5 ms)
+    /// and `fecMode` (`0` = automatic, `1` = off, `2` = always on); unknown values fall back
+    /// to defaults (§12).
+    case audioConfig(bitrateBPS: UInt32, frameDuration: UInt8, fecMode: UInt8)
+    /// Viewer → host (`WireCaps.audioEnhanced`, `0x21`): periodic / loss-triggered audio path
+    /// telemetry driving adaptive audio FEC (0 % overhead on clean LAN). Never sent while audio
+    /// is idle (INV-10).
+    case audioFeedback(generation: UInt16, lossPermille: UInt16, unrecoveredPermille: UInt16,
+                       jitterUS: UInt32, playoutDelayUS: UInt32)
 
     public static let maxViewerLogChunk = 64 << 10
     public static let maxTextInputBytes = 4096
@@ -373,6 +591,17 @@ public enum ControlMessage: Equatable, Sendable {
         case .received: 0x1C
         case .hostNotice: 0x1D
         case .viewerBye: 0x1E
+        case .hostDisplay: 0x1F
+        case .audioConfig: 0x20
+        case .audioFeedback: 0x21
+        case .displayList: 0x60
+        case .displaySelect: 0x61
+        case .displaySelected: 0x62
+        case .textFocus: 0x64
+        case .displaySnapshotRequest: 0x65
+        case .displaySnapshot: 0x66
+        case .unlockType: 0x67
+        case .unlockState: 0x68
         }
     }
 
@@ -554,6 +783,81 @@ public enum ControlMessage: Equatable, Sendable {
             body.writeU8(code)
         case let .viewerBye(reason):
             body.writeU8(reason)
+        case let .hostDisplay(width, height):
+            body.writeU16(width)
+            body.writeU16(height)
+        case let .audioConfig(bitrateBPS, frameDuration, fecMode):
+            body.writeU32(bitrateBPS)
+            body.writeU8(frameDuration)
+            body.writeU8(fecMode)
+            body.writeU16(0)
+        case let .audioFeedback(generation, lossPermille, unrecoveredPermille, jitterUS, playoutDelayUS):
+            body.writeU16(generation)
+            body.writeU16(lossPermille)
+            body.writeU16(unrecoveredPermille)
+            body.writeU32(jitterUS)
+            body.writeU32(playoutDelayUS)
+        case let .displayList(displays):
+            precondition(displays.count <= 255)
+            body.writeU8(UInt8(displays.count))
+            for d in displays {
+                let n = Array(d.name.utf8)
+                body.writeU32(d.displayID)
+                body.writeVarint(UInt32(n.count))
+                body.writeBytes(n)
+                body.writeU32(UInt32(bitPattern: d.x))
+                body.writeU32(UInt32(bitPattern: d.y))
+                body.writeU16(d.width)
+                body.writeU16(d.height)
+                body.writeU16(d.pixelsPerPoint100)
+                body.writeU16(d.rotation)
+                body.writeU8((d.isMain ? 1 : 0) | (d.isShown ? 2 : 0))
+                body.writeU8(d.thumbFormat)
+                body.writeU16(d.thumbWidth)
+                body.writeU16(d.thumbHeight)
+                body.writeVarint(UInt32(d.thumb.count))
+                body.writeBytes(d.thumb)
+            }
+        case let .displaySelect(displayID, placePointer, pointerX, pointerY):
+            body.writeU32(displayID)
+            body.writeU8(placePointer ? 1 : 0)
+            body.writeU32(UInt32(bitPattern: pointerX))
+            body.writeU32(UInt32(bitPattern: pointerY))
+        case let .displaySelected(r):
+            body.writeU32(r.requestedID)
+            body.writeU8(r.status.rawValue)
+            body.writeU32(r.displayID)
+            body.writeU32(UInt32(bitPattern: r.x))
+            body.writeU32(UInt32(bitPattern: r.y))
+            body.writeU16(r.width)
+            body.writeU16(r.height)
+            body.writeU16(r.pictureWidth)
+            body.writeU16(r.pictureHeight)
+            body.writeU8(r.pointerPlaced ? 1 : 0)
+            body.writeU32(UInt32(bitPattern: r.pointerX))
+            body.writeU32(UInt32(bitPattern: r.pointerY))
+        case let .displaySnapshotRequest(maxSide):
+            body.writeU16(maxSide)
+        case let .displaySnapshot(s):
+            body.writeU32(s.displayID)
+            body.writeU8(s.format)
+            body.writeU16(s.width)
+            body.writeU16(s.height)
+            body.writeVarint(UInt32(s.bytes.count))
+            body.writeBytes(s.bytes)
+        case let .textFocus(f):
+            body.writeU8(f.hasText ? 1 : 0)
+            body.writeU32(UInt32(bitPattern: f.fieldX)); body.writeU32(UInt32(bitPattern: f.fieldY))
+            body.writeU16(f.fieldW); body.writeU16(f.fieldH)
+            body.writeU32(UInt32(bitPattern: f.caretX)); body.writeU32(UInt32(bitPattern: f.caretY))
+            body.writeU16(f.caretW); body.writeU16(f.caretH)
+        case let .unlockType(password):
+            unsafe password.withUnsafeBytes { raw in
+                body.writeVarint(UInt32(raw.count))
+                unsafe body.writeBytes(raw)
+            }
+        case let .unlockState(state):
+            body.writeU8(state)
         }
         return body.bytes
     }
@@ -575,9 +879,9 @@ public enum ControlMessage: Equatable, Sendable {
             return .helloOK(ver: ver, caps: caps,
                             geoMode: geoMode, geoWidth: gw, geoHeight: gh, geoScale: gs)
         case 0x03:
-            guard let seq = r.readU32(), let cnt = r.readU16(), cnt >= 1,
-                  let bitmap = unsafe r.readBytes((Int(cnt) + 7) / 8) else { return nil }
-            return unsafe .ack(frameSeq: seq, dgramCnt: cnt, bitmap: [UInt8](bitmap))
+            var bitmap: [UInt8] = []
+            guard let (seq, cnt) = unsafe ControlFrames.decodeAck(buf, bitmap: &bitmap) else { return nil }
+            return .ack(frameSeq: seq, dgramCnt: cnt, bitmap: bitmap)
         case 0x04:
             guard let nonce = r.readU64(), let t = r.readU64() else { return nil }
             return .ping(nonce: nonce, tUS: t)
@@ -591,16 +895,8 @@ public enum ControlMessage: Equatable, Sendable {
             return .scroll(frameSeq: seq, x: x, y: y, width: w, height: h,
                            dx: Int16(bitPattern: dx), dy: Int16(bitPattern: dy))
         case 0x07:
-            // Validate before allocating (INV-6): cnt indices + the digest.
-            guard let seq = r.readU32(), let cnt = r.readU16(),
-                  r.remaining >= Int(cnt) * 2 + 8 else { return nil }
             var skipped: [UInt16] = []
-            skipped.reserveCapacity(Int(cnt))
-            for _ in 0..<cnt {
-                guard let idx = r.readU16() else { return nil }
-                skipped.append(idx)
-            }
-            guard let digest = r.readU64() else { return nil }
+            guard let (seq, digest) = unsafe ControlFrames.decodeScrollAck(buf, skipped: &skipped) else { return nil }
             return .scrollAck(frameSeq: seq, skipped: skipped, digest: digest)
         case 0x08:
             guard let paused = r.readU8(), paused <= 1 else { return nil }
@@ -609,14 +905,8 @@ public enum ControlMessage: Equatable, Sendable {
             guard let seq = r.readU32() else { return nil }
             return .keyframeAck(seq: seq)
         case 0x0A:
-            guard let seq = r.readU32(), let cnt = r.readU16(),
-                  r.remaining >= Int(cnt) * 2 else { return nil }
             var tiles: [UInt16] = []
-            tiles.reserveCapacity(Int(cnt))
-            for _ in 0..<cnt {
-                guard let idx = r.readU16() else { return nil }
-                tiles.append(idx)
-            }
+            guard let seq = unsafe ControlFrames.decodeDeltaNack(buf, tiles: &tiles) else { return nil }
             return .deltaNack(frameSeq: seq, tiles: tiles)
         case 0x0B:
             guard let x = r.readU16(), let y = r.readU16(), let v = r.readU8(), v <= 1 else { return nil }
@@ -624,7 +914,8 @@ public enum ControlMessage: Equatable, Sendable {
         case 0x0C:
             guard let w = r.readU16(), let h = r.readU16(),
                   let hx = r.readU16(), let hy = r.readU16(), let scale = r.readU8(),
-                  w >= 1, h >= 1, w <= 512, h <= 512, scale >= 1, scale <= 4,
+                  w >= 1, h >= 1, Int(w) <= Self.maxCursorDimension, Int(h) <= Self.maxCursorDimension,
+                  scale >= 1, Int(scale) <= Self.maxCursorScale,
                   let bgra = unsafe r.readBytes(Int(w) * Int(h) * 4) else { return nil }
             return unsafe .cursorImage(width: w, height: h, hotspotX: hx, hotspotY: hy,
                                 scale: scale, bgra: [UInt8](bgra))
@@ -695,13 +986,13 @@ public enum ControlMessage: Equatable, Sendable {
         case 0x15:
             guard (1...Self.maxTextInputBytes).contains(r.remaining),
                   let bytes = unsafe r.readBytes(r.remaining),
-                  let text = unsafe String(validating: bytes, as: UTF8.self) else { return nil }
+                  let text = unsafe UTF8Text.string(bytes) else { return nil }
             return .textInput(text: text)
         case 0x16:
             guard let active = r.readU8(), active <= 1,
                   let len = r.readU8(), Int(len) <= Self.maxAgentLabelBytes,
                   let bytes = unsafe r.readBytes(Int(len)),
-                  let label = unsafe String(validating: bytes, as: UTF8.self) else { return nil }
+                  let label = unsafe UTF8Text.string(bytes) else { return nil }
             return .agentState(active: active == 1, label: label)
         case 0x17:
             guard let requestID = r.readU32(), let windowID = r.readU32(),
@@ -716,12 +1007,12 @@ public enum ControlMessage: Equatable, Sendable {
             guard let control = r.readU8(), control <= 1,
                   let len = r.readU8(), Int(len) <= Self.maxAgentReasonBytes,
                   let bytes = unsafe r.readBytes(Int(len)),
-                  let reason = unsafe String(validating: bytes, as: UTF8.self) else { return nil }
+                  let reason = unsafe UTF8Text.string(bytes) else { return nil }
             return .agentScope(control: control == 1, reason: reason)
         case 0x1A:
             guard (1...Self.maxViewerNameBytes).contains(r.remaining),
                   let bytes = unsafe r.readBytes(r.remaining),
-                  let name = unsafe String(validating: bytes, as: UTF8.self) else { return nil }
+                  let name = unsafe UTF8Text.string(bytes) else { return nil }
             return .viewerInfo(name: name)
         case 0x1B:
             guard let region = r.readU8(), let generation = r.readU32() else { return nil }
@@ -735,6 +1026,84 @@ public enum ControlMessage: Equatable, Sendable {
         case 0x1E:
             guard let reason = r.readU8() else { return nil }
             return .viewerBye(reason: reason)
+        case 0x1F:
+            guard let w = r.readU16(), let h = r.readU16() else { return nil }
+            return .hostDisplay(width: w, height: h)
+        case 0x20:
+            guard let bitrateBPS = r.readU32(), let frameDuration = r.readU8(),
+                  let fecMode = r.readU8(), r.readU16() != nil else { return nil }
+            return .audioConfig(bitrateBPS: bitrateBPS, frameDuration: frameDuration, fecMode: fecMode)
+        case 0x21:
+            guard let gen = r.readU16(),
+                  let loss = r.readU16(), loss <= 1_000,
+                  let unrec = r.readU16(), unrec <= 1_000,
+                  let jitter = r.readU32(), let delay = r.readU32() else { return nil }
+            return .audioFeedback(generation: gen, lossPermille: loss, unrecoveredPermille: unrec,
+                                  jitterUS: jitter, playoutDelayUS: delay)
+        case 0x60:
+            // Every screen is ≥ 26 bytes: bound the reservation by the body.
+            guard let count = r.readU8(), Int(count) <= r.remaining / 26 else { return nil }
+            var displays: [WireDisplay] = []
+            displays.reserveCapacity(Int(count))
+            for _ in 0..<count {
+                guard let id = r.readU32(),
+                      let nameLen = r.readVarint(), let name = unsafe r.readBytes(Int(nameLen)),
+                      let x = r.readU32(), let y = r.readU32(),
+                      let w = r.readU16(), let h = r.readU16(),
+                      let ppp = r.readU16(), let rot = r.readU16(),
+                      let flags = r.readU8(), let fmt = r.readU8(), fmt <= 2,
+                      let tw = r.readU16(), let th = r.readU16(),
+                      let thumbLen = r.readVarint(), let thumb = unsafe r.readBytes(Int(thumbLen))
+                else { return nil }
+                unsafe displays.append(WireDisplay(
+                    displayID: id, name: String(decoding: name, as: UTF8.self),
+                    x: Int32(bitPattern: x), y: Int32(bitPattern: y), width: w, height: h,
+                    pixelsPerPoint100: ppp, rotation: rot,
+                    isMain: flags & 1 != 0, isShown: flags & 2 != 0,
+                    thumbFormat: fmt, thumbWidth: tw, thumbHeight: th, thumb: [UInt8](thumb)))
+            }
+            return .displayList(displays: displays)
+        case 0x61:
+            guard let id = r.readU32(), let place = r.readU8(), place <= 1,
+                  let x = r.readU32(), let y = r.readU32() else { return nil }
+            return .displaySelect(displayID: id, placePointer: place == 1,
+                                  pointerX: Int32(bitPattern: x), pointerY: Int32(bitPattern: y))
+        case 0x62:
+            guard let req = r.readU32(), let raw = r.readU8(), let status = WireDisplaySelection.Status(rawValue: raw),
+                  status != .connectionLost, let id = r.readU32(),
+                  let x = r.readU32(), let y = r.readU32(), let w = r.readU16(), let h = r.readU16(),
+                  let pw = r.readU16(), let ph = r.readU16(), let placed = r.readU8(), placed <= 1,
+                  let px = r.readU32(), let py = r.readU32() else { return nil }
+            return .displaySelected(WireDisplaySelection(
+                requestedID: req, status: status, displayID: id, x: Int32(bitPattern: x), y: Int32(bitPattern: y),
+                width: w, height: h, pictureWidth: pw, pictureHeight: ph, pointerPlaced: placed == 1,
+                pointerX: Int32(bitPattern: px), pointerY: Int32(bitPattern: py)))
+        case 0x64:
+            guard let flag = r.readU8(), flag <= 1,
+                  let fx = r.readU32(), let fy = r.readU32(), let fw = r.readU16(), let fh = r.readU16(),
+                  let cx = r.readU32(), let cy = r.readU32(), let cw = r.readU16(), let ch = r.readU16()
+            else { return nil }
+            return .textFocus(WireTextFocus(
+                hasText: flag == 1, fieldX: Int32(bitPattern: fx), fieldY: Int32(bitPattern: fy),
+                fieldW: fw, fieldH: fh, caretX: Int32(bitPattern: cx), caretY: Int32(bitPattern: cy),
+                caretW: cw, caretH: ch))
+        case 0x65:
+            guard let side = r.readU16() else { return nil }
+            return .displaySnapshotRequest(maxSide: side)
+        case 0x66:
+            guard let id = r.readU32(), let fmt = r.readU8(), let w = r.readU16(), let h = r.readU16(),
+                  let len = r.readVarint(), Int(len) <= r.remaining, let bytes = unsafe r.readBytes(Int(len))
+            else { return nil }
+            return unsafe .displaySnapshot(WireDisplaySnapshot(
+                displayID: id, format: fmt, width: w, height: h, bytes: [UInt8](bytes)))
+        case 0x67:
+            guard let len = r.readVarint(), len > 0, Int(len) <= UnlockState.maxPasswordBytes,
+                  Int(len) <= r.remaining, let bytes = unsafe r.readBytes(Int(len))
+            else { return nil }
+            return unsafe .unlockType(password: SecretBytes(copying: bytes))
+        case 0x68:
+            guard let state = r.readU8() else { return nil }
+            return .unlockState(state: state)
         default:
             return nil
         }
@@ -743,7 +1112,11 @@ public enum ControlMessage: Equatable, Sendable {
     /// Known TLV types. Everything beyond is skipped by the deframer
     /// using its declared length.
     public static func isKnownType(_ t: UInt8) -> Bool {
-        (0x01...0x1E).contains(t)
+        (0x01...0x21).contains(t) || (0x60...0x62).contains(t) || (0x64...0x68).contains(t)
+    }
+
+    public static func isSensitiveType(_ t: UInt8) -> Bool {
+        t == 0x67
     }
 }
 
@@ -756,6 +1129,13 @@ extension ControlMessage: TLVMessage {
     /// less: an exactly-1 MiB clipboard would be one byte over the bound
     /// and tear the session down.
     public static let maxClipboardBytes = Int(maxBodyLength) - 1
+    /// CURSOR_IMAGE (0x0C) bounds (§3.5): width/height 1–512 px, scale 1–4,
+    /// and 9-byte header + BGRA payload within `maxBodyLength` (a 512×512
+    /// bitmap is 1 MiB + 9 B and would exceed `maxBodyLength`).
+    public static let maxCursorDimension = 512
+    public static let maxCursorScale = 4
+    public static let cursorImageHeaderBytes = 9
+    public static let maxCursorImageBytes = Int(maxBodyLength) - cursorImageHeaderBytes
 }
 
 /// Incremental TLV deframer for the reliable control stream (shared framing

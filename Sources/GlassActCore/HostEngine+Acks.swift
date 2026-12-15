@@ -231,7 +231,12 @@ extension HostEngine {
         // SCROLL is emitted, in-flight slots for tiles inside its rect are
         // cleared (the viewer will LWW-block those records), so their late
         // ACKs land here and are correctly ignored.
-        guard ledger.commit(idx, seq: batches[batchIndex].frameSeq, hash: tileEntry.hash) else { return }
+        guard ledger.commit(idx, seq: batches[batchIndex].frameSeq, hash: tileEntry.hash,
+                            lossy: tileEntry.lossy) else { return }
+        if tileEntry.lossy {
+            traceTile(idx, "host commitAck(lossy) seq=\(batches[batchIndex].frameSeq) hash=\(String(tileEntry.hash, radix: 16))")
+            return
+        }
         noteExactCopyConfirmed(idx, seq: batches[batchIndex].frameSeq)
         traceTile(idx, "host commitAck seq=\(batches[batchIndex].frameSeq) hash=\(String(tileEntry.hash, radix: 16))")
         // The viewer verifiably applied these pixels — promote them into

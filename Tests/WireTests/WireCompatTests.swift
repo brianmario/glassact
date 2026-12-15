@@ -40,6 +40,19 @@ import GlassActWire
         "1c1040420f000000000080841e0000000000",
         "1d0101",
         "1e0101",
+        "1f040014400b",
+        "20080071020001000000",
+        "210e030032000500a00f0000e02e0000",
+        // display choice, text focus, overview snapshots & remote unlock, as Duo Desktop's builds send them
+        // (github.com/Stratechery/duo-desktop); 0x63 remains reserved (Glass Act uses 0x1D HOST_NOTICE)
+        "602401010000000653747564696fffffffff00000000000aa005c80000000301020001000107",
+        "610d0300000001f6ffffff14000000",
+        "622203000000000300000080f8ffff0000000080073804000f700801f6ffffff14000000",
+        "64190194f8ffff7600000090028001df0000008200000001000d00",
+        "6502e001",
+        "660e0300000001e0010e010452494646",
+        "6703027077",
+        "680100",
     ]
     static let video = [
         "01120102000000000000000005d0020103010203",
@@ -64,7 +77,8 @@ import GlassActWire
 
     @Test func everyTypeIsPinned() {
         #expect(WireCompatSamples.control.count == Self.control.count)
-        #expect(Set(Self.control.map { Self.bytes($0)[0] }) == Set(UInt8(0x01)...UInt8(0x1E)),
+        #expect(Set(Self.control.map { Self.bytes($0)[0] })
+                == Set(UInt8(0x01)...UInt8(0x21)).union(0x60...0x62).union(0x64...0x68),
                 "a control type without a fixture; add one")
         #expect(WireCompatSamples.video.count == Self.video.count)
     }
@@ -95,6 +109,73 @@ import GlassActWire
         }
         #expect(SignInRequest.parse(Self.bytes(Self.signInRequest)) == WireCompatSamples.signInRequest)
         #expect(SignInResponse.parse(Self.bytes(Self.signInResponse)) == WireCompatSamples.signInResponse)
+    }
+
+    /// Every caps bit keeps its value (§3.8): a released peer reads a bit by its number. Bit 7,
+    /// `videoAV1GlassAct`, is new in this release: released peers never send it (it was
+    /// `videoOverlay` only before wire version 4) and ignore it; its pairings are AV1PairingTests'.
+    @Test func capsBitsArePinned() {
+        #expect(WireCaps.videoHEVC == 1 << 0)
+        #expect(WireCaps.videoAV1 == 1 << 1)
+        #expect(WireCaps.deliveryReports == 1 << 2)
+        #expect(WireCaps.smoothnessPreference == 1 << 3)
+        #expect(WireCaps.cursor == 1 << 4)
+        #expect(WireCaps.geometryFinal == 1 << 5)
+        #expect(WireCaps.windowList == 1 << 6)
+        #expect(WireCaps.videoAV1GlassAct == 1 << 7)
+        #expect(WireCaps.videoReducedFrames == 1 << 8)
+        #expect(WireCaps.logUpload == 1 << 9)
+        #expect(WireCaps.virtualDisplay == 1 << 10)
+        #expect(WireCaps.agentControl == 1 << 11)
+        #expect(WireCaps.hostDisplaySize == 1 << 12)
+        #expect(WireCaps.lossyTiles == 1 << 13)
+        #expect(WireCaps.highRefresh == 1 << 14)
+        #expect(WireCaps.systemAudio == 1 << 15)
+        #expect(WireCaps.audioOpus == 1 << 16)
+        #expect(WireCaps.colorP3 == 1 << 17)
+        #expect(WireCaps.color10Bit == 1 << 18)
+        #expect(WireCaps.colorHDR == 1 << 19)
+        #expect(WireCaps.audioOpus51 == 1 << 20)
+        #expect(WireCaps.audioOpus71 == 1 << 21)
+        #expect(WireCaps.audioEnhanced == 1 << 22)
+        #expect(WireCaps.videoAV1_10Bit == 1 << 23)
+        #expect(WireCaps.audioRedundancy == 1 << 24)
+        #expect(WireCaps.webpl10 == 1 << 25)
+        #expect(WireCaps.videoMultiRegion == 1 << 26)
+        #expect(WireCaps.displayList == 1 << 31) // Duo Desktop's, as its builds send it
+        #expect(PixelFormat.bgra8sRGB == 1)
+        #expect(PixelFormat.rgb10a2 == 2)
+        // the released fixtures' caps are made of known bits only, and none of them is bit 7, 8, 13, 23, 24, 25 or 26
+        #expect(0x0E71 & WireCaps.videoAV1GlassAct == 0 && 0x0011 & WireCaps.videoAV1GlassAct == 0)
+        #expect(0x0E71 & WireCaps.videoReducedFrames == 0 && 0x0011 & WireCaps.videoReducedFrames == 0)
+        #expect(0x0E71 & WireCaps.lossyTiles == 0 && 0x0011 & WireCaps.lossyTiles == 0)
+        #expect(0x0E71 & WireCaps.videoAV1_10Bit == 0 && 0x0011 & WireCaps.videoAV1_10Bit == 0)
+        #expect(0x0E71 & WireCaps.audioRedundancy == 0 && 0x0011 & WireCaps.audioRedundancy == 0)
+        #expect(0x0E71 & WireCaps.webpl10 == 0 && 0x0011 & WireCaps.webpl10 == 0)
+        #expect(0x0E71 & WireCaps.videoMultiRegion == 0 && 0x0011 & WireCaps.videoMultiRegion == 0)
+        // Transient lossy VP8 (`0x0C`) is never valid inside DELTA or CACHE (INV-3, INV-8);
+        // lossless 10-bit bit-split VP8L (`0x0D`) is valid both top-level and inside DELTA / CACHE.
+        #expect(Opcode.webp == 0x0C)
+        #expect(!InnerOpcode.isValid(Opcode.webp))
+        #expect(Opcode.webpl10 == 0x0D)
+        #expect(InnerOpcode.isValid(Opcode.webpl10))
+        #expect(KeyframeCodec.webpl10Striped == 4)
+        #expect(KeyframeCodec.webpLossy10Striped == 5)
+        // AV1 stays codec 3 under both AV1 bits; a codec's own bit is unchanged
+        #expect(WireCaps.bit(forVideoCodec: VideoCodec.av1) == WireCaps.videoAV1)
+        #expect(WireCaps.viewerBits(forVideoCodec: VideoCodec.av1, glassActAV1: true)
+                == WireCaps.videoAV1 | WireCaps.videoAV1GlassAct)
+        #expect(WireCaps.viewerBits(forVideoCodec: VideoCodec.av1, glassActAV1: false) == WireCaps.videoAV1)
+        #expect(WireCaps.viewerBits(forVideoCodec: VideoCodec.hevc, glassActAV1: true) == WireCaps.videoHEVC)
+    }
+
+    /// A HELLO_OK carrying the new bit parses as any caps do (a u32, unknown bits kept).
+    @Test func aHelloOKWithTheNewBitParses() {
+        let message = ControlMessage.helloOK(ver: 4, caps: 0x0011 | WireCaps.videoAV1GlassAct, geoMode: 0,
+                                             geoWidth: 0, geoHeight: 0, geoScale: 0)
+        var d = ControlDeframer()
+        d.append(message.encoded())
+        #expect(d.next() == .message(message))
     }
 
     /// A newer peer's message types are skipped, and the stream carries on.

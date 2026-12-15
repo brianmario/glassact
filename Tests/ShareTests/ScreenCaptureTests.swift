@@ -1,5 +1,6 @@
 import Testing
 import GlassActShare
+import GlassActWire
 
 /// The capture lifecycle (§4.1) over a scripted backend: starts, restarts,
 /// the system stopping a stream, and recovery's pacing.
@@ -42,15 +43,21 @@ import GlassActShare
     // MARK: - The system stopping a stream
 
     @Test func aSystemStopRecoversAtTheSameSettings() async {
-        let rig = await Rig().started()
+        let rig = Rig()
+        var capturingTransitions: [Bool] = []
+        rig.capture.onCapturingChanged = { capturingTransitions.append($0) }
+        _ = await rig.started()
+        #expect(capturingTransitions == [true])
         rig.backend.streams[0].systemStops(.system("display asleep"))
         await rig.settle()
+        #expect(capturingTransitions == [true, false, true])
         #expect(rig.events == ["started 200×100", "recovered 1 display 1 1"])
         #expect(rig.sleeper.waits.isEmpty, "the first attempt doesn't wait")
         #expect(rig.backend.running.map(\.index) == [1])
         #expect(rig.backend.streams[1].settings == CaptureSettings(width: 200, height: 100))
         #expect(rig.capture.isCapturing)
         await rig.finish()
+        #expect(capturingTransitions == [true, false, true, false])
     }
 
     @Test func theMenuBarStopIsReportedNotRecovered() async {
@@ -203,6 +210,50 @@ import GlassActShare
 
     // MARK: - Restarts
 
+    @Test func systemAudioStartsOffAndFollowsOnlyTheAdoptedStream() async {
+        let rig = await Rig().started()
+        #expect(!rig.backend.streams[0].settings.capturesAudio)
+        rig.capture.setSystemAudio(true)
+        rig.capture.setSystemAudio(true)
+        #expect(rig.backend.streams[0].applied.map(\.capturesAudio) == [true])
+        rig.capture.restart(filter: "display 1", width: 200, height: 100)
+        await rig.settle()
+        #expect(!rig.backend.streams[1].settings.capturesAudio)
+        #expect(rig.backend.streams[1].applied.last?.capturesAudio == true)
+        rig.backend.streams[1].systemStops(.system("display asleep"))
+        await rig.settle()
+        #expect(!rig.backend.streams[2].settings.capturesAudio)
+        #expect(rig.backend.streams[2].applied.last?.capturesAudio == true)
+        rig.capture.setSystemAudio(false)
+        rig.capture.restart(filter: "display 1", width: 100, height: 50)
+        rig.capture.setSystemAudio(true)
+        rig.capture.setSystemAudio(false)
+        await rig.settle()
+        #expect(!rig.backend.streams[3].settings.capturesAudio)
+        #expect(rig.backend.streams[3].applied.allSatisfy { !$0.capturesAudio })
+        await rig.finish()
+    }
+
+    @Test func highRefreshSurvivesPauseResizeAndRecovery() async {
+        let rig = await Rig().started()
+        rig.capture.setFrameRate(120)
+        rig.capture.setFrameRate(120)
+        rig.capture.setFrameRate(1)
+        #expect(rig.backend.streams[0].applied.map(\.framesPerSecond) == [120, 1])
+        rig.capture.restart(filter: "window 7", width: 100, height: 50, framesPerSecond: 1)
+        rig.capture.setFrameRate(120) // resume before the replacement starts
+        await rig.settle()
+        #expect(rig.backend.streams[1].settings.framesPerSecond == 1)
+        #expect(rig.backend.streams[1].applied.last?.framesPerSecond == 120)
+        rig.backend.streams[1].systemStops(.system("display asleep"))
+        await rig.settle()
+        #expect(rig.backend.running.map { $0.settings.framesPerSecond } == [120])
+        rig.capture.restart(filter: "display 1", width: 200, height: 100, framesPerSecond: 120)
+        await rig.settle()
+        #expect(rig.backend.running.map { $0.settings.framesPerSecond } == [120])
+        await rig.finish()
+    }
+
     /// The old stream stops before the new one starts; the pointer setting
     /// carries over and the frame rate goes back to 60.
     @Test func aRestartReplacesTheStream() async {
@@ -273,6 +324,94 @@ import GlassActShare
         #expect(!rig.capture.restart(filter: "display 1", width: 100, height: 50))
         await rig.settle()
         #expect(rig.backend.streams.count == 1)
+        await rig.finish()
+    }
+
+    /// `setShowsCursor(false)` arriving mid-restart (while `stream == nil`, e.g.
+    /// when a Viewer negotiates cursor metadata during an initial Client
+    /// Resolution resize) must not be dropped: `adopt` applies it as soon as
+    /// the new stream starts, and later restarts preserve it.
+    @Test func setShowsCursorDuringRestartAppliesOnceAdopted() async {
+        let rig = await Rig().started()
+        rig.backend.holdStarts = true
+        rig.capture.restart(filter: "display 1", width: 100, height: 50)
+        await rig.settle()
+        #expect(!rig.capture.isCapturing, "mid-restart")
+        rig.capture.setShowsCursor(false)
+        rig.backend.releaseStarts()
+        await rig.settle()
+        #expect(rig.capture.isCapturing)
+        #expect(rig.backend.streams[1].applied.last
+                == CaptureSettings(width: 100, height: 50, showsCursor: false))
+
+        rig.backend.holdStarts = false
+        rig.capture.restart(filter: "display 1", width: 120, height: 60)
+        await rig.settle()
+        #expect(rig.backend.streams[2].settings
+                == CaptureSettings(width: 120, height: 60, showsCursor: false))
+        await rig.finish()
+    }
+
+    /// `setShowsCursor(false)` arriving while the initial `start()` is still in
+    /// flight is applied once the stream is adopted.
+    @Test func setShowsCursorDuringInitialStartAppliesOnceAdopted() async {
+        let rig = Rig()
+        rig.backend.holdStarts = true
+        rig.capture.start(filter: "display 1", settings: CaptureSettings(width: 200, height: 100))
+        await rig.settle()
+        #expect(!rig.capture.isCapturing)
+        rig.capture.setShowsCursor(false)
+        rig.backend.releaseStarts()
+        await rig.settle()
+        #expect(rig.capture.isCapturing)
+        let s = rig.backend.streams[0]
+        #expect((s.applied.last ?? s.settings).showsCursor == false)
+        await rig.finish()
+    }
+
+    /// `setShowsCursor(false)` arriving while recovery is rebuilding a lost
+    /// stream (`stream == nil`) carries into the recovered stream.
+    @Test func setShowsCursorDuringRecoveryAppliesToRecoveredStream() async {
+        let rig = await Rig().started()
+        rig.backend.holdStarts = true
+        rig.backend.streams[0].systemStops(.system("display sleep"))
+        await rig.settle()
+        #expect(!rig.capture.isCapturing)
+        rig.capture.setShowsCursor(false)
+        rig.backend.releaseStarts()
+        await rig.settle()
+        #expect(rig.capture.isCapturing)
+        let recovered = rig.backend.streams[1]
+        #expect((recovered.applied.last ?? recovered.settings).showsCursor == false)
+        await rig.finish()
+    }
+
+    @Test func restartStepsDownColorModeOnStartFailureAndPreservesAcrossRecovery() async {
+        let rig = await Rig().started()
+        var fallbacks: [ColorMode] = []
+        rig.capture.onColorModeFallback = { fallbacks.append($0) }
+
+        // First two starts fail (p3HDR10, p3_10), third (p3_8) succeeds:
+        // callback must fire once after adoption with the final working mode.
+        rig.backend.failStarts = 2
+        #expect(rig.capture.restart(filter: "display 1", width: 200, height: 100, colorMode: .p3HDR10))
+        await rig.settle()
+        #expect(fallbacks == [.p3_8])
+        #expect(rig.capture.isCapturing)
+        #expect(rig.backend.running.map { $0.settings.colorMode } == [.p3_8])
+
+        // System stop preserves the adopted colorMode across recovery.
+        rig.backend.running[0].systemStops(.system("display sleep"))
+        await rig.settle()
+        #expect(rig.backend.running.map { $0.settings.colorMode } == [.p3_8])
+
+        // Stepping all the way down from p3HDR10 -> p3_10 -> p3_8 -> sRGB8.
+        fallbacks.removeAll()
+        rig.backend.failStarts = 3
+        #expect(rig.capture.restart(filter: "display 1", width: 200, height: 100, colorMode: .p3HDR10))
+        await rig.settle()
+        #expect(fallbacks == [.sRGB8])
+        #expect(rig.backend.running.map { $0.settings.colorMode } == [.sRGB8])
         await rig.finish()
     }
 

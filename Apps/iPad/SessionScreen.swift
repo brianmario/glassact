@@ -10,17 +10,23 @@ struct SessionScreen: View {
     @Bindable var model: SessionModel
     let controller: ViewerController
     let grid: TileGrid
-    @State private var canvas = CanvasHandle()
+    @State private var canvas = GlassActShareViewHandle()
     @State private var controlsShown = true
     @State private var hideWork: DispatchWorkItem?
     @State private var showingInfo = false
+    @State private var showingDisplays = false
     @Namespace private var glass
 
     var body: some View {
         ZStack(alignment: .top) {
             Color.black.ignoresSafeArea()
-            CanvasRepresentable(model: model, controller: controller, grid: grid,
-                                generation: model.gridGeneration, handle: canvas)
+            GlassActShareView(
+                controller: controller,
+                grid: grid,
+                gridGeneration: model.gridGeneration,
+                handle: canvas,
+                onSizeSettled: { [weak model] size in model?.viewportSettled(size) }
+            )
                 .ignoresSafeArea()
                 .accessibilityLabel("Screen of \(model.sessionName)")
                 // The Mac's screen is pixels, not elements: with VoiceOver on,
@@ -38,17 +44,38 @@ struct SessionScreen: View {
                     .frame(maxHeight: .infinity)
                     .transition(.opacity)
             }
-            controls
-                .padding(.top, 10)
+            VStack(spacing: 10) {
+                controls
+                if model.unlockState.canShowUnlockBanner && model.hostNotice == nil {
+                    unlockBanner
+                        .transition(.opacity.combined(with: .move(edge: .top)))
+                }
+            }
+            .padding(.top, 10)
         }
         .statusBarHidden()
         .persistentSystemOverlays(.hidden)
+        .sheet(isPresented: $model.showingUnlockSheet) {
+            IPadUnlockSheet(model: model)
+        }
+        .onChange(of: model.showingUnlockSheet) { _, open in
+            if open { canvas.releaseHeldInput() }
+            scheduleHide()
+        }
+        .onChange(of: showingDisplays) { _, open in
+            if open {
+                canvas.releaseHeldInput()
+                model.requestDisplaySnapshots()
+            }
+            scheduleHide()
+        }
         .focusedSceneValue(\.sessionActions, SessionActions(
-            showKeyboard: { canvas.view?.keyboard.becomeFirstResponder() },
-            actualSize: { canvas.view?.resetZoom() },
+            showKeyboard: { canvas.showKeyboardManually() },
+            actualSize: { canvas.resetZoom() },
             showInfo: { controlsShown = true; showingInfo = true }))
         .animation(.smooth(duration: 0.35), value: controlsShown)
         .animation(.smooth, value: model.hostNotice)
+        .animation(.smooth(duration: 0.25), value: model.unlockState.canShowUnlockBanner)
         .onAppear { scheduleHide() }
     }
 
@@ -59,16 +86,17 @@ struct SessionScreen: View {
             if controlsShown {
                 HStack(spacing: 6) {
                     Button("Keyboard", systemImage: "keyboard") {
-                        canvas.view?.keyboard.becomeFirstResponder()
+                        canvas.showKeyboardManually()
                         scheduleHide()
                     }
                     PasteToMac { text in model.sendClipboard(text) }
                         .frame(width: 44, height: 44)
                         .help("Paste to Mac: copies this iPad’s clipboard to the Mac, ready for ⌘V")
                     Button("Actual Size", systemImage: "arrow.down.right.and.arrow.up.left") {
-                        canvas.view?.resetZoom()
+                        canvas.resetZoom()
                         scheduleHide()
                     }
+                    if model.displayPicker.isVisible { displays }
                     Button("Connection", systemImage: "antenna.radiowaves.left.and.right") {
                         showingInfo.toggle()
                         scheduleHide()
@@ -108,6 +136,78 @@ struct SessionScreen: View {
         }
     }
 
+    /// Display choice (§4.10): spatial Display Overview popover with live snapshots (0x65/0x66).
+    private var displays: some View {
+        Button("Displays", systemImage: "display.2") {
+            showingDisplays.toggle()
+            scheduleHide()
+        }
+        .popover(isPresented: $showingDisplays) {
+            IPadDisplayOverviewPopover(
+                model: model,
+                onPick: { id in
+                    model.selectDisplay(id)
+                    showingDisplays = false
+                    scheduleHide()
+                },
+                onRefresh: { model.requestDisplaySnapshots() }
+            )
+        }
+        .help("Choose which of the Mac’s displays to show")
+    }
+
+    /// Compact interactive Remote Unlock pill (§4.10) shown near the top while the host Mac is
+    /// locked and eligible for `UNLOCK_TYPE`, well clear of the centered Lock Screen field.
+    private var unlockBanner: some View {
+        HStack(spacing: 12) {
+            Image(systemName: "lock.fill")
+                .font(.callout.weight(.semibold))
+                .foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("This Mac is locked")
+                    .font(.subheadline.weight(.semibold))
+                if !model.showingUnlockSheet, let feedback = model.unlockState.feedback {
+                    Text(feedback.text)
+                        .font(.caption)
+                        .foregroundStyle(feedback.isError ? AnyShapeStyle(.orange) : AnyShapeStyle(.secondary))
+                        .lineLimit(2)
+                }
+            }
+            if model.isUnlockBusy {
+                ProgressView()
+                    .controlSize(.small)
+                    .padding(.horizontal, 6)
+            } else if model.hasSavedUnlockPassword {
+                Button {
+                    canvas.releaseHeldInput()
+                    model.unlockWithSavedPassword()
+                } label: {
+                    Label("Unlock", systemImage: model.unlockBiometry.symbolName)
+                        .font(.subheadline.weight(.semibold))
+                }
+                .buttonStyle(.glassProminent)
+                Button("Password…", systemImage: "key.fill") {
+                    model.showingUnlockSheet = true
+                }
+                .labelStyle(.iconOnly)
+                .buttonStyle(.glass)
+                .accessibilityLabel("Enter password or manage saved unlock password")
+            } else {
+                Button {
+                    model.showingUnlockSheet = true
+                } label: {
+                    Label("Unlock…", systemImage: "lock.open.fill")
+                        .font(.subheadline.weight(.semibold))
+                }
+                .buttonStyle(.glassProminent)
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .glassEffect(.regular.interactive(), in: .capsule)
+        .padding(.horizontal, 16)
+    }
+
     private var info: some View {
         VStack(alignment: .leading, spacing: 10) {
             Label(model.sessionName, systemImage: "desktopcomputer").font(.headline)
@@ -134,7 +234,11 @@ struct SessionScreen: View {
         hideWork?.cancel()
         guard !Self.keepControls else { return }
         let work = DispatchWorkItem {
-            MainActor.assumeIsolated { if !showingInfo { controlsShown = false } }
+            MainActor.assumeIsolated {
+                if !showingInfo && !showingDisplays && !model.showingUnlockSheet {
+                    controlsShown = false
+                }
+            }
         }
         hideWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 5, execute: work)
@@ -151,45 +255,6 @@ struct SessionActions {
 
 extension FocusedValues {
     @Entry var sessionActions: SessionActions?
-}
-
-/// The canvas view, for SwiftUI buttons that act on it.
-@MainActor final class CanvasHandle {
-    weak var view: CanvasView?
-}
-
-struct CanvasRepresentable: UIViewRepresentable {
-    let model: SessionModel
-    let controller: ViewerController
-    let grid: TileGrid
-    let generation: Int
-    let handle: CanvasHandle
-
-    final class Coordinator {
-        var generation = 0
-    }
-
-    func makeCoordinator() -> Coordinator { Coordinator() }
-
-    func makeUIView(context: Context) -> CanvasView {
-        let view = CanvasView(controller: controller, grid: grid)
-        view.onSizeSettled = { [weak model] size in model?.viewportSettled(size) }
-        context.coordinator.generation = generation
-        handle.view = view
-        view.startPresenting()
-        return view
-    }
-
-    func updateUIView(_ view: CanvasView, context: Context) {
-        guard context.coordinator.generation != generation else { return }
-        context.coordinator.generation = generation
-        view.reconfigure(grid: grid)
-    }
-
-    static func dismantleUIView(_ view: CanvasView, coordinator: Coordinator) {
-        view.releaseHeldKeys()
-        view.stopPresenting()
-    }
 }
 
 /// Paste to Mac: this iPad's clipboard text, sent to the Mac's clipboard

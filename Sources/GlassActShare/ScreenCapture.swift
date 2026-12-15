@@ -1,5 +1,6 @@
 public import CoreGraphics
 import Foundation
+public import GlassActWire
 
 /// The capture lifecycle (§4.1): starting a stream, rebuilding it at a new
 /// size or of new content, and keeping it alive when the system takes it
@@ -46,6 +47,12 @@ public final class ScreenCapture<Backend: CaptureBackend>: @unchecked Sendable {
     public var onStatus: (String) -> Void = { _ in }
     /// Main thread.
     public var onEvent: (Event) -> Void = { _ in }
+    /// Main thread: fires whenever `isCapturing` transitions between `true` and
+    /// `false` (stream adopted, restarted, stopped, stalled, or taken away by the system).
+    public var onCapturingChanged: (Bool) -> Void = { _ in }
+    /// Main thread: fires when a color-mode stream fails to start and capture
+    /// steps down to a lower fallback mode (`p3HDR10 → p3_10 → p3_8 → sRGB8`).
+    public var onColorModeFallback: ((ColorMode) -> Void)?
     /// What recovery captures; asked on every attempt (main thread).
     public var target: () -> CaptureTarget = { .display(CGMainDisplayID()) }
 
@@ -63,7 +70,12 @@ public final class ScreenCapture<Backend: CaptureBackend>: @unchecked Sendable {
     private let sleep: @Sendable (Double) async -> Void
     /// What streams are built with; recovery reuses it.
     private var settings: CaptureSettings?
-    private var stream: Backend.Stream?
+    private var stream: Backend.Stream? {
+        didSet {
+            let now = stream != nil
+            if now != (oldValue != nil) { onCapturingChanged(now) }
+        }
+    }
     /// Which stream `stream` is, for telling a stop report from a
     /// superseded one.
     private var streamToken = 0
@@ -98,19 +110,21 @@ public final class ScreenCapture<Backend: CaptureBackend>: @unchecked Sendable {
         let boxed = Unchecked(filter)
         Task { @MainActor in
             do {
-                let (stream, token) = try self.makeStream(boxed.value, settings)
+                let initial = self.settings ?? settings
+                let (stream, token) = try self.makeStream(boxed.value, initial)
                 try await stream.start()
                 guard generation == self.generation, self.isActive else {
                     await stream.stop() // stopped or restarted meanwhile
                     return
                 }
-                self.adopt(stream, token)
+                self.adopt(stream, token, appliedSettings: initial)
                 if self.activity == nil {
                     self.activity = ProcessInfo.processInfo.beginActivity(
                         options: [.userInitiated, .latencyCritical], reason: "glassact capture active")
                 }
-                self.onStatus("capturing \(settings.width)×\(settings.height)")
-                self.onEvent(.started(settings))
+                let active = self.settings ?? initial
+                self.onStatus("capturing \(active.width)×\(active.height)")
+                self.onEvent(.started(active))
             } catch {
                 guard generation == self.generation else { return }
                 self.isActive = false
@@ -121,8 +135,8 @@ public final class ScreenCapture<Backend: CaptureBackend>: @unchecked Sendable {
     }
 
     /// Main thread. Rebuild the stream of `filter` at a new output size,
-    /// keeping whether the pointer is drawn in. The frame rate goes back to
-    /// 60. False, with nothing changed but the old stream stopped, if the
+    /// keeping whether the pointer is drawn in. The caller supplies the
+    /// current session rate. False, with nothing changed but the old stream stopped, if the
     /// stream couldn't be made.
     ///
     /// The old stream is fully stopped before the new one starts, and a
@@ -131,14 +145,18 @@ public final class ScreenCapture<Backend: CaptureBackend>: @unchecked Sendable {
     /// leaving it capturing untracked. If the new one fails to start,
     /// recovery takes over.
     @discardableResult
-    public func restart(filter: Backend.Filter, width: Int, height: Int) -> Bool {
+    public func restart(filter: Backend.Filter, width: Int, height: Int, framesPerSecond: Int = 60,
+                        colorMode: ColorMode? = nil) -> Bool {
         guard isActive else { return false }
         generation += 1
         let generation = generation
         let old = stream
         stream = nil
-        let settings = CaptureSettings(width: width, height: height,
-                                       showsCursor: self.settings?.showsCursor ?? true)
+        let targetColor = colorMode ?? self.settings?.colorMode ?? .sRGB8
+        var settings = CaptureSettings(width: width, height: height, framesPerSecond: framesPerSecond,
+                                       showsCursor: self.settings?.showsCursor ?? true,
+                                       colorMode: targetColor)
+        settings.capturesAudio = self.settings?.capturesAudio ?? false
         let made: (stream: Backend.Stream, token: Int)
         do {
             made = try makeStream(filter, settings)
@@ -148,22 +166,48 @@ public final class ScreenCapture<Backend: CaptureBackend>: @unchecked Sendable {
             return false
         }
         self.settings = settings
+        let boxedFilter = Unchecked(filter)
         Task { @MainActor in
             await old?.stop()
             guard generation == self.generation, self.isActive else { return }
-            do {
-                try await made.stream.start()
-            } catch {
-                guard generation == self.generation, self.isActive else { return }
-                self.onStatus("capture restart failed: \(error.localizedDescription) — recovering")
-                self.recover(attempt: 2)
-                return
+            var currentStream = made.stream
+            var currentToken = made.token
+            var currentSettings = settings
+            while true {
+                do {
+                    try await currentStream.start()
+                    break
+                } catch {
+                    guard generation == self.generation, self.isActive else { return }
+                    if let lower = currentSettings.colorMode.fallback {
+                        self.onStatus("capture failed in \(currentSettings.colorMode) (\(error.localizedDescription)) — falling back to \(lower)")
+                        currentSettings.colorMode = lower
+                        self.settings = currentSettings
+                        do {
+                            let next = try self.makeStream(boxedFilter.value, currentSettings)
+                            currentStream = next.stream
+                            currentToken = next.token
+                            continue
+                        } catch {
+                            // fall through to generic recovery
+                        }
+                    }
+                    if currentSettings.colorMode != settings.colorMode {
+                        self.onColorModeFallback?(currentSettings.colorMode)
+                    }
+                    self.onStatus("capture restart failed: \(error.localizedDescription) — recovering")
+                    self.recover(attempt: 2)
+                    return
+                }
             }
             guard generation == self.generation, self.isActive else {
-                await made.stream.stop()
+                await currentStream.stop()
                 return
             }
-            self.adopt(made.stream, made.token)
+            self.adopt(currentStream, currentToken, appliedSettings: currentSettings)
+            if currentSettings.colorMode != settings.colorMode {
+                self.onColorModeFallback?(currentSettings.colorMode)
+            }
         }
         return true
     }
@@ -185,22 +229,31 @@ public final class ScreenCapture<Backend: CaptureBackend>: @unchecked Sendable {
         }
     }
 
-    /// Main thread: 1 fps while the viewer is occluded, 60 otherwise. A
-    /// stream mid-restart starts at 60.
+    /// Main thread. Updates arriving while a stream is starting, restarting, or recovering
+    /// (`stream == nil`) are stored in `settings` and reconciled on `adopt`.
     public func setFrameRate(_ framesPerSecond: Int) {
-        guard let stream, var settings else { return }
+        guard var settings, settings.framesPerSecond != framesPerSecond else { return }
         settings.framesPerSecond = framesPerSecond
         self.settings = settings
-        stream.apply(settings)
+        stream?.apply(settings)
+    }
+
+    /// Main thread. A pause or disconnect can race a stream replacement.
+    package func setSystemAudio(_ enabled: Bool) {
+        guard var settings, settings.capturesAudio != enabled else { return }
+        settings.capturesAudio = enabled
+        self.settings = settings
+        stream?.apply(settings)
     }
 
     /// Main thread: draw the pointer into the pixels, or leave it to cursor
-    /// metadata.
+    /// metadata. Stored even while a start, restart, or recovery is in flight
+    /// (`stream == nil`), so `adopt` applies it as soon as the stream starts.
     public func setShowsCursor(_ showsCursor: Bool) {
-        guard let stream, var settings else { return }
+        guard var settings else { return }
         settings.showsCursor = showsCursor
         self.settings = settings
-        stream.apply(settings)
+        stream?.apply(settings)
     }
 
     // MARK: - Recovery
@@ -246,17 +299,17 @@ public final class ScreenCapture<Backend: CaptureBackend>: @unchecked Sendable {
         Task { @MainActor in
             let wait = delay ?? CaptureRecovery.delay(attempt: attempt)
             if wait > 0 { await self.sleep(wait) }
-            guard generation == self.generation, self.isActive, let settings = self.settings else { return }
+            guard generation == self.generation, self.isActive, self.settings != nil else { return }
             do {
                 let content = try await self.backend.content(for: self.target())
-                guard generation == self.generation, self.isActive else { return }
+                guard generation == self.generation, self.isActive, let settings = self.settings else { return }
                 let (stream, token) = try self.makeStream(content.filter, settings)
                 try await stream.start()
                 guard generation == self.generation, self.isActive else {
                     await stream.stop()
                     return
                 }
-                self.adopt(stream, token)
+                self.adopt(stream, token, appliedSettings: settings)
                 self.awaitingDisplay = false
                 self.onStatus("capture recovered (attempt \(attempt))")
                 self.onEvent(.recovered(attempt: attempt, filter: content.filter, displayID: content.displayID))
@@ -312,18 +365,25 @@ public final class ScreenCapture<Backend: CaptureBackend>: @unchecked Sendable {
         -> (stream: Backend.Stream, token: Int) {
         tokens += 1
         let token = tokens
+        // A superseded start must never become an audio source. Adopt
+        // enables audio only after the generation check has succeeded.
+        var initial = settings
+        initial.capturesAudio = false
         let stream = try backend.makeStream(
-            filter: filter, settings: settings, frames: frames, onFrame: onFrame,
+            filter: filter, settings: initial, frames: frames, onFrame: onFrame,
             onStop: { [weak self] why in
                 DispatchQueue.main.async { self?.systemStopped(why, token: token) }
             })
         return (stream, token)
     }
 
-    private func adopt(_ stream: Backend.Stream, _ token: Int) {
+    private func adopt(_ stream: Backend.Stream, _ token: Int, appliedSettings: CaptureSettings) {
         self.stream = stream
         streamToken = token
         misses = 0
+        if let current = settings, current.capturesAudio || current != appliedSettings {
+            stream.apply(current)
+        }
     }
 }
 

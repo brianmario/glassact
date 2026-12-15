@@ -1,6 +1,6 @@
 import Foundation
 import Security
-import Synchronization
+import GlassActSync
 import Testing
 import GlassActTestSupport
 @testable import GlassActTransport
@@ -20,6 +20,27 @@ import GlassActTestSupport
             authorizeViewer: { $0 == viewerFP },
             configureHost: { _ in }, configureClient: { _ in })
         #expect(session != nil, "an approved viewer must connect")
+        session?.client.cancel()
+        session?.server.cancel()
+    }
+
+    /// The two tunnels reach the host at different addresses (#164): a Viewer dials the
+    /// host's `.local` name once per tunnel, and each races its addresses on its own, so
+    /// control can arrive over IPv6 and datagrams over IPv4. Paired by address alone, the
+    /// datagram tunnel was parked and never attached, and the session failed at its 10 s
+    /// deadline; the Viewer's retry connected. Both tunnels present the viewer's key, so
+    /// they pair by that.
+    @Test func tunnelsFromTwoAddressesPairByTheViewersKey() throws {
+        let (hostID, hostFP) = try QUICLoopbackTests.makeTestIdentity()
+        let (viewerID, viewerFP) = try QUICLoopbackTests.makeTestIdentity()
+        let started = Date()
+        let session = try QUICLoopbackTests.makeSession(
+            fingerprint: hostFP, identity: hostID, clientIdentity: viewerID,
+            authorizeViewer: { $0 == viewerFP },
+            clientHost: "::1",
+            configureHost: { _ in }, configureClient: { $0.dialDatagramHost = "127.0.0.1" })
+        #expect(session != nil, "control over IPv6 and datagrams over IPv4 must still make one session")
+        #expect(Date().timeIntervalSince(started) < 5, "and at once, not at a deadline")
         session?.client.cancel()
         session?.server.cancel()
     }
@@ -180,6 +201,8 @@ import GlassActTestSupport
     /// In-process generation (no openssl): the container imports memory-only
     /// as an identity whose key is P-256 and whose certificate is valid for
     /// ~10 years. (Import itself proves the PKCS#12 MAC and PBES2 layers.)
+    /// macOS 15+: the file identity needs memory-only import.
+    @available(macOS 15, *)
     @Test func generatedIdentityIsP256() throws {
         let fm = FileManager.default
         let dir = fm.temporaryDirectory.appendingPathComponent("glassact-p256-\(UInt64.random(in: 0...UInt64.max))")

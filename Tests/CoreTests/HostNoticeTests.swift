@@ -33,7 +33,9 @@ import GlassActWire
     /// A viewer that connects while a notice is in force hears it at the
     /// handshake; with none in force, nothing is sent.
     @Test func aViewerConnectingLaterHearsIt() {
-        for (code, expected) in [(HostNotice.sessionOffScreen, [HostNotice.sessionOffScreen]), (HostNotice.none, [])] {
+        for (code, expected) in [(HostNotice.sessionOffScreen, [HostNotice.sessionOffScreen]),
+                                 (HostNotice.screenLocked, [HostNotice.screenLocked]),
+                                 (HostNotice.none, [])] {
             let capture = CaptureTransport()
             let host = HostEngine(width: 256, height: 192, transport: capture)
             host.setHostNotice(code)
@@ -44,5 +46,23 @@ import GlassActWire
             host.handleControl(Data(helloOK.encoded()), nowUS: 1_000)
             #expect(notices(capture) == expected)
         }
+    }
+
+    /// Screen lock and fast-user-switch notices transition cleanly without
+    /// duplicating unchanged codes.
+    @Test func screenLockedTransitionsWithSessionOffScreen() {
+        let h = Harness(width: 256, height: 192)
+        var seen: [UInt8] = []
+        h.viewer.onHostNotice = { seen.append($0) }
+        h.host.setHostNotice(HostNotice.screenLocked)
+        h.host.setHostNotice(HostNotice.screenLocked)
+        h.run(untilUS: h.now + 50_000)
+        h.host.setHostNotice(HostNotice.sessionOffScreen)
+        h.run(untilUS: h.now + 50_000)
+        h.host.setHostNotice(HostNotice.screenLocked)
+        h.run(untilUS: h.now + 50_000)
+        h.host.setHostNotice(HostNotice.none)
+        h.run(untilUS: h.now + 50_000)
+        #expect(seen == [HostNotice.screenLocked, HostNotice.sessionOffScreen, HostNotice.screenLocked, HostNotice.none])
     }
 }

@@ -1,0 +1,309 @@
+import ApplicationServices
+public import CoreGraphics
+import GlassActCore
+
+/// Low-level event posting sink for `HostInputInjector`.
+///
+/// Production macOS Hosts use `CGEventInputSink`; tests inject a recording fake
+/// to verify button/key tracking, clamping, repeats, surrogate-safe Unicode
+/// chunking, and disconnect release without touching the WindowServer HID tap.
+public protocol InputEventSink: AnyObject, Sendable {
+    var isTrusted: Bool { get }
+    func currentPointerLocation() -> CGPoint?
+    func postMouse(type: CGEventType, at point: CGPoint, button: CGMouseButton, clickState: Int64)
+    func postScroll(pixels: Bool, deltaX: Int32, deltaY: Int32)
+    func postKey(code: CGKeyCode, keyDown: Bool, repeated: Bool, rawFlags: UInt32, heldKeyCodes: Set<Int>)
+    func postKeyPress(code: CGKeyCode)
+    func postUnicodeChunk(_ utf16: [UInt16])
+    func postKeyRelease(code: CGKeyCode)
+}
+
+/// Default macOS HID event sink posting through `CGEvent.post(tap: .cghidEventTap)`
+/// on a private keyboard event source (isolated from physical keyboard modifier state).
+public final class CGEventInputSink: InputEventSink, @unchecked Sendable {
+    private let keySource = CGEventSource(stateID: .privateState)
+
+    public init() {}
+
+    public var isTrusted: Bool {
+        AXIsProcessTrusted()
+    }
+
+    public func currentPointerLocation() -> CGPoint? {
+        CGEvent(source: nil)?.location
+    }
+
+    public func postMouse(type: CGEventType, at point: CGPoint, button: CGMouseButton, clickState: Int64) {
+        guard let ev = CGEvent(mouseEventSource: nil, mouseType: type,
+                               mouseCursorPosition: point, mouseButton: button) else { return }
+        if clickState > 0 { ev.setIntegerValueField(.mouseEventClickState, value: clickState) }
+        ev.post(tap: .cghidEventTap)
+    }
+
+    public func postScroll(pixels: Bool, deltaX: Int32, deltaY: Int32) {
+        guard let ev = CGEvent(scrollWheelEvent2Source: nil, units: pixels ? .pixel : .line,
+                               wheelCount: 2, wheel1: deltaY, wheel2: deltaX, wheel3: 0) else { return }
+        ev.post(tap: .cghidEventTap)
+    }
+
+    public func postKey(code: CGKeyCode, keyDown: Bool, repeated: Bool, rawFlags: UInt32, heldKeyCodes: Set<Int>) {
+        guard let ev = CGEvent(keyboardEventSource: keySource, virtualKey: code, keyDown: keyDown) else { return }
+        if repeated { ev.setIntegerValueField(.keyboardEventAutorepeat, value: 1) }
+        // Keep the flags a key carries itself (numeric pad and function on
+        // arrows and the like), which an agent's flags may leave out; replacing
+        // them made a ← unlike a real one. Not for modifier keys (54–63): fn's
+        // own flag would keep fn held through its key-up.
+        let own: CGEventFlags = (54...63).contains(Int(code)) ? []
+            : ev.flags.intersection([.maskNumericPad, .maskSecondaryFn])
+        // And each held modifier's side, as a keyboard's events carry it: a
+        // virtual machine's view goes by those bits (⌘V reached a VM as V
+        // without them).
+        let flags = KeyModifiers.posted(rawFlags, heldKeyCodes: heldKeyCodes)
+        ev.flags = CGEventFlags(rawValue: UInt64(flags)).union(own)
+        ev.post(tap: .cghidEventTap)
+    }
+
+    public func postKeyPress(code: CGKeyCode) {
+        for down in [true, false] {
+            CGEvent(keyboardEventSource: keySource, virtualKey: code, keyDown: down)?.post(tap: .cghidEventTap)
+        }
+    }
+
+    public func postUnicodeChunk(_ utf16: [UInt16]) {
+        for down in [true, false] {
+            guard let ev = CGEvent(keyboardEventSource: keySource, virtualKey: 0, keyDown: down) else { continue }
+            ev.flags = []
+            ev.keyboardSetUnicodeString(stringLength: utf16.count, unicodeString: utf16)
+            ev.post(tap: .cghidEventTap)
+        }
+    }
+
+    public func postKeyRelease(code: CGKeyCode) {
+        guard let ev = CGEvent(keyboardEventSource: keySource, virtualKey: code, keyDown: false) else { return }
+        ev.flags = []
+        ev.post(tap: .cghidEventTap)
+    }
+}
+
+/// Translates wire `INPUT` and `TEXT_INPUT` messages into host HID events while
+/// tracking held mouse buttons and keys so disconnects never leave modifiers or
+/// clicks stuck down.
+///
+/// Confined to the engine's serial queue (`encodeQueue`); `@unchecked Sendable`
+/// so a Host coordinator can own it across queue hops.
+public final class HostInputInjector: @unchecked Sendable {
+    public enum TextSegment: Equatable, Sendable {
+        case keyPress(CGKeyCode)
+        case unicode([UInt16])
+    }
+
+    private let sink: any InputEventSink
+    private let ensureTrusted: @Sendable () -> Bool
+    /// Bitmask of held mouse buttons (bit 0 left, bit 1 right, bit 2 other).
+    public private(set) var mouseButtonsDown = 0
+    /// Currently held virtual key codes.
+    public private(set) var keysDown: Set<Int> = []
+    private var heldClickState: Int64 = 1
+    private var loggedFirstInject = false
+
+    public init(sink: any InputEventSink = CGEventInputSink(),
+                ensureTrusted: (@Sendable () -> Bool)? = nil) {
+        self.sink = sink
+        self.ensureTrusted = ensureTrusted ?? { sink.isTrusted }
+    }
+
+    public var hasHeldInput: Bool {
+        !keysDown.isEmpty || mouseButtonsDown != 0
+    }
+
+    /// True when `kind` is a mouse-up or key-up releasing input this session
+    /// currently holds. Used by policy gates so a paused/denied session can
+    /// still release its own held buttons/keys without altering local input.
+    public func isReleaseOfHeldInput(kind: Int, canvasX: Int, button: Int) -> Bool {
+        (kind == 3 && mouseButtonsDown & (1 << button) != 0) || (kind == 6 && keysDown.contains(canvasX))
+    }
+
+    /// Injects a single wire `INPUT` event (already stripped of `InputFlags`).
+    /// `encodeQueue` only.
+    public func inject(
+        kind: Int,
+        canvasX: Int,
+        canvasY: Int,
+        a: Int,
+        b: Int,
+        scope: CaptureScopeState.Snapshot,
+        mappingScale: CGFloat,
+        onFirstInject: ((Int) -> Void)? = nil,
+        onTextFocusPoke: () -> Void = {}
+    ) {
+        guard ensureTrusted() else { return }
+        if !loggedFirstInject {
+            loggedFirstInject = true
+            onFirstInject?(kind)
+        }
+        // Sharing a display, the pointer stays on it: a drag past the picture's
+        // edge doesn't land on a neighbouring screen the viewer can't see.
+        let (cx, cy) = scope.singleWindowID == 0
+            ? PointerInput.onPicture(kind: kind, x: canvasX, y: canvasY,
+                                     width: scope.captureWidth, height: scope.captureHeight)
+            : (canvasX, canvasY)
+        let gx = scope.contentOrigin.x + CGFloat(cx) / mappingScale
+        let gy = scope.contentOrigin.y + CGFloat(cy) / mappingScale
+        let pt = CGPoint(x: gx, y: gy)
+        switch kind {
+        case 1: // move (or drag if a button is held)
+            if mouseButtonsDown != 0 {
+                let (type, button) = draggedTypeForHeldButton()
+                sink.postMouse(type: type, at: pt, button: button, clickState: heldClickState)
+            } else {
+                sink.postMouse(type: .mouseMoved, at: pt, button: .left, clickState: 0)
+            }
+        case 2, 3: // mouse down / up
+            let button: CGMouseButton = b == 1 ? .right : (b == 2 ? .center : .left)
+            let bit = 1 << b
+            if kind == 2 { mouseButtonsDown |= bit } else { mouseButtonsDown &= ~bit }
+            if kind == 3 { onTextFocusPoke() }
+            let type: CGEventType
+            switch (kind, button) {
+            case (2, .left): type = .leftMouseDown
+            case (3, .left): type = .leftMouseUp
+            case (2, .right): type = .rightMouseDown
+            case (3, .right): type = .rightMouseUp
+            case (2, _): type = .otherMouseDown
+            default: type = .otherMouseUp
+            }
+            // The viewer's click count (0 is read as 1): a double-click is
+            // two downs/ups with click state 1 then 2 — stamped 1 every
+            // time, apps would see only single clicks.
+            let clickState = Int64(max(1, min(a, 32)))
+            if kind == 2 { heldClickState = clickState }
+            sink.postMouse(type: type, at: pt, button: button, clickState: clickState)
+        case 4, 7: // scroll: 4 = lines (wheel mouse), 7 = points (trackpad)
+            sink.postScroll(pixels: kind == 7, deltaX: Int32(a), deltaY: Int32(b))
+        case 5, 6: // key down / up
+            // A down for a key already down is the Viewer's key repeat: mark it
+            // one, as a keyboard's repeats are (and Screen Sharing's), so apps
+            // and VMs don't read it as a fresh press.
+            let repeated = kind == 5 && keysDown.contains(canvasX)
+            if kind == 5 {
+                keysDown.insert(canvasX)
+            } else {
+                keysDown.remove(canvasX)
+                onTextFocusPoke()
+            }
+            sink.postKey(code: CGKeyCode(canvasX), keyDown: kind == 5, repeated: repeated,
+                         rawFlags: UInt32(bitPattern: Int32(a)), heldKeyCodes: keysDown)
+        default:
+            break
+        }
+    }
+
+    /// `TEXT_INPUT` → Unicode key events (20 UTF-16 units per event, the most
+    /// apps take at once; never splitting a surrogate pair). Newlines and tabs
+    /// press Return (36) and Tab (48), so forms submit and fields advance the
+    /// way typing does.
+    public func injectText(_ text: String) {
+        guard ensureTrusted() else { return }
+        for segment in Self.textSegments(for: text) {
+            switch segment {
+            case let .keyPress(code):
+                sink.postKeyPress(code: code)
+            case let .unicode(chunk):
+                sink.postUnicodeChunk(chunk)
+            }
+        }
+    }
+
+    /// Splits text into surrogate-safe UTF-16 chunks (`<= maxUTF16Units`) and
+    /// Return/Tab key presses.
+    public static func textSegments(for text: String, maxUTF16Units: Int = 20) -> [TextSegment] {
+        var result: [TextSegment] = []
+        let limit = max(2, maxUTF16Units)
+        func appendRun(_ run: Substring) {
+            let units = Array(run.utf16)
+            var i = 0
+            while i < units.count {
+                var end = min(i + limit, units.count)
+                if end < units.count, UTF16.isTrailSurrogate(units[end]) { end -= 1 }
+                if end <= i { end = min(i + 2, units.count) }
+                result.append(.unicode(Array(units[i..<end])))
+                i = end
+            }
+        }
+        var run = text[...]
+        while let idx = run.firstIndex(where: { $0 == "\n" || $0 == "\r" || $0 == "\r\n" || $0 == "\t" }) {
+            appendRun(run[..<idx])
+            result.append(.keyPress(run[idx] == "\t" ? 48 : 36))
+            run = run[run.index(after: idx)...]
+        }
+        appendRun(run)
+        return result
+    }
+
+    /// Releases every key and mouse button still held when a session ends, so
+    /// a dropped connection never leaves modifiers or clicks stuck down.
+    /// Never prompts for Accessibility; checks `sink.isTrusted` directly.
+    @discardableResult
+    public func releaseHeldInput() -> (keys: Int, mouse: Bool) {
+        let releasedKeys = keysDown.count
+        let hadMouse = mouseButtonsDown != 0
+        defer {
+            keysDown.removeAll()
+            mouseButtonsDown = 0
+        }
+        guard (releasedKeys > 0 || hadMouse), sink.isTrusted else { return (0, false) }
+        for code in keysDown {
+            sink.postKeyRelease(code: CGKeyCode(code))
+        }
+        let at = sink.currentPointerLocation() ?? .zero
+        for (bit, type, button) in [(0, CGEventType.leftMouseUp, CGMouseButton.left),
+                                    (1, .rightMouseUp, .right), (2, .otherMouseUp, .center)]
+        where mouseButtonsDown & (1 << bit) != 0 {
+            sink.postMouse(type: type, at: at, button: button, clickState: 0)
+        }
+        return (releasedKeys, hadMouse)
+    }
+
+    /// Moves the pointer to `point` (global display points), posting a drag
+    /// event if this session currently holds a mouse button so a drag can carry
+    /// a window across displays after `DISPLAY_SELECT`. Never prompts for
+    /// Accessibility; checks `sink.isTrusted` directly.
+    public func placePointer(at point: CGPoint) {
+        guard sink.isTrusted else { return }
+        if mouseButtonsDown != 0 {
+            let (type, button) = draggedTypeForHeldButton()
+            sink.postMouse(type: type, at: point, button: button, clickState: heldClickState)
+        } else {
+            sink.postMouse(type: .mouseMoved, at: point, button: .left, clickState: 0)
+        }
+    }
+
+    private func draggedTypeForHeldButton() -> (CGEventType, CGMouseButton) {
+        if mouseButtonsDown & 0b010 != 0 { return (.rightMouseDragged, .right) }
+        if mouseButtonsDown & 0b100 != 0 { return (.otherMouseDragged, .center) }
+        return (.leftMouseDragged, .left)
+    }
+
+    public static func inputName(_ kind: Int) -> String {
+        switch kind {
+        case 1: "move"
+        case 2: "mouse down"
+        case 3: "mouse up"
+        case 4, 7: "scroll"
+        case 5: "key down"
+        case 6: "key up"
+        default: "input \(kind)"
+        }
+    }
+
+    /// A key-down for the audit log: shortcuts (⌘, ⌃ or ⌥ held) by key code;
+    /// anything else typed is only counted, since the codes in order spell out
+    /// what was typed, which may be a password (§14).
+    public static func auditKey(code: Int, flags: Int) -> String {
+        let raw = CGEventFlags(rawValue: UInt64(UInt32(bitPattern: Int32(truncatingIfNeeded: flags))))
+        guard !raw.isDisjoint(with: [.maskCommand, .maskControl, .maskAlternate]) else {
+            return "(typing: key not recorded)"
+        }
+        return "key \(code) flags \(String(raw.rawValue, radix: 16))"
+    }
+}
