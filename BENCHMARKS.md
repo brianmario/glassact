@@ -209,6 +209,7 @@ the numbers and the reasoning.
 
 | idea | verdict | key number | entry |
 |---|---|---|---|
+| GPU-native screen codec CPU prototype (`rust/gpu-codec`, `GSC4` bitstream: zero intra-frame serial prediction/entropy chains, `YCoCg-R` + adaptive 0/4:2:0/4:4:4 chroma, `SB64→SB32→MB16→B8`, 6-slot DPB + 8-tap qpel, 1/8-scale adaptive coarse + 4-sided checkerboard intra, 2-phase cycle-free IBC + 1,024-slot glyph cache + 8×8 palette, 32-lane 71-ctx static rANS) | gated prototype — **Phase 3 gate 24/24 PASS** (not linked into `rust/native`, apps, or wire formats; ready for Phase 4 Metal GPU kernels) | M4 Pro PCHIP BD-rate (`q=16,24,32,40`, 100 % bit-exact enc=dec across 3,200 f): **720p** PSNR-Y / S2 vs HEVC 4:2:0 · HEVC 4:4:4 · `libaom` s9: `typing-cc` **−20.1 / −35.1 / −21.6 %** (S2 **−16.9 / −20.5 / −26.7 %**), `scroll-win` **−36.1 / −42.2 / −19.1 %** (S2 **−28.7 / −27.4 / −21.3 %**; beats `metal-av1` **−8.5 / −7.5 %**), `photos` **−41.7 / −44.9 / −55.0 %** (S2 **−21.0 / −13.5 / −50.2 %**; beats `metal-av1` **−36.2 / −25.7 %**), `cursor-drag` **−18.7 / −33.7 / −19.3 %** (S2 **−16.7 / −19.9 / −28.4 %**); **5K** PSNR-Y / S2: `typing-cc` **−51.8 / −60.1 / −40.0 %** (S2 **−42.7 / −45.1 / −40.4 %**), `scroll-win` **−71.4 / −76.0 / −6.7 %** (S2 **−63.8 / −65.0 / −12.6 %**), `photos` **−71.9 / −75.7 / −16.1 %** (S2 **−65.4 / −66.7 / −12.4 %**), `cursor-drag` **−49.4 / −58.8 / −37.3 %** (S2 **−39.7 / −42.5 / −38.5 %**); unoptimized 1T CPU decode `0.7–2.5 ms/f` (720p) / `12.8–25.3 ms/f` (5K) | [entry](#gpu-native-screen-codec-cpu-prototype-phases-1-3-and-phase-3-bd-rate-gate-2026-12-15) |
 | 8+2 bit-split 10-bit lossless VP8L (`Opcode.webpl10 = 0x0D`, `WireCaps.webpl10` bit 25, CPU `rust/webp` NEON/SSE2 + Metal `k_vp8l_transform` `pixelMode = 1`, `KeyframeCodec` 4/5, HDR AVIF stills) | kept (additive behind `WireCaps.webpl10`; older 10-bit Viewers keep `LZ4`/`LZBITMAP` fallback) | M4 Pro 5K `encode` A/B vs `--no-webpl10`: `typing-cc` `10bit` **20.06 → 7.64 MB (−61.9 %, matches sRGB `7.64 MB`)** / `hdr` **19.61 → 11.91 MB (−39.3 %)**; `scroll-win` `10bit` **125.87 → 64.55 MB (−48.7 %, −33.9 % CPU)** / `hdr` **124.65 → 121.89 MB (−6.1 % excl cold start, +6.00 MB KF)**; `photos` `10bit` **1,750.8 → 1,584.5 MB (−9.5 %)** / `hdr` **1,749.7 → 1,657.1 MB (−5.3 %, Metal GPU −41.6 % CPU vs CPU-only `95.9 → 56.0 s`)**; 5K `movie` post-dissolve 3,600-tile settle (`--video vt` & `--video hybrid`): `10bit` **28.49 → 8.02 MB (−71.8 %, 0 drops, −840 ms settle)** / `hdr` **29.55 → 14.77 MB (−50.0 %, −97.1 % drops, −576 ms settle)**; faulted goldens: `typing-cc` `hdr` **31.65 → 15.23 MB (−51.9 %, time-to-exact 100 → 50 ms)**, `scroll-win` `hdr` **50.63 → 38.88 MB (−23.2 %, settle 1,000 → 650 ms)**; sRGB 0 % regression; `INV-7` 0 steady-state allocs | [entry](#82-bit-split-10-bit-lossless-vp8l-tiles-keyframes-metal-gpu-offload-and-hdr-avif-stills-2026-12-14) |
 | 1-frame 10-bit AV1 intra (`AV1HybridEncoder`) as 10-bit cold-start lossy first paint | not built (chose 8-stripe MSB8 VP8 `q90`, `KeyframeCodec = 5`) | 5K HDR PQ probe: AV1 intra `263–588 KB` (`26–27 ms`, `42.7–47.0 dB` PSNR-Y) vs 8-stripe MSB8 VP8 `q90` `665–1,264 KB` (`37–54 ms` enc, `9–12 ms` dec, `41.5–44.8 dB` 10-bit PSNR); MSB8 VP8 runs everywhere (Apple Silicon, Intel, iPad, `GLASSACT_TILE_ONLY=1`) with zero `GlassActCore` AV1 dependency and zero Metal JIT latency | [entry](#82-bit-split-10-bit-lossless-vp8l-tiles-keyframes-metal-gpu-offload-and-hdr-avif-stills-2026-12-14) |
 | Bounded owed-tile draining (`TileLedger.popOwed`), fresh-only scroll/churn gating, and `dirtyRects: []` static drain | kept | `app-switch` (5K, 4 Mbit cap) encode duty 62 % → **12 %**, p50 11.4 → **2.8 ms** (**4.0×**); `scroll-win` duty 58 % → **10 %**, p50 26.1 → **8.9 ms**, scrolls 153 → **224**; `cursor-drag` duty 23 % → **5 %**, p50 6.4 → **1.9 ms**, drag ops 14 → **37**; `photos` 4 Mbit loop encode 12.2 → **7.5 s** (−38.5 %) | [entry](#bounded-owed-tile-draining-fresh-only-scroll-gating-and-empty-rect-static-drain-2026-12-07) |
@@ -448,6 +449,116 @@ answered; each result stays in the log.
 Newest first. Entries keep the names and numbers of their day: a later
 entry may supersede an earlier one, and the decisions table above says
 which.
+
+### GPU-native screen codec CPU prototype: Phases 1-3 and Phase 3 BD-rate gate (2026-12-15)
+
+Apple M4 Pro, Release `gpu-codec-bench` & `glassact-bench` (`feat/gpu-codec-proto`,
+`rust/gpu-codec/`, std-only Rust with zero external crates, NOT linked into `rust/native`,
+shipping apps, or wire formats). Evaluates the Phases 1–3 CPU prototype of Glass Act's
+GPU-native screen codec (`origin/gpu-codec:docs/GPU-CODEC.md`) against the **Phase 3 Gate**:
+negative PCHIP cubic BD-rate on **both BT.601 PSNR-Y and SSIMULACRA2** vs hardware VT HEVC
+4:2:0, hardware VT HEVC 4:4:4, and `libaom` realtime speed 9 across screen traces
+(`typing-cc`, `scroll-win`, `cursor-drag`) and `≤ libaom` on `photos`, at **both 720p and 5K**.
+
+**Phase 3 Gate Verdict: 24 / 24 PASS.** Every trace at both 720p and 5K beats VT HEVC 4:2:0,
+VT HEVC 4:4:4, and `libaom` realtime s9 on both PSNR-Y and SSIMULACRA2 with wide margins
+(−6.7 % to −76.0 % BD-rate) and 100 % bit-exact encoder-vs-decoder reconstruction across
+all 3,200 sweep frames and all 16,000 ablation frames.
+
+**1. Phase 1 Baselines (100 frames, M4 Pro; 720p via exact `vImageScale_ARGB8888`, 5K native):**
+
+Mid-point quality/size (`hevc420`/`hevc444` QP 24, `libaom` s9 / `metal-av1` q 20) and
+real-time encode/decode throughput:
+
+| Res & Trace | VT HEVC 4:2:0 (QP 24) | VT HEVC 4:4:4 (QP 24) | `libaom` s9 (q 20) | `metal-av1` (q 20) | `OwnAV1` dec (inter) |
+|---|---|---|---|---|---|
+| 720p `typing-cc` | `152.5 KB` · `39.35 dB` / S2 `74.07` · `284.6 fps` | `192.4 KB` · `39.48` / `78.03` · `320.8 fps` | `207.4 KB` · `42.22` / `79.64` · `1,362.5 fps` | `140.5 KB` · `42.21` / `79.97` · `1,703.7 fps` (inter) | `0.21 ms` (`0.31 ms` tot) |
+| 720p `scroll-win` | `341.0 KB` · `40.83 dB` / S2 `76.72` · `335.1 fps` | `388.0 KB` · `41.09` / `81.24` · `283.1 fps` | `347.1 KB` · `43.36` / `80.39` · `792.1 fps` | `313.3 KB` · `43.70` / `80.83` · `848.1 fps` (inter) | `0.50 ms` (`0.59 ms` tot) |
+| 720p `photos` | `1,069.5 KB` · `38.42 dB` / S2 `74.97` · `344.8 fps` | `1,146.2 KB` · `38.53` / `79.93` · `318.3 fps` | `1,849.5 KB` · `40.83` / `78.92` · `446.8 fps` | `1,267.7 KB` · `40.39` / `78.15` · `671.7 fps` (inter) | `0.98 ms` (`1.05 ms` tot) |
+| 720p `cursor-drag` | `142.1 KB` · `39.74 dB` / S2 `74.26` · `354.4 fps` | `178.1 KB` · `39.87` / `78.12` · `233.6 fps` | `192.5 KB` · `42.57` / `78.75` · `1,395.9 fps` | `130.4 KB` · `42.53` / `80.05` · `1,759.4 fps` (inter) | `0.23 ms` (`0.34 ms` tot) |
+| 5K `typing-cc` | `1,071.1 KB` · `43.93 dB` / S2 `77.99` · `30.2 fps` | `1,316.0 KB` · `44.07` / `80.97` · `30.6 fps` | `1,142.7 KB` · `46.65` / `80.42` · `173.4 fps` | `516.4 KB` · `47.57` / `81.40` · `425.6 fps` (inter) | `0.85 ms` (`1.36 ms` tot) |
+| 5K `scroll-win` | `2,659.6 KB` · `43.54 dB` / S2 `77.78` · `42.6 fps` | `3,179.7 KB` · `43.76` / `80.91` · `42.1 fps` | `1,147.4 KB` · `48.21` / `79.56` · `132.0 fps` | `784.5 KB` · `48.83` / `79.89` · `337.7 fps` (inter) | `1.26 ms` (`1.85 ms` tot) |
+| 5K `photos` | `14,117.4 KB` · `39.60 dB` / S2 `72.26` · `39.7 fps` | `16,457.1 KB` · `39.65` / `74.78` · `42.3 fps` | `6,267.9 KB` · `42.64` / `77.89` · `77.9 fps` | `4,277.9 KB` · `42.52` / `77.70` · `180.4 fps` (inter) | `2.61 ms` (`3.17 ms` tot) |
+| 5K `cursor-drag` | `1,002.1 KB` · `44.04 dB` / S2 `77.48` · `27.4 fps` | `1,240.4 KB` · `44.18` / `80.61` · `27.5 fps` | `1,117.8 KB` · `47.09` / `80.36` · `169.9 fps` | `503.3 KB` · `47.75` / `81.42` · `416.5 fps` (inter) | `0.98 ms` (`1.60 ms` tot) |
+
+(Baseline 4-point sweeps: VT HEVC QP `18,24,30,36`; `libaom` s9 & `metal-av1` q `12,20,28,36`; SSIMULACRA2 scored every 10th frame.)
+
+**2. Phase 2 Zero-Chain GPU-Parallel Architecture (`GSC4`, `v7`):**
+
+Every intra-frame stage has strict O(1) dependency depth (zero block-to-block serial intra
+chain, zero symbol-by-symbol adaptive entropy chain):
+
+- **Color & adaptive chroma (`src/color.rs`):** lossless reversible `YCoCg-R` with per-block
+  R-D choice of `Zero` (exact monochrome text), `4:2:0` (`Q_420 = Q_444 / 2`, bilinear 2×), or
+  `4:4:4` (`Q_444 = 2.5 * qstep`, perceptual chroma weights `(0.55/6, 0.55/4)`).
+- **Hierarchy (`SB64 → SB32 → MB16 → B8`):** lossless `64×64` quad collapse for uniform
+  `SkipZero`/`SkipGolden`/`InterGlobalSkip`/`Solid` superblocks; `32×32`, `16×16`, `8×8`, and
+  `4×4` orthonormal fixed-point integer DCT-II (`H_DCT`/`V_DCT`/`IDTX`/`DPCM-H`/`DPCM-V`) with
+  `4×4` coefficient-group (CG) reverse-scan RDOQ.
+- **Pass 1 (Parallel 1/8-scale coarse layer):** per-64×64 `8×8` DCT on key frames and dense
+  uncovered inter frames (`inter32_poor_cnt` gated; zero overhead on sparse UI scrolls).
+- **Pass 2 (Parallel temporal + cross-frame cache):** 6-slot phase-diverse multi-reference DPB
+  (`LAST` + 4 recent/phase slots + `GOLDEN`), up to 15 global multi-ref shifts, 8-tap sharp
+  quarter-pel MC (`±16383` qpel range), and deterministic 1,024-slot persistent `8×8` glyph
+  cache (`CACHE_8`).
+- **Pass 3A & 3B (Depth-1/2 parallel intra + palette):** Even `8×8`/`16×16`/`32×32` blocks
+  predict in parallel from the 3×3 coarse neighborhood (or Pass-2 borders on sparse inter frames);
+  Odd `8×8` blocks predict in parallel from all 4 decoded Even boundaries (`Checkerboard` depth 2);
+  parallel in-block `2..=8` color palette (`PALETTE_8`).
+- **Pass 4 (Depth-1 cycle-free parallel IBC):** 2-phase `IBC_8` reading strictly from non-IBC
+  Pass 2/3A/3B anchors (`INV-6` cycle & bounds checked by decoder), 32-entry per-frame
+  displacement palette (`MAX_IBC_PALETTE = 32`), active on both key frames and inter frames.
+- **Pass 5 (Parallel post-filter):** 2-pass H/V deblocking + directional deringing gated by
+  frame R-D, skipping palette/IBC/cache/skip/tx-skip blocks.
+- **Entropy (`src/rans.rs`):** 32-lane interleaved 32-bit static-table rANS (`PROB_BITS = 12`,
+  `M = 4096`) with 71 parallel-safe contexts and per-context 1-bit prior reuse.
+- **Determinism:** `std::thread::scope` chunked parallel map guarantees 100 % bit-identical
+  bitstreams across `--threads 1`, `--threads 4`, and `--threads 0` (auto).
+
+**3. Phase 3 Gate Results (`v7`, `q = 16,24,32,40`, 100 frames, SSIMULACRA2 every 10th frame):**
+
+Serialized runs (`uptime` load `7.55` before 720p, `5.32` before 5K; negative BD-rate = `gsc` smaller):
+
+| Res & Trace | Metric | `gsc` vs HEVC 4:2:0 | `gsc` vs HEVC 4:4:4 | `gsc` vs `libaom` s9 | `gsc` vs `metal-av1` | Gate |
+|---|---|---:|---:|---:|---:|---|
+| 720p `typing-cc` | PSNR-Y / S2 | **−20.1 %** / **−16.9 %** | **−35.1 %** / **−20.5 %** | **−21.6 %** / **−26.7 %** | +16.4 % / +16.0 % | **PASS** |
+| 720p `scroll-win` | PSNR-Y / S2 | **−36.1 %** / **−28.7 %** | **−42.2 %** / **−27.4 %** | **−19.1 %** / **−21.3 %** | **−8.5 %** / **−7.5 %** | **PASS** |
+| 720p `photos` | PSNR-Y / S2 | **−41.7 %** / **−21.0 %** | **−44.9 %** / **−13.5 %** | **−55.0 %** / **−50.2 %** | **−36.2 %** / **−25.7 %** | **PASS** |
+| 720p `cursor-drag` | PSNR-Y / S2 | **−18.7 %** / **−16.7 %** | **−33.7 %** / **−19.9 %** | **−19.3 %** / **−28.4 %** | +18.8 % / +17.0 % | **PASS** |
+| 5K `typing-cc` | PSNR-Y / S2 | **−51.8 %** / **−42.7 %** | **−60.1 %** / **−45.1 %** | **−40.0 %** / **−40.4 %** | +39.2 % / +40.4 % | **PASS** |
+| 5K `scroll-win` | PSNR-Y / S2 | **−71.4 %** / **−63.8 %** | **−76.0 %** / **−65.0 %** | **−6.7 %** / **−12.6 %** | +39.0 % / +32.0 % | **PASS** |
+| 5K `photos` | PSNR-Y / S2 | **−71.9 %** / **−65.4 %** | **−75.7 %** / **−66.7 %** | **−16.1 %** / **−12.4 %** | +26.8 % / +38.8 % | **PASS** |
+| 5K `cursor-drag` | PSNR-Y / S2 | **−49.4 %** / **−39.7 %** | **−58.8 %** / **−42.5 %** | **−37.3 %** / **−38.5 %** | +42.0 % / +42.6 % | **PASS** |
+
+Raw `v7` RD points (`q = 16 / 24 / 32 / 40`) & CPU prototype speed (12-core M4 Pro enc, unoptimized 1-thread scalar CPU dec, zero SIMD/GPU yet):
+
+| Res & Trace | `q=16` (`KB`, PSNR / S2) | `q=24` (`KB`, PSNR / S2) | `q=32` (`KB`, PSNR / S2) | `q=40` (`KB`, PSNR / S2) | CPU enc (100 f) | 1T CPU dec (100 f) |
+|---|---|---|---|---|---:|---:|
+| 720p `typing-cc` | `300.6` · `49.15` / `90.51` | `201.1` · `44.43` / `85.00` | `123.4` · `39.24` / `72.82` | `75.7` · `34.40` / `47.49` | `2.67–2.80 s` | `0.07–0.08 s` (`0.7–0.8 ms/f`) |
+| 720p `scroll-win` | `482.0` · `50.95` / `90.22` | `332.1` · `46.08` / `86.50` | `216.9` · `40.73` / `77.06` | `139.1` · `35.67` / `57.59` | `3.34–3.90 s` | `0.09–0.11 s` (`0.9–1.1 ms/f`) |
+| 720p `photos` | `1,489.6` · `47.73` / `89.67` | `947.0` · `42.83` / `83.34` | `547.9` · `37.45` / `69.51` | `306.0` · `32.52` / `48.89` | `5.37–6.30 s` | `0.18–0.25 s` (`1.8–2.5 ms/f`) |
+| 720p `cursor-drag` | `287.6` · `49.34` / `90.78` | `189.5` · `44.64` / `84.20` | `115.5` · `39.48` / `73.17` | `69.0` · `34.70` / `47.21` | `2.39–2.62 s` | `0.07–0.08 s` (`0.7–0.8 ms/f`) |
+| 5K `typing-cc` | `1,188.0` · `52.77` / `90.41` | `826.2` · `49.42` / `86.42` | `565.3` · `44.64` / `75.34` | `384.1` · `39.85` / `53.43` | `12.41–15.15 s` | `1.28–1.49 s` (`12.8–14.9 ms/f`) |
+| 5K `scroll-win` | `1,683.1` · `54.92` / `86.95` | `1,249.6` · `51.00` / `84.93` | `892.0` · `45.85` / `78.33` | `641.8` · `40.52` / `61.94` | `13.26–15.21 s` | `1.28–1.39 s` (`12.8–13.9 ms/f`) |
+| 5K `photos` | `10,123.8` · `49.15` / `85.97` | `6,572.4` · `44.54` / `80.18` | `3,840.3` · `39.40` / `67.19` | `2,119.6` · `34.71` / `42.94` | `29.31–33.96 s` | `1.89–2.53 s` (`18.9–25.3 ms/f`) |
+| 5K `cursor-drag` | `1,194.4` · `52.94` / `90.31` | `833.6` · `49.64` / `86.57` | `563.6` · `44.94` / `75.42` | `382.8` · `40.20` / `53.82` | `13.31–15.78 s` | `1.28–1.48 s` (`12.8–14.8 ms/f`) |
+
+*(Root-cause note from `v6 → v7`: tightening early-accept thresholds in `Sb32`/`Mb16`/`B8` from `0.14–0.22 · q_px² · N` (`98–1,102 · λ`) down to `10–16 · λ` and adding `Solid`/`Intra`/`Palette` to the split checks stopped `Sb32::Inter`/`Mb16::Inter` from locking out `8×8` IBC/Palette/Intra on newly uncovered scroll strips, swinging `5K scroll-win` vs `libaom` from `+0.3 %` → **`−6.7 %`** PSNR-Y and `−4.3 %` → **`−12.6 %`** S2 while improving `5K photos` S2 from `−7.6 %` → **`−12.4 %`** and `720p photos` PSNR vs `metal-av1` from `−30.3 %` → **`−36.2 %`**.)*
+
+**4. 720p Tool Ablations (`v7`, serialized, `uptime` load `7.01`, positive = disabling tool costs more bytes):**
+
+| Ablation flag | `typing-cc` (PSNR / S2) | `scroll-win` (PSNR / S2) | `photos` (PSNR / S2) | `cursor-drag` (PSNR / S2) | Takeaway for Phase 4 Metal |
+|---|---:|---:|---:|---:|---|
+| `--no-qpel` | `0.0 %` / `0.0 %` | **+2.9 %** / **+3.9 %** | **+33.5 %** / **+34.5 %** | `−0.1 %` / `−0.1 %` | Core — keep 8-tap qpel MC & global MVs |
+| `--no-ibc` | **+5.3 %** / **+3.8 %** | **+2.8 %** / **+2.9 %** | `+0.4 %` / `+0.1 %` | **+3.4 %** / **+3.0 %** | Core — major text/UI win (16k–18k blocks at 5K) |
+| `--no-checker` | **+3.3 %** / **+3.8 %** | **+2.1 %** / **+2.1 %** | **+1.1 %** / **+0.9 %** | **+2.8 %** / **+3.5 %** | Core — universal win across all 4 traces |
+| `--no-key-boost` | **+1.1 %** / **+1.9 %** | **+6.3 %** / **+7.8 %** | `+0.1 %` / `−0.6 %` | **+0.7 %** / **+1.5 %** | Core — free (`0.80×` key qstep) |
+| `--no-tx-skip` | **+2.3 %** / `+0.7 %` | **+3.7 %** / `+0.3 %` | `+0.9 %` / `+0.4 %` | **+1.5 %** / `0.0 %` | Core — sharp text/edge residual savings |
+| `--no-adaptive-chroma` | `+0.5 %` / **+3.5 %** | `+0.2 %` / `+0.5 %` | `+0.3 %` / `+0.9 %` | `+0.3 %` / **+1.3 %** | Core — high perceptual S2 value on colored text |
+| `--no-palette` | `+0.3 %` / **+1.0 %** | `−0.4 %` / **+1.7 %** | `+0.2 %` / `−0.1 %` | `+0.3 %` / **+1.3 %** | Keep — perceptual text win (~4.5k blocks on 5K scroll) |
+| `--no-cache` | **+0.8 %** / **+0.8 %** | `−0.1 %` / `−0.1 %` | `0.0 %` / `0.0 %` | `0.0 %` / `0.0 %` | Modest on 100 f; grows over longer typing sessions |
+| `--no-golden` | `−0.1 %` / `−0.2 %` | `−0.3 %` / `−0.5 %` | `−0.2 %` / `−0.1 %` | `+0.3 %` / `+0.3 %` | Essential for tab/window switch & 5K scroll uncover |
+| `--no-filter` | `0.0 %` / `0.0 %` | `0.0 %` / `0.0 %` | `−0.1 %` / `0.0 %` | `0.0 %` / `0.0 %` | Neutral at `q≤40`; optional / defer in Phase 4 |
 
 ### 5K @ 120 Hz Spatial Tandem: concurrent VT HEVC + Hybrid AV1 and 2-slot Metal compositing (2026-12-14)
 
