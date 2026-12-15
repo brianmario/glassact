@@ -1,0 +1,330 @@
+//! CLI benchmark driver for the gated GPU-native screen codec CPU prototype.
+//!
+//! Reads a `.scap` trace directly (pure std-only Apple LZ4 decoder), encodes & decodes
+//! N frames at each requested `q` (asserting 100% bit-exact encoder-vs-decoder agreement
+//! on every frame!), scores BT.601 luma PSNR + 8x8 SSIM (matching `glassact-bench`'s
+//! `lumaQuality`), and optionally scores SSIMULACRA2 via `/opt/homebrew/bin/ssimulacra2`
+//! on every `K`th frame (`0, K, 2K, ...`).
+
+use std::env;
+use std::fs;
+use std::process::Command;
+use std::time::Instant;
+
+use glassact_gpu_codec::color::score_bgra;
+use glassact_gpu_codec::scap::{ScapReader, write_bgra_as_png};
+use glassact_gpu_codec::{DecoderSession, EncoderConfig, EncoderSession, FrameModeBreakdown};
+
+fn usage() -> ! {
+    eprintln!(
+        "usage: gpu-codec-bench --trace <file.scap> [--frames N] [--q Q1,Q2,...] \
+         [--threads N] [--ssimulacra2-every K] [--no-ibc] [--no-cache] [--no-palette] \
+         [--no-checker] [--no-tx-skip] [--no-adaptive-chroma] [--no-filter] [--no-qpel] \
+         [--no-golden] [--no-key-boost] [--per-frame]"
+    );
+    std::process::exit(2);
+}
+
+fn main() {
+    let args: Vec<String> = env::args().collect();
+    let mut trace_path = String::new();
+    let mut max_frames = 100usize;
+    let mut qs: Vec<u8> = vec![12, 20, 28, 36];
+    let mut ssimu2_every: Option<usize> = None;
+    let mut per_frame = false;
+    let mut base_cfg = EncoderConfig::default();
+
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--trace" => {
+                i += 1;
+                trace_path = args.get(i).cloned().unwrap_or_else(|| usage());
+            }
+            "--frames" => {
+                i += 1;
+                max_frames = args
+                    .get(i)
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or_else(|| usage());
+            }
+            "--q" => {
+                i += 1;
+                let raw = args.get(i).unwrap_or_else(|| usage());
+                qs = raw
+                    .split(',')
+                    .map(|p| p.parse::<u8>().unwrap_or_else(|_| usage()))
+                    .collect();
+            }
+            "--ssimulacra2-every" => {
+                i += 1;
+                ssimu2_every = Some(
+                    args.get(i)
+                        .and_then(|s| s.parse().ok())
+                        .unwrap_or_else(|| usage()),
+                );
+            }
+            "--threads" => {
+                i += 1;
+                base_cfg.threads = args
+                    .get(i)
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or_else(|| usage());
+            }
+            "--no-ibc" => base_cfg.enable_ibc = false,
+            "--no-cache" => base_cfg.enable_patch_cache = false,
+            "--no-palette" => base_cfg.enable_palette = false,
+            "--no-checker" => base_cfg.enable_checkerboard = false,
+            "--no-tx-skip" => base_cfg.enable_tx_skip = false,
+            "--no-adaptive-chroma" => base_cfg.enable_adaptive_chroma = false,
+            "--no-filter" => base_cfg.enable_postfilter = false,
+            "--no-qpel" => base_cfg.enable_qpel = false,
+            "--no-golden" => base_cfg.enable_golden = false,
+            "--no-key-boost" => base_cfg.enable_key_boost = false,
+            "--per-frame" => per_frame = true,
+            _ => usage(),
+        }
+        i += 1;
+    }
+    if trace_path.is_empty() {
+        usage();
+    }
+
+    // Load all frames upfront so trace I/O is excluded from codec timing and reused across Q sweep.
+    let mut reader = ScapReader::open(&trace_path).expect("open trace");
+    let w = reader.header.width;
+    let h = reader.header.height;
+    let mut frames_bgra: Vec<Vec<u8>> = Vec::with_capacity(max_frames);
+    for _ in 0..max_frames {
+        let mut buf = vec![0u8; w * h * 4];
+        match reader.read_frame(&mut buf).expect("read scap frame") {
+            Some(_) => frames_bgra.push(buf),
+            None => break,
+        }
+    }
+    let n = frames_bgra.len();
+    assert!(n > 0, "empty trace");
+
+    let ssimu2_bin = find_ssimulacra2();
+    let tmp_dir = format!("/tmp/gsc-s2-{}", std::process::id());
+    if ssimu2_every.is_some() && ssimu2_bin.is_some() {
+        let _ = fs::create_dir_all(&tmp_dir);
+    }
+
+    for &q in &qs {
+        let mut cfg = base_cfg.clone();
+        cfg.q = q;
+        let mut enc = EncoderSession::new(cfg.clone());
+        let mut dec = DecoderSession::new(cfg.enable_patch_cache);
+
+        let mut total_bytes = 0usize;
+        let mut key_bytes = 0usize;
+        let mut psnr_sum = 0.0_f64;
+        let mut psnr_finite = 0usize;
+        let mut ssim_sum = 0.0_f64;
+        let mut rgb_psnr_sum = 0.0_f64;
+        let mut s2_scores: Vec<f64> = Vec::new();
+        let mut enc_s = 0.0_f64;
+        let mut dec_s = 0.0_f64;
+        let mut agg = FrameModeBreakdown::default();
+
+        for (fi, bgra) in frames_bgra.iter().enumerate() {
+            let t0 = Instant::now();
+            let res = enc.encode_bgra(bgra, w, h, fi == 0);
+            enc_s += t0.elapsed().as_secs_f64();
+
+            let t1 = Instant::now();
+            let decoded = dec.decode_frame(&res.bytes).expect("decoder must succeed");
+            dec_s += t1.elapsed().as_secs_f64();
+
+            if res.recon != decoded {
+                let first_y = res.recon.y.iter().zip(&decoded.y).position(|(a, b)| a != b);
+                let first_co = res
+                    .recon
+                    .co
+                    .iter()
+                    .zip(&decoded.co)
+                    .position(|(a, b)| a != b);
+                let first_cg = res
+                    .recon
+                    .cg
+                    .iter()
+                    .zip(&decoded.cg)
+                    .position(|(a, b)| a != b);
+                panic!(
+                    "BIT-EXACT MISMATCH at q={q} frame={fi} (y={first_y:?}, co={first_co:?}, cg={first_cg:?})"
+                );
+            }
+
+            if fi == 0 {
+                key_bytes = res.bytes.len();
+            }
+            total_bytes += res.bytes.len();
+            add_breakdown(&mut agg, &res.breakdown);
+
+            let dec_bgra = decoded.to_bgra();
+            let m = score_bgra(bgra, &dec_bgra, w, h);
+            if per_frame {
+                let b = &res.breakdown;
+                println!(
+                    "  f={fi:02}: {:6.1} KB · PSNR-Y {:5.2} · sb(s={} g={} m={} c={}) mb(s={} i={} n={}) b8(s={} i={} c={} k={} ibc={} ca={} p={}) · B(crs={:.1} mod={:.1} mv={:.1} y={:.1} c={:.1} oh={:.1}) gmvs={:?}",
+                    res.bytes.len() as f64 / 1024.0,
+                    m.luma_psnr,
+                    b.sb32_skip,
+                    b.sb32_golden,
+                    b.sb32_global,
+                    b.sb32_solid,
+                    b.mb16_skip,
+                    b.mb16_inter,
+                    b.mb16_intra,
+                    b.b8_skip,
+                    b.b8_inter,
+                    b.b8_intra_coarse,
+                    b.b8_intra_checker,
+                    b.b8_ibc,
+                    b.b8_cache,
+                    b.b8_palette,
+                    b.bits_coarse / 8192.0,
+                    b.bits_modes / 8192.0,
+                    b.bits_mvs / 8192.0,
+                    b.bits_luma / 8192.0,
+                    b.bits_chroma / 8192.0,
+                    b.bytes_overhead as f64 / 1024.0,
+                    &b.global_mvs[..b.global_mvs.len().min(3)],
+                );
+            }
+            if m.luma_psnr.is_finite() {
+                psnr_sum += m.luma_psnr;
+                psnr_finite += 1;
+            }
+            if m.rgb_psnr.is_finite() {
+                rgb_psnr_sum += m.rgb_psnr;
+            }
+            ssim_sum += m.luma_ssim;
+
+            if let (Some(every), Some(bin)) = (ssimu2_every, ssimu2_bin.as_deref())
+                && fi % every == 0
+            {
+                let ref_p = format!("{tmp_dir}/ref-{fi}.png");
+                let dist_p = format!("{tmp_dir}/dist-{fi}.png");
+                write_bgra_as_png(&ref_p, bgra, w, h).expect("write ref png");
+                write_bgra_as_png(&dist_p, &dec_bgra, w, h).expect("write dist png");
+                let out = Command::new(bin)
+                    .args([&ref_p, &dist_p])
+                    .output()
+                    .expect("run ssimulacra2");
+                assert!(out.status.success(), "ssimulacra2 failed");
+                let txt = String::from_utf8_lossy(&out.stdout);
+                let score: f64 = txt.trim().parse().expect("parse ssimulacra2");
+                s2_scores.push(score);
+                let _ = fs::remove_file(&ref_p);
+                let _ = fs::remove_file(&dist_p);
+            }
+        }
+
+        let mean_psnr = if psnr_finite > 0 {
+            psnr_sum / psnr_finite as f64
+        } else {
+            100.0
+        };
+        let mean_rgb = if psnr_finite > 0 {
+            rgb_psnr_sum / psnr_finite as f64
+        } else {
+            100.0
+        };
+        let mean_ssim = ssim_sum / n as f64;
+        let s2_str = if !s2_scores.is_empty() {
+            let mean_s2 = s2_scores.iter().sum::<f64>() / s2_scores.len() as f64;
+            let min_s2 = s2_scores.iter().copied().fold(f64::INFINITY, f64::min);
+            format!(" · S2 {mean_s2:.2} (min {min_s2:.2})")
+        } else {
+            String::new()
+        };
+        let inter_bytes = total_bytes - key_bytes;
+        println!(
+            "q={q:2} (step={:3}): total {:8.1} KB (key {:6.1} KB, inter {:6.1} KB) · PSNR-Y {mean_psnr:.2} dB · RGB {mean_rgb:.2} dB · SSIM {mean_ssim:.4}{s2_str} · enc {:.2}s dec {:.2}s",
+            cfg.qstep(),
+            total_bytes as f64 / 1024.0,
+            key_bytes as f64 / 1024.0,
+            inter_bytes as f64 / 1024.0,
+            enc_s,
+            dec_s,
+        );
+        println!(
+            "     modes: sb32(skip={} gold={} glob={} inter={} intra={} solid={}) mb16(skip={} inter={} intra={} solid={}) b8(skip={} inter={} coarse={} check={} ibc={} cache={} pal={}) chroma(0={} 420={} 444={})",
+            agg.sb32_skip,
+            agg.sb32_golden,
+            agg.sb32_global,
+            agg.sb32_inter,
+            agg.sb32_intra,
+            agg.sb32_solid,
+            agg.mb16_skip,
+            agg.mb16_inter,
+            agg.mb16_intra,
+            agg.mb16_solid,
+            agg.b8_skip,
+            agg.b8_inter,
+            agg.b8_intra_coarse,
+            agg.b8_intra_checker,
+            agg.b8_ibc,
+            agg.b8_cache,
+            agg.b8_palette,
+            agg.chroma_zero,
+            agg.chroma_420,
+            agg.chroma_444,
+        );
+        println!(
+            "     bytes: coarse {:.1} KB · modes {:.1} KB · mvs {:.1} KB · luma {:.1} KB · chroma {:.1} KB · pal {:.1} KB · hdr/tbl {:.1} KB",
+            agg.bits_coarse / 8192.0,
+            agg.bits_modes / 8192.0,
+            agg.bits_mvs / 8192.0,
+            agg.bits_luma / 8192.0,
+            agg.bits_chroma / 8192.0,
+            agg.bits_pal / 8192.0,
+            agg.bytes_overhead as f64 / 1024.0,
+        );
+    }
+    let _ = fs::remove_dir_all(&tmp_dir);
+}
+
+fn add_breakdown(dst: &mut FrameModeBreakdown, src: &FrameModeBreakdown) {
+    dst.sb32_skip += src.sb32_skip;
+    dst.sb32_golden += src.sb32_golden;
+    dst.sb32_global += src.sb32_global;
+    dst.sb32_inter += src.sb32_inter;
+    dst.sb32_intra += src.sb32_intra;
+    dst.sb32_solid += src.sb32_solid;
+    dst.mb16_skip += src.mb16_skip;
+    dst.mb16_inter += src.mb16_inter;
+    dst.mb16_intra += src.mb16_intra;
+    dst.mb16_solid += src.mb16_solid;
+    dst.b8_skip += src.b8_skip;
+    dst.b8_inter += src.b8_inter;
+    dst.b8_intra_coarse += src.b8_intra_coarse;
+    dst.b8_intra_checker += src.b8_intra_checker;
+    dst.b8_ibc += src.b8_ibc;
+    dst.b8_cache += src.b8_cache;
+    dst.b8_palette += src.b8_palette;
+    dst.chroma_zero += src.chroma_zero;
+    dst.chroma_420 += src.chroma_420;
+    dst.chroma_444 += src.chroma_444;
+    dst.bits_coarse += src.bits_coarse;
+    dst.bits_modes += src.bits_modes;
+    dst.bits_mvs += src.bits_mvs;
+    dst.bits_luma += src.bits_luma;
+    dst.bits_chroma += src.bits_chroma;
+    dst.bits_pal += src.bits_pal;
+    dst.bytes_overhead += src.bytes_overhead;
+}
+
+fn find_ssimulacra2() -> Option<String> {
+    for p in [
+        "/opt/homebrew/bin/ssimulacra2",
+        "/usr/local/bin/ssimulacra2",
+    ] {
+        if fs::metadata(p).is_ok() {
+            return Some(p.to_string());
+        }
+    }
+    None
+}
