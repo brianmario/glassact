@@ -22,6 +22,7 @@ final class SystemShortcutTap {
 
     var onKey: (@MainActor (CapturedKey) -> Void)?
     var onEvent: (@MainActor (String) -> Void)?
+    var onInterruption: (@MainActor (_ hadCapturedKeys: Bool) -> Void)?
 
     private(set) var isRunning = false
     private var context: Context?
@@ -50,17 +51,20 @@ final class SystemShortcutTap {
         let lock: OSAllocatedUnfairLock<State>
         let onKey: @MainActor (CapturedKey) -> Void
         let onEvent: @MainActor (String) -> Void
+        let onInterruption: @MainActor (Bool) -> Void
 
         init(capturing: Bool,
              localAccessibility: SystemShortcuts.LocalAccessibility,
              onKey: @escaping @MainActor (CapturedKey) -> Void,
-             onEvent: @escaping @MainActor (String) -> Void) {
+             onEvent: @escaping @MainActor (String) -> Void,
+             onInterruption: @escaping @MainActor (Bool) -> Void) {
             var initial = State()
             initial.capturing = capturing
             initial.localAccessibility = localAccessibility
             self.lock = OSAllocatedUnfairLock(initialState: initial)
             self.onKey = onKey
             self.onEvent = onEvent
+            self.onInterruption = onInterruption
         }
 
         @MainActor
@@ -78,6 +82,15 @@ final class SystemShortcutTap {
                 }
             }
         }
+
+        func noteInterruption(hadCapturedKeys: Bool) {
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard !self.lock.withLock({ $0.stopped }) else { return }
+                    self.onInterruption(hadCapturedKeys)
+                }
+            }
+        }
     }
 
     /// Start the tap thread if not already running. Returns `false` if macOS
@@ -90,8 +103,10 @@ final class SystemShortcutTap {
         }
         let deliverKey = onKey ?? { _ in }
         let deliverEvent = onEvent ?? { _ in }
+        let deliverInterruption = onInterruption ?? { _ in }
         let ctx = Context(capturing: capturing, localAccessibility: localAccessibility,
-                          onKey: deliverKey, onEvent: deliverEvent)
+                          onKey: deliverKey, onEvent: deliverEvent,
+                          onInterruption: deliverInterruption)
         let ready = DispatchSemaphore(value: 0)
 
         let thread = Thread {
@@ -137,8 +152,14 @@ final class SystemShortcutTap {
             return TapHandles(tap: (!state.stopped && state.capturing) ? state.tap : nil)
         }
         if let port = handles.tap, !CGEvent.tapIsEnabled(tap: port) {
+            let hadCaptured = context.lock.withLock { state -> Bool in
+                let had = !state.captureState.capturedKeysDown.isEmpty
+                state.captureState.reset()
+                return had
+            }
             CGEvent.tapEnable(tap: port, enable: true)
             onEvent?("reenabled=health_check")
+            onInterruption?(hadCaptured)
         }
     }
 
@@ -219,13 +240,17 @@ final class SystemShortcutTap {
         let context = Unmanaged<Context>.fromOpaque(userInfo).takeUnretainedValue()
 
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-            let handles = context.lock.withLock { state -> TapHandles in
-                TapHandles(tap: (!state.stopped && state.capturing) ? state.tap : nil)
+            let (handles, hadCaptured) = context.lock.withLock { state -> (TapHandles, Bool) in
+                let had = !state.captureState.capturedKeysDown.isEmpty
+                state.captureState.reset()
+                let h = TapHandles(tap: (!state.stopped && state.capturing) ? state.tap : nil)
+                return (h, had)
             }
             if let portToReenable = handles.tap {
                 CGEvent.tapEnable(tap: portToReenable, enable: true)
                 context.noteEvent(type == .tapDisabledByTimeout ? "reenabled=timeout" : "reenabled=user_input")
             }
+            context.noteInterruption(hadCapturedKeys: hadCaptured)
             return Unmanaged.passUnretained(event)
         }
 

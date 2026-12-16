@@ -281,26 +281,62 @@ public final class ViewerController: @unchecked Sendable {
     /// at this viewer touching the session — an attached agent yields.
     public func sendInput(kind: UInt8, x: Int, y: Int, a: Int, b: Int) {
         agentDriver?.noteHumanInput()
+        let hadModifiers = held.hasHeldModifiers
         held.sent(kind: kind, x: x, y: y, b: b)
         session.sendInput(kind: kind, x: x, y: y, a: a, b: b)
+        notifyHeldModifiersIfChanged(from: hadModifiers)
     }
 
     /// Main thread: what this Viewer's person has pressed on the Host and not released (`HeldInput`).
     public private(set) var held = HeldInput()
 
+    /// Main thread: system uptime (`ProcessInfo.processInfo.systemUptime`, matching
+    /// `NSEvent.timestamp`) of the most recent out-of-band live-HID modifier check
+    /// or full held-input release. Used to drop stale AppKit `flagsChanged(down)`
+    /// events that drain after `SystemShortcutTap` already delivered a shortcut key-up.
+    public private(set) var lastLiveModifierCheckUptime: TimeInterval = 0
+
+    /// Main thread hook notifying an attached `GlassActCanvasView` whenever
+    /// `held.hasHeldModifiers` changes, arming the modifier watchdog only while
+    /// a chord modifier is held (`0` idle timers / `INV-10`).
+    var onHeldModifiersChanged: ((Bool) -> Void)?
+
+    private func notifyHeldModifiersIfChanged(from hadModifiers: Bool) {
+        let hasNow = held.hasHeldModifiers
+        if hasNow != hadModifiers {
+            onHeldModifiersChanged?(hasNow)
+        }
+    }
+
     /// Main thread: release every key and button this Viewer holds on the Host. The app calls it as
     /// its canvas stops taking input (window resigns key, app resigns active, local menu opens,
-    /// sheet begins, or canvas resigns first responder).
+    /// sheet begins, fullscreen/miniaturize/occlusion/Space transition, or canvas resigns first responder).
     public func releaseHeldInput() {
+        let hadModifiers = held.hasHeldModifiers
+        lastLiveModifierCheckUptime = max(lastLiveModifierCheckUptime, ProcessInfo.processInfo.systemUptime)
         for e in held.releaseAll() { session.sendInput(kind: e.kind, x: e.x, y: e.y, a: e.a, b: e.b) }
+        notifyHeldModifiersIfChanged(from: hadModifiers)
     }
 
     /// Main thread: release any chord modifier (⌘/⇧/⌥/⌃) still recorded as held on the Host that
-    /// is no longer down in `modifierFlags` (from an `NSEvent` or live hardware modifier state).
+    /// is no longer down in `modifierFlags` (from an `NSEvent` snapshot).
     public func releaseStaleModifiers(modifierFlags: UInt) {
+        let hadModifiers = held.hasHeldModifiers
         for e in held.releaseStaleModifiers(modifierFlags: modifierFlags) {
             session.sendInput(kind: e.kind, x: e.x, y: e.y, a: e.a, b: e.b)
         }
+        notifyHeldModifiersIfChanged(from: hadModifiers)
+    }
+
+    /// Main thread: reconcile held chord modifiers against live hardware HID modifier state
+    /// (`CGEventSource.flagsState(.hidSystemState)`) and record `atUptime` so a queued older
+    /// AppKit `flagsChanged(down)` cannot re-press a modifier that was already released.
+    public func releaseStaleLiveModifiers(
+        modifierFlags: UInt,
+        atUptime: TimeInterval = ProcessInfo.processInfo.systemUptime
+    ) {
+        lastLiveModifierCheckUptime = max(lastLiveModifierCheckUptime, atUptime)
+        releaseStaleModifiers(modifierFlags: modifierFlags)
     }
 
     /// Main thread: a mouse button's release where the pointer has left the picture: at the last

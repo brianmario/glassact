@@ -101,4 +101,48 @@ import Testing
         // A stale device bit without its side-less flag never yields a held modifier.
         #expect(KeyModifiers.heldChordModifiers(in: 0x08).isEmpty)
     }
+
+    /// Another modifier's device bit (e.g. physical Left ⇧ `0x0002`) must not mask a
+    /// synthetic/remapped modifier whose pair carries only the side-less flag (`0x0018` ⌘,
+    /// `0x0006` ⇧, `0x0060` ⌥, `0x2001` ⌃).
+    @Test func perPairDeviceMasksIsolateMixedPhysicalAndSyntheticModifiers() {
+        // Physical Left ⇧ held (shift | 0x0002) while synthetic ⌘ is pressed (no 0x0018 device bits).
+        let physShiftPlusSynthCmd = Self.lShift | KeyModifiers.command
+        #expect(KeyModifiers.isDown(keyCode: 55, modifierFlags: physShiftPlusSynthCmd) == true)
+        #expect(KeyModifiers.isDown(keyCode: 54, modifierFlags: physShiftPlusSynthCmd) == true)
+        #expect(KeyModifiers.isDown(keyCode: 56, modifierFlags: physShiftPlusSynthCmd) == true)
+        #expect(KeyModifiers.isDown(keyCode: 60, modifierFlags: physShiftPlusSynthCmd) == false)
+
+        // Synthetic ⌘ released while physical Left ⇧ stays held -> ⌘ reads up.
+        #expect(KeyModifiers.isDown(keyCode: 55, modifierFlags: Self.lShift) == false)
+        #expect(KeyModifiers.isDown(keyCode: 54, modifierFlags: Self.lShift) == false)
+
+        // Physical Left ⌘ held (command | 0x0008) while synthetic ⇧, ⌥, or ⌃ is pressed.
+        #expect(KeyModifiers.isDown(keyCode: 56, modifierFlags: Self.lCmd | KeyModifiers.shift) == true)
+        #expect(KeyModifiers.isDown(keyCode: 58, modifierFlags: Self.lCmd | KeyModifiers.option) == true)
+        #expect(KeyModifiers.isDown(keyCode: 59, modifierFlags: Self.lCmd | KeyModifiers.control) == true)
+        #expect(KeyModifiers.isDown(keyCode: 62, modifierFlags: Self.lCmd | KeyModifiers.control) == true)
+
+        // Right ⌃ device bit (0x2000) isolates Left vs Right ⌃ without affecting synthetic ⌘.
+        let rCtrlPlusSynthCmd: UInt = KeyModifiers.control | 0x2000 | KeyModifiers.command
+        #expect(KeyModifiers.isDown(keyCode: 62, modifierFlags: rCtrlPlusSynthCmd) == true)
+        #expect(KeyModifiers.isDown(keyCode: 59, modifierFlags: rCtrlPlusSynthCmd) == false)
+        #expect(KeyModifiers.isDown(keyCode: 55, modifierFlags: rCtrlPlusSynthCmd) == true)
+
+        // Orphan device bit without its side-less flag never counts as down.
+        #expect(KeyModifiers.isDown(keyCode: 55, modifierFlags: 0x0008) == false)
+        #expect(KeyModifiers.isDown(keyCode: 56, modifierFlags: 0x0002) == false)
+        #expect(KeyModifiers.isDown(keyCode: 58, modifierFlags: 0x0020) == false)
+        #expect(KeyModifiers.isDown(keyCode: 62, modifierFlags: 0x2000) == false)
+    }
+
+    @Test func flagsForHeldKeyCodesProducesAuthoritativeMouseAndScrollFlags() {
+        #expect(KeyModifiers.flags(forHeldKeyCodes: []) == 0)
+        #expect(KeyModifiers.flags(forHeldKeyCodes: [0, 9, 49, 57]) == 0)
+        #expect(KeyModifiers.flags(forHeldKeyCodes: [55]) == UInt32(Self.lCmd))
+        #expect(KeyModifiers.flags(forHeldKeyCodes: [54]) == UInt32(Self.rCmd))
+        #expect(KeyModifiers.flags(forHeldKeyCodes: [54, 56]) == UInt32(Self.rCmd | Self.lShift))
+        #expect(KeyModifiers.flags(forHeldKeyCodes: [62, 61, 63])
+            == UInt32(KeyModifiers.control | 0x2000 | KeyModifiers.option | 0x0040 | KeyModifiers.function))
+    }
 }

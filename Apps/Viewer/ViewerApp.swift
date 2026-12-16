@@ -196,6 +196,9 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         systemShortcutTap.onEvent = { detail in
             SessionLog.shared.write("system_shortcuts", detail)
         }
+        systemShortcutTap.onInterruption = { [weak self] hadCapturedKeys in
+            self?.handleSystemShortcutTapInterruption(hadCapturedKeys: hadCapturedKeys)
+        }
         NotificationCenter.default.addObserver(forName: ViewerSettings.sendSystemShortcutsChanged, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self else { return }
@@ -212,6 +215,14 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         NotificationCenter.default.addObserver(forName: NSMenu.didEndTrackingNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
                 self?.menuTracking = false
+                self?.updateSystemShortcutCapture()
+            }
+        }
+        NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.activeSpaceDidChangeNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.controller?.releaseHeldInput()
                 self?.updateSystemShortcutCapture()
             }
         }
@@ -2235,9 +2246,15 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             forName: NSWindow.didChangeOcclusionStateNotification, object: window,
             queue: .main) { [weak self, weak window] _ in
             MainActor.assumeIsolated {
-                guard let window else { return }
-                self?.controller?.windowVisibilityChanged(
-                    visible: window.occlusionState.contains(.visible))
+                guard let self, let window else { return }
+                let visible = window.occlusionState.contains(.visible)
+                if !visible {
+                    self.controller?.releaseHeldInput()
+                    self.updateSystemShortcutCapture(forceInactive: true)
+                } else {
+                    self.updateSystemShortcutCapture()
+                }
+                self.controller?.windowVisibilityChanged(visible: visible)
             }
         }
         connectWindow?.orderOut(nil)
@@ -2323,6 +2340,8 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
 
     func windowWillEnterFullScreen(_ notification: Notification) {
         guard let window = notification.object as? NSWindow, window == canvasWindow else { return }
+        controller?.releaseHeldInput()
+        updateSystemShortcutCapture(forceInactive: true)
         inFullScreenTransition = true
         (window.contentView as? CanvasView)?.stopPresenting()
         windowedLimits = (window.contentMaxSize, window.contentAspectRatio)
@@ -2334,6 +2353,7 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         guard let window = notification.object as? NSWindow, window == canvasWindow else { return }
         inFullScreenTransition = false
         (window.contentView as? CanvasView)?.startPresenting()
+        updateSystemShortcutCapture()
         SessionLog.shared.write("full_screen", "on=1 size=\(Int(window.frame.width))x\(Int(window.frame.height))")
         scheduleVirtualDisplayResize()
         reshapeHostForFullScreen(window)
@@ -2375,6 +2395,8 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
 
     func windowWillExitFullScreen(_ notification: Notification) {
         guard let window = notification.object as? NSWindow, window == canvasWindow else { return }
+        controller?.releaseHeldInput()
+        updateSystemShortcutCapture(forceInactive: true)
         inFullScreenTransition = true
         (window.contentView as? CanvasView)?.stopPresenting()
     }
@@ -2388,6 +2410,7 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         }
         inFullScreenTransition = false
         (window.contentView as? CanvasView)?.startPresenting()
+        updateSystemShortcutCapture()
         SessionLog.shared.write("full_screen", "on=0")
         scheduleVirtualDisplayResize()
         // (after a reshape, its restore asks for the session's own geometry; else Scale Down re-fits
@@ -2401,6 +2424,18 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         guard window == canvasWindow else { return }
         inFullScreenTransition = false
         (window.contentView as? CanvasView)?.startPresenting()
+        updateSystemShortcutCapture()
+    }
+
+    func windowWillMiniaturize(_ notification: Notification) {
+        guard let window = notification.object as? NSWindow, window === canvasWindow else { return }
+        controller?.releaseHeldInput()
+        updateSystemShortcutCapture(forceInactive: true)
+    }
+
+    func windowDidDeminiaturize(_ notification: Notification) {
+        guard let window = notification.object as? NSWindow, window === canvasWindow else { return }
+        updateSystemShortcutCapture()
     }
 
     // MARK: - Virtual Display follows the window
@@ -2753,10 +2788,23 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         controller.sendInput(kind: key.isKeyDown ? 5 : 6, x: Int(key.keyCode), y: 0, a: forwarded, b: 0)
         if !key.isKeyDown {
             // The tap delivers keyDown/keyUp on DispatchQueue.main.async while AppKit delivers
-            // flagsChanged on its own event queue. If ⌘/⇧/⌥/⌃ was already let go before keyDown
-            // ran, reconcileModifiers re-pressed it for the shortcut; release any modifier no
-            // longer held locally right after the shortcut key goes up.
-            controller.releaseStaleModifiers(modifierFlags: NSEvent.modifierFlags.rawValue)
+            // flagsChanged on its own event queue. Cross-check live HID modifier state right after
+            // the shortcut key goes up (stamping systemUptime so an older queued AppKit
+            // flagsChanged(down) cannot re-press a modifier that was already let go).
+            controller.releaseStaleLiveModifiers(
+                modifierFlags: GlassActCanvasView.currentHIDModifierFlags()
+            )
+        }
+    }
+
+    private func handleSystemShortcutTapInterruption(hadCapturedKeys: Bool) {
+        guard let controller else { return }
+        if hadCapturedKeys || !isSessionAcceptingSystemShortcuts {
+            controller.releaseHeldInput()
+        } else {
+            controller.releaseStaleLiveModifiers(
+                modifierFlags: GlassActCanvasView.currentHIDModifierFlags()
+            )
         }
     }
 }
