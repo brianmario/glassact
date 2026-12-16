@@ -87,6 +87,7 @@ enum HostXPCWire {
         case viewerBye = 25
         case audioConfig = 26
         case audioFeedback = 27
+        case diagnosticsBundle = 28
     }
 
     struct TransportStats: Equatable, Sendable {
@@ -583,10 +584,18 @@ enum HostXPCWire {
             xpc_dictionary_set_uint64(dict, "d", UInt64(jitterUS))
             xpc_dictionary_set_uint64(dict, "e", UInt64(playoutDelayUS))
 
+        case let .diagnosticsBundle(requestID, files):
+            guard files.count <= ControlMessage.maxDiagnosticsBundleFiles,
+                  files.allSatisfy(ControlMessage.isSafeLogName)
+            else { return nil }
+            xpc_dictionary_set_uint64(dict, "k", InboundControlKind.diagnosticsBundle.rawValue)
+            xpc_dictionary_set_uint64(dict, "a", UInt64(requestID))
+            setString(dict, "str", files.joined(separator: "\n"))
+
         // Host-originated messages are strictly disallowed from Service → App.
         case .hello, .scroll, .cursorPos, .cursorImage, .windowList, .uiTree, .agentScope,
              .hostNotice, .hostDisplay, .displayList, .displaySelected, .displaySnapshot,
-             .textFocus, .unlockState:
+             .textFocus, .unlockState, .diagnosticsCollect, .diagnosticsResult:
             return nil
         }
 
@@ -812,6 +821,17 @@ enum HostXPCWire {
             return .audioFeedback(generation: UInt16(gen), lossPermille: UInt16(loss),
                                   unrecoveredPermille: UInt16(unrec),
                                   jitterUS: UInt32(jitter), playoutDelayUS: UInt32(delay))
+
+        case .diagnosticsBundle:
+            let reqID = xpc_dictionary_get_uint64(dict, "a")
+            guard reqID <= UInt64(UInt32.max),
+                  let joined = getString(dict, "str")
+            else { return nil }
+            let files = joined.isEmpty ? [] : joined.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+            guard files.count <= ControlMessage.maxDiagnosticsBundleFiles,
+                  files.allSatisfy(ControlMessage.isSafeLogName)
+            else { return nil }
+            return .diagnosticsBundle(requestID: UInt32(reqID), files: files)
         }
     }
 

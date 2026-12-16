@@ -111,6 +111,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver, @unchecked
             capabilities: .all,
             dataDirectory: Self.dataDirectory,
             viewerLogsDirectory: AppPaths.logsDirectory.appendingPathComponent("from-viewer"),
+            persistStatusLog: true,
             rateLimit: Self.rateLimit(forMbit: initialMbit),
             lockOnDisconnect: initialLock,
             lockGraceSeconds: Self.lockGraceSeconds
@@ -196,6 +197,12 @@ final class HostController: NSObject, SCContentSharingPickerObserver, @unchecked
             self.authorizedViewers.noteLabel(peer.fingerprint, label: label)
             self.approvalsChanged()
         }
+        server.hostDiagnosticsMetadataProvider = {
+            HostDiagnosticsMetadata.current(
+                usesSandboxedNetworkService: Self.usesSandboxedNetworkService,
+                surroundAudioDriverStatus: Self.describeAudioDriverStatus(VirtualAudioDriverInstaller.status())
+            )
+        }
         return server
     }
 
@@ -242,6 +249,28 @@ final class HostController: NSObject, SCContentSharingPickerObserver, @unchecked
 
     func timedRecording(delaySeconds: Double = 5, durationSeconds: Double = 30) {
         shareServer.timedRecording(delaySeconds: delaySeconds, durationSeconds: durationSeconds)
+    }
+
+    var diagnosticsDirectory: URL { shareServer.diagnosticsDirectory }
+
+    func saveDiagnosticsBundle(
+        completion: @escaping @MainActor (Result<DiagnosticsBundleStore.SavedBundle, any Error>) -> Void
+    ) {
+        shareServer.saveDiagnosticsBundle { result in
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated { completion(result) }
+            }
+        }
+    }
+
+    private static func describeAudioDriverStatus(_ status: VirtualAudioDriverStatus) -> String {
+        switch status {
+        case .notBundled: "notBundled"
+        case .notInstalled: "notInstalled"
+        case let .installedNotLoaded(version): "installedNotLoaded(\(version))"
+        case let .updateAvailable(installed, bundled): "updateAvailable(\(installed)->\(bundled))"
+        case let .ready(version): "ready(\(version))"
+        }
     }
 
     func recoverInterruptedTraces() { shareServer.recoverInterruptedTraces() }

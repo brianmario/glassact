@@ -10,8 +10,8 @@ import GlassActCore
 public protocol InputEventSink: AnyObject, Sendable {
     var isTrusted: Bool { get }
     func currentPointerLocation() -> CGPoint?
-    func postMouse(type: CGEventType, at point: CGPoint, button: CGMouseButton, clickState: Int64)
-    func postScroll(pixels: Bool, deltaX: Int32, deltaY: Int32)
+    func postMouse(type: CGEventType, at point: CGPoint, button: CGMouseButton, clickState: Int64, heldKeyCodes: Set<Int>)
+    func postScroll(pixels: Bool, deltaX: Int32, deltaY: Int32, heldKeyCodes: Set<Int>)
     func postKey(code: CGKeyCode, keyDown: Bool, repeated: Bool, rawFlags: UInt32, heldKeyCodes: Set<Int>)
     func postKeyPress(code: CGKeyCode)
     func postUnicodeChunk(_ utf16: [UInt16])
@@ -19,8 +19,20 @@ public protocol InputEventSink: AnyObject, Sendable {
 }
 
 /// Default macOS HID event sink posting through `CGEvent.post(tap: .cghidEventTap)`
-/// on a private keyboard event source (isolated from physical keyboard modifier state).
+/// on a private event source (isolated from physical keyboard and WindowServer
+/// `combinedSessionState` races).
 public final class CGEventInputSink: InputEventSink, @unchecked Sendable {
+    private static let clearedModifierBits: UInt64 =
+        CGEventFlags.maskAlphaShift.rawValue
+        | CGEventFlags.maskShift.rawValue
+        | CGEventFlags.maskControl.rawValue
+        | CGEventFlags.maskAlternate.rawValue
+        | CGEventFlags.maskCommand.rawValue
+        | CGEventFlags.maskNumericPad.rawValue
+        | CGEventFlags.maskHelp.rawValue
+        | CGEventFlags.maskSecondaryFn.rawValue
+        | 0x207F
+
     private let keySource = CGEventSource(stateID: .privateState)
 
     public init() {}
@@ -33,17 +45,53 @@ public final class CGEventInputSink: InputEventSink, @unchecked Sendable {
         CGEvent(source: nil)?.location
     }
 
-    public func postMouse(type: CGEventType, at point: CGPoint, button: CGMouseButton, clickState: Int64) {
-        guard let ev = CGEvent(mouseEventSource: nil, mouseType: type,
-                               mouseCursorPosition: point, mouseButton: button) else { return }
+    /// Constructs a mouse `CGEvent` on the private `keySource` with authoritative
+    /// modifier flags derived from `heldKeyCodes` (preserving non-modifier flags
+    /// such as `.maskNonCoalesced`). Using `source: nil` would read
+    /// `kCGEventSourceStateCombinedSessionState`, which can still carry stale
+    /// `.maskCommand` right after an asynchronous `.cghidEventTap` `keyUp(55)`.
+    public func makeMouseEvent(
+        type: CGEventType,
+        at point: CGPoint,
+        button: CGMouseButton,
+        clickState: Int64,
+        heldKeyCodes: Set<Int>
+    ) -> CGEvent? {
+        guard let ev = CGEvent(mouseEventSource: keySource, mouseType: type,
+                               mouseCursorPosition: point, mouseButton: button) else { return nil }
         if clickState > 0 { ev.setIntegerValueField(.mouseEventClickState, value: clickState) }
-        ev.post(tap: .cghidEventTap)
+        Self.stampHeldModifiers(heldKeyCodes, onto: ev)
+        return ev
     }
 
-    public func postScroll(pixels: Bool, deltaX: Int32, deltaY: Int32) {
-        guard let ev = CGEvent(scrollWheelEvent2Source: nil, units: pixels ? .pixel : .line,
-                               wheelCount: 2, wheel1: deltaY, wheel2: deltaX, wheel3: 0) else { return }
-        ev.post(tap: .cghidEventTap)
+    /// Constructs a scroll `CGEvent` on the private `keySource` with authoritative
+    /// modifier flags derived from `heldKeyCodes`.
+    public func makeScrollEvent(
+        pixels: Bool,
+        deltaX: Int32,
+        deltaY: Int32,
+        heldKeyCodes: Set<Int>
+    ) -> CGEvent? {
+        guard let ev = CGEvent(scrollWheelEvent2Source: keySource, units: pixels ? .pixel : .line,
+                               wheelCount: 2, wheel1: deltaY, wheel2: deltaX, wheel3: 0) else { return nil }
+        Self.stampHeldModifiers(heldKeyCodes, onto: ev)
+        return ev
+    }
+
+    private static func stampHeldModifiers(_ heldKeyCodes: Set<Int>, onto event: CGEvent) {
+        let base = event.flags.rawValue & ~clearedModifierBits
+        let held = UInt64(KeyModifiers.flags(forHeldKeyCodes: heldKeyCodes))
+        event.flags = CGEventFlags(rawValue: base | held)
+    }
+
+    public func postMouse(type: CGEventType, at point: CGPoint, button: CGMouseButton, clickState: Int64, heldKeyCodes: Set<Int>) {
+        makeMouseEvent(type: type, at: point, button: button, clickState: clickState, heldKeyCodes: heldKeyCodes)?
+            .post(tap: .cghidEventTap)
+    }
+
+    public func postScroll(pixels: Bool, deltaX: Int32, deltaY: Int32, heldKeyCodes: Set<Int>) {
+        makeScrollEvent(pixels: pixels, deltaX: deltaX, deltaY: deltaY, heldKeyCodes: heldKeyCodes)?
+            .post(tap: .cghidEventTap)
     }
 
     public func postKey(code: CGKeyCode, keyDown: Bool, repeated: Bool, rawFlags: UInt32, heldKeyCodes: Set<Int>) {
@@ -154,9 +202,9 @@ public final class HostInputInjector: @unchecked Sendable {
         case 1: // move (or drag if a button is held)
             if mouseButtonsDown != 0 {
                 let (type, button) = draggedTypeForHeldButton()
-                sink.postMouse(type: type, at: pt, button: button, clickState: heldClickState)
+                sink.postMouse(type: type, at: pt, button: button, clickState: heldClickState, heldKeyCodes: keysDown)
             } else {
-                sink.postMouse(type: .mouseMoved, at: pt, button: .left, clickState: 0)
+                sink.postMouse(type: .mouseMoved, at: pt, button: .left, clickState: 0, heldKeyCodes: keysDown)
             }
         case 2, 3: // mouse down / up
             let button: CGMouseButton = b == 1 ? .right : (b == 2 ? .center : .left)
@@ -177,10 +225,33 @@ public final class HostInputInjector: @unchecked Sendable {
             // time, apps would see only single clicks.
             let clickState = Int64(max(1, min(a, 32)))
             if kind == 2 { heldClickState = clickState }
-            sink.postMouse(type: type, at: pt, button: button, clickState: clickState)
+            sink.postMouse(type: type, at: pt, button: button, clickState: clickState, heldKeyCodes: keysDown)
         case 4, 7: // scroll: 4 = lines (wheel mouse), 7 = points (trackpad)
-            sink.postScroll(pixels: kind == 7, deltaX: Int32(a), deltaY: Int32(b))
+            sink.postScroll(pixels: kind == 7, deltaX: Int32(a), deltaY: Int32(b), heldKeyCodes: keysDown)
         case 5, 6: // key down / up
+            let rawFlags = UInt32(bitPattern: Int32(a))
+            // Self-heal any chord modifier (⌘, ⇧, ⌥, ⌃) still recorded in keysDown
+            // whose side-less bit is absent from this non-modifier key event's
+            // authoritative flags, so a lost modifier-up can never stay latched for
+            // subsequent mouse clicks or scrolls.
+            if !(54...63).contains(canvasX), !keysDown.isEmpty {
+                var stale: [Int] = []
+                for code in keysDown where code >= 0 && code <= Int(UInt16.max)
+                    && KeyModifiers.isChordModifier(UInt16(code))
+                    && (UInt(rawFlags) & KeyModifiers.sideLessBit(forChordModifier: code)) == 0 {
+                    stale.append(code)
+                }
+                if !stale.isEmpty {
+                    stale.sort()
+                    let capsOnly = rawFlags & KeyModifiers.forwarded(1 << 16)
+                    for code in stale {
+                        keysDown.remove(code)
+                        let remaining = KeyModifiers.forwarded(UInt(KeyModifiers.flags(forHeldKeyCodes: keysDown))) | capsOnly
+                        sink.postKey(code: CGKeyCode(code), keyDown: false, repeated: false,
+                                     rawFlags: remaining, heldKeyCodes: keysDown)
+                    }
+                }
+            }
             // A down for a key already down is the Viewer's key repeat: mark it
             // one, as a keyboard's repeats are (and Screen Sharing's), so apps
             // and VMs don't read it as a fresh press.
@@ -192,7 +263,7 @@ public final class HostInputInjector: @unchecked Sendable {
                 onTextFocusPoke()
             }
             sink.postKey(code: CGKeyCode(canvasX), keyDown: kind == 5, repeated: repeated,
-                         rawFlags: UInt32(bitPattern: Int32(a)), heldKeyCodes: keysDown)
+                         rawFlags: rawFlags, heldKeyCodes: keysDown)
         default:
             break
         }
@@ -255,11 +326,12 @@ public final class HostInputInjector: @unchecked Sendable {
         for code in keysDown {
             sink.postKeyRelease(code: CGKeyCode(code))
         }
+        keysDown.removeAll()
         let at = sink.currentPointerLocation() ?? .zero
         for (bit, type, button) in [(0, CGEventType.leftMouseUp, CGMouseButton.left),
                                     (1, .rightMouseUp, .right), (2, .otherMouseUp, .center)]
         where mouseButtonsDown & (1 << bit) != 0 {
-            sink.postMouse(type: type, at: at, button: button, clickState: 0)
+            sink.postMouse(type: type, at: at, button: button, clickState: 0, heldKeyCodes: [])
         }
         return (releasedKeys, hadMouse)
     }
@@ -272,9 +344,9 @@ public final class HostInputInjector: @unchecked Sendable {
         guard sink.isTrusted else { return }
         if mouseButtonsDown != 0 {
             let (type, button) = draggedTypeForHeldButton()
-            sink.postMouse(type: type, at: point, button: button, clickState: heldClickState)
+            sink.postMouse(type: type, at: point, button: button, clickState: heldClickState, heldKeyCodes: keysDown)
         } else {
-            sink.postMouse(type: .mouseMoved, at: point, button: .left, clickState: 0)
+            sink.postMouse(type: .mouseMoved, at: point, button: .left, clickState: 0, heldKeyCodes: keysDown)
         }
     }
 

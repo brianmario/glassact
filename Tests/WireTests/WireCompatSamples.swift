@@ -38,6 +38,9 @@ enum WireCompatSamples {
         .hostDisplay(width: 5120, height: 2880),
         .audioConfig(bitrateBPS: 160_000, frameDuration: 1, fecMode: 0),
         .audioFeedback(generation: 3, lossPermille: 50, unrecoveredPermille: 5, jitterUS: 4_000, playoutDelayUS: 12_000),
+        .diagnosticsCollect(requestID: 7),
+        .diagnosticsBundle(requestID: 7, files: ["viewer.log", "viewer-snapshot.json"]),
+        .diagnosticsResult(requestID: 7, status: DiagnosticsStatus.ok, message: "bundle.zip"),
         // display choice (0x60–0x62), text focus (0x64), overview snapshots (0x65–0x66), and remote unlock (0x67–0x68):
         // as Duo Desktop's builds encode them
         .displayList(displays: [WireDisplay(displayID: 1, name: "Studio", x: -1, y: 0, width: 2560, height: 1440,

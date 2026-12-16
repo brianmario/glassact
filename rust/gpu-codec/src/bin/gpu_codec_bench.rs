@@ -12,13 +12,18 @@ use std::process::Command;
 use std::time::Instant;
 
 use glassact_gpu_codec::color::score_bgra;
+#[cfg(target_os = "macos")]
+use glassact_gpu_codec::metal_decoder::MetalDecoderSession;
+#[cfg(target_os = "macos")]
+use glassact_gpu_codec::metal_encoder::MetalEncoderSession;
 use glassact_gpu_codec::scap::{ScapReader, write_bgra_as_png};
 use glassact_gpu_codec::{DecoderSession, EncoderConfig, EncoderSession, FrameModeBreakdown};
 
 fn usage() -> ! {
     eprintln!(
         "usage: gpu-codec-bench --trace <file.scap> [--frames N] [--q Q1,Q2,...] \
-         [--threads N] [--ssimulacra2-every K] [--no-ibc] [--no-cache] [--no-palette] \
+         [--threads N] [--ssimulacra2-every K] [--metal-enc] [--metal-dec] [--metal] [--verify-cpu] \
+         [--no-score] [--digest] [--no-ibc] [--no-cache] [--no-palette] \
          [--no-checker] [--no-tx-skip] [--no-adaptive-chroma] [--no-filter] [--no-qpel] \
          [--no-golden] [--no-key-boost] [--per-frame]"
     );
@@ -32,6 +37,11 @@ fn main() {
     let mut qs: Vec<u8> = vec![12, 20, 28, 36];
     let mut ssimu2_every: Option<usize> = None;
     let mut per_frame = false;
+    let mut metal_enc = false;
+    let mut metal_dec = false;
+    let mut verify_cpu = false;
+    let mut no_score = false;
+    let mut print_digest = false;
     let mut base_cfg = EncoderConfig::default();
 
     let mut i = 1;
@@ -82,6 +92,15 @@ fn main() {
             "--no-golden" => base_cfg.enable_golden = false,
             "--no-key-boost" => base_cfg.enable_key_boost = false,
             "--per-frame" => per_frame = true,
+            "--metal-enc" => metal_enc = true,
+            "--metal-dec" => metal_dec = true,
+            "--metal" => {
+                metal_enc = true;
+                metal_dec = true;
+            }
+            "--verify-cpu" => verify_cpu = true,
+            "--no-score" => no_score = true,
+            "--digest" => print_digest = true,
             _ => usage(),
         }
         i += 1;
@@ -116,6 +135,22 @@ fn main() {
         cfg.q = q;
         let mut enc = EncoderSession::new(cfg.clone());
         let mut dec = DecoderSession::new(cfg.enable_patch_cache);
+        #[cfg(target_os = "macos")]
+        let mut gpu_enc_opt = if metal_enc {
+            Some(MetalEncoderSession::new(cfg.clone()).expect("MetalEncoderSession::new"))
+        } else {
+            None
+        };
+        #[cfg(target_os = "macos")]
+        let mut gpu_dec_opt = if metal_dec {
+            Some(
+                MetalDecoderSession::new(cfg.enable_patch_cache).expect("MetalDecoderSession::new"),
+            )
+        } else {
+            None
+        };
+        #[cfg(not(target_os = "macos"))]
+        let _ = (metal_enc, metal_dec, verify_cpu);
 
         let mut total_bytes = 0usize;
         let mut key_bytes = 0usize;
@@ -126,99 +161,270 @@ fn main() {
         let mut s2_scores: Vec<f64> = Vec::new();
         let mut enc_s = 0.0_f64;
         let mut dec_s = 0.0_f64;
+        let mut menc_up_s = 0.0_f64;
+        let mut menc_gpu_wall_s = 0.0_f64;
+        let mut menc_gpu_exec_s = 0.0_f64;
+        let mut menc_gmv_s = 0.0_f64;
+        let mut menc_ser_s = 0.0_f64;
+        let mut menc_cache_s = 0.0_f64;
+        let mut menc_total_s = 0.0_f64;
+        let mut menc_inter_s = 0.0_f64;
+        let mut menc_inter_exec_s = 0.0_f64;
+        let mut gpu_parse_s = 0.0_f64;
+        let mut gpu_exec_s = 0.0_f64;
+        let mut gpu_wall_s = 0.0_f64;
+        let mut gpu_cache_s = 0.0_f64;
+        let mut gpu_total_s = 0.0_f64;
+        let mut gpu_inter_s = 0.0_f64;
+        let mut gpu_inter_exec_s = 0.0_f64;
         let mut agg = FrameModeBreakdown::default();
+        let mut stream_fnv: u64 = 0xcbf2_9ce4_8422_2325;
 
         for (fi, bgra) in frames_bgra.iter().enumerate() {
-            let t0 = Instant::now();
-            let res = enc.encode_bgra(bgra, w, h, fi == 0);
-            enc_s += t0.elapsed().as_secs_f64();
+            let (bytes, breakdown, cpu_enc_recon) = {
+                #[cfg(target_os = "macos")]
+                if let Some(gpu_enc) = gpu_enc_opt.as_mut() {
+                    let mres = gpu_enc
+                        .encode_bgra(bgra, w, h, fi == 0)
+                        .expect("metal encoder must succeed");
+                    let mt = mres.timing;
+                    menc_up_s += mt.upload_s;
+                    menc_gpu_wall_s += mt.gpu_wall_s;
+                    menc_gpu_exec_s += mt.gpu_exec_s;
+                    menc_gmv_s += mt.cpu_gmv_s;
+                    menc_ser_s += mt.cpu_serialize_s;
+                    menc_cache_s += mt.cache_update_s;
+                    menc_total_s += mt.total_s;
+                    if fi > 0 {
+                        menc_inter_s += mt.total_s;
+                        menc_inter_exec_s += mt.gpu_exec_s;
+                    }
+                    enc_s += mt.total_s;
+                    (mres.bytes, mres.breakdown, None)
+                } else {
+                    let t0 = Instant::now();
+                    let res = enc.encode_bgra(bgra, w, h, fi == 0);
+                    enc_s += t0.elapsed().as_secs_f64();
+                    (res.bytes, res.breakdown, Some(res.recon))
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    let t0 = Instant::now();
+                    let res = enc.encode_bgra(bgra, w, h, fi == 0);
+                    enc_s += t0.elapsed().as_secs_f64();
+                    (res.bytes, res.breakdown, Some(res.recon))
+                }
+            };
 
-            let t1 = Instant::now();
-            let decoded = dec.decode_frame(&res.bytes).expect("decoder must succeed");
-            dec_s += t1.elapsed().as_secs_f64();
-
-            if res.recon != decoded {
-                let first_y = res.recon.y.iter().zip(&decoded.y).position(|(a, b)| a != b);
-                let first_co = res
-                    .recon
-                    .co
-                    .iter()
-                    .zip(&decoded.co)
-                    .position(|(a, b)| a != b);
-                let first_cg = res
-                    .recon
-                    .cg
-                    .iter()
-                    .zip(&decoded.cg)
-                    .position(|(a, b)| a != b);
-                panic!(
-                    "BIT-EXACT MISMATCH at q={q} frame={fi} (y={first_y:?}, co={first_co:?}, cg={first_cg:?})"
-                );
+            let mut dec_bgra_owned: Vec<u8> = Vec::new();
+            {
+                #[cfg(target_os = "macos")]
+                if let Some(gpu_dec) = gpu_dec_opt.as_mut() {
+                    let (gbgra, gt) = gpu_dec
+                        .decode_frame_bgra(&bytes)
+                        .expect("metal decoder must succeed");
+                    gpu_parse_s += gt.cpu_parse_s;
+                    gpu_exec_s += gt.gpu_exec_s;
+                    gpu_wall_s += gt.gpu_wall_s;
+                    gpu_cache_s += gt.cache_update_s;
+                    gpu_total_s += gt.total_s;
+                    if fi > 0 {
+                        gpu_inter_s += gt.total_s;
+                        gpu_inter_exec_s += gt.gpu_exec_s;
+                    }
+                    dec_s += gt.total_s;
+                    if verify_cpu {
+                        let cpu_ycc = dec.decode_frame(&bytes).expect("cpu dec");
+                        if let Some(gpu_enc) = gpu_enc_opt.as_ref() {
+                            let enc_ycc = gpu_enc.recon_ycc();
+                            assert_eq!(enc_ycc, cpu_ycc, "metal_enc!=cpu_dec at q={q} f={fi}");
+                        } else if let Some(ref enc_ycc) = cpu_enc_recon {
+                            assert_eq!(enc_ycc, &cpu_ycc, "enc!=cpu_dec at q={q} f={fi}");
+                        }
+                        let cpu_bgra = cpu_ycc.to_bgra();
+                        assert_eq!(
+                            gbgra,
+                            &cpu_bgra[..],
+                            "METAL DEC BGRA MISMATCH at q={q} f={fi}"
+                        );
+                    }
+                    if !no_score {
+                        let m = score_bgra(bgra, gbgra, w, h);
+                        if per_frame {
+                            let b = &breakdown;
+                            println!(
+                                "  f={fi:02}: {:6.1} KB · PSNR-Y {:5.2} · sb(s={} g={} m={} c={}) mb(s={} i={} n={}) b8(s={} i={} c={} k={} ibc={} ca={} p={}) · B(crs={:.1} mod={:.1} mv={:.1} y={:.1} c={:.1} oh={:.1}) gmvs={:?}",
+                                bytes.len() as f64 / 1024.0,
+                                m.luma_psnr,
+                                b.sb32_skip,
+                                b.sb32_golden,
+                                b.sb32_global,
+                                b.sb32_solid,
+                                b.mb16_skip,
+                                b.mb16_inter,
+                                b.mb16_intra,
+                                b.b8_skip,
+                                b.b8_inter,
+                                b.b8_intra_coarse,
+                                b.b8_intra_checker,
+                                b.b8_ibc,
+                                b.b8_cache,
+                                b.b8_palette,
+                                b.bits_coarse / 8192.0,
+                                b.bits_modes / 8192.0,
+                                b.bits_mvs / 8192.0,
+                                b.bits_luma / 8192.0,
+                                b.bits_chroma / 8192.0,
+                                b.bytes_overhead as f64 / 1024.0,
+                                &b.global_mvs[..b.global_mvs.len().min(3)],
+                            );
+                        }
+                        if m.luma_psnr.is_finite() {
+                            psnr_sum += m.luma_psnr;
+                            psnr_finite += 1;
+                        }
+                        if m.rgb_psnr.is_finite() {
+                            rgb_psnr_sum += m.rgb_psnr;
+                        }
+                        ssim_sum += m.luma_ssim;
+                        if let (Some(every), Some(bin)) = (ssimu2_every, ssimu2_bin.as_deref())
+                            && fi % every == 0
+                        {
+                            let ref_p = format!("{tmp_dir}/ref-{fi}.png");
+                            let dist_p = format!("{tmp_dir}/dist-{fi}.png");
+                            write_bgra_as_png(&ref_p, bgra, w, h).expect("write ref png");
+                            write_bgra_as_png(&dist_p, gbgra, w, h).expect("write dist png");
+                            let out = Command::new(bin)
+                                .args([&ref_p, &dist_p])
+                                .output()
+                                .expect("run ssimulacra2");
+                            assert!(out.status.success(), "ssimulacra2 failed");
+                            let txt = String::from_utf8_lossy(&out.stdout);
+                            let score: f64 = txt.trim().parse().expect("parse ssimulacra2");
+                            s2_scores.push(score);
+                            let _ = fs::remove_file(&ref_p);
+                            let _ = fs::remove_file(&dist_p);
+                        }
+                    }
+                } else {
+                    let t1 = Instant::now();
+                    let decoded = dec.decode_frame(&bytes).expect("decoder must succeed");
+                    dec_s += t1.elapsed().as_secs_f64();
+                    let expected_recon = if let Some(gpu_enc) = gpu_enc_opt.as_ref() {
+                        gpu_enc.recon_ycc()
+                    } else {
+                        cpu_enc_recon.unwrap()
+                    };
+                    if expected_recon != decoded {
+                        let first_y = expected_recon
+                            .y
+                            .iter()
+                            .zip(&decoded.y)
+                            .position(|(a, b)| a != b);
+                        let first_co = expected_recon
+                            .co
+                            .iter()
+                            .zip(&decoded.co)
+                            .position(|(a, b)| a != b);
+                        let first_cg = expected_recon
+                            .cg
+                            .iter()
+                            .zip(&decoded.cg)
+                            .position(|(a, b)| a != b);
+                        panic!(
+                            "BIT-EXACT MISMATCH at q={q} frame={fi} (y={first_y:?}, co={first_co:?}, cg={first_cg:?})"
+                        );
+                    }
+                    if !no_score {
+                        dec_bgra_owned = decoded.to_bgra();
+                    }
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    let t1 = Instant::now();
+                    let decoded = dec.decode_frame(&bytes).expect("decoder must succeed");
+                    dec_s += t1.elapsed().as_secs_f64();
+                    assert_eq!(cpu_enc_recon.unwrap(), decoded);
+                    if !no_score {
+                        dec_bgra_owned = decoded.to_bgra();
+                    }
+                }
             }
 
             if fi == 0 {
-                key_bytes = res.bytes.len();
+                key_bytes = bytes.len();
             }
-            total_bytes += res.bytes.len();
-            add_breakdown(&mut agg, &res.breakdown);
+            total_bytes += bytes.len();
+            if print_digest {
+                for &b in &(bytes.len() as u64).to_le_bytes() {
+                    stream_fnv ^= b as u64;
+                    stream_fnv = stream_fnv.wrapping_mul(0x0100_0000_01b3);
+                }
+                for &b in &bytes {
+                    stream_fnv ^= b as u64;
+                    stream_fnv = stream_fnv.wrapping_mul(0x0100_0000_01b3);
+                }
+            }
+            add_breakdown(&mut agg, &breakdown);
 
-            let dec_bgra = decoded.to_bgra();
-            let m = score_bgra(bgra, &dec_bgra, w, h);
-            if per_frame {
-                let b = &res.breakdown;
-                println!(
-                    "  f={fi:02}: {:6.1} KB · PSNR-Y {:5.2} · sb(s={} g={} m={} c={}) mb(s={} i={} n={}) b8(s={} i={} c={} k={} ibc={} ca={} p={}) · B(crs={:.1} mod={:.1} mv={:.1} y={:.1} c={:.1} oh={:.1}) gmvs={:?}",
-                    res.bytes.len() as f64 / 1024.0,
-                    m.luma_psnr,
-                    b.sb32_skip,
-                    b.sb32_golden,
-                    b.sb32_global,
-                    b.sb32_solid,
-                    b.mb16_skip,
-                    b.mb16_inter,
-                    b.mb16_intra,
-                    b.b8_skip,
-                    b.b8_inter,
-                    b.b8_intra_coarse,
-                    b.b8_intra_checker,
-                    b.b8_ibc,
-                    b.b8_cache,
-                    b.b8_palette,
-                    b.bits_coarse / 8192.0,
-                    b.bits_modes / 8192.0,
-                    b.bits_mvs / 8192.0,
-                    b.bits_luma / 8192.0,
-                    b.bits_chroma / 8192.0,
-                    b.bytes_overhead as f64 / 1024.0,
-                    &b.global_mvs[..b.global_mvs.len().min(3)],
-                );
-            }
-            if m.luma_psnr.is_finite() {
-                psnr_sum += m.luma_psnr;
-                psnr_finite += 1;
-            }
-            if m.rgb_psnr.is_finite() {
-                rgb_psnr_sum += m.rgb_psnr;
-            }
-            ssim_sum += m.luma_ssim;
+            if !no_score && !dec_bgra_owned.is_empty() {
+                let m = score_bgra(bgra, &dec_bgra_owned, w, h);
+                if per_frame {
+                    let b = &breakdown;
+                    println!(
+                        "  f={fi:02}: {:6.1} KB · PSNR-Y {:5.2} · sb(s={} g={} m={} c={}) mb(s={} i={} n={}) b8(s={} i={} c={} k={} ibc={} ca={} p={}) · B(crs={:.1} mod={:.1} mv={:.1} y={:.1} c={:.1} oh={:.1}) gmvs={:?}",
+                        bytes.len() as f64 / 1024.0,
+                        m.luma_psnr,
+                        b.sb32_skip,
+                        b.sb32_golden,
+                        b.sb32_global,
+                        b.sb32_solid,
+                        b.mb16_skip,
+                        b.mb16_inter,
+                        b.mb16_intra,
+                        b.b8_skip,
+                        b.b8_inter,
+                        b.b8_intra_coarse,
+                        b.b8_intra_checker,
+                        b.b8_ibc,
+                        b.b8_cache,
+                        b.b8_palette,
+                        b.bits_coarse / 8192.0,
+                        b.bits_modes / 8192.0,
+                        b.bits_mvs / 8192.0,
+                        b.bits_luma / 8192.0,
+                        b.bits_chroma / 8192.0,
+                        b.bytes_overhead as f64 / 1024.0,
+                        &b.global_mvs[..b.global_mvs.len().min(3)],
+                    );
+                }
+                if m.luma_psnr.is_finite() {
+                    psnr_sum += m.luma_psnr;
+                    psnr_finite += 1;
+                }
+                if m.rgb_psnr.is_finite() {
+                    rgb_psnr_sum += m.rgb_psnr;
+                }
+                ssim_sum += m.luma_ssim;
 
-            if let (Some(every), Some(bin)) = (ssimu2_every, ssimu2_bin.as_deref())
-                && fi % every == 0
-            {
-                let ref_p = format!("{tmp_dir}/ref-{fi}.png");
-                let dist_p = format!("{tmp_dir}/dist-{fi}.png");
-                write_bgra_as_png(&ref_p, bgra, w, h).expect("write ref png");
-                write_bgra_as_png(&dist_p, &dec_bgra, w, h).expect("write dist png");
-                let out = Command::new(bin)
-                    .args([&ref_p, &dist_p])
-                    .output()
-                    .expect("run ssimulacra2");
-                assert!(out.status.success(), "ssimulacra2 failed");
-                let txt = String::from_utf8_lossy(&out.stdout);
-                let score: f64 = txt.trim().parse().expect("parse ssimulacra2");
-                s2_scores.push(score);
-                let _ = fs::remove_file(&ref_p);
-                let _ = fs::remove_file(&dist_p);
+                if let (Some(every), Some(bin)) = (ssimu2_every, ssimu2_bin.as_deref())
+                    && fi % every == 0
+                {
+                    let ref_p = format!("{tmp_dir}/ref-{fi}.png");
+                    let dist_p = format!("{tmp_dir}/dist-{fi}.png");
+                    write_bgra_as_png(&ref_p, bgra, w, h).expect("write ref png");
+                    write_bgra_as_png(&dist_p, &dec_bgra_owned, w, h).expect("write dist png");
+                    let out = Command::new(bin)
+                        .args([&ref_p, &dist_p])
+                        .output()
+                        .expect("run ssimulacra2");
+                    assert!(out.status.success(), "ssimulacra2 failed");
+                    let txt = String::from_utf8_lossy(&out.stdout);
+                    let score: f64 = txt.trim().parse().expect("parse ssimulacra2");
+                    s2_scores.push(score);
+                    let _ = fs::remove_file(&ref_p);
+                    let _ = fs::remove_file(&dist_p);
+                }
             }
         }
 
@@ -250,6 +456,50 @@ fn main() {
             enc_s,
             dec_s,
         );
+        if metal_enc {
+            let nf = n as f64;
+            let n_inter = (n.saturating_sub(1)).max(1) as f64;
+            println!(
+                "     metal-enc: total {:.2} ms/f ({:.1} fps) · inter {:.2} ms/f ({:.1} fps, gpu {:.2} ms/f) · breakdown: up {:.2} + gpu_wall {:.2} (hw {:.2}) + gmv {:.2} + ser {:.2} + cache {:.2} ms/f{}",
+                menc_total_s * 1000.0 / nf,
+                nf / menc_total_s.max(1e-9),
+                menc_inter_s * 1000.0 / n_inter,
+                n_inter / menc_inter_s.max(1e-9),
+                menc_inter_exec_s * 1000.0 / n_inter,
+                menc_up_s * 1000.0 / nf,
+                menc_gpu_wall_s * 1000.0 / nf,
+                menc_gpu_exec_s * 1000.0 / nf,
+                menc_gmv_s * 1000.0 / nf,
+                menc_ser_s * 1000.0 / nf,
+                menc_cache_s * 1000.0 / nf,
+                if verify_cpu || !metal_dec {
+                    " [bit-exact vs CPU verified]"
+                } else {
+                    ""
+                },
+            );
+        }
+        if metal_dec {
+            let nf = n as f64;
+            let n_inter = (n.saturating_sub(1)).max(1) as f64;
+            println!(
+                "     metal-dec: total {:.2} ms/f ({:.0} fps) · inter {:.2} ms/f ({:.0} fps, gpu {:.2} ms/f) · breakdown: parse {:.2} + gpu_wall {:.2} (hw {:.2}) + cache {:.2} ms/f{}",
+                gpu_total_s * 1000.0 / nf,
+                nf / gpu_total_s.max(1e-9),
+                gpu_inter_s * 1000.0 / n_inter,
+                n_inter / gpu_inter_s.max(1e-9),
+                gpu_inter_exec_s * 1000.0 / n_inter,
+                gpu_parse_s * 1000.0 / nf,
+                gpu_wall_s * 1000.0 / nf,
+                gpu_exec_s * 1000.0 / nf,
+                gpu_cache_s * 1000.0 / nf,
+                if verify_cpu {
+                    " [bit-exact vs CPU verified]"
+                } else {
+                    ""
+                },
+            );
+        }
         println!(
             "     modes: sb32(skip={} gold={} glob={} inter={} intra={} solid={}) mb16(skip={} inter={} intra={} solid={}) b8(skip={} inter={} coarse={} check={} ibc={} cache={} pal={}) chroma(0={} 420={} 444={})",
             agg.sb32_skip,
@@ -283,6 +533,9 @@ fn main() {
             agg.bits_pal / 8192.0,
             agg.bytes_overhead as f64 / 1024.0,
         );
+        if print_digest {
+            println!("     digest: 0x{stream_fnv:016x} ({n} frames, {total_bytes} bytes)");
+        }
     }
     let _ = fs::remove_dir_all(&tmp_dir);
 }

@@ -196,6 +196,9 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         systemShortcutTap.onEvent = { detail in
             SessionLog.shared.write("system_shortcuts", detail)
         }
+        systemShortcutTap.onInterruption = { [weak self] hadCapturedKeys in
+            self?.handleSystemShortcutTapInterruption(hadCapturedKeys: hadCapturedKeys)
+        }
         NotificationCenter.default.addObserver(forName: ViewerSettings.sendSystemShortcutsChanged, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self else { return }
@@ -212,6 +215,14 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         NotificationCenter.default.addObserver(forName: NSMenu.didEndTrackingNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
                 self?.menuTracking = false
+                self?.updateSystemShortcutCapture()
+            }
+        }
+        NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.activeSpaceDidChangeNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.controller?.releaseHeldInput()
                 self?.updateSystemShortcutCapture()
             }
         }
@@ -324,17 +335,19 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     /// by its key when the address differs). Another host's address, key
     /// and session details stay off this one.
     nonisolated static func logIsOnlyAbout(_ url: URL, target: String, hostKey: String) -> Bool {
-        guard let text = try? String(contentsOf: url, encoding: .utf8) else { return false }
-        var sessions = 0
-        for line in text.split(separator: "\n") {
-            guard let range = line.range(of: " session_start ") else { continue }
-            sessions += 1
-            let fields = line[range.upperBound...]
-            let sameHost = fields.hasPrefix(target + " ")
-                || (!hostKey.isEmpty && fields.contains(" host_fp=\(hostKey) "))
-            if !sameHost { return false }
+        SessionLogUploadSelector.logIsOnlyAbout(url, target: target, hostKey: hostKey)
+    }
+
+    @objc private func saveDiagnosticsBundleOnHost() {
+        guard let controller else {
+            model.notice = .init(kind: .info, text: "Connect to a host first, then save diagnostics on it.")
+            showConnectWindow()
+            return
         }
-        return sessions > 0
+        controller.diagnosticsCrashReportStore = crashReporter.store
+        controller.requestDiagnosticsBundle { [weak self] text in
+            MainActor.assumeIsolated { self?.note(text) }
+        }
     }
 
     @objc private func sendLogsToHost() {
@@ -344,65 +357,21 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             return
         }
         SessionLog.shared.flush()
-        let dir = SessionLog.shared.url.deletingLastPathComponent()
-        let cutoff = Date().addingTimeInterval(-24 * 3600)
         let (target, hostKey) = (controller.logTarget, controller.uploadHostKey)
-        let files = ((try? FileManager.default.contentsOfDirectory(
-            at: dir, includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey])) ?? [])
-            .filter { $0.lastPathComponent.hasPrefix("viewer-") && $0.pathExtension == "log" }
-            .compactMap { url -> (URL, Date, Int)? in
-                let v = try? url.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
-                guard let date = v?.contentModificationDate, date >= cutoff,
-                      url == SessionLog.shared.url || Self.logIsOnlyAbout(url, target: target, hostKey: hostKey)
-                else { return nil }
-                return (url, date, v?.fileSize ?? 0)
-            }
-            .sorted { $0.1 > $1.1 }
-        // Crash and hang reports first (newest first, any age: there are at
-        // most 20). Their bare names (`viewer-crash-….json`) are valid
-        // upload names, so they land beside the logs in the Host's
-        // from-viewer folder.
-        let reports = crashReporter.store.reports().map { url in
-            (url, Date.distantPast, (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0)
-        }
-        let candidates = reports + files
-        // Only what this host doesn't have yet: a file goes again only if it
-        // grew since it was sent (the current log always has). Re-sending the
-        // whole day each time would cost ~2.7 MB on a tether.
-        let sentSizes = Self.uploadedLogs(for: hostKey)
-        // ≤ 512 KB per upload, newest first (~30 s at the paced 16 KB/s);
-        // anything older still unsent goes on a later upload.
-        var picked: [URL] = [], budget = 512 << 10, skipped = 0
-        for (url, _, size) in candidates where size <= budget {
-            if sentSizes[url.lastPathComponent] == size { skipped += 1; continue }
-            picked.append(url)
-            budget -= size
-        }
-        if !picked.contains(SessionLog.shared.url) { picked.insert(SessionLog.shared.url, at: 0) }
-        SessionLog.shared.write("log_upload", "files=\(picked.count) already_sent=\(skipped)")
+        let selection = SessionLogUploadSelector.selectFiles(
+            currentLogURL: SessionLog.shared.url,
+            crashReports: crashReporter.store.reports(),
+            target: target,
+            hostKey: hostKey,
+            sentSizes: SessionLogUploadSelector.uploadedLogs(for: hostKey)
+        )
+        let picked = selection.picked
+        SessionLog.shared.write("log_upload", "files=\(picked.count) already_sent=\(selection.skippedAlreadySent)")
         controller.sendLogs(picked, onFileSent: { name, size in
-            MainActor.assumeIsolated { Self.noteUploadedLog(name, size: size, for: hostKey) }
+            MainActor.assumeIsolated { SessionLogUploadSelector.noteUploadedLog(name, size: size, for: hostKey) }
         }) { [weak self] text in
             MainActor.assumeIsolated { self?.note(text) } // delivered on main
         }
-    }
-
-    /// Per-host ledger of uploaded logs: file name → size when sent.
-    private static let uploadedLogsKey = "glassact.viewer.uploadedLogs"
-    private static func uploadedLogs(for host: String) -> [String: Int] {
-        let all = UserDefaults.standard.dictionary(forKey: uploadedLogsKey) as? [String: [String: Int]] ?? [:]
-        return all[host] ?? [:]
-    }
-    private static func noteUploadedLog(_ name: String, size: Int, for host: String) {
-        var all = UserDefaults.standard.dictionary(forKey: uploadedLogsKey) as? [String: [String: Int]] ?? [:]
-        var mine = all[host] ?? [:]
-        mine[name] = size
-        // Bounded: names older than the 24 h window never match again anyway.
-        if mine.count > 200 {
-            for key in mine.keys.sorted().prefix(mine.count - 200) { mine[key] = nil }
-        }
-        all[host] = mine
-        UserDefaults.standard.set(all, forKey: uploadedLogsKey)
     }
 
     @objc private func showConnectWindow() {
@@ -727,6 +696,7 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         ])
         NSApp.windowsMenu = window
         let help = submenu("Help", [
+            item("Save Diagnostics Bundle on Host", #selector(saveDiagnosticsBundleOnHost), target: self),
             item("Send Logs to Host", #selector(sendLogsToHost), target: self),
             .separator(),
             item("Open Current Log", #selector(openCurrentLog), target: self),
@@ -741,7 +711,7 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
 
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
         switch menuItem.action {
-        case #selector(disconnect), #selector(sendLogsToHost):
+        case #selector(disconnect), #selector(sendLogsToHost), #selector(saveDiagnosticsBundleOnHost):
             return controller != nil
         case #selector(stopAgent):
             return agentActive
@@ -1035,6 +1005,13 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         controller.onDisplayPickerChanged = { [weak self, weak controller] in
             guard let self, let controller, self.controller === controller else { return }
             self.displaysMenu.update(controller.displayPicker)
+        }
+        controller.diagnosticsCrashReportStore = crashReporter.store
+        controller.onDiagnosticsProgress = { [weak self, weak controller] text in
+            MainActor.assumeIsolated {
+                guard let self, let controller, self.controller === controller else { return }
+                self.note(text)
+            }
         }
         singleWindowFlow.beginSession(singleWindow: model.shareMode == .window)
         controller.singleWindow = singleWindowFlow.userChoseSingleWindow
@@ -2269,9 +2246,15 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             forName: NSWindow.didChangeOcclusionStateNotification, object: window,
             queue: .main) { [weak self, weak window] _ in
             MainActor.assumeIsolated {
-                guard let window else { return }
-                self?.controller?.windowVisibilityChanged(
-                    visible: window.occlusionState.contains(.visible))
+                guard let self, let window else { return }
+                let visible = window.occlusionState.contains(.visible)
+                if !visible {
+                    self.controller?.releaseHeldInput()
+                    self.updateSystemShortcutCapture(forceInactive: true)
+                } else {
+                    self.updateSystemShortcutCapture()
+                }
+                self.controller?.windowVisibilityChanged(visible: visible)
             }
         }
         connectWindow?.orderOut(nil)
@@ -2357,6 +2340,8 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
 
     func windowWillEnterFullScreen(_ notification: Notification) {
         guard let window = notification.object as? NSWindow, window == canvasWindow else { return }
+        controller?.releaseHeldInput()
+        updateSystemShortcutCapture(forceInactive: true)
         inFullScreenTransition = true
         (window.contentView as? CanvasView)?.stopPresenting()
         windowedLimits = (window.contentMaxSize, window.contentAspectRatio)
@@ -2368,6 +2353,7 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         guard let window = notification.object as? NSWindow, window == canvasWindow else { return }
         inFullScreenTransition = false
         (window.contentView as? CanvasView)?.startPresenting()
+        updateSystemShortcutCapture()
         SessionLog.shared.write("full_screen", "on=1 size=\(Int(window.frame.width))x\(Int(window.frame.height))")
         scheduleVirtualDisplayResize()
         reshapeHostForFullScreen(window)
@@ -2409,6 +2395,8 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
 
     func windowWillExitFullScreen(_ notification: Notification) {
         guard let window = notification.object as? NSWindow, window == canvasWindow else { return }
+        controller?.releaseHeldInput()
+        updateSystemShortcutCapture(forceInactive: true)
         inFullScreenTransition = true
         (window.contentView as? CanvasView)?.stopPresenting()
     }
@@ -2422,6 +2410,7 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         }
         inFullScreenTransition = false
         (window.contentView as? CanvasView)?.startPresenting()
+        updateSystemShortcutCapture()
         SessionLog.shared.write("full_screen", "on=0")
         scheduleVirtualDisplayResize()
         // (after a reshape, its restore asks for the session's own geometry; else Scale Down re-fits
@@ -2435,6 +2424,18 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         guard window == canvasWindow else { return }
         inFullScreenTransition = false
         (window.contentView as? CanvasView)?.startPresenting()
+        updateSystemShortcutCapture()
+    }
+
+    func windowWillMiniaturize(_ notification: Notification) {
+        guard let window = notification.object as? NSWindow, window === canvasWindow else { return }
+        controller?.releaseHeldInput()
+        updateSystemShortcutCapture(forceInactive: true)
+    }
+
+    func windowDidDeminiaturize(_ notification: Notification) {
+        guard let window = notification.object as? NSWindow, window === canvasWindow else { return }
+        updateSystemShortcutCapture()
     }
 
     // MARK: - Virtual Display follows the window
@@ -2787,10 +2788,23 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         controller.sendInput(kind: key.isKeyDown ? 5 : 6, x: Int(key.keyCode), y: 0, a: forwarded, b: 0)
         if !key.isKeyDown {
             // The tap delivers keyDown/keyUp on DispatchQueue.main.async while AppKit delivers
-            // flagsChanged on its own event queue. If ⌘/⇧/⌥/⌃ was already let go before keyDown
-            // ran, reconcileModifiers re-pressed it for the shortcut; release any modifier no
-            // longer held locally right after the shortcut key goes up.
-            controller.releaseStaleModifiers(modifierFlags: NSEvent.modifierFlags.rawValue)
+            // flagsChanged on its own event queue. Cross-check live HID modifier state right after
+            // the shortcut key goes up (stamping systemUptime so an older queued AppKit
+            // flagsChanged(down) cannot re-press a modifier that was already let go).
+            controller.releaseStaleLiveModifiers(
+                modifierFlags: GlassActCanvasView.currentHIDModifierFlags()
+            )
+        }
+    }
+
+    private func handleSystemShortcutTapInterruption(hadCapturedKeys: Bool) {
+        guard let controller else { return }
+        if hadCapturedKeys || !isSessionAcceptingSystemShortcuts {
+            controller.releaseHeldInput()
+        } else {
+            controller.releaseStaleLiveModifiers(
+                modifierFlags: GlassActCanvasView.currentHIDModifierFlags()
+            )
         }
     }
 }

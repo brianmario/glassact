@@ -101,4 +101,24 @@ struct HeldInputTests {
         #expect(releases == [HeldInput.Event(kind: 6, x: 55, y: 0, a: 0, b: 0)])
         #expect(held.keys.isEmpty)
     }
+
+    @Test func hasHeldModifiersTracksOnlyChordModifiers() {
+        var held = HeldInput()
+        #expect(!held.hasHeldModifiers)
+
+        // Mouse buttons and non-chord keys (letters, Space, Caps Lock 57, Fn 63) do not arm modifier watchdog.
+        held.sent(kind: 2, x: 10, y: 20, b: 0)
+        for nonChord in [0, 49, 57, 63] {
+            held.sent(kind: 5, x: nonChord, y: 0, b: 0)
+            #expect(!held.hasHeldModifiers)
+        }
+
+        // Each chord modifier (54, 55, 56, 58, 59, 60, 61, 62) reports hasHeldModifiers == true.
+        for chord in [54, 55, 56, 58, 59, 60, 61, 62] {
+            held.sent(kind: 5, x: chord, y: 0, b: 0)
+            #expect(held.hasHeldModifiers)
+            held.sent(kind: 6, x: chord, y: 0, b: 0)
+            #expect(!held.hasHeldModifiers)
+        }
+    }
 }
