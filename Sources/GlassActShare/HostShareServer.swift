@@ -89,6 +89,11 @@ public final class HostShareServer: @unchecked Sendable {
         public var dataDirectory: URL
         /// Directory for uploaded viewer logs (`VIEWER_LOG`).
         public var viewerLogsDirectory: URL
+        /// Directory where unified Host-assembled `.zip` diagnostics bundles are saved.
+        public var diagnosticsDirectory: URL
+        /// Write rolling `host-<UTC>.log` files alongside `from-viewer/` and `Diagnostics/`
+        /// (`false` by default so unit tests stay purely in-memory unless opted in).
+        public var persistStatusLog: Bool
         /// Initial outbound bandwidth cap.
         public var rateLimit: RateLimit
         /// Lock the screen when a viewer disconnects (only if it was locked on arrival).
@@ -119,6 +124,8 @@ public final class HostShareServer: @unchecked Sendable {
             capabilities: Capabilities = .all,
             dataDirectory: URL = AppPaths.dataDirectory,
             viewerLogsDirectory: URL = AppPaths.logsDirectory.appendingPathComponent("from-viewer"),
+            diagnosticsDirectory: URL? = nil,
+            persistStatusLog: Bool = false,
             rateLimit: RateLimit = .auto,
             lockOnDisconnect: Bool = true,
             lockGraceSeconds: Int = 30,
@@ -134,6 +141,10 @@ public final class HostShareServer: @unchecked Sendable {
             self.capabilities = capabilities
             self.dataDirectory = dataDirectory
             self.viewerLogsDirectory = viewerLogsDirectory
+            self.diagnosticsDirectory = diagnosticsDirectory
+                ?? viewerLogsDirectory.deletingLastPathComponent()
+                    .appendingPathComponent(DiagnosticsBundleStore.folderName, isDirectory: true)
+            self.persistStatusLog = persistStatusLog
             self.rateLimit = rateLimit
             self.lockOnDisconnect = lockOnDisconnect
             self.lockGraceSeconds = lockGraceSeconds
@@ -224,9 +235,15 @@ public final class HostShareServer: @unchecked Sendable {
     public var preferredFilter: SCContentFilter?
 
     public let encodeQueue = DispatchQueue(label: "glassact.host.encode", qos: .userInteractive)
+    private let diagnosticsQueue = DispatchQueue(label: "glassact.host.diagnostics", qos: .utility)
     public let captureScope = CaptureScopeState()
     public let agentAccess: AgentAccess
     public let agentAudit: AgentAudit
+    public let statusLog: HostStatusLog
+    public var diagnosticsDirectory: URL { options.diagnosticsDirectory }
+    /// Optional provider supplying live Host app metadata (version, permissions, driver state)
+    /// when a diagnostics bundle is triggered locally or remotely by an approved Viewer.
+    public var hostDiagnosticsMetadataProvider: (@Sendable () -> HostDiagnosticsMetadata)?
 
     // MARK: - Internal components & state
 
@@ -379,6 +396,34 @@ public final class HostShareServer: @unchecked Sendable {
     private var autoScaleRecovery: (pixels: Int, holdUS: UInt64)?
     private var cursorPosition = HostCursorPositionTracker()
     private var uiTreeBusy = false
+    private var nextDiagnosticsRequestID: UInt32 = 1
+    private var diagnosticsAssemblyBusy = false
+    private var pendingDiagnosticsCollect: PendingDiagnosticsCollect?
+
+    private struct PendingDiagnosticsCollect {
+        let requestID: UInt32
+        let metadata: HostDiagnosticsMetadata
+        let mainState: MainDiagnosticsCapture
+        let startedAtUS: UInt64
+        let inactivityTimeoutS: Double
+        let maxDurationS: Double
+        var timeoutWork: DispatchWorkItem
+        let completion: @Sendable (Result<DiagnosticsBundleStore.SavedBundle, any Error>) -> Void
+    }
+
+    private struct MainDiagnosticsCapture: Sendable {
+        let phase: String
+        let isRunning: Bool
+        let isListening: Bool
+        let isRecording: Bool
+        let hasViewer: Bool
+        let peerSummary: String?
+        let sharesSystemAudio: Bool
+        let lockOnDisconnect: Bool
+        let rateLimit: String
+        let captureFPS: Int
+        let singleWindowMode: Bool
+    }
 
     // MARK: - Init & deinit
 
@@ -399,6 +444,10 @@ public final class HostShareServer: @unchecked Sendable {
         self.agentAccess = AgentAccess(store: options.agentPolicyStore)
         self.agentAudit = AgentAudit(directory: options.dataDirectory)
         self.logInbox = ViewerLogInbox(directory: options.viewerLogsDirectory)
+        self.statusLog = HostStatusLog(
+            directory: options.viewerLogsDirectory.deletingLastPathComponent(),
+            persistToDisk: options.persistStatusLog
+        )
         self.clipboardBridge = HostClipboardBridge(pasteboard: options.pasteboard ?? SystemHostPasteboard())
         self.screenLock = ScreenLockState(
             systemLocked: options.capabilities.contains(.screenLockObservation) ? ConsoleSession.screenIsLocked : false
@@ -412,6 +461,7 @@ public final class HostShareServer: @unchecked Sendable {
     // MARK: - Helper queries
 
     private func emitStatus(_ message: String) {
+        statusLog.record("status", message)
         onStatus(message)
     }
 
@@ -638,6 +688,9 @@ public final class HostShareServer: @unchecked Sendable {
     public func stopAndDrainForUninstall() {
         stop()
         encodeQueue.sync {}
+        diagnosticsQueue.sync {}
+        logInbox.flush()
+        statusLog.close()
         pipeline.drainTraceQueue()
         agentAudit.close()
     }
@@ -1766,7 +1819,7 @@ public final class HostShareServer: @unchecked Sendable {
         engine.extraHelloCaps = (geometryFinal ? WireCaps.geometryFinal : 0)
             | (options.startCaptureOnConnect ? WireCaps.highRefresh : 0)
             | ((options.capabilities.contains(.singleWindow) && !locked) ? WireCaps.windowList : 0)
-            | (options.capabilities.contains(.viewerLogs) ? WireCaps.logUpload : 0)
+            | (options.capabilities.contains(.viewerLogs) ? WireCaps.logUpload | WireCaps.diagnosticsBundle : 0)
             | (options.capabilities.contains(.agentControl) ? WireCaps.agentControl : 0)
             | (options.capabilities.contains(.displayChoice) ? WireCaps.displayList : 0)
             | ((options.capabilities.contains(.resize) && VirtualDisplay.isAvailable) ? WireCaps.virtualDisplay : 0)
@@ -1955,9 +2008,14 @@ public final class HostShareServer: @unchecked Sendable {
         if options.capabilities.contains(.viewerLogs) {
             engine.onViewerLog = { [weak self] name, offset, total, data in
                 guard let self, self.agentAccess.matches(transportID: tid) else { return }
+                self.noteDiagnosticsCollectChunkActivityOnEncodeQueue()
                 self.logInbox.receive(name: name, offset: Int(offset), total: Int(total), data: data) { [weak self] text in
                     self?.emitStatus(text)
                 }
+            }
+            engine.onDiagnosticsBundle = { [weak self, weak engine] requestID, files in
+                guard let self, self.agentAccess.matches(transportID: tid) else { return }
+                self.handleInboundDiagnosticsBundleOnEncodeQueue(requestID: requestID, files: files, engine: engine)
             }
         }
         engine.onVideoEncoderStalled = { [weak self] codec, continues in
@@ -2422,11 +2480,368 @@ public final class HostShareServer: @unchecked Sendable {
         captureScope.setLiveTransportID(nil)
         ending?.cancel()
         encodeQueue.async { [weak self] in
+            self?.finalizePendingDiagnosticsCollectOnDisconnect()
             self?.releaseHeldInput()
             self?.engine = nil
             self?.sessionTransport = nil
             self?.engineAwaitsFrame = nil
             self?.engineStartPending = false
+        }
+    }
+
+    // MARK: - Unified Host-Assembled Diagnostics Bundles (§13)
+
+    /// Assembles a unified `.zip` diagnostics bundle in `diagnosticsDirectory` combining Host
+    /// telemetry, rolling logs, and MetricKit crash reports with the connected Viewer's live
+    /// snapshot, logs, and crash reports (or exports an immediate Host-side bundle when offline
+    /// or connected to an older Viewer without `WireCaps.diagnosticsBundle`).
+    public func saveDiagnosticsBundle(
+        metadata: HostDiagnosticsMetadata? = nil,
+        collectTimeoutSeconds: Double = 10.0,
+        maxCollectSeconds: Double = 45.0,
+        completion: @escaping @Sendable (Result<DiagnosticsBundleStore.SavedBundle, any Error>) -> Void
+    ) {
+        let executeOnMain: @Sendable () -> Void = { [weak self] in
+            guard let self else { return }
+            let resolvedMetadata = metadata ?? self.hostDiagnosticsMetadataProvider?() ?? .current()
+            let mainState = self.captureMainDiagnosticsState()
+            self.encodeQueue.async { [weak self] in
+                self?.beginHostDiagnosticsBundleOnEncodeQueue(
+                    metadata: resolvedMetadata,
+                    mainState: mainState,
+                    collectTimeoutS: collectTimeoutSeconds,
+                    maxCollectS: maxCollectSeconds,
+                    completion: completion
+                )
+            }
+        }
+        if Thread.isMainThread {
+            executeOnMain()
+        } else {
+            DispatchQueue.main.async(execute: executeOnMain)
+        }
+    }
+
+    private func captureMainDiagnosticsState() -> MainDiagnosticsCapture {
+        let phaseName: String = switch phase {
+        case .starting: "starting"
+        case .needsScreenRecording: "needsScreenRecording"
+        case .listening: "listening"
+        case .viewerConnected: "viewerConnected"
+        case .stopped: "stopped"
+        }
+        let rateDesc: String = switch rateLimit {
+        case .auto: "auto"
+        case let .capped(bps): "\(bps) B/s"
+        }
+        return MainDiagnosticsCapture(
+            phase: phaseName,
+            isRunning: isRunning,
+            isListening: isListening,
+            isRecording: isRecording,
+            hasViewer: hasViewer,
+            peerSummary: hasViewer ? currentPeerSummary : nil,
+            sharesSystemAudio: sharesSystemAudio,
+            lockOnDisconnect: lockOnDisconnect,
+            rateLimit: rateDesc,
+            captureFPS: captureFPS,
+            singleWindowMode: options.capabilities.contains(.singleWindow) && windowController.singleWindowID != 0
+        )
+    }
+
+    /// `encodeQueue`.
+    private func beginHostDiagnosticsBundleOnEncodeQueue(
+        metadata: HostDiagnosticsMetadata,
+        mainState: MainDiagnosticsCapture,
+        collectTimeoutS: Double,
+        maxCollectS: Double,
+        completion: @escaping @Sendable (Result<DiagnosticsBundleStore.SavedBundle, any Error>) -> Void
+    ) {
+        guard !diagnosticsAssemblyBusy, pendingDiagnosticsCollect == nil else {
+            DispatchQueue.main.async { completion(.failure(DiagnosticsBundleError.busy)) }
+            return
+        }
+        if options.capabilities.contains(.viewerLogs),
+           let live = engine, live.isRunning, live.diagnosticsBundleNegotiated {
+            let reqID = allocateDiagnosticsRequestID()
+            if live.sendDiagnosticsCollect(requestID: reqID) {
+                let work = makeDiagnosticsCollectTimeoutWork(requestID: reqID)
+                pendingDiagnosticsCollect = PendingDiagnosticsCollect(
+                    requestID: reqID,
+                    metadata: metadata,
+                    mainState: mainState,
+                    startedAtUS: MonotonicClock.nowUS,
+                    inactivityTimeoutS: max(0.05, collectTimeoutS),
+                    maxDurationS: max(collectTimeoutS, maxCollectS),
+                    timeoutWork: work,
+                    completion: completion
+                )
+                encodeQueue.asyncAfter(deadline: .now() + max(0.05, collectTimeoutS), execute: work)
+                return
+            }
+        }
+
+        diagnosticsAssemblyBusy = true
+        let hostSnap = captureHostSnapshotOnEncodeQueue(mainState: mainState)
+        let viewerNegotiated = engine?.diagnosticsBundleNegotiated ?? false
+        let trigger = mainState.hasViewer ? "host" : "host-offline"
+        writeDiagnosticsBundleOnUtilityQueue(
+            trigger: trigger,
+            metadata: metadata,
+            hostSnapshot: hostSnap,
+            viewerBundleNegotiated: viewerNegotiated,
+            explicitViewerFileNames: nil,
+            replyRequestID: nil,
+            replyEngine: nil,
+            completion: completion
+        )
+    }
+
+    /// `encodeQueue`: refreshes the one-shot inactivity timer while `VIEWER_LOG` chunks arrive,
+    /// bounded by `maxDurationS` (`0` idle timers when inactive — `INV-10`).
+    private func noteDiagnosticsCollectChunkActivityOnEncodeQueue() {
+        guard var pending = pendingDiagnosticsCollect else { return }
+        let elapsedS = Double(MonotonicClock.nowUS &- pending.startedAtUS) / 1_000_000.0
+        let remainingMaxS = pending.maxDurationS - elapsedS
+        guard remainingMaxS > 0.05 else { return }
+        pending.timeoutWork.cancel()
+        let nextDelay = min(pending.inactivityTimeoutS, remainingMaxS)
+        let work = makeDiagnosticsCollectTimeoutWork(requestID: pending.requestID)
+        pending.timeoutWork = work
+        pendingDiagnosticsCollect = pending
+        encodeQueue.asyncAfter(deadline: .now() + nextDelay, execute: work)
+    }
+
+    private func makeDiagnosticsCollectTimeoutWork(requestID: UInt32) -> DispatchWorkItem {
+        DispatchWorkItem { [weak self] in
+            guard let self, let pending = self.pendingDiagnosticsCollect, pending.requestID == requestID else { return }
+            self.pendingDiagnosticsCollect = nil
+            self.diagnosticsAssemblyBusy = true
+            let hostSnap = self.captureHostSnapshotOnEncodeQueue(mainState: pending.mainState)
+            self.writeDiagnosticsBundleOnUtilityQueue(
+                trigger: "host-timeout",
+                metadata: pending.metadata,
+                hostSnapshot: hostSnap,
+                viewerBundleNegotiated: self.engine?.diagnosticsBundleNegotiated ?? false,
+                explicitViewerFileNames: nil,
+                replyRequestID: nil,
+                replyEngine: nil,
+                completion: pending.completion
+            )
+        }
+    }
+
+    /// `encodeQueue`: if the Viewer disconnects mid-collection, finish assembling immediately.
+    private func finalizePendingDiagnosticsCollectOnDisconnect() {
+        guard let pending = pendingDiagnosticsCollect else { return }
+        pending.timeoutWork.cancel()
+        pendingDiagnosticsCollect = nil
+        diagnosticsAssemblyBusy = true
+        let hostSnap = captureHostSnapshotOnEncodeQueue(mainState: pending.mainState)
+        writeDiagnosticsBundleOnUtilityQueue(
+            trigger: "host-disconnected",
+            metadata: pending.metadata,
+            hostSnapshot: hostSnap,
+            viewerBundleNegotiated: false,
+            explicitViewerFileNames: nil,
+            replyRequestID: nil,
+            replyEngine: nil,
+            completion: pending.completion
+        )
+    }
+
+    /// `encodeQueue`: inbound `DIAGNOSTICS_BUNDLE` (`0x23`) from the Viewer.
+    private func handleInboundDiagnosticsBundleOnEncodeQueue(
+        requestID: UInt32,
+        files: [String],
+        engine: HostEngine?
+    ) {
+        if requestID >= 1, let pending = pendingDiagnosticsCollect, pending.requestID == requestID {
+            pending.timeoutWork.cancel()
+            pendingDiagnosticsCollect = nil
+            diagnosticsAssemblyBusy = true
+            let hostSnap = captureHostSnapshotOnEncodeQueue(mainState: pending.mainState)
+            writeDiagnosticsBundleOnUtilityQueue(
+                trigger: "host",
+                metadata: pending.metadata,
+                hostSnapshot: hostSnap,
+                viewerBundleNegotiated: true,
+                explicitViewerFileNames: files,
+                replyRequestID: requestID,
+                replyEngine: engine,
+                completion: pending.completion
+            )
+            return
+        }
+
+        // Viewer-initiated (`requestID == 0`, or stale non-zero ID when none is pending).
+        guard requestID == 0 else { return }
+        guard !diagnosticsAssemblyBusy, pendingDiagnosticsCollect == nil else {
+            _ = engine?.sendDiagnosticsResult(
+                requestID: 0,
+                status: DiagnosticsStatus.busy,
+                message: "host busy"
+            )
+            return
+        }
+        diagnosticsAssemblyBusy = true
+        let resolvedMetadata = hostDiagnosticsMetadataProvider?() ?? .current()
+        DispatchQueue.main.async { [weak self, weak engine] in
+            guard let self else { return }
+            let mainState = self.captureMainDiagnosticsState()
+            self.encodeQueue.async { [weak self, weak engine] in
+                guard let self else { return }
+                let hostSnap = self.captureHostSnapshotOnEncodeQueue(mainState: mainState)
+                self.writeDiagnosticsBundleOnUtilityQueue(
+                    trigger: "viewer",
+                    metadata: resolvedMetadata,
+                    hostSnapshot: hostSnap,
+                    viewerBundleNegotiated: true,
+                    explicitViewerFileNames: files,
+                    replyRequestID: 0,
+                    replyEngine: engine,
+                    completion: nil
+                )
+            }
+        }
+    }
+
+    /// `encodeQueue`.
+    private func captureHostSnapshotOnEncodeQueue(mainState: MainDiagnosticsCapture) -> HostDiagnosticsSnapshot {
+        HostDiagnosticsSnapshot(
+            schemaVersion: 1,
+            capturedAtUTC: ISO8601DateFormatter().string(from: Date()),
+            phase: mainState.phase,
+            isRunning: mainState.isRunning,
+            isListening: mainState.isListening,
+            isRecording: mainState.isRecording,
+            hasViewer: mainState.hasViewer,
+            peerSummary: mainState.peerSummary,
+            sharesSystemAudio: mainState.sharesSystemAudio,
+            lockOnDisconnect: mainState.lockOnDisconnect,
+            rateLimit: mainState.rateLimit,
+            captureFPS: mainState.captureFPS,
+            captureColorMode: captureColorMode.description,
+            singleWindowMode: mainState.singleWindowMode,
+            screenLocked: isScreenLockedNow,
+            sessionOffScreen: isSessionOffScreenNow,
+            heldKeyCount: inputInjector.keysDown.count,
+            heldMouseButtonsMask: inputInjector.mouseButtonsDown,
+            engine: engine?.diagnosticsSnapshot()
+        )
+    }
+
+    private func allocateDiagnosticsRequestID() -> UInt32 {
+        let id = nextDiagnosticsRequestID
+        nextDiagnosticsRequestID = id == .max ? 1 : id + 1
+        return id
+    }
+
+    private func writeDiagnosticsBundleOnUtilityQueue(
+        trigger: String,
+        metadata: HostDiagnosticsMetadata,
+        hostSnapshot: HostDiagnosticsSnapshot,
+        viewerBundleNegotiated: Bool,
+        explicitViewerFileNames: [String]?,
+        replyRequestID: UInt32?,
+        replyEngine: HostEngine?,
+        completion: (@Sendable (Result<DiagnosticsBundleStore.SavedBundle, any Error>) -> Void)?
+    ) {
+        let diagDir = options.diagnosticsDirectory
+        let logsRoot = options.viewerLogsDirectory.deletingLastPathComponent()
+        let auditURL = options.dataDirectory.appendingPathComponent("agent-audit.log")
+        let inbox = logInbox
+        let statusLogger = statusLog
+
+        diagnosticsQueue.async { [weak self, weak replyEngine] in
+            // Guarantee any preceding VIEWER_LOG chunk writes are flushed & closed on disk.
+            inbox.flush()
+
+            let viewerURLs: [URL]
+            if let names = explicitViewerFileNames {
+                var resolved: [URL] = []
+                var seen: Set<String> = []
+                for name in names where ControlMessage.isSafeLogName(name) && seen.insert(name).inserted {
+                    let candidate = inbox.directory.appendingPathComponent(name)
+                    if FileManager.default.fileExists(atPath: candidate.path) {
+                        resolved.append(candidate)
+                    }
+                }
+                viewerURLs = resolved
+            } else {
+                viewerURLs = inbox.recentFiles(limit: 10)
+            }
+
+            let now = Date()
+            let manifest = HostDiagnosticsManifest(
+                schemaVersion: 1,
+                createdAtUTC: ISO8601DateFormatter().string(from: now),
+                trigger: trigger,
+                wireVersion: WireVersion.current,
+                viewerBundleNegotiated: viewerBundleNegotiated,
+                includedViewerFiles: viewerURLs.map(\.lastPathComponent),
+                host: metadata
+            )
+            let eventsData = statusLogger.flushAndSnapshot()
+            let hostLogs = statusLogger.recentLogFiles(limit: 5)
+            let crashStore = CrashReportStore(
+                directory: logsRoot.appendingPathComponent("CrashReports", isDirectory: true),
+                prefix: "host"
+            )
+            let hostCrashes = crashStore.reports()
+            let store = DiagnosticsBundleStore(directory: diagDir)
+            let result = Result {
+                try store.save(
+                    trigger: trigger,
+                    timestamp: now,
+                    manifestJSON: manifest.encodeJSON(),
+                    hostSnapshotJSON: hostSnapshot.encodeJSON(),
+                    hostEventsLog: eventsData,
+                    hostLogFiles: hostLogs,
+                    hostCrashReports: hostCrashes,
+                    agentAuditLog: FileManager.default.fileExists(atPath: auditURL.path) ? auditURL : nil,
+                    viewerFiles: viewerURLs
+                )
+            }
+
+            guard let self else {
+                if let completion {
+                    DispatchQueue.main.async { completion(result) }
+                }
+                return
+            }
+
+            self.encodeQueue.async { [weak self, weak replyEngine] in
+                self?.diagnosticsAssemblyBusy = false
+                if let reqID = replyRequestID, let replyEngine {
+                    switch result {
+                    case let .success(saved):
+                        _ = replyEngine.sendDiagnosticsResult(
+                            requestID: reqID,
+                            status: DiagnosticsStatus.ok,
+                            message: saved.name
+                        )
+                    case let .failure(err):
+                        _ = replyEngine.sendDiagnosticsResult(
+                            requestID: reqID,
+                            status: DiagnosticsStatus.failed,
+                            message: err.localizedDescription
+                        )
+                    }
+                }
+            }
+
+            switch result {
+            case let .success(saved):
+                let kb = max(1, saved.byteCount / 1024)
+                self.emitStatus("saved diagnostics bundle \(saved.name) (\(kb) KB, trigger=\(trigger)) → \(saved.url.path)")
+            case let .failure(err):
+                self.emitStatus("diagnostics bundle failed (\(trigger)): \(err.localizedDescription)")
+            }
+
+            if let completion {
+                DispatchQueue.main.async { completion(result) }
+            }
         }
     }
 }

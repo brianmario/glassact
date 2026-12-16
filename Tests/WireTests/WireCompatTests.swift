@@ -43,6 +43,9 @@ import GlassActWire
         "1f040014400b",
         "20080071020001000000",
         "210e030032000500a00f0000e02e0000",
+        "220407000000",
+        "232507000000020a7669657765722e6c6f67147669657765722d736e617073686f742e6a736f6e",
+        "241007000000000a62756e646c652e7a6970",
         // display choice, text focus, overview snapshots & remote unlock, as Duo Desktop's builds send them
         // (github.com/Stratechery/duo-desktop); 0x63 remains reserved (Glass Act uses 0x1D HOST_NOTICE)
         "602401010000000653747564696fffffffff00000000000aa005c80000000301020001000107",
@@ -78,7 +81,7 @@ import GlassActWire
     @Test func everyTypeIsPinned() {
         #expect(WireCompatSamples.control.count == Self.control.count)
         #expect(Set(Self.control.map { Self.bytes($0)[0] })
-                == Set(UInt8(0x01)...UInt8(0x21)).union(0x60...0x62).union(0x64...0x68),
+                == Set(UInt8(0x01)...UInt8(0x24)).union(0x60...0x62).union(0x64...0x68),
                 "a control type without a fixture; add one")
         #expect(WireCompatSamples.video.count == Self.video.count)
     }
@@ -142,10 +145,11 @@ import GlassActWire
         #expect(WireCaps.audioRedundancy == 1 << 24)
         #expect(WireCaps.webpl10 == 1 << 25)
         #expect(WireCaps.videoMultiRegion == 1 << 26)
+        #expect(WireCaps.diagnosticsBundle == 1 << 27)
         #expect(WireCaps.displayList == 1 << 31) // Duo Desktop's, as its builds send it
         #expect(PixelFormat.bgra8sRGB == 1)
         #expect(PixelFormat.rgb10a2 == 2)
-        // the released fixtures' caps are made of known bits only, and none of them is bit 7, 8, 13, 23, 24, 25 or 26
+        // the released fixtures' caps are made of known bits only, and none of them is bit 7, 8, 13, 23, 24, 25, 26 or 27
         #expect(0x0E71 & WireCaps.videoAV1GlassAct == 0 && 0x0011 & WireCaps.videoAV1GlassAct == 0)
         #expect(0x0E71 & WireCaps.videoReducedFrames == 0 && 0x0011 & WireCaps.videoReducedFrames == 0)
         #expect(0x0E71 & WireCaps.lossyTiles == 0 && 0x0011 & WireCaps.lossyTiles == 0)
@@ -153,6 +157,7 @@ import GlassActWire
         #expect(0x0E71 & WireCaps.audioRedundancy == 0 && 0x0011 & WireCaps.audioRedundancy == 0)
         #expect(0x0E71 & WireCaps.webpl10 == 0 && 0x0011 & WireCaps.webpl10 == 0)
         #expect(0x0E71 & WireCaps.videoMultiRegion == 0 && 0x0011 & WireCaps.videoMultiRegion == 0)
+        #expect(0x0E71 & WireCaps.diagnosticsBundle == 0 && 0x0011 & WireCaps.diagnosticsBundle == 0)
         // Transient lossy VP8 (`0x0C`) is never valid inside DELTA or CACHE (INV-3, INV-8);
         // lossless 10-bit bit-split VP8L (`0x0D`) is valid both top-level and inside DELTA / CACHE.
         #expect(Opcode.webp == 0x0C)

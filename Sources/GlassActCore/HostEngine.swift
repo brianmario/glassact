@@ -904,6 +904,12 @@ public final class HostEngine: @unchecked Sendable {
     /// A chunk of an uploaded viewer log (VIEWER_LOG): the app stores it.
     /// Engine queue; validated by the parser (safe name, bounded sizes).
     public var onViewerLog: ((_ name: String, _ offset: UInt32, _ total: UInt32, _ data: [UInt8]) -> Void)?
+    /// Viewer → host (`DIAGNOSTICS_BUNDLE`, `0x23`, §13): assemble a unified diagnostics
+    /// `.zip` bundle incorporating `files` (`requestID == 0` when initiated by Viewer;
+    /// `requestID >= 1` when answering `sendDiagnosticsCollect`).
+    public var onDiagnosticsBundle: ((_ requestID: UInt32, _ files: [String]) -> Void)?
+    /// True once both peers negotiated `WireCaps.diagnosticsBundle` (`1 << 27`).
+    public private(set) var diagnosticsBundleNegotiated = false
     /// Agents: TEXT_INPUT — type this text (the app posts Unicode key events).
     public var onTextInput: ((_ text: String) -> Void)?
     /// Agents: AGENT_STATE — an agent started or stopped driving this session.
@@ -925,6 +931,25 @@ public final class HostEngine: @unchecked Sendable {
     /// Terminal `UNLOCK_STATE` (`.typed`/`.failed`/`.notLocked`) buffered if
     /// an unlock finishes while an in-session rebuild is mid-`HELLO_OK`.
     private var pendingUnlockState: UInt8?
+    /// Ask a `WireCaps.diagnosticsBundle` Viewer to flush and upload its logs,
+    /// crash reports, and live snapshot, then answer with `DIAGNOSTICS_BUNDLE`.
+    @discardableResult
+    public func sendDiagnosticsCollect(requestID: UInt32) -> Bool {
+        guard state == .running, diagnosticsBundleNegotiated, requestID >= 1 else { return false }
+        sendControl(.diagnosticsCollect(requestID: requestID))
+        return true
+    }
+
+    /// Report completion of a unified diagnostics bundle (`DIAGNOSTICS_RESULT`, `0x24`)
+    /// to a `WireCaps.diagnosticsBundle` Viewer.
+    @discardableResult
+    public func sendDiagnosticsResult(requestID: UInt32, status: UInt8, message: String) -> Bool {
+        guard state == .running, diagnosticsBundleNegotiated else { return false }
+        let clipped = String(message.utf8Prefix(ControlMessage.maxDiagnosticsMessageBytes))
+        sendControl(.diagnosticsResult(requestID: requestID, status: status, message: clipped))
+        return true
+    }
+
     /// Agents: UI_TREE_REQUEST — the app answers with `sendUITree`.
     public var onUITreeRequest: ((_ requestID: UInt32, _ windowID: UInt32, _ maxNodes: Int) -> Void)?
     /// Agents: answer a UI_TREE_REQUEST. A tree too big for one control
@@ -1339,6 +1364,7 @@ public final class HostEngine: @unchecked Sendable {
                     return
                 }
                 highRefreshNegotiated = extraHelloCaps & caps & WireCaps.highRefresh != 0
+                diagnosticsBundleNegotiated = extraHelloCaps & caps & WireCaps.diagnosticsBundle != 0
                 negotiatedColorMode = ColorMode.negotiate(hostCaps: helloColorCaps, viewerCaps: caps)
                 if geoMode != GeometryMode.none {
                     // Geometry requested in the handshake: hold ALL pixel
@@ -1482,6 +1508,9 @@ public final class HostEngine: @unchecked Sendable {
                 onWindowControl?(action, width, height)
             case let .viewerLog(name, offset, total, data):
                 onViewerLog?(name, offset, total, data)
+            case let .diagnosticsBundle(requestID, files):
+                guard diagnosticsBundleNegotiated else { break }
+                onDiagnosticsBundle?(requestID, files)
             case let .textInput(text):
                 noteInputArrived(nowUS: nowUS)
                 onTextInput?(text)
@@ -1522,7 +1551,7 @@ public final class HostEngine: @unchecked Sendable {
                     playoutDelayUS: playoutDelayUS
                 )
                 onAudioFeedback?(fb)
-            case .hello, .scroll, .cursorPos, .cursorImage, .windowList, .uiTree, .agentScope, .hostNotice, .hostDisplay, .displayList, .displaySelected, .displaySnapshot, .textFocus, .unlockState:
+            case .hello, .scroll, .cursorPos, .cursorImage, .windowList, .uiTree, .agentScope, .hostNotice, .hostDisplay, .displayList, .displaySelected, .displaySnapshot, .textFocus, .unlockState, .diagnosticsCollect, .diagnosticsResult:
                 break // host-originated / not addressed to the host
         }
     }
@@ -1555,6 +1584,7 @@ public final class HostEngine: @unchecked Sendable {
         contentPaused = previous.contentPaused
         audioNoticePendingClear = previous.audioNoticePendingClear || previous.hostNotice != HostNotice.none
         highRefreshNegotiated = previous.highRefreshNegotiated && extraHelloCaps & WireCaps.highRefresh != 0
+        diagnosticsBundleNegotiated = previous.diagnosticsBundleNegotiated && extraHelloCaps & WireCaps.diagnosticsBundle != 0
         mediaRevoked = previous.mediaRevoked
         textFocus = previous.textFocus
         textFocusDirty = previous.textFocusDirty
@@ -1596,7 +1626,7 @@ public final class HostEngine: @unchecked Sendable {
             return k != 3 && k != 6 // mouse-up, key-up
         case .clipboard, .textInput, .windowSelect, .windowControl, .uiTreeRequest,
              .agentState, .resize, .displaySelect, .displaySnapshotRequest,
-             .viewerLog, .unlockType:
+             .viewerLog, .diagnosticsBundle, .unlockType:
             return true
         default:
             return false

@@ -754,6 +754,11 @@ final class HostAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NS
         sub.addItem(item("Record 30 Seconds", symbol: "timer", action: #selector(timedRecording),
                          subtitle: "Starts in 5 seconds"))
         sub.addItem(item("Show Traces in Finder", symbol: "folder", action: #selector(showTraces)))
+        sub.addItem(.separator())
+        sub.addItem(item("Save Diagnostics Bundle", symbol: "shippingbox",
+                         action: #selector(saveDiagnosticsBundle),
+                         subtitle: controller.hasViewer ? "Includes connected Viewer" : "This Mac only"))
+        sub.addItem(item("Show Diagnostics in Finder", symbol: "folder", action: #selector(showDiagnostics)))
         sub.addItem(item("Show Crash Reports in Finder", symbol: "doc.text.magnifyingglass",
                          action: #selector(showCrashReports)))
         sub.addItem(.separator())
@@ -795,6 +800,29 @@ final class HostAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NS
         let dir = HostController.dataDirectory.appendingPathComponent("traces")
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         NSWorkspace.shared.open(dir)
+    }
+
+    @objc private func saveDiagnosticsBundle() {
+        statusLine = "assembling diagnostics bundle…"
+        controller.saveDiagnosticsBundle { result in
+            if case let .success(saved) = result {
+                NSWorkspace.shared.activateFileViewerSelecting([saved.url])
+            }
+        }
+    }
+
+    @objc private func showDiagnostics() {
+        let dir = controller.diagnosticsDirectory
+        try? FileManager.default.createDirectory(
+            at: dir,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+        if let newest = DiagnosticsBundleStore(directory: dir).bundles().first {
+            NSWorkspace.shared.activateFileViewerSelecting([newest])
+        } else {
+            NSWorkspace.shared.open(dir)
+        }
     }
 
     @objc private func pauseAgent() {

@@ -69,6 +69,9 @@ import GlassActTestSupport
             .pauseHint(paused: true),
             .quality(presentedScalePct: 50, floor: QualityFloor.high, preferSharpness: 1),
             .syncRequest(region: 0, generation: 42),
+            .diagnosticsCollect(requestID: 3),
+            .diagnosticsBundle(requestID: 3, files: ["viewer.log", "viewer-snapshot.json"]),
+            .diagnosticsResult(requestID: 3, status: DiagnosticsStatus.ok, message: "bundle.zip"),
         ]
         for _ in 0..<300 {
             var stream: [UInt8] = []

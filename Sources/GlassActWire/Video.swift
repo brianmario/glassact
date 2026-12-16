@@ -87,6 +87,14 @@ public enum WireCaps {
     /// advertise it; released Viewers omit it and stay on one pinned full-screen
     /// region (`region 0`).
     public static let videoMultiRegion: UInt32 = 1 << 26
+    /// Unified Host-assembled diagnostics bundles (§3.5, §3.8, §13): bidirectional
+    /// `DIAGNOSTICS_COLLECT` (`0x22`), `DIAGNOSTICS_BUNDLE` (`0x23`), and
+    /// `DIAGNOSTICS_RESULT` (`0x24`) orchestration over `VIEWER_LOG` (`0x14`) so
+    /// either peer can trigger a single `.zip` bundle on the Host combining Host
+    /// and Viewer telemetry, logs, and MetricKit crash reports (zero pixels or
+    /// keystrokes). Peers without this bit fall back to legacy `VIEWER_LOG` or
+    /// Host-only export (§12).
+    public static let diagnosticsBundle: UInt32 = 1 << 27
     /// The host lists its displays (DISPLAY_LIST) and shares the one the viewer picks
     /// (DISPLAY_SELECT), in session (§4.10). Bit 31 and types 0x60–0x62 are Duo Desktop's
     /// (github.com/Stratechery/duo-desktop), taken as they encode them so its app and this Host

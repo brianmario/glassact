@@ -31,6 +31,8 @@ import GlassActTransport
             try touch(data.appendingPathComponent("saved-audio-output.json"))
             try touch(data.appendingPathComponent("traces/sample.scap"))
             try touch(logs.appendingPathComponent("from-viewer/viewer.log"))
+            try touch(logs.appendingPathComponent("host-20261216-090000.log"))
+            try touch(logs.appendingPathComponent("Diagnostics/glassact-diagnostics-20261216-090000Z-a1b2c3.zip"))
             try touch(logs.appendingPathComponent("CrashReports/host-crash-20261101-120000-abcdef.json"))
             try touch(logs.appendingPathComponent("CrashReports/.seen"))
 

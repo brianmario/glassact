@@ -294,6 +294,16 @@ public final class ViewerEngine: @unchecked Sendable {
 
     /// The host stores viewer logs sent with VIEWER_LOG (WireCaps.logUpload).
     public var hostAcceptsLogs: Bool { state == .running && hostCaps & WireCaps.logUpload != 0 }
+    /// Whether this Viewer advertises `WireCaps.diagnosticsBundle` when offered by the Host.
+    public var advertiseDiagnosticsBundle = true
+    /// Both peers negotiated `WireCaps.logUpload` and `WireCaps.diagnosticsBundle` (§13).
+    public var hostSupportsDiagnosticsBundle: Bool {
+        hostAcceptsLogs && advertiseDiagnosticsBundle && hostCaps & WireCaps.diagnosticsBundle != 0
+    }
+    /// Host → viewer (`DIAGNOSTICS_COLLECT`, `0x22`): upload fresh logs + snapshot and answer with `sendDiagnosticsBundle`.
+    public var onDiagnosticsCollect: ((_ requestID: UInt32) -> Void)?
+    /// Host → viewer (`DIAGNOSTICS_RESULT`, `0x24`): bundle assembly result on the Host.
+    public var onDiagnosticsResult: ((_ requestID: UInt32, _ status: UInt8, _ message: String) -> Void)?
 
     /// One chunk of a log upload (see ControlMessage.viewerLog). False if the
     /// session can't take it (not running, host lacks the cap, bad chunk).
@@ -303,6 +313,15 @@ public final class ViewerEngine: @unchecked Sendable {
               data.count <= ControlMessage.maxViewerLogChunk, total <= ControlMessage.maxViewerLogTotal,
               UInt64(offset) + UInt64(data.count) <= UInt64(total) else { return false }
         sendControl(.viewerLog(name: name, offset: offset, total: total, data: data))
+        return true
+    }
+
+    /// Trigger or finalize a unified Host-assembled diagnostics bundle (`DIAGNOSTICS_BUNDLE`, `0x23`).
+    @discardableResult
+    public func sendDiagnosticsBundle(requestID: UInt32, files: [String]) -> Bool {
+        guard hostSupportsDiagnosticsBundle else { return false }
+        let safe = Array(files.filter(ControlMessage.isSafeLogName).prefix(ControlMessage.maxDiagnosticsBundleFiles))
+        sendControl(.diagnosticsBundle(requestID: requestID, files: safe))
         return true
     }
 
@@ -720,10 +739,16 @@ public final class ViewerEngine: @unchecked Sendable {
                 onTextFocus?(focus)
             case let .unlockState(state):
                 onUnlockState?(state)
+            case let .diagnosticsCollect(requestID):
+                guard hostSupportsDiagnosticsBundle else { break }
+                onDiagnosticsCollect?(requestID)
+            case let .diagnosticsResult(requestID, status, message):
+                guard hostSupportsDiagnosticsBundle else { break }
+                onDiagnosticsResult?(requestID, status, message)
             case .helloOK, .ack, .pong, .scrollAck, .pauseHint, .keyframeAck, .deltaNack,
                  .resize, .input, .quality, .windowSelect, .viewerLog, .textInput, .agentState, .uiTreeRequest,
                  .viewerInfo, .syncRequest, .received, .viewerBye, .displaySelect, .displaySnapshotRequest,
-                 .unlockType, .audioConfig, .audioFeedback:
+                 .unlockType, .audioConfig, .audioFeedback, .diagnosticsBundle:
                 break // viewer-originated / not addressed to the viewer
             }
         }
@@ -1486,6 +1511,7 @@ public final class ViewerEngine: @unchecked Sendable {
             | (commonAudioRedundancy ? WireCaps.audioRedundancy : 0)
             | videoCaps
             | WireCaps.hostDisplaySize
+            | (advertiseDiagnosticsBundle ? hostCaps & WireCaps.diagnosticsBundle : 0)
     }
 
     /// Decodes an absolute-codec payload (RAW / LZ4 / LZBITMAP / VP8L / VP8 / WEBPL10) of

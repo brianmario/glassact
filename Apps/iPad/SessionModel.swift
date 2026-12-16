@@ -3,6 +3,7 @@ import GlassActCore
 import GlassActSession
 import GlassActTransport
 import GlassActWire
+import MetricKit
 import Observation
 import Security
 import UIKit
@@ -175,6 +176,10 @@ final class SessionModel {
     var showingUnlockSheet = false
     /// "4.2 Mbps · 60 fps (HEVC)", refreshed while the session runs.
     private(set) var throughput: String?
+    /// Latest unified diagnostics bundle status shown inside the Connection popover.
+    private(set) var diagnosticsStatus: String?
+    private let crashReportStore = CrashReportStore.forApp(prefix: "viewer")
+    @ObservationIgnored private var metricReportsTask: Task<Void, Never>?
     /// The picture's area, in points, and the screen's scale: the geometry
     /// the host is asked for.
     var viewport = CGSize(width: 1180, height: 820)
@@ -227,6 +232,25 @@ final class SessionModel {
                            text: "Macs will refuse it. Restart Glass Act and try again.")
         }
         nearby.start()
+        startMetricKitDiagnostics()
+    }
+
+    private func startMetricKitDiagnostics() {
+        let manager = MetricManager()
+        let store = crashReportStore
+        metricReportsTask = Task { [weak self] in
+            for await report in manager.diagnosticReports {
+                guard let payload = MetricKitReports.payloadJSON(report),
+                      let saved = store.save(payload.json, timestamp: payload.end) else { continue }
+                self?.note("crash report: \(saved.summary.logLine) → \(saved.url.lastPathComponent)")
+            }
+        }
+    }
+
+    func sendDiagnosticsBundle() {
+        guard let controller else { return }
+        diagnosticsStatus = "Sending diagnostics to Mac…"
+        controller.requestDiagnosticsBundle { _ in }
     }
 
     /// One log for the app: its header names the first window's size.
@@ -475,6 +499,15 @@ final class SessionModel {
             guard let self, let controller, self.controller === controller else { return }
             self.receiveDisplaySnapshot(snapshot)
         }
+        controller.diagnosticsCrashReportStore = crashReportStore
+        controller.onDiagnosticsProgress = { [weak self, weak controller] text in
+            MainActor.assumeIsolated {
+                guard let self, let controller, self.controller === controller else { return }
+                self.diagnosticsStatus = text
+                self.note(text)
+            }
+        }
+        diagnosticsStatus = nil
         resetRemoteUnlockState()
         clearDisplaySnapshots()
         controller.setQualityPrefs(floor: sessionSettings.qualityFloor,
