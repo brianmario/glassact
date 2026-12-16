@@ -229,6 +229,12 @@ public final class ViewerController: @unchecked Sendable {
         engine.onHostNotice = { [weak self] code in
             DispatchQueue.main.async { self?.onHostNotice?(code) }
         }
+        engine.onDiagnosticsCollect = { [weak self] requestID in
+            self?.handleDiagnosticsCollect(requestID: requestID)
+        }
+        engine.onDiagnosticsResult = { [weak self] requestID, status, message in
+            self?.handleDiagnosticsResult(requestID: requestID, status: status, message: message)
+        }
     }
 
     /// Auto-reconnect hook (main thread): fired when the transport dies.
@@ -419,44 +425,298 @@ public final class ViewerController: @unchecked Sendable {
             for url in files {
                 guard let data = try? Data(contentsOf: url), data.count <= Int(ControlMessage.maxViewerLogTotal),
                       ControlMessage.isSafeLogName(url.lastPathComponent) else { continue }
-                jobs.append(.init(name: url.lastPathComponent, bytes: [UInt8](data)))
+                jobs.append(.init(name: url.lastPathComponent, bytes: [UInt8](data), trackInLedger: true))
             }
-            self.logUpload = LogUpload(jobs: jobs, onFileSent: onFileSent, onProgress: onProgress)
+            self.logUpload = LogUpload(jobs: jobs, bundleRequestID: nil, onFileSent: onFileSent, onProgress: onProgress)
             self.sendNextLogChunk()
+        }
+    }
+
+    /// Main-thread or UI observer for unified diagnostics bundle status updates (including
+    /// Host-initiated `DIAGNOSTICS_COLLECT` completions).
+    public var onDiagnosticsProgress: (@Sendable (String) -> Void)?
+    /// Overrideable crash-report store for diagnostics bundles (defaults to `viewer-*` reports).
+    public var diagnosticsCrashReportStore: CrashReportStore = .forApp(prefix: "viewer")
+    /// Overrideable current session log file URL for tests (defaults to `SessionLog.shared.url`).
+    public var diagnosticsCurrentLogURL: URL?
+    /// Overrideable `UserDefaults` for upload ledger tracking in tests.
+    public var diagnosticsLedgerDefaults: UserDefaults = .standard
+    /// Overrideable chunk pacing interval for deterministic fast unit tests (`nil` = `0.125` s).
+    public var logChunkIntervalOverride: Double?
+
+    /// Uploads `viewer-snapshot.json`, eligible single-host `viewer-*.log` files, and MetricKit
+    /// crash reports to the Host and requests a unified Host-assembled `.zip` bundle (§13).
+    /// Seamlessly falls back to `VIEWER_LOG`-only upload when connected to an older Host without
+    /// `WireCaps.diagnosticsBundle` (§12).
+    public func requestDiagnosticsBundle(
+        files: [URL]? = nil,
+        onFileSent: (@Sendable (_ name: String, _ size: Int) -> Void)? = nil,
+        onProgress: @escaping @Sendable (String) -> Void
+    ) {
+        if Thread.isMainThread {
+            MainActor.assumeIsolated {
+                self.startDiagnosticsBundleOnMain(
+                    explicitFiles: files,
+                    requestID: 0,
+                    onFileSent: onFileSent,
+                    onProgress: onProgress
+                )
+            }
+        } else {
+            DispatchQueue.main.async { [weak self] in
+                self?.startDiagnosticsBundleOnMain(
+                    explicitFiles: files,
+                    requestID: 0,
+                    onFileSent: onFileSent,
+                    onProgress: onProgress
+                )
+            }
+        }
+    }
+
+    @MainActor
+    private func startDiagnosticsBundleOnMain(
+        explicitFiles: [URL]?,
+        requestID: UInt32,
+        onFileSent: (@Sendable (_ name: String, _ size: Int) -> Void)?,
+        onProgress: @escaping @Sendable (String) -> Void
+    ) {
+        let currentURL = diagnosticsCurrentLogURL ?? SessionLog.shared.url
+        if currentURL == SessionLog.shared.url {
+            SessionLog.shared.flush()
+        }
+        let target = logTarget
+        let hostKey = uploadHostKey
+        let pickedFiles: [URL]
+        if let explicitFiles {
+            pickedFiles = explicitFiles
+        } else {
+            let sent = SessionLogUploadSelector.uploadedLogs(for: hostKey, defaults: diagnosticsLedgerDefaults)
+            let selection = SessionLogUploadSelector.selectFiles(
+                currentLogURL: currentURL,
+                crashReports: diagnosticsCrashReportStore.reports(),
+                target: target,
+                hostKey: hostKey,
+                sentSizes: sent
+            )
+            pickedFiles = selection.picked
+            if currentURL == SessionLog.shared.url {
+                SessionLog.shared.write(
+                    "diagnostics_upload",
+                    "request_id=\(requestID) files=\(pickedFiles.count) already_sent=\(selection.skippedAlreadySent)"
+                )
+            }
+        }
+
+        let effectiveFileSent: @Sendable (String, Int) -> Void = onFileSent ?? { [weak self] name, size in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                SessionLogUploadSelector.noteUploadedLog(
+                    name,
+                    size: size,
+                    for: hostKey,
+                    defaults: self.diagnosticsLedgerDefaults
+                )
+            }
+        }
+        let uiState = MainDiagnosticsState(
+            qualityFloor: qualityFloor,
+            qualityMotionPreference: qualityMotionPreference,
+            singleWindow: singleWindow,
+            hostDisplaySize: hostDisplaySize,
+            heldKeyCount: held.keys.count,
+            heldButtonsMask: held.buttons
+        )
+
+        queue.async { [weak self] in
+            self?.enqueueDiagnosticsBundle(
+                files: pickedFiles,
+                requestID: requestID,
+                uiState: uiState,
+                onFileSent: effectiveFileSent,
+                onProgress: onProgress
+            )
+        }
+    }
+
+    private struct MainDiagnosticsState: Sendable {
+        let qualityFloor: Int
+        let qualityMotionPreference: Int
+        let singleWindow: Bool
+        let hostDisplaySize: (width: Int, height: Int)?
+        let heldKeyCount: Int
+        let heldButtonsMask: Int
+    }
+
+    /// `queue`.
+    private func enqueueDiagnosticsBundle(
+        files: [URL],
+        requestID: UInt32,
+        uiState: MainDiagnosticsState,
+        onFileSent: @escaping @Sendable (String, Int) -> Void,
+        onProgress: @escaping @Sendable (String) -> Void
+    ) {
+        let reportProgress: @Sendable (String) -> Void = { [weak self] text in
+            onProgress(text)
+            self?.onDiagnosticsProgress?(text)
+        }
+        guard engine.hostAcceptsLogs else {
+            DispatchQueue.main.async { reportProgress("this host can't receive diagnostics (update the host)") }
+            return
+        }
+        if var active = logUpload {
+            if requestID >= 1 {
+                // Attach the Host's collection ID so when the active upload finishes, it answers
+                // the Host immediately instead of dropping the request.
+                active.bundleRequestID = requestID
+                logUpload = active
+            } else {
+                DispatchQueue.main.async { reportProgress("already sending diagnostics to the host") }
+            }
+            return
+        }
+        guard pendingBundleResult == nil else {
+            if requestID == 0 {
+                DispatchQueue.main.async { reportProgress("waiting for the host to finish saving diagnostics") }
+            }
+            return
+        }
+
+        let snapshot = ViewerDiagnosticsSnapshot.capture(
+            engine: engine.diagnosticsSnapshot(),
+            audio: audioTelemetry(),
+            qualityFloor: uiState.qualityFloor,
+            qualityMotionPreference: uiState.qualityMotionPreference,
+            singleWindow: uiState.singleWindow,
+            hostDisplaySize: uiState.hostDisplaySize,
+            heldKeyCount: uiState.heldKeyCount,
+            heldButtonsMask: uiState.heldButtonsMask
+        )
+        var jobs: [LogUpload.Job] = [
+            .init(name: ViewerDiagnosticsSnapshot.fileName, bytes: [UInt8](snapshot.encodeJSON()), trackInLedger: false)
+        ]
+        let maxExtra = ControlMessage.maxDiagnosticsBundleFiles - 1
+        for url in files.prefix(maxExtra) {
+            let name = url.lastPathComponent
+            guard name != ViewerDiagnosticsSnapshot.fileName,
+                  ControlMessage.isSafeLogName(name),
+                  let data = try? Data(contentsOf: url),
+                  data.count <= Int(ControlMessage.maxViewerLogTotal) else { continue }
+            jobs.append(.init(name: name, bytes: [UInt8](data), trackInLedger: true))
+        }
+
+        let bundleReq: UInt32? = engine.hostSupportsDiagnosticsBundle ? requestID : nil
+        logUpload = LogUpload(
+            jobs: jobs,
+            bundleRequestID: bundleReq,
+            onFileSent: onFileSent,
+            onProgress: reportProgress
+        )
+        sendNextLogChunk()
+    }
+
+    /// `queue`: Host sent `DIAGNOSTICS_COLLECT` (`0x22`).
+    private func handleDiagnosticsCollect(requestID: UInt32) {
+        DispatchQueue.main.async { [weak self] in
+            self?.startDiagnosticsBundleOnMain(
+                explicitFiles: nil,
+                requestID: requestID,
+                onFileSent: nil,
+                onProgress: { _ in }
+            )
+        }
+    }
+
+    /// `queue`: Host sent `DIAGNOSTICS_RESULT` (`0x24`).
+    private func handleDiagnosticsResult(requestID: UInt32, status: UInt8, message: String) {
+        let waiting = pendingBundleResult
+        if let waiting, waiting.requestID == requestID {
+            waiting.timeout.cancel()
+            pendingBundleResult = nil
+        }
+        let summary: String = switch status {
+        case DiagnosticsStatus.ok:
+            message.isEmpty ? "saved diagnostics bundle on the host" : "saved diagnostics bundle on the host: \(message)"
+        case DiagnosticsStatus.busy:
+            "the host is already assembling a diagnostics bundle"
+        default:
+            message.isEmpty ? "the host couldn't save the diagnostics bundle" : "diagnostics bundle failed: \(message)"
+        }
+        let cb = waiting?.onProgress
+        let observer = onDiagnosticsProgress
+        DispatchQueue.main.async {
+            cb?(summary)
+            if cb == nil || requestID != 0 {
+                observer?(summary)
+            }
         }
     }
 
     /// An upload in progress (`queue`-confined, like everything it touches).
     private struct LogUpload {
-        struct Job { let name: String; let bytes: [UInt8] }
+        struct Job {
+            let name: String
+            let bytes: [UInt8]
+            let trackInLedger: Bool
+        }
         let jobs: [Job]
         let totalBytes: Int
+        var bundleRequestID: UInt32?
         let onFileSent: @Sendable (_ name: String, _ size: Int) -> Void
         let onProgress: @Sendable (String) -> Void
         var job = 0, offset = 0, sent = 0
+        var uploadedNames: [String] = []
 
-        init(jobs: [Job], onFileSent: @escaping @Sendable (String, Int) -> Void,
+        init(jobs: [Job], bundleRequestID: UInt32?,
+             onFileSent: @escaping @Sendable (String, Int) -> Void,
              onProgress: @escaping @Sendable (String) -> Void) {
             self.jobs = jobs
             self.totalBytes = jobs.reduce(0) { $0 + $1.bytes.count }
+            self.bundleRequestID = bundleRequestID
             self.onFileSent = onFileSent
             self.onProgress = onProgress
         }
     }
 
+    private struct PendingBundleResult {
+        let requestID: UInt32
+        let onProgress: @Sendable (String) -> Void
+        let timeout: DispatchWorkItem
+    }
+
     /// `queue`.
     private var logUpload: LogUpload?
+    private var pendingBundleResult: PendingBundleResult?
     private static let logChunkBytes = 2 << 10
     private static let logChunkInterval = 0.125
+    private static let bundleResultTimeoutS = 15.0
 
     /// `queue`. Send the next chunk of `logUpload` and schedule the one after.
     private func sendNextLogChunk() {
         guard var upload = logUpload else { return }
         let report = upload.onProgress
         guard upload.job < upload.jobs.count else {
-            let done = "sent \(upload.jobs.count) log(s), \(upload.totalBytes / 1024) KB, to the host"
+            let uploadedNames = upload.uploadedNames
+            let count = upload.jobs.count
+            let kb = upload.totalBytes / 1024
+            let bundleReq = upload.bundleRequestID
             logUpload = nil
-            DispatchQueue.main.async { report(done) }
+            if let reqID = bundleReq, engine.sendDiagnosticsBundle(requestID: reqID, files: uploadedNames) {
+                if reqID == 0 {
+                    let timeout = DispatchWorkItem { [weak self] in
+                        guard let self, let pending = self.pendingBundleResult, pending.requestID == 0 else { return }
+                        self.pendingBundleResult = nil
+                        let cb = pending.onProgress
+                        DispatchQueue.main.async { cb("sent diagnostics to the host (timed out waiting for bundle confirmation)") }
+                    }
+                    pendingBundleResult = PendingBundleResult(requestID: 0, onProgress: report, timeout: timeout)
+                    queue.asyncAfter(deadline: .now() + Self.bundleResultTimeoutS, execute: timeout)
+                    DispatchQueue.main.async { report("assembling diagnostics bundle on the host…") }
+                }
+            } else {
+                let done = "sent \(count) log(s), \(kb) KB, to the host"
+                DispatchQueue.main.async { report(done) }
+            }
             return
         }
         let current = upload.jobs[upload.job]
@@ -471,8 +731,11 @@ public final class ViewerController: @unchecked Sendable {
         upload.sent += end - upload.offset
         upload.offset = end
         if upload.offset >= current.bytes.count {
-            let fileSent = upload.onFileSent, size = current.bytes.count
-            DispatchQueue.main.async { fileSent(current.name, size) }
+            upload.uploadedNames.append(current.name)
+            if current.trackInLedger {
+                let fileSent = upload.onFileSent, size = current.bytes.count
+                DispatchQueue.main.async { fileSent(current.name, size) }
+            }
             upload.job += 1
             upload.offset = 0
         }
@@ -481,7 +744,8 @@ public final class ViewerController: @unchecked Sendable {
             DispatchQueue.main.async { report("sending logs to the host… \(pct)%") }
         }
         logUpload = upload
-        queue.asyncAfter(deadline: .now() + Self.logChunkInterval) { [weak self] in
+        let interval = logChunkIntervalOverride ?? Self.logChunkInterval
+        queue.asyncAfter(deadline: .now() + interval) { [weak self] in
             self?.sendNextLogChunk()
         }
     }
@@ -600,6 +864,9 @@ public final class ViewerController: @unchecked Sendable {
             }
         }
         session.onTransportEnded = { [weak self] in // queue
+            self?.pendingBundleResult?.timeout.cancel()
+            self?.pendingBundleResult = nil
+            self?.logUpload = nil
             DispatchQueue.main.async { [weak self] in // nothing to pick until the next session's list
                 guard let self else { return }
                 self.sessionRunning = false
@@ -685,6 +952,9 @@ public final class ViewerController: @unchecked Sendable {
         stopTelemetry(reason: "stopped")
         clipboardTimer?.invalidate(); clipboardTimer = nil
         queue.async { [self] in
+            pendingBundleResult?.timeout.cancel()
+            pendingBundleResult = nil
+            logUpload = nil
             if let token = sessionActivity {
                 ProcessInfo.processInfo.endActivity(token)
                 sessionActivity = nil

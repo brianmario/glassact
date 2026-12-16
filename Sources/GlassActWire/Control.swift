@@ -301,6 +301,17 @@ public enum ViewerBye {
     }
 }
 
+/// DIAGNOSTICS_RESULT status codes (§3.5, §13). Unknown codes are treated as
+/// non-fatal failures by older Viewers (§12).
+public enum DiagnosticsStatus {
+    /// Bundle assembled and written to `~/Library/Logs/Glass Act/Diagnostics/<message>`.
+    public static let ok: UInt8 = 0
+    /// Another diagnostics bundle is already assembling on the Host.
+    public static let busy: UInt8 = 1
+    /// Writing or assembling the bundle failed on the Host.
+    public static let failed: UInt8 = 2
+}
+
 public enum ControlMessage: Equatable, Sendable {
     case hello(ver: UInt8, width: UInt16, height: UInt16, tileSize: UInt8, pixfmt: UInt8, caps: UInt32)
     /// geoMode 0 = no geometry request; 1 Client Resolution, 2 Scale,
@@ -541,6 +552,21 @@ public enum ControlMessage: Equatable, Sendable {
     /// is idle (INV-10).
     case audioFeedback(generation: UInt16, lossPermille: UInt16, unrecoveredPermille: UInt16,
                        jitterUS: UInt32, playoutDelayUS: UInt32)
+    /// Host → viewer (`WireCaps.diagnosticsBundle`, `0x22`, §13): ask the connected
+    /// Viewer to flush `SessionLog`, upload `viewer-snapshot.json`, eligible logs, and
+    /// crash reports via `VIEWER_LOG` (`0x14`), and finish with `DIAGNOSTICS_BUNDLE`
+    /// echoing `requestID` (`>= 1`).
+    case diagnosticsCollect(requestID: UInt32)
+    /// Viewer → host (`WireCaps.diagnosticsBundle`, `0x23`, §13): trigger or complete
+    /// a unified Host-assembled diagnostics `.zip` bundle incorporating the uploaded
+    /// safe bare filenames in `files` (`0...maxDiagnosticsBundleFiles`). `requestID == 0`
+    /// indicates a Viewer-initiated trigger; `requestID >= 1` answers a Host
+    /// `DIAGNOSTICS_COLLECT`.
+    case diagnosticsBundle(requestID: UInt32, files: [String])
+    /// Host → viewer (`WireCaps.diagnosticsBundle`, `0x24`, §13): completion status
+    /// (`DiagnosticsStatus`) for `requestID`. On `.ok`, `message` carries the saved
+    /// `.zip` filename; on failure, a short human-readable reason (`<= maxDiagnosticsMessageBytes`).
+    case diagnosticsResult(requestID: UInt32, status: UInt8, message: String)
 
     public static let maxViewerLogChunk = 64 << 10
     public static let maxTextInputBytes = 4096
@@ -548,6 +574,8 @@ public enum ControlMessage: Equatable, Sendable {
     public static let maxAgentReasonBytes = 160
     public static let maxViewerNameBytes = 64
     public static let maxViewerLogTotal: UInt32 = 16 << 20
+    public static let maxDiagnosticsBundleFiles = 32
+    public static let maxDiagnosticsMessageBytes = 160
 
     /// A bare, safe file name — the host writes it under its own directory.
     public static func isSafeLogName(_ name: String) -> Bool {
@@ -594,6 +622,9 @@ public enum ControlMessage: Equatable, Sendable {
         case .hostDisplay: 0x1F
         case .audioConfig: 0x20
         case .audioFeedback: 0x21
+        case .diagnosticsCollect: 0x22
+        case .diagnosticsBundle: 0x23
+        case .diagnosticsResult: 0x24
         case .displayList: 0x60
         case .displaySelect: 0x61
         case .displaySelected: 0x62
@@ -797,6 +828,26 @@ public enum ControlMessage: Equatable, Sendable {
             body.writeU16(unrecoveredPermille)
             body.writeU32(jitterUS)
             body.writeU32(playoutDelayUS)
+        case let .diagnosticsCollect(requestID):
+            precondition(requestID >= 1)
+            body.writeU32(requestID)
+        case let .diagnosticsBundle(requestID, files):
+            precondition(files.count <= Self.maxDiagnosticsBundleFiles)
+            body.writeU32(requestID)
+            body.writeU8(UInt8(files.count))
+            for name in files {
+                let n = Array(name.utf8)
+                precondition(Self.isSafeLogName(name) && n.count <= 255)
+                body.writeU8(UInt8(n.count))
+                body.writeBytes(n)
+            }
+        case let .diagnosticsResult(requestID, status, message):
+            let m = Array(message.utf8)
+            precondition(m.count <= Self.maxDiagnosticsMessageBytes)
+            body.writeU32(requestID)
+            body.writeU8(status)
+            body.writeU8(UInt8(m.count))
+            body.writeBytes(m)
         case let .displayList(displays):
             precondition(displays.count <= 255)
             body.writeU8(UInt8(displays.count))
@@ -1040,6 +1091,32 @@ public enum ControlMessage: Equatable, Sendable {
                   let jitter = r.readU32(), let delay = r.readU32() else { return nil }
             return .audioFeedback(generation: gen, lossPermille: loss, unrecoveredPermille: unrec,
                                   jitterUS: jitter, playoutDelayUS: delay)
+        case 0x22:
+            guard let requestID = r.readU32(), requestID >= 1 else { return nil }
+            return .diagnosticsCollect(requestID: requestID)
+        case 0x23:
+            guard let requestID = r.readU32(),
+                  let count = r.readU8(),
+                  Int(count) <= Self.maxDiagnosticsBundleFiles,
+                  Int(count) <= r.remaining / 2 else { return nil }
+            var files: [String] = []
+            files.reserveCapacity(Int(count))
+            for _ in 0..<count {
+                guard let nameLen = r.readU8(),
+                      let nameBytes = unsafe r.readBytes(Int(nameLen)),
+                      let name = unsafe UTF8Text.string(nameBytes),
+                      Self.isSafeLogName(name) else { return nil }
+                files.append(name)
+            }
+            return .diagnosticsBundle(requestID: requestID, files: files)
+        case 0x24:
+            guard let requestID = r.readU32(),
+                  let status = r.readU8(),
+                  let msgLen = r.readU8(),
+                  Int(msgLen) <= Self.maxDiagnosticsMessageBytes,
+                  let msgBytes = unsafe r.readBytes(Int(msgLen)),
+                  let message = unsafe UTF8Text.string(msgBytes) else { return nil }
+            return .diagnosticsResult(requestID: requestID, status: status, message: message)
         case 0x60:
             // Every screen is ≥ 26 bytes: bound the reservation by the body.
             guard let count = r.readU8(), Int(count) <= r.remaining / 26 else { return nil }
@@ -1112,7 +1189,7 @@ public enum ControlMessage: Equatable, Sendable {
     /// Known TLV types. Everything beyond is skipped by the deframer
     /// using its declared length.
     public static func isKnownType(_ t: UInt8) -> Bool {
-        (0x01...0x21).contains(t) || (0x60...0x62).contains(t) || (0x64...0x68).contains(t)
+        (0x01...0x24).contains(t) || (0x60...0x62).contains(t) || (0x64...0x68).contains(t)
     }
 
     public static func isSensitiveType(_ t: UInt8) -> Bool {

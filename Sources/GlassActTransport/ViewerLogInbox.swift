@@ -71,6 +71,33 @@ public final class ViewerLogInbox: @unchecked Sendable {
         queue.async { [self] in closeOpen() }
     }
 
+    /// Synchronously drains queued chunk writes and closes any open handle so
+    /// recently uploaded files are complete on disk before bundling or uninstall.
+    public func flush() {
+        queue.sync { closeOpen() }
+    }
+
+    /// Newest regular files currently in `directory`, up to `limit`.
+    public func recentFiles(limit: Int = 10) -> [URL] {
+        queue.sync {
+            let fm = FileManager.default
+            let keys: [URLResourceKey] = [.contentModificationDateKey, .isRegularFileKey]
+            guard let urls = try? fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: keys) else {
+                return []
+            }
+            return urls
+                .compactMap { url -> (URL, Date)? in
+                    guard let v = try? url.resourceValues(forKeys: Set(keys)), v.isRegularFile == true else {
+                        return nil
+                    }
+                    return (url, v.contentModificationDate ?? .distantPast)
+                }
+                .sorted { $0.1 > $1.1 }
+                .prefix(limit)
+                .map(\.0)
+        }
+    }
+
     /// Waits for the queued work (tests).
     func sync() { queue.sync {} }
 

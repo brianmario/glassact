@@ -53,6 +53,8 @@ struct SessionCommands: Commands {
             Button("Connection", systemImage: "antenna.radiowaves.left.and.right") { actions?.showInfo() }
                 .keyboardShortcut("i", modifiers: [.command, .control])
                 .disabled(actions == nil)
+            Button("Save Diagnostics on Mac", systemImage: "shippingbox") { model?.sendDiagnosticsBundle() }
+                .disabled(model?.controller == nil)
             Divider()
             Button("Disconnect", systemImage: "xmark") { model?.disconnect() }
                 .keyboardShortcut("w", modifiers: [.command, .control])

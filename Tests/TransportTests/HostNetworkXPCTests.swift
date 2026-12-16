@@ -130,6 +130,8 @@ struct HostNetworkXPCUnitTests {
             .viewerBye(reason: ViewerBye.disconnected),
             .audioConfig(bitrateBPS: 160_000, frameDuration: 1, fecMode: 0),
             .audioFeedback(generation: 4, lossPermille: 50, unrecoveredPermille: 5, jitterUS: 3_500, playoutDelayUS: 10_000),
+            .diagnosticsBundle(requestID: 0, files: []),
+            .diagnosticsBundle(requestID: 12, files: ["viewer-20261216.log", "viewer-snapshot.json"]),
         ]
 
         for (index, original) in cases.enumerated() {
@@ -166,7 +168,7 @@ struct HostNetworkXPCUnitTests {
         decodedSecret.wipe()
     }
 
-    @Test("HostXPCWire rejects all 14 Host-originated ControlMessage types across Service→App boundary")
+    @Test("HostXPCWire rejects all 16 Host-originated ControlMessage types across Service→App boundary")
     func wireRejectsHostOriginatedMessages() {
         let hostMessages: [ControlMessage] = [
             .hello(ver: 1, width: 1920, height: 1080, tileSize: 64, pixfmt: 1, caps: 0),
@@ -183,6 +185,8 @@ struct HostNetworkXPCUnitTests {
             .displaySnapshot(WireDisplaySnapshot(displayID: 1, format: WindowThumbFormat.jpeg, width: 1, height: 1, bytes: [0xFF])),
             .textFocus(.none),
             .unlockState(state: UnlockState.available),
+            .diagnosticsCollect(requestID: 1),
+            .diagnosticsResult(requestID: 1, status: DiagnosticsStatus.ok, message: "bundle.zip"),
         ]
         for msg in hostMessages {
             #expect(HostXPCWire.makeInboundControlMessage(sessionID: 1, message: msg) == nil,

@@ -394,6 +394,9 @@ emits zero `0x43` packets, and sets `hasRedundancy = 0` (0 % overhead).
 | 0x1F | HOST_DISPLAY | H→V | width u16, height u16: the pixel size of the display the host shares, its current mode's. Sent at the handshake and on a change, only to a viewer whose HELLO_OK carries `hostDisplaySize` (§3.8), never in single-window mode. The viewer shows it beside its picture's size where they differ (Scale Down, a halved capture). Display only |
 | 0x20 | AUDIO_CONFIG | V→H | bitrateBPS u32 (`0` = layout default, else clamped to layout bounds), frameDuration u8 (`0` = 10 ms, `1` = 5 ms), fecMode u8 (`0` = automatic, `1` = off, `2` = on), reserved u16 (`0`). Fixed 8 B. Sent at handshake and on live Viewer menu changes only when `audioEnhanced` (§3.8) is negotiated; preserved across in-session geometry rebuilds |
 | 0x21 | AUDIO_FEEDBACK | V→H | generation u16, lossPermille u16 (pre-FEC true network loss), unrecoveredPermille u16 (post-FEC concealments), jitterUS u32, playoutDelayUS u32. Fixed 14 B. Sent only while audio is actively playing (2 Hz steady, 100 ms fast trigger on loss; zero idle traffic, INV-10) when `audioEnhanced` (§3.8) is negotiated |
+| 0x22 | DIAGNOSTICS_COLLECT | H→V | requestID u32 (`≥ 1`). Fixed 4 B. Asks a `diagnosticsBundle` (§3.8) Viewer to flush `SessionLog`, upload `viewer-snapshot.json`, single-host 24 h logs, and crash reports via `VIEWER_LOG` (`0x14`), and answer with `DIAGNOSTICS_BUNDLE` echoing `requestID` (§13) |
+| 0x23 | DIAGNOSTICS_BUNDLE | V→H | requestID u32 (`0` = Viewer-initiated trigger, `≥ 1` = answering `DIAGNOSTICS_COLLECT`), count u8 (`0–32`), then `count` × (nameLen u8, bare safe filename UTF-8). Asks the Host to assemble a unified `.zip` diagnostics bundle incorporating `files` (§13) |
+| 0x24 | DIAGNOSTICS_RESULT | H→V | requestID u32, status u8 (`DiagnosticsStatus`: `0` ok, `1` busy, `2` failed; unknown codes treated as non-fatal failures per §12), msgLen u8 (`0–160`), message UTF-8 (on `ok`, the saved `.zip` filename on the Host, §13) |
 | 0x60 | DISPLAY_LIST | H→V | count u8, then each display: id u32, name (varint length + UTF-8), x i32, y i32 (global points), width u16, height u16 (points), pixelsPerPoint×100 u16, rotation u16 (degrees), flags u8 (1 main, 2 shown now), thumbFormat u8 (as WINDOW_LIST's, ≤ 2), thumbWidth u16, thumbHeight u16, thumb (varint length + bytes). Sent on DISPLAY_SELECT 0 and again when displays change, to a viewer that asked (§4.10 display choice) |
 | 0x61 | DISPLAY_SELECT | V→H | displayID u32 (0 = send DISPLAY_LIST), placePointer u8 (0/1), pointerX i32, pointerY i32 (global points). Share that display, in session; with placePointer, put the pointer there, clamped inside it. Only to a host whose HELLO carries `displayList` (§3.8) |
 | 0x62 | DISPLAY_SELECTED | H→V | requestedID u32, status u8 (0 ok, 1 not offered, 2 not now, 3 failed; 255 is the viewer's own "connection lost", never sent), displayID u32 (now shared; on a refusal the one still shared), x i32, y i32, width u16, height u16 (its place, points), pictureWidth u16, pictureHeight u16 (the picture sent, pixels), pointerPlaced u8, pointerX i32, pointerY i32. The answer to each DISPLAY_SELECT but 0, once the new session runs |
@@ -494,6 +497,7 @@ byte t/8, LSB first. Missing trailing bytes count as 0.
 | 24 | audioRedundancy | Piggybacked low-bitrate secondary CELT redundancy (`RED`) inside `0x42` extended audio datagrams (`hasRedundancy` / `redStereoFallback` flags, 1–2 delayed `{offset, len, celt}` blocks ahead of the primary payload, §3.3, §4.1, §5). Requires `audioEnhanced`. Cuts 5 % loss FEC overhead to ~7–17 % on 5.1/7.1 and ~22–30 % on Stereo with zero extra UDP packets and 5–20 ms lookahead; peers without it fall back to `0x43` strided XOR (§12) |
 | 25 | webpl10 | Viewer → host in `HELLO_OK`: the viewer decodes 8+2 bit-split 10-bit lossless VP8L tiles (`Opcode.webpl10 = 0x0D`, top-level and inside `DELTA`/`CACHE`), striped 10-bit lossless keyframes (`KeyframeCodec.webpl10Striped = 4`), and MSB8 striped 10-bit lossy cold-start first paints (`KeyframeCodec.webpLossy10Striped = 5`, §3.4, §3.7, §4.3, §4.7). Only the viewer's bit matters: older 10-bit Viewers omit it and stay on `LZ4`/`LZBITMAP`/`RAW` tiles without 10-bit WebP keyframes (§12) |
 | 26 | videoMultiRegion | 2-region spatial tandem video (§4.6, §5): the Host may split a large high-refresh display (≥ 8 MP, e.g. 4K/5K at 120 Hz) horizontally into two disjoint regions (region 0 top VT HEVC + region 1 bottom Glass Act Hybrid AV1) decoded concurrently on the Viewer and composited in one Metal pass. Advertised by Hosts with Glass Act AV1 + HEVC (`tandemEnabled`) and Viewers with hardware AV1 + HEVC decode; released peers omit it and stay on 1-region video (§12) |
+| 27 | diagnosticsBundle | Unified Host-assembled `.zip` diagnostics bundles (§3.5, §13): bidirectional `DIAGNOSTICS_COLLECT` (`0x22`), `DIAGNOSTICS_BUNDLE` (`0x23`), and `DIAGNOSTICS_RESULT` (`0x24`) orchestration layered on `VIEWER_LOG` (`0x14`). Advertised by Hosts with `viewerLogs` enabled and echoed in `HELLO_OK` by Viewers; released peers omit it and fall back to `VIEWER_LOG`-only upload or immediate Host-only export (§12) |
 | 31 | displayList | the host lists its displays and shares the one the viewer picks (DISPLAY_LIST, DISPLAY_SELECT, §4.10). Only the host's bit matters. Bit 31 and types 0x60–0x62 are Duo Desktop's (github.com/Stratechery/duo-desktop), taken as its builds send them |
 
 **Color negotiation (`ColorMode`, `ColorPreference`).** Both peers compute the
@@ -539,6 +543,7 @@ A geometry request alone never starts audio.
 - **GeometryMode:** 0 none, 1 client resolution, 2 scale, 3 native, 4 virtual
   display. RESIZE accepts only 1, 2 and 4.
 - **UITreeStatus:** 0 ok, 1 notPermitted, 2 noWindow, 3 refused, 4 tooLarge.
+- **DiagnosticsStatus:** 0 ok, 1 busy, 2 failed.
 - **WindowThumbFormat:** 0 none, 1 WebP-lossy, 2 AVIF.
 
 ### 3.9 Sign-in exchange
@@ -2785,13 +2790,34 @@ automatic checks.
   file, which the person can read before attaching.
 - **Help › Send Logs to Host** (Viewer) sends this launch's log, earlier
   logs from the last 24 h whose sessions were all with this host (another
-  host's address, key and details stay off it), and the crash reports, over
-  the session (§3.5 VIEWER_LOG). They land in the Host's
+  host's address, key and details stay off it, `SessionLogUploadSelector`), and
+  the crash reports, over the session (§3.5 VIEWER_LOG). They land in the Host's
   `from-viewer` folder, on a Mac the same person chose to connect to.
 - That folder is bounded, since any approved viewer can send to it
   (`ViewerLogInbox`): the newest 100 files and 128 MB are kept, one upload
   is open at a time (starting another closes it), a failed write drops the
   file, and a session's end closes what it left open.
+- **Unified Host-assembled diagnostics bundles** (`DiagnosticsBundleStore`,
+  `ZipArchive`, `HostStatusLog`, `WireCaps.diagnosticsBundle`): **Developer ›
+  Save Diagnostics Bundle** on the Host, **Help › Save Diagnostics Bundle on
+  Host** on the Mac Viewer, and **Connection › Save Diagnostics on Mac** (or
+  **Session › Save Diagnostics on Mac**) on the iPad Viewer assemble a single
+  standard `.zip` archive in `~/Library/Logs/Glass Act/Diagnostics/` combining
+  both sides of a session (`manifest.json`, `host-snapshot.json`,
+  `host-events.log`, recent `host-*.log` files, Host MetricKit reports, the
+  64 KB `agent-audit.log` tail, and the connected Viewer's
+  `viewer-snapshot.json`, single-host 24 h `viewer-*.log` files, and Viewer
+  MetricKit reports). Triggered from the Host while a `diagnosticsBundle`
+  Viewer is live, the Host sends `DIAGNOSTICS_COLLECT` (`0x22`) with a one-shot
+  chunk-refreshed inactivity timeout (falling back to a Host-side bundle if
+  offline, timed out, or connected to an older Viewer); triggered from a Viewer,
+  the Viewer uploads its snapshot and logs via `VIEWER_LOG` (`0x14`), sends
+  `DIAGNOSTICS_BUNDLE` (`0x23`), and receives the saved archive name via
+  `DIAGNOSTICS_RESULT` (`0x24`, falling back to `VIEWER_LOG`-only against older
+  Hosts). Bundles contain strictly zero screen pixels, clipboard text,
+  passwords, or keycodes (`heldKeyCount` records count only), keep at most the
+  newest 20 `.zip` files and 128 MB on disk (`0600`), and are removed by
+  **Uninstall Glass Act…** (`Uninstaller`).
 - `scripts/symbolicate-crash` turns a report's stacks into function names
   with a release's dSYMs.
 

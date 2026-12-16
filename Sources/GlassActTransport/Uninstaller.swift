@@ -19,7 +19,8 @@ public enum Uninstaller {
     /// Removes Glass Act Host's files from `dataDirectory` and `logsDirectory`:
     /// approved viewers, agent audit logs (including rotated `.1`), recorded
     /// traces, fallback file identity (`identity.p12`), uploaded viewer logs
-    /// (`from-viewer/`), and Host crash reports (`CrashReports/host-*.json`).
+    /// (`from-viewer/`), Host rolling logs (`host-*.log`), assembled diagnostics
+    /// bundles (`Diagnostics/`), and Host crash reports (`CrashReports/host-*.json`).
     ///
     /// Leaves `glassact` CLI files (`agent-identity.p12`, `known_host_keys`,
     /// `agent/`) untouched; removes `dataDirectory`, `CrashReports/`, and
@@ -49,7 +50,11 @@ public enum Uninstaller {
         let removedCrashReportsDir = removeHostCrashReports(in: crashReportsDir, dryRun: dryRun, report: &report)
         removeItems(
             in: logsDirectory,
-            matching: { name in name == "from-viewer" },
+            matching: { name in
+                name == "from-viewer"
+                    || name == DiagnosticsBundleStore.folderName
+                    || HostStatusLog.isHostLogFileName(name)
+            },
             alreadyRemovedInDryRun: removedCrashReportsDir ? ["CrashReports"] : [],
             removeParentIfEmpty: true,
             dryRun: dryRun,

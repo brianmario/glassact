@@ -221,6 +221,20 @@ struct SessionScreen: View {
             if let code = model.verificationCode {
                 Text("Code \(code)").font(.callout.monospaced()).foregroundStyle(.secondary)
             }
+            Divider()
+            Button {
+                model.sendDiagnosticsBundle()
+            } label: {
+                Label("Save Diagnostics on Mac", systemImage: "shippingbox")
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .buttonStyle(.glass)
+            if let status = model.diagnosticsStatus {
+                Text(status)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
         .font(.callout)
         .padding(18)
