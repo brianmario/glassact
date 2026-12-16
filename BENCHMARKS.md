@@ -209,6 +209,23 @@ the numbers and the reasoning.
 
 | idea | verdict | key number | entry |
 |---|---|---|---|
+| GPU-native screen codec Metal GPU encoder & decoder (`rust/gpu-codec`, MSL 3.1, Phase 4: std-only Objective-C Metal runtime, 35-kernel worklist/indirect GPU encoder + GPU decoder, GPU-resident 7-slot `recon_dpb`/`src_bgr_dpb`, `16×8` TG-SRAM tiled `24 MB` SLC Key IBC & `9.8 KB` TG-SRAM tiled multi-ref hash, 8-worker parallel strip emission + 32-lane `FastRansEncoder` & single-lookup `packed_lut` `FastRansDecoder`) | gated prototype — **Phase 4 BD-rate 24/24 PASS & 5K speed 4/4 PASS vs `libaom` s9** (not linked into `rust/native`, apps, or wire formats; 100 % bit-exact GPU↔CPU parity across 3,200 f & byte-exact 5K determinism; CPU snapshot `4_997_210_425_736_076_547` untouched) | M4 Pro PCHIP BD-rate (`q=16,24,32,40`, `--metal --verify-cpu`, 0 CPU pixel diffs): **720p** PSNR-Y / S2 vs HEVC 4:2:0 · HEVC 4:4:4 · `libaom` s9: `typing-cc` **−14.1 / −35.2 / −16.6 %** (S2 **−16.1 / −22.0 / −21.4 %**), `scroll-win` **−35.8 / −42.0 / −14.0 %** (S2 **−36.5 / −29.3 / −18.3 %**; beats `metal-av1` **−3.3 / −7.2 %**), `photos` **−35.8 / −39.2 / −49.8 %** (S2 **−17.1 / −3.8 / −45.1 %**; beats `metal-av1` **−28.6 / −18.9 %**), `cursor-drag` **−13.2 / −34.2 / −14.6 %** (S2 **−12.3 / −19.0 / −21.3 %**); **5K** PSNR-Y / S2: `typing-cc` **−53.3 / −65.0 / −39.7 %** (S2 **−47.3 / −52.4 / −42.7 %**), `scroll-win` **−71.6 / −76.9 / −0.3 %** (S2 **−68.6 / −68.5 / −15.8 %**), `photos` **−68.8 / −73.1 / −8.8 %** (S2 **−61.0 / −62.6 / −5.0 %**), `cursor-drag` **−50.6 / −64.0 / −36.6 %** (S2 **−44.5 / −50.2 / −40.8 %**); standalone 5K `q=24 --metal --no-score` enc (**4/4 < `libaom` s9**): `typing-cc` **`4.41 ms/f` (`226.9 fps`**, inter `3.07 ms/f`; `< 5.77`), `cursor-drag` **`4.51 ms/f` (`221.6 fps`**, inter `3.23`; `< 5.89`), `scroll-win` **`6.24 ms/f` (`160.3 fps`**, inter `4.95`; `< 7.58`), `photos` **`12.81 ms/f` (`78.0 fps`**, inter `11.50`; `< 12.84`); Metal GPU dec: 5K **`2.24–5.49 ms/f` (`182–445 fps`**, inter `1.55–4.20 ms/f`), 720p **`0.33–1.05 ms/f` (`950–3,044 fps`**, inter `1,044–4,117 fps`) | [entry](#gpu-native-screen-codec-metal-gpu-encoder-and-decoder-phase-4-2026-12-16) |
+| Multi-SIMD `TG = 64/128` on `GSC4` Metal R-D compute kernels (`sb32_*`, `mb16_pass2b`, `b8_pass2b`, `p3a_*`, `p3b_*`) | rejected | 5K `photos` **15.35 → 21.14 ms/f**: cross-SIMD barriers, redundant DCT loads, and idle SIMDs in 16-lane CG/EOB phases; kept single-SIMD `TG = 32` | [entry](#gpu-native-screen-codec-metal-gpu-encoder-and-decoder-phase-4-2026-12-16) |
+| Recursive even-`k` DCT16/DCT32 butterflies in MSL | rejected | **+24 registers** spilled, keyframe `mb16` **30.5 → 34.2 ms**; kept compact `constant short` DCT matrix loops | [entry](#gpu-native-screen-codec-metal-gpu-encoder-and-decoder-phase-4-2026-12-16) |
+| Raising `use_blit_prev0` threshold from `50 %` to `80 %` changed superblocks | rejected | **+0.55 ms/f** net on 5K `photos` (blitting full `88.5 MB` `recon_dpb` costs `0.73 ms/f` when 60–66 % of SBs are overwritten anyway) | [entry](#gpu-native-screen-codec-metal-gpu-encoder-and-decoder-phase-4-2026-12-16) |
+| 16-register sliding vertical qpel window & pre-writing intra prediction to `recon_dpb` DRAM before RDOQ | rejected | 5K `scroll-win` GPU `hw` **6.30 → 7.08 ms/f** (+16 regs across inlined qpel sites); pre-writing intra `pred` to DRAM before RDOQ evicted L2/SLC across 18,328 keyframe MB16s (**47.6 vs 30.15 ms** single-write) | [entry](#gpu-native-screen-codec-metal-gpu-encoder-and-decoder-phase-4-2026-12-16) |
+| 16-register `qsteps_lb[8]` / `qrecips_lb[8]` pre-RDOQ array in `tg_encode_resid_32_write_pred_rdoq_mt` | rejected | keyframe `sb32_intra` **18.5 → 27.9 ms** from register pressure / occupancy drop | [entry](#gpu-native-screen-codec-metal-gpu-encoder-and-decoder-phase-4-2026-12-16) |
+| Tight `0.95 · q_px² · 256` `mb16` forced-split ceiling | rejected | 5K `typing-cc` **5.18 → 6.40 ms/f** from over-splitting clean UI macroblocks into Pass 2B `b8` | [entry](#gpu-native-screen-codec-metal-gpu-encoder-and-decoder-phase-4-2026-12-16) |
+| Mutating `B8_INTER → B8_IBC` during GPU Pass 4 Inter IBC | rejected | broke Pass 3A `ready` border parity between encoder and decoder; kept `IBC_8` candidates restricted to non-anchor/eligible blocks matching `DecoderSession` | [entry](#gpu-native-screen-codec-metal-gpu-encoder-and-decoder-phase-4-2026-12-16) |
+| Unaligned `xstep = 2` (`24.45 ms`) or 4-shift register-array `k_enc_key_ibc_hash` | rejected | **70+ register spills** / uncoalesced DRAM reads; replaced by `3,168 B` TG-SRAM `16×8` tile with coalesced `short4` halo loads | [entry](#gpu-native-screen-codec-metal-gpu-encoder-and-decoder-phase-4-2026-12-16) |
+| 2-band `KEY_IBC_HT_SIZE` (`+7.5 KB`) or `2 × 32 MB = 64 MB` (`1 << 23`) Key IBC hash tables | rejected | `64 MB` spilled M4 Pro SLC (**+40 ms** on Frame 0); settled on SLC-resident `16 MB` exact (`1 << 22`) + `8 MB` coarse (`1 << 21`) = **`24 MB`** | [entry](#gpu-native-screen-codec-metal-gpu-encoder-and-decoder-phase-4-2026-12-16) |
+| `proxy_keep = 0.82..0.95` or asymmetric `RDOQ_1STEP` in GPU split probes | rejected | **+1.0 to +2.6 ms/f** from `MB16` over-splitting into `B8` passes | [entry](#gpu-native-screen-codec-metal-gpu-encoder-and-decoder-phase-4-2026-12-16) |
+| `1,024`-step serial scan in `k_enc_global_mv_vote_qpel` | rejected | redundant — `k_enc_global_mv_vote_int` BGR patch hash already covers `±2,048 px` global shifts in O(1) | [entry](#gpu-native-screen-codec-metal-gpu-encoder-and-decoder-phase-4-2026-12-16) |
+| `max_g_override = 15` in `tg_search_motion_mt` | rejected | 5K `typing-cc` inter **4.32 → 6.50 ms/f** testing low-rank global MVs inside local motion search | [entry](#gpu-native-screen-codec-metal-gpu-encoder-and-decoder-phase-4-2026-12-16) |
+| Unconditional GPU Pass 5 `DeblockOnly` / `DeblockAndDering` without full-frame R-D scoring | rejected | softened 5K UI text (**−0.06 to −0.32 dB** PSNR-Y, **−1.25 to −1.94** SSIMULACRA2); left `FilterMode::None` on GPU real-time path | [entry](#gpu-native-screen-codec-metal-gpu-encoder-and-decoder-phase-4-2026-12-16) |
+| `MTLDispatchTypeConcurrent` with `MTLBarrierScopeBuffers` across `ingest` and Pass 2–4 | rejected | **+2.64 ms/f** on 5K `typing-cc` (Apple AGX buffer-scope barriers flush SLC after `ingest`'s `150 MB` write); kept `MTLDispatchTypeConcurrent` + `memoryBarrierWithResources:` only for Key `encode_coarse ∥ key_ibc_*` | [entry](#gpu-native-screen-codec-metal-gpu-encoder-and-decoder-phase-4-2026-12-16) |
+| Per-CB `MTLBlitCommandEncoder`s for small (`96 B..230 KB`) control-buffer clears | rejected | **+1.3 to +3.7 ms/f** from AGX Blit→Compute engine transitions; replaced by `< 3 µs` idle-GPU unified-memory CPU clears | [entry](#gpu-native-screen-codec-metal-gpu-encoder-and-decoder-phase-4-2026-12-16) |
+| Single-CB dense Inter fusion via GPU `k_enc_rank_gmvs` | rejected | **0.0 ms/f** wall-time gain for **+4.5 KB** stream inflation vs CPU `rank_global_mvs` (`~10 µs`) between CB 1 and CB 2 | [entry](#gpu-native-screen-codec-metal-gpu-encoder-and-decoder-phase-4-2026-12-16) |
 | GPU-native screen codec CPU prototype (`rust/gpu-codec`, `GSC4` bitstream: zero intra-frame serial prediction/entropy chains, `YCoCg-R` + adaptive 0/4:2:0/4:4:4 chroma, `SB64→SB32→MB16→B8`, 6-slot DPB + 8-tap qpel, 1/8-scale adaptive coarse + 4-sided checkerboard intra, 2-phase cycle-free IBC + 1,024-slot glyph cache + 8×8 palette, 32-lane 71-ctx static rANS) | gated prototype — **Phase 3 gate 24/24 PASS** (not linked into `rust/native`, apps, or wire formats; ready for Phase 4 Metal GPU kernels) | M4 Pro PCHIP BD-rate (`q=16,24,32,40`, 100 % bit-exact enc=dec across 3,200 f): **720p** PSNR-Y / S2 vs HEVC 4:2:0 · HEVC 4:4:4 · `libaom` s9: `typing-cc` **−20.1 / −35.1 / −21.6 %** (S2 **−16.9 / −20.5 / −26.7 %**), `scroll-win` **−36.1 / −42.2 / −19.1 %** (S2 **−28.7 / −27.4 / −21.3 %**; beats `metal-av1` **−8.5 / −7.5 %**), `photos` **−41.7 / −44.9 / −55.0 %** (S2 **−21.0 / −13.5 / −50.2 %**; beats `metal-av1` **−36.2 / −25.7 %**), `cursor-drag` **−18.7 / −33.7 / −19.3 %** (S2 **−16.7 / −19.9 / −28.4 %**); **5K** PSNR-Y / S2: `typing-cc` **−51.8 / −60.1 / −40.0 %** (S2 **−42.7 / −45.1 / −40.4 %**), `scroll-win` **−71.4 / −76.0 / −6.7 %** (S2 **−63.8 / −65.0 / −12.6 %**), `photos` **−71.9 / −75.7 / −16.1 %** (S2 **−65.4 / −66.7 / −12.4 %**), `cursor-drag` **−49.4 / −58.8 / −37.3 %** (S2 **−39.7 / −42.5 / −38.5 %**); unoptimized 1T CPU decode `0.7–2.5 ms/f` (720p) / `12.8–25.3 ms/f` (5K) | [entry](#gpu-native-screen-codec-cpu-prototype-phases-1-3-and-phase-3-bd-rate-gate-2026-12-15) |
 | 8+2 bit-split 10-bit lossless VP8L (`Opcode.webpl10 = 0x0D`, `WireCaps.webpl10` bit 25, CPU `rust/webp` NEON/SSE2 + Metal `k_vp8l_transform` `pixelMode = 1`, `KeyframeCodec` 4/5, HDR AVIF stills) | kept (additive behind `WireCaps.webpl10`; older 10-bit Viewers keep `LZ4`/`LZBITMAP` fallback) | M4 Pro 5K `encode` A/B vs `--no-webpl10`: `typing-cc` `10bit` **20.06 → 7.64 MB (−61.9 %, matches sRGB `7.64 MB`)** / `hdr` **19.61 → 11.91 MB (−39.3 %)**; `scroll-win` `10bit` **125.87 → 64.55 MB (−48.7 %, −33.9 % CPU)** / `hdr` **124.65 → 121.89 MB (−6.1 % excl cold start, +6.00 MB KF)**; `photos` `10bit` **1,750.8 → 1,584.5 MB (−9.5 %)** / `hdr` **1,749.7 → 1,657.1 MB (−5.3 %, Metal GPU −41.6 % CPU vs CPU-only `95.9 → 56.0 s`)**; 5K `movie` post-dissolve 3,600-tile settle (`--video vt` & `--video hybrid`): `10bit` **28.49 → 8.02 MB (−71.8 %, 0 drops, −840 ms settle)** / `hdr` **29.55 → 14.77 MB (−50.0 %, −97.1 % drops, −576 ms settle)**; faulted goldens: `typing-cc` `hdr` **31.65 → 15.23 MB (−51.9 %, time-to-exact 100 → 50 ms)**, `scroll-win` `hdr` **50.63 → 38.88 MB (−23.2 %, settle 1,000 → 650 ms)**; sRGB 0 % regression; `INV-7` 0 steady-state allocs | [entry](#82-bit-split-10-bit-lossless-vp8l-tiles-keyframes-metal-gpu-offload-and-hdr-avif-stills-2026-12-14) |
 | 1-frame 10-bit AV1 intra (`AV1HybridEncoder`) as 10-bit cold-start lossy first paint | not built (chose 8-stripe MSB8 VP8 `q90`, `KeyframeCodec = 5`) | 5K HDR PQ probe: AV1 intra `263–588 KB` (`26–27 ms`, `42.7–47.0 dB` PSNR-Y) vs 8-stripe MSB8 VP8 `q90` `665–1,264 KB` (`37–54 ms` enc, `9–12 ms` dec, `41.5–44.8 dB` 10-bit PSNR); MSB8 VP8 runs everywhere (Apple Silicon, Intel, iPad, `GLASSACT_TILE_ONLY=1`) with zero `GlassActCore` AV1 dependency and zero Metal JIT latency | [entry](#82-bit-split-10-bit-lossless-vp8l-tiles-keyframes-metal-gpu-offload-and-hdr-avif-stills-2026-12-14) |
@@ -449,6 +466,136 @@ answered; each result stays in the log.
 Newest first. Entries keep the names and numbers of their day: a later
 entry may supersede an earlier one, and the decisions table above says
 which.
+
+### GPU-native screen codec Metal GPU encoder and decoder: Phase 4 (2026-12-16)
+
+Apple M4 Pro, Release `gpu-codec-bench` (`feat/gpu-codec-metal`, `rust/gpu-codec/`,
+std-only Rust + MSL 3.1 with zero external crates,
+NOT linked into `rust/native`, shipping apps, or wire formats; CPU reference snapshot
+`4_997_210_425_736_076_547` untouched). Implements the Phase 4 Metal GPU compute runtime,
+bit-exact Metal GPU decoder, and bit-exact Metal GPU encoder for the zero-chain `GSC4`
+bitstream (`origin/gpu-codec:docs/GPU-CODEC.md`) and evaluates both the **24/24 BD-rate gate**
+(720p & 5K vs VT HEVC 4:2:0, VT HEVC 4:4:4, and `libaom` speed 9) and the **4/4 5K real-time
+throughput gate** (`q=24 --metal --no-score` faster than `libaom` speed 9 on all four 5K
+reference traces).
+
+**Phase 4 Gate Verdict: 24 / 24 BD-rate PASS (PSNR-Y & SSIMULACRA2 across 720p and 5K) +
+4 / 4 5K speed PASS vs `libaom` speed 9 (`4.41–12.81 ms/f`, `78.0–226.9 fps`) + 100 %
+bit-exact GPU↔CPU reconstruction (`0` pixel diffs across all `3,200` sweep frames) + 100 %
+byte-exact 5K multi-run determinism.**
+
+**1. Phase 4 Metal GPU Architecture (`rust/gpu-codec`):**
+
+- **Std-only Objective-C Metal 3.1 runtime (`src/metal.rs`, `shaders/gsc4_common.metal`):**
+  direct `objc_msgSend` bindings (`MetalContext`, `MetalBuffer`, `MetalPipeline`,
+  `commandBufferWithUnretainedReferences`, cached Objective-C selectors, zero-copy page-aligned
+  `newBufferWithBytesNoCopy:` wrapping), compiled at runtime with `MTLLanguageVersion3_1` and
+  `MTLMathModeSafe`. Shared `gsc4_common.metal` provides bit-exact `YCoCg-R`, `4×4`/`8×8`/
+  `16×16`/`32×32` orthonormal fixed-point IDCT/DPCM/IDTX, 8-tap quarter-pel motion
+  compensation, coarse-to-fine directional/bilinear prediction, and 4-sided checkerboard intra.
+- **Bit-exact Metal GPU decoder (`src/metal_decoder.rs`, `shaders/gsc4_decode.metal`,
+  `FastRansState` / `FastRansDecoder` in `src/rans.rs`):** persistent unified-memory 6-slot
+  `YCoCg-R` DPB + single-lookup 32-bit `packed_lut` (`((freq - 1) << 20) | ((slot - cum) << 8) | sym`)
+  32-lane rANS parser feeding a single `MTLCommandBuffer` per frame (Pass 1 coarse IDCT →
+  Pass 2/3A temporal/solid/palette/cache/even intra → Pass 3B odd checkerboard intra → Pass 4
+  cycle-free IBC → optional Pass 5 deblock/dering + `YCoCg-R → BGRA`), matching `DecoderSession`
+  to 0 pixel diffs on every frame (`0.33–1.05 ms/f` / `950–3,044 fps` at 720p; `2.24–5.49 ms/f` /
+  `182–445 fps` at 5K, inter `1.55–4.20 ms/f` / `238–646 fps`).
+- **Bit-exact Metal GPU encoder (`src/metal_encoder.rs`, `shaders/gsc4_encode.metal`,
+  `FastRansEncoder` in `src/rans.rs`):**
+  - **7-slot GPU-resident `recon_dpb` (`YCoCg-R` `i16`) + `src_bgr_dpb` (`BGR0` `u32`):** zero
+    frame copies on `refresh_mask` updates; static inter frames run 1 `MTLCommandBuffer` and
+    alias `prev0` directly; sparse inter frames (`≤ 1/6` changed SBs with exclusive `prev0`)
+    update `prev0` in place (`k_enc_sparse_prep_recon` / `k_enc_sparse_commit`) without blitting
+    an `88.5 MB` 5K frame.
+  - **Stream-compacted active worklists + indirect GPU dispatch (`1` CB on key/static frames,
+    `2` CBs on active inter frames):** CPU pre-initializes `indirect_buf` (`[0, 1, 1, 0]`) and
+    small shared control buffers (`< 3 µs` while GPU is idle, zero small-buffer
+    `MTLBlitCommandEncoder`s); producer kernels atomically bump downstream indirect threadgroup
+    counts directly. Single-SIMD `TG = 32` R-D kernels evaluate exact Laplace-smoothed Shannon
+    bit costs via a `1,936 B` `constant CostLut` across all 71 rANS contexts (`4×4` CG RDOQ,
+    `DCT`/`H_DCT`/`V_DCT`/`IDTX`/`DPCM`, adaptive `0`/`4:2:0`/`4:4:4` chroma, 8-tap qpel MC,
+    `top8_cov >= 12`-guarded palette, 1,024-slot glyph cache, coarse-to-fine & 4-sided
+    checkerboard intra).
+  - **Deterministic TG-SRAM tiled hashing & SLC-resident Pin-Drop IBC:** Inter `CB 1` tiles
+    multi-ref `8×8` BGR patch hashing in `9,792 B` TG SRAM (`k_enc_build_ref_hash`, `atomic_max_explicit`
+    with `(0xFFFF - py, 0xFFFF - px)` top-of-frame priority) and coordinate-filtered integer/qpel
+    global-MV voting (`k_enc_global_mv_vote_int`/`qpel`). Key `CB` overlaps Pass 1 `encode_coarse`
+    concurrently (`MTLDispatchTypeConcurrent` + `memoryBarrierWithResources:`) with `16×8`
+    TG-SRAM tiled `1×1` Pin-Drop Key IBC (`3,168 B` TG SRAM, coalesced `short4` halo loads, 18
+    `2×`-Retina local strides + `±2 px` horizontal refinement) into SLC-resident `24 MB` hash
+    tables (`16 MB` exact `1 << 22` + `8 MB` coarse `1 << 21`).
+  - **Parallel zero-alloc CPU strip emission & 32-lane `FastRansEncoder`:** lock-free per-SB64-row
+    work-stealing across a persistent 8-thread `StripWorkerPool` + 64-bit reciprocal-multiply
+    32-lane rANS (`8` workers × `4` lanes on streams `≥ 65,536` tokens, `0.13–0.69 ms/f` at 5K).
+
+**2. Phase 4 Metal GPU BD-Rate Gate (`q = 16,24,32,40`, 100 frames, `--metal --verify-cpu --ssimulacra2-every 10`):**
+
+Serialized sweep (`uptime` load `3.11`; negative PCHIP BD-rate = `gsc` smaller; `0` CPU pixel
+diffs on both `MetalEncoderSession` and `MetalDecoderSession` across all `3,200` frames):
+
+| Res & Trace | Metric | `gsc` vs HEVC 4:2:0 | `gsc` vs HEVC 4:4:4 | `gsc` vs `libaom` s9 | `gsc` vs `metal-av1` | Gate |
+|---|---|---:|---:|---:|---:|---|
+| 720p `typing-cc` | PSNR-Y / S2 | **−14.1 %** / **−16.1 %** | **−35.2 %** / **−22.0 %** | **−16.6 %** / **−21.4 %** | +24.4 % / +20.2 % | **PASS** |
+| 720p `scroll-win` | PSNR-Y / S2 | **−35.8 %** / **−36.5 %** | **−42.0 %** / **−29.3 %** | **−14.0 %** / **−18.3 %** | **−3.3 %** / **−7.2 %** | **PASS** |
+| 720p `photos` | PSNR-Y / S2 | **−35.8 %** / **−17.1 %** | **−39.2 %** / **−3.8 %** | **−49.8 %** / **−45.1 %** | **−28.6 %** / **−18.9 %** | **PASS** |
+| 720p `cursor-drag` | PSNR-Y / S2 | **−13.2 %** / **−12.3 %** | **−34.2 %** / **−19.0 %** | **−14.6 %** / **−21.3 %** | +26.2 % / +25.0 % | **PASS** |
+| 5K `typing-cc` | PSNR-Y / S2 | **−53.3 %** / **−47.3 %** | **−65.0 %** / **−52.4 %** | **−39.7 %** / **−42.7 %** | +40.4 % / +31.7 % | **PASS** |
+| 5K `scroll-win` | PSNR-Y / S2 | **−71.6 %** / **−68.6 %** | **−76.9 %** / **−68.5 %** | **−0.3 %** / **−15.8 %** | +49.2 % / +25.8 % | **PASS** |
+| 5K `photos` | PSNR-Y / S2 | **−68.8 %** / **−61.0 %** | **−73.1 %** / **−62.6 %** | **−8.8 %** / **−5.0 %** | +39.4 % / +52.7 % | **PASS** |
+| 5K `cursor-drag` | PSNR-Y / S2 | **−50.6 %** / **−44.5 %** | **−64.0 %** / **−50.2 %** | **−36.6 %** / **−40.8 %** | +44.4 % / +35.6 % | **PASS** |
+
+Raw Phase 4 Metal GPU RD points (`q = 16 / 24 / 32 / 40`, 100 frames, total `KB` · PSNR-Y / SSIMULACRA2):
+
+| Res & Trace | `q=16` (`KB`, PSNR / S2) | `q=24` (`KB`, PSNR / S2) | `q=32` (`KB`, PSNR / S2) | `q=40` (`KB`, PSNR / S2) |
+|---|---|---|---|---|
+| 720p `typing-cc` | `312.9` · `48.85` / `90.61` | `210.7` · `44.07` / `84.69` | `164.1` · `41.59` / `79.12` | `123.1` · `38.68` / `71.07` |
+| 720p `scroll-win` | `506.5` · `50.46` / `89.69` | `369.3` · `45.72` / `85.87` | `268.5` · `42.71` / `81.02` | `195.6` · `39.17` / `71.88` |
+| 720p `photos` | `1,780.0` · `47.57` / `87.17` | `1,079.1` · `42.67` / `81.27` | `609.7` · `37.68` / `71.22` | `384.9` · `33.02` / `52.13` |
+| 720p `cursor-drag` | `294.8` · `49.13` / `90.60` | `197.3` · `44.41` / `84.20` | `154.1` · `41.89` / `78.72` | `116.8` · `38.92` / `70.05` |
+| 5K `typing-cc` | `1,209.1` · `52.70` / `90.29` | `845.4` · `49.25` / `86.53` | `686.3` · `47.01` / `82.32` | `561.4` · `44.03` / `74.59` |
+| 5K `scroll-win` | `1,812.1` · `54.55` / `86.68` | `1,348.7` · `50.58` / `84.67` | `1,064.0` · `47.69` / `81.88` | `854.7` · `44.12` / `76.12` |
+| 5K `photos` | `10,352.2` · `48.99` / `85.49` | `6,851.7` · `44.37` / `79.99` | `4,398.5` · `39.74` / `68.57` | `2,837.0` · `35.32` / `45.38` |
+| 5K `cursor-drag` | `1,221.7` · `52.85` / `90.14` | `856.3` · `49.45` / `86.53` | `691.7` · `47.26` / `82.30` | `563.5` · `44.34` / `74.61` |
+
+**3. Standalone Metal GPU Encode & Decode Throughput (`q = 24`, 100 frames, `--metal --no-score`):**
+
+Serialized standalone runs on M4 Pro (`uptime` load `1.77–3.24`; `--no-score` omits the `55 ms/f`
+single-threaded CPU SSIM/PSNR scoring loop between frames so CLPC does not downclock the GPU
+between dispatches; 5K traces run as standalone subprocesses so XNU deferred `7.8 GB` wired-page
+reclamation does not overlap the next trace):
+
+| Res & Trace | `metal-enc` total (`fps`) | `metal-enc` inter (`hw` GPU) | `libaom` s9 target (`fps`) | VT HEVC 4:2:0 / 4:4:4 | `metal-dec` total (`fps`) | `metal-dec` inter (`fps`, `hw` GPU) | 5K Speed Gate & 64-bit FNV-1a Digest |
+|---|---:|---:|---:|---:|---:|---:|---|
+| 720p `typing-cc` | **`2.55 ms/f`** (`391.5`) | `2.16 ms/f` (`1.66 ms`) | `0.73 ms/f` (`1,362.5`) | `3.51 / 3.12 ms/f` | **`0.42 ms/f`** (`2,373`) | **`0.32 ms/f`** (`3,099`, `0.12 ms`) | `210.7 KB` (`44.07 dB` / S2 `84.69`) |
+| 720p `cursor-drag` | **`2.28 ms/f`** (`439.4`) | `1.83 ms/f` (`1.42 ms`) | `0.72 ms/f` (`1,395.9`) | `2.82 / 4.28 ms/f` | **`0.33 ms/f`** (`3,044`) | **`0.24 ms/f`** (`4,117`, `0.08 ms`) | `197.3 KB` (`44.41 dB` / S2 `84.20`) |
+| 720p `scroll-win` | **`2.60 ms/f`** (`384.1`) | `2.30 ms/f` (`1.79 ms`) | `1.26 ms/f` (`792.1`) | `2.98 / 3.53 ms/f` | **`0.50 ms/f`** (`1,990`) | **`0.43 ms/f`** (`2,338`, `0.18 ms`) | `369.3 KB` (`45.72 dB` / S2 `85.87`) |
+| 720p `photos` | **`5.02 ms/f`** (`199.3`) | `4.72 ms/f` (`4.00 ms`) | `2.24 ms/f` (`446.8`) | `2.90 / 3.14 ms/f` | **`1.05 ms/f`** (`950`) | **`0.96 ms/f`** (`1,044`, `0.38 ms`) | `1,079.1 KB` (`42.67 dB` / S2 `81.27`) |
+| 5K `typing-cc` | **`4.41 ms/f`** (`226.9`) | **`3.07 ms/f`** (`1.59 ms`) | `< 5.77 ms/f` (`173.4`) | `33.1 / 32.7 ms/f` | **`2.43 ms/f`** (`411`) | **`1.76 ms/f`** (`568`, `1.54 ms`) | **PASS** (`7.5×` VT HEVC) · `0xd3f4520316898b34` |
+| 5K `cursor-drag` | **`4.51 ms/f`** (`221.6`) | **`3.23 ms/f`** (`1.74 ms`) | `< 5.89 ms/f` (`169.9`) | `36.5 / 36.4 ms/f` | **`2.24 ms/f`** (`445`) | **`1.55 ms/f`** (`646`, `1.32 ms`) | **PASS** (`8.1×` VT HEVC) · `0xc3e731db73863fe9` |
+| 5K `scroll-win` | **`6.24 ms/f`** (`160.3`) | **`4.95 ms/f`** (`3.37 ms`) | `< 7.58 ms/f` (`132.0`) | `23.5 / 23.8 ms/f` | **`2.50 ms/f`** (`400`) | **`1.93 ms/f`** (`519`, `1.47 ms`) | **PASS** (`3.8×` VT HEVC) · `0xb3aca76d6601374d` |
+| 5K `photos` | **`12.81 ms/f`** (`78.0`) | **`11.50 ms/f`** (`9.25 ms`) | `< 12.84 ms/f` (`77.9`) | `25.2 / 23.6 ms/f` | **`5.49 ms/f`** (`182`) | **`4.20 ms/f`** (`238`, `2.05 ms`) | **PASS** (`2.0×` VT HEVC) · `0xee019cb1a2d4bb5e` |
+
+*(5K `photos` 100-frame byte-exact determinism verified across independent `--verify-cpu` and `--no-score` runs: both emitted `7,016,135` bytes with identical 64-bit FNV-1a digest `0xee019cb1a2d4bb5e`, vs CPU prototype's `29.3–34.0 s` [`23–26×` faster encode] and `18.9–25.3 ms/f` [`3.4–4.6×` faster decode].)*
+
+**4. Measured and Rejected Phase 4 GPU Experiments (Waves 1–2G — do NOT retry):**
+
+1. **Multi-SIMD `TG = 64/128` on R-D compute kernels:** regressed 5K `photos` **`15.35 → 21.14 ms/f`** due to cross-SIMD `threadgroup_barrier` synchronization, redundant DCT loads, and idle SIMD groups in 16-lane CG/EOB stages (kept `TG = 32` on R-D kernels, `TG = 128` only on pure-copy `ingest`/`sparse_prep`/`sparse_commit`).
+2. **Recursive even-`k` DCT16/DCT32 butterflies in MSL:** added **`+24` registers**, spilling thread registers and slowing keyframe `mb16` **`30.5 → 34.2 ms`** (kept register-compact `constant short` DCT matrix loops).
+3. **Raising `use_blit_prev0` threshold from `50 %` to `80 %` changed superblocks:** **`+0.55 ms/f`** net regression on 5K `photos` (blitting the full `88.5 MB` 5K `recon_dpb` costs `0.73 ms/f` when 60–66 % of superblocks are overwritten anyway).
+4. **16-register sliding vertical qpel window & pre-writing intra prediction to `recon_dpb` DRAM before RDOQ:** sliding window slowed 5K `scroll-win` GPU `hw` **`6.30 → 7.08 ms/f`** (+16 registers across 3–4 inlined qpel sites); pre-writing intra `pred` to `recon_dpb` DRAM before RDOQ and reading it back evicted L2/SLC across 18,328 keyframe MB16s (**`47.6 vs 30.15 ms`** single-write from TG SRAM).
+5. **16-register `qsteps_lb[8]` / `qrecips_lb[8]` pre-RDOQ array inside `tg_encode_resid_32_write_pred_rdoq_mt`:** dropped occupancy and slowed keyframe `sb32_intra` **`18.5 → 27.9 ms`**.
+6. **Tight `0.95 · q_px² · 256` `mb16` forced-split ceiling:** regressed 5K `typing-cc` **`5.18 → 6.40 ms/f`** by cascading clean UI macroblocks into Pass 2B `b8`.
+7. **Mutating `B8_INTER → B8_IBC` during Pass 4 Inter IBC:** broke Pass 3A `ready` border parity between encoder and decoder.
+8. **Unaligned `xstep = 2` (`24.45 ms`) or 4-shift register-array `k_enc_key_ibc_hash`:** **`70+` register spills** and uncoalesced reads; replaced by `3,168 B` TG-SRAM `16×8` tiled `1×1` `k_enc_key_ibc_hash` with coalesced `short4` halo loads.
+9. **2-band `KEY_IBC_HT_SIZE` (`+7.5 KB`) or `2 × 32 MB = 64 MB` (`1 << 23`) Key IBC hash tables:** `64 MB` spilled M4 Pro SLC (**`+40 ms`** on Frame 0); settled on SLC-resident `16 MB` exact (`1 << 22`) + `8 MB` coarse (`1 << 21`) = **`24 MB`**.
+10. **`proxy_keep = 0.82..0.95` or asymmetric `RDOQ_1STEP` in GPU split probes:** **`+1.0 to +2.6 ms/f`** regression from `MB16` over-splitting into `B8`.
+11. **`1,024`-step serial scan in `k_enc_global_mv_vote_qpel`:** redundant — `k_enc_global_mv_vote_int`'s BGR patch hash already covers `±2,048 px` integer shifts in O(1).
+12. **`max_g_override = 15` in `tg_search_motion_mt`:** regressed 5K `typing-cc` inter **`4.32 → 6.50 ms/f`** testing low-rank global MVs inside local motion search.
+13. **Unconditional GPU Pass 5 `DeblockOnly` / `DeblockAndDering` without full-frame R-D scoring:** softened 5K UI text (**`−0.06 to −0.32 dB`** PSNR-Y, **`−1.25 to −1.94`** SSIMULACRA2); kept `FilterMode::None` on the GPU real-time path.
+14. **`MTLDispatchTypeConcurrent` with `MTLBarrierScopeBuffers` across `ingest` and Pass 2–4:** **`+2.64 ms/f`** on 5K `typing-cc` because Apple AGX buffer-scope barriers flush SLC after `ingest`'s `150 MB` write (kept `MTLDispatchTypeConcurrent` + `memoryBarrierWithResources:` strictly on Key `encode_coarse ∥ key_ibc_*`, and `MTLDispatchTypeSerial` everywhere else).
+15. **Per-CB `MTLBlitCommandEncoder`s for small (`96 B..230 KB`) control buffers:** **`+1.3 to +3.7 ms/f`** from AGX Blit→Compute engine transitions; replaced by `< 3 µs` idle-GPU unified-memory CPU clears.
+16. **Single-CB dense Inter fusion via GPU `k_enc_rank_gmvs`:** **`0.0 ms/f`** wall-time gain for **`+4.5 KB`** stream size inflation vs `~10 µs` CPU `rank_global_mvs` between `CB 1` and `CB 2`.
 
 ### GPU-native screen codec CPU prototype: Phases 1-3 and Phase 3 BD-rate gate (2026-12-15)
 

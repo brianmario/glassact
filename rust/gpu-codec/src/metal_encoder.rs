@@ -1,0 +1,4226 @@
+//! Metal GPU encoder for Glass Act's GPU-native screen codec (`GSC4` bitstream).
+//!
+//! Architecture:
+//! - **GPU-resident DPB pools**: 7-slot `recon_dpb` (`YCoCg-R` `i16`) + 7-slot `src_bgr_dpb`
+//!   (packed 32-bit `BGR0` / lossless `YCoCg` key for 3x coalesced exact-match & GMV hashing)
+//!   + 1-frame `cur_ycc` scratch, zero frame copies on `refresh_mask` updates.
+//! - **Constant `RansModel` log2 cost LUT (~1.8 KiB)**: every GPU R-D decision (4x4 CG RDOQ,
+//!   transform selection, adaptive 0/4:2:0/4:4:4 chroma, motion search, palette, IBC, splits)
+//!   uses exact Laplace-smoothed Shannon symbol bit costs.
+//! - **Stream-compacted active worklists + GPU indirect dispatch**:
+//!   - Key frame: **1 `MTLCommandBuffer`** (Ingest+Solid -> O(1) Pin-Drop IBC -> Coarse
+//!     -> Intra32 -> MB16 -> B8 -> Pass 3B Odd -> Pass 4 Key IBC commit).
+//!   - Static inter frame: **1 `MTLCommandBuffer`** (~0.6 ms at 5K -> zero-copy DPB alias).
+//!   - Active inter frame: **2 `MTLCommandBuffer`s** (`CB 1`: Ingest+Diff+RefHash+Multi-Ref GMV;
+//!     `CB 2`: SB32 -> Inter32 -> Dynamic Coarse -> Intra32 -> MB16 -> B8 -> Pass 3A -> Pass 3B
+//!     -> Pass 4 O(1) Pin-Drop Inter IBC).
+//! - **Fast zero-alloc CPU 32-lane rANS serializer (`FastRansEncoder`)**: `SB64` quad collapse,
+//!   unused coarse tile pruning, `IBC_PALETTE` ranking, deterministic `(y, x)` `PatchCache`
+//!   update, and 6-slot DPB refresh.
+//! - **100% bit-exact reconstruction**: `MetalEncoderSession` GPU recon matches both CPU
+//!   `DecoderSession` and `MetalDecoderSession` bit-for-bit (0 pixel diffs).
+
+use std::collections::HashMap;
+use std::mem::size_of;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Instant;
+
+use crate::codec::{
+    ALPHABET_SIZES, CTX_B8_MODE, CTX_CACHE_HI, CTX_CACHE_LO, CTX_CBP_C, CTX_CBP_Y,
+    CTX_CG_CODED_BASE, CTX_CHROMA_MODE, CTX_COARSE_ACTIVE, CTX_COEFF_SIGN, CTX_COEFF_TAIL,
+    CTX_EOB_BIT, CTX_GLOBAL_MV_IDX, CTX_HAS_RESID, CTX_IBC_PAL_IDX, CTX_INTRA_EVEN, CTX_INTRA_ODD,
+    CTX_LAST_CG_8, CTX_LAST_CG_16, CTX_LAST_CG_32, CTX_LVL_BASE, CTX_MB16_MODE, CTX_MV_BIT,
+    CTX_MV_CLASS, CTX_MV_HAS_DELTA, CTX_MV_SIGN, CTX_PAL_COUNT, CTX_PAL_LIT, CTX_PAL_MATCH_L,
+    CTX_PAL_MATCH_U, CTX_SB32_MODE, CTX_SB64_MODE, CTX_SIG_BASE, CTX_SOLID_VAL, CTX_SPLIT_4X4,
+    CTX_SUB_EOB, CTX_TX_INTER, CTX_TX_INTRA, ChromaMode, EncoderConfig, FrameModeBreakdown,
+    GOLDEN_REF, IBC_CUSTOM_IDX, MAGIC, MAX_IBC_PALETTE, NUM_CTX, NUM_REFS, default_rans_model,
+};
+use crate::color::YCoCgFrame;
+use crate::filter::FilterMode;
+use crate::metal::{
+    AutoreleasePool, MTLSize, MetalBuffer, MetalComputeEncoder, MetalContext, MetalLibrary,
+    MetalPipeline, assemble_msl,
+};
+use crate::rans::FastRansEncoder;
+use crate::screen::{MAX_GLOBAL_MVS, PATCH_CACHE_SIZE, PatchCache};
+use crate::transform::TX_SCALE;
+
+const fn build_ctx_flat_off() -> ([u16; NUM_CTX], usize) {
+    let mut off = [0u16; NUM_CTX];
+    let mut acc = 0usize;
+    let mut i = 0;
+    while i < NUM_CTX {
+        off[i] = acc as u16;
+        acc += ALPHABET_SIZES[i];
+        i += 1;
+    }
+    (off, acc)
+}
+
+const CTX_FLAT_META: ([u16; NUM_CTX], usize) = build_ctx_flat_off();
+const CTX_FLAT_OFF: [u16; NUM_CTX] = CTX_FLAT_META.0;
+const TOTAL_FLAT_SYMS: usize = CTX_FLAT_META.1;
+
+const DPB_POOL_FRAMES: usize = NUM_REFS + 1; // 7 slots -> always >= 1 free buffer
+
+const REF_HT_SIZE: usize = 1 << 20;
+const GMV_VOTE_SIZE: usize = 4096;
+const IBC_HT_SIZE: usize = 1 << 21;
+const KEY_IBC_EXACT_HT_SIZE: usize = 1 << 22;
+const IBC_FREQ_SIZE: usize = 4096;
+const CACHE_HT_SIZE: usize = 4096;
+const CACHE_HT_MASK: usize = CACHE_HT_SIZE - 1;
+
+// Decision kinds matching `gsc4_encode.metal`
+const SB32_SKIP_ZERO: u8 = 0;
+const SB32_GLOBAL_SKIP: u8 = 1;
+const SB32_SOLID: u8 = 2;
+const SB32_SPLIT16: u8 = 3;
+const SB32_SKIP_GOLDEN: u8 = 4;
+const SB32_INTER: u8 = 5;
+const SB32_INTRA: u8 = 6;
+
+const MB16_SKIP_ZERO: u8 = 0;
+const MB16_INTER: u8 = 1;
+const MB16_INTRA: u8 = 2;
+const MB16_SOLID: u8 = 3;
+const MB16_SPLIT8: u8 = 4;
+const MB16_SKIP_GOLDEN: u8 = 5;
+
+const B8_SKIP_ZERO: u8 = 0;
+const B8_INTER: u8 = 1;
+const B8_INTRA: u8 = 2;
+const B8_IBC: u8 = 3;
+const B8_CACHE: u8 = 4;
+const B8_PALETTE: u8 = 5;
+const B8_SKIP_GOLDEN: u8 = 6;
+
+// Enable flag bits matching `gsc4_encode.metal`
+const EF_IBC: u32 = 1 << 0;
+const EF_PATCH_CACHE: u32 = 1 << 1;
+const EF_PALETTE: u32 = 1 << 2;
+const EF_CHECKERBOARD: u32 = 1 << 3;
+const EF_TX_SKIP: u32 = 1 << 4;
+const EF_ADAPTIVE_CHROMA: u32 = 1 << 5;
+const EF_QPEL: u32 = 1 << 6;
+const EF_GOLDEN: u32 = 1 << 7;
+const EF_FROM_BGRA: u32 = 1 << 8;
+const EF_SKIP_UNCHANGED_BGR: u32 = 1 << 9;
+const EF_SPARSE_IN_PLACE: u32 = 1 << 10;
+const EF_PRESCREEN_ACTIVE_ONLY: u32 = 1 << 11;
+
+// Threadgroup width for `k_enc_mb16_pass2b` / `k_enc_pass3a_mb16` (must match `MB16_TG` in `gsc4_encode.metal`)
+const MB16_TG: usize = 32;
+
+// Counter indices
+const CNT_SB_CHANGED: usize = 0;
+const CNT_HAS_COARSE: usize = 4;
+const CNT_WL_B8_IBC: usize = 10;
+const CNT_WL_B8_IBC_ELIG: usize = 11;
+const CNT_COEFF_CURSOR: usize = 12;
+const CNT_PAL_CURSOR: usize = 13;
+const CNT_SB_GOLDEN: usize = 15;
+const CNT_EXACT_REF_BASE: usize = 16;
+const NUM_COUNTERS: usize = 24;
+
+// Persistent std-only worker pool for parallel CPU SB64 token emission (avoids per-frame pthread spawn/join).
+const MAX_STRIP_THREADS: usize = 10;
+
+#[derive(Clone, Copy)]
+struct StripJob {
+    run: fn(*const (), usize),
+    ctx: *const (),
+    n_workers: usize,
+}
+unsafe impl Send for StripJob {}
+
+struct WorkerPoolState {
+    generation: u64,
+    pending: usize,
+    shutdown: bool,
+    job: Option<StripJob>,
+}
+
+struct StripWorkerPool {
+    shared: Arc<(Mutex<WorkerPoolState>, Condvar, Condvar)>,
+    handles: Vec<std::thread::JoinHandle<()>>,
+}
+
+impl StripWorkerPool {
+    fn new() -> Self {
+        Self {
+            shared: Arc::new((
+                Mutex::new(WorkerPoolState {
+                    generation: 0,
+                    pending: 0,
+                    shutdown: false,
+                    job: None,
+                }),
+                Condvar::new(),
+                Condvar::new(),
+            )),
+            handles: Vec::new(),
+        }
+    }
+
+    fn ensure_started(&mut self) {
+        if !self.handles.is_empty() {
+            return;
+        }
+        for worker_id in 1..MAX_STRIP_THREADS {
+            let shared = Arc::clone(&self.shared);
+            let h = std::thread::spawn(move || {
+                struct PendingGuard<'a> {
+                    shared: &'a (Mutex<WorkerPoolState>, Condvar, Condvar),
+                }
+                impl Drop for PendingGuard<'_> {
+                    fn drop(&mut self) {
+                        let (lock, _, cv_done) = self.shared;
+                        let mut st = lock.lock().unwrap();
+                        st.pending -= 1;
+                        if st.pending == 0 {
+                            cv_done.notify_one();
+                        }
+                    }
+                }
+                let mut seen_gen = 0u64;
+                loop {
+                    let task = {
+                        let (lock, cv_work, _) = &*shared;
+                        let mut st = lock.lock().unwrap();
+                        while !st.shutdown && st.generation == seen_gen {
+                            st = cv_work.wait(st).unwrap();
+                        }
+                        if st.shutdown {
+                            return;
+                        }
+                        seen_gen = st.generation;
+                        match st.job {
+                            Some(j) if worker_id <= j.n_workers => Some((j.run, j.ctx)),
+                            _ => None,
+                        }
+                    };
+                    if let Some((run, ctx)) = task {
+                        let _guard = PendingGuard { shared: &shared };
+                        run(ctx, worker_id);
+                    }
+                }
+            });
+            self.handles.push(h);
+        }
+    }
+
+    /// Execute `run(ctx, tid)` for `tid in 0..n_threads` (`tid == 0` runs on caller thread),
+    /// blocking until all threads finish before returning.
+    fn dispatch(&mut self, n_threads: usize, ctx: *const (), run: fn(*const (), usize)) {
+        let n = n_threads.clamp(1, MAX_STRIP_THREADS);
+        if n <= 1 {
+            run(ctx, 0);
+            return;
+        }
+        self.ensure_started();
+        let n_workers = n - 1;
+        {
+            let (lock, cv_work, _) = &*self.shared;
+            let mut st = lock.lock().unwrap();
+            st.generation = st.generation.wrapping_add(1);
+            st.pending = n_workers;
+            st.job = Some(StripJob {
+                run,
+                ctx,
+                n_workers,
+            });
+            cv_work.notify_all();
+        }
+        run(ctx, 0);
+        {
+            let (lock, _, cv_done) = &*self.shared;
+            let mut st = lock.lock().unwrap();
+            while st.pending > 0 {
+                st = cv_done.wait(st).unwrap();
+            }
+            st.job = None;
+        }
+    }
+}
+
+impl Drop for StripWorkerPool {
+    fn drop(&mut self) {
+        if self.handles.is_empty() {
+            return;
+        }
+        {
+            let (lock, cv_work, _) = &*self.shared;
+            let mut st = lock.lock().unwrap();
+            st.shutdown = true;
+            cv_work.notify_all();
+        }
+        for h in self.handles.drain(..) {
+            let _ = h.join();
+        }
+    }
+}
+
+// Indirect dispatch slot byte offsets (16 bytes per slot)
+const IND_GMV_INT: usize = 0;
+const IND_GMV_QPEL: usize = 16;
+const IND_SB32_INTER: usize = 2 * 16;
+const IND_MARK_COARSE: usize = 3 * 16;
+const IND_ENCODE_COARSE: usize = 4 * 16;
+const IND_SB32_INTRA: usize = 5 * 16;
+const IND_EXPAND_MB16: usize = 6 * 16;
+const IND_MB16_PASS2B: usize = 7 * 16;
+const IND_B8_PASS2B: usize = 8 * 16;
+const IND_ROUTE_DEFERRED: usize = 9 * 16;
+const IND_PASS3A_MB16: usize = 10 * 16;
+const IND_PASS3A_EVEN8: usize = 11 * 16;
+const IND_PASS3A_MARK_READY: usize = 12 * 16;
+const IND_PASS3B_ODD8: usize = 13 * 16;
+const IND_PASS4_IBC: usize = 14 * 16;
+const IND_INTER_IBC_HASH: usize = 15 * 16;
+const IND_INTER_IBC_QUERY: usize = 16 * 16;
+const IND_INTER_IBC_COMMIT: usize = 17 * 16;
+const IND_CLEAR_COARSE: usize = 18 * 16;
+const IND_BUILD_REF_HASH: usize = 19 * 16;
+const IND_CLEAR_REF_HASH: usize = 20 * 16;
+const IND_INTER_IBC_CLEAR: usize = 21 * 16;
+const IND_INTER_IBC_ELIG: usize = 22 * 16;
+const NUM_INDIRECT_SLOTS: usize = 23;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct GpuGlobalMv {
+    ridx: u8,
+    _p0: u8,
+    gx_q: i16,
+    gy_q: i16,
+    _p1: u16,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct EncodeUniforms {
+    width: u32,
+    height: u32,
+    bw: u32,
+    bh: u32,
+    mb_cols: u32,
+    mb_rows: u32,
+    sb_cols: u32,
+    sb_rows: u32,
+    c_cols: u32,
+    c_rows: u32,
+    plane_stride: u32,
+    frame_stride: u32,
+    qstep: i32,
+    chroma_qstep: i32,
+    lambda: f32,
+    q_px: f32,
+    is_key: u32,
+    cur_recon_idx: u32,
+    cur_src_idx: u32,
+    prev0_recon_idx: u32,
+    prev0_src_idx: u32,
+    golden_recon_idx: u32,
+    golden_src_idx: u32,
+    has_golden: u32,
+    slot_recon_idx: [u32; 6],
+    slot_src_idx: [u32; 6],
+    active_ref_mask: u32,
+    gmv_hash_step: u32,
+    b8_vote_step: u32,
+    num_gmvs: u32,
+    enable_flags: u32,
+    poor_thresh: u32,
+    coeff_pool_cap: u32,
+    pal_pool_cap: u32,
+    cache_count: u32,
+    blit_copied_prev0: u32,
+    ibc_y_stride: u32,
+    hash_build_slot: u32,
+    gmvs: [GpuGlobalMv; 16],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct CostLut {
+    ctx_off: [u16; 72],
+    sym_bits: [f32; 448],
+}
+
+impl Default for CostLut {
+    fn default() -> Self {
+        Self {
+            ctx_off: [0; 72],
+            sym_bits: [0.0; 448],
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct GpuSb32Dec {
+    kind: u8,
+    param: u8,
+    has_resid: u8,
+    tx_y: u8,
+    chroma_mode: u8,
+    flags: u8,
+    mv_dx_q: i16,
+    mv_dy_q: i16,
+    solid_y: i16,
+    solid_co: i16,
+    solid_cg: i16,
+    solid_sse: f32,
+    off_y: i32,
+    off_co: i32,
+    off_cg: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct GpuMb16Dec {
+    kind: u8,
+    param: u8,
+    has_resid: u8,
+    tx_y: u8,
+    chroma_mode: u8,
+    _pad0: u8,
+    mv_dx_q: i16,
+    mv_dy_q: i16,
+    solid_y: i16,
+    solid_co: i16,
+    solid_cg: i16,
+    off_y: i32,
+    off_co: i32,
+    off_cg: i32,
+    _pad1: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct GpuB8Dec {
+    kind: u8,
+    param: u8,
+    has_resid: u8,
+    tx_y: u8,
+    split_4x4: u8,
+    chroma_mode: u8,
+    mv_dx: i16,
+    mv_dy: i16,
+    _pad: u16,
+    off_y: [i32; 4],
+    off_co: i32,
+    off_cg: i32,
+    rd_cost: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct GpuCoarseDec {
+    active: u32,
+    off_y: i32,
+    off_co: i32,
+    off_cg: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct GpuPalettePayload {
+    num_colors: u16,
+    _pad0: u16,
+    colors_y: [i16; 8],
+    colors_co: [i16; 8],
+    colors_cg: [i16; 8],
+    indices: [u8; 64],
+    _pad1: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct GpuQpelVote {
+    qx: i16,
+    qy: i16,
+    valid: u32,
+}
+
+const _: () = {
+    assert!(size_of::<GpuGlobalMv>() == 8);
+    assert!(size_of::<EncodeUniforms>() == 320);
+    assert!(size_of::<CostLut>() == 1936);
+    assert!(size_of::<GpuSb32Dec>() == 32);
+    assert!(size_of::<GpuMb16Dec>() == 32);
+    assert!(size_of::<GpuB8Dec>() == 40);
+    assert!(size_of::<GpuCoarseDec>() == 16);
+    assert!(size_of::<GpuPalettePayload>() == 120);
+    assert!(size_of::<GpuQpelVote>() == 8);
+};
+
+/// Per-frame timing breakdown returned by `MetalEncoderSession`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MetalEncodeTiming {
+    pub upload_s: f64,
+    pub gpu_wall_s: f64,
+    pub gpu_exec_s: f64,
+    pub cpu_gmv_s: f64,
+    pub cpu_serialize_s: f64,
+    pub cache_update_s: f64,
+    pub total_s: f64,
+}
+
+/// Output of `MetalEncoderSession::encode_bgra` / `encode_frame`.
+#[derive(Clone, Debug)]
+pub struct MetalEncodeResult {
+    pub bytes: Vec<u8>,
+    pub breakdown: FrameModeBreakdown,
+    pub timing: MetalEncodeTiming,
+}
+
+/// Stateful Metal GPU `GSC4` encoder session.
+pub struct MetalEncoderSession {
+    pub config: EncoderConfig,
+    ctx: MetalContext,
+    _lib: MetalLibrary,
+
+    // Compute pipelines
+    pso_ingest_bgra: MetalPipeline,
+    pso_ingest_ycc: MetalPipeline,
+    pso_clear_ref_hash: MetalPipeline,
+    pso_build_ref_hash: MetalPipeline,
+    pso_prep_gmv: MetalPipeline,
+    pso_gmv_vote_int: MetalPipeline,
+    pso_gmv_vote_qpel: MetalPipeline,
+    pso_sparse_prep: MetalPipeline,
+    pso_sparse_commit: MetalPipeline,
+    pso_sb32_prescreen: MetalPipeline,
+    pso_sb32_inter: MetalPipeline,
+    pso_key_ibc_hash: MetalPipeline,
+    pso_key_ibc_query: MetalPipeline,
+    pso_key_ibc_drop: MetalPipeline,
+    pso_prep_coarse: MetalPipeline,
+    pso_clear_coarse: MetalPipeline,
+    pso_mark_coarse: MetalPipeline,
+    pso_encode_coarse: MetalPipeline,
+    pso_sb32_intra: MetalPipeline,
+    pso_expand_mb16: MetalPipeline,
+    pso_mb16_pass2b: MetalPipeline,
+    pso_b8_pass2b: MetalPipeline,
+    pso_route_def: MetalPipeline,
+    pso_p3a_mb16: MetalPipeline,
+    pso_p3a_even8: MetalPipeline,
+    pso_p3a_mark_ready: MetalPipeline,
+    pso_p3b_odd8: MetalPipeline,
+    pso_p4_key_ibc: MetalPipeline,
+    pso_inter_ibc_elig: MetalPipeline,
+    pso_prep_inter_ibc: MetalPipeline,
+    pso_clear_inter_ibc: MetalPipeline,
+    pso_inter_ibc_hash: MetalPipeline,
+    pso_inter_ibc_query: MetalPipeline,
+    pso_inter_ibc_drop: MetalPipeline,
+    pso_inter_ibc_commit: MetalPipeline,
+
+    // Session state
+    rans_enc: FastRansEncoder,
+    cost_lut: CostLut,
+    cache: PatchCache,
+    frame_w: usize,
+    frame_h: usize,
+    plane_stride: usize,
+    frame_stride: usize,
+    coeff_pool_cap: usize,
+    pal_pool_cap: usize,
+    slot_buf_idx: [Option<usize>; NUM_REFS],
+    ref_ids: [u64; NUM_REFS],
+    ref_last_used: [u64; NUM_REFS],
+    ref_hash_dirty: [bool; DPB_POOL_FRAMES],
+    last_stream_slot: usize,
+    last_recon_buf_idx: usize,
+    last_sb_changed_count: usize,
+    frame_index: usize,
+
+    // Persistent unified-memory GPU buffers (zero steady-state allocs)
+    bgra_in: MetalBuffer,
+    recon_dpb: MetalBuffer,
+    src_bgr_dpb: MetalBuffer,
+    cur_ycc: MetalBuffer,
+    ref_hash_tables: MetalBuffer,
+    gmv_vote_keys: MetalBuffer,
+    gmv_vote_counts: MetalBuffer,
+    gmv_qpel_out: MetalBuffer,
+    coarse_y: MetalBuffer,
+    coarse_co: MetalBuffer,
+    coarse_cg: MetalBuffer,
+    coarse_needed: MetalBuffer,
+    coarse_dec: MetalBuffer,
+    ready_buf: MetalBuffer,
+    sb32_dec: MetalBuffer,
+    mb16_dec: MetalBuffer,
+    b8_dec: MetalBuffer,
+    wl_sb32_changed: MetalBuffer,
+    wl_sb32_golden: MetalBuffer,
+    wl_sb32_inter: MetalBuffer,
+    wl_sb32_split: MetalBuffer,
+    wl_mb16_active: MetalBuffer,
+    wl_mb16_intra: MetalBuffer,
+    wl_mb16_accepted: MetalBuffer,
+    wl_b8_pass2b: MetalBuffer,
+    wl_b8_even_intra: MetalBuffer,
+    wl_b8_odd: MetalBuffer,
+    wl_b8_ibc: MetalBuffer,
+    wl_b8_ibc_elig: MetalBuffer,
+    ibc_exact_ht: MetalBuffer,
+    ibc_coarse_ht: MetalBuffer,
+    ibc_cand_mv: MetalBuffer,
+    ibc_pinned: MetalBuffer,
+    ibc_mv_freq: MetalBuffer,
+    ibc_elig: MetalBuffer,
+    row_near: MetalBuffer,
+    cache_buf: MetalBuffer,
+    cache_exact_ht: MetalBuffer,
+    cache_coarse_ht: MetalBuffer,
+    coeff_pool: MetalBuffer,
+    pal_pool: MetalBuffer,
+    counters_buf: MetalBuffer,
+    indirect_buf: MetalBuffer,
+
+    // Reusable CPU scratch
+    flat_syms: Vec<u16>,
+    flat_counts: [u64; TOTAL_FLAT_SYMS],
+    row_syms: Vec<Vec<u16>>,
+    row_inserts: Vec<Vec<(usize, usize)>>,
+    coarse_row_syms: Vec<Vec<u16>>,
+    cache_inserts: Vec<(usize, usize)>,
+    coarse_keep_bits: Vec<u64>,
+    strip_pool: StripWorkerPool,
+}
+
+impl MetalEncoderSession {
+    pub fn new(config: EncoderConfig) -> Result<Self, String> {
+        let ctx = MetalContext::new()?;
+        let source = assemble_msl(include_str!("../shaders/gsc4_encode.metal"));
+        let lib = ctx.compile_library(&source)?;
+
+        let pso_ingest_bgra = ctx.make_pipeline(&lib, "k_enc_ingest_bgra_and_diff")?;
+        let pso_ingest_ycc = ctx.make_pipeline(&lib, "k_enc_ingest_ycc_and_diff")?;
+        let pso_clear_ref_hash = ctx.make_pipeline(&lib, "k_enc_clear_ref_hash")?;
+        let pso_build_ref_hash = ctx.make_pipeline(&lib, "k_enc_build_ref_hash")?;
+        let pso_prep_gmv = ctx.make_pipeline(&lib, "k_enc_prep_gmv_indirect")?;
+        let pso_gmv_vote_int = ctx.make_pipeline(&lib, "k_enc_global_mv_vote_int")?;
+        let pso_gmv_vote_qpel = ctx.make_pipeline(&lib, "k_enc_global_mv_vote_qpel")?;
+        let pso_sparse_prep = ctx.make_pipeline(&lib, "k_enc_sparse_prep_recon")?;
+        let pso_sparse_commit = ctx.make_pipeline(&lib, "k_enc_sparse_commit")?;
+        let pso_sb32_prescreen = ctx.make_pipeline(&lib, "k_enc_sb32_prescreen_and_init")?;
+        let pso_sb32_inter = ctx.make_pipeline(&lib, "k_enc_sb32_inter")?;
+        let pso_key_ibc_hash = ctx.make_pipeline(&lib, "k_enc_key_ibc_hash")?;
+        let pso_key_ibc_query = ctx.make_pipeline(&lib, "k_enc_key_ibc_query_pin")?;
+        let pso_key_ibc_drop = ctx.make_pipeline(&lib, "k_enc_key_ibc_drop")?;
+        let pso_prep_coarse = ctx.make_pipeline(&lib, "k_enc_prep_coarse_and_intra32")?;
+        let pso_clear_coarse = ctx.make_pipeline(&lib, "k_enc_clear_coarse")?;
+        let pso_mark_coarse = ctx.make_pipeline(&lib, "k_enc_mark_coarse_tiles")?;
+        let pso_encode_coarse = ctx.make_pipeline(&lib, "k_enc_encode_coarse")?;
+        let pso_sb32_intra = ctx.make_pipeline(&lib, "k_enc_sb32_intra")?;
+        let pso_expand_mb16 = ctx.make_pipeline(&lib, "k_enc_expand_sb32_to_mb16")?;
+        let pso_mb16_pass2b = ctx.make_pipeline(&lib, "k_enc_mb16_pass2b")?;
+        let pso_b8_pass2b = ctx.make_pipeline(&lib, "k_enc_b8_pass2b")?;
+        let pso_route_def = ctx.make_pipeline(&lib, "k_enc_route_deferred")?;
+        let pso_p3a_mb16 = ctx.make_pipeline(&lib, "k_enc_pass3a_mb16")?;
+        let pso_p3a_even8 = ctx.make_pipeline(&lib, "k_enc_pass3a_even8")?;
+        let pso_p3a_mark_ready = ctx.make_pipeline(&lib, "k_enc_pass3a_mark_ready")?;
+        let pso_p3b_odd8 = ctx.make_pipeline(&lib, "k_enc_pass3b_odd8")?;
+        let pso_p4_key_ibc = ctx.make_pipeline(&lib, "k_enc_key_ibc_commit")?;
+        let pso_inter_ibc_elig = ctx.make_pipeline(&lib, "k_enc_inter_ibc_elig")?;
+        let pso_prep_inter_ibc = ctx.make_pipeline(&lib, "k_enc_prep_inter_ibc")?;
+        let pso_clear_inter_ibc = ctx.make_pipeline(&lib, "k_enc_clear_inter_ibc")?;
+        let pso_inter_ibc_hash = ctx.make_pipeline(&lib, "k_enc_inter_ibc_hash")?;
+        let pso_inter_ibc_query = ctx.make_pipeline(&lib, "k_enc_inter_ibc_query_pin")?;
+        let pso_inter_ibc_drop = ctx.make_pipeline(&lib, "k_enc_inter_ibc_drop")?;
+        let pso_inter_ibc_commit = ctx.make_pipeline(&lib, "k_enc_inter_ibc_commit")?;
+
+        let def = default_rans_model();
+        let rans_enc = FastRansEncoder::new(&ALPHABET_SIZES, &def);
+
+        // Fixed-size persistent hash/control buffers
+        let ref_hash_tables = ctx.alloc_buffer(DPB_POOL_FRAMES * REF_HT_SIZE * size_of::<u64>())?;
+        let gmv_vote_keys = ctx.alloc_buffer(GMV_VOTE_SIZE * size_of::<u32>())?;
+        let gmv_vote_counts = ctx.alloc_buffer(GMV_VOTE_SIZE * size_of::<u32>())?;
+        let gmv_qpel_out = ctx.alloc_buffer(80 * size_of::<GpuQpelVote>())?;
+        let ibc_exact_ht = ctx.alloc_buffer(KEY_IBC_EXACT_HT_SIZE * size_of::<u32>())?;
+        let ibc_coarse_ht = ctx.alloc_buffer(IBC_HT_SIZE * size_of::<u32>())?;
+        let ibc_mv_freq = ctx.alloc_buffer(IBC_FREQ_SIZE * size_of::<u32>())?;
+        let cache_buf = ctx.alloc_buffer(PATCH_CACHE_SIZE * 192 * size_of::<i16>())?;
+        let cache_exact_ht = ctx.alloc_buffer(CACHE_HT_SIZE * size_of::<u64>())?;
+        let cache_coarse_ht = ctx.alloc_buffer(CACHE_HT_SIZE * size_of::<u64>())?;
+        let counters_buf = ctx.alloc_buffer(NUM_COUNTERS * size_of::<u32>())?;
+        let indirect_buf = ctx.alloc_buffer(NUM_INDIRECT_SLOTS * 16)?;
+
+        Ok(Self {
+            config,
+            bgra_in: ctx.alloc_buffer(4096)?,
+            recon_dpb: ctx.alloc_buffer(4096)?,
+            src_bgr_dpb: ctx.alloc_buffer(4096)?,
+            cur_ycc: ctx.alloc_buffer(4096)?,
+            coarse_y: ctx.alloc_buffer(4096)?,
+            coarse_co: ctx.alloc_buffer(4096)?,
+            coarse_cg: ctx.alloc_buffer(4096)?,
+            coarse_needed: ctx.alloc_buffer(4096)?,
+            coarse_dec: ctx.alloc_buffer(4096)?,
+            ready_buf: ctx.alloc_buffer(4096)?,
+            sb32_dec: ctx.alloc_buffer(4096)?,
+            mb16_dec: ctx.alloc_buffer(4096)?,
+            b8_dec: ctx.alloc_buffer(4096)?,
+            wl_sb32_changed: ctx.alloc_buffer(4096)?,
+            wl_sb32_golden: ctx.alloc_buffer(4096)?,
+            wl_sb32_inter: ctx.alloc_buffer(4096)?,
+            wl_sb32_split: ctx.alloc_buffer(4096)?,
+            wl_mb16_active: ctx.alloc_buffer(4096)?,
+            wl_mb16_intra: ctx.alloc_buffer(4096)?,
+            wl_mb16_accepted: ctx.alloc_buffer(4096)?,
+            wl_b8_pass2b: ctx.alloc_buffer(4096)?,
+            wl_b8_even_intra: ctx.alloc_buffer(4096)?,
+            wl_b8_odd: ctx.alloc_buffer(4096)?,
+            wl_b8_ibc: ctx.alloc_buffer(4096)?,
+            wl_b8_ibc_elig: ctx.alloc_buffer(4096)?,
+            ibc_cand_mv: ctx.alloc_buffer(4096)?,
+            ibc_pinned: ctx.alloc_buffer(4096)?,
+            ibc_elig: ctx.alloc_buffer(4096)?,
+            row_near: ctx.alloc_buffer(4096)?,
+            coeff_pool: ctx.alloc_buffer(65536)?,
+            pal_pool: ctx.alloc_buffer(65536)?,
+            ref_hash_tables,
+            gmv_vote_keys,
+            gmv_vote_counts,
+            gmv_qpel_out,
+            ibc_exact_ht,
+            ibc_coarse_ht,
+            ibc_mv_freq,
+            cache_buf,
+            cache_exact_ht,
+            cache_coarse_ht,
+            counters_buf,
+            indirect_buf,
+            ctx,
+            _lib: lib,
+            pso_ingest_bgra,
+            pso_ingest_ycc,
+            pso_clear_ref_hash,
+            pso_build_ref_hash,
+            pso_prep_gmv,
+            pso_gmv_vote_int,
+            pso_gmv_vote_qpel,
+            pso_sparse_prep,
+            pso_sparse_commit,
+            pso_sb32_prescreen,
+            pso_sb32_inter,
+            pso_key_ibc_hash,
+            pso_key_ibc_query,
+            pso_key_ibc_drop,
+            pso_prep_coarse,
+            pso_clear_coarse,
+            pso_mark_coarse,
+            pso_encode_coarse,
+            pso_sb32_intra,
+            pso_expand_mb16,
+            pso_mb16_pass2b,
+            pso_b8_pass2b,
+            pso_route_def,
+            pso_p3a_mb16,
+            pso_p3a_even8,
+            pso_p3a_mark_ready,
+            pso_p3b_odd8,
+            pso_p4_key_ibc,
+            pso_inter_ibc_elig,
+            pso_prep_inter_ibc,
+            pso_clear_inter_ibc,
+            pso_inter_ibc_hash,
+            pso_inter_ibc_query,
+            pso_inter_ibc_drop,
+            pso_inter_ibc_commit,
+            rans_enc,
+            cost_lut: CostLut::default(),
+            cache: PatchCache::new(),
+            frame_w: 0,
+            frame_h: 0,
+            plane_stride: 0,
+            frame_stride: 0,
+            coeff_pool_cap: 0,
+            pal_pool_cap: 0,
+            slot_buf_idx: [None; NUM_REFS],
+            ref_ids: [0; NUM_REFS],
+            ref_last_used: [0; NUM_REFS],
+            ref_hash_dirty: [true; DPB_POOL_FRAMES],
+            last_stream_slot: 1,
+            last_recon_buf_idx: 0,
+            last_sb_changed_count: 0,
+            frame_index: 0,
+            flat_syms: Vec::with_capacity(262_144),
+            flat_counts: [0u64; TOTAL_FLAT_SYMS],
+            row_syms: Vec::with_capacity(64),
+            row_inserts: Vec::with_capacity(64),
+            coarse_row_syms: Vec::with_capacity(64),
+            cache_inserts: Vec::with_capacity(16_384),
+            coarse_keep_bits: Vec::new(),
+            strip_pool: StripWorkerPool::new(),
+        })
+    }
+
+    pub fn device_name(&self) -> &str {
+        self.ctx.device_name()
+    }
+
+    /// Read back the latest GPU-reconstructed `YCoCgFrame` (used for verification/scoring).
+    pub fn recon_ycc(&self) -> YCoCgFrame {
+        let n = self.frame_w * self.frame_h;
+        let base = self.last_recon_buf_idx * self.frame_stride;
+        let all = self
+            .recon_dpb
+            .as_slice::<i16>(DPB_POOL_FRAMES * self.frame_stride);
+        YCoCgFrame {
+            width: self.frame_w,
+            height: self.frame_h,
+            y: all[base..base + n].to_vec(),
+            co: all[base + self.plane_stride..base + self.plane_stride + n].to_vec(),
+            cg: all[base + 2 * self.plane_stride..base + 2 * self.plane_stride + n].to_vec(),
+        }
+    }
+
+    fn ensure_frame_buffers(&mut self, width: usize, height: usize) -> Result<(), String> {
+        if self.frame_w == width && self.frame_h == height {
+            return Ok(());
+        }
+        let plane_stride = (width * height).next_multiple_of(64);
+        let frame_stride = plane_stride * 3;
+        let bw = width.div_ceil(8);
+        let bh = height.div_ceil(8);
+        let nblocks = bw * bh;
+        let mb_cols = bw.div_ceil(2);
+        let mb_rows = bh.div_ceil(2);
+        let total_mbs = mb_cols * mb_rows;
+        let sb_cols = bw.div_ceil(4);
+        let sb_rows = bh.div_ceil(4);
+        let total_sbs = sb_cols * sb_rows;
+        let c_cols = bw.div_ceil(8);
+        let c_rows = bh.div_ceil(8);
+        let total_ct = c_cols * c_rows;
+
+        // Generous grow-only pools so even q=1 keyframes with multiple R-D probes never overflow
+        let coeff_pool_cap = (plane_stride * 8).max(1_048_576);
+        let pal_pool_cap = (nblocks / 2).max(16_384);
+
+        self.ctx
+            .ensure_buffer(&mut self.bgra_in, width * height * 4)?;
+        self.ctx
+            .ensure_buffer(&mut self.recon_dpb, DPB_POOL_FRAMES * frame_stride * 2)?;
+        self.ctx
+            .ensure_buffer(&mut self.src_bgr_dpb, DPB_POOL_FRAMES * plane_stride * 4)?;
+        self.ctx
+            .ensure_buffer(&mut self.cur_ycc, frame_stride * 2)?;
+        self.ctx.ensure_buffer(&mut self.coarse_y, nblocks * 2)?;
+        self.ctx.ensure_buffer(&mut self.coarse_co, nblocks * 2)?;
+        self.ctx.ensure_buffer(&mut self.coarse_cg, nblocks * 2)?;
+        self.ctx
+            .ensure_buffer(&mut self.coarse_needed, total_ct.max(16))?;
+        self.ctx.ensure_buffer(
+            &mut self.coarse_dec,
+            total_ct.max(1) * size_of::<GpuCoarseDec>(),
+        )?;
+        self.ctx
+            .ensure_buffer(&mut self.ready_buf, nblocks.max(16))?;
+        self.ctx.ensure_buffer(
+            &mut self.sb32_dec,
+            total_sbs.max(1) * size_of::<GpuSb32Dec>(),
+        )?;
+        self.ctx.ensure_buffer(
+            &mut self.mb16_dec,
+            total_mbs.max(1) * size_of::<GpuMb16Dec>(),
+        )?;
+        self.ctx
+            .ensure_buffer(&mut self.b8_dec, nblocks.max(1) * size_of::<GpuB8Dec>())?;
+        self.ctx
+            .ensure_buffer(&mut self.wl_sb32_changed, total_sbs.max(1) * 4)?;
+        self.ctx
+            .ensure_buffer(&mut self.wl_sb32_golden, total_sbs.max(1) * 4)?;
+        self.ctx
+            .ensure_buffer(&mut self.wl_sb32_inter, total_sbs.max(1) * 4)?;
+        self.ctx
+            .ensure_buffer(&mut self.wl_sb32_split, total_sbs.max(1) * 4)?;
+        self.ctx
+            .ensure_buffer(&mut self.wl_mb16_active, total_mbs.max(1) * 4)?;
+        self.ctx
+            .ensure_buffer(&mut self.wl_mb16_intra, total_mbs.max(1) * 4)?;
+        self.ctx
+            .ensure_buffer(&mut self.wl_mb16_accepted, total_mbs.max(1) * 4)?;
+        self.ctx
+            .ensure_buffer(&mut self.wl_b8_pass2b, nblocks.max(1) * 4)?;
+        self.ctx
+            .ensure_buffer(&mut self.wl_b8_even_intra, nblocks.max(1) * 4)?;
+        self.ctx
+            .ensure_buffer(&mut self.wl_b8_odd, nblocks.max(1) * 4)?;
+        self.ctx
+            .ensure_buffer(&mut self.wl_b8_ibc, nblocks.max(1) * 4)?;
+        self.ctx
+            .ensure_buffer(&mut self.wl_b8_ibc_elig, nblocks.max(1) * 4)?;
+        self.ctx
+            .ensure_buffer(&mut self.ibc_cand_mv, nblocks.max(1) * 4)?;
+        self.ctx
+            .ensure_buffer(&mut self.ibc_pinned, nblocks.div_ceil(32).max(1) * 4)?;
+        self.ctx
+            .ensure_buffer(&mut self.ibc_elig, nblocks.max(16))?;
+        self.ctx.ensure_buffer(&mut self.row_near, bh.max(16))?;
+        self.ctx
+            .ensure_buffer(&mut self.coeff_pool, coeff_pool_cap * 2)?;
+        self.ctx.ensure_buffer(
+            &mut self.pal_pool,
+            pal_pool_cap * size_of::<GpuPalettePayload>(),
+        )?;
+
+        self.frame_w = width;
+        self.frame_h = height;
+        self.plane_stride = plane_stride;
+        self.frame_stride = frame_stride;
+        self.coeff_pool_cap = coeff_pool_cap;
+        self.pal_pool_cap = pal_pool_cap;
+        self.slot_buf_idx = [None; NUM_REFS];
+        self.ref_hash_dirty = [true; DPB_POOL_FRAMES];
+        Ok(())
+    }
+
+    fn pick_free_buf_idx(&self) -> usize {
+        let mut used = [false; DPB_POOL_FRAMES];
+        for idx in self.slot_buf_idx.iter().flatten() {
+            used[*idx] = true;
+        }
+        for (i, &u) in used.iter().enumerate() {
+            if !u {
+                return i;
+            }
+        }
+        unreachable!("DPB_POOL_FRAMES = NUM_REFS + 1 guarantees a free slot")
+    }
+
+    fn enable_flags(&self) -> u32 {
+        let c = &self.config;
+        let mut f = 0u32;
+        if c.enable_ibc {
+            f |= EF_IBC;
+        }
+        if c.enable_patch_cache {
+            f |= EF_PATCH_CACHE;
+        }
+        if c.enable_palette {
+            f |= EF_PALETTE;
+        }
+        if c.enable_checkerboard {
+            f |= EF_CHECKERBOARD;
+        }
+        if c.enable_tx_skip {
+            f |= EF_TX_SKIP;
+        }
+        if c.enable_adaptive_chroma {
+            f |= EF_ADAPTIVE_CHROMA;
+        }
+        if c.enable_qpel {
+            f |= EF_QPEL;
+        }
+        if c.enable_golden {
+            f |= EF_GOLDEN;
+        }
+        f
+    }
+
+    /// Encode an 8-bit `BGRA8` frame on the Metal GPU into a legal `GSC4` bitstream.
+    pub fn encode_bgra(
+        &mut self,
+        bgra: &[u8],
+        width: usize,
+        height: usize,
+        force_key: bool,
+    ) -> Result<MetalEncodeResult, String> {
+        assert_eq!(bgra.len(), width * height * 4);
+        let t_total = Instant::now();
+        self.ensure_frame_buffers(width, height)?;
+        let t_up = Instant::now();
+        // Zero-copy wrap when page-aligned & page-multiple (true for macOS 720p/5K Vec<u8>);
+        // safe because all CBs referencing `bgra_wrap` complete before `encode_prepared` returns.
+        let bgra_wrap = unsafe { self.ctx.wrap_bytes_no_copy(bgra) };
+        if bgra_wrap.is_none() {
+            self.bgra_in.as_bytes_mut()[..bgra.len()].copy_from_slice(bgra);
+        }
+        let upload_s = t_up.elapsed().as_secs_f64();
+        self.encode_prepared(
+            width,
+            height,
+            force_key,
+            true,
+            bgra_wrap.as_ref(),
+            upload_s,
+            t_total,
+        )
+    }
+
+    /// Encode a `YCoCgFrame` on the Metal GPU into a legal `GSC4` bitstream.
+    pub fn encode_frame(
+        &mut self,
+        src: &YCoCgFrame,
+        force_key: bool,
+    ) -> Result<MetalEncodeResult, String> {
+        let t_total = Instant::now();
+        self.ensure_frame_buffers(src.width, src.height)?;
+        let t_up = Instant::now();
+        let n = src.width * src.height;
+        let dst = self.cur_ycc.as_mut_slice::<i16>(self.frame_stride);
+        dst[..n].copy_from_slice(&src.y);
+        dst[self.plane_stride..self.plane_stride + n].copy_from_slice(&src.co);
+        dst[2 * self.plane_stride..2 * self.plane_stride + n].copy_from_slice(&src.cg);
+        let upload_s = t_up.elapsed().as_secs_f64();
+        self.encode_prepared(
+            src.width, src.height, force_key, false, None, upload_s, t_total,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_prepared(
+        &mut self,
+        width: usize,
+        height: usize,
+        force_key: bool,
+        from_bgra: bool,
+        bgra_override: Option<&MetalBuffer>,
+        upload_s: f64,
+        t_total: Instant,
+    ) -> Result<MetalEncodeResult, String> {
+        let is_key = force_key || self.slot_buf_idx[0].is_none();
+        if is_key {
+            self.cache.reset();
+            self.cache_exact_ht
+                .zero_prefix(CACHE_HT_SIZE * size_of::<u64>());
+            self.cache_coarse_ht
+                .zero_prefix(CACHE_HT_SIZE * size_of::<u64>());
+            self.rans_enc.reset();
+            self.slot_buf_idx = [None; NUM_REFS];
+            self.ref_ids = [0; NUM_REFS];
+            self.ref_last_used = [0; NUM_REFS];
+            self.ref_hash_dirty = [true; DPB_POOL_FRAMES];
+            self.last_stream_slot = 1;
+            self.last_sb_changed_count = 0;
+        }
+
+        let bw = width.div_ceil(8);
+        let bh = height.div_ceil(8);
+        let nblocks = bw * bh;
+        let mb_cols = bw.div_ceil(2);
+        let mb_rows = bh.div_ceil(2);
+        let sb_cols = bw.div_ceil(4);
+        let sb_rows = bh.div_ceil(4);
+        let total_sbs = sb_cols * sb_rows;
+        let c_cols = bw.div_ceil(8);
+        let c_rows = bh.div_ceil(8);
+
+        let base_qstep = self.config.qstep();
+        let qstep = if is_key && self.config.enable_key_boost {
+            if base_qstep <= 30 {
+                ((base_qstep * 4 + 2) / 5).max(4)
+            } else if base_qstep <= 60 {
+                24 + ((base_qstep - 30) * 3 + 5) / 11
+            } else {
+                32 + ((base_qstep - 60) * 2 + 3) / 7
+            }
+        } else {
+            base_qstep
+        };
+        let chroma_qstep = if base_qstep <= 30 {
+            EncoderConfig::chroma_qstep_for(qstep)
+        } else {
+            ((qstep * 19 + 2) / 5).clamp(4, 1024)
+        };
+        let lambda = EncoderConfig::lambda_for(qstep) as f32;
+        let q_px = qstep as f32 / TX_SCALE as f32;
+        let poor_thresh = (total_sbs / 36).clamp(90, 320);
+
+        // Fill Laplace-smoothed R-D cost LUT (zero heap alloc, ~15 us!)
+        self.rans_enc.fill_rd_cost_lut(
+            &mut self.cost_lut.ctx_off[..NUM_CTX],
+            &mut self.cost_lut.sym_bits,
+        );
+
+        let cur_buf_idx = self.pick_free_buf_idx();
+        let prev0_idx = self.slot_buf_idx[0].unwrap_or(0);
+        let sparse_cap = (total_sbs / 6).max(256);
+        let prev0_exclusive = !is_key && !self.slot_buf_idx[1..NUM_REFS].contains(&Some(prev0_idx));
+        let skip_unchanged_bgr =
+            prev0_exclusive && from_bgra && self.last_sb_changed_count <= sparse_cap;
+        let bgra_buf = bgra_override.unwrap_or(&self.bgra_in);
+        let golden_opt = if self.config.enable_golden {
+            self.slot_buf_idx[GOLDEN_REF]
+        } else {
+            None
+        };
+        let has_golden = golden_opt.is_some() && !is_key;
+        let golden_idx = golden_opt.unwrap_or(prev0_idx);
+
+        // Identify unique active reference slots for multi-ref GMV voting
+        let mut slot_idx_arr = [0u32; 6];
+        let mut active_ref_mask = 0u32;
+        let mut dirty_slots: Vec<usize> = Vec::with_capacity(NUM_REFS);
+        if !is_key {
+            let mut seen_ids: Vec<u64> = Vec::with_capacity(NUM_REFS);
+            for r in 0..NUM_REFS {
+                if let Some(bidx) = self.slot_buf_idx[r] {
+                    slot_idx_arr[r] = bidx as u32;
+                    if r == GOLDEN_REF && !self.config.enable_golden {
+                        continue;
+                    }
+                    let rid = self.ref_ids[r];
+                    if !seen_ids.contains(&rid) {
+                        seen_ids.push(rid);
+                        active_ref_mask |= 1u32 << r;
+                        if self.ref_hash_dirty[bidx] && !dirty_slots.contains(&bidx) {
+                            dirty_slots.push(bidx);
+                        }
+                    }
+                }
+            }
+        }
+
+        let gmv_hash_step = if width >= 2560 { 4u32 } else { 2u32 };
+        let b8_vote_step = if bw > 200 { 2u32 } else { 1u32 };
+        let ibc_y_stride = if !is_key && width >= 2560 && nblocks > 90_000 {
+            2u32
+        } else {
+            1u32
+        };
+
+        let mut uniforms = EncodeUniforms {
+            width: width as u32,
+            height: height as u32,
+            bw: bw as u32,
+            bh: bh as u32,
+            mb_cols: mb_cols as u32,
+            mb_rows: mb_rows as u32,
+            sb_cols: sb_cols as u32,
+            sb_rows: sb_rows as u32,
+            c_cols: c_cols as u32,
+            c_rows: c_rows as u32,
+            plane_stride: self.plane_stride as u32,
+            frame_stride: self.frame_stride as u32,
+            qstep,
+            chroma_qstep,
+            lambda,
+            q_px,
+            is_key: u32::from(is_key),
+            cur_recon_idx: cur_buf_idx as u32,
+            cur_src_idx: cur_buf_idx as u32,
+            prev0_recon_idx: prev0_idx as u32,
+            prev0_src_idx: prev0_idx as u32,
+            golden_recon_idx: golden_idx as u32,
+            golden_src_idx: golden_idx as u32,
+            has_golden: u32::from(has_golden),
+            slot_recon_idx: slot_idx_arr,
+            slot_src_idx: slot_idx_arr,
+            active_ref_mask,
+            gmv_hash_step,
+            b8_vote_step,
+            num_gmvs: 0,
+            enable_flags: self.enable_flags()
+                | if from_bgra { EF_FROM_BGRA } else { 0 }
+                | if skip_unchanged_bgr {
+                    EF_SKIP_UNCHANGED_BGR
+                } else {
+                    0
+                },
+            poor_thresh: poor_thresh as u32,
+            coeff_pool_cap: self.coeff_pool_cap as u32,
+            pal_pool_cap: self.pal_pool_cap as u32,
+            cache_count: self.cache.count as u32,
+            blit_copied_prev0: 0,
+            ibc_y_stride,
+            hash_build_slot: 0,
+            gmvs: [GpuGlobalMv::default(); 16],
+        };
+
+        let mut gpu_wall_s = 0.0_f64;
+        let mut gpu_exec_s = 0.0_f64;
+        let mut cpu_gmv_s = 0.0_f64;
+        let mut global_mvs: Vec<(u8, i16, i16)> = Vec::new();
+        let sb_changed_count: usize;
+        let sb_golden_count: usize;
+        let has_coarse: bool;
+        let mut exact_ref_hits = [0usize; NUM_REFS];
+
+        let total_ct = c_cols * c_rows;
+
+        // Pre-initialize all indirect dispatch slots to `{0, 1, 1, 0}` on the CPU while GPU is idle
+        // (~15 ns in unified memory), allowing producer kernels to atomically increment `.x` directly
+        // with zero 1-thread `prep_*` dispatches and zero intra-kernel TG initialization races!
+        for slot in self
+            .indirect_buf
+            .as_mut_slice::<[u32; 4]>(NUM_INDIRECT_SLOTS)
+        {
+            *slot = [0, 1, 1, 0];
+        }
+
+        if is_key {
+            // =========================================================================
+            // KEY FRAME: ENTIRE ENCODE IN ONE SINGLE MTLCommandBuffer!
+            // =========================================================================
+            let t_gw = Instant::now();
+            let pool = AutoreleasePool::new();
+            let cb = self.ctx.command_buffer(&pool)?;
+
+            // Clear tiny control buffers in unified L1/SLC on CPU while GPU is idle; use Blit only for 24 MB IBC hash tables!
+            self.counters_buf.zero_prefix(NUM_COUNTERS * 4);
+            self.coarse_needed.as_mut_slice::<u8>(total_ct).fill(1);
+            if self.config.enable_ibc {
+                self.ibc_pinned.zero_prefix(nblocks.div_ceil(32) * 4);
+                self.ibc_mv_freq.zero_prefix(IBC_FREQ_SIZE * 4);
+                if width < 16 || height < 16 {
+                    self.ibc_cand_mv.zero_prefix(nblocks * 4);
+                }
+                let blit = cb.blit_encoder()?;
+                blit.fill_buffer(&self.ibc_exact_ht, 0, KEY_IBC_EXACT_HT_SIZE * 4, 0xFF);
+                blit.fill_buffer(&self.ibc_coarse_ht, 0, IBC_HT_SIZE * 4, 0xFF);
+                blit.end();
+            }
+
+            {
+                // 1. Ingest + Solid32 in a serial compute encoder
+                let enc = cb.compute_encoder()?;
+                if from_bgra {
+                    enc.set_pipeline(&self.pso_ingest_bgra);
+                    enc.set_buffer(0, bgra_buf, 0);
+                } else {
+                    enc.set_pipeline(&self.pso_ingest_ycc);
+                }
+                enc.set_buffer(1, &self.src_bgr_dpb, 0);
+                enc.set_buffer(2, &self.cur_ycc, 0);
+                enc.set_buffer(3, &self.recon_dpb, 0);
+                enc.set_buffer(4, &self.ready_buf, 0);
+                enc.set_buffer(5, &self.sb32_dec, 0);
+                enc.set_buffer(6, &self.wl_sb32_split, 0);
+                enc.set_buffer(7, &self.counters_buf, 0);
+                enc.set_bytes(8, &uniforms);
+                enc.set_buffer(9, &self.wl_sb32_golden, 0);
+                enc.set_buffer(10, &self.indirect_buf, 0);
+                enc.dispatch_threadgroups(MTLSize::new(total_sbs, 1, 1), MTLSize::new(128, 1, 1));
+                enc.end();
+            }
+
+            {
+                // 2. Overlap Pass 1 Coarse encode concurrently with SLC-resident Key O(1) Pin-Drop IBC!
+                let enc = cb.compute_encoder_concurrent()?;
+                enc.set_pipeline(&self.pso_encode_coarse);
+                enc.set_buffer(0, &self.cur_ycc, 0);
+                enc.set_buffer(1, &self.coarse_needed, 0);
+                enc.set_buffer(2, &self.coarse_dec, 0);
+                enc.set_buffer(3, &self.coarse_y, 0);
+                enc.set_buffer(4, &self.coarse_co, 0);
+                enc.set_buffer(5, &self.coarse_cg, 0);
+                enc.set_buffer(6, &self.coeff_pool, 0);
+                enc.set_buffer(7, &self.counters_buf, 0);
+                enc.set_bytes(8, &uniforms);
+                enc.set_bytes(9, &self.cost_lut);
+                enc.set_buffer(10, &self.src_bgr_dpb, 0);
+                enc.set_buffer(11, &self.sb32_dec, 0);
+                enc.dispatch_threadgroups(MTLSize::new(total_ct, 1, 1), MTLSize::new(32, 1, 1));
+
+                if self.config.enable_ibc && width >= 16 && height >= 16 {
+                    enc.set_pipeline(&self.pso_key_ibc_hash);
+                    enc.set_buffer(0, &self.cur_ycc, 0);
+                    enc.set_buffer(1, &self.sb32_dec, 0);
+                    enc.set_buffer(2, &self.ibc_exact_ht, 0);
+                    enc.set_buffer(3, &self.ibc_coarse_ht, 0);
+                    enc.set_bytes(4, &uniforms);
+                    let tg_x = width.div_ceil(16);
+                    let tg_y = height.div_ceil(8 * ibc_y_stride as usize);
+                    enc.dispatch_threadgroups(MTLSize::new(tg_x, tg_y, 1), MTLSize::new(16, 8, 1));
+                    enc.memory_barrier_resources(&[&self.ibc_exact_ht, &self.ibc_coarse_ht]);
+
+                    enc.set_pipeline(&self.pso_key_ibc_query);
+                    enc.set_buffer(0, &self.cur_ycc, 0);
+                    enc.set_buffer(1, &self.sb32_dec, 0);
+                    enc.set_buffer(2, &self.ibc_exact_ht, 0);
+                    enc.set_buffer(3, &self.ibc_coarse_ht, 0);
+                    enc.set_buffer(4, &self.ibc_cand_mv, 0);
+                    enc.set_buffer(5, &self.ibc_pinned, 0);
+                    enc.set_bytes(6, &uniforms);
+                    enc.dispatch_threads(MTLSize::new(bw, bh, 1), MTLSize::new(16, 8, 1));
+                    enc.memory_barrier_resources(&[&self.ibc_cand_mv, &self.ibc_pinned]);
+
+                    enc.set_pipeline(&self.pso_key_ibc_drop);
+                    enc.set_buffer(0, &self.ibc_cand_mv, 0);
+                    enc.set_buffer(1, &self.ibc_pinned, 0);
+                    enc.set_buffer(2, &self.ibc_mv_freq, 0);
+                    enc.set_bytes(3, &uniforms);
+                    enc.dispatch_threads(MTLSize::new(nblocks, 1, 1), MTLSize::new(64, 1, 1));
+                }
+                enc.end();
+            }
+
+            {
+                // 3. SB32 Intra + MB16 + B8 + Pass 3B Odd + Pass 4 Key IBC in a serial compute encoder!
+                let enc = cb.compute_encoder()?;
+                self.encode_pass_body_on_encoder(&enc, &uniforms, true, true, true, None);
+                enc.end();
+            }
+
+            gpu_exec_s += cb.commit_and_wait()?;
+            gpu_wall_s += t_gw.elapsed().as_secs_f64();
+
+            let cnts = self.counters_buf.as_slice::<u32>(NUM_COUNTERS);
+            sb_changed_count = cnts[CNT_SB_CHANGED] as usize;
+            sb_golden_count = 0;
+            has_coarse = cnts[CNT_HAS_COARSE] != 0;
+            assert!(
+                cnts[CNT_COEFF_CURSOR] as usize <= self.coeff_pool_cap,
+                "GPU coeff_pool overflow: {} > {}",
+                cnts[CNT_COEFF_CURSOR],
+                self.coeff_pool_cap
+            );
+            assert!(
+                cnts[CNT_PAL_CURSOR] as usize <= self.pal_pool_cap,
+                "GPU pal_pool overflow: {} > {}",
+                cnts[CNT_PAL_CURSOR],
+                self.pal_pool_cap
+            );
+            self.last_recon_buf_idx = cur_buf_idx;
+        } else {
+            // =========================================================================
+            // INTER FRAME: CB 1 (Ingest + Diff + RefHash + GMV) -> optional CB 2!
+            // =========================================================================
+            let t_gw1 = Instant::now();
+            {
+                let pool = AutoreleasePool::new();
+                let cb = self.ctx.command_buffer(&pool)?;
+                // Zero 32 KB of counters + GMV vote tables in unified memory while GPU is idle (~0.4 us,
+                // eliminating an entire `MTLBlitCommandEncoder` + Blit->Compute engine switch on every frame!)
+                self.counters_buf.zero_prefix(NUM_COUNTERS * 4);
+                self.gmv_vote_keys.zero_prefix(GMV_VOTE_SIZE * 4);
+                self.gmv_vote_counts.zero_prefix(GMV_VOTE_SIZE * 4);
+
+                {
+                    let enc = cb.compute_encoder()?;
+                    // 1. Ingest + SB32 exact diff vs prev0 & golden
+                    if from_bgra {
+                        enc.set_pipeline(&self.pso_ingest_bgra);
+                        enc.set_buffer(0, bgra_buf, 0);
+                    } else {
+                        enc.set_pipeline(&self.pso_ingest_ycc);
+                    }
+                    enc.set_buffer(1, &self.src_bgr_dpb, 0);
+                    enc.set_buffer(2, &self.cur_ycc, 0);
+                    enc.set_buffer(3, &self.recon_dpb, 0);
+                    enc.set_buffer(4, &self.ready_buf, 0);
+                    enc.set_buffer(5, &self.sb32_dec, 0);
+                    enc.set_buffer(6, &self.wl_sb32_changed, 0);
+                    enc.set_buffer(7, &self.counters_buf, 0);
+                    enc.set_bytes(8, &uniforms);
+                    enc.set_buffer(9, &self.wl_sb32_golden, 0);
+                    enc.set_buffer(10, &self.indirect_buf, 0);
+                    enc.dispatch_threadgroups(
+                        MTLSize::new(total_sbs, 1, 1),
+                        MTLSize::new(128, 1, 1),
+                    );
+
+                    // 2. Prepare indirect GMV + ref-hash dispatches (0 TGs on static frames!)
+                    enc.set_pipeline(&self.pso_prep_gmv);
+                    enc.set_buffer(0, &self.counters_buf, 0);
+                    enc.set_buffer(1, &self.indirect_buf, 0);
+                    enc.set_bytes(2, &uniforms);
+                    enc.dispatch_threads(MTLSize::new(1, 1, 1), MTLSize::new(1, 1, 1));
+
+                    // 3–5. GMV qpel vote + dirty reference hash tables + GMV int vote
+                    enc.set_pipeline(&self.pso_gmv_vote_qpel);
+                    enc.set_buffer(0, &self.cur_ycc, 0);
+                    enc.set_buffer(1, &self.recon_dpb, 0);
+                    enc.set_buffer(2, &self.sb32_dec, 0);
+                    enc.set_buffer(3, &self.counters_buf, 0);
+                    enc.set_buffer(4, &self.gmv_qpel_out, 0);
+                    enc.set_bytes(5, &uniforms);
+                    enc.set_buffer(6, &self.src_bgr_dpb, 0);
+                    enc.dispatch_threadgroups_indirect(
+                        &self.indirect_buf,
+                        IND_GMV_QPEL,
+                        MTLSize::new(32, 1, 1),
+                    );
+
+                    if width >= 16 && height >= 16 && !dirty_slots.is_empty() {
+                        for &s in &dirty_slots {
+                            let mut u_build = uniforms;
+                            u_build.hash_build_slot = s as u32;
+                            enc.set_pipeline(&self.pso_clear_ref_hash);
+                            enc.set_buffer(0, &self.ref_hash_tables, 0);
+                            enc.set_bytes(1, &u_build);
+                            enc.dispatch_threadgroups_indirect(
+                                &self.indirect_buf,
+                                IND_CLEAR_REF_HASH,
+                                MTLSize::new(256, 1, 1),
+                            );
+                        }
+
+                        for &s in &dirty_slots {
+                            let mut u_build = uniforms;
+                            u_build.hash_build_slot = s as u32;
+                            enc.set_pipeline(&self.pso_build_ref_hash);
+                            enc.set_buffer(0, &self.src_bgr_dpb, 0);
+                            enc.set_buffer(1, &self.ref_hash_tables, 0);
+                            enc.set_bytes(2, &u_build);
+                            enc.dispatch_threadgroups_indirect(
+                                &self.indirect_buf,
+                                IND_BUILD_REF_HASH,
+                                MTLSize::new(16, 8, 1),
+                            );
+                        }
+                    }
+
+                    enc.set_pipeline(&self.pso_gmv_vote_int);
+                    enc.set_buffer(0, &self.src_bgr_dpb, 0);
+                    enc.set_buffer(1, &self.ref_hash_tables, 0);
+                    enc.set_buffer(2, &self.wl_sb32_changed, 0);
+                    enc.set_buffer(3, &self.gmv_vote_keys, 0);
+                    enc.set_buffer(4, &self.gmv_vote_counts, 0);
+                    enc.set_bytes(5, &uniforms);
+                    enc.set_buffer(6, bgra_buf, 0);
+                    enc.set_buffer(7, &self.counters_buf, 0);
+                    enc.dispatch_threadgroups_indirect(
+                        &self.indirect_buf,
+                        IND_GMV_INT,
+                        MTLSize::new(32, 1, 1),
+                    );
+                    enc.end();
+                }
+
+                gpu_exec_s += cb.commit_and_wait()?;
+            }
+            gpu_wall_s += t_gw1.elapsed().as_secs_f64();
+
+            let cnts1 = self.counters_buf.as_slice::<u32>(NUM_COUNTERS);
+            sb_changed_count = cnts1[CNT_SB_CHANGED] as usize;
+            sb_golden_count = cnts1[CNT_SB_GOLDEN] as usize;
+            let gmv_min_changed = (total_sbs / 900).max(4);
+            let ran_gmv = sb_changed_count >= gmv_min_changed;
+            if ran_gmv && width >= 16 && height >= 16 {
+                for &s in &dirty_slots {
+                    self.ref_hash_dirty[s] = false;
+                }
+            }
+
+            if sb_changed_count == 0 {
+                // Static inter frame fast path (zero CB 2, zero recon copy — alias prev0 if all SkipZero!)
+                let all_skip_zero = sb_golden_count == 0;
+                has_coarse = false;
+                if all_skip_zero {
+                    self.last_recon_buf_idx = prev0_idx;
+                } else {
+                    // Mix of SkipZero and SkipGolden (rare): copy on GPU in 1 tiny CB
+                    let t_gw2 = Instant::now();
+                    let pool = AutoreleasePool::new();
+                    let cb = self.ctx.command_buffer(&pool)?;
+                    {
+                        let blit = cb.blit_encoder()?;
+                        let fb = self.frame_stride * 2;
+                        blit.copy_buffer(
+                            &self.recon_dpb,
+                            prev0_idx * fb,
+                            &self.recon_dpb,
+                            cur_buf_idx * fb,
+                            fb,
+                        );
+                        blit.fill_buffer(&self.ready_buf, 0, nblocks, 1);
+                        blit.end();
+                    }
+                    uniforms.blit_copied_prev0 = 1;
+                    uniforms.enable_flags &= !EF_SKIP_UNCHANGED_BGR;
+                    uniforms.enable_flags |= EF_PRESCREEN_ACTIVE_ONLY;
+                    {
+                        let enc = cb.compute_encoder()?;
+                        enc.set_pipeline(&self.pso_sb32_prescreen);
+                        enc.set_buffer(0, &self.src_bgr_dpb, 0);
+                        enc.set_buffer(1, &self.cur_ycc, 0);
+                        enc.set_buffer(2, &self.recon_dpb, 0);
+                        enc.set_buffer(3, &self.ready_buf, 0);
+                        enc.set_buffer(4, &self.sb32_dec, 0);
+                        enc.set_buffer(5, &self.wl_sb32_inter, 0);
+                        enc.set_buffer(6, &self.wl_mb16_active, 0);
+                        enc.set_buffer(7, &self.counters_buf, 0);
+                        enc.set_bytes(8, &uniforms);
+                        enc.set_buffer(9, &self.wl_sb32_changed, 0);
+                        enc.set_buffer(10, &self.wl_sb32_golden, 0);
+                        enc.set_buffer(11, &self.indirect_buf, 0);
+                        enc.dispatch_threadgroups(
+                            MTLSize::new(sb_golden_count, 1, 1),
+                            MTLSize::new(32, 1, 1),
+                        );
+                        enc.end();
+                    }
+                    gpu_exec_s += cb.commit_and_wait()?;
+                    gpu_wall_s += t_gw2.elapsed().as_secs_f64();
+                    self.last_recon_buf_idx = cur_buf_idx;
+                }
+            } else {
+                // Rank top MAX_GLOBAL_MVS = 15 global shifts on CPU (~0.02 ms; skipped when !ran_gmv!)
+                if ran_gmv {
+                    let t_gmv = Instant::now();
+                    let qpel_n = if width >= 2560 { 48 } else { 80 };
+                    global_mvs = self.rank_global_mvs(qpel_n);
+                    cpu_gmv_s = t_gmv.elapsed().as_secs_f64();
+                }
+
+                uniforms.num_gmvs = global_mvs.len() as u32;
+                for (i, &(ridx, gx_q, gy_q)) in global_mvs.iter().enumerate() {
+                    uniforms.gmvs[i] = GpuGlobalMv {
+                        ridx,
+                        _p0: 0,
+                        gx_q,
+                        gy_q,
+                        _p1: 0,
+                    };
+                }
+                let sparse_in_place = prev0_exclusive
+                    && from_bgra
+                    && (sb_changed_count + sb_golden_count) <= sparse_cap;
+                let use_blit_prev0 = !sparse_in_place && (sb_changed_count * 2 <= total_sbs);
+                let prescreen_active_only =
+                    !sparse_in_place && use_blit_prev0 && !skip_unchanged_bgr;
+                if sparse_in_place {
+                    uniforms.enable_flags |= EF_SPARSE_IN_PLACE;
+                } else if prescreen_active_only {
+                    uniforms.enable_flags |= EF_PRESCREEN_ACTIVE_ONLY;
+                }
+                uniforms.blit_copied_prev0 = u32::from(use_blit_prev0);
+                let may_have_coarse = sb_changed_count >= poor_thresh;
+                let may_run_inter_ibc =
+                    self.config.enable_ibc && (ibc_y_stride == 1 || sb_changed_count >= 6);
+
+                // Clear small control buffers in unified memory while GPU is idle between CB 1 and CB 2
+                // (~2.5 us max, so CB 2 only creates a `MTLBlitCommandEncoder` when `use_blit_prev0` copies `recon_dpb`!)
+                if sparse_in_place || (use_blit_prev0 && prescreen_active_only) {
+                    self.ready_buf.as_mut_slice::<u8>(nblocks).fill(1);
+                }
+                if may_have_coarse {
+                    self.coarse_needed.zero_prefix(total_ct);
+                }
+                if may_run_inter_ibc {
+                    self.ibc_elig.zero_prefix(nblocks);
+                    self.row_near.zero_prefix(bh);
+                }
+
+                // CB 2: Full Inter Pass 2A -> Dynamic Coarse -> Pass 2B -> Pass 3A -> Pass 3B -> Pass 4 Inter IBC!
+                let t_gw2 = Instant::now();
+                {
+                    let pool = AutoreleasePool::new();
+                    let cb = self.ctx.command_buffer(&pool)?;
+                    if use_blit_prev0 {
+                        let blit = cb.blit_encoder()?;
+                        let fb = self.frame_stride * 2;
+                        blit.copy_buffer(
+                            &self.recon_dpb,
+                            prev0_idx * fb,
+                            &self.recon_dpb,
+                            cur_buf_idx * fb,
+                            fb,
+                        );
+                        blit.end();
+                    }
+
+                    {
+                        let enc = cb.compute_encoder()?;
+                        if sparse_in_place {
+                            let n_prep = sb_changed_count + sb_golden_count;
+                            enc.set_pipeline(&self.pso_sparse_prep);
+                            enc.set_buffer(0, &self.recon_dpb, 0);
+                            enc.set_buffer(1, &self.sb32_dec, 0);
+                            enc.set_buffer(2, &self.wl_sb32_changed, 0);
+                            enc.set_buffer(3, &self.wl_sb32_golden, 0);
+                            enc.set_buffer(4, &self.counters_buf, 0);
+                            enc.set_bytes(5, &uniforms);
+                            enc.dispatch_threadgroups(
+                                MTLSize::new(n_prep, 1, 1),
+                                MTLSize::new(128, 1, 1),
+                            );
+                        }
+                        // Pass 2A prescreen (SkipZero/SkipGolden/GlobalSkip/Solid32 -> wl_sb32_inter + IND_SB32_INTER)
+                        enc.set_pipeline(&self.pso_sb32_prescreen);
+                        enc.set_buffer(0, &self.src_bgr_dpb, 0);
+                        enc.set_buffer(1, &self.cur_ycc, 0);
+                        enc.set_buffer(2, &self.recon_dpb, 0);
+                        enc.set_buffer(3, &self.ready_buf, 0);
+                        enc.set_buffer(4, &self.sb32_dec, 0);
+                        enc.set_buffer(5, &self.wl_sb32_inter, 0);
+                        enc.set_buffer(6, &self.wl_mb16_active, 0);
+                        enc.set_buffer(7, &self.counters_buf, 0);
+                        enc.set_bytes(8, &uniforms);
+                        enc.set_buffer(9, &self.wl_sb32_changed, 0);
+                        enc.set_buffer(10, &self.wl_sb32_golden, 0);
+                        enc.set_buffer(11, &self.indirect_buf, 0);
+                        let grid_n = if sparse_in_place {
+                            sb_changed_count
+                        } else if prescreen_active_only {
+                            sb_changed_count + sb_golden_count
+                        } else {
+                            total_sbs
+                        };
+                        enc.dispatch_threadgroups(
+                            MTLSize::new(grid_n, 1, 1),
+                            MTLSize::new(32, 1, 1),
+                        );
+
+                        // Inter32 (indirect `IND_SB32_INTER` directly populated by `sb32_prescreen`!)
+                        enc.set_pipeline(&self.pso_sb32_inter);
+                        enc.set_buffer(0, &self.cur_ycc, 0);
+                        enc.set_buffer(1, &self.recon_dpb, 0);
+                        enc.set_buffer(2, &self.ready_buf, 0);
+                        enc.set_buffer(3, &self.sb32_dec, 0);
+                        enc.set_buffer(4, &self.wl_sb32_inter, 0);
+                        enc.set_buffer(5, &self.wl_sb32_split, 0);
+                        enc.set_buffer(6, &self.coeff_pool, 0);
+                        enc.set_buffer(7, &self.counters_buf, 0);
+                        enc.set_bytes(8, &uniforms);
+                        enc.set_bytes(9, &self.cost_lut);
+                        enc.set_buffer(10, &self.indirect_buf, 0);
+                        enc.dispatch_threadgroups_indirect(
+                            &self.indirect_buf,
+                            IND_SB32_INTER,
+                            MTLSize::new(32, 1, 1),
+                        );
+
+                        // Shared Coarse -> Intra32 -> MB16 -> B8 -> Pass 3A -> Pass 3B -> [Sparse Commit] -> Pass 4 Inter IBC
+                        let sparse_commit_n = if sparse_in_place {
+                            Some(sb_changed_count + sb_golden_count)
+                        } else {
+                            None
+                        };
+                        self.encode_pass_body_on_encoder(
+                            &enc,
+                            &uniforms,
+                            false,
+                            may_have_coarse,
+                            may_run_inter_ibc,
+                            sparse_commit_n,
+                        );
+                        enc.end();
+                    }
+
+                    gpu_exec_s += cb.commit_and_wait()?;
+                }
+                gpu_wall_s += t_gw2.elapsed().as_secs_f64();
+
+                let cnts2 = self.counters_buf.as_slice::<u32>(NUM_COUNTERS);
+                has_coarse = cnts2[CNT_HAS_COARSE] != 0;
+                for (r, slot) in exact_ref_hits.iter_mut().enumerate() {
+                    *slot = cnts2[CNT_EXACT_REF_BASE + r] as usize;
+                }
+                assert!(
+                    cnts2[CNT_COEFF_CURSOR] as usize <= self.coeff_pool_cap,
+                    "GPU coeff_pool overflow: {} > {}",
+                    cnts2[CNT_COEFF_CURSOR],
+                    self.coeff_pool_cap
+                );
+                assert!(
+                    cnts2[CNT_PAL_CURSOR] as usize <= self.pal_pool_cap,
+                    "GPU pal_pool overflow: {} > {}",
+                    cnts2[CNT_PAL_CURSOR],
+                    self.pal_pool_cap
+                );
+                self.last_recon_buf_idx = if sparse_in_place {
+                    prev0_idx
+                } else {
+                    cur_buf_idx
+                };
+            }
+        }
+
+        // =========================================================================
+        // CPU SERIALIZATION (zero-alloc FastRansEncoder) + PatchCache + DPB refresh
+        // =========================================================================
+        let t_ser = Instant::now();
+        let refresh_mask =
+            self.compute_refresh_mask(is_key, sb_changed_count, total_sbs, &exact_ref_hits);
+
+        let (bytes, breakdown) = self.serialize_frame_from_gpu(
+            width,
+            height,
+            is_key,
+            has_coarse,
+            FilterMode::None,
+            sb_changed_count,
+            sb_golden_count,
+            refresh_mask,
+            qstep,
+            chroma_qstep,
+            &global_mvs,
+        );
+        let cpu_serialize_s = t_ser.elapsed().as_secs_f64();
+
+        // Deterministic end-of-frame PatchCache update (exact mirror of DecoderSession!)
+        let t_cache = Instant::now();
+        if self.config.enable_patch_cache && !self.cache_inserts.is_empty() {
+            self.cache_inserts.sort_by_key(|&(x, y)| (y, x));
+            let base = self.last_recon_buf_idx * self.frame_stride;
+            let all = self
+                .recon_dpb
+                .as_slice::<i16>(DPB_POOL_FRAMES * self.frame_stride);
+            let py = &all[base..base + width * height];
+            let pco = &all[base + self.plane_stride..base + self.plane_stride + width * height];
+            let pcg =
+                &all[base + 2 * self.plane_stride..base + 2 * self.plane_stride + width * height];
+            let gpu_cache = self.cache_buf.as_mut_slice::<i16>(PATCH_CACHE_SIZE * 192);
+            let ex_ht = self.cache_exact_ht.as_mut_slice::<u64>(CACHE_HT_SIZE);
+            let co_ht = self.cache_coarse_ht.as_mut_slice::<u64>(CACHE_HT_SIZE);
+            for &(x0, y0) in &self.cache_inserts {
+                if let Some(slot) = self
+                    .cache
+                    .maybe_insert_slices(py, pco, pcg, width, height, x0, y0, false)
+                {
+                    let off = slot * 192;
+                    gpu_cache[off..off + 64].copy_from_slice(&self.cache.y[slot]);
+                    gpu_cache[off + 64..off + 128].copy_from_slice(&self.cache.co[slot]);
+                    gpu_cache[off + 128..off + 192].copy_from_slice(&self.cache.cg[slot]);
+                    let eh = hash_arr_exact(
+                        &self.cache.y[slot],
+                        &self.cache.co[slot],
+                        &self.cache.cg[slot],
+                    );
+                    let ch = hash_arr_coarse(
+                        &self.cache.y[slot],
+                        &self.cache.co[slot],
+                        &self.cache.cg[slot],
+                    );
+                    let etag = ((eh >> 32) as u32) | 1u32;
+                    let ctag = ((ch >> 32) as u32) | 1u32;
+                    ex_ht[(eh as usize) & CACHE_HT_MASK] =
+                        ((etag as u64) << 32) | (slot as u64 + 1);
+                    co_ht[(ch as usize) & CACHE_HT_MASK] =
+                        ((ctag as u64) << 32) | (slot as u64 + 1);
+                }
+            }
+        }
+        let cache_update_s = t_cache.elapsed().as_secs_f64();
+
+        // Update 6-slot DPB aliases (zero frame copies!)
+        let fid = self.frame_index as u64 + 1;
+        if refresh_mask != 0 {
+            self.ref_hash_dirty[self.last_recon_buf_idx] = true;
+            for r in 0..NUM_REFS {
+                if (refresh_mask & (1u8 << r)) != 0 {
+                    self.slot_buf_idx[r] = Some(self.last_recon_buf_idx);
+                    self.ref_ids[r] = fid;
+                }
+            }
+        }
+        self.last_sb_changed_count = sb_changed_count;
+        self.frame_index += 1;
+
+        Ok(MetalEncodeResult {
+            bytes,
+            breakdown,
+            timing: MetalEncodeTiming {
+                upload_s,
+                gpu_wall_s,
+                gpu_exec_s,
+                cpu_gmv_s,
+                cpu_serialize_s,
+                cache_update_s,
+                total_s: t_total.elapsed().as_secs_f64(),
+            },
+        })
+    }
+
+    fn encode_pass_body_on_encoder(
+        &self,
+        enc: &MetalComputeEncoder<'_>,
+        uniforms: &EncodeUniforms,
+        is_key: bool,
+        may_have_coarse: bool,
+        run_ibc: bool,
+        sparse_commit_count: Option<usize>,
+    ) {
+        // Key frame already ran `encode_coarse` concurrently with Key IBC, and `ingest` already
+        // populated `IND_SB32_INTRA`!
+        // On Inter frames:
+        // - When `!may_have_coarse` (`sb_changed < poor_thresh`), `has_coarse` is guaranteed 0 and
+        //   `sb32_inter` already populated `IND_EXPAND_MB16`, so we skip `prep_coarse`, `clear_coarse`,
+        //   `mark_coarse`, `encode_coarse`, and `sb32_intra` completely!
+        // - When `may_have_coarse`, `coarse_needed` was already CPU-zeroed before CB 2 so `clear_coarse`,
+        //   `mark_coarse`, and `expand_mb16` (0 TGs when `has_coarse == 1`) run in sequence!
+        if is_key {
+            enc.set_pipeline(&self.pso_sb32_intra);
+            enc.set_buffer(0, &self.cur_ycc, 0);
+            enc.set_buffer(1, &self.src_bgr_dpb, 0);
+            enc.set_buffer(2, &self.recon_dpb, 0);
+            enc.set_buffer(3, &self.coarse_y, 0);
+            enc.set_buffer(4, &self.coarse_co, 0);
+            enc.set_buffer(5, &self.coarse_cg, 0);
+            enc.set_buffer(6, &self.ready_buf, 0);
+            enc.set_buffer(7, &self.sb32_dec, 0);
+            enc.set_buffer(8, &self.wl_sb32_split, 0);
+            enc.set_buffer(9, &self.wl_mb16_active, 0);
+            enc.set_buffer(10, &self.ibc_cand_mv, 0);
+            enc.set_buffer(11, &self.coeff_pool, 0);
+            enc.set_buffer(12, &self.counters_buf, 0);
+            enc.set_bytes(13, uniforms);
+            enc.set_bytes(14, &self.cost_lut);
+            enc.set_buffer(15, &self.indirect_buf, 0);
+            enc.dispatch_threadgroups_indirect(
+                &self.indirect_buf,
+                IND_SB32_INTRA,
+                MTLSize::new(32, 1, 1),
+            );
+        } else if may_have_coarse {
+            enc.set_pipeline(&self.pso_prep_coarse);
+            enc.set_buffer(0, &self.counters_buf, 0);
+            enc.set_buffer(1, &self.indirect_buf, 0);
+            enc.set_bytes(2, uniforms);
+            enc.dispatch_threads(MTLSize::new(1, 1, 1), MTLSize::new(1, 1, 1));
+
+            enc.set_pipeline(&self.pso_clear_coarse);
+            enc.set_buffer(0, &self.coarse_y, 0);
+            enc.set_buffer(1, &self.coarse_co, 0);
+            enc.set_buffer(2, &self.coarse_cg, 0);
+            enc.set_bytes(3, uniforms);
+            enc.dispatch_threadgroups_indirect(
+                &self.indirect_buf,
+                IND_CLEAR_COARSE,
+                MTLSize::new(64, 1, 1),
+            );
+
+            enc.set_pipeline(&self.pso_mark_coarse);
+            enc.set_buffer(0, &self.wl_sb32_split, 0);
+            enc.set_buffer(1, &self.coarse_needed, 0);
+            enc.set_buffer(2, &self.counters_buf, 0);
+            enc.set_bytes(3, uniforms);
+            enc.dispatch_threadgroups_indirect(
+                &self.indirect_buf,
+                IND_MARK_COARSE,
+                MTLSize::new(64, 1, 1),
+            );
+
+            enc.set_pipeline(&self.pso_expand_mb16);
+            enc.set_buffer(0, &self.wl_sb32_split, 0);
+            enc.set_buffer(1, &self.wl_mb16_active, 0);
+            enc.set_buffer(2, &self.counters_buf, 0);
+            enc.set_bytes(3, uniforms);
+            enc.set_buffer(4, &self.indirect_buf, 0);
+            enc.dispatch_threadgroups_indirect(
+                &self.indirect_buf,
+                IND_EXPAND_MB16,
+                MTLSize::new(64, 1, 1),
+            );
+
+            enc.set_pipeline(&self.pso_encode_coarse);
+            enc.set_buffer(0, &self.cur_ycc, 0);
+            enc.set_buffer(1, &self.coarse_needed, 0);
+            enc.set_buffer(2, &self.coarse_dec, 0);
+            enc.set_buffer(3, &self.coarse_y, 0);
+            enc.set_buffer(4, &self.coarse_co, 0);
+            enc.set_buffer(5, &self.coarse_cg, 0);
+            enc.set_buffer(6, &self.coeff_pool, 0);
+            enc.set_buffer(7, &self.counters_buf, 0);
+            enc.set_bytes(8, uniforms);
+            enc.set_bytes(9, &self.cost_lut);
+            enc.set_buffer(10, &self.src_bgr_dpb, 0);
+            enc.set_buffer(11, &self.sb32_dec, 0);
+            enc.dispatch_threadgroups_indirect(
+                &self.indirect_buf,
+                IND_ENCODE_COARSE,
+                MTLSize::new(32, 1, 1),
+            );
+
+            enc.set_pipeline(&self.pso_sb32_intra);
+            enc.set_buffer(0, &self.cur_ycc, 0);
+            enc.set_buffer(1, &self.src_bgr_dpb, 0);
+            enc.set_buffer(2, &self.recon_dpb, 0);
+            enc.set_buffer(3, &self.coarse_y, 0);
+            enc.set_buffer(4, &self.coarse_co, 0);
+            enc.set_buffer(5, &self.coarse_cg, 0);
+            enc.set_buffer(6, &self.ready_buf, 0);
+            enc.set_buffer(7, &self.sb32_dec, 0);
+            enc.set_buffer(8, &self.wl_sb32_split, 0);
+            enc.set_buffer(9, &self.wl_mb16_active, 0);
+            enc.set_buffer(10, &self.ibc_cand_mv, 0);
+            enc.set_buffer(11, &self.coeff_pool, 0);
+            enc.set_buffer(12, &self.counters_buf, 0);
+            enc.set_bytes(13, uniforms);
+            enc.set_bytes(14, &self.cost_lut);
+            enc.set_buffer(15, &self.indirect_buf, 0);
+            enc.dispatch_threadgroups_indirect(
+                &self.indirect_buf,
+                IND_SB32_INTRA,
+                MTLSize::new(32, 1, 1),
+            );
+        } else {
+            enc.set_pipeline(&self.pso_expand_mb16);
+            enc.set_buffer(0, &self.wl_sb32_split, 0);
+            enc.set_buffer(1, &self.wl_mb16_active, 0);
+            enc.set_buffer(2, &self.counters_buf, 0);
+            enc.set_bytes(3, uniforms);
+            enc.set_buffer(4, &self.indirect_buf, 0);
+            enc.dispatch_threadgroups_indirect(
+                &self.indirect_buf,
+                IND_EXPAND_MB16,
+                MTLSize::new(64, 1, 1),
+            );
+        }
+
+        // Pass 2B: MB16 (indirect `IND_MB16_PASS2B` directly populated by producers!)
+        enc.set_pipeline(&self.pso_mb16_pass2b);
+        enc.set_buffer(0, &self.src_bgr_dpb, 0);
+        enc.set_buffer(1, &self.cur_ycc, 0);
+        enc.set_buffer(2, &self.recon_dpb, 0);
+        enc.set_buffer(3, &self.coarse_y, 0);
+        enc.set_buffer(4, &self.coarse_co, 0);
+        enc.set_buffer(5, &self.coarse_cg, 0);
+        enc.set_buffer(6, &self.ready_buf, 0);
+        enc.set_buffer(7, &self.mb16_dec, 0);
+        enc.set_buffer(8, &self.wl_mb16_active, 0);
+        enc.set_buffer(9, &self.wl_b8_pass2b, 0);
+        enc.set_buffer(10, &self.ibc_cand_mv, 0);
+        enc.set_buffer(11, &self.coeff_pool, 0);
+        enc.set_buffer(12, &self.counters_buf, 0);
+        enc.set_bytes(13, uniforms);
+        enc.set_bytes(14, &self.cost_lut);
+        enc.set_buffer(15, &self.indirect_buf, 0);
+        enc.dispatch_threadgroups_indirect(
+            &self.indirect_buf,
+            IND_MB16_PASS2B,
+            MTLSize::new(MB16_TG, 1, 1),
+        );
+
+        // Pass 2B: B8 (indirect `IND_B8_PASS2B` directly populated by `mb16_pass2b`!)
+        enc.set_pipeline(&self.pso_b8_pass2b);
+        enc.set_buffer(0, &self.src_bgr_dpb, 0);
+        enc.set_buffer(1, &self.cur_ycc, 0);
+        enc.set_buffer(2, &self.recon_dpb, 0);
+        enc.set_buffer(3, &self.coarse_y, 0);
+        enc.set_buffer(4, &self.coarse_co, 0);
+        enc.set_buffer(5, &self.coarse_cg, 0);
+        enc.set_buffer(6, &self.ready_buf, 0);
+        enc.set_buffer(7, &self.b8_dec, 0);
+        enc.set_buffer(8, &self.wl_b8_pass2b, 0);
+        enc.set_buffer(9, &self.wl_b8_odd, 0);
+        enc.set_buffer(10, &self.wl_b8_ibc, 0);
+        enc.set_buffer(11, &self.ibc_cand_mv, 0);
+        enc.set_buffer(12, &self.ibc_mv_freq, 0);
+        enc.set_buffer(13, &self.cache_buf, 0);
+        enc.set_buffer(14, &self.cache_exact_ht, 0);
+        enc.set_buffer(15, &self.cache_coarse_ht, 0);
+        enc.set_buffer(16, &self.coeff_pool, 0);
+        enc.set_buffer(17, &self.pal_pool, 0);
+        enc.set_buffer(18, &self.counters_buf, 0);
+        enc.set_bytes(19, uniforms);
+        enc.set_bytes(20, &self.cost_lut);
+        enc.set_buffer(21, &self.indirect_buf, 0);
+        enc.dispatch_threadgroups_indirect(
+            &self.indirect_buf,
+            IND_B8_PASS2B,
+            MTLSize::new(32, 1, 1),
+        );
+
+        // Pass 3A (inter + !has_coarse only; 0 TGs automatically when has_coarse == 1!)
+        if !is_key {
+            enc.set_pipeline(&self.pso_route_def);
+            enc.set_buffer(0, &self.wl_mb16_active, 0);
+            enc.set_buffer(1, &self.mb16_dec, 0);
+            enc.set_buffer(2, &self.b8_dec, 0);
+            enc.set_buffer(3, &self.wl_mb16_intra, 0);
+            enc.set_buffer(4, &self.wl_b8_even_intra, 0);
+            enc.set_buffer(5, &self.wl_b8_odd, 0);
+            enc.set_buffer(6, &self.counters_buf, 0);
+            enc.set_bytes(7, uniforms);
+            enc.set_buffer(8, &self.indirect_buf, 0);
+            enc.dispatch_threadgroups_indirect(
+                &self.indirect_buf,
+                IND_ROUTE_DEFERRED,
+                MTLSize::new(64, 1, 1),
+            );
+
+            enc.set_pipeline(&self.pso_p3a_mb16);
+            enc.set_buffer(0, &self.cur_ycc, 0);
+            enc.set_buffer(1, &self.recon_dpb, 0);
+            enc.set_buffer(2, &self.ready_buf, 0);
+            enc.set_buffer(3, &self.mb16_dec, 0);
+            enc.set_buffer(4, &self.wl_mb16_intra, 0);
+            enc.set_buffer(5, &self.wl_mb16_accepted, 0);
+            enc.set_buffer(6, &self.wl_b8_even_intra, 0);
+            enc.set_buffer(7, &self.wl_b8_odd, 0);
+            enc.set_buffer(8, &self.coeff_pool, 0);
+            enc.set_buffer(9, &self.counters_buf, 0);
+            enc.set_bytes(10, uniforms);
+            enc.set_bytes(11, &self.cost_lut);
+            enc.set_buffer(12, &self.indirect_buf, 0);
+            enc.dispatch_threadgroups_indirect(
+                &self.indirect_buf,
+                IND_PASS3A_MB16,
+                MTLSize::new(MB16_TG, 1, 1),
+            );
+
+            enc.set_pipeline(&self.pso_p3a_even8);
+            enc.set_buffer(0, &self.cur_ycc, 0);
+            enc.set_buffer(1, &self.recon_dpb, 0);
+            enc.set_buffer(2, &self.ready_buf, 0);
+            enc.set_buffer(3, &self.b8_dec, 0);
+            enc.set_buffer(4, &self.wl_b8_even_intra, 0);
+            enc.set_buffer(5, &self.coeff_pool, 0);
+            enc.set_buffer(6, &self.counters_buf, 0);
+            enc.set_bytes(7, uniforms);
+            enc.set_bytes(8, &self.cost_lut);
+            enc.dispatch_threadgroups_indirect(
+                &self.indirect_buf,
+                IND_PASS3A_EVEN8,
+                MTLSize::new(32, 1, 1),
+            );
+
+            enc.set_pipeline(&self.pso_p3a_mark_ready);
+            enc.set_buffer(0, &self.wl_b8_even_intra, 0);
+            enc.set_buffer(1, &self.wl_mb16_accepted, 0);
+            enc.set_buffer(2, &self.ready_buf, 0);
+            enc.set_buffer(3, &self.counters_buf, 0);
+            enc.set_bytes(4, uniforms);
+            enc.dispatch_threadgroups_indirect(
+                &self.indirect_buf,
+                IND_PASS3A_MARK_READY,
+                MTLSize::new(64, 1, 1),
+            );
+        }
+
+        // Pass 3B: Odd 8x8 Checkerboard Intra
+        enc.set_pipeline(&self.pso_p3b_odd8);
+        enc.set_buffer(0, &self.cur_ycc, 0);
+        enc.set_buffer(1, &self.recon_dpb, 0);
+        enc.set_buffer(2, &self.coarse_y, 0);
+        enc.set_buffer(3, &self.coarse_co, 0);
+        enc.set_buffer(4, &self.coarse_cg, 0);
+        enc.set_buffer(5, &self.ready_buf, 0);
+        enc.set_buffer(6, &self.b8_dec, 0);
+        enc.set_buffer(7, &self.wl_b8_odd, 0);
+        enc.set_buffer(8, &self.cache_buf, 0);
+        enc.set_buffer(9, &self.coeff_pool, 0);
+        enc.set_buffer(10, &self.pal_pool, 0);
+        enc.set_buffer(11, &self.counters_buf, 0);
+        enc.set_bytes(12, uniforms);
+        enc.set_bytes(13, &self.cost_lut);
+        enc.dispatch_threadgroups_indirect(
+            &self.indirect_buf,
+            IND_PASS3B_ODD8,
+            MTLSize::new(32, 1, 1),
+        );
+
+        // Sparse in-place commit: copy changed + SkipGolden SBs cur -> prev0 BEFORE Pass 4 Inter IBC
+        let mut u_ibc = *uniforms;
+        if let Some(n_commit) = sparse_commit_count {
+            enc.set_pipeline(&self.pso_sparse_commit);
+            enc.set_buffer(0, &self.recon_dpb, 0);
+            enc.set_buffer(1, &self.src_bgr_dpb, 0);
+            enc.set_buffer(2, &self.wl_sb32_changed, 0);
+            enc.set_buffer(3, &self.wl_sb32_golden, 0);
+            enc.set_buffer(4, &self.counters_buf, 0);
+            enc.set_bytes(5, uniforms);
+            enc.dispatch_threadgroups(MTLSize::new(n_commit, 1, 1), MTLSize::new(128, 1, 1));
+            u_ibc.cur_recon_idx = uniforms.prev0_recon_idx;
+        }
+
+        // Pass 4: Key IBC commit OR Inter O(1) Pin-Drop IBC
+        if self.config.enable_ibc && run_ibc {
+            if is_key {
+                enc.set_pipeline(&self.pso_p4_key_ibc);
+                enc.set_buffer(0, &self.cur_ycc, 0);
+                enc.set_buffer(1, &self.recon_dpb, 0);
+                enc.set_buffer(2, &self.b8_dec, 0);
+                enc.set_buffer(3, &self.wl_b8_ibc, 0);
+                enc.set_buffer(4, &self.ibc_mv_freq, 0);
+                enc.set_buffer(5, &self.coeff_pool, 0);
+                enc.set_buffer(6, &self.counters_buf, 0);
+                enc.set_bytes(7, uniforms);
+                enc.set_bytes(8, &self.cost_lut);
+                enc.dispatch_threadgroups_indirect(
+                    &self.indirect_buf,
+                    IND_PASS4_IBC,
+                    MTLSize::new(32, 1, 1),
+                );
+            } else {
+                enc.set_pipeline(&self.pso_inter_ibc_elig);
+                enc.set_buffer(0, &self.cur_ycc, 0);
+                enc.set_buffer(1, &self.sb32_dec, 0);
+                enc.set_buffer(2, &self.mb16_dec, 0);
+                enc.set_buffer(3, &self.b8_dec, 0);
+                enc.set_buffer(4, &self.ibc_elig, 0);
+                enc.set_buffer(5, &self.row_near, 0);
+                enc.set_buffer(6, &self.wl_b8_ibc_elig, 0);
+                enc.set_buffer(7, &self.counters_buf, 0);
+                enc.set_bytes(8, &u_ibc);
+                enc.set_buffer(9, &self.wl_mb16_active, 0);
+                enc.dispatch_threadgroups_indirect(
+                    &self.indirect_buf,
+                    IND_INTER_IBC_ELIG,
+                    MTLSize::new(64, 1, 1),
+                );
+
+                enc.set_pipeline(&self.pso_prep_inter_ibc);
+                enc.set_buffer(0, &self.counters_buf, 0);
+                enc.set_buffer(1, &self.indirect_buf, 0);
+                enc.set_bytes(2, &u_ibc);
+                enc.dispatch_threads(MTLSize::new(1, 1, 1), MTLSize::new(1, 1, 1));
+
+                enc.set_pipeline(&self.pso_clear_inter_ibc);
+                enc.set_buffer(0, &self.ibc_exact_ht, 0);
+                enc.set_buffer(1, &self.ibc_coarse_ht, 0);
+                enc.set_buffer(2, &self.ibc_pinned, 0);
+                enc.set_buffer(3, &self.ibc_mv_freq, 0);
+                enc.set_bytes(4, &u_ibc);
+                enc.dispatch_threadgroups_indirect(
+                    &self.indirect_buf,
+                    IND_INTER_IBC_CLEAR,
+                    MTLSize::new(256, 1, 1),
+                );
+
+                enc.set_pipeline(&self.pso_inter_ibc_hash);
+                enc.set_buffer(0, &self.recon_dpb, 0);
+                enc.set_buffer(1, &self.ibc_elig, 0);
+                enc.set_buffer(2, &self.row_near, 0);
+                enc.set_buffer(3, &self.ibc_exact_ht, 0);
+                enc.set_buffer(4, &self.ibc_coarse_ht, 0);
+                enc.set_bytes(5, &u_ibc);
+                enc.dispatch_threadgroups_indirect(
+                    &self.indirect_buf,
+                    IND_INTER_IBC_HASH,
+                    MTLSize::new(64, 1, 1),
+                );
+
+                enc.set_pipeline(&self.pso_inter_ibc_query);
+                enc.set_buffer(0, &self.cur_ycc, 0);
+                enc.set_buffer(1, &self.recon_dpb, 0);
+                enc.set_buffer(2, &self.wl_b8_ibc_elig, 0);
+                enc.set_buffer(3, &self.ibc_elig, 0);
+                enc.set_buffer(4, &self.ibc_exact_ht, 0);
+                enc.set_buffer(5, &self.ibc_coarse_ht, 0);
+                enc.set_buffer(6, &self.ibc_cand_mv, 0);
+                enc.set_buffer(7, &self.ibc_pinned, 0);
+                enc.set_buffer(8, &self.counters_buf, 0);
+                enc.set_bytes(9, &u_ibc);
+                enc.dispatch_threadgroups_indirect(
+                    &self.indirect_buf,
+                    IND_INTER_IBC_QUERY,
+                    MTLSize::new(64, 1, 1),
+                );
+
+                enc.set_pipeline(&self.pso_inter_ibc_drop);
+                enc.set_buffer(0, &self.wl_b8_ibc_elig, 0);
+                enc.set_buffer(1, &self.ibc_cand_mv, 0);
+                enc.set_buffer(2, &self.ibc_pinned, 0);
+                enc.set_buffer(3, &self.ibc_mv_freq, 0);
+                enc.set_buffer(4, &self.counters_buf, 0);
+                enc.dispatch_threadgroups_indirect(
+                    &self.indirect_buf,
+                    IND_INTER_IBC_QUERY,
+                    MTLSize::new(64, 1, 1),
+                );
+
+                enc.set_pipeline(&self.pso_inter_ibc_commit);
+                enc.set_buffer(0, &self.cur_ycc, 0);
+                enc.set_buffer(1, &self.recon_dpb, 0);
+                enc.set_buffer(2, &self.b8_dec, 0);
+                enc.set_buffer(3, &self.wl_b8_ibc_elig, 0);
+                enc.set_buffer(4, &self.ibc_cand_mv, 0);
+                enc.set_buffer(5, &self.ibc_mv_freq, 0);
+                enc.set_buffer(6, &self.coeff_pool, 0);
+                enc.set_buffer(7, &self.counters_buf, 0);
+                enc.set_bytes(8, &u_ibc);
+                enc.set_bytes(9, &self.cost_lut);
+                enc.dispatch_threadgroups_indirect(
+                    &self.indirect_buf,
+                    IND_INTER_IBC_COMMIT,
+                    MTLSize::new(32, 1, 1),
+                );
+            }
+        }
+    }
+
+    fn rank_global_mvs(&self, qpel_n: usize) -> Vec<(u8, i16, i16)> {
+        let keys = self.gmv_vote_keys.as_slice::<u32>(GMV_VOTE_SIZE);
+        let counts = self.gmv_vote_counts.as_slice::<u32>(GMV_VOTE_SIZE);
+        let mut per_ref: [Vec<((i16, i16), u32)>; NUM_REFS] = std::array::from_fn(|_| Vec::new());
+
+        for (&k, &c) in keys.iter().zip(counts.iter()) {
+            if (k & 0x8000_0000) == 0 || c < 4 {
+                continue;
+            }
+            let ridx = ((k >> 26) & 7) as usize;
+            if ridx >= NUM_REFS {
+                continue;
+            }
+            let dx = (((k >> 13) & 0x1FFF) as i32 - 2048) as i16;
+            let dy = ((k & 0x1FFF) as i32 - 2048) as i16;
+            per_ref[ridx].push(((dx, dy), c));
+        }
+
+        let mut ranked_all: Vec<((u8, i16, i16), u32)> = Vec::with_capacity(32);
+        for (ridx, list) in per_ref.iter_mut().enumerate() {
+            if list.is_empty() {
+                continue;
+            }
+            list.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            let recency_bonus = (NUM_REFS.saturating_sub(ridx)) as u32 * 4;
+            for &((dx, dy), c) in list.iter().take(4) {
+                let score = c * 16 + if c >= 12 { 600 } else { 0 } + recency_bonus;
+                ranked_all.push(((ridx as u8, dx * 4, dy * 4), score));
+            }
+        }
+
+        // Add qpel votes from 48/80-sample 16x16 search on prev0
+        let qvotes_gpu = self.gmv_qpel_out.as_slice::<GpuQpelVote>(qpel_n);
+        let mut qvotes: HashMap<(i16, i16), u32> = HashMap::new();
+        for v in qvotes_gpu {
+            if v.valid != 0 {
+                *qvotes.entry((v.qx, v.qy)).or_insert(0) += 20;
+            }
+        }
+        let mut qranked: Vec<((i16, i16), u32)> =
+            qvotes.into_iter().filter(|&(_, c)| c >= 40).collect();
+        qranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        for ((qx, qy), score) in qranked.into_iter().take(6) {
+            if !ranked_all.iter().any(|&(k, _)| k == (0, qx, qy)) {
+                ranked_all.push(((0, qx, qy), score));
+            }
+        }
+
+        ranked_all.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        ranked_all.truncate(MAX_GLOBAL_MVS);
+        ranked_all.into_iter().map(|(mv, _)| mv).collect()
+    }
+
+    fn compute_refresh_mask(
+        &mut self,
+        is_key: bool,
+        sb_changed_count: usize,
+        total_sbs: usize,
+        exact_ref_hits: &[usize; NUM_REFS],
+    ) -> u8 {
+        if is_key {
+            return (1u8 << NUM_REFS) - 1;
+        }
+        if sb_changed_count == 0 {
+            return 0;
+        }
+        let mut mask = 1u8;
+        let mut best_r: Option<(usize, usize)> = None;
+        for (r, &hits) in exact_ref_hits.iter().enumerate().take(GOLDEN_REF) {
+            if hits >= 8 && best_r.is_none_or(|b| hits > b.1) {
+                best_r = Some((r, hits));
+            }
+        }
+        if let Some((r, _)) = best_r {
+            if (1..GOLDEN_REF).contains(&r) {
+                mask |= 1u8 << r;
+                self.last_stream_slot = r;
+                self.ref_last_used[r] = self.frame_index as u64;
+            } else {
+                // Only mirror LAST into `last_stream_slot` on large-change motion frames;
+                // keeping slot 0 exclusive on sparse scroll frames enables `sparse_in_place`
+                // and `EF_SKIP_UNCHANGED_BGR` (and avoids wasting slot 1 as a duplicate of slot 0).
+                let s = self.last_stream_slot;
+                mask |= 1u8 << s;
+                self.ref_last_used[s] = self.frame_index as u64;
+            }
+        } else if sb_changed_count * 12 >= total_sbs {
+            let mut victim = 1usize;
+            let mut found_dup = false;
+            for s in 1..GOLDEN_REF {
+                let is_dup = (1..s).any(|o| self.ref_ids[o] == self.ref_ids[s]);
+                if is_dup {
+                    victim = s;
+                    found_dup = true;
+                    break;
+                }
+            }
+            if !found_dup {
+                let mut oldest = u64::MAX;
+                for (s, &last_used) in self
+                    .ref_last_used
+                    .iter()
+                    .enumerate()
+                    .take(GOLDEN_REF)
+                    .skip(1)
+                {
+                    if last_used < oldest {
+                        oldest = last_used;
+                        victim = s;
+                    }
+                }
+            }
+            mask |= 1u8 << victim;
+            self.last_stream_slot = victim;
+            self.ref_last_used[victim] = self.frame_index as u64;
+        }
+        if self.config.enable_golden
+            && sb_changed_count * 5 >= total_sbs * 3
+            && self.frame_index.is_multiple_of(16)
+        {
+            mask |= 1u8 << GOLDEN_REF;
+        }
+        mask
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn serialize_frame_from_gpu(
+        &mut self,
+        width: usize,
+        height: usize,
+        is_key: bool,
+        has_coarse: bool,
+        filter_mode: FilterMode,
+        sb_changed_count: usize,
+        sb_golden_count: usize,
+        refresh_mask: u8,
+        qstep: i32,
+        chroma_qstep: i32,
+        global_mvs: &[(u8, i16, i16)],
+    ) -> (Vec<u8>, FrameModeBreakdown) {
+        let bw = width.div_ceil(8);
+        let bh = height.div_ceil(8);
+        let mb_cols = bw.div_ceil(2);
+        let mb_rows = bh.div_ceil(2);
+        let sb_cols = bw.div_ceil(4);
+        let sb_rows = bh.div_ceil(4);
+        let total_sbs = sb_cols * sb_rows;
+        let sb64_cols = sb_cols.div_ceil(2);
+        let sb64_rows = sb_rows.div_ceil(2);
+        let c_cols = bw.div_ceil(8);
+        let c_rows = bh.div_ceil(8);
+        let total_ct = c_cols * c_rows;
+
+        let cnts_slice = self.counters_buf.as_slice::<u32>(NUM_COUNTERS);
+        let coeff_cursor = cnts_slice[CNT_COEFF_CURSOR] as usize;
+        let key_ibc_count = cnts_slice[CNT_WL_B8_IBC] as usize;
+        let ibc_elig_count = cnts_slice[CNT_WL_B8_IBC_ELIG] as usize;
+        self.flat_syms.clear();
+        self.flat_counts.fill(0);
+        self.cache_inserts.clear();
+
+        let mut breakdown = FrameModeBreakdown {
+            global_mvs: global_mvs.to_vec(),
+            filter_mode: filter_mode as u8,
+            ..Default::default()
+        };
+
+        // Static inter frame fast path: all SB32s are SkipZero, zero GPU buffer reads needed!
+        if !is_key && !has_coarse && sb_changed_count == 0 && sb_golden_count == 0 {
+            let n_sb64 = sb64_cols * sb64_rows;
+            let sym_id = CTX_FLAT_OFF[CTX_SB64_MODE];
+            self.flat_syms.resize(n_sb64, sym_id);
+            self.flat_counts[sym_id as usize] = n_sb64 as u64;
+            breakdown.sb32_skip = total_sbs;
+            let mut bytes = Vec::with_capacity(64);
+            bytes.extend_from_slice(MAGIC);
+            bytes.extend_from_slice(&(width as u16).to_le_bytes());
+            bytes.extend_from_slice(&(height as u16).to_le_bytes());
+            let flags = (FilterMode::None as u8) << 1;
+            bytes.push(flags);
+            bytes.push(refresh_mask);
+            bytes.extend_from_slice(&(qstep as u16).to_le_bytes());
+            bytes.extend_from_slice(&(chroma_qstep as u16).to_le_bytes());
+            bytes.push(0u8); // global_mvs
+            bytes.push(0u8); // ibc_palette
+            self.rans_enc
+                .encode_flat_into(&self.flat_syms, &self.flat_counts, &mut bytes);
+            return (bytes, breakdown);
+        }
+
+        let sb32s = self.sb32_dec.as_slice::<GpuSb32Dec>(total_sbs);
+        let mb16s = self.mb16_dec.as_slice::<GpuMb16Dec>(mb_cols * mb_rows);
+        let b8s = self.b8_dec.as_slice::<GpuB8Dec>(bw * bh);
+        let coeffs = self.coeff_pool.as_slice::<i16>(self.coeff_pool_cap);
+        let pals = self
+            .pal_pool
+            .as_slice::<GpuPalettePayload>(self.pal_pool_cap);
+        let coarse_decs = self.coarse_dec.as_slice::<GpuCoarseDec>(total_ct);
+
+        // Build `ibc_palette` directly from the GPU's exact IBC worklists (`wl_b8_ibc` on keyframes,
+        // `wl_b8_ibc_elig` on inter frames) in O(ibc_count) — zero full-frame pre-scan needed!
+        let mut ibc_freq: HashMap<(i16, i16), u32> = HashMap::new();
+        if self.config.enable_ibc {
+            if is_key {
+                if key_ibc_count >= 2 {
+                    let ibc_wl = self.wl_b8_ibc.as_slice::<u32>(key_ibc_count);
+                    for &bi_u32 in ibc_wl {
+                        let b8 = &b8s[bi_u32 as usize];
+                        if b8.kind == B8_IBC {
+                            *ibc_freq.entry((b8.mv_dx, b8.mv_dy)).or_insert(0) += 1;
+                        }
+                    }
+                }
+            } else if ibc_elig_count >= 2 {
+                let elig_wl = self.wl_b8_ibc_elig.as_slice::<u32>(ibc_elig_count);
+                for &bi_u32 in elig_wl {
+                    let b8 = &b8s[bi_u32 as usize];
+                    if b8.kind == B8_IBC {
+                        *ibc_freq.entry((b8.mv_dx, b8.mv_dy)).or_insert(0) += 1;
+                    }
+                }
+            }
+        }
+
+        let mut ibc_ranked: Vec<((i16, i16), u32)> =
+            ibc_freq.into_iter().filter(|&(_, c)| c >= 2).collect();
+        ibc_ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        ibc_ranked.truncate(MAX_IBC_PALETTE);
+        let ibc_palette: Vec<(i16, i16)> = ibc_ranked.into_iter().map(|(mv, _)| mv).collect();
+
+        let ct_words = if has_coarse { total_ct.div_ceil(64) } else { 0 };
+        if has_coarse {
+            self.coarse_keep_bits.clear();
+            self.coarse_keep_bits.resize(ct_words, 0);
+        }
+
+        // 1. Emit SB64 -> SB32 -> MB16 -> B8 tree tokens AND fuse `coarse_keep_bits` halo marking
+        //    via lock-free per-SB64-row work-stealing across `StripWorkerPool`! Dynamic 1-row
+        //    granularity eliminates middle-of-screen window/photo load imbalance while preserving
+        //    100% deterministic row order `0..sb64_rows`.
+        let has_globals = !global_mvs.is_empty();
+        let par_tree = (has_coarse || coeff_cursor >= 32_768) && sb64_rows >= 4;
+        if par_tree {
+            if self.row_syms.len() < sb64_rows {
+                self.row_syms.resize_with(sb64_rows, Vec::new);
+            }
+            if self.row_inserts.len() < sb64_rows {
+                self.row_inserts.resize_with(sb64_rows, Vec::new);
+            }
+            for s in &mut self.row_syms[..sb64_rows] {
+                s.clear();
+            }
+            for ins in &mut self.row_inserts[..sb64_rows] {
+                ins.clear();
+            }
+            let n_threads = if has_coarse || coeff_cursor >= 131_072 {
+                MAX_STRIP_THREADS
+            } else {
+                4
+            }
+            .min(sb64_rows);
+            let next_row = AtomicUsize::new(0);
+            let mut strip_counts = [[0u64; TOTAL_FLAT_SYMS]; MAX_STRIP_THREADS];
+            let mut strip_bds: [FrameModeBreakdown; MAX_STRIP_THREADS] =
+                std::array::from_fn(|_| FrameModeBreakdown::default());
+            let mut strip_keep_stack = [[0u64; 128]; MAX_STRIP_THREADS];
+            let mut strip_keep_heap: [Vec<u64>; MAX_STRIP_THREADS] =
+                std::array::from_fn(|_| Vec::new());
+
+            struct TreeStealCtx<'a> {
+                next_row: &'a AtomicUsize,
+                sb64_rows: usize,
+                sb64_cols: usize,
+                sb_cols: usize,
+                sb_rows: usize,
+                mb_cols: usize,
+                c_cols: usize,
+                ct_words: usize,
+                bw: usize,
+                bh: usize,
+                has_coarse: bool,
+                has_globals: bool,
+                sb32s: &'a [GpuSb32Dec],
+                mb16s: &'a [GpuMb16Dec],
+                b8s: &'a [GpuB8Dec],
+                coeffs: &'a [i16],
+                pals: &'a [GpuPalettePayload],
+                ibc_palette: &'a [(i16, i16)],
+                row_syms_ptr: *mut Vec<u16>,
+                row_ins_ptr: *mut Vec<(usize, usize)>,
+                strip_counts_ptr: *mut [u64; TOTAL_FLAT_SYMS],
+                strip_bds_ptr: *mut FrameModeBreakdown,
+                strip_keep_stack_ptr: *mut [u64; 128],
+                strip_keep_heap_ptr: *mut Vec<u64>,
+            }
+
+            fn run_tree_worker(raw: *const (), t: usize) {
+                let ctx = unsafe { &*(raw as *const TreeStealCtx<'_>) };
+                let mut local_cnts = [0u64; TOTAL_FLAT_SYMS];
+                let mut local_bd = FrameModeBreakdown::default();
+                let mut local_keep_stack = [0u64; 128];
+                let mut local_keep_heap = Vec::new();
+                if ctx.ct_words > 128 {
+                    local_keep_heap.resize(ctx.ct_words, 0);
+                }
+                loop {
+                    let r = ctx.next_row.fetch_add(1, Ordering::Relaxed);
+                    if r >= ctx.sb64_rows {
+                        break;
+                    }
+                    let syms_slot = unsafe { &mut *ctx.row_syms_ptr.add(r) };
+                    let ins_slot = unsafe { &mut *ctx.row_ins_ptr.add(r) };
+                    let mut local_syms = std::mem::take(syms_slot);
+                    let mut local_ins = std::mem::take(ins_slot);
+                    let local_keep: &mut [u64] = if ctx.ct_words == 0 {
+                        &mut []
+                    } else if ctx.ct_words <= 128 {
+                        &mut local_keep_stack[..ctx.ct_words]
+                    } else {
+                        &mut local_keep_heap
+                    };
+                    let mut em = FlatEmitter {
+                        syms: &mut local_syms,
+                        counts: &mut local_cnts,
+                    };
+                    emit_sb64_row_range(
+                        r,
+                        r + 1,
+                        ctx.sb64_cols,
+                        ctx.sb_cols,
+                        ctx.sb_rows,
+                        ctx.mb_cols,
+                        ctx.c_cols,
+                        ctx.bw,
+                        ctx.bh,
+                        ctx.has_coarse,
+                        ctx.has_globals,
+                        ctx.sb32s,
+                        ctx.mb16s,
+                        ctx.b8s,
+                        ctx.coeffs,
+                        ctx.pals,
+                        ctx.ibc_palette,
+                        &mut em,
+                        &mut local_bd,
+                        &mut local_ins,
+                        local_keep,
+                    );
+                    *syms_slot = local_syms;
+                    *ins_slot = local_ins;
+                }
+                unsafe {
+                    *ctx.strip_counts_ptr.add(t) = local_cnts;
+                    *ctx.strip_bds_ptr.add(t) = local_bd;
+                }
+                if ctx.ct_words > 0 {
+                    if ctx.ct_words <= 128 {
+                        let ks_slot = unsafe { &mut *ctx.strip_keep_stack_ptr.add(t) };
+                        ks_slot[..ctx.ct_words].copy_from_slice(&local_keep_stack[..ctx.ct_words]);
+                    } else {
+                        let kh_slot = unsafe { &mut *ctx.strip_keep_heap_ptr.add(t) };
+                        *kh_slot = local_keep_heap;
+                    }
+                }
+            }
+
+            let task_ctx = TreeStealCtx {
+                next_row: &next_row,
+                sb64_rows,
+                sb64_cols,
+                sb_cols,
+                sb_rows,
+                mb_cols,
+                c_cols,
+                ct_words,
+                bw,
+                bh,
+                has_coarse,
+                has_globals,
+                sb32s,
+                mb16s,
+                b8s,
+                coeffs,
+                pals,
+                ibc_palette: &ibc_palette,
+                row_syms_ptr: self.row_syms.as_mut_ptr(),
+                row_ins_ptr: self.row_inserts.as_mut_ptr(),
+                strip_counts_ptr: strip_counts.as_mut_ptr(),
+                strip_bds_ptr: strip_bds.as_mut_ptr(),
+                strip_keep_stack_ptr: strip_keep_stack.as_mut_ptr(),
+                strip_keep_heap_ptr: strip_keep_heap.as_mut_ptr(),
+            };
+            self.strip_pool.dispatch(
+                n_threads,
+                (&task_ctx as *const TreeStealCtx<'_>).cast(),
+                run_tree_worker,
+            );
+
+            for r in 0..sb64_rows {
+                self.cache_inserts.extend_from_slice(&self.row_inserts[r]);
+            }
+            for t in 0..n_threads {
+                for k in 0..TOTAL_FLAT_SYMS {
+                    self.flat_counts[k] += strip_counts[t][k];
+                }
+                add_breakdown(&mut breakdown, &strip_bds[t]);
+            }
+            if has_coarse {
+                if ct_words <= 128 {
+                    for strip_k in &strip_keep_stack[..n_threads] {
+                        for (dst, &src) in
+                            self.coarse_keep_bits.iter_mut().zip(&strip_k[..ct_words])
+                        {
+                            *dst |= src;
+                        }
+                    }
+                } else {
+                    for strip_k in &strip_keep_heap[..n_threads] {
+                        for (dst, &src) in self.coarse_keep_bits.iter_mut().zip(strip_k) {
+                            *dst |= src;
+                        }
+                    }
+                }
+            }
+        } else if has_coarse {
+            if self.row_syms.is_empty() {
+                self.row_syms.push(Vec::new());
+            }
+            self.row_syms[0].clear();
+            let mut em = FlatEmitter {
+                syms: &mut self.row_syms[0],
+                counts: &mut self.flat_counts,
+            };
+            emit_sb64_row_range(
+                0,
+                sb64_rows,
+                sb64_cols,
+                sb_cols,
+                sb_rows,
+                mb_cols,
+                c_cols,
+                bw,
+                bh,
+                true,
+                has_globals,
+                sb32s,
+                mb16s,
+                b8s,
+                coeffs,
+                pals,
+                &ibc_palette,
+                &mut em,
+                &mut breakdown,
+                &mut self.cache_inserts,
+                &mut self.coarse_keep_bits,
+            );
+        } else {
+            let mut em = FlatEmitter {
+                syms: &mut self.flat_syms,
+                counts: &mut self.flat_counts,
+            };
+            emit_sb64_row_range(
+                0,
+                sb64_rows,
+                sb64_cols,
+                sb_cols,
+                sb_rows,
+                mb_cols,
+                c_cols,
+                bw,
+                bh,
+                false,
+                has_globals,
+                sb32s,
+                mb16s,
+                b8s,
+                coeffs,
+                pals,
+                &ibc_palette,
+                &mut em,
+                &mut breakdown,
+                &mut self.cache_inserts,
+                &mut [],
+            );
+        }
+
+        // 2. Emit Coarse Layer tokens (parallelized per coarse row across `StripWorkerPool` when `c_rows >= 8`!)
+        let par_coarse = has_coarse && c_rows >= 8;
+        if par_coarse {
+            if self.coarse_row_syms.len() < c_rows {
+                self.coarse_row_syms.resize_with(c_rows, Vec::new);
+            }
+            for s in &mut self.coarse_row_syms[..c_rows] {
+                s.clear();
+            }
+            let n_cthreads = MAX_STRIP_THREADS.min(c_rows);
+            let next_crow = AtomicUsize::new(0);
+            let mut c_counts = [[0u64; TOTAL_FLAT_SYMS]; MAX_STRIP_THREADS];
+
+            struct CoarseStealCtx<'a> {
+                next_crow: &'a AtomicUsize,
+                c_rows: usize,
+                c_cols: usize,
+                coarse_decs: &'a [GpuCoarseDec],
+                coarse_keep_bits: &'a [u64],
+                coeffs: &'a [i16],
+                coarse_syms_ptr: *mut Vec<u16>,
+                c_counts_ptr: *mut [u64; TOTAL_FLAT_SYMS],
+            }
+
+            fn run_coarse_worker(raw: *const (), t: usize) {
+                let ctx = unsafe { &*(raw as *const CoarseStealCtx<'_>) };
+                let mut local_cnts = [0u64; TOTAL_FLAT_SYMS];
+                let mut mag_scratch = [0u8; 81];
+                loop {
+                    let cy = ctx.next_crow.fetch_add(1, Ordering::Relaxed);
+                    if cy >= ctx.c_rows {
+                        break;
+                    }
+                    let syms_slot = unsafe { &mut *ctx.coarse_syms_ptr.add(cy) };
+                    let mut local_syms = std::mem::take(syms_slot);
+                    let mut em = FlatEmitter {
+                        syms: &mut local_syms,
+                        counts: &mut local_cnts,
+                    };
+                    let row_start = cy * ctx.c_cols;
+                    for i in row_start..row_start + ctx.c_cols {
+                        let ct = &ctx.coarse_decs[i];
+                        let active =
+                            ct.active != 0 && ((ctx.coarse_keep_bits[i >> 6] >> (i & 63)) & 1) != 0;
+                        em.push(CTX_COARSE_ACTIVE, u8::from(active));
+                        if active {
+                            emit_coeff_from_pool_const::<8, 64, 2, 4, 9, false>(
+                                &mut em,
+                                ctx.coeffs,
+                                ct.off_y,
+                                &mut mag_scratch,
+                            );
+                            emit_coeff_from_pool_const::<8, 64, 2, 4, 9, true>(
+                                &mut em,
+                                ctx.coeffs,
+                                ct.off_co,
+                                &mut mag_scratch,
+                            );
+                            emit_coeff_from_pool_const::<8, 64, 2, 4, 9, true>(
+                                &mut em,
+                                ctx.coeffs,
+                                ct.off_cg,
+                                &mut mag_scratch,
+                            );
+                        }
+                    }
+                    *syms_slot = local_syms;
+                }
+                unsafe {
+                    *ctx.c_counts_ptr.add(t) = local_cnts;
+                }
+            }
+
+            let c_ctx = CoarseStealCtx {
+                next_crow: &next_crow,
+                c_rows,
+                c_cols,
+                coarse_decs,
+                coarse_keep_bits: &self.coarse_keep_bits,
+                coeffs,
+                coarse_syms_ptr: self.coarse_row_syms.as_mut_ptr(),
+                c_counts_ptr: c_counts.as_mut_ptr(),
+            };
+            self.strip_pool.dispatch(
+                n_cthreads,
+                (&c_ctx as *const CoarseStealCtx<'_>).cast(),
+                run_coarse_worker,
+            );
+            for c_cnt in &c_counts[..n_cthreads] {
+                for k in 0..TOTAL_FLAT_SYMS {
+                    self.flat_counts[k] += c_cnt[k];
+                }
+            }
+        } else if has_coarse {
+            let mut em = FlatEmitter {
+                syms: &mut self.flat_syms,
+                counts: &mut self.flat_counts,
+            };
+            let mut mag_scratch = [0u8; 81];
+            for (i, ct) in coarse_decs.iter().enumerate() {
+                let active =
+                    ct.active != 0 && ((self.coarse_keep_bits[i >> 6] >> (i & 63)) & 1) != 0;
+                em.push(CTX_COARSE_ACTIVE, u8::from(active));
+                if active {
+                    emit_coeff_from_pool_const::<8, 64, 2, 4, 9, false>(
+                        &mut em,
+                        coeffs,
+                        ct.off_y,
+                        &mut mag_scratch,
+                    );
+                    emit_coeff_from_pool_const::<8, 64, 2, 4, 9, true>(
+                        &mut em,
+                        coeffs,
+                        ct.off_co,
+                        &mut mag_scratch,
+                    );
+                    emit_coeff_from_pool_const::<8, 64, 2, 4, 9, true>(
+                        &mut em,
+                        coeffs,
+                        ct.off_cg,
+                        &mut mag_scratch,
+                    );
+                }
+            }
+        }
+
+        // 3. Write GSC4 Frame Header + 32-lane rANS payload (zero-copy + parallel 8x4-lane rANS!)
+        let tree_rows_used = if par_tree {
+            sb64_rows
+        } else {
+            usize::from(has_coarse)
+        };
+        let coarse_rows_used = if par_coarse { c_rows } else { 0 };
+        let total_tok_len = self.flat_syms.len()
+            + self.coarse_row_syms[..coarse_rows_used]
+                .iter()
+                .map(Vec::len)
+                .sum::<usize>()
+            + self.row_syms[..tree_rows_used]
+                .iter()
+                .map(Vec::len)
+                .sum::<usize>();
+        let header_bytes = 16 + global_mvs.len() * 5 + ibc_palette.len() * 4;
+        let mut bytes = Vec::with_capacity(header_bytes + total_tok_len / 2 + 256);
+        bytes.extend_from_slice(MAGIC);
+        bytes.extend_from_slice(&(width as u16).to_le_bytes());
+        bytes.extend_from_slice(&(height as u16).to_le_bytes());
+        let flags = u8::from(is_key) | ((filter_mode as u8) << 1) | (u8::from(has_coarse) << 3);
+        bytes.push(flags);
+        bytes.push(refresh_mask);
+        bytes.extend_from_slice(&(qstep as u16).to_le_bytes());
+        bytes.extend_from_slice(&(chroma_qstep as u16).to_le_bytes());
+        bytes.push(global_mvs.len() as u8);
+        for &(ridx, gx, gy) in global_mvs {
+            bytes.push(ridx);
+            bytes.extend_from_slice(&gx.to_le_bytes());
+            bytes.extend_from_slice(&gy.to_le_bytes());
+        }
+        bytes.push(ibc_palette.len() as u8);
+        for &(dx, dy) in &ibc_palette {
+            bytes.extend_from_slice(&dx.to_le_bytes());
+            bytes.extend_from_slice(&dy.to_le_bytes());
+        }
+        let strip_pool_ref = &mut self.strip_pool;
+        if tree_rows_used == 0 && coarse_rows_used == 0 {
+            self.rans_enc.encode_flat_strips_parallel_into(
+                &[&self.flat_syms],
+                &self.flat_counts,
+                &mut bytes,
+                |n, ctx, f| strip_pool_ref.dispatch(n, ctx, f),
+            );
+        } else {
+            let mut stack_strips: [&[u16]; 256] = [&[]; 256];
+            let mut heap_strips: Vec<&[u16]> = Vec::new();
+            let n_strips =
+                usize::from(!self.flat_syms.is_empty()) + coarse_rows_used + tree_rows_used;
+            let strips_out: &mut [&[u16]] = if n_strips <= 256 {
+                &mut stack_strips[..n_strips]
+            } else {
+                heap_strips.resize(n_strips, &[]);
+                &mut heap_strips
+            };
+            let mut sp = 0usize;
+            if !self.flat_syms.is_empty() {
+                strips_out[sp] = &self.flat_syms;
+                sp += 1;
+            }
+            for s in &self.coarse_row_syms[..coarse_rows_used] {
+                strips_out[sp] = s;
+                sp += 1;
+            }
+            for s in &self.row_syms[..tree_rows_used] {
+                strips_out[sp] = s;
+                sp += 1;
+            }
+            debug_assert_eq!(sp, n_strips);
+            self.rans_enc.encode_flat_strips_parallel_into(
+                strips_out,
+                &self.flat_counts,
+                &mut bytes,
+                |n, ctx, f| strip_pool_ref.dispatch(n, ctx, f),
+            );
+        }
+
+        (bytes, breakdown)
+    }
+}
+
+struct FlatEmitter<'a> {
+    syms: &'a mut Vec<u16>,
+    counts: &'a mut [u64; TOTAL_FLAT_SYMS],
+}
+
+impl FlatEmitter<'_> {
+    #[inline(always)]
+    fn push(&mut self, ctx: usize, sym: u8) {
+        let id = CTX_FLAT_OFF[ctx] + sym as u16;
+        self.syms.push(id);
+        self.counts[id as usize] += 1;
+    }
+
+    #[inline(always)]
+    fn push_id(&mut self, id: u16) {
+        self.syms.push(id);
+        self.counts[id as usize] += 1;
+    }
+}
+
+#[inline]
+fn add_breakdown(dst: &mut FrameModeBreakdown, src: &FrameModeBreakdown) {
+    dst.sb32_skip += src.sb32_skip;
+    dst.sb32_golden += src.sb32_golden;
+    dst.sb32_global += src.sb32_global;
+    dst.sb32_inter += src.sb32_inter;
+    dst.sb32_intra += src.sb32_intra;
+    dst.sb32_solid += src.sb32_solid;
+    dst.mb16_skip += src.mb16_skip;
+    dst.mb16_inter += src.mb16_inter;
+    dst.mb16_intra += src.mb16_intra;
+    dst.mb16_solid += src.mb16_solid;
+    dst.b8_skip += src.b8_skip;
+    dst.b8_inter += src.b8_inter;
+    dst.b8_intra_coarse += src.b8_intra_coarse;
+    dst.b8_intra_checker += src.b8_intra_checker;
+    dst.b8_ibc += src.b8_ibc;
+    dst.b8_cache += src.b8_cache;
+    dst.b8_palette += src.b8_palette;
+    dst.chroma_zero += src.chroma_zero;
+    dst.chroma_420 += src.chroma_420;
+    dst.chroma_444 += src.chroma_444;
+}
+
+#[inline(always)]
+fn lvl_class_and_bits_fast(am1: u16) -> (u8, u16, u8) {
+    if am1 < 7 {
+        (am1 as u8, 0, 0)
+    } else if am1 < 515 {
+        let d = am1 - 3;
+        let nbits = (15 - d.leading_zeros()) as u8;
+        (nbits + 5, d - (1u16 << nbits), nbits)
+    } else {
+        (14, (am1 - 515).min(4095), 12)
+    }
+}
+
+#[inline(always)]
+fn solid_class_and_bits_fast(abs_v: u16) -> (u8, u16, u8) {
+    if abs_v < 8 {
+        (abs_v as u8, 0, 0)
+    } else if abs_v < 516 {
+        let d = abs_v - 4;
+        let nbits = (15 - d.leading_zeros()) as u8;
+        (nbits + 6, d - (1u16 << nbits), nbits)
+    } else {
+        (15, (abs_v - 516).min(4095), 12)
+    }
+}
+
+#[inline(always)]
+fn emit_last_cg_flat(em: &mut FlatEmitter<'_>, n: usize, last_cg: usize) {
+    match n {
+        4 => {}
+        8 => em.push(CTX_LAST_CG_8, last_cg as u8),
+        16 => em.push(CTX_LAST_CG_16, last_cg as u8),
+        32 => {
+            if last_cg < 4 {
+                em.push(CTX_LAST_CG_32, last_cg as u8);
+            } else {
+                let b = 31 - (last_cg as u32).leading_zeros();
+                let ebits = b - 1;
+                let half = (last_cg >> ebits) & 1;
+                let cls = (b as usize * 2 + half) as u8;
+                let base = (2 + half) << ebits;
+                let rem = (last_cg - base) as u16;
+                em.push(CTX_LAST_CG_32, cls);
+                for bit in 0..ebits {
+                    em.push(CTX_EOB_BIT, ((rem >> bit) & 1) as u8);
+                }
+            }
+        }
+        _ => unreachable!(),
+    }
+}
+
+#[inline(always)]
+fn emit_solid_val_flat(em: &mut FlatEmitter<'_>, v: i16) {
+    let abs = v.unsigned_abs();
+    let (cls, rem, nbits) = solid_class_and_bits_fast(abs);
+    em.push(CTX_SOLID_VAL, cls);
+    for b in 0..nbits {
+        em.push(CTX_COEFF_TAIL, ((rem >> b) & 1) as u8);
+    }
+    if abs > 0 {
+        em.push(CTX_COEFF_SIGN, u8::from(v < 0));
+    }
+}
+
+#[inline(always)]
+fn emit_solid_color_flat(em: &mut FlatEmitter<'_>, color: (i16, i16, i16)) {
+    emit_solid_val_flat(em, color.0 - 128);
+    emit_solid_val_flat(em, color.1);
+    emit_solid_val_flat(em, color.2);
+}
+
+#[inline(always)]
+fn emit_mv_comp_flat(em: &mut FlatEmitter<'_>, v: i16) {
+    let abs = v.unsigned_abs();
+    if abs == 0 {
+        em.push(CTX_MV_CLASS, 0);
+        return;
+    }
+    debug_assert!(
+        abs <= 16383,
+        "mv component {v} exceeds max codable magnitude 16383"
+    );
+    let cls = ((16 - abs.leading_zeros()) as u8).min(14);
+    em.push(CTX_MV_CLASS, cls);
+    let extra_bits = cls - 1;
+    let rem = abs - (1u16 << extra_bits);
+    for b in 0..extra_bits {
+        em.push(CTX_MV_BIT, ((rem >> b) & 1) as u8);
+    }
+    em.push(CTX_MV_SIGN, u8::from(v < 0));
+}
+
+#[inline(always)]
+fn emit_mv_spec_flat(
+    em: &mut FlatEmitter<'_>,
+    base_idx: u8,
+    dx_q: i16,
+    dy_q: i16,
+    has_globals: bool,
+) {
+    if has_globals {
+        em.push(CTX_GLOBAL_MV_IDX, base_idx);
+    }
+    let has_delta = dx_q != 0 || dy_q != 0;
+    em.push(CTX_MV_HAS_DELTA, u8::from(has_delta));
+    if has_delta {
+        emit_mv_comp_flat(em, dx_q);
+        emit_mv_comp_flat(em, dy_q);
+    }
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn mark_coarse_halo_rect(
+    keep_bits: &mut [u64],
+    bx0: usize,
+    by0: usize,
+    bx1: usize,
+    by1: usize,
+    bw: usize,
+    bh: usize,
+    c_cols: usize,
+) {
+    let tx0 = bx0.saturating_sub(1) >> 3;
+    let tx1 = (bx1 + 1).min(bw - 1) >> 3;
+    let ty0 = by0.saturating_sub(1) >> 3;
+    let ty1 = (by1 + 1).min(bh - 1) >> 3;
+    for ty in ty0..=ty1 {
+        let row = ty * c_cols;
+        for tx in tx0..=tx1 {
+            let idx = row + tx;
+            keep_bits[idx >> 6] |= 1u64 << (idx & 63);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_sb64_row_range(
+    row_start: usize,
+    row_end: usize,
+    sb64_cols: usize,
+    sb_cols: usize,
+    sb_rows: usize,
+    mb_cols: usize,
+    c_cols: usize,
+    bw: usize,
+    bh: usize,
+    has_coarse: bool,
+    has_globals: bool,
+    sb32s: &[GpuSb32Dec],
+    mb16s: &[GpuMb16Dec],
+    b8s: &[GpuB8Dec],
+    coeffs: &[i16],
+    pals: &[GpuPalettePayload],
+    ibc_palette: &[(i16, i16)],
+    em: &mut FlatEmitter<'_>,
+    breakdown: &mut FrameModeBreakdown,
+    cache_inserts: &mut Vec<(usize, usize)>,
+    coarse_keep_bits: &mut [u64],
+) {
+    let mut child_sbs: [usize; 4] = [0; 4];
+    let mut mag_scratch = [0u8; 33 * 33];
+    for sb64y in row_start..row_end {
+        for sb64x in 0..sb64_cols {
+            let mut n_child = 0usize;
+            for sy in 0..2 {
+                let sby = sb64y * 2 + sy;
+                if sby >= sb_rows {
+                    continue;
+                }
+                for sx in 0..2 {
+                    let sbx = sb64x * 2 + sx;
+                    if sbx >= sb_cols {
+                        continue;
+                    }
+                    child_sbs[n_child] = sby * sb_cols + sbx;
+                    n_child += 1;
+                }
+            }
+
+            // Check lossless 64x64 quad collapse!
+            let first = &sb32s[child_sbs[0]];
+            let collapsed = match first.kind {
+                SB32_SKIP_ZERO
+                    if child_sbs[..n_child]
+                        .iter()
+                        .all(|&idx| sb32s[idx].kind == SB32_SKIP_ZERO) =>
+                {
+                    em.push(CTX_SB64_MODE, 0);
+                    breakdown.sb32_skip += n_child;
+                    true
+                }
+                SB32_SKIP_GOLDEN
+                    if child_sbs[..n_child]
+                        .iter()
+                        .all(|&idx| sb32s[idx].kind == SB32_SKIP_GOLDEN) =>
+                {
+                    em.push(CTX_SB64_MODE, 4);
+                    breakdown.sb32_golden += n_child;
+                    true
+                }
+                SB32_GLOBAL_SKIP
+                    if child_sbs[..n_child].iter().all(|&idx| {
+                        sb32s[idx].kind == SB32_GLOBAL_SKIP && sb32s[idx].param == first.param
+                    }) =>
+                {
+                    em.push(CTX_SB64_MODE, 1);
+                    em.push(CTX_GLOBAL_MV_IDX, first.param);
+                    breakdown.sb32_global += n_child;
+                    true
+                }
+                SB32_SOLID
+                    if child_sbs[..n_child].iter().all(|&idx| {
+                        sb32s[idx].kind == SB32_SOLID
+                            && sb32s[idx].solid_y == first.solid_y
+                            && sb32s[idx].solid_co == first.solid_co
+                            && sb32s[idx].solid_cg == first.solid_cg
+                    }) =>
+                {
+                    em.push(CTX_SB64_MODE, 2);
+                    emit_solid_color_flat(em, (first.solid_y, first.solid_co, first.solid_cg));
+                    breakdown.sb32_solid += n_child;
+                    true
+                }
+                _ => false,
+            };
+            if collapsed {
+                continue;
+            }
+
+            em.push(CTX_SB64_MODE, 3);
+
+            for &sb_idx in &child_sbs[..n_child] {
+                let sby = sb_idx / sb_cols;
+                let sbx = sb_idx % sb_cols;
+                let sb = &sb32s[sb_idx];
+                match sb.kind {
+                    SB32_SKIP_ZERO => {
+                        em.push(CTX_SB32_MODE, 0);
+                        breakdown.sb32_skip += 1;
+                    }
+                    SB32_GLOBAL_SKIP => {
+                        em.push(CTX_SB32_MODE, 1);
+                        em.push(CTX_GLOBAL_MV_IDX, sb.param);
+                        breakdown.sb32_global += 1;
+                    }
+                    SB32_SOLID => {
+                        em.push(CTX_SB32_MODE, 2);
+                        emit_solid_color_flat(em, (sb.solid_y, sb.solid_co, sb.solid_cg));
+                        breakdown.sb32_solid += 1;
+                    }
+                    SB32_SKIP_GOLDEN => {
+                        em.push(CTX_SB32_MODE, 4);
+                        breakdown.sb32_golden += 1;
+                    }
+                    SB32_INTER => {
+                        em.push(CTX_SB32_MODE, 5);
+                        emit_mv_spec_flat(em, sb.param, sb.mv_dx_q, sb.mv_dy_q, has_globals);
+                        em.push(CTX_HAS_RESID, sb.has_resid);
+                        breakdown.sb32_inter += 1;
+                        if sb.has_resid != 0 {
+                            emit_resid_from_pool(
+                                em,
+                                coeffs,
+                                32,
+                                false,
+                                sb.tx_y,
+                                false,
+                                sb.chroma_mode,
+                                &[sb.off_y, -1, -1, -1],
+                                sb.off_co,
+                                sb.off_cg,
+                                breakdown,
+                                &mut mag_scratch,
+                            );
+                        }
+                    }
+                    SB32_INTRA => {
+                        if has_coarse && sbx * 4 < bw && sby * 4 < bh {
+                            let bx0 = sbx * 4;
+                            let by0 = sby * 4;
+                            mark_coarse_halo_rect(
+                                coarse_keep_bits,
+                                bx0,
+                                by0,
+                                (bx0 + 3).min(bw - 1),
+                                (by0 + 3).min(bh - 1),
+                                bw,
+                                bh,
+                                c_cols,
+                            );
+                        }
+                        em.push(CTX_SB32_MODE, 6);
+                        let mode_sym = if has_coarse { sb.param } else { sb.param - 6 };
+                        em.push(CTX_INTRA_EVEN, mode_sym);
+                        breakdown.sb32_intra += 1;
+                        emit_resid_from_pool(
+                            em,
+                            coeffs,
+                            32,
+                            true,
+                            sb.tx_y,
+                            false,
+                            sb.chroma_mode,
+                            &[sb.off_y, -1, -1, -1],
+                            sb.off_co,
+                            sb.off_cg,
+                            breakdown,
+                            &mut mag_scratch,
+                        );
+                    }
+                    SB32_SPLIT16 => {
+                        em.push(CTX_SB32_MODE, 3);
+                        for my in 0..2 {
+                            let by0 = sby * 4 + my * 2;
+                            if by0 >= bh {
+                                continue;
+                            }
+                            for mx in 0..2 {
+                                let bx0 = sbx * 4 + mx * 2;
+                                if bx0 >= bw {
+                                    continue;
+                                }
+                                let mb = &mb16s[(by0 / 2) * mb_cols + (bx0 / 2)];
+                                match mb.kind {
+                                    MB16_SKIP_ZERO => {
+                                        em.push(CTX_MB16_MODE, 0);
+                                        breakdown.mb16_skip += 1;
+                                    }
+                                    MB16_SKIP_GOLDEN => {
+                                        em.push(CTX_MB16_MODE, 5);
+                                        breakdown.mb16_skip += 1;
+                                    }
+                                    MB16_INTER => {
+                                        em.push(CTX_MB16_MODE, 1);
+                                        emit_mv_spec_flat(
+                                            em,
+                                            mb.param,
+                                            mb.mv_dx_q,
+                                            mb.mv_dy_q,
+                                            has_globals,
+                                        );
+                                        em.push(CTX_HAS_RESID, mb.has_resid);
+                                        breakdown.mb16_inter += 1;
+                                        if mb.has_resid != 0 {
+                                            emit_resid_from_pool(
+                                                em,
+                                                coeffs,
+                                                16,
+                                                false,
+                                                mb.tx_y,
+                                                false,
+                                                mb.chroma_mode,
+                                                &[mb.off_y, -1, -1, -1],
+                                                mb.off_co,
+                                                mb.off_cg,
+                                                breakdown,
+                                                &mut mag_scratch,
+                                            );
+                                        }
+                                    }
+                                    MB16_INTRA => {
+                                        if has_coarse {
+                                            mark_coarse_halo_rect(
+                                                coarse_keep_bits,
+                                                bx0,
+                                                by0,
+                                                (bx0 + 1).min(bw - 1),
+                                                (by0 + 1).min(bh - 1),
+                                                bw,
+                                                bh,
+                                                c_cols,
+                                            );
+                                        }
+                                        em.push(CTX_MB16_MODE, 2);
+                                        let mode_sym =
+                                            if has_coarse { mb.param } else { mb.param - 6 };
+                                        em.push(CTX_INTRA_EVEN, mode_sym);
+                                        breakdown.mb16_intra += 1;
+                                        emit_resid_from_pool(
+                                            em,
+                                            coeffs,
+                                            16,
+                                            true,
+                                            mb.tx_y,
+                                            false,
+                                            mb.chroma_mode,
+                                            &[mb.off_y, -1, -1, -1],
+                                            mb.off_co,
+                                            mb.off_cg,
+                                            breakdown,
+                                            &mut mag_scratch,
+                                        );
+                                    }
+                                    MB16_SOLID => {
+                                        em.push(CTX_MB16_MODE, 3);
+                                        emit_solid_color_flat(
+                                            em,
+                                            (mb.solid_y, mb.solid_co, mb.solid_cg),
+                                        );
+                                        breakdown.mb16_solid += 1;
+                                    }
+                                    MB16_SPLIT8 => {
+                                        em.push(CTX_MB16_MODE, 4);
+                                        for dy in 0..2 {
+                                            let by = by0 + dy;
+                                            if by >= bh {
+                                                continue;
+                                            }
+                                            for dx in 0..2 {
+                                                let bx = bx0 + dx;
+                                                if bx >= bw {
+                                                    continue;
+                                                }
+                                                let b8 = &b8s[by * bw + bx];
+                                                let is_odd = ((bx + by) & 1) == 1;
+                                                match b8.kind {
+                                                    B8_SKIP_ZERO => {
+                                                        em.push(CTX_B8_MODE, 0);
+                                                        breakdown.b8_skip += 1;
+                                                    }
+                                                    B8_SKIP_GOLDEN => {
+                                                        em.push(CTX_B8_MODE, 6);
+                                                        breakdown.b8_skip += 1;
+                                                    }
+                                                    B8_INTER => {
+                                                        em.push(CTX_B8_MODE, 1);
+                                                        emit_mv_spec_flat(
+                                                            em,
+                                                            b8.param,
+                                                            b8.mv_dx,
+                                                            b8.mv_dy,
+                                                            has_globals,
+                                                        );
+                                                        em.push(CTX_HAS_RESID, b8.has_resid);
+                                                        breakdown.b8_inter += 1;
+                                                        if b8.has_resid != 0 {
+                                                            emit_resid_from_pool(
+                                                                em,
+                                                                coeffs,
+                                                                8,
+                                                                false,
+                                                                b8.tx_y,
+                                                                b8.split_4x4 != 0,
+                                                                b8.chroma_mode,
+                                                                &b8.off_y,
+                                                                b8.off_co,
+                                                                b8.off_cg,
+                                                                breakdown,
+                                                                &mut mag_scratch,
+                                                            );
+                                                        }
+                                                    }
+                                                    B8_INTRA => {
+                                                        if has_coarse {
+                                                            mark_coarse_halo_rect(
+                                                                coarse_keep_bits,
+                                                                bx,
+                                                                by,
+                                                                bx,
+                                                                by,
+                                                                bw,
+                                                                bh,
+                                                                c_cols,
+                                                            );
+                                                        }
+                                                        em.push(CTX_B8_MODE, 2);
+                                                        let (mctx, mode_sym) = if has_coarse {
+                                                            if is_odd {
+                                                                (CTX_INTRA_ODD, b8.param)
+                                                            } else {
+                                                                (CTX_INTRA_EVEN, b8.param)
+                                                            }
+                                                        } else {
+                                                            (CTX_INTRA_EVEN, b8.param - 6)
+                                                        };
+                                                        em.push(mctx, mode_sym);
+                                                        if b8.param >= 6 {
+                                                            breakdown.b8_intra_checker += 1;
+                                                        } else {
+                                                            breakdown.b8_intra_coarse += 1;
+                                                        }
+                                                        emit_resid_from_pool(
+                                                            em,
+                                                            coeffs,
+                                                            8,
+                                                            true,
+                                                            b8.tx_y,
+                                                            b8.split_4x4 != 0,
+                                                            b8.chroma_mode,
+                                                            &b8.off_y,
+                                                            b8.off_co,
+                                                            b8.off_cg,
+                                                            breakdown,
+                                                            &mut mag_scratch,
+                                                        );
+                                                        cache_inserts.push((bx * 8, by * 8));
+                                                    }
+                                                    B8_IBC => {
+                                                        em.push(CTX_B8_MODE, 3);
+                                                        let pal_idx = ibc_palette
+                                                            .iter()
+                                                            .position(|&m| {
+                                                                m == (b8.mv_dx, b8.mv_dy)
+                                                            })
+                                                            .map_or(IBC_CUSTOM_IDX, |i| i as u8);
+                                                        em.push(CTX_IBC_PAL_IDX, pal_idx);
+                                                        if pal_idx == IBC_CUSTOM_IDX {
+                                                            emit_mv_comp_flat(em, b8.mv_dx);
+                                                            emit_mv_comp_flat(em, b8.mv_dy);
+                                                        }
+                                                        em.push(CTX_HAS_RESID, b8.has_resid);
+                                                        breakdown.b8_ibc += 1;
+                                                        if b8.has_resid != 0 {
+                                                            emit_resid_from_pool(
+                                                                em,
+                                                                coeffs,
+                                                                8,
+                                                                false,
+                                                                b8.tx_y,
+                                                                b8.split_4x4 != 0,
+                                                                b8.chroma_mode,
+                                                                &b8.off_y,
+                                                                b8.off_co,
+                                                                b8.off_cg,
+                                                                breakdown,
+                                                                &mut mag_scratch,
+                                                            );
+                                                        }
+                                                    }
+                                                    B8_CACHE => {
+                                                        em.push(CTX_B8_MODE, 4);
+                                                        let slot = b8.mv_dx as u16;
+                                                        em.push(CTX_CACHE_HI, (slot >> 5) as u8);
+                                                        em.push(CTX_CACHE_LO, (slot & 31) as u8);
+                                                        em.push(CTX_HAS_RESID, b8.has_resid);
+                                                        breakdown.b8_cache += 1;
+                                                        if b8.has_resid != 0 {
+                                                            emit_resid_from_pool(
+                                                                em,
+                                                                coeffs,
+                                                                8,
+                                                                false,
+                                                                b8.tx_y,
+                                                                b8.split_4x4 != 0,
+                                                                b8.chroma_mode,
+                                                                &b8.off_y,
+                                                                b8.off_co,
+                                                                b8.off_cg,
+                                                                breakdown,
+                                                                &mut mag_scratch,
+                                                            );
+                                                        }
+                                                    }
+                                                    B8_PALETTE => {
+                                                        em.push(CTX_B8_MODE, 5);
+                                                        emit_gpu_palette(
+                                                            em,
+                                                            &pals[b8.off_y[0] as usize],
+                                                        );
+                                                        breakdown.b8_palette += 1;
+                                                        cache_inserts.push((bx * 8, by * 8));
+                                                    }
+                                                    other => panic!(
+                                                        "undecided B8 kind {other} at ({bx}, {by})"
+                                                    ),
+                                                }
+                                            }
+                                        }
+                                    }
+                                    other => {
+                                        panic!("undecided MB16 kind {other} at ({bx0}, {by0})")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    other => panic!("undecided SB32 kind {other} at ({sbx}, {sby})"),
+                }
+            }
+        }
+    }
+}
+
+const fn make_diag_scan_arr<const M: usize, const MM: usize>() -> [u8; MM] {
+    let mut out = [0u8; MM];
+    if M == 1 {
+        return out;
+    }
+    if M == 2 {
+        out[0] = 0;
+        out[1] = 1;
+        out[2] = 2;
+        out[3] = 3;
+        return out;
+    }
+    let mut idx = 0;
+    let mut s = 0;
+    while s < 2 * M - 1 {
+        let y_start = if s >= M { s - (M - 1) } else { 0 };
+        let y_end = if s < M - 1 { s } else { M - 1 };
+        if s % 2 == 0 {
+            let mut y = y_end + 1;
+            while y > y_start {
+                y -= 1;
+                let x = s - y;
+                out[idx] = (y * M + x) as u8;
+                idx += 1;
+            }
+        } else {
+            let mut y = y_start;
+            while y <= y_end {
+                let x = s - y;
+                out[idx] = (y * M + x) as u8;
+                idx += 1;
+                y += 1;
+            }
+        }
+        s += 1;
+    }
+    out
+}
+
+const CG_SCAN_1: [u8; 1] = make_diag_scan_arr::<1, 1>();
+const CG_SCAN_2: [u8; 4] = make_diag_scan_arr::<2, 4>();
+const CG_SCAN_4: [u8; 16] = make_diag_scan_arr::<4, 16>();
+const CG_SCAN_8: [u8; 64] = make_diag_scan_arr::<8, 64>();
+const SUB_SCAN_4: [u8; 16] = CG_SCAN_4;
+
+const fn make_diag_scan_inv<const MM: usize>(scan: &[u8; MM]) -> [u8; MM] {
+    let mut inv = [0u8; MM];
+    let mut i = 0;
+    while i < MM {
+        inv[scan[i] as usize] = i as u8;
+        i += 1;
+    }
+    inv
+}
+
+const CG_SCAN_INV_1: [u8; 1] = make_diag_scan_inv::<1>(&CG_SCAN_1);
+const CG_SCAN_INV_2: [u8; 4] = make_diag_scan_inv::<4>(&CG_SCAN_2);
+const CG_SCAN_INV_4: [u8; 16] = make_diag_scan_inv::<16>(&CG_SCAN_4);
+const CG_SCAN_INV_8: [u8; 64] = make_diag_scan_inv::<64>(&CG_SCAN_8);
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn emit_resid_from_pool(
+    em: &mut FlatEmitter<'_>,
+    coeffs: &[i16],
+    n: usize,
+    is_intra: bool,
+    tx_y: u8,
+    split_4x4: bool,
+    chroma_mode: u8,
+    off_y: &[i32; 4],
+    off_co: i32,
+    off_cg: i32,
+    breakdown: &mut FrameModeBreakdown,
+    mag_scratch: &mut [u8; 33 * 33],
+) {
+    if n == 8 {
+        em.push(CTX_SPLIT_4X4, u8::from(split_4x4));
+    }
+    let tx_ctx = if is_intra { CTX_TX_INTRA } else { CTX_TX_INTER };
+    em.push(tx_ctx, tx_y);
+    if split_4x4 && n == 8 {
+        for &off in off_y {
+            emit_coeff_from_pool_const::<4, 16, 1, 1, 5, false>(em, coeffs, off, mag_scratch);
+        }
+    } else {
+        match n {
+            8 => emit_coeff_from_pool_const::<8, 64, 2, 4, 9, false>(
+                em,
+                coeffs,
+                off_y[0],
+                mag_scratch,
+            ),
+            16 => emit_coeff_from_pool_const::<16, 256, 4, 16, 17, false>(
+                em,
+                coeffs,
+                off_y[0],
+                mag_scratch,
+            ),
+            32 => emit_coeff_from_pool_const::<32, 1024, 8, 64, 33, false>(
+                em,
+                coeffs,
+                off_y[0],
+                mag_scratch,
+            ),
+            _ => unreachable!(),
+        }
+    }
+    em.push(CTX_CHROMA_MODE, chroma_mode);
+    match ChromaMode::from_u8(chroma_mode).expect("valid gpu chroma mode") {
+        ChromaMode::Zero => breakdown.chroma_zero += 1,
+        ChromaMode::Sub420 => {
+            breakdown.chroma_420 += 1;
+            match n {
+                8 => {
+                    emit_coeff_from_pool_const::<4, 16, 1, 1, 5, true>(
+                        em,
+                        coeffs,
+                        off_co,
+                        mag_scratch,
+                    );
+                    emit_coeff_from_pool_const::<4, 16, 1, 1, 5, true>(
+                        em,
+                        coeffs,
+                        off_cg,
+                        mag_scratch,
+                    );
+                }
+                16 => {
+                    emit_coeff_from_pool_const::<8, 64, 2, 4, 9, true>(
+                        em,
+                        coeffs,
+                        off_co,
+                        mag_scratch,
+                    );
+                    emit_coeff_from_pool_const::<8, 64, 2, 4, 9, true>(
+                        em,
+                        coeffs,
+                        off_cg,
+                        mag_scratch,
+                    );
+                }
+                32 => {
+                    emit_coeff_from_pool_const::<16, 256, 4, 16, 17, true>(
+                        em,
+                        coeffs,
+                        off_co,
+                        mag_scratch,
+                    );
+                    emit_coeff_from_pool_const::<16, 256, 4, 16, 17, true>(
+                        em,
+                        coeffs,
+                        off_cg,
+                        mag_scratch,
+                    );
+                }
+                _ => unreachable!(),
+            }
+        }
+        ChromaMode::Full444 => {
+            breakdown.chroma_444 += 1;
+            match n {
+                8 => {
+                    emit_coeff_from_pool_const::<8, 64, 2, 4, 9, true>(
+                        em,
+                        coeffs,
+                        off_co,
+                        mag_scratch,
+                    );
+                    emit_coeff_from_pool_const::<8, 64, 2, 4, 9, true>(
+                        em,
+                        coeffs,
+                        off_cg,
+                        mag_scratch,
+                    );
+                }
+                16 => {
+                    emit_coeff_from_pool_const::<16, 256, 4, 16, 17, true>(
+                        em,
+                        coeffs,
+                        off_co,
+                        mag_scratch,
+                    );
+                    emit_coeff_from_pool_const::<16, 256, 4, 16, 17, true>(
+                        em,
+                        coeffs,
+                        off_cg,
+                        mag_scratch,
+                    );
+                }
+                32 => {
+                    emit_coeff_from_pool_const::<32, 1024, 8, 64, 33, true>(
+                        em,
+                        coeffs,
+                        off_co,
+                        mag_scratch,
+                    );
+                    emit_coeff_from_pool_const::<32, 1024, 8, 64, 33, true>(
+                        em,
+                        coeffs,
+                        off_cg,
+                        mag_scratch,
+                    );
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+}
+
+const _: () = {
+    let mut i = CTX_CG_CODED_BASE;
+    while i < CTX_SIG_BASE {
+        assert!(ALPHABET_SIZES[i] == 2);
+        i += 1;
+    }
+    while i < CTX_LVL_BASE {
+        assert!(ALPHABET_SIZES[i] == 2);
+        i += 1;
+    }
+    while i < CTX_SB64_MODE {
+        assert!(ALPHABET_SIZES[i] == 15);
+        i += 1;
+    }
+};
+
+fn emit_coeff_from_pool_const<
+    const N: usize,
+    const NN: usize,
+    const M: usize,
+    const MM: usize,
+    const NP1: usize,
+    const IS_CHROMA: bool,
+>(
+    em: &mut FlatEmitter<'_>,
+    coeffs: &[i16],
+    off: i32,
+    mag_grid: &mut [u8],
+) {
+    let cbp_ctx = if IS_CHROMA { CTX_CBP_C } else { CTX_CBP_Y };
+    if off < 0 {
+        em.push(cbp_ctx, 0);
+        return;
+    }
+    let shift_n = N.trailing_zeros();
+    let shift_m = M.trailing_zeros();
+    let mask_m = M - 1;
+    let (cg_scan, cg_scan_inv): (&[u8], &[u8]) = match M {
+        1 => (&CG_SCAN_1, &CG_SCAN_INV_1),
+        2 => (&CG_SCAN_2, &CG_SCAN_INV_2),
+        4 => (&CG_SCAN_4, &CG_SCAN_INV_4),
+        8 => (&CG_SCAN_8, &CG_SCAN_INV_8),
+        _ => unreachable!(),
+    };
+
+    let q2d: &[i16; NN] = coeffs[off as usize..off as usize + NN].try_into().unwrap();
+
+    // Fast single-instruction 64-bit load per 4-coeff row, scanned sequentially in cache-line order.
+    #[inline(always)]
+    fn row4_u64(q: &[i16], idx: usize) -> u64 {
+        debug_assert!(idx + 4 <= q.len());
+        unsafe { q.as_ptr().add(idx).cast::<u64>().read_unaligned() }
+    }
+
+    let mut cg_has_nz_mask = 0u64;
+    let mut max_cgy = 0usize;
+    for cgy in 0..M {
+        let row_base = cgy << (shift_n + 2);
+        let pos_row = cgy << shift_m;
+        for cgx in 0..M {
+            let base = row_base | (cgx << 2);
+            let any_nz = row4_u64(q2d, base)
+                | row4_u64(q2d, base + N)
+                | row4_u64(q2d, base + 2 * N)
+                | row4_u64(q2d, base + 3 * N);
+            if any_nz != 0 {
+                let cg_idx = cg_scan_inv[pos_row | cgx] as usize;
+                cg_has_nz_mask |= 1u64 << cg_idx;
+                max_cgy = cgy;
+            }
+        }
+    }
+    if cg_has_nz_mask == 0 {
+        em.push(cbp_ctx, 0);
+        return;
+    }
+    let last_cg = (63 - cg_has_nz_mask.leading_zeros()) as usize;
+
+    em.push(cbp_ctx, 1);
+    emit_last_cg_flat(em, N, last_cg);
+
+    let lpos = cg_scan[last_cg] as usize;
+    let lcgx = (lpos & mask_m) << 2;
+    let lcgy = (lpos >> shift_m) << 2;
+    let mut sub_eob = 0usize;
+    for sk in (0..16).rev() {
+        let spos = SUB_SCAN_4[sk] as usize;
+        let gx = lcgx | (spos & 3);
+        let gy = lcgy | (spos >> 2);
+        if q2d[(gy << shift_n) | gx] != 0 {
+            sub_eob = sk;
+            break;
+        }
+    }
+    em.push(CTX_SUB_EOB, sub_eob as u8);
+
+    // Direct compile-time flat offsets + per-CG stack batching eliminate per-symbol Vec capacity checks.
+    let cg_coded_base = if IS_CHROMA {
+        CTX_FLAT_OFF[CTX_CG_CODED_BASE + 3]
+    } else {
+        CTX_FLAT_OFF[CTX_CG_CODED_BASE]
+    };
+    let sig_base = if IS_CHROMA {
+        CTX_FLAT_OFF[CTX_SIG_BASE + 15]
+    } else {
+        CTX_FLAT_OFF[CTX_SIG_BASE]
+    };
+    let lvl_base = if IS_CHROMA {
+        CTX_FLAT_OFF[CTX_LVL_BASE + 3]
+    } else {
+        CTX_FLAT_OFF[CTX_LVL_BASE]
+    };
+    let tail_off = CTX_FLAT_OFF[CTX_COEFF_TAIL];
+    let sign_off = CTX_FLAT_OFF[CTX_COEFF_SIGN];
+    let half_n = (N / 2).max(2);
+
+    // `mag_grid` is pre-zeroed on entry; we clear ONLY the written rows at exit!
+    debug_assert!(mag_grid.len() >= ((max_cgy << 2) + 5) * NP1);
+    let mut cg_coded_mask = 0u64;
+    let mut cg_buf = [0u16; 256];
+    for cg_idx in (0..=last_cg).rev() {
+        let cg_pos = cg_scan[cg_idx] as usize;
+        let cgx = cg_pos & mask_m;
+        let cgy = cg_pos >> shift_m;
+        let is_coded = ((cg_has_nz_mask >> cg_idx) & 1) != 0;
+        let mut n_cg = 0usize;
+        if M > 1 && cg_idx < last_cg {
+            let mut cg_nb = 0u16;
+            if cgx + 1 < M && ((cg_coded_mask >> (cg_pos + 1)) & 1) != 0 {
+                cg_nb += 1;
+            }
+            if cgy + 1 < M && ((cg_coded_mask >> (cg_pos + M)) & 1) != 0 {
+                cg_nb += 1;
+            }
+            let id = cg_coded_base + (cg_nb << 1) + u16::from(is_coded);
+            if !is_coded {
+                em.push_id(id);
+                continue;
+            }
+            cg_buf[n_cg] = id;
+            n_cg += 1;
+            em.counts[id as usize] += 1;
+        } else if !is_coded {
+            continue;
+        }
+        cg_coded_mask |= 1u64 << cg_pos;
+        let start_sk = if cg_idx == last_cg { sub_eob } else { 15 };
+        let cgx4 = cgx << 2;
+        let cgy4 = cgy << 2;
+        let mut any_nz_seen = false;
+        for sk in (0..=start_sk).rev() {
+            let spos = SUB_SCAN_4[sk] as usize;
+            let gx = cgx4 | (spos & 3);
+            let gy = cgy4 | (spos >> 2);
+            let pos = (gy << shift_n) | gx;
+            let v = q2d[pos];
+            let mp = gy * NP1 + gx;
+            let nb = (mag_grid[mp + 1] + mag_grid[mp + NP1] + mag_grid[mp + NP1 + 1]).min(4);
+            let is_imp = (cg_idx == last_cg && sk == sub_eob)
+                || (cg_idx < last_cg && sk == 0 && !any_nz_seen);
+            if !is_imp {
+                let band = if IS_CHROMA {
+                    usize::from((gx | gy) != 0)
+                } else if (gx | gy) == 0 {
+                    0
+                } else if gx + gy <= half_n {
+                    1
+                } else {
+                    2
+                };
+                let id = sig_base + ((band * 5 + nb as usize) << 1) as u16 + u16::from(v != 0);
+                cg_buf[n_cg] = id;
+                n_cg += 1;
+                em.counts[id as usize] += 1;
+            }
+            if v != 0 {
+                let abs = v.unsigned_abs();
+                let (cls, rem, nbits) = lvl_class_and_bits_fast(abs - 1);
+                let sub = if (gx | gy) == 0 {
+                    0
+                } else if nb <= 1 {
+                    1
+                } else {
+                    2
+                };
+                let lid = lvl_base + (sub * 15) as u16 + cls as u16;
+                cg_buf[n_cg] = lid;
+                n_cg += 1;
+                em.counts[lid as usize] += 1;
+                for b in 0..nbits {
+                    let tid = tail_off + ((rem >> b) & 1);
+                    cg_buf[n_cg] = tid;
+                    n_cg += 1;
+                    em.counts[tid as usize] += 1;
+                }
+                let sid = sign_off + u16::from(v < 0);
+                cg_buf[n_cg] = sid;
+                n_cg += 1;
+                em.counts[sid as usize] += 1;
+                mag_grid[mp] = abs.min(4) as u8;
+                any_nz_seen = true;
+            }
+        }
+        em.syms.extend_from_slice(&cg_buf[..n_cg]);
+    }
+    mag_grid[..((max_cgy << 2) + 4) * NP1].fill(0);
+}
+
+fn emit_gpu_palette(em: &mut FlatEmitter<'_>, pb: &GpuPalettePayload) {
+    let k = pb.num_colors as usize;
+    debug_assert!((2..=8).contains(&k));
+    em.push(CTX_PAL_COUNT, (k - 2) as u8);
+    let mut prev = (128i16, 0i16, 0i16);
+    for i in 0..k {
+        let (y, co, cg) = (pb.colors_y[i], pb.colors_co[i], pb.colors_cg[i]);
+        emit_solid_val_flat(em, y - prev.0);
+        emit_solid_val_flat(em, co - prev.1);
+        emit_solid_val_flat(em, cg - prev.2);
+        prev = (y, co, cg);
+    }
+    for r in 0..8 {
+        for c in 0..8 {
+            let idx = pb.indices[r * 8 + c];
+            if r == 0 && c == 0 {
+                em.push(CTX_PAL_LIT, idx);
+            } else if c > 0 && r > 0 {
+                let left = pb.indices[r * 8 + (c - 1)];
+                let up = pb.indices[(r - 1) * 8 + c];
+                if idx == left {
+                    em.push(CTX_PAL_MATCH_L, 1);
+                } else {
+                    em.push(CTX_PAL_MATCH_L, 0);
+                    if left != up {
+                        if idx == up {
+                            em.push(CTX_PAL_MATCH_U, 1);
+                        } else {
+                            em.push(CTX_PAL_MATCH_U, 0);
+                            em.push(CTX_PAL_LIT, idx);
+                        }
+                    } else {
+                        em.push(CTX_PAL_LIT, idx);
+                    }
+                }
+            } else if c > 0 {
+                let left = pb.indices[r * 8 + (c - 1)];
+                if idx == left {
+                    em.push(CTX_PAL_MATCH_L, 1);
+                } else {
+                    em.push(CTX_PAL_MATCH_L, 0);
+                    em.push(CTX_PAL_LIT, idx);
+                }
+            } else {
+                let up = pb.indices[(r - 1) * 8 + c];
+                if idx == up {
+                    em.push(CTX_PAL_MATCH_U, 1);
+                } else {
+                    em.push(CTX_PAL_MATCH_U, 0);
+                    em.push(CTX_PAL_LIT, idx);
+                }
+            }
+        }
+    }
+}
+
+#[inline]
+fn hash_arr_exact(py: &[i16; 64], pco: &[i16; 64], pcg: &[i16; 64]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for i in 0..64 {
+        let v = (py[i] as u16 as u64)
+            | (((pco[i] + 256) as u16 as u64) << 10)
+            | (((pcg[i] + 256) as u16 as u64) << 20);
+        h = (h ^ v).wrapping_mul(0x100_0000_01b3);
+    }
+    h
+}
+
+#[inline]
+fn hash_arr_coarse(py: &[i16; 64], pco: &[i16; 64], pcg: &[i16; 64]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for r in (0..8).step_by(2) {
+        for c in (0..8).step_by(2) {
+            let i = r * 8 + c;
+            let yq = (((py[i] as u16) + 8) >> 4) as u64;
+            let coq = ((((pco[i] + 256) as u16) + 16) >> 5) as u64;
+            let cgq = ((((pcg[i] + 256) as u16) + 16) >> 5) as u64;
+            let v = yq | (coq << 5) | (cgq << 10);
+            h = (h ^ v).wrapping_mul(0x100_0000_01b3);
+        }
+    }
+    h
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::codec::DecoderSession;
+    use crate::color::score_bgra;
+    use crate::metal_decoder::MetalDecoderSession;
+
+    fn make_synthetic_desktop_bgra(w: usize, h: usize, frame_idx: usize) -> Vec<u8> {
+        let mut bgra = vec![0u8; w * h * 4];
+        let scroll = if (2..=4).contains(&frame_idx) {
+            (frame_idx - 1) * 12
+        } else if frame_idx == 5 {
+            // Back to frame 0 (exercises golden / multi-ref)
+            0
+        } else {
+            0
+        };
+        let sub_shift = if frame_idx == 6 { 1 } else { 0 };
+        for y in 0..h {
+            for x in 0..w {
+                let off = (y * w + x) * 4;
+                // Left half: smooth colorful photo gradient + fine diagonal stripes
+                // Right half: crisp UI with repeated glyph blocks (IBC + Palette + Cache)
+                let (r, g, b) = if x < w / 2 {
+                    let yy = (y + scroll + sub_shift) % h;
+                    let r = ((x * 255 / (w / 2).max(1)) as u8).wrapping_add((yy / 4) as u8);
+                    let g = ((yy * 255 / h.max(1)) as u8).wrapping_add(((x ^ yy) & 15) as u8);
+                    let b = ((x + yy) / 3) as u8;
+                    (r, g, b)
+                } else {
+                    let sy = y + scroll;
+                    if (sy / 16) % 2 == 0 && ((x % 24) < 16) {
+                        // Repeated monospace glyph-like pattern (8x8 periodic)
+                        let gx = x % 8;
+                        let gy = sy % 8;
+                        let stroke = gx == 1
+                            || gx == 6
+                            || gy == 1
+                            || (gy == 4 && gx > 1 && gx < 6)
+                            || (frame_idx == 1
+                                && x >= w / 2 + 32
+                                && x < w / 2 + 80
+                                && y < 48
+                                && gx == gy);
+                        if stroke {
+                            (235, 240, 248)
+                        } else {
+                            (28, 32, 38)
+                        }
+                    } else {
+                        // Solid window chrome
+                        (40, 44, 52)
+                    }
+                };
+                bgra[off] = b;
+                bgra[off + 1] = g;
+                bgra[off + 2] = r;
+                bgra[off + 3] = 255;
+            }
+        }
+        bgra
+    }
+
+    #[test]
+    fn fast_class_helpers_match_codec_bit_exact() {
+        assert_eq!(TOTAL_FLAT_SYMS, ALPHABET_SIZES.iter().sum::<usize>());
+        for am1 in 0u16..=4095 {
+            let expected = if am1 < 7 {
+                (am1 as u8, 0, 0)
+            } else if am1 < 11 {
+                (7, am1 - 7, 2)
+            } else if am1 < 19 {
+                (8, am1 - 11, 3)
+            } else if am1 < 35 {
+                (9, am1 - 19, 4)
+            } else if am1 < 67 {
+                (10, am1 - 35, 5)
+            } else if am1 < 131 {
+                (11, am1 - 67, 6)
+            } else if am1 < 259 {
+                (12, am1 - 131, 7)
+            } else if am1 < 515 {
+                (13, am1 - 259, 8)
+            } else {
+                (14, (am1 - 515).min(4095), 12)
+            };
+            assert_eq!(lvl_class_and_bits_fast(am1), expected, "lvl am1={am1}");
+        }
+        for abs_v in 0u16..=4095 {
+            let expected = if abs_v < 8 {
+                (abs_v as u8, 0, 0)
+            } else if abs_v < 12 {
+                (8, abs_v - 8, 2)
+            } else if abs_v < 20 {
+                (9, abs_v - 12, 3)
+            } else if abs_v < 36 {
+                (10, abs_v - 20, 4)
+            } else if abs_v < 68 {
+                (11, abs_v - 36, 5)
+            } else if abs_v < 132 {
+                (12, abs_v - 68, 6)
+            } else if abs_v < 260 {
+                (13, abs_v - 132, 7)
+            } else if abs_v < 516 {
+                (14, abs_v - 260, 8)
+            } else {
+                (15, (abs_v - 516).min(4095), 12)
+            };
+            assert_eq!(solid_class_and_bits_fast(abs_v), expected, "solid {abs_v}");
+        }
+    }
+
+    #[test]
+    fn const_diag_scan_matches_transform_scan_order() {
+        use crate::transform::scan_order;
+        assert_eq!(
+            make_diag_scan_arr::<1, 1>().map(|v| v as usize).as_slice(),
+            scan_order(1)
+        );
+        assert_eq!(
+            make_diag_scan_arr::<2, 4>().map(|v| v as usize).as_slice(),
+            scan_order(2)
+        );
+        assert_eq!(
+            make_diag_scan_arr::<4, 16>().map(|v| v as usize).as_slice(),
+            scan_order(4)
+        );
+        assert_eq!(
+            make_diag_scan_arr::<8, 64>().map(|v| v as usize).as_slice(),
+            scan_order(8)
+        );
+    }
+
+    #[test]
+    fn metal_encoder_matches_cpu_and_metal_decoder_bit_exact() {
+        if !MetalContext::has_capable_gpu() {
+            eprintln!("skipping Metal encoder test: no Apple7+ Metal GPU in this environment");
+            return;
+        }
+        let w = 256usize;
+        let h = 160usize;
+        for &q in &[24u8, 32] {
+            let cfg = EncoderConfig {
+                q,
+                ..Default::default()
+            };
+            let mut enc = MetalEncoderSession::new(cfg.clone()).expect("MetalEncoderSession::new");
+            let mut cpu_dec = DecoderSession::new(cfg.enable_patch_cache);
+            let mut gpu_dec =
+                MetalDecoderSession::new(cfg.enable_patch_cache).expect("MetalDecoderSession::new");
+
+            // 8 frames: key, typing edit, 3 scroll frames, return to frame 0 (golden), subpixel shift, static repeat
+            for fi in 0..8 {
+                let src_idx = if fi == 7 { 6 } else { fi };
+                let bgra = make_synthetic_desktop_bgra(w, h, src_idx);
+                let res = enc.encode_bgra(&bgra, w, h, fi == 0).expect("encode_bgra");
+                let enc_recon = enc.recon_ycc();
+                let cpu_recon = cpu_dec
+                    .decode_frame(&res.bytes)
+                    .expect("CPU decoder must decode GPU bitstream");
+                let gpu_recon = gpu_dec
+                    .decode_frame(&res.bytes)
+                    .expect("Metal decoder must decode GPU bitstream");
+                assert_eq!(
+                    enc_recon, cpu_recon,
+                    "MetalEncoder recon != CPU DecoderSession at q={q} frame {fi}"
+                );
+                assert_eq!(
+                    enc_recon, gpu_recon,
+                    "MetalEncoder recon != MetalDecoderSession at q={q} frame {fi}"
+                );
+                let m = score_bgra(&bgra, &cpu_recon.to_bgra(), w, h);
+                let min_psnr = if q <= 24 { 34.0 } else { 31.0 };
+                assert!(
+                    m.luma_psnr > min_psnr,
+                    "q={q} frame {fi} PSNR-Y unexpectedly low: {:.2}",
+                    m.luma_psnr
+                );
+                if fi == 7 {
+                    // Identical frame must compress to tiny all-skip inter frame!
+                    assert!(
+                        res.bytes.len() < 128,
+                        "static frame too large: {} bytes",
+                        res.bytes.len()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn metal_encoder_non_mod8_and_determinism() {
+        if !MetalContext::has_capable_gpu() {
+            return;
+        }
+        for &(w, h) in &[(130usize, 74usize), (67, 53)] {
+            let cfg = EncoderConfig {
+                q: 20,
+                ..Default::default()
+            };
+            let mut enc1 = MetalEncoderSession::new(cfg.clone()).unwrap();
+            let mut enc2 = MetalEncoderSession::new(cfg.clone()).unwrap();
+            let mut cpu_dec = DecoderSession::new(true);
+            let mut gpu_dec = MetalDecoderSession::new(true).unwrap();
+
+            for fi in 0..4 {
+                let bgra = make_synthetic_desktop_bgra(w, h, fi);
+                let r1 = enc1.encode_bgra(&bgra, w, h, fi == 0).unwrap();
+                let r2 = enc2.encode_bgra(&bgra, w, h, fi == 0).unwrap();
+                assert_eq!(
+                    r1.bytes, r2.bytes,
+                    "non-deterministic Metal encoder bytes at {w}x{h} f={fi}"
+                );
+                let c = cpu_dec.decode_frame(&r1.bytes).unwrap();
+                let g = gpu_dec.decode_frame(&r1.bytes).unwrap();
+                assert_eq!(enc1.recon_ycc(), c, "enc!=cpu at {w}x{h} f={fi}");
+                assert_eq!(enc1.recon_ycc(), g, "enc!=gpu at {w}x{h} f={fi}");
+            }
+        }
+    }
+
+    #[test]
+    fn metal_encoder_all_ablation_flags_bit_exact() {
+        if !MetalContext::has_capable_gpu() {
+            return;
+        }
+        let w = 160usize;
+        let h = 112usize;
+        let frames: Vec<Vec<u8>> = (0..4)
+            .map(|fi| make_synthetic_desktop_bgra(w, h, fi))
+            .collect();
+
+        type ConfigMut = fn(&mut EncoderConfig);
+        let cases: &[(&str, ConfigMut)] = &[
+            ("no_ibc", |c| c.enable_ibc = false),
+            ("no_cache", |c| c.enable_patch_cache = false),
+            ("no_palette", |c| c.enable_palette = false),
+            ("no_checker", |c| c.enable_checkerboard = false),
+            ("no_tx_skip", |c| c.enable_tx_skip = false),
+            ("no_adaptive_chroma", |c| c.enable_adaptive_chroma = false),
+            ("no_qpel", |c| c.enable_qpel = false),
+            ("no_golden", |c| c.enable_golden = false),
+            ("no_key_boost", |c| c.enable_key_boost = false),
+            ("no_postfilter", |c| c.enable_postfilter = false),
+        ];
+
+        for &(name, tweak) in cases {
+            let mut cfg = EncoderConfig {
+                q: 24,
+                ..Default::default()
+            };
+            tweak(&mut cfg);
+            let mut enc = MetalEncoderSession::new(cfg.clone()).unwrap();
+            let mut cpu_dec = DecoderSession::new(cfg.enable_patch_cache);
+            let mut gpu_dec = MetalDecoderSession::new(cfg.enable_patch_cache).unwrap();
+            for (fi, bgra) in frames.iter().enumerate() {
+                let r = enc.encode_bgra(bgra, w, h, fi == 0).unwrap();
+                let c = cpu_dec.decode_frame(&r.bytes).unwrap();
+                let g = gpu_dec.decode_frame(&r.bytes).unwrap();
+                assert_eq!(enc.recon_ycc(), c, "{name} enc!=cpu f={fi}");
+                assert_eq!(enc.recon_ycc(), g, "{name} enc!=gpu f={fi}");
+            }
+        }
+    }
+}
