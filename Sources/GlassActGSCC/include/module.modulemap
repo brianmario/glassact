@@ -1,0 +1,4 @@
+module GlassActGSCC {
+    header "glassact_gsc.h"
+    export *
+}

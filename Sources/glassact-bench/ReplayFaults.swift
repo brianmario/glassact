@@ -6,6 +6,7 @@ import GlassActAV1
 import GlassActAV1Decode
 import GlassActCodec
 import GlassActCore
+import GlassActGSCDecode
 import GlassActWire
 import libaom
 
@@ -57,6 +58,12 @@ final class ReplayVideoFaults: @unchecked Sendable {
                 goldenFrames += 1
                 goldenSlots.insert(frame.timing.goldenSlot)
             }
+            if key { keySeconds.append(seconds) }
+        }
+    }
+
+    func writtenGSC(key: Bool, seconds: Double) {
+        lock.withLock {
             if key { keySeconds.append(seconds) }
         }
     }
@@ -136,6 +143,15 @@ final class ReplayVideoFaults: @unchecked Sendable {
         if want == nil { unchecked += 1 } else if want == check { exact += 1 } else { mismatched += 1 }
     }
 
+    func noteGSCShown(matchesCPU: Bool) {
+        shown += 1
+        if let since = faultSinceUS {
+            recoveries.append((now() - since, droppedSince))
+            faultSinceUS = nil
+        }
+        if matchesCPU { exact += 1 } else { mismatched += 1 }
+    }
+
     func noteNotShown() { droppedSince += 1 }
 
     func noteReset(lost: Int) {
@@ -169,9 +185,10 @@ final class FaultingDecoder: VideoRegionDecoder {
     private var codec: UInt8 = 0, config: [UInt8] = [], width = 0, height = 0
     /// A decoder rebuilt here (the corrupted frame decoded): nothing until a sync frame.
     private var awaitsSync = false
-    /// The libaom (8-bit) or Rust `av1g_decoder` (10-bit) mirror that holds what `inner` holds.
+    /// The libaom (8-bit), Rust `av1g_decoder` (10-bit), or CPU `GSCRegionDecoder` mirror that holds what `inner` holds.
     private var mirror: OpaquePointer?
     private var mirror10: OpaquePointer?
+    private var gscMirror: GSCRegionDecoder?
     private var tenBit = false
     private var scratch: [UInt8] = []
     /// `--decoder own`: the decoder whose planes are checked (no mirror then).
@@ -199,6 +216,17 @@ final class FaultingDecoder: VideoRegionDecoder {
         mirror = nil
         if let mirror10 { av1g_decoder_destroy(mirror10) }
         mirror10 = nil
+        gscMirror?.stop()
+        gscMirror = nil
+        if codec == VideoCodec.gsc4 {
+            guard faults.checksPictures else { return }
+            let cpuMirror = GSCRegionDecoder(backend: .cpu)
+            cpuMirror.setColorMode(tenBit ? .p3_10 : .sRGB8)
+            if cpuMirror.start(codec: codec, config: config, width: width, height: height) {
+                gscMirror = cpuMirror
+            }
+            return
+        }
         guard faults.checksPictures && own == nil else { return }
         if tenBit {
             mirror10 = av1g_decoder_create(4)
@@ -230,12 +258,47 @@ final class FaultingDecoder: VideoRegionDecoder {
             faults.noteNotShown()
             return false
         }
-        let ok = inner.decode(data, sync: sync, onPixels: onPixels)
+        var innerGSCBGRAHash: UInt64?
+        let checkGSC = gscMirror != nil
+        let ok = inner.decode(data, sync: sync) { pixels, bpr in
+            if checkGSC {
+                let rowBytes = self.width * 4
+                var h: UInt64 = 0
+                if let base = pixels.baseAddress {
+                    for r in 0..<self.height {
+                        let slice = UnsafeRawBufferPointer(start: base.advanced(by: r * bpr), count: rowBytes)
+                        h = XXH64.hash(slice, seed: h)
+                    }
+                }
+                innerGSCBGRAHash = h
+            }
+            onPixels(pixels, bpr)
+        }
         guard ok else {
             faults.noteNotShown()
             return false
         }
         awaitsSync = false
+        if let gscMirror {
+            var cpuHash: UInt64?
+            let cpuOK = gscMirror.decode(data, sync: sync) { pixels, bpr in
+                let rowBytes = self.width * 4
+                var h: UInt64 = 0
+                if let base = pixels.baseAddress {
+                    for r in 0..<self.height {
+                        let slice = UnsafeRawBufferPointer(start: base.advanced(by: r * bpr), count: rowBytes)
+                        h = XXH64.hash(slice, seed: h)
+                    }
+                }
+                cpuHash = h
+            }
+            faults.noteGSCShown(matchesCPU: cpuOK && cpuHash != nil && cpuHash == innerGSCBGRAHash)
+            return true
+        }
+        if codec == VideoCodec.gsc4 {
+            faults.noteShown(check: nil, bytes: data)
+            return true
+        }
         let check: UInt64?
         if let own {
             check = faults.checksPictures ? ReplayVideoFaults.hash(shownBy: own, scratch: &scratch) : nil
@@ -292,6 +355,8 @@ final class FaultingDecoder: VideoRegionDecoder {
         mirror = nil
         if let mirror10 { av1g_decoder_destroy(mirror10) }
         mirror10 = nil
+        gscMirror?.stop()
+        gscMirror = nil
     }
     var lastDecodeStalled: Bool { inner.lastDecodeStalled }
     func checkStall(nowUS: UInt64) -> Bool { inner.checkStall(nowUS: nowUS) }

@@ -10,6 +10,7 @@
 import Foundation
 import GlassActAV1
 import GlassActCore
+import GlassActGSCVideo
 import GlassActHybridVideo
 import GlassActWire
 import QuartzCore
@@ -19,16 +20,17 @@ let paceCommand = Command(
     summary: "a trace's frames into a region encoder in real time, as the Host's engine submits them (newest wins past --pending): frames delivered a second, skips, latency",
     flags: [
         .trace,
-        .choice("codec", ["hybrid", "hevc", "tandem"], "the region's encoder: hybrid (Glass Act's AV1), hevc (VideoToolbox), or tandem (half HEVC + half Hybrid AV1 concurrently) (default hybrid)"),
+        .choice("codec", ["hybrid", "hevc", "tandem", "gsc4"], "the region's encoder: hybrid (Glass Act's AV1), hevc (VideoToolbox), tandem (half HEVC + half Hybrid AV1 concurrently), or gsc4 (GPU-native 8-bit 4:4:4 YCoCg-R) (default hybrid)"),
         .choice("split", ["horizontal", "vertical"], "with --codec tandem: tile-aligned split axis — horizontal (default, top HEVC + bottom AV1) or vertical (left HEVC + right AV1)"),
         .int("hevc-pct", "<10-90>", 10...90, "with --codec tandem: percentage of tiles assigned to HEVC (default 50)"),
-        .bool("timing", "with --codec hybrid/tandem: print mean per-stage AV1 timing breakdown"),
+        .bool("timing", "with --codec hybrid/tandem/gsc4: print mean per-stage timing breakdown"),
         .int("frames", "<n>", 2...2000, "trace frames to load and play (default 180; 59 MB each at 5K)"),
         .int("skip", "<n>", 0...100_000, "trace frames to skip first (default 0)"),
         .string("every", "<ms>", "a frame every ms, in real time (default 16.667: 60 fps)"),
         .int("pending", "<n>", 1...16, "frames waiting for the encoder before the engine skips (default 2, videoMaxPendingFrames)"),
         .int("loops", "<n>", 1...100, "play the loaded frames this many times (default 1)"),
         .int("qindex", "<1-255>", 1...255, "with --codec hybrid/tandem: every picture at this qindex (HybridRegionEncoder.fixedQindex; a mostly-new picture's fast offset on top), not the rate controller's"),
+        .int("gsc-q", "<1-63>", 1...63, "with --codec gsc4: every frame at this quantizer (1-63), no rate control"),
         .choice("colour", I420Converter.Colour.allCases.map(\.rawValue), "with --codec hybrid/tandem: the pictures' conversion (default bt709Full, the live encoder's; av1seq's is bt709Video)"),
         .choice("color", ["srgb", "p3", "10bit", "hdr"], "color mode: srgb (default), p3, 10bit, hdr"),
         .bool("reduced", "with --codec hybrid/tandem: the Viewer shows reduced frames (WireCaps.videoReducedFrames), so runs of video softer than the region may be coded at half size (ReducedFramesPolicy)"),
@@ -49,6 +51,7 @@ private final class PaceState: @unchecked Sendable {
     var fastCount = 0
     var interCount = 0
     var analysisS = 0.0, filtersGPUS = 0.0, closedLoopS = 0.0, filtersS = 0.0, writerS = 0.0, wallS = 0.0, motionS = 0.0
+    var gscGpuS = 0.0, gscEncodeS = 0.0, gscWallS = 0.0, gscChangedFrac = 0.0
 }
 
 func runPace(_ opts: Options) throws {
@@ -86,6 +89,20 @@ func runPace(_ opts: Options) throws {
         hevc.setColorMode(colorMode)
         hevc.setTargetFrameRate(targetHz)
         encoder = hevc
+    case "gsc4":
+        guard GSCRegionEncoder.isAvailable else { throw BenchError("--codec gsc4 needs an Apple-silicon Metal 3.1 GPU") }
+        if colorMode.is10Bit {
+            throw BenchError("--codec gsc4 is 8-bit SDR only (srgb or p3); 10-bit/HDR uses hybrid, hevc, or tandem")
+        }
+        let prepared = DispatchSemaphore(value: 0)
+        GSCRegionEncoder.prepare { _ in prepared.signal() }
+        prepared.wait()
+        guard GSCRegionEncoder.isReady else { throw BenchError("GSC4 Metal encoder kernels didn't compile") }
+        let gsc = GSCRegionEncoder(callbackQueue: queue)
+        gsc.setColorMode(colorMode)
+        gsc.setTargetFrameRate(targetHz)
+        if opts.has("gsc-q") { gsc.fixedQ = opts.int("gsc-q", 24) }
+        encoder = gsc
     default:
         guard HybridRegionEncoder.isAvailable else { throw BenchError("--codec hybrid needs an Apple-silicon GPU") }
         let prepared = DispatchSemaphore(value: 0)
@@ -115,6 +132,20 @@ func runPace(_ opts: Options) throws {
                 s.writerS += t.writer
                 s.wallS += t.wall
                 s.motionS += t.motion
+            }
+        }
+    } else if let gsc = encoder as? GSCRegionEncoder {
+        gsc.onWritten = { st in
+            guard !st.isKey else { return }
+            s.lock.withLock {
+                s.qindexes.append(st.qUsed)
+                s.interCount += 1
+                s.gscGpuS += st.gpuExecSeconds
+                s.gscEncodeS += st.encodeSeconds
+                s.gscWallS += st.wallSeconds
+                if st.sb32Total > 0 {
+                    s.gscChangedFrac += Double(st.sb32Changed) / Double(st.sb32Total)
+                }
             }
         }
     }
@@ -168,6 +199,24 @@ func runPace(_ opts: Options) throws {
                          s.interCount, s.fastCount, hybrid.adaptiveEffortTier,
                          s.motionS / n * 1000, s.analysisS / n * 1000, s.filtersGPUS / n * 1000,
                          s.closedLoopS / n * 1000, s.filtersS / n * 1000, s.writerS / n * 1000, s.wallS / n * 1000))
+        }
+    } else if let gsc = encoder as? GSCRegionEncoder {
+        let q = s.lock.withLock { s.qindexes }
+        let ceiling = gsc.maxQ
+        if !q.isEmpty {
+            print(String(format: "  inter frames' q: mean %.1f · min %d · max %d · at the ceiling (%d): %d of %d",
+                         Double(q.reduce(0, +)) / Double(q.count), q.min()!, q.max()!, ceiling,
+                         q.filter { $0 >= ceiling }.count, q.count))
+        }
+        if opts.has("timing"), s.interCount > 0 {
+            let n = Double(s.interCount)
+            let gpuMS = s.gscGpuS / n * 1000
+            let encMS = s.gscEncodeS / n * 1000
+            let cpuMS = max(0, encMS - gpuMS)
+            let wallMS = s.gscWallS / n * 1000
+            let chgPct = s.gscChangedFrac / n * 100
+            print(String(format: "  GSC4 stages (n=%d): gpu %.2f · cpu+rans %.2f · encode %.2f · wall %.2f ms · changed32 %.1f %%",
+                         s.interCount, gpuMS, cpuMS, encMS, wallMS, chgPct))
         }
     }
 }

@@ -95,6 +95,13 @@ public enum WireCaps {
     /// keystrokes). Peers without this bit fall back to legacy `VIEWER_LOG` or
     /// Host-only export (§12).
     public static let diagnosticsBundle: UInt32 = 1 << 27
+    /// GPU-native 8-bit 4:4:4 `YCoCg-R` `GSC4` video regions (`VideoCodec.gsc4 = 4`,
+    /// §3.7, §3.8, §4.6). A Host with an Apple-silicon Metal 3.1 GPU advertises it
+    /// for 8-bit SDR (`.sRGB8`, `.p3_8`) sessions; a Viewer advertises it when it
+    /// opts in and carries `GSCRegionDecoder`. Never negotiated on 10-bit or PQ HDR
+    /// sessions, which stay on 10-bit Hybrid AV1 or HEVC Main10; released peers omit
+    /// it and stay on AV1 / HEVC (§12).
+    public static let videoGSC4: UInt32 = 1 << 28
     /// The host lists its displays (DISPLAY_LIST) and shares the one the viewer picks
     /// (DISPLAY_SELECT), in session (§4.10). Bit 31 and types 0x60–0x62 are Duo Desktop's
     /// (github.com/Stratechery/duo-desktop), taken as they encode them so its app and this Host
@@ -105,7 +112,11 @@ public enum WireCaps {
     /// mock ids map onto the real bits (0x7F → HEVC bit, 0x7E → AV1 bit) so
     /// negotiation logic is testable without real codecs.
     public static func bit(forVideoCodec codec: UInt8) -> UInt32 {
-        codec == VideoCodec.av1 || codec == 0x7E ? videoAV1 : videoHEVC
+        switch codec {
+        case VideoCodec.av1, 0x7E: videoAV1
+        case VideoCodec.gsc4: videoGSC4
+        default: videoHEVC
+        }
     }
 
     /// The Viewer caps bits under which a Host may send `codec`: AV1 from
@@ -130,12 +141,17 @@ public enum VideoCodec {
     /// older releases; the same id for both (§4.6 has the pairings). The
     /// config record is the ISO `av1C` box.
     public static let av1: UInt8 = 3
+    /// Glass Act's GPU-native 8-bit 4:4:4 `YCoCg-R` screen video codec (`GSC4`,
+    /// `WireCaps.videoGSC4`, §3.7, §4.6). The config record is the 8-byte `gscC`
+    /// record (`"GSC4" | 1 | 8 | flags | 0`).
+    public static let gsc4: UInt8 = 4
 
     /// Human-readable name for status lines and logs.
     public static func name(_ codec: UInt8) -> String {
         switch codec {
         case hevc: "HEVC"
         case av1: "AV1"
+        case gsc4: "GSC4"
         default: "codec 0x\(String(codec, radix: 16))"
         }
     }

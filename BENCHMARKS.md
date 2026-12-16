@@ -207,8 +207,9 @@ the numbers and the reasoning.
 
 **Video**
 
-| idea | verdict | key number | entry |
+|idea | verdict | key number | entry |
 |---|---|---|---|
+| `GSC4` Stage 5A + 5B engine & wire integration (`WireCaps.videoGSC4 = 1 << 28`, `VideoCodec.gsc4 = 4`, 8-byte `gscC`, `dlopen` Metal linkage in `libglassact_rust.a`, iPadOS `#[cfg]`, `INV-6` region-capped `new_capped` + `catch_unwind` `GlassActGSCC`, `INV-7` 0-alloc Rust + 3-slot `16 KB` `bytesNoCopy` ring, `GSCRateController` + `GSCRegionEncoder` / `GSCRegionDecoder`, 10-bit exclusion & `canFormTandem` yield; apps untouched in PR 1) | integrated in package & `glassact-bench` (`feat/gsc4-video`, PR 1; Stage 5C zero-copy `IOSurface` Metal slot + Stage 5D app opt-in & `≥ 6 Mbit/s` `LinkRoomPolicy` routing next in PR 2) | M4 Pro 5K `replay` & `pace` (all `--golden` **byte-exact**): **200 Mbit/s LAN** `maps` **RGB PSNR `44.81 dB` (`+3.59 dB` vs Hybrid AV1 `41.22`, `+7.58 dB` vs VT HEVC `37.23`), S2 `77.33` (`+3.86` vs AV1 `73.47`, `+23.41` vs HEVC `53.92`)**, inter dec **`3.14 ms`** (`2.7×` faster than M4 Pro hardware VT AV1 `8.46 ms`); **5K 120 Hz LAN** `photos` single-region 4:4:4 `gsc4` beats 2-region 4:2:0 `hybrid-hevc` tandem: video **`2.83 vs 3.69 MB` (−23.3 %)**, enc **`10.4 / 16.1 vs 11.9 / 26.9 ms`** (p50/p95), Viewer video CPU **`857.9 vs 1,464.5 ms` (−41.4 %)**, zero seam (`--color hdr` auto-falls back to 10-bit PQ tandem); **5K `pace` (60 / 120 Hz)**: `scroll-win` **`56.3 / 82.7 fps`** (`21.5 / 24.5 KB/f`, −43..−51 % vs HEVC `58.3 / 59.3 fps`, `1.68–1.96 ms` CPU+rANS), `photos` **`53.0 / 74.7 fps`** (`55.3 / 61.3 KB/f`, −30..−64 % vs HEVC; 100 %-grain `movie` `18.0 fps` identifies fast-effort tier need); **thin-link crossover**: at `≤ 3 Mbit/s` 4:2:0 `hybrid` leads (`2M photos` 71 vs 7 f: `338 KB` vs `1.06 MB` 5K sync frame), at **`≥ 6 Mbit/s` (`LinkRoomPolicy.hasRoom`)** `gsc4` surges (`6M/14M photos` **150 / 253 f** vs HEVC 34 / 100, **g2g p50 `57 / 49 ms` < Hybrid `68 / 55 ms`**); faulted decode+reset **99/99** CPU-mirror bit-exact (`3/3` recovered) | [entry](#gsc4-stage-5a--5b-umbrella-integration-additive-wire-cap-rate-control-and-5k-lan--thin-link-ab-2026-12-16) |
 | GPU-native screen codec Metal GPU encoder & decoder (`rust/gpu-codec`, MSL 3.1, Phase 4: std-only Objective-C Metal runtime, 35-kernel worklist/indirect GPU encoder + GPU decoder, GPU-resident 7-slot `recon_dpb`/`src_bgr_dpb`, `16×8` TG-SRAM tiled `24 MB` SLC Key IBC & `9.8 KB` TG-SRAM tiled multi-ref hash, 8-worker parallel strip emission + 32-lane `FastRansEncoder` & single-lookup `packed_lut` `FastRansDecoder`) | gated prototype — **Phase 4 BD-rate 24/24 PASS & 5K speed 4/4 PASS vs `libaom` s9** (not linked into `rust/native`, apps, or wire formats; 100 % bit-exact GPU↔CPU parity across 3,200 f & byte-exact 5K determinism; CPU snapshot `4_997_210_425_736_076_547` untouched) | M4 Pro PCHIP BD-rate (`q=16,24,32,40`, `--metal --verify-cpu`, 0 CPU pixel diffs): **720p** PSNR-Y / S2 vs HEVC 4:2:0 · HEVC 4:4:4 · `libaom` s9: `typing-cc` **−14.1 / −35.2 / −16.6 %** (S2 **−16.1 / −22.0 / −21.4 %**), `scroll-win` **−35.8 / −42.0 / −14.0 %** (S2 **−36.5 / −29.3 / −18.3 %**; beats `metal-av1` **−3.3 / −7.2 %**), `photos` **−35.8 / −39.2 / −49.8 %** (S2 **−17.1 / −3.8 / −45.1 %**; beats `metal-av1` **−28.6 / −18.9 %**), `cursor-drag` **−13.2 / −34.2 / −14.6 %** (S2 **−12.3 / −19.0 / −21.3 %**); **5K** PSNR-Y / S2: `typing-cc` **−53.3 / −65.0 / −39.7 %** (S2 **−47.3 / −52.4 / −42.7 %**), `scroll-win` **−71.6 / −76.9 / −0.3 %** (S2 **−68.6 / −68.5 / −15.8 %**), `photos` **−68.8 / −73.1 / −8.8 %** (S2 **−61.0 / −62.6 / −5.0 %**), `cursor-drag` **−50.6 / −64.0 / −36.6 %** (S2 **−44.5 / −50.2 / −40.8 %**); standalone 5K `q=24 --metal --no-score` enc (**4/4 < `libaom` s9**): `typing-cc` **`4.41 ms/f` (`226.9 fps`**, inter `3.07 ms/f`; `< 5.77`), `cursor-drag` **`4.51 ms/f` (`221.6 fps`**, inter `3.23`; `< 5.89`), `scroll-win` **`6.24 ms/f` (`160.3 fps`**, inter `4.95`; `< 7.58`), `photos` **`12.81 ms/f` (`78.0 fps`**, inter `11.50`; `< 12.84`); Metal GPU dec: 5K **`2.24–5.49 ms/f` (`182–445 fps`**, inter `1.55–4.20 ms/f`), 720p **`0.33–1.05 ms/f` (`950–3,044 fps`**, inter `1,044–4,117 fps`) | [entry](#gpu-native-screen-codec-metal-gpu-encoder-and-decoder-phase-4-2026-12-16) |
 | Multi-SIMD `TG = 64/128` on `GSC4` Metal R-D compute kernels (`sb32_*`, `mb16_pass2b`, `b8_pass2b`, `p3a_*`, `p3b_*`) | rejected | 5K `photos` **15.35 → 21.14 ms/f**: cross-SIMD barriers, redundant DCT loads, and idle SIMDs in 16-lane CG/EOB phases; kept single-SIMD `TG = 32` | [entry](#gpu-native-screen-codec-metal-gpu-encoder-and-decoder-phase-4-2026-12-16) |
 | Recursive even-`k` DCT16/DCT32 butterflies in MSL | rejected | **+24 registers** spilled, keyframe `mb16` **30.5 → 34.2 ms**; kept compact `constant short` DCT matrix loops | [entry](#gpu-native-screen-codec-metal-gpu-encoder-and-decoder-phase-4-2026-12-16) |
@@ -466,6 +467,128 @@ answered; each result stays in the log.
 Newest first. Entries keep the names and numbers of their day: a later
 entry may supersede an earlier one, and the decisions table above says
 which.
+
+### `GSC4` Stage 5A + 5B: umbrella integration, additive wire cap, rate control, and 5K LAN / thin-link A/B (2026-12-16)
+
+Apple M4 Pro, Release `glassact-bench` (`feat/gsc4-video`, PR 1 of 2; serialized runs at idle
+`uptime` load averages `2.15–3.15`). Integrates Phase 4's `rust/gpu-codec` Metal 3.1 `GSC4`
+encoder and decoder into `libglassact_rust.a` (`rust/native`), `GlassActWire`
+(`WireCaps.videoGSC4 = 1 << 28`, `VideoCodec.gsc4 = 4`, 8-byte `gscC`), `GlassActGSCVideo`
+(`GSCRateController`, `GSCRegionEncoder`), `GlassActGSCDecode` (`GSCRegionDecoder`),
+`GlassActCore` (`HostEngine` / `ViewerEngine`), and `glassact-bench` (`replay --video gsc4 |
+gsc4-hybrid-hevc` and `pace --codec gsc4`), leaving shipping apps untouched until PR 2
+(Stages 5C + 5D) reviews these numbers.
+
+**1. Production hardening & invariants (`Stage 5A` + `Stage 5B`):**
+
+- **Zero static `Metal.framework` symbols in `libglassact_rust.a`:** `rust/gpu-codec/src/metal.rs`
+  resolves `MTLCreateSystemDefaultDevice` dynamically via `dlopen` + `dlsym` (`0` undefined
+  `_MTL*` symbols in fat-LTO `libglassact_rust.a`), keeping `HostNetworkService.xpc`
+  (`GlassActHostNetwork`) free of Metal linkage and enabling `metal` + `metal_decoder` on both
+  macOS 14.4+ and iPadOS 27+. Phase 3 CPU snapshot (`4_997_210_425_736_076_547`) and Phase 4 5K
+  `photos` bitstream digest (`0xee019cb1a2d4bb5e` = `7,016,135 B`) remain 100 % bit-identical.
+- **`INV-6` & `INV-7`:** `VIDEO_START` validates 8-byte `gscC` (`"GSC4" | 1 | 8 | flags | 0`) and
+  constructs region-capped `new_capped(enable_patch_cache, expected_w, expected_h)` sessions
+  that reject mismatched or `16384×16384` dimension-bombed headers before any DPB buffer
+  allocation, behind a `catch_unwind` C ABI (`GlassActGSCC`). Steady-state Rust encode/decode
+  performs `0` heap allocations (`CountingAlloc` in `rust/gpu-codec`), and `GSCRegionEncoder`
+  maintains a 3-slot `16,384 B` page-aligned input ring (`newBufferWithBytesNoCopy`) with flat
+  preallocated 64×64 change-history bitmaps (`0` pixel/bitmap allocations on `encodeQueue`;
+  `scroll-win` `--mode encode --count-allocs` unchanged at `64.36 MB` / `17.29 s`).
+- **10-bit exclusion & tandem yield:** `HostEngine` omits `WireCaps.videoGSC4` and
+  `VideoCodec.gsc4` when `colorMode.is10Bit` (`ViewerEngine.applyVideoStart` drops unsolicited
+  10-bit `GSC4` starts as defense in depth), and `HostEngine.canFormTandem` requires
+  `allowedVideoCodecs.first == VideoCodec.av1` so 2-region 4:2:0 HEVC+AV1 tandem yields to
+  single-region 4:4:4 `GSC4` on 8-bit SDR while automatically engaging 10-bit PQ HDR tandem on
+  `--video gsc4-hybrid-hevc --color hdr`.
+
+**2. 5K Real-Time Encoder Throughput (`glassact-bench pace`, 180 frames, `--pending 3 --timing`):**
+
+Note: single-encoder `PaceRun` runs single-threaded 5K `copyMemory` + `memcmp` (`6.6–9.1 ms/tick`
+harness overhead), whereas 2-encoder `TandemPaceRun` runs parallel 12-core `FusedDiffJob`
+(`1.8–1.9 ms/tick`).
+
+| Trace & Rate | `gsc4` (1-region 4:4:4) | `hybrid` (1-region AV1 4:2:0) | `hevc` (1-region VT 4:2:0) | `tandem` (2-region HEVC+AV1 4:2:0) |
+|---|---|---|---|---|
+| 5K `scroll-win` **60 Hz** | **`56.3 fps`** · `21.5 KB/f` · lat p50 **`16.8 ms`** (`q` 8.9, gpu `7.95` + cpu `1.96 ms`) | `58.3 fps` · `8.4 KB/f` · lat p50 `8.9 ms` (`qindex` 40.0, cpu `4.39 ms`) | `58.3 fps` · `37.5 KB/f` · lat p50 `35.0 ms` | — |
+| 5K `scroll-win` **120 Hz** | **`82.7 fps`** · **`24.5 KB/f`** (−51 % vs HEVC) · lat p50 **`16.2 ms`** (`q` 12.4, gpu `7.23` + cpu `1.68 ms`) | `107.3 fps` · `9.1 KB/f` · lat p50 `10.1 ms` | `59.3 fps` · `50.0 KB/f` · lat p50 `41.8 ms` | `115.3 fps` · `26.3 KB/f` · lat p50 `17.3 / 5.5 ms` |
+| 5K `photos` **60 Hz** | **`53.0 fps`** · **`55.3 KB/f`** (−30 % vs HEVC) · lat p50 **`17.9 ms`** (`q` 31.3, gpu `11.38` + cpu `2.34 ms`) | `56.7 fps` · `40.8 KB/f` · lat p50 `17.3 ms` (fast 131/169, cpu `4.78 ms`) | `54.0 fps` · `78.8 KB/f` · lat p50 `35.9 ms` | — |
+| 5K `photos` **120 Hz** | **`74.7 fps`** · **`61.3 KB/f`** (−64 % vs HEVC) · lat p50 **`24.0 ms`** (`q` 41.3, gpu `9.07` + cpu `2.22 ms`) | `80.0 fps` · `39.0 KB/f` · lat p50 `22.1 ms` (cpu `6.31 ms`) | `60.0 fps` · `172.0 KB/f` · lat p50 `41.8 ms` | `102.7 fps` · `59.7 KB/f` · lat p50 `17.3 / 11.2 ms` |
+| 5K `movie` **60 / 120 Hz** | `18.0 / 18.0 fps` · `132.8 / 146.8 KB/f` · lat p50 `154 / 162 ms` (gpu `49.6–50.2 ms`, 97.7 % changed32) | `58.0 / 58.0 fps` · `58.3 / 61.0 KB/f` · lat p50 `34.8 / 40.9 ms` (fast 100 %) | `51.7 / 58.0 fps` · `156.7 / 162.4 KB/f` · lat p50 `42.7 / 42.2 ms` | `— / 108.7 fps` · `111.6 KB/f` · lat p50 `20.8 / 18.0 ms` |
+
+- **Finding on full-frame film grain (`movie`):** on UI scrolling and photo swipes (`scroll-win`,
+  `photos`), global motion and screen tools keep `GSC4` GPU time at `7.2–11.4 ms/f` (`53–83 fps`,
+  `1.7–2.3 ms` Host CPU, `2×` lower latency and `30–64 %` fewer bytes than hardware HEVC). On
+  24 fps cinema film grain (`97.7 %` changed32 with zero global screen shift and zero exact RGB
+  patch hits), every `SB32` cascades through exhaustive `32→16→8` split R-D + 8-tap qpel + IBC +
+  palette (`~50 ms` GPU), whereas `HybridRegionEncoder` triggers `NewPictureEffort` (`fast = 100 %`)
+  to prune shapes/RDOQ/CDEF. Adding an analogous high-churn non-translational fast tier (or
+  routing sustained full-frame soft video) is a clear Stage 5D / follow-up lever.
+
+**3. 5K 200 Mbit/s LAN Full-Loop Quality, 120 Hz Single-Region vs Tandem, Gamut & Faults (`--golden`):**
+
+All runs settled `true`, canvas `byte-identical: true`:
+
+| Scenario (`200 Mbit/s`, 50 ms buf, `1–2 ms` RTT) | Codec | Video Bytes | Enc Latency (p50 / p95) | Inter Decode (mean / p50) | Viewer Video CPU | Luma PSNR / SSIM | **RGB PSNR (mean / p10)** | **SSIMULACRA2 (mean / p10)** |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| 5K `maps` 60 Hz (`200 f`, scored) | **`gsc4` (4:4:4)** | `1.28 MB` | `11.7 / 131.1 ms` | **`3.15 / 3.01 ms`** | — | **`50.94 dB` / `0.9955`** | **`44.81 / 44.28 dB`** | **`77.33 / 75.93`** |
+| 5K `maps` 60 Hz (`200 f`, scored) | `hybrid` (4:2:0) | `1.01 MB` | `8.6 / 116.2 ms` | `8.46 / 8.18 ms` (VT) | — | `50.26 dB` / `0.9942` | `41.22 / 41.22 dB` | `73.47 / 73.45` |
+| 5K `maps` 60 Hz (`200 f`, scored) | `vt` (4:2:0) | `0.91 MB` | `22.6 / 46.7 ms` | `8.21 / 8.18 ms` (VT) | — | `45.89 dB` / `0.9918` | `37.23 / 35.73 dB` | `53.92 / 42.03` |
+| 5K `photos` 60 Hz (`120 f`, scored) | **`gsc4` (4:4:4)** | **`4.92 MB`** | **`13.7 / 35.4 ms`** | **`4.52 / 3.89 ms`** | — | `39.97 dB` / `0.9766` | `33.75` / **`32.79 dB`** | `41.10 / 34.91` |
+| 5K `photos` 60 Hz (`120 f`, scored) | `hybrid` (4:2:0) | `3.40 MB` | `20.7 / 38.8 ms` | `8.26 / 8.22 ms` (VT) | — | `41.43 dB` / `0.9823` | `33.76 / 31.24 dB` | `49.10 / 36.53` |
+| 5K `photos` 60 Hz (`120 f`, scored) | `vt` (4:2:0) | `10.95 MB` | `36.3 / 60.6 ms` | `8.66 / 8.25 ms` (VT) | — | `42.78 dB` / `0.9858` | `35.01 / 30.89 dB` | `58.16 / 34.43` |
+| 5K `ide` 60 Hz (`947 f`, unscored) | **`gsc4` (4:4:4)** | `1.51 MB` (`q` 26,25 KF) | **`7.8 / 13.1 ms`** | **`3.15 / 2.86 ms`** | **`620.6 ms`** | — | — | — |
+| 5K `ide` 60 Hz (`947 f`, unscored) | `hybrid` (4:2:0) | `0.83 MB` | `12.5 / 22.6 ms` | `8.23 / 8.16 ms` (VT) | `991.4 ms` | — | — | — |
+| 5K `photos` **120 Hz** (`120 f`, `srgb`) | **`gsc4` (1-reg 4:4:4)** | **`2.83 MB`** | **`10.8 / 16.7 ms`** | **`3.68 / 3.40 ms`** | **`884.4 ms`** | — | — | — |
+| 5K `photos` **120 Hz** (`120 f`, `p3`) | **`gsc4` (1-reg 4:4:4)** | **`2.83 MB`** | **`10.4 / 16.1 ms`** | **`3.69 / 3.43 ms`** | **`857.9 ms`** | — | — | — |
+| 5K `photos` **120 Hz** (`120 f`, `srgb`) | `hybrid-hevc` (2-reg tandem) | `3.69 MB` (`213 f`) | `11.9 / 26.9 ms` | `5.08 ms` × 2 = `10.16 ms` | `1,464.5 ms` | — | — | — |
+| 5K `photos` **120 Hz** (`120 f`, `srgb`) | `hybrid` (1-reg 4:2:0) | `1.51 MB` | `18.5 / 35.0 ms` | `8.21 / 8.16 ms` (VT) | `1,344.3 ms` | — | — | — |
+| 5K `photos` **120 Hz** (`120 f`, `srgb`) | `vt` (1-reg 4:2:0) | `7.90 MB` | `22.5 / 22.7 ms` | `8.27 / 8.15 ms` (VT) | `1,340.9 ms` | — | — | — |
+| 5K `photos` **120 Hz** (`120 f`, `hdr`) | `gsc4-hybrid-hevc` (auto 10b) | `2.12 MB` (`213 f` tandem) | `10.9 / 25.4 ms` | `3.07 ms` × 2 (VT P010) | `1,081.9 ms` | — | — | — |
+
+- **4:4:4 colored UI edge quality:** on `maps`, reversible `YCoCg-R` 4:4:4 beats 4:2:0 `hybrid`
+  (even at `qindex = 40`) by **`+3.59 dB` RGB PSNR** and **`+3.86` SSIMULACRA2**, and beats 4:2:0
+  `vt` HEVC by **`+7.58 dB` RGB PSNR** and **`+23.41` SSIMULACRA2**.
+- **2.1–2.9× faster decode than M4 Pro hardware VideoToolbox AV1/HEVC** (even before Stage 5C
+  eliminates the `59 MB` `ViewerEngine.overlay` CPU blit!): `GSCRegionDecoder` runs `2.86–3.89 ms`
+  p50 inter decode on `Apple7+` GPUs (including M1/M2 Macs and A14+/M1/M2 iPads that lack hardware
+  AV1 decode!), vs `8.15–8.25 ms` p50 on M4 Pro VideoToolbox.
+- **Faulted goldens & bit-exact recovery:**
+  - `scroll-win` standard faulted golden (`5 %` drop / `1 %` dup / `10 %` reorder / `20–80 ms`
+    jitter, `120 f`): `--decoder metal` (`2.99 ms` inter, `105` metal frames) and `--decoder cpu`
+    (`11.97 ms` inter = `83.5 fps` pure CPU fallback, `0` metal frames) produce **100 % identical**
+    wire packet/byte counts (`4,856` datagrams, `5.76 MB`, `105` video frames = `1.16 MB`) and
+    both settle byte-exact.
+  - `photos` `--fault-decode 15,40 --fault-reset 25 --check-pictures --golden`: `3/3` faults
+    recovered (`p50 85 ms` virtual, `[1, 0, 1]` dropped), **`99 / 99` shown Metal GPU frames
+    bit-identical (`0` mismatches)** to the shadow CPU decoder mirror, settled byte-exact.
+
+**4. 5K Thin-Link Matrix (`2 / 3 / 6 / 14 Mbit/s`, `300 f`, `500 ms` buffer, `30–40 ms` RTT, `--golden`):**
+
+All `36` runs (`3` traces × `4` link rates × `3` codecs) settled byte-exact:
+
+| Trace | Link | `gsc4` (4:4:4): Frames · Video B (Sync B) · g2g p50/p95 · Enc p50 · Dec | `hybrid` (AV1 4:2:0): Frames · Video B (Sync B) · g2g p50/p95 · Enc p50 · Dec | `vt` (HEVC 4:2:0): Frames · Video B (Sync B) · g2g p50/p95 · Enc p50 · Dec |
+|---|---:|---|---|---|
+| `scroll-win` | **2 Mbit/s** | `137 f` (`4.6×` HEVC) · `1.89 MB` (`1009 KB`) · **`42 / 298 ms`** · `7.4 ms` · `3.16 ms` | **`192 f`** · `1.29 MB` (`545 KB`) · `46 / 353 ms` · `12.3 ms` · `8.23 ms` | `30 f` · `2.00 MB` (`495 KB`) · `421 / 1059 ms` · `44.5 ms` · `8.38 ms` |
+| `scroll-win` | **3 Mbit/s** | `187 f` (`1.8×` HEVC) · `2.08 MB` (`1009 KB`) · **`44 / 336 ms`** · `7.6 ms` · `3.12 ms` | **`243 f`** · `1.51 MB` (`628 KB`) · `45 / 592 ms` · `11.9 ms` · `8.24 ms` | `105 f` · `3.00 MB` (`495 KB`) · `240 / 661 ms` · `36.2 ms` · `8.28 ms` |
+| `scroll-win` | **6 Mbit/s** | **`231 f`** (`1.6×` HEVC) · `3.34 MB` (`1.42 MB`) · `45 / 412 ms` · **`8.6 ms`** · **`3.08 ms`** | **`258 f`** · `2.30 MB` (`857 KB`) · `42 / 443 ms` · `12.0 ms` · `8.17 ms` | `143 f` · `3.71 MB` (`490 KB`) · `83 / 336 ms` · `36.3 ms` · `8.29 ms` |
+| `scroll-win` | **14 Mbit/s** | **`252 f`** · `4.42 MB` (`1.99 MB`) · `39 / 364 ms` · **`9.0 ms`** · **`3.19 ms`** | `265 f` · `2.41 MB` (`857 KB`) · `37 / 115 ms` · `12.6 ms` · `8.22 ms` | `265 f` · `7.48 MB` (`542 KB`) · `53 / 196 ms` · `38.9 ms` · `8.49 ms` |
+| `photos` | **2 Mbit/s** | `7 f` · `3.47 MB` (`1.06 MB`) · `2357 / 4473 ms` · `82.0 ms` · `31.6 ms` | **`71 f`** · `2.94 MB` (`338 KB`) · **`186 / 1020 ms`** · `20.1 ms` · `8.36 ms` | `14 f` · `3.69 MB` (`303 KB`) · `1580 / 2006 ms` · `43.9 ms` · `9.07 ms` |
+| `photos` | **3 Mbit/s** | `19 f` · `4.30 MB` (`1.06 MB`) · `696 / 2994 ms` · `43.4 ms` · `17.8 ms` | **`146 f`** · `3.53 MB` (`338 KB`) · **`81 / 721 ms`** · `20.3 ms` · `8.31 ms` | `18 f` · `3.96 MB` (`303 KB`) · `828 / 1414 ms` · `48.0 ms` · `8.96 ms` |
+| `photos` | **6 Mbit/s** | **`150 f`** (`4.4×` HEVC) · `6.66 MB` (`1.06 MB`) · **`57 / 423 ms`** · **`11.5 ms`** · **`5.36 ms`** | **`204 f`** · `6.32 MB` (`338 KB`) · `68 / 425 ms` · `20.4 ms` · `8.30 ms` | `34 f` · `7.72 MB` (`303 KB`) · `448 / 1005 ms` · `47.9 ms` · `9.10 ms` |
+| `photos` | **14 Mbit/s** | **`253 f`** (`2.5×` HEVC) · `11.78 MB` (`1.06 MB`) · **`49 / 251 ms`** · **`12.8 ms`** · **`5.01 ms`** | **`266 f`** · `11.43 MB` (`338 KB`) · `55 / 196 ms` · `21.3 ms` · `8.23 ms` | `100 f` · `18.16 MB` (`303 KB`) · `153 / 452 ms` · `36.3 ms` · `9.06 ms` |
+| `cursor-drag` | **2 Mbit/s** | `20 f` · `1.47 MB` (`1.46 MB`) · `308 / 2274 ms` · **`4.9 ms`** · **`3.16 ms`** | **`184 f`** · `847 KB` (`662 KB`) · **`38 / 317 ms`** · `8.3 ms` · `8.22 ms` | `111 f` · `2.00 MB` (`719 KB`) · `49 / 767 ms` · `36.4 ms` · `8.27 ms` |
+| `cursor-drag` | **3 Mbit/s** | `130 f` · `1.63 MB` (`1.46 MB`) · **`37 / 251 ms`** · **`5.3 ms`** · **`3.02 ms`** | **`202 f`** · `1.01 MB` (`798 KB`) · `37 / 287 ms` · `8.1 ms` · `8.23 ms` | `141 f` · `2.04 MB` (`718 KB`) · `44 / 670 ms` · `36.3 ms` · `8.21 ms` |
+| `cursor-drag` | **6 Mbit/s** | **`213 f`** · `1.77 MB` (`1.46 MB`) · `37 / 423 ms` · **`5.3 ms`** · **`2.89 ms`** | **`216 f`** · `1.26 MB` (`1.05 MB`) · `36 / 331 ms` · `7.8 ms` · `8.22 ms` | `211 f` · `2.49 MB` (`749 KB`) · `40 / 339 ms` · `36.4 ms` · `8.27 ms` |
+| `cursor-drag` | **14 Mbit/s** | **`214 f`** · `2.30 MB` (`1.67 MB`) · `36 / 114 ms` · **`5.2 ms`** · **`2.93 ms`** | **`214 f`** · `1.46 MB` (`1.27 MB`) · `35 / 48 ms` · `7.8 ms` · `8.21 ms` | `212 f` · `2.86 MB` (`808 KB`) · `37 / 139 ms` · `36.4 ms` · `8.27 ms` |
+
+- **Empirical link-routing rule for PR 2 (`Stage 5D`):** at `≤ 3 Mbit/s`, 5K 4:4:4 static-rANS
+  sync frames (`504 KB–1.06 MB` at `q = 42` vs `221–338 KB` for 4:2:0 Hybrid AV1) consume too much
+  of a 2–3 Mbit/s bottleneck's 500 ms buffer, so thin WAN links (`!LinkRoomPolicy.hasRoom`,
+  `< 6 Mbit/s`) should start on 4:2:0 `HybridRegionEncoder` and upgrade in place via
+  `upgradeRegionCodec` to 4:4:4 `GSC4` once `LinkRoomPolicy.hasRoom` proves `≥ 6 Mbit/s` (where
+  `GSC4` delivers `150–253` frames on `photos` at lower p50 glass-to-glass delay than both AV1 and
+  HEVC, `2.1–2.9×` faster GPU decode, and full 4:4:4 chroma).
 
 ### GPU-native screen codec Metal GPU encoder and decoder: Phase 4 (2026-12-16)
 

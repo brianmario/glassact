@@ -1,0 +1,820 @@
+import Darwin
+public import Foundation
+public import GlassActCore
+import GlassActGSCC
+import GlassActSync
+public import GlassActWire
+
+/// Video regions (§4.6): GPU-native 8-bit 4:4:4 `YCoCg-R` `GSC4` encoder (`rust/gpu-codec`,
+/// `MetalEncoderSession`) with leaky-bucket per-superblock bitrate targeting (`GSCRateController`).
+///
+/// - **Color & Bit Depth**: reversible `YCoCg-R` adaptive `0` / `4:2:0` / `4:4:4` for 8-bit SDR
+///   (`.sRGB8` and `.p3_8` Display P3). Refuses 10-bit modes (`colorMode.is10Bit`), which stay on
+///   10-bit Hybrid AV1 or HEVC Main10.
+/// - **Zero-copy GPU ingest & `INV-7`**: maintains a 3-slot `16_384`-byte page-aligned input ring
+///   buffer (matching `maxPendingFrames = 3`) with pre-allocated flat 64×64 change-history bitmaps
+///   so steady-state `encode` performs incremental changed-superblock copies on `callbackQueue`
+///   with zero heap allocations and binds zero-copy via `MTLDevice.newBufferWithBytesNoCopy` on the
+///   dedicated `.userInteractive` worker queue.
+/// - **Lifecycle & unified memory**: `prepare(done:)` warms the 35 Metal compute pipelines
+///   asynchronously into `rust/gpu-codec`'s process-wide `SharedEncoderPipelines` cache (`start`
+///   also lazily compiles for tests and `glassact-bench`). `stop()` frees `GGSCMetalEncoder` and
+///   its 5K DPB `MTLBuffer`s (`~1.48 GB`) immediately on the worker queue; cached pipelines keep
+///   subsequent region starts under `0.2 ms`.
+public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
+    /// Per-frame telemetry emitted on `onWritten` (for `glassact-bench pace --codec gsc4 --timing`).
+    public struct FrameStats: Sendable, Equatable {
+        public var isKey: Bool
+        public var qUsed: Int
+        public var sb32Changed: Int
+        public var sb32Total: Int
+        public var bytes: Int
+        public var gpuExecSeconds: Double
+        public var encodeSeconds: Double
+        public var wallSeconds: Double
+
+        public init(isKey: Bool, qUsed: Int, sb32Changed: Int, sb32Total: Int, bytes: Int,
+                    gpuExecSeconds: Double, encodeSeconds: Double, wallSeconds: Double) {
+            self.isKey = isKey
+            self.qUsed = qUsed
+            self.sb32Changed = sb32Changed
+            self.sb32Total = sb32Total
+            self.bytes = bytes
+            self.gpuExecSeconds = gpuExecSeconds
+            self.encodeSeconds = encodeSeconds
+            self.wallSeconds = wallSeconds
+        }
+    }
+
+    /// True on Apple-silicon Macs with an `Apple7+` Metal 3.1 GPU.
+    public static var isAvailable: Bool {
+        ggsc_has_capable_gpu() != 0
+    }
+
+    /// `MTLDevice.recommendedMaxWorkingSetSize` in bytes on the default `Apple7+` GPU, or `0`.
+    public static var recommendedMaxWorkingSetSize: UInt64 {
+        ggsc_metal_recommended_max_working_set_size()
+    }
+
+    /// Capable Metal GPU device name, if available.
+    public static var gpuDeviceName: String? {
+        var buf = [CChar](repeating: 0, count: 128)
+        let len = buf.withUnsafeMutableBufferPointer { ptr in
+            ggsc_copy_gpu_device_name(ptr.baseAddress, ptr.count)
+        }
+        guard len > 0 else { return nil }
+        let bytes = buf.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }
+        return String(decoding: bytes, as: UTF8.self)
+    }
+
+    /// Conservative unified-memory footprint estimate (DPB + pools + hash tables + 3-slot input ring).
+    public static func estimatedWorkingSetBytes(width: Int, height: Int) -> UInt64 {
+        guard width > 0, height > 0 else { return 0 }
+        let (pixels, ov1) = UInt64(width).multipliedReportingOverflow(by: UInt64(height))
+        if ov1 { return UInt64.max }
+        let (perPx, ov2) = pixels.multipliedReportingOverflow(by: 116)
+        if ov2 { return UInt64.max }
+        let (total, ov3) = perPx.addingReportingOverflow(64 << 20)
+        return ov3 ? UInt64.max : total
+    }
+
+    /// Returns `true` when `(width, height)` fits safely within half of `maxWorkingSetBytes`.
+    public static func fitsWorkingSet(
+        width: Int,
+        height: Int,
+        maxWorkingSetBytes: UInt64 = GSCRegionEncoder.recommendedMaxWorkingSetSize
+    ) -> Bool {
+        guard width > 0, height > 0, width <= 16_384, height <= 16_384,
+              maxWorkingSetBytes > 0
+        else { return false }
+        return estimatedWorkingSetBytes(width: width, height: height) <= maxWorkingSetBytes / 2
+    }
+
+    /// Compiles and caches the 35 `GSC4` Metal encoder pipelines asynchronously on `.userInitiated` QoS.
+    public static func prepare(done: (@Sendable (_ ready: Bool) -> Void)? = nil) {
+        guard isAvailable else {
+            done?(false)
+            return
+        }
+        guard preparation.begin(done) else { return }
+        DispatchQueue.global(qos: .userInitiated).async {
+            var secs = 0.0
+            let ok = ggsc_metal_encoder_warmup(&secs) != 0
+            let summary = ok ? String(format: "%@, %.2f s", gpuDeviceName ?? "Apple GPU", secs) : nil
+            preparation.end(ready: ok, summary: summary)
+        }
+    }
+
+    /// True once the process-wide Metal encoder pipelines have compiled (`prepare()` or lazy `start`).
+    public static var isReady: Bool {
+        preparation.isReady || ggsc_metal_encoder_is_ready() != 0
+    }
+
+    /// Short GPU/compile summary once `isReady`.
+    public static var readinessSummary: String? {
+        preparation.summary
+    }
+
+    /// Build an 8-byte `gscC` `VIDEO_START` configuration record.
+    public static func makeConfig(enablePatchCache: Bool = true) -> [UInt8] {
+        var cfg = [UInt8](repeating: 0, count: Int(GGSC_CONFIG_LEN))
+        let written = cfg.withUnsafeMutableBufferPointer { ptr in
+            ggsc_encode_config(enablePatchCache ? 1 : 0, ptr.baseAddress, ptr.count)
+        }
+        return written == Int(GGSC_CONFIG_LEN) ? cfg : []
+    }
+
+    public var codecID: UInt8 { VideoCodec.gsc4 }
+    public var maxPendingFrames: Int { 3 }
+
+    // MARK: - Rate & Bench Configuration
+
+    public var targetPercent: Int?
+    public var smoothTargetPercent = 60
+    public var smoothQuantizerCeiling = 48
+    public static let lowLinkTargetPercent = 40
+    public static let highLinkTargetPercent = 70
+    public static let lowLinkCapBps = 3_500_000
+    public static let highLinkCapBps = 10_000_000
+
+    /// Optional explicit quantizer ceiling (`1...63`); `nil` maps `maxFrameQP` via `AV1Rate.quantizer`.
+    public var quantizerCeiling: Int?
+    public var keyBudgetUS: UInt64?
+    public var keyLinkUS: UInt64?
+    public var minQ: Int?
+    public var useKeyComplexity = true
+    /// Fixed quantizer override (`1...63`) for `glassact-bench` (`--gsc-q`), bypassing rate control.
+    public var fixedQ: Int?
+    public var enablePatchCache = true
+    /// Optional per-frame telemetry hook invoked on the encoder worker queue.
+    public var onWritten: (@Sendable (FrameStats) -> Void)?
+
+    private static let pageAlignment = 16_384
+    private static let ringSlotCount = 3
+    private static let maxChangeHistory = 8
+    private static let preparation = Preparation()
+
+    private let callbackQueue: DispatchQueue
+    private let workerQueue = DispatchQueue(label: "glassact.gsc4.encode", qos: .userInteractive)
+
+    // Confined to `callbackQueue`:
+    private var colorMode: ColorMode = .sRGB8
+    private var targetFrameRate = 60
+    private var width = 0
+    private var height = 0
+    private var sbCols = 0
+    private var sbRows = 0
+    private var sbCount = 0
+    private var onFrame: (([UInt8], Bool, [UInt8]?) -> Void)?
+    private var token = 0
+    private var streamContext: StreamContext?
+    private var changesBroken = false
+    private var nextFrameID: UInt64 = 0
+    private var lastSubmittedID: UInt64 = 0
+    private var historyEntries = [(id: UInt64, fromID: UInt64)](repeating: (0, 0), count: GSCRegionEncoder.maxChangeHistory)
+    private var historyHead = 0
+    private var historyCount = 0
+    private var historyBits: UnsafeMutablePointer<UInt8>?
+    private var unionScratch: UnsafeMutablePointer<UInt8>?
+
+    private var baseBitrate = 20_000_000
+    private var qualityLevel = 0
+    private var bitrateCap: Int?
+    private var maxFrameQP = VTHEVCRegionEncoder.defaultMaxFrameQP
+    private var smoothMotion = false
+    private var preferSharpness = false
+
+    // Shared between `callbackQueue` and `workerQueue` under `rateLock`:
+    private let rateLock = NSLock()
+    private var rate = GSCRateController(bitsPerSecond: 8_000_000)
+    private var configSent = false
+    private var lastEstimatedCoded64 = 1
+
+    public init(callbackQueue: DispatchQueue) {
+        self.callbackQueue = callbackQueue
+    }
+
+    deinit {
+        freeChangeHistory()
+        if let ctx = streamContext {
+            ctx.cancelled.store(true, ordering: .relaxed)
+            streamContext = nil
+            workerQueue.async { ctx.close() }
+        }
+    }
+
+    public func setColorMode(_ mode: ColorMode) {
+        colorMode = mode
+    }
+
+    public func setTargetFrameRate(_ hz: Int) {
+        targetFrameRate = hz
+    }
+
+    public func start(width: Int, height: Int,
+                      onFrame: @escaping ([UInt8], Bool, [UInt8]?) -> Void) -> Bool {
+        stop()
+        guard Self.isAvailable, !colorMode.is10Bit,
+              Self.fitsWorkingSet(width: width, height: height)
+        else { return false }
+
+        let initialQ = UInt8(clamping: fixedQ ?? GSCRateController.referenceQ)
+        guard let rawEnc = ggsc_metal_encoder_new(
+            initialQ,
+            enablePatchCache ? 1 : 0,
+            UInt32(width),
+            UInt32(height)
+        ) else {
+            return false
+        }
+
+        if !Self.preparation.isReady {
+            Self.preparation.noteLazyReady(summary: Self.gpuDeviceName ?? "Apple GPU")
+        }
+
+        token &+= 1
+        let currentToken = token
+        guard let ctx = StreamContext(
+            encoder: rawEnc,
+            token: currentToken,
+            width: width,
+            height: height,
+            enablePatchCache: enablePatchCache
+        ) else {
+            ggsc_metal_encoder_free(rawEnc)
+            return false
+        }
+
+        self.width = width
+        self.height = height
+        sbCols = (width + 63) / 64
+        sbRows = (height + 63) / 64
+        sbCount = sbCols * sbRows
+        allocateChangeHistory(sbCount: sbCount)
+
+        self.onFrame = onFrame
+        self.streamContext = ctx
+        changesBroken = false
+        nextFrameID = 0
+        lastSubmittedID = 0
+
+        baseBitrate = AV1Rate.baseBitrate(width: width, height: height)
+        applyRate()
+        let defaultEst = max(1, sbCount / 4)
+        rateLock.withLock {
+            rate.restart()
+            configSent = false
+            lastEstimatedCoded64 = defaultEst
+        }
+        return true
+    }
+
+    public func encode(bgra: UnsafeRawBufferPointer, forceSync: Bool, timeUS: UInt64) {
+        encode(bgra: bgra, forceSync: forceSync, timeUS: timeUS, changed: nil)
+    }
+
+    public func encode(bgra: UnsafeRawBufferPointer, forceSync: Bool, timeUS: UInt64,
+                       changed: UnsafeBufferPointer<UInt8>?) {
+        guard let ctx = streamContext, onFrame != nil else { return }
+        let frameBytes = ctx.frameByteCount
+        guard bgra.count >= frameBytes, let srcBase = bgra.baseAddress else {
+            changesBroken = true
+            deliverNothing(token: ctx.token)
+            return
+        }
+
+        let validChanged: UnsafeBufferPointer<UInt8>? =
+            (!changesBroken && changed != nil && changed!.count == sbCount) ? changed : nil
+        changesBroken = true
+
+        let codedFromMap: Int? = validChanged.map { map in
+            var c = 0
+            for i in 0..<sbCount where map[i] != 0 { c &+= 1 }
+            return c
+        }
+
+        let slotLease = ctx.acquireSlot()
+        nextFrameID &+= 1
+        let newID = nextFrameID
+
+        if !slotLease.isOverflow,
+           slotLease.heldFrameID != 0,
+           lastSubmittedID != 0,
+           let map = validChanged,
+           let union = buildChangeUnion(targetHeldID: slotLease.heldFrameID, currentMap: map) {
+            copyIncrementalBGRA(src: srcBase, dst: slotLease.ptr, union: union, changedCount: union.changedCount)
+        } else {
+            memcpy(slotLease.ptr, srcBase, frameBytes)
+        }
+
+        if let map = validChanged, lastSubmittedID != 0 {
+            pushChangeHistory(id: newID, fromID: lastSubmittedID, map: map)
+        } else {
+            clearChangeHistory()
+        }
+        lastSubmittedID = newID
+        changesBroken = false
+        ctx.noteSlotFilled(slotLease, frameID: newID)
+
+        let submitNS = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+        let sbTotal64 = sbCount
+        let callbackQueue = self.callbackQueue
+
+        workerQueue.async { [weak self] in
+            if ctx.cancelled.load(ordering: .relaxed) {
+                ctx.releaseSlot(slotLease, valid: false)
+                return
+            }
+
+            let forceKey = forceSync || ctx.streamNeedsKey
+            let qChosen: Int
+            let hadChangedMap: Bool
+            if let self {
+                if let fixed = self.fixedQ {
+                    qChosen = max(GSCRateController.hardMinQ, min(GSCRateController.hardMaxQ, fixed))
+                    hadChangedMap = true
+                } else {
+                    let rawBuf = UnsafeRawBufferPointer(start: slotLease.ptr, count: ctx.frameByteCount)
+                    let complexity: Double? = (forceKey && self.useKeyComplexity)
+                        ? GSCRateController.bgraKeyComplexity(rawBuf, width: ctx.width, height: ctx.height)
+                        : nil
+                    (qChosen, hadChangedMap) = self.rateLock.withLock {
+                        let coded64: Int
+                        let hasMap: Bool
+                        if forceKey {
+                            coded64 = sbTotal64
+                            hasMap = true
+                        } else if let c = codedFromMap {
+                            coded64 = c
+                            hasMap = true
+                        } else {
+                            coded64 = self.lastEstimatedCoded64
+                            hasMap = false
+                        }
+                        let q = self.rate.decide(key: forceKey, coded: coded64, timeUS: timeUS, complexity: complexity)
+                        return (q, hasMap)
+                    }
+                }
+            } else {
+                ctx.releaseSlot(slotLease, valid: false)
+                return
+            }
+
+            ggsc_metal_encoder_set_q(ctx.encoder, UInt8(clamping: qChosen))
+
+            var outPtr: UnsafePointer<UInt8>?
+            var outLen = 0
+            var info = GGSCEncodeInfo()
+            let rc = ggsc_metal_encoder_encode_bgra(
+                ctx.encoder,
+                slotLease.ptr.assumingMemoryBound(to: UInt8.self),
+                ctx.slotByteCount,
+                ctx.width * 4,
+                UInt32(ctx.width),
+                UInt32(ctx.height),
+                forceKey ? 1 : 0,
+                &outPtr,
+                &outLen,
+                &info
+            )
+            ctx.releaseSlot(slotLease, valid: true)
+
+            guard rc != 0, let validOut = outPtr, outLen > 0 else {
+                ctx.streamNeedsKey = true
+                if let self {
+                    self.rateLock.withLock {
+                        if self.fixedQ == nil { self.rate.failed() }
+                    }
+                    let tok = ctx.token
+                    callbackQueue.async { [weak self] in
+                        self?.deliver([], sync: false, config: nil, token: tok)
+                    }
+                }
+                return
+            }
+
+            ctx.streamNeedsKey = false
+            let payload = [UInt8](UnsafeBufferPointer(start: validOut, count: outLen))
+            let isKey = info.is_key != 0
+            let nowNS = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+            let wallSeconds = nowNS >= submitNS ? Double(nowNS - submitNS) / 1e9 : 0
+
+            guard let self else { return }
+            let actualCoded64 = info.sb_total > 0
+                ? (Int(info.sb_changed) * sbTotal64 + Int(info.sb_total) - 1) / Int(info.sb_total)
+                : sbTotal64
+
+            let config: [UInt8]? = self.rateLock.withLock {
+                if !isKey {
+                    self.lastEstimatedCoded64 = actualCoded64
+                }
+                if self.fixedQ == nil {
+                    self.rate.wrote(bytes: outLen, actualCoded: hadChangedMap ? nil : actualCoded64)
+                }
+                guard !self.configSent, isKey else { return nil }
+                let cfg = Self.makeConfig(enablePatchCache: ctx.enablePatchCache)
+                guard !cfg.isEmpty else { return nil }
+                self.configSent = true
+                return cfg
+            }
+
+            if let hook = self.onWritten {
+                hook(FrameStats(
+                    isKey: isKey,
+                    qUsed: Int(info.q_used),
+                    sb32Changed: Int(info.sb_changed),
+                    sb32Total: Int(info.sb_total),
+                    bytes: outLen,
+                    gpuExecSeconds: info.gpu_exec_s,
+                    encodeSeconds: info.total_s,
+                    wallSeconds: wallSeconds
+                ))
+            }
+
+            let tok = ctx.token
+            callbackQueue.async { [weak self] in
+                self?.deliver(payload, sync: isKey, config: config, token: tok)
+            }
+        }
+    }
+
+    public func setQualityLevel(_ level: Int) {
+        guard level != qualityLevel else { return }
+        qualityLevel = level
+        applyRate()
+    }
+
+    public func setBitrateCap(_ bitsPerSecond: Int?) {
+        bitrateCap = bitsPerSecond
+        applyRate()
+    }
+
+    public func setMaxFrameQP(_ qp: Int?) {
+        maxFrameQP = qp ?? VTHEVCRegionEncoder.defaultMaxFrameQP
+        applyRate()
+    }
+
+    public func setSmoothMotion(_ on: Bool) {
+        smoothMotion = on
+        applyRate()
+    }
+
+    public func setPreferSharpness(_ on: Bool) {
+        preferSharpness = on
+        applyRate()
+    }
+
+    public func stop() {
+        onFrame = nil
+        freeChangeHistory()
+        guard let ctx = streamContext else { return }
+        streamContext = nil
+        ctx.cancelled.store(true, ordering: .relaxed)
+        workerQueue.async {
+            ctx.close()
+        }
+    }
+
+    // MARK: - Rate Control Wiring
+
+    public static func adaptiveTargetPercent(forCap bitrateCap: Int?) -> Int {
+        guard let cap = bitrateCap else { return highLinkTargetPercent }
+        if cap <= lowLinkCapBps { return lowLinkTargetPercent }
+        if cap >= highLinkCapBps { return highLinkTargetPercent }
+        let span = highLinkCapBps - lowLinkCapBps
+        let delta = highLinkTargetPercent - lowLinkTargetPercent
+        return lowLinkTargetPercent + (cap - lowLinkCapBps) * delta / span
+    }
+
+    public var effectiveTargetPercent: Int {
+        if smoothMotion { return smoothTargetPercent }
+        if let fixed = targetPercent { return fixed }
+        return Self.adaptiveTargetPercent(forCap: bitrateCap)
+    }
+
+    public var aimedBitrate: Int {
+        AV1Rate.target(base: baseBitrate, level: qualityLevel, cap: bitrateCap)
+            * effectiveTargetPercent / 100
+    }
+
+    /// Active quantizer ceiling (`1...63`), mapping `maxFrameQP` (`34 -> 42`, sharp `28 -> 35`) or
+    /// `smoothQuantizerCeiling` (`48`) identically to `HybridRegionEncoder`.
+    public var maxQ: Int {
+        let raw = quantizerCeiling ?? (smoothMotion
+            ? smoothQuantizerCeiling
+            : AV1Rate.quantizer(forFrameQP: maxFrameQP))
+        return max(GSCRateController.hardMinQ, min(GSCRateController.hardMaxQ, raw))
+    }
+
+    public var rateState: GSCRateController {
+        rateLock.withLock { rate }
+    }
+
+    private func applyRate() {
+        let bits = aimedBitrate
+        let cap = bitrateCap
+        let ceiling = maxQ
+        let floor = minQ
+        let keyB = keyBudgetUS
+        let keyL = keyLinkUS
+        let useComp = useKeyComplexity
+        rateLock.withLock {
+            rate.bitsPerSecond = bits
+            rate.linkBitsPerSecond = cap
+            rate.maxQ = ceiling
+            if let floor { rate.minQ = floor }
+            if let keyB { rate.keyBudgetUS = keyB }
+            if let keyL { rate.keyLinkUS = keyL }
+            rate.useKeyComplexity = useComp
+        }
+    }
+
+    private func deliverNothing(token: Int) {
+        callbackQueue.async { [weak self] in
+            self?.deliver([], sync: false, config: nil, token: token)
+        }
+    }
+
+    private func deliver(_ data: [UInt8], sync: Bool, config: [UInt8]?, token: Int) {
+        guard token == self.token, let onFrame else { return }
+        onFrame(data, sync, config)
+    }
+
+    // MARK: - Zero-allocation Change History & Incremental BGRA Copy
+
+    private func allocateChangeHistory(sbCount: Int) {
+        freeChangeHistory()
+        guard sbCount > 0 else { return }
+        let histBytes = Self.maxChangeHistory * sbCount
+        let hb = UnsafeMutablePointer<UInt8>.allocate(capacity: histBytes)
+        hb.initialize(repeating: 0, count: histBytes)
+        let us = UnsafeMutablePointer<UInt8>.allocate(capacity: sbCount)
+        us.initialize(repeating: 0, count: sbCount)
+        historyBits = hb
+        unionScratch = us
+        clearChangeHistory()
+    }
+
+    private func freeChangeHistory() {
+        historyBits?.deallocate()
+        historyBits = nil
+        unionScratch?.deallocate()
+        unionScratch = nil
+        clearChangeHistory()
+    }
+
+    private func clearChangeHistory() {
+        historyHead = 0
+        historyCount = 0
+    }
+
+    private func pushChangeHistory(id: UInt64, fromID: UInt64, map: UnsafeBufferPointer<UInt8>) {
+        guard let hb = historyBits, let base = map.baseAddress, sbCount > 0 else { return }
+        let slot: Int
+        if historyCount < Self.maxChangeHistory {
+            slot = (historyHead + historyCount) % Self.maxChangeHistory
+            historyCount += 1
+        } else {
+            slot = historyHead
+            historyHead = (historyHead + 1) % Self.maxChangeHistory
+        }
+        historyEntries[slot] = (id: id, fromID: fromID)
+        memcpy(hb + slot * sbCount, base, sbCount)
+    }
+
+    private struct UnionPlan {
+        let ptr: UnsafePointer<UInt8>
+        let changedCount: Int
+    }
+
+    private func buildChangeUnion(targetHeldID: UInt64, currentMap: UnsafeBufferPointer<UInt8>) -> UnionPlan? {
+        guard let hb = historyBits, let union = unionScratch,
+              let curBase = currentMap.baseAddress, sbCount > 0
+        else { return nil }
+        memcpy(union, curBase, sbCount)
+        var at = lastSubmittedID
+        for _ in 0...historyCount {
+            if at == targetHeldID {
+                var count = 0
+                for i in 0..<sbCount where union[i] != 0 { count &+= 1 }
+                return UnionPlan(ptr: UnsafePointer(union), changedCount: count)
+            }
+            var foundSlot: Int?
+            for k in 0..<historyCount {
+                let idx = (historyHead + historyCount - 1 - k) % Self.maxChangeHistory
+                if historyEntries[idx].id == at {
+                    foundSlot = idx
+                    break
+                }
+            }
+            guard let s = foundSlot else { return nil }
+            let stepPtr = hb + s * sbCount
+            for i in 0..<sbCount where stepPtr[i] != 0 { union[i] = 1 }
+            at = historyEntries[s].fromID
+        }
+        return nil
+    }
+
+    private func copyIncrementalBGRA(src: UnsafeRawPointer, dst: UnsafeMutableRawPointer,
+                                     union: UnionPlan, changedCount: Int) {
+        if changedCount == 0 { return }
+        let frameBytes = width * height * 4
+        if changedCount * 4 >= sbCount * 3 {
+            memcpy(dst, src, frameBytes)
+            return
+        }
+        let rowStride = width * 4
+        let srcBytes = src.assumingMemoryBound(to: UInt8.self)
+        let dstBytes = dst.assumingMemoryBound(to: UInt8.self)
+        for sr in 0..<sbRows {
+            let rowBase = sr * sbCols
+            let y0 = sr * 64
+            let rh = min(64, height - y0)
+            var sc = 0
+            while sc < sbCols {
+                guard union.ptr[rowBase + sc] != 0 else {
+                    sc &+= 1
+                    continue
+                }
+                let sc0 = sc
+                while sc < sbCols && union.ptr[rowBase + sc] != 0 { sc &+= 1 }
+                if sc0 == 0 && sc == sbCols {
+                    let off = y0 * rowStride
+                    memcpy(dstBytes + off, srcBytes + off, rh * rowStride)
+                } else {
+                    let x0 = sc0 * 64
+                    let rw = min(sc * 64, width) - x0
+                    let spanBytes = rw * 4
+                    for r in y0..<(y0 + rh) {
+                        let off = r * rowStride + x0 * 4
+                        memcpy(dstBytes + off, srcBytes + off, spanBytes)
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: - Process-wide Pipeline Preparation State
+
+    private final class Preparation: @unchecked Sendable {
+        private let lock = NSLock()
+        private var started = false
+        private var outcome: Bool?
+        private var readySummary: String?
+        private var waiting: [@Sendable (Bool) -> Void] = []
+
+        func begin(_ done: (@Sendable (Bool) -> Void)?) -> Bool {
+            let (first, known): (Bool, Bool?) = lock.withLock {
+                if outcome == nil, let done { waiting.append(done) }
+                defer { started = true }
+                return (!started, outcome)
+            }
+            if let known { done?(known) }
+            return first && known == nil
+        }
+
+        func end(ready: Bool, summary: String? = nil) {
+            let waiters: [@Sendable (Bool) -> Void] = lock.withLock {
+                started = true
+                outcome = ready
+                if let summary { readySummary = summary }
+                defer { waiting = [] }
+                return waiting
+            }
+            for w in waiters { w(ready) }
+        }
+
+        func noteLazyReady(summary: String) {
+            lock.withLock {
+                if outcome == nil {
+                    started = true
+                    outcome = true
+                    readySummary = summary
+                }
+            }
+        }
+
+        var isReady: Bool { lock.withLock { outcome == true } }
+        var summary: String? { lock.withLock { readySummary } }
+    }
+
+    // MARK: - Per-Stream Encoder & 3-Slot Page-Aligned Ring Context
+
+    private struct SlotLease: @unchecked Sendable {
+        let index: Int
+        let ptr: UnsafeMutableRawPointer
+        let heldFrameID: UInt64
+        let isOverflow: Bool
+    }
+
+    private final class StreamContext: @unchecked Sendable {
+        struct RingSlot {
+            let ptr: UnsafeMutableRawPointer
+            var heldFrameID: UInt64
+            var inUse: Bool
+        }
+
+        let token: Int
+        let width: Int
+        let height: Int
+        let frameByteCount: Int
+        let slotByteCount: Int
+        let enablePatchCache: Bool
+        let cancelled = Atomic<Bool>(false)
+
+        // Confined to `workerQueue` once `start` returns (until `close()`):
+        private(set) var encoder: OpaquePointer?
+        var streamNeedsKey = true
+
+        private let ringLock = NSLock()
+        private var slots: [RingSlot]
+        private var closed = false
+
+        init?(encoder: OpaquePointer, token: Int, width: Int, height: Int, enablePatchCache: Bool) {
+            let frameBytes = width * height * 4
+            let align = GSCRegionEncoder.pageAlignment
+            let alignedBytes = max(align, (frameBytes + align - 1) & ~(align - 1))
+            var allocated: [RingSlot] = []
+            allocated.reserveCapacity(GSCRegionEncoder.ringSlotCount)
+            for _ in 0..<GSCRegionEncoder.ringSlotCount {
+                var raw: UnsafeMutableRawPointer?
+                guard posix_memalign(&raw, align, alignedBytes) == 0, let valid = raw else {
+                    for s in allocated { free(s.ptr) }
+                    return nil
+                }
+                memset(valid, 0, alignedBytes)
+                allocated.append(RingSlot(ptr: valid, heldFrameID: 0, inUse: false))
+            }
+            self.encoder = encoder
+            self.token = token
+            self.width = width
+            self.height = height
+            self.frameByteCount = frameBytes
+            self.slotByteCount = alignedBytes
+            self.enablePatchCache = enablePatchCache
+            self.slots = allocated
+        }
+
+        deinit {
+            close()
+        }
+
+        func acquireSlot() -> SlotLease {
+            if let lease: SlotLease = ringLock.withLock({
+                for i in 0..<slots.count where !slots[i].inUse {
+                    slots[i].inUse = true
+                    return SlotLease(
+                        index: i,
+                        ptr: slots[i].ptr,
+                        heldFrameID: slots[i].heldFrameID,
+                        isOverflow: false
+                    )
+                }
+                return nil
+            }) {
+                return lease
+            }
+            var raw: UnsafeMutableRawPointer?
+            let rc = posix_memalign(&raw, GSCRegionEncoder.pageAlignment, slotByteCount)
+            precondition(rc == 0 && raw != nil, "posix_memalign failed for GSC4 overflow frame")
+            return SlotLease(index: -1, ptr: raw!, heldFrameID: 0, isOverflow: true)
+        }
+
+        func noteSlotFilled(_ lease: SlotLease, frameID: UInt64) {
+            guard !lease.isOverflow else { return }
+            ringLock.withLock {
+                if lease.index >= 0 && lease.index < slots.count {
+                    slots[lease.index].heldFrameID = frameID
+                }
+            }
+        }
+
+        func releaseSlot(_ lease: SlotLease, valid: Bool) {
+            if lease.isOverflow {
+                free(lease.ptr)
+                return
+            }
+            ringLock.withLock {
+                if lease.index >= 0 && lease.index < slots.count {
+                    if !valid { slots[lease.index].heldFrameID = 0 }
+                    slots[lease.index].inUse = false
+                }
+            }
+        }
+
+        func close() {
+            let toFreeEnc: OpaquePointer? = ringLock.withLock {
+                guard !closed else { return nil }
+                closed = true
+                let e = encoder
+                encoder = nil
+                for s in slots { free(s.ptr) }
+                slots.removeAll()
+                return e
+            }
+            if let e = toFreeEnc {
+                ggsc_metal_encoder_free(e)
+            }
+        }
+    }
+}

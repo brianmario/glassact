@@ -1,8 +1,9 @@
 //! Umbrella staticlib exporting `glassact-av1` (`av1g_*`, `av1enc_*`, `av1dec_*`),
-//! `glassact-quic` (`gq_*`), `glassact-webp` (`gwebp_*`), and `glassact-opus` (`gopus_*`)
-//! from a single Rust `std`.
+//! `glassact-quic` (`gq_*`), `glassact-webp` (`gwebp_*`), `glassact-opus` (`gopus_*`),
+//! and `glassact-gpu-codec` (`ggsc_*`) from a single Rust `std`.
 
 pub extern crate glassact_av1;
+pub extern crate glassact_gpu_codec;
 pub extern crate glassact_opus;
 pub extern crate glassact_quic;
 pub extern crate glassact_webp;

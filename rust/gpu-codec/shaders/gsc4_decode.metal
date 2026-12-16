@@ -26,6 +26,8 @@ struct DecodeUniforms {
     uint slot_buf_idx[6];
     uint num_ops;
     int  pf_strength;
+    uint bgra_row_bytes;
+    uint _pad0;
 };
 
 struct GpuCoarseOp {
@@ -78,7 +80,7 @@ struct GpuPaletteOp {
     uchar  indices[64];
 };
 
-static_assert(sizeof(DecodeUniforms) == 80, "DecodeUniforms size mismatch");
+static_assert(sizeof(DecodeUniforms) == 88, "DecodeUniforms size mismatch");
 static_assert(sizeof(GpuCoarseOp) == 16, "GpuCoarseOp size mismatch");
 static_assert(sizeof(GpuCopyOp) == 20, "GpuCopyOp size mismatch");
 static_assert(sizeof(GpuBlockOp) == 40, "GpuBlockOp size mismatch");
@@ -1209,6 +1211,7 @@ kernel void k_dec_ycocg_to_bgra(
     device const short* py  = dpb_plane_ro(dpb_pool, u.cur_buf_idx, 0u, u);
     device const short* pco = dpb_plane_ro(dpb_pool, u.cur_buf_idx, 1u, u);
     device const short* pcg = dpb_plane_ro(dpb_pool, u.cur_buf_idx, 2u, u);
+    uint tight_row = u.width * 4u;
     if (base + 4u <= total) {
         short4 vy  = *(device const short4*)(py + base);
         short4 vco = *(device const short4*)(pco + base);
@@ -1217,21 +1220,47 @@ kernel void k_dec_ycocg_to_bgra(
         uchar3 c1 = ycocg_to_rgb(vy.y, vco.y, vcg.y);
         uchar3 c2 = ycocg_to_rgb(vy.z, vco.z, vcg.z);
         uchar3 c3 = ycocg_to_rgb(vy.w, vco.w, vcg.w);
-        uint p0 = uint(c0.z) | (uint(c0.y) << 8) | (uint(c0.x) << 16) | 0xFF000000u;
-        uint p1 = uint(c1.z) | (uint(c1.y) << 8) | (uint(c1.x) << 16) | 0xFF000000u;
-        uint p2 = uint(c2.z) | (uint(c2.y) << 8) | (uint(c2.x) << 16) | 0xFF000000u;
-        uint p3 = uint(c3.z) | (uint(c3.y) << 8) | (uint(c3.x) << 16) | 0xFF000000u;
-        *(device uint4*)(bgra_out + base * 4u) = uint4(p0, p1, p2, p3);
+        if (u.bgra_row_bytes == tight_row) {
+            uint p0 = uint(c0.z) | (uint(c0.y) << 8) | (uint(c0.x) << 16) | 0xFF000000u;
+            uint p1 = uint(c1.z) | (uint(c1.y) << 8) | (uint(c1.x) << 16) | 0xFF000000u;
+            uint p2 = uint(c2.z) | (uint(c2.y) << 8) | (uint(c2.x) << 16) | 0xFF000000u;
+            uint p3 = uint(c3.z) | (uint(c3.y) << 8) | (uint(c3.x) << 16) | 0xFF000000u;
+            *(device uint4*)(bgra_out + ulong(base) * 4ul) = uint4(p0, p1, p2, p3);
+        } else {
+            uint y0 = base / u.width;
+            uint x0 = base - y0 * u.width;
+            if (x0 + 4u <= u.width && ((u.bgra_row_bytes & 15u) == 0u) && ((x0 & 3u) == 0u)) {
+                uint p0 = uint(c0.z) | (uint(c0.y) << 8) | (uint(c0.x) << 16) | 0xFF000000u;
+                uint p1 = uint(c1.z) | (uint(c1.y) << 8) | (uint(c1.x) << 16) | 0xFF000000u;
+                uint p2 = uint(c2.z) | (uint(c2.y) << 8) | (uint(c2.x) << 16) | 0xFF000000u;
+                uint p3 = uint(c3.z) | (uint(c3.y) << 8) | (uint(c3.x) << 16) | 0xFF000000u;
+                *(device uint4*)(bgra_out + ulong(y0) * ulong(u.bgra_row_bytes) + ulong(x0) * 4ul) = uint4(p0, p1, p2, p3);
+            } else {
+                uchar3 cs[4] = { c0, c1, c2, c3 };
+                for (uint k = 0u; k < 4u; ++k) {
+                    uint p = base + k;
+                    uint ry = p / u.width;
+                    uint rx = p - ry * u.width;
+                    ulong o = ulong(ry) * ulong(u.bgra_row_bytes) + ulong(rx) * 4ul;
+                    bgra_out[o + 0ul] = cs[k].z;
+                    bgra_out[o + 1ul] = cs[k].y;
+                    bgra_out[o + 2ul] = cs[k].x;
+                    bgra_out[o + 3ul] = 255u;
+                }
+            }
+        }
     } else {
         uint lim = total - base;
         for (uint k = 0u; k < lim; ++k) {
             uint p = base + k;
             uchar3 rgb = ycocg_to_rgb(py[p], pco[p], pcg[p]);
-            uint o = p * 4u;
-            bgra_out[o + 0u] = rgb.z;
-            bgra_out[o + 1u] = rgb.y;
-            bgra_out[o + 2u] = rgb.x;
-            bgra_out[o + 3u] = 255u;
+            uint ry = p / u.width;
+            uint rx = p - ry * u.width;
+            ulong o = ulong(ry) * ulong(u.bgra_row_bytes) + ulong(rx) * 4ul;
+            bgra_out[o + 0ul] = rgb.z;
+            bgra_out[o + 1ul] = rgb.y;
+            bgra_out[o + 2ul] = rgb.x;
+            bgra_out[o + 3ul] = 255u;
         }
     }
 }

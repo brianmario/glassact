@@ -1,7 +1,5 @@
-//! Gated std-only CPU prototype of Glass Act's GPU-native screen codec
-//! (`origin/gpu-codec:docs/GPU-CODEC.md`, Phases 1-3, `GSC4` bitstream).
-//!
-//! Zero intra-frame serial prediction chain and zero serial adaptive entropy chain:
+//! Glass Act's GPU-native screen codec (`GSC4` bitstream, zero intra-frame serial prediction
+//! chain and zero serial adaptive entropy chain):
 //! - Reversible `YCoCg-R` 4:4:4 with per-block adaptive chroma (`zero` / `4:2:0` / `4:4:4`)
 //! - `SB64 -> SB32 -> MB16 -> B8` hierarchy with lossless 64x64 quad collapse and 32x32 DCT
 //! - Parallel 1/8-scale adaptive coarse layer + coarse-to-fine directional/bilinear prediction
@@ -12,16 +10,18 @@
 //! - 6-slot multi-reference DPB + 8-tap sharp quarter-pel motion compensation + global shift vectors
 //! - 32-lane interleaved static-table rANS (71 contexts, 4x4 CG reverse-scan) with prior reuse
 //! - Parallel 2-pass deblocking + directional deringing gated by frame R-D
-//! - Deterministic `std::thread::scope` parallelism (100% bit-identical across thread counts)
+//! - MSL 3.1 Metal GPU encoder (macOS) & decoder (macOS + iPadOS) + bit-exact CPU reference
 //!
-//! Not linked into `rust/native`, shipping apps, or wire formats.
+//! Linked into `rust/native` and exposed to Swift via `Sources/GlassActGSCC` (`capi` feature).
 
+#[cfg(feature = "capi")]
+pub mod capi;
 pub mod codec;
 pub mod color;
 pub mod filter;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 pub mod metal;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 pub mod metal_decoder;
 #[cfg(target_os = "macos")]
 pub mod metal_encoder;
@@ -31,5 +31,9 @@ pub mod scap;
 pub mod screen;
 pub mod transform;
 
-pub use codec::{DecoderSession, EncoderConfig, EncoderSession, FrameModeBreakdown, FrameResult};
+pub use codec::{
+    DecoderSession, EncoderConfig, EncoderSession, FrameModeBreakdown, FrameResult,
+    GSCC_BIT_DEPTH_8, GSCC_FLAG_PATCH_CACHE, GSCC_LEN, GSCC_VERSION, GscConfigRecord, encode_gscc,
+    parse_gscc,
+};
 pub use color::{QualityMetrics, YCoCgFrame, score_bgra};

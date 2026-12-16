@@ -1,0 +1,102 @@
+#ifndef GLASSACT_GSC_H
+#define GLASSACT_GSC_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define GGSC_CONFIG_LEN 8
+
+typedef struct GGSCMetalEncoder GGSCMetalEncoder;
+typedef struct GGSCDecoder GGSCDecoder;
+
+typedef struct GGSCEncodeInfo {
+    uint8_t is_key;
+    uint8_t q_used;
+    uint16_t _pad;
+    uint32_t sb_changed;
+    uint32_t sb_total;
+    double gpu_exec_s;
+    double total_s;
+} GGSCEncodeInfo;
+
+typedef struct GGSCDecodeInfo {
+    uint8_t is_key;
+    uint8_t used_metal;
+    uint16_t _pad;
+    uint32_t _pad2;
+    double cpu_parse_s;
+    double gpu_exec_s;
+    double total_s;
+} GGSCDecodeInfo;
+
+size_t ggsc_encode_config(int enable_patch_cache, uint8_t *out_cfg, size_t out_cap);
+int ggsc_validate_config(const uint8_t *cfg, size_t cfg_len, int *out_patch_cache);
+
+int ggsc_has_capable_gpu(void);
+uint64_t ggsc_metal_recommended_max_working_set_size(void);
+size_t ggsc_copy_gpu_device_name(char *dst, size_t dst_cap);
+
+int ggsc_metal_encoder_warmup(double *out_compile_s);
+int ggsc_metal_encoder_is_ready(void);
+GGSCMetalEncoder *ggsc_metal_encoder_new(
+    uint8_t initial_q,
+    int enable_patch_cache,
+    uint32_t width,
+    uint32_t height
+);
+void ggsc_metal_encoder_free(GGSCMetalEncoder *enc);
+void ggsc_metal_encoder_set_q(GGSCMetalEncoder *enc, uint8_t q);
+int ggsc_metal_encoder_encode_bgra(
+    GGSCMetalEncoder *enc,
+    const uint8_t *bgra,
+    size_t bgra_len,
+    size_t src_row_bytes,
+    uint32_t width,
+    uint32_t height,
+    int force_key,
+    const uint8_t **out_ptr,
+    size_t *out_len,
+    GGSCEncodeInfo *out_info
+);
+
+int ggsc_metal_decoder_warmup(double *out_compile_s);
+GGSCDecoder *ggsc_decoder_new(
+    const uint8_t *cfg,
+    size_t cfg_len,
+    uint32_t expected_width,
+    uint32_t expected_height,
+    int allow_metal
+);
+void ggsc_decoder_free(GGSCDecoder *dec);
+void ggsc_decoder_reset(GGSCDecoder *dec);
+int ggsc_decoder_is_metal(const GGSCDecoder *dec);
+
+int ggsc_decoder_decode_bgra(
+    GGSCDecoder *dec,
+    const uint8_t *data,
+    size_t data_len,
+    const uint8_t **out_bgra_ptr,
+    size_t *out_bgra_len,
+    size_t *out_row_bytes,
+    GGSCDecodeInfo *out_info
+);
+
+int ggsc_decoder_decode_into_bgra(
+    GGSCDecoder *dec,
+    const uint8_t *data,
+    size_t data_len,
+    uint8_t *dst,
+    size_t dst_len,
+    size_t dst_row_bytes,
+    GGSCDecodeInfo *out_info
+);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* GLASSACT_GSC_H */

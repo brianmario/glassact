@@ -13,6 +13,7 @@
 //!   all 10 ablation flags, post-filters, and hostile fuzzing.
 
 use std::mem::size_of;
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use crate::codec::{
@@ -55,6 +56,8 @@ struct DecodeUniforms {
     slot_buf_idx: [u32; 6],
     num_ops: u32,
     pf_strength: i32,
+    bgra_row_bytes: u32,
+    _pad0: u32,
 }
 
 #[repr(C)]
@@ -131,7 +134,7 @@ impl Default for GpuPaletteOp {
 }
 
 const _: () = {
-    assert!(size_of::<DecodeUniforms>() == 80);
+    assert!(size_of::<DecodeUniforms>() == 88);
     assert!(size_of::<GpuCoarseOp>() == 16);
     assert!(size_of::<GpuCopyOp>() == 20);
     assert!(size_of::<GpuBlockOp>() == 40);
@@ -173,10 +176,10 @@ struct ParsedFlatCounts {
     pass4_ibc_ops: usize,
 }
 
-/// Persistent GPU-accelerated `GSC4` decoder session.
-pub struct MetalDecoderSession {
-    ctx: MetalContext,
+struct SharedDecoderPipelines {
+    proto_ctx: MetalContext,
     _lib: MetalLibrary,
+    compile_s: f64,
     pso_clear_coarse: MetalPipeline,
     pso_coarse: MetalPipeline,
     pso_copy_fast: MetalPipeline,
@@ -195,12 +198,85 @@ pub struct MetalDecoderSession {
     pso_deblock_h: MetalPipeline,
     pso_dering: MetalPipeline,
     pso_ycocg_to_bgra: MetalPipeline,
+}
+
+impl SharedDecoderPipelines {
+    fn compile() -> Result<Arc<Self>, String> {
+        let t0 = Instant::now();
+        let ctx = MetalContext::new()?;
+        let source = assemble_msl(include_str!("../shaders/gsc4_decode.metal"));
+        let lib = ctx.compile_library(&source)?;
+
+        let pso_clear_coarse = ctx.make_pipeline(&lib, "k_dec_clear_coarse")?;
+        let pso_coarse = ctx.make_pipeline(&lib, "k_dec_coarse")?;
+        let pso_copy_fast = ctx.make_pipeline(&lib, "k_dec_copy_fast")?;
+        let pso_copy_qpel = ctx.make_pipeline(&lib, "k_dec_copy_qpel")?;
+        let pso_pass2_resid8 = ctx.make_pipeline(&lib, "k_dec_pass2_resid8")?;
+        let pso_pass2_resid16 = ctx.make_pipeline(&lib, "k_dec_pass2_resid16")?;
+        let pso_pass2_resid = ctx.make_pipeline(&lib, "k_dec_pass2_resid")?;
+        let pso_pass2_palette = ctx.make_pipeline(&lib, "k_dec_pass2_palette")?;
+        let pso_pass3_intra8 = ctx.make_pipeline(&lib, "k_dec_pass3_intra8")?;
+        let pso_pass3_intra16 = ctx.make_pipeline(&lib, "k_dec_pass3_intra16")?;
+        let pso_pass3_intra = ctx.make_pipeline(&lib, "k_dec_pass3_intra")?;
+        let pso_mark_ready = ctx.make_pipeline(&lib, "k_dec_mark_ready")?;
+        let pso_clear_ready = ctx.make_pipeline(&lib, "k_dec_clear_ready")?;
+        let pso_pass4_ibc = ctx.make_pipeline(&lib, "k_dec_pass4_ibc")?;
+        let pso_deblock_v = ctx.make_pipeline(&lib, "k_dec_deblock_v")?;
+        let pso_deblock_h = ctx.make_pipeline(&lib, "k_dec_deblock_h")?;
+        let pso_dering = ctx.make_pipeline(&lib, "k_dec_dering")?;
+        let pso_ycocg_to_bgra = ctx.make_pipeline(&lib, "k_dec_ycocg_to_bgra")?;
+
+        Ok(Arc::new(Self {
+            proto_ctx: ctx,
+            _lib: lib,
+            compile_s: t0.elapsed().as_secs_f64(),
+            pso_clear_coarse,
+            pso_coarse,
+            pso_copy_fast,
+            pso_copy_qpel,
+            pso_pass2_resid8,
+            pso_pass2_resid16,
+            pso_pass2_resid,
+            pso_pass2_palette,
+            pso_pass3_intra8,
+            pso_pass3_intra16,
+            pso_pass3_intra,
+            pso_mark_ready,
+            pso_clear_ready,
+            pso_pass4_ibc,
+            pso_deblock_v,
+            pso_deblock_h,
+            pso_dering,
+            pso_ycocg_to_bgra,
+        }))
+    }
+}
+
+fn shared_decoder_pipelines() -> Result<Arc<SharedDecoderPipelines>, String> {
+    static CACHE: OnceLock<Result<Arc<SharedDecoderPipelines>, String>> = OnceLock::new();
+    match CACHE.get_or_init(SharedDecoderPipelines::compile) {
+        Ok(arc) => Ok(Arc::clone(arc)),
+        Err(e) => Err(e.clone()),
+    }
+}
+
+/// Pre-compile and cache the 18 Metal `GSC4` decoder compute pipelines process-wide,
+/// returning `(device_name, compile_seconds)`.
+pub fn warmup_decoder_pipelines() -> Result<(String, f64), String> {
+    let psos = shared_decoder_pipelines()?;
+    Ok((psos.proto_ctx.device_name().to_string(), psos.compile_s))
+}
+
+/// Persistent GPU-accelerated `GSC4` decoder session.
+pub struct MetalDecoderSession {
+    ctx: MetalContext,
+    psos: Arc<SharedDecoderPipelines>,
 
     // Session state (mirrors CPU `DecoderSession` identically)
     rans_state: FastRansState,
-    default_model: crate::rans::RansModel,
     cache: PatchCache,
     update_cache: bool,
+    expected_dims: Option<(usize, usize)>,
     frame_w: usize,
     frame_h: usize,
     plane_stride: usize,
@@ -256,28 +332,33 @@ pub struct MetalDecoderSession {
 
 impl MetalDecoderSession {
     pub fn new(enable_patch_cache: bool) -> Result<Self, String> {
-        let ctx = MetalContext::new()?;
-        let source = assemble_msl(include_str!("../shaders/gsc4_decode.metal"));
-        let lib = ctx.compile_library(&source)?;
+        Self::build(enable_patch_cache, None)
+    }
 
-        let pso_clear_coarse = ctx.make_pipeline(&lib, "k_dec_clear_coarse")?;
-        let pso_coarse = ctx.make_pipeline(&lib, "k_dec_coarse")?;
-        let pso_copy_fast = ctx.make_pipeline(&lib, "k_dec_copy_fast")?;
-        let pso_copy_qpel = ctx.make_pipeline(&lib, "k_dec_copy_qpel")?;
-        let pso_pass2_resid8 = ctx.make_pipeline(&lib, "k_dec_pass2_resid8")?;
-        let pso_pass2_resid16 = ctx.make_pipeline(&lib, "k_dec_pass2_resid16")?;
-        let pso_pass2_resid = ctx.make_pipeline(&lib, "k_dec_pass2_resid")?;
-        let pso_pass2_palette = ctx.make_pipeline(&lib, "k_dec_pass2_palette")?;
-        let pso_pass3_intra8 = ctx.make_pipeline(&lib, "k_dec_pass3_intra8")?;
-        let pso_pass3_intra16 = ctx.make_pipeline(&lib, "k_dec_pass3_intra16")?;
-        let pso_pass3_intra = ctx.make_pipeline(&lib, "k_dec_pass3_intra")?;
-        let pso_mark_ready = ctx.make_pipeline(&lib, "k_dec_mark_ready")?;
-        let pso_clear_ready = ctx.make_pipeline(&lib, "k_dec_clear_ready")?;
-        let pso_pass4_ibc = ctx.make_pipeline(&lib, "k_dec_pass4_ibc")?;
-        let pso_deblock_v = ctx.make_pipeline(&lib, "k_dec_deblock_v")?;
-        let pso_deblock_h = ctx.make_pipeline(&lib, "k_dec_deblock_h")?;
-        let pso_dering = ctx.make_pipeline(&lib, "k_dec_dering")?;
-        let pso_ycocg_to_bgra = ctx.make_pipeline(&lib, "k_dec_ycocg_to_bgra")?;
+    /// Create a region-size-capped GPU decoder (`INV-6`): rejects any frame header whose
+    /// `(width, height)` differs from `(expected_w, expected_h)` before allocating or mutating
+    /// state, and pre-allocates the region's DPB and scratch buffers up front (`INV-7`).
+    pub fn new_capped(
+        enable_patch_cache: bool,
+        expected_w: u32,
+        expected_h: u32,
+    ) -> Result<Self, String> {
+        if expected_w == 0 || expected_h == 0 || expected_w > 16384 || expected_h > 16384 {
+            return Err("invalid expected region dimensions".to_string());
+        }
+        let ew = expected_w as usize;
+        let eh = expected_h as usize;
+        let mut sess = Self::build(enable_patch_cache, Some((ew, eh)))?;
+        sess.ensure_frame_buffers(ew, eh)?;
+        Ok(sess)
+    }
+
+    fn build(
+        enable_patch_cache: bool,
+        expected_dims: Option<(usize, usize)>,
+    ) -> Result<Self, String> {
+        let psos = shared_decoder_pipelines()?;
+        let ctx = psos.proto_ctx.clone_with_new_queue()?;
 
         let default_model = default_rans_model();
         let rans_state = FastRansState::new(&default_model);
@@ -310,29 +391,11 @@ impl MetalDecoderSession {
             pass4_ibc_buf: ctx.alloc_buffer(4096)?,
             coeff_pool_buf: ctx.alloc_buffer(65536)?,
             ctx,
-            _lib: lib,
-            pso_clear_coarse,
-            pso_coarse,
-            pso_copy_fast,
-            pso_copy_qpel,
-            pso_pass2_resid8,
-            pso_pass2_resid16,
-            pso_pass2_resid,
-            pso_pass2_palette,
-            pso_pass3_intra8,
-            pso_pass3_intra16,
-            pso_pass3_intra,
-            pso_mark_ready,
-            pso_clear_ready,
-            pso_pass4_ibc,
-            pso_deblock_v,
-            pso_deblock_h,
-            pso_dering,
-            pso_ycocg_to_bgra,
+            psos,
             rans_state,
-            default_model,
             cache: PatchCache::new(),
             update_cache: enable_patch_cache,
+            expected_dims,
             frame_w: 0,
             frame_h: 0,
             plane_stride: 0,
@@ -363,10 +426,22 @@ impl MetalDecoderSession {
         self.ctx.device_name()
     }
 
+    pub fn recommended_max_working_set_size(&self) -> u64 {
+        self.ctx.recommended_max_working_set_size()
+    }
+
+    /// Reset all temporal references, glyph cache, and rANS priors without freeing GPU buffers.
+    pub fn reset(&mut self) {
+        self.cache.reset();
+        self.rans_state.reset();
+        self.slot_buf_idx = [None; NUM_REFS];
+        self.last_bgra_buf_idx = None;
+    }
+
     /// Decode a `GSC4` frame on the Metal GPU and return a `YCoCgFrame` bit-identical to
     /// `DecoderSession::decode_frame`.
     pub fn decode_frame(&mut self, data: &[u8]) -> Result<YCoCgFrame, String> {
-        let _timing = self.decode_internal(data, false)?;
+        let (_is_key, _timing) = self.decode_internal(data, false, None)?;
         let n = self.frame_w * self.frame_h;
         let base = self.last_cur_buf_idx * self.frame_stride;
         let all = self
@@ -387,9 +462,65 @@ impl MetalDecoderSession {
     /// Decode a `GSC4` frame on the Metal GPU directly into the unified-memory `BGRA8` buffer
     /// (zero CPU frame copy!), returning the BGRA slice and exact timing breakdown.
     pub fn decode_frame_bgra(&mut self, data: &[u8]) -> Result<(&[u8], MetalDecodeTiming), String> {
-        let timing = self.decode_internal(data, true)?;
+        let (_is_key, timing) = self.decode_internal(data, true, None)?;
         let n_bytes = self.frame_w * self.frame_h * 4;
         Ok((&self.bgra_out.as_bytes()[..n_bytes], timing))
+    }
+
+    /// Decode a `GSC4` frame into unified-memory `BGRA8`, returning `(bgra_slice, is_key, timing)`.
+    pub fn decode_frame_bgra_with_info(
+        &mut self,
+        data: &[u8],
+    ) -> Result<(&[u8], bool, MetalDecodeTiming), String> {
+        let (is_key, timing) = self.decode_internal(data, true, None)?;
+        let n_bytes = self.frame_w * self.frame_h * 4;
+        Ok((&self.bgra_out.as_bytes()[..n_bytes], is_key, timing))
+    }
+
+    /// Decode a `GSC4` frame directly into caller-provided strided `BGRA8` (`dst_row_bytes >= width * 4`).
+    /// When `dst` is page-aligned and page-multiple (such as an `IOSurface`), `k_dec_ycocg_to_bgra`
+    /// writes directly into `dst` zero-copy; otherwise copies rows from unified-memory `bgra_out`.
+    pub fn decode_frame_into_bgra_strided(
+        &mut self,
+        data: &[u8],
+        dst: &mut [u8],
+        dst_row_bytes: usize,
+    ) -> Result<(bool, MetalDecodeTiming), String> {
+        if data.len() < 16 {
+            return Err("frame too short".to_string());
+        }
+        let width = u16::from_le_bytes([data[4], data[5]]) as usize;
+        let height = u16::from_le_bytes([data[6], data[7]]) as usize;
+        let row_min = width.checked_mul(4).ok_or("bgra row byte width overflow")?;
+        if width == 0 || height == 0 || dst_row_bytes < row_min || dst_row_bytes > u32::MAX as usize
+        {
+            return Err("invalid dst_row_bytes".to_string());
+        }
+        let min_len = (height - 1)
+            .checked_mul(dst_row_bytes)
+            .and_then(|v| v.checked_add(row_min))
+            .ok_or("bgra buffer size overflow")?;
+        if dst.len() < min_len {
+            return Err("dst bgra buffer too small".to_string());
+        }
+        let wrap = unsafe { self.ctx.wrap_bytes_no_copy(dst) };
+        if let Some(ref ext_buf) = wrap {
+            self.decode_internal(data, true, Some((ext_buf, dst_row_bytes)))
+        } else {
+            let (is_key, timing) = self.decode_internal(data, true, None)?;
+            let src = self.bgra_out.as_bytes();
+            if dst_row_bytes == row_min {
+                let total = row_min * height;
+                dst[..total].copy_from_slice(&src[..total]);
+            } else {
+                for r in 0..height {
+                    let s0 = r * row_min;
+                    let d0 = r * dst_row_bytes;
+                    dst[d0..d0 + row_min].copy_from_slice(&src[s0..s0 + row_min]);
+                }
+            }
+            Ok((is_key, timing))
+        }
     }
 
     /// Latest decoded frame dimensions `(width, height)`.
@@ -409,6 +540,8 @@ impl MetalDecoderSession {
             .ok_or("frame pool size overflow")?;
         self.ctx.ensure_buffer(&mut self.dpb_pool, dpb_bytes)?;
         self.ctx
+            .ensure_buffer(&mut self.pf_src_buf, frame_stride * 2)?;
+        self.ctx
             .ensure_buffer(&mut self.bgra_out, width * height * 4)?;
         let bw = width.div_ceil(8);
         let bh = height.div_ceil(8);
@@ -419,6 +552,10 @@ impl MetalDecoderSession {
         self.ctx.ensure_buffer(&mut self.ready_buf, nblocks)?;
         self.ctx
             .ensure_buffer(&mut self.allow_filter_buf, nblocks)?;
+        if self.is_ibc_scratch.capacity() < nblocks {
+            self.is_ibc_scratch
+                .reserve(nblocks - self.is_ibc_scratch.len());
+        }
         self.frame_w = width;
         self.frame_h = height;
         self.plane_stride = plane_stride;
@@ -444,7 +581,8 @@ impl MetalDecoderSession {
         &mut self,
         data: &[u8],
         emit_bgra: bool,
-    ) -> Result<MetalDecodeTiming, String> {
+        bgra_override: Option<(&MetalBuffer, usize)>,
+    ) -> Result<(bool, MetalDecodeTiming), String> {
         let t_total = Instant::now();
 
         // --- Stage 1: Validate header & parse 32-lane rANS tokens into flat GPU op arrays ---
@@ -459,7 +597,10 @@ impl MetalDecoderSession {
             self.slot_buf_idx = [None; NUM_REFS];
             self.last_bgra_buf_idx = None;
         }
-        self.rans_state.commit_frame();
+        self.rans_state.commit_frame(parsed.is_key);
+
+        let bgra_target = bgra_override.map(|(b, _)| b).unwrap_or(&self.bgra_out);
+        let bgra_row_bytes = bgra_override.map(|(_, rb)| rb).unwrap_or(parsed.width * 4) as u32;
 
         let pf_strength = if parsed.filter_mode == FilterMode::None {
             0
@@ -494,7 +635,9 @@ impl MetalDecoderSession {
         {
             let cur_buf_idx = self.slot_buf_idx[0].unwrap();
             let t_gpu_wall = Instant::now();
-            let gpu_exec_s = if emit_bgra && self.last_bgra_buf_idx != Some(cur_buf_idx) {
+            let need_bgra_emit = emit_bgra
+                && (bgra_override.is_some() || self.last_bgra_buf_idx != Some(cur_buf_idx));
+            let gpu_exec_s = if need_bgra_emit {
                 let u = DecodeUniforms {
                     width: parsed.width as u32,
                     height: parsed.height as u32,
@@ -511,13 +654,15 @@ impl MetalDecoderSession {
                     slot_buf_idx: [0; NUM_REFS],
                     num_ops: 0,
                     pf_strength: 0,
+                    bgra_row_bytes,
+                    _pad0: 0,
                 };
                 let pool = AutoreleasePool::new();
                 let cb = self.ctx.command_buffer(&pool)?;
                 let enc = cb.compute_encoder()?;
-                enc.set_pipeline(&self.pso_ycocg_to_bgra);
+                enc.set_pipeline(&self.psos.pso_ycocg_to_bgra);
                 enc.set_buffer(0, &self.dpb_pool, 0);
-                enc.set_buffer(1, &self.bgra_out, 0);
+                enc.set_buffer(1, bgra_target, 0);
                 enc.set_bytes(2, &u);
                 enc.dispatch_threads(
                     MTLSize::new((parsed.width * parsed.height).div_ceil(4), 1, 1),
@@ -525,7 +670,9 @@ impl MetalDecoderSession {
                 );
                 enc.end();
                 let exec_s = cb.commit_and_wait()?;
-                self.last_bgra_buf_idx = Some(cur_buf_idx);
+                if bgra_override.is_none() {
+                    self.last_bgra_buf_idx = Some(cur_buf_idx);
+                }
                 exec_s
             } else {
                 0.0
@@ -537,13 +684,16 @@ impl MetalDecoderSession {
                 }
             }
             self.last_cur_buf_idx = cur_buf_idx;
-            return Ok(MetalDecodeTiming {
-                cpu_parse_s,
-                gpu_exec_s,
-                gpu_wall_s,
-                cache_update_s: 0.0,
-                total_s: t_total.elapsed().as_secs_f64(),
-            });
+            return Ok((
+                parsed.is_key,
+                MetalDecodeTiming {
+                    cpu_parse_s,
+                    gpu_exec_s,
+                    gpu_wall_s,
+                    cache_update_s: 0.0,
+                    total_s: t_total.elapsed().as_secs_f64(),
+                },
+            ));
         }
 
         let cur_buf_idx = self.pick_free_buf_idx();
@@ -679,6 +829,8 @@ impl MetalDecoderSession {
             slot_buf_idx: slot_u32,
             num_ops: 0,
             pf_strength,
+            bgra_row_bytes,
+            _pad0: 0,
         };
 
         // --- Stage 2: Single MTLCommandBuffer encoding all parallel GPU passes ---
@@ -725,7 +877,7 @@ impl MetalDecoderSession {
             ] {
                 if cnt > 0 {
                     u.num_ops = cnt as u32;
-                    enc.set_pipeline(&self.pso_clear_ready);
+                    enc.set_pipeline(&self.psos.pso_clear_ready);
                     enc.set_buffer(0, buf, 0);
                     enc.set_buffer(1, &self.ready_buf, 0);
                     enc.set_bytes(2, &u);
@@ -736,7 +888,7 @@ impl MetalDecoderSession {
 
         // Pass 1: Coarse Layer
         if parsed.has_coarse {
-            enc.set_pipeline(&self.pso_clear_coarse);
+            enc.set_pipeline(&self.psos.pso_clear_coarse);
             enc.set_buffer(0, &self.coarse_y, 0);
             enc.set_buffer(1, &self.coarse_co, 0);
             enc.set_buffer(2, &self.coarse_cg, 0);
@@ -745,7 +897,7 @@ impl MetalDecoderSession {
 
             if parsed.coarse_ops > 0 {
                 u.num_ops = parsed.coarse_ops as u32;
-                enc.set_pipeline(&self.pso_coarse);
+                enc.set_pipeline(&self.psos.pso_coarse);
                 enc.set_buffer(0, &self.coarse_ops_buf, 0);
                 enc.set_buffer(1, &self.coeff_pool_buf, 0);
                 enc.set_buffer(2, &self.coarse_y, 0);
@@ -762,7 +914,7 @@ impl MetalDecoderSession {
         // Pass 2: Copy/Solid/GlobalSkip (fast zero-TG + 64T qpel), Inter/Cache Resid (8/16/32), Palette8
         if !blit_ref0_base && parsed.ref0_skip_ops > 0 {
             u.num_ops = parsed.ref0_skip_ops as u32;
-            enc.set_pipeline(&self.pso_copy_fast);
+            enc.set_pipeline(&self.psos.pso_copy_fast);
             enc.set_buffer(0, &self.ref0_skip_buf, 0);
             enc.set_buffer(1, &self.dpb_pool, 0);
             enc.set_buffer(2, &self.ready_buf, 0);
@@ -774,7 +926,7 @@ impl MetalDecoderSession {
         }
         if parsed.copy_fast_ops > 0 {
             u.num_ops = parsed.copy_fast_ops as u32;
-            enc.set_pipeline(&self.pso_copy_fast);
+            enc.set_pipeline(&self.psos.pso_copy_fast);
             enc.set_buffer(0, &self.copy_fast_buf, 0);
             enc.set_buffer(1, &self.dpb_pool, 0);
             enc.set_buffer(2, &self.ready_buf, 0);
@@ -786,7 +938,7 @@ impl MetalDecoderSession {
         }
         if parsed.copy_qpel_ops > 0 {
             u.num_ops = parsed.copy_qpel_ops as u32;
-            enc.set_pipeline(&self.pso_copy_qpel);
+            enc.set_pipeline(&self.psos.pso_copy_qpel);
             enc.set_buffer(0, &self.copy_qpel_buf, 0);
             enc.set_buffer(1, &self.dpb_pool, 0);
             enc.set_buffer(2, &self.ready_buf, 0);
@@ -798,7 +950,7 @@ impl MetalDecoderSession {
         }
         if parsed.pass2_resid8_ops > 0 {
             u.num_ops = parsed.pass2_resid8_ops as u32;
-            enc.set_pipeline(&self.pso_pass2_resid8);
+            enc.set_pipeline(&self.psos.pso_pass2_resid8);
             enc.set_buffer(0, &self.pass2_resid8_buf, 0);
             enc.set_buffer(1, &self.coeff_pool_buf, 0);
             enc.set_buffer(2, &self.cache_buf, 0);
@@ -813,7 +965,7 @@ impl MetalDecoderSession {
         }
         if parsed.pass2_resid16_ops > 0 {
             u.num_ops = parsed.pass2_resid16_ops as u32;
-            enc.set_pipeline(&self.pso_pass2_resid16);
+            enc.set_pipeline(&self.psos.pso_pass2_resid16);
             enc.set_buffer(0, &self.pass2_resid16_buf, 0);
             enc.set_buffer(1, &self.coeff_pool_buf, 0);
             enc.set_buffer(2, &self.cache_buf, 0);
@@ -828,7 +980,7 @@ impl MetalDecoderSession {
         }
         if parsed.pass2_resid32_ops > 0 {
             u.num_ops = parsed.pass2_resid32_ops as u32;
-            enc.set_pipeline(&self.pso_pass2_resid);
+            enc.set_pipeline(&self.psos.pso_pass2_resid);
             enc.set_buffer(0, &self.pass2_resid32_buf, 0);
             enc.set_buffer(1, &self.coeff_pool_buf, 0);
             enc.set_buffer(2, &self.cache_buf, 0);
@@ -843,7 +995,7 @@ impl MetalDecoderSession {
         }
         if parsed.pass2_pal_ops > 0 {
             u.num_ops = parsed.pass2_pal_ops as u32;
-            enc.set_pipeline(&self.pso_pass2_palette);
+            enc.set_pipeline(&self.psos.pso_pass2_palette);
             enc.set_buffer(0, &self.pass2_pal_buf, 0);
             enc.set_buffer(1, &self.dpb_pool, 0);
             enc.set_buffer(2, &self.ready_buf, 0);
@@ -857,7 +1009,7 @@ impl MetalDecoderSession {
         // Pass 3A: Even 8x8 + 16x16 + 32x32 Intra (reads Pass-2 `ready` strictly read-only)
         if parsed.pass3a8_ops > 0 {
             u.num_ops = parsed.pass3a8_ops as u32;
-            enc.set_pipeline(&self.pso_pass3_intra8);
+            enc.set_pipeline(&self.psos.pso_pass3_intra8);
             enc.set_buffer(0, &self.pass3a8_buf, 0);
             enc.set_buffer(1, &self.coeff_pool_buf, 0);
             enc.set_buffer(2, &self.coarse_y, 0);
@@ -874,7 +1026,7 @@ impl MetalDecoderSession {
         }
         if parsed.pass3a16_ops > 0 {
             u.num_ops = parsed.pass3a16_ops as u32;
-            enc.set_pipeline(&self.pso_pass3_intra16);
+            enc.set_pipeline(&self.psos.pso_pass3_intra16);
             enc.set_buffer(0, &self.pass3a16_buf, 0);
             enc.set_buffer(1, &self.coeff_pool_buf, 0);
             enc.set_buffer(2, &self.coarse_y, 0);
@@ -891,7 +1043,7 @@ impl MetalDecoderSession {
         }
         if parsed.pass3a32_ops > 0 {
             u.num_ops = parsed.pass3a32_ops as u32;
-            enc.set_pipeline(&self.pso_pass3_intra);
+            enc.set_pipeline(&self.psos.pso_pass3_intra);
             enc.set_buffer(0, &self.pass3a32_buf, 0);
             enc.set_buffer(1, &self.coeff_pool_buf, 0);
             enc.set_buffer(2, &self.coarse_y, 0);
@@ -914,7 +1066,7 @@ impl MetalDecoderSession {
             ] {
                 if cnt > 0 {
                     u.num_ops = cnt as u32;
-                    enc.set_pipeline(&self.pso_mark_ready);
+                    enc.set_pipeline(&self.psos.pso_mark_ready);
                     enc.set_buffer(0, buf, 0);
                     enc.set_buffer(1, &self.ready_buf, 0);
                     enc.set_bytes(2, &u);
@@ -926,7 +1078,7 @@ impl MetalDecoderSession {
         // Pass 3B: Odd 8x8 Checkerboard Intra (always 8x8 -> high-occupancy kernel!)
         if parsed.pass3b_ops > 0 {
             u.num_ops = parsed.pass3b_ops as u32;
-            enc.set_pipeline(&self.pso_pass3_intra8);
+            enc.set_pipeline(&self.psos.pso_pass3_intra8);
             enc.set_buffer(0, &self.pass3b_buf, 0);
             enc.set_buffer(1, &self.coeff_pool_buf, 0);
             enc.set_buffer(2, &self.coarse_y, 0);
@@ -945,7 +1097,7 @@ impl MetalDecoderSession {
         // Pass 4: Cycle-Free 2-Phase Parallel IBC
         if parsed.pass4_ibc_ops > 0 {
             u.num_ops = parsed.pass4_ibc_ops as u32;
-            enc.set_pipeline(&self.pso_pass4_ibc);
+            enc.set_pipeline(&self.psos.pso_pass4_ibc);
             enc.set_buffer(0, &self.pass4_ibc_buf, 0);
             enc.set_buffer(1, &self.coeff_pool_buf, 0);
             enc.set_buffer(2, &self.dpb_pool, 0);
@@ -961,7 +1113,7 @@ impl MetalDecoderSession {
             let bw_full = parsed.width / 8;
             let bh_full = parsed.height / 8;
             if bw_full >= 2 && bh_full >= 2 {
-                enc.set_pipeline(&self.pso_deblock_v);
+                enc.set_pipeline(&self.psos.pso_deblock_v);
                 enc.set_buffer(0, &self.dpb_pool, 0);
                 enc.set_buffer(1, &self.allow_filter_buf, 0);
                 enc.set_bytes(2, &u);
@@ -970,7 +1122,7 @@ impl MetalDecoderSession {
                     MTLSize::new(8, 8, 1),
                 );
 
-                enc.set_pipeline(&self.pso_deblock_h);
+                enc.set_pipeline(&self.psos.pso_deblock_h);
                 enc.set_buffer(0, &self.dpb_pool, 0);
                 enc.set_buffer(1, &self.allow_filter_buf, 0);
                 enc.set_bytes(2, &u);
@@ -996,7 +1148,7 @@ impl MetalDecoderSession {
                 );
                 blit.end();
                 let enc2 = cb.compute_encoder()?;
-                enc2.set_pipeline(&self.pso_dering);
+                enc2.set_pipeline(&self.psos.pso_dering);
                 enc2.set_buffer(0, &self.pf_src_buf, 0);
                 enc2.set_buffer(1, &self.dpb_pool, 0);
                 enc2.set_buffer(2, &self.allow_filter_buf, 0);
@@ -1006,9 +1158,9 @@ impl MetalDecoderSession {
                     MTLSize::new(32, 1, 1),
                 );
                 if emit_bgra {
-                    enc2.set_pipeline(&self.pso_ycocg_to_bgra);
+                    enc2.set_pipeline(&self.psos.pso_ycocg_to_bgra);
                     enc2.set_buffer(0, &self.dpb_pool, 0);
-                    enc2.set_buffer(1, &self.bgra_out, 0);
+                    enc2.set_buffer(1, bgra_target, 0);
                     enc2.set_bytes(2, &u);
                     enc2.dispatch_threads(
                         MTLSize::new((parsed.width * parsed.height).div_ceil(4), 1, 1),
@@ -1018,9 +1170,9 @@ impl MetalDecoderSession {
                 enc2.end();
             } else {
                 if emit_bgra {
-                    enc.set_pipeline(&self.pso_ycocg_to_bgra);
+                    enc.set_pipeline(&self.psos.pso_ycocg_to_bgra);
                     enc.set_buffer(0, &self.dpb_pool, 0);
-                    enc.set_buffer(1, &self.bgra_out, 0);
+                    enc.set_buffer(1, bgra_target, 0);
                     enc.set_bytes(2, &u);
                     enc.dispatch_threads(
                         MTLSize::new((parsed.width * parsed.height).div_ceil(4), 1, 1),
@@ -1031,9 +1183,9 @@ impl MetalDecoderSession {
             }
         } else {
             if emit_bgra {
-                enc.set_pipeline(&self.pso_ycocg_to_bgra);
+                enc.set_pipeline(&self.psos.pso_ycocg_to_bgra);
                 enc.set_buffer(0, &self.dpb_pool, 0);
-                enc.set_buffer(1, &self.bgra_out, 0);
+                enc.set_buffer(1, bgra_target, 0);
                 enc.set_bytes(2, &u);
                 enc.dispatch_threads(
                     MTLSize::new((parsed.width * parsed.height).div_ceil(4), 1, 1),
@@ -1045,7 +1197,7 @@ impl MetalDecoderSession {
 
         let gpu_exec_s = cb.commit_and_wait()?;
         let gpu_wall_s = t_gpu_wall.elapsed().as_secs_f64();
-        if emit_bgra {
+        if emit_bgra && bgra_override.is_none() {
             self.last_bgra_buf_idx = Some(cur_buf_idx);
         }
 
@@ -1089,13 +1241,16 @@ impl MetalDecoderSession {
         self.last_cur_buf_idx = cur_buf_idx;
         let cache_update_s = t_cache.elapsed().as_secs_f64();
 
-        Ok(MetalDecodeTiming {
-            cpu_parse_s,
-            gpu_exec_s,
-            gpu_wall_s,
-            cache_update_s,
-            total_s: t_total.elapsed().as_secs_f64(),
-        })
+        Ok((
+            parsed.is_key,
+            MetalDecodeTiming {
+                cpu_parse_s,
+                gpu_exec_s,
+                gpu_wall_s,
+                cache_update_s,
+                total_s: t_total.elapsed().as_secs_f64(),
+            },
+        ))
     }
 
     fn parse_frame_flat(&mut self, data: &[u8]) -> Result<ParsedFlatCounts, &'static str> {
@@ -1109,6 +1264,11 @@ impl MetalDecoderSession {
         let height = u16::from_le_bytes([data[6], data[7]]) as usize;
         if width == 0 || height == 0 || width > 16384 || height > 16384 {
             return Err("invalid frame dimensions");
+        }
+        if let Some((ew, eh)) = self.expected_dims
+            && (width != ew || height != eh)
+        {
+            return Err("frame dimensions do not match VIDEO_START region");
         }
         let flags = data[8];
         let is_key = (flags & 1) != 0;
@@ -1164,19 +1324,11 @@ impl MetalDecoderSession {
             }
         }
 
-        // Snapshot prior reset without mutating self until full validation succeeds:
-        // for key frames, use `default_model` directly via a fresh local `FastRansState` or
-        // only reset `self.rans_state` if key frame parses cleanly.
-        let mut key_rans_tmp: Option<FastRansState> = if is_key {
-            Some(FastRansState::new(&self.default_model))
-        } else {
-            None
-        };
-        let rans_ref = match &mut key_rans_tmp {
-            Some(tmp) => tmp,
-            None => &mut self.rans_state,
-        };
-        let mut dec = rans_ref.begin_frame(data, &mut pos, &ALPHABET_SIZES)?;
+        // Zero-alloc transactional rANS decode: `is_key` reads `defaults` without mutating
+        // `priors` until `commit_frame(parsed.is_key)` runs after full validation (`INV-6`, `INV-7`).
+        let mut dec = self
+            .rans_state
+            .begin_frame(data, &mut pos, &ALPHABET_SIZES, is_key)?;
         if pos != data.len() {
             return Err("trailing bytes after rans stream");
         }
@@ -2002,11 +2154,6 @@ impl MetalDecoderSession {
             }
         }
 
-        // Everything validated cleanly: if this was a key frame, install its `rans_state` now.
-        if let Some(tmp) = key_rans_tmp {
-            self.rans_state = tmp;
-        }
-
         Ok(ParsedFlatCounts {
             width,
             height,
@@ -2563,5 +2710,63 @@ mod tests {
         let cpu_ok = DecoderSession::new(true).decode_frame(&good).unwrap();
         let gpu_ok = gpu_dec.decode_frame(&good).unwrap();
         assert_eq!(gpu_ok, cpu_ok);
+
+        // 5. Capped GPU decoder rejects 16384x16384 dimension bombs before allocation + strided BGRA parity
+        let mut capped = MetalDecoderSession::new_capped(true, 97, 64).unwrap();
+        let mut enc_cap = EncoderSession::new(EncoderConfig {
+            q: 24,
+            ..Default::default()
+        });
+        let cap_f0 = make_test_frame(97, 64, 0);
+        let cap_f1 = make_test_frame(97, 64, 1);
+        let cap_key = enc_cap.encode_bgra(&cap_f0, 97, 64, true).bytes;
+        let cap_inter = enc_cap.encode_bgra(&cap_f1, 97, 64, false).bytes;
+        let mut bomb = cap_key.clone();
+        bomb[4..6].copy_from_slice(&16384u16.to_le_bytes());
+        bomb[6..8].copy_from_slice(&16384u16.to_le_bytes());
+        assert_eq!(
+            capped.decode_frame(&bomb).unwrap_err(),
+            "frame dimensions do not match VIDEO_START region"
+        );
+        // Test strided BGRA decode into both non-page-aligned and page-aligned buffers
+        let stride = 97 * 4 + 60; // 448 (16-byte aligned, non-mod-4 width)
+        let mut dst_unaligned = vec![0xAAu8; stride * 64];
+        let mut cpu_cap = DecoderSession::new_capped(true, 97, 64).unwrap();
+        let mut dst_cpu = vec![0xAAu8; stride * 64];
+        let (is_k0, _) = capped
+            .decode_frame_into_bgra_strided(&cap_key, &mut dst_unaligned, stride)
+            .unwrap();
+        assert!(is_k0);
+        assert!(
+            cpu_cap
+                .decode_frame_bgra_strided(&cap_key, &mut dst_cpu, stride)
+                .unwrap()
+        );
+        assert_eq!(dst_unaligned, dst_cpu, "strided key BGRA mismatch");
+
+        // Page-aligned zero-copy MetalBuffer destination
+        let mut page_buf = capped.ctx.alloc_buffer(65536).unwrap();
+        page_buf.as_bytes_mut()[..stride * 64].fill(0xAA);
+        dst_cpu.fill(0xAA);
+        let (is_k1, _) = capped
+            .decode_frame_into_bgra_strided(
+                &cap_inter,
+                &mut page_buf.as_bytes_mut()[..65536],
+                stride,
+            )
+            .unwrap();
+        assert!(!is_k1);
+        assert!(
+            !cpu_cap
+                .decode_frame_bgra_strided(&cap_inter, &mut dst_cpu, stride)
+                .unwrap()
+        );
+        assert_eq!(
+            &page_buf.as_bytes()[..stride * 64],
+            &dst_cpu[..],
+            "page-aligned zero-copy strided inter BGRA mismatch"
+        );
+        capped.reset();
+        assert!(capped.decode_frame(&cap_inter).is_err());
     }
 }

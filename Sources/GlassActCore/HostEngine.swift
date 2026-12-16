@@ -1397,7 +1397,9 @@ public final class HostEngine: @unchecked Sendable {
                         : videoCodecPreference.filter {
                             let av1Allowed = !colorMode.is10Bit
                                 || (videoAV1FromGlassAct && caps & WireCaps.videoAV1_10Bit != 0)
+                            let gsc4Allowed = !colorMode.is10Bit
                             return ($0 != VideoCodec.av1 || av1Allowed)
+                                && ($0 != VideoCodec.gsc4 || gsc4Allowed)
                                 && caps & WireCaps.viewerBits(forVideoCodec: $0, glassActAV1: videoAV1FromGlassAct) != 0
                                 && !stalledVideoCodecs.contains($0)
                         }
@@ -2687,8 +2689,8 @@ public final class HostEngine: @unchecked Sendable {
     private var videoCaps: UInt32 {
         guard videoEncoderFactory != nil else { return 0 }
         let av1TenBit = videoAV1FromGlassAct && videoCodecPreference.contains(VideoCodec.av1)
-        let codecs = (colorMode.is10Bit && !av1TenBit)
-            ? videoCodecPreference.filter { $0 != VideoCodec.av1 }
+        let codecs = colorMode.is10Bit
+            ? videoCodecPreference.filter { $0 != VideoCodec.gsc4 && ($0 != VideoCodec.av1 || av1TenBit) }
             : videoCodecPreference
         let av1Reduced = !colorMode.is10Bit && av1TenBit
         let multiRegion = tandemEnabled && av1TenBit && videoCodecPreference.contains(VideoCodec.hevc)

@@ -77,6 +77,50 @@ impl YCoCgFrame {
             bgra[i * 4 + 3] = 255;
         }
     }
+
+    /// Inverse reversible YCoCg-R -> strided BGRA8 (`dst_row_bytes >= width * 4`, alpha = 255).
+    pub fn write_bgra_strided(
+        &self,
+        dst: &mut [u8],
+        dst_row_bytes: usize,
+    ) -> Result<(), &'static str> {
+        let row_min = self
+            .width
+            .checked_mul(4)
+            .ok_or("bgra row byte width overflow")?;
+        if dst_row_bytes < row_min {
+            return Err("dst_row_bytes smaller than width * 4");
+        }
+        if self.height == 0 || self.width == 0 {
+            return Ok(());
+        }
+        let min_len = (self.height - 1)
+            .checked_mul(dst_row_bytes)
+            .and_then(|v| v.checked_add(row_min))
+            .ok_or("bgra buffer size overflow")?;
+        if dst.len() < min_len {
+            return Err("dst bgra buffer too small");
+        }
+        if dst_row_bytes == row_min {
+            self.write_bgra(&mut dst[..row_min * self.height]);
+            return Ok(());
+        }
+        for row in 0..self.height {
+            let src_base = row * self.width;
+            let dst_base = row * dst_row_bytes;
+            let dst_row = &mut dst[dst_base..dst_base + row_min];
+            for col in 0..self.width {
+                let si = src_base + col;
+                let (r, g, b) = ycocg_to_rgb(self.y[si], self.co[si], self.cg[si]);
+                let di = col * 4;
+                dst_row[di] = b;
+                dst_row[di + 1] = g;
+                dst_row[di + 2] = r;
+                dst_row[di + 3] = 255;
+            }
+        }
+        Ok(())
+    }
 }
 
 #[inline]
