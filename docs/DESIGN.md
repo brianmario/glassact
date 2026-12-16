@@ -98,6 +98,15 @@ a test checks is the rule in this document.
     packets across all 32 TOC configs (SILK, Hybrid, and CELT;
     `opus_decoder_hostile_input_all_modes_bounded_and_finite`, `RustOpusTests`)
     and rejects malformed packets cleanly.
+  - So is Glass Act's GPU-native `GSC4` screen video decoder (`rust/gpu-codec`,
+    `MetalDecoderSession` and bit-exact CPU `DecoderSession`, `GlassActGSCC` /
+    `GSCRegionDecoder`, §3.7, §4.6): `VIDEO_START` validates the 8-byte `gscC`
+    record (`"GSC4" | 1 | 8 | flags | 0`), creates a region-size-capped session
+    (`new_capped`) that rejects any frame header whose `(width, height)` differs
+    from `VIDEO_START`'s region before allocating DPB buffers, wraps every C ABI
+    entry point in `std::panic::catch_unwind`, and is fuzzed with dimension
+    bombs, inter-before-key frames, truncated/bit-flipped rANS strips, and stream
+    resets (`GSCVideoTests`, `rust/gpu-codec` hostile-input tests).
 - **INV-7 No allocation / no ARC in per-frame tile paths** (§8). These
   exceptions are known and documented:
   - `DispatchQueue.concurrentPerform` makes ~4 internal GCD allocations per
@@ -116,6 +125,12 @@ a test checks is the rule in this document.
     `rust/opus`, covering CELT, SILK, Hybrid, and PLC) reuse fixed per-instance
     scratch buffers with zero steady-state heap allocations
     (`RustOpusTests.INV_7_zeroSteadyStateAllocationsOnEncodeAndDecode`).
+  - `GSC4` video encode and decode (`rust/gpu-codec`, `GSCRegionEncoder` /
+    `GSCRegionDecoder`) preallocate DPB/pool `MTLBuffer`s, rANS strip scratch
+    (`FastRansState::deserialize_into`, `segs_scratch`), and a 3-slot
+    `16_384`-byte page-aligned zero-copy input ring (`newBufferWithBytesNoCopy`)
+    plus flat change-history bitmaps with zero steady-state Rust or pixel heap
+    allocations (`CountingAlloc` in `rust/gpu-codec`, `GSCVideoTests`).
 - **INV-8 Canvas is exactly-as-coded.** Nothing filters the canvas. Video and
   the cursor composite at present time from separate buffers.
   - Transient lossy paints (the cold-start first paint) do write
@@ -436,7 +451,7 @@ with a single preamble byte `0x56` ('V'), then carries TLVs framed as in §3.5.
 
 | type | name | body |
 |---|---|---|
-| 0x01 | START | region u8, generation u32, x, y, w, h u16, codec u8, cfgLen varint, config (hvcC) |
+| 0x01 | START | region u8, generation u32, x, y, w, h u16, codec u8, cfgLen varint, config (hvcC / av1C / gscC) |
 | 0x02 | FRAME | region u8, generation u32, seq u32, sync u8, captureUS u64, claimsMode u8, [claims], data |
 | 0x03 | STOP | region u8, generation u32, reveal bitmap (may be empty) |
 | 0x04 | KEYFRAME | seq u32, x, y, w, h u16, codec u8, stripeCount u8, stripes × (len varint, bytes) |
@@ -451,10 +466,12 @@ with a single preamble byte `0x56` ('V'), then carries TLVs framed as in §3.5.
 byte t/8, LSB first. Missing trailing bytes count as 0.
 
 **Codec ids:**
-- `VideoCodec`: 1 = HEVC, 3 = AV1 (config record: the ISO `av1C` box),
-  from Glass Act's encoder or libaom's, the same id for both (§4.6 has why
-  and the pairings). 2 (H.264) is reserved. 0x7E and 0x7F are mock codecs
-  for tests.
+- `VideoCodec`: 1 = HEVC (`hvcC`), 3 = AV1 (config record: the ISO `av1C` box,
+  from Glass Act's encoder or libaom's, the same id for both; §4.6 has why
+  and the pairings), 4 = `GSC4` (Glass Act's GPU-native 8-bit 4:4:4 reversible
+  `YCoCg-R` screen codec, `WireCaps.videoGSC4`; config record: 8-byte `gscC`
+  `"GSC4" | version=1 (u8) | bit_depth=8 (u8) | flags (u8, bit 0 = patch_cache) | reserved=0 (u8)`).
+  2 (H.264) is reserved. 0x7E and 0x7F are mock codecs for tests.
 - `KeyframeCodec`: 1 = striped VP8L (lossless), 2 = reserved (JXL),
   3 = striped WebP-lossy (8-bit transient paint), 4 = striped `WEBPL10`
   (10-bit 8+2 bit-split lossless, `pixfmt = 2` + `WireCaps.webpl10`),
@@ -498,6 +515,7 @@ byte t/8, LSB first. Missing trailing bytes count as 0.
 | 25 | webpl10 | Viewer → host in `HELLO_OK`: the viewer decodes 8+2 bit-split 10-bit lossless VP8L tiles (`Opcode.webpl10 = 0x0D`, top-level and inside `DELTA`/`CACHE`), striped 10-bit lossless keyframes (`KeyframeCodec.webpl10Striped = 4`), and MSB8 striped 10-bit lossy cold-start first paints (`KeyframeCodec.webpLossy10Striped = 5`, §3.4, §3.7, §4.3, §4.7). Only the viewer's bit matters: older 10-bit Viewers omit it and stay on `LZ4`/`LZBITMAP`/`RAW` tiles without 10-bit WebP keyframes (§12) |
 | 26 | videoMultiRegion | 2-region spatial tandem video (§4.6, §5): the Host may split a large high-refresh display (≥ 8 MP, e.g. 4K/5K at 120 Hz) horizontally into two disjoint regions (region 0 top VT HEVC + region 1 bottom Glass Act Hybrid AV1) decoded concurrently on the Viewer and composited in one Metal pass. Advertised by Hosts with Glass Act AV1 + HEVC (`tandemEnabled`) and Viewers with hardware AV1 + HEVC decode; released peers omit it and stay on 1-region video (§12) |
 | 27 | diagnosticsBundle | Unified Host-assembled `.zip` diagnostics bundles (§3.5, §13): bidirectional `DIAGNOSTICS_COLLECT` (`0x22`), `DIAGNOSTICS_BUNDLE` (`0x23`), and `DIAGNOSTICS_RESULT` (`0x24`) orchestration layered on `VIEWER_LOG` (`0x14`). Advertised by Hosts with `viewerLogs` enabled and echoed in `HELLO_OK` by Viewers; released peers omit it and fall back to `VIEWER_LOG`-only upload or immediate Host-only export (§12) |
+| 28 | videoGSC4 | GPU-native 8-bit 4:4:4 `YCoCg-R` `GSC4` video regions (`VideoCodec.gsc4 = 4`, §3.7, §4.6). Advertised by Apple-silicon Hosts for 8-bit SDR (`.sRGB8`, `.p3_8`) sessions and by Viewers opting in with `GSCRegionDecoder`; never advertised or accepted on 10-bit / PQ HDR sessions (which stay on 10-bit Hybrid AV1 or HEVC Main10), and omitted by released peers (§12) |
 | 31 | displayList | the host lists its displays and shares the one the viewer picks (DISPLAY_LIST, DISPLAY_SELECT, §4.10). Only the host's bit matters. Bit 31 and types 0x60–0x62 are Duo Desktop's (github.com/Stratechery/duo-desktop), taken as its builds send them |
 
 **Color negotiation (`ColorMode`, `ColorPreference`).** Both peers compute the
@@ -1017,8 +1035,12 @@ list is intersected with the viewer's caps, and the region starts on the
 first negotiated codec whose encoder starts; START carries its id.
 - **Color modes and bit depth (`VideoRegionEncoder.setColorMode` /
   `VideoRegionDecoder.setColorMode`):** Display P3 8-bit (`p3_8`) works with
-  both HEVC (`HEVC_Main`, tagged P3-D65 / sRGB / BT.709) and 8-bit Glass Act
-  AV1. In 10-bit modes (`p3_10` and `p3HDR10`, `pixfmt = 2`):
+  HEVC (`HEVC_Main`, tagged P3-D65 / sRGB / BT.709), 8-bit Glass Act AV1, and
+  8-bit 4:4:4 `GSC4` (reversible `YCoCg-R`, preserving exact `.sRGB8` and `.p3_8`
+  code values). In 10-bit modes (`p3_10` and `p3HDR10`, `pixfmt = 2`), `GSC4`
+  is excluded by both `HostEngine` (omitted from `HELLO` `videoCaps` and
+  `negotiatedVideoCodecs`) and `ViewerEngine.applyVideoStart` so 10-bit SDR and
+  PQ HDR sessions stay seamlessly on 10-bit Hybrid AV1 or HEVC Main10:
   - **10-bit AV1 (`WireCaps.videoAV1_10Bit`, bit 23):** when the Host runs
     Glass Act's hybrid AV1 encoder (`videoAV1FromGlassAct`) and the Viewer
     advertises `videoAV1_10Bit` (plus `videoAV1` or `videoAV1GlassAct`), video
@@ -1043,10 +1065,30 @@ first negotiated codec whose encoder starts; START carries its id.
 - A Host whose AV1 encoder runs prefers AV1 (codec 3), then HEVC. A
   Viewer advertises AV1 only when its user opts in, so the choice is the
   Viewer's; every other session runs HEVC.
+- **GPU-native 4:4:4 screen codec (`GSC4`, `VideoCodec.gsc4 = 4`,
+  `WireCaps.videoGSC4` bit 28; `GlassActGSCVideo` / `GlassActGSCDecode`,
+  `rust/gpu-codec`):** std-only Rust + MSL 3.1 zero-chain screen codec running
+  reversible `YCoCg-R` with adaptive `0` / `4:2:0` / `4:4:4` chroma, `32→16→8`
+  R-D partitioning, `DCT`/`H_DCT`/`V_DCT`/`IDTX`/`DPCM`, 8-tap quarter-pel
+  motion compensation across a 6-slot DPB, Pin-Drop intra/inter block copy,
+  8-color palette, 1,024-slot glyph patch cache, 4-sided checkerboard intra, and
+  32-lane `packed_lut` rANS. `Metal.framework` is resolved dynamically via
+  `dlopen`/`dlsym` inside `rust/gpu-codec` so `libglassact_rust.a` introduces
+  zero static `_MTL*` symbols into `HostNetworkService.xpc`.
+  `GSCRegionEncoder` pairs process-wide cached compute pipelines
+  (`GSCRegionEncoder.prepare`) and `recommendedMaxWorkingSetSize` DPB safety
+  gating with `GSCRateController` (`q ∈ 1...63`, `referenceQ = 24`, per-64×64
+  coded-superblock exponential model, `interLinkUS = 85 ms` thin-link burst
+  clamp, and zero-alloc `YCoCg-R` keyframe complexity prior) and releases DPB
+  `MTLBuffer`s immediately on `stop()`. `GSCRegionDecoder` runs on all `Apple7+`
+  Macs (M1+) and iPads (A14+/M-series) with a bit-exact CPU `DecoderSession`
+  fallback.
 - **2-region spatial tandem (`WireCaps.videoMultiRegion`, bit 26; `GLASSACT_NO_TANDEM=1`
   to opt out):** a single 5K encoder peaks around 55–65 fps on Apple Silicon
   (either hardware VT HEVC on the Media Engine or Hybrid AV1 on GPU+CPU). When
-  both sides negotiate `videoMultiRegion`, `highRefresh`, Glass Act Hybrid AV1,
+  `allowedVideoCodecs.first == VideoCodec.av1` (yielding automatically whenever
+  a higher-ranked single-region codec such as 4:4:4 `VideoCodec.gsc4` leads
+  negotiation) and both sides negotiate `videoMultiRegion`, `highRefresh`, Glass Act Hybrid AV1,
   and HEVC on a display ≥ 8 MP (`defaultTandemMinPixels = 8_000_000`, ≥ 4 tile
   rows) over a fast link (`≥ 20 Mbit/s` measured/capped rate, or unmeasured cold
   start on LAN-class RTT `srttUS ≤ 15 ms`; higher-RTT WAN paths start on
@@ -2388,22 +2430,29 @@ Sources/
                            rust/av1 (linked via rust/native → .build/rust/libglassact_rust.a)
   GlassActQUICC/           the QUIC v1 transport C API; implemented by rust/quic (same archive)
   GlassActWebPC/           the RFC 9649 WebP codec C API; implemented by rust/webp (same archive)
+  GlassActOpusC/           the RFC 6716 / RFC 8251 Opus codec C API; implemented by rust/opus (same archive)
+  GlassActGSCC/            the GPU-native `GSC4` video codec C API; implemented by rust/gpu-codec (same archive)
   GlassActAV1/             the Metal AV1 encoder and the hybrid (AV1HybridEncoder), kernels in Shaders/
   GlassActHybridVideo/     the hybrid as the Host's AV1 (HybridRegionEncoder), HostVideoEncoders
   GlassActAV1Decode/       Glass Act's AV1 decoder as a Viewer's (OwnAV1RegionDecoder),
                            ViewerVideoDecoders.glassAct
+  GlassActGSCVideo/        `GSCRegionEncoder` + `GSCRateController` (macOS Host `GSC4` encoder)
+  GlassActGSCDecode/       `GSCRegionDecoder` (macOS + iPadOS 27 `GSC4` Metal/CPU decoder)
   glassact/                CLI + MCP server + headless daemon
   glassact-bench/          replay, synth, goldens, codec experiments
   glassact-testhost/       a Host with a synthetic screen that draws the input it gets, for
                            developing viewers (the iPad Viewer in the Simulator)
   glassact-trace/          .scap inspection and diff
 Tests/                     WireTests CodecTests CoreTests TransportTests SessionTests ShareTests
+                           AV1CoreTests GlassActAV1Tests AV1DecodeTests HybridVideoTests GSCVideoTests
                            (+ GlassActTestSupport)
-ThirdParty/libaom/         vendored, BSD-2, arm64 only (AV1 realtime encode, kept unused; decode for tests)
+ThirdParty/libaom/         vendored, BSD-2, arm64 only (AV1 test and bench oracle only)
 rust/av1/                  the AV1 CPU code (std only), a port of av1gpu (BSD-2)
 rust/quic/                 Glass Act's own QUIC v1 + TLS 1.3 transport (std only, §6)
 rust/webp/                 Glass Act's own RFC 9649 WebP codec (decoder + VP8L lossless + VP8 lossy intra; std only, NEON/SSE2)
-rust/native/               umbrella staticlib merging rust/av1 + rust/quic + rust/webp into libglassact_rust.a
+rust/opus/                 Glass Act's own RFC 6716 / RFC 8251 Opus codec (CELT/SILK/Hybrid + multistream; std only, NEON/SSE2)
+rust/gpu-codec/            Glass Act's GPU-native 8-bit 4:4:4 `YCoCg-R` `GSC4` screen codec (std-only Rust + MSL 3.1)
+rust/native/               umbrella staticlib merging rust/av1 + rust/quic + rust/webp + rust/opus + rust/gpu-codec into libglassact_rust.a
 scripts/vendor-libaom      re-vendors libaom from a checkout
 Apps/GlassActApps.xcodeproj
   Host/                    thin menu-bar shell over HostShareServer + XPCHostListener: approvals, sign-in, picker, setup, settings
@@ -2424,8 +2473,8 @@ The apps stay thin, with UI and wiring only. Logic lives in the package, so
 `swift test` covers it.
 
 Three library products: `GlassAct` (everything, for the Mac apps),
-`GlassActViewer` (Wire, Codec, Core, Transport, Session and AV1Decode: what a
-viewer needs), and `GlassActHostNetwork` (Wire, Transport, Sync: the minimal
+`GlassActViewer` (Wire, Codec, Core, Transport, Session, AV1Decode and GSCDecode:
+what a viewer needs), and `GlassActHostNetwork` (Wire, Transport, Sync: the minimal
 network-only slice for the Host's sandboxed XPC service, #35). `GlassActViewer`
 also builds for iPadOS 27, for an iPad Viewer: Mac-only code there (sign-in's
 password check, the XPC network service bridge, the agent socket and MCP server,

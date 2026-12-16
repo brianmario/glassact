@@ -3,7 +3,7 @@ name = "glassact-native"
 version = "0.1.0"
 edition = "2024"
 publish = false
-description = "Umbrella static library combining Glass Act's Rust crates (glassact-av1 + glassact-quic + glassact-webp + glassact-opus) into one std"
+description = "Umbrella static library combining Glass Act's Rust crates (glassact-av1 + glassact-quic + glassact-webp + glassact-opus + glassact-gpu-codec) into one std"
 
 [lib]
 name = "glassact_rust"
@@ -14,6 +14,7 @@ glassact-av1 = { path = "../av1", features = ["capi"] }
 glassact-quic = { path = "../quic", default-features = false, features = ["capi"] }
 glassact-webp = { path = "../webp", features = ["capi"] }
 glassact-opus = { path = "../opus", features = ["capi"] }
+glassact-gpu-codec = { path = "../gpu-codec", features = ["capi"] }
 
 [profile.release]
 opt-level = 3

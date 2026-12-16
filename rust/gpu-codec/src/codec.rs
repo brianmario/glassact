@@ -30,6 +30,59 @@ use crate::transform::{
 };
 
 pub(crate) const MAGIC: &[u8; 4] = b"GSC4";
+
+/// Fixed 8-byte `VIDEO_START` configuration record (`gscC`):
+/// `magic: "GSC4" (4 B) | version: 1 (u8) | bit_depth: 8 (u8) | flags: u8 (bit 0 = patch_cache) | reserved: 0 (u8)`.
+pub const GSCC_LEN: usize = 8;
+pub const GSCC_VERSION: u8 = 1;
+pub const GSCC_BIT_DEPTH_8: u8 = 8;
+pub const GSCC_FLAG_PATCH_CACHE: u8 = 1 << 0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GscConfigRecord {
+    pub enable_patch_cache: bool,
+}
+
+#[inline]
+pub fn encode_gscc(enable_patch_cache: bool) -> [u8; GSCC_LEN] {
+    let flags = if enable_patch_cache {
+        GSCC_FLAG_PATCH_CACHE
+    } else {
+        0
+    };
+    [
+        b'G',
+        b'S',
+        b'C',
+        b'4',
+        GSCC_VERSION,
+        GSCC_BIT_DEPTH_8,
+        flags,
+        0,
+    ]
+}
+
+#[inline]
+pub fn parse_gscc(config: &[u8]) -> Result<GscConfigRecord, &'static str> {
+    if config.len() != GSCC_LEN {
+        return Err("invalid gscC length");
+    }
+    if &config[0..4] != MAGIC {
+        return Err("bad gscC magic");
+    }
+    if config[4] != GSCC_VERSION {
+        return Err("unsupported gscC version");
+    }
+    if config[5] != GSCC_BIT_DEPTH_8 {
+        return Err("unsupported gscC bit depth");
+    }
+    if (config[6] & !GSCC_FLAG_PATCH_CACHE) != 0 || config[7] != 0 {
+        return Err("unsupported gscC flags");
+    }
+    Ok(GscConfigRecord {
+        enable_patch_cache: (config[6] & GSCC_FLAG_PATCH_CACHE) != 0,
+    })
+}
 pub(crate) const MAX_IBC_PALETTE: usize = 32;
 pub(crate) const IBC_CUSTOM_IDX: u8 = MAX_IBC_PALETTE as u8;
 pub(crate) const NUM_REFS: usize = 6;
@@ -7487,6 +7540,12 @@ impl EncoderSession {
             breakdown,
         }
     }
+
+    /// Dynamically adjust quantizer index (`1..=63`) between frames for rate control.
+    #[inline]
+    pub fn set_q(&mut self, q: u8) {
+        self.config.q = q.clamp(1, 63);
+    }
 }
 
 fn tally_chroma(b: &mut FrameModeBreakdown, cm: ChromaMode) {
@@ -7503,6 +7562,7 @@ pub struct DecoderSession {
     cache: PatchCache,
     rans_priors: RansModel,
     update_cache: bool,
+    expected_dims: Option<(usize, usize)>,
 }
 
 impl Default for DecoderSession {
@@ -7518,7 +7578,47 @@ impl DecoderSession {
             cache: PatchCache::new(),
             rans_priors: default_rans_model(),
             update_cache: enable_patch_cache,
+            expected_dims: None,
         }
+    }
+
+    /// Create a region-size-capped decoder (`INV-6`): rejects any frame header whose `(width, height)`
+    /// differs from `(expected_w, expected_h)` before allocating or mutating state.
+    pub fn new_capped(
+        enable_patch_cache: bool,
+        expected_w: u32,
+        expected_h: u32,
+    ) -> Result<Self, &'static str> {
+        if expected_w == 0 || expected_h == 0 || expected_w > 16384 || expected_h > 16384 {
+            return Err("invalid expected region dimensions");
+        }
+        Ok(Self {
+            refs: std::array::from_fn(|_| None),
+            cache: PatchCache::new(),
+            rans_priors: default_rans_model(),
+            update_cache: enable_patch_cache,
+            expected_dims: Some((expected_w as usize, expected_h as usize)),
+        })
+    }
+
+    /// Reset all temporal references, glyph cache, and rANS priors while preserving `expected_dims`.
+    pub fn reset(&mut self) {
+        self.refs.fill(None);
+        self.cache.reset();
+        self.rans_priors = default_rans_model();
+    }
+
+    /// Decode a `GSC4` frame into strided `BGRA8` (`dst_row_bytes >= width * 4`), returning `Ok(is_key)`.
+    pub fn decode_frame_bgra_strided(
+        &mut self,
+        data: &[u8],
+        dst: &mut [u8],
+        dst_row_bytes: usize,
+    ) -> Result<bool, &'static str> {
+        let recon = self.decode_frame(data)?;
+        let is_key = (data[8] & 1) != 0;
+        recon.write_bgra_strided(dst, dst_row_bytes)?;
+        Ok(is_key)
     }
 
     pub fn decode_frame(&mut self, data: &[u8]) -> Result<YCoCgFrame, &'static str> {
@@ -7532,6 +7632,11 @@ impl DecoderSession {
         let height = u16::from_le_bytes([data[6], data[7]]) as usize;
         if width == 0 || height == 0 || width > 16384 || height > 16384 {
             return Err("invalid frame dimensions");
+        }
+        if let Some((ew, eh)) = self.expected_dims
+            && (width != ew || height != eh)
+        {
+            return Err("frame dimensions do not match VIDEO_START region");
         }
         let flags = data[8];
         let is_key = (flags & 1) != 0;
@@ -8033,5 +8138,105 @@ mod tests {
             (vec![1197, 497, 184, 174], 4_997_210_425_736_076_547),
             "deterministic GSC4 bitstream snapshot drifted"
         );
+    }
+
+    #[test]
+    fn hostile_input_gscc_and_capped_decoder_fuzz() {
+        // 1. gscC 8-byte VIDEO_START config validation
+        let cfg_on = encode_gscc(true);
+        assert_eq!(cfg_on, [b'G', b'S', b'C', b'4', 1, 8, 1, 0]);
+        assert_eq!(
+            parse_gscc(&cfg_on),
+            Ok(GscConfigRecord {
+                enable_patch_cache: true
+            })
+        );
+        let cfg_off = encode_gscc(false);
+        assert_eq!(
+            parse_gscc(&cfg_off),
+            Ok(GscConfigRecord {
+                enable_patch_cache: false
+            })
+        );
+        assert!(parse_gscc(&[]).is_err());
+        assert!(parse_gscc(&cfg_on[..7]).is_err());
+        assert!(parse_gscc(&[b'G', b'S', b'C', b'3', 1, 8, 1, 0]).is_err());
+        assert!(parse_gscc(&[b'G', b'S', b'C', b'4', 2, 8, 1, 0]).is_err());
+        assert!(parse_gscc(&[b'G', b'S', b'C', b'4', 1, 10, 1, 0]).is_err());
+        assert!(parse_gscc(&[b'G', b'S', b'C', b'4', 1, 8, 2, 0]).is_err());
+        assert!(parse_gscc(&[b'G', b'S', b'C', b'4', 1, 8, 1, 1]).is_err());
+
+        // 2. Capped decoder rejects 0/oversized expected dims and 16384x16384 dimension bombs
+        assert!(DecoderSession::new_capped(true, 0, 64).is_err());
+        assert!(DecoderSession::new_capped(true, 64, 0).is_err());
+        assert!(DecoderSession::new_capped(true, 16385, 64).is_err());
+
+        let mut enc = EncoderSession::new(EncoderConfig {
+            q: 24,
+            threads: 1,
+            ..Default::default()
+        });
+        let f0 = make_synthetic_screen_frame(96, 64, 0);
+        let f1 = make_synthetic_screen_frame(96, 64, 1);
+        let key_bytes = enc.encode_bgra(&f0, 96, 64, true).bytes;
+        let inter_bytes = enc.encode_bgra(&f1, 96, 64, false).bytes;
+
+        let mut dec = DecoderSession::new_capped(true, 96, 64).unwrap();
+        // Inter before key must fail cleanly
+        assert!(dec.decode_frame(&inter_bytes).is_err());
+        // Hostile 16384x16384 dimension bomb in header must be rejected immediately before alloc
+        let mut bomb = key_bytes.clone();
+        bomb[4..6].copy_from_slice(&16384u16.to_le_bytes());
+        bomb[6..8].copy_from_slice(&16384u16.to_le_bytes());
+        assert_eq!(
+            dec.decode_frame(&bomb).unwrap_err(),
+            "frame dimensions do not match VIDEO_START region"
+        );
+        // Valid 64x64 frame on a 96x64 region must also be rejected
+        let mut enc_small = EncoderSession::new(EncoderConfig {
+            q: 24,
+            threads: 1,
+            ..Default::default()
+        });
+        let small_key = enc_small
+            .encode_bgra(&make_synthetic_screen_frame(64, 64, 0), 64, 64, true)
+            .bytes;
+        assert_eq!(
+            dec.decode_frame(&small_key).unwrap_err(),
+            "frame dimensions do not match VIDEO_START region"
+        );
+
+        // 3. Seeded fuzzing across truncations, bit flips, header corruption, and stream resets
+        let expected_key = dec.decode_frame(&key_bytes).unwrap();
+        let expected_inter = dec.decode_frame(&inter_bytes).unwrap();
+        for cut in 0..key_bytes.len() {
+            let _ = dec.decode_frame(&key_bytes[..cut]);
+        }
+        let mut rng = 0x9e37_79b9_7f4a_7c15u64;
+        for i in 0..300 {
+            let src = if (i & 1) == 0 {
+                &key_bytes
+            } else {
+                &inter_bytes
+            };
+            let mut mutated = src.clone();
+            let flips = 1 + ((i % 4) as usize);
+            for _ in 0..flips {
+                rng = rng
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let idx = (rng as usize) % mutated.len();
+                mutated[idx] ^= ((rng >> 32) as u8).max(1);
+            }
+            let _ = dec.decode_frame(&mutated);
+            if i % 25 == 0 {
+                dec.reset();
+                // After reset, inter frame must fail until next sync keyframe
+                assert!(dec.decode_frame(&inter_bytes).is_err());
+            }
+        }
+        dec.reset();
+        assert_eq!(dec.decode_frame(&key_bytes).unwrap(), expected_key);
+        assert_eq!(dec.decode_frame(&inter_bytes).unwrap(), expected_inter);
     }
 }

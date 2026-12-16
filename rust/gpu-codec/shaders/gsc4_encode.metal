@@ -230,6 +230,8 @@ struct EncodeUniforms {
     uint  blit_copied_prev0;
     uint  ibc_y_stride;
     uint  hash_build_slot;
+    uint  src_row_bytes;
+    uint  _pad_stride;
     GpuGlobalMv gmvs[16];
 };
 
@@ -314,7 +316,7 @@ struct GpuQpelVote {
 };
 
 static_assert(sizeof(GpuGlobalMv) == 8, "GpuGlobalMv size");
-static_assert(sizeof(EncodeUniforms) == 320, "EncodeUniforms size");
+static_assert(sizeof(EncodeUniforms) == 328, "EncodeUniforms size");
 static_assert(sizeof(CostLut) == 1936, "CostLut size");
 static_assert(sizeof(GpuSb32Dec) == 32, "GpuSb32Dec size");
 static_assert(sizeof(GpuMb16Dec) == 32, "GpuMb16Dec size");
@@ -3497,12 +3499,20 @@ inline ulong hash_patch_bgr_8x8(device const uint* bgr, uint w, uint x0, uint y0
     return h;
 }
 
-inline ulong hash_patch_bgra_8x8(device const uint* bgra, uint w, uint x0, uint y0) {
+inline uint load_bgra_rgb24(device const uchar* bgra_bytes, uint src_row_bytes, uint x, uint y) {
+    device const uchar* p = bgra_bytes + ulong(y) * ulong(src_row_bytes) + ulong(x) * 4ul;
+    if ((src_row_bytes & 3u) == 0u) {
+        return (*(device const uint*)p) & 0x00FFFFFFu;
+    }
+    return uint(p[0]) | (uint(p[1]) << 8) | (uint(p[2]) << 16);
+}
+
+inline ulong hash_patch_bgra_8x8(device const uchar* bgra_bytes, uint src_row_bytes, uint x0, uint y0) {
     ulong h = 0xcbf29ce484222325UL;
     for (uint r = 0u; r < 8u; ++r) {
-        uint row = (y0 + r) * w + x0;
         for (uint c = 0u; c < 8u; ++c) {
-            h = (h ^ ulong(bgra[row + c] & 0x00FFFFFFu)) * 0x100000001b3UL;
+            uint bgr = load_bgra_rgb24(bgra_bytes, src_row_bytes, x0 + c, y0 + r);
+            h = (h ^ ulong(bgr)) * 0x100000001b3UL;
         }
     }
     return h;
@@ -3521,14 +3531,13 @@ inline bool is_flat_bgr_8x8(device const uint* bgr, uint w, uint h, uint x0, uin
     return true;
 }
 
-inline bool is_flat_bgra_8x8(device const uint* bgra, uint w, uint h, uint x0, uint y0) {
+inline bool is_flat_bgra_8x8(device const uchar* bgra_bytes, uint src_row_bytes, uint w, uint h, uint x0, uint y0) {
     uint x1 = min(x0 + 8u, w);
     uint y1 = min(y0 + 8u, h);
-    uint ref = bgra[y0 * w + x0] & 0x00FFFFFFu;
+    uint ref = load_bgra_rgb24(bgra_bytes, src_row_bytes, x0, y0);
     for (uint yy = y0; yy < y1; ++yy) {
-        uint row = yy * w;
         for (uint xx = x0; xx < x1; ++xx) {
-            if ((bgra[row + xx] & 0x00FFFFFFu) != ref) return false;
+            if (load_bgra_rgb24(bgra_bytes, src_row_bytes, xx, yy) != ref) return false;
         }
     }
     return true;
@@ -5695,7 +5704,7 @@ kernel void k_enc_ingest_bgra_and_diff(
     device short* dst_cg = ycc_plane_mut(cur_ycc, 2u, u);
     device const uint* prev0_bgr = src_bgr_ro(src_bgr_dpb, u.prev0_src_idx, u);
     device const uint* gold_bgr  = src_bgr_ro(src_bgr_dpb, u.golden_src_idx, u);
-    device const uint* bgra_u = (device const uint*)bgra_in;
+    device const uchar* bgra_bytes = (device const uchar*)bgra_in;
 
     bool check_prev0 = (u.is_key == 0u);
     bool check_gold = (u.is_key == 0u) && (u.has_golden != 0u) && ((u.enable_flags & EF_GOLDEN) != 0u);
@@ -5705,7 +5714,7 @@ kernel void k_enc_ingest_bgra_and_diff(
     threadgroup int tg_sums[24];
     uint sg = tid >> 5;
     uint lane = tid & 31u;
-    bool vec4_ok = (max_c == 32u) && ((u.width & 3u) == 0u);
+    bool vec4_ok = (max_c == 32u) && ((u.width & 3u) == 0u) && ((u.src_row_bytes & 15u) == 0u);
 
     if (check_prev0) {
         // Fast vectorized Pass 1: check prev0_bgr ONLY and register-cache bgr_c0/bgr_c1 (<= 2 iters/thread!)
@@ -5721,18 +5730,23 @@ kernel void k_enc_ingest_bgra_and_diff(
             device const uint4* prev4 = (device const uint4*)prev0_bgr;
             device uint4* dst4 = (device uint4*)dst_bgr;
             uint w4 = u.width >> 2;
+            uint src_w4 = u.src_row_bytes >> 4;
             uint x4 = x0 >> 2;
             const uint4 mask4 = uint4(0x00FFFFFFu);
             if (has0) {
-                idx4_0 = (y0 + (tid >> 3)) * w4 + (x4 + (tid & 7u));
-                bgr_c0 = bgra4[idx4_0] & mask4;
+                uint r0 = y0 + (tid >> 3);
+                uint c0_4 = x4 + (tid & 7u);
+                idx4_0 = r0 * w4 + c0_4;
+                bgr_c0 = bgra4[r0 * src_w4 + c0_4] & mask4;
                 if (!skip_unchanged) dst4[idx4_0] = bgr_c0;
                 if (any(bgr_c0 != prev4[idx4_0])) diff_prev0 = 1u;
             }
             if (has1) {
                 uint i1 = tid + 128u;
-                idx4_1 = (y0 + (i1 >> 3)) * w4 + (x4 + (i1 & 7u));
-                bgr_c1 = bgra4[idx4_1] & mask4;
+                uint r1 = y0 + (i1 >> 3);
+                uint c1_4 = x4 + (i1 & 7u);
+                idx4_1 = r1 * w4 + c1_4;
+                bgr_c1 = bgra4[r1 * src_w4 + c1_4] & mask4;
                 if (!skip_unchanged) dst4[idx4_1] = bgr_c1;
                 if (any(bgr_c1 != prev4[idx4_1])) diff_prev0 = 1u;
             }
@@ -5741,7 +5755,7 @@ kernel void k_enc_ingest_bgra_and_diff(
                 uint r = i / max_c;
                 uint c = i % max_c;
                 uint idx = (y0 + r) * u.width + (x0 + c);
-                uint bgr = bgra_u[idx] & 0x00FFFFFFu;
+                uint bgr = load_bgra_rgb24(bgra_bytes, u.src_row_bytes, x0 + c, y0 + r);
                 if (!skip_unchanged) dst_bgr[idx] = bgr;
                 if (bgr != prev0_bgr[idx]) diff_prev0 = 1u;
             }
@@ -5791,7 +5805,7 @@ kernel void k_enc_ingest_bgra_and_diff(
                     uint r = i / max_c;
                     uint c = i % max_c;
                     uint idx = (y0 + r) * u.width + (x0 + c);
-                    uint bgr = bgra_u[idx] & 0x00FFFFFFu;
+                    uint bgr = load_bgra_rgb24(bgra_bytes, u.src_row_bytes, x0 + c, y0 + r);
                     if (skip_unchanged) dst_bgr[idx] = bgr;
                     if (full_gold_check && bgr != gold_bgr[idx]) diff_gold = 1u;
                 }
@@ -5838,12 +5852,15 @@ kernel void k_enc_ingest_bgra_and_diff(
             device short4* dco4 = (device short4*)dst_co;
             device short4* dcg4 = (device short4*)dst_cg;
             uint w4 = u.width >> 2;
+            uint src_w4 = u.src_row_bytes >> 4;
             uint x4 = x0 >> 2;
             uint total4 = max_r * 8u;
             const uint4 mask4 = uint4(0x00FFFFFFu);
             for (uint i = tid; i < total4; i += 128u) {
-                uint idx4 = (y0 + (i >> 3)) * w4 + (x4 + (i & 7u));
-                uint4 bgr4 = bgra4[idx4] & mask4;
+                uint rr = y0 + (i >> 3);
+                uint cc4 = x4 + (i & 7u);
+                uint idx4 = rr * w4 + cc4;
+                uint4 bgr4 = bgra4[rr * src_w4 + cc4] & mask4;
                 dst4[idx4] = bgr4;
                 short3 c0 = rgb_to_ycocg(uchar((bgr4.x >> 16) & 0xFFu), uchar((bgr4.x >> 8) & 0xFFu), uchar(bgr4.x & 0xFFu));
                 short3 c1 = rgb_to_ycocg(uchar((bgr4.y >> 16) & 0xFFu), uchar((bgr4.y >> 8) & 0xFFu), uchar(bgr4.y & 0xFFu));
@@ -5864,7 +5881,7 @@ kernel void k_enc_ingest_bgra_and_diff(
                 uint r = i / max_c;
                 uint c = i % max_c;
                 uint idx = (y0 + r) * u.width + (x0 + c);
-                uint bgr = bgra_u[idx] & 0x00FFFFFFu;
+                uint bgr = load_bgra_rgb24(bgra_bytes, u.src_row_bytes, x0 + c, y0 + r);
                 dst_bgr[idx] = bgr;
                 short3 ycc = rgb_to_ycocg(uchar((bgr >> 16) & 0xFFu), uchar((bgr >> 8) & 0xFFu), uchar(bgr & 0xFFu));
                 dst_y[idx]  = ycc.x;
@@ -6295,7 +6312,7 @@ kernel void k_enc_global_mv_vote_int(
     device atomic_uint* vote_keys [[buffer(3)]],
     device atomic_uint* vote_counts [[buffer(4)]],
     constant EncodeUniforms& u [[buffer(5)]],
-    device const uint* bgra_in [[buffer(6)]],
+    device const uchar* bgra_in [[buffer(6)]],
     device const atomic_uint* counters [[buffer(7)]],
     uint gid [[thread_position_in_grid]]
 ) {
@@ -6319,7 +6336,7 @@ kernel void k_enc_global_mv_vote_int(
     bool use_bgra = (u.enable_flags & EF_FROM_BGRA) != 0u;
     device const uint* cur_bgr = src_bgr_ro(src_bgr_dpb, u.cur_src_idx, u);
     device const uint* prev0_bgr = src_bgr_ro(src_bgr_dpb, u.prev0_src_idx, u);
-    if (use_bgra ? is_flat_bgra_8x8(bgra_in, u.width, u.height, x, y)
+    if (use_bgra ? is_flat_bgra_8x8(bgra_in, u.src_row_bytes, u.width, u.height, x, y)
                  : is_flat_bgr_8x8(cur_bgr, u.width, u.height, x, y)) return;
 
     // Skip unchanged 8x8 block vs prev0
@@ -6327,7 +6344,7 @@ kernel void k_enc_global_mv_vote_int(
     for (uint r = 0u; r < 8u && same0; ++r) {
         uint row = (y + r) * u.width + x;
         for (uint c = 0u; c < 8u; ++c) {
-            uint cv = use_bgra ? (bgra_in[row + c] & 0x00FFFFFFu) : cur_bgr[row + c];
+            uint cv = use_bgra ? load_bgra_rgb24(bgra_in, u.src_row_bytes, x + c, y + r) : cur_bgr[row + c];
             if (cv != prev0_bgr[row + c]) { same0 = false; break; }
         }
     }
@@ -6340,7 +6357,7 @@ kernel void k_enc_global_mv_vote_int(
         for (uint ox = 0u; ox < step && rem_mask != 0u; ++ox) {
             if (x + ox + 8u > u.width) break;
             ulong h = use_bgra
-                ? hash_patch_bgra_8x8(bgra_in, u.width, x + ox, y + oy)
+                ? hash_patch_bgra_8x8(bgra_in, u.src_row_bytes, x + ox, y + oy)
                 : hash_patch_bgr_8x8(cur_bgr, u.width, x + ox, y + oy);
             uint idx = uint(h) & REF_HT_MASK;
             uint tag = uint(h >> 32) | 1u;

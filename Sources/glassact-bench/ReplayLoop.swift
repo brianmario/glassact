@@ -5,6 +5,8 @@ import GlassActAV1
 import GlassActAV1Decode
 import GlassActCodec
 import GlassActCore
+import GlassActGSCDecode
+import GlassActGSCVideo
 import GlassActHybridVideo
 import GlassActLibaom
 import GlassActTransport
@@ -41,9 +43,12 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
     // --video mock (deterministic rig codec), vt (hardware HEVC) or av1
     // (libaom, decoded in hardware as the Viewer does, else with libaom) —
     // real codecs are nondeterministic in bytes but still byte-exact at settle.
-    let videoMode = opts.string("video") // nil | mock | vt | av1
-    var encoderFactory: ((UInt8) -> any VideoRegionEncoder?)?
-    var decoderFactory: (() -> any VideoRegionDecoder)?
+    let videoMode = opts.string("video") // nil | mock | vt | av1 | hybrid | av1-hevc | hybrid-hevc | gsc4 | gsc4-hybrid-hevc
+    let isRealAsyncVideo = videoMode == "vt" || videoMode == "av1" || videoMode == "av1-hevc"
+        || videoMode == "hybrid" || videoMode == "hybrid-hevc"
+        || videoMode == "gsc4" || videoMode == "gsc4-hybrid-hevc"
+    var encoderFactory: ((UInt8) -> (any VideoRegionEncoder)?)?
+    var decoderFactory: ((UInt8) -> (any VideoRegionDecoder)?)?
     var hostCodecs: [UInt8] = []
     // --video hybrid: each frame's qindex and whether it's a key frame (the encoder's threads)
     final class HybridLog: @unchecked Sendable {
@@ -51,8 +56,14 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
         var qindex: [Int] = [], keys = 0, keyQindex: [Int] = []
     }
     let hybridLog = HybridLog()
-    // --fault-decode / --fault-reset / --fault-dissolve (ReplayVideoFaults), and with the hybrid
-    // the check that every frame shown is the encoder's picture (also --check-pictures)
+    final class GSCLog: @unchecked Sendable {
+        let lock = NSLock()
+        var qs: [Int] = [], keys = 0, keyQs: [Int] = []
+        var gpuExecS = 0.0, encodeS = 0.0
+    }
+    let gscLog = GSCLog()
+    // --fault-decode / --fault-reset / --fault-dissolve (ReplayVideoFaults), and with the hybrid or gsc4
+    // the check that every frame shown matches the reference picture (also --check-pictures)
     let videoFaults = ReplayVideoFaults()
     func counts(_ name: String) -> [Int] {
         (opts.string(name) ?? "").split(separator: ",").compactMap { Int($0.trimmingCharacters(in: .whitespaces)) }
@@ -61,16 +72,30 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
     videoFaults.resetAt = counts("fault-reset").sorted()
     videoFaults.dissolveAt = counts("fault-dissolve").sorted()
     videoFaults.armed()
-    videoFaults.checksPictures = videoMode == "hybrid" && (videoFaults.active || opts.has("check-pictures"))
+    videoFaults.checksPictures = (videoMode == "hybrid" || videoMode == "gsc4" || videoMode == "gsc4-hybrid-hevc")
+        && (videoFaults.active || opts.has("check-pictures"))
         && !opts.has("no-check-pictures")
     let resetUntold = opts.has("fault-reset-untold")
     videoFaults.armed()
     videoFaults.now = { link.nowUS }
     var viewerCodecs: [UInt8] = []
-    // --decoder: the Viewer's AV1 decoder (--video hybrid); the own decoders made, for their stats
+    // --decoder: the Viewer's AV1 decoder (--video hybrid) or GSC4 decoder (--video gsc4/gsc4-hybrid-hevc)
     let viewerDecoder = opts.string("decoder")
-    if viewerDecoder != nil && videoMode != "hybrid" { throw BenchError("--decoder: with --video hybrid") }
+    if let vd = viewerDecoder {
+        if videoMode == "hybrid" {
+            guard ["vt", "aom", "own"].contains(vd) else {
+                throw BenchError("--decoder \(vd): --video hybrid expects vt, aom or own")
+            }
+        } else if videoMode == "gsc4" || videoMode == "gsc4-hybrid-hevc" {
+            guard ["metal", "cpu"].contains(vd) else {
+                throw BenchError("--decoder \(vd): --video \(videoMode!) expects metal or cpu")
+            }
+        } else {
+            throw BenchError("--decoder: with --video hybrid, gsc4 or gsc4-hybrid-hevc")
+        }
+    }
     var ownDecoders: [OwnAV1RegionDecoder] = []
+    var gscDecoders: [GSCRegionDecoder] = []
     let vtPipeline = BenchVTPipeline()
     let colorMode = benchColorMode(opts.string("color"))
     let score = ReplayVideoScore()
@@ -97,14 +122,14 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
         break
     case "mock":
         encoderFactory = { MockVideoEncoder(codecID: $0) }
-        decoderFactory = { MockVideoDecoder() }
+        decoderFactory = { _ in MockVideoDecoder() }
         hostCodecs = [MockVideoEncoder.mockCodecID]
         viewerCodecs = [MockVideoEncoder.mockCodecID]
     case "vt":
         encoderFactory = {
             $0 == VideoCodec.hevc ? BenchPipelinedEncoder(VTHEVCRegionEncoder(callbackQueue: .main), vtPipeline) : nil
         }
-        decoderFactory = { scored(VTRegionDecoder()) }
+        decoderFactory = { _ in scored(VTRegionDecoder()) }
         hostCodecs = [VideoCodec.hevc]
         viewerCodecs = [VideoCodec.hevc]
     case "av1":
@@ -118,7 +143,7 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
             return BenchPipelinedEncoder(aom, vtPipeline)
         }
         // The Viewer's path, hardware decode, where this Mac has it.
-        decoderFactory = { scored(VTRegionDecoder.canDecodeAV1 ? VTRegionDecoder() as any VideoRegionDecoder : AOMRegionDecoder()) }
+        decoderFactory = { _ in scored(VTRegionDecoder.canDecodeAV1 ? VTRegionDecoder() as any VideoRegionDecoder : AOMRegionDecoder()) }
         hostCodecs = [VideoCodec.av1]
         viewerCodecs = [VideoCodec.av1]
     case "hybrid":
@@ -173,15 +198,15 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
             if colorMode.is10Bit && !VTRegionDecoder.canDecodeAV1_10Bit {
                 throw BenchError("--decoder vt --color 10bit/hdr: this Mac has no hardware 10-bit AV1 decode")
             }
-            decoderFactory = { scored(VTRegionDecoder()) }
+            decoderFactory = { _ in scored(VTRegionDecoder()) }
         case "aom":
             if colorMode.is10Bit {
                 throw BenchError("--decoder aom is 8-bit only (vendored libaom); use --decoder vt or --decoder own with --color 10bit/hdr")
             }
             guard AOMRegionEncoder.isAvailable else { throw BenchError("--decoder aom needs Apple silicon (libaom is arm64 only)") }
-            decoderFactory = { scored(AOMRegionDecoder()) }
+            decoderFactory = { _ in scored(AOMRegionDecoder()) }
         default:
-            decoderFactory = {
+            decoderFactory = { _ in
                 let d = OwnAV1RegionDecoder()
                 ownDecoders.append(d)
                 return scored(d)
@@ -208,7 +233,7 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
                 return nil
             }
         }
-        decoderFactory = { scored(VTRegionDecoder()) }
+        decoderFactory = { _ in scored(VTRegionDecoder()) }
         hostCodecs = [VideoCodec.av1, VideoCodec.hevc]
         viewerCodecs = [VideoCodec.av1, VideoCodec.hevc]
     case "hybrid-hevc":
@@ -229,21 +254,156 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
             default: nil
             }
         }
-        decoderFactory = { scored(VTRegionDecoder()) }
+        decoderFactory = { _ in scored(VTRegionDecoder()) }
         hostCodecs = [VideoCodec.av1, VideoCodec.hevc]
         viewerCodecs = [VideoCodec.av1, VideoCodec.hevc]
+    case "gsc4":
+        guard GSCRegionEncoder.isAvailable else {
+            throw BenchError("--video gsc4 needs an Apple-silicon Metal 3.1 GPU")
+        }
+        if colorMode.is10Bit {
+            throw BenchError("--video gsc4 is 8-bit SDR only (srgb or p3); use --video gsc4-hybrid-hevc, hybrid or vt for 10bit/hdr")
+        }
+        let gscPrep = DispatchSemaphore(value: 0)
+        GSCRegionEncoder.prepare { _ in gscPrep.signal() }
+        gscPrep.wait()
+        guard GSCRegionEncoder.isReady else { throw BenchError("--video gsc4: Metal encoder kernels didn't compile") }
+        let decChoice = viewerDecoder ?? (GSCRegionDecoder.hasCapableGPU ? "metal" : "cpu")
+        let gscBackend: GSCRegionDecoder.Backend
+        if decChoice == "metal" {
+            guard GSCRegionDecoder.hasCapableGPU else { throw BenchError("--decoder metal: no Apple7+ Metal GPU") }
+            let decPrep = DispatchSemaphore(value: 0)
+            GSCRegionDecoder.prepareMetal { _ in decPrep.signal() }
+            decPrep.wait()
+            gscBackend = .metal
+        } else {
+            gscBackend = .cpu
+        }
+        let fixedGSCQ = opts.has("gsc-q") ? opts.int("gsc-q", 24) : nil
+        let targetPct: Int? = opts.has("av1-target-pct") ? opts.int("av1-target-pct", 40) : nil
+        let useComplexity = !opts.has("no-key-complexity")
+        encoderFactory = {
+            guard $0 == VideoCodec.gsc4 else { return nil }
+            let g = GSCRegionEncoder(callbackQueue: .main)
+            g.fixedQ = fixedGSCQ
+            g.targetPercent = targetPct
+            g.useKeyComplexity = useComplexity
+            g.onWritten = { st in
+                videoFaults.writtenGSC(key: st.isKey, seconds: st.wallSeconds)
+                gscLog.lock.withLock {
+                    gscLog.qs.append(st.qUsed)
+                    gscLog.gpuExecS += st.gpuExecSeconds
+                    gscLog.encodeS += st.encodeSeconds
+                    if st.isKey {
+                        gscLog.keys += 1
+                        gscLog.keyQs.append(st.qUsed)
+                    }
+                }
+            }
+            return BenchPipelinedEncoder(g, vtPipeline)
+        }
+        decoderFactory = { codec in
+            guard codec == VideoCodec.gsc4 else { return nil }
+            let d = GSCRegionDecoder(backend: gscBackend)
+            gscDecoders.append(d)
+            return scored(d)
+        }
+        hostCodecs = [VideoCodec.gsc4]
+        viewerCodecs = [VideoCodec.gsc4]
+    case "gsc4-hybrid-hevc":
+        guard GSCRegionEncoder.isAvailable, HybridRegionEncoder.isAvailable else {
+            throw BenchError("--video gsc4-hybrid-hevc needs an Apple-silicon Metal 3.1 GPU")
+        }
+        let gscPrep = DispatchSemaphore(value: 0)
+        GSCRegionEncoder.prepare { _ in gscPrep.signal() }
+        gscPrep.wait()
+        let hybPrep = DispatchSemaphore(value: 0)
+        HybridRegionEncoder.prepare { _ in hybPrep.signal() }
+        hybPrep.wait()
+        guard GSCRegionEncoder.isReady, HybridRegionEncoder.isReady else {
+            throw BenchError("--video gsc4-hybrid-hevc: Metal encoder kernels didn't compile")
+        }
+        let decChoice = viewerDecoder ?? (GSCRegionDecoder.hasCapableGPU ? "metal" : "cpu")
+        let gscBackend: GSCRegionDecoder.Backend
+        if decChoice == "metal" {
+            guard GSCRegionDecoder.hasCapableGPU else { throw BenchError("--decoder metal: no Apple7+ Metal GPU") }
+            let decPrep = DispatchSemaphore(value: 0)
+            GSCRegionDecoder.prepareMetal { _ in decPrep.signal() }
+            decPrep.wait()
+            gscBackend = .metal
+        } else {
+            gscBackend = .cpu
+        }
+        let fixedGSCQ = opts.has("gsc-q") ? opts.int("gsc-q", 24) : nil
+        let targetPct: Int? = opts.has("av1-target-pct") ? opts.int("av1-target-pct", 40) : nil
+        let useComplexity = !opts.has("no-key-complexity")
+        encoderFactory = {
+            switch $0 {
+            case VideoCodec.gsc4:
+                let g = GSCRegionEncoder(callbackQueue: .main)
+                g.fixedQ = fixedGSCQ
+                g.targetPercent = targetPct
+                g.useKeyComplexity = useComplexity
+                g.onWritten = { st in
+                    videoFaults.writtenGSC(key: st.isKey, seconds: st.wallSeconds)
+                    gscLog.lock.withLock {
+                        gscLog.qs.append(st.qUsed)
+                        gscLog.gpuExecS += st.gpuExecSeconds
+                        gscLog.encodeS += st.encodeSeconds
+                        if st.isKey {
+                            gscLog.keys += 1
+                            gscLog.keyQs.append(st.qUsed)
+                        }
+                    }
+                }
+                return BenchPipelinedEncoder(g, vtPipeline)
+            case VideoCodec.av1:
+                let h = HybridRegionEncoder(callbackQueue: .main)
+                h.targetPercent = targetPct
+                h.useKeyComplexity = useComplexity
+                return BenchPipelinedEncoder(h, vtPipeline)
+            case VideoCodec.hevc:
+                return BenchPipelinedEncoder(VTHEVCRegionEncoder(callbackQueue: .main), vtPipeline)
+            default:
+                return nil
+            }
+        }
+        decoderFactory = { codec in
+            switch codec {
+            case VideoCodec.gsc4:
+                let d = GSCRegionDecoder(backend: gscBackend)
+                gscDecoders.append(d)
+                return scored(d)
+            case VideoCodec.av1:
+                if VTRegionDecoder.canDecodeAV1 && (!colorMode.is10Bit || VTRegionDecoder.canDecodeAV1_10Bit) {
+                    return scored(VTRegionDecoder())
+                }
+                let d = OwnAV1RegionDecoder()
+                ownDecoders.append(d)
+                return scored(d)
+            case VideoCodec.hevc:
+                return scored(VTRegionDecoder())
+            default:
+                return nil
+            }
+        }
+        hostCodecs = [VideoCodec.gsc4, VideoCodec.av1, VideoCodec.hevc]
+        viewerCodecs = [VideoCodec.gsc4, VideoCodec.av1, VideoCodec.hevc]
     default:
-        throw BenchError("--video expects mock, vt, av1, hybrid, av1-hevc or hybrid-hevc")
+        throw BenchError("--video expects mock, vt, av1, hybrid, av1-hevc, hybrid-hevc, gsc4 or gsc4-hybrid-hevc")
     }
     if videoFaults.active, let real = decoderFactory {
-        // (real() made the own decoder last, when it's ours)
-        let own = viewerDecoder == "own" || c444
-        decoderFactory = { FaultingDecoder(real(), videoFaults, checking: own ? ownDecoders.last : nil) }
+        // (real(codec) made the own decoder last, when it's ours)
+        let own = videoMode == "hybrid" && (viewerDecoder == "own" || c444)
+        decoderFactory = { codec in
+            guard let inner = real(codec) else { return nil }
+            return FaultingDecoder(inner, videoFaults, checking: own ? ownDecoders.last : nil)
+        }
     }
     let host = HostEngine(width: width, height: height, transport: link.a,
                           videoEncoderFactory: encoderFactory,
                           videoCodecPreference: hostCodecs,
-                          videoAV1FromGlassAct: videoMode == "hybrid" || videoMode == "hybrid-hevc",
+                          videoAV1FromGlassAct: videoMode == "hybrid" || videoMode == "hybrid-hevc" || videoMode == "gsc4-hybrid-hevc",
                           colorMode: colorMode)
     if opts.has("no-handoff") { host.overlayHandoff = false }
     if opts.has("no-codec-upgrade") { host.upgradesLiveRegions = false }
@@ -277,9 +437,14 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
             if videoMode == "hybrid-hevc" && decChoice == "vt" && VTRegionDecoder.canDecodeAV1 {
                 vCaps |= WireCaps.videoMultiRegion
             }
+        } else if videoMode == "gsc4-hybrid-hevc" {
+            vCaps |= WireCaps.videoAV1GlassAct | WireCaps.videoAV1_10Bit
+            if VTRegionDecoder.canDecodeAV1 {
+                vCaps |= WireCaps.videoAV1 | WireCaps.videoReducedFrames | WireCaps.videoMultiRegion
+            }
         }
         nonisolated(unsafe) let makeDec = decoderFactory
-        viewer = ViewerEngine(transport: link.b, videoDecoders: ViewerVideoDecoders(caps: vCaps) { _ in makeDec() })
+        viewer = ViewerEngine(transport: link.b, videoDecoders: ViewerVideoDecoders(caps: vCaps) { codec in makeDec(codec) })
     } else {
         viewer = ViewerEngine(transport: link.b, videoDecoders: nil)
     }
@@ -326,7 +491,7 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
     // onto the main queue (this rig's engine queue). Every submitted frame is
     // delivered before virtual time moves on (BenchVTPipeline).
     func drainVTOutput() {
-        if videoMode == "vt" || videoMode == "av1" || videoMode == "av1-hevc" || videoMode == "hybrid" || videoMode == "hybrid-hevc" { vtPipeline.drain() }
+        if isRealAsyncVideo { vtPipeline.drain() }
     }
 
     // Video coverage: how much of the replay's screen-time the viewer
@@ -695,7 +860,7 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
       cpu viewer: datagrams \(ms(timings.viewerDatagram))  video \(ms(timings.viewerVideo))  \
     control \(ms(timings.viewerControl))  tick \(ms(timings.viewerTick))
     """)
-    if videoMode == "vt" || videoMode == "av1" || videoMode == "av1-hevc" || videoMode == "hybrid" || videoMode == "hybrid-hevc" {
+    if isRealAsyncVideo {
         print(score.summary(videoBytes: host.stats.videoBytesSent))
         if score.rgbEvery > 0 { print(score.rgbSummary()) }
         print(score.decodeTimeSummary)
@@ -709,6 +874,18 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
                   + "ms a frame: key decode \(each(sum(\.keyDecodeNS), k)) + conversion \(each(sum(\.keyConvertNS), k)) · "
                   + "inter decode \(each(sum(\.decodeNS) - sum(\.keyDecodeNS), n - k)) + conversion \(each(sum(\.convertNS) - sum(\.keyConvertNS), n - k))")
         }
+        if !gscDecoders.isEmpty {
+            let st = gscDecoders.map(\.stats)
+            func sum(_ f: (GSCRegionDecoder.Stats) -> UInt64) -> Double { Double(st.map(f).reduce(0, +)) / 1e6 }
+            let n = st.map(\.framesShown).reduce(0, +)
+            let k = st.map(\.keyFramesShown).reduce(0, +)
+            let m = st.map(\.metalFramesShown).reduce(0, +)
+            let fails = st.map(\.failures).reduce(0, +)
+            func each(_ total: Double, _ count: Int) -> String { count == 0 ? "-" : String(format: "%.2f", total / Double(count)) }
+            print("  gsc4 decoder: \(gscDecoders.count) started, \(n) frames shown (\(k) key, \(m) metal), \(fails) failed · "
+                  + "ms a frame: key \(each(sum(\.keyTotalNS), k)) · inter \(each(sum(\.totalNS) - sum(\.keyTotalNS), n - k)) "
+                  + "(cpu parse \(each(sum(\.cpuParseNS), n)) + gpu \(each(sum(\.gpuExecNS), n)))")
+        }
         if videoFaults.active {
             print(videoFaults.summary + " · sync requests ignored by the Host \(host.stats.videoSyncRequestsIgnored)"
                   + " · stream resets the Host saw \(host.stats.videoChannelResets)")
@@ -717,6 +894,16 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
             let (qs, keys, keyQ) = hybridLog.lock.withLock { (hybridLog.qindex.sorted(), hybridLog.keys, hybridLog.keyQindex) }
             func at(_ p: Double) -> Int { qs.isEmpty ? -1 : qs[min(qs.count - 1, Int(Double(qs.count) * p))] }
             print("  hybrid: \(qs.count) frames, \(keys) key frames at qindex \(keyQ) · qindex p10 \(at(0.1)) p50 \(at(0.5)) p90 \(at(0.9)) max \(qs.last ?? -1)")
+        }
+        let (gqs, gkeys, gkeyQ, ggpuS, gencS) = gscLog.lock.withLock {
+            (gscLog.qs.sorted(), gscLog.keys, gscLog.keyQs, gscLog.gpuExecS, gscLog.encodeS)
+        }
+        if !gqs.isEmpty {
+            func at(_ p: Double) -> Int { gqs[min(gqs.count - 1, Int(Double(gqs.count) * p))] }
+            let n = Double(gqs.count)
+            print(String(format: "  gsc4: %d frames, %d key frames at q %@ · q p10 %d p50 %d p90 %d max %d · gpu %.2f ms/f · total %.2f ms/f",
+                         gqs.count, gkeys, "\(gkeyQ)", at(0.1), at(0.5), at(0.9), gqs.last ?? -1,
+                         ggpuS / n * 1000, gencS / n * 1000))
         }
         print("  \(videoMode!): \(vtPipeline.submits) submits took \(ms(vtPipeline.submitNS)) of host encode  "
               + "waited \(ms(vtPipeline.waitNS)) for output (max \(ms(vtPipeline.maxWaitNS)) at one step)  "
@@ -846,7 +1033,9 @@ final class BenchPipelinedEncoder: VideoRegionEncoder {
     }
     func setMaxFrameQP(_ qp: Int?) { inner.setMaxFrameQP(qp ?? pipeline.defaultMaxFrameQP) }
     func setSmoothMotion(_ on: Bool) { inner.setSmoothMotion(on) }
+    func setPreferSharpness(_ on: Bool) { inner.setPreferSharpness(on) }
     func setColorMode(_ mode: ColorMode) { inner.setColorMode(mode) }
+    func setTargetFrameRate(_ hz: Int) { inner.setTargetFrameRate(hz) }
 
     /// The stopped encoder drops deliveries still queued.
     func stop() {

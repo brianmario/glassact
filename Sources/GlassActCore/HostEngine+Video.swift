@@ -188,7 +188,9 @@ extension HostEngine {
         }
         guard w * h >= tandemMinPixels, r1 - r0 + 1 >= 4 else { return false }
         let allowed = allowedVideoCodecs
-        guard allowed.contains(VideoCodec.hevc), allowed.contains(VideoCodec.av1) else { return false }
+        // Yield when a higher-ranked single-region codec (e.g. 4:4:4 `VideoCodec.gsc4`)
+        // leads `allowedVideoCodecs` so 2-region 4:2:0 HEVC+AV1 tandem never preempts it.
+        guard allowed.first == VideoCodec.av1, allowed.contains(VideoCodec.hevc) else { return false }
         // On thin links, bandwidth (not single-encoder throughput) is the
         // bottleneck: keep single-region AV1 for full-frame prediction and one
         // keyframe instead of splitting across two codecs.

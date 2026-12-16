@@ -25,11 +25,12 @@ let package = Package(
         // decoder (GlassActAV1Decode) link the Rust library (scripts/build-rust, which the apps'
         // Xcode targets run).
         .library(name: "GlassAct", targets: ["GlassActWire", "GlassActCodec", "GlassActCore", "GlassActTransport", "GlassActSession",
-                                             "GlassActShare", "GlassActHybridVideo", "GlassActAV1Decode"]),
-        // What a viewer needs, without the Host's screen capture and AV1 encoder
-        // (GlassActShare, GlassActHybridVideo: macOS only): the iPad Viewer links this.
+                                             "GlassActShare", "GlassActHybridVideo", "GlassActAV1Decode",
+                                             "GlassActGSCVideo", "GlassActGSCDecode"]),
+        // What a viewer needs, without the Host's screen capture and video encoders
+        // (GlassActShare, GlassActHybridVideo, GlassActGSCVideo: macOS only): the iPad Viewer links this.
         .library(name: "GlassActViewer", targets: ["GlassActWire", "GlassActCodec", "GlassActCore", "GlassActTransport", "GlassActSession",
-                                                   "GlassActAV1Decode"]),
+                                                   "GlassActAV1Decode", "GlassActGSCDecode"]),
         // Minimal library for the Host's sandboxed network XPC service (#35):
         // QUIC/TLS, wire deframing & validation, and flat C libxpc IPC — no AppKit,
         // ScreenCaptureKit, Sparkle, codecs, or capture/input logic.
@@ -107,6 +108,15 @@ let package = Package(
                 .linkedLibrary("glassact_rust"),
             ]
         ),
+        // Glass Act's GPU-native 8-bit 4:4:4 YCoCg-R screen video codec (`GSC4`,
+        // rust/gpu-codec, linked via the same umbrella static library libglassact_rust.a).
+        .target(
+            name: "GlassActGSCC",
+            linkerSettings: [
+                .unsafeFlags(["-L", Context.packageDirectory + "/.build/rust"], .when(platforms: [.macOS])),
+                .linkedLibrary("glassact_rust"),
+            ]
+        ),
         // The host half of the Metal encoder and the hybrid encoder's CPU closed
         // loop (also Rust): the structures the host fills for the kernels
         // (include/av1enc/gp.h).
@@ -145,6 +155,20 @@ let package = Package(
         .target(
             name: "GlassActAV1Decode",
             dependencies: ["AV1Core", "GlassActCore", "GlassActWire"],
+            swiftSettings: strictLibrary
+        ),
+        // GPU-native 8-bit 4:4:4 YCoCg-R `GSC4` region encoder (`GSCRegionEncoder`) and leaky-bucket
+        // rate controller (`GSCRateController`) for macOS Hosts (`Apple7+` Metal 3.1 GPUs).
+        .target(
+            name: "GlassActGSCVideo",
+            dependencies: ["GlassActGSCC", "GlassActCore", "GlassActWire", "GlassActSync"],
+            swiftSettings: strictLibrary
+        ),
+        // Viewer-side `GSC4` region decoder (`GSCRegionDecoder`, Metal GPU with bit-exact CPU
+        // fallback) for macOS 14.4+ and iPadOS 27+.
+        .target(
+            name: "GlassActGSCDecode",
+            dependencies: ["GlassActGSCC", "GlassActCore", "GlassActWire"],
             swiftSettings: strictLibrary
         ),
         // av1gpu's random legal records and CPU reference engine, for tests (Rust too).
@@ -197,7 +221,8 @@ let package = Package(
         .executableTarget(
             name: "glassact-bench",
             dependencies: ["GlassActWire", "GlassActCodec", "GlassActCore", "GlassActTransport", "GlassActShare",
-                           "GlassActAV1", "AV1Core", "libaom", "GlassActLibaom", "GlassActHybridVideo", "GlassActAV1Decode", "GlassActSync"],
+                           "GlassActAV1", "AV1Core", "libaom", "GlassActLibaom", "GlassActHybridVideo", "GlassActAV1Decode",
+                           "GlassActGSCVideo", "GlassActGSCDecode", "GlassActSync"],
             swiftSettings: strict
         ),
         // A Host with a synthetic screen, for developing a viewer (the iPad
@@ -227,6 +252,8 @@ let package = Package(
                                                          "GlassActHybridVideo", "GlassActTransport", "GlassActCodec"],
                     swiftSettings: strict),
         .testTarget(name: "HybridVideoTests", dependencies: ["GlassActHybridVideo", "GlassActCore", "GlassActWire", "AV1Core", "GlassActAV1Decode", "GlassActLibaom", "GlassActTestSupport"],
+                    swiftSettings: strict),
+        .testTarget(name: "GSCVideoTests", dependencies: ["GlassActGSCVideo", "GlassActGSCDecode", "GlassActGSCC", "GlassActCore", "GlassActTransport", "GlassActWire", "GlassActCodec", "GlassActSync", "GlassActTestSupport"],
                     swiftSettings: strict),
         .testTarget(name: "TransportTests", dependencies: ["GlassActTransport", "GlassActWire", "GlassActCodec", "GlassActCore", "GlassActSync", "GlassActTestSupport"], swiftSettings: strict),
     ]

@@ -1,0 +1,885 @@
+//! C ABI exported for Swift (`Sources/GlassActGSCC/include/glassact_gsc.h`).
+//!
+//! Every `extern "C"` entry point checks pointers/bounds and wraps Rust execution in
+//! `std::panic::catch_unwind` so untrusted wire bytes or FFI errors never unwind across C (`INV-6`).
+
+use core::ffi::{c_char, c_int};
+use core::ptr;
+use core::slice;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::time::Instant;
+
+#[cfg(target_os = "macos")]
+use crate::codec::EncoderConfig;
+use crate::codec::{DecoderSession, GSCC_LEN, encode_gscc, parse_gscc};
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+use crate::metal::MetalContext;
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+use crate::metal_decoder::{MetalDecoderSession, warmup_decoder_pipelines};
+#[cfg(target_os = "macos")]
+use crate::metal_encoder::{
+    MetalEncoderSession, encoder_pipelines_ready, warmup_encoder_pipelines,
+};
+
+/// Per-frame encode metadata mirrored in `glassact_gsc.h`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GGSCEncodeInfo {
+    pub is_key: u8,
+    pub q_used: u8,
+    pub _pad: u16,
+    pub sb_changed: u32,
+    pub sb_total: u32,
+    pub gpu_exec_s: f64,
+    pub total_s: f64,
+}
+
+/// Per-frame decode metadata mirrored in `glassact_gsc.h`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GGSCDecodeInfo {
+    pub is_key: u8,
+    pub used_metal: u8,
+    pub _pad: u16,
+    pub _pad2: u32,
+    pub cpu_parse_s: f64,
+    pub gpu_exec_s: f64,
+    pub total_s: f64,
+}
+
+/// Opaque Metal GPU `GSC4` encoder handle (macOS only).
+pub struct GGSCMetalEncoder {
+    #[cfg(target_os = "macos")]
+    inner: MetalEncoderSession,
+    #[cfg(not(target_os = "macos"))]
+    _unused: u8,
+}
+
+enum DecoderBackend {
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    Metal(Box<MetalDecoderSession>),
+    Cpu {
+        session: Box<DecoderSession>,
+        bgra: Vec<u8>,
+    },
+}
+
+/// Opaque region-size-capped `GSC4` decoder handle (Metal GPU with bit-exact CPU fallback).
+pub struct GGSCDecoder {
+    expected_w: usize,
+    backend: DecoderBackend,
+}
+
+/// Writes an 8-byte `gscC` `VIDEO_START` configuration record into `out_cfg`.
+/// Returns `8` on success, or `0` if `out_cfg` is null or `out_cap < 8`.
+///
+/// # Safety
+/// `out_cfg` must be writable for `out_cap` bytes when non-null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ggsc_encode_config(
+    enable_patch_cache: c_int,
+    out_cfg: *mut u8,
+    out_cap: usize,
+) -> usize {
+    if out_cfg.is_null() || out_cap < GSCC_LEN {
+        return 0;
+    }
+    let rec = encode_gscc(enable_patch_cache != 0);
+    // SAFETY: caller guarantees `out_cfg` is writable for `out_cap >= GSCC_LEN` bytes.
+    unsafe {
+        ptr::copy_nonoverlapping(rec.as_ptr(), out_cfg, GSCC_LEN);
+    }
+    GSCC_LEN
+}
+
+/// Validates an 8-byte `gscC` `VIDEO_START` configuration record (`INV-6`).
+/// Writes `0` or `1` to `out_patch_cache` when non-null. Returns `1` if valid, `0` otherwise.
+///
+/// # Safety
+/// `cfg` must be readable for `cfg_len` bytes when non-null; `out_patch_cache` writable if non-null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ggsc_validate_config(
+    cfg: *const u8,
+    cfg_len: usize,
+    out_patch_cache: *mut c_int,
+) -> c_int {
+    if cfg.is_null() || cfg_len != GSCC_LEN {
+        return 0;
+    }
+    // SAFETY: caller guarantees `cfg` is valid for `cfg_len` bytes.
+    let bytes = unsafe { slice::from_raw_parts(cfg, cfg_len) };
+    let Ok(Ok(parsed)) = catch_unwind(AssertUnwindSafe(|| parse_gscc(bytes))) else {
+        return 0;
+    };
+    if !out_patch_cache.is_null() {
+        // SAFETY: caller guarantees `out_patch_cache` is writable.
+        unsafe {
+            *out_patch_cache = c_int::from(parsed.enable_patch_cache);
+        }
+    }
+    1
+}
+
+/// Returns `1` when a physical Apple-silicon `Apple7+` Metal GPU is available, `0` otherwise.
+#[unsafe(no_mangle)]
+pub extern "C" fn ggsc_has_capable_gpu() -> c_int {
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    {
+        catch_unwind(MetalContext::has_capable_gpu)
+            .map(c_int::from)
+            .unwrap_or(0)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    {
+        0
+    }
+}
+
+/// Returns `MTLDevice.recommendedMaxWorkingSetSize` in bytes on the default Apple7+ GPU, or `0`.
+#[unsafe(no_mangle)]
+pub extern "C" fn ggsc_metal_recommended_max_working_set_size() -> u64 {
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    {
+        catch_unwind(MetalContext::default_recommended_max_working_set_size).unwrap_or(0)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    {
+        0
+    }
+}
+
+/// Copies the capable Metal GPU's UTF-8 name into `dst` (NUL-terminated when `dst_cap > 0`).
+/// Returns the full UTF-8 byte length (excluding NUL), or `0` if no capable GPU is available.
+///
+/// # Safety
+/// `dst` must be writable for `dst_cap` bytes when non-null and `dst_cap > 0`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ggsc_copy_gpu_device_name(dst: *mut c_char, dst_cap: usize) -> usize {
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    {
+        let Ok(Some(name)) = catch_unwind(MetalContext::default_capable_device_name) else {
+            return 0;
+        };
+        let bytes = name.as_bytes();
+        if !dst.is_null() && dst_cap > 0 {
+            let copy_len = bytes.len().min(dst_cap - 1);
+            // SAFETY: caller guarantees `dst` is writable for `dst_cap` bytes.
+            unsafe {
+                ptr::copy_nonoverlapping(bytes.as_ptr(), dst.cast::<u8>(), copy_len);
+                *dst.add(copy_len) = 0;
+            }
+        }
+        bytes.len()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    {
+        let _ = (dst, dst_cap);
+        0
+    }
+}
+
+/// Compiles and caches the 35 `GSC4` Metal encoder compute pipelines process-wide (macOS).
+/// Writes compile duration in seconds to `out_compile_s` when non-null. Returns `1` on success.
+///
+/// # Safety
+/// `out_compile_s` must be null or a valid writable pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ggsc_metal_encoder_warmup(out_compile_s: *mut f64) -> c_int {
+    #[cfg(target_os = "macos")]
+    {
+        let Ok(Ok((_name, secs))) = catch_unwind(warmup_encoder_pipelines) else {
+            return 0;
+        };
+        if !out_compile_s.is_null() {
+            // SAFETY: caller guarantees `out_compile_s` is writable.
+            unsafe {
+                *out_compile_s = secs;
+            }
+        }
+        1
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = out_compile_s;
+        0
+    }
+}
+
+/// Non-blocking check returning `1` once `ggsc_metal_encoder_warmup` has completed, else `0`.
+#[unsafe(no_mangle)]
+pub extern "C" fn ggsc_metal_encoder_is_ready() -> c_int {
+    #[cfg(target_os = "macos")]
+    {
+        c_int::from(encoder_pipelines_ready())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        0
+    }
+}
+
+/// Creates a Metal GPU `GSC4` encoder pre-sized for `(width, height)` (`INV-7`), or returns null.
+#[unsafe(no_mangle)]
+pub extern "C" fn ggsc_metal_encoder_new(
+    initial_q: u8,
+    enable_patch_cache: c_int,
+    width: u32,
+    height: u32,
+) -> *mut GGSCMetalEncoder {
+    #[cfg(target_os = "macos")]
+    {
+        if width > 16384 || height > 16384 {
+            return ptr::null_mut();
+        }
+        let cfg = EncoderConfig {
+            q: initial_q.clamp(1, 63),
+            enable_patch_cache: enable_patch_cache != 0,
+            ..Default::default()
+        };
+        let Ok(Ok(inner)) = catch_unwind(AssertUnwindSafe(|| {
+            MetalEncoderSession::new_sized(cfg, width as usize, height as usize)
+        })) else {
+            return ptr::null_mut();
+        };
+        Box::into_raw(Box::new(GGSCMetalEncoder { inner }))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (initial_q, enable_patch_cache, width, height);
+        ptr::null_mut()
+    }
+}
+
+/// Frees a `GGSCMetalEncoder` handle (releasing its 5K DPB `MTLBuffer`s and worker threads).
+///
+/// # Safety
+/// `enc` must be null or a unique pointer returned by `ggsc_metal_encoder_new`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ggsc_metal_encoder_free(enc: *mut GGSCMetalEncoder) {
+    if !enc.is_null() {
+        // SAFETY: caller upholds unique ownership from `ggsc_metal_encoder_new`.
+        let _ = catch_unwind(AssertUnwindSafe(|| unsafe { drop(Box::from_raw(enc)) }));
+    }
+}
+
+/// Dynamically sets the active quantizer index (`1..=63`) for subsequent frames.
+///
+/// # Safety
+/// `enc` must be null or valid for exclusive access.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ggsc_metal_encoder_set_q(enc: *mut GGSCMetalEncoder, q: u8) {
+    #[cfg(target_os = "macos")]
+    {
+        if !enc.is_null() {
+            // SAFETY: caller guarantees exclusive access.
+            unsafe { (*enc).inner.set_q(q) };
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (enc, q);
+    }
+}
+
+/// Encodes an 8-bit strided `BGRA8` frame (`src_row_bytes >= width * 4`) on the Metal GPU.
+/// On success, returns `1` and sets `*out_ptr` / `*out_len` to the session's reusable bitstream
+/// buffer (valid until the next call on `enc`). Returns `0` on error.
+///
+/// # Safety
+/// `enc` must be valid for exclusive access; `bgra` readable for `bgra_len` bytes; `out_ptr` and
+/// `out_len` non-null writable pointers; `out_info` null or writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ggsc_metal_encoder_encode_bgra(
+    enc: *mut GGSCMetalEncoder,
+    bgra: *const u8,
+    bgra_len: usize,
+    src_row_bytes: usize,
+    width: u32,
+    height: u32,
+    force_key: c_int,
+    out_ptr: *mut *const u8,
+    out_len: *mut usize,
+    out_info: *mut GGSCEncodeInfo,
+) -> c_int {
+    #[cfg(target_os = "macos")]
+    {
+        if enc.is_null()
+            || bgra.is_null()
+            || out_ptr.is_null()
+            || out_len.is_null()
+            || bgra_len == 0
+            || width == 0
+            || height == 0
+        {
+            return 0;
+        }
+        // SAFETY: caller guarantees valid disjoint buffers and exclusive encoder access.
+        let session = unsafe { &mut (*enc).inner };
+        let src = unsafe { slice::from_raw_parts(bgra, bgra_len) };
+        let res = catch_unwind(AssertUnwindSafe(|| {
+            session
+                .encode_bgra_strided_borrow(
+                    src,
+                    src_row_bytes,
+                    width as usize,
+                    height as usize,
+                    force_key != 0,
+                )
+                .map(|(bytes, info)| (bytes.as_ptr(), bytes.len(), info))
+        }));
+        let Ok(Ok((ptr_out, len_out, info))) = res else {
+            return 0;
+        };
+        // SAFETY: caller guarantees `out_ptr`, `out_len`, and optional `out_info` are writable.
+        unsafe {
+            *out_ptr = ptr_out;
+            *out_len = len_out;
+            if !out_info.is_null() {
+                *out_info = GGSCEncodeInfo {
+                    is_key: u8::from(info.is_key),
+                    q_used: info.q_used,
+                    _pad: 0,
+                    sb_changed: info.sb_changed,
+                    sb_total: info.sb_total,
+                    gpu_exec_s: info.timing.gpu_exec_s,
+                    total_s: info.timing.total_s,
+                };
+            }
+        }
+        1
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (
+            enc,
+            bgra,
+            bgra_len,
+            src_row_bytes,
+            width,
+            height,
+            force_key,
+            out_ptr,
+            out_len,
+            out_info,
+        );
+        0
+    }
+}
+
+/// Compiles and caches the 18 `GSC4` Metal decoder compute pipelines process-wide (macOS & iPadOS).
+/// Writes compile duration in seconds to `out_compile_s` when non-null. Returns `1` on success.
+///
+/// # Safety
+/// `out_compile_s` must be null or a valid writable pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ggsc_metal_decoder_warmup(out_compile_s: *mut f64) -> c_int {
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    {
+        let Ok(Ok((_name, secs))) = catch_unwind(warmup_decoder_pipelines) else {
+            return 0;
+        };
+        if !out_compile_s.is_null() {
+            // SAFETY: caller guarantees `out_compile_s` is writable.
+            unsafe {
+                *out_compile_s = secs;
+            }
+        }
+        1
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    {
+        let _ = out_compile_s;
+        0
+    }
+}
+
+/// Creates a region-size-capped `GSC4` decoder validated against the 8-byte `VIDEO_START` `gscC`
+/// config (`INV-6`). Uses `MetalDecoderSession` when `allow_metal != 0` and an Apple7+ GPU is
+/// present, otherwise falls back seamlessly to bit-exact CPU `DecoderSession`.
+///
+/// # Safety
+/// `cfg` must be readable for `cfg_len` bytes when non-null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ggsc_decoder_new(
+    cfg: *const u8,
+    cfg_len: usize,
+    expected_width: u32,
+    expected_height: u32,
+    allow_metal: c_int,
+) -> *mut GGSCDecoder {
+    if cfg.is_null()
+        || cfg_len != GSCC_LEN
+        || expected_width == 0
+        || expected_height == 0
+        || expected_width > 16384
+        || expected_height > 16384
+    {
+        return ptr::null_mut();
+    }
+    // SAFETY: caller guarantees `cfg` is readable for `cfg_len == GSCC_LEN` bytes.
+    let cfg_bytes = unsafe { slice::from_raw_parts(cfg, cfg_len) };
+    let res = catch_unwind(AssertUnwindSafe(|| -> Option<GGSCDecoder> {
+        let parsed = parse_gscc(cfg_bytes).ok()?;
+        let ew = expected_width as usize;
+        let eh = expected_height as usize;
+        let bgra_bytes = ew.checked_mul(eh)?.checked_mul(4)?;
+
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        if allow_metal != 0
+            && MetalContext::has_capable_gpu()
+            && let Ok(metal_dec) = MetalDecoderSession::new_capped(
+                parsed.enable_patch_cache,
+                expected_width,
+                expected_height,
+            )
+        {
+            return Some(GGSCDecoder {
+                expected_w: ew,
+                backend: DecoderBackend::Metal(Box::new(metal_dec)),
+            });
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+        let _ = allow_metal;
+
+        let cpu_dec =
+            DecoderSession::new_capped(parsed.enable_patch_cache, expected_width, expected_height)
+                .ok()?;
+        Some(GGSCDecoder {
+            expected_w: ew,
+            backend: DecoderBackend::Cpu {
+                session: Box::new(cpu_dec),
+                bgra: vec![0u8; bgra_bytes],
+            },
+        })
+    }));
+    match res {
+        Ok(Some(dec)) => Box::into_raw(Box::new(dec)),
+        _ => ptr::null_mut(),
+    }
+}
+
+/// Frees a `GGSCDecoder` handle (releasing DPB buffers immediately).
+///
+/// # Safety
+/// `dec` must be null or a unique pointer returned by `ggsc_decoder_new`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ggsc_decoder_free(dec: *mut GGSCDecoder) {
+    if !dec.is_null() {
+        // SAFETY: caller upholds unique ownership from `ggsc_decoder_new`.
+        let _ = catch_unwind(AssertUnwindSafe(|| unsafe { drop(Box::from_raw(dec)) }));
+    }
+}
+
+/// Resets temporal DPB, glyph cache, and rANS priors after stream loss or decode errors.
+///
+/// # Safety
+/// `dec` must be null or valid for exclusive access.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ggsc_decoder_reset(dec: *mut GGSCDecoder) {
+    if dec.is_null() {
+        return;
+    }
+    // SAFETY: caller guarantees exclusive access.
+    let decoder = unsafe { &mut *dec };
+    let _ = catch_unwind(AssertUnwindSafe(|| match &mut decoder.backend {
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        DecoderBackend::Metal(m) => m.reset(),
+        DecoderBackend::Cpu { session, .. } => session.reset(),
+    }));
+}
+
+/// Returns `1` if `dec` is backed by `MetalDecoderSession`, `0` if backed by CPU `DecoderSession`.
+///
+/// # Safety
+/// `dec` must be null or a valid pointer to `GGSCDecoder`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ggsc_decoder_is_metal(dec: *const GGSCDecoder) -> c_int {
+    if dec.is_null() {
+        return 0;
+    }
+    // SAFETY: caller guarantees `dec` is valid for shared access.
+    match unsafe { &(*dec).backend } {
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        DecoderBackend::Metal(_) => 1,
+        DecoderBackend::Cpu { .. } => 0,
+    }
+}
+
+/// Decodes one `GSC4` frame into the decoder's persistent unified-memory `BGRA8` buffer (`INV-7`),
+/// returning `1` on success and setting `*out_bgra_ptr`, `*out_bgra_len`, and `*out_row_bytes`
+/// (valid until the next call on `dec`). Returns `0` on any validation or decode error (`INV-6`).
+///
+/// # Safety
+/// `dec` must be valid for exclusive access; `data` readable for `data_len` bytes; output pointers
+/// (`out_bgra_ptr`, `out_bgra_len`, `out_row_bytes`) non-null writable; `out_info` null or writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ggsc_decoder_decode_bgra(
+    dec: *mut GGSCDecoder,
+    data: *const u8,
+    data_len: usize,
+    out_bgra_ptr: *mut *const u8,
+    out_bgra_len: *mut usize,
+    out_row_bytes: *mut usize,
+    out_info: *mut GGSCDecodeInfo,
+) -> c_int {
+    if dec.is_null()
+        || data.is_null()
+        || out_bgra_ptr.is_null()
+        || out_bgra_len.is_null()
+        || out_row_bytes.is_null()
+        || data_len == 0
+    {
+        return 0;
+    }
+    // SAFETY: caller guarantees exclusive access and valid input slice.
+    let decoder = unsafe { &mut *dec };
+    let input = unsafe { slice::from_raw_parts(data, data_len) };
+    let row_bytes = decoder.expected_w * 4;
+
+    let res = catch_unwind(AssertUnwindSafe(
+        || -> Option<(*const u8, usize, GGSCDecodeInfo)> {
+            match &mut decoder.backend {
+                #[cfg(any(target_os = "macos", target_os = "ios"))]
+                DecoderBackend::Metal(m) => {
+                    let (slice, is_key, timing) = m.decode_frame_bgra_with_info(input).ok()?;
+                    Some((
+                        slice.as_ptr(),
+                        slice.len(),
+                        GGSCDecodeInfo {
+                            is_key: u8::from(is_key),
+                            used_metal: 1,
+                            _pad: 0,
+                            _pad2: 0,
+                            cpu_parse_s: timing.cpu_parse_s,
+                            gpu_exec_s: timing.gpu_exec_s,
+                            total_s: timing.total_s,
+                        },
+                    ))
+                }
+                DecoderBackend::Cpu { session, bgra } => {
+                    let t0 = Instant::now();
+                    let is_key = session
+                        .decode_frame_bgra_strided(input, bgra, row_bytes)
+                        .ok()?;
+                    let dt = t0.elapsed().as_secs_f64();
+                    Some((
+                        bgra.as_ptr(),
+                        bgra.len(),
+                        GGSCDecodeInfo {
+                            is_key: u8::from(is_key),
+                            used_metal: 0,
+                            _pad: 0,
+                            _pad2: 0,
+                            cpu_parse_s: dt,
+                            gpu_exec_s: 0.0,
+                            total_s: dt,
+                        },
+                    ))
+                }
+            }
+        },
+    ));
+
+    let Ok(Some((ptr_out, len_out, info))) = res else {
+        return 0;
+    };
+    // SAFETY: caller guarantees writable output pointers.
+    unsafe {
+        *out_bgra_ptr = ptr_out;
+        *out_bgra_len = len_out;
+        *out_row_bytes = row_bytes;
+        if !out_info.is_null() {
+            *out_info = info;
+        }
+    }
+    1
+}
+
+/// Decodes one `GSC4` frame directly into a caller-provided strided `BGRA8` buffer
+/// (`dst_row_bytes >= expected_width * 4`). Returns `1` on success, `0` on error (`INV-6`).
+///
+/// # Safety
+/// `dec` must be valid for exclusive access; `data` readable for `data_len` bytes; `dst` writable
+/// for `dst_len` bytes and disjoint from `data`; `out_info` null or writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ggsc_decoder_decode_into_bgra(
+    dec: *mut GGSCDecoder,
+    data: *const u8,
+    data_len: usize,
+    dst: *mut u8,
+    dst_len: usize,
+    dst_row_bytes: usize,
+    out_info: *mut GGSCDecodeInfo,
+) -> c_int {
+    if dec.is_null() || data.is_null() || dst.is_null() || data_len == 0 || dst_len == 0 {
+        return 0;
+    }
+    // SAFETY: caller guarantees valid disjoint buffers and exclusive decoder access.
+    let decoder = unsafe { &mut *dec };
+    let input = unsafe { slice::from_raw_parts(data, data_len) };
+    let output = unsafe { slice::from_raw_parts_mut(dst, dst_len) };
+
+    let res = catch_unwind(AssertUnwindSafe(|| -> Option<GGSCDecodeInfo> {
+        match &mut decoder.backend {
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            DecoderBackend::Metal(m) => {
+                let (is_key, timing) = m
+                    .decode_frame_into_bgra_strided(input, output, dst_row_bytes)
+                    .ok()?;
+                Some(GGSCDecodeInfo {
+                    is_key: u8::from(is_key),
+                    used_metal: 1,
+                    _pad: 0,
+                    _pad2: 0,
+                    cpu_parse_s: timing.cpu_parse_s,
+                    gpu_exec_s: timing.gpu_exec_s,
+                    total_s: timing.total_s,
+                })
+            }
+            DecoderBackend::Cpu { session, .. } => {
+                let t0 = Instant::now();
+                let is_key = session
+                    .decode_frame_bgra_strided(input, output, dst_row_bytes)
+                    .ok()?;
+                let dt = t0.elapsed().as_secs_f64();
+                Some(GGSCDecodeInfo {
+                    is_key: u8::from(is_key),
+                    used_metal: 0,
+                    _pad: 0,
+                    _pad2: 0,
+                    cpu_parse_s: dt,
+                    gpu_exec_s: 0.0,
+                    total_s: dt,
+                })
+            }
+        }
+    }));
+
+    let Ok(Some(info)) = res else {
+        return 0;
+    };
+    if !out_info.is_null() {
+        // SAFETY: caller guarantees `out_info` is writable.
+        unsafe {
+            *out_info = info;
+        }
+    }
+    1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::codec::{EncoderConfig, EncoderSession};
+
+    #[test]
+    fn capi_config_and_decoder_roundtrip_plus_hostile_inputs() {
+        unsafe {
+            let mut cfg = [0u8; 8];
+            assert_eq!(ggsc_encode_config(1, cfg.as_mut_ptr(), cfg.len()), 8);
+            let mut pc = 0;
+            assert_eq!(ggsc_validate_config(cfg.as_ptr(), cfg.len(), &mut pc), 1);
+            assert_eq!(pc, 1);
+
+            // Bad config rejected
+            let mut bad_cfg = cfg;
+            bad_cfg[4] = 99;
+            assert_eq!(
+                ggsc_validate_config(bad_cfg.as_ptr(), bad_cfg.len(), ptr::null_mut()),
+                0
+            );
+            assert!(
+                ggsc_decoder_new(bad_cfg.as_ptr(), bad_cfg.len(), 64, 64, 1).is_null(),
+                "hostile gscC must return null"
+            );
+
+            // Encode 2 synthetic frames via CPU EncoderSession and test CPU C-ABI decoder
+            let (w, h) = (96usize, 64usize);
+            let mut bgra0 = vec![255u8; w * h * 4];
+            let mut bgra1 = vec![255u8; w * h * 4];
+            for i in 0..(w * h) {
+                bgra0[i * 4] = (i & 255) as u8;
+                bgra0[i * 4 + 1] = ((i * 3) & 255) as u8;
+                bgra0[i * 4 + 2] = ((i * 7) & 255) as u8;
+                bgra1[i * 4] = ((i + 11) & 255) as u8;
+                bgra1[i * 4 + 1] = ((i * 3 + 5) & 255) as u8;
+                bgra1[i * 4 + 2] = ((i * 7) & 255) as u8;
+            }
+            let mut cpu_enc = EncoderSession::new(EncoderConfig {
+                q: 24,
+                threads: 1,
+                ..Default::default()
+            });
+            let f0 = cpu_enc.encode_bgra(&bgra0, w, h, true);
+            let f1 = cpu_enc.encode_bgra(&bgra1, w, h, false);
+
+            let dec_cpu = ggsc_decoder_new(cfg.as_ptr(), cfg.len(), w as u32, h as u32, 0);
+            assert!(!dec_cpu.is_null());
+            assert_eq!(ggsc_decoder_is_metal(dec_cpu), 0);
+
+            // Inter before key fails cleanly
+            let mut out_p: *const u8 = ptr::null();
+            let mut out_l = 0usize;
+            let mut out_rb = 0usize;
+            let mut dinfo = GGSCDecodeInfo::default();
+            assert_eq!(
+                ggsc_decoder_decode_bgra(
+                    dec_cpu,
+                    f1.bytes.as_ptr(),
+                    f1.bytes.len(),
+                    &mut out_p,
+                    &mut out_l,
+                    &mut out_rb,
+                    &mut dinfo,
+                ),
+                0
+            );
+
+            // 16384x16384 dimension bomb fails cleanly
+            let mut bomb = f0.bytes.clone();
+            bomb[4..6].copy_from_slice(&16384u16.to_le_bytes());
+            bomb[6..8].copy_from_slice(&16384u16.to_le_bytes());
+            assert_eq!(
+                ggsc_decoder_decode_bgra(
+                    dec_cpu,
+                    bomb.as_ptr(),
+                    bomb.len(),
+                    &mut out_p,
+                    &mut out_l,
+                    &mut out_rb,
+                    &mut dinfo,
+                ),
+                0
+            );
+
+            // Valid key + inter decode bit-exact
+            assert_eq!(
+                ggsc_decoder_decode_bgra(
+                    dec_cpu,
+                    f0.bytes.as_ptr(),
+                    f0.bytes.len(),
+                    &mut out_p,
+                    &mut out_l,
+                    &mut out_rb,
+                    &mut dinfo,
+                ),
+                1
+            );
+            assert_eq!(dinfo.is_key, 1);
+            assert_eq!(out_rb, w * 4);
+            assert_eq!(slice::from_raw_parts(out_p, out_l), &f0.recon.to_bgra()[..]);
+
+            assert_eq!(
+                ggsc_decoder_decode_bgra(
+                    dec_cpu,
+                    f1.bytes.as_ptr(),
+                    f1.bytes.len(),
+                    &mut out_p,
+                    &mut out_l,
+                    &mut out_rb,
+                    &mut dinfo,
+                ),
+                1
+            );
+            assert_eq!(dinfo.is_key, 0);
+            assert_eq!(slice::from_raw_parts(out_p, out_l), &f1.recon.to_bgra()[..]);
+
+            // If Metal GPU is available (unsandboxed M4 Pro), also test Metal encoder + Metal decoder C ABI!
+            if ggsc_has_capable_gpu() != 0 {
+                let mut name_buf = [0 as c_char; 128];
+                assert!(ggsc_copy_gpu_device_name(name_buf.as_mut_ptr(), name_buf.len()) > 0);
+                assert!(ggsc_metal_recommended_max_working_set_size() > 0);
+                assert_eq!(ggsc_metal_encoder_warmup(ptr::null_mut()), 1);
+                assert_eq!(ggsc_metal_encoder_is_ready(), 1);
+                assert_eq!(ggsc_metal_decoder_warmup(ptr::null_mut()), 1);
+
+                let menc = ggsc_metal_encoder_new(24, 1, w as u32, h as u32);
+                assert!(!menc.is_null());
+                let mdec = ggsc_decoder_new(cfg.as_ptr(), cfg.len(), w as u32, h as u32, 1);
+                assert!(!mdec.is_null());
+                assert_eq!(ggsc_decoder_is_metal(mdec), 1);
+
+                let mut ep: *const u8 = ptr::null();
+                let mut el = 0usize;
+                let mut einfo = GGSCEncodeInfo::default();
+                assert_eq!(
+                    ggsc_metal_encoder_encode_bgra(
+                        menc,
+                        bgra0.as_ptr(),
+                        bgra0.len(),
+                        w * 4,
+                        w as u32,
+                        h as u32,
+                        1,
+                        &mut ep,
+                        &mut el,
+                        &mut einfo,
+                    ),
+                    1
+                );
+                assert_eq!(einfo.is_key, 1);
+                let key_pkt = slice::from_raw_parts(ep, el).to_vec();
+
+                ggsc_metal_encoder_set_q(menc, 30);
+                assert_eq!(
+                    ggsc_metal_encoder_encode_bgra(
+                        menc,
+                        bgra1.as_ptr(),
+                        bgra1.len(),
+                        w * 4,
+                        w as u32,
+                        h as u32,
+                        0,
+                        &mut ep,
+                        &mut el,
+                        &mut einfo,
+                    ),
+                    1
+                );
+                assert_eq!(einfo.is_key, 0);
+                assert_eq!(einfo.q_used, 30);
+                let inter_pkt = slice::from_raw_parts(ep, el).to_vec();
+
+                ggsc_decoder_reset(dec_cpu);
+                for pkt in [&key_pkt, &inter_pkt] {
+                    let mut mp: *const u8 = ptr::null();
+                    let mut ml = 0usize;
+                    let mut mrb = 0usize;
+                    assert_eq!(
+                        ggsc_decoder_decode_bgra(
+                            mdec,
+                            pkt.as_ptr(),
+                            pkt.len(),
+                            &mut mp,
+                            &mut ml,
+                            &mut mrb,
+                            ptr::null_mut(),
+                        ),
+                        1
+                    );
+                    assert_eq!(
+                        ggsc_decoder_decode_bgra(
+                            dec_cpu,
+                            pkt.as_ptr(),
+                            pkt.len(),
+                            &mut out_p,
+                            &mut out_l,
+                            &mut out_rb,
+                            ptr::null_mut(),
+                        ),
+                        1
+                    );
+                    assert_eq!(
+                        slice::from_raw_parts(mp, ml),
+                        slice::from_raw_parts(out_p, out_l)
+                    );
+                }
+
+                ggsc_decoder_free(mdec);
+                ggsc_metal_encoder_free(menc);
+            }
+
+            ggsc_decoder_free(dec_cpu);
+        }
+    }
+}

@@ -1,12 +1,12 @@
-//! Minimal, zero-crate Metal compute runtime wrapper for macOS (`Metal.framework` +
+//! Minimal, zero-crate Metal compute runtime wrapper for macOS and iPadOS (`Metal.framework` +
 //! `Foundation.framework` + `libobjc`).
 //!
-//! Keeps `rust/gpu-codec` strictly `std`-only (zero external crates) while providing
-//! safe-wrapped unified-memory buffers (`MTLResourceStorageModeShared`), MSL 3.1 safe-math
-//! shader compilation, single-command-buffer compute/blit encoding, and hardware GPU timing.
+//! Resolves `MTLCreateSystemDefaultDevice` dynamically via `dlopen` + `dlsym` so the single-object
+//! fat-LTO umbrella `libglassact_rust.a` links cleanly into targets without `Metal.framework`
+//! (such as `HostNetworkService.xpc`).
 //!
-//! Automatically skips GPU execution on Intel Macs and CI hosted-runner paravirtual GPUs
-//! (`has_capable_gpu()` checks `MTLGPUFamilyApple7` and excludes paravirtual devices).
+//! Automatically skips GPU execution on Intel Macs, Simulator without Apple7+, and CI hosted-runner
+//! paravirtual GPUs (`has_capable_gpu()` checks `MTLGPUFamilyApple7` and excludes paravirtual devices).
 
 use core::ffi::{CStr, c_char, c_void};
 use core::marker::PhantomData;
@@ -65,16 +65,48 @@ unsafe extern "C" {
     fn objc_autoreleasePoolPop(pool: *mut c_void);
 }
 
-#[link(name = "Metal", kind = "framework")]
-unsafe extern "C" {
-    fn MTLCreateSystemDefaultDevice() -> Id;
-}
-
 #[link(name = "Foundation", kind = "framework")]
 unsafe extern "C" {}
 
+const RTLD_LAZY: core::ffi::c_int = 0x1;
+const RTLD_DEFAULT: *mut c_void = (-2isize) as *mut c_void;
+
 unsafe extern "C" {
     fn getpagesize() -> core::ffi::c_int;
+    fn dlopen(path: *const c_char, mode: core::ffi::c_int) -> *mut c_void;
+    fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+}
+
+type CreateDefaultDeviceFn = unsafe extern "C" fn() -> Id;
+
+fn resolve_create_default_device() -> Option<CreateDefaultDeviceFn> {
+    use std::sync::OnceLock;
+    static FN: OnceLock<Option<CreateDefaultDeviceFn>> = OnceLock::new();
+    *FN.get_or_init(|| unsafe {
+        let sym_name = c"MTLCreateSystemDefaultDevice".as_ptr();
+        let handle = dlopen(
+            c"/System/Library/Frameworks/Metal.framework/Metal".as_ptr(),
+            RTLD_LAZY,
+        );
+        let raw = if !handle.is_null() {
+            dlsym(handle, sym_name)
+        } else {
+            dlsym(RTLD_DEFAULT, sym_name)
+        };
+        if raw.is_null() {
+            None
+        } else {
+            Some(mem::transmute::<*mut c_void, CreateDefaultDeviceFn>(raw))
+        }
+    })
+}
+
+#[inline]
+unsafe fn mtl_create_system_default_device() -> Id {
+    match resolve_create_default_device() {
+        Some(f) => unsafe { f() },
+        None => ptr::null_mut(),
+    }
 }
 
 #[inline]
@@ -125,6 +157,13 @@ unsafe fn msg0_ptr(obj: Id, s: Sel) -> *mut c_void {
 #[inline]
 unsafe fn msg0_usize(obj: Id, s: Sel) -> usize {
     let f: unsafe extern "C" fn(Id, Sel) -> usize =
+        unsafe { mem::transmute(objc_msgSend as *const ()) };
+    unsafe { f(obj, s) }
+}
+
+#[inline]
+unsafe fn msg0_u64(obj: Id, s: Sel) -> u64 {
+    let f: unsafe extern "C" fn(Id, Sel) -> u64 =
         unsafe { mem::transmute(objc_msgSend as *const ()) };
     unsafe { f(obj, s) }
 }
@@ -298,18 +337,65 @@ pub struct MetalContext {
     name: String,
 }
 
+// SAFETY: `MTLDevice` and `MTLCommandQueue` are thread-safe Metal objects across threads.
+unsafe impl Send for MetalContext {}
+unsafe impl Sync for MetalContext {}
+
 impl MetalContext {
     /// Returns `true` when running on a real Apple-silicon GPU (`Apple7+`, excluding
     /// paravirtual CI VM GPUs and Intel GPUs).
     pub fn has_capable_gpu() -> bool {
         let _pool = AutoreleasePool::new();
-        let dev = unsafe { MTLCreateSystemDefaultDevice() };
+        let dev = unsafe { mtl_create_system_default_device() };
         if dev.is_null() {
             return false;
         }
         let ok = unsafe { Self::device_is_capable(dev) };
         unsafe { objc_release(dev) };
         ok
+    }
+
+    /// Queries `MTLDevice.recommendedMaxWorkingSetSize` (in bytes) on the default capable GPU,
+    /// returning `0` when no Apple7+ GPU is present or the selector is unavailable.
+    pub fn default_recommended_max_working_set_size() -> u64 {
+        let _pool = AutoreleasePool::new();
+        let dev = unsafe { mtl_create_system_default_device() };
+        if dev.is_null() {
+            return 0;
+        }
+        let bytes = if unsafe { Self::device_is_capable(dev) } {
+            unsafe { Self::device_recommended_max_working_set_size(dev) }
+        } else {
+            0
+        };
+        unsafe { objc_release(dev) };
+        bytes
+    }
+
+    /// Queries the default capable GPU's human-readable device name, or `None` if unavailable.
+    pub fn default_capable_device_name() -> Option<String> {
+        let _pool = AutoreleasePool::new();
+        let dev = unsafe { mtl_create_system_default_device() };
+        if dev.is_null() {
+            return None;
+        }
+        let out = if unsafe { Self::device_is_capable(dev) } {
+            let ns_name = unsafe { msg0_id(dev, sel(c"name")) };
+            Some(unsafe { ns_string_to_rust(ns_name) })
+        } else {
+            None
+        };
+        unsafe { objc_release(dev) };
+        out
+    }
+
+    unsafe fn device_recommended_max_working_set_size(dev: Id) -> u64 {
+        let s = sel(c"recommendedMaxWorkingSetSize");
+        if unsafe { msg1_sel_bool(dev, sel(c"respondsToSelector:"), s) } {
+            unsafe { msg0_u64(dev, s) }
+        } else {
+            0
+        }
     }
 
     unsafe fn device_is_capable(dev: Id) -> bool {
@@ -326,7 +412,7 @@ impl MetalContext {
     /// Create a Metal context on a capable Apple-silicon GPU, or return `Err` if unavailable.
     pub fn new() -> Result<Self, String> {
         let _pool = AutoreleasePool::new();
-        let device = unsafe { MTLCreateSystemDefaultDevice() };
+        let device = unsafe { mtl_create_system_default_device() };
         if device.is_null() {
             return Err("MTLCreateSystemDefaultDevice returned null".to_string());
         }
@@ -352,8 +438,29 @@ impl MetalContext {
         })
     }
 
+    /// Create a dedicated `MTLCommandQueue` sharing the same retained `MTLDevice` (for fast
+    /// per-region encoder/decoder session startup over process-wide precompiled pipelines).
+    pub fn clone_with_new_queue(&self) -> Result<Self, String> {
+        let _pool = AutoreleasePool::new();
+        let queue = unsafe { msg0_id(self.device, sel(c"newCommandQueue")) };
+        if queue.is_null() {
+            return Err("MTLDevice.newCommandQueue returned null".to_string());
+        }
+        let retained_dev = unsafe { msg0_id(self.device, sel(c"retain")) };
+        Ok(Self {
+            device: retained_dev,
+            queue,
+            name: self.name.clone(),
+        })
+    }
+
     pub fn device_name(&self) -> &str {
         &self.name
+    }
+
+    /// `MTLDevice.recommendedMaxWorkingSetSize` in bytes (`0` if unsupported).
+    pub fn recommended_max_working_set_size(&self) -> u64 {
+        unsafe { Self::device_recommended_max_working_set_size(self.device) }
     }
 
     /// Compile MSL 3.1 source with safe (non-reassociated) math mode.
@@ -539,6 +646,10 @@ pub struct MetalLibrary {
     raw: Id,
 }
 
+// SAFETY: `MTLLibrary` is immutable and thread-safe across threads.
+unsafe impl Send for MetalLibrary {}
+unsafe impl Sync for MetalLibrary {}
+
 impl Drop for MetalLibrary {
     fn drop(&mut self) {
         unsafe { objc_release(self.raw) };
@@ -550,6 +661,10 @@ pub struct MetalPipeline {
     pub max_threads: usize,
     pub simd_width: usize,
 }
+
+// SAFETY: `MTLComputePipelineState` is immutable and thread-safe across threads.
+unsafe impl Send for MetalPipeline {}
+unsafe impl Sync for MetalPipeline {}
 
 impl Drop for MetalPipeline {
     fn drop(&mut self) {
@@ -563,6 +678,10 @@ pub struct MetalBuffer {
     len_bytes: usize,
     ptr: *mut u8,
 }
+
+// SAFETY: `MetalBuffer` owns a retained `MTLBuffer` whose CPU slice access is gated by `&self`/`&mut self`.
+unsafe impl Send for MetalBuffer {}
+unsafe impl Sync for MetalBuffer {}
 
 impl MetalBuffer {
     #[inline]

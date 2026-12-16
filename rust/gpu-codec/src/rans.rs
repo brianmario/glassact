@@ -224,23 +224,41 @@ impl SymbolTable {
         if n == 0 || n > 256 {
             return Err("invalid alphabet size");
         }
-        let mut cum = vec![0u16; n];
-        let mut lut = vec![0u16; PROB_SCALE as usize];
-        let mut packed_lut = Box::new([0u32; PROB_SCALE as usize]);
+        let mut tbl = Self {
+            alphabet_size: n,
+            freqs,
+            cum: vec![0u16; n],
+            lut: vec![0u16; PROB_SCALE as usize],
+            packed_lut: Box::new([0u32; PROB_SCALE as usize]),
+        };
+        tbl.rebuild_luts()?;
+        Ok(tbl)
+    }
+
+    /// Rebuilds `cum`, `lut`, and `packed_lut` in-place from `self.freqs` (zero heap allocs).
+    fn rebuild_luts(&mut self) -> Result<(), &'static str> {
+        let n = self.freqs.len();
+        if n == 0 || n > 256 {
+            return Err("invalid alphabet size");
+        }
+        self.alphabet_size = n;
+        if self.cum.len() != n {
+            self.cum.resize(n, 0);
+        }
         let mut acc = 0u32;
-        for (sym, &f) in freqs.iter().enumerate() {
+        for (sym, &f) in self.freqs.iter().enumerate() {
             let f32 = f as u32;
             if acc + f32 > PROB_SCALE {
                 return Err("frequency sum exceeds PROB_SCALE");
             }
-            cum[sym] = acc as u16;
+            self.cum[sym] = acc as u16;
             if f32 > 0 {
                 let hi = (f32 - 1) << 20;
                 let sym_u32 = sym as u32;
                 for rem in 0..f32 {
                     let slot = (acc + rem) as usize;
-                    lut[slot] = sym as u16;
-                    packed_lut[slot] = hi | (rem << 8) | sym_u32;
+                    self.lut[slot] = sym as u16;
+                    self.packed_lut[slot] = hi | (rem << 8) | sym_u32;
                 }
             }
             acc += f32;
@@ -248,13 +266,22 @@ impl SymbolTable {
         if acc != PROB_SCALE {
             return Err("frequency sum != PROB_SCALE");
         }
-        Ok(Self {
-            alphabet_size: n,
-            freqs,
-            cum,
-            lut,
-            packed_lut,
-        })
+        Ok(())
+    }
+
+    /// Copies all frequency and LUT buffers in-place from `src` (zero heap allocs when same size).
+    pub fn copy_from(&mut self, src: &Self) {
+        self.alphabet_size = src.alphabet_size;
+        if self.freqs.len() != src.freqs.len() {
+            self.freqs.resize(src.freqs.len(), 0);
+        }
+        self.freqs.copy_from_slice(&src.freqs);
+        if self.cum.len() != src.cum.len() {
+            self.cum.resize(src.cum.len(), 0);
+        }
+        self.cum.copy_from_slice(&src.cum);
+        self.lut.copy_from_slice(&src.lut);
+        self.packed_lut.copy_from_slice(&*src.packed_lut);
     }
 
     /// True if all probability mass sits on a single symbol (`freq[sym] == PROB_SCALE`).
@@ -317,12 +344,40 @@ impl SymbolTable {
         data: &[u8],
         pos: &mut usize,
     ) -> Result<Self, &'static str> {
+        if alphabet_size == 0 || alphabet_size > 256 {
+            return Err("invalid alphabet size");
+        }
+        let mut tbl = Self {
+            alphabet_size,
+            freqs: vec![0u16; alphabet_size],
+            cum: vec![0u16; alphabet_size],
+            lut: vec![0u16; PROB_SCALE as usize],
+            packed_lut: Box::new([0u32; PROB_SCALE as usize]),
+        };
+        tbl.deserialize_into(alphabet_size, data, pos)?;
+        Ok(tbl)
+    }
+
+    /// Zero-allocation in-place table deserialization (`INV-7`).
+    pub fn deserialize_into(
+        &mut self,
+        alphabet_size: usize,
+        data: &[u8],
+        pos: &mut usize,
+    ) -> Result<(), &'static str> {
+        if alphabet_size == 0 || alphabet_size > 256 {
+            return Err("invalid alphabet size");
+        }
         if *pos >= data.len() {
             return Err("truncated table mode");
         }
         let mode = data[*pos];
         *pos += 1;
-        let mut freqs = vec![0u16; alphabet_size];
+        if self.freqs.len() != alphabet_size {
+            self.freqs.resize(alphabet_size, 0);
+        } else {
+            self.freqs.fill(0);
+        }
         match mode {
             0 => {
                 if *pos >= data.len() {
@@ -333,8 +388,8 @@ impl SymbolTable {
                 if sym >= alphabet_size {
                     return Err("singleton sym out of range");
                 }
-                freqs[sym] = PROB_SCALE as u16;
-                Self::from_freqs(freqs)
+                self.freqs[sym] = PROB_SCALE as u16;
+                self.rebuild_luts()
             }
             1 => {
                 if *pos >= data.len() {
@@ -347,7 +402,7 @@ impl SymbolTable {
                 }
                 let syms = &data[*pos..*pos + k];
                 *pos += k;
-                let mut seen = vec![false; alphabet_size];
+                let mut seen = [false; 256];
                 for &s in syms {
                     let si = s as usize;
                     if si >= alphabet_size || seen[si] {
@@ -361,15 +416,15 @@ impl SymbolTable {
                     if f == 0 || sum + f as u32 >= PROB_SCALE {
                         return Err("invalid sparse freq");
                     }
-                    freqs[s as usize] = f;
+                    self.freqs[s as usize] = f;
                     sum += f as u32;
                 }
-                freqs[syms[k - 1] as usize] = (PROB_SCALE - sum) as u16;
-                Self::from_freqs(freqs)
+                self.freqs[syms[k - 1] as usize] = (PROB_SCALE - sum) as u16;
+                self.rebuild_luts()
             }
             2 => {
                 let mut sum = 0u32;
-                for fslot in freqs.iter_mut().take(alphabet_size - 1) {
+                for fslot in self.freqs.iter_mut().take(alphabet_size - 1) {
                     let f = read_u12_varint(data, pos)?;
                     if sum + f as u32 > PROB_SCALE {
                         return Err("invalid dense freq sum");
@@ -377,8 +432,8 @@ impl SymbolTable {
                     *fslot = f;
                     sum += f as u32;
                 }
-                freqs[alphabet_size - 1] = (PROB_SCALE - sum) as u16;
-                Self::from_freqs(freqs)
+                self.freqs[alphabet_size - 1] = (PROB_SCALE - sum) as u16;
+                self.rebuild_luts()
             }
             _ => Err("unknown table mode"),
         }
@@ -790,27 +845,36 @@ impl<'a> RansDecoder<'a> {
     }
 }
 
-/// Zero-copy persistent rANS prior table store for high-throughput frame decoding.
+/// Zero-alloc persistent rANS prior table store for high-throughput frame decoding (`INV-7`).
 ///
-/// Reuses `priors` in place without cloning unchanged 8 KiB LUTs on every inter frame,
-/// staging any per-frame custom tables in `custom_tables` and only committing them to
-/// `priors` after the entire frame validates cleanly (`INV-6`).
-#[cfg(target_os = "macos")]
+/// Reuses `priors`, `defaults`, and `custom_tables` in place with zero per-frame allocations on
+/// both key and inter frames, only committing tables to `priors` after the entire frame validates
+/// cleanly (`INV-6`).
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 pub(crate) struct FastRansState {
+    defaults: Vec<SymbolTable>,
     priors: Vec<SymbolTable>,
-    custom_tables: Vec<Option<SymbolTable>>,
+    custom_tables: Vec<SymbolTable>,
     active_is_custom: Vec<bool>,
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 impl FastRansState {
     pub fn new(initial_priors: &RansModel) -> Self {
         let n = initial_priors.tables.len();
         Self {
+            defaults: initial_priors.tables.clone(),
             priors: initial_priors.tables.clone(),
-            custom_tables: vec![None; n],
+            custom_tables: initial_priors.tables.clone(),
             active_is_custom: vec![false; n],
         }
+    }
+
+    pub fn reset(&mut self) {
+        for (dst, src) in self.priors.iter_mut().zip(&self.defaults) {
+            dst.copy_from(src);
+        }
+        self.active_is_custom.fill(false);
     }
 
     pub fn begin_frame<'a>(
@@ -818,6 +882,7 @@ impl FastRansState {
         data: &'a [u8],
         pos: &mut usize,
         alphabet_sizes: &[usize],
+        use_defaults: bool,
     ) -> Result<FastRansDecoder<'a>, &'static str> {
         let num_ctx = alphabet_sizes.len();
         if self.priors.len() != num_ctx || num_ctx > MAX_FAST_DEC_CTX {
@@ -834,19 +899,23 @@ impl FastRansState {
         for (c, &alpha) in alphabet_sizes.iter().enumerate() {
             let is_custom = (mask[c >> 3] & (1 << (c & 7))) != 0;
             if is_custom {
-                let tbl = SymbolTable::deserialize(alpha, data, pos)?;
-                self.custom_tables[c] = Some(tbl);
+                self.custom_tables[c].deserialize_into(alpha, data, pos)?;
                 self.active_is_custom[c] = true;
             }
         }
 
-        let dummy_lut: &[u32; PROB_SCALE as usize] = &self.priors[0].packed_lut;
+        let base_tables = if use_defaults {
+            &self.defaults
+        } else {
+            &self.priors
+        };
+        let dummy_lut: &[u32; PROB_SCALE as usize] = &base_tables[0].packed_lut;
         let mut active_luts = [dummy_lut; MAX_FAST_DEC_CTX];
         for (c, slot) in active_luts.iter_mut().enumerate().take(num_ctx) {
             *slot = if self.active_is_custom[c] {
-                &self.custom_tables[c].as_ref().unwrap().packed_lut
+                &self.custom_tables[c].packed_lut
             } else {
-                &self.priors[c].packed_lut
+                &base_tables[c].packed_lut
             };
         }
 
@@ -903,23 +972,22 @@ impl FastRansState {
         })
     }
 
-    /// Commit non-singleton custom tables from the validated frame into `priors` in O(1).
-    pub fn commit_frame(&mut self) {
+    /// Commit non-singleton custom tables from the validated frame into `priors` with zero allocs.
+    pub fn commit_frame(&mut self, use_defaults: bool) {
         for c in 0..self.priors.len() {
-            if self.active_is_custom[c]
-                && let Some(tbl) = self.custom_tables[c].take()
-                && !tbl.is_singleton()
-            {
-                self.priors[c] = tbl;
+            if self.active_is_custom[c] && !self.custom_tables[c].is_singleton() {
+                core::mem::swap(&mut self.priors[c], &mut self.custom_tables[c]);
+            } else if use_defaults {
+                self.priors[c].copy_from(&self.defaults[c]);
             }
         }
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 const MAX_FAST_DEC_CTX: usize = 96;
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 pub(crate) struct FastRansDecoder<'a> {
     active_luts: [&'a [u32; PROB_SCALE as usize]; MAX_FAST_DEC_CTX],
     active_lanes: usize,
@@ -930,7 +998,7 @@ pub(crate) struct FastRansDecoder<'a> {
     token_idx: usize,
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 impl FastRansDecoder<'_> {
     #[inline(always)]
     pub fn decode(&mut self, ctx: usize) -> Result<u8, &'static str> {
@@ -1032,8 +1100,12 @@ const PAR_RANS_GROUPS: usize = LANES / 4; // 8 groups of 4 independent rANS lane
 const PAR_RANS_BLK_CHUNKS: usize = 2048;
 
 #[derive(Clone, Copy)]
-enum AlignedSeg<'a> {
-    Slice(&'a [[u16; LANES]]),
+enum AlignedSegIdx {
+    Strip {
+        strip_idx: usize,
+        elem_offset: usize,
+        chunk_count: usize,
+    },
     Boundary(usize),
 }
 
@@ -1052,6 +1124,7 @@ pub struct FastRansEncoder {
     sym_mask: usize,
     words: Vec<u16>,
     boundary_chunks: Vec<[u16; LANES]>,
+    segs_scratch: Vec<AlignedSegIdx>,
     par_words: [Vec<u16>; PAR_RANS_GROUPS],
     par_chunk_cnts: [Vec<u8>; PAR_RANS_GROUPS],
     par_blk_cnts: [Vec<u32>; PAR_RANS_GROUPS],
@@ -1084,6 +1157,7 @@ impl FastRansEncoder {
             sym_mask: padded_syms - 1,
             words: Vec::with_capacity(65_536),
             boundary_chunks: Vec::with_capacity(128),
+            segs_scratch: Vec::with_capacity(256),
             par_words: std::array::from_fn(|_| Vec::new()),
             par_chunk_cnts: std::array::from_fn(|_| Vec::new()),
             par_blk_cnts: std::array::from_fn(|_| Vec::new()),
@@ -1434,11 +1508,11 @@ impl FastRansEncoder {
 
         // 2. Partition `0..aligned_len` into zero-copy `&[[u16; 32]]` slices + `<= strips.len()` boundary chunks.
         self.boundary_chunks.clear();
-        let mut segs: Vec<AlignedSeg<'_>> = Vec::with_capacity(strips.len() * 2 + 2);
+        self.segs_scratch.clear();
         let mut carry = [0u16; LANES];
         let mut carry_len = 0usize;
         let mut consumed = 0usize;
-        for &strip in strips {
+        for (strip_idx, &strip) in strips.iter().enumerate() {
             if consumed >= aligned_len {
                 break;
             }
@@ -1448,6 +1522,7 @@ impl FastRansEncoder {
             }
             consumed += avail;
             let mut s = &strip[..avail];
+            let mut elem_offset = 0usize;
             if carry_len > 0 {
                 if carry_len + s.len() < LANES {
                     carry[carry_len..carry_len + s.len()].copy_from_slice(s);
@@ -1458,13 +1533,18 @@ impl FastRansEncoder {
                 carry[carry_len..LANES].copy_from_slice(&s[..need]);
                 let b_idx = self.boundary_chunks.len();
                 self.boundary_chunks.push(carry);
-                segs.push(AlignedSeg::Boundary(b_idx));
+                self.segs_scratch.push(AlignedSegIdx::Boundary(b_idx));
                 s = &s[need..];
+                elem_offset = need;
                 carry_len = 0;
             }
             let (chunks, rem) = s.as_chunks::<LANES>();
             if !chunks.is_empty() {
-                segs.push(AlignedSeg::Slice(chunks));
+                self.segs_scratch.push(AlignedSegIdx::Strip {
+                    strip_idx,
+                    elem_offset,
+                    chunk_count: chunks.len(),
+                });
             }
             if !rem.is_empty() {
                 carry[..rem.len()].copy_from_slice(rem);
@@ -1483,7 +1563,8 @@ impl FastRansEncoder {
                 num_blocks: usize,
                 init_states: &'a [u32; LANES],
                 active_512: &'a [ActiveSym; 512],
-                segs: &'a [AlignedSeg<'a>],
+                strips: &'a [&'a [u16]],
+                segs: &'a [AlignedSegIdx],
                 boundaries: &'a [[u16; LANES]],
                 words_ptr: *mut Vec<u16>,
                 cnts_ptr: *mut Vec<u8>,
@@ -1528,8 +1609,16 @@ impl FastRansEncoder {
 
                 for seg in ctx.segs.iter().rev() {
                     let slice: &[[u16; LANES]] = match *seg {
-                        AlignedSeg::Slice(sl) => sl,
-                        AlignedSeg::Boundary(bi) => std::slice::from_ref(&ctx.boundaries[bi]),
+                        AlignedSegIdx::Strip {
+                            strip_idx,
+                            elem_offset,
+                            chunk_count,
+                        } => {
+                            ctx.strips[strip_idx][elem_offset..elem_offset + chunk_count * LANES]
+                                .as_chunks::<LANES>()
+                                .0
+                        }
+                        AlignedSegIdx::Boundary(bi) => std::slice::from_ref(&ctx.boundaries[bi]),
                     };
                     for chunk in slice.iter().rev() {
                         c -= 1;
@@ -1590,7 +1679,8 @@ impl FastRansEncoder {
                 num_blocks,
                 init_states: &states,
                 active_512,
-                segs: &segs,
+                strips,
+                segs: &self.segs_scratch,
                 boundaries: &self.boundary_chunks,
                 words_ptr: self.par_words.as_mut_ptr(),
                 cnts_ptr: self.par_chunk_cnts.as_mut_ptr(),

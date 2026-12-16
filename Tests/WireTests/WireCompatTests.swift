@@ -146,10 +146,11 @@ import GlassActWire
         #expect(WireCaps.webpl10 == 1 << 25)
         #expect(WireCaps.videoMultiRegion == 1 << 26)
         #expect(WireCaps.diagnosticsBundle == 1 << 27)
+        #expect(WireCaps.videoGSC4 == 1 << 28)
         #expect(WireCaps.displayList == 1 << 31) // Duo Desktop's, as its builds send it
         #expect(PixelFormat.bgra8sRGB == 1)
         #expect(PixelFormat.rgb10a2 == 2)
-        // the released fixtures' caps are made of known bits only, and none of them is bit 7, 8, 13, 23, 24, 25, 26 or 27
+        // the released fixtures' caps are made of known bits only, and none of them is bit 7, 8, 13, 23, 24, 25, 26, 27 or 28
         #expect(0x0E71 & WireCaps.videoAV1GlassAct == 0 && 0x0011 & WireCaps.videoAV1GlassAct == 0)
         #expect(0x0E71 & WireCaps.videoReducedFrames == 0 && 0x0011 & WireCaps.videoReducedFrames == 0)
         #expect(0x0E71 & WireCaps.lossyTiles == 0 && 0x0011 & WireCaps.lossyTiles == 0)
@@ -158,6 +159,7 @@ import GlassActWire
         #expect(0x0E71 & WireCaps.webpl10 == 0 && 0x0011 & WireCaps.webpl10 == 0)
         #expect(0x0E71 & WireCaps.videoMultiRegion == 0 && 0x0011 & WireCaps.videoMultiRegion == 0)
         #expect(0x0E71 & WireCaps.diagnosticsBundle == 0 && 0x0011 & WireCaps.diagnosticsBundle == 0)
+        #expect(0x0E71 & WireCaps.videoGSC4 == 0 && 0x0011 & WireCaps.videoGSC4 == 0)
         // Transient lossy VP8 (`0x0C`) is never valid inside DELTA or CACHE (INV-3, INV-8);
         // lossless 10-bit bit-split VP8L (`0x0D`) is valid both top-level and inside DELTA / CACHE.
         #expect(Opcode.webp == 0x0C)
@@ -166,12 +168,17 @@ import GlassActWire
         #expect(InnerOpcode.isValid(Opcode.webpl10))
         #expect(KeyframeCodec.webpl10Striped == 4)
         #expect(KeyframeCodec.webpLossy10Striped == 5)
-        // AV1 stays codec 3 under both AV1 bits; a codec's own bit is unchanged
+        // AV1 stays codec 3 under both AV1 bits; GSC4 is codec 4 under bit 28; a codec's own bit is unchanged
+        #expect(VideoCodec.gsc4 == 4)
+        #expect(VideoCodec.name(VideoCodec.gsc4) == "GSC4")
         #expect(WireCaps.bit(forVideoCodec: VideoCodec.av1) == WireCaps.videoAV1)
+        #expect(WireCaps.bit(forVideoCodec: VideoCodec.gsc4) == WireCaps.videoGSC4)
         #expect(WireCaps.viewerBits(forVideoCodec: VideoCodec.av1, glassActAV1: true)
                 == WireCaps.videoAV1 | WireCaps.videoAV1GlassAct)
         #expect(WireCaps.viewerBits(forVideoCodec: VideoCodec.av1, glassActAV1: false) == WireCaps.videoAV1)
         #expect(WireCaps.viewerBits(forVideoCodec: VideoCodec.hevc, glassActAV1: true) == WireCaps.videoHEVC)
+        #expect(WireCaps.viewerBits(forVideoCodec: VideoCodec.gsc4, glassActAV1: true) == WireCaps.videoGSC4)
+        #expect(WireCaps.viewerBits(forVideoCodec: VideoCodec.gsc4, glassActAV1: false) == WireCaps.videoGSC4)
     }
 
     /// A HELLO_OK carrying the new bit parses as any caps do (a u32, unknown bits kept).
