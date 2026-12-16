@@ -460,7 +460,7 @@ public final class HostShareServer: @unchecked Sendable {
     }
 
     private func ensureAccessibility() -> Bool {
-        if AXIsProcessTrusted() { return true }
+        if options.inputSink?.isTrusted ?? AXIsProcessTrusted() { return true }
         let shouldWarn = lockStateLock.withLock { () -> Bool in
             guard !warnedNoAccessibility else { return false }
             warnedNoAccessibility = true
@@ -752,6 +752,9 @@ public final class HostShareServer: @unchecked Sendable {
         }
         encodeQueue.async { [weak self, weak targetTransport] in
             guard let self else { return }
+            if !scope.control, self.sessionTransport === targetTransport {
+                self.releaseHeldInput()
+            }
             HostControlDelivery.engine(current: self.engine, sessionTransport: self.sessionTransport,
                                        deliveredBy: targetTransport)?.sendAgentScope(control: scope.control,
                                                                                      reason: scope.reason)
@@ -761,6 +764,12 @@ public final class HostShareServer: @unchecked Sendable {
     public func pauseAgent() {
         agentAccess.pause("paused from the Glass Act Host menu")
         agentAudit.log("\(agentTag) paused by the person at this Mac")
+        if let active = transport, isLiveSession(active) {
+            encodeQueue.async { [weak self, weak active] in
+                guard let self, self.sessionTransport === active else { return }
+                self.releaseHeldInput()
+            }
+        }
     }
 
     public func resumeAgent() {

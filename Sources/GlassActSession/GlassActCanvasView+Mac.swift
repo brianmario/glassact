@@ -52,11 +52,14 @@ open class GlassActCanvasView: NSView {
             guard isInputEnabled != oldValue else { return }
             if !isInputEnabled {
                 binding.releaseHeldInput()
+                setModifierWatchdogArmed(false)
                 localCursor.clear()
                 updateCursorLayer()
                 if window?.firstResponder === self {
                     window?.makeFirstResponder(nil)
                 }
+            } else if binding.hasHeldModifiers {
+                setModifierWatchdogArmed(true)
             }
             window?.invalidateCursorRects(for: self)
         }
@@ -77,9 +80,35 @@ open class GlassActCanvasView: NSView {
     /// responder (e.g. to gate system-shortcut capture).
     public var onFirstResponderChanged: (() -> Void)?
 
+    /// Current physical/HID modifier flags from WindowServer (`kCGEventSourceStateHIDSystemState`),
+    /// unaffected by stale queued `NSEvent` snapshots or local `.privateState` injection sources.
+    nonisolated public static func currentHIDModifierFlags() -> UInt {
+        UInt(truncatingIfNeeded: CGEventSource.flagsState(.hidSystemState).rawValue)
+    }
+
+    static let defaultModifierWatchdogInterval: DispatchTimeInterval = .milliseconds(50)
+
+    /// Testability hooks for deterministic unit testing of live-HID cross-checks and the armed watchdog.
+    var liveHIDModifierFlags: () -> UInt = GlassActCanvasView.currentHIDModifierFlags
+    var currentUptime: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
+    var modifierWatchdogInterval: DispatchTimeInterval = GlassActCanvasView.defaultModifierWatchdogInterval {
+        didSet {
+            if isModifierWatchdogArmed {
+                setModifierWatchdogArmed(false)
+                setModifierWatchdogArmed(true)
+            }
+        }
+    }
+
+    var isModifierWatchdogArmed: Bool {
+        cleanup.withLock { $0.modifierWatchdog != nil }
+    }
+
     private struct CleanupState {
         var link: CADisplayLink?
-        var resignKeyObserver: (any NSObjectProtocol)?
+        var windowObservers: [any NSObjectProtocol] = []
+        var workspaceObserver: (any NSObjectProtocol)?
+        var modifierWatchdog: (any DispatchSourceTimer)?
     }
 
     private let binding: CanvasSessionBinding
@@ -150,16 +179,25 @@ open class GlassActCanvasView: NSView {
     public required init?(coder: NSCoder) { fatalError("not used") }
 
     deinit {
-        let (link, observer) = cleanup.withLock { state -> (CADisplayLink?, (any NSObjectProtocol)?) in
+        let (link, winObs, wsObs, watchdog) = cleanup.withLock { state
+            -> (CADisplayLink?, [any NSObjectProtocol], (any NSObjectProtocol)?, (any DispatchSourceTimer)?) in
             let l = state.link
-            let o = state.resignKeyObserver
+            let w = state.windowObservers
+            let ws = state.workspaceObserver
+            let wd = state.modifierWatchdog
             state.link = nil
-            state.resignKeyObserver = nil
-            return (l, o)
+            state.windowObservers = []
+            state.workspaceObserver = nil
+            state.modifierWatchdog = nil
+            return (l, w, ws, wd)
         }
         link?.invalidate()
-        if let observer {
+        watchdog?.cancel()
+        for observer in winObs {
             NotificationCenter.default.removeObserver(observer)
+        }
+        if let wsObs {
+            NSWorkspace.shared.notificationCenter.removeObserver(wsObs)
         }
     }
 
@@ -194,6 +232,53 @@ open class GlassActCanvasView: NSView {
             self.reportPresentedScale()
         }
         binding.onCursorUpdate = { [weak self] in self?.updateCursorLayer() }
+        binding.onHeldModifiersChanged = { [weak self] hasModifiers in
+            self?.setModifierWatchdogArmed(hasModifiers)
+        }
+        if binding.hasHeldModifiers {
+            setModifierWatchdogArmed(true)
+        }
+    }
+
+    /// Arms a lightweight main-queue timer strictly while at least one chord modifier
+    /// (⌘, ⇧, ⌥, ⌃) is held on the Host, and cancels it immediately once all chord
+    /// modifiers are released (`0` idle timers / `0` idle traffic, `INV-10`).
+    /// Heals `flagsChanged(up)` events swallowed by non-activating overlays (Spotlight,
+    /// canceled local ⌘-Tab, Screenshot HUD, Mission Control, window-tiling hotkeys).
+    private func setModifierWatchdogArmed(_ shouldArm: Bool) {
+        let wantArmed = shouldArm && isInputEnabled && binding.hasHeldModifiers
+        if wantArmed {
+            let alreadyArmed = cleanup.withLock { $0.modifierWatchdog != nil }
+            guard !alreadyArmed else { return }
+            let timer = DispatchSource.makeTimerSource(queue: .main)
+            timer.schedule(deadline: .now() + modifierWatchdogInterval,
+                           repeating: modifierWatchdogInterval,
+                           leeway: .milliseconds(10))
+            timer.setEventHandler { [weak self] in
+                MainActor.assumeIsolated { self?.pollHeldModifiers() }
+            }
+            cleanup.withLock { $0.modifierWatchdog = timer }
+            timer.resume()
+        } else {
+            let old: (any DispatchSourceTimer)? = cleanup.withLock { state in
+                let current = state.modifierWatchdog
+                state.modifierWatchdog = nil
+                return current
+            }
+            old?.cancel()
+        }
+    }
+
+    private func pollHeldModifiers() {
+        guard isInputEnabled, binding.hasHeldModifiers else {
+            setModifierWatchdogArmed(false)
+            return
+        }
+        binding.releaseStaleLiveModifiers(modifierFlags: liveHIDModifierFlags(),
+                                          atUptime: currentUptime())
+        if !binding.hasHeldModifiers {
+            setModifierWatchdogArmed(false)
+        }
     }
 
     /// In-session resize (§4.10): adopt a new canvas grid IN PLACE — fresh flip
@@ -465,24 +550,54 @@ open class GlassActCanvasView: NSView {
         return ok
     }
 
-    /// Keys held on the Host are released when this window stops being key: their releases go to
-    /// whichever app or window has the keyboard then (⌘-Tab away leaves ⌘ held on the Host, and
-    /// every remote click a ⌘-click).
+    /// Keys held on the Host are released when this window stops being key, miniaturizes,
+    /// enters/exits full screen, becomes occluded, or when macOS switches active Spaces:
+    /// their releases go to whichever app, overlay, or Space has the keyboard then.
     open override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        let oldObserver: (any NSObjectProtocol)? = cleanup.withLock { state in
-            let previous = state.resignKeyObserver
-            state.resignKeyObserver = nil
-            return previous
+        let (oldWinObs, oldWsObs) = cleanup.withLock { state -> ([any NSObjectProtocol], (any NSObjectProtocol)?) in
+            let w = state.windowObservers
+            let ws = state.workspaceObserver
+            state.windowObservers = []
+            state.workspaceObserver = nil
+            return (w, ws)
         }
-        if let oldObserver { NotificationCenter.default.removeObserver(oldObserver) }
-        guard let window else { return }
-        let observer = NotificationCenter.default.addObserver(
-            forName: NSWindow.didResignKeyNotification, object: window, queue: .main
+        for obs in oldWinObs { NotificationCenter.default.removeObserver(obs) }
+        if let oldWsObs { NSWorkspace.shared.notificationCenter.removeObserver(oldWsObs) }
+        guard let window else {
+            binding.releaseHeldInput()
+            setModifierWatchdogArmed(false)
+            return
+        }
+        let nc = NotificationCenter.default
+        var winObs: [any NSObjectProtocol] = []
+        for name in [
+            NSWindow.didResignKeyNotification,
+            NSWindow.willMiniaturizeNotification,
+            NSWindow.willEnterFullScreenNotification,
+            NSWindow.willExitFullScreenNotification,
+        ] {
+            winObs.append(nc.addObserver(forName: name, object: window, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.binding.releaseHeldInput() }
+            })
+        }
+        winObs.append(nc.addObserver(
+            forName: NSWindow.didChangeOcclusionStateNotification, object: window, queue: .main
+        ) { [weak self, weak window] _ in
+            MainActor.assumeIsolated {
+                guard let window, !window.occlusionState.contains(.visible) else { return }
+                self?.binding.releaseHeldInput()
+            }
+        })
+        let wsObs = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.activeSpaceDidChangeNotification, object: nil, queue: .main
         ) { [weak self] _ in
             MainActor.assumeIsolated { self?.binding.releaseHeldInput() }
         }
-        cleanup.withLock { $0.resignKeyObserver = observer }
+        cleanup.withLock { state in
+            state.windowObservers = winObs
+            state.workspaceObserver = wsObs
+        }
     }
 
     open override func resetCursorRects() {
@@ -629,6 +744,17 @@ open class GlassActCanvasView: NSView {
         if KeyModifiers.isChordModifier(event.keyCode) {
             let held = binding.isKeyHeld(Int(event.keyCode))
             if down == held { return }
+            // SystemShortcutTap delivers captured keyDown/keyUp on DispatchQueue.main.async,
+            // which can drain ahead of AppKit's preceding flagsChanged(down). If an out-of-band
+            // live-HID reconciliation already ran at or after this event's timestamp and the
+            // modifier is physically up in HID state, drop the stale press.
+            if down,
+               binding.lastLiveModifierCheckUptime > 0,
+               event.timestamp > 0,
+               event.timestamp <= binding.lastLiveModifierCheckUptime,
+               KeyModifiers.isDown(keyCode: event.keyCode, modifierFlags: liveHIDModifierFlags()) != true {
+                return
+            }
         }
         binding.sendInput(kind: down ? 5 : 6, x: Int(event.keyCode), y: 0, a: flags(event), b: 0)
     }

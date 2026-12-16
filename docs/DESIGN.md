@@ -2123,14 +2123,23 @@ built-in Screen Sharing (`RFBEventHelperd`): F1–F16, ⌘H, ⌘Tab, ⌘Space, �
 ⌥⌘8 without ⌃), while leaving Mission Control arrows (⌃↑ / ⌃↓ / ⌃← / ⌃→),
 hardware media/brightness/volume keys, ⌘F5 when local VoiceOver is on, and
 ⌥⌘= / ⌥⌘- / ⌥⌘8 when local Zoom is on to this Mac. The tap disables itself
-whenever the session window loses focus or a local menu opens, tracks
+whenever the session window loses focus or a local menu opens, resets in-flight
+captured keys and reconciles modifiers on `tapDisabledByTimeout`, tracks
 captured key-downs so orphan key-ups pass through, reconciles held chord
 modifiers against the tap event's flags before sending a captured key-down,
-and releases any stale chord modifier against live `NSEvent.modifierFlags` on
-captured key-up (and on every mouse/scroll/key/flags event in `CanvasView`,
-plus full `releaseHeldInput()` on focus loss, menu tracking, sheets, and
-resigning first responder) so a fast shortcut or swallowed `flagsChanged`
-release never leaves ⌘ stuck down on the Host.
+and releases any stale chord modifier against live `CGEventSource.flagsState(.hidSystemState)`
+on captured key-up (guarding AppKit `flagsChanged` against reverse async
+reordering when the tap's queued key-up drained ahead of an older `flagsChanged`
+press). `GlassActCanvasView` also reconciles stale modifiers on every
+mouse/scroll/key/flags event, runs an armed-only held-modifier watchdog (`0`
+idle timers / `INV-10`) to catch `flagsChanged` releases swallowed by
+non-activating overlays, and calls `releaseHeldInput()` on focus loss, menu
+tracking, sheets, fullscreen, miniaturize, occlusion, Space switches, and
+resigning first responder. On the Host, `HostInputInjector` shares its private
+`CGEventSource` across keyboard, mouse, and scroll `CGEvent`s with authoritative
+`keysDown` modifier flags, reconciles `keysDown` chord modifiers against
+non-modifier key `rawFlags`, and releases held input on disconnect, view-only
+transitions, and `pauseAgent()`.
 
 ---
 

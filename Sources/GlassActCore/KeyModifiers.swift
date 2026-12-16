@@ -48,36 +48,59 @@ public enum KeyModifiers {
         return UInt32(truncatingIfNeeded: flags)
     }
 
+    /// The modifier flags (`CGEventFlags` raw layout, including left/right
+    /// device bits) corresponding to the momentary modifier keys currently in
+    /// `heldKeyCodes`. Used by the Host to stamp authoritative modifier state
+    /// onto mouse and scroll events without reading WindowServer's asynchronous
+    /// `combinedSessionState`.
+    public static func flags(forHeldKeyCodes heldKeyCodes: Set<Int>) -> UInt32 {
+        var raw: UInt = 0
+        for code in heldKeyCodes {
+            switch code {
+            case 59: raw |= control | 0x0001
+            case 62: raw |= control | 0x2000
+            case 56: raw |= shift   | 0x0002
+            case 60: raw |= shift   | 0x0004
+            case 55: raw |= command | 0x0008
+            case 54: raw |= command | 0x0010
+            case 58: raw |= option  | 0x0020
+            case 61: raw |= option  | 0x0040
+            case 63: raw |= function
+            default: break
+            }
+        }
+        return UInt32(truncatingIfNeeded: raw)
+    }
+
     /// Whether the modifier key `keyCode` is down after a flags-changed
     /// event with `modifierFlags`, or nil if `keyCode` isn't a modifier key.
     ///
-    /// Each side is judged by its own device bit, so releasing ⌥ while
-    /// still holding ⌘, or the left ⌘ while holding the right, reads as that
-    /// key going up. (Asking whether any modifier is still held read it as
-    /// going down again.)
+    /// Each side is judged by its own modifier pair's device bits, so releasing
+    /// ⌥ while still holding ⌘, releasing left ⌘ while holding right ⌘, or
+    /// mixing a physical modifier with a synthetic/remapped modifier never
+    /// misreads one modifier's state from another's device bits.
     public static func isDown(keyCode: UInt16, modifierFlags: UInt) -> Bool? {
         let bit: UInt
+        let pairMask: UInt
+        let either: UInt
         switch keyCode {
-        case 59: bit = 0x0001   // left control
-        case 62: bit = 0x2000   // right control
-        case 56: bit = 0x0002   // left shift
-        case 60: bit = 0x0004   // right shift
-        case 55: bit = 0x0008   // left command
-        case 54: bit = 0x0010   // right command
-        case 58: bit = 0x0020   // left option
-        case 61: bit = 0x0040   // right option
+        case 59: (bit, pairMask, either) = (0x0001, 0x2001, control) // left control
+        case 62: (bit, pairMask, either) = (0x2000, 0x2001, control) // right control
+        case 56: (bit, pairMask, either) = (0x0002, 0x0006, shift)   // left shift
+        case 60: (bit, pairMask, either) = (0x0004, 0x0006, shift)   // right shift
+        case 55: (bit, pairMask, either) = (0x0008, 0x0018, command) // left command
+        case 54: (bit, pairMask, either) = (0x0010, 0x0018, command) // right command
+        case 58: (bit, pairMask, either) = (0x0020, 0x0060, option)  // left option
+        case 61: (bit, pairMask, either) = (0x0040, 0x0060, option)  // right option
         case 57: return modifierFlags & capsLock != 0 // the lock's state
         case 63: return modifierFlags & function != 0 // fn / 🌐
         default: return nil
         }
-        if modifierFlags & 0x207F != 0 { return modifierFlags & bit != 0 }
-        // No device bits (a synthetic event): fall back to the side-less flag.
-        let either: UInt = switch keyCode {
-        case 59, 62: control
-        case 56, 60: shift
-        case 55, 54: command
-        default: option
+        if modifierFlags & pairMask != 0 {
+            return (modifierFlags & either != 0) && (modifierFlags & bit != 0)
         }
+        // No device bits for this modifier pair (a synthetic event, or both sides up):
+        // fall back to the side-less flag.
         return modifierFlags & either != 0
     }
 

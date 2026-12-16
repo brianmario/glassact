@@ -1,4 +1,5 @@
 import CoreGraphics
+import GlassActCore
 import GlassActShare
 import Testing
 
@@ -6,8 +7,8 @@ import Testing
 /// key repeats, held-input disconnect release, surrogate-safe text chunking, and audit redaction.
 @Suite struct HostInputInjectorTests {
     private enum Event: Equatable {
-        case mouse(type: CGEventType, point: CGPoint, button: CGMouseButton, clickState: Int64)
-        case scroll(pixels: Bool, dx: Int32, dy: Int32)
+        case mouse(type: CGEventType, point: CGPoint, button: CGMouseButton, clickState: Int64, held: Set<Int> = [])
+        case scroll(pixels: Bool, dx: Int32, dy: Int32, held: Set<Int> = [])
         case key(code: CGKeyCode, down: Bool, repeated: Bool, rawFlags: UInt32, held: Set<Int>)
         case keyPress(CGKeyCode)
         case unicode([UInt16])
@@ -20,11 +21,11 @@ import Testing
         var events: [Event] = []
 
         func currentPointerLocation() -> CGPoint? { pointerLocation }
-        func postMouse(type: CGEventType, at point: CGPoint, button: CGMouseButton, clickState: Int64) {
-            events.append(.mouse(type: type, point: point, button: button, clickState: clickState))
+        func postMouse(type: CGEventType, at point: CGPoint, button: CGMouseButton, clickState: Int64, heldKeyCodes: Set<Int>) {
+            events.append(.mouse(type: type, point: point, button: button, clickState: clickState, held: heldKeyCodes))
         }
-        func postScroll(pixels: Bool, deltaX: Int32, deltaY: Int32) {
-            events.append(.scroll(pixels: pixels, dx: deltaX, dy: deltaY))
+        func postScroll(pixels: Bool, deltaX: Int32, deltaY: Int32, heldKeyCodes: Set<Int>) {
+            events.append(.scroll(pixels: pixels, dx: deltaX, dy: deltaY, held: heldKeyCodes))
         }
         func postKey(code: CGKeyCode, keyDown: Bool, repeated: Bool, rawFlags: UInt32, heldKeyCodes: Set<Int>) {
             events.append(.key(code: code, down: keyDown, repeated: repeated, rawFlags: rawFlags, held: heldKeyCodes))
@@ -145,10 +146,101 @@ import Testing
         #expect(sink.events.contains(.key(code: 55, down: true, repeated: false, rawFlags: 0x100000, held: [55])))
         #expect(sink.events.contains(.key(code: 55, down: true, repeated: true, rawFlags: 0x100000, held: [55])))
         #expect(sink.events.contains(.mouse(type: .rightMouseDragged, point: CGPoint(x: 300, y: 400),
-                                            button: .right, clickState: 1)))
+                                            button: .right, clickState: 1, held: [55])))
         #expect(sink.events.contains(.keyRelease(55)))
         #expect(sink.events.contains(.mouse(type: .rightMouseUp, point: CGPoint(x: 123, y: 456),
-                                            button: .right, clickState: 0)))
+                                            button: .right, clickState: 0, held: [])))
+    }
+
+    @Test func backToBackCommandUpAndClickStampsCleanFlagsWithoutCombinedSessionRace() throws {
+        let sink = FakeSink()
+        let injector = HostInputInjector(sink: sink)
+
+        // Genuine ⌘-click and ⌘-scroll carry held [55].
+        injector.inject(kind: 5, canvasX: 55, canvasY: 0, a: 0x100000, b: 0, scope: displayScope, mappingScale: 2)
+        injector.inject(kind: 2, canvasX: 200, canvasY: 100, a: 1, b: 0, scope: displayScope, mappingScale: 2)
+        injector.inject(kind: 3, canvasX: 200, canvasY: 100, a: 1, b: 0, scope: displayScope, mappingScale: 2)
+        injector.inject(kind: 7, canvasX: 200, canvasY: 100, a: 0, b: 12, scope: displayScope, mappingScale: 2)
+
+        // Back-to-back [keyUp(55), leftMouseDown] in the same burst carries held == [] on the click.
+        injector.inject(kind: 6, canvasX: 55, canvasY: 0, a: 0, b: 0, scope: displayScope, mappingScale: 2)
+        injector.inject(kind: 2, canvasX: 200, canvasY: 100, a: 1, b: 0, scope: displayScope, mappingScale: 2)
+        injector.inject(kind: 3, canvasX: 200, canvasY: 100, a: 1, b: 0, scope: displayScope, mappingScale: 2)
+
+        #expect(sink.events == [
+            .key(code: 55, down: true, repeated: false, rawFlags: 0x100000, held: [55]),
+            .mouse(type: .leftMouseDown, point: CGPoint(x: 200, y: 100), button: .left, clickState: 1, held: [55]),
+            .mouse(type: .leftMouseUp, point: CGPoint(x: 200, y: 100), button: .left, clickState: 1, held: [55]),
+            .scroll(pixels: true, dx: 0, dy: 12, held: [55]),
+            .key(code: 55, down: false, repeated: false, rawFlags: 0, held: []),
+            .mouse(type: .leftMouseDown, point: CGPoint(x: 200, y: 100), button: .left, clickState: 1, held: []),
+            .mouse(type: .leftMouseUp, point: CGPoint(x: 200, y: 100), button: .left, clickState: 1, held: []),
+        ])
+
+        // Verify CGEventInputSink builds mouse/scroll CGEvents on private keySource with exact flags
+        // and preserves non-modifier flags (e.g. .maskNonCoalesced).
+        let cgSink = CGEventInputSink()
+        let cmdDownClick = try #require(cgSink.makeMouseEvent(
+            type: .leftMouseDown, at: CGPoint(x: 40, y: 50), button: .left, clickState: 1, heldKeyCodes: [55]
+        ))
+        #expect(cmdDownClick.flags.contains(.maskCommand))
+        #expect(cmdDownClick.flags.rawValue & 0x0008 == 0x0008)
+
+        let plainClick = try #require(cgSink.makeMouseEvent(
+            type: .leftMouseDown, at: CGPoint(x: 40, y: 50), button: .left, clickState: 1, heldKeyCodes: []
+        ))
+        #expect(!plainClick.flags.contains(.maskCommand))
+        #expect(plainClick.flags.rawValue & 0x00FF_207F == 0)
+
+        let cmdScroll = try #require(cgSink.makeScrollEvent(
+            pixels: true, deltaX: 0, deltaY: 10, heldKeyCodes: [54, 56]
+        ))
+        #expect(cmdScroll.flags.contains(.maskCommand))
+        #expect(cmdScroll.flags.contains(.maskShift))
+        #expect(cmdScroll.flags.rawValue & 0x0012 == 0x0012)
+
+        let plainScroll = try #require(cgSink.makeScrollEvent(
+            pixels: false, deltaX: 0, deltaY: -3, heldKeyCodes: []
+        ))
+        #expect(plainScroll.flags.rawValue & 0x00FF_207F == 0)
+    }
+
+    @Test func nonModifierKeyEventReconcilesStrandedChordModifiersInKeysDown() {
+        let sink = FakeSink()
+        let injector = HostInputInjector(sink: sink)
+        let cmdFlag: Int = 1 << 20
+        let shiftFlag: Int = 1 << 17
+
+        // Suppose Left ⌘ (55) and Left ⇧ (56) are both in keysDown, then a non-modifier key (A = 0)
+        // arrives with only Shift in rawFlags (proving ⌘ was released without an edge event).
+        injector.inject(kind: 5, canvasX: 55, canvasY: 0, a: cmdFlag, b: 0, scope: displayScope, mappingScale: 2)
+        injector.inject(kind: 5, canvasX: 56, canvasY: 0, a: cmdFlag | shiftFlag, b: 0, scope: displayScope, mappingScale: 2)
+        sink.events.removeAll()
+
+        injector.inject(kind: 5, canvasX: 0, canvasY: 0, a: shiftFlag, b: 0, scope: displayScope, mappingScale: 2)
+        injector.inject(kind: 6, canvasX: 0, canvasY: 0, a: shiftFlag, b: 0, scope: displayScope, mappingScale: 2)
+        #expect(injector.keysDown == [56])
+        #expect(sink.events == [
+            .key(code: 55, down: false, repeated: false, rawFlags: UInt32(shiftFlag), held: [56]),
+            .key(code: 0, down: true, repeated: false, rawFlags: UInt32(shiftFlag), held: [56, 0]),
+            .key(code: 0, down: false, repeated: false, rawFlags: UInt32(shiftFlag), held: [56]),
+        ])
+
+        // Next plain key with rawFlags == 0 releases the remaining stranded Left ⇧ (56) too,
+        // so subsequent mouse clicks carry zero held modifiers.
+        sink.events.removeAll()
+        injector.inject(kind: 5, canvasX: 0, canvasY: 0, a: 0, b: 0, scope: displayScope, mappingScale: 2)
+        injector.inject(kind: 6, canvasX: 0, canvasY: 0, a: 0, b: 0, scope: displayScope, mappingScale: 2)
+        injector.inject(kind: 2, canvasX: 100, canvasY: 100, a: 1, b: 0, scope: displayScope, mappingScale: 2)
+        injector.inject(kind: 3, canvasX: 100, canvasY: 100, a: 1, b: 0, scope: displayScope, mappingScale: 2)
+        #expect(injector.keysDown.isEmpty)
+        #expect(sink.events == [
+            .key(code: 56, down: false, repeated: false, rawFlags: 0, held: []),
+            .key(code: 0, down: true, repeated: false, rawFlags: 0, held: [0]),
+            .key(code: 0, down: false, repeated: false, rawFlags: 0, held: []),
+            .mouse(type: .leftMouseDown, point: CGPoint(x: 150, y: 100), button: .left, clickState: 1, held: []),
+            .mouse(type: .leftMouseUp, point: CGPoint(x: 150, y: 100), button: .left, clickState: 1, held: []),
+        ])
     }
 
     @Test func untrustedSinkDropsInjectionAndClearsStateOnRelease() {
