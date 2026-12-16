@@ -491,6 +491,97 @@ struct HostShareServerTests {
         server.stopAndDrainForUninstall()
         #expect(server.phase == .stopped)
     }
+
+    private final class RecordingInputSink: InputEventSink, @unchecked Sendable {
+        private let lock = NSLock()
+        private var _keysDown: [CGKeyCode] = []
+        private var _keyReleases: [CGKeyCode] = []
+
+        var isTrusted: Bool { true }
+        func currentPointerLocation() -> CGPoint? { .zero }
+        func postMouse(type: CGEventType, at point: CGPoint, button: CGMouseButton, clickState: Int64, heldKeyCodes: Set<Int>) {}
+        func postScroll(pixels: Bool, deltaX: Int32, deltaY: Int32, heldKeyCodes: Set<Int>) {}
+        func postKey(code: CGKeyCode, keyDown: Bool, repeated: Bool, rawFlags: UInt32, heldKeyCodes: Set<Int>) {
+            lock.withLock {
+                if keyDown { _keysDown.append(code) } else { _keyReleases.append(code) }
+            }
+        }
+        func postKeyPress(code: CGKeyCode) {}
+        func postUnicodeChunk(_ utf16: [UInt16]) {}
+        func postKeyRelease(code: CGKeyCode) {
+            lock.withLock { _keyReleases.append(code) }
+        }
+
+        var keysDown: [CGKeyCode] { lock.withLock { _keysDown } }
+        var keyReleases: [CGKeyCode] { lock.withLock { _keyReleases } }
+    }
+
+    @Test("pauseAgent releases any modifier key held in HostInputInjector")
+    func pauseAgentReleasesHeldModifiers() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("glassact-server-pause-agent-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let listener = InProcHostListener(port: 4445, datagramPort: 4446)
+        let sink = RecordingInputSink()
+        let options = HostShareServer.Options(
+            videoEncoders: .tileOnly,
+            capabilities: [.input, .agentControl],
+            dataDirectory: dir,
+            viewerLogsDirectory: dir.appendingPathComponent("logs"),
+            startCaptureOnConnect: false,
+            requireScreenRecordingPreflight: false,
+            agentPolicyStore: InMemoryAgentPolicyStore(allowControl: true, timeLimitMinutes: 60),
+            inputSink: sink
+        )
+        let server = HostShareServer(options: options) { listener }
+        await MainActor.run { server.startListening() }
+        let isListening = await Self.waitUntil(2.0) { server.phase == .listening }
+        #expect(isListening)
+
+        let link = InProcLink()
+        let viewerQueue = DispatchQueue(label: "test.hostserver.pause-agent")
+        let viewer = ViewerEngine(transport: link.b, videoDecoders: nil, advertiseCursor: false, advertiseLossyTiles: false)
+        link.b.onControl = { data in
+            viewerQueue.async { viewer.handleControl(data, nowUS: MonotonicClock.nowUS) }
+        }
+        link.b.onDatagram = { data in
+            viewerQueue.async { viewer.handleDatagram(data, nowUS: MonotonicClock.nowUS) }
+        }
+        let peer = QUICTransport.PeerCertificate(fingerprint: "1122334455667788", commonName: "glassact-viewer")
+        listener.accept(link: link, peer: peer, remoteAddress: "127.0.0.1", autoEstablishOnStart: true)
+
+        let connected = await Self.waitUntil(2.0) { server.phase == .viewerConnected }
+        #expect(connected)
+
+        let frame = Self.makeBGRA(width: 64, height: 64, seed: 7)
+        server.submitBGRAFrame(frame, bytesPerRow: 64 * 4, width: 64, height: 64)
+        let running = await Self.waitUntil(2.0) {
+            link.advance(toUS: MonotonicClock.nowUS)
+            return viewerQueue.sync { viewer.state == .running }
+        }
+        #expect(running)
+
+        // Agent announces itself and holds Left ⌘ (55) down; person at Host Mac pauses agent.
+        viewerQueue.sync {
+            viewer.sendAgentState(active: true, label: "test-agent")
+            viewer.sendInput(kind: 5, x: 55, y: 0, a: 1 << 20, b: 0)
+        }
+        let sawCmdDown = await Self.waitUntil(2.0) {
+            link.advance(toUS: MonotonicClock.nowUS)
+            return sink.keysDown == [55]
+        }
+        #expect(sawCmdDown)
+
+        await MainActor.run { server.pauseAgent() }
+        let sawCmdReleased = await Self.waitUntil(2.0) {
+            sink.keyReleases.contains(55)
+        }
+        #expect(sawCmdReleased)
+
+        await MainActor.run { server.stopAndDrainForUninstall() }
+        #expect(server.phase == .stopped)
+    }
 }
 
 @Suite("HostShareServer QUIC Loopback", .serialized, .tags(.quic), .notInFastLane)

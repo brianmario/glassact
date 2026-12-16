@@ -25,6 +25,11 @@ public struct HeldInput: Sendable, Equatable {
 
     public init() {}
 
+    /// True while at least one chord modifier key (⌘, ⇧, ⌥, ⌃) is recorded as held on the Host.
+    public var hasHeldModifiers: Bool {
+        keys.contains { $0 >= 0 && $0 <= Int(UInt16.max) && KeyModifiers.isChordModifier(UInt16($0)) }
+    }
+
     public static func == (l: HeldInput, r: HeldInput) -> Bool {
         l.keys == r.keys && l.buttons == r.buttons && l.position?.x == r.position?.x && l.position?.y == r.position?.y
     }

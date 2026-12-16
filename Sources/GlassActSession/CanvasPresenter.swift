@@ -406,6 +406,7 @@ final class CanvasSessionBinding {
     private var sessionCursorHotspot = CGPoint.zero
     private var sessionCursorScale: CGFloat = 1
     private var sessionHeld = HeldInput()
+    private var sessionLastLiveModifierCheckUptime: TimeInterval = 0
     private var sessionLastScalePct = -1
     private var installedSessionCursorHook = false
     private var installedSessionTextFocusHook = false
@@ -416,6 +417,10 @@ final class CanvasSessionBinding {
 
     var onTextFocus: ((WireTextFocus) -> Void)? {
         didSet { installTextFocusHook() }
+    }
+
+    var onHeldModifiersChanged: ((Bool) -> Void)? {
+        didSet { installHeldModifiersHook() }
     }
 
     init(controller: ViewerController, grid: TileGrid?, colorMode: ColorMode? = nil, autoAdoptGrid: Bool?) {
@@ -449,12 +454,23 @@ final class CanvasSessionBinding {
         return sessionHeld.keys.contains(keyCode)
     }
 
+    var hasHeldModifiers: Bool {
+        controller?.held.hasHeldModifiers ?? sessionHeld.hasHeldModifiers
+    }
+
+    var lastLiveModifierCheckUptime: TimeInterval {
+        controller?.lastLiveModifierCheckUptime ?? sessionLastLiveModifierCheckUptime
+    }
+
     func sendInput(kind: UInt8, x: Int, y: Int, a: Int, b: Int) {
         if let controller {
             controller.sendInput(kind: kind, x: x, y: y, a: a, b: b)
         } else {
+            let had = sessionHeld.hasHeldModifiers
             sessionHeld.sent(kind: kind, x: x, y: y, b: b)
             session.sendInput(kind: kind, x: x, y: y, a: a, b: b)
+            let now = sessionHeld.hasHeldModifiers
+            if now != had { onHeldModifiersChanged?(now) }
         }
     }
 
@@ -462,9 +478,14 @@ final class CanvasSessionBinding {
         if let controller {
             controller.releaseHeldInput()
         } else {
+            let had = sessionHeld.hasHeldModifiers
+            sessionLastLiveModifierCheckUptime = max(sessionLastLiveModifierCheckUptime,
+                                                     ProcessInfo.processInfo.systemUptime)
             for e in sessionHeld.releaseAll() {
                 session.sendInput(kind: e.kind, x: e.x, y: e.y, a: e.a, b: e.b)
             }
+            let now = sessionHeld.hasHeldModifiers
+            if now != had { onHeldModifiersChanged?(now) }
         }
     }
 
@@ -472,9 +493,24 @@ final class CanvasSessionBinding {
         if let controller {
             controller.releaseStaleModifiers(modifierFlags: modifierFlags)
         } else {
+            let had = sessionHeld.hasHeldModifiers
             for e in sessionHeld.releaseStaleModifiers(modifierFlags: modifierFlags) {
                 session.sendInput(kind: e.kind, x: e.x, y: e.y, a: e.a, b: e.b)
             }
+            let now = sessionHeld.hasHeldModifiers
+            if now != had { onHeldModifiersChanged?(now) }
+        }
+    }
+
+    func releaseStaleLiveModifiers(
+        modifierFlags: UInt,
+        atUptime: TimeInterval = ProcessInfo.processInfo.systemUptime
+    ) {
+        if let controller {
+            controller.releaseStaleLiveModifiers(modifierFlags: modifierFlags, atUptime: atUptime)
+        } else {
+            sessionLastLiveModifierCheckUptime = max(sessionLastLiveModifierCheckUptime, atUptime)
+            releaseStaleModifiers(modifierFlags: modifierFlags)
         }
     }
 
@@ -489,6 +525,13 @@ final class CanvasSessionBinding {
                 engine.sendQualityPolicy(presentedScalePct: pct, floor: 0,
                                          preferSharpness: false, preferSmoothness: false)
             }
+        }
+    }
+
+    private func installHeldModifiersHook() {
+        guard let controller else { return }
+        controller.onHeldModifiersChanged = { [weak self] armed in
+            self?.onHeldModifiersChanged?(armed)
         }
     }
 
