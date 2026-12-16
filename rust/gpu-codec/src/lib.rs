@@ -19,6 +19,12 @@
 pub mod codec;
 pub mod color;
 pub mod filter;
+#[cfg(target_os = "macos")]
+pub mod metal;
+#[cfg(target_os = "macos")]
+pub mod metal_decoder;
+#[cfg(target_os = "macos")]
+pub mod metal_encoder;
 pub mod predict;
 pub mod rans;
 pub mod scap;

@@ -29,58 +29,58 @@ use crate::transform::{
     TX_SCALE, TxType, dequantize_and_inv_tx_2d, nb_mag_rev, quantize_block_rdoq_cg, scan_order,
 };
 
-const MAGIC: &[u8; 4] = b"GSC4";
-const MAX_IBC_PALETTE: usize = 32;
-const IBC_CUSTOM_IDX: u8 = MAX_IBC_PALETTE as u8;
-const NUM_REFS: usize = 6;
-const GOLDEN_REF: usize = 5;
+pub(crate) const MAGIC: &[u8; 4] = b"GSC4";
+pub(crate) const MAX_IBC_PALETTE: usize = 32;
+pub(crate) const IBC_CUSTOM_IDX: u8 = MAX_IBC_PALETTE as u8;
+pub(crate) const NUM_REFS: usize = 6;
+pub(crate) const GOLDEN_REF: usize = 5;
 
 // --- Context IDs (all parallel-safe, zero cross-block serial adaptation) ---
-const CTX_SB32_MODE: usize = 0; // alpha 7 (SkipPrev, InterGlobalSkip, Solid, Split16, SkipGolden, Inter32, Intra32)
-const CTX_MB16_MODE: usize = 1; // alpha 6 (SkipPrev, Inter16, Intra16, Solid, Split8, SkipGolden)
-const CTX_B8_MODE: usize = 2; // alpha 7 (SkipPrev, Inter8, Intra8, Ibc8, Cache8, Palette8, SkipGolden)
-const CTX_GLOBAL_MV_IDX: usize = 3; // alpha 16 (0..14 global, 15 zero/LAST)
-const CTX_MV_HAS_DELTA: usize = 4; // alpha 2
-const CTX_MV_SIGN: usize = 5; // alpha 2
-const CTX_MV_CLASS: usize = 6; // alpha 15 (0..=14, covers |v| <= 16383 for 5K/8K/16K IBC & MVs)
-const CTX_MV_BIT: usize = 7; // alpha 2
-const CTX_IBC_PAL_IDX: usize = 8; // alpha 33 (0..31 palette, 32 custom)
-const CTX_CACHE_HI: usize = 9; // alpha 32
-const CTX_CACHE_LO: usize = 10; // alpha 32
-const CTX_INTRA_EVEN: usize = 11; // alpha 6
-const CTX_INTRA_ODD: usize = 12; // alpha 12
-const CTX_CHROMA_MODE: usize = 13; // alpha 3 (0=zero, 1=420, 2=444)
-const CTX_TX_INTRA: usize = 14; // alpha 6
-const CTX_TX_INTER: usize = 15; // alpha 4
-const CTX_SPLIT_4X4: usize = 16; // alpha 2
-const CTX_HAS_RESID: usize = 17; // alpha 2
-const CTX_PAL_COUNT: usize = 18; // alpha 7 (K-2 in 0..6)
-const CTX_PAL_MATCH_L: usize = 19; // alpha 2
-const CTX_PAL_MATCH_U: usize = 20; // alpha 2
-const CTX_PAL_LIT: usize = 21; // alpha 8
-const CTX_COARSE_ACTIVE: usize = 22; // alpha 2
-const CTX_CBP_Y: usize = 23; // alpha 2
-const CTX_CBP_C: usize = 24; // alpha 2
-const CTX_LAST_CG_8: usize = 25; // alpha 4 (4x4 CG index 0..3 for 8x8)
-const CTX_LAST_CG_16: usize = 26; // alpha 16 (4x4 CG index 0..15 for 16x16)
-const CTX_LAST_CG_32: usize = 27; // alpha 12 (compact class for 0..63 CGs on 32x32)
-const CTX_SUB_EOB: usize = 28; // alpha 16 (last nonzero pos 0..15 in last 4x4 CG; also 4x4 EOB)
-const CTX_EOB_BIT: usize = 29; // alpha 2
-const CTX_COEFF_SIGN: usize = 30; // alpha 2
-const CTX_COEFF_TAIL: usize = 31; // alpha 2
-const CTX_SOLID_VAL: usize = 32; // alpha 16 (for solid/palette color deltas)
+pub(crate) const CTX_SB32_MODE: usize = 0; // alpha 7 (SkipPrev, InterGlobalSkip, Solid, Split16, SkipGolden, Inter32, Intra32)
+pub(crate) const CTX_MB16_MODE: usize = 1; // alpha 6 (SkipPrev, Inter16, Intra16, Solid, Split8, SkipGolden)
+pub(crate) const CTX_B8_MODE: usize = 2; // alpha 7 (SkipPrev, Inter8, Intra8, Ibc8, Cache8, Palette8, SkipGolden)
+pub(crate) const CTX_GLOBAL_MV_IDX: usize = 3; // alpha 16 (0..14 global, 15 zero/LAST)
+pub(crate) const CTX_MV_HAS_DELTA: usize = 4; // alpha 2
+pub(crate) const CTX_MV_SIGN: usize = 5; // alpha 2
+pub(crate) const CTX_MV_CLASS: usize = 6; // alpha 15 (0..=14, covers |v| <= 16383 for 5K/8K/16K IBC & MVs)
+pub(crate) const CTX_MV_BIT: usize = 7; // alpha 2
+pub(crate) const CTX_IBC_PAL_IDX: usize = 8; // alpha 33 (0..31 palette, 32 custom)
+pub(crate) const CTX_CACHE_HI: usize = 9; // alpha 32
+pub(crate) const CTX_CACHE_LO: usize = 10; // alpha 32
+pub(crate) const CTX_INTRA_EVEN: usize = 11; // alpha 6
+pub(crate) const CTX_INTRA_ODD: usize = 12; // alpha 12
+pub(crate) const CTX_CHROMA_MODE: usize = 13; // alpha 3 (0=zero, 1=420, 2=444)
+pub(crate) const CTX_TX_INTRA: usize = 14; // alpha 6
+pub(crate) const CTX_TX_INTER: usize = 15; // alpha 4
+pub(crate) const CTX_SPLIT_4X4: usize = 16; // alpha 2
+pub(crate) const CTX_HAS_RESID: usize = 17; // alpha 2
+pub(crate) const CTX_PAL_COUNT: usize = 18; // alpha 7 (K-2 in 0..6)
+pub(crate) const CTX_PAL_MATCH_L: usize = 19; // alpha 2
+pub(crate) const CTX_PAL_MATCH_U: usize = 20; // alpha 2
+pub(crate) const CTX_PAL_LIT: usize = 21; // alpha 8
+pub(crate) const CTX_COARSE_ACTIVE: usize = 22; // alpha 2
+pub(crate) const CTX_CBP_Y: usize = 23; // alpha 2
+pub(crate) const CTX_CBP_C: usize = 24; // alpha 2
+pub(crate) const CTX_LAST_CG_8: usize = 25; // alpha 4 (4x4 CG index 0..3 for 8x8)
+pub(crate) const CTX_LAST_CG_16: usize = 26; // alpha 16 (4x4 CG index 0..15 for 16x16)
+pub(crate) const CTX_LAST_CG_32: usize = 27; // alpha 12 (compact class for 0..63 CGs on 32x32)
+pub(crate) const CTX_SUB_EOB: usize = 28; // alpha 16 (last nonzero pos 0..15 in last 4x4 CG; also 4x4 EOB)
+pub(crate) const CTX_EOB_BIT: usize = 29; // alpha 2
+pub(crate) const CTX_COEFF_SIGN: usize = 30; // alpha 2
+pub(crate) const CTX_COEFF_TAIL: usize = 31; // alpha 2
+pub(crate) const CTX_SOLID_VAL: usize = 32; // alpha 16 (for solid/palette color deltas)
 // 6 binary 4x4 CG coded flags: [is_chroma: 0..2][cg_nb: 0..3], alpha 2
-const CTX_CG_CODED_BASE: usize = 33;
+pub(crate) const CTX_CG_CODED_BASE: usize = 33;
 // 25 binary reverse-scan significance contexts:
 // luma: 3 bands (DC, low-mid, high) x 5 nb_mag_rev (0..=4) = 15
 // chroma: 2 bands (DC, AC) x 5 nb_mag_rev (0..=4) = 10
-const CTX_SIG_BASE: usize = CTX_CG_CODED_BASE + 6; // 39
+pub(crate) const CTX_SIG_BASE: usize = CTX_CG_CODED_BASE + 6; // 39
 // 6 nonzero level-minus-1 contexts: [is_chroma: 0..2][0=DC, 1=nb<=1, 2=nb>=2], alpha 15
-const CTX_LVL_BASE: usize = CTX_SIG_BASE + 25; // 64
-const CTX_SB64_MODE: usize = CTX_LVL_BASE + 6; // 70: alpha 5 (SkipZero, InterGlobalSkip, Solid, Split32, SkipGolden)
-const NUM_CTX: usize = CTX_SB64_MODE + 1; // 71 contexts total
+pub(crate) const CTX_LVL_BASE: usize = CTX_SIG_BASE + 25; // 64
+pub(crate) const CTX_SB64_MODE: usize = CTX_LVL_BASE + 6; // 70: alpha 5 (SkipZero, InterGlobalSkip, Solid, Split32, SkipGolden)
+pub(crate) const NUM_CTX: usize = CTX_SB64_MODE + 1; // 71 contexts total
 
-const ALPHABET_SIZES: [usize; NUM_CTX] = [
+pub(crate) const ALPHABET_SIZES: [usize; NUM_CTX] = [
     7,  // SB32_MODE
     6,  // MB16_MODE
     7,  // B8_MODE
@@ -122,7 +122,7 @@ const ALPHABET_SIZES: [usize; NUM_CTX] = [
     5,
 ];
 
-fn default_rans_model() -> RansModel {
+pub(crate) fn default_rans_model() -> RansModel {
     let mut tables = Vec::with_capacity(NUM_CTX);
     for (c, &alpha) in ALPHABET_SIZES.iter().enumerate() {
         let mut counts = vec![10u64; alpha];
@@ -388,14 +388,14 @@ pub struct FrameResult {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
-enum ChromaMode {
+pub(crate) enum ChromaMode {
     Zero = 0,
     Sub420 = 1,
     Full444 = 2,
 }
 
 impl ChromaMode {
-    fn from_u8(v: u8) -> Result<Self, &'static str> {
+    pub(crate) fn from_u8(v: u8) -> Result<Self, &'static str> {
         match v {
             0 => Ok(Self::Zero),
             1 => Ok(Self::Sub420),
@@ -439,15 +439,18 @@ struct ResidPayload {
 }
 
 #[derive(Clone, Debug)]
-struct MvSpec {
+pub(crate) struct MvSpec {
     /// `0..num_global_mvs` selects `global_mvs[idx]` (`(ref_idx, dx_q, dy_q)`); `15` = `(0, 0, 0)` on `LAST`.
-    base_idx: u8,
-    dx_q: i16,
-    dy_q: i16,
+    pub(crate) base_idx: u8,
+    pub(crate) dx_q: i16,
+    pub(crate) dy_q: i16,
 }
 
 impl MvSpec {
-    fn resolve(&self, global_mvs: &[(u8, i16, i16)]) -> Result<(u8, i16, i16), &'static str> {
+    pub(crate) fn resolve(
+        &self,
+        global_mvs: &[(u8, i16, i16)],
+    ) -> Result<(u8, i16, i16), &'static str> {
         let (ridx, bx, by) = if self.base_idx == 15 {
             (0u8, 0i32, 0i32)
         } else if (self.base_idx as usize) < global_mvs.len() {
@@ -559,12 +562,12 @@ struct FramePlan {
 // --- 4x4 Coefficient Group (CG) Reverse-Scan Significance & Level Token Coding ---
 
 #[inline]
-fn cg_coded_ctx(is_chroma: bool, cg_nb: u8) -> usize {
+pub(crate) fn cg_coded_ctx(is_chroma: bool, cg_nb: u8) -> usize {
     CTX_CG_CODED_BASE + usize::from(is_chroma) * 3 + (cg_nb as usize).min(2)
 }
 
 #[inline]
-fn sig_ctx_cg(is_chroma: bool, n: usize, gx: usize, gy: usize, nb: u8) -> usize {
+pub(crate) fn sig_ctx_cg(is_chroma: bool, n: usize, gx: usize, gy: usize, nb: u8) -> usize {
     let nb_i = (nb as usize).min(4);
     if is_chroma {
         let band = usize::from(gx != 0 || gy != 0);
@@ -582,7 +585,7 @@ fn sig_ctx_cg(is_chroma: bool, n: usize, gx: usize, gy: usize, nb: u8) -> usize 
 }
 
 #[inline]
-fn lvl_ctx_cg(is_chroma: bool, gx: usize, gy: usize, nb: u8) -> usize {
+pub(crate) fn lvl_ctx_cg(is_chroma: bool, gx: usize, gy: usize, nb: u8) -> usize {
     let sub = if gx == 0 && gy == 0 {
         0
     } else if nb <= 1 {
@@ -607,7 +610,8 @@ fn eob_class_and_bits(v: usize) -> (u8, u16, u8) {
     }
 }
 
-fn emit_last_cg(tokens: &mut Vec<Token>, n: usize, last_cg: usize) {
+#[inline]
+pub(crate) fn emit_last_cg(tokens: &mut Vec<Token>, n: usize, last_cg: usize) {
     match n {
         4 => {} // single 4x4 CG; last_cg is always 0
         8 => tokens.push(Token {
@@ -725,7 +729,8 @@ fn solid_class_and_bits(abs_v: u16) -> (u8, u16, u8) {
     }
 }
 
-fn emit_nonzero_level(tokens: &mut Vec<Token>, ctx: usize, v: i16) {
+#[inline]
+pub(crate) fn emit_nonzero_level(tokens: &mut Vec<Token>, ctx: usize, v: i16) {
     let abs = v.unsigned_abs();
     debug_assert!(abs >= 1);
     let (cls, rem, nbits) = lvl_class_and_bits(abs - 1);
@@ -793,7 +798,8 @@ fn cost_coeff_cg(
     bits
 }
 
-fn emit_solid_val(tokens: &mut Vec<Token>, v: i16) {
+#[inline]
+pub(crate) fn emit_solid_val(tokens: &mut Vec<Token>, v: i16) {
     let abs = v.unsigned_abs();
     let (cls, rem, nbits) = solid_class_and_bits(abs);
     tokens.push(Token {
@@ -849,7 +855,8 @@ fn cost_solid_val(model: &RansModel, v: i16) -> f64 {
     model.symbol_bits(CTX_SOLID_VAL, cls) + nbits as f64 + if abs > 0 { 1.0 } else { 0.0 }
 }
 
-fn emit_mv_comp(tokens: &mut Vec<Token>, v: i16) {
+#[inline]
+pub(crate) fn emit_mv_comp(tokens: &mut Vec<Token>, v: i16) {
     let abs = v.unsigned_abs();
     if abs == 0 {
         tokens.push(Token {
@@ -909,7 +916,8 @@ fn cost_mv_comp(model: &RansModel, v: i16) -> f64 {
     model.symbol_bits(CTX_MV_CLASS, cls) + (cls - 1) as f64 + 1.0
 }
 
-fn emit_mv_spec(tokens: &mut Vec<Token>, mv: &MvSpec, has_globals: bool) {
+#[inline]
+pub(crate) fn emit_mv_spec(tokens: &mut Vec<Token>, mv: &MvSpec, has_globals: bool) {
     if has_globals {
         tokens.push(Token {
             ctx: CTX_GLOBAL_MV_IDX as u16,
@@ -1214,7 +1222,7 @@ fn cost_coeff_block(
     bits
 }
 
-fn emit_solid_color(tokens: &mut Vec<Token>, color: (i16, i16, i16)) {
+pub(crate) fn emit_solid_color(tokens: &mut Vec<Token>, color: (i16, i16, i16)) {
     emit_solid_val(tokens, color.0 - 128);
     emit_solid_val(tokens, color.1);
     emit_solid_val(tokens, color.2);
