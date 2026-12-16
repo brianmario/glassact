@@ -23,7 +23,7 @@ fn usage() -> ! {
     eprintln!(
         "usage: gpu-codec-bench --trace <file.scap> [--frames N] [--q Q1,Q2,...] \
          [--threads N] [--ssimulacra2-every K] [--metal-enc] [--metal-dec] [--metal] [--verify-cpu] \
-         [--no-ibc] [--no-cache] [--no-palette] \
+         [--no-score] [--digest] [--no-ibc] [--no-cache] [--no-palette] \
          [--no-checker] [--no-tx-skip] [--no-adaptive-chroma] [--no-filter] [--no-qpel] \
          [--no-golden] [--no-key-boost] [--per-frame]"
     );
@@ -40,6 +40,8 @@ fn main() {
     let mut metal_enc = false;
     let mut metal_dec = false;
     let mut verify_cpu = false;
+    let mut no_score = false;
+    let mut print_digest = false;
     let mut base_cfg = EncoderConfig::default();
 
     let mut i = 1;
@@ -97,6 +99,8 @@ fn main() {
                 metal_dec = true;
             }
             "--verify-cpu" => verify_cpu = true,
+            "--no-score" => no_score = true,
+            "--digest" => print_digest = true,
             _ => usage(),
         }
         i += 1;
@@ -174,6 +178,7 @@ fn main() {
         let mut gpu_inter_s = 0.0_f64;
         let mut gpu_inter_exec_s = 0.0_f64;
         let mut agg = FrameModeBreakdown::default();
+        let mut stream_fnv: u64 = 0xcbf2_9ce4_8422_2325;
 
         for (fi, bgra) in frames_bgra.iter().enumerate() {
             let (bytes, breakdown, cpu_enc_recon) = {
@@ -211,7 +216,8 @@ fn main() {
                 }
             };
 
-            let dec_bgra: Vec<u8> = {
+            let mut dec_bgra_owned: Vec<u8> = Vec::new();
+            {
                 #[cfg(target_os = "macos")]
                 if let Some(gpu_dec) = gpu_dec_opt.as_mut() {
                     let (gbgra, gt) = gpu_dec
@@ -242,7 +248,64 @@ fn main() {
                             "METAL DEC BGRA MISMATCH at q={q} f={fi}"
                         );
                     }
-                    gbgra.to_vec()
+                    if !no_score {
+                        let m = score_bgra(bgra, gbgra, w, h);
+                        if per_frame {
+                            let b = &breakdown;
+                            println!(
+                                "  f={fi:02}: {:6.1} KB · PSNR-Y {:5.2} · sb(s={} g={} m={} c={}) mb(s={} i={} n={}) b8(s={} i={} c={} k={} ibc={} ca={} p={}) · B(crs={:.1} mod={:.1} mv={:.1} y={:.1} c={:.1} oh={:.1}) gmvs={:?}",
+                                bytes.len() as f64 / 1024.0,
+                                m.luma_psnr,
+                                b.sb32_skip,
+                                b.sb32_golden,
+                                b.sb32_global,
+                                b.sb32_solid,
+                                b.mb16_skip,
+                                b.mb16_inter,
+                                b.mb16_intra,
+                                b.b8_skip,
+                                b.b8_inter,
+                                b.b8_intra_coarse,
+                                b.b8_intra_checker,
+                                b.b8_ibc,
+                                b.b8_cache,
+                                b.b8_palette,
+                                b.bits_coarse / 8192.0,
+                                b.bits_modes / 8192.0,
+                                b.bits_mvs / 8192.0,
+                                b.bits_luma / 8192.0,
+                                b.bits_chroma / 8192.0,
+                                b.bytes_overhead as f64 / 1024.0,
+                                &b.global_mvs[..b.global_mvs.len().min(3)],
+                            );
+                        }
+                        if m.luma_psnr.is_finite() {
+                            psnr_sum += m.luma_psnr;
+                            psnr_finite += 1;
+                        }
+                        if m.rgb_psnr.is_finite() {
+                            rgb_psnr_sum += m.rgb_psnr;
+                        }
+                        ssim_sum += m.luma_ssim;
+                        if let (Some(every), Some(bin)) = (ssimu2_every, ssimu2_bin.as_deref())
+                            && fi % every == 0
+                        {
+                            let ref_p = format!("{tmp_dir}/ref-{fi}.png");
+                            let dist_p = format!("{tmp_dir}/dist-{fi}.png");
+                            write_bgra_as_png(&ref_p, bgra, w, h).expect("write ref png");
+                            write_bgra_as_png(&dist_p, gbgra, w, h).expect("write dist png");
+                            let out = Command::new(bin)
+                                .args([&ref_p, &dist_p])
+                                .output()
+                                .expect("run ssimulacra2");
+                            assert!(out.status.success(), "ssimulacra2 failed");
+                            let txt = String::from_utf8_lossy(&out.stdout);
+                            let score: f64 = txt.trim().parse().expect("parse ssimulacra2");
+                            s2_scores.push(score);
+                            let _ = fs::remove_file(&ref_p);
+                            let _ = fs::remove_file(&dist_p);
+                        }
+                    }
                 } else {
                     let t1 = Instant::now();
                     let decoded = dec.decode_frame(&bytes).expect("decoder must succeed");
@@ -272,7 +335,9 @@ fn main() {
                             "BIT-EXACT MISMATCH at q={q} frame={fi} (y={first_y:?}, co={first_co:?}, cg={first_cg:?})"
                         );
                     }
-                    decoded.to_bgra()
+                    if !no_score {
+                        dec_bgra_owned = decoded.to_bgra();
+                    }
                 }
                 #[cfg(not(target_os = "macos"))]
                 {
@@ -280,72 +345,86 @@ fn main() {
                     let decoded = dec.decode_frame(&bytes).expect("decoder must succeed");
                     dec_s += t1.elapsed().as_secs_f64();
                     assert_eq!(cpu_enc_recon.unwrap(), decoded);
-                    decoded.to_bgra()
+                    if !no_score {
+                        dec_bgra_owned = decoded.to_bgra();
+                    }
                 }
-            };
+            }
 
             if fi == 0 {
                 key_bytes = bytes.len();
             }
             total_bytes += bytes.len();
+            if print_digest {
+                for &b in &(bytes.len() as u64).to_le_bytes() {
+                    stream_fnv ^= b as u64;
+                    stream_fnv = stream_fnv.wrapping_mul(0x0100_0000_01b3);
+                }
+                for &b in &bytes {
+                    stream_fnv ^= b as u64;
+                    stream_fnv = stream_fnv.wrapping_mul(0x0100_0000_01b3);
+                }
+            }
             add_breakdown(&mut agg, &breakdown);
 
-            let m = score_bgra(bgra, &dec_bgra, w, h);
-            if per_frame {
-                let b = &breakdown;
-                println!(
-                    "  f={fi:02}: {:6.1} KB · PSNR-Y {:5.2} · sb(s={} g={} m={} c={}) mb(s={} i={} n={}) b8(s={} i={} c={} k={} ibc={} ca={} p={}) · B(crs={:.1} mod={:.1} mv={:.1} y={:.1} c={:.1} oh={:.1}) gmvs={:?}",
-                    bytes.len() as f64 / 1024.0,
-                    m.luma_psnr,
-                    b.sb32_skip,
-                    b.sb32_golden,
-                    b.sb32_global,
-                    b.sb32_solid,
-                    b.mb16_skip,
-                    b.mb16_inter,
-                    b.mb16_intra,
-                    b.b8_skip,
-                    b.b8_inter,
-                    b.b8_intra_coarse,
-                    b.b8_intra_checker,
-                    b.b8_ibc,
-                    b.b8_cache,
-                    b.b8_palette,
-                    b.bits_coarse / 8192.0,
-                    b.bits_modes / 8192.0,
-                    b.bits_mvs / 8192.0,
-                    b.bits_luma / 8192.0,
-                    b.bits_chroma / 8192.0,
-                    b.bytes_overhead as f64 / 1024.0,
-                    &b.global_mvs[..b.global_mvs.len().min(3)],
-                );
-            }
-            if m.luma_psnr.is_finite() {
-                psnr_sum += m.luma_psnr;
-                psnr_finite += 1;
-            }
-            if m.rgb_psnr.is_finite() {
-                rgb_psnr_sum += m.rgb_psnr;
-            }
-            ssim_sum += m.luma_ssim;
+            if !no_score && !dec_bgra_owned.is_empty() {
+                let m = score_bgra(bgra, &dec_bgra_owned, w, h);
+                if per_frame {
+                    let b = &breakdown;
+                    println!(
+                        "  f={fi:02}: {:6.1} KB · PSNR-Y {:5.2} · sb(s={} g={} m={} c={}) mb(s={} i={} n={}) b8(s={} i={} c={} k={} ibc={} ca={} p={}) · B(crs={:.1} mod={:.1} mv={:.1} y={:.1} c={:.1} oh={:.1}) gmvs={:?}",
+                        bytes.len() as f64 / 1024.0,
+                        m.luma_psnr,
+                        b.sb32_skip,
+                        b.sb32_golden,
+                        b.sb32_global,
+                        b.sb32_solid,
+                        b.mb16_skip,
+                        b.mb16_inter,
+                        b.mb16_intra,
+                        b.b8_skip,
+                        b.b8_inter,
+                        b.b8_intra_coarse,
+                        b.b8_intra_checker,
+                        b.b8_ibc,
+                        b.b8_cache,
+                        b.b8_palette,
+                        b.bits_coarse / 8192.0,
+                        b.bits_modes / 8192.0,
+                        b.bits_mvs / 8192.0,
+                        b.bits_luma / 8192.0,
+                        b.bits_chroma / 8192.0,
+                        b.bytes_overhead as f64 / 1024.0,
+                        &b.global_mvs[..b.global_mvs.len().min(3)],
+                    );
+                }
+                if m.luma_psnr.is_finite() {
+                    psnr_sum += m.luma_psnr;
+                    psnr_finite += 1;
+                }
+                if m.rgb_psnr.is_finite() {
+                    rgb_psnr_sum += m.rgb_psnr;
+                }
+                ssim_sum += m.luma_ssim;
 
-            if let (Some(every), Some(bin)) = (ssimu2_every, ssimu2_bin.as_deref())
-                && fi % every == 0
-            {
-                let ref_p = format!("{tmp_dir}/ref-{fi}.png");
-                let dist_p = format!("{tmp_dir}/dist-{fi}.png");
-                write_bgra_as_png(&ref_p, bgra, w, h).expect("write ref png");
-                write_bgra_as_png(&dist_p, &dec_bgra, w, h).expect("write dist png");
-                let out = Command::new(bin)
-                    .args([&ref_p, &dist_p])
-                    .output()
-                    .expect("run ssimulacra2");
-                assert!(out.status.success(), "ssimulacra2 failed");
-                let txt = String::from_utf8_lossy(&out.stdout);
-                let score: f64 = txt.trim().parse().expect("parse ssimulacra2");
-                s2_scores.push(score);
-                let _ = fs::remove_file(&ref_p);
-                let _ = fs::remove_file(&dist_p);
+                if let (Some(every), Some(bin)) = (ssimu2_every, ssimu2_bin.as_deref())
+                    && fi % every == 0
+                {
+                    let ref_p = format!("{tmp_dir}/ref-{fi}.png");
+                    let dist_p = format!("{tmp_dir}/dist-{fi}.png");
+                    write_bgra_as_png(&ref_p, bgra, w, h).expect("write ref png");
+                    write_bgra_as_png(&dist_p, &dec_bgra_owned, w, h).expect("write dist png");
+                    let out = Command::new(bin)
+                        .args([&ref_p, &dist_p])
+                        .output()
+                        .expect("run ssimulacra2");
+                    assert!(out.status.success(), "ssimulacra2 failed");
+                    let txt = String::from_utf8_lossy(&out.stdout);
+                    let score: f64 = txt.trim().parse().expect("parse ssimulacra2");
+                    s2_scores.push(score);
+                    let _ = fs::remove_file(&ref_p);
+                    let _ = fs::remove_file(&dist_p);
+                }
             }
         }
 
@@ -454,6 +533,9 @@ fn main() {
             agg.bits_pal / 8192.0,
             agg.bytes_overhead as f64 / 1024.0,
         );
+        if print_digest {
+            println!("     digest: 0x{stream_fnv:016x} ({n} frames, {total_bytes} bytes)");
+        }
     }
     let _ = fs::remove_dir_all(&tmp_dir);
 }

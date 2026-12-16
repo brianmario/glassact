@@ -645,16 +645,11 @@ impl PatchCache {
         let mut min_y = 255i16;
         let mut max_y = 0i16;
         let mut py = [0i16; 64];
-        let mut pco = [0i16; 64];
-        let mut pcg = [0i16; 64];
         for r in 0..8 {
             let row = (y0 + r) * w + x0;
             for c in 0..8 {
-                let k = r * 8 + c;
                 let yv = y_plane[row + c];
-                py[k] = yv;
-                pco[k] = co_plane[row + c];
-                pcg[k] = cg_plane[row + c];
+                py[r * 8 + c] = yv;
                 if yv < min_y {
                     min_y = yv;
                 }
@@ -666,6 +661,13 @@ impl PatchCache {
         // Only cache high-contrast patches (glyphs, UI edges, icons — range >= 24).
         if max_y - min_y < 24 {
             return None;
+        }
+        let mut pco = [0i16; 64];
+        let mut pcg = [0i16; 64];
+        for r in 0..8 {
+            let row = (y0 + r) * w + x0;
+            pco[r * 8..r * 8 + 8].copy_from_slice(&co_plane[row..row + 8]);
+            pcg[r * 8..r * 8 + 8].copy_from_slice(&cg_plane[row..row + 8]);
         }
         let slot = self.cursor;
         self.y[slot] = py;

@@ -95,7 +95,7 @@ fn dct32() -> &'static [[i32; 32]; 32] {
 pub(crate) fn msl_dct_tables() -> String {
     use std::fmt::Write;
     fn emit<const N: usize>(out: &mut String, name: &str, m: &[[i32; N]; N]) {
-        let _ = writeln!(out, "constant int {name}[{N}][{N}] = {{");
+        let _ = writeln!(out, "constant short {name}[{N}][{N}] = {{");
         for row in m {
             out.push_str("    {");
             for (i, &v) in row.iter().enumerate() {

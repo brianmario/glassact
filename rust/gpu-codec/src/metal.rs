@@ -25,6 +25,8 @@ const MTL_RESOURCE_STORAGE_MODE_SHARED: usize = 0;
 const MTL_LANGUAGE_VERSION_3_1: usize = (3 << 16) | 1;
 /// `MTLMathModeSafe` (macOS 15+).
 const MTL_MATH_MODE_SAFE: isize = 1;
+/// `MTLDispatchTypeConcurrent` (concurrent compute command encoder with explicit barriers).
+const MTL_DISPATCH_TYPE_CONCURRENT: usize = 1;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -71,9 +73,28 @@ unsafe extern "C" {
 #[link(name = "Foundation", kind = "framework")]
 unsafe extern "C" {}
 
+unsafe extern "C" {
+    fn getpagesize() -> core::ffi::c_int;
+}
+
 #[inline]
 fn sel(name: &CStr) -> Sel {
     unsafe { sel_registerName(name.as_ptr()) }
+}
+
+macro_rules! cached_sel {
+    ($cstr:literal) => {{
+        use std::sync::atomic::{AtomicPtr, Ordering};
+        static CACHE: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+        let p = CACHE.load(Ordering::Relaxed);
+        if !p.is_null() {
+            p.cast_const()
+        } else {
+            let s: Sel = sel($cstr);
+            CACHE.store(s.cast_mut(), Ordering::Relaxed);
+            s
+        }
+    }};
 }
 
 #[inline]
@@ -168,6 +189,13 @@ unsafe fn msg1_id_id(obj: Id, s: Sel, a: Id) -> Id {
 #[inline]
 unsafe fn msg1_cstr_id(obj: Id, s: Sel, a: *const c_char) -> Id {
     let f: unsafe extern "C" fn(Id, Sel, *const c_char) -> Id =
+        unsafe { mem::transmute(objc_msgSend as *const ()) };
+    unsafe { f(obj, s, a) }
+}
+
+#[inline]
+unsafe fn msg1_usize_id(obj: Id, s: Sel, a: usize) -> Id {
+    let f: unsafe extern "C" fn(Id, Sel, usize) -> Id =
         unsafe { mem::transmute(objc_msgSend as *const ()) };
     unsafe { f(obj, s, a) }
 }
@@ -421,6 +449,46 @@ impl MetalContext {
         })
     }
 
+    /// Wrap caller-owned page-aligned, page-multiple bytes in a zero-copy `MTLBuffer`
+    /// (`newBufferWithBytesNoCopy:length:options:deallocator:nil`).
+    ///
+    /// Returns `None` if `bytes` is empty, not page-aligned, not a page multiple, or if Metal
+    /// declines zero-copy wrapping; callers fall back to copying into a staged `MetalBuffer`.
+    ///
+    /// # Safety
+    /// The caller must keep `bytes` alive, unmoved, and unmodified until the returned
+    /// `MetalBuffer` is dropped and all GPU command buffers referencing it have completed.
+    pub unsafe fn wrap_bytes_no_copy(&self, bytes: &[u8]) -> Option<MetalBuffer> {
+        let page = unsafe { getpagesize() } as usize;
+        if page == 0 || bytes.is_empty() {
+            return None;
+        }
+        let addr = bytes.as_ptr() as usize;
+        if !addr.is_multiple_of(page) || !bytes.len().is_multiple_of(page) {
+            return None;
+        }
+        let f: unsafe extern "C" fn(Id, Sel, *mut c_void, usize, usize, Id) -> Id =
+            unsafe { mem::transmute(objc_msgSend as *const ()) };
+        let raw = unsafe {
+            f(
+                self.device,
+                sel(c"newBufferWithBytesNoCopy:length:options:deallocator:"),
+                bytes.as_ptr() as *mut c_void,
+                bytes.len(),
+                MTL_RESOURCE_STORAGE_MODE_SHARED,
+                ptr::null_mut(),
+            )
+        };
+        if raw.is_null() {
+            return None;
+        }
+        Some(MetalBuffer {
+            raw,
+            len_bytes: bytes.len(),
+            ptr: bytes.as_ptr() as *mut u8,
+        })
+    }
+
     /// Ensure `buf` has capacity for at least `min_bytes` (grow-only, rounds up to 4 KiB).
     pub fn ensure_buffer(&self, buf: &mut MetalBuffer, min_bytes: usize) -> Result<(), String> {
         if buf.len_bytes >= min_bytes {
@@ -432,13 +500,24 @@ impl MetalContext {
     }
 
     /// Start a new `MTLCommandBuffer` inside an active `AutoreleasePool`.
+    ///
+    /// Uses `commandBufferWithUnretainedReferences` because all `MetalBuffer`s are owned by the
+    /// encoder/decoder session (or caller stack frame) across synchronous `commit_and_wait()`,
+    /// avoiding hundreds of per-dispatch Objective-C retain/release operations on every frame.
     pub fn command_buffer<'a>(
         &self,
         _pool: &'a AutoreleasePool,
     ) -> Result<MetalCommandBuffer<'a>, String> {
-        let raw = unsafe { msg0_id(self.queue, sel(c"commandBuffer")) };
+        let raw = unsafe {
+            msg0_id(
+                self.queue,
+                cached_sel!(c"commandBufferWithUnretainedReferences"),
+            )
+        };
         if raw.is_null() {
-            return Err("MTLCommandQueue.commandBuffer returned null".to_string());
+            return Err(
+                "MTLCommandQueue.commandBufferWithUnretainedReferences returned null".to_string(),
+            );
         }
         Ok(MetalCommandBuffer {
             raw,
@@ -557,7 +636,7 @@ pub struct MetalCommandBuffer<'a> {
 
 impl<'a> MetalCommandBuffer<'a> {
     pub fn compute_encoder(&self) -> Result<MetalComputeEncoder<'a>, String> {
-        let raw = unsafe { msg0_id(self.raw, sel(c"computeCommandEncoder")) };
+        let raw = unsafe { msg0_id(self.raw, cached_sel!(c"computeCommandEncoder")) };
         if raw.is_null() {
             return Err("commandBuffer.computeCommandEncoder returned null".to_string());
         }
@@ -567,8 +646,27 @@ impl<'a> MetalCommandBuffer<'a> {
         })
     }
 
+    pub fn compute_encoder_concurrent(&self) -> Result<MetalComputeEncoder<'a>, String> {
+        let raw = unsafe {
+            msg1_usize_id(
+                self.raw,
+                cached_sel!(c"computeCommandEncoderWithDispatchType:"),
+                MTL_DISPATCH_TYPE_CONCURRENT,
+            )
+        };
+        if raw.is_null() {
+            return Err(
+                "commandBuffer.computeCommandEncoderWithDispatchType: returned null".to_string(),
+            );
+        }
+        Ok(MetalComputeEncoder {
+            raw,
+            _pool: PhantomData,
+        })
+    }
+
     pub fn blit_encoder(&self) -> Result<MetalBlitEncoder<'a>, String> {
-        let raw = unsafe { msg0_id(self.raw, sel(c"blitCommandEncoder")) };
+        let raw = unsafe { msg0_id(self.raw, cached_sel!(c"blitCommandEncoder")) };
         if raw.is_null() {
             return Err("commandBuffer.blitCommandEncoder returned null".to_string());
         }
@@ -581,14 +679,14 @@ impl<'a> MetalCommandBuffer<'a> {
     /// Commit and synchronously wait for completion, returning hardware GPU execution time in seconds.
     pub fn commit_and_wait(&self) -> Result<f64, String> {
         unsafe {
-            msg0_void(self.raw, sel(c"commit"));
-            msg0_void(self.raw, sel(c"waitUntilCompleted"));
-            let err = msg0_id(self.raw, sel(c"error"));
+            msg0_void(self.raw, cached_sel!(c"commit"));
+            msg0_void(self.raw, cached_sel!(c"waitUntilCompleted"));
+            let err = msg0_id(self.raw, cached_sel!(c"error"));
             if !err.is_null() {
                 return Err(error_message(err));
             }
-            let t0 = msg0_f64(self.raw, sel(c"GPUStartTime"));
-            let t1 = msg0_f64(self.raw, sel(c"GPUEndTime"));
+            let t0 = msg0_f64(self.raw, cached_sel!(c"GPUStartTime"));
+            let t1 = msg0_f64(self.raw, cached_sel!(c"GPUEndTime"));
             Ok((t1 - t0).max(0.0))
         }
     }
@@ -602,7 +700,7 @@ pub struct MetalComputeEncoder<'a> {
 impl<'a> MetalComputeEncoder<'a> {
     #[inline]
     pub fn set_pipeline(&self, pso: &MetalPipeline) {
-        unsafe { msg1_id_void(self.raw, sel(c"setComputePipelineState:"), pso.raw) };
+        unsafe { msg1_id_void(self.raw, cached_sel!(c"setComputePipelineState:"), pso.raw) };
     }
 
     #[inline]
@@ -612,7 +710,7 @@ impl<'a> MetalComputeEncoder<'a> {
         unsafe {
             f(
                 self.raw,
-                sel(c"setBuffer:offset:atIndex:"),
+                cached_sel!(c"setBuffer:offset:atIndex:"),
                 buf.raw,
                 offset,
                 index,
@@ -627,7 +725,7 @@ impl<'a> MetalComputeEncoder<'a> {
         unsafe {
             f(
                 self.raw,
-                sel(c"setBytes:length:atIndex:"),
+                cached_sel!(c"setBytes:length:atIndex:"),
                 (value as *const T).cast::<c_void>(),
                 mem::size_of::<T>(),
                 index,
@@ -642,7 +740,7 @@ impl<'a> MetalComputeEncoder<'a> {
         unsafe {
             f(
                 self.raw,
-                sel(c"dispatchThreadgroups:threadsPerThreadgroup:"),
+                cached_sel!(c"dispatchThreadgroups:threadsPerThreadgroup:"),
                 grid,
                 tpg,
             )
@@ -661,7 +759,9 @@ impl<'a> MetalComputeEncoder<'a> {
         unsafe {
             f(
                 self.raw,
-                sel(c"dispatchThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerThreadgroup:"),
+                cached_sel!(
+                    c"dispatchThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerThreadgroup:"
+                ),
                 indirect_buf.raw,
                 indirect_offset,
                 tpg,
@@ -676,7 +776,7 @@ impl<'a> MetalComputeEncoder<'a> {
         unsafe {
             f(
                 self.raw,
-                sel(c"dispatchThreads:threadsPerThreadgroup:"),
+                cached_sel!(c"dispatchThreads:threadsPerThreadgroup:"),
                 grid,
                 tpg,
             )
@@ -684,8 +784,30 @@ impl<'a> MetalComputeEncoder<'a> {
     }
 
     #[inline]
+    pub fn memory_barrier_resources(&self, buffers: &[&MetalBuffer]) {
+        if buffers.is_empty() {
+            return;
+        }
+        let mut ids = [ptr::null_mut(); 8];
+        assert!(buffers.len() <= ids.len(), "too many barrier resources");
+        for (dst, b) in ids.iter_mut().zip(buffers.iter()) {
+            *dst = b.raw;
+        }
+        let f: unsafe extern "C" fn(Id, Sel, *const Id, usize) =
+            unsafe { mem::transmute(objc_msgSend as *const ()) };
+        unsafe {
+            f(
+                self.raw,
+                cached_sel!(c"memoryBarrierWithResources:count:"),
+                ids.as_ptr(),
+                buffers.len(),
+            )
+        };
+    }
+
+    #[inline]
     pub fn end(self) {
-        unsafe { msg0_void(self.raw, sel(c"endEncoding")) };
+        unsafe { msg0_void(self.raw, cached_sel!(c"endEncoding")) };
     }
 }
 
