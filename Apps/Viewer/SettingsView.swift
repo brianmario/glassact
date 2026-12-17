@@ -50,6 +50,7 @@ struct SettingsView: View {
                 }
                 Toggle("Fill the screen in full screen", isOn: $settings.fullScreenReshapesHost)
                 Toggle("Use AV1 video", isOn: $settings.videoAV1)
+                Toggle("Use GSC4 4:4:4 video", isOn: $settings.videoGSC4)
             } header: {
                 Text("New Connection Defaults — Picture")
             } footer: {
@@ -71,7 +72,11 @@ struct SettingsView: View {
                             + "less bandwidth than HEVC (even on slow networks). Older hosts fall back to HEVC "
                             + "on a slow network unless you prefer smooth motion."
                         : "It needs an up-to-date host with Apple silicon, and uses less bandwidth "
-                            + "than HEVC; other hosts use HEVC."))
+                            + "than HEVC; other hosts use HEVC.")
+                     + " GSC4 4:4:4 video is experimental: on Apple silicon, it keeps colored text and fine "
+                     + "1-pixel UI edges full-chroma sharp in 8-bit color (Automatic) once the network has "
+                     + "room (6 Mbps or faster), falling back to AV1 or HEVC on slow networks and in "
+                     + "10-bit Color or HDR.")
                     .settingsFooter()
             }
 

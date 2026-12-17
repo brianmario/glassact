@@ -13,7 +13,7 @@ use std::time::Instant;
 use crate::codec::EncoderConfig;
 use crate::codec::{DecoderSession, GSCC_LEN, encode_gscc, parse_gscc};
 #[cfg(any(target_os = "macos", target_os = "ios"))]
-use crate::metal::MetalContext;
+use crate::metal::{MetalBuffer, MetalContext};
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 use crate::metal_decoder::{MetalDecoderSession, warmup_decoder_pipelines};
 #[cfg(target_os = "macos")]
@@ -67,7 +67,16 @@ enum DecoderBackend {
 /// Opaque region-size-capped `GSC4` decoder handle (Metal GPU with bit-exact CPU fallback).
 pub struct GGSCDecoder {
     expected_w: usize,
+    expected_h: usize,
     backend: DecoderBackend,
+}
+
+/// Opaque persistent zero-copy `MTLBuffer` wrapping an external page-aligned `IOSurface` (`Stage 5C`).
+pub struct GGSCExternalBuffer {
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    inner: MetalBuffer,
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    _unused: u8,
 }
 
 /// Writes an 8-byte `gscC` `VIDEO_START` configuration record into `out_cfg`.
@@ -407,6 +416,33 @@ pub unsafe extern "C" fn ggsc_decoder_new(
     expected_height: u32,
     allow_metal: c_int,
 ) -> *mut GGSCDecoder {
+    // SAFETY: forwards identical invariants with `external_bgra = 0`.
+    unsafe {
+        ggsc_decoder_new_ex(
+            cfg,
+            cfg_len,
+            expected_width,
+            expected_height,
+            allow_metal,
+            0,
+        )
+    }
+}
+
+/// Like `ggsc_decoder_new`, skipping internal `width * height * 4` `BGRA8` staging buffer
+/// allocation when `external_bgra != 0` (used by `GSCRegionDecoder`'s zero-copy `IOSurface` pool).
+///
+/// # Safety
+/// `cfg` must be non-null and readable for `cfg_len` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ggsc_decoder_new_ex(
+    cfg: *const u8,
+    cfg_len: usize,
+    expected_width: u32,
+    expected_height: u32,
+    allow_metal: c_int,
+    external_bgra: c_int,
+) -> *mut GGSCDecoder {
     if cfg.is_null()
         || cfg_len != GSCC_LEN
         || expected_width == 0
@@ -423,32 +459,40 @@ pub unsafe extern "C" fn ggsc_decoder_new(
         let ew = expected_width as usize;
         let eh = expected_height as usize;
         let bgra_bytes = ew.checked_mul(eh)?.checked_mul(4)?;
+        let alloc_own = external_bgra == 0;
 
         #[cfg(any(target_os = "macos", target_os = "ios"))]
         if allow_metal != 0
             && MetalContext::has_capable_gpu()
-            && let Ok(metal_dec) = MetalDecoderSession::new_capped(
+            && let Ok(metal_dec) = MetalDecoderSession::new_capped_with_bgra(
                 parsed.enable_patch_cache,
                 expected_width,
                 expected_height,
+                alloc_own,
             )
         {
             return Some(GGSCDecoder {
                 expected_w: ew,
+                expected_h: eh,
                 backend: DecoderBackend::Metal(Box::new(metal_dec)),
             });
         }
         #[cfg(not(any(target_os = "macos", target_os = "ios")))]
-        let _ = allow_metal;
+        let _ = (allow_metal, alloc_own);
 
         let cpu_dec =
             DecoderSession::new_capped(parsed.enable_patch_cache, expected_width, expected_height)
                 .ok()?;
         Some(GGSCDecoder {
             expected_w: ew,
+            expected_h: eh,
             backend: DecoderBackend::Cpu {
                 session: Box::new(cpu_dec),
-                bgra: vec![0u8; bgra_bytes],
+                bgra: if alloc_own {
+                    vec![0u8; bgra_bytes]
+                } else {
+                    Vec::new()
+                },
             },
         })
     }));
@@ -557,6 +601,10 @@ pub unsafe extern "C" fn ggsc_decoder_decode_bgra(
                     ))
                 }
                 DecoderBackend::Cpu { session, bgra } => {
+                    let needed = row_bytes.checked_mul(decoder.expected_h)?;
+                    if bgra.len() < needed {
+                        bgra.resize(needed, 0);
+                    }
                     let t0 = Instant::now();
                     let is_key = session
                         .decode_frame_bgra_strided(input, bgra, row_bytes)
@@ -652,6 +700,112 @@ pub unsafe extern "C" fn ggsc_decoder_decode_into_bgra(
                     total_s: dt,
                 })
             }
+        }
+    }));
+
+    let Ok(Some(info)) = res else {
+        return 0;
+    };
+    if !out_info.is_null() {
+        // SAFETY: caller guarantees `out_info` is writable.
+        unsafe {
+            *out_info = info;
+        }
+    }
+    1
+}
+
+/// Wraps a caller-owned page-aligned, page-multiple `BGRA8` allocation (such as an `IOSurface`)
+/// in a persistent zero-copy `GGSCExternalBuffer` (`MTLBuffer` via `newBufferWithBytesNoCopy:`).
+/// Returns null if `dec` is not backed by Metal or if Metal declines zero-copy wrapping.
+///
+/// # Safety
+/// `dec` must be valid for shared access; `[base_ptr, base_ptr + byte_len)` must remain mapped
+/// and unmoved until `ggsc_external_buffer_free` destroys the returned handle and any in-flight
+/// `ggsc_decoder_decode_into_external_buffer` call on it has returned.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ggsc_decoder_create_external_buffer(
+    dec: *const GGSCDecoder,
+    base_ptr: *mut u8,
+    byte_len: usize,
+) -> *mut GGSCExternalBuffer {
+    if dec.is_null() || base_ptr.is_null() || byte_len == 0 {
+        return ptr::null_mut();
+    }
+    // SAFETY: caller guarantees `dec` is valid for shared access.
+    let decoder = unsafe { &*dec };
+    let res = catch_unwind(AssertUnwindSafe(|| -> Option<GGSCExternalBuffer> {
+        match &decoder.backend {
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            DecoderBackend::Metal(m) => {
+                // SAFETY: caller upholds `[base_ptr, base_ptr + byte_len)` lifetime.
+                let buf = unsafe { m.wrap_external_bgra(base_ptr, byte_len) }?;
+                Some(GGSCExternalBuffer { inner: buf })
+            }
+            DecoderBackend::Cpu { .. } => None,
+        }
+    }));
+    match res {
+        Ok(Some(ext)) => Box::into_raw(Box::new(ext)),
+        _ => ptr::null_mut(),
+    }
+}
+
+/// Frees a `GGSCExternalBuffer` handle returned by `ggsc_decoder_create_external_buffer`.
+///
+/// # Safety
+/// `buf` must be null or a unique pointer returned by `ggsc_decoder_create_external_buffer`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ggsc_external_buffer_free(buf: *mut GGSCExternalBuffer) {
+    if !buf.is_null() {
+        // SAFETY: caller upholds unique ownership.
+        let _ = catch_unwind(AssertUnwindSafe(|| unsafe { drop(Box::from_raw(buf)) }));
+    }
+}
+
+/// Decodes one `GSC4` frame directly into a persistent `GGSCExternalBuffer` (`dst_row_bytes >=
+/// expected_width * 4`) with zero per-frame allocations (`INV-7`) and zero CPU pixel copies.
+/// Returns `1` on success, `0` on error (`INV-6`).
+///
+/// # Safety
+/// `dec` must be valid for exclusive access; `data` readable for `data_len` bytes; `dst_buf`
+/// valid for shared access and backed by writable memory disjoint from `data`; `out_info` null
+/// or writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ggsc_decoder_decode_into_external_buffer(
+    dec: *mut GGSCDecoder,
+    data: *const u8,
+    data_len: usize,
+    dst_buf: *const GGSCExternalBuffer,
+    dst_row_bytes: usize,
+    out_info: *mut GGSCDecodeInfo,
+) -> c_int {
+    if dec.is_null() || data.is_null() || dst_buf.is_null() || data_len == 0 {
+        return 0;
+    }
+    // SAFETY: caller guarantees valid pointers and exclusive decoder access.
+    let decoder = unsafe { &mut *dec };
+    let input = unsafe { slice::from_raw_parts(data, data_len) };
+    let ext = unsafe { &*dst_buf };
+
+    let res = catch_unwind(AssertUnwindSafe(|| -> Option<GGSCDecodeInfo> {
+        match &mut decoder.backend {
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            DecoderBackend::Metal(m) => {
+                let (is_key, timing) = m
+                    .decode_frame_into_metal_buffer(input, &ext.inner, dst_row_bytes)
+                    .ok()?;
+                Some(GGSCDecodeInfo {
+                    is_key: u8::from(is_key),
+                    used_metal: 1,
+                    _pad: 0,
+                    _pad2: 0,
+                    cpu_parse_s: timing.cpu_parse_s,
+                    gpu_exec_s: timing.gpu_exec_s,
+                    total_s: timing.total_s,
+                })
+            }
+            DecoderBackend::Cpu { .. } => None,
         }
     }));
 
@@ -874,6 +1028,63 @@ mod tests {
                         slice::from_raw_parts(out_p, out_l)
                     );
                 }
+
+                // Also test persistent zero-copy external buffer wrapping + strided decode!
+                let page = 16_384usize;
+                let strided_rb = (w * 4 + 63) & !63;
+                let min_strided = strided_rb * h;
+                let alloc_len = min_strided.div_ceil(page) * page;
+                let mut raw_backing = vec![0u8; alloc_len + page];
+                let base_addr = (raw_backing.as_mut_ptr() as usize).div_ceil(page) * page;
+                let aligned_ptr = base_addr as *mut u8;
+                assert!(
+                    ggsc_decoder_create_external_buffer(dec_cpu, aligned_ptr, alloc_len).is_null(),
+                    "CPU backend returns null external Metal buffer"
+                );
+                let ext = ggsc_decoder_create_external_buffer(mdec, aligned_ptr, alloc_len);
+                assert!(
+                    !ext.is_null(),
+                    "page-aligned buffer wraps zero-copy on Metal"
+                );
+                ggsc_decoder_reset(mdec);
+                ggsc_decoder_reset(dec_cpu);
+                for (fi, pkt) in [&key_pkt, &inter_pkt].iter().enumerate() {
+                    let mut ext_info = GGSCDecodeInfo::default();
+                    assert_eq!(
+                        ggsc_decoder_decode_into_external_buffer(
+                            mdec,
+                            pkt.as_ptr(),
+                            pkt.len(),
+                            ext,
+                            strided_rb,
+                            &mut ext_info,
+                        ),
+                        1
+                    );
+                    assert_eq!(ext_info.used_metal, 1);
+                    assert_eq!(ext_info.is_key, u8::from(fi == 0));
+                    assert_eq!(
+                        ggsc_decoder_decode_bgra(
+                            dec_cpu,
+                            pkt.as_ptr(),
+                            pkt.len(),
+                            &mut out_p,
+                            &mut out_l,
+                            &mut out_rb,
+                            ptr::null_mut(),
+                        ),
+                        1
+                    );
+                    let cpu_bytes = slice::from_raw_parts(out_p, out_l);
+                    let ext_bytes = slice::from_raw_parts(aligned_ptr as *const u8, min_strided);
+                    for row in 0..h {
+                        assert_eq!(
+                            &ext_bytes[row * strided_rb..row * strided_rb + w * 4],
+                            &cpu_bytes[row * w * 4..(row + 1) * w * 4]
+                        );
+                    }
+                }
+                ggsc_external_buffer_free(ext);
 
                 ggsc_decoder_free(mdec);
                 ggsc_metal_encoder_free(menc);

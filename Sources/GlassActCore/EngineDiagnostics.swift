@@ -29,7 +29,10 @@ extension HostEngine {
         public var negotiatedAudioCodecsHex: String
         public var negotiatedAudioEnhanced: Bool
         public var negotiatedAudioRedundancy: Bool
+        public var negotiatedVideoCodecs: [String]
+        public var allowedVideoCodecs: [String]
         public var activeVideoCodec: String
+        public var gsc4UnavailableForCurrentGrid: Bool
         public var tandemEnabled: Bool
         public var tandemActive: Bool
         public var srttUS: UInt64
@@ -110,7 +113,10 @@ extension HostEngine {
             negotiatedAudioCodecsHex: DiagnosticsWireCaps.hex(negotiatedAudioCodecs),
             negotiatedAudioEnhanced: negotiatedAudioEnhanced,
             negotiatedAudioRedundancy: negotiatedAudioRedundancy,
+            negotiatedVideoCodecs: negotiatedVideoCodecs.map(VideoCodec.name),
+            allowedVideoCodecs: allowedVideoCodecs.map(VideoCodec.name),
             activeVideoCodec: videoName,
+            gsc4UnavailableForCurrentGrid: gsc4UnavailableForCurrentGrid,
             tandemEnabled: tandemEnabled,
             tandemActive: tandemActive,
             srttUS: srttUS,

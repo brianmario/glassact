@@ -13,13 +13,26 @@ import GlassActWire
 /// The Rust decoder lives in GlassActAV1Decode, which GlassActCore doesn't link, so a Viewer that
 /// has it passes it in (`ViewerVideoDecoders.glassAct(av1:)` there).
 public struct ViewerVideoDecoders: Sendable {
-    /// The video caps bits for HELLO_OK.
+    /// The baseline video caps bits for HELLO_OK.
     public let caps: UInt32
+    private let capsForSize: (@Sendable (_ width: Int, _ height: Int) -> UInt32)?
     private let make: @Sendable (UInt8) -> (any VideoRegionDecoder)?
 
-    public init(caps: UInt32, decoder: @escaping @Sendable (_ codec: UInt8) -> (any VideoRegionDecoder)?) {
+    public init(
+        caps: UInt32,
+        capsForSize: (@Sendable (_ width: Int, _ height: Int) -> UInt32)? = nil,
+        decoder: @escaping @Sendable (_ codec: UInt8) -> (any VideoRegionDecoder)?
+    ) {
         self.caps = caps
+        self.capsForSize = capsForSize
         make = decoder
+    }
+
+    /// Video caps bits for a session of `(width, height)` pixels (e.g. omitting `videoGSC4`
+    /// when a large 5K/6K canvas exceeds the device's Metal working-set budget while still
+    /// advertising `videoGSC4` on 1080p/4K/iPad-Retina canvases).
+    public func caps(forWidth width: Int, height: Int) -> UInt32 {
+        capsForSize?(width, height) ?? caps
     }
 
     /// A new decoder for a region of `codec`, nil for a codec this Viewer doesn't decode.
@@ -27,20 +40,26 @@ public struct ViewerVideoDecoders: Sendable {
 
     /// HEVC from `hardware` (VideoToolbox); AV1 too when the user opted in (`av1`): from
     /// `hardware` where it decodes AV1 (`hardwareAV1`), any encoder's, else from `glassActAV1`,
-    /// Glass Act's encoder's only. With neither, HEVC alone. Reduced frames (`videoReducedFrames`)
-    /// with VideoToolbox's AV1, and with `glassActAV1` where it shows them for less than a
-    /// full-size frame (`glassActReducedFrames`: `OwnAV1RegionDecoder.showsReducedFramesCheaply`).
+    /// Glass Act's encoder's only; and 8-bit 4:4:4 `GSC4` (`videoGSC4`) when `gsc4` is true and
+    /// `gsc4Decoder` is supplied (optionally filtered per session size via `gsc4FitsSize`).
+    /// Reduced frames (`videoReducedFrames`) with VideoToolbox's AV1, and with `glassActAV1` where
+    /// it shows them for less than a full-size frame (`glassActReducedFrames`).
     /// 10-bit AV1 (`videoAV1_10Bit`) when `hardwareAV1 && (hardwareAV1TenBit ?? hardwareAV1)` or
     /// when falling back to `glassActAV1` (`OwnAV1RegionDecoder`).
     public static func offer(av1: Bool, hardwareAV1: Bool,
                              hardwareAV1TenBit: Bool? = nil,
                              hardware: @escaping @Sendable () -> any VideoRegionDecoder,
                              glassActAV1: (@Sendable () -> any VideoRegionDecoder)?,
-                             glassActReducedFrames: Bool = false) -> ViewerVideoDecoders {
+                             glassActReducedFrames: Bool = false,
+                             gsc4: Bool = false,
+                             gsc4Decoder: (@Sendable () -> any VideoRegionDecoder)? = nil,
+                             gsc4FitsSize: (@Sendable (_ width: Int, _ height: Int) -> Bool)? = nil) -> ViewerVideoDecoders {
         let av1Decoder: (@Sendable () -> any VideoRegionDecoder)? = !av1 ? nil : hardwareAV1 ? hardware : glassActAV1
+        let activeGSC4Decoder: (@Sendable () -> any VideoRegionDecoder)? = gsc4 ? gsc4Decoder : nil
         let hwTenBit = hardwareAV1TenBit ?? hardwareAV1
         var caps = WireCaps.videoHEVC
         if av1Decoder != nil { caps |= WireCaps.videoAV1GlassAct }
+        if activeGSC4Decoder != nil { caps |= WireCaps.videoGSC4 }
         // reduced frames: VideoToolbox scales them for free (8.8 ms a 5K frame against 10.1 at
         // full size); Glass Act's decoder with its own upscaler (BENCHMARKS "Glass Act's decoder
         // scales reduced frames up itself"). Hardware HEVC + hardware AV1 also advertise
@@ -50,10 +69,17 @@ public struct ViewerVideoDecoders: Sendable {
         if av1 && ((hardwareAV1 && hwTenBit) || (!hardwareAV1 && glassActAV1 != nil)) {
             caps |= WireCaps.videoAV1_10Bit
         }
-        return ViewerVideoDecoders(caps: caps) { codec in
+        let baseCaps = caps
+        let sizeFilter: (@Sendable (Int, Int) -> UInt32)? = if activeGSC4Decoder != nil, let fits = gsc4FitsSize {
+            { w, h in fits(w, h) ? baseCaps : (baseCaps & ~WireCaps.videoGSC4) }
+        } else {
+            nil
+        }
+        return ViewerVideoDecoders(caps: baseCaps, capsForSize: sizeFilter) { codec in
             switch codec {
             case VideoCodec.hevc: hardware()
             case VideoCodec.av1: av1Decoder?()
+            case VideoCodec.gsc4: activeGSC4Decoder?()
             default: nil
             }
         }

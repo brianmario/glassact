@@ -1,25 +1,37 @@
 public import Foundation
 public import GlassActCore
+import GlassActGSCVideo
 import GlassActWire
 
-/// The Host's video encoders (§4.6): hardware HEVC, and AV1 from Glass Act's own encoder
-/// (`HybridRegionEncoder`, the hybrid) where it runs. AV1 comes first, so a Viewer that asks for
-/// it gets it.
+/// The Host's video encoders (§4.6): GPU-native 8-bit 4:4:4 `GSC4` (`GSCRegionEncoder`), AV1 from
+/// Glass Act's own hybrid encoder (`HybridRegionEncoder`), and hardware VideoToolbox HEVC.
 ///
-/// Glass Act's AV1 goes to any Viewer offering `videoAV1` (VideoToolbox's AV1) or
-/// `videoAV1GlassAct` (Glass Act's own decoder). Where Glass Act's AV1 can't run (Intel, a VM's
-/// GPU), the Host offers HEVC alone.
+/// Preference order is `[GSC4, AV1, HEVC]` where Apple-silicon Metal 3.1 GPUs run them (`GSC4` is
+/// gated to 8-bit SDR sessions with `LinkRoomPolicy.hasRoom`, falling back or upgrading live from
+/// single-region AV1/HEVC; 10-bit/HDR sessions run 10-bit Hybrid AV1 or HEVC Main10). Setting
+/// `GLASSACT_NO_GSC4=1` disables `GSC4` on the Host for A/B profiling. Where Apple-silicon GPU
+/// encoders can't run (Intel, a paravirtual VM's GPU), the Host offers HEVC alone.
 public struct HostVideoEncoders {
     /// Which AV1 encoder the Host runs.
     public enum AV1: Sendable, Equatable {
         /// Glass Act's: macOS 14.4+ and an Apple-silicon GPU (`HybridRegionEncoder.isAvailable`).
         case glassAct
-        /// None: HEVC only.
+        /// None: no AV1.
+        case none
+    }
+
+    /// Which `GSC4` 8-bit 4:4:4 encoder the Host runs.
+    public enum GSC4: Sendable, Equatable {
+        /// Glass Act's GPU-native `GSCRegionEncoder` (macOS 14.4+ `Apple7+` GPU, unless `GLASSACT_NO_GSC4=1`).
+        case glassAct
+        /// Disabled: AV1 / HEVC only.
         case none
     }
 
     /// The AV1 this Host runs: the choice, where it can run.
     public let av1: AV1
+    /// The `GSC4` encoder this Host runs: the choice, where it can run.
+    public let gsc4: GSC4
     /// The engine's codec preference (`HostEngine.videoCodecPreference`).
     public let preference: [UInt8]
     /// The engine's `videoAV1FromGlassAct`.
@@ -27,14 +39,32 @@ public struct HostVideoEncoders {
     private let callbackQueue: DispatchQueue
 
     /// `callbackQueue` is the engine's (the VideoRegionEncoder threading contract).
-    public init(choice: AV1, callbackQueue: DispatchQueue) {
-        self.init(choice: choice, callbackQueue: callbackQueue, glassActAvailable: Self.glassActAvailable)
+    public init(choice: AV1, gsc4: GSC4 = .glassAct, callbackQueue: DispatchQueue) {
+        self.init(
+            choice: choice,
+            gsc4: gsc4,
+            callbackQueue: callbackQueue,
+            glassActAvailable: Self.glassActAvailable,
+            gsc4Available: Self.gsc4Available
+        )
     }
 
-    /// With availability given (tests).
-    public init(choice: AV1, callbackQueue: DispatchQueue, glassActAvailable: Bool) {
-        av1 = Self.resolve(choice: choice, glassActAvailable: glassActAvailable)
-        preference = av1 == .none ? [VideoCodec.hevc] : [VideoCodec.av1, VideoCodec.hevc]
+    /// With availability given (tests). When `gsc4Available` is omitted, mirrors `glassActAvailable`.
+    public init(
+        choice: AV1,
+        gsc4: GSC4 = .glassAct,
+        callbackQueue: DispatchQueue,
+        glassActAvailable: Bool,
+        gsc4Available: Bool? = nil
+    ) {
+        let resolvedGSC4Avail = gsc4Available ?? glassActAvailable
+        self.av1 = Self.resolve(choice: choice, glassActAvailable: glassActAvailable)
+        self.gsc4 = Self.resolve(gsc4: gsc4, gsc4Available: resolvedGSC4Avail)
+        var prefs: [UInt8] = []
+        if self.gsc4 == .glassAct { prefs.append(VideoCodec.gsc4) }
+        if self.av1 == .glassAct { prefs.append(VideoCodec.av1) }
+        prefs.append(VideoCodec.hevc)
+        self.preference = prefs
         self.callbackQueue = callbackQueue
     }
 
@@ -46,17 +76,57 @@ public struct HostVideoEncoders {
         }
     }
 
-    /// Glass Act's encoder runs here: macOS 14.4+, an Apple-silicon GPU.
+    /// The `GSC4` encoder that runs: the one chosen if available and not disabled, else none.
+    public static func resolve(gsc4: GSC4, gsc4Available: Bool) -> GSC4 {
+        switch gsc4 {
+        case .glassAct: gsc4Available ? .glassAct : .none
+        case .none: .none
+        }
+    }
+
+    /// Glass Act's AV1 encoder runs here: macOS 14.4+, an Apple-silicon GPU.
     public static var glassActAvailable: Bool {
         HybridRegionEncoder.isAvailable
     }
 
-    /// Starts compiling Glass Act's encoder's kernels, at launch, when it's the choice and it
-    /// runs here: until they have, its regions start on HEVC instead of waiting for them. `done`
-    /// (on another queue) hears whether they compiled; without them, video is HEVC only.
-    public static func prepare(_ choice: AV1, done: (@Sendable (_ ready: Bool) -> Void)? = nil) {
-        guard choice == .glassAct, glassActAvailable else { return }
-        HybridRegionEncoder.prepare(done: done)
+    /// Glass Act's `GSC4` GPU encoder runs here and `GLASSACT_NO_GSC4=1` is not set.
+    public static var gsc4Available: Bool {
+        gsc4Available(
+            environment: ProcessInfo.processInfo.environment,
+            gpuAvailable: GSCRegionEncoder.isAvailable
+        )
+    }
+
+    /// Evaluates `GLASSACT_NO_GSC4=1` + GPU availability (injectable for deterministic tests).
+    public static func gsc4Available(environment: [String: String], gpuAvailable: Bool) -> Bool {
+        environment["GLASSACT_NO_GSC4"] != "1" && gpuAvailable
+    }
+
+    /// Starts compiling Glass Act's GPU encoder kernels (`HybridRegionEncoder` and `GSCRegionEncoder`),
+    /// at launch, when chosen and supported here: until ready, regions start on the next available
+    /// codec and upgrade live once compilation completes.
+    public static func prepare(
+        _ choice: AV1,
+        gsc4: GSC4 = .glassAct,
+        done: (@Sendable (_ ready: Bool) -> Void)? = nil
+    ) {
+        let wantAV1 = choice == .glassAct && glassActAvailable
+        let wantGSC4 = gsc4 == .glassAct && gsc4Available
+        if wantGSC4 {
+            GSCRegionEncoder.prepare(done: wantAV1 ? nil : done)
+        }
+        if wantAV1 {
+            HybridRegionEncoder.prepare(done: done)
+        }
+    }
+
+    /// Starts compiling `GSC4`'s 35 Metal encoder pipelines asynchronously at launch.
+    public static func prepareGSC4(
+        _ choice: GSC4 = .glassAct,
+        done: (@Sendable (_ ready: Bool) -> Void)? = nil
+    ) {
+        guard choice == .glassAct, gsc4Available else { return }
+        GSCRegionEncoder.prepare(done: done)
     }
 
     /// Short GPU/compile summary once Glass Act's AV1 kernels are ready, for Host status logs.
@@ -64,55 +134,103 @@ public struct HostVideoEncoders {
         HybridRegionEncoder.readinessSummary
     }
 
+    /// Short GPU/compile summary once Glass Act's `GSC4` kernels are ready, for Host status logs.
+    public static var gsc4ReadinessSummary: String? {
+        GSCRegionEncoder.readinessSummary
+    }
+
     /// A region's encoder for a negotiated codec (the engine's `videoEncoderFactory`). Nil for a
-    /// codec it doesn't run, and for Glass Act's AV1 until its kernels have compiled
-    /// (`prepare`): the region then starts on the next codec, HEVC.
+    /// codec it doesn't run, and for GPU codecs while their Metal pipelines are still compiling
+    /// (`prepare`): the region then starts on the next codec and upgrades live once ready.
+    /// If `GSCRegionEncoder.preparationFailed`, returns a `GSCRegionEncoder` whose `start` returns
+    /// `false` in O(1) so `HostEngine` immediately marks `gsc4UnavailableForCurrentGrid` and unlocks
+    /// 2-region tandem.
     public func encoder(forCodec codec: UInt8) -> (any VideoRegionEncoder)? {
-        switch (codec, av1) {
-        case (VideoCodec.hevc, _):
+        switch codec {
+        case VideoCodec.hevc:
             return VTHEVCRegionEncoder(callbackQueue: callbackQueue)
-        case (VideoCodec.av1, .glassAct):
+        case VideoCodec.av1 where av1 == .glassAct:
             guard HybridRegionEncoder.isReady else { return nil }
             return HybridRegionEncoder(callbackQueue: callbackQueue)
+        case VideoCodec.gsc4 where gsc4 == .glassAct:
+            guard GSCRegionEncoder.isReady || GSCRegionEncoder.preparationFailed else { return nil }
+            return GSCRegionEncoder(callbackQueue: callbackQueue)
         default:
             return nil
         }
     }
 
-    /// For status lines: "HEVC", "AV1 (Glass Act) + HEVC".
+    /// For status lines: `"HEVC"`, `"AV1 (Glass Act) + HEVC"`, `"GSC4 + AV1 (Glass Act) + HEVC"`.
     public var summary: String {
-        switch av1 {
-        case .glassAct: "AV1 (Glass Act) + HEVC"
-        case .none: "HEVC"
+        switch (gsc4, av1) {
+        case (.glassAct, .glassAct): "GSC4 + AV1 (Glass Act) + HEVC"
+        case (.glassAct, .none): "GSC4 + HEVC"
+        case (.none, .glassAct): "AV1 (Glass Act) + HEVC"
+        case (.none, .none): "HEVC"
         }
     }
 }
 
 public extension HostVideoEncoderSuite {
-    /// Glass Act's default Host video encoder suite (§4.6): hardware HEVC, plus Glass Act's
-    /// hybrid Metal+Rust AV1 encoder where supported (macOS 14.4+, Apple-silicon GPU).
-    static func glassAct(av1: HostVideoEncoders.AV1 = .glassAct) -> HostVideoEncoderSuite {
-        glassAct(av1: av1, glassActAvailable: HostVideoEncoders.glassActAvailable)
+    /// Glass Act's default Host video encoder suite (§4.6): GPU-native 8-bit 4:4:4 `GSC4` (unless
+    /// `GLASSACT_NO_GSC4=1`), Glass Act's hybrid Metal+Rust AV1 encoder, and hardware HEVC.
+    static func glassAct(
+        av1: HostVideoEncoders.AV1 = .glassAct,
+        gsc4: HostVideoEncoders.GSC4 = .glassAct
+    ) -> HostVideoEncoderSuite {
+        glassAct(
+            av1: av1,
+            gsc4: gsc4,
+            glassActAvailable: HostVideoEncoders.glassActAvailable,
+            gsc4Available: HostVideoEncoders.gsc4Available
+        )
     }
 
     /// With availability given (tests).
-    static func glassAct(av1: HostVideoEncoders.AV1, glassActAvailable: Bool) -> HostVideoEncoderSuite {
-        let resolved = HostVideoEncoders.resolve(choice: av1, glassActAvailable: glassActAvailable)
-        let preference = resolved == .none ? [VideoCodec.hevc] : [VideoCodec.av1, VideoCodec.hevc]
-        let summary = resolved == .glassAct ? "AV1 (Glass Act) + HEVC" : "HEVC"
+    static func glassAct(
+        av1: HostVideoEncoders.AV1,
+        gsc4: HostVideoEncoders.GSC4 = .glassAct,
+        glassActAvailable: Bool,
+        gsc4Available: Bool? = nil
+    ) -> HostVideoEncoderSuite {
+        let resolvedGSC4Avail = gsc4Available ?? glassActAvailable
+        let resolvedAV1 = HostVideoEncoders.resolve(choice: av1, glassActAvailable: glassActAvailable)
+        let resolvedGSC4 = HostVideoEncoders.resolve(gsc4: gsc4, gsc4Available: resolvedGSC4Avail)
+        let proto = HostVideoEncoders(
+            choice: resolvedAV1,
+            gsc4: resolvedGSC4,
+            callbackQueue: .main,
+            glassActAvailable: glassActAvailable,
+            gsc4Available: resolvedGSC4Avail
+        )
         return HostVideoEncoderSuite(
-            preference: preference,
-            av1FromGlassAct: resolved == .glassAct,
-            summary: summary,
+            preference: proto.preference,
+            av1FromGlassAct: proto.av1FromGlassAct,
+            summary: proto.summary,
             prepare: { done in
-                guard resolved == .glassAct else { return }
-                HostVideoEncoders.prepare(.glassAct) { ready in
-                    done(ready, HostVideoEncoders.glassActReadinessSummary)
+                if resolvedGSC4 == .glassAct {
+                    GSCRegionEncoder.prepare { ready in
+                        let detail = HostVideoEncoders.gsc4ReadinessSummary.map { " (\($0))" } ?? ""
+                        let line = ready
+                            ? "GSC4: Glass Act's 4:4:4 encoder ready\(detail)"
+                            : "GSC4: Glass Act's 4:4:4 encoder didn't start (its kernels didn't compile)"
+                        done(ready, line)
+                    }
+                }
+                if resolvedAV1 == .glassAct {
+                    HybridRegionEncoder.prepare { ready in
+                        done(ready, HostVideoEncoders.glassActReadinessSummary)
+                    }
                 }
             },
             make: { codec, queue in
-                HostVideoEncoders(choice: resolved, callbackQueue: queue, glassActAvailable: glassActAvailable)
-                    .encoder(forCodec: codec)
+                HostVideoEncoders(
+                    choice: resolvedAV1,
+                    gsc4: resolvedGSC4,
+                    callbackQueue: queue,
+                    glassActAvailable: glassActAvailable,
+                    gsc4Available: resolvedGSC4Avail
+                ).encoder(forCodec: codec)
             }
         )
     }

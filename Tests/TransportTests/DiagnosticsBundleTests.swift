@@ -206,5 +206,9 @@ import XPC
         HostXPCWire.setString(tampered, "str", "viewer.log\n.hidden")
         #expect(HostXPCWire.decodeInboundControl(from: tampered) == nil)
         #endif
+
+        // DiagnosticsWireCaps human-readable decoder includes videoGSC4 alongside diagnosticsBundle.
+        let names = DiagnosticsWireCaps.names(for: WireCaps.diagnosticsBundle | WireCaps.videoGSC4)
+        #expect(names == ["diagnosticsBundle", "videoGSC4"])
     }
 }

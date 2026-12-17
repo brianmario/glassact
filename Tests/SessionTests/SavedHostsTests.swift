@@ -222,33 +222,39 @@ import Testing
         var ledger = SavedHostsLedger()
         let settings = ConnectionSettings(videoAV1: true)
 
-        // First connection to an HEVC-only host records `hostSupportsAV1 == false`.
+        // First connection to an HEVC-only host records `hostSupportsAV1 == false` and `hostSupportsGSC4 == false`.
         let firstResult = ledger.recordConnection(
             host: "m1-sonoma.local", port: 4433, fingerprint: Self.fpA,
-            settings: settings, hostSupportsAV1: false, now: Date(timeIntervalSince1970: 100)
+            settings: settings, hostSupportsAV1: false, hostSupportsGSC4: false,
+            now: Date(timeIntervalSince1970: 100)
         )
         let first = try #require(firstResult)
         #expect(first.host.hostSupportsAV1 == false)
+        #expect(first.host.hostSupportsGSC4 == false)
 
-        // Reconnecting without observing caps preserves the recorded flag.
+        // Reconnecting without observing caps preserves the recorded flags.
         let preservedResult = ledger.recordConnection(
             host: "100.64.0.12", port: 4433, fingerprint: Self.fpA,
-            settings: .standard, updateSettings: false, hostSupportsAV1: nil,
+            settings: .standard, updateSettings: false, hostSupportsAV1: nil, hostSupportsGSC4: nil,
             now: Date(timeIntervalSince1970: 200)
         )
         let preserved = try #require(preservedResult)
         #expect(preserved.host.hostSupportsAV1 == false)
+        #expect(preserved.host.hostSupportsGSC4 == false)
 
-        // Once the host upgrades and offers AV1, the flag flips to `true`.
+        // Once the host upgrades and offers AV1 + GSC4, both flags flip to `true`.
         let upgradedResult = ledger.recordConnection(
             host: "m1-sonoma.local", port: 4433, fingerprint: Self.fpA,
-            settings: .standard, updateSettings: false, hostSupportsAV1: true,
+            settings: ConnectionSettings(videoAV1: true, videoGSC4: true),
+            updateSettings: true, hostSupportsAV1: true, hostSupportsGSC4: true,
             now: Date(timeIntervalSince1970: 300)
         )
         let upgraded = try #require(upgradedResult)
         #expect(upgraded.host.hostSupportsAV1 == true)
+        #expect(upgraded.host.hostSupportsGSC4 == true)
+        #expect(upgraded.host.settings.videoGSC4 == true)
 
-        // Legacy saved-hosts JSON written before `hostSupportsAV1` existed decodes cleanly as `nil`.
+        // Legacy saved-hosts JSON written before `hostSupportsAV1` / `videoGSC4` existed decodes cleanly.
         let legacyJSON = """
         {
           "id": "11111111-2222-3333-4444-555555555555",
@@ -265,6 +271,8 @@ import Testing
         let decoded = try JSONDecoder().decode(SavedHost.self, from: Data(legacyJSON.utf8))
         #expect(decoded.name == "Legacy Mac")
         #expect(decoded.settings.videoAV1 == true)
+        #expect(decoded.settings.videoGSC4 == false)
         #expect(decoded.hostSupportsAV1 == nil)
+        #expect(decoded.hostSupportsGSC4 == nil)
     }
 }

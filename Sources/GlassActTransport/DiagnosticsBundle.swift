@@ -709,6 +709,7 @@ public enum DiagnosticsWireCaps {
         (WireCaps.webpl10, "webpl10"),
         (WireCaps.videoMultiRegion, "videoMultiRegion"),
         (WireCaps.diagnosticsBundle, "diagnosticsBundle"),
+        (WireCaps.videoGSC4, "videoGSC4"),
         (WireCaps.displayList, "displayList"),
     ]
 

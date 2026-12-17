@@ -97,13 +97,25 @@ package final class MetalCanvasRenderer: @unchecked Sendable {
     }
 
     /// Keep the CVMetalTexture wrappers as well as the image alive through
-    /// completion. Retaining only the MTLTextures lets VT reuse the surface.
+    /// completion. Retaining only the MTLTextures lets the decoder pool reuse the surface.
     private struct Planes {
         let frame: NativeVideoFrame
         let y: CVMetalTexture
-        let uv: CVMetalTexture
+        let uv: CVMetalTexture?
 
         init?(_ frame: NativeVideoFrame, cache: CVMetalTextureCache) {
+            if frame.isBGRA {
+                var texture: CVMetalTexture?
+                guard CVMetalTextureCacheCreateTextureFromImage(
+                    nil, cache, frame.buffer, nil, .bgra8Unorm,
+                    CVPixelBufferGetWidth(frame.buffer), CVPixelBufferGetHeight(frame.buffer),
+                    0, &texture) == kCVReturnSuccess, let texture, CVMetalTextureGetTexture(texture) != nil
+                else { return nil }
+                self.frame = frame
+                self.y = texture
+                self.uv = nil
+                return
+            }
             func plane(_ index: Int, _ format: MTLPixelFormat) -> CVMetalTexture? {
                 var texture: CVMetalTexture?
                 guard CVMetalTextureCacheCreateTextureFromImage(
@@ -224,8 +236,9 @@ package final class MetalCanvasRenderer: @unchecked Sendable {
         var columns: UInt32
         var nearest: UInt32
         var decodePQ: UInt32
+        // Bit 0 = slot 0 samples BGRA/RGB directly from `luma0`; bit 1 = slot 1 from `luma1`.
         // MSL rounds the structure to float4 alignment (128 bytes total).
-        var pad0: UInt32 = 0
+        var slotRGBMask: UInt32 = 0
         var pad1: UInt32 = 0
         var pad2: UInt32 = 0
     }
@@ -241,17 +254,20 @@ package final class MetalCanvasRenderer: @unchecked Sendable {
         guard let encoder = command.makeRenderCommandEncoder(descriptor: pass) else { return nil }
         let nearest = target.width % grid.width == 0 && target.height % grid.height == 0
         let decodePQ: UInt32 = (colorMode.isHDR && target.pixelFormat == .rgba16Float) ? 1 : 0
+        let slotRGBMask: UInt32 = (planes0?.frame.isBGRA == true ? 1 : 0)
+            | (planes1?.frame.isBGRA == true ? 2 : 0)
         var params = Parameters(
             slot0: .from(planes0?.frame),
             slot1: .from(planes1?.frame),
             scale: SIMD2(Float(grid.width) / Float(target.width), Float(grid.height) / Float(target.height)),
-            columns: UInt32(grid.cols), nearest: nearest ? 1 : 0, decodePQ: decodePQ)
+            columns: UInt32(grid.cols), nearest: nearest ? 1 : 0, decodePQ: decodePQ,
+            slotRGBMask: slotRGBMask)
         encoder.setRenderPipelineState(renderState)
         encoder.setFragmentTexture(canvas, index: 0)
         encoder.setFragmentTexture(planes0.flatMap { CVMetalTextureGetTexture($0.y) } ?? canvas, index: 1)
-        encoder.setFragmentTexture(planes0.flatMap { CVMetalTextureGetTexture($0.uv) } ?? canvas, index: 2)
+        encoder.setFragmentTexture(planes0?.uv.flatMap { CVMetalTextureGetTexture($0) } ?? canvas, index: 2)
         encoder.setFragmentTexture(planes1.flatMap { CVMetalTextureGetTexture($0.y) } ?? canvas, index: 3)
-        encoder.setFragmentTexture(planes1.flatMap { CVMetalTextureGetTexture($0.uv) } ?? canvas, index: 4)
+        encoder.setFragmentTexture(planes1?.uv.flatMap { CVMetalTextureGetTexture($0) } ?? canvas, index: 4)
         encoder.setFragmentBuffer(mask, offset: 0, index: 0)
         encoder.setFragmentBytes(&params, length: MemoryLayout<Parameters>.size, index: 1)
         encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)

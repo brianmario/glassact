@@ -343,13 +343,24 @@ impl MetalDecoderSession {
         expected_w: u32,
         expected_h: u32,
     ) -> Result<Self, String> {
+        Self::new_capped_with_bgra(enable_patch_cache, expected_w, expected_h, true)
+    }
+
+    /// Like `new_capped`, optionally skipping internal `bgra_out` allocation when the caller
+    /// decodes directly into external `IOSurface` `MetalBuffer`s (`Stage 5C`).
+    pub fn new_capped_with_bgra(
+        enable_patch_cache: bool,
+        expected_w: u32,
+        expected_h: u32,
+        allocate_own_bgra: bool,
+    ) -> Result<Self, String> {
         if expected_w == 0 || expected_h == 0 || expected_w > 16384 || expected_h > 16384 {
             return Err("invalid expected region dimensions".to_string());
         }
         let ew = expected_w as usize;
         let eh = expected_h as usize;
         let mut sess = Self::build(enable_patch_cache, Some((ew, eh)))?;
-        sess.ensure_frame_buffers(ew, eh)?;
+        sess.ensure_frame_buffers(ew, eh, allocate_own_bgra)?;
         Ok(sess)
     }
 
@@ -523,13 +534,66 @@ impl MetalDecoderSession {
         }
     }
 
+    /// Wrap a caller-owned page-aligned, page-multiple `BGRA8` allocation (such as an `IOSurface`)
+    /// in a persistent zero-copy `MetalBuffer` (`newBufferWithBytesNoCopy:`).
+    ///
+    /// # Safety
+    /// The caller must keep `[ptr, ptr + byte_len)` alive, unmoved, and exclusively writable by
+    /// the GPU during `decode_frame_into_metal_buffer` for the lifetime of the returned `MetalBuffer`.
+    pub unsafe fn wrap_external_bgra(&self, ptr: *mut u8, byte_len: usize) -> Option<MetalBuffer> {
+        if ptr.is_null() || byte_len == 0 {
+            return None;
+        }
+        // SAFETY: caller upholds `[ptr, ptr + byte_len)` validity and lifetime.
+        let slice = unsafe { std::slice::from_raw_parts(ptr as *const u8, byte_len) };
+        unsafe { self.ctx.wrap_bytes_no_copy(slice) }
+    }
+
+    /// Decode a `GSC4` frame directly into a pre-wrapped persistent external `MetalBuffer`
+    /// (`dst_row_bytes >= width * 4`), with zero per-frame `MTLBuffer` allocations (`INV-7`)
+    /// and zero CPU pixel copies.
+    pub fn decode_frame_into_metal_buffer(
+        &mut self,
+        data: &[u8],
+        dst_buf: &MetalBuffer,
+        dst_row_bytes: usize,
+    ) -> Result<(bool, MetalDecodeTiming), String> {
+        if data.len() < 16 {
+            return Err("frame too short".to_string());
+        }
+        let width = u16::from_le_bytes([data[4], data[5]]) as usize;
+        let height = u16::from_le_bytes([data[6], data[7]]) as usize;
+        let row_min = width.checked_mul(4).ok_or("bgra row byte width overflow")?;
+        if width == 0 || height == 0 || dst_row_bytes < row_min || dst_row_bytes > u32::MAX as usize
+        {
+            return Err("invalid dst_row_bytes".to_string());
+        }
+        let min_len = (height - 1)
+            .checked_mul(dst_row_bytes)
+            .and_then(|v| v.checked_add(row_min))
+            .ok_or("bgra buffer size overflow")?;
+        if dst_buf.len_bytes() < min_len {
+            return Err("external MetalBuffer too small".to_string());
+        }
+        self.decode_internal(data, true, Some((dst_buf, dst_row_bytes)))
+    }
+
     /// Latest decoded frame dimensions `(width, height)`.
     pub fn dimensions(&self) -> (usize, usize) {
         (self.frame_w, self.frame_h)
     }
 
-    fn ensure_frame_buffers(&mut self, width: usize, height: usize) -> Result<(), String> {
+    fn ensure_frame_buffers(
+        &mut self,
+        width: usize,
+        height: usize,
+        need_own_bgra: bool,
+    ) -> Result<(), String> {
         if self.frame_w == width && self.frame_h == height {
+            if need_own_bgra {
+                self.ctx
+                    .ensure_buffer(&mut self.bgra_out, width * height * 4)?;
+            }
             return Ok(());
         }
         let plane_stride = (width * height).next_multiple_of(64);
@@ -541,8 +605,10 @@ impl MetalDecoderSession {
         self.ctx.ensure_buffer(&mut self.dpb_pool, dpb_bytes)?;
         self.ctx
             .ensure_buffer(&mut self.pf_src_buf, frame_stride * 2)?;
-        self.ctx
-            .ensure_buffer(&mut self.bgra_out, width * height * 4)?;
+        if need_own_bgra {
+            self.ctx
+                .ensure_buffer(&mut self.bgra_out, width * height * 4)?;
+        }
         let bw = width.div_ceil(8);
         let bh = height.div_ceil(8);
         let nblocks = bw * bh;
@@ -591,7 +657,11 @@ impl MetalDecoderSession {
         let cpu_parse_s = t_parse.elapsed().as_secs_f64();
 
         // Commit state changes ONLY after full parse & INV-6 validation succeeded!
-        self.ensure_frame_buffers(parsed.width, parsed.height)?;
+        self.ensure_frame_buffers(
+            parsed.width,
+            parsed.height,
+            emit_bgra && bgra_override.is_none(),
+        )?;
         if parsed.is_key {
             self.cache.reset();
             self.slot_buf_idx = [None; NUM_REFS];

@@ -137,7 +137,7 @@ let package = Package(
         // (`HostVideoEncoders`). macOS only: in no product the iPad Viewer links.
         .target(
             name: "GlassActHybridVideo",
-            dependencies: ["GlassActAV1", "AV1Core", "GlassActCore", "GlassActWire"],
+            dependencies: ["GlassActAV1", "AV1Core", "GlassActGSCVideo", "GlassActCore", "GlassActWire"],
             swiftSettings: strictLibrary
         ),
         // Software AV1 region encoder/decoder over vendored libaom, strictly for tests and
@@ -154,7 +154,7 @@ let package = Package(
         // don't link the Rust library: the apps hand the choice to their session.
         .target(
             name: "GlassActAV1Decode",
-            dependencies: ["AV1Core", "GlassActCore", "GlassActWire"],
+            dependencies: ["AV1Core", "GlassActGSCDecode", "GlassActCore", "GlassActWire"],
             swiftSettings: strictLibrary
         ),
         // GPU-native 8-bit 4:4:4 YCoCg-R `GSC4` region encoder (`GSCRegionEncoder`) and leaky-bucket
@@ -168,7 +168,7 @@ let package = Package(
         // fallback) for macOS 14.4+ and iPadOS 27+.
         .target(
             name: "GlassActGSCDecode",
-            dependencies: ["GlassActGSCC", "GlassActCore", "GlassActWire"],
+            dependencies: ["GlassActGSCC", "GlassActCore", "GlassActWire", "GlassActSync"],
             swiftSettings: strictLibrary
         ),
         // av1gpu's random legal records and CPU reference engine, for tests (Rust too).
@@ -248,12 +248,12 @@ let package = Package(
         .testTarget(name: "AV1CoreTests", dependencies: ["AV1Core", "AV1CoreTestSupport", "GlassActTestSupport", "libaom"], swiftSettings: strict),
         .testTarget(name: "GlassActAV1Tests", dependencies: ["GlassActSync", "GlassActAV1", "AV1Core", "AV1CoreTestSupport", "AV1Encoder", "GlassActCore", "GlassActWire", "GlassActTestSupport", "libaom"],
                     exclude: ["Shaders"], swiftSettings: strict),
-        .testTarget(name: "AV1DecodeTests", dependencies: ["GlassActAV1Decode", "GlassActAV1", "AV1Core", "GlassActCore", "GlassActWire", "GlassActTestSupport",
+        .testTarget(name: "AV1DecodeTests", dependencies: ["GlassActAV1Decode", "GlassActGSCDecode", "GlassActGSCVideo", "GlassActAV1", "AV1Core", "GlassActCore", "GlassActWire", "GlassActTestSupport",
                                                          "GlassActHybridVideo", "GlassActTransport", "GlassActCodec"],
                     swiftSettings: strict),
-        .testTarget(name: "HybridVideoTests", dependencies: ["GlassActHybridVideo", "GlassActCore", "GlassActWire", "AV1Core", "GlassActAV1Decode", "GlassActLibaom", "GlassActTestSupport"],
+        .testTarget(name: "HybridVideoTests", dependencies: ["GlassActHybridVideo", "GlassActGSCVideo", "GlassActCore", "GlassActWire", "AV1Core", "GlassActAV1Decode", "GlassActLibaom", "GlassActTestSupport"],
                     swiftSettings: strict),
-        .testTarget(name: "GSCVideoTests", dependencies: ["GlassActGSCVideo", "GlassActGSCDecode", "GlassActGSCC", "GlassActCore", "GlassActTransport", "GlassActWire", "GlassActCodec", "GlassActSync", "GlassActTestSupport"],
+        .testTarget(name: "GSCVideoTests", dependencies: ["GlassActGSCVideo", "GlassActGSCDecode", "GlassActGSCC", "GlassActHybridVideo", "GlassActAV1Decode", "GlassActSession", "GlassActCore", "GlassActTransport", "GlassActWire", "GlassActCodec", "GlassActSync", "GlassActTestSupport"],
                     swiftSettings: strict),
         .testTarget(name: "TransportTests", dependencies: ["GlassActTransport", "GlassActWire", "GlassActCodec", "GlassActCore", "GlassActSync", "GlassActTestSupport"], swiftSettings: strict),
     ]

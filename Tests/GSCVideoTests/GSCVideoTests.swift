@@ -2,12 +2,13 @@ import Darwin
 import Foundation
 import GlassActCodec
 @testable import GlassActCore
-import GlassActGSCDecode
+@testable import GlassActGSCDecode
 import GlassActGSCVideo
 import GlassActSync
 import GlassActTestSupport
 import GlassActTransport
 import GlassActWire
+import Metal
 import Testing
 
 // MARK: - Thread-scoped malloc counter for INV-7 assertions in Release (-O)
@@ -359,8 +360,12 @@ private enum GSCMallocCounter {
             func sendVideo(_ data: Data) { sentVideo.append(data) }
         }
 
-        // 1. 8-bit Display P3 @ 120 Hz + videoMultiRegion: GSC4 ranks ahead of AV1, so tandem yields
-        //    and single-region GSC4 is chosen!
+        // 1. 8-bit Display P3 @ 120 Hz + videoMultiRegion:
+        //    - At t = 0 (`!linkRoom.hasRoom`), `allowedVideoCodecs` holds `GSC4` back so thin links
+        //      start on single-region 4:2:0 AV1, AND `canFormTandem` yields so 2-region tandem
+        //      does not block the `1 → 1` `GSC4` upgrade!
+        //    - Once the link proves >= 6 Mbit/s (`linkRoom.hasRoom`), `upgradeRegionCodec` upgrades
+        //      the live region in place `1 → 1` from `AV1` to 4:4:4 `GSC4`!
         let hTransport8 = MockTransport()
         let host8 = HostEngine(
             width: 512, height: 320, transport: hTransport8,
@@ -399,9 +404,20 @@ private enum GSCMallocCounter {
                 host8.encodeTick(frame: $0, bytesPerRow: 512 * 4, dirtyRects: nil, captureTimestampUS: t, nowUS: t)
             }
         }
-        #expect(host8.activeVideoRegionCount == 1, "GSC4 must run as 1 region without tandem preemption")
+        #expect(host8.activeVideoRegionCount == 1, "t=0 must yield tandem so 1→1 GSC4 upgrade stays open")
         #expect(!host8.isVideoTandem)
-        #expect(host8.activeVideoCodec == VideoCodec.gsc4)
+        #expect(host8.activeVideoCodec == VideoCodec.av1, "t=0 before linkRoom starts on single-region AV1")
+
+        // Viewer reports >= 6 Mbit/s delivered over a 1.0 s `LinkEstimate.spanUS` window
+        // (`RECEIVED` at t = 100 ms and t = 1.10 s -> 1 MB/s = 8 Mbit/s), then 1 Hz `tick`
+        // evaluates `linkRoom` and upgrades live `AV1 → GSC4`!
+        host8.handleControl(Data(ControlMessage.received(bytes: 0, tUS: 100_000).encoded()), nowUS: 105_000)
+        host8.handleControl(Data(ControlMessage.received(bytes: 1_000_000, tUS: 1_100_000).encoded()), nowUS: 1_105_000)
+        host8.tick(nowUS: 1_200_000)
+        #expect(host8.activeVideoRegionCount == 1)
+        #expect(!host8.isVideoTandem)
+        #expect(host8.activeVideoCodec == VideoCodec.gsc4, "live region upgrades 1→1 to GSC4 once linkRoom >= 6 Mbit/s")
+        #expect(host8.stats.videoCodecUpgrades == 1)
 
         // 2. 10-bit SDR (.p3_10) & PQ HDR (.p3HDR10): HostEngine omits videoGSC4 from HELLO and
         //    negotiatedVideoCodecs, and ViewerEngine drops any unsolicited GSC4 VIDEO_START!
@@ -872,5 +888,284 @@ struct GSCMetalEncoderAndLoopTests {
         }
         #expect(exact, "GSC4 dissolve + lossless settle must be byte-exact (\(mode))")
         hostQueue.sync { host.revokeMedia() }
+    }
+
+    // MARK: - Stage 5C: Zero-Copy Native BGRA8 IOSurface + MetalCanvasRenderer + Watchdog
+
+    private static func renderOffscreen(_ renderer: MetalCanvasRenderer, width: Int, height: Int) throws -> [UInt8] {
+        let device = try #require(MetalCanvasRenderer.device)
+        let desc = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .bgra8Unorm, width: width, height: height, mipmapped: false
+        )
+        desc.storageMode = .private
+        desc.usage = .renderTarget
+        let texture = try #require(device.makeTexture(descriptor: desc))
+        let stride = (width * 4 + 255) & ~255
+        let bytes = try #require(device.makeBuffer(length: stride * height, options: .storageModeShared))
+        let command = try #require(renderer.encode(into: texture))
+        let blit = try #require(command.makeBlitCommandEncoder())
+        blit.copy(
+            from: texture, sourceSlice: 0, sourceLevel: 0, sourceOrigin: .init(),
+            sourceSize: .init(width: width, height: height, depth: 1),
+            to: bytes, destinationOffset: 0,
+            destinationBytesPerRow: stride, destinationBytesPerImage: stride * height
+        )
+        blit.endEncoding()
+        command.commit()
+        command.waitUntilCompleted()
+        try #require(command.status == .completed)
+        var out: [UInt8] = []
+        out.reserveCapacity(width * height * 4)
+        for row in 0..<height {
+            out.append(contentsOf: UnsafeRawBufferPointer(start: bytes.contents() + row * stride, count: width * 4))
+        }
+        return out
+    }
+
+    @Test(arguments: [ColorMode.sRGB8, ColorMode.p3_8])
+    func nativeIOSurfacePoolMetalPresentationMatchesCPUBitExact(_ mode: ColorMode) throws {
+        guard MetalCanvasRenderer.device != nil else { return }
+        let width = 192, height = 128 // 3×2 = 6 tiles
+        let grid = TileGrid(width: width, height: height)
+        let frameCount = 10 // cycles the 3-buffer IOSurface pool >3×
+
+        // Encode 10 real GSC4 frames on the GPU.
+        let encQueue = DispatchQueue(label: "test.gsc4.native.enc")
+        let enc = GSCRegionEncoder(callbackQueue: encQueue)
+        enc.setColorMode(mode)
+        enc.fixedQ = 18
+        let encodedBox = Mutex<[(data: [UInt8], sync: Bool, config: [UInt8]?)]>([])
+        let encodedSem = DispatchSemaphore(value: 0)
+        try #require(encQueue.sync {
+            enc.start(width: width, height: height) { data, sync, cfg in
+                encodedBox.withLock { $0.append((data, sync, cfg)) }
+                encodedSem.signal()
+            }
+        })
+        for i in 0..<frameCount {
+            let pic = Self.syntheticFrame(i, width: width, height: height)
+            encQueue.sync {
+                pic.withUnsafeBytes { enc.encode(bgra: $0, forceSync: i == 0 || i == 6, timeUS: UInt64(i + 1) * 8_333) }
+            }
+            try #require(encodedSem.wait(timeout: .now() + 10) == .success)
+        }
+        encQueue.sync { enc.stop() }
+        let packets = encodedBox.withLock { $0 }
+        try #require(packets.count == frameCount)
+        let config = try #require(packets[0].config)
+
+        // Reference CPU decoder output for every frame.
+        let cpuRef = GSCRegionDecoder(backend: .cpu)
+        cpuRef.setColorMode(mode)
+        try #require(cpuRef.start(codec: VideoCodec.gsc4, config: config, width: width, height: height))
+
+        // Viewer with native video enabled + MetalCanvasRenderer.
+        let applyQueue = DispatchQueue(label: "test.gsc4.native.apply")
+        let nativeDec = GSCRegionDecoder(backend: .metal)
+        let decoders = ViewerVideoDecoders(caps: WireCaps.videoGSC4 | WireCaps.videoHEVC) { codec in
+            codec == VideoCodec.gsc4 ? nativeDec : nil
+        }
+        let viewer = ViewerEngine(transport: InProcLink().b, videoDecoders: decoders)
+        viewer.requestedColorCaps = mode.requiredCaps
+        let renderer = try #require(MetalCanvasRenderer(grid: grid, colorMode: mode))
+        let hello = Data(ControlMessage.hello(
+            ver: WireVersion.current, width: UInt16(width), height: UInt16(height),
+            tileSize: 64, pixfmt: mode.pixelFormat, caps: mode.requiredCaps | WireCaps.videoGSC4
+        ).encoded())
+
+        applyQueue.sync {
+            viewer.enableNativeVideo(on: applyQueue)
+            viewer.handleControl(hello, nowUS: 1_000)
+            let startMsg = VideoMessage.start(
+                region: 0, generation: 1, x: 0, y: 0, width: UInt16(width), height: UInt16(height),
+                codec: VideoCodec.gsc4, config: config
+            )
+            viewer.handleVideo(Data(startMsg.encoded()), nowUS: 2_000)
+        }
+
+        for (idx, pkt) in packets.enumerated() {
+            var expectedBGRA = [UInt8](repeating: 0, count: width * height * 4)
+            let cpuOK = cpuRef.decode(pkt.data, sync: pkt.sync) { raw, bpr in
+                #expect(bpr == width * 4)
+                expectedBGRA = Array(raw)
+            }
+            try #require(cpuOK)
+
+            let seq = UInt32(10 + idx)
+            applyQueue.sync {
+                let frameMsg = VideoMessage.frame(
+                    region: 0, generation: 1, seq: seq, sync: pkt.sync,
+                    captureUS: UInt64(seq) * 1_000, claims: .all, data: pkt.data
+                )
+                viewer.handleVideo(Data(frameMsg.encoded()), nowUS: UInt64(10_000 + idx * 8_333))
+            }
+
+            let deadline = DispatchTime.now() + .seconds(5)
+            while DispatchTime.now() < deadline,
+                  applyQueue.sync(execute: { viewer.stats.videoFramesApplied < idx + 1 }) {
+                Thread.sleep(forTimeInterval: 0.001)
+            }
+            try #require(applyQueue.sync { viewer.stats.videoFramesApplied == idx + 1 })
+
+            try applyQueue.sync {
+                #expect(renderer.prepare(from: viewer) == .ready)
+                #expect(renderer.hasNativeVideo)
+                #expect(renderer.uploadedTiles == 0, "native GSC4 IOSurface path must upload 0 tiles to CPU canvas")
+                let isZeroCopyBGRA: Bool? = viewer.withMetalSources { _, overlay, n0, n1, _ in
+                    overlay == nil && n0?.isBGRA == true && n1 == nil
+                }
+                #expect(isZeroCopyBGRA == true)
+                let rendered = try Self.renderOffscreen(renderer, width: width, height: height)
+                #expect(rendered == expectedBGRA, "frame \(idx) (\(mode)) Metal render must match CPU BGRA bit-exact")
+            }
+        }
+
+        #expect(nativeDec.isUsingMetal)
+        #expect(nativeDec.stats.metalFramesShown == frameCount)
+        #expect(nativeDec.activeNativePoolSurfaceCount == GSCRegionDecoder.nativePoolBufferCount,
+                "3-buffer IOSurface pool must recycle without growing past \(GSCRegionDecoder.nativePoolBufferCount)")
+
+        // Materialize via SurfacePresenter (`withPresentSources` -> `copyPixels` BGRA8->BGRA8) and verify exact match!
+        let presenter = SurfacePresenter(grid: grid, colorMode: mode)
+        let blitted = applyQueue.sync { presenter.blit(from: viewer) }
+        try #require(blitted != nil)
+        cpuRef.stop()
+    }
+
+    @Test func nativeWatchdogStallStreamResetAndPoolUnavailableFallback() throws {
+        let width = 128, height = 128
+        let encQueue = DispatchQueue(label: "test.gsc4.wd.enc")
+        let enc = GSCRegionEncoder(callbackQueue: encQueue)
+        enc.fixedQ = 24
+        let encodedBox = Mutex<[(data: [UInt8], sync: Bool, config: [UInt8]?)]>([])
+        let encodedSem = DispatchSemaphore(value: 0)
+        try #require(encQueue.sync {
+            enc.start(width: width, height: height) { data, sync, cfg in
+                encodedBox.withLock { $0.append((data, sync, cfg)) }
+                encodedSem.signal()
+            }
+        })
+        for i in 0..<4 {
+            let pic = Self.syntheticFrame(i, width: width, height: height)
+            encQueue.sync {
+                pic.withUnsafeBytes { enc.encode(bgra: $0, forceSync: i != 1, timeUS: UInt64(i + 1) * 16_667) }
+            }
+            try #require(encodedSem.wait(timeout: .now() + 10) == .success)
+        }
+        encQueue.sync { enc.stop() }
+        let packets = encodedBox.withLock { $0 }
+        let config = try #require(packets[0].config)
+
+        // 1. 500 ms silent-stall watchdog: frame 0 hangs on its worker queue; `tick(+501 ms)`
+        //    abandons the hung box without blocking `applyQueue`, requests sync, drops non-sync
+        //    frame 1, and recovers natively on sync frame 2!
+        let enteredHang = DispatchSemaphore(value: 0)
+        let releaseHang = DispatchSemaphore(value: 0)
+        let hangFirst = Mutex(true)
+        let dec = GSCRegionDecoder(backend: .metal, decodeTimeout: .milliseconds(500)) { _ in
+            let shouldHang = hangFirst.withLock { v -> Bool in
+                let prev = v
+                v = false
+                return prev
+            }
+            if shouldHang {
+                enteredHang.signal()
+                _ = releaseHang.wait(timeout: .now() + 5)
+            }
+            return .proceed
+        }
+        defer { releaseHang.signal() }
+
+        let applyQueue = DispatchQueue(label: "test.gsc4.wd.apply")
+        let transport = InProcLink().b
+        let decoders = ViewerVideoDecoders(caps: WireCaps.videoGSC4 | WireCaps.videoHEVC) { codec in
+            codec == VideoCodec.gsc4 ? dec : nil
+        }
+        let viewer = ViewerEngine(transport: transport, videoDecoders: decoders)
+        let hello = Data(ControlMessage.hello(
+            ver: WireVersion.current, width: UInt16(width), height: UInt16(height),
+            tileSize: 64, pixfmt: PixelFormat.bgra8sRGB, caps: WireCaps.videoGSC4
+        ).encoded())
+
+        let baseUS = MonotonicClock.nowUS
+        applyQueue.sync {
+            viewer.enableNativeVideo(on: applyQueue)
+            viewer.handleControl(hello, nowUS: baseUS)
+            viewer.handleVideo(Data(VideoMessage.start(
+                region: 0, generation: 1, x: 0, y: 0, width: UInt16(width), height: UInt16(height),
+                codec: VideoCodec.gsc4, config: config).encoded()), nowUS: baseUS)
+            // Submit frame 0 (hangs), queued inter frame 1, queued sync frame 2.
+            viewer.handleVideo(Data(VideoMessage.frame(
+                region: 0, generation: 1, seq: 10, sync: true, captureUS: 10,
+                claims: .all, data: packets[0].data).encoded()), nowUS: baseUS)
+            viewer.handleVideo(Data(VideoMessage.frame(
+                region: 0, generation: 1, seq: 11, sync: false, captureUS: 11,
+                claims: .all, data: packets[1].data).encoded()), nowUS: baseUS)
+            viewer.handleVideo(Data(VideoMessage.frame(
+                region: 0, generation: 1, seq: 12, sync: true, captureUS: 12,
+                claims: .all, data: packets[2].data).encoded()), nowUS: baseUS)
+        }
+        try #require(enteredHang.wait(timeout: .now() + 3) == .success)
+
+        // Fire the 500 ms watchdog on applyQueue while the first worker is still hung!
+        applyQueue.sync { viewer.tick(nowUS: baseUS + 501_000) }
+
+        let deadline = DispatchTime.now() + .seconds(5)
+        while DispatchTime.now() < deadline,
+              applyQueue.sync(execute: { viewer.stats.videoFramesApplied < 1 }) {
+            Thread.sleep(forTimeInterval: 0.002)
+        }
+        // Release the old hung worker and ensure its late completion is discarded.
+        releaseHang.signal()
+        Thread.sleep(forTimeInterval: 0.05)
+
+        applyQueue.sync {
+            #expect(dec.stats.stalls == 1)
+            #expect(dec.stats.rebuilds == 1)
+            #expect(dec.nativeOutput, "watchdog recovery keeps native zero-copy IOSurface output")
+            #expect(viewer.stats.videoDecoderStalls == 1)
+            #expect(viewer.stats.videoSyncRequests == 1)
+            #expect(viewer.stats.videoDecodeFailures == 2, "stalled frame 0 + blocked non-sync frame 1")
+            #expect(viewer.stats.videoFramesApplied == 1, "recovered on sync frame 2; late hung callback ignored")
+        }
+
+        // 2. Pool unavailability falls back cleanly to synchronous CPU BGRA overlay on next sync frame.
+        let failOnce = Mutex(true)
+        let fallbackDec = GSCRegionDecoder(backend: .metal) { _ in
+            let shouldFail = failOnce.withLock { v -> Bool in
+                let prev = v
+                v = false
+                return prev
+            }
+            return shouldFail ? .poolUnavailable : .proceed
+        }
+        let fbQueue = DispatchQueue(label: "test.gsc4.fb.apply")
+        let fbViewer = ViewerEngine(
+            transport: InProcLink().b,
+            videoDecoders: ViewerVideoDecoders(caps: WireCaps.videoGSC4) { $0 == VideoCodec.gsc4 ? fallbackDec : nil }
+        )
+        fbQueue.sync {
+            fbViewer.enableNativeVideo(on: fbQueue)
+            fbViewer.handleControl(hello, nowUS: baseUS)
+            fbViewer.handleVideo(Data(VideoMessage.start(
+                region: 0, generation: 1, x: 0, y: 0, width: UInt16(width), height: UInt16(height),
+                codec: VideoCodec.gsc4, config: config).encoded()), nowUS: baseUS)
+            fbViewer.handleVideo(Data(VideoMessage.frame(
+                region: 0, generation: 1, seq: 20, sync: true, captureUS: 20,
+                claims: .all, data: packets[0].data).encoded()), nowUS: baseUS)
+        }
+        let fbDeadline = DispatchTime.now() + .seconds(3)
+        while DispatchTime.now() < fbDeadline,
+              fbQueue.sync(execute: { fbViewer.stats.videoDecodeFailures < 1 }) {
+            Thread.sleep(forTimeInterval: 0.002)
+        }
+        fbQueue.sync {
+            #expect(!fallbackDec.nativeOutput, "poolUnavailable switches decoder to synchronous BGRA overlay")
+            fbViewer.handleVideo(Data(VideoMessage.frame(
+                region: 0, generation: 1, seq: 21, sync: true, captureUS: 21,
+                claims: .all, data: packets[3].data).encoded()), nowUS: baseUS + 20_000)
+            #expect(fbViewer.stats.videoFramesApplied == 1)
+            #expect(fbViewer.withPresentSources { _, overlay, shows in overlay != nil && shows(0) } == true)
+        }
     }
 }

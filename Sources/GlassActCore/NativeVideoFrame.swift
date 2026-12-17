@@ -1,28 +1,52 @@
 import Accelerate
-import CoreVideo
+package import CoreVideo
 import Foundation
 import GlassActWire
 
 /// A tile-aligned native video region (§4.6, §5) at canvas origin `(x, y)`.
 /// The decoder owns this immutable image. Holding it keeps the
-/// IOSurface out of VT's pool until the last reader (including Metal) is done.
-struct NativeVideoFrame: @unchecked Sendable {
-    let buffer: CVPixelBuffer
-    let x: Int
-    let y: Int
-    let width: Int
-    let height: Int
-    let is10Bit: Bool
-    let fullRange: Bool
-    let isPQ: Bool
-    let chromaOffset: SIMD2<Float>
+/// IOSurface out of the decoder's pool until the last reader (including Metal) is done.
+package struct NativeVideoFrame: @unchecked Sendable {
+    package let buffer: CVPixelBuffer
+    package let x: Int
+    package let y: Int
+    package let width: Int
+    package let height: Int
+    package let isBGRA: Bool
+    package let is10Bit: Bool
+    package let fullRange: Bool
+    package let isPQ: Bool
+    package let chromaOffset: SIMD2<Float>
     /// Cr→R, Cr→G, Cb→G, Cb→B, before range expansion.
-    let coefficients: SIMD4<Float>
+    package let coefficients: SIMD4<Float>
     /// Normalized Metal texture sample bias & scale: `(yBias, yScale, cbcrBias, cbcrScale)`.
-    let range: SIMD4<Float>
+    package let range: SIMD4<Float>
 
-    init?(_ buffer: CVPixelBuffer, x: Int = 0, y: Int = 0, width: Int, height: Int) {
-        switch CVPixelBufferGetPixelFormatType(buffer) {
+    package init?(_ buffer: CVPixelBuffer, x: Int = 0, y: Int = 0, width: Int, height: Int) {
+        let format = CVPixelBufferGetPixelFormatType(buffer)
+        if format == kCVPixelFormatType_32BGRA {
+            guard x >= 0, y >= 0, width > 0, height > 0,
+                  CVPixelBufferGetWidth(buffer) == width,
+                  CVPixelBufferGetHeight(buffer) == height,
+                  CVPixelBufferGetPlaneCount(buffer) == 0,
+                  CVPixelBufferGetBytesPerRow(buffer) >= width * 4
+            else { return nil }
+            self.buffer = buffer
+            self.x = x
+            self.y = y
+            self.width = width
+            self.height = height
+            self.isBGRA = true
+            self.is10Bit = false
+            self.fullRange = true
+            self.isPQ = false
+            self.chromaOffset = .zero
+            self.coefficients = .zero
+            self.range = SIMD4(0, 1, 0, 1)
+            return
+        }
+        isBGRA = false
+        switch format {
         case kCVPixelFormatType_420YpCbCr8BiPlanarFullRange:
             is10Bit = false
             fullRange = true
@@ -95,6 +119,38 @@ struct NativeVideoFrame: @unchecked Sendable {
         guard x + width <= grid.width, y + height <= grid.height, overlay.count >= grid.width * grid.height * 4,
               CVPixelBufferLockBaseAddress(buffer, .readOnly) == kCVReturnSuccess else { return false }
         defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
+
+        if isBGRA {
+            guard let srcBase = CVPixelBufferGetBaseAddress(buffer) else { return false }
+            let srcStride = CVPixelBufferGetBytesPerRow(buffer)
+            guard srcStride >= width * 4 else { return false }
+            if !colorMode.is10Bit {
+                let dstOrigin = overlay.baseAddress!.advanced(by: (y * grid.width + x) * 4)
+                let dstStride = grid.width * 4
+                let rowBytes = width * 4
+                for row in 0..<height {
+                    dstOrigin.advanced(by: row * dstStride)
+                        .copyMemory(from: srcBase.advanced(by: row * srcStride), byteCount: rowBytes)
+                }
+                return true
+            }
+            let dstWords = overlay.bindMemory(to: UInt32.self)
+            for row in 0..<height {
+                let srcRow = srcBase.advanced(by: row * srcStride).assumingMemoryBound(to: UInt8.self)
+                let dstRow = (y + row) * grid.width + x
+                for col in 0..<width {
+                    let b = UInt32(srcRow[col * 4])
+                    let g = UInt32(srcRow[col * 4 + 1])
+                    let r = UInt32(srcRow[col * 4 + 2])
+                    let ri = (r * 1023 + 127) / 255
+                    let gi = (g * 1023 + 127) / 255
+                    let bi = (b * 1023 + 127) / 255
+                    dstWords[dstRow + col] = (3 << 30) | (ri << 20) | (gi << 10) | bi
+                }
+            }
+            return true
+        }
+
         guard let yBase = CVPixelBufferGetBaseAddressOfPlane(buffer, 0),
               let uvBase = CVPixelBufferGetBaseAddressOfPlane(buffer, 1) else { return false }
 

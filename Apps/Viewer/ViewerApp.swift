@@ -256,6 +256,7 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         }
         if args.contains("--prefer-sharpness") { settings.motionPreference = 1 }
         if args.contains("--prefer-smoothness") { settings.motionPreference = 2 }
+        if args.contains("--gsc4") { settings.videoGSC4 = true }
         switch value(of: "--color") {
         case "auto", "p3": settings.colorPreference = ColorPreference.automatic.rawValue
         case "10bit": settings.colorPreference = ColorPreference.tenBit.rawValue
@@ -271,7 +272,7 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         }
         if let port = value(of: "--port") { model.port = port }
         if let fp = value(of: "--fingerprint") { model.hostKey = fp }
-        if args.contains("--prefer-sharpness") || args.contains("--prefer-smoothness")
+        if args.contains("--prefer-sharpness") || args.contains("--prefer-smoothness") || args.contains("--gsc4")
             || value(of: "--quality-floor") != nil || value(of: "--color") != nil {
             model.activeSettings = settings.defaultConnectionSettings
         }
@@ -946,7 +947,8 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         let audioFrameDuration = AudioFrameDuration(rawValue: sessionSettings.audioFrameDuration) ?? .ms10
         let controller = ViewerController(host: host, port: port, fingerprint: fingerprint,
                                           identity: viewerIdentity, cursorMetadata: cursorMetadata,
-                                          videoDecoders: .glassAct(av1: sessionSettings.videoAV1),
+                                          videoDecoders: .glassAct(av1: sessionSettings.videoAV1,
+                                                                   gsc4: sessionSettings.videoGSC4),
                                           maximumFramesPerSecond: screen?.maximumFramesPerSecond ?? 60,
                                           // The Host is still sharing a display while the picker opens.
                                           systemAudio: model.shareMode != .window,
@@ -2227,8 +2229,12 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         displaysMenu.attach(to: window)
         displaysMenu.update(controller.displayPicker)
         model.phase = .inSession
+        let observedGSC4: Bool? = controller.hostSupportsGSC4()
+            ? true
+            : (controller.configuredColorMode().is10Bit ? nil : false)
         let saved = model.noteConnected(fingerprint: activeHostFingerprint,
                                         hostSupportsAV1: controller.hostSupportsAV1(),
+                                        hostSupportsGSC4: observedGSC4,
                                         hostSupports10Bit: controller.hostSupports10Bit(),
                                         hostSupportsHDR: controller.hostSupportsHDR(),
                                         hostSupportsSurround51: controller.hostSupportsSurround51(),

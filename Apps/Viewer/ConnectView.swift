@@ -472,6 +472,9 @@ private struct SavedHostCard: View {
             } else if colorPref == .tenBit && item.host.hostSupports10Bit != false {
                 MicroBadge(text: "10-bit")
             }
+            if s.videoGSC4 && colorPref == .automatic && item.host.hostSupportsGSC4 != false {
+                MicroBadge(text: "GSC4")
+            }
             if s.videoAV1 && item.host.hostSupportsAV1 != false {
                 MicroBadge(text: "AV1")
             }
@@ -542,7 +545,15 @@ private struct SavedHostCard: View {
         let mode = s.shareMode == 1 ? "One Window" : (ConnectModel.Resolution(rawValue: s.resolution)?.title ?? "Display")
         let colorPref = ColorPreference(rawValue: s.colorPreference) ?? .automatic
         let codec: String
-        if s.videoAV1 {
+        if s.videoGSC4 && colorPref == .automatic {
+            if item.host.hostSupportsGSC4 == false {
+                codec = s.videoAV1
+                    ? (item.host.hostSupportsAV1 == false ? "HEVC (host offers HEVC only)" : "AV1 (host didn't offer GSC4)")
+                    : "HEVC (host didn't offer GSC4)"
+            } else {
+                codec = s.videoAV1 ? "GSC4 4:4:4 / AV1" : "GSC4 4:4:4"
+            }
+        } else if s.videoAV1 {
             codec = item.host.hostSupportsAV1 == false ? "HEVC (host offers HEVC only)" : "AV1"
         } else {
             codec = "HEVC"
@@ -739,6 +750,7 @@ private struct NewConnectionSheet: View {
             || settings.audioBitratePreset != d.audioBitratePreset
             || settings.audioFrameDuration != d.audioFrameDuration
             || settings.videoAV1 != d.videoAV1
+            || settings.videoGSC4 != d.videoGSC4
             || settings.fullScreenReshapesHost != d.fullScreenReshapesHost
             || settings.sendSystemShortcuts != d.sendSystemShortcuts
     }
@@ -983,6 +995,7 @@ private struct HostEditorSheet: View {
                 Section {
                     ConnectionOverridesFields(settings: $settings, permissions: permissions,
                                               hostSupportsAV1: original.hostSupportsAV1,
+                                              hostSupportsGSC4: original.hostSupportsGSC4,
                                               hostSupports10Bit: original.hostSupports10Bit,
                                               hostSupportsHDR: original.hostSupportsHDR,
                                               hostSupportsSurround51: original.hostSupportsSurround51,
@@ -1040,6 +1053,7 @@ private struct ConnectionOverridesFields: View {
     @Binding var settings: ConnectionSettings
     let permissions: ViewerPermissions
     var hostSupportsAV1: Bool? = nil
+    var hostSupportsGSC4: Bool? = nil
     var hostSupports10Bit: Bool? = nil
     var hostSupportsHDR: Bool? = nil
     var hostSupportsSurround51: Bool? = nil
@@ -1076,6 +1090,17 @@ private struct ConnectionOverridesFields: View {
         Toggle("Use AV1 video", isOn: $settings.videoAV1)
         if settings.videoAV1 && hostSupportsAV1 == false {
             Text("This host offered HEVC only on the last connection.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+        Toggle("Use GSC4 4:4:4 video", isOn: $settings.videoGSC4)
+        if settings.videoGSC4 && (settings.colorPreference == ColorPreference.tenBit.rawValue
+            || settings.colorPreference == ColorPreference.hdr.rawValue) {
+            Text("GSC4 4:4:4 runs in 8-bit color (Automatic); 10-bit and HDR sessions use AV1 or HEVC.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        } else if settings.videoGSC4 && hostSupportsGSC4 == false {
+            Text("This host did not offer GSC4 4:4:4 video on the last connection.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }

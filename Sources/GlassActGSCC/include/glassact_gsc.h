@@ -12,6 +12,7 @@ extern "C" {
 
 typedef struct GGSCMetalEncoder GGSCMetalEncoder;
 typedef struct GGSCDecoder GGSCDecoder;
+typedef struct GGSCExternalBuffer GGSCExternalBuffer;
 
 typedef struct GGSCEncodeInfo {
     uint8_t is_key;
@@ -71,6 +72,14 @@ GGSCDecoder *ggsc_decoder_new(
     uint32_t expected_height,
     int allow_metal
 );
+GGSCDecoder *ggsc_decoder_new_ex(
+    const uint8_t *cfg,
+    size_t cfg_len,
+    uint32_t expected_width,
+    uint32_t expected_height,
+    int allow_metal,
+    int external_bgra
+);
 void ggsc_decoder_free(GGSCDecoder *dec);
 void ggsc_decoder_reset(GGSCDecoder *dec);
 int ggsc_decoder_is_metal(const GGSCDecoder *dec);
@@ -91,6 +100,21 @@ int ggsc_decoder_decode_into_bgra(
     size_t data_len,
     uint8_t *dst,
     size_t dst_len,
+    size_t dst_row_bytes,
+    GGSCDecodeInfo *out_info
+);
+
+GGSCExternalBuffer *ggsc_decoder_create_external_buffer(
+    const GGSCDecoder *dec,
+    uint8_t *base_ptr,
+    size_t byte_len
+);
+void ggsc_external_buffer_free(GGSCExternalBuffer *buf);
+int ggsc_decoder_decode_into_external_buffer(
+    GGSCDecoder *dec,
+    const uint8_t *data,
+    size_t data_len,
+    const GGSCExternalBuffer *dst_buf,
     size_t dst_row_bytes,
     GGSCDecodeInfo *out_info
 );

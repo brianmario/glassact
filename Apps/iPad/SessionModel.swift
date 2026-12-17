@@ -106,6 +106,7 @@ final class SessionModel {
     var resolution: Resolution = .fitToIPad { didSet { save() } }
     var motion: MotionPreference = .balanced { didSet { save() } }
     var av1 = false { didSet { save() } }
+    var gsc4 = false { didSet { save() } }
     var colorPreference: ColorPreference = .automatic { didSet { save() } }
     var audioChannelLayout: AudioChannelLayout = .stereo { didSet { save() } }
     var audioBitratePreset: AudioBitratePreset = .balanced { didSet { save() } }
@@ -129,6 +130,7 @@ final class SessionModel {
             qualityFloor: 0,
             motionPreference: motion.rawValue,
             videoAV1: av1,
+            videoGSC4: gsc4,
             colorPreference: colorPreference.rawValue,
             audioChannelLayout: audioChannelLayout.rawValue,
             audioBitratePreset: audioBitratePreset.rawValue,
@@ -299,6 +301,7 @@ final class SessionModel {
         case "native": resolution = .native
         default: break
         }
+        if args.contains("--gsc4") { gsc4 = true }
         if args.contains("--connect"), phase == .idle { connect() }
     }
 
@@ -316,6 +319,7 @@ final class SessionModel {
         resolution = Resolution(rawValue: d["resolution"] as? Int ?? 0) ?? .fitToIPad
         motion = MotionPreference(rawValue: d["motion"] as? Int ?? 0) ?? .balanced
         av1 = d["av1"] as? Bool ?? false
+        gsc4 = d["gsc4"] as? Bool ?? false
         colorPreference = ColorPreference(rawValue: d["color"] as? Int ?? 0) ?? .automatic
         audioChannelLayout = AudioChannelLayout(rawValue: d["audioChannels"] as? Int ?? 0) ?? .stereo
         audioBitratePreset = AudioBitratePreset(rawValue: d["audioBitrate"] as? Int ?? 0) ?? .balanced
@@ -337,7 +341,7 @@ final class SessionModel {
     private func save() {
         UserDefaults.standard.set([
             "host": host, "port": port, "recents": recents,
-            "resolution": resolution.rawValue, "motion": motion.rawValue, "av1": av1,
+            "resolution": resolution.rawValue, "motion": motion.rawValue, "av1": av1, "gsc4": gsc4,
             "color": colorPreference.rawValue, "audioChannels": audioChannelLayout.rawValue,
             "audioBitrate": audioBitratePreset.rawValue, "audioFrameDuration": audioFrameDuration.rawValue,
         ], forKey: Self.defaultsKey)
@@ -446,7 +450,9 @@ final class SessionModel {
         let audioBitrate = AudioBitratePreset(rawValue: sessionSettings.audioBitratePreset) ?? .balanced
         let audioFrameDuration = AudioFrameDuration(rawValue: sessionSettings.audioFrameDuration) ?? .ms10
         let controller = ViewerController(host: host, port: port, fingerprint: fingerprint, identity: identity,
-                                          videoDecoders: .glassAct(av1: sessionSettings.videoAV1), deviceName: Self.deviceName,
+                                          videoDecoders: .glassAct(av1: sessionSettings.videoAV1,
+                                                                   gsc4: sessionSettings.videoGSC4),
+                                          deviceName: Self.deviceName,
                                           maximumFramesPerSecond: screen?.maximumFramesPerSecond ?? 60,
                                           audioChannelLayout: audioLayout,
                                           audioBitratePreset: audioBitrate,
@@ -580,6 +586,9 @@ final class SessionModel {
                 HostEndpoint.normalizeHost($0.host) == HostEndpoint.normalizeHost(self.dialHost) && $0.port == self.dialPort
             }
             let fp = controller.observedHostFingerprint ?? (self.dialPin.isEmpty ? nil : self.dialPin)
+            let observedGSC4: Bool? = controller.hostSupportsGSC4()
+                ? true
+                : (controller.configuredColorMode().is10Bit ? nil : false)
             if let saved = self.savedHosts.recordConnection(
                 host: self.dialHost,
                 port: self.dialPort,
@@ -590,6 +599,7 @@ final class SessionModel {
                 settings: self.activeSettings,
                 updateSettings: false,
                 hostSupportsAV1: controller.hostSupportsAV1(),
+                hostSupportsGSC4: observedGSC4,
                 hostSupports10Bit: controller.hostSupports10Bit(),
                 hostSupportsHDR: controller.hostSupportsHDR(),
                 hostSupportsSurround51: controller.hostSupportsSurround51(),
