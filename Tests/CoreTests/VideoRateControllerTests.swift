@@ -238,6 +238,39 @@ import GlassActCore
         #expect(paced.maxGapMS < 200, "with pendingBytes, no long burst stalls (got \(paced.maxGapMS) ms)")
         #expect(paced.frames >= 25, "sustained smooth cadence over 4 s (got \(paced.frames) frames)")
     }
+
+    /// Reproduces the settle-keyframe `vpace` freeze: when a 1.4 MB settle keyframe drains over a
+    /// clean 32 Mbps path (`netq = 2 ms`) faster than an underestimated 20 Mbps `rate`, clearing
+    /// phantom negative token debt once `inFlightBytes` reaches 0 admits resumed motion immediately
+    /// instead of freezing for ~250 ms, while preserving debt whenever bytes remain in flight or
+    /// the path still shows a standing queue.
+    @Test func inFlightReconciliationClearsPhantomKeyframeDebtOnCleanPath() {
+        var (c, _) = simulate(offered: 4_000_000, link: 2_500_000, frameBytes: 60_000, seconds: 4)
+        #expect(c.rate > 2_000_000)
+
+        var now: UInt64 = 50_000_000
+        c.observe(nowUS: now, backlogBytes: 0, networkQueueUS: 2_000)
+        c.noteHanded(1_400_000)
+        #expect(c.frameGate(backlogBytes: 0) == .pacing)
+
+        // While 600 KB are still unacknowledged on the wire (`inFlightBytes > 0`), pacing holds.
+        now += 200_000
+        c.observe(nowUS: now, backlogBytes: 0, networkQueueUS: 2_000, inFlightBytes: 600_000)
+        #expect(c.frameGate(backlogBytes: 0) == .pacing)
+
+        // If the network still shows a standing queue (>= 30 ms), even `inFlightBytes == 0` holds.
+        now += 50_000
+        c.observe(nowUS: now, backlogBytes: 0, networkQueueUS: 40_000, inFlightBytes: 0)
+        #expect(c.frameGate(backlogBytes: 0) == .pacing)
+
+        // Once the keyframe is fully ACKed (`inFlightBytes == 0`) AND `netq` is clean (`2 ms`),
+        // one interactive frame is admitted immediately, while a second pipelined frame behind it
+        // is still paced.
+        now += 16_667
+        c.observe(nowUS: now, backlogBytes: 0, networkQueueUS: 2_000, inFlightBytes: 0)
+        #expect(c.frameGate(backlogBytes: 0, pendingBytes: 0) == .allow)
+        #expect(c.frameGate(backlogBytes: 0, pendingBytes: 50_000) == .pacing)
+    }
 }
 
 /// Startup: the encoder starts at 3 Mbps, not its 20 Mbps base, and ramps

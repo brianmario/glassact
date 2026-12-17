@@ -368,4 +368,29 @@ import Testing
         for _ in 0..<50 { g.settle(batchBytes: 1_000 * 100, tilesSent: 1_000) } // 100 B per tile
         #expect(g.admissionEstimate < before && g.admissionEstimate >= 256, "estimate tracks reality, floored")
     }
+
+    @Test func postDissolveCapBoundsWanBurstAndRestoresTileEstimateFloor() {
+        var g = SendGovernor()
+        var t: UInt64 = 0
+        for _ in 0..<3 { // climb in slow start to 16 MB/s with tiny DELTA/REF tiles
+            t += G.growthIntervalUS
+            sample(&g, queueUS: 0, at: t)
+            g.noteDeferred()
+            g.adapt(nowUS: t, ceiling: G.maxAutoRate)
+        }
+        for _ in 0..<50 { g.settle(batchBytes: 10 * 60, tilesSent: 10) } // decay tileEstimate to floor
+        g.refill(nowUS: t + 10_000, limit: .auto)
+        g.refill(nowUS: t + 5_000_000, limit: .auto) // bank full 0.25 s = 4 MB burst during video
+        #expect(g.autoRate == 16_000_000 && g.slowStart)
+        #expect(g.admissionEstimate == 256)
+        #expect(g.tokens == 4_000_000)
+
+        // Dissolving on a 28 Mbps (3.5 MB/s) Tailscale WAN link clamps autoRate to 3.5 MB/s,
+        // exits slow start, restores tileEstimate >= 2 KB, and caps tokens to one 50 ms slice (175 KB).
+        g.capForPostDissolve(linkBytesPerSecond: 3_500_000, burstUS: 50_000, nowUS: t + 5_000_000)
+        #expect(g.autoRate == 3_500_000)
+        #expect(!g.slowStart)
+        #expect(g.admissionEstimate >= Int(G.postDissolveMinTileEstimate))
+        #expect(g.tokens <= 175_000)
+    }
 }

@@ -549,41 +549,85 @@ impl SharedEncoderPipelines {
         let source = assemble_msl(include_str!("../shaders/gsc4_encode.metal"));
         let lib = ctx.compile_library(&source)?;
 
-        let pso_ingest_bgra = ctx.make_pipeline(&lib, "k_enc_ingest_bgra_and_diff")?;
-        let pso_ingest_ycc = ctx.make_pipeline(&lib, "k_enc_ingest_ycc_and_diff")?;
-        let pso_clear_ref_hash = ctx.make_pipeline(&lib, "k_enc_clear_ref_hash")?;
-        let pso_build_ref_hash = ctx.make_pipeline(&lib, "k_enc_build_ref_hash")?;
-        let pso_prep_gmv = ctx.make_pipeline(&lib, "k_enc_prep_gmv_indirect")?;
-        let pso_gmv_vote_int = ctx.make_pipeline(&lib, "k_enc_global_mv_vote_int")?;
-        let pso_gmv_vote_qpel = ctx.make_pipeline(&lib, "k_enc_global_mv_vote_qpel")?;
-        let pso_sparse_prep = ctx.make_pipeline(&lib, "k_enc_sparse_prep_recon")?;
-        let pso_sparse_commit = ctx.make_pipeline(&lib, "k_enc_sparse_commit")?;
-        let pso_sb32_prescreen = ctx.make_pipeline(&lib, "k_enc_sb32_prescreen_and_init")?;
-        let pso_sb32_inter = ctx.make_pipeline(&lib, "k_enc_sb32_inter")?;
-        let pso_key_ibc_hash = ctx.make_pipeline(&lib, "k_enc_key_ibc_hash")?;
-        let pso_key_ibc_query = ctx.make_pipeline(&lib, "k_enc_key_ibc_query_pin")?;
-        let pso_key_ibc_drop = ctx.make_pipeline(&lib, "k_enc_key_ibc_drop")?;
-        let pso_prep_coarse = ctx.make_pipeline(&lib, "k_enc_prep_coarse_and_intra32")?;
-        let pso_clear_coarse = ctx.make_pipeline(&lib, "k_enc_clear_coarse")?;
-        let pso_mark_coarse = ctx.make_pipeline(&lib, "k_enc_mark_coarse_tiles")?;
-        let pso_encode_coarse = ctx.make_pipeline(&lib, "k_enc_encode_coarse")?;
-        let pso_sb32_intra = ctx.make_pipeline(&lib, "k_enc_sb32_intra")?;
-        let pso_expand_mb16 = ctx.make_pipeline(&lib, "k_enc_expand_sb32_to_mb16")?;
-        let pso_mb16_pass2b = ctx.make_pipeline(&lib, "k_enc_mb16_pass2b")?;
-        let pso_b8_pass2b = ctx.make_pipeline(&lib, "k_enc_b8_pass2b")?;
-        let pso_route_def = ctx.make_pipeline(&lib, "k_enc_route_deferred")?;
-        let pso_p3a_mb16 = ctx.make_pipeline(&lib, "k_enc_pass3a_mb16")?;
-        let pso_p3a_even8 = ctx.make_pipeline(&lib, "k_enc_pass3a_even8")?;
-        let pso_p3a_mark_ready = ctx.make_pipeline(&lib, "k_enc_pass3a_mark_ready")?;
-        let pso_p3b_odd8 = ctx.make_pipeline(&lib, "k_enc_pass3b_odd8")?;
-        let pso_p4_key_ibc = ctx.make_pipeline(&lib, "k_enc_key_ibc_commit")?;
-        let pso_inter_ibc_elig = ctx.make_pipeline(&lib, "k_enc_inter_ibc_elig")?;
-        let pso_prep_inter_ibc = ctx.make_pipeline(&lib, "k_enc_prep_inter_ibc")?;
-        let pso_clear_inter_ibc = ctx.make_pipeline(&lib, "k_enc_clear_inter_ibc")?;
-        let pso_inter_ibc_hash = ctx.make_pipeline(&lib, "k_enc_inter_ibc_hash")?;
-        let pso_inter_ibc_query = ctx.make_pipeline(&lib, "k_enc_inter_ibc_query_pin")?;
-        let pso_inter_ibc_drop = ctx.make_pipeline(&lib, "k_enc_inter_ibc_drop")?;
-        let pso_inter_ibc_commit = ctx.make_pipeline(&lib, "k_enc_inter_ibc_commit")?;
+        // Ordered longest-processing-time first (heavy R-D, residual, qpel & IBC kernels ahead of
+        // compact indirect/clear helpers) so dynamic `std::thread::scope` work-stealing never
+        // leaves a multi-second kernel straggling at the tail of cold first-boot compilation.
+        let [
+            pso_b8_pass2b,
+            pso_mb16_pass2b,
+            pso_sb32_inter,
+            pso_sb32_intra,
+            pso_ingest_bgra,
+            pso_sb32_prescreen,
+            pso_gmv_vote_qpel,
+            pso_p3b_odd8,
+            pso_p3a_mb16,
+            pso_encode_coarse,
+            pso_ingest_ycc,
+            pso_p3a_mark_ready,
+            pso_key_ibc_hash,
+            pso_key_ibc_query,
+            pso_p4_key_ibc,
+            pso_inter_ibc_query,
+            pso_p3a_even8,
+            pso_gmv_vote_int,
+            pso_build_ref_hash,
+            pso_sparse_prep,
+            pso_inter_ibc_hash,
+            pso_route_def,
+            pso_inter_ibc_elig,
+            pso_inter_ibc_commit,
+            pso_prep_gmv,
+            pso_expand_mb16,
+            pso_prep_coarse,
+            pso_mark_coarse,
+            pso_prep_inter_ibc,
+            pso_key_ibc_drop,
+            pso_sparse_commit,
+            pso_inter_ibc_drop,
+            pso_clear_inter_ibc,
+            pso_clear_coarse,
+            pso_clear_ref_hash,
+        ] = ctx.make_pipelines(
+            &lib,
+            [
+                "k_enc_b8_pass2b",
+                "k_enc_mb16_pass2b",
+                "k_enc_sb32_inter",
+                "k_enc_sb32_intra",
+                "k_enc_ingest_bgra_and_diff",
+                "k_enc_sb32_prescreen_and_init",
+                "k_enc_global_mv_vote_qpel",
+                "k_enc_pass3b_odd8",
+                "k_enc_pass3a_mb16",
+                "k_enc_encode_coarse",
+                "k_enc_ingest_ycc_and_diff",
+                "k_enc_pass3a_mark_ready",
+                "k_enc_key_ibc_hash",
+                "k_enc_key_ibc_query_pin",
+                "k_enc_key_ibc_commit",
+                "k_enc_inter_ibc_query_pin",
+                "k_enc_pass3a_even8",
+                "k_enc_global_mv_vote_int",
+                "k_enc_build_ref_hash",
+                "k_enc_sparse_prep_recon",
+                "k_enc_inter_ibc_hash",
+                "k_enc_route_deferred",
+                "k_enc_inter_ibc_elig",
+                "k_enc_inter_ibc_commit",
+                "k_enc_prep_gmv_indirect",
+                "k_enc_expand_sb32_to_mb16",
+                "k_enc_prep_coarse_and_intra32",
+                "k_enc_mark_coarse_tiles",
+                "k_enc_prep_inter_ibc",
+                "k_enc_key_ibc_drop",
+                "k_enc_sparse_commit",
+                "k_enc_inter_ibc_drop",
+                "k_enc_clear_inter_ibc",
+                "k_enc_clear_coarse",
+                "k_enc_clear_ref_hash",
+            ],
+        )?;
 
         let arc = Arc::new(Self {
             proto_ctx: ctx,

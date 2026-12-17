@@ -141,6 +141,14 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
     public static let highLinkTargetPercent = 70
     public static let lowLinkCapBps = 3_500_000
     public static let highLinkCapBps = 10_000_000
+    /// Maximum base bitrate for 4:4:4 `GSC4` regions (`36 Mbps`, yielding `25.2 Mbps` aimed at
+    /// `highLinkTargetPercent = 70%` on uncapped LAN or `>= 36 Mbps` `vcap`, while matching
+    /// `AV1Rate.baseBitrate` at `<= 1.67 Mpx` and under any `vcap <= 20 Mbps`).
+    public static let maxBaseBitrate = 36_000_000
+
+    public static func baseBitrate(width: Int, height: Int) -> Int {
+        min(maxBaseBitrate, max(2_000_000, width * height * 12))
+    }
 
     /// Optional explicit quantizer ceiling (`1...63`); `nil` maps `maxFrameQP` via `AV1Rate.quantizer`.
     public var quantizerCeiling: Int?
@@ -182,7 +190,7 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
     private var historyBits: UnsafeMutablePointer<UInt8>?
     private var unionScratch: UnsafeMutablePointer<UInt8>?
 
-    private var baseBitrate = 20_000_000
+    private var baseBitrate = GSCRegionEncoder.maxBaseBitrate
     private var qualityLevel = 0
     private var bitrateCap: Int?
     private var maxFrameQP = VTHEVCRegionEncoder.defaultMaxFrameQP
@@ -263,7 +271,7 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
         nextFrameID = 0
         lastSubmittedID = 0
 
-        baseBitrate = AV1Rate.baseBitrate(width: width, height: height)
+        baseBitrate = Self.baseBitrate(width: width, height: height)
         applyRate()
         let defaultEst = max(1, sbCount / 4)
         rateLock.withLock {

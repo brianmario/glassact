@@ -66,6 +66,7 @@ public final class InProcTransport: GlassActTransport, @unchecked Sendable {
     /// host's video waits for room in the bottleneck (`InProcLink.Bottleneck`).
     public var videoBacklogBytes: Int { isA ? link?.videoSendBufferBytes ?? 0 : 0 }
     public var videoInFlightBytes: Int { isA ? link?.hostVideoInFlightBytes() ?? 0 : 0 }
+    public var tracksVideoInFlight: Bool { isA && link != nil }
     public var canAbortVideoStream: Bool { isA && !mediaRevoked && link?.canAbortHostVideo ?? false }
     public var onControl: (Data) -> Void = { _ in }
     public var onDatagram: (Data) -> Void = { _ in }

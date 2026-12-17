@@ -80,6 +80,8 @@ public final class XPCHostTransport: HostSessionTransport, @unchecked Sendable {
         max(0, videoEnqueuedBytes.load(ordering: .relaxed) - videoAckedBytes.load(ordering: .relaxed))
     }
 
+    public var tracksVideoInFlight: Bool { true }
+
     public var canAbortVideoStream: Bool {
         canAbortVideoAtomic.load(ordering: .relaxed)
     }

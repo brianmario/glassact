@@ -90,7 +90,15 @@ public struct GSCRateController: Sendable {
     public var hysteresis = 0.75
     /// Measured link bitrate cap (`vcap`), when known.
     public var linkBitsPerSecond: Int?
-    public var keyLinkUS: UInt64 = 1_000_000
+    public static let defaultKeyLinkUS: UInt64 = 1_000_000
+    /// Minimum tapered key-frame link allowance (`6.0 Mbit` = `750 KB`) so the `3 Mbps` startup
+    /// cap and `<= 6 Mbps` links retain their full `1.0 s` (`keyLinkUS`) text-sharpness budget.
+    public static let highRateKeyFloorBits: Double = 6_000_000
+    public var keyLinkUS: UInt64 = GSCRateController.defaultKeyLinkUS
+    /// High-rate key-frame link share (`350 ms` of `vcap` ≈ `300 ms` of `vlink`) once `vcap`
+    /// exceeds `highRateKeyFloorBits`, keeping `15–40 Mbps` WAN settle/upgrade keyframes compact
+    /// so resumed motion doesn't wait behind a multi-megabyte sync burst.
+    public var highRateKeyLinkUS: UInt64 = 350_000
     public var maxInterIntervalUS: UInt64 = 100_000
     public var interLinkUS: UInt64 = 85_000
     public var useKeyComplexity = true
@@ -149,7 +157,12 @@ public struct GSCRateController: Sendable {
         if isKey {
             var budget = rate * Double(keyBudgetUS) / 1e6
             if let link = linkBitsPerSecond {
-                budget = min(budget, Double(link) * Double(keyLinkUS) / 1e6)
+                var linkBudget = Double(link) * Double(keyLinkUS) / 1e6
+                if keyLinkUS == Self.defaultKeyLinkUS && highRateKeyLinkUS < keyLinkUS {
+                    let tapered = max(Self.highRateKeyFloorBits, Double(link) * Double(highRateKeyLinkUS) / 1e6)
+                    linkBudget = min(linkBudget, tapered)
+                }
+                budget = min(budget, linkBudget)
             }
             let target = max(share, budget - max(0, debtBits - rate * Double(targetDebtUS) / 1e6))
             let baseLog = (useKeyComplexity ? complexity : nil).map { keyComplexityBaseLogBits(complexity: $0) }

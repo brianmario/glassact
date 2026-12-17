@@ -109,6 +109,23 @@ unsafe fn mtl_create_system_default_device() -> Id {
     }
 }
 
+#[cfg(target_vendor = "apple")]
+#[inline]
+fn set_compile_worker_qos() {
+    // QOS_CLASS_USER_INITIATED (<sys/qos.h>, macOS 10.10+ / iOS 8.0+): matches
+    // `GSCRegionEncoder.prepare` so Darwin XPC vouchers run `MTLCompilerService` on P-cores.
+    const QOS_CLASS_USER_INITIATED: u32 = 0x19;
+    unsafe extern "C" {
+        fn pthread_set_qos_class_self_np(
+            qos_class: u32,
+            relative_priority: core::ffi::c_int,
+        ) -> core::ffi::c_int;
+    }
+    unsafe {
+        let _ = pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
+    }
+}
+
 #[inline]
 fn sel(name: &CStr) -> Sel {
     unsafe { sel_registerName(name.as_ptr()) }
@@ -528,6 +545,97 @@ impl MetalContext {
             max_threads,
             simd_width,
         })
+    }
+
+    /// Build `N` compute pipeline states concurrently across scoped worker threads using dynamic
+    /// `AtomicUsize` work-stealing. List heavy R-D / residual kernels first (longest-processing-time
+    /// first) so no large kernel straggles at the tail of the queue.
+    pub fn make_pipelines<const N: usize>(
+        &self,
+        lib: &MetalLibrary,
+        names: [&str; N],
+    ) -> Result<[MetalPipeline; N], String> {
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        if N == 0 {
+            return Ok(core::array::from_fn(|_| unreachable!()));
+        }
+        if N == 1 {
+            let p = self.make_pipeline(lib, names[0])?;
+            let mut opt = Some(p);
+            return Ok(core::array::from_fn(|_| {
+                opt.take().expect("single pipeline")
+            }));
+        }
+
+        let workers = std::thread::available_parallelism()
+            .map_or(1, |n| n.get())
+            .max(1)
+            .min(N);
+        let next = AtomicUsize::new(0);
+        let failed = AtomicBool::new(false);
+        let first_err: Mutex<Option<String>> = Mutex::new(None);
+        let slots: [Mutex<Option<MetalPipeline>>; N] = core::array::from_fn(|_| Mutex::new(None));
+
+        let work = || {
+            loop {
+                if failed.load(Ordering::Acquire) {
+                    break;
+                }
+                let idx = next.fetch_add(1, Ordering::Relaxed);
+                if idx >= N {
+                    break;
+                }
+                match self.make_pipeline(lib, names[idx]) {
+                    Ok(pso) => {
+                        *slots[idx].lock().unwrap_or_else(|e| e.into_inner()) = Some(pso);
+                    }
+                    Err(e) => {
+                        failed.store(true, Ordering::Release);
+                        let mut guard = first_err.lock().unwrap_or_else(|e| e.into_inner());
+                        if guard.is_none() {
+                            *guard = Some(e);
+                        }
+                        break;
+                    }
+                }
+            }
+        };
+
+        let set_max_comp = sel(c"setShouldMaximizeConcurrentCompilation:");
+        let has_max_comp =
+            unsafe { msg1_sel_bool(self.device, sel(c"respondsToSelector:"), set_max_comp) };
+        if has_max_comp {
+            unsafe { msg1_bool_void(self.device, set_max_comp, true) };
+        }
+
+        std::thread::scope(|s| {
+            for _ in 1..workers {
+                s.spawn(|| {
+                    #[cfg(target_vendor = "apple")]
+                    set_compile_worker_qos();
+                    work();
+                });
+            }
+            #[cfg(target_vendor = "apple")]
+            set_compile_worker_qos();
+            work();
+        });
+
+        if has_max_comp {
+            unsafe { msg1_bool_void(self.device, set_max_comp, false) };
+        }
+
+        if let Some(err) = first_err.into_inner().unwrap_or_else(|e| e.into_inner()) {
+            return Err(err);
+        }
+
+        let opts = slots.map(|m| m.into_inner().unwrap_or_else(|e| e.into_inner()));
+        if opts.iter().any(Option::is_none) {
+            return Err("incomplete Metal pipeline compilation".to_string());
+        }
+        Ok(opts.map(|p| p.expect("checked Some")))
     }
 
     /// Allocate a unified-memory (`MTLResourceStorageModeShared`) buffer of at least `len_bytes`.
@@ -1471,5 +1579,44 @@ kernel void k_test_checker_pred(
             let mut f2 = frame.clone();
             apply_postfilter(&mut f2, &ready, 32, FilterMode::DeblockAndDering);
         }
+    }
+
+    #[test]
+    fn metal_parallel_pipeline_compile_and_error_propagation() {
+        if !MetalContext::has_capable_gpu() {
+            return;
+        }
+        let ctx = MetalContext::new().expect("MetalContext::new");
+        let src = r#"
+            #include <metal_stdlib>
+            using namespace metal;
+            kernel void k_par_0(device uint* out [[buffer(0)]], uint gid [[thread_position_in_grid]]) { out[gid] = gid + 1u; }
+            kernel void k_par_1(device uint* out [[buffer(0)]], uint gid [[thread_position_in_grid]]) { out[gid] = gid + 2u; }
+            kernel void k_par_2(device uint* out [[buffer(0)]], uint gid [[thread_position_in_grid]]) { out[gid] = gid + 3u; }
+            kernel void k_par_3(device uint* out [[buffer(0)]], uint gid [[thread_position_in_grid]]) { out[gid] = gid + 4u; }
+        "#;
+        let lib = ctx.compile_library(src).expect("compile_library");
+        let psos = ctx
+            .make_pipelines(&lib, ["k_par_0", "k_par_1", "k_par_2", "k_par_3"])
+            .expect("parallel make_pipelines");
+        let buf = ctx.alloc_buffer(16).expect("alloc_buffer");
+        for (idx, pso) in psos.iter().enumerate() {
+            assert!(pso.max_threads >= 32);
+            let pool = AutoreleasePool::new();
+            let cb = ctx.command_buffer(&pool).unwrap();
+            let enc = cb.compute_encoder().unwrap();
+            enc.set_pipeline(pso);
+            enc.set_buffer(0, &buf, 0);
+            enc.dispatch_threads(MTLSize::new(4, 1, 1), MTLSize::new(4, 1, 1));
+            enc.end();
+            cb.commit_and_wait().unwrap();
+            assert_eq!(buf.as_slice::<u32>(4)[0], (idx as u32) + 1);
+        }
+
+        let err = match ctx.make_pipelines(&lib, ["k_par_0", "k_missing_fn", "k_par_2"]) {
+            Ok(_) => panic!("missing function must fail"),
+            Err(e) => e,
+        };
+        assert!(err.contains("k_missing_fn"), "unexpected error: {err}");
     }
 }

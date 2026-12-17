@@ -143,11 +143,17 @@ struct SendGovernor {
     /// `limitedDeliveryRate` reads at most this much of the limited stretch.
     static let deliveryWindowUS: UInt64 = 1_000_000
 
+    /// Minimum per-tile admission estimate (`2 KB`, near full-tile 64×64 `VP8L`'s
+    /// geometric mean) restored when a dissolved video region queues full-tile
+    /// repaints after small `DELTA` / `CACHE REF` ticks decayed `tileEstimate`.
+    static let postDissolveMinTileEstimate = 2_048.0
+
     /// Spendable bytes; may go negative (bounded debt) after an overshoot.
     private(set) var tokens = Int(Double(SendGovernor.initialAutoRate) * SendGovernor.bucketSeconds)
     /// Until the first backoff (queue or loss), growth doubles.
     private(set) var slowStart = true
     private var fastLinkStart = false
+    var isFastLinkStart: Bool { fastLinkStart }
 
     init() {}
 
@@ -526,5 +532,38 @@ struct SendGovernor {
         encodeBound = false
         lastDecreaseUS = nowUS
         tokens = min(tokens, max(2_048, Int(Double(autoRate) * Self.bucketSeconds)))
+    }
+
+    /// Re-floors `tileEstimate` when a dissolved video region queues full-tile
+    /// repaints after a stretch of tiny `DELTA` / `CACHE REF` batches.
+    mutating func prepareForPostDissolveRepaint() {
+        guard !fastLinkStart else { return }
+        if tileEstimate < Self.postDissolveMinTileEstimate {
+            tileEstimate = Self.postDissolveMinTileEstimate
+        }
+    }
+
+    /// Caps `autoRate` and pre-accumulated burst `tokens` when a video region
+    /// dissolves on a WAN or measured-capacity path (`LinkEstimate`, `vlink`, or
+    /// `link rx`), preventing an unmeasured `10–50 MB/s` (`80–400 Mbps`) initial
+    /// post-dissolve tile flood before `LinkEstimate` or path-delay min-filters
+    /// engage. Leaves `lastDecreaseUS` untouched so a faster WAN can still probe
+    /// upward smoothly once clean ACKs confirm `< 20 ms` path queue.
+    mutating func capForPostDissolve(linkBytesPerSecond: Int, burstUS: Int, nowUS: UInt64) {
+        guard !fastLinkStart else { return }
+        prepareForPostDissolveRepaint()
+        let target = max(Self.minAutoRate, min(Self.maxAutoRate, linkBytesPerSecond))
+        if autoRate > target {
+            autoRate = target
+            slowStart = false
+            encodeBound = false
+        } else if slowStart, autoRate >= target {
+            slowStart = false
+        }
+        let burstCap = max(admissionEstimate, Int(Int64(autoRate) * Int64(max(0, burstUS)) / 1_000_000))
+        tokens = min(tokens, burstCap)
+        if nowUS > lastRefillUS {
+            lastRefillUS = nowUS
+        }
     }
 }

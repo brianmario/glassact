@@ -207,24 +207,48 @@ impl SharedDecoderPipelines {
         let source = assemble_msl(include_str!("../shaders/gsc4_decode.metal"));
         let lib = ctx.compile_library(&source)?;
 
-        let pso_clear_coarse = ctx.make_pipeline(&lib, "k_dec_clear_coarse")?;
-        let pso_coarse = ctx.make_pipeline(&lib, "k_dec_coarse")?;
-        let pso_copy_fast = ctx.make_pipeline(&lib, "k_dec_copy_fast")?;
-        let pso_copy_qpel = ctx.make_pipeline(&lib, "k_dec_copy_qpel")?;
-        let pso_pass2_resid8 = ctx.make_pipeline(&lib, "k_dec_pass2_resid8")?;
-        let pso_pass2_resid16 = ctx.make_pipeline(&lib, "k_dec_pass2_resid16")?;
-        let pso_pass2_resid = ctx.make_pipeline(&lib, "k_dec_pass2_resid")?;
-        let pso_pass2_palette = ctx.make_pipeline(&lib, "k_dec_pass2_palette")?;
-        let pso_pass3_intra8 = ctx.make_pipeline(&lib, "k_dec_pass3_intra8")?;
-        let pso_pass3_intra16 = ctx.make_pipeline(&lib, "k_dec_pass3_intra16")?;
-        let pso_pass3_intra = ctx.make_pipeline(&lib, "k_dec_pass3_intra")?;
-        let pso_mark_ready = ctx.make_pipeline(&lib, "k_dec_mark_ready")?;
-        let pso_clear_ready = ctx.make_pipeline(&lib, "k_dec_clear_ready")?;
-        let pso_pass4_ibc = ctx.make_pipeline(&lib, "k_dec_pass4_ibc")?;
-        let pso_deblock_v = ctx.make_pipeline(&lib, "k_dec_deblock_v")?;
-        let pso_deblock_h = ctx.make_pipeline(&lib, "k_dec_deblock_h")?;
-        let pso_dering = ctx.make_pipeline(&lib, "k_dec_dering")?;
-        let pso_ycocg_to_bgra = ctx.make_pipeline(&lib, "k_dec_ycocg_to_bgra")?;
+        let [
+            pso_copy_qpel,
+            pso_copy_fast,
+            pso_dering,
+            pso_coarse,
+            pso_pass2_resid,
+            pso_pass3_intra,
+            pso_pass3_intra16,
+            pso_pass3_intra8,
+            pso_pass2_resid8,
+            pso_pass2_resid16,
+            pso_deblock_h,
+            pso_deblock_v,
+            pso_pass4_ibc,
+            pso_pass2_palette,
+            pso_ycocg_to_bgra,
+            pso_clear_ready,
+            pso_mark_ready,
+            pso_clear_coarse,
+        ] = ctx.make_pipelines(
+            &lib,
+            [
+                "k_dec_copy_qpel",
+                "k_dec_copy_fast",
+                "k_dec_dering",
+                "k_dec_coarse",
+                "k_dec_pass2_resid",
+                "k_dec_pass3_intra",
+                "k_dec_pass3_intra16",
+                "k_dec_pass3_intra8",
+                "k_dec_pass2_resid8",
+                "k_dec_pass2_resid16",
+                "k_dec_deblock_h",
+                "k_dec_deblock_v",
+                "k_dec_pass4_ibc",
+                "k_dec_pass2_palette",
+                "k_dec_ycocg_to_bgra",
+                "k_dec_clear_ready",
+                "k_dec_mark_ready",
+                "k_dec_clear_coarse",
+            ],
+        )?;
 
         Ok(Arc::new(Self {
             proto_ctx: ctx,

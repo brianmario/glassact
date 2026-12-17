@@ -29,6 +29,9 @@ public protocol GlassActTransport: AnyObject {
     /// `cwnd` + in flight on the wire awaiting peer ACK). Used by the Host's
     /// thin-link delivery time-budget watchdog (§3.7, §4.6).
     var videoInFlightBytes: Int { get }
+    /// True when `videoInFlightBytes` reflects real ACK-driven in-flight accounting
+    /// (as opposed to a mock test transport whose `sendVideo` discards bytes).
+    var tracksVideoInFlight: Bool { get }
     /// True while bidirectional stream credits remain for a host-initiated
     /// `abortVideoStream()` (`RESET_STREAM` + replacement `'V'` stream).
     var canAbortVideoStream: Bool { get }
@@ -59,6 +62,7 @@ public extension GlassActTransport {
     }
 
     var videoInFlightBytes: Int { videoBacklogBytes }
+    var tracksVideoInFlight: Bool { false }
     var canAbortVideoStream: Bool { true }
     func abortVideoStream() {}
     var queuedDatagramBytes: Int { 0 }

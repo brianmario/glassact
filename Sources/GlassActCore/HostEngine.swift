@@ -2143,6 +2143,7 @@ public final class HostEngine: @unchecked Sendable {
         // tiles admitted this tick instead of the entire screen every 16–33 ms.
         var exhaustedAt = -1
         let owedCap = max(estimate, governor.rate(rateLimit) * Self.owedBurstUS / 1_000_000)
+        var owedSpent = 0
 
         // Pass 0: fresh dirty-rect (or full-scan) tiles in `worklist[0..<worklistFresh]`.
         if worklistFresh > 0 {
@@ -2155,14 +2156,17 @@ public final class HostEngine: @unchecked Sendable {
                 let i = (start + n) % worklistFresh
                 let idx = Int(worklist[i])
                 let h = hashResults[i]
-                if ledger.isPendingRepaint(idx) { tickSettleVolunteers += 1 }
+                let isRepaint = ledger.isPendingRepaint(idx)
+                if isRepaint { tickSettleVolunteers += 1 }
+                let unchangedRepaint = isRepaint && !governor.isFastLinkStart && !governor.slowStart
+                    && firstBatchSent && h == lastObservedHash[idx]
                 let allowLossy = lossyMode
                     && tileChurnCount[idx] >= Self.lossyChurnMinRepeats
                     && Self.elapsedUS(nowUS, since: tileChangedUS[idx]) < lossySettleStillUS
                 if ledger.qualifies(idx, hash: h, allowLossy: allowLossy) {
-                    guard governorBudget > 0 else {
+                    guard governorBudget > 0 && (!unchangedRepaint || owedSpent < owedCap) else {
                         governorDeferred += 1
-                        freshDeferred += 1
+                        if !unchangedRepaint { freshDeferred += 1 }
                         if exhaustedAt < 0 { exhaustedAt = idx }
                         // A deferred tile is owed a send that dirty rects may
                         // never volunteer again: capture only reports tiles whose
@@ -2178,6 +2182,7 @@ public final class HostEngine: @unchecked Sendable {
                         continue
                     }
                     governorBudget -= estimate
+                    if unchangedRepaint { owedSpent += estimate }
                     ledger.clearOwed(idx)
                     lossyTryFlags[qualTiles.count] = allowLossy ? 1 : 0
                     qualTiles.append(worklist[i])
@@ -2192,7 +2197,6 @@ public final class HostEngine: @unchecked Sendable {
         // in bounded batches matching the remaining budget. If any popped tile
         // reverted to its ACKed copy (doesn't qualify), it drops out and the
         // loop pulls another small batch until budget or owed queues empty.
-        var owedSpent = 0
         var owedRotor = exhaustedAt >= 0 ? exhaustedAt : governor.rotor
         while ledger.hasOwed {
             let owedBudget = min(governorBudget, owedCap - owedSpent)
