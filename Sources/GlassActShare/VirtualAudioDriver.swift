@@ -418,28 +418,51 @@ package final class SystemVirtualAudioHAL: VirtualAudioHAL, @unchecked Sendable 
         on queue: DispatchQueue,
         handler: @escaping @Sendable () -> Void
     ) -> (@Sendable () -> Void)? {
-        let savedAddress = AudioObjectPropertyAddress(
+        let plugInAddress = AudioObjectPropertyAddress(
             mSelector: kAudioHardwarePropertyPlugInList,
             mScope: kAudioObjectPropertyScopeGlobal,
             mElement: kAudioObjectPropertyElementMain
         )
-        var address = savedAddress
+        let restartAddress = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyServiceRestarted,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
         let box = ListenerBox(block: { _, _ in handler() })
-        let status = AudioObjectAddPropertyListenerBlock(
+        var addPlugIn = plugInAddress
+        let addedPlugIn = AudioObjectAddPropertyListenerBlock(
             AudioObjectID(kAudioObjectSystemObject),
-            &address,
+            &addPlugIn,
             queue,
             box.block
-        )
-        guard status == noErr else { return nil }
+        ) == noErr
+        var addRestart = restartAddress
+        let addedRestart = AudioObjectAddPropertyListenerBlock(
+            AudioObjectID(kAudioObjectSystemObject),
+            &addRestart,
+            queue,
+            box.block
+        ) == noErr
+        guard addedPlugIn || addedRestart else { return nil }
         return {
-            var removeAddr = savedAddress
-            AudioObjectRemovePropertyListenerBlock(
-                AudioObjectID(kAudioObjectSystemObject),
-                &removeAddr,
-                queue,
-                box.block
-            )
+            if addedPlugIn {
+                var removePlugIn = plugInAddress
+                AudioObjectRemovePropertyListenerBlock(
+                    AudioObjectID(kAudioObjectSystemObject),
+                    &removePlugIn,
+                    queue,
+                    box.block
+                )
+            }
+            if addedRestart {
+                var removeRestart = restartAddress
+                AudioObjectRemovePropertyListenerBlock(
+                    AudioObjectID(kAudioObjectSystemObject),
+                    &removeRestart,
+                    queue,
+                    box.block
+                )
+            }
         }
     }
 }
@@ -548,36 +571,45 @@ public enum VirtualAudioDriverInstaller {
         from hostBundleURL: URL = Bundle.main.bundleURL,
         installedURL: URL = VirtualAudioDriverConstants.installedURL
     ) -> Result<VirtualAudioDriverStatus, VirtualAudioDriverError> {
+        install(
+            from: hostBundleURL,
+            installedURL: installedURL,
+            hal: SystemVirtualAudioHAL(),
+            waitTimeout: 5.0,
+            runPrivilegedShell: runElevatedShellCommand
+        )
+    }
+
+    package static func install(
+        from hostBundleURL: URL,
+        installedURL: URL,
+        hal: any VirtualAudioHAL,
+        waitTimeout: TimeInterval = 5.0,
+        includeRootOwnership: Bool = true,
+        processName: String = "coreaudiod",
+        runPrivilegedShell: (_ command: String) -> Result<Void, VirtualAudioDriverError>
+    ) -> Result<VirtualAudioDriverStatus, VirtualAudioDriverError> {
         switch validateEmbeddedDriver(in: hostBundleURL) {
         case .failure(let error):
             return .failure(error)
         case .success(let sourceURL):
-            let script = """
-            on run argv
-                set srcPath to quoted form of (item 1 of argv)
-                set dstPath to quoted form of (item 2 of argv)
-                set stagePath to quoted form of ((item 2 of argv) & ".staging")
-                set cmd to "set -e; " & ¬
-                    "/bin/mkdir -p /Library/Audio/Plug-Ins/HAL; " & ¬
-                    "/bin/rm -rf " & stagePath & "; " & ¬
-                    "/usr/bin/ditto " & srcPath & " " & stagePath & "; " & ¬
-                    "(/usr/bin/xattr -dr com.apple.quarantine " & stagePath & " 2>/dev/null || true); " & ¬
-                    "/usr/sbin/chown -R root:wheel " & stagePath & "; " & ¬
-                    "/bin/chmod -R go-w " & stagePath & "; " & ¬
-                    "/bin/rm -rf " & dstPath & "; " & ¬
-                    "/bin/mv " & stagePath & " " & dstPath & "; " & ¬
-                    "/bin/launchctl kickstart -kp system/com.apple.audio.coreaudiod"
-                do shell script cmd with administrator privileges
-            end run
-            """
-            switch runElevatedAppleScript(script, arguments: [sourceURL.path, installedURL.path]) {
+            switch installShellCommand(
+                sourceURL: sourceURL,
+                installedURL: installedURL,
+                includeRootOwnership: includeRootOwnership,
+                processName: processName
+            ) {
             case .failure(let error):
                 return .failure(error)
-            case .success:
-                let hal = SystemVirtualAudioHAL()
-                let bundleID = VirtualAudioDriverConstants.driverBundleID(forHostBundleURL: hostBundleURL)
-                waitUntil(timeout: 3.0) { isDriverLoaded(bundleID: bundleID, hal: hal) }
-                return .success(status(hostBundleURL: hostBundleURL, installedURL: installedURL, hal: hal))
+            case .success(let command):
+                switch runPrivilegedShell(command) {
+                case .failure(let error):
+                    return .failure(error)
+                case .success:
+                    let bundleID = VirtualAudioDriverConstants.driverBundleID(forHostBundleURL: hostBundleURL)
+                    waitUntil(timeout: waitTimeout) { isDriverLoaded(bundleID: bundleID, hal: hal) }
+                    return .success(status(hostBundleURL: hostBundleURL, installedURL: installedURL, hal: hal))
+                }
             }
         }
     }
@@ -588,42 +620,183 @@ public enum VirtualAudioDriverInstaller {
         hostBundleURL: URL = Bundle.main.bundleURL,
         installedURL: URL = VirtualAudioDriverConstants.installedURL
     ) -> Result<Void, VirtualAudioDriverError> {
-        let script = """
-        on run argv
-            set dstPath to quoted form of (item 1 of argv)
-            set stagePath to quoted form of ((item 1 of argv) & ".staging")
-            set cmd to "set -e; " & ¬
-                "/bin/rm -rf " & dstPath & " " & stagePath & "; " & ¬
-                "/bin/launchctl kickstart -kp system/com.apple.audio.coreaudiod"
-            do shell script cmd with administrator privileges
-        end run
-        """
-        switch runElevatedAppleScript(script, arguments: [installedURL.path]) {
+        uninstall(
+            hostBundleURL: hostBundleURL,
+            installedURL: installedURL,
+            hal: SystemVirtualAudioHAL(),
+            waitTimeout: 5.0,
+            runPrivilegedShell: runElevatedShellCommand
+        )
+    }
+
+    package static func uninstall(
+        hostBundleURL: URL,
+        installedURL: URL,
+        hal: any VirtualAudioHAL,
+        waitTimeout: TimeInterval = 5.0,
+        processName: String = "coreaudiod",
+        runPrivilegedShell: (_ command: String) -> Result<Void, VirtualAudioDriverError>
+    ) -> Result<Void, VirtualAudioDriverError> {
+        switch uninstallShellCommand(installedURL: installedURL, processName: processName) {
         case .failure(let error):
             return .failure(error)
-        case .success:
-            let hal = SystemVirtualAudioHAL()
-            let bundleID = VirtualAudioDriverConstants.driverBundleID(forHostBundleURL: hostBundleURL)
-            waitUntil(timeout: 3.0) { !isDriverLoaded(bundleID: bundleID, hal: hal) }
-            return .success(())
+        case .success(let command):
+            switch runPrivilegedShell(command) {
+            case .failure(let error):
+                return .failure(error)
+            case .success:
+                let bundleID = VirtualAudioDriverConstants.driverBundleID(forHostBundleURL: hostBundleURL)
+                waitUntil(timeout: waitTimeout) { !isDriverLoaded(bundleID: bundleID, hal: hal) }
+                return .success(())
+            }
         }
+    }
+
+    package static func posixSingleQuoted(_ raw: String) -> Result<String, VirtualAudioDriverError> {
+        if raw.utf8.contains(0) {
+            return .failure(.invalidBundle("path contains NUL byte"))
+        }
+        let escaped = raw.replacingOccurrences(of: "'", with: "'\\''")
+        return .success("'\(escaped)'")
+    }
+
+    private static func validateDestinationDriverURL(_ url: URL) -> Result<URL, VirtualAudioDriverError> {
+        let standardized = url.standardizedFileURL
+        let parent = standardized.deletingLastPathComponent().path
+        guard standardized.path.hasPrefix("/"),
+              standardized.pathExtension == "driver",
+              !standardized.lastPathComponent.isEmpty,
+              parent != "/",
+              !parent.isEmpty else {
+            return .failure(.invalidBundle("refusing non-driver destination path: \(url.path)"))
+        }
+        return .success(standardized)
+    }
+
+    /// Generates the POSIX `/bin/sh` fragment that restarts `coreaudiod` so it rescans
+    /// `/Library/Audio/Plug-Ins/HAL`.
+    ///
+    /// macOS 14.4+ blocks `launchctl kickstart -k` on SIP-protected `/System/Library/LaunchDaemons/*`
+    /// services with error 150 ("Operation not permitted while System Integrity Protection is engaged").
+    /// Instead, signal `coreaudiod` via `/usr/bin/killall` (`SIGTERM`, which invokes `coreaudiod`'s
+    /// clean `CFRunLoopStop` shutdown handler; `launchd` respawns it on Mach demand), treating
+    /// "No matching processes ... were found" as a no-op when the on-demand daemon is idle and
+    /// escalating to `SIGKILL` only if a signalled PID remains alive after 1.5 s.
+    package static func reloadCoreAudioShellCommand(
+        processName: String = "coreaudiod"
+    ) -> Result<String, VirtualAudioDriverError> {
+        guard !processName.isEmpty else {
+            return .failure(.invalidBundle("empty audio daemon process name"))
+        }
+        switch posixSingleQuoted(processName) {
+        case .failure(let error):
+            return .failure(error)
+        case .success(let quotedProc):
+            let cmd = """
+            out=$(LC_ALL=C /usr/bin/killall -v -- \(quotedProc) 2>&1) || {
+                case "$out" in
+                    *"No matching processes"*"were found"*) out="" ;;
+                    *) printf '%s\\n' "$out" >&2; exit 1 ;;
+                esac
+            }
+            if [ -n "$out" ]; then
+                i=0
+                alive=""
+                while [ "$i" -lt 15 ]; do
+                    alive=""
+                    for tok in $out; do
+                        case "$tok" in
+                            *[!0-9]*|"") ;;
+                            *) if /bin/kill -0 "$tok" 2>/dev/null; then alive="$alive $tok"; fi ;;
+                        esac
+                    done
+                    [ -z "$alive" ] && break
+                    /bin/sleep 0.1
+                    i=$((i + 1))
+                done
+                if [ -n "$alive" ]; then
+                    /bin/kill -KILL $alive 2>/dev/null || true
+                fi
+            fi
+            """
+            return .success(cmd)
+        }
+    }
+
+    package static func installShellCommand(
+        sourceURL: URL,
+        installedURL: URL,
+        includeRootOwnership: Bool = true,
+        processName: String = "coreaudiod"
+    ) -> Result<String, VirtualAudioDriverError> {
+        guard case .success(let dstURL) = validateDestinationDriverURL(installedURL) else {
+            return .failure(.invalidBundle("refusing non-driver destination path: \(installedURL.path)"))
+        }
+        let parentPath = dstURL.deletingLastPathComponent().path
+        let stagePath = dstURL.path + ".staging"
+        guard case .success(let srcQ) = posixSingleQuoted(sourceURL.path),
+              case .success(let dstQ) = posixSingleQuoted(dstURL.path),
+              case .success(let parentQ) = posixSingleQuoted(parentPath),
+              case .success(let stageQ) = posixSingleQuoted(stagePath),
+              case .success(let reloadCmd) = reloadCoreAudioShellCommand(processName: processName) else {
+            return .failure(.invalidBundle("invalid driver install path"))
+        }
+        let chownLine = includeRootOwnership ? "/usr/sbin/chown -R root:wheel \(stageQ)\n" : ""
+        let cmd = """
+        set -e
+        /bin/mkdir -p \(parentQ)
+        /bin/rm -rf \(stageQ)
+        /usr/bin/ditto \(srcQ) \(stageQ)
+        /usr/bin/xattr -dr com.apple.quarantine \(stageQ) 2>/dev/null || true
+        \(chownLine)/bin/chmod -R go-w \(stageQ)
+        /bin/rm -rf \(dstQ)
+        /bin/mv \(stageQ) \(dstQ)
+        \(reloadCmd)
+        """
+        return .success(cmd)
+    }
+
+    package static func uninstallShellCommand(
+        installedURL: URL,
+        processName: String = "coreaudiod"
+    ) -> Result<String, VirtualAudioDriverError> {
+        guard case .success(let dstURL) = validateDestinationDriverURL(installedURL) else {
+            return .failure(.invalidBundle("refusing non-driver destination path: \(installedURL.path)"))
+        }
+        let stagePath = dstURL.path + ".staging"
+        guard case .success(let dstQ) = posixSingleQuoted(dstURL.path),
+              case .success(let stageQ) = posixSingleQuoted(stagePath),
+              case .success(let reloadCmd) = reloadCoreAudioShellCommand(processName: processName) else {
+            return .failure(.invalidBundle("invalid driver uninstall path"))
+        }
+        let cmd = """
+        set -e
+        /bin/rm -rf \(dstQ) \(stageQ)
+        \(reloadCmd)
+        """
+        return .success(cmd)
     }
 
     private static func waitUntil(timeout: TimeInterval, condition: () -> Bool) {
         let deadline = Date().addingTimeInterval(timeout)
         while Date() < deadline {
             if condition() { return }
-            Thread.sleep(forTimeInterval: 0.1)
+            Thread.sleep(forTimeInterval: 0.05)
         }
     }
 
-    private static func runElevatedAppleScript(
-        _ script: String,
-        arguments: [String]
+    private static let elevatedShellAppleScript = """
+    on run argv
+        do shell script (item 1 of argv) with administrator privileges
+    end run
+    """
+
+    private static func runElevatedShellCommand(
+        _ command: String
     ) -> Result<Void, VirtualAudioDriverError> {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-        process.arguments = ["-e", script, "--"] + arguments
+        process.arguments = ["-e", elevatedShellAppleScript, "--", command]
         let stderrPipe = Pipe()
         process.standardOutput = FileHandle.nullDevice
         process.standardError = stderrPipe
@@ -632,8 +805,8 @@ public enum VirtualAudioDriverInstaller {
         } catch {
             return .failure(.commandFailed("Could not launch osascript: \(error.localizedDescription)"))
         }
-        process.waitUntilExit()
         let errData = stderrPipe.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
         let errText = String(data: errData, encoding: .utf8)?
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         if process.terminationStatus == 0 {

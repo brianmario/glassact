@@ -773,6 +773,199 @@ struct VirtualAudioDriverTests {
         )
     }
 
+    private func runPosixShell(_ script: String) -> Result<Void, VirtualAudioDriverError> {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/bin/sh")
+        proc.arguments = ["-c", script]
+        let errPipe = Pipe()
+        proc.standardOutput = FileHandle.nullDevice
+        proc.standardError = errPipe
+        do {
+            try proc.run()
+        } catch {
+            return .failure(.commandFailed(error.localizedDescription))
+        }
+        let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+        proc.waitUntilExit()
+        if proc.terminationStatus == 0 {
+            return .success(())
+        }
+        let msg = String(data: errData, encoding: .utf8)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? "exit \(proc.terminationStatus)"
+        return .failure(.commandFailed(msg))
+    }
+
+    @Test("VirtualAudioDriverInstaller avoids SIP-blocked launchctl kickstart and executes atomic install/uninstall")
+    func installerShellCommandsAvoidSIPKickstartAndExecuteInstallUninstall() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("glassact-installer-exec-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        // Deliberately include spaces and an apostrophe to exercise POSIX single-quoting.
+        let hostApp = root
+            .appendingPathComponent("Glass Act's Host", isDirectory: true)
+            .appendingPathComponent("Glass Act Host.app", isDirectory: true)
+        let embedded = hostApp.appendingPathComponent(VirtualAudioDriverConstants.embeddedRelativePath, isDirectory: true)
+        let installed = root
+            .appendingPathComponent("Plug-Ins 'HAL'", isDirectory: true)
+            .appendingPathComponent("GlassActAudio.driver", isDirectory: true)
+
+        try makeDriverBundle(
+            at: embedded,
+            bundleID: VirtualAudioDriverConstants.defaultBundleID,
+            version: "26.12.8",
+            build: "202612172100",
+            includeBinary: true
+        )
+
+        // Production command includes root:wheel ownership and never invokes SIP-blocked `launchctl kickstart`.
+        let prodInstallCmd = try VirtualAudioDriverInstaller.installShellCommand(
+            sourceURL: embedded,
+            installedURL: installed
+        ).get()
+        #expect(!prodInstallCmd.contains("launchctl"))
+        #expect(!prodInstallCmd.contains("kickstart"))
+        #expect(prodInstallCmd.contains("/usr/sbin/chown -R root:wheel"))
+        #expect(prodInstallCmd.contains("/usr/bin/killall -v -- 'coreaudiod'"))
+
+        let prodUninstallCmd = try VirtualAudioDriverInstaller.uninstallShellCommand(
+            installedURL: installed
+        ).get()
+        #expect(!prodUninstallCmd.contains("launchctl"))
+        #expect(!prodUninstallCmd.contains("kickstart"))
+        #expect(prodUninstallCmd.contains("/usr/bin/killall -v -- 'coreaudiod'"))
+
+        // Destination path validation refuses non-.driver or root targets.
+        if case .failure(.invalidBundle) = VirtualAudioDriverInstaller.uninstallShellCommand(
+            installedURL: URL(fileURLWithPath: "/")
+        ) {} else {
+            Issue.record("expected destination validation failure for '/'")
+        }
+        if case .failure(.invalidBundle) = VirtualAudioDriverInstaller.uninstallShellCommand(
+            installedURL: URL(fileURLWithPath: "/Library/Audio/Plug-Ins/HAL")
+        ) {} else {
+            Issue.record("expected destination validation failure for non-.driver directory")
+        }
+        if case .failure(.invalidBundle) = VirtualAudioDriverInstaller.posixSingleQuoted("/tmp/bad\0path") {
+        } else {
+            Issue.record("expected NUL-byte path rejection")
+        }
+
+        // Execute full install + uninstall against `/bin/sh` in temp directory.
+        let hal = FakeVirtualAudioHAL(plugInLoaded: false)
+        let idleProc = "ga0" + String(UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased().prefix(8))
+
+        let installResult = VirtualAudioDriverInstaller.install(
+            from: hostApp,
+            installedURL: installed,
+            hal: hal,
+            waitTimeout: 0.2,
+            includeRootOwnership: false,
+            processName: idleProc
+        ) { command in
+            let res = runPosixShell(command)
+            if case .success = res {
+                hal.plugInLoaded = true
+            }
+            return res
+        }
+        #expect(installResult == .success(.ready(version: "26.12.8")))
+        #expect(FileManager.default.fileExists(atPath: installed.appendingPathComponent("Contents/MacOS/GlassActAudio").path))
+        #expect(!FileManager.default.fileExists(atPath: installed.path + ".staging"))
+
+        let attrs = try FileManager.default.attributesOfItem(atPath: installed.path)
+        if let perms = (attrs[.posixPermissions] as? NSNumber)?.uint16Value {
+            #expect((perms & 0o022) == 0, "group/other write bits must be cleared")
+        }
+
+        // Plant a stray `.staging` directory to confirm uninstall cleans both paths.
+        try FileManager.default.createDirectory(
+            atPath: installed.path + ".staging",
+            withIntermediateDirectories: true
+        )
+
+        let uninstallResult = VirtualAudioDriverInstaller.uninstall(
+            hostBundleURL: hostApp,
+            installedURL: installed,
+            hal: hal,
+            waitTimeout: 0.2,
+            processName: idleProc
+        ) { command in
+            let res = runPosixShell(command)
+            if case .success = res {
+                hal.plugInLoaded = false
+            }
+            return res
+        }
+        if case .failure(let err) = uninstallResult {
+            Issue.record("unexpected uninstall failure: \(err)")
+        }
+        #expect(!FileManager.default.fileExists(atPath: installed.path))
+        #expect(!FileManager.default.fileExists(atPath: installed.path + ".staging"))
+        #expect(VirtualAudioDriverInstaller.status(hostBundleURL: hostApp, installedURL: installed, hal: hal) == .notInstalled)
+    }
+
+    @Test("reloadCoreAudioShellCommand handles idle daemon, clean SIGTERM shutdown, and SIGKILL escalation")
+    func reloadCoreAudioShellCommandSignalsTermAndEscalatesToKill() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ga-reload-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let suffix = String(UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased().prefix(8))
+
+        // 1. Idle / non-running on-demand daemon exits 0 under `set -e`.
+        let idleCmd = try VirtualAudioDriverInstaller.reloadCoreAudioShellCommand(
+            processName: "gai" + suffix
+        ).get()
+        try runPosixShell("set -e\n" + idleCmd).get()
+
+        // 2. Responsive daemon terminates cleanly on SIGTERM (15).
+        let termName = "gat" + suffix // <= 11 chars (< BSD MAXCOMLEN 16)
+        let termLink = root.appendingPathComponent(termName)
+        try FileManager.default.createSymbolicLink(at: termLink, withDestinationURL: URL(fileURLWithPath: "/bin/sleep"))
+        let termProc = Process()
+        termProc.executableURL = termLink
+        termProc.arguments = ["30"]
+        try termProc.run()
+        defer {
+            if termProc.isRunning { termProc.terminate() }
+        }
+
+        let termCmd = try VirtualAudioDriverInstaller.reloadCoreAudioShellCommand(
+            processName: termName
+        ).get()
+        try runPosixShell("set -e\n" + termCmd).get()
+        termProc.waitUntilExit()
+        #expect(termProc.terminationReason == .uncaughtSignal)
+        #expect(termProc.terminationStatus == SIGTERM)
+
+        // 3. Hung daemon ignoring SIGTERM escalates cleanly to SIGKILL (9) after grace window.
+        let killName = "gak" + suffix
+        let killLink = root.appendingPathComponent(killName)
+        try FileManager.default.createSymbolicLink(at: killLink, withDestinationURL: URL(fileURLWithPath: "/bin/sh"))
+        let readyPipe = Pipe()
+        let hungProc = Process()
+        hungProc.executableURL = killLink
+        hungProc.arguments = ["-c", "trap '' TERM; printf 'R'; while :; do /bin/sleep 0.2; done"]
+        hungProc.standardOutput = readyPipe
+        hungProc.standardError = FileHandle.nullDevice
+        try hungProc.run()
+        defer {
+            if hungProc.isRunning { kill(hungProc.processIdentifier, SIGKILL) }
+        }
+        let readyByte = try readyPipe.fileHandleForReading.read(upToCount: 1)
+        #expect(readyByte == Data("R".utf8))
+
+        let killCmd = try VirtualAudioDriverInstaller.reloadCoreAudioShellCommand(
+            processName: killName
+        ).get()
+        try runPosixShell("set -e\n" + killCmd).get()
+        hungProc.waitUntilExit()
+        #expect(hungProc.terminationReason == .uncaughtSignal)
+        #expect(hungProc.terminationStatus == SIGKILL)
+    }
+
     // MARK: 6. End-to-end 5.1 & 7.1 Process Tap capture -> Opus Multistream -> AVAudioEngine playback
 
     @Test("VirtualAudioSessionController captures discrete 5.1 and 7.1 audio through Opus Multistream to offline AVAudioEngine")
