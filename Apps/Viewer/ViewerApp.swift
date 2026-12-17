@@ -102,6 +102,7 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     /// This Connect already asked the host how new viewers get in (§3.9);
     /// later redials don't ask again.
     private var askedHowToJoin = false
+    private var hostConfirmedViewerApproved = false
     /// Bumped by endSession: an answer for an abandoned attempt is dropped.
     private var signInGeneration = 0
     /// What the session window is called: the nearby Mac's name, else the address.
@@ -923,9 +924,19 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         }
         let typed = model.hostKey.trimmingCharacters(in: .whitespaces)
         // Pin: what the user typed, else the key remembered for this
-        // host:port, else trust on first use (remembered once a session
-        // actually comes up — see rememberHostKeyIfNew).
-        let fingerprint = typed.isEmpty ? (knownHosts.fingerprint(host: host, port: port) ?? "") : typed
+        // host:port (or the SavedHost card's key if its IP changed), else
+        // trust on first use (remembered once a session actually comes up).
+        let savedFingerprint: String? = {
+            if let id = model.activeHostID,
+               let fp = savedHosts.hosts.first(where: { $0.id == id })?.fingerprint,
+               !fp.isEmpty {
+                return fp
+            }
+            return savedHosts.find(fingerprint: nil, host: host, port: port)?.fingerprint
+        }()
+        let fingerprint = typed.isEmpty
+            ? (knownHosts.fingerprint(host: host, port: port) ?? savedFingerprint ?? "")
+            : typed
         trustingOnFirstUse = fingerprint.isEmpty
         dialHost = host
         dialPort = port
@@ -1025,7 +1036,9 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             controller.setPauseEnabled(false)
             print("glassact-viewer: --no-pause — pausing while occluded disabled (demo mode)")
         }
-        controller.start()
+        if hostConfirmedViewerApproved {
+            controller.setViewerAlreadyApproved(true)
+        }
 
         // Handshake geometry (set BEFORE start): the request rides HELLO_OK,
         // the host holds pixels until settled — no data at a rejected size.
@@ -1046,15 +1059,46 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
                 // shows 1:1: scaled to the full screen, it overflowed the
                 // visible area (menu bar, Dock) and opened a pan viewport instead.
                 let screenMax = Self.largestWindowContentSize(on: screen)
-                if let windowMode = SessionWindowMode(geometryMode: UInt8(mode)),
-                   let remembered = windowSizes.size(fingerprint: activeHostFingerprint,
-                                                     addressKey: activeAddressKey,
-                                                     mode: windowMode) {
-                    windowSizes.promote(fingerprint: activeHostFingerprint, addressKey: activeAddressKey, mode: windowMode)
-                    pts = SessionWindowSizing.handshakeContentSize(remembered: remembered,
-                                                                   mode: windowMode,
-                                                                   screenMax: screenMax)
-                    handshakeUsedRememberedSize = true
+                if let windowMode = SessionWindowMode(geometryMode: UInt8(mode)) {
+                    if let remembered = windowSizes.size(fingerprint: activeHostFingerprint,
+                                                         addressKey: activeAddressKey,
+                                                         mode: windowMode) {
+                        windowSizes.promote(fingerprint: activeHostFingerprint, addressKey: activeAddressKey, mode: windowMode)
+                        pts = SessionWindowSizing.handshakeContentSize(remembered: remembered,
+                                                                       mode: windowMode,
+                                                                       screenMax: screenMax)
+                        handshakeUsedRememberedSize = true
+                    } else {
+                        pts = screenMax
+                        // On unpinned / new-IP dials where the host fingerprint is only learned
+                        // during TLS verification, resolve any remembered `fp:` window size
+                        // lazily when the initial HELLO arrives so HELLO_OK carries it immediately.
+                        let sizesSnapshot = windowSizes.snapshot()
+                        let addrKey = activeAddressKey
+                        let rawMode = UInt8(mode)
+                        controller.setRequestedGeometryResolver { [weak self, weak controller] observedFP in
+                            guard let observedFP, !observedFP.isEmpty,
+                                  let remembered = sizesSnapshot.size(fingerprint: observedFP,
+                                                                      addressKey: addrKey,
+                                                                      mode: windowMode)
+                            else { return nil }
+                            let resolved = SessionWindowSizing.handshakeContentSize(remembered: remembered,
+                                                                                    mode: windowMode,
+                                                                                    screenMax: screenMax)
+                            let w = Int(resolved.width), h = Int(resolved.height)
+                            DispatchQueue.main.async {
+                                MainActor.assumeIsolated {
+                                    guard let self, let controller, self.controller === controller else { return }
+                                    self.handshakeUsedRememberedSize = true
+                                    self.requestedGeometry = (rawMode, w, h, scale)
+                                    self.windowSizes.promote(fingerprint: observedFP,
+                                                             addressKey: addrKey,
+                                                             mode: windowMode)
+                                }
+                            }
+                            return (rawMode, w, h, scale)
+                        }
+                    }
                 } else {
                     pts = screenMax
                 }
@@ -1067,6 +1111,7 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
                                             heightPoints: Int(pts.height), scale: scale)
             requestedGeometry = (UInt8(mode), Int(pts.width), Int(pts.height), scale)
         }
+        controller.start()
         // Main-runloop timers fire on the main thread; the bodies are
         // main-actor methods (assumeIsolated also checks that at runtime).
         configurePoll = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
@@ -1263,6 +1308,7 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         reconnect.reset()
         approvalWaitStarted = nil
         askedHowToJoin = false
+        hostConfirmedViewerApproved = false
         signInGeneration += 1
         pendingSignInSecret?.wipe()
         pendingSignInSecret = nil
@@ -1418,7 +1464,7 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         // A host that hasn't approved this viewer refuses the handshake until
         // its user answers; keep redialing (outside the retry budget) while
         // both screens show the code, up to a limit.
-        let awaitingApproval = failed.lastFailureAwaitsApproval && !wasInSession
+        let awaitingApproval = failed.lastFailureAwaitsApproval && !wasInSession && !hostConfirmedViewerApproved
         // A refused redial usually fails before the host's key is seen, so
         // without a code; while its user is still deciding, keep the code
         // shown (the same host and key, the same code). Otherwise the wait
@@ -1483,7 +1529,7 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         SessionLog.shared.write("reconnect", "attempt=\(attempt) of=\(ReconnectPolicy.maxAttempts)")
         if code == nil, wasInSession || model.phase != .connecting {
             model.phase = .reconnecting(attempt: attempt)
-        } else if code == nil, trustingOnFirstUse {
+        } else if code == nil, trustingOnFirstUse, !hostConfirmedViewerApproved {
             // A host that hasn't approved this viewer can also just hold the
             // handshake while its user decides.
             model.connectHint = "If this is your first time connecting, “\(sessionName)” may be asking "
@@ -1522,8 +1568,8 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
 
     private func handleHowToJoin(_ outcome: SignInClient.Outcome, code: String?, pin: String, reason: String) {
         note("join: \(outcome.response.map { "\($0.status)" } ?? "no answer (\(outcome.error ?? "?"))")")
-        if outcome.hostKeyMismatch, let presented = outcome.hostFingerprint {
-            return handleHostKeyChanged(expected: pin, presented: presented)
+        if outcome.hostKeyMismatch {
+            return handleHostKeyChanged(expected: pin, presented: outcome.hostFingerprint ?? "unrecognized certificate")
         }
         switch outcome.response?.status {
         case .signInAvailable?:
@@ -1537,6 +1583,8 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             model.phase = .signingIn
             showConnectWindow()
         case .approved?: // this key is approved: the failure was something else
+            hostConfirmedViewerApproved = true
+            model.connectHint = nil
             continueAfterFailure(code: nil, wasInSession: false, reason: reason)
         case .closed?:
             hostIsClosed()
@@ -1587,8 +1635,8 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         defer { signInSecret?.wipe() }
         model.signInBusy = false
         note("sign in: \(outcome.response.map { "\($0.status)" } ?? "no answer (\(outcome.error ?? "?"))")")
-        if outcome.hostKeyMismatch, let presented = outcome.hostFingerprint {
-            return handleHostKeyChanged(expected: pin, presented: presented)
+        if outcome.hostKeyMismatch {
+            return handleHostKeyChanged(expected: pin, presented: outcome.hostFingerprint ?? "unrecognized certificate")
         }
         switch outcome.response?.status {
         case .approved?:

@@ -282,4 +282,136 @@ import GlassActTestSupport
         }
         #expect(matched, "viewer canvas did not converge over real QUIC within 15 s")
     }
+
+    /// Real QUIC `RESET_STREAM` video truncation and bidirectional stream-credit replenishment:
+    /// aborts an oversized in-flight video stream queued behind a 200 kbps relay, delivers
+    /// `onVideoReset` without dropping the session, and sustains 45 consecutive stream resets
+    /// past the initial 32-stream limit (`MAX_STREAMS_BIDI` replenishment + `gq_stream_ack_end`).
+    @Test func abortVideoStreamTruncatesAndReplenishesAcrossFortyFiveResets() throws {
+        let (identity, fingerprint) = try Self.makeTestIdentity()
+        let serverQueue = DispatchQueue(label: "test.quic.abort.server")
+        let clientQueue = DispatchQueue(label: "test.quic.abort.client")
+        let server = try QUICServer(port: 0, identity: identity, queue: serverQueue)
+        defer { server.cancel() }
+
+        let listening = DispatchSemaphore(value: 0)
+        nonisolated(unsafe) var hostTransport: QUICTransport?
+        let hostReady = DispatchSemaphore(value: 0)
+        server.onReady = { listening.signal() }
+        server.onTransport = { t in
+            hostTransport = t
+            t.onState = { if $0 == .ready { hostReady.signal() } }
+            t.start()
+        }
+        server.start()
+        guard listening.wait(timeout: .now() + 5) == .success,
+              let port = server.port, let dport = server.datagramPort else {
+            Issue.record("QUICServer did not listen")
+            return
+        }
+
+        // 200 kbps (25 KB/s) relay on the session connection so a 384 KB frame queues heavily in flight.
+        let relay = try LossyRelay(targetPort: port, dropPermille: 0, oneWayDelayMS: 10, seed: 3,
+                                   rateBytesPerSecond: 25_000, queueBytes: 64_000)
+        defer { relay.cancel() }
+
+        let client = QUICTransport.connect(host: "127.0.0.1", port: relay.port,
+                                           fingerprint: fingerprint, datagramPort: dport,
+                                           queue: clientQueue)
+        let clientReady = DispatchSemaphore(value: 0)
+        let resetObserved = DispatchSemaphore(value: 0)
+        let replacementArrived = DispatchSemaphore(value: 0)
+        let lock = NSLock()
+        nonisolated(unsafe) var resets = 0
+        nonisolated(unsafe) var videoBuf = Data()
+        let marker = Data([0xDE, 0xAD, 0xBE, 0xEF, 0x42, 0x99])
+
+        client.onState = { if $0 == .ready { clientReady.signal() } }
+        client.onVideoReset = {
+            lock.withLock {
+                resets += 1
+                videoBuf.removeAll()
+            }
+            resetObserved.signal()
+        }
+        client.onVideo = { chunk in
+            let hit = lock.withLock { () -> Bool in
+                videoBuf.append(chunk)
+                return videoBuf.range(of: marker) != nil
+            }
+            if hit { replacementArrived.signal() }
+        }
+        client.start()
+        defer { client.cancel() }
+
+        guard clientReady.wait(timeout: .now() + 10) == .success,
+              hostReady.wait(timeout: .now() + 10) == .success,
+              let host = hostTransport else {
+            Issue.record("QUIC session did not reach .ready")
+            return
+        }
+        defer { host.cancel() }
+
+        // 1. Queue 384 KB (~15 s at 200 kbps), verify videoInFlightBytes reflects unacked bytes, then abort.
+        host.sendVideo(Data(repeating: 0x11, count: 384 * 1024))
+        Thread.sleep(forTimeInterval: 0.08)
+        #expect(host.videoInFlightBytes > 100_000)
+        #expect(host.canAbortVideoStream)
+
+        host.abortVideoStream()
+        #expect(resetObserved.wait(timeout: .now() + 3) == .success, "viewer must observe onVideoReset")
+
+        var compact = Data(repeating: 0x22, count: 2_048)
+        compact.append(marker)
+        host.sendVideo(compact)
+        #expect(replacementArrived.wait(timeout: .now() + 3) == .success,
+                "compact replacement frame must arrive within seconds instead of waiting 15 s behind aborted stream")
+
+        // 2. Lift relay rate by exercising 45 consecutive stream resets on a direct loopback session
+        // (well past initial_max_streams_bidi = 32 and maxPolledStreams = 32).
+        var directHost: QUICTransport?
+        let finalMarker = Data([0xCA, 0xFE, 0xBA, 0xBE, 0x77])
+        let finalArrived = DispatchSemaphore(value: 0)
+        nonisolated(unsafe) var directResets = 0
+        nonisolated(unsafe) var directBuf = Data()
+        guard let direct = try Self.makeSession(
+            fingerprint: fingerprint, identity: identity,
+            configureHost: { directHost = $0 },
+            configureClient: { c in
+                c.onVideoReset = {
+                    lock.withLock {
+                        directResets += 1
+                        directBuf.removeAll()
+                    }
+                }
+                c.onVideo = { chunk in
+                    let ok = lock.withLock { () -> Bool in
+                        directBuf.append(chunk)
+                        return directBuf == finalMarker
+                    }
+                    if ok { finalArrived.signal() }
+                }
+            }
+        ), let dHost = directHost else {
+            Issue.record("direct QUIC session failed")
+            return
+        }
+        defer {
+            direct.client.cancel()
+            direct.host.cancel()
+            direct.server.cancel()
+        }
+
+        for i in 0..<45 {
+            #expect(dHost.canAbortVideoStream, "abort credit ran out at reset \(i)")
+            dHost.sendVideo(Data(repeating: UInt8(truncatingIfNeeded: i), count: 4_096))
+            Thread.sleep(forTimeInterval: 0.008)
+            dHost.abortVideoStream()
+            Thread.sleep(forTimeInterval: 0.008)
+        }
+        dHost.sendVideo(finalMarker)
+        #expect(finalArrived.wait(timeout: .now() + 5) == .success,
+                "46th video stream must deliver cleanly after 45 RESET_STREAM cycles")
+        #expect(lock.withLock { directResets } >= 40)
+    }
 }

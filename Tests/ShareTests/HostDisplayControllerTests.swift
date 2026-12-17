@@ -376,8 +376,10 @@ struct HostDisplayControllerTests {
         #expect(h.controller.geometrySettled)
         #expect(h.reofferedCount == 1)
 
-        // endSession resets requestedColorMode to sRGB8.
+        // endSession resets requestedColorMode to sRGB8 and clears geometrySettled so a warm
+        // Host waits for the next Viewer's HELLO_OK geometry instead of prematurely advertising geometryFinal.
         h.controller.endSession()
         #expect(h.controller.requestedColorMode == .sRGB8)
+        #expect(!h.controller.geometrySettled)
     }
 }

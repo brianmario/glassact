@@ -141,11 +141,31 @@ public enum QUICIdentity {
         leafPeer(of: trust)?.fingerprint
     }
 
+    static func leafFingerprint(of metadata: sec_protocol_metadata_t, trust: sec_trust_t) -> String? {
+        leafPeer(of: metadata, trust: trust)?.fingerprint
+    }
+
     /// The presented leaf certificate: its fingerprint and common name.
     static func leafPeer(of trust: sec_trust_t) -> QUICTransport.PeerCertificate? {
         let secTrust = sec_trust_copy_ref(trust).takeRetainedValue()
         guard let chain = SecTrustCopyCertificateChain(secTrust) as? [SecCertificate],
               let leaf = chain.first else { return nil }
+        var cn: CFString?
+        SecCertificateCopyCommonName(leaf, &cn)
+        return .init(fingerprint: fingerprint(of: leaf), commonName: (cn as String?) ?? "")
+    }
+
+    /// Presented leaf certificate from `trust`, falling back to `sec_protocol_metadata_access_peer_certificate_chain`
+    /// when `SecTrustCopyCertificateChain` yields nil on an unparseable or rejected peer certificate.
+    static func leafPeer(of metadata: sec_protocol_metadata_t, trust: sec_trust_t) -> QUICTransport.PeerCertificate? {
+        if let peer = leafPeer(of: trust) { return peer }
+        var firstCert: SecCertificate?
+        sec_protocol_metadata_access_peer_certificate_chain(metadata) { secCert in
+            if firstCert == nil {
+                firstCert = sec_certificate_copy_ref(secCert).takeRetainedValue()
+            }
+        }
+        guard let leaf = firstCert else { return nil }
         var cn: CFString?
         SecCertificateCopyCommonName(leaf, &cn)
         return .init(fingerprint: fingerprint(of: leaf), commonName: (cn as String?) ?? "")

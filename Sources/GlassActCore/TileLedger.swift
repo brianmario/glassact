@@ -311,6 +311,85 @@ struct TileLedger {
         return (popped, settlePopped, nextRotor)
     }
 
+    /// Pops up to `limit` owed tiles (`carry` first, then `pendingRepaint`) in
+    /// concentric Chebyshev rings `0...radius` around `(centerCol, centerRow)`
+    /// for cursor-foveated lossless settle (§4.9). Zero heap allocations (`INV-7`).
+    mutating func popOwedAround(
+        col centerCol: Int,
+        row centerRow: Int,
+        cols: Int,
+        rows: Int,
+        radius: Int,
+        limit: Int,
+        skip: (Int) -> Bool,
+        drop: (Int) -> Bool,
+        into volunteer: (Int) -> Void
+    ) -> (popped: Int, settlePopped: Int) {
+        let n = tiles.count
+        guard n > 0, cols > 0, rows > 0, cols * rows == n, limit > 0,
+              carryCount > 0 || pendingRepaintCount > 0 else {
+            return (0, 0)
+        }
+        let cc = min(max(0, centerCol), cols - 1)
+        let cr = min(max(0, centerRow), rows - 1)
+        let maxR = max(0, radius)
+        var popped = 0
+        var settlePopped = 0
+
+        func visitRing(_ r: Int, carryPass: Bool) {
+            let r0 = max(0, cr - r)
+            let r1 = min(rows - 1, cr + r)
+            let c0 = max(0, cc - r)
+            let c1 = min(cols - 1, cc + r)
+            for row in r0...r1 {
+                if popped >= limit || (carryPass ? carryCount == 0 : pendingRepaintCount == 0) { return }
+                for col in c0...c1 {
+                    if popped >= limit || (carryPass ? carryCount == 0 : pendingRepaintCount == 0) { return }
+                    if r > 0 && abs(row - cr) != r && abs(col - cc) != r { continue }
+                    let i = row * cols + col
+                    if carryPass {
+                        guard carry[i] else { continue }
+                        if skip(i) { continue }
+                        carry[i] = false
+                        carryCount -= 1
+                        let wasRepaint = pendingRepaint[i]
+                        if wasRepaint {
+                            pendingRepaint[i] = false
+                            pendingRepaintCount -= 1
+                        }
+                        if drop(i) { continue }
+                        if wasRepaint { settlePopped += 1 }
+                        volunteer(i)
+                        popped += 1
+                    } else {
+                        guard pendingRepaint[i] else { continue }
+                        if skip(i) { continue }
+                        pendingRepaint[i] = false
+                        pendingRepaintCount -= 1
+                        if drop(i) { continue }
+                        settlePopped += 1
+                        volunteer(i)
+                        popped += 1
+                    }
+                }
+            }
+        }
+
+        if carryCount > 0 {
+            for r in 0...maxR {
+                if carryCount == 0 || popped >= limit { break }
+                visitRing(r, carryPass: true)
+            }
+        }
+        if pendingRepaintCount > 0 && popped < limit {
+            for r in 0...maxR {
+                if pendingRepaintCount == 0 || popped >= limit { break }
+                visitRing(r, carryPass: false)
+            }
+        }
+        return (popped, settlePopped)
+    }
+
     /// Counts remaining owed tiles (excluding `skip`, clearing `drop`) without
     /// hashing them, and returns the first remaining tile index at or after
     /// `rotor` (wrapping, `carry` before `pendingRepaint`) so the admission

@@ -244,7 +244,23 @@ public final class VTHEVCRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
     /// VT applies MaxAllowedFrameQP mid-session; `maxFrameQPAccepted` says
     /// whether it took.
     public func setMaxFrameQP(_ qp: Int?) {
-        let ceiling = qp ?? Self.defaultMaxFrameQP
+        requestedMaxFrameQP = qp
+        applyMaxFrameQP()
+    }
+
+    public func setCompactSyncRecovery(_ on: Bool) {
+        guard on != compactSyncRecovery else { return }
+        compactSyncRecovery = on
+        applyMaxFrameQP()
+        applyBitrate()
+    }
+
+    private var requestedMaxFrameQP: Int?
+    private var compactSyncRecovery = false
+
+    private func applyMaxFrameQP() {
+        let base = requestedMaxFrameQP ?? Self.defaultMaxFrameQP
+        let ceiling = compactSyncRecovery ? max(base, 42) : base
         guard ceiling != maxFrameQP else { return }
         maxFrameQP = ceiling
         guard let session else { return }
@@ -261,7 +277,9 @@ public final class VTHEVCRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
         guard let session else { return }
         let factor = [1.0, 0.66, 0.45, 0.33][min(qualityLevel, 3)]
         var target = Int(Double(baseBitrate) * factor)
-        if let cap = bitrateCap { target = max(300_000, min(target, cap)) }
+        let minCap = compactSyncRecovery ? 160_000 : 300_000
+        if let cap = bitrateCap { target = max(minCap, min(target, cap)) }
+        if compactSyncRecovery { target = min(target, 160_000) }
         if pinnedFrameQP != nil { target = 500_000_000 }
         // Re-setting VT's rate costs a rate-control reset; skip < 5% moves.
         guard appliedBitrate == 0 || abs(target - appliedBitrate) * 20 > appliedBitrate else { return }

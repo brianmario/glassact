@@ -253,6 +253,15 @@ public enum SignInClient {
                  identity: identity, queue: queue, completion: completion).start(timeout: timeout)
     }
 
+    /// True when a pinned sign-in exchange failed due to a certificate mismatch —
+    /// including `errSSLBadCert` (`-9808`) when TLS rejected the peer's certificate
+    /// before a leaf fingerprint could be extracted.
+    static func isHostKeyMismatch(pin: String, presented: String?, tlsStatus: OSStatus?) -> Bool {
+        guard !pin.isEmpty else { return false }
+        if let presented { return presented != pin }
+        return tlsStatus == errSSLBadCert
+    }
+
     private final class ObservedKey: Sendable {
         let value = Mutex<String?>(nil)
     }
@@ -266,6 +275,7 @@ public enum SignInClient {
         private let completion: @Sendable (Outcome) -> Void
         private let connection: NWConnection
         private let observed = ObservedKey()
+        private var tlsErrorStatus: OSStatus?
         private var received: [UInt8] = []
         private var finished = false
 
@@ -277,8 +287,8 @@ public enum SignInClient {
             self.completion = completion
             let options = QUICTransport.signInOptions()
             let observed = observed
-            sec_protocol_options_set_verify_block(options.securityProtocolOptions, { _, trustRef, complete in
-                let presented = QUICIdentity.leafFingerprint(of: trustRef)
+            sec_protocol_options_set_verify_block(options.securityProtocolOptions, { metadata, trustRef, complete in
+                let presented = QUICIdentity.leafFingerprint(of: metadata, trust: trustRef)
                 observed.value.withLock { $0 = presented }
                 guard let presented else { return complete(false) }
                 complete(pin.isEmpty || presented == pin) // empty pin: trust on first use
@@ -299,6 +309,7 @@ public enum SignInClient {
                                     isComplete: true, completion: .contentProcessed { _ in })
                     receive()
                 case let .failed(error), let .waiting(error):
+                    if case let .tls(status) = error { tlsErrorStatus = status }
                     finish(nil, "\(error)")
                 case .cancelled:
                     finish(nil, "cancelled")
@@ -315,6 +326,7 @@ public enum SignInClient {
                 if let data { received.append(contentsOf: data) }
                 if let response = SignInResponse.parse(received) { return finish(response, nil) }
                 if received.count >= SignInResponse.encodedBytes || isComplete || error != nil {
+                    if let error, case let .tls(status) = error { tlsErrorStatus = status }
                     return finish(nil, error.map { "\($0)" } ?? "the host's answer was malformed")
                 }
                 receive()
@@ -328,7 +340,8 @@ public enum SignInClient {
             connection.cancel()
             let presented = observed.value.withLock { $0 }
             completion(Outcome(response: response, hostFingerprint: presented,
-                               hostKeyMismatch: !pin.isEmpty && presented != nil && presented != pin,
+                               hostKeyMismatch: SignInClient.isHostKeyMismatch(
+                                   pin: pin, presented: presented, tlsStatus: tlsErrorStatus),
                                error: error))
         }
     }

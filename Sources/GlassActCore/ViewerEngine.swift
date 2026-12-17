@@ -461,6 +461,12 @@ public final class ViewerEngine: @unchecked Sendable {
     /// and re-offers. Nil = Native (accept whatever the host has).
     public var requestedGeometry: (mode: UInt8, widthPoints: Int, heightPoints: Int, scale: Int)?
 
+    /// Optional lazy handshake geometry resolver invoked on an initial (non-`geometryFinal`)
+    /// `HELLO` once the TLS handshake has revealed the host's certificate fingerprint, allowing
+    /// unpinned or new-IP connections to look up a remembered `Scale Down` / `Virtual Display`
+    /// window size and send it in the first `HELLO_OK`.
+    public var resolveRequestedGeometry: (() -> (mode: UInt8, widthPoints: Int, heightPoints: Int, scale: Int)?)?
+
     /// Set before HELLO for an interactive display above 60 Hz. Headless
     /// sessions and unknown displays keep the legacy capture ceiling.
     public var requestHighRefresh = false
@@ -642,6 +648,9 @@ public final class ViewerEngine: @unchecked Sendable {
                 // host state. Sent whenever a preference is set and the host
                 // hasn't already finalized this handshake.
                 var geo: (mode: UInt8, w: Int, h: Int, s: Int)?
+                if hostCaps & WireCaps.geometryFinal == 0, let resolved = resolveRequestedGeometry?() {
+                    requestedGeometry = resolved
+                }
                 if let want = requestedGeometry, hostCaps & WireCaps.geometryFinal == 0 {
                     // A virtual display only from a host that offers one (a
                     // host without the virtual-display SPI can't make one);

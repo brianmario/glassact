@@ -55,6 +55,7 @@ pub struct SentPacket {
     pub has_datagram: bool,
     pub has_handshake_done: bool,
     pub max_data_sent: u64,
+    pub max_streams_bidi_sent: u64,
     pub max_stream_data_sent: Option<(u64, u64)>,
     pub reset_stream_id: Option<u64>,
     pub chunks: [Chunk; MAX_CHUNKS],
@@ -78,6 +79,7 @@ impl SentPacket {
             has_datagram: false,
             has_handshake_done: false,
             max_data_sent: 0,
+            max_streams_bidi_sent: 0,
             max_stream_data_sent: None,
             reset_stream_id: None,
             chunks: [Chunk::default(); MAX_CHUNKS],
@@ -711,6 +713,7 @@ impl<C: Controller> Recovery<C> {
                 && (p.n_chunks > 0
                     || p.has_handshake_done
                     || p.max_data_sent > 0
+                    || p.max_streams_bidi_sent > 0
                     || p.max_stream_data_sent.is_some()
                     || p.reset_stream_id.is_some())
         })

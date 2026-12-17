@@ -110,14 +110,17 @@ public enum ViewerSessionEnd: Equatable, Sendable {
 
     public static func classify(stopped: Bool, everReady: Bool, pinnedHostFingerprint: String,
                                 observedHostFingerprint: String?, failReason: String,
-                                verificationCode: String?) -> ViewerSessionEnd {
+                                verificationCode: String?,
+                                connectTimedOut: Bool = false,
+                                alreadyApproved: Bool = false) -> ViewerSessionEnd {
         if stopped { return .stopped }
         if !everReady, !pinnedHostFingerprint.isEmpty,
            let presented = observedHostFingerprint, presented != pinnedHostFingerprint {
             return .hostKeyChanged(expected: pinnedHostFingerprint, presented: presented)
         }
         var hint: String?
-        if !everReady, observedHostFingerprint != nil, let code = verificationCode {
+        let suppressApprovalHint = alreadyApproved || (connectTimedOut && !pinnedHostFingerprint.isEmpty)
+        if !everReady, !suppressApprovalHint, observedHostFingerprint != nil, let code = verificationCode {
             hint = "new viewer? Allow it on the host if it shows code \(code)"
         }
         return .lost(reason: failReason, hint: hint)

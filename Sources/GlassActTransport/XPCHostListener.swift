@@ -45,6 +45,8 @@ public final class XPCHostTransport: HostSessionTransport, @unchecked Sendable {
     private let maxDatagramAtomic: Atomic<Int>
     private let videoEnqueuedBytes = Atomic<Int>(0)
     private let videoDrainedBytes = Atomic<Int>(0)
+    private let videoAckedBytes = Atomic<Int>(0)
+    private let canAbortVideoAtomic = Atomic<Bool>(true)
     private let dgramEnqueuedBytes = Atomic<Int>(0)
     private let dgramDrainedBytes = Atomic<Int>(0)
 
@@ -72,6 +74,21 @@ public final class XPCHostTransport: HostSessionTransport, @unchecked Sendable {
 
     public var videoBacklogBytes: Int {
         max(0, videoEnqueuedBytes.load(ordering: .relaxed) - videoDrainedBytes.load(ordering: .relaxed))
+    }
+
+    public var videoInFlightBytes: Int {
+        max(0, videoEnqueuedBytes.load(ordering: .relaxed) - videoAckedBytes.load(ordering: .relaxed))
+    }
+
+    public var canAbortVideoStream: Bool {
+        canAbortVideoAtomic.load(ordering: .relaxed)
+    }
+
+    public func abortVideoStream() {
+        guard !state.withLock({ $0.closed || $0.mediaRevoked }) else { return }
+        let msg = HostXPCWire.makeMessage(.abortVideo)
+        xpc_dictionary_set_uint64(msg, "sid", sessionID)
+        xpc_connection_send_message(connection, msg)
     }
 
     public var queuedDatagramBytes: Int {
@@ -268,6 +285,11 @@ public final class XPCHostTransport: HostSessionTransport, @unchecked Sendable {
         if vDrained > videoDrainedBytes.load(ordering: .relaxed) {
             videoDrainedBytes.store(vDrained, ordering: .relaxed)
         }
+        let vAcked = Int(min(UInt64(Int.max), stats.videoAckedBytes))
+        if vAcked > videoAckedBytes.load(ordering: .relaxed) {
+            videoAckedBytes.store(vAcked, ordering: .relaxed)
+        }
+        canAbortVideoAtomic.store(stats.canAbortVideo, ordering: .relaxed)
         let dDrained = Int(min(UInt64(Int.max), stats.dgramDrainedBytes))
         if dDrained > dgramDrainedBytes.load(ordering: .relaxed) {
             dgramDrainedBytes.store(dDrained, ordering: .relaxed)
@@ -666,7 +688,7 @@ public final class XPCHostListener: HostSessionListener, @unchecked Sendable {
             let cb = callbacks.withLock { $0.onFailed }
             cb(err)
         case .startListener, .updateApproved, .resetSession, .stopListener, .startSession,
-             .sendControl, .sendDatagrams, .sendAudio, .sendVideo, .setPaceRate, .revokeMedia,
+             .sendControl, .sendDatagrams, .sendAudio, .sendVideo, .abortVideo, .setPaceRate, .revokeMedia,
              .closeSession, .cancelSession:
             break // App → Service ops
         }

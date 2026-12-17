@@ -1060,6 +1060,11 @@ final class RustQUICConnection: @unchecked Sendable {
         return gq_stream_unsent(raw, streamID)
     }
 
+    var videoAbortCredits: UInt64 {
+        guard let raw else { return 0 }
+        return gq_video_abort_credits(raw)
+    }
+
     @discardableResult
     func sendDatagram(_ data: Data, nowUS: UInt64 = MonotonicClock.nowUS) -> Bool {
         guard let raw else { return false }
@@ -1232,6 +1237,7 @@ final class RustQUICConnection: @unchecked Sendable {
                     let fin = gq_stream_finished(raw, id)
                     if reset || fin {
                         endedRecvStreams.insert(id)
+                        gq_stream_ack_end(raw, id)
                         onStreamFinished?(id, reset)
                         if self.raw == nil { return }
                     }

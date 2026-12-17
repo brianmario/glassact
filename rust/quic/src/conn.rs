@@ -215,6 +215,8 @@ struct StreamEntry {
     reset_params: Option<(u64, u64)>,
     send_reset: bool,
     reset_acked: bool,
+    recv_closed_counted: bool,
+    recv_end_notified: bool,
 }
 
 struct HandshakeCtx {
@@ -279,9 +281,12 @@ pub struct Connection<C = NewReno> {
     acked_max_data: u64,
     local_data_window: u64,
     send_max_data: bool,
+    peer_initial_max_streams_bidi: u64,
     peer_max_streams_bidi: u64,
     peer_max_streams_uni: u64,
     local_max_streams_bidi: u64,
+    acked_max_streams_bidi: u64,
+    send_max_streams_bidi: bool,
     local_max_streams_uni: u64,
 
     dg_out: DgRing,
@@ -326,6 +331,12 @@ fn is_locally_initiated(role: Role, id: u64) -> bool {
     }
 }
 
+/// Cap locally-initiated bidi streams used for video stream aborts when the peer has not
+/// replenished `MAX_STREAMS_BIDI` (`v26.11.0–v26.12.7` Viewers poll at most 32 active/ended
+/// streams per batch). Once the peer sends `MAX_STREAMS_BIDI` above its initial limit,
+/// full dynamic credits apply.
+const LEGACY_POLL_SAFE_BIDI_LIMIT: u64 = 26;
+
 struct Ev<'a> {
     spaces: &'a mut [SpaceState; 3],
     streams: &'a mut [StreamEntry],
@@ -335,6 +346,9 @@ struct Ev<'a> {
     local_max_data: u64,
     acked_max_data: &'a mut u64,
     send_max_data: &'a mut bool,
+    local_max_streams_bidi: u64,
+    acked_max_streams_bidi: &'a mut u64,
+    send_max_streams_bidi: &'a mut bool,
 }
 
 impl Events for Ev<'_> {
@@ -352,6 +366,9 @@ impl Events for Ev<'_> {
         }
         if p.max_data_sent > 0 {
             *self.acked_max_data = (*self.acked_max_data).max(p.max_data_sent);
+        }
+        if p.max_streams_bidi_sent > 0 {
+            *self.acked_max_streams_bidi = (*self.acked_max_streams_bidi).max(p.max_streams_bidi_sent);
         }
         if let Some((id, max)) = p.max_stream_data_sent
             && let Some(s) = self.streams.iter_mut().find(|s| s.id == id)
@@ -384,6 +401,9 @@ impl Events for Ev<'_> {
         }
         if p.max_data_sent > 0 && self.local_max_data > *self.acked_max_data {
             *self.send_max_data = true;
+        }
+        if p.max_streams_bidi_sent > 0 && self.local_max_streams_bidi > *self.acked_max_streams_bidi {
+            *self.send_max_streams_bidi = true;
         }
         if let Some((id, _)) = p.max_stream_data_sent
             && let Some(s) = self.streams.iter_mut().find(|s| s.id == id)
@@ -429,6 +449,8 @@ impl<C: Controller> Connection<C> {
             reset_params: None,
             send_reset: false,
             reset_acked: false,
+            recv_closed_counted: false,
+            recv_end_notified: false,
         };
         let streams = vec![
             make_fixed_stream(CONTROL, StreamPriority::Control),
@@ -473,9 +495,12 @@ impl<C: Controller> Connection<C> {
             acked_max_data: u64::MAX / 2,
             local_data_window: 64 << 20,
             send_max_data: false,
+            peer_initial_max_streams_bidi: 64,
             peer_max_streams_bidi: 64,
             peer_max_streams_uni: 64,
             local_max_streams_bidi: 64,
+            acked_max_streams_bidi: 64,
+            send_max_streams_bidi: false,
             local_max_streams_uni: 64,
             dg_out: DgRing::new(DGRAM_QUEUE),
             audio_out: DgRing::new(AUDIO_QUEUE),
@@ -581,9 +606,12 @@ impl<C: Controller> Connection<C> {
             acked_max_data: local_max_data,
             local_data_window: local_max_data,
             send_max_data: false,
+            peer_initial_max_streams_bidi: 0,
             peer_max_streams_bidi: 0,
             peer_max_streams_uni: 0,
             local_max_streams_bidi: local_max_bidi,
+            acked_max_streams_bidi: local_max_bidi,
+            send_max_streams_bidi: false,
             local_max_streams_uni: local_max_uni,
             dg_out: DgRing::new(DGRAM_QUEUE),
             audio_out: DgRing::new(AUDIO_QUEUE),
@@ -685,9 +713,12 @@ impl<C: Controller> Connection<C> {
             acked_max_data: local_max_data,
             local_data_window: local_max_data,
             send_max_data: false,
+            peer_initial_max_streams_bidi: 0,
             peer_max_streams_bidi: 0,
             peer_max_streams_uni: 0,
             local_max_streams_bidi: local_max_bidi,
+            acked_max_streams_bidi: local_max_bidi,
+            send_max_streams_bidi: false,
             local_max_streams_uni: local_max_uni,
             dg_out: DgRing::new(DGRAM_QUEUE),
             audio_out: DgRing::new(AUDIO_QUEUE),
@@ -904,6 +935,8 @@ impl<C: Controller> Connection<C> {
             reset_params: None,
             send_reset: false,
             reset_acked: false,
+            recv_closed_counted: false,
+            recv_end_notified: false,
         });
         self.streams.len() - 1
     }
@@ -975,11 +1008,13 @@ impl<C: Controller> Connection<C> {
         self.local_cid
     }
 
-    /// Stream IDs that currently have unread bytes, FIN, or RESET_STREAM ready for inspection.
+    /// Stream IDs that currently have unread bytes, or an unacknowledged FIN / RESET_STREAM.
     pub fn active_recv_streams(&self) -> Vec<u64> {
         self.streams
             .iter()
-            .filter(|s| !s.recv.readable().is_empty() || s.recv.finished() || s.recv.was_reset())
+            .filter(|s| {
+                !s.recv.readable().is_empty() || (!s.recv_end_notified && (s.recv.finished() || s.recv.was_reset()))
+            })
             .map(|s| s.id)
             .collect()
     }
@@ -991,12 +1026,32 @@ impl<C: Controller> Connection<C> {
             if n == out.len() {
                 break;
             }
-            if !s.recv.readable().is_empty() || s.recv.finished() || s.recv.was_reset() {
+            if !s.recv.readable().is_empty() || (!s.recv_end_notified && (s.recv.finished() || s.recv.was_reset())) {
                 out[n] = s.id;
                 n += 1;
             }
         }
         n
+    }
+
+    /// Marks `id`'s terminal receive event (`finished` or `was_reset`) as delivered to the
+    /// application so `fill_active_recv_streams` does not keep returning closed streams.
+    pub fn stream_ack_end(&mut self, id: u64) {
+        if let Some(s) = self.streams.iter_mut().find(|s| s.id == id)
+            && (s.recv.finished() || s.recv.was_reset())
+        {
+            s.recv_end_notified = true;
+        }
+    }
+
+    /// Remaining bidirectional stream credits safe for host-initiated video stream aborts.
+    pub fn video_abort_credits(&self) -> u64 {
+        let effective_limit = if self.peer_max_streams_bidi > self.peer_initial_max_streams_bidi {
+            self.peer_max_streams_bidi
+        } else {
+            self.peer_max_streams_bidi.min(LEGACY_POLL_SAFE_BIDI_LIMIT)
+        };
+        effective_limit.saturating_sub(self.next_local_bidi)
     }
 
     pub fn stream_readable(&self, id: u64) -> &[u8] {
@@ -1024,6 +1079,7 @@ impl<C: Controller> Connection<C> {
                 self.send_max_data = true;
             }
         }
+        self.maybe_replenish_remote_bidi(id);
     }
 
     pub fn stream_finished(&self, id: u64) -> bool {
@@ -1367,6 +1423,9 @@ impl<C: Controller> Connection<C> {
                         local_max_data: self.local_max_data,
                         acked_max_data: &mut self.acked_max_data,
                         send_max_data: &mut self.send_max_data,
+                        local_max_streams_bidi: self.local_max_streams_bidi,
+                        acked_max_streams_bidi: &mut self.acked_max_streams_bidi,
+                        send_max_streams_bidi: &mut self.send_max_streams_bidi,
                     };
                     if self.rec.on_ack(space, now, &a, delay, &mut ev).is_err() {
                         self.abort_transport(ERR_PROTOCOL_VIOLATION, frame::ACK, b"bad ack");
@@ -1536,6 +1595,7 @@ impl<C: Controller> Connection<C> {
                 StreamError::FinalSize => ERR_FINAL_SIZE,
             })?;
         self.data_recvd = self.data_recvd.saturating_add(delta);
+        self.maybe_replenish_remote_bidi(id);
         Ok(())
     }
 
@@ -1586,7 +1646,22 @@ impl<C: Controller> Connection<C> {
                 self.send_max_data = true;
             }
         }
+        self.maybe_replenish_remote_bidi(id);
         Ok(())
+    }
+
+    fn maybe_replenish_remote_bidi(&mut self, id: u64) {
+        if is_locally_initiated(self.role, id) || !is_bidi(id) {
+            return;
+        }
+        if let Some(s) = self.streams.iter_mut().find(|s| s.id == id)
+            && !s.recv_closed_counted
+            && (s.recv.was_reset() || s.recv.finished())
+        {
+            s.recv_closed_counted = true;
+            self.local_max_streams_bidi = self.local_max_streams_bidi.saturating_add(1);
+            self.send_max_streams_bidi = true;
+        }
     }
 
     fn on_new_connection_id(&mut self, seq: u64, retire_prior_to: u64, cid: &[u8]) -> Result<(), Malformed> {
@@ -1752,6 +1827,7 @@ impl<C: Controller> Connection<C> {
         self.peer_ack_delay_exponent = tp.ack_delay_exponent as u32;
         self.rec.max_ack_delay = tp.max_ack_delay.saturating_mul(1000);
         self.peer_max_data = tp.initial_max_data;
+        self.peer_initial_max_streams_bidi = tp.initial_max_streams_bidi;
         self.peer_max_streams_bidi = tp.initial_max_streams_bidi;
         self.peer_max_streams_uni = tp.initial_max_streams_uni;
         self.peer_tp = Some(tp);
@@ -1859,6 +1935,9 @@ impl<C: Controller> Connection<C> {
                 local_max_data: self.local_max_data,
                 acked_max_data: &mut self.acked_max_data,
                 send_max_data: &mut self.send_max_data,
+                local_max_streams_bidi: self.local_max_streams_bidi,
+                acked_max_streams_bidi: &mut self.acked_max_streams_bidi,
+                send_max_streams_bidi: &mut self.send_max_streams_bidi,
             };
             if let Some(space) = self.rec.on_timeout(now, is_client, has_hs, &mut ev) {
                 self.stats.ptos += 1;
@@ -2185,6 +2264,7 @@ impl<C: Controller> Connection<C> {
             .iter()
             .any(|s| s.send.has_data() || s.send_max_stream_data || s.send_reset)
             || self.send_max_data
+            || self.send_max_streams_bidi
             || self.send_handshake_done;
         if probe
             && !has_app_work
@@ -2200,6 +2280,9 @@ impl<C: Controller> Connection<C> {
             }
             if old.max_data_sent > 0 && self.local_max_data > self.acked_max_data {
                 self.send_max_data = true;
+            }
+            if old.max_streams_bidi_sent > 0 && self.local_max_streams_bidi > self.acked_max_streams_bidi {
+                self.send_max_streams_bidi = true;
             }
             if let Some((id, _)) = old.max_stream_data_sent
                 && let Some(s) = self.streams.iter_mut().find(|s| s.id == id)
@@ -2287,6 +2370,12 @@ impl<C: Controller> Connection<C> {
             frame::write_max_data(&mut w, self.local_max_data);
             self.send_max_data = false;
             sent.max_data_sent = self.local_max_data;
+            sent.ack_eliciting = true;
+        }
+        if self.send_max_streams_bidi && w.left() > frame::varint_len(self.local_max_streams_bidi) {
+            frame::write_max_streams(&mut w, true, self.local_max_streams_bidi);
+            self.send_max_streams_bidi = false;
+            sent.max_streams_bidi_sent = self.local_max_streams_bidi;
             sent.ack_eliciting = true;
         }
         for s in &mut self.streams {
@@ -2591,5 +2680,71 @@ mod audio_tests {
             host.poll_transmit(AUDIO_MAX_WAIT_US + AUDIO_QUEUE as u64 + 3, &mut wire),
             None
         );
+    }
+
+    #[test]
+    fn bidi_stream_resets_replenish_max_streams_and_clear_polled_ends() {
+        let (tx, rx) = test_keys(b"max-streams-replenish").unwrap();
+        let mut host = Connection::new(tx, 1200);
+        let mut viewer = Connection::new(rx, 1200);
+        host.local_tp = TransportParams::glassact(1200);
+        viewer.local_tp = TransportParams::glassact(1200);
+        viewer.role = Role::Client;
+
+        // Before the peer sends MAX_STREAMS_BIDI (> 64), abort credits respect the legacy
+        // 32-stream poll safety cap (`26 - next_local_bidi(1) = 25`).
+        assert_eq!(host.video_abort_credits(), 25);
+
+        let mut wire = [0u8; 1200];
+        let mut polled = [0u64; 32];
+        let mut now = 1_000u64;
+
+        // Reset 100 consecutive bidi video streams (well past both 32 and initial 64).
+        for round in 0..100u64 {
+            let sid = host
+                .open_stream(true, StreamPriority::Normal)
+                .expect("replenished bidi stream credit must allow > 64 resets");
+            host.stream_write(sid, &[0x56, round as u8]);
+            while let Some(n) = host.poll_transmit(now, &mut wire) {
+                now += 100;
+                viewer.recv(now, &mut wire[..n]);
+            }
+            // Truncate unsent tail + send RESET_STREAM error 1.
+            host.stream_write(sid, &[0xAA; 8192]);
+            assert!(host.stream_unsent(sid) >= 8192);
+            host.stream_reset(sid, 1);
+            assert_eq!(host.stream_unsent(sid), 0);
+            assert_eq!(host.stream_unacked(sid), 0);
+
+            while let Some(n) = host.poll_transmit(now, &mut wire) {
+                now += 100;
+                viewer.recv(now, &mut wire[..n]);
+            }
+            let n_active = viewer.fill_active_recv_streams(&mut polled);
+            assert!(
+                polled[..n_active].contains(&sid),
+                "viewer must observe reset stream {sid} at round {round}"
+            );
+            assert!(viewer.stream_was_reset(sid));
+            viewer.stream_ack_end(sid);
+            let n_after = viewer.fill_active_recv_streams(&mut polled);
+            assert!(
+                !polled[..n_after].contains(&sid),
+                "acknowledged reset stream {sid} must not linger in fill_active_recv_streams"
+            );
+
+            // Viewer flushes ACK + MAX_STREAMS_BIDI back to Host.
+            now += 30_000;
+            viewer.on_timeout(now);
+            while let Some(n) = viewer.poll_transmit(now, &mut wire) {
+                now += 100;
+                host.recv(now, &mut wire[..n]);
+            }
+            assert!(
+                host.video_abort_credits() >= 60,
+                "credits must stay replenished after MAX_STREAMS_BIDI (got {})",
+                host.video_abort_credits()
+            );
+        }
     }
 }

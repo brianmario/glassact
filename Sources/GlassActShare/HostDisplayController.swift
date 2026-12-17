@@ -1725,6 +1725,7 @@ public final class HostDisplayController: @unchecked Sendable {
 
     /// Main thread. Clears per-session display-choice flags and pending switch state.
     public func endSession() {
+        geometrySettled = false
         viewerWantsDisplayList = false
         requestedColorMode = .sRGB8
         displaySwitchInProgress = false

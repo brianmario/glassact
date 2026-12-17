@@ -207,6 +207,28 @@ import GlassActTransport
                                           verificationCode: nil) == .lost(reason: "timeout", hint: nil))
     }
 
+    @Test func localConnectTimeoutWhenPinnedOrAlreadyApprovedSuppressesApprovalHint() {
+        // Local 5 s watchdog connect timeout on an already-pinned host must NOT tell the user to re-approve.
+        #expect(ViewerSessionEnd.classify(stopped: false, everReady: false, pinnedHostFingerprint: pin,
+                                          observedHostFingerprint: pin, failReason: "cancelled locally",
+                                          verificationCode: "ABCD-EFGH-JKMN-PQRS",
+                                          connectTimedOut: true, alreadyApproved: false)
+                == .lost(reason: "cancelled locally", hint: nil))
+        // Once SignInClient query confirmed `.approved`, subsequent redial failures suppress the approval hint too.
+        #expect(ViewerSessionEnd.classify(stopped: false, everReady: false, pinnedHostFingerprint: "",
+                                          observedHostFingerprint: other, failReason: "tls",
+                                          verificationCode: "ABCD-EFGH-JKMN-PQRS",
+                                          connectTimedOut: false, alreadyApproved: true)
+                == .lost(reason: "tls", hint: nil))
+        // Whereas an immediate TLS refusal (!connectTimedOut, !alreadyApproved) on a pinned first dial still shows the hint.
+        #expect(ViewerSessionEnd.classify(stopped: false, everReady: false, pinnedHostFingerprint: pin,
+                                          observedHostFingerprint: pin, failReason: "CRYPTO_ERROR",
+                                          verificationCode: "ABCD-EFGH-JKMN-PQRS",
+                                          connectTimedOut: false, alreadyApproved: false)
+                == .lost(reason: "CRYPTO_ERROR",
+                         hint: "new viewer? Allow it on the host if it shows code ABCD-EFGH-JKMN-PQRS"))
+    }
+
     @Test func reconnectBudgetIsBoundedAndResetByASession() {
         var policy = ReconnectPolicy()
         for n in 1...ReconnectPolicy.maxAttempts { #expect(policy.nextAttempt() == n) }

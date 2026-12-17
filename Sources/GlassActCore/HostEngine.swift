@@ -103,6 +103,12 @@ public struct HostStats: Sendable {
     public var videoEncoderFailures = 0
     /// Regions dissolved because the transport lost the video stream.
     public var videoChannelResets = 0
+    /// Host-initiated `RESET_STREAM` truncations when a video flight blows its delivery time budget (§3.7, §4.6).
+    public var videoStreamAborts = 0
+    /// Rung 1 compact sync-frame recoveries attempted on a replacement `'V'` stream.
+    public var videoRung1Recoveries = 0
+    /// Rung 2 video aborts that dissolved the region to governed `64×64` tiles.
+    public var videoRung2Fallbacks = 0
     /// SYNC_REQUESTs for the live region (§4.6), sync frames sent in answer
     /// (requests coalesce: at most one every `syncRequestMinIntervalUS`), and
     /// requests ignored (no live region, or a stale generation).
@@ -318,7 +324,9 @@ public final class HostEngine: @unchecked Sendable {
     /// True when churning tiles should go lossy-first: viewer supports
     /// `Opcode.webp`, feature is enabled, and no video region can form.
     var lossyTileModeActive: Bool {
-        lossyTilesEnabled && lossyTilesNegotiated && (!videoNegotiated || videoStalled) && !regionActive
+        lossyTilesEnabled && lossyTilesNegotiated
+            && (!videoNegotiated || videoStalled || isVideoSuppressedByRung2)
+            && !regionActive
     }
     /// Tiles currently showing (or awaiting ACK of) transient lossy pixels that
     /// still owe an exact lossless settle (`INV-8`).
@@ -457,6 +465,8 @@ public final class HostEngine: @unchecked Sendable {
         var refreshQuietSinceUS: UInt64 = 0
         var lastRegionSyncUS: UInt64 = 0
         var capAtLastSync = 0
+        var lastSubmitUS: UInt64 = 0
+        var unsubmittedChanges = false
         var claimPendingTiles = ContiguousArray<Int32>()
         var claimsInFlight: [ContiguousArray<Int32>] = []
         var claimBufferPool: [ContiguousArray<Int32>] = []
@@ -643,6 +653,39 @@ public final class HostEngine: @unchecked Sendable {
     public static let videoPendingFramesCap = 4
     /// Video send gate + encoder bitrate cap from the measured drain rate.
     public internal(set) var videoRate = VideoRateController()
+    /// Ultra-thin `< 350 kbps` regime & delivery time-budget constants (§3.7, §4.6).
+    public static let ultraThinVideoCapBps = 350_000
+    public static let ultraThinFrameIntervalUS: UInt64 = 72_000
+    public static let ultraThinVideoQuietUS: UInt64 = 200_000
+    public static let ultraThinVideoQuietTicks = 12
+    public static let videoDeliveryBaseBudgetUS: UInt64 = 1_200_000
+    public static let videoDeliveryMinBudgetUS: UInt64 = 1_500_000
+    public static let videoDeliveryMaxBudgetUS: UInt64 = 3_000_000
+    public static let videoDeliveryFinishGraceUS: UInt64 = 650_000
+    /// Maximum measured drain rate (`1.0 Mbit/s` = `125 KB/s`) at which the delivery
+    /// budget watchdog truncates a stream via `RESET_STREAM`: links draining at or above
+    /// `1.0 Mbit/s` let the active frame finish and adapt via `VideoRateController`.
+    public static let videoDeliveryAbortMaxDrainBytesPerSecond = 125_000
+    public static let videoRung2SuppressUS: UInt64 = 8_000_000
+    public static let cursorFoveaTileRadius = 4
+
+    /// Latest engine timestamp observed across `encodeTick`, `handleControl`, and `tick`.
+    var latestEngineNowUS: UInt64 = 0
+    /// Latest known pointer tile `(col, row)` for cursor-foveated owed-tile settle (§4.9).
+    public internal(set) var cursorTile: (col: Int, row: Int)?
+    /// Active video flight delivery time-budget tracking (FIFO stream turnover).
+    var videoFlightStartUS: UInt64 = 0
+    var videoFlightTargetDrain = 0
+    var videoFlightSentAfterStart = 0
+    /// True once the active region's initial sync flight has drained on the wire.
+    var regionInitialSyncDrained = false
+    /// Two-rung thin-link recovery state (`0` = normal, `1` = compact sync on replacement `'V'`, `2` = tile fallback).
+    public internal(set) var videoRecoveryRung = 0
+    var videoRung1FramesSentAtEntry = 0
+    var videoSuppressedUntilUS: UInt64 = 0
+    var isVideoSuppressedByRung2: Bool {
+        videoSuppressedUntilUS != 0 && latestEngineNowUS < videoSuppressedUntilUS
+    }
 
     public var activeVideoRegionCount: Int { regionActiveCount }
     public var isVideoTandem: Bool { tandemActive }
@@ -1344,6 +1387,7 @@ public final class HostEngine: @unchecked Sendable {
     /// network bytes in the privileged Host process (#35).
     public func handleControlMessage(_ message: ControlMessage, nowUS: UInt64) {
         guard state != .failed, !mediaRevoked else { return }
+        latestEngineNowUS = max(latestEngineNowUS, nowUS)
         dispatchControlMessage(message, nowUS: nowUS)
     }
 
@@ -1355,6 +1399,7 @@ public final class HostEngine: @unchecked Sendable {
     }
 
     private func dispatchControlMessage(_ message: ControlMessage, nowUS: UInt64) {
+        latestEngineNowUS = max(latestEngineNowUS, nowUS)
         // Input and the changes like it wait for the handshake (§13):
         // the app loads this session's policy (View Only, agent access)
         // as the session comes up, and a viewer sends none of these
@@ -1413,6 +1458,7 @@ public final class HostEngine: @unchecked Sendable {
                     multiRegionNegotiated = tandemEnabled && videoCaps & caps & WireCaps.videoMultiRegion != 0
                     lossyTilesNegotiated = !colorMode.is10Bit && caps & WireCaps.lossyTiles != 0
                     webpl10Negotiated = colorMode.is10Bit && webpl10Enabled && caps & WireCaps.webpl10 != 0
+                    updateVideoRateFloor()
                     // The handshake round trip seeds SRTT so the first batch
                     // timeout and tile-governor start are already RTT-aware.
                     // (An arrival stamp can predate a re-offered HELLO's
@@ -1488,8 +1534,15 @@ public final class HostEngine: @unchecked Sendable {
                 // Moves don't count: the viewer draws the pointer itself.
                 // Downs, scrolls and key-downs are what change the screen.
                 switch kind & 0x7F {
-                case 2, 4, 5, 7: noteInputArrived(nowUS: nowUS)
-                default: break
+                case 1, 3:
+                    updateCursorTile(pixelX: Int(x), pixelY: Int(y))
+                case 2, 4, 7:
+                    updateCursorTile(pixelX: Int(x), pixelY: Int(y))
+                    noteInputArrived(nowUS: nowUS)
+                case 5:
+                    noteInputArrived(nowUS: nowUS)
+                default:
+                    break
                 }
                 onInput?(Int(kind), Int(x), Int(y), Int(a), Int(b))
             case let .clipboard(format, data):
@@ -1605,6 +1658,11 @@ public final class HostEngine: @unchecked Sendable {
             pace = previous.pace
             linkEstimate = previous.linkEstimate
             linkRoom = previous.linkRoom
+            videoRate = previous.videoRate
+            videoRate.resetWindowForRebuild()
+            videoSuppressedUntilUS = previous.videoSuppressedUntilUS
+            videoRecoveryRung = previous.videoRecoveryRung == 2 ? 2 : 0
+            cursorTile = previous.cursorTile
             linkCarriedOver = true
         }
         // (an encoder that stopped answering stays given up: a resize doesn't revive it)
@@ -1659,16 +1717,21 @@ public final class HostEngine: @unchecked Sendable {
     public func videoChannelReset() {
         guard state == .running else { return }
         stats.videoChannelResets += 1
+        resetVideoFlightTracking()
+        videoRecoveryRung = 0
         dissolveRegion(revealUnchanged: false)
     }
 
     /// Timeout resolution + PING cadence (1/s). Call regularly.
     public func tick(nowUS: UInt64) {
         guard !mediaRevoked else { return }
+        latestEngineNowUS = max(latestEngineNowUS, nowUS)
+        updateRung2Suppression(nowUS: nowUS)
         resolveTimeouts(nowUS: nowUS)
         // An input nothing followed (it changed nothing on screen).
         if inputPendingSinceUS != 0, nowUS &- inputPendingSinceUS > Self.inputUpdateGiveUpUS { inputPendingSinceUS = 0 }
         checkEncoderStall(nowUS: nowUS)
+        checkVideoDeliveryBudget(nowUS: nowUS)
         // Video: captures may stop entirely (video paused on an otherwise-static
         // screen) — quiescence dissolve must not depend on encode ticks.
         // Scaled by the same adaptive patience as the tick-based limit: an
@@ -1677,7 +1740,7 @@ public final class HostEngine: @unchecked Sendable {
         let quietUS = effectiveRegionQuietUSLimit(nowUS: nowUS)
         // contentPaused: quiet is expected (nothing is fed to the encoder) —
         // dissolving would queue a settle repaint for a window nobody sees.
-        if regionActive && !contentPaused && Self.elapsedUS(nowUS, since: regionLastChangeUS) >= quietUS {
+        if canDissolveForQuiescence(nowUS: nowUS) && Self.elapsedUS(nowUS, since: regionLastChangeUS) >= quietUS {
             dissolveRegion(nowUS: nowUS)
         }
         // Lossy tiles (#121): captures may stop while lossy tiles wait out their
@@ -1877,6 +1940,8 @@ public final class HostEngine: @unchecked Sendable {
         let encodeStartUS = encodeTimer?()
         let encodeIntervalUS = lastEncodeNowUS == 0 ? 0 : Self.elapsedUS(nowUS, since: lastEncodeNowUS)
         lastEncodeNowUS = nowUS
+        latestEngineNowUS = max(latestEngineNowUS, nowUS)
+        updateRung2Suppression(nowUS: nowUS)
         defer {
             if let encodeStartUS, let encodeTimer {
                 governor.noteEncode(durationUS: Self.elapsedUS(encodeTimer(), since: encodeStartUS),
@@ -1968,7 +2033,7 @@ public final class HostEngine: @unchecked Sendable {
         // paint + striped VP8L keyframe directly (~200 ms to exact, 0 % video
         // from frame 0), falling back to cold-start video if the frame is too
         // incompressible for the keyframe budget.
-        if !firstBatchSent && videoNegotiated && !regionActive {
+        if !firstBatchSent && videoNegotiated && !regionActive && !isVideoSuppressedByRung2 {
             let preferCrispKeyframe = policyPreferSharpness && coldStartKeyframes && !kfActive
                 && crispLANMotionGating && crispGate.isEligible(crispLinkSnapshot(nowUS: nowUS))
             if preferCrispKeyframe {
@@ -2133,18 +2198,42 @@ public final class HostEngine: @unchecked Sendable {
             guard owedBudget > 0 else { break }
             let need = (owedBudget + estimate - 1) / estimate
             let batchStart = worklist.count
-            let (popped, settlePopped, nextRotor) = ledger.popOwed(
-                limit: need,
-                from: owedRotor,
-                skip: { candidateMark[$0] == candidateEpoch },
-                drop: { videoHolds($0) },
-                into: { idx in
-                    candidateMark[idx] = candidateEpoch
-                    worklist.append(Int32(idx))
-                }
-            )
+            var popped = 0
+            var settlePopped = 0
+            if let cursor = cursorTile {
+                let fovea = ledger.popOwedAround(
+                    col: cursor.col,
+                    row: cursor.row,
+                    cols: grid.cols,
+                    rows: grid.rows,
+                    radius: Self.cursorFoveaTileRadius,
+                    limit: need,
+                    skip: { candidateMark[$0] == candidateEpoch },
+                    drop: { videoHolds($0) },
+                    into: { idx in
+                        candidateMark[idx] = candidateEpoch
+                        worklist.append(Int32(idx))
+                    }
+                )
+                popped += fovea.popped
+                settlePopped += fovea.settlePopped
+            }
+            if popped < need && ledger.hasOwed {
+                let rest = ledger.popOwed(
+                    limit: need - popped,
+                    from: owedRotor,
+                    skip: { candidateMark[$0] == candidateEpoch },
+                    drop: { videoHolds($0) },
+                    into: { idx in
+                        candidateMark[idx] = candidateEpoch
+                        worklist.append(Int32(idx))
+                    }
+                )
+                popped += rest.popped
+                settlePopped += rest.settlePopped
+                owedRotor = rest.nextRotor
+            }
             tickSettleVolunteers += settlePopped
-            owedRotor = nextRotor
             guard popped > 0 else { break }
             hashCandidates(frame: frame, bytesPerRow: bytesPerRow, from: batchStart)
             for i in batchStart..<worklist.count {
@@ -2710,9 +2799,20 @@ public final class HostEngine: @unchecked Sendable {
     /// negotiated the host should capture with showsCursor = false.
     public private(set) var cursorNegotiated = false
 
+    @inline(__always)
+    func updateCursorTile(pixelX x: Int, pixelY y: Int) {
+        guard grid.cols > 0, grid.rows > 0 else { return }
+        let col = min(max(0, x / TileGrid.tileSize), grid.cols - 1)
+        let row = min(max(0, y / TileGrid.tileSize), grid.rows - 1)
+        cursorTile = (col, row)
+    }
+
     /// Cursor as metadata: publish pointer state (encodeQueue-confined, like everything).
     /// No-ops until negotiated; the app polls position and calls on change.
     public func publishCursor(x: Int, y: Int, visible: Bool) {
+        if visible {
+            updateCursorTile(pixelX: x, pixelY: y)
+        }
         guard state == .running, !mediaRevoked, cursorNegotiated else { return }
         sendControl(.cursorPos(x: UInt16(clamping: x), y: UInt16(clamping: y), visible: visible))
     }

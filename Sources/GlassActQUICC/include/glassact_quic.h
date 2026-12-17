@@ -108,6 +108,8 @@ size_t gq_poll_streams(const gq_conn_t *conn, uint64_t *ids_out, size_t cap);
 size_t gq_stream_read(gq_conn_t *conn, uint64_t stream_id, uint8_t *out, size_t out_cap);
 bool gq_stream_finished(const gq_conn_t *conn, uint64_t stream_id);
 bool gq_stream_was_reset(const gq_conn_t *conn, uint64_t stream_id);
+void gq_stream_ack_end(gq_conn_t *conn, uint64_t stream_id);
+uint64_t gq_video_abort_credits(const gq_conn_t *conn);
 
 bool gq_send_datagram(gq_conn_t *conn, uint64_t now_us, const uint8_t *data, size_t len);
 bool gq_send_audio_datagram(gq_conn_t *conn, uint64_t created_us, const uint8_t *data, size_t len);

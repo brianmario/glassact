@@ -322,6 +322,9 @@ final class Harness {
             guard let self else { return }
             self.viewer.handleVideo(data, nowUS: self.link.nowUS)
         }
+        link.b.onVideoReset = { [weak self] in
+            self?.viewer.resetVideoStream()
+        }
         host.start(nowUS: 0)
         run(untilUS: 300_000) // complete the handshake (control latency ≤ 50 ms/way)
     }

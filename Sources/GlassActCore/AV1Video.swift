@@ -9,12 +9,16 @@ public enum AV1Rate {
         min(20_000_000, max(2_000_000, width * height * 12))
     }
 
+    /// Lowest average-bitrate cap floor (`64 kbps`, matching Hybrid AV1's `80 kbps`
+    /// `VideoRateController.hybridMinRate` × `0.85` headroom).
+    public static let minBitrateCap = 64_000
+
     /// The quality level's share of the base, under the link cap: the HEVC
     /// encoder's ladder (~0.66× per step).
     public static func target(base: Int, level: Int, cap: Int?) -> Int {
         let factor = [1.0, 0.66, 0.45, 0.33][min(max(level, 0), 3)]
         var target = Int(Double(base) * factor)
-        if let cap { target = max(300_000, min(target, cap)) }
+        if let cap { target = max(minBitrateCap, min(target, cap)) }
         return target
     }
 

@@ -44,6 +44,7 @@ enum HostXPCWire {
         case cancelSession = 11
         case startSession = 12
         case sendAudio = 13
+        case abortVideo = 14
 
         // Service → App
         case signHandshake = 100
@@ -92,8 +93,10 @@ enum HostXPCWire {
 
     struct TransportStats: Equatable, Sendable {
         var videoDrainedBytes: UInt64 = 0
+        var videoAckedBytes: UInt64 = 0
         var dgramDrainedBytes: UInt64 = 0
         var maxDatagramSize: Int = 1200
+        var canAbortVideo: Bool = true
         var hasRTT: Bool = false
         var rttSmoothedUS: UInt64 = 0
         var rttMinUS: UInt64 = 0
@@ -204,8 +207,10 @@ enum HostXPCWire {
     static func writeStats(_ stats: TransportStats, to dict: xpc_object_t) {
         xpc_dictionary_set_bool(dict, "hasStats", true)
         xpc_dictionary_set_uint64(dict, "vDrained", stats.videoDrainedBytes)
+        xpc_dictionary_set_uint64(dict, "vAcked", stats.videoAckedBytes)
         xpc_dictionary_set_uint64(dict, "dDrained", stats.dgramDrainedBytes)
         xpc_dictionary_set_uint64(dict, "maxDgram", UInt64(max(0, stats.maxDatagramSize)))
+        xpc_dictionary_set_bool(dict, "canAbortV", stats.canAbortVideo)
         xpc_dictionary_set_bool(dict, "hasRTT", stats.hasRTT)
         if stats.hasRTT {
             xpc_dictionary_set_uint64(dict, "rttS", stats.rttSmoothedUS)
@@ -217,10 +222,19 @@ enum HostXPCWire {
         guard xpc_dictionary_get_bool(dict, "hasStats") else { return nil }
         let maxD = Int(min(UInt64(65535), xpc_dictionary_get_uint64(dict, "maxDgram")))
         let hasRTT = xpc_dictionary_get_bool(dict, "hasRTT")
+        let vDrained = xpc_dictionary_get_uint64(dict, "vDrained")
+        let vAcked = xpc_dictionary_get_value(dict, "vAcked") != nil
+            ? xpc_dictionary_get_uint64(dict, "vAcked")
+            : vDrained
+        let canAbort = xpc_dictionary_get_value(dict, "canAbortV") != nil
+            ? xpc_dictionary_get_bool(dict, "canAbortV")
+            : true
         return TransportStats(
-            videoDrainedBytes: xpc_dictionary_get_uint64(dict, "vDrained"),
+            videoDrainedBytes: vDrained,
+            videoAckedBytes: vAcked,
             dgramDrainedBytes: xpc_dictionary_get_uint64(dict, "dDrained"),
             maxDatagramSize: maxD > 0 ? maxD : 1200,
+            canAbortVideo: canAbort,
             hasRTT: hasRTT,
             rttSmoothedUS: hasRTT ? xpc_dictionary_get_uint64(dict, "rttS") : 0,
             rttMinUS: hasRTT ? xpc_dictionary_get_uint64(dict, "rttM") : 0

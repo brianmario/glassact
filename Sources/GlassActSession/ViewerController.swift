@@ -353,6 +353,18 @@ public final class ViewerController: @unchecked Sendable {
         noteGeometryRequest(mode)
     }
 
+    /// Lazy handshake geometry resolver (main thread → engine queue, BEFORE `start()`).
+    public func setRequestedGeometryResolver(
+        _ resolver: (@Sendable (_ observedHostFingerprint: String?) -> (mode: UInt8, widthPoints: Int, heightPoints: Int, scale: Int)?)?
+    ) {
+        session.setRequestedGeometryResolver(resolver)
+    }
+
+    /// Records that the host has already confirmed this viewer is approved.
+    public func setViewerAlreadyApproved(_ approved: Bool) {
+        session.setViewerAlreadyApproved(approved)
+    }
+
     /// RESIZE request (main thread → engine queue).
     public func requestResize(mode: UInt8, widthPoints: Int, heightPoints: Int, scale: Int) {
         updateRequestedVirtualDisplaySize(mode: mode, widthPoints: widthPoints, heightPoints: heightPoints)
@@ -1186,12 +1198,21 @@ public final class ViewerController: @unchecked Sendable {
         telemetryFlipDelays.append(flipDelayUS)
     }
 
+    package var stallProbeTimerForTesting: Timer? { stallProbe }
+    package var telemetryTimerForTesting: Timer? { telemetryTimer }
+    package var telemetryStallMaxUSForTesting: UInt64 { telemetryStallMaxUS }
+
     private func startTelemetry() {
         telemetryLastStallFire = SurfacePresenter.uptimeUS()
         // Stall probe: a 20 ms main-runloop timer can't fire while main is
-        // blocked, so its lateness is main-thread unresponsiveness.
-        stallProbe = Timer.scheduledTimer(withTimeInterval: 0.02, repeats: true) { [weak self] _ in
-            guard let self else { return }
+        // blocked, so its lateness is main-thread unresponsiveness. Scheduled in
+        // `.common` modes so `.eventTracking` menu tracking and window drags keep
+        // firing the probe instead of logging false multi-second `main_stall_max_ms`.
+        let probe = Timer(timeInterval: 0.02, repeats: true) { [weak self] timer in
+            guard let self else {
+                timer.invalidate()
+                return
+            }
             let now = SurfacePresenter.uptimeUS()
             let late = now > self.telemetryLastStallFire + 20_000 ? now - self.telemetryLastStallFire - 20_000 : 0
             self.telemetryLastStallFire = now
@@ -1199,9 +1220,28 @@ public final class ViewerController: @unchecked Sendable {
             if late > 50_000 { self.telemetryStalls50 += 1 }
             if late > 250_000 { self.telemetryStalls250 += 1 }
         }
-        telemetryTimer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
-            self?.writeTelemetryLine()
+        RunLoop.main.add(probe, forMode: .common)
+        #if os(macOS)
+        RunLoop.main.add(probe, forMode: RunLoop.Mode(rawValue: "NSEventTrackingRunLoopMode"))
+        #else
+        RunLoop.main.add(probe, forMode: RunLoop.Mode(rawValue: "UITrackingRunLoopMode"))
+        #endif
+        stallProbe = probe
+
+        let timer = Timer(timeInterval: 5, repeats: true) { [weak self] timer in
+            guard let self else {
+                timer.invalidate()
+                return
+            }
+            self.writeTelemetryLine()
         }
+        RunLoop.main.add(timer, forMode: .common)
+        #if os(macOS)
+        RunLoop.main.add(timer, forMode: RunLoop.Mode(rawValue: "NSEventTrackingRunLoopMode"))
+        #else
+        RunLoop.main.add(timer, forMode: RunLoop.Mode(rawValue: "UITrackingRunLoopMode"))
+        #endif
+        telemetryTimer = timer
         telemetryLastUS = SurfacePresenter.uptimeUS()
     }
 
