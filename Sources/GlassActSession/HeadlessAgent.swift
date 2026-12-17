@@ -58,6 +58,7 @@ public final class HeadlessAgent {
     private var approvalStarted: Date?
     /// The host was asked how new keys get in (once per run).
     private var askedHowToJoin = false
+    private var hostConfirmedViewerApproved = false
     private var pinned = ""
     private var stopped = false
     private var pollTimer: Timer?
@@ -145,6 +146,9 @@ public final class HeadlessAgent {
             session.setRequestedGeometry(mode: GeometryMode.virtualDisplay, widthPoints: size.width,
                                          heightPoints: size.height, scale: 2)
         }
+        if hostConfirmedViewerApproved {
+            session.setViewerAlreadyApproved(true)
+        }
         self.session = session
         self.driver = driver
         driverBox.set(nil, phase: phase)
@@ -201,8 +205,19 @@ public final class HeadlessAgent {
 
     private func handleHowToJoin(_ outcome: SignInClient.Outcome, pin: String) {
         guard !stopped, let session else { return }
+        if outcome.hostKeyMismatch {
+            let got = outcome.hostFingerprint ?? "unrecognized certificate"
+            let target = "\(config.host):\(config.port)"
+            onStatus("the host's key changed (expected \(pin.prefix(16))…, got \(got.prefix(16))…) — "
+                     + "refusing to connect. If that's expected, forget it: glassact forget \(target)")
+            stop("host key changed")
+            return
+        }
         let reason = session.lastFailureReason
         switch outcome.response?.status {
+        case .approved?:
+            hostConfirmedViewerApproved = true
+            continueAfterFailure(code: nil, reason: reason)
         case .askOnHost?:
             let hostKey = outcome.hostFingerprint ?? (pin.isEmpty ? nil : pin)
             let code = hostKey.map {
@@ -213,7 +228,7 @@ public final class HeadlessAgent {
             onStatus("\(config.host) isn't accepting new viewers: on that Mac, choose who can connect in "
                      + "Glass Act Host › Options › New Viewers")
             stop("host isn't accepting new viewers")
-        default: // approved (the failure was something else), or no answer
+        default: // no answer
             continueAfterFailure(code: nil, reason: reason)
         }
     }

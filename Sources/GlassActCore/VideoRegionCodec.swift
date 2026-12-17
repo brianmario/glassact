@@ -68,6 +68,10 @@ public protocol VideoRegionEncoder: AnyObject {
     /// and VideoToolbox's `ExpectedFrameRate` media-engine clock hint).
     /// Default no-op.
     func setTargetFrameRate(_ hz: Int)
+    /// Thin-link Rung 1 recovery (§3.7, §4.6): requests a compact `~15–25 KB`
+    /// sync frame on the replacement `'V'` stream after an oversized flight blew
+    /// its delivery time budget. Default no-op.
+    func setCompactSyncRecovery(_ on: Bool)
     /// Frames the engine may have waiting in this encoder before it skips new ones (newest
     /// wins): enough to keep the encoder's own pipeline full at the screen's rate, and no more,
     /// since each one waiting is a frame of latency. Default `HostEngine.videoMaxPendingFrames`
@@ -91,6 +95,7 @@ public extension VideoRegionEncoder {
     func setReducedFrames(_ allowed: Bool) {}
     func setColorMode(_ mode: ColorMode) {}
     func setTargetFrameRate(_ hz: Int) {}
+    func setCompactSyncRecovery(_ on: Bool) {}
     var maxPendingFrames: Int { HostEngine.videoMaxPendingFrames }
     var adaptiveEffortTier: Int { 0 }
 }
@@ -133,6 +138,7 @@ public extension VideoRegionDecoder {
     func resetAfterStall() {}
     func setColorMode(_ mode: ColorMode) {}
     func setTargetFrameRate(_ hz: Int) {}
+    func setCompactSyncRecovery(_ on: Bool) {}
 }
 
 /// Package-internal extension of `VideoRegionDecoder` for decoders that deliver

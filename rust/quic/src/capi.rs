@@ -761,6 +761,24 @@ pub unsafe extern "C" fn gq_stream_finished(conn: *const GqConn, stream_id: u64)
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn gq_stream_ack_end(conn: *mut GqConn, stream_id: u64) {
+    if conn.is_null() {
+        return;
+    }
+    // SAFETY: `conn` is valid.
+    unsafe { &mut (*conn).0 }.stream_ack_end(stream_id);
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gq_video_abort_credits(conn: *const GqConn) -> u64 {
+    if conn.is_null() {
+        return 0;
+    }
+    // SAFETY: `conn` is valid.
+    unsafe { &(*conn).0 }.video_abort_credits()
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn gq_stream_was_reset(conn: *const GqConn, stream_id: u64) -> bool {
     if conn.is_null() {
         return false;

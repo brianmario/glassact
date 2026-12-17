@@ -8,7 +8,7 @@ import GlassActWire
 
 /// Flags that only mean something in `--mode loop`.
 private let loopOnlyFlags = ["drop", "dup", "reorder", "latency", "seed", "video", "golden", "av1-vbr", "av1-target-pct", "no-fresh-queue", "no-link-reports", "av1-qmax", "max-qp", "settle-s", "min-encoder-cap", "prefer-sharpness", "prefer-smoothness", "no-codec-upgrade",
-                             "link-mbit", "link-buffer-ms", "hybrid-q", "gsc-q", "hybrid-colour", "hybrid-key-ms", "hybrid-key-link-ms", "hybrid-min-qindex", "hybrid-fast-cdef", "no-key-complexity", "frames", "score-every", "present-frames",
+                             "link-mbit", "link-kbit", "link-buffer-ms", "hybrid-q", "gsc-q", "hybrid-colour", "hybrid-key-ms", "hybrid-key-link-ms", "hybrid-min-qindex", "hybrid-fast-cdef", "no-key-complexity", "frames", "score-every", "present-frames",
                              "fault-decode", "fault-reset", "fault-dissolve", "check-pictures",
                              "no-check-pictures", "fault-reset-untold", "decoder", "chroma", "score-rgb-every",
                              "power-save", "power-save-idle-ms", "pause-at", "pause-s", "repeat", "capture-hz", "no-tandem"]
@@ -26,6 +26,7 @@ let replayCommand = Command(
         .span("latency", "<lo-hi>", "loop: one-way latency range in ms, e.g. 20-80 (default 0-0)"),
         .int("seed", "<n>", 0...Int.max, "loop: fault RNG seed (default 1)"),
         .int("link-mbit", "<n>", 1...10_000, "loop: a thin link — everything the host sends shares one n Mbit/s bottleneck (default none)"),
+        .int("link-kbit", "<n>", 10...10_000_000, "loop: a thin link in kbit/s — everything the host sends shares one n kbit/s bottleneck (e.g. 200 for 200 kbit/s)"),
         .int("link-buffer-ms", "<n>", 1...60_000, "loop: the bottleneck's buffer, as time at its rate (default 2000, airline Wi-Fi depth)"),
         .span("power-save", "<lo-hi>", "loop: Wi-Fi power save on the Viewer's downlink — after --power-save-idle-ms with nothing arriving, the next packet waits lo-hi ms for the radio to wake (a jittery path with no bottleneck; the modeled RTT sees it)"),
         .int("power-save-idle-ms", "<n>", 1...10_000, "loop, --power-save: how long the radio stays awake after a packet (default 50)"),

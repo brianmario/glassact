@@ -275,4 +275,20 @@ import GlassActTestSupport
         let outcome = exchange(SignInRequest(op: .query), h, identity: nil)
         #expect(outcome?.response == nil, "there must be a key to approve")
     }
+
+    @Test func badCertTLSStatusWithPinnedKeyFlagsHostKeyMismatch() {
+        let pin = String(repeating: "a", count: 64)
+        let other = String(repeating: "b", count: 64)
+        // errSSLBadCert (-9808) with a pin set and nil leaf extraction must still report hostKeyMismatch.
+        #expect(SignInClient.isHostKeyMismatch(pin: pin, presented: nil, tlsStatus: errSSLBadCert))
+        // Non-certificate TLS/transport failure with nil presented key is not a key mismatch.
+        #expect(!SignInClient.isHostKeyMismatch(pin: pin, presented: nil, tlsStatus: nil))
+        #expect(!SignInClient.isHostKeyMismatch(pin: pin, presented: nil, tlsStatus: errSSLClosedAbort))
+        // TOFU (empty pin) never flags hostKeyMismatch even on errSSLBadCert.
+        #expect(!SignInClient.isHostKeyMismatch(pin: "", presented: nil, tlsStatus: errSSLBadCert))
+        #expect(!SignInClient.isHostKeyMismatch(pin: "", presented: other, tlsStatus: errSSLBadCert))
+        // Explicit leaf comparison always wins when `presented` was extracted.
+        #expect(!SignInClient.isHostKeyMismatch(pin: pin, presented: pin, tlsStatus: errSSLBadCert))
+        #expect(SignInClient.isHostKeyMismatch(pin: pin, presented: other, tlsStatus: nil))
+    }
 }

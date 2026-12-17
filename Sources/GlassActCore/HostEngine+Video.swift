@@ -28,7 +28,54 @@ extension HostEngine {
         )
     }
 
+    /// True when the video path is operating in the ultra-thin `< 350 kbps` regime
+    /// (`~200 kbps` Wi-Fi / shaper, or active Rung 1 compact recovery).
+    var isUltraThinVideoRegime: Bool {
+        if videoRecoveryRung == 1 { return true }
+        if let cap = videoRate.bitrateCap, cap <= Self.ultraThinVideoCapBps { return true }
+        let lcap = linkCapacityBytesPerSecond
+        if lcap > 0, lcap * 8 <= Self.ultraThinVideoCapBps { return true }
+        if case let .capped(bytes) = rateLimit, bytes * 8 <= Self.ultraThinVideoCapBps { return true }
+        return false
+    }
+
+    /// Adjusts `videoRate.minRateBytesPerSecond` (`80 kbps` when Glass Act's Hybrid AV1
+    /// is active or next to form; `300 kbps` for HEVC / GSC4).
+    func updateVideoRateFloor() {
+        let runningHybridAV1: Bool = if regionActive {
+            videoAV1FromGlassAct && (0..<regionActiveCount).allSatisfy { regionSlots[$0].codec == VideoCodec.av1 }
+        } else {
+            videoAV1FromGlassAct && allowedVideoCodecs.first == VideoCodec.av1
+        }
+        videoRate.minRateBytesPerSecond = runningHybridAV1
+            ? VideoRateController.hybridMinRate
+            : VideoRateController.minRate
+    }
+
+    func updateRung2Suppression(nowUS: UInt64) {
+        guard videoSuppressedUntilUS != 0 else { return }
+        let provenRoom = linkCapacityBytesPerSecond >= 31_250 // >= 250 kbps lifts fallback early
+        if nowUS >= videoSuppressedUntilUS || provenRoom {
+            videoSuppressedUntilUS = 0
+            if videoRecoveryRung == 2 { videoRecoveryRung = 0 }
+        }
+    }
+
+    func canDissolveForQuiescence(nowUS: UInt64) -> Bool {
+        guard regionActive, !contentPaused else { return false }
+        if videoRecoveryRung == 1 || (isUltraThinVideoRegime && !regionInitialSyncDrained) {
+            let encodingPending = (0..<regionActiveCount).contains { regionSlots[$0].framesPending > 0 }
+            if encodingPending || transport.videoInFlightBytes > 0 {
+                return false
+            }
+        }
+        return true
+    }
+
     func effectiveRegionQuietTicksLimit(nowUS: UInt64) -> Int {
+        if isUltraThinVideoRegime {
+            return Self.ultraThinVideoQuietTicks
+        }
         if regionFromColdStart && crispLANMotionGating && crispGate.isEligible(crispLinkSnapshot(nowUS: nowUS)) {
             return CrispMotionGate.coldStartQuietTicks
         }
@@ -36,22 +83,28 @@ extension HostEngine {
     }
 
     func effectiveRegionQuietUSLimit(nowUS: UInt64) -> UInt64 {
+        if isUltraThinVideoRegime {
+            return Self.ultraThinVideoQuietUS
+        }
         if regionFromColdStart && crispLANMotionGating && crispGate.isEligible(crispLinkSnapshot(nowUS: nowUS)) {
             return CrispMotionGate.coldStartQuietUS
         }
         return Self.videoQuietUSLimit &* UInt64(regionQuietLimit) / UInt64(Self.videoQuietTicksLimit)
     }
 
-    /// With high refresh, use the same deadline on a capture, an INV-4
-    /// drop or a timer tick. Otherwise keep the released tick shortcut.
+    /// With high refresh (or ultra-thin time-based dissolve), use the same deadline
+    /// on a capture, an INV-4 drop or a timer tick. Otherwise keep the released tick shortcut.
     func regionQuietOnCapture(nowUS: UInt64) -> Bool {
-        if highRefreshNegotiated {
+        guard canDissolveForQuiescence(nowUS: nowUS) else { return false }
+        if highRefreshNegotiated || isUltraThinVideoRegime {
             return Self.elapsedUS(nowUS, since: regionLastChangeUS) >= effectiveRegionQuietUSLimit(nowUS: nowUS)
         }
         return regionQuietTicks >= effectiveRegionQuietTicksLimit(nowUS: nowUS)
     }
 
     func canReformVideo(nowUS: UInt64) -> Bool {
+        updateRung2Suppression(nowUS: nowUS)
+        if videoSuppressedUntilUS != 0 && nowUS < videoSuppressedUntilUS { return false }
         guard highRefreshNegotiated else { return videoTickCounter - lastDissolveTick >= 3 }
         guard let lastDissolveUS else { return true }
         return Self.elapsedUS(nowUS, since: lastDissolveUS) >= Self.videoReformDelayUS
@@ -78,6 +131,7 @@ extension HostEngine {
             return
         }
         serviceRegion(frame: frame, bytesPerRow: bytesPerRow, dirtyRects: dirtyRects, nowUS: nowUS)
+        checkVideoDeliveryBudget(nowUS: nowUS)
         if regionActive && regionQuietOnCapture(nowUS: nowUS) {
             dissolveRegion(nowUS: nowUS)
         }
@@ -146,6 +200,7 @@ extension HostEngine {
         noteObservedHashes()
         if regionActive {
             serviceRegion(frame: frame, bytesPerRow: bytesPerRow, dirtyRects: dirtyRects, nowUS: nowUS)
+            checkVideoDeliveryBudget(nowUS: nowUS)
             if regionActive && regionQuietOnCapture(nowUS: nowUS) {
                 dissolveRegion(nowUS: nowUS)
             }
@@ -243,6 +298,9 @@ extension HostEngine {
     /// region, and submits initial sync frame(s).
     func formRegion(frame: UnsafeRawBufferPointer, bytesPerRow: Int, nowUS: UInt64, coldStart: Bool = false) {
         guard let factory = videoEncoderFactory, !videoStalled else { return }
+        updateRung2Suppression(nowUS: nowUS)
+        guard videoSuppressedUntilUS == 0 || nowUS >= videoSuppressedUntilUS else { return }
+        updateVideoRateFloor()
         let c0 = 0, r0 = 0
         var c1 = grid.cols - 1
         var r1 = grid.rows - 1
@@ -338,6 +396,7 @@ extension HostEngine {
 
         regionFromColdStart = coldStart
         regionColdStartHeavyStreak = 0
+        regionInitialSyncDrained = false
         crispGate.reset()
         regionTileBox = (c0, r0, c1, r1)
         regionPixelRect = (x, y, w, h)
@@ -406,6 +465,7 @@ extension HostEngine {
 
             beginRegionStream(slotIndex: 0, encoder: s.encoder, codec: s.codec, nowUS: nowUS)
         }
+        updateVideoRateFloor()
 
         // Video never touches the viewer's canvas (it is an overlay), so the
         // ACKed belief stays true — late ACKs for pre-formation sends
@@ -447,6 +507,8 @@ extension HostEngine {
         regionSlots[s].pendingSyncs = 0
         regionSlots[s].pendingSinceUS = 0
         regionSlots[s].submitHead = 0
+        regionSlots[s].lastSubmitUS = 0
+        regionSlots[s].unsubmittedChanges = false
         if codec != regionSlots[s].lastFrameEstimateCodec {
             regionSlots[s].frameBytesEWMA = 0
             regionSlots[s].syncBytesEWMA = 0
@@ -577,6 +639,7 @@ extension HostEngine {
         regionGeneration = generation
         regionSlots[0].generation = generation
         beginRegionStream(slotIndex: 0, encoder: encoder, codec: best, nowUS: nowUS)
+        updateVideoRateFloor()
         stats.videoCodecUpgrades += 1
         onVideoCodecChanged?(best)
         traceDrag("region codec upgrade tick=\(videoTickCounter) codec=\(best) bytesOut=\(stats.bytesOut)")
@@ -646,11 +709,13 @@ extension HostEngine {
         }
 
         // Per-slot re-sharpen & sync-request decisions.
+        let ultraThin = isUltraThinVideoRegime
         var wantSubmit0 = false, wantSubmit1 = false
         var forceSync0 = false, forceSync1 = false
         var refresh0 = false, refresh1 = false
         for s in 0..<regionActiveCount {
             let slotChanged = s == 0 ? slot0Changed : slot1Changed
+            if slotChanged > 0 { regionSlots[s].unsubmittedChanges = true }
             let r = regionSlots[s].pixelRect
             let area = r.w * r.h
             if slotChanged > 0 || missedDamage {
@@ -666,8 +731,9 @@ extension HostEngine {
             }
             let refresh = refreshDue(slotIndex: s, nowUS: nowUS, regionArea: area)
             let forced = refresh || syncRequestDue(slotIndex: s)
-            let want = slotChanged > 0 || forced
-            let syncFlag = slotChanged > 0 ? forced : true
+            let hasMotion = slotChanged > 0 || (ultraThin && regionSlots[s].unsubmittedChanges)
+            let want = hasMotion || forced
+            let syncFlag = hasMotion ? forced : true
             if s == 0 {
                 wantSubmit0 = want; forceSync0 = syncFlag; refresh0 = refresh
             } else {
@@ -1029,9 +1095,10 @@ extension HostEngine {
     /// and the shared transport backlog/pacing gate allow it.
     func submitTickFrames(want0: Bool, sync0: Bool, want1: Bool, sync1: Bool) -> (Bool, Bool) {
         guard regionPixels != nil else { return (false, false) }
+        let tickNowUS = max(lastEncodeNowUS, latestEngineNowUS)
         let backlog = transport.videoBacklogBytes
         let backoffsBefore = videoRate.backoffs
-        if videoRate.observe(nowUS: lastEncodeNowUS, backlogBytes: backlog, networkQueueUS: videoSmoothedQueueUS,
+        if videoRate.observe(nowUS: tickNowUS, backlogBytes: backlog, networkQueueUS: videoSmoothedQueueUS,
                              freshQueueUS: freshQueueSignal ? videoPingQueueUS : nil,
                              linkCapacity: linkCapacityBytesPerSecond) {
             applyBitrateCaps()
@@ -1040,7 +1107,7 @@ extension HostEngine {
         // while actively offering) proves the path's bottleneck is full even
         // when a deep router buffer keeps `transport.videoBacklogBytes == 0`.
         if videoRate.backoffs > backoffsBefore {
-            noteLimited(nowUS: lastEncodeNowUS)
+            noteLimited(nowUS: tickNowUS)
         }
 
         func isEncoderFull(_ s: Int) -> Bool {
@@ -1057,7 +1124,7 @@ extension HostEngine {
         if initialGate == .backlog {
             if want0 { stats.videoBacklogSkips += 1 }
             if want1 { stats.videoBacklogSkips += 1 }
-            noteLimited(nowUS: lastEncodeNowUS)
+            noteLimited(nowUS: tickNowUS)
             notePressure(bandwidth: true, cpu: allWantingFull)
             evaluateQualityPressure()
             return (false, false)
@@ -1082,6 +1149,12 @@ extension HostEngine {
 
     private func submitSlotFrame(slotIndex s: Int, forceSync: Bool, backlog: Int, encoderFull: Bool) -> Bool {
         guard let encoder = regionSlots[s].encoder, let pixels = regionPixels else { return false }
+        let submitNowUS = max(lastEncodeNowUS, latestEngineNowUS)
+        if !forceSync, isUltraThinVideoRegime, regionSlots[s].lastSubmitUS != 0,
+           Self.elapsedUS(submitNowUS, since: regionSlots[s].lastSubmitUS) < Self.ultraThinFrameIntervalUS {
+            stats.videoPacingSkips += 1
+            return false
+        }
         guard !encoderFull else {
             stats.videoEncoderFullSkips += 1
             return false
@@ -1102,8 +1175,10 @@ extension HostEngine {
         regionSlots[s].submitUS[submitSlot] = clock?() ?? 0
         regionSlots[s].submitSync[submitSlot] = forceSync
         if forceSync { regionSlots[s].pendingSyncs += 1 }
-        if regionSlots[s].framesPending == 0 { regionSlots[s].pendingSinceUS = max(lastEncodeNowUS, 1) }
+        if regionSlots[s].framesPending == 0 { regionSlots[s].pendingSinceUS = max(submitNowUS, 1) }
         regionSlots[s].framesPending += 1
+        regionSlots[s].lastSubmitUS = max(submitNowUS, 1)
+        regionSlots[s].unsubmittedChanges = false
         if stats.videoFramesSent == 0 && firstVideoSubmitUS == 0 {
             firstVideoSubmitUS = clock?() ?? lastEncodeNowUS
         }
@@ -1121,7 +1196,7 @@ extension HostEngine {
         let changed: UnsafeBufferPointer<UInt8>? = regionSlots[s].changesKnown
             ? regionChanged.map { UnsafeBufferPointer(start: $0.baseAddress!.advanced(by: changedOff), count: changedCount) }
             : nil
-        encoder.encode(bgra: slicePtr, forceSync: forceSync, timeUS: lastEncodeNowUS, changed: changed)
+        encoder.encode(bgra: slicePtr, forceSync: forceSync, timeUS: submitNowUS, changed: changed)
         // (what changes in this slot from here on is since this frame)
         if let map = regionChanged {
             map.baseAddress!.advanced(by: changedOff).initialize(repeating: 0, count: changedCount)
@@ -1457,7 +1532,7 @@ extension HostEngine {
     /// `revealUnchanged: false` repaints the whole region — for a lost video
     /// stream, where the STOP carrying the reveal bitmap may never arrive
     /// and only newer records are sure to clear the overlay.
-    func dissolveRegion(revealUnchanged: Bool = true, nowUS: UInt64? = nil) {
+    func dissolveRegion(revealUnchanged: Bool = true, sendStop: Bool = true, nowUS: UInt64? = nil) {
         guard regionActive else { return }
         let overall = regionPixelRect
         let activeCount = regionActiveCount
@@ -1472,7 +1547,7 @@ extension HostEngine {
             regionSlots[s].shownGeneration = nil
             let reveal = revealUnchanged && shown != nil && regionPixels != nil
             var revealBits = reveal ? [UInt8](repeating: 0, count: (grid.count + 7) / 8) : []
-            if let shown {
+            if let shown, sendStop {
                 if reveal, let pixels = regionPixels {
                     for row in r0...r1 {
                         for col in c0...c1 {
@@ -1498,6 +1573,8 @@ extension HostEngine {
             regionSlots[s].framesPending = 0
             regionSlots[s].pendingSyncs = 0
             regionSlots[s].pendingSinceUS = 0
+            regionSlots[s].lastSubmitUS = 0
+            regionSlots[s].unsubmittedChanges = false
             regionSlots[s].syncRequestPending = false
             resetClaimsInFlight(slotIndex: s)
             for t in regionSlots[s].claimPendingTiles { claimPending[Int(t)] = false }
@@ -1537,7 +1614,10 @@ extension HostEngine {
 
         stats.overlayTilesRevealed += totalRevealed
         regionActiveCount = 0
+        regionInitialSyncDrained = false
+        if videoRecoveryRung == 1 { videoRecoveryRung = 0 }
         videoRate.maxRateBytesPerSecond = VideoRateController.maxRate
+        updateVideoRateFloor()
         lastDissolveUS = nowUS ?? clock?() ?? lastEncodeNowUS
         if !regionFromColdStart {
             lastMotionDissolveTick = videoTickCounter
@@ -1573,11 +1653,200 @@ extension HostEngine {
 
     /// False when the message exceeds the video family's body bound (the
     /// viewer would tear the stream down) — nothing is sent.
+    func resetVideoFlightTracking() {
+        videoFlightStartUS = 0
+        videoFlightTargetDrain = 0
+        videoFlightSentAfterStart = 0
+    }
+
+    /// Delivery time-budget watchdog & two-rung `RESET_STREAM` recovery (§3.7, §4.6).
+    /// Monitors FIFO turnover of `transport.videoInFlightBytes` (`pending + stream.unacked()`).
+    /// When the flight queued at `videoFlightStartUS` fails to drain within its delivery time
+    /// budget (with > `videoDeliveryFinishGraceUS` still left to drain), truncates the stream via
+    /// `abortVideoStream()` (`RESET_STREAM` error `1`), clamps `videoRate` to `bytesDrained / budgetElapsed`,
+    /// and walks:
+    /// - **Rung 1:** compact `~15–25 KB` sync frame under a fresh generation on the replacement `'V'` stream.
+    /// - **Rung 2:** abort video, dissolve region (`revealUnchanged: false`), and fall back to
+    ///   `SendGovernor`-paced `64×64` tile datagrams (`lossyTiles` `VP8` → lossless `VP8L`/`DELTA`).
+    func checkVideoDeliveryBudget(nowUS: UInt64) {
+        let inFlight = max(0, transport.videoInFlightBytes)
+        // FIFO stream turnover: every byte that was in flight at `videoFlightStartUS`
+        // (`videoFlightTargetDrain`) has been delivered and ACKed once `inFlight <= videoFlightSentAfterStart`.
+        let initialFlightTurnedOver = videoFlightStartUS != 0 && inFlight <= videoFlightSentAfterStart
+        if inFlight == 0 || initialFlightTurnedOver {
+            if regionActive, !regionInitialSyncDrained,
+               (0..<regionActiveCount).allSatisfy({ regionSlots[$0].startSent }) {
+                regionInitialSyncDrained = true
+                if isUltraThinVideoRegime {
+                    regionLastChangeUS = max(regionLastChangeUS, nowUS)
+                    regionQuietTicks = 0
+                }
+            }
+            if videoFlightStartUS != 0 {
+                if videoRecoveryRung == 1, regionActive,
+                   regionSlots[0].startSent, stats.videoFramesSent > videoRung1FramesSentAtEntry {
+                    videoRecoveryRung = 0
+                    regionLastChangeUS = max(regionLastChangeUS, nowUS)
+                    regionQuietTicks = 0
+                }
+                if inFlight > 0 {
+                    videoFlightStartUS = max(nowUS, 1)
+                    videoFlightTargetDrain = inFlight
+                    videoFlightSentAfterStart = 0
+                } else {
+                    resetVideoFlightTracking()
+                }
+            }
+            return
+        }
+        guard regionActive, !contentPaused, videoFlightStartUS != 0 else { return }
+        // `MockVideoEncoder` is a rate-oblivious rig-only stand-in (fixed quantized LZ4 frames).
+        for s in 0..<regionActiveCount {
+            let c = regionSlots[s].codec
+            if c == MockVideoEncoder.mockCodecID || c == MockVideoEncoder.mockAltCodecID { return }
+        }
+        let elapsedUS = Self.elapsedUS(nowUS, since: videoFlightStartUS)
+        let baseRTTUS = transport.transportRTT?.minUS
+            ?? (pingRTTMinUS < .max ? pingRTTMinUS : (srttUS > 0 ? min(srttUS, 300_000) : 200_000))
+        var budgetUS = min(Self.videoDeliveryMaxBudgetUS,
+                           max(Self.videoDeliveryMinBudgetUS, Self.videoDeliveryBaseBudgetUS &+ 2 &* baseRTTUS))
+        if videoRecoveryRung == 1 {
+            // Allow for residual cwnd + cold-start datagrams already queued in the bottleneck ahead of Rung 1.
+            budgetUS = min(Self.videoDeliveryMaxBudgetUS, budgetUS &+ 1_000_000)
+        }
+        guard elapsedUS >= budgetUS else { return }
+
+        let totalOffered = max(inFlight, videoFlightTargetDrain + videoFlightSentAfterStart)
+        let bytesDrained = max(0, totalOffered - inFlight)
+        let remainingFromInitialFlight = max(0, videoFlightTargetDrain - bytesDrained)
+        let measuredDrainBps = Int(UInt64(bytesDrained) &* 1_000_000 / max(1, elapsedUS))
+        guard measuredDrainBps < Self.videoDeliveryAbortMaxDrainBytesPerSecond else { return }
+        let nearlyDone = measuredDrainBps > 0
+            && elapsedUS < budgetUS &* 2
+            && UInt64(remainingFromInitialFlight) &* 1_000_000 <= UInt64(measuredDrainBps) &* Self.videoDeliveryFinishGraceUS
+        guard !nearlyDone else { return }
+
+        if videoRecoveryRung == 0, transport.canAbortVideoStream {
+            recoverVideoRung1(measuredDrainBps: measuredDrainBps, nowUS: nowUS)
+        } else {
+            recoverVideoRung2(measuredDrainBps: measuredDrainBps, nowUS: nowUS)
+        }
+    }
+
+    private func recoverVideoRung1(measuredDrainBps: Int, nowUS: UInt64) {
+        guard let factory = videoEncoderFactory, regionPixels != nil else {
+            recoverVideoRung2(measuredDrainBps: measuredDrainBps, nowUS: nowUS)
+            return
+        }
+        transport.abortVideoStream()
+        stats.videoStreamAborts += 1
+        resetVideoFlightTracking()
+
+        let r = regionPixelRect
+        let box = regionTileBox
+        let targetHz = highRefreshNegotiated ? 120 : 60
+        let currentCodec = regionSlots[0].codec
+        var candidates = allowedVideoCodecs
+        if currentCodec != 0, currentCodec != VideoCodec.gsc4,
+           negotiatedVideoCodecs.contains(currentCodec) {
+            candidates.removeAll { $0 == currentCodec }
+            candidates.insert(currentCodec, at: 0)
+        }
+        var started: (encoder: any VideoRegionEncoder, codec: UInt8, generation: UInt32)?
+        regionGeneration &+= 1
+        let generation = regionGeneration
+        for codec in candidates {
+            guard let enc = factory(codec) else { continue }
+            enc.setColorMode(colorMode)
+            enc.setTargetFrameRate(targetHz)
+            if enc.start(width: r.w, height: r.h, onFrame: { [weak self] data, sync, config in
+                self?.videoEncoderDelivered(slotIndex: 0, generation: generation, data: data, sync: sync, config: config)
+            }) {
+                started = (enc, codec, generation)
+                break
+            }
+        }
+        guard let s = started else {
+            recoverVideoRung2AfterAbort(measuredDrainBps: measuredDrainBps, nowUS: nowUS)
+            return
+        }
+
+        stats.videoRung1Recoveries += 1
+        videoRecoveryRung = 1
+        videoRung1FramesSentAtEntry = stats.videoFramesSent
+        regionInitialSyncDrained = false
+
+        for idx in 0..<regionActiveCount {
+            regionSlots[idx].encoder?.stop()
+            regionSlots[idx].encoder = nil
+        }
+        regionActiveCount = 1
+        regionSplitRow = box.r1 + 1
+        videoRate.maxRateBytesPerSecond = VideoRateController.maxRate
+        regionSlots[0].active = true
+        regionSlots[0].generation = s.generation
+        regionSlots[0].tileBox = box
+        regionSlots[0].pixelRect = r
+        regionSlots[0].pixelByteOffset = 0
+        let sbCols = (r.w + 63) / 64
+        let sbRows = (r.h + 63) / 64
+        regionSlots[0].changedOffset = 0
+        regionSlots[0].changedCount = sbCols * sbRows
+        regionSlots[0].shownGeneration = nil
+        regionSlots[1].active = false
+        regionSlots[1].shownGeneration = nil
+
+        updateVideoRateFloor()
+        let drainEstimate = max(measuredDrainBps, linkCapacityBytesPerSecond)
+        videoRate.clampToMeasuredDrain(bytesPerSecond: drainEstimate, nowUS: nowUS)
+        governor.clampToMeasuredDrain(bytesPerSecond: drainEstimate, nowUS: nowUS)
+
+        beginRegionStream(slotIndex: 0, encoder: s.encoder, codec: s.codec, nowUS: nowUS)
+        s.encoder.setCompactSyncRecovery(true)
+        applyBitrateCaps()
+        regionLastChangeUS = nowUS
+        regionQuietTicks = 0
+        onVideoCodecChanged?(s.codec)
+        submitInitialFrames()
+    }
+
+    private func recoverVideoRung2(measuredDrainBps: Int, nowUS: UInt64) {
+        let canAbort = transport.canAbortVideoStream
+        if canAbort {
+            transport.abortVideoStream()
+            stats.videoStreamAborts += 1
+        }
+        resetVideoFlightTracking()
+        recoverVideoRung2AfterAbort(measuredDrainBps: measuredDrainBps, sendStop: canAbort && transport.canAbortVideoStream, nowUS: nowUS)
+    }
+
+    private func recoverVideoRung2AfterAbort(measuredDrainBps: Int, sendStop: Bool = true, nowUS: UInt64) {
+        stats.videoRung2Fallbacks += 1
+        videoRecoveryRung = 2
+        videoSuppressedUntilUS = nowUS &+ Self.videoRung2SuppressUS
+        updateVideoRateFloor()
+        let drainEstimate = max(measuredDrainBps, linkCapacityBytesPerSecond)
+        videoRate.clampToMeasuredDrain(bytesPerSecond: drainEstimate, nowUS: nowUS)
+        governor.clampToMeasuredDrain(bytesPerSecond: drainEstimate, nowUS: nowUS)
+        dissolveRegion(revealUnchanged: false, sendStop: sendStop, nowUS: nowUS)
+    }
+
     @discardableResult
     func sendVideoMessage(_ message: VideoMessage) -> Bool {
         guard !mediaRevoked else { return false }
         guard let bytes = message.encodedForSend() else {
             return false
+        }
+        let sendNowUS = max(max(lastEncodeNowUS, latestEngineNowUS), 1)
+        let inFlightBefore = max(0, transport.videoInFlightBytes)
+        if inFlightBefore == 0 || videoFlightStartUS == 0 {
+            videoFlightStartUS = sendNowUS
+            videoFlightTargetDrain = inFlightBefore + bytes.count
+            videoFlightSentAfterStart = 0
+        } else if Self.elapsedUS(sendNowUS, since: videoFlightStartUS) < 50_000 {
+            videoFlightTargetDrain += bytes.count
+        } else {
+            videoFlightSentAfterStart += bytes.count
         }
         stats.videoBytesSent += bytes.count
         stats.bytesOut += bytes.count

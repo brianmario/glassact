@@ -196,6 +196,7 @@ final class SessionModel {
     private var dialPin = ""
     private var trustingOnFirstUse = false
     private var askedHowToJoin = false
+    private var hostConfirmedViewerApproved = false
     private var signInGeneration = 0
     private var pendingSignInSecret: SecretBytes?
     private var pendingUnlockSaveSecret: SecretBytes?
@@ -416,18 +417,26 @@ final class SessionModel {
             return
         }
         let typed = hostKey.trimmingCharacters(in: .whitespaces)
-        let fingerprint = typed.isEmpty ? (knownHosts.fingerprint(host: host, port: port) ?? "") : typed
+        var resolvedFingerprint = typed.isEmpty ? (knownHosts.fingerprint(host: host, port: port) ?? "") : typed
         if !useActiveSettings {
             if let existing = savedHosts.find(
-                fingerprint: fingerprint.isEmpty ? nil : fingerprint, host: host, port: port
+                fingerprint: resolvedFingerprint.isEmpty ? nil : resolvedFingerprint, host: host, port: port
             ) {
                 activeHostID = existing.id
                 activeSettings = existing.settings
+                if resolvedFingerprint.isEmpty, let savedFP = existing.fingerprint, !savedFP.isEmpty {
+                    resolvedFingerprint = savedFP
+                }
             } else {
                 activeHostID = nil
                 activeSettings = defaultConnectionSettings
             }
+        } else if resolvedFingerprint.isEmpty, let id = activeHostID,
+                  let savedFP = savedHosts.hosts.first(where: { $0.id == id })?.fingerprint,
+                  !savedFP.isEmpty {
+            resolvedFingerprint = savedFP
         }
+        let fingerprint = resolvedFingerprint
         let sessionSettings = activeSettings
         trustingOnFirstUse = fingerprint.isEmpty
         dialHost = host
@@ -518,13 +527,15 @@ final class SessionModel {
         clearDisplaySnapshots()
         controller.setQualityPrefs(floor: sessionSettings.qualityFloor,
                                    motionPreference: sessionSettings.motionPreference)
-        self.controller = controller
-        controller.start()
-
-        // Handshake geometry: rides HELLO_OK, before any pixels.
+        if hostConfirmedViewerApproved {
+            controller.setViewerAlreadyApproved(true)
+        }
+        // Handshake geometry (set BEFORE start): rides HELLO_OK, before any pixels.
         let g = geometryRequest(for: viewport)
         controller.setRequestedGeometry(mode: g.mode, widthPoints: g.w, heightPoints: g.h, scale: g.scale)
         requestedGeometry = g
+        self.controller = controller
+        controller.start()
         startPolling { [weak self] in self?.configurePollFired() }
     }
 
@@ -940,6 +951,7 @@ final class SessionModel {
         reconnect.reset()
         approvalWaitStarted = nil
         askedHowToJoin = false
+        hostConfirmedViewerApproved = false
         signInGeneration += 1
         pendingSignInSecret?.wipe()
         pendingSignInSecret = nil
@@ -977,7 +989,7 @@ final class SessionModel {
     private func handleConnectionFailure() {
         guard let failed = controller else { return }
         let wasInSession = phase == .inSession
-        let awaitingApproval = failed.lastFailureAwaitsApproval && !wasInSession
+        let awaitingApproval = failed.lastFailureAwaitsApproval && !wasInSession && !hostConfirmedViewerApproved
         // A redial can fail before the host's key is seen, without a code;
         // while its user is still deciding, the code is the one shown.
         let code = awaitingApproval ? failed.verificationCode() : phase.approvalCode
@@ -1025,7 +1037,7 @@ final class SessionModel {
         grid = nil
         if code == nil, wasInSession || phase != .connecting {
             phase = .reconnecting(attempt: attempt)
-        } else if code == nil, trustingOnFirstUse {
+        } else if code == nil, trustingOnFirstUse, !hostConfirmedViewerApproved {
             connectHint = "If this is your first time connecting, “\(sessionName)” may be asking its user to allow this iPad."
         }
         let redial = DispatchWorkItem { [weak self] in
@@ -1089,8 +1101,8 @@ final class SessionModel {
 
     private func handleHowToJoin(_ outcome: SignInClient.Outcome, code: String?, pin: String, reason: String) {
         note("join: \(outcome.response.map { "\($0.status)" } ?? "no answer (\(outcome.error ?? "?"))")")
-        if outcome.hostKeyMismatch, let presented = outcome.hostFingerprint {
-            return handleHostKeyChanged(expected: pin, presented: presented)
+        if outcome.hostKeyMismatch {
+            return handleHostKeyChanged(expected: pin, presented: outcome.hostFingerprint ?? "unrecognized certificate")
         }
         switch outcome.response?.status {
         case .signInAvailable?:
@@ -1102,6 +1114,8 @@ final class SessionModel {
             signInError = nil
             phase = .signingIn
         case .approved?:
+            hostConfirmedViewerApproved = true
+            connectHint = nil
             continueAfterFailure(code: nil, wasInSession: false, reason: reason)
         case .closed?:
             hostIsClosed()
@@ -1150,8 +1164,8 @@ final class SessionModel {
         defer { signInSecret?.wipe() }
         signInBusy = false
         note("sign in: \(outcome.response.map { "\($0.status)" } ?? "no answer (\(outcome.error ?? "?"))")")
-        if outcome.hostKeyMismatch, let presented = outcome.hostFingerprint {
-            return handleHostKeyChanged(expected: pin, presented: presented)
+        if outcome.hostKeyMismatch {
+            return handleHostKeyChanged(expected: pin, presented: outcome.hostFingerprint ?? "unrecognized certificate")
         }
         switch outcome.response?.status {
         case .approved?:

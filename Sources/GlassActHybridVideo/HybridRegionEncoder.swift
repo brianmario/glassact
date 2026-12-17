@@ -86,6 +86,17 @@ public final class HybridRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
     public static let highLinkTargetPercent = 70
     public static let lowLinkCapBps = 3_500_000
     public static let highLinkCapBps = 10_000_000
+    /// Ultra-thin `< 350 kbps` regime (`~200 kbps` Wi-Fi / shaper): with 12–15 fps
+    /// coalesced motion pacing, aim at 75 % of `vcap` (`~1.1–1.7 KB/frame`), allow
+    /// `maxQindex = 192` without `reducedCeilingOffset` inflation, budget sync
+    /// frames to `≤ 0.8 s`, and engage ½×½ `ReducedFrames` on sync/heavy churn.
+    public static let ultraThinCapBps = 350_000
+    public static let ultraThinRampEndCapBps = 600_000
+    public static let ultraThinTargetPercent = 75
+    public static let ultraThinMaxQindex = 192
+    public static let compactRecoveryMaxQindex = 252
+    public static let ultraThinKeyLinkUS: UInt64 = 800_000
+    public static let compactRecoveryMaxSyncBytes = 20_000
     /// Experiment: libaom's quantizer ceiling (0–63) instead of the frame-QP mapping; nil = the mapping.
     public var quantizerCeiling: Int?
     /// Experiments: the controller's key frame budget, qindex floor and complexity prior (nil: its defaults).
@@ -137,6 +148,7 @@ public final class HybridRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
     private var maxFrameQP = VTHEVCRegionEncoder.defaultMaxFrameQP
     private var smoothMotion = false
     private var preferSharpness = false
+    private var compactSyncRecovery = false
     // `rateLock`: the controller, and the frames' submit times
     private let rateLock = NSLock()
     private var rate = HybridRateController(bitsPerSecond: 8_000_000)
@@ -259,8 +271,11 @@ public final class HybridRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
             reducedAllowed && !chroma444 && !colorMode.is10Bit
             ? rateLock.withLock { (reducedPolicy, effortPolicy) }
             : (nil, nil)
+        let sharpLocked = preferSharpness || maxFrameQP < VTHEVCRegionEncoder.defaultMaxFrameQP
+        let ultraThinBandwidth = !sharpLocked
+            && (compactSyncRecovery || (bitrateCap.map { $0 <= Self.ultraThinCapBps } ?? false))
         var reduceNow = policy != nil && codedWidth != w
-        if let policy, reduceNow, policy.leavesReduced { reduceNow = false }
+        if let policy, reduceNow, !ultraThinBandwidth, policy.leavesReduced { reduceNow = false }
 
         var y: [UInt8] = [], u: [UInt8] = [], v: [UInt8] = []
         var fullPooled: AV1HybridEncoder.PooledPlanes?
@@ -392,15 +407,27 @@ public final class HybridRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
                 pool.put(yBuf: yBuf, uBuf: uBuf, vBuf: vBuf, yLen: yLen, uLen: uLen, vLen: vLen, heldID: fid)
             }
         }
-        // reduced frames: either sustained compute overload at the fastest effort tier
-        // (4× fewer superblocks on slower GPUs, snapping back when motion pauses) or a
-        // soft-video run whose half-size round trip loses less than its coding.
+        // reduced frames: ultra-thin bandwidth / Rung 1 compact sync recovery, sustained
+        // compute overload at the fastest effort tier (4× fewer superblocks on slower GPUs,
+        // snapping back when motion pauses), or a soft-video run whose half-size round trip
+        // loses less than its coding.
+        if policy != nil, !reduceNow, ultraThinBandwidth, w >= 640, h >= 360 {
+            let heavyChurn: Bool = {
+                guard let cur = changes, !cur.isEmpty else { return true }
+                var dirty = 0
+                for b in cur where b != 0 { dirty += 1 }
+                return dirty * 4 >= cur.count
+            }()
+            if compactSyncRecovery || forceSync || heavyChurn || (policy?.run ?? 0) >= 1 {
+                reduceNow = true
+            }
+        }
         if let policy, !reduceNow,
            let effort = effortSnapshot, adaptsEffort,
            policy.entersReducedForCompute(effortTier: effort.tier,
                                           interWorkMS: effort.interWorkMS,
                                           regionWidth: w,
-                                          preferSharpness: preferSharpness || maxFrameQP < VTHEVCRegionEncoder.defaultMaxFrameQP) {
+                                          preferSharpness: sharpLocked) {
             reduceNow = true
         } else if let policy, !reduceNow, policy.wantsMargin {
             // (measured off this queue, every `marginEvery` pictures of a run: the last one's
@@ -486,7 +513,19 @@ public final class HybridRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
             submitted.append(CACurrentMediaTime())
             return adaptsEffort ? effortPolicy.profile : nil
         }
-        let chooser = fixed != nil ? nil : rateChooser(timeUS: timeUS, effort: effort)
+        let recoveringSync = compactSyncRecovery && forceSync
+        if recoveringSync {
+            compactSyncRecovery = false
+            applyRate()
+        }
+        let oneShotKeyCeiling: Int? = ((recoveringSync || ultraThinBandwidth)
+            && !sharpLocked && quantizerCeiling == nil && !smoothMotion)
+            ? Self.compactRecoveryMaxQindex
+            : nil
+        let oneShotMaxKeyBits: Double? = recoveringSync ? Double(Self.compactRecoveryMaxSyncBytes * 8) : nil
+        let chooser = fixed != nil ? nil : rateChooser(timeUS: timeUS, effort: effort,
+                                                       oneShotKeyCeiling: oneShotKeyCeiling,
+                                                       oneShotMaxKeyBits: oneShotMaxKeyBits)
         let callbackQueue = callbackQueue
         shared.control.async { [weak self] in
             guard shared.owner == token else {
@@ -545,6 +584,13 @@ public final class HybridRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
 
     public func setPreferSharpness(_ on: Bool) {
         preferSharpness = on
+        applyRate()
+    }
+
+    public func setCompactSyncRecovery(_ on: Bool) {
+        guard on != compactSyncRecovery else { return }
+        compactSyncRecovery = on
+        applyRate()
     }
 
     /// Three frames may wait on fast Macs (BENCHMARKS "three frames waiting"); drops to 2 or 1
@@ -586,6 +632,12 @@ public final class HybridRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
     /// fast Wi-Fi / LAN isn't capped at 8 Mbit/s = 40 % of the 20 Mbit/s base).
     public static func adaptiveTargetPercent(forCap bitrateCap: Int?) -> Int {
         guard let cap = bitrateCap else { return highLinkTargetPercent }
+        if cap <= ultraThinCapBps { return ultraThinTargetPercent }
+        if cap < ultraThinRampEndCapBps {
+            let span = ultraThinRampEndCapBps - ultraThinCapBps
+            let drop = ultraThinTargetPercent - lowLinkTargetPercent
+            return ultraThinTargetPercent - (cap - ultraThinCapBps) * drop / span
+        }
         if cap <= lowLinkCapBps { return lowLinkTargetPercent }
         if cap >= highLinkCapBps { return highLinkTargetPercent }
         let span = highLinkCapBps - lowLinkCapBps
@@ -620,13 +672,27 @@ public final class HybridRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
     private func applyRate() {
         let reduced = codedWidth != width
         let (bits, key, floor, cap) = (aimedBitrate, keyBudgetUS, minQindex, bitrateCap)
-        let ceiling = max(1, maxQindex - (reduced ? Self.reducedCeilingOffset : 0))
-        let keyLink = keyLinkUS
+        let sharpLocked = preferSharpness || maxFrameQP < VTHEVCRegionEncoder.defaultMaxFrameQP
+        let ultraThin = !sharpLocked && (compactSyncRecovery || (cap.map { $0 <= Self.ultraThinCapBps } ?? false))
+        let baseCeiling = (ultraThin && quantizerCeiling == nil && !smoothMotion)
+            ? max(maxQindex, Self.ultraThinMaxQindex)
+            : maxQindex
+        let reducedOffset: Int = if !reduced {
+            0
+        } else if ultraThin {
+            0
+        } else if let cap, cap < 1_500_000 {
+            max(0, Self.reducedCeilingOffset * (cap - Self.ultraThinCapBps) / (1_500_000 - Self.ultraThinCapBps))
+        } else {
+            Self.reducedCeilingOffset
+        }
+        let ceiling = max(1, baseCeiling - reducedOffset)
+        let effectiveKeyLink = keyLinkUS ?? (ultraThin ? Self.ultraThinKeyLinkUS : 1_000_000)
         let useComplexity = useKeyComplexity
         rateLock.withLock {
             rate.bitsPerSecond = bits
             rate.linkBitsPerSecond = cap
-            if let keyLink { rate.keyLinkUS = keyLink }
+            rate.keyLinkUS = effectiveKeyLink
             rate.useKeyComplexity = useComplexity
             rate.maxQindex = ceiling
             if let key { rate.keyBudgetUS = key }
@@ -635,14 +701,26 @@ public final class HybridRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
     }
 
     /// The controller's decision for a picture captured at `timeUS`, asked on the encoder's begin queue.
-    private func rateChooser(timeUS: UInt64, effort: AV1HybridEncoder.EffortProfile?) -> @Sendable (AV1HybridEncoder.PictureInfo) -> Int {
+    private func rateChooser(timeUS: UInt64, effort: AV1HybridEncoder.EffortProfile?,
+                             oneShotKeyCeiling: Int? = nil,
+                             oneShotMaxKeyBits: Double? = nil) -> @Sendable (AV1HybridEncoder.PictureInfo) -> Int {
         { [weak self] (info: AV1HybridEncoder.PictureInfo) -> Int in
             guard let self else { return HybridRateController.referenceQindex }
             return self.rateLock.withLock {
                 self.rate.keyQindexDelta = effort?.key?.qindexDelta ?? -16
                 self.rate.fastQindexDelta = effort?.inter?.qindexDelta ?? 7
-                return self.rate.decide(key: info.key, coded: info.coded, fast: info.fast, timeUS: timeUS,
-                                        complexity: info.keyComplexity)
+                let savedMaxQ = self.rate.maxQindex
+                if info.key {
+                    if let kc = oneShotKeyCeiling { self.rate.maxQindex = max(self.rate.maxQindex, kc) }
+                    if let kb = oneShotMaxKeyBits { self.rate.maxKeyTargetBits = kb }
+                }
+                let q = self.rate.decide(key: info.key, coded: info.coded, fast: info.fast, timeUS: timeUS,
+                                         complexity: info.keyComplexity)
+                if info.key {
+                    self.rate.maxQindex = savedMaxQ
+                    self.rate.maxKeyTargetBits = nil
+                }
+                return q
             }
         }
     }

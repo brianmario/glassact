@@ -172,6 +172,8 @@ public final class ViewerSession: @unchecked Sendable {
     private var stopped = false
     private var failureReported = false
     private var everReady = false
+    private var connectTimedOut = false
+    private var alreadyApproved = false
     /// Signalled when the transport reaches its terminal state.
     private let closed = DispatchSemaphore(value: 0)
 
@@ -377,6 +379,7 @@ public final class ViewerSession: @unchecked Sendable {
             case .ok:
                 break
             case .connectTimedOut:
+                self.connectTimedOut = true
                 self.onStatus("connect timed out — retrying")
                 self.transport.cancel()
             case .hostUnresponsive:
@@ -412,7 +415,8 @@ public final class ViewerSession: @unchecked Sendable {
                 stopped: stopped, everReady: everReady,
                 pinnedHostFingerprint: pinnedHostFingerprint,
                 observedHostFingerprint: observedHostFingerprint,
-                failReason: transportFailReason(), verificationCode: verificationCode()) {
+                failReason: transportFailReason(), verificationCode: verificationCode(),
+                connectTimedOut: connectTimedOut, alreadyApproved: alreadyApproved) {
             case .stopped:
                 break
             case let .hostKeyChanged(expected, presented):
@@ -470,6 +474,32 @@ public final class ViewerSession: @unchecked Sendable {
     public func setRequestedGeometry(mode: UInt8, widthPoints: Int, heightPoints: Int, scale: Int) {
         queue.async { [weak self] in
             self?.engine.requestedGeometry = (mode, widthPoints, heightPoints, scale)
+        }
+    }
+
+    /// Lazy handshake geometry resolver invoked on `queue` when a non-`geometryFinal` `HELLO`
+    /// arrives, receiving `transport.observedHostFingerprint`.
+    public func setRequestedGeometryResolver(
+        _ resolver: (@Sendable (_ observedHostFingerprint: String?) -> (mode: UInt8, widthPoints: Int, heightPoints: Int, scale: Int)?)?
+    ) {
+        queue.async { [weak self] in
+            guard let self else { return }
+            if let resolver {
+                let transport = self.transport
+                self.engine.resolveRequestedGeometry = { [weak transport] in
+                    resolver(transport?.observedHostFingerprint)
+                }
+            } else {
+                self.engine.resolveRequestedGeometry = nil
+            }
+        }
+    }
+
+    /// Marks whether the host has already confirmed this viewer's identity is approved,
+    /// suppressing misleading `"new viewer? Allow it on the host..."` hints on redial timeouts.
+    public func setViewerAlreadyApproved(_ approved: Bool) {
+        queue.async { [weak self] in
+            self?.alreadyApproved = approved
         }
     }
 

@@ -65,6 +65,8 @@ public final class InProcTransport: GlassActTransport, @unchecked Sendable {
     /// `advance` is synchronous and nothing ever sits queued; with one, the
     /// host's video waits for room in the bottleneck (`InProcLink.Bottleneck`).
     public var videoBacklogBytes: Int { isA ? link?.videoSendBufferBytes ?? 0 : 0 }
+    public var videoInFlightBytes: Int { isA ? link?.hostVideoInFlightBytes() ?? 0 : 0 }
+    public var canAbortVideoStream: Bool { isA && !mediaRevoked && link?.canAbortHostVideo ?? false }
     public var onControl: (Data) -> Void = { _ in }
     public var onDatagram: (Data) -> Void = { _ in }
     public var onVideo: (Data) -> Void = { _ in }
@@ -146,6 +148,11 @@ public final class InProcTransport: GlassActTransport, @unchecked Sendable {
         link?.enqueueVideo(fromA: isA, data)
     }
 
+    public func abortVideoStream() {
+        guard isA, !mediaRevoked else { return }
+        link?.abortHostVideo()
+    }
+
     /// Pacing is modeled only when the link has a bottleneck (host → viewer),
     /// so every other test gets instant, unpaced datagrams.
     public var pacesDatagrams: Bool { isA && link?.bottleneck != nil }
@@ -166,7 +173,7 @@ public final class InProcLink: @unchecked Sendable {
     /// Viewer side by convention.
     public let b: InProcTransport
 
-    enum Channel { case control, controlClose, datagram, video }
+    enum Channel { case control, controlClose, datagram, video, videoReset }
 
     private struct Event {
         var deliverUS: UInt64
@@ -208,6 +215,7 @@ public final class InProcLink: @unchecked Sendable {
         pending.removeAll()
         videoSendQueue.removeAll()
         videoSendBufferBytes = 0
+        videoInFlightSegments.removeAll()
         a.emit(.failed)
         b.emit(.failed)
     }
@@ -218,6 +226,7 @@ public final class InProcLink: @unchecked Sendable {
         pending.removeAll()
         videoSendQueue.removeAll()
         videoSendBufferBytes = 0
+        videoInFlightSegments.removeAll()
         (cancelledByA ? a : b).emit(.cancelled)
         (cancelledByA ? b : a).emit(.failed)
     }
@@ -235,6 +244,7 @@ public final class InProcLink: @unchecked Sendable {
         let lost = before - pending.count + videoSendQueue.count
         videoSendQueue.removeAll()
         videoSendBufferBytes = 0
+        videoInFlightSegments.removeAll()
         return lost
     }
 
@@ -274,10 +284,17 @@ public final class InProcLink: @unchecked Sendable {
     public private(set) var bottleneckDroppedDatagrams = 0
     private var paceTATUS: UInt64 = 0 // GCRA theoretical arrival time
     private var bottleneckFreeUS: UInt64 = 0
+    private var nonVideoBottleneckFreeUS: UInt64 = 0
     /// Host video waiting for room in the bottleneck, oldest first, with
     /// the bytes of each not yet admitted.
     private var videoSendQueue: [(data: Data, unadmitted: Int)] = []
     private(set) var videoSendBufferBytes = 0
+    /// Video chunks admitted into the bottleneck or wire awaiting simulated peer ACK.
+    private var videoInFlightSegments: [(bytes: Int, ackUS: UInt64)] = []
+    /// Optional cap on host-initiated `abortVideoStream()` calls (models legacy stream-credit limits in tests).
+    public var maxVideoAborts: Int = .max
+    public private(set) var videoAborts = 0
+    var canAbortHostVideo: Bool { !severed && videoAborts < maxVideoAborts }
     private var nextVideoAdmitUS: UInt64 = 0
     /// Video enters the bottleneck a packet at a time.
     static let videoPacketBytes = 1200
@@ -376,7 +393,11 @@ public final class InProcLink: @unchecked Sendable {
         guard !blocked(fromA: fromA) else { return }
         let latency = (faults.latencyMinUS + faults.latencyMaxUS) / 2
         var departUS = nowUS
-        if fromA, let bottleneck { departUS = bottleneckAdmit(data.count, bottleneck) }
+        if fromA, let bottleneck {
+            departUS = bottleneckAdmit(data.count, bottleneck)
+            let durUS = UInt64(data.count) * 1_000_000 / UInt64(max(1, bottleneck.bytesPerSecond))
+            nonVideoBottleneckFreeUS = max(nowUS, nonVideoBottleneckFreeUS) &+ durUS
+        }
         var deliver = departUS &+ latency
         if fromA {
             deliver = max(powerSaveDeliver(deliver), lastControlDeliverToB)
@@ -431,12 +452,66 @@ public final class InProcLink: @unchecked Sendable {
             deliver = max(powerSaveDeliver(deliver), lastVideoDeliverToB)
             lastVideoDeliverToB = deliver
             notePowerSaveRTT(deliverUS: deliver)
+            pruneAckedVideoSegments()
+            videoInFlightSegments.append((bytes: data.count, ackUS: deliver &+ latency))
         } else {
             deliver = max(deliver, lastVideoDeliverToA)
             lastVideoDeliverToA = deliver
         }
         seqNo &+= 1
         pending.append(Event(deliverUS: deliver, seq: seqNo, channel: .video, toA: !fromA, data: data))
+    }
+
+    private func pruneAckedVideoSegments() {
+        if !videoInFlightSegments.isEmpty {
+            videoInFlightSegments.removeAll { $0.ackUS <= nowUS }
+        }
+    }
+
+    func hostVideoInFlightBytes() -> Int {
+        pruneAckedVideoSegments()
+        var total = videoSendBufferBytes
+        for seg in videoInFlightSegments where seg.ackUS > nowUS {
+            total += seg.bytes
+        }
+        return total
+    }
+
+    /// Simulates `QUICTransport.abortVideoStream()` (`RESET_STREAM` error `1`):
+    /// truncates unsent bytes in `videoSendQueue` (and any un-departed stream tail
+    /// past `DeliveryRate`'s ~`2 × BDP` congestion window), clears unacked stream
+    /// accounting, discards undelivered frames of the old stream, and delivers
+    /// `b.onVideoReset()` ahead of any replacement `'V'` stream.
+    func abortHostVideo() {
+        guard canAbortHostVideo else { return }
+        videoAborts += 1
+        let hadStream = !videoSendQueue.isEmpty
+            || !videoInFlightSegments.isEmpty
+            || pending.contains { $0.channel == .video && !$0.toA }
+            || lastVideoDeliverToB > 0
+        videoSendQueue.removeAll()
+        videoSendBufferBytes = 0
+        videoInFlightSegments.removeAll()
+        pending.removeAll { $0.channel == .video && !$0.toA }
+        if let b = bottleneck {
+            let baseRTTUS = max(1, faults.latencyMinUS &+ faults.latencyMaxUS)
+            let cwndBytes = max(2 * Self.videoPacketBytes,
+                                Int(UInt64(b.bytesPerSecond) &* 2 &* baseRTTUS / 1_000_000))
+            let cwndUS = UInt64(cwndBytes) * 1_000_000 / UInt64(max(1, b.bytesPerSecond))
+            let nonVideoRemainingUS = nonVideoBottleneckFreeUS > nowUS ? nonVideoBottleneckFreeUS - nowUS : 0
+            bottleneckFreeUS = min(bottleneckFreeUS, nowUS &+ nonVideoRemainingUS &+ cwndUS)
+        }
+        guard hadStream, !blocked(fromA: true) else { return }
+        let latency = (faults.latencyMinUS + faults.latencyMaxUS) / 2
+        let resetWireUS: UInt64 = if let b = bottleneck {
+            min(bottleneckFreeUS, nowUS &+ UInt64(40 * 1_000_000 / max(1, b.bytesPerSecond)))
+        } else {
+            nowUS
+        }
+        let deliver = powerSaveDeliver(max(nowUS, resetWireUS) &+ latency)
+        lastVideoDeliverToB = deliver
+        seqNo &+= 1
+        pending.append(Event(deliverUS: deliver, seq: seqNo, channel: .videoReset, toA: false, data: Data()))
     }
 
     /// Bytes the bottleneck holds at `t`.
@@ -466,6 +541,7 @@ public final class InProcLink: @unchecked Sendable {
             for queued in videoSendQueue {
                 let deliver = max(powerSaveDeliver(nowUS &+ latency), lastVideoDeliverToB)
                 lastVideoDeliverToB = deliver
+                videoInFlightSegments.append((bytes: queued.unadmitted, ackUS: deliver &+ latency))
                 seqNo &+= 1
                 pending.append(Event(deliverUS: deliver, seq: seqNo, channel: .video, toA: false, data: queued.data))
             }
@@ -473,6 +549,7 @@ public final class InProcLink: @unchecked Sendable {
             videoSendBufferBytes = 0
             return
         }
+        pruneAckedVideoSegments()
         while !videoSendQueue.isEmpty {
             let room = b.bufferBytes - bottleneckBacklogBytes(at: nowUS, b)
             let need = min(Self.videoPacketBytes, videoSendQueue[0].unadmitted)
@@ -481,8 +558,17 @@ public final class InProcLink: @unchecked Sendable {
                 nextVideoAdmitUS = nowUS &+ max(1, waitUS)
                 return
             }
+            let startFreeUS = max(nowUS, bottleneckFreeUS)
             let take = min(room, videoSendQueue[0].unadmitted)
             let departUS = bottleneckAdmit(take, b)
+            var segOffset = 0
+            while segOffset < take {
+                let segBytes = min(Self.videoPacketBytes, take - segOffset)
+                segOffset += segBytes
+                let segDepartUS = startFreeUS &+ UInt64(segOffset) * 1_000_000 / UInt64(b.bytesPerSecond)
+                let approxDeliver = powerSaves ? max(stationWakeUS, segDepartUS &+ latency) : (segDepartUS &+ latency)
+                videoInFlightSegments.append((bytes: segBytes, ackUS: approxDeliver &+ latency))
+            }
             videoSendQueue[0].unadmitted -= take
             videoSendBufferBytes -= take
             if videoSendQueue[0].unadmitted == 0 {
@@ -516,6 +602,8 @@ public final class InProcLink: @unchecked Sendable {
             bottleneckFreeUS = max(sendUS, bottleneckFreeUS)
                 &+ UInt64(data.count) * 1_000_000 / UInt64(bottleneck.bytesPerSecond)
             departUS = bottleneckFreeUS
+            let durUS = UInt64(data.count) * 1_000_000 / UInt64(max(1, bottleneck.bytesPerSecond))
+            nonVideoBottleneckFreeUS = max(sendUS, nonVideoBottleneckFreeUS) &+ durUS
         }
         if faults.dropPermille > 0 && rng.permille() < faults.dropPermille {
             droppedDatagrams += 1
@@ -585,6 +673,8 @@ public final class InProcLink: @unchecked Sendable {
                     sever(cancelledByA: !event.toA)
                 case .video:
                     target.onVideo(event.data)
+                case .videoReset:
+                    target.onVideoReset()
                 case .datagram:
                     deliveredDatagrams += 1
                     target.onDatagram(event.data)

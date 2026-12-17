@@ -37,31 +37,41 @@ public final class HostNetworkService: @unchecked Sendable {
             self.transport = transport
         }
 
-        func snapshotStatsWithBacklog() -> (stats: HostXPCWire.TransportStats, videoBacklog: Int, dgramBacklog: Int) {
+        func snapshotStatsWithBacklog() -> (
+            stats: HostXPCWire.TransportStats,
+            videoBacklog: Int,
+            videoInFlight: Int,
+            dgramBacklog: Int
+        ) {
             let vBacklog = max(0, transport.videoBacklogBytes)
+            let vInFlight = max(0, transport.videoInFlightBytes)
             let dBacklog = max(0, transport.queuedDatagramBytes)
             let rtt = transport.transportRTT
             let stats = HostXPCWire.TransportStats(
                 videoDrainedBytes: UInt64(max(0, transport.videoDrainedBytes)),
+                videoAckedBytes: UInt64(max(0, transport.videoAckedBytes)),
                 dgramDrainedBytes: UInt64(max(0, transport.datagramDrainedBytes)),
                 maxDatagramSize: transport.maxDatagramSize,
+                canAbortVideo: transport.canAbortVideoStream,
                 hasRTT: rtt != nil,
                 rttSmoothedUS: rtt?.smoothedUS ?? 0,
                 rttMinUS: rtt?.minUS ?? 0
             )
-            return (stats, vBacklog, dBacklog)
+            return (stats, vBacklog, vInFlight, dBacklog)
         }
 
         /// Event-driven, coalesced stats push on `quicQueue` (zero timers, zero idle IPC).
         func pushStatsIfNeeded(peer: xpc_connection_t) {
-            let (stats, vBacklog, dBacklog) = snapshotStatsWithBacklog()
+            let (stats, vBacklog, vInFlight, dBacklog) = snapshotStatsWithBacklog()
             guard stats != lastPushedStats else { return }
             let nowUS = MonotonicClock.nowUS
             let drainedJump = (stats.videoDrainedBytes &- lastPushedStats.videoDrainedBytes)
+                &+ (stats.videoAckedBytes &- lastPushedStats.videoAckedBytes)
                 &+ (stats.dgramDrainedBytes &- lastPushedStats.dgramDrainedBytes)
-            let drainedToZero = vBacklog == 0 && dBacklog == 0
+            let drainedToZero = (vBacklog == 0 && dBacklog == 0) || vInFlight == 0
             let gainedRTT = !lastPushedStats.hasRTT && stats.hasRTT
-            guard drainedToZero || gainedRTT || drainedJump >= 65_536 || nowUS &- lastStatsPushUS >= 1_000 else {
+            let abortChanged = stats.canAbortVideo != lastPushedStats.canAbortVideo
+            guard drainedToZero || gainedRTT || abortChanged || drainedJump >= 8_192 || nowUS &- lastStatsPushUS >= 1_000 else {
                 return
             }
             lastPushedStats = stats
@@ -218,6 +228,11 @@ public final class HostNetworkService: @unchecked Sendable {
             let sid = xpc_dictionary_get_uint64(event, "sid")
             if let slot = sessions[sid], let data = HostXPCWire.getData(event, "data") {
                 slot.transport.sendVideo(data)
+            }
+        case .abortVideo:
+            let sid = xpc_dictionary_get_uint64(event, "sid")
+            if let slot = sessions[sid] {
+                slot.transport.abortVideoStream()
             }
         case .setPaceRate:
             let sid = xpc_dictionary_get_uint64(event, "sid")

@@ -126,6 +126,8 @@ public struct HybridRateController: Sendable {
     /// no more than `keyLinkUS` of it, so that its burst doesn't fill a thin link's buffer.
     public var linkBitsPerSecond: Int?
     public var keyLinkUS: UInt64 = 1_000_000
+    /// Optional hard cap on a key frame's target bit budget (e.g. Rung 1 compact sync recovery).
+    public var maxKeyTargetBits: Double?
     /// Maximum inter-frame interval folded into `intervalUS` (100 ms = 10 fps): pauses and
     /// send-gate skip stretches still drain `debtBits` over the full `dtUS`, but never inflate a
     /// single inter frame's share into a multi-hundred-KB super-frame.
@@ -198,7 +200,8 @@ public struct HybridRateController: Sendable {
         if isKey {
             var budget = rate * Double(keyBudgetUS) / 1e6
             if let link = linkBitsPerSecond { budget = min(budget, Double(link) * Double(keyLinkUS) / 1e6) }
-            let target = max(share, budget - max(0, debtBits - rate * Double(targetDebtUS) / 1e6))
+            if let capBits = maxKeyTargetBits { budget = min(budget, capBits) }
+            let target = max(min(share, budget), budget - max(0, debtBits - rate * Double(targetDebtUS) / 1e6))
             let baseLog = (useKeyComplexity ? complexity : nil).map { keyComplexityBaseLogBits(complexity: $0) }
             let keyModel = baseLog.map {
                 Model(logBitsPerSuperblock: $0 + keyComplexityOffset, slope: key.slope, overheadBits: key.overheadBits)

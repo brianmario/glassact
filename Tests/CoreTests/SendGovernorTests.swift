@@ -270,7 +270,7 @@ import Testing
             sample(&g, queueUS: 500_000, at: t)
             g.adapt(nowUS: t, ceiling: G.maxAutoRate)
         }
-        #expect(g.autoRate == G.minAutoRate, "down to the 256 kbps floor, no lower")
+        #expect(g.autoRate == G.minAutoRate, "down to the 64 kbps floor, no lower")
     }
 
     /// Once a deep queue outlasts the timeout, every batch "times out":

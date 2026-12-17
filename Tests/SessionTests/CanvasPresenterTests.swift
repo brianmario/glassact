@@ -645,5 +645,113 @@ struct CanvasPresenterTests {
         session.stop()
         _ = session.waitUntilClosed(timeout: 2.0)
     }
+
+    @MainActor
+    @Test("ViewerController resolves remembered geometry lazily from observedHostFingerprint and runs telemetry probe in .eventTracking")
+    func lazyGeometryResolverAndCommonModeTelemetryTimers() async throws {
+        let hostQueue = DispatchQueue(label: "test.lazygeo.host")
+        let viewerQueue = DispatchQueue(label: "test.lazygeo.viewer")
+        let hostEndpoint = PipeEndpoint(deliveryQueue: hostQueue)
+        let viewerEndpoint = PipeEndpoint(deliveryQueue: viewerQueue)
+        hostEndpoint.peer = viewerEndpoint
+        viewerEndpoint.peer = hostEndpoint
+
+        let observedFP = String(repeating: "c3", count: 32)
+        viewerEndpoint.observedHostFingerprint = observedFP
+
+        let defaultsSuite = "glassact.test.windowSizes.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: defaultsSuite)!
+        defer { defaults.removePersistentDomain(forName: defaultsSuite) }
+
+        let store = SessionWindowSizeStore(defaults: defaults, key: "sizes")
+        store.save(CGSize(width: 1120, height: 700), fingerprint: observedFP, addressKey: nil, mode: .scale)
+        let snapshot = store.snapshot()
+
+        // Unpinned dial to a new IP address (`pinnedHostFingerprint: ""`), so only TLS-observed fingerprint matches.
+        let controller = ViewerController(
+            transport: viewerEndpoint, queue: viewerQueue, deliversOnQueue: true,
+            target: "10.0.0.99:4433", pinnedHostFingerprint: "", video: false
+        )
+        let resolvedLock = Mutex<(UInt8, Int, Int, Int)?>(nil)
+        controller.setRequestedGeometry(mode: GeometryMode.scale, widthPoints: 1440, heightPoints: 900, scale: 2)
+        controller.setRequestedGeometryResolver { fp in
+            guard let fp,
+                  let remembered = snapshot.size(fingerprint: fp, addressKey: "10.0.0.99:4433", mode: .scale)
+            else { return nil }
+            let out = (GeometryMode.scale, Int(remembered.width), Int(remembered.height), 2)
+            resolvedLock.withLock { $0 = out }
+            return out
+        }
+
+        let resizeRequested = Mutex<(Int, Int, Int, Int)?>(nil)
+        let host = HostEngine(width: 2560, height: 1440, transport: hostEndpoint)
+        host.onResizeRequested = { m, w, h, s in resizeRequested.withLock { $0 = (m, w, h, s) } }
+        hostEndpoint.onControl = { [weak host] data in
+            host?.handleControl(data, nowUS: MonotonicClock.nowUS)
+        }
+
+        controller.start()
+        #expect(controller.stallProbeTimerForTesting?.isValid == true)
+        #expect(controller.telemetryTimerForTesting?.isValid == true)
+
+        hostQueue.async { host.start(nowUS: MonotonicClock.nowUS) }
+        let gotRememberedResize = await waitUntil(2.0) {
+            resizeRequested.withLock { $0 != nil }
+        }
+        #expect(gotRememberedResize)
+        let req = resizeRequested.withLock { $0 }
+        #expect(req?.0 == Int(GeometryMode.scale) && req?.1 == 1120 && req?.2 == 700 && req?.3 == 2)
+        #expect(resolvedLock.withLock { $0 != nil })
+
+        // Verify both timers are live, then tear down cleanly.
+        controller.stop()
+        #expect(controller.stallProbeTimerForTesting == nil)
+        #expect(controller.telemetryTimerForTesting == nil)
+        _ = controller.session.waitUntilClosed(timeout: 2.0)
+    }
+
+    @MainActor
+    @Test("ViewerController stallProbe and telemetryTimer fire in RunLoop.Mode.eventTracking (.common)")
+    func telemetryStallProbeFiresDuringEventTrackingRunLoopMode() throws {
+        let viewerQueue = DispatchQueue(label: "test.eventtracking.viewer")
+        let viewerEndpoint = PipeEndpoint(deliveryQueue: viewerQueue)
+        let controller = ViewerController(
+            transport: viewerEndpoint, queue: viewerQueue, deliversOnQueue: true,
+            target: "127.0.0.1:4433", pinnedHostFingerprint: "", video: false
+        )
+        controller.start()
+        let probe = try #require(controller.stallProbeTimerForTesting)
+        let telemetry = try #require(controller.telemetryTimerForTesting)
+        #expect(probe.isValid)
+        #expect(telemetry.isValid)
+
+        let cfLoop = RunLoop.main.getCFRunLoop()
+        let trackingCFMode = CFRunLoopMode(RunLoop.Mode.eventTracking.rawValue as CFString)
+        #expect(CFRunLoopContainsTimer(cfLoop, probe as CFRunLoopTimer, .commonModes))
+        #expect(CFRunLoopContainsTimer(cfLoop, probe as CFRunLoopTimer, trackingCFMode))
+        #expect(CFRunLoopContainsTimer(cfLoop, telemetry as CFRunLoopTimer, .commonModes))
+        #expect(CFRunLoopContainsTimer(cfLoop, telemetry as CFRunLoopTimer, trackingCFMode))
+
+        // Pump RunLoop.main exclusively in `.eventTracking` mode (never `.default`) and verify
+        // `stallProbe` actually fires multiple times while tracking, without asserting wall-clock
+        // lateness thresholds that can flake on contended virtualized CI runners.
+        var lastFire = controller.telemetryLastStallFireForTesting
+        var trackingFires = 0
+        let deadline = Date().addingTimeInterval(2.0)
+        while Date() < deadline && trackingFires < 2 {
+            _ = RunLoop.main.run(mode: .eventTracking, before: Date().addingTimeInterval(0.02))
+            let current = controller.telemetryLastStallFireForTesting
+            if current > lastFire {
+                trackingFires += 1
+                lastFire = current
+            }
+        }
+        #expect(trackingFires >= 2, "stallProbe must fire repeatedly while RunLoop.main is in .eventTracking")
+
+        controller.stop()
+        #expect(controller.stallProbeTimerForTesting == nil)
+        #expect(controller.telemetryTimerForTesting == nil)
+        _ = controller.session.waitUntilClosed(timeout: 2.0)
+    }
     #endif
 }

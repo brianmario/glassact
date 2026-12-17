@@ -378,6 +378,9 @@ public final class SessionWindowSizeStore {
 
     public var entries: [SessionWindowSizes.Entry] { ledger.entries }
 
+    /// Thread-safe value snapshot of the remembered window sizes for lazy handshake resolution.
+    public func snapshot() -> SessionWindowSizes { ledger }
+
     public func size(fingerprint: String?, addressKey: String?, mode: SessionWindowMode) -> CGSize? {
         ledger.size(fingerprint: fingerprint, addressKey: addressKey, mode: mode)
     }

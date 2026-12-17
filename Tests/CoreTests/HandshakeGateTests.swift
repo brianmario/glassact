@@ -117,4 +117,45 @@ import GlassActWire
         sendAll(rebuilt, nowUS: 500)
         #expect(calls.inputs == [2, 3, 5, 6] && calls.clipboard == 1)
     }
+
+    /// Lazy handshake geometry resolution: when the Viewer learns the host's key during TLS
+    /// and resolves a remembered `Scale Down` size on the initial `HELLO`, `HELLO_OK` requests
+    /// that size immediately (holding all host pixel data until `reofferHelloFinal`).
+    @Test func lazyRequestedGeometryResolverAppliesInInitialHelloOKOnly() {
+        let hostOut = CaptureTransport()
+        let viewerOut = CaptureTransport()
+        let host = HostEngine(width: 256, height: 192, transport: hostOut)
+        let viewer = ViewerEngine(transport: viewerOut)
+
+        var resolverCalls = 0
+        viewer.resolveRequestedGeometry = {
+            resolverCalls += 1
+            return (mode: GeometryMode.scale, widthPoints: 128, heightPoints: 96, scale: 1)
+        }
+        var resizeReq: (mode: Int, w: Int, h: Int, s: Int)?
+        host.onResizeRequested = { mode, w, h, s in resizeReq = (mode, w, h, s) }
+
+        host.start(nowUS: 0)
+        #expect(hostOut.sentControl.count == 1)
+        viewer.handleControl(hostOut.sentControl[0], nowUS: 100)
+        #expect(resolverCalls == 1)
+        #expect(viewer.state == .awaitingHello, "viewer stays unconfigured while waiting for geometryFinal HELLO")
+        #expect(viewerOut.sentControl.count == 1)
+
+        // Host receives HELLO_OK carrying the resolved Scale Down size and holds pixel frames.
+        host.handleControl(viewerOut.sentControl[0], nowUS: 200)
+        #expect(resizeReq?.mode == Int(GeometryMode.scale))
+        #expect(resizeReq?.w == 128 && resizeReq?.h == 96 && resizeReq?.s == 1)
+        #expect(host.state != .running, "host holds pixels until geometryFinal HELLO completes")
+
+        // Host re-offers geometryFinal HELLO; resolver must NOT fire again, and session enters `.running`.
+        let resizedHostOut = CaptureTransport()
+        let resizedHost = HostEngine(width: 128, height: 96, transport: resizedHostOut)
+        resizedHost.extraHelloCaps |= WireCaps.geometryFinal
+        resizedHost.start(nowUS: 300)
+        viewer.handleControl(resizedHostOut.sentControl[0], nowUS: 400)
+        #expect(resolverCalls == 1, "geometryFinal HELLO accepts the finalized geometry without re-resolving")
+        #expect(viewer.state == .running)
+        #expect(viewer.grid?.width == 128 && viewer.grid?.height == 96)
+    }
 }

@@ -143,6 +143,8 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
     private let pendingAudio = DispatchSemaphore(value: 8)
     private let pendingVideoBytesAtomic = Atomic<Int>(0)
     private let streamUnsentVideoAtomic = Atomic<Int>(0)
+    private let streamUnackedVideoAtomic = Atomic<Int>(0)
+    private let canAbortVideoAtomic = Atomic<Bool>(true)
 
     // Legacy datagram tunnel (`glassact` fallback only; nil when `oneConnection == true`).
     private var datagramConn: RustQUICConnection?
@@ -160,14 +162,17 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
     private let dgramDrainedBytesAtomic = Atomic<Int>(0)
     private var videoProcessedBytes = 0
     private let videoDrainedBytesAtomic = Atomic<Int>(0)
+    private let videoAckedBytesAtomic = Atomic<Int>(0)
 
     public var queuedDatagramBytes: Int {
         max(0, pendingDatagramBytesAtomic.load(ordering: .relaxed)
             + queuedDatagramBytesAtomic.load(ordering: .relaxed))
     }
 
-    /// Monotonic count of video bytes accepted and drained onto the wire (or discarded on close/revoke).
+    /// Monotonic count of video bytes accepted and drained onto the wire (or discarded on close/revoke/abort).
     var videoDrainedBytes: Int { videoDrainedBytesAtomic.load(ordering: .relaxed) }
+    /// Monotonic count of video bytes acknowledged by the peer (or discarded on close/revoke/abort).
+    var videoAckedBytes: Int { videoAckedBytesAtomic.load(ordering: .relaxed) }
     /// Monotonic count of datagram bytes sent onto the wire (or discarded on overflow/close/revoke).
     var datagramDrainedBytes: Int { dgramDrainedBytesAtomic.load(ordering: .relaxed) }
 
@@ -397,6 +402,32 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
             + streamUnsentVideoAtomic.load(ordering: .relaxed))
     }
 
+    public var videoInFlightBytes: Int {
+        max(0, pendingVideoBytesAtomic.load(ordering: .relaxed)
+            + streamUnackedVideoAtomic.load(ordering: .relaxed))
+    }
+
+    public var canAbortVideoStream: Bool {
+        canAbortVideoAtomic.load(ordering: .relaxed)
+    }
+
+    public func abortVideoStream() {
+        queue.async { [self] in
+            guard !finished, !mediaRevoked, role == .host, let conn = controlConn else { return }
+            if let vidID = videoStreamID {
+                videoStreamID = nil
+                streamUnsentVideoAtomic.store(0, ordering: .relaxed)
+                streamUnackedVideoAtomic.store(0, ordering: .relaxed)
+                conn.resetStream(vidID, error: 1)
+                conn.flush()
+            }
+            videoDrainedBytesAtomic.store(videoProcessedBytes, ordering: .relaxed)
+            videoAckedBytesAtomic.store(videoProcessedBytes, ordering: .relaxed)
+            canAbortVideoAtomic.store(conn.videoAbortCredits > 0, ordering: .relaxed)
+            onStatsActivity?()
+        }
+    }
+
     /// Stops accepting or pacing new media (datagrams and video), drops queued
     /// datagrams, and resets the video stream while leaving the control stream
     /// open so a final close notice can drain before `cancel()`.
@@ -423,7 +454,9 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
             if role == .host, let conn = controlConn, let vidID = videoStreamID {
                 videoStreamID = nil
                 streamUnsentVideoAtomic.store(0, ordering: .relaxed)
+                streamUnackedVideoAtomic.store(0, ordering: .relaxed)
                 videoDrainedBytesAtomic.store(videoProcessedBytes, ordering: .relaxed)
+                videoAckedBytesAtomic.store(videoProcessedBytes, ordering: .relaxed)
                 conn.resetStream(vidID, error: 1)
                 conn.flush()
             }
@@ -438,6 +471,7 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
             guard !finished, !mediaRevoked, role == .host, let conn = controlConn else {
                 pendingVideoBytesAtomic.subtract(data.count, ordering: .relaxed)
                 videoDrainedBytesAtomic.store(videoProcessedBytes, ordering: .relaxed)
+                videoAckedBytesAtomic.store(videoProcessedBytes, ordering: .relaxed)
                 onStatsActivity?()
                 return
             }
@@ -447,27 +481,36 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
                 guard let vidID = conn.openStream(bidi: true, controlPriority: false) else {
                     pendingVideoBytesAtomic.subtract(data.count, ordering: .relaxed)
                     videoDrainedBytesAtomic.store(videoProcessedBytes, ordering: .relaxed)
+                    videoAckedBytesAtomic.store(videoProcessedBytes, ordering: .relaxed)
+                    canAbortVideoAtomic.store(false, ordering: .relaxed)
                     quicDebug("host: video stream open failed")
                     onStatsActivity?()
                     return
                 }
                 videoStreamID = vidID
+                canAbortVideoAtomic.store(conn.videoAbortCredits > 0, ordering: .relaxed)
                 conn.writeStream(vidID, data: Data([Self.videoPreamble]))
             }
             if let vidID = videoStreamID {
                 conn.writeStream(vidID, data: data)
                 conn.flush()
-                // Update unsent BEFORE clearing pending so a concurrent reader never
-                // sees a transient zero dip when bytes remain queued behind cwnd.
+                // Update unsent/unacked BEFORE clearing pending so a concurrent reader never
+                // sees a transient zero dip when bytes remain queued or in flight.
                 let unsent = Int(conn.streamUnsent(vidID))
+                let unacked = Int(conn.streamUnacked(vidID))
                 streamUnsentVideoAtomic.store(unsent, ordering: .relaxed)
+                streamUnackedVideoAtomic.store(unacked, ordering: .relaxed)
                 let drained = max(videoDrainedBytesAtomic.load(ordering: .relaxed), max(0, videoProcessedBytes - unsent))
+                let acked = max(videoAckedBytesAtomic.load(ordering: .relaxed), max(0, videoProcessedBytes - unacked))
                 videoDrainedBytesAtomic.store(drained, ordering: .relaxed)
+                videoAckedBytesAtomic.store(acked, ordering: .relaxed)
+                canAbortVideoAtomic.store(conn.videoAbortCredits > 0, ordering: .relaxed)
                 pendingVideoBytesAtomic.subtract(data.count, ordering: .relaxed)
                 onStatsActivity?()
             } else {
                 pendingVideoBytesAtomic.subtract(data.count, ordering: .relaxed)
                 videoDrainedBytesAtomic.store(videoProcessedBytes, ordering: .relaxed)
+                videoAckedBytesAtomic.store(videoProcessedBytes, ordering: .relaxed)
                 onStatsActivity?()
             }
         }
@@ -485,6 +528,9 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
             guard !finished, let conn = controlConn, let vidID = videoStreamID else { return }
             videoStreamID = nil
             streamUnsentVideoAtomic.store(0, ordering: .relaxed)
+            streamUnackedVideoAtomic.store(0, ordering: .relaxed)
+            videoDrainedBytesAtomic.store(videoProcessedBytes, ordering: .relaxed)
+            videoAckedBytesAtomic.store(videoProcessedBytes, ordering: .relaxed)
             conn.resetStream(vidID, error: 1)
             conn.flush()
             onVideoReset()
@@ -989,11 +1035,18 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
             rttSmoothedUS.store(rtt.smoothedUS, ordering: .relaxed)
             rttMinUS.store(rtt.minUS, ordering: .relaxed)
         }
+        if role == .host {
+            canAbortVideoAtomic.store(conn.videoAbortCredits > 0, ordering: .relaxed)
+        }
         if let vidID = videoStreamID {
             let unsent = Int(conn.streamUnsent(vidID))
+            let unacked = Int(conn.streamUnacked(vidID))
             streamUnsentVideoAtomic.store(unsent, ordering: .relaxed)
+            streamUnackedVideoAtomic.store(unacked, ordering: .relaxed)
             let drained = max(videoDrainedBytesAtomic.load(ordering: .relaxed), max(0, videoProcessedBytes - unsent))
+            let acked = max(videoAckedBytesAtomic.load(ordering: .relaxed), max(0, videoProcessedBytes - unacked))
             videoDrainedBytesAtomic.store(drained, ordering: .relaxed)
+            videoAckedBytesAtomic.store(acked, ordering: .relaxed)
         }
         if oneConnection && datagramRingCount > 0 && !paceTimerArmed {
             pumpDatagrams()
@@ -1063,6 +1116,7 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
         videoStreamID = nil
         pendingVideoBytesAtomic.store(0, ordering: .relaxed)
         streamUnsentVideoAtomic.store(0, ordering: .relaxed)
+        streamUnackedVideoAtomic.store(0, ordering: .relaxed)
         pendingControl.removeAll()
         ignoredStreams.removeAll()
         for i in datagramRing.indices { datagramRing[i] = nil }

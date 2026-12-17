@@ -68,6 +68,11 @@ public struct VideoRateController: Sendable {
     public static let backoffHoldUS: UInt64 = 300_000
     /// 300 kbps: below this HEVC screen content is not worth showing.
     public static let minRate = 37_500
+    /// 80 kbps: Hybrid AV1 ultra-thin floor (with ½×½ `ReducedFrames` + `maxQindex 192`
+    /// and 12–15 fps coalesced motion, usable screen updates fit below a 200 kbps shaper).
+    public static let hybridMinRate = 10_000
+    /// Active lower floor in bytes/s (`minRate` for HEVC/GSC4; `hybridMinRate` for Hybrid AV1).
+    public var minRateBytesPerSecond: Int = VideoRateController.minRate
     /// The encoder's own ceiling (20 Mbps) — no point estimating past it.
     public static let maxRate = 2_500_000
     /// Active upper ceiling in bytes/s; defaults to `maxRate` (20 Mbps) for a
@@ -156,7 +161,7 @@ public struct VideoRateController: Sendable {
     public mutating func observe(nowUS: UInt64, backlogBytes: Int, networkQueueUS: UInt64?,
                                  freshQueueUS: UInt64? = nil, linkCapacity: Int = 0) -> Bool {
         if rate > 0, nowUS > tokensAtUS {
-            let burst = max(Self.minQueueBytes, rate * Self.burstUS / 1_000_000)
+            let burst = max(effectiveMinQueueBytes, rate * Self.burstUS / 1_000_000)
             tokens = min(burst, tokens + Int((nowUS - tokensAtUS) * UInt64(rate) / 1_000_000))
         }
         tokensAtUS = nowUS
@@ -169,8 +174,8 @@ public struct VideoRateController: Sendable {
             return false
         }
         if backlogBytes == 0 { windowAlwaysBacklogged = false }
-        guard nowUS &- windowStartUS >= Self.windowUS else { return false }
-        let elapsed = nowUS &- windowStartUS
+        guard nowUS >= windowStartUS, nowUS - windowStartUS >= Self.windowUS else { return false }
+        let elapsed = nowUS - windowStartUS
         let drained = max(0, windowHanded - (backlogBytes - windowStartBacklog))
         let sample = Int(UInt64(drained) &* 1_000_000 / max(elapsed, 1))
         let backlogged = windowAlwaysBacklogged && windowStartBacklog > 0 && backlogBytes > 0
@@ -206,7 +211,9 @@ public struct VideoRateController: Sendable {
         offeredRing[offeredRingNext] = offered
         offeredRingNext = (offeredRingNext + 1) % offeredRing.count
         let notOurs = rate > 0 && !backlogged && offeredRing.max()! * 2 < rate
-        if cutQueue > Self.queueHighUS, rate > 0 || sample > 0, !notOurs {
+        let highUS = effectiveQueueHighUS
+        let lowUS = effectiveQueueLowUS
+        if cutQueue > highUS, rate > 0 || sample > 0, !notOurs {
             guard nowUS &- lastBackoffUS >= Self.backoffHoldUS else {
                 startWindow(nowUS, backlogBytes)
                 return false
@@ -217,7 +224,7 @@ public struct VideoRateController: Sendable {
             // queue never backed up — e.g. a 150 ms tether: `vlink
             // unmeasured`, queue standing at 80–100 ms): start from what is
             // being sent, so the encoder gets a cap at all.
-            let excess = Double(cutQueue - Self.queueHighUS) / 1_000_000
+            let excess = Double(cutQueue - highUS) / 1_000_000
             // With a startup cap in force, cut from the cap: a quiet screen
             // sends far less than it allows, and cutting from that (~27 KB/s
             // at a connect with a 200 ms queue) would land on the 0.3 Mbit/s
@@ -251,7 +258,7 @@ public struct VideoRateController: Sendable {
             let used = sample * 2 >= rate
             rate = max(rate, sample)
             lastSentRate = sample
-            if used, queue < Self.queueLowUS {
+            if used, queue < lowUS {
                 rate = Int(Double(rate) * (recovering ? Self.recoveryProbeFactor : Self.probeFactor))
                 grewSinceBackoff = true
             }
@@ -265,7 +272,7 @@ public struct VideoRateController: Sendable {
             // past a link that has shown its size.
             startupCap = min(startupCap ?? Int.max, Int(Double(linkCapacity * 8) * Self.linkHeadroom))
         }
-        if rate > 0 { rate = min(maxRateBytesPerSecond, max(Self.minRate, rate)) }
+        if rate > 0 { rate = min(maxRateBytesPerSecond, max(minRateBytesPerSecond, rate)) }
         // Recovery mode: entered by a cut deep below the pushback rate (a
         // hiccup), left once most of the way back.
         pushbackRate *= Self.pushbackDecayPerWindow
@@ -331,7 +338,7 @@ public struct VideoRateController: Sendable {
 
     public var queueLimitBytes: Int {
         if rate > 0 {
-            return max(Self.minQueueBytes, rate * Self.targetQueueUS / 1_000_000)
+            return max(effectiveMinQueueBytes, rate * Self.targetQueueUS / 1_000_000)
         }
         // Start at `initialQueueBytes` (64 KB) while `startupCap` is still low,
         // so a thin link never piles up startup lag; once the clean startup ramp
@@ -346,6 +353,58 @@ public struct VideoRateController: Sendable {
     /// the startup ramp (nil = uncapped: the ramp reached the ceiling).
     public var bitrateCap: Int? {
         rate == 0 ? startupCap : Int(Double(rate * 8) * Self.capFraction)
+    }
+
+    var effectiveMinQueueBytes: Int {
+        guard rate > 0, rate < Self.minRate else { return Self.minQueueBytes }
+        return max(2_048, rate * 120_000 / 1_000_000)
+    }
+
+    /// Below 400 kbps (`50 KB/s`), 1–2 MTU packets take 25–150 ms simply to
+    /// serialize onto the link; account for that packetization quantum so single
+    /// frames aren't misread as standing bufferbloat.
+    var effectiveQueueLowUS: UInt64 {
+        guard rate > 0, rate < 50_000 else { return Self.queueLowUS }
+        return min(90_000, max(Self.queueLowUS, UInt64(1_500 * 1_000_000 / max(1, rate))))
+    }
+
+    var effectiveQueueHighUS: UInt64 {
+        guard rate > 0, rate < 50_000 else { return Self.queueHighUS }
+        return min(180_000, max(Self.queueHighUS, UInt64(3_000 * 1_000_000 / max(1, rate))))
+    }
+
+    /// Clamps `rate` directly to a delivery time-budget drain reading (`bytesDrained / budgetElapsed`)
+    /// after an oversized video flight is truncated (`RESET_STREAM`), leaving one frame's token
+    /// allowance so the replacement stream's compact recovery sync frame can be submitted immediately.
+    public mutating func clampToMeasuredDrain(bytesPerSecond: Int, nowUS: UInt64, backlogBytes: Int = 0) {
+        let target = Int(Double(max(0, bytesPerSecond)) * Self.linkHeadroom)
+        let clamped = min(maxRateBytesPerSecond, max(minRateBytesPerSecond, target))
+        if rate == 0 || clamped < rate {
+            if pushbackRate == 0, rate > 0 { pushbackRate = Double(rate) }
+            rate = clamped
+        }
+        startupCap = min(startupCap ?? Int.max, max(minRateBytesPerSecond * 8, rate * 8))
+        tokens = effectiveMinQueueBytes
+        tokensAtUS = nowUS
+        lastBackoffUS = nowUS
+        grewSinceBackoff = false
+        for i in 0..<offeredRing.count { offeredRing[i] = 0 }
+        offeredRingNext = 0
+        for i in 0..<queueRing.count { queueRing[i] = (0, 0) }
+        queueRingNext = 0
+        startWindow(nowUS, backlogBytes)
+    }
+
+    /// Resets transient window counters when an engine is rebuilt in-session (`continueSession`)
+    /// while preserving the learned `rate`, `startupCap`, and `pushbackRate`.
+    public mutating func resetWindowForRebuild() {
+        windowStartUS = 0
+        windowStartBacklog = 0
+        windowHanded = 0
+        windowAlwaysBacklogged = false
+        if rate > 0 {
+            tokens = max(tokens, effectiveMinQueueBytes)
+        }
     }
 
     private mutating func startWindow(_ nowUS: UInt64, _ backlog: Int) {

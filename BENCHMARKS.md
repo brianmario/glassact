@@ -381,6 +381,7 @@ the numbers and the reasoning.
 
 | idea | verdict | key number | entry |
 |---|---|---|---|
+| Zero-wire-break QUIC `RESET_STREAM` FIFO flight-turnover watchdog, two-rung video recovery, `< 350 kbps` ultra-thin AV1 + governor regime (`80 / 64 kbps` floors, `72 ms` submit pacing, ½×½ `ReducedFrames` at `key qindex ≤ 252`, `200 ms` post-sync quiet dissolve), and cursor-foveated owed-tile settle (`TileLedger.popOwedAround`, `r = 4`) | kept (100 % cross-release wire compatible with `v26.10+`, zero new wire messages or caps bits; `MAX_STREAMS_BIDI` replenishment in `rust/quic` + `24`-abort cap for legacy peers) | M4 Pro 5K `200 kbit/s` (`--link-kbit 200 --link-buffer-ms 2000 --latency 75-100 --drop 1`, `--video hybrid`): `typing-cc` g2g p50 **13,532 → 1,772 ms (`7.6×`)**, queue p95 **1,972 → 406 ms (`4.9×`)**, drops **116 → 0**, **byte-exact**; `scroll-win` g2g p50 **7,467 → 1,526 ms (`4.9×`)** / p95 **14,239 → 1,760 ms (`8.1×`)**, queue p95 **1,977 → 673 ms (`2.9×`)**, drops **39 → 0**, applied **2 → 8 f**, **byte-exact**; `photos` g2g p50 **13,966 → 1,710 ms (`8.2×`)**, queue p95 **1,967 → 418 ms (`4.7×`)**, applied **1 → 5 f**, **byte-exact**; `2 Mbit/s` `photos` **100 % bit-identical** (`71 f`, `2.94 MB`, `38.10 dB`, `0` aborts); `200 Mbit/s` LAN `photos` `282/282 f`, `0` aborts, **byte-exact** | [entry](#zero-wire-break-quic-reset_stream-delivery-watchdog-two-rung-recovery-and-200-kbits-ultra-thin-regime-2026-12-17) |
 | 8+2 bit-split 10-bit lossless VP8L (`Opcode.webpl10 = 0x0D`, `WireCaps.webpl10` bit 25, CPU `rust/webp` NEON/SSE2 + Metal `k_vp8l_transform` `pixelMode = 1`, `KeyframeCodec` 4/5, HDR AVIF stills) | kept (additive behind `WireCaps.webpl10`; older 10-bit Viewers keep `LZ4`/`LZBITMAP` fallback) | M4 Pro 5K `encode` A/B vs `--no-webpl10`: `typing-cc` `10bit` **20.06 → 7.64 MB (−61.9 %, matches sRGB `7.64 MB`)** / `hdr` **19.61 → 11.91 MB (−39.3 %)**; `scroll-win` `10bit` **125.87 → 64.55 MB (−48.7 %, −33.9 % CPU)** / `hdr` **124.65 → 121.89 MB (−6.1 % excl cold start, +6.00 MB KF)**; `photos` `10bit` **1,750.8 → 1,584.5 MB (−9.5 %)** / `hdr` **1,749.7 → 1,657.1 MB (−5.3 %, Metal GPU −41.6 % CPU vs CPU-only `95.9 → 56.0 s`)**; 5K `movie` post-dissolve 3,600-tile settle (`--video vt` & `--video hybrid`): `10bit` **28.49 → 8.02 MB (−71.8 %, 0 drops, −840 ms settle)** / `hdr` **29.55 → 14.77 MB (−50.0 %, −97.1 % drops, −576 ms settle)**; faulted goldens: `typing-cc` `hdr` **31.65 → 15.23 MB (−51.9 %, time-to-exact 100 → 50 ms)**, `scroll-win` `hdr` **50.63 → 38.88 MB (−23.2 %, settle 1,000 → 650 ms)**; sRGB 0 % regression; `INV-7` 0 steady-state allocs | [entry](#82-bit-split-10-bit-lossless-vp8l-tiles-keyframes-metal-gpu-offload-and-hdr-avif-stills-2026-12-14) |
 | 1-frame 10-bit AV1 intra (`AV1HybridEncoder`) as 10-bit cold-start lossy first paint | not built (chose 8-stripe MSB8 VP8 `q90`, `KeyframeCodec = 5`) | 5K HDR PQ probe: AV1 intra `263–588 KB` (`26–27 ms`, `42.7–47.0 dB` PSNR-Y) vs 8-stripe MSB8 VP8 `q90` `665–1,264 KB` (`37–54 ms` enc, `9–12 ms` dec, `41.5–44.8 dB` 10-bit PSNR); MSB8 VP8 runs everywhere (Apple Silicon, Intel, iPad, `GLASSACT_TILE_ONLY=1`) with zero `GlassActCore` AV1 dependency and zero Metal JIT latency | [entry](#82-bit-split-10-bit-lossless-vp8l-tiles-keyframes-metal-gpu-offload-and-hdr-avif-stills-2026-12-14) |
 | Bounded owed-tile draining (`TileLedger.popOwed`), fresh-only scroll/churn gating, and `dirtyRects: []` static drain | kept | `app-switch` (5K, 4 Mbit cap) encode duty 62 % → **12 %**, p50 11.4 → **2.8 ms** (**4.0×**); `scroll-win` duty 58 % → **10 %**, p50 26.1 → **8.9 ms**, scrolls 153 → **224**; `cursor-drag` duty 23 % → **5 %**, p50 6.4 → **1.9 ms**, drag ops 14 → **37**; `photos` 4 Mbit loop encode 12.2 → **7.5 s** (−38.5 %) | [entry](#bounded-owed-tile-draining-fresh-only-scroll-gating-and-empty-rect-static-drain-2026-12-07) |
@@ -468,6 +469,69 @@ answered; each result stays in the log.
 Newest first. Entries keep the names and numbers of their day: a later
 entry may supersede an earlier one, and the decisions table above says
 which.
+
+### Zero-wire-break QUIC `RESET_STREAM` delivery watchdog, two-rung recovery, and `200 kbit/s` ultra-thin regime (2026-12-17)
+
+Apple M4 Pro, Release `glassact-bench` (`feat/thin-link-recovery`; serialized runs at idle `uptime`
+load averages `1.78–4.00`). Eliminates multi-second cold-start and mid-session head-of-line video
+stalls on ultra-thin (`~200 kbit/s`) and abruptly degraded links without changing any wire message
+format or adding a capability bit:
+
+- **FIFO stream-turnover delivery watchdog & reliable `MAX_STREAMS_BIDI` replenishment:**
+  `HostEngine` tracks `videoInFlightBytes` (`pending + stream.unacked()`) against a FIFO
+  stream-turnover window (`videoFlightTargetDrain`, coalescing same-burst `VIDEO_START` + initial
+  `VIDEO_FRAME` within `50 ms`) and a base-`minRTT` delivery budget
+  (`clamp(1.2 s + 2 × baseRTT, 1.5 s, 3.0 s)`, `+1.0 s` residual-queue allowance on Rung 1, and a
+  `650 ms` finish-grace guard when `< 25 %` remains and drain velocity will finish in time).
+  Continuous `12–60 fps` streaming turns over its initial flight inside one BDP and advances the
+  window cleanly (`0` false aborts), whereas an unmeasured cold-start sync frame (`338–518 KB` =
+  `13.5–20.7 s` at `200 kbit/s`) or sudden link drop blows its budget in `~1.5–1.6 s` and calls
+  `transport.abortVideoStream()`: QUIC `RESET_STREAM` (error `1`) on the stalled `'V'` stream plus
+  a fresh bidirectional `'V'` (`0x56`) stream. Every `v26.10+` Viewer already handles `onVideoReset`
+  via `resetVideoStream()` without disconnecting. `rust/quic` now replenishes `MAX_STREAMS_BIDI`
+  when closed/reset streams cross half the advertised window (retransmitting on packet loss) and
+  clears reset/ended streams from `maxPolledStreams = 32` (`gq_stream_ack_end`), while capping
+  `video_abort_credits()` at `24` against legacy peers until peer `MAX_STREAMS_BIDI` replenishment
+  is observed.
+- **Two-rung recovery & `< 350 kbps` ultra-thin regime:**
+  - **Rung 1 (compact ½×½ sync frame):** clamps `VideoRateController` (clearing stale `offeredRing` /
+    `queueRing` history) and `SendGovernor` to the measured drain rate, bumps the region
+    `generation`, and arms one-shot `setCompactSyncRecovery(true)` on `HybridRegionEncoder`
+    (auto-engaging ½×½ `ReducedFrames` at `compactRecoveryMaxQindex = 252`, yielding `finalQindex = 239`
+    after `keyQindexDelta = -16`: `~20–27 KB` = `0.8–1.1 s` on `200 kbit/s` vs `~149 KB` at `qindex 192`
+    or `~49 KB` at `qindex 236`).
+  - **Rung 2 (governor-paced tile fallback):** if Rung 1 also blows its budget (or abort credits
+    are exhausted), aborts the `'V'` stream, dissolves the region (`revealUnchanged: false` so
+    only genuinely stale tiles remain owed), suppresses video formation for `8 s` (lifted early once
+    `LinkEstimate` proves `≥ 250 kbps`), and falls back to `SendGovernor`-paced `64×64` datagrams
+    (`lossyTiles` VP8 `q65` on churning regions → lossless `VP8L`/`DELTA` settle).
+  - **Steady `< 350 kbps` regime:** lowers `VideoRateController.hybridMinRate` (`300 → 80 kbps`),
+    `AV1Rate.minBitrateCap` (`200 → 64 kbps`), and `SendGovernor.minAutoRate` (`256 → 64 kbps`,
+    scaled `2 KB` bucket floor + gentle `1.10×` / `400 ms` probing + packetization-aware queue
+    thresholds below `50 KB/s`); paces video submissions at `72 ms` (`~14 fps`, coalescing UI
+    damage); keeps ½×½ `ReducedFrames` active (`keyLinkUS = 800 ms`, steady inter `maxQindex = 192`);
+    dissolves after `200 ms` of quiet once the initial sync flight has drained; and prioritizes
+    post-dissolve / owed tile draining around the pointer (`TileLedger.popOwedAround`, radius `4`
+    tiles = `576×576 px`).
+
+**5K (`5120×2880`) `200 kbit/s` Full-Loop Replay A/B (`glassact-bench replay --mode loop --video hybrid --frames 300 --link-kbit 200 --link-buffer-ms 2000 --latency 75-100 --drop 1`):**
+
+| Trace | Build | Aborts (R1/R2) | Video applied | Video `qindex` | g2g `p50 / p95` | Link queue `p95` | Bottleneck drops | Final `vrate` / `gov` | Settled (`--golden`) |
+|---|---|---:|---:|---|---:|---:|---:|---|---|
+| 5K `typing-cc` | `BEFORE` (`0484879`, `--settle-s 180`) | `0` | `1` (`512.7 KB` sync) | `[119, 168]` | `13,532 / 13,532 ms` | `1,972 ms` | `116` | `0.30 Mbit/s` / `0.032 MB/s` | `false` (`906/3,600` div) |
+| 5K `typing-cc` | **`AFTER`** (`--settle-s 400 --golden`) | **`1 (1/0)`** | **`2`** (`86.5 %` cov) | **`[119, 239, 239]`** | **`1,772 / 1,772 ms` (`7.6×`)** | **`406 ms` (`4.9×`)** | **`0`** | **`0.08 Mbit/s` / `0.026 MB/s`** (`p50 0.02`) | **`true, byte-identical`** (`374.3 s`) |
+| 5K `scroll-win` | `BEFORE` (`0484879`, `--settle-s 180`) | `0` | `2` (`517.6 KB` sync) | `[102, 168]` | `7,467 / 14,239 ms` | `1,977 ms` | `39` | `0.30 Mbit/s` / `0.032 MB/s` | `false` (`270/3,600` div) |
+| 5K `scroll-win` | **`AFTER`** (`--settle-s 450 --golden`) | **`1 (1/0)`** | **`8`** (`79.7 %` cov, 5 reg) | **`[102, 239×5]`** | **`1,526 / 1,760 ms` (`4.9× / 8.1×`)** | **`673 ms` (`2.9×`)** | **`0`** | **`0.21 Mbit/s` / `0.016 MB/s`** (`p50 0.02`) | **`true, byte-identical`** (`237.5 s`) |
+| 5K `photos` | `BEFORE` (`0484879`, `--settle-s 300`) | `0` | `1` (`338.3 KB` sync) | `[168]` | `13,966 / 13,966 ms` | `1,967 ms` | `0` (`264` severe cuts) | `0.30 Mbit/s` / `0.032 MB/s` | `false` (`1,371/3,600` div) |
+| 5K `photos` | **`AFTER`** (`--settle-s 650 --golden`) | **`2 (2/0)`** | **`5`** (`76.7 %` cov, 3 reg) | **`[168, 239×4]`** | **`1,710 / 2,513 ms` (`8.2×` p50)** | **`418 ms` (`4.7×`)** | **`0`** | **`0.13 Mbit/s` / `0.020 MB/s`** (`160 kbps`) | **`true, byte-identical`** (`604.1 s`) |
+
+**`2 Mbit/s` Thin-Link & `200 Mbit/s` LAN Non-Regression (`5K photos`, `--frames 300 --video hybrid --golden`):**
+
+| Link profile | Build | Aborts | Video applied | Video bytes (sync) | g2g `p50 / p95` | Queue `p95` | PSNR / SSIM | Settled (`--golden`) |
+|---|---|---:|---:|---:|---:|---:|---:|---|
+| `2 Mbit/s`, `500 ms` buf, `30–40 ms` | `BEFORE` (`0484879`) | `0` | `71` | `2.94 MB` (`338.3 KB`) | `186 / 1,020 ms` | `352 ms` | `38.10 dB / 0.9733` | `true, byte-identical` (`46,848 ms`) |
+| `2 Mbit/s`, `500 ms` buf, `30–40 ms` | **`AFTER`** | **`0`** | **`71`** | **`2.94 MB` (`338.3 KB`)** | **`186 / 1,020 ms`** | **`352 ms`** | **`38.10 dB / 0.9733`** | **`true, byte-identical` (`46,848 ms`, 100 % identical)** |
+| `200 Mbit/s`, `50 ms` buf, `1–2 ms` | **`AFTER`** | **`0`** | **`282`** (`99.8 %` cov) | **`13.91 MB` (`338.3 KB`)** | **`3 / 10 ms`** | **`0 ms`** | **`42.94 dB / 0.9854`** | **`true, byte-identical` (`2,272 ms`)** |
 
 ### `GSC4` Stage 5C + 5D: zero-copy `IOSurface` `BGRA8` native Metal presentation, 500 ms watchdog, and app rollout (2026-12-16)
 

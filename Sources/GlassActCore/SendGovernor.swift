@@ -120,7 +120,7 @@ struct SendGovernor {
     /// ships a whole frame — scrolls, webp budgets — over a capture
     /// transport with no path at all.
     static let fastStartRate = 8_400_000
-    static let minAutoRate = 32_000        // 256 kbps
+    static let minAutoRate = 8_000         // 64 kbps
     static let maxAutoRate = 125_000_000     // ~gigabit
     static let growthFactor = 1.25
     static let drainFactor = 0.9
@@ -402,7 +402,10 @@ struct SendGovernor {
         let encodeHeadroom = (encodeDuty ?? 0) < Self.dutyGrowthCeiling
         if !deferredSinceAdapt && encodeHeadroom { encodeBound = false }
         let decreaseHeld = lastDecreaseUS != 0 && nowUS &- lastDecreaseUS < Self.decreaseHoldUS
-        if queue > Self.queueSevereUS {
+        let severeUS = effectiveQueueSevereUS
+        let buildingUS = effectiveQueueBuildingUS
+        let healthyUS = effectiveQueueHealthyUS
+        if queue > severeUS {
             if !decreaseHeld {
                 // Halve, or straight to what the link just delivered if
                 // that's lower (late ACKs keep it honest under a deep queue)
@@ -417,7 +420,7 @@ struct SendGovernor {
                 encodeBound = false
                 severeCuts += 1
             }
-        } else if queue > Self.queueBuildingUS {
+        } else if queue > buildingUS {
             if !decreaseHeld {
                 slowStart = false
                 if deferredSinceAdapt {
@@ -448,10 +451,11 @@ struct SendGovernor {
                     queueHolds += 1
                 }
             }
-        } else if queue < Self.queueHealthyUS && deferredSinceAdapt && encodeHeadroom && !decreaseHeld
+        } else if queue < healthyUS && deferredSinceAdapt && encodeHeadroom && !decreaseHeld
                     && (lastLossEventUS == 0 || nowUS &- lastLossEventUS >= Self.growthQuietAfterLossUS)
-                    && (lastGrowthUS == 0 || nowUS &- lastGrowthUS >= max(Self.growthIntervalUS, pathDelayUS)) {
-            autoRate = Int(Double(autoRate) * (slowStart ? Self.slowStartFactor : Self.growthFactor))
+                    && (lastGrowthUS == 0 || nowUS &- lastGrowthUS >= max(!slowStart && autoRate < 50_000 ? Self.decreaseHoldUS : Self.growthIntervalUS, pathDelayUS)) {
+            let factor = slowStart ? Self.slowStartFactor : (autoRate < 50_000 ? 1.10 : Self.growthFactor)
+            autoRate = Int(Double(autoRate) * factor)
             lastGrowthUS = nowUS
             encodeBound = false
         }
@@ -477,7 +481,8 @@ struct SendGovernor {
     /// gets paced instead of seconds of network queue.
     func bucketCapacity(_ limit: RateLimit) -> Int {
         if fastLinkStart { return Self.bucketCap }
-        return min(Self.bucketCap, max(Self.minBucket, Int(Double(rate(limit)) * Self.bucketSeconds)))
+        let floorBucket = max(2_048, min(Self.minBucket, admissionEstimate))
+        return min(Self.bucketCap, max(floorBucket, Int(Double(rate(limit)) * Self.bucketSeconds)))
     }
 
     /// Settlement: admission deducted estimates from a scratch budget; the
@@ -492,5 +497,34 @@ struct SendGovernor {
         if tilesSent > 0 {
             tileEstimate = 0.9 * tileEstimate + 0.1 * Double(batchBytes) / Double(tilesSent)
         }
+    }
+
+    private var effectiveQueueHealthyUS: UInt64 {
+        guard autoRate < 50_000 else { return Self.queueHealthyUS }
+        return min(90_000, max(Self.queueHealthyUS, UInt64(1_500 * 1_000_000 / max(1, autoRate))))
+    }
+
+    private var effectiveQueueBuildingUS: UInt64 {
+        guard autoRate < 50_000 else { return Self.queueBuildingUS }
+        return min(180_000, max(Self.queueBuildingUS, UInt64(3_000 * 1_000_000 / max(1, autoRate))))
+    }
+
+    private var effectiveQueueSevereUS: UInt64 {
+        guard autoRate < 50_000 else { return Self.queueSevereUS }
+        return min(350_000, max(Self.queueSevereUS, UInt64(6_000 * 1_000_000 / max(1, autoRate))))
+    }
+
+    /// Clamps `autoRate` when the video stream or `LinkEstimate` has already
+    /// proven the path drains slower than `autoRate`, preventing an initial
+    /// multi-second tile burst upon dissolve or Rung 2 tile fallback.
+    mutating func clampToMeasuredDrain(bytesPerSecond: Int, nowUS: UInt64) {
+        guard !fastLinkStart else { return }
+        let target = max(Self.minAutoRate, Int(Double(max(0, bytesPerSecond)) * Self.drainFactor))
+        guard slowStart || target * 2 < autoRate else { return }
+        autoRate = target
+        slowStart = false
+        encodeBound = false
+        lastDecreaseUS = nowUS
+        tokens = min(tokens, max(2_048, Int(Double(autoRate) * Self.bucketSeconds)))
     }
 }

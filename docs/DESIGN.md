@@ -447,7 +447,11 @@ and cache slots.
 The video stream is opened by the host inside the control QUIC group. It starts
 with a single preamble byte `0x56` ('V'), then carries TLVs framed as in §3.5.
 - A body is at most 8 MiB.
-- A newer video stream replaces the old one (`onVideoReset`).
+- A newer video stream replaces the old one (`onVideoReset`). When an oversized
+  in-flight video frame blows its delivery time budget on a thin or stalled link
+  (§4.6), the host actively truncates the unsent tail with QUIC `RESET_STREAM`
+  (`error = 1`, `abortVideoStream()`) and opens a replacement `'V'` stream under
+  a new region `generation` without dropping the session.
 
 | type | name | body |
 |---|---|---|
@@ -855,9 +859,14 @@ residuals into the fresh set (`worklistFresh`).
 `h != ackedHash && h != inflightHash`.
 - Admission goes through the `SendGovernor` (§4.9) in two passes. Pass 0 takes
   fresh dirty tiles; pass 1 pops and hashes owed tiles (`carry` before
-  `pendingRepaint`) lazily from `TileLedger` in rotating batches bounded to
-  `min(governorBudget, owedCap)` (capped at 50 ms of the send rate), counting
+  `pendingRepaint`) lazily from `TileLedger` in bounded batches
+  (`min(governorBudget, owedCap)`, capped at 50 ms of the send rate), counting
   unvisited eligible owed tiles toward `governorDeferred` without hashing them.
+  When a visible pointer position is known (`publishCursor` / pointer `INPUT`),
+  pass 1 pops owed tiles inside the `9×9` (`cursorFoveaTileRadius = 4`,
+  `576×576 px`) cursor neighborhood first (`TileLedger.popOwedAround`) before
+  sweeping the rest of the screen via the rotating `rotor`, so the active focus
+  area settles sharp first on thin links without stranding off-cursor tiles.
 - A rotor varies the starting tile from tick to tick.
 
 **6. Per-tile codec choice** (`PayloadEncodeJob`, parallel; smallest wins):
@@ -1281,7 +1290,9 @@ first negotiated codec whose encoder starts; START carries its id.
   answering PINGs. Live, 2026-11-17: Glass Act's AV1 didn't deliver its
   first picture in time, and before this the session lost HEVC with it.)
 - A region dissolves:
-  - after 2.1 s of quiet, extended to 6.3 s for paging. With `highRefresh`,
+  - after 2.1 s of quiet (`200 ms` / `12` ticks in the `< 350 kbit/s` ultra-thin
+    video regime once the region's initial sync flight has drained), extended to
+    6.3 s for paging. With `highRefresh`,
     re-forming within 2 s of a motion dissolve triggers the extension.
     Ordinary capture, saturated capture and the timer use the same deadline.
     Without the bit, the re-form window stays at 120 ticks and quiet can
@@ -1291,7 +1302,41 @@ first negotiated codec whose encoder starts; START carries its id.
     otherwise after 30 empty encodes. Frames before START without its
     required config also count as empty.
   - when a frame is too large for the wire;
-  - when the video stream resets.
+  - when the video stream resets, or when the host's thin-link delivery
+    time-budget escalates to Rung 2 tile fallback (below).
+- **Delivery time-budget & two-rung `RESET_STREAM` recovery (`checkVideoDeliveryBudget`):**
+  before the link is measured (`startupCap = 3 Mbit/s`), a 5K cold-start sync
+  frame (`220–340 KB`) or a sudden mid-session shaper drop can queue 10–15 s of
+  reliable stream bytes on a `200 kbit/s` path. The host tracks FIFO stream
+  turnover of `transport.videoInFlightBytes` (`pending + stream.unacked()`)
+  against `clamp(1.2 s + 2 × baseRTT, 1.5 s, 3.0 s)` (`+1.0 s` residual-queue
+  allowance on Rung 1), sparing flights within `650 ms` of finishing at their
+  measured drain rate:
+  - **Rung 1 (compact sync on replacement `'V'` stream):** truncates the queued
+    stream via `abortVideoStream()` (QUIC `RESET_STREAM` error `1`), clamps
+    `VideoRateController` and `SendGovernor` to the measured drain rate
+    (clearing pre-abort ring history), bumps `regionGeneration`, and submits a
+    one-shot compact sync frame (`setCompactSyncRecovery(true)`: ½×½
+    `ReducedFrames` when negotiated, `maxKeyTargetBits = 160 kbit` / `20 KB`,
+    `qindex ≤ 252`) on the replacement `'V'` stream. Once that flight turns
+    over, `videoRecoveryRung` resets to `0`.
+  - **Rung 2 (governor-paced tile fallback):** if Rung 1 also blows its budget
+    (or `canAbortVideoStream` is false), the host aborts the video stream,
+    suppresses video formation for `8 s` (lifted early once `LinkEstimate`
+    proves `≥ 250 kbit/s`), dissolves the region (`revealUnchanged: false`),
+    and falls back to `SendGovernor`-paced `64×64` tile datagrams (`lossyTiles`
+    `0x0C WEBP` on churning rects → exact lossless `VP8L`/`DELTA` settle).
+- **Ultra-thin `< 350 kbit/s` (`~200 kbit/s`) Hybrid AV1 regime (`isUltraThinVideoRegime`):**
+  when `bitrateCap` or `LinkEstimate` sits `≤ 350 kbit/s` (or during Rung 1) on
+  Glass Act's Hybrid AV1, `VideoRateController.minRateBytesPerSecond` drops from
+  `37.5 KB/s` (`300 kbit/s`, kept for HEVC/`GSC4`) to `10 KB/s` (`80 kbit/s`,
+  `AV1Rate.minBitrateCap = 64 kbit/s`), `submitSlotFrame` coalesces motion to
+  `~12–14 fps` (`72 ms` minimum inter-submit interval), `HybridRegionEncoder`
+  aims at `75 %` of `vcap` (`~1.2–1.8 KB/frame`), auto-engages ½×½
+  `ReducedFrames` on sync frames and heavy churn (`keyLinkUS = 800 ms`, key
+  `qindex ≤ 252`, inter `qindex ≤ 192` with `reducedCeilingOffset` suppressed),
+  and quiescence dissolves after `200 ms` quiet once the initial sync flight has
+  drained.
 - While the viewer has paused content (§4.10) the region idles: nothing is
   encoded and it doesn't dissolve, so resuming continues it.
 
@@ -1574,14 +1619,19 @@ Viewer shows an immediate full-resolution picture while the lossless
 ### 4.9 Rate control and pacing
 
 **`SendGovernor`** — a token bucket for tiles:
-- The bucket holds 0.25 s of rate, clamped to 16 KB–16 MB. The minimum
-  admits one RAW tile; a 64 KB minimum alone queues 1.75 s at 0.3 Mbit/s.
+- The bucket holds 0.25 s of rate, clamped between `max(2 KB, min(16 KB, admissionEstimate))`
+  and 16 MB. Starting at 16 KB admits one RAW tile immediately, while shrinking
+  the burst floor with `tileEstimate` on compressed tiles keeps `< 256 kbit/s`
+  paths from dumping multi-hundred-millisecond bursts; a 64 KB minimum alone
+  queues 1.75 s at 0.3 Mbit/s.
 - **Automatic** mode:
   - Slow start at 2 MB/s. When the final HELLO round trip is ≥ 150 ms,
-    start at 32 KB / RTT (floored at 32 KB/s) and shrink the initial bucket
+    start at 32 KB / RTT (floored at 8 KB/s) and shrink the initial bucket
     before the first tile batch. The handshake also seeds the delay baseline
     on these long paths, before tile traffic can build a queue.
-  - Double per growth step until the first backoff; after that, ×1.25.
+  - Double per growth step until the first backoff; after that, ×1.25 (or
+    ×1.10 every `max(400 ms, pathDelayUS)` below 50 KB/s so ultra-thin links
+    don't overshoot their queue sensor lag).
     Steps wait at least max(200 ms, the tile-path delay EWMA), and growth
     also observes the 400 ms hold after a queue/loss decrease. A LAN still
     reaches 100 MB/s in about 1.2 s.
@@ -1608,7 +1658,8 @@ Viewer shows an immediate full-resolution picture while the lossless
   - A large batch that times out mostly unconfirmed halves the rate and holds
     for 1 s.
   - Encode duty caps growth: none above 50 %, and ×0.85 above 75 %.
-  - The floor is 32 KB/s.
+  - The floor is 8 KB/s (64 kbit/s), with queue thresholds below 50 KB/s
+    accounting for 1–2 MTU serialization time onto the link.
   - The rate is an admission budget, not a capacity estimate: two open
     batches and other engine gates can limit actual traffic below it. The
     reliable cold-start keyframes (§4.7) do not use this tile bucket.
@@ -1638,7 +1689,9 @@ ACK-bitmap loss:
   burst drains and would keep cutting a starved stream. Growth doesn't use
   the PING: one reading can land between bursts on a link that is filling.
 - It starts capped at 3 Mbit/s until the link is measured, then rises ×1.25
-  per clean window. The range is 300 kbit/s–20 Mbit/s. While unmeasured
+  per clean window. The range is 300 kbit/s–20 Mbit/s (`80 kbit/s–20 Mbit/s`
+  when running Glass Act Hybrid AV1, §4.6; up to 40 Mbit/s across 2 tandem
+  slots). While unmeasured
   (`rate == 0`), `queueLimitBytes` starts at `initialQueueBytes` (64 KB) so a
   thin link never piles up startup lag, and widens to `targetQueueUS` (60 ms)
   of the proven clean `startupCap` ramp (up to uncapped 20 Mbit/s → 150 KB)
@@ -1718,12 +1771,21 @@ down again (#165).
 
 **Redial:** only a `.lost` session redials, up to 20 times at 1 s intervals. The
 count resets once a canvas is configured. A `.stopped` or `.hostKeyChanged`
-session never redials.
+session never redials (`SignInClient` also flags `hostKeyMismatch` on TLS
+`errSSLBadCert` `-9808` when a host pin is set, even if TLS rejected the peer
+certificate before leaf extraction). `ViewerSessionEnd.classify` suppresses the
+unapproved-viewer verification-code hint on local 5 s connect timeouts when a
+host pin is already known or once `SignInClient` has confirmed `.approved`.
 
 **Geometry:**
-- HELLO_OK may request a GeometryMode (§3.8). The host applies it, then
-  re-offers HELLO with `geometryFinal`. If the geometry already matches, it
-  re-offers on the same connection.
+- HELLO_OK may request a GeometryMode (§3.8), resolved eagerly before `start()`
+  or lazily on the initial `HELLO` (`ViewerEngine.resolveRequestedGeometry`)
+  from the TLS-observed host fingerprint when connecting to a remembered host on
+  a new IP address. The host applies it, then re-offers HELLO with
+  `geometryFinal` (`HostDisplayController.endSession` resets `geometrySettled`
+  so warm-capture sessions always wait for the next Viewer's `HELLO_OK`
+  geometry). If the geometry already matches, it re-offers on the same
+  connection.
 - In-session changes rebuild the host engine with seq continuity, and the
   viewer reconfigures with `tileSeq` reset. Its new canvas starts as what was
   on screen scaled to the new size (the canvas, with the video overlay where
@@ -2225,6 +2287,9 @@ protocol GlassActTransport: AnyObject {
   func sendDatagrams(_ batch: …)          // unreliable, paced
   func sendVideo(_ data: Data)            // reliable, ordered video stream
   var videoBacklogBytes: Int { get }
+  var videoInFlightBytes: Int { get }     // pending + unacked on wire
+  var canAbortVideoStream: Bool { get }
+  func abortVideoStream()                 // QUIC RESET_STREAM(1) + fresh 'V' stream
 }
 // Session-level contracts extending GlassActTransport for embedders (#42):
 // - HostSessionTransport + HostSessionListener (sender side: HostShareServer)
@@ -2278,8 +2343,13 @@ Negotiation is additive (§12):
   - Tile records ride RFC 9221 `DATAGRAM` frames on the same connection, paced by
     the sender token bucket (§4.9) and gated by `DeliveryRate` congestion window
     room above the control reserve.
-  - Limits: 64 bidirectional streams, 64 MiB of connection data, 24 MiB per stream,
-    `maxDatagramFrameSize = 1400` (1200 B default payload until peer params land).
+  - Limits: 64 bidirectional streams (dynamically replenished via reliable
+    `MAX_STREAMS_BIDI` frames as remotely-initiated streams close or reset,
+    clearing finished receive slots via `gq_stream_ack_end`; `gq_video_abort_credits`
+    caps host `abortVideoStream()` resets at 24 against non-replenishing legacy
+    peers and lifts the cap once dynamic `MAX_STREAMS_BIDI` arrives), 64 MiB of
+    connection data, 24 MiB per stream, `maxDatagramFrameSize = 1400` (1200 B
+    default payload until peer params land).
   - Automatic RFC 9001 §6 key updates rotate 1-RTT keys before AES-128-GCM's $2^{23}$
     packet confidentiality limit.
 - **Legacy two-tunnel fallback (`glassact` ALPN, interop with older releases on

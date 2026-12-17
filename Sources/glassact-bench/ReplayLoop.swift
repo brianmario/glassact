@@ -33,12 +33,19 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
     let width = reader.header.width
     let height = reader.header.height
     let link = InProcLink(faults: faults)
-    // --link-mbit: one bottleneck for everything the host sends (tile
-    // datagrams, video, control), with a deep buffer, as on airline Wi-Fi.
+    // --link-mbit / --link-kbit: one bottleneck for everything the host sends
+    // (tile datagrams, video, control), with a deep buffer, as on airline Wi-Fi.
+    if opts.has("link-mbit") && opts.has("link-kbit") {
+        throw BenchError("pass --link-mbit or --link-kbit, not both")
+    }
     if opts.has("link-mbit") {
         let rate = opts.int("link-mbit", 2) * 1_000_000 / 8
         let bufferMS = opts.int("link-buffer-ms", 2000)
         link.bottleneck = .init(bytesPerSecond: rate, bufferBytes: rate * bufferMS / 1000)
+    } else if opts.has("link-kbit") {
+        let rate = max(125, opts.int("link-kbit", 200) * 1_000 / 8)
+        let bufferMS = opts.int("link-buffer-ms", 2000)
+        link.bottleneck = .init(bytesPerSecond: rate, bufferBytes: max(1_500, rate * bufferMS / 1000))
     }
     // --video mock (deterministic rig codec), vt (hardware HEVC) or av1
     // (libaom, decoded in hardware as the Viewer does, else with libaom) —
@@ -431,6 +438,10 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
         if videoMode == "hybrid" || videoMode == "hybrid-hevc" {
             let decChoice = viewerDecoder ?? (c444 ? "own" : VTRegionDecoder.canDecodeAV1 ? "vt" : "aom")
             vCaps |= WireCaps.videoAV1GlassAct
+            if !videoFaults.checksPictures,
+               (decChoice == "vt" && VTRegionDecoder.canDecodeAV1) || (decChoice == "own" && !c444) {
+                vCaps |= WireCaps.videoReducedFrames
+            }
             if (decChoice == "vt" && VTRegionDecoder.canDecodeAV1_10Bit) || decChoice == "own" {
                 vCaps |= WireCaps.videoAV1_10Bit
             }
@@ -440,7 +451,8 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
         } else if videoMode == "gsc4-hybrid-hevc" {
             vCaps |= WireCaps.videoAV1GlassAct | WireCaps.videoAV1_10Bit
             if VTRegionDecoder.canDecodeAV1 {
-                vCaps |= WireCaps.videoAV1 | WireCaps.videoReducedFrames | WireCaps.videoMultiRegion
+                vCaps |= WireCaps.videoAV1 | WireCaps.videoMultiRegion
+                if !videoFaults.checksPictures { vCaps |= WireCaps.videoReducedFrames }
             }
         }
         nonisolated(unsafe) let makeDec = decoderFactory
@@ -490,6 +502,9 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
     link.b.onVideo = { data in
         presentation?.observe(data)
         timed(&timings.viewerVideo) { viewer.handleVideo(data, nowUS: link.nowUS) }
+    }
+    link.b.onVideoReset = {
+        timed(&timings.viewerVideo) { viewer.resetVideoStream() }
     }
     // Mock delivers inside encode(); VT delivers later, from its own threads,
     // onto the main queue (this rig's engine queue). Every submitted frame is
@@ -812,6 +827,7 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
     link: \(host.linkReports) reports, capacity \(String(format: "%.2f", Double(host.linkCapacityBytesPerSecond * 8) / 1e6)) Mbit/s  \
     regions without AV1 (thin link) \(host.stats.videoRegionsWithoutAV1)  codec upgrades \(host.stats.videoCodecUpgrades)  \
     auto-scale \(autoScaleUS.map { String(format: "at %.1f s", Double($0) / 1e6) } ?? "never")  \
+    \(host.stats.videoStreamAborts > 0 || host.stats.videoRung2Fallbacks > 0 ? "aborts \(host.stats.videoStreamAborts) (rung1 \(host.stats.videoRung1Recoveries) rung2 \(host.stats.videoRung2Fallbacks))  " : "")\
     gate at end: rate \(String(format: "%.2f", Double(host.videoRate.rate * 8) / 1e6)) Mbit/s, \
     \(host.videoRate.linkMeasurements) link measurements, \(host.videoRate.backoffs) backoffs, \
     startup cap \(host.videoRate.startupCap.map { String(format: "%.1f Mbit/s", Double($0) / 1e6) } ?? "none")
@@ -1038,6 +1054,8 @@ final class BenchPipelinedEncoder: VideoRegionEncoder {
     func setMaxFrameQP(_ qp: Int?) { inner.setMaxFrameQP(qp ?? pipeline.defaultMaxFrameQP) }
     func setSmoothMotion(_ on: Bool) { inner.setSmoothMotion(on) }
     func setPreferSharpness(_ on: Bool) { inner.setPreferSharpness(on) }
+    func setReducedFrames(_ allowed: Bool) { inner.setReducedFrames(allowed) }
+    func setCompactSyncRecovery(_ on: Bool) { inner.setCompactSyncRecovery(on) }
     func setColorMode(_ mode: ColorMode) { inner.setColorMode(mode) }
     func setTargetFrameRate(_ hz: Int) { inner.setTargetFrameRate(hz) }
 

@@ -25,6 +25,17 @@ public protocol GlassActTransport: AnyObject {
     func sendDatagram(_ data: Data)
     func sendVideo(_ data: Data)
     var videoBacklogBytes: Int { get }
+    /// Total unacknowledged video bytes (queued before dispatch + unsent behind
+    /// `cwnd` + in flight on the wire awaiting peer ACK). Used by the Host's
+    /// thin-link delivery time-budget watchdog (§3.7, §4.6).
+    var videoInFlightBytes: Int { get }
+    /// True while bidirectional stream credits remain for a host-initiated
+    /// `abortVideoStream()` (`RESET_STREAM` + replacement `'V'` stream).
+    var canAbortVideoStream: Bool { get }
+    /// Aborts the current host → viewer video stream with QUIC `RESET_STREAM`
+    /// (`error = 1`), truncating unsent bytes so the next `sendVideo` opens a
+    /// fresh `'V'` (`0x56`) stream without dropping the session (§3.7).
+    func abortVideoStream()
     /// A batch's datagrams in order — one handoff instead of one per datagram.
     func sendDatagrams(_ batch: [Data])
     /// Datagram bytes handed over but still waiting in the transport's pacer
@@ -47,6 +58,9 @@ public extension GlassActTransport {
         for data in batch { sendDatagram(data) }
     }
 
+    var videoInFlightBytes: Int { videoBacklogBytes }
+    var canAbortVideoStream: Bool { true }
+    func abortVideoStream() {}
     var queuedDatagramBytes: Int { 0 }
     var pacesDatagrams: Bool { false }
     func setDatagramPaceRate(bytesPerSecond: Int) {}
