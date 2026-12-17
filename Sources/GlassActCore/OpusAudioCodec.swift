@@ -46,7 +46,7 @@ extension SystemAudioCodec {
         }
     )
 
-    /// 5 ms (240 frames) low-latency stereo Opus (`AudioExtendedDatagram`, `WireCaps.audioEnhanced`).
+    /// 5 ms (240 frames) low-latency stereo Opus (`AudioExtendedDatagram`).
     package static let opus5ms: SystemAudioCodec = SystemAudioCodec(
         id: AudioCodec.opus, capability: WireCaps.audioOpus, channels: 2,
         frames: 240, defaultBitrate: 96_000,

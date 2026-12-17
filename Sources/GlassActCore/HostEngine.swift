@@ -298,7 +298,8 @@ public final class HostEngine: @unchecked Sendable {
     private var lossyTryFlags: ContiguousArray<UInt8>
     /// Negotiated from the viewer's HELLO_OK `WireCaps.lossyTiles` bit.
     public private(set) var lossyTilesNegotiated = false
-    /// Negotiated from the viewer's HELLO_OK `WireCaps.webpl10` bit in 10-bit/HDR sessions.
+    /// Negotiated from the viewer's HELLO_OK `WireCaps.color10Bit` bit in 10-bit/HDR sessions
+    /// (unless disabled via `webpl10Enabled` for A/B benchmarks or tests).
     public private(set) var webpl10Negotiated = false
     /// Test / bench knob: disable 8+2 bit-split VP8L in 10-bit sessions for A/B comparison.
     public var webpl10Enabled = true
@@ -955,7 +956,7 @@ public final class HostEngine: @unchecked Sendable {
     /// `.zip` bundle incorporating `files` (`requestID == 0` when initiated by Viewer;
     /// `requestID >= 1` when answering `sendDiagnosticsCollect`).
     public var onDiagnosticsBundle: ((_ requestID: UInt32, _ files: [String]) -> Void)?
-    /// True once both peers negotiated `WireCaps.diagnosticsBundle` (`1 << 27`).
+    /// True once both peers negotiated `WireCaps.diagnosticsBundle` (`1 << 23`).
     public private(set) var diagnosticsBundleNegotiated = false
     /// Agents: TEXT_INPUT — type this text (the app posts Unicode key events).
     public var onTextInput: ((_ text: String) -> Void)?
@@ -1445,7 +1446,7 @@ public final class HostEngine: @unchecked Sendable {
                     negotiatedVideoCodecs = videoEncoderFactory == nil ? []
                         : videoCodecPreference.filter {
                             let av1Allowed = !colorMode.is10Bit
-                                || (videoAV1FromGlassAct && caps & WireCaps.videoAV1_10Bit != 0)
+                                || (videoAV1FromGlassAct && caps & WireCaps.color10Bit != 0)
                             let gsc4Allowed = !colorMode.is10Bit
                             return ($0 != VideoCodec.av1 || av1Allowed)
                                 && ($0 != VideoCodec.gsc4 || gsc4Allowed)
@@ -1457,7 +1458,7 @@ public final class HostEngine: @unchecked Sendable {
                     reducedFramesNegotiated = !colorMode.is10Bit && videoAV1FromGlassAct && caps & WireCaps.videoReducedFrames != 0
                     multiRegionNegotiated = tandemEnabled && videoCaps & caps & WireCaps.videoMultiRegion != 0
                     lossyTilesNegotiated = !colorMode.is10Bit && caps & WireCaps.lossyTiles != 0
-                    webpl10Negotiated = colorMode.is10Bit && webpl10Enabled && caps & WireCaps.webpl10 != 0
+                    webpl10Negotiated = colorMode.is10Bit && webpl10Enabled && caps & WireCaps.color10Bit != 0
                     updateVideoRateFloor()
                     // The handshake round trip seeds SRTT so the first batch
                     // timeout and tile-governor start are already RTT-aware.
@@ -2303,7 +2304,7 @@ public final class HostEngine: @unchecked Sendable {
         #endif
         let webpLimit = (settleDrain || metalActiveBurst) ? Self.webpTileLimitSettleCap : Self.webpTileLimit
         // 8-bit uses `Opcode.webpl` (0x0A); 10-bit/HDR uses 8+2 bit-split `Opcode.webpl10` (0x0D)
-        // when the Viewer advertises `WireCaps.webpl10` (older 10-bit Viewers stay on LZ4/LZBITMAP).
+        // negotiated with `WireCaps.color10Bit` (unless disabled via `webpl10Enabled` for A/B).
         let useWebPL = !colorMode.is10Bit || webpl10Negotiated
         let tryWebP = useWebPL && qualCount > 0 && qualCount <= webpLimit
         if qualCount > 0 {
@@ -2777,8 +2778,8 @@ public final class HostEngine: @unchecked Sendable {
 
     /// Video caps for HELLO: one bit per codec the encoder factory may be
     /// asked for (none without a factory — `GLASSACT_TILE_ONLY`, agents),
-    /// `videoAV1GlassAct` and `videoAV1_10Bit` beside `videoAV1` when the AV1
-    /// is Glass Act's.
+    /// and `videoAV1GlassAct` beside `videoAV1` when the AV1 is Glass Act's
+    /// (which also supports 10-bit Main Profile on `color10Bit` sessions).
     private var videoCaps: UInt32 {
         guard videoEncoderFactory != nil else { return 0 }
         let av1TenBit = videoAV1FromGlassAct && videoCodecPreference.contains(VideoCodec.av1)
@@ -2789,7 +2790,6 @@ public final class HostEngine: @unchecked Sendable {
         let multiRegion = tandemEnabled && av1TenBit && videoCodecPreference.contains(VideoCodec.hevc)
         return codecs.reduce(0) { $0 | WireCaps.viewerBits(forVideoCodec: $1, glassActAV1: videoAV1FromGlassAct) }
             | (av1Reduced ? WireCaps.videoReducedFrames : 0)
-            | (av1TenBit ? WireCaps.videoAV1_10Bit : 0)
             | (multiRegion ? WireCaps.videoMultiRegion : 0)
     }
     /// Reduced frames (§4.6): the Viewer shows them and the AV1 is Glass Act's, so its regions may

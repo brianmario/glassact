@@ -265,30 +265,31 @@ capture and re-offers a finalized `HELLO` (`geometryFinal`) with the active
 
 **Audio datagrams** use a separate header and one complete encoded
 packet. The entire datagram must fit both the transport limit and 1,200
-bytes. All multi-byte fields are little-endian. Legacy peers (and any session
-without `WireCaps.audioEnhanced`) use the 10-byte `0x41` header:
+bytes. All multi-byte fields are little-endian. Compact 10 ms framing uses
+the 10-byte `0x41` header:
 
 | off | field | type | notes |
 |---|---|---|---|
-| 0 | ver_flags | u8 | `0x41` for legacy v4 audio |
+| 0 | ver_flags | u8 | `0x41` for compact v4 audio |
 | 1 | sequence | u32 | starts at zero within a generation, advances per encoded block |
 | 5 | generation | u16 | advances on restart, codec/duration switch or return from suppressed silence |
 | 7 | zero | u16 | invalid tile count, including for legacy readers that ignore the low flag bits |
 | 9 | codec_id | u8 | active codec (`1` Opus 2.0, `2` Opus 5.1, `3` Opus 7.1, `0` invalid) |
 | 10 | payload | bytes | nonempty (≤ 1,190 B), bounded and checked by the selected decoder |
 
-When both peers negotiate `WireCaps.audioEnhanced` (§3.8), the Host sends
-**extended audio datagrams** (`0x42`, 20-byte header) carrying optional 5 ms
-framing flags and Host monotonic capture timestamps for shared A/V sync (§5):
+When both peers negotiate `WireCaps.systemAudio` and a common `audioCodecs` bit
+(§3.8), the Host sends **extended audio datagrams** (`0x42`, 20-byte header)
+carrying optional 5 ms framing flags, optional piggybacked low-bitrate CELT
+redundancy (`RED`) blocks, and Host monotonic capture timestamps for shared A/V sync (§5):
 
 | off | field | type | notes |
 |---|---|---|---|
-| 0 | ver_flags | u8 | `0x42` for v4 enhanced audio |
+| 0 | ver_flags | u8 | `0x42` for v4 extended audio |
 | 1 | sequence | u32 | starts at zero within a generation, advances per encoded block |
 | 5 | generation | u16 | advances on restart, codec/duration switch or return from suppressed silence |
 | 7 | zero | u16 | invalid tile count so tile parsers reject it |
 | 9 | codec_id | u8 | active codec (`1` stereo, `2` 5.1, `3` 7.1) |
-| 10 | flags | u8 | bit 0: `frameDuration5ms` (`0` = 10 ms / 480 frames, `1` = 5 ms / 240 frames); bit 1: `hasRedundancy` (`WireCaps.audioRedundancy`); bit 2: `redStereoFallback` (RED blocks are 2.0 stereo downmix for 5.1/7.1, valid only with bit 1); bits 3–7 reserved 0 |
+| 10 | flags | u8 | bit 0: `frameDuration5ms` (`0` = 10 ms / 480 frames, `1` = 5 ms / 240 frames); bit 1: `hasRedundancy` (piggybacked CELT `RED`); bit 2: `redStereoFallback` (RED blocks are 2.0 stereo downmix for 5.1/7.1, valid only with bit 1); bits 3–7 reserved 0 |
 | 11 | red_count | u8 | `0` when `hasRedundancy == 0`; `1–2` piggybacked RED block count when `hasRedundancy == 1` |
 | 12 | capture_ts_us | u64 | Host monotonic capture timestamp (µs; `0` if unavailable) |
 | 20 | [red_blocks] | bytes | Present only when `hasRedundancy == 1`: `red_count` blocks of `{offset u8 (1–8), len u8 (≥ 2), celt_bytes[len]}` covering `sequence - offset` |
@@ -354,7 +355,7 @@ emits zero `0x43` packets, and sets `hasRedundancy = 0` (0 % overhead).
 | 0x0A | WEBPL | VP8L lossless (`exact = 1`, encoded by `rust/webp` on CPU or `MetalVP8LTileEncoder` on Apple-silicon GPU; decoded by `rust/webp`) of RAW |
 | 0x0B | DELTA | `mode u8, baseHash u64, [x,y,w,h u8 if mode 1], inner u8, inner…`. Mode 0 = whole-tile XOR against the base; mode 1 = an absolute sub-rect. The viewer applies it only if its tile hashes to `baseHash`, else it NACKs |
 | 0x0C | WEBP | VP8 lossy (`rust/webp`, single-pass fast mode) of RAW — transient paint for actively churning tiles when no video region can form (§4.3). Sent only to viewers advertising `lossyTiles` (§3.8) in 8-bit modes; advances `tileSeq` under LWW and is overwritten by a lossless record once the tile holds still (INV-8) |
-| 0x0D | WEBPL10 | `{lsbMode u8, msbLen varint, msbVP8L[msbLen], lsbData…}` — 8+2 bit-split lossless VP8L for 10-bit `'l10r'` (`RGB10A2`, `pixfmt = 2`) tiles and sub-rects (§4.3). MSB8 BGRA (`B8 = b10 >> 2`, `G8 = g10 >> 2`, `R8 = r10 >> 2`, `A8 = 0xFC \| a2`) is encoded as RFC 9649 `exact = 1` VP8L (`rust/webp` CPU or `MetalVP8LTileEncoder` `pixelMode = 1` on Apple-silicon GPU); 6-bit RGB LSBs `((r10 & 3) << 4) \| ((g10 & 3) << 2) \| (b10 & 3)` follow per `WebPL10LSBMode`: `0` = `const` (1 B `0...63`), `1` = `packed6Raw` (`(px × 6 + 7) / 8` B, 4 px → 3 LE bytes), `2` = `packed6LZ4`, `3` = `packed6LZBITMAP`, `4` = `msbTop2` (0 B: every pixel satisfies `c10 == (c8 << 2) \| (c8 >> 6)`). Sent only in 10-bit/HDR sessions when the viewer advertises `WireCaps.webpl10` (§3.8); rejected in 8-bit modes |
+| 0x0D | WEBPL10 | `{lsbMode u8, msbLen varint, msbVP8L[msbLen], lsbData…}` — 8+2 bit-split lossless VP8L for 10-bit `'l10r'` (`RGB10A2`, `pixfmt = 2`) tiles and sub-rects (§4.3). MSB8 BGRA (`B8 = b10 >> 2`, `G8 = g10 >> 2`, `R8 = r10 >> 2`, `A8 = 0xFC \| a2`) is encoded as RFC 9649 `exact = 1` VP8L (`rust/webp` CPU or `MetalVP8LTileEncoder` `pixelMode = 1` on Apple-silicon GPU); 6-bit RGB LSBs `((r10 & 3) << 4) \| ((g10 & 3) << 2) \| (b10 & 3)` follow per `WebPL10LSBMode`: `0` = `const` (1 B `0...63`), `1` = `packed6Raw` (`(px × 6 + 7) / 8` B, 4 px → 3 LE bytes), `2` = `packed6LZ4`, `3` = `packed6LZBITMAP`, `4` = `msbTop2` (0 B: every pixel satisfies `c10 == (c8 << 2) \| (c8 >> 6)`). Sent only in 10-bit/HDR sessions (`WireCaps.color10Bit`, §3.8); rejected in 8-bit modes |
 
 - **Inner opcodes** (inside DELTA and CACHE STORE) are one of 0x01, 0x02, 0x09, 0x0A or 0x0D (`0x0C WEBP` is never valid as an inner opcode).
 - **Cache** has 4096 slots on each end. The host allocates slots.
@@ -407,8 +408,8 @@ emits zero `0x43` packets, and sets `hasRedundancy = 0` (0 % overhead).
 | 0x1D | HOST_NOTICE | H→V | code u8 (`HostNotice`: 0 none, 1 the host's session is off the screen, 2 the host's screen is locked). Sent on a change, and at the handshake while one is in force. Viewers ignore codes they don't know |
 | 0x1E | VIEWER_BYE | V→H | reason u8 (`ViewerBye`: 1 its user disconnected or closed the window, 2 its user quit, 3 nothing from the host, redialing, 4 the session failed at the viewer, redialing). The control stream's last message: the viewer then ends the stream and gives the host 1 s to hang up before closing (a quitting Viewer waits that long). Hosts treat codes they don't know as no goodbye |
 | 0x1F | HOST_DISPLAY | H→V | width u16, height u16: the pixel size of the display the host shares, its current mode's. Sent at the handshake and on a change, only to a viewer whose HELLO_OK carries `hostDisplaySize` (§3.8), never in single-window mode. The viewer shows it beside its picture's size where they differ (Scale Down, a halved capture). Display only |
-| 0x20 | AUDIO_CONFIG | V→H | bitrateBPS u32 (`0` = layout default, else clamped to layout bounds), frameDuration u8 (`0` = 10 ms, `1` = 5 ms), fecMode u8 (`0` = automatic, `1` = off, `2` = on), reserved u16 (`0`). Fixed 8 B. Sent at handshake and on live Viewer menu changes only when `audioEnhanced` (§3.8) is negotiated; preserved across in-session geometry rebuilds |
-| 0x21 | AUDIO_FEEDBACK | V→H | generation u16, lossPermille u16 (pre-FEC true network loss), unrecoveredPermille u16 (post-FEC concealments), jitterUS u32, playoutDelayUS u32. Fixed 14 B. Sent only while audio is actively playing (2 Hz steady, 100 ms fast trigger on loss; zero idle traffic, INV-10) when `audioEnhanced` (§3.8) is negotiated |
+| 0x20 | AUDIO_CONFIG | V→H | bitrateBPS u32 (`0` = layout default, else clamped to layout bounds), frameDuration u8 (`0` = 10 ms, `1` = 5 ms), fecMode u8 (`0` = automatic, `1` = off, `2` = on), reserved u16 (`0`). Fixed 8 B. Sent at handshake and on live Viewer menu changes only when `systemAudio` and a common `audioCodecs` bit (§3.8) are negotiated; preserved across in-session geometry rebuilds |
+| 0x21 | AUDIO_FEEDBACK | V→H | generation u16, lossPermille u16 (pre-FEC true network loss), unrecoveredPermille u16 (post-FEC concealments), jitterUS u32, playoutDelayUS u32. Fixed 14 B. Sent only while audio is actively playing (2 Hz steady, 100 ms fast trigger on loss; zero idle traffic, INV-10) when `systemAudio` and a common `audioCodecs` bit (§3.8) are negotiated |
 | 0x22 | DIAGNOSTICS_COLLECT | H→V | requestID u32 (`≥ 1`). Fixed 4 B. Asks a `diagnosticsBundle` (§3.8) Viewer to flush `SessionLog`, upload `viewer-snapshot.json`, single-host 24 h logs, and crash reports via `VIEWER_LOG` (`0x14`), and answer with `DIAGNOSTICS_BUNDLE` echoing `requestID` (§13) |
 | 0x23 | DIAGNOSTICS_BUNDLE | V→H | requestID u32 (`0` = Viewer-initiated trigger, `≥ 1` = answering `DIAGNOSTICS_COLLECT`), count u8 (`0–32`), then `count` × (nameLen u8, bare safe filename UTF-8). Asks the Host to assemble a unified `.zip` diagnostics bundle incorporating `files` (§13) |
 | 0x24 | DIAGNOSTICS_RESULT | H→V | requestID u32, status u8 (`DiagnosticsStatus`: `0` ok, `1` busy, `2` failed; unknown codes treated as non-fatal failures per §12), msgLen u8 (`0–160`), message UTF-8 (on `ok`, the saved `.zip` filename on the Host, §13) |
@@ -478,9 +479,9 @@ byte t/8, LSB first. Missing trailing bytes count as 0.
   2 (H.264) is reserved. 0x7E and 0x7F are mock codecs for tests.
 - `KeyframeCodec`: 1 = striped VP8L (lossless), 2 = reserved (JXL),
   3 = striped WebP-lossy (8-bit transient paint), 4 = striped `WEBPL10`
-  (10-bit 8+2 bit-split lossless, `pixfmt = 2` + `WireCaps.webpl10`),
+  (10-bit 8+2 bit-split lossless, `pixfmt = 2` + `WireCaps.color10Bit`),
   5 = striped MSB8 WebP-lossy (10-bit transient first paint, `pixfmt = 2` +
-  `WireCaps.webpl10`; decoded 8-bit BGRA expands via `(c8 << 2) | (c8 >> 6)`
+  `WireCaps.color10Bit`; decoded 8-bit BGRA expands via `(c8 << 2) | (c8 >> 6)`
   with `a = 3`). Codecs 3 and 5 are transient paints: they never advance
   `tileSeq` and are never ACKed. `KeyframeApplier` drops codecs 4 and 5 in
   8-bit sessions and drops codec 3 in 10-bit sessions.
@@ -506,20 +507,16 @@ byte t/8, LSB first. Missing trailing bytes count as 0.
 | 12 | hostDisplaySize | the viewer shows the shared display's size: a host sends it HOST_DISPLAY (§3.5). Only the viewer's bit matters |
 | 13 | lossyTiles | the viewer decodes `Opcode.webp` (`0x0C`, transient lossy VP8 tiles for churning motion when no video region can form, §4.3). Only the viewer's bit matters: interactive Viewers advertise it; lossless-only headless agents (`video: false`) and older Viewers omit it and never receive `0x0C` |
 | 14 | highRefresh | the Host offers capture up to 120 Hz. A Viewer on a display above 60 Hz echoes the offer in HELLO_OK, including its first geometry request. Both bits are required (§4.1, §4.10) |
-| 15 | systemAudio | both peers support sharing system output, subject to Host consent (§4.1) |
-| 16 | audioOpus | Opus, codec ID 1, 48 kHz stereo, one 10 ms frame per packet |
+| 15 | systemAudio | both peers support sharing system output, subject to Host consent (§4.1): `0x42` extended audio datagrams (10 ms or 5 ms framing, Host capture timestamps, and piggybacked low-bitrate CELT `RED` redundancy), `0x43` strided XOR FEC parity datagrams, and `0x20 AUDIO_CONFIG` / `0x21 AUDIO_FEEDBACK` control TLVs when paired with at least one common `audioCodecs` bit |
+| 16 | audioOpus | Opus, codec ID 1, 48 kHz stereo, one 10 ms or 5 ms frame per packet |
 | 17 | colorP3 | Display P3 wide color gamut (§3.2). With `pixfmt = 1`, 8-bit BGRA pixels are Display P3; with `pixfmt = 2`, 10-bit `RGB10A2` pixels are Display P3 |
-| 18 | color10Bit | 10-bit `PixelFormat.rgb10a2` (`pixfmt = 2`, `'l10r'`) lossless tiles and 10-bit video (HEVC `Main10` / `P010`, or 10-bit AV1 Main Profile when `videoAV1_10Bit` is also negotiated, §3.2, §4.6). Requires `colorP3` |
-| 19 | colorHDR | Display P3 PQ HDR/EDR (`CGColorSpace.displayP3_PQ`, ST 2084, 203-nit SDR white) over `pixfmt = 2` and 10-bit PQ video (HEVC Main10 PQ, or 10-bit AV1 PQ when `videoAV1_10Bit` is also negotiated, §3.2, §4.6, §5). Requires `colorP3` and `color10Bit` |
-| 20 | audioOpus51 | Opus Multistream 5.1 surround, codec ID 2, RFC 7845 Mapping Family 1 (4 streams / 2 coupled: `(FL, FR)`, `(RL, RR)`, `FC`, `LFE`), 48 kHz, one 10 ms frame per packet |
-| 21 | audioOpus71 | Opus Multistream 7.1 surround, codec ID 3, RFC 7845 Mapping Family 1 (5 streams / 3 coupled: `(FL, FR)`, `(SL, SR)`, `(RL, RR)`, `FC`, `LFE`), 48 kHz, one 10 ms (or 5 ms with `audioEnhanced`) frame per packet |
-| 22 | audioEnhanced | Enhanced audio pipeline: `0x42` extended audio datagrams (5 ms packet option + Host capture timestamps), `0x43` strided XOR FEC parity datagrams, and `0x20 AUDIO_CONFIG` / `0x21 AUDIO_FEEDBACK` control TLVs. Both peers must advertise it; legacy peers stay on `0x41` (§12) |
-| 23 | videoAV1_10Bit | 10-bit AV1 Main Profile (`seq_profile = 0`, `high_bitdepth = 1`, 4:2:0, `av1C` byte 2 `0x4C`) for `.p3_10` SDR and `.p3HDR10` PQ HDR sessions (§4.6, §5). Advertised by Hosts with Glass Act's hybrid AV1 encoder and Viewers whose active AV1 decoder handles 10-bit (`VTRegionDecoder.canDecodeAV1_10Bit` P010 or `OwnAV1RegionDecoder`). Released peers omit it and fall back to HEVC Main10 |
-| 24 | audioRedundancy | Piggybacked low-bitrate secondary CELT redundancy (`RED`) inside `0x42` extended audio datagrams (`hasRedundancy` / `redStereoFallback` flags, 1–2 delayed `{offset, len, celt}` blocks ahead of the primary payload, §3.3, §4.1, §5). Requires `audioEnhanced`. Cuts 5 % loss FEC overhead to ~7–17 % on 5.1/7.1 and ~22–30 % on Stereo with zero extra UDP packets and 5–20 ms lookahead; peers without it fall back to `0x43` strided XOR (§12) |
-| 25 | webpl10 | Viewer → host in `HELLO_OK`: the viewer decodes 8+2 bit-split 10-bit lossless VP8L tiles (`Opcode.webpl10 = 0x0D`, top-level and inside `DELTA`/`CACHE`), striped 10-bit lossless keyframes (`KeyframeCodec.webpl10Striped = 4`), and MSB8 striped 10-bit lossy cold-start first paints (`KeyframeCodec.webpLossy10Striped = 5`, §3.4, §3.7, §4.3, §4.7). Only the viewer's bit matters: older 10-bit Viewers omit it and stay on `LZ4`/`LZBITMAP`/`RAW` tiles without 10-bit WebP keyframes (§12) |
-| 26 | videoMultiRegion | 2-region spatial tandem video (§4.6, §5): the Host may split a large high-refresh display (≥ 8 MP, e.g. 4K/5K at 120 Hz) horizontally into two disjoint regions (region 0 top VT HEVC + region 1 bottom Glass Act Hybrid AV1) decoded concurrently on the Viewer and composited in one Metal pass. Advertised by Hosts with Glass Act AV1 + HEVC (`tandemEnabled`) and Viewers with hardware AV1 + HEVC decode; released peers omit it and stay on 1-region video (§12) |
-| 27 | diagnosticsBundle | Unified Host-assembled `.zip` diagnostics bundles (§3.5, §13): bidirectional `DIAGNOSTICS_COLLECT` (`0x22`), `DIAGNOSTICS_BUNDLE` (`0x23`), and `DIAGNOSTICS_RESULT` (`0x24`) orchestration layered on `VIEWER_LOG` (`0x14`). Advertised by Hosts with `viewerLogs` enabled and echoed in `HELLO_OK` by Viewers; released peers omit it and fall back to `VIEWER_LOG`-only upload or immediate Host-only export (§12) |
-| 28 | videoGSC4 | GPU-native 8-bit 4:4:4 `YCoCg-R` `GSC4` video regions (`VideoCodec.gsc4 = 4`, §3.7, §4.6, §5). Advertised by Apple-silicon Hosts (unless `GLASSACT_NO_GSC4=1`) for 8-bit SDR (`.sRGB8`, `.p3_8`) sessions and echoed in `HELLO_OK` by Viewers when the user opts in (**Use GSC4 4:4:4 video**, default off), an `Apple7+` Metal 3.1 GPU is available, iPad Low Power Mode is off, and the remote canvas `(width, height)` fits `GSCRegionDecoder.fitsMetalWorkingSet`; never advertised or accepted on 10-bit / PQ HDR sessions (which stay on 10-bit Hybrid AV1 or HEVC Main10), and omitted by released peers (§12) |
+| 18 | color10Bit | 10-bit `PixelFormat.rgb10a2` (`pixfmt = 2`, `'l10r'`) lossless tiles (including 8+2 bit-split VP8L `Opcode.webpl10 = 0x0D`, `KeyframeCodec.webpl10Striped = 4`, and `KeyframeCodec.webpLossy10Striped = 5` MSB8 lossy first paint, §3.4, §3.7, §4.3, §4.7) and 10-bit video (HEVC `Main10` / `P010`, or 10-bit AV1 Main Profile when `videoAV1` or `videoAV1GlassAct` is also negotiated with Glass Act's hybrid AV1 encoder, §3.2, §4.6). Requires `colorP3` |
+| 19 | colorHDR | Display P3 PQ HDR/EDR (`CGColorSpace.displayP3_PQ`, ST 2084, 203-nit SDR white) over `pixfmt = 2` and 10-bit PQ video (HEVC Main10 PQ, or 10-bit AV1 PQ when `videoAV1` or `videoAV1GlassAct` is also negotiated, §3.2, §4.6, §5). Requires `colorP3` and `color10Bit` |
+| 20 | audioOpus51 | Opus Multistream 5.1 surround, codec ID 2, RFC 7845 Mapping Family 1 (4 streams / 2 coupled: `(FL, FR)`, `(RL, RR)`, `FC`, `LFE`), 48 kHz, one 10 ms or 5 ms frame per packet |
+| 21 | audioOpus71 | Opus Multistream 7.1 surround, codec ID 3, RFC 7845 Mapping Family 1 (5 streams / 3 coupled: `(FL, FR)`, `(SL, SR)`, `(RL, RR)`, `FC`, `LFE`), 48 kHz, one 10 ms or 5 ms frame per packet |
+| 22 | videoMultiRegion | 2-region spatial tandem video (§4.6, §5): the Host may split a large high-refresh display (≥ 8 MP, e.g. 4K/5K at 120 Hz) horizontally into two disjoint regions (region 0 top VT HEVC + region 1 bottom Glass Act Hybrid AV1) decoded concurrently on the Viewer and composited in one Metal pass. Advertised by Hosts with Glass Act AV1 + HEVC (`tandemEnabled`) and Viewers with hardware AV1 + HEVC decode; released peers omit it and stay on 1-region video (§12) |
+| 23 | diagnosticsBundle | Unified Host-assembled `.zip` diagnostics bundles (§3.5, §13): bidirectional `DIAGNOSTICS_COLLECT` (`0x22`), `DIAGNOSTICS_BUNDLE` (`0x23`), and `DIAGNOSTICS_RESULT` (`0x24`) orchestration layered on `VIEWER_LOG` (`0x14`). Advertised by Hosts with `viewerLogs` enabled and echoed in `HELLO_OK` by Viewers; released peers omit it and fall back to `VIEWER_LOG`-only upload or immediate Host-only export (§12) |
+| 24 | videoGSC4 | GPU-native 8-bit 4:4:4 `YCoCg-R` `GSC4` video regions (`VideoCodec.gsc4 = 4`, §3.7, §4.6, §5). Advertised by Apple-silicon Hosts (unless `GLASSACT_NO_GSC4=1`) for 8-bit SDR (`.sRGB8`, `.p3_8`) sessions and echoed in `HELLO_OK` by Viewers when the user opts in (**Use GSC4 4:4:4 video**, default off), an `Apple7+` Metal 3.1 GPU is available, iPad Low Power Mode is off, and the remote canvas `(width, height)` fits `GSCRegionDecoder.fitsMetalWorkingSet`; never advertised or accepted on 10-bit / PQ HDR sessions (which stay on 10-bit Hybrid AV1 or HEVC Main10), and omitted by released peers (§12) |
 | 31 | displayList | the host lists its displays and shares the one the viewer picks (DISPLAY_LIST, DISPLAY_SELECT, §4.10). Only the host's bit matters. Bit 31 and types 0x60–0x62 are Duo Desktop's (github.com/Stratechery/duo-desktop), taken as its builds send them |
 
 **Color negotiation (`ColorMode`, `ColorPreference`).** Both peers compute the
@@ -544,7 +541,8 @@ The Host chooses the highest common codec in preference order (`7.1 > 5.1 > 2.0`
 and can switch within the intersection (for example, stepping down to stereo on
 a new `generation`) without another handshake. `HostShareServer.preferredAudioCodec`
 can request a codec ID during a session. An unavailable ID leaves selection
-in Host preference order. When both peers advertise `audioEnhanced`, the Viewer
+in Host preference order. When system audio (`systemAudio` + a common
+`audioCodecs` bit) is negotiated, the Viewer
 also sends `AUDIO_CONFIG` (`0x20`) specifying its `AudioBitratePreset` (`Low`,
 `Balanced`, `High`, or `Studio` — scaled per Stereo / 5.1 / 7.1 and resolved
 against the actually negotiated layout if the Host cannot supply surround),
@@ -690,7 +688,7 @@ Host audio capture has two paths:
 
 On its own serial queue, `SystemAudioEncoder` groups planar or interleaved
 N-channel PCM into blocks of the selected size (`480` frames = 10 ms default, or
-optional `240` frames = 5 ms Low Latency when `audioEnhanced` is negotiated,
+optional `240` frames = 5 ms Low Latency via `AUDIO_CONFIG`,
 cutting packetization + framing + 2.5 ms CELT lookahead from 12.5 ms to 7.5 ms).
 Both capture backends attach Host monotonic capture timestamps (`capture_ts_us`
 on `0x42`): ScreenCaptureKit converts `CMSampleBuffer` PTS via an anchored
@@ -716,7 +714,7 @@ anchors. Opus is the codec family:
   new `generation`, keeping every packet inside the 1,180-byte `0x42` ceiling.
 
 **Adaptive audio FEC (`AdaptiveAudioFECController` + `AudioREDEncoder` / `AudioFECEncoder`):**
-when `audioEnhanced` is negotiated and `fecMode == .automatic` (the default),
+when system audio is negotiated and `fecMode == .automatic` (the default),
 FEC starts `.off` (**0 % bandwidth, packet, CPU, and latency tax on clean LAN**).
 `AdaptiveAudioFECController` smooths `AUDIO_FEEDBACK` pre-FEC `lossPermille`
 and post-FEC `unrecoveredPermille` with a time-weighted EWMA (`τ = 1.5 s`,
@@ -725,7 +723,7 @@ spikes), fast-attacks `.off → tier 1` on first loss, gates every higher-tier
 escalation strictly on actual residual `unrecoveredPermille > 0` after a
 post-escalation settling grace (400–600 ms), and steps down smoothly one tier
 every 5 s as the path improves:
-- **With `WireCaps.audioRedundancy` (default between current peers):**
+- **Piggybacked CELT redundancy (`RED`, default):**
   `AudioREDEncoder` piggybacks 1–2 compact low-bitrate stereo CELT fallback
   blocks (`24–48 kbit/s` for 2.0 Stereo scaled to primary bitrate/frame size;
   `40–48 kbit/s` unity-loudness stereo downmix for 5.1/7.1 Surround;
@@ -736,7 +734,7 @@ every 5 s as the path improves:
   `.redDouble` (`offsets = 1, 3`, 15/30 ms lookahead under sustained severe
   loss or 3-packet bursts). Tiny DTX silence-tail frames skip RED
   (`primaryPayloadBytes <= redBytes`) to preserve `INV-10`.
-- **With `WireCaps.audioEnhanced` only (zero-wire-change compatibility path):**
+- **Strided XOR parity (`0x43`, optional / bench comparison path):**
   `AudioFECEncoder` emits `0x43` strided XOR parity stepping through `.light`
   (`K=4, S=1` at 5 ms = 25 %; `K=3, S=1` at 10 ms = 33 %), `.burst` (`K=2, S=2`
   = 50 %, recovering 2-packet bursts within playout headroom), and `.heavy`
@@ -844,10 +842,9 @@ re-hashing the whole frame or re-diffing an active video region.
   first picture is the video sync frame.
 - Otherwise (a video-less session, or the encoder refused to start) the host
   sends a lossy q90 first paint (`KeyframeCodec` 3 in 8-bit modes;
-  `KeyframeCodec` 5 MSB8-VP8 in 10-bit/HDR modes when `WireCaps.webpl10` is
-  negotiated) followed by a lossless striped keyframe (`KeyframeCodec` 1 in
-  8-bit modes; `KeyframeCodec` 4 `WEBPL10` in 10-bit/HDR with `webpl10`,
-  §4.7). Older 10-bit Viewers without `webpl10` fall straight through to tiles.
+  `KeyframeCodec` 5 MSB8-VP8 in 10-bit/HDR modes) followed by a lossless
+  striped keyframe (`KeyframeCodec` 1 in 8-bit modes; `KeyframeCodec` 4
+  `WEBPL10` in 10-bit/HDR modes, §4.7).
 
 **4. Scroll detection** runs before the batch claims its seq (§4.8), scoped to
 fresh tiles outside any active video region (`worklistFresh >= scrollMinQualified`)
@@ -917,8 +914,8 @@ residuals into the fresh set (`worklistFresh`).
   (`INV-8`) and clearing `lossyPending` on ACK.
 - **10-bit tile coding (`pixfmt = 2`):** packed `RGB10A2` splits 10-bit
   channels across byte boundaries, so plain 8-bit `VP8L` (`0x0A`) and lossy
-  VP8 churning tiles (`0x0C WEBP`) are skipped on `colorMode.is10Bit`. When
-  the viewer advertises `WireCaps.webpl10` (§3.8), the host enables 8+2
+  VP8 churning tiles (`0x0C WEBP`) are skipped on `colorMode.is10Bit`. With
+  `WireCaps.color10Bit` (§3.8), the host uses 8+2
   bit-split lossless VP8L (`Opcode.webpl10 = 0x0D`, `WebPL10Codec` + NEON/SSE2
   `rust/webp/src/rgb10a2.rs`) across full tiles, partial edge tiles, `CACHE
   STORE_APPLY`, and `DELTA` modes 0/1:
@@ -935,7 +932,8 @@ residuals into the fresh set (`worklistFresh`).
     `k_vp8l_transform`) overlapped with CPU `extractRGB10A2LSB6` + LZ4
     compression (`MetalLsbMeta`), assembling `0x0D` payloads in the merge pass
     with zero steady-state heap allocations (`INV-7`).
-  - older 10-bit Viewers without `WireCaps.webpl10` skip `webpl10` probes and
+  - when `webpl10` is disabled (`--no-webpl10` / `webpl10Enabled = false`),
+    10-bit sessions skip `webpl10` probes and
     converge exact bit-for-bit (`INV-8`) through `RAW`, `LZ4`, `LZBITMAP`,
     `DELTA`, `CACHE`, and `SCROLL`.
 - **DELTA** is tried only on settled tiles (§4.8), and it must strictly beat the
@@ -1050,9 +1048,9 @@ first negotiated codec whose encoder starts; START carries its id.
   is excluded by both `HostEngine` (omitted from `HELLO` `videoCaps` and
   `negotiatedVideoCodecs`) and `ViewerEngine.applyVideoStart` so 10-bit SDR and
   PQ HDR sessions stay seamlessly on 10-bit Hybrid AV1 or HEVC Main10:
-  - **10-bit AV1 (`WireCaps.videoAV1_10Bit`, bit 23):** when the Host runs
+  - **10-bit AV1 (`WireCaps.color10Bit` + `videoAV1` / `videoAV1GlassAct`):** when the Host runs
     Glass Act's hybrid AV1 encoder (`videoAV1FromGlassAct`) and the Viewer
-    advertises `videoAV1_10Bit` (plus `videoAV1` or `videoAV1GlassAct`), video
+    echoes `color10Bit` alongside `videoAV1` or `videoAV1GlassAct`, video
     negotiates 10-bit AV1 Main Profile (`seq_profile = 0`, `high_bitdepth = 1`,
     4:2:0, `av1C` byte 2 `0x4C`) ahead of HEVC Main10. `HybridRegionEncoder`
     converts `'l10r'` (`RGB10A2`) directly into pooled 10-bit shared
@@ -1066,8 +1064,8 @@ first negotiated codec whose encoder starts; START carries its id.
     transforms, motion compensation, IntraBC, palettes, Metal `*_16`
     deblocking/CDEF post-filters, and bitstream writer run bit-exact 10-bit.
     `videoReducedFrames` stays disabled on 10-bit sessions.
-  - **HEVC Main10 fallback:** when `videoAV1_10Bit` is absent (released
-    Viewers, AV1 turned off, Intel/VM Hosts, or hardware without 10-bit AV1
+  - **HEVC Main10 fallback:** when AV1 is omitted from `HELLO_OK` (AV1 turned
+    off, Intel/VM Hosts, or hardware without 10-bit AV1
     decode), video runs on hardware `HEVC_Main10_AutoLevel` fed from a `'l10r'`
     pixel-buffer pool and tagged P3-D65 / sRGB / BT.709 for SDR or P3-D65 /
     SMPTE ST 2084 PQ / BT.2020 for HDR.
@@ -1077,7 +1075,7 @@ first negotiated codec whose encoder starts; START carries its id.
   (**Use GSC4 4:4:4 video** and **Use AV1 video**, both default off), so codec
   selection remains the Viewer's choice; every default session runs HEVC.
 - **GPU-native 4:4:4 screen codec (`GSC4`, `VideoCodec.gsc4 = 4`,
-  `WireCaps.videoGSC4` bit 28; `GlassActGSCVideo` / `GlassActGSCDecode`,
+  `WireCaps.videoGSC4` bit 24; `GlassActGSCVideo` / `GlassActGSCDecode`,
   `rust/gpu-codec`):** std-only Rust + MSL 3.1 zero-chain screen codec running
   reversible `YCoCg-R` with adaptive `0` / `4:2:0` / `4:4:4` chroma, `32→16→8`
   R-D partitioning, `DCT`/`H_DCT`/`V_DCT`/`IDTX`/`DPCM`, 8-tap quarter-pel
@@ -1096,7 +1094,7 @@ first negotiated codec whose encoder starts; START carries its id.
   `GSCRegionDecoder` runs on all `Apple7+` Macs (M1+) and iPads (A14+/M-series,
   suppressed under iPadOS Low Power Mode and per-`HELLO` `fitsMetalWorkingSet`
   checks) with a bit-exact CPU `DecoderSession` fallback.
-- **2-region spatial tandem (`WireCaps.videoMultiRegion`, bit 26; `GLASSACT_NO_TANDEM=1`
+- **2-region spatial tandem (`WireCaps.videoMultiRegion`, bit 22; `GLASSACT_NO_TANDEM=1`
   to opt out):** a single 5K encoder peaks around 55–65 fps on Apple Silicon
   (either hardware VT HEVC on the Media Engine or Hybrid AV1 on GPU+CPU). When
   `allowedVideoCodecs.first == VideoCodec.av1` — yielding automatically while
@@ -1158,14 +1156,14 @@ first negotiated codec whose encoder starts; START carries its id.
     is decoupled from all shipping products (`Host`, `Viewer`, iPad `Viewer`,
     and `glassact` CLI) and kept strictly in tests and `glassact-bench` as an
     independent AV1 spec oracle and comparison baseline.
-  - A Viewer with VideoToolbox's AV1 (M3 and later) decodes any AV1 and
-    offers caps bits 1 and 7 (plus bit 23 `videoAV1_10Bit` when
-    `VTRegionDecoder.canDecodeAV1_10Bit` verifies hardware 10-bit P010 and
-    `'l10r'` session creation). One without it decodes with Glass Act's own
-    decoder (`OwnAV1RegionDecoder`), which takes only the hybrid's toolset
-    (both 8-bit and 10-bit), and offers bits 7 and 23 but not 1 (both offer
-    bit 8, reduced frames, below, for 8-bit sessions).
-    Its region decoder is VideoToolbox's whenever
+  - A Viewer with VideoToolbox's AV1 (M3 and later) decodes any AV1 (8-bit
+    and 10-bit, verified by `VTRegionDecoder.canDecodeAV1_10Bit` for P010 and
+    `'l10r'` session creation) and offers caps bits 1 and 7 (stripping AV1
+    bits on 10-bit `HELLO` only if `supportsAV1_10Bit` is false). One without
+    hardware AV1 decodes with Glass Act's own decoder (`OwnAV1RegionDecoder`),
+    which takes only the hybrid's toolset (both 8-bit and 10-bit), and offers
+    bit 7 but not 1 (both offer bit 8, reduced frames, below, for 8-bit
+    sessions). Its region decoder is VideoToolbox's whenever
     it has it, since only then can an older libaom Host's streams come.
   - A Host whose AV1 is Glass Act's sends it under bit 1 or 7; an older
     released Host whose AV1 is libaom's sends it only under bit 1. Released
@@ -1546,8 +1544,8 @@ serviced tick, even if the region didn't change.
 ≥ 1.8 MB/s send rate, effort 1 below) and sent as KEYFRAME on the reliable
 video stream: `KeyframeCodec.vp8lStriped` (1) in 8-bit sessions, or
 `KeyframeCodec.webpl10Striped` (4, 8+2 bit-split `WebPL10Codec` per stripe) in
-10-bit/HDR sessions when `WireCaps.webpl10` is negotiated (older 10-bit
-Viewers without `webpl10` fall straight through to tiles). The covered tiles
+10-bit/HDR sessions (`WireCaps.color10Bit`; skipped only when `webpl10Enabled`
+is disabled). The covered tiles
 go in flight under the keyframe's seq.
 
 **Applying:**
@@ -1565,7 +1563,7 @@ go in flight under the keyframe's seq.
 - the cold-start fallback when the video encoder fails to start.
 
 **Transient lossy paints** (`KeyframeCodec` 3 in 8-bit, `KeyframeCodec` 5
-MSB8-VP8 in 10-bit/HDR with `webpl10`) are the cold-start first paint. They
+MSB8-VP8 in 10-bit/HDR) are the cold-start first paint. They
 blit without advancing `tileSeq` and are never ACKed; codec 5 decodes MSB8
 VP8 into `'l10r'` RGB10A2 via `(c8 << 2) | (c8 >> 6)` (`a = 3`) so the
 Viewer shows an immediate full-resolution picture while the lossless
@@ -2130,7 +2128,7 @@ quiet frames (`< -40 dBFS`), and during continuous loud audio `AudioTimeScaler`
 applies click-free ±0.2 % (`±1` PCM frame per 10 ms, endpoint-preserving linear
 micro-resampling) while `nudgeDeadline(byFrames:)` keeps the timer phase-locked
 to Core Audio's DAC clock (also tracking long-term Host/Viewer crystal drift).
-When piggybacked RED blocks arrive inside `0x42` (`WireCaps.audioRedundancy`),
+When piggybacked RED blocks arrive inside `0x42` (`hasRedundancy`),
 `SystemAudioPlayout` stores them in a separate fixed 16-slot RED ring (zero
 allocations, `INV-7`) keyed by extrapolated sequence and Host capture timestamp,
 so any reordered primary packet arriving before its playout deadline always wins

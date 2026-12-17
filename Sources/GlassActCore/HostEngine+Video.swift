@@ -1477,7 +1477,7 @@ extension HostEngine {
     /// (or Glass Act's kernels finishing compilation) moves the live region up (`upgradeRegionCodec`).
     var allowedVideoCodecs: [UInt8] {
         // `negotiatedVideoCodecs` already excludes GSC4 in 10-bit mode and AV1 in 10-bit mode
-        // unless Glass Act's hybrid encoder and `WireCaps.videoAV1_10Bit` were both negotiated.
+        // unless Glass Act's hybrid encoder and `color10Bit` + (`videoAV1`|`videoAV1GlassAct`) were negotiated.
         var pool = negotiatedVideoCodecs
         if gsc4UnavailableForCurrentGrid {
             let withoutGSC4 = pool.filter { $0 != VideoCodec.gsc4 }

@@ -231,7 +231,7 @@ import os
 
     @Test func redundancyCaptureZeroCleanOverheadAndPiggybackedREDOnLoss() throws {
         let capture = try #require(SystemAudioCapture(codecs: SystemAudioCodec.supported))
-        #expect(capture.capabilities & WireCaps.audioRedundancy != 0)
+        #expect(capture.capabilities & (WireCaps.systemAudio | WireCaps.audioOpus) == (WireCaps.systemAudio | WireCaps.audioOpus))
         let source = ObjectIdentifier(NSObject.self)
         let received = OSAllocatedUnfairLock(initialState: [(AudioWirePacket, Data)]())
         capture.setSink(

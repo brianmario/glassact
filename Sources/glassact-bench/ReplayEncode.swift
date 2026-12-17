@@ -79,7 +79,6 @@ func cmdReplayEncode(_ reader: ScapReader, traceName: String, opts: Options) thr
     if opts.has("no-webpl10") { host.webpl10Enabled = false }
     let helloCaps: UInt32 = (opts.has("lossy-tiles") ? WireCaps.lossyTiles : 0)
         | colorMode.requiredCaps
-        | (colorMode.is10Bit && !opts.has("no-webpl10") ? WireCaps.webpl10 : 0)
     host.start(nowUS: 0)
     host.handleControl(Data(ControlMessage.helloOK(ver: WireVersion.current, caps: helloCaps, geoMode: 0, geoWidth: 0, geoHeight: 0, geoScale: 0).encoded()), nowUS: 0)
 

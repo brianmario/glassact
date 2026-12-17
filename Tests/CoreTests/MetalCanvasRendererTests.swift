@@ -561,7 +561,7 @@ import VideoToolbox
         let dec0 = VTRegionDecoder(backend: b0)
         let dec1 = VTRegionDecoder(backend: b1)
         let nextSlot = Mutex(0)
-        let decoders = ViewerVideoDecoders(caps: WireCaps.videoHEVC | WireCaps.videoAV1 | WireCaps.videoAV1_10Bit | WireCaps.videoMultiRegion) { _ in
+        let decoders = ViewerVideoDecoders(caps: WireCaps.videoHEVC | WireCaps.videoAV1 | WireCaps.videoMultiRegion) { _ in
             let idx = nextSlot.withLock { v -> Int in defer { v += 1 }; return v }
             return idx == 0 ? dec0 : dec1
         }

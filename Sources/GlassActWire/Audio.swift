@@ -2,25 +2,19 @@ package import Foundation
 
 extension WireCaps {
     /// §3.8. Permission to stream system output and the available codecs
-    /// are independent. A codec bit alone never enables capture.
+    /// are independent. A codec bit alone never enables capture. Negotiating
+    /// `systemAudio` and at least one `audioCodecs` bit enables `0x42` extended
+    /// audio datagrams (10 ms / 5 ms framing, Host capture timestamps, and
+    /// piggybacked low-bitrate CELT `RED` redundancy), `0x43` strided XOR FEC
+    /// parity datagrams, and `0x20 AUDIO_CONFIG` / `0x21 AUDIO_FEEDBACK`.
     public static let systemAudio: UInt32 = 1 << 15
     public static let audioOpus: UInt32 = 1 << 16
     /// Opus Multistream 5.1 surround (RFC 7845 Mapping Family 1: 4 streams,
-    /// 2 coupled, 48 kHz, 10 ms / 480 frames, codec ID 2).
+    /// 2 coupled, 48 kHz, 10 ms or 5 ms frames, codec ID 2).
     public static let audioOpus51: UInt32 = 1 << 20
     /// Opus Multistream 7.1 surround (RFC 7845 Mapping Family 1: 5 streams,
-    /// 3 coupled, 48 kHz, 10 ms / 480 frames, codec ID 3).
+    /// 3 coupled, 48 kHz, 10 ms or 5 ms frames, codec ID 3).
     public static let audioOpus71: UInt32 = 1 << 21
-    /// Enhanced audio transport (§3.3, §3.5, §3.8): extended `0x42` audio datagrams
-    /// carrying Host monotonic capture timestamps and optional 5 ms packetization,
-    /// adaptive strided XOR FEC parity datagrams (`0x43`), `AUDIO_CONFIG` (`0x20`),
-    /// and `AUDIO_FEEDBACK` (`0x21`).
-    public static let audioEnhanced: UInt32 = 1 << 22
-    /// Piggybacked low-bitrate secondary CELT audio redundancy (`RED`) inside `0x42`
-    /// extended audio datagrams (§3.3, §3.8, §4.1). Requires `audioEnhanced`. Cuts
-    /// 5 % loss FEC overhead to ~7–17 % on 5.1/7.1 and ~22–30 % on Stereo with zero
-    /// extra UDP packets and 5–20 ms recovery span.
-    public static let audioRedundancy: UInt32 = 1 << 24
     public static let audioSurroundCodecs: UInt32 = audioOpus51 | audioOpus71
     public static let audioCodecs: UInt32 = audioOpus | audioOpus51 | audioOpus71
 
@@ -31,11 +25,11 @@ extension WireCaps {
     }
 
     package static func commonAudioEnhanced(_ local: UInt32, _ peer: UInt32) -> Bool {
-        commonAudio(local, peer) != 0 && (local & peer & audioEnhanced) != 0
+        commonAudio(local, peer) != 0
     }
 
     package static func commonAudioRedundancy(_ local: UInt32, _ peer: UInt32) -> Bool {
-        commonAudioEnhanced(local, peer) && (local & peer & audioRedundancy) != 0
+        commonAudio(local, peer) != 0
     }
 }
 
@@ -51,7 +45,7 @@ public enum AudioFrameDuration: Int, CaseIterable, Identifiable, Equatable, Hash
     /// 10 ms (480 samples/ch at 48 kHz, 100 pkt/s). Default.
     case ms10 = 0
     /// 5 ms (240 samples/ch at 48 kHz, 200 pkt/s). Cuts packetization latency by 5 ms
-    /// when both peers negotiate `WireCaps.audioEnhanced`.
+    /// when both peers negotiate system audio (`WireCaps.systemAudio` + `audioCodecs`).
     case ms5 = 1
 
     public var id: Int { rawValue }
@@ -358,7 +352,7 @@ package enum AudioDatagramFlags {
     /// Bit 0 set = 5 ms (240 frames/ch at 48 kHz); clear = 10 ms (480 frames/ch).
     package static let frame5ms: UInt8 = 1 << 0
     /// Bit 1 set = `0x42` datagram carries 1–2 piggybacked low-bitrate CELT RED blocks
-    /// ahead of the primary payload (`WireCaps.audioRedundancy`, §3.3).
+    /// ahead of the primary payload (§3.3).
     package static let hasRedundancy: UInt8 = 1 << 1
     /// Bit 2 set = piggybacked RED blocks are 2.0 stereo downmix CELT fallbacks for a
     /// multichannel (5.1/7.1) primary stream. Must be clear unless `hasRedundancy` is set.
@@ -387,10 +381,11 @@ package struct AudioExtendedPayloadLayout: Equatable, Sendable {
     }
 }
 
-/// §3.3. Extended audio media datagram (`0x42`), negotiated behind `WireCaps.audioEnhanced`.
+/// §3.3. Extended audio media datagram (`0x42`), negotiated with `WireCaps.systemAudio`
+/// and a common `WireCaps.audioCodecs` bit.
 /// Carries frame-duration flags and the Host monotonic capture timestamp (same clock as
 /// video frames and tile datagrams) while preserving bytes `7..8 == 0x0000` so tile parsers
-/// always reject it. When `WireCaps.audioRedundancy` is also negotiated and adaptive FEC is
+/// always reject it. When adaptive FEC is
 /// active, bit 1 (`hasRedundancy`) prefixes 1–2 compact `{offset u8, len u8, celtBytes}`
 /// piggybacked redundancy blocks ahead of the primary payload with zero extra UDP packets.
 package struct AudioExtendedDatagram: Equatable, Sendable {
@@ -635,7 +630,7 @@ package struct AudioExtendedDatagram: Equatable, Sendable {
 }
 
 /// §3.3. Strided XOR parity datagram (`0x43`) for adaptive audio FEC, negotiated behind
-/// `WireCaps.audioEnhanced`. Protects media sequences
+/// `WireCaps.systemAudio` + `audioCodecs`. Protects media sequences
 /// `baseSequence, baseSequence + stride, ..., baseSequence + (groupCount - 1) * stride`.
 /// Never sent on clean LAN (`0%` overhead when no loss is observed).
 package struct AudioFECDatagram: Equatable, Sendable {

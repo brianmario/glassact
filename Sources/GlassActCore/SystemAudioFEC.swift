@@ -2,30 +2,31 @@ package import GlassActWire
 
 /// Active adaptive audio FEC configuration (§3.3, §4.1).
 /// Clean LAN links run `.off` (`0 %` bandwidth, packet, and CPU tax).
-/// Peers with `WireCaps.audioRedundancy` use compact piggybacked low-bitrate CELT
-/// redundancy (`RED`) inside `0x42` (zero extra UDP packets, 5–20 ms lookahead);
-/// peers with only `WireCaps.audioEnhanced` fall back to `0x43` strided XOR parity.
+/// When `supportsRedundancy` is active (the default for negotiated system audio),
+/// uses compact piggybacked low-bitrate CELT redundancy (`RED`) inside `0x42`
+/// (zero extra UDP packets, 5–20 ms lookahead); otherwise falls back to `0x43`
+/// strided XOR parity.
 package enum AudioFECProfile: Equatable, Hashable, Sendable {
     /// Disabled: zero FEC overhead.
     case off
-    /// Legacy `0x43` light single-loss XOR parity (`K = 4, S = 1` at 5 ms = 25 %;
+    /// `0x43` light single-loss XOR parity (`K = 4, S = 1` at 5 ms = 25 %;
     /// `K = 3, S = 1` at 10 ms = 33 %).
     case light(groupCount: UInt8, stride: UInt8)
-    /// Legacy `0x43` burst-resilient interleaved XOR (`K = 3, S = 2` at 5 ms = 33 %;
+    /// `0x43` burst-resilient interleaved XOR (`K = 3, S = 2` at 5 ms = 33 %;
     /// `K = 2, S = 2` at 10 ms = 50 %): recovers isolated drops and 2-packet bursts.
     case burst(groupCount: UInt8, stride: UInt8)
-    /// Legacy `0x43` heavy delayed redundancy (`K = 1, S = 1` delayed by 1 media packet = 100 %):
+    /// `0x43` heavy delayed redundancy (`K = 1, S = 1` delayed by 1 media packet = 100 %):
     /// reserved for sustained severe loss when burst XOR is overwhelmed.
     case heavy
-    /// Additive `WireCaps.audioRedundancy`: 1 piggybacked low-bitrate CELT block at
+    /// Piggybacked `0x42` RED: 1 low-bitrate CELT block at
     /// `seq - offset` (default `offset = 1`, `span = 1` pkt = 5/10 ms). Recovers ~95–98 %
     /// of uniform drops with zero extra UDP packets.
     case redSingle(offset: UInt8)
-    /// Additive `WireCaps.audioRedundancy`: 1 piggybacked low-bitrate CELT block at
+    /// Piggybacked `0x42` RED: 1 low-bitrate CELT block at
     /// `seq - offset` (default `offset = 2`, `span = 2` pkts = 10/20 ms). Recovers ~95–98 %
     /// of isolated drops AND 2-packet consecutive bursts at the same bandwidth as `.redSingle`.
     case redBurst(offset: UInt8)
-    /// Additive `WireCaps.audioRedundancy`: 2 piggybacked low-bitrate CELT blocks at
+    /// Piggybacked `0x42` RED: 2 low-bitrate CELT blocks at
     /// `seq - firstOffset` and `seq - secondOffset` (default `1, 3`, `span = 3` pkts = 15/30 ms).
     /// Recovers isolated, 2-packet, and 3-packet bursts under severe loss (`>= 10 %`).
     case redDouble(firstOffset: UInt8, secondOffset: UInt8)
@@ -359,8 +360,7 @@ package struct AdaptiveAudioFECController: Sendable {
     }
 }
 
-/// Zero-allocation host-side piggybacked low-bitrate CELT redundancy encoder
-/// (`WireCaps.audioRedundancy`, §3.3, §4.1, INV-7).
+/// Zero-allocation host-side piggybacked low-bitrate CELT redundancy encoder (§3.3, §4.1, INV-7).
 /// Stays completely idle (`0.0 µs` CPU, `0` bytes) while `profile == .off` on clean LAN.
 /// When active, encodes a compact 2.0 stereo CELT fallback frame (downmixing 5.1/7.1
 /// with unity-loudness headroom) into a fixed 16-slot ring and supplies zero-copy views

@@ -149,7 +149,7 @@ public final class ViewerEngine: @unchecked Sendable {
     package var commonAudioEnhanced: Bool { WireCaps.commonAudioEnhanced(audioCapabilities, hostCaps) }
     package var commonAudioRedundancy: Bool { WireCaps.commonAudioRedundancy(audioCapabilities, hostCaps) }
 
-    /// Sends live `AUDIO_CONFIG` (`0x20`) to the Host when `WireCaps.audioEnhanced` is negotiated.
+    /// Sends live `AUDIO_CONFIG` (`0x20`) to the Host when system audio (`WireCaps.systemAudio` + `audioCodecs`) is negotiated.
     package func sendAudioConfig(_ config: AudioConfig) {
         initialAudioConfig = config
         guard state == .running, commonAudioEnhanced else { return }
@@ -160,7 +160,7 @@ public final class ViewerEngine: @unchecked Sendable {
         ))
     }
 
-    /// Sends `AUDIO_FEEDBACK` (`0x21`) to the Host when `WireCaps.audioEnhanced` is negotiated.
+    /// Sends `AUDIO_FEEDBACK` (`0x21`) to the Host when system audio (`WireCaps.systemAudio` + `audioCodecs`) is negotiated.
     package func sendAudioFeedback(_ feedback: AudioFeedback) {
         guard state == .running, commonAudioEnhanced else { return }
         sendControl(.audioFeedback(
@@ -416,7 +416,7 @@ public final class ViewerEngine: @unchecked Sendable {
     /// Video caps for HELLO_OK: one bit per codec this viewer decodes (`ViewerVideoDecoders`),
     /// none without decoders (headless agents run video-less).
     private let videoCaps: UInt32
-    private let videoCapsForSize: ((Int, Int) -> UInt32)?
+    private let videoCapsForSize: ((Int, Int, Bool) -> UInt32)?
     private var activeVideoCaps: UInt32
     /// Codec of the (first) active video region, nil when none is live.
     /// Engine-queue confined, like everything else here.
@@ -491,10 +491,6 @@ public final class ViewerEngine: @unchecked Sendable {
     /// interactive viewers enable it so video-less motion goes lossy-first;
     /// lossless-only headless agents (`video: false`) disable it.
     private let advertiseLossyTiles: Bool
-    /// Whether to advertise `WireCaps.webpl10` (8+2 bit-split 10-bit VP8L tiles and
-    /// 10-bit keyframes) when negotiating a 10-bit/HDR session. Default `true`; tests
-    /// may disable it to emulate older 10-bit Viewers.
-    public var advertiseWebPL10 = true
 
     /// One decoder for every codec it offers: `supportedVideoCodecs`, one caps bit each
     /// (`WireCaps.bit(forVideoCodec:)`; the rig's mock codecs, and VideoToolbox's).
@@ -516,13 +512,13 @@ public final class ViewerEngine: @unchecked Sendable {
                             advertiseCursor: Bool = true,
                             advertiseLossyTiles: Bool = true) {
         self.init(transport: transport, videoCaps: videoDecoders?.caps ?? 0,
-                  videoCapsForSize: videoDecoders.map { d in { w, h in d.caps(forWidth: w, height: h) } },
+                  videoCapsForSize: videoDecoders.map { d in { w, h, tenBit in d.caps(forWidth: w, height: h, tenBit: tenBit) } },
                   decoders: videoDecoders.map { d in { d.decoder(forCodec: $0) } },
                   advertiseCursor: advertiseCursor, advertiseLossyTiles: advertiseLossyTiles)
     }
 
     private init(transport: any GlassActTransport, videoCaps: UInt32,
-                 videoCapsForSize: ((Int, Int) -> UInt32)? = nil,
+                 videoCapsForSize: ((Int, Int, Bool) -> UInt32)? = nil,
                  decoders: ((UInt8) -> (any VideoRegionDecoder)?)?,
                  advertiseCursor: Bool, advertiseLossyTiles: Bool) {
         self.transport = transport
@@ -628,7 +624,8 @@ public final class ViewerEngine: @unchecked Sendable {
                     reconfigure(width: Int(width), height: Int(height), colorMode: resolvedColor)
                     if resolvedColor != previousColor { onColorModeChanged?(resolvedColor) }
                     onGeometryChanged?(Int(width), Int(height))
-                    activeVideoCaps = resolvedVideoCaps(width: Int(width), height: Int(height))
+                    activeVideoCaps = resolvedVideoCaps(width: Int(width), height: Int(height),
+                                                        tenBit: resolvedColor.is10Bit)
                     // Accept unconditionally in-session (geoMode 0): window mode
                     // is host-authoritative — no geometry to negotiate.
                     sendControl(.helloOK(ver: WireVersion.current,
@@ -661,7 +658,9 @@ public final class ViewerEngine: @unchecked Sendable {
                 }
                 // Reply first so the host learns our version even on mismatch;
                 // both sides then fail symmetrically.
-                let offerVideoCaps = resolvedVideoCaps(width: Int(width), height: Int(height))
+                let negotiatedColor = ColorMode.negotiate(hostCaps: hostCaps, viewerCaps: requestedColorCaps)
+                let offerVideoCaps = resolvedVideoCaps(width: Int(width), height: Int(height),
+                                                       tenBit: negotiatedColor.is10Bit)
                 if geo == nil {
                     activeVideoCaps = offerVideoCaps
                 }
@@ -924,7 +923,7 @@ public final class ViewerEngine: @unchecked Sendable {
         // either AV1 bit (§3.8): the decoders pick VideoToolbox's or Glass
         // Act's by what they offered.
         guard let grid, activeVideoCaps & WireCaps.viewerBits(forVideoCodec: codec, glassActAV1: true) != 0,
-              (!colorMode.is10Bit || (codec != VideoCodec.gsc4 && (codec != VideoCodec.av1 || activeVideoCaps & WireCaps.videoAV1_10Bit != 0))),
+              (!colorMode.is10Bit || codec != VideoCodec.gsc4),
               video.start(region: region, generation: generation, x: x, y: y, w: w, h: h,
                           codec: codec, config: config, grid: grid, native: nativeQueue != nil,
                           colorMode: colorMode) else {
@@ -1526,8 +1525,8 @@ public final class ViewerEngine: @unchecked Sendable {
         commitTile(tile, seq: seq, captureTimestampUS: captureTimestampUS)
     }
 
-    private func resolvedVideoCaps(width: Int, height: Int) -> UInt32 {
-        videoCapsForSize?(width, height) ?? videoCaps
+    private func resolvedVideoCaps(width: Int, height: Int, tenBit: Bool) -> UInt32 {
+        videoCapsForSize?(width, height, tenBit) ?? (tenBit ? (videoCaps & ~WireCaps.videoGSC4) : videoCaps)
     }
 
     private func helloOKCaps(videoCaps: UInt32) -> UInt32 {
@@ -1536,10 +1535,7 @@ public final class ViewerEngine: @unchecked Sendable {
             | (advertiseLossyTiles ? WireCaps.lossyTiles : 0)
             | (requestHighRefresh ? hostCaps & WireCaps.highRefresh : 0)
             | negotiatedColor.requiredCaps
-            | (advertiseWebPL10 && negotiatedColor.is10Bit ? WireCaps.webpl10 : 0)
             | commonAudio
-            | (commonAudioEnhanced ? WireCaps.audioEnhanced : 0)
-            | (commonAudioRedundancy ? WireCaps.audioRedundancy : 0)
             | videoCaps
             | WireCaps.hostDisplaySize
             | (advertiseDiagnosticsBundle ? hostCaps & WireCaps.diagnosticsBundle : 0)

@@ -72,21 +72,13 @@ public enum WireCaps {
     /// display echoes the offer, including when requesting geometry.
     /// Without both bits the capture ceiling stays at 60 Hz.
     public static let highRefresh: UInt32 = 1 << 14
-    /// 10-bit AV1 Main Profile (`seq_profile = 0`, `high_bitdepth = 1`, 4:2:0)
-    /// for `.p3_10` SDR and `.p3HDR10` PQ HDR sessions (§3.8, §4.6). A Host
-    /// with Glass Act's hybrid AV1 encoder advertises it alongside `videoAV1`
-    /// and `videoAV1GlassAct`; a Viewer advertises it when AV1 is enabled and
-    /// its active AV1 decoder handles 10-bit (VideoToolbox hardware P010 or
-    /// `OwnAV1RegionDecoder`). Released peers omit it and fall back to HEVC
-    /// Main10 in 10-bit/HDR sessions.
-    public static let videoAV1_10Bit: UInt32 = 1 << 23
     /// Concurrent multi-region video compositing (§3.8, §4.6, §5): 2 tile-aligned
     /// regions decoded concurrently (e.g. spatial tandem half-5K VT HEVC +
     /// half-5K Hybrid AV1 at 120 Hz) and composited natively in Metal across 2
     /// Y/UV slots (8-bit NV12 and 10-bit P010 / PQ EDR). Both peers must
     /// advertise it; released Viewers omit it and stay on one pinned full-screen
     /// region (`region 0`).
-    public static let videoMultiRegion: UInt32 = 1 << 26
+    public static let videoMultiRegion: UInt32 = 1 << 22
     /// Unified Host-assembled diagnostics bundles (§3.5, §3.8, §13): bidirectional
     /// `DIAGNOSTICS_COLLECT` (`0x22`), `DIAGNOSTICS_BUNDLE` (`0x23`), and
     /// `DIAGNOSTICS_RESULT` (`0x24`) orchestration over `VIEWER_LOG` (`0x14`) so
@@ -94,14 +86,14 @@ public enum WireCaps {
     /// and Viewer telemetry, logs, and MetricKit crash reports (zero pixels or
     /// keystrokes). Peers without this bit fall back to legacy `VIEWER_LOG` or
     /// Host-only export (§12).
-    public static let diagnosticsBundle: UInt32 = 1 << 27
+    public static let diagnosticsBundle: UInt32 = 1 << 23
     /// GPU-native 8-bit 4:4:4 `YCoCg-R` `GSC4` video regions (`VideoCodec.gsc4 = 4`,
     /// §3.7, §3.8, §4.6). A Host with an Apple-silicon Metal 3.1 GPU advertises it
     /// for 8-bit SDR (`.sRGB8`, `.p3_8`) sessions; a Viewer advertises it when it
     /// opts in and carries `GSCRegionDecoder`. Never negotiated on 10-bit or PQ HDR
     /// sessions, which stay on 10-bit Hybrid AV1 or HEVC Main10; released peers omit
     /// it and stay on AV1 / HEVC (§12).
-    public static let videoGSC4: UInt32 = 1 << 28
+    public static let videoGSC4: UInt32 = 1 << 24
     /// The host lists its displays (DISPLAY_LIST) and shares the one the viewer picks
     /// (DISPLAY_SELECT), in session (§4.10). Bit 31 and types 0x60–0x62 are Duo Desktop's
     /// (github.com/Stratechery/duo-desktop), taken as they encode them so its app and this Host
@@ -419,12 +411,12 @@ public enum KeyframeCodec {
     /// the real state. Purely transient; exactness is untouched.
     public static let webpLossyStriped: UInt8 = 3
     /// Striped 8+2 bit-split lossless VP8L for 10-bit `'l10r'` (`RGB10A2`)
-    /// sessions (`WireCaps.webpl10`, §3.7, §4.7). Each stripe is a
+    /// sessions (`WireCaps.color10Bit`, §3.7, §4.7). Each stripe is a
     /// `WebPL10Payload` of `width × stripeHeight` pixels. Definitive write:
     /// advances `tileSeq` under LWW and sends `KEYFRAME_ACK`.
     public static let webpl10Striped: UInt8 = 4
     /// Striped MSB8 WebP *lossy* (VP8, q90) cold-start first paint for 10-bit
-    /// `'l10r'` (`RGB10A2`) sessions (`WireCaps.webpl10`, §3.7, §4.7). Each
+    /// `'l10r'` (`RGB10A2`) sessions (`WireCaps.color10Bit`, §3.7, §4.7). Each
     /// stripe encodes the top 8 bits of R/G/B and expands on decode via
     /// `(v8 << 2) | (v8 >> 6)`, `a2 = 3` (41.5–44.8 dB 10-bit PSNR, preserving
     /// Display P3 gamut and ST 2084 PQ HDR headroom). Transient video-frame

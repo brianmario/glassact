@@ -2368,7 +2368,7 @@ public final class HostShareServer: @unchecked Sendable {
                     engine.unlockAvailable = allowUnlock
                     // An engine can predate admission of the peer.
                     if admission.isAgent {
-                        engine.extraHelloCaps &= ~(WireCaps.systemAudio | WireCaps.audioCodecs | WireCaps.audioEnhanced | WireCaps.audioRedundancy)
+                        engine.extraHelloCaps &= ~(WireCaps.systemAudio | WireCaps.audioCodecs)
                     }
                     if self.options.capabilities.contains(.singleWindow) {
                         if locked {

@@ -43,7 +43,7 @@ retransmission.
   with zero AudioToolbox dependency.
 - **[rust/gpu-codec](rust/gpu-codec)** is Glass Act's in-house GPU-native 8-bit
   4:4:4 reversible `YCoCg-R` `GSC4` screen video codec (`VideoCodec.gsc4 = 4`,
-  `WireCaps.videoGSC4` bit 28; std-only Rust + MSL 3.1 compute encoder/decoder
+  `WireCaps.videoGSC4` bit 24; std-only Rust + MSL 3.1 compute encoder/decoder
   with bit-exact CPU `DecoderSession` fallback and dynamic `dlopen`/`dlsym`
   `Metal.framework` resolution so `libglassact_rust.a` carries zero static
   `_MTL*` symbols into `HostNetworkService.xpc`), linked into `rust/native` and

@@ -32,7 +32,7 @@ package struct SystemAudioPacketizer {
     package private(set) var lastSequence: UInt32 = 0
     package init() {}
 
-    /// Legacy `0x41` datagram framing (for peers without `WireCaps.audioEnhanced`).
+    /// Compact `0x41` 10 ms datagram framing.
     package mutating func packet(_ bytes: UnsafeRawBufferPointer, codec: SystemAudioCodec,
                                  first: Bool) -> Data? {
         packet(bytes, codec: codec, first: first, enhanced: false, captureTimestampUS: 0)
@@ -61,7 +61,7 @@ package struct SystemAudioPacketizer {
         return AudioDatagram(sequence: seq, generation: gen, codec: codec.id).encode(bytes)
     }
 
-    /// Encodes one `0x42` audio datagram with optional piggybacked RED blocks (`WireCaps.audioRedundancy`).
+    /// Encodes one `0x42` audio datagram with optional piggybacked RED blocks (§3.3).
     /// Falls back cleanly to a plain `0x42` datagram when no RED blocks are supplied or if the
     /// combined datagram would exceed `AudioExtendedDatagram.maximumSize` (1,200 B).
     package mutating func packetWithRedundancy(
@@ -209,8 +209,8 @@ package final class SystemAudioReceiver {
         insert(.legacy(header), data: data, allowed: allowed, enhancedAllowed: false, nowUS: nowUS)
     }
 
-    /// Handles legacy `0x41`, enhanced `0x42` (5 ms / 10 ms + capture timestamps + optional
-    /// piggybacked RED behind `WireCaps.audioRedundancy`), and `0x43` strided XOR FEC parity
+    /// Handles compact `0x41`, extended `0x42` (5 ms / 10 ms + capture timestamps + optional
+    /// piggybacked RED), and `0x43` strided XOR FEC parity
     /// packets. Returns `true` when at least one media packet (direct or FEC-recovered) was
     /// inserted into playout.
     @discardableResult

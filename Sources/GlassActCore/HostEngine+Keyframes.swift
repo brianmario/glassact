@@ -18,8 +18,8 @@ extension HostEngine {
                               frame: UnsafeRawBufferPointer, bytesPerRow: Int,
                               nowUS: UInt64) -> Bool {
         guard !mediaRevoked else { return false }
-        // 10-bit/HDR keyframes use 8+2 bit-split stripes (`KeyframeCodec.webpl10Striped`);
-        // older 10-bit Viewers without `WireCaps.webpl10` fall straight through to tiles.
+        // 10-bit/HDR keyframes use 8+2 bit-split stripes (`KeyframeCodec.webpl10Striped`,
+        // negotiated with `WireCaps.color10Bit`; skipped only when `webpl10Enabled == false`).
         let use10Bit = colorMode.is10Bit
         guard !use10Bit || webpl10Negotiated else { return false }
         let ts = TileGrid.tileSize
