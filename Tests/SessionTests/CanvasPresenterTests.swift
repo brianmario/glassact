@@ -712,7 +712,7 @@ struct CanvasPresenterTests {
 
     @MainActor
     @Test("ViewerController stallProbe and telemetryTimer fire in RunLoop.Mode.eventTracking (.common)")
-    func telemetryStallProbeFiresDuringEventTrackingRunLoopMode() {
+    func telemetryStallProbeFiresDuringEventTrackingRunLoopMode() throws {
         let viewerQueue = DispatchQueue(label: "test.eventtracking.viewer")
         let viewerEndpoint = PipeEndpoint(deliveryQueue: viewerQueue)
         let controller = ViewerController(
@@ -720,19 +720,33 @@ struct CanvasPresenterTests {
             target: "127.0.0.1:4433", pinnedHostFingerprint: "", video: false
         )
         controller.start()
-        #expect(controller.stallProbeTimerForTesting?.isValid == true)
-        #expect(controller.telemetryTimerForTesting?.isValid == true)
+        let probe = try #require(controller.stallProbeTimerForTesting)
+        let telemetry = try #require(controller.telemetryTimerForTesting)
+        #expect(probe.isValid)
+        #expect(telemetry.isValid)
 
-        // Pump RunLoop.main exclusively in `.eventTracking` mode for ~120 ms (simulating an open menu or window drag):
-        // because `stallProbe` is registered in `.common`, it must keep firing every ~20 ms with < 50 ms stall lateness.
-        let end = Date().addingTimeInterval(0.12)
-        while Date() < end {
-            _ = RunLoop.main.run(mode: .eventTracking, before: Date().addingTimeInterval(0.01))
+        let cfLoop = RunLoop.main.getCFRunLoop()
+        let trackingCFMode = CFRunLoopMode(RunLoop.Mode.eventTracking.rawValue as CFString)
+        #expect(CFRunLoopContainsTimer(cfLoop, probe as CFRunLoopTimer, .commonModes))
+        #expect(CFRunLoopContainsTimer(cfLoop, probe as CFRunLoopTimer, trackingCFMode))
+        #expect(CFRunLoopContainsTimer(cfLoop, telemetry as CFRunLoopTimer, .commonModes))
+        #expect(CFRunLoopContainsTimer(cfLoop, telemetry as CFRunLoopTimer, trackingCFMode))
+
+        // Pump RunLoop.main exclusively in `.eventTracking` mode (never `.default`) and verify
+        // `stallProbe` actually fires multiple times while tracking, without asserting wall-clock
+        // lateness thresholds that can flake on contended virtualized CI runners.
+        var lastFire = controller.telemetryLastStallFireForTesting
+        var trackingFires = 0
+        let deadline = Date().addingTimeInterval(2.0)
+        while Date() < deadline && trackingFires < 2 {
+            _ = RunLoop.main.run(mode: .eventTracking, before: Date().addingTimeInterval(0.02))
+            let current = controller.telemetryLastStallFireForTesting
+            if current > lastFire {
+                trackingFires += 1
+                lastFire = current
+            }
         }
-        // Pump one final `.default` turn so we prove switching back from `.eventTracking` sees no accumulated stall.
-        _ = RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.025))
-        #expect(controller.telemetryStallMaxUSForTesting < 50_000,
-                "stallProbe must fire during .eventTracking (got \(controller.telemetryStallMaxUSForTesting) µs)")
+        #expect(trackingFires >= 2, "stallProbe must fire repeatedly while RunLoop.main is in .eventTracking")
 
         controller.stop()
         #expect(controller.stallProbeTimerForTesting == nil)

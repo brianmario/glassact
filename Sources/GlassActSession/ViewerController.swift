@@ -1201,6 +1201,7 @@ public final class ViewerController: @unchecked Sendable {
     package var stallProbeTimerForTesting: Timer? { stallProbe }
     package var telemetryTimerForTesting: Timer? { telemetryTimer }
     package var telemetryStallMaxUSForTesting: UInt64 { telemetryStallMaxUS }
+    package var telemetryLastStallFireForTesting: UInt64 { telemetryLastStallFire }
 
     private func startTelemetry() {
         telemetryLastStallFire = SurfacePresenter.uptimeUS()
