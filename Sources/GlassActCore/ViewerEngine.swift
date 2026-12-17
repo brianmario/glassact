@@ -99,6 +99,10 @@ public final class ViewerEngine: @unchecked Sendable {
     /// (pre-finalization HELLO advertises all host-supported tiers; finalized HELLO
     /// carries only the active `ColorMode.requiredCaps`).
     public private(set) var hostOfferedColorCaps: UInt32 = 0
+    /// Cumulative video capability bits advertised by the host across HELLO offers
+    /// (an initial 8-bit HELLO advertises `WireCaps.videoGSC4` even when the session
+    /// subsequently upgrades to 10-bit/HDR on its finalized HELLO).
+    public private(set) var hostOfferedVideoCaps: UInt32 = 0
     /// When the last RECEIVED report went (`WireCaps.deliveryReports`), and
     /// the byte count it carried.
     private var lastReceivedReportUS: UInt64 = 0
@@ -368,7 +372,7 @@ public final class ViewerEngine: @unchecked Sendable {
     private var nativeCopied = [Bool](repeating: false, count: VideoRegionTable.nativeSlotCount)
     private var nativeStamps = [UInt32](repeating: 0, count: VideoRegionTable.nativeSlotCount)
     private var nativeQueue: DispatchQueue?
-    private var pendingDecodes = [VTRegionDecoder?](repeating: nil, count: VideoRegionTable.nativeSlotCount)
+    private var pendingDecodes = [(any NativeVideoRegionDecoder)?](repeating: nil, count: VideoRegionTable.nativeSlotCount)
     private var deferredVideoMessage: VideoMessage?
 
     private var hasAnyPendingDecode: Bool {
@@ -412,6 +416,8 @@ public final class ViewerEngine: @unchecked Sendable {
     /// Video caps for HELLO_OK: one bit per codec this viewer decodes (`ViewerVideoDecoders`),
     /// none without decoders (headless agents run video-less).
     private let videoCaps: UInt32
+    private let videoCapsForSize: ((Int, Int) -> UInt32)?
+    private var activeVideoCaps: UInt32
     /// Codec of the (first) active video region, nil when none is live.
     /// Engine-queue confined, like everything else here.
     public var activeVideoCodec: UInt8? {
@@ -504,18 +510,23 @@ public final class ViewerEngine: @unchecked Sendable {
                             advertiseCursor: Bool = true,
                             advertiseLossyTiles: Bool = true) {
         self.init(transport: transport, videoCaps: videoDecoders?.caps ?? 0,
+                  videoCapsForSize: videoDecoders.map { d in { w, h in d.caps(forWidth: w, height: h) } },
                   decoders: videoDecoders.map { d in { d.decoder(forCodec: $0) } },
                   advertiseCursor: advertiseCursor, advertiseLossyTiles: advertiseLossyTiles)
     }
 
     private init(transport: any GlassActTransport, videoCaps: UInt32,
+                 videoCapsForSize: ((Int, Int) -> UInt32)? = nil,
                  decoders: ((UInt8) -> (any VideoRegionDecoder)?)?,
                  advertiseCursor: Bool, advertiseLossyTiles: Bool) {
         self.transport = transport
         self.advertiseCursor = advertiseCursor
         self.advertiseLossyTiles = advertiseLossyTiles
         self.video = VideoRegionTable(decoders: decoders)
-        self.videoCaps = decoders == nil ? 0 : videoCaps
+        let baseVideoCaps = decoders == nil ? 0 : videoCaps
+        self.videoCaps = baseVideoCaps
+        self.videoCapsForSize = decoders == nil ? nil : videoCapsForSize
+        self.activeVideoCaps = baseVideoCaps
         // One spare byte: the Compression framework returns dst.count for a
         // stream that decodes to MORE than fits, so with an exactly-sized
         // buffer an oversize LZ4/LZBITMAP payload would pass the `== tightLen`
@@ -568,6 +579,8 @@ public final class ViewerEngine: @unchecked Sendable {
             case let .hello(ver, width, height, tileSize, pixfmt, hostCaps):
                 self.hostCaps = hostCaps
                 hostOfferedColorCaps |= hostCaps & WireCaps.colorAll
+                hostOfferedVideoCaps |= hostCaps
+                    & (WireCaps.videoHEVC | WireCaps.videoAV1 | WireCaps.videoAV1GlassAct | WireCaps.videoGSC4)
                 milestones.hellos += 1
                 if milestones.firstHelloUS == 0 { milestones.firstHelloUS = max(nowUS, 1) }
                 // In-session geometry change (§4.10): a HELLO while already running
@@ -609,10 +622,11 @@ public final class ViewerEngine: @unchecked Sendable {
                     reconfigure(width: Int(width), height: Int(height), colorMode: resolvedColor)
                     if resolvedColor != previousColor { onColorModeChanged?(resolvedColor) }
                     onGeometryChanged?(Int(width), Int(height))
+                    activeVideoCaps = resolvedVideoCaps(width: Int(width), height: Int(height))
                     // Accept unconditionally in-session (geoMode 0): window mode
                     // is host-authoritative — no geometry to negotiate.
                     sendControl(.helloOK(ver: WireVersion.current,
-                                         caps: helloOKCaps,
+                                         caps: helloOKCaps(videoCaps: activeVideoCaps),
                                          geoMode: GeometryMode.none, geoWidth: 0, geoHeight: 0, geoScale: 0))
                     break
                 }
@@ -638,8 +652,12 @@ public final class ViewerEngine: @unchecked Sendable {
                 }
                 // Reply first so the host learns our version even on mismatch;
                 // both sides then fail symmetrically.
+                let offerVideoCaps = resolvedVideoCaps(width: Int(width), height: Int(height))
+                if geo == nil {
+                    activeVideoCaps = offerVideoCaps
+                }
                 sendControl(.helloOK(ver: WireVersion.current,
-                                     caps: helloOKCaps,
+                                     caps: helloOKCaps(videoCaps: offerVideoCaps),
                                      geoMode: geo?.mode ?? GeometryMode.none,
                                      geoWidth: UInt16(clamping: geo?.w ?? 0),
                                      geoHeight: UInt16(clamping: geo?.h ?? 0),
@@ -896,8 +914,8 @@ public final class ViewerEngine: @unchecked Sendable {
         // decoder (hardware AV1, say) the person never opted into. AV1 under
         // either AV1 bit (§3.8): the decoders pick VideoToolbox's or Glass
         // Act's by what they offered.
-        guard let grid, videoCaps & WireCaps.viewerBits(forVideoCodec: codec, glassActAV1: true) != 0,
-              (!colorMode.is10Bit || (codec != VideoCodec.gsc4 && (codec != VideoCodec.av1 || videoCaps & WireCaps.videoAV1_10Bit != 0))),
+        guard let grid, activeVideoCaps & WireCaps.viewerBits(forVideoCodec: codec, glassActAV1: true) != 0,
+              (!colorMode.is10Bit || (codec != VideoCodec.gsc4 && (codec != VideoCodec.av1 || activeVideoCaps & WireCaps.videoAV1_10Bit != 0))),
               video.start(region: region, generation: generation, x: x, y: y, w: w, h: h,
                           codec: codec, config: config, grid: grid, native: nativeQueue != nil,
                           colorMode: colorMode) else {
@@ -1499,7 +1517,11 @@ public final class ViewerEngine: @unchecked Sendable {
         commitTile(tile, seq: seq, captureTimestampUS: captureTimestampUS)
     }
 
-    private var helloOKCaps: UInt32 {
+    private func resolvedVideoCaps(width: Int, height: Int) -> UInt32 {
+        videoCapsForSize?(width, height) ?? videoCaps
+    }
+
+    private func helloOKCaps(videoCaps: UInt32) -> UInt32 {
         let negotiatedColor = ColorMode.negotiate(hostCaps: hostCaps, viewerCaps: requestedColorCaps)
         return (advertiseCursor ? WireCaps.cursor : 0)
             | (advertiseLossyTiles ? WireCaps.lossyTiles : 0)

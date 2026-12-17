@@ -1,4 +1,4 @@
-import Foundation
+package import Foundation
 import GlassActCodec
 public import GlassActWire
 
@@ -133,6 +133,29 @@ public extension VideoRegionDecoder {
     func resetAfterStall() {}
     func setColorMode(_ mode: ColorMode) {}
     func setTargetFrameRate(_ hz: Int) {}
+}
+
+/// Package-internal extension of `VideoRegionDecoder` for decoders that deliver
+/// zero-copy `IOSurface`-backed `NativeVideoFrame`s off `applyQueue` into
+/// `MetalCanvasRenderer`'s native video slots (§4.6, §5), under the same
+/// single-flight and 500 ms silent-stall watchdog contract (`VTRegionDecoder`,
+/// `GSCRegionDecoder`).
+package protocol NativeVideoRegionDecoder: VideoRegionDecoder, Sendable {
+    var nativeOutput: Bool { get }
+    /// True when native `CVPixelBuffer` output requires even pixel width and height
+    /// (true for 4:2:0 NV12/P010 VideoToolbox; false for 4:4:4 BGRA8 `GSC4`).
+    var nativeRequiresEvenDimensions: Bool { get }
+    var hasPendingDecode: Bool { get }
+    func setRegionOrigin(x: Int, y: Int)
+    func setNativeOutput(_ enabled: Bool)
+    func resetForStreamReplacement()
+    func submitNative(_ data: [UInt8], sync: Bool, nowUS: UInt64, callbackQueue: DispatchQueue,
+                      completion: @escaping @Sendable (NativeVideoFrame?) -> Void) -> Bool
+}
+
+package extension NativeVideoRegionDecoder {
+    var nativeRequiresEvenDimensions: Bool { true }
+    func resetForStreamReplacement() { resetAfterStall() }
 }
 
 /// Deterministic stand-in codec for the trace/golden rig (tests and

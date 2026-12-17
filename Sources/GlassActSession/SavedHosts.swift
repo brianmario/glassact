@@ -20,6 +20,8 @@ public struct ConnectionSettings: Codable, Equatable, Hashable, Sendable {
     public var motionPreference: Int
     /// Opt in to AV1 video instead of hardware HEVC.
     public var videoAV1: Bool
+    /// Opt in to GPU-native 8-bit 4:4:4 `GSC4` video on SDR connections.
+    public var videoGSC4: Bool
     /// `0` = Automatic (Display P3), `1` = 10-bit Color, `2` = HDR (`ColorPreference.rawValue`).
     public var colorPreference: Int
     /// `0` = Stereo (default), `1` = 5.1 Surround, `2` = 7.1 Surround (`AudioChannelLayout.rawValue`).
@@ -41,6 +43,7 @@ public struct ConnectionSettings: Codable, Equatable, Hashable, Sendable {
         qualityFloor: Int = 0,
         motionPreference: Int = 0,
         videoAV1: Bool = false,
+        videoGSC4: Bool = false,
         colorPreference: Int = 0,
         audioChannelLayout: Int = 0,
         audioBitratePreset: Int = 0,
@@ -53,6 +56,7 @@ public struct ConnectionSettings: Codable, Equatable, Hashable, Sendable {
         self.qualityFloor = qualityFloor
         self.motionPreference = motionPreference
         self.videoAV1 = videoAV1
+        self.videoGSC4 = videoGSC4
         self.colorPreference = colorPreference
         self.audioChannelLayout = audioChannelLayout
         self.audioBitratePreset = audioBitratePreset
@@ -63,7 +67,7 @@ public struct ConnectionSettings: Codable, Equatable, Hashable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case shareMode, resolution, qualityFloor, motionPreference
-        case videoAV1, colorPreference, audioChannelLayout, audioBitratePreset, audioFrameDuration
+        case videoAV1, videoGSC4, colorPreference, audioChannelLayout, audioBitratePreset, audioFrameDuration
         case fullScreenReshapesHost, sendSystemShortcuts
     }
 
@@ -74,6 +78,7 @@ public struct ConnectionSettings: Codable, Equatable, Hashable, Sendable {
         self.qualityFloor = try c.decodeIfPresent(Int.self, forKey: .qualityFloor) ?? 0
         self.motionPreference = try c.decodeIfPresent(Int.self, forKey: .motionPreference) ?? 0
         self.videoAV1 = try c.decodeIfPresent(Bool.self, forKey: .videoAV1) ?? false
+        self.videoGSC4 = try c.decodeIfPresent(Bool.self, forKey: .videoGSC4) ?? false
         self.colorPreference = try c.decodeIfPresent(Int.self, forKey: .colorPreference) ?? 0
         self.audioChannelLayout = try c.decodeIfPresent(Int.self, forKey: .audioChannelLayout) ?? 0
         self.audioBitratePreset = try c.decodeIfPresent(Int.self, forKey: .audioBitratePreset) ?? 0
@@ -199,6 +204,8 @@ public struct SavedHost: Identifiable, Codable, Equatable, Sendable {
     /// on its last HELLO: `nil` before a connection observes it, `false` when it offered
     /// HEVC only (so the launcher hides the `AV1` badge and qualifies its tooltip).
     public var hostSupportsAV1: Bool?
+    /// Whether this host advertised 8-bit 4:4:4 `GSC4` video (`WireCaps.videoGSC4`) on HELLO.
+    public var hostSupportsGSC4: Bool?
     /// Whether this host advertised 10-bit color (`WireCaps.color10Bit`) on its last HELLO.
     public var hostSupports10Bit: Bool?
     /// Whether this host advertised HDR (`WireCaps.colorHDR`) on its last HELLO.
@@ -221,6 +228,7 @@ public struct SavedHost: Identifiable, Codable, Equatable, Sendable {
         lastConnectedAt: Date? = nil,
         settings: ConnectionSettings = .standard,
         hostSupportsAV1: Bool? = nil,
+        hostSupportsGSC4: Bool? = nil,
         hostSupports10Bit: Bool? = nil,
         hostSupportsHDR: Bool? = nil,
         hostSupportsSurround51: Bool? = nil,
@@ -239,6 +247,7 @@ public struct SavedHost: Identifiable, Codable, Equatable, Sendable {
         self.lastConnectedAt = lastConnectedAt.map { Date(timeIntervalSince1970: floor($0.timeIntervalSince1970)) }
         self.settings = settings
         self.hostSupportsAV1 = hostSupportsAV1
+        self.hostSupportsGSC4 = hostSupportsGSC4
         self.hostSupports10Bit = hostSupports10Bit
         self.hostSupportsHDR = hostSupportsHDR
         self.hostSupportsSurround51 = hostSupportsSurround51
@@ -329,6 +338,7 @@ public struct SavedHostsLedger: Equatable, Sendable {
         settings: ConnectionSettings,
         updateSettings: Bool = false,
         hostSupportsAV1: Bool? = nil,
+        hostSupportsGSC4: Bool? = nil,
         hostSupports10Bit: Bool? = nil,
         hostSupportsHDR: Bool? = nil,
         hostSupportsSurround51: Bool? = nil,
@@ -379,6 +389,9 @@ public struct SavedHostsLedger: Equatable, Sendable {
                 if merged.hostSupportsAV1 == nil, let dupAV1 = dup.hostSupportsAV1 {
                     merged.hostSupportsAV1 = dupAV1
                 }
+                if merged.hostSupportsGSC4 == nil, let dupGSC4 = dup.hostSupportsGSC4 {
+                    merged.hostSupportsGSC4 = dupGSC4
+                }
                 if merged.hostSupports10Bit == nil, let dup10 = dup.hostSupports10Bit {
                     merged.hostSupports10Bit = dup10
                 }
@@ -413,6 +426,9 @@ public struct SavedHostsLedger: Equatable, Sendable {
             }
             if let hostSupportsAV1 {
                 merged.hostSupportsAV1 = hostSupportsAV1
+            }
+            if let hostSupportsGSC4 {
+                merged.hostSupportsGSC4 = hostSupportsGSC4
             }
             if let hostSupports10Bit {
                 merged.hostSupports10Bit = hostSupports10Bit
@@ -450,6 +466,7 @@ public struct SavedHostsLedger: Equatable, Sendable {
             lastConnectedAt: stamp,
             settings: settings,
             hostSupportsAV1: hostSupportsAV1,
+            hostSupportsGSC4: hostSupportsGSC4,
             hostSupports10Bit: hostSupports10Bit,
             hostSupportsHDR: hostSupportsHDR,
             hostSupportsSurround51: hostSupportsSurround51,
@@ -777,6 +794,7 @@ public final class SavedHostStore {
         settings: ConnectionSettings,
         updateSettings: Bool = false,
         hostSupportsAV1: Bool? = nil,
+        hostSupportsGSC4: Bool? = nil,
         hostSupports10Bit: Bool? = nil,
         hostSupportsHDR: Bool? = nil,
         hostSupportsSurround51: Bool? = nil,
@@ -793,6 +811,7 @@ public final class SavedHostStore {
             settings: settings,
             updateSettings: updateSettings,
             hostSupportsAV1: hostSupportsAV1,
+            hostSupportsGSC4: hostSupportsGSC4,
             hostSupports10Bit: hostSupports10Bit,
             hostSupportsHDR: hostSupportsHDR,
             hostSupportsSurround51: hostSupportsSurround51,

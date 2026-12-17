@@ -121,16 +121,17 @@ struct VideoRegionTable {
         decoder.setColorMode(colorMode)
         // §4.6, §5: up to `nativeSlotCount` tile-aligned regions (e.g. one
         // pinned full-screen region, or two spatial tandem halves) decode
-        // natively to NV12/P010 for zero-copy Metal compositing. Unaligned or
-        // higher-slot wire-legal rects use the CPU overlay.
-        if let vt = decoder as? VTRegionDecoder {
+        // natively to NV12/P010 or BGRA8 IOSurfaces for zero-copy Metal
+        // compositing. Unaligned or higher-slot wire-legal rects use the CPU overlay.
+        if let nativeDec = decoder as? any NativeVideoRegionDecoder {
             let ts = TileGrid.tileSize
+            let evenOK = !nativeDec.nativeRequiresEvenDimensions || (w.isMultiple(of: 2) && h.isMultiple(of: 2))
             let tileAligned = x.isMultiple(of: ts) && y.isMultiple(of: ts)
-                && w.isMultiple(of: 2) && h.isMultiple(of: 2)
+                && evenOK
                 && (x + w == grid.width || w.isMultiple(of: ts))
                 && (y + h == grid.height || h.isMultiple(of: ts))
-            vt.setRegionOrigin(x: x, y: y)
-            vt.setNativeOutput(native && region < Self.nativeSlotCount && tileAligned)
+            nativeDec.setRegionOrigin(x: x, y: y)
+            nativeDec.setNativeOutput(native && region < Self.nativeSlotCount && tileAligned)
         }
         guard decoder.start(codec: codec, config: config, width: w, height: h) else { return false }
         slots[region] = Slot(active: true, generation: generation,
@@ -175,11 +176,11 @@ struct VideoRegionTable {
                       stalled: !frameBlockedByResync && decoder.lastDecodeStalled)
     }
 
-    func nativeDecoder(region: Int, generation: UInt32) -> VTRegionDecoder? {
+    func nativeDecoder(region: Int, generation: UInt32) -> (any NativeVideoRegionDecoder)? {
         guard region < Self.nativeSlotCount,
               isCurrent(region: region, generation: generation),
-              let vt = slots[region].decoder as? VTRegionDecoder, vt.nativeOutput else { return nil }
-        return vt
+              let dec = slots[region].decoder as? any NativeVideoRegionDecoder, dec.nativeOutput else { return nil }
+        return dec
     }
 
     /// Native completions use exactly the same claim cursor, LWW gate and
@@ -355,8 +356,8 @@ struct VideoRegionTable {
     mutating func awaitSyncAll() {
         for i in 0..<slots.count where slots[i].active {
             slots[i].awaitingSync = true
-            if let vt = slots[i].decoder as? VTRegionDecoder, vt.nativeOutput {
-                vt.resetAfterStall()
+            if let dec = slots[i].decoder as? any NativeVideoRegionDecoder, dec.nativeOutput {
+                dec.resetForStreamReplacement()
             }
         }
     }

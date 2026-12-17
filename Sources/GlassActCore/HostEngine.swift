@@ -510,6 +510,10 @@ public final class HostEngine: @unchecked Sendable {
     /// The live region tried to move to a better codec (or tandem) and an encoder
     /// wouldn't start (`upgradeRegionCodec`): no more tries until the next region.
     var regionUpgradeFailed = false
+    /// True once `VideoCodec.gsc4` refused `start(width:height:)` on this engine's
+    /// grid (e.g. 5K working-set guard on an 8 GB Mac), dropping `GSC4` from
+    /// `allowedVideoCodecs` for this grid and unlocking 2-region spatial tandem.
+    package internal(set) var gsc4UnavailableForCurrentGrid = false
     /// Experiment (the bench's `--no-codec-upgrade`): false keeps a live region's codec until it
     /// dissolves, as before 26.11.3.
     public var upgradesLiveRegions = true

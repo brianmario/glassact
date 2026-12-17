@@ -110,6 +110,11 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
         preparation.isReady || ggsc_metal_encoder_is_ready() != 0
     }
 
+    /// True if asynchronous pipeline compilation (`prepare()`) completed and failed.
+    public static var preparationFailed: Bool {
+        preparation.failed
+    }
+
     /// Short GPU/compile summary once `isReady`.
     public static var readinessSummary: String? {
         preparation.summary
@@ -214,7 +219,7 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
     public func start(width: Int, height: Int,
                       onFrame: @escaping ([UInt8], Bool, [UInt8]?) -> Void) -> Bool {
         stop()
-        guard Self.isAvailable, !colorMode.is10Bit,
+        guard Self.isAvailable, !Self.preparationFailed, !colorMode.is10Bit,
               Self.fitsWorkingSet(width: width, height: height)
         else { return false }
 
@@ -695,6 +700,7 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
         }
 
         var isReady: Bool { lock.withLock { outcome == true } }
+        var failed: Bool { lock.withLock { outcome == false } }
         var summary: String? { lock.withLock { readySummary } }
     }
 

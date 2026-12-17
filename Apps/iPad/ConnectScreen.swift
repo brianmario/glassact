@@ -402,6 +402,17 @@ private struct IPadHostEditorSheet: View {
                             .font(.footnote)
                             .foregroundStyle(.secondary)
                     }
+                    Toggle("Use GSC4 4:4:4 Video", isOn: $settings.videoGSC4)
+                    if settings.videoGSC4 && (settings.colorPreference == ColorPreference.tenBit.rawValue
+                        || settings.colorPreference == ColorPreference.hdr.rawValue) {
+                        Text("GSC4 4:4:4 runs in 8-bit color (Automatic); 10-bit and HDR sessions use AV1 or HEVC.")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    } else if settings.videoGSC4 && original.hostSupportsGSC4 == false {
+                        Text("This host did not offer GSC4 4:4:4 video on the last connection.")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
                     let selectedLayout = AudioChannelLayout(rawValue: settings.audioChannelLayout) ?? .stereo
                     Picker("Audio Channels", selection: $settings.audioChannelLayout) {
                         ForEach(AudioChannelLayout.allCases) { option in
@@ -739,6 +750,7 @@ struct SettingsSheet: View {
                         }
                     }
                     Toggle("Use AV1 Video", isOn: $model.av1)
+                    Toggle("Use GSC4 4:4:4 Video", isOn: $model.gsc4)
                 } header: {
                     Text("Picture & Slow Network")
                 } footer: {
@@ -746,7 +758,8 @@ struct SettingsSheet: View {
                          // (with AV1 hardware, older Macs' AV1 decodes here too; without, only an up-to-date Mac's)
                          + (VTRegionDecoder.canDecodeAV1
                             ? "AV1 keeps text sharper than HEVC and needs a Mac with Apple silicon; from an up-to-date one, it also uses less bandwidth."
-                            : "AV1 keeps text sharper than HEVC on less bandwidth, and needs an up-to-date Mac with Apple silicon."))
+                            : "AV1 keeps text sharper than HEVC on less bandwidth, and needs an up-to-date Mac with Apple silicon.")
+                         + " GSC4 4:4:4 is experimental: on Apple silicon Macs, it keeps colored text and fine UI edges full-chroma sharp in 8-bit color once the network has room (paused automatically in Low Power Mode or 10-bit/HDR).")
                 }
                 Section {
                     Picker("Audio Channels", selection: $model.audioChannelLayout) {

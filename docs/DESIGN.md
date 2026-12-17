@@ -515,7 +515,7 @@ byte t/8, LSB first. Missing trailing bytes count as 0.
 | 25 | webpl10 | Viewer → host in `HELLO_OK`: the viewer decodes 8+2 bit-split 10-bit lossless VP8L tiles (`Opcode.webpl10 = 0x0D`, top-level and inside `DELTA`/`CACHE`), striped 10-bit lossless keyframes (`KeyframeCodec.webpl10Striped = 4`), and MSB8 striped 10-bit lossy cold-start first paints (`KeyframeCodec.webpLossy10Striped = 5`, §3.4, §3.7, §4.3, §4.7). Only the viewer's bit matters: older 10-bit Viewers omit it and stay on `LZ4`/`LZBITMAP`/`RAW` tiles without 10-bit WebP keyframes (§12) |
 | 26 | videoMultiRegion | 2-region spatial tandem video (§4.6, §5): the Host may split a large high-refresh display (≥ 8 MP, e.g. 4K/5K at 120 Hz) horizontally into two disjoint regions (region 0 top VT HEVC + region 1 bottom Glass Act Hybrid AV1) decoded concurrently on the Viewer and composited in one Metal pass. Advertised by Hosts with Glass Act AV1 + HEVC (`tandemEnabled`) and Viewers with hardware AV1 + HEVC decode; released peers omit it and stay on 1-region video (§12) |
 | 27 | diagnosticsBundle | Unified Host-assembled `.zip` diagnostics bundles (§3.5, §13): bidirectional `DIAGNOSTICS_COLLECT` (`0x22`), `DIAGNOSTICS_BUNDLE` (`0x23`), and `DIAGNOSTICS_RESULT` (`0x24`) orchestration layered on `VIEWER_LOG` (`0x14`). Advertised by Hosts with `viewerLogs` enabled and echoed in `HELLO_OK` by Viewers; released peers omit it and fall back to `VIEWER_LOG`-only upload or immediate Host-only export (§12) |
-| 28 | videoGSC4 | GPU-native 8-bit 4:4:4 `YCoCg-R` `GSC4` video regions (`VideoCodec.gsc4 = 4`, §3.7, §4.6). Advertised by Apple-silicon Hosts for 8-bit SDR (`.sRGB8`, `.p3_8`) sessions and by Viewers opting in with `GSCRegionDecoder`; never advertised or accepted on 10-bit / PQ HDR sessions (which stay on 10-bit Hybrid AV1 or HEVC Main10), and omitted by released peers (§12) |
+| 28 | videoGSC4 | GPU-native 8-bit 4:4:4 `YCoCg-R` `GSC4` video regions (`VideoCodec.gsc4 = 4`, §3.7, §4.6, §5). Advertised by Apple-silicon Hosts (unless `GLASSACT_NO_GSC4=1`) for 8-bit SDR (`.sRGB8`, `.p3_8`) sessions and echoed in `HELLO_OK` by Viewers when the user opts in (**Use GSC4 4:4:4 video**, default off), an `Apple7+` Metal 3.1 GPU is available, iPad Low Power Mode is off, and the remote canvas `(width, height)` fits `GSCRegionDecoder.fitsMetalWorkingSet`; never advertised or accepted on 10-bit / PQ HDR sessions (which stay on 10-bit Hybrid AV1 or HEVC Main10), and omitted by released peers (§12) |
 | 31 | displayList | the host lists its displays and shares the one the viewer picks (DISPLAY_LIST, DISPLAY_SELECT, §4.10). Only the host's bit matters. Bit 31 and types 0x60–0x62 are Duo Desktop's (github.com/Stratechery/duo-desktop), taken as its builds send them |
 
 **Color negotiation (`ColorMode`, `ColorPreference`).** Both peers compute the
@@ -1062,9 +1062,11 @@ first negotiated codec whose encoder starts; START carries its id.
     decode), video runs on hardware `HEVC_Main10_AutoLevel` fed from a `'l10r'`
     pixel-buffer pool and tagged P3-D65 / sRGB / BT.709 for SDR or P3-D65 /
     SMPTE ST 2084 PQ / BT.2020 for HDR.
-- A Host whose AV1 encoder runs prefers AV1 (codec 3), then HEVC. A
-  Viewer advertises AV1 only when its user opts in, so the choice is the
-  Viewer's; every other session runs HEVC.
+- An Apple-silicon Host (`HostVideoEncoders`) prefers `[GSC4, AV1, HEVC]` in 8-bit
+  SDR sessions (`[AV1, HEVC]` when `GLASSACT_NO_GSC4=1`, `[HEVC]` on Intel/VM Hosts).
+  A Viewer advertises `videoGSC4` and AV1 independently only when its user opts in
+  (**Use GSC4 4:4:4 video** and **Use AV1 video**, both default off), so codec
+  selection remains the Viewer's choice; every default session runs HEVC.
 - **GPU-native 4:4:4 screen codec (`GSC4`, `VideoCodec.gsc4 = 4`,
   `WireCaps.videoGSC4` bit 28; `GlassActGSCVideo` / `GlassActGSCDecode`,
   `rust/gpu-codec`):** std-only Rust + MSL 3.1 zero-chain screen codec running
@@ -1076,19 +1078,24 @@ first negotiated codec whose encoder starts; START carries its id.
   `dlopen`/`dlsym` inside `rust/gpu-codec` so `libglassact_rust.a` introduces
   zero static `_MTL*` symbols into `HostNetworkService.xpc`.
   `GSCRegionEncoder` pairs process-wide cached compute pipelines
-  (`GSCRegionEncoder.prepare`) and `recommendedMaxWorkingSetSize` DPB safety
-  gating with `GSCRateController` (`q ∈ 1...63`, `referenceQ = 24`, per-64×64
-  coded-superblock exponential model, `interLinkUS = 85 ms` thin-link burst
-  clamp, and zero-alloc `YCoCg-R` keyframe complexity prior) and releases DPB
-  `MTLBuffer`s immediately on `stop()`. `GSCRegionDecoder` runs on all `Apple7+`
-  Macs (M1+) and iPads (A14+/M-series) with a bit-exact CPU `DecoderSession`
-  fallback.
+  (`HostVideoEncoders.prepare` / `GSCRegionEncoder.prepare`, failing `start` in
+  O(1) via `GSCRegionEncoder.preparationFailed` if compilation ever fails) and
+  `recommendedMaxWorkingSetSize` DPB safety gating with `GSCRateController`
+  (`q ∈ 1...63`, `referenceQ = 24`, per-64×64 coded-superblock exponential model,
+  `interLinkUS = 85 ms` thin-link burst clamp, and zero-alloc `YCoCg-R` keyframe
+  complexity prior) and releases DPB `MTLBuffer`s immediately on `stop()`.
+  `GSCRegionDecoder` runs on all `Apple7+` Macs (M1+) and iPads (A14+/M-series,
+  suppressed under iPadOS Low Power Mode and per-`HELLO` `fitsMetalWorkingSet`
+  checks) with a bit-exact CPU `DecoderSession` fallback.
 - **2-region spatial tandem (`WireCaps.videoMultiRegion`, bit 26; `GLASSACT_NO_TANDEM=1`
   to opt out):** a single 5K encoder peaks around 55–65 fps on Apple Silicon
   (either hardware VT HEVC on the Media Engine or Hybrid AV1 on GPU+CPU). When
-  `allowedVideoCodecs.first == VideoCodec.av1` (yielding automatically whenever
-  a higher-ranked single-region codec such as 4:4:4 `VideoCodec.gsc4` leads
-  negotiation) and both sides negotiate `videoMultiRegion`, `highRefresh`, Glass Act Hybrid AV1,
+  `allowedVideoCodecs.first == VideoCodec.av1` — yielding automatically while
+  single-region 4:4:4 `VideoCodec.gsc4` leads `negotiatedVideoCodecs` and remains
+  eligible for the current grid (`!gsc4UnavailableForCurrentGrid`), even at `t = 0`
+  before `linkRoom.hasRoom` so 2-region tandem never blocks the `t = 1 s` `1 → 1`
+  live `GSC4` upgrade, while engaging immediately if `GSC4.start` refuses the
+  current grid's working set or in 10-bit/HDR — and both sides negotiate `videoMultiRegion`, `highRefresh`, Glass Act Hybrid AV1,
   and HEVC on a display ≥ 8 MP (`defaultTandemMinPixels = 8_000_000`, ≥ 4 tile
   rows) over a fast link (`≥ 20 Mbit/s` measured/capped rate, or unmeasured cold
   start on LAN-class RTT `srttUS ≤ 15 ms`; higher-RTT WAN paths start on
@@ -1211,12 +1218,18 @@ first negotiated codec whose encoder starts; START carries its id.
   | released, Apple silicon (libaom) | libaom's AV1, VideoToolbox | HEVC | libaom's AV1, VideoToolbox | HEVC |
   | released, Intel | HEVC | HEVC | HEVC | HEVC |
 
-  `AV1PairingTests` runs every cell through the engines (both 8-bit and
-  10-bit/HDR pairings), the released peers as the caps they send;
-  `AV1SessionQUICTests` runs the first row's first two over real QUIC, every
-  frame Glass Act's decoder shows checked against the encoder's
-  reconstruction.
-- **Link-room gate (`LinkRoomPolicy`):** Glass Act's AV1 (`videoAV1FromGlassAct`)
+  `AV1PairingTests` and `GSCPairingMatrixTests` run every cell through the
+  engines (across 8-bit, 10-bit/HDR, thin/roomy links, Low Power Mode, and
+  working-set refusals), the released peers as the caps they send;
+  `AV1SessionQUICTests` and `GSCSessionQUICTests` run the live pairings over
+  real QUIC (including live `AV1 → GSC4` upgrade and native zero-copy `IOSurface`
+  vs CPU fallback parity).
+- **Link-room gate (`LinkRoomPolicy`):** 8-bit 4:4:4 `GSC4` (`VideoCodec.gsc4`)
+  is held back by `allowedVideoCodecs` while `!linkRoom.hasRoom` (`< 6 Mbit/s`)
+  whenever a fallback 4:2:0 codec (`AV1` or `HEVC`) is also negotiated: thin links
+  start on compact 4:2:0 keyframes (`221–338 KB` at 5K vs `504 KB–1.06 MB` for
+  4:4:4 `GSC4`) and upgrade live in place (`1 → 1` via `upgradeRegionCodec`) once
+  `linkRoom` proves `≥ 6 Mbit/s`. Glass Act's AV1 (`videoAV1FromGlassAct`)
   runs regardless of `LinkRoomPolicy` — with complexity-predicted key frames it
   beats HEVC down to 2 Mbit/s as well as on fast links, so a session starts on
   AV1 immediately and never falls back to HEVC on a thin link. Legacy libaom
@@ -1934,10 +1947,11 @@ visible again.
 
 **Canvas:** a contiguous 4 B/px buffer `w×h×4` (`BGRA8` for `pixfmt = 1`,
 `'l10r'` `RGB10A2` for `pixfmt = 2`), plus `tileSeq: [UInt32]`, the active
-`colorMode`, and a dirty-tile set. `hostOfferedColorCaps` retains the union of
-color capability bits seen across pre-finalization and final `HELLO`s so
-launcher UI knows whether the Host supports 10-bit or HDR even when a session
-runs in Automatic Display P3.
+`colorMode`, and a dirty-tile set. `hostOfferedColorCaps` and
+`hostOfferedVideoCaps` retain the union of color and video capability bits seen
+across pre-finalization (8-bit) and final (10-bit/HDR) `HELLO`s so launcher UI
+(`SavedHost.hostSupports10Bit` / `hostSupportsHDR` / `hostSupportsGSC4`) knows
+what the Host supports regardless of the current session's negotiated color mode.
 
 **Applying datagrams** (on `applyQueue`):
 1. Parse with checked reads (§3.3).
@@ -1964,18 +1978,28 @@ the bitmap ACK. That covers records that were:
   10-bit samples in the high bits of `UInt16`) for `pixfmt = 2`;
   `VTRegionDecoder.startAV1` attaches explicit `CMVideoFormatDescription` color
   primaries, transfer function, YCbCr matrix, and `FullRangeVideo` extensions
-  matching `colorMode` and the `av1C` sequence header. Each native slot covers
+  matching `colorMode` and the `av1C` sequence header. For 8-bit 4:4:4 `GSC4`,
+  `GSCRegionDecoder` (`NativeVideoRegionDecoder`) decodes off-queue on a dedicated
+  `.userInteractive` serial queue (`glassact.gsc.decode.<id>`) directly into a
+  pre-warmed 3-buffer `IOSurface`-backed `kCVPixelFormatType_32BGRA`
+  `CVPixelBufferPool` wrapped via persistent page-aligned
+  `MTLDevice.newBufferWithBytesNoCopy:` external buffers (`allocate_own_bgra: false`,
+  zero steady-state allocations and zero CPU copy, enforcing the same 500 ms
+  silent-stall watchdog + non-blocking `abandon()` as `VTRegionDecoder` and
+  falling back cleanly to synchronous CPU `BGRA8` overlay if pool creation ever
+  fails). Each native slot covers
   its declared pixel rect (covering the whole canvas together except any edge
   tiles trimmed for even dimensions, §4.6). The engine retains the latest
   image per slot separately from the canvas, including across STOP until
   repaint. The software decoder (`OwnAV1RegionDecoder`, decoding 8-bit via
   vImage to `BGRA8` and 10-bit via zero-alloc SIMD `I420_10Converter` to
   `'l10r'`, with `av1g_upscaler_scale_16` for reduced 10-bit frames),
+  CPU-fallback `GSCRegionDecoder`,
   other region shapes, and headless engines use the CPU overlay buffer (`BGRA8`
   or `'l10r'`). A screenshot, resize seed, switch to CPU overlay or IOSurface
-  fallback can materialize all active native slots into that buffer (`vImage`
-  for 8-bit `420` → `BGRA8`, scalar YCbCr → `'l10r'`/`BGRA8` for 10-bit
-  `P010`).
+  fallback can materialize all active native slots into that buffer (`BGRA8 → BGRA8`
+  row copy for `GSC4`, `vImage` for 8-bit `420` → `BGRA8`, scalar YCbCr → `'l10r'`/`BGRA8`
+  for 10-bit `P010`).
 - Claimed tiles set `overlayOn` and `overlaySeq`.
 - A tile shows the overlay iff `overlayOn && newer(overlaySeq, tileSeq)`.
 - STOP and REVEAL bitmaps clear `overlayOn` for tiles whose canvas copy is
@@ -2112,8 +2136,10 @@ teardown stops output immediately.
   native video skips the upload until a new record or REVEAL exposes it.
   A new grid or color mode primes every tile. Idle ticks issue no draw, except
   to retry a missing drawable or redraw at a new display size.
-- `MetalCanvasRenderer` imports up to two native slots' Y and CbCr planes
-  through `CVMetalTextureCache` (`.r8Unorm`/`.rg8Unorm` for 8-bit 4:2:0;
+- `MetalCanvasRenderer` imports up to two native slots' planes
+  through `CVMetalTextureCache` (single-plane `.bgra8Unorm` with `Parameters.slotRGBMask`
+  direct sampling and no YCbCr matrix math for 8-bit 4:4:4 `GSC4`; biplanar
+  `.r8Unorm`/`.rg8Unorm` for 8-bit 4:2:0;
   `.r16Unorm`/`.rg16Unorm` with P010 10-in-16 bit normalization for 10-bit
   P010) and retains every slot's wrappers and pixel buffers through GPU
   completion. Each slot carries its own pixel-rect origin/extent, range, chroma

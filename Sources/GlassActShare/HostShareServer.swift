@@ -560,10 +560,14 @@ public final class HostShareServer: @unchecked Sendable {
         }
         isListening = true
         options.videoEncoders.prepare { [weak self] ready, summary in
-            let detail = summary.map { " (\($0))" } ?? ""
             DispatchQueue.main.async {
-                self?.emitStatus(ready ? "AV1: Glass Act's encoder ready\(detail)"
-                                       : "AV1: Glass Act's encoder didn't start (its kernels didn't compile) — video is HEVC only")
+                if let summary, summary.hasPrefix("GSC4:") {
+                    self?.emitStatus(summary)
+                } else {
+                    let detail = summary.map { " (\($0))" } ?? ""
+                    self?.emitStatus(ready ? "AV1: Glass Act's encoder ready\(detail)"
+                                           : "AV1: Glass Act's encoder didn't start (its kernels didn't compile) — video is HEVC only")
+                }
             }
         }
         phase = .starting

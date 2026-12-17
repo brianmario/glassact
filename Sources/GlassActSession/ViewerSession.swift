@@ -590,6 +590,10 @@ public final class ViewerSession: @unchecked Sendable {
         queue.sync { engine.hostCaps & (WireCaps.videoAV1 | WireCaps.videoAV1GlassAct) != 0 }
     }
 
+    public func hostSupportsGSC4() -> Bool {
+        queue.sync { engine.hostOfferedVideoCaps & WireCaps.videoGSC4 != 0 }
+    }
+
     public func hostSupports10Bit() -> Bool {
         queue.sync { engine.hostOfferedColorCaps & (WireCaps.colorP3 | WireCaps.color10Bit) == (WireCaps.colorP3 | WireCaps.color10Bit) }
     }

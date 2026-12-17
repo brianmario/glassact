@@ -723,7 +723,10 @@ struct FixedAccount: PasswordVerifier {
 setvbuf(stdout, nil, _IOLBF, 0) // a line at a time, even into a pipe or a file
 let options = Options.parse(CommandLine.arguments)
 if options.video {
-    HostVideoEncoders.prepare(options.av1) { ready in
+    HostVideoEncoders.prepareGSC4 { ready in
+        print("glassact-testhost: GSC4 " + (ready ? "(Glass Act's 4:4:4 encoder) ready" : "unavailable: Glass Act's 4:4:4 encoder didn't start"))
+    }
+    HostVideoEncoders.prepare(options.av1, gsc4: .none) { ready in
         print("glassact-testhost: AV1 " + (ready ? "(Glass Act's encoder) ready" : "unavailable: Glass Act's encoder didn't start"))
     }
 }

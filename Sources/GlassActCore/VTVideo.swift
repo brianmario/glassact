@@ -648,7 +648,7 @@ private struct LiveVTDecodeBackend: VTDecodeBackend {
 /// queue while `SYNC_REQUEST` flies to the Host, and `decode` returns `false`
 /// with `lastDecodeStalled == true` so the viewer recovers in place without
 /// freezing `applyQueue`.
-public final class VTRegionDecoder: VideoRegionDecoder, @unchecked Sendable {
+public final class VTRegionDecoder: NativeVideoRegionDecoder, @unchecked Sendable {
     /// Submitted-vs-delivered watchdog counters for this decoder instance.
     public struct Stats: Sendable, Equatable {
         /// Frames submitted to the decompression session.
@@ -896,14 +896,14 @@ public final class VTRegionDecoder: VideoRegionDecoder, @unchecked Sendable {
     public private(set) var lastDecodeStalled = false
 
     private var backend: any VTDecodeBackend
-    private(set) var nativeOutput = false
+    package private(set) var nativeOutput = false
     private(set) var colorMode: ColorMode = .sRGB8
     private var deadlineUS: UInt64?
-    var hasPendingDecode: Bool { deadlineUS != nil }
+    package var hasPendingDecode: Bool { deadlineUS != nil }
 
     /// Select output before creating a session. Headless users and
     /// unaligned regions keep CPU BGRA / RGB10A2.
-    func setNativeOutput(_ enabled: Bool) {
+    package func setNativeOutput(_ enabled: Bool) {
         nativeOutput = enabled
         if backend is LiveVTDecodeBackend {
             backend = LiveVTDecodeBackend(native: enabled, tenBit: colorMode.is10Bit)
@@ -926,7 +926,7 @@ public final class VTRegionDecoder: VideoRegionDecoder, @unchecked Sendable {
     private var width = 0
     private var height = 0
 
-    func setRegionOrigin(x: Int, y: Int) {
+    package func setRegionOrigin(x: Int, y: Int) {
         originX = x
         originY = y
     }
@@ -1088,8 +1088,8 @@ public final class VTRegionDecoder: VideoRegionDecoder, @unchecked Sendable {
     /// At most one outstanding native frame. All state transitions and the
     /// completion run on applyQueue. Abandonment invalidates the identity
     /// check even if VT replies after a timeout, stream reset or resize.
-    func submitNative(_ data: [UInt8], sync: Bool, nowUS: UInt64, callbackQueue: DispatchQueue,
-                      completion: @escaping @Sendable (NativeVideoFrame?) -> Void) -> Bool {
+    package func submitNative(_ data: [UInt8], sync: Bool, nowUS: UInt64, callbackQueue: DispatchQueue,
+                              completion: @escaping @Sendable (NativeVideoFrame?) -> Void) -> Bool {
         lastDecodeStalled = false
         guard nativeOutput, !hasPendingDecode, !data.isEmpty, !awaitingSync || sync,
               let box = sessionBox, let formatDescription else { return false }

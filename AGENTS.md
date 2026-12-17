@@ -41,6 +41,15 @@ retransmission.
   Opus decoding (`SystemAudioCodec.opus.makeDecoder` → `RustOpusDecoder`,
   retaining §12 SILK/Hybrid compatibility with older Hosts) run in `rust/opus`
   with zero AudioToolbox dependency.
+- **[rust/gpu-codec](rust/gpu-codec)** is Glass Act's in-house GPU-native 8-bit
+  4:4:4 reversible `YCoCg-R` `GSC4` screen video codec (`VideoCodec.gsc4 = 4`,
+  `WireCaps.videoGSC4` bit 28; std-only Rust + MSL 3.1 compute encoder/decoder
+  with bit-exact CPU `DecoderSession` fallback and dynamic `dlopen`/`dlsym`
+  `Metal.framework` resolution so `libglassact_rust.a` carries zero static
+  `_MTL*` symbols into `HostNetworkService.xpc`), linked into `rust/native` and
+  exposed to Swift via `Sources/GlassActGSCC`, `GlassActGSCVideo`
+  (`GSCRegionEncoder`, `GSCRateController`), and `GlassActGSCDecode`
+  (`GSCRegionDecoder`).
 - **Dual VP8L 64×64 tile encoders (CPU + Metal):** `rust/webp` (`vp8l_enc*.rs`)
   is the primary CPU VP8L encoder (used for small/medium ticks, partial edge
   tiles, DELTA sub-rects, keyframes, and Intel/non-GPU hosts). On Apple-silicon
@@ -162,6 +171,8 @@ xcodebuild -project Apps/GlassActApps.xcodeproj -scheme Host build   # or Viewer
   motion gating) for A/B profiling.
   `GLASSACT_NO_TANDEM=1` disables 2-region spatial VT HEVC + Hybrid AV1 tandem
   (`HostEngine.tandemEnabled`) for A/B profiling.
+  `GLASSACT_NO_GSC4=1` disables GPU-native 8-bit 4:4:4 `GSC4` video encoding
+  (`HostVideoEncoders.gsc4Available`) for A/B profiling.
   `GLASSACT_IN_PROCESS_NETWORK=1` (Debug builds only) bypasses the sandboxed
   `HostNetworkService.xpc` service to run `QUICServer` in-process for A/B
   profiling. The `*_DEBUG` flags add logging, and `GLASSACT_TRACE_TILE=<idx>`

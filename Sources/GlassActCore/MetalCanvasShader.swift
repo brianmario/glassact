@@ -22,7 +22,7 @@ enum MetalCanvasShader {
         uint columns;
         uint nearest;
         uint decodePQ;
-        uint pad0;
+        uint slotRGBMask;
         uint pad1;
         uint pad2;
     };
@@ -64,16 +64,24 @@ enum MetalCanvasShader {
                 c = canvas.sample(linear, pos).rgb;
             } else if (src == 1) {
                 float2 local = pos - p.slot0.origin;
-                float y = (luma0.sample(linear, local).r - p.slot0.range.x) * p.slot0.range.y;
-                float2 uv = (chroma0.sample(linear, local * 0.5f + p.slot0.chromaOffset).rg - p.slot0.range.z) * p.slot0.range.w;
-                float4 k = p.slot0.coefficients;
-                c = saturate(y + float3(k.x * uv.y, k.y * uv.y + k.z * uv.x, k.w * uv.x));
+                if (p.slotRGBMask & 1u) {
+                    c = luma0.sample(linear, local).rgb;
+                } else {
+                    float y = (luma0.sample(linear, local).r - p.slot0.range.x) * p.slot0.range.y;
+                    float2 uv = (chroma0.sample(linear, local * 0.5f + p.slot0.chromaOffset).rg - p.slot0.range.z) * p.slot0.range.w;
+                    float4 k = p.slot0.coefficients;
+                    c = saturate(y + float3(k.x * uv.y, k.y * uv.y + k.z * uv.x, k.w * uv.x));
+                }
             } else {
                 float2 local = pos - p.slot1.origin;
-                float y = (luma1.sample(linear, local).r - p.slot1.range.x) * p.slot1.range.y;
-                float2 uv = (chroma1.sample(linear, local * 0.5f + p.slot1.chromaOffset).rg - p.slot1.range.z) * p.slot1.range.w;
-                float4 k = p.slot1.coefficients;
-                c = saturate(y + float3(k.x * uv.y, k.y * uv.y + k.z * uv.x, k.w * uv.x));
+                if (p.slotRGBMask & 2u) {
+                    c = luma1.sample(linear, local).rgb;
+                } else {
+                    float y = (luma1.sample(linear, local).r - p.slot1.range.x) * p.slot1.range.y;
+                    float2 uv = (chroma1.sample(linear, local * 0.5f + p.slot1.chromaOffset).rg - p.slot1.range.z) * p.slot1.range.w;
+                    float4 k = p.slot1.coefficients;
+                    c = saturate(y + float3(k.x * uv.y, k.y * uv.y + k.z * uv.x, k.w * uv.x));
+                }
             }
             return p.decodePQ ? pqToLinearEDR(c) : c;
         }

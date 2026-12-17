@@ -798,6 +798,7 @@ public final class ViewerController: @unchecked Sendable {
     public func hostSupportsDisplayList() -> Bool { session.hostSupportsDisplayList() }
 
     public func hostSupportsAV1() -> Bool { session.hostSupportsAV1() }
+    public func hostSupportsGSC4() -> Bool { session.hostSupportsGSC4() }
     public func hostSupports10Bit() -> Bool { session.hostSupports10Bit() }
     public func hostSupportsHDR() -> Bool { session.hostSupportsHDR() }
     public func hostSupportsSurround51() -> Bool { session.hostSupportsSurround51() }

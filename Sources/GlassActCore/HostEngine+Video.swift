@@ -187,9 +187,15 @@ extension HostEngine {
             return false
         }
         guard w * h >= tandemMinPixels, r1 - r0 + 1 >= 4 else { return false }
+        // Yield while single-region 4:4:4 `VideoCodec.gsc4` leads `negotiatedVideoCodecs` and
+        // remains eligible for this grid — including at `t = 0` before `linkRoom.hasRoom` — so
+        // 2-region 4:2:0 tandem never blocks the `t = 1 s` `1 → 1` `GSC4` upgrade. If `GSC4`
+        // refuses this grid's working set (or in 10-bit/HDR where `GSC4` is excluded), tandem
+        // engages normally.
+        if negotiatedVideoCodecs.first == VideoCodec.gsc4 && !gsc4UnavailableForCurrentGrid {
+            return false
+        }
         let allowed = allowedVideoCodecs
-        // Yield when a higher-ranked single-region codec (e.g. 4:4:4 `VideoCodec.gsc4`)
-        // leads `allowedVideoCodecs` so 2-region 4:2:0 HEVC+AV1 tandem never preempts it.
         guard allowed.first == VideoCodec.av1, allowed.contains(VideoCodec.hevc) else { return false }
         // On thin links, bandwidth (not single-encoder throughput) is the
         // bottleneck: keep single-region AV1 for full-frame prediction and one
@@ -268,39 +274,44 @@ extension HostEngine {
         )?
 
         let targetHz = highRefreshNegotiated ? 120 : 60
-        if canFormTandem(w: w, h: h, r0: r0, r1: r1),
-           let av1Enc = factory(VideoCodec.av1),
-           let hevcEnc = factory(VideoCodec.hevc) {
+        func tryStartTandem() -> Bool {
+            guard let av1Enc = factory(VideoCodec.av1),
+                  let hevcEnc = factory(VideoCodec.hevc) else { return false }
             let splitRow = r0 + (r1 - r0 + 1) / 2
             let h0 = (splitRow - r0) * ts
             let h1 = h - h0
-            if h0 >= ts, h1 >= ts, h0 & 1 == 0, h1 & 1 == 0 {
-                regionGeneration &+= 1
-                let gen0 = regionGeneration
-                regionGeneration &+= 1
-                let gen1 = regionGeneration
-                hevcEnc.setColorMode(colorMode)
-                hevcEnc.setTargetFrameRate(targetHz)
-                av1Enc.setColorMode(colorMode)
-                av1Enc.setTargetFrameRate(targetHz)
-                let ok0 = hevcEnc.start(width: w, height: h0, onFrame: { [weak self] data, sync, config in
-                    self?.videoEncoderDelivered(slotIndex: 0, generation: gen0, data: data, sync: sync, config: config)
-                })
-                let ok1 = ok0 && av1Enc.start(width: w, height: h1, onFrame: { [weak self] data, sync, config in
-                    self?.videoEncoderDelivered(slotIndex: 1, generation: gen1, data: data, sync: sync, config: config)
-                })
-                if ok0 && ok1 {
-                    tandemStarted = (hevcEnc, gen0, av1Enc, gen1, splitRow, h0, h1)
-                    formedTandem = true
-                } else {
-                    if ok0 { hevcEnc.stop() }
-                }
+            guard h0 >= ts, h1 >= ts, h0 & 1 == 0, h1 & 1 == 0 else { return false }
+            regionGeneration &+= 1
+            let gen0 = regionGeneration
+            regionGeneration &+= 1
+            let gen1 = regionGeneration
+            hevcEnc.setColorMode(colorMode)
+            hevcEnc.setTargetFrameRate(targetHz)
+            av1Enc.setColorMode(colorMode)
+            av1Enc.setTargetFrameRate(targetHz)
+            let ok0 = hevcEnc.start(width: w, height: h0, onFrame: { [weak self] data, sync, config in
+                self?.videoEncoderDelivered(slotIndex: 0, generation: gen0, data: data, sync: sync, config: config)
+            })
+            let ok1 = ok0 && av1Enc.start(width: w, height: h1, onFrame: { [weak self] data, sync, config in
+                self?.videoEncoderDelivered(slotIndex: 1, generation: gen1, data: data, sync: sync, config: config)
+            })
+            if ok0 && ok1 {
+                tandemStarted = (hevcEnc, gen0, av1Enc, gen1, splitRow, h0, h1)
+                formedTandem = true
+                return true
             }
+            if ok0 { hevcEnc.stop() }
+            return false
+        }
+
+        if canFormTandem(w: w, h: h, r0: r0, r1: r1) {
+            _ = tryStartTandem()
         }
 
         if !formedTandem {
             // Try negotiated codecs in preference order; a codec whose encoder
-            // won't start simply yields to the next.
+            // won't start simply yields to the next (and if `GSC4` refuses this
+            // grid's working set, unlocks tandem before falling back).
             regionGeneration &+= 1
             let generation = regionGeneration
             for codec in allowedVideoCodecs {
@@ -313,8 +324,16 @@ extension HostEngine {
                     singleStarted = (encoder, codec, generation)
                     break
                 }
+                if codec == VideoCodec.gsc4, !gsc4UnavailableForCurrentGrid {
+                    gsc4UnavailableForCurrentGrid = true
+                    if canFormTandem(w: w, h: h, r0: r0, r1: r1), tryStartTandem() {
+                        break
+                    }
+                }
             }
-            guard singleStarted != nil else { return }
+            if !formedTandem {
+                guard singleStarted != nil else { return }
+            }
         }
 
         regionFromColdStart = coldStart
@@ -543,6 +562,11 @@ extension HostEngine {
         guard encoder.start(width: r.w, height: r.h, onFrame: { [weak self] data, sync, config in
             self?.videoEncoderDelivered(slotIndex: 0, generation: generation, data: data, sync: sync, config: config)
         }) else {
+            if best == VideoCodec.gsc4, !gsc4UnavailableForCurrentGrid {
+                gsc4UnavailableForCurrentGrid = true
+                upgradeRegionCodec(nowUS: nowUS)
+                return
+            }
             regionUpgradeFailed = true
             return
         }
@@ -1362,6 +1386,11 @@ extension HostEngine {
     }
 
     /// The negotiated codecs this link allows, in preference order.
+    /// - `GSC4` (`VideoCodec.gsc4`, 8-bit 4:4:4) runs once `linkRoom` proves room (`>= 6 Mbit/s`)
+    ///   whenever a fallback 4:2:0 codec (`AV1` or `HEVC`) was also negotiated: `< 6 Mbit/s` links
+    ///   start on compact 4:2:0 keyframes (`221–338 KB` at 5K vs `504 KB–1.06 MB` for 4:4:4 `GSC4`)
+    ///   and upgrade live in place via `upgradeRegionCodec` once the link delivers `>= 6 Mbit/s`.
+    ///   Also excluded for the current grid if `GSC4` refused `start` (`gsc4UnavailableForCurrentGrid`).
     /// - Glass Act's AV1 (`videoAV1FromGlassAct`) runs regardless of `linkRoom`: with
     ///   complexity-predicted key frames it beats HEVC down to 2 Mbit/s as well as on fast
     ///   links, and starts on AV1 immediately (never waiting for HEVC to deliver 6 Mbit/s).
@@ -1372,9 +1401,16 @@ extension HostEngine {
     /// Never empty while any is negotiated. A loss of room waits for the next region; a gain
     /// (or Glass Act's kernels finishing compilation) moves the live region up (`upgradeRegionCodec`).
     var allowedVideoCodecs: [UInt8] {
-        // `negotiatedVideoCodecs` already excludes AV1 in 10-bit mode unless
-        // Glass Act's hybrid encoder and `WireCaps.videoAV1_10Bit` were both negotiated.
-        let pool = negotiatedVideoCodecs
+        // `negotiatedVideoCodecs` already excludes GSC4 in 10-bit mode and AV1 in 10-bit mode
+        // unless Glass Act's hybrid encoder and `WireCaps.videoAV1_10Bit` were both negotiated.
+        var pool = negotiatedVideoCodecs
+        if gsc4UnavailableForCurrentGrid {
+            let withoutGSC4 = pool.filter { $0 != VideoCodec.gsc4 }
+            if !withoutGSC4.isEmpty { pool = withoutGSC4 }
+        } else if !linkRoom.hasRoom {
+            let withoutGSC4 = pool.filter { $0 != VideoCodec.gsc4 }
+            if !withoutGSC4.isEmpty { pool = withoutGSC4 }
+        }
         guard !videoAV1FromGlassAct && !linkRoom.hasRoom && !policyPreferSmoothness else { return pool }
         let others = pool.filter { !LinkRoomPolicy.governs($0) }
         return others.isEmpty ? pool : others

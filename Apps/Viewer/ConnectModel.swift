@@ -344,6 +344,7 @@ final class ConnectModel {
     /// A session came up: record/deduplicate the host in `SavedHostStore` and keep legacy recents updated.
     @discardableResult
     func noteConnected(fingerprint: String?, hostSupportsAV1: Bool? = nil,
+                       hostSupportsGSC4: Bool? = nil,
                        hostSupports10Bit: Bool? = nil, hostSupportsHDR: Bool? = nil,
                        hostSupportsSurround51: Bool? = nil, hostSupportsSurround71: Bool? = nil) -> SavedHost? {
         let address = trimmedHost
@@ -366,6 +367,7 @@ final class ConnectModel {
             settings: activeSettings,
             updateSettings: persistActiveSettingsOnConnect,
             hostSupportsAV1: hostSupportsAV1,
+            hostSupportsGSC4: hostSupportsGSC4,
             hostSupports10Bit: hostSupports10Bit,
             hostSupportsHDR: hostSupportsHDR,
             hostSupportsSurround51: hostSupportsSurround51,
@@ -418,6 +420,12 @@ final class ViewerSettings {
     /// Ask for AV1 video instead of hardware HEVC on new connections.
     var videoAV1: Bool = UserDefaults.standard.bool(forKey: ViewerSettings.av1Key) {
         didSet { UserDefaults.standard.set(videoAV1, forKey: Self.av1Key) }
+    }
+
+    private static let gsc4Key = "glassact.viewer.videoGSC4"
+    /// Ask for GPU-native 8-bit 4:4:4 `GSC4` video on new SDR connections.
+    var videoGSC4: Bool = UserDefaults.standard.bool(forKey: ViewerSettings.gsc4Key) {
+        didSet { UserDefaults.standard.set(videoGSC4, forKey: Self.gsc4Key) }
     }
 
     private static let colorKey = "glassact.viewer.colorPreference"
@@ -480,6 +488,7 @@ final class ViewerSettings {
             qualityFloor: qualityFloor,
             motionPreference: motionPreference,
             videoAV1: videoAV1,
+            videoGSC4: videoGSC4,
             colorPreference: colorPreference,
             audioChannelLayout: audioChannelLayout,
             audioBitratePreset: audioBitratePreset,

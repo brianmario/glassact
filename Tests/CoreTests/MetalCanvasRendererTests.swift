@@ -605,4 +605,125 @@ import VideoToolbox
             #expect(abs(botPx.x - 1.0) < 0.05, "slot 1 PQ 203-nit white should render ~1.0 EDR, got \(botPx.x)")
         }
     }
+
+    private final class BGRANativeBackend: VTDecodeBackend, @unchecked Sendable {
+        let width: Int
+        let height: Int
+
+        init(width: Int, height: Int) {
+            self.width = width
+            self.height = height
+        }
+
+        func createSession(formatDescription: CMVideoFormatDescription, width: Int, height: Int,
+                           scalesToRegion: Bool) -> (any VTDecodeSessionHandle)? { Handle() }
+        func invalidate(session: any VTDecodeSessionHandle) {}
+
+        func decodeFrame(session: any VTDecodeSessionHandle, formatDescription: CMVideoFormatDescription,
+                         data: [UInt8]) -> VTDecodeOutcome {
+            guard data.count >= 3 else { return .error(-1) }
+            let attrs: [CFString: Any] = [
+                kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary,
+                kCVPixelBufferMetalCompatibilityKey: true,
+            ]
+            var image: CVPixelBuffer?
+            guard CVPixelBufferCreate(nil, width, height, kCVPixelFormatType_32BGRA,
+                                      attrs as CFDictionary, &image) == kCVReturnSuccess,
+                  let image,
+                  CVPixelBufferLockBaseAddress(image, []) == kCVReturnSuccess,
+                  let base = CVPixelBufferGetBaseAddress(image)
+            else { return .error(-1) }
+            defer { CVPixelBufferUnlockBaseAddress(image, []) }
+            let stride = CVPixelBufferGetBytesPerRow(image)
+            let b = data[0], g = data[1], r = data[2]
+            for row in 0..<height {
+                let rowPtr = base.advanced(by: row * stride).assumingMemoryBound(to: UInt8.self)
+                for col in 0..<width {
+                    rowPtr[col * 4] = b
+                    rowPtr[col * 4 + 1] = g
+                    rowPtr[col * 4 + 2] = r
+                    rowPtr[col * 4 + 3] = 255
+                }
+            }
+            return .image(image)
+        }
+    }
+
+    @Test func nativeBGRA8SlotRGBMaskCompositeAndMaterialization() throws {
+        guard MTLCreateSystemDefaultDevice() != nil else { return }
+        let config = try #require(Self.encoded?.config)
+        let queue = DispatchQueue(label: "test.metal.bgra8")
+        // Slot 0: right 128×64 top strip in native BGRA8 at non-zero origin (64, 0)
+        // Slot 1: full 192×64 bottom half in native BGRA8 at origin (0, 64)
+        let b0 = BGRANativeBackend(width: 128, height: 64)
+        let b1 = BGRANativeBackend(width: 192, height: 64)
+        let dec0 = VTRegionDecoder(backend: b0)
+        let dec1 = VTRegionDecoder(backend: b1)
+        let nextSlot = Mutex(0)
+        let decoders = ViewerVideoDecoders(caps: WireCaps.videoHEVC | WireCaps.videoMultiRegion) { _ in
+            let idx = nextSlot.withLock { v -> Int in defer { v += 1 }; return v }
+            return idx == 0 ? dec0 : dec1
+        }
+        let viewer = ViewerEngine(transport: CaptureTransport(), videoDecoders: decoders)
+        let renderer = try #require(MetalCanvasRenderer(grid: Self.grid))
+
+        var tile0 = [UInt8](repeating: 255, count: 64 * 64 * 4)
+        for p in 0..<(64 * 64) {
+            tile0[p * 4] = 17      // B
+            tile0[p * 4 + 1] = 91  // G
+            tile0[p * 4 + 2] = 203 // R
+        }
+
+        queue.sync {
+            viewer.enableNativeVideo(on: queue)
+            viewer.handleControl(Self.hello, nowUS: MonotonicClock.nowUS)
+            viewer.handleDatagram(makeDatagram(seq: 1, records: [(0, tile0)]), nowUS: 1)
+            viewer.handleVideo(Data(VideoMessage.start(
+                region: 0, generation: 1, x: 64, y: 0, width: 128, height: 64,
+                codec: VideoCodec.hevc, config: config).encoded()), nowUS: MonotonicClock.nowUS)
+            viewer.handleVideo(Data(VideoMessage.start(
+                region: 1, generation: 2, x: 0, y: 64, width: 192, height: 64,
+                codec: VideoCodec.hevc, config: config).encoded()), nowUS: MonotonicClock.nowUS)
+            viewer.handleVideo(Data(VideoMessage.frame(
+                region: 0, generation: 1, seq: 10, sync: true, captureUS: 10,
+                claims: .all, data: [33, 144, 222]).encoded()), nowUS: MonotonicClock.nowUS)
+            viewer.handleVideo(Data(VideoMessage.frame(
+                region: 1, generation: 2, seq: 11, sync: true, captureUS: 11,
+                claims: .all, data: [210, 55, 88]).encoded()), nowUS: MonotonicClock.nowUS)
+        }
+
+        let end = DispatchTime.now() + .seconds(3)
+        while DispatchTime.now() < end && queue.sync(execute: { viewer.stats.videoFramesApplied < 2 }) {
+            Thread.sleep(forTimeInterval: 0.001)
+        }
+        try #require(queue.sync { viewer.stats.videoFramesApplied == 2 })
+
+        try queue.sync {
+            #expect(renderer.prepare(from: viewer) == .ready)
+            #expect(renderer.activeNativeVideoSlots == 2)
+            // Initial prime uploads only tile 0 (lossless canvas); the 5 native BGRA8 video tiles upload 0 bytes.
+            #expect(renderer.uploadedTiles == 1)
+            let image = try render(renderer)
+
+            // Tile 0 (lossless canvas): exact (17, 91, 203, 255)
+            let pCanvas = (10 * 192 + 10) * 4
+            #expect(Array(image[pCanvas..<(pCanvas + 4)]) == [17, 91, 203, 255])
+
+            // Slot 0 native BGRA8 at (x=64, y=0): exact (33, 144, 222, 255)
+            let pSlot0 = (10 * 192 + 100) * 4
+            #expect(Array(image[pSlot0..<(pSlot0 + 4)]) == [33, 144, 222, 255])
+
+            // Slot 1 native BGRA8 at (x=0, y=64): exact (210, 55, 88, 255)
+            let pSlot1 = (90 * 192 + 100) * 4
+            #expect(Array(image[pSlot1..<(pSlot1 + 4)]) == [210, 55, 88, 255])
+
+            // Materialize both native BGRA8 slots into CPU overlay via `withPresentSources` (`copyPixels`).
+            #expect(viewer.withPresentSources { _, overlay, shows in
+                guard let overlay else { return false }
+                return !shows(0) && shows(1) && shows(3)
+                    && overlay[pSlot0] == 33 && overlay[pSlot0 + 1] == 144 && overlay[pSlot0 + 2] == 222
+                    && overlay[pSlot1] == 210 && overlay[pSlot1 + 1] == 55 && overlay[pSlot1 + 2] == 88
+            } == true)
+        }
+    }
 }

@@ -1,5 +1,6 @@
 import Foundation
 import GlassActCore
+import GlassActGSCDecode
 import GlassActTransport
 import GlassActWire
 import Metal
@@ -16,6 +17,7 @@ final class ReplayPresentation {
     private var frames = 0
     private var messages: [(data: Data, frame: Bool, region: UInt8)] = []
     private var sawRegions: Set<UInt8> = []
+    private var sawGSC4 = false
 
     init(limit: Int) { self.limit = limit }
 
@@ -27,8 +29,10 @@ final class ReplayPresentation {
         var region: UInt8 = 0
         if case let .message(msg) = deframer.next() {
             switch msg {
-            case let .start(r, _, _, _, _, _, _, _),
-                 let .frame(r, _, _, _, _, _, _),
+            case let .start(r, _, _, _, _, _, codec, _):
+                region = r
+                if codec == VideoCodec.gsc4 { sawGSC4 = true }
+            case let .frame(r, _, _, _, _, _, _),
                  let .stop(r, _, _),
                  let .reveal(r, _, _):
                 region = r
@@ -96,9 +100,18 @@ final class ReplayPresentation {
         guard steps.count > 2 else { throw BenchError("--present-frames needs at least three presentation steps") }
 
         let queue = DispatchQueue(label: "bench.viewer.apply", qos: .userInteractive)
+        let vtDecoders = ViewerVideoDecoders.videoToolbox(av1: true)
+        let decoders = ViewerVideoDecoders(
+            caps: vtDecoders.caps | (!colorMode.is10Bit ? WireCaps.videoGSC4 : 0)
+        ) { codec in
+            if codec == VideoCodec.gsc4 {
+                return GSCRegionDecoder(backend: .auto)
+            }
+            return vtDecoders.decoder(forCodec: codec)
+        }
         for native in [false, true] {
             let link = InProcLink()
-            let viewer = ViewerEngine(transport: link.b, videoDecoders: .videoToolbox(av1: true))
+            let viewer = ViewerEngine(transport: link.b, videoDecoders: decoders)
             viewer.requestedColorCaps = colorMode.requiredCaps
             let surface = native ? nil : SurfacePresenter(grid: grid, colorMode: colorMode)
             let helloCaps = colorMode.requiredCaps | (tandem ? WireCaps.videoMultiRegion : 0)
@@ -138,7 +151,7 @@ final class ReplayPresentation {
                         guard surface.blit(from: viewer) != nil else { throw BenchError("no surface frame") }
                     } else {
                         guard renderer.prepare(from: viewer, redraw: true) == .ready, renderer.hasNativeVideo else {
-                            throw BenchError("no native VT frame")
+                            throw BenchError(sawGSC4 ? "no native GSC4 frame" : "no native VT frame")
                         }
                         maxNativeSlots = max(maxNativeSlots, renderer.activeNativeVideoSlots)
                     }
@@ -161,7 +174,8 @@ final class ReplayPresentation {
             let n = totals.count
             func mean(_ us: UInt64) -> Double { Double(us) / Double(n) / 1000 }
             let slotTag = native && tandem ? " [\(maxNativeSlots)-slot tandem]" : (tandem ? " [tandem]" : "")
-            let name = (native ? "native VT + Metal" : "BGRA VT + IOSurface") + slotTag
+            let codecLabel = sawGSC4 ? "GSC4" : "VT"
+            let name = (native ? "native \(codecLabel) + Metal" : "BGRA \(codecLabel) + IOSurface") + slotTag
             print(String(format: "  %@ (%d warm): decode + apply %.3f ms, prepare %.3f ms, render %.3f ms, total mean %.3f ms p50 %.3f p95 %.3f",
                          name, n, mean(decodeUS), mean(prepareUS), mean(gpuUS), mean(totals.reduce(0, +)),
                          Double(totals[n / 2]) / 1000, Double(totals[n * 95 / 100]) / 1000))

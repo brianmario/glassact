@@ -478,9 +478,13 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
     link.b.onControl = { data in timed(&timings.viewerControl) { viewer.handleControl(data, nowUS: link.nowUS) } }
     link.b.onDatagram = { data in timed(&timings.viewerDatagram) { viewer.handleDatagram(data, nowUS: link.nowUS) } }
     if opts.has("present-frames") {
-        guard !videoFaults.active, videoMode == "vt" ||
+        let gscPresent = (videoMode == "gsc4" || videoMode == "gsc4-hybrid-hevc")
+            && (!colorMode.is10Bit
+                ? ((viewerDecoder ?? "metal") == "metal" && GSCRegionDecoder.hasCapableGPU)
+                : (videoMode == "gsc4-hybrid-hevc" && VTRegionDecoder.canDecodeAV1))
+        guard !videoFaults.active, videoMode == "vt" || gscPresent ||
             ((videoMode == "hybrid" || videoMode == "hybrid-hevc") && !c444 && (viewerDecoder ?? "vt") == "vt" && VTRegionDecoder.canDecodeAV1)
-        else { throw BenchError("--present-frames requires --video vt or hardware-decoded hybrid/hybrid-hevc without video faults") }
+        else { throw BenchError("--present-frames requires --video vt, gsc4, gsc4-hybrid-hevc or hardware-decoded hybrid/hybrid-hevc without video faults") }
     }
     let presentation = opts.has("present-frames") ? ReplayPresentation(limit: opts.int("present-frames", 120)) : nil
     link.b.onVideo = { data in
