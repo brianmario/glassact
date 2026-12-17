@@ -80,7 +80,7 @@ import Testing
                                    av1Ready: @escaping @Sendable () -> Bool = { true }) -> (Harness, Mutex<[SpyEncoder]>) {
         let created = Mutex<[SpyEncoder]>([])
         let caps: UInt32 = WireCaps.videoHEVC | WireCaps.videoAV1 | WireCaps.videoAV1GlassAct
-            | WireCaps.videoReducedFrames | WireCaps.videoAV1_10Bit
+            | WireCaps.videoReducedFrames
             | (viewerMultiRegion ? WireCaps.videoMultiRegion : 0)
         let decoders = ViewerVideoDecoders(caps: caps) { _ in SpyDecoder() }
         let h = Harness(

@@ -104,7 +104,7 @@ final class SystemAudioPlayer: @unchecked Sendable {
     func attach(to engine: ViewerEngine, engineQueue: DispatchQueue? = nil) {
         let offered = receiver.capabilities & channelLayout.allowedCapabilities
         guard offered != 0 else { return }
-        engine.audioCapabilities = WireCaps.systemAudio | offered | WireCaps.audioEnhanced | WireCaps.audioRedundancy
+        engine.audioCapabilities = WireCaps.systemAudio | offered
         engine.initialAudioConfig = initialConfig
         engine.initialAudioBitratePreset = initialBitratePreset
         onSendFeedback = { [weak engine] feedback in

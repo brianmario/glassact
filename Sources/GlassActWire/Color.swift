@@ -6,23 +6,18 @@ extension WireCaps {
     /// 10-bit `RGB10A2` pixels use Display P3.
     public static let colorP3: UInt32 = 1 << 17
     /// 10-bit `PixelFormat.rgb10a2` (`pixfmt = 2`, `'l10r'` `A2R10G10B10 LE`)
-    /// lossless tiles and 10-bit HEVC (`Main10` / `P010`) video (§3.2, §3.8).
+    /// lossless tiles (including 8+2 bit-split VP8L `Opcode.webpl10 = 0x0D`,
+    /// `KeyframeCodec.webpl10Striped = 4`, and `KeyframeCodec.webpLossy10Striped = 5`)
+    /// and 10-bit video (HEVC `Main10` / `P010`, or 10-bit AV1 Main Profile when
+    /// `videoAV1` or `videoAV1GlassAct` is also negotiated, §3.2, §3.4, §3.7, §3.8).
     /// Requires `colorP3`.
     public static let color10Bit: UInt32 = 1 << 18
     /// Display P3 PQ HDR (`CGColorSpace.displayP3_PQ`, ST 2084 PQ with 203-nit
-    /// SDR reference white) carried in `pixfmt = 2` (`RGB10A2` + HEVC Main10 PQ,
+    /// SDR reference white) carried in `pixfmt = 2` (`RGB10A2` + 10-bit PQ video,
     /// §3.2, §3.8). Requires `colorP3` and `color10Bit`.
     public static let colorHDR: UInt32 = 1 << 19
     /// Mask of all color capability bits.
     public static let colorAll: UInt32 = colorP3 | color10Bit | colorHDR
-    /// Viewer → host in `HELLO_OK`: the viewer decodes 8+2 bit-split 10-bit VP8L
-    /// lossless tiles (`Opcode.webpl10 = 0x0D`, top-level and inside `DELTA`/`CACHE`),
-    /// striped 10-bit lossless keyframes (`KeyframeCodec.webpl10Striped = 4`), and
-    /// MSB8 striped 10-bit lossy cold-start first paints
-    /// (`KeyframeCodec.webpLossy10Striped = 5`, §3.4, §3.7, §3.8).
-    /// Only the viewer's bit matters: older 10-bit Viewers omit it and receive
-    /// `LZ4`/`LZBITMAP` tiles without 10-bit lossy first paint.
-    public static let webpl10: UInt32 = 1 << 25
 }
 
 /// Active session pixel format and color space (§3.2, §3.8).

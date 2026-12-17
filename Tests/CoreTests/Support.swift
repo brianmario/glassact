@@ -32,8 +32,9 @@ func makeRunningHost(width: Int, height: Int, keyframes: Bool = false, deltas: B
     host.assumeFastLinkForTests() // no path to measure: logic tests, not governor tests
     host.coldStartKeyframes = keyframes
     host.deltaRecords = deltas
+    if !webpl10 { host.webpl10Enabled = false }
     host.start(nowUS: 0)
-    let caps = colorMode.requiredCaps | (colorMode.is10Bit && webpl10 ? WireCaps.webpl10 : 0)
+    let caps = colorMode.requiredCaps
     let helloOK = ControlMessage.helloOK(ver: WireVersion.current, caps: caps, geoMode: 0, geoWidth: 0, geoHeight: 0, geoScale: 0)
     host.handleControl(Data(helloOK.encoded()), nowUS: 1_000)
     return (host, capture)
@@ -299,8 +300,8 @@ final class Harness {
                                   videoDecoderFactory: video ? (decoderFactory ?? { MockVideoDecoder() }) : nil,
                                   supportedVideoCodecs: viewerCodecs)
         }
+        if !advertiseWebPL10 { host.webpl10Enabled = false }
         viewer.requestedColorCaps = viewerColorCaps ?? colorMode.requiredCaps
-        viewer.advertiseWebPL10 = advertiseWebPL10
         viewer.initialQualityPolicy = viewerQualityPolicy
         if highRefresh {
             host.extraHelloCaps |= WireCaps.highRefresh

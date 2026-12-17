@@ -447,7 +447,7 @@ private enum GSCMallocCounter {
             #expect(sawHello)
 
             let viewerCaps10: UInt32 = mode10.requiredCaps | WireCaps.videoGSC4
-                | WireCaps.videoAV1 | WireCaps.videoAV1GlassAct | WireCaps.videoAV1_10Bit | WireCaps.videoHEVC
+                | WireCaps.videoAV1 | WireCaps.videoAV1GlassAct | WireCaps.videoHEVC
             let helloOK10 = ControlMessage.helloOK(
                 ver: WireVersion.current, caps: viewerCaps10, geoMode: GeometryMode.none, geoWidth: 0, geoHeight: 0, geoScale: 1
             ).encoded()

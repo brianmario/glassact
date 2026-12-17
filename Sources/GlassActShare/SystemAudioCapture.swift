@@ -52,9 +52,7 @@ final class SystemAudioCapture: NSObject, SCStreamOutput, @unchecked Sendable {
         }
         guard !loadedBase.isEmpty else { return nil }
         baseCodecs = loadedBase
-        capabilities = loadedBase.reduce(
-            WireCaps.systemAudio | WireCaps.audioEnhanced | WireCaps.audioRedundancy
-        ) { $0 | $1.capability }
+        capabilities = loadedBase.reduce(WireCaps.systemAudio) { $0 | $1.capability }
         super.init()
     }
 
@@ -183,7 +181,7 @@ final class SystemAudioCapture: NSObject, SCStreamOutput, @unchecked Sendable {
             redEncoder.reset()
         }
 
-        // Additive piggybacked low-bitrate CELT RED (`WireCaps.audioRedundancy`):
+        // Piggybacked low-bitrate CELT RED inside `0x42`:
         // 0 % overhead and 0 µs extra CPU on clean LAN (`profile == .off`).
         if enhancedMode, redundancyMode, fecController.profile.isRED {
             let nextID = packetizer.nextIdentity(codec: codec, first: first)
@@ -217,7 +215,7 @@ final class SystemAudioCapture: NSObject, SCStreamOutput, @unchecked Sendable {
         ) else { return }
         sink(data)
 
-        // Legacy `0x43` strided XOR parity (`WireCaps.audioEnhanced` without `audioRedundancy`):
+        // Optional `0x43` strided XOR parity (when `redundancyMode == false`):
         // 0 % overhead on clean LAN (`profile == .off`).
         if enhancedMode, fecController.profile.isXOR {
             fecEncoder.feedMedia(

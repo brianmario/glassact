@@ -267,7 +267,7 @@ import VideoToolbox
         #expect(h.canvasMatchesFrame())
 
         if mode.is10Bit {
-            #expect(h.host.webpl10Negotiated, "10-bit mode with capable Viewer must negotiate WireCaps.webpl10")
+            #expect(h.host.webpl10Negotiated, "10-bit mode with capable Viewer must negotiate webpl10 via WireCaps.color10Bit")
             #expect(h.host.stats.webpProbes > 0, "10-bit mode must probe 8+2 bit-split VP8L")
         }
     }
@@ -275,10 +275,11 @@ import VideoToolbox
     @Test func tenBitGatesOffVP8LLossyTilesLossyFirstPaintAndAV1WhileP38KeepsThem() {
         let av1ViewerDecoders = ViewerVideoDecoders(
             caps: WireCaps.videoHEVC | WireCaps.videoAV1 | WireCaps.videoAV1GlassAct | WireCaps.videoReducedFrames,
+            supportsAV1_10Bit: false,
             decoder: { _ in MockVideoDecoder() }
         )
-        // 10-bit session with AV1 + HEVC offered, WITHOUT `videoAV1_10Bit` (released Viewer):
-        // AV1, lossy tiles, reduced frames, VP8L all gated off.
+        // 10-bit session with AV1 + HEVC offered, WITHOUT 10-bit AV1 decoder support:
+        // AV1, lossy tiles, and reduced frames are all gated off.
         let h10 = Harness(
             width: 320, height: 256, video: true,
             hostCodecs: [VideoCodec.av1, VideoCodec.hevc],
@@ -293,12 +294,12 @@ import VideoToolbox
         #expect(!h10.host.lossyTilesNegotiated)
         #expect(!h10.host.reducedFramesNegotiated)
 
-        // With `videoAV1_10Bit` advertised by the Viewer: Glass Act's hybrid Host negotiates
-        // 10-bit AV1 ahead of HEVC in both `.p3_10` and `.p3HDR10`, while keeping reduced frames
-        // and lossy VP8 tiles disabled.
+        // With `color10Bit` + `videoAV1` / `videoAV1GlassAct` advertised by a 10-bit AV1 Viewer:
+        // Glass Act's hybrid Host negotiates 10-bit AV1 ahead of HEVC in both `.p3_10` and `.p3HDR10`,
+        // while keeping reduced frames and lossy VP8 tiles disabled.
         let av1TenBitDecoders = ViewerVideoDecoders(
             caps: WireCaps.videoHEVC | WireCaps.videoAV1 | WireCaps.videoAV1GlassAct
-                | WireCaps.videoReducedFrames | WireCaps.videoAV1_10Bit,
+                | WireCaps.videoReducedFrames,
             decoder: { _ in MockVideoDecoder() }
         )
         for mode in [ColorMode.p3_10, .p3HDR10] {
@@ -317,11 +318,13 @@ import VideoToolbox
             #expect(!h10AV1.host.reducedFramesNegotiated)
         }
 
-        // Video-less 10-bit cold start must skip lossy first paint (codec 3) and never emit WEBPL/WEBP tiles.
+        // Video-less 10-bit cold start with `webpl10Enabled = false` must skip WebP keyframes
+        // and never emit WEBPL/WEBP/WEBPL10 tiles.
         let cap10 = CaptureTransport()
         let host10 = HostEngine(width: 128, height: 128, transport: cap10, colorMode: .p3_10)
         host10.assumeFastLinkForTests()
         host10.coldStartKeyframes = true
+        host10.webpl10Enabled = false
         host10.start(nowUS: 0)
         let ok10 = ControlMessage.helloOK(
             ver: WireVersion.current,
@@ -1178,7 +1181,7 @@ import VideoToolbox
     }
 
     @Test func webpl10LegacyTenBitFallbackAndOpcodeColorModeGating() throws {
-        // Viewer with `advertiseWebPL10 = false` simulates a released 10-bit Viewer:
+        // Disabling `webpl10` (`advertiseWebPL10: false` -> `host.webpl10Enabled = false`):
         // Host must skip webpl10 probes and keyframes, yet still converge bit-exact under loss.
         var faults = FaultConfig()
         faults.dropPermille = 50

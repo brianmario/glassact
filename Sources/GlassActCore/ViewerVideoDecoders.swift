@@ -15,24 +15,38 @@ import GlassActWire
 public struct ViewerVideoDecoders: Sendable {
     /// The baseline video caps bits for HELLO_OK.
     public let caps: UInt32
+    /// Whether the active AV1 decoder handles 10-bit Main Profile (`av1C` `0x4C`) in
+    /// `.p3_10` / `.p3HDR10` sessions (`color10Bit` + `videoAV1` / `videoAV1GlassAct`).
+    public let supportsAV1_10Bit: Bool
     private let capsForSize: (@Sendable (_ width: Int, _ height: Int) -> UInt32)?
     private let make: @Sendable (UInt8) -> (any VideoRegionDecoder)?
 
     public init(
         caps: UInt32,
+        supportsAV1_10Bit: Bool = true,
         capsForSize: (@Sendable (_ width: Int, _ height: Int) -> UInt32)? = nil,
         decoder: @escaping @Sendable (_ codec: UInt8) -> (any VideoRegionDecoder)?
     ) {
         self.caps = caps
+        self.supportsAV1_10Bit = supportsAV1_10Bit
         self.capsForSize = capsForSize
         make = decoder
     }
 
-    /// Video caps bits for a session of `(width, height)` pixels (e.g. omitting `videoGSC4`
-    /// when a large 5K/6K canvas exceeds the device's Metal working-set budget while still
-    /// advertising `videoGSC4` on 1080p/4K/iPad-Retina canvases).
-    public func caps(forWidth width: Int, height: Int) -> UInt32 {
-        capsForSize?(width, height) ?? caps
+    /// Video caps bits for a session of `(width, height)` pixels and bit depth (`tenBit`):
+    /// omits `videoGSC4` when a large 5K/6K canvas exceeds the device's Metal working-set
+    /// budget or when `tenBit` is true, and omits AV1 bits on 10-bit sessions if the active
+    /// AV1 decoder does not decode 10-bit Main Profile (`!supportsAV1_10Bit`).
+    public func caps(forWidth width: Int, height: Int, tenBit: Bool = false) -> UInt32 {
+        var resolved = capsForSize?(width, height) ?? caps
+        if tenBit {
+            resolved &= ~WireCaps.videoGSC4
+            if !supportsAV1_10Bit {
+                resolved &= ~(WireCaps.videoAV1 | WireCaps.videoAV1GlassAct
+                    | WireCaps.videoReducedFrames | WireCaps.videoMultiRegion)
+            }
+        }
+        return resolved
     }
 
     /// A new decoder for a region of `codec`, nil for a codec this Viewer doesn't decode.
@@ -44,7 +58,8 @@ public struct ViewerVideoDecoders: Sendable {
     /// `gsc4Decoder` is supplied (optionally filtered per session size via `gsc4FitsSize`).
     /// Reduced frames (`videoReducedFrames`) with VideoToolbox's AV1, and with `glassActAV1` where
     /// it shows them for less than a full-size frame (`glassActReducedFrames`).
-    /// 10-bit AV1 (`videoAV1_10Bit`) when `hardwareAV1 && (hardwareAV1TenBit ?? hardwareAV1)` or
+    /// 10-bit AV1 (`supportsAV1_10Bit`, advertised on 10-bit sessions via `color10Bit` +
+    /// `videoAV1`/`videoAV1GlassAct`) when `hardwareAV1 && (hardwareAV1TenBit ?? hardwareAV1)` or
     /// when falling back to `glassActAV1` (`OwnAV1RegionDecoder`).
     public static func offer(av1: Bool, hardwareAV1: Bool,
                              hardwareAV1TenBit: Bool? = nil,
@@ -57,6 +72,7 @@ public struct ViewerVideoDecoders: Sendable {
         let av1Decoder: (@Sendable () -> any VideoRegionDecoder)? = !av1 ? nil : hardwareAV1 ? hardware : glassActAV1
         let activeGSC4Decoder: (@Sendable () -> any VideoRegionDecoder)? = gsc4 ? gsc4Decoder : nil
         let hwTenBit = hardwareAV1TenBit ?? hardwareAV1
+        let supportsAV1_10Bit = av1 && ((hardwareAV1 && hwTenBit) || (!hardwareAV1 && glassActAV1 != nil))
         var caps = WireCaps.videoHEVC
         if av1Decoder != nil { caps |= WireCaps.videoAV1GlassAct }
         if activeGSC4Decoder != nil { caps |= WireCaps.videoGSC4 }
@@ -66,16 +82,17 @@ public struct ViewerVideoDecoders: Sendable {
         // `videoMultiRegion` for concurrent 2-slot native Metal compositing (§4.6, §5).
         if av1 && hardwareAV1 { caps |= WireCaps.videoAV1 | WireCaps.videoReducedFrames | WireCaps.videoMultiRegion }
         if av1 && !hardwareAV1 && glassActAV1 != nil && glassActReducedFrames { caps |= WireCaps.videoReducedFrames }
-        if av1 && ((hardwareAV1 && hwTenBit) || (!hardwareAV1 && glassActAV1 != nil)) {
-            caps |= WireCaps.videoAV1_10Bit
-        }
         let baseCaps = caps
         let sizeFilter: (@Sendable (Int, Int) -> UInt32)? = if activeGSC4Decoder != nil, let fits = gsc4FitsSize {
             { w, h in fits(w, h) ? baseCaps : (baseCaps & ~WireCaps.videoGSC4) }
         } else {
             nil
         }
-        return ViewerVideoDecoders(caps: baseCaps, capsForSize: sizeFilter) { codec in
+        return ViewerVideoDecoders(
+            caps: baseCaps,
+            supportsAV1_10Bit: supportsAV1_10Bit,
+            capsForSize: sizeFilter
+        ) { codec in
             switch codec {
             case VideoCodec.hevc: hardware()
             case VideoCodec.av1: av1Decoder?()

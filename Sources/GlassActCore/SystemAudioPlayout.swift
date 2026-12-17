@@ -80,7 +80,7 @@ package final class SystemAudioPlayout {
     private var slotCaptureUS: [UInt64]
     private var slotFromFEC: [Bool]
 
-    // Fixed zero-allocation piggybacked RED fallback ring (`WireCaps.audioRedundancy`, INV-7).
+    // Fixed zero-allocation piggybacked RED fallback ring (§3.3, INV-7).
     // Stored separately from primary `bytes` so a late-arriving (reordered) primary packet
     // always wins over lower-bitrate RED before the playout deadline.
     private static let maxRedSlotBytes = AudioExtendedDatagram.maxRedPayloadBytes
@@ -586,7 +586,7 @@ package final class SystemAudioPlayout {
     }
 
     /// Inserts a piggybacked low-bitrate CELT redundancy (`RED`) fallback payload for
-    /// sequence `index` into the separate RED ring (`WireCaps.audioRedundancy`, INV-6, INV-7).
+    /// sequence `index` into the separate RED ring (§3.3, INV-6, INV-7).
     /// Never overwrites a received primary payload; never feeds `recordDirectSequence` so
     /// pre-FEC network loss accounting in `AUDIO_FEEDBACK` remains exact.
     @discardableResult

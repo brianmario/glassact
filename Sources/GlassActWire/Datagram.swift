@@ -50,7 +50,7 @@ public enum Opcode {
     /// `(r2<<4 | g2<<2 | b2)` ride `WebPL10LSBMode` (const / packed6 RAW /
     /// packed6 LZ4 / packed6 LZBITMAP / msbTop2). Valid top-level and as an
     /// `InnerOpcode` inside `DELTA` and `CACHE STORE_APPLY`. Gated on
-    /// `WireCaps.webpl10` and `PixelFormat.rgb10a2`.
+    /// `WireCaps.color10Bit` and `PixelFormat.rgb10a2`.
     public static let webpl10: UInt8 = 0x0D
     /// Session tile cache (§4.8). Payload sub-format:
     ///   sub u8 = 0 STORE_APPLY {slot u16 LE, inner-opcode u8, inner payload…}

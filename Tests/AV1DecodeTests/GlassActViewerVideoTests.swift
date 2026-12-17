@@ -12,7 +12,8 @@ import GlassActWire
     @Test func withAV1HardwareVideoToolboxDecodesEverything() {
         let d = ViewerVideoDecoders.glassAct(av1: true, hardwareAV1: true)
         #expect(d.caps == WireCaps.videoHEVC | WireCaps.videoAV1 | WireCaps.videoAV1GlassAct
-                | WireCaps.videoReducedFrames | WireCaps.videoAV1_10Bit | WireCaps.videoMultiRegion)
+                | WireCaps.videoReducedFrames | WireCaps.videoMultiRegion)
+        #expect(d.supportsAV1_10Bit)
         #expect(d.decoder(forCodec: VideoCodec.av1) is VTRegionDecoder)
         #expect(d.decoder(forCodec: VideoCodec.hevc) is VTRegionDecoder)
         #expect(d.decoder(forCodec: VideoCodec.gsc4) == nil, "gsc4 defaults to false")
@@ -20,13 +21,16 @@ import GlassActWire
         let no10 = ViewerVideoDecoders.glassAct(av1: true, hardwareAV1: true, hardwareAV1TenBit: false)
         #expect(no10.caps == WireCaps.videoHEVC | WireCaps.videoAV1 | WireCaps.videoAV1GlassAct
                 | WireCaps.videoReducedFrames | WireCaps.videoMultiRegion)
+        #expect(!no10.supportsAV1_10Bit)
+        #expect(no10.caps(forWidth: 1920, height: 1080, tenBit: true) == WireCaps.videoHEVC)
     }
 
     /// Reduced frames too, where Glass Act's decoder shows them for less than a full-size frame.
     @Test func withoutItGlassActsDecoderTakesAV1UnderItsOwnBit() {
         let d = ViewerVideoDecoders.glassAct(av1: true, hardwareAV1: false)
         let reduced = OwnAV1RegionDecoder.showsReducedFramesCheaply ? WireCaps.videoReducedFrames : 0
-        #expect(d.caps == WireCaps.videoHEVC | WireCaps.videoAV1GlassAct | reduced | WireCaps.videoAV1_10Bit)
+        #expect(d.caps == WireCaps.videoHEVC | WireCaps.videoAV1GlassAct | reduced)
+        #expect(d.supportsAV1_10Bit)
         #expect(d.decoder(forCodec: VideoCodec.av1) is OwnAV1RegionDecoder)
         #expect(d.decoder(forCodec: VideoCodec.hevc) is VTRegionDecoder)
     }
@@ -102,7 +106,6 @@ import GlassActWire
         #expect(d.caps & WireCaps.videoGSC4 == 0)
         #expect((d.caps & WireCaps.videoReducedFrames != 0)
                 == (VTRegionDecoder.canDecodeAV1 || OwnAV1RegionDecoder.showsReducedFramesCheaply))
-        #expect((d.caps & WireCaps.videoAV1_10Bit != 0)
-                == (VTRegionDecoder.canDecodeAV1 ? VTRegionDecoder.canDecodeAV1_10Bit : true))
+        #expect(d.supportsAV1_10Bit == (VTRegionDecoder.canDecodeAV1 ? VTRegionDecoder.canDecodeAV1_10Bit : true))
     }
 }

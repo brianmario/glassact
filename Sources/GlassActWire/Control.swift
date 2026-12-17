@@ -541,13 +541,13 @@ public enum ControlMessage: Equatable, Sendable {
     /// the handshake and whenever it changes, to a viewer whose HELLO_OK carries the bit; never in
     /// single-window mode. Display only.
     case hostDisplay(width: UInt16, height: UInt16)
-    /// Viewer → host (`WireCaps.audioEnhanced`, `0x20`): live audio configuration.
+    /// Viewer → host (`WireCaps.systemAudio` + `audioCodecs`, `0x20`): live audio configuration.
     /// `bitrateBPS == 0` selects the active codec's default bitrate; non-zero is clamped by
     /// the host to safe bounds for the active layout. `frameDuration` (`0` = 10 ms, `1` = 5 ms)
     /// and `fecMode` (`0` = automatic, `1` = off, `2` = always on); unknown values fall back
     /// to defaults (§12).
     case audioConfig(bitrateBPS: UInt32, frameDuration: UInt8, fecMode: UInt8)
-    /// Viewer → host (`WireCaps.audioEnhanced`, `0x21`): periodic / loss-triggered audio path
+    /// Viewer → host (`WireCaps.systemAudio` + `audioCodecs`, `0x21`): periodic / loss-triggered audio path
     /// telemetry driving adaptive audio FEC (0 % overhead on clean LAN). Never sent while audio
     /// is idle (INV-10).
     case audioFeedback(generation: UInt16, lossPermille: UInt16, unrecoveredPermille: UInt16,

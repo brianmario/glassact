@@ -435,6 +435,7 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
     let viewer: ViewerEngine
     if let decoderFactory {
         var vCaps = viewerCodecs.reduce(UInt32(0)) { $0 | WireCaps.bit(forVideoCodec: $1) }
+        var av1TenBit = true
         if videoMode == "hybrid" || videoMode == "hybrid-hevc" {
             let decChoice = viewerDecoder ?? (c444 ? "own" : VTRegionDecoder.canDecodeAV1 ? "vt" : "aom")
             vCaps |= WireCaps.videoAV1GlassAct
@@ -442,26 +443,26 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
                (decChoice == "vt" && VTRegionDecoder.canDecodeAV1) || (decChoice == "own" && !c444) {
                 vCaps |= WireCaps.videoReducedFrames
             }
-            if (decChoice == "vt" && VTRegionDecoder.canDecodeAV1_10Bit) || decChoice == "own" {
-                vCaps |= WireCaps.videoAV1_10Bit
-            }
+            av1TenBit = (decChoice == "vt" && VTRegionDecoder.canDecodeAV1_10Bit) || decChoice == "own"
             if videoMode == "hybrid-hevc" && decChoice == "vt" && VTRegionDecoder.canDecodeAV1 {
                 vCaps |= WireCaps.videoMultiRegion
             }
         } else if videoMode == "gsc4-hybrid-hevc" {
-            vCaps |= WireCaps.videoAV1GlassAct | WireCaps.videoAV1_10Bit
+            vCaps |= WireCaps.videoAV1GlassAct
             if VTRegionDecoder.canDecodeAV1 {
                 vCaps |= WireCaps.videoAV1 | WireCaps.videoMultiRegion
                 if !videoFaults.checksPictures { vCaps |= WireCaps.videoReducedFrames }
             }
         }
         nonisolated(unsafe) let makeDec = decoderFactory
-        viewer = ViewerEngine(transport: link.b, videoDecoders: ViewerVideoDecoders(caps: vCaps) { codec in makeDec(codec) })
+        viewer = ViewerEngine(
+            transport: link.b,
+            videoDecoders: ViewerVideoDecoders(caps: vCaps, supportsAV1_10Bit: av1TenBit) { codec in makeDec(codec) }
+        )
     } else {
         viewer = ViewerEngine(transport: link.b, videoDecoders: nil)
     }
     viewer.requestedColorCaps = colorMode.requiredCaps
-    if opts.has("no-webpl10") { viewer.advertiseWebPL10 = false }
     let captureHz = opts.string("capture-hz").flatMap { UInt64($0) }
     if let captureHz {
         host.extraHelloCaps |= WireCaps.highRefresh

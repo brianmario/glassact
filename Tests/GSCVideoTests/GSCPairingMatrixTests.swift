@@ -515,7 +515,7 @@ import Testing
             pixfmt: PixelFormat.bgra8sRGB,
             caps: WireCaps.colorP3 | WireCaps.color10Bit | WireCaps.colorHDR
                 | WireCaps.videoGSC4 | WireCaps.videoAV1 | WireCaps.videoAV1GlassAct
-                | WireCaps.videoAV1_10Bit | WireCaps.videoHEVC
+                | WireCaps.videoHEVC
         )
         viewer.handleControl(Data(hello8.encoded()), nowUS: 1_000)
         #expect(viewer.hostOfferedVideoCaps & WireCaps.videoGSC4 != 0)
@@ -528,7 +528,7 @@ import Testing
             tileSize: 64,
             pixfmt: ColorMode.p3HDR10.pixelFormat,
             caps: WireCaps.colorP3 | WireCaps.color10Bit | WireCaps.colorHDR
-                | WireCaps.videoAV1 | WireCaps.videoAV1GlassAct | WireCaps.videoAV1_10Bit | WireCaps.videoHEVC
+                | WireCaps.videoAV1 | WireCaps.videoAV1GlassAct | WireCaps.videoHEVC
         )
         viewer.handleControl(Data(hello10.encoded()), nowUS: 2_000)
         #expect(viewer.colorMode == .p3HDR10)

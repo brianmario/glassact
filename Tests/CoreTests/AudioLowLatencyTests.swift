@@ -766,14 +766,13 @@ import Testing
     }
 
     @Test func enhancedAudioNegotiationConfigRebuildCarryoverAndLegacyFallback() throws {
-        // 1) Both peers support audioEnhanced: Viewer sends AUDIO_CONFIG (resolved for negotiated Stereo
+        // 1) Both peers negotiate systemAudio + audioCodecs: Viewer sends AUDIO_CONFIG (resolved for negotiated Stereo
         //    even if Viewer preferred 7.1 + Studio!) and Host preserves it across `continueSession`.
         let link = InProcLink()
         let host = HostEngine(width: 128, height: 64, transport: link.a)
-        host.extraHelloCaps = WireCaps.systemAudio | WireCaps.audioOpus | WireCaps.audioEnhanced | WireCaps.audioRedundancy
+        host.extraHelloCaps = WireCaps.systemAudio | WireCaps.audioOpus
         let viewer = ViewerEngine(transport: link.b)
         viewer.audioCapabilities = WireCaps.systemAudio | AudioChannelLayout.surround71.allowedCapabilities
-            | WireCaps.audioEnhanced | WireCaps.audioRedundancy
         viewer.initialAudioConfig = AudioConfig(bitrateBPS: 0, frameDuration: .ms5, fecMode: .automatic)
         viewer.initialAudioBitratePreset = .studio
 
@@ -809,12 +808,12 @@ import Testing
         rebuilt.continueSession(from: host)
         #expect(rebuilt.clientAudioConfig == cfg)
 
-        // 2) Legacy Host (no audioEnhanced bit): Viewer NEVER sends AUDIO_CONFIG or AUDIO_FEEDBACK.
+        // 2) Released Host (v26.10.0–v26.12.7, no systemAudio/audioOpus bits): Viewer NEVER sends AUDIO_CONFIG or AUDIO_FEEDBACK.
         let legacyLink = InProcLink()
         let legacyHost = HostEngine(width: 128, height: 64, transport: legacyLink.a)
-        legacyHost.extraHelloCaps = WireCaps.systemAudio | WireCaps.audioOpus
+        legacyHost.extraHelloCaps = 0x0E71
         let newViewer = ViewerEngine(transport: legacyLink.b)
-        newViewer.audioCapabilities = WireCaps.systemAudio | WireCaps.audioOpus | WireCaps.audioEnhanced
+        newViewer.audioCapabilities = WireCaps.systemAudio | WireCaps.audioOpus
         newViewer.initialAudioConfig = AudioConfig(bitrateBPS: 160_000, frameDuration: .ms5, fecMode: .automatic)
 
         var legacySawConfig = false
@@ -834,21 +833,5 @@ import Testing
         #expect(!newViewer.commonAudioRedundancy)
         #expect(!legacySawConfig)
         #expect(!legacySawFeedback)
-
-        // 3) Released audioEnhanced-only Viewer (no audioRedundancy bit): negotiates audioEnhanced
-        //    but keeps `negotiatedAudioRedundancy == false` so Host uses zero-wire-change XOR.
-        let xorLink = InProcLink()
-        let xorHost = HostEngine(width: 128, height: 64, transport: xorLink.a)
-        xorHost.extraHelloCaps = WireCaps.systemAudio | WireCaps.audioOpus | WireCaps.audioEnhanced | WireCaps.audioRedundancy
-        let xorViewer = ViewerEngine(transport: xorLink.b)
-        xorViewer.audioCapabilities = WireCaps.systemAudio | WireCaps.audioOpus | WireCaps.audioEnhanced
-        xorLink.a.onControl = { xorHost.handleControl($0, nowUS: 100) }
-        xorLink.b.onControl = { xorViewer.handleControl($0, nowUS: 100) }
-        xorHost.start(nowUS: 100)
-        xorLink.advance(toUS: 1_000)
-        #expect(xorHost.negotiatedAudioEnhanced)
-        #expect(!xorHost.negotiatedAudioRedundancy)
-        #expect(xorViewer.commonAudioEnhanced)
-        #expect(!xorViewer.commonAudioRedundancy)
     }
 }

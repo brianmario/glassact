@@ -72,7 +72,6 @@ extension WireCompatTests {
     }
 
     @Test func extendedAudioDatagramRoundtripsAndRejectsMalformed() throws {
-        #expect(WireCaps.audioEnhanced == 1 << 22)
         let header = AudioExtendedDatagram(
             sequence: 0x11223344, generation: 0x5566, codec: AudioCodec.opus51,
             frameDuration: .ms5, captureTimestampUS: 0x0102030405060708
@@ -161,19 +160,18 @@ extension WireCompatTests {
         #expect(AudioBitratePreset.clampBitrate(999_000, channels: 2) == 320_000)
         #expect(AudioBitratePreset.clampBitrate(999_000, channels: 8) == 640_000)
 
-        let host = WireCaps.systemAudio | WireCaps.audioCodecs | WireCaps.audioEnhanced
-        let hostRed = host | WireCaps.audioRedundancy
-        let viewerNew = WireCaps.systemAudio | WireCaps.audioOpus | WireCaps.audioEnhanced
-        let viewerRed = viewerNew | WireCaps.audioRedundancy
-        let viewerOld = WireCaps.systemAudio | WireCaps.audioOpus
-        #expect(WireCaps.audioRedundancy == 1 << 24)
+        let host = WireCaps.systemAudio | WireCaps.audioCodecs
+        let viewerNew = WireCaps.systemAudio | WireCaps.audioOpus
+        let releasedHost: UInt32 = 0x0E71
+        let releasedViewer: UInt32 = 0x0011
         #expect(WireCaps.commonAudioEnhanced(host, viewerNew))
-        #expect(!WireCaps.commonAudioEnhanced(host, viewerOld))
-        #expect(!WireCaps.commonAudioEnhanced(WireCaps.audioEnhanced, viewerNew))
-        #expect(WireCaps.commonAudioRedundancy(hostRed, viewerRed))
-        #expect(!WireCaps.commonAudioRedundancy(hostRed, viewerNew))
-        #expect(!WireCaps.commonAudioRedundancy(host, viewerRed))
-        #expect(!WireCaps.commonAudioRedundancy(WireCaps.audioRedundancy, viewerRed))
+        #expect(WireCaps.commonAudioRedundancy(host, viewerNew))
+        #expect(!WireCaps.commonAudioEnhanced(host, releasedViewer))
+        #expect(!WireCaps.commonAudioRedundancy(host, releasedViewer))
+        #expect(!WireCaps.commonAudioEnhanced(releasedHost, viewerNew))
+        #expect(!WireCaps.commonAudioRedundancy(releasedHost, viewerNew))
+        #expect(!WireCaps.commonAudioEnhanced(WireCaps.audioCodecs, viewerNew))
+        #expect(!WireCaps.commonAudioRedundancy(WireCaps.systemAudio, viewerNew))
     }
 
     @Test func extendedAudioRedundancyRoundtripsAndRejectsMalformed() throws {

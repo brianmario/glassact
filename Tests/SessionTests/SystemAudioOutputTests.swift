@@ -301,7 +301,7 @@ import Testing
             let viewer = ViewerEngine(transport: link.b)
             let player = SystemAudioPlayer(channelLayout: layout, useTimer: false) { _ in Probe() }
             player.attach(to: viewer)
-            #expect(viewer.audioCapabilities == (WireCaps.systemAudio | layout.allowedCapabilities | WireCaps.audioEnhanced | WireCaps.audioRedundancy))
+            #expect(viewer.audioCapabilities == (WireCaps.systemAudio | layout.allowedCapabilities))
             viewer.stopAudio()
         }
 
@@ -485,7 +485,7 @@ import Testing
         let hello = ControlMessage.hello(
             ver: WireVersion.current, width: 128, height: 64, tileSize: 64,
             pixfmt: PixelFormat.bgra8sRGB,
-            caps: WireCaps.systemAudio | WireCaps.audioOpus | WireCaps.audioEnhanced
+            caps: WireCaps.systemAudio | WireCaps.audioOpus
         )
         viewer.handleControl(Data(hello.encoded()), nowUS: clock.load(ordering: .sequentiallyConsistent))
 
@@ -600,12 +600,12 @@ import Testing
         ) { _ in probe }
         player.attach(to: viewer)
         defer { viewer.stopAudio() }
-        #expect(viewer.audioCapabilities & WireCaps.audioRedundancy != 0)
+        #expect(viewer.audioCapabilities == (WireCaps.systemAudio | WireCaps.audioOpus))
 
         let hello = ControlMessage.hello(
             ver: WireVersion.current, width: 128, height: 64, tileSize: 64,
             pixfmt: PixelFormat.bgra8sRGB,
-            caps: WireCaps.systemAudio | WireCaps.audioOpus | WireCaps.audioEnhanced | WireCaps.audioRedundancy
+            caps: WireCaps.systemAudio | WireCaps.audioOpus
         )
         viewer.handleControl(Data(hello.encoded()), nowUS: clock.load(ordering: .sequentiallyConsistent))
         #expect(viewer.commonAudioRedundancy)
