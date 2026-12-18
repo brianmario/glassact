@@ -1,9 +1,11 @@
 #!/bin/sh
-# Builds Glass Act's umbrella Rust static library (rust/native: rust/av1 + rust/quic + rust/webp + rust/opus + rust/gpu-codec) that the
-# package links, always optimized (debug Swift builds link it too):
+# Builds Glass Act's umbrella Rust static library (rust/native: rust/av1 + rust/quic + rust/webp + rust/opus + rust/gpu-codec + rust/audio-driver)
+# that the package links, and the standalone `libglassact_audio_driver.a` staticlib for `GlassActAudio.driver`, always optimized (debug Swift builds link it too):
 #   scripts/build-rust              this Mac's architecture → .build/rust/libglassact_rust.a
 #   scripts/build-rust --universal  arm64 + x86_64 (CI, the Intel build) → the same file
-#   scripts/build-rust --xcode [--shaders]
+#   scripts/build-rust --audio-driver
+#                                   this Mac's architecture → .build/rust/libglassact_audio_driver.a
+#   scripts/build-rust --xcode [--shaders | --audio-driver]
 #                                   from an app target's run-script phase: Xcode's PLATFORM_NAME
 #                                   and ARCHS. macOS → .build/rust/libglassact_rust.a, as above;
 #                                   iPadOS and its Simulator → .build/rust/<platform>/ (the -L
@@ -24,6 +26,7 @@ set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
 manifest="$root/rust/native/Cargo.toml"
 av1_manifest="$root/rust/av1/Cargo.toml"
+audio_driver_manifest="$root/rust/audio-driver/Cargo.toml"
 out="$root/.build/rust"
 # Xcode's run scripts get a minimal PATH, without rustup's.
 PATH="$PATH:${CARGO_HOME:-$HOME/.cargo}/bin"
@@ -83,6 +86,32 @@ build_for() {
         install_lib "$1" "$dest"
     else
         lipo_out="$out/libglassact_rust.lipo.$$"
+        mkdir -p "$out"
+        xcrun lipo -create -output "$lipo_out" "$@"
+        install_lib "$lipo_out" "$dest"
+        rm -f "$lipo_out"
+    fi
+}
+
+# Builds standalone `rust/audio-driver` (`GlassActAudio.driver` HAL bundle) for `archs` into `dest`.
+# Uses `rust/audio-driver/target` so Xcode's parallel `GlassActAudio` and `HostNetworkService`
+# build phases never contend on `rust/native/target` or `.build/rust/libglassact_rust.a`.
+build_audio_driver_for() {
+    platform=$1 archs=$2 dest=$3
+    libs=""
+    for arch in $archs; do
+        t=$(rust_target "$platform" "$arch")
+        rustup target list --installed 2>/dev/null | grep -qx "$t" || rustup target add "$t"
+        cargo_clean rustc --quiet --release --manifest-path "$audio_driver_manifest" \
+            --features capi --target "$t" --lib --crate-type=staticlib
+        libs="$libs $root/rust/audio-driver/target/$t/release/libglassact_audio_driver.a"
+    done
+    # shellcheck disable=SC2086
+    set -- $libs
+    if [ $# -eq 1 ]; then
+        install_lib "$1" "$dest"
+    else
+        lipo_out="$out/libglassact_audio_driver.lipo.$$"
         mkdir -p "$out"
         xcrun lipo -create -output "$lipo_out" "$@"
         install_lib "$lipo_out" "$dest"
@@ -174,8 +203,16 @@ case "${1:-}" in
     --universal)
         build_for macosx "arm64 x86_64" "$out/libglassact_rust.a"
         ;;
+    --audio-driver)
+        host_arch=$(uname -m)
+        build_audio_driver_for macosx "$host_arch" "$out/libglassact_audio_driver.a"
+        ;;
     --xcode)
         : "${PLATFORM_NAME:?build-rust --xcode: run from an Xcode build phase} ${ARCHS:?}"
+        if [ "${2:-}" = "--audio-driver" ]; then
+            build_audio_driver_for "$PLATFORM_NAME" "$ARCHS" "$out/libglassact_audio_driver.a"
+            exit 0
+        fi
         case "$PLATFORM_NAME" in
             macosx) build_for macosx "$ARCHS" "$out/libglassact_rust.a" ;;
             *) build_for "$PLATFORM_NAME" "$ARCHS" "$out/$PLATFORM_NAME/libglassact_rust.a" ;;
@@ -207,7 +244,7 @@ case "${1:-}" in
         install_lib "$root/rust/native/target/release/libglassact_rust.a" "$out/libglassact_rust.a"
         ;;
     *)
-        echo "usage: scripts/build-rust [--universal | --xcode [--shaders] | --copy-shaders <dir> | --metallib <dir> | --metallib-debug <dir>]" >&2
+        echo "usage: scripts/build-rust [--universal | --audio-driver | --xcode [--shaders | --audio-driver] | --copy-shaders <dir> | --metallib <dir> | --metallib-debug <dir>]" >&2
         exit 2
         ;;
 esac

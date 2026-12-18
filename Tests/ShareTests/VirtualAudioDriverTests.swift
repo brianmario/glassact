@@ -11,7 +11,7 @@ import GlassActWire
 @testable import GlassActShare
 import Testing
 
-// MARK: - Mock AudioServerPlugInHostInterface (for testing GlassActAudioDriver.c directly)
+// MARK: - Mock AudioServerPlugInHostInterface (for testing GlassActAudio.driver / rust/audio-driver directly)
 
 private final class MockPlugInHostRecorder: @unchecked Sendable {
     private let lock = NSLock()
@@ -298,7 +298,7 @@ struct VirtualAudioDriverTests {
         #expect(VirtualAudioDriverConstants.configKeyIORunning == kGlassActAudioConfigKeyIORunning)
     }
 
-    // MARK: 2. Pure-C GlassActAudioDriver.c AudioServerPlugIn contract tests
+    // MARK: 2. Rust GlassActAudio.driver (rust/audio-driver) AudioServerPlugIn contract tests
 
     private func makeDriver() throws -> (driver: AudioServerPlugInDriverRef, vtable: AudioServerPlugInDriverInterface, host: MockHostBridge) {
         let typeUUID = CFUUIDGetConstantUUIDWithBytes(
@@ -365,7 +365,7 @@ struct VirtualAudioDriverTests {
         return (outTag, layout.pointee.mNumberChannelDescriptions)
     }
 
-    @Test("GlassActAudioDriver.c is output-only (zero input streams), hidden by default, and supports 2.0/5.1/7.1 layouts")
+    @Test("GlassActAudio.driver (rust/audio-driver) is output-only (zero input streams), hidden by default, and supports 2.0/5.1/7.1 layouts")
     func driverPlugInContractAndLayouts() throws {
         // Reject wrong factory type UUID
         let bogusUUID = CFUUIDCreate(kCFAllocatorDefault)!

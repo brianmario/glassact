@@ -14,7 +14,7 @@
 		AA0000000000000000000057 /* GlassActViewer in Frameworks */ = {isa = PBXBuildFile; productRef = AA0000000000000000000055 /* GlassActViewer */; };
 		AA0000000000000000000067 /* GlassActHostNetwork in Frameworks */ = {isa = PBXBuildFile; productRef = AA0000000000000000000065 /* GlassActHostNetwork */; };
 		AA000000000000000000006C /* HostNetworkService.xpc in Embed XPC Services */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000066 /* HostNetworkService.xpc */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
-		AA0000000000000000000077 /* GlassActAudioDriver.c in Sources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000075 /* GlassActAudioDriver.c */; };
+		AA0000000000000000000077 /* rust.c in Sources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000075 /* rust.c */; };
 		AA000000000000000000007C /* GlassActAudio.driver in Embed Audio Driver */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000076 /* GlassActAudio.driver */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 /* End PBXBuildFile section */
 
@@ -65,7 +65,7 @@
 		AA0000000000000000000026 /* Glass Act Viewer.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = "Glass Act Viewer.app"; sourceTree = BUILT_PRODUCTS_DIR; };
 		AA0000000000000000000056 /* Glass Act.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = "Glass Act.app"; sourceTree = BUILT_PRODUCTS_DIR; };
 		AA0000000000000000000066 /* HostNetworkService.xpc */ = {isa = PBXFileReference; explicitFileType = "wrapper.xpc-service"; includeInIndex = 0; path = HostNetworkService.xpc; sourceTree = BUILT_PRODUCTS_DIR; };
-		AA0000000000000000000075 /* GlassActAudioDriver.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; name = GlassActAudioDriver.c; path = ../Sources/GlassActAudioDriverC/GlassActAudioDriver.c; sourceTree = "<group>"; };
+		AA0000000000000000000075 /* rust.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; name = rust.c; path = ../Sources/GlassActAudioDriverC/src/rust.c; sourceTree = "<group>"; };
 		AA0000000000000000000076 /* GlassActAudio.driver */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = GlassActAudio.driver; sourceTree = BUILT_PRODUCTS_DIR; };
 		AA0000000000000000000040 /* Signing.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Signing.xcconfig; sourceTree = "<group>"; };
 /* End PBXFileReference section */
@@ -139,7 +139,7 @@
 				AA0000000000000000000040 /* Signing.xcconfig */,
 				AA0000000000000000000005 /* Host */,
 				AA000000000000000000000C /* HostNetworkService */,
-				AA0000000000000000000075 /* GlassActAudioDriver.c */,
+				AA0000000000000000000075 /* rust.c */,
 				AA0000000000000000000006 /* Viewer */,
 				AA0000000000000000000009 /* Shared */,
 				AA000000000000000000000B /* iPad */,
@@ -264,6 +264,7 @@
 			isa = PBXNativeTarget;
 			buildConfigurationList = AA0000000000000000000071 /* Build configuration list for PBXNativeTarget "GlassActAudio" */;
 			buildPhases = (
+				AA00000000000000000000C5 /* Rust Audio Driver library */,
 				AA0000000000000000000072 /* Sources */,
 				AA0000000000000000000073 /* Frameworks */,
 				AA0000000000000000000074 /* Resources */,
@@ -376,6 +377,22 @@
 			shellScript = "# The Rust QUIC transport (rust/quic via rust/native), which GlassActHostNetwork links (scripts/build-rust).\nexec \"$SRCROOT/../scripts/build-rust\" --xcode\n";
 			showEnvVarsInLog = 0;
 		};
+		AA00000000000000000000C5 /* Rust Audio Driver library */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputPaths = (
+			);
+			name = "Rust Audio Driver library";
+			outputPaths = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "# Output-only Core Audio AudioServerPlugIn (rust/audio-driver → .build/rust/libglassact_audio_driver.a).\nexec \"$SRCROOT/../scripts/build-rust\" --xcode --audio-driver\n";
+			showEnvVarsInLog = 0;
+		};
 /* End PBXShellScriptBuildPhase section */
 
 /* Begin PBXSourcesBuildPhase section */
@@ -402,7 +419,7 @@
 		AA0000000000000000000072 /* Sources */ = {
 			isa = PBXSourcesBuildPhase;
 			files = (
-				AA0000000000000000000077 /* GlassActAudioDriver.c in Sources */,
+				AA0000000000000000000077 /* rust.c in Sources */,
 			);
 		};
 /* End PBXSourcesBuildPhase section */
@@ -714,12 +731,14 @@
 				CODE_SIGN_ENTITLEMENTS = "";
 				CODE_SIGN_IDENTITY = "Apple Development";
 				CURRENT_PROJECT_VERSION = "$(GLASSACT_BUILD)";
+				DEAD_CODE_STRIPPING = YES;
 				ENABLE_HARDENED_RUNTIME = YES;
 				GCC_C_LANGUAGE_STANDARD = c11;
 				GCC_TREAT_WARNINGS_AS_ERRORS = YES;
 				GENERATE_INFOPLIST_FILE = NO;
 				HEADER_SEARCH_PATHS = "$(SRCROOT)/../Sources/GlassActAudioDriverC/include";
 				INFOPLIST_FILE = "GlassActAudio-Info.plist";
+				LIBRARY_SEARCH_PATHS = "$(SRCROOT)/../.build/rust";
 				MACH_O_TYPE = mh_bundle;
 				MACOSX_DEPLOYMENT_TARGET = 14.4;
 				MARKETING_VERSION = "$(GLASSACT_VERSION)";
@@ -728,6 +747,9 @@
 					"-Wextra",
 				);
 				OTHER_LDFLAGS = (
+					"-lglassact_audio_driver",
+					"-Wl,-u,_GlassActAudio_Create",
+					"-Wl,-exported_symbol,_GlassActAudio_Create",
 					"-framework",
 					CoreFoundation,
 				);
@@ -745,12 +767,14 @@
 				CODE_SIGN_ENTITLEMENTS = "";
 				CODE_SIGN_IDENTITY = "Apple Development";
 				CURRENT_PROJECT_VERSION = "$(GLASSACT_BUILD)";
+				DEAD_CODE_STRIPPING = YES;
 				ENABLE_HARDENED_RUNTIME = YES;
 				GCC_C_LANGUAGE_STANDARD = c11;
 				GCC_TREAT_WARNINGS_AS_ERRORS = YES;
 				GENERATE_INFOPLIST_FILE = NO;
 				HEADER_SEARCH_PATHS = "$(SRCROOT)/../Sources/GlassActAudioDriverC/include";
 				INFOPLIST_FILE = "GlassActAudio-Info.plist";
+				LIBRARY_SEARCH_PATHS = "$(SRCROOT)/../.build/rust";
 				MACH_O_TYPE = mh_bundle;
 				MACOSX_DEPLOYMENT_TARGET = 14.4;
 				MARKETING_VERSION = "$(GLASSACT_VERSION)";
@@ -759,6 +783,9 @@
 					"-Wextra",
 				);
 				OTHER_LDFLAGS = (
+					"-lglassact_audio_driver",
+					"-Wl,-u,_GlassActAudio_Create",
+					"-Wl,-exported_symbol,_GlassActAudio_Create",
 					"-framework",
 					CoreFoundation,
 				);

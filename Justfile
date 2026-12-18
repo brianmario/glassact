@@ -4,11 +4,14 @@ default: test
 rust:
     scripts/build-rust
 
-# Rust tests: all crates (rust/av1 snapshots + rust/quic protocol/handshake/sim + rust/webp codec)
+# Rust tests: all crates (rust/av1 + rust/quic + rust/webp + rust/opus + rust/gpu-codec + rust/audio-driver)
 test-rust:
     cargo test --release --manifest-path rust/av1/Cargo.toml
     cargo test --release --all-features --manifest-path rust/quic/Cargo.toml
     cargo test --release --all-features --manifest-path rust/webp/Cargo.toml
+    cargo test --release --all-features --manifest-path rust/opus/Cargo.toml
+    cargo test --release --all-features --manifest-path rust/gpu-codec/Cargo.toml
+    cargo test --release --all-features --manifest-path rust/audio-driver/Cargo.toml
 
 # Run all package tests
 test: rust

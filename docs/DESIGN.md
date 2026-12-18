@@ -660,7 +660,8 @@ Host audio capture has two paths:
   Viewer negotiates Stereo, which is the Viewer's default), the Host uses this
   path exclusively.
 - **Discrete 5.1 / 7.1 Surround (opt-in):** An optional universal (`arm64` +
-  `x86_64`) pure-C `AudioServerPlugIn` (`GlassActAudio.driver`, embedded under
+  `x86_64`) std-only Rust `AudioServerPlugIn` (`rust/audio-driver`,
+  `GlassActAudio.driver`, embedded under
   `Contents/Library/Audio/Plug-Ins/HAL/` inside `Glass Act Host.app` and
   installed into `/Library/Audio/Plug-Ins/HAL/GlassActAudio.driver` from the
   Host menu's **System Audio** submenu). The plug-in is **strictly output-only**
@@ -2540,8 +2541,9 @@ Sources/
                            HostInputInjector, HostClipboardBridge, HostCursorPosition/ImageTracker,
                            AgentAccess, UITreeBuilder, TextFocusWatch, HostRemoteUnlock,
                            HostImageEncoder, HostDisplayController, HostWindowController
-  GlassActAudioDriverC/    pure-C output-only Core Audio AudioServerPlugIn (`GlassActAudio.driver`,
-                           built by Xcode for Host.app and linked only by ShareTests)
+  GlassActAudioDriverC/    the output-only Core Audio AudioServerPlugIn C API (`GlassActAudio.driver`);
+                           implemented by rust/audio-driver (built into the .driver bundle by Xcode
+                           via libglassact_audio_driver.a and linked by ShareTests via libglassact_rust.a)
   GlassActSync/ …SyncC/    Mutex and Atomic for the macOS 14.4 floor (Synchronization's are 15+)
   AV1Core/ AV1Encoder/     the AV1 code's C API and the kernels' shared headers; implemented by
                            rust/av1 (linked via rust/native → .build/rust/libglassact_rust.a)
@@ -2569,7 +2571,8 @@ rust/quic/                 Glass Act's own QUIC v1 + TLS 1.3 transport (std only
 rust/webp/                 Glass Act's own RFC 9649 WebP codec (decoder + VP8L lossless + VP8 lossy intra; std only, NEON/SSE2)
 rust/opus/                 Glass Act's own RFC 6716 / RFC 8251 Opus codec (CELT/SILK/Hybrid + multistream; std only, NEON/SSE2)
 rust/gpu-codec/            Glass Act's GPU-native 8-bit 4:4:4 `YCoCg-R` `GSC4` screen codec (std-only Rust + MSL 3.1)
-rust/native/               umbrella staticlib merging rust/av1 + rust/quic + rust/webp + rust/opus + rust/gpu-codec into libglassact_rust.a
+rust/audio-driver/         Glass Act's output-only Core Audio `AudioServerPlugIn` (`GlassActAudio.driver`, std only)
+rust/native/               umbrella staticlib merging rust/av1 + rust/quic + rust/webp + rust/opus + rust/gpu-codec + rust/audio-driver into libglassact_rust.a
 scripts/vendor-libaom      re-vendors libaom from a checkout
 Apps/GlassActApps.xcodeproj
   Host/                    thin menu-bar shell over HostShareServer + XPCHostListener: approvals, sign-in, picker, setup, settings

@@ -50,6 +50,15 @@ retransmission.
   exposed to Swift via `Sources/GlassActGSCC`, `GlassActGSCVideo`
   (`GSCRegionEncoder`, `GSCRateController`), and `GlassActGSCDecode`
   (`GSCRegionDecoder`).
+- **[rust/audio-driver](rust/audio-driver)** is Glass Act's output-only Core Audio
+  `AudioServerPlugIn` (`GlassActAudio.driver`, std-only Rust, `panic = "abort"`):
+  48 kHz Float32 2.0 Stereo / 5.1 `MPEG_5_1_A` / 7.1 `MPEG_7_1_C` layouts, lock-free
+  `AtomicU64` real-time IO clock, zero input streams (no fake microphone, zero
+  Microphone TCC prompts), hidden by default until activated by the Host, and
+  per-instance heap state. Built into the universal `GlassActAudio.driver` bundle
+  by Xcode (`libglassact_audio_driver.a`) and linked into `ShareTests`
+  (`VirtualAudioDriverTests`) via `rust/native` (`libglassact_rust.a`) and
+  `Sources/GlassActAudioDriverC`.
 - **Dual VP8L 64×64 tile encoders (CPU + Metal):** `rust/webp` (`vp8l_enc*.rs`)
   is the primary CPU VP8L encoder (used for small/medium ticks, partial edge
   tiles, DELTA sub-rects, keyframes, and Intel/non-GPU hosts). On Apple-silicon
@@ -86,11 +95,14 @@ retransmission.
   only, test and bench oracle only — never linked into shipping apps or the
   `glassact` CLI) and, in the apps only, Sparkle for updates (all in
   `ThirdParty/THIRD_PARTY.md`). Add no dependencies.
-- New CPU code for the AV1 encoder is Rust, in `rust/av1`: std only, no crates.
-  Building the package needs a Rust toolchain (rustup); `scripts/build-rust`
-  makes the static library the package links, and `just` runs it first.
-  Its rules (bit-exact, SIMD with a scalar reference, safe by default) are in
-  `rust/av1/README.md`.
+- **Use Rust everywhere we can instead of C.** Native low-level components
+  (codecs, QUIC transport, HAL drivers, and new CPU code for the AV1 encoder)
+  are written in std-only Rust (`rust/*`, zero external crates, `panic = "abort"`),
+  keeping C targets strictly to minimal header/modulemap shims (`Sources/*C`)
+  for Swift interop. Building the package needs a Rust toolchain (rustup);
+  `scripts/build-rust` makes the static libraries the package and apps link, and
+  `just` runs it first. The AV1 crate's rules (bit-exact, SIMD with a scalar
+  reference, safe by default) are in `rust/av1/README.md`.
 - The apps (`Apps/Host`, `Apps/Viewer`) are thin: UI and wiring only. Logic
   lives in the package, where `swift test` covers it.
 

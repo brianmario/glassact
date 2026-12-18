@@ -197,14 +197,16 @@ let package = Package(
         // Shared by the Mac/iPad Viewer apps and the `glassact` CLI.
         .target(name: "GlassActSession", dependencies: ["GlassActWire", "GlassActCore", "GlassActTransport", "GlassActSync"],
                 swiftSettings: strictLibrary),
-        // Output-only Core Audio AudioServerPlugIn (`GlassActAudio.driver`).
-        // Built into the `.driver` bundle by Xcode (`Apps/GlassActApps.xcodeproj`)
-        // and linked directly by `ShareTests` for deterministic unit + ASan testing;
+        // Output-only Core Audio AudioServerPlugIn (`GlassActAudio.driver`) C ABI,
+        // implemented in Rust (`rust/audio-driver`). Built into the `.driver` bundle by
+        // Xcode (`Apps/GlassActApps.xcodeproj` via `libglassact_audio_driver.a`) and linked
+        // by `ShareTests` via `libglassact_rust.a` for deterministic unit + ASan testing;
         // never linked into `Host`, `Viewer`, `iPad`, or CLI executables.
         .target(
             name: "GlassActAudioDriverC",
-            cSettings: [
-                .unsafeFlags(["-Wall", "-Wextra", "-Werror"]),
+            linkerSettings: [
+                .unsafeFlags(["-L", Context.packageDirectory + "/.build/rust"], .when(platforms: [.macOS])),
+                .linkedLibrary("glassact_rust", .when(platforms: [.macOS])),
             ]
         ),
         // Sender-side screen sharing (#42): HostShareServer, HostFramePipeline,

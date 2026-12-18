@@ -22,3 +22,5 @@ rust/quic/target/
 rust/native/target/
 rust/webp/target/
 rust/opus/target/
+rust/gpu-codec/target/
+rust/audio-driver/target/

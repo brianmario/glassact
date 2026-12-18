@@ -1,0 +1,27 @@
+[package]
+name = "glassact-audio-driver"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "MIT"
+description = "Glass Act's output-only Core Audio AudioServerPlugIn (GlassActAudio.driver): std only"
+
+[lib]
+name = "glassact_audio_driver"
+crate-type = ["rlib"]
+
+[features]
+default = []
+# C ABI (`GlassActAudio_Create`) exported for `GlassActAudio.driver` and `ShareTests`.
+capi = []
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+
+[profile.test]
+opt-level = 3
