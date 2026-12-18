@@ -197,3 +197,4 @@ jobs:
           cargo test --release --all-features --manifest-path rust/webp/Cargo.toml
           cargo test --release --all-features --manifest-path rust/opus/Cargo.toml
           cargo test --release --all-features --manifest-path rust/gpu-codec/Cargo.toml
+          cargo test --release --all-features --manifest-path rust/audio-driver/Cargo.toml

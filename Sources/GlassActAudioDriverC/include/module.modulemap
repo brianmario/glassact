@@ -1,0 +1,4 @@
+module GlassActAudioDriverC {
+    header "glassact_audio_driver.h"
+    export *
+}

@@ -22,11 +22,12 @@ runs:
           rust/webp/target
           rust/opus/target
           rust/gpu-codec/target
+          rust/audio-driver/target
           rust/native/target
-        key: rust-${{ runner.os }}-${{ runner.arch }}-${{ inputs.job }}-${{ steps.rustc.outputs.version }}-${{ hashFiles('rust/av1/**', 'rust/quic/**', 'rust/webp/**', 'rust/opus/**', 'rust/gpu-codec/**', 'rust/native/**', 'scripts/build-rust') }}
+        key: rust-${{ runner.os }}-${{ runner.arch }}-${{ inputs.job }}-${{ steps.rustc.outputs.version }}-${{ hashFiles('rust/av1/**', 'rust/quic/**', 'rust/webp/**', 'rust/opus/**', 'rust/gpu-codec/**', 'rust/audio-driver/**', 'rust/native/**', 'scripts/build-rust') }}
     - if: steps.cache.outputs.cache-hit == 'true'
       shell: sh
       # cargo decides freshness by modification time, and a fresh checkout dates every source file
       # now, later than the restored build: it would rebuild everything. A hit means the sources
       # are byte-for-byte the ones that built it (their hash is in the key), so date them before it.
-      run: find rust/av1 rust/quic rust/webp rust/opus rust/gpu-codec rust/native \( -name target -prune \) -o -type f -exec touch -t 200001010000 {} +
+      run: find rust/av1 rust/quic rust/webp rust/opus rust/gpu-codec rust/audio-driver rust/native \( -name target -prune \) -o -type f -exec touch -t 200001010000 {} +

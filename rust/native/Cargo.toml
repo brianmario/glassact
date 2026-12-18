@@ -3,13 +3,14 @@ name = "glassact-native"
 version = "0.1.0"
 edition = "2024"
 publish = false
-description = "Umbrella static library combining Glass Act's Rust crates (glassact-av1 + glassact-quic + glassact-webp + glassact-opus + glassact-gpu-codec) into one std"
+description = "Umbrella static library combining Glass Act's Rust crates (glassact-av1 + glassact-quic + glassact-webp + glassact-opus + glassact-gpu-codec + glassact-audio-driver) into one std"
 
 [lib]
 name = "glassact_rust"
 crate-type = ["staticlib"]
 
 [dependencies]
+glassact-audio-driver = { path = "../audio-driver", features = ["capi"] }
 glassact-av1 = { path = "../av1", features = ["capi"] }
 glassact-quic = { path = "../quic", default-features = false, features = ["capi"] }
 glassact-webp = { path = "../webp", features = ["capi"] }
