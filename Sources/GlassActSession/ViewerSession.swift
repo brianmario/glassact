@@ -126,6 +126,8 @@ public final class ViewerSession: @unchecked Sendable {
     public var onTextFocus: ((WireTextFocus) -> Void)?
     /// Remote unlock (§4.10): UNLOCK_STATE (main thread).
     public var onUnlockState: ((UInt8) -> Void)?
+    /// Host endpoint advertisement (`HOST_ENDPOINTS`, `0x25`, main thread).
+    public var onHostEndpoints: (([WireHostEndpoint]) -> Void)?
     /// Main thread: the session runs (once a connection), with the host's caps.
     public var onRunning: ((_ hostCaps: UInt32) -> Void)?
     /// `queue`: the choice sent and not yet answered, and the one waiting behind
@@ -183,10 +185,12 @@ public final class ViewerSession: @unchecked Sendable {
     /// `datagramPort`: the host's datagram listener when it isn't `port + 1`
     /// (tests bind both to random ports).
     public convenience init(host: String, port: UInt16, fingerprint: String, identity: SecIdentity?,
-                            datagramPort: UInt16? = nil, options: Options = Options()) {
+                            datagramPort: UInt16? = nil, boundInterfaceIndex: UInt32 = 0,
+                            options: Options = Options()) {
         let queue = DispatchQueue(label: "glassact.viewer.apply", qos: .userInteractive)
         let quic = QUICTransport.connect(host: host, port: port, fingerprint: fingerprint,
-                                         datagramPort: datagramPort, identity: identity, queue: queue)
+                                         datagramPort: datagramPort, identity: identity,
+                                         boundInterfaceIndex: boundInterfaceIndex, queue: queue)
         let viewerFP = identity.flatMap { try? QUICIdentity.fingerprint(of: $0) } ?? ""
         self.init(transport: quic, queue: queue, deliversOnQueue: true,
                   target: "host=\(host) port=\(port)",
@@ -257,6 +261,22 @@ public final class ViewerSession: @unchecked Sendable {
 
     public func transportFailReason() -> String { transport.lastFailReason }
 
+    /// Current transport-level RTT estimate (`smoothedUS`, `minUS`), if available.
+    public var transportRTT: (smoothedUS: UInt64, minUS: UInt64)? { transport.transportRTT }
+
+    /// Seamlessly migrates the active transport onto a verified direct-LAN endpoint (`host:port`),
+    /// delivering `completion` on the main thread.
+    public func migratePath(
+        toHost host: String,
+        port: UInt16,
+        boundInterfaceIndex: UInt32 = 0,
+        completion: @escaping @Sendable (Bool) -> Void
+    ) {
+        transport.migratePath(toHost: host, port: port, boundInterfaceIndex: boundInterfaceIndex) { ok in
+            DispatchQueue.main.async { completion(ok) }
+        }
+    }
+
     public func start() {
         let engine = self.engine
         engine.onFailed = { [weak self] reason in
@@ -297,6 +317,9 @@ public final class ViewerSession: @unchecked Sendable {
         }
         engine.onUnlockState = { [weak self] state in
             DispatchQueue.main.async { self?.onUnlockState?(state) }
+        }
+        engine.onHostEndpoints = { [weak self] endpoints in
+            DispatchQueue.main.async { self?.onHostEndpoints?(endpoints) }
         }
         engine.onRunning = { [weak self] caps in
             DispatchQueue.main.async { self?.onRunning?(caps) }

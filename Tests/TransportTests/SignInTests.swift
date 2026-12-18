@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import Security
 import GlassActSync
@@ -290,5 +291,49 @@ import GlassActTestSupport
         // Explicit leaf comparison always wins when `presented` was extracted.
         #expect(!SignInClient.isHostKeyMismatch(pin: pin, presented: pin, tlsStatus: errSSLBadCert))
         #expect(SignInClient.isHostKeyMismatch(pin: pin, presented: other, tlsStatus: nil))
+    }
+
+    /// Full-MTU (`1,200 B`) + `IP_BOUND_IF` (`lo0`) 1-RTT `.query` probe succeeds concurrently
+    /// with an active session without disturbing the session.
+    @Test func fullMTUBoundInterfaceQueryProbesConcurrentlyWithActiveSession() throws {
+        let (h, transports) = try makeServer()
+        defer { h.server.cancel() }
+        let (viewerID, viewerFP) = try QUICLoopbackTests.makeTestIdentity()
+        h.approvals.keys.withLock { _ = $0.insert(viewerFP) }
+
+        let sessionClient = QUICTransport.connect(
+            host: "127.0.0.1", port: h.port, fingerprint: h.hostFingerprint,
+            datagramPort: h.datagramPort, identity: viewerID
+        )
+        sessionClient.start()
+        defer { sessionClient.cancel() }
+        #expect(transports.hostReady.wait(timeout: .now() + 5) == .success)
+
+        let lo0 = if_nametoindex("lo0")
+        #expect(lo0 > 0)
+
+        let done = DispatchSemaphore(value: 0)
+        let box = Mutex<SignInClient.Outcome?>(nil)
+        SignInClient.send(
+            SignInRequest(op: .query, device: "Probe"),
+            host: "127.0.0.1",
+            port: h.port,
+            pinnedFingerprint: h.hostFingerprint,
+            identity: viewerID,
+            timeout: 5,
+            boundInterfaceIndex: lo0,
+            padToFullMTU: true
+        ) { outcome in
+            box.withLock { $0 = outcome }
+            done.signal()
+        }
+        #expect(done.wait(timeout: .now() + 6) == .success)
+        let outcome = box.withLock { $0 }
+        #expect(outcome?.response?.status == .approved)
+        #expect(outcome?.hostFingerprint == h.hostFingerprint)
+        #expect(outcome?.hostKeyMismatch == false)
+        #expect((outcome?.rttUS ?? 0) > 0)
+        #expect(transports.value.load(ordering: .relaxed) == 1,
+                "concurrent 1-RTT Tailnet/LAN probe must not disturb or replace the live session")
     }
 }

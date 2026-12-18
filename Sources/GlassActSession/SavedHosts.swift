@@ -1,7 +1,7 @@
 public import CoreGraphics
 public import Foundation
 public import GlassActTransport
-import GlassActWire
+public import GlassActWire
 import ImageIO
 public import Observation
 import UniformTypeIdentifiers
@@ -113,6 +113,16 @@ public struct HostEndpoint: Codable, Equatable, Hashable, Sendable {
     /// True when this endpoint is an mDNS `.local` address.
     public var isLocalBonjour: Bool {
         normalizedHost.hasSuffix(".local")
+    }
+
+    /// True when this endpoint is a Tailscale address (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`, or `*.ts.net`).
+    public var isTailscale: Bool {
+        NetworkEndpoints.isTailscaleHost(normalizedHost)
+    }
+
+    /// True when this endpoint is a `.local` Bonjour hostname or non-Tailscale unicast LAN IP literal.
+    public var isDirectLAN: Bool {
+        NetworkEndpoints.isDirectLANHost(normalizedHost)
     }
 
     /// Human-readable display address (`"studio.local"` or `"studio.local:4434"`).
@@ -267,29 +277,74 @@ public struct SavedHost: Identifiable, Codable, Equatable, Sendable {
         return normalized
     }
 
+    /// Prioritize cross-interface diversity when capping `knownAddresses` to `maxKnownAddresses`:
+    /// keeps the leading (active/preferred) address first, then preserves at least one `.local`
+    /// Bonjour address, Tailscale IPv4/IPv6 addresses, and LAN IPv4 addresses before secondary IPv6s
+    /// so multiple SLAAC addresses never evict a Tailscale or `.local` fallback.
     public static func deduplicatedEndpoints(_ list: [HostEndpoint]) -> [HostEndpoint] {
         var seen = Set<String>()
-        var out: [HostEndpoint] = []
+        var unique: [HostEndpoint] = []
         for ep in list where !ep.host.isEmpty && ep.port > 0 {
             if seen.insert(ep.normalizedKey).inserted {
-                out.append(ep)
-                if out.count >= maxKnownAddresses { break }
+                unique.append(ep)
             }
         }
-        return out
+        guard unique.count > maxKnownAddresses else { return unique }
+
+        var chosen: [HostEndpoint] = []
+        var chosenKeys = Set<String>()
+        func takeFirst(where predicate: (HostEndpoint) -> Bool) {
+            guard chosen.count < maxKnownAddresses else { return }
+            if let hit = unique.first(where: { !chosenKeys.contains($0.normalizedKey) && predicate($0) }) {
+                chosenKeys.insert(hit.normalizedKey)
+                chosen.append(hit)
+            }
+        }
+
+        // 1. Always keep the leading (preferred/most-recent) endpoint at index 0.
+        takeFirst { _ in true }
+        // 2. Preserve key cross-path fallbacks: Tailscale IPv4, `.local` mDNS, LAN IPv4, Tailscale IPv6.
+        takeFirst { $0.isTailscale && NetworkEndpoints.parseIPv4HostOrder($0.normalizedHost) != nil }
+        takeFirst { $0.isLocalBonjour }
+        takeFirst { $0.isDirectLAN && NetworkEndpoints.parseIPv4HostOrder($0.normalizedHost) != nil }
+        takeFirst { $0.isTailscale }
+        // 3. Fill remaining slots in recency/input order.
+        for ep in unique where chosen.count < maxKnownAddresses {
+            if chosenKeys.insert(ep.normalizedKey).inserted {
+                chosen.append(ep)
+            }
+        }
+        return chosen
     }
 }
 
-/// A saved host enriched with live Bonjour presence (if reachable on the local network right now).
+/// A saved host enriched with live Bonjour presence (if reachable on the local network right now)
+/// and live 1-RTT Tailnet presence (when verified off-LAN via `SignInClient(.query)`).
 public struct ResolvedSavedHost: Identifiable, Equatable, Sendable {
     public var id: UUID { host.id }
     public let host: SavedHost
     public let nearby: NearbyHost?
-    /// Active endpoint to dial: live Bonjour address on LAN, non-`.local` fallback when off-LAN,
-    /// else `host.preferredAddress`.
+    /// Verified live Tailscale endpoint from a silent 1-RTT `SignInClient(.query)` probe, if reachable.
+    public let tailnetEndpoint: HostEndpoint?
+    /// Active endpoint to dial: live Bonjour address on LAN, verified Tailnet address when off-LAN,
+    /// non-`.local` fallback when off-LAN, else `host.preferredAddress`.
     public let effectiveEndpoint: HostEndpoint
 
+    public init(
+        host: SavedHost,
+        nearby: NearbyHost?,
+        tailnetEndpoint: HostEndpoint? = nil,
+        effectiveEndpoint: HostEndpoint
+    ) {
+        self.host = host
+        self.nearby = nearby
+        self.tailnetEndpoint = tailnetEndpoint
+        self.effectiveEndpoint = effectiveEndpoint
+    }
+
     public var isNearby: Bool { nearby != nil }
+    /// True when off-LAN (`!isNearby`) and confirmed reachable right now over Tailscale.
+    public var isOnTailnet: Bool { nearby == nil && tailnetEndpoint != nil }
 
     /// Display name: user's custom nickname, else live Bonjour name, else saved name.
     public var displayName: String {
@@ -530,11 +585,51 @@ public struct SavedHostsLedger: Equatable, Sendable {
         return nil
     }
 
-    /// Reconcile saved hosts with live Bonjour discoveries and `KnownHosts` fingerprints,
-    /// ensuring the same physical host never appears twice (even across multiple interfaces).
+    /// Merge endpoints advertised by the Host in `HOST_ENDPOINTS` (`0x25`) into the matching
+    /// saved host record without overwriting `preferredAddress` or `lastConnectedAt`.
+    /// Returns `true` when `knownAddresses` changed.
+    @discardableResult
+    public mutating func recordAdvertisedEndpoints(
+        fingerprint rawFingerprint: String?,
+        activeHost: String,
+        activePort: UInt16,
+        advertised: [WireHostEndpoint]
+    ) -> Bool {
+        guard !advertised.isEmpty else { return false }
+        let fp = SavedHost.normalizeFingerprint(rawFingerprint)
+        let idx: Int?
+        if let fp, let hit = hosts.firstIndex(where: { $0.fingerprint == fp }) {
+            idx = hit
+        } else {
+            idx = hosts.firstIndex(where: { $0.matchesAddress(host: activeHost, port: activePort) })
+        }
+        guard let idx else { return false }
+
+        let converted = advertised.compactMap { ep -> HostEndpoint? in
+            guard ep.port > 0, ControlMessage.isSafeEndpointHost(ep.host) else { return nil }
+            return HostEndpoint(host: ep.host, port: ep.port)
+        }
+        guard !converted.isEmpty else { return false }
+
+        let activeEP = HostEndpoint(host: activeHost, port: activePort)
+        let before = hosts[idx].knownAddresses
+        var seed: [HostEndpoint] = [hosts[idx].preferredAddress]
+        if !activeEP.host.isEmpty && activeEP.port > 0 {
+            seed.append(activeEP)
+        }
+        let merged = SavedHost.deduplicatedEndpoints(seed + converted + before)
+        guard merged != before else { return false }
+        hosts[idx].knownAddresses = merged
+        return true
+    }
+
+    /// Reconcile saved hosts with live Bonjour discoveries, live 1-RTT Tailnet presence,
+    /// and `KnownHosts` fingerprints, ensuring the same physical host never appears twice.
     public func resolveDisplayList(
         nearby: [NearbyHost],
         nearbyAccess: NearbyHosts.Access,
+        tailnetReachable: [UUID: HostEndpoint] = [:],
+        hasLocalTailscale: Bool = false,
         knownFingerprint: (_ host: String, _ port: UInt16) -> String?
     ) -> (saved: [ResolvedSavedHost], unvisitedNearby: [NearbyHost]) {
         var claimedNearby = Set<Int>()
@@ -568,10 +663,17 @@ public struct SavedHostsLedger: Equatable, Sendable {
                 claimedNearby.insert(idx)
                 return nearby[idx]
             }
+            let verifiedTailnet = tailnetReachable[saved.id]
 
             let effective: HostEndpoint
             if let nb = matchedNearby {
                 effective = HostEndpoint(host: nb.host, port: nb.port)
+            } else if let verifiedTailnet {
+                effective = verifiedTailnet
+            } else if nearbyAccess == .allowed,
+                      hasLocalTailscale,
+                      let tsAddr = saved.knownAddresses.first(where: \.isTailscale) {
+                effective = tsAddr
             } else if saved.preferredAddress.isLocalBonjour,
                       nearbyAccess == .allowed,
                       let offLan = saved.knownAddresses.first(where: { !$0.isLocalBonjour }) {
@@ -580,7 +682,12 @@ public struct SavedHostsLedger: Equatable, Sendable {
                 effective = saved.preferredAddress
             }
 
-            resolved.append(ResolvedSavedHost(host: saved, nearby: matchedNearby, effectiveEndpoint: effective))
+            resolved.append(ResolvedSavedHost(
+                host: saved,
+                nearby: matchedNearby,
+                tailnetEndpoint: verifiedTailnet,
+                effectiveEndpoint: effective
+            ))
         }
 
         let remainingNearby = nearby.enumerated()
@@ -858,14 +965,36 @@ public final class SavedHostStore {
         ledger.find(fingerprint: fingerprint, host: host, port: port)
     }
 
+    @discardableResult
+    public func recordAdvertisedEndpoints(
+        fingerprint: String?,
+        activeHost: String,
+        activePort: UInt16,
+        advertised: [WireHostEndpoint]
+    ) -> Bool {
+        guard ledger.recordAdvertisedEndpoints(
+            fingerprint: fingerprint,
+            activeHost: activeHost,
+            activePort: activePort,
+            advertised: advertised
+        ) else { return false }
+        hosts = ledger.hosts
+        persist()
+        return true
+    }
+
     public func resolveDisplayList(
         nearby: [NearbyHost],
         nearbyAccess: NearbyHosts.Access,
+        tailnetReachable: [UUID: HostEndpoint] = [:],
+        hasLocalTailscale: Bool = false,
         knownHosts: KnownHosts
     ) -> (saved: [ResolvedSavedHost], unvisitedNearby: [NearbyHost]) {
         ledger.resolveDisplayList(
             nearby: nearby,
             nearbyAccess: nearbyAccess,
+            tailnetReachable: tailnetReachable,
+            hasLocalTailscale: hasLocalTailscale,
             knownFingerprint: { knownHosts.fingerprint(host: $0, port: $1) }
         )
     }

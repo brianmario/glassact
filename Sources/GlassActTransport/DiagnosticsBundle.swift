@@ -706,6 +706,7 @@ public enum DiagnosticsWireCaps {
         (WireCaps.videoMultiRegion, "videoMultiRegion"),
         (WireCaps.diagnosticsBundle, "diagnosticsBundle"),
         (WireCaps.videoGSC4, "videoGSC4"),
+        (WireCaps.hostEndpoints, "hostEndpoints"),
         (WireCaps.displayList, "displayList"),
     ]
 

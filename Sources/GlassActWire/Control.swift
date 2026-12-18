@@ -312,6 +312,29 @@ public enum DiagnosticsStatus {
     public static let failed: UInt8 = 2
 }
 
+/// Network path category for a `WireHostEndpoint` in `HOST_ENDPOINTS` (`0x25`, §3.5, §6).
+/// Unknown codes are accepted and treated as `.other` by older Viewers (§12).
+public enum HostEndpointKind {
+    public static let other: UInt8 = 0
+    /// Direct physical LAN address (unicast IPv4/IPv6 or `.local` mDNS).
+    public static let lan: UInt8 = 1
+    /// Tailscale address (`100.64.0.0/10` CGNAT, `fd7a:115c:a1e0::/48` ULA, or `.ts.net`).
+    public static let tailscale: UInt8 = 2
+}
+
+/// One dialable endpoint advertised by the Host in `HOST_ENDPOINTS` (`0x25`, §3.5, §6).
+public struct WireHostEndpoint: Equatable, Hashable, Sendable {
+    public var kind: UInt8
+    public var port: UInt16
+    public var host: String
+
+    public init(kind: UInt8, port: UInt16, host: String) {
+        self.kind = kind
+        self.port = port
+        self.host = host
+    }
+}
+
 public enum ControlMessage: Equatable, Sendable {
     case hello(ver: UInt8, width: UInt16, height: UInt16, tileSize: UInt8, pixfmt: UInt8, caps: UInt32)
     /// geoMode 0 = no geometry request; 1 Client Resolution, 2 Scale,
@@ -567,6 +590,10 @@ public enum ControlMessage: Equatable, Sendable {
     /// (`DiagnosticsStatus`) for `requestID`. On `.ok`, `message` carries the saved
     /// `.zip` filename; on failure, a short human-readable reason (`<= maxDiagnosticsMessageBytes`).
     case diagnosticsResult(requestID: UInt32, status: UInt8, message: String)
+    /// Host → viewer (`WireCaps.hostEndpoints`, `0x25`, §3.5, §6): dialable LAN and
+    /// Tailscale endpoints (`0...maxHostEndpoints`) advertised over the authenticated
+    /// control stream after `HELLO_OK` and on local interface changes.
+    case hostEndpoints(endpoints: [WireHostEndpoint])
 
     public static let maxViewerLogChunk = 64 << 10
     public static let maxTextInputBytes = 4096
@@ -576,6 +603,16 @@ public enum ControlMessage: Equatable, Sendable {
     public static let maxViewerLogTotal: UInt32 = 16 << 20
     public static let maxDiagnosticsBundleFiles = 32
     public static let maxDiagnosticsMessageBytes = 160
+    public static let maxHostEndpoints = 16
+    public static let maxEndpointHostBytes = 253
+
+    /// Valid non-empty host literal or DNS name (`1...maxEndpointHostBytes` UTF-8 bytes,
+    /// free of ASCII whitespace and control characters).
+    public static func isSafeEndpointHost(_ host: String) -> Bool {
+        let u = Array(host.utf8)
+        guard (1...maxEndpointHostBytes).contains(u.count) else { return false }
+        return u.allSatisfy { c in c > 0x20 && c != 0x7F }
+    }
 
     /// A bare, safe file name — the host writes it under its own directory.
     public static func isSafeLogName(_ name: String) -> Bool {
@@ -625,6 +662,7 @@ public enum ControlMessage: Equatable, Sendable {
         case .diagnosticsCollect: 0x22
         case .diagnosticsBundle: 0x23
         case .diagnosticsResult: 0x24
+        case .hostEndpoints: 0x25
         case .displayList: 0x60
         case .displaySelect: 0x61
         case .displaySelected: 0x62
@@ -848,6 +886,17 @@ public enum ControlMessage: Equatable, Sendable {
             body.writeU8(status)
             body.writeU8(UInt8(m.count))
             body.writeBytes(m)
+        case let .hostEndpoints(endpoints):
+            precondition(endpoints.count <= Self.maxHostEndpoints)
+            body.writeU8(UInt8(endpoints.count))
+            for ep in endpoints {
+                let h = Array(ep.host.utf8)
+                precondition(ep.port > 0 && Self.isSafeEndpointHost(ep.host) && h.count <= Self.maxEndpointHostBytes)
+                body.writeU8(ep.kind)
+                body.writeU16(ep.port)
+                body.writeU8(UInt8(h.count))
+                body.writeBytes(h)
+            }
         case let .displayList(displays):
             precondition(displays.count <= 255)
             body.writeU8(UInt8(displays.count))
@@ -1117,6 +1166,24 @@ public enum ControlMessage: Equatable, Sendable {
                   let msgBytes = unsafe r.readBytes(Int(msgLen)),
                   let message = unsafe UTF8Text.string(msgBytes) else { return nil }
             return .diagnosticsResult(requestID: requestID, status: status, message: message)
+        case 0x25:
+            // Every endpoint entry is >= 5 bytes (`kind u8 | port u16 | hostLen u8 | host >=1B`).
+            guard let count = r.readU8(),
+                  Int(count) <= Self.maxHostEndpoints,
+                  Int(count) <= r.remaining / 5 else { return nil }
+            var endpoints: [WireHostEndpoint] = []
+            endpoints.reserveCapacity(Int(count))
+            for _ in 0..<count {
+                guard let kind = r.readU8(),
+                      let port = r.readU16(), port > 0,
+                      let hostLen = r.readU8(),
+                      Int(hostLen) <= Self.maxEndpointHostBytes,
+                      let hostBytes = unsafe r.readBytes(Int(hostLen)),
+                      let host = unsafe UTF8Text.string(hostBytes),
+                      Self.isSafeEndpointHost(host) else { return nil }
+                endpoints.append(WireHostEndpoint(kind: kind, port: port, host: host))
+            }
+            return .hostEndpoints(endpoints: endpoints)
         case 0x60:
             // Every screen is ≥ 26 bytes: bound the reservation by the body.
             guard let count = r.readU8(), Int(count) <= r.remaining / 26 else { return nil }
@@ -1189,7 +1256,7 @@ public enum ControlMessage: Equatable, Sendable {
     /// Known TLV types. Everything beyond is skipped by the deframer
     /// using its declared length.
     public static func isKnownType(_ t: UInt8) -> Bool {
-        (0x01...0x24).contains(t) || (0x60...0x62).contains(t) || (0x64...0x68).contains(t)
+        (0x01...0x25).contains(t) || (0x60...0x62).contains(t) || (0x64...0x68).contains(t)
     }
 
     public static func isSensitiveType(_ t: UInt8) -> Bool {

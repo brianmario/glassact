@@ -72,6 +72,10 @@ import GlassActTestSupport
             .diagnosticsCollect(requestID: 3),
             .diagnosticsBundle(requestID: 3, files: ["viewer.log", "viewer-snapshot.json"]),
             .diagnosticsResult(requestID: 3, status: DiagnosticsStatus.ok, message: "bundle.zip"),
+            .hostEndpoints(endpoints: [
+                WireHostEndpoint(kind: HostEndpointKind.lan, port: 4433, host: "192.168.1.10"),
+                WireHostEndpoint(kind: HostEndpointKind.tailscale, port: 4433, host: "100.64.0.10"),
+            ]),
         ]
         for _ in 0..<300 {
             var stream: [UInt8] = []

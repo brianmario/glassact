@@ -116,6 +116,7 @@ pub trait Controller {
     /// One loss event: the largest lost packet's send time.
     fn on_congestion(&mut self, now: u64, sent_time: u64);
     fn on_rate_sample(&mut self, _now: u64, _s: &RateSample) {}
+    fn on_path_migration(&mut self) {}
     /// The controller's state, for logs.
     fn describe(&self) -> String {
         String::new()
@@ -305,6 +306,10 @@ impl Controller for DeliveryRate {
             }
         }
     }
+
+    fn on_path_migration(&mut self) {
+        self.min_rtt = 0;
+    }
 }
 
 /// What an ACK or a timeout did, for the connection to act on.
@@ -410,6 +415,15 @@ impl<C: Controller> Recovery<C> {
     /// Bytes the window has room for.
     pub fn room(&self) -> u64 {
         self.cc.window().saturating_sub(self.bytes_in_flight)
+    }
+
+    /// Resets RTT tracking when migrating to a new network path so the next ACK re-seeds
+    /// `smoothed_rtt` and `min_rtt` without stale high-RTT tunnel lag or stale low-RTT floors.
+    pub fn note_path_migration(&mut self) {
+        self.has_rtt = false;
+        self.min_rtt = 0;
+        self.pto_count = 0;
+        self.cc.on_path_migration();
     }
 
     pub fn on_sent(&mut self, space: Space, mut p: SentPacket) {

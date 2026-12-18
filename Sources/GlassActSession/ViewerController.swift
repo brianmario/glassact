@@ -157,6 +157,7 @@ public final class ViewerController: @unchecked Sendable {
     /// `requestedColorCaps`: color capability bits derived from the user's
     /// `ColorPreference` and the destination display's gamut/EDR support (§3.2, §3.8).
     public convenience init(host: String, port: UInt16, fingerprint: String, identity: SecIdentity?,
+                            boundInterfaceIndex: UInt32 = 0,
                             cursorMetadata: Bool = true, videoDecoders: ViewerVideoDecoders = .videoToolbox(av1: false),
                             deviceName: String = ViewerSession.computerName, maximumFramesPerSecond: Int = 60,
                             systemAudio: Bool = true, audioChannelLayout: AudioChannelLayout = .stereo,
@@ -165,6 +166,7 @@ public final class ViewerController: @unchecked Sendable {
                             audioFECMode: AudioFECMode = .automatic,
                             requestedColorCaps: UInt32 = 0) {
         let session = ViewerSession(host: host, port: port, fingerprint: fingerprint, identity: identity,
+                                    boundInterfaceIndex: boundInterfaceIndex,
                                     options: .init(cursorMetadata: cursorMetadata, video: true,
                                                    systemAudio: systemAudio, audioChannelLayout: audioChannelLayout,
                                                    audioBitratePreset: audioBitratePreset,
@@ -422,6 +424,20 @@ public final class ViewerController: @unchecked Sendable {
     public var onTextFocus: ((WireTextFocus) -> Void)?
     /// Remote unlock (§4.10): UNLOCK_STATE (main thread). An older host never sends it.
     public var onUnlockState: ((UInt8) -> Void)?
+    /// Host endpoint advertisement (`HOST_ENDPOINTS`, `0x25`, main thread).
+    public var onHostEndpoints: (([WireHostEndpoint]) -> Void)?
+    /// Current transport-level RTT estimate (`smoothedUS`, `minUS`), if available.
+    public var transportRTT: (smoothedUS: UInt64, minUS: UInt64)? { session.transportRTT }
+
+    /// Seamlessly migrates the active session transport onto a verified direct-LAN endpoint.
+    public func migratePath(
+        toHost host: String,
+        port: UInt16,
+        boundInterfaceIndex: UInt32 = 0,
+        completion: @escaping @Sendable (Bool) -> Void
+    ) {
+        session.migratePath(toHost: host, port: port, boundInterfaceIndex: boundInterfaceIndex, completion: completion)
+    }
     /// Display choice (§4.10), main thread: the host's displays and when to show the picker.
     /// The controller asks for the list itself, once the session runs and whenever the
     /// geometry asked for lets a pick take effect; `selectDisplay` picks.
@@ -964,6 +980,7 @@ public final class ViewerController: @unchecked Sendable {
         session.onDisplaySnapshot = { [weak self] snapshot in self?.onDisplaySnapshot?(snapshot) }
         session.onTextFocus = { [weak self] focus in self?.onTextFocus?(focus) }
         session.onUnlockState = { [weak self] state in self?.onUnlockState?(state) }
+        session.onHostEndpoints = { [weak self] endpoints in self?.onHostEndpoints?(endpoints) }
         session.onRunning = { [weak self] caps in
             guard let self else { return }
             self.sessionRunning = true

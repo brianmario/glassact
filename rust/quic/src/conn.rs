@@ -296,6 +296,7 @@ pub struct Connection<C = NewReno> {
     send_handshake_done: bool,
     handshake_done_acked: bool,
     ping_pending: bool,
+    pad_next_app_to_mtu: bool,
 
     // Lifecycle & idle timeout.
     established: bool,
@@ -509,6 +510,7 @@ impl<C: Controller> Connection<C> {
             send_handshake_done: false,
             handshake_done_acked: true,
             ping_pending: false,
+            pad_next_app_to_mtu: false,
             established: true,
             closing: None,
             closed: false,
@@ -620,6 +622,7 @@ impl<C: Controller> Connection<C> {
             send_handshake_done: false,
             handshake_done_acked: false,
             ping_pending: false,
+            pad_next_app_to_mtu: false,
             established: false,
             closing: None,
             closed: false,
@@ -727,6 +730,7 @@ impl<C: Controller> Connection<C> {
             send_handshake_done: false,
             handshake_done_acked: false,
             ping_pending: false,
+            pad_next_app_to_mtu: false,
             established: false,
             closing: None,
             closed: false,
@@ -826,6 +830,19 @@ impl<C: Controller> Connection<C> {
     /// Queues a 1-RTT PING frame (e.g. keepalive, or to drive a key update when idle).
     pub fn send_ping(&mut self) {
         self.ping_pending = true;
+    }
+
+    /// Resets RTT estimators for an active path migration and queues a full-MTU (`>= 1200 B`)
+    /// 1-RTT PING + PADDING probe packet on the next `poll_transmit`.
+    pub fn send_mtu_ping(&mut self) {
+        self.ping_pending = true;
+        self.pad_next_app_to_mtu = true;
+        self.rec.note_path_migration();
+    }
+
+    /// Notifies recovery/congestion control that the peer migrated to a new network path.
+    pub fn note_path_migration(&mut self) {
+        self.rec.note_path_migration();
     }
 
     /// Initiates an application or transport CONNECTION_CLOSE.
@@ -2308,7 +2325,8 @@ impl<C: Controller> Connection<C> {
         out[0] = 0x40 | (PN_LEN as u8 - 1);
         out[1..1 + cid_len].copy_from_slice(self.tx_cid.as_slice());
         out[1 + cid_len..hdr_end].copy_from_slice(&(pn as u32).to_be_bytes());
-        let limit = out.len() - TAG_LEN;
+        let out_len = out.len();
+        let limit = out_len - TAG_LEN;
         let mut w = Writer::new(&mut out[..limit], hdr_end);
         let mut sent = SentPacket::new(pn, now, 0, false);
 
@@ -2509,6 +2527,14 @@ impl<C: Controller> Connection<C> {
 
         if !sent.ack_eliciting && !wrote_ack {
             return None;
+        }
+
+        if self.pad_next_app_to_mtu {
+            self.pad_next_app_to_mtu = false;
+            let cur_total = w.pos + TAG_LEN;
+            if cur_total < MIN_INITIAL_UDP && out_len >= MIN_INITIAL_UDP {
+                w.pad_zeros(MIN_INITIAL_UDP - cur_total);
+            }
         }
 
         let payload = w.pos - hdr_end;
@@ -2746,5 +2772,54 @@ mod audio_tests {
                 host.video_abort_credits()
             );
         }
+    }
+
+    #[test]
+    fn send_mtu_ping_pads_to_1200_and_reseeds_rtt_on_path_migration() {
+        let (tx, rx) = test_keys(b"path-migration-mtu-ping").unwrap();
+        let mut viewer = Connection::new(tx, 1232);
+        let mut host = Connection::new(rx, 1232);
+        viewer.role = Role::Client;
+
+        let mut wire = [0u8; 1500];
+        let mut now = 10_000u64;
+
+        // Seed an initial high-RTT tunnel sample (40 ms RTT).
+        viewer.send_ping();
+        let n_ping = viewer.poll_transmit(now, &mut wire).expect("initial ping");
+        assert!(n_ping < 200, "ordinary keepalive ping stays compact ({n_ping} B)");
+        now += 20_000;
+        host.recv(now, &mut wire[..n_ping]);
+        host.spaces[Space::App as usize].ack_now = true;
+        let n_ack = host.poll_transmit(now, &mut wire).expect("initial ack");
+        now += 20_000;
+        viewer.recv(now, &mut wire[..n_ack]);
+        assert!(viewer.rec.has_rtt(), "rtt seeded");
+        assert_eq!(viewer.rec.min_rtt, 40_000);
+        assert_eq!(viewer.rec.smoothed_rtt, 40_000);
+
+        // Trigger path migration MTU ping: must emit >= 1200 B UDP payload and re-seed RTT to 2 ms.
+        viewer.send_mtu_ping();
+        assert!(
+            !viewer.rec.has_rtt(),
+            "path migration clears stale tunnel RTT until new ACK"
+        );
+        let n_mtu = viewer.poll_transmit(now, &mut wire).expect("mtu ping");
+        assert_eq!(
+            n_mtu, MIN_INITIAL_UDP,
+            "migration ping must pad 1-RTT UDP datagram to 1200 B"
+        );
+
+        now += 1_000;
+        host.note_path_migration();
+        host.recv(now, &mut wire[..n_mtu]);
+        host.spaces[Space::App as usize].ack_now = true;
+        let n_lan_ack = host.poll_transmit(now, &mut wire).expect("lan ack");
+        now += 1_000;
+        viewer.recv(now, &mut wire[..n_lan_ack]);
+
+        assert!(viewer.rec.has_rtt(), "lan rtt seeded");
+        assert_eq!(viewer.rec.min_rtt, 2_000);
+        assert_eq!(viewer.rec.smoothed_rtt, 2_000);
     }
 }

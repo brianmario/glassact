@@ -116,12 +116,15 @@ final class SessionModel {
     var connectHint: String?
     private(set) var recents: [String] = []
     let nearby = NearbyHosts()
+    private(set) var tailnetPresence: TailnetPresenceMonitor?
     let savedHosts = SavedHostStore(directory: AppPaths.dataDirectoryURL)
     var activeHostID: UUID?
     var activeSettings: ConnectionSettings = .standard
     var editingHost: SavedHost?
     /// What the session is called: the saved/nearby Mac's name, else the address.
     private(set) var sessionName = ""
+    /// True while the active live session is running over a Tailscale endpoint.
+    private(set) var isConnectedViaTailscale = false
 
     var defaultConnectionSettings: ConnectionSettings {
         ConnectionSettings(
@@ -144,6 +147,8 @@ final class SessionModel {
         savedHosts.resolveDisplayList(
             nearby: nearby.hosts,
             nearbyAccess: nearby.access,
+            tailnetReachable: tailnetPresence?.reachableEndpoints ?? [:],
+            hasLocalTailscale: tailnetPresence?.hasLocalTailscale ?? false,
             knownHosts: knownHosts
         )
     }
@@ -194,6 +199,11 @@ final class SessionModel {
     private var dialHost = ""
     private var dialPort: UInt16 = 0
     private var dialPin = ""
+    private var dialTicket: UInt64 = 0
+    private var preflightInProgress = false
+    private var currentReconnectAttempt = 1
+    private var pendingAdvertisedEndpoints: [WireHostEndpoint] = []
+    private var sessionPathMonitor: SessionPathMonitor?
     private var trustingOnFirstUse = false
     private var askedHowToJoin = false
     private var hostConfirmedViewerApproved = false
@@ -235,7 +245,20 @@ final class SessionModel {
                            text: "Macs will refuse it. Restart Glass Act and try again.")
         }
         nearby.start()
+        tailnetPresence = TailnetPresenceMonitor(probe: EndpointProber.live(identity: identity))
+        startTailnetPresence()
         startMetricKitDiagnostics()
+    }
+
+    func startTailnetPresence() {
+        tailnetPresence?.start { [weak self] in
+            guard let self else { return ([], [], KnownHosts(url: URL(fileURLWithPath: "/dev/null"))) }
+            return (self.savedHosts.hosts, self.nearby.hosts, self.knownHosts)
+        }
+    }
+
+    func stopTailnetPresence() {
+        tailnetPresence?.stop()
     }
 
     private func startMetricKitDiagnostics() {
@@ -407,7 +430,7 @@ final class SessionModel {
     // MARK: - Connecting
 
     func connect(useActiveSettings: Bool = false) {
-        guard controller == nil else { return }
+        guard controller == nil, !preflightInProgress else { return }
         pendingRedial?.cancel()
         pendingRedial = nil
         let host = trimmedHost
@@ -418,10 +441,12 @@ final class SessionModel {
         }
         let typed = hostKey.trimmingCharacters(in: .whitespaces)
         var resolvedFingerprint = typed.isEmpty ? (knownHosts.fingerprint(host: host, port: port) ?? "") : typed
+        var savedRecord: SavedHost?
         if !useActiveSettings {
             if let existing = savedHosts.find(
                 fingerprint: resolvedFingerprint.isEmpty ? nil : resolvedFingerprint, host: host, port: port
             ) {
+                savedRecord = existing
                 activeHostID = existing.id
                 activeSettings = existing.settings
                 if resolvedFingerprint.isEmpty, let savedFP = existing.fingerprint, !savedFP.isEmpty {
@@ -431,23 +456,95 @@ final class SessionModel {
                 activeHostID = nil
                 activeSettings = defaultConnectionSettings
             }
-        } else if resolvedFingerprint.isEmpty, let id = activeHostID,
-                  let savedFP = savedHosts.hosts.first(where: { $0.id == id })?.fingerprint,
-                  !savedFP.isEmpty {
-            resolvedFingerprint = savedFP
+        } else {
+            if let id = activeHostID {
+                savedRecord = savedHosts.hosts.first(where: { $0.id == id })
+            }
+            if savedRecord == nil {
+                savedRecord = savedHosts.find(
+                    fingerprint: resolvedFingerprint.isEmpty ? nil : resolvedFingerprint, host: host, port: port
+                )
+            }
+            if resolvedFingerprint.isEmpty, let savedFP = savedRecord?.fingerprint, !savedFP.isEmpty {
+                resolvedFingerprint = savedFP
+            }
         }
         let fingerprint = resolvedFingerprint
         let sessionSettings = activeSettings
         trustingOnFirstUse = fingerprint.isEmpty
-        dialHost = host
-        dialPort = port
-        dialPin = fingerprint
         sessionName = displayName
         remember(port == 4433 ? host : "\(host):\(port)")
         save()
         notice = nil
         if phase == .idle { phase = .connecting }
-        note(trustingOnFirstUse ? "connecting to a new host (trust on first use)…" : "connecting…")
+
+        let matchedNearby: NearbyHost? = nearby.hosts.first { nb in
+            if HostEndpoint.normalizeHost(nb.host) == HostEndpoint.normalizeHost(host) && nb.port == port {
+                return true
+            }
+            if let savedRecord, savedRecord.matchesAddress(host: nb.host, port: nb.port) {
+                return true
+            }
+            if !fingerprint.isEmpty,
+               let nbFP = SavedHost.normalizeFingerprint(knownHosts.fingerprint(host: nb.host, port: nb.port)),
+               nbFP == QUICIdentity.normalize(fingerprint) {
+                return true
+            }
+            return false
+        }
+        let verifiedTailnet = savedRecord.flatMap { tailnetPresence?.reachableEndpoints[$0.id] }
+        let candidates = HostDialPlan.candidates(
+            requested: HostEndpoint(host: host, port: port),
+            savedHost: savedRecord,
+            nearbyHost: matchedNearby,
+            verifiedTailnet: verifiedTailnet
+        )
+
+        dialTicket &+= 1
+        let ticket = dialTicket
+        if candidates.count > 1 && !fingerprint.isEmpty {
+            preflightInProgress = true
+            HostDialPlan.selectBestCandidate(
+                candidates: candidates,
+                pinnedFingerprint: fingerprint,
+                fallbackAttempt: currentReconnectAttempt,
+                probe: EndpointProber.live(identity: identity)
+            ) { [weak self] outcome in
+                guard let self, self.dialTicket == ticket else { return }
+                self.preflightInProgress = false
+                switch outcome {
+                case let .selected(winner):
+                    self.beginSessionDial(candidate: winner, fingerprint: fingerprint, sessionSettings: sessionSettings)
+                case let .hostKeyMismatch(ep, expected, presented):
+                    self.dialHost = ep.host
+                    self.dialPort = ep.port
+                    self.dialPin = fingerprint
+                    self.handleHostKeyChanged(expected: expected, presented: presented ?? "")
+                }
+            }
+        } else {
+            let candidate = HostDialPlan.candidate(forAttempt: currentReconnectAttempt, in: candidates)
+                ?? HostDialPlan.Candidate(endpoint: HostEndpoint(host: host, port: port))
+            beginSessionDial(candidate: candidate, fingerprint: fingerprint, sessionSettings: sessionSettings)
+        }
+    }
+
+    private func beginSessionDial(
+        candidate: HostDialPlan.Candidate,
+        fingerprint: String,
+        sessionSettings: ConnectionSettings
+    ) {
+        guard controller == nil else { return }
+        let host = candidate.endpoint.host
+        let port = candidate.endpoint.port
+        dialHost = host
+        dialPort = port
+        dialPin = fingerprint
+        isConnectedViaTailscale = candidate.endpoint.isTailscale
+        pendingAdvertisedEndpoints.removeAll()
+        note(trustingOnFirstUse
+            ? "connecting to a new host (trust on first use)…"
+            : "connecting to \(candidate.endpoint.displayAddress)…")
 
         let screen = windowScene?.screen
         let colorPref = ColorPreference(rawValue: sessionSettings.colorPreference) ?? .automatic
@@ -459,6 +556,7 @@ final class SessionModel {
         let audioBitrate = AudioBitratePreset(rawValue: sessionSettings.audioBitratePreset) ?? .balanced
         let audioFrameDuration = AudioFrameDuration(rawValue: sessionSettings.audioFrameDuration) ?? .ms10
         let controller = ViewerController(host: host, port: port, fingerprint: fingerprint, identity: identity,
+                                          boundInterfaceIndex: candidate.boundInterfaceIndex,
                                           videoDecoders: .glassAct(av1: sessionSettings.videoAV1,
                                                                    gsc4: sessionSettings.videoGSC4),
                                           deviceName: Self.deviceName,
@@ -498,6 +596,10 @@ final class SessionModel {
         controller.onUnlockState = { [weak self, weak controller] state in
             guard let self, let controller, self.controller === controller else { return }
             self.handleUnlockState(state)
+        }
+        controller.onHostEndpoints = { [weak self, weak controller] endpoints in
+            guard let self, let controller, self.controller === controller else { return }
+            self.handleHostEndpoints(endpoints)
         }
         controller.onGeometryChanged = { [weak self, weak controller] _, _ in
             guard let self, let controller, self.controller === controller,
@@ -591,8 +693,11 @@ final class SessionModel {
             self.grid = grid
             self.gridGeneration += 1
             self.phase = .inSession
+            self.stopTailnetPresence()
+            self.currentReconnectAttempt = 1
             self.connectHint = nil
             self.holdsAwake = true
+            self.isConnectedViaTailscale = HostEndpoint(host: self.dialHost, port: self.dialPort).isTailscale
             let matchedNearby = self.nearby.hosts.first {
                 HostEndpoint.normalizeHost($0.host) == HostEndpoint.normalizeHost(self.dialHost) && $0.port == self.dialPort
             }
@@ -619,6 +724,15 @@ final class SessionModel {
                 self.activeHostID = saved.id
                 self.sessionName = saved.name
             }
+            if !self.pendingAdvertisedEndpoints.isEmpty {
+                _ = self.savedHosts.recordAdvertisedEndpoints(
+                    fingerprint: fp,
+                    activeHost: self.dialHost,
+                    activePort: self.dialPort,
+                    advertised: self.pendingAdvertisedEndpoints
+                )
+            }
+            self.startSessionPathMonitorIfNeeded(for: controller, hostFingerprint: fp)
             self.scheduleThumbnailCapture()
             self.refreshSavedUnlockPassword()
             SessionLog.shared.write("presenting", "canvas=\(grid.width)x\(grid.height)")
@@ -631,6 +745,19 @@ final class SessionModel {
         throughputTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self, let controller = self.controller else { return }
+                if let mon = self.sessionPathMonitor, mon.isMonitoring {
+                    let fp = controller.observedHostFingerprint ?? (self.dialPin.isEmpty ? nil : self.dialPin)
+                    let saved = self.savedHosts.find(fingerprint: fp, host: self.dialHost, port: self.dialPort)
+                    let matched = self.nearby.hosts.first { nb in
+                        if let saved, saved.matchesAddress(host: nb.host, port: nb.port) { return true }
+                        if let fp = SavedHost.normalizeFingerprint(fp),
+                           let nbFP = SavedHost.normalizeFingerprint(self.knownHosts.fingerprint(host: nb.host, port: nb.port)) {
+                            return nbFP == fp
+                        }
+                        return false
+                    }
+                    mon.noteMatchedNearbyHost(matched)
+                }
                 controller.bandwidthSummary { [weak self] line in self?.throughput = line }
             }
         }
@@ -938,6 +1065,13 @@ final class SessionModel {
         thumbnailTimer?.invalidate(); thumbnailTimer = nil
         if grid != nil { captureActiveHostThumbnail() }
         pendingRedial?.cancel(); pendingRedial = nil
+        dialTicket &+= 1
+        preflightInProgress = false
+        currentReconnectAttempt = 1
+        pendingAdvertisedEndpoints.removeAll()
+        sessionPathMonitor?.stop()
+        sessionPathMonitor = nil
+        isConnectedViaTailscale = false
         stopPolling()
         throughputTimer?.invalidate(); throughputTimer = nil
         controller?.stop()
@@ -963,6 +1097,79 @@ final class SessionModel {
         requestedGeometry = nil
         phase = .idle
         holdsAwake = false
+        startTailnetPresence()
+    }
+
+    private func handleHostEndpoints(_ endpoints: [WireHostEndpoint]) {
+        pendingAdvertisedEndpoints = endpoints
+        let fp = controller?.observedHostFingerprint ?? (dialPin.isEmpty ? nil : dialPin)
+        _ = savedHosts.recordAdvertisedEndpoints(
+            fingerprint: fp,
+            activeHost: dialHost,
+            activePort: dialPort,
+            advertised: endpoints
+        )
+        sessionPathMonitor?.noteAdvertisedEndpoints(endpoints)
+    }
+
+    private func startSessionPathMonitorIfNeeded(for controller: ViewerController, hostFingerprint: String?) {
+        sessionPathMonitor?.stop()
+        sessionPathMonitor = nil
+        let activeEP = HostEndpoint(host: dialHost, port: dialPort)
+        guard activeEP.isTailscale,
+              let fp = SavedHost.normalizeFingerprint(hostFingerprint),
+              fp.count == 64 else { return }
+        let saved = savedHosts.find(fingerprint: fp, host: dialHost, port: dialPort)
+        let monitor = SessionPathMonitor(
+            activeEndpoint: activeEP,
+            hostFingerprint: fp,
+            initialKnownAddresses: saved?.knownAddresses ?? [],
+            probe: EndpointProber.live(identity: identity),
+            currentRTTProvider: { [weak controller] in
+                guard let rtt = controller?.transportRTT else { return nil }
+                return rtt.minUS > 0 ? rtt.minUS : rtt.smoothedUS
+            },
+            migrateTransport: { [weak self, weak controller] endpoint, ifIndex, done in
+                guard let self, let controller, self.controller === controller else {
+                    done(false)
+                    return
+                }
+                controller.migratePath(toHost: endpoint.host, port: endpoint.port, boundInterfaceIndex: ifIndex) { ok in
+                    MainActor.assumeIsolated { done(ok) }
+                }
+            },
+            onCutover: { [weak self, weak controller] newEndpoint, probeRTTUS in
+                guard let self, let controller, self.controller === controller else { return }
+                self.dialHost = newEndpoint.host
+                self.dialPort = newEndpoint.port
+                self.host = newEndpoint.host
+                self.port = String(newEndpoint.port)
+                self.isConnectedViaTailscale = false
+                try? self.knownHosts.remember(host: newEndpoint.host, port: newEndpoint.port, fingerprint: fp)
+                _ = self.savedHosts.recordAdvertisedEndpoints(
+                    fingerprint: fp,
+                    activeHost: newEndpoint.host,
+                    activePort: newEndpoint.port,
+                    advertised: [WireHostEndpoint(kind: HostEndpointKind.lan, port: newEndpoint.port, host: newEndpoint.host)]
+                )
+                let msText = probeRTTUS.map { String(format: "%.1f ms", Double($0) / 1000.0) } ?? "direct"
+                self.note("switched from Tailscale to direct LAN (\(newEndpoint.displayAddress), \(msText))")
+                SessionLog.shared.write("path_cutover", "to=\(newEndpoint.normalizedKey) rtt_us=\(probeRTTUS.map(String.init) ?? "-")")
+            }
+        )
+        if !pendingAdvertisedEndpoints.isEmpty {
+            monitor.noteAdvertisedEndpoints(pendingAdvertisedEndpoints)
+        }
+        let matchedNearby = nearby.hosts.first { nb in
+            if let saved, saved.matchesAddress(host: nb.host, port: nb.port) { return true }
+            if let nbFP = SavedHost.normalizeFingerprint(knownHosts.fingerprint(host: nb.host, port: nb.port)) {
+                return nbFP == fp
+            }
+            return false
+        }
+        monitor.noteMatchedNearbyHost(matchedNearby)
+        sessionPathMonitor = monitor
+        monitor.start()
     }
 
     /// The window went away (closed in the app switcher): so does its session.
@@ -996,6 +1203,8 @@ final class SessionModel {
         let presentedKey = failed.observedHostFingerprint
         let reason = failed.lastFailureReason
         stopPolling()
+        sessionPathMonitor?.stop()
+        sessionPathMonitor = nil
         throughputTimer?.invalidate(); throughputTimer = nil
         failed.stop()
         controller = nil
@@ -1034,6 +1243,7 @@ final class SessionModel {
             return
         }
         SessionLog.shared.write("reconnect", "attempt=\(attempt) of=\(ReconnectPolicy.maxAttempts)")
+        currentReconnectAttempt = attempt
         grid = nil
         if code == nil, wasInSession || phase != .connecting {
             phase = .reconnecting(attempt: attempt)
@@ -1041,7 +1251,7 @@ final class SessionModel {
             connectHint = "If this is your first time connecting, “\(sessionName)” may be asking its user to allow this iPad."
         }
         let redial = DispatchWorkItem { [weak self] in
-            MainActor.assumeIsolated { self?.connect() }
+            MainActor.assumeIsolated { self?.connect(useActiveSettings: true) }
         }
         pendingRedial = redial
         DispatchQueue.main.asyncAfter(deadline: .now() + ReconnectPolicy.delaySeconds, execute: redial)

@@ -273,6 +273,16 @@ private struct SavedMacCard: View {
                                 .padding(.horizontal, 8)
                                 .padding(.vertical, 4)
                                 .background(.black.opacity(0.48), in: Capsule())
+                            } else if item.isOnTailnet {
+                                HStack(spacing: 4) {
+                                    Circle().fill(Color.cyan).frame(width: 7, height: 7)
+                                    Text("Tailscale")
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(.white)
+                                }
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4)
+                                .background(.black.opacity(0.52), in: Capsule())
                             }
                         }
                         Spacer()
@@ -316,7 +326,11 @@ private struct SavedMacCard: View {
         .task(id: "\(item.id.uuidString)-\(store.thumbnailRevision)") {
             thumbnail = store.thumbnailData(for: item.id).flatMap(UIImage.init(data:))
         }
-        .accessibilityLabel("Connect to \(item.displayName)")
+        .accessibilityLabel(
+            item.isNearby
+                ? "Connect to \(item.displayName), nearby"
+                : (item.isOnTailnet ? "Connect to \(item.displayName), reachable via Tailscale" : "Connect to \(item.displayName)")
+        )
     }
 }
 

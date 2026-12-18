@@ -421,16 +421,46 @@ struct UDPAddress: Sendable {
     }
 
     /// Updates `self` only when `raw` differs, avoiding a 128-byte copy on steady-state packets.
+    /// Returns `true` when the peer's address or port changed.
+    @discardableResult
     @inline(__always)
-    mutating func updateIfDifferent(from raw: UnsafePointer<sockaddr_storage>, length newLen: socklen_t) {
+    mutating func updateIfDifferent(from raw: UnsafePointer<sockaddr_storage>, length newLen: socklen_t) -> Bool {
         if self.length == newLen {
             let same = withUnsafePointer(to: &self.storage) { cur in
                 memcmp(cur, raw, Int(newLen)) == 0
             }
-            if same { return }
+            if same { return false }
         }
         self.storage = raw.pointee
         self.length = newLen
+        return true
+    }
+
+    /// Allocation-free IP comparison across `AF_INET` and `AF_INET6` (ignoring port).
+    @inline(__always)
+    static func hasSameIP(_ a: UnsafePointer<sockaddr_storage>, _ b: UnsafePointer<sockaddr_storage>) -> Bool {
+        let famA = Int32(a.pointee.ss_family)
+        let famB = Int32(b.pointee.ss_family)
+        guard famA == famB else { return false }
+        if famA == AF_INET {
+            return UnsafeRawPointer(a).withMemoryRebound(to: sockaddr_in.self, capacity: 1) { sinA in
+                UnsafeRawPointer(b).withMemoryRebound(to: sockaddr_in.self, capacity: 1) { sinB in
+                    sinA.pointee.sin_addr.s_addr == sinB.pointee.sin_addr.s_addr
+                }
+            }
+        }
+        if famA == AF_INET6 {
+            return UnsafeRawPointer(a).withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { sin6A in
+                UnsafeRawPointer(b).withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { sin6B in
+                    withUnsafePointer(to: sin6A.pointee.sin6_addr) { addrA in
+                        withUnsafePointer(to: sin6B.pointee.sin6_addr) { addrB in
+                            memcmp(addrA, addrB, MemoryLayout<in6_addr>.size) == 0
+                        }
+                    }
+                }
+            }
+        }
+        return false
     }
 
     static func parseLiteral(host: String, port: UInt16) -> UDPAddress? {
@@ -606,13 +636,41 @@ final class UDPSocket: @unchecked Sendable {
         return UDPSocket(fd: fd, boundPort: UInt16(bigEndian: actual.sin6_port), connected: false, queue: queue)
     }
 
-    /// Client UDP socket bound to an ephemeral port and associated with `address`.
-    static func dial(to address: UDPAddress, queue: DispatchQueue) throws -> UDPSocket {
-        let fd = Darwin.socket(Int32(address.family), SOCK_DGRAM, IPPROTO_UDP)
+    /// Client UDP socket bound to an ephemeral port (optionally pinned to `boundInterfaceIndex`
+    /// via `IP_BOUND_IF` / `IPV6_BOUND_IF` to bypass `utun*` default routes) and associated with `address`.
+    static func dial(
+        to address: UDPAddress,
+        boundInterfaceIndex: UInt32 = 0,
+        queue: DispatchQueue
+    ) throws -> UDPSocket {
+        let family = Int32(address.family)
+        let fd = Darwin.socket(family, SOCK_DGRAM, IPPROTO_UDP)
         guard fd >= 0 else {
             throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
         }
         configureCommon(fd)
+        if boundInterfaceIndex > 0 {
+            var ifIndex = boundInterfaceIndex
+            let bindRC: Int32
+            if family == AF_INET {
+                bindRC = setsockopt(
+                    fd, IPPROTO_IP, IP_BOUND_IF,
+                    &ifIndex, socklen_t(MemoryLayout<UInt32>.size)
+                )
+            } else if family == AF_INET6 {
+                bindRC = setsockopt(
+                    fd, IPPROTO_IPV6, IPV6_BOUND_IF,
+                    &ifIndex, socklen_t(MemoryLayout<UInt32>.size)
+                )
+            } else {
+                bindRC = 0
+            }
+            if bindRC != 0 {
+                let err = errno
+                Darwin.close(fd)
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(err))
+            }
+        }
         var copy = address.storage
         let rc = withUnsafePointer(to: &copy) { ptr in
             ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
@@ -1090,6 +1148,25 @@ final class RustQUICConnection: @unchecked Sendable {
         gq_set_dg_max_wait_us(raw, us)
     }
 
+    /// Rebinds outbound transmission to a new UDP socket and peer address for live 1-RTT
+    /// connection migration (e.g. Tailnet `utun*` -> physical LAN NIC).
+    func rebindSocket(_ newSocket: UDPSocket, peerAddress newPeer: UDPAddress) {
+        self.socket = newSocket
+        self.peerAddress = newPeer
+    }
+
+    /// Queues an immediate full-MTU (`1,200 B`) 1-RTT `PING + PADDING` packet and resets
+    /// RTT estimators for the newly migrated path.
+    func sendMTUPing() {
+        guard let raw else { return }
+        gq_send_mtu_ping(raw)
+    }
+
+    func notePathMigration() {
+        guard let raw else { return }
+        gq_note_path_migration(raw)
+    }
+
     // MARK: - Packet I/O & timers
 
     @discardableResult
@@ -1111,6 +1188,34 @@ final class RustQUICConnection: @unchecked Sendable {
         guard let raw else { return false }
         let accepted = gq_recv(raw, nowUS, bytes, count)
         if accepted {
+            if !notifiedEstablished || !notifiedConfirmed || gq_is_closed(raw) {
+                batchDirty = false
+                stepAfterInput(nowUS: nowUS)
+            } else {
+                batchDirty = true
+            }
+        }
+        return accepted
+    }
+
+    /// Server-side packet ingest: updates `peerAddress` strictly AFTER `gq_recv` authenticates
+    /// the packet (preventing off-path address hijacking) and BEFORE `stepAfterInput` /
+    /// `finishReceiveBatch` transmits any reply, resetting RTT estimators if the peer's IP migrated.
+    @discardableResult
+    func receiveServerPacket(
+        _ bytes: UnsafeMutablePointer<UInt8>, count: Int,
+        from: UnsafePointer<sockaddr_storage>, fromLen: socklen_t,
+        nowUS: UInt64
+    ) -> Bool {
+        guard let raw else { return false }
+        let accepted = gq_recv(raw, nowUS, bytes, count)
+        if accepted {
+            let ipChanged = withUnsafePointer(to: &peerAddress.storage) { cur in
+                !UDPAddress.hasSameIP(cur, from)
+            }
+            if peerAddress.updateIfDifferent(from: from, length: fromLen), ipChanged {
+                gq_note_path_migration(raw)
+            }
             if !notifiedEstablished || !notifiedConfirmed || gq_is_closed(raw) {
                 batchDirty = false
                 stepAfterInput(nowUS: nowUS)

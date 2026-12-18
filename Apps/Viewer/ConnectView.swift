@@ -429,6 +429,22 @@ private struct SavedHostCard: View {
                         .padding(.horizontal, 8)
                         .padding(.vertical, 4)
                         .background(.black.opacity(0.48), in: Capsule())
+                        .accessibilityElement(children: .ignore)
+                        .accessibilityLabel("Nearby on local network")
+                    } else if item.isOnTailnet {
+                        HStack(spacing: 5) {
+                            Circle()
+                                .fill(Color.cyan)
+                                .frame(width: 7, height: 7)
+                            Text("Tailscale")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.white)
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(.black.opacity(0.52), in: Capsule())
+                        .accessibilityElement(children: .ignore)
+                        .accessibilityLabel("Reachable via Tailscale")
                     }
                 }
                 Spacer()
@@ -571,7 +587,8 @@ private struct SavedHostCard: View {
         case .surround71:
             item.host.hostSupportsSurround71 == false ? "7.1 (host offered stereo)" : "7.1"
         }
-        var lines = ["\(item.displayName) — \(item.effectiveEndpoint.displayAddress)"]
+        let presenceNote = item.isNearby ? " (Nearby)" : (item.isOnTailnet ? " (Tailscale)" : "")
+        var lines = ["\(item.displayName) — \(item.effectiveEndpoint.displayAddress)\(presenceNote)"]
         if item.host.knownAddresses.count > 1 {
             let others = item.host.knownAddresses
                 .filter { $0.normalizedKey != item.effectiveEndpoint.normalizedKey }

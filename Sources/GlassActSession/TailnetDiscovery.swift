@@ -1,0 +1,785 @@
+import Dispatch
+public import Foundation
+public import GlassActTransport
+public import GlassActWire
+import Network
+public import Observation
+public import Security
+
+/// Asynchronous 1-RTT `glassact-signin` `.query` probe signature, injectable for deterministic tests.
+public typealias EndpointProbeFn = @Sendable (
+    _ endpoint: HostEndpoint,
+    _ pinnedFingerprint: String,
+    _ boundInterfaceIndex: UInt32,
+    _ timeout: Double,
+    _ completion: @escaping @Sendable (SignInClient.Outcome) -> Void
+) -> Void
+
+/// Production 1-RTT full-MTU (`1,200 B`) endpoint prober backed by `SignInClient` (`RustQUICConnection`).
+public enum EndpointProber {
+    public static func live(identity: SecIdentity?) -> EndpointProbeFn {
+        let box = UnsafeSendable(identity)
+        let probeQueue = DispatchQueue(label: "glassact.viewer.endpointprobe", qos: .userInitiated)
+        return { endpoint, pinnedFingerprint, boundInterfaceIndex, timeout, completion in
+            SignInClient.send(
+                SignInRequest(op: .query),
+                host: endpoint.host,
+                port: endpoint.port,
+                pinnedFingerprint: pinnedFingerprint,
+                identity: box.value,
+                queue: probeQueue,
+                timeout: timeout,
+                boundInterfaceIndex: boundInterfaceIndex,
+                padToFullMTU: true,
+                completion: completion
+            )
+        }
+    }
+}
+
+// MARK: - Launcher 1-RTT Tailnet Presence Monitor
+
+/// Launcher-scoped background monitor that silently probes saved Hosts' Tailscale endpoints
+/// in 1 RTT (`SignInClient(.query, padToFullMTU: true)`) while the Connect window / screen is
+/// visible, and stops completely during active sessions (`0` idle session timers, `INV-10`).
+@MainActor @Observable
+public final class TailnetPresenceMonitor {
+    public static let defaultRefreshInterval: TimeInterval = 20.0
+    public static let defaultProbeTimeout: TimeInterval = 2.5
+    public static let maxConcurrentProbes = 4
+
+    /// Map of `SavedHost.id` -> verified reachable Tailscale `HostEndpoint`.
+    public private(set) var reachableEndpoints: [UUID: HostEndpoint] = [:]
+    /// True when this device currently has an active Tailscale `utun*` interface.
+    public private(set) var hasLocalTailscale = false
+
+    @ObservationIgnored private let probe: EndpointProbeFn
+    @ObservationIgnored private let interfacesProvider: @Sendable () -> [NetworkEndpoints.InterfaceAddress]
+    @ObservationIgnored private let refreshInterval: TimeInterval
+    @ObservationIgnored private let probeTimeout: TimeInterval
+    @ObservationIgnored private let monitorQueue = DispatchQueue(label: "glassact.viewer.tailnet.path", qos: .utility)
+
+    @ObservationIgnored private var pathMonitor: NWPathMonitor?
+    @ObservationIgnored private var refreshTimer: Timer?
+    @ObservationIgnored private var isRunning = false
+    @ObservationIgnored private var generation: UInt64 = 0
+    @ObservationIgnored private var inFlightHostIDs: Set<UUID> = []
+    @ObservationIgnored private var dataSource: (() -> (saved: [SavedHost], nearby: [NearbyHost], knownHosts: KnownHosts))?
+
+    public init(
+        probe: @escaping EndpointProbeFn,
+        interfacesProvider: @escaping @Sendable () -> [NetworkEndpoints.InterfaceAddress] = {
+            NetworkEndpoints.currentInterfaceAddresses()
+        },
+        refreshInterval: TimeInterval = TailnetPresenceMonitor.defaultRefreshInterval,
+        probeTimeout: TimeInterval = TailnetPresenceMonitor.defaultProbeTimeout
+    ) {
+        self.probe = probe
+        self.interfacesProvider = interfacesProvider
+        self.refreshInterval = refreshInterval
+        self.probeTimeout = probeTimeout
+        self.hasLocalTailscale = NetworkEndpoints.hasActiveTailscaleInterface(in: interfacesProvider())
+    }
+
+    /// Starts observing network changes and refreshing Tailnet presence while the launcher is visible.
+    public func start(
+        source: @escaping @MainActor () -> (saved: [SavedHost], nearby: [NearbyHost], knownHosts: KnownHosts)
+    ) {
+        self.dataSource = source
+        guard !isRunning else {
+            refreshFromSource()
+            return
+        }
+        isRunning = true
+        generation &+= 1
+        let activeGen = generation
+
+        let monitor = NWPathMonitor()
+        monitor.pathUpdateHandler = { [weak self] _ in
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard let self, self.isRunning, self.generation == activeGen else { return }
+                    self.refreshFromSource()
+                }
+            }
+        }
+        pathMonitor = monitor
+        monitor.start(queue: monitorQueue)
+
+        if refreshInterval > 0 {
+            let timer = Timer(timeInterval: refreshInterval, repeats: true) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self, self.isRunning, self.generation == activeGen else { return }
+                    self.refreshFromSource()
+                }
+            }
+            RunLoop.main.add(timer, forMode: .common)
+            refreshTimer = timer
+        }
+
+        refreshFromSource()
+    }
+
+    /// Stops all timers and path observers immediately (e.g. once a full-screen session starts).
+    public func stop() {
+        guard isRunning else { return }
+        isRunning = false
+        generation &+= 1
+        inFlightHostIDs.removeAll()
+        refreshTimer?.invalidate()
+        refreshTimer = nil
+        pathMonitor?.cancel()
+        pathMonitor = nil
+    }
+
+    public func refreshFromSource() {
+        guard let dataSource else { return }
+        let snap = dataSource()
+        refreshNow(savedHosts: snap.saved, nearby: snap.nearby, knownHosts: snap.knownHosts)
+    }
+
+    /// Runs one immediate presence sweep over `savedHosts` (callable directly in unit tests).
+    public func refreshNow(
+        savedHosts: [SavedHost],
+        nearby: [NearbyHost],
+        knownHosts: KnownHosts
+    ) {
+        let interfaces = interfacesProvider()
+        let tailscaleUp = NetworkEndpoints.hasActiveTailscaleInterface(in: interfaces)
+        if hasLocalTailscale != tailscaleUp {
+            hasLocalTailscale = tailscaleUp
+        }
+
+        let validIDs = Set(savedHosts.map(\.id))
+        for existingID in Array(reachableEndpoints.keys) where !validIDs.contains(existingID) {
+            reachableEndpoints.removeValue(forKey: existingID)
+        }
+
+        // Determine which saved hosts are already visible on local Bonjour so we never probe them over Tailnet.
+        let resolved = SavedHostsLedger(hosts: savedHosts).resolveDisplayList(
+            nearby: nearby,
+            nearbyAccess: .allowed,
+            knownFingerprint: { knownHosts.fingerprint(host: $0, port: $1) }
+        )
+
+        let currentGen = generation
+        var launched = inFlightHostIDs.count
+
+        for entry in resolved.saved {
+            let saved = entry.host
+            if entry.isNearby {
+                reachableEndpoints.removeValue(forKey: saved.id)
+                continue
+            }
+            guard !inFlightHostIDs.contains(saved.id) else { continue }
+
+            let candidates = saved.knownAddresses.filter { ep in
+                guard ep.isTailscale else { return false }
+                if ep.normalizedHost.hasSuffix(".ts.net") { return true }
+                return tailscaleUp
+            }
+            guard !candidates.isEmpty else {
+                reachableEndpoints.removeValue(forKey: saved.id)
+                continue
+            }
+
+            let pin = Self.pinnedFingerprint(for: saved, knownHosts: knownHosts)
+            guard !pin.isEmpty else {
+                reachableEndpoints.removeValue(forKey: saved.id)
+                continue
+            }
+
+            guard launched < Self.maxConcurrentProbes else { continue }
+            launched += 1
+            inFlightHostIDs.insert(saved.id)
+            probeCandidatesSequentially(
+                hostID: saved.id,
+                candidates: candidates,
+                index: 0,
+                pin: pin,
+                generation: currentGen
+            )
+        }
+    }
+
+    private static func pinnedFingerprint(for saved: SavedHost, knownHosts: KnownHosts) -> String {
+        if let fp = saved.fingerprint, !fp.isEmpty { return fp }
+        if let fp = SavedHost.normalizeFingerprint(saved.pinnedKey) { return fp }
+        for ep in saved.knownAddresses {
+            if let fp = SavedHost.normalizeFingerprint(knownHosts.fingerprint(host: ep.host, port: ep.port)) {
+                return fp
+            }
+        }
+        return ""
+    }
+
+    private func probeCandidatesSequentially(
+        hostID: UUID,
+        candidates: [HostEndpoint],
+        index: Int,
+        pin: String,
+        generation expectedGen: UInt64
+    ) {
+        guard index < candidates.count else {
+            inFlightHostIDs.remove(hostID)
+            if expectedGen == generation {
+                reachableEndpoints.removeValue(forKey: hostID)
+            }
+            return
+        }
+        let ep = candidates[index]
+        let timeout = probeTimeout
+        probe(ep, pin, 0, timeout) { [weak self] outcome in
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard let self, self.generation == expectedGen else { return }
+                    let ok = outcome.response != nil
+                        && !outcome.hostKeyMismatch
+                        && outcome.hostFingerprint == pin
+                    if ok {
+                        self.inFlightHostIDs.remove(hostID)
+                        if self.reachableEndpoints[hostID] != ep {
+                            self.reachableEndpoints[hostID] = ep
+                        }
+                    } else {
+                        self.probeCandidatesSequentially(
+                            hostID: hostID,
+                            candidates: candidates,
+                            index: index + 1,
+                            pin: pin,
+                            generation: expectedGen
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+// MARK: - Multi-Endpoint Dial Failover & 150 ms LAN-Head-Start Race
+
+/// Pure candidate planner and preflight racer for connecting and reconnecting across
+/// physical LAN (`IP_BOUND_IF`) and Tailscale (`utun*`) endpoints.
+public enum HostDialPlan {
+    public struct Candidate: Equatable, Hashable, Sendable {
+        public var endpoint: HostEndpoint
+        /// Non-zero physical NIC index (`IP_BOUND_IF` / `IPV6_BOUND_IF`) for direct LAN; `0` for Tailscale/WAN.
+        public var boundInterfaceIndex: UInt32
+        public var isTailscale: Bool
+
+        public init(endpoint: HostEndpoint, boundInterfaceIndex: UInt32 = 0, isTailscale: Bool = false) {
+            self.endpoint = endpoint
+            self.boundInterfaceIndex = boundInterfaceIndex
+            self.isTailscale = isTailscale
+        }
+    }
+
+    public enum SelectOutcome: Equatable, Sendable {
+        case selected(Candidate)
+        case hostKeyMismatch(endpoint: HostEndpoint, expected: String, presented: String?)
+    }
+
+    /// Builds an ordered, deduplicated list of dial candidates for `requested` (and its `savedHost`
+    /// fallback addresses, if any). Direct-LAN candidates receive the matching local physical NIC's
+    /// `boundInterfaceIndex` so probes and dials bypass `utun*` VPN / Tailscale default routes.
+    public static func candidates(
+        requested: HostEndpoint,
+        savedHost: SavedHost?,
+        nearbyHost: NearbyHost?,
+        verifiedTailnet: HostEndpoint? = nil,
+        physicalInterfaces: [NetworkEndpoints.PhysicalLANInterface] = NetworkEndpoints.activePhysicalLANInterfaces(),
+        hasLocalTailscale: Bool = NetworkEndpoints.hasActiveTailscaleInterface()
+    ) -> [Candidate] {
+        var out: [Candidate] = []
+        var seen = Set<String>()
+
+        func makeCandidate(_ ep: HostEndpoint) -> Candidate {
+            let tailscale = ep.isTailscale
+            let ifIndex: UInt32 = (!tailscale && ep.isDirectLAN)
+                ? NetworkEndpoints.preferredPhysicalInterfaceIndex(forHost: ep.host, in: physicalInterfaces)
+                : 0
+            return Candidate(endpoint: ep, boundInterfaceIndex: ifIndex, isTailscale: tailscale)
+        }
+
+        func append(_ ep: HostEndpoint) {
+            guard !ep.host.isEmpty, ep.port > 0 else { return }
+            if seen.insert(ep.normalizedKey).inserted {
+                out.append(makeCandidate(ep))
+            }
+        }
+
+        let hasPhysicalLAN = !physicalInterfaces.isEmpty
+
+        // 1. Live local Bonjour discovery always wins when present.
+        if let nb = nearbyHost {
+            append(HostEndpoint(host: nb.host, port: nb.port))
+        }
+
+        // 2. If `requested` is a Tailscale address (e.g. last session was remote), still put
+        //    any same-L2-subnet LAN IPv4 from `savedHost` ahead of it so connecting on the
+        //    same LAN prefers Gigabit/Wi-Fi during the 150 ms head-start.
+        if let saved = savedHost, hasPhysicalLAN, requested.isTailscale {
+            for ep in saved.knownAddresses where ep.isDirectLAN && !ep.isLocalBonjour {
+                if let targetV4 = NetworkEndpoints.parseIPv4HostOrder(ep.host),
+                   physicalInterfaces.contains(where: { nic in
+                       nic.ipv4Addresses.contains { ($0.address & $0.netmask) == (targetV4 & $0.netmask) }
+                   }) {
+                    append(ep)
+                }
+            }
+        }
+
+        // 3. The explicitly requested / effective endpoint (unless it's `.local` while we have
+        //    zero physical LAN interfaces up and an off-LAN fallback exists).
+        let skipUnreachableBonjourFirst = requested.isLocalBonjour
+            && nearbyHost == nil
+            && !hasPhysicalLAN
+            && (savedHost?.knownAddresses.contains(where: { !$0.isLocalBonjour }) == true)
+        if !skipUnreachableBonjourFirst {
+            append(requested)
+        }
+
+        if let saved = savedHost {
+            if let verifiedTailnet {
+                append(verifiedTailnet)
+            }
+            if hasPhysicalLAN && nearbyHost != nil {
+                // On LAN: direct LAN literals first, then Tailscale fallbacks.
+                for ep in saved.knownAddresses where ep.isDirectLAN && !ep.isLocalBonjour {
+                    append(ep)
+                }
+                for ep in saved.knownAddresses where ep.isTailscale {
+                    append(ep)
+                }
+            } else if hasLocalTailscale {
+                // Off-LAN (Bonjour absent) with active Tailscale: prioritize Tailscale fallbacks
+                // ahead of unverified private LAN literals, then try LAN literals & `.local`.
+                for ep in saved.knownAddresses where ep.isTailscale {
+                    append(ep)
+                }
+                if hasPhysicalLAN {
+                    for ep in saved.knownAddresses where ep.isDirectLAN && !ep.isLocalBonjour {
+                        append(ep)
+                    }
+                }
+            } else if hasPhysicalLAN {
+                for ep in saved.knownAddresses where ep.isDirectLAN && !ep.isLocalBonjour {
+                    append(ep)
+                }
+                for ep in saved.knownAddresses where ep.isTailscale {
+                    append(ep)
+                }
+            }
+            for ep in saved.knownAddresses {
+                append(ep)
+            }
+        }
+
+        if out.isEmpty {
+            append(requested)
+        }
+        return out
+    }
+
+    /// Picks the fallback candidate for 1-based `attempt` during `ReconnectPolicy` retries,
+    /// rotating across all known endpoints so reconnects never stall on one dead interface.
+    public static func candidate(forAttempt attempt: Int, in candidates: [Candidate]) -> Candidate? {
+        guard !candidates.isEmpty else { return nil }
+        let idx = (max(1, attempt) - 1) % candidates.count
+        return candidates[idx]
+    }
+
+    /// Races multiple candidate endpoints with a 150 ms direct-LAN head-start using 1-RTT
+    /// full-MTU (`1,200 B`) `SignInClient(.query)` probes before opening the session transport.
+    /// Falls back cleanly to `candidates[fallbackIndex]` if the Host is an older pre-`26.12.7`
+    /// build without `glassact-signin` or if all preflight probes time out (§12).
+    public static func selectBestCandidate(
+        candidates: [Candidate],
+        pinnedFingerprint: String,
+        fallbackAttempt: Int = 1,
+        lanHeadStartSeconds: Double = 0.15,
+        probeTimeoutSeconds: Double = 1.4,
+        probe: @escaping EndpointProbeFn,
+        completion: @escaping @MainActor (SelectOutcome) -> Void
+    ) {
+        guard let fallback = candidate(forAttempt: fallbackAttempt, in: candidates) else {
+            return
+        }
+        let pin = QUICIdentity.normalize(pinnedFingerprint)
+        guard candidates.count > 1, !pin.isEmpty else {
+            DispatchQueue.main.async { MainActor.assumeIsolated { completion(.selected(fallback)) } }
+            return
+        }
+
+        let lanCandidates = candidates.filter { !$0.isTailscale }
+        let tailscaleCandidates = candidates.filter(\.isTailscale)
+        let delayTailscale = !lanCandidates.isEmpty && !tailscaleCandidates.isEmpty && lanHeadStartSeconds > 0
+
+        final class RaceState: @unchecked Sendable {
+            let lock = NSLock()
+            var finished = false
+            var remaining: Int
+            var mismatch: (endpoint: HostEndpoint, presented: String?)?
+
+            init(total: Int) {
+                self.remaining = total
+            }
+        }
+
+        let state = RaceState(total: candidates.count)
+
+        @Sendable func launch(_ cand: Candidate) {
+            let alreadyDone = state.lock.withLock { state.finished }
+            if alreadyDone {
+                let finishFallback = state.lock.withLock { () -> Bool in
+                    state.remaining -= 1
+                    return false
+                }
+                _ = finishFallback
+                return
+            }
+            probe(cand.endpoint, pin, cand.boundInterfaceIndex, probeTimeoutSeconds) { outcome in
+                enum Action {
+                    case none
+                    case win(Candidate)
+                    case allFailed((endpoint: HostEndpoint, presented: String?)?)
+                }
+                let action: Action = state.lock.withLock {
+                    guard !state.finished else { return .none }
+                    if outcome.response != nil && !outcome.hostKeyMismatch && outcome.hostFingerprint == pin {
+                        state.finished = true
+                        return .win(cand)
+                    }
+                    if outcome.hostKeyMismatch, state.mismatch == nil {
+                        // Only treat a Tailscale mismatch (or sole mismatch when no candidate answers)
+                        // as terminal after all other candidates finish, because a private LAN IP like
+                        // 192.168.1.10 on a foreign Wi-Fi could belong to a different machine!
+                        if cand.isTailscale {
+                            state.mismatch = (cand.endpoint, outcome.hostFingerprint)
+                        }
+                    }
+                    state.remaining -= 1
+                    if state.remaining <= 0 {
+                        state.finished = true
+                        return .allFailed(state.mismatch)
+                    }
+                    return .none
+                }
+
+                switch action {
+                case .none:
+                    break
+                case let .win(winner):
+                    DispatchQueue.main.async {
+                        MainActor.assumeIsolated { completion(.selected(winner)) }
+                    }
+                case let .allFailed(mismatch):
+                    DispatchQueue.main.async {
+                        MainActor.assumeIsolated {
+                            if let mismatch {
+                                completion(.hostKeyMismatch(
+                                    endpoint: mismatch.endpoint,
+                                    expected: pin,
+                                    presented: mismatch.presented
+                                ))
+                            } else {
+                                completion(.selected(fallback))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        for cand in lanCandidates {
+            launch(cand)
+        }
+        if delayTailscale {
+            DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + lanHeadStartSeconds) {
+                for cand in tailscaleCandidates {
+                    launch(cand)
+                }
+            }
+        } else {
+            for cand in tailscaleCandidates {
+                launch(cand)
+            }
+        }
+    }
+}
+
+// MARK: - Automatic Mid-Session Tailnet -> Direct LAN Cutover
+
+/// Session-scoped path upgrade monitor: active ONLY while a live session runs over a Tailscale
+/// endpoint (`activeEndpoint.isTailscale == true`). Watches local physical NIC changes, live
+/// Bonjour discoveries, and `HOST_ENDPOINTS` (`0x25`); probes candidate LAN endpoints pinned to
+/// physical NICs (`IP_BOUND_IF` + full-MTU `1,200 B` 1-RTT `.query`), and seamlessly migrates
+/// the active QUIC transport once a lower-RTT pinned Host answers on direct LAN (`INV-10`).
+@MainActor
+public final class SessionPathMonitor {
+    /// Maximum probe RTT (`25 ms`) always considered direct LAN even when current tunnel RTT isn't sampled yet.
+    public static let directLANMaxRTTUS: UInt64 = 25_000
+    public static let probeTimeoutSeconds: Double = 1.5
+    public static let pathSettleDelaySeconds: Double = 0.4
+
+    public private(set) var activeEndpoint: HostEndpoint
+    public private(set) var isMonitoring = false
+
+    private let hostFingerprint: String
+    private let probe: EndpointProbeFn
+    private let physicalInterfacesProvider: @Sendable () -> [NetworkEndpoints.PhysicalLANInterface]
+    private let currentRTTProvider: @MainActor () -> UInt64?
+    private let migrateTransport: @MainActor (
+        _ endpoint: HostEndpoint,
+        _ boundInterfaceIndex: UInt32,
+        _ completion: @escaping @MainActor (Bool) -> Void
+    ) -> Void
+    private let onCutover: @MainActor (_ newEndpoint: HostEndpoint, _ probeRTTUS: UInt64?) -> Void
+
+    private let monitorQueue = DispatchQueue(label: "glassact.viewer.sessionpath", qos: .utility)
+    private var pathMonitor: NWPathMonitor?
+    private var settleWork: DispatchWorkItem?
+    private var knownLANEndpoints: [HostEndpoint] = []
+    private var nearbyEndpoint: HostEndpoint?
+    /// `(physicalInterfaceSignature + "|" + endpoint.normalizedKey)` already probed on the current LAN,
+    /// ensuring zero repeated probe polling on a foreign Wi-Fi (`INV-10`).
+    private var probedOnCurrentNetwork: Set<String> = []
+    private var lastNetworkSignature = ""
+    private var probeInFlight = false
+    private var migrationInFlight = false
+    private var generation: UInt64 = 0
+
+    public init(
+        activeEndpoint: HostEndpoint,
+        hostFingerprint: String,
+        initialKnownAddresses: [HostEndpoint] = [],
+        probe: @escaping EndpointProbeFn,
+        physicalInterfacesProvider: @escaping @Sendable () -> [NetworkEndpoints.PhysicalLANInterface] = {
+            NetworkEndpoints.activePhysicalLANInterfaces()
+        },
+        currentRTTProvider: @escaping @MainActor () -> UInt64?,
+        migrateTransport: @escaping @MainActor (
+            _ endpoint: HostEndpoint,
+            _ boundInterfaceIndex: UInt32,
+            _ completion: @escaping @MainActor (Bool) -> Void
+        ) -> Void,
+        onCutover: @escaping @MainActor (_ newEndpoint: HostEndpoint, _ probeRTTUS: UInt64?) -> Void
+    ) {
+        self.activeEndpoint = activeEndpoint
+        self.hostFingerprint = QUICIdentity.normalize(hostFingerprint)
+        self.probe = probe
+        self.physicalInterfacesProvider = physicalInterfacesProvider
+        self.currentRTTProvider = currentRTTProvider
+        self.migrateTransport = migrateTransport
+        self.onCutover = onCutover
+        mergeLANEndpoints(initialKnownAddresses)
+    }
+
+    /// Starts watching for direct-LAN availability if and only if the active session is on Tailscale
+    /// and the Host's 64-hex fingerprint is known (`0` monitors/timers when already on direct LAN).
+    public func start(installSystemPathMonitor: Bool = true) {
+        guard activeEndpoint.isTailscale, hostFingerprint.count == 64, !isMonitoring else { return }
+        isMonitoring = true
+        generation &+= 1
+        let activeGen = generation
+
+        if installSystemPathMonitor {
+            let monitor = NWPathMonitor()
+            monitor.pathUpdateHandler = { [weak self] _ in
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        guard let self, self.isMonitoring, self.generation == activeGen else { return }
+                        self.scheduleEvaluate(after: Self.pathSettleDelaySeconds)
+                    }
+                }
+            }
+            pathMonitor = monitor
+            monitor.start(queue: monitorQueue)
+        }
+
+        scheduleEvaluate(after: 1.0)
+    }
+
+    public func stop() {
+        isMonitoring = false
+        generation &+= 1
+        probeInFlight = false
+        migrationInFlight = false
+        settleWork?.cancel()
+        settleWork = nil
+        pathMonitor?.cancel()
+        pathMonitor = nil
+    }
+
+    /// Feeds newly advertised `HOST_ENDPOINTS` (`0x25`) from the Host and evaluates LAN cutover if needed.
+    public func noteAdvertisedEndpoints(_ advertised: [WireHostEndpoint]) {
+        let converted = advertised
+            .filter { $0.kind != HostEndpointKind.tailscale && $0.port > 0 && ControlMessage.isSafeEndpointHost($0.host) }
+            .map { HostEndpoint(host: $0.host, port: $0.port) }
+        let before = knownLANEndpoints
+        mergeLANEndpoints(converted)
+        if isMonitoring, knownLANEndpoints != before {
+            evaluateNow()
+        }
+    }
+
+    /// Feeds a live Bonjour discovery matching this Host and evaluates LAN cutover immediately.
+    public func noteMatchedNearbyHost(_ nearby: NearbyHost?) {
+        let next = nearby.map { HostEndpoint(host: $0.host, port: $0.port) }
+        guard next != nearbyEndpoint else { return }
+        nearbyEndpoint = next
+        if isMonitoring, next != nil {
+            evaluateNow()
+        }
+    }
+
+    private func mergeLANEndpoints(_ list: [HostEndpoint]) {
+        var seen = Set(knownLANEndpoints.map(\.normalizedKey))
+        for ep in list where ep.isDirectLAN && !ep.isTailscale && ep.port > 0 {
+            if seen.insert(ep.normalizedKey).inserted {
+                knownLANEndpoints.append(ep)
+            }
+        }
+    }
+
+    private func scheduleEvaluate(after delay: Double) {
+        settleWork?.cancel()
+        let activeGen = generation
+        let work = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, self.isMonitoring, self.generation == activeGen else { return }
+                self.evaluateNow()
+            }
+        }
+        settleWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    /// Evaluates physical NICs and probes unvisited direct-LAN candidates once per network signature.
+    public func evaluateNow() {
+        guard isMonitoring, activeEndpoint.isTailscale, !probeInFlight, !migrationInFlight else { return }
+        let physical = physicalInterfacesProvider()
+        guard !physical.isEmpty else { return }
+
+        let sig = Self.networkSignature(for: physical)
+        if sig != lastNetworkSignature {
+            lastNetworkSignature = sig
+            probedOnCurrentNetwork.removeAll()
+        }
+
+        // Order candidates: live Bonjour match, same-L2-subnet LAN IPv4s, other LAN IPv4/IPv6s, `.local`.
+        var ordered: [(endpoint: HostEndpoint, ifIndex: UInt32)] = []
+        var seen = Set<String>()
+
+        func consider(_ ep: HostEndpoint) {
+            guard ep.isDirectLAN, !ep.isTailscale else { return }
+            let ifIdx = NetworkEndpoints.preferredPhysicalInterfaceIndex(forHost: ep.host, in: physical)
+            // Strict requirement: must bind to a real physical NIC (`ifIdx > 0`) so a probe can
+            // NEVER route through a Tailscale `utun*` subnet router and masquerade as direct LAN.
+            guard ifIdx > 0 else { return }
+            let probeKey = "\(sig)|\(ep.normalizedKey)"
+            guard !probedOnCurrentNetwork.contains(probeKey) else { return }
+            if seen.insert(ep.normalizedKey).inserted {
+                ordered.append((ep, ifIdx))
+            }
+        }
+
+        if let nb = nearbyEndpoint {
+            consider(nb)
+        }
+        for ep in knownLANEndpoints where !ep.isLocalBonjour {
+            if let v4 = NetworkEndpoints.parseIPv4HostOrder(ep.host),
+               physical.contains(where: { nic in
+                   nic.ipv4Addresses.contains { ($0.address & $0.netmask) == (v4 & $0.netmask) }
+               }) {
+                consider(ep)
+            }
+        }
+        for ep in knownLANEndpoints where !ep.isLocalBonjour {
+            consider(ep)
+        }
+        for ep in knownLANEndpoints where ep.isLocalBonjour {
+            consider(ep)
+        }
+
+        guard !ordered.isEmpty else { return }
+        probeInFlight = true
+        probeNextCandidate(ordered, index: 0, networkSignature: sig, generation: generation)
+    }
+
+    private static func networkSignature(for physical: [NetworkEndpoints.PhysicalLANInterface]) -> String {
+        physical.map { nic in
+            let v4s = nic.ipv4Addresses.map { "\($0.text)/\($0.netmask)" }.joined(separator: ",")
+            return "\(nic.name)#\(nic.index)[\(v4s);v6=\(nic.hasIPv6 ? 1 : 0)]"
+        }.joined(separator: ";")
+    }
+
+    private func probeNextCandidate(
+        _ candidates: [(endpoint: HostEndpoint, ifIndex: UInt32)],
+        index: Int,
+        networkSignature: String,
+        generation expectedGen: UInt64
+    ) {
+        guard isMonitoring, expectedGen == generation else {
+            probeInFlight = false
+            return
+        }
+        guard index < candidates.count else {
+            probeInFlight = false
+            return
+        }
+        let item = candidates[index]
+        probedOnCurrentNetwork.insert("\(networkSignature)|\(item.endpoint.normalizedKey)")
+
+        probe(item.endpoint, hostFingerprint, item.ifIndex, Self.probeTimeoutSeconds) { [weak self] outcome in
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard let self, self.isMonitoring, self.generation == expectedGen else { return }
+                    let authenticated = outcome.response != nil
+                        && !outcome.hostKeyMismatch
+                        && outcome.hostFingerprint == self.hostFingerprint
+                    let fasterOrDirectLAN: Bool = {
+                        guard let probeRTT = outcome.rttUS else { return true }
+                        if probeRTT <= Self.directLANMaxRTTUS { return true }
+                        if let curRTT = self.currentRTTProvider(), curRTT > 0 {
+                            return probeRTT + 2_000 < curRTT
+                        }
+                        return false
+                    }()
+
+                    guard authenticated && fasterOrDirectLAN else {
+                        self.probeNextCandidate(
+                            candidates,
+                            index: index + 1,
+                            networkSignature: networkSignature,
+                            generation: expectedGen
+                        )
+                        return
+                    }
+
+                    self.probeInFlight = false
+                    self.migrationInFlight = true
+                    let probeRTT = outcome.rttUS
+                    self.migrateTransport(item.endpoint, item.ifIndex) { [weak self] migrated in
+                        guard let self, self.generation == expectedGen else { return }
+                        self.migrationInFlight = false
+                        if migrated {
+                            self.activeEndpoint = item.endpoint
+                            self.stop()
+                            self.onCutover(item.endpoint, probeRTT)
+                        } else {
+                            // Try remaining LAN candidates if this socket migration rolled back.
+                            self.probeInFlight = true
+                            self.probeNextCandidate(
+                                candidates,
+                                index: index + 1,
+                                networkSignature: networkSignature,
+                                generation: expectedGen
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

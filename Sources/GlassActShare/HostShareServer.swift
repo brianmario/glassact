@@ -7,6 +7,7 @@ public import GlassActCore
 public import GlassActTransport
 public import GlassActWire
 import IOKit.pwr_mgt
+import Network
 public import ScreenCaptureKit
 
 /// Embeddable Host screen-sharing server (#42): wires screen capture (or custom
@@ -244,6 +245,9 @@ public final class HostShareServer: @unchecked Sendable {
     /// Optional provider supplying live Host app metadata (version, permissions, driver state)
     /// when a diagnostics bundle is triggered locally or remotely by an approved Viewer.
     public var hostDiagnosticsMetadataProvider: (@Sendable () -> HostDiagnosticsMetadata)?
+    /// Optional override supplying dialable Host endpoints for `HOST_ENDPOINTS` (`0x25`)
+    /// (defaults to live `NetworkEndpoints.discoverHostEndpoints` over `getifaddrs()`).
+    public var hostEndpointsProvider: (@Sendable (_ port: UInt16) -> [WireHostEndpoint])?
 
     // MARK: - Internal components & state
 
@@ -378,9 +382,12 @@ public final class HostShareServer: @unchecked Sendable {
     private var currentPeerSummary = "viewer"
     private var workspaceObservers: [any NSObjectProtocol] = []
     private var distributedObservers: [any NSObjectProtocol] = []
+    private let pathMonitorQueue = DispatchQueue(label: "glassact.host.pathmonitor", qos: .utility)
+    private var sessionPathMonitor: NWPathMonitor?
 
     // Cross-queue lock state
     private let lockStateLock = NSLock()
+    private var _boundControlPort: UInt16 = 0
     private var sessionOffScreen = false
     private var screenLock: ScreenLockState
     private var warnedNoAccessibility = false
@@ -665,6 +672,8 @@ public final class HostShareServer: @unchecked Sendable {
             displayController.stopWatchingDisplayReconfiguration()
         }
         removeSystemObservers()
+        stopSessionPathMonitor()
+        lockStateLock.withLock { _boundControlPort = 0 }
         captureScope.resetCapture(clearLiveTransport: true)
         if options.startCaptureOnConnect { capture.stop() }
         if options.capabilities.contains(.displayAwake) { displayAwake.setHeld(false) }
@@ -1755,6 +1764,9 @@ public final class HostShareServer: @unchecked Sendable {
             }
             srv.onReady = { [weak self, weak srv] in
                 guard let self else { return }
+                let resolvedPort = srv?.port ?? 0
+                self.lockStateLock.withLock { self._boundControlPort = resolvedPort }
+                self.refreshAdvertisedEndpoints()
                 let portText = srv?.port.map { " on \($0)" } ?? ""
                 self.emitStatus("listening\(portText) — capturing only while a viewer is connected")
                 DispatchQueue.main.async {
@@ -1770,6 +1782,7 @@ public final class HostShareServer: @unchecked Sendable {
                     self.retryListener()
                 }
             }
+            lockStateLock.withLock { _boundControlPort = srv.port ?? 0 }
             srv.start()
             listener = srv
         } catch {
@@ -1827,8 +1840,13 @@ public final class HostShareServer: @unchecked Sendable {
             | (options.capabilities.contains(.agentControl) ? WireCaps.agentControl : 0)
             | (options.capabilities.contains(.displayChoice) ? WireCaps.displayList : 0)
             | ((options.capabilities.contains(.resize) && VirtualDisplay.isAvailable) ? WireCaps.virtualDisplay : 0)
+            | WireCaps.hostEndpoints
         if !agentAccess.isSessionAgent(for: ObjectIdentifier(transport)) {
             engine.extraHelloCaps |= advertisedAudioCapabilities()
+        }
+        let endpointPort = currentControlPortForEndpoints()
+        if endpointPort > 0 {
+            engine.setHostEndpoints(currentHostEndpoints(port: endpointPort))
         }
         engine.rateLimit = rateLimit
         if !encoders.videoEnabled {
@@ -2142,6 +2160,7 @@ public final class HostShareServer: @unchecked Sendable {
         let adoptedTID = ObjectIdentifier(transport)
         self.transport = transport
         captureScope.setLiveTransportID(adoptedTID)
+        startSessionPathMonitor()
         endedHere = false
         pendingCaptureStop?.cancel()
         pendingCaptureStop = nil
@@ -2467,6 +2486,7 @@ public final class HostShareServer: @unchecked Sendable {
         }
         disconnectingTransportID = nil
         disconnectingMeta = nil
+        stopSessionPathMonitor()
         tickTimer?.cancel()
         tickTimer = nil
         if options.capabilities.contains(.clipboard) { clipboardBridge.stop() }
@@ -2491,6 +2511,48 @@ public final class HostShareServer: @unchecked Sendable {
             self?.engineAwaitsFrame = nil
             self?.engineStartPending = false
         }
+    }
+
+    // MARK: - Live Host Endpoint Discovery (`HOST_ENDPOINTS`, `0x25`, §3.5 / §6)
+
+    private func currentControlPortForEndpoints() -> UInt16 {
+        lockStateLock.withLock { _boundControlPort }
+    }
+
+    private func currentHostEndpoints(port: UInt16) -> [WireHostEndpoint] {
+        if let provider = hostEndpointsProvider {
+            return provider(port)
+        }
+        return NetworkEndpoints.discoverHostEndpoints(
+            port: port,
+            localBonjourHost: HostSystemInfo.localAddress
+        )
+    }
+
+    /// Recomputes dialable LAN and Tailscale endpoints and pushes `HOST_ENDPOINTS` (`0x25`)
+    /// to the active Viewer if the list changed (`INV-10`: no traffic when unchanged).
+    public func refreshAdvertisedEndpoints() {
+        let port = currentControlPortForEndpoints()
+        guard port > 0 else { return }
+        let endpoints = currentHostEndpoints(port: port)
+        encodeQueue.async { [weak self] in
+            self?.engine?.setHostEndpoints(endpoints)
+        }
+    }
+
+    private func startSessionPathMonitor() {
+        stopSessionPathMonitor()
+        let monitor = NWPathMonitor()
+        monitor.pathUpdateHandler = { [weak self] _ in
+            self?.refreshAdvertisedEndpoints()
+        }
+        sessionPathMonitor = monitor
+        monitor.start(queue: pathMonitorQueue)
+    }
+
+    private func stopSessionPathMonitor() {
+        sessionPathMonitor?.cancel()
+        sessionPathMonitor = nil
     }
 
     // MARK: - Unified Host-Assembled Diagnostics Bundles (§13)

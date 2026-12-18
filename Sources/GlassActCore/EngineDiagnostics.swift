@@ -26,6 +26,7 @@ extension HostEngine {
         public var lossyTilesNegotiated: Bool
         public var webpl10Negotiated: Bool
         public var diagnosticsBundleNegotiated: Bool
+        public var hostEndpointsNegotiated: Bool
         public var negotiatedAudioCodecsHex: String
         public var negotiatedAudioEnhanced: Bool
         public var negotiatedAudioRedundancy: Bool
@@ -110,6 +111,7 @@ extension HostEngine {
             lossyTilesNegotiated: lossyTilesNegotiated,
             webpl10Negotiated: webpl10Negotiated,
             diagnosticsBundleNegotiated: diagnosticsBundleNegotiated,
+            hostEndpointsNegotiated: hostEndpointsNegotiated,
             negotiatedAudioCodecsHex: DiagnosticsWireCaps.hex(negotiatedAudioCodecs),
             negotiatedAudioEnhanced: negotiatedAudioEnhanced,
             negotiatedAudioRedundancy: negotiatedAudioRedundancy,
@@ -177,6 +179,7 @@ extension ViewerEngine {
         public var hostCaps: [String]
         public var hostAcceptsLogs: Bool
         public var hostSupportsDiagnosticsBundle: Bool
+        public var hostSupportsEndpoints: Bool
         public var activeVideoCodec: String?
         public var hostClockOffsetEstimateUS: Int64?
         public var bytesIn: Int
@@ -225,6 +228,7 @@ extension ViewerEngine {
             hostCaps: DiagnosticsWireCaps.names(for: hostCaps),
             hostAcceptsLogs: hostAcceptsLogs,
             hostSupportsDiagnosticsBundle: hostSupportsDiagnosticsBundle,
+            hostSupportsEndpoints: hostSupportsEndpoints,
             activeVideoCodec: activeVideoCodec.map(VideoCodec.name),
             hostClockOffsetEstimateUS: hostClockOffsetEstimateUS,
             bytesIn: stats.bytesIn,

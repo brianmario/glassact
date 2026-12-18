@@ -964,6 +964,10 @@ public final class HostEngine: @unchecked Sendable {
     public var onDiagnosticsBundle: ((_ requestID: UInt32, _ files: [String]) -> Void)?
     /// True once both peers negotiated `WireCaps.diagnosticsBundle` (`1 << 23`).
     public private(set) var diagnosticsBundleNegotiated = false
+    /// True once both peers negotiated `WireCaps.hostEndpoints` (`1 << 25`).
+    public private(set) var hostEndpointsNegotiated = false
+    private var hostEndpoints: [WireHostEndpoint] = []
+    private var lastSentHostEndpoints: [WireHostEndpoint]?
     /// Agents: TEXT_INPUT — type this text (the app posts Unicode key events).
     public var onTextInput: ((_ text: String) -> Void)?
     /// Agents: AGENT_STATE — an agent started or stopped driving this session.
@@ -1039,6 +1043,25 @@ public final class HostEngine: @unchecked Sendable {
         hostDisplaySize = d
         guard let d, state == .running, hostDisplayNegotiated else { return }
         sendControl(.hostDisplay(width: d.width, height: d.height))
+    }
+
+    /// Update the Host's dialable LAN and Tailscale endpoints (`HOST_ENDPOINTS`, `0x25`).
+    /// Deduplicates and bounds entries to `ControlMessage.maxHostEndpoints`, sending only
+    /// when the list changed and both peers negotiated `WireCaps.hostEndpoints` (INV-10).
+    public func setHostEndpoints(_ endpoints: [WireHostEndpoint]) {
+        var sanitized: [WireHostEndpoint] = []
+        sanitized.reserveCapacity(min(endpoints.count, ControlMessage.maxHostEndpoints))
+        var seen = Set<WireHostEndpoint>()
+        for ep in endpoints where ep.port > 0 && ControlMessage.isSafeEndpointHost(ep.host) {
+            if seen.insert(ep).inserted {
+                sanitized.append(ep)
+                if sanitized.count >= ControlMessage.maxHostEndpoints { break }
+            }
+        }
+        hostEndpoints = sanitized
+        guard state == .running, hostEndpointsNegotiated, lastSentHostEndpoints != sanitized else { return }
+        lastSentHostEndpoints = sanitized
+        sendControl(.hostEndpoints(endpoints: sanitized))
     }
 
     /// Tell the viewer (now, and any that connects later) a `HostNotice`.
@@ -1421,6 +1444,7 @@ public final class HostEngine: @unchecked Sendable {
                 }
                 highRefreshNegotiated = extraHelloCaps & caps & WireCaps.highRefresh != 0
                 diagnosticsBundleNegotiated = extraHelloCaps & caps & WireCaps.diagnosticsBundle != 0
+                hostEndpointsNegotiated = extraHelloCaps & caps & WireCaps.hostEndpoints != 0
                 negotiatedColorMode = ColorMode.negotiate(hostCaps: helloColorCaps, viewerCaps: caps)
                 if geoMode != GeometryMode.none {
                     // Geometry requested in the handshake: hold ALL pixel
@@ -1495,6 +1519,12 @@ public final class HostEngine: @unchecked Sendable {
                     if let pending = pendingUnlockState {
                         pendingUnlockState = nil
                         sendControl(.unlockState(state: pending))
+                    }
+                    if hostEndpointsNegotiated,
+                       lastSentHostEndpoints != hostEndpoints,
+                       (!hostEndpoints.isEmpty || lastSentHostEndpoints != nil) {
+                        lastSentHostEndpoints = hostEndpoints
+                        sendControl(.hostEndpoints(endpoints: hostEndpoints))
                     }
                 }
             case let .ack(frameSeq, dgramCnt, bitmap):
@@ -1617,7 +1647,7 @@ public final class HostEngine: @unchecked Sendable {
                     playoutDelayUS: playoutDelayUS
                 )
                 onAudioFeedback?(fb)
-            case .hello, .scroll, .cursorPos, .cursorImage, .windowList, .uiTree, .agentScope, .hostNotice, .hostDisplay, .displayList, .displaySelected, .displaySnapshot, .textFocus, .unlockState, .diagnosticsCollect, .diagnosticsResult:
+            case .hello, .scroll, .cursorPos, .cursorImage, .windowList, .uiTree, .agentScope, .hostNotice, .hostDisplay, .displayList, .displaySelected, .displaySnapshot, .textFocus, .unlockState, .diagnosticsCollect, .diagnosticsResult, .hostEndpoints:
                 break // host-originated / not addressed to the host
         }
     }
@@ -1651,6 +1681,9 @@ public final class HostEngine: @unchecked Sendable {
         audioNoticePendingClear = previous.audioNoticePendingClear || previous.hostNotice != HostNotice.none
         highRefreshNegotiated = previous.highRefreshNegotiated && extraHelloCaps & WireCaps.highRefresh != 0
         diagnosticsBundleNegotiated = previous.diagnosticsBundleNegotiated && extraHelloCaps & WireCaps.diagnosticsBundle != 0
+        hostEndpointsNegotiated = previous.hostEndpointsNegotiated && extraHelloCaps & WireCaps.hostEndpoints != 0
+        hostEndpoints = previous.hostEndpoints
+        lastSentHostEndpoints = previous.lastSentHostEndpoints
         mediaRevoked = previous.mediaRevoked
         textFocus = previous.textFocus
         textFocusDirty = previous.textFocusDirty
