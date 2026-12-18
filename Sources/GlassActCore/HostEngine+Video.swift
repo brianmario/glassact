@@ -762,8 +762,8 @@ extension HostEngine {
 
         if wantSubmit0 || wantSubmit1 {
             let submitted = submitTickFrames(
-                want0: wantSubmit0, sync0: forceSync0,
-                want1: wantSubmit1, sync1: forceSync1)
+                want0: wantSubmit0, sync0: forceSync0, refresh0: refresh0,
+                want1: wantSubmit1, sync1: forceSync1, refresh1: refresh1)
             if submitted.0 && refresh0 { stats.videoRefreshes += 1 }
             if submitted.1 && refresh1 { stats.videoRefreshes += 1 }
         }
@@ -1136,7 +1136,8 @@ extension HostEngine {
     /// `videoRate.observe` and quality pressure run once per capture tick; each
     /// wanting slot then submits independently whenever its own encoder pipeline
     /// and the shared transport backlog/pacing gate allow it.
-    func submitTickFrames(want0: Bool, sync0: Bool, want1: Bool, sync1: Bool) -> (Bool, Bool) {
+    func submitTickFrames(want0: Bool, sync0: Bool, refresh0: Bool = false,
+                          want1: Bool, sync1: Bool, refresh1: Bool = false) -> (Bool, Bool) {
         guard regionPixels != nil else { return (false, false) }
         let tickNowUS = max(lastEncodeNowUS, latestEngineNowUS)
         let backlog = transport.videoBacklogBytes
@@ -1184,15 +1185,15 @@ extension HostEngine {
         var sent0 = false
         var sent1 = false
         if want0 {
-            sent0 = submitSlotFrame(slotIndex: 0, forceSync: sync0, backlog: backlog, encoderFull: full0)
+            sent0 = submitSlotFrame(slotIndex: 0, forceSync: sync0, isRefresh: refresh0, backlog: backlog, encoderFull: full0)
         }
         if want1 {
-            sent1 = submitSlotFrame(slotIndex: 1, forceSync: sync1, backlog: backlog, encoderFull: full1)
+            sent1 = submitSlotFrame(slotIndex: 1, forceSync: sync1, isRefresh: refresh1, backlog: backlog, encoderFull: full1)
         }
         return (sent0, sent1)
     }
 
-    private func submitSlotFrame(slotIndex s: Int, forceSync: Bool, backlog: Int, encoderFull: Bool) -> Bool {
+    private func submitSlotFrame(slotIndex s: Int, forceSync: Bool, isRefresh: Bool = false, backlog: Int, encoderFull: Bool) -> Bool {
         guard let encoder = regionSlots[s].encoder, let pixels = regionPixels else { return false }
         let submitNowUS = max(lastEncodeNowUS, latestEngineNowUS)
         if !forceSync, isUltraThinVideoRegime, regionSlots[s].lastSubmitUS != 0,
@@ -1241,6 +1242,9 @@ extension HostEngine {
         let changed: UnsafeBufferPointer<UInt8>? = regionSlots[s].changesKnown
             ? regionChanged.map { UnsafeBufferPointer(start: $0.baseAddress!.advanced(by: changedOff), count: changedCount) }
             : nil
+        if forceSync && isRefresh && !answersRequest {
+            encoder.noteRefreshSync()
+        }
         encoder.encode(bgra: slicePtr, forceSync: forceSync, timeUS: submitNowUS, changed: changed)
         // (what changes in this slot from here on is since this frame)
         if let map = regionChanged {
@@ -1660,10 +1664,23 @@ extension HostEngine {
         stats.overlayTilesRevealed += totalRevealed
         let dissolveNowUS = nowUS ?? clock?() ?? lastEncodeNowUS
         if ledger.pendingRepaintCount > 0 {
+            let floor = postDissolveLinkFloorBytesPerSecond(nowUS: dissolveNowUS) ?? 0
             if let ceiling = postDissolveLinkCeilingBytesPerSecond(nowUS: dissolveNowUS) {
-                governor.capForPostDissolve(linkBytesPerSecond: ceiling, burstUS: Self.owedBurstUS, nowUS: dissolveNowUS)
-            } else if ledger.pendingRepaintCount >= Self.pinnedFormMinTiles {
-                governor.prepareForPostDissolveRepaint()
+                governor.capForPostDissolve(linkBytesPerSecond: ceiling,
+                                            floorBytesPerSecond: floor,
+                                            burstUS: Self.owedBurstUS,
+                                            limit: rateLimit,
+                                            nowUS: dissolveNowUS)
+            } else {
+                if floor > 0 {
+                    governor.restoreForPostDissolve(floorBytesPerSecond: floor,
+                                                    burstUS: Self.owedBurstUS,
+                                                    limit: rateLimit,
+                                                    nowUS: dissolveNowUS)
+                }
+                if ledger.pendingRepaintCount >= Self.pinnedFormMinTiles {
+                    governor.prepareForPostDissolveRepaint()
+                }
             }
         }
         regionActiveCount = 0
@@ -1709,10 +1726,53 @@ extension HostEngine {
                 : SendGovernor.initialAutoRate
             return max(wanInitialFloor, rx)
         }
-        if vlink > 0 && vlink < VideoRateController.maxRate {
+        if vlink > 0 && vlink < videoRate.maxRateBytesPerSecond {
             return max(vlink, rx)
         }
         return nil
+    }
+
+    /// Proven clean link-rate floor (bytes/s) to restore a video-starved `SendGovernor`
+    /// up to when a video region dissolves normally (`nil` on Rung 2 abort, recent
+    /// datagram loss hold, or before any throughput reading exists).
+    func postDissolveLinkFloorBytesPerSecond(nowUS: UInt64) -> Int? {
+        guard videoRecoveryRung != 2, !governor.isInLossHold(nowUS: nowUS) else { return nil }
+        let linkCap = linkCapacityBytesPerSecond
+        let proven = linkCap > 0
+            ? linkCap
+            : max(videoRate.rate, linkEstimate.deliveredBytesPerSecond(nowUS: nowUS))
+        guard proven > 0 else { return nil }
+        return max(SendGovernor.minAutoRate, Int(Double(proven) * SendGovernor.drainFactor))
+    }
+
+    /// Proven concurrent video throughput (bytes/s) sharing the bottleneck within
+    /// `SendGovernor.deliveryWindowUS` (`1.0 s`), so per-tile `handoff record`
+    /// trickles sent alongside active video never mistake tile-only
+    /// `limitedDeliveryRate` for the whole link's capacity.
+    func concurrentVideoBytesPerSecond(nowUS: UInt64) -> Int {
+        let videoActiveRecently = regionActive
+            || transport.videoInFlightBytes > 0
+            || transport.videoBacklogBytes > 0
+            || (lastVideoSentUS != 0 && Self.elapsedUS(nowUS, since: lastVideoSentUS) <= SendGovernor.deliveryWindowUS)
+        guard videoActiveRecently else { return 0 }
+        let rx = linkEstimate.deliveredBytesPerSecond(nowUS: nowUS)
+        let tileLastSec = governor.deliveredInLastSecond(nowUS: nowUS)
+        let confirmedVideoRx = max(0, rx - tileLastSec)
+        var measuredVideo = 0
+        if videoRate.rate > 0 {
+            let activeBytes = max(
+                videoRate.recentOfferedBytesPerSecond(nowUS: nowUS),
+                max(0, transport.videoInFlightBytes) + max(0, transport.videoBacklogBytes)
+            )
+            measuredVideo = min(videoRate.rate, activeBytes)
+        }
+        var concurrent = max(confirmedVideoRx, measuredVideo)
+        let linkCap = linkCapacityBytesPerSecond
+        if linkCap > 0 {
+            let tileRecent = governor.limitedDeliveryRate(nowUS: nowUS) ?? tileLastSec
+            concurrent = min(concurrent, max(0, linkCap - tileRecent))
+        }
+        return concurrent
     }
 
     /// The viewer will show video on `idx` from the frame stamped `stamp`.
@@ -1918,6 +1978,7 @@ extension HostEngine {
             return false
         }
         let sendNowUS = max(max(lastEncodeNowUS, latestEngineNowUS), 1)
+        lastVideoSentUS = max(lastVideoSentUS, sendNowUS)
         let inFlightBefore = max(0, transport.videoInFlightBytes)
         if inFlightBefore == 0 || videoFlightStartUS == 0 {
             videoFlightStartUS = sendNowUS

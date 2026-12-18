@@ -72,6 +72,12 @@ public protocol VideoRegionEncoder: AnyObject {
     /// sync frame on the replacement `'V'` stream after an oversized flight blew
     /// its delivery time budget. Default no-op.
     func setCompactSyncRecovery(_ on: Bool)
+    /// Marks the next `encode(..., forceSync: true)` call as a mid-session quiet-settle
+    /// re-sharpen (`HostEngine.refreshDue`, §4.6) rather than an initial formation or
+    /// broken-decoder recovery sync frame, so rate-controlled encoders cap its link burst
+    /// (~350 ms of `vcap`) instead of spending a full 1.0–2.5 s cold-start budget.
+    /// One-shot; default no-op.
+    func noteRefreshSync()
     /// Frames the engine may have waiting in this encoder before it skips new ones (newest
     /// wins): enough to keep the encoder's own pipeline full at the screen's rate, and no more,
     /// since each one waiting is a frame of latency. Default `HostEngine.videoMaxPendingFrames`
@@ -100,6 +106,7 @@ public extension VideoRegionEncoder {
     func setColorMode(_ mode: ColorMode) {}
     func setTargetFrameRate(_ hz: Int) {}
     func setCompactSyncRecovery(_ on: Bool) {}
+    func noteRefreshSync() {}
     var maxPendingFrames: Int { HostEngine.videoMaxPendingFrames }
     var adaptiveEffortTier: Int { 0 }
     var needsPostMotionRefine: Bool { false }

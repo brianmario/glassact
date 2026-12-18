@@ -10,17 +10,29 @@ import GlassActTestSupport
 /// video for minutes"). The host owes one keyframe once the region goes
 /// quiet after large changes.
 @Suite struct VideoRefreshTests {
-    /// Records when (capture µs) a keyframe was asked for.
+    /// Records when (capture µs) a keyframe was asked for, and which syncs were marked
+    /// as mid-session quiet-settle re-sharpens (`noteRefreshSync`).
     final class SyncRecordingEncoder: VideoRegionEncoder {
         let inner = MockVideoEncoder(codecID: MockVideoEncoder.mockCodecID)
         var syncTimes: [UInt64] = []
+        var refreshSyncTimes: [UInt64] = []
+        private var refreshArmed = false
         var codecID: UInt8 { inner.codecID }
         func start(width: Int, height: Int,
                    onFrame: @escaping ([UInt8], Bool, [UInt8]?) -> Void) -> Bool {
-            inner.start(width: width, height: height, onFrame: onFrame)
+            refreshArmed = false
+            return inner.start(width: width, height: height, onFrame: onFrame)
+        }
+        func noteRefreshSync() {
+            refreshArmed = true
         }
         func encode(bgra: UnsafeRawBufferPointer, forceSync: Bool, timeUS: UInt64) {
-            if forceSync { syncTimes.append(timeUS) }
+            let wasRefresh = refreshArmed
+            refreshArmed = false
+            if forceSync {
+                syncTimes.append(timeUS)
+                if wasRefresh { refreshSyncTimes.append(timeUS) }
+            }
             inner.encode(bgra: bgra, forceSync: forceSync, timeUS: timeUS)
         }
         func stop() { inner.stop() }
@@ -56,6 +68,7 @@ import GlassActTestSupport
         let encoder = SyncRecordingEncoder()
         let h = session(encoder, &rng)
         #expect(h.host.activeVideoRegionCount == 1, "setup: pinned region")
+        #expect(encoder.refreshSyncTimes.isEmpty, "initial formation sync must keep cold-start budget")
         let formationSyncs = encoder.syncTimes.count
 
         // A large change (the content arriving), then only the strip moves.
@@ -69,6 +82,8 @@ import GlassActTestSupport
         #expect(h.host.stats.videoRefreshes == 1, "one re-sharpen once quiet")
         let refreshes = encoder.syncTimes.dropFirst(formationSyncs)
         #expect(refreshes.count == 1)
+        #expect(encoder.refreshSyncTimes == Array(refreshes),
+                "mid-session refreshDue sync must arm noteRefreshSync() for compact 350 ms taper")
         if let at = refreshes.first {
             #expect(at >= changedAt + HostEngine.refreshQuietUS - 200_000,
                     "not before the region has been quiet for a while")
