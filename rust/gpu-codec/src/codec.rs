@@ -377,10 +377,18 @@ impl EncoderConfig {
 
     /// YCoCg-R chroma (`Co = R-B`, `Cg = G-(R+B)/2`) has ~2x the numerical dynamic range of
     /// BT.709 `Cb/Cr` (`-255..255` vs `-128..127`), and human vision has lower high-frequency
-    /// chroma acuity, so `Q_444 = 2.5 * qstep` (`Q_420 = 1.25 * qstep`) preserves sharp colored
-    /// text while stopping 5K photo/UI chroma overspend.
+    /// chroma acuity: use `2.25x` for `Q <= 33` (`qstep <= 64`) and `2.50x` for `Q = 34..39`
+    /// (`qstep <= 112`) to prevent tint banding on smooth ramps, tapering to `3.50x` at `Q >= 40`
+    /// so thin-link WAN (`q = 42+`) never overspends on high-frequency photo chroma.
     pub fn chroma_qstep_for(qstep: i32) -> i32 {
-        ((qstep * 5 + 1) / 2).clamp(4, 1024)
+        let raw = if qstep <= 64 {
+            (qstep * 9 + 2) / 4
+        } else if qstep <= 112 {
+            (qstep * 5 + 1) / 2
+        } else {
+            (qstep * 7 + 1) / 2
+        };
+        raw.clamp(4, 1024)
     }
 
     /// Optimal 4:2:0 subsampled chroma step is `Q_444 / 2`, because each 2x2-downsampled
@@ -3851,9 +3859,24 @@ fn encode_residual_rd(
     out_cg[..count].copy_from_slice(&pred_cg[..count]);
     let mut best_c_sse = sse_c_zero;
     let mut best_c_bits = bits_c_zero;
-    let mut best_c_cost = sse_c_zero + lambda * bits_c_zero;
+    let (y_bits_cap, y_sse_cap_mul) = match n {
+        8 => (24.0, 6.0),
+        16 => (36.0, 9.0),
+        _ => (48.0, 12.0),
+    };
+    let smooth_dct = best_tx == TxType::DctDct
+        && !best_split_4x4
+        && best_y_bits <= y_bits_cap
+        && best_y_sse <= lambda * y_sse_cap_mul;
+    let c_lam = if smooth_dct { lambda * 0.45 } else { lambda };
+    let c_gate = if smooth_dct {
+        c_lam * 1.5
+    } else {
+        lambda * 2.5
+    };
+    let mut best_c_cost = sse_c_zero + c_lam * bits_c_zero;
 
-    if sse_c_zero > lambda * 2.5 {
+    if sse_c_zero > c_gate {
         if cfg.enable_adaptive_chroma {
             let sn = n / 2;
             let scount = sn * sn;
@@ -3873,7 +3896,7 @@ fn encode_residual_rd(
                 TxType::DctDct,
                 q420,
                 true,
-                lambda / (wco * 4.0),
+                c_lam / (wco * 4.0),
                 model,
                 &mut qco[..scount],
                 &mut dq[..scount],
@@ -3885,7 +3908,7 @@ fn encode_residual_rd(
                 TxType::DctDct,
                 q420,
                 true,
-                lambda / (wcg * 4.0),
+                c_lam / (wcg * 4.0),
                 model,
                 &mut qcg[..scount],
                 &mut dq[..scount],
@@ -3907,7 +3930,7 @@ fn encode_residual_rd(
                 let bits = model.symbol_bits(CTX_CHROMA_MODE, ChromaMode::Sub420 as u8)
                     + cost_coeff_block(model, sn, &qco[..scount], nz_co, true)
                     + cost_coeff_block(model, sn, &qcg[..scount], nz_cg, true);
-                let cost = sse + lambda * bits;
+                let cost = sse + c_lam * bits;
                 if cost < best_c_cost {
                     best_c_cost = cost;
                     best_c_sse = sse;
@@ -3924,7 +3947,7 @@ fn encode_residual_rd(
         // Test Full444 on 8x8/16x16 blocks when Sub420 left meaningful sharp chroma residual (colored text!).
         // On 32x32 smooth/photo blocks, Sub420 saves substantial chroma bits at equal perceptual quality.
         let allow_444 = !cfg.enable_adaptive_chroma
-            || (n <= 16 && best_c_sse > lambda * (count as f64 / 14.0).max(4.5));
+            || (n <= 16 && best_c_sse > c_lam * (count as f64 / 14.0).max(4.5));
         if allow_444 {
             let ctx_c = if best_tx == TxType::Idtx {
                 TxType::Idtx
@@ -3942,7 +3965,7 @@ fn encode_residual_rd(
                 ctx_c,
                 chroma_qstep,
                 true,
-                lambda / wco,
+                c_lam / wco,
                 model,
                 &mut qco[..count],
                 &mut dq[..count],
@@ -3954,7 +3977,7 @@ fn encode_residual_rd(
                 ctx_c,
                 chroma_qstep,
                 true,
-                lambda / wcg,
+                c_lam / wcg,
                 model,
                 &mut qcg[..count],
                 &mut dq[..count],
@@ -3972,7 +3995,7 @@ fn encode_residual_rd(
                 let bits = model.symbol_bits(CTX_CHROMA_MODE, ChromaMode::Full444 as u8)
                     + cost_coeff_block(model, n, &qco[..count], nz_co, true)
                     + cost_coeff_block(model, n, &qcg[..count], nz_cg, true);
-                let cost = sse + lambda * bits;
+                let cost = sse + c_lam * bits;
                 if cost < best_c_cost {
                     best_c_sse = sse;
                     best_c_bits = bits;
@@ -4115,6 +4138,156 @@ fn search_motion(
     (best_mv, best_vec)
 }
 
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn solid_flatness_ok_cpu(
+    ry: i32,
+    rco: i32,
+    rcg: i32,
+    dx_y: i32,
+    dy_y: i32,
+    dx_co: i32,
+    dy_co: i32,
+    dx_cg: i32,
+    dy_cg: i32,
+    half_x_cnt: i32,
+    half_y_cnt: i32,
+    fast_mode: bool,
+) -> bool {
+    if ry == 0 && rco == 0 && rcg == 0 {
+        return true;
+    }
+    if half_x_cnt <= 0 || half_y_cnt <= 0 {
+        return false;
+    }
+    if fast_mode {
+        ry <= 1
+            && rco <= 1
+            && rcg <= 1
+            && dx_y.abs() * 12 <= half_x_cnt
+            && dy_y.abs() * 12 <= half_y_cnt
+            && dx_co.abs() * 6 <= half_x_cnt
+            && dy_co.abs() * 6 <= half_y_cnt
+            && dx_cg.abs() * 6 <= half_x_cnt
+            && dy_cg.abs() * 6 <= half_y_cnt
+    } else {
+        ry <= 1
+            && rco <= 2
+            && rcg <= 2
+            && dx_y.abs() * 8 <= half_x_cnt
+            && dy_y.abs() * 8 <= half_y_cnt
+            && dx_co.abs() * 4 <= half_x_cnt
+            && dy_co.abs() * 4 <= half_y_cnt
+            && dx_cg.abs() * 4 <= half_x_cnt
+            && dy_cg.abs() * 4 <= half_y_cnt
+    }
+}
+
+fn mean_color_rect_flat(
+    src: &YCoCgFrame,
+    x0: usize,
+    y0: usize,
+    rw: usize,
+    rh: usize,
+) -> ((i16, i16, i16), f64, bool, bool) {
+    let w = src.width;
+    let h = src.height;
+    let y1 = (y0 + rh).min(h);
+    let x1 = (x0 + rw).min(w);
+    let len_x = x1 - x0;
+    let len_y = y1 - y0;
+    let hx = len_x / 2;
+    let hy = len_y / 2;
+    let rx_s = len_x - hx;
+    let ry_s = len_y - hy;
+    let mut sy = 0i64;
+    let mut sco = 0i64;
+    let mut scg = 0i64;
+    let mut cnt = 0i64;
+    let mut min_y = 1000i32;
+    let mut max_y = -1000i32;
+    let mut min_co = 1000i32;
+    let mut max_co = -1000i32;
+    let mut min_cg = 1000i32;
+    let mut max_cg = -1000i32;
+    let mut dx_y = 0i32;
+    let mut dy_y = 0i32;
+    let mut dx_co = 0i32;
+    let mut dy_co = 0i32;
+    let mut dx_cg = 0i32;
+    let mut dy_cg = 0i32;
+    for (r, yy) in (y0..y1).enumerate() {
+        let row = yy * w;
+        for (c, xx) in (x0..x1).enumerate() {
+            let i = row + xx;
+            let yv = src.y[i] as i32;
+            let cov = src.co[i] as i32;
+            let cgv = src.cg[i] as i32;
+            sy += yv as i64;
+            sco += cov as i64;
+            scg += cgv as i64;
+            cnt += 1;
+            min_y = min_y.min(yv);
+            max_y = max_y.max(yv);
+            min_co = min_co.min(cov);
+            max_co = max_co.max(cov);
+            min_cg = min_cg.min(cgv);
+            max_cg = max_cg.max(cgv);
+            if c < hx {
+                dx_y -= yv;
+                dx_co -= cov;
+                dx_cg -= cgv;
+            } else if c >= rx_s {
+                dx_y += yv;
+                dx_co += cov;
+                dx_cg += cgv;
+            }
+            if r < hy {
+                dy_y -= yv;
+                dy_co -= cov;
+                dy_cg -= cgv;
+            } else if r >= ry_s {
+                dy_y += yv;
+                dy_co += cov;
+                dy_cg += cgv;
+            }
+        }
+    }
+    let cnt_nz = cnt.max(1);
+    let my = ((sy + cnt_nz / 2) / cnt_nz).clamp(0, 255) as i16;
+    let mco = div_round_i64(sco, cnt_nz).clamp(-255, 255) as i16;
+    let mcg = div_round_i64(scg, cnt_nz).clamp(-255, 255) as i16;
+    let (wco, wcg) = ycocg_rd_weight_chroma();
+    let mut sse_y = 0i64;
+    let mut sse_co = 0i64;
+    let mut sse_cg = 0i64;
+    for yy in y0..y1 {
+        let row = yy * w;
+        for xx in x0..x1 {
+            let i = row + xx;
+            let dy = (src.y[i] - my) as i64;
+            let dco = (src.co[i] - mco) as i64;
+            let dcg = (src.cg[i] - mcg) as i64;
+            sse_y += dy * dy;
+            sse_co += dco * dco;
+            sse_cg += dcg * dcg;
+        }
+    }
+    let sse = sse_y as f64 + sse_co as f64 * wco + sse_cg as f64 * wcg;
+    let ry = (max_y - min_y).max(0);
+    let rco = (max_co - min_co).max(0);
+    let rcg = (max_cg - min_cg).max(0);
+    let hxc = (hx * len_y) as i32;
+    let hyc = (len_x * hy) as i32;
+    let fast_ok = solid_flatness_ok_cpu(
+        ry, rco, rcg, dx_y, dy_y, dx_co, dy_co, dx_cg, dy_cg, hxc, hyc, true,
+    );
+    let rd_ok = solid_flatness_ok_cpu(
+        ry, rco, rcg, dx_y, dy_y, dx_co, dy_co, dx_cg, dy_cg, hxc, hyc, false,
+    );
+    ((my, mco, mcg), sse, fast_ok, rd_ok)
+}
+
 fn mean_color_rect(
     src: &YCoCgFrame,
     x0: usize,
@@ -4170,6 +4343,69 @@ fn div_round_i64(num: i64, den: i64) -> i64 {
     } else {
         -((-num + den / 2) / den)
     }
+}
+
+fn mb16_split8_ui_proxy(
+    sy16: &[i16; 256],
+    sco16: &[i16; 256],
+    scg16: &[i16; 256],
+    lambda: f64,
+    split8_hdr_bits: f64,
+) -> f64 {
+    let mut sum_child = 0.0;
+    let mut any_sharp = false;
+    for sub8 in 0..4usize {
+        let bx = (sub8 & 1) * 8;
+        let by = (sub8 >> 1) * 8;
+        let mut ymin = i32::MAX;
+        let mut ymax = i32::MIN;
+        let mut comin = i32::MAX;
+        let mut comax = i32::MIN;
+        let mut cgmin = i32::MAX;
+        let mut cgmax = i32::MIN;
+        let mut mstep = 0i32;
+        for r in 0..8usize {
+            let base = (by + r) * 16 + bx;
+            let mut prev_y = sy16[base] as i32;
+            for x in 0..8usize {
+                let yv = sy16[base + x] as i32;
+                let cov = sco16[base + x] as i32;
+                let cgv = scg16[base + x] as i32;
+                ymin = ymin.min(yv);
+                ymax = ymax.max(yv);
+                comin = comin.min(cov);
+                comax = comax.max(cov);
+                cgmin = cgmin.min(cgv);
+                cgmax = cgmax.max(cgv);
+                if x > 0 {
+                    mstep = mstep.max((yv - prev_y).abs());
+                }
+                if r > 0 {
+                    mstep = mstep.max((yv - sy16[base - 16 + x] as i32).abs());
+                }
+                prev_y = yv;
+            }
+        }
+        let ry = ymax - ymin;
+        let rc = (comax - comin).max(cgmax - cgmin);
+        let is_flat = ry <= 4 && rc <= 6;
+        let is_sharp = ry >= 36 && mstep * 2 >= ry;
+        if !is_flat && !is_sharp {
+            return 1e30;
+        }
+        if is_sharp {
+            any_sharp = true;
+        }
+        sum_child += if is_flat {
+            (ry * ry * 4) as f64 + lambda * 6.0
+        } else {
+            lambda * 28.0
+        };
+    }
+    if !any_sharp {
+        return 1e30;
+    }
+    lambda * split8_hdr_bits + sum_child
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4362,7 +4598,8 @@ impl EncoderSession {
                     let mut tcg32 = [0i16; 1024];
                     read_block(src, x0, y0, 32, &mut sy32, &mut sco32, &mut scg32);
                     let mut best_g: Option<(u8, f64)> = None;
-                    let qpel_skip_thresh = lambda * 10.0;
+                    let qpel_skip_thresh = lambda * 8.0;
+                    let mut zero_mv_sse_y: Option<f64> = None;
                     for (gi, &(ridx, gx_q, gy_q)) in global_mvs.iter().take(6).enumerate() {
                         let rf = ref_views[ridx as usize].unwrap();
                         mc_block_qpel(&rf.y, w, h, x0, y0, 32, gx_q, gy_q, 0, &mut ty32);
@@ -4370,8 +4607,43 @@ impl EncoderSession {
                         if sse_y > qpel_skip_thresh {
                             continue;
                         }
+                        let sum_dy: i32 = sy32
+                            .iter()
+                            .zip(ty32.iter())
+                            .map(|(&a, &b)| a as i32 - b as i32)
+                            .sum();
+                        if sum_dy.abs() > 128 {
+                            continue;
+                        }
+                        if ridx != 0 || gx_q != 0 || gy_q != 0 {
+                            let z_sse = *zero_mv_sse_y.get_or_insert_with(|| {
+                                let prev0 = ref_views[0].unwrap();
+                                let mut py0 = [0i16; 1024];
+                                mc_block_qpel(&prev0.y, w, h, x0, y0, 32, 0, 0, 0, &mut py0);
+                                plane_sse(&sy32, &py0, 1024)
+                            });
+                            if z_sse + (lambda * 1.5).min(32.0) < sse_y {
+                                continue;
+                            }
+                        }
                         mc_block_qpel(&rf.co, w, h, x0, y0, 32, gx_q, gy_q, 1, &mut tco32);
+                        let sum_dco: i32 = sco32
+                            .iter()
+                            .zip(tco32.iter())
+                            .map(|(&a, &b)| a as i32 - b as i32)
+                            .sum();
+                        if sum_dco.abs() > 192 {
+                            continue;
+                        }
                         mc_block_qpel(&rf.cg, w, h, x0, y0, 32, gx_q, gy_q, 2, &mut tcg32);
+                        let sum_dcg: i32 = scg32
+                            .iter()
+                            .zip(tcg32.iter())
+                            .map(|(&a, &b)| a as i32 - b as i32)
+                            .sum();
+                        if sum_dcg.abs() > 192 {
+                            continue;
+                        }
                         let sse =
                             block_sse_weighted(&sy32, &sco32, &scg32, &ty32, &tco32, &tcg32, 1024);
                         if sse <= qpel_skip_thresh && best_g.is_none_or(|b| sse < b.1) {
@@ -4387,8 +4659,8 @@ impl EncoderSession {
 
             let mut is_solid = false;
             if dec.is_none() {
-                let (col, sse) = mean_color_rect(src, x0, y0, 32, 32);
-                if sse <= lambda * 3.0 {
+                let (col, sse, fast_ok, _) = mean_color_rect_flat(src, x0, y0, 32, 32);
+                if fast_ok && sse <= (lambda * 3.0).min(24.0) {
                     dec = Some(Sb32Decision::Solid(col));
                     is_solid = true;
                 }
@@ -4489,7 +4761,27 @@ impl EncoderSession {
                     oco32.copy_from_slice(&tco32);
                     ocg32.copy_from_slice(&tcg32);
 
-                    if sse_nr > lambda * 4.0 && sse_nr < 3.5 * q_px * q_px * 1024.0 + 40_000.0 {
+                    let sum_dy32: i32 = sy32
+                        .iter()
+                        .zip(ty32.iter())
+                        .map(|(&a, &b)| a as i32 - b as i32)
+                        .sum();
+                    let sum_dco32: i32 = sco32
+                        .iter()
+                        .zip(tco32.iter())
+                        .map(|(&a, &b)| a as i32 - b as i32)
+                        .sum();
+                    let sum_dcg32: i32 = scg32
+                        .iter()
+                        .zip(tcg32.iter())
+                        .map(|(&a, &b)| a as i32 - b as i32)
+                        .sum();
+                    let dc_drift32 =
+                        sum_dy32.abs() > 128 || sum_dco32.abs() > 192 || sum_dcg32.abs() > 192;
+
+                    if (dc_drift32 || sse_nr > lambda * 4.0)
+                        && sse_nr < 3.5 * q_px * q_px * 1024.0 + 40_000.0
+                    {
                         let mut ry_tmp = [0i16; 1024];
                         let mut rco_tmp = [0i16; 1024];
                         let mut rcg_tmp = [0i16; 1024];
@@ -4522,8 +4814,10 @@ impl EncoderSession {
                         }
                     }
 
-                    let accept_32 = if (best_resid32.is_none() && sse_nr <= lambda * 12.0)
-                        || best_cost32 <= lambda * 16.0
+                    let accept_32 = if (best_resid32.is_none()
+                        && !dc_drift32
+                        && sse_nr <= lambda * 12.0)
+                        || best_cost32 <= lambda * 20.0
                     {
                         true
                     } else if best_cost32 < 0.65 * q_px * q_px * 1024.0 {
@@ -4543,11 +4837,22 @@ impl EncoderSession {
                                 let qx0 = x0 + mx * 16;
                                 let qy0 = y0 + my * 16;
                                 read_block(src, qx0, qy0, 16, &mut sy16, &mut sco16, &mut scg16);
-                                let (sc, ssse) = mean_color_rect(src, qx0, qy0, 16, 16);
-                                let mut qbest = ssse
-                                    + lambda
+                                let (sc, ssse, _, s_rd_ok) =
+                                    mean_color_rect_flat(src, qx0, qy0, 16, 16);
+                                let mut qbest = if s_rd_ok {
+                                    ssse + lambda
                                         * (model.symbol_bits(CTX_MB16_MODE, 3)
-                                            + cost_solid_color(model, sc));
+                                            + cost_solid_color(model, sc))
+                                } else {
+                                    1e30
+                                };
+                                qbest = qbest.min(mb16_split8_ui_proxy(
+                                    &sy16,
+                                    &sco16,
+                                    &scg16,
+                                    lambda,
+                                    model.symbol_bits(CTX_MB16_MODE, 4),
+                                ));
                                 read_block(prev0, qx0, qy0, 16, &mut py16, &mut pco16, &mut pcg16);
                                 let sse0 = block_sse_weighted(
                                     &sy16, &sco16, &scg16, &py16, &pco16, &pcg16, 256,
@@ -4646,7 +4951,9 @@ impl EncoderSession {
                             false,
                         )
                     } else {
-                        let is_poor = sse_nr > 1.5 * q_px * q_px * 1024.0 + 30_000.0;
+                        let poor_cnt_thresh =
+                            (0.45 * q_px * q_px * 1024.0 + 3072.0).clamp(6144.0, 28_672.0);
+                        let is_poor = sse_nr > poor_cnt_thresh;
                         (None, is_poor)
                     }
                 });
@@ -4741,7 +5048,7 @@ impl EncoderSession {
         // 3. Pass 1 Coarse Layer: on key frames AND dense uncovered inter frames
         //    (e.g., newly scrolled photo strips / scene cuts; avoids paying coarse tiles for
         //    scattered UI scroll borders where Pass-2 CheckerBorders is sharper at 0 overhead!).
-        let poor_thresh = (total_sbs / 36).clamp(90, 320);
+        let poor_thresh = (total_sbs / 36).clamp(16, 320);
         let has_coarse = is_key || inter32_poor_cnt >= poor_thresh;
         let c_cols = bw.div_ceil(8);
         let c_rows = bh.div_ceil(8);
@@ -5013,7 +5320,7 @@ impl EncoderSession {
                     let (mode, resid, oy32, oco32, ocg32, cost32) = best32.unwrap();
 
                     // Accept 32x32 Intra if super clean or beats 4x16x16 split (Skip/Solid/CoarseSmooth16)!
-                    let accept_32 = if cost32 <= lambda * 16.0 {
+                    let accept_32 = if cost32 <= lambda * 20.0 {
                         true
                     } else if cost32 < 0.65 * q_px * q_px * 1024.0 {
                         let mut split_cost = lambda * model.symbol_bits(CTX_SB32_MODE, 3);
@@ -5031,11 +5338,22 @@ impl EncoderSession {
                                 let qx0 = x0 + mx * 16;
                                 let qy0 = y0 + my * 16;
                                 read_block(src, qx0, qy0, 16, &mut sy16, &mut sco16, &mut scg16);
-                                let (sc, ssse) = mean_color_rect(src, qx0, qy0, 16, 16);
-                                let mut qbest = ssse
-                                    + lambda
+                                let (sc, ssse, _, s_rd_ok) =
+                                    mean_color_rect_flat(src, qx0, qy0, 16, 16);
+                                let mut qbest = if s_rd_ok {
+                                    ssse + lambda
                                         * (model.symbol_bits(CTX_MB16_MODE, 3)
-                                            + cost_solid_color(model, sc));
+                                            + cost_solid_color(model, sc))
+                                } else {
+                                    1e30
+                                };
+                                qbest = qbest.min(mb16_split8_ui_proxy(
+                                    &sy16,
+                                    &sco16,
+                                    &scg16,
+                                    lambda,
+                                    model.symbol_bits(CTX_MB16_MODE, 4),
+                                ));
                                 if !is_key {
                                     let prev0 = ref_views[0].unwrap();
                                     read_block(
@@ -5333,8 +5651,12 @@ impl EncoderSession {
                             }
 
                             if !mb_decided {
-                                let (solid_col, solid_sse) = mean_color_rect(src, x0, y0, 16, 16);
-                                if solid_sse <= lambda * 2.5 && !any_ibc_cand {
+                                let (solid_col, solid_sse, solid_fast_ok, solid_rd_ok) =
+                                    mean_color_rect_flat(src, x0, y0, 16, 16);
+                                if solid_fast_ok
+                                    && solid_sse <= (lambda * 2.5).min(16.0)
+                                    && !any_ibc_cand
+                                {
                                     out.mb_outs.push(Mb16Out {
                                         mi,
                                         bx0,
@@ -5346,7 +5668,7 @@ impl EncoderSession {
                                 } else if full_16 && !any_ibc_cand {
                                     read_block(src, x0, y0, 16, &mut sy16, &mut sco16, &mut scg16);
 
-                                    let mut best16: Option<Mb16Cand> = {
+                                    let mut best16: Option<Mb16Cand> = if solid_rd_ok {
                                         let bits = model.symbol_bits(CTX_MB16_MODE, 3)
                                             + cost_solid_color(model, solid_col);
                                         let cost = solid_sse + lambda * bits;
@@ -5357,6 +5679,8 @@ impl EncoderSession {
                                         rco.fill(solid_col.1);
                                         rcg.fill(solid_col.2);
                                         Some((Mb16Decision::Solid(solid_col), ry, rco, rcg, cost))
+                                    } else {
+                                        None
                                     };
 
                                     if !is_key {
@@ -5546,13 +5870,13 @@ impl EncoderSession {
                                     }
 
                                     if let Some((dec16, ry, rco, rcg, cost16)) = best16 {
-                                        let is_trivial = matches!(
-                                            &dec16,
+                                        let is_trivial = match &dec16 {
                                             Mb16Decision::SkipZero
-                                                | Mb16Decision::SkipGolden
-                                                | Mb16Decision::Solid(_)
-                                                | Mb16Decision::Inter { resid: None, .. }
-                                        );
+                                            | Mb16Decision::SkipGolden
+                                            | Mb16Decision::Inter { resid: None, .. } => true,
+                                            Mb16Decision::Solid(_) => solid_sse == 0.0,
+                                            _ => false,
+                                        };
                                         let inter_beats_intra_proxy = if has_coarse
                                             || is_trivial
                                             || cost16 <= lambda * 14.0
@@ -7284,13 +7608,19 @@ impl EncoderSession {
                 sb32s.push(Sb32Decision::Split16(mbs));
             }
         }
+        let mut eff_has_coarse = has_coarse;
         if has_coarse {
-            for (i, ct) in coarse_tiles.iter_mut().enumerate() {
-                if !coarse_needed[i] {
-                    ct.active = false;
-                    ct.y = CoeffBlock::empty(8);
-                    ct.co = CoeffBlock::empty(8);
-                    ct.cg = CoeffBlock::empty(8);
+            if !is_key && !coarse_needed.iter().any(|&b| b) {
+                eff_has_coarse = false;
+                coarse_tiles.clear();
+            } else {
+                for (i, ct) in coarse_tiles.iter_mut().enumerate() {
+                    if !coarse_needed[i] {
+                        ct.active = false;
+                        ct.y = CoeffBlock::empty(8);
+                        ct.co = CoeffBlock::empty(8);
+                        ct.cg = CoeffBlock::empty(8);
+                    }
                 }
             }
         }
@@ -7421,7 +7751,7 @@ impl EncoderSession {
         let mut plan = FramePlan {
             width: w,
             height: h,
-            has_coarse,
+            has_coarse: eff_has_coarse,
             filter_mode: FilterMode::None,
             qstep,
             chroma_qstep,
@@ -7491,7 +7821,7 @@ impl EncoderSession {
         bytes.extend_from_slice(&(w as u16).to_le_bytes());
         bytes.extend_from_slice(&(h as u16).to_le_bytes());
         let flags =
-            u8::from(is_key) | ((plan.filter_mode as u8) << 1) | (u8::from(has_coarse) << 3);
+            u8::from(is_key) | ((plan.filter_mode as u8) << 1) | (u8::from(eff_has_coarse) << 3);
         bytes.push(flags);
         bytes.push(refresh_mask);
         bytes.extend_from_slice(&(qstep as u16).to_le_bytes());
@@ -8135,7 +8465,7 @@ mod tests {
         assert_eq!(hash1, hash4, "thread count changed bitstream hash");
         assert_eq!(
             (lens1, hash1),
-            (vec![1197, 497, 184, 174], 4_997_210_425_736_076_547),
+            (vec![1215, 496, 186, 178], 14_419_897_317_886_205_056),
             "deterministic GSC4 bitstream snapshot drifted"
         );
     }

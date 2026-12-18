@@ -520,6 +520,7 @@ extension HostEngine {
         regionSlots[s].pendingSinceUS = 0
         regionSlots[s].submitHead = 0
         regionSlots[s].lastSubmitUS = 0
+        regionSlots[s].lastLargeMotionUS = 0
         regionSlots[s].unsubmittedChanges = false
         if codec != regionSlots[s].lastFrameEstimateCodec {
             regionSlots[s].frameBytesEWMA = 0
@@ -733,11 +734,15 @@ extension HostEngine {
             let area = r.w * r.h
             if slotChanged > 0 || missedDamage {
                 let damage = dirtyRects.map { rectDamagePixels($0, rect: r) } ?? area
-                if damage * Self.refreshSmallUpdateDivisor >= area {
+                let largeDamage = damage * Self.refreshSmallUpdateDivisor >= area
+                if largeDamage {
                     regionSlots[s].refreshDamagePixels += damage
                     regionSlots[s].refreshQuietSinceUS = 0
                 } else if regionSlots[s].refreshQuietSinceUS == 0 {
                     regionSlots[s].refreshQuietSinceUS = nowUS
+                }
+                if largeDamage || slotChanged >= max(4, min(Self.pinnedFormMinTiles / 2, grid.count / 4)) {
+                    regionSlots[s].lastLargeMotionUS = max(nowUS, 1)
                 }
             } else if regionSlots[s].refreshQuietSinceUS == 0 {
                 regionSlots[s].refreshQuietSinceUS = nowUS
@@ -745,8 +750,9 @@ extension HostEngine {
             let refresh = refreshDue(slotIndex: s, nowUS: nowUS, regionArea: area)
             let forced = refresh || syncRequestDue(slotIndex: s)
             let hasMotion = slotChanged > 0 || (ultraThin && regionSlots[s].unsubmittedChanges)
-            let want = hasMotion || forced
-            let syncFlag = hasMotion ? forced : true
+            let refine = !hasMotion && !forced && settleRefineDue(slotIndex: s, nowUS: nowUS)
+            let want = hasMotion || forced || refine
+            let syncFlag = (hasMotion || refine) ? forced : true
             if s == 0 {
                 wantSubmit0 = want; forceSync0 = syncFlag; refresh0 = refresh
             } else {
@@ -859,6 +865,30 @@ extension HostEngine {
         let budgetGrew = regionSlots[s].capAtLastSync > 0
             && cap / Self.refreshCapGrowth >= regionSlots[s].capAtLastSync
         return damaged || budgetGrew
+    }
+
+    /// True when `regionSlots[s]` holds unrefined high-`Q` `GSC4` motion distortion and
+    /// has paused for at least `gscSettleRefineUS` (180 ms) with enough time left before
+    /// quiescence dissolve to warrant a single low-`Q` non-sync inter refinement pass.
+    func settleRefineDue(slotIndex s: Int, nowUS: UInt64) -> Bool {
+        guard regionSlots[s].active,
+              regionSlots[s].startSent,
+              regionSlots[s].framesPending == 0,
+              !isUltraThinVideoRegime,
+              let enc = regionSlots[s].encoder,
+              enc.needsPostMotionRefine,
+              regionSlots[s].lastLargeMotionUS != 0,
+              Self.elapsedUS(nowUS, since: regionSlots[s].lastLargeMotionUS) >= Self.gscSettleRefineUS else {
+            return false
+        }
+        let quietLimitUS = effectiveRegionQuietUSLimit(nowUS: nowUS)
+        let elapsedQuietUS = Self.elapsedUS(nowUS, since: regionLastChangeUS)
+        if elapsedQuietUS &+ 250_000 >= quietLimitUS { return false }
+        if !highRefreshNegotiated {
+            let tickLimit = effectiveRegionQuietTicksLimit(nowUS: nowUS)
+            if regionQuietTicks + 12 >= tickLimit { return false }
+        }
+        return true
     }
 
     /// SYNC_REQUEST (§3.5), viewer → host: the viewer's decoder for

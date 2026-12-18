@@ -467,6 +467,7 @@ public final class HostEngine: @unchecked Sendable {
         var lastRegionSyncUS: UInt64 = 0
         var capAtLastSync = 0
         var lastSubmitUS: UInt64 = 0
+        var lastLargeMotionUS: UInt64 = 0
         var unsubmittedChanges = false
         var claimPendingTiles = ContiguousArray<Int32>()
         var claimsInFlight: [ContiguousArray<Int32>] = []
@@ -602,6 +603,9 @@ public final class HostEngine: @unchecked Sendable {
     static let handoffRecordQuietUS: UInt64 = 2_000_000
     /// …and only while the region is kept alive by a change this recent.
     static let handoffRecordActiveUS: UInt64 = 1_000_000
+    /// Minimum pause after large high-`Q` `GSC4` motion before emitting one compact
+    /// inter settle-refinement frame (`k_enc_wake_refine_sbs`, §4.6).
+    public static let gscSettleRefineUS: UInt64 = 180_000
     /// See `defaultHandoffStillUS` (a bench knob).
     public var handoffStillUS = HostEngine.defaultHandoffStillUS
     /// Consecutive empty encoder deliveries on slot 0 (read by unit tests).
@@ -1738,6 +1742,13 @@ public final class HostEngine: @unchecked Sendable {
         // Scaled by the same adaptive patience as the tick-based limit: an
         // unscaled 700 ms would fire in every Photos page gap (~2 s between
         // pages) and silently bypass the anti-thrash escalation.
+        if regionActive, !contentPaused {
+            let refine0 = regionActiveCount >= 1 && settleRefineDue(slotIndex: 0, nowUS: nowUS)
+            let refine1 = regionActiveCount >= 2 && settleRefineDue(slotIndex: 1, nowUS: nowUS)
+            if refine0 || refine1 {
+                _ = submitTickFrames(want0: refine0, sync0: false, want1: refine1, sync1: false)
+            }
+        }
         let quietUS = effectiveRegionQuietUSLimit(nowUS: nowUS)
         // contentPaused: quiet is expected (nothing is fed to the encoder) —
         // dissolving would queue a settle repaint for a window nobody sees.

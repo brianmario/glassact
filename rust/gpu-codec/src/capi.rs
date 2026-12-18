@@ -290,6 +290,29 @@ pub unsafe extern "C" fn ggsc_metal_encoder_set_q(enc: *mut GGSCMetalEncoder, q:
     }
 }
 
+/// Arms (`enable != 0`) or clears (`enable == 0`) a one-shot post-motion settle refinement
+/// wakeup (`k_enc_wake_refine_sbs`) for the next non-key frame on `enc`.
+///
+/// # Safety
+/// `enc` must be null or valid for exclusive access.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ggsc_metal_encoder_set_refine_pass(
+    enc: *mut GGSCMetalEncoder,
+    enable: c_int,
+) {
+    #[cfg(target_os = "macos")]
+    {
+        if !enc.is_null() {
+            // SAFETY: caller guarantees exclusive access.
+            unsafe { (*enc).inner.set_refine_next_inter(enable != 0) };
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (enc, enable);
+    }
+}
+
 /// Encodes an 8-bit strided `BGRA8` frame (`src_row_bytes >= width * 4`) on the Metal GPU.
 /// On success, returns `1` and sets `*out_ptr` / `*out_len` to the session's reusable bitstream
 /// buffer (valid until the next call on `enc`). Returns `0` on error.

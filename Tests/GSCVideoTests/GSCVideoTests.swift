@@ -932,6 +932,195 @@ struct GSCMetalEncoderAndLoopTests {
         hostQueue.sync { host.revokeMedia() }
     }
 
+    @Test func postMotionSettleRefinementSharpensHighQGSC4WithoutKeyframeRefresh() throws {
+        final class DirectTransport: GlassActTransport, @unchecked Sendable {
+            var maxDatagramSize: Int { 1452 }
+            var videoBacklogBytes: Int { 0 }
+            var onControl: ((Data) -> Void)?
+            var onDatagram: ((Data) -> Void)?
+            var onVideo: ((Data) -> Void)?
+            weak var peer: DirectTransport?
+
+            func sendControl(_ data: Data) { peer?.onControl?(data) }
+            func sendDatagram(_ data: Data) { peer?.onDatagram?(data) }
+            func sendVideo(_ data: Data) { peer?.onVideo?(data) }
+        }
+
+        let width = 512, height = 384 // 8×6 = 48 64×64 tiles (> pinnedFormMinTiles = 32)
+        let hostQueue = DispatchQueue(label: "test.gsc4.refine.host", qos: .userInteractive)
+        let viewerQueue = DispatchQueue(label: "test.gsc4.refine.viewer", qos: .userInteractive)
+        let hostSide = DirectTransport()
+        let viewerSide = DirectTransport()
+        hostSide.peer = viewerSide
+        viewerSide.peer = hostSide
+
+        let writtenStats = Mutex<[GSCRegionEncoder.FrameStats]>([])
+        let encoderRef = Mutex<GSCRegionEncoder?>(nil)
+        let host = HostEngine(
+            width: width, height: height, transport: hostSide,
+            videoEncoderFactory: { codec in
+                guard codec == VideoCodec.gsc4 else { return nil }
+                let enc = GSCRegionEncoder(callbackQueue: hostQueue)
+                enc.targetPercent = 12
+                enc.setBitrateCap(1_500_000)
+                enc.onWritten = { stat in writtenStats.withLock { $0.append(stat) } }
+                encoderRef.withLock { $0 = enc }
+                return enc
+            },
+            videoCodecPreference: [VideoCodec.gsc4],
+            videoAV1FromGlassAct: false
+        )
+        host.crispLANMotionGating = false
+        host.overlayHandoff = false
+        host.assumeFastLinkForTests()
+        host.rateLimit = .capped(bytesPerSecond: 187_500) // 1.5 Mbps forces inter motion to q >= 24
+
+        let vDecoders = ViewerVideoDecoders(caps: WireCaps.videoGSC4 | WireCaps.videoHEVC) { codec in
+            codec == VideoCodec.gsc4 ? GSCRegionDecoder(backend: .cpu) : nil
+        }
+        let viewer = ViewerEngine(transport: viewerSide, videoDecoders: vDecoders)
+
+        var simUS: UInt64 = 100_000
+        let simNow = Mutex<UInt64>(simUS)
+        hostSide.onControl = { d in hostQueue.async { host.handleControl(d, nowUS: simNow.withLock { $0 }) } }
+        viewerSide.onControl = { d in viewerQueue.async { viewer.handleControl(d, nowUS: simNow.withLock { $0 }) } }
+        viewerSide.onDatagram = { d in viewerQueue.async { viewer.handleDatagram(d, nowUS: simNow.withLock { $0 }) } }
+        viewerSide.onVideo = { d in viewerQueue.async { viewer.handleVideo(d, nowUS: simNow.withLock { $0 }) } }
+
+        hostQueue.sync { host.start(nowUS: simUS) }
+
+        func waitUntil(_ timeoutS: Double = 8.0, _ pred: @escaping @Sendable () -> Bool) -> Bool {
+            let end = DispatchTime.now() + .milliseconds(Int(timeoutS * 1000))
+            while DispatchTime.now() < end {
+                if pred() { return true }
+                Thread.sleep(forTimeInterval: 0.005)
+            }
+            return pred()
+        }
+
+        try #require(waitUntil {
+            hostQueue.sync { host.state == .running } && viewerQueue.sync { viewer.state == .running }
+        })
+
+        func gradientMotionFrame(_ step: Int) -> [UInt8] {
+            var bgra = [UInt8](repeating: 255, count: width * height * 4)
+            let seed = UInt32(truncatingIfNeeded: step) &* 0x9E37_79B9 &+ 0x6A09_E667
+            let slopeX = 72 + (step * 23) % 85
+            let slopeY = 64 + (step * 31) % 79
+            for y in 0..<height {
+                for x in 0..<width {
+                    var h = UInt32(truncatingIfNeeded: x) &* 374_761_393
+                        &+ UInt32(truncatingIfNeeded: y) &* 668_265_263 &+ seed
+                    h = (h ^ (h >> 13)) &* 1_274_126_177
+                    h ^= h >> 16
+                    let grain = Int(h & 31) - 15
+                    let wave = Int(((x &* (step + 3)) ^ (y &* (step + 5))) & 23)
+                    let r = 40 + (x * slopeX) / width + (y * 38) / height + grain
+                    let g = 36 + (y * slopeY) / height + (x * 24) / width + wave
+                    let b = 48 + ((x + height - y) * 52) / (width + height) + ((grain + wave) / 2)
+                    let o = (y * width + x) * 4
+                    bgra[o] = UInt8(clamping: b)
+                    bgra[o + 1] = UInt8(clamping: g)
+                    bgra[o + 2] = UInt8(clamping: r)
+                    bgra[o + 3] = 255
+                }
+            }
+            return bgra
+        }
+
+        func viewerRGBSSE(against expected: [UInt8]) -> UInt64 {
+            viewerQueue.sync {
+                var sse: UInt64 = 0
+                _ = viewer.withPresentSources { canvas, overlay, showsOverlay in
+                    let src = overlay ?? canvas
+                    for y in 0..<height {
+                        for x in 0..<width {
+                            let tileIdx = (y / 64) * (width / 64) + (x / 64)
+                            let base = (showsOverlay(tileIdx) && overlay != nil) ? overlay! : src
+                            let o = (y * width + x) * 4
+                            let db = Int(base[o]) - Int(expected[o])
+                            let dg = Int(base[o + 1]) - Int(expected[o + 1])
+                            let dr = Int(base[o + 2]) - Int(expected[o + 2])
+                            sse &+= UInt64(db * db + dg * dg + dr * dr)
+                        }
+                    }
+                }
+                return sse
+            }
+        }
+
+        var finalMotion: [UInt8] = []
+        for step in 0..<7 {
+            simUS += 16_667
+            simNow.withLock { $0 = simUS }
+            let pic = gradientMotionFrame(step)
+            finalMotion = pic
+            let t = simUS
+            let sentBeforeStep = hostQueue.sync { host.stats.videoFramesSent }
+            hostQueue.sync {
+                pic.withUnsafeBytes {
+                    host.encodeTick(frame: $0, bytesPerRow: width * 4, dirtyRects: nil,
+                                    captureTimestampUS: t, nowUS: t)
+                }
+            }
+            // Wait for the submitted video frame to finish encoding on workerQueue before the next tick.
+            if hostQueue.sync(execute: { host.activeVideoRegionCount > 0 }) {
+                try #require(waitUntil(5.0) {
+                    hostQueue.sync { host.stats.videoFramesSent > sentBeforeStep }
+                })
+            }
+        }
+
+        let sentBeforePause = hostQueue.sync { host.stats.videoFramesSent }
+        try #require(sentBeforePause >= 2)
+        try #require(waitUntil(5.0) {
+            viewerQueue.sync { viewer.stats.videoFramesApplied == sentBeforePause }
+        })
+
+        let enc = try #require(encoderRef.withLock { $0 })
+        let statsBefore = writtenStats.withLock { $0 }
+        let lastMotionStat = try #require(statsBefore.last)
+        #expect(!lastMotionStat.isKey)
+        #expect(lastMotionStat.qUsed >= GSCRegionEncoder.postMotionRefineMinQ)
+        #expect(enc.needsPostMotionRefine)
+        let sseBeforeRefine = viewerRGBSSE(against: finalMotion)
+        #expect(sseBeforeRefine > 0)
+
+        // Screen goes completely static (zero new capture frames) for >= gscSettleRefineUS (180 ms):
+        // HostEngine.tick alone must submit one non-sync inter settle-refinement pass!
+        simUS += HostEngine.gscSettleRefineUS + 20_000
+        simNow.withLock { $0 = simUS }
+        let refineTickUS = simUS
+        hostQueue.sync { host.tick(nowUS: refineTickUS) }
+
+        try #require(waitUntil(5.0) {
+            viewerQueue.sync { viewer.stats.videoFramesApplied == sentBeforePause + 1 }
+        }, "Idle post-motion tick must deliver one non-sync GSC4 settle refinement frame")
+
+        let statsAfter = writtenStats.withLock { $0 }
+        try #require(statsAfter.count == statsBefore.count + 1)
+        let refineStat = try #require(statsAfter.last)
+        #expect(!refineStat.isKey, "post-motion GSC4 settle pass must be a compact inter frame, not a keyframe")
+        #expect(refineStat.qUsed <= lastMotionStat.qUsed - GSCRegionEncoder.postMotionRefineStepDownQ)
+        #expect(refineStat.sb32Changed > 0, "k_enc_wake_refine_sbs must wake distorted reference superblocks")
+        #expect(!enc.needsPostMotionRefine)
+        #expect(hostQueue.sync { host.stats.videoRefreshes == 0 })
+
+        let sseAfterRefine = viewerRGBSSE(against: finalMotion)
+        #expect(sseAfterRefine < sseBeforeRefine,
+                "post-motion GSC4 settle pass must reduce RGB distortion (\(sseAfterRefine) vs \(sseBeforeRefine))")
+
+        // Further idle ticks before quiescence dissolve emit 0 additional frames (INV-10).
+        for extra in [200_000 as UInt64, 400_000 as UInt64] {
+            let nextUS = refineTickUS + extra
+            simNow.withLock { $0 = nextUS }
+            hostQueue.sync { host.tick(nowUS: nextUS) }
+        }
+        Thread.sleep(forTimeInterval: 0.05)
+        #expect(hostQueue.sync { host.stats.videoFramesSent == sentBeforePause + 1 })
+        hostQueue.sync { host.revokeMedia() }
+    }
+
     // MARK: - Stage 5C: Zero-Copy Native BGRA8 IOSurface + MetalCanvasRenderer + Watchdog
 
     private static func renderOffscreen(_ renderer: MetalCanvasRenderer, width: Int, height: Int) throws -> [UInt8] {

@@ -80,6 +80,10 @@ public protocol VideoRegionEncoder: AnyObject {
     /// Current runtime-adaptive effort tier (0 = standard defaults, > 0 = faster tier for
     /// compute-constrained GPUs), for Host telemetry. Default 0.
     var adaptiveEffortTier: Int { get }
+    /// True when the encoder holds unrefined high-quantizer motion distortion in its reference
+    /// DPB and wants one low-`Q` inter settle frame once motion pauses (`GSCRegionEncoder`, §4.6).
+    /// Default false.
+    var needsPostMotionRefine: Bool { get }
     func stop()
 }
 
@@ -98,6 +102,7 @@ public extension VideoRegionEncoder {
     func setCompactSyncRecovery(_ on: Bool) {}
     var maxPendingFrames: Int { HostEngine.videoMaxPendingFrames }
     var adaptiveEffortTier: Int { 0 }
+    var needsPostMotionRefine: Bool { false }
 }
 
 /// Video regions — viewer-side per-region decoder session. Same threading contract:

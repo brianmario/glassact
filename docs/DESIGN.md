@@ -1095,8 +1095,13 @@ first negotiated codec whose encoder starts; START carries its id.
   coded-superblock exponential model, `interLinkUS = 85 ms` thin-link burst clamp,
   tapered `highRateKeyLinkUS = 350 ms` keyframe burst above a `6.0 Mbit` floor so
   startup/thin text keyframes keep their full `1.0 s` budget while `15–40 Mbit/s`
-  WAN settle/upgrade keyframes stay compact, and zero-alloc `YCoCg-R` keyframe
-  complexity prior) and releases DPB `MTLBuffer`s immediately on `stop()`.
+  WAN settle/upgrade keyframes stay compact, zero-alloc `YCoCg-R` keyframe
+  complexity prior, and a single non-sync post-motion inter settle pass after a
+  `180 ms` pause following `q >= 20` motion so `k_enc_wake_refine_sbs` re-encodes
+  high-error reference superblocks without waiting seconds for quiescence dissolve
+  or sending a full keyframe), runs bit-exact in-loop deblock/dering postfiltering
+  on GPU (`allow_filter`-gated off sharp UI), and releases DPB `MTLBuffer`s
+  immediately on `stop()`.
   `GSCRegionDecoder` runs on all `Apple7+` Macs (M1+) and iPads (A14+/M-series,
   suppressed under iPadOS Low Power Mode and per-`HELLO` `fitsMetalWorkingSet`
   checks) with a bit-exact CPU `DecoderSession` fallback.

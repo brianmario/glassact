@@ -16,7 +16,7 @@ public import GlassActWire
 ///   so steady-state `encode` performs incremental changed-superblock copies on `callbackQueue`
 ///   with zero heap allocations and binds zero-copy via `MTLDevice.newBufferWithBytesNoCopy` on the
 ///   dedicated `.userInteractive` worker queue.
-/// - **Lifecycle & unified memory**: `prepare(done:)` warms the 35 Metal compute pipelines
+/// - **Lifecycle & unified memory**: `prepare(done:)` warms the 41 Metal compute pipelines
 ///   asynchronously into `rust/gpu-codec`'s process-wide `SharedEncoderPipelines` cache (`start`
 ///   also lazily compiles for tests and `glassact-bench`). `stop()` frees `GGSCMetalEncoder` and
 ///   its 5K DPB `MTLBuffer`s (`~1.48 GB`) immediately on the worker queue; cached pipelines keep
@@ -90,7 +90,7 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
         return estimatedWorkingSetBytes(width: width, height: height) <= maxWorkingSetBytes / 2
     }
 
-    /// Compiles and caches the 35 `GSC4` Metal encoder pipelines asynchronously on `.userInitiated` QoS.
+    /// Compiles and caches the 41 `GSC4` Metal encoder pipelines asynchronously on `.userInitiated` QoS.
     public static func prepare(done: (@Sendable (_ ready: Bool) -> Void)? = nil) {
         guard isAvailable else {
             done?(false)
@@ -131,6 +131,11 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
 
     public var codecID: UInt8 { VideoCodec.gsc4 }
     public var maxPendingFrames: Int { 3 }
+    public var needsPostMotionRefine: Bool { pendingPostMotionRefine.load(ordering: .relaxed) }
+
+    public static let postMotionRefineMinQ = 20
+    public static let postMotionRefineStepDownQ = 5
+    public static let postMotionRefineDelayUS: UInt64 = 150_000
 
     // MARK: - Rate & Bench Configuration
 
@@ -202,6 +207,10 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
     private var rate = GSCRateController(bitsPerSecond: 8_000_000)
     private var configSent = false
     private var lastEstimatedCoded64 = 1
+    private var unrefinedMotionCoded64 = 0
+    private var lastHighQ = 0
+    private var lastHighQTimeUS: UInt64 = 0
+    private let pendingPostMotionRefine = Atomic<Bool>(false)
 
     public init(callbackQueue: DispatchQueue) {
         self.callbackQueue = callbackQueue
@@ -278,7 +287,11 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
             rate.restart()
             configSent = false
             lastEstimatedCoded64 = defaultEst
+            unrefinedMotionCoded64 = 0
+            lastHighQ = 0
+            lastHighQTimeUS = 0
         }
+        pendingPostMotionRefine.store(false, ordering: .relaxed)
         return true
     }
 
@@ -340,32 +353,53 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
             }
 
             let forceKey = forceSync || ctx.streamNeedsKey
+            let settleCap64 = max(1, sbTotal64 / 24)
             let qChosen: Int
             let hadChangedMap: Bool
+            let isRefinePass: Bool
             if let self {
                 if let fixed = self.fixedQ {
                     qChosen = max(GSCRateController.hardMinQ, min(GSCRateController.hardMaxQ, fixed))
                     hadChangedMap = true
+                    isRefinePass = false
                 } else {
                     let rawBuf = UnsafeRawBufferPointer(start: slotLease.ptr, count: ctx.frameByteCount)
                     let complexity: Double? = (forceKey && self.useKeyComplexity)
                         ? GSCRateController.bgraKeyComplexity(rawBuf, width: ctx.width, height: ctx.height)
                         : nil
-                    (qChosen, hadChangedMap) = self.rateLock.withLock {
+                    (qChosen, hadChangedMap, isRefinePass) = self.rateLock.withLock {
                         let coded64: Int
                         let hasMap: Bool
+                        var refine = false
+                        var maxQOverride: Int?
                         if forceKey {
                             coded64 = sbTotal64
                             hasMap = true
                         } else if let c = codedFromMap {
-                            coded64 = c
-                            hasMap = true
+                            if c <= settleCap64,
+                               self.unrefinedMotionCoded64 > 0,
+                               timeUS >= self.lastHighQTimeUS &+ Self.postMotionRefineDelayUS {
+                                coded64 = max(c, min(sbTotal64, max(1, (self.unrefinedMotionCoded64 * 3 + 3) / 4)))
+                                hasMap = false
+                                refine = true
+                                maxQOverride = max(self.rate.minQ, self.lastHighQ - Self.postMotionRefineStepDownQ)
+                                self.pendingPostMotionRefine.store(false, ordering: .relaxed)
+                            } else {
+                                coded64 = c
+                                hasMap = true
+                            }
                         } else {
                             coded64 = self.lastEstimatedCoded64
                             hasMap = false
                         }
-                        let q = self.rate.decide(key: forceKey, coded: coded64, timeUS: timeUS, complexity: complexity)
-                        return (q, hasMap)
+                        let q = self.rate.decide(
+                            key: forceKey,
+                            coded: coded64,
+                            timeUS: timeUS,
+                            complexity: complexity,
+                            maxQOverride: maxQOverride
+                        )
+                        return (q, hasMap, refine)
                     }
                 }
             } else {
@@ -374,6 +408,7 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
             }
 
             ggsc_metal_encoder_set_q(ctx.encoder, UInt8(clamping: qChosen))
+            ggsc_metal_encoder_set_refine_pass(ctx.encoder, isRefinePass ? 1 : 0)
 
             var outPtr: UnsafePointer<UInt8>?
             var outLen = 0
@@ -423,6 +458,22 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
                 }
                 if self.fixedQ == nil {
                     self.rate.wrote(bytes: outLen, actualCoded: hadChangedMap ? nil : actualCoded64)
+                    if isKey || isRefinePass {
+                        self.unrefinedMotionCoded64 = 0
+                        self.lastHighQ = 0
+                        self.pendingPostMotionRefine.store(false, ordering: .relaxed)
+                    } else if actualCoded64 > settleCap64 {
+                        if qChosen >= Self.postMotionRefineMinQ {
+                            self.unrefinedMotionCoded64 = max(self.unrefinedMotionCoded64, actualCoded64)
+                            self.lastHighQ = qChosen
+                            self.lastHighQTimeUS = timeUS
+                            self.pendingPostMotionRefine.store(true, ordering: .relaxed)
+                        } else if actualCoded64 >= max(1, sbTotal64 / 2) {
+                            self.unrefinedMotionCoded64 = 0
+                            self.lastHighQ = 0
+                            self.pendingPostMotionRefine.store(false, ordering: .relaxed)
+                        }
+                    }
                 }
                 guard !self.configSent, isKey else { return nil }
                 let cfg = Self.makeConfig(enablePatchCache: ctx.enablePatchCache)
@@ -479,6 +530,7 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
 
     public func stop() {
         onFrame = nil
+        pendingPostMotionRefine.store(false, ordering: .relaxed)
         freeChangeHistory()
         guard let ctx = streamContext else { return }
         streamContext = nil
