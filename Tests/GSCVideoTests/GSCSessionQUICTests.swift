@@ -16,9 +16,8 @@ import Testing
 /// End-to-end real-QUIC loopback session test for Stage 5D (`HostVideoEncoders` + `QUICServer` ↔
 /// `ViewerSession` + `ViewerVideoDecoders.glassAct(av1: true, gsc4: true)`):
 /// - Verifies `ViewerSession.hostSupportsGSC4() == true` over real TLS/QUIC `HELLO` / `HELLO_OK`.
-/// - Verifies `t = 0` thin-link protection starts motion on single-region `AV1` (yielding 2-region
-///   tandem) and upgrades live in place (`1 → 1`) via `upgradeRegionCodec` to 8-bit 4:4:4 `GSC4`
-///   once `linkRoom` proves `>= 6 Mbit/s`.
+/// - Verifies `t = 0` motion forms immediately on single-region 8-bit 4:4:4 `GSC4` (`VideoCodec.gsc4`)
+///   without waiting for `LinkRoomPolicy.hasRoom`.
 /// - Exercises both native zero-copy 3-buffer `BGRA8` `IOSurface` Metal presentation (`true`) and
 ///   CPU fallback decoding (`false`) over real QUIC, plus byte-exact lossless dissolve settle.
 @Suite(.serialized, .tags(.quic), .notInFastLane,
@@ -203,28 +202,18 @@ struct GSCSessionQUICTests {
             Thread.sleep(forTimeInterval: 0.016)
         }
 
-        // 2. Before `linkRoom.hasRoom`, motion forms on single-region AV1 (yielding 2-region tandem
-        //    so the `1 → 1` GSC4 upgrade remains open).
-        var sawInitialAV1 = false
+        // 2. Motion forms immediately on single-region `VideoCodec.gsc4` (yielding 2-region tandem
+        //    without waiting for `linkRoom.hasRoom`).
+        var sawImmediateGSC4 = false
         let formDeadline = Date().addingTimeInterval(8)
-        while Date() < formDeadline && !sawInitialAV1 {
+        while Date() < formDeadline && !sawImmediateGSC4 {
             stepHost(moving: true)
-            sawInitialAV1 = serverQueue.sync {
-                host.activeVideoRegionCount == 1 && !host.isVideoTandem && host.activeVideoCodec == VideoCodec.av1
+            sawImmediateGSC4 = serverQueue.sync {
+                host.activeVideoRegionCount == 1 && !host.isVideoTandem && host.activeVideoCodec == VideoCodec.gsc4
             }
         }
-        #expect(sawInitialAV1, "motion before linkRoom must start on single-region AV1 without tandem")
-
-        // 3. Prove >= 6 Mbit/s link room and trigger the 1 Hz live `1 → 1` upgrade to `VideoCodec.gsc4`.
-        serverQueue.sync {
-            _ = host.linkRoom.noteSecond(
-                deliveredBytesPerSecond: LinkRoomPolicy.roomyBitsPerSecond / 8,
-                recentCapacityBytesPerSecond: 0,
-                reports: 1
-            )
-            host.upgradeRegionCodec(nowUS: MonotonicClock.nowUS)
-        }
-        #expect(serverQueue.sync { host.activeVideoCodec == VideoCodec.gsc4 && host.stats.videoCodecUpgrades >= 1 })
+        #expect(sawImmediateGSC4, "motion must start immediately on single-region GSC4 without waiting for linkRoom")
+        #expect(serverQueue.sync { host.stats.videoCodecUpgrades == 0 })
 
         // 4. Stream live `GSC4` motion frames over QUIC and verify presentation + zero drops.
         let renderer = nativeMetalDecode

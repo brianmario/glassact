@@ -109,6 +109,17 @@ const EF_SKIP_UNCHANGED_BGR: u32 = 1 << 9;
 const EF_SPARSE_IN_PLACE: u32 = 1 << 10;
 const EF_PRESCREEN_ACTIVE_ONLY: u32 = 1 << 11;
 const EF_REFINE_PASS: u32 = 1 << 12;
+const EF_SUB420_ONLY: u32 = 1 << 13;
+const EF_CHROMA_LF_ONLY: u32 = 1 << 14;
+const EF_COMPACT_SYNC: u32 = 1 << 15;
+const EF_HIGH_CHURN_FAST: u32 = 1 << 16;
+
+/// Dynamic rate-control flags matching `GGSC_RATE_FLAG_*` in `glassact_gsc.h`.
+pub const RATE_FLAG_DISABLE_KEY_BOOST: u32 = 1 << 0;
+pub const RATE_FLAG_CLAMP_CHROMA_420: u32 = 1 << 1;
+pub const RATE_FLAG_CLAMP_CHROMA_LF: u32 = 1 << 2;
+pub const RATE_FLAG_COMPACT_SYNC: u32 = 1 << 3;
+pub const RATE_FLAG_HIGH_CHURN_FAST: u32 = 1 << 4;
 
 // Threadgroup width for `k_enc_mb16_pass2b` / `k_enc_pass3a_mb16` (must match `MB16_TG` in `gsc4_encode.metal`)
 const MB16_TG: usize = 32;
@@ -944,6 +955,16 @@ impl MetalEncoderSession {
         self.arm_refine_pass = enable;
     }
 
+    /// Updates per-frame constrained-link rate-control flags (`RATE_FLAG_*`) without reallocating (`INV-7`).
+    #[inline]
+    pub fn set_rate_flags(&mut self, flags: u32) {
+        self.config.enable_key_boost = (flags & RATE_FLAG_DISABLE_KEY_BOOST) == 0;
+        self.config.clamp_chroma_420 = (flags & RATE_FLAG_CLAMP_CHROMA_420) != 0;
+        self.config.clamp_chroma_lf = (flags & RATE_FLAG_CLAMP_CHROMA_LF) != 0;
+        self.config.compact_sync = (flags & RATE_FLAG_COMPACT_SYNC) != 0;
+        self.config.high_churn_fast = (flags & RATE_FLAG_HIGH_CHURN_FAST) != 0;
+    }
+
     /// Read back the latest GPU-reconstructed `YCoCgFrame` (used for verification/scoring).
     pub fn recon_ycc(&self) -> YCoCgFrame {
         let n = self.frame_w * self.frame_h;
@@ -1129,6 +1150,20 @@ impl MetalEncoderSession {
         }
         if c.enable_golden {
             f |= EF_GOLDEN;
+        }
+        f
+    }
+
+    fn chroma_clamp_flags(&self, qstep: i32) -> u32 {
+        if !self.config.enable_adaptive_chroma {
+            return 0;
+        }
+        let mut f = 0u32;
+        if self.config.clamp_chroma_420 || qstep >= 83 {
+            f |= EF_SUB420_ONLY;
+        }
+        if self.config.clamp_chroma_lf || qstep >= 330 {
+            f |= EF_CHROMA_LF_ONLY;
         }
         f
     }
@@ -1405,6 +1440,7 @@ impl MetalEncoderSession {
             b8_vote_step,
             num_gmvs: 0,
             enable_flags: self.enable_flags()
+                | self.chroma_clamp_flags(qstep)
                 | if from_bgra { EF_FROM_BGRA } else { 0 }
                 | if skip_unchanged_bgr {
                     EF_SKIP_UNCHANGED_BGR
@@ -1450,6 +1486,14 @@ impl MetalEncoderSession {
             // =========================================================================
             // KEY FRAME: ENTIRE ENCODE IN ONE SINGLE MTLCommandBuffer!
             // =========================================================================
+            let skip_key_ibc = self.config.compact_sync || qstep >= 550;
+            let run_key_ibc = self.config.enable_ibc && !skip_key_ibc;
+            if skip_key_ibc {
+                uniforms.enable_flags &= !EF_IBC;
+            }
+            if self.config.compact_sync {
+                uniforms.enable_flags |= EF_COMPACT_SYNC;
+            }
             let t_gw = Instant::now();
             let pool = AutoreleasePool::new();
             let cb = self.ctx.command_buffer(&pool)?;
@@ -1457,7 +1501,7 @@ impl MetalEncoderSession {
             // Clear tiny control buffers in unified L1/SLC on CPU while GPU is idle; use Blit only for 24 MB IBC hash tables!
             self.counters_buf.zero_prefix(NUM_COUNTERS * 4);
             self.coarse_needed.as_mut_slice::<u8>(total_ct).fill(1);
-            if self.config.enable_ibc {
+            if run_key_ibc {
                 self.ibc_pinned.zero_prefix(nblocks.div_ceil(32) * 4);
                 self.ibc_mv_freq.zero_prefix(IBC_FREQ_SIZE * 4);
                 if width < 16 || height < 16 {
@@ -1510,7 +1554,7 @@ impl MetalEncoderSession {
                 enc.set_buffer(11, &self.sb32_dec, 0);
                 enc.dispatch_threadgroups(MTLSize::new(total_ct, 1, 1), MTLSize::new(32, 1, 1));
 
-                if self.config.enable_ibc && width >= 16 && height >= 16 {
+                if run_key_ibc && width >= 16 && height >= 16 {
                     enc.set_pipeline(&self.psos.pso_key_ibc_hash);
                     enc.set_buffer(0, &self.cur_ycc, 0);
                     enc.set_buffer(1, &self.sb32_dec, 0);
@@ -1552,7 +1596,7 @@ impl MetalEncoderSession {
                     &uniforms,
                     true,
                     true,
-                    true,
+                    run_key_ibc,
                     None,
                     filter_mode,
                 );
@@ -1717,7 +1761,10 @@ impl MetalEncoderSession {
                 uniforms.chroma_qstep = chroma_qstep;
                 uniforms.lambda = lambda;
                 uniforms.q_px = q_px;
-                uniforms.enable_flags |= EF_REFINE_PASS;
+                uniforms.enable_flags = (uniforms.enable_flags
+                    & !(EF_SUB420_ONLY | EF_CHROMA_LF_ONLY))
+                    | self.chroma_clamp_flags(qstep)
+                    | EF_REFINE_PASS;
                 uniforms.refine_sse_thresh = (lambda * 12.0).max(96.0);
                 let t_gw_ref = Instant::now();
                 {
@@ -1799,11 +1846,24 @@ impl MetalEncoderSession {
                 }
             } else {
                 // Rank top MAX_GLOBAL_MVS = 15 global shifts on CPU (~0.02 ms; skipped when !ran_gmv!)
+                let mut max_nz_int = 0u32;
                 if ran_gmv {
                     let t_gmv = Instant::now();
                     let qpel_n = if width >= 2560 { 48 } else { 80 };
-                    global_mvs_len = self.rank_global_mvs_into(qpel_n, &mut global_mvs_buf);
+                    let (n_gmvs, nz_i) = self.rank_global_mvs_into(qpel_n, &mut global_mvs_buf);
+                    global_mvs_len = n_gmvs;
+                    max_nz_int = nz_i;
                     cpu_gmv_s = t_gmv.elapsed().as_secs_f64();
+                }
+
+                let high_churn_fast = (uniforms.enable_flags & EF_REFINE_PASS) == 0
+                    && (self.config.high_churn_fast
+                        || (total_sbs >= 3600
+                            && cb1_sb_changed * 3 >= total_sbs * 2
+                            && max_nz_int < 96));
+                if high_churn_fast {
+                    uniforms.enable_flags = (uniforms.enable_flags & !EF_IBC) | EF_HIGH_CHURN_FAST;
+                    uniforms.poor_thresh = (total_sbs / 5).max(poor_thresh) as u32;
                 }
 
                 let global_mvs = &global_mvs_buf[..global_mvs_len];
@@ -1829,9 +1889,11 @@ impl MetalEncoderSession {
                     uniforms.enable_flags |= EF_PRESCREEN_ACTIVE_ONLY;
                 }
                 uniforms.blit_copied_prev0 = u32::from(use_blit_prev0);
-                let may_have_coarse = sb_changed_count >= poor_thresh;
-                let may_run_inter_ibc =
-                    self.config.enable_ibc && (ibc_y_stride == 1 || sb_changed_count >= 6);
+                let eff_poor_thresh = uniforms.poor_thresh as usize;
+                let may_have_coarse = sb_changed_count >= eff_poor_thresh;
+                let may_run_inter_ibc = self.config.enable_ibc
+                    && !high_churn_fast
+                    && (ibc_y_stride == 1 || sb_changed_count >= 6);
 
                 // Clear small control buffers in unified memory while GPU is idle between CB 1 and CB 2
                 // (~2.5 us max, so CB 2 only creates a `MTLBlitCommandEncoder` when `use_blit_prev0` copies `recon_dpb`!)
@@ -2545,13 +2607,14 @@ impl MetalEncoderSession {
         &mut self,
         qpel_n: usize,
         out: &mut [(u8, i16, i16); MAX_GLOBAL_MVS],
-    ) -> usize {
+    ) -> (usize, u32) {
         let keys = self.gmv_vote_keys.as_slice::<u32>(GMV_VOTE_SIZE);
         let counts = self.gmv_vote_counts.as_slice::<u32>(GMV_VOTE_SIZE);
         for list in &mut self.gmv_per_ref {
             list.clear();
         }
         self.gmv_ranked.clear();
+        let mut max_nz_int = 0u32;
 
         for (&k, &c) in keys.iter().zip(counts.iter()) {
             if (k & 0x8000_0000) == 0 || c < 4 {
@@ -2563,6 +2626,9 @@ impl MetalEncoderSession {
             }
             let dx = (((k >> 13) & 0x1FFF) as i32 - 2048) as i16;
             let dy = ((k & 0x1FFF) as i32 - 2048) as i16;
+            if ridx != 0 || dx != 0 || dy != 0 {
+                max_nz_int = max_nz_int.max(c);
+            }
             self.gmv_per_ref[ridx].push(((dx, dy), c));
         }
 
@@ -2618,7 +2684,7 @@ impl MetalEncoderSession {
         for (dst, &(mv, _)) in out[..n].iter_mut().zip(self.gmv_ranked.iter().take(n)) {
             *dst = mv;
         }
-        n
+        (n, max_nz_int)
     }
 
     fn compute_refresh_mask(
@@ -4831,5 +4897,82 @@ mod tests {
             .encode_bgra_strided_borrow(&f1, w * 4, w, h, false)
             .unwrap();
         assert_eq!(info_after.sb_changed, 0);
+    }
+
+    #[test]
+    fn metal_encoder_thin_link_flags_compact_sync_and_high_churn_bit_exact() {
+        if !MetalContext::has_capable_gpu() {
+            return;
+        }
+        // Test both 32-aligned (192x128) and unaligned partial-edge (194x130) frames!
+        for &(w, h) in &[(192usize, 128usize), (194, 130)] {
+            let mut enc = MetalEncoderSession::new_sized(
+                EncoderConfig {
+                    q: 32,
+                    ..Default::default()
+                },
+                w,
+                h,
+            )
+            .unwrap();
+            let mut cpu_dec = DecoderSession::new_capped(true, w as u32, h as u32).unwrap();
+            let mut gpu_dec = MetalDecoderSession::new_capped(true, w as u32, h as u32).unwrap();
+
+            let f0 = make_synthetic_desktop_bgra(w, h, 0);
+            let f1 = make_synthetic_desktop_bgra(w, h, 2);
+            let f2 = make_synthetic_desktop_bgra(w, h, 5);
+
+            // 1. Sub420-only clamp at q = 30 (below q = 36 threshold, forced via rate flags)
+            enc.set_q(30);
+            enc.set_rate_flags(RATE_FLAG_DISABLE_KEY_BOOST | RATE_FLAG_CLAMP_CHROMA_420);
+            let r0 = enc.encode_bgra(&f0, w, h, true).unwrap();
+            assert_eq!(r0.breakdown.chroma_444, 0);
+            let c0 = cpu_dec.decode_frame(&r0.bytes).unwrap();
+            let g0 = gpu_dec.decode_frame(&r0.bytes).unwrap();
+            assert_eq!(enc.recon_ycc(), c0);
+            assert_eq!(c0, g0);
+
+            // 2. LF chroma clamp + high-churn fast inter at q = 54
+            enc.set_q(54);
+            enc.set_rate_flags(
+                RATE_FLAG_DISABLE_KEY_BOOST
+                    | RATE_FLAG_CLAMP_CHROMA_420
+                    | RATE_FLAG_CLAMP_CHROMA_LF
+                    | RATE_FLAG_HIGH_CHURN_FAST,
+            );
+            let r1 = enc.encode_bgra(&f1, w, h, false).unwrap();
+            assert_eq!(r1.breakdown.chroma_444, 0);
+            assert_eq!(r1.breakdown.b8_ibc, 0);
+            let c1 = cpu_dec.decode_frame(&r1.bytes).unwrap();
+            let g1 = gpu_dec.decode_frame(&r1.bytes).unwrap();
+            assert_eq!(enc.recon_ycc(), c1);
+            assert_eq!(c1, g1);
+
+            // 3. Compact sync keyframe at q = 63 (`qstep = 861`) + subsequent inter frame
+            enc.set_q(63);
+            enc.set_rate_flags(
+                RATE_FLAG_DISABLE_KEY_BOOST
+                    | RATE_FLAG_CLAMP_CHROMA_420
+                    | RATE_FLAG_CLAMP_CHROMA_LF
+                    | RATE_FLAG_COMPACT_SYNC,
+            );
+            let rk = enc.encode_bgra(&f1, w, h, true).unwrap();
+            assert_eq!(rk.breakdown.b8_ibc, 0);
+            assert_eq!(rk.breakdown.chroma_444, 0);
+            assert!(rk.bytes.len() < r0.bytes.len());
+            let ck = cpu_dec.decode_frame(&rk.bytes).unwrap();
+            let gk = gpu_dec.decode_frame(&rk.bytes).unwrap();
+            assert_eq!(enc.recon_ycc(), ck);
+            assert_eq!(ck, gk);
+
+            enc.set_q(48);
+            enc.set_rate_flags(RATE_FLAG_DISABLE_KEY_BOOST | RATE_FLAG_CLAMP_CHROMA_420);
+            let r2 = enc.encode_bgra(&f2, w, h, false).unwrap();
+            assert_eq!(r2.breakdown.chroma_444, 0);
+            let c2 = cpu_dec.decode_frame(&r2.bytes).unwrap();
+            let g2 = gpu_dec.decode_frame(&r2.bytes).unwrap();
+            assert_eq!(enc.recon_ycc(), c2);
+            assert_eq!(c2, g2);
+        }
     }
 }

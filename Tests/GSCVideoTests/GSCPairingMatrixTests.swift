@@ -18,9 +18,9 @@ import Testing
 ///   default `HEVC`, iPad Low Power Mode, tight working-set rejecting oversized canvas, released
 ///   26.10–26.11 hardware-AV1 Viewer `0x03`, released `HEVC`-only Viewer `0x01`)
 /// - × Every `ColorMode` (`.sRGB8`, `.p3_8`, `.p3_10`, `.p3HDR10`)
-/// - Across both `t = 0` (`!linkRoom.hasRoom`, `< 6 Mbit/s` thin-link protection) and `t = 1 s`
-///   (`linkRoom.hasRoom`, live `1 → 1` `GSC4` upgrade or `1 → 2` 2-region spatial tandem upgrade
-///   when `GSC4` refuses the current grid's working set).
+/// - Across both `t = 0` (`!linkRoom.hasRoom`, immediate `GSC4` selection or immediate 2-region
+///   spatial tandem fallback when `GSC4` refuses the current grid's working set) and `t = 1 s`
+///   (`linkRoom.hasRoom`, live `1 → 1` upgrade for legacy `libaom` AV1).
 @Suite struct GSCPairingMatrixTests {
     enum Maker: UInt8, Equatable, Sendable {
         case hevc = 0
@@ -316,15 +316,19 @@ import Testing
         let canTandemBase = !host.isOldRelease && !viewer.isOldRelease
             && host.av1FromGlassAct && av1Negotiated && viewerOffersMultiRegion
 
-        // At t = 0 (`!linkRoom.hasRoom`, thin-link safe start):
-        // - GSC4 is held back whenever AV1 or HEVC is also negotiated.
-        // - If GSC4 is negotiated, tandem yields at t = 0 (`!gsc4UnavailableForCurrentGrid`)
-        //   so the `t = 1 s` `1 → 1` GSC4 upgrade remains open!
-        // - If GSC4 is NOT negotiated (e.g. 10-bit/HDR, GLASSACT_NO_GSC4=1, Low Power Mode,
-        //   tight working set, or GSC4 toggle off), tandem engages immediately at t = 0 when eligible.
+        // At t = 0 (`!linkRoom.hasRoom`):
+        // - GSC4 starts immediately when negotiated and `gsc4AllowsStart` (clamping transform
+        //   chroma to 4:2:0 on `< 6 Mbit/s` links while keeping UI screen-content blocks 4:4:4).
+        // - If GSC4 is negotiated and refuses the grid (`newWorkingSetRefused`), `formRegion`
+        //   immediately latches `gsc4UnavailableForCurrentGrid` and falls back to 2-region tandem
+        //   (if `canTandemBase`) or single-region AV1/HEVC at t = 0!
+        // - Legacy libaom AV1 (`oldReleasedAppleSilicon`) starts on HEVC until `linkRoom.hasRoom`.
         let initialRegions: Int
         let initialCodec: UInt8
-        if canTandemBase && !gsc4Negotiated {
+        if gsc4Negotiated && host.gsc4AllowsStart {
+            initialRegions = 1
+            initialCodec = VideoCodec.gsc4
+        } else if canTandemBase {
             initialRegions = 2
             initialCodec = VideoCodec.av1
         } else if av1Negotiated && host.av1FromGlassAct {
@@ -336,10 +340,7 @@ import Testing
         }
 
         // At t = 1 s (`linkRoom.hasRoom`, >= 20 Mbit/s proven):
-        // - If GSC4 was negotiated and `gsc4AllowsStart`, live region upgrades `1 → 1` to GSC4!
-        // - If GSC4 was negotiated and refused the grid (`newWorkingSetRefused`), `gsc4UnavailableForCurrentGrid`
-        //   latches and `upgradeRegionCodec` immediately upgrades `1 → 2` to 2-region tandem (if `canTandemBase`)
-        //   or stays on 1-region AV1/HEVC!
+        // - GSC4 and Glass Act AV1 / tandem stay on their immediate t = 0 configuration.
         // - Legacy libaom AV1 (`oldReleasedAppleSilicon`) upgrades `1 → 1` from HEVC to AV1.
         let roomyRegions: Int
         let roomyCodec: UInt8

@@ -49,9 +49,16 @@ GGSCMetalEncoder *ggsc_metal_encoder_new(
     uint32_t width,
     uint32_t height
 );
+#define GGSC_RATE_FLAG_DISABLE_KEY_BOOST (1u << 0)
+#define GGSC_RATE_FLAG_CLAMP_CHROMA_420  (1u << 1)
+#define GGSC_RATE_FLAG_CLAMP_CHROMA_LF   (1u << 2)
+#define GGSC_RATE_FLAG_COMPACT_SYNC      (1u << 3)
+#define GGSC_RATE_FLAG_HIGH_CHURN_FAST   (1u << 4)
+
 void ggsc_metal_encoder_free(GGSCMetalEncoder *enc);
 void ggsc_metal_encoder_set_q(GGSCMetalEncoder *enc, uint8_t q);
 void ggsc_metal_encoder_set_refine_pass(GGSCMetalEncoder *enc, int enable);
+void ggsc_metal_encoder_set_rate_flags(GGSCMetalEncoder *enc, uint32_t flags);
 int ggsc_metal_encoder_encode_bgra(
     GGSCMetalEncoder *enc,
     const uint8_t *bgra,

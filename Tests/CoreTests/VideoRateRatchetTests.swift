@@ -1,6 +1,7 @@
 import Foundation
 import Testing
 @testable import GlassActCore
+import GlassActSync
 import GlassActTransport
 import GlassActWire
 import GlassActTestSupport
@@ -313,34 +314,50 @@ import GlassActTestSupport
             func stop() {}
         }
 
+        let gsc4Ready = Mutex(false)
         let h = Harness(
             width: 512, height: 512, video: true,
             hostCodecs: [VideoCodec.gsc4, VideoCodec.av1],
             viewerCodecs: [VideoCodec.gsc4, VideoCodec.av1],
-            encoderFactory: { codec in StubCodecEncoder(codecID: codec) },
+            encoderFactory: { codec in
+                if codec == VideoCodec.gsc4 && !gsc4Ready.withLock({ $0 }) { return nil }
+                return StubCodecEncoder(codecID: codec)
+            },
             decoderFactory: { AcceptAllDecoder() },
             hostAV1FromGlassAct: true
         )
         var rng = SplitMix64(seed: 9106)
         h.frame.fillRandom(&rng)
-        // Before `linkRoom.hasRoom`, the region starts on single-region AV1 (20 Mbps ceiling).
+        // While GSC4 pipelines are still compiling (`gsc4Ready == false`), the region starts on
+        // single-region AV1 (20 Mbps ceiling, 80 kbps floor).
         h.encodeFrame()
         #expect(h.host.activeVideoCodec == VideoCodec.av1)
         #expect(h.host.videoRate.maxRateBytesPerSecond == VideoRateController.maxRate)
+        #expect(h.host.videoRate.minRateBytesPerSecond == VideoRateController.hybridMinRate)
 
-        // Stream >= 6 Mbps of real video frames across > 1 s so Viewer RECEIVED reports lift
-        // `linkRoom.hasRoom` and the 1 Hz tick hot-upgrades `1 -> 1` to GSC4 (40 Mbps ceiling).
-        for _ in 0..<40 {
+        // Once GSC4 finishes compiling (`gsc4Ready = true`), the 1 Hz tick hot-upgrades `1 -> 1`
+        // to GSC4 (40 Mbps ceiling, 80 kbps floor).
+        gsc4Ready.withLock { $0 = true }
+        for _ in 0..<25 {
             h.frame.fillRect(x: 0, y: 0, w: 256, h: 256, &rng)
             h.run(untilUS: h.now + 50_000)
             h.encodeFrame(dirtyRects: [DirtyRect(x: 0, y: 0, width: 256, height: 256)])
         }
         #expect(h.host.activeVideoCodec == VideoCodec.gsc4)
         #expect(h.host.videoRate.maxRateBytesPerSecond == VideoRateController.gsc4MaxRate)
+        #expect(h.host.videoRate.minRateBytesPerSecond == VideoRateController.hybridMinRate)
 
-        // Dissolving restores the default 20 Mbps ceiling.
+        // Dissolving restores the default 20 Mbps ceiling; re-forming when `gsc4Ready == true`
+        // immediately starts on GSC4 at 40 Mbps ceiling without waiting for `linkRoom`.
         h.host.dissolveRegion(nowUS: h.now)
         #expect(h.host.videoRate.maxRateBytesPerSecond == VideoRateController.maxRate)
+        for _ in 0..<4 {
+            h.frame.fillRandom(&rng)
+            h.run(untilUS: h.now + 20_000)
+            h.encodeFrame()
+        }
+        #expect(h.host.activeVideoCodec == VideoCodec.gsc4)
+        #expect(h.host.videoRate.maxRateBytesPerSecond == VideoRateController.gsc4MaxRate)
     }
 
     @Test func postDissolveWanBurstIsCappedFromVlinkAndLinkRxBeforeLinkEstimateEngages() {

@@ -26,7 +26,7 @@ use crate::screen::{
     find_inter_ibc_matches, fit_palette_8x8, is_flat_8x8, plan_parallel_ibc,
 };
 use crate::transform::{
-    TX_SCALE, TxType, dequantize_and_inv_tx_2d, nb_mag_rev, quantize_block_rdoq_cg, scan_order,
+    TX_SCALE, TxType, dequantize_and_inv_tx_2d, nb_mag_rev, quantize_block_rdoq_cg_ext, scan_order,
 };
 
 pub(crate) const MAGIC: &[u8; 4] = b"GSC4";
@@ -274,6 +274,15 @@ pub struct EncoderConfig {
     pub enable_golden: bool,
     /// Code key frames slightly finer (`0.80x` qstep) as a cleaner reference for inter frames.
     pub enable_key_boost: bool,
+    /// Clamp transform chroma to `{Zero, Sub420}` (`4:2:0`, skipping `Full444` while preserving
+    /// `4:4:4` on `B8_PALETTE`, `B8_IBC`, `B8_CACHE`, and `Solid`) on constrained `< 6 Mbit/s` links.
+    pub clamp_chroma_420: bool,
+    /// Clamp `Sub420` chroma transforms to low frequencies (`4:1:0`-equivalent) on `< 1.5 Mbit/s` links.
+    pub clamp_chroma_lf: bool,
+    /// Compact thin-link / Rung 1 sync keyframe mode (`1/8`-scale Coarse + `SB32_INTRA`, skipping Key IBC).
+    pub compact_sync: bool,
+    /// Force high-churn non-translational 5K inter fast tier (auto-engaged on stationary full-frame grain).
+    pub high_churn_fast: bool,
     /// Number of encoder worker threads (`0` = auto `std::thread::available_parallelism()`, `1` = single-threaded).
     /// Encoding is 100% bit-identical across all thread counts.
     pub threads: usize,
@@ -293,6 +302,10 @@ impl Default for EncoderConfig {
             enable_qpel: true,
             enable_golden: true,
             enable_key_boost: true,
+            clamp_chroma_420: false,
+            clamp_chroma_lf: false,
+            compact_sync: false,
+            high_churn_fast: false,
             threads: 0,
         }
     }
@@ -372,23 +385,25 @@ impl EncoderConfig {
     pub fn qstep(&self) -> i32 {
         let q = (self.q as f64).clamp(1.0, 63.0);
         let step = 4.0 * (2.0_f64).powf((q - 1.0) / 8.0);
-        (step.round() as i32).clamp(4, 512)
+        (step.round() as i32).clamp(4, 1024)
     }
 
     /// YCoCg-R chroma (`Co = R-B`, `Cg = G-(R+B)/2`) has ~2x the numerical dynamic range of
     /// BT.709 `Cb/Cr` (`-255..255` vs `-128..127`), and human vision has lower high-frequency
     /// chroma acuity: use `2.25x` for `Q <= 33` (`qstep <= 64`) and `2.50x` for `Q = 34..39`
-    /// (`qstep <= 112`) to prevent tint banding on smooth ramps, tapering to `3.50x` at `Q >= 40`
-    /// so thin-link WAN (`q = 42+`) never overspends on high-frequency photo chroma.
+    /// (`qstep <= 112`) to prevent tint banding on smooth ramps, tapering to `3.50x` at `Q = 40..48`
+    /// (`qstep <= 240`) and `4.50x` at `Q >= 49` so `< 1.5 Mbit/s` thin links never overspend on chroma.
     pub fn chroma_qstep_for(qstep: i32) -> i32 {
         let raw = if qstep <= 64 {
             (qstep * 9 + 2) / 4
         } else if qstep <= 112 {
             (qstep * 5 + 1) / 2
-        } else {
+        } else if qstep <= 240 {
             (qstep * 7 + 1) / 2
+        } else {
+            (qstep * 9 + 1) / 2
         };
-        raw.clamp(4, 1024)
+        raw.clamp(4, 4096)
     }
 
     /// Optimal 4:2:0 subsampled chroma step is `Q_444 / 2`, because each 2x2-downsampled
@@ -3645,13 +3660,33 @@ fn quantize_rdoq_model(
     dequant: &mut [i32],
     recon_res: &mut [i16],
 ) -> bool {
+    quantize_rdoq_model_lf(
+        residual, n, tx, qstep, is_chroma, false, lambda_eff, model, q2d, dequant, recon_res,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn quantize_rdoq_model_lf(
+    residual: &[i16],
+    n: usize,
+    tx: TxType,
+    qstep: i32,
+    is_chroma: bool,
+    lf_only: bool,
+    lambda_eff: f64,
+    model: &RansModel,
+    q2d: &mut [i16],
+    dequant: &mut [i32],
+    recon_res: &mut [i16],
+) -> bool {
     let cbp_ctx = if is_chroma { CTX_CBP_C } else { CTX_CBP_Y };
-    quantize_block_rdoq_cg(
+    quantize_block_rdoq_cg_ext(
         residual,
         n,
         tx,
         qstep,
         lambda_eff,
+        lf_only,
         |gx, gy, abs_q, nb, is_imp| cost_coeff_cg(model, is_chroma, n, gx, gy, abs_q, nb, is_imp),
         |cg_nb, coded| model.symbol_bits(cg_coded_ctx(is_chroma, cg_nb), u8::from(coded)),
         |last_cg| {
@@ -3877,6 +3912,8 @@ fn encode_residual_rd(
     let mut best_c_cost = sse_c_zero + c_lam * bits_c_zero;
 
     if sse_c_zero > c_gate {
+        let sub420_only = cfg.enable_adaptive_chroma && (cfg.clamp_chroma_420 || qstep >= 83);
+        let lf_c = cfg.enable_adaptive_chroma && (cfg.clamp_chroma_lf || qstep >= 330);
         if cfg.enable_adaptive_chroma {
             let sn = n / 2;
             let scount = sn * sn;
@@ -3890,24 +3927,26 @@ fn encode_residual_rd(
             let mut dq = [0i32; 256];
             let mut r_sco = [0i16; 256];
             let mut r_scg = [0i16; 256];
-            let nz_co = quantize_rdoq_model(
+            let nz_co = quantize_rdoq_model_lf(
                 &s_co[..scount],
                 sn,
                 TxType::DctDct,
                 q420,
                 true,
+                lf_c,
                 c_lam / (wco * 4.0),
                 model,
                 &mut qco[..scount],
                 &mut dq[..scount],
                 &mut r_sco[..scount],
             );
-            let nz_cg = quantize_rdoq_model(
+            let nz_cg = quantize_rdoq_model_lf(
                 &s_cg[..scount],
                 sn,
                 TxType::DctDct,
                 q420,
                 true,
+                lf_c,
                 c_lam / (wcg * 4.0),
                 model,
                 &mut qcg[..scount],
@@ -3945,9 +3984,10 @@ fn encode_residual_rd(
         }
 
         // Test Full444 on 8x8/16x16 blocks when Sub420 left meaningful sharp chroma residual (colored text!).
-        // On 32x32 smooth/photo blocks, Sub420 saves substantial chroma bits at equal perceptual quality.
-        let allow_444 = !cfg.enable_adaptive_chroma
-            || (n <= 16 && best_c_sse > c_lam * (count as f64 / 14.0).max(4.5));
+        // On constrained links (`< 6 Mbit/s` or `q >= 36`), skip Full444 while keeping Palette8/IBC8/Cache8/Solid in 4:4:4.
+        let allow_444 = !sub420_only
+            && (!cfg.enable_adaptive_chroma
+                || (n <= 16 && best_c_sse > c_lam * (count as f64 / 14.0).max(4.5)));
         if allow_444 {
             let ctx_c = if best_tx == TxType::Idtx {
                 TxType::Idtx
@@ -4345,6 +4385,22 @@ fn div_round_i64(num: i64, den: i64) -> i64 {
     }
 }
 
+fn is_bimodal_ui_32(sy32: &[i16; 1024]) -> bool {
+    let mut flat_cnt = 0usize;
+    let mut max_step = 0i32;
+    for r in 0..32usize {
+        let row = r * 32;
+        for c in 0..31usize {
+            let ad = (sy32[row + c] as i32 - sy32[row + c + 1] as i32).abs();
+            if ad <= 1 {
+                flat_cnt += 1;
+            }
+            max_step = max_step.max(ad);
+        }
+    }
+    flat_cnt >= 440 && max_step >= 32
+}
+
 fn mb16_split8_ui_proxy(
     sy16: &[i16; 256],
     sco16: &[i16; 256],
@@ -4701,6 +4757,14 @@ impl EncoderSession {
         let mut ready = vec![false; nblocks];
 
         // 2A. Parallel 32x32 Inter with residual on remaining full 32x32 inter SBs!
+        let non_trans_gmvs = global_mvs
+            .iter()
+            .all(|&(r, gx, gy)| r == 0 && gx.abs() <= 2 && gy.abs() <= 2);
+        let high_churn_fast = !is_key
+            && (cfg_ref.high_churn_fast
+                || (total_sbs >= 3600 && sb_changed_count * 2 >= total_sbs && non_trans_gmvs));
+        let compact_sync_key = is_key && cfg_ref.compact_sync;
+        let high_q_key = compact_sync_key || (is_key && qstep >= 550);
         let mut inter32_poor_cnt = 0usize;
         if !is_key {
             struct Inter32Out {
@@ -4779,9 +4843,28 @@ impl EncoderSession {
                     let dc_drift32 =
                         sum_dy32.abs() > 128 || sum_dco32.abs() > 192 || sum_dcg32.abs() > 192;
 
-                    if (dc_drift32 || sse_nr > lambda * 4.0)
-                        && sse_nr < 3.5 * q_px * q_px * 1024.0 + 40_000.0
-                    {
+                    let bimodal_32 = is_bimodal_ui_32(&sy32);
+                    let hc_grain = high_churn_fast && !bimodal_32;
+                    let mut q_sse_y = [0.0_f64; 4];
+                    for i in 0..1024usize {
+                        let d = (sy32[i] as i32 - ty32[i] as i32) as f64;
+                        let qi = ((i >> 9) << 1) | ((i >> 4) & 1);
+                        q_sse_y[qi] += d * d;
+                    }
+                    let min_q = q_sse_y[0].min(q_sse_y[1]).min(q_sse_y[2]).min(q_sse_y[3]);
+                    let max_q = q_sse_y[0].max(q_sse_y[1]).max(q_sse_y[2]).max(q_sse_y[3]);
+                    let hc_dc_drift = sum_dy32.abs() > 128.max(qstep * 3)
+                        || sum_dco32.abs() > 192.max(chroma_qstep * 3)
+                        || sum_dcg32.abs() > 192.max(chroma_qstep * 3);
+                    let run_inter32_resid = if hc_grain {
+                        hc_dc_drift
+                            || max_q > (lambda * 3.5).max(0.065 * q_px * q_px * 256.0)
+                            || sse_nr > (lambda * 16.0).max(0.28 * q_px * q_px * 1024.0)
+                    } else {
+                        dc_drift32 || sse_nr > lambda * 4.0
+                    };
+
+                    if run_inter32_resid && sse_nr < 3.5 * q_px * q_px * 1024.0 + 40_000.0 {
                         let mut ry_tmp = [0i16; 1024];
                         let mut rco_tmp = [0i16; 1024];
                         let mut rcg_tmp = [0i16; 1024];
@@ -4814,10 +4897,22 @@ impl EncoderSession {
                         }
                     }
 
+                    let hc_accept = hc_grain
+                        && ((qstep >= 64 && best_cost32 < 1.25 * q_px * q_px * 1024.0)
+                            || (best_cost32 < 1.35 * q_px * q_px * 1024.0
+                                && max_q <= min_q * 3.4 + lambda * 64.0));
+                    let nr_accept_gate = if hc_grain {
+                        (lambda * 16.0).max(0.28 * q_px * q_px * 1024.0)
+                    } else {
+                        lambda * 12.0
+                    };
+                    let nr_dc_ok = if hc_grain { !hc_dc_drift } else { !dc_drift32 };
+
                     let accept_32 = if (best_resid32.is_none()
-                        && !dc_drift32
-                        && sse_nr <= lambda * 12.0)
+                        && nr_dc_ok
+                        && sse_nr <= nr_accept_gate)
                         || best_cost32 <= lambda * 20.0
+                        || hc_accept
                     {
                         true
                     } else if best_cost32 < 0.65 * q_px * q_px * 1024.0 {
@@ -4846,13 +4941,15 @@ impl EncoderSession {
                                 } else {
                                     1e30
                                 };
-                                qbest = qbest.min(mb16_split8_ui_proxy(
-                                    &sy16,
-                                    &sco16,
-                                    &scg16,
-                                    lambda,
-                                    model.symbol_bits(CTX_MB16_MODE, 4),
-                                ));
+                                if !high_churn_fast || bimodal_32 || qstep <= 180 {
+                                    qbest = qbest.min(mb16_split8_ui_proxy(
+                                        &sy16,
+                                        &sco16,
+                                        &scg16,
+                                        lambda,
+                                        model.symbol_bits(CTX_MB16_MODE, 4),
+                                    ));
+                                }
                                 read_block(prev0, qx0, qy0, 16, &mut py16, &mut pco16, &mut pcg16);
                                 let sse0 = block_sse_weighted(
                                     &sy16, &sco16, &scg16, &py16, &pco16, &pcg16, 256,
@@ -4951,8 +5048,14 @@ impl EncoderSession {
                             false,
                         )
                     } else {
-                        let poor_cnt_thresh =
-                            (0.45 * q_px * q_px * 1024.0 + 3072.0).clamp(6144.0, 28_672.0);
+                        let raw_poor_thresh =
+                            (if high_churn_fast { 1.35 } else { 0.45 }) * q_px * q_px * 1024.0
+                                + 3072.0;
+                        let poor_cnt_thresh = if qstep <= 32 {
+                            raw_poor_thresh.clamp(6144.0, 28_672.0)
+                        } else {
+                            raw_poor_thresh.max(28_672.0)
+                        };
                         let is_poor = sse_nr > poor_cnt_thresh;
                         (None, is_poor)
                     }
@@ -5048,7 +5151,12 @@ impl EncoderSession {
         // 3. Pass 1 Coarse Layer: on key frames AND dense uncovered inter frames
         //    (e.g., newly scrolled photo strips / scene cuts; avoids paying coarse tiles for
         //    scattered UI scroll borders where Pass-2 CheckerBorders is sharper at 0 overhead!).
-        let poor_thresh = (total_sbs / 36).clamp(16, 320);
+        let base_poor_thresh = (total_sbs / 36).clamp(16, 320);
+        let poor_thresh = if high_churn_fast {
+            (total_sbs / 5).max(base_poor_thresh)
+        } else {
+            base_poor_thresh
+        };
         let has_coarse = is_key || inter32_poor_cnt >= poor_thresh;
         let c_cols = bw.div_ceil(8);
         let c_rows = bh.div_ceil(8);
@@ -5122,12 +5230,17 @@ impl EncoderSession {
                         &mut rec,
                     );
                     let cy_blk = CoeffBlock::from_2d(8, &q, ly);
-                    let lco = quantize_rdoq_model(
+                    let lf_coarse_c = compact_sync_key
+                        || (cfg_ref.enable_adaptive_chroma
+                            && (cfg_ref.clamp_chroma_lf || qstep >= 330)
+                            && qstep >= 320);
+                    let lco = quantize_rdoq_model_lf(
                         &bco_c,
                         8,
                         TxType::DctDct,
                         q_coarse_c,
                         true,
+                        lf_coarse_c,
                         lambda / wco,
                         model,
                         &mut q,
@@ -5135,12 +5248,13 @@ impl EncoderSession {
                         &mut rec,
                     );
                     let cco_blk = CoeffBlock::from_2d(8, &q, lco);
-                    let lcg = quantize_rdoq_model(
+                    let lcg = quantize_rdoq_model_lf(
                         &bcg_c,
                         8,
                         TxType::DctDct,
                         q_coarse_c,
                         true,
+                        lf_coarse_c,
                         lambda / wcg,
                         model,
                         &mut q,
@@ -5176,8 +5290,8 @@ impl EncoderSession {
         };
 
         // 4. Plan cycle-free parallel IBC on key frames
-        let ibc_plan = if cfg_ref.enable_ibc && is_key {
-            let near_sse = 18.0 * q_px * q_px;
+        let ibc_plan = if cfg_ref.enable_ibc && is_key && !high_q_key {
+            let near_sse = (18.0 * q_px * q_px).min(4096.0);
             plan_parallel_ibc(src, &need_ibc_search, near_sse)
         } else {
             crate::screen::IbcPlan {
@@ -5267,60 +5381,110 @@ impl EncoderSession {
                     let mut rcg32 = [0i16; 1024];
                     read_block(src, x0, y0, 32, &mut sy32, &mut sco32, &mut scg32);
 
-                    let mut best_m = IntraPred::CoarseSmooth;
-                    let mut best_sad = u64::MAX;
-                    for &mode in &IntraPred::COARSE_MODES {
+                    let (mode, resid, oy32, oco32, ocg32, cost32) = if compact_sync_key {
+                        let mode = IntraPred::CoarseSmooth;
                         predict_coarse_block(coarse_ref, 0, x0, y0, 32, mode, &mut py32);
-                        let sad: u64 = (0..1024)
-                            .map(|i| (sy32[i] - py32[i]).unsigned_abs() as u64)
-                            .sum();
-                        if sad < best_sad {
-                            best_sad = sad;
-                            best_m = mode;
+                        predict_coarse_block(coarse_ref, 1, x0, y0, 32, mode, &mut pco32);
+                        predict_coarse_block(coarse_ref, 2, x0, y0, 32, mode, &mut pcg32);
+                        let sse_y_nr = plane_sse(&sy32, &py32, 1024);
+                        let bimodal_32 = is_bimodal_ui_32(&sy32);
+                        let mut qbuf = [0i16; 1024];
+                        let mut dqbuf = [0i32; 1024];
+                        let mut rbuf = [0i16; 1024];
+                        let nz_y = if sse_y_nr
+                            > (if bimodal_32 { 0.85 } else { 2.2 }) * q_px * q_px * 1024.0
+                        {
+                            quantize_rdoq_model_lf(
+                                &std::array::from_fn::<i16, 1024, _>(|i| sy32[i] - py32[i]),
+                                32,
+                                TxType::DctDct,
+                                qstep,
+                                false,
+                                true,
+                                lambda,
+                                model,
+                                &mut qbuf,
+                                &mut dqbuf,
+                                &mut rbuf,
+                            )
+                        } else {
+                            false
+                        };
+                        if nz_y {
+                            for i in 0..1024 {
+                                ry32[i] = (py32[i] + rbuf[i]).clamp(0, 255);
+                            }
+                        } else {
+                            ry32.copy_from_slice(&py32);
                         }
-                    }
-                    let cands =
-                        if best_m == IntraPred::CoarseFlat || best_m == IntraPred::CoarseSmooth {
+                        rco32.copy_from_slice(&pco32);
+                        rcg32.copy_from_slice(&pcg32);
+                        let resid = ResidPayload {
+                            tx_y: TxType::DctDct,
+                            split_4x4: false,
+                            chroma_mode: ChromaMode::Zero,
+                            y_blocks: vec![CoeffBlock::from_2d(32, &qbuf, nz_y)],
+                            co_block: CoeffBlock::empty(32),
+                            cg_block: CoeffBlock::empty(32),
+                        };
+                        (mode, resid, ry32, rco32, rcg32, 0.0)
+                    } else {
+                        let mut best_m = IntraPred::CoarseSmooth;
+                        let mut best_sad = u64::MAX;
+                        for &mode in &IntraPred::COARSE_MODES {
+                            predict_coarse_block(coarse_ref, 0, x0, y0, 32, mode, &mut py32);
+                            let sad: u64 = (0..1024)
+                                .map(|i| (sy32[i] - py32[i]).unsigned_abs() as u64)
+                                .sum();
+                            if sad < best_sad {
+                                best_sad = sad;
+                                best_m = mode;
+                            }
+                        }
+                        let cands = if best_m == IntraPred::CoarseFlat
+                            || best_m == IntraPred::CoarseSmooth
+                        {
                             [IntraPred::CoarseFlat, IntraPred::CoarseSmooth]
                         } else {
                             [IntraPred::CoarseSmooth, best_m]
                         };
 
-                    let mut best32: Option<Intra32Cand> = None;
-                    for &mode in &cands {
-                        predict_coarse_block(coarse_ref, 0, x0, y0, 32, mode, &mut py32);
-                        predict_coarse_block(coarse_ref, 1, x0, y0, 32, mode, &mut pco32);
-                        predict_coarse_block(coarse_ref, 2, x0, y0, 32, mode, &mut pcg32);
-                        let (resid, sse, rbits) = encode_residual_rd(
-                            &sy32,
-                            &sco32,
-                            &scg32,
-                            &py32,
-                            &pco32,
-                            &pcg32,
-                            32,
-                            true,
-                            cfg_ref,
-                            model,
-                            qstep,
-                            chroma_qstep,
-                            lambda,
-                            &mut ry32,
-                            &mut rco32,
-                            &mut rcg32,
-                        );
-                        let bits = model.symbol_bits(CTX_SB32_MODE, 6)
-                            + model.symbol_bits(CTX_INTRA_EVEN, mode as u8)
-                            + rbits;
-                        let cost = sse + lambda * bits;
-                        if best32.as_ref().is_none_or(|b| cost < b.5) {
-                            best32 = Some((mode, resid, ry32, rco32, rcg32, cost));
+                        let mut best32: Option<Intra32Cand> = None;
+                        for &mode in &cands {
+                            predict_coarse_block(coarse_ref, 0, x0, y0, 32, mode, &mut py32);
+                            predict_coarse_block(coarse_ref, 1, x0, y0, 32, mode, &mut pco32);
+                            predict_coarse_block(coarse_ref, 2, x0, y0, 32, mode, &mut pcg32);
+                            let (resid, sse, rbits) = encode_residual_rd(
+                                &sy32,
+                                &sco32,
+                                &scg32,
+                                &py32,
+                                &pco32,
+                                &pcg32,
+                                32,
+                                true,
+                                cfg_ref,
+                                model,
+                                qstep,
+                                chroma_qstep,
+                                lambda,
+                                &mut ry32,
+                                &mut rco32,
+                                &mut rcg32,
+                            );
+                            let bits = model.symbol_bits(CTX_SB32_MODE, 6)
+                                + model.symbol_bits(CTX_INTRA_EVEN, mode as u8)
+                                + rbits;
+                            let cost = sse + lambda * bits;
+                            if best32.as_ref().is_none_or(|b| cost < b.5) {
+                                best32 = Some((mode, resid, ry32, rco32, rcg32, cost));
+                            }
                         }
-                    }
-                    let (mode, resid, oy32, oco32, ocg32, cost32) = best32.unwrap();
+                        best32.unwrap()
+                    };
 
-                    // Accept 32x32 Intra if super clean or beats 4x16x16 split (Skip/Solid/CoarseSmooth16)!
-                    let accept_32 = if cost32 <= lambda * 20.0 {
+                    // Accept 32x32 Intra if high-Q/compact sync key, super clean, or beats 4x16x16 split (Skip/Solid/CoarseSmooth16)!
+                    let accept_32 = if high_q_key || cost32 <= lambda * 20.0 {
                         true
                     } else if cost32 < 0.65 * q_px * q_px * 1024.0 {
                         let mut split_cost = lambda * model.symbol_bits(CTX_SB32_MODE, 3);
@@ -5333,6 +5497,7 @@ impl EncoderSession {
                         let mut ry16 = [0i16; 256];
                         let mut rco16 = [0i16; 256];
                         let mut rcg16 = [0i16; 256];
+                        let bimodal_32 = is_bimodal_ui_32(&sy32);
                         'q16i: for my in 0..2 {
                             for mx in 0..2 {
                                 let qx0 = x0 + mx * 16;
@@ -5347,13 +5512,15 @@ impl EncoderSession {
                                 } else {
                                     1e30
                                 };
-                                qbest = qbest.min(mb16_split8_ui_proxy(
-                                    &sy16,
-                                    &sco16,
-                                    &scg16,
-                                    lambda,
-                                    model.symbol_bits(CTX_MB16_MODE, 4),
-                                ));
+                                if !high_q_key && (bimodal_32 || qstep <= 180) {
+                                    qbest = qbest.min(mb16_split8_ui_proxy(
+                                        &sy16,
+                                        &sco16,
+                                        &scg16,
+                                        lambda,
+                                        model.symbol_bits(CTX_MB16_MODE, 4),
+                                    ));
+                                }
                                 if !is_key {
                                     let prev0 = ref_views[0].unwrap();
                                     read_block(
@@ -7216,7 +7383,7 @@ impl EncoderSession {
 
         // Phase D: Parallel IBC Pass 2B reading from finished Pass 2/3A/3B `recon`!
         let recon_ref = &recon;
-        if cfg_ref.enable_ibc && !is_key {
+        if cfg_ref.enable_ibc && !is_key && !high_churn_fast {
             let mut inter_elig = vec![false; nblocks];
             let mut elig_cnt = 0usize;
             for by in 0..bh {
@@ -7258,7 +7425,12 @@ impl EncoderSession {
                 }
             }
             if elig_cnt >= 2 {
-                let cands = find_inter_ibc_matches(src, recon_ref, &inter_elig, 18.0 * q_px * q_px);
+                let cands = find_inter_ibc_matches(
+                    src,
+                    recon_ref,
+                    &inter_elig,
+                    (18.0 * q_px * q_px).min(4096.0),
+                );
                 if !cands.is_empty() {
                     let mut cfreq: HashMap<(i16, i16), u32> = HashMap::new();
                     for &(_, _, dx, dy) in &cands {
@@ -8568,5 +8740,63 @@ mod tests {
         dec.reset();
         assert_eq!(dec.decode_frame(&key_bytes).unwrap(), expected_key);
         assert_eq!(dec.decode_frame(&inter_bytes).unwrap(), expected_inter);
+    }
+
+    #[test]
+    fn thin_link_chroma_clamps_compact_sync_and_q63_roundtrip() {
+        let (w, h) = (194, 130); // non-multiple-of-32 to exercise partial edge MB16/B8 too
+        let f0 = make_synthetic_screen_frame(w, h, 0);
+        let f1 = make_synthetic_screen_frame(w, h, 2);
+
+        // 1. Constrained 4:2:0 + LF chroma clamp at q = 30..54 emits zero Full444 transform blocks
+        //    and decodes bit-exact.
+        let mut enc_420 = EncoderSession::new(EncoderConfig {
+            q: 30,
+            enable_key_boost: false,
+            clamp_chroma_420: true,
+            threads: 2,
+            ..Default::default()
+        });
+        let mut dec = DecoderSession::new_capped(true, w as u32, h as u32).unwrap();
+        let r0 = enc_420.encode_bgra(&f0, w, h, true);
+        assert_eq!(r0.breakdown.chroma_444, 0);
+        assert_eq!(dec.decode_frame(&r0.bytes).unwrap(), r0.recon);
+
+        enc_420.config.q = 54;
+        enc_420.config.clamp_chroma_lf = true;
+        enc_420.config.high_churn_fast = true;
+        let r1 = enc_420.encode_bgra(&f1, w, h, false);
+        assert_eq!(r1.breakdown.chroma_444, 0);
+        assert_eq!(dec.decode_frame(&r1.bytes).unwrap(), r1.recon);
+
+        // 2. Compact sync at q = 63 (`qstep = 861 > 512`) skips Key IBC, collapses interior SBs
+        //    into Coarse + SB32_INTRA/Solid, shrinks sync size vs boosted q = 63, and decodes bit-exact.
+        let boosted_63 = EncoderSession::new(EncoderConfig {
+            q: 63,
+            threads: 2,
+            ..Default::default()
+        })
+        .encode_bgra(&f0, w, h, true);
+        let mut enc_compact = EncoderSession::new(EncoderConfig {
+            q: 63,
+            enable_key_boost: false,
+            clamp_chroma_420: true,
+            clamp_chroma_lf: true,
+            compact_sync: true,
+            threads: 2,
+            ..Default::default()
+        });
+        assert!(enc_compact.config.qstep() > 800);
+        let rc = enc_compact.encode_bgra(&f0, w, h, true);
+        assert_eq!(rc.breakdown.b8_ibc, 0);
+        assert_eq!(rc.breakdown.chroma_444, 0);
+        assert!(
+            rc.bytes.len() < boosted_63.bytes.len(),
+            "compact sync should shrink q=63 keyframe ({} vs {})",
+            rc.bytes.len(),
+            boosted_63.bytes.len()
+        );
+        dec.reset();
+        assert_eq!(dec.decode_frame(&rc.bytes).unwrap(), rc.recon);
     }
 }

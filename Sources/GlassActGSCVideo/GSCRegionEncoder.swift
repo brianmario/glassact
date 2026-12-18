@@ -142,6 +142,23 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
     public var targetPercent: Int?
     public var smoothTargetPercent = 60
     public var smoothQuantizerCeiling = 48
+    public static let ultraThinCapBps = 350_000
+    public static let compactSyncCapBps = 240_000
+    public static let ultraThinRampEndCapBps = 600_000
+    public static let ultraThinTargetPercent = 75
+    public static let ultraThinKeyLinkUS: UInt64 = 800_000
+    public static let compactRecoveryMaxSyncBytes = 20_000
+    public static let chroma420CapBps = 6_000_000
+    public static let provenThinCapBps = 2_900_000
+    public static let chromaLfCapBps = 1_500_000
+    public static let keyBoostDisableCapBps = 10_000_000
+    public static let startupKeyMaxQ = 46
+    public static let thinLinkKeyMaxQ = 48
+    public static let sub1p5MbitKeyMaxQ = 52
+    public static let provenThinMaxQ = 48
+    public static let sub1p5MbitMaxQ = 52
+    public static let ultraThinMaxQ = 55
+    public static let compactRecoveryMaxQ = 63
     public static let lowLinkTargetPercent = 40
     public static let highLinkTargetPercent = 70
     public static let lowLinkCapBps = 3_500_000
@@ -201,6 +218,8 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
     private var maxFrameQP = VTHEVCRegionEncoder.defaultMaxFrameQP
     private var smoothMotion = false
     private var preferSharpness = false
+    private var compactSyncRecovery = false
+    private var refreshSyncPending = false
 
     // Shared between `callbackQueue` and `workerQueue` under `rateLock`:
     private let rateLock = NSLock()
@@ -279,6 +298,8 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
         changesBroken = false
         nextFrameID = 0
         lastSubmittedID = 0
+        compactSyncRecovery = false
+        refreshSyncPending = false
 
         baseBitrate = Self.baseBitrate(width: width, height: height)
         applyRate()
@@ -345,6 +366,27 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
         let submitNS = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
         let sbTotal64 = sbCount
         let callbackQueue = self.callbackQueue
+        let willForceKey = forceSync || newID == 1
+        let sharpLocked = preferSharpness || maxFrameQP < VTHEVCRegionEncoder.defaultMaxFrameQP
+        let capSnapshot = bitrateCap
+        let recoveringSync = compactSyncRecovery && willForceKey
+        if recoveringSync {
+            compactSyncRecovery = false
+            refreshSyncPending = false
+            applyRate()
+        }
+        let refreshingSync = !recoveringSync && refreshSyncPending && willForceKey
+        if refreshSyncPending {
+            refreshSyncPending = false
+        }
+        let compactThin = !sharpLocked && (capSnapshot.map { $0 <= Self.compactSyncCapBps } ?? false)
+        let oneShotKeyCeiling: Int? = ((recoveringSync || compactThin)
+            && !sharpLocked && quantizerCeiling == nil && !smoothMotion)
+            ? Self.compactRecoveryMaxQ
+            : nil
+        let oneShotMaxKeyBits: Double? = recoveringSync
+            ? Double(Self.compactRecoveryMaxSyncBytes * 8)
+            : nil
 
         workerQueue.async { [weak self] in
             if ctx.cancelled.load(ordering: .relaxed) {
@@ -357,17 +399,26 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
             let qChosen: Int
             let hadChangedMap: Bool
             let isRefinePass: Bool
+            let rateFlags: UInt32
             if let self {
                 if let fixed = self.fixedQ {
                     qChosen = max(GSCRateController.hardMinQ, min(GSCRateController.hardMaxQ, fixed))
                     hadChangedMap = true
                     isRefinePass = false
+                    var flags: UInt32 = 0
+                    if (capSnapshot != nil && capSnapshot! < Self.chroma420CapBps) || qChosen >= 36 {
+                        flags |= UInt32(GGSC_RATE_FLAG_CLAMP_CHROMA_420)
+                    }
+                    if (capSnapshot != nil && capSnapshot! < Self.chromaLfCapBps) || qChosen >= 52 {
+                        flags |= UInt32(GGSC_RATE_FLAG_CLAMP_CHROMA_LF)
+                    }
+                    rateFlags = flags
                 } else {
                     let rawBuf = UnsafeRawBufferPointer(start: slotLease.ptr, count: ctx.frameByteCount)
                     let complexity: Double? = (forceKey && self.useKeyComplexity)
                         ? GSCRateController.bgraKeyComplexity(rawBuf, width: ctx.width, height: ctx.height)
                         : nil
-                    (qChosen, hadChangedMap, isRefinePass) = self.rateLock.withLock {
+                    (qChosen, hadChangedMap, isRefinePass, rateFlags) = self.rateLock.withLock {
                         let coded64: Int
                         let hasMap: Bool
                         var refine = false
@@ -378,6 +429,7 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
                         } else if let c = codedFromMap {
                             if c <= settleCap64,
                                self.unrefinedMotionCoded64 > 0,
+                               (self.rate.linkBitsPerSecond ?? Int.max) >= Self.provenThinCapBps,
                                timeUS >= self.lastHighQTimeUS &+ Self.postMotionRefineDelayUS {
                                 coded64 = max(c, min(sbTotal64, max(1, (self.unrefinedMotionCoded64 * 3 + 3) / 4)))
                                 hasMap = false
@@ -392,14 +444,58 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
                             coded64 = self.lastEstimatedCoded64
                             hasMap = false
                         }
+                        let liveCap = self.rate.linkBitsPerSecond
+                        let savedMaxQ = self.rate.maxQ
+                        let taperRefresh = refreshingSync && self.keyLinkUS == nil && self.keyBudgetUS == nil
+                        if forceKey {
+                            if let kc = oneShotKeyCeiling {
+                                self.rate.maxQ = max(self.rate.maxQ, kc)
+                            } else if !sharpLocked && self.quantizerCeiling == nil && !self.smoothMotion,
+                                      let cap = liveCap {
+                                if cap <= Self.compactSyncCapBps {
+                                    self.rate.maxQ = max(self.rate.maxQ, Self.compactRecoveryMaxQ)
+                                } else if cap <= Self.ultraThinCapBps {
+                                    self.rate.maxQ = max(self.rate.maxQ, Self.ultraThinMaxQ)
+                                } else if cap < Self.chromaLfCapBps {
+                                    self.rate.maxQ = max(self.rate.maxQ, Self.sub1p5MbitKeyMaxQ)
+                                } else if cap < Self.provenThinCapBps {
+                                    self.rate.maxQ = max(self.rate.maxQ, Self.thinLinkKeyMaxQ)
+                                } else if cap < Self.chroma420CapBps {
+                                    self.rate.maxQ = max(self.rate.maxQ, Self.startupKeyMaxQ)
+                                }
+                            }
+                            if let kb = oneShotMaxKeyBits { self.rate.maxKeyTargetBits = kb }
+                        }
                         let q = self.rate.decide(
                             key: forceKey,
                             coded: coded64,
                             timeUS: timeUS,
                             complexity: complexity,
-                            maxQOverride: maxQOverride
+                            maxQOverride: maxQOverride,
+                            refresh: taperRefresh
                         )
-                        return (q, hasMap, refine)
+                        if forceKey {
+                            self.rate.maxQ = savedMaxQ
+                            self.rate.maxKeyTargetBits = nil
+                        }
+                        let liveCompactThin = !sharpLocked && (liveCap.map { $0 <= Self.compactSyncCapBps } ?? false)
+                        let compactSyncKey = forceKey && (recoveringSync || liveCompactThin) && !sharpLocked
+                        var flags: UInt32 = 0
+                        if compactSyncKey
+                            || (liveCap != nil && liveCap! < Self.keyBoostDisableCapBps)
+                            || q >= 28 {
+                            flags |= UInt32(GGSC_RATE_FLAG_DISABLE_KEY_BOOST)
+                        }
+                        if (liveCap != nil && liveCap! < Self.chroma420CapBps) || q >= 36 {
+                            flags |= UInt32(GGSC_RATE_FLAG_CLAMP_CHROMA_420)
+                        }
+                        if (liveCap != nil && liveCap! < Self.chromaLfCapBps) || q >= 52 {
+                            flags |= UInt32(GGSC_RATE_FLAG_CLAMP_CHROMA_LF)
+                        }
+                        if compactSyncKey {
+                            flags |= UInt32(GGSC_RATE_FLAG_COMPACT_SYNC)
+                        }
+                        return (q, hasMap, refine, flags)
                     }
                 }
             } else {
@@ -408,6 +504,7 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
             }
 
             ggsc_metal_encoder_set_q(ctx.encoder, UInt8(clamping: qChosen))
+            ggsc_metal_encoder_set_rate_flags(ctx.encoder, rateFlags)
             ggsc_metal_encoder_set_refine_pass(ctx.encoder, isRefinePass ? 1 : 0)
 
             var outPtr: UnsafePointer<UInt8>?
@@ -463,7 +560,8 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
                         self.lastHighQ = 0
                         self.pendingPostMotionRefine.store(false, ordering: .relaxed)
                     } else if actualCoded64 > settleCap64 {
-                        if qChosen >= Self.postMotionRefineMinQ {
+                        if qChosen >= Self.postMotionRefineMinQ,
+                           (self.rate.linkBitsPerSecond ?? Int.max) >= Self.provenThinCapBps {
                             self.unrefinedMotionCoded64 = max(self.unrefinedMotionCoded64, actualCoded64)
                             self.lastHighQ = qChosen
                             self.lastHighQTimeUS = timeUS
@@ -528,6 +626,16 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
         applyRate()
     }
 
+    public func setCompactSyncRecovery(_ on: Bool) {
+        guard on != compactSyncRecovery else { return }
+        compactSyncRecovery = on
+        applyRate()
+    }
+
+    public func noteRefreshSync() {
+        refreshSyncPending = true
+    }
+
     public func stop() {
         onFrame = nil
         pendingPostMotionRefine.store(false, ordering: .relaxed)
@@ -544,6 +652,12 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
 
     public static func adaptiveTargetPercent(forCap bitrateCap: Int?) -> Int {
         guard let cap = bitrateCap else { return highLinkTargetPercent }
+        if cap <= ultraThinCapBps { return ultraThinTargetPercent }
+        if cap < ultraThinRampEndCapBps {
+            let span = ultraThinRampEndCapBps - ultraThinCapBps
+            let drop = ultraThinTargetPercent - lowLinkTargetPercent
+            return ultraThinTargetPercent - (cap - ultraThinCapBps) * drop / span
+        }
         if cap <= lowLinkCapBps { return lowLinkTargetPercent }
         if cap >= highLinkCapBps { return highLinkTargetPercent }
         let span = highLinkCapBps - lowLinkCapBps
@@ -578,18 +692,37 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
     private func applyRate() {
         let bits = aimedBitrate
         let cap = bitrateCap
-        let ceiling = maxQ
+        let baseCeiling = maxQ
+        let sharpLocked = preferSharpness || maxFrameQP < VTHEVCRegionEncoder.defaultMaxFrameQP
+        let compactThin = !sharpLocked && (compactSyncRecovery || (cap.map { $0 <= Self.compactSyncCapBps } ?? false))
+        let ultraThin = !sharpLocked && (compactSyncRecovery || (cap.map { $0 <= Self.ultraThinCapBps } ?? false))
+        let ceiling: Int
+        if quantizerCeiling == nil && !smoothMotion && !sharpLocked {
+            if compactThin {
+                ceiling = max(baseCeiling, Self.compactRecoveryMaxQ)
+            } else if ultraThin {
+                ceiling = max(baseCeiling, Self.ultraThinMaxQ)
+            } else if let cap, cap < Self.chromaLfCapBps {
+                ceiling = max(baseCeiling, Self.sub1p5MbitMaxQ)
+            } else if let cap, cap < Self.provenThinCapBps {
+                ceiling = max(baseCeiling, Self.provenThinMaxQ)
+            } else {
+                ceiling = baseCeiling
+            }
+        } else {
+            ceiling = baseCeiling
+        }
         let floor = minQ
         let keyB = keyBudgetUS
-        let keyL = keyLinkUS
+        let effectiveKeyL = keyLinkUS ?? (ultraThin ? Self.ultraThinKeyLinkUS : GSCRateController.defaultKeyLinkUS)
         let useComp = useKeyComplexity
         rateLock.withLock {
             rate.bitsPerSecond = bits
             rate.linkBitsPerSecond = cap
             rate.maxQ = ceiling
+            rate.keyLinkUS = effectiveKeyL
+            rate.keyBudgetUS = keyB ?? GSCRateController.defaultKeyBudgetUS
             if let floor { rate.minQ = floor }
-            if let keyB { rate.keyBudgetUS = keyB }
-            if let keyL { rate.keyLinkUS = keyL }
             rate.useKeyComplexity = useComp
         }
     }

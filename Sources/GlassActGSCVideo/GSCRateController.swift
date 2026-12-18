@@ -84,7 +84,8 @@ public struct GSCRateController: Sendable {
     public var targetDebtUS: UInt64 = 50_000
     public var recoveryUS: UInt64 = 500_000
     /// Key-frame burst allowance against aimed bitrate (µs).
-    public var keyBudgetUS: UInt64 = 2_500_000
+    public static let defaultKeyBudgetUS: UInt64 = 2_500_000
+    public var keyBudgetUS: UInt64 = GSCRateController.defaultKeyBudgetUS
     /// Inter-frame fractional `q` hysteresis (`0.75` `q` steps = `3` AV1 `qindex` steps, matching
     /// `HybridRateController`'s `< 4` `qindex` band without stalling `±1` ramps).
     public var hysteresis = 0.75
@@ -99,6 +100,13 @@ public struct GSCRateController: Sendable {
     /// exceeds `highRateKeyFloorBits`, keeping `15–40 Mbps` WAN settle/upgrade keyframes compact
     /// so resumed motion doesn't wait behind a multi-megabyte sync burst.
     public var highRateKeyLinkUS: UInt64 = 350_000
+    /// Mid-session `refreshDue` (`RE-SHARPENED`) key-frame link & aim shares (`350 ms` of `vcap`,
+    /// `875 ms` = `2.5 × 350 ms` of `aim`) applied without the `6.0 Mbit` cold-start floor so a
+    /// settle re-sharpen on a `1.5–6 Mbps` link stays compact (~`300 ms` drain instead of `1.0–1.5 s`).
+    public static let refreshKeyLinkUS: UInt64 = 350_000
+    public static let refreshKeyBudgetUS: UInt64 = 875_000
+    /// Optional hard cap on a key frame's target bit budget (e.g. Rung 1 compact sync recovery).
+    public var maxKeyTargetBits: Double?
     public var maxInterIntervalUS: UInt64 = 100_000
     public var interLinkUS: UInt64 = 85_000
     public var useKeyComplexity = true
@@ -141,7 +149,8 @@ public struct GSCRateController: Sendable {
     /// Chooses `q` in `1...63` for the next frame (`coded` in 64×64 superblocks) captured at `timeUS`.
     public mutating func decide(key isKey: Bool, coded: Int, timeUS: UInt64,
                                 complexity: Double? = nil,
-                                maxQOverride: Int? = nil) -> Int {
+                                maxQOverride: Int? = nil,
+                                refresh: Bool = false) -> Int {
         let rate = Double(max(1, bitsPerSecond))
         let dtUS = lastTimeUS.map { timeUS > $0 ? min(1_000_000, max(1_000, timeUS - $0)) : 1_000 } ?? 16_667
         lastTimeUS = max(lastTimeUS ?? 0, timeUS)
@@ -157,16 +166,19 @@ public struct GSCRateController: Sendable {
 
         let decision: Decision
         if isKey {
-            var budget = rate * Double(keyBudgetUS) / 1e6
+            let effectiveKeyBudgetUS = refresh ? min(keyBudgetUS, Self.refreshKeyBudgetUS) : keyBudgetUS
+            var budget = rate * Double(effectiveKeyBudgetUS) / 1e6
             if let link = linkBitsPerSecond {
-                var linkBudget = Double(link) * Double(keyLinkUS) / 1e6
-                if keyLinkUS == Self.defaultKeyLinkUS && highRateKeyLinkUS < keyLinkUS {
+                let effectiveKeyLinkUS = refresh ? min(keyLinkUS, Self.refreshKeyLinkUS) : keyLinkUS
+                var linkBudget = Double(link) * Double(effectiveKeyLinkUS) / 1e6
+                if !refresh && keyLinkUS == Self.defaultKeyLinkUS && highRateKeyLinkUS < keyLinkUS {
                     let tapered = max(Self.highRateKeyFloorBits, Double(link) * Double(highRateKeyLinkUS) / 1e6)
                     linkBudget = min(linkBudget, tapered)
                 }
                 budget = min(budget, linkBudget)
             }
-            let target = max(share, budget - max(0, debtBits - rate * Double(targetDebtUS) / 1e6))
+            if let capBits = maxKeyTargetBits { budget = min(budget, capBits) }
+            let target = max(min(share, budget), budget - max(0, debtBits - rate * Double(targetDebtUS) / 1e6))
             let baseLog = (useKeyComplexity ? complexity : nil).map { keyComplexityBaseLogBits(complexity: $0) }
             let keyModel = baseLog.map {
                 Model(logBitsPerSuperblock: $0 + keyComplexityOffset, slope: key.slope, overheadBits: key.overheadBits)
