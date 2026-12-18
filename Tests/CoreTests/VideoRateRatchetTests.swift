@@ -287,4 +287,129 @@ import GlassActTestSupport
         #expect(effectiveCapBps >= 8_000_000,
                 "video cap should stay near/above link speed without ratcheting, got \(effectiveCapBps) bps (rate=\(h.host.videoRate.rate) B/s)")
     }
+
+    @Test func gsc4UpgradeRaisesVideoRateCeilingAndDissolveRestoresDefault() {
+        final class StubCodecEncoder: VideoRegionEncoder {
+            let codecID: UInt8
+            private var onFrame: (([UInt8], Bool, [UInt8]?) -> Void)?
+            private var sentFirst = false
+            init(codecID: UInt8) { self.codecID = codecID }
+            func start(width: Int, height: Int, onFrame: @escaping ([UInt8], Bool, [UInt8]?) -> Void) -> Bool {
+                self.onFrame = onFrame
+                self.sentFirst = false
+                return true
+            }
+            func encode(bgra: UnsafeRawBufferPointer, forceSync: Bool, timeUS: UInt64) {
+                let sync = forceSync || !sentFirst
+                sentFirst = true
+                let cfg: [UInt8]? = sync ? [0x47, 0x53, 0x43, 0x34, 1, 8, 1, 0] : nil
+                onFrame?([UInt8](repeating: 0x42, count: 64_000), sync, cfg)
+            }
+            func stop() { onFrame = nil }
+        }
+        final class AcceptAllDecoder: VideoRegionDecoder {
+            func start(codec: UInt8, config: [UInt8], width: Int, height: Int) -> Bool { true }
+            func decode(_ data: [UInt8], sync: Bool, onPixels: (UnsafeRawBufferPointer, Int) -> Void) -> Bool { true }
+            func stop() {}
+        }
+
+        let h = Harness(
+            width: 512, height: 512, video: true,
+            hostCodecs: [VideoCodec.gsc4, VideoCodec.av1],
+            viewerCodecs: [VideoCodec.gsc4, VideoCodec.av1],
+            encoderFactory: { codec in StubCodecEncoder(codecID: codec) },
+            decoderFactory: { AcceptAllDecoder() },
+            hostAV1FromGlassAct: true
+        )
+        var rng = SplitMix64(seed: 9106)
+        h.frame.fillRandom(&rng)
+        // Before `linkRoom.hasRoom`, the region starts on single-region AV1 (20 Mbps ceiling).
+        h.encodeFrame()
+        #expect(h.host.activeVideoCodec == VideoCodec.av1)
+        #expect(h.host.videoRate.maxRateBytesPerSecond == VideoRateController.maxRate)
+
+        // Stream >= 6 Mbps of real video frames across > 1 s so Viewer RECEIVED reports lift
+        // `linkRoom.hasRoom` and the 1 Hz tick hot-upgrades `1 -> 1` to GSC4 (40 Mbps ceiling).
+        for _ in 0..<40 {
+            h.frame.fillRect(x: 0, y: 0, w: 256, h: 256, &rng)
+            h.run(untilUS: h.now + 50_000)
+            h.encodeFrame(dirtyRects: [DirtyRect(x: 0, y: 0, width: 256, height: 256)])
+        }
+        #expect(h.host.activeVideoCodec == VideoCodec.gsc4)
+        #expect(h.host.videoRate.maxRateBytesPerSecond == VideoRateController.gsc4MaxRate)
+
+        // Dissolving restores the default 20 Mbps ceiling.
+        h.host.dissolveRegion(nowUS: h.now)
+        #expect(h.host.videoRate.maxRateBytesPerSecond == VideoRateController.maxRate)
+    }
+
+    @Test func postDissolveWanBurstIsCappedFromVlinkAndLinkRxBeforeLinkEstimateEngages() {
+        var faults = FaultConfig()
+        faults.latencyMinUS = 15_000
+        faults.latencyMaxUS = 15_000 // ~30 ms WAN SRTT (> 15 ms LAN threshold)
+        faults.seed = 9107
+        let w = 1600, hPx = 1024 // 25 × 16 = 400 tiles
+        let h = Harness(width: w, height: hPx, faults: faults, video: true)
+        // 28 Mbps (3.5 MB/s) Tailscale-class WAN link. Let the 30 ms RTT handshake complete first.
+        let linkBps = 3_500_000
+        h.link.bottleneck = .init(bytesPerSecond: linkBps, bufferBytes: 2_000_000)
+        h.run(untilUS: h.now + 100_000)
+        #expect(h.host.state == .running)
+        #expect(h.host.srttUS >= 25_000)
+
+        var rng = SplitMix64(seed: 9108)
+        h.frame.fillRandom(&rng)
+        h.encodeFrame() // cold-start video region forms
+        #expect(h.host.activeVideoRegionCount == 1)
+
+        // Simulate a session where `governor` had previously climbed to 10 MB/s (80 Mbps) with
+        // decayed `tileEstimate = 256 B` and a full 2.5 MB token bucket, while `LinkEstimate`
+        // queued capacity is still 0 (`netq < 30 ms`) and real video traffic establishes `link rx`.
+        for step in 0..<8 {
+            let next = h.now + 220_000
+            if step < 3 {
+                h.host.governor.notePathDelay(30_000, nowUS: next)
+                h.host.governor.noteDeferred()
+                h.host.governor.adapt(nowUS: next, ceiling: 10_000_000)
+            }
+            h.frame.fillRandom(&rng)
+            h.run(untilUS: next)
+            h.encodeFrame(dirtyRects: [DirtyRect(x: 0, y: 0, width: w, height: hPx)])
+        }
+        for _ in 0..<50 {
+            h.host.governor.settle(batchBytes: 600, tilesSent: 10)
+        }
+        h.run(untilUS: h.now + 500_000)
+        h.host.governor.refill(nowUS: h.now, limit: .auto)
+        #expect(h.host.governor.autoRate == 10_000_000)
+        #expect(h.host.governor.admissionEstimate == 256)
+        #expect(h.host.linkCapacityBytesPerSecond == 0, "LinkEstimate queued capacity has not engaged yet")
+        #expect(h.host.activeVideoRegionCount == 1)
+
+        // Dissolve into lossless tiles after a quiet stretch (matching `drainPendingWhileStatic`
+        // after a 2.1 s quiescence dissolve where `lastRefillUS` was seconds ago).
+        h.host.dissolveRegion(nowUS: h.now)
+        #expect(h.host.pendingRepaintTiles == 25 * 16)
+        #expect(h.host.governor.autoRate <= linkBps * 115 / 100,
+                "autoRate must clamp near vlink/link rx instead of 80 Mbps (got \(h.host.governor.autoRate))")
+        #expect(!h.host.governor.slowStart)
+        #expect(h.host.governor.admissionEstimate >= Int(SendGovernor.postDissolveMinTileEstimate))
+
+        // First post-dissolve full-scan tick must NOT dump all 400 tiles in one 80 Mbps bomb
+        // (without `capForPostDissolve`, `2.5 MB / 256 B` would admit all 400/400 tiles at once).
+        let tilesBefore = h.host.stats.tilesSent
+        h.run(untilUS: h.now + 33_000)
+        h.encodeFrame() // dirtyRects: nil
+        let firstTickTiles = h.host.stats.tilesSent - tilesBefore
+        #expect(firstTickTiles > 0 && firstTickTiles < 180,
+                "first post-dissolve tick must pace tiles (\(firstTickTiles)/400 sent)")
+        #expect(h.settle(maxSimMS: 30_000) && h.canvasMatchesFrame())
+
+        // Contrast: a 2 ms fast LAN without queued LinkEstimate or thin vlink returns nil ceiling.
+        var lanFaults = FaultConfig()
+        lanFaults.latencyMinUS = 1_000
+        lanFaults.latencyMaxUS = 1_000
+        let lan = Harness(width: 256, height: 256, faults: lanFaults, video: true)
+        #expect(lan.host.postDissolveLinkCeilingBytesPerSecond(nowUS: lan.now) == nil)
+    }
 }

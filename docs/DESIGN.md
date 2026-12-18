@@ -1084,12 +1084,17 @@ first negotiated codec whose encoder starts; START carries its id.
   32-lane `packed_lut` rANS. `Metal.framework` is resolved dynamically via
   `dlopen`/`dlsym` inside `rust/gpu-codec` so `libglassact_rust.a` introduces
   zero static `_MTL*` symbols into `HostNetworkService.xpc`.
-  `GSCRegionEncoder` pairs process-wide cached compute pipelines
-  (`HostVideoEncoders.prepare` / `GSCRegionEncoder.prepare`, failing `start` in
-  O(1) via `GSCRegionEncoder.preparationFailed` if compilation ever fails) and
+  `GSCRegionEncoder` pairs process-wide cached compute pipelines compiled in
+  parallel across scoped `.userInitiated` worker threads in longest-kernel-first
+  order (`HostVideoEncoders.prepare` / `GSCRegionEncoder.prepare`, failing `start`
+  in O(1) via `GSCRegionEncoder.preparationFailed` if compilation ever fails) and
   `recommendedMaxWorkingSetSize` DPB safety gating with `GSCRateController`
-  (`q ∈ 1...63`, `referenceQ = 24`, per-64×64 coded-superblock exponential model,
-  `interLinkUS = 85 ms` thin-link burst clamp, and zero-alloc `YCoCg-R` keyframe
+  (`q ∈ 1...63`, `referenceQ = 24`, `maxBaseBitrate = 36 Mbit/s` under a
+  `40 Mbit/s` single-region `VideoRateController.gsc4MaxRate` ceiling, per-64×64
+  coded-superblock exponential model, `interLinkUS = 85 ms` thin-link burst clamp,
+  tapered `highRateKeyLinkUS = 350 ms` keyframe burst above a `6.0 Mbit` floor so
+  startup/thin text keyframes keep their full `1.0 s` budget while `15–40 Mbit/s`
+  WAN settle/upgrade keyframes stay compact, and zero-alloc `YCoCg-R` keyframe
   complexity prior) and releases DPB `MTLBuffer`s immediately on `stop()`.
   `GSCRegionDecoder` runs on all `Apple7+` Macs (M1+) and iPads (A14+/M-series,
   suppressed under iPadOS Low Power Mode and per-`HELLO` `fitsMetalWorkingSet`
@@ -1661,6 +1666,19 @@ Viewer shows an immediate full-resolution picture while the lossless
   - The rate is an admission budget, not a capacity estimate: two open
     batches and other engine gates can limit actual traffic below it. The
     reliable cold-start keyframes (§4.7) do not use this tile bucket.
+  - **Post-dissolve WAN burst cap (`capForPostDissolve`):** while a video region
+    runs, `SendGovernor` can sit idle at `10–50 MB/s` (`80–400 Mbit/s`) with a
+    full `0.25 s` burst bucket and a `tileEstimate` decayed to `256 B` by small
+    `DELTA` / `CACHE REF` batches. When `dissolveRegion` queues cold repaint
+    tiles, `HostEngine` re-floors `tileEstimate` to `2 KB` (`VP8L`'s geometric
+    mean) and, on any path with a `LinkEstimate` queued-capacity reading, a
+    WAN SRTT (`> 15 ms`, using `max(vlink, link rx)` or `max(wanInitialFloor,
+    link rx)` before `LinkEstimate` engages), or a thin measured `vlink`
+    (`< 20 Mbit/s`), clamps `autoRate` to that link rate, exits slow start,
+    caps `tokens` to one `50 ms` (`owedBurstUS`) slice, and counts unchanged
+    full-scan `pendingRepaint` tiles against `owedCap` while preserving full
+    `governorBudget` priority for fresh user damage and leaving uncongested
+    fast LANs unthrottled.
 - **Capped** mode is a fixed 25, 50 or 100 Mbit/s (Host › Bandwidth).
 
 **`PaceController`** sets the transport's datagram pacer, 10–120 MB/s, from
@@ -1689,7 +1707,12 @@ ACK-bitmap loss:
 - It starts capped at 3 Mbit/s until the link is measured, then rises ×1.25
   per clean window. The range is 300 kbit/s–20 Mbit/s (`80 kbit/s–20 Mbit/s`
   when running Glass Act Hybrid AV1, §4.6; up to 40 Mbit/s across 2 tandem
-  slots). While unmeasured
+  slots or a single 4:4:4 `GSC4` region, updated across formation, in-place
+  codec upgrade, recovery, and dissolve). Once a keyframe burst has been
+  fully QUIC-ACKed by the Viewer (`videoInFlightBytes == 0`) on a clean path
+  (`networkQueueUS < 30 ms`), `observe` clears leftover phantom negative token
+  debt so resumed motion submits immediately instead of waiting out an
+  underestimated drain rate. While unmeasured
   (`rate == 0`), `queueLimitBytes` starts at `initialQueueBytes` (64 KB) so a
   thin link never piles up startup lag, and widens to `targetQueueUS` (60 ms)
   of the proven clean `startupCap` ramp (up to uncapped 20 Mbit/s → 150 KB)

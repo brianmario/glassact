@@ -407,6 +407,8 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
             + streamUnackedVideoAtomic.load(ordering: .relaxed))
     }
 
+    public var tracksVideoInFlight: Bool { true }
+
     public var canAbortVideoStream: Bool {
         canAbortVideoAtomic.load(ordering: .relaxed)
     }

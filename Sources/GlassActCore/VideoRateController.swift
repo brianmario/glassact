@@ -73,10 +73,14 @@ public struct VideoRateController: Sendable {
     public static let hybridMinRate = 10_000
     /// Active lower floor in bytes/s (`minRate` for HEVC/GSC4; `hybridMinRate` for Hybrid AV1).
     public var minRateBytesPerSecond: Int = VideoRateController.minRate
-    /// The encoder's own ceiling (20 Mbps) — no point estimating past it.
+    /// The 4:2:0 encoder's own ceiling (20 Mbps) — no point estimating past it.
     public static let maxRate = 2_500_000
+    /// Single-region 4:4:4 `GSC4` ceiling (40 Mbps = 5.0 MB/s, matching 2-region
+    /// spatial tandem so Retina/5K 4:4:4 `GSC4` can utilize 25–40 Mbps links
+    /// without hitting a 20 Mbps / `vcap 17.00 Mbps` wall).
+    public static let gsc4MaxRate = 5_000_000
     /// Active upper ceiling in bytes/s; defaults to `maxRate` (20 Mbps) for a
-    /// single region and doubles to 40 Mbps while 2 tandem regions run concurrently.
+    /// single 4:2:0 region and rises to 40 Mbps for 2-region tandem or single-region `GSC4`.
     public var maxRateBytesPerSecond: Int = VideoRateController.maxRate
     /// Startup: until the link is measured, the encoder is capped here
     /// instead of running at its 20 Mbps base (on a phone tether, a first
@@ -155,14 +159,23 @@ public struct VideoRateController: Sendable {
     /// (nil if the transport has no RTT view); `freshQueueUS`, the latest
     /// PING's reading, for cuts only (nil: none). `linkCapacity`: what the
     /// link has proven it delivers (bytes/s, `LinkEstimate`; 0 unknown).
+    /// `inFlightBytes`: real unacknowledged video bytes on the wire (nil when
+    /// unsupported by a mock transport), used to clear phantom negative token
+    /// debt once a keyframe burst has actually drained on a clean path.
     /// Returns true when `rate` changed (the caller re-applies the encoder
     /// cap).
     @discardableResult
     public mutating func observe(nowUS: UInt64, backlogBytes: Int, networkQueueUS: UInt64?,
-                                 freshQueueUS: UInt64? = nil, linkCapacity: Int = 0) -> Bool {
+                                 freshQueueUS: UInt64? = nil, linkCapacity: Int = 0,
+                                 inFlightBytes: Int? = nil) -> Bool {
         if rate > 0, nowUS > tokensAtUS {
             let burst = max(effectiveMinQueueBytes, rate * Self.burstUS / 1_000_000)
             tokens = min(burst, tokens + Int((nowUS - tokensAtUS) * UInt64(rate) / 1_000_000))
+        }
+        if rate > 0, let inFlight = inFlightBytes, tokens <= 0,
+           (networkQueueUS ?? 0) < effectiveQueueLowUS {
+            let clampedInFlight = max(0, inFlight)
+            tokens = max(tokens, clampedInFlight == 0 ? 1 : -clampedInFlight)
         }
         tokensAtUS = nowUS
         if let q = networkQueueUS {

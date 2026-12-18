@@ -52,6 +52,20 @@ extension HostEngine {
             : VideoRateController.minRate
     }
 
+    /// Updates both `videoRate.minRateBytesPerSecond` and `videoRate.maxRateBytesPerSecond`
+    /// (`40 Mbps` for 2-region spatial tandem or single-region 4:4:4 `GSC4`; `20 Mbps` for
+    /// single-region 4:2:0).
+    func updateVideoRateBounds() {
+        updateVideoRateFloor()
+        if regionActiveCount >= 2 {
+            videoRate.maxRateBytesPerSecond = 2 * VideoRateController.maxRate
+        } else if regionActiveCount == 1, regionSlots[0].codec == VideoCodec.gsc4 {
+            videoRate.maxRateBytesPerSecond = VideoRateController.gsc4MaxRate
+        } else {
+            videoRate.maxRateBytesPerSecond = VideoRateController.maxRate
+        }
+    }
+
     func updateRung2Suppression(nowUS: UInt64) {
         guard videoSuppressedUntilUS != 0 else { return }
         let provenRoom = linkCapacityBytesPerSecond >= 31_250 // >= 250 kbps lifts fallback early
@@ -421,7 +435,6 @@ extension HostEngine {
         if let t = tandemStarted {
             regionActiveCount = 2
             regionSplitRow = t.splitRow
-            videoRate.maxRateBytesPerSecond = 2 * VideoRateController.maxRate
             regionSlots[0].active = true
             regionSlots[0].generation = t.gen0
             regionSlots[0].tileBox = (c0, r0, c1, t.splitRow - 1)
@@ -449,7 +462,6 @@ extension HostEngine {
             }
             regionActiveCount = 1
             regionSplitRow = r1 + 1
-            videoRate.maxRateBytesPerSecond = VideoRateController.maxRate
             regionSlots[0].active = true
             regionSlots[0].generation = s.generation
             regionSlots[0].tileBox = (c0, r0, c1, r1)
@@ -465,7 +477,7 @@ extension HostEngine {
 
             beginRegionStream(slotIndex: 0, encoder: s.encoder, codec: s.codec, nowUS: nowUS)
         }
-        updateVideoRateFloor()
+        updateVideoRateBounds()
 
         // Video never touches the viewer's canvas (it is an overlay), so the
         // ACKed belief stays true — late ACKs for pre-formation sends
@@ -607,6 +619,7 @@ extension HostEngine {
             }
             beginRegionStream(slotIndex: 0, encoder: hevcEnc, codec: VideoCodec.hevc, nowUS: nowUS)
             beginRegionStream(slotIndex: 1, encoder: av1Enc, codec: VideoCodec.av1, nowUS: nowUS)
+            updateVideoRateBounds()
             stats.videoCodecUpgrades += 1
             onVideoCodecChanged?(activeVideoCodec)
             traceDrag("region upgrade to tandem tick=\(videoTickCounter) bytesOut=\(stats.bytesOut)")
@@ -639,7 +652,7 @@ extension HostEngine {
         regionGeneration = generation
         regionSlots[0].generation = generation
         beginRegionStream(slotIndex: 0, encoder: encoder, codec: best, nowUS: nowUS)
-        updateVideoRateFloor()
+        updateVideoRateBounds()
         stats.videoCodecUpgrades += 1
         onVideoCodecChanged?(best)
         traceDrag("region codec upgrade tick=\(videoTickCounter) codec=\(best) bytesOut=\(stats.bytesOut)")
@@ -1098,9 +1111,11 @@ extension HostEngine {
         let tickNowUS = max(lastEncodeNowUS, latestEngineNowUS)
         let backlog = transport.videoBacklogBytes
         let backoffsBefore = videoRate.backoffs
+        let inFlight: Int? = transport.tracksVideoInFlight ? transport.videoInFlightBytes : nil
         if videoRate.observe(nowUS: tickNowUS, backlogBytes: backlog, networkQueueUS: videoSmoothedQueueUS,
                              freshQueueUS: freshQueueSignal ? videoPingQueueUS : nil,
-                             linkCapacity: linkCapacityBytesPerSecond) {
+                             linkCapacity: linkCapacityBytesPerSecond,
+                             inFlightBytes: inFlight) {
             applyBitrateCaps()
         }
         // A real network-queue backoff (both smoothed and fresh queue > 60 ms
@@ -1613,12 +1628,19 @@ extension HostEngine {
         }
 
         stats.overlayTilesRevealed += totalRevealed
+        let dissolveNowUS = nowUS ?? clock?() ?? lastEncodeNowUS
+        if ledger.pendingRepaintCount > 0 {
+            if let ceiling = postDissolveLinkCeilingBytesPerSecond(nowUS: dissolveNowUS) {
+                governor.capForPostDissolve(linkBytesPerSecond: ceiling, burstUS: Self.owedBurstUS, nowUS: dissolveNowUS)
+            } else if ledger.pendingRepaintCount >= Self.pinnedFormMinTiles {
+                governor.prepareForPostDissolveRepaint()
+            }
+        }
         regionActiveCount = 0
         regionInitialSyncDrained = false
         if videoRecoveryRung == 1 { videoRecoveryRung = 0 }
-        videoRate.maxRateBytesPerSecond = VideoRateController.maxRate
-        updateVideoRateFloor()
-        lastDissolveUS = nowUS ?? clock?() ?? lastEncodeNowUS
+        updateVideoRateBounds()
+        lastDissolveUS = dissolveNowUS
         if !regionFromColdStart {
             lastMotionDissolveTick = videoTickCounter
             lastMotionDissolveUS = lastDissolveUS
@@ -1634,6 +1656,33 @@ extension HostEngine {
         traceDrag("region dissolve tick=\(videoTickCounter) quietLimit=\(regionQuietLimit) bytesOut=\(stats.bytesOut)")
         stats.videoRegionsDissolved += 1
         onVideoCodecChanged?(nil)
+    }
+
+    /// Best known link-rate ceiling (bytes/s) when dissolving a video region into
+    /// lossless tile datagrams (`nil` on an uncongested fast LAN):
+    /// 1. `LinkEstimate` queued capacity (`linkCapacityBytesPerSecond`), when measured.
+    /// 2. Before `LinkEstimate` engages (`netq < 30 ms` throughout video streaming):
+    ///    on WAN paths (`srttUS > 15 ms`), `max(vlink, link rx)` when `vlink > 0` or
+    ///    `max(wanInitialFloor, link rx)` when `vlink == 0`; on low-RTT paths,
+    ///    `max(vlink, link rx)` only when `vlink` backed off below the 20 Mbps 4:2:0 ceiling.
+    func postDissolveLinkCeilingBytesPerSecond(nowUS: UInt64) -> Int? {
+        let linkCap = linkCapacityBytesPerSecond
+        if linkCap > 0 { return linkCap }
+        let vlink = videoRate.rate
+        let rx = linkEstimate.deliveredBytesPerSecond(nowUS: nowUS)
+        if srttUS > Self.tandemColdStartMaxSrttUS {
+            if vlink > 0 { return max(vlink, rx) }
+            let wanInitialFloor = srttUS >= SendGovernor.highRTTUS
+                ? max(SendGovernor.minAutoRate,
+                      min(SendGovernor.initialAutoRate,
+                          Int(UInt64(SendGovernor.initialWindowBytes) * 1_000_000 / srttUS)))
+                : SendGovernor.initialAutoRate
+            return max(wanInitialFloor, rx)
+        }
+        if vlink > 0 && vlink < VideoRateController.maxRate {
+            return max(vlink, rx)
+        }
+        return nil
     }
 
     /// The viewer will show video on `idx` from the frame stamped `stamp`.
@@ -1796,7 +1845,8 @@ extension HostEngine {
         regionSlots[1].active = false
         regionSlots[1].shownGeneration = nil
 
-        updateVideoRateFloor()
+        regionSlots[0].codec = s.codec
+        updateVideoRateBounds()
         let drainEstimate = max(measuredDrainBps, linkCapacityBytesPerSecond)
         videoRate.clampToMeasuredDrain(bytesPerSecond: drainEstimate, nowUS: nowUS)
         governor.clampToMeasuredDrain(bytesPerSecond: drainEstimate, nowUS: nowUS)

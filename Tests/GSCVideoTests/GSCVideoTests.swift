@@ -228,6 +228,48 @@ private enum GSCMallocCounter {
         #expect(!GSCRegionDecoder.fitsMetalWorkingSet(width: 5120, height: 2880, maxWorkingSetBytes: tinyWS))
         #expect(!GSCRegionDecoder.fitsMetalWorkingSet(width: 64, height: 16_385, maxWorkingSetBytes: eightGBMacWS))
     }
+
+    @Test func highRateKeyframeTaperAndRetinaBaseBitrateCeiling() {
+        // Below 1.67 Mpx (e.g. 720p), GSC4 baseBitrate matches AV1Rate.baseBitrate; on Retina
+        // (3528×2142) and 5K (5120×2880) it reaches 36 Mbps (25.2 Mbps aimed at 70%).
+        #expect(GSCRegionEncoder.baseBitrate(width: 1280, height: 720) == 1280 * 720 * 12)
+        #expect(GSCRegionEncoder.baseBitrate(width: 3528, height: 2142) == GSCRegionEncoder.maxBaseBitrate)
+        #expect(GSCRegionEncoder.baseBitrate(width: 5120, height: 2880) == GSCRegionEncoder.maxBaseBitrate)
+
+        let enc = GSCRegionEncoder(callbackQueue: .main)
+        #expect(enc.aimedBitrate == GSCRegionEncoder.maxBaseBitrate * GSCRegionEncoder.highLinkTargetPercent / 100)
+        enc.setBitrateCap(14_000_000)
+        #expect(enc.aimedBitrate == 14_000_000 * GSCRegionEncoder.highLinkTargetPercent / 100,
+                "caps <= 20 Mbps remain byte-identical to the prior 20 Mbps base")
+
+        // Startup 3 Mbps and <= 6 Mbps caps retain their full 1.0 s keyframe budget.
+        var rcStartup = GSCRateController(bitsPerSecond: 1_200_000)
+        rcStartup.linkBitsPerSecond = 3_000_000
+        var rcStartupNoTaper = rcStartup
+        rcStartupNoTaper.highRateKeyLinkUS = rcStartupNoTaper.keyLinkUS
+        let qStartupTapered = rcStartup.decide(key: true, coded: 1872, timeUS: 0, complexity: 0.25)
+        let qStartupFull = rcStartupNoTaper.decide(key: true, coded: 1872, timeUS: 0, complexity: 0.25)
+        #expect(qStartupTapered == qStartupFull, "3 Mbps startup cap must keep full 1.0 s text budget")
+
+        // At high WAN vcap (25.5 Mbps on a 30 Mbps Tailscale link), default keyLinkUS tapers
+        // to `max(6 Mbit, 0.35 s * vcap) = 8.925 Mbit` (~1.1 MB) instead of 25.5 Mbit (~3.2 MB).
+        var rcWan = GSCRateController(bitsPerSecond: 18_000_000)
+        rcWan.linkBitsPerSecond = 25_500_000
+        var rcWanUntapered = rcWan
+        rcWanUntapered.highRateKeyLinkUS = rcWanUntapered.keyLinkUS
+        let qWanTapered = rcWan.decide(key: true, coded: 1872, timeUS: 0, complexity: 2.2)
+        let qWanUntapered = rcWanUntapered.decide(key: true, coded: 1872, timeUS: 0, complexity: 2.2)
+        #expect(qWanTapered > qWanUntapered,
+                "25.5 Mbps WAN keyframe must taper below 1.0 s burst (tapered q=\(qWanTapered), untapered q=\(qWanUntapered))")
+        #expect(rcWan.inFlight[0].predictedBits <= 25_500_000 * 0.35 * 1.15)
+
+        // Explicit keyLinkUS overrides (e.g. bench `--key-link-ms`) bypass the default taper.
+        var rcOverride = GSCRateController(bitsPerSecond: 18_000_000)
+        rcOverride.linkBitsPerSecond = 25_500_000
+        rcOverride.keyLinkUS = 900_000
+        let qOverride = rcOverride.decide(key: true, coded: 1872, timeUS: 0, complexity: 2.2)
+        #expect(qOverride < qWanTapered)
+    }
 }
 
 // MARK: - 2. CPU Decoder, Config Validation, INV-6 Hostile Input & INV-7 Tests (always runs)

@@ -9069,11 +9069,13 @@ kernel void k_enc_b8_pass2b(
         }
     }
 
-    // 4. Branch on `!has_coarse` vs `has_coarse` (exact mirror of `codec.rs:6138-6301`)
+    // 4. Unified `!has_coarse` / `has_coarse` evaluation (exact mirror of `codec.rs:6138-6301`,
+    //    sharing a single Inter8 RDOQ + Palette8 expansion so AGX compiler SSA stays compact).
+    float intra_proxy = 1e30f;
+    bool need_proxy = false;
     if (!has_coarse) {
         float cmp_cost = inter_cand_resid ? min(best_cost, inter_fast_cost) : best_cost;
-        float intra_proxy = 1e30f;
-        bool need_proxy = !have_best || (cmp_cost > u.lambda * 10.0f);
+        need_proxy = !have_best || (cmp_cost > u.lambda * 10.0f);
         if (need_proxy) {
             short3 sc; float dummy_s;
             tg_mean_color_tg(tg_sy, tg_sco, tg_scg, 64u, sc, dummy_s, tid);
@@ -9085,199 +9087,42 @@ kernel void k_enc_b8_pass2b(
             );
             intra_proxy = ir.sse + u.lambda * (sym_cost(lut, CTX_B8_MODE, 2u) + 2.5f + ir.bits);
         }
-        if (inter_cand_resid
-            && inter_fast_cost < best_cost * 1.25f
-            && (!need_proxy || inter_fast_cost <= intra_proxy * 1.15f)) {
-            bool pred_in_best = have_best && best_d.kind == B8_INTER && best_d.has_resid == 0u;
-            if (!pred_in_best) {
-                device const short* ry  = recon_plane_ro(recon_dpb, u.slot_recon_idx[inter_ridx], 0u, u);
-                device const short* rco = recon_plane_ro(recon_dpb, u.slot_recon_idx[inter_ridx], 1u, u);
-                device const short* rcg = recon_plane_ro(recon_dpb, u.slot_recon_idx[inter_ridx], 2u, u);
-                tg_mc_block_qpel(ry,  u.width, u.height, x0, y0, 8u, inter_vx, inter_vy, 0u, tg_py,  tg_raw, tid);
-                tg_mc_block_qpel(rco, u.width, u.height, x0, y0, 8u, inter_vx, inter_vy, 1u, tg_pco, tg_raw, tid);
-                tg_mc_block_qpel(rcg, u.width, u.height, x0, y0, 8u, inter_vx, inter_vy, 2u, tg_pcg, tg_raw, tid);
-            }
-            ResidResult rr = tg_encode_resid_8(
-                tg_sy, tg_sco, tg_scg,
-                pred_in_best ? tg_by  : tg_py,
-                pred_in_best ? tg_bco : tg_pco,
-                pred_in_best ? tg_bcg : tg_pcg,
-                false, true, u, lut, counters, coeff_pool,
-                tg_oy, tg_oco, tg_ocg, tg_res, tg_q, tg_rec, tg_bq, tg_cand, tg_small, tg_raw, tg_raw, tg_mag, tid
-            );
-            float cost_r = rr.sse + u.lambda * (inter_mv_bits + sym_cost(lut, CTX_HAS_RESID, 1u) + rr.bits);
-            if (cost_r < best_cost) {
-                have_best = true; best_cost = cost_r;
-                best_d.kind = B8_INTER; best_d.param = uchar(inter_mv_base); best_d.has_resid = 1u;
-                best_d.tx_y = rr.tx_y; best_d.split_4x4 = rr.split_4x4; best_d.chroma_mode = rr.chroma_mode;
-                best_d.mv_dx = short(inter_mv_dx); best_d.mv_dy = short(inter_mv_dy);
-                best_d.off_y[0] = rr.off_y[0]; best_d.off_y[1] = rr.off_y[1];
-                best_d.off_y[2] = rr.off_y[2]; best_d.off_y[3] = rr.off_y[3];
-                best_d.off_co = rr.off_co; best_d.off_cg = rr.off_cg; best_d.rd_cost = cost_r;
-                for (uint i = tid; i < 64u; i += 32u) { tg_by[i] = tg_oy[i]; tg_bco[i] = tg_oco[i]; tg_bcg[i] = tg_ocg[i]; }
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-            }
+    } else if (!is_odd) {
+        // Even block with `has_coarse == true`: test top-2 COARSE_MODES BEFORE Palette8 & full Inter8 commit!
+        uint csads[6];
+        tg_coarse_6mode_sad(tg_sy, coarse_y, u.bw, u.bh, x0, y0, 8u, csads, tid);
+        uint best_m = INTRA_COARSE_SMOOTH;
+        uint best_sad = 0xFFFFFFFFu;
+        uint smooth_sad = csads[INTRA_COARSE_SMOOTH];
+        uint flat_sad = csads[INTRA_COARSE_FLAT];
+        for (uint m = 0u; m < 6u; ++m) {
+            if (csads[m] < best_sad) { best_sad = csads[m]; best_m = m; }
         }
-        // Palette8 for `!has_coarse`: run AFTER Inter8 and only allocate `pal_pool` if it actually wins & commits!
-        if ((u.enable_flags & EF_PALETTE) != 0u && (!have_best || best_cost > u.lambda * 20.0f)) {
-            uint pk; float psse, pbits;
-            if (tg_fit_palette_8x8(tg_sy, tg_sco, tg_scg, u.qstep, lut, pal_c, pal_i, pk, psse, pbits, tid)) {
-                float cost = psse + u.lambda * (sym_cost(lut, CTX_B8_MODE, 5u) + pbits);
-                if ((!have_best || cost < best_cost) && (cost <= u.lambda * 10.0f || cost <= intra_proxy * 1.02f)) {
-                    int pidx = -1;
-                    if (tid == 0u) {
-                        uint slot = atomic_fetch_add_explicit(&counters[CNT_PAL_CURSOR], 1u, memory_order_relaxed);
-                        if (slot < u.pal_pool_cap) pidx = int(slot);
-                    }
-                    pidx = simd_broadcast_first(pidx);
-                    if (pidx >= 0) {
-                        have_best = true; best_cost = cost;
-                        best_d.kind = B8_PALETTE; best_d.param = 0u; best_d.has_resid = 0u;
-                        best_d.tx_y = 0u; best_d.split_4x4 = 0u; best_d.chroma_mode = 0u;
-                        best_d.mv_dx = 0; best_d.mv_dy = 0;
-                        best_d.off_y[0] = pidx; best_d.off_y[1] = -1; best_d.off_y[2] = -1; best_d.off_y[3] = -1;
-                        best_d.off_co = -1; best_d.off_cg = -1; best_d.rd_cost = cost;
-                        if (tid == 0u) {
-                            pal_pool[uint(pidx)].num_colors = ushort(pk);
-                            pal_pool[uint(pidx)]._pad0 = 0u;
-                            pal_pool[uint(pidx)]._pad1 = 0u;
-                        }
-                        if (tid < 8u) {
-                            short3 c = (tid < pk) ? pal_c[tid] : short3(0, 0, 0);
-                            pal_pool[uint(pidx)].colors_y[tid] = c.x;
-                            pal_pool[uint(pidx)].colors_co[tid] = c.y;
-                            pal_pool[uint(pidx)].colors_cg[tid] = c.z;
-                        }
-                        for (uint i = tid; i < 64u; i += 32u) {
-                            uchar idx = pal_i[i];
-                            pal_pool[uint(pidx)].indices[i] = idx;
-                            short3 c = pal_c[idx];
-                            tg_by[i] = c.x; tg_bco[i] = c.y; tg_bcg[i] = c.z;
-                        }
-                        threadgroup_barrier(mem_flags::mem_threadgroup);
-                    }
-                }
-            }
-        }
-        bool commit_p2 = have_best && (best_cost <= u.lambda * 10.0f || best_cost <= intra_proxy * 1.02f);
-        if (commit_p2) {
-            tg_write_block_plane(recon_plane_mut(recon_dpb, u.cur_recon_idx, 0u, u), u.width, u.height, x0, y0, 8u, tg_by, tid);
-            tg_write_block_plane(recon_plane_mut(recon_dpb, u.cur_recon_idx, 1u, u), u.width, u.height, x0, y0, 8u, tg_bco, tid);
-            tg_write_block_plane(recon_plane_mut(recon_dpb, u.cur_recon_idx, 2u, u), u.width, u.height, x0, y0, 8u, tg_bcg, tid);
-            if (tid == 0u) {
-                ready[bi] = 1u;
-                b8_dec[bi] = best_d;
-            }
+        uint cands[2];
+        uint n_cands = 2u;
+        if (best_m == INTRA_COARSE_FLAT || best_m == INTRA_COARSE_SMOOTH) {
+            uint other_m = (best_m == INTRA_COARSE_FLAT) ? INTRA_COARSE_SMOOTH : INTRA_COARSE_FLAT;
+            uint other_sad = (best_m == INTRA_COARSE_FLAT) ? smooth_sad : flat_sad;
+            cands[0] = best_m; cands[1] = other_m;
+            if (best_sad * 10u <= other_sad * 9u) n_cands = 1u;
         } else {
-            if (tid == 0u) {
-                ready[bi] = 0u;
-                best_d.kind = B8_DEFERRED;
-                best_d.rd_cost = 1e30f;
-                b8_dec[bi] = best_d;
-            }
+            cands[0] = best_m; cands[1] = INTRA_COARSE_SMOOTH;
+            if (best_sad * 10u <= smooth_sad * 9u) n_cands = 1u;
         }
-        return;
-    }
-
-    // `has_coarse == true`!
-    if (is_odd) {
-        if (inter_cand_resid && inter_fast_cost < best_cost * 1.25f) {
-            bool pred_in_best = have_best && best_d.kind == B8_INTER && best_d.has_resid == 0u;
-            if (!pred_in_best) {
-                device const short* ry  = recon_plane_ro(recon_dpb, u.slot_recon_idx[inter_ridx], 0u, u);
-                device const short* rco = recon_plane_ro(recon_dpb, u.slot_recon_idx[inter_ridx], 1u, u);
-                device const short* rcg = recon_plane_ro(recon_dpb, u.slot_recon_idx[inter_ridx], 2u, u);
-                tg_mc_block_qpel(ry,  u.width, u.height, x0, y0, 8u, inter_vx, inter_vy, 0u, tg_py,  tg_raw, tid);
-                tg_mc_block_qpel(rco, u.width, u.height, x0, y0, 8u, inter_vx, inter_vy, 1u, tg_pco, tg_raw, tid);
-                tg_mc_block_qpel(rcg, u.width, u.height, x0, y0, 8u, inter_vx, inter_vy, 2u, tg_pcg, tg_raw, tid);
-            }
-            ResidResult rr = tg_encode_resid_8(
-                tg_sy, tg_sco, tg_scg,
-                pred_in_best ? tg_by  : tg_py,
-                pred_in_best ? tg_bco : tg_pco,
-                pred_in_best ? tg_bcg : tg_pcg,
-                false, true, u, lut, counters, coeff_pool,
-                tg_oy, tg_oco, tg_ocg, tg_res, tg_q, tg_rec, tg_bq, tg_cand, tg_small, tg_raw, tg_raw, tg_mag, tid
-            );
-            float cost_r = rr.sse + u.lambda * (inter_mv_bits + sym_cost(lut, CTX_HAS_RESID, 1u) + rr.bits);
-            if (cost_r < best_cost) {
-                best_cost = cost_r;
-                best_d.kind = B8_INTER; best_d.param = uchar(inter_mv_base); best_d.has_resid = 1u;
-                best_d.tx_y = rr.tx_y; best_d.split_4x4 = rr.split_4x4; best_d.chroma_mode = rr.chroma_mode;
-                best_d.mv_dx = short(inter_mv_dx); best_d.mv_dy = short(inter_mv_dy);
-                best_d.off_y[0] = rr.off_y[0]; best_d.off_y[1] = rr.off_y[1];
-                best_d.off_y[2] = rr.off_y[2]; best_d.off_y[3] = rr.off_y[3];
-                best_d.off_co = rr.off_co; best_d.off_cg = rr.off_cg; best_d.rd_cost = cost_r;
-                for (uint i = tid; i < 64u; i += 32u) { tg_by[i] = tg_oy[i]; tg_bco[i] = tg_oco[i]; tg_bcg[i] = tg_ocg[i]; }
+        uint win_mode = cands[0];
+        if (n_cands == 2u) {
+            float best_p = 1e30f;
+            for (uint ci = 0u; ci < 2u; ++ci) {
+                uint mode = cands[ci];
+                tg_predict_coarse_block(coarse_y, u.bw, u.bh, 0u, x0, y0, 8u, mode, tg_py, tid);
+                for (uint i = tid; i < 64u; i += 32u) tg_res[i] = short(int(tg_sy[i]) - int(tg_py[i]));
                 threadgroup_barrier(mem_flags::mem_threadgroup);
+                float yb = 0.0f, yd = 0.0f;
+                tg_quantize_fast_probe_t<8u>(tg_res, TX_DCT_DCT, u.qstep, false, u.lambda, lut, tg_raw, tg_raw, yb, yd, tid);
+                float pcost = yd + u.lambda * (sym_cost(lut, CTX_INTRA_EVEN, mode) + yb);
+                if (pcost < best_p) { best_p = pcost; win_mode = mode; }
             }
         }
-        bool fast_odd = have_best && (best_cost <= u.lambda * 12.0f) && (
-            best_d.kind == B8_SKIP_ZERO || best_d.kind == B8_SKIP_GOLDEN
-            || (best_d.kind == B8_INTER && best_d.has_resid == 0u)
-            || (best_d.kind == B8_CACHE && best_d.has_resid == 0u)
-        );
-        if (fast_odd) {
-            tg_write_block_plane(recon_plane_mut(recon_dpb, u.cur_recon_idx, 0u, u), u.width, u.height, x0, y0, 8u, tg_by, tid);
-            tg_write_block_plane(recon_plane_mut(recon_dpb, u.cur_recon_idx, 1u, u), u.width, u.height, x0, y0, 8u, tg_bco, tid);
-            tg_write_block_plane(recon_plane_mut(recon_dpb, u.cur_recon_idx, 2u, u), u.width, u.height, x0, y0, 8u, tg_bcg, tid);
-            if (tid == 0u) {
-                ready[bi] = 1u;
-                b8_dec[bi] = best_d;
-            }
-        } else {
-            // Save Pass-2 candidate (if any) in b8_dec[bi] and push to wl_b8_odd!
-            if (tid == 0u) {
-                ready[bi] = 0u;
-                if (!have_best) {
-                    best_d.kind = B8_UNDECIDED;
-                    best_d.rd_cost = 1e30f;
-                }
-                b8_dec[bi] = best_d;
-                uint p = atomic_fetch_add_explicit(&counters[CNT_WL_B8_ODD], 1u, memory_order_relaxed);
-                wl_b8_odd[p] = bi;
-                bump_indirect_1(indirect, IND_PASS3B_ODD8);
-            }
-        }
-        return;
-    }
-
-    // Even block with `has_coarse == true`: test top-2 COARSE_MODES BEFORE Palette8 & full Inter8 commit!
-    uint csads[6];
-    tg_coarse_6mode_sad(tg_sy, coarse_y, u.bw, u.bh, x0, y0, 8u, csads, tid);
-    uint best_m = INTRA_COARSE_SMOOTH;
-    uint best_sad = 0xFFFFFFFFu;
-    uint smooth_sad = csads[INTRA_COARSE_SMOOTH];
-    uint flat_sad = csads[INTRA_COARSE_FLAT];
-    for (uint m = 0u; m < 6u; ++m) {
-        if (csads[m] < best_sad) { best_sad = csads[m]; best_m = m; }
-    }
-    uint cands[2];
-    uint n_cands = 2u;
-    if (best_m == INTRA_COARSE_FLAT || best_m == INTRA_COARSE_SMOOTH) {
-        uint other_m = (best_m == INTRA_COARSE_FLAT) ? INTRA_COARSE_SMOOTH : INTRA_COARSE_FLAT;
-        uint other_sad = (best_m == INTRA_COARSE_FLAT) ? smooth_sad : flat_sad;
-        cands[0] = best_m; cands[1] = other_m;
-        if (best_sad * 10u <= other_sad * 9u) n_cands = 1u;
-    } else {
-        cands[0] = best_m; cands[1] = INTRA_COARSE_SMOOTH;
-        if (best_sad * 10u <= smooth_sad * 9u) n_cands = 1u;
-    }
-    uint win_mode = cands[0];
-    if (n_cands == 2u) {
-        float best_p = 1e30f;
-        for (uint ci = 0u; ci < 2u; ++ci) {
-            uint mode = cands[ci];
-            tg_predict_coarse_block(coarse_y, u.bw, u.bh, 0u, x0, y0, 8u, mode, tg_py, tid);
-            for (uint i = tid; i < 64u; i += 32u) tg_res[i] = short(int(tg_sy[i]) - int(tg_py[i]));
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            float yb = 0.0f, yd = 0.0f;
-            tg_quantize_fast_probe_t<8u>(tg_res, TX_DCT_DCT, u.qstep, false, u.lambda, lut, tg_raw, tg_raw, yb, yd, tid);
-            float pcost = yd + u.lambda * (sym_cost(lut, CTX_INTRA_EVEN, mode) + yb);
-            if (pcost < best_p) { best_p = pcost; win_mode = mode; }
-        }
-    }
-    {
         uint mode = win_mode;
         tg_predict_coarse_block(coarse_y,  u.bw, u.bh, 0u, x0, y0, 8u, mode, tg_py,  tid);
         tg_predict_coarse_block(coarse_co, u.bw, u.bh, 1u, x0, y0, 8u, mode, tg_pco, tid);
@@ -9301,8 +9146,10 @@ kernel void k_enc_b8_pass2b(
         }
     }
 
-    // Deferred full Inter8 RDOQ ONLY if Inter8 fast-probe stayed competitive against Even B8_INTRA!
-    if (inter_cand_resid && inter_fast_cost < best_cost * 1.25f) {
+    // Single shared Deferred full Inter8 RDOQ across `!has_coarse`, `has_coarse && is_odd`, and `has_coarse && !is_odd`.
+    if (inter_cand_resid
+        && inter_fast_cost < best_cost * 1.25f
+        && (has_coarse || !need_proxy || inter_fast_cost <= intra_proxy * 1.15f)) {
         bool pred_in_best = have_best && best_d.kind == B8_INTER && best_d.has_resid == 0u;
         if (!pred_in_best) {
             device const short* ry  = recon_plane_ro(recon_dpb, u.slot_recon_idx[inter_ridx], 0u, u);
@@ -9322,7 +9169,7 @@ kernel void k_enc_b8_pass2b(
         );
         float cost_r = rr.sse + u.lambda * (inter_mv_bits + sym_cost(lut, CTX_HAS_RESID, 1u) + rr.bits);
         if (cost_r < best_cost) {
-            best_cost = cost_r;
+            have_best = true; best_cost = cost_r;
             best_d.kind = B8_INTER; best_d.param = uchar(inter_mv_base); best_d.has_resid = 1u;
             best_d.tx_y = rr.tx_y; best_d.split_4x4 = rr.split_4x4; best_d.chroma_mode = rr.chroma_mode;
             best_d.mv_dx = short(inter_mv_dx); best_d.mv_dy = short(inter_mv_dy);
@@ -9334,12 +9181,44 @@ kernel void k_enc_b8_pass2b(
         }
     }
 
-    // Palette8 AFTER Even B8_INTRA (only runs when best_cost > 22*lambda, skipping ~85% of smooth/photo blocks!)
-    if ((u.enable_flags & EF_PALETTE) != 0u && (!have_best || best_cost > u.lambda * 22.0f)) {
+    if (has_coarse && is_odd) {
+        bool fast_odd = have_best && (best_cost <= u.lambda * 12.0f) && (
+            best_d.kind == B8_SKIP_ZERO || best_d.kind == B8_SKIP_GOLDEN
+            || (best_d.kind == B8_INTER && best_d.has_resid == 0u)
+            || (best_d.kind == B8_CACHE && best_d.has_resid == 0u)
+        );
+        if (fast_odd) {
+            tg_write_block_plane(recon_plane_mut(recon_dpb, u.cur_recon_idx, 0u, u), u.width, u.height, x0, y0, 8u, tg_by, tid);
+            tg_write_block_plane(recon_plane_mut(recon_dpb, u.cur_recon_idx, 1u, u), u.width, u.height, x0, y0, 8u, tg_bco, tid);
+            tg_write_block_plane(recon_plane_mut(recon_dpb, u.cur_recon_idx, 2u, u), u.width, u.height, x0, y0, 8u, tg_bcg, tid);
+            if (tid == 0u) {
+                ready[bi] = 1u;
+                b8_dec[bi] = best_d;
+            }
+        } else {
+            if (tid == 0u) {
+                ready[bi] = 0u;
+                if (!have_best) {
+                    best_d.kind = B8_UNDECIDED;
+                    best_d.rd_cost = 1e30f;
+                }
+                b8_dec[bi] = best_d;
+                uint p = atomic_fetch_add_explicit(&counters[CNT_WL_B8_ODD], 1u, memory_order_relaxed);
+                wl_b8_odd[p] = bi;
+                bump_indirect_1(indirect, IND_PASS3B_ODD8);
+            }
+        }
+        return;
+    }
+
+    // Single shared Palette8 evaluation across `!has_coarse` (20*lambda gate) and `has_coarse && !is_odd` (22*lambda gate).
+    float pal_gate = has_coarse ? 22.0f : 20.0f;
+    if ((u.enable_flags & EF_PALETTE) != 0u && (!have_best || best_cost > u.lambda * pal_gate)) {
         uint pk; float psse, pbits;
         if (tg_fit_palette_8x8(tg_sy, tg_sco, tg_scg, u.qstep, lut, pal_c, pal_i, pk, psse, pbits, tid)) {
             float cost = psse + u.lambda * (sym_cost(lut, CTX_B8_MODE, 5u) + pbits);
-            if (!have_best || cost < best_cost) {
+            if ((!have_best || cost < best_cost)
+                && (has_coarse || cost <= u.lambda * 10.0f || cost <= intra_proxy * 1.02f)) {
                 int pidx = -1;
                 if (tid == 0u) {
                     uint slot = atomic_fetch_add_explicit(&counters[CNT_PAL_CURSOR], 1u, memory_order_relaxed);
@@ -9376,12 +9255,22 @@ kernel void k_enc_b8_pass2b(
         }
     }
 
-    tg_write_block_plane(recon_plane_mut(recon_dpb, u.cur_recon_idx, 0u, u), u.width, u.height, x0, y0, 8u, tg_by, tid);
-    tg_write_block_plane(recon_plane_mut(recon_dpb, u.cur_recon_idx, 1u, u), u.width, u.height, x0, y0, 8u, tg_bco, tid);
-    tg_write_block_plane(recon_plane_mut(recon_dpb, u.cur_recon_idx, 2u, u), u.width, u.height, x0, y0, 8u, tg_bcg, tid);
-    if (tid == 0u) {
-        ready[bi] = 1u;
-        b8_dec[bi] = best_d;
+    bool commit_b8 = has_coarse || (have_best && (best_cost <= u.lambda * 10.0f || best_cost <= intra_proxy * 1.02f));
+    if (commit_b8) {
+        tg_write_block_plane(recon_plane_mut(recon_dpb, u.cur_recon_idx, 0u, u), u.width, u.height, x0, y0, 8u, tg_by, tid);
+        tg_write_block_plane(recon_plane_mut(recon_dpb, u.cur_recon_idx, 1u, u), u.width, u.height, x0, y0, 8u, tg_bco, tid);
+        tg_write_block_plane(recon_plane_mut(recon_dpb, u.cur_recon_idx, 2u, u), u.width, u.height, x0, y0, 8u, tg_bcg, tid);
+        if (tid == 0u) {
+            ready[bi] = 1u;
+            b8_dec[bi] = best_d;
+        }
+    } else {
+        if (tid == 0u) {
+            ready[bi] = 0u;
+            best_d.kind = B8_DEFERRED;
+            best_d.rd_cost = 1e30f;
+            b8_dec[bi] = best_d;
+        }
     }
 }
 
