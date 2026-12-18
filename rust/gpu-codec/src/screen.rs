@@ -1248,25 +1248,26 @@ pub fn fit_palette_8x8(
         }
     }
 
-    // Count unique colors (up to 9 to detect exact <= 8-color blocks immediately!).
-    let mut uniq: Vec<((i16, i16, i16), u8)> = Vec::with_capacity(9);
+    // Count unique colors across all 64 pixels for the first 8 unique entries so `top8_cov` and
+    // `max_cnt` match the 32-lane GPU SIMD-ballot palette fit bit-for-bit.
+    let mut uniq: Vec<((i16, i16, i16), u8)> = Vec::with_capacity(8);
+    let mut exceeded_8 = false;
     for &p in &pixels {
         if let Some(slot) = uniq.iter_mut().find(|(c, _)| *c == p) {
             slot.1 += 1;
-        } else {
+        } else if uniq.len() < MAX_PALETTE_COLORS {
             uniq.push((p, 1));
-            if uniq.len() > MAX_PALETTE_COLORS {
-                break;
-            }
+        } else {
+            exceeded_8 = true;
         }
     }
 
-    if uniq.len() <= 1 {
+    if !exceeded_8 && uniq.len() <= 1 {
         return None;
     }
 
     // Sort colors by descending frequency so index 0 is the most frequent background color!
-    if uniq.len() <= MAX_PALETTE_COLORS {
+    if !exceeded_8 {
         uniq.sort_by_key(|a| std::cmp::Reverse(a.1));
         let colors: Vec<(i16, i16, i16)> = uniq.into_iter().map(|(c, _)| c).collect();
         let mut indices = [0u8; 64];
@@ -1274,6 +1275,33 @@ pub fn fit_palette_8x8(
             indices[i] = colors.iter().position(|&c| c == p).unwrap() as u8;
         }
         return Some((PaletteBlock { colors, indices }, 0.0));
+    }
+
+    // Guard lossy 2..4-color k-means against smooth gradients/shadows: require a genuine flat
+    // background cluster (`max_cnt >= 10 && top8_cov >= 20`) and a sharp 1-pixel contrast step
+    // (`max_step * 2 >= y_range && y_range >= 40`) so smooth ramps stay on DCT + postfilter.
+    let top8_cov: u16 = uniq.iter().map(|&(_, c)| c as u16).sum();
+    let max_cnt: u8 = uniq.iter().map(|&(_, c)| c).max().unwrap_or(0);
+    if top8_cov < 20 || max_cnt < 10 {
+        return None;
+    }
+    let min_y = pixels.iter().map(|p| p.0 as i32).min().unwrap_or(0);
+    let max_y = pixels.iter().map(|p| p.0 as i32).max().unwrap_or(0);
+    let y_range = max_y - min_y;
+    let mut max_step = 0i32;
+    for r in 0..8 {
+        for c in 0..8 {
+            let y0_px = pixels[r * 8 + c].0 as i32;
+            if c < 7 {
+                max_step = max_step.max((y0_px - pixels[r * 8 + c + 1].0 as i32).abs());
+            }
+            if r < 7 {
+                max_step = max_step.max((y0_px - pixels[(r + 1) * 8 + c].0 as i32).abs());
+            }
+        }
+    }
+    if y_range < 40 || max_step * 2 < y_range {
+        return None;
     }
 
     // Lossy palette: try K = 2, 3, 4 (text + antialiased edges often cluster tightly into 2-4 levels!).

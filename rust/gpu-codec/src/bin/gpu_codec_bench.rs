@@ -23,7 +23,7 @@ fn usage() -> ! {
     eprintln!(
         "usage: gpu-codec-bench --trace <file.scap> [--frames N] [--q Q1,Q2,...] \
          [--threads N] [--ssimulacra2-every K] [--metal-enc] [--metal-dec] [--metal] [--verify-cpu] \
-         [--no-score] [--digest] [--no-ibc] [--no-cache] [--no-palette] \
+         [--no-score] [--digest] [--dump-png <dir>] [--no-ibc] [--no-cache] [--no-palette] \
          [--no-checker] [--no-tx-skip] [--no-adaptive-chroma] [--no-filter] [--no-qpel] \
          [--no-golden] [--no-key-boost] [--per-frame]"
     );
@@ -42,6 +42,7 @@ fn main() {
     let mut verify_cpu = false;
     let mut no_score = false;
     let mut print_digest = false;
+    let mut dump_png_dir: Option<String> = None;
     let mut base_cfg = EncoderConfig::default();
 
     let mut i = 1;
@@ -101,6 +102,10 @@ fn main() {
             "--verify-cpu" => verify_cpu = true,
             "--no-score" => no_score = true,
             "--digest" => print_digest = true,
+            "--dump-png" => {
+                i += 1;
+                dump_png_dir = Some(args.get(i).cloned().unwrap_or_else(|| usage()));
+            }
             _ => usage(),
         }
         i += 1;
@@ -287,6 +292,17 @@ fn main() {
                             rgb_psnr_sum += m.rgb_psnr;
                         }
                         ssim_sum += m.luma_ssim;
+                        if let Some(dir) = dump_png_dir.as_deref() {
+                            fs::create_dir_all(dir).expect("create dump-png dir");
+                            if qs.first() == Some(&q) {
+                                let ref_out = format!("{dir}/ref_f{fi:02}.png");
+                                write_bgra_as_png(&ref_out, bgra, w, h)
+                                    .expect("write ref dump png");
+                            }
+                            let dist_out = format!("{dir}/q{q:02}_f{fi:02}.png");
+                            write_bgra_as_png(&dist_out, gbgra, w, h).expect("write dist dump png");
+                        }
+
                         if let (Some(every), Some(bin)) = (ssimu2_every, ssimu2_bin.as_deref())
                             && fi % every == 0
                         {
@@ -406,6 +422,17 @@ fn main() {
                     rgb_psnr_sum += m.rgb_psnr;
                 }
                 ssim_sum += m.luma_ssim;
+
+                if let Some(dir) = dump_png_dir.as_deref() {
+                    fs::create_dir_all(dir).expect("create dump-png dir");
+                    if qs.first() == Some(&q) {
+                        let ref_out = format!("{dir}/ref_f{fi:02}.png");
+                        write_bgra_as_png(&ref_out, bgra, w, h).expect("write ref dump png");
+                    }
+                    let dist_out = format!("{dir}/q{q:02}_f{fi:02}.png");
+                    write_bgra_as_png(&dist_out, &dec_bgra_owned, w, h)
+                        .expect("write dist dump png");
+                }
 
                 if let (Some(every), Some(bin)) = (ssimu2_every, ssimu2_bin.as_deref())
                     && fi % every == 0

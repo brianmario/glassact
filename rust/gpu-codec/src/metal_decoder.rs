@@ -1248,8 +1248,8 @@ impl MetalDecoderSession {
                 enc2.set_buffer(2, &self.allow_filter_buf, 0);
                 enc2.set_bytes(3, &u);
                 enc2.dispatch_threadgroups(
-                    MTLSize::new(bw_full, bh_full, 3),
-                    MTLSize::new(32, 1, 1),
+                    MTLSize::new(bw_full.div_ceil(4), bh_full.div_ceil(2), 1),
+                    MTLSize::new(256, 1, 1),
                 );
                 if emit_bgra {
                     enc2.set_pipeline(&self.psos.pso_ycocg_to_bgra);

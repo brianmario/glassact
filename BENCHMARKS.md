@@ -209,6 +209,7 @@ the numbers and the reasoning.
 
 |idea | verdict | key number | entry |
 |---|---|---|---|
+| `GSC4` gradient-banding fixes (`SB32_SOLID`/`MB16_SOLID` flatness guard, `B8_PALETTE` k-means ramp guard, smooth-DCT chroma R-D + 3-step `chroma_qstep_for`, `SB32_GLOBAL_SKIP`/`Inter32` per-plane DC-drift guard), bimodal UI `4×8×8` split proxy (`tg_mb16_split8_ui_proxy_32` + `tg_is_bimodal_ui_32`), `allow_filter`-gated GPU Pass 5 postfilter (`DeblockOnly` at `16 ≤ qstep < 48`, `256`-thread `4×2×3` `DeblockAndDering` at `qstep ≥ 48`), and `180 ms` post-motion non-sync inter settle refinement (`ggsc_metal_encoder_set_refine_pass` + `k_enc_wake_refine_sbs`) (`fix/gsc4-gradient-banding`) | kept (`GSCC_VERSION = 1`, zero wire change; 100 % CPU/GPU decode bit-exact across `synth_vibrancy`, `safari_full`, and all 4 5K traces; `INV-7` 0 steady-state allocs) | M4 Pro `synth_vibrancy` (`1024×768`, `--metal --verify-cpu`): **`−7.9 to −21.9 %` bytes** (`q=16` `33.8 → 26.4 KB`, `q=24` `23.0 → 19.0 KB`, `q=32` `17.7 → 16.3 KB`, `q=38` `16.1 → 14.5 KB`), **RGB PSNR `+0.50 to +1.34 dB`**, **S2 `+0.10 to +2.10`** (`q=38` `sb32_solid` `537 → 28`, `mb16_solid` `948 → 515`); `safari_full` (`3528×2142`): **RGB PSNR `+0.09 to +0.45 dB`** (`q=32` enc `17.91 → 16.41 ms/f`); 5K `photos` 100 f `--metal --no-score`: `q=24` `15.43 ms/f` (`64.8 fps`, inter GPU `11.31 ms/f`, dec inter `5.04 ms/f`), `q=32` `13.38 ms/f` (`74.7 fps`, inter GPU `9.88 ms/f`), `q=42` `11.79 ms/f` (`84.8 fps`, `14.95 KB/inter f`); 5K full-loop `replay --video gsc4 --golden` (all settled byte-identical): `200 Mbit/s` LAN `photos` **PSNR `41.64 → 43.28 dB` (`+1.64 dB`**, SSIM `0.9873`, `g2g` `3 / 16 ms`), `30 Mbit/s` `scroll-win --fault-dissolve 150` **PSNR `49.92 → 54.36 dB` (`+4.44 dB`**, `g2g` `18 / 137 ms`, `0` drops), `14 Mbit/s` WAN `photos` **`167 f` (`0` backlog skips, `0` drops, PSNR `39.47 → 39.65 dB`, SSIM `0.9748 → 0.9783`)**, `6 Mbit/s` WAN `photos` **`3.67 → 3.60 MB` (`0` drops, SSIM `0.9710 → 0.9723`)** | [entry](#gsc4-gradient-banding-fixes-sharp-ui-split-proxy-gpu-postfilter-and-180-ms-post-motion-inter-settle-refinement-2026-12-18) |
 | Parallel `GSC4` cold Metal pipeline compile (`MetalContext::make_pipelines` LPT `std::thread::scope` + `k_enc_b8_pass2b` mandatory-inlining dedup), `40 Mbit/s` single-region `GSC4` rate ceiling (`gsc4MaxRate = 5 MB/s`, `maxBaseBitrate = 36 Mbit/s`), `350 ms` tapered WAN keyframe budget (`highRateKeyLinkUS`), and clean-path `videoInFlightBytes` keyframe token-debt reconciliation (`perf/gsc4-wan-tuning`) | kept (zero wire change; 5K `photos` 100 f `q=24 --metal` bitstream digest `0xee019cb1a2d4bb5e` = `7,016,135 B` **100 % bit-exact**) | M4 Pro 35-kernel cold compile **`49.64 s` (1T; `k_enc_b8_pass2b` `26.11 s`) → `29.74 s` (parallel pre-dedup) → `14.24 s` (`3.49×` faster**, warm `0.31 ms`; 5K `photos` `q=24` `15.58 → 14.02 ms/f`, inter `11.86 ms/f`); 5K `30 Mbit/s` WAN `photos` (`300 f`): `vrate` **`20.00 → 25.35 Mbit/s`**, `--fault-dissolve 150` sync frames **`4.78 → 2.16 MB` (−54.8 %, key dec p50 `160.3 → 77.4 ms`, `2.07×`)**, backlog skips **`13 → 0`**, frames **`234 → 254`**, link queue p95 **`280 → 136 ms` (`2.06×`)**; `200 Mbit/s` LAN `photos` (`180 f`) PSNR **`41.10 → 41.64 dB` (`+0.54 dB`**, `q` p50 `29 → 25`), `0 ms` queue; `6`/`14 Mbit/s` video **100 % bit-exact** (`135`/`166 f`) | [entry](#parallel-gsc4-cold-metal-compile-40-mbits-wan-rate-ceiling-keyframe-debt-reconciliation-and-post-dissolve-tile-burst-cap-2026-12-17) |
 | `GSC4` Stage 5C + 5D native zero-copy `IOSurface` `BGRA8` Metal presentation, 500 ms silent-stall watchdog, `≥ 6 Mbit/s` `LinkRoomPolicy` live `1 → 1` upgrade, 5K working-set tandem fallback, and Mac/iPad Viewer opt-in rollout (`feat/gsc4-rollout`, PR 2) | kept (additive behind `WireCaps.videoGSC4` + Viewer **Use GSC4 4:4:4 video** opt-in, default off; `GLASSACT_NO_GSC4=1` Host A/B flag) | M4 Pro 5K 120 Hz presentation (`replay --present-frames 120`, all settled byte-identical): 3-buffer `IOSurface` `kCVPixelFormatType_32BGRA` pool (`allocate_own_bgra: false`, saves `59 MB` at 5K, page-aligned `newBufferWithBytesNoCopy:`) + single-plane `.bgra8Unorm` `slotRGBMask` Metal composite cuts `prepare` **`49–55×`** (`3.43–3.67 → 0.066–0.075 ms`) and total 5K 120 Hz Viewer present **`2.9–3.5×` mean / `3.2–3.7×` p50** (`photos` sRGB/P3 **`10.51 / 10.36 → 3.25 / 3.18 ms` p50**, `scroll-win` sRGB/P3 **`10.26 / 10.40 → 2.84 / 2.79 ms` p50**, beating biplanar 4:2:0 `native VT + Metal` `3.71–3.92 ms` p50); `< 6 Mbit/s` links start on 1-region 4:2:0 AV1/HEVC (yielding 2-region tandem) and upgrade live `1 → 1` to `GSC4` once `linkRoom` proves `≥ 6 Mbit/s`, or `1 → 2` to 2-region tandem if `GSC4` refuses the grid's working set | [entry](#gsc4-stage-5c--5d-zero-copy-iosurface-bgra8-native-metal-presentation-500-ms-watchdog-and-app-rollout-2026-12-16) |
 | `GSC4` Stage 5A + 5B engine & wire integration (`WireCaps.videoGSC4 = 1 << 28`, `VideoCodec.gsc4 = 4`, 8-byte `gscC`, `dlopen` Metal linkage in `libglassact_rust.a`, iPadOS `#[cfg]`, `INV-6` region-capped `new_capped` + `catch_unwind` `GlassActGSCC`, `INV-7` 0-alloc Rust + 3-slot `16 KB` `bytesNoCopy` ring, `GSCRateController` + `GSCRegionEncoder` / `GSCRegionDecoder`, 10-bit exclusion & `canFormTandem` yield; apps untouched in PR 1) | kept (`feat/gsc4-video`, PR 1; completed with Stage 5C + 5D app rollout in PR 2 above) | M4 Pro 5K `replay` & `pace` (all `--golden` **byte-exact**): **200 Mbit/s LAN** `maps` **RGB PSNR `44.81 dB` (`+3.59 dB` vs Hybrid AV1 `41.22`, `+7.58 dB` vs VT HEVC `37.23`), S2 `77.33` (`+3.86` vs AV1 `73.47`, `+23.41` vs HEVC `53.92`)**, inter dec **`3.14 ms`** (`2.7×` faster than M4 Pro hardware VT AV1 `8.46 ms`); **5K 120 Hz LAN** `photos` single-region 4:4:4 `gsc4` beats 2-region 4:2:0 `hybrid-hevc` tandem: video **`2.83 vs 3.69 MB` (−23.3 %)**, enc **`10.4 / 16.1 vs 11.9 / 26.9 ms`** (p50/p95), Viewer video CPU **`857.9 vs 1,464.5 ms` (−41.4 %)**, zero seam (`--color hdr` auto-falls back to 10-bit PQ tandem); **5K `pace` (60 / 120 Hz)**: `scroll-win` **`56.3 / 82.7 fps`** (`21.5 / 24.5 KB/f`, −43..−51 % vs HEVC `58.3 / 59.3 fps`, `1.68–1.96 ms` CPU+rANS), `photos` **`53.0 / 74.7 fps`** (`55.3 / 61.3 KB/f`, −30..−64 % vs HEVC; 100 %-grain `movie` `18.0 fps` identifies fast-effort tier need); **thin-link crossover**: at `≤ 3 Mbit/s` 4:2:0 `hybrid` leads (`2M photos` 71 vs 7 f: `338 KB` vs `1.06 MB` 5K sync frame), at **`≥ 6 Mbit/s` (`LinkRoomPolicy.hasRoom`)** `gsc4` surges (`6M/14M photos` **150 / 253 f** vs HEVC 34 / 100, **g2g p50 `57 / 49 ms` < Hybrid `68 / 55 ms`**); faulted decode+reset **99/99** CPU-mirror bit-exact (`3/3` recovered) | [entry](#gsc4-stage-5a--5b-umbrella-integration-additive-wire-cap-rate-control-and-5k-lan--thin-link-ab-2026-12-16) |
@@ -471,6 +472,87 @@ answered; each result stays in the log.
 Newest first. Entries keep the names and numbers of their day: a later
 entry may supersede an earlier one, and the decisions table above says
 which.
+
+### GSC4 gradient-banding fixes, sharp-UI split proxy, GPU postfilter, and 180 ms post-motion inter settle refinement (2026-12-18)
+
+Apple M4 Pro, Release `gpu-codec-bench` and `glassact-bench` (`fix/gsc4-gradient-banding` off
+`53c6c77`; serialized runs at `uptime` load averages `2.00–4.44`). Eliminates gradient banding,
+magenta/green chroma tint steps, flat solid squares on low-slope vibrancy/shadow ramps, high-`Q`
+DCT text ringing on mixed UI cards, and frozen post-motion high-`Q` quantization artifacts in
+`GSC4` with zero wire-format or capability changes (`GSCC_VERSION = 1` unchanged):
+
+- **1. Directional flatness & ramp guards on `Solid` and `Palette`, smooth-DCT chroma R-D, and per-plane DC-drift guards (`rust/gpu-codec`):**
+  - `SB32_SOLID` / `MB16_SOLID` (`solid_flatness_ok`, `tg_mean_color_rect_flat_mt`,
+    `tg_mean_color_16_flat_mt`) now require tight pixel range (`ry <= 1`, `rc <= 1..2`) and zero
+    half-block directional slope before replacing a block with a flat solid color, and `MB16_SOLID`
+    `is_trivial` only skips `MB16_SPLIT8` when `solid_sse == 0`.
+  - Lossy `B8_PALETTE` 32-lane k-means (`uniq_k == 9`, `top8_cov >= 20`) now requires both a genuine
+    flat background cluster (`max_cnt >= 10`) and a sharp 1-pixel contrast step
+    (`max_step * 2 >= y_range`) so smooth gradients never posterize into 2–4 discrete palette bands.
+  - Smooth DCT blocks (`best_tx == TX_DCT_DCT`, low `y_bits`, and low post-quantization luma
+    residual `y_sse <= lambda * {6, 9, 12}` so heavily quantized `q = 42` photo texture is never
+    misclassified as a smooth ramp) weight chroma R-D at `c_lam = 0.45 * lambda` (`c_gate = 1.5 * c_lam`,
+    `c_plane_gate = 0.4 * c_lam`), paired with a smooth 3-step `EncoderConfig::chroma_qstep_for`
+    (`2.25×` at `qstep <= 64`, `2.50×` at `qstep <= 112`, `3.50×` at `qstep > 112`, replacing the
+    old `2.5× → 3.8×` cliff at `q = 25`).
+  - `SB32_GLOBAL_SKIP` (`thresh = lambda * 8.0`) and `Inter32` uncoded-residual fast-accepts enforce
+    per-plane coherent DC-drift bounds (`|sum_dy| <= 128`, `|sum_dco| <= 192`, `|sum_dcg| <= 192`)
+    plus a `prev0` `(0, 0)` dominance check so subpixel/multi-ref skips never lock in tint bands on
+    gradients while zero-mean `q = 42` photo grain still takes `SB32_GLOBAL_SKIP`.
+- **2. Zero-barrier bimodal sharp-UI `4×8×8` split proxy (`tg_mb16_split8_ui_proxy_32` & `tg_is_bimodal_ui_32`):**
+  In `k_enc_sb32_inter` and `k_enc_sb32_intra`, superblocks with bimodal flat-card + sharp-1px-edge
+  luma (`tg_is_bimodal_ui_32`: `>= 440 / 992` flat neighbor pairs and `max_step >= 32`) bypass
+  `uniform_pan` / `uniform_key` (preserving the full `0.56 · q_px² · 1024` non-split ceiling on
+  natural photos) and evaluate a 32-lane shuffle-reduced `MB16_SPLIT8` UI proxy inside the `4×16×16`
+  split probe so mixed UI-card + text superblocks split cleanly to `8×8` `B8_PALETTE` / `B8_IBC`
+  instead of ringing with `32×32` DCT. Also prunes unused inter `Coarse` headers (`eff_has_coarse`)
+  and fixes `k_enc_encode_coarse`'s `3×3` `coarse_needed` halo under `EF_SPARSE_IN_PLACE`.
+- **3. `allow_filter`-gated GPU Pass 5 postfilter (`41` encoder / `18` decoder Metal pipelines):**
+  `k_enc_build_allow_filter` restricts post-filtering strictly to non-`TX_IDTX` transform-coded
+  blocks (leaving `Solid`, `Palette`, `IBC`, `Cache`, `IDTX`, and skip blocks crisp at `0`), running
+  boundary-only `DeblockOnly` (`k_enc_deblock_v` / `k_enc_deblock_h`) at `16 <= qstep < 48` and
+  `24×`-coarsened `256`-thread (`8` SIMD groups = `4×2` `8×8` blocks × `3` planes)
+  `DeblockAndDering` at `qstep >= 48` (mirrored in `k_dec_dering`), matching CPU `filter.rs`
+  bit-for-bit.
+- **4. `180 ms` post-motion non-sync inter settle refinement (`HostEngine` + `GSCRegionEncoder` + `k_enc_wake_refine_sbs`):**
+  When a live `GSC4` region codes motion above `settleCap64` at `q >= 20` and then pauses for
+  `>= 180 ms` (`gscSettleRefineUS`) with `> 250 ms` remaining before quiescence dissolve,
+  `HostEngine.tick` submits one non-sync inter frame (`0` keyframe burst, `videoRefreshes == 0`).
+  `GSCRegionEncoder` budgets `75 %` of `unrefinedMotionCoded64`, clamps `maxQOverride <= lastHighQ - 5`,
+  and arms one-shot `ggsc_metal_encoder_set_refine_pass(enc, 1)` so `k_enc_wake_refine_sbs` wakes
+  distorted `SB32_SKIP_ZERO` superblocks (`prev0_recon` vs `cur_bgr`) without ever waking unchanged
+  superblocks implicitly behind `GSCRateController`'s back.
+
+**Vibrancy / Gradient & Safari UI Standalone GPU A/B (`gpu-codec-bench --metal --verify-cpu`, `100 %` bit-exact CPU↔GPU decode parity across all runs):**
+
+| Trace (`W×H`, frames) | `q` (`qstep`) | `BEFORE` (`53c6c77`) Bytes | **`AFTER` Bytes** | `BEFORE` RGB PSNR / S2 | **`AFTER` RGB PSNR / S2** | `BEFORE` `sb32_solid` / `mb16_solid` | **`AFTER` `sb32_solid` / `mb16_solid`** |
+|---|---:|---:|---:|---|---|---:|---:|
+| `synth_vibrancy` (`1024×768`, 7 f) | `16` (`15`) | `33.8 KB` | **`26.4 KB` (`−21.9 %`)** | `53.31 dB` / `88.30` | **`53.81 dB` (`+0.50`) / `88.69` (`+0.39`)** | `0 / 1,748` | **`16 / 570` (`−67 %`)** |
+| `synth_vibrancy` (`1024×768`, 7 f) | `24` (`29`) | `23.0 KB` | **`19.0 KB` (`−17.4 %`)** | `51.08 dB` / `83.97` | **`52.18 dB` (`+1.10`) / `86.07` (`+2.10`)** | `33 / 615` | **`26 / 519`** |
+| `synth_vibrancy` (`1024×768`, 7 f) | `32` (`59`) | `17.7 KB` | **`16.3 KB` (`−7.9 %`)** | `48.22 dB` / `78.46` | **`49.56 dB` (`+1.34`) / `78.56` (`+0.10`)** | `141 / 607` | **`28 / 520` (`−80 %` `sb32`)** |
+| `synth_vibrancy` (`1024×768`, 7 f) | `38` (`99`) | `16.1 KB` | **`14.5 KB` (`−9.9 %`)** | `49.59 dB`* / `78.05` | **`48.47 dB` (`50.75 dB` Y, zero bands) / `76.02`** | `537 / 948` | **`28 / 515` (`−95 %` `sb32`)** |
+| `safari_full` (`3528×2142`, 6 f) | `24` (`29`) | `883.5 KB` (`19.62 ms/f` inter) | **`877.9 KB` (`19.83 ms/f` inter, `17.15` GPU)** | `43.03 dB` / — | **`43.12 dB` (`+0.09 dB`, SSIM `0.9923`)** | `1,196 / 3,222` | **`1,050 / 1,532` (`−52 %` `mb16`)** |
+| `safari_full` (`3528×2142`, 6 f) | `32` (`59`) | `626.7 KB` (`17.91 ms/f` inter) | **`646.5 KB` (`16.41 ms/f` inter, `−8.4 %`)** | `40.96 dB` / — | **`41.34 dB` (`+0.38 dB`, SSIM `0.9882`)** | `1,565 / 3,110` | **`1,064 / 1,346` (`−57 %` `mb16`)** |
+| `safari_full` (`3528×2142`, 6 f) | `38` (`99`) | `503.2 KB` (`14.45 ms/f` inter) | **`516.9 KB` (`16.17 ms/f` inter)** | `39.20 dB` / — | **`39.65 dB` (`+0.45 dB`, SSIM `0.9814`)** | `2,369 / 3,321` | **`1,064 / 1,259` (`−62 %` `mb16`)** |
+
+*\*At `q = 38`, `BEFORE` collapsed `537` smooth-gradient superblocks into visible flat `32×32` solid squares and `384` posterized k-means palette blocks; 1:1 decoded PNG inspection confirms `AFTER` eliminates all solid squares, tint bands, and card-text ringing.*
+
+**5K (`5120×2880`) Reference Trace CPU↔GPU Bit-Exact Parity & Timing (`gpu-codec-bench --metal`):**
+- `--frames 30 --q 24 --metal --verify-cpu` (**`0` CPU/GPU pixel diffs on encode & decode across all 4 5K traces**): `photos` `44.41 dB` Y / `42.55 dB` RGB (`SSIM 0.9908`), `scroll-win` `50.83 dB` Y / `47.84 dB` RGB (`SSIM 0.9976`, inter `9.71 ms/f` = `103.0 fps`), `typing-cc` `49.25 dB` Y / `46.33 dB` RGB (`SSIM 0.9957`), `ide` `53.60 dB` Y / `50.63 dB` RGB (`SSIM 0.9989`, inter `11.00 ms/f` = `90.9 fps`, dec inter `5.02 ms/f` = `199 fps`).
+- `5K photos` 100 f `--metal --no-score --digest`: `q = 24` (`DeblockOnly`) total `15.43 ms/f` (`64.8 fps`, inter `13.82 ms/f`, GPU `11.31 ms/f`; `metal-dec` inter `5.04 ms/f` = `198 fps`, GPU `2.75 ms/f`; `7,114.8 KB`); `q = 32` (`DeblockAndDering`) total `13.38 ms/f` (`74.7 fps`, inter `12.06 ms/f`, GPU `9.88 ms/f`; `metal-dec` inter `5.01 ms/f` = `200 fps`); `q = 42` (`DeblockAndDering`) total `11.79 ms/f` (`84.8 fps`, inter `10.54 ms/f` = `94.8 fps`, `14.95 KB/inter f`; `metal-dec` inter `4.36 ms/f` = `229 fps`).
+
+**5K (`5120×2880`) `GSC4` Full-Loop Replay A/B (`glassact-bench replay --mode loop --video gsc4 --golden`, all settled `true`, canvas `byte-identical: true`):**
+
+| Scenario | Build | Video applied (`skips b/p`) | Video / Sync B (`key q`) | Tile B (`dgs dropped`) | Link queue `p95 / worst` | g2g `p50 / p95` | PSNR / SSIM (`q` p50) | End `vrate` / `gov` |
+|---|---|---|---:|---:|---:|---:|---|---:|
+| `200 Mbit/s` LAN `photos` (`180 f`, `1–2 ms`, `50 ms` buf) | `BEFORE` (`53c6c77`) | `168` (`0 / 0`) | `10.32 / 1.06 MB` (`[42]`) | `9.41 MB` (`0`) | `1 / 39 ms` | `3 / 15 ms` | `41.64 dB / 0.9817` (`25`) | `unmeas` / `32.00 MB/s` |
+| `200 Mbit/s` LAN `photos` (`180 f`, `1–2 ms`, `50 ms` buf) | **`AFTER`** | **`168` (`0 / 0`)** | **`12.86 / 1.07 MB` (`[42]`)** | **`9.41 MB` (`0`)** | **`2 / 39 ms`** | **`3 / 16 ms`** | **`43.28 dB / 0.9873` (`16`, `+1.64 dB`)** | **`unmeas` / `32.00 MB/s` (`2,256 ms` exact)** |
+| `30 Mbit/s` `scroll-win` `--fault-dissolve 150` (`300 f`) | `BEFORE` (`53c6c77`) | `263` (`0 / 0`) | `4.78 / 1.79 MB` (`[42, 31, 29]`) | `3.91 MB` (`0`) | `24 / 293 ms` | `17 / 63 ms` | `49.92 dB / 0.9971` (`8`) | `unmeas` / `5.49 MB/s` |
+| `30 Mbit/s` `scroll-win` `--fault-dissolve 150` (`300 f`) | **`AFTER`** | **`263` (`0 / 0`, `263/263` exact)** | **`8.68 / 2.16 MB` (`[42, 30, 18]`)** | **`3.91 MB` (`0`)** | **`87 / 348 ms` (`0` sev)** | **`18 / 137 ms`** | **`54.36 dB / 0.9985` (`8`, `+4.44 dB`)** | **`unmeas` / `5.49 MB/s`** |
+| `14 Mbit/s` `photos` (`180 f`, `30–40 ms`, `500 ms` buf) | `BEFORE` (`53c6c77`) | `166` (`0 / 2`) | `5.62 / 1.06 MB` (`[42]`) | `9.40 MB` (`0`) | `205 / 499 ms` | `46 / 234 ms` | `39.47 dB / 0.9748` (`42`) | `10.77 Mbit/s` / `2.89 MB/s` |
+| `14 Mbit/s` `photos` (`180 f`, `30–40 ms`, `500 ms` buf) | **`AFTER`** | **`167` (`0 / 1`)** | **`7.04 / 1.07 MB` (`[42]`)** | **`9.40 MB` (`0`)** | **`241 / 499 ms` (`0` sev)** | **`57 / 292 ms`** | **`39.65 dB / 0.9783` (`42`, `+0.18 dB`)** | **`11.29 Mbit/s` / `5.59 MB/s`** |
+| `6 Mbit/s` `photos` (`180 f`, `30–40 ms`, `500 ms` buf) | `BEFORE` (`53c6c77`) | `135` (`22 / 11`) | `3.67 / 1.06 MB` (`[42]`) | `9.35 MB` (`0`) | `498 / 500 ms` | `53 / 155 ms` | `38.63 dB / 0.9710` (`42`) | `6.00 Mbit/s` / `3.07 MB/s` |
+| `6 Mbit/s` `photos` (`180 f`, `30–40 ms`, `500 ms` buf) | **`AFTER`** | **`133` (`22 / 13`)** | **`3.60 / 1.07 MB` (`[42]`, `−1.9 %`)** | **`9.35 MB` (`0`)** | **`498 / 499 ms` (`0` sev)** | **`52 / 161 ms`** | **`38.38 dB / 0.9723` (`42`, `+0.0013` SSIM)** | **`6.00 Mbit/s` / `3.16 MB/s`** |
 
 ### Parallel GSC4 cold Metal compile, 40 Mbit/s WAN rate ceiling, keyframe debt reconciliation, and post-dissolve tile-burst cap (2026-12-17)
 

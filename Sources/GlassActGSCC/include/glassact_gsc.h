@@ -51,6 +51,7 @@ GGSCMetalEncoder *ggsc_metal_encoder_new(
 );
 void ggsc_metal_encoder_free(GGSCMetalEncoder *enc);
 void ggsc_metal_encoder_set_q(GGSCMetalEncoder *enc, uint8_t q);
+void ggsc_metal_encoder_set_refine_pass(GGSCMetalEncoder *enc, int enable);
 int ggsc_metal_encoder_encode_bgra(
     GGSCMetalEncoder *enc,
     const uint8_t *bgra,

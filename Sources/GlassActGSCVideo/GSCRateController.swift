@@ -140,7 +140,8 @@ public struct GSCRateController: Sendable {
 
     /// Chooses `q` in `1...63` for the next frame (`coded` in 64×64 superblocks) captured at `timeUS`.
     public mutating func decide(key isKey: Bool, coded: Int, timeUS: UInt64,
-                                complexity: Double? = nil) -> Int {
+                                complexity: Double? = nil,
+                                maxQOverride: Int? = nil) -> Int {
         let rate = Double(max(1, bitsPerSecond))
         let dtUS = lastTimeUS.map { timeUS > $0 ? min(1_000_000, max(1_000, timeUS - $0)) : 1_000 } ?? 16_667
         lastTimeUS = max(lastTimeUS ?? 0, timeUS)
@@ -151,7 +152,8 @@ public struct GSCRateController: Sendable {
         let share = rate * (intervalUS ?? sampleIntervalUS) / 1e6
 
         let lo = max(Self.hardMinQ, min(Self.hardMaxQ, minQ))
-        let hi = max(lo, min(Self.hardMaxQ, maxQ))
+        let effMax = maxQOverride.map { min(maxQ, $0) } ?? maxQ
+        let hi = max(lo, min(Self.hardMaxQ, effMax))
 
         let decision: Decision
         if isKey {

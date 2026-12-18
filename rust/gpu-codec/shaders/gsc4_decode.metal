@@ -1124,76 +1124,78 @@ kernel void k_dec_dering(
     device short* dpb_pool [[buffer(1)]],
     device const uchar* allow_filter [[buffer(2)]],
     constant DecodeUniforms& u [[buffer(3)]],
-    uint3 tgid [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]]
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint sg_id [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
 ) {
     uint bw_full = u.width / 8u;
     uint bh_full = u.height / 8u;
     if (u.width < 4u || u.height < 4u) return;
-    uint bx = tgid.x;
-    uint by = tgid.y;
-    uint pl = tgid.z;
-    if (bx >= bw_full || by >= bh_full || pl >= 3u) return;
+    uint bx = tgid.x * 4u + (sg_id & 3u);
+    uint by = tgid.y * 2u + (sg_id >> 2);
+    if (bx >= bw_full || by >= bh_full) return;
     if (allow_filter[by * u.bw + bx] == 0u) return;
 
     int pri = clamp(u.pf_strength / 2, 1, 20);
-    int strength = (pl == 0u) ? pri : max((pri * 2) / 3, 1);
-    int damping = max(strength * 2, 4);
-    int min_v = (pl == 0u) ? 0 : -255;
-
-    device const short* src = src_frame + ulong(pl) * ulong(u.plane_stride);
-    device short* dst = dpb_plane_mut(dpb_pool, u.cur_buf_idx, pl, u);
-
     uint x0 = bx * 8u;
     uint y0 = by * 8u;
     const int2 dirs[4] = { int2(1, 0), int2(0, 1), int2(1, 1), int2(1, -1) };
 
-    uint best_dir = 0u;
-    int best_grad = 0x7FFFFFFF;
-    for (uint di = 0u; di < 4u; ++di) {
-        int dx = dirs[di].x;
-        int dy = dirs[di].y;
-        int local_g = 0;
-        for (uint i = tid; i < 36u; i += 32u) {
-            uint r = (i / 6u) + 1u;
-            uint c = (i % 6u) + 1u;
-            int y = int(y0 + r);
-            int x = int(x0 + c);
-            int v  = int(src[uint(y) * u.width + uint(x)]);
-            int vp = int(src[uint(y + dy) * u.width + uint(x + dx)]);
-            int vn = int(src[uint(y - dy) * u.width + uint(x - dx)]);
-            local_g += abs(v - vp) + abs(v - vn);
-        }
-        int g = simd_sum(local_g);
-        if (g < best_grad) {
-            best_grad = g;
-            best_dir = di;
-        }
-    }
+    for (uint pl = 0u; pl < 3u; ++pl) {
+        int strength = (pl == 0u) ? pri : max((pri * 2) / 3, 1);
+        int damping = max(strength * 2, 4);
+        int min_v = (pl == 0u) ? 0 : -255;
 
-    int dx = dirs[best_dir].x;
-    int dy = dirs[best_dir].y;
-    int sdx = -dy;
-    int sdy = dx;
+        device const short* src = src_frame + ulong(pl) * ulong(u.plane_stride);
+        device short* dst = dpb_plane_mut(dpb_pool, u.cur_buf_idx, pl, u);
 
-    for (uint i = tid; i < 64u; i += 32u) {
-        uint r = i >> 3;
-        uint c = i & 7u;
-        uint y = y0 + r;
-        uint x = x0 + c;
-        if (y == 0u || y + 1u >= u.height || x == 0u || x + 1u >= u.width) continue;
-        int center = int(src[y * u.width + x]);
-        int p1 = int(src[uint(int(y) + dy) * u.width + uint(int(x) + dx)]);
-        int p2 = int(src[uint(int(y) - dy) * u.width + uint(int(x) - dx)]);
-        int s1 = int(src[uint(int(y) + sdy) * u.width + uint(int(x) + sdx)]);
-        int s2 = int(src[uint(int(y) - sdy) * u.width + uint(int(x) - sdx)]);
-        int sum = 4 * dering_constrain(p1 - center, strength)
-                + 4 * dering_constrain(p2 - center, strength)
-                + 2 * dering_constrain(s1 - center, strength / 2)
-                + 2 * dering_constrain(s2 - center, strength / 2);
-        int delta = (sum >= 0) ? ((sum + 8) >> 4) : -((-sum + 8) >> 4);
-        delta = clamp(delta, -damping, damping);
-        dst[y * u.width + x] = short(clamp(center + delta, min_v, 255));
+        uint best_dir = 0u;
+        int best_grad = 0x7FFFFFFF;
+        for (uint di = 0u; di < 4u; ++di) {
+            int dx = dirs[di].x;
+            int dy = dirs[di].y;
+            int local_g = 0;
+            for (uint i = lane; i < 36u; i += 32u) {
+                uint r = (i / 6u) + 1u;
+                uint c = (i % 6u) + 1u;
+                int y = int(y0 + r);
+                int x = int(x0 + c);
+                int v  = int(src[uint(y) * u.width + uint(x)]);
+                int vp = int(src[uint(y + dy) * u.width + uint(x + dx)]);
+                int vn = int(src[uint(y - dy) * u.width + uint(x - dx)]);
+                local_g += abs(v - vp) + abs(v - vn);
+            }
+            int g = simd_sum(local_g);
+            if (g < best_grad) {
+                best_grad = g;
+                best_dir = di;
+            }
+        }
+
+        int dx = dirs[best_dir].x;
+        int dy = dirs[best_dir].y;
+        int sdx = -dy;
+        int sdy = dx;
+
+        for (uint i = lane; i < 64u; i += 32u) {
+            uint r = i >> 3;
+            uint c = i & 7u;
+            uint y = y0 + r;
+            uint x = x0 + c;
+            if (y == 0u || y + 1u >= u.height || x == 0u || x + 1u >= u.width) continue;
+            int center = int(src[y * u.width + x]);
+            int p1 = int(src[uint(int(y) + dy) * u.width + uint(int(x) + dx)]);
+            int p2 = int(src[uint(int(y) - dy) * u.width + uint(int(x) - dx)]);
+            int s1 = int(src[uint(int(y) + sdy) * u.width + uint(int(x) + sdx)]);
+            int s2 = int(src[uint(int(y) - sdy) * u.width + uint(int(x) - sdx)]);
+            int sum = 4 * dering_constrain(p1 - center, strength)
+                    + 4 * dering_constrain(p2 - center, strength)
+                    + 2 * dering_constrain(s1 - center, strength / 2)
+                    + 2 * dering_constrain(s2 - center, strength / 2);
+            int delta = (sum >= 0) ? ((sum + 8) >> 4) : -((-sum + 8) >> 4);
+            delta = clamp(delta, -damping, damping);
+            dst[y * u.width + x] = short(clamp(center + delta, min_v, 255));
+        }
     }
 }
 
