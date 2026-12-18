@@ -149,6 +149,7 @@ public final class HybridRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
     private var smoothMotion = false
     private var preferSharpness = false
     private var compactSyncRecovery = false
+    private var refreshSyncPending = false
     // `rateLock`: the controller, and the frames' submit times
     private let rateLock = NSLock()
     private var rate = HybridRateController(bitsPerSecond: 8_000_000)
@@ -246,6 +247,7 @@ public final class HybridRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
         }
         token = shared.claim()
         restartNext = false
+        refreshSyncPending = false
         lastSubmittedID = 0
         changeHistory.removeAll(keepingCapacity: true)
         startStream()
@@ -516,7 +518,12 @@ public final class HybridRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
         let recoveringSync = compactSyncRecovery && forceSync
         if recoveringSync {
             compactSyncRecovery = false
+            refreshSyncPending = false
             applyRate()
+        }
+        let refreshingSync = !recoveringSync && refreshSyncPending && forceSync
+        if refreshSyncPending {
+            refreshSyncPending = false
         }
         let oneShotKeyCeiling: Int? = ((recoveringSync || ultraThinBandwidth)
             && !sharpLocked && quantizerCeiling == nil && !smoothMotion)
@@ -525,7 +532,8 @@ public final class HybridRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
         let oneShotMaxKeyBits: Double? = recoveringSync ? Double(Self.compactRecoveryMaxSyncBytes * 8) : nil
         let chooser = fixed != nil ? nil : rateChooser(timeUS: timeUS, effort: effort,
                                                        oneShotKeyCeiling: oneShotKeyCeiling,
-                                                       oneShotMaxKeyBits: oneShotMaxKeyBits)
+                                                       oneShotMaxKeyBits: oneShotMaxKeyBits,
+                                                       isRefreshSync: refreshingSync)
         let callbackQueue = callbackQueue
         shared.control.async { [weak self] in
             guard shared.owner == token else {
@@ -591,6 +599,10 @@ public final class HybridRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
         guard on != compactSyncRecovery else { return }
         compactSyncRecovery = on
         applyRate()
+    }
+
+    public func noteRefreshSync() {
+        refreshSyncPending = true
     }
 
     /// Three frames may wait on fast Macs (BENCHMARKS "three frames waiting"); drops to 2 or 1
@@ -703,19 +715,21 @@ public final class HybridRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
     /// The controller's decision for a picture captured at `timeUS`, asked on the encoder's begin queue.
     private func rateChooser(timeUS: UInt64, effort: AV1HybridEncoder.EffortProfile?,
                              oneShotKeyCeiling: Int? = nil,
-                             oneShotMaxKeyBits: Double? = nil) -> @Sendable (AV1HybridEncoder.PictureInfo) -> Int {
+                             oneShotMaxKeyBits: Double? = nil,
+                             isRefreshSync: Bool = false) -> @Sendable (AV1HybridEncoder.PictureInfo) -> Int {
         { [weak self] (info: AV1HybridEncoder.PictureInfo) -> Int in
             guard let self else { return HybridRateController.referenceQindex }
             return self.rateLock.withLock {
                 self.rate.keyQindexDelta = effort?.key?.qindexDelta ?? -16
                 self.rate.fastQindexDelta = effort?.inter?.qindexDelta ?? 7
                 let savedMaxQ = self.rate.maxQindex
+                let taperRefresh = isRefreshSync && self.keyLinkUS == nil && self.keyBudgetUS == nil
                 if info.key {
                     if let kc = oneShotKeyCeiling { self.rate.maxQindex = max(self.rate.maxQindex, kc) }
                     if let kb = oneShotMaxKeyBits { self.rate.maxKeyTargetBits = kb }
                 }
                 let q = self.rate.decide(key: info.key, coded: info.coded, fast: info.fast, timeUS: timeUS,
-                                         complexity: info.keyComplexity)
+                                         complexity: info.keyComplexity, refresh: taperRefresh)
                 if info.key {
                     self.rate.maxQindex = savedMaxQ
                     self.rate.maxKeyTargetBits = nil

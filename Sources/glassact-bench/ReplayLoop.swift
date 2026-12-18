@@ -1011,6 +1011,8 @@ final class BenchPipelinedEncoder: VideoRegionEncoder {
 
     var codecID: UInt8 { inner.codecID }
     var maxPendingFrames: Int { inner.maxPendingFrames }
+    var adaptiveEffortTier: Int { inner.adaptiveEffortTier }
+    var needsPostMotionRefine: Bool { inner.needsPostMotionRefine }
 
     func start(width: Int, height: Int,
                onFrame: @escaping ([UInt8], Bool, [UInt8]?) -> Void) -> Bool {
@@ -1057,6 +1059,7 @@ final class BenchPipelinedEncoder: VideoRegionEncoder {
     func setPreferSharpness(_ on: Bool) { inner.setPreferSharpness(on) }
     func setReducedFrames(_ allowed: Bool) { inner.setReducedFrames(allowed) }
     func setCompactSyncRecovery(_ on: Bool) { inner.setCompactSyncRecovery(on) }
+    func noteRefreshSync() { inner.noteRefreshSync() }
     func setColorMode(_ mode: ColorMode) { inner.setColorMode(mode) }
     func setTargetFrameRate(_ hz: Int) { inner.setTargetFrameRate(hz) }
 

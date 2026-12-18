@@ -419,6 +419,62 @@ import GlassActTestSupport
                 "deferred cold tiles must still be sent under dirty rects that avoid them (covered \(covered.count)/\(allTiles))")
         #expect(host.pendingRepaintTiles == 0, "the re-arm loop must terminate once sent")
     }
+
+    /// Reproduces Hide/Show Desktop post-dissolve governor starvation on a 4 Mbps WAN path:
+    /// even if `SendGovernor` was starved into `< 50 KB/s` while video + per-tile handoffs shared
+    /// the bottleneck, dissolving the video region restores `governorRate` to the proven clean
+    /// link floor so the lossless desktop repaint drains promptly instead of trickling 1 tile/tick.
+    @Test(.tags(.slow), .notInFastLane) func dissolveRestoresVideoStarvedGovernorOnFourMegabitWan() {
+        var faults = FaultConfig()
+        faults.latencyMinUS = 20_000
+        faults.latencyMaxUS = 20_000
+        faults.seed = 2810
+        var rng = SplitMix64(seed: 2810)
+        let h = Harness(width: 1280, height: 640, faults: faults, video: true)
+        let drain = 500_000 // 4 Mbps = 500 KB/s
+        h.link.bottleneck = .init(bytesPerSecond: drain, bufferBytes: 500_000)
+
+        h.frame.fillRandom(&rng)
+        h.encodeFrame() // cold-start pinned video region
+        h.run(untilUS: h.now + 100_000)
+
+        // Full-screen change under video, then 3 s of 40-tile strip motion so LinkEstimate /
+        // VideoRateController measure the ~4 Mbps path and per-tile record handoffs share it.
+        let whole = DirtyRect(x: 0, y: 0, width: 1280, height: 640)
+        let strip = DirtyRect(x: 0, y: 0, width: 256, height: 640)
+        h.frame.fillRandom(&rng)
+        h.encodeFrame(dirtyRects: [whole])
+        h.run(untilUS: h.now + 100_000)
+        let endMotion = h.now + 3_000_000
+        while h.now < endMotion {
+            h.frame.fillRect(x: 0, y: 0, w: 256, h: 640, &rng)
+            h.encodeFrame(dirtyRects: [strip])
+            h.run(untilUS: h.now + 100_000)
+        }
+        #expect(h.host.activeVideoRegionCount == 1)
+
+        // Simulate severe active-video queue starvation right before Hide/Show Desktop settles.
+        h.host.governor.clampToMeasuredDrain(bytesPerSecond: 40_000, nowUS: h.now)
+        #expect(h.host.governor.autoRate < 50_000)
+
+        // Final desktop state arrives and goes still -> region dissolves into lossless repaints.
+        h.frame.fillRandom(&rng)
+        h.encodeFrame(dirtyRects: [whole])
+        var dissolveUS: UInt64 = 0
+        for _ in 0..<200 {
+            h.run(untilUS: h.now + 33_000)
+            h.encodeFrame(dirtyRects: [])
+            if h.host.activeVideoRegionCount == 0 {
+                dissolveUS = h.now
+                break
+            }
+        }
+        #expect(dissolveUS != 0, "region must dissolve once desktop motion stops")
+        #expect(h.host.governor.autoRate >= 250_000,
+                "post-dissolve floor must restore starved autoRate near 4 Mbps link, got \(h.host.governor.autoRate)")
+        #expect(h.settle(maxSimMS: 12_000), "4 Mbps post-dissolve repaint must settle promptly without 9 s crawl")
+        #expect(h.canvasMatchesFrame())
+    }
 }
 
 /// Fresh before owed: what the user just changed ships ahead of a backlog of

@@ -682,6 +682,8 @@ public final class HostEngine: @unchecked Sendable {
     var videoFlightStartUS: UInt64 = 0
     var videoFlightTargetDrain = 0
     var videoFlightSentAfterStart = 0
+    /// Engine timestamp when the most recent `VideoMessage` was handed to the transport.
+    var lastVideoSentUS: UInt64 = 0
     /// True once the active region's initial sync flight has drained on the wire.
     var regionInitialSyncDrained = false
     /// Two-rung thin-link recovery state (`0` = normal, `1` = compact sync on replacement `'V'`, `2` = tile fallback).
@@ -2128,7 +2130,8 @@ public final class HostEngine: @unchecked Sendable {
         // count as pending work (lastTickQualifiedTiles) so settle knows the
         // canvas hasn't converged.
         governor.adapt(nowUS: nowUS,
-                       ceiling: transport.pacesDatagrams ? pace.rate : SendGovernor.maxAutoRate)
+                       ceiling: transport.pacesDatagrams ? pace.rate : SendGovernor.maxAutoRate,
+                       concurrentBytesPerSecond: concurrentVideoBytesPerSecond(nowUS: nowUS))
         governor.refill(nowUS: nowUS, limit: rateLimit)
         stats.governorRate = governor.rate(rateLimit)
         stats.governorQueueCuts = governor.queueCuts

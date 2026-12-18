@@ -1363,8 +1363,15 @@ interval EMA (`maxInterIntervalUS = 100 ms`), scale debt correction by the
 clamped interval, and cap single inter-frame targets at `interLinkUS` (`85 ms`)
 of `linkBitsPerSecond` (`vcap`) so pauses or send-gate skip stretches never
 emit multi-hundred-KB super-frames that lock into a 2–3 fps `vskips`
-oscillation. A key frame may spend 2.5 s of the aim and at most 1 s of the link,
-with its base cost predicted from the picture's spatial complexity
+oscillation. An initial key frame may spend 2.5 s of the aim and at most 1 s of
+the link up to `highRateKeyFloorBits` (`6.0 Mbit`, tapering above `6.0 Mbit` to
+`highRateKeyLinkUS = 350 ms` of `vcap` like `GSCRateController`), while a
+mid-session quiet-settle re-sharpen (`refreshDue` → `VideoRegionEncoder.noteRefreshSync`)
+spends at most `refreshKeyBudgetUS = 875 ms` of the aim and
+`refreshKeyLinkUS = 350 ms` of `vcap` across all link rates so a settle
+re-sharpen on a `~4 Mbit/s` link stays compact (~`300 ms` drain instead of a
+`1.0–1.5 s` burst that stalls incoming animations). Key-frame base cost is
+predicted from the picture's spatial complexity
 (`AV1HybridEncoder.Picture.keyComplexity`, strided 2D minimum gradient on
 Y + 0.75 × (U + V)) and a bounded online residual so dense photos don't
 overshoot a thin link while text stays crisp under the 3 Mbit/s startup cap.
@@ -1653,7 +1660,13 @@ Viewer shows an immediate full-resolution picture while the lossless
     > 200 ms halves the rate, or drops to 0.9 × delivery if that's lower.
     Delivery is a reading of the link only while the governor is the limit,
     so it's measured over the current limited stretch (decisions with
-    tiles deferred since the last), its last second at most. An
+    tiles deferred since the last), its last second at most, plus any proven
+    concurrent video throughput (`concurrentVideoBytesPerSecond`) sharing the
+    same bottleneck (with active-video queue cuts floored at
+    `concurrentHeadroomShare = 15 %` of concurrent video throughput, matching
+    `1 − VideoRateController.capFraction`, so per-tile `handoff record`
+    trickles sent alongside video's `60 ms` target queue never collapse
+    `autoRate` into the `< 50 KB/s` ultra-thin crawl regime). An
     app-limited sender's delivery is what it chose to send, and over a
     quiet screen the old 16-sample window spanned minutes of it.
   - App-limited (nothing deferred), a queue > 60 ms backs off ×0.9 only
@@ -1672,15 +1685,21 @@ Viewer shows an immediate full-resolution picture while the lossless
   - The rate is an admission budget, not a capacity estimate: two open
     batches and other engine gates can limit actual traffic below it. The
     reliable cold-start keyframes (§4.7) do not use this tile bucket.
-  - **Post-dissolve WAN burst cap (`capForPostDissolve`):** while a video region
-    runs, `SendGovernor` can sit idle at `10–50 MB/s` (`80–400 Mbit/s`) with a
-    full `0.25 s` burst bucket and a `tileEstimate` decayed to `256 B` by small
-    `DELTA` / `CACHE REF` batches. When `dissolveRegion` queues cold repaint
-    tiles, `HostEngine` re-floors `tileEstimate` to `2 KB` (`VP8L`'s geometric
-    mean) and, on any path with a `LinkEstimate` queued-capacity reading, a
-    WAN SRTT (`> 15 ms`, using `max(vlink, link rx)` or `max(wanInitialFloor,
-    link rx)` before `LinkEstimate` engages), or a thin measured `vlink`
-    (`< 20 Mbit/s`), clamps `autoRate` to that link rate, exits slow start,
+  - **Post-dissolve WAN burst cap & floor restoration (`capForPostDissolve`, `restoreForPostDissolve`):**
+    while a video region runs, `SendGovernor` can either sit idle at
+    `10–50 MB/s` (`80–400 Mbit/s`) with a full `0.25 s` burst bucket and a
+    `tileEstimate` decayed to `256 B` by small `DELTA` / `CACHE REF` batches,
+    or sit backed off near video's `15 %` spare headroom after background
+    `handoff record`s shared the path with an active video stream. When
+    `dissolveRegion` stops video and queues cold repaint tiles, `HostEngine`
+    re-floors `tileEstimate` to `2 KB` (`VP8L`'s geometric mean), caps an
+    over-link `autoRate` down to the link ceiling on any path with a
+    `LinkEstimate` queued-capacity reading, a WAN SRTT (`> 15 ms`, using
+    `max(vlink, link rx)` or `max(wanInitialFloor, link rx)` before
+    `LinkEstimate` engages), or a measured `vlink` below the active video
+    ceiling, **and** restores a video-starved `autoRate` up to `0.9 ×` the
+    proven clean link drain (`LinkEstimate` capacity or `max(vlink, link rx)`,
+    skipped on Rung 2 aborts or active datagram loss hold), exits slow start,
     caps `tokens` to one `50 ms` (`owedBurstUS`) slice, and counts unchanged
     full-scan `pendingRepaint` tiles against `owedCap` while preserving full
     `governorBudget` priority for fresh user damage and leaving uncongested

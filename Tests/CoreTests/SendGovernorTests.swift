@@ -393,4 +393,91 @@ import Testing
         #expect(g.admissionEstimate >= Int(G.postDissolveMinTileEstimate))
         #expect(g.tokens <= 175_000)
     }
+
+    @Test func concurrentVideoHandoffTrickleDoesNotCollapseAutoRate() {
+        var g = SendGovernor()
+        var t: UInt64 = 100_000
+        // Start a governor-limited handoff stretch on a 4 Mbps (500 KB/s) link where video carries
+        // 425 KB/s and background handoff tile datagrams trickle at 50 KB/s (1,250 B / 25 ms).
+        sample(&g, queueUS: 0, at: t)
+        g.noteDeferred()
+        g.adapt(nowUS: t, ceiling: G.maxAutoRate, concurrentBytesPerSecond: 425_000)
+        for _ in 0..<12 {
+            t += 25_000
+            g.noteDelivered(1_250, nowUS: t)
+        }
+
+        // First video-induced 75 ms building queue: must account for 425 KB/s concurrent video
+        // (~0.9 * 475 KB/s ≈ 427.5 KB/s) rather than snapping to 0.9 * 50 KB/s = 45 KB/s.
+        sample(&g, queueUS: 75_000, at: t)
+        g.noteDeferred()
+        g.adapt(nowUS: t, ceiling: G.maxAutoRate, concurrentBytesPerSecond: 425_000)
+        #expect(g.autoRate >= 400_000, "expected total-link backoff, got \(g.autoRate)")
+
+        // Sustained 20 s of active video holding 75–220 ms queue alongside handoff trickles:
+        // autoRate backs off into video's 15% headroom (~63.75 KB/s) and never enters the
+        // < 50 KB/s (1.10x / 400 ms) ultra-thin crawl pit.
+        let floor = Int((425_000.0 * G.concurrentHeadroomShare).rounded())
+        for step in 0..<50 {
+            for _ in 0..<16 {
+                t += 25_000
+                g.noteDelivered(1_250, nowUS: t)
+            }
+            sample(&g, queueUS: step % 5 == 0 ? 220_000 : 75_000, at: t)
+            g.noteDeferred()
+            g.adapt(nowUS: t, ceiling: G.maxAutoRate, concurrentBytesPerSecond: 425_000)
+        }
+        #expect(g.autoRate >= floor && g.autoRate >= 50_000,
+                "active-video queue cuts must hold above 15% video headroom (\(floor)), got \(g.autoRate)")
+    }
+
+    @Test func postDissolveRestoresVideoStarvedAutoRateAndSeedsOneSlice() {
+        var g = SendGovernor()
+        var t: UInt64 = 1_000_000
+        // Force autoRate down into the < 50 KB/s pit and drain tokens to 0.
+        for _ in 0..<10 {
+            t += 450_000
+            sample(&g, queueUS: 300_000, at: t)
+            g.adapt(nowUS: t, ceiling: G.maxAutoRate)
+        }
+        for _ in 0..<40 { g.settle(batchBytes: 2_000, tilesSent: 1) }
+        g.refill(nowUS: t, limit: .auto)
+        g.settle(batchBytes: g.tokens, tilesSent: max(1, g.tokens / 2_000))
+        #expect(g.autoRate < 50_000 && g.tokens == 0)
+
+        // Video stops after 500 ms of quiet on a 4 Mbps (500 KB/s) link (0.9x floor = 450 KB/s):
+        // capForPostDissolve restores autoRate to 450 KB/s, seeds one 50 ms slice (22.5 KB),
+        // and clears the decrease hold so the next clean window probes at 1.25x (not 1.10x).
+        let dissolveUS = t + 500_000
+        g.capForPostDissolve(linkBytesPerSecond: 500_000,
+                             floorBytesPerSecond: 450_000,
+                             burstUS: 50_000,
+                             nowUS: dissolveUS)
+        #expect(g.autoRate == 450_000)
+        #expect(g.tokens == 22_500)
+
+        let probeUS = dissolveUS + G.recentWindowUS * 3
+        g.notePathDelay(10_000, nowUS: probeUS)
+        g.noteDeferred()
+        g.adapt(nowUS: probeUS, ceiling: G.maxAutoRate)
+        #expect(g.autoRate == Int(450_000.0 * G.growthFactor))
+
+        // Low-RTT Wi-Fi path without an upper cap restores upward when starved, and leaves
+        // healthy high rates untouched.
+        var wifi = SendGovernor()
+        wifi.clampToMeasuredDrain(bytesPerSecond: 40_000, nowUS: 100_000)
+        wifi.restoreForPostDissolve(floorBytesPerSecond: 2_250_000, burstUS: 50_000, nowUS: 600_000)
+        #expect(wifi.autoRate == 2_250_000)
+
+        var fastLan = SendGovernor()
+        for step in 1...4 {
+            let now = UInt64(step) * 200_000
+            fastLan.notePathDelay(2_000, nowUS: now)
+            fastLan.noteDeferred()
+            fastLan.adapt(nowUS: now, ceiling: G.maxAutoRate)
+        }
+        let lanRate = fastLan.autoRate
+        fastLan.restoreForPostDissolve(floorBytesPerSecond: 2_250_000, burstUS: 50_000, nowUS: 1_000_000)
+        #expect(fastLan.autoRate == lanRate, "must not lower an uncongested fast-LAN rate")
+    }
 }

@@ -408,6 +408,23 @@ public struct VideoRateController: Sendable {
         startWindow(nowUS, backlogBytes)
     }
 
+    /// Rolling ~1 s offered video throughput (bytes/s) across the last three completed
+    /// 250 ms windows (`offeredRing`) plus `windowHanded` in the active window.
+    public func recentOfferedBytesPerSecond(nowUS: UInt64) -> Int {
+        guard windowStartUS > 0 else {
+            var sum = 0
+            for r in offeredRing { sum += r }
+            return sum / offeredRing.count
+        }
+        let prev1 = offeredRing[(offeredRingNext + offeredRing.count - 1) % offeredRing.count]
+        let prev2 = offeredRing[(offeredRingNext + offeredRing.count - 2) % offeredRing.count]
+        let prev3 = offeredRing[(offeredRingNext + offeredRing.count - 3) % offeredRing.count]
+        let bytes3 = (prev1 + prev2 + prev3) / 4
+        let elapsed = nowUS > windowStartUS ? min(1_000_000, nowUS - windowStartUS) : 0
+        let spanUS = 750_000 &+ elapsed
+        return Int(UInt64(max(0, bytes3 + max(0, windowHanded))) &* 1_000_000 / max(1, spanUS))
+    }
+
     /// Resets transient window counters when an engine is rebuilt in-session (`continueSession`)
     /// while preserving the learned `rate`, `startupCap`, and `pushbackRate`.
     public mutating func resetWindowForRebuild() {

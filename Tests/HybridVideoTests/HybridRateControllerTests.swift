@@ -416,4 +416,42 @@ struct HybridRateControllerTests {
         #expect(postSkipMinQ > c.minQindex, "must not drop to minQindex=40 after skips (got \(postSkipMinQ))")
         #expect(maxInterBytes <= 120_000, "inter frame burst (\(maxInterBytes) B) must stay bounded")
     }
+
+    /// Mid-session `refreshDue` (`RE-SHARPENED`) keyframes taper to `350 ms` of `vcap` (`875 ms`
+    /// of `aim`) across all link rates — preventing a `425 KB` (`1.0–1.5 s`) stall on a `~4 Mbps`
+    /// link — while initial cold-start keyframes (`refresh: false`) preserve their full `1.0 s`
+    /// text budget up to `6.0 Mbit` and taper to `350 ms` of `vcap` on faster WAN links.
+    @Test func refreshKeyFramesTaperOnFourMegabitLinkWhileColdStartKeepsTextFloor() {
+        // ~4.0 Mbps link -> vcap = 3.40 Mbps, adaptive 40% aim = 1.36 Mbps.
+        var cold = HybridRateController(bitsPerSecond: 1_360_000)
+        cold.linkBitsPerSecond = 3_400_000
+        var refresh = cold
+
+        let qCold = cold.decide(key: true, coded: 1600, fast: false, timeUS: 0, complexity: 1.0, refresh: false)
+        let qRefresh = refresh.decide(key: true, coded: 1600, fast: false, timeUS: 0, complexity: 1.0, refresh: true)
+        #expect(qRefresh > qCold,
+                "4 Mbps mid-session refresh keyframe must quantize more compactly than cold start (\(qRefresh) vs \(qCold))")
+        #expect(refresh.inFlight[0].predictedBits <= 3_400_000 * 0.35 * 1.15,
+                "refresh predicted bits (\(refresh.inFlight[0].predictedBits)) must stay near 350 ms of vcap")
+        #expect(cold.inFlight[0].predictedBits > refresh.inFlight[0].predictedBits * 1.8,
+                "cold-start 4 Mbps text keyframe retains full 1.0 s budget")
+
+        // 3 Mbps startup cap cold-start keyframe stays bit-identical to untapered 1.0 s budget.
+        var startup = HybridRateController(bitsPerSecond: 1_200_000)
+        startup.linkBitsPerSecond = 3_000_000
+        var startupUntapered = startup
+        startupUntapered.highRateKeyLinkUS = startupUntapered.keyLinkUS
+        #expect(startup.decide(key: true, coded: 3600, fast: false, timeUS: 0, complexity: 1.1)
+                == startupUntapered.decide(key: true, coded: 3600, fast: false, timeUS: 0, complexity: 1.1))
+
+        // High-rate WAN (25.5 Mbps vcap on 30 Mbps Tailscale): initial keyframe also tapers to 350 ms.
+        var wan = HybridRateController(bitsPerSecond: 14_000_000)
+        wan.linkBitsPerSecond = 25_500_000
+        var wanUntapered = wan
+        wanUntapered.highRateKeyLinkUS = wanUntapered.keyLinkUS
+        let qWan = wan.decide(key: true, coded: 3600, fast: false, timeUS: 0, complexity: 2.2)
+        let qWanFull = wanUntapered.decide(key: true, coded: 3600, fast: false, timeUS: 0, complexity: 2.2)
+        #expect(qWan > qWanFull)
+        #expect(wan.inFlight[0].predictedBits <= 25_500_000 * 0.35 * 1.15)
+    }
 }

@@ -118,14 +118,27 @@ public struct HybridRateController: Sendable {
     public var targetDebtUS: UInt64 = 50_000
     public var recoveryUS: UInt64 = 500_000
     /// What a key frame may spend.
-    public var keyBudgetUS: UInt64 = 2_500_000
+    public static let defaultKeyBudgetUS: UInt64 = 2_500_000
+    public var keyBudgetUS: UInt64 = HybridRateController.defaultKeyBudgetUS
     /// An inter frame keeps the last one's qindex when the new one is this close (the analysis
     /// keeps its buffers only for one qindex at a time).
     public var hysteresis = 4
     /// The link's measured rate (the encoder's bitrate cap), when there is one: a key frame spends
     /// no more than `keyLinkUS` of it, so that its burst doesn't fill a thin link's buffer.
     public var linkBitsPerSecond: Int?
-    public var keyLinkUS: UInt64 = 1_000_000
+    public static let defaultKeyLinkUS: UInt64 = 1_000_000
+    /// Minimum tapered initial key-frame link allowance (`6.0 Mbit` = `750 KB`) so the `3 Mbps`
+    /// startup cap and `<= 6 Mbps` cold-start text keyframes retain their full `1.0 s` budget.
+    public static let highRateKeyFloorBits: Double = 6_000_000
+    public var keyLinkUS: UInt64 = HybridRateController.defaultKeyLinkUS
+    /// High-rate initial key-frame link share (`350 ms` of `vcap`, matching `GSCRateController`)
+    /// once `vcap` exceeds `highRateKeyFloorBits`, keeping `15–40 Mbps` WAN keyframes compact.
+    public var highRateKeyLinkUS: UInt64 = 350_000
+    /// Mid-session `refreshDue` (`RE-SHARPENED`) key-frame link & aim shares (`350 ms` of `vcap`,
+    /// `875 ms` = `2.5 × 350 ms` of `aim`) applied without the `6.0 Mbit` cold-start floor so a
+    /// settle re-sharpen on a `~4 Mbps` link stays compact (~`300 ms` drain instead of `1.0–1.5 s`).
+    public static let refreshKeyLinkUS: UInt64 = 350_000
+    public static let refreshKeyBudgetUS: UInt64 = 875_000
     /// Optional hard cap on a key frame's target bit budget (e.g. Rung 1 compact sync recovery).
     public var maxKeyTargetBits: Double?
     /// Maximum inter-frame interval folded into `intervalUS` (100 ms = 10 fps): pauses and
@@ -183,10 +196,11 @@ public struct HybridRateController: Sendable {
             + keyPriorShift
     }
 
-    /// The base qindex for the next picture: a key frame, or an inter frame coding `coded` 64×64s
+    /// The base qindex for the next picture: a key frame (`refresh`: a mid-session quiet-settle
+    /// re-sharpen rather than an initial stream key frame), or an inter frame coding `coded` 64×64s
     /// (`fast`: it takes the encoder's fast offset), captured at `timeUS`.
     public mutating func decide(key isKey: Bool, coded: Int, fast: Bool, timeUS: UInt64,
-                                complexity: Double? = nil) -> Int {
+                                complexity: Double? = nil, refresh: Bool = false) -> Int {
         let rate = Double(max(1, bitsPerSecond))
         let dtUS = lastTimeUS.map { timeUS > $0 ? min(1_000_000, max(1_000, timeUS - $0)) : 1_000 } ?? 16_667
         lastTimeUS = max(lastTimeUS ?? 0, timeUS)
@@ -198,8 +212,17 @@ public struct HybridRateController: Sendable {
         let share = rate * (intervalUS ?? sampleIntervalUS) / 1e6
         let decision: Decision
         if isKey {
-            var budget = rate * Double(keyBudgetUS) / 1e6
-            if let link = linkBitsPerSecond { budget = min(budget, Double(link) * Double(keyLinkUS) / 1e6) }
+            let effectiveKeyBudgetUS = refresh ? min(keyBudgetUS, Self.refreshKeyBudgetUS) : keyBudgetUS
+            var budget = rate * Double(effectiveKeyBudgetUS) / 1e6
+            if let link = linkBitsPerSecond {
+                let effectiveKeyLinkUS = refresh ? min(keyLinkUS, Self.refreshKeyLinkUS) : keyLinkUS
+                var linkBudget = Double(link) * Double(effectiveKeyLinkUS) / 1e6
+                if !refresh && keyLinkUS == Self.defaultKeyLinkUS && highRateKeyLinkUS < keyLinkUS {
+                    let tapered = max(Self.highRateKeyFloorBits, Double(link) * Double(highRateKeyLinkUS) / 1e6)
+                    linkBudget = min(linkBudget, tapered)
+                }
+                budget = min(budget, linkBudget)
+            }
             if let capBits = maxKeyTargetBits { budget = min(budget, capBits) }
             let target = max(min(share, budget), budget - max(0, debtBits - rate * Double(targetDebtUS) / 1e6))
             let baseLog = (useKeyComplexity ? complexity : nil).map { keyComplexityBaseLogBits(complexity: $0) }

@@ -147,6 +147,11 @@ struct SendGovernor {
     /// geometric mean) restored when a dissolved video region queues full-tile
     /// repaints after small `DELTA` / `CACHE REF` ticks decayed `tileEstimate`.
     static let postDissolveMinTileEstimate = 2_048.0
+    /// Minimum share of proven concurrent video throughput (`1 - VideoRateController.capFraction` =
+    /// `15%`, matching the headroom `VideoRateController` leaves on the link for tiles and control)
+    /// retained as a floor while active video's own `60 ms` target queue shares the path with
+    /// per-tile `handoff record` datagrams.
+    static let concurrentHeadroomShare = 1.0 - VideoRateController.capFraction
 
     /// Spendable bytes; may go negative (bounded debt) after an overshoot.
     private(set) var tokens = Int(Double(SendGovernor.initialAutoRate) * SendGovernor.bucketSeconds)
@@ -366,8 +371,11 @@ struct SendGovernor {
 
     /// Auto-rate decision on a fresh path sample, at most once per
     /// `adaptIntervalUS`; `ceiling` is the transport's pace (sending faster
-    /// than the pacer releases only queues on the host).
-    mutating func adapt(nowUS: UInt64, ceiling: Int) {
+    /// than the pacer releases only queues on the host), and
+    /// `concurrentBytesPerSecond` is proven concurrent video throughput sharing
+    /// the bottleneck so per-tile `handoff record` trickles never mistake
+    /// tile-only `limitedDeliveryRate` for the whole link's capacity.
+    mutating func adapt(nowUS: UInt64, ceiling: Int, concurrentBytesPerSecond: Int = 0) {
         let overloaded = (encodeDuty ?? 0) > Self.dutyOverload
         guard pathSampleFresh || overloaded || lossPending,
               nowUS &- lastAdaptUS >= Self.adaptIntervalUS else { return }
@@ -408,6 +416,10 @@ struct SendGovernor {
         let encodeHeadroom = (encodeDuty ?? 0) < Self.dutyGrowthCeiling
         if !deferredSinceAdapt && encodeHeadroom { encodeBound = false }
         let decreaseHeld = lastDecreaseUS != 0 && nowUS &- lastDecreaseUS < Self.decreaseHoldUS
+        let concurrent = max(0, concurrentBytesPerSecond)
+        let concurrentFloor = concurrent > 0
+            ? max(Self.minAutoRate, Int((Double(concurrent) * Self.concurrentHeadroomShare).rounded()))
+            : Self.minAutoRate
         let severeUS = effectiveQueueSevereUS
         let buildingUS = effectiveQueueBuildingUS
         let healthyUS = effectiveQueueHealthyUS
@@ -415,10 +427,15 @@ struct SendGovernor {
             if !decreaseHeld {
                 // Halve, or straight to what the link just delivered if
                 // that's lower (late ACKs keep it honest under a deep queue)
-                // — a reading only while the governor is the limit.
+                // — a reading only while the governor is the limit, including
+                // proven concurrent video throughput sharing the bottleneck.
                 var next = autoRate / 2
                 if let delivered = limitedDeliveryRate(nowUS: nowUS), delivered > 0 {
-                    next = min(next, Int(Double(delivered) * Self.drainFactor))
+                    let effectiveDelivered = delivered + concurrent
+                    next = min(next, Int(Double(effectiveDelivered) * Self.drainFactor))
+                }
+                if concurrent > 0 {
+                    next = max(next, min(autoRate, concurrentFloor))
                 }
                 autoRate = next
                 lastDecreaseUS = nowUS
@@ -430,17 +447,32 @@ struct SendGovernor {
             if !decreaseHeld {
                 slowStart = false
                 if deferredSinceAdapt {
+                    var next: Int
                     if let delivered = limitedDeliveryRate(nowUS: nowUS) {
-                        autoRate = min(autoRate, Int(Double(delivered) * Self.drainFactor))
+                        let effectiveDelivered = delivered + concurrent
+                        if concurrent > 0 {
+                            next = min(Int(Double(autoRate) * Self.drainFactor),
+                                       Int(Double(effectiveDelivered) * Self.drainFactor))
+                        } else {
+                            next = min(autoRate, Int(Double(effectiveDelivered) * Self.drainFactor))
+                        }
                     } else {
-                        autoRate = Int(Double(autoRate) * Self.drainFactor)
+                        next = Int(Double(autoRate) * Self.drainFactor)
                     }
+                    if concurrent > 0 {
+                        next = max(next, min(autoRate, concurrentFloor))
+                    }
+                    autoRate = next
                     lastDecreaseUS = nowUS
                     encodeBound = false
                     queueCuts += 1
                 } else if deliveredInLastSecond(nowUS: nowUS) * 2 >= autoRate {
                     // App-limited, but sending enough to fill the path.
-                    autoRate = Int(Double(autoRate) * Self.drainFactor)
+                    var next = Int(Double(autoRate) * Self.drainFactor)
+                    if concurrent > 0 {
+                        next = max(next, min(autoRate, concurrentFloor))
+                    }
+                    autoRate = next
                     lastDecreaseUS = nowUS
                     encodeBound = false
                     queueCuts += 1
@@ -543,24 +575,76 @@ struct SendGovernor {
         }
     }
 
-    /// Caps `autoRate` and pre-accumulated burst `tokens` when a video region
-    /// dissolves on a WAN or measured-capacity path (`LinkEstimate`, `vlink`, or
-    /// `link rx`), preventing an unmeasured `10–50 MB/s` (`80–400 Mbps`) initial
-    /// post-dissolve tile flood before `LinkEstimate` or path-delay min-filters
-    /// engage. Leaves `lastDecreaseUS` untouched so a faster WAN can still probe
-    /// upward smoothly once clean ACKs confirm `< 20 ms` path queue.
-    mutating func capForPostDissolve(linkBytesPerSecond: Int, burstUS: Int, nowUS: UInt64) {
+    /// Reconciles `autoRate` and pre-accumulated burst `tokens` when a video region
+    /// dissolves on a WAN or measured-capacity path (`LinkEstimate`, `vlink`, or `link rx`):
+    /// - Caps an unmeasured `10–50 MB/s` (`80–400 Mbps`) slow-start / idle `autoRate` down
+    ///   to `linkBytesPerSecond` before `LinkEstimate` or path-delay min-filters engage.
+    /// - Restores a video-starved `autoRate` (e.g. after per-tile handoffs backed off
+    ///   behind active video's `60 ms` target queue) up to `floorBytesPerSecond` once video
+    ///   stops so post-dissolve repaints don't crawl at `0.0–0.1 MB/s`.
+    /// Leaves `lastDecreaseUS` untouched on downward cap (and cleared on upward restore) so
+    /// a faster path can probe upward smoothly once clean ACKs confirm `< 20 ms` queue.
+    mutating func capForPostDissolve(
+        linkBytesPerSecond: Int,
+        floorBytesPerSecond: Int = 0,
+        burstUS: Int,
+        limit: RateLimit = .auto,
+        nowUS: UInt64
+    ) {
         guard !fastLinkStart else { return }
         prepareForPostDissolveRepaint()
         let target = max(Self.minAutoRate, min(Self.maxAutoRate, linkBytesPerSecond))
+        let floorTarget = floorBytesPerSecond > 0
+            ? max(Self.minAutoRate, min(target, floorBytesPerSecond))
+            : 0
         if autoRate > target {
             autoRate = target
             slowStart = false
             encodeBound = false
+            limitedSinceUS = 0
+        } else if floorTarget > 0, autoRate < floorTarget {
+            autoRate = floorTarget
+            slowStart = false
+            encodeBound = false
+            limitedSinceUS = 0
+            lastDecreaseUS = 0
         } else if slowStart, autoRate >= target {
             slowStart = false
         }
-        let burstCap = max(admissionEstimate, Int(Int64(autoRate) * Int64(max(0, burstUS)) / 1_000_000))
+        if lastRefillUS != 0, nowUS > lastRefillUS {
+            let dt = nowUS &- lastRefillUS
+            let added = Int(min(dt, 2_000_000)) * rate(limit) / 1_000_000
+            tokens = min(tokens + added, bucketCapacity(limit))
+        }
+        let burstCap = max(admissionEstimate, Int(Int64(rate(limit)) * Int64(max(0, burstUS)) / 1_000_000))
+        tokens = min(tokens, burstCap)
+        if nowUS > lastRefillUS {
+            lastRefillUS = nowUS
+        }
+    }
+
+    /// Restores a video-starved `autoRate` up to `floorBytesPerSecond` when dissolving on
+    /// a low-RTT uncongested LAN/Wi-Fi path that needs no upper rate ceiling.
+    mutating func restoreForPostDissolve(
+        floorBytesPerSecond: Int,
+        burstUS: Int,
+        limit: RateLimit = .auto,
+        nowUS: UInt64
+    ) {
+        guard !fastLinkStart else { return }
+        let floorTarget = max(Self.minAutoRate, min(Self.maxAutoRate, floorBytesPerSecond))
+        guard autoRate < floorTarget else { return }
+        autoRate = floorTarget
+        slowStart = false
+        encodeBound = false
+        limitedSinceUS = 0
+        lastDecreaseUS = 0
+        if lastRefillUS != 0, nowUS > lastRefillUS {
+            let dt = nowUS &- lastRefillUS
+            let added = Int(min(dt, 2_000_000)) * rate(limit) / 1_000_000
+            tokens = min(tokens + added, bucketCapacity(limit))
+        }
+        let burstCap = max(admissionEstimate, Int(Int64(rate(limit)) * Int64(max(0, burstUS)) / 1_000_000))
         tokens = min(tokens, burstCap)
         if nowUS > lastRefillUS {
             lastRefillUS = nowUS
