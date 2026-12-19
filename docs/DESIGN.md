@@ -1078,14 +1078,19 @@ first negotiated codec whose encoder starts; START carries its id.
 - **GPU-native 4:4:4 screen codec (`GSC4`, `VideoCodec.gsc4 = 4`,
   `WireCaps.videoGSC4` bit 24; `GlassActGSCVideo` / `GlassActGSCDecode`,
   `rust/gpu-codec`):** std-only Rust + MSL 3.1 zero-chain screen codec running
-  reversible `YCoCg-R` with adaptive `0` / `4:2:0` / `4:4:4` chroma, `32→16→8`
-  R-D partitioning, `DCT`/`H_DCT`/`V_DCT`/`IDTX`/`DPCM`, 8-tap quarter-pel
-  motion compensation across a 6-slot DPB, Pin-Drop intra/inter block copy,
-  8-color palette, 1,024-slot glyph patch cache, 4-sided checkerboard intra, and
-  32-lane `packed_lut` rANS. `Metal.framework` is resolved dynamically via
+  reversible `YCoCg-R` with adaptive `0` / `4:2:0` / `4:4:4` chroma (clamping
+  transform residuals to `{Zero, Sub420}` when `vcap < 6 Mbit/s` or `q ≥ 36` and
+  to low-frequency `Sub420` AC coefficients when `vcap < 1.5 Mbit/s` or `q ≥ 52`,
+  while keeping `B8_PALETTE`, `B8_IBC`, `B8_CACHE`, and `Solid` in full `4:4:4`
+  with zero wire change at `GSCC_VERSION = 1`), `32→16→8` R-D partitioning,
+  `DCT`/`H_DCT`/`V_DCT`/`IDTX`/`DPCM`, 8-tap quarter-pel motion compensation
+  across a 6-slot DPB, Pin-Drop intra/inter block copy, 8-color palette,
+  1,024-slot glyph patch cache, 4-sided checkerboard intra, 5K non-translational
+  high-churn fast inter tier (`EF_HIGH_CHURN_FAST` for full-screen film grain),
+  and 32-lane `packed_lut` rANS. `Metal.framework` is resolved dynamically via
   `dlopen`/`dlsym` inside `rust/gpu-codec` so `libglassact_rust.a` introduces
   zero static `_MTL*` symbols into `HostNetworkService.xpc`.
-  `GSCRegionEncoder` pairs process-wide cached compute pipelines compiled in
+  `GSCRegionEncoder` pairs 41 process-wide cached compute pipelines compiled in
   parallel across scoped `.userInitiated` worker threads in longest-kernel-first
   order (`HostVideoEncoders.prepare` / `GSCRegionEncoder.prepare`, failing `start`
   in O(1) via `GSCRegionEncoder.preparationFailed` if compilation ever fails) and
@@ -1093,27 +1098,31 @@ first negotiated codec whose encoder starts; START carries its id.
   (`q ∈ 1...63`, `referenceQ = 24`, `maxBaseBitrate = 36 Mbit/s` under a
   `40 Mbit/s` single-region `VideoRateController.gsc4MaxRate` ceiling, per-64×64
   coded-superblock exponential model, `interLinkUS = 85 ms` thin-link burst clamp,
-  tapered `highRateKeyLinkUS = 350 ms` keyframe burst above a `6.0 Mbit` floor so
-  startup/thin text keyframes keep their full `1.0 s` budget while `15–40 Mbit/s`
-  WAN settle/upgrade keyframes stay compact, zero-alloc `YCoCg-R` keyframe
-  complexity prior, and a single non-sync post-motion inter settle pass after a
-  `180 ms` pause following `q >= 20` motion so `k_enc_wake_refine_sbs` re-encodes
-  high-error reference superblocks without waiting seconds for quiescence dissolve
-  or sending a full keyframe), runs bit-exact in-loop deblock/dering postfiltering
-  on GPU (`allow_filter`-gated off sharp UI), and releases DPB `MTLBuffer`s
-  immediately on `stop()`.
-  `GSCRegionDecoder` runs on all `Apple7+` Macs (M1+) and iPads (A14+/M-series,
-  suppressed under iPadOS Low Power Mode and per-`HELLO` `fitsMetalWorkingSet`
-  checks) with a bit-exact CPU `DecoderSession` fallback.
+  tapered `highRateKeyLinkUS = 350 ms` above `6.0 Mbit` and voluntary mid-session
+  `refreshDue` `refreshKeyLinkUS = 350 ms` / `refreshKeyBudgetUS = 875 ms` via
+  `noteRefreshSync()`, `qstep`-aligned thin-link ceilings (`q = 48` below
+  `2.9 Mbit/s`, `q = 52` below `1.5 Mbit/s`, `q = 55` below `350 kbps`) with
+  `< 10 Mbit/s` keyframe boost suppression, `< 240 kbps` / Rung 1
+  `setCompactSyncRecovery(true)` `EF_COMPACT_SYNC` keyframes (`q = 63`,
+  `compactRecoveryMaxSyncBytes = 20 KB`), zero-alloc `YCoCg-R` keyframe
+  complexity prior, and a `≥ 2.9 Mbit/s`-gated single non-sync post-motion inter
+  settle pass after a `150–180 ms` pause following `q ≥ 20` motion so
+  `k_enc_wake_refine_sbs` re-encodes high-error reference superblocks without
+  sending a keyframe), runs bit-exact in-loop deblock/dering postfiltering on GPU
+  (`allow_filter`-gated off sharp UI), and releases DPB `MTLBuffer`s immediately
+  on `stop()`.
+  `GSCRegionDecoder` (18 compute pipelines) runs on all `Apple7+` Macs (M1+) and
+  iPads (A14+/M-series, suppressed under iPadOS Low Power Mode and per-`HELLO`
+  `fitsMetalWorkingSet` checks) with a bit-exact CPU `DecoderSession` fallback.
 - **2-region spatial tandem (`WireCaps.videoMultiRegion`, bit 22; `GLASSACT_NO_TANDEM=1`
   to opt out):** a single 5K encoder peaks around 55–65 fps on Apple Silicon
   (either hardware VT HEVC on the Media Engine or Hybrid AV1 on GPU+CPU). When
   `allowedVideoCodecs.first == VideoCodec.av1` — yielding automatically while
   single-region 4:4:4 `VideoCodec.gsc4` leads `negotiatedVideoCodecs` and remains
-  eligible for the current grid (`!gsc4UnavailableForCurrentGrid`), even at `t = 0`
-  before `linkRoom.hasRoom` so 2-region tandem never blocks the `t = 1 s` `1 → 1`
-  live `GSC4` upgrade, while engaging immediately if `GSC4.start` refuses the
-  current grid's working set or in 10-bit/HDR — and both sides negotiate `videoMultiRegion`, `highRefresh`, Glass Act Hybrid AV1,
+  eligible for the current grid (`!gsc4UnavailableForCurrentGrid`), including at
+  `t = 0` while `GSC4` pipelines are still compiling so 2-region tandem never
+  blocks the `1 → 1` live `GSC4` upgrade once ready, while engaging immediately if
+  `GSC4.start` refuses the current grid's working set or in 10-bit/HDR — and both sides negotiate `videoMultiRegion`, `highRefresh`, Glass Act Hybrid AV1,
   and HEVC on a display ≥ 8 MP (`defaultTandemMinPixels = 8_000_000`, ≥ 4 tile
   rows) over a fast link (`≥ 20 Mbit/s` measured/capped rate, or unmeasured cold
   start on LAN-class RTT `srttUS ≤ 15 ms`; higher-RTT WAN paths start on
@@ -1242,18 +1251,17 @@ first negotiated codec whose encoder starts; START carries its id.
   `AV1SessionQUICTests` and `GSCSessionQUICTests` run the live pairings over
   real QUIC (including live `AV1 → GSC4` upgrade and native zero-copy `IOSurface`
   vs CPU fallback parity).
-- **Link-room gate (`LinkRoomPolicy`):** 8-bit 4:4:4 `GSC4` (`VideoCodec.gsc4`)
-  is held back by `allowedVideoCodecs` while `!linkRoom.hasRoom` (`< 6 Mbit/s`)
-  whenever a fallback 4:2:0 codec (`AV1` or `HEVC`) is also negotiated: thin links
-  start on compact 4:2:0 keyframes (`221–338 KB` at 5K vs `504 KB–1.06 MB` for
-  4:4:4 `GSC4`) and upgrade live in place (`1 → 1` via `upgradeRegionCodec`) once
-  `linkRoom` proves `≥ 6 Mbit/s`. Glass Act's AV1 (`videoAV1FromGlassAct`)
-  runs regardless of `LinkRoomPolicy` — with complexity-predicted key frames it
-  beats HEVC down to 2 Mbit/s as well as on fast links, so a session starts on
-  AV1 immediately and never falls back to HEVC on a thin link. Legacy libaom
-  AV1 (`!videoAV1FromGlassAct`) still runs only while the link has room, and
-  **Prefer Smooth Motion** (`smoothFloor`) still follows `LinkRoomPolicy`,
-  judged once a second on the link estimate (§4.9):
+- **Link-room gate (`LinkRoomPolicy`):** Both 8-bit `GSC4` (`VideoCodec.gsc4`) and
+  Glass Act's Hybrid AV1 (`videoAV1FromGlassAct`) run immediately from `t = 0`
+  regardless of `LinkRoomPolicy` — with `< 6 Mbit/s` `{Zero, Sub420}` /
+  `< 1.5 Mbit/s` LF-only transform chroma clamping, `< 10 Mbit/s` keyframe boost
+  suppression, `EF_COMPACT_SYNC` Rung 1 recovery (`recoverVideoRung1` keeps `GSC4`
+  in place at `14.5–22.5 KB` per 5K sync frame), and the `80 kbps`
+  `VideoRateController.hybridMinRate` floor on unmeasured / `≤ 500 kbps` links,
+  `GSC4` spans `200 kbit/s` through `200 Mbit/s` without needing a thin-link AV1
+  or HEVC fallback. Legacy libaom AV1 (`!videoAV1FromGlassAct`) still runs only
+  while the link has room, and **Prefer Smooth Motion** (`smoothFloor`) still
+  follows `LinkRoomPolicy`, judged once a second on the link estimate (§4.9):
   - A libaom session starts on HEVC.
   - Room turns on once the link delivered ≥ 6 Mbit/s over a span in the
     last 10 s.
@@ -1266,9 +1274,9 @@ first negotiated codec whose encoder starts; START carries its id.
     link than HEVC does under its own.
 - A change applies when the next region forms, with one exception: a live
   region moves *up* to a codec the link comes to allow ahead of its own
-  (`upgradeRegionCodec`, judged once a second): Glass Act's AV1 once its
-  kernels finish compiling (the Host offers it only once ready), or libaom
-  once the link has room. A screen that never stops moving never dissolves,
+  (`upgradeRegionCodec`, judged once a second): `GSC4` or Glass Act's AV1 once
+  their Metal kernels finish compiling (the Host offers each only once ready), or
+  libaom once the link has room. A screen that never stops moving never dissolves,
   so without this the first region's HEVC would last as long as the motion.
   Live (26.11.2, 2026-11-18) a lock screen's video ran HEVC at 19 Mbit/s for
   as long as it was shown. The move is in place: a new generation's

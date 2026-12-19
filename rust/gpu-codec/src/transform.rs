@@ -558,6 +558,48 @@ pub fn quantize_block_rdoq_cg<F, G, L, S>(
     tx: TxType,
     qstep: i32,
     lambda_eff: f64,
+    level_bits: F,   // `(gx, gy, abs_q, nb_sum, is_implicit_nz) -> bits`
+    cg_flag_bits: G, // `(cg_nb, coded) -> bits`
+    last_cg_bits: L, // `(last_cg: -1 for CBP=0, >=0 for CBP=1 + last_cg) -> bits`
+    sub_eob_bits: S, // `(sub_pos: 0..15) -> bits`
+    q2d: &mut [i16],
+    dequant: &mut [i32],
+    recon_res: &mut [i16],
+) -> bool
+where
+    F: FnMut(usize, usize, u16, u8, bool) -> f64,
+    G: FnMut(u8, bool) -> f64,
+    L: FnMut(i32) -> f64,
+    S: FnMut(usize) -> f64,
+{
+    quantize_block_rdoq_cg_ext(
+        residual,
+        n,
+        tx,
+        qstep,
+        lambda_eff,
+        false,
+        level_bits,
+        cg_flag_bits,
+        last_cg_bits,
+        sub_eob_bits,
+        q2d,
+        dequant,
+        recon_res,
+    )
+}
+
+/// Like [`quantize_block_rdoq_cg`], with optional `lf_only` low-frequency clamp (`gx < 4 && gy < 4`
+/// and `gx + gy <= (n >> 2)`) for `< 1.5 Mbit/s` (`4:1:0`-equivalent) `Sub420` / `Coarse` chroma while
+/// preserving exact Parseval full-block distortion (`total_zero_d`).
+#[allow(clippy::too_many_arguments)]
+pub fn quantize_block_rdoq_cg_ext<F, G, L, S>(
+    residual: &[i16],
+    n: usize,
+    tx: TxType,
+    qstep: i32,
+    lambda_eff: f64,
+    lf_only: bool,
     mut level_bits: F,   // `(gx, gy, abs_q, nb_sum, is_implicit_nz) -> bits`
     mut cg_flag_bits: G, // `(cg_nb, coded) -> bits`
     mut last_cg_bits: L, // `(last_cg: -1 for CBP=0, >=0 for CBP=1 + last_cg) -> bits`
@@ -599,12 +641,16 @@ where
     forward_tx(residual, n, tx, &mut raw[..count]);
     let mut steps = [1i32; 1024];
     let mut any_init = false;
+    let lf_diag_cap = n >> 2;
     for pos in 0..count {
         let step = coeff_qstep(qstep, n, pos, tx);
         steps[pos] = step;
+        let gx = pos % n;
+        let gy = pos / n;
+        let drop_ac = lf_only && (gx >= 4 || gy >= 4 || (gx + gy) > lf_diag_cap);
         let v = raw[pos];
         let abs = v.abs();
-        let q = if abs < (step >> 1) {
+        let q = if drop_ac || abs < (step >> 1) {
             0i16
         } else {
             let rnd = (step * 15 + 16) >> 5;

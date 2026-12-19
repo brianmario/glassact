@@ -21,11 +21,12 @@ use glassact_gpu_codec::{DecoderSession, EncoderConfig, EncoderSession, FrameMod
 
 fn usage() -> ! {
     eprintln!(
-        "usage: gpu-codec-bench --trace <file.scap> [--frames N] [--q Q1,Q2,...] \
+        "usage: gpu-codec-bench --trace <file.scap> [--skip N] [--frames N] [--q Q1,Q2,...] \
          [--threads N] [--ssimulacra2-every K] [--metal-enc] [--metal-dec] [--metal] [--verify-cpu] \
          [--no-score] [--digest] [--dump-png <dir>] [--no-ibc] [--no-cache] [--no-palette] \
          [--no-checker] [--no-tx-skip] [--no-adaptive-chroma] [--no-filter] [--no-qpel] \
-         [--no-golden] [--no-key-boost] [--per-frame]"
+         [--no-golden] [--no-key-boost] [--clamp-420] [--clamp-lf] [--compact-sync] \
+         [--high-churn-fast] [--per-frame]"
     );
     std::process::exit(2);
 }
@@ -33,6 +34,7 @@ fn usage() -> ! {
 fn main() {
     let args: Vec<String> = env::args().collect();
     let mut trace_path = String::new();
+    let mut skip_frames = 0usize;
     let mut max_frames = 100usize;
     let mut qs: Vec<u8> = vec![12, 20, 28, 36];
     let mut ssimu2_every: Option<usize> = None;
@@ -51,6 +53,13 @@ fn main() {
             "--trace" => {
                 i += 1;
                 trace_path = args.get(i).cloned().unwrap_or_else(|| usage());
+            }
+            "--skip" => {
+                i += 1;
+                skip_frames = args
+                    .get(i)
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or_else(|| usage());
             }
             "--frames" => {
                 i += 1;
@@ -92,6 +101,13 @@ fn main() {
             "--no-qpel" => base_cfg.enable_qpel = false,
             "--no-golden" => base_cfg.enable_golden = false,
             "--no-key-boost" => base_cfg.enable_key_boost = false,
+            "--clamp-420" => base_cfg.clamp_chroma_420 = true,
+            "--clamp-lf" => {
+                base_cfg.clamp_chroma_420 = true;
+                base_cfg.clamp_chroma_lf = true;
+            }
+            "--compact-sync" => base_cfg.compact_sync = true,
+            "--high-churn-fast" => base_cfg.high_churn_fast = true,
             "--per-frame" => per_frame = true,
             "--metal-enc" => metal_enc = true,
             "--metal-dec" => metal_dec = true,
@@ -118,6 +134,16 @@ fn main() {
     let mut reader = ScapReader::open(&trace_path).expect("open trace");
     let w = reader.header.width;
     let h = reader.header.height;
+    let mut skip_buf = vec![0u8; w * h * 4];
+    for _ in 0..skip_frames {
+        if reader
+            .read_frame(&mut skip_buf)
+            .expect("skip scap frame")
+            .is_none()
+        {
+            break;
+        }
+    }
     let mut frames_bgra: Vec<Vec<u8>> = Vec::with_capacity(max_frames);
     for _ in 0..max_frames {
         let mut buf = vec![0u8; w * h * 4];

@@ -7,10 +7,10 @@ import GlassActWire
 /// Glass Act's own hybrid encoder (`HybridRegionEncoder`), and hardware VideoToolbox HEVC.
 ///
 /// Preference order is `[GSC4, AV1, HEVC]` where Apple-silicon Metal 3.1 GPUs run them (`GSC4` is
-/// gated to 8-bit SDR sessions with `LinkRoomPolicy.hasRoom`, falling back or upgrading live from
-/// single-region AV1/HEVC; 10-bit/HDR sessions run 10-bit Hybrid AV1 or HEVC Main10). Setting
-/// `GLASSACT_NO_GSC4=1` disables `GSC4` on the Host for A/B profiling. Where Apple-silicon GPU
-/// encoders can't run (Intel, a paravirtual VM's GPU), the Host offers HEVC alone.
+/// gated to 8-bit SDR sessions and clamps transform chroma to `4:2:0` on `< 6 Mbit/s` links while
+/// keeping UI screen-content blocks in `4:4:4`; 10-bit/HDR sessions run 10-bit Hybrid AV1 or HEVC
+/// Main10). Setting `GLASSACT_NO_GSC4=1` disables `GSC4` on the Host for A/B profiling. Where
+/// Apple-silicon GPU encoders can't run (Intel, a paravirtual VM's GPU), the Host offers HEVC alone.
 public struct HostVideoEncoders {
     /// Which AV1 encoder the Host runs.
     public enum AV1: Sendable, Equatable {
@@ -120,7 +120,7 @@ public struct HostVideoEncoders {
         }
     }
 
-    /// Starts compiling `GSC4`'s 35 Metal encoder pipelines asynchronously at launch.
+    /// Starts compiling `GSC4`'s 41 Metal encoder pipelines asynchronously at launch.
     public static func prepareGSC4(
         _ choice: GSC4 = .glassAct,
         done: (@Sendable (_ ready: Bool) -> Void)? = nil

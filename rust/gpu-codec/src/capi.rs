@@ -313,6 +313,25 @@ pub unsafe extern "C" fn ggsc_metal_encoder_set_refine_pass(
     }
 }
 
+/// Updates dynamic rate-control / constrained-link flags (`GGSC_RATE_FLAG_*`) on `enc` (`INV-7`).
+///
+/// # Safety
+/// `enc` must be null or valid for exclusive access.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ggsc_metal_encoder_set_rate_flags(enc: *mut GGSCMetalEncoder, flags: u32) {
+    #[cfg(target_os = "macos")]
+    {
+        if !enc.is_null() {
+            // SAFETY: caller guarantees exclusive access.
+            unsafe { (*enc).inner.set_rate_flags(flags) };
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (enc, flags);
+    }
+}
+
 /// Encodes an 8-bit strided `BGRA8` frame (`src_row_bytes >= width * 4`) on the Metal GPU.
 /// On success, returns `1` and sets `*out_ptr` / `*out_len` to the session's reusable bitstream
 /// buffer (valid until the next call on `enc`). Returns `0` on error.
@@ -1108,6 +1127,59 @@ mod tests {
                     }
                 }
                 ggsc_external_buffer_free(ext);
+
+                // Exercise thin-link rate flags (`q = 60`, compact sync + 4:2:0/LF chroma clamp) over C ABI.
+                ggsc_metal_encoder_set_q(menc, 60);
+                ggsc_metal_encoder_set_rate_flags(menc, 0x0F);
+                assert_eq!(
+                    ggsc_metal_encoder_encode_bgra(
+                        menc,
+                        bgra1.as_ptr(),
+                        bgra1.len(),
+                        w * 4,
+                        w as u32,
+                        h as u32,
+                        1,
+                        &mut ep,
+                        &mut el,
+                        &mut einfo,
+                    ),
+                    1
+                );
+                assert_eq!(einfo.is_key, 1);
+                assert_eq!(einfo.q_used, 60);
+                let compact_pkt = slice::from_raw_parts(ep, el).to_vec();
+                let mut mp: *const u8 = ptr::null();
+                let mut ml = 0usize;
+                let mut mrb = 0usize;
+                assert_eq!(
+                    ggsc_decoder_decode_bgra(
+                        mdec,
+                        compact_pkt.as_ptr(),
+                        compact_pkt.len(),
+                        &mut mp,
+                        &mut ml,
+                        &mut mrb,
+                        ptr::null_mut(),
+                    ),
+                    1
+                );
+                assert_eq!(
+                    ggsc_decoder_decode_bgra(
+                        dec_cpu,
+                        compact_pkt.as_ptr(),
+                        compact_pkt.len(),
+                        &mut out_p,
+                        &mut out_l,
+                        &mut out_rb,
+                        ptr::null_mut(),
+                    ),
+                    1
+                );
+                assert_eq!(
+                    slice::from_raw_parts(mp, ml),
+                    slice::from_raw_parts(out_p, out_l)
+                );
 
                 ggsc_decoder_free(mdec);
                 ggsc_metal_encoder_free(menc);
