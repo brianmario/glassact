@@ -1,6 +1,7 @@
 import CoreGraphics
 import GlassActCore
 import GlassActShare
+import IOKit.hidsystem
 import Testing
 
 /// `HostInputInjector`: coordinate mapping, pointer clamping, mouse/drag click state,
@@ -295,5 +296,113 @@ import Testing
                 == "(typing: key not recorded)")
         let cmdV = HostInputInjector.auditKey(code: 9, flags: Int(CGEventFlags.maskCommand.rawValue))
         #expect(cmdV.hasPrefix("key 9 flags "))
+    }
+
+    @Test func makeKeyEventPopulatesNXDeviceMasksAndPreservesIntrinsicAndBaseFlags() throws {
+        let cgSink = CGEventInputSink()
+        let src = CGEventSource(stateID: .privateState)
+        let expectedBase = try #require(CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: true))
+            .flags.rawValue & ~KeyModifiers.clearedCGEventModifierBits
+
+        // 1. Symbolic hotkey Ctrl+Left (123) with synthetic Control flag (no modifier in heldKeyCodes):
+        //    must populate NX_DEVICELCTLKEYMASK alongside .maskControl and preserve NumericPad + SecondaryFn + base.
+        let synthCtrlLeft = try #require(cgSink.makeKeyEvent(
+            code: 123,
+            keyDown: true,
+            repeated: false,
+            rawFlags: UInt32(CGEventFlags.maskControl.rawValue),
+            heldKeyCodes: [123]
+        ))
+        #expect(synthCtrlLeft.type == .keyDown)
+        #expect(synthCtrlLeft.flags.contains([.maskControl, .maskNumericPad, .maskSecondaryFn]))
+        #expect(synthCtrlLeft.flags.rawValue & UInt64(NX_DEVICELCTLKEYMASK) == UInt64(NX_DEVICELCTLKEYMASK))
+        #expect(synthCtrlLeft.flags.rawValue & UInt64(NX_DEVICERCTLKEYMASK) == 0)
+        #expect(synthCtrlLeft.flags.rawValue & ~KeyModifiers.clearedCGEventModifierBits == expectedBase)
+
+        // 2. Ctrl+Right (124) while Right Control (62) is held + autorepeat:
+        //    stamps NX_DEVICERCTLKEYMASK (0x2000), .keyboardEventAutorepeat == 1, and intrinsic arrow flags.
+        let rightCtrlRight = try #require(cgSink.makeKeyEvent(
+            code: 124,
+            keyDown: true,
+            repeated: true,
+            rawFlags: UInt32(CGEventFlags.maskControl.rawValue),
+            heldKeyCodes: [62, 124]
+        ))
+        #expect(rightCtrlRight.getIntegerValueField(.keyboardEventAutorepeat) == 1)
+        #expect(rightCtrlRight.flags.contains([.maskControl, .maskNumericPad, .maskSecondaryFn]))
+        #expect(rightCtrlRight.flags.rawValue & UInt64(NX_DEVICERCTLKEYMASK) == UInt64(NX_DEVICERCTLKEYMASK))
+        #expect(rightCtrlRight.flags.rawValue & UInt64(NX_DEVICELCTLKEYMASK) == 0)
+
+        // 3. F20 (90), Help/Insert (114), and JIS keypad comma (95) carry exact intrinsic flags even with rawFlags == 0.
+        let f20 = try #require(cgSink.makeKeyEvent(code: 90, keyDown: true, repeated: false, rawFlags: 0, heldKeyCodes: [90]))
+        #expect(f20.flags.contains(.maskSecondaryFn))
+        #expect(!f20.flags.contains(.maskNumericPad))
+
+        let helpKey = try #require(cgSink.makeKeyEvent(code: 114, keyDown: true, repeated: false, rawFlags: 0, heldKeyCodes: [114]))
+        #expect(helpKey.flags.contains([.maskHelp, .maskSecondaryFn]))
+
+        let jisComma = try #require(cgSink.makeKeyEvent(code: 95, keyDown: true, repeated: false, rawFlags: 0, heldKeyCodes: [95]))
+        #expect(jisComma.flags.contains(.maskNumericPad))
+
+        // 4. Momentary modifier press & release (Left Command 55, Fn 63) produce .flagsChanged and never latch on key-up.
+        let cmdDown = try #require(cgSink.makeKeyEvent(code: 55, keyDown: true, repeated: false, rawFlags: 0, heldKeyCodes: [55]))
+        #expect(cmdDown.type == .flagsChanged)
+        #expect(cmdDown.flags.contains(.maskCommand))
+        #expect(cmdDown.flags.rawValue & UInt64(NX_DEVICELCMDKEYMASK) == UInt64(NX_DEVICELCMDKEYMASK))
+
+        let cmdUpStaleFlags = try #require(cgSink.makeKeyEvent(
+            code: 55,
+            keyDown: false,
+            repeated: false,
+            rawFlags: UInt32(CGEventFlags.maskCommand.rawValue),
+            heldKeyCodes: []
+        ))
+        #expect(cmdUpStaleFlags.type == .flagsChanged)
+        #expect(cmdUpStaleFlags.flags.rawValue & KeyModifiers.clearedCGEventModifierBits == 0)
+
+        let fnUp = try #require(cgSink.makeKeyEvent(
+            code: 63,
+            keyDown: false,
+            repeated: false,
+            rawFlags: UInt32(CGEventFlags.maskSecondaryFn.rawValue),
+            heldKeyCodes: []
+        ))
+        #expect(fnUp.type == .flagsChanged)
+        #expect(!fnUp.flags.contains(.maskSecondaryFn))
+
+        // 5. Unicode chunk event strips all modifier bits while preserving base flags and UTF-16 payload.
+        let sample = Array("Hi".utf16)
+        let uni = try #require(cgSink.makeUnicodeEvent(sample, keyDown: true))
+        #expect(uni.flags.rawValue & KeyModifiers.clearedCGEventModifierBits == 0)
+        #expect(uni.flags.rawValue & ~KeyModifiers.clearedCGEventModifierBits == expectedBase)
+        var actualLen = 0
+        var buf = [UniChar](repeating: 0, count: 4)
+        uni.keyboardGetUnicodeString(maxStringLength: buf.count, actualStringLength: &actualLen, unicodeString: &buf)
+        #expect(Array(buf.prefix(actualLen)) == sample)
+    }
+
+    @Test func releaseHeldInputLiftsNonModifiersBeforeModifiersDeterministically() {
+        let sink = FakeSink()
+        let injector = HostInputInjector(sink: sink)
+
+        // Hold Left Control (59), Left Command (55), Left Arrow (123), and V (9).
+        injector.inject(kind: 5, canvasX: 59, canvasY: 0, a: Int(KeyModifiers.control), b: 0,
+                        scope: displayScope, mappingScale: 1)
+        injector.inject(kind: 5, canvasX: 55, canvasY: 0, a: Int(KeyModifiers.control | KeyModifiers.command), b: 0,
+                        scope: displayScope, mappingScale: 1)
+        injector.inject(kind: 5, canvasX: 123, canvasY: 0, a: Int(KeyModifiers.control | KeyModifiers.command), b: 0,
+                        scope: displayScope, mappingScale: 1)
+        injector.inject(kind: 5, canvasX: 9, canvasY: 0, a: Int(KeyModifiers.control | KeyModifiers.command), b: 0,
+                        scope: displayScope, mappingScale: 1)
+        sink.events.removeAll()
+
+        let released = injector.releaseHeldInput()
+        #expect(released == (keys: 4, mouse: false))
+        #expect(sink.events == [
+            .keyRelease(9),
+            .keyRelease(123),
+            .keyRelease(55),
+            .keyRelease(59),
+        ])
     }
 }

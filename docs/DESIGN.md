@@ -555,7 +555,7 @@ A geometry request alone never starts audio.
 **Enums:**
 - **INPUT kinds** (low 7 bits): 1 move, 2 down / 3 up (a = clicks, b = button),
   4 scroll in lines / 7 scroll in points (a = dx, b = dy), 5 keyDown / 6 keyUp
-  (a = CGKeyCode, b = CGEventFlags).
+  (x = CGKeyCode, a = CGEventFlags).
   - Flag `0x80` marks agent-generated input, which the host runs through agent
     policy (§14).
   - Sharing a display, the host clamps a move's or click's x and y to the
@@ -2328,9 +2328,13 @@ non-activating overlays, and calls `releaseHeldInput()` on focus loss, menu
 tracking, sheets, fullscreen, miniaturize, occlusion, Space switches, and
 resigning first responder. On the Host, `HostInputInjector` shares its private
 `CGEventSource` across keyboard, mouse, and scroll `CGEvent`s with authoritative
-`keysDown` modifier flags, reconciles `keysDown` chord modifiers against
-non-modifier key `rawFlags`, and releases held input on disconnect, view-only
-transitions, and `pauseAgent()`.
+`keysDown` modifier flags (populating lower-16-bit `IOLLEvent.h` `NX_DEVICE*`
+left/right masks alongside high-bit `CGEventFlags`, defaulting unheld synthetic
+chord flags to left-side `NX_DEVICEL*` masks, and preserving intrinsic
+`NumericPad` / `SecondaryFn` / `Help` key flags and CoreGraphics non-modifier
+event bits), reconciles `keysDown` chord modifiers against non-modifier key
+`rawFlags`, and releases held input (non-modifiers before modifiers) on
+disconnect, view-only transitions, and `pauseAgent()`.
 
 ---
 
