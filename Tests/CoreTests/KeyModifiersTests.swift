@@ -1,5 +1,8 @@
 import Testing
 @testable import GlassActCore
+#if os(macOS)
+import IOKit.hidsystem
+#endif
 
 /// Modifier keys as the Viewer forwards them: each flags-changed event names
 /// one key, and whether it went down or up comes from that key's own bit.
@@ -68,15 +71,95 @@ import Testing
 
     /// ⌘'s key-up: the Viewer's flags no longer have ⌘, so no side bit
     /// either, even if the Host's set of held keys disagrees for a moment.
-    /// Keys that aren't modifiers, caps lock and fn add nothing.
+    /// Keys that aren't modifiers, caps lock and fn add nothing, and orphan
+    /// device or unknown bits are stripped.
     @Test func postedFlagsNeverContradictTheSideLessFlags() {
         #expect(KeyModifiers.posted(0, heldKeyCodes: [55]) == 0)
         #expect(KeyModifiers.posted(0, heldKeyCodes: [9, 57, 63]) == 0)
         let fnPad = UInt32(KeyModifiers.function | KeyModifiers.numericPad)
         #expect(KeyModifiers.posted(fnPad, heldKeyCodes: [123]) == fnPad)
-        // An agent's ⌘ with no ⌘ key pressed: unchanged, as before.
-        #expect(KeyModifiers.posted(UInt32(KeyModifiers.command), heldKeyCodes: [9]) == UInt32(KeyModifiers.command))
+        // Orphan NX_DEVICE* bits without their side-less high-bit flag are stripped.
+        #expect(KeyModifiers.posted(0x207F, heldKeyCodes: [55, 56, 58, 59]) == 0)
     }
+
+    /// Synthetic or unfocused-entry chord shortcuts (high-bit `CGEventFlags`
+    /// without a tracked modifier key in `heldKeyCodes`) populate left-side
+    /// `NX_DEVICEL*KEYMASK` bits by default while honoring explicit right-side
+    /// `NX_DEVICER*KEYMASK` bits when present.
+    @Test func postedFlagsPopulateDeviceMasksForSyntheticAndMomentaryModifiers() {
+        // Synthetic chord flags with no modifier key in heldKeyCodes default to left NX_DEVICEL* masks.
+        #expect(KeyModifiers.posted(UInt32(KeyModifiers.control), heldKeyCodes: [123])
+            == UInt32(KeyModifiers.control | KeyModifiers.deviceLeftControl))
+        #expect(KeyModifiers.posted(UInt32(KeyModifiers.shift), heldKeyCodes: [0])
+            == UInt32(KeyModifiers.shift | KeyModifiers.deviceLeftShift))
+        #expect(KeyModifiers.posted(UInt32(KeyModifiers.command), heldKeyCodes: [9])
+            == UInt32(KeyModifiers.command | KeyModifiers.deviceLeftCommand))
+        #expect(KeyModifiers.posted(UInt32(KeyModifiers.option), heldKeyCodes: [124])
+            == UInt32(KeyModifiers.option | KeyModifiers.deviceLeftOption))
+
+        // Explicit valid right-side NX_DEVICER* bits in rawFlags are preserved when heldKeyCodes has neither side.
+        let explicitRightCtrl = UInt32(KeyModifiers.control | KeyModifiers.deviceRightControl)
+        #expect(KeyModifiers.posted(explicitRightCtrl, heldKeyCodes: [123]) == explicitRightCtrl)
+
+        // Direct momentary modifier key-down (even with rawFlags == 0) stamps its exact side-less + side bit.
+        #expect(KeyModifiers.posted(0, keyCode: 62, keyDown: true, heldKeyCodes: [])
+            == UInt32(KeyModifiers.control | KeyModifiers.deviceRightControl))
+        #expect(KeyModifiers.posted(0, keyCode: 54, keyDown: true, heldKeyCodes: [])
+            == UInt32(KeyModifiers.command | KeyModifiers.deviceRightCommand))
+        #expect(KeyModifiers.posted(0, keyCode: 63, keyDown: true, heldKeyCodes: [])
+            == UInt32(KeyModifiers.function))
+
+        // Releasing a momentary modifier key clears its bit when no sibling remains held
+        // (even if rawFlags still carried a stale modifier snapshot), and retains only the
+        // sibling's side bit when the other side stays held.
+        #expect(KeyModifiers.posted(UInt32(KeyModifiers.command), keyCode: 55, keyDown: false, heldKeyCodes: []) == 0)
+        #expect(KeyModifiers.posted(UInt32(KeyModifiers.command), keyCode: 55, keyDown: false, heldKeyCodes: [54])
+            == UInt32(KeyModifiers.command | KeyModifiers.deviceRightCommand))
+        #expect(KeyModifiers.posted(UInt32(KeyModifiers.function), keyCode: 63, keyDown: false, heldKeyCodes: []) == 0)
+    }
+
+    @Test func intrinsicKeyFlagsMatchMacPhysicalKeyCategories() {
+        let arrowFlags = UInt32(KeyModifiers.numericPad | KeyModifiers.function)
+        for arrow: UInt16 in [0x7B, 0x7C, 0x7D, 0x7E] {
+            #expect(KeyModifiers.intrinsicFlags(forKeyCode: arrow) == arrowFlags)
+        }
+        // Help / Insert carries both Help and SecondaryFn.
+        #expect(KeyModifiers.intrinsicFlags(forKeyCode: 0x72) == UInt32(KeyModifiers.help | KeyModifiers.function))
+        // F1–F20 (including F20 = 0x5A) and navigation keys carry SecondaryFn.
+        for fnKey: UInt16 in [0x7A, 0x6F, 0x69, 0x5A, 0x73, 0x74, 0x75, 0x77, 0x79] {
+            #expect(KeyModifiers.intrinsicFlags(forKeyCode: fnKey) == UInt32(KeyModifiers.function))
+        }
+        // Numeric keypad keys (including Enter 0x4C and JIS comma 0x5F) carry NumericPad.
+        for kpKey: UInt16 in [0x41, 0x4C, 0x52, 0x5C, 0x5F] {
+            #expect(KeyModifiers.intrinsicFlags(forKeyCode: kpKey) == UInt32(KeyModifiers.numericPad))
+        }
+        // Modifiers (54..63) and plain typing keys carry zero intrinsic flags.
+        for plain: UInt16 in [0, 9, 36, 48, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63] {
+            #expect(KeyModifiers.intrinsicFlags(forKeyCode: plain) == 0)
+        }
+    }
+
+    #if os(macOS)
+    @Test func constantsMatchIOKitIOLLEventHeaderDefinitions() {
+        #expect(KeyModifiers.capsLock == UInt(NX_ALPHASHIFTMASK))
+        #expect(KeyModifiers.shift == UInt(NX_SHIFTMASK))
+        #expect(KeyModifiers.control == UInt(NX_CONTROLMASK))
+        #expect(KeyModifiers.option == UInt(NX_ALTERNATEMASK))
+        #expect(KeyModifiers.command == UInt(NX_COMMANDMASK))
+        #expect(KeyModifiers.numericPad == UInt(NX_NUMERICPADMASK))
+        #expect(KeyModifiers.help == UInt(NX_HELPMASK))
+        #expect(KeyModifiers.function == UInt(NX_SECONDARYFNMASK))
+
+        #expect(KeyModifiers.deviceLeftControl == UInt(NX_DEVICELCTLKEYMASK))
+        #expect(KeyModifiers.deviceRightControl == UInt(NX_DEVICERCTLKEYMASK))
+        #expect(KeyModifiers.deviceLeftShift == UInt(NX_DEVICELSHIFTKEYMASK))
+        #expect(KeyModifiers.deviceRightShift == UInt(NX_DEVICERSHIFTKEYMASK))
+        #expect(KeyModifiers.deviceLeftCommand == UInt(NX_DEVICELCMDKEYMASK))
+        #expect(KeyModifiers.deviceRightCommand == UInt(NX_DEVICERCMDKEYMASK))
+        #expect(KeyModifiers.deviceLeftOption == UInt(NX_DEVICELALTKEYMASK))
+        #expect(KeyModifiers.deviceRightOption == UInt(NX_DEVICERALTKEYMASK))
+    }
+    #endif
 
     @Test func chordModifierClassification() {
         for code: UInt16 in [54, 55, 56, 58, 59, 60, 61, 62] {
