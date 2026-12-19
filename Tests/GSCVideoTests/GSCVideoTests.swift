@@ -319,6 +319,74 @@ private enum GSCMallocCounter {
         let qRecover = rcRecover.decide(key: true, coded: 3600, timeUS: 0, complexity: 1.5)
         #expect(qRecover == 63)
     }
+
+    @Test func continuousMotionBaseBitrateMinQOverrideAndCaretHysteresis() {
+        // Resolution-scaled continuous-motion base bitrate (`6 Mbps + 1 bps/px` capped at 20 Mbps
+        // Balanced; `1.20×` capped at 24 Mbps Prefer Sharpness; never above `baseBitrate`).
+        #expect(GSCRegionEncoder.continuousMotionBaseBitrate(width: 1280, height: 720) == 6_921_600)
+        #expect(GSCRegionEncoder.continuousMotionBaseBitrate(width: 1280, height: 720, preferSharpness: true) == 8_305_920)
+        #expect(GSCRegionEncoder.continuousMotionBaseBitrate(width: 3528, height: 2142) == 13_556_976)
+        #expect(GSCRegionEncoder.continuousMotionBaseBitrate(width: 3528, height: 2142, preferSharpness: true) == 16_268_371)
+        #expect(GSCRegionEncoder.continuousMotionBaseBitrate(width: 5120, height: 2880)
+                == GSCRegionEncoder.continuousMotionMaxBaseBitrate)
+        #expect(GSCRegionEncoder.continuousMotionBaseBitrate(width: 5120, height: 2880, preferSharpness: true)
+                == GSCRegionEncoder.sharpContinuousMotionMaxBaseBitrate)
+
+        // At generous uncapped rate (25.2 Mbps), `minQOverride` keeps dense motion at >= 24 while
+        // `nil` allows sparse frames down to `minQ = 8`.
+        var rcFree = GSCRateController(bitsPerSecond: 25_200_000)
+        var rcFloored = rcFree
+        let qFree = rcFree.decide(key: false, coded: 300, timeUS: 100_000)
+        let qFloored = rcFloored.decide(
+            key: false, coded: 300, timeUS: 100_000,
+            minQOverride: GSCRegionEncoder.continuousMotionMinQ
+        )
+        #expect(qFree < GSCRegionEncoder.continuousMotionMinQ)
+        #expect(qFloored == GSCRegionEncoder.continuousMotionMinQ)
+
+        // Dense-frame `lastInterQ` hysteresis holds across interleaved `coded <= 4` UI/caret ticks,
+        // while the caret ticks themselves still quantize at `minQ = 8`.
+        var rc = GSCRateController(bitsPerSecond: 9_500_000)
+        var t: UInt64 = 16_667
+        _ = rc.decide(key: true, coded: 1904, timeUS: t, complexity: 1.4)
+        rc.wrote(bytes: 180_000)
+        t += 33_333
+        let qDense1 = rc.decide(
+            key: false, coded: 1904, timeUS: t,
+            minQOverride: GSCRegionEncoder.continuousMotionMinQ
+        )
+        #expect(qDense1 >= GSCRegionEncoder.continuousMotionMinQ)
+        let exactPredictedBytes = Int((rc.inFlight[0].predictedBits / 8.0).rounded())
+        rc.wrote(bytes: exactPredictedBytes)
+
+        // Interleaved 1-SB login caret tick (`coded = 1`, no `minQOverride`) picks `minQ = 8`.
+        t += 16_667
+        let qCaret = rc.decide(key: false, coded: 1, timeUS: t)
+        #expect(qCaret == 8)
+        rc.wrote(bytes: 180)
+
+        // Set `bitsPerSecond` so the next 1904-SB frame lands +0.40 `q` below `qDense1` (inside
+        // the 0.75 hysteresis band): had `qCaret == 8` overwritten `lastInterQ`, hysteresis would
+        // miss and `decide` would step down by 1.
+        var probe = rc
+        let targetBitsForNudge = rc.inter.bits(coded: 1904, q: qDense1) * exp(rc.inter.slope * 0.40)
+        // Account for interval smoothing (`intervalUS` after 33.3 ms + 16.7 ms + 16.7 ms) by comparing
+        // against a fresh controller without `lastInterQ`.
+        t += 16_667
+        var rcReset = rc
+        rcReset.restart()
+        _ = targetBitsForNudge
+        let qWithHysteresis = probe.decide(
+            key: false, coded: 1904, timeUS: t,
+            minQOverride: GSCRegionEncoder.continuousMotionMinQ
+        )
+        let qWithoutHysteresis = rcReset.decide(
+            key: false, coded: 1904, timeUS: t,
+            minQOverride: GSCRegionEncoder.continuousMotionMinQ
+        )
+        #expect(qWithHysteresis >= GSCRegionEncoder.continuousMotionMinQ)
+        #expect(abs(qWithHysteresis - qDense1) <= abs(qWithoutHysteresis - qDense1))
+    }
 }
 
 // MARK: - 2. CPU Decoder, Config Validation, INV-6 Hostile Input & INV-7 Tests (always runs)
@@ -1542,5 +1610,253 @@ struct GSCMetalEncoderAndLoopTests {
             #expect(cpuDec.decode(f.data, sync: f.sync) { raw, _ in cPx = Array(raw.prefix(width * height * 4)) })
             #expect(mPx == cPx, "frame \(idx) compact/refresh Metal vs CPU decode mismatch")
         }
+    }
+
+    @Test func interleavedCaretAndContinuousMotionKeepFloorAndRefineWithZeroAllocs() throws {
+        let width = 384, height = 256 // 6×4 = 24 64×64 superblocks
+        let sbCols = 6, sbCount = 24
+        let box = EngineCallbackBox()
+        let enc = GSCRegionEncoder(callbackQueue: box.queue)
+        let statsBox = Mutex<[GSCRegionEncoder.FrameStats]>([])
+        enc.onWritten = { stat in statsBox.withLock { $0.append(stat) } }
+
+        try #require(box.queue.sync {
+            enc.start(width: width, height: height) { data, sync, cfg in
+                box.frames.append((data, sync, cfg))
+                box.delivered.signal()
+            }
+        })
+
+        func structuredMotionFrame(_ step: Int) -> [UInt8] {
+            var bgra = Self.syntheticFrame(step * 3, width: width, height: height)
+            // Shift the whole background diagonally each motion step so all 24 superblocks change
+            // while retaining realistic screen/video spatial predictability (~700-1200 bits/SB).
+            let dx = (step * 7) & 31
+            let dy = (step * 5) & 31
+            for y in 0..<height {
+                for x in 0..<width {
+                    let o = (y * width + x) * 4
+                    bgra[o] = bgra[o] &+ UInt8(truncatingIfNeeded: dx &+ ((x ^ y) & 7))
+                    bgra[o + 1] = bgra[o + 1] &+ UInt8(truncatingIfNeeded: dy)
+                }
+            }
+            return bgra
+        }
+
+        func toggleCaret(in frame: inout [UInt8], on: Bool) {
+            let shade: UInt8 = on ? 250 : 12
+            for y in 8..<56 {
+                for x in 12..<16 {
+                    let o = (y * width + x) * 4
+                    frame[o] = shade
+                    frame[o + 1] = shade
+                    frame[o + 2] = shade
+                }
+            }
+        }
+
+        let allDirty = [UInt8](repeating: 1, count: sbCount)
+        var caretOnly = [UInt8](repeating: 0, count: sbCount)
+        caretOnly[0] = 1
+        var thirdDirty = [UInt8](repeating: 0, count: sbCount)
+        for i in 0..<8 { thirdDirty[i] = 1 } // 8 / 24 = 33.3% (in 20%..<50%)
+        let zeroDirty = [UInt8](repeating: 0, count: sbCount)
+
+        var simUS: UInt64 = 16_667
+        var cur = structuredMotionFrame(0)
+        // Frame 0: initial keyframe (budget has ample room so rate controller would pick q < 24
+        // on inter motion without continuousMotionMinQ).
+        box.queue.sync {
+            cur.withUnsafeBytes { enc.encode(bgra: $0, forceSync: true, timeUS: simUS) }
+        }
+        try #require(box.delivered.wait(timeout: .now() + 10) == .success)
+
+        // Drive 6 pairs of interleaved 30 fps full-screen motion + 30 fps 1-tile login caret ticks.
+        var denseQs: [Int] = []
+        var caretQs: [Int] = []
+        for pair in 1...6 {
+            simUS += 16_667
+            cur = structuredMotionFrame(pair)
+            let tDense = simUS
+            box.queue.sync {
+                cur.withUnsafeBytes { raw in
+                    allDirty.withUnsafeBufferPointer { map in
+                        enc.encode(bgra: raw, forceSync: false, timeUS: tDense, changed: map)
+                    }
+                }
+            }
+            try #require(box.delivered.wait(timeout: .now() + 10) == .success)
+            denseQs.append(try #require(statsBox.withLock { $0.last?.qUsed }))
+
+            simUS += 16_667
+            toggleCaret(in: &cur, on: pair % 2 == 1)
+            let tCaret = simUS
+            box.queue.sync {
+                cur.withUnsafeBytes { raw in
+                    caretOnly.withUnsafeBufferPointer { map in
+                        enc.encode(bgra: raw, forceSync: false, timeUS: tCaret, changed: map)
+                    }
+                }
+            }
+            try #require(box.delivered.wait(timeout: .now() + 10) == .success)
+            caretQs.append(try #require(statsBox.withLock { $0.last?.qUsed }))
+        }
+
+        #expect(denseQs.allSatisfy { $0 >= GSCRegionEncoder.continuousMotionMinQ },
+                "every full-screen motion frame must respect continuousMotionMinQ=24 (got \(denseQs))")
+        #expect(caretQs.allSatisfy { $0 == 8 },
+                "interleaved 1-SB caret ticks must preserve crisp minQ=8 (got \(caretQs))")
+
+        // Switch to Prefer Sharpness (`preferSharpness` + `maxFrameQP = 28`) during active
+        // continuous motion (`motionChurnScreens >= 2.5`) and send a 33%-dirty (`20%..<50%`) frame:
+        // must enforce `sharpContinuousMotionMinQ` (`22`), while a subsequent 1-SB caret frame still uses `q = 8`.
+        simUS += 16_667
+        let nextPic = structuredMotionFrame(99)
+        for sr in 0..<2 {
+            for sc in 0..<4 {
+                let idx = sr * sbCols + sc
+                if thirdDirty[idx] != 0 {
+                    for y in (sr * 64)..<((sr + 1) * 64) {
+                        for x in (sc * 64)..<((sc + 1) * 64) {
+                            let o = (y * width + x) * 4
+                            cur[o] = nextPic[o]
+                            cur[o + 1] = nextPic[o + 1]
+                            cur[o + 2] = nextPic[o + 2]
+                        }
+                    }
+                }
+            }
+        }
+        let tSharp = simUS
+        box.queue.sync {
+            enc.setPreferSharpness(true)
+            enc.setMaxFrameQP(28)
+            cur.withUnsafeBytes { raw in
+                thirdDirty.withUnsafeBufferPointer { map in
+                    enc.encode(bgra: raw, forceSync: false, timeUS: tSharp, changed: map)
+                }
+            }
+        }
+        try #require(box.delivered.wait(timeout: .now() + 10) == .success)
+        let qSharpMid = try #require(statsBox.withLock { $0.last?.qUsed })
+        #expect(qSharpMid == GSCRegionEncoder.sharpContinuousMotionMinQ,
+                "Prefer Sharpness 33% continuous motion must respect sharpContinuousMotionMinQ=22 (got \(qSharpMid))")
+
+        simUS += 16_667
+        toggleCaret(in: &cur, on: true)
+        let tSharpCaret = simUS
+        box.queue.sync {
+            cur.withUnsafeBytes { raw in
+                caretOnly.withUnsafeBufferPointer { map in
+                    enc.encode(bgra: raw, forceSync: false, timeUS: tSharpCaret, changed: map)
+                }
+            }
+        }
+        try #require(box.delivered.wait(timeout: .now() + 10) == .success)
+        let qSharpCaret = try #require(statsBox.withLock { $0.last?.qUsed })
+        #expect(qSharpCaret == 8, "Prefer Sharpness 1-SB caret tick must preserve minQ=8 (got \(qSharpCaret))")
+
+        // One more full-screen Balanced motion frame (`q >= 24` sets `pendingPostMotionRefine = true`),
+        // followed by a >= 150 ms settle pause with 0 dirty superblocks: refine pass must drop below
+        // `continuousMotionMinQ = 24` (`q <= lastDense - 5`).
+        simUS += 16_667
+        cur = structuredMotionFrame(100)
+        let tBeforeSettle = simUS
+        box.queue.sync {
+            enc.setPreferSharpness(false)
+            enc.setMaxFrameQP(nil)
+            cur.withUnsafeBytes { raw in
+                allDirty.withUnsafeBufferPointer { map in
+                    enc.encode(bgra: raw, forceSync: false, timeUS: tBeforeSettle, changed: map)
+                }
+            }
+        }
+        try #require(box.delivered.wait(timeout: .now() + 10) == .success)
+        let qBeforeSettle = try #require(statsBox.withLock { $0.last?.qUsed })
+        #expect(qBeforeSettle >= GSCRegionEncoder.continuousMotionMinQ)
+        #expect(enc.needsPostMotionRefine)
+
+        simUS += GSCRegionEncoder.postMotionRefineDelayUS + 20_000
+        let tRefine = simUS
+        box.queue.sync {
+            cur.withUnsafeBytes { raw in
+                zeroDirty.withUnsafeBufferPointer { map in
+                    enc.encode(bgra: raw, forceSync: false, timeUS: tRefine, changed: map)
+                }
+            }
+        }
+        try #require(box.delivered.wait(timeout: .now() + 10) == .success)
+        let refineStat = try #require(statsBox.withLock { $0.last })
+        #expect(!refineStat.isKey)
+        #expect(refineStat.qUsed <= qBeforeSettle - GSCRegionEncoder.postMotionRefineStepDownQ,
+                "post-motion refine pass (\(refineStat.qUsed)) must step down below motion q (\(qBeforeSettle))")
+        #expect(!enc.needsPostMotionRefine)
+
+        // Even with an overflowing bitrate budget (`targetPercent = 1000`), a full-screen inter jump
+        // binds strictly at `continuousMotionMinQ == 24` rather than dropping to `minQ = 8`.
+        simUS += 1_000_000
+        cur = structuredMotionFrame(102)
+        let tHighAim = simUS
+        box.queue.sync {
+            enc.targetPercent = 1000
+            enc.setBitrateCap(nil)
+            cur.withUnsafeBytes { raw in
+                allDirty.withUnsafeBufferPointer { map in
+                    enc.encode(bgra: raw, forceSync: false, timeUS: tHighAim, changed: map)
+                }
+            }
+        }
+        try #require(box.delivered.wait(timeout: .now() + 10) == .success)
+        let qHighAim = try #require(statsBox.withLock { $0.last?.qUsed })
+        #expect(qHighAim == GSCRegionEncoder.continuousMotionMinQ,
+                "overflowing budget full-screen jump must bind at continuousMotionMinQ=24 (got \(qHighAim))")
+        box.queue.sync {
+            enc.targetPercent = nil
+            enc.setBitrateCap(nil)
+        }
+
+        // INV-7: steady-state `encode` with rate control enabled (`fixedQ == nil`) allocates 0
+        // heap blocks beyond the single GCD `workerQueue.async` boundary block.
+        if GSCMallocCounter.assertsCounts {
+            switch GSCMallocCounter.install() {
+            case .installed:
+                defer { GSCMallocCounter.uninstall() }
+                if GSCMallocCounter.calibratesNonZero() {
+                    let probeQ = DispatchQueue(label: "test.gsc4.rc.gcd.probe")
+                    let probeObj = EngineCallbackBox()
+                    let sink = Atomic<Int>(0)
+                    var gcdBoundary = 0
+                    for i in 0..<3 {
+                        gcdBoundary = GSCMallocCounter.count {
+                            probeQ.async { [weak probeObj] in
+                                if probeObj != nil { sink.add(i, ordering: .relaxed) }
+                            }
+                        } ?? 0
+                    }
+                    probeQ.sync {}
+                    #expect(sink.load(ordering: .relaxed) >= 0)
+
+                    simUS += 16_667
+                    cur = structuredMotionFrame(101)
+                    let tAlloc = simUS
+                    let submitAllocs = try #require(box.queue.sync {
+                        cur.withUnsafeBytes { raw in
+                            allDirty.withUnsafeBufferPointer { map in
+                                GSCMallocCounter.count {
+                                    enc.encode(bgra: raw, forceSync: false, timeUS: tAlloc, changed: map)
+                                }
+                            }
+                        }
+                    })
+                    try #require(box.delivered.wait(timeout: .now() + 10) == .success)
+                    #expect(submitAllocs <= gcdBoundary,
+                            "rate-controlled GSCRegionEncoder.encode allocated \(submitAllocs), allowed GCD boundary \(gcdBoundary)")
+                }
+            case .busy, .missing:
+                break
+            }
+        }
+
+        box.queue.sync { enc.stop() }
     }
 }

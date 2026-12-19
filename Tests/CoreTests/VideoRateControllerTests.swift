@@ -109,6 +109,59 @@ import GlassActCore
         }
     }
 
+    /// Even while actively sending (`sample * 8 * 2 >= cap`) across clean 250 ms windows,
+    /// `startupCap` must never probe `1.25×` above `linkCapacity * 8 * linkHeadroom` or clear
+    /// to `nil` when `capFromLink < maxRateBytesPerSecond * 8` (e.g. a 33 Mbps Tailscale link
+    /// under GSC4's 40 Mbps ceiling, or an 18.4 Mbps link under the default 20 Mbps ceiling),
+    /// while a link whose `capFromLink >= maxRateBytesPerSecond * 8` still ramps to `nil`.
+    @Test func linkCapacityBoundsActiveStartupRampWithoutProbingPastLinkEstimate() {
+        // 1. GSC4 40 Mbps ceiling (`gsc4MaxRate = 5,000,000 B/s`) over a 32.96 Mbps link
+        //    (`linkCapacity = 4,120,000 B/s` -> `capFromLink = 29,664,000 bps`).
+        var gsc = VideoRateController()
+        gsc.maxRateBytesPerSecond = VideoRateController.gsc4MaxRate
+        let tailscaleLink = 4_120_000
+        let expectedGSCCap = Int(Double(tailscaleLink * 8) * VideoRateController.linkHeadroom)
+        var now: UInt64 = 1_000_000
+        for _ in 0..<300 {
+            now += 16_667
+            gsc.observe(nowUS: now, backlogBytes: 0, networkQueueUS: 0, linkCapacity: tailscaleLink)
+            let cap = gsc.bitrateCap ?? (gsc.maxRateBytesPerSecond * 8)
+            #expect(gsc.rate == 0)
+            #expect(gsc.bitrateCap != nil, "33 Mbps LinkEstimate under 40 Mbps GSC4 ceiling must not clear startupCap to nil")
+            #expect(cap <= expectedGSCCap, "startupCap \(cap) probed past LinkEstimate ceiling \(expectedGSCCap)")
+            gsc.noteHanded(cap / 8 / 60)
+        }
+        #expect(gsc.bitrateCap == expectedGSCCap)
+
+        // 2. Default 20 Mbps ceiling (`maxRate = 2,500,000 B/s`) over an 18.4 Mbps link
+        //    (`linkCapacity = 2,300,000 B/s` -> `capFromLink = 16,560,000 bps`, where `1.25×`
+        //    would reach `20.7 Mbps >= 20 Mbps` and clear `startupCap` to `nil` if unclamped).
+        var mid = VideoRateController()
+        let midLink = 2_300_000
+        let expectedMidCap = Int(Double(midLink * 8) * VideoRateController.linkHeadroom)
+        now = 1_000_000
+        for _ in 0..<300 {
+            now += 16_667
+            mid.observe(nowUS: now, backlogBytes: 0, networkQueueUS: 0, linkCapacity: midLink)
+            let cap = mid.bitrateCap ?? (mid.maxRateBytesPerSecond * 8)
+            #expect(mid.bitrateCap != nil, "18.4 Mbps LinkEstimate under 20 Mbps ceiling must not clear startupCap to nil")
+            #expect(cap <= expectedMidCap, "startupCap \(cap) probed past LinkEstimate ceiling \(expectedMidCap)")
+            mid.noteHanded(cap / 8 / 60)
+        }
+        #expect(mid.bitrateCap == expectedMidCap)
+
+        // 3. Fast link (`capFromLink >= maxRateBytesPerSecond * 8`) still ramps cleanly to `nil`.
+        var fast = VideoRateController()
+        now = 1_000_000
+        for _ in 0..<300 {
+            now += 16_667
+            fast.observe(nowUS: now, backlogBytes: 0, networkQueueUS: 0, linkCapacity: 4_000_000)
+            let cap = fast.bitrateCap ?? (fast.maxRateBytesPerSecond * 8)
+            fast.noteHanded(cap / 8 / 60)
+        }
+        #expect(fast.rate == 0 && fast.bitrateCap == nil)
+    }
+
     @Test func idleScreenDoesNotInflateTheEstimate() {
         var (c, _) = simulate(offered: 1_250_000, link: 312_500, frameBytes: 20_000, seconds: 5)
         let measured = c.rate
