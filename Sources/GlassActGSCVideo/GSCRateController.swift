@@ -149,6 +149,7 @@ public struct GSCRateController: Sendable {
     /// Chooses `q` in `1...63` for the next frame (`coded` in 64×64 superblocks) captured at `timeUS`.
     public mutating func decide(key isKey: Bool, coded: Int, timeUS: UInt64,
                                 complexity: Double? = nil,
+                                minQOverride: Int? = nil,
                                 maxQOverride: Int? = nil,
                                 refresh: Bool = false) -> Int {
         let rate = Double(max(1, bitsPerSecond))
@@ -160,7 +161,8 @@ public struct GSCRateController: Sendable {
         intervalUS = intervalUS.map { $0 + 0.3 * (sampleIntervalUS - $0) } ?? sampleIntervalUS
         let share = rate * (intervalUS ?? sampleIntervalUS) / 1e6
 
-        let lo = max(Self.hardMinQ, min(Self.hardMaxQ, minQ))
+        let effMin = minQOverride.map { max(minQ, $0) } ?? minQ
+        let lo = max(Self.hardMinQ, min(Self.hardMaxQ, effMin))
         let effMax = maxQOverride.map { min(maxQ, $0) } ?? maxQ
         let hi = max(lo, min(Self.hardMaxQ, effMax))
 
@@ -204,7 +206,10 @@ public struct GSCRateController: Sendable {
                last >= lo, last <= hi {
                 chosenQ = last
             }
-            lastInterQ = chosenQ
+            // Keep dense-frame hysteresis intact across interleaved 1–4 SB UI/caret ticks.
+            if coded > 4 || lastInterQ == nil {
+                lastInterQ = chosenQ
+            }
             let predicted = inter.bits(coded: coded, q: chosenQ)
             decision = Decision(
                 key: false, coded: coded, q: chosenQ,

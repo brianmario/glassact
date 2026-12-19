@@ -209,6 +209,8 @@ the numbers and the reasoning.
 
 |idea | verdict | key number | entry |
 |---|---|---|---|
+| `GSC4` continuous-motion perceptual quantizer floor (`continuousMotionMinQ = 24`, `sharpContinuousMotionMinQ = 22`; `minQ = 8` & `lastInterQ` hysteresis preserved across interleaved `coded ≤ 4` UI/caret ticks & `180 ms` settle refine), resolution-scaled `continuousMotionBaseBitrate` (`6 Mbit/s + 1 bps/px` up to `20 / 24 Mbit/s`), `qstep`-aligned high-churn/startup inter ceilings (`46 / 48` Balanced, `38` Prefer Sharpness), and `LinkEstimate`-bounded `VideoRateController.startupCap` (`perf/gsc4-motion-pacing`) | kept (`GSCC_VERSION = 1`, zero wire change; `INV-7` 0 steady-state allocs; `typing-cc` & `2 Mbit/s` thin-link goldens 100 % byte-exact) | M4 Pro 5K (`5120×2880`, all `replay --golden` settled byte-identical): **5K `pace` (`180 f --pending 3`)**: `movie` **`22.0 → 33.3 fps` (`1.51×`)**, **`148.7 → 98.2 KB/f` (`−34.0 %`)**, **`lat p50/p95 120.9/190.7 → 77.0/95.2 ms` (`2.00×` lower p95)**, enc `43.90 → 29.27 ms`; `video` **`26.7 → 31.7 fps` (`+18.7 %`)**, **`226.7 → 161.4 KB/f` (`−28.8 %`)**, `ticks late 45 → 0`; `photos` **`83.8 → 62.7 KB/f` (`−25.2 %`)**, `lat p50 20.2 → 17.9 ms`; `scroll-win` (`56.3 fps`) & `typing-cc` (`57.3 fps`, `q = 8.0`) unchanged; **`33 Mbit/s` WAN full-loop `replay`**: `photos` Balanced **`264 → 276 f` (`+12 f`, skips `11/8 → 3/6`)**, video **`22.01 → 16.92 MB` (`−23.1 %`)**, **`g2g p50/p95 26/244 → 21/68 ms` (`3.59×` lower p95)**, min SSIM `0.8577 → 0.8836`; `photos --prefer-sharpness` **`254 → 281 f` (`+27 f`, skips `15/14 → 2/3`, `5.8×` fewer)**, **`g2g p95 385 → 231 ms` (`−40.0 %`)**, **PSNR `41.78 → 42.82 dB` (`+1.04 dB`**, SSIM `0.9854`, min `0.9633`); `movie` `181/181 f`, video **`20.26 → 14.56 MB` (`−28.1 %`, `22.46 → 16.20 Mbit/s`)**, enc `32.47 → 26.77 ms/f`, `g2g 45/50 → 37/41 ms`; `video` (`400 f`) **backlog skips `16 → 0`**, pacing skips **`259 → 134` (`−48 %`)**, queue p95 **`499 → 251 ms` (`1.99×`)**, `g2g p95 546 → 377 ms`; `typing-cc` **100 % bit-exact** (`17 f`, `247.5 KB`, `q p50 = 8`); **`200 Mbit/s` LAN**: `photos` **`12.99 → 8.76 MB` (`−32.6 %`)**, `g2g 3/17 → 2/9 ms`, `movie` **`20.43 → 14.74 MB` (`−27.9 %`)**; `2 Mbit/s` `photos` (`102 f`) & `scroll-win` (`164 f`) **100 % byte-exact** | [entry](#gsc4-continuous-motion-perceptual-quantizer-floor-resolution-scaled-motion-aim-qstep-aligned-inter-ceilings-and-linkestimate-bounded-startup-ramp-2026-12-18) |
+| `16×16` regional `YCoCg` inter scene-cut budget (`sceneCutBudgetUS = 200 ms`, `sceneCutLinkUS = 135 ms > interLinkUS = 85 ms`, relaxing `Prefer Sharpness` inter scene cuts to `q = 42`) | rejected | 5K `33 Mbit/s` `photos --prefer-sharpness`: `135 ms > 85 ms` let early flips burst during the `3.0–5.9 Mbit/s` startup ramp (`startupCap` stalled at `5.9 Mbit/s`, pacing skips `8 → 35`) and coded still-held photo transitions at `q = 42..46` (`postMotionRefine` steps down by `5`), dropping session PSNR **`43.11 → 39.98 dB` (`−3.13 dB`**, min SSIM `0.9633 → 0.8630`) and Balanced PSNR `38.95 → 37.73 dB` | [entry](#gsc4-continuous-motion-perceptual-quantizer-floor-resolution-scaled-motion-aim-qstep-aligned-inter-ceilings-and-linkestimate-bounded-startup-ramp-2026-12-18) |
 | `GSC4` immediate `t = 0` selection (removing `!linkRoom.hasRoom` fallback), `< 6 Mbit/s` `{Zero, Sub420}` & `< 1.5 Mbit/s` LF-only transform chroma clamps (`B8_PALETTE`/`B8_IBC`/`B8_CACHE`/`Solid` kept in `4:4:4`), `< 10 Mbit/s` keyframe boost suppression, `EF_COMPACT_SYNC` `< 240 kbps` / Rung 1 recovery (`14.5–22.5 KB` 5K sync frames), `350 ms` `noteRefreshSync()` taper, and 5K non-translational film-grain fast tier (`EF_HIGH_CHURN_FAST`) (`feat/gsc4-thin-link`) | kept (`GSCC_VERSION = 1`, zero wire change; 100 % CPU↔Metal decode bit-exact; `INV-7` 0 steady-state allocs; supersedes Stage 5D's `< 6 Mbit/s` `LinkRoomPolicy` hold-back) | M4 Pro 5K (`5120×2880`, all `--golden` settled byte-identical): **`200 kbit/s` ultra-thin** (`2 s` buf, `75–100 ms`, `1 %` drop) beats Hybrid AV1 3/3: `typing-cc` **`6 vs 2 f`, `g2g` p50 `226 vs 1,772 ms` (`7.8×`)**, `scroll-win` **`16 vs 8 f`, `g2g` p50 `489 vs 1,526 ms` (`3.1×`)**, `photos` **`8 vs 5 f`, `g2g` p50 `750 vs 1,710 ms` (`2.3×`)**, `0` drops; **`2 Mbit/s` thin link** (`300 f`, `500 ms` buf, `30–40 ms`) vs prior `GSC4` (`b73cd08`) & Hybrid AV1: `photos` **`7 → 102 f` (`14.6×`**, `1.44×` AV1 `71 f`, sync `1.06 MB → 320.4 KB`, `g2g` p50 **`2,357 → 124 ms`** vs AV1 `186 ms`), `cursor-drag` **`20 → 197 f` (`9.85×`**, beats AV1 `184 f`, `842.3 vs 847 KB`, `g2g` `39 / 296 ms`), `scroll-win` **`137 → 164 f`** (`187.5 KB`/sync vs `1,009 KB`, min SSIM `0.9517`), `movie` **`30 f` (`38.42 dB`, `0` drops)**; **`6 / 14 Mbit/s` WAN `photos`**: `6M` **`133 → 158 f` (`0` backlog skips vs `22`, queue p95 `498 → 247 ms`, `2.02×`)**, `14M` **`168 f` (`0` skips, queue p95 `241 → 175 ms`)**; **`200 Mbit/s` LAN**: `photos` **`168 f` (`43.12 dB / 0.9845`, `g2g` `3 / 17 ms`)**, `movie` **`181/181 f` (`0` skips, `40.21 dB`, GPU `50.2 → 30.95 ms/f`)**; standalone 5K `movie` (`--metal --verify-cpu`): `q=36` **`33.0 fps` (GPU `27.28 ms/f`**, `46.02 dB` Y), `q=52` **`46.0 fps` (GPU `19.36 ms/f`**, `36.84 dB` Y) | [entry](#gsc4-immediate-selection-thin-link-420-and-lf-chroma-clamps-compact-sync-recovery-and-5k-film-grain-fast-tier-2026-12-18) |
 | Mid-session AV1 `refreshDue` (`RE-SHARPENED`) `350 ms` `vcap` / `875 ms` `aim` keyframe taper (`VideoRegionEncoder.noteRefreshSync`, `HybridRateController.refreshKeyLinkUS`) + `> 6.0 Mbit` initial keyframe `350 ms` `vcap` taper (`highRateKeyLinkUS`) (`fix/dissolve-governor-starvation`) | kept (zero wire change; `3 Mbit/s` startup & `≤ 6 Mbit/s` initial cold-start keyframes 100 % unchanged; QP 34 `maxQindex = 168` floor preserved) | M4 Pro 5K `10 Mbit/s` WAN `cursor-drag` (`--video hybrid --golden`, equivalent to `~3.5–4 Mbit/s` bpp at laptop Retina): initial keyframes unchanged (`[118, 96, 78]`), mid-session `RE-SHARPENED` keyframe `qindex` **`40 → 140`**, sync bytes **`1.69 → 1.34 MB` (`−350 KB`**, `−20.7 %`), link queue p95 **`195 → 158 ms` (`−19.0 %`)**, pacing skips **`44 → 39`**, frames **`464 → 469`**, end `governor` **`1.72 → 2.71 MB/s`**, `45.10 dB` / `0.9901` SSIM, **byte-exact** | [entry](#concurrent-video-sendgovernor-floor-post-dissolve-rate-restoration-and-350-ms-av1-re-sharpen-taper-2026-12-18) |
 | Loosening `maxQindex` from `168` (QP 34) to `212` on mid-session AV1 `refreshDue` keyframes (`refreshMaxQindex = 212`) | rejected | 5K `4 Mbit/s` `cursor-drag`: delivered `433 → 448 f` (`g2g` p95 `320 → 291 ms`) for only `−40 KB` (`1.08 → 1.04 MB`), while subsequent inter frames copied unchanged `64×64`s from the `qindex = 212` keyframe and dropped session PSNR **`43.03 → 41.07 dB` (`−1.96 dB`**, min SSIM `0.9749 → 0.9428`); kept `maxQindex = 168` | [entry](#concurrent-video-sendgovernor-floor-post-dissolve-rate-restoration-and-350-ms-av1-re-sharpen-taper-2026-12-18) |
@@ -476,6 +478,102 @@ answered; each result stays in the log.
 Newest first. Entries keep the names and numbers of their day: a later
 entry may supersede an earlier one, and the decisions table above says
 which.
+
+### GSC4 continuous-motion perceptual quantizer floor, resolution-scaled motion aim, qstep-aligned inter ceilings, and LinkEstimate-bounded startup ramp (2026-12-18)
+
+Apple M4 Pro, Release `glassact-bench` (`perf/gsc4-motion-pacing` off `31490fa`; serialized runs at
+idle `uptime` load averages `1.36–4.47`). Diagnosed from a `3528×2142` Display P3 8-bit `GSC4`
+session over a `32.96 Mbit/s` / `26–41 ms` WAN tunnel where 30 fps full-screen aerial login video
+interleaved with 1-tile login caret ticks (`60×` full-screen + `44×` `64×64` per `2 s`) spent
+`24.0–26.4 Mbit/s` (`~96 KB/f`, `g2g p95 177–277 ms`, `25 fps` presented) in Balanced mode and
+`31.3 Mbit/s` (`~150 KB/f`, `vskips 35`, `sharp off (pressure)`) under `Prefer Sharpness`. Fixed
+with zero wire-format or capability changes (`GSCC_VERSION = 1` and `WireVersion.current` unchanged;
+`0` static `_MTL*` symbols in `libglassact_rust.a`; `INV-7` `0` steady-state heap allocations):
+
+- **1. `LinkEstimate`-bounded `startupCap` (`VideoRateController.observe`):**
+  Previously `observe` clamped `startupCap` against `linkCapacity` *before* applying the clean
+  `rate == 0` startup-ramp probe (`startupProbeFactor = 1.25`), allowing active windows to probe
+  `1.25×` above `0.9 × linkCapacity` (`34.9 Mbit/s` on a `33 Mbit/s` link under `gsc4MaxRate = 40 Mbit/s`)
+  or clear `startupCap` to `nil` (`vcap = none`). Running the startup-ramp probe before the
+  `linkCapacity` clamp enforces DESIGN §4.9 (`startupCap ≤ 0.9 × capacity`) whenever
+  `capFromLink < maxRateBytesPerSecond × 8`, while leaving uncapped LAN (`linkCapacity == 0` or
+  `capFromLink ≥ maxRateBytesPerSecond × 8`) unchanged.
+- **2. `350 ms` time-decaying continuous-motion detector & perceptual quantizer floor (`GSCRateController`, `GSCRegionEncoder`):**
+  - `GSC4`'s `qstep = round(4 · 2^((q−1)/8))` (`TX_SCALE = 4`, `q_px = qstep / 4`) reaches
+    `q_px = 1.75` at `minQ = 8` (vs Hybrid AV1's `minQindex = 40` + `fastQindexDelta = 7` →
+    `q_px = 5.75`), spending `3–4×` extra bits and rANS work chasing photographic grain whenever
+    `baseBitrate = 36 Mbit/s` (`25.2 Mbit/s` aimed on every Retina display `≥ 3.0 Mpx`) had headroom.
+  - `GSCRegionEncoder` tracks exponentially decaying full-screen churn `motionChurnScreens`
+    (`continuousMotionWindowUS = 350 ms`, reconciled with `actualCoded64` when no change map was
+    supplied), keeping 24–60 fps video (`churn ≈ 8.9–21.5`) detected across interleaved 60 Hz 1-tile
+    caret ticks (`churn ≈ 11.0`) while leaving typing (`< 0.3`) and 1–2 frame discrete switches
+    (`< 2.0`) below `continuousMotionChurnThreshold = 2.5`.
+  - On non-key, non-refine frames (`minQ == nil`), `≥ 50 %`-screen jumps and Balanced continuous
+    motion (`inContinuousMotion && changedFrac ≥ 0.20`) apply `minQOverride = 24` (`referenceQ`,
+    `qstep = 29`, `q_px = 7.25`; `sharpContinuousMotionMinQ = 22`, `q_px = 6.25`, on `20 %..< 50 %`
+    Prefer Sharpness continuous motion). Sparse frames (`changedFrac < 0.20`, including interleaved
+    1-tile caret ticks and `typing-cc`) and `180 ms` `postMotionRefine` passes keep `minQ = 8`, and
+    `GSCRateController` preserves dense-frame `lastInterQ` hysteresis across `coded ≤ 4` ticks.
+- **3. Resolution-scaled continuous-motion base bitrate & `qstep`-aligned inter ceilings (`GSCRegionEncoder`):**
+  - Sustained continuous motion (`inContinuousMotion || changedFrac ≥ 0.50`) scales its base bitrate
+    linearly with pixel count (`continuousMotionBaseBitrate`: `6 Mbit/s + 1 bps/px` capped at
+    `20 Mbit/s` Balanced → `9.5 Mbit/s` aimed at `3528×2142`, `14.0 Mbit/s` aimed at 5K; `1.20×`
+    capped at `24 Mbit/s` Prefer Sharpness → `11.4 Mbit/s` aimed at `3528×2142`, `16.8 Mbit/s` at
+    5K), holding steady across interleaved caret ticks while keeping `36 Mbit/s` (`25.2 Mbit/s`
+    aimed) for keyframes, UI/text, scrolling, and discrete transitions.
+  - Aligns inter `maxQ` with Hybrid AV1's effective pixel quantizer step (`QP 34` `qindex = 168` →
+    `q_px = 48.1`; `QP 28` `qindex = 135` → `q_px = 25.6`, whereas `GSC4` `q = 42` was only
+    `q_px = 35.0` and `q = 35` was `q_px = 19.0 < 36`, locking out `Sub420` on noisy DCT blocks):
+    Balanced allows `startupInterMaxQ = 46` (`q_px = 49.5`, matching `startupKeyMaxQ = 46`) below
+    `6 Mbit/s` caps and `continuousMotionMaxQ = 46` (`48` when `debtBits ≥ 50 %` of `bufferUS`) on
+    sustained high-churn `≥ 50 %` motion; Prefer Sharpness allows `sharpContinuousMotionMaxQ = 38`
+    (`q_px = 24.75`, enabling `{Zero, Sub420}` on noisy transform blocks while keeping
+    `B8_PALETTE`/`B8_IBC`/`B8_CACHE`/`Solid` in `4:4:4`) on `≥ 50 %`-screen frames.
+  - *Rejected experiment (`16×16` regional `YCoCg` inter scene-cut budget, `sceneCutBudgetUS = 200 ms`, `sceneCutLinkUS = 135 ms`, relaxing Prefer Sharpness scene cuts to `q = 42`):*
+    Because `135 ms > interLinkUS (85 ms)` allowed larger early inter bursts during the `3.0–5.9 Mbit/s`
+    startup ramp (`startupCap` stalled at `5.9 Mbit/s`, pacing skips `8 → 35`) and coded still-held
+    photo transitions at `q = 42..46` (`postMotionRefine` steps down by `5`), 5K `33 Mbit/s`
+    `photos --prefer-sharpness` PSNR dropped **`43.11 → 39.98 dB` (`−3.13 dB`**, min SSIM
+    `0.9633 → 0.8630`) and Balanced PSNR dropped `38.95 → 37.73 dB`. Reverted completely.
+
+**1. 5K (`5120×2880`) Real-Time `pace` Throughput (`glassact-bench pace --codec gsc4 --frames 180 --pending 3 --timing`):**
+
+| Trace | Build (`uptime` load1) | Delivered fps (`submitted / 180`) | Mean frame size | Encode lat `p50 / p95 / max` (`late`) | Inter `q` `mean (min..max)` | GPU / CPU+rANS / Total |
+|---|---|---:|---:|---|---:|---:|
+| 5K `movie` (`97.7 %` chg) | `BEFORE` (`1.66`) | `22.0 fps` (`66`) | `148.7 KB/f` | `120.9 / 190.7 / 200.2 ms` (`0`) | `41.2 (37..42)` | `38.58 / 5.32 / 43.90 ms` |
+| 5K `movie` (`97.7 %` chg) | **`AFTER` (`1.55`)** | **`33.3 fps` (`100`, `1.51×`)** | **`98.2 KB/f` (`−34.0 %`)** | **`77.0 / 95.2 / 168.0 ms` (`0`, `2.00×` p95)** | **`47.5 (42..48)`** | **`25.55 / 3.72 / 29.27 ms`** |
+| 5K `video` (`--skip 220`, `100 %` chg) | `BEFORE` (`2.10`) | `26.7 fps` (`80`) | `226.7 KB/f` | `83.9 / 117.7 / 455.1 ms` (`45`) | `41.7 (20..42)` | `28.33 / 4.19 / 32.52 ms` |
+| 5K `video` (`--skip 220`, `100 %` chg) | **`AFTER` (`1.44`)** | **`31.7 fps` (`95`, `+18.7 %`)** | **`161.4 KB/f` (`−28.8 %`)** | **`71.3 / 87.2 / 318.3 ms` (`0`)** | **`47.7 (35..48)`** | **`26.23 / 2.81 / 29.03 ms`** |
+| 5K `photos` (`66.0 %` chg) | `BEFORE` (`2.05`) | `54.0 fps` (`162`) | `83.8 KB/f` | `20.2 / 60.0 / 214.7 ms` (`0`) | `25.5 (8..42)` | `12.94 / 2.23 / 15.17 ms` |
+| 5K `photos` (`66.0 %` chg) | **`AFTER` (`1.36`)** | **`51.0 fps` (`153`)** | **`62.7 KB/f` (`−25.2 %`)** | **`17.9 / 91.8 / 321.4 ms` (`0`, `−11 %` p50)** | **`34.5 (8..46)`** | **`11.41 / 2.23 / 13.65 ms`** |
+| 5K `scroll-win` (`7.0 %` chg) | `BEFORE` (`2.59`) | `56.7 fps` (`170`) | `21.7 KB/f` | `9.9 / 37.0 / 151.4 ms` (`0`) | `8.1 (8..23)` | `7.37 / 1.57 / 8.93 ms` |
+| 5K `scroll-win` (`7.0 %` chg) | **`AFTER` (`2.54`)** | **`56.3 fps` (`169`)** | **`21.8 KB/f`** | **`10.1 / 54.3 / 153.7 ms` (`0`)** | **`10.3 (8..24)`** | **`7.39 / 1.80 / 9.20 ms`** |
+| 5K `typing-cc` (`0.0 %` chg) | `BEFORE` (`2.69`) | `57.7 fps` (`173`) | `11.1 KB/f` | `6.8 / 15.5 / 152.0 ms` (`0`) | `8.0 (8..8)` | `4.13 / 1.74 / 5.86 ms` |
+| 5K `typing-cc` (`0.0 %` chg) | **`AFTER` (`2.47`)** | **`57.3 fps` (`172`)** | **`11.1 KB/f`** | **`6.9 / 14.0 / 165.7 ms` (`0`)** | **`8.0 (8..8)`** | **`4.14 / 1.69 / 5.83 ms`** |
+
+**2. 5K (`5120×2880`) Full-Loop `replay --mode loop --video gsc4 --golden` Matrix (all settled `true`, canvas `byte-identical: true`):**
+
+| Scenario | Build (`load1`) | Video applied (`skips b/p`) | Video B (`rate`) | `q` `p10 / p50 / p90` | Enc `p50 / p95` (`ms/f`) | g2g `p50 / p95` (`queue p95`) | PSNR / SSIM (min) |
+|---|---|---|---:|---|---:|---:|---|
+| `33 Mbit/s` `photos` (`300 f`, `15–16 ms`, Balanced) | `BEFORE` | `264` (`11 / 8`) | `22.01 MB` (`13.29 Mbit/s`) | `8 / 21 / 42` | `16.5 / 40.6 ms` (`19.34`) | `26 / 244 ms` (`304 ms`) | `40.21 dB / 0.9701` (`0.8577`) |
+| `33 Mbit/s` `photos` (`300 f`, `15–16 ms`, Balanced) | **`AFTER`** | **`276` (`3 / 6`, `+12 f`)** | **`16.92 MB` (`10.14 Mbit/s`, `−23.1 %`)** | **`24 / 33 / 48`** | **`14.4 / 31.9 ms` (`16.76`)** | **`21 / 68 ms` (`3.59×` p95, `346 ms`)** | **`39.25 dB / 0.9692` (`0.8836`)** |
+| `33 Mbit/s` `photos --prefer-sharpness` (`300 f`) | `BEFORE` | `254` (`15 / 14`) | `21.37 MB` (`13.00 Mbit/s`) | `8 / 28 / 42` | `16.7 / 40.3 ms` (`19.35`) | `26 / 385 ms` (`439 ms`) | `41.78 dB / 0.9826` (`0.9633`) |
+| `33 Mbit/s` `photos --prefer-sharpness` (`300 f`) | **`AFTER`** | **`281` (`2 / 3`, `+27 f`, `5.8×` fewer)** | **`21.91 MB` (`13.15 Mbit/s`)** | **`24 / 24 / 42`** | **`15.2 / 38.9 ms` (`18.09`)** | **`24 / 231 ms` (`−40.0 %`, `388 ms`)** | **`42.82 dB / 0.9854` (`+1.04 dB`, `0.9633`)** |
+| `33 Mbit/s` `movie` (`180 f`, `15–16 ms`) | `BEFORE` | `181` (`0 / 0`) | `20.26 MB` (`22.46 Mbit/s`, `135 %`) | `40 / 42 / 42` | `31.8 / 41.2 ms` (`32.47`) | `45 / 50 ms` (`72 ms`) | `40.21 dB / 0.9607` (`0.9477`) |
+| `33 Mbit/s` `movie` (`180 f`, `15–16 ms`) | **`AFTER`** | **`181` (`0 / 0`)** | **`14.56 MB` (`16.20 Mbit/s`, `98 %`, `−28.1 %`)** | **`48 / 48 / 48`** | **`27.4 / 29.8 ms` (`26.77`, dec `17.76`)** | **`37 / 41 ms` (`67 ms`)** | **`38.34 dB / 0.9399` (`0.9263`)** |
+| `33 Mbit/s` `video` (`400 f`, `15–16 ms`) | `BEFORE` | `265` (`16 / 259`) | `15.01 MB` (`17.08 Mbit/s`) | `17 / 42 / 42` | `23.8 / 48.2 ms` (`20.35`) | `33 / 546 ms` (`499 ms`) | `31.63 dB / 0.8671` (`0.6280`) |
+| `33 Mbit/s` `video` (`400 f`, `15–16 ms`) | **`AFTER` (`2.16`)** | **`250` (`0 / 134`, `0` b-skips, `−48 %` p-skips)** | **`14.03 MB` (`16.31 Mbit/s`, end `vrate 22.50M`)** | **`8 / 48 / 48`** | **`25.4 / 36.3 ms` (`22.20`)** | **`45 / 377 ms` (`−31 %`, `251 ms` `1.99×`)** | **`30.40 dB / 0.8428` (`0.5787`)** |
+| `33 Mbit/s` `typing-cc` (`266 f`, `15–16 ms`) | `BEFORE` / **`AFTER` (`1.91`)** | **`17` (`0 / 0`, bit-exact)** | **`247.5 KB` (`0.99 Mbit/s`)** | **`8 / 8 / 8`** | **`3.1 / 128.2 ms` (`10.52`)** | **`16 / 75 ms` (`9 ms`)** | **`37.87 dB / 0.9586` (`0.9585`)** |
+| `30 Mbit/s` `scroll-win --fault-dissolve 150` (`300 f`) | `BEFORE` (`1.69`) | `269` (`0 / 0`) | `8.93 MB` (`4.56 Mbit/s`) | `8 / 8 / 31` | `10.4 / 29.2 ms` (`14.27`) | `18 / 132 ms` (`87 ms`) | `50.55 dB / 0.9938` (`0.9752`) |
+| `30 Mbit/s` `scroll-win --fault-dissolve 150` (`300 f`) | **`AFTER` (`1.78`)** | **`269` (`0 / 0`)** | **`8.87 MB` (`4.53 Mbit/s`)** | **`8 / 8 / 31`** | **`10.5 / 28.0 ms` (`14.36`)** | **`18 / 136 ms` (`87 ms`)** | **`50.46 dB / 0.9938` (`0.9752`)** |
+| `200 Mbit/s` LAN `photos` (`180 f`, `1–2 ms`) | `BEFORE` (`4.47`) | `168` (`0 / 0`) | `12.99 MB` (`13.53 Mbit/s`) | `8 / 12 / 42` | `18.0 / 36.6 ms` (`19.60`) | `3 / 17 ms` (`1 ms`) | `43.12 dB / 0.9845` (`0.9536`) |
+| `200 Mbit/s` LAN `photos` (`180 f`, `1–2 ms`) | **`AFTER` (`3.63`)** | **`168` (`1 / 0`)** | **`8.76 MB` (`9.24 Mbit/s`, `−32.6 %`)** | **`24 / 24 / 46`** | **`14.2 / 27.0 ms` (`16.24`, `−17.1 %`)** | **`2 / 9 ms` (`0 ms`)** | **`40.67 dB / 0.9769` (`0.9466`)** |
+| `200 Mbit/s` LAN `movie` (`180 f`, `1–2 ms`) | `BEFORE` | `181` (`0 / 0`) | `20.43 MB` (`22.46 Mbit/s`) | `40 / 42 / 42` | `33.1 / — ms` (dec `21.41`) | `6 / 7 ms` (`2 ms`) | `40.21 dB / 0.9607` (`0.9477`) |
+| `200 Mbit/s` LAN `movie` (`180 f`, `1–2 ms`) | **`AFTER` (`3.88`)** | **`181` (`0 / 0`)** | **`14.74 MB` (`16.20 Mbit/s`, `−27.9 %`)** | **`48 / 48 / 48`** | **`27.4 / 29.8 ms` (`26.71`, dec `17.80`)** | **`5 / 6 ms` (`0 ms`)** | **`38.34 dB / 0.9399` (`0.9263`)** |
+| `14 Mbit/s` WAN `photos` (`180 f`, `30–40 ms`) | **`AFTER` (`3.09`)** | **`165` (`1 / 3`, `startupCap 14.3M`)** | **`8.74 MB` (`8.91 Mbit/s`, `95 %`)** | **`24 / 30 / 46`** | **`13.6 / 26.9 ms` (`15.72`)** | **`48 / 189 ms` (vs `222 ms` before)** | **`39.42 dB / 0.9745` (`+0.67 dB`, `0.9466`)** |
+| `6 Mbit/s` WAN `photos` (`180 f`, `30–40 ms`) | **`AFTER` (`2.85`)** | **`160` (`1 / 8`, vs `158` before)** | **`6.99 MB` (`7.13 Mbit/s`)** | **`25 / 46 / 48`** | **`11.9 / 23.9 ms` (`13.90`, vs `19.0` p50)** | **`59 / 277 ms` (vs `355 ms` before)** | **`36.05 dB / 0.9571` (`0.9456`)** |
+| `2 Mbit/s` thin `photos` (`300 f`, `30–40 ms`) | **`AFTER` (`2.29`)** | **`102` (`32 / 148`, byte-exact)** | **`2.76 MB` / `320.4 KB` sync** | **`48 / 48 / 52`** | **`12.7 / 54.1 ms` (`16.74`)** | **`124 / 697 ms` (`419 ms`)** | **`33.91 dB / 0.9331` (`0.8171`)** |
+| `2 Mbit/s` thin `scroll-win` (`300 f`, `30–40 ms`) | **`AFTER` (`1.99`)** | **`164` (`32 / 59`, byte-exact)** | **`1.95 MB` / `562.5 KB` sync** | **`8 / 48 / 48`** | **`8.2 / 18.4 ms` (`10.26`)** | **`52 / 673 ms` (`497 ms`)** | **`36.56 dB / 0.9604` (`0.9517`)** |
 
 ### GSC4 immediate selection, thin-link 4:2:0 and LF chroma clamps, compact sync recovery, and 5K film-grain fast tier (2026-12-18)
 

@@ -153,6 +153,7 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
     public static let chromaLfCapBps = 1_500_000
     public static let keyBoostDisableCapBps = 10_000_000
     public static let startupKeyMaxQ = 46
+    public static let startupInterMaxQ = 46
     public static let thinLinkKeyMaxQ = 48
     public static let sub1p5MbitKeyMaxQ = 52
     public static let provenThinMaxQ = 48
@@ -164,12 +165,50 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
     public static let lowLinkCapBps = 3_500_000
     public static let highLinkCapBps = 10_000_000
     /// Maximum base bitrate for 4:4:4 `GSC4` regions (`36 Mbps`, yielding `25.2 Mbps` aimed at
-    /// `highLinkTargetPercent = 70%` on uncapped LAN or `>= 36 Mbps` `vcap`, while matching
-    /// `AV1Rate.baseBitrate` at `<= 1.67 Mpx` and under any `vcap <= 20 Mbps`).
+    /// `highLinkTargetPercent = 70%` for keyframes, UI/text, and discrete transitions on uncapped
+    /// LAN or `>= 36 Mbps` `vcap`, while matching `AV1Rate.baseBitrate` at `<= 1.67 Mpx`).
     public static let maxBaseBitrate = 36_000_000
+
+    /// Time-decay window (`350 ms`) and full-screen-equivalent churn thresholds for continuous
+    /// dense motion (`motionChurnScreens`), keeping 24–60 fps video detected across interleaved
+    /// 60 Hz 1-tile UI/caret ticks while letting 1–2 frame discrete switches decay quickly.
+    public static let continuousMotionWindowUS: Double = 350_000
+    public static let continuousMotionChurnThreshold = 2.5
+    public static let highChurnMotionThreshold = 3.0
+    public static let denseMotionMinFraction = 0.20
+    /// Perceptual quantizer floors on dense inter frames (`!forceKey && !isRefinePass` when
+    /// `minQ == nil`): `24` (`referenceQ`, `q_px = 7.25`) on `>= 50%`-screen changes and sustained
+    /// continuous motion in Balanced mode (`22`, `q_px = 6.25`, on `20%..<50%` continuous motion
+    /// under Prefer Sharpness), preserving `minQ = 8` on sparse UI/caret ticks and `180 ms`
+    /// post-motion settle refine passes.
+    public static let continuousMotionMinQ = 24
+    public static let sharpContinuousMotionMinQ = 22
+    /// `qstep`-aligned high-churn continuous-motion quantizer ceilings (`q = 46`, `qstep = 198`,
+    /// matching AV1's `QP 34` `q_px = 48.1`; `q = 48` when bucket-pressured; `q = 38`,
+    /// `qstep = 99`, matching AV1's `QP 28` `q_px = 25.6` on Prefer Sharpness high-churn motion).
+    public static let continuousMotionMaxQ = 46
+    public static let pressuredContinuousMotionMaxQ = 48
+    public static let sharpContinuousMotionMaxQ = 38
+    /// Resolution-scaled base bitrate ceiling during sustained continuous dense motion
+    /// (`6 Mbps + 1 bps/px` up to `20 Mbps` -> `14.0 Mbps` aimed at 5K and `9.5 Mbps` aimed at
+    /// `3528×2142` in Balanced; `1.20×` up to `24 Mbps` -> `16.8 Mbps` at 5K and `11.4 Mbps` at
+    /// `3528×2142` under Prefer Sharpness).
+    public static let continuousMotionMaxBaseBitrate = 20_000_000
+    public static let sharpContinuousMotionMaxBaseBitrate = 24_000_000
 
     public static func baseBitrate(width: Int, height: Int) -> Int {
         min(maxBaseBitrate, max(2_000_000, width * height * 12))
+    }
+
+    public static func continuousMotionBaseBitrate(width: Int, height: Int, preferSharpness: Bool = false) -> Int {
+        let fullBase = baseBitrate(width: width, height: height)
+        let pixels = max(0, width) * max(0, height)
+        let raw = 6_000_000 + pixels
+        if preferSharpness {
+            let scaled = Int(Int64(raw) * 24 / 20)
+            return min(fullBase, min(sharpContinuousMotionMaxBaseBitrate, max(2_000_000, scaled)))
+        }
+        return min(fullBase, min(continuousMotionMaxBaseBitrate, max(2_000_000, raw)))
     }
 
     /// Optional explicit quantizer ceiling (`1...63`); `nil` maps `maxFrameQP` via `AV1Rate.quantizer`.
@@ -224,6 +263,10 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
     // Shared between `callbackQueue` and `workerQueue` under `rateLock`:
     private let rateLock = NSLock()
     private var rate = GSCRateController(bitsPerSecond: 8_000_000)
+    private var steadyAimedBitrate = 8_000_000
+    private var motionAimedBitrate = 8_000_000
+    private var motionChurnScreens = 0.0
+    private var motionLastTimeUS: UInt64 = 0
     private var configSent = false
     private var lastEstimatedCoded64 = 1
     private var unrefinedMotionCoded64 = 0
@@ -302,16 +345,17 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
         refreshSyncPending = false
 
         baseBitrate = Self.baseBitrate(width: width, height: height)
-        applyRate()
-        let defaultEst = max(1, sbCount / 4)
         rateLock.withLock {
             rate.restart()
+            motionChurnScreens = 0
+            motionLastTimeUS = 0
             configSent = false
-            lastEstimatedCoded64 = defaultEst
+            lastEstimatedCoded64 = max(1, sbCount / 4)
             unrefinedMotionCoded64 = 0
             lastHighQ = 0
             lastHighQTimeUS = 0
         }
+        applyRate()
         pendingPostMotionRefine.store(false, ordering: .relaxed)
         return true
     }
@@ -422,6 +466,7 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
                         let coded64: Int
                         let hasMap: Bool
                         var refine = false
+                        var minQOverride: Int?
                         var maxQOverride: Int?
                         if forceKey {
                             coded64 = sbTotal64
@@ -444,6 +489,42 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
                             coded64 = self.lastEstimatedCoded64
                             hasMap = false
                         }
+
+                        let changedFrac = sbTotal64 > 0 ? Double(coded64) / Double(sbTotal64) : 0
+                        if refine {
+                            self.motionChurnScreens = 0
+                            self.motionLastTimeUS = max(self.motionLastTimeUS, timeUS)
+                        } else if !forceKey {
+                            let dtMotionUS: UInt64 = self.motionLastTimeUS > 0 && timeUS > self.motionLastTimeUS
+                                ? min(2_000_000, timeUS - self.motionLastTimeUS)
+                                : 16_667
+                            self.motionLastTimeUS = max(self.motionLastTimeUS, timeUS)
+                            let decay = exp(-Double(dtMotionUS) / Self.continuousMotionWindowUS)
+                            self.motionChurnScreens = self.motionChurnScreens * decay + changedFrac
+                        } else if self.motionLastTimeUS > 0 && timeUS > self.motionLastTimeUS {
+                            let dtMotionUS = min(2_000_000, timeUS - self.motionLastTimeUS)
+                            self.motionLastTimeUS = timeUS
+                            self.motionChurnScreens *= exp(-Double(dtMotionUS) / Self.continuousMotionWindowUS)
+                        } else {
+                            self.motionLastTimeUS = max(self.motionLastTimeUS, timeUS)
+                        }
+
+                        let inContinuousMotion = self.motionChurnScreens >= Self.continuousMotionChurnThreshold
+                        let fullFrameJump = changedFrac >= 0.50
+                        self.rate.bitsPerSecond = (!forceKey && !refine && (inContinuousMotion || fullFrameJump))
+                            ? self.motionAimedBitrate
+                            : self.steadyAimedBitrate
+
+                        if !forceKey && !refine && self.minQ == nil {
+                            if fullFrameJump {
+                                minQOverride = Self.continuousMotionMinQ
+                            } else if inContinuousMotion && changedFrac >= Self.denseMotionMinFraction {
+                                minQOverride = sharpLocked
+                                    ? Self.sharpContinuousMotionMinQ
+                                    : Self.continuousMotionMinQ
+                            }
+                        }
+
                         let liveCap = self.rate.linkBitsPerSecond
                         let savedMaxQ = self.rate.maxQ
                         let taperRefresh = refreshingSync && self.keyLinkUS == nil && self.keyBudgetUS == nil
@@ -465,17 +546,35 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
                                 }
                             }
                             if let kb = oneShotMaxKeyBits { self.rate.maxKeyTargetBits = kb }
+                        } else if !refine && self.quantizerCeiling == nil && !self.smoothMotion {
+                            let bucketCapBits = Double(max(1, self.rate.bitsPerSecond)) * Double(self.rate.bufferUS) / 1e6
+                            let bucketPressured = self.rate.debtBits * 2 >= bucketCapBits
+                            let highChurn = self.motionChurnScreens >= Self.highChurnMotionThreshold && changedFrac >= 0.50
+                            if !sharpLocked {
+                                if let cap = liveCap, cap < Self.chroma420CapBps {
+                                    self.rate.maxQ = max(self.rate.maxQ, Self.startupInterMaxQ)
+                                }
+                                if highChurn {
+                                    let motionCeiling = bucketPressured
+                                        ? Self.pressuredContinuousMotionMaxQ
+                                        : Self.continuousMotionMaxQ
+                                    self.rate.maxQ = max(self.rate.maxQ, motionCeiling)
+                                }
+                            } else if changedFrac >= 0.50 {
+                                self.rate.maxQ = max(self.rate.maxQ, Self.sharpContinuousMotionMaxQ)
+                            }
                         }
                         let q = self.rate.decide(
                             key: forceKey,
                             coded: coded64,
                             timeUS: timeUS,
                             complexity: complexity,
+                            minQOverride: minQOverride,
                             maxQOverride: maxQOverride,
                             refresh: taperRefresh
                         )
+                        self.rate.maxQ = savedMaxQ
                         if forceKey {
-                            self.rate.maxQ = savedMaxQ
                             self.rate.maxKeyTargetBits = nil
                         }
                         let liveCompactThin = !sharpLocked && (liveCap.map { $0 <= Self.compactSyncCapBps } ?? false)
@@ -551,6 +650,10 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
 
             let config: [UInt8]? = self.rateLock.withLock {
                 if !isKey {
+                    if !hadChangedMap && !isRefinePass && sbTotal64 > 0 {
+                        let deltaFrac = Double(actualCoded64 - self.lastEstimatedCoded64) / Double(sbTotal64)
+                        self.motionChurnScreens = max(0, self.motionChurnScreens + deltaFrac)
+                    }
                     self.lastEstimatedCoded64 = actualCoded64
                 }
                 if self.fixedQ == nil {
@@ -690,10 +793,20 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
     }
 
     private func applyRate() {
-        let bits = aimedBitrate
+        let steadyBits = aimedBitrate
         let cap = bitrateCap
         let baseCeiling = maxQ
         let sharpLocked = preferSharpness || maxFrameQP < VTHEVCRegionEncoder.defaultMaxFrameQP
+        let motionBits: Int
+        if targetPercent != nil || smoothMotion || width <= 0 || height <= 0 {
+            motionBits = steadyBits
+        } else {
+            let mBase = Self.continuousMotionBaseBitrate(width: width, height: height, preferSharpness: sharpLocked)
+            motionBits = min(
+                steadyBits,
+                AV1Rate.target(base: mBase, level: qualityLevel, cap: cap) * effectiveTargetPercent / 100
+            )
+        }
         let compactThin = !sharpLocked && (compactSyncRecovery || (cap.map { $0 <= Self.compactSyncCapBps } ?? false))
         let ultraThin = !sharpLocked && (compactSyncRecovery || (cap.map { $0 <= Self.ultraThinCapBps } ?? false))
         let ceiling: Int
@@ -717,12 +830,14 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
         let effectiveKeyL = keyLinkUS ?? (ultraThin ? Self.ultraThinKeyLinkUS : GSCRateController.defaultKeyLinkUS)
         let useComp = useKeyComplexity
         rateLock.withLock {
-            rate.bitsPerSecond = bits
+            steadyAimedBitrate = steadyBits
+            motionAimedBitrate = motionBits
+            rate.bitsPerSecond = motionChurnScreens >= Self.continuousMotionChurnThreshold ? motionBits : steadyBits
             rate.linkBitsPerSecond = cap
             rate.maxQ = ceiling
             rate.keyLinkUS = effectiveKeyL
             rate.keyBudgetUS = keyB ?? GSCRateController.defaultKeyBudgetUS
-            if let floor { rate.minQ = floor }
+            rate.minQ = floor ?? 8
             rate.useKeyComplexity = useComp
         }
     }

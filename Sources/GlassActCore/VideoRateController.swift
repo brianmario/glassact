@@ -276,23 +276,6 @@ public struct VideoRateController: Sendable {
                 grewSinceBackoff = true
             }
         }
-        // What the viewer has actually received bounds every reading taken
-        // here: on a deep buffer, bytes leave the host faster than the link
-        // carries them.
-        if rate > 0, linkCapacity > 0 { rate = min(rate, Int(Double(linkCapacity) * Self.linkHeadroom)) }
-        if rate == 0, linkCapacity > 0 {
-            // The startup ramp too: on clean readings it grows to uncapped,
-            // past a link that has shown its size.
-            startupCap = min(startupCap ?? Int.max, Int(Double(linkCapacity * 8) * Self.linkHeadroom))
-        }
-        if rate > 0 { rate = min(maxRateBytesPerSecond, max(minRateBytesPerSecond, rate)) }
-        // Recovery mode: entered by a cut deep below the pushback rate (a
-        // hiccup), left once most of the way back.
-        pushbackRate *= Self.pushbackDecayPerWindow
-        if rate > 0 && pushbackRate > 0 {
-            if Double(rate) < pushbackRate * Self.recoveryEnter && rate < old { recovering = true }
-            if Double(rate) >= pushbackRate * Self.recoveryExit { recovering = false }
-        }
         if rate == 0 {
             lastSentRate = sample
             // Startup ramp: a clean path carrying at least half the cap.
@@ -303,6 +286,26 @@ public struct VideoRateController: Sendable {
                 let next = Int(Double(cap) * Self.startupProbeFactor)
                 startupCap = next >= maxRateBytesPerSecond * 8 ? nil : next
             }
+        }
+        // What the viewer has actually received bounds every reading taken
+        // here: on a deep buffer, bytes leave the host faster than the link
+        // carries them. Applied after the startup ramp so clean windows never
+        // probe 1.25× past a proven `LinkEstimate` or clear `startupCap` to nil.
+        if rate > 0, linkCapacity > 0 { rate = min(rate, Int(Double(linkCapacity) * Self.linkHeadroom)) }
+        if rate == 0, linkCapacity > 0 {
+            let capFromLink = max(minRateBytesPerSecond * 8,
+                                  Int(Double(linkCapacity * 8) * Self.linkHeadroom))
+            if capFromLink < maxRateBytesPerSecond * 8 {
+                startupCap = min(startupCap ?? Int.max, capFromLink)
+            }
+        }
+        if rate > 0 { rate = min(maxRateBytesPerSecond, max(minRateBytesPerSecond, rate)) }
+        // Recovery mode: entered by a cut deep below the pushback rate (a
+        // hiccup), left once most of the way back.
+        pushbackRate *= Self.pushbackDecayPerWindow
+        if rate > 0 && pushbackRate > 0 {
+            if Double(rate) < pushbackRate * Self.recoveryEnter && rate < old { recovering = true }
+            if Double(rate) >= pushbackRate * Self.recoveryExit { recovering = false }
         }
         startWindow(nowUS, backlogBytes)
         return rate != old || (rate == 0 && startupCap != oldStartup)

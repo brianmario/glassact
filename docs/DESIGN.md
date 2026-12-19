@@ -1103,12 +1103,24 @@ first negotiated codec whose encoder starts; START carries its id.
   in O(1) via `GSCRegionEncoder.preparationFailed` if compilation ever fails) and
   `recommendedMaxWorkingSetSize` DPB safety gating with `GSCRateController`
   (`q ∈ 1...63`, `referenceQ = 24`, `maxBaseBitrate = 36 Mbit/s` under a
-  `40 Mbit/s` single-region `VideoRateController.gsc4MaxRate` ceiling, per-64×64
+  `40 Mbit/s` single-region `VideoRateController.gsc4MaxRate` ceiling for
+  keyframes, UI/text, and discrete transitions, paired with a `350 ms`
+  time-decaying continuous-motion churn tracker `motionChurnScreens` that holds
+  detection across interleaved 60 Hz 1-tile UI/caret ticks and switches
+  sustained dense motion / `≥ 50 %`-screen jumps onto a resolution-scaled
+  `continuousMotionBaseBitrate` (`6 Mbit/s + 1 bps/px` up to `20 Mbit/s`
+  Balanced / `1.20×` up to `24 Mbit/s` Prefer Sharpness) and a perceptual
+  inter quantizer floor (`continuousMotionMinQ = 24` Balanced,
+  `sharpContinuousMotionMinQ = 22` on `20 %..< 50 %` Prefer Sharpness motion,
+  preserving `minQ = 8` and dense-frame `lastInterQ` hysteresis across sparse
+  `coded ≤ 4` UI/caret ticks and `180 ms` settle refinement passes), per-64×64
   coded-superblock exponential model, `interLinkUS = 85 ms` thin-link burst clamp,
   tapered `highRateKeyLinkUS = 350 ms` above `6.0 Mbit` and voluntary mid-session
   `refreshDue` `refreshKeyLinkUS = 350 ms` / `refreshKeyBudgetUS = 875 ms` via
-  `noteRefreshSync()`, `qstep`-aligned thin-link ceilings (`q = 48` below
-  `2.9 Mbit/s`, `q = 52` below `1.5 Mbit/s`, `q = 55` below `350 kbps`) with
+  `noteRefreshSync()`, `qstep`-aligned high-churn, startup, and thin-link
+  ceilings (`q = 38` on `≥ 50 %` Prefer Sharpness motion, `q = 46` on `< 6 Mbit/s`
+  caps and high-churn Balanced motion or `q = 48` when bucket-pressured, `q = 48`
+  below `2.9 Mbit/s`, `q = 52` below `1.5 Mbit/s`, `q = 55` below `350 kbps`) with
   `< 10 Mbit/s` keyframe boost suppression, `< 240 kbps` / Rung 1
   `setCompactSyncRecovery(true)` `EF_COMPACT_SYNC` keyframes (`q = 63`,
   `compactRecoveryMaxSyncBytes = 20 KB`), zero-alloc `YCoCg-R` keyframe
@@ -1779,8 +1791,10 @@ ACK-bitmap loss:
   is floored by the last ~10 s delivered throughput (matching the resolution
   rung), so a stale or momentary low queued sample never pins video below
   recent proven delivery. The video rate and the startup cap stay ≤ 0.9 ×
-  capacity. With no queued span, or no reports (an older viewer), there's
-  no ceiling.
+  capacity (clamped after each clean startup-ramp probe so `startupCap` never
+  probes `1.25×` past `0.9 × capacity` or clears to `nil` while
+  `0.9 × capacity < maxRateBytesPerSecond × 8`). With no queued span, or no
+  reports (an older viewer), there's no ceiling.
 
 **Resolution rung:** `onScalePressureConstrained` asks the app to halve the
 capture (`ScalePressure`) after any of:
