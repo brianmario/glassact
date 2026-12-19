@@ -197,17 +197,17 @@ public enum NetworkEndpoints {
 
     /// Interface names excluded from physical LAN discovery/binding: tunnels (`utun*`,
     /// `ipsec*`, `ppp*`, `gif*`, `stf*`), Apple peer-to-peer / internal links (`awdl*`,
-    /// `llw*`, `anpi*`, `ap*`), and hypervisor virtual bridges (`vmenet*`, `bridge100`).
+    /// `llw*`, `anpi*`, `anri*`, `nan*`, `ap*`), and hypervisor virtual bridges (`vmenet*`, `bridge100`).
     public static func isPhysicalLANInterfaceName(_ name: String) -> Bool {
         let n = name.lowercased()
         let excludedPrefixes = [
             "lo", "utun", "tun", "tap", "ipsec", "ppp", "gif", "stf",
-            "awdl", "llw", "anpi", "ap", "vmenet", "vmnet", "pktap", "ipddp", "feth",
+            "awdl", "llw", "anpi", "anri", "nan", "ap", "vmenet", "vmnet", "pktap", "ipddp", "feth",
         ]
         for p in excludedPrefixes where n.hasPrefix(p) {
             return false
         }
-        if n == "bridge100" || n == "bridge0" && false {
+        if n == "bridge100" {
             return false
         }
         if n.hasPrefix("bridge") && n != "bridge0" {
@@ -219,6 +219,30 @@ public enum NetworkEndpoints {
     public static func isTunnelInterfaceName(_ name: String) -> Bool {
         let n = name.lowercased()
         return n.hasPrefix("utun") || n.hasPrefix("tun") || n.hasPrefix("wg") || n.hasPrefix("tailscale")
+    }
+
+    /// Resolves a kernel interface index (`1..N`) to its BSD interface name (`"en0"`, `"utun4"`, etc.).
+    public static func interfaceName(forIndex index: UInt32) -> String? {
+        guard index > 0 else { return nil }
+        var buf = [CChar](repeating: 0, count: Int(IF_NAMESIZE) + 1)
+        guard if_indextoname(index, &buf) != nil else { return nil }
+        let name = String(decoding: buf.prefix(while: { $0 != 0 }).map { UInt8(bitPattern: $0) }, as: UTF8.self)
+        return name.isEmpty ? nil : name
+    }
+
+    public static func isPhysicalLANInterfaceIndex(_ index: UInt32) -> Bool {
+        guard let name = interfaceName(forIndex: index) else { return false }
+        return isPhysicalLANInterfaceName(name)
+    }
+
+    public static func isLoopbackInterfaceIndex(_ index: UInt32) -> Bool {
+        guard let name = interfaceName(forIndex: index) else { return false }
+        return name.lowercased().hasPrefix("lo")
+    }
+
+    public static func isTunnelInterfaceIndex(_ index: UInt32) -> Bool {
+        guard let name = interfaceName(forIndex: index) else { return false }
+        return isTunnelInterfaceName(name)
     }
 
     // MARK: - Live System Enumeration (`getifaddrs`)
@@ -360,10 +384,94 @@ public enum NetworkEndpoints {
         }
 
         // Hostname (e.g. `studio.local`): bind to the primary IPv4-capable physical NIC if present.
+        // Post-resolution `reconcileBoundInterfaceIndex` adapts to the actual resolved IPv4 subnet
+        // or scoped link-local IPv6 `sin6_scope_id` on multi-NIC devices.
         if targetHost.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: ".")).hasSuffix(".local") {
             return (physicalInterfaces.first(where: { !$0.ipv4Addresses.isEmpty }) ?? physicalInterfaces.first)?.index ?? 0
         }
         return 0
+    }
+
+    /// Reconciles a pre-DNS `requested` physical interface index (`IP_BOUND_IF` / `IPV6_BOUND_IF`)
+    /// against the actual resolved `AF_INET` or `AF_INET6` socket address:
+    /// - Scoped link-local IPv6 (`ipv6ScopeID != 0`, e.g. mDNS `.local` `fe80::%en1`) must never
+    ///   bind `IPV6_BOUND_IF` to a different interface index (`EHOSTUNREACH` on `send()`); clamps
+    ///   to `ipv6ScopeID` when it is a physical LAN NIC (or matching loopback).
+    /// - Resolved `AF_INET` LAN addresses re-match `physicalInterfaces` by L2 subnet so a `.local`
+    ///   hostname resolving onto a secondary physical NIC (`en1`) switches cleanly from `en0`.
+    /// - Returns `nil` only when `requested > 0`, `!allowUnboundFallback` (strict physical-LAN
+    ///   probe / cutover), and the resolved address cannot bind to a valid physical LAN NIC.
+    public static func reconcileBoundInterfaceIndex(
+        family: Int32,
+        ipv4HostOrder: UInt32?,
+        ipv6Bytes: IPv6Bytes?,
+        ipv6ScopeID: UInt32 = 0,
+        requested: UInt32,
+        allowUnboundFallback: Bool,
+        physicalInterfaces: [PhysicalLANInterface] = activePhysicalLANInterfaces(),
+        isPhysicalIndex: (UInt32) -> Bool = isPhysicalLANInterfaceIndex,
+        isLoopbackIndex: (UInt32) -> Bool = isLoopbackInterfaceIndex
+    ) -> UInt32? {
+        guard requested > 0 else { return 0 }
+
+        if family == AF_INET6 {
+            if ipv6ScopeID != 0 {
+                if ipv6ScopeID == requested {
+                    return ipv6ScopeID
+                }
+                if physicalInterfaces.contains(where: { $0.index == ipv6ScopeID }) || isPhysicalIndex(ipv6ScopeID) {
+                    return ipv6ScopeID
+                }
+                if isLoopbackIndex(ipv6ScopeID) {
+                    return isLoopbackIndex(requested) ? ipv6ScopeID : (allowUnboundFallback ? 0 : nil)
+                }
+                return allowUnboundFallback ? 0 : nil
+            }
+            guard let v6 = ipv6Bytes else { return allowUnboundFallback ? 0 : nil }
+            if !isDialableLANIPv6(v6) {
+                if isLoopbackIndex(requested) { return requested }
+                return allowUnboundFallback ? 0 : nil
+            }
+            if physicalInterfaces.contains(where: { $0.index == requested && $0.hasIPv6 }) {
+                return requested
+            }
+            if let firstV6 = physicalInterfaces.first(where: \.hasIPv6) {
+                return firstV6.index
+            }
+            if isPhysicalIndex(requested) {
+                return requested
+            }
+            return allowUnboundFallback ? 0 : nil
+        }
+
+        if family == AF_INET {
+            guard let v4 = ipv4HostOrder else { return allowUnboundFallback ? 0 : nil }
+            if !isDialableLANIPv4(v4) {
+                if isLoopbackIndex(requested) { return requested }
+                return allowUnboundFallback ? 0 : nil
+            }
+            if let reqNIC = physicalInterfaces.first(where: { $0.index == requested }),
+               reqNIC.ipv4Addresses.contains(where: { $0.netmask != 0 && ($0.address & $0.netmask) == (v4 & $0.netmask) }) {
+                return requested
+            }
+            if let matchingNIC = physicalInterfaces.first(where: { nic in
+                nic.ipv4Addresses.contains(where: { $0.netmask != 0 && ($0.address & $0.netmask) == (v4 & $0.netmask) })
+            }) {
+                return matchingNIC.index
+            }
+            if physicalInterfaces.contains(where: { $0.index == requested && !$0.ipv4Addresses.isEmpty }) {
+                return requested
+            }
+            if let firstV4 = physicalInterfaces.first(where: { !$0.ipv4Addresses.isEmpty }) {
+                return firstV4.index
+            }
+            if isLoopbackIndex(requested) || isPhysicalIndex(requested) {
+                return requested
+            }
+            return allowUnboundFallback ? 0 : nil
+        }
+
+        return allowUnboundFallback ? 0 : requested
     }
 
     /// Builds the Host's deterministic, bounded `HOST_ENDPOINTS` (`0x25`) advertisement list

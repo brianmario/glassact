@@ -352,7 +352,12 @@ public enum SignInClient {
                 queue.asyncAfter(deadline: .now() + timeout) { [self] in
                     finish(nil, "timed out")
                 }
-                UDPAddress.resolve(host: host, port: port, queue: queue) { [self] address in
+                UDPAddress.resolve(
+                    host: host,
+                    port: port,
+                    boundInterfaceIndex: boundInterfaceIndex,
+                    queue: queue
+                ) { [self] address in
                     guard !finished else { return }
                     guard let address else {
                         finish(nil, "failed to resolve \(host):\(port)")

@@ -2450,7 +2450,14 @@ All connections:
 - **`IP_BOUND_IF` / `IPV6_BOUND_IF` physical NIC pinning & preflight dial race
   (`HostDialPlan`):** direct-LAN probes and sockets bind to the matching physical
   NIC index so local LAN checks bypass `utun*` VPN / Tailscale subnet-router
-  default routes. When connecting or reconnecting to a pinned multi-address Host,
+  default routes. On multi-NIC devices (e.g. Ethernet `en0` + Wi-Fi `en1`),
+  `UDPAddress.resolve` prefers `getaddrinfo` records matching the requested
+  physical NIC, `UDPSocket.dial` reconciles `IP_BOUND_IF` / `IPV6_BOUND_IF`
+  against the resolved L2 IPv4 subnet or scoped link-local IPv6 `sin6_scope_id`
+  (preventing `IPV6_BOUND_IF != sin6_scope_id` `EHOSTUNREACH` failures on `.local`
+  mDNS dials), and session sockets auto-unbind if an initial transmit hits a dead
+  routed-VLAN interface (`EHOSTUNREACH` / `ENETUNREACH`). When connecting or
+  reconnecting to a pinned multi-address Host,
   direct-LAN candidates get a `150 ms` head-start ahead of Tailscale probes; across
   `ReconnectPolicy` attempts, fallback dials rotate across all known candidates, and
   `QUICServer.adoptSession` lets the *same* authenticated Viewer certificate

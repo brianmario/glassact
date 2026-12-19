@@ -127,4 +127,147 @@ struct NetworkEndpointsTests {
             WireHostEndpoint(kind: HostEndpointKind.lan, port: 4433, host: "fd12:3456:789a::12"),
         ])
     }
+
+    @Test func reconcilesMultiNICScopedIPv6AndSubnetMismatches() {
+        #expect(!NetworkEndpoints.isPhysicalLANInterfaceName("anri0"))
+        #expect(!NetworkEndpoints.isPhysicalLANInterfaceName("nan0"))
+
+        let physical: [NetworkEndpoints.PhysicalLANInterface] = [
+            .init(
+                name: "en0",
+                index: 18,
+                ipv4Addresses: [(NetworkEndpoints.parseIPv4HostOrder("192.168.3.195")!, 0xFFFF_FC00, "192.168.3.195")],
+                hasIPv6: true
+            ),
+            .init(
+                name: "en1",
+                index: 15,
+                ipv4Addresses: [(NetworkEndpoints.parseIPv4HostOrder("10.10.50.12")!, 0xFFFF_FF00, "10.10.50.12")],
+                hasIPv6: true
+            ),
+        ]
+        let isPhys: (UInt32) -> Bool = { $0 == 15 || $0 == 18 }
+        let isLoop: (UInt32) -> Bool = { $0 == 1 }
+
+        // 1. Regression for multi-NIC `.local` failure: pre-DNS picked en0 (18), mDNS resolved
+        //    `fe80::...%en1` (scope = 15). Must clamp to 15 (en1), never leave at 18 (EHOSTUNREACH)!
+        let fe80 = NetworkEndpoints.parseIPv6Bytes("fe80::1891:5385:2a75:f9d1")
+        #expect(NetworkEndpoints.reconcileBoundInterfaceIndex(
+            family: AF_INET6, ipv4HostOrder: nil, ipv6Bytes: fe80, ipv6ScopeID: 15,
+            requested: 18, allowUnboundFallback: false,
+            physicalInterfaces: physical, isPhysicalIndex: isPhys, isLoopbackIndex: isLoop
+        ) == 15)
+        #expect(NetworkEndpoints.reconcileBoundInterfaceIndex(
+            family: AF_INET6, ipv4HostOrder: nil, ipv6Bytes: fe80, ipv6ScopeID: 15,
+            requested: 18, allowUnboundFallback: true,
+            physicalInterfaces: physical, isPhysicalIndex: isPhys, isLoopbackIndex: isLoop
+        ) == 15)
+
+        // 2. Scoped link-local on a tunnel (`utun8` = 28): strict LAN probe rejects (`nil`),
+        //    while session dial (`allowUnboundFallback: true`) clears to `0`.
+        #expect(NetworkEndpoints.reconcileBoundInterfaceIndex(
+            family: AF_INET6, ipv4HostOrder: nil, ipv6Bytes: fe80, ipv6ScopeID: 28,
+            requested: 18, allowUnboundFallback: false,
+            physicalInterfaces: physical, isPhysicalIndex: isPhys, isLoopbackIndex: isLoop
+        ) == nil)
+        #expect(NetworkEndpoints.reconcileBoundInterfaceIndex(
+            family: AF_INET6, ipv4HostOrder: nil, ipv6Bytes: fe80, ipv6ScopeID: 28,
+            requested: 18, allowUnboundFallback: true,
+            physicalInterfaces: physical, isPhysicalIndex: isPhys, isLoopbackIndex: isLoop
+        ) == 0)
+
+        // 3. `.local` resolving to IPv4 on secondary physical NIC (10.10.50.99 on en1 = 15)
+        //    switches cleanly from pre-DNS guess en0 (18) to en1 (15).
+        #expect(NetworkEndpoints.reconcileBoundInterfaceIndex(
+            family: AF_INET,
+            ipv4HostOrder: NetworkEndpoints.parseIPv4HostOrder("10.10.50.99"),
+            ipv6Bytes: nil,
+            requested: 18,
+            allowUnboundFallback: false,
+            physicalInterfaces: physical, isPhysicalIndex: isPhys, isLoopbackIndex: isLoop
+        ) == 15)
+
+        // 4. Loopback `127.0.0.1` / `::1`: stays `lo0` (1) when `lo0` was explicitly requested,
+        //    clears to `0` on session fallback when a physical NIC (18) was guessed, and returns
+        //    `nil` on strict physical-LAN probes.
+        let loV4 = NetworkEndpoints.parseIPv4HostOrder("127.0.0.1")
+        let loV6 = NetworkEndpoints.parseIPv6Bytes("::1")
+        #expect(NetworkEndpoints.reconcileBoundInterfaceIndex(
+            family: AF_INET, ipv4HostOrder: loV4, ipv6Bytes: nil,
+            requested: 1, allowUnboundFallback: false,
+            physicalInterfaces: physical, isPhysicalIndex: isPhys, isLoopbackIndex: isLoop
+        ) == 1)
+        #expect(NetworkEndpoints.reconcileBoundInterfaceIndex(
+            family: AF_INET, ipv4HostOrder: loV4, ipv6Bytes: nil,
+            requested: 18, allowUnboundFallback: true,
+            physicalInterfaces: physical, isPhysicalIndex: isPhys, isLoopbackIndex: isLoop
+        ) == 0)
+        #expect(NetworkEndpoints.reconcileBoundInterfaceIndex(
+            family: AF_INET6, ipv4HostOrder: nil, ipv6Bytes: loV6,
+            requested: 18, allowUnboundFallback: false,
+            physicalInterfaces: physical, isPhysicalIndex: isPhys, isLoopbackIndex: isLoop
+        ) == nil)
+    }
+
+    @Test func selectPreferredResolvedAddressPrefersMatchingPhysicalNIC() {
+        func makeScopedV6(_ ip: String, scope: UInt32, port: UInt16 = 4433) -> UDPAddress {
+            var sin6 = sockaddr_in6()
+            sin6.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
+            sin6.sin6_family = sa_family_t(AF_INET6)
+            sin6.sin6_port = port.bigEndian
+            sin6.sin6_scope_id = scope
+            _ = inet_pton(AF_INET6, ip, &sin6.sin6_addr)
+            var storage = sockaddr_storage()
+            withUnsafeMutableBytes(of: &storage) { dst in
+                withUnsafeBytes(of: &sin6) { src in dst.copyMemory(from: src) }
+            }
+            return UDPAddress(storage: storage, length: socklen_t(MemoryLayout<sockaddr_in6>.size))
+        }
+
+        let physical: [NetworkEndpoints.PhysicalLANInterface] = [
+            .init(
+                name: "en0",
+                index: 18,
+                ipv4Addresses: [(NetworkEndpoints.parseIPv4HostOrder("192.168.3.195")!, 0xFFFF_FC00, "192.168.3.195")],
+                hasIPv6: true
+            ),
+            .init(
+                name: "en1",
+                index: 15,
+                ipv4Addresses: [(NetworkEndpoints.parseIPv4HostOrder("10.10.50.12")!, 0xFFFF_FF00, "10.10.50.12")],
+                hasIPv6: true
+            ),
+        ]
+
+        let wifiScoped = makeScopedV6("fe80::1891:5385:2a75:f9d1", scope: 15)
+        let ethernetScoped = makeScopedV6("fe80::1891:5385:2a75:f9d1", scope: 18)
+        let tunnelScoped = makeScopedV6("fe80::d211:e5ff:fe18:2dc8", scope: 28)
+        let lanV4OnEn1 = UDPAddress.parseLiteral(host: "10.10.50.99", port: 4433)!
+
+        // When mDNS lists Wi-Fi (15) ahead of Gigabit Ethernet (18), requesting en0 (18) selects scope 18.
+        let pickedExact = UDPAddress.selectPreferred(
+            from: [wifiScoped, ethernetScoped, lanV4OnEn1],
+            boundInterfaceIndex: 18,
+            physicalInterfaces: physical,
+            isPhysicalIndex: { $0 == 15 || $0 == 18 },
+            isTunnelIndex: { $0 == 28 }
+        )
+        #expect(pickedExact?.ipv6ScopeID == 18)
+
+        // When peer is only on Wi-Fi (15) and getaddrinfo also lists a tunnel scope (28) first,
+        // Tier 2 selects the active physical Wi-Fi NIC (15).
+        let pickedFallbackPhys = UDPAddress.selectPreferred(
+            from: [tunnelScoped, wifiScoped],
+            boundInterfaceIndex: 18,
+            physicalInterfaces: physical,
+            isPhysicalIndex: { $0 == 15 || $0 == 18 },
+            isTunnelIndex: { $0 == 28 }
+        )
+        #expect(pickedFallbackPhys?.ipv6ScopeID == 15)
+
+        // Bracketed IPv6 literals parse cleanly.
+        let bracketed = UDPAddress.parseLiteral(host: "[fd12:3456:789a::12]", port: 4433)
+        #expect(bracketed != nil)
+        #expect(bracketed?.port == 4433)
+    }
 }
