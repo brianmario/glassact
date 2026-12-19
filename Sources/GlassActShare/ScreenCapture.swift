@@ -212,6 +212,21 @@ public final class ScreenCapture<Backend: CaptureBackend>: @unchecked Sendable {
         return true
     }
 
+    /// Main thread. Stops any running stream and abandons any start, restart,
+    /// or recovery in flight while keeping capture active (`isActive == true`,
+    /// `settings` and App Nap activity preserved) across a display teardown
+    /// until the caller `restart`s on the replacement display or `stop`s capture.
+    public func suspend() {
+        guard isActive else { return }
+        generation += 1
+        awaitingDisplay = false
+        misses = 0
+        if let old = stream {
+            stream = nil
+            Task { await old.stop() }
+        }
+    }
+
     /// Main thread. Stop capturing; anything in flight is abandoned.
     public func stop() {
         isActive = false

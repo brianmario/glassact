@@ -415,6 +415,57 @@ import GlassActWire
         await rig.finish()
     }
 
+    /// Reproduces virtual-display disconnect teardown: an in-flight `restart`
+    /// targeting a removed virtual display (waiting on `old.stop()`) must be
+    /// abandoned by `suspend()` before it can call `start()` on the dead filter
+    /// and log `capture restart failed: ... — recovering`, while keeping capture
+    /// active and preserving cursor state for a subsequent native `restart` or `stop`.
+    @Test func suspendAbandonsInFlightRestartOnRemovedDisplayWithoutEnteringRecovery() async {
+        let rig = Rig()
+        rig.capture.start(
+            filter: "virtual display 25",
+            settings: CaptureSettings(width: 3528, height: 2142, showsCursor: false, colorMode: .p3_8)
+        )
+        await rig.settle()
+        #expect(rig.capture.isCapturing)
+
+        // Hold stream 0's stop while an overlapping restart onto the doomed virtual
+        // display is queued; if stream 1 ever reached `start()`, it would fail.
+        rig.backend.holdStops = true
+        rig.backend.failStarts = 1
+        #expect(rig.capture.restart(filter: "virtual display 25", width: 3528, height: 2142, colorMode: .sRGB8))
+        await rig.settle()
+
+        // Virtual display is removed: suspend capture before `old.stop()` finishes.
+        rig.capture.suspend()
+        rig.backend.releaseStops()
+        await rig.settle()
+
+        #expect(rig.capture.isActive && !rig.capture.isCapturing)
+        #expect(rig.backend.running.isEmpty)
+        #expect(rig.backend.log == ["start 0", "stop 0"])
+        #expect(rig.backend.streams[1].failsToStart && !rig.backend.streams[1].started,
+                "abandoned restart never called start() on the removed display")
+        #expect(!rig.status.contains { $0.contains("capture restart failed") })
+        #expect(rig.sleeper.waits.isEmpty && !rig.sleeper.isWaiting)
+
+        // A late system-stop callback from the torn-down stream is ignored.
+        rig.backend.streams[0].systemStops(.system("virtual display removed"))
+        await rig.settle()
+        #expect(!rig.status.contains { $0.contains("capture stopped by the system") })
+        #expect(!rig.sleeper.isWaiting)
+
+        // Rebuilding on the physical display preserves `showsCursor == false`.
+        rig.backend.failStarts = 0
+        #expect(rig.capture.restart(filter: "display 1", width: 1920, height: 1080, colorMode: .sRGB8))
+        await rig.settle()
+        #expect(rig.capture.isCapturing)
+        #expect(rig.backend.running.map(\.filter) == ["display 1"])
+        #expect(rig.backend.running.first?.settings
+                == CaptureSettings(width: 1920, height: 1080, showsCursor: false, colorMode: .sRGB8))
+        await rig.finish()
+    }
+
     @Test func recoveryPacing() {
         #expect((1...8).map(CaptureRecovery.delay) == [0, 1, 2, 3, 4, 5, 5, 5])
         #expect((1...25).filter(CaptureRecovery.logs) == [1, 12, 24])

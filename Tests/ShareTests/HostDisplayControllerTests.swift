@@ -1,7 +1,7 @@
 import CoreGraphics
 import Foundation
 import GlassActCore
-import GlassActShare
+@testable import GlassActShare
 import GlassActTransport
 import GlassActWire
 import Testing
@@ -118,6 +118,10 @@ struct HostDisplayControllerTests {
         var scheduledWork: [(delay: TimeInterval, work: DispatchWorkItem)] = []
         var activeColorMode: ColorMode = .sRGB8
         var hdrEnabled = false
+        var suspendCount = 0
+        var retryNowCount = 0
+        var captureWanted = true
+        var nowSeconds: TimeInterval = 100.0
 
         var controller: HostDisplayController!
 
@@ -152,7 +156,7 @@ struct HostDisplayControllerTests {
                     isSessionOffScreen: { [weak self] in self?.isOffScreen ?? false },
                     refreshScreenLockState: { [weak self] in self?.refreshLockCount += 1 },
                     restartCaptureStream: { _, _, _ in false },
-                    retryCaptureNow: {},
+                    retryCaptureNow: { [weak self] in self?.retryNowCount += 1 },
                     displayMayBeBack: {},
                     onScopeChanged: {},
                     runOnEncodeQueue: { block in block() },
@@ -175,7 +179,10 @@ struct HostDisplayControllerTests {
                     },
                     activeCaptureColorMode: { [weak self] in self?.activeColorMode ?? .sRGB8 },
                     setCaptureColorMode: { [weak self] mode in self?.activeColorMode = mode },
-                    displaySupportsHDR: { [weak self] _ in self?.hdrEnabled ?? false }
+                    displaySupportsHDR: { [weak self] _ in self?.hdrEnabled ?? false },
+                    suspendCaptureStream: { [weak self] in self?.suspendCount += 1 },
+                    isCaptureWanted: { [weak self] in self?.captureWanted ?? true },
+                    monotonicSeconds: { [weak self] in self?.nowSeconds ?? 0 }
                 )
             )
         }
@@ -381,5 +388,64 @@ struct HostDisplayControllerTests {
         h.controller.endSession()
         #expect(h.controller.requestedColorMode == .sRGB8)
         #expect(!h.controller.geometrySettled)
+    }
+
+    @Test("idle post-disconnect restore suspends capture without throwaway restart, and reconnect honours virtual-display settle window")
+    func idleDisconnectSuspendsAndReconnectHonoursSettleWindow() {
+        let h = TestHarness()
+        h.scope.setGeometry(origin: .zero, pixelScale: 2, captureWidth: 3840, captureHeight: 2160)
+        h.activeColorMode = .p3_8
+        h.controller.handleScalePressureConstrained(why: "engage captureModified")
+        #expect(h.controller.captureModified)
+
+        // Viewer disconnects cleanly with no active recording (`captureWanted == false`).
+        h.isLive = false
+        h.hasNoActiveViewer = true
+        h.captureWanted = false
+        h.controller.restoreToNative(status: "viewer gone — display/capture restored to native")
+
+        #expect(h.suspendCount == 1)
+        #expect(h.retryNowCount == 0, "must not start a throwaway native stream while nobody is watching")
+        #expect(h.scheduledWork.isEmpty)
+        #expect(h.activeColorMode == .sRGB8)
+        #expect(h.controller.needsNativeCaptureOnNextViewer)
+
+        // Simulate virtual-display teardown timestamp at t = 100.0 s, then a viewer
+        // reconnecting 0.2 s later (inside the 0.5 s WindowServer settle window).
+        h.nowSeconds = 100.0
+        h.controller.recordVirtualDisplayTeardownForTesting()
+        #expect(h.suspendCount == 2)
+        #expect(h.scope.snapshot().captureWidth == 0)
+
+        h.nowSeconds = 100.2
+        h.isLive = true
+        h.hasNoActiveViewer = false
+        h.captureWanted = true
+        #expect(h.controller.prepareNativeDisplayOnSessionReadyIfNeeded())
+        #expect(h.retryNowCount == 0, "waits out remaining 0.3 s virtual-display settle window")
+        #expect(h.scheduledWork.count == 1)
+        #expect(abs(h.scheduledWork[0].delay - 0.3) < 0.001)
+
+        // Once the settle timer fires, native capture rebuilds and clears the pending flag.
+        h.nowSeconds = 100.5
+        h.scheduledWork[0].work.perform()
+        #expect(h.retryNowCount == 1)
+        #expect(!h.controller.needsNativeCaptureOnNextViewer)
+        #expect(!h.controller.prepareNativeDisplayOnSessionReadyIfNeeded())
+
+        // Reconnecting >= 0.5 s after virtual-display teardown rebuilds immediately with no timer.
+        h.scheduledWork.removeAll()
+        h.controller.recordVirtualDisplayTeardownForTesting()
+        h.nowSeconds = 101.2
+        #expect(h.controller.prepareNativeDisplayOnSessionReadyIfNeeded())
+        #expect(h.scheduledWork.isEmpty)
+        #expect(h.retryNowCount == 2)
+        #expect(!h.controller.needsNativeCaptureOnNextViewer)
+
+        // `resetCaptureState()` (idle stop at +1 s) clears pending teardown state cleanly.
+        h.controller.recordVirtualDisplayTeardownForTesting()
+        #expect(h.controller.needsNativeCaptureOnNextViewer)
+        h.controller.resetCaptureState()
+        #expect(!h.controller.needsNativeCaptureOnNextViewer)
     }
 }

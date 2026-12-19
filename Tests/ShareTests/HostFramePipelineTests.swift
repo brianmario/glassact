@@ -175,6 +175,12 @@ struct HostFramePipelineTests {
             Issue.record("expected HostEngine to be lazily created on first frame")
         }
 
+        // clearForDisplayTransition drops retained frames & dimensions while keeping acceptsFrames
+        pipeline.clearForDisplayTransition()
+        #expect(pipeline.acceptsFrames)
+        #expect(pipeline.frameWidth == 0)
+        #expect(pipeline.frameHeight == 0)
+
         // Reset clears dimensions and acceptsFrames
         pipeline.resetForCaptureStop()
         #expect(!pipeline.acceptsFrames)

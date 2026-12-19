@@ -260,6 +260,16 @@ public final class HostFramePipeline: @unchecked Sendable {
         lastRawFrame = nil
     }
 
+    /// Clears retained frames and cached dimensions across a display teardown
+    /// without disabling `acceptsFrames`, so removed virtual-display dimensions
+    /// cannot seed a new session before the replacement stream delivers a frame.
+    public func clearForDisplayTransition() {
+        lastFrame = nil
+        lastRawFrame = nil
+        frameWidth = 0
+        frameHeight = 0
+    }
+
     /// Resets capture-active state and retained frames (`encodeQueue` only).
     public func resetForCaptureStop() {
         acceptsFrames = false

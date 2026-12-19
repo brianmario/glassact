@@ -19,6 +19,8 @@ final class FakeBackend: CaptureBackend {
     var failStarts = 0
     /// New streams wait in `start()` until `releaseStarts()`.
     var holdStarts = false
+    /// Existing streams wait in `stop()` until `releaseStops()`.
+    var holdStops = false
     private(set) var streams: [FakeStream] = []
     private(set) var targets: [CaptureTarget] = []
     var log: [String] = []
@@ -57,6 +59,11 @@ final class FakeBackend: CaptureBackend {
         for stream in streams { stream.release() }
     }
 
+    func releaseStops() {
+        holdStops = false
+        for stream in streams { stream.releaseStop() }
+    }
+
     /// The streams running now: started and not stopped.
     var running: [FakeStream] { streams.filter { $0.started && !$0.stopped } }
 }
@@ -71,6 +78,7 @@ final class FakeStream: CaptureStream {
     var failsToStart = false
     var held = false
     private var waiting: CheckedContinuation<Void, Never>?
+    private var waitingStop: CheckedContinuation<Void, Never>?
     private(set) var started = false
     private(set) var stopped = false
     private(set) var applied: [CaptureSettings] = []
@@ -102,9 +110,17 @@ final class FakeStream: CaptureStream {
 
     nonisolated func stop() async { await markStopped() }
 
-    private func markStopped() {
+    private func markStopped() async {
+        if backend?.holdStops == true {
+            await withCheckedContinuation { waitingStop = $0 }
+        }
         stopped = true
         backend?.log.append("stop \(index)")
+    }
+
+    func releaseStop() {
+        waitingStop?.resume()
+        waitingStop = nil
     }
 
     nonisolated func apply(_ settings: CaptureSettings) {
@@ -187,6 +203,7 @@ final class Rig {
     func finish() async {
         capture.stop()
         backend.releaseStarts()
+        backend.releaseStops()
         sleeper.pass()
         await settle()
     }
