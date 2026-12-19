@@ -57,9 +57,10 @@ intra prediction chain, no symbol-by-symbol adaptive entropy coding chain):
    `packed_lut` `FastRansDecoder`.
 9. **Std-Only Metal Runtime & Determinism** (`src/metal.rs`, `src/metal_encoder.rs`,
    `src/metal_decoder.rs`): zero external crates (direct `objc_msgSend` to `Metal.framework`,
-   `MTLLanguageVersion3_1`, `MTLMathModeSafe`), `atomic_max_explicit` coordinate-ordered hash
-   tables, and coordinate-filtered global-MV voting produce 100 % byte-exact bitstreams across
-   repeated GPU runs and 0 pixel diffs against `DecoderSession`.
+   `MTLLanguageVersion3_1`, `MTLMathModeSafe`), 32-bit `Apple7+` `atomic_fetch_max_explicit`
+   coordinate-ordered hash tables (`28 MiB` across 7 DPB slots), and coordinate-filtered
+   global-MV voting produce 100 % byte-exact bitstreams across repeated GPU runs and 0 pixel
+   diffs against `DecoderSession`.
 
 ## Building and testing
 

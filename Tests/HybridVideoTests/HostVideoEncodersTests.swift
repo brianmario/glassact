@@ -77,6 +77,7 @@ import GlassActWire
                 GSCRegionEncoder.prepare { c.resume(returning: $0) }
             }
             #expect(gscReady && GSCRegionEncoder.isReady)
+            #expect(HostVideoEncoders.gsc4PreparationError == nil)
             #expect(ours.encoder(forCodec: VideoCodec.gsc4) is GSCRegionEncoder)
         }
         let ready = await withCheckedContinuation { (c: CheckedContinuation<Bool, Never>) in
@@ -114,5 +115,36 @@ import GlassActWire
         #expect(noneSuite.preference == [VideoCodec.hevc])
         #expect(!noneSuite.av1FromGlassAct)
         #expect(noneSuite.summary == "HEVC")
+    }
+
+    @Test func gsc4StatusLineSurfacesSummaryAndCompilerDiagnostic() {
+        #expect(
+            HostVideoEncoders.gsc4StatusLine(
+                ready: true,
+                readinessSummary: "Apple M1, 2.41 s",
+                preparationError: nil
+            ) == "GSC4: Glass Act's 4:4:4 encoder ready (Apple M1, 2.41 s)"
+        )
+        #expect(
+            HostVideoEncoders.gsc4StatusLine(
+                ready: true,
+                readinessSummary: nil,
+                preparationError: nil
+            ) == "GSC4: Glass Act's 4:4:4 encoder ready"
+        )
+        #expect(
+            HostVideoEncoders.gsc4StatusLine(
+                ready: false,
+                readinessSummary: nil,
+                preparationError: "Apple M1: pipeline 'k_enc_build_ref_hash': unsupported feature"
+            ) == "GSC4: Glass Act's 4:4:4 encoder didn't start (its kernels didn't compile — Apple M1: pipeline 'k_enc_build_ref_hash': unsupported feature)"
+        )
+        #expect(
+            HostVideoEncoders.gsc4StatusLine(
+                ready: false,
+                readinessSummary: nil,
+                preparationError: nil
+            ) == "GSC4: Glass Act's 4:4:4 encoder didn't start (its kernels didn't compile)"
+        )
     }
 }

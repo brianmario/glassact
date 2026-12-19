@@ -660,6 +660,26 @@ private enum GSCMallocCounter {
             #expect(viewer10.stats.videoDropped == 1)
         }
     }
+
+    @Test func compilerErrorFormatterFlattensMultilineDiagnosticsAndCapsLength() {
+        #expect(GSCRegionEncoder.formatCompilerError("") == nil)
+        #expect(GSCRegionEncoder.formatCompilerError("   \n  ^~~~~ \n\t ") == nil)
+
+        let raw = """
+        program_source:6595:12: error: unknown type name 'atomic_ulong'; did you mean 'atomic_uint'?
+            device atomic_ulong* ref_hash_tables [[buffer(1)]],
+                   ^~~~~~~~~~~~
+        """
+        let formatted = GSCRegionEncoder.formatCompilerError(raw)
+        #expect(
+            formatted
+                == "program_source:6595:12: error: unknown type name 'atomic_ulong'; did you mean 'atomic_uint'? | device atomic_ulong* ref_hash_tables [[buffer(1)]],"
+        )
+
+        let truncated = GSCRegionEncoder.formatCompilerError(raw, maxLength: 32)
+        #expect(truncated?.count == 32)
+        #expect(truncated?.hasSuffix("…") == true)
+    }
 }
 
 // MARK: - 3. Physical Apple-Silicon Metal GPU Encoder, Metal/CPU Parity & Full-Loop Tests

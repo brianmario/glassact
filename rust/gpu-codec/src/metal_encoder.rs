@@ -559,6 +559,8 @@ struct SharedEncoderPipelines {
 }
 
 static ENCODER_PIPELINES_READY: AtomicBool = AtomicBool::new(false);
+static ENCODER_PIPELINES_CACHE: OnceLock<Result<Arc<SharedEncoderPipelines>, String>> =
+    OnceLock::new();
 
 impl SharedEncoderPipelines {
     fn compile() -> Result<Arc<Self>, String> {
@@ -711,8 +713,7 @@ impl SharedEncoderPipelines {
 }
 
 fn shared_encoder_pipelines() -> Result<Arc<SharedEncoderPipelines>, String> {
-    static CACHE: OnceLock<Result<Arc<SharedEncoderPipelines>, String>> = OnceLock::new();
-    match CACHE.get_or_init(SharedEncoderPipelines::compile) {
+    match ENCODER_PIPELINES_CACHE.get_or_init(SharedEncoderPipelines::compile) {
         Ok(arc) => Ok(Arc::clone(arc)),
         Err(e) => Err(e.clone()),
     }
@@ -729,6 +730,15 @@ pub fn warmup_encoder_pipelines() -> Result<(String, f64), String> {
 #[inline]
 pub fn encoder_pipelines_ready() -> bool {
     ENCODER_PIPELINES_READY.load(Ordering::Acquire)
+}
+
+/// Returns the cached Metal compiler / pipeline diagnostic if `warmup_encoder_pipelines` failed.
+#[inline]
+pub fn encoder_pipelines_error() -> Option<&'static str> {
+    match ENCODER_PIPELINES_CACHE.get() {
+        Some(Err(e)) => Some(e.as_str()),
+        _ => None,
+    }
 }
 
 /// Stateful Metal GPU `GSC4` encoder session.
@@ -827,8 +837,9 @@ impl MetalEncoderSession {
         let def = default_rans_model();
         let rans_enc = FastRansEncoder::new(&ALPHABET_SIZES, &def);
 
-        // Fixed-size persistent hash/control buffers
-        let ref_hash_tables = ctx.alloc_buffer(DPB_POOL_FRAMES * REF_HT_SIZE * size_of::<u64>())?;
+        // Fixed-size persistent hash/control buffers (`ref_hash_tables` uses 32-bit `atomic_uint`
+        // entries across 7 DPB slots = 28 MiB for Apple7+ M1 compatibility).
+        let ref_hash_tables = ctx.alloc_buffer(DPB_POOL_FRAMES * REF_HT_SIZE * size_of::<u32>())?;
         let gmv_vote_keys = ctx.alloc_buffer(GMV_VOTE_SIZE * size_of::<u32>())?;
         let gmv_vote_counts = ctx.alloc_buffer(GMV_VOTE_SIZE * size_of::<u32>())?;
         let gmv_qpel_out = ctx.alloc_buffer(80 * size_of::<GpuQpelVote>())?;
@@ -4974,5 +4985,137 @@ mod tests {
             assert_eq!(enc.recon_ycc(), c2);
             assert_eq!(c2, g2);
         }
+    }
+
+    fn strip_c_comments(src: &str) -> String {
+        let mut out = String::with_capacity(src.len());
+        let bytes = src.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+                i += 2;
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            } else if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                i += 2;
+                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    if bytes[i] == b'\n' {
+                        out.push('\n');
+                    }
+                    i += 1;
+                }
+                i = (i + 2).min(bytes.len());
+            } else {
+                out.push(bytes[i] as char);
+                i += 1;
+            }
+        }
+        out
+    }
+
+    fn contains_ident(code: &str, ident: &str) -> bool {
+        let cb = code.as_bytes();
+        let ib = ident.as_bytes();
+        if ib.is_empty() || cb.len() < ib.len() {
+            return false;
+        }
+        let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+        let mut pos = 0usize;
+        while let Some(rel) = code[pos..].find(ident) {
+            let start = pos + rel;
+            let end = start + ib.len();
+            let prev_ok = start == 0 || !is_word(cb[start - 1]);
+            let next_ok = end == cb.len() || !is_word(cb[end]);
+            if prev_ok && next_ok {
+                return true;
+            }
+            pos = start + 1;
+        }
+        false
+    }
+
+    #[test]
+    fn shaders_stay_within_apple7_feature_set() {
+        // Sanity-check comment stripping + identifier matching first.
+        let sample =
+            "// atomic_ulong in comment\n/* atomic_max_explicit */\ndevice atomic_uint* p;\n";
+        let stripped_sample = strip_c_comments(sample);
+        assert!(!contains_ident(&stripped_sample, "atomic_ulong"));
+        assert!(!contains_ident(&stripped_sample, "atomic_max_explicit"));
+        assert!(contains_ident(&stripped_sample, "atomic_uint"));
+
+        // `MTLGPUFamilyApple7` (all M1 Macs and A14 iPads) supports 32-bit `atomic_uint` /
+        // `atomic_int` (`atomic_fetch_{add,sub,min,max,and,or,xor}_explicit`), whereas 64-bit
+        // `atomic_ulong` / `atomic_long` (`atomic_max_explicit` / `atomic_min_explicit`) and
+        // `bfloat` require `MTLGPUFamilyApple8+` (M2+). Guard both assembled MSL libraries so CI
+        // and Apple8+ dev machines catch any Apple7-incompatible regression immediately.
+        let forbidden = [
+            "atomic_ulong",
+            "atomic_long",
+            "atomic_max_explicit",
+            "atomic_min_explicit",
+            "bfloat",
+            "bfloat2",
+            "bfloat3",
+            "bfloat4",
+            "simdgroup_bfloat8x8",
+        ];
+        for (label, raw) in [
+            (
+                "gsc4_encode.metal",
+                assemble_msl(include_str!("../shaders/gsc4_encode.metal")),
+            ),
+            (
+                "gsc4_decode.metal",
+                assemble_msl(include_str!("../shaders/gsc4_decode.metal")),
+            ),
+        ] {
+            let code = strip_c_comments(&raw);
+            for tok in forbidden {
+                assert!(
+                    !contains_ident(&code, tok),
+                    "{label} uses Apple8+-only identifier '{tok}' (breaks M1 MTLGPUFamilyApple7)"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ref_hash_entry_32bit_packing_and_tiebreak_invariants() {
+        let pack = |tag4: u32, px: u32, py: u32| -> u32 {
+            ((tag4 & 0xF) << 28) | ((0x3FFF - py) << 14) | (0x3FFF - px)
+        };
+        let unpack = |entry: u32| -> (u32, u32, u32) {
+            let tag4 = entry >> 28;
+            let sx = 0x3FFF - (entry & 0x3FFF);
+            let sy = 0x3FFF - ((entry >> 14) & 0x3FFF);
+            (tag4, sx, sy)
+        };
+
+        // Maximum valid 8x8 patch origin for 16384x16384 (`px + 8 <= 16384`) is 16376.
+        for tag4 in 0..=15u32 {
+            for &(px, py) in &[
+                (0u32, 0u32),
+                (4, 12),
+                (5112, 2872),
+                (16376, 0),
+                (0, 16376),
+                (16376, 16376),
+            ] {
+                let e = pack(tag4, px, py);
+                assert_ne!(
+                    e, 0,
+                    "valid entry must never collide with empty 0u sentinel"
+                );
+                assert_eq!(unpack(e), (tag4, px, py));
+            }
+        }
+
+        // Deterministic `atomic_fetch_max_explicit` ordering: higher tag4 wins; on equal tag4,
+        // smaller `py` (top-most) wins; on equal `(tag4, py)`, smaller `px` (left-most) wins.
+        assert!(pack(5, 100, 100) > pack(4, 0, 0));
+        assert!(pack(7, 500, 12) > pack(7, 4, 16));
+        assert!(pack(7, 8, 20) > pack(7, 12, 20));
     }
 }

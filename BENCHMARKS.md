@@ -479,6 +479,64 @@ Newest first. Entries keep the names and numbers of their day: a later
 entry may supersede an earlier one, and the decisions table above says
 which.
 
+### GSC4 Apple7 (M1) 32-bit reference-hash atomics, exact 8×8 BGR global-MV verification, and Metal compiler diagnostic surfacing (2026-12-19)
+
+Apple M4 Pro, Release `gpu-codec-bench` and Release `glassact-bench` (`fix/gsc4-apple7-m1` off
+`2247fb0`; serialized runs at idle `uptime` load averages `1.98–4.12`). Fixes `GSC4` Metal encoder
+pipeline compilation on all M1 Macs (`MTLGPUFamilyApple7`) with zero wire-format or capability
+changes (`GSCC_VERSION = 1` and `WireVersion.current` unchanged; `0` static `_MTL*` symbols across
+universal `arm64` + `x86_64` `libglassact_rust.a`; `INV-7` `0` steady-state heap allocations):
+
+- **1. Root cause & 32-bit `atomic_uint` `ref_hash_tables` (`gsc4_encode.metal`, `metal_encoder.rs`):**
+  - `k_enc_build_ref_hash` was the sole kernel across all 41 encoder and 18 decoder pipelines using
+    64-bit `device atomic_ulong*` + `atomic_max_explicit`, which Apple's Metal Feature Set Tables
+    restrict to `MTLGPUFamilyApple8+` (M2+). On any M1 Host (`MTLGPUFamilyApple7`),
+    `GSCRegionEncoder.prepare` failed pipeline compilation at launch (`preparationFailed = true`),
+    falling back permanently to `AV1` / `HEVC`.
+  - Replaced `ref_hash_tables` across `k_enc_clear_ref_hash` (`device uint4*`),
+    `k_enc_build_ref_hash` (`device atomic_uint*` + `atomic_fetch_max_explicit`), and
+    `k_enc_global_mv_vote_int` (`device const uint*`) with 32-bit entries packing
+    `(tag4 << 28) | ((0x3FFFu - py) << 14) | (0x3FFFu - px)` (valid for all `width, height <= 16,384`
+    since `px + 8 <= width` and `py + 8 <= height` keep every populated entry `>= (7 << 14) | 7 > 0`,
+    reserving `0u` for empty buckets without burning a tag bit and halving `ref_hash_tables` from
+    **`56 MiB → 28 MiB`** across the 7-slot DPB pool).
+  - *Determinism finding (`k_enc_global_mv_vote_int` exact `8×8` BGR check):* With a 4-bit `tag4`
+    (`1/16` collision rate on occupied hash buckets vs $2^{-32}$ previously), `~24.5k` false-positive
+    `(ridx, mvx, mvy)` candidates per dense 5K photographic frame overflowed the 16-probe linear
+    window of `vote_keys[4096]` in thread-scheduling order (`26 B` run-to-run drift over `100`
+    frames on 5K `photos`) and prematurely cleared `rem_mask` before reaching the true `(ox, oy)`
+    `4×4` phase alignment. Verifying exact `8×8` 24-bit BGR equality against `src_bgr_dpb` on a
+    `tag4` hit (rejecting `99.99999 %` of false `tag4` hits on pixel `(0, 0)` in a single `uint`
+    load) restores **100 % run-to-run byte-exact determinism** while improving `SB32` global-MV hits
+    on 5K `scroll-win` (`51,161 → 51,166`) and shaving `2.7 KB` off 5K `photos`.
+  - Added an automated `shaders_stay_within_apple7_feature_set` unit test auditing comment-stripped
+    assembled encoder and decoder MSL sources against `Apple8+`-only tokens (`atomic_ulong`,
+    `atomic_long`, `atomic_max_explicit`, `atomic_min_explicit`, `bfloat*`).
+- **2. Surfacing Metal compiler diagnostics (`capi.rs`, `GSCRegionEncoder`, `HostVideoEncoders`, `glassact-bench`):**
+  Added `ggsc_copy_metal_encoder_warmup_error` (`encoder_pipelines_error()`),
+  `GSCRegionEncoder.preparationError` / `formatCompilerError`, and `HostVideoEncoders.gsc4StatusLine`
+  so any future Metal compiler failure logs the GPU name and flattened compiler diagnostic into Host
+  status logs, unified diagnostics bundles, and `glassact-bench` errors rather than failing silently.
+
+**1. 5K (`5120×2880`) Standalone Metal GPU Parity, Determinism & Throughput (`gpu-codec-bench --frames 100 --q 24 --metal`):**
+
+| Trace (`100 f`, `q = 24`) | Mode (`uptime` load1) | Total (`key` / `inter`) | PSNR-Y / RGB / SSIM | `metal-enc` total / inter (`gpu`) | `metal-dec` total / inter | 64-bit FNV-1a digest (×2 runs) |
+|---|---|---:|---|---:|---:|---|
+| 5K `scroll-win` | `--verify-cpu` (`3.73`) | `1,368.9 KB` (`811.0` / `557.9 KB`) | `50.66 / 47.64 dB / 0.9976` | `11.60 / 10.47 ms/f` (`0` CPU diffs) | `3.69 / 3.15 ms/f` (`0` CPU diffs) | `0x90189465aa940613` (`1,401,709 B`, exact) |
+| 5K `scroll-win` | `--no-score` (`3.23`) | `1,368.9 KB` (`811.0` / `557.9 KB`) | — | **`7.11 / 5.76 ms/f` (`4.17 ms`)** | **`3.16 / 2.52 ms/f`** | `0x90189465aa940613` (`1,401,709 B`, exact) |
+| 5K `photos` | `--verify-cpu` (`3.44`) | `6,826.8 KB` (`2,126.8` / `4,700.0 KB`) | `44.37 / 42.48 dB / 0.9904` | `22.43 / 20.66 ms/f` (`0` CPU diffs) | `6.06 / 5.02 ms/f` (`0` CPU diffs) | `0x59f52b3739c64bb3` (`6,990,648 B`, exact) |
+| 5K `photos` | `--no-score` (`4.12`) | `6,826.8 KB` (`2,126.8` / `4,700.0 KB`) | — | **`14.82 / 13.31 ms/f` (`11.36 ms`)** | **`5.67 / 4.67 ms/f`** | `0x59f52b3739c64bb3` (`6,990,648 B`, exact) |
+
+**2. 5K (`5120×2880`) `glassact-bench` Real-Time `pace` & Full-Loop `--video gsc4 --golden` Non-Regression:**
+
+- **`pace --codec gsc4 --frames 180 --pending 3 --timing`:**
+  - 5K `photos` (`load1 4.04`): `50.0 fps` (`150/180`), `64.5 KB/f`, encode latency `p50 17.7 ms / p95 91.9 ms` (`0` late; vs `17.9 / 91.8 ms` baseline), stages `gpu 11.73 + cpu+rans 1.90 = 13.62 ms/f` (vs `13.65 ms/f` baseline).
+  - 5K `scroll-win` (`load1 2.95`): `55.0 fps` (`165/180`), `22.2 KB/f`, encode latency `p50 9.3 ms / p95 56.9 ms` (`0` late; vs `10.1 / 54.3 ms` baseline), stages `gpu 7.61 + cpu+rans 1.49 = 9.11 ms/f` (vs `9.20 ms/f` baseline).
+- **Full-loop `replay --mode loop --video gsc4 --golden` (all `settled: true`, `canvas byte-identical: true`, `0` stalls, `0` undecodable):**
+  - `33 Mbit/s` WAN 5K `photos` (`300 f`, `15–16 ms`, `load1 2.38`): `274` video frames applied (`3 / 8` skips), `17.99 MB` (`10.58 Mbit/s`, `81 %` of target), encode `p50 15.4 / p95 33.8 ms`, `g2g p50 22 / p95 88 ms`, **`PSNR 40.15 dB / SSIM 0.9716` (`min 0.8844`)**.
+  - `30 Mbit/s` WAN 5K `scroll-win --fault-dissolve 150` (`300 f`, `15–16 ms`, `load1 1.98`): `269/269` picture-exact frames (`0 / 0` skips), `8.64 MB` (`4.41 Mbit/s`), encode `p50 11.4 / p95 29.2 ms`, `g2g p50 17 / p95 127 ms`, **`PSNR 50.10 dB / SSIM 0.9936` (`min 0.9752`)**.
+  - `200 Mbit/s` LAN 120 Hz 5K `photos --present-frames 120` (`srgb`, `load1 2.87`): `111` frames (`0 / 0` skips), `g2g p50 2 / p95 3 ms`, `native GSC4 + Metal` `p50 4.64 ms` (`2.47×` faster than `BGRA GSC4 + IOSurface` `p50 11.48 ms`).
+
 ### GSC4 continuous-motion perceptual quantizer floor, resolution-scaled motion aim, qstep-aligned inter ceilings, and LinkEstimate-bounded startup ramp (2026-12-18)
 
 Apple M4 Pro, Release `glassact-bench` (`perf/gsc4-motion-pacing` off `31490fa`; serialized runs at

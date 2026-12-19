@@ -274,7 +274,10 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
         let gscPrep = DispatchSemaphore(value: 0)
         GSCRegionEncoder.prepare { _ in gscPrep.signal() }
         gscPrep.wait()
-        guard GSCRegionEncoder.isReady else { throw BenchError("--video gsc4: Metal encoder kernels didn't compile") }
+        guard GSCRegionEncoder.isReady else {
+            let detail = GSCRegionEncoder.preparationError.map { ": \($0)" } ?? ""
+            throw BenchError("--video gsc4: Metal encoder kernels didn't compile\(detail)")
+        }
         let decChoice = viewerDecoder ?? (GSCRegionDecoder.hasCapableGPU ? "metal" : "cpu")
         let gscBackend: GSCRegionDecoder.Backend
         if decChoice == "metal" {
@@ -328,7 +331,8 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
         HybridRegionEncoder.prepare { _ in hybPrep.signal() }
         hybPrep.wait()
         guard GSCRegionEncoder.isReady, HybridRegionEncoder.isReady else {
-            throw BenchError("--video gsc4-hybrid-hevc: Metal encoder kernels didn't compile")
+            let detail = GSCRegionEncoder.preparationError.map { ": \($0)" } ?? ""
+            throw BenchError("--video gsc4-hybrid-hevc: Metal encoder kernels didn't compile\(detail)")
         }
         let decChoice = viewerDecoder ?? (GSCRegionDecoder.hasCapableGPU ? "metal" : "cpu")
         let gscBackend: GSCRegionDecoder.Backend

@@ -18,8 +18,27 @@ use crate::metal::{MetalBuffer, MetalContext};
 use crate::metal_decoder::{MetalDecoderSession, warmup_decoder_pipelines};
 #[cfg(target_os = "macos")]
 use crate::metal_encoder::{
-    MetalEncoderSession, encoder_pipelines_ready, warmup_encoder_pipelines,
+    MetalEncoderSession, encoder_pipelines_error, encoder_pipelines_ready, warmup_encoder_pipelines,
 };
+#[cfg(target_os = "macos")]
+use std::sync::atomic::{AtomicBool, Ordering};
+
+#[cfg(target_os = "macos")]
+static ENCODER_WARMUP_PANICKED: AtomicBool = AtomicBool::new(false);
+
+#[inline]
+unsafe fn copy_cstr_truncating(src: &str, dst: *mut c_char, dst_cap: usize) -> usize {
+    let bytes = src.as_bytes();
+    if !dst.is_null() && dst_cap > 0 {
+        let copy_len = bytes.len().min(dst_cap - 1);
+        // SAFETY: caller guarantees `dst` is writable for `dst_cap` bytes.
+        unsafe {
+            ptr::copy_nonoverlapping(bytes.as_ptr(), dst.cast::<u8>(), copy_len);
+            *dst.add(copy_len) = 0;
+        }
+    }
+    bytes.len()
+}
 
 /// Per-frame encode metadata mirrored in `glassact_gsc.h`.
 #[repr(C)]
@@ -169,16 +188,8 @@ pub unsafe extern "C" fn ggsc_copy_gpu_device_name(dst: *mut c_char, dst_cap: us
         let Ok(Some(name)) = catch_unwind(MetalContext::default_capable_device_name) else {
             return 0;
         };
-        let bytes = name.as_bytes();
-        if !dst.is_null() && dst_cap > 0 {
-            let copy_len = bytes.len().min(dst_cap - 1);
-            // SAFETY: caller guarantees `dst` is writable for `dst_cap` bytes.
-            unsafe {
-                ptr::copy_nonoverlapping(bytes.as_ptr(), dst.cast::<u8>(), copy_len);
-                *dst.add(copy_len) = 0;
-            }
-        }
-        bytes.len()
+        // SAFETY: forwards caller's `(dst, dst_cap)` contract.
+        unsafe { copy_cstr_truncating(&name, dst, dst_cap) }
     }
     #[cfg(not(any(target_os = "macos", target_os = "ios")))]
     {
@@ -187,8 +198,9 @@ pub unsafe extern "C" fn ggsc_copy_gpu_device_name(dst: *mut c_char, dst_cap: us
     }
 }
 
-/// Compiles and caches the 35 `GSC4` Metal encoder compute pipelines process-wide (macOS).
+/// Compiles and caches the 41 `GSC4` Metal encoder compute pipelines process-wide (macOS).
 /// Writes compile duration in seconds to `out_compile_s` when non-null. Returns `1` on success.
+/// On failure (`0`), call `ggsc_copy_metal_encoder_warmup_error` for the Metal diagnostic string.
 ///
 /// # Safety
 /// `out_compile_s` must be null or a valid writable pointer.
@@ -196,8 +208,13 @@ pub unsafe extern "C" fn ggsc_copy_gpu_device_name(dst: *mut c_char, dst_cap: us
 pub unsafe extern "C" fn ggsc_metal_encoder_warmup(out_compile_s: *mut f64) -> c_int {
     #[cfg(target_os = "macos")]
     {
-        let Ok(Ok((_name, secs))) = catch_unwind(warmup_encoder_pipelines) else {
-            return 0;
+        let secs = match catch_unwind(warmup_encoder_pipelines) {
+            Ok(Ok((_name, secs))) => secs,
+            Ok(Err(_)) => return 0,
+            Err(_) => {
+                ENCODER_WARMUP_PANICKED.store(true, Ordering::Release);
+                return 0;
+            }
         };
         if !out_compile_s.is_null() {
             // SAFETY: caller guarantees `out_compile_s` is writable.
@@ -210,6 +227,36 @@ pub unsafe extern "C" fn ggsc_metal_encoder_warmup(out_compile_s: *mut f64) -> c
     #[cfg(not(target_os = "macos"))]
     {
         let _ = out_compile_s;
+        0
+    }
+}
+
+/// Copies the cached UTF-8 Metal compiler / pipeline error from a failed
+/// `ggsc_metal_encoder_warmup` into `dst` (NUL-terminated when `dst_cap > 0`).
+/// Returns the full UTF-8 byte length (excluding NUL), or `0` if warmup succeeded or has not failed.
+///
+/// # Safety
+/// `dst` must be writable for `dst_cap` bytes when non-null and `dst_cap > 0`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ggsc_copy_metal_encoder_warmup_error(
+    dst: *mut c_char,
+    dst_cap: usize,
+) -> usize {
+    #[cfg(target_os = "macos")]
+    {
+        let msg = if let Some(err) = encoder_pipelines_error() {
+            err
+        } else if ENCODER_WARMUP_PANICKED.load(Ordering::Acquire) {
+            "GSC4 Metal encoder warmup panicked"
+        } else {
+            return 0;
+        };
+        // SAFETY: forwards caller's `(dst, dst_cap)` contract.
+        unsafe { copy_cstr_truncating(msg, dst, dst_cap) }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (dst, dst_cap);
         0
     }
 }
@@ -981,11 +1028,27 @@ mod tests {
             assert_eq!(slice::from_raw_parts(out_p, out_l), &f1.recon.to_bgra()[..]);
 
             // If Metal GPU is available (unsandboxed M4 Pro), also test Metal encoder + Metal decoder C ABI!
+            let mut err_buf = [0x7f as c_char; 16];
+            assert_eq!(ggsc_copy_metal_encoder_warmup_error(ptr::null_mut(), 0), 0);
+            assert_eq!(copy_cstr_truncating("abcdef", ptr::null_mut(), 0), 6);
+            assert_eq!(
+                copy_cstr_truncating("abcdef", err_buf.as_mut_ptr(), 4),
+                6,
+                "returns full length while truncating + NUL-terminating dst"
+            );
+            assert_eq!(
+                slice::from_raw_parts(err_buf.as_ptr().cast::<u8>(), 4),
+                b"abc\0"
+            );
             if ggsc_has_capable_gpu() != 0 {
                 let mut name_buf = [0 as c_char; 128];
                 assert!(ggsc_copy_gpu_device_name(name_buf.as_mut_ptr(), name_buf.len()) > 0);
                 assert!(ggsc_metal_recommended_max_working_set_size() > 0);
                 assert_eq!(ggsc_metal_encoder_warmup(ptr::null_mut()), 1);
+                assert_eq!(
+                    ggsc_copy_metal_encoder_warmup_error(err_buf.as_mut_ptr(), err_buf.len()),
+                    0
+                );
                 assert_eq!(ggsc_metal_encoder_is_ready(), 1);
                 assert_eq!(ggsc_metal_decoder_warmup(ptr::null_mut()), 1);
 

@@ -6579,20 +6579,35 @@ kernel void k_enc_ingest_ycc_and_diff(
 
 // --- Multi-Ref Global MV Discovery (CB 1 Inter) ---
 
+// 32-bit Apple7+ (M1+) reference hash table entry (`device atomic_uint*`):
+//   bits 31..28: 4-bit folded hash tag `tag4`
+//   bits 27..14: `0x3FFFu - py` (14-bit inverted Y; valid for all `height <= 16,384` since `py + 8 <= height`)
+//   bits 13..0 : `0x3FFFu - px` (14-bit inverted X; valid for all `width <= 16,384` since `px + 8 <= width`)
+// Because `px <= 16,376` and `py <= 16,376`, every populated entry is `>= (7u << 14) | 7u > 0u`,
+// reserving `0u` strictly for empty buckets without spending a tag bit, while `atomic_fetch_max_explicit`
+// resolves collisions deterministically (highest `tag4`, then top-most `py`, then left-most `px`).
+inline uint ref_hash_tag4(ulong h) {
+    return (uint(h >> 60) ^ uint(h >> 44) ^ uint(h >> 28)) & 0xFu;
+}
+
+inline uint pack_ref_hash_entry(uint tag4, uint px, uint py) {
+    return (tag4 << 28) | ((0x3FFFu - py) << 14) | (0x3FFFu - px);
+}
+
 kernel void k_enc_clear_ref_hash(
-    device ulong4* ref_hash_tables [[buffer(0)]],
+    device uint4* ref_hash_tables [[buffer(0)]],
     constant EncodeUniforms& u [[buffer(1)]],
     uint gid [[thread_position_in_grid]]
 ) {
     constexpr uint N4 = REF_HT_SIZE >> 2;
     if (gid >= N4) return;
     uint slot = u.hash_build_slot;
-    ref_hash_tables[ulong(slot) * ulong(N4) + ulong(gid)] = ulong4(0UL);
+    ref_hash_tables[ulong(slot) * ulong(N4) + ulong(gid)] = uint4(0u);
 }
 
 kernel void k_enc_build_ref_hash(
     device const uint* src_bgr_dpb [[buffer(0)]],
-    device atomic_ulong* ref_hash_tables [[buffer(1)]], // 7 * REF_HT_SIZE
+    device atomic_uint* ref_hash_tables [[buffer(1)]], // 7 * REF_HT_SIZE
     constant EncodeUniforms& u [[buffer(2)]],
     uint2 gid [[thread_position_in_grid]],
     uint2 tgid [[threadgroup_position_in_grid]],
@@ -6655,9 +6670,8 @@ kernel void k_enc_build_ref_hash(
         }
         if (diff == 0u) return;
         uint idx = uint(h) & REF_HT_MASK;
-        uint tag = uint(h >> 32) | 1u;
-        ulong val = (ulong(tag) << 32) | (ulong(0xFFFFu - py) << 16) | ulong(0xFFFFu - px);
-        atomic_max_explicit(&ref_hash_tables[ulong(slot) * ulong(REF_HT_SIZE) + ulong(idx)], val, memory_order_relaxed);
+        uint val = pack_ref_hash_entry(ref_hash_tag4(h), px, py);
+        atomic_fetch_max_explicit(&ref_hash_tables[ulong(slot) * ulong(REF_HT_SIZE) + ulong(idx)], val, memory_order_relaxed);
         return;
     }
 
@@ -6667,9 +6681,8 @@ kernel void k_enc_build_ref_hash(
     ulong h = 0UL;
     if (!hash_patch_bgr_8x8_nonflat(bgr, u.width, px, py, h)) return;
     uint idx = uint(h) & REF_HT_MASK;
-    uint tag = uint(h >> 32) | 1u;
-    ulong val = (ulong(tag) << 32) | (ulong(0xFFFFu - py) << 16) | ulong(0xFFFFu - px);
-    atomic_max_explicit(&ref_hash_tables[ulong(slot) * ulong(REF_HT_SIZE) + ulong(idx)], val, memory_order_relaxed);
+    uint val = pack_ref_hash_entry(ref_hash_tag4(h), px, py);
+    atomic_fetch_max_explicit(&ref_hash_tables[ulong(slot) * ulong(REF_HT_SIZE) + ulong(idx)], val, memory_order_relaxed);
 }
 
 kernel void k_enc_prep_gmv_indirect(
@@ -6733,7 +6746,7 @@ inline void vote_gmv_key(
 
 kernel void k_enc_global_mv_vote_int(
     device const uint* src_bgr_dpb [[buffer(0)]],
-    device const ulong* ref_hash_tables [[buffer(1)]],
+    device const uint* ref_hash_tables [[buffer(1)]],
     device const uint* wl_sb32_changed [[buffer(2)]],
     device atomic_uint* vote_keys [[buffer(3)]],
     device atomic_uint* vote_counts [[buffer(4)]],
@@ -6786,26 +6799,47 @@ kernel void k_enc_global_mv_vote_int(
                 ? hash_patch_bgra_8x8(bgra_in, u.src_row_bytes, x + ox, y + oy)
                 : hash_patch_bgr_8x8(cur_bgr, u.width, x + ox, y + oy);
             uint idx = uint(h) & REF_HT_MASK;
-            uint tag = uint(h >> 32) | 1u;
+            uint tag4 = ref_hash_tag4(h);
             uint m = rem_mask;
             while (m != 0u) {
                 uint ridx = ctz(m);
                 m &= m - 1u;
                 uint ref_slot = u.slot_src_idx[ridx];
-                ulong entry = ref_hash_tables[ulong(ref_slot) * ulong(REF_HT_SIZE) + ulong(idx)];
-                if (uint(entry >> 32) == tag) {
-                    int sx = int(0xFFFFu - uint(entry & 0xFFFFUL));
-                    int sy = int(0xFFFFu - uint((entry >> 16) & 0xFFFFUL));
-                    int mvx = sx - int(x + ox);
-                    int mvy = sy - int(y + oy);
-                    bool allow_zero = (ridx > 0u);
-                    if ((allow_zero || mvx != 0 || mvy != 0) && abs(mvx) <= 2048 && abs(mvy) <= 2048) {
-                        uint key = 0x80000000u
-                                 | ((ridx & 7u) << 26)
-                                 | (uint(mvx + 2048) << 13)
-                                 | uint(mvy + 2048);
-                        vote_gmv_key(vote_keys, vote_counts, key);
-                        rem_mask &= ~(1u << ridx);
+                uint entry = ref_hash_tables[ulong(ref_slot) * ulong(REF_HT_SIZE) + ulong(idx)];
+                if (entry != 0u && (entry >> 28) == tag4) {
+                    uint usx = 0x3FFFu - (entry & 0x3FFFu);
+                    uint usy = 0x3FFFu - ((entry >> 14) & 0x3FFFu);
+                    if (usx + 8u <= u.width && usy + 8u <= u.height) {
+                        int mvx = int(usx) - int(x + ox);
+                        int mvy = int(usy) - int(y + oy);
+                        bool allow_zero = (ridx > 0u);
+                        if ((allow_zero || mvx != 0 || mvy != 0) && abs(mvx) <= 2048 && abs(mvy) <= 2048) {
+                            // Verify exact 8x8 24-bit BGR patch equality so 1/16 `tag4` bucket collisions
+                            // never prematurely clear `rem_mask` or overflow `GMV_VOTE_SIZE` non-deterministically.
+                            device const uint* ref_bgr = src_bgr_ro(src_bgr_dpb, ref_slot, u);
+                            bool exact = true;
+                            for (uint r = 0u; r < 8u && exact; ++r) {
+                                uint ref_row = (usy + r) * u.width + usx;
+                                uint cur_row = (y + oy + r) * u.width + (x + ox);
+                                for (uint c = 0u; c < 8u; ++c) {
+                                    uint cv = use_bgra
+                                        ? load_bgra_rgb24(bgra_in, u.src_row_bytes, x + ox + c, y + oy + r)
+                                        : cur_bgr[cur_row + c];
+                                    if (cv != ref_bgr[ref_row + c]) {
+                                        exact = false;
+                                        break;
+                                    }
+                                }
+                            }
+                            if (exact) {
+                                uint key = 0x80000000u
+                                         | ((ridx & 7u) << 26)
+                                         | (uint(mvx + 2048) << 13)
+                                         | uint(mvy + 2048);
+                                vote_gmv_key(vote_keys, vote_counts, key);
+                                rem_mask &= ~(1u << ridx);
+                            }
+                        }
                     }
                 }
             }
