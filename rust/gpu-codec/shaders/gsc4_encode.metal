@@ -103,6 +103,10 @@ constant uint EF_SKIP_UNCHANGED_BGR    = 1u << 9;
 constant uint EF_SPARSE_IN_PLACE       = 1u << 10;
 constant uint EF_PRESCREEN_ACTIVE_ONLY = 1u << 11;
 constant uint EF_REFINE_PASS           = 1u << 12;
+constant uint EF_SUB420_ONLY           = 1u << 13;
+constant uint EF_CHROMA_LF_ONLY        = 1u << 14;
+constant uint EF_COMPACT_SYNC          = 1u << 15;
+constant uint EF_HIGH_CHURN_FAST       = 1u << 16;
 
 // Single-SIMD (32) threadgroup size for MB16 Pass 2B & Pass 3A (matches `MB16_TG` in `metal_encoder.rs`).
 constant uint MB16_TG = 32u;
@@ -1665,7 +1669,8 @@ inline bool tg_quantize_fast_probe_mt(
     threadgroup uint* tg_red,
     thread float& out_bits,
     thread float& out_sse,
-    uint tid
+    uint tid,
+    bool lf_only = false
 ) {
     constexpr uint CNT = N * N;
     constexpr uint LOG2_N = (N == 4u) ? 2u : ((N == 8u) ? 3u : ((N == 16u) ? 4u : 5u));
@@ -1699,9 +1704,11 @@ inline bool tg_quantize_fast_probe_mt(
     float lane_zd = 0.0f;
     float lane_d = 0.0f;
     float lane_b = 0.0f;
+    constexpr uint LF_DIAG_CAP = N >> 2;
     for (uint pos = tid; pos < CNT; pos += TG) {
         uint gx = pos & N_MASK;
         uint gy = pos >> LOG2_N;
+        bool drop_ac = lf_only && (gx >= 4u || gy >= 4u || (gx + gy) > LF_DIAG_CAP);
         int step;
         uint recip;
         if (is_dct) {
@@ -1718,7 +1725,7 @@ inline bool tg_quantize_fast_probe_mt(
         lane_zd += zd;
         int a = abs(v);
         int zbin = (step * 11 + 8) >> 4;
-        if (a >= zbin) {
+        if (!drop_ac && a >= zbin) {
             int rnd = (step * 5 + 8) >> 4;
             uint qm = uint(min(fast_div_pos_exact(a + rnd, step, recip), 4095));
             float qs = (v < 0) ? -float(qm) : float(qm);
@@ -1790,10 +1797,11 @@ inline bool tg_quantize_fast_probe_t(
     threadgroup int* tmp,
     thread float& out_bits,
     thread float& out_sse,
-    uint tid
+    uint tid,
+    bool lf_only = false
 ) {
     return tg_quantize_fast_probe_mt<N, 32u>(
-        residual, tx, qstep, is_chroma, lambda_eff, lut, raw_or_dq, tmp, nullptr, out_bits, out_sse, tid
+        residual, tx, qstep, is_chroma, lambda_eff, lut, raw_or_dq, tmp, nullptr, out_bits, out_sse, tid, lf_only
     );
 }
 
@@ -1817,7 +1825,8 @@ inline bool tg_quantize_rdoq_cg_mt(
     threadgroup uint* tg_red,
     thread float& out_bits,
     thread float& out_sse,
-    uint tid
+    uint tid,
+    bool lf_only = false
 ) {
     constexpr uint CNT = N * N;
     constexpr uint M = N >> 2;
@@ -1915,11 +1924,15 @@ inline bool tg_quantize_rdoq_cg_mt(
     // 2. Parallel initial rounding + exact `total_zero_d` + initial `tg_mag` (for parallel level trim!)
     uint local_nz = 0u;
     float lane_zd = 0.0f;
+    constexpr uint LF_DIAG_CAP = N >> 2;
     for (uint pos = tid; pos < CNT; pos += TG) {
+        uint gx = pos & N_MASK;
+        uint gy = pos >> LOG2_N;
+        bool drop_ac = lf_only && (gx >= 4u || gy >= 4u || (gx + gy) > LF_DIAG_CAP);
         int step;
         uint recip;
         if (is_dct) {
-            uint fidx = freq_idx_t<N>(pos & N_MASK, pos >> LOG2_N);
+            uint fidx = freq_idx_t<N>(gx, gy);
             step = qsteps[fidx];
             recip = qrecips[fidx];
         } else {
@@ -1931,7 +1944,7 @@ inline bool tg_quantize_rdoq_cg_mt(
         lane_zd += (vf * vf) * inv_scale2;
         int a = abs(v);
         short q = 0;
-        if (a >= (step >> 1)) {
+        if (!drop_ac && a >= (step >> 1)) {
             int rnd = (step * 15 + 16) >> 5;
             int qm = min(fast_div_pos_exact(a + rnd, step, recip), 4095);
             q = (v < 0) ? short(-qm) : short(qm);
@@ -2438,11 +2451,12 @@ inline bool tg_quantize_rdoq_cg_t(
     threadgroup uchar* tg_mag,
     thread float& out_bits,
     thread float& out_sse,
-    uint tid
+    uint tid,
+    bool lf_only = false
 ) {
     return tg_quantize_rdoq_cg_mt<N, NEED_RECON, 32u>(
         residual, tx, qstep, is_chroma, lambda_eff, lut,
-        q2d, raw_or_dq, tmp, recon_res, tg_mag, nullptr, out_bits, out_sse, tid
+        q2d, raw_or_dq, tmp, recon_res, tg_mag, nullptr, out_bits, out_sse, tid, lf_only
     );
 }
 
@@ -2998,6 +3012,8 @@ inline void tg_search_motion_mt(
     const int dxs[4] = { 1, -1, 0, 0 };
     const int dys[4] = { 0, 0, 1, -1 };
     uint start_si = (n == 8u) ? 2u : ((n == 16u) ? 1u : 0u);
+    bool high_churn_fast = (u.enable_flags & EF_HIGH_CHURN_FAST) != 0u;
+    if (high_churn_fast && n < 32u && start_si < 2u) start_si = 2u;
     if ((best_sse <= cnt_f * 5.0f || (best_base < 15u && best_sse <= cnt_f * 20.0f)) && start_si < 2u) start_si = 2u;
     if (best_base < 15u && best_sse <= max(cnt_f * 8.0f, 0.22f * u.q_px * u.q_px * cnt_f) && start_si < 4u) start_si = 4u;
     bool base_int = ((uint(base_gx) & 3u) == 0u) && ((uint(base_gy) & 3u) == 0u);
@@ -3143,7 +3159,12 @@ inline void tg_search_motion_mt(
     float qpel_floor = (best_base < 15u && best_dx == 0 && best_dy == 0)
         ? max(cnt_f * ((n == 8u) ? 3.5f : 2.0f), 0.11f * u.q_px * u.q_px * cnt_f)
         : (cnt_f * ((n == 8u) ? 3.5f : 2.0f));
+    bool skip_hc_qpel = high_churn_fast
+                     && (u.qstep >= 48)
+                     && ((best_base == 15u && best_dx == 0 && best_dy == 0)
+                         || best_sse > 0.16f * u.q_px * u.q_px * cnt_f);
     bool do_qpel = (u.enable_flags & EF_QPEL) != 0u
+                && !skip_hc_qpel
                 && best_sse > qpel_floor
                 && best_sse < 3.5f * u.q_px * u.q_px * cnt_f + ((n == 32u) ? 40000.0f : ((n == 16u) ? 12000.0f : 4000.0f));
     if (do_qpel) {
@@ -4312,6 +4333,8 @@ inline ResidResult tg_encode_resid_8_mt(
     bool best_nz_cg = false;
 
     if (sse_c_zero > c_gate) {
+        bool sub420_only = en_adapt_c && ((u.enable_flags & EF_SUB420_ONLY) != 0u);
+        bool lf_c = en_adapt_c && ((u.enable_flags & EF_CHROMA_LF_ONLY) != 0u);
         if (en_adapt_c) {
             int q420 = chroma_qstep_420_for(u.chroma_qstep);
             if (FAST_PROBE) {
@@ -4326,7 +4349,7 @@ inline ResidResult tg_encode_resid_8_mt(
                     float d_co = 0.0f;
                     nz_co = tg_quantize_fast_probe_mt<4u, TG>(
                         tg_small, TX_DCT_DCT, q420, true, c_lam / (W_CO * 4.0f), lut,
-                        tg_raw, tg_tmp, tg_red, b_co, d_co, tid
+                        tg_raw, tg_tmp, tg_red, b_co, d_co, tid, lf_c
                     );
                     if (nz_co) sse_co_420 = (var_co * 0.88f + 4.0f * d_co) * W_CO;
                 }
@@ -4340,7 +4363,7 @@ inline ResidResult tg_encode_resid_8_mt(
                     float d_cg = 0.0f;
                     nz_cg = tg_quantize_fast_probe_mt<4u, TG>(
                         tg_small, TX_DCT_DCT, q420, true, c_lam / (W_CG * 4.0f), lut,
-                        tg_raw, tg_tmp, tg_red, b_cg, d_cg, tid
+                        tg_raw, tg_tmp, tg_red, b_cg, d_cg, tid, lf_c
                     );
                     if (nz_cg) sse_cg_420 = (var_cg * 0.88f + 4.0f * d_cg) * W_CG;
                 }
@@ -4364,7 +4387,7 @@ inline ResidResult tg_encode_resid_8_mt(
                     float d_co_dummy = 0.0f;
                     nz_co = tg_quantize_rdoq_cg_mt<4u, true, TG>(
                         tg_small, TX_DCT_DCT, q420, true, c_lam / (W_CO * 4.0f), lut,
-                        tg_q, tg_raw, tg_tmp, tg_rec, tg_mag, tg_red, b_co, d_co_dummy, tid
+                        tg_q, tg_raw, tg_tmp, tg_rec, tg_mag, tg_red, b_co, d_co_dummy, tid, lf_c
                     );
                     if (nz_co) {
                         tg_upsample_2x_bilinear<TG>(tg_rec, 4u, tg_res, tg_tmp, tid);
@@ -4388,7 +4411,7 @@ inline ResidResult tg_encode_resid_8_mt(
                     float d_cg_dummy = 0.0f;
                     nz_cg = tg_quantize_rdoq_cg_mt<4u, true, TG>(
                         tg_small, TX_DCT_DCT, q420, true, c_lam / (W_CG * 4.0f), lut,
-                        tg_q, tg_raw, tg_tmp, tg_rec, tg_mag, tg_red, b_cg, d_cg_dummy, tid
+                        tg_q, tg_raw, tg_tmp, tg_rec, tg_mag, tg_red, b_cg, d_cg_dummy, tid, lf_c
                     );
                     if (nz_cg) {
                         tg_upsample_2x_bilinear<TG>(tg_rec, 4u, tg_cand, tg_tmp, tid);
@@ -4426,7 +4449,7 @@ inline ResidResult tg_encode_resid_8_mt(
         }
 
         // Full 4:4:4 chroma check (fast-probe pre-screen when 4:2:0 was tried -> full RDOQ only if competitive!)
-        bool allow_444 = !en_adapt_c || (!FAST_PROBE && (best_c_sse > c_lam * 4.5714286f));
+        bool allow_444 = !sub420_only && (!en_adapt_c || (!FAST_PROBE && (best_c_sse > c_lam * 4.5714286f)));
         if (allow_444) {
             uint ctx_c = (best_tx == TX_IDTX) ? TX_IDTX : TX_DCT_DCT;
             bool run_full_444 = !en_adapt_c;
@@ -4772,6 +4795,8 @@ inline ResidResult tg_encode_resid_16_mt(
     bool best_nz_cg = false;
 
     if (sse_c_zero > c_gate) {
+        bool sub420_only = en_adapt_c && ((u.enable_flags & EF_SUB420_ONLY) != 0u);
+        bool lf_c = en_adapt_c && ((u.enable_flags & EF_CHROMA_LF_ONLY) != 0u);
         if (en_adapt_c) {
             int q420 = chroma_qstep_420_for(u.chroma_qstep);
             if (FAST_PROBE) {
@@ -4785,7 +4810,7 @@ inline ResidResult tg_encode_resid_16_mt(
                     float d_co = 0.0f;
                     nz_co = tg_quantize_fast_probe_mt<8u, TG>(
                         tg_small, TX_DCT_DCT, q420, true, c_lam / (W_CO * 4.0f), lut,
-                        tg_raw, tg_tmp, tg_red, b_co, d_co, tid
+                        tg_raw, tg_tmp, tg_red, b_co, d_co, tid, lf_c
                     );
                     if (nz_co) sse_co_420 = (var_co * 0.88f + 4.0f * d_co) * W_CO;
                 }
@@ -4799,7 +4824,7 @@ inline ResidResult tg_encode_resid_16_mt(
                     float d_cg = 0.0f;
                     nz_cg = tg_quantize_fast_probe_mt<8u, TG>(
                         tg_small, TX_DCT_DCT, q420, true, c_lam / (W_CG * 4.0f), lut,
-                        tg_raw, tg_tmp, tg_red, b_cg, d_cg, tid
+                        tg_raw, tg_tmp, tg_red, b_cg, d_cg, tid, lf_c
                     );
                     if (nz_cg) sse_cg_420 = (var_cg * 0.88f + 4.0f * d_cg) * W_CG;
                 }
@@ -4822,7 +4847,7 @@ inline ResidResult tg_encode_resid_16_mt(
                     float d_co = 0.0f;
                     nz_co = tg_quantize_rdoq_cg_mt<8u, false, TG>(
                         tg_small, TX_DCT_DCT, q420, true, c_lam / (W_CO * 4.0f), lut,
-                        tg_q, tg_raw, tg_tmp, tg_small, tg_mag, tg_red, b_co, d_co, tid
+                        tg_q, tg_raw, tg_tmp, tg_small, tg_mag, tg_red, b_co, d_co, tid, lf_c
                     );
                     if (nz_co) {
                         sse_co_420 = (var_co * 0.88f + 4.0f * d_co) * W_CO;
@@ -4842,7 +4867,7 @@ inline ResidResult tg_encode_resid_16_mt(
                     float d_cg = 0.0f;
                     nz_cg = tg_quantize_rdoq_cg_mt<8u, false, TG>(
                         tg_small, TX_DCT_DCT, q420, true, c_lam / (W_CG * 4.0f), lut,
-                        tg_q, tg_raw, tg_tmp, tg_small, tg_mag, tg_red, b_cg, d_cg, tid
+                        tg_q, tg_raw, tg_tmp, tg_small, tg_mag, tg_red, b_cg, d_cg, tid, lf_c
                     );
                     if (nz_cg) {
                         sse_cg_420 = (var_cg * 0.88f + 4.0f * d_cg) * W_CG;
@@ -4868,7 +4893,7 @@ inline ResidResult tg_encode_resid_16_mt(
         }
 
         // Full 4:4:4 check on 16x16
-        bool allow_444 = !en_adapt_c || (!FAST_PROBE && (best_c_sse > c_lam * (256.0f / 14.0f)));
+        bool allow_444 = !sub420_only && (!en_adapt_c || (!FAST_PROBE && (best_c_sse > c_lam * (256.0f / 14.0f))));
         if (allow_444) {
             uint ctx_c = (best_tx == TX_IDTX) ? TX_IDTX : TX_DCT_DCT;
             if (FAST_PROBE) {
@@ -5140,6 +5165,8 @@ inline ResidResult tg_encode_resid_16_from_res_rdoq_mt(
     bool best_nz_cg = false;
 
     if (sse_c_zero > c_gate) {
+        bool sub420_only = en_adapt_c && ((u.enable_flags & EF_SUB420_ONLY) != 0u);
+        bool lf_c = en_adapt_c && ((u.enable_flags & EF_CHROMA_LF_ONLY) != 0u);
         if (en_adapt_c) {
             int q420 = chroma_qstep_420_for(u.chroma_qstep);
             float b_co = sym_cost(lut, CTX_CBP_C, 0u);
@@ -5150,7 +5177,7 @@ inline ResidResult tg_encode_resid_16_from_res_rdoq_mt(
                 float d_co = 0.0f;
                 nz_co = tg_quantize_rdoq_cg_mt<8u, false, TG>(
                     tg_small, TX_DCT_DCT, q420, true, c_lam / (W_CO * 4.0f), lut,
-                    tg_q, tg_raw, tg_raw, nullptr, tg_mag, nullptr, b_co, d_co, tid
+                    tg_q, tg_raw, tg_raw, nullptr, tg_mag, nullptr, b_co, d_co, tid, lf_c
                 );
                 if (nz_co) {
                     sse_co_420 = (var_co * 0.88f + 4.0f * d_co) * W_CO;
@@ -5165,7 +5192,7 @@ inline ResidResult tg_encode_resid_16_from_res_rdoq_mt(
                 float d_cg = 0.0f;
                 nz_cg = tg_quantize_rdoq_cg_mt<8u, false, TG>(
                     tg_small, TX_DCT_DCT, q420, true, c_lam / (W_CG * 4.0f), lut,
-                    tg_q, tg_raw, tg_raw, nullptr, tg_mag, nullptr, b_cg, d_cg, tid
+                    tg_q, tg_raw, tg_raw, nullptr, tg_mag, nullptr, b_cg, d_cg, tid, lf_c
                 );
                 if (nz_cg) {
                     sse_cg_420 = (var_cg * 0.88f + 4.0f * d_cg) * W_CG;
@@ -5187,7 +5214,7 @@ inline ResidResult tg_encode_resid_16_from_res_rdoq_mt(
             }
         }
 
-        bool allow_444 = !en_adapt_c || (best_c_sse > c_lam * (256.0f / 14.0f));
+        bool allow_444 = !sub420_only && (!en_adapt_c || (best_c_sse > c_lam * (256.0f / 14.0f)));
         if (allow_444) {
             uint ctx_c = (best_tx == TX_IDTX) ? TX_IDTX : TX_DCT_DCT;
             bool run_full_444 = !en_adapt_c;
@@ -5613,7 +5640,8 @@ inline ResidResult tg_encode_resid_32_write_pred_rdoq_mt(
     thread bool& out_skip_resid,
     thread bool& out_dc_drift,
     thread float out_q_sse_y[4],
-    uint tid
+    uint tid,
+    bool bimodal_ui = false
 ) {
     ResidResult rr;
     rr.tx_y = uchar(TX_DCT_DCT);
@@ -5676,10 +5704,16 @@ inline ResidResult tg_encode_resid_32_write_pred_rdoq_mt(
     float y_sse = sse_y_nr;
     bool nz_y = false;
     threadgroup uint* red_a = (threadgroup uint*)(tg_a + 512);
-    if (!check_no_resid || sse_y_nr > u.lambda * 2.5f || abs(sum_d) > 128) {
+    bool compact_sync_intra = is_intra && ((u.enable_flags & EF_COMPACT_SYNC) != 0u);
+    bool run_y_rdoq = compact_sync_intra
+        ? (sse_y_nr > (bimodal_ui ? 0.85f : 2.2f) * u.q_px * u.q_px * 1024.0f)
+        : (!check_no_resid || (sse_y_nr > u.lambda * 2.5f) || (abs(sum_d) > 128));
+    bool lf_y32 = compact_sync_intra
+               || (!is_intra && ((u.enable_flags & EF_HIGH_CHURN_FAST) != 0u) && !bimodal_ui && (u.qstep >= 112));
+    if (run_y_rdoq) {
         nz_y = tg_quantize_rdoq_cg_mt<32u, false, TG>(
             tg_a, TX_DCT_DCT, u.qstep, false, u.lambda, lut,
-            tg_b, tg_raw, tg_raw, tg_a, (threadgroup uchar*)tg_a, red_a, y_cbits, y_sse, tid
+            tg_b, tg_raw, tg_raw, tg_a, (threadgroup uchar*)tg_a, red_a, y_cbits, y_sse, tid, lf_y32
         );
     }
     float y_bits = sym_cost(lut, tx_ctx, TX_DCT_DCT) + y_cbits;
@@ -5759,7 +5793,9 @@ inline ResidResult tg_encode_resid_32_write_pred_rdoq_mt(
     float c_gate = smooth_dct ? (c_lam * 1.5f) : (u.lambda * 2.5f);
     float c_plane_gate = smooth_dct ? (c_lam * 0.4f) : (u.lambda * 0.5f);
 
-    if (en_adapt_c) {
+    if (compact_sync_intra) {
+        // Explicit compact sync keyframe: Pass 1 Coarse already transmitted 1/8-scale Co/Cg!
+    } else if (en_adapt_c) {
         if (sse_co_zero > c_plane_gate) {
             var_co = tg_downsample_2x_with_var_mt<TG>(tg_a, 32u, tg_sm_co, (threadgroup uint*)tg_b, tid);
         }
@@ -5829,8 +5865,10 @@ inline ResidResult tg_encode_resid_32_write_pred_rdoq_mt(
     float best_c_bits = bits_c_zero;
     float best_c_cost = sse_c_zero + c_lam * bits_c_zero;
 
-    if (sse_c_zero > c_gate) {
+    if (!compact_sync_intra && sse_c_zero > c_gate) {
         if (en_adapt_c) {
+            bool lf_c = ((u.enable_flags & EF_CHROMA_LF_ONLY) != 0u)
+                     || (!is_intra && ((u.enable_flags & EF_HIGH_CHURN_FAST) != 0u) && (u.qstep >= 83));
             int q420 = chroma_qstep_420_for(u.chroma_qstep);
             threadgroup short* tg_co_q  = tg_b;
             threadgroup short* tg_cg_q  = tg_b + 256;
@@ -5844,7 +5882,7 @@ inline ResidResult tg_encode_resid_32_write_pred_rdoq_mt(
                 float d_co = 0.0f;
                 nz_co_420 = tg_quantize_rdoq_cg_mt<16u, false, TG>(
                     tg_sm_co, TX_DCT_DCT, q420, true, c_lam / (W_CO * 4.0f), lut,
-                    tg_co_q, tg_raw, tg_raw, tg_sm_co, tg_mag16, red_b, b_co, d_co, tid
+                    tg_co_q, tg_raw, tg_raw, tg_sm_co, tg_mag16, red_b, b_co, d_co, tid, lf_c
                 );
                 if (nz_co_420) sse_co_420 = (var_co * 0.88f + 4.0f * d_co) * W_CO;
             }
@@ -5857,7 +5895,7 @@ inline ResidResult tg_encode_resid_32_write_pred_rdoq_mt(
                 float d_cg = 0.0f;
                 nz_cg_420 = tg_quantize_rdoq_cg_mt<16u, false, TG>(
                     tg_sm_cg, TX_DCT_DCT, q420, true, c_lam / (W_CG * 4.0f), lut,
-                    tg_cg_q, tg_raw, tg_raw, tg_sm_cg, tg_mag16, red_b, b_cg, d_cg, tid
+                    tg_cg_q, tg_raw, tg_raw, tg_sm_cg, tg_mag16, red_b, b_cg, d_cg, tid, lf_c
                 );
                 if (nz_cg_420) sse_cg_420 = (var_cg * 0.88f + 4.0f * d_cg) * W_CG;
             }
@@ -7380,6 +7418,64 @@ kernel void k_enc_sb32_inter(
 
     tg_read_block_plane<32u>(ycc_plane_ro(cur_ycc, 0u, u), u.width, u.height, x0, y0, 32u, tg_a, tid);
     bool bimodal_ui = tg_is_bimodal_ui_32(tg_a, tid);
+    bool high_churn_fast = (u.enable_flags & EF_HIGH_CHURN_FAST) != 0u;
+
+    // Fast zero-MV stationary film-grain skip (before motion search, MC, and 32x32 DCT/RDOQ!):
+    if (high_churn_fast && !bimodal_ui && (u.enable_flags & EF_REFINE_PASS) == 0u) {
+        device const short* p0y = recon_plane_ro(recon_dpb, u.prev0_recon_idx, 0u, u);
+        float zq0 = 0.0f, zq1 = 0.0f, zq2 = 0.0f, zq3 = 0.0f;
+        int zdy_l = 0;
+        for (uint i = tid; i < 1024u; i += 32u) {
+            uint r = i >> 5, c = i & 31u;
+            int d = int(tg_a[i]) - int(p0y[(y0 + r) * u.width + (x0 + c)]);
+            zdy_l += d;
+            float d2 = float(d * d);
+            uint q = ((i >> 9) << 1) | ((i >> 4) & 1u);
+            if (q == 0u) zq0 += d2;
+            else if (q == 1u) zq1 += d2;
+            else if (q == 2u) zq2 += d2;
+            else zq3 += d2;
+        }
+        zq0 = simd_sum(zq0); zq1 = simd_sum(zq1); zq2 = simd_sum(zq2); zq3 = simd_sum(zq3);
+        int zsum_dy = simd_sum(zdy_l);
+        float zmax_qy = max(max(zq0, zq1), max(zq2, zq3));
+        if (zmax_qy <= max(u.lambda * 3.5f, 0.065f * u.q_px * u.q_px * 256.0f)
+            && abs(zsum_dy) <= max(128, u.qstep * 3)) {
+            device const short* cy_co = ycc_plane_ro(cur_ycc, 1u, u);
+            device const short* p0_co = recon_plane_ro(recon_dpb, u.prev0_recon_idx, 1u, u);
+            device const short* cy_cg = ycc_plane_ro(cur_ycc, 2u, u);
+            device const short* p0_cg = recon_plane_ro(recon_dpb, u.prev0_recon_idx, 2u, u);
+            float zco_l = 0.0f, zcg_l = 0.0f;
+            int zdco_l = 0, zdcg_l = 0;
+            for (uint i = tid; i < 1024u; i += 32u) {
+                uint idx = (y0 + (i >> 5)) * u.width + (x0 + (i & 31u));
+                int dco = int(cy_co[idx]) - int(p0_co[idx]);
+                int dcg = int(cy_cg[idx]) - int(p0_cg[idx]);
+                zdco_l += dco; zdcg_l += dcg;
+                zco_l += float(dco * dco);
+                zcg_l += float(dcg * dcg);
+            }
+            float zsse = (zq0 + zq1 + zq2 + zq3) + simd_sum(zco_l) * W_CO + simd_sum(zcg_l) * W_CG;
+            int c_dc_lim = max(192, u.chroma_qstep * 3);
+            if (zsse <= max(u.lambda * 14.0f, 0.24f * u.q_px * u.q_px * 1024.0f)
+                && abs(simd_sum(zdco_l)) <= c_dc_lim
+                && abs(simd_sum(zdcg_l)) <= c_dc_lim) {
+                if (u.blit_copied_prev0 == 0u) {
+                    tg_copy_rect_recon<32u>(recon_dpb, u.prev0_recon_idx, recon_dpb, u.cur_recon_idx, x0, y0, 32u, u, tid);
+                }
+                tg_mark_ready_rect(ready, sbx * 4u, sby * 4u, 4u, u.bw, u.bh, 1u, tid);
+                if (tid == 0u) {
+                    GpuSb32Dec d = sb32_dec[sb_idx];
+                    d.kind = SB32_SKIP_ZERO;
+                    d.param = 0u; d.has_resid = 0u; d.tx_y = 0u; d.chroma_mode = 0u;
+                    d.mv_dx_q = 0; d.mv_dy_q = 0;
+                    d.off_y = -1; d.off_co = -1; d.off_cg = -1;
+                    sb32_dec[sb_idx] = d;
+                }
+                return;
+            }
+        }
+    }
 
     // 0. Fast inexact / qpel GlobalSkip check on gmvs[0..4] — also seeds tg_search_motion so gmvs[0..4] are never tested twice!
     int seed_gmv_gi = -1;
@@ -7487,7 +7583,7 @@ kernel void k_enc_sb32_inter(
     // Single-pass exact 8-tap MC + pred write to cur_recon + exact Parseval RDOQ (ZERO 2nd MC, ZERO duplicate DCT!)
     float max_resid_sse = 3.5f * u.q_px * u.q_px * 1024.0f + 40000.0f;
     float mv_bits = sym_cost(lut, CTX_SB32_MODE, 5u) + cost_mv_spec_lut(lut, mv_base, mv_dx, mv_dy, has_globals);
-    float split_ceiling = max(0.65f * u.q_px * u.q_px * 1024.0f, u.lambda * 24.0f + 1.0f);
+    float split_ceiling = max((high_churn_fast ? 1.35f : 0.65f) * u.q_px * u.q_px * 1024.0f, u.lambda * 24.0f + 1.0f);
     float poor_sse_thresh = 1.5f * u.q_px * u.q_px * 1024.0f + 30000.0f;
     float sse_nr = 0.0f;
     bool skip_resid = false;
@@ -7496,7 +7592,7 @@ kernel void k_enc_sb32_inter(
     ResidResult best_rr = tg_encode_resid_32_write_pred_rdoq_mt<32u>(
         cur_ycc, recon_dpb, cur_ycc, cur_ycc, cur_ycc,
         x0, y0, false, ridx, vx, vy, true, true, max_resid_sse, mv_bits, split_ceiling, poor_sse_thresh,
-        u, lut, counters, coeff_pool, tg_a, tg_b, tg_raw, sse_nr, skip_resid, dc_drift_32, q_sse_y, tid
+        u, lut, counters, coeff_pool, tg_a, tg_b, tg_raw, sse_nr, skip_resid, dc_drift_32, q_sse_y, tid, bimodal_ui
     );
     float best_cost32 = (skip_resid && best_rr.sse >= 1e29f)
         ? 1e30f
@@ -7516,16 +7612,24 @@ kernel void k_enc_sb32_inter(
                     || (u.qstep < 48);
     float min_q = min(min(q_sse_y[0], q_sse_y[1]), min(q_sse_y[2], q_sse_y[3]));
     float max_q = max(max(q_sse_y[0], q_sse_y[1]), max(q_sse_y[2], q_sse_y[3]));
+    float pan_ratio = high_churn_fast ? 3.4f : 2.2f;
+    float pan_bias  = high_churn_fast ? (u.lambda * 64.0f) : (u.lambda * 24.0f);
+    float pan_ceil  = (high_churn_fast ? 1.35f : 0.56f) * u.q_px * u.q_px * 1024.0f;
     bool uniform_pan = !bimodal_ui
                     && dense_inter
-                    && (ridx != 0u || vx != 0 || vy != 0)
-                    && (max_q <= min_q * 2.2f + u.lambda * 24.0f)
-                    && (best_cost32 < 0.56f * u.q_px * u.q_px * 1024.0f);
+                    && (high_churn_fast || ridx != 0u || vx != 0 || vy != 0)
+                    && (max_q <= min_q * pan_ratio + pan_bias)
+                    && (best_cost32 < pan_ceil);
+    bool hc_inter_accept = high_churn_fast
+                        && !bimodal_ui
+                        && (u.qstep >= 64)
+                        && (best_cost32 < 1.25f * u.q_px * u.q_px * 1024.0f);
     bool accept_32 = false;
     if ((!best_has_resid && !skip_resid && !dc_drift_32 && sse_nr <= u.lambda * 12.0f)
         || (!best_has_resid && skip_resid && best_rr.sse < 1e29f && sse_nr <= u.lambda * 4.0f)
         || best_cost32 <= u.lambda * 22.0f
-        || uniform_pan) {
+        || uniform_pan
+        || hc_inter_accept) {
         accept_32 = true;
     } else if (best_cost32 < 0.65f * u.q_px * u.q_px * 1024.0f) {
         // Fast single-SIMD Parseval 4x16x16 split probe reusing ALREADY-WRITTEN exact 8-tap pred in cur_recon!
@@ -7565,7 +7669,9 @@ kernel void k_enc_sb32_inter(
                 float qbest = s_rd_ok
                     ? (ssse + u.lambda * (sym_cost(lut, CTX_MB16_MODE, 3u) + cost_solid_color_lut(lut, sc.x, sc.y, sc.z)))
                     : 1e30f;
-                qbest = min(qbest, tg_mb16_split8_ui_proxy_32(sy16, sco16, scg16, u.lambda, sym_cost(lut, CTX_MB16_MODE, 4u), tid));
+                if (!high_churn_fast || bimodal_ui || u.qstep <= 180) {
+                    qbest = min(qbest, tg_mb16_split8_ui_proxy_32(sy16, sco16, scg16, u.lambda, sym_cost(lut, CTX_MB16_MODE, 4u), tid));
+                }
 
                 // SkipZero 16x16 (direct register SSE when `!(ridx == 0 && vx == 0 && vy == 0)` avoids 3 TG stores + 3 barriers!)
                 bool zero_mv_p0 = (ridx == 0u && vx == 0 && vy == 0);
@@ -7648,7 +7754,10 @@ kernel void k_enc_sb32_inter(
             uint pos = atomic_fetch_add_explicit(&counters[CNT_WL_SB32_SPLIT], 1u, memory_order_relaxed);
             wl_sb32_split[pos] = sb_idx;
             bump_indirect_div64(indirect, IND_EXPAND_MB16, pos);
-            float poor_cnt_thresh = clamp(0.45f * u.q_px * u.q_px * 1024.0f + 3072.0f, 6144.0f, 28672.0f);
+            float raw_poor_thresh = (high_churn_fast ? 1.35f : 0.45f) * u.q_px * u.q_px * 1024.0f + 3072.0f;
+            float poor_cnt_thresh = (u.qstep <= 32)
+                ? clamp(raw_poor_thresh, 6144.0f, 28672.0f)
+                : max(raw_poor_thresh, 28672.0f);
             if (sse_nr > poor_cnt_thresh) {
                 atomic_fetch_add_explicit(&counters[CNT_INTER32_POOR], 1u, memory_order_relaxed);
             }
@@ -7834,7 +7943,7 @@ kernel void k_enc_key_ibc_query_pin(
     ulong eh = 0UL, ch = 0UL;
     if (!hash_patch_ycc_contrast_both(py, pco, pcg, u.width, x0, y0, 20, eh, ch)) return;
 
-    float max_near_sse = 18.0f * u.q_px * u.q_px;
+    float max_near_sse = min(18.0f * u.q_px * u.q_px, 4096.0f);
     bool found = false;
     uint best_sx = 0u, best_sy = 0u;
     float best_sse = max_near_sse + 1.0f;
@@ -8140,10 +8249,13 @@ kernel void k_enc_encode_coarse(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
+    bool lf_coarse_c = ((u.enable_flags & EF_COMPACT_SYNC) != 0u)
+                    || (((u.enable_flags & EF_CHROMA_LF_ONLY) != 0u) && (u.qstep >= 320));
+
     // Co
     bool nz_co = tg_quantize_rdoq_cg_t<8u, true>(
         tg_bco, TX_DCT_DCT, q_cc, true, u.lambda / W_CO, lut,
-        tg_q, tg_raw, tg_raw, tg_rec, tg_mag, dummy_bits, dummy_sse, tid
+        tg_q, tg_raw, tg_raw, tg_rec, tg_mag, dummy_bits, dummy_sse, tid, lf_coarse_c
     );
     if (nz_co) {
         if (tid == 0u) off_co = bump_alloc_coeffs(counters, 64u, u);
@@ -8163,7 +8275,7 @@ kernel void k_enc_encode_coarse(
     // Cg
     bool nz_cg = tg_quantize_rdoq_cg_t<8u, true>(
         tg_bcg, TX_DCT_DCT, q_cc, true, u.lambda / W_CG, lut,
-        tg_q, tg_raw, tg_raw, tg_rec, tg_mag, dummy_bits, dummy_sse, tid
+        tg_q, tg_raw, tg_raw, tg_rec, tg_mag, dummy_bits, dummy_sse, tid, lf_coarse_c
     );
     if (nz_cg) {
         if (tid == 0u) off_cg = bump_alloc_coeffs(counters, 64u, u);
@@ -8261,58 +8373,63 @@ kernel void k_enc_sb32_intra(
 
     tg_read_block_plane<32u>(ycc_plane_ro(cur_ycc, 0u, u), u.width, u.height, x0, y0, 32u, tg_a, tid);
     bool bimodal_ui = tg_is_bimodal_ui_32(tg_a, tid);
-    uint csads[6];
-    tg_coarse_6mode_sad_mt<32u>(tg_a, coarse_y, u.bw, u.bh, x0, y0, 32u, csads, nullptr, tid);
-    uint best_m = INTRA_COARSE_SMOOTH;
-    uint best_sad = 0xFFFFFFFFu;
-    uint smooth_sad = csads[INTRA_COARSE_SMOOTH];
-    uint flat_sad = csads[INTRA_COARSE_FLAT];
-    for (uint m = 0u; m < 6u; ++m) {
-        if (csads[m] < best_sad) { best_sad = csads[m]; best_m = m; }
-    }
-    uint cands[2];
-    uint n_cands = 2u;
-    if (best_m == INTRA_COARSE_FLAT || best_m == INTRA_COARSE_SMOOTH) {
-        uint other_m = (best_m == INTRA_COARSE_FLAT) ? INTRA_COARSE_SMOOTH : INTRA_COARSE_FLAT;
-        uint other_sad = (best_m == INTRA_COARSE_FLAT) ? smooth_sad : flat_sad;
-        cands[0] = best_m; cands[1] = other_m;
-        if (best_sad * 10u <= other_sad * 9u) n_cands = 1u;
-    } else {
-        cands[0] = best_m; cands[1] = INTRA_COARSE_SMOOTH;
-        if (best_sad * 10u <= smooth_sad * 9u) n_cands = 1u;
-    }
-
-    // Pick winning mode via Y-only single-SIMD fast probe AND early-reject high-cost SBs BEFORE full 32x32 RDOQ!
-    uint win_mode = cands[0];
+    bool compact_sync_key = (u.is_key != 0u) && ((u.enable_flags & EF_COMPACT_SYNC) != 0u);
+    bool high_q_key = compact_sync_key || ((u.is_key != 0u) && (u.qstep >= 550));
+    uint win_mode = INTRA_COARSE_SMOOTH;
     float best_yc = 0.0f;
     bool have_yc = false;
     float mode32_bits = sym_cost(lut, CTX_SB32_MODE, 6u);
-    if (n_cands == 2u) {
-        best_yc = 1e30f;
-        have_yc = true;
-        for (uint ci = 0u; ci < 2u; ++ci) {
-            uint mode = cands[ci];
-            tg_predict_coarse_block<32u>(coarse_y, u.bw, u.bh, 0u, x0, y0, 32u, mode, tg_b, tid);
+    if (!compact_sync_key) {
+        uint csads[6];
+        tg_coarse_6mode_sad_mt<32u>(tg_a, coarse_y, u.bw, u.bh, x0, y0, 32u, csads, nullptr, tid);
+        uint best_m = INTRA_COARSE_SMOOTH;
+        uint best_sad = 0xFFFFFFFFu;
+        uint smooth_sad = csads[INTRA_COARSE_SMOOTH];
+        uint flat_sad = csads[INTRA_COARSE_FLAT];
+        for (uint m = 0u; m < 6u; ++m) {
+            if (csads[m] < best_sad) { best_sad = csads[m]; best_m = m; }
+        }
+        uint cands[2];
+        uint n_cands = 2u;
+        if (best_m == INTRA_COARSE_FLAT || best_m == INTRA_COARSE_SMOOTH) {
+            uint other_m = (best_m == INTRA_COARSE_FLAT) ? INTRA_COARSE_SMOOTH : INTRA_COARSE_FLAT;
+            uint other_sad = (best_m == INTRA_COARSE_FLAT) ? smooth_sad : flat_sad;
+            cands[0] = best_m; cands[1] = other_m;
+            if (best_sad * 10u <= other_sad * 9u) n_cands = 1u;
+        } else {
+            cands[0] = best_m; cands[1] = INTRA_COARSE_SMOOTH;
+            if (best_sad * 10u <= smooth_sad * 9u) n_cands = 1u;
+        }
+
+        // Pick winning mode via Y-only single-SIMD fast probe AND early-reject high-cost SBs BEFORE full 32x32 RDOQ!
+        win_mode = cands[0];
+        if (n_cands == 2u) {
+            best_yc = 1e30f;
+            have_yc = true;
+            for (uint ci = 0u; ci < 2u; ++ci) {
+                uint mode = cands[ci];
+                tg_predict_coarse_block<32u>(coarse_y, u.bw, u.bh, 0u, x0, y0, 32u, mode, tg_b, tid);
+                for (uint i = tid; i < 1024u; i += 32u) tg_b[i] = short(int(tg_a[i]) - int(tg_b[i]));
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                float yb = 0.0f, yd = 0.0f;
+                tg_quantize_fast_probe_mt<32u, 32u>(tg_b, TX_DCT_DCT, u.qstep, false, u.lambda, lut, tg_raw, tg_raw, nullptr, yb, yd, tid);
+                float yc = yd + u.lambda * (mode32_bits + sym_cost(lut, CTX_INTRA_EVEN, mode) + yb);
+                if (yc < best_yc) {
+                    best_yc = yc;
+                    win_mode = mode;
+                }
+            }
+        } else if (float(best_sad) > u.q_px * 1024.0f * 1.15f) {
+            have_yc = true;
+            tg_predict_coarse_block<32u>(coarse_y, u.bw, u.bh, 0u, x0, y0, 32u, win_mode, tg_b, tid);
             for (uint i = tid; i < 1024u; i += 32u) tg_b[i] = short(int(tg_a[i]) - int(tg_b[i]));
             threadgroup_barrier(mem_flags::mem_threadgroup);
             float yb = 0.0f, yd = 0.0f;
             tg_quantize_fast_probe_mt<32u, 32u>(tg_b, TX_DCT_DCT, u.qstep, false, u.lambda, lut, tg_raw, tg_raw, nullptr, yb, yd, tid);
-            float yc = yd + u.lambda * (mode32_bits + sym_cost(lut, CTX_INTRA_EVEN, mode) + yb);
-            if (yc < best_yc) {
-                best_yc = yc;
-                win_mode = mode;
-            }
+            best_yc = yd + u.lambda * (mode32_bits + sym_cost(lut, CTX_INTRA_EVEN, win_mode) + yb);
         }
-    } else if (float(best_sad) > u.q_px * 1024.0f * 1.15f) {
-        have_yc = true;
-        tg_predict_coarse_block<32u>(coarse_y, u.bw, u.bh, 0u, x0, y0, 32u, win_mode, tg_b, tid);
-        for (uint i = tid; i < 1024u; i += 32u) tg_b[i] = short(int(tg_a[i]) - int(tg_b[i]));
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        float yb = 0.0f, yd = 0.0f;
-        tg_quantize_fast_probe_mt<32u, 32u>(tg_b, TX_DCT_DCT, u.qstep, false, u.lambda, lut, tg_raw, tg_raw, nullptr, yb, yd, tid);
-        best_yc = yd + u.lambda * (mode32_bits + sym_cost(lut, CTX_INTRA_EVEN, win_mode) + yb);
     }
-    if (have_yc && best_yc >= 0.72f * u.q_px * u.q_px * 1024.0f) {
+    if (!high_q_key && have_yc && best_yc >= 0.72f * u.q_px * u.q_px * 1024.0f) {
         if (tid == 0u) {
             for (uint my = 0u; my < 2u; ++my) {
                 uint by_m = sby * 4u + my * 2u;
@@ -8330,7 +8447,9 @@ kernel void k_enc_sb32_intra(
 
     // Single-pass exact coarse pred -> write pred to cur_recon -> exact Parseval RDOQ!
     float intra_hdr_bits = mode32_bits + sym_cost(lut, CTX_INTRA_EVEN, win_mode);
-    float split_ceiling = max(0.65f * u.q_px * u.q_px * 1024.0f, u.lambda * 24.0f + 1.0f);
+    float split_ceiling = high_q_key
+        ? 1e30f
+        : max(0.65f * u.q_px * u.q_px * 1024.0f, u.lambda * 24.0f + 1.0f);
     float dummy_nr = 0.0f;
     bool dummy_skip = false;
     bool dummy_drift = false;
@@ -8338,7 +8457,7 @@ kernel void k_enc_sb32_intra(
     ResidResult best_rr = tg_encode_resid_32_write_pred_rdoq_mt<32u>(
         cur_ycc, recon_dpb, coarse_y, coarse_co, coarse_cg,
         x0, y0, true, win_mode, 0, 0, true, false, 1e30f, intra_hdr_bits, split_ceiling, 1e30f,
-        u, lut, counters, coeff_pool, tg_a, tg_b, tg_raw, dummy_nr, dummy_skip, dummy_drift, q_sse_y, tid
+        u, lut, counters, coeff_pool, tg_a, tg_b, tg_raw, dummy_nr, dummy_skip, dummy_drift, q_sse_y, tid, bimodal_ui
     );
     float best_cost32 = dummy_skip ? 1e30f : (best_rr.sse + u.lambda * (intra_hdr_bits + best_rr.bits));
 
@@ -8349,7 +8468,7 @@ kernel void k_enc_sb32_intra(
                     && (max_q <= min_q * 2.2f + u.lambda * 24.0f)
                     && (best_cost32 < 0.52f * u.q_px * u.q_px * 1024.0f);
     bool accept_32 = false;
-    if (best_cost32 <= u.lambda * 22.0f || uniform_key) {
+    if (high_q_key || best_cost32 <= u.lambda * 22.0f || uniform_key) {
         accept_32 = true;
     } else if (best_cost32 < 0.65f * u.q_px * u.q_px * 1024.0f) {
         // Fast single-SIMD Parseval 4x16x16 split probe using slices of tg_a/tg_b/tg_raw!
@@ -8386,7 +8505,9 @@ kernel void k_enc_sb32_intra(
                 float qbest = s_rd_ok
                     ? (ssse + u.lambda * (sym_cost(lut, CTX_MB16_MODE, 3u) + cost_solid_color_lut(lut, sc.x, sc.y, sc.z)))
                     : 1e30f;
-                qbest = min(qbest, tg_mb16_split8_ui_proxy_32(sy16, sco16, scg16, u.lambda, sym_cost(lut, CTX_MB16_MODE, 4u), tid));
+                if (!high_q_key && (bimodal_ui || u.qstep <= 180)) {
+                    qbest = min(qbest, tg_mb16_split8_ui_proxy_32(sy16, sco16, scg16, u.lambda, sym_cost(lut, CTX_MB16_MODE, 4u), tid));
+                }
                 if (u.is_key == 0u) {
                     tg_read_block_plane<32u>(recon_plane_ro(recon_dpb, u.prev0_recon_idx, 0u, u), u.width, u.height, qx0, qy0, 16u, py16, tid);
                     tg_read_block_plane<32u>(recon_plane_ro(recon_dpb, u.prev0_recon_idx, 1u, u), u.width, u.height, qx0, qy0, 16u, pco16, tid);
@@ -10743,7 +10864,7 @@ kernel void k_enc_inter_ibc_query_pin(
     device const short* rco_p = recon_plane_ro(recon_dpb, u.cur_recon_idx, 1u, u);
     device const short* rcg_p = recon_plane_ro(recon_dpb, u.cur_recon_idx, 2u, u);
 
-    float max_near_sse = 18.0f * u.q_px * u.q_px;
+    float max_near_sse = min(18.0f * u.q_px * u.q_px, 4096.0f);
     bool found = false;
     uint best_sx = 0u, best_sy = 0u;
     float best_sse = max_near_sse + 1.0f;

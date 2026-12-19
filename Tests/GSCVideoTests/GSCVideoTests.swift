@@ -270,6 +270,55 @@ private enum GSCMallocCounter {
         let qOverride = rcOverride.decide(key: true, coded: 1872, timeUS: 0, complexity: 2.2)
         #expect(qOverride < qWanTapered)
     }
+
+    @Test func thinLinkCeilingsRefreshKeyframeTaperAndCompactRecoveryBudget() {
+        let q = DispatchQueue(label: "test.gsc.thin")
+        let enc = GSCRegionEncoder(callbackQueue: q)
+
+        // Ultra-thin (<= 240 kbps -> compactRecoveryMaxQ = 63; 240..350 kbps -> ultraThinMaxQ = 55)
+        // raises target aim to 75% and keyLinkUS to 800 ms.
+        #expect(GSCRegionEncoder.adaptiveTargetPercent(forCap: 200_000) == 75)
+        #expect(GSCRegionEncoder.adaptiveTargetPercent(forCap: 475_000) == 58)
+        enc.setBitrateCap(200_000)
+        #expect(enc.maxQ == 42, "public maxQ reflects policy ceiling while rateState.maxQ relaxes on thin caps")
+        #expect(enc.rateState.maxQ == GSCRegionEncoder.compactRecoveryMaxQ)
+        #expect(enc.rateState.keyLinkUS == GSCRegionEncoder.ultraThinKeyLinkUS)
+        enc.setBitrateCap(300_000)
+        #expect(enc.rateState.maxQ == GSCRegionEncoder.ultraThinMaxQ)
+
+        // Stepped constrained-link ceilings (< 1.5 Mbps -> 52, < 2.9 Mbps -> 48, >= 2.9 Mbps -> 42).
+        enc.setBitrateCap(1_000_000)
+        #expect(enc.rateState.maxQ == GSCRegionEncoder.sub1p5MbitMaxQ)
+        enc.setBitrateCap(2_000_000)
+        #expect(enc.rateState.maxQ == GSCRegionEncoder.provenThinMaxQ)
+        enc.setBitrateCap(3_000_000)
+        #expect(enc.rateState.maxQ == 42)
+        enc.setBitrateCap(8_000_000)
+        #expect(enc.rateState.maxQ == 42)
+
+        // Prefer Sharpness (`preferSharpness` or `maxFrameQP < 34`) locks out thin-link ceiling relaxation.
+        enc.setBitrateCap(200_000)
+        enc.setPreferSharpness(true)
+        #expect(enc.rateState.maxQ == 42)
+        enc.setPreferSharpness(false)
+        #expect(enc.rateState.maxQ == 63)
+
+        // Mid-session `refreshDue` keyframe taper (`refresh: true`) drops the 6.0 Mbit cold-start floor on a 4 Mbps link.
+        var rcCold = GSCRateController(bitsPerSecond: 1_800_000)
+        rcCold.linkBitsPerSecond = 4_000_000
+        rcCold.maxQ = 48
+        var rcRefresh = rcCold
+        let qCold = rcCold.decide(key: true, coded: 1872, timeUS: 0, complexity: 1.5, refresh: false)
+        let qRefresh = rcRefresh.decide(key: true, coded: 1872, timeUS: 0, complexity: 1.5, refresh: true)
+        #expect(qRefresh > qCold, "mid-session refresh keyframe must quantize coarser than cold start on 4 Mbps link")
+
+        // Hard `maxKeyTargetBits` (Rung 1 compact sync recovery = 20 KB) forces ceiling on 5K keyframes.
+        var rcRecover = rcCold
+        rcRecover.maxQ = 63
+        rcRecover.maxKeyTargetBits = Double(GSCRegionEncoder.compactRecoveryMaxSyncBytes * 8)
+        let qRecover = rcRecover.decide(key: true, coded: 3600, timeUS: 0, complexity: 1.5)
+        #expect(qRecover == 63)
+    }
 }
 
 // MARK: - 2. CPU Decoder, Config Validation, INV-6 Hostile Input & INV-7 Tests (always runs)
@@ -403,16 +452,20 @@ private enum GSCMallocCounter {
         }
 
         // 1. 8-bit Display P3 @ 120 Hz + videoMultiRegion:
-        //    - At t = 0 (`!linkRoom.hasRoom`), `allowedVideoCodecs` holds `GSC4` back so thin links
-        //      start on single-region 4:2:0 AV1, AND `canFormTandem` yields so 2-region tandem
-        //      does not block the `1 → 1` `GSC4` upgrade!
-        //    - Once the link proves >= 6 Mbit/s (`linkRoom.hasRoom`), `upgradeRegionCodec` upgrades
-        //      the live region in place `1 → 1` from `AV1` to 4:4:4 `GSC4`!
+        //    - When `GSC4` pipelines are warming up (`gsc4Ready == false`), `t = 0` starts on
+        //      single-region 4:2:0 AV1 while `canFormTandem` yields so 2-region tandem never blocks
+        //      the live `1 → 1` `GSC4` upgrade once `gsc4Ready` flips true!
+        //    - When `GSC4` is already ready at `t = 0`, `HostEngine` starts immediately on `GSC4`
+        //      with the `80 kbps` thin-link rate floor (`VideoRateController.hybridMinRate`)!
+        let gsc4Ready = Mutex(false)
         let hTransport8 = MockTransport()
         let host8 = HostEngine(
             width: 512, height: 320, transport: hTransport8,
             videoEncoderFactory: { codec -> (any VideoRegionEncoder)? in
-                codec == VideoCodec.gsc4 ? MockGSCEncoder() : MockAnyEncoder(codecID: codec)
+                if codec == VideoCodec.gsc4 {
+                    return gsc4Ready.withLock { $0 } ? MockGSCEncoder() : nil
+                }
+                return MockAnyEncoder(codecID: codec)
             },
             videoCodecPreference: [VideoCodec.gsc4, VideoCodec.av1, VideoCodec.hevc],
             videoAV1FromGlassAct: true,
@@ -431,6 +484,8 @@ private enum GSCMallocCounter {
         ).encoded()
         host8.handleControl(Data(helloOK8), nowUS: 2_000)
         #expect(host8.negotiatedVideoCodecs == [VideoCodec.gsc4, VideoCodec.av1, VideoCodec.hevc])
+        #expect(host8.allowedVideoCodecs == [VideoCodec.gsc4, VideoCodec.av1, VideoCodec.hevc])
+        #expect(host8.videoRate.minRateBytesPerSecond == VideoRateController.hybridMinRate)
 
         var rng = SplitMix64(seed: 77)
         for tick in 0..<4 {
@@ -446,20 +501,35 @@ private enum GSCMallocCounter {
                 host8.encodeTick(frame: $0, bytesPerRow: 512 * 4, dirtyRects: nil, captureTimestampUS: t, nowUS: t)
             }
         }
-        #expect(host8.activeVideoRegionCount == 1, "t=0 must yield tandem so 1→1 GSC4 upgrade stays open")
+        #expect(host8.activeVideoRegionCount == 1, "t=0 while GSC4 warms up must yield tandem so 1→1 GSC4 upgrade stays open")
         #expect(!host8.isVideoTandem)
-        #expect(host8.activeVideoCodec == VideoCodec.av1, "t=0 before linkRoom starts on single-region AV1")
+        #expect(host8.activeVideoCodec == VideoCodec.av1, "t=0 while GSC4 warms up starts on single-region AV1")
 
-        // Viewer reports >= 6 Mbit/s delivered over a 1.0 s `LinkEstimate.spanUS` window
-        // (`RECEIVED` at t = 100 ms and t = 1.10 s -> 1 MB/s = 8 Mbit/s), then 1 Hz `tick`
-        // evaluates `linkRoom` and upgrades live `AV1 → GSC4`!
-        host8.handleControl(Data(ControlMessage.received(bytes: 0, tUS: 100_000).encoded()), nowUS: 105_000)
-        host8.handleControl(Data(ControlMessage.received(bytes: 1_000_000, tUS: 1_100_000).encoded()), nowUS: 1_105_000)
+        // Once GSC4 pipelines finish compiling (`gsc4Ready = true`), 1 Hz `tick` upgrades live `AV1 → GSC4`
+        // immediately without needing `linkRoom.hasRoom`!
+        gsc4Ready.withLock { $0 = true }
         host8.tick(nowUS: 1_200_000)
         #expect(host8.activeVideoRegionCount == 1)
         #expect(!host8.isVideoTandem)
-        #expect(host8.activeVideoCodec == VideoCodec.gsc4, "live region upgrades 1→1 to GSC4 once linkRoom >= 6 Mbit/s")
+        #expect(host8.activeVideoCodec == VideoCodec.gsc4, "live region upgrades 1→1 to GSC4 once ready, regardless of linkRoom")
         #expect(host8.stats.videoCodecUpgrades == 1)
+
+        // Dissolve and re-form when `gsc4Ready == true`: starts immediately on `GSC4` at t = 0!
+        host8.dissolveRegion(nowUS: 1_300_000)
+        for tick in 0..<4 {
+            var frame = [UInt8](repeating: 255, count: 512 * 320 * 4)
+            for i in 0..<(512 * 320) {
+                let v = rng.next()
+                frame[i * 4] = UInt8(truncatingIfNeeded: v)
+                frame[i * 4 + 1] = UInt8(truncatingIfNeeded: v >> 8)
+                frame[i * 4 + 2] = UInt8(truncatingIfNeeded: v >> 16)
+            }
+            let t = UInt64(1_350_000 + tick * 8_333)
+            frame.withUnsafeBytes {
+                host8.encodeTick(frame: $0, bytesPerRow: 512 * 4, dirtyRects: nil, captureTimestampUS: t, nowUS: t)
+            }
+        }
+        #expect(host8.activeVideoCodec == VideoCodec.gsc4, "ready GSC4 must start immediately on motion without waiting for linkRoom")
 
         // 2. 10-bit SDR (.p3_10) & PQ HDR (.p3HDR10): HostEngine omits videoGSC4 from HELLO and
         //    negotiatedVideoCodecs, and ViewerEngine drops any unsolicited GSC4 VIDEO_START!
@@ -1397,6 +1467,80 @@ struct GSCMetalEncoderAndLoopTests {
                 claims: .all, data: packets[3].data).encoded()), nowUS: baseUS + 20_000)
             #expect(fbViewer.stats.videoFramesApplied == 1)
             #expect(fbViewer.withPresentSources { _, overlay, shows in overlay != nil && shows(0) } == true)
+        }
+    }
+
+    @Test func compactSyncRecoveryAndNoteRefreshSyncProduceCompactBitExactFrames() throws {
+        let width = 384, height = 256
+        let box = EngineCallbackBox()
+        let enc = GSCRegionEncoder(callbackQueue: box.queue)
+        let statsBox = Mutex<[GSCRegionEncoder.FrameStats]>([])
+        enc.onWritten = { stat in statsBox.withLock { $0.append(stat) } }
+
+        try #require(box.queue.sync {
+            enc.start(width: width, height: height) { data, sync, cfg in
+                box.frames.append((data, sync, cfg))
+                box.delivered.signal()
+            }
+        })
+
+        // 1. Normal 4 Mbps cold-start keyframe vs one-shot Rung 1 `setCompactSyncRecovery(true)` sync frame.
+        let pic0 = Self.syntheticFrame(0, width: width, height: height)
+        box.queue.sync {
+            enc.setBitrateCap(4_000_000)
+            pic0.withUnsafeBytes { enc.encode(bgra: $0, forceSync: true, timeUS: 10_000) }
+        }
+        try #require(box.delivered.wait(timeout: .now() + 10) == .success)
+
+        // 2. Mid-session `noteRefreshSync()` re-sharpen keyframe on 4 Mbps link.
+        let pic1 = Self.syntheticFrame(1, width: width, height: height)
+        box.queue.sync {
+            enc.noteRefreshSync()
+            pic1.withUnsafeBytes { enc.encode(bgra: $0, forceSync: true, timeUS: 500_000) }
+        }
+        try #require(box.delivered.wait(timeout: .now() + 10) == .success)
+
+        // 3. Rung 1 `setCompactSyncRecovery(true)` compact sync frame on 200 kbps ultra-thin link.
+        let pic2 = Self.syntheticFrame(2, width: width, height: height)
+        box.queue.sync {
+            enc.setBitrateCap(200_000)
+            enc.setCompactSyncRecovery(true)
+            pic2.withUnsafeBytes { enc.encode(bgra: $0, forceSync: true, timeUS: 1_000_000) }
+        }
+        try #require(box.delivered.wait(timeout: .now() + 10) == .success)
+
+        // 4. Subsequent inter frame after one-shot compact sync recovery.
+        let pic3 = Self.syntheticFrame(3, width: width, height: height)
+        box.queue.sync {
+            pic3.withUnsafeBytes { enc.encode(bgra: $0, forceSync: false, timeUS: 1_050_000) }
+        }
+        try #require(box.delivered.wait(timeout: .now() + 10) == .success)
+        box.queue.sync { enc.stop() }
+
+        let frames = box.queue.sync { box.frames }
+        let stats = statsBox.withLock { $0 }
+        try #require(frames.count == 4 && stats.count == 4)
+        #expect(frames[2].sync && frames[2].data.count < frames[0].data.count,
+                "compact sync frame (\(frames[2].data.count) B) must be smaller than 4 Mbps cold keyframe (\(frames[0].data.count) B)")
+        #expect(frames[2].data.count <= GSCRegionEncoder.compactRecoveryMaxSyncBytes)
+        #expect(!frames[3].sync)
+
+        // Verify 100% bit-exact Metal vs CPU decode parity across all 4 frames!
+        let cfg = try #require(frames[0].config)
+        let metalDec = GSCRegionDecoder(backend: .metal)
+        let cpuDec = GSCRegionDecoder(backend: .cpu)
+        try #require(metalDec.start(codec: VideoCodec.gsc4, config: cfg, width: width, height: height))
+        try #require(cpuDec.start(codec: VideoCodec.gsc4, config: cfg, width: width, height: height))
+        defer {
+            metalDec.stop()
+            cpuDec.stop()
+        }
+        for (idx, f) in frames.enumerated() {
+            var mPx: [UInt8] = []
+            var cPx: [UInt8] = []
+            #expect(metalDec.decode(f.data, sync: f.sync) { raw, _ in mPx = Array(raw.prefix(width * height * 4)) })
+            #expect(cpuDec.decode(f.data, sync: f.sync) { raw, _ in cPx = Array(raw.prefix(width * height * 4)) })
+            #expect(mPx == cPx, "frame \(idx) compact/refresh Metal vs CPU decode mismatch")
         }
     }
 }

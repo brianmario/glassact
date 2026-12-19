@@ -39,15 +39,27 @@ extension HostEngine {
         return false
     }
 
-    /// Adjusts `videoRate.minRateBytesPerSecond` (`80 kbps` when Glass Act's Hybrid AV1
-    /// is active or next to form; `300 kbps` for HEVC / GSC4).
+    /// Adjusts `videoRate.minRateBytesPerSecond` (`80 kbps` when Glass Act's `GSC4` or
+    /// Hybrid AV1 is active or next to form on an unmeasured or `<= 500 kbps` link;
+    /// `300 kbps` once `LinkEstimate` proves `> 500 kbps` on `GSC4`, or for HEVC / libaom AV1).
     func updateVideoRateFloor() {
-        let runningHybridAV1: Bool = if regionActive {
-            videoAV1FromGlassAct && (0..<regionActiveCount).allSatisfy { regionSlots[$0].codec == VideoCodec.av1 }
+        let provenAboveUltraThin = videoRecoveryRung == 0 && linkCapacityBytesPerSecond > 62_500
+        let runningLowFloorCodec: Bool
+        if regionActive {
+            runningLowFloorCodec = (0..<regionActiveCount).allSatisfy { slot in
+                let c = regionSlots[slot].codec
+                if c == VideoCodec.gsc4 { return !provenAboveUltraThin }
+                return videoAV1FromGlassAct && c == VideoCodec.av1
+            }
         } else {
-            videoAV1FromGlassAct && allowedVideoCodecs.first == VideoCodec.av1
+            let next = allowedVideoCodecs.first
+            if next == VideoCodec.gsc4 {
+                runningLowFloorCodec = !provenAboveUltraThin
+            } else {
+                runningLowFloorCodec = videoAV1FromGlassAct && next == VideoCodec.av1
+            }
         }
-        videoRate.minRateBytesPerSecond = runningHybridAV1
+        videoRate.minRateBytesPerSecond = runningLowFloorCodec
             ? VideoRateController.hybridMinRate
             : VideoRateController.minRate
     }
@@ -1143,6 +1155,7 @@ extension HostEngine {
         let backlog = transport.videoBacklogBytes
         let backoffsBefore = videoRate.backoffs
         let inFlight: Int? = transport.tracksVideoInFlight ? transport.videoInFlightBytes : nil
+        updateVideoRateFloor()
         if videoRate.observe(nowUS: tickNowUS, backlogBytes: backlog, networkQueueUS: videoSmoothedQueueUS,
                              freshQueueUS: freshQueueSignal ? videoPingQueueUS : nil,
                              linkCapacity: linkCapacityBytesPerSecond,
@@ -1510,11 +1523,12 @@ extension HostEngine {
     }
 
     /// The negotiated codecs this link allows, in preference order.
-    /// - `GSC4` (`VideoCodec.gsc4`, 8-bit 4:4:4) runs once `linkRoom` proves room (`>= 6 Mbit/s`)
-    ///   whenever a fallback 4:2:0 codec (`AV1` or `HEVC`) was also negotiated: `< 6 Mbit/s` links
-    ///   start on compact 4:2:0 keyframes (`221–338 KB` at 5K vs `504 KB–1.06 MB` for 4:4:4 `GSC4`)
-    ///   and upgrade live in place via `upgradeRegionCodec` once the link delivers `>= 6 Mbit/s`.
-    ///   Also excluded for the current grid if `GSC4` refused `start` (`gsc4UnavailableForCurrentGrid`).
+    /// - `GSC4` (`VideoCodec.gsc4`, 8-bit 4:4:4) runs regardless of `linkRoom`: constrained
+    ///   `< 6 Mbit/s` links clamp transform chroma to `4:2:0` (`Sub420`, plus `< 1.5 Mbit/s`
+    ///   LF-only chroma and `< 350 kbit/s` / Rung 1 compact sync frames) while keeping UI
+    ///   `B8_PALETTE` / `B8_IBC` blocks in full `4:4:4`, so `GSC4` starts immediately on LAN and
+    ///   thin WAN links alike. Excluded for the current grid only if `GSC4` refused `start`
+    ///   (`gsc4UnavailableForCurrentGrid`).
     /// - Glass Act's AV1 (`videoAV1FromGlassAct`) runs regardless of `linkRoom`: with
     ///   complexity-predicted key frames it beats HEVC down to 2 Mbit/s as well as on fast
     ///   links, and starts on AV1 immediately (never waiting for HEVC to deliver 6 Mbit/s).
@@ -1529,9 +1543,6 @@ extension HostEngine {
         // unless Glass Act's hybrid encoder and `color10Bit` + (`videoAV1`|`videoAV1GlassAct`) were negotiated.
         var pool = negotiatedVideoCodecs
         if gsc4UnavailableForCurrentGrid {
-            let withoutGSC4 = pool.filter { $0 != VideoCodec.gsc4 }
-            if !withoutGSC4.isEmpty { pool = withoutGSC4 }
-        } else if !linkRoom.hasRoom {
             let withoutGSC4 = pool.filter { $0 != VideoCodec.gsc4 }
             if !withoutGSC4.isEmpty { pool = withoutGSC4 }
         }
@@ -1886,8 +1897,9 @@ extension HostEngine {
         let targetHz = highRefreshNegotiated ? 120 : 60
         let currentCodec = regionSlots[0].codec
         var candidates = allowedVideoCodecs
-        if currentCodec != 0, currentCodec != VideoCodec.gsc4,
-           negotiatedVideoCodecs.contains(currentCodec) {
+        if currentCodec != 0,
+           negotiatedVideoCodecs.contains(currentCodec),
+           currentCodec != VideoCodec.gsc4 || !gsc4UnavailableForCurrentGrid {
             candidates.removeAll { $0 == currentCodec }
             candidates.insert(currentCodec, at: 0)
         }
