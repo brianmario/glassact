@@ -106,6 +106,9 @@ public final class HostDisplayController: @unchecked Sendable {
         public var activeCaptureColorMode: () -> ColorMode
         public var setCaptureColorMode: (ColorMode) -> Void
         public var displaySupportsHDR: (CGDirectDisplayID) -> Bool
+        public var suspendCaptureStream: () -> Void
+        public var isCaptureWanted: () -> Bool
+        public var monotonicSeconds: () -> TimeInterval
 
         public init(
             isRunning: @escaping () -> Bool,
@@ -138,7 +141,10 @@ public final class HostDisplayController: @unchecked Sendable {
             },
             activeCaptureColorMode: @escaping () -> ColorMode = { .sRGB8 },
             setCaptureColorMode: @escaping (ColorMode) -> Void = { _ in },
-            displaySupportsHDR: @escaping (CGDirectDisplayID) -> Bool = HostDisplayController.displaySupportsHDR
+            displaySupportsHDR: @escaping (CGDirectDisplayID) -> Bool = HostDisplayController.displaySupportsHDR,
+            suspendCaptureStream: @escaping () -> Void = {},
+            isCaptureWanted: @escaping () -> Bool = { true },
+            monotonicSeconds: @escaping () -> TimeInterval = { Double(MonotonicClock.nowUS) / 1_000_000 }
         ) {
             self.isRunning = isRunning
             self.isLiveSession = isLiveSession
@@ -169,6 +175,9 @@ public final class HostDisplayController: @unchecked Sendable {
             self.activeCaptureColorMode = activeCaptureColorMode
             self.setCaptureColorMode = setCaptureColorMode
             self.displaySupportsHDR = displaySupportsHDR
+            self.suspendCaptureStream = suspendCaptureStream
+            self.isCaptureWanted = isCaptureWanted
+            self.monotonicSeconds = monotonicSeconds
         }
     }
 
@@ -247,8 +256,20 @@ public final class HostDisplayController: @unchecked Sendable {
     public private(set) var displaySwitchInProgress = false
     /// Main-thread: at most one overview snapshot round in flight at a time.
     private var snapshotInFlight = false
+    /// Minimum WindowServer settle time between removing a `VirtualDisplay` and
+    /// starting a replacement `SCStream` on the physical display.
+    public static let virtualDisplayTeardownSettleSeconds: TimeInterval = 0.5
+
     /// Main-thread: pending post-disconnect restore work item.
     private var pendingDisplayRestore: DispatchWorkItem?
+    /// Main-thread: capture was suspended during virtual-display teardown or idle
+    /// post-disconnect restore and must be rebuilt at native size before the next
+    /// viewer session can receive frames.
+    public private(set) var needsNativeCaptureOnNextViewer = false
+    /// Main-thread: monotonic timestamp when the last `VirtualDisplay` finished tearing down.
+    private var lastVirtualDisplayTeardownTime: TimeInterval?
+    /// Main-thread: delayed native capture rebuild waiting out a virtual-display settle window.
+    private var pendingNativeCaptureRestart: DispatchWorkItem?
     /// Main-thread: rate-limited mode re-apply history and debounce flags.
     private var displayReapplies: [Date] = []
     private var displayReapplyPending = false
@@ -830,6 +851,9 @@ public final class HostDisplayController: @unchecked Sendable {
         let desiredColor = effectiveColorMode(for: requestedColorMode)
         environment.setCaptureColorMode(desiredColor)
         guard environment.restartCaptureStream(filter, pixelWidth, pixelHeight) else { return false }
+        cancelPendingNativeCaptureRestart()
+        needsNativeCaptureOnNextViewer = false
+        lastVirtualDisplayTeardownTime = nil
         let finalW = pixelWidth, finalH = pixelHeight
         environment.runOnEncodeQueue { [environment] in
             environment.onCaptureRestartedOnEncodeQueue(finalW, finalH, inSession)
@@ -1406,7 +1430,21 @@ public final class HostDisplayController: @unchecked Sendable {
                                  pixelScale: scale * clamped.factor,
                                  captureWidth: clamped.w,
                                  captureHeight: clamped.h)
-        return environment.restartCaptureStream(savedDisplayFilter, clamped.w, clamped.h)
+        guard environment.restartCaptureStream(savedDisplayFilter, clamped.w, clamped.h) else { return false }
+        cancelPendingNativeCaptureRestart()
+        needsNativeCaptureOnNextViewer = false
+        lastVirtualDisplayTeardownTime = nil
+        return true
+    }
+
+    /// Main thread: if capture was suspended during virtual-display teardown or idle
+    /// post-disconnect restore without stopping capture yet, rebuilds native full-display
+    /// capture (honouring any remaining 0.5 s virtual-display teardown settle window)
+    /// and returns `true` so the caller waits for the rebuilt stream's first frame.
+    public func prepareNativeDisplayOnSessionReadyIfNeeded() -> Bool {
+        guard needsNativeCaptureOnNextViewer, environment.isRunning() else { return false }
+        scheduleNativeCaptureAfterVirtualTeardown()
+        return true
     }
 
     // MARK: - Post-disconnect restore & native reset
@@ -1415,6 +1453,38 @@ public final class HostDisplayController: @unchecked Sendable {
     public func cancelPendingRestore() {
         pendingDisplayRestore?.cancel()
         pendingDisplayRestore = nil
+    }
+
+    private func cancelPendingNativeCaptureRestart() {
+        pendingNativeCaptureRestart?.cancel()
+        pendingNativeCaptureRestart = nil
+    }
+
+    private func remainingVirtualTeardownSettleSeconds() -> TimeInterval {
+        guard let teardownAt = lastVirtualDisplayTeardownTime else { return 0 }
+        let elapsed = environment.monotonicSeconds() - teardownAt
+        if elapsed >= Self.virtualDisplayTeardownSettleSeconds {
+            lastVirtualDisplayTeardownTime = nil
+            return 0
+        }
+        return max(0, Self.virtualDisplayTeardownSettleSeconds - elapsed)
+    }
+
+    private func scheduleNativeCaptureAfterVirtualTeardown() {
+        cancelPendingNativeCaptureRestart()
+        let remaining = remainingVirtualTeardownSettleSeconds()
+        guard remaining > 0 else {
+            restartCaptureAtNativeSize()
+            return
+        }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.pendingNativeCaptureRestart = nil
+            guard self.needsNativeCaptureOnNextViewer, self.environment.isCaptureWanted() else { return }
+            self.restartCaptureAtNativeSize()
+        }
+        pendingNativeCaptureRestart = work
+        environment.scheduleMainAfter(remaining, work)
     }
 
     /// Main thread: puts the display (or shared window) back the way it was —
@@ -1435,11 +1505,19 @@ public final class HostDisplayController: @unchecked Sendable {
                 self.pendingDisplayRestore = nil
                 let savedDisplay = onPerformWindowRestore()
                 if let display = savedDisplay {
+                    if self.virtualDisplay == nil {
+                        self.lastFilter = display
+                    }
                     if self.captureModified {
                         self.restoreToNative(status: "viewer gone — display/capture restored to native")
                         return
                     }
-                    self.lastFilter = display
+                    guard self.environment.isCaptureWanted() else {
+                        self.environment.suspendCaptureStream()
+                        self.needsNativeCaptureOnNextViewer = true
+                        self.environment.setCaptureColorMode(.sRGB8)
+                        return
+                    }
                     let scale = CGFloat(display.pointPixelScale)
                     let pw = max(2, Int(display.contentRect.width * scale)) & ~1
                     let ph = max(2, Int(display.contentRect.height * scale)) & ~1
@@ -1461,7 +1539,12 @@ public final class HostDisplayController: @unchecked Sendable {
             }
             return
         }
-        guard captureModified else { return }
+        guard captureModified else {
+            if needsNativeCaptureOnNextViewer, pendingNativeCaptureRestart == nil, environment.isCaptureWanted() {
+                scheduleNativeCaptureAfterVirtualTeardown()
+            }
+            return
+        }
         cancelPendingRestore()
         if grace == 0 {
             restoreToNative(status: "viewer gone — display/capture restored to native")
@@ -1477,9 +1560,11 @@ public final class HostDisplayController: @unchecked Sendable {
     }
 
     /// Main thread. Undoes a display switch / capture downscale and rebuilds
-    /// capture at the native display size.
+    /// capture at the native display size when capture is still wanted (or
+    /// suspends it cleanly until idle stop / next viewer).
     public func restoreToNative(status: String) {
         cancelPendingRestore()
+        cancelPendingNativeCaptureRestart()
         guard environment.isRunning(), captureModified, environment.hasNoActiveViewer() else { return }
         let hadVirtual = virtualDisplay != nil
         restoreDisplayMode()
@@ -1492,12 +1577,16 @@ public final class HostDisplayController: @unchecked Sendable {
             environment.setAutoScaleRecoveryOnEncodeQueue(nil)
         }
         environment.onStatus(status)
-        if hadVirtual {
-            let work = DispatchWorkItem { [weak self] in
-                guard let self, self.environment.hasNoActiveViewer() else { return }
-                self.restartCaptureAtNativeSize()
+        guard environment.isCaptureWanted() else {
+            if !hadVirtual {
+                environment.suspendCaptureStream()
+                needsNativeCaptureOnNextViewer = true
             }
-            environment.scheduleMainAfter(0.5, work)
+            environment.setCaptureColorMode(.sRGB8)
+            return
+        }
+        if hadVirtual {
+            scheduleNativeCaptureAfterVirtualTeardown()
         } else {
             restartCaptureAtNativeSize()
         }
@@ -1505,14 +1594,31 @@ public final class HostDisplayController: @unchecked Sendable {
 
     /// Main thread. Rebuilds capture at the shared display's current mode.
     private func restartCaptureAtNativeSize() {
+        cancelPendingNativeCaptureRestart()
+        needsNativeCaptureOnNextViewer = false
+        lastVirtualDisplayTeardownTime = nil
         guard environment.isRunning() else { return }
         let display = physicalDisplay
         let bounds = CGDisplayBounds(display)
-        guard let mode = CGDisplayCopyDisplayMode(display) else { return }
-        restartCapture(pixelWidth: mode.pixelWidth,
-                       pixelHeight: mode.pixelHeight,
-                       pointScale: CGFloat(mode.pixelWidth) / bounds.width,
-                       origin: bounds.origin)
+        if let mode = CGDisplayCopyDisplayMode(display), bounds.width > 0 {
+            if restartCapture(pixelWidth: mode.pixelWidth,
+                              pixelHeight: mode.pixelHeight,
+                              pointScale: CGFloat(mode.pixelWidth) / bounds.width,
+                              origin: bounds.origin) {
+                return
+            }
+        }
+        if let filter = lastFilter {
+            let scale = CGFloat(max(1, filter.pointPixelScale))
+            let pw = max(2, Int(filter.contentRect.width * scale)) & ~1
+            let ph = max(2, Int(filter.contentRect.height * scale)) & ~1
+            if pw > 0, ph > 0,
+               restartCapture(pixelWidth: pw, pixelHeight: ph, pointScale: scale,
+                              origin: filter.contentRect.origin) {
+                return
+            }
+        }
+        environment.retryCaptureNow()
     }
 
     // MARK: - Virtual display (`GeometryMode.virtualDisplay`)
@@ -1655,18 +1761,38 @@ public final class HostDisplayController: @unchecked Sendable {
         }
     }
 
-    /// Main thread. Unmirrors, drops the virtual display, and points capture back at
-    /// the physical display filter (caller rebuilds capture).
+    /// Main thread. Unmirrors, drops the virtual display, suspends any stream or
+    /// in-flight restart targeting it, and points capture back at the physical
+    /// display filter (caller rebuilds capture after WindowServer settles).
     public func tearDownVirtualDisplay() {
         virtualDisplayRequestGen &+= 1
         if captureScope.setVirtualDisplayID(0) { environment.onScopeChanged() }
         guard let vd = virtualDisplay else { return }
+        cancelPendingNativeCaptureRestart()
+        environment.suspendCaptureStream()
+        needsNativeCaptureOnNextViewer = true
         vd.mirror(false)
         virtualDisplay = nil
-        if captureScope.singleWindowID == 0, let physicalFilter { lastFilter = physicalFilter }
+        lastVirtualDisplayTeardownTime = environment.monotonicSeconds()
+        if captureScope.singleWindowID == 0 {
+            captureScope.setCaptureSize(width: 0, height: 0)
+            if let physicalFilter { lastFilter = physicalFilter }
+        }
         physicalFilter = nil
         appliedDisplaySize = nil
         environment.onStatus("virtual display removed")
+    }
+
+    /// Package test hook: simulates the post-removal state of a virtual-display
+    /// teardown without invoking `CGVirtualDisplay` on headless test runners.
+    package func recordVirtualDisplayTeardownForTesting() {
+        cancelPendingNativeCaptureRestart()
+        environment.suspendCaptureStream()
+        needsNativeCaptureOnNextViewer = true
+        lastVirtualDisplayTeardownTime = environment.monotonicSeconds()
+        if captureScope.singleWindowID == 0 {
+            captureScope.setCaptureSize(width: 0, height: 0)
+        }
     }
 
     /// Main thread. Tears down any virtual display and restores any switched physical mode.
@@ -1752,6 +1878,9 @@ public final class HostDisplayController: @unchecked Sendable {
             environment.setAutoScaleRecoveryOnEncodeQueue(nil)
         }
         restoreDisplayMode()
+        cancelPendingNativeCaptureRestart()
+        needsNativeCaptureOnNextViewer = false
+        lastVirtualDisplayTeardownTime = nil
         lastFilter = nil
         setSharedDisplayID(0)
     }

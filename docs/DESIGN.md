@@ -782,7 +782,12 @@ Capture runs only while something needs frames:
 - Every start, restart, recovery and stop bumps a generation. A task that
   finds it moved on stops its own stream, so overlapping restarts never
   leave one capturing untracked. A restart stops the old stream before the
-  new one starts.
+  new one starts. Tearing down a virtual display (or restoring a modified
+  display or window on disconnect while nothing is watching or recording)
+  suspends the active stream and bumps the generation immediately so no
+  in-flight restart or live `SCStream` targets a removed display; native
+  capture rebuilds only if recording continues or a viewer reconnects before
+  idle stop.
 - The system stopping a stream (display sleep or disconnect, the lock
   screen) keeps the share: capture is rebuilt from fresh content at the same
   settings, and the session carries on as if frames had paused.

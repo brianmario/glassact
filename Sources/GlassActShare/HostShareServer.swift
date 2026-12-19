@@ -1694,9 +1694,22 @@ public final class HostShareServer: @unchecked Sendable {
                 },
                 onStatus: { [weak self] msg in self?.emitStatus(msg) },
                 activeCaptureColorMode: { [weak self] in self?.captureColorMode ?? .sRGB8 },
-                setCaptureColorMode: { [weak self] mode in self?.captureColorMode = mode }
+                setCaptureColorMode: { [weak self] mode in self?.captureColorMode = mode },
+                suspendCaptureStream: { [weak self] in self?.suspendCaptureForDisplayTransition() },
+                isCaptureWanted: { [weak self] in self?.captureWanted ?? false }
             )
         )
+    }
+
+    private func suspendCaptureForDisplayTransition() {
+        guard options.startCaptureOnConnect else { return }
+        captureScope.setCaptureSize(width: 0, height: 0)
+        capture.suspend()
+        encodeQueue.async { [weak self] in
+            guard let self else { return }
+            _ = self.slot.take()
+            self.pipeline.clearForDisplayTransition()
+        }
     }
 
     private func makeWindowController() -> HostWindowController {
@@ -2363,6 +2376,11 @@ public final class HostShareServer: @unchecked Sendable {
                let display = windowController.takeSavedDisplayFilter() {
                 awaitingRebuiltCapture = displayController.prepareFullDisplayOnSessionReady(
                     savedDisplayFilter: display, for: activeTransport)
+            } else if (options.capabilities.contains(.resize)
+                       || options.capabilities.contains(.displayChoice)
+                       || options.capabilities.contains(.singleWindow)),
+                      displayController.prepareNativeDisplayOnSessionReadyIfNeeded() {
+                awaitingRebuiltCapture = true
             }
             if isRunning && !awaitingRebuiltCapture && options.startCaptureOnConnect { capture.retryNow() }
             let connectedUS = MonotonicClock.nowUS
@@ -2430,7 +2448,7 @@ public final class HostShareServer: @unchecked Sendable {
             agentAccess.endSession(transportID: closingID)
             if isListening { phase = .listening }
             if options.capabilities.contains(.displayAwake) { displayAwake.setHeld(false) }
-            endSession()
+            endSession(forDisconnect: true)
             listener?.resetSession()
             emitStatus("viewer disconnected" + (reason.isEmpty ? "" : " — \(reason)"))
             encodeQueue.async { [weak self] in
@@ -2449,6 +2467,9 @@ public final class HostShareServer: @unchecked Sendable {
                             }
                         )
                     }
+                    if !onPurpose || self.captureWanted {
+                        self.resetWarmCaptureColorToSRGBIfNeeded()
+                    }
                     if self.isListening && hadSession && !agentLeft && !here {
                         self.scheduleLockAfterDisconnect(clean: onPurpose)
                     }
@@ -2460,7 +2481,23 @@ public final class HostShareServer: @unchecked Sendable {
         }
     }
 
-    private func endSession() {
+    private func resetWarmCaptureColorToSRGBIfNeeded() {
+        guard captureColorMode != .sRGB8 else { return }
+        let was10Bit = captureColorMode.is10Bit
+        captureColorMode = .sRGB8
+        if was10Bit {
+            encodeQueue.async { [weak self] in self?.pipeline.clearRetainedFrame() }
+        }
+        guard isRunning, options.startCaptureOnConnect,
+              !displayController.needsNativeCaptureOnNextViewer,
+              let filter = displayController.lastFilter else { return }
+        let scope = captureScope.snapshot()
+        guard scope.captureWidth > 0 && scope.captureHeight > 0 else { return }
+        capture.restart(filter: filter, width: scope.captureWidth, height: scope.captureHeight,
+                        framesPerSecond: captureFPS, colorMode: .sRGB8)
+    }
+
+    private func endSession(forDisconnect: Bool = false) {
         surroundFallbackToStereoForSession = false
         setAudioCodecs(0)
         // Capture can stay warm between viewers. Don't leak 120 Hz or
@@ -2469,15 +2506,8 @@ public final class HostShareServer: @unchecked Sendable {
             captureFPS = 60
             capture.setFrameRate(60)
         }
-        if captureColorMode != .sRGB8 {
-            captureColorMode = .sRGB8
-            if isRunning, options.startCaptureOnConnect, let filter = displayController.lastFilter {
-                let scope = captureScope.snapshot()
-                if scope.captureWidth > 0 && scope.captureHeight > 0 {
-                    capture.restart(filter: filter, width: scope.captureWidth, height: scope.captureHeight,
-                                    framesPerSecond: captureFPS, colorMode: .sRGB8)
-                }
-            }
+        if !forDisconnect {
+            resetWarmCaptureColorToSRGBIfNeeded()
         }
         cancelPendingUnlock()
         if options.capabilities.contains(.textFocus) { textFocusWatch.sessionEnded() }
