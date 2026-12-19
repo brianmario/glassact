@@ -69,8 +69,8 @@ public final class CGEventUnlockSink: HostUnlockSink, @unchecked Sendable {
                   let up = CGEvent(keyboardEventSource: unlockKeySource, virtualKey: 0, keyDown: false) else {
                 return .nothingTyped(reason: "failed to construct keyboard event")
             }
-            down.flags = []
-            up.flags = []
+            down.flags = CGEventFlags(rawValue: down.flags.rawValue & ~KeyModifiers.clearedCGEventModifierBits)
+            up.flags = CGEventFlags(rawValue: up.flags.rawValue & ~KeyModifiers.clearedCGEventModifierBits)
             down.keyboardSetUnicodeString(stringLength: len, unicodeString: unitBase + i)
             up.keyboardSetUnicodeString(stringLength: len, unicodeString: unitBase + i)
             chunkPairs.append((down, up))
@@ -80,8 +80,8 @@ public final class CGEventUnlockSink: HostUnlockSink, @unchecked Sendable {
               let returnUp = CGEvent(keyboardEventSource: unlockKeySource, virtualKey: 36, keyDown: false) else {
             return .nothingTyped(reason: "failed to construct Return event")
         }
-        returnDown.flags = []
-        returnUp.flags = []
+        returnDown.flags = CGEventFlags(rawValue: returnDown.flags.rawValue & ~KeyModifiers.clearedCGEventModifierBits)
+        returnUp.flags = CGEventFlags(rawValue: returnUp.flags.rawValue & ~KeyModifiers.clearedCGEventModifierBits)
 
         var postedAny = false
         for pair in chunkPairs {

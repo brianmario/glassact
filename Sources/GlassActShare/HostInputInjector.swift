@@ -22,16 +22,11 @@ public protocol InputEventSink: AnyObject, Sendable {
 /// on a private event source (isolated from physical keyboard and WindowServer
 /// `combinedSessionState` races).
 public final class CGEventInputSink: InputEventSink, @unchecked Sendable {
-    private static let clearedModifierBits: UInt64 =
-        CGEventFlags.maskAlphaShift.rawValue
-        | CGEventFlags.maskShift.rawValue
-        | CGEventFlags.maskControl.rawValue
-        | CGEventFlags.maskAlternate.rawValue
-        | CGEventFlags.maskCommand.rawValue
-        | CGEventFlags.maskNumericPad.rawValue
-        | CGEventFlags.maskHelp.rawValue
+    private static let clearedModifierBits: UInt64 = KeyModifiers.clearedCGEventModifierBits
+    private static let intrinsicKeyFlagBits: UInt64 =
+        CGEventFlags.maskNumericPad.rawValue
         | CGEventFlags.maskSecondaryFn.rawValue
-        | 0x207F
+        | CGEventFlags.maskHelp.rawValue
 
     private let keySource = CGEventSource(stateID: .privateState)
 
@@ -94,42 +89,70 @@ public final class CGEventInputSink: InputEventSink, @unchecked Sendable {
             .post(tap: .cghidEventTap)
     }
 
-    public func postKey(code: CGKeyCode, keyDown: Bool, repeated: Bool, rawFlags: UInt32, heldKeyCodes: Set<Int>) {
-        guard let ev = CGEvent(keyboardEventSource: keySource, virtualKey: code, keyDown: keyDown) else { return }
+    /// Constructs a keyboard `CGEvent` on the private `keySource` with
+    /// sanitized device-independent flags, lower-16-bit `IOLLEvent.h`
+    /// `NX_DEVICE*KEYMASK` modifier bits, and preserved non-modifier and
+    /// intrinsic key flags (`.maskNumericPad`, `.maskSecondaryFn`, `.maskHelp`).
+    public func makeKeyEvent(
+        code: CGKeyCode,
+        keyDown: Bool,
+        repeated: Bool,
+        rawFlags: UInt32,
+        heldKeyCodes: Set<Int>
+    ) -> CGEvent? {
+        guard let ev = CGEvent(keyboardEventSource: keySource, virtualKey: code, keyDown: keyDown) else { return nil }
         if repeated { ev.setIntegerValueField(.keyboardEventAutorepeat, value: 1) }
-        // Keep the flags a key carries itself (numeric pad and function on
-        // arrows and the like), which an agent's flags may leave out; replacing
-        // them made a ← unlike a real one. Not for modifier keys (54–63): fn's
-        // own flag would keep fn held through its key-up.
-        let own: CGEventFlags = (54...63).contains(Int(code)) ? []
-            : ev.flags.intersection([.maskNumericPad, .maskSecondaryFn])
-        // And each held modifier's side, as a keyboard's events carry it: a
-        // virtual machine's view goes by those bits (⌘V reached a VM as V
-        // without them).
-        let flags = KeyModifiers.posted(rawFlags, heldKeyCodes: heldKeyCodes)
-        ev.flags = CGEventFlags(rawValue: UInt64(flags)).union(own)
-        ev.post(tap: .cghidEventTap)
+        // Keep non-modifier flags CoreGraphics initializes on keyboard events
+        // (such as 0x2000_0000 and .maskNonCoalesced), plus the flags a
+        // non-modifier key carries itself (numeric pad, secondary fn, help on
+        // arrows, F1–F20, navigation and keypad keys), which synthetic or agent
+        // events may omit. Not for modifier keys (54–63): fn's own flag would
+        // keep fn held through its key-up.
+        let base = ev.flags.rawValue & ~Self.clearedModifierBits
+        let intrinsic: UInt64 = (54...63).contains(Int(code))
+            ? 0
+            : ((ev.flags.rawValue & Self.intrinsicKeyFlagBits)
+               | UInt64(KeyModifiers.intrinsicFlags(forKeyCode: code)))
+        let posted = UInt64(KeyModifiers.posted(
+            rawFlags,
+            keyCode: code,
+            keyDown: keyDown,
+            heldKeyCodes: heldKeyCodes
+        ))
+        ev.flags = CGEventFlags(rawValue: base | intrinsic | posted)
+        return ev
+    }
+
+    /// Constructs a modifier-free Unicode keyboard `CGEvent` on the private
+    /// `keySource`, preserving CoreGraphics's non-modifier event bits.
+    public func makeUnicodeEvent(_ utf16: [UInt16], keyDown: Bool) -> CGEvent? {
+        guard let ev = CGEvent(keyboardEventSource: keySource, virtualKey: 0, keyDown: keyDown) else { return nil }
+        ev.flags = CGEventFlags(rawValue: ev.flags.rawValue & ~Self.clearedModifierBits)
+        ev.keyboardSetUnicodeString(stringLength: utf16.count, unicodeString: utf16)
+        return ev
+    }
+
+    public func postKey(code: CGKeyCode, keyDown: Bool, repeated: Bool, rawFlags: UInt32, heldKeyCodes: Set<Int>) {
+        makeKeyEvent(code: code, keyDown: keyDown, repeated: repeated, rawFlags: rawFlags, heldKeyCodes: heldKeyCodes)?
+            .post(tap: .cghidEventTap)
     }
 
     public func postKeyPress(code: CGKeyCode) {
         for down in [true, false] {
-            CGEvent(keyboardEventSource: keySource, virtualKey: code, keyDown: down)?.post(tap: .cghidEventTap)
+            makeKeyEvent(code: code, keyDown: down, repeated: false, rawFlags: 0, heldKeyCodes: [])?
+                .post(tap: .cghidEventTap)
         }
     }
 
     public func postUnicodeChunk(_ utf16: [UInt16]) {
         for down in [true, false] {
-            guard let ev = CGEvent(keyboardEventSource: keySource, virtualKey: 0, keyDown: down) else { continue }
-            ev.flags = []
-            ev.keyboardSetUnicodeString(stringLength: utf16.count, unicodeString: utf16)
-            ev.post(tap: .cghidEventTap)
+            makeUnicodeEvent(utf16, keyDown: down)?.post(tap: .cghidEventTap)
         }
     }
 
     public func postKeyRelease(code: CGKeyCode) {
-        guard let ev = CGEvent(keyboardEventSource: keySource, virtualKey: code, keyDown: false) else { return }
-        ev.flags = []
-        ev.post(tap: .cghidEventTap)
+        makeKeyEvent(code: code, keyDown: false, repeated: false, rawFlags: 0, heldKeyCodes: [])?
+            .post(tap: .cghidEventTap)
     }
 }
 
@@ -323,7 +346,14 @@ public final class HostInputInjector: @unchecked Sendable {
             mouseButtonsDown = 0
         }
         guard (releasedKeys > 0 || hadMouse), sink.isTrusted else { return (0, false) }
-        for code in keysDown {
+        // Release non-modifier keys first, then modifiers, in deterministic key-code
+        // order so chorded keys never lift after their modifier has already gone up.
+        let nonModifiers = keysDown.filter { !(54...63).contains($0) }.sorted()
+        let modifiers = keysDown.filter { (54...63).contains($0) }.sorted()
+        for code in nonModifiers {
+            sink.postKeyRelease(code: CGKeyCode(code))
+        }
+        for code in modifiers {
             sink.postKeyRelease(code: CGKeyCode(code))
         }
         keysDown.removeAll()

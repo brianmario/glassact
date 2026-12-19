@@ -1,5 +1,8 @@
+import CoreGraphics
 import Foundation
+import GlassActCore
 @testable import GlassActShare
+import IOKit.hidsystem
 import Testing
 
 /// `ConsoleSession.lockScreen`: deterministic state-machine verification of immediate lock,
@@ -158,5 +161,29 @@ import Testing
         h.scheduled[11].block()
         #expect(h.results == [false])
         #expect(h.observerCancelled == 1)
+    }
+
+    @Test func lockScreenShortcutBuildsIsolatedSixEventChordWithDeviceMasks() throws {
+        let events = ConsoleSession.makeLockScreenShortcutEvents()
+        #expect(events.count == 6)
+        guard events.count == 6 else { return }
+
+        let ctrlMask = UInt64(NX_CONTROLMASK | NX_DEVICELCTLKEYMASK)
+        let ctrlCmdMask = UInt64(NX_CONTROLMASK | NX_COMMANDMASK | NX_DEVICELCTLKEYMASK | NX_DEVICELCMDKEYMASK)
+
+        let expected: [(type: CGEventType, code: Int64, modBits: UInt64)] = [
+            (.flagsChanged, 59, ctrlMask),
+            (.flagsChanged, 55, ctrlCmdMask),
+            (.keyDown, 12, ctrlCmdMask),
+            (.keyUp, 12, ctrlCmdMask),
+            (.flagsChanged, 55, ctrlMask),
+            (.flagsChanged, 59, 0),
+        ]
+
+        for (ev, exp) in zip(events, expected) {
+            #expect(ev.type == exp.type)
+            #expect(ev.getIntegerValueField(.keyboardEventKeycode) == exp.code)
+            #expect(ev.flags.rawValue & KeyModifiers.clearedCGEventModifierBits == exp.modBits)
+        }
     }
 }

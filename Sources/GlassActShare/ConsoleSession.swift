@@ -1,6 +1,7 @@
 import CoreGraphics
 import Darwin
 import Foundation
+import GlassActCore
 
 /// Console-session and screen-lock queries plus programmatic screen locking for macOS Hosts.
 ///
@@ -53,13 +54,8 @@ public enum ConsoleSession {
             nil
         }
         let postShortcut: @MainActor () -> Void = {
-            let q: CGKeyCode = 12
-            if let down = CGEvent(keyboardEventSource: nil, virtualKey: q, keyDown: true),
-               let up = CGEvent(keyboardEventSource: nil, virtualKey: q, keyDown: false) {
-                down.flags = [.maskControl, .maskCommand]
-                up.flags = [.maskControl, .maskCommand]
-                down.post(tap: .cghidEventTap)
-                up.post(tap: .cghidEventTap)
+            for ev in makeLockScreenShortcutEvents() {
+                ev.post(tap: .cghidEventTap)
             }
         }
         lockScreen(
@@ -81,6 +77,43 @@ public enum ConsoleSession {
             onStatus: onStatus,
             then: done
         )
+    }
+
+    /// Pre-builds the physical 6-event `⌃⌘Q` lock-screen chord on an isolated
+    /// `.privateState` `CGEventSource` with `IOLLEvent.h` `NX_DEVICELCTLKEYMASK`
+    /// and `NX_DEVICELCMDKEYMASK` lower-16-bit modifier bits. Returns an empty
+    /// array if any event fails to construct so modifiers can never be left down.
+    static func makeLockScreenShortcutEvents(
+        source: CGEventSource? = CGEventSource(stateID: .privateState)
+    ) -> [CGEvent] {
+        guard let source else { return [] }
+        let ctrlFlags = UInt32(KeyModifiers.control)
+        let ctrlCmdFlags = UInt32(KeyModifiers.control | KeyModifiers.command)
+        let steps: [(code: CGKeyCode, down: Bool, rawFlags: UInt32, held: Set<Int>)] = [
+            (59, true, ctrlFlags, [59]),
+            (55, true, ctrlCmdFlags, [59, 55]),
+            (12, true, ctrlCmdFlags, [59, 55]),
+            (12, false, ctrlCmdFlags, [59, 55]),
+            (55, false, ctrlFlags, [59]),
+            (59, false, 0, []),
+        ]
+        var events: [CGEvent] = []
+        events.reserveCapacity(steps.count)
+        for step in steps {
+            guard let ev = CGEvent(keyboardEventSource: source, virtualKey: step.code, keyDown: step.down) else {
+                return []
+            }
+            let base = ev.flags.rawValue & ~KeyModifiers.clearedCGEventModifierBits
+            let posted = UInt64(KeyModifiers.posted(
+                step.rawFlags,
+                keyCode: step.code,
+                keyDown: step.down,
+                heldKeyCodes: step.held
+            ))
+            ev.flags = CGEventFlags(rawValue: base | posted)
+            events.append(ev)
+        }
+        return events
     }
 
     /// Testable core for `lockScreen(onStatus:then:)`.
