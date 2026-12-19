@@ -1097,10 +1097,14 @@ first negotiated codec whose encoder starts; START carries its id.
   and 32-lane `packed_lut` rANS. `Metal.framework` is resolved dynamically via
   `dlopen`/`dlsym` inside `rust/gpu-codec` so `libglassact_rust.a` introduces
   zero static `_MTL*` symbols into `HostNetworkService.xpc`.
-  `GSCRegionEncoder` pairs 41 process-wide cached compute pipelines compiled in
-  parallel across scoped `.userInitiated` worker threads in longest-kernel-first
-  order (`HostVideoEncoders.prepare` / `GSCRegionEncoder.prepare`, failing `start`
-  in O(1) via `GSCRegionEncoder.preparationFailed` if compilation ever fails) and
+  `GSCRegionEncoder` runs on all `Apple7+` Apple-silicon Macs (M1+) using strictly
+  32-bit `atomic_uint` Metal atomics (including 32-bit coordinate-ordered
+  `ref_hash_tables`, `28 MiB` across 7 DPB slots), pairs 41 process-wide cached
+  compute pipelines compiled in parallel across scoped `.userInitiated` worker
+  threads in longest-kernel-first order (`HostVideoEncoders.prepare` /
+  `GSCRegionEncoder.prepare`, surfacing any Metal compiler diagnostic via
+  `GSCRegionEncoder.preparationError` into Host status logs and failing `start` in
+  O(1) via `GSCRegionEncoder.preparationFailed` if compilation ever fails) and
   `recommendedMaxWorkingSetSize` DPB safety gating with `GSCRateController`
   (`q ∈ 1...63`, `referenceQ = 24`, `maxBaseBitrate = 36 Mbit/s` under a
   `40 Mbit/s` single-region `VideoRateController.gsc4MaxRate` ceiling for

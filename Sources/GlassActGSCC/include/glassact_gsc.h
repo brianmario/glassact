@@ -42,6 +42,7 @@ uint64_t ggsc_metal_recommended_max_working_set_size(void);
 size_t ggsc_copy_gpu_device_name(char *dst, size_t dst_cap);
 
 int ggsc_metal_encoder_warmup(double *out_compile_s);
+size_t ggsc_copy_metal_encoder_warmup_error(char *dst, size_t dst_cap);
 int ggsc_metal_encoder_is_ready(void);
 GGSCMetalEncoder *ggsc_metal_encoder_new(
     uint8_t initial_q,

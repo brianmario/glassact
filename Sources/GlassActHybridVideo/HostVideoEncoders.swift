@@ -139,6 +139,27 @@ public struct HostVideoEncoders {
         GSCRegionEncoder.readinessSummary
     }
 
+    /// Formatted Metal compiler / pipeline error if `GSC4` warmup failed, for Host status logs.
+    public static var gsc4PreparationError: String? {
+        GSCRegionEncoder.preparationError
+    }
+
+    /// Formats the Host status-log line emitted when `GSCRegionEncoder.prepare` finishes.
+    public static func gsc4StatusLine(
+        ready: Bool,
+        readinessSummary: String?,
+        preparationError: String?
+    ) -> String {
+        if ready {
+            let detail = readinessSummary.map { " (\($0))" } ?? ""
+            return "GSC4: Glass Act's 4:4:4 encoder ready\(detail)"
+        }
+        if let err = preparationError?.trimmingCharacters(in: .whitespacesAndNewlines), !err.isEmpty {
+            return "GSC4: Glass Act's 4:4:4 encoder didn't start (its kernels didn't compile — \(err))"
+        }
+        return "GSC4: Glass Act's 4:4:4 encoder didn't start (its kernels didn't compile)"
+    }
+
     /// A region's encoder for a negotiated codec (the engine's `videoEncoderFactory`). Nil for a
     /// codec it doesn't run, and for GPU codecs while their Metal pipelines are still compiling
     /// (`prepare`): the region then starts on the next codec and upgrades live once ready.
@@ -210,10 +231,11 @@ public extension HostVideoEncoderSuite {
             prepare: { done in
                 if resolvedGSC4 == .glassAct {
                     GSCRegionEncoder.prepare { ready in
-                        let detail = HostVideoEncoders.gsc4ReadinessSummary.map { " (\($0))" } ?? ""
-                        let line = ready
-                            ? "GSC4: Glass Act's 4:4:4 encoder ready\(detail)"
-                            : "GSC4: Glass Act's 4:4:4 encoder didn't start (its kernels didn't compile)"
+                        let line = HostVideoEncoders.gsc4StatusLine(
+                            ready: ready,
+                            readinessSummary: HostVideoEncoders.gsc4ReadinessSummary,
+                            preparationError: HostVideoEncoders.gsc4PreparationError
+                        )
                         done(ready, line)
                     }
                 }

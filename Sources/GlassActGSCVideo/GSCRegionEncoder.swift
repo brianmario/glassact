@@ -100,8 +100,17 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
         DispatchQueue.global(qos: .userInitiated).async {
             var secs = 0.0
             let ok = ggsc_metal_encoder_warmup(&secs) != 0
-            let summary = ok ? String(format: "%@, %.2f s", gpuDeviceName ?? "Apple GPU", secs) : nil
-            preparation.end(ready: ok, summary: summary)
+            let device = gpuDeviceName ?? "Apple GPU"
+            let summary = ok ? String(format: "%@, %.2f s", device, secs) : nil
+            let error: String?
+            if ok {
+                error = nil
+            } else if let raw = copyWarmupError(), let formatted = formatCompilerError(raw) {
+                error = "\(device): \(formatted)"
+            } else {
+                error = "\(device): Metal encoder pipeline compilation failed"
+            }
+            preparation.end(ready: ok, summary: summary, error: error)
         }
     }
 
@@ -118,6 +127,46 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
     /// Short GPU/compile summary once `isReady`.
     public static var readinessSummary: String? {
         preparation.summary
+    }
+
+    /// Formatted single-line Metal compiler / pipeline error if `prepare()` failed, or `nil`.
+    public static var preparationError: String? {
+        if let recorded = preparation.error { return recorded }
+        guard let raw = copyWarmupError(), let formatted = formatCompilerError(raw) else {
+            return nil
+        }
+        return "\(gpuDeviceName ?? "Apple GPU"): \(formatted)"
+    }
+
+    /// Flattens a multiline Metal compiler diagnostic (`NSError.localizedDescription`) into a
+    /// concise single-line summary suitable for Host status logs and diagnostics bundles.
+    public static func formatCompilerError(_ raw: String, maxLength: Int = 512) -> String? {
+        let lines = raw
+            .split(whereSeparator: \.isNewline)
+            .map { line -> String in
+                line.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+            }
+            .filter { line in
+                guard !line.isEmpty else { return false }
+                // Drop pure caret-underline rows (`^~~~~`) once lines are flattened.
+                return !line.allSatisfy { $0 == "^" || $0 == "~" }
+            }
+        guard !lines.isEmpty else { return nil }
+        let joined = lines.joined(separator: " | ")
+        guard maxLength > 1, joined.count > maxLength else { return joined }
+        return String(joined.prefix(maxLength - 1)) + "…"
+    }
+
+    private static func copyWarmupError() -> String? {
+        let fullLen = ggsc_copy_metal_encoder_warmup_error(nil, 0)
+        guard fullLen > 0 else { return nil }
+        var buf = [CChar](repeating: 0, count: fullLen + 1)
+        let copied = buf.withUnsafeMutableBufferPointer { ptr in
+            ggsc_copy_metal_encoder_warmup_error(ptr.baseAddress, ptr.count)
+        }
+        guard copied > 0 else { return nil }
+        let bytes = buf.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }
+        return String(decoding: bytes, as: UTF8.self)
     }
 
     /// Build an 8-byte `gscC` `VIDEO_START` configuration record.
@@ -974,6 +1023,7 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
         private var started = false
         private var outcome: Bool?
         private var readySummary: String?
+        private var failureError: String?
         private var waiting: [@Sendable (Bool) -> Void] = []
 
         func begin(_ done: (@Sendable (Bool) -> Void)?) -> Bool {
@@ -986,11 +1036,12 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
             return first && known == nil
         }
 
-        func end(ready: Bool, summary: String? = nil) {
+        func end(ready: Bool, summary: String? = nil, error: String? = nil) {
             let waiters: [@Sendable (Bool) -> Void] = lock.withLock {
                 started = true
                 outcome = ready
                 if let summary { readySummary = summary }
+                failureError = ready ? nil : error
                 defer { waiting = [] }
                 return waiting
             }
@@ -1003,6 +1054,7 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
                     started = true
                     outcome = true
                     readySummary = summary
+                    failureError = nil
                 }
             }
         }
@@ -1010,6 +1062,7 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
         var isReady: Bool { lock.withLock { outcome == true } }
         var failed: Bool { lock.withLock { outcome == false } }
         var summary: String? { lock.withLock { readySummary } }
+        var error: String? { lock.withLock { failureError } }
     }
 
     // MARK: - Per-Stream Encoder & 3-Slot Page-Aligned Ring Context

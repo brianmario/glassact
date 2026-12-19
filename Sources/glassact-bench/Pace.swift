@@ -97,7 +97,10 @@ func runPace(_ opts: Options) throws {
         let prepared = DispatchSemaphore(value: 0)
         GSCRegionEncoder.prepare { _ in prepared.signal() }
         prepared.wait()
-        guard GSCRegionEncoder.isReady else { throw BenchError("GSC4 Metal encoder kernels didn't compile") }
+        guard GSCRegionEncoder.isReady else {
+            let detail = GSCRegionEncoder.preparationError.map { ": \($0)" } ?? ""
+            throw BenchError("GSC4 Metal encoder kernels didn't compile\(detail)")
+        }
         let gsc = GSCRegionEncoder(callbackQueue: queue)
         gsc.setColorMode(colorMode)
         gsc.setTargetFrameRate(targetHz)

@@ -1618,5 +1618,14 @@ kernel void k_test_checker_pred(
             Err(e) => e,
         };
         assert!(err.contains("k_missing_fn"), "unexpected error: {err}");
+
+        let compile_err = match ctx.compile_library("kernel void broken( { invalid_type x; }") {
+            Ok(_) => panic!("invalid MSL source must fail"),
+            Err(e) => e,
+        };
+        assert!(
+            !compile_err.trim().is_empty(),
+            "expected non-empty Metal compiler diagnostic"
+        );
     }
 }
