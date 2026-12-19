@@ -94,6 +94,14 @@ public enum WireCaps {
     /// sessions, which stay on 10-bit Hybrid AV1 or HEVC Main10; released peers omit
     /// it and stay on AV1 / HEVC (§12).
     public static let videoGSC4: UInt32 = 1 << 24
+    /// Authenticated Host endpoint discovery (`HOST_ENDPOINTS`, type `0x25`, §3.5,
+    /// §3.8, §6). Both peers advertise this bit (`HELLO` / `HELLO_OK`); once active,
+    /// the Host sends its dialable LAN and Tailscale endpoints over the authenticated
+    /// control stream after `HELLO_OK` and whenever local interfaces change, keeping
+    /// Tailnet addresses off unauthenticated local mDNS TXT while allowing Viewers to
+    /// persist cross-interface fallback addresses and probe direct LAN mid-session.
+    /// Released peers omit it and never receive `0x25` (§12).
+    public static let hostEndpoints: UInt32 = 1 << 25
     /// The host lists its displays (DISPLAY_LIST) and shares the one the viewer picks
     /// (DISPLAY_SELECT), in session (§4.10). Bit 31 and types 0x60–0x62 are Duo Desktop's
     /// (github.com/Stratechery/duo-desktop), taken as they encode them so its app and this Host

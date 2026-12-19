@@ -46,6 +46,7 @@ import GlassActWire
         "220407000000",
         "232507000000020a7669657765722e6c6f67147669657765722d736e617073686f742e6a736f6e",
         "241007000000000a62756e646c652e7a6970",
+        "2520020151110c3139322e3136382e312e31300251110b3130302e36342e302e3130",
         // display choice, text focus, overview snapshots & remote unlock, as Duo Desktop's builds send them
         // (github.com/Stratechery/duo-desktop); 0x63 remains reserved (Glass Act uses 0x1D HOST_NOTICE)
         "602401010000000653747564696fffffffff00000000000aa005c80000000301020001000107",
@@ -81,7 +82,7 @@ import GlassActWire
     @Test func everyTypeIsPinned() {
         #expect(WireCompatSamples.control.count == Self.control.count)
         #expect(Set(Self.control.map { Self.bytes($0)[0] })
-                == Set(UInt8(0x01)...UInt8(0x24)).union(0x60...0x62).union(0x64...0x68),
+                == Set(UInt8(0x01)...UInt8(0x25)).union(0x60...0x62).union(0x64...0x68),
                 "a control type without a fixture; add one")
         #expect(WireCompatSamples.video.count == Self.video.count)
     }
@@ -143,10 +144,11 @@ import GlassActWire
         #expect(WireCaps.videoMultiRegion == 1 << 22)
         #expect(WireCaps.diagnosticsBundle == 1 << 23)
         #expect(WireCaps.videoGSC4 == 1 << 24)
+        #expect(WireCaps.hostEndpoints == 1 << 25)
         #expect(WireCaps.displayList == 1 << 31) // Duo Desktop's, as its builds send it
         #expect(PixelFormat.bgra8sRGB == 1)
         #expect(PixelFormat.rgb10a2 == 2)
-        // Bits 25..30 remain unassigned after folding post-26.12.7 caps into 14..24.
+        // Bits 26..30 remain unassigned after allocating bit 25 (`hostEndpoints`).
         let allDefinedCaps: UInt32 = WireCaps.videoHEVC | WireCaps.videoAV1 | WireCaps.deliveryReports
             | WireCaps.smoothnessPreference | WireCaps.cursor | WireCaps.geometryFinal
             | WireCaps.windowList | WireCaps.videoAV1GlassAct | WireCaps.videoReducedFrames
@@ -155,15 +157,16 @@ import GlassActWire
             | WireCaps.systemAudio | WireCaps.audioOpus | WireCaps.colorP3
             | WireCaps.color10Bit | WireCaps.colorHDR | WireCaps.audioOpus51
             | WireCaps.audioOpus71 | WireCaps.videoMultiRegion | WireCaps.diagnosticsBundle
-            | WireCaps.videoGSC4 | WireCaps.displayList
-        #expect(allDefinedCaps & 0x7E00_0000 == 0)
-        // the released fixtures' caps (26.10.0–26.12.7) are made of known bits only, and none of them is bit 7, 8, 13, or 14..24
+            | WireCaps.videoGSC4 | WireCaps.hostEndpoints | WireCaps.displayList
+        #expect(allDefinedCaps & 0x7C00_0000 == 0)
+        // the released fixtures' caps (26.10.0–26.12.7) are made of known bits only, and none of them is bit 7, 8, 13, or 14..25
         #expect(0x0E71 & WireCaps.videoAV1GlassAct == 0 && 0x0011 & WireCaps.videoAV1GlassAct == 0)
         #expect(0x0E71 & WireCaps.videoReducedFrames == 0 && 0x0011 & WireCaps.videoReducedFrames == 0)
         #expect(0x0E71 & WireCaps.lossyTiles == 0 && 0x0011 & WireCaps.lossyTiles == 0)
         #expect(0x0E71 & WireCaps.videoMultiRegion == 0 && 0x0011 & WireCaps.videoMultiRegion == 0)
         #expect(0x0E71 & WireCaps.diagnosticsBundle == 0 && 0x0011 & WireCaps.diagnosticsBundle == 0)
         #expect(0x0E71 & WireCaps.videoGSC4 == 0 && 0x0011 & WireCaps.videoGSC4 == 0)
+        #expect(0x0E71 & WireCaps.hostEndpoints == 0 && 0x0011 & WireCaps.hostEndpoints == 0)
         // Transient lossy VP8 (`0x0C`) is never valid inside DELTA or CACHE (INV-3, INV-8);
         // lossless 10-bit bit-split VP8L (`0x0D`) is valid both top-level and inside DELTA / CACHE.
         #expect(Opcode.webp == 0x0C)

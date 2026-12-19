@@ -41,6 +41,10 @@ enum WireCompatSamples {
         .diagnosticsCollect(requestID: 7),
         .diagnosticsBundle(requestID: 7, files: ["viewer.log", "viewer-snapshot.json"]),
         .diagnosticsResult(requestID: 7, status: DiagnosticsStatus.ok, message: "bundle.zip"),
+        .hostEndpoints(endpoints: [
+            WireHostEndpoint(kind: HostEndpointKind.lan, port: 4433, host: "192.168.1.10"),
+            WireHostEndpoint(kind: HostEndpointKind.tailscale, port: 4433, host: "100.64.0.10"),
+        ]),
         // display choice (0x60–0x62), text focus (0x64), overview snapshots (0x65–0x66), and remote unlock (0x67–0x68):
         // as Duo Desktop's builds encode them
         .displayList(displays: [WireDisplay(displayID: 1, name: "Studio", x: -1, y: 0, width: 2560, height: 1440,

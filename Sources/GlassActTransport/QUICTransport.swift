@@ -3,7 +3,6 @@ public import Foundation
 import GlassActQUICC
 import GlassActSync
 public import GlassActWire
-import Network
 public import Security
 
 // ## Deviations
@@ -212,10 +211,27 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
     /// or timing out.
     public private(set) var peerClosedCleanly = false
 
-    // Viewer dial target
+    // Viewer dial target & live 1-RTT path migration state (`queue` only)
+    private struct PendingMigration {
+        let oldSocket: UDPSocket
+        let oldPeerAddress: UDPAddress
+        let newSocket: UDPSocket
+        let targetHost: String
+        let targetPort: UInt16
+        let boundInterfaceIndex: UInt32
+        let completion: @Sendable (Bool) -> Void
+        let rollbackWork: DispatchWorkItem
+    }
+
+    static let migrationVerifyTimeoutS = 0.6
+    static let retiringSocketDrainS = 1.5
+
     private var dialHost: String = ""
     private var dialControlPort: UInt16 = 0
     private var dialDatagramPort: UInt16 = 0
+    private var dialBoundInterfaceIndex: UInt32 = 0
+    private var pendingMigration: PendingMigration?
+    private var retiringSockets: [UDPSocket] = []
     /// Tests: dial the legacy datagram tunnel at another address than the control
     /// tunnel (`dialHost`), forcing legacy two-tunnel ALPN `"glassact"`.
     var dialDatagramHost: String?
@@ -255,10 +271,12 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
 
     /// Viewer side: dial `host:port` offering `glassact-2` (one connection) with
     /// automatic fallback to legacy `glassact` + `datagramPort` (`port + 1`),
-    /// pinning the host's certificate fingerprint. Set callbacks, then `start()`.
+    /// pinning the host's certificate fingerprint and optionally binding to a
+    /// physical NIC index (`IP_BOUND_IF` / `IPV6_BOUND_IF`). Set callbacks, then `start()`.
     public static func connect(
         host: String, port: UInt16, fingerprint: String,
         datagramPort: UInt16? = nil, identity: SecIdentity? = nil,
+        boundInterfaceIndex: UInt32 = 0,
         queue: DispatchQueue = DispatchQueue(label: "glassact.quic.client")
     ) -> QUICTransport {
         let transport = QUICTransport(role: .viewer, queue: queue)
@@ -266,6 +284,7 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
         transport.dialHost = host
         transport.dialControlPort = port
         transport.dialDatagramPort = datagramPort ?? port &+ 1
+        transport.dialBoundInterfaceIndex = boundInterfaceIndex
         transport.pinnedFingerprint = QUICIdentity.normalize(fingerprint)
         return transport
     }
@@ -373,6 +392,135 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
             // Strong: the owner may drop this transport now; it lives out the grace.
             queue.asyncAfter(deadline: .now() + grace) { [self] in teardown(.cancelled) }
         }
+    }
+
+    /// Seamlessly migrates an established `glassact-2` Viewer session onto a verified direct-LAN
+    /// UDP socket (`toHost:port`, optionally pinned to `boundInterfaceIndex` via `IP_BOUND_IF`).
+    /// Keeps the prior socket draining in-flight packets for `retiringSocketDrainS` (`1.5 s`) and
+    /// rolls back automatically without dropping the session if no authenticated packet returns
+    /// on the new socket within `migrationVerifyTimeoutS` (`600 ms`).
+    public func migratePath(
+        toHost host: String,
+        port: UInt16,
+        boundInterfaceIndex: UInt32 = 0,
+        completion: @escaping @Sendable (Bool) -> Void
+    ) {
+        queue.async { [self] in
+            guard !finished, !closing, role == .viewer, announcedReady, oneConnection,
+                  pendingMigration == nil,
+                  controlConn != nil, controlSocket != nil else {
+                completion(false)
+                return
+            }
+            UDPAddress.resolve(host: host, port: port, queue: queue) { [weak self] resolved in
+                guard let self, !self.finished, !self.closing,
+                      self.announcedReady, self.oneConnection,
+                      self.pendingMigration == nil,
+                      let conn = self.controlConn,
+                      let oldSocket = self.controlSocket,
+                      let newAddress = resolved else {
+                    completion(false)
+                    return
+                }
+                self.beginSocketMigration(
+                    conn: conn,
+                    oldSocket: oldSocket,
+                    newAddress: newAddress,
+                    targetHost: host,
+                    targetPort: port,
+                    boundInterfaceIndex: boundInterfaceIndex,
+                    completion: completion
+                )
+            }
+        }
+    }
+
+    private func beginSocketMigration(
+        conn: RustQUICConnection,
+        oldSocket: UDPSocket,
+        newAddress: UDPAddress,
+        targetHost: String,
+        targetPort: UInt16,
+        boundInterfaceIndex: UInt32,
+        completion: @escaping @Sendable (Bool) -> Void
+    ) {
+        let newSocket: UDPSocket
+        do {
+            newSocket = try UDPSocket.dial(
+                to: newAddress,
+                boundInterfaceIndex: boundInterfaceIndex,
+                queue: queue
+            )
+        } catch {
+            quicDebug("viewer path migration socket failed: \(error)")
+            completion(false)
+            return
+        }
+
+        let oldPeerAddress = conn.peerAddress
+        let rollback = DispatchWorkItem { [weak self, weak newSocket] in
+            guard let self, let mig = self.pendingMigration, mig.newSocket === newSocket else { return }
+            self.pendingMigration = nil
+            quicDebug("viewer path migration timed out on \(mig.targetHost):\(mig.targetPort); rolling back")
+            if !self.finished, let liveConn = self.controlConn {
+                liveConn.rebindSocket(mig.oldSocket, peerAddress: mig.oldPeerAddress)
+                self.controlSocket = mig.oldSocket
+                liveConn.sendMTUPing()
+                liveConn.flush()
+            }
+            mig.newSocket.cancel()
+            mig.completion(false)
+        }
+
+        pendingMigration = PendingMigration(
+            oldSocket: oldSocket,
+            oldPeerAddress: oldPeerAddress,
+            newSocket: newSocket,
+            targetHost: targetHost,
+            targetPort: targetPort,
+            boundInterfaceIndex: boundInterfaceIndex,
+            completion: completion,
+            rollbackWork: rollback
+        )
+
+        newSocket.onClientPacket = { [weak self, weak conn, weak newSocket] ptr, count, nowUS in
+            guard let conn else { return }
+            let accepted = conn.receiveOnly(ptr, count: count, nowUS: nowUS)
+            if accepted, let self, let newSocket, self.pendingMigration?.newSocket === newSocket {
+                self.confirmSocketMigration()
+            }
+        }
+        newSocket.onDrainComplete = { [weak conn] nowUS in
+            conn?.finishReceiveBatch(nowUS: nowUS)
+        }
+
+        controlSocket = newSocket
+        conn.rebindSocket(newSocket, peerAddress: newAddress)
+        newSocket.start()
+        conn.sendMTUPing()
+        conn.flush()
+        queue.asyncAfter(deadline: .now() + Self.migrationVerifyTimeoutS, execute: rollback)
+    }
+
+    private func confirmSocketMigration() {
+        guard let mig = pendingMigration else { return }
+        pendingMigration = nil
+        mig.rollbackWork.cancel()
+        dialHost = mig.targetHost
+        dialControlPort = mig.targetPort
+        dialBoundInterfaceIndex = mig.boundInterfaceIndex
+        quicDebug("viewer path migration confirmed -> \(mig.targetHost):\(mig.targetPort) (ifindex=\(mig.boundInterfaceIndex))")
+
+        let retiring = mig.oldSocket
+        retiringSockets.append(retiring)
+        queue.asyncAfter(deadline: .now() + Self.retiringSocketDrainS) { [weak self, weak retiring] in
+            guard let self, let retiring else { return }
+            if let idx = self.retiringSockets.firstIndex(where: { $0 === retiring }) {
+                self.retiringSockets.remove(at: idx)
+            }
+            retiring.cancel()
+        }
+        mig.completion(true)
     }
 
     // MARK: - GlassActTransport
@@ -799,7 +947,16 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
     private func dialViewerControl(to address: UDPAddress) {
         let socket: UDPSocket
         do {
-            socket = try UDPSocket.dial(to: address, queue: queue)
+            if dialBoundInterfaceIndex > 0,
+               let pinned = try? UDPSocket.dial(
+                   to: address,
+                   boundInterfaceIndex: dialBoundInterfaceIndex,
+                   queue: queue
+               ) {
+                socket = pinned
+            } else {
+                socket = try UDPSocket.dial(to: address, queue: queue)
+            }
         } catch {
             fail("viewer control socket failed: \(error)")
             return
@@ -1020,17 +1177,6 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
 
     // MARK: - Shared plumbing
 
-    /// §3.9 — sign-in options used by `SignInClient` (`NWConnection`).
-    static func signInOptions() -> NWProtocolQUIC.Options {
-        let options = NWProtocolQUIC.Options(alpn: [signInALPN])
-        options.idleTimeout = 15_000
-        options.initialMaxStreamsBidirectional = 1
-        options.initialMaxData = 16 * 1024
-        options.initialMaxStreamDataBidirectionalLocal = 8 * 1024
-        options.initialMaxStreamDataBidirectionalRemote = 8 * 1024
-        return options
-    }
-
     private func refreshAfterStep() {
         guard !finished, let conn = controlConn else { return }
         if let rtt = conn.rtt {
@@ -1094,6 +1240,18 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
         guard !finished else { return }
         finished = true
         onState(terminal)
+
+        if let mig = pendingMigration {
+            pendingMigration = nil
+            mig.rollbackWork.cancel()
+            mig.oldSocket.cancel()
+            mig.newSocket.cancel()
+            mig.completion(false)
+        }
+        for sock in retiringSockets {
+            sock.cancel()
+        }
+        retiringSockets.removeAll()
 
         if let conn = controlConn {
             conn.closeAndFlush(app: true, error: 0)
@@ -1433,27 +1591,26 @@ public final class QUICServer: @unchecked Sendable {
 
         // Steady-state fast path: 1-RTT short header (`0x40` set, `0x80` clear) with our
         // 8-byte local CID at offset 1. Zero allocation, zero FFI peek, zero dictionary lookup.
+        // Peer address updates strictly AFTER `receiveServerPacket` verifies the AEAD tag.
         if count >= 9 && (ptr[0] & 0xC0) == 0x40 {
             let cid64 = UnsafeRawPointer(ptr).loadUnaligned(fromByteOffset: 1, as: UInt64.self)
             if !isDatagramPort {
                 if let fast = fastControlConn, cid64 == fastControlCID {
-                    fast.peerAddress.updateIfDifferent(from: from, length: fromLen)
                     if let prev = pendingControlBatch, prev !== fast {
                         pendingControlBatch = nil
                         prev.finishReceiveBatch(nowUS: nowUS)
                     }
                     pendingControlBatch = fast
-                    _ = fast.receiveOnly(ptr, count: count, nowUS: nowUS)
+                    _ = fast.receiveServerPacket(ptr, count: count, from: from, fromLen: fromLen, nowUS: nowUS)
                     return
                 }
             } else if let fast = fastDatagramConn, cid64 == fastDatagramCID {
-                fast.peerAddress.updateIfDifferent(from: from, length: fromLen)
                 if let prev = pendingDatagramBatch, prev !== fast {
                     pendingDatagramBatch = nil
                     prev.finishReceiveBatch(nowUS: nowUS)
                 }
                 pendingDatagramBatch = fast
-                _ = fast.receiveOnly(ptr, count: count, nowUS: nowUS)
+                _ = fast.receiveServerPacket(ptr, count: count, from: from, fromLen: fromLen, nowUS: nowUS)
                 return
             }
         }
@@ -1462,13 +1619,12 @@ public final class QUICServer: @unchecked Sendable {
 
         if isDatagramPort {
             if let entry = datagramConnsByCID[dcid] {
-                entry.conn.peerAddress.updateIfDifferent(from: from, length: fromLen)
                 if let prev = pendingDatagramBatch, prev !== entry.conn {
                     pendingDatagramBatch = nil
                     prev.finishReceiveBatch(nowUS: nowUS)
                 }
                 pendingDatagramBatch = entry.conn
-                _ = entry.conn.receiveOnly(ptr, count: count, nowUS: nowUS)
+                _ = entry.conn.receiveServerPacket(ptr, count: count, from: from, fromLen: fromLen, nowUS: nowUS)
                 return
             }
             guard isInitial, count >= 1200, dcid.count >= 8 else { return }
@@ -1478,13 +1634,12 @@ public final class QUICServer: @unchecked Sendable {
             )
         } else {
             if let entry = controlConnsByCID[dcid] {
-                entry.conn.peerAddress.updateIfDifferent(from: from, length: fromLen)
                 if let prev = pendingControlBatch, prev !== entry.conn {
                     pendingControlBatch = nil
                     prev.finishReceiveBatch(nowUS: nowUS)
                 }
                 pendingControlBatch = entry.conn
-                _ = entry.conn.receiveOnly(ptr, count: count, nowUS: nowUS)
+                _ = entry.conn.receiveServerPacket(ptr, count: count, from: from, fromLen: fromLen, nowUS: nowUS)
                 return
             }
             guard isInitial, count >= 1200, dcid.count >= 8 else { return }
@@ -1684,22 +1839,34 @@ public final class QUICServer: @unchecked Sendable {
 
     private func adoptSession(_ entry: ConnEntry, oneConnection: Bool) {
         let remoteHost = entry.conn.peerAddress.hostString
+        let incomingKey = entry.conn.peerCertificate?.fingerprint
         var handoff: (RustQUICConnection, @Sendable () -> Void)?
         if let current, !current.isFinished {
-            guard !current.isEstablished else {
-                removeControlEntry(entry)
-                entry.conn.closeAndFlush(app: true, error: 0)
-                entry.conn.invalidate()
-                return
-            }
-            quicDebug("server: newer dial supersedes a session still establishing")
-            if !oneConnection,
-               Self.legacyPeerMatches(requireClientAuth: authorize != nil,
-                                      hostA: current.remoteHostString,
-                                      keyA: current.pairingKey,
-                                      hostB: remoteHost,
-                                      keyB: entry.conn.peerCertificate?.fingerprint) {
-                handoff = current.takeDatagramForHandoff()
+            if current.isEstablished {
+                // Allow the SAME authenticated viewer certificate to supersede its own stale
+                // session immediately (e.g. walk-out-the-door LAN -> Tailnet failover before
+                // the dead LAN path's 30 s idle timeout fires), while continuing to refuse
+                // any other viewer while a session is active.
+                let sameAuthenticatedViewer = incomingKey != nil
+                    && !(incomingKey?.isEmpty ?? true)
+                    && incomingKey == current.pairingKey
+                guard sameAuthenticatedViewer else {
+                    removeControlEntry(entry)
+                    entry.conn.closeAndFlush(app: true, error: 0)
+                    entry.conn.invalidate()
+                    return
+                }
+                quicDebug("server: authenticated viewer \(incomingKey!.prefix(12)) superseded its active session from \(remoteHost)")
+            } else {
+                quicDebug("server: newer dial supersedes a session still establishing")
+                if !oneConnection,
+                   Self.legacyPeerMatches(requireClientAuth: authorize != nil,
+                                          hostA: current.remoteHostString,
+                                          keyA: current.pairingKey,
+                                          hostB: remoteHost,
+                                          keyB: incomingKey) {
+                    handoff = current.takeDatagramForHandoff()
+                }
             }
             current.cancel()
         }

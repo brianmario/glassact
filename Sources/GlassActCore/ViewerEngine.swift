@@ -308,6 +308,14 @@ public final class ViewerEngine: @unchecked Sendable {
     public var onDiagnosticsCollect: ((_ requestID: UInt32) -> Void)?
     /// Host → viewer (`DIAGNOSTICS_RESULT`, `0x24`): bundle assembly result on the Host.
     public var onDiagnosticsResult: ((_ requestID: UInt32, _ status: UInt8, _ message: String) -> Void)?
+    /// Whether this Viewer advertises `WireCaps.hostEndpoints` when offered by the Host.
+    public var advertiseHostEndpoints = true
+    /// Both peers negotiated `WireCaps.hostEndpoints` (`1 << 25`).
+    public var hostSupportsEndpoints: Bool {
+        state == .running && advertiseHostEndpoints && hostCaps & WireCaps.hostEndpoints != 0
+    }
+    /// Host → viewer (`HOST_ENDPOINTS`, `0x25`): dialable LAN and Tailscale endpoints.
+    public var onHostEndpoints: (([WireHostEndpoint]) -> Void)?
 
     /// One chunk of a log upload (see ControlMessage.viewerLog). False if the
     /// session can't take it (not running, host lacks the cap, bad chunk).
@@ -771,6 +779,9 @@ public final class ViewerEngine: @unchecked Sendable {
             case let .diagnosticsResult(requestID, status, message):
                 guard hostSupportsDiagnosticsBundle else { break }
                 onDiagnosticsResult?(requestID, status, message)
+            case let .hostEndpoints(endpoints):
+                guard hostSupportsEndpoints else { break }
+                onHostEndpoints?(endpoints)
             case .helloOK, .ack, .pong, .scrollAck, .pauseHint, .keyframeAck, .deltaNack,
                  .resize, .input, .quality, .windowSelect, .viewerLog, .textInput, .agentState, .uiTreeRequest,
                  .viewerInfo, .syncRequest, .received, .viewerBye, .displaySelect, .displaySnapshotRequest,
@@ -1539,6 +1550,7 @@ public final class ViewerEngine: @unchecked Sendable {
             | videoCaps
             | WireCaps.hostDisplaySize
             | (advertiseDiagnosticsBundle ? hostCaps & WireCaps.diagnosticsBundle : 0)
+            | (advertiseHostEndpoints ? hostCaps & WireCaps.hostEndpoints : 0)
     }
 
     /// Decodes an absolute-codec payload (RAW / LZ4 / LZBITMAP / VP8L / VP8 / WEBPL10) of

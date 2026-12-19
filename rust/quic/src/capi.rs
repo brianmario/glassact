@@ -855,6 +855,24 @@ pub unsafe extern "C" fn gq_send_ping(conn: *mut GqConn) {
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn gq_send_mtu_ping(conn: *mut GqConn) {
+    if conn.is_null() {
+        return;
+    }
+    // SAFETY: `conn` is valid.
+    unsafe { &mut (*conn).0 }.send_mtu_ping();
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gq_note_path_migration(conn: *mut GqConn) {
+    if conn.is_null() {
+        return;
+    }
+    // SAFETY: `conn` is valid.
+    unsafe { &mut (*conn).0 }.note_path_migration();
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn gq_initiate_key_update(conn: *mut GqConn) -> bool {
     if conn.is_null() {
         return false;

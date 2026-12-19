@@ -23,6 +23,16 @@ public protocol ViewerSessionTransport: GlassActTransport, Sendable {
     func start()
     func cancel()
     func close(after last: Data, grace: TimeInterval)
+
+    /// Seamlessly migrates an established Viewer transport to a verified direct-LAN endpoint
+    /// (`host:port`, optionally pinned to `boundInterfaceIndex` via `IP_BOUND_IF` / `IPV6_BOUND_IF`),
+    /// rolling back without dropping the session if the new path fails to answer within 600 ms.
+    func migratePath(
+        toHost host: String,
+        port: UInt16,
+        boundInterfaceIndex: UInt32,
+        completion: @escaping @Sendable (Bool) -> Void
+    )
 }
 
 public extension ViewerSessionTransport {
@@ -31,6 +41,15 @@ public extension ViewerSessionTransport {
 
     func close(after last: Data) {
         close(after: last, grace: 1)
+    }
+
+    func migratePath(
+        toHost host: String,
+        port: UInt16,
+        boundInterfaceIndex: UInt32 = 0,
+        completion: @escaping @Sendable (Bool) -> Void
+    ) {
+        completion(false)
     }
 }
 

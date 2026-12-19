@@ -1,6 +1,6 @@
 public import Foundation
+import GlassActQUICC
 public import GlassActWire
-import Network
 #if os(macOS)
 import OpenDirectory
 #endif
@@ -225,9 +225,11 @@ public final class SignInGate: @unchecked Sendable {
 
 // MARK: - Viewer side
 
-/// One sign-in exchange from the viewer: dial `glassact-signin`, check the
-/// host's key exactly as a session dial would (pinned, or trust on first
-/// use), send the request, read the answer, hang up.
+/// One sign-in or path-validation exchange from the viewer over `RustQUICConnection`:
+/// dial `glassact-signin`, check the host's key exactly as a session dial would
+/// (pinned, or trust on first use), optionally pin the physical NIC (`IP_BOUND_IF` /
+/// `IPV6_BOUND_IF`) and pad the 1-RTT stream payload to full QUIC MTU (`1,200 B`),
+/// send the request, read the answer, hang up.
 public enum SignInClient {
     public struct Outcome: Sendable {
         /// Nil when no answer came back (unreachable, timed out, the host
@@ -239,18 +241,54 @@ public enum SignInClient {
         /// was sent.
         public let hostKeyMismatch: Bool
         public let error: String?
+        /// Measured QUIC 1-RTT sample in microseconds when the exchange completed.
+        public let rttUS: UInt64?
+
+        public init(
+            response: SignInResponse?,
+            hostFingerprint: String?,
+            hostKeyMismatch: Bool,
+            error: String?,
+            rttUS: UInt64? = nil
+        ) {
+            self.response = response
+            self.hostFingerprint = hostFingerprint
+            self.hostKeyMismatch = hostKeyMismatch
+            self.error = error
+            self.rttUS = rttUS
+        }
     }
 
     public static let timeoutSeconds = 15.0
+    /// Stream payload size (`<= SignInRequest.maxEncodedBytes == 1349`) that pads a 1-RTT
+    /// short-header QUIC `STREAM` packet (`13 B` header + `4 B` stream header + `16 B` tag)
+    /// to `1,200 B` UDP payload for full-MTU path probing (`SignInRequest.parse` ignores trailing bytes, §12).
+    public static let fullMTUPaddedRequestBytes = 1_167
 
     /// `completion` fires exactly once, on `queue`.
     public static func send(
-        _ request: SignInRequest, host: String, port: UInt16, pinnedFingerprint: String,
-        identity: SecIdentity?, queue: DispatchQueue = DispatchQueue(label: "glassact.signin.client"),
-        timeout: Double = timeoutSeconds, completion: @escaping @Sendable (Outcome) -> Void
+        _ request: SignInRequest,
+        host: String,
+        port: UInt16,
+        pinnedFingerprint: String,
+        identity: SecIdentity?,
+        queue: DispatchQueue = DispatchQueue(label: "glassact.signin.client"),
+        timeout: Double = timeoutSeconds,
+        boundInterfaceIndex: UInt32 = 0,
+        padToFullMTU: Bool = false,
+        completion: @escaping @Sendable (Outcome) -> Void
     ) {
-        Exchange(request: request, host: host, port: port, pin: QUICIdentity.normalize(pinnedFingerprint),
-                 identity: identity, queue: queue, completion: completion).start(timeout: timeout)
+        Exchange(
+            request: request,
+            host: host,
+            port: port,
+            pin: QUICIdentity.normalize(pinnedFingerprint),
+            identity: identity,
+            boundInterfaceIndex: boundInterfaceIndex,
+            padToFullMTU: padToFullMTU,
+            queue: queue,
+            completion: completion
+        ).start(timeout: timeout)
     }
 
     /// True when a pinned sign-in exchange failed due to a certificate mismatch —
@@ -266,83 +304,199 @@ public enum SignInClient {
         let value = Mutex<String?>(nil)
     }
 
-    /// One exchange's state. Confined to `queue`; it keeps itself alive
-    /// through the connection's handlers until `finish`.
+    /// One exchange's state over `RustQUICConnection` + `UDPSocket`. Confined to `queue`.
     private final class Exchange: @unchecked Sendable {
         private let request: SignInRequest
+        private let host: String
+        private let port: UInt16
         private let pin: String
+        private let identity: SecIdentity?
+        private let boundInterfaceIndex: UInt32
+        private let padToFullMTU: Bool
         private let queue: DispatchQueue
         private let completion: @Sendable (Outcome) -> Void
-        private let connection: NWConnection
+
         private let observed = ObservedKey()
-        private var tlsErrorStatus: OSStatus?
+        private var socket: UDPSocket?
+        private var conn: RustQUICConnection?
+        private var streamID: UInt64?
         private var received: [UInt8] = []
+        private var startedUS: UInt64 = 0
         private var finished = false
 
-        init(request: SignInRequest, host: String, port: UInt16, pin: String, identity: SecIdentity?,
-             queue: DispatchQueue, completion: @escaping @Sendable (Outcome) -> Void) {
+        init(
+            request: SignInRequest,
+            host: String,
+            port: UInt16,
+            pin: String,
+            identity: SecIdentity?,
+            boundInterfaceIndex: UInt32,
+            padToFullMTU: Bool,
+            queue: DispatchQueue,
+            completion: @escaping @Sendable (Outcome) -> Void
+        ) {
             self.request = request
+            self.host = host
+            self.port = port
             self.pin = pin
+            self.identity = identity
+            self.boundInterfaceIndex = boundInterfaceIndex
+            self.padToFullMTU = padToFullMTU
             self.queue = queue
             self.completion = completion
-            let options = QUICTransport.signInOptions()
-            let observed = observed
-            sec_protocol_options_set_verify_block(options.securityProtocolOptions, { metadata, trustRef, complete in
-                let presented = QUICIdentity.leafFingerprint(of: metadata, trust: trustRef)
-                observed.value.withLock { $0 = presented }
-                guard let presented else { return complete(false) }
-                complete(pin.isEmpty || presented == pin) // empty pin: trust on first use
-            }, queue)
-            if let identity, let secIdentity = sec_identity_create(identity) {
-                sec_protocol_options_set_local_identity(options.securityProtocolOptions, secIdentity)
-            }
-            connection = NWConnection(
-                to: .hostPort(host: NWEndpoint.Host(host), port: NWEndpoint.Port(rawValue: port) ?? 4433),
-                using: NWParameters(quic: options))
         }
 
         func start(timeout: Double) {
-            connection.stateUpdateHandler = { [self] state in
-                switch state {
-                case .ready:
-                    connection.send(content: Data(request.encoded()), contentContext: .finalMessage,
-                                    isComplete: true, completion: .contentProcessed { _ in })
-                    receive()
-                case let .failed(error), let .waiting(error):
-                    if case let .tls(status) = error { tlsErrorStatus = status }
-                    finish(nil, "\(error)")
-                case .cancelled:
-                    finish(nil, "cancelled")
-                default:
-                    break
+            queue.async { [self] in
+                guard !finished else { return }
+                queue.asyncAfter(deadline: .now() + timeout) { [self] in
+                    finish(nil, "timed out")
+                }
+                UDPAddress.resolve(host: host, port: port, queue: queue) { [self] address in
+                    guard !finished else { return }
+                    guard let address else {
+                        finish(nil, "failed to resolve \(host):\(port)")
+                        return
+                    }
+                    dial(to: address, timeout: timeout)
                 }
             }
-            connection.start(queue: queue)
-            queue.asyncAfter(deadline: .now() + timeout) { [self] in finish(nil, "timed out") }
         }
 
-        private func receive() {
-            connection.receive(minimumIncompleteLength: 1, maximumLength: 64) { [self] data, _, isComplete, error in
-                if let data { received.append(contentsOf: data) }
-                if let response = SignInResponse.parse(received) { return finish(response, nil) }
-                if received.count >= SignInResponse.encodedBytes || isComplete || error != nil {
-                    if let error, case let .tls(status) = error { tlsErrorStatus = status }
-                    return finish(nil, error.map { "\($0)" } ?? "the host's answer was malformed")
+        private func dial(to address: UDPAddress, timeout: Double) {
+            let udp: UDPSocket
+            do {
+                udp = try UDPSocket.dial(
+                    to: address,
+                    boundInterfaceIndex: boundInterfaceIndex,
+                    queue: queue
+                )
+            } catch {
+                finish(nil, "sign-in socket failed: \(error)")
+                return
+            }
+
+            let expected = pin
+            let observed = observed
+            let sni = UDPAddress.parseLiteral(host: host, port: 0) == nil ? host : nil
+            let idleMS = UInt64(max(1_000, Int((timeout * 1_000).rounded(.up))))
+
+            guard let quic = RustQUICConnection.makeClient(
+                alpns: [QUICTransport.signInALPN],
+                identity: identity,
+                serverName: sni,
+                idleTimeoutMS: idleMS,
+                peerAddress: address,
+                queue: queue,
+                socket: udp,
+                verifyPeer: { keyID, _, _ in
+                    observed.value.withLock { $0 = keyID }
+                    return expected.isEmpty || keyID == expected
                 }
-                receive()
+            ) else {
+                udp.cancel()
+                finish(nil, "sign-in QUIC client init failed")
+                return
+            }
+
+            self.socket = udp
+            self.conn = quic
+            self.startedUS = MonotonicClock.nowUS
+
+            quic.onEstablished = { [weak self] in
+                self?.sendRequest()
+            }
+            quic.onStreamData = { [weak self] sid, data in
+                self?.receiveStreamData(sid, data)
+            }
+            quic.onStreamFinished = { [weak self] sid, wasReset in
+                self?.receiveStreamFinished(sid, wasReset: wasReset)
+            }
+            quic.onClosed = { [weak self] info, reason in
+                self?.finish(nil, "sign-in closed (kind=\(info.kind) err=\(info.error) \(reason))")
+            }
+
+            udp.onClientPacket = { [weak quic] ptr, count, nowUS in
+                quic?.receiveOnly(ptr, count: count, nowUS: nowUS)
+            }
+            udp.onDrainComplete = { [weak quic] nowUS in
+                quic?.finishReceiveBatch(nowUS: nowUS)
+            }
+            udp.start()
+            quic.flush()
+        }
+
+        private func sendRequest() {
+            guard !finished, streamID == nil, let quic = conn else { return }
+            guard let sid = quic.openStream(bidi: true, controlPriority: true) else {
+                finish(nil, "failed to open sign-in stream")
+                return
+            }
+            streamID = sid
+            var bytes = request.encoded()
+            if padToFullMTU, bytes.count < SignInClient.fullMTUPaddedRequestBytes {
+                bytes.append(contentsOf: repeatElement(0, count: SignInClient.fullMTUPaddedRequestBytes - bytes.count))
+            }
+            quic.writeStream(sid, data: Data(bytes))
+            quic.finishStream(sid)
+            if request.op == .signIn {
+                for i in bytes.indices { bytes[i] = 0 }
+            }
+        }
+
+        private func receiveStreamData(_ sid: UInt64, _ data: Data) {
+            guard !finished, sid == streamID else { return }
+            received.append(contentsOf: data)
+            if let response = SignInResponse.parse(received) {
+                finish(response, nil)
+            } else if received.count >= SignInResponse.encodedBytes {
+                finish(nil, "the host's answer was malformed")
+            }
+        }
+
+        private func receiveStreamFinished(_ sid: UInt64, wasReset: Bool) {
+            guard !finished, sid == streamID else { return }
+            if !wasReset, let response = SignInResponse.parse(received) {
+                finish(response, nil)
+            } else {
+                finish(nil, wasReset ? "stream reset" : "the host's answer was malformed")
             }
         }
 
         private func finish(_ response: SignInResponse?, _ error: String?) {
             guard !finished else { return }
             finished = true
-            connection.stateUpdateHandler = nil
-            connection.cancel()
+            let sampledRTT: UInt64?
+            if response != nil {
+                if let rtt = conn?.rtt {
+                    sampledRTT = rtt.minUS > 0 ? rtt.minUS : rtt.smoothedUS
+                } else if startedUS > 0 {
+                    sampledRTT = max(1, (MonotonicClock.nowUS &- startedUS) / 2)
+                } else {
+                    sampledRTT = nil
+                }
+            } else {
+                sampledRTT = nil
+            }
+            if let quic = conn {
+                quic.closeAndFlush(app: true, error: 0)
+                quic.invalidate()
+            }
+            conn = nil
+            socket?.cancel()
+            socket = nil
             let presented = observed.value.withLock { $0 }
-            completion(Outcome(response: response, hostFingerprint: presented,
-                               hostKeyMismatch: SignInClient.isHostKeyMismatch(
-                                   pin: pin, presented: presented, tlsStatus: tlsErrorStatus),
-                               error: error))
+            completion(Outcome(
+                response: response,
+                hostFingerprint: presented,
+                hostKeyMismatch: SignInClient.isHostKeyMismatch(
+                    pin: pin,
+                    presented: presented,
+                    tlsStatus: nil
+                ),
+                error: error,
+                rttUS: sampledRTT
+            ))
         }
     }
 }

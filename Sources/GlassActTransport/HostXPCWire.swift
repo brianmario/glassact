@@ -609,7 +609,7 @@ enum HostXPCWire {
         // Host-originated messages are strictly disallowed from Service → App.
         case .hello, .scroll, .cursorPos, .cursorImage, .windowList, .uiTree, .agentScope,
              .hostNotice, .hostDisplay, .displayList, .displaySelected, .displaySnapshot,
-             .textFocus, .unlockState, .diagnosticsCollect, .diagnosticsResult:
+             .textFocus, .unlockState, .diagnosticsCollect, .diagnosticsResult, .hostEndpoints:
             return nil
         }
 

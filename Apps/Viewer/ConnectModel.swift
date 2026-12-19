@@ -2,6 +2,7 @@ import Foundation
 import GlassActSession
 import GlassActTransport
 import Observation
+import Security
 
 /// What the connect window shows and edits. The app delegate owns the
 /// session and drives `phase`; the view only reads it and triggers connect /
@@ -100,6 +101,7 @@ final class ConnectModel {
     var connectHint: String?
     private(set) var recents: [String] = []
     let nearby = NearbyHosts()
+    private(set) var tailnetPresence: TailnetPresenceMonitor?
     let savedHosts: SavedHostStore
     let knownHosts: KnownHosts
     let permissions: ViewerPermissions
@@ -144,12 +146,30 @@ final class ConnectModel {
         return name.isEmpty ? "the host" : name
     }
 
-    /// Deduplicated display list of saved hosts (enriched with live Bonjour status) and unvisited nearby hosts,
-    /// filtered by `searchQuery`.
+    func configureTailnetPresence(identity: SecIdentity?) {
+        tailnetPresence?.stop()
+        tailnetPresence = TailnetPresenceMonitor(probe: EndpointProber.live(identity: identity))
+    }
+
+    func startTailnetPresence() {
+        tailnetPresence?.start { [weak self] in
+            guard let self else { return ([], [], KnownHosts(url: URL(fileURLWithPath: "/dev/null"))) }
+            return (self.savedHosts.hosts, self.nearby.hosts, self.knownHosts)
+        }
+    }
+
+    func stopTailnetPresence() {
+        tailnetPresence?.stop()
+    }
+
+    /// Deduplicated display list of saved hosts (enriched with live Bonjour + 1-RTT Tailnet status)
+    /// and unvisited nearby hosts, filtered by `searchQuery`.
     var resolvedLists: (saved: [ResolvedSavedHost], unvisitedNearby: [NearbyHost]) {
         let raw = savedHosts.resolveDisplayList(
             nearby: nearby.hosts,
             nearbyAccess: nearby.access,
+            tailnetReachable: tailnetPresence?.reachableEndpoints ?? [:],
+            hasLocalTailscale: tailnetPresence?.hasLocalTailscale ?? false,
             knownHosts: knownHosts
         )
         let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)

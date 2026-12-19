@@ -118,6 +118,8 @@ int32_t gq_recv_datagram(gq_conn_t *conn, uint8_t *out, size_t out_cap);
 void gq_set_dg_max_wait_us(gq_conn_t *conn, uint64_t us);
 
 void gq_send_ping(gq_conn_t *conn);
+void gq_send_mtu_ping(gq_conn_t *conn);
+void gq_note_path_migration(gq_conn_t *conn);
 bool gq_initiate_key_update(gq_conn_t *conn);
 uint64_t gq_key_updates_completed(const gq_conn_t *conn);
 void gq_close(gq_conn_t *conn, bool app, uint64_t error, const uint8_t *reason, size_t reason_len);

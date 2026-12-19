@@ -413,6 +413,7 @@ emits zero `0x43` packets, and sets `hasRedundancy = 0` (0 % overhead).
 | 0x22 | DIAGNOSTICS_COLLECT | H→V | requestID u32 (`≥ 1`). Fixed 4 B. Asks a `diagnosticsBundle` (§3.8) Viewer to flush `SessionLog`, upload `viewer-snapshot.json`, single-host 24 h logs, and crash reports via `VIEWER_LOG` (`0x14`), and answer with `DIAGNOSTICS_BUNDLE` echoing `requestID` (§13) |
 | 0x23 | DIAGNOSTICS_BUNDLE | V→H | requestID u32 (`0` = Viewer-initiated trigger, `≥ 1` = answering `DIAGNOSTICS_COLLECT`), count u8 (`0–32`), then `count` × (nameLen u8, bare safe filename UTF-8). Asks the Host to assemble a unified `.zip` diagnostics bundle incorporating `files` (§13) |
 | 0x24 | DIAGNOSTICS_RESULT | H→V | requestID u32, status u8 (`DiagnosticsStatus`: `0` ok, `1` busy, `2` failed; unknown codes treated as non-fatal failures per §12), msgLen u8 (`0–160`), message UTF-8 (on `ok`, the saved `.zip` filename on the Host, §13) |
+| 0x25 | HOST_ENDPOINTS | H→V | count u8 (`0–16`), then `count` × (kind u8: `0` other, `1` direct LAN, `2` Tailscale; port u16 (`1–65535`); hostLen u8 (`1–253`); host UTF-8 free of ASCII control/whitespace). Sent once after `HELLO_OK` and whenever the Host's active `utun*` / physical LAN addresses change (`INV-10`), only when both peers negotiated `hostEndpoints` (§3.8, §6); keeps Tailnet IPs off unauthenticated local mDNS TXT |
 | 0x60 | DISPLAY_LIST | H→V | count u8, then each display: id u32, name (varint length + UTF-8), x i32, y i32 (global points), width u16, height u16 (points), pixelsPerPoint×100 u16, rotation u16 (degrees), flags u8 (1 main, 2 shown now), thumbFormat u8 (as WINDOW_LIST's, ≤ 2), thumbWidth u16, thumbHeight u16, thumb (varint length + bytes). Sent on DISPLAY_SELECT 0 and again when displays change, to a viewer that asked (§4.10 display choice) |
 | 0x61 | DISPLAY_SELECT | V→H | displayID u32 (0 = send DISPLAY_LIST), placePointer u8 (0/1), pointerX i32, pointerY i32 (global points). Share that display, in session; with placePointer, put the pointer there, clamped inside it. Only to a host whose HELLO carries `displayList` (§3.8) |
 | 0x62 | DISPLAY_SELECTED | H→V | requestedID u32, status u8 (0 ok, 1 not offered, 2 not now, 3 failed; 255 is the viewer's own "connection lost", never sent), displayID u32 (now shared; on a refusal the one still shared), x i32, y i32, width u16, height u16 (its place, points), pictureWidth u16, pictureHeight u16 (the picture sent, pixels), pointerPlaced u8, pointerX i32, pointerY i32. The answer to each DISPLAY_SELECT but 0, once the new session runs |
@@ -517,6 +518,7 @@ byte t/8, LSB first. Missing trailing bytes count as 0.
 | 22 | videoMultiRegion | 2-region spatial tandem video (§4.6, §5): the Host may split a large high-refresh display (≥ 8 MP, e.g. 4K/5K at 120 Hz) horizontally into two disjoint regions (region 0 top VT HEVC + region 1 bottom Glass Act Hybrid AV1) decoded concurrently on the Viewer and composited in one Metal pass. Advertised by Hosts with Glass Act AV1 + HEVC (`tandemEnabled`) and Viewers with hardware AV1 + HEVC decode; released peers omit it and stay on 1-region video (§12) |
 | 23 | diagnosticsBundle | Unified Host-assembled `.zip` diagnostics bundles (§3.5, §13): bidirectional `DIAGNOSTICS_COLLECT` (`0x22`), `DIAGNOSTICS_BUNDLE` (`0x23`), and `DIAGNOSTICS_RESULT` (`0x24`) orchestration layered on `VIEWER_LOG` (`0x14`). Advertised by Hosts with `viewerLogs` enabled and echoed in `HELLO_OK` by Viewers; released peers omit it and fall back to `VIEWER_LOG`-only upload or immediate Host-only export (§12) |
 | 24 | videoGSC4 | GPU-native 8-bit 4:4:4 `YCoCg-R` `GSC4` video regions (`VideoCodec.gsc4 = 4`, §3.7, §4.6, §5). Advertised by Apple-silicon Hosts (unless `GLASSACT_NO_GSC4=1`) for 8-bit SDR (`.sRGB8`, `.p3_8`) sessions and echoed in `HELLO_OK` by Viewers when the user opts in (**Use GSC4 4:4:4 video**, default off), an `Apple7+` Metal 3.1 GPU is available, iPad Low Power Mode is off, and the remote canvas `(width, height)` fits `GSCRegionDecoder.fitsMetalWorkingSet`; never advertised or accepted on 10-bit / PQ HDR sessions (which stay on 10-bit Hybrid AV1 or HEVC Main10), and omitted by released peers (§12) |
+| 25 | hostEndpoints | Authenticated Host endpoint exchange (`HOST_ENDPOINTS`, `0x25`, §3.5, §6). Advertised by Hosts and echoed in `HELLO_OK` by Viewers so the Host pushes its dialable Tailscale (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`) and physical LAN endpoints over the authenticated control stream; released peers omit it and never receive `0x25` (§12) |
 | 31 | displayList | the host lists its displays and shares the one the viewer picks (DISPLAY_LIST, DISPLAY_SELECT, §4.10). Only the host's bit matters. Bit 31 and types 0x60–0x62 are Duo Desktop's (github.com/Stratechery/duo-desktop), taken as its builds send them |
 
 **Color negotiation (`ColorMode`, `ColorPreference`).** Both peers compute the
@@ -2427,6 +2429,46 @@ All connections:
 - run full mutual TLS with the same SPKI key IDs (§13);
 - idle out after 30 s, with QUIC keepalives (PING) every 5 s and a 10 s
   establishment timeout.
+
+**Tailscale discovery, multi-endpoint failover, and live 1-RTT LAN cutover:**
+- **Authenticated endpoint exchange (`HOST_ENDPOINTS`, `0x25`):** once a session
+  negotiates `WireCaps.hostEndpoints` (bit 25), `HostShareServer` enumerates
+  active Tailscale `utun*` (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`) and physical
+  LAN (`en*`, `bridge0`, plus `.local`) addresses via `getifaddrs()` and pushes
+  them over the authenticated control stream after `HELLO_OK` and on `NWPathMonitor`
+  interface changes (`0` idle traffic when unchanged, `INV-10`), keeping Tailnet
+  addresses off unauthenticated local mDNS TXT. `SavedHostStore` merges advertised
+  endpoints into `SavedHost.knownAddresses` (preserving cross-path diversity across
+  Tailscale, `.local`, and LAN IPv4 slots).
+- **Silent 1-RTT Tailnet launcher presence (`TailnetPresenceMonitor`):** while the
+  Mac or iPad launcher is visible (stopped during active sessions, `INV-10`), saved
+  Hosts not currently discovered via local Bonjour are probed silently on their
+  Tailscale endpoints via `SignInClient(.query, padToFullMTU: true)` over
+  `RustQUICConnection` (1-RTT stream payload padded to `1,167 B` → `1,200 B` UDP
+  datagram, verifying both the pinned Host SPKI fingerprint and full inner tunnel
+  PMTU without triggering any Host prompt or App Sandbox temporary exception).
+- **`IP_BOUND_IF` / `IPV6_BOUND_IF` physical NIC pinning & preflight dial race
+  (`HostDialPlan`):** direct-LAN probes and sockets bind to the matching physical
+  NIC index so local LAN checks bypass `utun*` VPN / Tailscale subnet-router
+  default routes. When connecting or reconnecting to a pinned multi-address Host,
+  direct-LAN candidates get a `150 ms` head-start ahead of Tailscale probes; across
+  `ReconnectPolicy` attempts, fallback dials rotate across all known candidates, and
+  `QUICServer.adoptSession` lets the *same* authenticated Viewer certificate
+  supersede its own stale established session immediately so walk-out-the-door
+  `LAN → Tailnet` reconnects complete in 1 RTT without waiting out the dead LAN
+  path's 30 s idle timeout.
+- **Automatic mid-session `Tailnet → LAN` cutover (`SessionPathMonitor` &
+  `QUICTransport.migratePath`):** active only while a session runs over a Tailscale
+  endpoint (`0` timers on direct LAN, `INV-10`). When a physical NIC or Bonjour
+  discovery offers a candidate LAN address (probed at most once per local physical
+  network signature), an `IP_BOUND_IF` + `1,200 B` `SignInClient(.query)` probe
+  verifies the pinned Host at lower RTT. On success, `QUICTransport.migratePath`
+  rebinds the 1-RTT UDP socket in place, sends a `1,200 B` padded 1-RTT `PING`
+  (`gq_send_mtu_ping`), keeps the retiring Tailnet socket draining in-flight
+  packets for `1.5 s`, and rolls back after `600 ms` without dropping the session
+  if no authenticated packet returns. On the Host, `QUICServer` updates
+  `peerAddress` strictly after AEAD packet authentication (`gq_recv`) and resets
+  RTT estimators (`gq_note_path_migration`) when the peer's IP changes.
 
 (Previously the transport ran on Apple's `NWConnectionGroup` / two-tunnel
 workaround — see `BENCHMARKS.md` "One QUIC tunnel spike on macOS 27" and

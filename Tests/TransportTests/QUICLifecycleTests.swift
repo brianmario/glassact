@@ -1,4 +1,7 @@
+import Darwin
 import Foundation
+import GlassActSync
+import Security
 import Testing
 import GlassActTestSupport
 @testable import GlassActTransport
@@ -217,5 +220,184 @@ import GlassActTestSupport
         session.host.sendVideo(second)
         #expect(waitUntil(5) { lock.lock(); defer { lock.unlock() }; return received == second },
                 "video must flow again on a fresh stream the viewer adopts")
+    }
+
+    /// Live 1-RTT QUIC path migration (`migratePath`), unauthenticated address-spoof rejection,
+    /// and automatic rollback when a candidate path blackholes 1-RTT packets.
+    @Test func livePathMigrationRejectsSpoofedPacketsAndRollsBackOnBlackhole() throws {
+        let (identity, fingerprint) = try QUICLoopbackTests.makeTestIdentity()
+        let lock = NSLock()
+        var viewerControl = Data()
+        var hostControl = Data()
+        var viewerDgrams = 0
+        guard let session = try QUICLoopbackTests.makeSession(
+            fingerprint: fingerprint, identity: identity,
+            configureHost: { host in
+                host.onControl = { d in lock.withLock { hostControl.append(d) } }
+            },
+            configureClient: { client in
+                client.onControl = { d in lock.withLock { viewerControl.append(d) } }
+                client.onDatagram = { _ in lock.withLock { viewerDgrams += 1 } }
+            }
+        ) else {
+            Issue.record("session failed to become ready")
+            return
+        }
+        defer {
+            session.client.cancel()
+            session.host.cancel()
+            session.server.cancel()
+        }
+
+        let port = session.server.port ?? 0
+        #expect(port > 0)
+
+        session.host.sendControl(Data("init".utf8))
+        #expect(waitUntil(5) { lock.withLock { viewerControl == Data("init".utf8) } })
+
+        // 1. Send unauthenticated 1-RTT-shaped garbage packets from a separate UDP socket to the server:
+        //    even if a spoofer guesses the short-header byte, `QUICServer` must NOT hijack `peerAddress`
+        //    unless `gq_recv` AEAD-authenticates the packet.
+        let spoofFD = Darwin.socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
+        #expect(spoofFD >= 0)
+        if spoofFD >= 0 {
+            defer { Darwin.close(spoofFD) }
+            var dst = sockaddr_in()
+            dst.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            dst.sin_family = sa_family_t(AF_INET)
+            dst.sin_port = port.bigEndian
+            _ = inet_pton(AF_INET, "127.0.0.1", &dst.sin_addr)
+            var bogus = [UInt8](repeating: 0x43, count: 64)
+            bogus[0] = 0x43 // 1-RTT short header form
+            _ = bogus.withUnsafeBytes { raw in
+                withUnsafePointer(to: &dst) { ptr in
+                    ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                        Darwin.sendto(spoofFD, raw.baseAddress, raw.count, 0, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
+                    }
+                }
+            }
+        }
+        usleep(50_000)
+        session.host.sendDatagram(Data([1, 2, 3, 4]))
+        #expect(waitUntil(3) { lock.withLock { viewerDgrams == 1 } },
+                "spoofed short-header UDP packet must never hijack the Host's peerAddress")
+
+        // 2. Migrate to an unresponsive blackhole UDP listener -> must roll back within ~600 ms
+        //    and keep the live session completely intact!
+        let blackholeFD = Darwin.socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
+        #expect(blackholeFD >= 0)
+        defer { if blackholeFD >= 0 { Darwin.close(blackholeFD) } }
+        var bhAddr = sockaddr_in()
+        bhAddr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        bhAddr.sin_family = sa_family_t(AF_INET)
+        bhAddr.sin_port = 0
+        _ = inet_pton(AF_INET, "127.0.0.1", &bhAddr.sin_addr)
+        _ = withUnsafePointer(to: &bhAddr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                Darwin.bind(blackholeFD, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        var bhLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+        _ = withUnsafeMutablePointer(to: &bhAddr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                Darwin.getsockname(blackholeFD, sa, &bhLen)
+            }
+        }
+        let blackholePort = UInt16(bigEndian: bhAddr.sin_port)
+
+        let rollbackDone = DispatchSemaphore(value: 0)
+        let rollbackOK = Mutex<Bool?>(nil)
+        session.client.migratePath(toHost: "127.0.0.1", port: blackholePort, boundInterfaceIndex: 0) { ok in
+            rollbackOK.withLock { $0 = ok }
+            rollbackDone.signal()
+        }
+        #expect(rollbackDone.wait(timeout: .now() + 3) == .success)
+        #expect(rollbackOK.withLock { $0 } == false, "blackhole target must report false and roll back")
+
+        // Session must still carry bidirectional traffic after rollback!
+        session.client.sendControl(Data("still-alive".utf8))
+        #expect(waitUntil(3) { lock.withLock { hostControl == Data("still-alive".utf8) } })
+
+        // 3. Migrate live session onto IPv6 `::1` pinned to `lo0` -> succeeds in 1 RTT with zero drop!
+        let lo0 = if_nametoindex("lo0")
+        let migrateDone = DispatchSemaphore(value: 0)
+        let migrateOK = Mutex<Bool?>(nil)
+        session.client.migratePath(toHost: "::1", port: port, boundInterfaceIndex: lo0) { ok in
+            migrateOK.withLock { $0 = ok }
+            migrateDone.signal()
+        }
+        #expect(migrateDone.wait(timeout: .now() + 3) == .success)
+        #expect(migrateOK.withLock { $0 } == true)
+
+        session.host.sendControl(Data("+after".utf8))
+        session.client.sendControl(Data("+v6".utf8))
+        session.host.sendDatagram(Data([9, 9, 9]))
+        #expect(waitUntil(3) {
+            lock.withLock {
+                viewerControl == Data("init+after".utf8)
+                    && hostControl == Data("still-alive+v6".utf8)
+                    && viewerDgrams == 2
+            }
+        })
+    }
+
+    /// Walk-out-the-door LAN -> Tailnet failover: the SAME authenticated viewer key supersedes
+    /// its own stale established session immediately in 1 RTT, while a DIFFERENT approved viewer
+    /// key is still refused while a session is active.
+    @Test func sameAuthenticatedViewerSupersedesStaleEstablishedSessionWhileOtherViewerRefused() throws {
+        let (hostID, hostFP) = try QUICLoopbackTests.makeTestIdentity()
+        let (viewerAID, viewerAFP) = try QUICLoopbackTests.makeTestIdentity()
+        let (viewerBID, viewerBFP) = try QUICLoopbackTests.makeTestIdentity()
+        let allowed: Set<String> = [viewerAFP, viewerBFP]
+
+        let lock = NSLock()
+        var adoptedHosts: [QUICTransport] = []
+        let server = try QUICServer(
+            port: 0,
+            identity: hostID,
+            queue: DispatchQueue(label: "test.supersede.server"),
+            authorizeViewer: { allowed.contains($0) }
+        )
+        let listening = DispatchSemaphore(value: 0)
+        server.onReady = { listening.signal() }
+        server.onTransport = { t in
+            lock.withLock { adoptedHosts.append(t) }
+            t.start()
+        }
+        server.start()
+        defer { server.cancel() }
+        #expect(listening.wait(timeout: .now() + 5) == .success)
+        let port = server.port ?? 0
+
+        // 1. Viewer A connects and establishes session #1.
+        let logA1 = StateLog()
+        let clientA1 = QUICTransport.connect(host: "127.0.0.1", port: port, fingerprint: hostFP, identity: viewerAID)
+        clientA1.onState = { logA1.append($0) }
+        clientA1.start()
+        defer { clientA1.cancel() }
+        #expect(waitUntil(5) { logA1.all.contains(.ready) && lock.withLock { adoptedHosts.count == 1 && adoptedHosts[0].isEstablished } })
+
+        // 2. Viewer B (also approved, DIFFERENT certificate!) tries to dial while A1 is live -> refused!
+        let logB = StateLog()
+        let clientB = QUICTransport.connect(host: "127.0.0.1", port: port, fingerprint: hostFP, identity: viewerBID)
+        clientB.onState = { logB.append($0) }
+        clientB.start()
+        defer { clientB.cancel() }
+        #expect(waitUntil(5) { !logB.terminal.isEmpty })
+        #expect(lock.withLock { adoptedHosts.count == 1 && !adoptedHosts[0].isFinished },
+                "a different viewer must never displace Viewer A's active session")
+
+        // 3. Viewer A reconnects over a new socket (e.g. Tailscale after Wi-Fi vanished without FIN) ->
+        //    immediately supersedes A1 without waiting 30 s for idle timeout!
+        let logA2 = StateLog()
+        let clientA2 = QUICTransport.connect(host: "::1", port: port, fingerprint: hostFP, identity: viewerAID)
+        clientA2.onState = { logA2.append($0) }
+        clientA2.start()
+        defer { clientA2.cancel() }
+        #expect(waitUntil(5) {
+            logA2.all.contains(.ready) && lock.withLock {
+                adoptedHosts.count == 2 && adoptedHosts[0].isFinished && adoptedHosts[1].isEstablished
+            }
+        })
     }
 }

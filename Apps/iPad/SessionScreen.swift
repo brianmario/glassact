@@ -216,7 +216,8 @@ struct SessionScreen: View {
             } else {
                 Text("Measuring…").foregroundStyle(.secondary)
             }
-            Text("\(grid.width) × \(grid.height) pixels · \(model.resolution.title)")
+            Text("\(grid.width) × \(grid.height) pixels · \(model.resolution.title)"
+                 + (model.isConnectedViaTailscale ? " · Tailscale" : ""))
                 .foregroundStyle(.secondary)
             if let code = model.verificationCode {
                 Text("Code \(code)").font(.callout.monospaced()).foregroundStyle(.secondary)
