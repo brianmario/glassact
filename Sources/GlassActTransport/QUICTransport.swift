@@ -412,7 +412,12 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
                 completion(false)
                 return
             }
-            UDPAddress.resolve(host: host, port: port, queue: queue) { [weak self] resolved in
+            UDPAddress.resolve(
+                host: host,
+                port: port,
+                boundInterfaceIndex: boundInterfaceIndex,
+                queue: queue
+            ) { [weak self] resolved in
                 guard let self, !self.finished, !self.closing,
                       self.announcedReady, self.oneConnection,
                       self.pendingMigration == nil,
@@ -934,7 +939,8 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
         onState(.connecting)
         let host = dialHost
         let port = dialControlPort
-        UDPAddress.resolve(host: host, port: port, queue: queue) { [weak self] address in
+        let bindIf = dialBoundInterfaceIndex
+        UDPAddress.resolve(host: host, port: port, boundInterfaceIndex: bindIf, queue: queue) { [weak self] address in
             guard let self, !self.finished else { return }
             guard let address else {
                 self.fail("failed to resolve \(host):\(port)")
@@ -947,16 +953,12 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
     private func dialViewerControl(to address: UDPAddress) {
         let socket: UDPSocket
         do {
-            if dialBoundInterfaceIndex > 0,
-               let pinned = try? UDPSocket.dial(
-                   to: address,
-                   boundInterfaceIndex: dialBoundInterfaceIndex,
-                   queue: queue
-               ) {
-                socket = pinned
-            } else {
-                socket = try UDPSocket.dial(to: address, queue: queue)
-            }
+            socket = try UDPSocket.dial(
+                to: address,
+                boundInterfaceIndex: dialBoundInterfaceIndex,
+                allowUnboundFallback: true,
+                queue: queue
+            )
         } catch {
             fail("viewer control socket failed: \(error)")
             return
@@ -1047,7 +1049,8 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
         guard !finished, datagramConn == nil else { return }
         let host = dialDatagramHost ?? dialHost
         let port = dialDatagramPort
-        UDPAddress.resolve(host: host, port: port, queue: queue) { [weak self] address in
+        let bindIf: UInt32 = dialDatagramHost == nil ? dialBoundInterfaceIndex : 0
+        UDPAddress.resolve(host: host, port: port, boundInterfaceIndex: bindIf, queue: queue) { [weak self] address in
             guard let self, !self.finished else { return }
             guard let address else {
                 self.fail("failed to resolve datagram host \(host):\(port)")
@@ -1059,8 +1062,14 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
 
     private func dialViewerLegacyDatagram(to address: UDPAddress) {
         let socket: UDPSocket
+        let bindIf: UInt32 = dialDatagramHost == nil ? dialBoundInterfaceIndex : 0
         do {
-            socket = try UDPSocket.dial(to: address, queue: queue)
+            socket = try UDPSocket.dial(
+                to: address,
+                boundInterfaceIndex: bindIf,
+                allowUnboundFallback: true,
+                queue: queue
+            )
         } catch {
             fail("viewer datagram socket failed: \(error)")
             return

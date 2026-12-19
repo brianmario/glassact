@@ -420,6 +420,31 @@ struct UDPAddress: Sendable {
         return 0
     }
 
+    var ipv4HostOrder: UInt32? {
+        var copy = storage
+        guard Int32(copy.ss_family) == AF_INET else { return nil }
+        let raw = withUnsafeBytes(of: &copy) { $0.load(as: sockaddr_in.self).sin_addr.s_addr }
+        return UInt32(bigEndian: raw)
+    }
+
+    var ipv6Bytes: NetworkEndpoints.IPv6Bytes? {
+        var copy = storage
+        guard Int32(copy.ss_family) == AF_INET6 else { return nil }
+        var addr6 = withUnsafeBytes(of: &copy) { $0.load(as: sockaddr_in6.self).sin6_addr }
+        return withUnsafeBytes(of: &addr6) { buf in
+            (
+                buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7],
+                buf[8], buf[9], buf[10], buf[11], buf[12], buf[13], buf[14], buf[15]
+            )
+        }
+    }
+
+    var ipv6ScopeID: UInt32 {
+        var copy = storage
+        guard Int32(copy.ss_family) == AF_INET6 else { return 0 }
+        return withUnsafeBytes(of: &copy) { $0.load(as: sockaddr_in6.self).sin6_scope_id }
+    }
+
     /// Updates `self` only when `raw` differs, avoiding a 128-byte copy on steady-state packets.
     /// Returns `true` when the peer's address or port changed.
     @discardableResult
@@ -463,9 +488,20 @@ struct UDPAddress: Sendable {
         return false
     }
 
+    static func unbracketedHost(_ raw: String) -> String {
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if s.hasPrefix("["), s.hasSuffix("]"), s.count >= 2 {
+            s.removeFirst()
+            s.removeLast()
+        }
+        return s
+    }
+
     static func parseLiteral(host: String, port: UInt16) -> UDPAddress? {
+        let clean = unbracketedHost(host)
+        guard !clean.contains("%") else { return nil }
         var v4 = in_addr()
-        if inet_pton(AF_INET, host, &v4) == 1 {
+        if inet_pton(AF_INET, clean, &v4) == 1 {
             var sin = sockaddr_in()
             sin.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
             sin.sin_family = sa_family_t(AF_INET)
@@ -480,7 +516,7 @@ struct UDPAddress: Sendable {
             return UDPAddress(storage: storage, length: socklen_t(MemoryLayout<sockaddr_in>.size))
         }
         var v6 = in6_addr()
-        if inet_pton(AF_INET6, host, &v6) == 1 {
+        if inet_pton(AF_INET6, clean, &v6) == 1 {
             var sin6 = sockaddr_in6()
             sin6.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
             sin6.sin6_family = sa_family_t(AF_INET6)
@@ -497,11 +533,72 @@ struct UDPAddress: Sendable {
         return nil
     }
 
+    /// Picks the best `getaddrinfo` candidate for `boundInterfaceIndex` on multi-NIC systems:
+    /// 1. Exact match with `boundInterfaceIndex` (`sin6_scope_id == boundInterfaceIndex` or IPv4 L2 subnet on that NIC),
+    ///    preferring e.g. Gigabit Ethernet `en0` over Wi-Fi `en1` when mDNS lists `en1` first.
+    /// 2. Any active physical LAN NIC match (`sin6_scope_id` on another physical NIC or IPv4 L2 subnet on another physical NIC).
+    /// 3. First candidate not scoped to a `utun*` tunnel interface.
+    static func selectPreferred(
+        from candidates: [UDPAddress],
+        boundInterfaceIndex: UInt32,
+        physicalInterfaces: [NetworkEndpoints.PhysicalLANInterface] = NetworkEndpoints.activePhysicalLANInterfaces(),
+        isPhysicalIndex: (UInt32) -> Bool = NetworkEndpoints.isPhysicalLANInterfaceIndex,
+        isTunnelIndex: (UInt32) -> Bool = NetworkEndpoints.isTunnelInterfaceIndex
+    ) -> UDPAddress? {
+        guard let first = candidates.first else { return nil }
+        guard boundInterfaceIndex > 0, candidates.count > 1 else { return first }
+
+        // Tier 1: matches `boundInterfaceIndex` directly.
+        let reqNIC = physicalInterfaces.first(where: { $0.index == boundInterfaceIndex })
+        for addr in candidates {
+            let fam = Int32(addr.family)
+            if fam == AF_INET6, addr.ipv6ScopeID == boundInterfaceIndex {
+                return addr
+            }
+            if fam == AF_INET,
+               let v4 = addr.ipv4HostOrder,
+               NetworkEndpoints.isDialableLANIPv4(v4),
+               let reqNIC,
+               reqNIC.ipv4Addresses.contains(where: { $0.netmask != 0 && ($0.address & $0.netmask) == (v4 & $0.netmask) }) {
+                return addr
+            }
+        }
+
+        // Tier 2: matches any active physical LAN NIC.
+        for addr in candidates {
+            let fam = Int32(addr.family)
+            if fam == AF_INET6 {
+                let scope = addr.ipv6ScopeID
+                if scope != 0,
+                   physicalInterfaces.contains(where: { $0.index == scope }) || isPhysicalIndex(scope) {
+                    return addr
+                }
+            } else if fam == AF_INET,
+                      let v4 = addr.ipv4HostOrder,
+                      NetworkEndpoints.isDialableLANIPv4(v4),
+                      physicalInterfaces.contains(where: { nic in
+                          nic.ipv4Addresses.contains(where: { $0.netmask != 0 && ($0.address & $0.netmask) == (v4 & $0.netmask) })
+                      }) {
+                return addr
+            }
+        }
+
+        // Tier 3: any candidate not scoped to a tunnel interface.
+        for addr in candidates {
+            if Int32(addr.family) == AF_INET6, addr.ipv6ScopeID != 0, isTunnelIndex(addr.ipv6ScopeID) {
+                continue
+            }
+            return addr
+        }
+        return first
+    }
+
     static func resolve(
-        host: String, port: UInt16, queue: DispatchQueue,
+        host: String, port: UInt16, boundInterfaceIndex: UInt32 = 0, queue: DispatchQueue,
         completion: @escaping @Sendable (UDPAddress?) -> Void
     ) {
-        if let literal = parseLiteral(host: host, port: port) {
+        let clean = unbracketedHost(host)
+        if let literal = parseLiteral(host: clean, port: port) {
             completion(literal)
             return
         }
@@ -511,9 +608,9 @@ struct UDPAddress: Sendable {
             hints.ai_socktype = SOCK_DGRAM
             hints.ai_protocol = IPPROTO_UDP
             var res: UnsafeMutablePointer<addrinfo>?
-            let rc = getaddrinfo(host, "\(port)", &hints, &res)
+            let rc = getaddrinfo(clean, "\(port)", &hints, &res)
             defer { if let res { freeaddrinfo(res) } }
-            var found: UDPAddress?
+            var candidates: [UDPAddress] = []
             if rc == 0 {
                 var cur = res
                 while let info = cur {
@@ -525,14 +622,13 @@ struct UDPAddress: Sendable {
                             withUnsafeMutableBytes(of: &storage) { dst in
                                 _ = memcpy(dst.baseAddress!, aiAddr, len)
                             }
-                            found = UDPAddress(storage: storage, length: socklen_t(len))
-                            break
+                            candidates.append(UDPAddress(storage: storage, length: socklen_t(len)))
                         }
                     }
                     cur = info.pointee.ai_next
                 }
             }
-            let resolved = found
+            let resolved = selectPreferred(from: candidates, boundInterfaceIndex: boundInterfaceIndex)
             queue.async { completion(resolved) }
         }
     }
@@ -545,7 +641,10 @@ final class UDPSocket: @unchecked Sendable {
     private static let maxPacketsPerDrain = 64
 
     let boundPort: UInt16
+    private(set) var activeBoundInterfaceIndex: UInt32
     private let fd: Int32
+    private let family: Int32
+    private let allowUnboundFallback: Bool
     private let queue: DispatchQueue
     private let rxBuf: UnsafeMutablePointer<UInt8>
     private var readSource: (any DispatchSourceRead)?
@@ -560,10 +659,21 @@ final class UDPSocket: @unchecked Sendable {
     /// Fires once at the end of a `drainReadable()` batch when at least one packet was read.
     var onDrainComplete: ((UInt64) -> Void)?
 
-    private init(fd: Int32, boundPort: UInt16, connected: Bool, queue: DispatchQueue) {
+    private init(
+        fd: Int32,
+        family: Int32,
+        boundPort: UInt16,
+        connected: Bool,
+        activeBoundInterfaceIndex: UInt32 = 0,
+        allowUnboundFallback: Bool = false,
+        queue: DispatchQueue
+    ) {
         self.fd = fd
+        self.family = family
         self.boundPort = boundPort
         self.connected = connected
+        self.activeBoundInterfaceIndex = activeBoundInterfaceIndex
+        self.allowUnboundFallback = allowUnboundFallback
         self.queue = queue
         self.rxBuf = .allocate(capacity: Self.rxBufferSize)
     }
@@ -633,48 +743,80 @@ final class UDPSocket: @unchecked Sendable {
             Darwin.close(fd)
             throw NSError(domain: NSPOSIXErrorDomain, code: Int(err))
         }
-        return UDPSocket(fd: fd, boundPort: UInt16(bigEndian: actual.sin6_port), connected: false, queue: queue)
+        return UDPSocket(fd: fd, family: AF_INET6, boundPort: UInt16(bigEndian: actual.sin6_port), connected: false, queue: queue)
+    }
+
+    private static func setBoundInterface(fd: Int32, family: Int32, interfaceIndex: UInt32) -> Int32 {
+        var ifIndex = interfaceIndex
+        if family == AF_INET {
+            return setsockopt(
+                fd, IPPROTO_IP, IP_BOUND_IF,
+                &ifIndex, socklen_t(MemoryLayout<UInt32>.size)
+            )
+        } else if family == AF_INET6 {
+            return setsockopt(
+                fd, IPPROTO_IPV6, IPV6_BOUND_IF,
+                &ifIndex, socklen_t(MemoryLayout<UInt32>.size)
+            )
+        }
+        return 0
     }
 
     /// Client UDP socket bound to an ephemeral port (optionally pinned to `boundInterfaceIndex`
     /// via `IP_BOUND_IF` / `IPV6_BOUND_IF` to bypass `utun*` default routes) and associated with `address`.
+    /// Reconciles `boundInterfaceIndex` against the resolved `address` (`sin6_scope_id` and L2 IPv4 subnet)
+    /// so multi-NIC devices never bind `IPV6_BOUND_IF` against a conflicting link-local scope.
     static func dial(
         to address: UDPAddress,
         boundInterfaceIndex: UInt32 = 0,
+        allowUnboundFallback: Bool = false,
         queue: DispatchQueue
     ) throws -> UDPSocket {
         let family = Int32(address.family)
+        guard let reconciled = NetworkEndpoints.reconcileBoundInterfaceIndex(
+            family: family,
+            ipv4HostOrder: address.ipv4HostOrder,
+            ipv6Bytes: address.ipv6Bytes,
+            ipv6ScopeID: address.ipv6ScopeID,
+            requested: boundInterfaceIndex,
+            allowUnboundFallback: allowUnboundFallback
+        ) else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(EHOSTUNREACH))
+        }
+
         let fd = Darwin.socket(family, SOCK_DGRAM, IPPROTO_UDP)
         guard fd >= 0 else {
             throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
         }
         configureCommon(fd)
-        if boundInterfaceIndex > 0 {
-            var ifIndex = boundInterfaceIndex
-            let bindRC: Int32
-            if family == AF_INET {
-                bindRC = setsockopt(
-                    fd, IPPROTO_IP, IP_BOUND_IF,
-                    &ifIndex, socklen_t(MemoryLayout<UInt32>.size)
-                )
-            } else if family == AF_INET6 {
-                bindRC = setsockopt(
-                    fd, IPPROTO_IPV6, IPV6_BOUND_IF,
-                    &ifIndex, socklen_t(MemoryLayout<UInt32>.size)
-                )
-            } else {
-                bindRC = 0
-            }
+
+        var effectiveIfIndex = reconciled
+        if effectiveIfIndex > 0 {
+            let bindRC = setBoundInterface(fd: fd, family: family, interfaceIndex: effectiveIfIndex)
             if bindRC != 0 {
-                let err = errno
-                Darwin.close(fd)
-                throw NSError(domain: NSPOSIXErrorDomain, code: Int(err))
+                if allowUnboundFallback {
+                    effectiveIfIndex = 0
+                } else {
+                    let err = errno
+                    Darwin.close(fd)
+                    throw NSError(domain: NSPOSIXErrorDomain, code: Int(err))
+                }
             }
         }
+
         var copy = address.storage
-        let rc = withUnsafePointer(to: &copy) { ptr in
+        var rc = withUnsafePointer(to: &copy) { ptr in
             ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
                 Darwin.connect(fd, sa, address.length)
+            }
+        }
+        if rc != 0, effectiveIfIndex > 0, allowUnboundFallback {
+            _ = setBoundInterface(fd: fd, family: family, interfaceIndex: 0)
+            effectiveIfIndex = 0
+            rc = withUnsafePointer(to: &copy) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                    Darwin.connect(fd, sa, address.length)
+                }
             }
         }
         guard rc == 0 else {
@@ -682,7 +824,15 @@ final class UDPSocket: @unchecked Sendable {
             Darwin.close(fd)
             throw NSError(domain: NSPOSIXErrorDomain, code: Int(err))
         }
-        return UDPSocket(fd: fd, boundPort: 0, connected: true, queue: queue)
+        return UDPSocket(
+            fd: fd,
+            family: family,
+            boundPort: 0,
+            connected: true,
+            activeBoundInterfaceIndex: effectiveIfIndex,
+            allowUnboundFallback: allowUnboundFallback,
+            queue: queue
+        )
     }
 
     func start() {
@@ -714,10 +864,32 @@ final class UDPSocket: @unchecked Sendable {
         }
     }
 
+    private func unbindAndReconnect(to destination: inout UDPAddress) -> Bool {
+        activeBoundInterfaceIndex = 0
+        guard Self.setBoundInterface(fd: fd, family: family, interfaceIndex: 0) == 0 else {
+            return false
+        }
+        let len = destination.length
+        let rc = withUnsafePointer(to: &destination.storage) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                Darwin.connect(fd, sa, len)
+            }
+        }
+        return rc == 0
+    }
+
     func send(_ bytes: UnsafePointer<UInt8>, count: Int, toAddress destination: inout UDPAddress) {
         guard !closed, count > 0 else { return }
         if connected {
-            _ = Darwin.send(fd, bytes, count, 0)
+            let sent = Darwin.send(fd, bytes, count, 0)
+            if sent < 0, activeBoundInterfaceIndex > 0, allowUnboundFallback {
+                let err = errno
+                if err == EHOSTUNREACH || err == ENETUNREACH || err == ENETDOWN || err == EADDRNOTAVAIL {
+                    if unbindAndReconnect(to: &destination) {
+                        _ = Darwin.send(fd, bytes, count, 0)
+                    }
+                }
+            }
         } else {
             let len = destination.length
             _ = withUnsafePointer(to: &destination.storage) { ptr in

@@ -400,4 +400,42 @@ import GlassActTestSupport
             }
         })
     }
+
+    /// Regression for multi-NIC interface-binding failure: if a Viewer session dial passes a
+    /// pre-DNS physical `boundInterfaceIndex` that mismatches the resolved target's interface/route
+    /// (such as `en0` against `::1` or a secondary NIC's link-local scope), `QUICTransport.connect`
+    /// reconciles/unbinds cleanly instead of failing every `send()` with `EHOSTUNREACH`.
+    @Test func viewerSessionDialRecoversFromMismatchedBoundInterfaceIndex() throws {
+        let (hostID, hostFP) = try QUICLoopbackTests.makeTestIdentity()
+        let (viewerID, viewerFP) = try QUICLoopbackTests.makeTestIdentity()
+
+        let server = try QUICServer(
+            port: 0,
+            identity: hostID,
+            queue: DispatchQueue(label: "test.multinic.server"),
+            authorizeViewer: { $0 == viewerFP }
+        )
+        let listening = DispatchSemaphore(value: 0)
+        server.onReady = { listening.signal() }
+        server.onTransport = { t in t.start() }
+        server.start()
+        defer { server.cancel() }
+        #expect(listening.wait(timeout: .now() + 5) == .success)
+        let port = server.port ?? 0
+
+        let nonLoopbackIf: UInt32 = NetworkEndpoints.activePhysicalLANInterfaces().first?.index ?? 999
+        let stateLog = StateLog()
+        let client = QUICTransport.connect(
+            host: "[::1]",
+            port: port,
+            fingerprint: hostFP,
+            identity: viewerID,
+            boundInterfaceIndex: nonLoopbackIf
+        )
+        client.onState = { stateLog.append($0) }
+        client.start()
+        defer { client.cancel() }
+
+        #expect(waitUntil(5) { stateLog.all.contains(.ready) })
+    }
 }
