@@ -4,6 +4,17 @@ import GlassActCore
 import GlassActSync
 import GlassActWire
 
+// ## Deviations
+//
+// Xcode 27's `CoreAudio.swiftmodule` mis-annotates the `NS_REFINED_FOR_SWIFT`
+// `extension CoreAudio.CATapDescription` wrappers (`init(excludingProcesses:deviceUID:stream:)`,
+// `processes`, `stream`) as `@available(macOS 14.0, *)` without `$ld$weak` entries in
+// `libswiftCoreAudio.tbd`, even though macOS 14.x's `/usr/lib/swift/libswiftCoreAudio.dylib`
+// does not export `_$sSo16CATapDescriptionC9CoreAudioE...` (added in macOS 15.0) and aborts at
+// launch with `DYLD Code 4: Symbol missing`. `CoreAudioProcessTapBackend.makeTapDescription`
+// therefore calls Objective-C `CATapDescription` (`CoreAudio.framework`, `macos(12.0)`) directly
+// via `init(__excludingProcesses:andDeviceUID:withStream:)`.
+
 /// Errors raised while starting a Core Audio Process Tap capture session.
 package enum ProcessTapError: Error, Equatable, Sendable {
     case driverNotLoaded
@@ -161,15 +172,11 @@ package final class CoreAudioProcessTapBackend: ProcessTapBackend, @unchecked Se
         onSamplesReady: @escaping @Sendable () -> Void
     ) -> Result<any ProcessTapHandle, ProcessTapError> {
         let excludedProcesses = Self.currentProcessAudioObjectID().map { [$0] } ?? []
-        let description = CATapDescription(
+        let description = Self.makeTapDescription(
             excludingProcesses: excludedProcesses,
             deviceUID: deviceUID,
-            stream: streamIndex
+            streamIndex: streamIndex
         )
-        description.name = "Glass Act Audio Tap"
-        description.isPrivate = true
-        description.muteBehavior = .unmuted
-        description.isMixdown = false
 
         var tapID: AudioObjectID = kAudioObjectUnknown
         let tapStatus = AudioHardwareCreateProcessTap(description, &tapID)
@@ -249,6 +256,27 @@ package final class CoreAudioProcessTapBackend: ProcessTapBackend, @unchecked Se
             ioProcID: ioProcID,
             rawContext: rawContext
         ))
+    }
+
+    /// Constructs the Core Audio `CATapDescription` directly through Objective-C
+    /// `-[CATapDescription initExcludingProcesses:andDeviceUID:withStream:]` in
+    /// `CoreAudio.framework` (`macos(12.0)`) so zero `_$sSo16CATapDescription...` symbols are
+    /// imported from `/usr/lib/swift/libswiftCoreAudio.dylib` (absent on macOS 14.x).
+    package static func makeTapDescription(
+        excludingProcesses: [AudioObjectID],
+        deviceUID: String,
+        streamIndex: UInt
+    ) -> CATapDescription {
+        let description = CATapDescription(
+            __excludingProcesses: excludingProcesses.map { NSNumber(value: $0) },
+            andDeviceUID: deviceUID,
+            withStream: Int(clamping: streamIndex)
+        )
+        description.name = "Glass Act Audio Tap"
+        description.isPrivate = true
+        description.muteBehavior = .unmuted
+        description.isMixdown = false
+        return description
     }
 
     private static func currentProcessAudioObjectID() -> AudioObjectID? {
