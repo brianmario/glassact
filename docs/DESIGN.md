@@ -678,7 +678,10 @@ Host audio capture has two paths:
   `GlassActAudio.driver` in `MPEG_5_1_A` or `MPEG_7_1_C` layout via its custom
   HAL property (`'gacg'`), switches macOS's default output device, and captures
   discrete multichannel PCM via **Core Audio Process Tap**
-  (`AudioHardwareCreateProcessTap` + `CATapDescription(excludingProcesses:deviceUID:stream:)`
+  (`AudioHardwareCreateProcessTap` + Objective-C
+  `-[CATapDescription initExcludingProcesses:andDeviceUID:withStream:]`,
+  avoiding the macOS 15-only `libswiftCoreAudio.dylib` Swift overlay symbols on
+  the macOS 14.4 floor,
   with `NSAudioCaptureUsageDescription`) through a lock-free SPSC ring buffer
   (`AudioPCMRingBuffer`, zero real-time allocations, INV-7) into
   `SystemAudioCapture`. If Process Tap startup fails (for example, System Audio

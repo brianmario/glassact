@@ -1,6 +1,7 @@
 import AudioToolbox
 import AVFAudio
 import CoreAudio
+import Darwin
 import Foundation
 import GlassActAudioDriverC
 import GlassActCore
@@ -1245,6 +1246,91 @@ struct VirtualAudioDriverTests {
             }
         }
         #expect(packets.withLock { $0.count } == SystemAudioCodec.opus51.trailingPackets)
+    }
+
+    @Test("CoreAudioProcessTapBackend builds CATapDescription via Obj-C selectors with zero macOS 15 libswiftCoreAudio symbol imports")
+    func processTapDescriptionPropertiesAndMachOSymbols() throws {
+        let desc = CoreAudioProcessTapBackend.makeTapDescription(
+            excludingProcesses: [42, 777],
+            deviceUID: VirtualAudioDriverConstants.deviceUID,
+            streamIndex: 0
+        )
+        #expect(desc.name == "Glass Act Audio Tap")
+        #expect(desc.__processes == [NSNumber(value: UInt32(42)), NSNumber(value: UInt32(777))])
+        #expect(desc.isExclusive)
+        #expect(!desc.isMono)
+        #expect(desc.deviceUID == VirtualAudioDriverConstants.deviceUID)
+        #expect(desc.__stream == NSNumber(value: 0))
+        #expect(desc.isPrivate)
+        #expect(desc.muteBehavior == .unmuted)
+        #expect(!desc.isMixdown)
+
+        let emptyDesc = CoreAudioProcessTapBackend.makeTapDescription(
+            excludingProcesses: [],
+            deviceUID: "com.example.surround",
+            streamIndex: 2
+        )
+        #expect(emptyDesc.__processes.isEmpty)
+        #expect(emptyDesc.isExclusive)
+        #expect(emptyDesc.deviceUID == "com.example.surround")
+        #expect(emptyDesc.__stream == NSNumber(value: 2))
+        #expect(emptyDesc.isPrivate)
+        #expect(emptyDesc.muteBehavior == .unmuted)
+        #expect(!emptyDesc.isMixdown)
+
+        // Inspect the loaded Mach-O image containing GlassActShare via nm -mu to guarantee
+        // macOS 14.x Hosts never import macOS 15-only CATapDescription Swift overlay symbols
+        // from /usr/lib/swift/libswiftCoreAudio.dylib (DYLD Code 4: Symbol missing).
+        let classPtr = unsafeBitCast(CoreAudioProcessTapBackend.self as AnyClass, to: UnsafeRawPointer.self)
+        var dlInfo = Dl_info()
+        #expect(dladdr(classPtr, &dlInfo) != 0)
+        let imagePath = try #require(dlInfo.dli_fname.map { String(cString: $0) })
+        #expect(FileManager.default.fileExists(atPath: imagePath))
+
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/nm")
+        proc.arguments = ["-mu", imagePath]
+        let outPipe = Pipe()
+        proc.standardOutput = outPipe
+        proc.standardError = FileHandle.nullDevice
+        try proc.run()
+        let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
+        proc.waitUntilExit()
+        #expect(proc.terminationStatus == 0)
+
+        let nmOutput = try #require(String(data: outData, encoding: .utf8))
+        #expect(nmOutput.contains("_OBJC_CLASS_$_CATapDescription"))
+        #expect(nmOutput.contains("_AudioHardwareCreateProcessTap"))
+
+        let catapOverlayImports = nmOutput
+            .split(whereSeparator: \.isNewline)
+            .filter { $0.contains("$sSo16CATapDescription") }
+        #expect(
+            catapOverlayImports.isEmpty,
+            "Unexpected CATapDescription Swift overlay imports: \(catapOverlayImports)"
+        )
+
+        let allowedMacOS14CoreAudioOverlayPrefixes = [
+            "_$s9CoreAudio013UnsafeMutableB17BufferListPointerV",
+            "_$sSR9CoreAudio",
+            "_$sSr9CoreAudio",
+            "_$sSo11AudioBufferV",
+            "_$sSo15AudioBufferListV",
+            "_$sSo18AudioChannelLayoutV",
+            "_$sSo23AudioChannelDescriptionV",
+            "_$sSo26AudioObjectPropertyAddressV",
+        ]
+        let nonWeakCoreAudioOverlayImports = nmOutput
+            .split(whereSeparator: \.isNewline)
+            .filter { line in
+                line.contains("(from libswiftCoreAudio)") && !line.contains("weak external")
+            }
+        for line in nonWeakCoreAudioOverlayImports {
+            let allowed = allowedMacOS14CoreAudioOverlayPrefixes.contains { prefix in
+                line.contains(prefix)
+            }
+            #expect(allowed, "Non-weak libswiftCoreAudio import may be missing on macOS 14.x: \(line)")
+        }
     }
 
     private func waitUntil(_ seconds: Double, _ condition: () -> Bool) async -> Bool {
