@@ -86,6 +86,10 @@ public protocol VideoRegionEncoder: AnyObject {
     /// Current runtime-adaptive effort tier (0 = standard defaults, > 0 = faster tier for
     /// compute-constrained GPUs), for Host telemetry. Default 0.
     var adaptiveEffortTier: Int { get }
+    /// True when the encoder remains compute-overloaded even at its fastest effort tier
+    /// (`GSCRegionEncoder`, §4.6), signaling `HostEngine` to step the live region down
+    /// hitlessly to the next negotiated codec (`AV1` or hardware `HEVC`). Default false.
+    var isComputeOverloaded: Bool { get }
     /// True when the encoder holds unrefined high-quantizer motion distortion in its reference
     /// DPB and wants one low-`Q` inter settle frame once motion pauses (`GSCRegionEncoder`, §4.6).
     /// Default false.
@@ -116,6 +120,7 @@ public extension VideoRegionEncoder {
     func noteRefreshSync() {}
     var maxPendingFrames: Int { HostEngine.videoMaxPendingFrames }
     var adaptiveEffortTier: Int { 0 }
+    var isComputeOverloaded: Bool { false }
     var needsPostMotionRefine: Bool { false }
     func scorePerceptualTiles(bgra: UnsafeRawBufferPointer, bytesPerRow: Int,
                               into scores: UnsafeMutableBufferPointer<UInt16>) -> Bool {

@@ -54,6 +54,11 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
         ggsc_has_capable_gpu() != 0
     }
 
+    /// True on base `Apple7` GPUs (7/8-core M1 / A14 with `<= 4` Performance CPU cores).
+    public static var isBaseApple7GPU: Bool {
+        ggsc_is_base_apple7_gpu() != 0
+    }
+
     /// `MTLDevice.recommendedMaxWorkingSetSize` in bytes on the default `Apple7+` GPU, or `0`.
     public static var recommendedMaxWorkingSetSize: UInt64 {
         ggsc_metal_recommended_max_working_set_size()
@@ -182,7 +187,9 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
     }
 
     public var codecID: UInt8 { VideoCodec.gsc4 }
-    public var maxPendingFrames: Int { 3 }
+    public var maxPendingFrames: Int { cachedMaxPendingFrames.load(ordering: .relaxed) }
+    public var adaptiveEffortTier: Int { cachedEffortTier.load(ordering: .relaxed) }
+    public var isComputeOverloaded: Bool { cachedComputeOverloaded.load(ordering: .relaxed) }
     public var needsPostMotionRefine: Bool { pendingPostMotionRefine.load(ordering: .relaxed) }
 
     public static let postMotionRefineMinQ = 20
@@ -228,6 +235,12 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
     public static let continuousMotionChurnThreshold = 2.5
     public static let highChurnMotionThreshold = 3.0
     public static let denseMotionMinFraction = 0.20
+    /// In adaptive effort Tiers `1..2`, encoder-induced `150–250 ms` frame spacing on slower GPUs
+    /// must not decay `motionChurnScreens` below `continuousMotionChurnThreshold` during continuous
+    /// sub-50% window playback (`2816×1536` on `3682×2380` = `49.4%`), and `>= 30%` inter updates
+    /// immediately use `motionAimedBitrate` + `continuousMotionMinQ` (`22`/`24`).
+    public static let slowTierMaxMotionDecayUS: UInt64 = 50_000
+    public static let slowTierMotionMinFraction = 0.30
     /// Perceptual quantizer floors on dense inter frames (`!forceKey && !isRefinePass` when
     /// `minQ == nil`): `24` (`referenceQ`, `q_px = 7.25`) on `>= 50%`-screen changes and sustained
     /// continuous motion in Balanced mode (`22`, `q_px = 6.25`, on `20%..<50%` continuous motion
@@ -271,6 +284,20 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
     public var useKeyComplexity = true
     /// Fixed quantizer override (`1...63`) for `glassact-bench` (`--gsc-q`), bypassing rate control.
     public var fixedQ: Int?
+    /// Runtime-adaptive effort (`GSCAdaptiveEffortPolicy`). Fast GPUs stay in Tier 0 bit-identical.
+    public var adaptsEffort = true {
+        didSet {
+            rateLock.withLock { syncEffortAtomicsLocked() }
+        }
+    }
+    /// Fixed effort tier override (`0...2`) for `glassact-bench` (`--gsc-effort`), bypassing dynamic tier changes.
+    public var fixedEffortTier: Int? {
+        didSet {
+            rateLock.withLock { syncEffortAtomicsLocked() }
+        }
+    }
+    /// Package test override for `isBaseApple7GPU` seeding on non-Apple7 hosts.
+    package var isBaseApple7GPUOverride: Bool?
     public var enablePatchCache = true
     /// Optional per-frame telemetry hook invoked on the encoder worker queue.
     public var onWritten: (@Sendable (FrameStats) -> Void)?
@@ -293,6 +320,11 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
     /// Package test inspection: true when an idle GPU encoder session is currently cached in the pool.
     package static var hasPooledSession: Bool {
         sessionPool.hasCachedSession
+    }
+
+    /// Package test inspection: latest cross-region adaptive effort snapshot held by `SharedSessionPool`.
+    package static var rememberedPoolEffort: (policy: GSCAdaptiveEffortPolicy, pixels: Int)? {
+        sessionPool.rememberedEffort()
     }
 
     private static let pageAlignment = 16_384
@@ -336,6 +368,7 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
     // Shared between `callbackQueue` and `workerQueue` under `rateLock`:
     private let rateLock = NSLock()
     private var rate = GSCRateController(bitsPerSecond: 8_000_000)
+    private var effortPolicy = GSCAdaptiveEffortPolicy()
     private var steadyAimedBitrate = 8_000_000
     private var motionAimedBitrate = 8_000_000
     private var motionChurnScreens = 0.0
@@ -346,6 +379,9 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
     private var lastHighQ = 0
     private var lastHighQTimeUS: UInt64 = 0
     private let pendingPostMotionRefine = Atomic<Bool>(false)
+    private let cachedMaxPendingFrames = Atomic<Int>(3)
+    private let cachedEffortTier = Atomic<Int>(0)
+    private let cachedComputeOverloaded = Atomic<Bool>(false)
 
     public init(callbackQueue: DispatchQueue) {
         self.callbackQueue = callbackQueue
@@ -356,8 +392,9 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
         if let ctx = streamContext {
             ctx.cancelled.store(true, ordering: .sequentiallyConsistent)
             streamContext = nil
-            if !ctx.tryImmediateReturnToPool() {
-                Self.sessionPool.workerQueue.async { ctx.returnToPoolOrClose() }
+            let keepInPool = !cachedComputeOverloaded.load(ordering: .relaxed)
+            if !keepInPool || !ctx.tryImmediateReturnToPool() {
+                Self.sessionPool.workerQueue.async { ctx.returnToPoolOrClose(pool: keepInPool) }
             }
         }
     }
@@ -415,8 +452,24 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
         refreshSyncPending = false
 
         baseBitrate = Self.baseBitrate(width: width, height: height)
+        let isBaseApple7 = isBaseApple7GPUOverride ?? Self.isBaseApple7GPU
+        let pixels = width * height
+        let nowSeconds = Double(clock_gettime_nsec_np(CLOCK_UPTIME_RAW)) / 1e9
+        let remembered = (adaptsEffort && fixedEffortTier == nil)
+            ? Self.sessionPool.rememberedEffort()
+            : nil
         rateLock.withLock {
             rate.restart()
+            var seeded = GSCAdaptiveEffortPolicy(isBaseApple7: isBaseApple7, pixels: pixels)
+            if let remembered {
+                seeded.seed(
+                    from: remembered.policy,
+                    previousPixels: remembered.pixels,
+                    newPixels: pixels,
+                    now: nowSeconds
+                )
+            }
+            effortPolicy = seeded
             motionChurnScreens = 0
             motionLastTimeUS = 0
             configSent = false
@@ -424,6 +477,7 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
             unrefinedMotionCoded64 = 0
             lastHighQ = 0
             lastHighQTimeUS = 0
+            syncEffortAtomicsLocked()
         }
         applyRate()
         pendingPostMotionRefine.store(false, ordering: .relaxed)
@@ -519,11 +573,25 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
             let hadChangedMap: Bool
             let isRefinePass: Bool
             let rateFlags: UInt32
+            let encodedTier: Int
             if let self {
                 if let fixed = self.fixedQ {
                     qChosen = max(GSCRateController.hardMinQ, min(GSCRateController.hardMaxQ, fixed))
-                    hadChangedMap = true
+                    let hasMap: Bool
+                    let changedFrac: Double
+                    if forceKey {
+                        hasMap = true
+                        changedFrac = 1.0
+                    } else if let c = codedFromMap {
+                        hasMap = true
+                        changedFrac = sbTotal64 > 0 ? Double(c) / Double(sbTotal64) : 0
+                    } else {
+                        hasMap = false
+                        changedFrac = 1.0
+                    }
+                    hadChangedMap = hasMap
                     isRefinePass = false
+                    encodedTier = self.rateLock.withLock { self.activeTierLocked() }
                     var flags: UInt32 = 0
                     if (capSnapshot != nil && capSnapshot! < Self.chroma420CapBps) || qChosen >= 36 {
                         flags |= UInt32(GGSC_RATE_FLAG_CLAMP_CHROMA_420)
@@ -531,145 +599,33 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
                     if (capSnapshot != nil && capSnapshot! < Self.chromaLfCapBps) || qChosen >= 52 {
                         flags |= UInt32(GGSC_RATE_FLAG_CLAMP_CHROMA_LF)
                     }
+                    flags |= GSCAdaptiveEffortPolicy.rateFlags(
+                        forTier: encodedTier,
+                        isKey: forceKey,
+                        isRefinePass: false,
+                        hasChangedMap: hasMap,
+                        changedShare: changedFrac
+                    )
                     rateFlags = flags
                 } else {
                     let rawBuf = UnsafeRawBufferPointer(start: slotLease.ptr, count: ctx.frameByteCount)
                     let complexity: Double? = (forceKey && self.useKeyComplexity)
                         ? GSCRateController.bgraKeyComplexity(rawBuf, width: ctx.width, height: ctx.height)
                         : nil
-                    (qChosen, hadChangedMap, isRefinePass, rateFlags) = self.rateLock.withLock {
-                        let coded64: Int
-                        let hasMap: Bool
-                        var refine = false
-                        var minQOverride: Int?
-                        var maxQOverride: Int?
-                        if forceKey {
-                            coded64 = sbTotal64
-                            hasMap = true
-                        } else if let c = codedFromMap {
-                            if c <= settleCap64,
-                               self.unrefinedMotionCoded64 > 0,
-                               (self.rate.linkBitsPerSecond ?? Int.max) >= Self.provenThinCapBps,
-                               timeUS >= self.lastHighQTimeUS &+ Self.postMotionRefineDelayUS {
-                                coded64 = max(c, min(sbTotal64, max(1, (self.unrefinedMotionCoded64 * 3 + 3) / 4)))
-                                hasMap = false
-                                refine = true
-                                maxQOverride = max(self.rate.minQ, self.lastHighQ - Self.postMotionRefineStepDownQ)
-                                self.pendingPostMotionRefine.store(false, ordering: .relaxed)
-                            } else {
-                                coded64 = c
-                                hasMap = true
-                            }
-                        } else {
-                            coded64 = self.lastEstimatedCoded64
-                            hasMap = false
-                        }
-
-                        let changedFrac = sbTotal64 > 0 ? Double(coded64) / Double(sbTotal64) : 0
-                        if refine {
-                            self.motionChurnScreens = 0
-                            self.motionLastTimeUS = max(self.motionLastTimeUS, timeUS)
-                        } else if !forceKey {
-                            let dtMotionUS: UInt64 = self.motionLastTimeUS > 0 && timeUS > self.motionLastTimeUS
-                                ? min(2_000_000, timeUS - self.motionLastTimeUS)
-                                : 16_667
-                            self.motionLastTimeUS = max(self.motionLastTimeUS, timeUS)
-                            let decay = exp(-Double(dtMotionUS) / Self.continuousMotionWindowUS)
-                            self.motionChurnScreens = self.motionChurnScreens * decay + changedFrac
-                        } else if self.motionLastTimeUS > 0 && timeUS > self.motionLastTimeUS {
-                            let dtMotionUS = min(2_000_000, timeUS - self.motionLastTimeUS)
-                            self.motionLastTimeUS = timeUS
-                            self.motionChurnScreens *= exp(-Double(dtMotionUS) / Self.continuousMotionWindowUS)
-                        } else {
-                            self.motionLastTimeUS = max(self.motionLastTimeUS, timeUS)
-                        }
-
-                        let inContinuousMotion = self.motionChurnScreens >= Self.continuousMotionChurnThreshold
-                        let fullFrameJump = changedFrac >= 0.50
-                        self.rate.bitsPerSecond = (!forceKey && !refine && (inContinuousMotion || fullFrameJump))
-                            ? self.motionAimedBitrate
-                            : self.steadyAimedBitrate
-
-                        if !forceKey && !refine && self.minQ == nil {
-                            if fullFrameJump {
-                                minQOverride = Self.continuousMotionMinQ
-                            } else if inContinuousMotion && changedFrac >= Self.denseMotionMinFraction {
-                                minQOverride = sharpLocked
-                                    ? Self.sharpContinuousMotionMinQ
-                                    : Self.continuousMotionMinQ
-                            }
-                        }
-
-                        let liveCap = self.rate.linkBitsPerSecond
-                        let savedMaxQ = self.rate.maxQ
-                        let taperRefresh = refreshingSync && self.keyLinkUS == nil && self.keyBudgetUS == nil
-                        if forceKey {
-                            if let kc = oneShotKeyCeiling {
-                                self.rate.maxQ = max(self.rate.maxQ, kc)
-                            } else if !sharpLocked && self.quantizerCeiling == nil && !self.smoothMotion,
-                                      let cap = liveCap {
-                                if cap <= Self.compactSyncCapBps {
-                                    self.rate.maxQ = max(self.rate.maxQ, Self.compactRecoveryMaxQ)
-                                } else if cap <= Self.ultraThinCapBps {
-                                    self.rate.maxQ = max(self.rate.maxQ, Self.ultraThinMaxQ)
-                                } else if cap < Self.chromaLfCapBps {
-                                    self.rate.maxQ = max(self.rate.maxQ, Self.sub1p5MbitKeyMaxQ)
-                                } else if cap < Self.provenThinCapBps {
-                                    self.rate.maxQ = max(self.rate.maxQ, Self.thinLinkKeyMaxQ)
-                                } else if cap < Self.chroma420CapBps {
-                                    self.rate.maxQ = max(self.rate.maxQ, Self.startupKeyMaxQ)
-                                }
-                            }
-                            if let kb = oneShotMaxKeyBits { self.rate.maxKeyTargetBits = kb }
-                        } else if !refine && self.quantizerCeiling == nil && !self.smoothMotion {
-                            let bucketCapBits = Double(max(1, self.rate.bitsPerSecond)) * Double(self.rate.bufferUS) / 1e6
-                            let bucketPressured = self.rate.debtBits * 2 >= bucketCapBits
-                            let highChurn = self.motionChurnScreens >= Self.highChurnMotionThreshold && changedFrac >= 0.50
-                            if !sharpLocked {
-                                if let cap = liveCap, cap < Self.chroma420CapBps {
-                                    self.rate.maxQ = max(self.rate.maxQ, Self.startupInterMaxQ)
-                                }
-                                if highChurn {
-                                    let motionCeiling = bucketPressured
-                                        ? Self.pressuredContinuousMotionMaxQ
-                                        : Self.continuousMotionMaxQ
-                                    self.rate.maxQ = max(self.rate.maxQ, motionCeiling)
-                                }
-                            } else if changedFrac >= 0.50 {
-                                self.rate.maxQ = max(self.rate.maxQ, Self.sharpContinuousMotionMaxQ)
-                            }
-                        }
-                        let q = self.rate.decide(
-                            key: forceKey,
-                            coded: coded64,
+                    (qChosen, hadChangedMap, isRefinePass, rateFlags, encodedTier) = self.rateLock.withLock {
+                        self.decideFrameLocked(
+                            forceKey: forceKey,
+                            codedFromMap: codedFromMap,
+                            sbTotal64: sbTotal64,
+                            settleCap64: settleCap64,
                             timeUS: timeUS,
                             complexity: complexity,
-                            minQOverride: minQOverride,
-                            maxQOverride: maxQOverride,
-                            refresh: taperRefresh
+                            sharpLocked: sharpLocked,
+                            recoveringSync: recoveringSync,
+                            refreshingSync: refreshingSync,
+                            oneShotKeyCeiling: oneShotKeyCeiling,
+                            oneShotMaxKeyBits: oneShotMaxKeyBits
                         )
-                        self.rate.maxQ = savedMaxQ
-                        if forceKey {
-                            self.rate.maxKeyTargetBits = nil
-                        }
-                        let liveCompactThin = !sharpLocked && (liveCap.map { $0 <= Self.compactSyncCapBps } ?? false)
-                        let compactSyncKey = forceKey && (recoveringSync || liveCompactThin) && !sharpLocked
-                        var flags: UInt32 = 0
-                        if compactSyncKey
-                            || (liveCap != nil && liveCap! < Self.keyBoostDisableCapBps)
-                            || q >= 28 {
-                            flags |= UInt32(GGSC_RATE_FLAG_DISABLE_KEY_BOOST)
-                        }
-                        if (liveCap != nil && liveCap! < Self.chroma420CapBps) || q >= 36 {
-                            flags |= UInt32(GGSC_RATE_FLAG_CLAMP_CHROMA_420)
-                        }
-                        if (liveCap != nil && liveCap! < Self.chromaLfCapBps) || q >= 52 {
-                            flags |= UInt32(GGSC_RATE_FLAG_CLAMP_CHROMA_LF)
-                        }
-                        if compactSyncKey {
-                            flags |= UInt32(GGSC_RATE_FLAG_COMPACT_SYNC)
-                        }
-                        return (q, hasMap, refine, flags)
                     }
                 }
             } else {
@@ -722,8 +678,33 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
             let actualCoded64 = info.sb_total > 0
                 ? (Int(info.sb_changed) * sbTotal64 + Int(info.sb_total) - 1) / Int(info.sb_total)
                 : sbTotal64
+            let codedShare = info.sb_total > 0
+                ? Double(info.sb_changed) / Double(info.sb_total)
+                : 1.0
+            let nowSeconds = Double(nowNS) / 1e9
 
-            let config: [UInt8]? = self.rateLock.withLock {
+            let (config, effortSnapshot): ([UInt8]?, (GSCAdaptiveEffortPolicy, Int)?) = self.rateLock.withLock {
+                var snap: (GSCAdaptiveEffortPolicy, Int)?
+                if self.adaptsEffort && self.fixedEffortTier == nil && !isRefinePass {
+                    if isKey {
+                        self.effortPolicy.observeKey(
+                            milliseconds: info.total_s * 1000.0,
+                            superblocks64: sbTotal64,
+                            now: nowSeconds
+                        )
+                    } else {
+                        self.effortPolicy.observeInter(
+                            milliseconds: info.total_s * 1000.0,
+                            codedShare: codedShare,
+                            encodedAtTier: encodedTier,
+                            now: nowSeconds
+                        )
+                    }
+                    self.syncEffortAtomicsLocked()
+                    snap = (self.effortPolicy, ctx.width * ctx.height)
+                }
+                let postTier = self.activeTierLocked()
+
                 if !isKey {
                     if !hadChangedMap && !isRefinePass && sbTotal64 > 0 {
                         let deltaFrac = Double(actualCoded64 - self.lastEstimatedCoded64) / Double(sbTotal64)
@@ -733,7 +714,7 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
                 }
                 if self.fixedQ == nil {
                     self.rate.wrote(bytes: outLen, actualCoded: hadChangedMap ? nil : actualCoded64)
-                    if isKey || isRefinePass {
+                    if isKey || isRefinePass || !GSCAdaptiveEffortPolicy.allowsPostMotionRefine(forTier: postTier) {
                         self.unrefinedMotionCoded64 = 0
                         self.lastHighQ = 0
                         self.pendingPostMotionRefine.store(false, ordering: .relaxed)
@@ -751,11 +732,14 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
                         }
                     }
                 }
-                guard !self.configSent, isKey else { return nil }
+                guard !self.configSent, isKey else { return (nil, snap) }
                 let cfg = Self.makeConfig(enablePatchCache: ctx.enablePatchCache)
-                guard !cfg.isEmpty else { return nil }
+                guard !cfg.isEmpty else { return (nil, snap) }
                 self.configSent = true
-                return cfg
+                return (cfg, snap)
+            }
+            if let effortSnapshot {
+                Self.sessionPool.rememberEffort(effortSnapshot.0, pixels: effortSnapshot.1)
             }
 
             if let hook = self.onWritten {
@@ -857,9 +841,10 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
         guard let ctx = streamContext else { return }
         streamContext = nil
         ctx.cancelled.store(true, ordering: .sequentiallyConsistent)
-        if !ctx.tryImmediateReturnToPool() {
+        let keepInPool = !isComputeOverloaded
+        if !keepInPool || !ctx.tryImmediateReturnToPool() {
             workerQueue.async {
-                ctx.returnToPoolOrClose()
+                ctx.returnToPoolOrClose(pool: keepInPool)
             }
         }
     }
@@ -903,6 +888,261 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
 
     public var rateState: GSCRateController {
         rateLock.withLock { rate }
+    }
+
+    public var effortState: GSCAdaptiveEffortPolicy {
+        rateLock.withLock { effortPolicy }
+    }
+
+    /// Package test hook: mutate `effortPolicy` atomically under `rateLock` and synchronize atomics.
+    package func configureEffortForTesting(_ body: (inout GSCAdaptiveEffortPolicy) -> Void) {
+        rateLock.withLock {
+            body(&effortPolicy)
+            syncEffortAtomicsLocked()
+        }
+    }
+
+    /// Package test hook: exercises the exact per-frame rate-controller and effort-flag decision
+    /// path without requiring a physical Metal GPU.
+    package func simulateFrameDecisionForTesting(
+        width: Int,
+        height: Int,
+        forceKey: Bool,
+        coded64: Int?,
+        timeUS: UInt64,
+        complexity: Double? = nil,
+        wroteBytes: Int? = nil
+    ) -> (q: Int, isRefinePass: Bool, rateFlags: UInt32, encodedTier: Int, aimedBps: Int) {
+        self.width = width
+        self.height = height
+        sbCols = (width + 63) / 64
+        sbRows = (height + 63) / 64
+        sbCount = sbCols * sbRows
+        baseBitrate = Self.baseBitrate(width: width, height: height)
+        applyRate()
+        let sharpLocked = preferSharpness || maxFrameQP < VTHEVCRegionEncoder.defaultMaxFrameQP
+        let settleCap64 = max(1, sbCount / 24)
+        return rateLock.withLock {
+            let (q, hasMap, refine, flags, tier) = decideFrameLocked(
+                forceKey: forceKey,
+                codedFromMap: coded64,
+                sbTotal64: sbCount,
+                settleCap64: settleCap64,
+                timeUS: timeUS,
+                complexity: complexity,
+                sharpLocked: sharpLocked,
+                recoveringSync: false,
+                refreshingSync: false,
+                oneShotKeyCeiling: nil,
+                oneShotMaxKeyBits: nil
+            )
+            let aimed = rate.bitsPerSecond
+            if let wroteBytes {
+                let actual = coded64 ?? lastEstimatedCoded64
+                rate.wrote(bytes: wroteBytes, actualCoded: hasMap ? nil : actual)
+                if forceKey || refine || !GSCAdaptiveEffortPolicy.allowsPostMotionRefine(forTier: tier) {
+                    unrefinedMotionCoded64 = 0
+                    lastHighQ = 0
+                    pendingPostMotionRefine.store(false, ordering: .relaxed)
+                } else if actual > settleCap64,
+                          q >= Self.postMotionRefineMinQ,
+                          (rate.linkBitsPerSecond ?? Int.max) >= Self.provenThinCapBps {
+                    unrefinedMotionCoded64 = max(unrefinedMotionCoded64, actual)
+                    lastHighQ = q
+                    lastHighQTimeUS = timeUS
+                    pendingPostMotionRefine.store(true, ordering: .relaxed)
+                }
+            }
+            return (q, refine, flags, tier, aimed)
+        }
+    }
+
+    private func activeTierLocked() -> Int {
+        if let fixed = fixedEffortTier {
+            return min(2, max(0, fixed))
+        }
+        return adaptsEffort ? effortPolicy.tier : 0
+    }
+
+    private func syncEffortAtomicsLocked() {
+        let tier = activeTierLocked()
+        cachedEffortTier.store(tier, ordering: .relaxed)
+        cachedMaxPendingFrames.store(
+            GSCAdaptiveEffortPolicy.maxPendingFrames(forTier: tier),
+            ordering: .relaxed
+        )
+        let overloaded = (adaptsEffort && fixedEffortTier == nil) && effortPolicy.isComputeOverloaded
+        cachedComputeOverloaded.store(overloaded, ordering: .relaxed)
+        if !GSCAdaptiveEffortPolicy.allowsPostMotionRefine(forTier: tier) {
+            unrefinedMotionCoded64 = 0
+            lastHighQ = 0
+            pendingPostMotionRefine.store(false, ordering: .relaxed)
+        }
+    }
+
+    private func decideFrameLocked(
+        forceKey: Bool,
+        codedFromMap: Int?,
+        sbTotal64: Int,
+        settleCap64: Int,
+        timeUS: UInt64,
+        complexity: Double?,
+        sharpLocked: Bool,
+        recoveringSync: Bool,
+        refreshingSync: Bool,
+        oneShotKeyCeiling: Int?,
+        oneShotMaxKeyBits: Double?
+    ) -> (q: Int, hasMap: Bool, isRefinePass: Bool, rateFlags: UInt32, encodedTier: Int) {
+        let activeTier = activeTierLocked()
+        if !GSCAdaptiveEffortPolicy.allowsPostMotionRefine(forTier: activeTier) && unrefinedMotionCoded64 > 0 {
+            unrefinedMotionCoded64 = 0
+            lastHighQ = 0
+            pendingPostMotionRefine.store(false, ordering: .relaxed)
+        }
+        let coded64: Int
+        let hasMap: Bool
+        var refine = false
+        var minQOverride: Int?
+        var maxQOverride: Int?
+        if forceKey {
+            coded64 = sbTotal64
+            hasMap = true
+        } else if let c = codedFromMap {
+            if GSCAdaptiveEffortPolicy.allowsPostMotionRefine(forTier: activeTier),
+               c <= settleCap64,
+               unrefinedMotionCoded64 > 0,
+               (rate.linkBitsPerSecond ?? Int.max) >= Self.provenThinCapBps,
+               timeUS >= lastHighQTimeUS &+ Self.postMotionRefineDelayUS {
+                coded64 = max(c, min(sbTotal64, max(1, (unrefinedMotionCoded64 * 3 + 3) / 4)))
+                hasMap = false
+                refine = true
+                maxQOverride = max(rate.minQ, lastHighQ - Self.postMotionRefineStepDownQ)
+                pendingPostMotionRefine.store(false, ordering: .relaxed)
+            } else {
+                coded64 = c
+                hasMap = true
+            }
+        } else {
+            coded64 = lastEstimatedCoded64
+            hasMap = false
+        }
+
+        let changedFrac = sbTotal64 > 0 ? Double(coded64) / Double(sbTotal64) : 0
+        if refine {
+            motionChurnScreens = 0
+            motionLastTimeUS = max(motionLastTimeUS, timeUS)
+        } else if !forceKey {
+            var dtMotionUS: UInt64 = motionLastTimeUS > 0 && timeUS > motionLastTimeUS
+                ? min(2_000_000, timeUS - motionLastTimeUS)
+                : 16_667
+            if activeTier >= 1 && changedFrac >= Self.denseMotionMinFraction {
+                dtMotionUS = min(dtMotionUS, Self.slowTierMaxMotionDecayUS)
+            }
+            motionLastTimeUS = max(motionLastTimeUS, timeUS)
+            let decay = exp(-Double(dtMotionUS) / Self.continuousMotionWindowUS)
+            motionChurnScreens = motionChurnScreens * decay + changedFrac
+        } else if motionLastTimeUS > 0 && timeUS > motionLastTimeUS {
+            let dtMotionUS = min(2_000_000, timeUS - motionLastTimeUS)
+            motionLastTimeUS = timeUS
+            motionChurnScreens *= exp(-Double(dtMotionUS) / Self.continuousMotionWindowUS)
+        } else {
+            motionLastTimeUS = max(motionLastTimeUS, timeUS)
+        }
+
+        let inContinuousMotion = motionChurnScreens >= Self.continuousMotionChurnThreshold
+        let fullFrameJump = changedFrac >= 0.50
+        let slowTierDenseMotion = activeTier >= 1 && changedFrac >= Self.slowTierMotionMinFraction
+        rate.bitsPerSecond = (!forceKey && !refine && (inContinuousMotion || fullFrameJump || slowTierDenseMotion))
+            ? motionAimedBitrate
+            : steadyAimedBitrate
+
+        if !forceKey && !refine && minQ == nil {
+            if fullFrameJump {
+                minQOverride = Self.continuousMotionMinQ
+            } else if (inContinuousMotion && changedFrac >= Self.denseMotionMinFraction) || slowTierDenseMotion {
+                minQOverride = sharpLocked
+                    ? Self.sharpContinuousMotionMinQ
+                    : Self.continuousMotionMinQ
+            }
+        }
+
+        let liveCap = rate.linkBitsPerSecond
+        let savedMaxQ = rate.maxQ
+        let taperRefresh = refreshingSync && keyLinkUS == nil && keyBudgetUS == nil
+        if forceKey {
+            if let kc = oneShotKeyCeiling {
+                rate.maxQ = max(rate.maxQ, kc)
+            } else if !sharpLocked && quantizerCeiling == nil && !smoothMotion,
+                      let cap = liveCap {
+                if cap <= Self.compactSyncCapBps {
+                    rate.maxQ = max(rate.maxQ, Self.compactRecoveryMaxQ)
+                } else if cap <= Self.ultraThinCapBps {
+                    rate.maxQ = max(rate.maxQ, Self.ultraThinMaxQ)
+                } else if cap < Self.chromaLfCapBps {
+                    rate.maxQ = max(rate.maxQ, Self.sub1p5MbitKeyMaxQ)
+                } else if cap < Self.provenThinCapBps {
+                    rate.maxQ = max(rate.maxQ, Self.thinLinkKeyMaxQ)
+                } else if cap < Self.chroma420CapBps {
+                    rate.maxQ = max(rate.maxQ, Self.startupKeyMaxQ)
+                }
+            }
+            if let kb = oneShotMaxKeyBits { rate.maxKeyTargetBits = kb }
+        } else if !refine && quantizerCeiling == nil && !smoothMotion {
+            let bucketCapBits = Double(max(1, rate.bitsPerSecond)) * Double(rate.bufferUS) / 1e6
+            let bucketPressured = rate.debtBits * 2 >= bucketCapBits
+            let highChurn = motionChurnScreens >= Self.highChurnMotionThreshold && changedFrac >= 0.50
+            if !sharpLocked {
+                if let cap = liveCap, cap < Self.chroma420CapBps {
+                    rate.maxQ = max(rate.maxQ, Self.startupInterMaxQ)
+                }
+                if highChurn {
+                    let motionCeiling = bucketPressured
+                        ? Self.pressuredContinuousMotionMaxQ
+                        : Self.continuousMotionMaxQ
+                    rate.maxQ = max(rate.maxQ, motionCeiling)
+                }
+            } else if changedFrac >= 0.50 {
+                rate.maxQ = max(rate.maxQ, Self.sharpContinuousMotionMaxQ)
+            }
+        }
+        let q = rate.decide(
+            key: forceKey,
+            coded: coded64,
+            timeUS: timeUS,
+            complexity: complexity,
+            minQOverride: minQOverride,
+            maxQOverride: maxQOverride,
+            refresh: taperRefresh
+        )
+        rate.maxQ = savedMaxQ
+        if forceKey {
+            rate.maxKeyTargetBits = nil
+        }
+        let liveCompactThin = !sharpLocked && (liveCap.map { $0 <= Self.compactSyncCapBps } ?? false)
+        let compactSyncKey = forceKey && (recoveringSync || liveCompactThin) && !sharpLocked
+        var flags: UInt32 = 0
+        if compactSyncKey
+            || (liveCap != nil && liveCap! < Self.keyBoostDisableCapBps)
+            || q >= 28 {
+            flags |= UInt32(GGSC_RATE_FLAG_DISABLE_KEY_BOOST)
+        }
+        if (liveCap != nil && liveCap! < Self.chroma420CapBps) || q >= 36 {
+            flags |= UInt32(GGSC_RATE_FLAG_CLAMP_CHROMA_420)
+        }
+        if (liveCap != nil && liveCap! < Self.chromaLfCapBps) || q >= 52 {
+            flags |= UInt32(GGSC_RATE_FLAG_CLAMP_CHROMA_LF)
+        }
+        if compactSyncKey {
+            flags |= UInt32(GGSC_RATE_FLAG_COMPACT_SYNC)
+        }
+        flags |= GSCAdaptiveEffortPolicy.rateFlags(
+            forTier: activeTier,
+            isKey: forceKey,
+            isRefinePass: refine,
+            hasChangedMap: hasMap,
+            changedShare: changedFrac
+        )
+        return (q, hasMap, refine, flags, activeTier)
     }
 
     private func applyRate() {
@@ -1144,12 +1384,21 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
         let workerQueue = DispatchQueue(label: "glassact.gsc4.encode", qos: .userInteractive)
         private let lock = NSLock()
         private var cached: PooledResources?
+        private var lastEffort: (policy: GSCAdaptiveEffortPolicy, pixels: Int)?
         private var generation: UInt64 = 0
         private var checkoutEpoch: UInt64 = 0
         private var reuses = 0
 
         var reuseCount: Int { lock.withLock { reuses } }
         var hasCachedSession: Bool { lock.withLock { cached != nil } }
+
+        func rememberEffort(_ policy: GSCAdaptiveEffortPolicy, pixels: Int) {
+            lock.withLock { lastEffort = (policy, pixels) }
+        }
+
+        func rememberedEffort() -> (policy: GSCAdaptiveEffortPolicy, pixels: Int)? {
+            lock.withLock { lastEffort }
+        }
 
         static func destroy(_ res: PooledResources) {
             for s in res.slots { free(s.ptr) }
@@ -1239,6 +1488,7 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
                 let stale: PooledResources? = lock.withLock {
                     guard generation == parkedGen, let cur = cached else { return nil }
                     cached = nil
+                    lastEffort = nil
                     return cur
                 }
                 if let stale {
@@ -1252,6 +1502,7 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
                 generation &+= 1
                 let cur = cached
                 cached = nil
+                lastEffort = nil
                 return (cur, checkoutEpoch)
             }
             if let immediate {
@@ -1261,7 +1512,9 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
             // `returnToPoolOrClose()`, unless a newer region checked out in the meantime.
             workerQueue.async { [self] in
                 let late: PooledResources? = lock.withLock {
-                    guard checkoutEpoch == epochAtTrim, let cur = cached else { return nil }
+                    guard checkoutEpoch == epochAtTrim else { return nil }
+                    lastEffort = nil
+                    guard let cur = cached else { return nil }
                     cached = nil
                     return cur
                 }

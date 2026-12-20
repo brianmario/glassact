@@ -116,6 +116,14 @@ fn main() {
             }
             "--compact-sync" => base_cfg.compact_sync = true,
             "--high-churn-fast" => base_cfg.high_churn_fast = true,
+            "--effort" => {
+                i += 1;
+                base_cfg.effort = args
+                    .get(i)
+                    .and_then(|s| s.parse::<u8>().ok())
+                    .unwrap_or_else(|| usage())
+                    .min(2);
+            }
             "--per-frame" => per_frame = true,
             "--metal-enc" => metal_enc = true,
             "--metal-dec" => metal_dec = true,

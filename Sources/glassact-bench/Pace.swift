@@ -31,6 +31,7 @@ let paceCommand = Command(
         .int("loops", "<n>", 1...100, "play the loaded frames this many times (default 1)"),
         .int("qindex", "<1-255>", 1...255, "with --codec hybrid/tandem: every picture at this qindex (HybridRegionEncoder.fixedQindex; a mostly-new picture's fast offset on top), not the rate controller's"),
         .int("gsc-q", "<1-63>", 1...63, "with --codec gsc4: every frame at this quantizer (1-63), no rate control"),
+        .int("gsc-effort", "<0-2>", 0...2, "with --codec gsc4: pin GSC4 encoder effort tier (0 = full 4:4:4 default, 1 = fast, 2 = fastest; default adaptive)"),
         .choice("colour", I420Converter.Colour.allCases.map(\.rawValue), "with --codec hybrid/tandem: the pictures' conversion (default bt709Full, the live encoder's; av1seq's is bt709Video)"),
         .choice("color", ["srgb", "p3", "10bit", "hdr"], "color mode: srgb (default), p3, 10bit, hdr"),
         .bool("reduced", "with --codec hybrid/tandem: the Viewer shows reduced frames (WireCaps.videoReducedFrames), so runs of video softer than the region may be coded at half size (ReducedFramesPolicy)"),
@@ -105,6 +106,7 @@ func runPace(_ opts: Options) throws {
         gsc.setColorMode(colorMode)
         gsc.setTargetFrameRate(targetHz)
         if opts.has("gsc-q") { gsc.fixedQ = opts.int("gsc-q", 24) }
+        if opts.has("gsc-effort") { gsc.fixedEffortTier = opts.int("gsc-effort", 0) }
         encoder = gsc
     default:
         guard HybridRegionEncoder.isAvailable else { throw BenchError("--codec hybrid needs an Apple-silicon GPU") }
@@ -218,8 +220,8 @@ func runPace(_ opts: Options) throws {
             let cpuMS = max(0, encMS - gpuMS)
             let wallMS = s.gscWallS / n * 1000
             let chgPct = s.gscChangedFrac / n * 100
-            print(String(format: "  GSC4 stages (n=%d): gpu %.2f · cpu+rans %.2f · encode %.2f · wall %.2f ms · changed32 %.1f %%",
-                         s.interCount, gpuMS, cpuMS, encMS, wallMS, chgPct))
+            print(String(format: "  GSC4 stages (n=%d, tier %d): gpu %.2f · cpu+rans %.2f · encode %.2f · wall %.2f ms · changed32 %.1f %%",
+                         s.interCount, gsc.adaptiveEffortTier, gpuMS, cpuMS, encMS, wallMS, chgPct))
         }
     }
 }

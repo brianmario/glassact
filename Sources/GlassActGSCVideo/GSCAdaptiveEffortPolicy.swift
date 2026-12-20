@@ -1,0 +1,297 @@
+import Foundation
+import GlassActGSCC
+
+/// Runtime-adaptive effort, chroma-subsampling, pipeline-depth, and overload-detection policy for
+/// `GSCRegionEncoder` (§4.6).
+///
+/// Fast Apple-silicon GPUs (M4 Pro / M-series Pro/Max/Ultra, `~4–18 ms` at 5K on screen workloads)
+/// stay in **Tier 0** (`0` extra rate flags, `maxPendingFrames = 3`, post-motion refine enabled,
+/// bit-identical to `main`). Base `Apple7` GPUs (7/8-core M1 / A14 with `<= 4` P-cores) seed a
+/// resolution floor (`Tier 2` at `>= 1920×1080`, `Tier 1` below `1080p`) from frame 0 so they never
+/// pay a multi-hundred-millisecond Tier-0 keyframe, while any GPU under sustained heavy load steps
+/// up dynamically from observed per-frame encode time (`GGSCEncodeInfo.total_s`):
+///
+/// - **Tier 0 (`standard`):** full `4:4:4` adaptive chroma, Pin-Drop intra/inter IBC, 2D 8-tap qpel
+///   motion search, checkerboard intra, full RDOQ, post-motion settle refine, `maxPendingFrames = 3`.
+/// - **Tier 1 (`fast`):** keeps small partial UI updates (`< 8 %` changed `64×64` superblocks) in
+///   full `4:4:4` + Tier-0 search while clamping larger inter updates and keyframes to `Sub420`
+///   transform chroma + `GGSC_RATE_FLAG_EFFORT_FAST` (`4:4:4` `Palette8`/`Solid`/`PatchCache`
+///   preserved, Key/Inter IBC skipped, zero-barrier UI split proxy); `maxPendingFrames = 2`;
+///   post-motion settle refine remains enabled (running in `4:4:4` once motion pauses).
+/// - **Tier 2 (`fastest`):** preserves `< 8 %` partial UI in full `4:4:4` and adds
+///   `GGSC_RATE_FLAG_EFFORT_FASTEST` on larger updates/keyframes (integer MV, fast 1-candidate
+///   quantization, postfilter dering skip); `maxPendingFrames = 1` (zero stale ring-buffer lag);
+///   disables post-motion refine; latches `isComputeOverloaded` after 4 consecutive substantial
+///   Tier-2 frames `>= 85 ms` with EWMA `>= 85 ms` so `HostEngine` can hitlessly step the live
+///   region down to `AV1` or hardware `HEVC`.
+///
+/// Pure value type; `GSCRegionEncoder` owns it under `rateLock` and persists full-region snapshots
+/// across region dissolves in `SharedSessionPool` (cleared by `releaseCachedResources()`).
+public struct GSCAdaptiveEffortPolicy: Sendable, Equatable {
+    /// Pixel threshold (`1920×1080`) separating base `Apple7` `floorTier = 1` from `floorTier = 2`.
+    public static let fullHDPixels = 1920 * 1080
+    /// Partial inter updates touching strictly less than `8 %` of `64×64` superblocks stay in full
+    /// `4:4:4` transform chroma and Tier-0 search even when the session is in Tier 1 or Tier 2.
+    public static let smallPartial444MaxShare = 0.08
+    /// Minimum changed share (`20 %`) for an inter frame to update `interWorkMS`, tier transitions,
+    /// or `overloadStreak` (keeping blinking carets and `< 8 %` `4:4:4` UI ticks neutral).
+    public static let substantialMinShare = 0.20
+
+    /// Inter-frame encode EWMA / immediate thresholds (milliseconds) for stepping up and recovering.
+    /// Calibrated above M4 Pro 5K Tier-0 costs (`photos` 12.8 ms avg with single 55–68 ms discrete
+    /// 100%-screen `q=24` page flips; `movie` 29.1 ms avg) so fast GPUs stay in Tier 0 bit-identical.
+    public static let tier1EnterMS = 36.0
+    public static let tier1ImmediateMS = 90.0
+    public static let tier2EnterMS = 52.0
+    public static let tier2ImmediateMS = 120.0
+    public static let tier1RecoverMS = 15.0
+    public static let tier2RecoverMS = 22.0
+
+    /// Key-frame total encode thresholds (milliseconds) paired with per-`64×64`-superblock cost
+    /// floors (`ms / SB64`) so dense 5K keyframes on fast GPUs (`171 ms` `photos` = `0.048 ms/SB64`,
+    /// `430 ms` `movie` grain = `0.119 ms/SB64`) stay in Tier 0 while slow GPUs step up on frame 0.
+    public static let keyTier1MS = 180.0
+    public static let keyTier1MSPerSB64 = 0.150
+    public static let keyTier2MS = 320.0
+    public static let keyTier2MSPerSB64 = 0.190
+
+    /// Consecutive substantial inter frames required to step up, step down, or latch overload.
+    public static let slowFramesToStepUp = 3
+    public static let fastFramesToRecover = 8
+    public static let recoverHoldSeconds = 5.0
+    public static let overloadFrameMS = 85.0
+    public static let overloadFramesToLatch = 4
+
+    /// Hardware floor tier (`0` on `Apple8+` / Pro-class GPUs; `1` or `2` on base `Apple7`).
+    public private(set) var floorTier: Int
+    /// Active effort tier (`0` = standard, `1` = fast, `2` = fastest; always `>= floorTier`).
+    public private(set) var tier: Int
+    /// Smoothed per-frame encode time (`ms`) on substantial inter frames (`0` until measured).
+    public private(set) var interWorkMS = 0.0
+    /// Latched `true` after `overloadFramesToLatch` consecutive substantial Tier-2 frames
+    /// `>= overloadFrameMS` with `interWorkMS >= overloadFrameMS`.
+    public private(set) var isComputeOverloaded = false
+
+    private var slowStreak = 0
+    private var fastStreak = 0
+    private var overloadStreak = 0
+    private var lastStepUpTime = -Double.infinity
+
+    public init(isBaseApple7: Bool = false, pixels: Int = 0) {
+        let floor = Self.floorTier(isBaseApple7: isBaseApple7, pixels: pixels)
+        self.floorTier = floor
+        self.tier = floor
+    }
+
+    public static func floorTier(isBaseApple7: Bool, pixels: Int) -> Int {
+        guard isBaseApple7 else { return 0 }
+        return pixels >= fullHDPixels ? 2 : 1
+    }
+
+    public static func maxPendingFrames(forTier tier: Int) -> Int {
+        switch tier {
+        case ..<1: 3
+        case 1: 2
+        default: 1
+        }
+    }
+
+    public static func allowsPostMotionRefine(forTier tier: Int) -> Bool {
+        tier < 2
+    }
+
+    public static func rateFlags(
+        forTier tier: Int,
+        isKey: Bool,
+        isRefinePass: Bool = false,
+        hasChangedMap: Bool,
+        changedShare: Double
+    ) -> UInt32 {
+        guard tier >= 1 else { return 0 }
+        if !isKey {
+            if isRefinePass && tier < 2 {
+                return 0
+            }
+            if hasChangedMap && changedShare < smallPartial444MaxShare {
+                return 0
+            }
+        }
+        var flags = UInt32(GGSC_RATE_FLAG_CLAMP_CHROMA_420 | GGSC_RATE_FLAG_EFFORT_FAST)
+        if tier >= 2 {
+            flags |= UInt32(GGSC_RATE_FLAG_EFFORT_FASTEST)
+        }
+        return flags
+    }
+
+    /// Pipeline depth (`3 → 2 → 1` across Tiers `0 → 1 → 2`).
+    public var maxPendingFrames: Int {
+        Self.maxPendingFrames(forTier: tier)
+    }
+
+    /// Post-motion non-sync settle refine (`k_enc_wake_refine_sbs`) runs only in Tiers `0` and `1`.
+    public var allowsPostMotionRefine: Bool {
+        Self.allowsPostMotionRefine(forTier: tier)
+    }
+
+    /// Rate/effort flags for the current `tier`, preserving full `4:4:4` on `< 8 %` partial UI updates.
+    public func rateFlags(
+        isKey: Bool,
+        isRefinePass: Bool = false,
+        hasChangedMap: Bool,
+        changedShare: Double
+    ) -> UInt32 {
+        Self.rateFlags(
+            forTier: tier,
+            isKey: isKey,
+            isRefinePass: isRefinePass,
+            hasChangedMap: hasChangedMap,
+            changedShare: changedShare
+        )
+    }
+
+    /// Seeds a newly formed region's policy from the previous region on `SharedSessionPool`,
+    /// scaling down one tier on major resolution drops while never going below `floorTier`.
+    public mutating func seed(
+        from previous: GSCAdaptiveEffortPolicy,
+        previousPixels: Int,
+        newPixels: Int,
+        now: Double
+    ) {
+        isComputeOverloaded = false
+        overloadStreak = 0
+        slowStreak = 0
+        fastStreak = 0
+        guard previous.tier > 0, previousPixels > 0, newPixels > 0 else {
+            tier = floorTier
+            interWorkMS = 0
+            return
+        }
+        if newPixels * 4 >= previousPixels * 3 {
+            tier = max(floorTier, previous.tier)
+            interWorkMS = previous.interWorkMS
+            lastStepUpTime = now
+        } else if previous.tier >= 2 && newPixels * 5 >= previousPixels {
+            tier = max(floorTier, 1)
+            interWorkMS = 0
+            lastStepUpTime = now
+        } else {
+            tier = floorTier
+            interWorkMS = 0
+        }
+    }
+
+    /// Observes a keyframe's encode duration (`ms`) and `64×64` superblock count.
+    public mutating func observeKey(milliseconds keyMS: Double, superblocks64: Int, now: Double) {
+        guard keyMS > 0, superblocks64 > 0 else { return }
+        let msPerSB = keyMS / Double(superblocks64)
+        let target: Int
+        if keyMS >= Self.keyTier2MS && msPerSB >= Self.keyTier2MSPerSB64 {
+            target = 2
+        } else if keyMS >= Self.keyTier1MS && msPerSB >= Self.keyTier1MSPerSB64 {
+            target = 1
+        } else {
+            return
+        }
+        if target > tier {
+            stepUp(to: target, now: now)
+        }
+    }
+
+    /// Observes an inter frame's encode duration (`ms`), changed superblock fraction (`0...1`),
+    /// and the tier at which it was encoded. Updates `tier`, `interWorkMS`, and `isComputeOverloaded`.
+    public mutating func observeInter(
+        milliseconds workMS: Double,
+        codedShare: Double = 1.0,
+        encodedAtTier: Int? = nil,
+        allowRecovery: Bool = true,
+        now: Double
+    ) {
+        guard workMS > 0, codedShare >= Self.substantialMinShare else { return }
+        let clampedShare = min(1.0, codedShare)
+        let activeEncodedTier = encodedAtTier ?? tier
+        interWorkMS = interWorkMS == 0 ? workMS : interWorkMS * 0.65 + workMS * 0.35
+
+        if activeEncodedTier >= 2 {
+            if workMS >= Self.overloadFrameMS {
+                overloadStreak += 1
+                if overloadStreak >= Self.overloadFramesToLatch && interWorkMS >= Self.overloadFrameMS {
+                    isComputeOverloaded = true
+                }
+            } else {
+                overloadStreak = 0
+            }
+        } else {
+            overloadStreak = 0
+        }
+
+        let projectedFullMS = workMS / clampedShare
+        let canRecover = allowRecovery
+            && !isComputeOverloaded
+            && (now - lastStepUpTime >= Self.recoverHoldSeconds)
+
+        switch tier {
+        case 0:
+            if workMS >= Self.tier2ImmediateMS {
+                stepUp(to: 2, now: now)
+            } else if workMS >= Self.tier1ImmediateMS {
+                stepUp(to: 1, now: now)
+            } else if interWorkMS >= Self.tier1EnterMS {
+                slowStreak += 1
+                if slowStreak >= Self.slowFramesToStepUp {
+                    stepUp(to: 1, now: now)
+                }
+            } else {
+                slowStreak = 0
+            }
+        case 1:
+            if workMS >= Self.tier2ImmediateMS {
+                stepUp(to: 2, now: now)
+            } else if interWorkMS >= Self.tier2EnterMS {
+                slowStreak += 1
+                fastStreak = 0
+                if slowStreak >= Self.slowFramesToStepUp {
+                    stepUp(to: 2, now: now)
+                }
+            } else {
+                slowStreak = 0
+                if canRecover && tier > floorTier
+                    && interWorkMS <= Self.tier1RecoverMS
+                    && projectedFullMS <= Self.tier1RecoverMS {
+                    fastStreak += 1
+                    if fastStreak >= Self.fastFramesToRecover {
+                        tier = max(floorTier, 0)
+                        fastStreak = 0
+                    }
+                } else {
+                    fastStreak = 0
+                }
+            }
+        default:
+            slowStreak = 0
+            if canRecover && tier > floorTier
+                && interWorkMS <= Self.tier2RecoverMS
+                && projectedFullMS <= Self.tier2RecoverMS {
+                fastStreak += 1
+                if fastStreak >= Self.fastFramesToRecover {
+                    tier = max(floorTier, 1)
+                    fastStreak = 0
+                    lastStepUpTime = now
+                }
+            } else {
+                fastStreak = 0
+            }
+        }
+    }
+
+    private mutating func stepUp(to next: Int, now: Double) {
+        let clamped = min(2, max(floorTier, next))
+        if clamped != tier {
+            interWorkMS = 0
+        }
+        tier = clamped
+        slowStreak = 0
+        fastStreak = 0
+        overloadStreak = 0
+        lastStepUpTime = now
+    }
+}

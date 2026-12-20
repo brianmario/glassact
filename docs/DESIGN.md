@@ -1155,7 +1155,55 @@ first negotiated codec whose encoder starts; START carries its id.
   3-slot page-aligned input ring across region dissolves and Rung 1 restarts at
   matching `(width, height)` (`GSCRegionEncoder.SharedSessionPool`, `< 0.2 ms`
   `start` on `encodeQueue`), evicting immediately on geometry change, after 60 s
-  idle, or on session end (`HostVideoEncoders.releaseIdleResources`).
+  idle, or on session end (`HostVideoEncoders.releaseIdleResources`), with
+  `StripWorkerPool` sized to P-cores (`hw.perflevel0.physicalcpu`) and scheduled
+  via `AtomicUsize` work-stealing.
+  - **Adaptive GPU effort & live overload step-down (`GSCAdaptiveEffortPolicy`,
+    `GSCRegionEncoder`, `HostEngine.stepDownOverloadedGSC4`):** `GSCRegionEncoder`
+    tracks encode latency across three effort tiers (`tier ∈ 0...2`) with zero
+    wire-format changes (`GSCC_VERSION = 1`):
+    - **Floor tier (`floorTier`):** base `MTLGPUFamilyApple7` GPUs
+      (`ggsc_is_base_apple7_gpu`: `!supportsFamily(Apple8)` and `≤ 4` P-cores,
+      i.e. 7/8-core GPU M1) seed directly at `tier = 2` on `≥ 1920×1080` regions
+      (`tier = 1` below `1080p`), avoiding cold-start Tier-0 latency spikes;
+      `Apple8+` and M1 Pro/Max/Ultra start at `tier = 0` (`floorTier = 0`),
+      bit-identical to unthrottled `GSC4`.
+    - **Tier pruning & `< 8 %` `4:4:4` partial-UI preservation:** `maxPendingFrames`
+      tightens `3 → 2 → 1` across Tiers `0 → 1 → 2` to prevent multi-frame GPU
+      queueing on slower GPUs, and `postMotionRefine` runs only while `tier < 2`.
+      Tier 1 (`GGSC_RATE_FLAG_EFFORT_FAST`) and Tier 2 (`EFFORT_FAST | EFFORT_FASTEST`)
+      skip key/inter Pin-Drop IBC (`28 MiB` hash-table sweeps) and prune
+      `16×16 → 4×8×8` splits via the zero-barrier `tg_mb16_split8_ui_proxy_32`
+      screen-edge proxy (with Tier 2 also switching to integer-pel MV search,
+      1-candidate fast RDOQ, and `DeblockOnly` postfiltering without deringing).
+      Small partial UI updates (`< 8 %` changed 64×64 superblocks) and Tier-1
+      refine passes preserve full `4:4:4` transform chroma for crisp text and
+      carets, whereas keyframes and `≥ 8 %` updates clamp transform residuals to
+      `{Zero, Sub420}` while keeping `B8_PALETTE`, `B8_CACHE`, and `Solid` in
+      full `4:4:4` (and keeping `high_churn_fast` strictly for genuine 5K
+      full-screen non-translational grain so partial photo slides still emit
+      `has_coarse` DC bases). In Tier `≥ 1`, `GSCRateController` also caps
+      `motionChurnScreens` inter-frame decay `dt` at `50 ms` whenever
+      `changedFrac ≥ 0.20` and engages `continuousMotionMinQ` (`22`/`24`) plus
+      `motionAimedBitrate` for `inContinuousMotion || changedFrac ≥ 0.30`, so
+      low-FPS sub-50%-screen video windows never decay back to `minQ = 8` bursts.
+    - **Escalation, recovery, & hitless live codec step-down:** `observeKey` /
+      `observeInter` step up after 3 consecutive `≥ 20 %`-changed frames above
+      `36 / 52 ms` (immediately at `≥ 90 / 120 ms`; keys at `≥ 180 ms` &
+      `0.150 ms/SB64` or `≥ 320 ms` & `0.190 ms/SB64`), recover one tier down
+      (`≥ floorTier`) only after `5 s` at the current tier and 8 consecutive
+      `≥ 20 %` frames whose projected full-frame cost clears the lower tier's
+      ceiling with `0.78×` headroom, and persist across dissolves in
+      `SharedSessionPool` (cleared on `releaseCachedResources()` and 60 s idle
+      eviction). If 4 consecutive `≥ 20 %` Tier-2 frames still take `≥ 85 ms`
+      with EWMA `≥ 85 ms`, `isComputeOverloaded` latches (`VideoRegionEncoder.isComputeOverloaded`),
+      `GSCRegionEncoder.stop()` tears down the session immediately instead of
+      pooling its `28+ MB` DPB, and — whenever `AV1` or `HEVC` is also negotiated —
+      `HostEngine.stepDownOverloadedGSC4` (`HostStats.videoCodecStepDowns`) sets
+      `gsc4UnavailableForCurrentGrid = true` (reset on `resize`) and swaps
+      `regionSlots[0]` hitlessly in place via a new `VIDEO_START` generation to
+      2-region spatial tandem (when `canFormTandem`) or hardware-assisted
+      `AV1` / `HEVC` without `VIDEO_STOP`, overlay dissolve, or tile repaint.
   `GSCRegionDecoder` (18 process-wide cached compute pipelines warmed in parallel
   at `.userInitiated` QoS at app launch via `ViewerVideoDecoders.prepareGSC4Metal`
   and on session connect) runs on all `Apple7+` Macs (M1+) and
