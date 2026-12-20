@@ -24,4 +24,21 @@ import Testing
         #expect(line.contains("records_applied=7") && line.contains("video_frames=120")
                 && line.contains("video_decoder_stalls=2") && line.contains("malformed=0"))
     }
+
+    @Test func firstIntervalAgainstZeroBaselinePreservesColdStartCounters() {
+        var first = ViewerStats()
+        first.bytesIn = 625_000 // 625 KB over 5 s = 1.0 Mbit/s
+        first.keyframesApplied = 1
+        first.videoFramesApplied = 90
+        first.videoDecodeFailures = 3
+        first.videoDecoderStalls = 1
+        first.videoSyncRequests = 1
+        let line = first.intervalFields(since: ViewerStats(), seconds: 5)
+        #expect(line.hasPrefix("rx_mbps=1.0 rx_bytes=625000"))
+        #expect(line.contains("keyframes=1"))
+        #expect(line.contains("video_frames=90"))
+        #expect(line.contains("video_decode_failures=3"))
+        #expect(line.contains("video_decoder_stalls=1"))
+        #expect(line.contains("video_sync_requests=1"))
+    }
 }

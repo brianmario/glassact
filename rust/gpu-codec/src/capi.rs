@@ -15,16 +15,20 @@ use crate::codec::{DecoderSession, GSCC_LEN, encode_gscc, parse_gscc};
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 use crate::metal::{MetalBuffer, MetalContext};
 #[cfg(any(target_os = "macos", target_os = "ios"))]
-use crate::metal_decoder::{MetalDecoderSession, warmup_decoder_pipelines};
+use crate::metal_decoder::{
+    MetalDecoderSession, decoder_pipelines_error, decoder_pipelines_ready, warmup_decoder_pipelines,
+};
 #[cfg(target_os = "macos")]
 use crate::metal_encoder::{
     MetalEncoderSession, encoder_pipelines_error, encoder_pipelines_ready, warmup_encoder_pipelines,
 };
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 use std::sync::atomic::{AtomicBool, Ordering};
 
 #[cfg(target_os = "macos")]
 static ENCODER_WARMUP_PANICKED: AtomicBool = AtomicBool::new(false);
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+static DECODER_WARMUP_PANICKED: AtomicBool = AtomicBool::new(false);
 
 #[inline]
 unsafe fn copy_cstr_truncating(src: &str, dst: *mut c_char, dst_cap: usize) -> usize {
@@ -318,6 +322,32 @@ pub unsafe extern "C" fn ggsc_metal_encoder_free(enc: *mut GGSCMetalEncoder) {
     }
 }
 
+/// Resets per-stream DPB, glyph-cache, rANS, and rate-flag state on `enc` in place without
+/// freeing or reallocating its unified-memory `MTLBuffer`s or worker threads (`INV-7`).
+///
+/// # Safety
+/// `enc` must be null or valid for exclusive access.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ggsc_metal_encoder_reset(
+    enc: *mut GGSCMetalEncoder,
+    initial_q: u8,
+    enable_patch_cache: c_int,
+) {
+    #[cfg(target_os = "macos")]
+    {
+        if !enc.is_null() {
+            // SAFETY: caller guarantees exclusive access.
+            let _ = catch_unwind(AssertUnwindSafe(|| unsafe {
+                (*enc).inner.reset(initial_q, enable_patch_cache != 0);
+            }));
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (enc, initial_q, enable_patch_cache);
+    }
+}
+
 /// Dynamically sets the active quantizer index (`1..=63`) for subsequent frames.
 ///
 /// # Safety
@@ -534,8 +564,13 @@ pub unsafe extern "C" fn ggsc_metal_encoder_score_tiles_64(
 pub unsafe extern "C" fn ggsc_metal_decoder_warmup(out_compile_s: *mut f64) -> c_int {
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     {
-        let Ok(Ok((_name, secs))) = catch_unwind(warmup_decoder_pipelines) else {
-            return 0;
+        let secs = match catch_unwind(warmup_decoder_pipelines) {
+            Ok(Ok((_name, secs))) => secs,
+            Ok(Err(_)) => return 0,
+            Err(_) => {
+                DECODER_WARMUP_PANICKED.store(true, Ordering::Release);
+                return 0;
+            }
         };
         if !out_compile_s.is_null() {
             // SAFETY: caller guarantees `out_compile_s` is writable.
@@ -548,6 +583,49 @@ pub unsafe extern "C" fn ggsc_metal_decoder_warmup(out_compile_s: *mut f64) -> c
     #[cfg(not(any(target_os = "macos", target_os = "ios")))]
     {
         let _ = out_compile_s;
+        0
+    }
+}
+
+/// Copies the cached UTF-8 Metal compiler / pipeline error from a failed
+/// `ggsc_metal_decoder_warmup` into `dst` (NUL-terminated when `dst_cap > 0`).
+/// Returns the full UTF-8 byte length (excluding NUL), or `0` if warmup succeeded or has not failed.
+///
+/// # Safety
+/// `dst` must be writable for `dst_cap` bytes when non-null and `dst_cap > 0`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ggsc_copy_metal_decoder_warmup_error(
+    dst: *mut c_char,
+    dst_cap: usize,
+) -> usize {
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    {
+        let msg = if let Some(err) = decoder_pipelines_error() {
+            err
+        } else if DECODER_WARMUP_PANICKED.load(Ordering::Acquire) {
+            "GSC4 Metal decoder warmup panicked"
+        } else {
+            return 0;
+        };
+        // SAFETY: forwards caller's `(dst, dst_cap)` contract.
+        unsafe { copy_cstr_truncating(msg, dst, dst_cap) }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    {
+        let _ = (dst, dst_cap);
+        0
+    }
+}
+
+/// Non-blocking check returning `1` once `ggsc_metal_decoder_warmup` has completed, else `0`.
+#[unsafe(no_mangle)]
+pub extern "C" fn ggsc_metal_decoder_is_ready() -> c_int {
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    {
+        c_int::from(decoder_pipelines_ready())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    {
         0
     }
 }
@@ -1304,6 +1382,52 @@ mod tests {
                     slice::from_raw_parts(mp, ml),
                     slice::from_raw_parts(out_p, out_l)
                 );
+
+                // Verify `ggsc_metal_decoder_is_ready`, error query, and bit-exact `ggsc_metal_encoder_reset`.
+                assert_eq!(ggsc_metal_decoder_is_ready(), 1);
+                assert_eq!(ggsc_copy_metal_decoder_warmup_error(ptr::null_mut(), 0), 0);
+
+                ggsc_metal_encoder_reset(menc, 24, 1);
+                // Even with `force_key = 0`, a reset encoder has an empty DPB and must emit a
+                // keyframe + clear prior `q = 60` / `rate_flags = 0x0F`, matching `key_pkt` byte-for-byte.
+                assert_eq!(
+                    ggsc_metal_encoder_encode_bgra(
+                        menc,
+                        bgra0.as_ptr(),
+                        bgra0.len(),
+                        w * 4,
+                        w as u32,
+                        h as u32,
+                        0,
+                        &mut ep,
+                        &mut el,
+                        &mut einfo,
+                    ),
+                    1
+                );
+                assert_eq!(einfo.is_key, 1);
+                assert_eq!(einfo.q_used, 24);
+                assert_eq!(slice::from_raw_parts(ep, el), key_pkt.as_slice());
+
+                ggsc_metal_encoder_set_q(menc, 30);
+                assert_eq!(
+                    ggsc_metal_encoder_encode_bgra(
+                        menc,
+                        bgra1.as_ptr(),
+                        bgra1.len(),
+                        w * 4,
+                        w as u32,
+                        h as u32,
+                        0,
+                        &mut ep,
+                        &mut el,
+                        &mut einfo,
+                    ),
+                    1
+                );
+                assert_eq!(einfo.is_key, 0);
+                assert_eq!(einfo.q_used, 30);
+                assert_eq!(slice::from_raw_parts(ep, el), inter_pkt.as_slice());
 
                 ggsc_decoder_free(mdec);
                 ggsc_metal_encoder_free(menc);

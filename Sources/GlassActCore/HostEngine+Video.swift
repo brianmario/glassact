@@ -423,6 +423,7 @@ extension HostEngine {
         regionFromColdStart = coldStart
         regionColdStartHeavyStreak = 0
         regionInitialSyncDrained = false
+        resetVideoFlightTracking()
         crispGate.reset()
         regionTileBox = (c0, r0, c1, r1)
         regionPixelRect = (x, y, w, h)
@@ -1755,6 +1756,7 @@ extension HostEngine {
         }
         regionActiveCount = 0
         regionInitialSyncDrained = false
+        resetVideoFlightTracking()
         if videoRecoveryRung == 1 { videoRecoveryRung = 0 }
         updateVideoRateBounds()
         lastDissolveUS = dissolveNowUS
@@ -1930,6 +1932,29 @@ extension HostEngine {
         let remainingFromInitialFlight = max(0, videoFlightTargetDrain - bytesDrained)
         let measuredDrainBps = Int(UInt64(bytesDrained) &* 1_000_000 / max(1, elapsedUS))
         guard measuredDrainBps < Self.videoDeliveryAbortMaxDrainBytesPerSecond else { return }
+        if transport.videoBacklogBytes == 0 {
+            // Every byte fit inside QUIC's congestion window (`0` unsent stream backlog).
+            // Never abort a `< 16 KB` residual flight on Rung 0 just to replace it with a
+            // `~15–20 KB` compact sync keyframe, and never mistake app-limited sparse
+            // `< 125 KB/s` steady UI streaming (or an uncongested `< 10 ms` LAN) for a
+            // stalled `< 1 Mbit/s` bottleneck.
+            if videoRecoveryRung == 0,
+               remainingFromInitialFlight < Self.videoDeliveryMinRung1RemainingBytes {
+                return
+            }
+            let offeredBps = Int(UInt64(totalOffered) &* 1_000_000 / max(1, elapsedUS))
+            if offeredBps < Self.videoDeliveryAbortMaxDrainBytesPerSecond,
+               bytesDrained * 2 >= totalOffered,
+               (videoSmoothedQueueUS ?? 0) < VideoRateController.queueHighUS {
+                return
+            }
+            if let rtt = transport.transportRTT,
+               rtt.minUS > 0,
+               rtt.minUS < 10_000,
+               rtt.smoothedUS < rtt.minUS &+ VideoRateController.queueLowUS {
+                return
+            }
+        }
         let nearlyDone = measuredDrainBps > 0
             && elapsedUS < budgetUS &* 2
             && UInt64(remainingFromInitialFlight) &* 1_000_000 <= UInt64(measuredDrainBps) &* Self.videoDeliveryFinishGraceUS
@@ -1955,6 +1980,10 @@ extension HostEngine {
         let box = regionTileBox
         let targetHz = highRefreshNegotiated ? 120 : 60
         let currentCodec = regionSlots[0].codec
+        for idx in 0..<regionActiveCount {
+            regionSlots[idx].encoder?.stop()
+            regionSlots[idx].encoder = nil
+        }
         var candidates = allowedVideoCodecs
         if currentCodec != 0,
            negotiatedVideoCodecs.contains(currentCodec),
@@ -1986,10 +2015,6 @@ extension HostEngine {
         videoRung1FramesSentAtEntry = stats.videoFramesSent
         regionInitialSyncDrained = false
 
-        for idx in 0..<regionActiveCount {
-            regionSlots[idx].encoder?.stop()
-            regionSlots[idx].encoder = nil
-        }
         regionActiveCount = 1
         regionSplitRow = box.r1 + 1
         videoRate.maxRateBytesPerSecond = VideoRateController.maxRate

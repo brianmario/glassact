@@ -210,6 +210,11 @@ struct SendGovernor {
     /// network cut (queue/loss) runs or the governor has encode headroom and
     /// either grows or stops deferring.
     private var encodeBound = false
+    /// Set when a packet-loss cut or external `clampToMeasuredDrain` lowers
+    /// `autoRate` below `initialAutoRate` without a standing delay queue;
+    /// cleared once a delay-queue cut runs, `autoRate` climbs back to
+    /// `initialAutoRate`, or the governor stops deferring.
+    private(set) var isRecoveringFromLossOrClamp = false
     /// True while host CPU / encode duty, rather than the link, is holding or
     /// shrinking `autoRate`: deferrals then reflect CPU headroom, not a full
     /// network path, so they must not mark `HostEngine.hostLimited`.
@@ -384,6 +389,7 @@ struct SendGovernor {
         // a deferral behind it, until a decision without.
         if !deferredSinceAdapt {
             limitedSinceUS = 0
+            isRecoveringFromLossOrClamp = false
         } else if limitedSinceUS == 0 {
             limitedSinceUS = max(lastAdaptUS, 1)
         }
@@ -398,6 +404,9 @@ struct SendGovernor {
                 slowStart = false
                 encodeBound = false
                 autoRate = max(Self.minAutoRate, autoRate / 2)
+                if autoRate < Self.initialAutoRate {
+                    isRecoveringFromLossOrClamp = true
+                }
                 deferredSinceAdapt = false
                 return
             }
@@ -441,6 +450,7 @@ struct SendGovernor {
                 lastDecreaseUS = nowUS
                 slowStart = false
                 encodeBound = false
+                isRecoveringFromLossOrClamp = false
                 severeCuts += 1
             }
         } else if queue > buildingUS {
@@ -465,6 +475,7 @@ struct SendGovernor {
                     autoRate = next
                     lastDecreaseUS = nowUS
                     encodeBound = false
+                    isRecoveringFromLossOrClamp = false
                     queueCuts += 1
                 } else if deliveredInLastSecond(nowUS: nowUS) * 2 >= autoRate {
                     // App-limited, but sending enough to fill the path.
@@ -475,6 +486,7 @@ struct SendGovernor {
                     autoRate = next
                     lastDecreaseUS = nowUS
                     encodeBound = false
+                    isRecoveringFromLossOrClamp = false
                     queueCuts += 1
                 } else {
                     // A queue we aren't feeding isn't ours to drain: under
@@ -496,6 +508,9 @@ struct SendGovernor {
             autoRate = Int(Double(autoRate) * factor)
             lastGrowthUS = nowUS
             encodeBound = false
+            if autoRate >= Self.initialAutoRate {
+                isRecoveringFromLossOrClamp = false
+            }
         }
         autoRate = max(Self.minAutoRate, min(cap, autoRate))
         deferredSinceAdapt = false
@@ -562,6 +577,7 @@ struct SendGovernor {
         autoRate = target
         slowStart = false
         encodeBound = false
+        isRecoveringFromLossOrClamp = target < Self.initialAutoRate
         lastDecreaseUS = nowUS
         tokens = min(tokens, max(2_048, Int(Double(autoRate) * Self.bucketSeconds)))
     }
@@ -606,6 +622,9 @@ struct SendGovernor {
             autoRate = floorTarget
             slowStart = false
             encodeBound = false
+            if autoRate >= Self.initialAutoRate {
+                isRecoveringFromLossOrClamp = false
+            }
             limitedSinceUS = 0
             lastDecreaseUS = 0
         } else if slowStart, autoRate >= target {
@@ -637,6 +656,9 @@ struct SendGovernor {
         autoRate = floorTarget
         slowStart = false
         encodeBound = false
+        if autoRate >= Self.initialAutoRate {
+            isRecoveringFromLossOrClamp = false
+        }
         limitedSinceUS = 0
         lastDecreaseUS = 0
         if lastRefillUS != 0, nowUS > lastRefillUS {

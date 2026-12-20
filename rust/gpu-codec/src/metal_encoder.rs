@@ -959,6 +959,32 @@ impl MetalEncoderSession {
         self.ctx.recommended_max_working_set_size()
     }
 
+    /// Resets all per-stream encoder state (DPB reference slots, glyph cache, rANS priors,
+    /// rate/refine flags, and frame counter) in place without reallocating GPU `MTLBuffer`s,
+    /// CPU scratch `Vec`s, or `StripWorkerPool` threads (`INV-7`, `< 10 µs`).
+    pub fn reset(&mut self, initial_q: u8, enable_patch_cache: bool) {
+        self.config = EncoderConfig {
+            q: initial_q.clamp(1, 63),
+            enable_patch_cache,
+            ..Default::default()
+        };
+        self.cache.reset();
+        self.cache_exact_ht
+            .zero_prefix(CACHE_HT_SIZE * size_of::<u64>());
+        self.cache_coarse_ht
+            .zero_prefix(CACHE_HT_SIZE * size_of::<u64>());
+        self.rans_enc.reset();
+        self.slot_buf_idx = [None; NUM_REFS];
+        self.ref_ids = [0; NUM_REFS];
+        self.ref_last_used = [0; NUM_REFS];
+        self.ref_hash_dirty = [true; DPB_POOL_FRAMES];
+        self.last_stream_slot = 1;
+        self.last_recon_buf_idx = 0;
+        self.last_sb_changed_count = 0;
+        self.arm_refine_pass = false;
+        self.frame_index = 0;
+    }
+
     /// Dynamically adjust quantizer index (`1..=63`) between frames for rate control.
     #[inline]
     pub fn set_q(&mut self, q: u8) {

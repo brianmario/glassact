@@ -176,6 +176,7 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         crashReporter.start()
         updater = AppUpdater { [weak self] text in self?.note(text) }
         updater.start()
+        ViewerVideoDecoders.prepareGSC4Metal()
         model.restore()
         model.configureTailnetPresence(identity: viewerIdentity)
         let isUpgrade = !model.host.isEmpty || !model.recents.isEmpty || !savedHosts.hosts.isEmpty

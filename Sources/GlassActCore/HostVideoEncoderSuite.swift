@@ -19,6 +19,7 @@ public struct HostVideoEncoderSuite: Sendable {
     public let videoEnabled: Bool
     private let make: @Sendable (_ codec: UInt8, _ callbackQueue: DispatchQueue) -> (any VideoRegionEncoder)?
     private let prepareHandler: @Sendable (@escaping @Sendable (_ ready: Bool, _ detail: String?) -> Void) -> Void
+    private let releaseIdleHandler: @Sendable () -> Void
 
     public init(
         preference: [UInt8],
@@ -26,6 +27,7 @@ public struct HostVideoEncoderSuite: Sendable {
         summary: String,
         videoEnabled: Bool = true,
         prepare: @escaping @Sendable (@escaping @Sendable (_ ready: Bool, _ detail: String?) -> Void) -> Void = { _ in },
+        releaseIdleResources: @escaping @Sendable () -> Void = {},
         make: @escaping @Sendable (_ codec: UInt8, _ callbackQueue: DispatchQueue) -> (any VideoRegionEncoder)?
     ) {
         self.preference = preference
@@ -33,7 +35,13 @@ public struct HostVideoEncoderSuite: Sendable {
         self.summary = summary
         self.videoEnabled = videoEnabled
         self.prepareHandler = prepare
+        self.releaseIdleHandler = releaseIdleResources
         self.make = make
+    }
+
+    /// Releases any pooled GPU encoder working-set buffers when a session disconnects.
+    public func releaseIdleResources() {
+        releaseIdleHandler()
     }
 
     /// Creates a region encoder for `codec` whose callbacks run on `callbackQueue`.

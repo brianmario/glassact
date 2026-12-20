@@ -18,9 +18,12 @@ public import GlassActWire
 ///   dedicated `.userInteractive` worker queue.
 /// - **Lifecycle & unified memory**: `prepare(done:)` warms the 41 Metal compute pipelines
 ///   asynchronously into `rust/gpu-codec`'s process-wide `SharedEncoderPipelines` cache (`start`
-///   also lazily compiles for tests and `glassact-bench`). `stop()` frees `GGSCMetalEncoder` and
-///   its 5K DPB `MTLBuffer`s (`~1.48 GB`) immediately on the worker queue; cached pipelines keep
-///   subsequent region starts under `0.2 ms`.
+///   also lazily compiles for tests and `glassact-bench`). Across region dissolves at matching
+///   `(width, height)`, `SharedSessionPool` retains and resets (`ggsc_metal_encoder_reset`) the
+///   warm `GGSCMetalEncoder` DPB (`~1.48 GB` at 5K), 3-slot page-aligned ring, and 7-thread
+///   `StripWorkerPool` so re-forming a region on `encodeQueue` takes `< 0.2 ms` with zero
+///   `MTLBuffer` or pthread churn, freeing immediately on geometry change, `releaseCachedResources()`
+///   at session end, or after `idleTrimAfter` (`60 s`) of inactivity.
 public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
     /// Per-frame telemetry emitted on `onWritten` (for `glassact-bench pace --codec gsc4 --timing`).
     public struct FrameStats: Sendable, Equatable {
@@ -272,13 +275,34 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
     /// Optional per-frame telemetry hook invoked on the encoder worker queue.
     public var onWritten: (@Sendable (FrameStats) -> Void)?
 
+    /// How long an idle pooled `GGSCMetalEncoder` + 3-slot ring stays warm across region dissolves
+    /// before automatic background release (matches `HybridRegionEncoder.Shared.idleTrimAfter`).
+    nonisolated(unsafe) public static var idleTrimAfter: TimeInterval = 60
+
+    /// Immediately frees any idle pooled `GGSCMetalEncoder` DPB and 3-slot page-aligned input ring
+    /// (called on session disconnect so an idle Host holds zero `GSC4` DPB memory between sessions).
+    public static func releaseCachedResources() {
+        sessionPool.trimNow()
+    }
+
+    /// Package test inspection: number of `start()` calls served by resetting a pooled GPU session.
+    package static var poolReuseCount: Int {
+        sessionPool.reuseCount
+    }
+
+    /// Package test inspection: true when an idle GPU encoder session is currently cached in the pool.
+    package static var hasPooledSession: Bool {
+        sessionPool.hasCachedSession
+    }
+
     private static let pageAlignment = 16_384
     private static let ringSlotCount = 3
     private static let maxChangeHistory = 8
     private static let preparation = Preparation()
+    private static let sessionPool = SharedSessionPool()
 
     private let callbackQueue: DispatchQueue
-    private let workerQueue = DispatchQueue(label: "glassact.gsc4.encode", qos: .userInteractive)
+    private var workerQueue: DispatchQueue { Self.sessionPool.workerQueue }
 
     // Confined to `callbackQueue`:
     private var colorMode: ColorMode = .sRGB8
@@ -330,9 +354,11 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
     deinit {
         freeChangeHistory()
         if let ctx = streamContext {
-            ctx.cancelled.store(true, ordering: .relaxed)
+            ctx.cancelled.store(true, ordering: .sequentiallyConsistent)
             streamContext = nil
-            workerQueue.async { ctx.close() }
+            if !ctx.tryImmediateReturnToPool() {
+                Self.sessionPool.workerQueue.async { ctx.returnToPoolOrClose() }
+            }
         }
     }
 
@@ -352,11 +378,11 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
         else { return false }
 
         let initialQ = UInt8(clamping: fixedQ ?? GSCRateController.referenceQ)
-        guard let rawEnc = ggsc_metal_encoder_new(
-            initialQ,
-            enablePatchCache ? 1 : 0,
-            UInt32(width),
-            UInt32(height)
+        guard let resources = Self.sessionPool.checkout(
+            width: width,
+            height: height,
+            initialQ: initialQ,
+            enablePatchCache: enablePatchCache
         ) else {
             return false
         }
@@ -367,16 +393,11 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
 
         token &+= 1
         let currentToken = token
-        guard let ctx = StreamContext(
-            encoder: rawEnc,
+        let ctx = StreamContext(
+            resources: resources,
             token: currentToken,
-            width: width,
-            height: height,
             enablePatchCache: enablePatchCache
-        ) else {
-            ggsc_metal_encoder_free(rawEnc)
-            return false
-        }
+        )
 
         self.width = width
         self.height = height
@@ -483,8 +504,11 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
 
         workerQueue.async { [weak self] in
             ctx.encoderLock.lock()
-            defer { ctx.encoderLock.unlock() }
-            if ctx.cancelled.load(ordering: .relaxed) || ctx.encoder == nil {
+            defer {
+                ctx.finishWorkItem()
+                ctx.encoderLock.unlock()
+            }
+            if ctx.cancelled.load(ordering: .sequentiallyConsistent) || ctx.encoder == nil {
                 ctx.releaseSlot(slotLease, valid: false)
                 return
             }
@@ -832,9 +856,11 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
         freeChangeHistory()
         guard let ctx = streamContext else { return }
         streamContext = nil
-        ctx.cancelled.store(true, ordering: .relaxed)
-        workerQueue.async {
-            ctx.close()
+        ctx.cancelled.store(true, ordering: .sequentiallyConsistent)
+        if !ctx.tryImmediateReturnToPool() {
+            workerQueue.async {
+                ctx.returnToPoolOrClose()
+            }
         }
     }
 
@@ -1103,7 +1129,148 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
         var error: String? { lock.withLock { failureError } }
     }
 
-    // MARK: - Per-Stream Encoder & 3-Slot Page-Aligned Ring Context
+    // MARK: - Pooled GPU Session & 3-Slot Page-Aligned Ring Context
+
+    private struct PooledResources: @unchecked Sendable {
+        let width: Int
+        let height: Int
+        let frameByteCount: Int
+        let slotByteCount: Int
+        let encoder: OpaquePointer
+        var slots: [StreamContext.RingSlot]
+    }
+
+    private final class SharedSessionPool: @unchecked Sendable {
+        let workerQueue = DispatchQueue(label: "glassact.gsc4.encode", qos: .userInteractive)
+        private let lock = NSLock()
+        private var cached: PooledResources?
+        private var generation: UInt64 = 0
+        private var checkoutEpoch: UInt64 = 0
+        private var reuses = 0
+
+        var reuseCount: Int { lock.withLock { reuses } }
+        var hasCachedSession: Bool { lock.withLock { cached != nil } }
+
+        static func destroy(_ res: PooledResources) {
+            for s in res.slots { free(s.ptr) }
+            ggsc_metal_encoder_free(res.encoder)
+        }
+
+        func checkout(
+            width: Int,
+            height: Int,
+            initialQ: UInt8,
+            enablePatchCache: Bool
+        ) -> PooledResources? {
+            let existing: PooledResources? = lock.withLock {
+                generation &+= 1
+                checkoutEpoch &+= 1
+                let prev = cached
+                cached = nil
+                return prev
+            }
+            if var hit = existing {
+                if hit.width == width && hit.height == height {
+                    for i in 0..<hit.slots.count {
+                        hit.slots[i].heldFrameID = 0
+                        hit.slots[i].inUse = false
+                    }
+                    ggsc_metal_encoder_reset(hit.encoder, initialQ, enablePatchCache ? 1 : 0)
+                    lock.withLock { reuses &+= 1 }
+                    return hit
+                }
+                // Free mismatched geometry immediately before allocating the new resolution so
+                // 8 GB Apple7 Macs never hold old + new DPBs simultaneously.
+                Self.destroy(hit)
+            }
+
+            let frameBytes = width * height * 4
+            let align = GSCRegionEncoder.pageAlignment
+            let alignedBytes = max(align, (frameBytes + align - 1) & ~(align - 1))
+            var allocated: [StreamContext.RingSlot] = []
+            allocated.reserveCapacity(GSCRegionEncoder.ringSlotCount)
+            for _ in 0..<GSCRegionEncoder.ringSlotCount {
+                var raw: UnsafeMutableRawPointer?
+                guard posix_memalign(&raw, align, alignedBytes) == 0, let valid = raw else {
+                    for s in allocated { free(s.ptr) }
+                    return nil
+                }
+                if alignedBytes > frameBytes {
+                    memset(valid.advanced(by: frameBytes), 0, alignedBytes - frameBytes)
+                }
+                allocated.append(StreamContext.RingSlot(ptr: valid, heldFrameID: 0, inUse: false))
+            }
+            guard let rawEnc = ggsc_metal_encoder_new(
+                initialQ,
+                enablePatchCache ? 1 : 0,
+                UInt32(width),
+                UInt32(height)
+            ) else {
+                for s in allocated { free(s.ptr) }
+                return nil
+            }
+            return PooledResources(
+                width: width,
+                height: height,
+                frameByteCount: frameBytes,
+                slotByteCount: alignedBytes,
+                encoder: rawEnc,
+                slots: allocated
+            )
+        }
+
+        func checkin(_ incoming: PooledResources) {
+            var res = incoming
+            for i in 0..<res.slots.count {
+                res.slots[i].heldFrameID = 0
+                res.slots[i].inUse = false
+            }
+            let (evicted, parkedGen): (PooledResources?, UInt64) = lock.withLock {
+                generation &+= 1
+                let old = cached
+                cached = res
+                return (old, generation)
+            }
+            if let evicted {
+                workerQueue.async { Self.destroy(evicted) }
+            }
+            let delay = max(0.05, GSCRegionEncoder.idleTrimAfter)
+            workerQueue.asyncAfter(deadline: .now() + delay) { [self] in
+                let stale: PooledResources? = lock.withLock {
+                    guard generation == parkedGen, let cur = cached else { return nil }
+                    cached = nil
+                    return cur
+                }
+                if let stale {
+                    Self.destroy(stale)
+                }
+            }
+        }
+
+        func trimNow() {
+            let (immediate, epochAtTrim): (PooledResources?, UInt64) = lock.withLock {
+                generation &+= 1
+                let cur = cached
+                cached = nil
+                return (cur, checkoutEpoch)
+            }
+            if let immediate {
+                workerQueue.async { Self.destroy(immediate) }
+            }
+            // Also sweep on `workerQueue` after any in-flight cancelled frame finishes its
+            // `returnToPoolOrClose()`, unless a newer region checked out in the meantime.
+            workerQueue.async { [self] in
+                let late: PooledResources? = lock.withLock {
+                    guard checkoutEpoch == epochAtTrim, let cur = cached else { return nil }
+                    cached = nil
+                    return cur
+                }
+                if let late {
+                    Self.destroy(late)
+                }
+            }
+        }
+    }
 
     private struct SlotLease: @unchecked Sendable {
         let index: Int
@@ -1134,41 +1301,29 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
 
         private let ringLock = NSLock()
         private var slots: [RingSlot]
+        private var pendingWorkCount = 0
         private var closed = false
 
-        init?(encoder: OpaquePointer, token: Int, width: Int, height: Int, enablePatchCache: Bool) {
-            let frameBytes = width * height * 4
-            let align = GSCRegionEncoder.pageAlignment
-            let alignedBytes = max(align, (frameBytes + align - 1) & ~(align - 1))
-            var allocated: [RingSlot] = []
-            allocated.reserveCapacity(GSCRegionEncoder.ringSlotCount)
-            for _ in 0..<GSCRegionEncoder.ringSlotCount {
-                var raw: UnsafeMutableRawPointer?
-                guard posix_memalign(&raw, align, alignedBytes) == 0, let valid = raw else {
-                    for s in allocated { free(s.ptr) }
-                    return nil
-                }
-                memset(valid, 0, alignedBytes)
-                allocated.append(RingSlot(ptr: valid, heldFrameID: 0, inUse: false))
-            }
-            self.encoder = encoder
+        init(resources: PooledResources, token: Int, enablePatchCache: Bool) {
+            self.encoder = resources.encoder
             self.token = token
-            self.width = width
-            self.height = height
-            self.frameByteCount = frameBytes
-            self.slotByteCount = alignedBytes
+            self.width = resources.width
+            self.height = resources.height
+            self.frameByteCount = resources.frameByteCount
+            self.slotByteCount = resources.slotByteCount
             self.enablePatchCache = enablePatchCache
-            self.slots = allocated
+            self.slots = resources.slots
         }
 
         deinit {
-            close()
+            returnToPoolOrClose(pool: false)
         }
 
         func acquireSlot() -> SlotLease {
             if let lease: SlotLease = ringLock.withLock({
                 for i in 0..<slots.count where !slots[i].inUse {
                     slots[i].inUse = true
+                    pendingWorkCount &+= 1
                     return SlotLease(
                         index: i,
                         ptr: slots[i].ptr,
@@ -1176,6 +1331,7 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
                         isOverflow: false
                     )
                 }
+                pendingWorkCount &+= 1
                 return nil
             }) {
                 return lease
@@ -1208,20 +1364,65 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
             }
         }
 
-        func close() {
+        func finishWorkItem() {
+            ringLock.withLock {
+                if pendingWorkCount > 0 {
+                    pendingWorkCount &-= 1
+                }
+            }
+        }
+
+        func tryImmediateReturnToPool() -> Bool {
+            guard encoderLock.try() else { return false }
+            defer { encoderLock.unlock() }
+            let extracted: PooledResources? = ringLock.withLock {
+                guard !closed, pendingWorkCount == 0, let e = encoder else { return nil }
+                closed = true
+                encoder = nil
+                let s = slots
+                slots.removeAll()
+                return PooledResources(
+                    width: width,
+                    height: height,
+                    frameByteCount: frameByteCount,
+                    slotByteCount: slotByteCount,
+                    encoder: e,
+                    slots: s
+                )
+            }
+            guard let extracted else { return false }
+            GSCRegionEncoder.sessionPool.checkin(extracted)
+            return true
+        }
+
+        func returnToPoolOrClose(pool: Bool = true) {
             encoderLock.lock()
             defer { encoderLock.unlock() }
-            let toFreeEnc: OpaquePointer? = ringLock.withLock {
+            let extracted: PooledResources? = ringLock.withLock {
                 guard !closed else { return nil }
                 closed = true
                 let e = encoder
                 encoder = nil
-                for s in slots { free(s.ptr) }
+                let s = slots
                 slots.removeAll()
-                return e
+                guard let e else {
+                    for slot in s { free(slot.ptr) }
+                    return nil
+                }
+                return PooledResources(
+                    width: width,
+                    height: height,
+                    frameByteCount: frameByteCount,
+                    slotByteCount: slotByteCount,
+                    encoder: e,
+                    slots: s
+                )
             }
-            if let e = toFreeEnc {
-                ggsc_metal_encoder_free(e)
+            guard let extracted else { return }
+            if pool {
+                GSCRegionEncoder.sessionPool.checkin(extracted)
+            } else {
+                SharedSessionPool.destroy(extracted)
             }
         }
     }

@@ -429,4 +429,75 @@ import GlassActTestSupport
         let lan = Harness(width: 256, height: 256, faults: lanFaults, video: true)
         #expect(lan.host.postDissolveLinkCeilingBytesPerSecond(nowUS: lan.now) == nil)
     }
+
+    /// On a `< 10 ms` LAN (`minRTT = 2.6 ms`) where `SendGovernor` was cut to `103 KB/s` (`0.8 Mbps`)
+    /// by packet-loss / drain-clamp recovery while outbound transport queues are empty (`0` video
+    /// backlog, `0` datagram backlog), fresh PING RTT is clean (`3 ms`), and `transportRTT.smoothedUS`
+    /// carries a decaying `40 ms` EWMA tail, self-throttled tile deferrals must NOT latch a
+    /// sub-Mbps `LinkEstimate` capacity or trigger false auto-scale resolution downscaling.
+    @Test func lanLossCutRecoveryWithStaleSmoothedRTTDoesNotLatchThinLinkOrAutoScale() {
+        final class LANProbeTransport: GlassActTransport, @unchecked Sendable {
+            var maxDatagramSize: Int { 1200 }
+            var pacesDatagrams: Bool { true }
+            var videoBacklogBytes = 0
+            var queuedDatagramBytes = 0
+            // 2.6 ms minRTT LAN, with a decaying 40 ms smoothed RTT tail (`37.4 ms >= 30 ms`).
+            var transportRTT: (smoothedUS: UInt64, minUS: UInt64)? = (40_000, 2_600)
+            var onControl: ((Data) -> Void)?
+            var onDatagram: ((Data) -> Void)?
+            var onVideo: ((Data) -> Void)?
+            var onState: ((TransportState) -> Void)?
+            func sendControl(_ data: Data) {}
+            func sendDatagram(_ data: Data) {}
+            func sendVideo(_ data: Data) {}
+        }
+
+        let transport = LANProbeTransport()
+        let host = HostEngine(width: 2894, height: 1626, transport: transport)
+        host.coldStartKeyframes = false
+        var scaleFired = 0
+        host.onScalePressureConstrained = { scaleFired += 1 }
+
+        var t: UInt64 = 100_000
+        host.start(nowUS: t)
+        let helloOK = ControlMessage.helloOK(
+            ver: WireVersion.current,
+            caps: WireCaps.deliveryReports,
+            geoMode: 0, geoWidth: 2894, geoHeight: 1626, geoScale: 2
+        ).encoded()
+        host.handleControl(Data(helloOK), nowUS: t + 2_600)
+
+        // Seed clean 2.6 ms PING/PONG baseline (`pingRTTMinUS = 2,600 µs < 10 ms`) and simulate
+        // `SendGovernor` recovering from a self-inflicted loss/clamp cut to ~103 KB/s (`0.8 Mbps`).
+        t = 1_100_000
+        host.tick(nowUS: t) // sends PING with t0 = 1_100_000
+        host.handleControl(Data(ControlMessage.pong(nonce: 1, tUS: t, recvTUS: t + 1_300).encoded()), nowUS: t + 2_600)
+        t += 10_000
+        host.governor.clampToMeasuredDrain(bytesPerSecond: 115_000, nowUS: t)
+        #expect(host.isLowRTTLANPath)
+        #expect(host.governor.isRecoveringFromLossOrClamp)
+
+        var rng = SplitMix64(seed: 9201)
+        var frame = TestFrame(width: 2894, height: 1626)
+        var viewerDelivered: UInt64 = 0
+
+        // Drive 8 seconds of self-throttled ~0.54 Mbps (`68 KB/s`) delivery with fresh 3 ms PINGs
+        // every second and 250 ms RECEIVED reports while `transportRTT.smoothedUS` lingers at 40 ms.
+        for step in 0..<32 {
+            t += 250_000
+            frame.fillRect(x: 0, y: 0, w: 512, h: 512, &rng)
+            frame.encode(host: host, dirtyRects: [DirtyRect(x: 0, y: 0, width: 512, height: 512)], nowUS: t)
+            viewerDelivered += 17_000 // 68 KB/s = 0.544 Mbps
+            host.handleControl(Data(ControlMessage.received(bytes: viewerDelivered, tUS: t).encoded()), nowUS: t)
+            if step % 4 == 3 {
+                host.tick(nowUS: t)
+                host.handleControl(Data(ControlMessage.pong(nonce: UInt64(step), tUS: t, recvTUS: t + 1_500).encoded()), nowUS: t + 3_000)
+            }
+        }
+
+        #expect(host.linkCapacityBytesPerSecond == 0,
+                "self-throttled LAN loss/clamp recovery must not latch sub-Mbps LinkEstimate capacity (got \(host.linkCapacityBytesPerSecond) B/s)")
+        #expect(scaleFired == 0,
+                "2.6 ms LAN with empty transport queues and clean PINGs must never false-downscale (fired \(scaleFired))")
+    }
 }

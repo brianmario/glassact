@@ -276,11 +276,26 @@ impl SharedDecoderPipelines {
     }
 }
 
+static SHARED_DECODER_PIPELINES: OnceLock<Result<Arc<SharedDecoderPipelines>, String>> =
+    OnceLock::new();
+
 fn shared_decoder_pipelines() -> Result<Arc<SharedDecoderPipelines>, String> {
-    static CACHE: OnceLock<Result<Arc<SharedDecoderPipelines>, String>> = OnceLock::new();
-    match CACHE.get_or_init(SharedDecoderPipelines::compile) {
+    match SHARED_DECODER_PIPELINES.get_or_init(SharedDecoderPipelines::compile) {
         Ok(arc) => Ok(Arc::clone(arc)),
         Err(e) => Err(e.clone()),
+    }
+}
+
+/// Returns `true` without blocking once the 18 Metal decoder compute pipelines are compiled.
+pub fn decoder_pipelines_ready() -> bool {
+    matches!(SHARED_DECODER_PIPELINES.get(), Some(Ok(_)))
+}
+
+/// Returns the cached Metal compiler / pipeline error string if decoder warmup failed.
+pub fn decoder_pipelines_error() -> Option<&'static str> {
+    match SHARED_DECODER_PIPELINES.get() {
+        Some(Err(err)) => Some(err.as_str()),
+        _ => None,
     }
 }
 

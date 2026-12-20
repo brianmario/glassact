@@ -30,6 +30,8 @@ public struct SessionMilestones: Sendable {
 }
 
 public struct ViewerStats: Sendable {
+    public init() {}
+
     public var cacheStores = 0
     public var cacheRefsApplied = 0
     public var cacheRefMisses = 0

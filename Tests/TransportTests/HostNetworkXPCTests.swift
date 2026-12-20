@@ -295,6 +295,64 @@ struct HostNetworkXPCUnitTests {
         #expect(decodedReply.response.status == .approved)
         #expect(decodedReply.approvedFingerprint == "deadbeef")
     }
+
+    @Test("XPCHostTransport clears local videoInFlightBytes and videoBacklogBytes synchronously on abortVideoStream and revokeMedia")
+    func xpcTransportSynchronouslyClearsVideoFlightOnAbortAndRevoke() {
+        let listener = xpc_connection_create(nil, nil)
+        xpc_connection_set_event_handler(listener) { event in
+            if xpc_get_type(event) == XPC_TYPE_CONNECTION {
+                xpc_connection_set_event_handler(event) { _ in }
+                xpc_connection_resume(event)
+            }
+        }
+        xpc_connection_resume(listener)
+        defer { xpc_connection_cancel(listener) }
+
+        let endpoint = xpc_endpoint_create(listener)
+        let client = xpc_connection_create_from_endpoint(endpoint)
+        xpc_connection_set_event_handler(client) { _ in }
+        xpc_connection_resume(client)
+        defer { xpc_connection_cancel(client) }
+
+        let transport = XPCHostTransport(
+            sessionID: 1,
+            connection: client,
+            peerCertificate: nil,
+            remoteAddress: "127.0.0.1",
+            maxDatagramSize: 1200
+        )
+
+        transport.sendVideo(Data(repeating: 0xAA, count: 65_536))
+        #expect(transport.videoBacklogBytes == 65_536)
+        #expect(transport.videoInFlightBytes == 65_536)
+
+        // Aborting the video stream must clear local backlog/in-flight immediately so an
+        // immediate Rung 1 replacement frame never inherits the aborted stream's byte count.
+        transport.abortVideoStream()
+        #expect(transport.videoBacklogBytes == 0)
+        #expect(transport.videoInFlightBytes == 0)
+
+        // Stale older stats arriving late over XPC must never move monotonic drained/acked backwards.
+        transport.applyStats(HostXPCWire.TransportStats(
+            videoDrainedBytes: 12_000,
+            videoAckedBytes: 12_000,
+            dgramDrainedBytes: 0,
+            maxDatagramSize: 1200,
+            canAbortVideo: true,
+            hasRTT: true,
+            rttSmoothedUS: 3_000,
+            rttMinUS: 2_500
+        ))
+        #expect(transport.videoBacklogBytes == 0)
+        #expect(transport.videoInFlightBytes == 0)
+
+        // Enqueue a fresh replacement sync frame (16 KB), then verify `revokeMedia()` clears it too.
+        transport.sendVideo(Data(repeating: 0xBB, count: 16_384))
+        #expect(transport.videoInFlightBytes == 16_384)
+        transport.revokeMedia()
+        #expect(transport.videoBacklogBytes == 0)
+        #expect(transport.videoInFlightBytes == 0)
+    }
 }
 
 /// Real Mach XPC (`xpc_endpoint_t`) + real loopback QUIC tests for the

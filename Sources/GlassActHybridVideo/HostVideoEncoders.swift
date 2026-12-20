@@ -245,6 +245,11 @@ public extension HostVideoEncoderSuite {
                     }
                 }
             },
+            releaseIdleResources: {
+                if resolvedGSC4 == .glassAct {
+                    GSCRegionEncoder.releaseCachedResources()
+                }
+            },
             make: { codec, queue in
                 HostVideoEncoders(
                     choice: resolvedAV1,

@@ -340,4 +340,143 @@ import GlassActTestSupport
         #expect(gov.bucketCapacity(.auto) < SendGovernor.minBucket)
         #expect(gov.bucketCapacity(.auto) >= gov.admissionEstimate)
     }
+
+    @Test func sparseAppLimitedStreamingAndDissolveReformDoNotFalseTripRung1() {
+        ///Controllable transport exposing `tracksVideoInFlight = true`, `canAbortVideoStream = true`,
+        /// `videoBacklogBytes = 0`, controllable `videoInFlightBytes`, and a `2.6 ms` LAN `transportRTT`.
+        final class LANFlightTransport: GlassActTransport, @unchecked Sendable {
+            var maxDatagramSize: Int { 1200 }
+            var videoBacklogBytes = 0
+            var videoInFlightBytes = 0
+            var tracksVideoInFlight: Bool { true }
+            var canAbortVideoStream: Bool { true }
+            var transportRTT: (smoothedUS: UInt64, minUS: UInt64)? = (3_200, 2_600)
+            var aborts = 0
+            var onControl: ((Data) -> Void)?
+            var onDatagram: ((Data) -> Void)?
+            var onVideo: ((Data) -> Void)?
+            var onState: ((TransportState) -> Void)?
+            func sendControl(_ data: Data) {}
+            func sendDatagram(_ data: Data) {}
+            func sendVideo(_ data: Data) {
+                videoInFlightBytes += data.count
+            }
+            func abortVideoStream() {
+                aborts += 1
+                videoInFlightBytes = 0
+                videoBacklogBytes = 0
+            }
+        }
+
+        /// Deferred async encoder so we can tick `2–4 ms` after `formRegion` before Frame 0 delivers.
+        final class DeferredEncoder: VideoRegionEncoder {
+            let codecID: UInt8 = VideoCodec.gsc4
+            var deferDelivery = false
+            private var onFrame: (([UInt8], Bool, [UInt8]?) -> Void)?
+            private var pending: [(bytes: Int, sync: Bool)] = []
+
+            func start(width: Int, height: Int,
+                       onFrame: @escaping ([UInt8], Bool, [UInt8]?) -> Void) -> Bool {
+                self.onFrame = onFrame
+                self.pending.removeAll()
+                return true
+            }
+
+            func encode(bgra: UnsafeRawBufferPointer, forceSync: Bool, timeUS: UInt64) {
+                let size = forceSync ? 45_000 : 400 // ~80 Kbps at 25 fps
+                if deferDelivery {
+                    pending.append((size, forceSync))
+                } else {
+                    deliver(bytes: size, sync: forceSync)
+                }
+            }
+
+            func flushOne() {
+                guard !pending.isEmpty else { return }
+                let next = pending.removeFirst()
+                deliver(bytes: next.bytes, sync: next.sync)
+            }
+
+            private func deliver(bytes: Int, sync: Bool) {
+                let cfg: [UInt8]? = sync ? [0x47, 0x53, 0x43, 0x34, 1, 8, 1, 0] : nil
+                onFrame?([UInt8](repeating: 0x42, count: bytes), sync, cfg)
+            }
+
+            func stop() {
+                onFrame = nil
+                pending.removeAll()
+            }
+        }
+
+        let transport = LANFlightTransport()
+        let encoder = DeferredEncoder()
+        let host = HostEngine(
+            width: 384,
+            height: 384,
+            transport: transport,
+            videoEncoderFactory: { $0 == VideoCodec.gsc4 ? encoder : nil },
+            videoCodecPreference: [VideoCodec.gsc4]
+        )
+        host.crispLANMotionGating = false
+        var now: UInt64 = 100_000
+        host.start(nowUS: now)
+        let helloOK = ControlMessage.helloOK(
+            ver: WireVersion.current,
+            caps: WireCaps.videoGSC4 | WireCaps.videoHEVC,
+            geoMode: 0, geoWidth: 384, geoHeight: 384, geoScale: 1
+        ).encoded()
+        host.handleControl(Data(helloOK), nowUS: now)
+
+        // 1. Form initial GSC4 region on a 2.6 ms LAN; Frame 0 (45 KB) drains in 3 ms, followed by
+        //    sparse 25 fps `400 B` UI inter frames (`10 KB/s = 80 Kbps < 125 KB/s`) where 1 packet
+        //    (`400 B`) lingers in flight across > 1.6 s with `videoBacklogBytes == 0`.
+        var frame = TestFrame(width: 384, height: 384)
+        Self.paintPhotoRect(&frame, x: 0, y: 0, w: 384, h: 384, phase: 1)
+        frame.encode(host: host, dirtyRects: nil, nowUS: now)
+        #expect(host.activeVideoRegionCount == 1)
+        now += 3_000
+        transport.videoInFlightBytes = 0 // Frame 0 ACKed in 3 ms on LAN
+        host.tick(nowUS: now)
+
+        let tile0 = DirtyRect(x: 0, y: 0, width: 64, height: 64)
+        for step in 0..<45 { // 1.8 s at 25 fps (40 ms/frame, 400 B/frame = 10 KB/s)
+            now += 40_000
+            Self.paintPhotoRect(&frame, x: 0, y: 0, w: 64, h: 64, phase: step + 2)
+            frame.encode(host: host, dirtyRects: [tile0], nowUS: now)
+            // Keep 800 B unacked (`videoBacklogBytes == 0`) so flight never hits exact 0.
+            transport.videoInFlightBytes = 800
+            host.tick(nowUS: now)
+        }
+        #expect(host.stats.videoRung1Recoveries == 0,
+                "sparse 80 Kbps app-limited UI streaming on a 2.6 ms LAN must never trip Rung 1")
+        #expect(transport.aborts == 0)
+
+        // 2. Dissolve region (`VIDEO_STOP` leaves 200 B in flight across 3.0 s of idle screen),
+        //    then re-form a new region with async Frame 0 still encoding on GPU: ticking `3 ms`
+        //    into the new region must NOT inherit stale `videoFlightStartUS` and trip Rung 1!
+        host.dissolveRegion(nowUS: now)
+        #expect(host.activeVideoRegionCount == 0)
+        transport.videoInFlightBytes = 200 // unacked VIDEO_STOP / residual bytes
+        for step in 1...3 {
+            now += 1_000_000
+            frame.encode(host: host, dirtyRects: [], nowUS: now + UInt64(step))
+        }
+
+        encoder.deferDelivery = true
+        let fullBox = DirtyRect(x: 0, y: 0, width: 384, height: 384)
+        now += 16_667
+        Self.paintPhotoRect(&frame, x: 0, y: 0, w: 384, h: 384, phase: 99)
+        frame.encode(host: host, dirtyRects: [fullBox], nowUS: now)
+        #expect(host.activeVideoRegionCount == 1)
+
+        // Tick 3 ms after `formRegion` BEFORE Frame 0 finishes encoding on `workerQueue`!
+        now += 3_000
+        host.tick(nowUS: now)
+        #expect(host.stats.videoRung1Recoveries == 0,
+                "ticking 3 ms after formRegion must not trip Rung 1 from prior VIDEO_STOP flight timestamp")
+        #expect(transport.aborts == 0)
+
+        encoder.flushOne()
+        #expect(host.stats.videoRung1Recoveries == 0)
+    }
 }

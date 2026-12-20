@@ -57,6 +57,7 @@ GGSCMetalEncoder *ggsc_metal_encoder_new(
 #define GGSC_RATE_FLAG_HIGH_CHURN_FAST   (1u << 4)
 
 void ggsc_metal_encoder_free(GGSCMetalEncoder *enc);
+void ggsc_metal_encoder_reset(GGSCMetalEncoder *enc, uint8_t initial_q, int enable_patch_cache);
 void ggsc_metal_encoder_set_q(GGSCMetalEncoder *enc, uint8_t q);
 void ggsc_metal_encoder_set_refine_pass(GGSCMetalEncoder *enc, int enable);
 void ggsc_metal_encoder_set_rate_flags(GGSCMetalEncoder *enc, uint32_t flags);
@@ -83,6 +84,8 @@ int ggsc_metal_encoder_score_tiles_64(
 );
 
 int ggsc_metal_decoder_warmup(double *out_compile_s);
+size_t ggsc_copy_metal_decoder_warmup_error(char *dst, size_t dst_cap);
+int ggsc_metal_decoder_is_ready(void);
 GGSCDecoder *ggsc_decoder_new(
     const uint8_t *cfg,
     size_t cfg_len,

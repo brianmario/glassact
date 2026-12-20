@@ -86,8 +86,24 @@ public final class XPCHostTransport: HostSessionTransport, @unchecked Sendable {
         canAbortVideoAtomic.load(ordering: .relaxed)
     }
 
+    /// Must be called while holding `state` so concurrent `applyStats` (`xpcQueue`) and
+    /// `abortVideoStream` / `revokeMedia` (`encodeQueue`) advance monotonic byte counters
+    /// without losing a larger value, while hot-path readers remain lock-free `.relaxed` loads.
+    private static func raiseAtomicMaxLocked(_ target: Int, in atomic: Atomic<Int>) {
+        if target > atomic.load(ordering: .relaxed) {
+            atomic.store(target, ordering: .relaxed)
+        }
+    }
+
     public func abortVideoStream() {
-        guard !state.withLock({ $0.closed || $0.mediaRevoked }) else { return }
+        let canAbort = state.withLock { s -> Bool in
+            guard !s.closed, !s.mediaRevoked else { return false }
+            let enqueued = videoEnqueuedBytes.load(ordering: .relaxed)
+            Self.raiseAtomicMaxLocked(enqueued, in: videoDrainedBytes)
+            Self.raiseAtomicMaxLocked(enqueued, in: videoAckedBytes)
+            return true
+        }
+        guard canAbort else { return }
         let msg = HostXPCWire.makeMessage(.abortVideo)
         xpc_dictionary_set_uint64(msg, "sid", sessionID)
         xpc_connection_send_message(connection, msg)
@@ -228,6 +244,9 @@ public final class XPCHostTransport: HostSessionTransport, @unchecked Sendable {
         let shouldSend = state.withLock { s -> Bool in
             guard !s.mediaRevoked else { return false }
             s.mediaRevoked = true
+            let enqueued = videoEnqueuedBytes.load(ordering: .relaxed)
+            Self.raiseAtomicMaxLocked(enqueued, in: videoDrainedBytes)
+            Self.raiseAtomicMaxLocked(enqueued, in: videoAckedBytes)
             return !s.closed
         }
         guard shouldSend else { return }
@@ -284,19 +303,13 @@ public final class XPCHostTransport: HostSessionTransport, @unchecked Sendable {
             maxDatagramAtomic.store(stats.maxDatagramSize, ordering: .relaxed)
         }
         let vDrained = Int(min(UInt64(Int.max), stats.videoDrainedBytes))
-        if vDrained > videoDrainedBytes.load(ordering: .relaxed) {
-            videoDrainedBytes.store(vDrained, ordering: .relaxed)
-        }
         let vAcked = Int(min(UInt64(Int.max), stats.videoAckedBytes))
-        if vAcked > videoAckedBytes.load(ordering: .relaxed) {
-            videoAckedBytes.store(vAcked, ordering: .relaxed)
-        }
         canAbortVideoAtomic.store(stats.canAbortVideo, ordering: .relaxed)
         let dDrained = Int(min(UInt64(Int.max), stats.dgramDrainedBytes))
-        if dDrained > dgramDrainedBytes.load(ordering: .relaxed) {
-            dgramDrainedBytes.store(dDrained, ordering: .relaxed)
-        }
         state.withLock { s in
+            Self.raiseAtomicMaxLocked(vDrained, in: videoDrainedBytes)
+            Self.raiseAtomicMaxLocked(vAcked, in: videoAckedBytes)
+            Self.raiseAtomicMaxLocked(dDrained, in: dgramDrainedBytes)
             s.transportRTT = stats.hasRTT ? (stats.rttSmoothedUS, stats.rttMinUS) : nil
         }
     }

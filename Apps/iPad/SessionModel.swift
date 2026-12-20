@@ -245,6 +245,7 @@ final class SessionModel {
                            text: "Macs will refuse it. Restart Glass Act and try again.")
         }
         nearby.start()
+        ViewerVideoDecoders.prepareGSC4Metal()
         tailnetPresence = TailnetPresenceMonitor(probe: EndpointProber.live(identity: identity))
         startTailnetPresence()
         startMetricKitDiagnostics()
