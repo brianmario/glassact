@@ -167,6 +167,21 @@ pub extern "C" fn ggsc_has_capable_gpu() -> c_int {
     }
 }
 
+/// Returns `1` on base `Apple7` GPUs (7/8-core M1 / A14 with `<= 4` P-cores), `0` otherwise.
+#[unsafe(no_mangle)]
+pub extern "C" fn ggsc_is_base_apple7_gpu() -> c_int {
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    {
+        catch_unwind(MetalContext::is_base_apple7_gpu)
+            .map(c_int::from)
+            .unwrap_or(0)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    {
+        0
+    }
+}
+
 /// Returns `MTLDevice.recommendedMaxWorkingSetSize` in bytes on the default Apple7+ GPU, or `0`.
 #[unsafe(no_mangle)]
 pub extern "C" fn ggsc_metal_recommended_max_working_set_size() -> u64 {

@@ -38,6 +38,7 @@ size_t ggsc_encode_config(int enable_patch_cache, uint8_t *out_cfg, size_t out_c
 int ggsc_validate_config(const uint8_t *cfg, size_t cfg_len, int *out_patch_cache);
 
 int ggsc_has_capable_gpu(void);
+int ggsc_is_base_apple7_gpu(void);
 uint64_t ggsc_metal_recommended_max_working_set_size(void);
 size_t ggsc_copy_gpu_device_name(char *dst, size_t dst_cap);
 
@@ -55,6 +56,8 @@ GGSCMetalEncoder *ggsc_metal_encoder_new(
 #define GGSC_RATE_FLAG_CLAMP_CHROMA_LF   (1u << 2)
 #define GGSC_RATE_FLAG_COMPACT_SYNC      (1u << 3)
 #define GGSC_RATE_FLAG_HIGH_CHURN_FAST   (1u << 4)
+#define GGSC_RATE_FLAG_EFFORT_FAST       (1u << 5)
+#define GGSC_RATE_FLAG_EFFORT_FASTEST    (1u << 6)
 
 void ggsc_metal_encoder_free(GGSCMetalEncoder *enc);
 void ggsc_metal_encoder_reset(GGSCMetalEncoder *enc, uint8_t initial_q, int enable_patch_cache);

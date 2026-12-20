@@ -673,6 +673,124 @@ extension HostEngine {
         submitInitialFrames()
     }
 
+    /// Hitlessly steps a live single-region `GSC4` stream down to 2-region spatial tandem (when
+    /// eligible) or the next negotiated codec (`AV1` or hardware `HEVC`) once
+    /// `VideoRegionEncoder.isComputeOverloaded` latches after sustained Tier-2 GPU overload (§4.6).
+    ///
+    /// Mirrors `upgradeRegionCodec`: starts the replacement encoder(s) in place under a new
+    /// generation (`VIDEO_START` + sync frame over the existing overlay, zero `VIDEO_STOP` and
+    /// zero lossless tile repaint), and sets `gsc4UnavailableForCurrentGrid = true` so subsequent
+    /// regions on this grid form directly on the faster codec.
+    func stepDownOverloadedGSC4(nowUS: UInt64) {
+        guard regionActive,
+              regionActiveCount == 1,
+              regionSlots[0].active,
+              regionSlots[0].codec == VideoCodec.gsc4,
+              regionSlots[0].encoder?.isComputeOverloaded == true,
+              !gsc4UnavailableForCurrentGrid,
+              !contentPaused,
+              let factory = videoEncoderFactory else { return }
+        guard negotiatedVideoCodecs.contains(where: { $0 != VideoCodec.gsc4 }) else { return }
+
+        let r = regionPixelRect
+        let box = regionTileBox
+        let ts = TileGrid.tileSize
+        let targetHz = highRefreshNegotiated ? 120 : 60
+
+        gsc4UnavailableForCurrentGrid = true
+
+        if canFormTandem(w: r.w, h: r.h, r0: box.r0, r1: box.r1),
+           let av1Enc = factory(VideoCodec.av1),
+           let hevcEnc = factory(VideoCodec.hevc) {
+            let splitRow = box.r0 + (box.r1 - box.r0 + 1) / 2
+            let h0 = (splitRow - box.r0) * ts
+            let h1 = r.h - h0
+            if h0 >= ts, h1 >= ts, h0 & 1 == 0, h1 & 1 == 0 {
+                let gen0 = regionGeneration &+ 1
+                let gen1 = gen0 &+ 1
+                hevcEnc.setColorMode(colorMode)
+                hevcEnc.setTargetFrameRate(targetHz)
+                av1Enc.setColorMode(colorMode)
+                av1Enc.setTargetFrameRate(targetHz)
+                let ok0 = hevcEnc.start(width: r.w, height: h0, onFrame: { [weak self] data, sync, config in
+                    self?.videoEncoderDelivered(slotIndex: 0, generation: gen0, data: data, sync: sync, config: config)
+                })
+                let ok1 = ok0 && av1Enc.start(width: r.w, height: h1, onFrame: { [weak self] data, sync, config in
+                    self?.videoEncoderDelivered(slotIndex: 1, generation: gen1, data: data, sync: sync, config: config)
+                })
+                if ok0 && ok1 {
+                    let sbCols = (r.w + 63) / 64
+                    let sbRows = (r.h + 63) / 64
+                    regionSlots[0].encoder?.stop()
+                    if regionSlots[0].startSent { regionSlots[0].shownGeneration = regionSlots[0].generation }
+                    regionGeneration = gen1
+                    regionActiveCount = 2
+                    regionSplitRow = splitRow
+                    videoRate.maxRateBytesPerSecond = 2 * VideoRateController.maxRate
+
+                    regionSlots[0].active = true
+                    regionSlots[0].generation = gen0
+                    regionSlots[0].tileBox = (box.c0, box.r0, box.c1, splitRow - 1)
+                    regionSlots[0].pixelRect = (r.x, r.y, r.w, h0)
+                    regionSlots[0].pixelByteOffset = 0
+                    regionSlots[0].changedOffset = 0
+                    regionSlots[0].changedCount = (splitRow - box.r0) * sbCols
+
+                    regionSlots[1].active = true
+                    regionSlots[1].generation = gen1
+                    regionSlots[1].tileBox = (box.c0, splitRow, box.c1, box.r1)
+                    regionSlots[1].pixelRect = (r.x, r.y + h0, r.w, h1)
+                    regionSlots[1].pixelByteOffset = h0 * r.w * 4
+                    regionSlots[1].changedOffset = (splitRow - box.r0) * sbCols
+                    regionSlots[1].changedCount = (sbRows - (splitRow - box.r0)) * sbCols
+                    regionSlots[1].shownGeneration = nil
+
+                    if let map = regionChanged {
+                        map.baseAddress!.initialize(repeating: 0, count: sbCols * sbRows)
+                    }
+                    beginRegionStream(slotIndex: 0, encoder: hevcEnc, codec: VideoCodec.hevc, nowUS: nowUS)
+                    beginRegionStream(slotIndex: 1, encoder: av1Enc, codec: VideoCodec.av1, nowUS: nowUS)
+                    updateVideoRateBounds()
+                    stats.videoCodecStepDowns += 1
+                    onVideoCodecChanged?(activeVideoCodec)
+                    traceDrag("region step-down gsc4 to tandem tick=\(videoTickCounter) bytesOut=\(stats.bytesOut)")
+                    submitInitialFrames()
+                    return
+                }
+                if ok0 { hevcEnc.stop() }
+            }
+        }
+
+        let generation = regionGeneration &+ 1
+        var started: (encoder: any VideoRegionEncoder, codec: UInt8)?
+        for codec in allowedVideoCodecs where codec != VideoCodec.gsc4 {
+            guard let encoder = factory(codec) else { continue }
+            encoder.setColorMode(colorMode)
+            encoder.setTargetFrameRate(targetHz)
+            if encoder.start(width: r.w, height: r.h, onFrame: { [weak self] data, sync, config in
+                self?.videoEncoderDelivered(slotIndex: 0, generation: generation, data: data, sync: sync, config: config)
+            }) {
+                started = (encoder, codec)
+                break
+            }
+        }
+        guard let next = started else {
+            gsc4UnavailableForCurrentGrid = false
+            return
+        }
+
+        regionSlots[0].encoder?.stop()
+        if regionSlots[0].startSent { regionSlots[0].shownGeneration = regionSlots[0].generation }
+        regionGeneration = generation
+        regionSlots[0].generation = generation
+        beginRegionStream(slotIndex: 0, encoder: next.encoder, codec: next.codec, nowUS: nowUS)
+        updateVideoRateBounds()
+        stats.videoCodecStepDowns += 1
+        onVideoCodecChanged?(next.codec)
+        traceDrag("region codec step-down tick=\(videoTickCounter) codec=\(next.codec) bytesOut=\(stats.bytesOut)")
+        submitInitialFrames()
+    }
+
     func serviceRegion(frame: UnsafeRawBufferPointer, bytesPerRow: Int,
                        dirtyRects: [DirtyRect]?, nowUS: UInt64) {
         var mayTouch = true
@@ -760,8 +878,9 @@ extension HostEngine {
             } else if regionSlots[s].refreshQuietSinceUS == 0 {
                 regionSlots[s].refreshQuietSinceUS = nowUS
             }
+            let initialSync = !regionSlots[s].changesKnown && regionSlots[s].framesPending == 0
             let refresh = refreshDue(slotIndex: s, nowUS: nowUS, regionArea: area)
-            let forced = refresh || syncRequestDue(slotIndex: s)
+            let forced = initialSync || refresh || syncRequestDue(slotIndex: s)
             let hasMotion = slotChanged > 0 || (ultraThin && regionSlots[s].unsubmittedChanges)
             let refine = !hasMotion && !forced && settleRefineDue(slotIndex: s, nowUS: nowUS)
             let want = hasMotion || forced || refine
@@ -1520,6 +1639,11 @@ extension HostEngine {
         if stats.videoFramesSent == 1, let onFirstVideoFrame {
             let now = clock?() ?? lastEncodeNowUS
             onFirstVideoFrame(data.count, sync, now > firstVideoSubmitUS ? now - firstVideoSubmitUS : 0)
+        }
+        if s == 0,
+           regionSlots[0].codec == VideoCodec.gsc4,
+           regionSlots[0].encoder?.isComputeOverloaded == true {
+            stepDownOverloadedGSC4(nowUS: max(lastEncodeNowUS, latestEngineNowUS))
         }
     }
 

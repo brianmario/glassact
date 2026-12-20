@@ -1,0 +1,754 @@
+import Foundation
+import GlassActCodec
+@testable import GlassActCore
+@testable import GlassActGSCDecode
+import GlassActGSCC
+@testable import GlassActGSCVideo
+import GlassActSync
+import GlassActTestSupport
+import GlassActTransport
+import GlassActWire
+import Testing
+
+@Suite struct GSCAdaptiveEffortPolicyTests {
+    @Test func fastGPUStaysAtTierZeroWithThreePendingAndPostMotionRefine() {
+        var policy = GSCAdaptiveEffortPolicy(isBaseApple7: false, pixels: 5120 * 2880)
+        #expect(policy.floorTier == 0)
+        #expect(policy.tier == 0)
+        #expect(policy.maxPendingFrames == 3)
+        #expect(policy.allowsPostMotionRefine)
+        #expect(!policy.isComputeOverloaded)
+
+        // M4 Pro 5K dense photographic & film-grain keyframes (171.5 ms..430 ms across 3,600 64×64 SBs)
+        // and isolated 62 ms 100%-screen discrete page flips stay in Tier 0 permanently.
+        policy.observeKey(milliseconds: 430.0, superblocks64: 3600, now: 0)
+        #expect(policy.tier == 0)
+        #expect(policy.maxPendingFrames == 3)
+        #expect(policy.rateFlags(isKey: true, hasChangedMap: true, changedShare: 1.0) == 0)
+
+        for step in 1...40 {
+            let ms = step == 10 ? 62.0 : 14.3
+            policy.observeInter(
+                milliseconds: ms,
+                codedShare: step == 10 ? 1.0 : 0.66,
+                encodedAtTier: 0,
+                now: Double(step) * 0.017
+            )
+            #expect(policy.tier == 0)
+            #expect(policy.maxPendingFrames == 3)
+            #expect(policy.allowsPostMotionRefine)
+            #expect(!policy.isComputeOverloaded)
+            #expect(policy.rateFlags(isKey: false, hasChangedMap: true, changedShare: 0.66) == 0)
+        }
+    }
+
+    @Test func baseApple7SeedingClampsFloorTierByResolutionAndBlocksRecoveryBelowFloor() {
+        // >= 1920×1080 on base Apple7 (e.g. 3682×2380 or 1920×1080) starts directly in Tier 2.
+        var hiRes = GSCAdaptiveEffortPolicy(isBaseApple7: true, pixels: 3682 * 2380)
+        #expect(hiRes.floorTier == 2)
+        #expect(hiRes.tier == 2)
+        #expect(hiRes.maxPendingFrames == 1)
+        #expect(!hiRes.allowsPostMotionRefine)
+
+        let exactHD = GSCAdaptiveEffortPolicy(isBaseApple7: true, pixels: 1920 * 1080)
+        #expect(exactHD.floorTier == 2 && exactHD.tier == 2)
+
+        // Even 20 ultra-fast full-screen wipes after 10 s must never drop base Apple7 >= 1080p below Tier 2.
+        for i in 0..<20 {
+            hiRes.observeInter(milliseconds: 5.0, codedShare: 1.0, encodedAtTier: 2, now: 10.0 + Double(i) * 0.05)
+        }
+        #expect(hiRes.tier == 2)
+        #expect(hiRes.maxPendingFrames == 1)
+
+        // < 1920×1080 on base Apple7 (e.g. 1440×900) starts in Tier 1, can step up to Tier 2,
+        // and recovers at most back to floorTier == 1 (never Tier 0).
+        var subHD = GSCAdaptiveEffortPolicy(isBaseApple7: true, pixels: 1440 * 900)
+        #expect(subHD.floorTier == 1)
+        #expect(subHD.tier == 1)
+        #expect(subHD.maxPendingFrames == 2)
+        #expect(subHD.allowsPostMotionRefine)
+
+        subHD.observeInter(milliseconds: 125.0, codedShare: 0.90, encodedAtTier: 1, now: 1.0)
+        #expect(subHD.tier == 2)
+        #expect(subHD.maxPendingFrames == 1)
+        #expect(!subHD.allowsPostMotionRefine)
+
+        for i in 0..<16 {
+            subHD.observeInter(milliseconds: 8.0, codedShare: 0.95, encodedAtTier: subHD.tier, now: 8.0 + Double(i) * 0.05)
+        }
+        #expect(subHD.tier == 1, "sub-1080p base Apple7 must stop recovery at floorTier = 1")
+        #expect(subHD.maxPendingFrames == 2)
+    }
+
+    @Test func stepUpHoldTimeProjectedFullRecoveryCrossRegionSeedAndOverloadLatch() {
+        // 1. Keyframe step-ups on non-Apple7 GPUs
+        var pKey1 = GSCAdaptiveEffortPolicy(isBaseApple7: false, pixels: 1840 * 1190)
+        pKey1.observeKey(milliseconds: 190.0, superblocks64: 551, now: 0.5)
+        #expect(pKey1.tier == 1 && pKey1.maxPendingFrames == 2)
+
+        var p = GSCAdaptiveEffortPolicy(isBaseApple7: false, pixels: 3682 * 2380)
+        // Three consecutive 40 ms inter frames -> Tier 1; three 58 ms frames -> Tier 2.
+        p.observeInter(milliseconds: 40.0, codedShare: 0.50, encodedAtTier: 0, now: 1.0)
+        p.observeInter(milliseconds: 40.0, codedShare: 0.50, encodedAtTier: 0, now: 1.05)
+        #expect(p.tier == 0)
+        p.observeInter(milliseconds: 40.0, codedShare: 0.50, encodedAtTier: 0, now: 1.10)
+        #expect(p.tier == 1 && p.maxPendingFrames == 2)
+
+        p.observeInter(milliseconds: 58.0, codedShare: 0.50, encodedAtTier: 1, now: 1.15)
+        p.observeInter(milliseconds: 58.0, codedShare: 0.50, encodedAtTier: 1, now: 1.20)
+        p.observeInter(milliseconds: 58.0, codedShare: 0.50, encodedAtTier: 1, now: 1.25)
+        #expect(p.tier == 2 && p.maxPendingFrames == 1 && !p.allowsPostMotionRefine)
+
+        // Quiet < 20% UI ticks and partial 25% windows with projectedFullMS > 22 ms never step down Tier 2.
+        for i in 0..<25 {
+            p.observeInter(milliseconds: 2.0, codedShare: 0.04, encodedAtTier: 0, now: 7.0 + Double(i) * 0.05)
+        }
+        #expect(p.tier == 2)
+        for i in 0..<12 {
+            // 14 ms at 25% -> projectedFullMS = 56 ms > 22 ms
+            p.observeInter(milliseconds: 14.0, codedShare: 0.25, encodedAtTier: 2, now: 8.5 + Double(i) * 0.05)
+        }
+        #expect(p.tier == 2)
+
+        // Before 5 s hold expires, even fast full-screen frames hold Tier 2.
+        var holdCheck = GSCAdaptiveEffortPolicy(isBaseApple7: false, pixels: 3682 * 2380)
+        holdCheck.observeKey(milliseconds: 450.0, superblocks64: 2204, now: 1.0)
+        #expect(holdCheck.tier == 2)
+        for i in 0..<10 {
+            holdCheck.observeInter(milliseconds: 10.0, codedShare: 1.0, encodedAtTier: 2, now: 2.0 + Double(i) * 0.2)
+        }
+        #expect(holdCheck.tier == 2)
+        // After 5 s hold, 8 consecutive fast full-screen frames step 2 -> 1, then another 5 s + 8 frames step 1 -> 0.
+        for i in 0..<8 {
+            holdCheck.observeInter(milliseconds: 12.0, codedShare: 0.90, encodedAtTier: 2, now: 6.5 + Double(i) * 0.05)
+        }
+        #expect(holdCheck.tier == 1 && holdCheck.maxPendingFrames == 2)
+        for i in 0..<8 {
+            holdCheck.observeInter(milliseconds: 10.0, codedShare: 0.90, encodedAtTier: 1, now: 12.5 + Double(i) * 0.05)
+        }
+        #expect(holdCheck.tier == 0 && holdCheck.maxPendingFrames == 3)
+
+        // 2. Compute overload latch: requires 4 consecutive substantial frames encoded AT Tier 2 >= 85 ms with EWMA >= 85 ms.
+        var ov = GSCAdaptiveEffortPolicy(isBaseApple7: false, pixels: 3682 * 2380)
+        // A 130 ms Tier-0 frame steps up to Tier 2, resetting interWorkMS and NOT counting as a Tier-2 overload frame.
+        ov.observeInter(milliseconds: 130.0, codedShare: 0.90, encodedAtTier: 0, now: 1.0)
+        #expect(ov.tier == 2 && !ov.isComputeOverloaded)
+
+        // 3 slow Tier-2 frames + 1 < 85 ms frame resets streak without latching.
+        for i in 0..<3 {
+            ov.observeInter(milliseconds: 92.0, codedShare: 0.49, encodedAtTier: 2, now: 1.1 + Double(i) * 0.1)
+        }
+        #expect(!ov.isComputeOverloaded)
+        ov.observeInter(milliseconds: 70.0, codedShare: 0.49, encodedAtTier: 2, now: 1.5)
+        #expect(!ov.isComputeOverloaded)
+
+        // 4 consecutive >= 85 ms Tier-2 frames (with interleaved 1% caret blinks ignored) latch overload.
+        for i in 0..<4 {
+            ov.observeInter(milliseconds: 96.0, codedShare: 0.49, encodedAtTier: 2, now: 2.0 + Double(i) * 0.2)
+            ov.observeInter(milliseconds: 3.0, codedShare: 0.01, encodedAtTier: 0, now: 2.05 + Double(i) * 0.2)
+            if i < 3 {
+                #expect(!ov.isComputeOverloaded)
+            }
+        }
+        #expect(ov.isComputeOverloaded)
+
+        // Cross-region seeding inherits tier by pixel ratio and clears `isComputeOverloaded`.
+        var sameRes = GSCAdaptiveEffortPolicy(isBaseApple7: false, pixels: 3682 * 2380)
+        sameRes.seed(from: ov, previousPixels: 3682 * 2380, newPixels: 3682 * 2380, now: 5.0)
+        #expect(sameRes.tier == 2 && !sameRes.isComputeOverloaded)
+
+        var quarterRes = GSCAdaptiveEffortPolicy(isBaseApple7: false, pixels: 1840 * 1190)
+        quarterRes.seed(from: ov, previousPixels: 3682 * 2380, newPixels: 1840 * 1190, now: 5.0)
+        #expect(quarterRes.tier == 1 && !quarterRes.isComputeOverloaded)
+
+        var tinyRes = GSCAdaptiveEffortPolicy(isBaseApple7: false, pixels: 640 * 480)
+        tinyRes.seed(from: ov, previousPixels: 3682 * 2380, newPixels: 640 * 480, now: 5.0)
+        #expect(tinyRes.tier == 0 && !tinyRes.isComputeOverloaded)
+    }
+
+    @Test func smallPartialUIUnderEightPercentPreservesFull444AndMinQ8() {
+        let fastMask = UInt32(GGSC_RATE_FLAG_CLAMP_CHROMA_420 | GGSC_RATE_FLAG_EFFORT_FAST)
+        let fastestMask = fastMask | UInt32(GGSC_RATE_FLAG_EFFORT_FASTEST)
+
+        // 3682×2380 -> 58×38 = 2,204 64×64 SBs. 8% of 2,204 = 176.32 SBs (176 -> 7.985%, 177 -> 8.031%).
+        let q = DispatchQueue(label: "test.gsc.partial444")
+        for tier in [1, 2] {
+            let expectedDenseMask = tier == 2 ? fastestMask : fastMask
+            let enc = GSCRegionEncoder(callbackQueue: q)
+            enc.fixedEffortTier = tier
+
+            let keyDec = enc.simulateFrameDecisionForTesting(
+                width: 3682, height: 2380, forceKey: true, coded64: 2204,
+                timeUS: 10_000, complexity: 1.0, wroteBytes: 120_000
+            )
+            #expect((keyDec.rateFlags & expectedDenseMask) == expectedDenseMask,
+                    "Tier \(tier) keyframe must engage Sub420 + fast effort flags")
+
+            // 7.985% partial UI update (176 / 2204 SBs < 8%) on uncapped link: full 4:4:4 + Tier 0 search!
+            let uiSmall = enc.simulateFrameDecisionForTesting(
+                width: 3682, height: 2380, forceKey: false, coded64: 176,
+                timeUS: 40_000, wroteBytes: 12_000
+            )
+            #expect((uiSmall.rateFlags & fastestMask) == 0,
+                    "Tier \(tier) < 8% partial UI update must keep full 4:4:4 (flags=\(uiSmall.rateFlags))")
+
+            // 1-SB caret update: full 4:4:4 and minQ = 8!
+            let caret = enc.simulateFrameDecisionForTesting(
+                width: 3682, height: 2380, forceKey: false, coded64: 1,
+                timeUS: 70_000, wroteBytes: 250
+            )
+            #expect(caret.q == 8)
+            #expect((caret.rateFlags & fastestMask) == 0)
+
+            // 8.031% inter update (177 / 2204 SBs >= 8%): clamps to Sub420 + active fast tier!
+            let aboveThreshold = enc.simulateFrameDecisionForTesting(
+                width: 3682, height: 2380, forceKey: false, coded64: 177,
+                timeUS: 100_000, wroteBytes: 18_000
+            )
+            #expect((aboveThreshold.rateFlags & expectedDenseMask) == expectedDenseMask,
+                    "Tier \(tier) >= 8% update must clamp Sub420 + fast effort")
+        }
+
+        // Post-motion refine gating: Tier 1 arms and runs refine in 4:4:4; Tier 2 disables refine completely.
+        let encT1 = GSCRegionEncoder(callbackQueue: q)
+        encT1.fixedEffortTier = 1
+        _ = encT1.simulateFrameDecisionForTesting(
+            width: 3682, height: 2380, forceKey: true, coded64: 2204,
+            timeUS: 10_000, complexity: 1.2, wroteBytes: 140_000
+        )
+        let motionT1 = encT1.simulateFrameDecisionForTesting(
+            width: 3682, height: 2380, forceKey: false, coded64: 1500,
+            timeUS: 50_000, wroteBytes: 85_000
+        )
+        #expect(motionT1.q >= GSCRegionEncoder.postMotionRefineMinQ)
+        #expect(encT1.needsPostMotionRefine)
+        let refineT1 = encT1.simulateFrameDecisionForTesting(
+            width: 3682, height: 2380, forceKey: false, coded64: 0,
+            timeUS: 50_000 + GSCRegionEncoder.postMotionRefineDelayUS + 10_000,
+            wroteBytes: 25_000
+        )
+        #expect(refineT1.isRefinePass)
+        #expect((refineT1.rateFlags & fastestMask) == 0, "Tier 1 post-motion refine must heal in full 4:4:4")
+
+        let encT2 = GSCRegionEncoder(callbackQueue: q)
+        encT2.fixedEffortTier = 2
+        _ = encT2.simulateFrameDecisionForTesting(
+            width: 3682, height: 2380, forceKey: true, coded64: 2204,
+            timeUS: 10_000, complexity: 1.2, wroteBytes: 140_000
+        )
+        _ = encT2.simulateFrameDecisionForTesting(
+            width: 3682, height: 2380, forceKey: false, coded64: 1500,
+            timeUS: 50_000, wroteBytes: 85_000
+        )
+        #expect(!encT2.needsPostMotionRefine, "Tier 2 must suppress post-motion refine wakeups")
+    }
+
+    @Test func subHalfScreenLowFPSMotionEngagesMotionBitrateAndMinQInSlowTiers() {
+        // Reproduces 2816×1536 video window inside 3682×2380 (1,088 / 2,204 SBs = 49.36% < 50%)
+        // encoded at 200 ms frame spacing (5 fps): Tier >= 1 must clamp motion-churn decay to <= 50 ms
+        // and immediately use `motionAimedBitrate` + `continuousMotionMinQ` (24 Balanced / 22 Prefer Sharpness)
+        // instead of bloating to `steadyAimedBitrate` (25.2 Mbps) and `minQ = 8`.
+        let q = DispatchQueue(label: "test.gsc.sub50.lowfps")
+        let width = 3682, height = 2380
+        let subHalfCoded = 1088 // 49.36% of 2,204
+        let expectedMotionAimed = GSCRegionEncoder.continuousMotionBaseBitrate(width: width, height: height)
+            * GSCRegionEncoder.highLinkTargetPercent / 100
+        let expectedSharpMotionAimed = GSCRegionEncoder.continuousMotionBaseBitrate(
+            width: width, height: height, preferSharpness: true
+        ) * GSCRegionEncoder.highLinkTargetPercent / 100
+
+        let enc = GSCRegionEncoder(callbackQueue: q)
+        enc.fixedEffortTier = 2
+        _ = enc.simulateFrameDecisionForTesting(
+            width: width, height: height, forceKey: true, coded64: 2204,
+            timeUS: 10_000, complexity: 1.1, wroteBytes: 120_000
+        )
+
+        var tUS: UInt64 = 210_000
+        for _ in 0..<8 {
+            let dec = enc.simulateFrameDecisionForTesting(
+                width: width, height: height, forceKey: false, coded64: subHalfCoded,
+                timeUS: tUS, wroteBytes: 40_000
+            )
+            #expect(dec.aimedBps == expectedMotionAimed,
+                    "49.4% low-FPS motion must target motionAimedBitrate (\(expectedMotionAimed)), got \(dec.aimedBps)")
+            #expect(dec.q >= GSCRegionEncoder.continuousMotionMinQ,
+                    "49.4% low-FPS Balanced motion must clamp >= continuousMotionMinQ (24), got \(dec.q)")
+            tUS += 200_000 // 200 ms spacing (5 fps)
+        }
+
+        // Interleaved 1-SB caret tick still preserves `minQ = 8` and `steadyAimedBitrate`.
+        let caret = enc.simulateFrameDecisionForTesting(
+            width: width, height: height, forceKey: false, coded64: 1,
+            timeUS: tUS, wroteBytes: 220
+        )
+        #expect(caret.q == 8)
+
+        // Under Prefer Sharpness, 49.4% (< 50%) low-FPS motion clamps at `sharpContinuousMotionMinQ = 22`.
+        enc.setPreferSharpness(true)
+        enc.setMaxFrameQP(28)
+        tUS += 200_000
+        let sharpDec = enc.simulateFrameDecisionForTesting(
+            width: width, height: height, forceKey: false, coded64: subHalfCoded,
+            timeUS: tUS, wroteBytes: 45_000
+        )
+        #expect(sharpDec.aimedBps == expectedSharpMotionAimed)
+        #expect(sharpDec.q >= GSCRegionEncoder.sharpContinuousMotionMinQ,
+                "Prefer Sharpness 49.4% low-FPS motion must clamp >= 22, got \(sharpDec.q)")
+
+        // Even a 26% (< 30%) window at 220 ms spacing sustains `motionChurnScreens >= 2.5` in Tier >= 1
+        // because `dtMotionUS` is clamped to <= 50 ms when `changedFrac >= 0.20` (whereas Tier 0 at
+        // 220 ms spacing decays `40%` frames to an asymptote of `0.40 / (1 - exp(-220/350)) = 0.86 < 2.5`).
+        let encTier0 = GSCRegionEncoder(callbackQueue: q)
+        encTier0.fixedEffortTier = 0
+        let encTier1 = GSCRegionEncoder(callbackQueue: q)
+        encTier1.fixedEffortTier = 1
+        for e in [encTier0, encTier1] {
+            _ = e.simulateFrameDecisionForTesting(
+                width: width, height: height, forceKey: true, coded64: 2204,
+                timeUS: 10_000, complexity: 1.0, wroteBytes: 100_000
+            )
+        }
+        var t26: UInt64 = 230_000
+        let coded40 = 882 // 40.02%
+        let coded26 = 574 // 26.04% (< 30%, >= 20%)
+        for _ in 0..<15 {
+            for e in [encTier0, encTier1] {
+                _ = e.simulateFrameDecisionForTesting(
+                    width: width, height: height, forceKey: false, coded64: coded40,
+                    timeUS: t26, wroteBytes: 35_000
+                )
+            }
+            t26 += 220_000
+        }
+        let tier0At220ms = encTier0.simulateFrameDecisionForTesting(
+            width: width, height: height, forceKey: false, coded64: coded26,
+            timeUS: t26, wroteBytes: 25_000
+        )
+        let tier1At220ms = encTier1.simulateFrameDecisionForTesting(
+            width: width, height: height, forceKey: false, coded64: coded26,
+            timeUS: t26, wroteBytes: 25_000
+        )
+        #expect(tier0At220ms.aimedBps > expectedMotionAimed,
+                "Tier 0 keeps steadyAimedBitrate when 220 ms frame spacing decays churn below 2.5")
+        #expect(tier1At220ms.aimedBps == expectedMotionAimed,
+                "Tier 1 dtMotionUS <= 50 ms clamp must sustain continuous motion across 220 ms frame gaps")
+        #expect(tier1At220ms.q >= GSCRegionEncoder.continuousMotionMinQ)
+    }
+
+    @Test func hostEngineHitlesslyStepsDownOverloadedGSC4ToAV1HEVCAndTandem() {
+        final class ControllableGSCEncoder: VideoRegionEncoder {
+            var codecID: UInt8 { VideoCodec.gsc4 }
+            var overloaded = false
+            var isComputeOverloaded: Bool { overloaded }
+            var adaptiveEffortTier: Int { 2 }
+            var maxPendingFrames: Int { 1 }
+            private var onFrame: (([UInt8], Bool, [UInt8]?) -> Void)?
+            private var sentCfg = false
+
+            func start(width: Int, height: Int, onFrame: @escaping ([UInt8], Bool, [UInt8]?) -> Void) -> Bool {
+                self.onFrame = onFrame
+                sentCfg = false
+                return true
+            }
+
+            func encode(bgra: UnsafeRawBufferPointer, forceSync: Bool, timeUS: UInt64) {
+                let first = !sentCfg
+                let cfg: [UInt8]? = first ? GSCRegionEncoder.makeConfig() : nil
+                sentCfg = true
+                onFrame?([0x47, 0x53, 0x43, 0x34], first || forceSync, cfg)
+            }
+
+            func stop() { onFrame = nil }
+        }
+
+        final class StubCodecEncoder: VideoRegionEncoder {
+            let codecID: UInt8
+            private var onFrame: (([UInt8], Bool, [UInt8]?) -> Void)?
+            private var sentCfg = false
+            init(codecID: UInt8) { self.codecID = codecID }
+
+            func start(width: Int, height: Int, onFrame: @escaping ([UInt8], Bool, [UInt8]?) -> Void) -> Bool {
+                self.onFrame = onFrame
+                sentCfg = false
+                return true
+            }
+
+            func encode(bgra: UnsafeRawBufferPointer, forceSync: Bool, timeUS: UInt64) {
+                let first = !sentCfg
+                let cfg: [UInt8]? = first ? [1, 2, 3, 4] : nil
+                sentCfg = true
+                onFrame?([codecID, 0xAA], first || forceSync, cfg)
+            }
+
+            func stop() { onFrame = nil }
+        }
+
+        final class RecordingTransport: GlassActTransport, @unchecked Sendable {
+            var maxDatagramSize: Int { 1452 }
+            var videoBacklogBytes: Int { 0 }
+            var sentControl: [Data] = []
+            var sentVideo: [Data] = []
+            func sendControl(_ data: Data) { sentControl.append(data) }
+            func sendDatagram(_ data: Data) {}
+            func sendVideo(_ data: Data) { sentVideo.append(data) }
+        }
+
+        func makeNoiseFrame(seed: UInt64, width: Int, height: Int) -> [UInt8] {
+            var rng = SplitMix64(seed: seed)
+            var frame = [UInt8](repeating: 255, count: width * height * 4)
+            for i in 0..<(width * height) {
+                let v = rng.next()
+                frame[i * 4] = UInt8(truncatingIfNeeded: v)
+                frame[i * 4 + 1] = UInt8(truncatingIfNeeded: v >> 8)
+                frame[i * 4 + 2] = UInt8(truncatingIfNeeded: v >> 16)
+            }
+            return frame
+        }
+
+        // 1. Single-region hitless live step-down: GSC4 -> AV1 (zero VIDEO_STOP, zero repaint debt),
+        //    verified end-to-end across HostEngine + ViewerEngine!
+        final class StubCodecDecoder: VideoRegionDecoder {
+            private var width = 0
+            private var height = 0
+            private var pixels: [UInt8] = []
+            func start(codec: UInt8, config: [UInt8], width: Int, height: Int) -> Bool {
+                self.width = width
+                self.height = height
+                pixels = [UInt8](repeating: 255, count: width * height * 4)
+                return !config.isEmpty
+            }
+            @discardableResult
+            func decode(_ data: [UInt8], sync: Bool,
+                        onPixels: (UnsafeRawBufferPointer, Int) -> Void) -> Bool {
+                guard !data.isEmpty else { return false }
+                pixels.withUnsafeBytes { onPixels($0, width * 4) }
+                return true
+            }
+            func stop() {}
+        }
+
+        let link = InProcLink()
+        var observedVideoChunks: [Data] = []
+        var activeGSC: ControllableGSCEncoder?
+        var gscStarts = 0
+        var av1Starts = 0
+        var codecChanges: [UInt8?] = []
+        let host = HostEngine(
+            width: 512, height: 320, transport: link.a,
+            videoEncoderFactory: { codec in
+                switch codec {
+                case VideoCodec.gsc4:
+                    gscStarts += 1
+                    let e = ControllableGSCEncoder()
+                    activeGSC = e
+                    return e
+                case VideoCodec.av1, VideoCodec.hevc:
+                    if codec == VideoCodec.av1 { av1Starts += 1 }
+                    return StubCodecEncoder(codecID: codec)
+                default:
+                    return nil
+                }
+            },
+            videoCodecPreference: [VideoCodec.gsc4, VideoCodec.av1, VideoCodec.hevc],
+            videoAV1FromGlassAct: true,
+            colorMode: .sRGB8
+        )
+        host.crispLANMotionGating = false
+        host.onVideoCodecChanged = { codecChanges.append($0) }
+
+        let viewerCaps = WireCaps.videoGSC4 | WireCaps.videoAV1 | WireCaps.videoAV1GlassAct | WireCaps.videoHEVC
+        let viewer = ViewerEngine(
+            transport: link.b,
+            videoDecoders: ViewerVideoDecoders(caps: viewerCaps) { _ in StubCodecDecoder() }
+        )
+        link.a.onControl = { data in host.handleControl(data, nowUS: link.nowUS) }
+        link.b.onControl = { data in viewer.handleControl(data, nowUS: link.nowUS) }
+        link.b.onDatagram = { data in viewer.handleDatagram(data, nowUS: link.nowUS) }
+        link.b.onVideo = { data in
+            observedVideoChunks.append(data)
+            viewer.handleVideo(data, nowUS: link.nowUS)
+        }
+
+        host.start(nowUS: 0)
+        link.advance(toUS: 10_000)
+        #expect(host.state == .running && viewer.state == .running)
+
+        let f0 = makeNoiseFrame(seed: 101, width: 512, height: 320)
+        f0.withUnsafeBytes {
+            host.encodeTick(frame: $0, bytesPerRow: 512 * 4, dirtyRects: nil, captureTimestampUS: 10_000, nowUS: 10_000)
+        }
+        link.advance(toUS: 20_000)
+        #expect(host.activeVideoCodec == VideoCodec.gsc4)
+        #expect(host.activeVideoEffortTier == 2)
+        #expect(gscStarts == 1 && av1Starts == 0)
+        #expect(viewer.stats.videoStarts == 1)
+
+        // Latch overload on the active GSC4 encoder and deliver the next motion frame:
+        // HostEngine must deliver the GSC4 frame AND immediately step regionSlots[0] down to AV1 in place!
+        activeGSC?.overloaded = true
+        let f1 = makeNoiseFrame(seed: 202, width: 512, height: 320)
+        f1.withUnsafeBytes {
+            host.encodeTick(frame: $0, bytesPerRow: 512 * 4, dirtyRects: nil, captureTimestampUS: 26_667, nowUS: 26_667)
+        }
+        link.advance(toUS: 40_000)
+
+        #expect(host.activeVideoCodec == VideoCodec.av1, "overloaded GSC4 must step down live to AV1")
+        #expect(host.gsc4UnavailableForCurrentGrid)
+        #expect(host.allowedVideoCodecs == [VideoCodec.av1, VideoCodec.hevc])
+        #expect(host.stats.videoCodecStepDowns == 1)
+        #expect(host.stats.videoRegionsDissolved == 0, "hitless live step-down must not dissolve or repaint")
+        #expect(host.pendingRepaintTiles == 0)
+        #expect(av1Starts == 1)
+        #expect(codecChanges == [VideoCodec.gsc4, VideoCodec.av1])
+        #expect(viewer.stats.videoStarts == 2)
+        #expect(viewer.stats.videoDecodeFailures == 0)
+
+        // Parse video wire stream: verify gen 1 VIDEO_START(gsc4) -> gen 2 VIDEO_START(av1) with zero VIDEO_STOP!
+        var videoDeframer = VideoDeframer()
+        for chunk in observedVideoChunks { videoDeframer.append(chunk) }
+        var startsSeen: [(gen: UInt32, codec: UInt8)] = []
+        var stopsSeen = 0
+        while case let .message(msg) = videoDeframer.next() {
+            switch msg {
+            case let .start(_, gen, _, _, _, _, codec, _):
+                startsSeen.append((gen, codec))
+            case .stop:
+                stopsSeen += 1
+            default:
+                break
+            }
+        }
+        #expect(startsSeen.count == 2)
+        #expect(startsSeen.first?.codec == VideoCodec.gsc4 && startsSeen.last?.codec == VideoCodec.av1)
+        #expect((startsSeen.last?.gen ?? 0) > (startsSeen.first?.gen ?? 0))
+        #expect(stopsSeen == 0, "live step-down must replace overlay generation without VIDEO_STOP")
+
+        // 1 Hz ticks never re-upgrade back to GSC4, and dissolving + re-forming starts directly on AV1.
+        link.advance(toUS: 1_200_000)
+        host.tick(nowUS: 1_200_000)
+        #expect(host.activeVideoCodec == VideoCodec.av1)
+        #expect(gscStarts == 1)
+
+        link.advance(toUS: 1_400_000)
+        host.dissolveRegion(nowUS: 1_400_000)
+        link.advance(toUS: 1_450_000)
+        for step in 0..<6 {
+            let fn = makeNoiseFrame(seed: UInt64(300 + step), width: 512, height: 320)
+            let t = UInt64(1_500_000 + step * 16_667)
+            link.advance(toUS: t)
+            fn.withUnsafeBytes {
+                host.encodeTick(frame: $0, bytesPerRow: 512 * 4, dirtyRects: nil, captureTimestampUS: t, nowUS: t)
+            }
+            link.advance(toUS: t + 5_000)
+            viewer.tick(nowUS: link.nowUS)
+            host.tick(nowUS: link.nowUS)
+        }
+        #expect(host.activeVideoCodec == VideoCodec.av1)
+        #expect(gscStarts == 1, "subsequent regions on the same grid must skip GSC4 directly")
+
+        // 2. When GSC4 is the ONLY negotiated codec, overload keeps GSC4 alive rather than killing video.
+        let soloTransport = RecordingTransport()
+        var soloGSC: ControllableGSCEncoder?
+        let soloHost = HostEngine(
+            width: 512, height: 320, transport: soloTransport,
+            videoEncoderFactory: { codec in
+                guard codec == VideoCodec.gsc4 else { return nil }
+                let e = ControllableGSCEncoder()
+                soloGSC = e
+                return e
+            },
+            videoCodecPreference: [VideoCodec.gsc4],
+            colorMode: .sRGB8
+        )
+        soloHost.crispLANMotionGating = false
+        soloHost.start(nowUS: 1_000)
+        soloHost.handleControl(
+            Data(ControlMessage.helloOK(
+                ver: WireVersion.current, caps: WireCaps.videoGSC4,
+                geoMode: GeometryMode.none, geoWidth: 0, geoHeight: 0, geoScale: 1
+            ).encoded()),
+            nowUS: 2_000
+        )
+        f0.withUnsafeBytes {
+            soloHost.encodeTick(frame: $0, bytesPerRow: 512 * 4, dirtyRects: nil, captureTimestampUS: 10_000, nowUS: 10_000)
+        }
+        soloGSC?.overloaded = true
+        f1.withUnsafeBytes {
+            soloHost.encodeTick(frame: $0, bytesPerRow: 512 * 4, dirtyRects: nil, captureTimestampUS: 26_667, nowUS: 26_667)
+        }
+        #expect(soloHost.activeVideoCodec == VideoCodec.gsc4)
+        #expect(!soloHost.gsc4UnavailableForCurrentGrid)
+        #expect(soloHost.stats.videoCodecStepDowns == 0)
+
+        // 3. On 120 Hz + videoMultiRegion, stepping down overloaded GSC4 unlocks 2-region spatial tandem!
+        let tandemTransport = RecordingTransport()
+        var tandemGSC: ControllableGSCEncoder?
+        let tandemHost = HostEngine(
+            width: 512, height: 320, transport: tandemTransport,
+            videoEncoderFactory: { codec in
+                if codec == VideoCodec.gsc4 {
+                    let e = ControllableGSCEncoder()
+                    tandemGSC = e
+                    return e
+                }
+                return StubCodecEncoder(codecID: codec)
+            },
+            videoCodecPreference: [VideoCodec.gsc4, VideoCodec.av1, VideoCodec.hevc],
+            videoAV1FromGlassAct: true,
+            colorMode: .sRGB8
+        )
+        tandemHost.extraHelloCaps |= WireCaps.highRefresh
+        tandemHost.tandemMinPixels = 0
+        tandemHost.crispLANMotionGating = false
+        tandemHost.assumeFastLinkForTests()
+        tandemHost.start(nowUS: 1_000)
+        tandemHost.handleControl(
+            Data(ControlMessage.helloOK(
+                ver: WireVersion.current,
+                caps: WireCaps.highRefresh | WireCaps.videoMultiRegion
+                    | WireCaps.videoGSC4 | WireCaps.videoAV1 | WireCaps.videoAV1GlassAct | WireCaps.videoHEVC,
+                geoMode: GeometryMode.none, geoWidth: 0, geoHeight: 0, geoScale: 1
+            ).encoded()),
+            nowUS: 2_000
+        )
+        f0.withUnsafeBytes {
+            tandemHost.encodeTick(frame: $0, bytesPerRow: 512 * 4, dirtyRects: nil, captureTimestampUS: 10_000, nowUS: 10_000)
+        }
+        #expect(tandemHost.activeVideoRegionCount == 1 && tandemHost.activeVideoCodec == VideoCodec.gsc4)
+        tandemGSC?.overloaded = true
+        f1.withUnsafeBytes {
+            tandemHost.encodeTick(frame: $0, bytesPerRow: 512 * 4, dirtyRects: nil, captureTimestampUS: 18_333, nowUS: 18_333)
+        }
+        #expect(tandemHost.isVideoTandem && tandemHost.activeVideoRegionCount == 2,
+                "stepping down overloaded GSC4 on 120 Hz multi-region session must unlock 2-region tandem")
+        #expect(tandemHost.stats.videoCodecStepDowns == 1)
+    }
+}
+
+@Suite(.serialized, .enabled(if: GSCRegionEncoder.isAvailable,
+                             "needs an Apple-silicon Metal 3.1 GPU (not a sandbox or paravirtual VM)"))
+struct GSCAdaptiveEffortMetalTests {
+    @Test func apple7OverrideSharedSessionPoolSeedingBitExactDecodeAndOverloadEviction() throws {
+        GSCRegionEncoder.releaseCachedResources()
+        defer { GSCRegionEncoder.releaseCachedResources() }
+
+        let queue = DispatchQueue(label: "test.gsc4.effort.metal")
+        let width = 320, height = 192 // 5×3 = 15 64×64 SBs (< 1920×1080)
+        let f0 = GSCMetalEncoderAndLoopTests.syntheticFrame(0, width: width, height: height)
+        let f1 = GSCMetalEncoderAndLoopTests.syntheticFrame(1, width: width, height: height)
+        let f2 = GSCMetalEncoderAndLoopTests.syntheticFrame(2, width: width, height: height)
+
+        // 1. Base Apple7 override at < 1080p starts immediately in Tier 1 (`maxPendingFrames == 2`),
+        //    and all encoded key + < 8% UI + >= 50% motion frames decode bit-exact across CPU & Metal!
+        let encApple7 = GSCRegionEncoder(callbackQueue: queue)
+        encApple7.isBaseApple7GPUOverride = true
+        let deliveredSem = DispatchSemaphore(value: 0)
+        let packetsBox = Mutex<[(data: [UInt8], sync: Bool, config: [UInt8]?)]>([])
+
+        try #require(queue.sync {
+            encApple7.start(width: width, height: height) { data, sync, cfg in
+                packetsBox.withLock { $0.append((data, sync, cfg)) }
+                deliveredSem.signal()
+            }
+        })
+        #expect(encApple7.adaptiveEffortTier == 1)
+        #expect(encApple7.maxPendingFrames == 2)
+
+        // Keyframe (Sub420 + Tier 1), 1-SB (< 8%, 4:4:4), and full-frame (>= 8%, Sub420 + Tier 1).
+        var oneSB = [UInt8](repeating: 0, count: 15)
+        oneSB[0] = 1
+        let allSB = [UInt8](repeating: 1, count: 15)
+
+        queue.sync { f0.withUnsafeBytes { encApple7.encode(bgra: $0, forceSync: true, timeUS: 10_000) } }
+        try #require(deliveredSem.wait(timeout: .now() + 10) == .success)
+
+        queue.sync {
+            f1.withUnsafeBytes { raw in
+                oneSB.withUnsafeBufferPointer { map in
+                    encApple7.encode(bgra: raw, forceSync: false, timeUS: 26_667, changed: map)
+                }
+            }
+        }
+        try #require(deliveredSem.wait(timeout: .now() + 10) == .success)
+
+        // Elevate effortPolicy to Tier 2 before frame 3 so SharedSessionPool remembers Tier 2!
+        encApple7.configureEffortForTesting { policy in
+            policy.observeKey(milliseconds: 360.0, superblocks64: 15, now: 1.0)
+        }
+        #expect(encApple7.adaptiveEffortTier == 2 && encApple7.maxPendingFrames == 1)
+
+        queue.sync {
+            f2.withUnsafeBytes { raw in
+                allSB.withUnsafeBufferPointer { map in
+                    encApple7.encode(bgra: raw, forceSync: false, timeUS: 43_333, changed: map)
+                }
+            }
+        }
+        try #require(deliveredSem.wait(timeout: .now() + 10) == .success)
+        queue.sync { encApple7.stop() }
+
+        let packets = packetsBox.withLock { $0 }
+        try #require(packets.count == 3)
+        let cfg = try #require(packets[0].config)
+
+        let cpuDec = GSCRegionDecoder(backend: .cpu)
+        let metalDec = GSCRegionDecoder(backend: .metal)
+        try #require(cpuDec.start(codec: VideoCodec.gsc4, config: cfg, width: width, height: height))
+        try #require(metalDec.start(codec: VideoCodec.gsc4, config: cfg, width: width, height: height))
+        defer {
+            cpuDec.stop()
+            metalDec.stop()
+        }
+        for pkt in packets {
+            var cpuOut: [UInt8] = []
+            var metalOut: [UInt8] = []
+            #expect(cpuDec.decode(pkt.data, sync: pkt.sync) { px, _ in cpuOut = Array(px) })
+            #expect(metalDec.decode(pkt.data, sync: pkt.sync) { px, _ in metalOut = Array(px) })
+            #expect(!cpuOut.isEmpty && cpuOut == metalOut, "Tier 1/2 + < 8% 4:4:4 mix must decode bit-exact across CPU & Metal")
+        }
+
+        // 2. SharedSessionPool remembers Tier 2 across region dissolves for a non-Apple7 encoder!
+        #expect(GSCRegionEncoder.rememberedPoolEffort?.policy.tier == 2)
+        let encSeeded = GSCRegionEncoder(callbackQueue: queue)
+        encSeeded.isBaseApple7GPUOverride = false
+        try #require(queue.sync {
+            encSeeded.start(width: width, height: height) { _, _, _ in
+                deliveredSem.signal()
+            }
+        })
+        #expect(encSeeded.adaptiveEffortTier == 2, "new region must inherit Tier 2 from SharedSessionPool")
+        #expect(encSeeded.maxPendingFrames == 1)
+
+        // 3. Stopping an overloaded encoder evicts its pooled DPB instead of holding unified memory!
+        encSeeded.configureEffortForTesting { policy in
+            for i in 0..<4 {
+                policy.observeInter(milliseconds: 95.0, codedShare: 1.0, encodedAtTier: 2, now: 2.0 + Double(i) * 0.1)
+            }
+        }
+        #expect(encSeeded.isComputeOverloaded)
+        queue.sync { encSeeded.stop() }
+        let evictDeadline = DispatchTime.now() + .seconds(2)
+        while DispatchTime.now() < evictDeadline, GSCRegionEncoder.hasPooledSession {
+            Thread.sleep(forTimeInterval: 0.005)
+        }
+        #expect(!GSCRegionEncoder.hasPooledSession, "overloaded encoder stop() must free DPB immediately instead of pooling")
+
+        // 4. `releaseCachedResources()` clears remembered effort back to Tier 0.
+        GSCRegionEncoder.releaseCachedResources()
+        let clearDeadline = DispatchTime.now() + .seconds(2)
+        while DispatchTime.now() < clearDeadline, GSCRegionEncoder.rememberedPoolEffort != nil {
+            Thread.sleep(forTimeInterval: 0.005)
+        }
+        #expect(GSCRegionEncoder.rememberedPoolEffort == nil)
+
+        let encFresh = GSCRegionEncoder(callbackQueue: queue)
+        encFresh.isBaseApple7GPUOverride = false
+        try #require(queue.sync {
+            encFresh.start(width: width, height: height) { _, _, _ in }
+        })
+        #expect(encFresh.adaptiveEffortTier == 0)
+        #expect(encFresh.maxPendingFrames == 3)
+        queue.sync { encFresh.stop() }
+    }
+}

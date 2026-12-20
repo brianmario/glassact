@@ -62,6 +62,9 @@ public struct HostStats: Sendable {
     /// Live regions moved to a codec the link came to allow ahead of theirs
     /// (`upgradeRegionCodec`: AV1 once the link has room or its encoder is ready).
     public var videoCodecUpgrades = 0
+    /// Live `GSC4` regions stepped down hitlessly to `AV1` / `HEVC` (or tandem) after
+    /// sustained Tier-2 GPU compute overload (`stepDownOverloadedGSC4`, §4.6).
+    public var videoCodecStepDowns = 0
     /// Submit → delivery time of encoded frames, summed (with `clock`;
     /// virtual-time rigs record 0), and how many.
     public var videoEncodeUSSum: UInt64 = 0
@@ -531,8 +534,9 @@ public final class HostEngine: @unchecked Sendable {
     /// wouldn't start (`upgradeRegionCodec`): no more tries until the next region.
     var regionUpgradeFailed = false
     /// True once `VideoCodec.gsc4` refused `start(width:height:)` on this engine's
-    /// grid (e.g. 5K working-set guard on an 8 GB Mac), dropping `GSC4` from
-    /// `allowedVideoCodecs` for this grid and unlocking 2-region spatial tandem.
+    /// grid (e.g. 5K working-set guard on an 8 GB Mac) or latched Tier-2 compute
+    /// overload (`stepDownOverloadedGSC4`), dropping `GSC4` from `allowedVideoCodecs`
+    /// for this grid and unlocking 2-region spatial tandem.
     package internal(set) var gsc4UnavailableForCurrentGrid = false
     /// Experiment (the bench's `--no-codec-upgrade`): false keeps a live region's codec until it
     /// dissolves, as before 26.11.3.
@@ -1799,16 +1803,19 @@ public final class HostEngine: @unchecked Sendable {
         if inputPendingSinceUS != 0, nowUS &- inputPendingSinceUS > Self.inputUpdateGiveUpUS { inputPendingSinceUS = 0 }
         checkEncoderStall(nowUS: nowUS)
         checkVideoDeliveryBudget(nowUS: nowUS)
+        stepDownOverloadedGSC4(nowUS: nowUS)
         // Video: captures may stop entirely (video paused on an otherwise-static
         // screen) — quiescence dissolve must not depend on encode ticks.
         // Scaled by the same adaptive patience as the tick-based limit: an
         // unscaled 700 ms would fire in every Photos page gap (~2 s between
         // pages) and silently bypass the anti-thrash escalation.
         if regionActive, !contentPaused {
-            let refine0 = regionActiveCount >= 1 && settleRefineDue(slotIndex: 0, nowUS: nowUS)
-            let refine1 = regionActiveCount >= 2 && settleRefineDue(slotIndex: 1, nowUS: nowUS)
-            if refine0 || refine1 {
-                _ = submitTickFrames(want0: refine0, sync0: false, want1: refine1, sync1: false)
+            let init0 = regionActiveCount >= 1 && !regionSlots[0].changesKnown && regionSlots[0].framesPending == 0
+            let init1 = regionActiveCount >= 2 && !regionSlots[1].changesKnown && regionSlots[1].framesPending == 0
+            let refine0 = !init0 && regionActiveCount >= 1 && settleRefineDue(slotIndex: 0, nowUS: nowUS)
+            let refine1 = !init1 && regionActiveCount >= 2 && settleRefineDue(slotIndex: 1, nowUS: nowUS)
+            if init0 || init1 || refine0 || refine1 {
+                _ = submitTickFrames(want0: init0 || refine0, sync0: init0, want1: init1 || refine1, sync1: init1)
             }
         }
         let quietUS = effectiveRegionQuietUSLimit(nowUS: nowUS)

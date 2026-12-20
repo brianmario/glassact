@@ -19,6 +19,8 @@ pub type Sel = *const c_void;
 
 /// `MTLGPUFamilyApple7` (M1 / A14 and newer Apple-silicon GPUs).
 const MTL_GPU_FAMILY_APPLE7: isize = 1007;
+/// `MTLGPUFamilyApple8` (M2 / A15 and newer Apple-silicon GPUs).
+const MTL_GPU_FAMILY_APPLE8: isize = 1008;
 /// `MTLResourceStorageModeShared` (unified CPU+GPU coherent memory).
 const MTL_RESOURCE_STORAGE_MODE_SHARED: usize = 0;
 /// `MTLLanguageVersion3_1` (macOS 14.4+, iPadOS 27+).
@@ -370,6 +372,26 @@ impl MetalContext {
         let ok = unsafe { Self::device_is_capable(dev) };
         unsafe { objc_release(dev) };
         ok
+    }
+
+    /// Returns `true` on base `Apple7` devices (M1 / A14 with `<= 4` Performance CPU cores and
+    /// no `Apple8+` GPU family support), distinguishing 7/8-core `68 GB/s` base M1 GPUs from
+    /// higher-bandwidth M1 Pro/Max/Ultra (`6–16` P-cores) and `Apple8+` (M2+) GPUs.
+    pub fn is_base_apple7_gpu() -> bool {
+        let _pool = AutoreleasePool::new();
+        let dev = unsafe { mtl_create_system_default_device() };
+        if dev.is_null() {
+            return false;
+        }
+        let is_base = if unsafe { Self::device_is_capable(dev) } {
+            let apple8 =
+                unsafe { msg1_isize_bool(dev, sel(c"supportsFamily:"), MTL_GPU_FAMILY_APPLE8) };
+            !apple8 && crate::codec::performance_parallelism() <= 4
+        } else {
+            false
+        };
+        unsafe { objc_release(dev) };
+        is_base
     }
 
     /// Queries `MTLDevice.recommendedMaxWorkingSetSize` (in bytes) on the default capable GPU,

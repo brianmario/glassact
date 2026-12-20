@@ -283,7 +283,10 @@ pub struct EncoderConfig {
     pub compact_sync: bool,
     /// Force high-churn non-translational 5K inter fast tier (auto-engaged on stationary full-frame grain).
     pub high_churn_fast: bool,
-    /// Number of encoder worker threads (`0` = auto `std::thread::available_parallelism()`, `1` = single-threaded).
+    /// Runtime encoder effort tier (`0` = standard defaults, `1` = fast `Sub420` + pruned splits/IBC,
+    /// `2` = fastest `Sub420` + integer MVs + fast deadzone quant + pruned `8×8`/tx/checkerboard).
+    pub effort: u8,
+    /// Number of encoder worker threads (`0` = auto `performance_parallelism()`, `1` = single-threaded).
     /// Encoding is 100% bit-identical across all thread counts.
     pub threads: usize,
 }
@@ -306,9 +309,48 @@ impl Default for EncoderConfig {
             clamp_chroma_lf: false,
             compact_sync: false,
             high_churn_fast: false,
+            effort: 0,
             threads: 0,
         }
     }
+}
+
+/// Performance CPU cores on heterogeneous Apple silicon (`hw.perflevel0.physicalcpu`), or the
+/// system's available parallelism elsewhere so slow Efficiency cores do not straggle frame barriers.
+pub(crate) fn performance_parallelism() -> usize {
+    use std::sync::OnceLock;
+    static CORES: OnceLock<usize> = OnceLock::new();
+    *CORES.get_or_init(|| {
+        let total = std::thread::available_parallelism().map_or(1, |n| n.get());
+        #[cfg(target_vendor = "apple")]
+        {
+            use core::ffi::{c_char, c_int, c_void};
+            unsafe extern "C" {
+                fn sysctlbyname(
+                    name: *const c_char,
+                    oldp: *mut c_void,
+                    oldlenp: *mut usize,
+                    newp: *mut c_void,
+                    newlen: usize,
+                ) -> c_int;
+            }
+            let mut count: i32 = 0;
+            let mut len = core::mem::size_of::<i32>();
+            let rc = unsafe {
+                sysctlbyname(
+                    c"hw.perflevel0.physicalcpu".as_ptr(),
+                    (&mut count as *mut i32).cast::<c_void>(),
+                    &mut len,
+                    core::ptr::null_mut(),
+                    0,
+                )
+            };
+            if rc == 0 && count > 0 {
+                return (count as usize).min(total).max(1);
+            }
+        }
+        total.max(1)
+    })
 }
 
 fn effective_threads(cfg_threads: usize, work_units: usize) -> usize {
@@ -316,7 +358,7 @@ fn effective_threads(cfg_threads: usize, work_units: usize) -> usize {
         return 1;
     }
     let t = if cfg_threads == 0 {
-        std::thread::available_parallelism().map_or(1, |n| n.get())
+        performance_parallelism()
     } else {
         cfg_threads
     };

@@ -290,12 +290,14 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
             gscBackend = .cpu
         }
         let fixedGSCQ = opts.has("gsc-q") ? opts.int("gsc-q", 24) : nil
+        let fixedGSCEffort = opts.has("gsc-effort") ? opts.int("gsc-effort", 0) : nil
         let targetPct: Int? = opts.has("av1-target-pct") ? opts.int("av1-target-pct", 40) : nil
         let useComplexity = !opts.has("no-key-complexity")
         encoderFactory = {
             guard $0 == VideoCodec.gsc4 else { return nil }
             let g = GSCRegionEncoder(callbackQueue: .main)
             g.fixedQ = fixedGSCQ
+            g.fixedEffortTier = fixedGSCEffort
             g.targetPercent = targetPct
             g.useKeyComplexity = useComplexity
             g.onWritten = { st in
@@ -346,6 +348,7 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
             gscBackend = .cpu
         }
         let fixedGSCQ = opts.has("gsc-q") ? opts.int("gsc-q", 24) : nil
+        let fixedGSCEffort = opts.has("gsc-effort") ? opts.int("gsc-effort", 0) : nil
         let targetPct: Int? = opts.has("av1-target-pct") ? opts.int("av1-target-pct", 40) : nil
         let useComplexity = !opts.has("no-key-complexity")
         encoderFactory = {
@@ -353,6 +356,7 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
             case VideoCodec.gsc4:
                 let g = GSCRegionEncoder(callbackQueue: .main)
                 g.fixedQ = fixedGSCQ
+                g.fixedEffortTier = fixedGSCEffort
                 g.targetPercent = targetPct
                 g.useKeyComplexity = useComplexity
                 g.onWritten = { st in
@@ -929,7 +933,7 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
     sync requests \(viewer.stats.videoSyncRequests) (answered \(host.stats.videoSyncRequestSyncs))  \
     gate skips: backlog \(host.stats.videoBacklogSkips) pacing \(host.stats.videoPacingSkips) encoder-full \(host.stats.videoEncoderFullSkips)  \
     link: \(host.linkReports) reports, capacity \(String(format: "%.2f", Double(host.linkCapacityBytesPerSecond * 8) / 1e6)) Mbit/s  \
-    regions without AV1 (thin link) \(host.stats.videoRegionsWithoutAV1)  codec upgrades \(host.stats.videoCodecUpgrades)  \
+    regions without AV1 (thin link) \(host.stats.videoRegionsWithoutAV1)  codec upgrades \(host.stats.videoCodecUpgrades)\(host.stats.videoCodecStepDowns > 0 ? "  step-downs \(host.stats.videoCodecStepDowns)" : "")  \
     auto-scale \(autoScaleUS.map { String(format: "at %.1f s", Double($0) / 1e6) } ?? "never")  \
     \(host.stats.videoStreamAborts > 0 || host.stats.videoRung2Fallbacks > 0 ? "aborts \(host.stats.videoStreamAborts) (rung1 \(host.stats.videoRung1Recoveries) rung2 \(host.stats.videoRung2Fallbacks))  " : "")\
     gate at end: rate \(String(format: "%.2f", Double(host.videoRate.rate * 8) / 1e6)) Mbit/s, \
@@ -1133,6 +1137,7 @@ final class BenchPipelinedEncoder: VideoRegionEncoder {
     var codecID: UInt8 { inner.codecID }
     var maxPendingFrames: Int { inner.maxPendingFrames }
     var adaptiveEffortTier: Int { inner.adaptiveEffortTier }
+    var isComputeOverloaded: Bool { inner.isComputeOverloaded }
     var needsPostMotionRefine: Bool { inner.needsPostMotionRefine }
 
     func start(width: Int, height: Int,

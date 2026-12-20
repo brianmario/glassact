@@ -113,6 +113,8 @@ const EF_SUB420_ONLY: u32 = 1 << 13;
 const EF_CHROMA_LF_ONLY: u32 = 1 << 14;
 const EF_COMPACT_SYNC: u32 = 1 << 15;
 const EF_HIGH_CHURN_FAST: u32 = 1 << 16;
+const EF_EFFORT_FAST: u32 = 1 << 17;
+const EF_EFFORT_FASTEST: u32 = 1 << 18;
 
 /// Dynamic rate-control flags matching `GGSC_RATE_FLAG_*` in `glassact_gsc.h`.
 pub const RATE_FLAG_DISABLE_KEY_BOOST: u32 = 1 << 0;
@@ -120,6 +122,8 @@ pub const RATE_FLAG_CLAMP_CHROMA_420: u32 = 1 << 1;
 pub const RATE_FLAG_CLAMP_CHROMA_LF: u32 = 1 << 2;
 pub const RATE_FLAG_COMPACT_SYNC: u32 = 1 << 3;
 pub const RATE_FLAG_HIGH_CHURN_FAST: u32 = 1 << 4;
+pub const RATE_FLAG_EFFORT_FAST: u32 = 1 << 5;
+pub const RATE_FLAG_EFFORT_FASTEST: u32 = 1 << 6;
 
 // Threadgroup width for `k_enc_mb16_pass2b` / `k_enc_pass3a_mb16` (must match `MB16_TG` in `gsc4_encode.metal`)
 const MB16_TG: usize = 32;
@@ -143,6 +147,7 @@ struct StripJob {
     run: fn(*const (), usize),
     ctx: *const (),
     n_workers: usize,
+    total_tasks: usize,
 }
 unsafe impl Send for StripJob {}
 
@@ -154,12 +159,14 @@ struct WorkerPoolState {
 }
 
 struct StripWorkerPool {
-    shared: Arc<(Mutex<WorkerPoolState>, Condvar, Condvar)>,
+    shared: Arc<(Mutex<WorkerPoolState>, Condvar, Condvar, AtomicUsize)>,
     handles: Vec<std::thread::JoinHandle<()>>,
+    max_threads: usize,
 }
 
 impl StripWorkerPool {
     fn new() -> Self {
+        let max_threads = crate::codec::performance_parallelism().clamp(1, MAX_STRIP_THREADS);
         Self {
             shared: Arc::new((
                 Mutex::new(WorkerPoolState {
@@ -170,16 +177,23 @@ impl StripWorkerPool {
                 }),
                 Condvar::new(),
                 Condvar::new(),
+                AtomicUsize::new(0),
             )),
             handles: Vec::new(),
+            max_threads,
         }
     }
 
+    #[inline]
+    fn max_threads(&self) -> usize {
+        self.max_threads
+    }
+
     fn ensure_started(&mut self) {
-        if !self.handles.is_empty() {
+        if !self.handles.is_empty() || self.max_threads <= 1 {
             return;
         }
-        for worker_id in 1..MAX_STRIP_THREADS {
+        for worker_id in 1..self.max_threads {
             let shared = Arc::clone(&self.shared);
             let h = std::thread::spawn(move || {
                 #[cfg(any(target_os = "macos", target_os = "ios"))]
@@ -194,11 +208,11 @@ impl StripWorkerPool {
                     let _ = unsafe { pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0) };
                 }
                 struct PendingGuard<'a> {
-                    shared: &'a (Mutex<WorkerPoolState>, Condvar, Condvar),
+                    shared: &'a (Mutex<WorkerPoolState>, Condvar, Condvar, AtomicUsize),
                 }
                 impl Drop for PendingGuard<'_> {
                     fn drop(&mut self) {
-                        let (lock, _, cv_done) = self.shared;
+                        let (lock, _, cv_done, _) = self.shared;
                         let mut st = lock.lock().unwrap();
                         st.pending -= 1;
                         if st.pending == 0 {
@@ -209,7 +223,7 @@ impl StripWorkerPool {
                 let mut seen_gen = 0u64;
                 loop {
                     let task = {
-                        let (lock, cv_work, _) = &*shared;
+                        let (lock, cv_work, _, _) = &*shared;
                         let mut st = lock.lock().unwrap();
                         while !st.shutdown && st.generation == seen_gen {
                             st = cv_work.wait(st).unwrap();
@@ -219,13 +233,22 @@ impl StripWorkerPool {
                         }
                         seen_gen = st.generation;
                         match st.job {
-                            Some(j) if worker_id <= j.n_workers => Some((j.run, j.ctx)),
+                            Some(j) if worker_id <= j.n_workers => {
+                                Some((j.run, j.ctx, j.total_tasks))
+                            }
                             _ => None,
                         }
                     };
-                    if let Some((run, ctx)) = task {
+                    if let Some((run, ctx, total_tasks)) = task {
                         let _guard = PendingGuard { shared: &shared };
-                        run(ctx, worker_id);
+                        let (_, _, _, next_task) = &*shared;
+                        loop {
+                            let tid = next_task.fetch_add(1, Ordering::Relaxed);
+                            if tid >= total_tasks {
+                                break;
+                            }
+                            run(ctx, tid);
+                        }
                     }
                 }
             });
@@ -233,31 +256,45 @@ impl StripWorkerPool {
         }
     }
 
-    /// Execute `run(ctx, tid)` for `tid in 0..n_threads` (`tid == 0` runs on caller thread),
-    /// blocking until all threads finish before returning.
-    fn dispatch(&mut self, n_threads: usize, ctx: *const (), run: fn(*const (), usize)) {
-        let n = n_threads.clamp(1, MAX_STRIP_THREADS);
-        if n <= 1 {
-            run(ctx, 0);
+    /// Execute `run(ctx, tid)` for `tid in 0..n_tasks` across up to `max_threads` P-cores via
+    /// lock-free work-stealing, blocking until all tasks finish before returning.
+    fn dispatch(&mut self, n_tasks: usize, ctx: *const (), run: fn(*const (), usize)) {
+        let total_tasks = n_tasks.clamp(1, MAX_STRIP_THREADS);
+        let active_threads = total_tasks.min(self.max_threads);
+        if active_threads <= 1 {
+            for tid in 0..total_tasks {
+                run(ctx, tid);
+            }
             return;
         }
         self.ensure_started();
-        let n_workers = n - 1;
+        let n_workers = active_threads - 1;
         {
-            let (lock, cv_work, _) = &*self.shared;
+            let (lock, cv_work, _, next_task) = &*self.shared;
             let mut st = lock.lock().unwrap();
+            next_task.store(0, Ordering::Relaxed);
             st.generation = st.generation.wrapping_add(1);
             st.pending = n_workers;
             st.job = Some(StripJob {
                 run,
                 ctx,
                 n_workers,
+                total_tasks,
             });
             cv_work.notify_all();
         }
-        run(ctx, 0);
         {
-            let (lock, _, cv_done) = &*self.shared;
+            let (_, _, _, next_task) = &*self.shared;
+            loop {
+                let tid = next_task.fetch_add(1, Ordering::Relaxed);
+                if tid >= total_tasks {
+                    break;
+                }
+                run(ctx, tid);
+            }
+        }
+        {
+            let (lock, _, cv_done, _) = &*self.shared;
             let mut st = lock.lock().unwrap();
             while st.pending > 0 {
                 st = cv_done.wait(st).unwrap();
@@ -273,7 +310,7 @@ impl Drop for StripWorkerPool {
             return;
         }
         {
-            let (lock, cv_work, _) = &*self.shared;
+            let (lock, cv_work, _, _) = &*self.shared;
             let mut st = lock.lock().unwrap();
             st.shutdown = true;
             cv_work.notify_all();
@@ -1006,6 +1043,13 @@ impl MetalEncoderSession {
         self.config.clamp_chroma_lf = (flags & RATE_FLAG_CLAMP_CHROMA_LF) != 0;
         self.config.compact_sync = (flags & RATE_FLAG_COMPACT_SYNC) != 0;
         self.config.high_churn_fast = (flags & RATE_FLAG_HIGH_CHURN_FAST) != 0;
+        self.config.effort = if (flags & RATE_FLAG_EFFORT_FASTEST) != 0 {
+            2
+        } else if (flags & RATE_FLAG_EFFORT_FAST) != 0 {
+            1
+        } else {
+            0
+        };
     }
 
     /// Read back the latest GPU-reconstructed `YCoCgFrame` (used for verification/scoring).
@@ -1264,7 +1308,7 @@ impl MetalEncoderSession {
     fn enable_flags(&self) -> u32 {
         let c = &self.config;
         let mut f = 0u32;
-        if c.enable_ibc {
+        if c.enable_ibc && c.effort == 0 {
             f |= EF_IBC;
         }
         if c.enable_patch_cache {
@@ -1273,7 +1317,7 @@ impl MetalEncoderSession {
         if c.enable_palette {
             f |= EF_PALETTE;
         }
-        if c.enable_checkerboard {
+        if c.enable_checkerboard && c.effort < 2 {
             f |= EF_CHECKERBOARD;
         }
         if c.enable_tx_skip {
@@ -1282,11 +1326,17 @@ impl MetalEncoderSession {
         if c.enable_adaptive_chroma {
             f |= EF_ADAPTIVE_CHROMA;
         }
-        if c.enable_qpel {
+        if c.enable_qpel && c.effort < 2 {
             f |= EF_QPEL;
         }
         if c.enable_golden {
             f |= EF_GOLDEN;
+        }
+        if c.effort >= 1 {
+            f |= EF_EFFORT_FAST;
+        }
+        if c.effort >= 2 {
+            f |= EF_EFFORT_FASTEST;
         }
         f
     }
@@ -1296,7 +1346,7 @@ impl MetalEncoderSession {
             return 0;
         }
         let mut f = 0u32;
-        if self.config.clamp_chroma_420 || qstep >= 83 {
+        if self.config.clamp_chroma_420 || self.config.effort >= 1 || qstep >= 83 {
             f |= EF_SUB420_ONLY;
         }
         if self.config.clamp_chroma_lf || qstep >= 330 {
@@ -1462,7 +1512,7 @@ impl MetalEncoderSession {
         let c_rows = bh.div_ceil(8);
 
         let base_qstep = self.config.qstep();
-        let mut qstep = if is_key && self.config.enable_key_boost {
+        let mut qstep = if is_key && self.config.enable_key_boost && self.config.effort == 0 {
             if base_qstep <= 30 {
                 ((base_qstep * 4 + 2) / 5).max(4)
             } else if base_qstep <= 60 {
@@ -1477,10 +1527,11 @@ impl MetalEncoderSession {
         let mut lambda = EncoderConfig::lambda_for(qstep) as f32;
         let mut q_px = qstep as f32 / TX_SCALE as f32;
         let poor_thresh = (total_sbs / 36).clamp(16, 320);
+        let effort = self.config.effort;
         let select_filter_mode = |enable_pf: bool, qs: i32| -> FilterMode {
-            if !enable_pf || qs < 16 {
+            if !enable_pf || qs < if effort >= 2 { 32 } else { 16 } {
                 FilterMode::None
-            } else if qs < 48 {
+            } else if qs < 48 || effort >= 2 {
                 FilterMode::DeblockOnly
             } else {
                 FilterMode::DeblockAndDering
@@ -1537,7 +1588,13 @@ impl MetalEncoderSession {
         }
         let dirty_slots = &dirty_slots[..dirty_len];
 
-        let gmv_hash_step = if width >= 2560 { 4u32 } else { 2u32 };
+        let gmv_hash_step = if self.config.effort >= 2 {
+            8u32
+        } else if width >= 2560 || self.config.effort >= 1 {
+            4u32
+        } else {
+            2u32
+        };
         let b8_vote_step = if bw > 200 { 2u32 } else { 1u32 };
         let ibc_y_stride = if !is_key && width >= 2560 && nblocks > 90_000 {
             2u32
@@ -1623,7 +1680,7 @@ impl MetalEncoderSession {
             // =========================================================================
             // KEY FRAME: ENTIRE ENCODE IN ONE SINGLE MTLCommandBuffer!
             // =========================================================================
-            let skip_key_ibc = self.config.compact_sync || qstep >= 550;
+            let skip_key_ibc = self.config.compact_sync || self.config.effort >= 1 || qstep >= 550;
             let run_key_ibc = self.config.enable_ibc && !skip_key_ibc;
             if skip_key_ibc {
                 uniforms.enable_flags &= !EF_IBC;
@@ -1807,19 +1864,21 @@ impl MetalEncoderSession {
                     enc.dispatch_threads(MTLSize::new(1, 1, 1), MTLSize::new(1, 1, 1));
 
                     // 3–5. GMV qpel vote + dirty reference hash tables + GMV int vote
-                    enc.set_pipeline(&self.psos.pso_gmv_vote_qpel);
-                    enc.set_buffer(0, &self.cur_ycc, 0);
-                    enc.set_buffer(1, &self.recon_dpb, 0);
-                    enc.set_buffer(2, &self.sb32_dec, 0);
-                    enc.set_buffer(3, &self.counters_buf, 0);
-                    enc.set_buffer(4, &self.gmv_qpel_out, 0);
-                    enc.set_bytes(5, &uniforms);
-                    enc.set_buffer(6, &self.src_bgr_dpb, 0);
-                    enc.dispatch_threadgroups_indirect(
-                        &self.indirect_buf,
-                        IND_GMV_QPEL,
-                        MTLSize::new(32, 1, 1),
-                    );
+                    if self.config.enable_qpel && self.config.effort < 2 {
+                        enc.set_pipeline(&self.psos.pso_gmv_vote_qpel);
+                        enc.set_buffer(0, &self.cur_ycc, 0);
+                        enc.set_buffer(1, &self.recon_dpb, 0);
+                        enc.set_buffer(2, &self.sb32_dec, 0);
+                        enc.set_buffer(3, &self.counters_buf, 0);
+                        enc.set_buffer(4, &self.gmv_qpel_out, 0);
+                        enc.set_bytes(5, &uniforms);
+                        enc.set_buffer(6, &self.src_bgr_dpb, 0);
+                        enc.dispatch_threadgroups_indirect(
+                            &self.indirect_buf,
+                            IND_GMV_QPEL,
+                            MTLSize::new(32, 1, 1),
+                        );
+                    }
 
                     if width >= 16 && height >= 16 && !dirty_slots.is_empty() {
                         for &s in dirty_slots {
@@ -1986,7 +2045,13 @@ impl MetalEncoderSession {
                 let mut max_nz_int = 0u32;
                 if ran_gmv {
                     let t_gmv = Instant::now();
-                    let qpel_n = if width >= 2560 { 48 } else { 80 };
+                    let qpel_n = if !self.config.enable_qpel || self.config.effort >= 2 {
+                        0
+                    } else if width >= 2560 {
+                        48
+                    } else {
+                        80
+                    };
                     let (n_gmvs, nz_i) = self.rank_global_mvs_into(qpel_n, &mut global_mvs_buf);
                     global_mvs_len = n_gmvs;
                     max_nz_int = nz_i;
@@ -2029,6 +2094,7 @@ impl MetalEncoderSession {
                 let eff_poor_thresh = uniforms.poor_thresh as usize;
                 let may_have_coarse = sb_changed_count >= eff_poor_thresh;
                 let may_run_inter_ibc = self.config.enable_ibc
+                    && self.config.effort == 0
                     && !high_churn_fast
                     && (ibc_y_stride == 1 || sb_changed_count >= 6);
 
@@ -3056,10 +3122,11 @@ impl MetalEncoderSession {
             for ins in &mut self.row_inserts[..sb64_rows] {
                 ins.clear();
             }
+            let max_workers = self.strip_pool.max_threads();
             let n_threads = if has_coarse || coeff_cursor >= 131_072 {
-                MAX_STRIP_THREADS
+                max_workers
             } else {
-                4
+                4.min(max_workers)
             }
             .min(sb64_rows);
             let next_row = AtomicUsize::new(0);
@@ -3299,7 +3366,7 @@ impl MetalEncoderSession {
             for s in &mut self.coarse_row_syms[..c_rows] {
                 s.clear();
             }
-            let n_cthreads = MAX_STRIP_THREADS.min(c_rows);
+            let n_cthreads = self.strip_pool.max_threads().min(c_rows);
             let next_crow = AtomicUsize::new(0);
             let mut c_counts = [[0u64; TOTAL_FLAT_SYMS]; MAX_STRIP_THREADS];
 
@@ -5110,6 +5177,36 @@ mod tests {
             let g2 = gpu_dec.decode_frame(&r2.bytes).unwrap();
             assert_eq!(enc.recon_ycc(), c2);
             assert_eq!(c2, g2);
+
+            // 4. Adaptive effort Tier 1 (`RATE_FLAG_EFFORT_FAST`) & Tier 2 (`RATE_FLAG_EFFORT_FASTEST`)
+            //    key + inter frames decode bit-exact across CPU & Metal decoders, and clear cleanly back to Tier 0.
+            for &effort_flag in &[RATE_FLAG_EFFORT_FAST, RATE_FLAG_EFFORT_FASTEST] {
+                enc.set_q(28);
+                enc.set_rate_flags(effort_flag);
+                let rek = enc.encode_bgra(&f0, w, h, true).unwrap();
+                assert_eq!(rek.breakdown.b8_ibc, 0);
+                assert_eq!(rek.breakdown.chroma_444, 0);
+                let cek = cpu_dec.decode_frame(&rek.bytes).unwrap();
+                let gek = gpu_dec.decode_frame(&rek.bytes).unwrap();
+                assert_eq!(enc.recon_ycc(), cek);
+                assert_eq!(cek, gek);
+
+                let rei = enc.encode_bgra(&f2, w, h, false).unwrap();
+                assert_eq!(rei.breakdown.b8_ibc, 0);
+                assert_eq!(rei.breakdown.chroma_444, 0);
+                let cei = cpu_dec.decode_frame(&rei.bytes).unwrap();
+                let gei = gpu_dec.decode_frame(&rei.bytes).unwrap();
+                assert_eq!(enc.recon_ycc(), cei);
+                assert_eq!(cei, gei);
+            }
+
+            enc.set_q(24);
+            enc.set_rate_flags(0);
+            let r_back = enc.encode_bgra(&f1, w, h, false).unwrap();
+            let c_back = cpu_dec.decode_frame(&r_back.bytes).unwrap();
+            let g_back = gpu_dec.decode_frame(&r_back.bytes).unwrap();
+            assert_eq!(enc.recon_ycc(), c_back);
+            assert_eq!(c_back, g_back);
         }
     }
 
