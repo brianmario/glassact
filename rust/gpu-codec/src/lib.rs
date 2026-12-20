@@ -32,8 +32,13 @@ pub mod screen;
 pub mod transform;
 
 pub use codec::{
-    DecoderSession, EncoderConfig, EncoderSession, FrameModeBreakdown, FrameResult,
-    GSCC_BIT_DEPTH_8, GSCC_FLAG_PATCH_CACHE, GSCC_LEN, GSCC_VERSION, GscConfigRecord, encode_gscc,
-    parse_gscc,
+    BlockModeCell, BlockVisKind, DecoderSession, EncoderConfig, EncoderSession, FrameModeBreakdown,
+    FrameModeMap, FrameResult, GSCC_BIT_DEPTH_8, GSCC_FLAG_PATCH_CACHE, GSCC_LEN, GSCC_VERSION,
+    GscConfigRecord, ModeParserSession, encode_gscc, parse_gscc, render_mode_overlay_bgra,
+    render_tile64_error_heatmap_bgra,
 };
-pub use color::{QualityMetrics, YCoCgFrame, score_bgra};
+pub use color::{
+    PERCEPTUAL_TIER1A_MIN_SCORE, PERCEPTUAL_TIER1B_MIN_SCORE, PERCEPTUAL_TIER2_MAX_SCORE,
+    QualityMetrics, TILE64_SIZE, Tile64Stats, YCoCgFrame, isqrt_u64, score_bgra,
+    score_single_tile_64, score_tiles_64_cpu, score_tiles_64_detailed_cpu,
+};

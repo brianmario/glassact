@@ -1607,18 +1607,55 @@ extension HostEngine {
             regionSlots[s].shownGeneration = nil
             let reveal = revealUnchanged && shown != nil && regionPixels != nil
             var revealBits = reveal ? [UInt8](repeating: 0, count: (grid.count + 7) / 8) : []
+
+            var scoredPerceptual = false
+            let slotRect = regionSlots[s].pixelRect
+            let sbCols = (slotRect.w + 63) / 64
+            let sbRows = (slotRect.h + 63) / 64
+            let sbCount = sbCols * sbRows
+            if perceptualSettleEnabled,
+               reveal,
+               sendStop,
+               regionSlots[s].startSent,
+               regionSlots[s].codec == VideoCodec.gsc4,
+               regionSlots[s].framesPending == 0,
+               !regionSlots[s].syncRequestPending,
+               sbCount > 0,
+               sbCount <= perceptualTileScores.count,
+               let encoder = regionSlots[s].encoder,
+               let pixels = regionPixels {
+                let byteOff = regionSlots[s].pixelByteOffset
+                if byteOff >= 0, byteOff < pixels.count {
+                    let slice = UnsafeRawBufferPointer(
+                        start: pixels.baseAddress!.advanced(by: byteOff),
+                        count: pixels.count - byteOff
+                    )
+                    scoredPerceptual = perceptualTileScores.withUnsafeMutableBufferPointer { scoresBuf in
+                        let sub = UnsafeMutableBufferPointer(start: scoresBuf.baseAddress, count: sbCount)
+                        return encoder.scorePerceptualTiles(bgra: slice, bytesPerRow: overall.w * 4, into: sub)
+                    }
+                }
+            }
+            if scoredPerceptual {
+                stats.perceptualSettlesScored += 1
+            }
+
             if let shown, sendStop {
                 if reveal, let pixels = regionPixels {
                     for row in r0...r1 {
                         for col in c0...c1 {
                             let idx = row * grid.cols + col
                             let t = ledger[idx]
-                            guard t.ackedHash != 0, t.inflightSeq == 0 else { continue }
+                            let needRevealCheck = t.ackedHash != 0 && t.inflightSeq == 0
+                            guard needRevealCheck || scoredPerceptual else { continue }
                             let (x, y, tw, th) = grid.rect(of: idx)
                             let h = XXH64.hashRows(frame: UnsafeRawBufferPointer(pixels),
                                                    bytesPerRow: overall.w * 4,
                                                    x: x - overall.x, y: y - overall.y, tw: tw, th: th)
-                            if h == t.ackedHash {
+                            if scoredPerceptual {
+                                lastObservedHash[idx] = h
+                            }
+                            if needRevealCheck && h == t.ackedHash {
                                 revealBits[idx >> 3] |= 1 << UInt8(idx & 7)
                                 totalRevealed += 1
                             }
@@ -1643,6 +1680,7 @@ extension HostEngine {
             for row in r0...r1 {
                 for col in c0...c1 {
                     let idx = row * grid.cols + col
+                    let viewerShowsLastVideoFrame = !handoffActive || videoShown[idx]
                     inRegion[idx] = false
                     videoShown[idx] = false
                     handoffDue[idx] = false
@@ -1657,8 +1695,29 @@ extension HostEngine {
                             if ledger[idx].inflightSeq != 0 {
                                 ledger.clearInflight(idx)
                                 ledger.markCold(idx)
+                                if scoredPerceptual {
+                                    stats.perceptualTier1TilesScheduled += 1
+                                }
+                            } else if scoredPerceptual && viewerShowsLastVideoFrame {
+                                let sbIdx = (row - r0) * sbCols + (col - c0)
+                                let score = sbIdx >= 0 && sbIdx < sbCount
+                                    ? perceptualTileScores[sbIdx]
+                                    : UInt16.max
+                                let prio = TileLedger.repaintPriority(forPerceptualScore: score)
+                                ledger.scheduleRepaint(idx, priority: prio)
+                                if prio >= TileLedger.priorityTier1Mild {
+                                    stats.perceptualTier1TilesScheduled += 1
+                                } else {
+                                    stats.perceptualTier2TilesScheduled += 1
+                                    if prio == TileLedger.priorityOverlayExact {
+                                        stats.perceptualOverlayExactTilesScheduled += 1
+                                    }
+                                }
                             } else {
                                 ledger.scheduleRepaint(idx)
+                                if scoredPerceptual {
+                                    stats.perceptualTier1TilesScheduled += 1
+                                }
                             }
                         }
                         continue

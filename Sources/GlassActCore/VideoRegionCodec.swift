@@ -90,6 +90,13 @@ public protocol VideoRegionEncoder: AnyObject {
     /// DPB and wants one low-`Q` inter settle frame once motion pauses (`GSCRegionEncoder`, §4.6).
     /// Default false.
     var needsPostMotionRefine: Bool { get }
+    /// Computes per-`64×64`-tile perceptual distortion scores (`0` = bit-exact RGB;
+    /// `1...48` = perceptually transparent; `> 48` = visible distortion) comparing `bgra`
+    /// (`bytesPerRow >= width * 4`) against the encoder's latest reconstructed reference
+    /// frame in `(width + 63) / 64 × (height + 63) / 64` raster order (`GSCRegionEncoder`, §4.6).
+    /// Returns `false` if unsupported, stopped, or no reference frame is available.
+    func scorePerceptualTiles(bgra: UnsafeRawBufferPointer, bytesPerRow: Int,
+                              into scores: UnsafeMutableBufferPointer<UInt16>) -> Bool
     func stop()
 }
 
@@ -110,6 +117,10 @@ public extension VideoRegionEncoder {
     var maxPendingFrames: Int { HostEngine.videoMaxPendingFrames }
     var adaptiveEffortTier: Int { 0 }
     var needsPostMotionRefine: Bool { false }
+    func scorePerceptualTiles(bgra: UnsafeRawBufferPointer, bytesPerRow: Int,
+                              into scores: UnsafeMutableBufferPointer<UInt16>) -> Bool {
+        false
+    }
 }
 
 /// Video regions — viewer-side per-region decoder session. Same threading contract:

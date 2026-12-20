@@ -11432,3 +11432,229 @@ kernel void k_enc_dering(
         }
     }
 }
+
+// ============================================================================================
+// PER-64x64-TILE HVS PERCEPTUAL SCORER FOR TWO-TIER POST-DISSOLVE SETTLE
+// (Bit-exact integer mirror of `color::score_single_tile_64`, Apple7+ M1+ compatible)
+// ============================================================================================
+
+struct TileScoreUniforms {
+    uint width;
+    uint height;
+    uint plane_stride;
+    uint recon_buf_idx;
+    uint tcols;
+    uint trows;
+    uint _pad0;
+    uint _pad1;
+};
+
+inline uint gsc_isqrt_u64(ulong n) {
+    if (n < 2ul) return uint(n);
+    uint lz = uint(clz(n));
+    uint shift = (63u - lz) & ~1u;
+    ulong bit = 1ul << shift;
+    ulong rem = n;
+    ulong res = 0ul;
+    while (bit != 0ul) {
+        ulong cand = res + bit;
+        res >>= 1;
+        if (rem >= cand) {
+            rem -= cand;
+            res += bit;
+        }
+        bit >>= 2;
+    }
+    return uint(res);
+}
+
+kernel void k_enc_score_tiles_64(
+    device const uchar4* src_bgra [[buffer(0)]],
+    device const short* recon_dpb [[buffer(1)]],
+    device ushort* out_scores [[buffer(2)]],
+    constant TileScoreUniforms& u [[buffer(3)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    uint tx = tgid.x;
+    uint ty = tgid.y;
+    if (tx >= u.tcols || ty >= u.trows) return;
+
+    uint x0 = tx * 64u;
+    uint y0 = ty * 64u;
+    uint tw = (x0 < u.width)  ? min(64u, u.width - x0)  : 0u;
+    uint th = (y0 < u.height) ? min(64u, u.height - y0) : 0u;
+    if (tw == 0u || th == 0u) {
+        if (tid == 0u) out_scores[ty * u.tcols + tx] = 0;
+        return;
+    }
+
+    ulong recon_base = ulong(u.recon_buf_idx) * ulong(u.plane_stride) * 3ul;
+    device const short* ry_plane  = recon_dpb + recon_base;
+    device const short* rco_plane = recon_dpb + recon_base + ulong(u.plane_stride);
+    device const short* rcg_plane = recon_dpb + recon_base + ulong(u.plane_stride) * 2ul;
+
+    uint sub_rows = (th + 7u) >> 3;
+    uint sub_cols = (tw + 7u) >> 3;
+    uint bx = tid >> 3;
+    uint lx = tid & 7u;
+    uint bw = (bx < sub_cols) ? min(8u, tw - bx * 8u) : 0u;
+    bool active_col = (lx < bw);
+
+    uint my_max_rgb_err = 0u;
+    uint my_max_b8 = 0u;
+    ulong my_sum_b8 = 0ul;
+    uint my_num_b8 = 0u;
+
+    for (uint by = 0u; by < sub_rows; ++by) {
+        uint py0 = y0 + by * 8u;
+        uint bh = min(8u, th - by * 8u);
+
+        uint col_err_sum = 0u;
+        uint col_max_pe = 0u;
+        int col_sum_dy = 0;
+        int col_sum_dco = 0;
+        int col_sum_dcg = 0;
+        uint col_flat_pairs = 0u;
+        uint col_active_pairs = 0u;
+        uint col_tex_grad = 0u;
+        int prev_row_sy = 0;
+
+        for (uint ly = 0u; ly < bh; ++ly) {
+            int sy = 0;
+            if (active_col) {
+                uint px = x0 + tid;
+                uint py = py0 + ly;
+                uint idx = py * u.width + px;
+                uchar4 bgra = src_bgra[idx];
+                uchar sb = bgra.x;
+                uchar sg = bgra.y;
+                uchar sr = bgra.z;
+                short3 sycc = rgb_to_ycocg(sr, sg, sb);
+                sy = int(sycc.x);
+                int sco = int(sycc.y);
+                int scg = int(sycc.z);
+
+                short ry_s  = ry_plane[idx];
+                short rco_s = rco_plane[idx];
+                short rcg_s = rcg_plane[idx];
+                uchar3 rrgb = ycocg_to_rgb(ry_s, rco_s, rcg_s);
+
+                uint dr = uint(abs(int(sr) - int(rrgb.x)));
+                uint dg = uint(abs(int(sg) - int(rrgb.y)));
+                uint db = uint(abs(int(sb) - int(rrgb.z)));
+                uint px_rgb_max = max(dr, max(dg, db));
+                my_max_rgb_err = max(my_max_rgb_err, px_rgb_max);
+
+                int dy  = sy - int(ry_s);
+                int dco = sco - int(rco_s);
+                int dcg = scg - int(rcg_s);
+                col_sum_dy  += dy;
+                col_sum_dco += dco;
+                col_sum_dcg += dcg;
+
+                bool neutral_src = (uint(abs(sco)) + uint(abs(scg))) <= 12u;
+                uint w_co = neutral_src ? 3u : 1u;
+                uint w_cg = neutral_src ? 4u : 2u;
+                uint pe = 4u * uint(dy * dy) + w_co * uint(dco * dco) + w_cg * uint(dcg * dcg);
+                col_err_sum += pe;
+                col_max_pe = max(col_max_pe, pe);
+
+                if (ly > 0u) {
+                    uint gv = uint(abs(sy - prev_row_sy));
+                    if (gv <= 2u) col_flat_pairs += 1u;
+                    else if (gv >= 8u) col_active_pairs += 1u;
+                    col_tex_grad += min(gv, 64u);
+                }
+                prev_row_sy = sy;
+            }
+            int left_sy = simd_shuffle_up(sy, 1);
+            if (active_col && lx > 0u) {
+                uint gh = uint(abs(sy - left_sy));
+                if (gh <= 2u) col_flat_pairs += 1u;
+                else if (gh >= 8u) col_active_pairs += 1u;
+                col_tex_grad += min(gh, 64u);
+            }
+        }
+
+        for (ushort off = 4; off >= 1; off >>= 1) {
+            col_err_sum      += simd_shuffle_xor(col_err_sum, off);
+            col_max_pe        = max(col_max_pe, simd_shuffle_xor(col_max_pe, off));
+            col_sum_dy       += simd_shuffle_xor(col_sum_dy, off);
+            col_sum_dco      += simd_shuffle_xor(col_sum_dco, off);
+            col_sum_dcg      += simd_shuffle_xor(col_sum_dcg, off);
+            col_flat_pairs   += simd_shuffle_xor(col_flat_pairs, off);
+            col_active_pairs += simd_shuffle_xor(col_active_pairs, off);
+            col_tex_grad     += simd_shuffle_xor(col_tex_grad, off);
+        }
+
+        if (bx < sub_cols && lx == 0u) {
+            uint npix = bw * bh;
+            uint npairs = bw * (bh > 0u ? (bh - 1u) : 0u) + (bw > 0u ? (bw - 1u) : 0u) * bh;
+            uint mask_q8;
+            if (npairs == 0u || col_flat_pairs * 4u >= npairs) {
+                if (npairs > 0u && col_flat_pairs * 2u >= npairs && col_active_pairs >= 4u) {
+                    mask_q8 = 320u;
+                } else {
+                    mask_q8 = 256u;
+                }
+            } else {
+                uint mean_grad = col_tex_grad / npairs;
+                mask_q8 = (256u * 12u) / (12u + mean_grad);
+            }
+
+            uint mse_x16 = uint((ulong(col_err_sum) * 4ul) / ulong(npix));
+            uint dc_x16 = 0u;
+            if (npairs == 0u || col_flat_pairs * 2u >= npairs) {
+                long dy64  = long(col_sum_dy);
+                long dco64 = long(col_sum_dco);
+                long dcg64 = long(col_sum_dcg);
+                ulong dc_num = ulong(dy64 * dy64) * 4ul
+                             + ulong(dco64 * dco64) * 6ul
+                             + ulong(dcg64 * dcg64) * 6ul;
+                ulong denom = ulong(npix) * ulong(npix);
+                dc_x16 = uint(dc_num / denom);
+            }
+            uint peak_x16 = col_max_pe >> 1;
+            ulong raw_b8_64 = min(ulong(0xFFFFFFFFu),
+                                  ulong(mse_x16) + ulong(dc_x16) + ulong(peak_x16 >> 2));
+            uint masked_b8 = uint((raw_b8_64 * ulong(mask_q8)) >> 8);
+            my_max_b8 = max(my_max_b8, masked_b8);
+            my_sum_b8 += ulong(masked_b8);
+            my_num_b8 += 1u;
+        }
+    }
+
+    uint sg = tid >> 5;
+    uint lane = tid & 31u;
+    uint sg_max_rgb = simd_max(my_max_rgb_err);
+    uint sg_max_b8  = simd_max(my_max_b8);
+    uint sg_num_b8  = simd_sum(my_num_b8);
+    uint sg_sum_lo  = simd_sum(uint(my_sum_b8 & 0xFFFFul));
+    uint sg_sum_hi  = simd_sum(uint(my_sum_b8 >> 16));
+
+    threadgroup uint tg_u[6];
+    threadgroup ulong tg_sum[2];
+    if (lane == 0u) {
+        tg_u[sg]      = sg_max_rgb;
+        tg_u[2u + sg] = sg_max_b8;
+        tg_u[4u + sg] = sg_num_b8;
+        tg_sum[sg]    = (ulong(sg_sum_hi) << 16) + ulong(sg_sum_lo);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid == 0u) {
+        uint tile_max_rgb = max(tg_u[0], tg_u[1]);
+        ushort score = 0;
+        if (tile_max_rgb > 0u) {
+            uint max_b8 = max(tg_u[2], tg_u[3]);
+            uint num_b8 = tg_u[4] + tg_u[5];
+            ulong sum_b8 = tg_sum[0] + tg_sum[1];
+            uint mean_b8 = (num_b8 > 0u) ? uint(sum_b8 / ulong(num_b8)) : 0u;
+            ulong tile_energy = (ulong(max_b8) + ulong(mean_b8)) * 16ul;
+            uint sq = gsc_isqrt_u64(tile_energy);
+            score = ushort(clamp(sq, 1u, 65535u));
+        }
+        out_scores[ty * u.tcols + tx] = score;
+    }
+}

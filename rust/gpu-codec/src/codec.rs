@@ -8228,6 +8228,490 @@ impl DecoderSession {
     }
 }
 
+/// Visual coding-mode classification at `8x8` block granularity for `gpu-codec-bench --dump-modes`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum BlockVisKind {
+    SkipZero = 0,
+    SkipGolden = 1,
+    GlobalSkip = 2,
+    InterNoResid = 3,
+    InterResid = 4,
+    Solid = 5,
+    Palette = 6,
+    Ibc = 7,
+    Cache = 8,
+    IntraCoarse = 9,
+    IntraChecker = 10,
+}
+
+impl BlockVisKind {
+    /// Signature `(R, G, B)` tint and blend weight (`0..=256`, where `0` = pure desaturated luma).
+    #[inline]
+    pub const fn tint(self) -> (u8, u8, u8, u16) {
+        match self {
+            Self::SkipZero => (0, 0, 0, 0),
+            Self::SkipGolden => (255, 195, 40, 128),
+            Self::GlobalSkip => (40, 215, 235, 128),
+            Self::InterNoResid => (80, 150, 255, 116),
+            Self::InterResid => (45, 95, 245, 140),
+            Self::Solid => (175, 95, 255, 128),
+            Self::Palette => (40, 225, 95, 136),
+            Self::Ibc => (245, 70, 195, 136),
+            Self::Cache => (215, 240, 45, 136),
+            Self::IntraCoarse => (255, 145, 40, 136),
+            Self::IntraChecker => (255, 75, 75, 136),
+        }
+    }
+}
+
+/// Per-`8x8`-block mode & partition metadata for `--dump-modes` visualization.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BlockModeCell {
+    pub kind: BlockVisKind,
+    /// Block size in pixels (`8`, `16`, `32`, or `64`).
+    pub block_size: u8,
+    /// Bit 0 = top boundary of coded block, bit 1 = left boundary of coded block.
+    pub edge_mask: u8,
+}
+
+/// Decoded `8x8`-grid mode map of a single `GSC4` frame.
+#[derive(Clone, Debug)]
+pub struct FrameModeMap {
+    pub width: usize,
+    pub height: usize,
+    pub bw: usize,
+    pub bh: usize,
+    pub is_key: bool,
+    pub qstep: i32,
+    pub cells: Vec<BlockModeCell>,
+}
+
+/// Lightweight token-only `GSC4` mode parser (tracks inter-frame rANS priors without allocating
+/// or reconstructing `YCoCgFrame` DPB slots, suitable alongside `--metal` in `gpu-codec-bench`).
+pub struct ModeParserSession {
+    rans_priors: RansModel,
+    dims: Option<(usize, usize)>,
+}
+
+impl Default for ModeParserSession {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ModeParserSession {
+    pub fn new() -> Self {
+        Self {
+            rans_priors: default_rans_model(),
+            dims: None,
+        }
+    }
+
+    pub fn parse_frame_modes(&mut self, data: &[u8]) -> Result<FrameModeMap, &'static str> {
+        if data.len() < 16 {
+            return Err("frame too short");
+        }
+        if &data[0..4] != MAGIC {
+            return Err("bad GSC4 magic");
+        }
+        let width = u16::from_le_bytes([data[4], data[5]]) as usize;
+        let height = u16::from_le_bytes([data[6], data[7]]) as usize;
+        if width == 0 || height == 0 || width > 16384 || height > 16384 {
+            return Err("invalid frame dimensions");
+        }
+        let flags = data[8];
+        let is_key = (flags & 1) != 0;
+        let filter_mode = FilterMode::from_u8((flags >> 1) & 3)?;
+        let has_coarse = (flags & 8) != 0;
+        let qstep = u16::from_le_bytes([data[10], data[11]]) as i32;
+        let chroma_qstep = u16::from_le_bytes([data[12], data[13]]) as i32;
+        if qstep == 0 || chroma_qstep == 0 {
+            return Err("zero qstep");
+        }
+        let mut pos = 14usize;
+        let num_gmvs = data[pos] as usize;
+        pos += 1;
+        if num_gmvs > MAX_GLOBAL_MVS || pos + num_gmvs * 5 + 1 > data.len() {
+            return Err("invalid global_mvs header");
+        }
+        let mut global_mvs = Vec::with_capacity(num_gmvs);
+        for _ in 0..num_gmvs {
+            let ridx = data[pos];
+            if (ridx as usize) >= NUM_REFS {
+                return Err("global mv ref_idx out of bounds");
+            }
+            let gx = i16::from_le_bytes([data[pos + 1], data[pos + 2]]);
+            let gy = i16::from_le_bytes([data[pos + 3], data[pos + 4]]);
+            pos += 5;
+            global_mvs.push((ridx, gx, gy));
+        }
+        let num_ibc_pal = data[pos] as usize;
+        pos += 1;
+        if num_ibc_pal > MAX_IBC_PALETTE || pos + num_ibc_pal * 4 > data.len() {
+            return Err("invalid ibc_palette header");
+        }
+        let mut ibc_palette = Vec::with_capacity(num_ibc_pal);
+        for _ in 0..num_ibc_pal {
+            let dx = i16::from_le_bytes([data[pos], data[pos + 1]]);
+            let dy = i16::from_le_bytes([data[pos + 2], data[pos + 3]]);
+            pos += 4;
+            ibc_palette.push((dx, dy));
+        }
+
+        if is_key {
+            self.rans_priors = default_rans_model();
+            self.dims = Some((width, height));
+        } else if self.dims != Some((width, height)) {
+            return Err("inter frame without matching key frame");
+        }
+
+        let mut dec = RansDecoder::new(data, &mut pos, &ALPHABET_SIZES, &self.rans_priors)?;
+        if pos != data.len() {
+            return Err("trailing bytes after rans stream");
+        }
+        let plan = parse_plan_tokens(
+            &mut dec,
+            width,
+            height,
+            is_key,
+            has_coarse,
+            filter_mode,
+            qstep,
+            chroma_qstep,
+            global_mvs,
+            ibc_palette,
+        )?;
+        dec.finish()?;
+        self.rans_priors = dec.next_priors;
+
+        Ok(build_frame_mode_map(&plan, is_key))
+    }
+}
+
+fn build_frame_mode_map(plan: &FramePlan, is_key: bool) -> FrameModeMap {
+    let bw = plan.width.div_ceil(8);
+    let bh = plan.height.div_ceil(8);
+    let sb_cols = bw.div_ceil(4);
+    let sb_rows = bh.div_ceil(4);
+    let sb64_cols = sb_cols.div_ceil(2);
+    let sb64_rows = sb_rows.div_ceil(2);
+
+    let mut cells = vec![
+        BlockModeCell {
+            kind: BlockVisKind::SkipZero,
+            block_size: 8,
+            edge_mask: 0,
+        };
+        bw * bh
+    ];
+
+    let mut fill_cells = |bx0: usize, by0: usize, span: usize, kind: BlockVisKind, size_px: u8| {
+        let max_dy = span.min(bh.saturating_sub(by0));
+        let max_dx = span.min(bw.saturating_sub(bx0));
+        for dy in 0..max_dy {
+            for dx in 0..max_dx {
+                let edge_mask = u8::from(dy == 0) | (u8::from(dx == 0) << 1);
+                cells[(by0 + dy) * bw + (bx0 + dx)] = BlockModeCell {
+                    kind,
+                    block_size: size_px,
+                    edge_mask,
+                };
+            }
+        }
+    };
+
+    let intra_kind = |mode: IntraPred| -> BlockVisKind {
+        if (mode as u8) <= 5 {
+            BlockVisKind::IntraCoarse
+        } else {
+            BlockVisKind::IntraChecker
+        }
+    };
+
+    let mut sb64_i = 0usize;
+    for sb64y in 0..sb64_rows {
+        for sb64x in 0..sb64_cols {
+            let sb64 = &plan.sb64s[sb64_i];
+            sb64_i += 1;
+            let bx64 = sb64x * 8;
+            let by64 = sb64y * 8;
+            let sbs = match sb64 {
+                Sb64Decision::SkipZero => {
+                    fill_cells(bx64, by64, 8, BlockVisKind::SkipZero, 64);
+                    continue;
+                }
+                Sb64Decision::SkipGolden => {
+                    fill_cells(bx64, by64, 8, BlockVisKind::SkipGolden, 64);
+                    continue;
+                }
+                Sb64Decision::InterGlobalSkip(_) => {
+                    fill_cells(bx64, by64, 8, BlockVisKind::GlobalSkip, 64);
+                    continue;
+                }
+                Sb64Decision::Solid(_) => {
+                    fill_cells(bx64, by64, 8, BlockVisKind::Solid, 64);
+                    continue;
+                }
+                Sb64Decision::Split32(sbs) => sbs,
+            };
+
+            let mut sb_i = 0usize;
+            for sy in 0..2 {
+                let sby = sb64y * 2 + sy;
+                if sby >= sb_rows {
+                    continue;
+                }
+                for sx in 0..2 {
+                    let sbx = sb64x * 2 + sx;
+                    if sbx >= sb_cols {
+                        continue;
+                    }
+                    let sb = &sbs[sb_i];
+                    sb_i += 1;
+                    let bx_sb = sbx * 4;
+                    let by_sb = sby * 4;
+                    match sb {
+                        Sb32Decision::SkipZero => {
+                            fill_cells(bx_sb, by_sb, 4, BlockVisKind::SkipZero, 32);
+                        }
+                        Sb32Decision::SkipGolden => {
+                            fill_cells(bx_sb, by_sb, 4, BlockVisKind::SkipGolden, 32);
+                        }
+                        Sb32Decision::InterGlobalSkip(_) => {
+                            fill_cells(bx_sb, by_sb, 4, BlockVisKind::GlobalSkip, 32);
+                        }
+                        Sb32Decision::Inter { resid, .. } => {
+                            let k = if resid.is_some() {
+                                BlockVisKind::InterResid
+                            } else {
+                                BlockVisKind::InterNoResid
+                            };
+                            fill_cells(bx_sb, by_sb, 4, k, 32);
+                        }
+                        Sb32Decision::Intra { mode, .. } => {
+                            fill_cells(bx_sb, by_sb, 4, intra_kind(*mode), 32);
+                        }
+                        Sb32Decision::Solid(_) => {
+                            fill_cells(bx_sb, by_sb, 4, BlockVisKind::Solid, 32);
+                        }
+                        Sb32Decision::Split16(mbs) => {
+                            let mut mb_i = 0usize;
+                            for my in 0..2 {
+                                let by0 = by_sb + my * 2;
+                                if by0 >= bh {
+                                    continue;
+                                }
+                                for mx in 0..2 {
+                                    let bx0 = bx_sb + mx * 2;
+                                    if bx0 >= bw {
+                                        continue;
+                                    }
+                                    let mb = &mbs[mb_i];
+                                    mb_i += 1;
+                                    match mb {
+                                        Mb16Decision::SkipZero => {
+                                            fill_cells(bx0, by0, 2, BlockVisKind::SkipZero, 16);
+                                        }
+                                        Mb16Decision::SkipGolden => {
+                                            fill_cells(bx0, by0, 2, BlockVisKind::SkipGolden, 16);
+                                        }
+                                        Mb16Decision::Inter { resid, .. } => {
+                                            let k = if resid.is_some() {
+                                                BlockVisKind::InterResid
+                                            } else {
+                                                BlockVisKind::InterNoResid
+                                            };
+                                            fill_cells(bx0, by0, 2, k, 16);
+                                        }
+                                        Mb16Decision::Intra { mode, .. } => {
+                                            fill_cells(bx0, by0, 2, intra_kind(*mode), 16);
+                                        }
+                                        Mb16Decision::Solid(_) => {
+                                            fill_cells(bx0, by0, 2, BlockVisKind::Solid, 16);
+                                        }
+                                        Mb16Decision::Split8(b8s) => {
+                                            let mut b_i = 0usize;
+                                            for dy in 0..2 {
+                                                let by = by0 + dy;
+                                                if by >= bh {
+                                                    continue;
+                                                }
+                                                for dx in 0..2 {
+                                                    let bx = bx0 + dx;
+                                                    if bx >= bw {
+                                                        continue;
+                                                    }
+                                                    let b8 = &b8s[b_i];
+                                                    b_i += 1;
+                                                    let k = match b8 {
+                                                        B8Decision::SkipZero => {
+                                                            BlockVisKind::SkipZero
+                                                        }
+                                                        B8Decision::SkipGolden => {
+                                                            BlockVisKind::SkipGolden
+                                                        }
+                                                        B8Decision::Inter { resid, .. } => {
+                                                            if resid.is_some() {
+                                                                BlockVisKind::InterResid
+                                                            } else {
+                                                                BlockVisKind::InterNoResid
+                                                            }
+                                                        }
+                                                        B8Decision::Intra { mode, .. } => {
+                                                            intra_kind(*mode)
+                                                        }
+                                                        B8Decision::Ibc { .. } => BlockVisKind::Ibc,
+                                                        B8Decision::Cache { .. } => {
+                                                            BlockVisKind::Cache
+                                                        }
+                                                        B8Decision::Palette(_) => {
+                                                            BlockVisKind::Palette
+                                                        }
+                                                    };
+                                                    fill_cells(bx, by, 1, k, 8);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    FrameModeMap {
+        width: plan.width,
+        height: plan.height,
+        bw,
+        bh,
+        is_key,
+        qstep: plan.qstep,
+        cells,
+    }
+}
+
+/// Render a `BGRA8` visual mode-and-partition overlay over `decoded_bgra` (`gpu-codec-bench --dump-modes`).
+pub fn render_mode_overlay_bgra(decoded_bgra: &[u8], map: &FrameModeMap) -> Vec<u8> {
+    let w = map.width;
+    let h = map.height;
+    assert_eq!(decoded_bgra.len(), w * h * 4);
+    let mut out = vec![0u8; w * h * 4];
+    for y in 0..h {
+        let by = y / 8;
+        let ly = y & 7;
+        for x in 0..w {
+            let bx = x / 8;
+            let lx = x & 7;
+            let cell = map.cells[by * map.bw + bx];
+            let i = (y * w + x) * 4;
+            let b = decoded_bgra[i] as u16;
+            let g = decoded_bgra[i + 1] as u16;
+            let r = decoded_bgra[i + 2] as u16;
+            let luma = (77 * r + 150 * g + 29 * b) >> 8;
+
+            let (tr, tg, tb, alpha) = cell.kind.tint();
+            let (mut or, mut og, mut ob) = if alpha == 0 {
+                let dim = ((luma * 145) >> 8) + 28;
+                (dim as u8, dim as u8, dim as u8)
+            } else {
+                let inv = 256 - alpha;
+                (
+                    ((luma * inv + tr as u16 * alpha) >> 8) as u8,
+                    ((luma * inv + tg as u16 * alpha) >> 8) as u8,
+                    ((luma * inv + tb as u16 * alpha) >> 8) as u8,
+                )
+            };
+
+            let on_edge =
+                (ly == 0 && (cell.edge_mask & 1) != 0) || (lx == 0 && (cell.edge_mask & 2) != 0);
+            if on_edge && (cell.kind != BlockVisKind::SkipZero || cell.block_size == 64) {
+                let boost: u16 = match cell.block_size {
+                    64 => 210,
+                    32 => 185,
+                    16 => 160,
+                    _ => 135,
+                };
+                if alpha == 0 {
+                    or = or.saturating_add(18);
+                    og = og.saturating_add(18);
+                    ob = ob.saturating_add(18);
+                } else {
+                    or = ((or as u16 * (256 - boost) + tr as u16 * boost) >> 8) as u8;
+                    og = ((og as u16 * (256 - boost) + tg as u16 * boost) >> 8) as u8;
+                    ob = ((ob as u16 * (256 - boost) + tb as u16 * boost) >> 8) as u8;
+                }
+            }
+
+            out[i] = ob;
+            out[i + 1] = og;
+            out[i + 2] = or;
+            out[i + 3] = 255;
+        }
+    }
+    out
+}
+
+/// Render a `BGRA8` per-`64x64`-tile perceptual tier & distortion heatmap over `decoded_bgra`
+/// (`0` exact = clean untinted luma, `1..=PERCEPTUAL_TIER2_MAX_SCORE` Tier 2 = cool teal,
+/// Tier 1C mild = yellow, Tier 1B moderate = orange, Tier 1A severe = crimson).
+pub fn render_tile64_error_heatmap_bgra(
+    decoded_bgra: &[u8],
+    width: usize,
+    height: usize,
+    stats: &[crate::color::Tile64Stats],
+) -> Vec<u8> {
+    use crate::color::{
+        PERCEPTUAL_TIER1A_MIN_SCORE, PERCEPTUAL_TIER1B_MIN_SCORE, PERCEPTUAL_TIER2_MAX_SCORE,
+        TILE64_SIZE,
+    };
+    assert_eq!(decoded_bgra.len(), width * height * 4);
+    let tcols = width.div_ceil(TILE64_SIZE);
+    let mut out = vec![0u8; width * height * 4];
+    for y in 0..height {
+        let ty = y / TILE64_SIZE;
+        let ly = y % TILE64_SIZE;
+        for x in 0..width {
+            let tx = x / TILE64_SIZE;
+            let lx = x % TILE64_SIZE;
+            let sc = stats[ty * tcols + tx].score;
+            let i = (y * width + x) * 4;
+            let b = decoded_bgra[i] as u16;
+            let g = decoded_bgra[i + 1] as u16;
+            let r = decoded_bgra[i + 2] as u16;
+            let luma = (77 * r + 150 * g + 29 * b) >> 8;
+
+            let (tr, tg, tb, alpha): (u8, u8, u8, u16) = if sc == 0 {
+                (50, 210, 100, 28) // exact: near-pure clean luma with subtle green wash
+            } else if sc <= PERCEPTUAL_TIER2_MAX_SCORE {
+                (45, 195, 220, 88) // Tier 2: perceptually transparent cool teal
+            } else if sc <= PERCEPTUAL_TIER1B_MIN_SCORE {
+                (245, 215, 45, 124) // Tier 1C: mild visible error (yellow)
+            } else if sc <= PERCEPTUAL_TIER1A_MIN_SCORE {
+                (255, 130, 35, 144) // Tier 1B: moderate visible error (orange)
+            } else {
+                (250, 45, 60, 164) // Tier 1A: severe visible error (crimson)
+            };
+
+            let on_tile_grid = ly == 0 || lx == 0;
+            let eff_alpha = if on_tile_grid {
+                (alpha + 64).min(230)
+            } else {
+                alpha
+            };
+            let inv = 256 - eff_alpha;
+            out[i] = ((luma * inv + tb as u16 * eff_alpha) >> 8) as u8;
+            out[i + 1] = ((luma * inv + tg as u16 * eff_alpha) >> 8) as u8;
+            out[i + 2] = ((luma * inv + tr as u16 * eff_alpha) >> 8) as u8;
+            out[i + 3] = 255;
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -8281,6 +8765,36 @@ mod tests {
                 let m = score_bgra(&bgra, &decoded.to_bgra(), w, h);
                 assert!(m.luma_psnr > 28.0, "q={q} f={f} psnr={}", m.luma_psnr);
             }
+        }
+    }
+
+    #[test]
+    fn mode_parser_and_visual_overlays_track_sequence_frames() {
+        let (w, h) = (160, 112);
+        let mut enc = EncoderSession::new(EncoderConfig {
+            q: 24,
+            ..Default::default()
+        });
+        let mut dec = DecoderSession::new(true);
+        let mut mode_parser = ModeParserSession::new();
+        for f in 0..4 {
+            let bgra = make_synthetic_screen_frame(w, h, f);
+            let res = enc.encode_bgra(&bgra, w, h, f == 0);
+            let decoded = dec.decode_frame(&res.bytes).expect("decode");
+            let dec_bgra = decoded.to_bgra();
+            let map = mode_parser
+                .parse_frame_modes(&res.bytes)
+                .expect("parse modes");
+            assert_eq!(map.width, w);
+            assert_eq!(map.height, h);
+            assert_eq!(map.is_key, f == 0);
+            assert_eq!(map.cells.len(), w.div_ceil(8) * h.div_ceil(8));
+            let mode_img = render_mode_overlay_bgra(&dec_bgra, &map);
+            assert_eq!(mode_img.len(), w * h * 4);
+            let stats = crate::color::score_tiles_64_detailed_cpu(&bgra, w * 4, &decoded);
+            assert_eq!(stats.len(), w.div_ceil(64) * h.div_ceil(64));
+            let heat_img = render_tile64_error_heatmap_bgra(&dec_bgra, w, h, &stats);
+            assert_eq!(heat_img.len(), w * h * 4);
         }
     }
 

@@ -482,7 +482,9 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
             : nil
 
         workerQueue.async { [weak self] in
-            if ctx.cancelled.load(ordering: .relaxed) {
+            ctx.encoderLock.lock()
+            defer { ctx.encoderLock.unlock() }
+            if ctx.cancelled.load(ordering: .relaxed) || ctx.encoder == nil {
                 ctx.releaseSlot(slotLease, valid: false)
                 return
             }
@@ -788,6 +790,42 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
         refreshSyncPending = true
     }
 
+    public func scorePerceptualTiles(bgra: UnsafeRawBufferPointer, bytesPerRow: Int,
+                                     into scores: UnsafeMutableBufferPointer<UInt16>) -> Bool {
+        guard let ctx = streamContext,
+              !ctx.cancelled.load(ordering: .relaxed),
+              width > 0, height > 0,
+              bytesPerRow >= width * 4,
+              scores.count >= sbCount,
+              let srcBase = bgra.baseAddress,
+              let dstBase = scores.baseAddress
+        else { return false }
+        let (prefixBytes, ov1) = (height - 1).multipliedReportingOverflow(by: bytesPerRow)
+        if ov1 { return false }
+        let (minBytes, ov2) = prefixBytes.addingReportingOverflow(width * 4)
+        if ov2 || bgra.count < minBytes { return false }
+
+        let srcPtr = srcBase.assumingMemoryBound(to: UInt8.self)
+        let srcLen = bgra.count
+        let outCount = sbCount
+        ctx.encoderLock.lock()
+        defer { ctx.encoderLock.unlock() }
+        guard !ctx.cancelled.load(ordering: .relaxed),
+              !ctx.streamNeedsKey,
+              let enc = ctx.encoder
+        else { return false }
+        var gpuS = 0.0
+        return ggsc_metal_encoder_score_tiles_64(
+            enc,
+            srcPtr,
+            srcLen,
+            bytesPerRow,
+            dstBase,
+            outCount,
+            &gpuS
+        ) != 0
+    }
+
     public func stop() {
         onFrame = nil
         pendingPostMotionRefine.store(false, ordering: .relaxed)
@@ -1089,7 +1127,8 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
         let enablePatchCache: Bool
         let cancelled = Atomic<Bool>(false)
 
-        // Confined to `workerQueue` once `start` returns (until `close()`):
+        // Guarded by `encoderLock` (outermost lock before `rateLock` / `ringLock`):
+        let encoderLock = NSLock()
         private(set) var encoder: OpaquePointer?
         var streamNeedsKey = true
 
@@ -1170,6 +1209,8 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
         }
 
         func close() {
+            encoderLock.lock()
+            defer { encoderLock.unlock() }
             let toFreeEnc: OpaquePointer? = ringLock.withLock {
                 guard !closed else { return nil }
                 closed = true
