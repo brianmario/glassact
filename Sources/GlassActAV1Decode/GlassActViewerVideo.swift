@@ -13,6 +13,25 @@ public extension ViewerVideoDecoders {
         #endif
     }
 
+    /// Pre-warms `GSC4` Metal decoder compute pipelines asynchronously on `.userInitiated` QoS
+    /// when this Mac or iPad has an `Apple7+` GPU whose working set fits 1080p+ `GSC4` (and iPad
+    /// Low Power Mode is off), so opting into `GSC4` later in the session starts warm.
+    static func prepareGSC4Metal(done: (@Sendable (_ ready: Bool) -> Void)? = nil) {
+        let maxWorkingSet = GSCRegionDecoder.recommendedMaxWorkingSetSize
+        guard GSCRegionDecoder.hasCapableGPU,
+              !isIPadLowPowerModeEnabled,
+              GSCRegionDecoder.fitsMetalWorkingSet(
+                  width: 1920,
+                  height: 1080,
+                  maxWorkingSetBytes: maxWorkingSet
+              )
+        else {
+            done?(false)
+            return
+        }
+        GSCRegionDecoder.prepareMetal(done: done)
+    }
+
     /// A Viewer's decoders with Glass Act's own AV1 and `GSC4` decoders (§4.6):
     /// - HEVC from VideoToolbox.
     /// - AV1 when the user opted in (`av1`), from VideoToolbox where this Mac or iPad decodes AV1

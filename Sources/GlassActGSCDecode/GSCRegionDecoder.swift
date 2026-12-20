@@ -1,4 +1,5 @@
 import CoreVideo
+import Darwin
 public import Foundation
 public import GlassActCore
 import GlassActGSCC
@@ -61,6 +62,13 @@ public final class GSCRegionDecoder: NativeVideoRegionDecoder, @unchecked Sendab
     /// the worker session as silently stalled (§5; matches `VTRegionDecoder.defaultDecodeTimeout`).
     public static let defaultDecodeTimeout: DispatchTimeInterval = .milliseconds(500)
 
+    /// Maximum one-time native session initialization window (cold Metal compute pipeline compile
+    /// + 7-frame DPB `MTLBuffer` allocation + 3-buffer `IOSurface` pool pre-warm) before treating
+    /// a wedged driver/compiler as stalled. Per-frame `decodeTimeout` (`500 ms`) begins strictly
+    /// once initialization completes so cold `Apple7` shader compiles never false-trip Rung 1 /
+    /// duplicate DPB rebuilds.
+    public static let defaultInitTimeout: DispatchTimeInterval = .seconds(15)
+
     /// Minimum `IOSurface`-backed `CVPixelBuffer`s kept warm in the native output pool:
     /// 1 rendering in `MetalCanvasRenderer` + 1 held by `ViewerEngine` + 1 decoding off-queue.
     public static let nativePoolBufferCount = 3
@@ -109,17 +117,99 @@ public final class GSCRegionDecoder: NativeVideoRegionDecoder, @unchecked Sendab
         return (ok != 0, patchCache != 0)
     }
 
-    /// Warms and caches the 18 Metal decoder compute pipelines asynchronously (~50 ms cold).
+    /// Warms and caches the 18 Metal decoder compute pipelines asynchronously on `.userInitiated` QoS.
+    /// Concurrent callers coalesce onto a single warmup dispatch and immediately invoke `done`
+    /// once compiled.
     public static func prepareMetal(done: (@Sendable (_ ready: Bool) -> Void)? = nil) {
         guard hasCapableGPU else {
             done?(false)
             return
         }
+        if ggsc_metal_decoder_is_ready() != 0 {
+            if !preparation.isReady {
+                preparation.noteLazyReady()
+            }
+            done?(true)
+            return
+        }
+        guard preparation.begin(done) else { return }
         DispatchQueue.global(qos: .userInitiated).async {
             var secs = 0.0
             let ok = ggsc_metal_decoder_warmup(&secs) != 0
-            done?(ok)
+            let err = ok ? nil : copyWarmupError()
+            preparation.end(ready: ok, error: err)
         }
+    }
+
+    /// Non-blocking check returning `true` once the 18 Metal decoder compute pipelines are cached.
+    public static var isMetalReady: Bool {
+        preparation.isReady || ggsc_metal_decoder_is_ready() != 0
+    }
+
+    /// Cached Metal compiler / pipeline diagnostic if `prepareMetal()` failed, or `nil`.
+    public static var preparationError: String? {
+        preparation.error ?? copyWarmupError()
+    }
+
+    private static func copyWarmupError() -> String? {
+        let fullLen = ggsc_copy_metal_decoder_warmup_error(nil, 0)
+        guard fullLen > 0 else { return nil }
+        var buf = [CChar](repeating: 0, count: fullLen + 1)
+        let copied = buf.withUnsafeMutableBufferPointer { ptr in
+            ggsc_copy_metal_decoder_warmup_error(ptr.baseAddress, ptr.count)
+        }
+        guard copied > 0 else { return nil }
+        let bytes = buf.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }
+        return String(decoding: bytes, as: UTF8.self)
+    }
+
+    private static let preparation = Preparation()
+
+    private final class Preparation: @unchecked Sendable {
+        private let lock = NSLock()
+        private var started = false
+        private var outcome: Bool?
+        private var failureError: String?
+        private var waiting: [@Sendable (Bool) -> Void] = []
+
+        func begin(_ done: (@Sendable (Bool) -> Void)?) -> Bool {
+            let (first, known): (Bool, Bool?) = lock.withLock {
+                if outcome == nil, let done { waiting.append(done) }
+                defer { started = true }
+                return (!started, outcome)
+            }
+            if let known { done?(known) }
+            return first && known == nil
+        }
+
+        func end(ready: Bool, error: String?) {
+            let waiters: [@Sendable (Bool) -> Void] = lock.withLock {
+                started = true
+                outcome = ready
+                failureError = ready ? nil : error
+                defer { waiting = [] }
+                return waiting
+            }
+            for w in waiters { w(ready) }
+        }
+
+        func noteLazyReady() {
+            lock.withLock {
+                if outcome == nil {
+                    started = true
+                    outcome = true
+                    failureError = nil
+                }
+            }
+        }
+
+        var isReady: Bool { lock.withLock { outcome == true } }
+        var error: String? { lock.withLock { failureError } }
+    }
+
+    @inline(__always)
+    private static func uptimeUS() -> UInt64 {
+        clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1_000
     }
 
     public static let maxDimension = 16_384
@@ -147,8 +237,11 @@ public final class GSCRegionDecoder: NativeVideoRegionDecoder, @unchecked Sendab
         private let abandonedState = Mutex(false)
         let usingMetal: Atomic<Bool>
         let wrappedCount = Atomic<Int>(0)
+        let initCompleted = Atomic<Bool>(false)
+        let initElapsedUS = Atomic<UInt64>(0)
         private let width: Int
         private let height: Int
+        private let testInitHook: (@Sendable () -> Void)?
         private let testHook: (@Sendable ([UInt8]) -> TestDecodeAction)?
 
         // Confined strictly to `queue`:
@@ -167,6 +260,7 @@ public final class GSCRegionDecoder: NativeVideoRegionDecoder, @unchecked Sendab
             height: Int,
             allowMetal: Int32,
             requireMetal: Bool,
+            testInitHook: (@Sendable () -> Void)?,
             testHook: (@Sendable ([UInt8]) -> TestDecodeAction)?
         ) {
             let id = Self.nextID.add(1, ordering: .relaxed).newValue
@@ -174,10 +268,18 @@ public final class GSCRegionDecoder: NativeVideoRegionDecoder, @unchecked Sendab
             self.usingMetal = Atomic<Bool>(allowMetal != 0 && GSCRegionDecoder.hasCapableGPU)
             self.width = width
             self.height = height
+            self.testInitHook = testInitHook
             self.testHook = testHook
             wrappedSurfaces.reserveCapacity(GSCRegionDecoder.nativePoolBufferCount + 2)
 
             queue.async { [self] in
+                let initStartUS = GSCRegionDecoder.uptimeUS()
+                defer {
+                    let elapsed = GSCRegionDecoder.uptimeUS() &- initStartUS
+                    initElapsedUS.store(elapsed, ordering: .relaxed)
+                    initCompleted.store(true, ordering: .sequentiallyConsistent)
+                }
+                testInitHook?()
                 guard !isAbandoned else { return }
                 let created: OpaquePointer? = config.withUnsafeBufferPointer { ptr in
                     ggsc_decoder_new_ex(ptr.baseAddress, ptr.count, UInt32(width), UInt32(height), allowMetal, 1)
@@ -405,7 +507,7 @@ public final class GSCRegionDecoder: NativeVideoRegionDecoder, @unchecked Sendab
     public private(set) var lastDecodeStalled = false
     package private(set) var nativeOutput = false
     package var nativeRequiresEvenDimensions: Bool { false }
-    package var hasPendingDecode: Bool { deadlineUS != nil }
+    package var hasPendingDecode: Bool { pendingDecode }
 
     /// Package test inspection: number of persistently wrapped `IOSurface`s in the active native pool.
     package var activeNativePoolSurfaceCount: Int {
@@ -413,6 +515,8 @@ public final class GSCRegionDecoder: NativeVideoRegionDecoder, @unchecked Sendab
     }
 
     private let decodeTimeout: DispatchTimeInterval
+    private let initTimeout: DispatchTimeInterval
+    private let testInitHook: (@Sendable () -> Void)?
     private let testDecodeHook: (@Sendable ([UInt8]) -> TestDecodeAction)?
 
     private var decoder: OpaquePointer?
@@ -425,20 +529,36 @@ public final class GSCRegionDecoder: NativeVideoRegionDecoder, @unchecked Sendab
     private var width = 0
     private var height = 0
     private var awaitingSync = false
+    private var pendingDecode = false
+    private var submitUS: UInt64 = 0
     private var deadlineUS: UInt64?
+    private var initDeadlineUS: UInt64?
+    private var submittedWhileInitializing = false
+    private var sawInitInProgress = false
+    private var postInitDeadlineArmed = false
     private var submissionGeneration: UInt64 = 0
 
     public convenience init(backend: Backend = .auto) {
-        self.init(backend: backend, decodeTimeout: Self.defaultDecodeTimeout, testDecodeHook: nil)
+        self.init(
+            backend: backend,
+            decodeTimeout: Self.defaultDecodeTimeout,
+            initTimeout: Self.defaultInitTimeout,
+            testDecodeHook: nil,
+            testInitHook: nil
+        )
     }
 
     package init(
         backend: Backend = .auto,
         decodeTimeout: DispatchTimeInterval = GSCRegionDecoder.defaultDecodeTimeout,
-        testDecodeHook: (@Sendable ([UInt8]) -> TestDecodeAction)? = nil
+        initTimeout: DispatchTimeInterval = GSCRegionDecoder.defaultInitTimeout,
+        testDecodeHook: (@Sendable ([UInt8]) -> TestDecodeAction)? = nil,
+        testInitHook: (@Sendable () -> Void)? = nil
     ) {
         self.backend = backend
         self.decodeTimeout = decodeTimeout
+        self.initTimeout = initTimeout
+        self.testInitHook = testInitHook
         self.testDecodeHook = testDecodeHook
     }
 
@@ -466,10 +586,20 @@ public final class GSCRegionDecoder: NativeVideoRegionDecoder, @unchecked Sendab
         originY = y
     }
 
+    private func clearPendingSubmission() {
+        pendingDecode = false
+        submitUS = 0
+        deadlineUS = nil
+        initDeadlineUS = nil
+        submittedWhileInitializing = false
+        sawInitInProgress = false
+        postInitDeadlineArmed = false
+    }
+
     package func setNativeOutput(_ enabled: Bool) {
         nativeOutput = enabled
         if !enabled, let box = nativeBox {
-            deadlineUS = nil
+            clearPendingSubmission()
             submissionGeneration &+= 1
             box.abandon()
             nativeBox = nil
@@ -512,6 +642,7 @@ public final class GSCRegionDecoder: NativeVideoRegionDecoder, @unchecked Sendab
                 height: height,
                 allowMetal: allowMetal,
                 requireMetal: backend == .metal,
+                testInitHook: testInitHook,
                 testHook: testDecodeHook
             )
             return true
@@ -554,8 +685,16 @@ public final class GSCRegionDecoder: NativeVideoRegionDecoder, @unchecked Sendab
         let requireKey = awaitingSync
         submissionGeneration &+= 1
         let expectedGen = submissionGeneration
+        pendingDecode = true
+        submitUS = nowUS
         let start = DispatchTime(uptimeNanoseconds: nowUS &* 1000)
-        deadlineUS = (start + decodeTimeout).uptimeNanoseconds / 1000
+        let decodeDeadline = (start + decodeTimeout).uptimeNanoseconds / 1000
+        let initBound = max(decodeDeadline, (start + initTimeout).uptimeNanoseconds / 1000)
+        deadlineUS = decodeDeadline
+        initDeadlineUS = initBound
+        submittedWhileInitializing = !box.initCompleted.load(ordering: .sequentiallyConsistent)
+        sawInitInProgress = false
+        postInitDeadlineArmed = false
 
         box.submit(data: data, requireKey: requireKey, callbackQueue: callbackQueue) { [weak self, weak box] outcome in
             guard let self, let box,
@@ -563,7 +702,7 @@ public final class GSCRegionDecoder: NativeVideoRegionDecoder, @unchecked Sendab
                   self.hasPendingDecode,
                   self.submissionGeneration == expectedGen
             else { return }
-            self.deadlineUS = nil
+            self.clearPendingSubmission()
 
             switch outcome {
             case let .decoded(pixelBuffer, info):
@@ -611,7 +750,36 @@ public final class GSCRegionDecoder: NativeVideoRegionDecoder, @unchecked Sendab
     }
 
     public func checkStall(nowUS: UInt64) -> Bool {
-        guard let deadlineUS, nowUS >= deadlineUS else { return false }
+        guard pendingDecode, let box = nativeBox else { return false }
+        if !box.initCompleted.load(ordering: .sequentiallyConsistent) {
+            sawInitInProgress = true
+            guard let initDeadlineUS, nowUS >= initDeadlineUS else { return false }
+            stats.stalls &+= 1
+            lastDecodeStalled = true
+            return true
+        }
+        var effectiveDeadline = deadlineUS ?? UInt64.max
+        if submittedWhileInitializing {
+            if sawInitInProgress && !postInitDeadlineArmed {
+                postInitDeadlineArmed = true
+                let postStart = DispatchTime(uptimeNanoseconds: nowUS &* 1000)
+                let postDeadline = (postStart + decodeTimeout).uptimeNanoseconds / 1000
+                if postDeadline > effectiveDeadline {
+                    effectiveDeadline = postDeadline
+                    deadlineUS = postDeadline
+                }
+            }
+            let initUS = box.initElapsedUS.load(ordering: .relaxed)
+            if initUS >= 50_000 {
+                let creditedStart = DispatchTime(uptimeNanoseconds: (submitUS &+ initUS) &* 1000)
+                let creditedDeadline = (creditedStart + decodeTimeout).uptimeNanoseconds / 1000
+                if creditedDeadline > effectiveDeadline {
+                    effectiveDeadline = creditedDeadline
+                    deadlineUS = creditedDeadline
+                }
+            }
+        }
+        guard nowUS >= effectiveDeadline else { return false }
         stats.stalls &+= 1
         lastDecodeStalled = true
         return true
@@ -627,7 +795,7 @@ public final class GSCRegionDecoder: NativeVideoRegionDecoder, @unchecked Sendab
     }
 
     package func resetForStreamReplacement() {
-        deadlineUS = nil
+        clearPendingSubmission()
         submissionGeneration &+= 1
         awaitingSync = true
         lastDecodeStalled = false
@@ -639,7 +807,7 @@ public final class GSCRegionDecoder: NativeVideoRegionDecoder, @unchecked Sendab
     }
 
     private func rebuildNativeAfterStall() {
-        deadlineUS = nil
+        clearPendingSubmission()
         submissionGeneration &+= 1
         nativeBox?.abandon()
         nativeBox = nil
@@ -652,6 +820,7 @@ public final class GSCRegionDecoder: NativeVideoRegionDecoder, @unchecked Sendab
                 height: height,
                 allowMetal: storedAllowMetal,
                 requireMetal: backend == .metal,
+                testInitHook: testInitHook,
                 testHook: testDecodeHook
             )
         }
@@ -728,7 +897,7 @@ public final class GSCRegionDecoder: NativeVideoRegionDecoder, @unchecked Sendab
     }
 
     public func stop() {
-        deadlineUS = nil
+        clearPendingSubmission()
         submissionGeneration &+= 1
         nativeBox?.abandon()
         nativeBox = nil

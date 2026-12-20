@@ -1147,9 +1147,15 @@ first negotiated codec whose encoder starts; START carries its id.
   settle pass after a `150–180 ms` pause following `q ≥ 20` motion so
   `k_enc_wake_refine_sbs` re-encodes high-error reference superblocks without
   sending a keyframe), runs bit-exact in-loop deblock/dering postfiltering on GPU
-  (`allow_filter`-gated off sharp UI), and releases DPB `MTLBuffer`s immediately
-  on `stop()`.
-  `GSCRegionDecoder` (18 compute pipelines) runs on all `Apple7+` Macs (M1+) and
+  (`allow_filter`-gated off sharp UI), and pools its `GGSCMetalEncoder`
+  (`MetalEncoderSession::reset`, `< 10 µs`, zero allocations per `INV-7`) plus its
+  3-slot page-aligned input ring across region dissolves and Rung 1 restarts at
+  matching `(width, height)` (`GSCRegionEncoder.SharedSessionPool`, `< 0.2 ms`
+  `start` on `encodeQueue`), evicting immediately on geometry change, after 60 s
+  idle, or on session end (`HostVideoEncoders.releaseIdleResources`).
+  `GSCRegionDecoder` (18 process-wide cached compute pipelines warmed in parallel
+  at `.userInitiated` QoS at app launch via `ViewerVideoDecoders.prepareGSC4Metal`
+  and on session connect) runs on all `Apple7+` Macs (M1+) and
   iPads (A14+/M-series, suppressed under iPadOS Low Power Mode and per-`HELLO`
   `fitsMetalWorkingSet` checks) with a bit-exact CPU `DecoderSession` fallback.
 - **2-region spatial tandem (`WireCaps.videoMultiRegion`, bit 22; `GLASSACT_NO_TANDEM=1`
@@ -1362,11 +1368,18 @@ first negotiated codec whose encoder starts; START carries its id.
 - **Delivery time-budget & two-rung `RESET_STREAM` recovery (`checkVideoDeliveryBudget`):**
   before the link is measured (`startupCap = 3 Mbit/s`), a 5K cold-start sync
   frame (`220–340 KB`) or a sudden mid-session shaper drop can queue 10–15 s of
-  reliable stream bytes on a `200 kbit/s` path. The host tracks FIFO stream
+  reliable stream bytes on a `200 kbit/s` path. The host resets flight tracking
+  (`resetVideoFlightTracking`) across `formRegion`, `dissolveRegion` (after
+  `VIDEO_STOP`), and `revokeMedia()` (with `XPCHostTransport` synchronously
+  converging `videoInFlightBytes` and `videoBacklogBytes` on `abortVideoStream`
+  and `revokeMedia`, and `HostNetworkService` pushing immediate `0`-transition
+  `.transportStats` updates) and tracks FIFO stream
   turnover of `transport.videoInFlightBytes` (`pending + stream.unacked()`)
   against `clamp(1.2 s + 2 × baseRTT, 1.5 s, 3.0 s)` (`+1.0 s` residual-queue
   allowance on Rung 1), sparing flights within `650 ms` of finishing at their
-  measured drain rate:
+  measured drain rate, `< 16 KB` residual flights on Rung 0, and empty-backlog
+  (`videoBacklogBytes == 0`) app-limited sparse `< 125 KB/s` UI streaming or
+  uncongested `< 10 ms` `minRTT` LANs (`srtt < minRTT + 30 ms`):
   - **Rung 1 (compact sync on replacement `'V'` stream):** truncates the queued
     stream via `abortVideoStream()` (QUIC `RESET_STREAM` error `1`), clamps
     `VideoRateController` and `SendGovernor` to the measured drain rate
@@ -1815,9 +1828,13 @@ ACK-bitmap loss:
   a delivered rate (each over ≥ 1 s of the viewer's clock, since bytes land
   in bursts). The capacity is the most delivered over the last 60 s in a
   span queued at both ends: only then is the bottleneck busy. Queued means
-  SRTT − min RTT ≥ 30 ms and the host limited (`hostLimited`: within the
+  SRTT − min RTT ≥ 30 ms (excluding stale `videoSmoothedQueueUS` EWMA tails on
+  `< 10 ms` `minRTT` LAN paths once `videoBacklogBytes == 0`,
+  `queuedDatagramBytes == 0`, and fresh `videoNetworkQueueUS` /
+  `governor.queueDelayUS` are clean) and the host limited (`hostLimited`: within the
   last second the tile governor deferred for the network — excluding
-  CPU/encode-duty-bound or user-capped deferrals — a tick waited on the
+  CPU/encode-duty-bound, user-capped, or `< 10 ms` empty-queue LAN loss/clamp-hold
+  token-bucket self-pacing deferrals — a tick waited on the
   pacer, the video gate skipped on real transport backlog, video backed off
   on a standing network queue, or video waited in the transport; not
   self-imposed video pacing and not a tick waiting on two open batches,
@@ -1853,7 +1870,9 @@ capture (`ScalePressure`) after any of:
   backlogged, and a send gate that skips frames keeps it from backing up:
   in an airport lounge at ~0.3 Mbit/s neither older rule fired.
 - The link-capacity rule counts no app-limited second (the capacity needs
-  the host limited, above), and the video rule none by construction. No
+  the host limited, above, and ignores cached thin-link readings while an
+  uncongested `< 10 ms` `minRTT` LAN path has zero transport backlog and clean
+  instantaneous queue delay), and the video rule none by construction. No
   rule counts a paused second: while the viewer is paused (§4.10) the rung
   isn't evaluated, and a pause or a resume starts every rule over (#144).
 
@@ -2160,10 +2179,11 @@ the bitmap ACK. That covers records that were:
   pre-warmed 3-buffer `IOSurface`-backed `kCVPixelFormatType_32BGRA`
   `CVPixelBufferPool` wrapped via persistent page-aligned
   `MTLDevice.newBufferWithBytesNoCopy:` external buffers (`allocate_own_bgra: false`,
-  zero steady-state allocations and zero CPU copy, enforcing the same 500 ms
-  silent-stall watchdog + non-blocking `abandon()` as `VTRegionDecoder` and
-  falling back cleanly to synchronous CPU `BGRA8` overlay if pool creation ever
-  fails). Each native slot covers
+  zero steady-state allocations and zero CPU copy, bounding one-time cold shader,
+  DPB, and `IOSurface`-pool initialization by `defaultInitTimeout` = 15 s before
+  enforcing the per-frame 500 ms silent-stall watchdog + non-blocking `abandon()`
+  like `VTRegionDecoder`, and falling back cleanly to synchronous CPU `BGRA8`
+  overlay if pool creation ever fails). Each native slot covers
   its declared pixel rect (covering the whole canvas together except any edge
   tiles trimmed for even dimensions, §4.6). The engine retains the latest
   image per slot separately from the canvas, including across STOP until
@@ -2460,7 +2480,10 @@ Negotiation is additive (§12):
     viewers with 0 uni-stream credit accept it too).
   - Tile records ride RFC 9221 `DATAGRAM` frames on the same connection, paced by
     the sender token bucket (§4.9) and gated by `DeliveryRate` congestion window
-    room above the control reserve.
+    room above the control reserve (`Connection::datagram_room` subtracts
+    per-packet QUIC header/AEAD overhead across queued tile and audio datagrams,
+    unsent stream bytes, and a 64 B control-frame cushion so `pumpDatagrams`
+    never overflows `Space::App` `cwnd - res` into `dg_out` self-drops).
   - Limits: 64 bidirectional streams (dynamically replenished via reliable
     `MAX_STREAMS_BIDI` frames as remotely-initiated streams close or reset,
     clearing finished receive slots via `gq_stream_ack_end`; `gq_video_abort_credits`

@@ -684,6 +684,11 @@ public final class HostEngine: @unchecked Sendable {
     /// budget watchdog truncates a stream via `RESET_STREAM`: links draining at or above
     /// `1.0 Mbit/s` let the active frame finish and adapt via `VideoRateController`.
     public static let videoDeliveryAbortMaxDrainBytesPerSecond = 125_000
+    /// Minimum undelivered initial-flight bytes required to trigger a Rung 1 `RESET_STREAM`
+    /// when `transport.videoBacklogBytes == 0`: aborting `< 16 KB` on the wire to transmit
+    /// a `~15–20 KB` compact sync keyframe sends more bytes than letting the flight finish
+    /// and prevents app-limited sparse `< 125 KB/s` UI streaming from false-tripping Rung 1.
+    public static let videoDeliveryMinRung1RemainingBytes = 16_384
     public static let videoRung2SuppressUS: UInt64 = 8_000_000
     public static let cursorFoveaTileRadius = 4
 
@@ -914,6 +919,7 @@ public final class HostEngine: @unchecked Sendable {
     /// keeping the control path open so a final close notice can drain.
     public func revokeMedia() {
         mediaRevoked = true
+        resetVideoFlightTracking()
         deframer.wipeBuffer()
         for s in 0..<regionSlots.count {
             regionSlots[s].encoder?.stop()
@@ -1645,7 +1651,7 @@ public final class HostEngine: @unchecked Sendable {
                 // Queued: a standing queue on the path, and the host holding
                 // back what it had to send (§4.9, #144).
                 if transport.videoBacklogBytes > 0 { noteLimited(nowUS: nowUS) }
-                let queued = (videoSmoothedQueueUS ?? 0) >= VideoRateController.queueLowUS && hostLimited(nowUS: nowUS)
+                let queued = isPathQueuedForLinkEstimate(nowUS: nowUS) && hostLimited(nowUS: nowUS)
                 linkEstimate.noteReceived(bytes: bytes, viewerTUS: tUS, nowUS: nowUS, queued: queued,
                                           limitedSinceUS: limitedSinceUS)
             case let .syncRequest(region, generation):
@@ -1894,6 +1900,39 @@ public final class HostEngine: @unchecked Sendable {
         lastLimitedUS != 0 && Self.elapsedUS(nowUS, since: lastLimitedUS) <= Self.limitedHoldUS
     }
     static let limitedHoldUS: UInt64 = 1_000_000
+    /// Maximum minimum-observed RTT (`10 ms`) classifying a local LAN / Wi-Fi hop.
+    static let lanMaxMinRTTUS: UInt64 = 10_000
+
+    /// True once either `PING`/`PONG` or `transportRTT` proves a `< 10 ms` local path.
+    var isLowRTTLANPath: Bool {
+        let minRTT = min(pingRTTMinUS, transport.transportRTT?.minUS ?? .max)
+        return minRTT > 0 && minRTT < Self.lanMaxMinRTTUS
+    }
+
+    /// True when the network path holds a standing queue suitable for latching a
+    /// `LinkEstimate` capacity ceiling. On `< 10 ms` LAN paths whose outbound transport
+    /// queues are completely empty, requires corroboration from `videoNetworkQueueUS`
+    /// (`min(smoothed, fresh PING)`) and, outside active video, from tile path delay so
+    /// a decaying QUIC `srtt` EWMA tail after a self-inflicted pacer/loss cut cannot
+    /// latch sub-Mbps capacity for 60 s.
+    func isPathQueuedForLinkEstimate(nowUS: UInt64) -> Bool {
+        guard (videoSmoothedQueueUS ?? 0) >= VideoRateController.queueLowUS else {
+            return false
+        }
+        guard isLowRTTLANPath,
+              transport.videoBacklogBytes == 0,
+              transport.queuedDatagramBytes == 0 else {
+            return true
+        }
+        guard (videoNetworkQueueUS ?? 0) >= VideoRateController.queueLowUS else {
+            return false
+        }
+        if !regionActive {
+            return governor.queueDelayUS >= SendGovernor.queueHealthyUS
+                || ackDelayUS >= VideoRateController.queueHighUS
+        }
+        return true
+    }
 
     /// The host held something back just now: extends the limited stretch,
     /// or starts one after a break longer than `limitedHoldUS`.
@@ -1961,7 +2000,18 @@ public final class HostEngine: @unchecked Sendable {
         // Paused (the viewer can't be seen): the host sends nothing, and
         // nothing it reads is evidence (#144).
         guard !contentPaused else { return }
-        let evidence = thinLinkEvidence(nowUS: nowUS)
+        var evidence = thinLinkEvidence(nowUS: nowUS)
+        if evidence > 0, isLowRTTLANPath,
+           transport.videoBacklogBytes == 0,
+           transport.queuedDatagramBytes == 0,
+           (videoNetworkQueueUS ?? 0) < VideoRateController.queueLowUS,
+           governor.queueDelayUS < SendGovernor.queueBuildingUS,
+           ackDelayUS < Self.governorSevereAckDelayUS / 2 {
+            // On an uncongested `< 10 ms` LAN (`0` send backlog and clean live RTT/queue),
+            // a cached low `LinkEstimate` from an earlier pacer/loss recovery window is not
+            // evidence of a sub-4 Mbit/s bottleneck and must not halve the capture.
+            evidence = 0
+        }
         let pixels = grid.width * grid.height
         guard scalePressure.noteSecond(ackSampleUS: ackDelaySampleUS, ackDelayUS: ackDelayUS,
                                        severeAckDelayUS: Self.governorSevereAckDelayUS,
@@ -2584,7 +2634,12 @@ public final class HostEngine: @unchecked Sendable {
             // CPU-limited send rate as the link's capacity).
             let userCapped: Bool
             if case let .capped(cap) = rateLimit { userCapped = cap < governor.autoRate } else { userCapped = false }
-            if !governor.isEncodeBound && !userCapped {
+            let lanLossClampPacing = isLowRTTLANPath
+                && governor.isRecoveringFromLossOrClamp
+                && transport.queuedDatagramBytes == 0
+                && transport.videoBacklogBytes == 0
+                && governor.queueDelayUS < SendGovernor.queueHealthyUS
+            if !governor.isEncodeBound && !userCapped && !lanLossClampPacing {
                 noteLimited(nowUS: nowUS)
             }
         }

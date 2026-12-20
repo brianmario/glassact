@@ -792,17 +792,42 @@ impl<C: Controller> Connection<C> {
     }
 
     /// Approximate congestion-window bytes currently available for outbound datagrams
-    /// (above the control reserve and accounting for datagrams already queued in `dg_out`).
+    /// (above the control reserve and accounting for per-packet header/AEAD framing,
+    /// unsent stream data packed ahead of datagrams, and datagrams already queued in `dg_out`).
     pub fn datagram_room(&self) -> u64 {
         if !self.established || self.peer_max_datagram_frame == 0 || self.dg_out.len >= DGRAM_QUEUE {
             return 0;
         }
         let res = reserve(self.max_packet, self.rec.cc.window());
+        let pkt_overhead = (1 + self.tx_cid.len() + PN_LEN + TAG_LEN + 3) as u64;
+        let audio_wire = (self.audio_out.queued_bytes as u64)
+            .saturating_add((self.audio_out.len as u64).saturating_mul(pkt_overhead));
+        let dg_wire =
+            (self.dg_out.queued_bytes as u64).saturating_add((self.dg_out.len as u64).saturating_mul(pkt_overhead));
+        let stream_wire: u64 = self
+            .streams
+            .iter()
+            .filter(|s| s.send.has_data())
+            .map(|s| s.send.unsent().saturating_add(16))
+            .sum();
+        let ctl_wire = if self.send_handshake_done
+            || self.path_response.is_some()
+            || !self.retire_cids.is_empty()
+            || self.send_max_data
+            || self.send_max_streams_bidi
+            || self.streams.iter().any(|s| s.send_max_stream_data || s.send_reset)
+        {
+            64
+        } else {
+            0
+        };
         self.rec
             .room()
             .saturating_sub(res)
-            .saturating_sub(self.audio_out.queued_bytes as u64)
-            .saturating_sub(self.dg_out.queued_bytes as u64)
+            .saturating_sub(ctl_wire)
+            .saturating_sub(stream_wire)
+            .saturating_sub(audio_wire)
+            .saturating_sub(dg_wire)
     }
 
     /// Initiates a 1-RTT key update (RFC 9001 §6.2). Returns false if the handshake isn't
@@ -2821,5 +2846,62 @@ mod audio_tests {
         assert!(viewer.rec.has_rtt(), "lan rtt seeded");
         assert_eq!(viewer.rec.min_rtt, 2_000);
         assert_eq!(viewer.rec.smoothed_rtt, 2_000);
+    }
+
+    #[test]
+    fn datagram_room_accounts_for_packet_framing_and_unsent_streams_without_self_drops() {
+        let (tx, rx) = test_keys(b"datagram-room-no-self-drops").unwrap();
+        let mut host = Connection::new(tx, 1232);
+        let mut viewer = Connection::new(rx, 1232);
+        host.local_tp = TransportParams::glassact(1232);
+        viewer.local_tp = TransportParams::glassact(1232);
+        viewer.role = Role::Client;
+        host.peer_max_datagram_frame = 1200;
+        viewer.peer_max_datagram_frame = 1200;
+
+        let mut wire = [0u8; 1500];
+        let mut now = 1_000u64;
+
+        // Open a video stream and queue a VIDEO_STOP-sized write alongside a burst of full-size
+        // tile datagrams gated strictly on `host.datagram_room() > 0` (matching QUICTransport's
+        // `pumpDatagrams()` loop before `flush()`).
+        let vid = host
+            .open_stream(true, StreamPriority::Normal)
+            .expect("open video stream");
+        host.stream_write(vid, &[0x56; 320]);
+
+        let max_dg = host.max_datagram_payload();
+        assert!(max_dg >= 1100);
+        let payload = vec![0xA5u8; max_dg];
+
+        for round in 0..8u64 {
+            if round % 2 == 1 {
+                host.stream_write(vid, &[0x77; 480]);
+            }
+            let mut queued_this_round = 0usize;
+            while host.datagram_room() > 0 {
+                assert!(host.send_datagram(now, &payload));
+                queued_this_round += 1;
+            }
+            assert!(queued_this_round > 0, "cwnd must admit datagrams in round {round}");
+            while let Some(n) = host.poll_transmit(now, &mut wire) {
+                now += 50;
+                viewer.recv(now, &mut wire[..n]);
+            }
+            assert_eq!(
+                host.stats.datagrams_dropped_send, 0,
+                "datagram_room()-gated burst must never overflow cwnd - res into dg_out self-drops (round {round})"
+            );
+            assert_eq!(
+                host.dg_out.len, 0,
+                "every datagram admitted by datagram_room() must transmit in the flush (round {round})"
+            );
+
+            viewer.spaces[Space::App as usize].ack_now = true;
+            while let Some(n) = viewer.poll_transmit(now, &mut wire) {
+                now += 50;
+                host.recv(now, &mut wire[..n]);
+            }
+        }
     }
 }

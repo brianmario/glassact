@@ -2206,4 +2206,176 @@ struct GSCMetalEncoderAndLoopTests {
         }
         #expect(converged, "Viewer canvas must converge 100% byte-exact (INV-8) after Tier 1 + Tier 2 drain")
     }
+
+    @Test func nativeDecoderColdInitializationPast500msDoesNotFalseTripWatchdog() throws {
+        guard GSCRegionEncoder.isAvailable, GSCRegionDecoder.hasCapableGPU else { return }
+
+        let width = 256
+        let height = 192
+        let frame0 = Self.syntheticFrame(0, width: width, height: height)
+        let frame1 = Self.syntheticFrame(1, width: width, height: height)
+        let frame2 = Self.syntheticFrame(2, width: width, height: height)
+
+        let encQueue = DispatchQueue(label: "test.gsc4.coldinit.enc")
+        let enc = GSCRegionEncoder(callbackQueue: encQueue)
+        enc.fixedQ = 22
+        let encodedBox = Mutex<[(data: [UInt8], sync: Bool, config: [UInt8]?)]>([])
+        let done = DispatchSemaphore(value: 0)
+        let started = encQueue.sync {
+            enc.start(width: width, height: height) { data, sync, cfg in
+                let count = encodedBox.withLock { arr -> Int in
+                    arr.append((data, sync, cfg))
+                    return arr.count
+                }
+                if count == 3 { done.signal() }
+            }
+        }
+        try #require(started)
+        for (idx, f) in [frame0, frame1, frame2].enumerated() {
+            encQueue.sync {
+                f.withUnsafeBytes { raw in
+                    enc.encode(bgra: raw, forceSync: idx == 0, timeUS: UInt64(idx + 1) * 16_667)
+                }
+            }
+        }
+        try #require(done.wait(timeout: .now() + 10) == .success)
+        encQueue.sync { enc.stop() }
+        let packets = encodedBox.withLock { $0 }
+        let config = try #require(packets[0].config)
+
+        // Simulate a 650 ms cold Apple7 Metal shader compile + DPB/IOSurface allocation (> 500 ms
+        // per-frame `decodeTimeout`) while `ViewerEngine.tick(nowUS:)` polls every 10 ms.
+        let enteredInit = DispatchSemaphore(value: 0)
+        let releaseInit = DispatchSemaphore(value: 0)
+        let dec = GSCRegionDecoder(
+            backend: .metal,
+            decodeTimeout: .milliseconds(500),
+            initTimeout: .seconds(10),
+            testInitHook: {
+                enteredInit.signal()
+                _ = releaseInit.wait(timeout: .now() + 5)
+            }
+        )
+        defer { releaseInit.signal() }
+
+        let applyQueue = DispatchQueue(label: "test.gsc4.coldinit.apply")
+        let viewer = ViewerEngine(
+            transport: InProcLink().b,
+            videoDecoders: ViewerVideoDecoders(caps: WireCaps.videoGSC4) { $0 == VideoCodec.gsc4 ? dec : nil }
+        )
+        let hello = Data(ControlMessage.hello(
+            ver: WireVersion.current, width: UInt16(width), height: UInt16(height),
+            tileSize: 64, pixfmt: PixelFormat.bgra8sRGB, caps: WireCaps.videoGSC4
+        ).encoded())
+
+        let baseUS = MonotonicClock.nowUS
+        applyQueue.sync {
+            viewer.enableNativeVideo(on: applyQueue)
+            viewer.handleControl(hello, nowUS: baseUS)
+            viewer.handleVideo(Data(VideoMessage.start(
+                region: 0, generation: 1, x: 0, y: 0, width: UInt16(width), height: UInt16(height),
+                codec: VideoCodec.gsc4, config: config).encoded()), nowUS: baseUS)
+            for (idx, pkt) in packets.enumerated() {
+                viewer.handleVideo(Data(VideoMessage.frame(
+                    region: 0, generation: 1, seq: UInt32(10 + idx), sync: pkt.sync,
+                    captureUS: UInt64(10 + idx), claims: .all, data: pkt.data).encoded()), nowUS: baseUS)
+            }
+        }
+        try #require(enteredInit.wait(timeout: .now() + 3) == .success)
+
+        // Poll `viewer.tick(nowUS:)` every 10 ms all the way to +650 ms (> 500 ms decodeTimeout)
+        // while one-time native session initialization is still running.
+        for step in 1...65 {
+            applyQueue.sync {
+                viewer.tick(nowUS: baseUS + UInt64(step) * 10_000)
+            }
+        }
+        applyQueue.sync {
+            #expect(dec.hasPendingDecode, "cold init must keep pendingDecode true so ViewerEngine does not drop frame 0")
+            #expect(dec.stats.stalls == 0, "cold init must not trip per-frame 500 ms stall watchdog")
+            #expect(dec.stats.rebuilds == 0, "cold init must not spawn a duplicate DPB rebuild")
+            #expect(viewer.stats.videoDecoderStalls == 0)
+            #expect(viewer.stats.videoDecodeFailures == 0)
+            #expect(viewer.stats.videoSyncRequests == 0)
+        }
+
+        // Release cold init and verify Frame 0 + queued inter Frames 1 & 2 all decode cleanly!
+        releaseInit.signal()
+        let deadline = DispatchTime.now() + .seconds(5)
+        while DispatchTime.now() < deadline,
+              applyQueue.sync(execute: { viewer.stats.videoFramesApplied < 3 }) {
+            Thread.sleep(forTimeInterval: 0.002)
+        }
+        applyQueue.sync {
+            #expect(viewer.stats.videoFramesApplied == 3)
+            #expect(viewer.stats.videoDecoderStalls == 0)
+            #expect(viewer.stats.videoDecodeFailures == 0)
+            #expect(viewer.stats.videoSyncRequests == 0)
+            #expect(dec.stats.stalls == 0 && dec.stats.rebuilds == 0)
+        }
+    }
+
+    @Test func encoderSessionPoolReusesAcrossDissolvesAndReleasesOnGeometryChangeOrSessionEnd() throws {
+        guard GSCRegionEncoder.isAvailable else { return }
+
+        GSCRegionEncoder.releaseCachedResources()
+        let queue = DispatchQueue(label: "test.gsc4.pool.cb")
+        let width = 256
+        let height = 192
+        let f0 = Self.syntheticFrame(0, width: width, height: height)
+        let f1 = Self.syntheticFrame(1, width: width, height: height)
+
+        func runStream(w: Int, h: Int, frames: [[UInt8]]) throws -> ([[UInt8]], Double) {
+            let enc = GSCRegionEncoder(callbackQueue: queue)
+            enc.fixedQ = 24
+            let outBox = Mutex<[[UInt8]]>([])
+            let done = DispatchSemaphore(value: 0)
+            let startNS = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+            let ok = queue.sync {
+                enc.start(width: w, height: h) { data, _, _ in
+                    let n = outBox.withLock { arr -> Int in
+                        arr.append(data)
+                        return arr.count
+                    }
+                    if n == frames.count { done.signal() }
+                }
+            }
+            let startMS = Double(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - startNS) / 1_000_000.0
+            try #require(ok)
+            for (i, f) in frames.enumerated() {
+                queue.sync {
+                    f.withUnsafeBytes { raw in
+                        enc.encode(bgra: raw, forceSync: i == 0, timeUS: UInt64(i + 1) * 16_667)
+                    }
+                }
+            }
+            try #require(done.wait(timeout: .now() + 10) == .success)
+            queue.sync { enc.stop() }
+            return (outBox.withLock { $0 }, startMS)
+        }
+
+        let reusesBefore = GSCRegionEncoder.poolReuseCount
+        let (stream1, _) = try runStream(w: width, h: height, frames: [f0, f1])
+        #expect(GSCRegionEncoder.hasPooledSession, "stopped encoder parks its DPB + ring in the pool")
+
+        let (stream2, warmStartMS) = try runStream(w: width, h: height, frames: [f0, f1])
+        #expect(GSCRegionEncoder.poolReuseCount == reusesBefore + 1, "matching geometry must reuse pooled GPU session")
+        #expect(warmStartMS < 5.0, "pooled session start on encodeQueue must avoid DPB/pthread allocation (\(warmStartMS) ms)")
+        #expect(stream1 == stream2, "reset pooled GPU session must produce 100% bit-exact bitstreams")
+
+        // Geometry change (256×192 -> 320×192) evicts the old resolution without growing poolReuseCount.
+        let reusesMid = GSCRegionEncoder.poolReuseCount
+        let fWide = Self.syntheticFrame(0, width: 320, height: 192)
+        _ = try runStream(w: 320, h: 192, frames: [fWide])
+        #expect(GSCRegionEncoder.poolReuseCount == reusesMid, "geometry change must replace mismatched pooled DPB")
+        #expect(GSCRegionEncoder.hasPooledSession)
+
+        // Session disconnect (`releaseCachedResources`) immediately frees the pooled working set.
+        GSCRegionEncoder.releaseCachedResources()
+        let releaseDeadline = DispatchTime.now() + .seconds(2)
+        while DispatchTime.now() < releaseDeadline, GSCRegionEncoder.hasPooledSession {
+            Thread.sleep(forTimeInterval: 0.005)
+        }
+        #expect(!GSCRegionEncoder.hasPooledSession, "releaseCachedResources() must free idle pooled GPU buffers")
+    }
 }

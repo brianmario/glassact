@@ -2156,7 +2156,10 @@ public final class HostShareServer: @unchecked Sendable {
             }
         }
         let newEngine = makeEngine(on: transport, width: width, height: height, startFrameSeq: seed)
-        if let engine { newEngine.continueSession(from: engine) }
+        if let oldEngine = engine {
+            newEngine.continueSession(from: oldEngine)
+            oldEngine.revokeMedia()
+        }
         engine = newEngine
         captureScope.setCaptureSize(width: width, height: height)
         newEngine.start(nowUS: MonotonicClock.nowUS)
@@ -2536,7 +2539,9 @@ public final class HostShareServer: @unchecked Sendable {
         encodeQueue.async { [weak self] in
             self?.finalizePendingDiagnosticsCollectOnDisconnect()
             self?.releaseHeldInput()
+            self?.engine?.revokeMedia()
             self?.engine = nil
+            self?.options.videoEncoders.releaseIdleResources()
             self?.sessionTransport = nil
             self?.engineAwaitsFrame = nil
             self?.engineStartPending = false

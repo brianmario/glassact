@@ -1304,7 +1304,7 @@ public final class ViewerController: @unchecked Sendable {
             let offset = self.engine.hostClockOffsetEstimateUS.map { String(format: "%.1f", Double($0) / 1000) } ?? "na"
             let codec = self.engine.activeVideoCodec.map(VideoCodec.name) ?? "off"
             let grid = self.engine.grid.map { "\($0.width)x\($0.height)" } ?? "none"
-            let engineFields = stats.intervalFields(since: previous ?? stats, seconds: seconds)
+            let engineFields = stats.intervalFields(since: previous ?? ViewerStats(), seconds: seconds)
             DispatchQueue.main.async {
                 self.telemetryPrevStats = stats
                 SessionLog.shared.write("stats", String(format: "interval_s=%.1f", seconds)
