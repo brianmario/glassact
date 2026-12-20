@@ -464,6 +464,67 @@ pub unsafe extern "C" fn ggsc_metal_encoder_encode_bgra(
     }
 }
 
+/// Scores each `64x64` tile of `bgra` (`src_row_bytes >= width * 4`) against the encoder's latest
+/// reconstructed DPB picture on the Metal GPU (`k_enc_score_tiles_64`), writing `tcols * trows`
+/// `u16` perceptual scores (`0` = bit-exact RGB, `1..=65535` = linear perceptual distortion) into
+/// `out_scores`. Returns `1` on success, `0` on invalid arguments or when no frame has been encoded.
+///
+/// # Safety
+/// `enc` must be valid for exclusive access; `bgra` readable for `bgra_len` bytes; `out_scores`
+/// writable for `out_scores_len` `u16` elements; `out_gpu_s` null or writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ggsc_metal_encoder_score_tiles_64(
+    enc: *mut GGSCMetalEncoder,
+    bgra: *const u8,
+    bgra_len: usize,
+    src_row_bytes: usize,
+    out_scores: *mut u16,
+    out_scores_len: usize,
+    out_gpu_s: *mut f64,
+) -> c_int {
+    #[cfg(target_os = "macos")]
+    {
+        if enc.is_null()
+            || bgra.is_null()
+            || out_scores.is_null()
+            || bgra_len == 0
+            || out_scores_len == 0
+        {
+            return 0;
+        }
+        // SAFETY: caller upholds disjoint readable `bgra`, writable `out_scores`, and exclusive `enc`.
+        let session = unsafe { &mut (*enc).inner };
+        let src = unsafe { slice::from_raw_parts(bgra, bgra_len) };
+        let dst = unsafe { slice::from_raw_parts_mut(out_scores, out_scores_len) };
+        let res = catch_unwind(AssertUnwindSafe(|| {
+            session.score_tiles_64_bgra(src, src_row_bytes, dst)
+        }));
+        let Ok(Ok(gpu_s)) = res else {
+            return 0;
+        };
+        if !out_gpu_s.is_null() {
+            // SAFETY: caller guarantees `out_gpu_s` is writable when non-null.
+            unsafe {
+                *out_gpu_s = gpu_s;
+            }
+        }
+        1
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (
+            enc,
+            bgra,
+            bgra_len,
+            src_row_bytes,
+            out_scores,
+            out_scores_len,
+            out_gpu_s,
+        );
+        0
+    }
+}
+
 /// Compiles and caches the 18 `GSC4` Metal decoder compute pipelines process-wide (macOS & iPadOS).
 /// Writes compile duration in seconds to `out_compile_s` when non-null. Returns `1` on success.
 ///

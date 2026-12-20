@@ -817,7 +817,12 @@ lossy pixels), `lossyAckedHash` (transient lossy content acknowledged, never
 valid as a DELTA/SCROLL base), `inflightHash`, `inflightSeq` and `inflightLossy`.
 
 The ledger also holds:
-- `pendingRepaint`: cold tiles owed a repaint (including settled lossy tiles);
+- `pendingRepaint`: cold tiles owed a repaint (including settled lossy tiles),
+  partitioned into five O(1)-counted priority buckets `0...4` (`repaintPriority`,
+  defaulting to `priorityDefault = 4`; on a `GSC4` video dissolve, perceptual tile
+  scores classify tiles into Tier 1 buckets `4` / `3` / `2` for `score > 48` and
+  Tier 2 buckets `1` for sub-JND `1...48` and `0` for `score == 0` overlay-exact
+  tiles, promoting back to `4` on fresh user damage, timeout, or NACK);
 - `carry`: warm tiles the governor deferred;
 - `lossyPending`: tiles whose latest viewer paint is (or may be) lossy and that
   owe an exact lossless settle once still (INV-8).
@@ -867,9 +872,19 @@ residuals into the fresh set (`worklistFresh`).
   `pendingRepaint`) lazily from `TileLedger` in bounded batches
   (`min(governorBudget, owedCap)`, capped at 50 ms of the send rate), counting
   unvisited eligible owed tiles toward `governorDeferred` without hashing them.
+  When a `GSC4` post-dissolve perceptual settle is active (`ledger.hasMultiTierRepaint`),
+  Pass 0 admits only tiles whose content actually changed since dissolve
+  (`h != lastObservedHash[idx]`, promoting any touched repaint tile to bucket `4`
+  and recording pre-computed hashes in `prehashedSlot` for unchanged full-scan
+  candidates so they aren't hashed twice), then Pass 1 drains warm `carry` ahead
+  of perceptual `pendingRepaint` buckets `4 → 3 → 2` (Tier 1, visible error)
+  `→ 1 → 0` (Tier 2, sub-JND and overlay-exact, halving bucket `0`'s per-tile
+  admission estimate to `max(512, estimate / 2)` for compact UI chrome while still
+  charging exact packed bytes to `governor.tokens`).
   When a visible pointer position is known (`publishCursor` / pointer `INPUT`),
   pass 1 pops owed tiles inside the `9×9` (`cursorFoveaTileRadius = 4`,
-  `576×576 px`) cursor neighborhood first (`TileLedger.popOwedAround`) before
+  `576×576 px`) cursor neighborhood first (`TileLedger.popOwedAround` /
+  `popCarryAround` / `popRepaintAround`) before
   sweeping the rest of the screen via the rotating `rotor`, so the active focus
   area settles sharp first on thin links without stranding off-cursor tiles.
 - A rotor varies the starting tile from tick to tick.
@@ -1545,7 +1560,27 @@ stale frames in flight. A frame waiting is latency only while the encoder is beh
 - The viewer decodes into an overlay buffer, never into the canvas.
 - On dissolve, STOP carries a **reveal bitmap**: tiles whose last frame hash
   equals `ackedHash` return to the canvas for free. The rest are repainted
-  through the tile path.
+  through the tile path (`INV-8`).
+- **Two-tier perceptual post-dissolve settle (`GSC4`, `GLASSACT_NO_PERCEPTUAL_SETTLE=1`
+  to disable):** because the Viewer keeps holding the dissolved video overlay
+  underneath unrevealed tiles until each tile's lossless record arrives, the
+  order in which cold repaint tiles drain determines how quickly visible coding
+  artifacts disappear. Before stopping a single-region `GSC4` encoder (`slot.encoder.stop()`),
+  `dissolveRegion` invokes `VideoRegionEncoder.scorePerceptualTiles`
+  (`GSCRegionEncoder` → `ggsc_metal_encoder_score_tiles_64` / `k_enc_score_tiles_64`,
+  one 32-thread `Apple7+` Metal SIMD threadgroup per `64×64` tile comparing the
+  GPU-resident `YCoCg-R` reference reconstruction `recon_dpb[prev_slots[0]]`
+  against `regionPixels` via `score = clamp(0.70·rmse + 0.30·max_err, 0, 255)` in
+  `4×` quarter-step `YCoCg` units, `0` steady-state heap allocations per `INV-7`
+  under `StreamContext.encoderLock`), syncs `lastObservedHash` on cold repaint
+  tiles against `regionHashes` so full-scan ticks distinguish fresh post-dissolve
+  user input from unchanged dissolve debt, and assigns each cold tile's
+  `TileLedger` repaint bucket (`4` for `> 112`, `3` for `65...112`, `2` for
+  `49...64` in Tier 1; `1` for sub-JND `1...48` and `0` for `score == 0`
+  already-exact overlay tiles in Tier 2). Every cold tile remains queued in
+  `pendingRepaint` and drains to byte-exact lossless (`INV-8`) with zero wire or
+  capability changes (`WireVersion.current` and `GSCC_VERSION = 1` unchanged),
+  working transparently with every released Viewer.
 
 **Per-tile handoff:**
 - Frames carry claims (§3.7). A generation's first frame claims every tile.

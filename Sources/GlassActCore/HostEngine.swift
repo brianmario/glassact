@@ -144,6 +144,14 @@ public struct HostStats: Sendable {
     /// counted in batchesDropped).
     public var pacerBacklogSkips = 0
     public var videoColdStarts = 0
+    /// Number of `GSC4` region dissolves scored per-`64×64`-tile on the Metal GPU (`k_enc_score_tiles_64`).
+    public var perceptualSettlesScored = 0
+    /// Post-dissolve repaint tiles scheduled in Tier 1 (`score > 48`, visible repair).
+    public var perceptualTier1TilesScheduled = 0
+    /// Post-dissolve repaint tiles scheduled in Tier 2 (`score <= 48`, perceptually transparent / exact).
+    public var perceptualTier2TilesScheduled = 0
+    /// Subset of `perceptualTier2TilesScheduled` whose `GSC4` overlay was already RGB bit-exact (`score == 0`).
+    public var perceptualOverlayExactTilesScheduled = 0
 }
 
 /// §4 — host engine.
@@ -648,6 +656,11 @@ public final class HostEngine: @unchecked Sendable {
         ProcessInfo.processInfo.environment["GLASSACT_NO_CRISP_LAN"] != "1"
     }()
     public var crispLANMotionGating = HostEngine.crispLANEnvEnabled
+    /// Two-tier perceptual post-dissolve settle for `GSC4` (§4.6, §4.9).
+    static let perceptualSettleEnvEnabled: Bool = {
+        ProcessInfo.processInfo.environment["GLASSACT_NO_PERCEPTUAL_SETTLE"] != "1"
+    }()
+    public var perceptualSettleEnabled = HostEngine.perceptualSettleEnvEnabled
     var crispGate = CrispMotionGate()
     /// Wall-time quiet limit at `videoQuietTicksLimit`, scaled with the
     /// adaptive limit (captures may stop entirely on a static screen).
@@ -784,6 +797,10 @@ public final class HostEngine: @unchecked Sendable {
     var hashResults: ContiguousArray<UInt64>
     var candidateMark: ContiguousArray<UInt32>
     var candidateEpoch: UInt32 = 0
+    /// Pre-allocated per-tile `GSC4` perceptual distortion scores and Pass 0 pre-hashed slot map (`INV-7`).
+    var perceptualTileScores: ContiguousArray<UInt16>
+    private var prehashedSlot: ContiguousArray<Int32>
+    private var prehashedTiles = ContiguousArray<Int32>()
     /// Dirty tiles of captures whose tick returned before collecting
     /// candidates (INV-4 skip, pause). Dirty rects
     /// are deltas against the PREVIOUS capture: drop a tick's rects and the
@@ -1230,6 +1247,9 @@ public final class HostEngine: @unchecked Sendable {
         ledger = TileLedger(count: grid.count)
         hashResults = ContiguousArray(repeating: 0, count: grid.count)
         candidateMark = ContiguousArray(repeating: 0, count: grid.count)
+        perceptualTileScores = ContiguousArray(repeating: 0, count: grid.count)
+        prehashedSlot = ContiguousArray(repeating: -1, count: grid.count)
+        prehashedTiles.reserveCapacity(grid.count)
         missedDirty = ContiguousArray(repeating: false, count: grid.count)
         missedDirtyTiles.reserveCapacity(grid.count)
         let tileBytes = TileGrid.tileSize * TileGrid.tileSize * 4
@@ -1714,6 +1734,7 @@ public final class HostEngine: @unchecked Sendable {
         webpl10Enabled = previous.webpl10Enabled
         tandemEnabled = previous.tandemEnabled
         tandemMinPixels = previous.tandemMinPixels
+        perceptualSettleEnabled = previous.perceptualSettleEnabled
         if let q = previous.clientQuality {
             applyQualityPolicy(scalePct: q.scalePct, floor: q.floor, preferSharpness: q.preferSharpness,
                                preferSmoothness: q.preferSmoothness)
@@ -2191,130 +2212,367 @@ public final class HostEngine: @unchecked Sendable {
         var exhaustedAt = -1
         let owedCap = max(estimate, governor.rate(rateLimit) * Self.owedBurstUS / 1_000_000)
         var owedSpent = 0
+        let multiTierSettle = !regionActive && firstBatchSent && ledger.hasMultiTierRepaints
 
-        // Pass 0: fresh dirty-rect (or full-scan) tiles in `worklist[0..<worklistFresh]`.
-        if worklistFresh > 0 {
-            var start = 0
-            if governor.rotor > 0 {
-                while start < worklistFresh && Int(worklist[start]) < governor.rotor { start += 1 }
-                if start == worklistFresh { start = 0 }
+        if multiTierSettle {
+            defer {
+                for t in prehashedTiles { prehashedSlot[Int(t)] = -1 }
+                prehashedTiles.removeAll(keepingCapacity: true)
             }
-            for n in 0..<worklistFresh {
-                let i = (start + n) % worklistFresh
-                let idx = Int(worklist[i])
-                let h = hashResults[i]
-                let isRepaint = ledger.isPendingRepaint(idx)
-                if isRepaint { tickSettleVolunteers += 1 }
-                let unchangedRepaint = isRepaint && !governor.isFastLinkStart && !governor.slowStart
-                    && firstBatchSent && h == lastObservedHash[idx]
-                let allowLossy = lossyMode
-                    && tileChurnCount[idx] >= Self.lossyChurnMinRepeats
-                    && Self.elapsedUS(nowUS, since: tileChangedUS[idx]) < lossySettleStillUS
-                if ledger.qualifies(idx, hash: h, allowLossy: allowLossy) {
-                    guard governorBudget > 0 && (!unchangedRepaint || owedSpent < owedCap) else {
-                        governorDeferred += 1
-                        if !unchangedRepaint { freshDeferred += 1 }
-                        if exhaustedAt < 0 { exhaustedAt = idx }
-                        // A deferred tile is owed a send that dirty rects may
-                        // never volunteer again: capture only reports tiles whose
-                        // pixels CHANGE, and "qualified" means "differs from the
-                        // ACKed copy", not "still changing" — a tile that changed
-                        // once and lost the budget would otherwise sit stale for
-                        // as long as captures stay busy elsewhere. COLD tiles
-                        // (cold start, dissolve repaint, timeout, NACK) re-arm
-                        // pendingRepaint — they are settle work. WARM tiles ride
-                        // the separate carry mask, which re-volunteers them
-                        // without counting as settle volunteers.
-                        deferQualifiedTile(idx)
+
+            // Pass 0 (two-tier perceptual settle): admit genuinely fresh changes immediately
+            // ahead of owed repaints; stash unchanged qualifying repaint candidates in
+            // `prehashedSlot` so Pass 1 drains them strictly in 5-bucket perceptual order
+            // (`4 -> 3 -> 2` Tier 1 ahead of `1 -> 0` Tier 2) with zero re-hashing.
+            if worklistFresh > 0 {
+                var start = 0
+                if governor.rotor > 0 {
+                    while start < worklistFresh && Int(worklist[start]) < governor.rotor { start += 1 }
+                    if start == worklistFresh { start = 0 }
+                }
+                for n in 0..<worklistFresh {
+                    let i = (start + n) % worklistFresh
+                    let idx = Int(worklist[i])
+                    let h = hashResults[i]
+                    let isRepaint = ledger.isPendingRepaint(idx)
+                    if isRepaint && h == lastObservedHash[idx] {
+                        if ledger.qualifies(idx, hash: h, allowLossy: false) {
+                            prehashedSlot[idx] = Int32(i)
+                            prehashedTiles.append(Int32(idx))
+                        } else {
+                            ledger.clearOwed(idx)
+                        }
                         continue
                     }
-                    governorBudget -= estimate
-                    if unchangedRepaint { owedSpent += estimate }
-                    ledger.clearOwed(idx)
-                    lossyTryFlags[qualTiles.count] = allowLossy ? 1 : 0
-                    qualTiles.append(worklist[i])
-                    qualHashes.append(h)
-                } else if !allowLossy || h == ledger[idx].ackedHash {
-                    ledger.clearOwed(idx)
+                    if isRepaint {
+                        // Host pixels changed after dissolve: the Viewer's frozen overlay on this
+                        // tile is now stale, so promote it to top priority even if deferred below.
+                        ledger.promoteRepaintToDefault(idx)
+                        tickSettleVolunteers += 1
+                    }
+                    let allowLossy = lossyMode
+                        && tileChurnCount[idx] >= Self.lossyChurnMinRepeats
+                        && Self.elapsedUS(nowUS, since: tileChangedUS[idx]) < lossySettleStillUS
+                    if ledger.qualifies(idx, hash: h, allowLossy: allowLossy) {
+                        guard governorBudget > 0 else {
+                            governorDeferred += 1
+                            freshDeferred += 1
+                            if exhaustedAt < 0 { exhaustedAt = idx }
+                            deferQualifiedTile(idx)
+                            continue
+                        }
+                        governorBudget -= estimate
+                        ledger.clearOwed(idx)
+                        lossyTryFlags[qualTiles.count] = allowLossy ? 1 : 0
+                        qualTiles.append(worklist[i])
+                        qualHashes.append(h)
+                    } else if !allowLossy || h == ledger[idx].ackedHash {
+                        ledger.clearOwed(idx)
+                    }
                 }
             }
-        }
 
-        // Pass 1: owed tiles (carry, then pendingRepaint), popped and hashed
-        // in bounded batches matching the remaining budget. If any popped tile
-        // reverted to its ACKed copy (doesn't qualify), it drops out and the
-        // loop pulls another small batch until budget or owed queues empty.
-        var owedRotor = exhaustedAt >= 0 ? exhaustedAt : governor.rotor
-        while ledger.hasOwed {
-            let owedBudget = min(governorBudget, owedCap - owedSpent)
-            guard owedBudget > 0 else { break }
-            let need = (owedBudget + estimate - 1) / estimate
-            let batchStart = worklist.count
-            var popped = 0
-            var settlePopped = 0
-            if let cursor = cursorTile {
-                let fovea = ledger.popOwedAround(
-                    col: cursor.col,
-                    row: cursor.row,
-                    cols: grid.cols,
-                    rows: grid.rows,
-                    radius: Self.cursorFoveaTileRadius,
-                    limit: need,
-                    skip: { candidateMark[$0] == candidateEpoch },
-                    drop: { videoHolds($0) },
-                    into: { idx in
-                        candidateMark[idx] = candidateEpoch
-                        worklist.append(Int32(idx))
+            let capUnchangedRepaints = !governor.isFastLinkStart && !governor.slowStart
+            let repaintCap = capUnchangedRepaints ? owedCap : Int.max
+
+            var owedRotor = exhaustedAt >= 0 ? exhaustedAt : governor.rotor
+
+            // Pass 1a: warm deferred `carry` tiles ahead of cold `pendingRepaint` buckets.
+            while ledger.carryCount > 0 {
+                let owedBudget = min(governorBudget, repaintCap - owedSpent)
+                guard owedBudget > 0 else { break }
+                let need = (owedBudget + estimate - 1) / estimate
+                let batchStart = worklist.count
+                var popped = 0
+                if let cursor = cursorTile {
+                    let fovea = ledger.popCarryAround(
+                        col: cursor.col,
+                        row: cursor.row,
+                        cols: grid.cols,
+                        rows: grid.rows,
+                        radius: Self.cursorFoveaTileRadius,
+                        limit: need,
+                        skip: { candidateMark[$0] == candidateEpoch },
+                        drop: { videoHolds($0) },
+                        into: { idx in
+                            candidateMark[idx] = candidateEpoch
+                            worklist.append(Int32(idx))
+                        }
+                    )
+                    popped += fovea.popped
+                    tickSettleVolunteers += fovea.settlePopped
+                }
+                if popped < need && ledger.carryCount > 0 {
+                    let rest = ledger.popCarry(
+                        limit: need - popped,
+                        from: owedRotor,
+                        skip: { candidateMark[$0] == candidateEpoch },
+                        drop: { videoHolds($0) },
+                        into: { idx in
+                            candidateMark[idx] = candidateEpoch
+                            worklist.append(Int32(idx))
+                        }
+                    )
+                    popped += rest.popped
+                    tickSettleVolunteers += rest.settlePopped
+                    owedRotor = rest.nextRotor
+                }
+                guard popped > 0 else { break }
+                hashCandidates(frame: frame, bytesPerRow: bytesPerRow, from: batchStart)
+                for i in batchStart..<worklist.count {
+                    let idx = Int(worklist[i])
+                    let h = hashResults[i]
+                    if ledger.qualifies(idx, hash: h, allowLossy: false) {
+                        guard governorBudget > 0, owedSpent < repaintCap else {
+                            governorDeferred += 1
+                            if exhaustedAt < 0 { exhaustedAt = idx }
+                            deferQualifiedTile(idx)
+                            continue
+                        }
+                        governorBudget -= estimate
+                        owedSpent += estimate
+                        lossyTryFlags[qualTiles.count] = 0
+                        qualTiles.append(worklist[i])
+                        qualHashes.append(h)
                     }
-                )
-                popped += fovea.popped
-                settlePopped += fovea.settlePopped
+                }
             }
-            if popped < need && ledger.hasOwed {
-                let rest = ledger.popOwed(
-                    limit: need - popped,
+
+            // Pass 1b: perceptual `pendingRepaint` buckets 4 -> 3 -> 2 (Tier 1) -> 1 -> 0 (Tier 2).
+            // Bucket 0 (`score == 0`, already exact on the `GSC4` overlay) consists predominantly
+            // of solid/palette/IBC UI chrome (`CACHE REF` or compact `VP8L`/`LZ4`); halving its
+            // per-tile admission estimate (`max(512, estimate / 2)`) keeps Tier 1's dense-tile
+            // `tileEstimate` EWMA from dribbling compact chrome out slowly without overshooting
+            // cold-cache `STORE_APPLY` batches, while `governor.settle(batchBytes:)` still charges
+            // exact packed bytes to `tokens`.
+            var p = Int(TileLedger.priorityDefault)
+            while p >= 0 {
+                let bucket = UInt8(p)
+                p -= 1
+                let bucketEst = bucket == TileLedger.priorityOverlayExact
+                    ? max(512, estimate / 2)
+                    : estimate
+                while ledger.repaintBucketCount(bucket) > 0 {
+                    let owedBudget = min(governorBudget, repaintCap - owedSpent)
+                    guard owedBudget > 0 else { break }
+                    let need = (owedBudget + bucketEst - 1) / bucketEst
+                    let batchStart = worklist.count
+                    var popped = 0
+                    if let cursor = cursorTile {
+                        popped += ledger.popRepaintAround(
+                            bucket: bucket,
+                            col: cursor.col,
+                            row: cursor.row,
+                            cols: grid.cols,
+                            rows: grid.rows,
+                            radius: Self.cursorFoveaTileRadius,
+                            limit: need,
+                            skip: { candidateMark[$0] == candidateEpoch && prehashedSlot[$0] < 0 },
+                            drop: { videoHolds($0) },
+                            into: { idx in
+                                let pre = prehashedSlot[idx]
+                                if pre >= 0 {
+                                    prehashedSlot[idx] = -1
+                                    let h = hashResults[Int(pre)]
+                                    governorBudget -= bucketEst
+                                    owedSpent += bucketEst
+                                    lossyTryFlags[qualTiles.count] = 0
+                                    qualTiles.append(Int32(idx))
+                                    qualHashes.append(h)
+                                } else {
+                                    candidateMark[idx] = candidateEpoch
+                                    worklist.append(Int32(idx))
+                                }
+                            }
+                        )
+                    }
+                    if popped < need && ledger.repaintBucketCount(bucket) > 0 {
+                        let rest = ledger.popRepaint(
+                            bucket: bucket,
+                            limit: need - popped,
+                            from: owedRotor,
+                            skip: { candidateMark[$0] == candidateEpoch && prehashedSlot[$0] < 0 },
+                            drop: { videoHolds($0) },
+                            into: { idx in
+                                let pre = prehashedSlot[idx]
+                                if pre >= 0 {
+                                    prehashedSlot[idx] = -1
+                                    let h = hashResults[Int(pre)]
+                                    governorBudget -= bucketEst
+                                    owedSpent += bucketEst
+                                    lossyTryFlags[qualTiles.count] = 0
+                                    qualTiles.append(Int32(idx))
+                                    qualHashes.append(h)
+                                } else {
+                                    candidateMark[idx] = candidateEpoch
+                                    worklist.append(Int32(idx))
+                                }
+                            }
+                        )
+                        popped += rest.popped
+                        owedRotor = rest.nextRotor
+                    }
+                    tickSettleVolunteers += popped
+                    guard popped > 0 else { break }
+                    if worklist.count > batchStart {
+                        hashCandidates(frame: frame, bytesPerRow: bytesPerRow, from: batchStart)
+                        for i in batchStart..<worklist.count {
+                            let idx = Int(worklist[i])
+                            let h = hashResults[i]
+                            if ledger.qualifies(idx, hash: h, allowLossy: false) {
+                                guard governorBudget > 0, owedSpent < repaintCap else {
+                                    governorDeferred += 1
+                                    if exhaustedAt < 0 { exhaustedAt = idx }
+                                    deferQualifiedTile(idx)
+                                    continue
+                                }
+                                governorBudget -= bucketEst
+                                owedSpent += bucketEst
+                                lossyTryFlags[qualTiles.count] = 0
+                                qualTiles.append(worklist[i])
+                                qualHashes.append(h)
+                            }
+                        }
+                    }
+                }
+            }
+
+            if ledger.hasOwed {
+                let (remaining, firstRemaining) = ledger.countRemainingOwed(
+                    from: owedRotor,
+                    skip: { candidateMark[$0] == candidateEpoch && prehashedSlot[$0] < 0 },
+                    drop: { videoHolds($0) }
+                )
+                if remaining > 0 {
+                    governorDeferred += remaining
+                    if exhaustedAt < 0 { exhaustedAt = firstRemaining }
+                }
+            }
+        } else {
+            // Pass 0: fresh dirty-rect (or full-scan) tiles in `worklist[0..<worklistFresh]`.
+            if worklistFresh > 0 {
+                var start = 0
+                if governor.rotor > 0 {
+                    while start < worklistFresh && Int(worklist[start]) < governor.rotor { start += 1 }
+                    if start == worklistFresh { start = 0 }
+                }
+                for n in 0..<worklistFresh {
+                    let i = (start + n) % worklistFresh
+                    let idx = Int(worklist[i])
+                    let h = hashResults[i]
+                    let isRepaint = ledger.isPendingRepaint(idx)
+                    if isRepaint { tickSettleVolunteers += 1 }
+                    let unchangedRepaint = isRepaint && !governor.isFastLinkStart && !governor.slowStart
+                        && firstBatchSent && h == lastObservedHash[idx]
+                    let allowLossy = lossyMode
+                        && tileChurnCount[idx] >= Self.lossyChurnMinRepeats
+                        && Self.elapsedUS(nowUS, since: tileChangedUS[idx]) < lossySettleStillUS
+                    if ledger.qualifies(idx, hash: h, allowLossy: allowLossy) {
+                        guard governorBudget > 0 && (!unchangedRepaint || owedSpent < owedCap) else {
+                            governorDeferred += 1
+                            if !unchangedRepaint { freshDeferred += 1 }
+                            if exhaustedAt < 0 { exhaustedAt = idx }
+                            // A deferred tile is owed a send that dirty rects may
+                            // never volunteer again: capture only reports tiles whose
+                            // pixels CHANGE, and "qualified" means "differs from the
+                            // ACKed copy", not "still changing" — a tile that changed
+                            // once and lost the budget would otherwise sit stale for
+                            // as long as captures stay busy elsewhere. COLD tiles
+                            // (cold start, dissolve repaint, timeout, NACK) re-arm
+                            // pendingRepaint — they are settle work. WARM tiles ride
+                            // the separate carry mask, which re-volunteers them
+                            // without counting as settle volunteers.
+                            deferQualifiedTile(idx)
+                            continue
+                        }
+                        governorBudget -= estimate
+                        if unchangedRepaint { owedSpent += estimate }
+                        ledger.clearOwed(idx)
+                        lossyTryFlags[qualTiles.count] = allowLossy ? 1 : 0
+                        qualTiles.append(worklist[i])
+                        qualHashes.append(h)
+                    } else if !allowLossy || h == ledger[idx].ackedHash {
+                        ledger.clearOwed(idx)
+                    }
+                }
+            }
+
+            // Pass 1: owed tiles (carry, then pendingRepaint), popped and hashed
+            // in bounded batches matching the remaining budget. If any popped tile
+            // reverted to its ACKed copy (doesn't qualify), it drops out and the
+            // loop pulls another small batch until budget or owed queues empty.
+            var owedRotor = exhaustedAt >= 0 ? exhaustedAt : governor.rotor
+            while ledger.hasOwed {
+                let owedBudget = min(governorBudget, owedCap - owedSpent)
+                guard owedBudget > 0 else { break }
+                let need = (owedBudget + estimate - 1) / estimate
+                let batchStart = worklist.count
+                var popped = 0
+                var settlePopped = 0
+                if let cursor = cursorTile {
+                    let fovea = ledger.popOwedAround(
+                        col: cursor.col,
+                        row: cursor.row,
+                        cols: grid.cols,
+                        rows: grid.rows,
+                        radius: Self.cursorFoveaTileRadius,
+                        limit: need,
+                        skip: { candidateMark[$0] == candidateEpoch },
+                        drop: { videoHolds($0) },
+                        into: { idx in
+                            candidateMark[idx] = candidateEpoch
+                            worklist.append(Int32(idx))
+                        }
+                    )
+                    popped += fovea.popped
+                    settlePopped += fovea.settlePopped
+                }
+                if popped < need && ledger.hasOwed {
+                    let rest = ledger.popOwed(
+                        limit: need - popped,
+                        from: owedRotor,
+                        skip: { candidateMark[$0] == candidateEpoch },
+                        drop: { videoHolds($0) },
+                        into: { idx in
+                            candidateMark[idx] = candidateEpoch
+                            worklist.append(Int32(idx))
+                        }
+                    )
+                    popped += rest.popped
+                    settlePopped += rest.settlePopped
+                    owedRotor = rest.nextRotor
+                }
+                tickSettleVolunteers += settlePopped
+                guard popped > 0 else { break }
+                hashCandidates(frame: frame, bytesPerRow: bytesPerRow, from: batchStart)
+                for i in batchStart..<worklist.count {
+                    let idx = Int(worklist[i])
+                    let h = hashResults[i]
+                    if ledger.qualifies(idx, hash: h, allowLossy: false) {
+                        guard governorBudget > 0, owedSpent < owedCap else {
+                            governorDeferred += 1
+                            if exhaustedAt < 0 { exhaustedAt = idx }
+                            deferQualifiedTile(idx)
+                            continue
+                        }
+                        governorBudget -= estimate
+                        owedSpent += estimate
+                        lossyTryFlags[qualTiles.count] = 0
+                        qualTiles.append(worklist[i])
+                        qualHashes.append(h)
+                    }
+                }
+            }
+            if ledger.hasOwed {
+                let (remaining, firstRemaining) = ledger.countRemainingOwed(
                     from: owedRotor,
                     skip: { candidateMark[$0] == candidateEpoch },
-                    drop: { videoHolds($0) },
-                    into: { idx in
-                        candidateMark[idx] = candidateEpoch
-                        worklist.append(Int32(idx))
-                    }
+                    drop: { videoHolds($0) }
                 )
-                popped += rest.popped
-                settlePopped += rest.settlePopped
-                owedRotor = rest.nextRotor
-            }
-            tickSettleVolunteers += settlePopped
-            guard popped > 0 else { break }
-            hashCandidates(frame: frame, bytesPerRow: bytesPerRow, from: batchStart)
-            for i in batchStart..<worklist.count {
-                let idx = Int(worklist[i])
-                let h = hashResults[i]
-                if ledger.qualifies(idx, hash: h, allowLossy: false) {
-                    guard governorBudget > 0, owedSpent < owedCap else {
-                        governorDeferred += 1
-                        if exhaustedAt < 0 { exhaustedAt = idx }
-                        deferQualifiedTile(idx)
-                        continue
-                    }
-                    governorBudget -= estimate
-                    owedSpent += estimate
-                    lossyTryFlags[qualTiles.count] = 0
-                    qualTiles.append(worklist[i])
-                    qualHashes.append(h)
+                if remaining > 0 {
+                    governorDeferred += remaining
+                    if exhaustedAt < 0 { exhaustedAt = firstRemaining }
                 }
-            }
-        }
-        if ledger.hasOwed {
-            let (remaining, firstRemaining) = ledger.countRemainingOwed(
-                from: owedRotor,
-                skip: { candidateMark[$0] == candidateEpoch },
-                drop: { videoHolds($0) }
-            )
-            if remaining > 0 {
-                governorDeferred += remaining
-                if exhaustedAt < 0 { exhaustedAt = firstRemaining }
             }
         }
         governor.rotor = exhaustedAt >= 0 ? exhaustedAt : 0

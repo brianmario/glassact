@@ -3,6 +3,7 @@ import Foundation
 import GlassActCodec
 @testable import GlassActCore
 @testable import GlassActGSCDecode
+import GlassActGSCC
 import GlassActGSCVideo
 import GlassActSync
 import GlassActTestSupport
@@ -1878,5 +1879,331 @@ struct GSCMetalEncoderAndLoopTests {
         }
 
         box.queue.sync { enc.stop() }
+    }
+
+    @Test func perceptualTileScoringAndTwoTierSettlePrioritizeVisibleTilesWithZeroAllocs() throws {
+        // 1. Direct `GSCRegionEncoder.scorePerceptualTiles`: bounds guards, exactness, and INV-7 0 allocs.
+        let width = 640, height = 384 // 10×6 = 60 64×64 tiles (>= 32 so full-screen video forms)
+        let sbCols = 10, sbCount = 60
+        let box = EngineCallbackBox()
+        let enc = GSCRegionEncoder(callbackQueue: box.queue)
+        enc.fixedQ = 44
+
+        // Before `start`, scoring must return false cleanly.
+        var scores = [UInt16](repeating: 0xFFFF, count: sbCount)
+        let dummy = [UInt8](repeating: 128, count: width * height * 4)
+        let preStartOK = box.queue.sync {
+            dummy.withUnsafeBytes { raw in
+                scores.withUnsafeMutableBufferPointer { dst in
+                    enc.scorePerceptualTiles(bgra: raw, bytesPerRow: width * 4, into: dst)
+                }
+            }
+        }
+        #expect(!preStartOK)
+
+        try #require(box.queue.sync {
+            enc.start(width: width, height: height) { data, sync, cfg in
+                box.frames.append((data, sync, cfg))
+                box.delivered.signal()
+            }
+        })
+
+        // Before any frame is encoded (`streamNeedsKey == true`), scoring returns false.
+        let preEncodeOK = box.queue.sync {
+            dummy.withUnsafeBytes { raw in
+                scores.withUnsafeMutableBufferPointer { dst in
+                    enc.scorePerceptualTiles(bgra: raw, bytesPerRow: width * 4, into: dst)
+                }
+            }
+        }
+        #expect(!preEncodeOK)
+
+        // Build a frame where rows 0..<4 (tiles 0..<40, early raster indices) are solid flat UI
+        // (`score == 0` exact on GSC4), row 4 (tiles 40..<50) has subtle smooth gradient quantization,
+        // and row 5 (tiles 50..<60, late raster indices) has sharp diagonal gradients quantized at q=44.
+        var frame = [UInt8](repeating: 255, count: width * height * 4)
+        for y in 0..<height {
+            let tr = y / 64
+            for x in 0..<width {
+                let tc = x / 64
+                let o = (y * width + x) * 4
+                if tr < 4 {
+                    // Solid flat UI tile (losslessly represented at DC/skip -> score == 0).
+                    let shade = UInt8(40 + (tr * 10 + tc) * 3)
+                    frame[o] = shade
+                    frame[o + 1] = shade
+                    frame[o + 2] = shade
+                } else if tr == 4 {
+                    // Subtle smooth ramp across each 64×64 tile.
+                    let lx = x & 63, ly = y & 63
+                    frame[o] = UInt8(100 + ((lx + ly) / 3))
+                    frame[o + 1] = UInt8(112 + (lx / 3))
+                    frame[o + 2] = UInt8(124 + (ly / 3))
+                } else {
+                    // Rich multi-frequency chroma + luma gradient on bottom row (tr == 5) that
+                    // incurs visible > JND quantization error at coarse fixedQ = 44.
+                    let lx = x & 63, ly = y & 63
+                    let v1 = (lx * 5 + ly * 3 + tc * 11) & 63
+                    let v2 = ((lx ^ (ly * 2)) * 3) & 63
+                    frame[o] = UInt8(50 + v1 * 2)
+                    frame[o + 1] = UInt8(80 + v2 * 2)
+                    frame[o + 2] = UInt8(180 - v1)
+                }
+                frame[o + 3] = 255
+            }
+        }
+
+        box.queue.sync {
+            frame.withUnsafeBytes { enc.encode(bgra: $0, forceSync: true, timeUS: 10_000) }
+        }
+        try #require(box.delivered.wait(timeout: .now() + 10) == .success)
+
+        // Bounds guards: undersized output buffer or undersized stride must return false.
+        let badOutOK = box.queue.sync { () -> Bool in
+            return frame.withUnsafeBytes { raw -> Bool in
+                var short = [UInt16](repeating: 0, count: sbCount - 1)
+                return short.withUnsafeMutableBufferPointer { dst in
+                    enc.scorePerceptualTiles(bgra: raw, bytesPerRow: width * 4, into: dst)
+                }
+            }
+        }
+        #expect(!badOutOK)
+        let badStrideOK = box.queue.sync {
+            frame.withUnsafeBytes { raw in
+                scores.withUnsafeMutableBufferPointer { dst in
+                    enc.scorePerceptualTiles(bgra: raw, bytesPerRow: width * 4 - 4, into: dst)
+                }
+            }
+        }
+        #expect(!badStrideOK)
+
+        let scoredOK = box.queue.sync {
+            frame.withUnsafeBytes { raw in
+                scores.withUnsafeMutableBufferPointer { dst in
+                    enc.scorePerceptualTiles(bgra: raw, bytesPerRow: width * 4, into: dst)
+                }
+            }
+        }
+        try #require(scoredOK)
+        // Rows 0..<3 score 0 (exact RGB, Bucket 0), row 3 scores in mild Tier 1C / Tier 2 (~32..62),
+        // and bottom row 5 scores highest (Bucket 3/4 > 64), exercising multi-bucket ordering!
+        #expect(scores[0..<(3 * sbCols)].allSatisfy { $0 == 0 },
+                "solid flat UI tiles in rows 0..<3 must score 0 (exact RGB), got \(Array(scores[0..<30]))")
+        let row3Max = scores[(3 * sbCols)..<(4 * sbCols)].max() ?? 0
+        let row5Min = scores[(5 * sbCols)..<sbCount].min() ?? 0
+        #expect(row5Min > TileLedger.perceptualJNDScore && row5Min > row3Max,
+                "coarse q=44 bottom-row tiles (\(Array(scores[50..<60]))) must score strictly above row 3 (\(Array(scores[30..<40])))")
+
+        // INV-7: steady-state `scorePerceptualTiles` adds 0 Swift wrapper / queue.sync heap
+        // allocations over the raw C FFI Metal dispatch (`ggsc_metal_encoder_score_tiles_64`).
+        if GSCMallocCounter.assertsCounts,
+           let rawFFIEnc = ggsc_metal_encoder_new(44, 1, UInt32(width), UInt32(height)) {
+            defer { ggsc_metal_encoder_free(rawFFIEnc) }
+            var outPtr: UnsafePointer<UInt8>?
+            var outLen = 0
+            var encInfo = GGSCEncodeInfo()
+            let seedOK = frame.withUnsafeBufferPointer { buf in
+                ggsc_metal_encoder_encode_bgra(
+                    rawFFIEnc, buf.baseAddress, buf.count, width * 4,
+                    UInt32(width), UInt32(height), 1, &outPtr, &outLen, &encInfo
+                ) != 0
+            }
+            try #require(seedOK)
+            switch GSCMallocCounter.install() {
+            case .installed:
+                defer { GSCMallocCounter.uninstall() }
+                if GSCMallocCounter.calibratesNonZero() {
+                    var rawFFIBaseline = 0
+                    for _ in 0..<3 {
+                        rawFFIBaseline = frame.withUnsafeBufferPointer { buf in
+                            scores.withUnsafeMutableBufferPointer { dst in
+                                GSCMallocCounter.count {
+                                    var gpuS = 0.0
+                                    _ = ggsc_metal_encoder_score_tiles_64(
+                                        rawFFIEnc, buf.baseAddress, buf.count, width * 4,
+                                        dst.baseAddress, dst.count, &gpuS
+                                    )
+                                }
+                            }
+                        } ?? 0
+                    }
+                    var scoreAllocs = 0
+                    for _ in 0..<2 {
+                        scoreAllocs = try #require(box.queue.sync {
+                            frame.withUnsafeBytes { raw in
+                                scores.withUnsafeMutableBufferPointer { dst in
+                                    GSCMallocCounter.count {
+                                        _ = enc.scorePerceptualTiles(bgra: raw, bytesPerRow: width * 4, into: dst)
+                                    }
+                                }
+                            }
+                        })
+                    }
+                    #expect(scoreAllocs <= rawFFIBaseline,
+                            "GSCRegionEncoder.scorePerceptualTiles allocated \(scoreAllocs), raw C FFI baseline \(rawFFIBaseline)")
+                }
+            case .busy, .missing:
+                break
+            }
+        }
+
+        box.queue.sync { enc.stop() }
+        let postStopOK = box.queue.sync {
+            frame.withUnsafeBytes { raw in
+                scores.withUnsafeMutableBufferPointer { dst in
+                    enc.scorePerceptualTiles(bgra: raw, bytesPerRow: width * 4, into: dst)
+                }
+            }
+        }
+        #expect(!postStopOK)
+
+        // 2. End-to-end HostEngine + ViewerEngine two-tier post-dissolve settle ordering & INV-8 convergence.
+        let engineQueue = DispatchQueue(label: "test.gsc4.perceptual.settle.engine")
+        var faults = FaultConfig()
+        faults.latencyMinUS = 15_000
+        faults.latencyMaxUS = 15_000
+        let link = InProcLink(faults: faults)
+        link.bottleneck = .init(bytesPerSecond: 125_000, bufferBytes: 250_000) // 1 Mbit/s constrained WAN
+
+        let host = HostEngine(
+            width: width, height: height, transport: link.a,
+            videoEncoderFactory: { codec in
+                guard codec == VideoCodec.gsc4 else { return nil }
+                let e = GSCRegionEncoder(callbackQueue: engineQueue)
+                e.fixedQ = 44
+                return e
+            },
+            videoCodecPreference: [VideoCodec.gsc4]
+        )
+        host.rateLimit = .capped(bytesPerSecond: 125_000)
+
+        let viewer = ViewerEngine(
+            transport: link.b,
+            videoDecoders: ViewerVideoDecoders(caps: WireCaps.videoGSC4) { codec in
+                codec == VideoCodec.gsc4 ? GSCRegionDecoder(backend: .cpu) : nil
+            }
+        )
+        link.a.onControl = { [weak host] data in host?.handleControl(data, nowUS: link.nowUS) }
+        link.b.onControl = { [weak viewer] data in viewer?.handleControl(data, nowUS: link.nowUS) }
+        link.b.onDatagram = { [weak viewer] data in viewer?.handleDatagram(data, nowUS: link.nowUS) }
+        link.b.onVideo = { [weak viewer] data in viewer?.handleVideo(data, nowUS: link.nowUS) }
+
+        func stepLink(byUS delta: UInt64) {
+            engineQueue.sync {
+                let target = link.nowUS + delta
+                while link.nowUS < target {
+                    let next = min(target, link.nowUS + 5_000)
+                    link.advance(toUS: next)
+                    viewer.tick(nowUS: link.nowUS)
+                    host.tick(nowUS: link.nowUS)
+                }
+            }
+        }
+
+        engineQueue.sync { host.start(nowUS: 0) }
+        stepLink(byUS: 100_000)
+        try #require(engineQueue.sync { host.state == .running && viewer.state == .running })
+
+        // Cold start forms full-screen GSC4 region and submits sync frame.
+        engineQueue.sync {
+            frame.withUnsafeBytes { raw in
+                host.encodeTick(frame: raw, bytesPerRow: width * 4, dirtyRects: nil,
+                                captureTimestampUS: link.nowUS, nowUS: link.nowUS)
+            }
+        }
+        let encDeadline = DispatchTime.now() + .seconds(10)
+        while DispatchTime.now() < encDeadline,
+              engineQueue.sync(execute: { host.stats.videoFramesSent < 1 }) {
+            Thread.sleep(forTimeInterval: 0.002)
+        }
+        try #require(engineQueue.sync { host.stats.videoFramesSent == 1 })
+
+        // Advance past quiescence (`videoQuietUSLimit = 2.1 s`) so `dissolveRegion` scores tiles on GPU!
+        stepLink(byUS: 2_600_000)
+        let dissolveStats = engineQueue.sync {
+            (active: host.activeVideoRegionCount,
+             scored: host.stats.perceptualSettlesScored,
+             tier1: host.stats.perceptualTier1TilesScheduled,
+             tier2: host.stats.perceptualTier2TilesScheduled,
+             exact: host.stats.perceptualOverlayExactTilesScheduled,
+             pending: host.pendingRepaintTiles)
+        }
+        #expect(dissolveStats.active == 0)
+        #expect(dissolveStats.scored == 1)
+        #expect(dissolveStats.tier1 >= 10, "bottom-row tiles must be scheduled in Tier 1 (got \(dissolveStats.tier1))")
+        #expect(dissolveStats.exact >= 30, "rows 0..<3 flat UI tiles must be scheduled in Bucket 0 exact (got \(dissolveStats.exact))")
+        #expect(dissolveStats.tier1 + dissolveStats.tier2 == sbCount)
+        #expect(dissolveStats.pending == sbCount)
+
+        // First post-dissolve tick with `dirtyRects: nil` (full scan): even though rows 0..<4
+        // (`idx = 0..<40`) come first in raster order, ONLY Tier 1 tiles (`idx >= 40`) may ship first!
+        var firstBatchSentTiles: [Int] = []
+        engineQueue.sync {
+            frame.withUnsafeBytes { raw in
+                host.encodeTick(frame: raw, bytesPerRow: width * 4, dirtyRects: nil,
+                                captureTimestampUS: link.nowUS, nowUS: link.nowUS)
+            }
+            for idx in 0..<sbCount where host.inflight(forTile: idx).seq != 0 {
+                firstBatchSentTiles.append(idx)
+            }
+        }
+        try #require(!firstBatchSentTiles.isEmpty && firstBatchSentTiles.count < dissolveStats.tier1,
+                     "1 Mbit/s 50 ms owedCap must admit a subset of Tier 1 tiles on tick 1 (got \(firstBatchSentTiles))")
+        #expect(firstBatchSentTiles.allSatisfy { $0 >= 4 * sbCols },
+                "Tier 1 high-distortion bottom tiles must ship ahead of raster-earlier exact rows 0..<4 (got \(firstBatchSentTiles))")
+
+        // Let batch 1 confirm so an open batch slot frees, then mutate pixel (8, 8) in tile 0
+        // (which is still sitting in Bucket 0!) and pass an explicit dirty rect for tile 0:
+        // fresh user input must immediately preempt remaining owed tiles on that very tick!
+        stepLink(byUS: 80_000)
+        for y in 4..<20 {
+            for x in 4..<20 {
+                let o = (y * width + x) * 4
+                frame[o] = 250
+                frame[o + 1] = 20
+                frame[o + 2] = 20
+            }
+        }
+        let tile0Preempted = engineQueue.sync { () -> Bool in
+            frame.withUnsafeBytes { raw in
+                host.encodeTick(frame: raw, bytesPerRow: width * 4,
+                                dirtyRects: [DirtyRect(x: 0, y: 0, width: 64, height: 64)],
+                                captureTimestampUS: link.nowUS, nowUS: link.nowUS)
+            }
+            return host.inflight(forTile: 0).seq != 0
+        }
+        #expect(tile0Preempted, "fresh post-dissolve edit on Bucket-0 tile 0 must preempt owed repaints immediately")
+
+        // Drain remaining Tier 1 + Tier 2 repaints via alternating `dirtyRects: []` and `dirtyRects: nil`
+        // ticks and verify INV-8 100% byte-exact canvas convergence!
+        for step in 0..<120 {
+            stepLink(byUS: 35_000)
+            let done = engineQueue.sync { () -> Bool in
+                frame.withUnsafeBytes { raw in
+                    host.encodeTick(frame: raw, bytesPerRow: width * 4,
+                                    dirtyRects: step % 3 == 0 ? nil : [],
+                                    captureTimestampUS: link.nowUS, nowUS: link.nowUS)
+                }
+                return host.openBatchCount == 0
+                    && host.pendingRepaintTiles == 0
+                    && host.stats.lastTickQualifiedTiles == 0
+                    && link.pendingDatagramCount == 0
+            }
+            if done { break }
+        }
+        stepLink(byUS: 100_000)
+
+        let converged = engineQueue.sync { () -> Bool in
+            guard host.pendingRepaintTiles == 0,
+                  viewer.overlayVisibleTileCount == 0
+            else { return false }
+            return viewer.withCanvas { canvas in
+                frame.withUnsafeBytes { expected in
+                    canvas.count == expected.count
+                        && memcmp(canvas.baseAddress, expected.baseAddress, expected.count) == 0
+                }
+            } ?? false
+        }
+        #expect(converged, "Viewer canvas must converge 100% byte-exact (INV-8) after Tier 1 + Tier 2 drain")
     }
 }

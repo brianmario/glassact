@@ -419,6 +419,7 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
     if opts.has("no-handoff") { host.overlayHandoff = false }
     if opts.has("no-codec-upgrade") { host.upgradesLiveRegions = false }
     if opts.has("no-tandem") { host.tandemEnabled = false }
+    if opts.has("no-perceptual-settle") { host.perceptualSettleEnabled = false }
     // The resolution rung (§4.9): the app would halve the capture here; the
     // loop only reports when it would have.
     nonisolated(unsafe) var autoScaleUS: UInt64?
@@ -629,10 +630,16 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
 
     // Time to exact: once the screen stops changing for `stillGapUS`, how
     // long until the viewer shows the host's frame exactly (canvas
-    // byte-identical, no video over it). Checked every 50 ms of virtual
-    // time inside each still period, until exact.
+    // byte-identical, no video over it), plus user-visible perceptual (`<= JND`
+    // score 48) and visible RGB-exact (`overlay + canvas`) milestones on 8-bit
+    // video sessions. Checked every 50 ms of virtual time inside each still
+    // period.
     let stillGapUS: UInt64 = 500_000
+    let trackPerceptualMilestones = !colorMode.is10Bit && videoMode != nil
+    let evalGrid = TileGrid(width: width, height: height)
     var exactAfterUS: [UInt64] = []
+    var perceptualAfterUS: [UInt64] = []
+    var visibleExactAfterUS: [UInt64] = []
     var stillPeriods = 0
     func viewerExact() -> Bool {
         guard viewer.overlayVisibleTileCount == 0 else { return false }
@@ -643,17 +650,77 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
             }
         } ?? false
     }
+    func viewerPerceptualStatus(needJND: Bool, needVisibleExact: Bool) -> (jndSettled: Bool, visibleExact: Bool) {
+        guard trackPerceptualMilestones, (needJND || needVisibleExact) else {
+            return (!needJND, !needVisibleExact)
+        }
+        return viewer.withPresentSources { canvas, overlay, showsOverlay in
+            lastFrame.withUnsafeBytes { expected -> (Bool, Bool) in
+                guard canvas.count == expected.count,
+                      let expBase = expected.baseAddress?.assumingMemoryBound(to: UInt8.self),
+                      let canvasBase = canvas.baseAddress?.assumingMemoryBound(to: UInt8.self)
+                else { return (false, false) }
+                let overlayBase = overlay?.baseAddress?.assumingMemoryBound(to: UInt8.self)
+                let rowBytes = width * 4
+                var allJND = true
+                var allVisibleExact = true
+                for idx in 0..<evalGrid.count {
+                    let (x0, y0, tw, th) = evalGrid.rect(of: idx)
+                    let shownBase: UnsafePointer<UInt8>
+                    if showsOverlay(idx), let ov = overlayBase {
+                        shownBase = ov
+                    } else {
+                        shownBase = canvasBase
+                    }
+                    let s = benchPerceptualTile64Score(
+                        expectedBase: expBase,
+                        shownBase: shownBase,
+                        rowBytes: rowBytes,
+                        x0: x0, y0: y0, tw: tw, th: th,
+                        onlyExactCheck: !needJND || !allJND
+                    )
+                    if s > 0 {
+                        allVisibleExact = false
+                        if s > 48 {
+                            allJND = false
+                        }
+                        if (!needJND || !allJND) && (!needVisibleExact || !allVisibleExact) {
+                            return (allJND, allVisibleExact)
+                        }
+                    }
+                }
+                return (allJND, allVisibleExact)
+            }
+        } ?? (false, false)
+    }
     /// Drives to `untilUS`; if the gap from `stillSinceUS` is a still period,
-    /// records when the viewer became exact within it.
+    /// records when the viewer became perceptually settled, visible-exact, and
+    /// canvas-exact within it.
     func driveStill(since stillSinceUS: UInt64, untilUS: UInt64) {
         guard frames > 0, untilUS > stillSinceUS, untilUS - stillSinceUS >= stillGapUS else {
             drive(untilUS: untilUS)
             return
         }
         stillPeriods += 1
+        var gotJND = !trackPerceptualMilestones
+        var gotVisExact = !trackPerceptualMilestones
         while link.nowUS < untilUS {
+            if !gotJND || !gotVisExact {
+                let st = viewerPerceptualStatus(needJND: !gotJND, needVisibleExact: !gotVisExact)
+                if !gotJND && st.jndSettled {
+                    perceptualAfterUS.append(link.nowUS - stillSinceUS)
+                    gotJND = true
+                }
+                if !gotVisExact && st.visibleExact {
+                    visibleExactAfterUS.append(link.nowUS - stillSinceUS)
+                    gotVisExact = true
+                }
+            }
             if viewerExact() {
-                exactAfterUS.append(link.nowUS - stillSinceUS)
+                let elapsed = link.nowUS - stillSinceUS
+                if !gotJND { perceptualAfterUS.append(elapsed); gotJND = true }
+                if !gotVisExact { visibleExactAfterUS.append(elapsed); gotVisExact = true }
+                exactAfterUS.append(elapsed)
                 break
             }
             drive(untilUS: min(untilUS, link.nowUS + 50_000))
@@ -728,9 +795,26 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
     var settled = false
     var sinceEncodeMS = 16
     var finalExactUS: UInt64?
+    var finalPerceptualUS: UInt64?
+    var finalVisibleExactUS: UInt64?
     for _ in 0..<(opts.int("settle-s", 60) * 1000) {
-        if finalExactUS == nil && frames > 0 && (link.nowUS - lastFeedUS) % 50_000 < 1_000 && viewerExact() {
-            finalExactUS = link.nowUS - lastFeedUS
+        if frames > 0 && (link.nowUS - lastFeedUS) % 50_000 < 1_000 {
+            let elapsed = link.nowUS - lastFeedUS
+            if trackPerceptualMilestones && (finalPerceptualUS == nil || finalVisibleExactUS == nil) {
+                let st = viewerPerceptualStatus(
+                    needJND: finalPerceptualUS == nil,
+                    needVisibleExact: finalVisibleExactUS == nil
+                )
+                if finalPerceptualUS == nil && st.jndSettled { finalPerceptualUS = elapsed }
+                if finalVisibleExactUS == nil && st.visibleExact { finalVisibleExactUS = elapsed }
+            }
+            if finalExactUS == nil && viewerExact() {
+                if trackPerceptualMilestones {
+                    if finalPerceptualUS == nil { finalPerceptualUS = elapsed }
+                    if finalVisibleExactUS == nil { finalVisibleExactUS = elapsed }
+                }
+                finalExactUS = elapsed
+            }
         }
         if sinceEncodeMS >= 16 {
             host.encodeTick(frame: UnsafeRawBufferPointer(frameBuf), bytesPerRow: width * 4,
@@ -742,8 +826,23 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
                 && host.pendingLossyTiles == 0
                 && !host.keyframeInFlight
                 && link.pendingDatagramCount == 0 {
-                if finalExactUS == nil && frames > 0 && viewerExact() {
-                    finalExactUS = link.nowUS - lastFeedUS
+                if frames > 0 {
+                    let elapsed = link.nowUS - lastFeedUS
+                    if trackPerceptualMilestones && (finalPerceptualUS == nil || finalVisibleExactUS == nil) {
+                        let st = viewerPerceptualStatus(
+                            needJND: finalPerceptualUS == nil,
+                            needVisibleExact: finalVisibleExactUS == nil
+                        )
+                        if finalPerceptualUS == nil && st.jndSettled { finalPerceptualUS = elapsed }
+                        if finalVisibleExactUS == nil && st.visibleExact { finalVisibleExactUS = elapsed }
+                    }
+                    if finalExactUS == nil && viewerExact() {
+                        if trackPerceptualMilestones {
+                            if finalPerceptualUS == nil { finalPerceptualUS = elapsed }
+                            if finalVisibleExactUS == nil { finalVisibleExactUS = elapsed }
+                        }
+                        finalExactUS = elapsed
+                    }
                 }
                 settled = true
                 break
@@ -874,6 +973,24 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
     let exactMax = exact.isEmpty ? "-" : "\(exact.last! / 1000) ms"
     print("  time to exact: \(exact.count)/\(stillPeriods) still periods exact  p50 \(exactP50)  max \(exactMax)  "
           + "after the last frame \(finalExactUS.map { "\($0 / 1000) ms" } ?? "never")")
+    if trackPerceptualMilestones {
+        let jnd = perceptualAfterUS.sorted()
+        let jndP50 = jnd.isEmpty ? "-" : "\(jnd[jnd.count / 2] / 1000) ms"
+        let jndMax = jnd.isEmpty ? "-" : "\(jnd.last! / 1000) ms"
+        let vis = visibleExactAfterUS.sorted()
+        let visP50 = vis.isEmpty ? "-" : "\(vis[vis.count / 2] / 1000) ms"
+        let visMax = vis.isEmpty ? "-" : "\(vis.last! / 1000) ms"
+        print("  time to perceptual (<= JND): \(jnd.count)/\(stillPeriods) still periods  p50 \(jndP50)  max \(jndMax)  "
+              + "after the last frame \(finalPerceptualUS.map { "\($0 / 1000) ms" } ?? "never")")
+        print("  time to visible-exact (RGB): \(vis.count)/\(stillPeriods) still periods  p50 \(visP50)  max \(visMax)  "
+              + "after the last frame \(finalVisibleExactUS.map { "\($0 / 1000) ms" } ?? "never")")
+    }
+    if host.stats.perceptualSettlesScored > 0 {
+        print("  perceptual settle: \(host.stats.perceptualSettlesScored) dissolves scored · "
+              + "tier1 \(host.stats.perceptualTier1TilesScheduled) tiles · "
+              + "tier2 \(host.stats.perceptualTier2TilesScheduled) tiles "
+              + "(\(host.stats.perceptualOverlayExactTilesScheduled) overlay-exact)")
+    }
     func ms(_ ns: UInt64) -> String { String(format: "%.1f ms", Double(ns) / 1e6) }
     let sortedEnc = timings.encodeSamplesUS.sorted()
     func pct(_ p: Double) -> Double {
@@ -1066,6 +1183,10 @@ final class BenchPipelinedEncoder: VideoRegionEncoder {
     func noteRefreshSync() { inner.noteRefreshSync() }
     func setColorMode(_ mode: ColorMode) { inner.setColorMode(mode) }
     func setTargetFrameRate(_ hz: Int) { inner.setTargetFrameRate(hz) }
+    func scorePerceptualTiles(bgra: UnsafeRawBufferPointer, bytesPerRow: Int,
+                              into scores: UnsafeMutableBufferPointer<UInt16>) -> Bool {
+        inner.scorePerceptualTiles(bgra: bgra, bytesPerRow: bytesPerRow, into: scores)
+    }
 
     /// The stopped encoder drops deliveries still queued.
     func stop() {
@@ -1075,4 +1196,199 @@ final class BenchPipelinedEncoder: VideoRegionEncoder {
         pending = 0
         inner.stop()
     }
+}
+
+@inline(__always)
+private func benchIsqrtU64(_ n: UInt64) -> UInt32 {
+    if n < 2 { return UInt32(n) }
+    let shift = (63 - n.leadingZeroBitCount) & ~1
+    var bit: UInt64 = 1 << shift
+    var rem = n
+    var res: UInt64 = 0
+    while bit != 0 {
+        let cand = res + bit
+        res >>= 1
+        if rem >= cand {
+            rem -= cand
+            res += bit
+        }
+        bit >>= 2
+    }
+    return UInt32(res)
+}
+
+/// Exact integer HVS contrast-masked `YCoCg-R` `64×64` tile scorer matching
+/// `rust/gpu-codec/src/color.rs::score_single_tile_64` and Metal `k_enc_score_tiles_64` bit-for-bit.
+private func benchPerceptualTile64Score(
+    expectedBase: UnsafePointer<UInt8>,
+    shownBase: UnsafePointer<UInt8>,
+    rowBytes: Int,
+    x0: Int,
+    y0: Int,
+    tw: Int,
+    th: Int,
+    onlyExactCheck: Bool
+) -> UInt16 {
+    guard tw > 0, th > 0 else { return 0 }
+    let spanBytes = tw * 4
+    var byteIdentical = true
+    for r in 0..<th {
+        let off = (y0 + r) * rowBytes + x0 * 4
+        if memcmp(expectedBase + off, shownBase + off, spanBytes) != 0 {
+            byteIdentical = false
+            break
+        }
+    }
+    if byteIdentical { return 0 }
+
+    if onlyExactCheck {
+        for r in 0..<th {
+            let off = (y0 + r) * rowBytes + x0 * 4
+            for x in 0..<tw {
+                let p = off + x * 4
+                if expectedBase[p] != shownBase[p]
+                    || expectedBase[p + 1] != shownBase[p + 1]
+                    || expectedBase[p + 2] != shownBase[p + 2] {
+                    return 1
+                }
+            }
+        }
+        return 0
+    }
+
+    var tileMaxRGBErr: UInt32 = 0
+    var maxB8Masked: UInt32 = 0
+    var sumB8Masked: UInt64 = 0
+    var numB8: UInt32 = 0
+
+    let subRows = (th + 7) / 8
+    let subCols = (tw + 7) / 8
+    var prevRowSY = (Int32(0), Int32(0), Int32(0), Int32(0), Int32(0), Int32(0), Int32(0), Int32(0))
+
+    for by in 0..<subRows {
+        let py0 = y0 + by * 8
+        let bh = min(8, (y0 + th) - py0)
+        for bx in 0..<subCols {
+            let px0 = x0 + bx * 8
+            let bw = min(8, (x0 + tw) - px0)
+
+            var b8ErrSum: UInt32 = 0
+            var b8MaxPE: UInt32 = 0
+            var sumDY: Int32 = 0
+            var sumDCo: Int32 = 0
+            var sumDCg: Int32 = 0
+            var flatPairs: UInt32 = 0
+            var activePairs: UInt32 = 0
+            var texGradSum: UInt32 = 0
+            prevRowSY = (0, 0, 0, 0, 0, 0, 0, 0)
+
+            withUnsafeMutableBytes(of: &prevRowSY) { rawSlots in
+                let prevSlots = rawSlots.bindMemory(to: Int32.self)
+                for ly in 0..<bh {
+                    let rowOff = (py0 + ly) * rowBytes
+                    var prevSY: Int32 = 0
+                    for lx in 0..<bw {
+                        let si = rowOff + (px0 + lx) * 4
+                        let sb = Int32(expectedBase[si])
+                        let sg = Int32(expectedBase[si + 1])
+                        let sr = Int32(expectedBase[si + 2])
+                        let sco = sr - sb
+                        let st = sb + (sco >> 1)
+                        let scg = sg - st
+                        let sy = st + (scg >> 1)
+
+                        let rb = Int32(shownBase[si])
+                        let rg = Int32(shownBase[si + 1])
+                        let rr = Int32(shownBase[si + 2])
+                        let rco = rr - rb
+                        let rt = rb + (rco >> 1)
+                        let rcg = rg - rt
+                        let ry = rt + (rcg >> 1)
+
+                        let dr = UInt32((sr - rr).magnitude)
+                        let dg = UInt32((sg - rg).magnitude)
+                        let db = UInt32((sb - rb).magnitude)
+                        let pxMax = max(dr, max(dg, db))
+                        if pxMax > tileMaxRGBErr { tileMaxRGBErr = pxMax }
+
+                        let dy = sy - ry
+                        let dco = sco - rco
+                        let dcg = scg - rcg
+                        sumDY &+= dy
+                        sumDCo &+= dco
+                        sumDCg &+= dcg
+
+                        let neutralSrc = (sco.magnitude + scg.magnitude) <= 12
+                        let wCo: UInt32 = neutralSrc ? 3 : 1
+                        let wCg: UInt32 = neutralSrc ? 4 : 2
+                        let pe = 4 &* UInt32(dy * dy) &+ wCo &* UInt32(dco * dco) &+ wCg &* UInt32(dcg * dcg)
+                        b8ErrSum &+= pe
+                        if pe > b8MaxPE { b8MaxPE = pe }
+
+                        if lx > 0 {
+                            let gh = UInt32((sy - prevSY).magnitude)
+                            if gh <= 2 {
+                                flatPairs &+= 1
+                            } else if gh >= 8 {
+                                activePairs &+= 1
+                            }
+                            texGradSum &+= min(gh, 64)
+                        }
+                        if ly > 0 {
+                            let gv = UInt32((sy - prevSlots[lx]).magnitude)
+                            if gv <= 2 {
+                                flatPairs &+= 1
+                            } else if gv >= 8 {
+                                activePairs &+= 1
+                            }
+                            texGradSum &+= min(gv, 64)
+                        }
+                        prevSY = sy
+                        prevSlots[lx] = sy
+                    }
+                }
+            }
+
+            let npix = UInt32(bw * bh)
+            let npairs = UInt32(bw * max(0, bh - 1) + max(0, bw - 1) * bh)
+            let maskQ8: UInt32
+            if npairs == 0 || flatPairs * 4 >= npairs {
+                if npairs > 0 && flatPairs * 2 >= npairs && activePairs >= 4 {
+                    maskQ8 = 320
+                } else {
+                    maskQ8 = 256
+                }
+            } else {
+                let meanGrad = texGradSum / npairs
+                maskQ8 = (256 * 12) / (12 + meanGrad)
+            }
+
+            let mseX16 = UInt32((UInt64(b8ErrSum) * 4) / UInt64(npix))
+            let dcX16: UInt32
+            if npairs == 0 || flatPairs * 2 >= npairs {
+                let dy64 = Int64(sumDY)
+                let dco64 = Int64(sumDCo)
+                let dcg64 = Int64(sumDCg)
+                let dcNum = UInt64(dy64 * dy64) * 4
+                    + UInt64(dco64 * dco64) * 6
+                    + UInt64(dcg64 * dcg64) * 6
+                let denom = UInt64(npix) * UInt64(npix)
+                dcX16 = UInt32(dcNum / denom)
+            } else {
+                dcX16 = 0
+            }
+            let peakX16 = b8MaxPE >> 1
+            let rawB8 = mseX16 &+ dcX16 &+ (peakX16 >> 2)
+            let maskedB8 = UInt32((UInt64(rawB8) * UInt64(maskQ8)) >> 8)
+            if maskedB8 > maxB8Masked { maxB8Masked = maskedB8 }
+            sumB8Masked &+= UInt64(maskedB8)
+            numB8 &+= 1
+        }
+    }
+
+    if tileMaxRGBErr == 0 { return 0 }
+    let meanB8 = numB8 > 0 ? UInt32(sumB8Masked / UInt64(numB8)) : 0
+    let tileEnergy = (UInt64(maxB8Masked) + UInt64(meanB8)) * 16
+    let s = min(UInt32(UInt16.max), max(1, benchIsqrtU64(tileEnergy)))
+    return UInt16(s)
 }

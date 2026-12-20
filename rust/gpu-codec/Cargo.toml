@@ -11,14 +11,16 @@ name = "glassact_gpu_codec"
 crate-type = ["rlib"]
 
 [features]
-default = []
+default = ["bench-vp8l"]
 capi = []
+bench-vp8l = ["dep:glassact-webp"]
 
 [[bin]]
 name = "gpu-codec-bench"
 path = "src/bin/gpu_codec_bench.rs"
 
 [dependencies]
+glassact-webp = { path = "../webp", optional = true }
 
 [profile.release]
 opt-level = 3

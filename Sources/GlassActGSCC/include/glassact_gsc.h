@@ -72,6 +72,15 @@ int ggsc_metal_encoder_encode_bgra(
     size_t *out_len,
     GGSCEncodeInfo *out_info
 );
+int ggsc_metal_encoder_score_tiles_64(
+    GGSCMetalEncoder *enc,
+    const uint8_t *bgra,
+    size_t bgra_len,
+    size_t src_row_bytes,
+    uint16_t *out_scores,
+    size_t out_scores_len,
+    double *out_gpu_s
+);
 
 int ggsc_metal_decoder_warmup(double *out_compile_s);
 GGSCDecoder *ggsc_decoder_new(

@@ -556,6 +556,7 @@ struct SharedEncoderPipelines {
     pso_deblock_h: MetalPipeline,
     pso_copy_dering_src: MetalPipeline,
     pso_dering: MetalPipeline,
+    pso_score_tiles_64: MetalPipeline,
 }
 
 static ENCODER_PIPELINES_READY: AtomicBool = AtomicBool::new(false);
@@ -614,6 +615,7 @@ impl SharedEncoderPipelines {
             pso_deblock_h,
             pso_copy_dering_src,
             pso_build_allow_filter,
+            pso_score_tiles_64,
         ] = ctx.make_pipelines(
             &lib,
             [
@@ -658,6 +660,7 @@ impl SharedEncoderPipelines {
                 "k_enc_deblock_h",
                 "k_enc_copy_dering_src",
                 "k_enc_build_allow_filter",
+                "k_enc_score_tiles_64",
             ],
         )?;
 
@@ -706,6 +709,7 @@ impl SharedEncoderPipelines {
             pso_deblock_h,
             pso_copy_dering_src,
             pso_dering,
+            pso_score_tiles_64,
         });
         ENCODER_PIPELINES_READY.store(true, Ordering::Release);
         Ok(arc)
@@ -812,6 +816,7 @@ pub struct MetalEncoderSession {
     pal_pool: MetalBuffer,
     counters_buf: MetalBuffer,
     indirect_buf: MetalBuffer,
+    tile_scores_buf: MetalBuffer,
 
     // Reusable CPU scratch (`INV-7`: zero per-frame heap allocations)
     out_bytes: Vec<u8>,
@@ -898,6 +903,7 @@ impl MetalEncoderSession {
             cache_coarse_ht,
             counters_buf,
             indirect_buf,
+            tile_scores_buf: ctx.alloc_buffer(4096)?,
             ctx,
             psos,
             rans_enc,
@@ -990,6 +996,96 @@ impl MetalEncoderSession {
             co: all[base + self.plane_stride..base + self.plane_stride + n].to_vec(),
             cg: all[base + 2 * self.plane_stride..base + 2 * self.plane_stride + n].to_vec(),
         }
+    }
+
+    /// Score each `64x64` tile of `src_bgra` (`src_row_bytes >= width * 4`) against the latest
+    /// GPU-reconstructed reference frame (`recon_dpb[last_recon_buf_idx]`) on the Metal GPU
+    /// (`k_enc_score_tiles_64`), writing `tcols * trows` bit-exact `u16` perceptual scores into
+    /// `out_scores` with zero heap allocations (`INV-7`). Returns GPU execution time in seconds.
+    pub fn score_tiles_64_bgra(
+        &mut self,
+        src_bgra: &[u8],
+        src_row_bytes: usize,
+        out_scores: &mut [u16],
+    ) -> Result<f64, String> {
+        if self.frame_index == 0 || self.frame_w == 0 || self.frame_h == 0 {
+            return Err("no encoded reference frame available for tile scoring".to_string());
+        }
+        let w = self.frame_w;
+        let h = self.frame_h;
+        let row_bytes = w
+            .checked_mul(4)
+            .ok_or_else(|| "row byte overflow".to_string())?;
+        if src_row_bytes < row_bytes {
+            return Err("src_row_bytes smaller than width * 4".to_string());
+        }
+        let min_src_len = (h - 1)
+            .checked_mul(src_row_bytes)
+            .and_then(|v| v.checked_add(row_bytes))
+            .ok_or_else(|| "src_bgra length overflow".to_string())?;
+        if src_bgra.len() < min_src_len {
+            return Err("src_bgra buffer too small".to_string());
+        }
+        let tcols = w.div_ceil(64);
+        let trows = h.div_ceil(64);
+        let ntiles = tcols * trows;
+        if out_scores.len() < ntiles {
+            return Err("out_scores buffer too small".to_string());
+        }
+
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct TileScoreUniforms {
+            width: u32,
+            height: u32,
+            plane_stride: u32,
+            recon_buf_idx: u32,
+            tcols: u32,
+            trows: u32,
+            _pad0: u32,
+            _pad1: u32,
+        }
+
+        let dst_bgra = self.bgra_in.as_mut_slice::<u8>(w * h * 4);
+        if src_row_bytes == row_bytes {
+            dst_bgra.copy_from_slice(&src_bgra[..w * h * 4]);
+        } else {
+            for r in 0..h {
+                let s_off = r * src_row_bytes;
+                let d_off = r * row_bytes;
+                dst_bgra[d_off..d_off + row_bytes]
+                    .copy_from_slice(&src_bgra[s_off..s_off + row_bytes]);
+            }
+        }
+
+        let u = TileScoreUniforms {
+            width: w as u32,
+            height: h as u32,
+            plane_stride: self.plane_stride as u32,
+            recon_buf_idx: self.last_recon_buf_idx as u32,
+            tcols: tcols as u32,
+            trows: trows as u32,
+            _pad0: 0,
+            _pad1: 0,
+        };
+
+        let gpu_s = {
+            let pool = AutoreleasePool::new();
+            let cb = self.ctx.command_buffer(&pool)?;
+            let enc = cb.compute_encoder()?;
+            enc.set_pipeline(&self.psos.pso_score_tiles_64);
+            enc.set_buffer(0, &self.bgra_in, 0);
+            enc.set_buffer(1, &self.recon_dpb, 0);
+            enc.set_buffer(2, &self.tile_scores_buf, 0);
+            enc.set_bytes(3, &u);
+            enc.dispatch_threadgroups(MTLSize::new(tcols, trows, 1), MTLSize::new(64, 1, 1));
+            enc.end();
+            cb.commit_and_wait()?
+        };
+
+        let gpu_scores = self.tile_scores_buf.as_slice::<u16>(ntiles);
+        out_scores[..ntiles].copy_from_slice(gpu_scores);
+        Ok(gpu_s)
     }
 
     fn ensure_frame_buffers(&mut self, width: usize, height: usize) -> Result<(), String> {
@@ -1086,6 +1182,10 @@ impl MetalEncoderSession {
 
         let sb64_cols = sb_cols.div_ceil(2);
         let sb64_rows = sb_rows.div_ceil(2);
+        self.ctx.ensure_buffer(
+            &mut self.tile_scores_buf,
+            (sb64_cols * sb64_rows).max(16) * size_of::<u16>(),
+        )?;
         let out_cap = (width * height).max(65_536);
         if self.out_bytes.capacity() < out_cap {
             self.out_bytes.reserve(out_cap - self.out_bytes.len());
@@ -5117,5 +5217,56 @@ mod tests {
         assert!(pack(5, 100, 100) > pack(4, 0, 0));
         assert!(pack(7, 500, 12) > pack(7, 4, 16));
         assert!(pack(7, 8, 20) > pack(7, 12, 20));
+    }
+
+    #[test]
+    fn metal_tile64_perceptual_scorer_matches_cpu_bit_exact() {
+        if !MetalContext::has_capable_gpu() {
+            return;
+        }
+        // Exercise non-mod-64 & non-mod-8 dimensions + strided row pitch across Q sweep.
+        for &(w, h, pad_bytes) in &[(160usize, 112usize, 0usize), (210, 146, 32), (325, 197, 16)] {
+            for &q in &[8u8, 16, 24, 38] {
+                let mut enc = MetalEncoderSession::new_sized(
+                    EncoderConfig {
+                        q,
+                        ..Default::default()
+                    },
+                    w,
+                    h,
+                )
+                .expect("MetalEncoderSession::new_sized");
+                let tcols = w.div_ceil(64);
+                let trows = h.div_ceil(64);
+                let ntiles = tcols * trows;
+                let mut gpu_scores = vec![0u16; ntiles];
+                let mut cpu_scores = vec![0u16; ntiles];
+
+                for f in 0..3 {
+                    let tight = make_synthetic_desktop_bgra(w, h, f);
+                    let _ = enc.encode_bgra(&tight, w, h, f == 0).expect("encode_bgra");
+                    // Score against both the encoded frame itself and a freshly mutated screen
+                    // (simulating a pacing-skipped caret/text edit right before dissolve).
+                    for probe_f in [f, f + 1] {
+                        let probe_tight = make_synthetic_desktop_bgra(w, h, probe_f);
+                        let stride = w * 4 + pad_bytes;
+                        let mut strided = vec![0xA5u8; stride * h];
+                        for r in 0..h {
+                            strided[r * stride..r * stride + w * 4]
+                                .copy_from_slice(&probe_tight[r * w * 4..(r + 1) * w * 4]);
+                        }
+                        enc.score_tiles_64_bgra(&strided, stride, &mut gpu_scores)
+                            .expect("score_tiles_64_bgra");
+                        let recon = enc.recon_ycc();
+                        crate::color::score_tiles_64_cpu(&strided, stride, &recon, &mut cpu_scores)
+                            .expect("score_tiles_64_cpu");
+                        assert_eq!(
+                            gpu_scores, cpu_scores,
+                            "GPU vs CPU perceptual tile64 score mismatch at {w}x{h} q={q} f={f} probe={probe_f}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }
