@@ -13,15 +13,15 @@
             <enclosure url="https://github.com/brianmario/glassact/releases/download/v26.12.7/Glass-Act-Viewer-26.12.7.zip" length="10059524" type="application/octet-stream" sparkle:edSignature="D9ukfQ2K1/iKmYpKghGgwMYaRtP/uO5oF3Y0BktdPvRX9yEAV9WND+S8q9a3nx9YNPl+1O/w6eoAA1WPOy1wAA==" />
         </item>
         <item>
-            <title>26.12.8-rc3</title>
-            <pubDate>Sun, 20 Dec 2026 23:47:10 +0000</pubDate>
+            <title>26.12.8-rc4</title>
+            <pubDate>Mon, 21 Dec 2026 05:14:21 +0000</pubDate>
             <link>https://github.com/brianmario/glassact</link>
-            <sparkle:fullReleaseNotesLink>https://github.com/brianmario/glassact/releases/tag/v26.12.8-rc3</sparkle:fullReleaseNotesLink>
-            <sparkle:version>202612202331</sparkle:version>
-            <sparkle:shortVersionString>26.12.8-rc3</sparkle:shortVersionString>
+            <sparkle:fullReleaseNotesLink>https://github.com/brianmario/glassact/releases/tag/v26.12.8-rc4</sparkle:fullReleaseNotesLink>
+            <sparkle:version>202612210459</sparkle:version>
+            <sparkle:shortVersionString>26.12.8-rc4</sparkle:shortVersionString>
             <sparkle:channel>prerelease</sparkle:channel>
             <sparkle:minimumSystemVersion>15.5</sparkle:minimumSystemVersion>
-            <enclosure url="https://github.com/brianmario/glassact/releases/download/v26.12.8-rc3/Glass-Act-Viewer-26.12.8-rc3.zip" length="13223921" type="application/octet-stream" sparkle:edSignature="bcTzYyEGmy0pMgTbF2xXCXAlGOY3iu3+odXi9LOHHRfDc5c7sWEC4TNMRQt9AfQT/YQU11an3A09sI7GfVn6Ag==" />
+            <enclosure url="https://github.com/brianmario/glassact/releases/download/v26.12.8-rc4/Glass-Act-Viewer-26.12.8-rc4.zip" length="13244343" type="application/octet-stream" sparkle:edSignature="i/+ZUaWWfTnbtBjuP5U4ZLr+yS7VuOteA9A+VkVnXol1rRsYGXWtB6V/mrY1GpwAPkJyclU4E1uOHtnrsJAzCA==" />
         </item>
     </channel>
 </rss>
