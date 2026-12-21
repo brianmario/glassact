@@ -262,11 +262,11 @@ pub const TILE64_SIZE: usize = 64;
 /// Default Tier 2 -> Tier 1 perceptual JND threshold on `Tile64Stats::score` (`0` = bit-exact;
 /// `1..=PERCEPTUAL_TIER2_MAX_SCORE` = Tier 2 perceptually transparent on the `GSC4` overlay;
 /// `> PERCEPTUAL_TIER2_MAX_SCORE` = Tier 1 visibly degraded, prioritized immediately on dissolve).
-pub const PERCEPTUAL_TIER2_MAX_SCORE: u16 = 48;
+pub const PERCEPTUAL_TIER2_MAX_SCORE: u16 = 24;
 /// Moderate Tier 1B threshold (`> PERCEPTUAL_TIER1B_MIN_SCORE` = Tier 1B; `<=` = Tier 1C mild).
-pub const PERCEPTUAL_TIER1B_MIN_SCORE: u16 = 96;
+pub const PERCEPTUAL_TIER1B_MIN_SCORE: u16 = 48;
 /// Severe Tier 1A threshold (`> PERCEPTUAL_TIER1A_MIN_SCORE` = Tier 1A top-priority repair).
-pub const PERCEPTUAL_TIER1A_MIN_SCORE: u16 = 180;
+pub const PERCEPTUAL_TIER1A_MIN_SCORE: u16 = 96;
 
 /// Exact integer floor(`sqrt(n)`) matching MSL 3.1 `isqrt_u64` bit-for-bit across all `u64`.
 #[inline]
@@ -636,6 +636,61 @@ mod tests {
         );
         assert!(ui_st.score > PERCEPTUAL_TIER1A_MIN_SCORE);
         assert!(tex_st.score <= PERCEPTUAL_TIER2_MAX_SCORE);
+
+        // 4. 4:2:0 subsampled colored syntax text on a dark UI background produces chroma
+        //    fringe that scores > PERCEPTUAL_TIER2_MAX_SCORE (24), promoting it to Tier 1!
+        let mut code_src = vec![0u8; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let i = (y * w + x) * 4;
+                // 1-px colored glyph strokes inside one 8x8 sub-block on a dark editor background
+                let is_glyph = (16..24).contains(&y)
+                    && (16..24).contains(&x)
+                    && ((x & 1 == 0 && y % 3 != 0) || (y == 19 && (17..23).contains(&x)));
+                let (r, g, b) = if is_glyph {
+                    (235u8, 82u8, 120u8)
+                } else {
+                    (24u8, 26u8, 31u8)
+                };
+                code_src[i] = b;
+                code_src[i + 1] = g;
+                code_src[i + 2] = r;
+                code_src[i + 3] = 255;
+            }
+        }
+        let code_ycc = YCoCgFrame::from_bgra(&code_src, w, h);
+        let mut code_420 = code_ycc.clone();
+        for y in (0..h).step_by(2) {
+            for x in (0..w).step_by(2) {
+                let i00 = y * w + x;
+                let i01 = y * w + x + 1;
+                let i10 = (y + 1) * w + x;
+                let i11 = (y + 1) * w + x + 1;
+                let avg_co = ((code_ycc.co[i00] as i32
+                    + code_ycc.co[i01] as i32
+                    + code_ycc.co[i10] as i32
+                    + code_ycc.co[i11] as i32
+                    + 2)
+                    >> 2) as i16;
+                let avg_cg = ((code_ycc.cg[i00] as i32
+                    + code_ycc.cg[i01] as i32
+                    + code_ycc.cg[i10] as i32
+                    + code_ycc.cg[i11] as i32
+                    + 2)
+                    >> 2) as i16;
+                for idx in [i00, i01, i10, i11] {
+                    code_420.co[idx] = avg_co;
+                    code_420.cg[idx] = avg_cg;
+                }
+            }
+        }
+        let code_420_st = score_single_tile_64(&code_src, w * 4, &code_420, 0, 0);
+        assert!(
+            code_420_st.score > PERCEPTUAL_TIER2_MAX_SCORE,
+            "expected 4:2:0 colored-text chroma fringe ({}) > PERCEPTUAL_TIER2_MAX_SCORE ({})",
+            code_420_st.score,
+            PERCEPTUAL_TIER2_MAX_SCORE
+        );
     }
 
     #[test]

@@ -52,6 +52,9 @@ public struct AdaptiveEffortPolicy: Sendable, Equatable {
     public static let fastFramesToRecover = 8
     /// Hold time (seconds) after stepping up before stepping down is allowed.
     public static let recoverHoldSeconds = 5.0
+    /// Idle gap (`15 s` = `3 × recoverHoldSeconds`) between dissolved regions after which a
+    /// non-base-`Apple7` GPU (`floorTier == 0`) decays one remembered effort tier per interval.
+    public static let idleDecaySeconds = 15.0
     /// Minimum coded share or coded 64×64 count for an inter frame to count as substantial.
     public static let substantialMinShare = 0.20
     public static let substantialMinCodedSBs = 180
@@ -77,6 +80,7 @@ public struct AdaptiveEffortPolicy: Sendable, Equatable {
     private var fastStreak = 0
     private var overloadStreak = 0
     private var lastStepUpTime = -Double.infinity
+    private var lastObservedTime = -Double.infinity
 
     public init(isBaseApple7: Bool = false, pixels: Int = 0) {
         let floor = Self.floorTier(isBaseApple7: isBaseApple7, pixels: pixels)
@@ -108,28 +112,47 @@ public struct AdaptiveEffortPolicy: Sendable, Equatable {
     }
 
     /// Seeds a newly formed region's policy from the last region on the same shared encoder so
-    /// repeated formations on a slow GPU skip paying another 400 ms Tier-0 key frame, while
-    /// stepping down one tier if auto-scale sharply reduced the region's pixel count (never below `floorTier`).
+    /// repeated formations on a slow GPU skip paying another 400 ms Tier-0 key frame, preserving
+    /// `lastStepUpTime` across short dissolves and decaying stale transient step-ups on `floorTier == 0`
+    /// GPUs after `idleDecaySeconds` (never below `floorTier`).
     public mutating func seed(from previous: AdaptiveEffortPolicy, previousPixels: Int, newPixels: Int, now: Double) {
         isComputeOverloaded = false
         overloadStreak = 0
         slowStreak = 0
         fastStreak = 0
+        lastObservedTime = previous.lastObservedTime
         guard previous.tier > 0, previousPixels > 0, newPixels > 0 else {
             tier = floorTier
             interWorkMS = 0
             return
         }
+        var seededTier: Int
+        var carryMetrics = false
         if newPixels * 4 >= previousPixels * 3 {
-            tier = max(floorTier, previous.tier)
-            interWorkMS = previous.interWorkMS
-            lastStepUpTime = now
+            seededTier = max(floorTier, previous.tier)
+            carryMetrics = true
         } else if previous.tier >= 2 && newPixels * 5 >= previousPixels {
-            tier = max(floorTier, 1)
-            interWorkMS = 0
-            lastStepUpTime = now
+            seededTier = max(floorTier, 1)
         } else {
             tier = floorTier
+            interWorkMS = 0
+            return
+        }
+        if !previous.isComputeOverloaded,
+           seededTier > floorTier,
+           previous.lastObservedTime.isFinite,
+           now - previous.lastObservedTime >= Self.idleDecaySeconds {
+            let decaySteps = max(1, Int((now - previous.lastObservedTime) / Self.idleDecaySeconds))
+            seededTier = max(floorTier, seededTier - decaySteps)
+        }
+        tier = seededTier
+        if seededTier > floorTier {
+            lastStepUpTime = previous.lastStepUpTime
+        }
+        if carryMetrics && seededTier == previous.tier {
+            interWorkMS = previous.interWorkMS
+            fastStreak = previous.fastStreak
+        } else {
             interWorkMS = 0
         }
     }
@@ -164,6 +187,9 @@ public struct AdaptiveEffortPolicy: Sendable, Equatable {
     /// Direct observation hook for deterministic unit tests.
     public mutating func observeKey(milliseconds keyMS: Double, superblocks: Int, now: Double) {
         guard keyMS > 0, superblocks > 0 else { return }
+        if now.isFinite {
+            lastObservedTime = max(lastObservedTime, now)
+        }
         let msPerSB = keyMS / Double(superblocks)
         let target: Int
         if keyMS >= Self.keyTier2MS && msPerSB >= Self.keyTier2MSPerSB {
@@ -185,6 +211,9 @@ public struct AdaptiveEffortPolicy: Sendable, Equatable {
                                                  allowRecovery: Bool = true,
                                                  now: Double) {
         guard workMS > 0 else { return }
+        if now.isFinite {
+            lastObservedTime = max(lastObservedTime, now)
+        }
         let activeEncodedTier = encodedAtTier ?? tier
         interWorkMS = interWorkMS == 0 ? workMS : interWorkMS * 0.65 + workMS * 0.35
 

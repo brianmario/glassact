@@ -260,10 +260,22 @@ public enum SignInClient {
     }
 
     public static let timeoutSeconds = 15.0
+    /// Short-header 1-RTT `STREAM` framing overhead (`13 B` short header + `4 B` stream header + `16 B` AEAD tag).
+    static let oneRTTStreamOverheadBytes = 33
     /// Stream payload size (`<= SignInRequest.maxEncodedBytes == 1349`) that pads a 1-RTT
-    /// short-header QUIC `STREAM` packet (`13 B` header + `4 B` stream header + `16 B` tag)
-    /// to `1,200 B` UDP payload for full-MTU path probing (`SignInRequest.parse` ignores trailing bytes, §12).
+    /// short-header QUIC `STREAM` packet to the RFC 9000 `1,200 B` floor (`SignInRequest.parse`
+    /// ignores trailing bytes, §12).
     public static let fullMTUPaddedRequestBytes = 1_167
+
+    /// Stream payload size padding a 1-RTT `.query` probe packet to `maxPacket` UDP bytes
+    /// (`1,232 B` on IPv4/LAN, `1,200 B` on Tailscale IPv6) so preflight probes test the exact
+    /// UDP payload size that session video and multi-fragment tile datagrams will transmit.
+    public static func paddedRequestBytes(forMaxPacket maxPacket: Int) -> Int {
+        min(
+            SignInRequest.maxEncodedBytes,
+            max(fullMTUPaddedRequestBytes, maxPacket - oneRTTStreamOverheadBytes)
+        )
+    }
 
     /// `completion` fires exactly once, on `queue`.
     public static func send(
@@ -482,8 +494,13 @@ public enum SignInClient {
             }
             streamID = sid
             var bytes = request.encoded()
-            if padToFullMTU, bytes.count < SignInClient.fullMTUPaddedRequestBytes {
-                bytes.append(contentsOf: repeatElement(0, count: SignInClient.fullMTUPaddedRequestBytes - bytes.count))
+            if padToFullMTU {
+                let targetBytes = SignInClient.paddedRequestBytes(
+                    forMaxPacket: RustQUICConnection.maxPacketSize(for: quic.peerAddress)
+                )
+                if bytes.count < targetBytes {
+                    bytes.append(contentsOf: repeatElement(0, count: targetBytes - bytes.count))
+                }
             }
             quic.writeStream(sid, data: Data(bytes))
             quic.finishStream(sid)

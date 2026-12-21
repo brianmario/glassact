@@ -685,7 +685,7 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
                     )
                     if s > 0 {
                         allVisibleExact = false
-                        if s > 48 {
+                        if s > HostEngine.perceptualJNDScore {
                             allJND = false
                         }
                         if (!needJND || !allJND) && (!needVisibleExact || !allVisibleExact) {

@@ -147,6 +147,11 @@ struct SendGovernor {
     /// geometric mean) restored when a dissolved video region queues full-tile
     /// repaints after small `DELTA` / `CACHE REF` ticks decayed `tileEstimate`.
     static let postDissolveMinTileEstimate = 2_048.0
+    /// Quiet uncongested hold (`10 s`, matching `baselineWindowUS`) after a transient
+    /// backoff on a `< 10 ms` LAN before re-arming `slowStart` so `CrispMotionGate`
+    /// can probe lossless-first delivery again instead of deadlocking below `50 Mbps`
+    /// behind Point 1 pre-pack video formation.
+    static let lanSlowStartRearmUS: UInt64 = 10_000_000
     /// Minimum share of proven concurrent video throughput (`1 - VideoRateController.capFraction` =
     /// `15%`, matching the headroom `VideoRateController` leaves on the link for tiles and control)
     /// retained as a floor while active video's own `60 ms` target queue shares the path with
@@ -192,6 +197,7 @@ struct SendGovernor {
     private var lastLossEventUS: UInt64 = 0
     private var lastGrowthUS: UInt64 = 0
     private var lastDecreaseUS: UInt64 = 0
+    private var lastSlowStartExitUS: UInt64 = 0
     private(set) var lossCuts = 0
     /// Delay-based decreases (telemetry): a building queue, a severe one.
     private(set) var queueCuts = 0
@@ -406,6 +412,7 @@ struct SendGovernor {
                 && (lastDecreaseUS == 0 || nowUS &- lastDecreaseUS >= Self.decreaseHoldUS) {
                 lastLossCutUS = nowUS
                 lastDecreaseUS = nowUS
+                lastSlowStartExitUS = nowUS
                 lossCuts += 1
                 slowStart = false
                 encodeBound = false
@@ -460,6 +467,7 @@ struct SendGovernor {
                     }
                     autoRate = next
                     lastDecreaseUS = nowUS
+                    lastSlowStartExitUS = nowUS
                     slowStart = false
                     encodeBound = false
                     isRecoveringFromLossOrClamp = false
@@ -468,7 +476,10 @@ struct SendGovernor {
             }
         } else if queue > buildingUS {
             if !decreaseHeld {
-                slowStart = false
+                if slowStart {
+                    slowStart = false
+                    lastSlowStartExitUS = nowUS
+                }
                 if deferredSinceAdapt {
                     var next: Int
                     if let delivered = limitedDeliveryRate(nowUS: nowUS) {
@@ -592,6 +603,7 @@ struct SendGovernor {
         encodeBound = false
         isRecoveringFromLossOrClamp = target < Self.initialAutoRate
         lastDecreaseUS = nowUS
+        lastSlowStartExitUS = nowUS
         tokens = min(tokens, max(2_048, Int(Double(autoRate) * Self.bucketSeconds)))
     }
 
@@ -628,11 +640,13 @@ struct SendGovernor {
             : 0
         if autoRate > target {
             autoRate = target
+            if slowStart { lastSlowStartExitUS = nowUS }
             slowStart = false
             encodeBound = false
             limitedSinceUS = 0
         } else if floorTarget > 0, autoRate < floorTarget {
             autoRate = floorTarget
+            if slowStart { lastSlowStartExitUS = nowUS }
             slowStart = false
             encodeBound = false
             if autoRate >= Self.initialAutoRate {
@@ -641,6 +655,7 @@ struct SendGovernor {
             limitedSinceUS = 0
             lastDecreaseUS = 0
         } else if slowStart, autoRate >= target {
+            lastSlowStartExitUS = nowUS
             slowStart = false
         }
         if lastRefillUS != 0, nowUS > lastRefillUS {
@@ -657,6 +672,9 @@ struct SendGovernor {
 
     /// Restores a video-starved `autoRate` up to `floorBytesPerSecond` when dissolving on
     /// a low-RTT uncongested LAN/Wi-Fi path that needs no upper rate ceiling.
+    /// Preserves `slowStart` (and the quarter-second slow-start burst bucket) when the
+    /// governor has not backed off so `CrispMotionGate` stays eligible after a calm
+    /// cold-start video dissolve (§4.6, §4.9).
     mutating func restoreForPostDissolve(
         floorBytesPerSecond: Int,
         burstUS: Int,
@@ -667,7 +685,6 @@ struct SendGovernor {
         let floorTarget = max(Self.minAutoRate, min(Self.maxAutoRate, floorBytesPerSecond))
         guard autoRate < floorTarget else { return }
         autoRate = floorTarget
-        slowStart = false
         encodeBound = false
         if autoRate >= Self.initialAutoRate {
             isRecoveringFromLossOrClamp = false
@@ -679,10 +696,37 @@ struct SendGovernor {
             let added = Int(min(dt, 2_000_000)) * rate(limit) / 1_000_000
             tokens = min(tokens + added, bucketCapacity(limit))
         }
-        let burstCap = max(admissionEstimate, Int(Int64(rate(limit)) * Int64(max(0, burstUS)) / 1_000_000))
-        tokens = min(tokens, burstCap)
+        if !slowStart {
+            let burstCap = max(admissionEstimate, Int(Int64(rate(limit)) * Int64(max(0, burstUS)) / 1_000_000))
+            tokens = min(tokens, burstCap)
+        } else {
+            tokens = min(tokens, bucketCapacity(limit))
+        }
         if nowUS > lastRefillUS {
             lastRefillUS = nowUS
         }
+    }
+
+    /// Re-arms `slowStart` on a confirmed uncongested `< 10 ms` LAN path when an earlier
+    /// transient queue/cap exit left `autoRate` stranded between `initialAutoRate` (`2 MB/s`)
+    /// and `minCrispBytesPerSecond` (`6.25 MB/s`) for at least `lanSlowStartRearmUS` (`10 s`).
+    mutating func rearmUncongestedLANSlowStartIfNeeded(
+        minCrispBytesPerSecond: Int,
+        nowUS: UInt64
+    ) {
+        let holdAnchorUS = max(lastDecreaseUS, lastSlowStartExitUS)
+        guard !fastLinkStart,
+              !slowStart,
+              !isEncodeBound,
+              !isRecoveringFromLossOrClamp,
+              autoRate >= Self.initialAutoRate,
+              autoRate < minCrispBytesPerSecond,
+              queueDelayUS < Self.queueHealthyUS,
+              !isInLossHold(nowUS: nowUS),
+              holdAnchorUS != 0,
+              nowUS >= holdAnchorUS,
+              nowUS &- holdAnchorUS >= Self.lanSlowStartRearmUS
+        else { return }
+        slowStart = true
     }
 }

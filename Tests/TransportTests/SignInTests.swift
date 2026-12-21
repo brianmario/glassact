@@ -461,4 +461,31 @@ import GlassActTestSupport
         #expect(recorded.first?.hostKeyMismatch == false,
                 "cancelling an unfinished pinned probe must never report a false hostKeyMismatch")
     }
+
+    @Test func tailscaleIPv6ClampsMaxPacketTo1200AndSignInPadsExactSessionPayload() throws {
+        #expect(NetworkEndpoints.isTailscaleIPv4Host("100.88.1.9"))
+        #expect(!NetworkEndpoints.isTailscaleIPv6Host("100.88.1.9"))
+        #expect(NetworkEndpoints.isTailscaleIPv6Host("fd7a:115c:a1e0::99"))
+        #expect(NetworkEndpoints.isTailscaleIPv6Host("[fd7a:115c:a1e0:ab12:4843:cd96:6258:1209]"))
+        #expect(!NetworkEndpoints.isTailscaleIPv6Host("fe80::1%en0"))
+        #expect(!NetworkEndpoints.isTailscaleIPv6Host("::1"))
+
+        let tsV6 = try #require(UDPAddress.parseLiteral(host: "fd7a:115c:a1e0::99", port: 4433))
+        let tsV4 = try #require(UDPAddress.parseLiteral(host: "100.88.1.9", port: 4433))
+        let lanV4 = try #require(UDPAddress.parseLiteral(host: "192.168.1.9", port: 4433))
+        let loopV6 = try #require(UDPAddress.parseLiteral(host: "::1", port: 4433))
+
+        #expect(tsV6.isTailscaleIPv6)
+        #expect(!tsV4.isTailscaleIPv6 && !lanV4.isTailscaleIPv6 && !loopV6.isTailscaleIPv6)
+
+        #expect(RustQUICConnection.maxPacketSize(for: tsV6) == 1_200,
+                "Tailscale IPv6 utun (mtu 1280 = 40 IPv6 + 8 UDP + 1232) must clamp QUIC UDP payload to 1200 B")
+        #expect(RustQUICConnection.maxPacketSize(for: tsV4) == RustQUICConnection.defaultMaxPacket)
+        #expect(RustQUICConnection.maxPacketSize(for: lanV4) == RustQUICConnection.defaultMaxPacket)
+        #expect(RustQUICConnection.maxPacketSize(for: loopV6) == RustQUICConnection.defaultMaxPacket)
+
+        // SignInClient.paddedRequestBytes must test the exact outer UDP payload size the session will use!
+        #expect(SignInClient.paddedRequestBytes(forMaxPacket: 1_232) == 1_199)
+        #expect(SignInClient.paddedRequestBytes(forMaxPacket: 1_200) == 1_167)
+    }
 }

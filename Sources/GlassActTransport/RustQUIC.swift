@@ -445,6 +445,13 @@ struct UDPAddress: Sendable {
         return withUnsafeBytes(of: &copy) { $0.load(as: sockaddr_in6.self).sin6_scope_id }
     }
 
+    /// True when this socket address is a Tailscale IPv6 ULA (`fd7a:115c:a1e0::/48`).
+    var isTailscaleIPv6: Bool {
+        guard let b = ipv6Bytes else { return false }
+        return b.0 == 0xfd && b.1 == 0x7a && b.2 == 0x11
+            && b.3 == 0x5c && b.4 == 0xa1 && b.5 == 0xe0
+    }
+
     /// Updates `self` only when `raw` differs, avoiding a 128-byte copy on steady-state packets.
     /// Returns `true` when the peer's address or port changed.
     @discardableResult
@@ -952,7 +959,15 @@ final class UDPSocket: @unchecked Sendable {
 /// per-packet heap allocations.
 final class RustQUICConnection: @unchecked Sendable {
     static let defaultMaxPacket = 1232
+    /// Conservative RFC 9000 §14.1 minimum QUIC UDP payload size (`1,200 B`) for Tailscale IPv6
+    /// (`fd7a:115c:a1e0::/48`), keeping IPv6 + UDP (`48 B`) + QUIC (`1,200 B`) = `1,248 B` safely
+    /// below Tailscale `utun`'s `1,280 B` inner MTU (`32 B` margin against tunnel/PPPoE overhead).
+    static let ipv6TunnelMaxPacket = 1200
     static let localCIDLength = 8
+
+    static func maxPacketSize(for peerAddress: UDPAddress) -> Int {
+        peerAddress.isTailscaleIPv6 ? ipv6TunnelMaxPacket : defaultMaxPacket
+    }
 
     private static let txBufferSize = 2048
     private static let streamReadBufferSize = 65_536
@@ -1058,7 +1073,7 @@ final class RustQUICConnection: @unchecked Sendable {
                         server_name: sniBuf.baseAddress.map { UnsafeRawPointer($0).assumingMemoryBound(to: CChar.self) },
                         server_name_len: sniBuf.count,
                         require_client_auth: false,
-                        max_packet: Self.defaultMaxPacket,
+                        max_packet: Self.maxPacketSize(for: peerAddress),
                         max_idle_timeout_ms: idleTimeoutMS,
                         initial_max_data: 0,
                         initial_max_stream_data_bidi: 0,
@@ -1140,7 +1155,7 @@ final class RustQUICConnection: @unchecked Sendable {
                     server_name: nil,
                     server_name_len: 0,
                     require_client_auth: requireClientAuth,
-                    max_packet: Self.defaultMaxPacket,
+                    max_packet: Self.maxPacketSize(for: peerAddress),
                     max_idle_timeout_ms: idleTimeoutMS,
                     initial_max_data: 0,
                     initial_max_stream_data_bidi: 0,

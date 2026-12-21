@@ -191,6 +191,20 @@ import GlassActWire
         }
     }
 
+    private static func fillRectSolid(_ frame: inout TestFrame, width: Int,
+                                      x: Int, y: Int, rw: Int, rh: Int,
+                                      r: UInt8, g: UInt8, b: UInt8) {
+        for py in y..<(y + rh) {
+            for px in x..<(x + rw) {
+                let o = (py * width + px) * 4
+                frame.bytes[o] = b
+                frame.bytes[o + 1] = g
+                frame.bytes[o + 2] = r
+                frame.bytes[o + 3] = 255
+            }
+        }
+    }
+
     @Test func balancedLANColdStartDissolvesFastAndDiscreteSwitchStaysLossless() {
         var faults = FaultConfig()
         faults.latencyMinUS = 1_000
@@ -432,6 +446,82 @@ import GlassActWire
             h.encodeFrame(dirtyRects: [])
             h.run(untilUS: h.now + 33_000)
         }
+        #expect(h.canvasMatchesFrame())
+    }
+
+    @Test func coldStartDissolveAndTransientDipStayCrispWithoutFastLinkOverride() {
+        // Exercises a real non-`fastLink` HostEngine (`governor.autoRate = 2 MB/s`, `slowStart = true`)
+        // on a 2 ms RTT LAN: after the 400 ms cold-start video dissolve calls `restoreForPostDissolve`
+        // at ~2.7 MB/s (< 6.25 MB/s), `governor.slowStart` must stay `true` so discrete 36-tile UI
+        // changes remain 100% lossless instead of deadlocking in Point 1 lossy video formation!
+        var faults = FaultConfig()
+        faults.latencyMinUS = 1_000
+        faults.latencyMaxUS = 1_000
+        let w = 512, hPx = 512
+        let h = Harness(width: w, height: hPx, faults: faults, video: true, fastLink: false)
+        let full = [DirtyRect(x: 0, y: 0, width: w, height: hPx)]
+
+        var rng = SplitMix64(seed: 9501)
+        h.frame.fillRandom(&rng)
+        h.encodeFrame(dirtyRects: full) // cold-start video forms
+        #expect(h.host.stats.videoRegionsFormed == 1)
+
+        // Advance past 400 ms LAN cold-start quiet limit so the cold-start region dissolves,
+        // then drain the post-dissolve repaint with explicit `dirtyRects: []` ticks.
+        h.run(untilUS: h.now + 550_000)
+        for _ in 0..<80 where h.host.hasPendingWork || h.link.pendingDatagramCount > 0 {
+            h.encodeFrame(dirtyRects: [])
+            h.run(untilUS: h.now + 20_000)
+        }
+        #expect(h.host.activeVideoRegionCount == 0 && h.canvasMatchesFrame())
+        #expect(h.host.governor.slowStart,
+                "governor must retain slowStart across calm LAN cold-start dissolve")
+
+        // Step past reform delay, then apply a 36-tile (384×384) discrete UI switch:
+        // CrispMotionGate must stay eligible and deliver it 100% losslessly (`0` video re-formations)!
+        for _ in 0..<4 {
+            h.encodeFrame(dirtyRects: [])
+            h.run(untilUS: h.now + 16_000)
+        }
+        let formedAfterColdStart = h.host.stats.videoRegionsFormed
+        Self.fillRectSolid(&h.frame, width: w, x: 0, y: 0, rw: 384, rh: 384, r: 44, g: 88, b: 172)
+        h.encodeFrame(dirtyRects: [DirtyRect(x: 0, y: 0, width: 384, height: 384)])
+        h.run(untilUS: h.now + 20_000)
+        for _ in 0..<10 where h.host.hasPendingWork || h.link.pendingDatagramCount > 0 {
+            h.encodeFrame(dirtyRects: [])
+            h.run(untilUS: h.now + 20_000)
+        }
+        #expect(h.host.stats.videoRegionsFormed == formedAfterColdStart,
+                "discrete 36-tile LAN UI change after cold-start dissolve must stay 100% lossless")
+        #expect(h.host.stats.crispTicksHeldLossless >= 1)
+        #expect(h.canvasMatchesFrame())
+
+        // Simulate an earlier transient cap/backoff that knocked `governor` out of slow start at 3.5 MB/s
+        // (< 6.25 MB/s): after 10 s of healthy < 10 ms LAN operation, `encodeTick` re-arms `slowStart`
+        // so CrispMotionGate recovers automatically instead of forming Point 1 video forever.
+        h.host.governor.capForPostDissolve(
+            linkBytesPerSecond: 3_500_000,
+            floorBytesPerSecond: 3_500_000,
+            burstUS: 50_000,
+            nowUS: h.now
+        )
+        #expect(!h.host.governor.slowStart && h.host.governor.autoRate == 3_500_000)
+
+        h.run(untilUS: h.now + SendGovernor.lanSlowStartRearmUS + 500_000)
+        h.host.tick(nowUS: h.now)
+        h.run(untilUS: h.now + 10_000)
+
+        let formedBeforeRearmedSwitch = h.host.stats.videoRegionsFormed
+        Self.fillRectSolid(&h.frame, width: w, x: 64, y: 64, rw: 384, rh: 384, r: 190, g: 120, b: 50)
+        h.encodeFrame(dirtyRects: [DirtyRect(x: 64, y: 64, width: 384, height: 384)])
+        h.run(untilUS: h.now + 20_000)
+        for _ in 0..<10 where h.host.hasPendingWork || h.link.pendingDatagramCount > 0 {
+            h.encodeFrame(dirtyRects: [])
+            h.run(untilUS: h.now + 20_000)
+        }
+        #expect(h.host.governor.slowStart, "uncongested < 10 ms LAN must re-arm slowStart after 10 s")
+        #expect(h.host.stats.videoRegionsFormed == formedBeforeRearmedSwitch,
+                "re-armed LAN CrispMotionGate must keep 36-tile discrete UI switches lossless")
         #expect(h.canvasMatchesFrame())
     }
 }

@@ -585,4 +585,165 @@ struct TailscaleDiscoverySessionTests {
         #expect(!launched3.contains("100.88.1.9"),
                 "pending Tailscale head-start timer must not fire after caller cancels race")
     }
+
+    @Test @MainActor func tailscaleIPv4OrdersAheadOfIPv6WithHeadStartAndSelfHealsLatchedIPv6() async {
+        let tsV4 = HostEndpoint(host: "100.88.1.9", port: 4433)
+        let tsV6 = HostEndpoint(host: "fd7a:115c:a1e0::9", port: 4433)
+        #expect(tsV4.isTailscaleIPv4 && !tsV4.isTailscaleIPv6)
+        #expect(tsV6.isTailscaleIPv6 && !tsV6.isTailscaleIPv4)
+
+        // Simulate a SavedHost whose `preferredAddress` had latched onto Tailscale IPv6 (`fd7a:…`)
+        // while `knownAddresses` also holds Tailscale IPv4 (`100.88.1.9`).
+        let latchedSaved = SavedHost(
+            name: "Studio",
+            fingerprint: Self.fpStudio,
+            preferredAddress: tsV6,
+            knownAddresses: [tsV6, tsV4]
+        )
+
+        // 1. Offline & Tailnet display list prefers Tailscale IPv4 over latched Tailscale IPv6.
+        let ledger = SavedHostsLedger(hosts: [latchedSaved])
+        let offlineRows = ledger.resolveDisplayList(
+            nearby: [],
+            nearbyAccess: .allowed,
+            tailnetReachable: [:],
+            hasLocalTailscale: true,
+            knownFingerprint: { _, _ in nil }
+        )
+        #expect(offlineRows.saved.first?.effectiveEndpoint == tsV4)
+
+        // 2. TailnetPresenceMonitor probes Tailscale IPv4 ahead of latched Tailscale IPv6 so the
+        //    launcher self-heals back onto 100.x.x.x (1232 B MTU headroom) in 1 probe!
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("tailnet-v4-first-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let knownHosts = KnownHosts(url: dir.appendingPathComponent("known_hosts"))
+
+        final class ProbeRecorder: @unchecked Sendable {
+            let lock = NSLock()
+            var probed: [HostEndpoint] = []
+        }
+        let recorder = ProbeRecorder()
+        let p2pFlags = UInt32(0x1 | 0x40 | 0x10)
+        let utunIfaces: [NetworkEndpoints.InterfaceAddress] = [
+            .init(
+                interfaceName: "utun5",
+                interfaceIndex: 18,
+                flags: p2pFlags,
+                family: 2,
+                address: "100.88.9.9",
+                ipv4AddressHostOrder: NetworkEndpoints.parseIPv4HostOrder("100.88.9.9"),
+                ipv4NetmaskHostOrder: 0xFFFF_FFFF
+            )
+        ]
+        let monitor = TailnetPresenceMonitor(
+            probe: { ep, pin, _, _, done in
+                recorder.lock.withLock { recorder.probed.append(ep) }
+                done(.init(
+                    response: SignInResponse(.approved),
+                    hostFingerprint: pin,
+                    hostKeyMismatch: false,
+                    error: nil,
+                    rttUS: 3_500
+                ))
+            },
+            interfacesProvider: { utunIfaces },
+            refreshInterval: 0
+        )
+        monitor.refreshNow(savedHosts: [latchedSaved], nearby: [], knownHosts: knownHosts)
+        for _ in 0..<30 where monitor.reachableEndpoints[latchedSaved.id] == nil {
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        let monitorProbed = recorder.lock.withLock { recorder.probed }
+        #expect(monitorProbed == [tsV4],
+                "TailnetPresenceMonitor must probe Tailscale IPv4 before latched IPv6 (probed \(monitorProbed))")
+        #expect(monitor.reachableEndpoints[latchedSaved.id] == tsV4)
+
+        // 3. HostDialPlan.candidates orders Tailscale IPv4 ahead of Tailscale IPv6 even when
+        //    `requested` and `verifiedTailnet` are both `fd7a:…`.
+        let cands = HostDialPlan.candidates(
+            requested: tsV6,
+            savedHost: latchedSaved,
+            nearbyHost: nil,
+            verifiedTailnet: tsV6,
+            physicalInterfaces: [],
+            hasLocalTailscale: true
+        )
+        #expect(cands.map(\.endpoint) == [tsV4, tsV6])
+
+        // 4. `tailscaleIPv6DelaySeconds` gives Tailscale IPv4 a head-start so a fast IPv4 reply wins
+        //    without ever launching the 1280-MTU IPv6 probe.
+        final class ProbeLog: @unchecked Sendable {
+            let lock = NSLock()
+            var launched: [HostEndpoint] = []
+        }
+        let logWinV4 = ProbeLog()
+        var outcomeV4: HostDialPlan.SelectOutcome?
+        HostDialPlan.selectBestCandidate(
+            candidates: cands,
+            pinnedFingerprint: Self.fpStudio,
+            lanHeadStartSeconds: 0.05,
+            tailscaleIPv6DelaySeconds: 0.12,
+            probeTimeoutSeconds: 1.0,
+            cancellableProbe: { ep, pin, _, _, done in
+                logWinV4.lock.withLock { logWinV4.launched.append(ep) }
+                DispatchQueue.global().asyncAfter(deadline: .now() + 0.004) {
+                    done(.init(
+                        response: SignInResponse(.approved),
+                        hostFingerprint: pin,
+                        hostKeyMismatch: false,
+                        error: nil,
+                        rttUS: 3_000
+                    ))
+                }
+                return {}
+            },
+            completion: { outcomeV4 = $0 }
+        )
+        for _ in 0..<50 where outcomeV4 == nil {
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        try? await Task.sleep(for: .milliseconds(150))
+        #expect(outcomeV4 == .selected(HostDialPlan.Candidate(endpoint: tsV4, boundInterfaceIndex: 0, isTailscale: true)))
+        #expect(logWinV4.lock.withLock { logWinV4.launched } == [tsV4],
+                "Tailscale IPv6 timer must be cancelled once Tailscale IPv4 wins")
+
+        // 5. If Tailscale IPv4 fails early (e.g. IPv6-only cellular/NAT64), Tailscale IPv6 advances
+        //    immediately without waiting out `tailscaleIPv6DelaySeconds`.
+        let startedFallback = ContinuousClock.now
+        var outcomeV6: HostDialPlan.SelectOutcome?
+        HostDialPlan.selectBestCandidate(
+            candidates: cands,
+            pinnedFingerprint: Self.fpStudio,
+            lanHeadStartSeconds: 0.05,
+            tailscaleIPv6DelaySeconds: 0.60,
+            probeTimeoutSeconds: 1.0,
+            cancellableProbe: { ep, pin, _, _, done in
+                if ep == tsV4 {
+                    DispatchQueue.global().asyncAfter(deadline: .now() + 0.003) {
+                        done(.init(response: nil, hostFingerprint: nil, hostKeyMismatch: false, error: "enetunreach"))
+                    }
+                } else {
+                    DispatchQueue.global().asyncAfter(deadline: .now() + 0.004) {
+                        done(.init(
+                            response: SignInResponse(.approved),
+                            hostFingerprint: pin,
+                            hostKeyMismatch: false,
+                            error: nil,
+                            rttUS: 18_000
+                        ))
+                    }
+                }
+                return {}
+            },
+            completion: { outcomeV6 = $0 }
+        )
+        for _ in 0..<50 where outcomeV6 == nil {
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        let fallbackElapsed = ContinuousClock.now - startedFallback
+        #expect(outcomeV6 == .selected(HostDialPlan.Candidate(endpoint: tsV6, boundInterfaceIndex: 0, isTailscale: true)))
+        #expect(fallbackElapsed < .milliseconds(350),
+                "Tailscale IPv6 fallback must launch immediately when IPv4 fails (took \(fallbackElapsed))")
+    }
 }

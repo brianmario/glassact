@@ -480,4 +480,72 @@ import Testing
         fastLan.restoreForPostDissolve(floorBytesPerSecond: 2_250_000, burstUS: 50_000, nowUS: 1_000_000)
         #expect(fastLan.autoRate == lanRate, "must not lower an uncongested fast-LAN rate")
     }
+
+    @Test func postDissolveSlowStartPreservationAndUncongestedLANRearm() {
+        // 1. Calm cold-start dissolve on an uncongested LAN (`slowStart == true` throughout video):
+        //    `restoreForPostDissolve` raises `autoRate` while preserving `slowStart == true` and the
+        //    quarter-second slow-start burst bucket (`>= 500 KB`) instead of dropping out of slow start.
+        var coldStartLAN = SendGovernor()
+        #expect(coldStartLAN.slowStart && coldStartLAN.autoRate == G.initialAutoRate)
+        coldStartLAN.refill(nowUS: 10_000, limit: .auto)
+        coldStartLAN.restoreForPostDissolve(
+            floorBytesPerSecond: 2_250_000,
+            burstUS: 50_000,
+            nowUS: 420_000
+        )
+        #expect(coldStartLAN.autoRate == 2_250_000)
+        #expect(coldStartLAN.slowStart,
+                "uncongested LAN cold-start dissolve must preserve slowStart so CrispMotionGate stays eligible")
+        #expect(coldStartLAN.tokens == coldStartLAN.bucketCapacity(.auto),
+                "slowStart dissolve on uncongested LAN must retain its quarter-second burst bucket")
+
+        // 2. When a transient queue spike or `capForPostDissolve` exited `slowStart` at `3.5 MB/s`
+        //    (`< 6.25 MB/s` = `50 Mbps`), `rearmUncongestedLANSlowStartIfNeeded` waits `10 s`
+        //    (`lanSlowStartRearmUS`) of clean `< 20 ms`-queue path readings before re-arming `slowStart`.
+        var dippedLAN = SendGovernor()
+        dippedLAN.notePathDelay(1_500, nowUS: 50_000)
+        dippedLAN.capForPostDissolve(
+            linkBytesPerSecond: 4_000_000,
+            floorBytesPerSecond: 3_600_000,
+            burstUS: 50_000,
+            nowUS: 500_000
+        )
+        #expect(!dippedLAN.slowStart && dippedLAN.autoRate == 3_600_000)
+
+        // Before 10 s hold expires: stays out of slow start.
+        dippedLAN.notePathDelay(1_700, nowUS: 5_000_000)
+        dippedLAN.rearmUncongestedLANSlowStartIfNeeded(
+            minCrispBytesPerSecond: CrispMotionGate.minLinkBytesPerSecond,
+            nowUS: 5_000_000
+        )
+        #expect(!dippedLAN.slowStart)
+
+        // If a standing queue (`>= 20 ms`) is still present at 11 s: must NOT re-arm.
+        dippedLAN.notePathDelay(25_000, nowUS: 10_600_000)
+        dippedLAN.notePathDelay(25_000, nowUS: 10_850_000)
+        dippedLAN.rearmUncongestedLANSlowStartIfNeeded(
+            minCrispBytesPerSecond: CrispMotionGate.minLinkBytesPerSecond,
+            nowUS: 10_900_000
+        )
+        #expect(!dippedLAN.slowStart)
+
+        // Once recent standing queue clears (`< 20 ms`) and `>= 10 s` have elapsed: re-arms slow start!
+        dippedLAN.notePathDelay(1_600, nowUS: 11_200_000)
+        dippedLAN.notePathDelay(1_600, nowUS: 11_500_000)
+        dippedLAN.rearmUncongestedLANSlowStartIfNeeded(
+            minCrispBytesPerSecond: CrispMotionGate.minLinkBytesPerSecond,
+            nowUS: 11_500_000
+        )
+        #expect(dippedLAN.slowStart)
+
+        // A genuinely thin link that backed off below `initialAutoRate` (`2 MB/s`) never re-arms slow start.
+        var thin = SendGovernor()
+        thin.clampToMeasuredDrain(bytesPerSecond: 600_000, nowUS: 100_000)
+        thin.notePathDelay(2_000, nowUS: 15_000_000)
+        thin.rearmUncongestedLANSlowStartIfNeeded(
+            minCrispBytesPerSecond: CrispMotionGate.minLinkBytesPerSecond,
+            nowUS: 15_000_000
+        )
+        #expect(!thin.slowStart)
+    }
 }

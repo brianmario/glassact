@@ -48,7 +48,7 @@ import Testing
         #expect(hiRes.floorTier == 2)
         #expect(hiRes.tier == 2)
         #expect(hiRes.maxPendingFrames == 1)
-        #expect(!hiRes.allowsPostMotionRefine)
+        #expect(hiRes.allowsPostMotionRefine)
 
         let exactHD = GSCAdaptiveEffortPolicy(isBaseApple7: true, pixels: 1920 * 1080)
         #expect(exactHD.floorTier == 2 && exactHD.tier == 2)
@@ -71,7 +71,7 @@ import Testing
         subHD.observeInter(milliseconds: 125.0, codedShare: 0.90, encodedAtTier: 1, now: 1.0)
         #expect(subHD.tier == 2)
         #expect(subHD.maxPendingFrames == 1)
-        #expect(!subHD.allowsPostMotionRefine)
+        #expect(subHD.allowsPostMotionRefine)
 
         for i in 0..<16 {
             subHD.observeInter(milliseconds: 8.0, codedShare: 0.95, encodedAtTier: subHD.tier, now: 8.0 + Double(i) * 0.05)
@@ -97,7 +97,7 @@ import Testing
         p.observeInter(milliseconds: 58.0, codedShare: 0.50, encodedAtTier: 1, now: 1.15)
         p.observeInter(milliseconds: 58.0, codedShare: 0.50, encodedAtTier: 1, now: 1.20)
         p.observeInter(milliseconds: 58.0, codedShare: 0.50, encodedAtTier: 1, now: 1.25)
-        #expect(p.tier == 2 && p.maxPendingFrames == 1 && !p.allowsPostMotionRefine)
+        #expect(p.tier == 2 && p.maxPendingFrames == 1 && p.allowsPostMotionRefine)
 
         // Quiet < 20% UI ticks and partial 25% windows with projectedFullMS > 22 ms never step down Tier 2.
         for i in 0..<25 {
@@ -209,13 +209,15 @@ import Testing
                     "Tier \(tier) >= 8% update must clamp Sub420 + fast effort")
         }
 
-        // Post-motion refine gating: Tier 1 arms and runs refine in 4:4:4; Tier 2 disables refine completely.
+        // Post-motion refine gating: both Tier 1 and Tier 2 arm on Sub420-clamped keyframes and
+        // motion frames, and heal in full 4:4:4 (`rateFlags` effort/Sub420 bits cleared to 0) once still!
         let encT1 = GSCRegionEncoder(callbackQueue: q)
         encT1.fixedEffortTier = 1
         _ = encT1.simulateFrameDecisionForTesting(
             width: 3682, height: 2380, forceKey: true, coded64: 2204,
             timeUS: 10_000, complexity: 1.2, wroteBytes: 140_000
         )
+        #expect(encT1.needsPostMotionRefine, "Sub420-clamped Tier 1 keyframe must arm post-motion 4:4:4 refine")
         let motionT1 = encT1.simulateFrameDecisionForTesting(
             width: 3682, height: 2380, forceKey: false, coded64: 1500,
             timeUS: 50_000, wroteBytes: 85_000
@@ -236,11 +238,76 @@ import Testing
             width: 3682, height: 2380, forceKey: true, coded64: 2204,
             timeUS: 10_000, complexity: 1.2, wroteBytes: 140_000
         )
-        _ = encT2.simulateFrameDecisionForTesting(
+        #expect(encT2.needsPostMotionRefine, "Sub420-clamped Tier 2 keyframe must arm post-motion 4:4:4 refine")
+        let motionT2 = encT2.simulateFrameDecisionForTesting(
             width: 3682, height: 2380, forceKey: false, coded64: 1500,
             timeUS: 50_000, wroteBytes: 85_000
         )
-        #expect(!encT2.needsPostMotionRefine, "Tier 2 must suppress post-motion refine wakeups")
+        #expect(motionT2.q >= GSCRegionEncoder.postMotionRefineMinQ)
+        #expect(encT2.needsPostMotionRefine, "Tier 2 must arm one-shot 180 ms 4:4:4 post-motion refine")
+        let refineT2 = encT2.simulateFrameDecisionForTesting(
+            width: 3682, height: 2380, forceKey: false, coded64: 0,
+            timeUS: 50_000 + GSCRegionEncoder.postMotionRefineDelayUS + 10_000,
+            wroteBytes: 25_000
+        )
+        #expect(refineT2.isRefinePass)
+        #expect((refineT2.rateFlags & fastestMask) == 0,
+                "Tier 2 post-motion refine must drop Sub420 + fastest flags to heal in full 4:4:4")
+        #expect(!encT2.needsPostMotionRefine)
+    }
+
+    @Test func crossDissolveSeedPreservesHoldTimerRecoversAcrossShortBurstsAndTightensJND() {
+        let px = 3528 * 2142
+        var burst1 = GSCAdaptiveEffortPolicy(isBaseApple7: false, pixels: px)
+        // Transient background spike at t = 1.0 steps to Tier 2.
+        burst1.observeInter(milliseconds: 125.0, codedShare: 0.90, encodedAtTier: 0, now: 1.0)
+        #expect(burst1.tier == 2)
+
+        // Short 2 s bursts dissolving and re-forming every 2.5 s (each < 5 s recoverHoldSeconds!):
+        // because `seed` preserves `lastStepUpTime` and same-resolution `fastStreak`, 4 fast frames
+        // at t = 6.2..6.35 plus 4 fast frames after a dissolve at t = 8.5 recover Tier 2 -> Tier 1!
+        var burst2 = GSCAdaptiveEffortPolicy(isBaseApple7: false, pixels: px)
+        burst2.seed(from: burst1, previousPixels: px, newPixels: px, now: 3.5)
+        #expect(burst2.tier == 2)
+        for i in 0..<4 {
+            burst2.observeInter(milliseconds: 12.0, codedShare: 0.90, encodedAtTier: 2, now: 6.2 + Double(i) * 0.05)
+        }
+        #expect(burst2.tier == 2, "4/8 fast frames after 5 s hold has not completed streak yet")
+
+        var burst3 = GSCAdaptiveEffortPolicy(isBaseApple7: false, pixels: px)
+        burst3.seed(from: burst2, previousPixels: px, newPixels: px, now: 8.5)
+        #expect(burst3.tier == 2)
+        for i in 0..<4 {
+            burst3.observeInter(milliseconds: 12.0, codedShare: 0.90, encodedAtTier: 2, now: 8.6 + Double(i) * 0.05)
+        }
+        #expect(burst3.tier == 1, "preserved lastStepUpTime + fastStreak across short dissolves must recover 2 -> 1")
+
+        // Idle decay: if a `floorTier == 0` GPU goes idle for >= 15 s (`idleDecaySeconds`), `seed()`
+        // decays stale transient tiers (`2 -> 1` after 16 s, `2 -> 0` after 31 s), while base Apple7
+        // (`floorTier == 2`) never decays below its hardware floor!
+        var idleAfter16 = GSCAdaptiveEffortPolicy(isBaseApple7: false, pixels: px)
+        idleAfter16.seed(from: burst1, previousPixels: px, newPixels: px, now: 17.5)
+        #expect(idleAfter16.tier == 1)
+
+        var idleAfter31 = GSCAdaptiveEffortPolicy(isBaseApple7: false, pixels: px)
+        idleAfter31.seed(from: burst1, previousPixels: px, newPixels: px, now: 32.5)
+        #expect(idleAfter31.tier == 0)
+
+        var apple7Hi = GSCAdaptiveEffortPolicy(isBaseApple7: true, pixels: px)
+        apple7Hi.observeInter(milliseconds: 60.0, codedShare: 0.80, encodedAtTier: 2, now: 1.0)
+        var apple7AfterIdle = GSCAdaptiveEffortPolicy(isBaseApple7: true, pixels: px)
+        apple7AfterIdle.seed(from: apple7Hi, previousPixels: px, newPixels: px, now: 45.0)
+        #expect(apple7AfterIdle.tier == 2, "base Apple7 floorTier = 2 must never decay below Tier 2")
+
+        // Tightened perceptual JND threshold (`24`): `25..48` colored-text 4:2:0 fringe now lands in Tier 1!
+        #expect(TileLedger.perceptualJNDScore == 24)
+        #expect(TileLedger.repaintPriority(forPerceptualScore: 0) == TileLedger.priorityOverlayExact)
+        #expect(TileLedger.repaintPriority(forPerceptualScore: 24) == TileLedger.priorityTransparent)
+        #expect(TileLedger.repaintPriority(forPerceptualScore: 25) == TileLedger.priorityTier1Mild)
+        #expect(TileLedger.repaintPriority(forPerceptualScore: 48) == TileLedger.priorityTier1Mild)
+        #expect(TileLedger.repaintPriority(forPerceptualScore: 49) == TileLedger.priorityTier1Mid)
+        #expect(TileLedger.repaintPriority(forPerceptualScore: 96) == TileLedger.priorityTier1Mid)
+        #expect(TileLedger.repaintPriority(forPerceptualScore: 97) == TileLedger.priorityDefault)
     }
 
     @Test func subHalfScreenLowFPSMotionEngagesMotionBitrateAndMinQInSlowTiers() {

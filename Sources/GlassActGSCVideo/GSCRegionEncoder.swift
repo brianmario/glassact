@@ -714,15 +714,28 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
                 }
                 if self.fixedQ == nil {
                     self.rate.wrote(bytes: outLen, actualCoded: hadChangedMap ? nil : actualCoded64)
-                    if isKey || isRefinePass || !GSCAdaptiveEffortPolicy.allowsPostMotionRefine(forTier: postTier) {
+                    let effortClamped420 = (rateFlags & UInt32(GGSC_RATE_FLAG_EFFORT_FAST)) != 0
+                    if isRefinePass || !GSCAdaptiveEffortPolicy.allowsPostMotionRefine(forTier: postTier) {
                         self.unrefinedMotionCoded64 = 0
                         self.lastHighQ = 0
                         self.pendingPostMotionRefine.store(false, ordering: .relaxed)
+                    } else if isKey {
+                        if effortClamped420,
+                           (self.rate.linkBitsPerSecond ?? Int.max) >= Self.provenThinCapBps {
+                            self.unrefinedMotionCoded64 = sbTotal64
+                            self.lastHighQ = max(qChosen, Self.postMotionRefineMinQ)
+                            self.lastHighQTimeUS = timeUS
+                            self.pendingPostMotionRefine.store(true, ordering: .relaxed)
+                        } else {
+                            self.unrefinedMotionCoded64 = 0
+                            self.lastHighQ = 0
+                            self.pendingPostMotionRefine.store(false, ordering: .relaxed)
+                        }
                     } else if actualCoded64 > settleCap64 {
-                        if qChosen >= Self.postMotionRefineMinQ,
+                        if (qChosen >= Self.postMotionRefineMinQ || effortClamped420),
                            (self.rate.linkBitsPerSecond ?? Int.max) >= Self.provenThinCapBps {
                             self.unrefinedMotionCoded64 = max(self.unrefinedMotionCoded64, actualCoded64)
-                            self.lastHighQ = qChosen
+                            self.lastHighQ = effortClamped420 ? max(qChosen, Self.postMotionRefineMinQ) : qChosen
                             self.lastHighQTimeUS = timeUS
                             self.pendingPostMotionRefine.store(true, ordering: .relaxed)
                         } else if actualCoded64 >= max(1, sbTotal64 / 2) {
@@ -940,15 +953,28 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
             if let wroteBytes {
                 let actual = coded64 ?? lastEstimatedCoded64
                 rate.wrote(bytes: wroteBytes, actualCoded: hasMap ? nil : actual)
-                if forceKey || refine || !GSCAdaptiveEffortPolicy.allowsPostMotionRefine(forTier: tier) {
+                let effortClamped420 = (flags & UInt32(GGSC_RATE_FLAG_EFFORT_FAST)) != 0
+                if refine || !GSCAdaptiveEffortPolicy.allowsPostMotionRefine(forTier: tier) {
                     unrefinedMotionCoded64 = 0
                     lastHighQ = 0
                     pendingPostMotionRefine.store(false, ordering: .relaxed)
+                } else if forceKey {
+                    if effortClamped420,
+                       (rate.linkBitsPerSecond ?? Int.max) >= Self.provenThinCapBps {
+                        unrefinedMotionCoded64 = sbCount
+                        lastHighQ = max(q, Self.postMotionRefineMinQ)
+                        lastHighQTimeUS = timeUS
+                        pendingPostMotionRefine.store(true, ordering: .relaxed)
+                    } else {
+                        unrefinedMotionCoded64 = 0
+                        lastHighQ = 0
+                        pendingPostMotionRefine.store(false, ordering: .relaxed)
+                    }
                 } else if actual > settleCap64,
-                          q >= Self.postMotionRefineMinQ,
+                          (q >= Self.postMotionRefineMinQ || effortClamped420),
                           (rate.linkBitsPerSecond ?? Int.max) >= Self.provenThinCapBps {
                     unrefinedMotionCoded64 = max(unrefinedMotionCoded64, actual)
-                    lastHighQ = q
+                    lastHighQ = effortClamped420 ? max(q, Self.postMotionRefineMinQ) : q
                     lastHighQTimeUS = timeUS
                     pendingPostMotionRefine.store(true, ordering: .relaxed)
                 }

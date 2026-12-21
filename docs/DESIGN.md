@@ -1199,16 +1199,20 @@ first negotiated codec whose encoder starts; START carries its id.
       (`tier = 1` below `1080p`), avoiding cold-start Tier-0 latency spikes;
       `Apple8+` and M1 Pro/Max/Ultra start at `tier = 0` (`floorTier = 0`),
       bit-identical to unthrottled `GSC4`.
-    - **Tier pruning & `< 8 %` `4:4:4` partial-UI preservation:** `maxPendingFrames`
-      tightens `3 → 2 → 1` across Tiers `0 → 1 → 2` to prevent multi-frame GPU
-      queueing on slower GPUs, and `postMotionRefine` runs only while `tier < 2`.
+    - **Tier pruning, `< 8 %` `4:4:4` partial-UI preservation, & post-motion `4:4:4`
+      refine:** `maxPendingFrames` tightens `3 → 2 → 1` across Tiers `0 → 1 → 2` to
+      prevent multi-frame GPU queueing on slower GPUs, while `postMotionRefine`
+      remains enabled across all tiers (`0...2`) once motion pauses and
+      `framesPending == 0`.
       Tier 1 (`GGSC_RATE_FLAG_EFFORT_FAST`) and Tier 2 (`EFFORT_FAST | EFFORT_FASTEST`)
       skip key/inter Pin-Drop IBC (`28 MiB` hash-table sweeps) and prune
       `16×16 → 4×8×8` splits via the zero-barrier `tg_mb16_split8_ui_proxy_32`
       screen-edge proxy (with Tier 2 also switching to integer-pel MV search,
       1-candidate fast RDOQ, and `DeblockOnly` postfiltering without deringing).
-      Small partial UI updates (`< 8 %` changed 64×64 superblocks) and Tier-1
-      refine passes preserve full `4:4:4` transform chroma for crisp text and
+      Small partial UI updates (`< 8 %` changed 64×64 superblocks) and post-motion
+      `isRefinePass` wakeups (across Tiers `1` and `2`, armed after `Sub420`-clamped
+      keyframes as well as `q ≥ 20` / `Sub420` motion updates on `≥ 2.9 Mbit/s` links)
+      preserve full `4:4:4` transform chroma for crisp text and
       carets, whereas keyframes and `≥ 8 %` updates clamp transform residuals to
       `{Zero, Sub420}` while keeping `B8_PALETTE`, `B8_CACHE`, and `Solid` in
       full `4:4:4` (and keeping `high_churn_fast` strictly for genuine 5K
@@ -1225,8 +1229,12 @@ first negotiated codec whose encoder starts; START carries its id.
       (`≥ floorTier`) only after `5 s` at the current tier and 8 consecutive
       `≥ 20 %` frames whose projected full-frame cost clears the lower tier's
       ceiling with `0.78×` headroom, and persist across dissolves in
-      `SharedSessionPool` (cleared on `releaseCachedResources()` and 60 s idle
-      eviction). If 4 consecutive `≥ 20 %` Tier-2 frames still take `≥ 85 ms`
+      `SharedSessionPool` (preserving `lastStepUpTime` and same-resolution
+      `fastStreak` across dissolves so short `< 5 s` bursts recover normally,
+      decaying transient step-ups on `floorTier == 0` GPUs by one tier per `15 s`
+      `idleDecaySeconds` of inactivity, and clearing completely on
+      `releaseCachedResources()` and 60 s idle eviction; `AdaptiveEffortPolicy`
+      for Hybrid AV1 mirrors the same cross-dissolve recovery rules). If 4 consecutive `≥ 20 %` Tier-2 frames still take `≥ 85 ms`
       with EWMA `≥ 85 ms`, `isComputeOverloaded` latches (`VideoRegionEncoder.isComputeOverloaded`),
       `GSCRegionEncoder.stop()` tears down the session immediately instead of
       pooling its `28+ MB` DPB, and — whenever `AV1` or `HEVC` is also negotiated —
@@ -1713,9 +1721,11 @@ clear.
   under `StreamContext.encoderLock`), syncs `lastObservedHash` on cold repaint
   tiles against `regionHashes` so full-scan ticks distinguish fresh post-dissolve
   user input from unchanged dissolve debt, and assigns each cold tile's
-  `TileLedger` repaint bucket (`4` for `> 112`, `3` for `65...112`, `2` for
-  `49...64` in Tier 1; `1` for sub-JND `1...48` and `0` for `score == 0`
-  already-exact overlay tiles in Tier 2). Every cold tile remains queued in
+  `TileLedger` repaint bucket (`4` for `> 96`, `3` for `49...96`, `2` for
+  `25...48` in Tier 1, catching `4:2:0` colored-text chroma fringe and mild UI
+  ringing immediately; `1` for HVS-masked sub-JND `1...24` and `0` for
+  `score == 0` already-exact overlay tiles in Tier 2, `perceptualJNDScore = 24`).
+  Every cold tile remains queued in
   `pendingRepaint` and drains to byte-exact lossless (`INV-8`) with zero wire or
   capability changes (`WireVersion.current` and `GSCC_VERSION = 1` unchanged),
   working transparently with every released Viewer.
@@ -1919,9 +1929,16 @@ Viewer shows an immediate full-resolution picture while the lossless
     recently link-pressured via `wasRecentlyLinkPressured`) below the active
     video ceiling, **and** restores a video-starved `autoRate` up to `0.9 ×` the
     proven clean link drain (`LinkEstimate` capacity or `max(vlink, link rx)`,
-    skipped on Rung 2 aborts or active datagram loss hold), exits slow start,
-    caps `tokens` to one `50 ms` (`owedBurstUS`) slice, and counts unchanged
-    full-scan `pendingRepaint` tiles against `owedCap` while preserving full
+    skipped on Rung 2 aborts or active datagram loss hold). On measured/WAN paths
+    (`capForPostDissolve`), it exits slow start and caps `tokens` to one `50 ms`
+    (`owedBurstUS`) slice; on an uncongested low-RTT LAN without an upper ceiling
+    (`restoreForPostDissolve`), it preserves `slowStart` and the quarter-second
+    slow-start burst bucket so `CrispMotionGate` remains eligible after a calm
+    `400 ms` cold-start dissolve (and `rearmUncongestedLANSlowStartIfNeeded`
+    re-arms `slowStart` after `10 s` of `< 20 ms`-queue, loss-free `< 10 ms` LAN
+    operation if an earlier transient backoff left `autoRate` stranded between
+    `2 MB/s` and `6.25 MB/s` behind Point 1 pre-pack video formation). Unchanged
+    full-scan `pendingRepaint` tiles count against `owedCap` while preserving full
     `governorBudget` priority for fresh user damage and leaving uncongested
     fast LANs unthrottled.
 - **Capped** mode is a fixed 25, 50 or 100 Mbit/s (Host › Bandwidth).
@@ -2646,8 +2663,11 @@ Negotiation is additive (§12):
     clearing finished receive slots via `gq_stream_ack_end`; `gq_video_abort_credits`
     caps host `abortVideoStream()` resets at 24 against non-replenishing legacy
     peers and lifts the cap once dynamic `MAX_STREAMS_BIDI` arrives), 64 MiB of
-    connection data, 24 MiB per stream, `maxDatagramFrameSize = 1400` (1200 B
-    default payload until peer params land).
+    connection data, 24 MiB per stream, `maxDatagramFrameSize = 1400` (`1,232 B`
+    default outer UDP payload on IPv4/LAN/general IPv6; `1,200 B` on Tailscale
+    IPv6 `fd7a:115c:a1e0::/48` via `RustQUICConnection.maxPacketSize(for:)`,
+    leaving 32 B of outer WireGuard headroom inside `utun` `mtu 1280` and
+    negotiating `max_udp_payload_size = 1200` on both peers).
   - Automatic RFC 9001 §6 key updates rotate 1-RTT keys before AES-128-GCM's $2^{23}$
     packet confidentiality limit.
 - **Legacy two-tunnel fallback (`glassact` ALPN, interop with older releases on
@@ -2685,10 +2705,13 @@ All connections:
 - **Silent 1-RTT Tailnet launcher presence (`TailnetPresenceMonitor`):** while the
   Mac or iPad launcher is visible (stopped during active sessions, `INV-10`), saved
   Hosts not currently discovered via local Bonjour are probed silently on their
-  Tailscale endpoints via `SignInClient(.query, padToFullMTU: true)` over
-  `RustQUICConnection` (1-RTT stream payload padded to `1,167 B` → `1,200 B` UDP
-  datagram, verifying both the pinned Host SPKI fingerprint and full inner tunnel
-  PMTU without triggering any Host prompt or App Sandbox temporary exception).
+  Tailscale endpoints (ordering IPv4 `100.64.0.0/10` / `*.ts.net` ahead of
+  `fd7a:115c:a1e0::/48` so saved Hosts self-heal away from 1280-MTU IPv6 tunnels)
+  via `SignInClient(.query, padToFullMTU: true)` over `RustQUICConnection`
+  (1-RTT stream payload padded via `SignInClient.paddedRequestBytes(forMaxPacket:)`
+  to `1,199 B` → `1,232 B` UDP on IPv4/LAN or `1,167 B` → `1,200 B` UDP on
+  Tailscale IPv6, verifying both the pinned Host SPKI fingerprint and full session
+  UDP payload PMTU without triggering any Host prompt or App Sandbox temporary exception).
 - **`IP_BOUND_IF` / `IPV6_BOUND_IF` physical NIC pinning & preflight dial race
   (`HostDialPlan`):** direct-LAN probes and sockets bind to the matching physical
   NIC index so local LAN checks bypass `utun*` VPN / Tailscale subnet-router
@@ -2703,7 +2726,9 @@ All connections:
   literals order ahead of `.local` mDNS names, each probe runs on its own serial
   `DispatchQueue` (`EndpointProber.liveCancellable`), secondary direct-LAN
   candidates stagger inside the `150 ms` LAN head-start ahead of Tailscale
-  probes (advancing immediately if an earlier probe fails), and all losing
+  probes (with Tailscale IPv4 / `*.ts.net` ordered ahead of `fd7a:115c:a1e0::/48`
+  and given a `50 ms` `tailscaleIPv6DelaySeconds` head-start, advancing immediately
+  if an earlier probe fails), and all losing
   in-flight probes and timers cancel immediately via
   `SignInClient.sendCancellable` once a winner finishes; across
   `ReconnectPolicy` attempts, fallback dials rotate across all known candidates, and

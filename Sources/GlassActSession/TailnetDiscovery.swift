@@ -192,11 +192,16 @@ public final class TailnetPresenceMonitor {
             }
             guard !inFlightHostIDs.contains(saved.id) else { continue }
 
-            let candidates = saved.knownAddresses.filter { ep in
+            let matchingTailscale = saved.knownAddresses.filter { ep in
                 guard ep.isTailscale else { return false }
                 if ep.normalizedHost.hasSuffix(".ts.net") { return true }
                 return tailscaleUp
             }
+            // Probe Tailscale IPv4 (`100.64.0.0/10`) and MagicDNS (`*.ts.net`) ahead of Tailscale
+            // IPv6 (`fd7a:115c:a1e0::/48`) even if an earlier race stored IPv6 at `knownAddresses[0]`,
+            // avoiding `utun` `1,280 B` IPv6 header overhead whenever IPv4 is reachable.
+            let candidates = matchingTailscale.filter { !$0.isTailscaleIPv6 }
+                + matchingTailscale.filter(\.isTailscaleIPv6)
             guard !candidates.isEmpty else {
                 reachableEndpoints.removeValue(forKey: saved.id)
                 continue
@@ -355,34 +360,57 @@ public enum HostDialPlan {
             append(HostEndpoint(host: nb.host, port: nb.port))
         }
 
+        func appendTailscaleOrdered(_ endpoints: [HostEndpoint]) {
+            for ep in endpoints where ep.isTailscale && !ep.isTailscaleIPv6 {
+                append(ep)
+            }
+            for ep in endpoints where ep.isTailscaleIPv6 {
+                append(ep)
+            }
+        }
+
         // 3. The explicitly requested / effective endpoint (unless it's `.local` while we have
-        //    zero physical LAN interfaces up and an off-LAN fallback exists).
+        //    zero physical LAN interfaces up and an off-LAN fallback exists). If `requested` is
+        //    a Tailscale IPv6 literal while a known Tailscale IPv4 / `.ts.net` endpoint exists for
+        //    the same Host, order IPv4 ahead of IPv6 so dual-stack Tailnets prefer IPv4's extra
+        //    20 B of `utun` MTU headroom.
         let skipUnreachableBonjourFirst = requested.isLocalBonjour
             && nearbyHost == nil
             && !hasPhysicalLAN
             && (savedHost?.knownAddresses.contains(where: { !$0.isLocalBonjour }) == true)
         if !skipUnreachableBonjourFirst {
+            if requested.isTailscaleIPv6 {
+                if let verifiedTailnet, verifiedTailnet.isTailscale, !verifiedTailnet.isTailscaleIPv6 {
+                    append(verifiedTailnet)
+                }
+                if let saved = savedHost {
+                    for ep in saved.knownAddresses where ep.isTailscale && !ep.isTailscaleIPv6 {
+                        append(ep)
+                    }
+                }
+            }
             append(requested)
         }
 
         if let saved = savedHost {
             if let verifiedTailnet {
+                if verifiedTailnet.isTailscaleIPv6 {
+                    for ep in saved.knownAddresses where ep.isTailscale && !ep.isTailscaleIPv6 {
+                        append(ep)
+                    }
+                }
                 append(verifiedTailnet)
             }
             if hasPhysicalLAN && nearbyHost != nil {
-                // On LAN: direct LAN literals first, then Tailscale fallbacks.
+                // On LAN: direct LAN literals first, then Tailscale fallbacks (IPv4 before IPv6).
                 for ep in saved.knownAddresses where ep.isDirectLAN && !ep.isLocalBonjour {
                     append(ep)
                 }
-                for ep in saved.knownAddresses where ep.isTailscale {
-                    append(ep)
-                }
+                appendTailscaleOrdered(saved.knownAddresses)
             } else if hasLocalTailscale {
                 // Off-LAN (Bonjour absent) with active Tailscale: prioritize Tailscale fallbacks
-                // ahead of unverified private LAN literals, then try LAN literals & `.local`.
-                for ep in saved.knownAddresses where ep.isTailscale {
-                    append(ep)
-                }
+                // (IPv4 before IPv6) ahead of unverified private LAN literals, then LAN & `.local`.
+                appendTailscaleOrdered(saved.knownAddresses)
                 if hasPhysicalLAN {
                     for ep in saved.knownAddresses where ep.isDirectLAN && !ep.isLocalBonjour {
                         append(ep)
@@ -392,11 +420,12 @@ public enum HostDialPlan {
                 for ep in saved.knownAddresses where ep.isDirectLAN && !ep.isLocalBonjour {
                     append(ep)
                 }
-                for ep in saved.knownAddresses where ep.isTailscale {
-                    append(ep)
-                }
+                appendTailscaleOrdered(saved.knownAddresses)
             }
-            for ep in saved.knownAddresses {
+            for ep in saved.knownAddresses where !ep.isTailscaleIPv6 {
+                append(ep)
+            }
+            for ep in saved.knownAddresses where ep.isTailscaleIPv6 {
                 append(ep)
             }
         }
@@ -427,6 +456,7 @@ public enum HostDialPlan {
         pinnedFingerprint: String,
         fallbackAttempt: Int = 1,
         lanHeadStartSeconds: Double = 0.15,
+        tailscaleIPv6DelaySeconds: Double = 0.05,
         probeTimeoutSeconds: Double = 1.4,
         probe: EndpointProbeFn? = nil,
         cancellableProbe: CancellableEndpointProbeFn? = nil,
@@ -455,7 +485,12 @@ public enum HostDialPlan {
 
         let lanCandidates = candidates.filter { !$0.isTailscale }
         let tailscaleCandidates = candidates.filter(\.isTailscale)
+        let primaryTailscaleCandidates = tailscaleCandidates.filter { !$0.endpoint.isTailscaleIPv6 }
+        let ipv6TailscaleCandidates = tailscaleCandidates.filter(\.endpoint.isTailscaleIPv6)
         let delayTailscale = !lanCandidates.isEmpty && !tailscaleCandidates.isEmpty && lanHeadStartSeconds > 0
+        let delayTailscaleIPv6 = !primaryTailscaleCandidates.isEmpty
+            && !ipv6TailscaleCandidates.isEmpty
+            && tailscaleIPv6DelaySeconds > 0
         let staggerLAN = lanCandidates.count > 1 && lanHeadStartSeconds > 0
         let lanStaggerSeconds = staggerLAN
             ? min(0.035, max(0.005, (lanHeadStartSeconds * 0.75) / Double(lanCandidates.count - 1)))
@@ -466,18 +501,22 @@ public enum HostDialPlan {
             var finished = false
             var remaining: Int
             var lanRemaining: Int
+            var primaryTailscaleRemaining: Int
             var nextLANIndex = 0
             var tailscaleLaunched = false
+            var tailscaleIPv6Launched = false
             var nextProbeID = 0
             var activeProbeIDs = Set<Int>()
             var inFlightCancels: [Int: @Sendable () -> Void] = [:]
             var lanStaggerWork: DispatchWorkItem?
             var tailscaleWork: DispatchWorkItem?
+            var tailscaleIPv6Work: DispatchWorkItem?
             var mismatch: (endpoint: HostEndpoint, presented: String?)?
 
-            init(total: Int, lanTotal: Int) {
+            init(total: Int, lanTotal: Int, primaryTailscaleTotal: Int) {
                 self.remaining = total
                 self.lanRemaining = lanTotal
+                self.primaryTailscaleRemaining = primaryTailscaleTotal
             }
 
             func stopAllPendingLocked() -> [@Sendable () -> Void] {
@@ -485,13 +524,19 @@ public enum HostDialPlan {
                 lanStaggerWork = nil
                 tailscaleWork?.cancel()
                 tailscaleWork = nil
+                tailscaleIPv6Work?.cancel()
+                tailscaleIPv6Work = nil
                 let cancels = Array(inFlightCancels.values)
                 inFlightCancels.removeAll()
                 return cancels
             }
         }
 
-        let state = RaceState(total: candidates.count, lanTotal: lanCandidates.count)
+        let state = RaceState(
+            total: candidates.count,
+            lanTotal: lanCandidates.count,
+            primaryTailscaleTotal: primaryTailscaleCandidates.count
+        )
         let timerQueue = DispatchQueue.global(qos: .userInitiated)
 
         @Sendable func launch(_ cand: Candidate) {
@@ -507,7 +552,7 @@ public enum HostDialPlan {
             let cancelFn = runProbe(cand.endpoint, pin, cand.boundInterfaceIndex, probeTimeoutSeconds) { outcome in
                 enum Action {
                     case none
-                    case advanceLAN(advanceTailscale: Bool)
+                    case advance(lan: Bool, tailscale: Bool, tailscaleIPv6: Bool)
                     case win(Candidate, [@Sendable () -> Void])
                     case allFailed((endpoint: HostEndpoint, presented: String?)?, [@Sendable () -> Void])
                 }
@@ -531,6 +576,7 @@ public enum HostDialPlan {
                     state.remaining -= 1
                     var shouldAdvanceLAN = false
                     var shouldAdvanceTailscale = false
+                    var shouldAdvanceTailscaleIPv6 = false
                     if !cand.isTailscale {
                         state.lanRemaining = max(0, state.lanRemaining - 1)
                         if state.nextLANIndex < lanCandidates.count {
@@ -539,14 +585,25 @@ public enum HostDialPlan {
                         if state.lanRemaining == 0 && !state.tailscaleLaunched && !tailscaleCandidates.isEmpty {
                             shouldAdvanceTailscale = true
                         }
+                    } else if !cand.endpoint.isTailscaleIPv6 {
+                        state.primaryTailscaleRemaining = max(0, state.primaryTailscaleRemaining - 1)
+                        if state.primaryTailscaleRemaining == 0
+                            && !state.tailscaleIPv6Launched
+                            && !ipv6TailscaleCandidates.isEmpty {
+                            shouldAdvanceTailscaleIPv6 = true
+                        }
                     }
                     if state.remaining <= 0 {
                         state.finished = true
                         let cancels = state.stopAllPendingLocked()
                         return .allFailed(state.mismatch, cancels)
                     }
-                    if shouldAdvanceLAN || shouldAdvanceTailscale {
-                        return .advanceLAN(advanceTailscale: shouldAdvanceTailscale)
+                    if shouldAdvanceLAN || shouldAdvanceTailscale || shouldAdvanceTailscaleIPv6 {
+                        return .advance(
+                            lan: shouldAdvanceLAN,
+                            tailscale: shouldAdvanceTailscale,
+                            tailscaleIPv6: shouldAdvanceTailscaleIPv6
+                        )
                     }
                     return .none
                 }
@@ -554,10 +611,15 @@ public enum HostDialPlan {
                 switch action {
                 case .none:
                     break
-                case let .advanceLAN(advanceTailscale):
-                    launchNextStaggeredLAN()
-                    if advanceTailscale {
+                case let .advance(lan, tailscale, tailscaleIPv6):
+                    if lan {
+                        launchNextStaggeredLAN()
+                    }
+                    if tailscale {
                         launchTailscaleIfNeeded()
+                    }
+                    if tailscaleIPv6 {
+                        launchTailscaleIPv6IfNeeded()
                     }
                 case let .win(winner, cancels):
                     for cancel in cancels { cancel() }
@@ -622,17 +684,48 @@ public enum HostDialPlan {
             }
         }
 
+        @Sendable func launchTailscaleIPv6IfNeeded() {
+            let shouldLaunch: Bool = state.lock.withLock {
+                guard !state.finished, !state.tailscaleIPv6Launched else { return false }
+                state.tailscaleIPv6Launched = true
+                state.tailscaleIPv6Work?.cancel()
+                state.tailscaleIPv6Work = nil
+                return true
+            }
+            guard shouldLaunch else { return }
+            for cand in ipv6TailscaleCandidates {
+                launch(cand)
+            }
+        }
+
         @Sendable func launchTailscaleIfNeeded() {
             let shouldLaunch: Bool = state.lock.withLock {
                 guard !state.finished, !state.tailscaleLaunched else { return false }
                 state.tailscaleLaunched = true
                 state.tailscaleWork?.cancel()
                 state.tailscaleWork = nil
+                if !delayTailscaleIPv6 {
+                    state.tailscaleIPv6Launched = true
+                }
                 return true
             }
             guard shouldLaunch else { return }
-            for cand in tailscaleCandidates {
-                launch(cand)
+            if delayTailscaleIPv6 {
+                for cand in primaryTailscaleCandidates {
+                    launch(cand)
+                }
+                state.lock.withLock {
+                    guard !state.finished, !state.tailscaleIPv6Launched else { return }
+                    let work = DispatchWorkItem {
+                        launchTailscaleIPv6IfNeeded()
+                    }
+                    state.tailscaleIPv6Work = work
+                    timerQueue.asyncAfter(deadline: .now() + tailscaleIPv6DelaySeconds, execute: work)
+                }
+            } else {
+                for cand in tailscaleCandidates {
+                    launch(cand)
+                }
             }
         }
 
