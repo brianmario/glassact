@@ -201,6 +201,7 @@ final class SessionModel {
     private var dialPin = ""
     private var dialTicket: UInt64 = 0
     private var preflightInProgress = false
+    private var cancelPreflight: (@Sendable () -> Void)?
     private var currentReconnectAttempt = 1
     private var pendingAdvertisedEndpoints: [WireHostEndpoint] = []
     private var sessionPathMonitor: SessionPathMonitor?
@@ -504,14 +505,16 @@ final class SessionModel {
         dialTicket &+= 1
         let ticket = dialTicket
         if candidates.count > 1 && !fingerprint.isEmpty {
+            cancelPreflight?()
             preflightInProgress = true
-            HostDialPlan.selectBestCandidate(
+            cancelPreflight = HostDialPlan.selectBestCandidate(
                 candidates: candidates,
                 pinnedFingerprint: fingerprint,
                 fallbackAttempt: currentReconnectAttempt,
-                probe: EndpointProber.live(identity: identity)
+                cancellableProbe: EndpointProber.liveCancellable(identity: identity)
             ) { [weak self] outcome in
                 guard let self, self.dialTicket == ticket else { return }
+                self.cancelPreflight = nil
                 self.preflightInProgress = false
                 switch outcome {
                 case let .selected(winner):
@@ -1067,6 +1070,8 @@ final class SessionModel {
         if grid != nil { captureActiveHostThumbnail() }
         pendingRedial?.cancel(); pendingRedial = nil
         dialTicket &+= 1
+        cancelPreflight?()
+        cancelPreflight = nil
         preflightInProgress = false
         currentReconnectAttempt = 1
         pendingAdvertisedEndpoints.removeAll()

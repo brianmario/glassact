@@ -15,13 +15,32 @@ public typealias EndpointProbeFn = @Sendable (
     _ completion: @escaping @Sendable (SignInClient.Outcome) -> Void
 ) -> Void
 
+/// Asynchronous cancellable 1-RTT `glassact-signin` `.query` probe signature.
+/// Returns an idempotent `@Sendable () -> Void` cancellation handle that aborts the in-flight probe.
+public typealias CancellableEndpointProbeFn = @Sendable (
+    _ endpoint: HostEndpoint,
+    _ pinnedFingerprint: String,
+    _ boundInterfaceIndex: UInt32,
+    _ timeout: Double,
+    _ completion: @escaping @Sendable (SignInClient.Outcome) -> Void
+) -> (@Sendable () -> Void)
+
 /// Production 1-RTT full-MTU (`1,200 B`) endpoint prober backed by `SignInClient` (`RustQUICConnection`).
+/// Each probe runs on its own serial `DispatchQueue` so concurrent probes never head-of-line-block
+/// behind another candidate's DNS resolution or Secure Enclave handshake signature.
 public enum EndpointProber {
     public static func live(identity: SecIdentity?) -> EndpointProbeFn {
-        let box = UnsafeSendable(identity)
-        let probeQueue = DispatchQueue(label: "glassact.viewer.endpointprobe", qos: .userInitiated)
+        let cancellable = liveCancellable(identity: identity)
         return { endpoint, pinnedFingerprint, boundInterfaceIndex, timeout, completion in
-            SignInClient.send(
+            _ = cancellable(endpoint, pinnedFingerprint, boundInterfaceIndex, timeout, completion)
+        }
+    }
+
+    public static func liveCancellable(identity: SecIdentity?) -> CancellableEndpointProbeFn {
+        let box = UnsafeSendable(identity)
+        return { endpoint, pinnedFingerprint, boundInterfaceIndex, timeout, completion in
+            let probeQueue = DispatchQueue(label: "glassact.viewer.endpointprobe", qos: .userInitiated)
+            return SignInClient.sendCancellable(
                 SignInRequest(op: .query),
                 host: endpoint.host,
                 port: endpoint.port,
@@ -310,23 +329,30 @@ public enum HostDialPlan {
 
         let hasPhysicalLAN = !physicalInterfaces.isEmpty
 
-        // 1. Live local Bonjour discovery always wins when present.
-        if let nb = nearbyHost {
-            append(HostEndpoint(host: nb.host, port: nb.port))
+        // 1. Prefer any same-L2-subnet direct-LAN IPv4 literal from `requested` or `savedHost`
+        //    first: an `IP_BOUND_IF` literal dials in 1 RTT with zero mDNS `getaddrinfo` wait,
+        //    so a fast home LAN wins before secondary candidates even launch.
+        func isSameSubnetIPv4Literal(_ ep: HostEndpoint) -> Bool {
+            guard ep.isDirectLAN, !ep.isLocalBonjour,
+                  let targetV4 = NetworkEndpoints.parseIPv4HostOrder(ep.host) else { return false }
+            return physicalInterfaces.contains { nic in
+                nic.ipv4Addresses.contains { ($0.address & $0.netmask) == (targetV4 & $0.netmask) }
+            }
         }
-
-        // 2. If `requested` is a Tailscale address (e.g. last session was remote), still put
-        //    any same-L2-subnet LAN IPv4 from `savedHost` ahead of it so connecting on the
-        //    same LAN prefers Gigabit/Wi-Fi during the 150 ms head-start.
-        if let saved = savedHost, hasPhysicalLAN, requested.isTailscale {
-            for ep in saved.knownAddresses where ep.isDirectLAN && !ep.isLocalBonjour {
-                if let targetV4 = NetworkEndpoints.parseIPv4HostOrder(ep.host),
-                   physicalInterfaces.contains(where: { nic in
-                       nic.ipv4Addresses.contains { ($0.address & $0.netmask) == (targetV4 & $0.netmask) }
-                   }) {
+        if hasPhysicalLAN {
+            if isSameSubnetIPv4Literal(requested) {
+                append(requested)
+            }
+            if let saved = savedHost {
+                for ep in saved.knownAddresses where isSameSubnetIPv4Literal(ep) {
                     append(ep)
                 }
             }
+        }
+
+        // 2. Live local Bonjour discovery comes next when present (handles DHCP renumbering).
+        if let nb = nearbyHost {
+            append(HostEndpoint(host: nb.host, port: nb.port))
         }
 
         // 3. The explicitly requested / effective endpoint (unless it's `.local` while we have
@@ -390,65 +416,109 @@ public enum HostDialPlan {
     }
 
     /// Races multiple candidate endpoints with a 150 ms direct-LAN head-start using 1-RTT
-    /// full-MTU (`1,200 B`) `SignInClient(.query)` probes before opening the session transport.
+    /// full-MTU (`1,200 B`) `SignInClient(.query)` probes before opening the session transport,
+    /// staggering secondary LAN candidates and cancelling losing in-flight probes and timers as
+    /// soon as a winner finishes (or when the returned cancellation closure is invoked).
     /// Falls back cleanly to `candidates[fallbackIndex]` if the Host is an older pre-`26.12.7`
     /// build without `glassact-signin` or if all preflight probes time out (§12).
+    @discardableResult
     public static func selectBestCandidate(
         candidates: [Candidate],
         pinnedFingerprint: String,
         fallbackAttempt: Int = 1,
         lanHeadStartSeconds: Double = 0.15,
         probeTimeoutSeconds: Double = 1.4,
-        probe: @escaping EndpointProbeFn,
+        probe: EndpointProbeFn? = nil,
+        cancellableProbe: CancellableEndpointProbeFn? = nil,
         completion: @escaping @MainActor (SelectOutcome) -> Void
-    ) {
+    ) -> (@Sendable () -> Void) {
         guard let fallback = candidate(forAttempt: fallbackAttempt, in: candidates) else {
-            return
+            return {}
+        }
+        let runProbe: CancellableEndpointProbeFn
+        if let cancellableProbe {
+            runProbe = cancellableProbe
+        } else if let probe {
+            runProbe = { ep, pin, ifIdx, timeout, done in
+                probe(ep, pin, ifIdx, timeout, done)
+                return {}
+            }
+        } else {
+            DispatchQueue.main.async { MainActor.assumeIsolated { completion(.selected(fallback)) } }
+            return {}
         }
         let pin = QUICIdentity.normalize(pinnedFingerprint)
         guard candidates.count > 1, !pin.isEmpty else {
             DispatchQueue.main.async { MainActor.assumeIsolated { completion(.selected(fallback)) } }
-            return
+            return {}
         }
 
         let lanCandidates = candidates.filter { !$0.isTailscale }
         let tailscaleCandidates = candidates.filter(\.isTailscale)
         let delayTailscale = !lanCandidates.isEmpty && !tailscaleCandidates.isEmpty && lanHeadStartSeconds > 0
+        let staggerLAN = lanCandidates.count > 1 && lanHeadStartSeconds > 0
+        let lanStaggerSeconds = staggerLAN
+            ? min(0.035, max(0.005, (lanHeadStartSeconds * 0.75) / Double(lanCandidates.count - 1)))
+            : 0
 
         final class RaceState: @unchecked Sendable {
             let lock = NSLock()
             var finished = false
             var remaining: Int
+            var lanRemaining: Int
+            var nextLANIndex = 0
+            var tailscaleLaunched = false
+            var nextProbeID = 0
+            var activeProbeIDs = Set<Int>()
+            var inFlightCancels: [Int: @Sendable () -> Void] = [:]
+            var lanStaggerWork: DispatchWorkItem?
+            var tailscaleWork: DispatchWorkItem?
             var mismatch: (endpoint: HostEndpoint, presented: String?)?
 
-            init(total: Int) {
+            init(total: Int, lanTotal: Int) {
                 self.remaining = total
+                self.lanRemaining = lanTotal
+            }
+
+            func stopAllPendingLocked() -> [@Sendable () -> Void] {
+                lanStaggerWork?.cancel()
+                lanStaggerWork = nil
+                tailscaleWork?.cancel()
+                tailscaleWork = nil
+                let cancels = Array(inFlightCancels.values)
+                inFlightCancels.removeAll()
+                return cancels
             }
         }
 
-        let state = RaceState(total: candidates.count)
+        let state = RaceState(total: candidates.count, lanTotal: lanCandidates.count)
+        let timerQueue = DispatchQueue.global(qos: .userInitiated)
 
         @Sendable func launch(_ cand: Candidate) {
-            let alreadyDone = state.lock.withLock { state.finished }
-            if alreadyDone {
-                let finishFallback = state.lock.withLock { () -> Bool in
-                    state.remaining -= 1
-                    return false
-                }
-                _ = finishFallback
-                return
+            let probeID: Int? = state.lock.withLock {
+                guard !state.finished else { return nil }
+                let id = state.nextProbeID
+                state.nextProbeID += 1
+                state.activeProbeIDs.insert(id)
+                return id
             }
-            probe(cand.endpoint, pin, cand.boundInterfaceIndex, probeTimeoutSeconds) { outcome in
+            guard let probeID else { return }
+
+            let cancelFn = runProbe(cand.endpoint, pin, cand.boundInterfaceIndex, probeTimeoutSeconds) { outcome in
                 enum Action {
                     case none
-                    case win(Candidate)
-                    case allFailed((endpoint: HostEndpoint, presented: String?)?)
+                    case advanceLAN(advanceTailscale: Bool)
+                    case win(Candidate, [@Sendable () -> Void])
+                    case allFailed((endpoint: HostEndpoint, presented: String?)?, [@Sendable () -> Void])
                 }
                 let action: Action = state.lock.withLock {
+                    state.activeProbeIDs.remove(probeID)
+                    state.inFlightCancels.removeValue(forKey: probeID)
                     guard !state.finished else { return .none }
                     if outcome.response != nil && !outcome.hostKeyMismatch && outcome.hostFingerprint == pin {
                         state.finished = true
-                        return .win(cand)
+                        let cancels = state.stopAllPendingLocked()
+                        return .win(cand, cancels)
                     }
                     if outcome.hostKeyMismatch, state.mismatch == nil {
                         // Only treat a Tailscale mismatch (or sole mismatch when no candidate answers)
@@ -459,9 +529,24 @@ public enum HostDialPlan {
                         }
                     }
                     state.remaining -= 1
+                    var shouldAdvanceLAN = false
+                    var shouldAdvanceTailscale = false
+                    if !cand.isTailscale {
+                        state.lanRemaining = max(0, state.lanRemaining - 1)
+                        if state.nextLANIndex < lanCandidates.count {
+                            shouldAdvanceLAN = true
+                        }
+                        if state.lanRemaining == 0 && !state.tailscaleLaunched && !tailscaleCandidates.isEmpty {
+                            shouldAdvanceTailscale = true
+                        }
+                    }
                     if state.remaining <= 0 {
                         state.finished = true
-                        return .allFailed(state.mismatch)
+                        let cancels = state.stopAllPendingLocked()
+                        return .allFailed(state.mismatch, cancels)
+                    }
+                    if shouldAdvanceLAN || shouldAdvanceTailscale {
+                        return .advanceLAN(advanceTailscale: shouldAdvanceTailscale)
                     }
                     return .none
                 }
@@ -469,11 +554,18 @@ public enum HostDialPlan {
                 switch action {
                 case .none:
                     break
-                case let .win(winner):
+                case let .advanceLAN(advanceTailscale):
+                    launchNextStaggeredLAN()
+                    if advanceTailscale {
+                        launchTailscaleIfNeeded()
+                    }
+                case let .win(winner, cancels):
+                    for cancel in cancels { cancel() }
                     DispatchQueue.main.async {
                         MainActor.assumeIsolated { completion(.selected(winner)) }
                     }
-                case let .allFailed(mismatch):
+                case let .allFailed(mismatch, cancels):
+                    for cancel in cancels { cancel() }
                     DispatchQueue.main.async {
                         MainActor.assumeIsolated {
                             if let mismatch {
@@ -489,21 +581,90 @@ public enum HostDialPlan {
                     }
                 }
             }
+
+            let shouldCancelNow: Bool = state.lock.withLock {
+                guard !state.finished, state.activeProbeIDs.contains(probeID) else {
+                    return state.finished && state.activeProbeIDs.remove(probeID) != nil
+                }
+                state.inFlightCancels[probeID] = cancelFn
+                return false
+            }
+            if shouldCancelNow {
+                cancelFn()
+            }
         }
 
-        for cand in lanCandidates {
-            launch(cand)
-        }
-        if delayTailscale {
-            DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + lanHeadStartSeconds) {
-                for cand in tailscaleCandidates {
-                    launch(cand)
-                }
+        @Sendable func scheduleLANStaggerLocked() {
+            state.lanStaggerWork?.cancel()
+            state.lanStaggerWork = nil
+            guard !state.finished, state.nextLANIndex < lanCandidates.count else { return }
+            let work = DispatchWorkItem {
+                launchNextStaggeredLAN()
             }
-        } else {
+            state.lanStaggerWork = work
+            timerQueue.asyncAfter(deadline: .now() + lanStaggerSeconds, execute: work)
+        }
+
+        @Sendable func launchNextStaggeredLAN() {
+            let nextCand: Candidate? = state.lock.withLock {
+                guard !state.finished, state.nextLANIndex < lanCandidates.count else {
+                    state.lanStaggerWork?.cancel()
+                    state.lanStaggerWork = nil
+                    return nil
+                }
+                let cand = lanCandidates[state.nextLANIndex]
+                state.nextLANIndex += 1
+                scheduleLANStaggerLocked()
+                return cand
+            }
+            if let nextCand {
+                launch(nextCand)
+            }
+        }
+
+        @Sendable func launchTailscaleIfNeeded() {
+            let shouldLaunch: Bool = state.lock.withLock {
+                guard !state.finished, !state.tailscaleLaunched else { return false }
+                state.tailscaleLaunched = true
+                state.tailscaleWork?.cancel()
+                state.tailscaleWork = nil
+                return true
+            }
+            guard shouldLaunch else { return }
             for cand in tailscaleCandidates {
                 launch(cand)
             }
+        }
+
+        if staggerLAN {
+            launchNextStaggeredLAN()
+        } else {
+            state.lock.withLock { state.nextLANIndex = lanCandidates.count }
+            for cand in lanCandidates {
+                launch(cand)
+            }
+        }
+
+        if delayTailscale {
+            state.lock.withLock {
+                guard !state.finished, !state.tailscaleLaunched else { return }
+                let work = DispatchWorkItem {
+                    launchTailscaleIfNeeded()
+                }
+                state.tailscaleWork = work
+                timerQueue.asyncAfter(deadline: .now() + lanHeadStartSeconds, execute: work)
+            }
+        } else {
+            launchTailscaleIfNeeded()
+        }
+
+        return {
+            let cancels: [@Sendable () -> Void] = state.lock.withLock {
+                guard !state.finished else { return [] }
+                state.finished = true
+                return state.stopAllPendingLocked()
+            }
+            for cancel in cancels { cancel() }
         }
     }
 }

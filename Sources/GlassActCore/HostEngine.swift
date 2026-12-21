@@ -1494,6 +1494,13 @@ public final class HostEngine: @unchecked Sendable {
                 diagnosticsBundleNegotiated = extraHelloCaps & caps & WireCaps.diagnosticsBundle != 0
                 hostEndpointsNegotiated = extraHelloCaps & caps & WireCaps.hostEndpoints != 0
                 negotiatedColorMode = ColorMode.negotiate(hostCaps: helloColorCaps, viewerCaps: caps)
+                // Seed SRTT and the tile governor from the initial handshake round trip
+                // (preferring QUIC's wire-level `transportRTT.minUS` when already sampled)
+                // BEFORE any geometry/color rebuild breaks out to create a virtual display:
+                // `continueSession` then carries this baseline across the rebuild so the
+                // re-offered `geometryFinal` HELLO (which waits on WindowServer mode switch
+                // and Viewer canvas allocation) never inflates SRTT to 150–250 ms on a LAN.
+                seedInitialHandshakeRTT(nowUS: nowUS)
                 if geoMode != GeometryMode.none {
                     // Geometry requested in the handshake: hold ALL pixel
                     // data (never enter .running), surface to the app — it
@@ -1546,10 +1553,7 @@ public final class HostEngine: @unchecked Sendable {
                     // (Not after an in-session rebuild: `continueSession` kept the
                     // session's readings, and this exchange waited on the Viewer
                     // rebuilding its canvas.)
-                    if nowUS > helloSentUS, !linkCarriedOver {
-                        updateSRTT(sample: nowUS - helloSentUS)
-                        governor.start(roundTripUS: nowUS - helloSentUS, nowUS: nowUS)
-                    }
+                    seedInitialHandshakeRTT(nowUS: nowUS)
                     lastPingUS = nowUS
                     // The Viewer mutes on a lock/off-screen notice. Its
                     // clear can race a rebuild while control waits for HELLO_OK.
@@ -1737,7 +1741,8 @@ public final class HostEngine: @unchecked Sendable {
         textFocusDirty = previous.textFocusDirty
         unlockAvailable = previous.unlockAvailable
         pendingUnlockState = previous.pendingUnlockState
-        if previous.sessionOpen {
+        if previous.sessionOpen || previous.srttUS > 0 {
+            latestEngineNowUS = max(latestEngineNowUS, max(previous.lastEncodeNowUS, previous.latestEngineNowUS))
             srttUS = previous.srttUS
             pingRTTLatestUS = previous.pingRTTLatestUS
             pingRTTAtUS = previous.pingRTTAtUS
@@ -1942,30 +1947,68 @@ public final class HostEngine: @unchecked Sendable {
         return minRTT > 0 && minRTT < Self.lanMaxMinRTTUS
     }
 
+    private func seedInitialHandshakeRTT(nowUS: UInt64) {
+        guard !linkCarriedOver, srttUS == 0 else { return }
+        let helloRTT = nowUS > helloSentUS ? (nowUS - helloSentUS) : 0
+        let transportMin = transport.transportRTT?.minUS ?? 0
+        let sample: UInt64
+        if helloRTT > 0 && transportMin > 0 {
+            sample = min(helloRTT, transportMin)
+        } else {
+            sample = helloRTT > 0 ? helloRTT : transportMin
+        }
+        guard sample > 0 else { return }
+        updateSRTT(sample: sample)
+        governor.start(roundTripUS: sample, nowUS: nowUS)
+    }
+
+    /// Effective `LinkEstimate` ceiling (bytes/s) for pacing `VideoRateController` and
+    /// post-dissolve repaints. On a `< 10 ms` `minRTT` LAN whose outbound buffers are
+    /// completely empty and whose live network queue is `< 15 ms` (`queueLowUS / 2`),
+    /// withholds a stale cached ceiling so `VideoRateController` can probe out of a
+    /// brief Wi-Fi scan dip instead of deadlocking at `0.9 × capacity` for 60 s (if a
+    /// real low-rate local shaper is present, ~3 packets restore `>= 15 ms` queue and
+    /// re-engage the ceiling immediately).
+    func effectiveVideoLinkCapacity(nowUS: UInt64) -> Int {
+        let cap = linkCapacityBytesPerSecond
+        guard cap > 0 else { return 0 }
+        if isLowRTTLANPath,
+           transport.videoBacklogBytes == 0,
+           transport.queuedDatagramBytes == 0,
+           (videoNetworkQueueUS ?? .max) < VideoRateController.queueLowUS / 2 {
+            return 0
+        }
+        return cap
+    }
+
     /// True when the network path holds a standing queue suitable for latching a
-    /// `LinkEstimate` capacity ceiling. On `< 10 ms` LAN paths whose outbound transport
-    /// queues are completely empty, requires corroboration from `videoNetworkQueueUS`
-    /// (`min(smoothed, fresh PING)`) and, outside active video, from tile path delay so
-    /// a decaying QUIC `srtt` EWMA tail after a self-inflicted pacer/loss cut cannot
-    /// latch sub-Mbps capacity for 60 s.
+    /// `LinkEstimate` capacity ceiling. On `< 10 ms` LAN paths, always requires live
+    /// corroboration from `videoNetworkQueueUS` (`min(smoothed, fresh PING)`) so a
+    /// decaying QUIC `srtt` EWMA tail after a brief Wi-Fi scan cannot latch sub-Mbps
+    /// capacity for 60 s; when outbound transport buffers are empty, also requires
+    /// active tile-path delay (or a `>= 60 ms` standing live video queue).
     func isPathQueuedForLinkEstimate(nowUS: UInt64) -> Bool {
         guard (videoSmoothedQueueUS ?? 0) >= VideoRateController.queueLowUS else {
             return false
         }
-        guard isLowRTTLANPath,
-              transport.videoBacklogBytes == 0,
-              transport.queuedDatagramBytes == 0 else {
+        guard isLowRTTLANPath else {
             return true
         }
         guard (videoNetworkQueueUS ?? 0) >= VideoRateController.queueLowUS else {
             return false
+        }
+        guard transport.videoBacklogBytes == 0,
+              transport.queuedDatagramBytes == 0 else {
+            return true
         }
         if !regionActive {
             return governor.queueDelayUS >= SendGovernor.queueHealthyUS
                 || ackDelayUS >= VideoRateController.queueHighUS
         }
         let allEncodersFull = (0..<regionActiveCount).allSatisfy { isSlotEncoderFull($0) }
-        return !allEncodersFull && videoRate.linkMeasurements > 0
+        return !allEncodersFull
+            && videoRate.linkMeasurements > 0
+            && (videoNetworkQueueUS ?? 0) >= VideoRateController.queueHighUS
     }
 
     /// The host held something back just now: extends the limited stretch,
@@ -2017,9 +2060,9 @@ public final class HostEngine: @unchecked Sendable {
     private func evaluateScaleRecovery(nowUS: UInt64) {
         // (nor is a paused second evidence of room: the count holds)
         guard var recovery = scaleRecovery, !contentPaused else { return }
-        let queued = (videoSmoothedQueueUS ?? 0) >= VideoRateController.queueLowUS
-        let rawCapacity = linkEstimate.capacityBytesPerSecond(nowUS: nowUS)
-        let capacity = rawCapacity == 0 ? 0 : max(rawCapacity, linkEstimate.deliveredBytesPerSecond(nowUS: nowUS))
+        let liveQueueUS = isLowRTTLANPath ? videoNetworkQueueUS : videoSmoothedQueueUS
+        let queued = (liveQueueUS ?? 0) >= VideoRateController.queueLowUS
+        let capacity = effectiveVideoLinkCapacity(nowUS: nowUS)
         if recovery.noteSecond(nowUS: nowUS, linkCapacityBytesPerSecond: capacity, queued: queued) {
             let room = ScaleRecovery.roomFactor * ScalePressure.thinBitsPerSecond(pixels: recovery.fullPixels) / 8
             scaleReason = "\(ScaleRecovery.roomySeconds) s without a queue after a \(recovery.holdUS / 1_000_000) s hold; "
@@ -2034,17 +2077,31 @@ public final class HostEngine: @unchecked Sendable {
         // Paused (the viewer can't be seen): the host sends nothing, and
         // nothing it reads is evidence (#144).
         guard !contentPaused else { return }
+        let uncongestedLAN = isLowRTTLANPath
+            && transport.videoBacklogBytes == 0
+            && transport.queuedDatagramBytes == 0
+            && (videoNetworkQueueUS ?? 0) < VideoRateController.queueLowUS
+            && governor.queueDelayUS < SendGovernor.queueBuildingUS
+            && ackDelayUS < Self.governorSevereAckDelayUS / 2
         var evidence = thinLinkEvidence(nowUS: nowUS)
-        if evidence > 0, isLowRTTLANPath,
-           transport.videoBacklogBytes == 0,
-           transport.queuedDatagramBytes == 0,
-           (videoNetworkQueueUS ?? 0) < VideoRateController.queueLowUS,
-           governor.queueDelayUS < SendGovernor.queueBuildingUS,
-           ackDelayUS < Self.governorSevereAckDelayUS / 2 {
+        if uncongestedLAN {
             // On an uncongested `< 10 ms` LAN (`0` send backlog and clean live RTT/queue),
-            // a cached low `LinkEstimate` from an earlier pacer/loss recovery window is not
-            // evidence of a sub-4 Mbit/s bottleneck and must not halve the capture.
+            // a cached low `LinkEstimate` or brief Wi-Fi scan hiccup is not evidence of a
+            // sub-4 Mbit/s bottleneck and must not halve a Retina capture. Once the path has
+            // been free of video link pressure for >= 1.5 s, clear any partial transient streak
+            // so isolated 1–3 s Wi-Fi scans spaced minutes apart never accumulate to 5.
             evidence = 0
+            if (videoNetworkQueueUS ?? .max) < VideoRateController.queueLowUS / 2,
+               !videoRate.wasRecentlyLinkPressured(nowUS: nowUS, withinUS: 1_500_000) {
+                scalePressure.resetTransientStreaks(
+                    ackSampleUS: ackDelaySampleUS,
+                    videoLinkMeasurements: videoRate.linkMeasurements
+                )
+            } else {
+                scalePressure.holdTransientVideoMeasurement(
+                    videoLinkMeasurements: videoRate.linkMeasurements
+                )
+            }
         }
         let pixels = grid.width * grid.height
         guard scalePressure.noteSecond(ackSampleUS: ackDelaySampleUS, ackDelayUS: ackDelayUS,

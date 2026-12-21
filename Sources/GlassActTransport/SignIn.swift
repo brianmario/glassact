@@ -278,7 +278,37 @@ public enum SignInClient {
         padToFullMTU: Bool = false,
         completion: @escaping @Sendable (Outcome) -> Void
     ) {
-        Exchange(
+        _ = sendCancellable(
+            request,
+            host: host,
+            port: port,
+            pinnedFingerprint: pinnedFingerprint,
+            identity: identity,
+            queue: queue,
+            timeout: timeout,
+            boundInterfaceIndex: boundInterfaceIndex,
+            padToFullMTU: padToFullMTU,
+            completion: completion
+        )
+    }
+
+    /// Starts an asynchronous sign-in / `.query` exchange and returns an idempotent
+    /// cancellation closure. Calling the returned closure closes any in-flight QUIC
+    /// connection and UDP socket on `queue` and completes once with `"cancelled"`.
+    @discardableResult
+    public static func sendCancellable(
+        _ request: SignInRequest,
+        host: String,
+        port: UInt16,
+        pinnedFingerprint: String,
+        identity: SecIdentity?,
+        queue: DispatchQueue = DispatchQueue(label: "glassact.signin.client"),
+        timeout: Double = timeoutSeconds,
+        boundInterfaceIndex: UInt32 = 0,
+        padToFullMTU: Bool = false,
+        completion: @escaping @Sendable (Outcome) -> Void
+    ) -> (@Sendable () -> Void) {
+        let exchange = Exchange(
             request: request,
             host: host,
             port: port,
@@ -288,7 +318,9 @@ public enum SignInClient {
             padToFullMTU: padToFullMTU,
             queue: queue,
             completion: completion
-        ).start(timeout: timeout)
+        )
+        exchange.start(timeout: timeout)
+        return { exchange.cancel() }
     }
 
     /// True when a pinned sign-in exchange failed due to a certificate mismatch —
@@ -322,6 +354,8 @@ public enum SignInClient {
         private var streamID: UInt64?
         private var received: [UInt8] = []
         private var startedUS: UInt64 = 0
+        private var timeoutWork: DispatchWorkItem?
+        private var retainSelf: Exchange?
         private var finished = false
 
         init(
@@ -344,14 +378,17 @@ public enum SignInClient {
             self.padToFullMTU = padToFullMTU
             self.queue = queue
             self.completion = completion
+            self.retainSelf = self
         }
 
         func start(timeout: Double) {
             queue.async { [self] in
                 guard !finished else { return }
-                queue.asyncAfter(deadline: .now() + timeout) { [self] in
-                    finish(nil, "timed out")
+                let timer = DispatchWorkItem { [weak self] in
+                    self?.finish(nil, "timed out")
                 }
+                timeoutWork = timer
+                queue.asyncAfter(deadline: .now() + timeout, execute: timer)
                 UDPAddress.resolve(
                     host: host,
                     port: port,
@@ -365,6 +402,12 @@ public enum SignInClient {
                     }
                     dial(to: address, timeout: timeout)
                 }
+            }
+        }
+
+        func cancel() {
+            queue.async { [self] in
+                finish(nil, "cancelled", cancelled: true)
             }
         }
 
@@ -468,9 +511,12 @@ public enum SignInClient {
             }
         }
 
-        private func finish(_ response: SignInResponse?, _ error: String?) {
+        private func finish(_ response: SignInResponse?, _ error: String?, cancelled: Bool = false) {
             guard !finished else { return }
             finished = true
+            defer { retainSelf = nil }
+            timeoutWork?.cancel()
+            timeoutWork = nil
             let sampledRTT: UInt64?
             if response != nil {
                 if let rtt = conn?.rtt {
@@ -494,7 +540,7 @@ public enum SignInClient {
             completion(Outcome(
                 response: response,
                 hostFingerprint: presented,
-                hostKeyMismatch: SignInClient.isHostKeyMismatch(
+                hostKeyMismatch: cancelled ? false : SignInClient.isHostKeyMismatch(
                     pin: pin,
                     presented: presented,
                     tlsStatus: nil
