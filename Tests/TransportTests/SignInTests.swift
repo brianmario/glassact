@@ -472,15 +472,26 @@ import GlassActTestSupport
 
         let tsV6 = try #require(UDPAddress.parseLiteral(host: "fd7a:115c:a1e0::99", port: 4433))
         let tsV4 = try #require(UDPAddress.parseLiteral(host: "100.88.1.9", port: 4433))
+        let mappedTsV4 = try #require(UDPAddress.parseLiteral(host: "::ffff:100.88.1.9", port: 4433))
+        let nonTsLow = try #require(UDPAddress.parseLiteral(host: "100.63.255.254", port: 4433))
+        let nonTsHigh = try #require(UDPAddress.parseLiteral(host: "100.128.0.1", port: 4433))
         let lanV4 = try #require(UDPAddress.parseLiteral(host: "192.168.1.9", port: 4433))
         let loopV6 = try #require(UDPAddress.parseLiteral(host: "::1", port: 4433))
 
-        #expect(tsV6.isTailscaleIPv6)
-        #expect(!tsV4.isTailscaleIPv6 && !lanV4.isTailscaleIPv6 && !loopV6.isTailscaleIPv6)
+        #expect(tsV6.isTailscaleIPv6 && tsV6.isTailscale)
+        #expect(tsV4.isTailscaleIPv4 && !tsV4.isTailscaleIPv6 && tsV4.isTailscale)
+        #expect(mappedTsV4.isTailscaleIPv4 && !mappedTsV4.isTailscaleIPv6 && mappedTsV4.isTailscale)
+        #expect(!nonTsLow.isTailscale && !nonTsHigh.isTailscale)
+        #expect(!lanV4.isTailscale && !loopV6.isTailscale)
 
         #expect(RustQUICConnection.maxPacketSize(for: tsV6) == 1_200,
-                "Tailscale IPv6 utun (mtu 1280 = 40 IPv6 + 8 UDP + 1232) must clamp QUIC UDP payload to 1200 B")
-        #expect(RustQUICConnection.maxPacketSize(for: tsV4) == RustQUICConnection.defaultMaxPacket)
+                "Tailscale IPv6 utun must clamp QUIC UDP payload to 1200 B")
+        #expect(RustQUICConnection.maxPacketSize(for: tsV4) == 1_200,
+                "Tailscale IPv4 utun + WireGuard underlay must also clamp QUIC UDP payload to 1200 B")
+        #expect(RustQUICConnection.maxPacketSize(for: mappedTsV4) == 1_200,
+                "Dual-stack [::] listener IPv4-mapped Tailscale peers must also clamp to 1200 B")
+        #expect(RustQUICConnection.maxPacketSize(for: nonTsLow) == RustQUICConnection.defaultMaxPacket)
+        #expect(RustQUICConnection.maxPacketSize(for: nonTsHigh) == RustQUICConnection.defaultMaxPacket)
         #expect(RustQUICConnection.maxPacketSize(for: lanV4) == RustQUICConnection.defaultMaxPacket)
         #expect(RustQUICConnection.maxPacketSize(for: loopV6) == RustQUICConnection.defaultMaxPacket)
 

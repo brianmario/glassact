@@ -149,9 +149,9 @@ public struct HostStats: Sendable {
     public var videoColdStarts = 0
     /// Number of `GSC4` region dissolves scored per-`64×64`-tile on the Metal GPU (`k_enc_score_tiles_64`).
     public var perceptualSettlesScored = 0
-    /// Post-dissolve repaint tiles scheduled in Tier 1 (`score > 48`, visible repair).
+    /// Post-dissolve repaint tiles scheduled in Tier 1 (`score > 24`, visible repair).
     public var perceptualTier1TilesScheduled = 0
-    /// Post-dissolve repaint tiles scheduled in Tier 2 (`score <= 48`, perceptually transparent / exact).
+    /// Post-dissolve repaint tiles scheduled in Tier 2 (`score <= 24`, perceptually transparent / exact).
     public var perceptualTier2TilesScheduled = 0
     /// Subset of `perceptualTier2TilesScheduled` whose `GSC4` overlay was already RGB bit-exact (`score == 0`).
     public var perceptualOverlayExactTilesScheduled = 0
@@ -480,6 +480,8 @@ public final class HostEngine: @unchecked Sendable {
         var refreshQuietSinceUS: UInt64 = 0
         var lastRegionSyncUS: UInt64 = 0
         var capAtLastSync = 0
+        var lastAppliedBitrateCap: Int?
+        var hasAppliedBitrateCap = false
         var lastSubmitUS: UInt64 = 0
         var lastLargeMotionUS: UInt64 = 0
         var unsubmittedChanges = false
@@ -537,11 +539,18 @@ public final class HostEngine: @unchecked Sendable {
     /// The live region tried to move to a better codec (or tandem) and an encoder
     /// wouldn't start (`upgradeRegionCodec`): no more tries until the next region.
     var regionUpgradeFailed = false
+    /// Cooldown (`60 s`) after a Tier-2 compute-overload step-down (`stepDownOverloadedGSC4`)
+    /// before `formRegion` retries `VideoCodec.gsc4` on a newly formed region so transient
+    /// background GPU contention does not permanently disable `GSC4` for the session.
+    public static let gsc4StepDownCooldownUS: UInt64 = 60_000_000
     /// True once `VideoCodec.gsc4` refused `start(width:height:)` on this engine's
     /// grid (e.g. 5K working-set guard on an 8 GB Mac) or latched Tier-2 compute
     /// overload (`stepDownOverloadedGSC4`), dropping `GSC4` from `allowedVideoCodecs`
     /// for this grid and unlocking 2-region spatial tandem.
     package internal(set) var gsc4UnavailableForCurrentGrid = false
+    /// Engine timestamp (`nowUS`) when `stepDownOverloadedGSC4` last marked `GSC4` unavailable
+    /// (`0` = none, or `start(width:height:)` permanently refused this grid's working set).
+    package internal(set) var gsc4StepDownAtUS: UInt64 = 0
     /// True once `VideoCodec.av1` latched Tier-2 compute overload (`stepDownOverloadedAV1`),
     /// dropping `AV1` from `allowedVideoCodecs` for this grid so `upgradeRegionCodec` does not
     /// bounce the live `HEVC` fallback back onto `AV1`.
@@ -2346,8 +2355,9 @@ public final class HostEngine: @unchecked Sendable {
            !regionActive,
            videoRecoveryRung == 0,
            !isVideoRecentlyLinkPressured(nowUS: nowUS) {
-            let recentCap = linkEstimate.recentCapacityBytesPerSecond(nowUS: nowUS)
-            if recentCap == 0 || recentCap >= CrispMotionGate.minLinkBytesPerSecond {
+            let longCap = linkEstimate.capacityBytesPerSecond(nowUS: nowUS)
+            let knownCap = longCap == 0 ? 0 : max(longCap, linkEstimate.deliveredBytesPerSecond(nowUS: nowUS))
+            if knownCap == 0 || knownCap >= CrispMotionGate.minLinkBytesPerSecond {
                 governor.rearmUncongestedLANSlowStartIfNeeded(
                     minCrispBytesPerSecond: CrispMotionGate.minLinkBytesPerSecond,
                     nowUS: nowUS

@@ -548,4 +548,88 @@ import Testing
         )
         #expect(!thin.slowStart)
     }
+
+    @Test func lanSlowStartRearmHonorsExitCeilingExponentialBackoffAndSixtySecondLinkEstimateVeto() {
+        let crispMin = CrispMotionGate.minLinkBytesPerSecond // 6.25 MB/s (50 Mbps)
+        var g = SendGovernor()
+        var t: UInt64 = 1_000_000
+
+        func pushClean(_ g: inout SendGovernor, at now: UInt64) {
+            g.notePathDelay(10_000, nowUS: now - G.recentWindowUS - 10_000)
+            g.notePathDelay(10_000, nowUS: now)
+        }
+        func pushQueued(_ g: inout SendGovernor, queueUS: UInt64, at now: UInt64) {
+            g.notePathDelay(10_000, nowUS: now - 500_000)
+            g.notePathDelay(10_000 + queueUS, nowUS: now - G.recentWindowUS - 10_000)
+            g.notePathDelay(10_000 + queueUS, nowUS: now)
+        }
+
+        // Climb in initial slow start to 4.0 MB/s, then hit a building queue on a ~3.5 MB/s link:
+        // exits slow start at 3.6 MB/s with `lastSlowStartExitRate == 4,000,000`.
+        t += G.growthIntervalUS
+        pushClean(&g, at: t)
+        g.noteDeferred()
+        g.adapt(nowUS: t, ceiling: G.maxAutoRate)
+        #expect(g.autoRate == 4_000_000 && g.slowStart)
+
+        t += 600_000
+        pushQueued(&g, queueUS: 75_000, at: t)
+        g.noteDeferred()
+        g.adapt(nowUS: t, ceiling: G.maxAutoRate)
+        #expect(!g.slowStart && g.autoRate == 3_600_000)
+        #expect(g.lastSlowStartExitRate == 4_000_000)
+        #expect(g.lanRearmBackoffShift == 0 && g.currentLanSlowStartRearmUS == 10_000_000)
+
+        // First re-arm after 10 s: caps `2×` step at `slowStartProbeCeiling == 4,000,000` (NOT 7.2 MB/s!)
+        // and probes gently at `1.25×` above `4.0 MB/s`.
+        t += 10_500_000
+        pushClean(&g, at: t)
+        g.rearmUncongestedLANSlowStartIfNeeded(minCrispBytesPerSecond: crispMin, nowUS: t)
+        #expect(g.slowStart && g.slowStartProbeCeiling == 4_000_000)
+
+        t += G.growthIntervalUS
+        g.notePathDelay(10_000, nowUS: t)
+        g.noteDeferred()
+        g.adapt(nowUS: t, ceiling: G.maxAutoRate)
+        #expect(g.autoRate == 4_000_000, "re-armed slow-start probe must clamp 2x jump at previous exit ceiling")
+
+        t += G.growthIntervalUS
+        g.notePathDelay(10_000, nowUS: t)
+        g.noteDeferred()
+        g.adapt(nowUS: t, ceiling: G.maxAutoRate)
+        #expect(g.autoRate == 5_000_000, "above exit ceiling, probe must advance at 1.25x instead of 2x")
+
+        // Suppose the 3.5 MB/s link pushes back again (< 6.25 MB/s): backoff shift escalates 10 -> 20 -> 40 -> 60 s!
+        let expectedHolds: [UInt64] = [20_000_000, 40_000_000, 60_000_000, 60_000_000]
+        for expectedHold in expectedHolds {
+            t += 600_000
+            pushQueued(&g, queueUS: 80_000, at: t)
+            g.noteDeferred()
+            g.adapt(nowUS: t, ceiling: G.maxAutoRate)
+            #expect(!g.slowStart)
+            #expect(g.currentLanSlowStartRearmUS == expectedHold)
+
+            // Before backed-off hold expires: must NOT re-arm!
+            let early = t + expectedHold - 1_000_000
+            pushClean(&g, at: early)
+            g.rearmUncongestedLANSlowStartIfNeeded(minCrispBytesPerSecond: crispMin, nowUS: early)
+            #expect(!g.slowStart, "must honor \(expectedHold / 1_000_000) s backed-off re-arm hold")
+
+            t += expectedHold + 500_000
+            pushClean(&g, at: t)
+            g.rearmUncongestedLANSlowStartIfNeeded(minCrispBytesPerSecond: crispMin, nowUS: t)
+            #expect(g.slowStart)
+        }
+
+        // Once the bottleneck clears and the probe climbs cleanly to `>= 6.25 MB/s`, backoff resets to 10 s!
+        for _ in 0..<5 {
+            t += G.growthIntervalUS
+            g.notePathDelay(10_000, nowUS: t)
+            g.noteDeferred()
+            g.adapt(nowUS: t, ceiling: G.maxAutoRate)
+        }
+        #expect(g.autoRate >= crispMin)
+        #expect(g.lanRearmBackoffShift == 0 && g.currentLanSlowStartRearmUS == 10_000_000)
+        #expect(g.slowStartProbeCeiling == nil)
+    }
 }

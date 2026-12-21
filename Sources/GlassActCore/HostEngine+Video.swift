@@ -326,9 +326,35 @@ extension HostEngine {
         return true
     }
 
+    /// Startup bitrate floor (`6 Mbit/s`, matching `GSCRegionEncoder.chroma420CapBps`) for
+    /// single-region `GSC4` on a confirmed clean low-RTT (`<= 15 ms`) path before
+    /// `VideoRateController` measures a bottleneck, so LAN / local-Tailnet `GSC4` opens in full
+    /// `4:4:4` from frame 0 without bursting key-boosted `12 Mbit/s` frames into unmeasured
+    /// `15–25 Mbit/s` Wi-Fi buffers (ramping to `10+ Mbit/s` key boost and `40 Mbit/s` uncapped
+    /// within ~1 s of clean windows), while `> 15 ms` WAN / tether paths keep `3 Mbit/s`.
+    static let gsc4LowRTTStartupFloorBps = 6_000_000
+
     /// Per-slot bitrate cap from `videoRate.bitrateCap`, proportional to pixel area.
     func effectiveBitrateCap(for slotIndex: Int) -> Int? {
-        guard let totalCap = videoRate.bitrateCap else { return nil }
+        guard var totalCap = videoRate.bitrateCap else { return nil }
+        let refNowUS = max(lastEncodeNowUS, latestEngineNowUS)
+        if regionActiveCount == 1,
+           slotIndex == 0,
+           regionSlots[0].codec == VideoCodec.gsc4,
+           videoRate.rate == 0,
+           srttUS > 0,
+           srttUS <= Self.tandemColdStartMaxSrttUS,
+           (videoNetworkQueueUS ?? 0) < VideoRateController.queueLowUS,
+           !isVideoRecentlyLinkPressured(nowUS: refNowUS),
+           linkCapacityBytesPerSecond == 0,
+           videoRecoveryRung == 0 {
+            var floorBps = Self.gsc4LowRTTStartupFloorBps
+            if case let .capped(bytes) = rateLimit, bytes > 0 {
+                let userCapBps = bytes >= Int.max / 8 ? Int.max : bytes * 8
+                floorBps = min(floorBps, userCapBps)
+            }
+            totalCap = max(totalCap, floorBps)
+        }
         guard regionActiveCount > 1 else { return totalCap }
         let totalArea = max(1, regionPixelRect.w * regionPixelRect.h)
         let r = regionSlots[slotIndex].pixelRect
@@ -338,7 +364,10 @@ extension HostEngine {
 
     func applyBitrateCaps() {
         for s in 0..<regionActiveCount {
-            regionSlots[s].encoder?.setBitrateCap(effectiveBitrateCap(for: s))
+            let cap = effectiveBitrateCap(for: s)
+            regionSlots[s].lastAppliedBitrateCap = cap
+            regionSlots[s].hasAppliedBitrateCap = true
+            regionSlots[s].encoder?.setBitrateCap(cap)
         }
     }
 
@@ -356,6 +385,12 @@ extension HostEngine {
         guard let factory = videoEncoderFactory, !videoStalled else { return }
         updateRung2Suppression(nowUS: nowUS)
         guard videoSuppressedUntilUS == 0 || nowUS >= videoSuppressedUntilUS else { return }
+        if gsc4UnavailableForCurrentGrid,
+           gsc4StepDownAtUS != 0,
+           Self.elapsedUS(nowUS, since: gsc4StepDownAtUS) >= Self.gsc4StepDownCooldownUS {
+            gsc4UnavailableForCurrentGrid = false
+            gsc4StepDownAtUS = 0
+        }
         updateVideoRateFloor()
         let c0 = 0, r0 = 0
         var c1 = grid.cols - 1
@@ -440,6 +475,7 @@ extension HostEngine {
                 }
                 if codec == VideoCodec.gsc4, !gsc4UnavailableForCurrentGrid {
                     gsc4UnavailableForCurrentGrid = true
+                    gsc4StepDownAtUS = 0
                     if canFormTandem(w: w, h: h, r0: r0, r1: r1), tryStartTandem() {
                         break
                     }
@@ -552,7 +588,10 @@ extension HostEngine {
         regionSlots[s].changesKnown = false // (its first frame has no frame before it)
         regionSlots[s].codec = codec
         if effectiveQualityLevel > 0 { encoder.setQualityLevel(effectiveQualityLevel) } // carry policy+level across form
-        encoder.setBitrateCap(effectiveBitrateCap(for: s))
+        let initialCap = effectiveBitrateCap(for: s)
+        regionSlots[s].lastAppliedBitrateCap = initialCap
+        regionSlots[s].hasAppliedBitrateCap = true
+        encoder.setBitrateCap(initialCap)
         if let qp = regionMaxFrameQP { encoder.setMaxFrameQP(qp) }
         if smoothFloor { encoder.setSmoothMotion(true) }
         if policyPreferSharpness { encoder.setPreferSharpness(true) }
@@ -685,6 +724,7 @@ extension HostEngine {
         }) else {
             if best == VideoCodec.gsc4, !gsc4UnavailableForCurrentGrid {
                 gsc4UnavailableForCurrentGrid = true
+                gsc4StepDownAtUS = 0
                 upgradeRegionCodec(nowUS: nowUS)
                 return
             }
@@ -730,6 +770,7 @@ extension HostEngine {
         let targetHz = highRefreshNegotiated ? 120 : 60
 
         gsc4UnavailableForCurrentGrid = true
+        gsc4StepDownAtUS = max(nowUS, 1)
 
         if canFormTandem(w: r.w, h: r.h, r0: box.r0, r1: box.r1),
            let av1Enc = factory(VideoCodec.av1),
@@ -808,6 +849,7 @@ extension HostEngine {
         }
         guard let next = started else {
             gsc4UnavailableForCurrentGrid = false
+            gsc4StepDownAtUS = 0
             return
         }
 
@@ -1431,6 +1473,13 @@ extension HostEngine {
                              linkCapacity: effectiveVideoLinkCapacity(nowUS: tickNowUS),
                              inFlightBytes: inFlight) {
             applyBitrateCaps()
+        } else if regionActiveCount == 1,
+                  regionSlots[0].codec == VideoCodec.gsc4,
+                  videoRate.rate == 0 {
+            let liveCap = effectiveBitrateCap(for: 0)
+            if !regionSlots[0].hasAppliedBitrateCap || liveCap != regionSlots[0].lastAppliedBitrateCap {
+                applyBitrateCaps()
+            }
         }
         // A real network-queue backoff (both smoothed and fresh queue > 60 ms
         // while actively offering) proves the path's bottleneck is full even
@@ -2051,8 +2100,12 @@ extension HostEngine {
                                             nowUS: dissolveNowUS)
             } else {
                 if floor > 0 {
+                    let measuredCap = linkCapacityBytesPerSecond
+                    let provenSubCrisp = (measuredCap > 0 && measuredCap < CrispMotionGate.minLinkBytesPerSecond)
+                        || (videoRate.rate > 0 && videoRate.rate < CrispMotionGate.minLinkBytesPerSecond)
                     governor.restoreForPostDissolve(floorBytesPerSecond: floor,
                                                     burstUS: Self.owedBurstUS,
+                                                    preserveSlowStart: !provenSubCrisp,
                                                     limit: rateLimit,
                                                     nowUS: dissolveNowUS)
                 }

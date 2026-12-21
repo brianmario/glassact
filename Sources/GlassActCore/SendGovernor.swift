@@ -147,11 +147,12 @@ struct SendGovernor {
     /// geometric mean) restored when a dissolved video region queues full-tile
     /// repaints after small `DELTA` / `CACHE REF` ticks decayed `tileEstimate`.
     static let postDissolveMinTileEstimate = 2_048.0
-    /// Quiet uncongested hold (`10 s`, matching `baselineWindowUS`) after a transient
-    /// backoff on a `< 10 ms` LAN before re-arming `slowStart` so `CrispMotionGate`
-    /// can probe lossless-first delivery again instead of deadlocking below `50 Mbps`
-    /// behind Point 1 pre-pack video formation.
+    /// Base quiet uncongested hold (`10 s`, backing off exponentially `10 → 20 → 40 → 60 s`
+    /// after repeated cuts below `minCrispBytesPerSecond`) on a `< 10 ms` LAN before re-arming
+    /// `slowStart` so `CrispMotionGate` can probe lossless-first delivery again without
+    /// repeatedly bursting into a `20–35 Mbit/s` low-RTT bottleneck.
     static let lanSlowStartRearmUS: UInt64 = 10_000_000
+    static let lanSlowStartRearmMaxUS: UInt64 = 60_000_000
     /// Minimum share of proven concurrent video throughput (`1 - VideoRateController.capFraction` =
     /// `15%`, matching the headroom `VideoRateController` leaves on the link for tiles and control)
     /// retained as a floor while active video's own `60 ms` target queue shares the path with
@@ -198,6 +199,11 @@ struct SendGovernor {
     private var lastGrowthUS: UInt64 = 0
     private var lastDecreaseUS: UInt64 = 0
     private var lastSlowStartExitUS: UInt64 = 0
+    private(set) var lastSlowStartExitRate = 0
+    private(set) var slowStartProbeCeiling: Int?
+    private(set) var lanRearmedSlowStart = false
+    private(set) var lanRearmBackoffShift = 0
+    private var rearmTargetBytesPerSecond = 0
     private(set) var lossCuts = 0
     /// Delay-based decreases (telemetry): a building queue, a severe one.
     private(set) var queueCuts = 0
@@ -259,6 +265,38 @@ struct SendGovernor {
     /// True while recent datagram loss is still holding rate growth back.
     func isInLossHold(nowUS: UInt64) -> Bool {
         lastLossEventUS != 0 && nowUS &- lastLossEventUS < Self.growthQuietAfterLossUS
+    }
+
+    /// Active uncongested hold (`10 → 20 → 40 → 60 s`) before `rearmUncongestedLANSlowStartIfNeeded`
+    /// may re-arm `slowStart`.
+    var currentLanSlowStartRearmUS: UInt64 {
+        let shift = min(lanRearmBackoffShift, 3)
+        return min(Self.lanSlowStartRearmMaxUS, Self.lanSlowStartRearmUS << shift)
+    }
+
+    private mutating func noteSlowStartExitOrCut(
+        ceilingRate: Int,
+        postCutRate: Int,
+        isCongestionCut: Bool,
+        nowUS: UInt64
+    ) {
+        let wasSlowStart = slowStart
+        let wasRearmed = lanRearmedSlowStart
+        if wasSlowStart {
+            slowStart = false
+            lastSlowStartExitUS = nowUS
+            lastSlowStartExitRate = max(Self.initialAutoRate, ceilingRate)
+        } else if isCongestionCut {
+            lastSlowStartExitRate = max(Self.initialAutoRate, ceilingRate)
+        }
+        slowStartProbeCeiling = nil
+        if wasRearmed {
+            let crispBar = rearmTargetBytesPerSecond > 0 ? rearmTargetBytesPerSecond : 6_250_000
+            if isCongestionCut && postCutRate < crispBar {
+                lanRearmBackoffShift = min(3, lanRearmBackoffShift + 1)
+            }
+            lanRearmedSlowStart = false
+        }
     }
 
     /// The rate the bucket refills at under `limit`.
@@ -410,13 +448,18 @@ struct SendGovernor {
             lossPending = false
             if (lastLossCutUS == 0 || nowUS &- lastLossCutUS >= Self.lossHoldUS)
                 && (lastDecreaseUS == 0 || nowUS &- lastDecreaseUS >= Self.decreaseHoldUS) {
+                let prevRate = autoRate
                 lastLossCutUS = nowUS
                 lastDecreaseUS = nowUS
-                lastSlowStartExitUS = nowUS
                 lossCuts += 1
-                slowStart = false
                 encodeBound = false
                 autoRate = max(Self.minAutoRate, autoRate / 2)
+                noteSlowStartExitOrCut(
+                    ceilingRate: prevRate,
+                    postCutRate: autoRate,
+                    isCongestionCut: true,
+                    nowUS: nowUS
+                )
                 if autoRate < Self.initialAutoRate {
                     isRecoveringFromLossOrClamp = true
                 }
@@ -465,10 +508,15 @@ struct SendGovernor {
                     if concurrent > 0 {
                         next = max(next, min(autoRate, concurrentFloor))
                     }
+                    let prevRate = autoRate
                     autoRate = next
                     lastDecreaseUS = nowUS
-                    lastSlowStartExitUS = nowUS
-                    slowStart = false
+                    noteSlowStartExitOrCut(
+                        ceilingRate: prevRate,
+                        postCutRate: next,
+                        isCongestionCut: true,
+                        nowUS: nowUS
+                    )
                     encodeBound = false
                     isRecoveringFromLossOrClamp = false
                     severeCuts += 1
@@ -476,11 +524,8 @@ struct SendGovernor {
             }
         } else if queue > buildingUS {
             if !decreaseHeld {
-                if slowStart {
-                    slowStart = false
-                    lastSlowStartExitUS = nowUS
-                }
                 if deferredSinceAdapt {
+                    let prevRate = autoRate
                     var next: Int
                     if let delivered = limitedDeliveryRate(nowUS: nowUS) {
                         let effectiveDelivered = delivered + concurrent
@@ -498,21 +543,42 @@ struct SendGovernor {
                     }
                     autoRate = next
                     lastDecreaseUS = nowUS
+                    noteSlowStartExitOrCut(
+                        ceilingRate: prevRate,
+                        postCutRate: next,
+                        isCongestionCut: true,
+                        nowUS: nowUS
+                    )
                     encodeBound = false
                     isRecoveringFromLossOrClamp = false
                     queueCuts += 1
                 } else if deliveredInLastSecond(nowUS: nowUS) * 2 >= autoRate {
                     // App-limited, but sending enough to fill the path.
+                    let prevRate = autoRate
                     var next = Int(Double(autoRate) * Self.drainFactor)
                     if concurrent > 0 {
                         next = max(next, min(autoRate, concurrentFloor))
                     }
                     autoRate = next
                     lastDecreaseUS = nowUS
+                    noteSlowStartExitOrCut(
+                        ceilingRate: prevRate,
+                        postCutRate: next,
+                        isCongestionCut: true,
+                        nowUS: nowUS
+                    )
                     encodeBound = false
                     isRecoveringFromLossOrClamp = false
                     queueCuts += 1
                 } else {
+                    if slowStart {
+                        noteSlowStartExitOrCut(
+                            ceilingRate: autoRate,
+                            postCutRate: autoRate,
+                            isCongestionCut: false,
+                            nowUS: nowUS
+                        )
+                    }
                     // A queue we aren't feeding isn't ours to drain: under
                     // half the rate delivered in the last second, cutting a
                     // rate we don't use only lowers the next burst's budget,
@@ -528,12 +594,31 @@ struct SendGovernor {
         } else if queue < healthyUS && deferredSinceAdapt && encodeHeadroom && !decreaseHeld
                     && (lastLossEventUS == 0 || nowUS &- lastLossEventUS >= Self.growthQuietAfterLossUS)
                     && (lastGrowthUS == 0 || nowUS &- lastGrowthUS >= max(!slowStart && autoRate < 50_000 ? Self.decreaseHoldUS : Self.growthIntervalUS, pathDelayUS)) {
-            let factor = slowStart ? Self.slowStartFactor : (autoRate < 50_000 ? 1.10 : Self.growthFactor)
-            autoRate = Int(Double(autoRate) * factor)
+            let nextRate: Int
+            if slowStart {
+                if let probeCap = slowStartProbeCeiling, autoRate < probeCap {
+                    nextRate = min(probeCap, Int(Double(autoRate) * Self.slowStartFactor))
+                } else if slowStartProbeCeiling != nil {
+                    nextRate = Int(Double(autoRate) * Self.growthFactor)
+                } else {
+                    nextRate = Int(Double(autoRate) * Self.slowStartFactor)
+                }
+            } else {
+                let factor = autoRate < 50_000 ? 1.10 : Self.growthFactor
+                nextRate = Int(Double(autoRate) * factor)
+            }
+            autoRate = nextRate
             lastGrowthUS = nowUS
             encodeBound = false
             if autoRate >= Self.initialAutoRate {
                 isRecoveringFromLossOrClamp = false
+            }
+            let crispBar = rearmTargetBytesPerSecond > 0 ? rearmTargetBytesPerSecond : 6_250_000
+            if min(cap, autoRate) >= crispBar {
+                lanRearmBackoffShift = 0
+                lanRearmedSlowStart = false
+                slowStartProbeCeiling = nil
+                lastSlowStartExitRate = 0
             }
         }
         autoRate = max(Self.minAutoRate, min(cap, autoRate))
@@ -598,12 +683,17 @@ struct SendGovernor {
         guard !fastLinkStart else { return }
         let target = max(Self.minAutoRate, Int(Double(max(0, bytesPerSecond)) * Self.drainFactor))
         guard slowStart || target * 2 < autoRate else { return }
+        let prevRate = autoRate
         autoRate = target
-        slowStart = false
+        noteSlowStartExitOrCut(
+            ceilingRate: min(prevRate, max(target, bytesPerSecond)),
+            postCutRate: target,
+            isCongestionCut: true,
+            nowUS: nowUS
+        )
         encodeBound = false
         isRecoveringFromLossOrClamp = target < Self.initialAutoRate
         lastDecreaseUS = nowUS
-        lastSlowStartExitUS = nowUS
         tokens = min(tokens, max(2_048, Int(Double(autoRate) * Self.bucketSeconds)))
     }
 
@@ -638,16 +728,29 @@ struct SendGovernor {
         let floorTarget = floorBytesPerSecond > 0
             ? max(Self.minAutoRate, min(target, floorBytesPerSecond))
             : 0
+        let crispBar = rearmTargetBytesPerSecond > 0 ? rearmTargetBytesPerSecond : 6_250_000
         if autoRate > target {
             autoRate = target
-            if slowStart { lastSlowStartExitUS = nowUS }
-            slowStart = false
+            if slowStart || lanRearmedSlowStart {
+                noteSlowStartExitOrCut(
+                    ceilingRate: target,
+                    postCutRate: target,
+                    isCongestionCut: target < crispBar,
+                    nowUS: nowUS
+                )
+            }
             encodeBound = false
             limitedSinceUS = 0
         } else if floorTarget > 0, autoRate < floorTarget {
             autoRate = floorTarget
-            if slowStart { lastSlowStartExitUS = nowUS }
-            slowStart = false
+            if slowStart {
+                noteSlowStartExitOrCut(
+                    ceilingRate: target,
+                    postCutRate: floorTarget,
+                    isCongestionCut: false,
+                    nowUS: nowUS
+                )
+            }
             encodeBound = false
             if autoRate >= Self.initialAutoRate {
                 isRecoveringFromLossOrClamp = false
@@ -655,8 +758,12 @@ struct SendGovernor {
             limitedSinceUS = 0
             lastDecreaseUS = 0
         } else if slowStart, autoRate >= target {
-            lastSlowStartExitUS = nowUS
-            slowStart = false
+            noteSlowStartExitOrCut(
+                ceilingRate: target,
+                postCutRate: autoRate,
+                isCongestionCut: false,
+                nowUS: nowUS
+            )
         }
         if lastRefillUS != 0, nowUS > lastRefillUS {
             let dt = nowUS &- lastRefillUS
@@ -672,18 +779,34 @@ struct SendGovernor {
 
     /// Restores a video-starved `autoRate` up to `floorBytesPerSecond` when dissolving on
     /// a low-RTT uncongested LAN/Wi-Fi path that needs no upper rate ceiling.
-    /// Preserves `slowStart` (and the quarter-second slow-start burst bucket) when the
-    /// governor has not backed off so `CrispMotionGate` stays eligible after a calm
-    /// cold-start video dissolve (§4.6, §4.9).
+    /// Preserves `slowStart` (and the quarter-second slow-start burst bucket) when
+    /// `preserveSlowStart` is true and the governor has not backed off so `CrispMotionGate`
+    /// stays eligible after a calm cold-start video dissolve (§4.6, §4.9), while exiting
+    /// `slowStart` into `1.25×` probing if video already measured a `< 50 Mbit/s` bottleneck.
     mutating func restoreForPostDissolve(
         floorBytesPerSecond: Int,
         burstUS: Int,
+        preserveSlowStart: Bool = true,
         limit: RateLimit = .auto,
         nowUS: UInt64
     ) {
         guard !fastLinkStart else { return }
         let floorTarget = max(Self.minAutoRate, min(Self.maxAutoRate, floorBytesPerSecond))
-        guard autoRate < floorTarget else { return }
+        if !preserveSlowStart, slowStart {
+            noteSlowStartExitOrCut(
+                ceilingRate: max(autoRate, floorTarget),
+                postCutRate: max(autoRate, floorTarget),
+                isCongestionCut: false,
+                nowUS: nowUS
+            )
+        }
+        guard autoRate < floorTarget else {
+            if !slowStart {
+                let burstCap = max(admissionEstimate, Int(Int64(rate(limit)) * Int64(max(0, burstUS)) / 1_000_000))
+                tokens = min(tokens, burstCap)
+            }
+            return
+        }
         autoRate = floorTarget
         encodeBound = false
         if autoRate >= Self.initialAutoRate {
@@ -709,12 +832,14 @@ struct SendGovernor {
 
     /// Re-arms `slowStart` on a confirmed uncongested `< 10 ms` LAN path when an earlier
     /// transient queue/cap exit left `autoRate` stranded between `initialAutoRate` (`2 MB/s`)
-    /// and `minCrispBytesPerSecond` (`6.25 MB/s`) for at least `lanSlowStartRearmUS` (`10 s`).
+    /// and `minCrispBytesPerSecond` (`6.25 MB/s`) for at least `currentLanSlowStartRearmUS`
+    /// (`10 → 20 → 40 → 60 s` exponential backoff, capped by `lastSlowStartExitRate`).
     mutating func rearmUncongestedLANSlowStartIfNeeded(
         minCrispBytesPerSecond: Int,
         nowUS: UInt64
     ) {
         let holdAnchorUS = max(lastDecreaseUS, lastSlowStartExitUS)
+        let requiredHoldUS = currentLanSlowStartRearmUS
         guard !fastLinkStart,
               !slowStart,
               !isEncodeBound,
@@ -725,8 +850,15 @@ struct SendGovernor {
               !isInLossHold(nowUS: nowUS),
               holdAnchorUS != 0,
               nowUS >= holdAnchorUS,
-              nowUS &- holdAnchorUS >= Self.lanSlowStartRearmUS
+              nowUS &- holdAnchorUS >= requiredHoldUS
         else { return }
         slowStart = true
+        lanRearmedSlowStart = true
+        rearmTargetBytesPerSecond = minCrispBytesPerSecond
+        if lastSlowStartExitRate > 0 {
+            slowStartProbeCeiling = max(autoRate, min(minCrispBytesPerSecond, lastSlowStartExitRate))
+        } else {
+            slowStartProbeCeiling = nil
+        }
     }
 }

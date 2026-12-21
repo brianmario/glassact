@@ -162,9 +162,32 @@ import Testing
         }
         #expect(burst3.tier == 1)
 
-        var idleDecayed = AdaptiveEffortPolicy()
-        idleDecayed.seed(from: slow, previousPixels: 3682 * 2380, newPixels: 3682 * 2380, now: 32.0)
-        #expect(idleDecayed.tier == 0)
+        var idleDecayedOnce = AdaptiveEffortPolicy()
+        idleDecayedOnce.seed(from: keySlow, previousPixels: 3682 * 2380, newPixels: 3682 * 2380, now: 32.0)
+        #expect(idleDecayedOnce.tier == 1, "single formation decays by at most 1 tier (2 -> 1)")
+        var idleDecayedTwice = AdaptiveEffortPolicy()
+        idleDecayedTwice.seed(from: idleDecayedOnce, previousPixels: 3682 * 2380, newPixels: 3682 * 2380, now: 48.0)
+        #expect(idleDecayedTwice.tier == 0, "second formation >= 15 s later decays 1 -> 0")
+
+        // Sustained slow-inter step-up holds across 45 s (< 60 s) and decays 1 tier after >= 60 s,
+        // and < 20% 5K partial updates (`216 >= 180` SBs, `codedShare = 0.06`) do not refresh `lastObservedTime`.
+        var sustained = AdaptiveEffortPolicy()
+        sustained.observeSubstantialInter(milliseconds: 32, now: 1.0)
+        sustained.observeSubstantialInter(milliseconds: 32, now: 1.05)
+        sustained.observeSubstantialInter(milliseconds: 60, now: 1.10)
+        sustained.observeSubstantialInter(milliseconds: 60, now: 1.15)
+        sustained.observeSubstantialInter(milliseconds: 60, now: 1.20)
+        #expect(sustained.tier == 2 && sustained.isSustainedStepUp)
+        // Small 6% 5K updates at t = 40 s (< 20% share) must not reset the 60 s idle timer.
+        sustained.observe(key: false, superblocks: 3600, codedShare: 0.06,
+                          timing: timing(analysis: 0.004, closedLoop: 0.002, filters: 0.001, writer: 0.001),
+                          now: 40.0)
+        var sustainedAt45 = AdaptiveEffortPolicy()
+        sustainedAt45.seed(from: sustained, previousPixels: 5120 * 2880, newPixels: 5120 * 2880, now: 45.0)
+        #expect(sustainedAt45.tier == 2)
+        var sustainedAt65 = AdaptiveEffortPolicy()
+        sustainedAt65.seed(from: sustained, previousPixels: 5120 * 2880, newPixels: 5120 * 2880, now: 65.0)
+        #expect(sustainedAt65.tier == 1)
     }
 
     @Test func partialWindowNeverTriggersPrematureTierRecovery() {
@@ -179,13 +202,20 @@ import Testing
                       now: 6.0 + Double(i) * 0.05)
         }
         #expect(p.tier == 2, "partial-window updates must not trick a slow GPU into dropping out of Tier 2")
-        // Genuine full-screen fast frames (90 % coded share taking 14 ms) DO recover after 8 frames.
+        // Genuine full-screen fast frames (90 % coded share taking 14 ms) DO recover after 8 frames,
+        // and fast 5 ms 25 %-window updates (`5 / 0.50 = 10 ms <= 14 ms`) recover Tier 1 -> Tier 0.
         for i in 0..<8 {
             p.observe(key: false, superblocks: 1150, codedShare: 0.90,
                       timing: timing(analysis: 0.014, closedLoop: 0.006, filters: 0.001, writer: 0.002),
                       now: 10.0 + Double(i) * 0.05)
         }
         #expect(p.tier == 1)
+        for i in 0..<8 {
+            p.observe(key: false, superblocks: 1150, codedShare: 0.25,
+                      timing: timing(analysis: 0.005, closedLoop: 0.002, filters: 0.0005, writer: 0.0005),
+                      now: 16.0 + Double(i) * 0.05)
+        }
+        #expect(p.tier == 0)
     }
 
     @Test func serialLatencyEscalatesBalancedGpuCpuToTier2() {

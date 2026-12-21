@@ -43,10 +43,16 @@ public struct GSCAdaptiveEffortPolicy: Sendable, Equatable {
     /// 100%-screen `q=24` page flips; `movie` 29.1 ms avg) so fast GPUs stay in Tier 0 bit-identical.
     public static let tier1EnterMS = 36.0
     public static let tier1ImmediateMS = 90.0
+    public static let tier1SingleFrameMS = 180.0
     public static let tier2EnterMS = 52.0
     public static let tier2ImmediateMS = 120.0
+    public static let tier2SingleFrameMS = 240.0
     public static let tier1RecoverMS = 15.0
     public static let tier2RecoverMS = 22.0
+    /// Minimum changed-share divisor (`50 %`) used when projecting partial-frame encode times to
+    /// full screen during recovery so GPU dispatch / strip overhead on `20–49 %` updates does not
+    /// trap fast GPUs in Tier 1/2 while slow GPUs (`>= 12–14 ms` at `25 %` -> `>= 24–28 ms`) stay held.
+    public static let recoveryProjectionMinShare = 0.50
 
     /// Key-frame total encode thresholds (milliseconds) paired with per-`64×64`-superblock cost
     /// floors (`ms / SB64`) so dense 5K keyframes on fast GPUs (`171 ms` `photos` = `0.048 ms/SB64`,
@@ -57,12 +63,16 @@ public struct GSCAdaptiveEffortPolicy: Sendable, Equatable {
     public static let keyTier2MSPerSB64 = 0.190
 
     /// Consecutive substantial inter frames required to step up, step down, or latch overload.
+    public static let immediateFramesToStepUp = 2
     public static let slowFramesToStepUp = 3
     public static let fastFramesToRecover = 8
     public static let recoverHoldSeconds = 5.0
-    /// Idle gap (`15 s` = `3 × recoverHoldSeconds`) between dissolved regions after which a
-    /// non-base-`Apple7` GPU (`floorTier == 0`) decays one remembered effort tier per interval.
+    /// Idle gap (`15 s` = `3 × recoverHoldSeconds`) after which a transient step-up on a
+    /// non-base-`Apple7` GPU (`floorTier == 0`) decays by at most `1` tier on the next formation.
     public static let idleDecaySeconds = 15.0
+    /// Longer idle gap (`60 s`, matching `SharedSessionPool.idleTrimAfter`) required before decaying
+    /// a sustained slow-inter step-up by `1` tier on the next formation.
+    public static let sustainedIdleDecaySeconds = 60.0
     public static let overloadFrameMS = 85.0
     public static let overloadFramesToLatch = 4
 
@@ -75,7 +85,13 @@ public struct GSCAdaptiveEffortPolicy: Sendable, Equatable {
     /// Latched `true` after `overloadFramesToLatch` consecutive substantial Tier-2 frames
     /// `>= overloadFrameMS` with `interWorkMS >= overloadFrameMS`.
     public private(set) var isComputeOverloaded = false
+    /// True once `slowFramesToStepUp` consecutive substantial inter frames confirm a sustained GPU
+    /// bottleneck (decaying after `sustainedIdleDecaySeconds` rather than `idleDecaySeconds`).
+    public private(set) var isSustainedStepUp = false
 
+    private var immediateStreak = 0
+    private var immediateTier2Streak = 0
+    private var sustainedConfirmStreak = 0
     private var slowStreak = 0
     private var fastStreak = 0
     private var overloadStreak = 0
@@ -167,11 +183,15 @@ public struct GSCAdaptiveEffortPolicy: Sendable, Equatable {
     ) {
         isComputeOverloaded = false
         overloadStreak = 0
+        immediateStreak = 0
+        immediateTier2Streak = 0
+        sustainedConfirmStreak = 0
         slowStreak = 0
         fastStreak = 0
         lastObservedTime = previous.lastObservedTime
         guard previous.tier > 0, previousPixels > 0, newPixels > 0 else {
             tier = floorTier
+            isSustainedStepUp = false
             interWorkMS = 0
             return
         }
@@ -184,17 +204,22 @@ public struct GSCAdaptiveEffortPolicy: Sendable, Equatable {
             seededTier = max(floorTier, 1)
         } else {
             tier = floorTier
+            isSustainedStepUp = false
             interWorkMS = 0
             return
         }
+        let decayInterval = previous.isSustainedStepUp ? Self.sustainedIdleDecaySeconds : Self.idleDecaySeconds
         if !previous.isComputeOverloaded,
            seededTier > floorTier,
            previous.lastObservedTime.isFinite,
-           now - previous.lastObservedTime >= Self.idleDecaySeconds {
-            let decaySteps = max(1, Int((now - previous.lastObservedTime) / Self.idleDecaySeconds))
-            seededTier = max(floorTier, seededTier - decaySteps)
+           now - previous.lastObservedTime >= decayInterval {
+            seededTier = max(floorTier, seededTier - 1)
+            if now.isFinite {
+                lastObservedTime = max(previous.lastObservedTime, now)
+            }
         }
         tier = seededTier
+        isSustainedStepUp = seededTier > floorTier ? previous.isSustainedStepUp : false
         if seededTier > floorTier {
             lastStepUpTime = previous.lastStepUpTime
         }
@@ -248,6 +273,7 @@ public struct GSCAdaptiveEffortPolicy: Sendable, Equatable {
                 overloadStreak += 1
                 if overloadStreak >= Self.overloadFramesToLatch && interWorkMS >= Self.overloadFrameMS {
                     isComputeOverloaded = true
+                    isSustainedStepUp = true
                 }
             } else {
                 overloadStreak = 0
@@ -256,33 +282,52 @@ public struct GSCAdaptiveEffortPolicy: Sendable, Equatable {
             overloadStreak = 0
         }
 
-        let projectedFullMS = workMS / clampedShare
+        if tier > floorTier {
+            if workMS >= Self.tier1EnterMS {
+                sustainedConfirmStreak += 1
+                if sustainedConfirmStreak >= Self.slowFramesToStepUp {
+                    isSustainedStepUp = true
+                }
+            } else {
+                sustainedConfirmStreak = 0
+            }
+        } else {
+            sustainedConfirmStreak = 0
+        }
+
+        let projectedFullMS = workMS / max(Self.recoveryProjectionMinShare, clampedShare)
         let canRecover = allowRecovery
             && !isComputeOverloaded
             && (now - lastStepUpTime >= Self.recoverHoldSeconds)
 
+        let neededImmediate = floorTier == 0 ? Self.immediateFramesToStepUp : 1
+
         switch tier {
         case 0:
-            if workMS >= Self.tier2ImmediateMS {
-                stepUp(to: 2, now: now)
-            } else if workMS >= Self.tier1ImmediateMS {
-                stepUp(to: 1, now: now)
-            } else if interWorkMS >= Self.tier1EnterMS {
+            immediateTier2Streak = workMS >= Self.tier2ImmediateMS ? immediateTier2Streak + 1 : 0
+            immediateStreak = workMS >= Self.tier1ImmediateMS ? immediateStreak + 1 : 0
+            if workMS >= Self.tier2SingleFrameMS || immediateTier2Streak >= neededImmediate {
+                stepUp(to: 2, sustained: false, now: now)
+            } else if workMS >= Self.tier1SingleFrameMS || immediateStreak >= neededImmediate {
+                stepUp(to: 1, sustained: false, now: now)
+            } else if workMS >= Self.tier1EnterMS && interWorkMS >= Self.tier1EnterMS {
                 slowStreak += 1
                 if slowStreak >= Self.slowFramesToStepUp {
-                    stepUp(to: 1, now: now)
+                    stepUp(to: 1, sustained: true, now: now)
                 }
             } else {
                 slowStreak = 0
             }
         case 1:
-            if workMS >= Self.tier2ImmediateMS {
-                stepUp(to: 2, now: now)
-            } else if interWorkMS >= Self.tier2EnterMS {
+            immediateTier2Streak = workMS >= Self.tier2ImmediateMS ? immediateTier2Streak + 1 : 0
+            immediateStreak = 0
+            if workMS >= Self.tier2SingleFrameMS || immediateTier2Streak >= neededImmediate {
+                stepUp(to: 2, sustained: isSustainedStepUp, now: now)
+            } else if workMS >= Self.tier2EnterMS && interWorkMS >= Self.tier2EnterMS {
                 slowStreak += 1
                 fastStreak = 0
                 if slowStreak >= Self.slowFramesToStepUp {
-                    stepUp(to: 2, now: now)
+                    stepUp(to: 2, sustained: true, now: now)
                 }
             } else {
                 slowStreak = 0
@@ -292,6 +337,7 @@ public struct GSCAdaptiveEffortPolicy: Sendable, Equatable {
                     fastStreak += 1
                     if fastStreak >= Self.fastFramesToRecover {
                         tier = max(floorTier, 0)
+                        if tier == floorTier { isSustainedStepUp = false }
                         fastStreak = 0
                     }
                 } else {
@@ -299,6 +345,8 @@ public struct GSCAdaptiveEffortPolicy: Sendable, Equatable {
                 }
             }
         default:
+            immediateStreak = 0
+            immediateTier2Streak = 0
             slowStreak = 0
             if canRecover && tier > floorTier
                 && interWorkMS <= Self.tier2RecoverMS
@@ -306,6 +354,7 @@ public struct GSCAdaptiveEffortPolicy: Sendable, Equatable {
                 fastStreak += 1
                 if fastStreak >= Self.fastFramesToRecover {
                     tier = max(floorTier, 1)
+                    if tier == floorTier { isSustainedStepUp = false }
                     fastStreak = 0
                     lastStepUpTime = now
                 }
@@ -315,12 +364,18 @@ public struct GSCAdaptiveEffortPolicy: Sendable, Equatable {
         }
     }
 
-    private mutating func stepUp(to next: Int, now: Double) {
+    private mutating func stepUp(to next: Int, sustained: Bool = false, now: Double) {
         let clamped = min(2, max(floorTier, next))
         if clamped != tier {
             interWorkMS = 0
         }
         tier = clamped
+        if sustained && clamped > floorTier {
+            isSustainedStepUp = true
+        }
+        immediateStreak = 0
+        immediateTier2Streak = 0
+        sustainedConfirmStreak = 0
         slowStreak = 0
         fastStreak = 0
         overloadStreak = 0

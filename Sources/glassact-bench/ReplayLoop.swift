@@ -635,7 +635,7 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
     // Time to exact: once the screen stops changing for `stillGapUS`, how
     // long until the viewer shows the host's frame exactly (canvas
     // byte-identical, no video over it), plus user-visible perceptual (`<= JND`
-    // score 48) and visible RGB-exact (`overlay + canvas`) milestones on 8-bit
+    // score 24) and visible RGB-exact (`overlay + canvas`) milestones on 8-bit
     // video sessions. Checked every 50 ms of virtual time inside each still
     // period.
     let stillGapUS: UInt64 = 500_000

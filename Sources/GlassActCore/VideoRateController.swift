@@ -280,11 +280,12 @@ public struct VideoRateController: Sendable {
         } else if rate > 0 {
             // App-limited: the link carried everything offered. A lower
             // bound — raise to it, and probe past it while the path is clean
-            // and actually in use (an idle screen proves nothing). Never the
+            // and actually in use (an idle screen proves nothing; 25 % of `rate`
+            // admits encoders aiming at 40 % of `cap` = 34 % of `rate`). Never the
             // first estimate: until a backlogged window measures the link,
             // there is nothing to gate against (a link that never backlogs
             // is never throttled).
-            let used = sample * 2 >= rate
+            let used = sample * 4 >= rate
             rate = max(rate, sample)
             lastSentRate = sample
             if used, queue < lowUS {
@@ -294,11 +295,13 @@ public struct VideoRateController: Sendable {
         }
         if rate == 0 {
             lastSentRate = sample
-            // Startup ramp: a clean path carrying at least half the cap.
+            // Startup ramp: a clean path carrying at least a quarter of the cap
+            // (so `GSC4` / `HybridAV1` aiming at 40 % of `cap` ramp cleanly out of
+            // 3 Mbit/s while static/caret screens stay at 3 Mbit/s).
             // Growth also needs a clean RAW reading: it must stop the window
             // a queue starts to show, before any filter agrees.
             if let cap = startupCap, !backlogged, (networkQueueUS ?? 0) < Self.queueLowUS,
-               queue < Self.queueLowUS, sample * 8 * 2 >= cap {
+               queue < Self.queueLowUS, sample * 8 * 4 >= cap {
                 let next = Int(Double(cap) * Self.startupProbeFactor)
                 startupCap = next >= maxRateBytesPerSecond * 8 ? nil : next
             }
