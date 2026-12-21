@@ -7,23 +7,23 @@
 /// Stored inline in `HostEngine` and confined to its encode queue.
 struct TileLedger {
     /// Post-dissolve perceptual priority buckets (`4 -> 3 -> 2 -> 1 -> 0`, §4.6, §4.9):
-    /// - Tier 1 (`>= priorityTier1Mild`, `score > 48`): visible distortion or unknown canvas/overlay;
-    ///   drains first at full `owedCap`.
-    /// - Tier 2 (`<= priorityTransparent`, `score <= 48`): perceptually transparent (`1`) or already
-    ///   RGB pixel-exact on the Viewer's `GSC4` overlay (`0`); drains after Tier 1 for `INV-8` sync.
+    /// - Tier 1 (`>= priorityTier1Mild`, `score > 24`): visible distortion (including `4:2:0` colored-text
+    ///   chroma fringe and mild UI ringing) or unknown canvas/overlay; drains first at full `owedCap`.
+    /// - Tier 2 (`<= priorityTransparent`, `score <= 24`): perceptually transparent HVS-masked texture grain (`1`)
+    ///   or already RGB pixel-exact on the Viewer's `GSC4` overlay (`0`); drains after Tier 1 for `INV-8` sync.
     static let priorityOverlayExact: UInt8 = 0
     static let priorityTransparent: UInt8 = 1
     static let priorityTier1Mild: UInt8 = 2
     static let priorityTier1Mid: UInt8 = 3
     static let priorityDefault: UInt8 = 4
-    static let perceptualJNDScore: UInt16 = 48
+    static let perceptualJNDScore: UInt16 = 24
 
     @inline(__always)
     static func repaintPriority(forPerceptualScore score: UInt16) -> UInt8 {
         if score == 0 { return priorityOverlayExact }
         if score <= perceptualJNDScore { return priorityTransparent }
-        if score <= 64 { return priorityTier1Mild }
-        if score <= 112 { return priorityTier1Mid }
+        if score <= 48 { return priorityTier1Mild }
+        if score <= 96 { return priorityTier1Mid }
         return priorityDefault
     }
 

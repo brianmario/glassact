@@ -120,6 +120,16 @@ public struct HostEndpoint: Codable, Equatable, Hashable, Sendable {
         NetworkEndpoints.isTailscaleHost(normalizedHost)
     }
 
+    /// True when this endpoint is a Tailscale CGNAT IPv4 literal (`100.64.0.0/10`).
+    public var isTailscaleIPv4: Bool {
+        NetworkEndpoints.isTailscaleIPv4Host(normalizedHost)
+    }
+
+    /// True when this endpoint is a Tailscale IPv6 ULA literal (`fd7a:115c:a1e0::/48`).
+    public var isTailscaleIPv6: Bool {
+        NetworkEndpoints.isTailscaleIPv6Host(normalizedHost)
+    }
+
     /// True when this endpoint is a `.local` Bonjour hostname or non-Tailscale unicast LAN IP literal.
     public var isDirectLAN: Bool {
         NetworkEndpoints.isDirectLANHost(normalizedHost)
@@ -665,6 +675,8 @@ public struct SavedHostsLedger: Equatable, Sendable {
             }
             let verifiedTailnet = tailnetReachable[saved.id]
 
+            let preferredTailscale = saved.knownAddresses.first(where: { $0.isTailscale && !$0.isTailscaleIPv6 })
+                ?? saved.knownAddresses.first(where: \.isTailscale)
             let effective: HostEndpoint
             if let nb = matchedNearby {
                 effective = HostEndpoint(host: nb.host, port: nb.port)
@@ -672,12 +684,16 @@ public struct SavedHostsLedger: Equatable, Sendable {
                 effective = verifiedTailnet
             } else if nearbyAccess == .allowed,
                       hasLocalTailscale,
-                      let tsAddr = saved.knownAddresses.first(where: \.isTailscale) {
+                      let tsAddr = preferredTailscale {
                 effective = tsAddr
             } else if saved.preferredAddress.isLocalBonjour,
                       nearbyAccess == .allowed,
-                      let offLan = saved.knownAddresses.first(where: { !$0.isLocalBonjour }) {
+                      let offLan = saved.knownAddresses.first(where: { !$0.isLocalBonjour && !$0.isTailscaleIPv6 })
+                        ?? saved.knownAddresses.first(where: { !$0.isLocalBonjour }) {
                 effective = offLan
+            } else if saved.preferredAddress.isTailscaleIPv6,
+                      let tsV4 = saved.knownAddresses.first(where: { $0.isTailscale && !$0.isTailscaleIPv6 }) {
+                effective = tsV4
             } else {
                 effective = saved.preferredAddress
             }

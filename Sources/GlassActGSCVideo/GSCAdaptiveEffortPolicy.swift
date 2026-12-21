@@ -21,7 +21,8 @@ import GlassActGSCC
 /// - **Tier 2 (`fastest`):** preserves `< 8 %` partial UI in full `4:4:4` and adds
 ///   `GGSC_RATE_FLAG_EFFORT_FASTEST` on larger updates/keyframes (integer MV, fast 1-candidate
 ///   quantization, postfilter dering skip); `maxPendingFrames = 1` (zero stale ring-buffer lag);
-///   disables post-motion refine; latches `isComputeOverloaded` after 4 consecutive substantial
+///   keeps one-shot `180 ms` post-motion settle refine enabled (running in full `4:4:4` once motion
+///   pauses and `framesPending == 0`); latches `isComputeOverloaded` after 4 consecutive substantial
 ///   Tier-2 frames `>= 85 ms` with EWMA `>= 85 ms` so `HostEngine` can hitlessly step the live
 ///   region down to `AV1` or hardware `HEVC`.
 ///
@@ -59,6 +60,9 @@ public struct GSCAdaptiveEffortPolicy: Sendable, Equatable {
     public static let slowFramesToStepUp = 3
     public static let fastFramesToRecover = 8
     public static let recoverHoldSeconds = 5.0
+    /// Idle gap (`15 s` = `3 × recoverHoldSeconds`) between dissolved regions after which a
+    /// non-base-`Apple7` GPU (`floorTier == 0`) decays one remembered effort tier per interval.
+    public static let idleDecaySeconds = 15.0
     public static let overloadFrameMS = 85.0
     public static let overloadFramesToLatch = 4
 
@@ -76,6 +80,7 @@ public struct GSCAdaptiveEffortPolicy: Sendable, Equatable {
     private var fastStreak = 0
     private var overloadStreak = 0
     private var lastStepUpTime = -Double.infinity
+    private var lastObservedTime = -Double.infinity
 
     public init(isBaseApple7: Bool = false, pixels: Int = 0) {
         let floor = Self.floorTier(isBaseApple7: isBaseApple7, pixels: pixels)
@@ -97,7 +102,8 @@ public struct GSCAdaptiveEffortPolicy: Sendable, Equatable {
     }
 
     public static func allowsPostMotionRefine(forTier tier: Int) -> Bool {
-        tier < 2
+        _ = tier
+        return true
     }
 
     public static func rateFlags(
@@ -109,7 +115,7 @@ public struct GSCAdaptiveEffortPolicy: Sendable, Equatable {
     ) -> UInt32 {
         guard tier >= 1 else { return 0 }
         if !isKey {
-            if isRefinePass && tier < 2 {
+            if isRefinePass {
                 return 0
             }
             if hasChangedMap && changedShare < smallPartial444MaxShare {
@@ -128,7 +134,7 @@ public struct GSCAdaptiveEffortPolicy: Sendable, Equatable {
         Self.maxPendingFrames(forTier: tier)
     }
 
-    /// Post-motion non-sync settle refine (`k_enc_wake_refine_sbs`) runs only in Tiers `0` and `1`.
+    /// Post-motion non-sync settle refine (`k_enc_wake_refine_sbs`) runs across all tiers once still.
     public var allowsPostMotionRefine: Bool {
         Self.allowsPostMotionRefine(forTier: tier)
     }
@@ -150,7 +156,9 @@ public struct GSCAdaptiveEffortPolicy: Sendable, Equatable {
     }
 
     /// Seeds a newly formed region's policy from the previous region on `SharedSessionPool`,
-    /// scaling down one tier on major resolution drops while never going below `floorTier`.
+    /// preserving `lastStepUpTime` (so short `< 5 s` regions do not reset the recovery hold)
+    /// and decaying stale transient step-ups on `floorTier == 0` GPUs after `idleDecaySeconds`,
+    /// while never going below `floorTier`.
     public mutating func seed(
         from previous: GSCAdaptiveEffortPolicy,
         previousPixels: Int,
@@ -161,21 +169,39 @@ public struct GSCAdaptiveEffortPolicy: Sendable, Equatable {
         overloadStreak = 0
         slowStreak = 0
         fastStreak = 0
+        lastObservedTime = previous.lastObservedTime
         guard previous.tier > 0, previousPixels > 0, newPixels > 0 else {
             tier = floorTier
             interWorkMS = 0
             return
         }
+        var seededTier: Int
+        var carryMetrics = false
         if newPixels * 4 >= previousPixels * 3 {
-            tier = max(floorTier, previous.tier)
-            interWorkMS = previous.interWorkMS
-            lastStepUpTime = now
+            seededTier = max(floorTier, previous.tier)
+            carryMetrics = true
         } else if previous.tier >= 2 && newPixels * 5 >= previousPixels {
-            tier = max(floorTier, 1)
-            interWorkMS = 0
-            lastStepUpTime = now
+            seededTier = max(floorTier, 1)
         } else {
             tier = floorTier
+            interWorkMS = 0
+            return
+        }
+        if !previous.isComputeOverloaded,
+           seededTier > floorTier,
+           previous.lastObservedTime.isFinite,
+           now - previous.lastObservedTime >= Self.idleDecaySeconds {
+            let decaySteps = max(1, Int((now - previous.lastObservedTime) / Self.idleDecaySeconds))
+            seededTier = max(floorTier, seededTier - decaySteps)
+        }
+        tier = seededTier
+        if seededTier > floorTier {
+            lastStepUpTime = previous.lastStepUpTime
+        }
+        if carryMetrics && seededTier == previous.tier {
+            interWorkMS = previous.interWorkMS
+            fastStreak = previous.fastStreak
+        } else {
             interWorkMS = 0
         }
     }
@@ -183,6 +209,9 @@ public struct GSCAdaptiveEffortPolicy: Sendable, Equatable {
     /// Observes a keyframe's encode duration (`ms`) and `64×64` superblock count.
     public mutating func observeKey(milliseconds keyMS: Double, superblocks64: Int, now: Double) {
         guard keyMS > 0, superblocks64 > 0 else { return }
+        if now.isFinite {
+            lastObservedTime = max(lastObservedTime, now)
+        }
         let msPerSB = keyMS / Double(superblocks64)
         let target: Int
         if keyMS >= Self.keyTier2MS && msPerSB >= Self.keyTier2MSPerSB64 {
@@ -207,6 +236,9 @@ public struct GSCAdaptiveEffortPolicy: Sendable, Equatable {
         now: Double
     ) {
         guard workMS > 0, codedShare >= Self.substantialMinShare else { return }
+        if now.isFinite {
+            lastObservedTime = max(lastObservedTime, now)
+        }
         let clampedShare = min(1.0, codedShare)
         let activeEncodedTier = encodedAtTier ?? tier
         interWorkMS = interWorkMS == 0 ? workMS : interWorkMS * 0.65 + workMS * 0.35

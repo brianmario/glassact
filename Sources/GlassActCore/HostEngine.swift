@@ -2341,6 +2341,19 @@ public final class HostEngine: @unchecked Sendable {
         governor.adapt(nowUS: nowUS,
                        ceiling: transport.pacesDatagrams ? pace.rate : SendGovernor.maxAutoRate,
                        concurrentBytesPerSecond: concurrentVideoBytesPerSecond(nowUS: nowUS))
+        if crispLANMotionGating,
+           isLowRTTLANPath,
+           !regionActive,
+           videoRecoveryRung == 0,
+           !isVideoRecentlyLinkPressured(nowUS: nowUS) {
+            let recentCap = linkEstimate.recentCapacityBytesPerSecond(nowUS: nowUS)
+            if recentCap == 0 || recentCap >= CrispMotionGate.minLinkBytesPerSecond {
+                governor.rearmUncongestedLANSlowStartIfNeeded(
+                    minCrispBytesPerSecond: CrispMotionGate.minLinkBytesPerSecond,
+                    nowUS: nowUS
+                )
+            }
+        }
         governor.refill(nowUS: nowUS, limit: rateLimit)
         stats.governorRate = governor.rate(rateLimit)
         stats.governorQueueCuts = governor.queueCuts

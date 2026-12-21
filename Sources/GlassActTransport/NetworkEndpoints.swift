@@ -87,6 +87,27 @@ public enum NetworkEndpoints {
 
     // MARK: - Pure Address Classification
 
+    /// True if `rawHost` is a Tailscale CGNAT IPv4 literal (`100.64.0.0/10`).
+    public static func isTailscaleIPv4Host(_ rawHost: String) -> Bool {
+        let host = stripBracketsAndZone(rawHost).lowercased()
+        guard !host.isEmpty else { return false }
+        var trimmed = host
+        while trimmed.hasSuffix(".") { trimmed.removeLast() }
+        guard let v4 = parseIPv4HostOrder(trimmed) else { return false }
+        return (v4 & 0xFFC0_0000) == 0x6440_0000
+    }
+
+    /// True if `rawHost` is a Tailscale IPv6 ULA literal (`fd7a:115c:a1e0::/48`).
+    public static func isTailscaleIPv6Host(_ rawHost: String) -> Bool {
+        let host = stripBracketsAndZone(rawHost).lowercased()
+        guard !host.isEmpty else { return false }
+        var trimmed = host
+        while trimmed.hasSuffix(".") { trimmed.removeLast() }
+        guard let v6 = parseIPv6Bytes(trimmed) else { return false }
+        return v6.0 == 0xfd && v6.1 == 0x7a && v6.2 == 0x11
+            && v6.3 == 0x5c && v6.4 == 0xa1 && v6.5 == 0xe0
+    }
+
     /// True if `rawHost` is a Tailscale IPv4 (`100.64.0.0/10`), Tailscale IPv6 ULA
     /// (`fd7a:115c:a1e0::/48`), or Tailscale MagicDNS name (`*.ts.net`).
     public static func isTailscaleHost(_ rawHost: String) -> Bool {
@@ -95,16 +116,7 @@ public enum NetworkEndpoints {
         var trimmed = host
         while trimmed.hasSuffix(".") { trimmed.removeLast() }
         if trimmed.hasSuffix(".ts.net") { return true }
-        if let v4 = parseIPv4HostOrder(trimmed) {
-            // 100.64.0.0/10 -> top 10 bits 0110_0100_01 == 0x6440_0000 masked with 0xFFC0_0000
-            return (v4 & 0xFFC0_0000) == 0x6440_0000
-        }
-        if let v6 = parseIPv6Bytes(trimmed) {
-            // fd7a:115c:a1e0::/48
-            return v6.0 == 0xfd && v6.1 == 0x7a && v6.2 == 0x11
-                && v6.3 == 0x5c && v6.4 == 0xa1 && v6.5 == 0xe0
-        }
-        return false
+        return isTailscaleIPv4Host(trimmed) || isTailscaleIPv6Host(trimmed)
     }
 
     /// True if `rawHost` is a `.local` Bonjour hostname or a non-Tailscale, non-loopback,

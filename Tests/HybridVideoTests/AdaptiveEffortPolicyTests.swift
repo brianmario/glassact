@@ -142,6 +142,29 @@ import Testing
         var tiny = AdaptiveEffortPolicy()
         tiny.seed(from: slow, previousPixels: 3682 * 2380, newPixels: 640 * 480, now: 5.0)
         #expect(tiny.tier == 0)
+
+        // Short < 5 s regions dissolving and re-forming preserve `lastStepUpTime` and `fastStreak`
+        // so 4 + 4 fast frames after 5 s recover Tier 2 -> Tier 1 across dissolves; >= 15 s idle
+        // decays stale transient tiers on `floorTier == 0` GPUs.
+        var keySlow = AdaptiveEffortPolicy()
+        keySlow.observeKey(milliseconds: 400, superblocks: 2204, now: 1.0)
+        #expect(keySlow.tier == 2)
+        var burst2 = AdaptiveEffortPolicy()
+        burst2.seed(from: keySlow, previousPixels: 3682 * 2380, newPixels: 3682 * 2380, now: 3.5)
+        for i in 0..<4 {
+            burst2.observeSubstantialInter(milliseconds: 10, now: 6.2 + Double(i) * 0.05)
+        }
+        #expect(burst2.tier == 2)
+        var burst3 = AdaptiveEffortPolicy()
+        burst3.seed(from: burst2, previousPixels: 3682 * 2380, newPixels: 3682 * 2380, now: 8.0)
+        for i in 0..<4 {
+            burst3.observeSubstantialInter(milliseconds: 10, now: 8.1 + Double(i) * 0.05)
+        }
+        #expect(burst3.tier == 1)
+
+        var idleDecayed = AdaptiveEffortPolicy()
+        idleDecayed.seed(from: slow, previousPixels: 3682 * 2380, newPixels: 3682 * 2380, now: 32.0)
+        #expect(idleDecayed.tier == 0)
     }
 
     @Test func partialWindowNeverTriggersPrematureTierRecovery() {

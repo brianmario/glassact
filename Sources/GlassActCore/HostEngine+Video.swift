@@ -10,6 +10,9 @@ import GlassActWire
 extension HostEngine {
     // MARK: - Video regions
 
+    /// Post-dissolve perceptual JND threshold (`TileLedger.perceptualJNDScore`, §4.6) exposed to `glassact-bench`.
+    package static let perceptualJNDScore: UInt16 = TileLedger.perceptualJNDScore
+
     /// Current link/policy snapshot for `CrispMotionGate`.
     func crispLinkSnapshot(nowUS: UInt64) -> CrispMotionGate.LinkSnapshot {
         let cap: Int?
