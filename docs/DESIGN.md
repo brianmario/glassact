@@ -1491,7 +1491,9 @@ first negotiated codec whose encoder starts; START carries its id.
     and falls back to `SendGovernor`-paced `64×64` tile datagrams (`lossyTiles`
     `0x0C WEBP` on churning rects → exact lossless `VP8L`/`DELTA` settle).
 - **Ultra-thin `< 350 kbit/s` (`~200 kbit/s`) Hybrid AV1 regime (`isUltraThinVideoRegime`):**
-  when `bitrateCap` or `LinkEstimate` sits `≤ 350 kbit/s` (or during Rung 1) on
+  when `bitrateCap` or `LinkEstimate` sits `≤ 350 kbit/s` on a non-LAN path (never
+  from transient rate dips on `< 10 ms` `minRTT` LANs unless Rung 1 is active or the
+  host is explicitly bandwidth-capped `≤ 350 kbit/s`) on
   Glass Act's Hybrid AV1, `VideoRateController.minRateBytesPerSecond` drops from
   `37.5 KB/s` (`300 kbit/s`, kept for HEVC/`GSC4`) to `10 KB/s` (`80 kbit/s`,
   `AV1Rate.minBitrateCap = 64 kbit/s`), `submitSlotFrame` coalesces motion to
@@ -1499,7 +1501,8 @@ first negotiated codec whose encoder starts; START carries its id.
   aims at `75 %` of `vcap` (`~1.2–1.8 KB/frame`), auto-engages ½×½
   `ReducedFrames` on sync frames and heavy churn (`keyLinkUS = 800 ms`, key
   `qindex ≤ 252`, inter `qindex ≤ 192` with `reducedCeilingOffset` suppressed),
-  and quiescence dissolves after `200 ms` quiet once the initial sync flight has
+  and quiescence dissolves after `200 ms` quiet (scaled `3×` to `600 ms` under
+  paging anti-thrash escalation) once the initial sync flight has
   drained.
 - While the viewer has paused content (§4.10) the region idles: nothing is
   encoded and it doesn't dissolve, so resuming continues it.
@@ -1941,18 +1944,23 @@ ACK-bitmap loss:
   into `LinkEstimate` or downgrading quality. The encoder cap is 0.85 × the
   estimate.
 - It backs off when queueing delay is > 60 ms and probes when it is < 30 ms,
-  with CUBIC-style recovery. The delay is the transport's SRTT − min RTT.
+  with CUBIC-style recovery (seeding `pushbackRate` from `startupCap` and
+  entering `recovering` even on an initial `rate == 0` connect-time stall, while
+  ignoring unqueued `< 32 KB` initial-`cwnd` slow-start quanta on real QUIC
+  transports when `networkQueueUS < 30 ms`). The delay is the transport's SRTT − min RTT.
   A cut also needs the latest PING's RTT − the minimum PING RTT (when a
-  PONG came within 2 s) over 60 ms: SRTT stays high for ~20 s after a
-  burst drains and would keep cutting a starved stream. Growth doesn't use
-  the PING: one reading can land between bursts on a link that is filling.
+  PONG came within 2 s of `max(lastEncodeNowUS, latestEngineNowUS)`) over 60 ms:
+  SRTT stays high for ~20 s after a burst drains and would keep cutting a
+  starved stream. Growth doesn't use the PING: one reading can land between
+  bursts on a link that is filling.
 - It starts capped at 3 Mbit/s until the link is measured, then rises ×1.25
   per clean window. The range is 300 kbit/s–20 Mbit/s (`80 kbit/s–20 Mbit/s`
   when running Glass Act Hybrid AV1, §4.6; up to 40 Mbit/s across 2 tandem
   slots or a single 4:4:4 `GSC4` region, updated across formation, in-place
   codec upgrade, recovery, and dissolve). Once a keyframe burst has been
   fully QUIC-ACKed by the Viewer (`videoInFlightBytes == 0`) on a clean path
-  (`networkQueueUS < 30 ms`), `observe` clears leftover phantom negative token
+  (`min(networkQueueUS, freshQueueUS) < 30 ms`), `observe` (and
+  `wouldAllowFrame`) clears leftover phantom negative token
   debt so resumed motion submits immediately instead of waiting out an
   underestimated drain rate. While unmeasured
   (`rate == 0`), `queueLimitBytes` starts at `initialQueueBytes` (64 KB) so a
@@ -1968,11 +1976,14 @@ ACK-bitmap loss:
   explicit `s.atUS <= nowUS` guard so control/timer timestamps leading the last
   capture never underflow the 60 s window). The capacity is the most delivered over the last 60 s in a
   span queued at both ends: only then is the bottleneck busy. Queued means
-  SRTT − min RTT ≥ 30 ms (excluding stale `videoSmoothedQueueUS` EWMA tails on
-  `< 10 ms` `minRTT` LAN paths once `videoBacklogBytes == 0`,
-  `queuedDatagramBytes == 0`, and fresh `videoNetworkQueueUS` /
-  `governor.queueDelayUS` are clean, and excluding active-video regions whose
-  encoders are full or have `videoRate.linkMeasurements == 0`) and the host limited (`hostLimited`: within the
+  SRTT − min RTT ≥ 30 ms (requiring `videoNetworkQueueUS ≥ 30 ms` on `< 10 ms`
+  `minRTT` LAN paths, and once `videoBacklogBytes == 0` and
+  `queuedDatagramBytes == 0` requiring active tile-path delay or
+  `videoNetworkQueueUS ≥ 60 ms` alongside non-full encoders with
+  `videoRate.linkMeasurements > 0`; on `< 10 ms` LANs whose outbound buffers
+  are empty and `videoNetworkQueueUS < 15 ms`, `effectiveVideoLinkCapacity`
+  also withholds stale cached ceilings so `VideoRateController` and
+  post-dissolve repaints can probe out of a transient Wi-Fi scan dip) and the host limited (`hostLimited`: within the
   last second the tile governor deferred for the network — excluding
   CPU/encode-duty-bound, user-capped, or `< 10 ms` empty-queue LAN loss/clamp-hold
   token-bucket self-pacing deferrals — a tick waited on the
@@ -2013,7 +2024,8 @@ capture (`ScalePressure`) after any of:
 - The link-capacity rule counts no app-limited second (the capacity needs
   the host limited, above, and ignores cached thin-link readings while an
   uncongested `< 10 ms` `minRTT` LAN path has zero transport backlog and clean
-  instantaneous queue delay), and the video rule none by construction. No
+  instantaneous queue delay, holding transient video measurements and resetting
+  partial streaks once the `< 10 ms` LAN path stays pressure-free for `≥ 1.5 s`), and the video rule none by construction. No
   rule counts a paused second: while the viewer is paused (§4.10) the rung
   isn't evaluated, and a pause or a resume starts every rule over (#144).
 
@@ -2078,8 +2090,12 @@ host pin is already known or once `SignInClient` has confirmed `.approved`.
   session.
 - It keeps what the session learned of the link too: SRTT and the PING
   readings, the tile governor (§4.9), the datagram pacer, and the link's
-  delivery readings. The re-HELLO's round trip doesn't seed them, because the
-  viewer rebuilds its canvas before it answers. Seeded from it (205 ms on a
+  delivery readings — including across the initial cold-start virtual-display
+  or color-mode rebuild before `sessionOpen` turns true (`seedInitialHandshakeRTT`
+  seeds SRTT and the governor from `min(helloRTT, transportRTT.minUS)` on the
+  first `HELLO_OK` before breaking out to create or switch the display). The
+  re-HELLO's round trip doesn't seed them, because WindowServer switches modes
+  and the viewer rebuilds its canvas before it answers. Seeded from it (205 ms on a
   LAN at ~10 ms), SRTT took ~20 s to decay and the governor restarted at a
   rate set by it (2.0 → 0.2 MB/s), so a resize's repaint took ~10 s (#165).
 - **Virtual display** (mode 4):
@@ -2683,8 +2699,13 @@ All connections:
   (preventing `IPV6_BOUND_IF != sin6_scope_id` `EHOSTUNREACH` failures on `.local`
   mDNS dials), and session sockets auto-unbind if an initial transmit hits a dead
   routed-VLAN interface (`EHOSTUNREACH` / `ENETUNREACH`). When connecting or
-  reconnecting to a pinned multi-address Host,
-  direct-LAN candidates get a `150 ms` head-start ahead of Tailscale probes; across
+  reconnecting to a pinned multi-address Host, same-L2-subnet direct-LAN IPv4
+  literals order ahead of `.local` mDNS names, each probe runs on its own serial
+  `DispatchQueue` (`EndpointProber.liveCancellable`), secondary direct-LAN
+  candidates stagger inside the `150 ms` LAN head-start ahead of Tailscale
+  probes (advancing immediately if an earlier probe fails), and all losing
+  in-flight probes and timers cancel immediately via
+  `SignInClient.sendCancellable` once a winner finishes; across
   `ReconnectPolicy` attempts, fallback dials rotate across all known candidates, and
   `QUICServer.adoptSession` lets the *same* authenticated Viewer certificate
   supersede its own stale established session immediately so walk-out-the-door

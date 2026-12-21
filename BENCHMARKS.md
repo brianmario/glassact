@@ -484,6 +484,31 @@ Newest first. Entries keep the names and numbers of their day: a later
 entry may supersede an earlier one, and the decisions table above says
 which.
 
+### Low-RTT LAN rate-ratchet recovery, cold-start virtual-display SRTT carry-over, `ScalePressure` Wi-Fi-scan reset, and staggered cancellable preflight probes (2026-12-21)
+
+Apple M4 Pro, Release `glassact-bench` (`fix/rc4-lan-ratchet-and-probes` off `4fb0a6f`; serialized
+runs at `uptime` load averages `7.19 → 2.90`; zero wire or capability changes,
+`WireVersion.current = 4` and `GSCC_VERSION = 1` unchanged; `INV-1..INV-10` and `INV-7` `0`
+steady-state heap allocations verified across 1,339 Release tests and AddressSanitizer):
+
+- **1. Static-screen `videoPingQueueUS` clock guard & `freshQueueUS` phantom-debt clear (`HostEngine+Video`, `VideoRateController`):**
+  - Compares `pingRTTAtUS` against `max(lastEncodeNowUS, latestEngineNowUS)` with an explicit `refNowUS >= pingRTTAtUS` guard (`lastEncodeNowUS &- pingRTTAtUS` previously wrapped `UInt64` to `nil` whenever `.pong` arrived after `lastEncodeNowUS` on a static screen or 100 Hz tick), passes `freshQueueUS` into `VideoRateController.wouldAllowFrame`, and clears leftover negative keyframe token debt once `inFlightBytes == 0` and `min(networkQueueUS, freshQueueUS) < 30 ms`.
+- **2. Cold-start virtual-display & color-mode handshake SRTT carry-over (`HostEngine`):**
+  - `seedInitialHandshakeRTT` seeds `srttUS` and `SendGovernor` from `min(helloRTT, transportRTT.minUS)` on `HELLO_OK` #1 *before* breaking out to create a virtual display or switch capture color mode, and `continueSession` carries the link state whenever `previous.sessionOpen || previous.srttUS > 0` so the `150–280 ms` WindowServer mode switch + Viewer canvas allocation on `HELLO_OK` #2 (`geometryFinal`) never inflates LAN `srttUS` into the WAN regime (`live 2900×1578 mode-4 60 Hz GSC4` over loopback/LAN QUIC: `FIRST_PICTURE` in `107 ms`, `0.51–1.32 ms` SRTT vs `~278 ms` unpatched, `g2g p50 = 20.5 ms` / `p95 = 30.2 ms` vs `p95 = 224.1 ms`).
+- **3. `< 10 ms` `minRTT` LAN rate-controller & `LinkEstimate` ratchet prevention (`VideoRateController`, `HostEngine`, `HostEngine+Video`):**
+  - Ignores unqueued `< 32 KB` initial QUIC `cwnd` slow-start quanta (`inFlightBytes != nil`, `networkQueueUS < 30 ms`) before `rate` is measured, seeds `pushbackRate` from `startupCap` and enters CUBIC `recovering` even on an initial `old == 0` connect-time stall, requires live `videoNetworkQueueUS >= 30 ms` (`>= 60 ms` when outbound buffers are empty during active video) in `isPathQueuedForLinkEstimate` on `< 10 ms` LANs, withholds stale cached ceilings via `effectiveVideoLinkCapacity` once outbound buffers are empty and `videoNetworkQueueUS < 15 ms`, and keeps `isUltraThinVideoRegime` off on `< 10 ms` LANs unless Rung 1 is active or bandwidth is explicitly capped `<= 350 kbit/s` (scaling ultra-thin quiet limits under anti-thrash escalation).
+- **4. `< 10 ms` LAN `ScalePressure` partial-streak reset (`HostEngine`, `ScalePressure`):**
+  - Holds transient video backlog measurements on uncongested `< 10 ms` LANs and clears partial `ScalePressure` streaks once the path stays pressure-free (`0` backlog, `< 15 ms` queue) for `>= 1.5 s`, preventing isolated 1–3 s Wi-Fi background scans spaced minutes apart from accumulating to `thinVideoSeconds` (`5`) and falsely halving Retina captures.
+- **5. Same-subnet IPv4 priority, per-probe serial queues, staggered LAN preflight & `SignInClient.sendCancellable` (`TailnetDiscovery`, `SignIn`, `ViewerApp`, `SessionModel`):**
+  - Orders same-L2-subnet direct-LAN IPv4 literals ahead of `.local` Bonjour names, runs each `EndpointProber` exchange on its own serial `DispatchQueue`, staggers secondary LAN candidates inside the `150 ms` LAN head-start (advancing immediately on failure), and cancels all pending timers and losing `SignInClient.sendCancellable` QUIC exchanges as soon as a winner finishes or the user disconnects/redials (`1` probe / `27–31 ms` on a multi-address LAN Host vs `7` concurrent probes / `477 ms` previously).
+
+| 5K `glassact-bench replay --mode loop --golden` (`5120×2880`) | Link & faults | Codec | Video regions / frames (`B`) | Tile `B` (dgram drops) | PSNR / SSIM (min) | End governor / `LinkEstimate` / `vlink` | Perceptual / Exact settle |
+|---|---|---|---:|---:|---:|---|---|
+| **`photos` (`1786116654.scap`, `180 f`)** | `200 Mbit/s` LAN (`1–2 ms`, `50 ms` buf) | `gsc4` | `1` / `172` (`9.98 MB`, `g2g p50 2 / p95 10 ms`) | `9.39 MB` (`0`) | `42.57 dB` / `0.9818` (`0.9466`) | `14.64 MB/s` / `0` / `startup cap none` | `1,800` / `2,832 ms` (**exact**) |
+| **`photos` (`1786116654.scap`, `300 f`)** | `21 Mbit/s` low-RTT Wi-Fi (`2–3 ms`, `250 ms` buf) | `gsc4` | `1` / `273` (`17.30 MB`, `g2g p50 12 ms`) | `9.47 MB` (`0`) | `39.02 dB` / `0.9711` (`0.9107`) | `3.70 MB/s` / `21.92 Mbit/s` / `20.34 Mbit/s` | `2,050` / `5,300 ms` (**exact**) |
+| **`photos` (`1786116654.scap`, `300 f`)** | `30 Mbit/s` WAN (`15–16 ms`, `500 ms` buf, `--fault-dissolve 150`) | `gsc4` | `2` / `363` (`19.86 MB`, `cbf29ce484222325`) | `9.49 MB` (`0`) | `39.44 dB` / `0.9691` (`0.8858`) | `3.27 MB/s` / `29.75 Mbit/s` / `26.67 Mbit/s` | `1,900` / `4,350 ms` (**exact**) |
+| **`typing-cc` (`1786116323.scap`, `266 f`)** | Standard faults (`5 %` drop, `1 %` dup, `10 %` reorder, `20–80 ms`) | tiles + kf | `0` / `0` (`6.56 MB` kf) | `98.4 KB` (`15` fault drops) | — | `2.00 MB/s` (`0` cuts, `held 3`) | `100 ms` (**exact**) |
+
 ### Base-Apple7 login-to-Desktop settle, pre-pack `CrispMotionGate`, cold-start survival, post-dissolve `ackDelayUS` clamp, and `AV1 -> HEVC` overload step-down (2026-12-20)
 
 Apple M4 Pro, Release `glassact-bench` (`fix/m1-login-tile-settle` off `2c8e999`; serialized runs

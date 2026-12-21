@@ -336,4 +336,129 @@ import GlassActTestSupport
         #expect(transports.value.load(ordering: .relaxed) == 1,
                 "concurrent 1-RTT Tailnet/LAN probe must not disturb or replace the live session")
     }
+
+    /// `SignInClient.send` discards `sendCancellable`'s cancellation closure immediately:
+    /// `Exchange.retainSelf` must keep the exchange alive across async DNS resolution and a
+    /// delayed server reply even after the caller's stack frame and autorelease pool unwind.
+    @Test func sendRetainsExchangeAcrossAsyncReplyWhenCallerDiscardsHandle() throws {
+        let (hostID, hostFP) = try QUICLoopbackTests.makeTestIdentity()
+        let (viewerID, viewerFP) = try QUICLoopbackTests.makeTestIdentity()
+        let handlerQueue = DispatchQueue(label: "test.signin.delayed-reply")
+        let server = try QUICServer(
+            port: 0,
+            identity: hostID,
+            queue: DispatchQueue(label: "test.signin.retain-server"),
+            authorizeViewer: { $0 == viewerFP },
+            signIn: { _, _, _, reply in
+                handlerQueue.asyncAfter(deadline: .now() + 0.035) {
+                    reply(SignInResponse(.approved))
+                }
+            }
+        )
+        let listening = DispatchSemaphore(value: 0)
+        server.onReady = { listening.signal() }
+        server.start()
+        defer { server.cancel() }
+        #expect(listening.wait(timeout: .now() + 5) == .success)
+        let port = try #require(server.port)
+
+        let done = DispatchSemaphore(value: 0)
+        let box = Mutex<SignInClient.Outcome?>(nil)
+
+        @inline(never)
+        func fireAndReturn() {
+            autoreleasepool {
+                SignInClient.send(
+                    SignInRequest(op: .query, device: "TransientScope"),
+                    host: "127.0.0.1",
+                    port: port,
+                    pinnedFingerprint: hostFP,
+                    identity: viewerID,
+                    timeout: 5
+                ) { outcome in
+                    box.withLock { $0 = outcome }
+                    done.signal()
+                }
+            }
+        }
+
+        fireAndReturn()
+        #expect(done.wait(timeout: .now() + 6) == .success,
+                "SignInClient.send exchange must not deallocate before async QUIC exchange finishes")
+        let outcome = box.withLock { $0 }
+        #expect(outcome?.response?.status == .approved)
+        #expect(outcome?.hostFingerprint == hostFP)
+        #expect(outcome?.hostKeyMismatch == false)
+        #expect((outcome?.rttUS ?? 0) > 0)
+    }
+
+    /// `SignInClient.sendCancellable` aborts an in-flight QUIC probe against a silent UDP peer
+    /// immediately (without waiting out `timeout` and without falsely flagging `hostKeyMismatch`
+    /// when `pinnedFingerprint` is set), and invoking the cancel closure multiple times is idempotent.
+    @Test func sendCancellableAbortsInFlightExchangeImmediatelyAndIsIdempotent() throws {
+        let fd = Darwin.socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
+        #expect(fd >= 0)
+        defer { _ = Darwin.close(fd) }
+
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = 0
+        addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+        let bindRC = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                Darwin.bind(fd, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        #expect(bindRC == 0)
+
+        var bound = sockaddr_in()
+        var boundLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let nameRC = withUnsafeMutablePointer(to: &bound) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                Darwin.getsockname(fd, sa, &boundLen)
+            }
+        }
+        #expect(nameRC == 0)
+        let blackholePort = UInt16(bigEndian: bound.sin_port)
+        #expect(blackholePort > 0)
+
+        let (viewerID, _) = try QUICLoopbackTests.makeTestIdentity()
+        let syntheticPin = String(repeating: "c", count: 64)
+        let done = DispatchSemaphore(value: 0)
+        let outcomes = Mutex<[SignInClient.Outcome]>([])
+        let started = ContinuousClock.now
+
+        let cancel = SignInClient.sendCancellable(
+            SignInRequest(op: .query, device: "PreflightLoser"),
+            host: "127.0.0.1",
+            port: blackholePort,
+            pinnedFingerprint: syntheticPin,
+            identity: viewerID,
+            timeout: 8.0,
+            padToFullMTU: true
+        ) { outcome in
+            outcomes.withLock { $0.append(outcome) }
+            done.signal()
+        }
+
+        // Give async resolve + UDP dial + QUIC Initial transmit time to enter flight, then cancel twice.
+        Thread.sleep(forTimeInterval: 0.03)
+        cancel()
+        cancel()
+
+        #expect(done.wait(timeout: .now() + 2) == .success)
+        let elapsed = ContinuousClock.now - started
+        #expect(elapsed < .seconds(2),
+                "cancelled probe must finish immediately instead of waiting out 8 s timeout (took \(elapsed))")
+
+        // Give the client queue a brief moment to prove no duplicate completion or timer fires.
+        Thread.sleep(forTimeInterval: 0.03)
+        let recorded = outcomes.withLock { $0 }
+        #expect(recorded.count == 1, "completion must fire once across repeated cancel() calls")
+        #expect(recorded.first?.response == nil)
+        #expect(recorded.first?.error == "cancelled")
+        #expect(recorded.first?.hostKeyMismatch == false,
+                "cancelling an unfinished pinned probe must never report a false hostKeyMismatch")
+    }
 }

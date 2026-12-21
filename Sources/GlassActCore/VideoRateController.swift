@@ -174,8 +174,9 @@ public struct VideoRateController: Sendable {
             let burst = max(effectiveMinQueueBytes, rate * Self.burstUS / 1_000_000)
             tokens = min(burst, tokens + Int((nowUS - tokensAtUS) * UInt64(rate) / 1_000_000))
         }
+        let liveQueueUS = freshQueueUS.map { min(networkQueueUS ?? 0, $0) } ?? (networkQueueUS ?? 0)
         if rate > 0, let inFlight = inFlightBytes, tokens <= 0,
-           (networkQueueUS ?? 0) < effectiveQueueLowUS {
+           liveQueueUS < effectiveQueueLowUS {
             let clampedInFlight = max(0, inFlight)
             tokens = max(tokens, clampedInFlight == 0 ? 1 : -clampedInFlight)
         }
@@ -228,6 +229,15 @@ public struct VideoRateController: Sendable {
         let notOurs = rate > 0 && !backlogged && offeredRing.max()! * 2 < rate
         let highUS = effectiveQueueHighUS
         let lowUS = effectiveQueueLowUS
+        // On a real QUIC transport (`inFlightBytes != nil`), the very first 100 KB+ cold-start
+        // keyframe starts behind QUIC's ~12 KB initial `cwnd`: if 1–2 slow-start RTTs take
+        // >= 250 ms during a Wi-Fi radio wake/scan while `networkQueueUS < queueLowUS` (0 standing
+        // queue), `streamUnsent` stays non-zero with < 32 KB drained purely while waiting on ACKs
+        // to open `cwnd`. Do not lock `rate` onto that initial-`cwnd` quantum as a sub-Mbps link.
+        let unqueuedInitialCwndRamp = rate == 0
+            && inFlightBytes != nil
+            && (networkQueueUS ?? 0) < Self.queueLowUS
+            && drained < 2 * Self.minQueueBytes
         if cutQueue > highUS, rate > 0 || sample > 0, !notOurs {
             guard nowUS &- lastBackoffUS >= Self.backoffHoldUS else {
                 startWindow(nowUS, backlogBytes)
@@ -254,16 +264,18 @@ public struct VideoRateController: Sendable {
             rate = Int(Double(base) * max(Self.minBackoffFactor, Self.backoffFactor - excess * 2))
             if old == 0 { tokens = 0 }
             backoffs += 1
-        } else if backlogged {
+        } else if backlogged && !unqueuedInitialCwndRamp {
             linkMeasurements += 1
             lastLinkDrain = sample
             lastLinkPressureUS = max(nowUS, 1)
             rate = rate == 0 ? sample : (rate * 3 + sample) / 4
             if old == 0 { tokens = 0 }
             // A first measurement (or a drain that halves the rate) taken in
-            // a stall: remember what was being sent before it.
+            // a stall: remember what was being sent (or the active startup cap)
+            // before it so CUBIC recovery can climb back once the stall clears.
             if old == 0 || rate * 2 < old {
-                pushbackRate = max(pushbackRate, Double(max(old, lastSentRate)))
+                let reference = old == 0 ? max(lastSentRate, (startupCap ?? 0) / 8) : max(old, lastSentRate)
+                pushbackRate = max(pushbackRate, Double(reference))
             }
         } else if rate > 0 {
             // App-limited: the link carried everything offered. A lower
@@ -308,7 +320,7 @@ public struct VideoRateController: Sendable {
         // hiccup), left once most of the way back.
         pushbackRate *= Self.pushbackDecayPerWindow
         if rate > 0 && pushbackRate > 0 {
-            if Double(rate) < pushbackRate * Self.recoveryEnter && rate < old { recovering = true }
+            if Double(rate) < pushbackRate * Self.recoveryEnter && (old == 0 || rate < old) { recovering = true }
             if Double(rate) >= pushbackRate * Self.recoveryExit { recovering = false }
         }
         startWindow(nowUS, backlogBytes)
@@ -365,6 +377,7 @@ public struct VideoRateController: Sendable {
         backlogBytes: Int,
         pendingBytes: Int = 0,
         networkQueueUS: UInt64? = nil,
+        freshQueueUS: UInt64? = nil,
         inFlightBytes: Int? = nil
     ) -> Bool {
         if backlogBytes >= queueLimitBytes { return false }
@@ -374,8 +387,9 @@ public struct VideoRateController: Sendable {
             let burst = max(effectiveMinQueueBytes, rate * Self.burstUS / 1_000_000)
             projectedTokens = min(burst, projectedTokens + Int((nowUS - tokensAtUS) * UInt64(rate) / 1_000_000))
         }
+        let liveQueueUS = freshQueueUS.map { min(networkQueueUS ?? 0, $0) } ?? (networkQueueUS ?? 0)
         if let inFlight = inFlightBytes, projectedTokens <= 0,
-           (networkQueueUS ?? 0) < effectiveQueueLowUS {
+           liveQueueUS < effectiveQueueLowUS {
             let clampedInFlight = max(0, inFlight)
             projectedTokens = max(projectedTokens, clampedInFlight == 0 ? 1 : -clampedInFlight)
         }

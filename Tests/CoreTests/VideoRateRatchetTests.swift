@@ -517,4 +517,328 @@ import GlassActTestSupport
         #expect(scaleFired == 0,
                 "2.6 ms LAN with empty transport queues and clean PINGs must never false-downscale (fired \(scaleFired))")
     }
+
+    /// Cold-start Virtual Display (`geoMode = .virtualDisplay`) or color-mode rebuild breaks out of
+    /// `HELLO_OK` #1 before `sessionOpen` turns true. `seedInitialHandshakeRTT` + `continueSession`
+    /// must carry the fast wire handshake RTT (`1.5 ms`) across the rebuild so the `200+ ms`
+    /// WindowServer mode switch + Viewer canvas allocation on `HELLO_OK` #2 (`geometryFinal`)
+    /// never inflates `srttUS` into the WAN regime or throttles `SendGovernor` to `0.2 MB/s`.
+    @Test func coldStartVirtualDisplayRebuildPreservesFastLANHandshakeSRTT() {
+        final class RTTTransport: GlassActTransport, @unchecked Sendable {
+            var maxDatagramSize: Int { 1200 }
+            var videoBacklogBytes = 0
+            var transportRTT: (smoothedUS: UInt64, minUS: UInt64)? = (2_000, 1_500)
+            var onControl: ((Data) -> Void)?
+            var onDatagram: ((Data) -> Void)?
+            var onVideo: ((Data) -> Void)?
+            var onState: ((TransportState) -> Void)?
+            func sendControl(_ data: Data) {}
+            func sendDatagram(_ data: Data) {}
+            func sendVideo(_ data: Data) {}
+        }
+
+        let transport = RTTTransport()
+        let host1 = HostEngine(width: 1920, height: 1080, transport: transport)
+        host1.extraHelloCaps = WireCaps.virtualDisplay
+        var requestedResize: (mode: Int, w: Int, h: Int, scale: Int)?
+        host1.onResizeRequested = { mode, w, h, scale in
+            requestedResize = (mode, w, h, scale)
+        }
+
+        host1.start(nowUS: 10_000)
+        let firstHelloOK = ControlMessage.helloOK(
+            ver: WireVersion.current,
+            caps: WireCaps.virtualDisplay | WireCaps.deliveryReports,
+            geoMode: GeometryMode.virtualDisplay,
+            geoWidth: 1450,
+            geoHeight: 789,
+            geoScale: 2
+        ).encoded()
+        host1.handleControl(Data(firstHelloOK), nowUS: 12_200)
+
+        #expect(!host1.sessionOpen, "first HELLO_OK holds pixel data until virtual display is ready")
+        #expect(requestedResize?.mode == Int(GeometryMode.virtualDisplay))
+        #expect(host1.srttUS == 1_500, "initial handshake must seed SRTT from fast wire RTT (\(host1.srttUS) µs)")
+
+        // Simulate 240 ms virtual-display creation on Host + 210 ms Viewer canvas allocation on HELLO_OK #2.
+        let host2 = HostEngine(width: 2900, height: 1578, transport: transport)
+        host2.extraHelloCaps = WireCaps.virtualDisplay | WireCaps.geometryFinal
+        host2.continueSession(from: host1)
+        host2.start(nowUS: 252_000)
+
+        let secondHelloOK = ControlMessage.helloOK(
+            ver: WireVersion.current,
+            caps: WireCaps.virtualDisplay | WireCaps.deliveryReports,
+            geoMode: GeometryMode.none,
+            geoWidth: 0,
+            geoHeight: 0,
+            geoScale: 0
+        ).encoded()
+        host2.handleControl(Data(secondHelloOK), nowUS: 462_000)
+
+        #expect(host2.state == .running && host2.sessionOpen)
+        #expect(host2.srttUS == 1_500,
+                "210 ms geometryFinal canvas rebuild must not overwrite 1.5 ms LAN SRTT (got \(host2.srttUS) µs)")
+        #expect(host2.governor.autoRate >= 2_000_000,
+                "governor must retain fast LAN start rate across cold virtual-display rebuild (got \(host2.governor.autoRate) B/s)")
+        #expect(host2.postDissolveLinkCeilingBytesPerSecond(nowUS: 462_000) == nil)
+    }
+
+    /// On a static screen (e.g. Lock Screen) or between frames on the 100 Hz timer, `.pong` arrives
+    /// at a timestamp strictly greater than `lastEncodeNowUS`. `videoPingQueueUS` must compare
+    /// against `max(lastEncodeNowUS, latestEngineNowUS)` without `UInt64` underflow, keeping
+    /// `videoNetworkQueueUS` clean and clearing phantom negative token debt when `inFlightBytes == 0`.
+    @Test func videoPingQueueUSStaysValidWhenPongArrivesAfterLastEncodeTick() {
+        final class StaleEWMAProbeTransport: GlassActTransport, @unchecked Sendable {
+            var maxDatagramSize: Int { 1200 }
+            var videoBacklogBytes = 0
+            var queuedDatagramBytes = 0
+            var videoInFlightBytes: Int? = 0
+            // Stale 55 ms QUIC smoothed-RTT tail over a 1.2 ms minRTT LAN.
+            var transportRTT: (smoothedUS: UInt64, minUS: UInt64)? = (56_200, 1_200)
+            var onControl: ((Data) -> Void)?
+            var onDatagram: ((Data) -> Void)?
+            var onVideo: ((Data) -> Void)?
+            var onState: ((TransportState) -> Void)?
+            func sendControl(_ data: Data) {}
+            func sendDatagram(_ data: Data) {}
+            func sendVideo(_ data: Data) {}
+        }
+
+        let transport = StaleEWMAProbeTransport()
+        let host = HostEngine(width: 512, height: 512, transport: transport)
+        host.start(nowUS: 10_000)
+        let helloOK = ControlMessage.helloOK(
+            ver: WireVersion.current,
+            caps: WireCaps.deliveryReports,
+            geoMode: 0, geoWidth: 512, geoHeight: 512, geoScale: 1
+        ).encoded()
+        host.handleControl(Data(helloOK), nowUS: 11_200)
+
+        var frame = TestFrame(width: 512, height: 512)
+        frame.bytes[0] = 0xFF
+        frame.encode(host: host, dirtyRects: [DirtyRect(x: 0, y: 0, width: 64, height: 64)], nowUS: 500_000)
+        #expect(host.lastEncodeNowUS == 500_000)
+
+        // Screen sits static for 1.1 s (`lastEncodeNowUS` stays 500_000) while 1 Hz PING/PONG runs at 1.6 s.
+        let pingT: UInt64 = 1_600_000
+        host.tick(nowUS: pingT)
+        host.handleControl(
+            Data(ControlMessage.pong(nonce: 1, tUS: pingT, recvTUS: pingT + 700).encoded()),
+            nowUS: pingT + 1_400
+        )
+
+        #expect(host.lastEncodeNowUS < host.pingRTTAtUS)
+        #expect(host.videoPingQueueUS == 0,
+                "PONG arriving after lastEncodeNowUS must not underflow videoPingQueueUS to nil (got \(String(describing: host.videoPingQueueUS)))")
+        #expect(host.videoNetworkQueueUS == 0)
+        #expect(!host.isPathQueuedForLinkEstimate(nowUS: pingT + 20_000))
+
+        // Verify `VideoRateController` clears phantom negative token debt via `freshQueueUS` even
+        // while `networkQueueUS` still carries a stale 55 ms smoothed EWMA tail.
+        var rc = VideoRateController()
+        var t: UInt64 = 1_000_000
+        rc.observe(nowUS: t, backlogBytes: 40_000, networkQueueUS: 5_000)
+        for _ in 0..<16 {
+            t += 16_667
+            rc.noteHanded(20_000)
+            rc.observe(nowUS: t, backlogBytes: 40_000, networkQueueUS: 5_000)
+        }
+        #expect(rc.rate > 0)
+        rc.noteHanded(900_000) // deep negative token debt
+        t += 16_667
+        #expect(!rc.wouldAllowFrame(nowUS: t, backlogBytes: 0, networkQueueUS: 55_000, freshQueueUS: nil, inFlightBytes: 0))
+        #expect(rc.wouldAllowFrame(nowUS: t, backlogBytes: 0, networkQueueUS: 55_000, freshQueueUS: 0, inFlightBytes: 0))
+        rc.observe(nowUS: t, backlogBytes: 0, networkQueueUS: 55_000, freshQueueUS: 0, inFlightBytes: 0)
+        #expect(rc.allowsFrame(backlogBytes: 0))
+    }
+
+    /// Regression coverage for the `< 10 ms` LAN rate-controller & link-ceiling ratchet fixes:
+    /// 1. Unqueued `< 32 KB` initial QUIC `cwnd` slow-start quanta (`inFlightBytes != nil`,
+    ///    `networkQueueUS < 30 ms`) do not lock `VideoRateController.rate` onto sub-Mbps drain.
+    /// 2. A genuine connect-time stall (`old == 0`) seeds `pushbackRate` from `startupCap` and
+    ///    enters CUBIC `recovering` so `rate` climbs back promptly once the stall clears.
+    /// 3. On an uncongested `< 10 ms` `minRTT` LAN (`0` backlog, `< 15 ms` live queue),
+    ///    `effectiveVideoLinkCapacity` withholds stale cached `LinkEstimate` ceilings and
+    ///    `isUltraThinVideoRegime` never engages from transient dips unless Rung 1 is active or
+    ///    `rateLimit` is explicitly capped `<= 350 kbps` (where paging escalation scales quiet limits).
+    @Test func unqueuedInitialCwndRampConnectStallRecoveryAndLANLinkCeiling() {
+        // 1. Initial QUIC cwnd slow-start quantum (< 32 KB drained, < 30 ms queue) stays unmeasured.
+        var cwndRC = VideoRateController()
+        cwndRC.noteHanded(110_000)
+        cwndRC.observe(nowUS: 1_000_000, backlogBytes: 110_000, networkQueueUS: 4_000, inFlightBytes: 12_000)
+        cwndRC.observe(nowUS: 1_260_000, backlogBytes: 90_000, networkQueueUS: 4_000, inFlightBytes: 12_000)
+        #expect(cwndRC.rate == 0 && cwndRC.linkMeasurements == 0,
+                "unqueued <32 KB initial-cwnd slow-start drain must not latch sub-Mbps rate (got \(cwndRC.rate))")
+
+        // 2. Genuine connect-time Wi-Fi scan stall (`old == 0`, 20 KB drained in 260 ms = 76.9 KB/s
+        //    with 45 ms queue, < 0.4 × 375 KB/s) seeds `pushbackRate` from `startupCap` (3 Mbps =
+        //    375 KB/s) and enters CUBIC `recovering` (1.15×/window instead of 1.03×/window).
+        var stallRC = VideoRateController()
+        var now: UInt64 = 1_000_000
+        stallRC.noteHanded(80_000)
+        stallRC.observe(nowUS: now, backlogBytes: 80_000, networkQueueUS: 45_000, inFlightBytes: 60_000)
+        now += 260_000
+        stallRC.observe(nowUS: now, backlogBytes: 60_000, networkQueueUS: 45_000, inFlightBytes: 60_000)
+        #expect(stallRC.rate > 0 && stallRC.rate < 100_000, "connect stall measured \(stallRC.rate) B/s")
+        #expect(stallRC.recovering, "initial connect stall below 0.4 × startupCap must enter CUBIC recovery")
+
+        // Scan clears: 2.5 s of app-filling frames on a clean 2 ms path climbs >3.6× back past
+        // 280 KB/s (2.24 Mbps), whereas linear 1.03× probing without CUBIC would sit near ~103 KB/s.
+        for _ in 0..<150 {
+            now += 16_667
+            stallRC.observe(nowUS: now, backlogBytes: 0, networkQueueUS: 2_000, inFlightBytes: 0)
+            if stallRC.allowsFrame(backlogBytes: 0) {
+                let cap = stallRC.bitrateCap ?? 3_000_000
+                stallRC.noteHanded(max(2_000, cap / 8 / 60))
+            }
+        }
+        #expect(stallRC.rate >= 280_000,
+                "CUBIC recovery from connect stall must climb back >= 280 KB/s in 2.5 s (got \(stallRC.rate) B/s)")
+
+        // 3. Stale cached LinkEstimate & ultra-thin regime guard on < 10 ms minRTT LAN.
+        final class FastLANTransport: GlassActTransport, @unchecked Sendable {
+            var maxDatagramSize: Int { 1200 }
+            var videoBacklogBytes = 0
+            var queuedDatagramBytes = 0
+            var transportRTT: (smoothedUS: UInt64, minUS: UInt64)? = (3_000, 1_500)
+            var onControl: ((Data) -> Void)?
+            var onDatagram: ((Data) -> Void)?
+            var onVideo: ((Data) -> Void)?
+            var onState: ((TransportState) -> Void)?
+            func sendControl(_ data: Data) {}
+            func sendDatagram(_ data: Data) {}
+            func sendVideo(_ data: Data) {}
+        }
+
+        let lanTransport = FastLANTransport()
+        let host = HostEngine(width: 512, height: 512, transport: lanTransport)
+        host.start(nowUS: 10_000)
+        host.handleControl(
+            Data(ControlMessage.helloOK(ver: WireVersion.current, caps: WireCaps.deliveryReports,
+                                        geoMode: 0, geoWidth: 512, geoHeight: 512, geoScale: 1).encoded()),
+            nowUS: 11_500
+        )
+        #expect(host.isLowRTTLANPath)
+
+        // Inject a stale 300 kbps (37,500 B/s) queued capacity sample from a past transient spike.
+        var rxBytes: UInt64 = 0
+        var t: UInt64 = 100_000
+        for _ in 0..<8 {
+            t += 250_000
+            rxBytes += 37_500 / 4
+            host.lastEncodeNowUS = t
+            host.linkEstimate.noteReceived(bytes: rxBytes, viewerTUS: t, nowUS: t, queued: true)
+        }
+        #expect(host.linkCapacityBytesPerSecond > 0 && host.linkCapacityBytesPerSecond * 8 <= 350_000)
+
+        // With empty outbound buffers and 1.5 ms queue (`< 15 ms`), `effectiveVideoLinkCapacity`
+        // withholds the stale 300 kbps ceiling and `isUltraThinVideoRegime` stays false on LAN!
+        #expect(host.effectiveVideoLinkCapacity(nowUS: t) == 0)
+        #expect(!host.isUltraThinVideoRegime)
+
+        // When backlog/queue re-appear (>= 15 ms queue), `effectiveVideoLinkCapacity` re-engages immediately.
+        lanTransport.transportRTT = (22_000, 1_500) // 20.5 ms queue >= 15 ms
+        #expect(host.effectiveVideoLinkCapacity(nowUS: t) == host.linkCapacityBytesPerSecond)
+        lanTransport.transportRTT = (3_000, 1_500)
+
+        // Explicit user cap <= 350 kbps (or Rung 1) still enters ultra-thin regime and scales quiet limits.
+        host.rateLimit = .capped(bytesPerSecond: 250_000 / 8)
+        #expect(host.isUltraThinVideoRegime)
+        let baseQuietTicks = host.effectiveRegionQuietTicksLimit(nowUS: t)
+        let baseQuietUS = host.effectiveRegionQuietUSLimit(nowUS: t)
+        host.regionQuietLimit = HostEngine.videoQuietTicksLimit * 3
+        #expect(host.effectiveRegionQuietTicksLimit(nowUS: t) == baseQuietTicks * 3)
+        #expect(host.effectiveRegionQuietUSLimit(nowUS: t) == baseQuietUS * 3)
+    }
+
+    /// Isolated 1–2 s Wi-Fi background scans spaced apart on a `< 10 ms` `minRTT` Retina LAN
+    /// must have their partial `ScalePressure` streaks cleared once the LAN returns uncongested
+    /// (`0` backlog, `< 15 ms` queue, `>= 1.5 s` pressure-free) so they never accumulate to
+    /// `thinVideoSeconds` (5) and falsely halve the Retina capture, whereas a sustained thin
+    /// bottleneck with standing backlog still fires auto-scale.
+    @Test func isolatedWiFiScansOnLowRTTLANDoNotAccumulateScalePressureStreaks() {
+        final class ScanSimTransport: GlassActTransport, @unchecked Sendable {
+            var maxDatagramSize: Int { 1200 }
+            var videoBacklogBytes = 0
+            var queuedDatagramBytes = 0
+            var transportRTT: (smoothedUS: UInt64, minUS: UInt64)? = (3_000, 1_800)
+            var onControl: ((Data) -> Void)?
+            var onDatagram: ((Data) -> Void)?
+            var onVideo: ((Data) -> Void)?
+            var onState: ((TransportState) -> Void)?
+            func sendControl(_ data: Data) {}
+            func sendDatagram(_ data: Data) {}
+            func sendVideo(_ data: Data) {}
+        }
+
+        let transport = ScanSimTransport()
+        let host = HostEngine(width: 2900, height: 1578, transport: transport)
+        var scaleFired = 0
+        host.onScalePressureConstrained = { scaleFired += 1 }
+
+        var t: UInt64 = 10_000
+        host.start(nowUS: t)
+        host.handleControl(
+            Data(ControlMessage.helloOK(ver: WireVersion.current, caps: WireCaps.deliveryReports,
+                                        geoMode: 0, geoWidth: 2900, geoHeight: 1578, geoScale: 2).encoded()),
+            nowUS: t + 1_800
+        )
+        #expect(host.isLowRTTLANPath)
+
+        // Drive 3 isolated 2-second Wi-Fi scan hiccups (~240 kbps backlogged drain, 2 seconds each ->
+        // 6 total thin seconds across the session, > `thinVideoSeconds == 5`), separated by 3 seconds
+        // of clean uncongested LAN recovery.
+        for scan in 0..<3 {
+            // 2 seconds of congested Wi-Fi scan (`backlog > 0`, `45 ms` queue, `~30 KB/s` drain).
+            transport.videoBacklogBytes = 35_000
+            transport.transportRTT = (46_800, 1_800)
+            for _ in 0..<8 {
+                t += 250_000
+                host.videoRate.noteHanded(7_500)
+                host.videoRate.observe(nowUS: t, backlogBytes: 35_000, networkQueueUS: 45_000)
+                host.tick(nowUS: t)
+                host.handleControl(
+                    Data(ControlMessage.pong(nonce: UInt64(scan * 100 + 1), tUS: t, recvTUS: t + 23_000).encoded()),
+                    nowUS: t + 46_800
+                )
+            }
+            #expect(scaleFired == 0, "2 s scan #\(scan + 1) alone must not fire ScalePressure")
+
+            // 3 seconds of uncongested LAN (`0` backlog, `1.2 ms` queue, > 1.5 s pressure-free).
+            transport.videoBacklogBytes = 0
+            transport.transportRTT = (3_000, 1_800)
+            for step in 0..<12 {
+                t += 250_000
+                host.videoRate.noteHanded(120_000)
+                host.videoRate.observe(nowUS: t, backlogBytes: 0, networkQueueUS: 1_200)
+                host.tick(nowUS: t)
+                if step % 4 == 0 {
+                    host.handleControl(
+                        Data(ControlMessage.pong(nonce: UInt64(scan * 100 + 10 + step), tUS: t, recvTUS: t + 900).encoded()),
+                        nowUS: t + 1_800
+                    )
+                }
+            }
+        }
+        #expect(scaleFired == 0,
+                "isolated 2 s Wi-Fi scans separated by clean LAN intervals must never accumulate to downscale (fired \(scaleFired))")
+
+        // Contrast: a sustained 6-second thin bottleneck (`backlog > 0`, `45 ms` queue) DOES fire once.
+        transport.videoBacklogBytes = 35_000
+        transport.transportRTT = (46_800, 1_800)
+        for step in 0..<24 {
+            t += 250_000
+            host.videoRate.noteHanded(7_500)
+            host.videoRate.observe(nowUS: t, backlogBytes: 35_000, networkQueueUS: 45_000)
+            host.tick(nowUS: t)
+            if step % 4 == 0 {
+                host.handleControl(
+                    Data(ControlMessage.pong(nonce: UInt64(900 + step), tUS: t, recvTUS: t + 23_000).encoded()),
+                    nowUS: t + 46_800
+                )
+            }
+        }
+        #expect(scaleFired == 1, "sustained thin bottleneck with standing backlog must still downscale once")
+    }
 }

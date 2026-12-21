@@ -29,13 +29,16 @@ extension HostEngine {
     }
 
     /// True when the video path is operating in the ultra-thin `< 350 kbps` regime
-    /// (`~200 kbps` Wi-Fi / shaper, or active Rung 1 compact recovery).
+    /// (`~200 kbps` Wi-Fi / shaper, or active Rung 1 compact recovery). Never engages
+    /// from transient rate/link dips on `< 10 ms` `minRTT` LAN paths unless Rung 1
+    /// compact recovery is active or bandwidth was explicitly capped `<= 350 kbps`.
     var isUltraThinVideoRegime: Bool {
         if videoRecoveryRung == 1 { return true }
+        if case let .capped(bytes) = rateLimit, bytes * 8 <= Self.ultraThinVideoCapBps { return true }
+        if isLowRTTLANPath { return false }
         if let cap = videoRate.bitrateCap, cap <= Self.ultraThinVideoCapBps { return true }
         let lcap = linkCapacityBytesPerSecond
         if lcap > 0, lcap * 8 <= Self.ultraThinVideoCapBps { return true }
-        if case let .capped(bytes) = rateLimit, bytes * 8 <= Self.ultraThinVideoCapBps { return true }
         return false
     }
 
@@ -129,7 +132,8 @@ extension HostEngine {
 
     func effectiveRegionQuietTicksLimit(nowUS: UInt64) -> Int {
         if isUltraThinVideoRegime {
-            return Self.ultraThinVideoQuietTicks
+            let scale = max(1, regionQuietLimit / Self.videoQuietTicksLimit)
+            return Self.ultraThinVideoQuietTicks * scale
         }
         if regionFromColdStart && crispLANMotionGating && crispGate.isEligible(crispLinkSnapshot(nowUS: nowUS)) {
             return CrispMotionGate.coldStartQuietTicks
@@ -139,7 +143,8 @@ extension HostEngine {
 
     func effectiveRegionQuietUSLimit(nowUS: UInt64) -> UInt64 {
         if isUltraThinVideoRegime {
-            return Self.ultraThinVideoQuietUS
+            let scale = UInt64(max(1, regionQuietLimit / Self.videoQuietTicksLimit))
+            return Self.ultraThinVideoQuietUS &* scale
         }
         if regionFromColdStart && crispLANMotionGating && crispGate.isEligible(crispLinkSnapshot(nowUS: nowUS)) {
             return CrispMotionGate.coldStartQuietUS
@@ -1392,6 +1397,7 @@ extension HostEngine {
             backlogBytes: backlog,
             pendingBytes: pendingVideoBytes,
             networkQueueUS: videoSmoothedQueueUS,
+            freshQueueUS: freshQueueSignal ? videoPingQueueUS : nil,
             inFlightBytes: inFlight
         )
     }
@@ -1419,7 +1425,7 @@ extension HostEngine {
         updateVideoRateFloor()
         if videoRate.observe(nowUS: tickNowUS, backlogBytes: backlog, networkQueueUS: videoSmoothedQueueUS,
                              freshQueueUS: freshQueueSignal ? videoPingQueueUS : nil,
-                             linkCapacity: linkCapacityBytesPerSecond,
+                             linkCapacity: effectiveVideoLinkCapacity(nowUS: tickNowUS),
                              inFlightBytes: inFlight) {
             applyBitrateCaps()
         }
@@ -1566,8 +1572,11 @@ extension HostEngine {
     /// as present for ~20 s after it drained. The PING, once a second, is
     /// fresh — but one reading, which can land between bursts.
     var videoPingQueueUS: UInt64? {
-        guard pingRTTAtUS != 0, lastEncodeNowUS &- pingRTTAtUS < 2_000_000 else { return nil }
-        return pingRTTLatestUS &- pingRTTMinUS
+        let refNowUS = max(lastEncodeNowUS, latestEngineNowUS)
+        guard pingRTTAtUS != 0,
+              refNowUS >= pingRTTAtUS,
+              refNowUS - pingRTTAtUS < 2_000_000 else { return nil }
+        return pingRTTLatestUS > pingRTTMinUS ? (pingRTTLatestUS - pingRTTMinUS) : 0
     }
 
     /// The smaller of the two: is a queue standing now?
@@ -2089,11 +2098,11 @@ extension HostEngine {
     }
 
     func postDissolveLinkCeilingBytesPerSecond(nowUS: UInt64) -> Int? {
-        let linkCap = linkCapacityBytesPerSecond
+        let linkCap = effectiveVideoLinkCapacity(nowUS: nowUS)
         if linkCap > 0 { return linkCap }
         let vlink = videoRate.rate
         let rx = linkEstimate.deliveredBytesPerSecond(nowUS: nowUS)
-        if srttUS > Self.tandemColdStartMaxSrttUS {
+        if !isLowRTTLANPath && srttUS > Self.tandemColdStartMaxSrttUS {
             if vlink > 0 { return max(vlink, rx) }
             let wanInitialFloor = srttUS >= SendGovernor.highRTTUS
                 ? max(SendGovernor.minAutoRate,

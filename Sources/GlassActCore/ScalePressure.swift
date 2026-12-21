@@ -68,6 +68,25 @@ struct ScalePressure {
         thinLinkStreakS = 0
     }
 
+    /// Clears partial streaks and advances sample baselines once a `< 10 ms` LAN path has
+    /// returned to an uncongested state (`0` backlog, `< 15 ms` live queue, no recent link
+    /// pressure), so isolated 1–3 s Wi-Fi scan bursts spaced minutes apart do not accumulate.
+    mutating func resetTransientStreaks(ackSampleUS: UInt64, videoLinkMeasurements: Int) {
+        guard !constrained else { return }
+        severeStreakS = 0
+        thinVideoStreakS = 0
+        thinLinkStreakS = 0
+        prevAckSampleUS = ackSampleUS
+        prevVideoMeasurements = videoLinkMeasurements
+    }
+
+    /// Advances `prevVideoMeasurements` without incrementing `thinVideoStreakS` while a
+    /// `< 10 ms` LAN path's outbound buffers and live queue are already uncongested.
+    mutating func holdTransientVideoMeasurement(videoLinkMeasurements: Int) {
+        guard !constrained else { return }
+        prevVideoMeasurements = videoLinkMeasurements
+    }
+
     /// One second's evidence; true the one time it decides the link is
     /// constrained. `ackSampleUS` changes whenever a new ACK delay was
     /// measured, and `videoLinkMeasurements` whenever a backlogged video

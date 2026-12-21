@@ -364,4 +364,225 @@ struct TailscaleDiscoverySessionTests {
         #expect(!mon.isMonitoring, "monitor must disarm itself once running on direct LAN")
         #expect(mon.activeEndpoint == HostEndpoint(host: "192.168.1.9", port: 4433))
     }
+
+    @Test @MainActor func sameSubnetIPv4OrdersAheadOfBonjourAndFastWinnerLaunchesSingleProbe() async {
+        let saved = SavedHost(
+            name: "Studio",
+            fingerprint: Self.fpStudio,
+            preferredAddress: HostEndpoint(host: "studio.local", port: 4433),
+            knownAddresses: [
+                HostEndpoint(host: "studio.local", port: 4433),
+                HostEndpoint(host: "192.168.1.9", port: 4433),
+                HostEndpoint(host: "192.168.50.9", port: 4433),
+                HostEndpoint(host: "100.88.1.9", port: 4433),
+            ]
+        )
+        let en0 = NetworkEndpoints.PhysicalLANInterface(
+            name: "en0",
+            index: 7,
+            ipv4Addresses: [(
+                address: NetworkEndpoints.parseIPv4HostOrder("192.168.1.20")!,
+                netmask: 0xFFFF_FF00,
+                text: "192.168.1.20"
+            )],
+            hasIPv6: true
+        )
+        let nearby = NearbyHost(name: "Studio", host: "studio.local", port: 4433, isLaptop: false)
+
+        // Even when `requested` is `.local` and live Bonjour (`nearbyHost`) is present, the
+        // same-L2-subnet IPv4 literal (`192.168.1.9` on `en0`) must come first so a fast home LAN
+        // avoids mDNS `getaddrinfo` latency and wins in 1 RTT before secondary probes even start.
+        let cands = HostDialPlan.candidates(
+            requested: HostEndpoint(host: "studio.local", port: 4433),
+            savedHost: saved,
+            nearbyHost: nearby,
+            verifiedTailnet: HostEndpoint(host: "100.88.1.9", port: 4433),
+            physicalInterfaces: [en0],
+            hasLocalTailscale: true
+        )
+        #expect(cands.count >= 4)
+        #expect(cands[0] == HostDialPlan.Candidate(
+            endpoint: HostEndpoint(host: "192.168.1.9", port: 4433),
+            boundInterfaceIndex: 7,
+            isTailscale: false
+        ))
+        #expect(cands[1].endpoint == HostEndpoint(host: "studio.local", port: 4433))
+
+        final class RaceLog: @unchecked Sendable {
+            let lock = NSLock()
+            var launched: [String] = []
+            var cancelled: [String] = []
+        }
+        let log = RaceLog()
+        var outcome: HostDialPlan.SelectOutcome?
+
+        HostDialPlan.selectBestCandidate(
+            candidates: cands,
+            pinnedFingerprint: Self.fpStudio,
+            lanHeadStartSeconds: 0.15,
+            probeTimeoutSeconds: 0.5,
+            cancellableProbe: { ep, pin, _, _, done in
+                log.lock.withLock { log.launched.append(ep.host) }
+                if ep.host == "192.168.1.9" {
+                    DispatchQueue.global().asyncAfter(deadline: .now() + 0.004) {
+                        done(.init(
+                            response: SignInResponse(.approved),
+                            hostFingerprint: pin,
+                            hostKeyMismatch: false,
+                            error: nil,
+                            rttUS: 1_800
+                        ))
+                    }
+                }
+                return {
+                    log.lock.withLock { log.cancelled.append(ep.host) }
+                }
+            },
+            completion: { outcome = $0 }
+        )
+
+        for _ in 0..<40 where outcome == nil {
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(outcome == .selected(cands[0]))
+
+        // Sleep past the 150 ms LAN head-start and stagger intervals to ensure cancelled timers
+        // never launch secondary `.local`, secondary VLAN, or Tailscale probes after the win.
+        try? await Task.sleep(for: .milliseconds(180))
+        let launched = log.lock.withLock { log.launched }
+        #expect(launched == ["192.168.1.9"],
+                "fast primary LAN winner must launch only 1 probe instead of blasting all candidates (launched \(launched))")
+    }
+
+    @Test @MainActor func staggeredLANAdvancesOnFailureAndCancelsInFlightLosersOnWinOrCallerCancel() async {
+        let cands: [HostDialPlan.Candidate] = [
+            .init(endpoint: HostEndpoint(host: "192.168.1.9", port: 4433), boundInterfaceIndex: 7, isTailscale: false),
+            .init(endpoint: HostEndpoint(host: "studio.local", port: 4433), boundInterfaceIndex: 0, isTailscale: false),
+            .init(endpoint: HostEndpoint(host: "192.168.1.44", port: 4433), boundInterfaceIndex: 7, isTailscale: false),
+            .init(endpoint: HostEndpoint(host: "100.88.1.9", port: 4433), boundInterfaceIndex: 0, isTailscale: true),
+        ]
+
+        // Case 1: Candidate 0 fails immediately -> Candidate 1 launches right away (hangs);
+        // Candidate 2 launches on stagger and wins -> Candidate 1's cancel closure fires immediately
+        // and Tailscale never launches.
+        final class Tracker: @unchecked Sendable {
+            let lock = NSLock()
+            var launched: [String] = []
+            var cancelled: [String] = []
+        }
+        let t1 = Tracker()
+        var outcome1: HostDialPlan.SelectOutcome?
+
+        HostDialPlan.selectBestCandidate(
+            candidates: cands,
+            pinnedFingerprint: Self.fpStudio,
+            lanHeadStartSeconds: 0.16,
+            probeTimeoutSeconds: 1.0,
+            cancellableProbe: { ep, pin, _, _, done in
+                t1.lock.withLock { t1.launched.append(ep.host) }
+                switch ep.host {
+                case "192.168.1.9":
+                    DispatchQueue.global().asyncAfter(deadline: .now() + 0.002) {
+                        done(.init(response: nil, hostFingerprint: nil, hostKeyMismatch: false, error: "unreachable"))
+                    }
+                case "studio.local":
+                    // Hang in flight (e.g. slow mDNS) until cancelled by winner.
+                    break
+                case "192.168.1.44":
+                    DispatchQueue.global().asyncAfter(deadline: .now() + 0.005) {
+                        done(.init(
+                            response: SignInResponse(.approved),
+                            hostFingerprint: pin,
+                            hostKeyMismatch: false,
+                            error: nil,
+                            rttUS: 2_100
+                        ))
+                    }
+                default:
+                    break
+                }
+                return {
+                    t1.lock.withLock { t1.cancelled.append(ep.host) }
+                }
+            },
+            completion: { outcome1 = $0 }
+        )
+
+        for _ in 0..<50 where outcome1 == nil {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(outcome1 == .selected(cands[2]))
+        let cancelled1 = t1.lock.withLock { t1.cancelled }
+        let launched1 = t1.lock.withLock { t1.launched }
+        #expect(cancelled1 == ["studio.local"],
+                "in-flight losing mDNS probe must be cancelled immediately on win (cancelled \(cancelled1))")
+        #expect(!launched1.contains("100.88.1.9"),
+                "Tailscale timer must be cancelled once LAN wins (launched \(launched1))")
+
+        // Case 2: All LAN candidates fail immediately -> Tailscale advances right away without
+        // waiting out a long `lanHeadStartSeconds` (0.60 s).
+        let started2 = ContinuousClock.now
+        var outcome2: HostDialPlan.SelectOutcome?
+        HostDialPlan.selectBestCandidate(
+            candidates: [cands[0], cands[2], cands[3]],
+            pinnedFingerprint: Self.fpStudio,
+            lanHeadStartSeconds: 0.60,
+            probeTimeoutSeconds: 1.0,
+            cancellableProbe: { ep, pin, _, _, done in
+                if !ep.isTailscale {
+                    DispatchQueue.global().asyncAfter(deadline: .now() + 0.002) {
+                        done(.init(response: nil, hostFingerprint: nil, hostKeyMismatch: false, error: "enetunreach"))
+                    }
+                } else {
+                    DispatchQueue.global().asyncAfter(deadline: .now() + 0.004) {
+                        done(.init(
+                            response: SignInResponse(.approved),
+                            hostFingerprint: pin,
+                            hostKeyMismatch: false,
+                            error: nil,
+                            rttUS: 21_000
+                        ))
+                    }
+                }
+                return {}
+            },
+            completion: { outcome2 = $0 }
+        )
+        for _ in 0..<50 where outcome2 == nil {
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        let elapsed2 = ContinuousClock.now - started2
+        #expect(outcome2 == .selected(cands[3]))
+        #expect(elapsed2 < .milliseconds(350),
+                "Tailscale probe must launch immediately once all LAN probes fail (took \(elapsed2))")
+
+        // Case 3: Caller invokes returned cancellation closure (e.g. user Disconnect / new dial ticket)
+        // -> cancels active in-flight probes, stops stagger/Tailscale timers, and never fires completion.
+        let t3 = Tracker()
+        var outcome3: HostDialPlan.SelectOutcome?
+        let cancelRace = HostDialPlan.selectBestCandidate(
+            candidates: cands,
+            pinnedFingerprint: Self.fpStudio,
+            lanHeadStartSeconds: 0.08,
+            probeTimeoutSeconds: 1.0,
+            cancellableProbe: { ep, _, _, _, _ in
+                t3.lock.withLock { t3.launched.append(ep.host) }
+                return {
+                    t3.lock.withLock { t3.cancelled.append(ep.host) }
+                }
+            },
+            completion: { outcome3 = $0 }
+        )
+        try? await Task.sleep(for: .milliseconds(5))
+        cancelRace()
+        cancelRace() // idempotent second call
+        try? await Task.sleep(for: .milliseconds(120))
+        let launched3 = t3.lock.withLock { t3.launched }
+        let cancelled3 = t3.lock.withLock { t3.cancelled }
+        #expect(outcome3 == nil, "cancelled preflight must not deliver a stale outcome")
+        #expect(cancelled3 == launched3 && !cancelled3.isEmpty,
+                "every launched probe must be cancelled when caller cancels race (launched=\(launched3), cancelled=\(cancelled3))")
+        #expect(!launched3.contains("100.88.1.9"),
+                "pending Tailscale head-start timer must not fire after caller cancels race")
+    }
 }
