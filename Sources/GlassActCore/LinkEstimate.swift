@@ -88,7 +88,7 @@ struct LinkEstimate {
 
     private func maxRate(nowUS: UInt64, window: UInt64, queuedOnly: Bool) -> Int {
         var best = 0
-        for s in samples where s.atUS != 0 && nowUS &- s.atUS <= window && (s.queued || !queuedOnly) {
+        for s in samples where s.atUS != 0 && s.atUS <= nowUS && nowUS - s.atUS <= window && (s.queued || !queuedOnly) {
             best = max(best, s.rate)
         }
         return best

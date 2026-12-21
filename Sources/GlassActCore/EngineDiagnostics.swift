@@ -34,6 +34,7 @@ extension HostEngine {
         public var allowedVideoCodecs: [String]
         public var activeVideoCodec: String
         public var gsc4UnavailableForCurrentGrid: Bool
+        public var av1UnavailableForCurrentGrid: Bool
         public var tandemEnabled: Bool
         public var tandemActive: Bool
         public var srttUS: UInt64
@@ -119,6 +120,7 @@ extension HostEngine {
             allowedVideoCodecs: allowedVideoCodecs.map(VideoCodec.name),
             activeVideoCodec: videoName,
             gsc4UnavailableForCurrentGrid: gsc4UnavailableForCurrentGrid,
+            av1UnavailableForCurrentGrid: av1UnavailableForCurrentGrid,
             tandemEnabled: tandemEnabled,
             tandemActive: tandemActive,
             srttUS: srttUS,

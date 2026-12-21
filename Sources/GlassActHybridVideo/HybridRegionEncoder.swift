@@ -115,6 +115,8 @@ public final class HybridRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
     /// Runtime-adaptive effort and pipeline depth (`AdaptiveEffortPolicy`; on by default).
     /// Fast Macs stay in Tier 0 (unchanged defaults); slower or loaded GPUs step up automatically.
     public var adaptsEffort = true
+    /// Test hook: overrides `AV1ShaderSource.isBaseApple7GPU` when seeding `AdaptiveEffortPolicy` on `start`.
+    var isBaseApple7OverrideForTesting: Bool?
 
     private let callbackQueue: DispatchQueue
     /// Full range, BT.709 matrix: how VideoToolbox's AV1 decoder (the Viewer's) shows the encoder's
@@ -153,7 +155,7 @@ public final class HybridRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
     // `rateLock`: the controller, and the frames' submit times
     private let rateLock = NSLock()
     private var rate = HybridRateController(bitsPerSecond: 8_000_000)
-    private var submitted: [Double] = []
+    private var submitted: [(time: Double, tier: Int)] = []
     private var configSent = false
     /// Reduced frames (`ReducedFramesPolicy`), under `rateLock`: the policy, fed by the current
     /// stream's frames.
@@ -233,12 +235,13 @@ public final class HybridRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
         applyRate()
         let now = CACurrentMediaTime()
         let remembered = adaptsEffort ? shared.rememberedEffort() : nil
+        let isBaseApple7 = adaptsEffort && (isBaseApple7OverrideForTesting ?? AV1ShaderSource.isBaseApple7GPU)
         rateLock.withLock {
             rate.restart()
             submitted = []
             configSent = false
             reducedPolicy = ReducedFramesPolicy()
-            effortPolicy = AdaptiveEffortPolicy()
+            effortPolicy = AdaptiveEffortPolicy(isBaseApple7: isBaseApple7, pixels: width * height)
             if let remembered {
                 effortPolicy.seed(from: remembered.policy, previousPixels: remembered.pixels,
                                   newPixels: width * height, now: now)
@@ -512,7 +515,8 @@ public final class HybridRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
         changesBroken = false
         let token = token, fixed = fixedQindex
         let effort: AV1HybridEncoder.EffortProfile? = rateLock.withLock {
-            submitted.append(CACurrentMediaTime())
+            let activeTier = adaptsEffort ? effortPolicy.tier : 0
+            submitted.append((time: CACurrentMediaTime(), tier: activeTier))
             return adaptsEffort ? effortPolicy.profile : nil
         }
         let recoveringSync = compactSyncRecovery && forceSync
@@ -617,6 +621,14 @@ public final class HybridRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
     public var adaptiveEffortTier: Int {
         guard adaptsEffort else { return 0 }
         return rateLock.withLock { effortPolicy.tier }
+    }
+
+    /// True once `AdaptiveEffortPolicy` latches sustained Tier-2 compute overload (`>= 85 ms/frame`
+    /// across 4 consecutive substantial frames with EWMA `>= 85 ms`), signaling `HostEngine` to
+    /// step the live `AV1` region down hitlessly to hardware `HEVC`.
+    public var isComputeOverloaded: Bool {
+        guard adaptsEffort else { return false }
+        return rateLock.withLock { effortPolicy.isComputeOverloaded }
     }
 
     /// Test hook: configure effort and reduced-frames policies atomically under `rateLock`.
@@ -798,6 +810,7 @@ public final class HybridRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
             let key = frame.params.frame_type != UInt8(AV1G_FRAME_INTER)
             let (config, seconds, snapshot): ([UInt8]?, Double, (AdaptiveEffortPolicy, Int)?) = rateLock.withLock {
                 if fixedQindex == nil { rate.wrote(bytes: frame.obu.count) }
+                let sub = submitted.isEmpty ? (time: now, tier: effortPolicy.tier) : submitted.removeFirst()
                 var snap: (AdaptiveEffortPolicy, Int)?
                 if epoch == self.streamEpoch {
                     let t = frame.timing
@@ -806,7 +819,8 @@ public final class HybridRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
                     reducedPolicy.wrote(key: key, codedShare: codedShare, lumaMSE: t.lumaMSE)
                     if adaptsEffort {
                         effortPolicy.observe(key: key, superblocks: streamSuperblocks, codedShare: codedShare,
-                                             timing: t, allowRecovery: !isReduced, now: now)
+                                             timing: t, encodedAtTier: sub.tier,
+                                             allowRecovery: !isReduced, now: now)
                         // Persist only full-size snapshots: half-size frames run ~4× faster
                         // and must not overwrite the full-size GPU speed memory.
                         if !isReduced {
@@ -814,13 +828,12 @@ public final class HybridRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
                         }
                     }
                 }
-                let t0 = submitted.isEmpty ? now : submitted.removeFirst()
                 // the av1C record with the region's first frame (a key frame: its sequence header)
-                guard !configSent, key else { return (nil, now - t0, snap) }
+                guard !configSent, key else { return (nil, now - sub.time, snap) }
                 let header = AV1Config.sequenceHeaderOBU(inTemporalUnit: frame.obu)
                 let config = header.flatMap { chroma444 ? AV1Config.build444(sequenceHeaderOBU: $0) : AV1Config.build(sequenceHeaderOBU: $0) }
                 configSent = config != nil
-                return (config, now - t0, snap)
+                return (config, now - sub.time, snap)
             }
             if let snapshot, let shared {
                 shared.rememberEffort(snapshot.0, pixels: snapshot.1)

@@ -1023,32 +1023,59 @@ side.
 - A full-screen region forms on the very first tick (the cold start, §4.3),
   except in **Prefer Sharpness** on an eligible low-RTT LAN (`CrispMotionGate`),
   which starts with lossy VP8 first paint + striped VP8L keyframe directly and
-  falls back to cold-start video if the frame exceeds the keyframe budget. In
+  falls back to cold-start video if the frame exceeds the keyframe budget
+  (refreshing `coldNowUS` after the failed keyframe encode, skipping any
+  duplicate cold-start WebP pass, and subtracting `lastLossyFirstPaintBytes`
+  from `videoBacklogBytes` on a generation's first cold-start sync frame so the
+  sync frame never stalls behind the initial `64 KB` `.backlog` gate while the
+  transient lossy first paint drains). In
   **Balanced** on an eligible LAN, a calm cold-start region dissolves faster
   (400 ms, with a 20-tick shortcut only without `highRefresh`) unless sustained heavy motion
   (`≥ 3` ticks touching `≥ 25 %` of the grid, capped at 768 tiles) promotes it
   to a full-patience motion region; a calm cold-start dissolve does not arm the
   paging escalation.
-- After that it forms when both demand and genuinely churning candidates are
+- After that it forms **before Step 7 (`DatagramPacker`, `cache.pinRef` /
+  `beginStore`, and `ledger.markInflight`, preserving `INV-1` and `INV-9`)**
+  when both demand and genuinely churning candidates are
   ≥ 32 tiles, at least 50 ms after a dissolve with `highRefresh`, otherwise
   at least 3 ticks. *Churning* means the hash
   changed since the tile's last observation (`lastObservedHash`), not merely
   that it differs from `ackedHash`: a dissolve repaint's cold tiles stay
   un-ACKed for a round trip and must not re-form the region.
+  `encodeTick` evaluates formation at three pre-pack points so full-screen
+  formations send `0` obsolete tile datagrams while keeping any uncovered
+  odd-edge tiles (`!inRegion[idx]`) intact:
+  1. **Before Step 5 qualification (`preStep5ChurnReady`):** when
+     `CrispMotionGate` is disabled or ineligible, forms immediately and compacts
+     `worklist` to `!videoHolds(idx)` odd-edge tiles before qualification or
+     VP8L encoding runs.
+  2. **Between Step 5 qualification and Step 6 encoding (`wouldFormOnBackpressure`):**
+     when `CrispMotionGate` triggers `.backpressure` from governor deferrals or
+     recent INV-4 drops, forms before per-tile VP8L encoding runs and compacts
+     `qualTiles` to `!inRegion[idx]` odd-edge tiles.
+  3. **Between Step 6 encoding and Step 7 packing:** evaluates `CrispMotionGate`
+     byte, heavy-tile, and encode-time budgets directly from `encodeMeta` +
+     read-only `cache.lookup`, compacting `qualTiles`, `qualHashes`,
+     `encodeMeta`, `lossyTryFlags`, `retention[slot]`, and `encodeOut` in place
+     to `!inRegion[idx]` odd-edge tiles before `cache.pinRef`/`beginStore` or
+     `transport.sendDatagrams` runs.
 - **LAN lossless-first motion gate (`CrispMotionGate`, `GLASSACT_NO_CRISP_LAN=1`
   to disable):** when the path has LAN-class headroom (`0 < srttUS ≤ 15 ms`,
-  standing `queueDelayUS < 20 ms`, `!inLossHold`, `governorRate ≥ 2 MB/s`,
+  standing `queueDelayUS < 20 ms`, `!inLossHold`, `governorRate ≥ 2 MB/s`
+  and `≥ 6.25 MB/s` = `50 Mbit/s` once out of slow start and not encode-bound,
   no explicit cap or post-slow-start queued capacity `< 50 Mbit/s`, and not
-  **Prefer Smooth Motion**), `videoPhase` evaluates the already-packed tick
+  **Prefer Smooth Motion**), `encodeTick` evaluates churning ticks
   over a 500 ms sliding window (`INV-7` preallocated ring) and keeps discrete
   UI switches (`tabs`, `app-switch`), `SCROLL`-assisted code/web scrolling
   (`ide`, `scroll-win`), and light window moves 100 % lossless on the tile path
   (`SCROLL` + `CACHE` + `DELTA` + `MetalVP8L`). Sustained heavy lossless churn
-  (`maps`, `photos`, `images-scroll`, `movie`, or a low-RTT thin link that
-  backpressures) hands off to video as soon as it breaches any physical budget:
-  - **Wire rate:** `≥ 4` churning ticks (`5` in Prefer Sharpness) totaling
+  (`maps`, `photos`, `images-scroll`, `movie`, or a low-RTT `< 50 Mbit/s` Wi-Fi /
+  thin link that leaves slow start or backpressures) hands off to video as soon
+  as it breaches any physical budget:
+  - **Wire rate:** `≥ 2` churning ticks totaling
     `≥ 3.5 MB / 0.5 s` (`56 Mbit/s`; `5.0 MB / 0.5 s` = `80 Mbit/s` in Prefer
-    Sharpness).
+    Sharpness), stopping multi-megabyte 2-tick slow-start tile floods while
+    keeping 1-tick UI switches lossless.
   - **Heavy VP8L decode rate:** `≥ 4`/`5` churning ticks totaling `≥ 5,000`
     (`7,500` in Prefer Sharpness) VP8L-coded tiles / `0.5 s` (excluding 11-byte
     `CACHE REF`s and cheap `LZ4`/`DELTA`).
@@ -1057,8 +1084,12 @@ side.
   - **Backpressure:** `≥ 2` post-slow-start churning ticks with `≥ 256` fresh
     Pass-0 deferrals (`4` during unqueued slow start so 1–3 frame bursts ramp
     `SendGovernor` while continuous photo scrolls hand off by frame 4) or
-    `≥ 2` active (non-repaint) INV-4 capture drops in `500 ms`.
-  Thin/WAN links (`srttUS > 15 ms` or queued/capped) bypass the gate completely.
+    `≥ 2` INV-4 capture drops in `500 ms` (counted during active lossless
+    streaming and whenever explicit fresh `dirtyRects` damage arrives during a
+    post-dissolve repaint drain, excluding `dirtyRects: []` / `nil` static
+    drains).
+  Thin/WAN links (`srttUS > 15 ms`, `< 50 Mbit/s` post-slow-start rate, or
+  queued/capped) bypass the gate at Point 1 before Step 5/6.
 - INV-4-skipped ticks have no hashes and never form a region; neither do
   paused ticks (§4.10).
 - Region edges are trimmed to even dimensions, because HEVC 4:2:0 needs them.
@@ -1376,10 +1407,12 @@ first negotiated codec whose encoder starts; START carries its id.
   Live (26.11.2, 2026-11-18) a lock screen's video ran HEVC at 19 Mbit/s for
   as long as it was shown. The move is in place: a new generation's
   VIDEO_START (every Viewer rebuilds the region's decoder on one) and a
-  sync frame, with no STOP and no repaint. A live region never moves down:
-  a whole-screen sync frame mid-motion on a link near the threshold costs
-  more than either codec alone, so a region on AV1 keeps it until it
-  dissolves.
+  sync frame, with no STOP and no repaint. A live region never moves down for
+  link room alone (a whole-screen sync frame mid-motion on a link near the
+  threshold costs more than either codec alone, so a region on libaom AV1 keeps
+  it until it dissolves), whereas sustained Tier-2 GPU/CPU compute overload
+  (`isComputeOverloaded`) steps a live `GSC4` or `AV1` stream down hitlessly in
+  place (`stepDownOverloadedGSC4` / `stepDownOverloadedAV1`).
 
 **Lifecycle:**
 - Each region's stream is a *generation*: a region gets a new one when it
@@ -1410,6 +1443,18 @@ first negotiated codec whose encoder starts; START carries its id.
     Without the bit, the re-form window stays at 120 ticks and quiet can
     also end the region at 90 ticks (270 for paging). A frame touching
     fewer than 32 tiles counts as quiet, so typing returns to tiles.
+    Quiescence dissolve (`canDissolveForQuiescence`) holds while any active slot
+    is still awaiting its initial `VIDEO_START` (`!startSent`, bounded by
+    `videoStartGraceUS = 3.0 s` from `regionFormedAtUS`, covering `framesPending == 0`
+    too) or has fresh trailing work — either an active in-flight encode
+    (`framesPending > 0` for `< videoTrailingDrainGraceUS = 1.5 s`) or recent
+    `unsubmittedChanges` (`< videoUnsubmittedMaxAgeUS = 1.25 s`, or `144 ms` in
+    the ultra-thin regime, refreshed upon initial `VIDEO_START` delivery) — so a
+    transition frame captured while the previous picture was still encoding lands
+    on the Viewer overlay (and in `GSC4`'s `recon_dpb` before
+    `scorePerceptualTiles`) before `VIDEO_STOP`, while multi-second rate-gated
+    debt on a thin link expires cleanly without dumping a stale video frame right
+    before dissolve.
   - after consecutive empty encodes spanning 500 ms with `highRefresh`,
     otherwise after 30 empty encodes. Frames before START without its
     required config also count as empty.
@@ -1517,10 +1562,17 @@ encoder").
   didn't reach the stream. A 64×64 wrongly marked unchanged would be copied
   stale until it changes again or its tile is handed off (debug builds of the
   encoder check every one). HEVC ignores it.
-- **Adaptive effort (`AdaptiveEffortPolicy`, `AV1HybridEncoder.EffortProfile`).**
-  Fast Apple-silicon GPUs stay at Tier 0 (`nil` profile, bit-identical to the
-  encoder's fixed defaults). When actual encode times on slower GPUs (e.g.
-  base M1 at 3.5K–5K) exceed real-time compute thresholds — tracked from the
+- **Adaptive effort & live overload step-down (`AdaptiveEffortPolicy`,
+  `AV1HybridEncoder.EffortProfile`, `HostEngine.stepDownOverloadedAV1`).**
+  Fast Apple-silicon GPUs (`Apple8+` and M1 Pro/Max/Ultra, `floorTier = 0`) stay
+  at Tier 0 (`nil` profile, bit-identical to the encoder's fixed defaults),
+  whereas base `MTLGPUFamilyApple7` GPUs (`AV1ShaderSource.isBaseApple7GPU`:
+  `supportsFamily(.apple7) && !supportsFamily(.apple8)`, non-paravirtual, and
+  `hw.perflevel0.physicalcpu ≤ 4`, i.e. 7/8-core GPU M1; Swift-only so
+  `libglassact_rust.a` carries `0` `_MTL*` symbols) seed `floorTier = 2` on
+  `≥ 1920×1080` regions (`maxPendingFrames = 1` immediately from frame 0 even
+  before `interWorkMS` is measured) and `floorTier = 1` below `1080p`. When
+  actual encode times on slower GPUs exceed real-time compute thresholds — tracked from the
   effective per-frame work `max(max(analysis + filtersGPU, closedLoop +
   filters, writer), 0.60 × (gpu + cpu + writer))` on substantial inter frames
   (`≥ 20 %` or `≥ 180` coded 64×64s) and total + per-superblock cost on key
@@ -1538,13 +1590,23 @@ encoder").
     run (`0x1240`), loosens learned pruning (`eps 0.10`, `modeEps 0.60`),
     disables angle deltas and inter closed-loop luma tx search, and uses
     `qindexDelta +12` on fast inter frames (`0` on key frames).
-  - Step-down requires a 5 s hold and 8 consecutive fast substantial frames
-    whose full-frame projected work (`workMS / max(0.20, codedShare)`) also
-    stays under the recovery bar (preventing partial-window updates from
-    bouncing a slow GPU out of Tier 2), and is suppressed while coding
-    reduced-size frames (`allowRecovery: false`); quiet updates never reset a
-    slow-GPU tier. New regions inherit the last observed full-size tier scaled
-    by pixel count (`Shared`, cleared on `trimWhenIdle`).
+  - Step-down (`≥ floorTier`) requires a 5 s hold and 8 consecutive fast
+    substantial frames whose full-frame projected work
+    (`workMS / max(0.20, codedShare)`) also stays under the recovery bar
+    (preventing partial-window updates from bouncing a slow GPU out of Tier 2),
+    and is suppressed while coding reduced-size frames (`allowRecovery: false`);
+    quiet updates never reset a slow-GPU tier. New regions inherit the last
+    observed full-size tier scaled by pixel count (`Shared`, cleared on
+    `trimWhenIdle`, clamped `≥ floorTier`). If 4 consecutive substantial frames
+    encoded at Tier 2 (`encodedAtTier ≥ 2`) still take `≥ 85 ms` with
+    `interWorkMS ≥ 85 ms`, `isComputeOverloaded` latches and — whenever
+    `VideoCodec.hevc` is also negotiated — `HostEngine.stepDownOverloadedAV1`
+    (`HostStats.videoCodecStepDowns`) sets `av1UnavailableForCurrentGrid = true`
+    (filtered out of `allowedVideoCodecs` and `recoverVideoRung1` so the 1 Hz
+    `upgradeRegionCodec` loop never bounces back to `AV1`, reset on `resize`)
+    and swaps the overloaded slot (single-region slot 0 or tandem slot 1)
+    hitlessly in place to hardware `HEVC` via a new `VIDEO_START` generation
+    with no `VIDEO_STOP` or lossless tile repaint.
 - **Rust worker QoS and P-core tile sizing (`rust/av1/src/pool.rs`).** Worker
   threads request `QOS_CLASS_USER_INTERACTIVE` on Apple targets so macOS does
   not demote them to E-cores under load. Coarse tile-level passes (`code_tiles`
@@ -1576,9 +1638,18 @@ fewer than its `maxPendingFrames` pending and the rate gate passes. The limit is
 2 unless the encoder says otherwise (at most `videoPendingFramesCap`, 4).
 Glass Act's AV1 and HEVC wait for 3: with 2, neither keeps its pipeline full at
 5K with 60 fps of changes (BENCHMARKS "three frames waiting"). `HybridRegionEncoder`
-lowers its `maxPendingFrames` dynamically to 2 (EWMA ≥ 40 ms) and 1 (EWMA ≥ 75 ms)
+lower its `maxPendingFrames` dynamically to 2 (Tier ≥ 1) and 1 (`floorTier ≥ 2`
+immediately from frame 0, or Tier 2 with EWMA ≥ 75 ms)
 via `AdaptiveEffortPolicy` so slower GPUs do not stack hundreds of milliseconds of
 stale frames in flight. A frame waiting is latency only while the encoder is behind.
+When a frame with changed pixels (`slotChanged > 0`) is skipped because the
+encoder is full or `VideoRateController` is pacing, `regionSlots[s].unsubmittedChanges`
+stays armed (up to `1.25 s` normal / `144 ms` ultra-thin) so static drains and
+pre-gated 100 Hz timer ticks (`canFlushUnsubmittedOnTimer` + non-mutating
+`VideoRateController.wouldAllowFrame`, which projects token refill and
+phantom-debt clearing without inflating skip counters or `qualityWindowAttempts`)
+flush the trailing picture automatically as soon as the encoder and rate gate
+clear.
 - A backlog skip with the encoder *not* full counts as bandwidth pressure. It
   steps the quality ladder by one level if ≥ 1/3 of a window was pressured,
   and back after 4 healthy windows. Each window needs 30 attempts and,
@@ -1702,8 +1773,13 @@ go in flight under the keyframe's seq.
   (`INV-7`), applies tile by tile under LWW, advances `tileSeq` (lossless
   codecs `1`/`4` only), and sends KEYFRAME_ACK.
 - The host then commits through the seq guard.
-- Timeout is `max(5·SRTT, 2 s) + bytes/50`. A timed-out keyframe sends its
-  tiles cold.
+- Timeout is `max(5·SRTT, 2 s) + serializationUS`, where `serializationUS` uses
+  the known link throughput (`linkCapacityBytesPerSecond`, `.capped`,
+  `videoRate.rate`, `LinkEstimate` delivered throughput, or post-slow-start
+  non-encode-bound `governor.autoRate`, clamped to `125 KB/s...50 MB/s` and
+  `≤ 13 s` over `kfSentBytes + lastLossyFirstPaintBytes`) when available and
+  falls back to `streamBytes / 50` when unmeasured. A timed-out keyframe sends
+  its tiles cold.
 
 **Used for:**
 - the cold start of video-less sessions (headless agents,
@@ -1799,9 +1875,11 @@ Viewer shows an immediate full-resolution picture while the lossless
     `autoRate` into the `< 50 KB/s` ultra-thin crawl regime). An
     app-limited sender's delivery is what it chose to send, and over a
     quiet screen the old 16-sample window spanned minutes of it.
-  - App-limited (nothing deferred), a queue > 60 ms backs off ×0.9 only
+  - App-limited (nothing deferred), a queue > 60 ms backs off ×0.9 (and while
+    concurrent video is active, `concurrentBytesPerSecond > 0`, a severe queue
+    > 200 ms also holds instead of halving) only
     while the tiles delivered in the last second are at least half the
-    rate; under that the queue isn't ours to drain and the rate holds (as
+    rate; under that the queue isn't ours to drain and the rate holds (`queueHolds`, as
     `notOurs` does for video). On a jittery path, such as Wi-Fi power save
     where an idle path's latency swings 15–130 ms, cutting per reading
     walked a quiet screen's rate to the floor, which growth (limiting,
@@ -1815,8 +1893,15 @@ Viewer shows an immediate full-resolution picture while the lossless
   - The rate is an admission budget, not a capacity estimate: two open
     batches and other engine gates can limit actual traffic below it. The
     reliable cold-start keyframes (§4.7) do not use this tile bucket.
-  - **Post-dissolve WAN burst cap & floor restoration (`capForPostDissolve`, `restoreForPostDissolve`):**
-    while a video region runs, `SendGovernor` can either sit idle at
+  - **Post-dissolve `ackDelayUS` clamp, WAN burst cap & floor restoration
+    (`capForPostDissolve`, `restoreForPostDissolve`):**
+    while a video region runs, `ackDelayUS` receives no fresh datagram-batch
+    samples if `openBatchCount == 0`, so a pre-video multi-megabyte burst ACK
+    delay (`≥ 1.5 s`) would otherwise leave the §4.4 batch timeout floored at
+    `min(2·ackDelay, 3 s)` and stall the post-dissolve settle for 3 s on any
+    dropped datagram; `dissolveRegion` clamps stale `ackDelayUS` when
+    `openBatchCount == 0` to `min(ackDelayUS, max(srttUS, governor.minPathUS +
+    governor.queueDelayUS))`. Meanwhile `SendGovernor` can either sit idle at
     `10–50 MB/s` (`80–400 Mbit/s`) with a full `0.25 s` burst bucket and a
     `tileEstimate` decayed to `256 B` by small `DELTA` / `CACHE REF` batches,
     or sit backed off near video's `15 %` spare headroom after background
@@ -1826,8 +1911,10 @@ Viewer shows an immediate full-resolution picture while the lossless
     over-link `autoRate` down to the link ceiling on any path with a
     `LinkEstimate` queued-capacity reading, a WAN SRTT (`> 15 ms`, using
     `max(vlink, link rx)` or `max(wanInitialFloor, link rx)` before
-    `LinkEstimate` engages), or a measured `vlink` below the active video
-    ceiling, **and** restores a video-starved `autoRate` up to `0.9 ×` the
+    `LinkEstimate` engages), or — on `≤ 15 ms` LAN when `LinkEstimate` is
+    unmeasured — a measured `vlink` (`videoRate.linkMeasurements > 0` and
+    recently link-pressured via `wasRecentlyLinkPressured`) below the active
+    video ceiling, **and** restores a video-starved `autoRate` up to `0.9 ×` the
     proven clean link drain (`LinkEstimate` capacity or `max(vlink, link rx)`,
     skipped on Rung 2 aborts or active datagram loss hold), exits slow start,
     caps `tokens` to one `50 ms` (`owedBurstUS`) slice, and counts unchanged
@@ -1877,12 +1964,15 @@ ACK-bitmap loss:
   deep-buffered path they leave 2–3× faster than the link carries them. With
   `deliveryReports`, `LinkEstimate` turns the viewer's RECEIVED reports into
   a delivered rate (each over ≥ 1 s of the viewer's clock, since bytes land
-  in bursts). The capacity is the most delivered over the last 60 s in a
+  in bursts, queried at `max(lastEncodeNowUS, latestEngineNowUS)` with an
+  explicit `s.atUS <= nowUS` guard so control/timer timestamps leading the last
+  capture never underflow the 60 s window). The capacity is the most delivered over the last 60 s in a
   span queued at both ends: only then is the bottleneck busy. Queued means
   SRTT − min RTT ≥ 30 ms (excluding stale `videoSmoothedQueueUS` EWMA tails on
   `< 10 ms` `minRTT` LAN paths once `videoBacklogBytes == 0`,
   `queuedDatagramBytes == 0`, and fresh `videoNetworkQueueUS` /
-  `governor.queueDelayUS` are clean) and the host limited (`hostLimited`: within the
+  `governor.queueDelayUS` are clean, and excluding active-video regions whose
+  encoders are full or have `videoRate.linkMeasurements == 0`) and the host limited (`hostLimited`: within the
   last second the tile governor deferred for the network — excluding
   CPU/encode-duty-bound, user-capped, or `< 10 ms` empty-queue LAN loss/clamp-hold
   token-bucket self-pacing deferrals — a tick waited on the

@@ -44,6 +44,12 @@ import GlassActWire
         #expect(!gate.isEligible(Self.lanLink(srttUS: 16_000)), "WAN RTT")
         #expect(!gate.isEligible(Self.lanLink(queueDelayUS: 20_000)), "standing queue")
         #expect(!gate.isEligible(Self.lanLink(governorRate: 1_999_999)), "backed-off governor")
+        #expect(!gate.isEligible(Self.lanLink(governorRate: 3_000_000, inSlowStart: false, encodeBound: false)),
+                "< 50 Mbps Wi-Fi governor out of slow start must bypass CrispMotionGate")
+        #expect(gate.isEligible(Self.lanLink(governorRate: 3_000_000, inSlowStart: true, encodeBound: false)),
+                "slow-start ramp stays eligible while probing")
+        #expect(gate.isEligible(Self.lanLink(governorRate: 2_800_000, inSlowStart: false, encodeBound: true)),
+                "CPU encode-duty throttle stays eligible so .sustainedEncodeTime arbitrates")
         #expect(!gate.isEligible(Self.lanLink(rateCap: 5_000_000)), "explicit low cap")
         #expect(!gate.isEligible(Self.lanLink(linkCapacity: 5_000_000)), "proven thin bottleneck")
         #expect(!gate.isEligible(Self.lanLink(inLossHold: true)), "loss hold")
@@ -98,6 +104,18 @@ import GlassActWire
             #expect(sharpGate.evaluate(link: sharp, tick: .init(
                 nowUS: 1_064_000, packedBytes: 1_200_000, heavyTiles: 500,
                 deferredTiles: 0, encodeDurationUS: 4_000, droppedBatchesSinceLastCheck: 0
+            )) == .formVideo(.sustainedBytes))
+
+            // 2-tick multi-megabyte burst (e.g. 2 × 2.8 MB = 5.6 MB >= maxBytes) triggers on tick 2
+            // instead of dumping 8.4+ MB across 4–5 slow-start frames, while tick 1 stays lossless.
+            var burstGate = CrispMotionGate()
+            #expect(burstGate.evaluate(link: sharp, tick: .init(
+                nowUS: 3_000_000, packedBytes: 2_800_000, heavyTiles: 1_200,
+                deferredTiles: 0, encodeDurationUS: 6_000, droppedBatchesSinceLastCheck: 0
+            )) == .stayLossless)
+            #expect(burstGate.evaluate(link: sharp, tick: .init(
+                nowUS: 3_016_000, packedBytes: 2_800_000, heavyTiles: 1_200,
+                deferredTiles: 0, encodeDurationUS: 6_000, droppedBatchesSinceLastCheck: 0
             )) == .formVideo(.sustainedBytes))
         }
 
@@ -276,5 +294,144 @@ import GlassActWire
             #expect(h.host.stats.videoRegionsFormed == formedBefore + 1, "Prefer Smooth Motion must bypass crisp gate")
             #expect(h.host.stats.crispTicksHeldLossless == 0)
         }
+    }
+
+    @Test func prePackFormationSendsZeroObsoleteDatagramsAndNeverStrandsOddEdgeTiles() {
+        // 1. Even grid (512×512): both ineligible pre-Step-5 formation (Point 1) and CrispMotionGate
+        //    byte-budget formation (Point 3) send 0 obsolete tile datagrams on the formation tick,
+        //    and converge byte-exact using explicit dirtyRects: [] static drain ticks only.
+        do {
+            var faults = FaultConfig()
+            faults.latencyMinUS = 25_000
+            faults.latencyMaxUS = 25_000
+            let h = Harness(width: 512, height: 512, faults: faults, video: true, fastLink: true)
+            let full = [DirtyRect(x: 0, y: 0, width: 512, height: 512)]
+            Self.fillSolid(&h.frame, r: 10, g: 20, b: 30)
+            h.encodeFrame(dirtyRects: full)
+            h.run(untilUS: h.now + 2_500_000)
+            for _ in 0..<80 where h.host.hasPendingWork || h.link.pendingDatagramCount > 0 {
+                h.encodeFrame(dirtyRects: [])
+                h.run(untilUS: h.now + 33_000)
+            }
+            #expect(h.host.activeVideoRegionCount == 0 && h.canvasMatchesFrame())
+            for _ in 0..<4 {
+                h.encodeFrame(dirtyRects: [])
+                h.run(untilUS: h.now + 16_000)
+            }
+
+            let dgramsBefore = h.host.stats.datagramsSent
+            let tilesBefore = h.host.stats.tilesSent
+            var rng = SplitMix64(seed: 9401)
+            h.frame.fillRandom(&rng)
+            h.encodeFrame(dirtyRects: full)
+            #expect(h.host.activeVideoRegionCount == 1, "Point 1 must form video immediately")
+            #expect(h.host.stats.datagramsSent == dgramsBefore && h.host.stats.tilesSent == tilesBefore,
+                    "full-screen pre-pack formation must send 0 obsolete tile datagrams")
+        }
+
+        // 2. Odd grid (321×193: video covers 320×192, right/bottom 1-px edge tiles stay !inRegion):
+        //    Point 3 (.sustainedBytes on 2-tick heavy noise) must ship ONLY the uncovered odd-edge
+        //    tiles on the formation tick and converge byte-exact with explicit dirtyRects: [] ticks.
+        do {
+            var faults = FaultConfig()
+            faults.latencyMinUS = 1_000
+            faults.latencyMaxUS = 2_000
+            let w = 1025, hPx = 1025 // 1,024×1,024 region (256 tiles) + 33 odd-edge tiles = 289 tiles
+            let h = Harness(width: w, height: hPx, faults: faults, video: true, fastLink: true,
+                            viewerQualityPolicy: (floor: 0, preferSharpness: true, preferSmoothness: false))
+            let full = [DirtyRect(x: 0, y: 0, width: w, height: hPx)]
+            Self.fillSolid(&h.frame, r: 15, g: 25, b: 35)
+            h.encodeFrame(dirtyRects: full)
+            h.run(untilUS: h.now + 200_000)
+            #expect(h.host.stats.keyframesSent == 1 && h.canvasMatchesFrame())
+
+            var rng = SplitMix64(seed: 9402)
+            // Tick 1 (~4 MB random noise < 5.0 MB Sharpness budget): stays lossless (all 289 tiles sent).
+            h.frame.fillRandom(&rng)
+            h.encodeFrame(dirtyRects: full)
+            h.run(untilUS: h.now + 16_000)
+            #expect(h.host.activeVideoRegionCount == 0)
+
+            // Tick 2 (~4 MB + ~4 MB >= 5.0 MB, churnTicks == 2): Point 3 forms video pre-pack and
+            // sends ONLY the 33 uncovered odd-edge tiles (0 region-covered tile datagrams).
+            let tilesBeforeForm = h.host.stats.tilesSent
+            h.frame.fillRandom(&rng)
+            h.encodeFrame(dirtyRects: full)
+            let tilesOnFormTick = h.host.stats.tilesSent - tilesBeforeForm
+            #expect(h.host.activeVideoRegionCount == 1, "2-tick > 5 MB burst must form video on tick 2")
+            #expect(h.host.stats.crispFormBytes == 1)
+            #expect(tilesOnFormTick == 33,
+                    "formation tick must pack only the 33 uncovered odd-edge tiles (got \(tilesOnFormTick))")
+
+            // Quiet past videoQuietUSLimit, then drain strictly with explicit dirtyRects: [] ticks.
+            h.run(untilUS: h.now + 2_500_000)
+            #expect(h.host.activeVideoRegionCount == 0)
+            for _ in 0..<120 where h.host.hasPendingWork || h.link.pendingDatagramCount > 0 {
+                h.encodeFrame(dirtyRects: [])
+                h.run(untilUS: h.now + 33_000)
+            }
+            #expect(h.host.pendingRepaintTiles == 0)
+            #expect(h.canvasMatchesFrame(), "odd-edge tiles and post-dissolve repaint must converge without full-scan")
+        }
+    }
+
+    @Test func freshDamageDuringPendingRepaintCountsSaturatedDropsForBackpressure() {
+        var faults = FaultConfig()
+        faults.latencyMinUS = 5_000
+        faults.latencyMaxUS = 5_000 // 10 ms LAN RTT: eligible for CrispMotionGate
+        let w = 640, hPx = 640 // 100 tiles
+        let h = Harness(width: w, height: hPx, faults: faults, video: true, fastLink: true)
+        let full = [DirtyRect(x: 0, y: 0, width: w, height: hPx)]
+
+        var rng = SplitMix64(seed: 9403)
+        h.frame.fillRandom(&rng)
+        h.encodeFrame(dirtyRects: full) // cold-start video
+        h.run(untilUS: h.now + 500_000) // > 400 ms LAN cold-start quiet -> dissolves, 100 pendingRepaintTiles
+        #expect(h.host.activeVideoRegionCount == 0)
+        #expect(h.host.pendingRepaintTiles == 100)
+
+        // Step past the 3-tick post-dissolve guard while constrained so pendingRepaintTiles stays > 0,
+        // and fill both open datagram batch slots (openBatchCount == 2) without letting ACKs return yet.
+        h.host.rateLimit = .capped(bytesPerSecond: 10_000_000) // >= 50 Mbps so CrispMotionGate stays eligible
+        h.host.governor.clampToMeasuredDrain(bytesPerSecond: 400_000, nowUS: h.now)
+        // Restore governorRate >= 6.25 MB/s via fastLink while constraining tokens via two un-ACKed batches:
+        h.host.assumeFastLinkForTests()
+        // Batch 0 and Batch 1 open within 2 ms (before 10 ms RTT ACK returns), leaving pendingRepaint > 0
+        // by first scheduling one repaint tile after batch 1 opens.
+        h.frame.fillRect(x: 0, y: 0, w: 384, h: 384, &rng)
+        h.encodeFrame(dirtyRects: [DirtyRect(x: 0, y: 0, width: 384, height: 384)]) // opens batch 0, drains repaint
+        h.frame.fillRect(x: 64, y: 64, w: 384, h: 384, &rng)
+        h.encodeFrame(dirtyRects: [DirtyRect(x: 64, y: 64, width: 384, height: 384)]) // opens batch 1
+        h.host.ledger.scheduleRepaint(99)
+        #expect(h.host.openBatchCount == 2 && h.host.pendingRepaintTiles > 0)
+
+        // Two saturated capture ticks WITH explicit fresh damage while pendingRepaintTiles > 0:
+        for _ in 0..<2 {
+            h.run(untilUS: h.now + 1_000)
+            h.frame.fillRect(x: 0, y: 0, w: 512, h: 512, &rng)
+            h.encodeFrame(dirtyRects: [DirtyRect(x: 0, y: 0, width: 512, height: 512)])
+        }
+        #expect(h.host.stats.batchesDropped >= 2)
+
+        // Deliver ACKs so batch slots reopen, then feed the next fresh motion tick:
+        // Point 2 (.backpressure) must form video BEFORE Step 6 VP8L encodes any tiles!
+        h.run(untilUS: h.now + 20_000)
+        #expect(h.host.openBatchCount == 0)
+        let webpBefore = h.host.stats.webpProbes
+        let tilesBefore = h.host.stats.tilesSent
+        h.frame.fillRect(x: 0, y: 0, w: 512, h: 512, &rng)
+        h.encodeFrame(dirtyRects: [DirtyRect(x: 0, y: 0, width: 512, height: 512)])
+        #expect(h.host.activeVideoRegionCount == 1, "2 saturated fresh-damage drops must trigger .backpressure video")
+        #expect(h.host.stats.crispFormBackpressure == 1)
+        #expect(h.host.stats.webpProbes == webpBefore && h.host.stats.tilesSent == tilesBefore,
+                "Point 2 backpressure formation must skip Step 6 VP8L probes and send 0 tile datagrams")
+
+        // Drain to exactness strictly via explicit dirtyRects: [] ticks.
+        h.run(untilUS: h.now + 2_500_000)
+        for _ in 0..<100 where h.host.hasPendingWork || h.link.pendingDatagramCount > 0 {
+            h.encodeFrame(dirtyRects: [])
+            h.run(untilUS: h.now + 33_000)
+        }
+        #expect(h.canvasMatchesFrame())
     }
 }

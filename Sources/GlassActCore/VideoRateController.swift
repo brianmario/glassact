@@ -132,6 +132,8 @@ public struct VideoRateController: Sendable {
     private var windowHanded = 0
     private var windowAlwaysBacklogged = true
     private var lastBackoffUS: UInt64 = 0
+    /// Engine timestamp of the most recent backlogged window, queue backoff, or drain clamp (`0` = none).
+    public private(set) var lastLinkPressureUS: UInt64 = 0
     private var tokens = 0
     private var tokensAtUS: UInt64 = 0
     /// Keep a full second of queue readings even at 120 Hz. The filter
@@ -232,6 +234,7 @@ public struct VideoRateController: Sendable {
                 return false
             }
             lastBackoffUS = nowUS
+            lastLinkPressureUS = max(nowUS, 1)
             // The network is holding what we sent: whatever the drain says,
             // deliver less until it empties. Unmeasured (the host's send
             // queue never backed up — e.g. a 150 ms tether: `vlink
@@ -254,6 +257,7 @@ public struct VideoRateController: Sendable {
         } else if backlogged {
             linkMeasurements += 1
             lastLinkDrain = sample
+            lastLinkPressureUS = max(nowUS, 1)
             rate = rate == 0 ? sample : (rate * 3 + sample) / 4
             if old == 0 { tokens = 0 }
             // A first measurement (or a drain that halves the rate) taken in
@@ -352,6 +356,41 @@ public struct VideoRateController: Sendable {
         frameGate(backlogBytes: backlogBytes, pendingBytes: pendingBytes) == .allow
     }
 
+    /// Non-mutating pre-check matching what `frameGate(backlogBytes:pendingBytes:)` will return
+    /// after `observe(nowUS:...)` refills tokens up to `nowUS`. Lets 100 Hz timer ticks
+    /// (`HostEngine.tick`) wake a deferred trailing frame as soon as pacing/backlog clears
+    /// without inflating skip counters or quality-pressure windows while still gated.
+    public func wouldAllowFrame(
+        nowUS: UInt64,
+        backlogBytes: Int,
+        pendingBytes: Int = 0,
+        networkQueueUS: UInt64? = nil,
+        inFlightBytes: Int? = nil
+    ) -> Bool {
+        if backlogBytes >= queueLimitBytes { return false }
+        guard rate > 0 else { return true }
+        var projectedTokens = tokens
+        if nowUS > tokensAtUS {
+            let burst = max(effectiveMinQueueBytes, rate * Self.burstUS / 1_000_000)
+            projectedTokens = min(burst, projectedTokens + Int((nowUS - tokensAtUS) * UInt64(rate) / 1_000_000))
+        }
+        if let inFlight = inFlightBytes, projectedTokens <= 0,
+           (networkQueueUS ?? 0) < effectiveQueueLowUS {
+            let clampedInFlight = max(0, inFlight)
+            projectedTokens = max(projectedTokens, clampedInFlight == 0 ? 1 : -clampedInFlight)
+        }
+        let pending = max(0, pendingBytes)
+        if projectedTokens - pending <= 0 || backlogBytes + pending >= queueLimitBytes {
+            return false
+        }
+        return true
+    }
+
+    /// True when the video path saw a backlogged window, queue backoff, or drain clamp within `withinUS`.
+    public func wasRecentlyLinkPressured(nowUS: UInt64, withinUS: UInt64) -> Bool {
+        lastLinkPressureUS != 0 && lastLinkPressureUS <= nowUS && nowUS - lastLinkPressureUS <= withinUS
+    }
+
     public var queueLimitBytes: Int {
         if rate > 0 {
             return max(effectiveMinQueueBytes, rate * Self.targetQueueUS / 1_000_000)
@@ -403,6 +442,7 @@ public struct VideoRateController: Sendable {
         tokens = effectiveMinQueueBytes
         tokensAtUS = nowUS
         lastBackoffUS = nowUS
+        lastLinkPressureUS = max(nowUS, 1)
         grewSinceBackoff = false
         for i in 0..<offeredRing.count { offeredRing[i] = 0 }
         offeredRingNext = 0

@@ -241,14 +241,17 @@ public final class HostEngine: @unchecked Sendable {
     /// stretch of that it's in began (`hostLimited`).
     var lastLimitedUS: UInt64 = 0
     var limitedSinceUS: UInt64 = 0
-    public var linkDeliveredBytesPerSecond: Int { linkEstimate.deliveredBytesPerSecond(nowUS: lastEncodeNowUS) }
+    public var linkDeliveredBytesPerSecond: Int {
+        linkEstimate.deliveredBytesPerSecond(nowUS: max(lastEncodeNowUS, latestEngineNowUS))
+    }
     /// Viewer-reported link capacity (queued spans over ~60 s), never under
     /// what the link delivered in the last ~10 s (matching `thinLinkEvidence`):
     /// a stale or momentary low queued sample must not pin `videoRate` below
     /// recent delivered throughput. 0 with no queued reading.
     public var linkCapacityBytesPerSecond: Int {
-        let capacity = linkEstimate.capacityBytesPerSecond(nowUS: lastEncodeNowUS)
-        return capacity == 0 ? 0 : max(capacity, linkEstimate.deliveredBytesPerSecond(nowUS: lastEncodeNowUS))
+        let nowUS = max(lastEncodeNowUS, latestEngineNowUS)
+        let capacity = linkEstimate.capacityBytesPerSecond(nowUS: nowUS)
+        return capacity == 0 ? 0 : max(capacity, linkEstimate.deliveredBytesPerSecond(nowUS: nowUS))
     }
     public var linkReports: Int { linkEstimate.reports }
 
@@ -480,6 +483,7 @@ public final class HostEngine: @unchecked Sendable {
         var lastSubmitUS: UInt64 = 0
         var lastLargeMotionUS: UInt64 = 0
         var unsubmittedChanges = false
+        var unsubmittedSinceUS: UInt64 = 0
         var claimPendingTiles = ContiguousArray<Int32>()
         var claimsInFlight: [ContiguousArray<Int32>] = []
         var claimBufferPool: [ContiguousArray<Int32>] = []
@@ -538,6 +542,10 @@ public final class HostEngine: @unchecked Sendable {
     /// overload (`stepDownOverloadedGSC4`), dropping `GSC4` from `allowedVideoCodecs`
     /// for this grid and unlocking 2-region spatial tandem.
     package internal(set) var gsc4UnavailableForCurrentGrid = false
+    /// True once `VideoCodec.av1` latched Tier-2 compute overload (`stepDownOverloadedAV1`),
+    /// dropping `AV1` from `allowedVideoCodecs` for this grid so `upgradeRegionCodec` does not
+    /// bounce the live `HEVC` fallback back onto `AV1`.
+    package internal(set) var av1UnavailableForCurrentGrid = false
     /// Experiment (the bench's `--no-codec-upgrade`): false keeps a live region's codec until it
     /// dissolves, as before 26.11.3.
     public var upgradesLiveRegions = true
@@ -623,8 +631,18 @@ public final class HostEngine: @unchecked Sendable {
     /// Consecutive empty encoder deliveries on slot 0 (read by unit tests).
     var regionEmptyDeliveries: Int { regionSlots[0].emptyDeliveries }
     public static let videoMaxEmptyDeliveries = 30 // ~0.5 s of failed encodes at 60 Hz
+    var regionFormedAtUS: UInt64 = 0
     var regionLastChangeUS: UInt64 = 0
     var regionQuietTicks = 0
+    /// Bounded hold before quiescence may dissolve a region whose initial `VIDEO_START` has not yet been sent.
+    public static let videoStartGraceUS: UInt64 = 3_000_000
+    /// Bounded hold allowing an in-flight async encode to deliver before `VIDEO_STOP`.
+    public static let videoTrailingDrainGraceUS: UInt64 = 1_500_000
+    /// Maximum age of trailing `unsubmittedChanges` after a slot's last pixel change (or initial
+    /// `VIDEO_START` delivery) before yielding to quiescence dissolve + lossless tile repaint.
+    public static let videoUnsubmittedMaxAgeUS: UInt64 = 1_250_000
+    /// Size of the most recent cold-start `sendLossyFirstPaint` still draining ahead of the initial sync frame.
+    var lastLossyFirstPaintBytes = 0
     /// A full-screen region is media browsing until proven otherwise: it
     /// starts with gap-surviving patience (measured: starting at a 30-tick
     /// limit leaves ~800 MB of uncovered transitions on the photos trace
@@ -1804,6 +1822,7 @@ public final class HostEngine: @unchecked Sendable {
         checkEncoderStall(nowUS: nowUS)
         checkVideoDeliveryBudget(nowUS: nowUS)
         stepDownOverloadedGSC4(nowUS: nowUS)
+        stepDownOverloadedAV1(nowUS: nowUS)
         // Video: captures may stop entirely (video paused on an otherwise-static
         // screen) — quiescence dissolve must not depend on encode ticks.
         // Scaled by the same adaptive patience as the tick-based limit: an
@@ -1812,10 +1831,17 @@ public final class HostEngine: @unchecked Sendable {
         if regionActive, !contentPaused {
             let init0 = regionActiveCount >= 1 && !regionSlots[0].changesKnown && regionSlots[0].framesPending == 0
             let init1 = regionActiveCount >= 2 && !regionSlots[1].changesKnown && regionSlots[1].framesPending == 0
-            let refine0 = !init0 && regionActiveCount >= 1 && settleRefineDue(slotIndex: 0, nowUS: nowUS)
-            let refine1 = !init1 && regionActiveCount >= 2 && settleRefineDue(slotIndex: 1, nowUS: nowUS)
-            if init0 || init1 || refine0 || refine1 {
-                _ = submitTickFrames(want0: init0 || refine0, sync0: init0, want1: init1 || refine1, sync1: init1)
+            let flush0 = !init0 && canFlushUnsubmittedOnTimer(slotIndex: 0, nowUS: nowUS)
+            let flush1 = !init1 && canFlushUnsubmittedOnTimer(slotIndex: 1, nowUS: nowUS)
+            let refine0 = !init0 && !flush0 && regionActiveCount >= 1 && settleRefineDue(slotIndex: 0, nowUS: nowUS)
+            let refine1 = !init1 && !flush1 && regionActiveCount >= 2 && settleRefineDue(slotIndex: 1, nowUS: nowUS)
+            if init0 || init1 || flush0 || flush1 || refine0 || refine1 {
+                _ = submitTickFrames(
+                    want0: init0 || flush0 || refine0,
+                    sync0: init0,
+                    want1: init1 || flush1 || refine1,
+                    sync1: init1
+                )
             }
         }
         let quietUS = effectiveRegionQuietUSLimit(nowUS: nowUS)
@@ -1938,7 +1964,8 @@ public final class HostEngine: @unchecked Sendable {
             return governor.queueDelayUS >= SendGovernor.queueHealthyUS
                 || ackDelayUS >= VideoRateController.queueHighUS
         }
-        return true
+        let allEncodersFull = (0..<regionActiveCount).allSatisfy { isSlotEncoderFull($0) }
+        return !allEncodersFull && videoRate.linkMeasurements > 0
     }
 
     /// The host held something back just now: extends the limited stretch,
@@ -2158,10 +2185,13 @@ public final class HostEngine: @unchecked Sendable {
         // paint + striped VP8L keyframe directly (~200 ms to exact, 0 % video
         // from frame 0), falling back to cold-start video if the frame is too
         // incompressible for the keyframe budget.
+        var attemptedColdStartKeyframe = false
         if !firstBatchSent && videoNegotiated && !regionActive && !isVideoSuppressedByRung2 {
             let preferCrispKeyframe = policyPreferSharpness && coldStartKeyframes && !kfActive
                 && crispLANMotionGating && crispGate.isEligible(crispLinkSnapshot(nowUS: nowUS))
+            var formNowUS = nowUS
             if preferCrispKeyframe {
+                attemptedColdStartKeyframe = true
                 sendLossyFirstPaint(c0: 0, r0: 0, c1: grid.cols - 1, r1: grid.rows - 1,
                                     frame: frame, bytesPerRow: bytesPerRow)
                 if sendKeyframe(c0: 0, r0: 0, c1: grid.cols - 1, r1: grid.rows - 1,
@@ -2171,8 +2201,12 @@ public final class HostEngine: @unchecked Sendable {
                     return
                 }
                 stats.keyframeFallbacks += 1
+                let coldNowUS = sendStampUS(nowUS)
+                formNowUS = coldNowUS
+                lastEncodeNowUS = max(lastEncodeNowUS, coldNowUS)
+                latestEngineNowUS = max(latestEngineNowUS, coldNowUS)
             }
-            formRegion(frame: frame, bytesPerRow: bytesPerRow, nowUS: nowUS, coldStart: true)
+            formRegion(frame: frame, bytesPerRow: bytesPerRow, nowUS: formNowUS, coldStart: true)
             if regionActive {
                 firstBatchSent = true
                 stats.videoColdStarts += 1
@@ -2190,7 +2224,7 @@ public final class HostEngine: @unchecked Sendable {
         // A lossy q90 first paint goes out ahead of it on the same
         // ordered stream — a full picture in a blink, transient by
         // construction (see KeyframeCodec.webpLossyStriped).
-        if !firstBatchSent && coldStartKeyframes && !kfActive {
+        if !firstBatchSent && coldStartKeyframes && !kfActive && !attemptedColdStartKeyframe {
             sendLossyFirstPaint(c0: 0, r0: 0, c1: grid.cols - 1, r1: grid.rows - 1,
                                 frame: frame, bytesPerRow: bytesPerRow)
             if sendKeyframe(c0: 0, r0: 0, c1: grid.cols - 1, r1: grid.rows - 1,
@@ -2210,6 +2244,13 @@ public final class HostEngine: @unchecked Sendable {
         let scrollsBefore = stats.scrollsSent
         maybeEmitScroll(frame: frame, bytesPerRow: bytesPerRow)
         let scrolledThisTick = stats.scrollsSent > scrollsBefore
+
+        var formedThisTick = false
+        var attemptedFormThisTick = false
+        var crispEvaluatedThisTick = false
+        if videoNegotiated {
+            videoTickCounter += 1
+        }
 
         // Lossy-first churn tracking (#121): run AFTER scroll detection. If a
         // SCROLL was emitted this tick, keep the exposed residual strip lossless
@@ -2251,6 +2292,40 @@ public final class HostEngine: @unchecked Sendable {
         stats.governorQueueHolds = governor.queueHolds
         stats.governorQueueUS = governor.queueDelayUS
         stats.encodeDutyPercent = Int((governor.encodeDuty ?? 0) * 100)
+
+        // Pre-pack video formation, Point 1 (before Step 5 qualification & Step 6 VP8L):
+        // when `CrispMotionGate` is disabled or ineligible (`> 15 ms` WAN, `< 50 Mbps`
+        // out-of-slow-start link, `Prefer Smooth Motion`, standing queue/loss), form the
+        // region immediately so zero covered tiles are qualified, encoded, or sent.
+        if videoNegotiated,
+           !regionActive,
+           canReformVideo(nowUS: nowUS),
+           (!crispLANMotionGating || !crispGate.isEligible(crispLinkSnapshot(nowUS: nowUS))),
+           preStep5ChurnReady() {
+            if crispLANMotionGating {
+                crispGate.reset()
+            }
+            attemptedFormThisTick = true
+            formRegion(frame: frame, bytesPerRow: bytesPerRow, nowUS: nowUS, coldStart: false)
+            if regionActive {
+                formedThisTick = true
+                var keep = 0
+                for i in 0..<worklistFresh {
+                    let idx = Int(worklist[i])
+                    guard !videoHolds(idx) else { continue }
+                    if keep != i {
+                        worklist[keep] = worklist[i]
+                        hashResults[keep] = hashResults[i]
+                    }
+                    keep += 1
+                }
+                if keep < worklist.count {
+                    worklist.removeSubrange(keep..<worklist.count)
+                }
+                worklistFresh = keep
+            }
+        }
+
         var governorBudget = governor.tokens
         var governorDeferred = 0
         var freshDeferred = 0
@@ -2633,6 +2708,63 @@ public final class HostEngine: @unchecked Sendable {
             }
         }
         governor.rotor = exhaustedAt >= 0 ? exhaustedAt : 0
+
+        // Pre-pack video formation, Point 2 (between Step 5 qualification & Step 6 VP8L):
+        // when `CrispMotionGate` triggers `.backpressure` from governor deferrals or recent
+        // INV-4 capture drops, form before per-tile VP8L encoding runs.
+        if videoNegotiated,
+           !formedThisTick,
+           !attemptedFormThisTick,
+           !regionActive,
+           crispLANMotionGating,
+           (qualTiles.count + governorDeferred) >= Self.pinnedFormMinTiles,
+           canReformVideo(nowUS: nowUS),
+           churningCandidateCount(atLeast: Self.pinnedFormMinTiles) {
+            let linkSnap = crispLinkSnapshot(nowUS: nowUS)
+            if crispGate.wouldFormOnBackpressure(link: linkSnap, nowUS: nowUS, deferredTiles: freshDeferred) {
+                let decision = crispGate.evaluate(
+                    link: linkSnap,
+                    tick: CrispMotionGate.TickMetrics(
+                        nowUS: nowUS,
+                        packedBytes: 0,
+                        heavyTiles: 0,
+                        deferredTiles: freshDeferred,
+                        encodeDurationUS: 0,
+                        droppedBatchesSinceLastCheck: 0
+                    )
+                )
+                crispEvaluatedThisTick = true
+                if case let .formVideo(reason) = decision {
+                    attemptedFormThisTick = true
+                    formRegion(frame: frame, bytesPerRow: bytesPerRow, nowUS: nowUS, coldStart: false)
+                    if regionActive {
+                        formedThisTick = true
+                        recordCrispFormation(reason)
+                        var keep = 0
+                        for q in 0..<qualTiles.count {
+                            let idx = Int(qualTiles[q])
+                            guard !inRegion[idx] else { continue }
+                            if keep != q {
+                                qualTiles[keep] = qualTiles[q]
+                                qualHashes[keep] = qualHashes[q]
+                                lossyTryFlags[keep] = lossyTryFlags[q]
+                            }
+                            keep += 1
+                        }
+                        if keep < qualTiles.count {
+                            qualTiles.removeSubrange(keep..<qualTiles.count)
+                            qualHashes.removeSubrange(keep..<qualHashes.count)
+                        }
+                        let rem = ledger.hasOwed
+                            ? ledger.countRemainingOwed(from: 0, skip: { _ in false }, drop: { videoHolds($0) })
+                            : (0, -1)
+                        governorDeferred = rem.0
+                        governor.rotor = rem.0 > 0 && rem.1 >= 0 ? rem.1 : 0
+                    }
+                }
+            }
+        }
+
         if governorDeferred > 0 {
             governor.noteDeferred()
             // Only mark the host link-limited when the governor is pacing for
@@ -2651,7 +2783,7 @@ public final class HostEngine: @unchecked Sendable {
             }
         }
         stats.governorDeferredTiles += governorDeferred
-        let qualCount = qualTiles.count
+        var qualCount = qualTiles.count
 
         // Per-tile codec choice (§4.3 step 6): parallel per-tile payload
         // encode. Each qualifying tile is extracted into its retention slot
@@ -2885,10 +3017,118 @@ public final class HostEngine: @unchecked Sendable {
             }
         }
 
+        // Pre-pack video formation, Point 3 (between Step 6 scratch encode & Step 7 pack):
+        // evaluate `CrispMotionGate` byte/tile/encode budgets before `cache.pinRef`/`beginStore`
+        // or `ledger.markInflight` mutate state (`INV-1`/`INV-9`).
+        if videoNegotiated,
+           !formedThisTick,
+           !attemptedFormThisTick,
+           !crispEvaluatedThisTick,
+           !regionActive,
+           (qualCount + governorDeferred) >= Self.pinnedFormMinTiles,
+           canReformVideo(nowUS: nowUS),
+           churningCandidateCount(atLeast: Self.pinnedFormMinTiles) {
+            var shouldForm = true
+            var formedReason: CrispMotionGate.FormReason?
+            if crispLANMotionGating {
+                var estBytes = 0
+                var estHeavyTiles = 0
+                for q in 0..<qualCount {
+                    let idx = Int(qualTiles[q])
+                    let hash = qualHashes[q]
+                    let meta = encodeMeta[q]
+                    let (_, _, tw, th) = grid.rect(of: idx)
+                    let tight = UnsafeRawBufferPointer(
+                        start: retention[slot].baseAddress!.advanced(by: q * Self.tileBytes),
+                        count: tw * th * 4
+                    )
+                    if tw == TileGrid.tileSize && th == TileGrid.tileSize,
+                       cache.lookup(hash: hash, tight: tight) != nil {
+                        estBytes += 11
+                    } else {
+                        let storePrefix = (tw == TileGrid.tileSize && th == TileGrid.tileSize
+                            && meta.opcode != Opcode.delta && meta.opcode != Opcode.webp) ? 4 : 0
+                        estBytes += storePrefix + Int(meta.length)
+                        if meta.opcode == Opcode.webpl || meta.opcode == Opcode.webpl10 {
+                            estHeavyTiles += 1
+                        }
+                    }
+                }
+                let tickEncodeUS: UInt64
+                if let encodeStartUS, let encodeTimer {
+                    tickEncodeUS = Self.elapsedUS(encodeTimer(), since: encodeStartUS)
+                } else {
+                    tickEncodeUS = 0
+                }
+                let decision = crispGate.evaluate(
+                    link: crispLinkSnapshot(nowUS: nowUS),
+                    tick: CrispMotionGate.TickMetrics(
+                        nowUS: nowUS,
+                        packedBytes: estBytes,
+                        heavyTiles: estHeavyTiles,
+                        deferredTiles: freshDeferred,
+                        encodeDurationUS: tickEncodeUS,
+                        droppedBatchesSinceLastCheck: 0
+                    )
+                )
+                crispEvaluatedThisTick = true
+                switch decision {
+                case .stayLossless:
+                    stats.crispTicksHeldLossless += 1
+                    shouldForm = false
+                case let .formVideo(reason):
+                    shouldForm = true
+                    formedReason = reason
+                }
+            }
+            if shouldForm {
+                attemptedFormThisTick = true
+                formRegion(frame: frame, bytesPerRow: bytesPerRow, nowUS: nowUS, coldStart: false)
+                if regionActive {
+                    formedThisTick = true
+                    if let reason = formedReason {
+                        recordCrispFormation(reason)
+                    }
+                    var keep = 0
+                    for q in 0..<qualCount {
+                        let idx = Int(qualTiles[q])
+                        guard !inRegion[idx] else { continue }
+                        if keep != q {
+                            qualTiles[keep] = qualTiles[q]
+                            qualHashes[keep] = qualHashes[q]
+                            encodeMeta[keep] = encodeMeta[q]
+                            lossyTryFlags[keep] = lossyTryFlags[q]
+                            retention[slot].baseAddress!.advanced(by: keep * Self.tileBytes)
+                                .copyMemory(
+                                    from: retention[slot].baseAddress!.advanced(by: q * Self.tileBytes),
+                                    byteCount: Self.tileBytes
+                                )
+                            if encodeMeta[keep].opcode != Opcode.raw && encodeMeta[keep].length > 0 {
+                                encodeOut.baseAddress!.advanced(by: keep * Self.tileBytes)
+                                    .copyMemory(
+                                        from: encodeOut.baseAddress!.advanced(by: q * Self.tileBytes),
+                                        byteCount: Int(encodeMeta[keep].length)
+                                    )
+                            }
+                        }
+                        keep += 1
+                    }
+                    if keep < qualTiles.count {
+                        qualTiles.removeSubrange(keep..<qualTiles.count)
+                        qualHashes.removeSubrange(keep..<qualHashes.count)
+                    }
+                    qualCount = keep
+                    let rem = ledger.hasOwed
+                        ? ledger.countRemainingOwed(from: 0, skip: { _ in false }, drop: { videoHolds($0) })
+                        : (0, -1)
+                    governorDeferred = rem.0
+                    governor.rotor = rem.0 > 0 && rem.1 >= 0 ? rem.1 : 0
+                }
+            }
+        }
+
         // Pack (§4.3 step 7): serial fragmentation + packing (arena order matters).
         var capDeferred = 0
-        var packedPayloadBytes = 0
-        var heavyVP8LTiles = 0
         for q in 0..<qualCount {
             // dgram_cnt is a u16 and one tile can span up to 255 datagrams:
             // stop admitting before the count could overflow (a 6K/8K screen
@@ -2961,8 +3201,6 @@ public final class HostEngine: @unchecked Sendable {
             }
 
             let logicalLen = prefixLen + body.count
-            packedPayloadBytes += logicalLen
-            if cacheKind != 2 && (meta.opcode == Opcode.webpl || meta.opcode == Opcode.webpl10) { heavyVP8LTiles += 1 }
             let fragCnt = max(1, (logicalLen + maxFragPayload - 1) / maxFragPayload)
             precondition(fragCnt <= 255, "tile payload cannot exceed 255 fragments")
             var firstDgram = Int32(-1)
@@ -2993,22 +3231,16 @@ public final class HostEngine: @unchecked Sendable {
             stats.tilesSent += 1
         }
 
-        // Video (§4.6): formation, region service
-        // (extract/diff/submit) and dissolve. Runs regardless of
-        // `qualified` — a tick that is *pure* video churn has no records at
-        // all, only encoder frames on the video stream.
+        // Video (§4.6): region service (extract/diff/submit) and dissolve.
+        // Formation ran pre-pack (Points 1–3) so covered tiles never pack obsolete datagrams.
         if videoNegotiated {
-            let tickEncodeUS: UInt64
-            if let encodeStartUS, let encodeTimer {
-                tickEncodeUS = Self.elapsedUS(encodeTimer(), since: encodeStartUS)
-            } else {
-                tickEncodeUS = 0
-            }
-            videoPhase(frame: frame, bytesPerRow: bytesPerRow, dirtyRects: dirtyRects,
-                       demandCount: qualCount + governorDeferred,
-                       packedBytes: packedPayloadBytes, heavyTiles: heavyVP8LTiles,
-                       deferredTiles: freshDeferred + capDeferred,
-                       encodeDurationUS: tickEncodeUS, nowUS: nowUS)
+            serviceActiveVideoAfterPack(
+                frame: frame,
+                bytesPerRow: bytesPerRow,
+                dirtyRects: dirtyRects,
+                formedThisTick: formedThisTick,
+                nowUS: nowUS
+            )
         }
 
         stats.lastTickQualifiedTiles = qualified + governorDeferred + capDeferred

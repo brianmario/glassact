@@ -26,6 +26,8 @@ public import GlassActAV1
 ///
 /// Pure value type; `HybridRegionEncoder` owns it under `rateLock`.
 public struct AdaptiveEffortPolicy: Sendable, Equatable {
+    /// Pixel threshold (`1920×1080`) separating base `Apple7` `floorTier = 1` from `floorTier = 2`.
+    public static let fullHDPixels = 1920 * 1080
     /// Inter-frame work EWMA thresholds (milliseconds) for stepping up and recovering.
     public static let tier1EnterMS = 26.0
     public static let tier1ImmediateMS = 50.0
@@ -57,16 +59,35 @@ public struct AdaptiveEffortPolicy: Sendable, Equatable {
     public static let singlePendingMS = 75.0
     /// Inter-frame work EWMA threshold below which Tier 0 keeps 3 frames in flight.
     public static let triplePendingMaxMS = 30.0
+    /// Sustained Tier-2 inter-frame overload bar (`85 ms`) and consecutive frame count (`4`)
+    /// latching `isComputeOverloaded` so `HostEngine` steps the live region down hitlessly to `HEVC`.
+    public static let overloadFrameMS = 85.0
+    public static let overloadFramesToLatch = 4
 
-    /// Current effort tier: 0 = standard defaults, 1 = fast, 2 = fastest.
-    public private(set) var tier = 0
+    /// Hardware floor tier (`0` on `Apple8+` / Pro-class GPUs; `1` or `2` on base `Apple7`).
+    public private(set) var floorTier: Int
+    /// Current effort tier: 0 = standard defaults, 1 = fast, 2 = fastest (always `>= floorTier`).
+    public private(set) var tier: Int
     /// Smoothed per-frame throughput bottleneck time (ms) on substantial inter frames (0 until measured).
     public private(set) var interWorkMS = 0.0
+    /// Latched `true` after `overloadFramesToLatch` consecutive substantial Tier-2 frames
+    /// `>= overloadFrameMS` with `interWorkMS >= overloadFrameMS`.
+    public private(set) var isComputeOverloaded = false
     private var slowStreak = 0
     private var fastStreak = 0
+    private var overloadStreak = 0
     private var lastStepUpTime = -Double.infinity
 
-    public init() {}
+    public init(isBaseApple7: Bool = false, pixels: Int = 0) {
+        let floor = Self.floorTier(isBaseApple7: isBaseApple7, pixels: pixels)
+        self.floorTier = floor
+        self.tier = floor
+    }
+
+    public static func floorTier(isBaseApple7: Bool, pixels: Int) -> Int {
+        guard isBaseApple7 else { return 0 }
+        return pixels >= fullHDPixels ? 2 : 1
+    }
 
     /// Per-picture effort profile for the current tier (`nil` in Tier 0 = encoder's untouched defaults).
     public var profile: AV1HybridEncoder.EffortProfile? {
@@ -78,34 +99,47 @@ public struct AdaptiveEffortPolicy: Sendable, Equatable {
     }
 
     /// Adaptive pipeline depth (`HybridRegionEncoder.maxPendingFrames`): 3 when keeping up in Tier 0,
-    /// 2 when compute-constrained (1 GPU + 1 CPU overlapped), 1 when severely overloaded (≥ 75 ms/frame).
+    /// 2 when compute-constrained (1 GPU + 1 CPU overlapped), 1 immediately when seeded at
+    /// `floorTier >= 2` (base `Apple7` `>= 1080p`) or when severely overloaded (≥ 75 ms/frame).
     public var maxPendingFrames: Int {
         if tier == 0 && interWorkMS < Self.triplePendingMaxMS { return 3 }
-        if tier >= 2 && interWorkMS >= Self.singlePendingMS { return 1 }
+        if tier >= 2 && (floorTier >= 2 || interWorkMS >= Self.singlePendingMS) { return 1 }
         return 2
     }
 
     /// Seeds a newly formed region's policy from the last region on the same shared encoder so
     /// repeated formations on a slow GPU skip paying another 400 ms Tier-0 key frame, while
-    /// stepping down one tier if auto-scale sharply reduced the region's pixel count.
+    /// stepping down one tier if auto-scale sharply reduced the region's pixel count (never below `floorTier`).
     public mutating func seed(from previous: AdaptiveEffortPolicy, previousPixels: Int, newPixels: Int, now: Double) {
-        guard previous.tier > 0, previousPixels > 0, newPixels > 0 else { return }
+        isComputeOverloaded = false
+        overloadStreak = 0
+        slowStreak = 0
+        fastStreak = 0
+        guard previous.tier > 0, previousPixels > 0, newPixels > 0 else {
+            tier = floorTier
+            interWorkMS = 0
+            return
+        }
         if newPixels * 4 >= previousPixels * 3 {
-            tier = previous.tier
+            tier = max(floorTier, previous.tier)
             interWorkMS = previous.interWorkMS
             lastStepUpTime = now
         } else if previous.tier >= 2 && newPixels * 5 >= previousPixels {
-            tier = 1
+            tier = max(floorTier, 1)
             interWorkMS = 0
             lastStepUpTime = now
+        } else {
+            tier = floorTier
+            interWorkMS = 0
         }
     }
 
-    /// Observes one written frame's timing (`AV1HybridEncoder.Timing`) and updates `tier` / `interWorkMS`.
-    /// Pass `allowRecovery: false` while coding reduced-size frames so quarter-pixel frame times
-    /// never trick a slow GPU into stepping down before returning to full size.
+    /// Observes one written frame's timing (`AV1HybridEncoder.Timing`) and updates `tier` / `interWorkMS` /
+    /// `isComputeOverloaded`. Pass `allowRecovery: false` while coding reduced-size frames so quarter-pixel
+    /// frame times never trick a slow GPU into stepping down before returning to full size.
     public mutating func observe(key: Bool, superblocks: Int, codedShare: Double,
                                  timing: AV1HybridEncoder.Timing,
+                                 encodedAtTier: Int? = nil,
                                  allowRecovery: Bool = true, now: Double) {
         if key {
             let keyMS = (timing.analysis + timing.wall) * 1000
@@ -123,6 +157,7 @@ public struct AdaptiveEffortPolicy: Sendable, Equatable {
         let totalMS = gpuMS + cpuFinishMS + writerMS
         let workMS = max(bottleneckMS, totalMS * Self.serialLatencyWeight)
         observeSubstantialInter(milliseconds: workMS, codedShare: codedShare,
+                                encodedAtTier: encodedAtTier,
                                 allowRecovery: allowRecovery, now: now)
     }
 
@@ -139,25 +174,40 @@ public struct AdaptiveEffortPolicy: Sendable, Equatable {
             return
         }
         if target > tier {
-            tier = target
-            slowStreak = 0
-            fastStreak = 0
-            lastStepUpTime = now
+            stepUp(to: target, now: now)
         }
     }
 
     /// Direct observation hook for deterministic unit tests.
     public mutating func observeSubstantialInter(milliseconds workMS: Double,
                                                  codedShare: Double = 1.0,
+                                                 encodedAtTier: Int? = nil,
                                                  allowRecovery: Bool = true,
                                                  now: Double) {
         guard workMS > 0 else { return }
+        let activeEncodedTier = encodedAtTier ?? tier
         interWorkMS = interWorkMS == 0 ? workMS : interWorkMS * 0.65 + workMS * 0.35
+
+        if activeEncodedTier >= 2 {
+            if workMS >= Self.overloadFrameMS {
+                overloadStreak += 1
+                if overloadStreak >= Self.overloadFramesToLatch && interWorkMS >= Self.overloadFrameMS {
+                    isComputeOverloaded = true
+                }
+            } else {
+                overloadStreak = 0
+            }
+        } else {
+            overloadStreak = 0
+        }
+
         // A 25 % partial window taking 15 ms extrapolates to 60 ms full-screen;
         // require projected full-frame work to stay under the recovery bar too
         // so corner updates never drop a slow GPU out of Tier 2.
         let projectedFullMS = workMS / max(Self.substantialMinShare, min(1.0, codedShare))
-        let canRecover = allowRecovery && now - lastStepUpTime >= Self.recoverHoldSeconds
+        let canRecover = allowRecovery
+            && !isComputeOverloaded
+            && now - lastStepUpTime >= Self.recoverHoldSeconds
 
         switch tier {
         case 0:
@@ -180,10 +230,12 @@ public struct AdaptiveEffortPolicy: Sendable, Equatable {
                 if slowStreak >= Self.slowFramesToStepUp { stepUp(to: 2, now: now) }
             } else {
                 slowStreak = 0
-                if canRecover && interWorkMS <= Self.tier1RecoverMS && projectedFullMS <= Self.tier1RecoverMS {
+                if canRecover && tier > floorTier
+                    && interWorkMS <= Self.tier1RecoverMS
+                    && projectedFullMS <= Self.tier1RecoverMS {
                     fastStreak += 1
                     if fastStreak >= Self.fastFramesToRecover {
-                        tier = 0
+                        tier = max(floorTier, 0)
                         fastStreak = 0
                     }
                 } else {
@@ -192,10 +244,12 @@ public struct AdaptiveEffortPolicy: Sendable, Equatable {
             }
         default:
             slowStreak = 0
-            if canRecover && interWorkMS <= Self.tier2RecoverMS && projectedFullMS <= Self.tier2RecoverMS {
+            if canRecover && tier > floorTier
+                && interWorkMS <= Self.tier2RecoverMS
+                && projectedFullMS <= Self.tier2RecoverMS {
                 fastStreak += 1
                 if fastStreak >= Self.fastFramesToRecover {
-                    tier = 1
+                    tier = max(floorTier, 1)
                     fastStreak = 0
                     lastStepUpTime = now  // require another hold window before dropping all the way to 0
                 }
@@ -206,9 +260,10 @@ public struct AdaptiveEffortPolicy: Sendable, Equatable {
     }
 
     private mutating func stepUp(to next: Int, now: Double) {
-        tier = next
+        tier = min(2, max(floorTier, next))
         slowStreak = 0
         fastStreak = 0
+        overloadStreak = 0
         lastStepUpTime = now
     }
 }

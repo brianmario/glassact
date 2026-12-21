@@ -1,4 +1,5 @@
 internal import AV1Encoder
+import Darwin
 public import Foundation
 public import Metal
 
@@ -58,6 +59,46 @@ public enum AV1ShaderSource {
         guard let device = MTLCreateSystemDefaultDevice() else { return false }
         return device.supportsFamily(.apple7) && !device.name.localizedCaseInsensitiveContains("paravirtual")
     }
+
+    /// Number of physical Performance CPU cores (`hw.perflevel0.physicalcpu`), falling back to
+    /// `ProcessInfo.processInfo.activeProcessorCount` when the sysctl is unavailable.
+    public static var performanceCoreCount: Int {
+        var count: Int32 = 0
+        var size = MemoryLayout<Int32>.size
+        if sysctlbyname("hw.perflevel0.physicalcpu", &count, &size, nil, 0) == 0, count > 0 {
+            return Int(count)
+        }
+        return max(1, ProcessInfo.processInfo.activeProcessorCount)
+    }
+
+    /// Pure predicate distinguishing base `Apple7` devices (M1 / A14 with `<= 4` Performance CPU
+    /// cores and no `Apple8+` GPU family support) from higher-bandwidth M1 Pro/Max/Ultra (`6–16`
+    /// P-cores), `Apple8+` (M2+) GPUs, and paravirtual VM devices.
+    public static func isBaseApple7(
+        supportsApple7: Bool,
+        supportsApple8: Bool,
+        deviceName: String,
+        performanceCores: Int
+    ) -> Bool {
+        guard supportsApple7,
+              !supportsApple8,
+              !deviceName.localizedCaseInsensitiveContains("paravirtual") else {
+            return false
+        }
+        return performanceCores <= 4
+    }
+
+    /// True when the default system Metal GPU is a base `Apple7` device (`<= 4` P-cores, e.g. base M1).
+    /// Implemented strictly in Swift so `libglassact_rust.a` retains zero static `_MTL*` symbols.
+    public static let isBaseApple7GPU: Bool = {
+        guard let device = MTLCreateSystemDefaultDevice() else { return false }
+        return isBaseApple7(
+            supportsApple7: device.supportsFamily(.apple7),
+            supportsApple8: device.supportsFamily(.apple8),
+            deviceName: device.name,
+            performanceCores: performanceCoreCount
+        )
+    }()
 
     /// `Sources/`, or the app's copy of the kernels' part of it.
     static let sourceRoot = bundledSourceRoot(in: Bundle.main) ?? sourceTreeRoot

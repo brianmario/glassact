@@ -382,6 +382,7 @@ extension HostEngine {
         }
         stats.lossyFirstPaintsSent += 1
         stats.bytesOut += encoded.count
+        lastLossyFirstPaintBytes = encoded.count
         transport.sendVideo(Data(encoded))
         return true
     }
@@ -417,6 +418,26 @@ extension HostEngine {
             }
         }
         kfActive = false
+        lastLossyFirstPaintBytes = 0
+    }
+
+    /// Known link throughput (bytes/s) for sizing a striped keyframe's stream-drain allowance,
+    /// or `0` when the link has no throughput or cap evidence yet.
+    func knownKeyframeLinkBytesPerSecond(nowUS: UInt64) -> Int {
+        var ceiling = 0
+        let linkCap = linkCapacityBytesPerSecond
+        if linkCap > 0 { ceiling = linkCap }
+        if case let .capped(cap) = rateLimit, cap > 0 {
+            ceiling = ceiling > 0 ? min(ceiling, cap) : cap
+        }
+        if ceiling > 0 { return ceiling }
+        if videoRate.rate > 0 { return videoRate.rate }
+        let rx = linkEstimate.deliveredBytesPerSecond(nowUS: nowUS)
+        if rx > 0 { return rx }
+        if !governor.slowStart && !governor.isEncodeBound {
+            return governor.autoRate
+        }
+        return 0
     }
 
     /// The stream is reliable, so a missing ACK means a stalled/apply-failed
@@ -424,7 +445,16 @@ extension HostEngine {
     /// cold (the §4.4 rule) and let the tile path repaint.
     func resolveKeyframeTimeout(nowUS: UInt64) {
         guard kfActive else { return }
-        let budget = max(5 &* srttUS, 2_000_000) &+ UInt64(kfSentBytes / 50)
+        let streamBytes = max(kfSentBytes, kfSentBytes + lastLossyFirstPaintBytes)
+        let knownRate = knownKeyframeLinkBytesPerSecond(nowUS: nowUS)
+        let serializationUS: UInt64
+        if knownRate > 0 {
+            let clampedRate = min(50_000_000, max(125_000, knownRate))
+            serializationUS = min(13_000_000, UInt64(streamBytes) &* 1_000_000 / UInt64(clampedRate))
+        } else {
+            serializationUS = UInt64(streamBytes / 50)
+        }
+        let budget = max(5 &* srttUS, 2_000_000) &+ serializationUS
         guard Self.elapsedUS(nowUS, since: kfSentUS) >= budget else { return }
         for row in kfBox.r0...kfBox.r1 {
             for col in kfBox.c0...kfBox.c1 {
@@ -432,5 +462,6 @@ extension HostEngine {
             }
         }
         kfActive = false
+        lastLossyFirstPaintBytes = 0
     }
 }
