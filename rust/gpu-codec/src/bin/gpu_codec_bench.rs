@@ -187,7 +187,7 @@ fn main() {
             "mode overlay legend: SkipZero=dim-gray · SkipGolden=gold · GlobalSkip=cyan · Inter=blue · Solid=violet · Palette=green · IBC=magenta · Cache=lime · IntraCoarse=orange · IntraChecker=red"
         );
         println!(
-            "err64 heatmap legend: 0(exact)=clean-green · 1..48(Tier2 transparent)=teal · 49..96(Tier1C mild)=yellow · 97..180(Tier1B mod)=orange · >180(Tier1A severe)=crimson"
+            "err64 heatmap legend: 0(exact)=clean-green · 1..24(Tier2 transparent)=teal · 25..48(Tier1C mild)=yellow · 49..96(Tier1B mod)=orange · >96(Tier1A severe)=crimson"
         );
     }
 
@@ -1073,7 +1073,7 @@ fn report_vp8l_comparison(
     );
 
     let mut comp_bgra = Vec::with_capacity(base.width * base.height * 4);
-    for thresh in [32u16, 48, 64, 80, 96] {
+    for thresh in [24u16, 32, 48, 64, 80, 96] {
         comp_bgra.clear();
         comp_bgra.extend_from_slice(final_dec_bgra);
         let mut tier1_tiles = 0usize;

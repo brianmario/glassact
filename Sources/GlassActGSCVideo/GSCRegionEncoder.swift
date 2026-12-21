@@ -194,6 +194,7 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
 
     public static let postMotionRefineMinQ = 20
     public static let postMotionRefineStepDownQ = 5
+    public static let postMotionRefine444MaxQ = 35
     public static let postMotionRefineDelayUS: UInt64 = 150_000
 
     // MARK: - Rate & Bench Configuration
@@ -714,36 +715,17 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
                 }
                 if self.fixedQ == nil {
                     self.rate.wrote(bytes: outLen, actualCoded: hadChangedMap ? nil : actualCoded64)
-                    let effortClamped420 = (rateFlags & UInt32(GGSC_RATE_FLAG_EFFORT_FAST)) != 0
-                    if isRefinePass || !GSCAdaptiveEffortPolicy.allowsPostMotionRefine(forTier: postTier) {
-                        self.unrefinedMotionCoded64 = 0
-                        self.lastHighQ = 0
-                        self.pendingPostMotionRefine.store(false, ordering: .relaxed)
-                    } else if isKey {
-                        if effortClamped420,
-                           (self.rate.linkBitsPerSecond ?? Int.max) >= Self.provenThinCapBps {
-                            self.unrefinedMotionCoded64 = sbTotal64
-                            self.lastHighQ = max(qChosen, Self.postMotionRefineMinQ)
-                            self.lastHighQTimeUS = timeUS
-                            self.pendingPostMotionRefine.store(true, ordering: .relaxed)
-                        } else {
-                            self.unrefinedMotionCoded64 = 0
-                            self.lastHighQ = 0
-                            self.pendingPostMotionRefine.store(false, ordering: .relaxed)
-                        }
-                    } else if actualCoded64 > settleCap64 {
-                        if (qChosen >= Self.postMotionRefineMinQ || effortClamped420),
-                           (self.rate.linkBitsPerSecond ?? Int.max) >= Self.provenThinCapBps {
-                            self.unrefinedMotionCoded64 = max(self.unrefinedMotionCoded64, actualCoded64)
-                            self.lastHighQ = effortClamped420 ? max(qChosen, Self.postMotionRefineMinQ) : qChosen
-                            self.lastHighQTimeUS = timeUS
-                            self.pendingPostMotionRefine.store(true, ordering: .relaxed)
-                        } else if actualCoded64 >= max(1, sbTotal64 / 2) {
-                            self.unrefinedMotionCoded64 = 0
-                            self.lastHighQ = 0
-                            self.pendingPostMotionRefine.store(false, ordering: .relaxed)
-                        }
-                    }
+                    self.updatePostMotionRefineLocked(
+                        isKey: isKey,
+                        isRefinePass: isRefinePass,
+                        postTier: postTier,
+                        qChosen: qChosen,
+                        rateFlags: rateFlags,
+                        actualCoded64: actualCoded64,
+                        sbTotal64: sbTotal64,
+                        settleCap64: settleCap64,
+                        timeUS: timeUS
+                    )
                 }
                 guard !self.configSent, isKey else { return (nil, snap) }
                 let cfg = Self.makeConfig(enablePatchCache: ctx.enablePatchCache)
@@ -953,31 +935,17 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
             if let wroteBytes {
                 let actual = coded64 ?? lastEstimatedCoded64
                 rate.wrote(bytes: wroteBytes, actualCoded: hasMap ? nil : actual)
-                let effortClamped420 = (flags & UInt32(GGSC_RATE_FLAG_EFFORT_FAST)) != 0
-                if refine || !GSCAdaptiveEffortPolicy.allowsPostMotionRefine(forTier: tier) {
-                    unrefinedMotionCoded64 = 0
-                    lastHighQ = 0
-                    pendingPostMotionRefine.store(false, ordering: .relaxed)
-                } else if forceKey {
-                    if effortClamped420,
-                       (rate.linkBitsPerSecond ?? Int.max) >= Self.provenThinCapBps {
-                        unrefinedMotionCoded64 = sbCount
-                        lastHighQ = max(q, Self.postMotionRefineMinQ)
-                        lastHighQTimeUS = timeUS
-                        pendingPostMotionRefine.store(true, ordering: .relaxed)
-                    } else {
-                        unrefinedMotionCoded64 = 0
-                        lastHighQ = 0
-                        pendingPostMotionRefine.store(false, ordering: .relaxed)
-                    }
-                } else if actual > settleCap64,
-                          (q >= Self.postMotionRefineMinQ || effortClamped420),
-                          (rate.linkBitsPerSecond ?? Int.max) >= Self.provenThinCapBps {
-                    unrefinedMotionCoded64 = max(unrefinedMotionCoded64, actual)
-                    lastHighQ = effortClamped420 ? max(q, Self.postMotionRefineMinQ) : q
-                    lastHighQTimeUS = timeUS
-                    pendingPostMotionRefine.store(true, ordering: .relaxed)
-                }
+                updatePostMotionRefineLocked(
+                    isKey: forceKey,
+                    isRefinePass: refine,
+                    postTier: tier,
+                    qChosen: q,
+                    rateFlags: flags,
+                    actualCoded64: actual,
+                    sbTotal64: sbCount,
+                    settleCap64: settleCap64,
+                    timeUS: timeUS
+                )
             }
             return (q, refine, flags, tier, aimed)
         }
@@ -1003,6 +971,50 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
             unrefinedMotionCoded64 = 0
             lastHighQ = 0
             pendingPostMotionRefine.store(false, ordering: .relaxed)
+        }
+    }
+
+    private func updatePostMotionRefineLocked(
+        isKey: Bool,
+        isRefinePass: Bool,
+        postTier: Int,
+        qChosen: Int,
+        rateFlags: UInt32,
+        actualCoded64: Int,
+        sbTotal64: Int,
+        settleCap64: Int,
+        timeUS: UInt64
+    ) {
+        let effortClamped420 = (rateFlags & UInt32(GGSC_RATE_FLAG_EFFORT_FAST)) != 0
+        let linkCapBps = rate.linkBitsPerSecond ?? Int.max
+        let wantsChroma444Refine = effortClamped420 && linkCapBps >= Self.chroma420CapBps
+        if isRefinePass || !GSCAdaptiveEffortPolicy.allowsPostMotionRefine(forTier: postTier) {
+            unrefinedMotionCoded64 = 0
+            lastHighQ = 0
+            pendingPostMotionRefine.store(false, ordering: .relaxed)
+        } else if isKey {
+            if wantsChroma444Refine {
+                unrefinedMotionCoded64 = sbTotal64
+                lastHighQ = max(qChosen, Self.postMotionRefineMinQ)
+                lastHighQTimeUS = timeUS
+                pendingPostMotionRefine.store(true, ordering: .relaxed)
+            } else {
+                unrefinedMotionCoded64 = 0
+                lastHighQ = 0
+                pendingPostMotionRefine.store(false, ordering: .relaxed)
+            }
+        } else if actualCoded64 > settleCap64 {
+            let wantsHighQRefine = qChosen >= Self.postMotionRefineMinQ && linkCapBps >= Self.provenThinCapBps
+            if wantsHighQRefine || wantsChroma444Refine {
+                unrefinedMotionCoded64 = max(unrefinedMotionCoded64, actualCoded64)
+                lastHighQ = wantsChroma444Refine ? max(qChosen, Self.postMotionRefineMinQ) : qChosen
+                lastHighQTimeUS = timeUS
+                pendingPostMotionRefine.store(true, ordering: .relaxed)
+            } else if actualCoded64 >= max(1, sbTotal64 / 2) {
+                unrefinedMotionCoded64 = 0
+                lastHighQ = 0
+                pendingPostMotionRefine.store(false, ordering: .relaxed)
+            }
         }
     }
 
@@ -1042,7 +1054,12 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
                 coded64 = max(c, min(sbTotal64, max(1, (unrefinedMotionCoded64 * 3 + 3) / 4)))
                 hasMap = false
                 refine = true
-                maxQOverride = max(rate.minQ, lastHighQ - Self.postMotionRefineStepDownQ)
+                let steppedDownQ = max(rate.minQ, lastHighQ - Self.postMotionRefineStepDownQ)
+                if (rate.linkBitsPerSecond ?? Int.max) >= Self.chroma420CapBps {
+                    maxQOverride = min(Self.postMotionRefine444MaxQ, steppedDownQ)
+                } else {
+                    maxQOverride = steppedDownQ
+                }
                 pendingPostMotionRefine.store(false, ordering: .relaxed)
             } else {
                 coded64 = c

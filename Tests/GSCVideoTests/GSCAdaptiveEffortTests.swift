@@ -128,9 +128,35 @@ import Testing
         }
         #expect(holdCheck.tier == 0 && holdCheck.maxPendingFrames == 3)
 
-        // 2. Compute overload latch: requires 4 consecutive substantial frames encoded AT Tier 2 >= 85 ms with EWMA >= 85 ms.
+        // 2. Compute overload latch & H2 2-frame immediate guard on `floorTier == 0`:
+        //    a single 130 ms Tier-0 spike followed by fast 14 ms frames must NOT step a fast GPU
+        //    into 4:2:0 Tier 1/2, whereas 2 consecutive >= 120 ms frames step to Tier 2 (and a
+        //    single >= 240 ms emergency stall steps to Tier 2 immediately).
+        var spike = GSCAdaptiveEffortPolicy(isBaseApple7: false, pixels: 3682 * 2380)
+        spike.observeInter(milliseconds: 130.0, codedShare: 0.90, encodedAtTier: 0, now: 1.0)
+        #expect(spike.tier == 0, "single 130 ms spike on floorTier == 0 must keep Tier 0 4:4:4")
+        spike.observeInter(milliseconds: 14.0, codedShare: 0.90, encodedAtTier: 0, now: 1.05)
+        spike.observeInter(milliseconds: 14.0, codedShare: 0.90, encodedAtTier: 0, now: 1.10)
+        #expect(spike.tier == 0, "fast 14 ms frames after a single transient spike must not step up")
+
+        var emergency1 = GSCAdaptiveEffortPolicy(isBaseApple7: false, pixels: 3682 * 2380)
+        emergency1.observeInter(milliseconds: 185.0, codedShare: 0.90, encodedAtTier: 0, now: 1.0)
+        #expect(emergency1.tier == 1, "single >= 180 ms emergency stall steps to Tier 1")
+        var emergency2 = GSCAdaptiveEffortPolicy(isBaseApple7: false, pixels: 3682 * 2380)
+        emergency2.observeInter(milliseconds: 245.0, codedShare: 0.90, encodedAtTier: 0, now: 1.0)
+        #expect(emergency2.tier == 2, "single >= 240 ms emergency stall steps to Tier 2")
+
+        // Recovery projection clamp (`max(0.50, clampedShare)`): 5 ms frames at 25% share project
+        // to `5 / 0.50 = 10 ms <= 15 ms` and recover Tier 1 -> Tier 0 after the 5 s hold.
+        for i in 0..<8 {
+            emergency1.observeInter(milliseconds: 5.0, codedShare: 0.25, encodedAtTier: 1, now: 6.5 + Double(i) * 0.05)
+        }
+        #expect(emergency1.tier == 0, "fast 5 ms 25%-window updates must recover Tier 1 -> Tier 0")
+
         var ov = GSCAdaptiveEffortPolicy(isBaseApple7: false, pixels: 3682 * 2380)
-        // A 130 ms Tier-0 frame steps up to Tier 2, resetting interWorkMS and NOT counting as a Tier-2 overload frame.
+        // Two consecutive 130 ms Tier-0 frames step up to Tier 2, resetting interWorkMS and NOT counting as Tier-2 overload frames.
+        ov.observeInter(milliseconds: 130.0, codedShare: 0.90, encodedAtTier: 0, now: 0.95)
+        #expect(ov.tier == 0)
         ov.observeInter(milliseconds: 130.0, codedShare: 0.90, encodedAtTier: 0, now: 1.0)
         #expect(ov.tier == 2 && !ov.isComputeOverloaded)
 
@@ -259,9 +285,11 @@ import Testing
     @Test func crossDissolveSeedPreservesHoldTimerRecoversAcrossShortBurstsAndTightensJND() {
         let px = 3528 * 2142
         var burst1 = GSCAdaptiveEffortPolicy(isBaseApple7: false, pixels: px)
-        // Transient background spike at t = 1.0 steps to Tier 2.
+        // Two consecutive 125 ms transient background spikes at t = 0.95..1.0 step to Tier 2 (`!isSustainedStepUp`).
+        burst1.observeInter(milliseconds: 125.0, codedShare: 0.90, encodedAtTier: 0, now: 0.95)
+        #expect(burst1.tier == 0)
         burst1.observeInter(milliseconds: 125.0, codedShare: 0.90, encodedAtTier: 0, now: 1.0)
-        #expect(burst1.tier == 2)
+        #expect(burst1.tier == 2 && !burst1.isSustainedStepUp)
 
         // Short 2 s bursts dissolving and re-forming every 2.5 s (each < 5 s recoverHoldSeconds!):
         // because `seed` preserves `lastStepUpTime` and same-resolution `fastStreak`, 4 fast frames
@@ -282,16 +310,35 @@ import Testing
         }
         #expect(burst3.tier == 1, "preserved lastStepUpTime + fastStreak across short dissolves must recover 2 -> 1")
 
-        // Idle decay: if a `floorTier == 0` GPU goes idle for >= 15 s (`idleDecaySeconds`), `seed()`
-        // decays stale transient tiers (`2 -> 1` after 16 s, `2 -> 0` after 31 s), while base Apple7
-        // (`floorTier == 2`) never decays below its hardware floor!
+        // M5 idle decay: `seed()` caps decay to at most 1 tier per formation (`2 -> 1` even after 31.5 s
+        // idle, then `1 -> 0` on a subsequent formation >= 15 s later), while sustained slow-inter
+        // step-ups (`isSustainedStepUp == true`) hold for `60 s` (`sustainedIdleDecaySeconds`), and
+        // base Apple7 (`floorTier == 2`) never decays below its hardware floor!
         var idleAfter16 = GSCAdaptiveEffortPolicy(isBaseApple7: false, pixels: px)
         idleAfter16.seed(from: burst1, previousPixels: px, newPixels: px, now: 17.5)
         #expect(idleAfter16.tier == 1)
 
         var idleAfter31 = GSCAdaptiveEffortPolicy(isBaseApple7: false, pixels: px)
         idleAfter31.seed(from: burst1, previousPixels: px, newPixels: px, now: 32.5)
-        #expect(idleAfter31.tier == 0)
+        #expect(idleAfter31.tier == 1, "single formation must decay by at most 1 tier (2 -> 1)")
+        var secondIdle = GSCAdaptiveEffortPolicy(isBaseApple7: false, pixels: px)
+        secondIdle.seed(from: idleAfter31, previousPixels: px, newPixels: px, now: 48.0)
+        #expect(secondIdle.tier == 0, "second formation after another >= 15 s idle decays 1 -> 0")
+
+        var sustainedSlow = GSCAdaptiveEffortPolicy(isBaseApple7: false, pixels: px)
+        for i in 0..<3 {
+            sustainedSlow.observeInter(milliseconds: 42.0, codedShare: 0.80, encodedAtTier: 0, now: 1.0 + Double(i) * 0.05)
+        }
+        for i in 0..<3 {
+            sustainedSlow.observeInter(milliseconds: 58.0, codedShare: 0.80, encodedAtTier: 1, now: 1.2 + Double(i) * 0.05)
+        }
+        #expect(sustainedSlow.tier == 2 && sustainedSlow.isSustainedStepUp)
+        var sustainedAt45 = GSCAdaptiveEffortPolicy(isBaseApple7: false, pixels: px)
+        sustainedAt45.seed(from: sustainedSlow, previousPixels: px, newPixels: px, now: 46.0)
+        #expect(sustainedAt45.tier == 2, "sustained slow GPU must not decay before 60 s idle")
+        var sustainedAt65 = GSCAdaptiveEffortPolicy(isBaseApple7: false, pixels: px)
+        sustainedAt65.seed(from: sustainedSlow, previousPixels: px, newPixels: px, now: 66.0)
+        #expect(sustainedAt65.tier == 1, "sustained slow GPU decays at most 1 tier after >= 60 s idle")
 
         var apple7Hi = GSCAdaptiveEffortPolicy(isBaseApple7: true, pixels: px)
         apple7Hi.observeInter(milliseconds: 60.0, codedShare: 0.80, encodedAtTier: 2, now: 1.0)
@@ -612,7 +659,50 @@ import Testing
             host.tick(nowUS: link.nowUS)
         }
         #expect(host.activeVideoCodec == VideoCodec.av1)
-        #expect(gscStarts == 1, "subsequent regions on the same grid must skip GSC4 directly")
+        #expect(gscStarts == 1, "subsequent regions on the same grid before 60 s cooldown must skip GSC4 directly")
+
+        // M2 cooldown: at t = 30 s (< 60 s), re-forming still skips GSC4; while AV1 is active at t = 65 s,
+        // `upgradeRegionCodec` does not disrupt the live stream; once dissolved and re-formed at t = 66 s
+        // (>= stepDownAtUS + 60 s), `formRegion` retries GSC4!
+        link.advance(toUS: 30_000_000)
+        host.dissolveRegion(nowUS: 30_000_000)
+        for step in 0..<4 {
+            let fn = makeNoiseFrame(seed: UInt64(400 + step), width: 512, height: 320)
+            let t = UInt64(30_100_000 + step * 16_667)
+            link.advance(toUS: t)
+            fn.withUnsafeBytes {
+                host.encodeTick(frame: $0, bytesPerRow: 512 * 4, dirtyRects: nil, captureTimestampUS: t, nowUS: t)
+            }
+            link.advance(toUS: t + 5_000)
+            viewer.tick(nowUS: link.nowUS)
+        }
+        #expect(host.activeVideoCodec == VideoCodec.av1 && gscStarts == 1)
+
+        link.advance(toUS: 64_900_000)
+        let fKeepAlive = makeNoiseFrame(seed: 450, width: 512, height: 320)
+        fKeepAlive.withUnsafeBytes {
+            host.encodeTick(frame: $0, bytesPerRow: 512 * 4, dirtyRects: nil, captureTimestampUS: 64_900_000, nowUS: 64_900_000)
+        }
+        link.advance(toUS: 65_000_000)
+        host.tick(nowUS: 65_000_000)
+        #expect(host.activeVideoCodec == VideoCodec.av1 && gscStarts == 1,
+                "live fallback region must not be disrupted mid-stream when 60 s cooldown expires")
+
+        link.advance(toUS: 65_500_000)
+        host.dissolveRegion(nowUS: 65_500_000)
+        for step in 0..<4 {
+            let fn = makeNoiseFrame(seed: UInt64(500 + step), width: 512, height: 320)
+            let t = UInt64(66_000_000 + step * 16_667)
+            link.advance(toUS: t)
+            fn.withUnsafeBytes {
+                host.encodeTick(frame: $0, bytesPerRow: 512 * 4, dirtyRects: nil, captureTimestampUS: t, nowUS: t)
+            }
+            link.advance(toUS: t + 5_000)
+            viewer.tick(nowUS: link.nowUS)
+        }
+        #expect(host.activeVideoCodec == VideoCodec.gsc4 && gscStarts == 2,
+                "new region formed after 60 s cooldown must retry GSC4")
+        #expect(!host.gsc4UnavailableForCurrentGrid && host.gsc4StepDownAtUS == 0)
 
         // 2. When GSC4 is the ONLY negotiated codec, overload keeps GSC4 alive rather than killing video.
         let soloTransport = RecordingTransport()
@@ -690,6 +780,74 @@ import Testing
         #expect(tandemHost.isVideoTandem && tandemHost.activeVideoRegionCount == 2,
                 "stepping down overloaded GSC4 on 120 Hz multi-region session must unlock 2-region tandem")
         #expect(tandemHost.stats.videoCodecStepDowns == 1)
+    }
+
+    @Test func postMotionRefineCapsQuantizerForFull444At5KAndSkipsWastedSub6MbitEffortRefines() {
+        let q = DispatchQueue(label: "test.gsc.h3.l1")
+        let clamp420 = UInt32(GGSC_RATE_FLAG_CLAMP_CHROMA_420)
+
+        // 1. H3: 5K (5120×2880 = 3,600 SBs) uncapped high-churn motion reaching q >= 41 must still
+        //    cap the post-motion refine pass at q <= 35 (`postMotionRefine444MaxQ < 36`) so the
+        //    refine pass runs in full 4:4:4 (`CLAMP_CHROMA_420 == 0`) instead of settling in 4:2:0!
+        let enc5K = GSCRegionEncoder(callbackQueue: q)
+        _ = enc5K.simulateFrameDecisionForTesting(
+            width: 5120, height: 2880, forceKey: true, coded64: 3600,
+            timeUS: 10_000, complexity: 1.5, wroteBytes: 450_000
+        )
+        var tUS: UInt64 = 26_667
+        var lastMotionQ = 0
+        for _ in 0..<8 {
+            let dec = enc5K.simulateFrameDecisionForTesting(
+                width: 5120, height: 2880, forceKey: false, coded64: 3600,
+                timeUS: tUS, wroteBytes: 380_000
+            )
+            lastMotionQ = dec.q
+            tUS += 16_667
+        }
+        #expect(lastMotionQ >= 41, "5K high-churn motion must reach q >= 41 (got \(lastMotionQ))")
+        #expect(enc5K.needsPostMotionRefine)
+
+        let refine5K = enc5K.simulateFrameDecisionForTesting(
+            width: 5120, height: 2880, forceKey: false, coded64: 0,
+            timeUS: tUS + GSCRegionEncoder.postMotionRefineDelayUS + 10_000,
+            wroteBytes: 90_000
+        )
+        #expect(refine5K.isRefinePass)
+        #expect(refine5K.q <= GSCRegionEncoder.postMotionRefine444MaxQ,
+                "5K refine on >= 6 Mbps link must cap q <= 35 (got \(refine5K.q) after motion q=\(lastMotionQ))")
+        #expect((refine5K.rateFlags & clamp420) == 0,
+                "5K refine on >= 6 Mbps link must heal in full 4:4:4 (flags=\(refine5K.rateFlags))")
+
+        // 2. L1: Under a sub-6 Mbit/s cap (e.g. 4.0 Mbit/s >= provenThinCapBps 2.9 Mbit/s),
+        //    `CLAMP_CHROMA_420` is forced by the link cap anyway, so effort-clamped keyframes
+        //    (and low-Q effort-clamped frames with q < 20) must NOT arm a wasted 4:2:0 refine pass,
+        //    whereas genuinely high-Q motion (`q >= 20`) at 4.0 Mbit/s still refines luminance.
+        let encSub6 = GSCRegionEncoder(callbackQueue: q)
+        encSub6.fixedEffortTier = 2
+        encSub6.setBitrateCap(4_000_000)
+        _ = encSub6.simulateFrameDecisionForTesting(
+            width: 1920, height: 1080, forceKey: true, coded64: 510,
+            timeUS: 10_000, complexity: 0.4, wroteBytes: 40_000
+        )
+        #expect(!encSub6.needsPostMotionRefine,
+                "effort-clamped keyframe under a < 6 Mbps cap must not arm a wasted 4:2:0 refine")
+
+        let lowQInter = encSub6.simulateFrameDecisionForTesting(
+            width: 1920, height: 1080, forceKey: false, coded64: 60,
+            timeUS: 110_000, wroteBytes: 1_500
+        )
+        if lowQInter.q < GSCRegionEncoder.postMotionRefineMinQ {
+            #expect(!encSub6.needsPostMotionRefine,
+                    "q < 20 effort-clamped inter frame under < 6 Mbps cap must not arm refine")
+        }
+
+        let highQInter = encSub6.simulateFrameDecisionForTesting(
+            width: 1920, height: 1080, forceKey: false, coded64: 510,
+            timeUS: 130_000, wroteBytes: 65_000
+        )
+        #expect(highQInter.q >= GSCRegionEncoder.postMotionRefineMinQ)
+        #expect(encSub6.needsPostMotionRefine,
+                "high-Q motion at 4 Mbps (>= 2.9 Mbps) must still arm luminance settle refine")
     }
 }
 

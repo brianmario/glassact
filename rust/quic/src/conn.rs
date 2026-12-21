@@ -857,8 +857,9 @@ impl<C: Controller> Connection<C> {
         self.ping_pending = true;
     }
 
-    /// Resets RTT estimators for an active path migration and queues a full-MTU (`>= 1200 B`)
-    /// 1-RTT PING + PADDING probe packet on the next `poll_transmit`.
+    /// Resets RTT estimators for an active path migration and queues a full-session-MTU
+    /// (`self.max_packet.min(peer_max_udp).max(1200)`) 1-RTT PING + PADDING probe packet on
+    /// the next `poll_transmit`.
     pub fn send_mtu_ping(&mut self) {
         self.ping_pending = true;
         self.pad_next_app_to_mtu = true;
@@ -2556,9 +2557,15 @@ impl<C: Controller> Connection<C> {
 
         if self.pad_next_app_to_mtu {
             self.pad_next_app_to_mtu = false;
+            let peer_cap = self
+                .peer_tp
+                .as_ref()
+                .map_or(self.peer_max_udp, |tp| tp.max_udp_payload_size as usize);
+            let target_mtu = self.max_packet.min(peer_cap).max(MIN_INITIAL_UDP);
+            let pad_to = target_mtu.min(out_len);
             let cur_total = w.pos + TAG_LEN;
-            if cur_total < MIN_INITIAL_UDP && out_len >= MIN_INITIAL_UDP {
-                w.pad_zeros(MIN_INITIAL_UDP - cur_total);
+            if out_len >= MIN_INITIAL_UDP && cur_total < pad_to {
+                w.pad_zeros(pad_to - cur_total);
             }
         }
 
@@ -2823,7 +2830,8 @@ mod audio_tests {
         assert_eq!(viewer.rec.min_rtt, 40_000);
         assert_eq!(viewer.rec.smoothed_rtt, 40_000);
 
-        // Trigger path migration MTU ping: must emit >= 1200 B UDP payload and re-seed RTT to 2 ms.
+        // Trigger path migration MTU ping: must emit the negotiated session UDP payload size (1232 B)
+        // rather than under-validating with a 1200 B probe, and re-seed RTT to 2 ms.
         viewer.send_mtu_ping();
         assert!(
             !viewer.rec.has_rtt(),
@@ -2831,8 +2839,8 @@ mod audio_tests {
         );
         let n_mtu = viewer.poll_transmit(now, &mut wire).expect("mtu ping");
         assert_eq!(
-            n_mtu, MIN_INITIAL_UDP,
-            "migration ping must pad 1-RTT UDP datagram to 1200 B"
+            n_mtu, 1232,
+            "migration ping on a 1232 B session must pad 1-RTT UDP datagram to 1232 B"
         );
 
         now += 1_000;
@@ -2846,6 +2854,14 @@ mod audio_tests {
         assert!(viewer.rec.has_rtt(), "lan rtt seeded");
         assert_eq!(viewer.rec.min_rtt, 2_000);
         assert_eq!(viewer.rec.smoothed_rtt, 2_000);
+
+        // On a 1200 B tunnel session, `send_mtu_ping` pads to 1200 B (`MIN_INITIAL_UDP`).
+        let (tx1200, _rx1200) = test_keys(b"path-migration-mtu-ping-1200").unwrap();
+        let mut tunnel_viewer = Connection::new(tx1200, MIN_INITIAL_UDP);
+        tunnel_viewer.role = Role::Client;
+        tunnel_viewer.send_mtu_ping();
+        let n_tunnel_mtu = tunnel_viewer.poll_transmit(now, &mut wire).expect("1200 B mtu ping");
+        assert_eq!(n_tunnel_mtu, MIN_INITIAL_UDP);
     }
 
     #[test]

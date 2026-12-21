@@ -109,7 +109,7 @@ import GlassActCore
         }
     }
 
-    /// Even while actively sending (`sample * 8 * 2 >= cap`) across clean 250 ms windows,
+    /// Even while actively sending (`sample * 8 * 4 >= cap`) across clean 250 ms windows,
     /// `startupCap` must never probe `1.25×` above `linkCapacity * 8 * linkHeadroom` or clear
     /// to `nil` when `capFromLink < maxRateBytesPerSecond * 8` (e.g. a 33 Mbps Tailscale link
     /// under GSC4's 40 Mbps ceiling, or an 18.4 Mbps link under the default 20 Mbps ceiling),
@@ -394,6 +394,54 @@ import GlassActCore
         let late = trace.filter { $0.t > 6 }.compactMap(\.cap)
         #expect(!late.isEmpty && late.allSatisfy { $0 < 6_600_000 }, "late caps \(late.max() ?? 0)")
         #expect(worst < 0.2, "worst queue \(worst) s")
+    }
+
+    /// Regression for H1: an on-target `GSC4` / `HybridAV1` encoder aiming at `40 %` of `cap`
+    /// (`34 %` of `rate`, below the old `50 %` bar) must both ramp `startupCap` out of `3 Mbit/s`
+    /// to `nil` on a clean link and probe upward out of `< 6 Mbit/s` in measured mode, while a
+    /// sparse UI/caret screen (`10 %` of `startupCapBps`) still never ramps.
+    @Test func fortyPercentAimedEncoderRampsStartupCapAndProbesMeasuredRate() {
+        // 1. Unmeasured startup ramp at 40 % of `cap`: climbs from 3 Mbps to `nil` (`uncapped`).
+        var startup = VideoRateController()
+        startup.maxRateBytesPerSecond = VideoRateController.gsc4MaxRate // 40 Mbps ceiling
+        var now: UInt64 = 1_000_000
+        for _ in 0..<(4 * 60) {
+            now += 16_667
+            startup.observe(nowUS: now, backlogBytes: 0, networkQueueUS: 2_000)
+            let cap = startup.bitrateCap ?? (startup.maxRateBytesPerSecond * 8)
+            let aimedBps = cap * 40 / 100
+            startup.noteHanded(aimedBps / 8 / 60)
+        }
+        #expect(startup.rate == 0)
+        #expect(startup.bitrateCap == nil,
+                "40 %-aimed encoder on a clean link must ramp startupCap to nil (stuck at \(String(describing: startup.bitrateCap)))")
+
+        // 2. Sparse UI/caret traffic (10 % of 3 Mbps = 300 kbps < 25 %) stays at 3 Mbps.
+        var sparse = VideoRateController()
+        now = 1_000_000
+        for _ in 0..<(4 * 60) {
+            now += 16_667
+            sparse.observe(nowUS: now, backlogBytes: 0, networkQueueUS: 2_000)
+            sparse.noteHanded(300_000 / 8 / 60)
+        }
+        #expect(sparse.bitrateCap == VideoRateController.startupCapBps)
+
+        // 3. Measured mode after a transient cut to ~3.0 Mbps (`rate = 375,000 B/s`, `cap = 2.55 Mbps`):
+        //    sending 40 % of `cap` (`34 %` of `rate`) across clean windows probes `bitrateCap` past 6 Mbps.
+        var measured = VideoRateController()
+        now = 1_000_000
+        measured.clampToMeasuredDrain(bytesPerSecond: 416_667, nowUS: now) // rate = 375,000 B/s
+        #expect(measured.rate == 375_000)
+        #expect((measured.bitrateCap ?? 0) < 3_000_000)
+        for _ in 0..<(10 * 60) {
+            now += 16_667
+            measured.observe(nowUS: now, backlogBytes: 0, networkQueueUS: 2_000)
+            let cap = measured.bitrateCap ?? (measured.maxRateBytesPerSecond * 8)
+            let aimedBps = cap * 40 / 100
+            measured.noteHanded(aimedBps / 8 / 60)
+        }
+        #expect((measured.bitrateCap ?? .max) >= 6_000_000,
+                "40 %-aimed encoder in measured mode must probe past 6 Mbps 4:2:0 threshold (got \(String(describing: measured.bitrateCap)))")
     }
 }
 

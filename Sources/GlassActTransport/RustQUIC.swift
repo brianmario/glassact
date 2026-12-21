@@ -445,11 +445,29 @@ struct UDPAddress: Sendable {
         return withUnsafeBytes(of: &copy) { $0.load(as: sockaddr_in6.self).sin6_scope_id }
     }
 
+    /// True when this socket address is a Tailscale CGNAT IPv4 address (`100.64.0.0/10`),
+    /// including IPv4-mapped IPv6 (`::ffff:100.64.0.0/10`) on dual-stack `[::]` listeners.
+    var isTailscaleIPv4: Bool {
+        if let v4 = ipv4HostOrder {
+            return (v4 & 0xFFC0_0000) == 0x6440_0000
+        }
+        guard let b = ipv6Bytes else { return false }
+        let isV4Mapped = b.0 == 0 && b.1 == 0 && b.2 == 0 && b.3 == 0
+            && b.4 == 0 && b.5 == 0 && b.6 == 0 && b.7 == 0
+            && b.8 == 0 && b.9 == 0 && b.10 == 0xff && b.11 == 0xff
+        return isV4Mapped && b.12 == 0x64 && (b.13 & 0xC0) == 0x40
+    }
+
     /// True when this socket address is a Tailscale IPv6 ULA (`fd7a:115c:a1e0::/48`).
     var isTailscaleIPv6: Bool {
         guard let b = ipv6Bytes else { return false }
         return b.0 == 0xfd && b.1 == 0x7a && b.2 == 0x11
             && b.3 == 0x5c && b.4 == 0xa1 && b.5 == 0xe0
+    }
+
+    /// True when this socket address belongs to Tailscale (`100.64.0.0/10` or `fd7a:115c:a1e0::/48`).
+    var isTailscale: Bool {
+        isTailscaleIPv4 || isTailscaleIPv6
     }
 
     /// Updates `self` only when `raw` differs, avoiding a 128-byte copy on steady-state packets.
@@ -959,14 +977,16 @@ final class UDPSocket: @unchecked Sendable {
 /// per-packet heap allocations.
 final class RustQUICConnection: @unchecked Sendable {
     static let defaultMaxPacket = 1232
-    /// Conservative RFC 9000 §14.1 minimum QUIC UDP payload size (`1,200 B`) for Tailscale IPv6
-    /// (`fd7a:115c:a1e0::/48`), keeping IPv6 + UDP (`48 B`) + QUIC (`1,200 B`) = `1,248 B` safely
-    /// below Tailscale `utun`'s `1,280 B` inner MTU (`32 B` margin against tunnel/PPPoE overhead).
-    static let ipv6TunnelMaxPacket = 1200
+    /// Conservative RFC 9000 §14.1 minimum QUIC UDP payload size (`1,200 B`) for all Tailscale
+    /// peers (`100.64.0.0/10` and `fd7a:115c:a1e0::/48`, keeping IPv4-first dial ordering), so
+    /// inner `utun` (`1,228..1,248 B <= 1,280 B`) plus WireGuard outer encapsulation (`+60 B` IPv4 /
+    /// `+80 B` IPv6 underlay -> `1,260..1,328 B`) stays safely clear of cellular/PPPoE drops.
+    static let tunnelMaxPacket = 1200
+    static let ipv6TunnelMaxPacket = tunnelMaxPacket
     static let localCIDLength = 8
 
     static func maxPacketSize(for peerAddress: UDPAddress) -> Int {
-        peerAddress.isTailscaleIPv6 ? ipv6TunnelMaxPacket : defaultMaxPacket
+        peerAddress.isTailscale ? tunnelMaxPacket : defaultMaxPacket
     }
 
     private static let txBufferSize = 2048

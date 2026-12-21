@@ -823,9 +823,10 @@ The ledger also holds:
 - `pendingRepaint`: cold tiles owed a repaint (including settled lossy tiles),
   partitioned into five O(1)-counted priority buckets `0...4` (`repaintPriority`,
   defaulting to `priorityDefault = 4`; on a `GSC4` video dissolve, perceptual tile
-  scores classify tiles into Tier 1 buckets `4` / `3` / `2` for `score > 48` and
-  Tier 2 buckets `1` for sub-JND `1...48` and `0` for `score == 0` overlay-exact
-  tiles, promoting back to `4` on fresh user damage, timeout, or NACK);
+  scores classify tiles into Tier 1 buckets `4` (`> 96`), `3` (`49...96`), and `2`
+  (`25...48`) for `score > 24`, and Tier 2 buckets `1` for sub-JND `1...24` and `0`
+  for `score == 0` overlay-exact tiles, promoting back to `4` on fresh user damage,
+  timeout, or NACK);
 - `carry`: warm tiles the governor deferred;
 - `lossyPending`: tiles whose latest viewer paint is (or may be) lossy and that
   owe an exact lossless settle once still (INV-8).
@@ -1178,8 +1179,10 @@ first negotiated codec whose encoder starts; START carries its id.
   `setCompactSyncRecovery(true)` `EF_COMPACT_SYNC` keyframes (`q = 63`,
   `compactRecoveryMaxSyncBytes = 20 KB`), zero-alloc `YCoCg-R` keyframe
   complexity prior, and a `≥ 2.9 Mbit/s`-gated single non-sync post-motion inter
-  settle pass after a `150–180 ms` pause following `q ≥ 20` motion so
-  `k_enc_wake_refine_sbs` re-encodes high-error reference superblocks without
+  settle pass after a `150–180 ms` pause following `q ≥ 20` motion — capping
+  `maxQOverride ≤ 35` (`postMotionRefine444MaxQ`, below `q = 36`'s `CLAMP_CHROMA_420`
+  cutover) on `≥ 6 Mbit/s` links so `k_enc_wake_refine_sbs` re-encodes high-error
+  reference superblocks in full `4:4:4` even after `q = 41..48` 5K motion without
   sending a keyframe), runs bit-exact in-loop deblock/dering postfiltering on GPU
   (`allow_filter`-gated off sharp UI), and pools its `GGSCMetalEncoder`
   (`MetalEncoderSession::reset`, `< 10 µs`, zero allocations per `INV-7`) plus its
@@ -1211,8 +1214,9 @@ first negotiated codec whose encoder starts; START carries its id.
       1-candidate fast RDOQ, and `DeblockOnly` postfiltering without deringing).
       Small partial UI updates (`< 8 %` changed 64×64 superblocks) and post-motion
       `isRefinePass` wakeups (across Tiers `1` and `2`, armed after `Sub420`-clamped
-      keyframes as well as `q ≥ 20` / `Sub420` motion updates on `≥ 2.9 Mbit/s` links)
-      preserve full `4:4:4` transform chroma for crisp text and
+      keyframes or `< 20`-`q` updates on `≥ 6 Mbit/s` links as well as `q ≥ 20`
+      motion updates on `≥ 2.9 Mbit/s` links, with `maxQOverride ≤ 35` on
+      `≥ 6 Mbit/s`) preserve full `4:4:4` transform chroma for crisp text and
       carets, whereas keyframes and `≥ 8 %` updates clamp transform residuals to
       `{Zero, Sub420}` while keeping `B8_PALETTE`, `B8_CACHE`, and `Solid` in
       full `4:4:4` (and keeping `high_churn_fast` strictly for genuine 5K
@@ -1223,23 +1227,32 @@ first negotiated codec whose encoder starts; START carries its id.
       `motionAimedBitrate` for `inContinuousMotion || changedFrac ≥ 0.30`, so
       low-FPS sub-50%-screen video windows never decay back to `minQ = 8` bursts.
     - **Escalation, recovery, & hitless live codec step-down:** `observeKey` /
-      `observeInter` step up after 3 consecutive `≥ 20 %`-changed frames above
-      `36 / 52 ms` (immediately at `≥ 90 / 120 ms`; keys at `≥ 180 ms` &
+      `observeInter` step up after 3 consecutive `≥ 20 %`-changed frames strictly
+      above `36 / 52 ms` (jumping immediately at `≥ 90 / 120 ms` on `floorTier > 0`,
+      or after `2` consecutive `≥ 90 / 120 ms` frames / a single `≥ 180 / 240 ms`
+      emergency frame on `floorTier == 0` GPUs so isolated Metal command-queue spikes
+      do not falsely drop `Apple8+` Macs out of Tier 0; keys at `≥ 180 ms` &
       `0.150 ms/SB64` or `≥ 320 ms` & `0.190 ms/SB64`), recover one tier down
       (`≥ floorTier`) only after `5 s` at the current tier and 8 consecutive
-      `≥ 20 %` frames whose projected full-frame cost clears the lower tier's
-      ceiling with `0.78×` headroom, and persist across dissolves in
+      `≥ 20 %` frames whose projected full-frame cost (`workMS / max(0.50, codedShare)`)
+      clears the lower tier's ceiling with `0.78×` headroom, and persist across dissolves in
       `SharedSessionPool` (preserving `lastStepUpTime` and same-resolution
       `fastStreak` across dissolves so short `< 5 s` bursts recover normally,
-      decaying transient step-ups on `floorTier == 0` GPUs by one tier per `15 s`
-      `idleDecaySeconds` of inactivity, and clearing completely on
+      decaying step-ups on `floorTier == 0` GPUs by at most `1` tier per formation
+      after `15 s` `idleDecaySeconds` of inactivity for transient spikes or `60 s`
+      `sustainedIdleDecaySeconds` for sustained step-ups, and clearing completely on
       `releaseCachedResources()` and 60 s idle eviction; `AdaptiveEffortPolicy`
-      for Hybrid AV1 mirrors the same cross-dissolve recovery rules). If 4 consecutive `≥ 20 %` Tier-2 frames still take `≥ 85 ms`
+      for Hybrid AV1 mirrors the same `max(0.50, codedShare)` projection, `≥ 20 %`-filtered
+      `lastObservedTime`, and 1-tier `15 s / 60 s` cross-dissolve decay rules). If 4 consecutive `≥ 20 %` Tier-2 frames still take `≥ 85 ms`
       with EWMA `≥ 85 ms`, `isComputeOverloaded` latches (`VideoRegionEncoder.isComputeOverloaded`),
       `GSCRegionEncoder.stop()` tears down the session immediately instead of
       pooling its `28+ MB` DPB, and — whenever `AV1` or `HEVC` is also negotiated —
       `HostEngine.stepDownOverloadedGSC4` (`HostStats.videoCodecStepDowns`) sets
-      `gsc4UnavailableForCurrentGrid = true` (reset on `resize`) and swaps
+      `gsc4UnavailableForCurrentGrid = true` with `gsc4StepDownAtUS = nowUS`
+      (reset on `resize`, or retried on a newly formed region once the `60 s`
+      `gsc4StepDownCooldownUS` expires so transient GPU contention does not
+      permanently disable `GSC4`, while permanent `start` refusals keep
+      `gsc4StepDownAtUS = 0`) and swaps
       `regionSlots[0]` hitlessly in place via a new `VIDEO_START` generation to
       2-region spatial tandem (when `canFormTandem`) or hardware-assisted
       `AV1` / `HEVC` without `VIDEO_STOP`, overlay dissolve, or tile repaint.
@@ -1603,8 +1616,8 @@ encoder").
     `qindexDelta +12` on fast inter frames (`0` on key frames).
   - Step-down (`≥ floorTier`) requires a 5 s hold and 8 consecutive fast
     substantial frames whose full-frame projected work
-    (`workMS / max(0.20, codedShare)`) also stays under the recovery bar
-    (preventing partial-window updates from bouncing a slow GPU out of Tier 2),
+    (`workMS / max(0.50, codedShare)`) also stays under the recovery bar
+    (preventing `20–35 %` partial-window updates from bouncing a slow GPU out of Tier 2),
     and is suppressed while coding reduced-size frames (`allowRecovery: false`);
     quiet updates never reset a slow-GPU tier. New regions inherit the last
     observed full-size tier scaled by pixel count (`Shared`, cleared on
@@ -1933,10 +1946,14 @@ Viewer shows an immediate full-resolution picture while the lossless
     (`capForPostDissolve`), it exits slow start and caps `tokens` to one `50 ms`
     (`owedBurstUS`) slice; on an uncongested low-RTT LAN without an upper ceiling
     (`restoreForPostDissolve`), it preserves `slowStart` and the quarter-second
-    slow-start burst bucket so `CrispMotionGate` remains eligible after a calm
-    `400 ms` cold-start dissolve (and `rearmUncongestedLANSlowStartIfNeeded`
-    re-arms `slowStart` after `10 s` of `< 20 ms`-queue, loss-free `< 10 ms` LAN
-    operation if an earlier transient backoff left `autoRate` stranded between
+    slow-start burst bucket whenever neither `LinkEstimate` nor `videoRate.rate`
+    has proven a sub-`6.25 MB/s` (`50 Mbit/s`) link (`!provenSubCrisp`), so
+    `CrispMotionGate` remains eligible after a calm `400 ms` cold-start dissolve
+    (and `rearmUncongestedLANSlowStartIfNeeded` re-arms `slowStart` when no `60 s`
+    `LinkEstimate` capacity `< 6.25 MB/s` exists, clamping re-armed `2×` probes at
+    `lastSlowStartExitRate` before stepping `1.25×` to `6.25 MB/s` and backing off
+    exponentially `10 → 20 → 40 → 60 s` across repeated sub-`6.25 MB/s` congestion
+    cuts if an earlier transient backoff left `autoRate` stranded between
     `2 MB/s` and `6.25 MB/s` behind Point 1 pre-pack video formation). Unchanged
     full-scan `pendingRepaint` tiles count against `owedCap` while preserving full
     `governorBudget` priority for fresh user damage and leaving uncongested
@@ -1970,8 +1987,17 @@ ACK-bitmap loss:
   SRTT stays high for ~20 s after a burst drains and would keep cutting a
   starved stream. Growth doesn't use the PING: one reading can land between
   bursts on a link that is filling.
-- It starts capped at 3 Mbit/s until the link is measured, then rises ×1.25
-  per clean window. The range is 300 kbit/s–20 Mbit/s (`80 kbit/s–20 Mbit/s`
+- It starts capped at 3 Mbit/s until the link is measured (with
+  `HostEngine.effectiveBitrateCap(for:)` lifting single-region `GSC4`'s encoder cap
+  to a `6 Mbit/s` `gsc4LowRTTStartupFloorBps` floor — matching
+  `GSCRegionEncoder.chroma420CapBps` and bounded by `RateLimit.capped` — on clean
+  unmeasured `0 < srttUS ≤ 15 ms` paths while `videoNetworkQueueUS < 30 ms`,
+  unpressured, and at Rung 0 so frame 0 opens in full `4:4:4` instead of `< 6 Mbit/s`
+  `4:2:0`, dropping immediately to `3 Mbit/s` via per-slot `lastAppliedBitrateCap`
+  if mid-window backlog or queue appears), then rises ×1.25
+  per clean window once active sends utilize at least `25 %` of the current
+  `startupCap` / `rate` (so `40 %`-aimed continuous-motion `GSC4` streams ramp and
+  measure cleanly without stalling in `startupCap`). The range is 300 kbit/s–20 Mbit/s (`80 kbit/s–20 Mbit/s`
   when running Glass Act Hybrid AV1, §4.6; up to 40 Mbit/s across 2 tandem
   slots or a single 4:4:4 `GSC4` region, updated across formation, in-place
   codec upgrade, recovery, and dissolve). Once a keyframe burst has been
@@ -2664,10 +2690,12 @@ Negotiation is additive (§12):
     caps host `abortVideoStream()` resets at 24 against non-replenishing legacy
     peers and lifts the cap once dynamic `MAX_STREAMS_BIDI` arrives), 64 MiB of
     connection data, 24 MiB per stream, `maxDatagramFrameSize = 1400` (`1,232 B`
-    default outer UDP payload on IPv4/LAN/general IPv6; `1,200 B` on Tailscale
-    IPv6 `fd7a:115c:a1e0::/48` via `RustQUICConnection.maxPacketSize(for:)`,
-    leaving 32 B of outer WireGuard headroom inside `utun` `mtu 1280` and
-    negotiating `max_udp_payload_size = 1200` on both peers).
+    default outer UDP payload on direct IPv4/LAN/general IPv6; `1,200 B`
+    `tunnelMaxPacket` on all Tailscale peers — IPv4 `100.64.0.0/10`, dual-stack
+    `::ffff:100.64.0.0/10`, and IPv6 `fd7a:115c:a1e0::/48` — via
+    `RustQUICConnection.maxPacketSize(for:)`, leaving 32 B of outer WireGuard
+    headroom inside `utun` `mtu 1280` and negotiating `max_udp_payload_size = 1200`
+    on both peers).
   - Automatic RFC 9001 §6 key updates rotate 1-RTT keys before AES-128-GCM's $2^{23}$
     packet confidentiality limit.
 - **Legacy two-tunnel fallback (`glassact` ALPN, interop with older releases on
@@ -2709,8 +2737,8 @@ All connections:
   `fd7a:115c:a1e0::/48` so saved Hosts self-heal away from 1280-MTU IPv6 tunnels)
   via `SignInClient(.query, padToFullMTU: true)` over `RustQUICConnection`
   (1-RTT stream payload padded via `SignInClient.paddedRequestBytes(forMaxPacket:)`
-  to `1,199 B` → `1,232 B` UDP on IPv4/LAN or `1,167 B` → `1,200 B` UDP on
-  Tailscale IPv6, verifying both the pinned Host SPKI fingerprint and full session
+  to `1,199 B` → `1,232 B` UDP on direct IPv4/LAN or `1,167 B` → `1,200 B` UDP on
+  Tailscale `100.64.0.0/10` and `fd7a:115c:a1e0::/48`, verifying both the pinned Host SPKI fingerprint and full session
   UDP payload PMTU without triggering any Host prompt or App Sandbox temporary exception).
 - **`IP_BOUND_IF` / `IPV6_BOUND_IF` physical NIC pinning & preflight dial race
   (`HostDialPlan`):** direct-LAN probes and sockets bind to the matching physical
@@ -2740,9 +2768,10 @@ All connections:
   `QUICTransport.migratePath`):** active only while a session runs over a Tailscale
   endpoint (`0` timers on direct LAN, `INV-10`). When a physical NIC or Bonjour
   discovery offers a candidate LAN address (probed at most once per local physical
-  network signature), an `IP_BOUND_IF` + `1,200 B` `SignInClient(.query)` probe
+  network signature), an `IP_BOUND_IF` + full-LAN-MTU (`1,232 B`) `SignInClient(.query, padToFullMTU: true)` probe
   verifies the pinned Host at lower RTT. On success, `QUICTransport.migratePath`
-  rebinds the 1-RTT UDP socket in place, sends a `1,200 B` padded 1-RTT `PING`
+  rebinds the 1-RTT UDP socket in place, sends a full-session-MTU
+  (`max_packet.min(peer_max_udp_payload)`, `1,232 B` on direct LAN) padded 1-RTT `PING`
   (`gq_send_mtu_ping`), keeps the retiring Tailnet socket draining in-flight
   packets for `1.5 s`, and rolls back after `600 ms` without dropping the session
   if no authenticated packet returns. On the Host, `QUICServer` updates

@@ -841,4 +841,165 @@ import GlassActTestSupport
         }
         #expect(scaleFired == 1, "sustained thin bottleneck with standing backlog must still downscale once")
     }
+
+    /// Regression for H1 + M3 in `HostEngine`:
+    /// 1. Clean unmeasured low-RTT (`0 < srttUS <= 15 ms`) single-region `GSC4` floors
+    ///    `effectiveBitrateCap(for: 0)` at `12 Mbit/s` (opening in `4:4:4` + key boost from frame 0),
+    ///    bounded by any explicit `RateLimit.capped`, dropping immediately to `3 Mbit/s` as soon as
+    ///    `videoBacklogBytes > 0` or `videoNetworkQueueUS >= 30 ms`, and staying at `3 Mbit/s` on
+    ///    `> 15 ms` WAN / tether paths or non-`GSC4` codecs.
+    /// 2. `HostEngine` uses `LinkEstimate`'s `60 s` `capacityBytesPerSecond` window to veto
+    ///    `rearmUncongestedLANSlowStartIfNeeded` so a `25 Mbit/s` low-RTT bottleneck measured
+    ///    `25 s` ago does not re-arm `slowStart` after the `10 s` short window expires.
+    @Test func lowRTTGSC4TwelveMegabitStartupFloorAndSixtySecondRearmCapacityVeto() {
+        final class CapRecordingGSCEncoder: VideoRegionEncoder {
+            var codecID: UInt8 { VideoCodec.gsc4 }
+            var recordedCaps: [Int?] = []
+            private var onFrame: (([UInt8], Bool, [UInt8]?) -> Void)?
+            private var sentCfg = false
+            func start(width: Int, height: Int, onFrame: @escaping ([UInt8], Bool, [UInt8]?) -> Void) -> Bool {
+                self.onFrame = onFrame
+                sentCfg = false
+                return true
+            }
+            func setBitrateCap(_ bitsPerSecond: Int?) {
+                recordedCaps.append(bitsPerSecond)
+            }
+            func encode(bgra: UnsafeRawBufferPointer, forceSync: Bool, timeUS: UInt64) {
+                let first = !sentCfg
+                let cfg: [UInt8]? = first ? [0x47, 0x53, 0x43, 0x34, 1, 8, 1, 0] : nil
+                sentCfg = true
+                onFrame?([0x47, 0x53, 0x43, 0x34], first || forceSync, cfg)
+            }
+            func stop() { onFrame = nil }
+        }
+
+        final class ControllableLANTransport: GlassActTransport, @unchecked Sendable {
+            var maxDatagramSize: Int { 1200 }
+            var videoBacklogBytes = 0
+            var queuedDatagramBytes = 0
+            var transportRTT: (smoothedUS: UInt64, minUS: UInt64)? = (3_500, 2_000)
+            func sendControl(_ data: Data) {}
+            func sendDatagram(_ data: Data) {}
+            func sendVideo(_ data: Data) {}
+        }
+
+        // 1. Clean 2 ms LAN single-region GSC4 opens at 12 Mbit/s, respects RateLimit.capped, and
+        //    drops immediately to 3 Mbit/s mid-window when transport backlog or >= 30 ms queue appears.
+        let lanTransport = ControllableLANTransport()
+        let gscEnc = CapRecordingGSCEncoder()
+        let lanHost = HostEngine(
+            width: 512, height: 320, transport: lanTransport,
+            videoEncoderFactory: { codec in codec == VideoCodec.gsc4 ? gscEnc : nil },
+            videoCodecPreference: [VideoCodec.gsc4],
+            colorMode: .sRGB8
+        )
+        lanHost.start(nowUS: 10_000)
+        lanHost.handleControl(
+            Data(ControlMessage.helloOK(
+                ver: WireVersion.current,
+                caps: WireCaps.videoGSC4 | WireCaps.deliveryReports,
+                geoMode: 0, geoWidth: 512, geoHeight: 320, geoScale: 1
+            ).encoded()),
+            nowUS: 12_500
+        )
+        #expect(lanHost.srttUS == 2_000)
+
+        var rng = SplitMix64(seed: 9401)
+        var frame = TestFrame(width: 512, height: 320)
+        frame.fillRandom(&rng)
+        frame.encode(host: lanHost, dirtyRects: nil, nowUS: 20_000)
+        #expect(lanHost.activeVideoCodec == VideoCodec.gsc4)
+        #expect(lanHost.effectiveBitrateCap(for: 0) == HostEngine.gsc4LowRTTStartupFloorBps)
+        #expect(gscEnc.recordedCaps.last == HostEngine.gsc4LowRTTStartupFloorBps)
+
+        // Explicit user bandwidth cap (e.g. 4 Mbit/s) bounds the 6 Mbit/s startup floor.
+        lanHost.rateLimit = .megabits(4)
+        #expect(lanHost.effectiveBitrateCap(for: 0) == 4_000_000)
+        lanHost.rateLimit = .auto
+        #expect(lanHost.effectiveBitrateCap(for: 0) == HostEngine.gsc4LowRTTStartupFloorBps)
+
+        // Mid-window backlog (`videoBacklogBytes > 0` at +16 ms, before 250 ms observe window)
+        // immediately drops effectiveBitrateCap and updates the live encoder to 3 Mbit/s!
+        lanTransport.videoBacklogBytes = 24_000
+        frame.fillRandom(&rng)
+        frame.encode(host: lanHost, dirtyRects: nil, nowUS: 36_667)
+        #expect(lanHost.effectiveBitrateCap(for: 0) == VideoRateController.startupCapBps)
+        #expect(gscEnc.recordedCaps.last == VideoRateController.startupCapBps)
+
+        // 2. High-RTT WAN / tether (`srttUS = 35 ms > 15 ms`) keeps 3 Mbit/s startup cap from frame 0.
+        let wanTransport = ControllableLANTransport()
+        wanTransport.transportRTT = (36_000, 35_000)
+        let wanEnc = CapRecordingGSCEncoder()
+        let wanHost = HostEngine(
+            width: 512, height: 320, transport: wanTransport,
+            videoEncoderFactory: { codec in codec == VideoCodec.gsc4 ? wanEnc : nil },
+            videoCodecPreference: [VideoCodec.gsc4],
+            colorMode: .sRGB8
+        )
+        wanHost.start(nowUS: 10_000)
+        wanHost.handleControl(
+            Data(ControlMessage.helloOK(
+                ver: WireVersion.current,
+                caps: WireCaps.videoGSC4 | WireCaps.deliveryReports,
+                geoMode: 0, geoWidth: 512, geoHeight: 320, geoScale: 1
+            ).encoded()),
+            nowUS: 45_000
+        )
+        frame.encode(host: wanHost, dirtyRects: nil, nowUS: 50_000)
+        #expect(wanHost.effectiveBitrateCap(for: 0) == VideoRateController.startupCapBps)
+        #expect(wanEnc.recordedCaps.last == VideoRateController.startupCapBps)
+
+        // 3. M3: A 25 Mbit/s (`3,125,000 B/s < 6.25 MB/s`) queued LinkEstimate sample recorded 25 s
+        //    ago (past the 10 s `recentCapacity` window, inside the 60 s `capacity` window) vetoes
+        //    `rearmUncongestedLANSlowStartIfNeeded` on a `< 10 ms` LAN.
+        let vetoTransport = ControllableLANTransport()
+        let vetoHost = HostEngine(width: 256, height: 192, transport: vetoTransport)
+        vetoHost.coldStartKeyframes = false
+        vetoHost.start(nowUS: 10_000)
+        vetoHost.handleControl(
+            Data(ControlMessage.helloOK(
+                ver: WireVersion.current,
+                caps: WireCaps.deliveryReports,
+                geoMode: 0, geoWidth: 256, geoHeight: 192, geoScale: 1
+            ).encoded()),
+            nowUS: 12_000
+        )
+        var t: UInt64 = 1_000_000
+        vetoHost.tick(nowUS: t)
+        vetoHost.handleControl(
+            Data(ControlMessage.pong(nonce: 1, tUS: t, recvTUS: t + 1_000).encoded()),
+            nowUS: t + 2_000
+        )
+        #expect(vetoHost.isLowRTTLANPath)
+
+        var rxBytes: UInt64 = 0
+        for _ in 0..<8 {
+            t += 250_000
+            rxBytes += 3_125_000 / 4
+            vetoHost.lastEncodeNowUS = t
+            vetoHost.linkEstimate.noteReceived(bytes: rxBytes, viewerTUS: t, nowUS: t, queued: true)
+        }
+        vetoHost.governor.notePathDelay(2_000, nowUS: t)
+        vetoHost.governor.capForPostDissolve(
+            linkBytesPerSecond: 3_125_000,
+            floorBytesPerSecond: 2_800_000,
+            burstUS: 50_000,
+            nowUS: t
+        )
+        #expect(!vetoHost.governor.slowStart && vetoHost.governor.autoRate == 2_800_000)
+
+        // Advance 25 s (> 10 s `recentCapacity` window and > 10 s `lanSlowStartRearmUS`, < 60 s `capacity` window).
+        t += 25_000_000
+        vetoHost.governor.notePathDelay(2_000, nowUS: t - 50_000)
+        vetoHost.governor.notePathDelay(2_000, nowUS: t)
+        #expect(vetoHost.linkEstimate.recentCapacityBytesPerSecond(nowUS: t) == 0)
+        #expect(vetoHost.linkEstimate.capacityBytesPerSecond(nowUS: t) > 0)
+
+        var smallFrame = TestFrame(width: 256, height: 192)
+        smallFrame.bytes[0] = 0xAA
+        smallFrame.encode(host: vetoHost, dirtyRects: [DirtyRect(x: 0, y: 0, width: 64, height: 64)], nowUS: t)
+        #expect(!vetoHost.governor.slowStart,
+                "60 s LinkEstimate capacity < 6.25 MB/s must veto LAN slow-start re-arm after 25 s pause")
+    }
 }

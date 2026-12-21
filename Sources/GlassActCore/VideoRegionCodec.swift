@@ -95,7 +95,7 @@ public protocol VideoRegionEncoder: AnyObject {
     /// Default false.
     var needsPostMotionRefine: Bool { get }
     /// Computes per-`64×64`-tile perceptual distortion scores (`0` = bit-exact RGB;
-    /// `1...48` = perceptually transparent; `> 48` = visible distortion) comparing `bgra`
+    /// `1...24` = perceptually transparent; `> 24` = visible distortion) comparing `bgra`
     /// (`bytesPerRow >= width * 4`) against the encoder's latest reconstructed reference
     /// frame in `(width + 63) / 64 × (height + 63) / 64` raster order (`GSCRegionEncoder`, §4.6).
     /// Returns `false` if unsupported, stopped, or no reference frame is available.
