@@ -150,6 +150,9 @@ struct CrispMotionGate {
               link.governorRate >= Self.minGovernorRate
         else { return false }
         if let cap = link.rateCap, cap < Self.minLinkBytesPerSecond { return false }
+        if !link.inSlowStart && !link.encodeBound && link.governorRate < Self.minLinkBytesPerSecond {
+            return false
+        }
         // Only treat a Viewer-reported queued capacity as a thin-link bottleneck once
         // the governor has actually seen congestion (`!inSlowStart`); a one-off cold-start
         // keyframe burst on a 200 Mbit/s LAN otherwise reads ~12 Mbit/s over a 1 s span.
@@ -159,6 +162,35 @@ struct CrispMotionGate {
             return false
         }
         return true
+    }
+
+    /// Non-mutating pre-check after qualification (Step 5) and before per-tile payload
+    /// encoding (Step 6): returns `true` when `evaluate` will trigger `.formVideo(.backpressure)`
+    /// from governor deferrals or recent INV-4 batch drops, avoiding wasted tile VP8L work.
+    func wouldFormOnBackpressure(link: LinkSnapshot, nowUS: UInt64, deferredTiles: Int) -> Bool {
+        guard isEligible(link) else { return false }
+        let stamp = max(nowUS, 1)
+        let unqueuedSlowStart = link.inSlowStart && link.queueDelayUS == 0
+        var deferredTicks = (!unqueuedSlowStart && deferredTiles >= Self.heavyDeferredTiles) ? 1 : 0
+        var slowStartDeferredTicks = (unqueuedSlowStart && deferredTiles >= Self.heavyDeferredTiles) ? 1 : 0
+        var droppedBatches = 0
+
+        for i in 0..<ring.count {
+            let s = ring[i]
+            guard s.timeUS != 0, stamp >= s.timeUS, stamp &- s.timeUS <= Self.windowUS else { continue }
+            if s.deferred >= Self.heavyDeferredTiles { deferredTicks += 1 }
+            if s.slowStartDeferred { slowStartDeferredTicks += 1 }
+            droppedBatches += s.dropped
+        }
+        for i in 0..<dropTimes.count {
+            let dt = dropTimes[i]
+            if dt != 0, stamp >= dt, stamp &- dt <= Self.windowUS {
+                droppedBatches += 1
+            }
+        }
+        return deferredTicks >= Self.maxDeferredTicksInWindow
+            || slowStartDeferredTicks >= Self.maxSlowStartDeferredTicksInWindow
+            || droppedBatches >= Self.maxDroppedBatchesInWindow
     }
 
     /// Evaluates a churning tick (`demandCount >= pinnedFormMinTiles` and fresh churn confirmed)
@@ -216,8 +248,10 @@ struct CrispMotionGate {
             || droppedBatches >= Self.maxDroppedBatchesInWindow {
             return .formVideo(.backpressure)
         }
+        if churnTicks >= 2 && windowBytes >= maxBytes {
+            return .formVideo(.sustainedBytes)
+        }
         guard churnTicks >= minTicks else { return .stayLossless }
-        if windowBytes >= maxBytes { return .formVideo(.sustainedBytes) }
         if windowTiles >= maxTiles { return .formVideo(.sustainedTiles) }
         if slowEncodeTicks >= minTicks || link.encodeBound { return .formVideo(.sustainedEncodeTime) }
         return .stayLossless

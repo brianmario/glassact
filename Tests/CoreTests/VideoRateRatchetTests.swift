@@ -375,8 +375,25 @@ import GlassActTestSupport
         #expect(h.host.srttUS >= 25_000)
 
         var rng = SplitMix64(seed: 9108)
-        h.frame.fillRandom(&rng)
-        h.encodeFrame() // cold-start video region forms
+        // Generate full-screen motion frames (~660 KB LZ4-coded at 220 ms = ~3.0 MB/s < 3.5 MB/s link)
+        // touching all 400 tiles every step so real video traffic establishes `link rx` while
+        // keeping `netq < 30 ms` (`LinkEstimate` queued capacity genuinely 0).
+        func fillFullScreenVideoFrame(epoch: Int) {
+            h.frame.fillRect(x: 0, y: 0, w: w, h: 96, &rng)
+            h.frame.bytes.withUnsafeMutableBytes { raw in
+                let px = raw.bindMemory(to: UInt32.self)
+                let e = UInt32(epoch & 0xFF)
+                for y in 96..<hPx {
+                    let v = (UInt32((y / 4) & 0xFF) &+ e) & 0xFF
+                    for x in 0..<w {
+                        let c = (UInt32((x / 8) & 0xFF) ^ e) & 0xFF
+                        px[y * w + x] = 0xFF00_0000 | (v << 16) | (v << 8) | c
+                    }
+                }
+            }
+        }
+        fillFullScreenVideoFrame(epoch: 0)
+        h.encodeFrame() // cold-start video region forms (all 400 canvas tiles remain cold)
         #expect(h.host.activeVideoRegionCount == 1)
 
         // Simulate a session where `governor` had previously climbed to 10 MB/s (80 Mbps) with
@@ -389,7 +406,7 @@ import GlassActTestSupport
                 h.host.governor.noteDeferred()
                 h.host.governor.adapt(nowUS: next, ceiling: 10_000_000)
             }
-            h.frame.fillRandom(&rng)
+            fillFullScreenVideoFrame(epoch: step + 1)
             h.run(untilUS: next)
             h.encodeFrame(dirtyRects: [DirtyRect(x: 0, y: 0, width: w, height: hPx)])
         }

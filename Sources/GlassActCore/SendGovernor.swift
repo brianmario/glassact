@@ -236,6 +236,12 @@ struct SendGovernor {
     /// Per-tile admission charge for this tick.
     var admissionEstimate: Int { max(256, Int(tileEstimate)) }
 
+    /// Baseline minimum path delay over the last 10–20 s (`0` until measured).
+    var minPathUS: UInt64 {
+        let base = min(baselineMinUS, previousBaselineMinUS)
+        return base == .max ? 0 : base
+    }
+
     /// Standing path queue over the baseline (0 until measured).
     var queueDelayUS: UInt64 {
         let base = min(baselineMinUS, previousBaselineMinUS)
@@ -434,24 +440,31 @@ struct SendGovernor {
         let healthyUS = effectiveQueueHealthyUS
         if queue > severeUS {
             if !decreaseHeld {
-                // Halve, or straight to what the link just delivered if
-                // that's lower (late ACKs keep it honest under a deep queue)
-                // — a reading only while the governor is the limit, including
-                // proven concurrent video throughput sharing the bottleneck.
-                var next = autoRate / 2
-                if let delivered = limitedDeliveryRate(nowUS: nowUS), delivered > 0 {
-                    let effectiveDelivered = delivered + concurrent
-                    next = min(next, Int(Double(effectiveDelivered) * Self.drainFactor))
+                let notOursWhileConcurrent = concurrent > 0
+                    && !deferredSinceAdapt
+                    && deliveredInLastSecond(nowUS: nowUS) * 2 < autoRate
+                if notOursWhileConcurrent {
+                    queueHolds += 1
+                } else {
+                    // Halve, or straight to what the link just delivered if
+                    // that's lower (late ACKs keep it honest under a deep queue)
+                    // — a reading only while the governor is the limit, including
+                    // proven concurrent video throughput sharing the bottleneck.
+                    var next = autoRate / 2
+                    if let delivered = limitedDeliveryRate(nowUS: nowUS), delivered > 0 {
+                        let effectiveDelivered = delivered + concurrent
+                        next = min(next, Int(Double(effectiveDelivered) * Self.drainFactor))
+                    }
+                    if concurrent > 0 {
+                        next = max(next, min(autoRate, concurrentFloor))
+                    }
+                    autoRate = next
+                    lastDecreaseUS = nowUS
+                    slowStart = false
+                    encodeBound = false
+                    isRecoveringFromLossOrClamp = false
+                    severeCuts += 1
                 }
-                if concurrent > 0 {
-                    next = max(next, min(autoRate, concurrentFloor))
-                }
-                autoRate = next
-                lastDecreaseUS = nowUS
-                slowStart = false
-                encodeBound = false
-                isRecoveringFromLossOrClamp = false
-                severeCuts += 1
             }
         } else if queue > buildingUS {
             if !decreaseHeld {

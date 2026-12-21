@@ -194,4 +194,82 @@ import Testing
         }
         #expect(p.tier == 2)
     }
+
+    @Test func baseApple7PredicateAndResolutionFloorSeeding() {
+        #expect(AV1ShaderSource.isBaseApple7(
+            supportsApple7: true, supportsApple8: false, deviceName: "Apple M1", performanceCores: 4
+        ))
+        #expect(!AV1ShaderSource.isBaseApple7(
+            supportsApple7: true, supportsApple8: false, deviceName: "Apple M1 Pro", performanceCores: 8
+        ))
+        #expect(!AV1ShaderSource.isBaseApple7(
+            supportsApple7: true, supportsApple8: true, deviceName: "Apple M2", performanceCores: 4
+        ))
+        #expect(!AV1ShaderSource.isBaseApple7(
+            supportsApple7: true, supportsApple8: false, deviceName: "Apple Paravirtual device", performanceCores: 4
+        ))
+        #expect(!AV1ShaderSource.isBaseApple7(
+            supportsApple7: false, supportsApple8: false, deviceName: "Intel UHD", performanceCores: 4
+        ))
+
+        // Base M1 at 3682×2380 (>= 1920×1080): starts at floorTier = 2 with maxPendingFrames = 1 immediately.
+        var hiRes = AdaptiveEffortPolicy(isBaseApple7: true, pixels: 3682 * 2380)
+        #expect(hiRes.floorTier == 2)
+        #expect(hiRes.tier == 2)
+        #expect(hiRes.profile == .fastest)
+        #expect(hiRes.interWorkMS == 0)
+        #expect(hiRes.maxPendingFrames == 1, "base Apple7 >= 1080p must cap pending depth to 1 from frame 0")
+        for i in 1...16 {
+            hiRes.observeSubstantialInter(milliseconds: 8, now: Double(i) * 1.0)
+        }
+        #expect(hiRes.tier == 2, "recovery must never drop below floorTier = 2")
+
+        // Base M1 at 1280×720 (< 1920×1080): starts at floorTier = 1 with maxPendingFrames = 2.
+        var subHD = AdaptiveEffortPolicy(isBaseApple7: true, pixels: 1280 * 720)
+        #expect(subHD.floorTier == 1)
+        #expect(subHD.tier == 1)
+        #expect(subHD.profile == .fast)
+        #expect(subHD.maxPendingFrames == 2)
+        for i in 1...16 {
+            subHD.observeSubstantialInter(milliseconds: 8, now: Double(i) * 1.0)
+        }
+        #expect(subHD.tier == 1, "recovery must never drop below floorTier = 1")
+
+        // Seeding a base-Apple7 policy from a previous snapshot never drops below floorTier.
+        var seeded = AdaptiveEffortPolicy(isBaseApple7: true, pixels: 1920 * 1080)
+        seeded.seed(from: subHD, previousPixels: 1280 * 720, newPixels: 640 * 360, now: 20.0)
+        #expect(seeded.tier == 2)
+        #expect(seeded.maxPendingFrames == 1)
+    }
+
+    @Test func tier2ComputeOverloadLatchesAfterFourConsecutiveSlowFrames() {
+        var p = AdaptiveEffortPolicy(isBaseApple7: true, pixels: 3682 * 2380)
+        #expect(p.tier == 2 && !p.isComputeOverloaded)
+
+        // Frames encoded before Tier 2 (`encodedAtTier: 1`) do not count toward Tier-2 overload.
+        for i in 0..<4 {
+            p.observeSubstantialInter(milliseconds: 95, encodedAtTier: 1, now: Double(i) * 0.1)
+        }
+        #expect(!p.isComputeOverloaded)
+
+        // 3 consecutive Tier-2 frames >= 85 ms do not latch yet; a fast frame resets the streak.
+        for i in 0..<3 {
+            p.observeSubstantialInter(milliseconds: 95, encodedAtTier: 2, now: 1.0 + Double(i) * 0.1)
+        }
+        #expect(!p.isComputeOverloaded)
+        p.observeSubstantialInter(milliseconds: 60, encodedAtTier: 2, now: 1.4)
+        #expect(!p.isComputeOverloaded)
+
+        // 4 consecutive substantial Tier-2 frames >= 85 ms with EWMA >= 85 ms latch overload.
+        for i in 0..<4 {
+            p.observeSubstantialInter(milliseconds: 95, encodedAtTier: 2, now: 2.0 + Double(i) * 0.1)
+        }
+        #expect(p.isComputeOverloaded)
+
+        // Seed resets the overload latch for a downscaled / fresh region.
+        var next = AdaptiveEffortPolicy(isBaseApple7: true, pixels: 1840 * 1190)
+        next.seed(from: p, previousPixels: 3682 * 2380, newPixels: 1840 * 1190, now: 5.0)
+        #expect(!next.isComputeOverloaded)
+        #expect(next.tier == 2)
+    }
 }
