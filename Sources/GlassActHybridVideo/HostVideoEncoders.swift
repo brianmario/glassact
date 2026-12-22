@@ -224,10 +224,13 @@ public extension HostVideoEncoderSuite {
             glassActAvailable: glassActAvailable,
             gsc4Available: resolvedGSC4Avail
         )
+        let baseApple7 = (resolvedGSC4 == .glassAct && GSCRegionEncoder.isBaseApple7GPU)
+            || (resolvedAV1 == .glassAct && HybridRegionEncoder.isAvailable && GSCRegionEncoder.isBaseApple7GPU)
         return HostVideoEncoderSuite(
             preference: proto.preference,
             av1FromGlassAct: proto.av1FromGlassAct,
             summary: proto.summary,
+            isBaseApple7GPU: baseApple7,
             prepare: { done in
                 if resolvedGSC4 == .glassAct {
                     GSCRegionEncoder.prepare { ready in
@@ -243,6 +246,11 @@ public extension HostVideoEncoderSuite {
                     HybridRegionEncoder.prepare { ready in
                         done(ready, HostVideoEncoders.glassActReadinessSummary)
                     }
+                }
+            },
+            prewarm: { width, height in
+                if resolvedGSC4 == .glassAct {
+                    GSCRegionEncoder.prewarmSession(width: width, height: height)
                 }
             },
             releaseIdleResources: {

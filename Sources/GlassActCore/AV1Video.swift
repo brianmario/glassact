@@ -4,9 +4,14 @@ import Accelerate
 /// HEVC frame-QP → AV1 quantizer mapping used by Glass Act's hybrid AV1 encoder
 /// (`HybridRegionEncoder`) and bench/test libaom comparisons (`AOMRegionEncoder`).
 public enum AV1Rate {
-    /// The base bitrate for a region of this size: the same budget as HEVC's.
-    public static func baseBitrate(width: Int, height: Int) -> Int {
-        min(20_000_000, max(2_000_000, width * height * 12))
+    /// The base bitrate for a region of this size: `20 Mbps` (`12 bps/px`) for 8-bit 4:2:0,
+    /// rising to `36 Mbps` (`14 bps/px`, `25.2 Mbps` aimed at `70%`) for 10-bit/HDR streams so
+    /// 4K/5K HDR utilizes `20–35+ Mbps` links cleanly while `target(base:level:cap:)` still clamps
+    /// under `bitrateCap` on constrained paths.
+    public static func baseBitrate(width: Int, height: Int, tenBit: Bool = false) -> Int {
+        let ceiling = tenBit ? 36_000_000 : 20_000_000
+        let perPixel = tenBit ? 14 : 12
+        return min(ceiling, max(2_000_000, width * height * perPixel))
     }
 
     /// Lowest average-bitrate cap floor (`64 kbps`, matching Hybrid AV1's `80 kbps`

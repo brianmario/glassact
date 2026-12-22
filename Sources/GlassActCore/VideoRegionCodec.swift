@@ -94,6 +94,10 @@ public protocol VideoRegionEncoder: AnyObject {
     /// DPB and wants one low-`Q` inter settle frame once motion pauses (`GSCRegionEncoder`, §4.6).
     /// Default false.
     var needsPostMotionRefine: Bool { get }
+    /// Arms a one-shot `4:4:4` post-startup refine pass if the region's initial keyframe was
+    /// `4:2:0`-clamped under the `3 Mbps` startup cap and the initial flight subsequently proved
+    /// `>= 6 Mbps` clean headroom (`GSCRegionEncoder`, §4.6). Returns `true` when armed.
+    func armInitialStartupRefineIfNeeded() -> Bool
     /// Computes per-`64×64`-tile perceptual distortion scores (`0` = bit-exact RGB;
     /// `1...24` = perceptually transparent; `> 24` = visible distortion) comparing `bgra`
     /// (`bytesPerRow >= width * 4`) against the encoder's latest reconstructed reference
@@ -122,6 +126,7 @@ public extension VideoRegionEncoder {
     var adaptiveEffortTier: Int { 0 }
     var isComputeOverloaded: Bool { false }
     var needsPostMotionRefine: Bool { false }
+    func armInitialStartupRefineIfNeeded() -> Bool { false }
     func scorePerceptualTiles(bgra: UnsafeRawBufferPointer, bytesPerRow: Int,
                               into scores: UnsafeMutableBufferPointer<UInt16>) -> Bool {
         false

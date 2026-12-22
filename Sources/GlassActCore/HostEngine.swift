@@ -467,6 +467,8 @@ public final class HostEngine: @unchecked Sendable {
         var pendingSyncs = 0
         var pendingSinceUS: UInt64 = 0
         var submitUS = [UInt64](repeating: 0, count: HostEngine.videoPendingFramesCap)
+        var submitCaptureUS = [UInt64](repeating: 0, count: HostEngine.videoPendingFramesCap)
+        var lastPixelsCaptureUS: UInt64 = 0
         var submitSync = [Bool](repeating: false, count: HostEngine.videoPendingFramesCap)
         var submitHead = 0
         var frameBytesEWMA = 0.0
@@ -522,6 +524,8 @@ public final class HostEngine: @unchecked Sendable {
     /// and slot 1 owns `[splitByte..<total]` with zero extra copies or allocations.
     var regionPixels: UnsafeMutableRawBufferPointer?
     var regionPixelsCapacity = 0
+    /// Capture timestamp (`captureTimestampUS`) of the pixels most recently written into `regionPixels`.
+    var regionPixelsCaptureUS: UInt64 = 0
     /// Per 64×64 of the overall region's frame (raster, `(w + 63) / 64` a row): changed since
     /// the owning slot's last submitted frame, from `diffAndUpdateRegion` (exact, not dirty rects).
     var regionChanged: UnsafeMutableBufferPointer<UInt8>?
@@ -558,6 +562,44 @@ public final class HostEngine: @unchecked Sendable {
     /// Experiment (the bench's `--no-codec-upgrade`): false keeps a live region's codec until it
     /// dissolves, as before 26.11.3.
     public var upgradesLiveRegions = true
+    /// Minimum region pixel count (`3.0 MP`, above `1080p`) at which a base `Apple7` (`7/8`-core M1)
+    /// Host routes video regions directly to the dedicated Apple Media Engine (`VTHEVCRegionEncoder`)
+    /// so Retina/4K+ desktops run at 60 fps instead of 4–10 fps `Sub420` GPU compute.
+    public static let baseApple7HEVCPreferredPixels = 3_000_000
+    /// True when this Host runs on a base `Apple7` GPU (`7/8`-core M1 with `<= 4` P-cores).
+    public var hostIsBaseApple7GPU = false
+
+    /// True when this session negotiated 8-bit `GSC4`, is not currently running an active `GSC4`
+    /// stream, and is eligible to select `GSC4` at `(width, height)` (skipping default HEVC-only
+    /// Viewers, 10-bit/HDR sessions, and `>= 3.0 MP` base-`Apple7` hardware-`HEVC` sessions).
+    public func wantsGSC4Prewarm(width: Int, height: Int) -> Bool {
+        guard !colorMode.is10Bit,
+              !videoStalled,
+              !stalledVideoCodecs.contains(VideoCodec.gsc4) else {
+            return false
+        }
+        if sessionOpen {
+            guard negotiatedVideoCodecs.contains(VideoCodec.gsc4) else { return false }
+        } else {
+            guard videoCodecPreference.contains(VideoCodec.gsc4) else { return false }
+        }
+        if regionActive {
+            for i in 0..<regionActiveCount where regionSlots[i].active && regionSlots[i].codec == VideoCodec.gsc4 {
+                return false
+            }
+        }
+        let evenW = width & ~1
+        let evenH = height & ~1
+        let hevcAvailable = sessionOpen
+            ? negotiatedVideoCodecs.contains(VideoCodec.hevc)
+            : videoCodecPreference.contains(VideoCodec.hevc)
+        if hostIsBaseApple7GPU,
+           hevcAvailable,
+           (evenW * evenH >= Self.baseApple7HEVCPreferredPixels || gsc4UnavailableForCurrentGrid) {
+            return false
+        }
+        return true
+    }
     /// An encoder stopped answering (engine queue): its codec, and whether
     /// video goes on with another (false: lossless tiles from now on).
     public var onVideoEncoderStalled: ((_ codec: UInt8, _ videoContinues: Bool) -> Void)?
@@ -731,6 +773,11 @@ public final class HostEngine: @unchecked Sendable {
     var videoFlightStartUS: UInt64 = 0
     var videoFlightTargetDrain = 0
     var videoFlightSentAfterStart = 0
+    /// Cold-start initial sync flight tracking for delivery-confirmed WAN startup probing.
+    var videoInitialSyncBytes = 0
+    var videoInitialSyncSentUS: UInt64 = 0
+    /// Most recent effective datagram pacing rate pushed to `transport.setDatagramPaceRate`.
+    var lastAppliedTransportPaceRate = DatagramPacing.bytesPerSecond
     /// Engine timestamp when the most recent `VideoMessage` was handed to the transport.
     var lastVideoSentUS: UInt64 = 0
     /// True once the active region's initial sync flight has drained on the wire.
@@ -767,6 +814,18 @@ public final class HostEngine: @unchecked Sendable {
     /// repaint, timeout invalidation). The settle loop must drain this to
     /// zero before declaring convergence.
     public var pendingRepaintTiles: Int { ledger.pendingRepaintCount }
+    /// True when the engine holds pending post-dissolve repaints on an uncongested `< 10 ms` LAN
+    /// and can drain static frames at 100 Hz instead of the 30 Hz idle synthetic cadence.
+    public var isFastStaticRepaintDrainEligible: Bool {
+        state == .running
+            && !contentPaused
+            && !regionActive
+            && ledger.pendingRepaintCount > 0
+            && openBatchCount < 2
+            && isLowRTTLANPath
+            && governor.queueDelayUS < SendGovernor.queueHealthyUS
+    }
+
     /// True while the engine has deliverable tile work or in-flight batches
     /// that a static drain tick should service when captures go quiet.
     public var hasPendingWork: Bool {
@@ -1553,7 +1612,7 @@ public final class HostEngine: @unchecked Sendable {
                     multiRegionNegotiated = tandemEnabled && videoCaps & caps & WireCaps.videoMultiRegion != 0
                     lossyTilesNegotiated = !colorMode.is10Bit && caps & WireCaps.lossyTiles != 0
                     webpl10Negotiated = colorMode.is10Bit && webpl10Enabled && caps & WireCaps.color10Bit != 0
-                    updateVideoRateFloor()
+                    updateVideoRateBounds()
                     // The handshake round trip seeds SRTT so the first batch
                     // timeout and tile-governor start are already RTT-aware.
                     // (An arrival stamp can predate a re-offered HELLO's
@@ -1758,6 +1817,7 @@ public final class HostEngine: @unchecked Sendable {
             pingRTTMinUS = previous.pingRTTMinUS
             governor = previous.governor
             pace = previous.pace
+            lastAppliedTransportPaceRate = previous.lastAppliedTransportPaceRate
             linkEstimate = previous.linkEstimate
             linkRoom = previous.linkRoom
             videoRate = previous.videoRate
@@ -1777,6 +1837,7 @@ public final class HostEngine: @unchecked Sendable {
         tandemEnabled = previous.tandemEnabled
         tandemMinPixels = previous.tandemMinPixels
         perceptualSettleEnabled = previous.perceptualSettleEnabled
+        hostIsBaseApple7GPU = previous.hostIsBaseApple7GPU
         if let q = previous.clientQuality {
             applyQualityPolicy(scalePct: q.scalePct, floor: q.floor, preferSharpness: q.preferSharpness,
                                preferSmoothness: q.preferSmoothness)
@@ -1853,8 +1914,10 @@ public final class HostEngine: @unchecked Sendable {
                 _ = submitTickFrames(
                     want0: init0 || flush0 || refine0,
                     sync0: init0,
+                    staticHeal0: refine0 && !init0 && !flush0,
                     want1: init1 || flush1 || refine1,
-                    sync1: init1
+                    sync1: init1,
+                    staticHeal1: refine1 && !init1 && !flush1
                 )
             }
         }
@@ -1981,11 +2044,20 @@ public final class HostEngine: @unchecked Sendable {
     func effectiveVideoLinkCapacity(nowUS: UInt64) -> Int {
         let cap = linkCapacityBytesPerSecond
         guard cap > 0 else { return 0 }
-        if isLowRTTLANPath,
-           transport.videoBacklogBytes == 0,
+        if transport.videoBacklogBytes == 0,
            transport.queuedDatagramBytes == 0,
            (videoNetworkQueueUS ?? .max) < VideoRateController.queueLowUS / 2 {
-            return 0
+            if isLowRTTLANPath {
+                return 0
+            }
+            if transport.videoInFlightBytes == 0,
+               videoRate.rate == 0,
+               videoRate.backoffs == 0,
+               videoRate.linkMeasurements == 0,
+               governor.queueDelayUS < SendGovernor.queueHealthyUS / 2,
+               !governor.isInLossHold(nowUS: nowUS) {
+                return 0
+            }
         }
         return cap
     }
@@ -2020,6 +2092,50 @@ public final class HostEngine: @unchecked Sendable {
             && (videoNetworkQueueUS ?? 0) >= VideoRateController.queueHighUS
     }
 
+    /// Effective datagram pacer rate (bytes/s): keeps `pace.rate` (`50 MB/s`) on LAN and low-RTT
+    /// paths while matching real QUIC WAN (`srttUS > 15 ms`) bursts to `1.35 × governor + video`
+    /// so post-dissolve multi-fragment VP8L batches never micro-burst at 400 Mbps into Tailscale
+    /// `utun` or ISP uplinks.
+    func effectiveDatagramPaceRate(nowUS: UInt64) -> Int {
+        guard transport.pacesDatagrams else { return DatagramPacing.bytesPerSecond }
+        guard transport.tracksVideoInFlight,
+              transport.transportRTT != nil,
+              !isLowRTTLANPath,
+              srttUS > Self.tandemColdStartMaxSrttUS else {
+            return pace.rate
+        }
+        let govBytes = governor.rate(rateLimit)
+        if govBytes >= SendGovernor.maxAutoRate {
+            return pace.rate
+        }
+        let videoBytes = concurrentVideoBytesPerSecond(nowUS: nowUS)
+        let target = Int(Double(govBytes) * 1.35) + videoBytes
+        // Floor automatic WAN pacer shaping at 2.5 MB/s (20 Mbps): fast enough that < 15 Mbps
+        // links still build an observable bottleneck queue on batch d = 0 during SendGovernor
+        // slow-start probes, while eliminating 50 MB/s (400 Mbps) utun/uplink micro-bursts.
+        return min(pace.rate, max(2_500_000, target))
+    }
+
+    func syncTransportDatagramPaceRate(nowUS: UInt64) -> Int {
+        let target = effectiveDatagramPaceRate(nowUS: nowUS)
+        guard transport.pacesDatagrams else {
+            stats.datagramPaceRate = pace.rate
+            return DatagramPacing.bytesPerSecond
+        }
+        if target != lastAppliedTransportPaceRate {
+            let prev = max(1, lastAppliedTransportPaceRate)
+            let delta = target >= prev ? target - prev : prev - target
+            let boundaryTransition = target == pace.rate
+                || lastAppliedTransportPaceRate == pace.rate
+                || target == 2_500_000
+            if boundaryTransition || delta * 20 >= prev {
+                lastAppliedTransportPaceRate = target
+                transport.setDatagramPaceRate(bytesPerSecond: target)
+            }
+        }
+        stats.datagramPaceRate = pace.rate
+        return lastAppliedTransportPaceRate
+    }
     /// The host held something back just now: extends the limited stretch,
     /// or starts one after a break longer than `limitedHoldUS`.
     func noteLimited(nowUS: UInt64) {
@@ -2195,15 +2311,21 @@ public final class HostEngine: @unchecked Sendable {
         // 1,431 datagrams die on the host, and the adaptive pace reads them
         // as viewer loss and halves itself. Waiting for the backlog to drain
         // sends fresher pixels no later.
+        let activePaceRate = syncTransportDatagramPaceRate(nowUS: nowUS)
+        let pacerBacklogLimitBytes = max(
+            budget * 2,
+            Int(UInt64(max(1, activePaceRate)) &* UInt64(Self.pacerBacklogLimitUS) / 1_000_000)
+        )
         let pacerBacklogged = transport.pacesDatagrams
-            && transport.queuedDatagramBytes > pace.rate / 1_000_000 * Self.pacerBacklogLimitUS
+            && transport.queuedDatagramBytes > pacerBacklogLimitBytes
         guard openBatchCount < 2 && !pacerBacklogged else {
             stats.batchesDropped += 1
             if pacerBacklogged {
                 stats.pacerBacklogSkips += 1
-                // (Waiting on two open batches is latency, not the link's
-                // rate: on Wi-Fi power save every ACK can wait for a wake.)
-                noteLimited(nowUS: nowUS)
+                if governor.queueDelayUS >= SendGovernor.queueHealthyUS
+                    || (videoNetworkQueueUS ?? 0) >= VideoRateController.queueLowUS {
+                    noteLimited(nowUS: nowUS)
+                }
             }
             noteSkippedRects(dirtyRects)
             // Video: the path is exempt from record-pipeline saturation —
@@ -2853,12 +2975,11 @@ public final class HostEngine: @unchecked Sendable {
             // CPU-limited send rate as the link's capacity).
             let userCapped: Bool
             if case let .capped(cap) = rateLimit { userCapped = cap < governor.autoRate } else { userCapped = false }
-            let lanLossClampPacing = isLowRTTLANPath
-                && governor.isRecoveringFromLossOrClamp
+            let selfShapedCleanPath = (governor.isRecoveringFromLossOrClamp || governor.isPostDissolveSelfCapped)
                 && transport.queuedDatagramBytes == 0
                 && transport.videoBacklogBytes == 0
                 && governor.queueDelayUS < SendGovernor.queueHealthyUS
-            if !governor.isEncodeBound && !userCapped && !lanLossClampPacing {
+            if !governor.isEncodeBound && !userCapped && !selfShapedCleanPath {
                 noteLimited(nowUS: nowUS)
             }
         }
@@ -3346,6 +3467,7 @@ public final class HostEngine: @unchecked Sendable {
             stats.tileBytesOut += size
             batchBytes += size
         }
+        let serializationRate = syncTransportDatagramPaceRate(nowUS: nowUS)
         let queuedAhead = transport.queuedDatagramBytes
         transport.sendDatagrams(outgoingDatagrams) // one handoff per batch
         outgoingDatagrams.removeAll(keepingCapacity: true)
@@ -3355,11 +3477,10 @@ public final class HostEngine: @unchecked Sendable {
         batches[slot].active = true
         batches[slot].frameSeq = frameSeq
         batches[slot].sendTimeUS = sendStampUS(nowUS)
-        let serializationRate = transport.pacesDatagrams ? pace.rate : DatagramPacing.bytesPerSecond
-        batches[slot].aheadUS = UInt64(queuedAhead) &* 1_000_000 / UInt64(serializationRate)
-        batches[slot].ownUS = UInt64(batchBytes) &* 1_000_000 / UInt64(serializationRate)
+        batches[slot].aheadUS = UInt64(queuedAhead) &* 1_000_000 / UInt64(max(1, serializationRate))
+        batches[slot].ownUS = UInt64(batchBytes) &* 1_000_000 / UInt64(max(1, serializationRate))
         batches[slot].serializationUS = batches[slot].aheadUS &+ batches[slot].ownUS
-        batches[slot].paceRate = transport.pacesDatagrams ? pace.rate : 0
+        batches[slot].paceRate = transport.pacesDatagrams ? serializationRate : 0
         batches[slot].byteSize = batchBytes
         batches[slot].dgramCnt = dgramCnt
         batches[slot].confirmed.removeAll(keepingCapacity: true)

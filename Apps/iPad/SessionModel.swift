@@ -641,6 +641,19 @@ final class SessionModel {
         controller.setRequestedGeometry(mode: g.mode, widthPoints: g.w, heightPoints: g.h, scale: g.scale)
         requestedGeometry = g
         self.controller = controller
+        controller.onConfigured = { [weak self, weak controller] _ in
+            MainActor.assumeIsolated {
+                guard let self, self.controller === controller,
+                      self.phase != .loadingPicture, self.phase != .inSession else { return }
+                self.configured()
+            }
+        }
+        controller.onFirstPictureAvailable = { [weak self, weak controller] in
+            MainActor.assumeIsolated {
+                guard let self, self.controller === controller, self.pollTimer != nil else { return }
+                self.picturePollFired()
+            }
+        }
         controller.start()
         startPolling { [weak self] in self?.configurePollFired() }
     }
@@ -683,6 +696,7 @@ final class SessionModel {
         rememberHostKeyIfNew()
         phase = .loadingPicture
         startPolling { [weak self] in self?.picturePollFired() }
+        picturePollFired()
     }
 
     private func picturePollFired() {

@@ -195,6 +195,10 @@ public final class HybridRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
 
     public func setColorMode(_ mode: ColorMode) {
         colorMode = mode
+        if width > 0 && height > 0 {
+            baseBitrate = AV1Rate.baseBitrate(width: width, height: height, tenBit: colorMode.is10Bit)
+            applyRate()
+        }
     }
 
     public func setTargetFrameRate(_ hz: Int) {
@@ -231,7 +235,7 @@ public final class HybridRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
         marginInFlight = false
         self.onFrame = onFrame
         self.shared = shared
-        baseBitrate = AV1Rate.baseBitrate(width: width, height: height)
+        baseBitrate = AV1Rate.baseBitrate(width: width, height: height, tenBit: colorMode.is10Bit)
         applyRate()
         let now = CACurrentMediaTime()
         let remembered = adaptsEffort ? shared.rememberedEffort() : nil

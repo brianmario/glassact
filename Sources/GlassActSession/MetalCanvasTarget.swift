@@ -1,6 +1,8 @@
 import CoreGraphics
 import Foundation
 import GlassActCore
+import GlassActSync
+import GlassActTransport
 import GlassActWire
 import Metal
 import QuartzCore
@@ -11,6 +13,7 @@ import QuartzCore
 final class MetalCanvasTarget: @unchecked Sendable {
     let layer = CAMetalLayer()
     private let queue = DispatchQueue(label: "glassact.viewer.draw", qos: .userInteractive)
+    private let generationAtomic = Atomic<Int>(0)
     @MainActor var redraw = true
     @MainActor private(set) var colorMode: ColorMode = .sRGB8
 
@@ -80,21 +83,64 @@ final class MetalCanvasTarget: @unchecked Sendable {
         }
     }
 
-    enum Result: @unchecked Sendable {
-        case ready(any CAMetalDrawable)
+    @MainActor func setGeneration(_ generation: Int) {
+        generationAtomic.store(generation, ordering: .relaxed)
+    }
+
+    enum Result: Sendable {
+        case completed
+        case stale
         case retry
         case failed
     }
 
-    func draw(_ renderer: MetalCanvasRenderer, completion: @escaping @Sendable (Result) -> Void) {
+    func draw(
+        _ renderer: MetalCanvasRenderer,
+        generation: Int,
+        onPresented: @escaping @Sendable (_ presentedUS: UInt64) -> Void,
+        completion: @escaping @Sendable (Result) -> Void
+    ) {
         queue.async { [self] in
             autoreleasepool {
-                guard let drawable = layer.nextDrawable() else { return completion(.retry) }
-                guard let command = renderer.encode(into: drawable.texture) else { return completion(.failed) }
-                let result = Result.ready(drawable)
-                command.addCompletedHandler { buffer in
-                    completion(buffer.status == .completed ? result : .failed)
+                guard generationAtomic.load(ordering: .relaxed) == generation else {
+                    return completion(.stale)
                 }
+                guard let drawable = layer.nextDrawable() else { return completion(.retry) }
+                guard generationAtomic.load(ordering: .relaxed) == generation else {
+                    return completion(.stale)
+                }
+                guard let command = renderer.encode(into: drawable.texture) else { return completion(.failed) }
+                guard generationAtomic.load(ordering: .relaxed) == generation else {
+                    return completion(.stale)
+                }
+                drawable.addPresentedHandler { presentedDrawable in
+                    let pt = presentedDrawable.presentedTime
+                    guard pt > 0 else { return }
+                    let callbackNowUS = MonotonicClock.nowUS
+                    let callbackMedia = CACurrentMediaTime()
+                    let presentedUS: UInt64
+                    if pt <= callbackMedia + 0.050 {
+                        let deltaS = callbackMedia - pt
+                        if deltaS >= 0 {
+                            let deltaUS = UInt64((deltaS * 1_000_000).rounded())
+                            presentedUS = callbackNowUS > deltaUS ? callbackNowUS - deltaUS : callbackNowUS
+                        } else {
+                            let aheadUS = UInt64(((-deltaS) * 1_000_000).rounded())
+                            presentedUS = callbackNowUS &+ aheadUS
+                        }
+                    } else {
+                        presentedUS = callbackNowUS
+                    }
+                    onPresented(presentedUS)
+                }
+                command.addCompletedHandler { buffer in
+                    guard buffer.status == .completed else {
+                        completion(.failed)
+                        return
+                    }
+                    completion(.completed)
+                }
+                command.present(drawable)
                 command.commit()
             }
         }

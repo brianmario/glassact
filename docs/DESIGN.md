@@ -764,14 +764,26 @@ switch, and quitting the Host is how the person at the Mac stops sharing.
 Capture runs only while something needs frames:
 - A viewer's transport is adopted: capture starts on the chosen display
   (Choose Display…) or the main one, never another in its place
-  (`CaptureTarget.pick`): with that display missing (asleep, or behind a KVM
-  switched away) capture waits for it, as it does with no display at all.
-  The session's engine is made at the
-  size of the first frame, its HELLO then. With no frame within 10 s (under
+  (`CaptureTarget.pick`, enumerating displays via `ShareableDisplays.fetch`
+  with `excludingDesktopWindows(true, onScreenWindowsOnly: true)` and falling
+  back to the broad query only when CoreGraphics reports a requested display
+  online that the narrowed snapshot omitted): with that display missing
+  (asleep, or behind a KVM switched away) capture waits for it, as it does
+  with no display at all. The session's engine is made at the
+  size of the first frame, its HELLO then (if `SCStream` already delivered a
+  retained frame while `HELLO_OK` was in flight on a static desktop,
+  `HostFramePipeline.drainRetainedImmediatelyIfReady` encodes it immediately
+  on handshake completion without waiting for the static drain timer; static
+  post-dissolve repaints on uncongested `< 10 ms` LAN paths also drain at
+  `100 Hz` via `isFastStaticRepaintDrainEligible` rather than the `30 Hz` idle
+  cadence). With no frame within 10 s (under
   the viewer's 15 s handshake deadline, §4.10) the session resets.
 - The session ends: capture stops a second after a viewer that left on
   purpose, or after the lock grace (`lockGraceSeconds`, 30 s) after a dropped
-  one, whose reconnect meanwhile resumes without restarting capture. Stopping
+  one, whose reconnect meanwhile resumes without restarting capture (pooled
+  GPU video encoder resources are likewise held for a cancellable 30 s
+  `encoderIdleReleaseSeconds` grace across transient reconnects and released
+  immediately on `HostShareServer.stop()`). Stopping
   puts back what the session changed (the display's mode, a shared window's
   frame).
 - A trace being recorded (Developer › Record Trace) keeps capture running with
@@ -1128,7 +1140,13 @@ first negotiated codec whose encoder starts; START carries its id.
     pixel-buffer pool and tagged P3-D65 / sRGB / BT.709 for SDR or P3-D65 /
     SMPTE ST 2084 PQ / BT.2020 for HDR.
 - An Apple-silicon Host (`HostVideoEncoders`) prefers `[GSC4, AV1, HEVC]` in 8-bit
-  SDR sessions (`[AV1, HEVC]` when `GLASSACT_NO_GSC4=1`, `[HEVC]` on Intel/VM Hosts).
+  SDR sessions (`[AV1, HEVC]` when `GLASSACT_NO_GSC4=1`, `[HEVC]` on Intel/VM Hosts;
+  on base `Apple7` GPUs — `hostIsBaseApple7GPU`, `7/8`-core M1 with `≤ 4` P-cores —
+  regions `≥ 3.0 MP` on unmeasured or `≥ 1.5 Mbit/s` Rung-0 links route directly to
+  hardware `VTHEVCRegionEncoder` via `prefersHardwareHEVCForBaseApple7`, running at
+  full display cadence on the dedicated Apple Media Engine while suppressing 2-region
+  tandem and the `60 s` `GSC4` retry cooldown and preserving `< 1.5 Mbit/s` `GSC4` /
+  `AV1` thin-link compact recovery).
   A Viewer advertises `videoGSC4` and AV1 independently only when its user opts in
   (**Use GSC4 4:4:4 video** and **Use AV1 video**, both default off), so codec
   selection remains the Viewer's choice; every default session runs HEVC.
@@ -1162,14 +1180,18 @@ first negotiated codec whose encoder starts; START carries its id.
   time-decaying continuous-motion churn tracker `motionChurnScreens` that holds
   detection across interleaved 60 Hz 1-tile UI/caret ticks and switches
   sustained dense motion / `≥ 50 %`-screen jumps onto a resolution-scaled
-  `continuousMotionBaseBitrate` (`6 Mbit/s + 1 bps/px` up to `20 Mbit/s`
-  Balanced / `1.20×` up to `24 Mbit/s` Prefer Sharpness) and a perceptual
+  `continuousMotionBaseBitrate` (`6 Mbit/s + 2.5 bps/px` up to `30 Mbit/s`
+  Balanced / `1.20×` up to `36 Mbit/s` Prefer Sharpness) and a perceptual
   inter quantizer floor (`continuousMotionMinQ = 24` Balanced,
-  `sharpContinuousMotionMinQ = 22` on `20 %..< 50 %` Prefer Sharpness motion,
+  `sharpContinuousMotionMinQ = 22` Prefer Sharpness, dropping to
+  `highHeadroomContinuousMotionMinQ = 21` / `19` on unpressured Tier-0 GPUs once
+  `vcap ≥ 22 Mbit/s` or uncapped, while
   preserving `minQ = 8` and dense-frame `lastInterQ` hysteresis across sparse
   `coded ≤ 4` UI/caret ticks and `180 ms` settle refinement passes), per-64×64
   coded-superblock exponential model, `interLinkUS = 85 ms` thin-link burst clamp,
-  tapered `highRateKeyLinkUS = 350 ms` above `6.0 Mbit` and voluntary mid-session
+  tapered `highRateKeyLinkUS = 350 ms` above `6.0 Mbit` (and `max(6.0 Mbit,
+  0.50 × rate)` when `linkBitsPerSecond == nil` so uncapped app-limited regions
+  never emit untapered `2.5 s` multi-megabyte keyframes) and voluntary mid-session
   `refreshDue` `refreshKeyLinkUS = 350 ms` / `refreshKeyBudgetUS = 875 ms` via
   `noteRefreshSync()`, `qstep`-aligned high-churn, startup, and thin-link
   ceilings (`q = 38` on `≥ 50 %` Prefer Sharpness motion, `q = 46` on `< 6 Mbit/s`
@@ -1213,10 +1235,16 @@ first negotiated codec whose encoder starts; START carries its id.
       screen-edge proxy (with Tier 2 also switching to integer-pel MV search,
       1-candidate fast RDOQ, and `DeblockOnly` postfiltering without deringing).
       Small partial UI updates (`< 8 %` changed 64×64 superblocks) and post-motion
-      `isRefinePass` wakeups (across Tiers `1` and `2`, armed after `Sub420`-clamped
-      keyframes or `< 20`-`q` updates on `≥ 6 Mbit/s` links as well as `q ≥ 20`
-      motion updates on `≥ 2.9 Mbit/s` links, with `maxQOverride ≤ 35` on
-      `≥ 6 Mbit/s`) preserve full `4:4:4` transform chroma for crisp text and
+      `isRefinePass` wakeups (across Tiers `0...2`, armed via
+      `GGSC_RATE_FLAG_CLAMP_CHROMA_420` after `4:2:0`-clamped `q < 36` keyframes
+      or `< 20`-`q` updates on `≥ 6 Mbit/s` links — including via
+      `armInitialStartupRefineIfNeeded()` once a cold-start sync flight proves
+      clean `≥ 8 Mbit/s` delivery — as well as `q ≥ 20` motion updates on
+      `≥ 2.9 Mbit/s` links, with `maxQOverride ≤ 35` on `≥ 6 Mbit/s`, retaining
+      `EFFORT_FAST` / `EFFORT_FASTEST` in Tiers `1` and `2` while omitting
+      `CLAMP_CHROMA_420`, clearing stale pending refines if `vcap` drops below
+      threshold, and suppressing further refines in that stream if a refine pass
+      exceeds `120 ms`) preserve full `4:4:4` transform chroma for crisp text and
       carets, whereas keyframes and `≥ 8 %` updates clamp transform residuals to
       `{Zero, Sub420}` while keeping `B8_PALETTE`, `B8_CACHE`, and `Solid` in
       full `4:4:4` (and keeping `high_churn_fast` strictly for genuine 5K
@@ -1244,18 +1272,21 @@ first negotiated codec whose encoder starts; START carries its id.
       `releaseCachedResources()` and 60 s idle eviction; `AdaptiveEffortPolicy`
       for Hybrid AV1 mirrors the same `max(0.50, codedShare)` projection, `≥ 20 %`-filtered
       `lastObservedTime`, and 1-tier `15 s / 60 s` cross-dissolve decay rules). If 4 consecutive `≥ 20 %` Tier-2 frames still take `≥ 85 ms`
-      with EWMA `≥ 85 ms`, `isComputeOverloaded` latches (`VideoRegionEncoder.isComputeOverloaded`),
+      with EWMA `≥ 85 ms` (or, on `< 3.0 MP` base `Apple7` `floorTier ≥ 2` regions,
+      a rolling 3-of-5 window of `≥ 8 %`-changed Tier-2 frames takes `≥ 45 ms` with
+      EWMA `≥ 45 ms`), `isComputeOverloaded` latches (`VideoRegionEncoder.isComputeOverloaded`),
       `GSCRegionEncoder.stop()` tears down the session immediately instead of
       pooling its `28+ MB` DPB, and — whenever `AV1` or `HEVC` is also negotiated —
       `HostEngine.stepDownOverloadedGSC4` (`HostStats.videoCodecStepDowns`) sets
       `gsc4UnavailableForCurrentGrid = true` with `gsc4StepDownAtUS = nowUS`
-      (reset on `resize`, or retried on a newly formed region once the `60 s`
+      (reset on `resize`, or retried on non-base-`Apple7` GPUs on a newly formed
+      region once the `60 s`
       `gsc4StepDownCooldownUS` expires so transient GPU contention does not
-      permanently disable `GSC4`, while permanent `start` refusals keep
-      `gsc4StepDownAtUS = 0`) and swaps
+      permanently disable `GSC4`, while permanent `start` refusals and base `Apple7`
+      GPUs keep `gsc4UnavailableForCurrentGrid` latched) and swaps
       `regionSlots[0]` hitlessly in place via a new `VIDEO_START` generation to
-      2-region spatial tandem (when `canFormTandem`) or hardware-assisted
-      `AV1` / `HEVC` without `VIDEO_STOP`, overlay dissolve, or tile repaint.
+      2-region spatial tandem (when `canFormTandem`) or hardware `HEVC` (preferred
+      on base `Apple7`) / `AV1` without `VIDEO_STOP`, overlay dissolve, or tile repaint.
   `GSCRegionDecoder` (18 process-wide cached compute pipelines warmed in parallel
   at `.userInitiated` QoS at app launch via `ViewerVideoDecoders.prepareGSC4Metal`
   and on session connect) runs on all `Apple7+` Macs (M1+) and
@@ -1530,7 +1561,9 @@ first negotiated codec whose encoder starts; START carries its id.
 
 **AV1 encoder** (`HybridRegionEncoder`, Glass Act's own: the Metal kernels
 and the Rust closed loop, `GlassActHybridVideo`). It aims at a link-adaptive
-share of the same base bitrate and link cap as HEVC: 40 % at ≤ 3.5 Mbit/s cap
+share of the same base bitrate (`AV1Rate.baseBitrate`: `20 Mbit/s` at `12 bps/px`
+for 8-bit 4:2:0; `36 Mbit/s` at `14 bps/px` for 10-bit/HDR, shared with
+`VTHEVCRegionEncoder`) and link cap as HEVC: 40 % at ≤ 3.5 Mbit/s cap
 (keeping bursts tight on thin links where 40 % delivers more frames), ramping
 linearly to 70 % at ≥ 10 Mbit/s or uncapped (so fast Wi-Fi / LAN isn't pinned
 at 8 Mbit/s = 40 % of the 20 Mbit/s base; 60 % under smooth motion), the same
@@ -1665,7 +1698,11 @@ Glass Act's AV1 and HEVC wait for 3: with 2, neither keeps its pipeline full at
 lower its `maxPendingFrames` dynamically to 2 (Tier ≥ 1) and 1 (`floorTier ≥ 2`
 immediately from frame 0, or Tier 2 with EWMA ≥ 75 ms)
 via `AdaptiveEffortPolicy` so slower GPUs do not stack hundreds of milliseconds of
-stale frames in flight. A frame waiting is latency only while the encoder is behind.
+stale frames in flight. Each submitted slot entry records the capture timestamp
+of the `regionPixels` snapshot it encodes (`submitCaptureUS` ring; `submitNowUS`
+for static heal/refine passes) so asynchronous encoder deliveries stamp
+`VideoMessage.frame.captureUS` with the exact picture's capture time even when
+newer captures arrive before completion. A frame waiting is latency only while the encoder is behind.
 When a frame with changed pixels (`slotChanged > 0`) is skipped because the
 encoder is full or `VideoRateController` is pacing, `regionSlots[s].unsubmittedChanges`
 stays armed (up to `1.25 s` normal / `144 ms` ultra-thin) so static drains and
@@ -1964,9 +2001,20 @@ Viewer shows an immediate full-resolution picture while the lossless
 ACK-bitmap loss:
 - loss > 10 % moves toward `rate × (1 − loss)`, at most halving;
 - loss ≤ 2 % on a ≥ 2 MB batch probes up by 1/16.
+- On real-QUIC WAN sessions (`tracksVideoInFlight` and `srttUS > 15 ms`),
+  `HostEngine.effectiveDatagramPaceRate` shapes the transport pacer to
+  `min(pace.rate, max(2.5 MB/s, 1.35 × governor + concurrentVideo))` so
+  post-dissolve multi-fragment VP8L batches do not micro-burst at LAN speed
+  into Tailscale `utun` or ISP uplinks while `< 15 Mbit/s` links still expose
+  their bottleneck queue to `SendGovernor` slow-start probes, and LAN paths keep
+  full `pace.rate`.
 
 **`VideoRateController`:**
-- Measures drain rate in 250 ms windows.
+- Measures drain rate in 250 ms windows (`noteRegionBoundary()` resets the
+  partial observation window across region formation and dissolve without
+  inventing tokens or clearing `rate` / `startupCap`, and while `rate == 0`,
+  `notOurs` ignores standing queues built by post-dissolve tile bursts whenever
+  video offered `< 25 %` of `startupCap`).
 - The send gate (`frameGate`) distinguishes real transport backlog
   (`backlogBytes >= rate × 60 ms`) from self-imposed pacing (token bucket
   debt or estimated bytes already in flight inside an async encoder pipeline,
@@ -1994,12 +2042,19 @@ ACK-bitmap loss:
   unmeasured `0 < srttUS ≤ 15 ms` paths while `videoNetworkQueueUS < 30 ms`,
   unpressured, and at Rung 0 so frame 0 opens in full `4:4:4` instead of `< 6 Mbit/s`
   `4:2:0`, dropping immediately to `3 Mbit/s` via per-slot `lastAppliedBitrateCap`
-  if mid-window backlog or queue appears), then rises ×1.25
-  per clean window once active sends utilize at least `25 %` of the current
-  `startupCap` / `rate` (so `40 %`-aimed continuous-motion `GSC4` streams ramp and
-  measure cleanly without stalling in `startupCap`). The range is 300 kbit/s–20 Mbit/s (`80 kbit/s–20 Mbit/s`
+  if mid-window backlog or queue appears), then rises ×1.25 (`1.35×`
+  `fastStartupProbeFactor` above `6 Mbit/s` when `backlogBytes == 0` and queue
+  `< 15 ms`) per clean window once active sends utilize at least `25 %` of the
+  current `startupCap` / `rate` — or, on an ultra-clean empty-backlog `< 15 ms`
+  queue path below `partialStartupProbeCeilingBps = 12 Mbit/s`, once active
+  partial-screen desktop motion (`≥ 150 kbit/s`) reaches `≥ 16.7 %` of `cap`
+  (unlocking `4:4:4` and keyframe boost without ever clearing `startupCap` to
+  `nil` before multi-megabit traffic is tested; on real QUIC, clean delivery of
+  an initial `≥ 48 KB` sync flight at `≥ 8 Mbit/s` with `< 20 ms` queue also
+  floors `startupCap` at `max(6 Mbit/s, 0.75 × provenBps)` up to `12 Mbit/s` via
+  `noteProvenCleanDeliveryFloor`). The range is 300 kbit/s–20 Mbit/s (`80 kbit/s–20 Mbit/s`
   when running Glass Act Hybrid AV1, §4.6; up to 40 Mbit/s across 2 tandem
-  slots or a single 4:4:4 `GSC4` region, updated across formation, in-place
+  slots, a single 4:4:4 `GSC4` region, or a `≥ 2.0 MP` 10-bit/HDR region, updated across formation, in-place
   codec upgrade, recovery, and dissolve). Once a keyframe burst has been
   fully QUIC-ACKed by the Viewer (`videoInFlightBytes == 0`) on a clean path
   (`min(networkQueueUS, freshQueueUS) < 30 ms`), `observe` (and
@@ -2026,11 +2081,13 @@ ACK-bitmap loss:
   `videoRate.linkMeasurements > 0`; on `< 10 ms` LANs whose outbound buffers
   are empty and `videoNetworkQueueUS < 15 ms`, `effectiveVideoLinkCapacity`
   also withholds stale cached ceilings so `VideoRateController` and
-  post-dissolve repaints can probe out of a transient Wi-Fi scan dip) and the host limited (`hostLimited`: within the
+  post-dissolve repaints can probe out of a transient Wi-Fi scan dip, as well as
+  on empty-queue unmeasured WAN startups before `videoRate` records a link
+  measurement) and the host limited (`hostLimited`: within the
   last second the tile governor deferred for the network — excluding
-  CPU/encode-duty-bound, user-capped, or `< 10 ms` empty-queue LAN loss/clamp-hold
-  token-bucket self-pacing deferrals — a tick waited on the
-  pacer, the video gate skipped on real transport backlog, video backed off
+  CPU/encode-duty-bound, user-capped, or clean-path loss/clamp-recovery and
+  `isPostDissolveSelfCapped` token-bucket self-pacing deferrals — a tick waited
+  on a genuinely queued pacer, the video gate skipped on real transport backlog, video backed off
   on a standing network queue, or video waited in the transport; not
   self-imposed video pacing and not a tick waiting on two open batches,
   which is latency), with no break in the limited stretch
@@ -2147,10 +2204,15 @@ host pin is already known or once `SignInClient` has confirmed `.approved`.
     D65 Display P3 chromaticities (`red (0.68, 0.32)`, `green (0.265, 0.69)`,
     `blue (0.15, 0.06)`, `white (0.3127, 0.329)`) so WindowServer and creative
     apps recognize the virtual display as wide-gamut Display P3.
-  - The Host reads `highRefresh` before handling the geometry request.
+  - The Host reads `highRefresh` before handling the geometry request, pre-warms
+    pooled `GSCRegionEncoder` resources (`GSCRegionEncoder.prewarmSession`) in
+    parallel with WindowServer bring-up, verifies both `pixelWidth` and
+    `pixelHeight` in `VirtualDisplay.selectMode()` (returning immediately when
+    `isInMode` already holds), and polls readiness with `16 → 32 → 64 → 100 ms`
+    backoff woken immediately by `displayReconfigured`.
     Creation and in-place resize request a 120 Hz mode when negotiated.
     If macOS refuses the mode or it has not appeared halfway through
-    the 3 s startup deadline, the Host tries 60 Hz at the same size.
+    the 3 s startup deadline (1.5 s), the Host tries 60 Hz at the same size.
   - Falls back to client resolution, which switches the physical display
     mode.
 - **Display changes the Host didn't make** (someone at the Mac picks another
@@ -2557,9 +2619,18 @@ teardown stops output immediately.
   - `p3HDR10`: `.rgba16Float`, `CGColorSpace.extendedLinearDisplayP3`,
     `wantsExtendedDynamicRangeContent = true`, and
     `CAEDRMetadata.hdr10(displayInfo: nil, contentInfo: nil, opticalOutputScale: 203)`.
-  The main thread presents the completed drawable
-  only for the current grid generation. The single-flight gate prevents
-  writes to the texture or mask while the GPU reads them. Neither main
+  The draw queue verifies the current grid generation, registers
+  `drawable.addPresentedHandler` to record actual vsync presentation timestamps
+  for non-dropped drawables (`presentedTime > 0`, using a preallocated 8-slot
+  `PresentTimestampRing` so overlapping presentations never copy-on-write
+  renderer timestamp buffers, and with `ViewerController.onConfigured` and
+  `ViewerEngine.onFirstPictureAvailable` driving immediate event-driven
+  first-picture transitions alongside safety fallback timers), and schedules
+  `command.present(drawable)` before `command.commit()` so Core Animation presents
+  on the first eligible display refresh upon GPU completion. The single-flight gate prevents
+  writes to the texture or mask while the GPU reads them, while
+  `CanvasPresenter.pendingStepAfterBlit` coalesces frames arriving during an
+  in-flight blit and drains the latest picture immediately on completion. Neither main
   nor the engine waits for a drawable or GPU completion.
 - The drawable matches the displayed pixel size up to 1:1. Downscaling
   averages four bilinear taps offset by ±¼ of the source footprint along
@@ -2679,11 +2750,17 @@ Negotiation is additive (§12):
     priority, preamble `0x56` `'V'`, bidirectional so older Apple `NWConnectionGroup`
     viewers with 0 uni-stream credit accept it too).
   - Tile records ride RFC 9221 `DATAGRAM` frames on the same connection, paced by
-    the sender token bucket (§4.9) and gated by `DeliveryRate` congestion window
+    the sender token bucket (§4.9, with instant token burst scaled to `5 ms` of
+    `rate` within `[4.8 KB, 256 KiB]` via `QUICTransport.effectiveBurstBytes`) and
+    gated by `DeliveryRate` congestion window
     room above the control reserve (`Connection::datagram_room` subtracts
     per-packet QUIC header/AEAD overhead across queued tile and audio datagrams,
-    unsent stream bytes, and a 64 B control-frame cushion so `pumpDatagrams`
-    never overflows `Space::App` `cwnd - res` into `dg_out` self-drops).
+    unsent stream bytes, and a 64 B control-frame cushion; `pumpDatagrams` checks
+    `datagramRoom >= next.count + 32` and configures a `30 ms` `dg_max_wait_us`
+    congestion-window hold so admitted fragments never self-drop in `flush()`
+    when a concurrent stream write briefly consumes `cwnd`, while `revokeMedia()`
+    discards any held `dg_out` datagrams immediately before the final control
+    flush per INV-4).
   - Limits: 64 bidirectional streams (dynamically replenished via reliable
     `MAX_STREAMS_BIDI` frames as remotely-initiated streams close or reset,
     clearing finished receive slots via `gq_stream_ack_end`; `gq_video_abort_credits`

@@ -1341,12 +1341,12 @@ impl MetalEncoderSession {
         f
     }
 
-    fn chroma_clamp_flags(&self, qstep: i32) -> u32 {
+    fn chroma_clamp_flags(&self, qstep: i32, is_refine: bool) -> u32 {
         if !self.config.enable_adaptive_chroma {
             return 0;
         }
         let mut f = 0u32;
-        if self.config.clamp_chroma_420 || self.config.effort >= 1 || qstep >= 83 {
+        if self.config.clamp_chroma_420 || (!is_refine && self.config.effort >= 1) || qstep >= 83 {
             f |= EF_SUB420_ONLY;
         }
         if self.config.clamp_chroma_lf || qstep >= 330 {
@@ -1634,7 +1634,7 @@ impl MetalEncoderSession {
             b8_vote_step,
             num_gmvs: 0,
             enable_flags: self.enable_flags()
-                | self.chroma_clamp_flags(qstep)
+                | self.chroma_clamp_flags(qstep, false)
                 | if from_bgra { EF_FROM_BGRA } else { 0 }
                 | if skip_unchanged_bgr {
                     EF_SKIP_UNCHANGED_BGR
@@ -1959,7 +1959,7 @@ impl MetalEncoderSession {
                 uniforms.q_px = q_px;
                 uniforms.enable_flags = (uniforms.enable_flags
                     & !(EF_SUB420_ONLY | EF_CHROMA_LF_ONLY))
-                    | self.chroma_clamp_flags(qstep)
+                    | self.chroma_clamp_flags(qstep, true)
                     | EF_REFINE_PASS;
                 uniforms.refine_sse_thresh = (lambda * 12.0).max(96.0);
                 let t_gw_ref = Instant::now();
@@ -5391,5 +5391,115 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn tier2_fast_refine_pass_heals_444_transform_chroma() {
+        if !MetalContext::has_capable_gpu() {
+            return;
+        }
+        let (w, h) = (128usize, 128usize);
+        // Build a continuous gradient + 1px red/cyan subpixel pattern (> 16 colors per 8x8 block
+        // so palette mode cannot bypass DCT transform chroma coding).
+        let mut bgra = vec![0u8; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let base = ((x * 5 + y * 3) & 63) as u8;
+                let odd = ((x ^ y) & 1) != 0;
+                let (r, g, b) = if odd {
+                    (220u8.saturating_add(base / 4), 40 + base, 45 + base / 2)
+                } else {
+                    (
+                        35 + base / 2,
+                        195u8.saturating_add(base / 3),
+                        215u8.saturating_add(base / 4),
+                    )
+                };
+                let off = (y * w + x) * 4;
+                bgra[off] = b;
+                bgra[off + 1] = g;
+                bgra[off + 2] = r;
+                bgra[off + 3] = 255;
+            }
+        }
+        let src_ycc = YCoCgFrame::from_bgra(&bgra, w, h);
+        let chroma_sse = |recon: &YCoCgFrame| -> u64 {
+            src_ycc
+                .co
+                .iter()
+                .zip(recon.co.iter())
+                .chain(src_ycc.cg.iter().zip(recon.cg.iter()))
+                .map(|(&a, &b)| {
+                    let d = i64::from(a) - i64::from(b);
+                    (d * d) as u64
+                })
+                .sum()
+        };
+
+        let mut enc = MetalEncoderSession::new_sized(
+            EncoderConfig {
+                q: 18,
+                ..Default::default()
+            },
+            w,
+            h,
+        )
+        .expect("MetalEncoderSession::new_sized");
+        let mut cpu_dec = DecoderSession::new(true);
+
+        // Frame 0: Tier-2 Sub420 keyframe (`CLAMP_CHROMA_420 | EFFORT_FAST | EFFORT_FASTEST`).
+        enc.set_rate_flags(
+            RATE_FLAG_CLAMP_CHROMA_420 | RATE_FLAG_EFFORT_FAST | RATE_FLAG_EFFORT_FASTEST,
+        );
+        let key_res = enc.encode_bgra(&bgra, w, h, true).expect("encode key");
+        let cpu_key = cpu_dec
+            .decode_frame(&key_res.bytes)
+            .expect("cpu decode key");
+        assert_eq!(enc.recon_ycc(), cpu_key);
+        let key_chroma_sse = chroma_sse(&cpu_key);
+        assert!(
+            key_chroma_sse > 1_000_000,
+            "1px colored pattern under Sub420 must exhibit high initial chroma SSE (got {key_chroma_sse})"
+        );
+
+        // Frame 1: Tier-2 fast 4:4:4 refine (`EFFORT_FAST | EFFORT_FASTEST`, `CLAMP_CHROMA_420` cleared).
+        enc.set_rate_flags(RATE_FLAG_EFFORT_FAST | RATE_FLAG_EFFORT_FASTEST);
+        enc.set_refine_next_inter(true);
+        let ref_res = enc.encode_bgra(&bgra, w, h, false).expect("encode refine");
+        let cpu_ref = cpu_dec
+            .decode_frame(&ref_res.bytes)
+            .expect("cpu decode refine");
+        assert_eq!(enc.recon_ycc(), cpu_ref);
+        let refined_chroma_sse = chroma_sse(&cpu_ref);
+        assert!(
+            refined_chroma_sse * 4 < key_chroma_sse,
+            "Tier-2 fast refine must heal 4:2:0 -> 4:4:4 transform chroma (before={key_chroma_sse}, after={refined_chroma_sse})"
+        );
+
+        // Conversely, if `CLAMP_CHROMA_420` stays set (e.g. < 6 Mbps link), refine honors the 4:2:0 clamp.
+        let mut enc_clamped = MetalEncoderSession::new_sized(
+            EncoderConfig {
+                q: 18,
+                ..Default::default()
+            },
+            w,
+            h,
+        )
+        .expect("MetalEncoderSession::new_sized");
+        enc_clamped.set_rate_flags(
+            RATE_FLAG_CLAMP_CHROMA_420 | RATE_FLAG_EFFORT_FAST | RATE_FLAG_EFFORT_FASTEST,
+        );
+        let _ = enc_clamped
+            .encode_bgra(&bgra, w, h, true)
+            .expect("clamped key");
+        enc_clamped.set_refine_next_inter(true);
+        let _ = enc_clamped
+            .encode_bgra(&bgra, w, h, false)
+            .expect("clamped refine");
+        let clamped_chroma_sse = chroma_sse(&enc_clamped.recon_ycc());
+        assert!(
+            refined_chroma_sse * 4 < clamped_chroma_sse,
+            "4:4:4 Tier-2 refine must beat 4:2:0-clamped refine on 1px chroma (444={refined_chroma_sse}, 420={clamped_chroma_sse})"
+        );
     }
 }

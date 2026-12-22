@@ -130,6 +130,8 @@ public final class ViewerSession: @unchecked Sendable {
     public var onHostEndpoints: (([WireHostEndpoint]) -> Void)?
     /// Main thread: the session runs (once a connection), with the host's caps.
     public var onRunning: ((_ hostCaps: UInt32) -> Void)?
+    /// Main thread: the configured canvas received its first applied picture.
+    public var onFirstPictureAvailable: (() -> Void)?
     /// `queue`: the choice sent and not yet answered, and the one waiting behind
     /// it (a newer one replaces an older waiting one). Selections are serialized.
     private var displaySelectInFlight: (id: UInt32, point: (x: Int32, y: Int32)?)?
@@ -323,6 +325,9 @@ public final class ViewerSession: @unchecked Sendable {
         }
         engine.onRunning = { [weak self] caps in
             DispatchQueue.main.async { self?.onRunning?(caps) }
+        }
+        engine.onFirstPictureAvailable = { [weak self] in
+            DispatchQueue.main.async { self?.onFirstPictureAvailable?() }
         }
         engine.onDisplaySelected = { [weak self] result in // engine queue = `queue`
             guard let self else { return }

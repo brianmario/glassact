@@ -448,4 +448,47 @@ struct HostDisplayControllerTests {
         h.controller.resetCaptureState()
         #expect(!h.controller.needsNativeCaptureOnNextViewer)
     }
+
+    @Test("VirtualDisplay retry wake cancels delayed DispatchWorkItem and fires action once across orderings")
+    @MainActor
+    func virtualDisplayRetryWakeFiresOnceAndHonorsGeneration() async {
+        let h = TestHarness()
+        defer { try? FileManager.default.removeItem(at: h.auditDir) }
+
+        // (a) Notification arrives BEFORE timer fires: cancels scheduled work AND executes action once.
+        var firesA = 0
+        let workA = h.controller.armVirtualDisplayRetry(generation: 7, delay: 0.100) { firesA += 1 }
+        let wokeA = h.controller.triggerVirtualDisplayWakeIfMatching(
+            display: 42, flags: [.addFlag], virtualDisplayID: 42, expectedGeneration: 7
+        )
+        #expect(wokeA)
+        let deadline = Date().addingTimeInterval(1.0)
+        while Date() < deadline {
+            if firesA == 1 { break }
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(firesA == 1)
+        #expect(workA.isCancelled, "wakeup must cancel the scheduled DispatchWorkItem")
+        workA.perform()
+        #expect(firesA == 1)
+
+        // (b) Timer fires BEFORE wake notification: action executes once, late wake is a no-op.
+        var firesB = 0
+        let workB = h.controller.armVirtualDisplayRetry(generation: 8, delay: 0.016) { firesB += 1 }
+        workB.perform()
+        #expect(firesB == 1)
+        let wokeB = h.controller.triggerVirtualDisplayWakeIfMatching(
+            display: 42, flags: [.setModeFlag], virtualDisplayID: 42, expectedGeneration: 8
+        )
+        #expect(!wokeB)
+        #expect(firesB == 1)
+
+        // (c) Generation supersession: stale generation mismatch never fires or clobbers the newer wake.
+        var firesC = 0
+        _ = h.controller.armVirtualDisplayRetry(generation: 10, delay: 0.100) { firesC += 1 }
+        let staleWake = h.controller.triggerVirtualDisplayWakeIfMatching(
+            display: 42, flags: [.addFlag], virtualDisplayID: 42, expectedGeneration: 9
+        )
+        #expect(!staleWake && firesC == 0)
+    }
 }

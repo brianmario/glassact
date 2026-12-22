@@ -94,6 +94,18 @@ public struct VideoRateController: Sendable {
     /// pushback measures the link and the normal controller takes over; a
     /// link that never pushes back reaches the ceiling and runs uncapped.
     public static let startupProbeFactor = 1.25
+    /// Faster startup ramp factor (`1.35×` per 250 ms clean window) once the path has already
+    /// cleared `6 Mbps` with zero backlog and `< 15 ms` standing queue, reaching `20–40 Mbps`
+    /// rapidly without overshooting `20–25 Mbps` Wi-Fi/WAN buffers in a single step.
+    public static let fastStartupProbeFactor = 1.35
+    /// Upper ceiling (`12 Mbps`) for partial-screen (`< 25 %` cap utilization) startup probing so
+    /// partial desktop motion unlocks `GSC4` `4:4:4` (`6 Mbps`) and key boost (`10 Mbps`) without
+    /// ever clearing `startupCap` to `nil` (`40 Mbps`) before multi-megabit traffic is tested.
+    public static let partialStartupProbeCeilingBps = 12_000_000
+    /// Minimum active send rate (`150 kbps` = `18,750 B/s`) required for partial-screen desktop
+    /// motion to probe `startupCap` upward below the `25 %` full-screen utilization bar, keeping
+    /// static desktops and blinking carets pinned at `3 Mbps`.
+    public static let minPartialStartupSendBytesPerSecond = 18_750
 
     /// Drain estimate, bytes/s; 0 until the first backlogged window.
     public private(set) var rate = 0
@@ -127,6 +139,10 @@ public struct VideoRateController: Sendable {
     /// Bytes/s handed in each of the last 4 windows (~1 s).
     private var offeredRing = [Int](repeating: 0, count: 4)
     private var offeredRingNext = 0
+    /// Active 250 ms video observation windows remaining (`16` = `4.0 s`) during which a
+    /// post-dissolve tile-burst standing queue is ignored by `notOurs` while `rate == 0`.
+    public static let postDissolveNotOursWindows = 16
+    private var postDissolveGraceWindowsRemaining = 0
     private var windowStartUS: UInt64 = 0
     private var windowStartBacklog = 0
     private var windowHanded = 0
@@ -226,7 +242,25 @@ public struct VideoRateController: Sendable {
         let offered = Int(UInt64(max(0, windowHanded)) &* 1_000_000 / max(elapsed, 1))
         offeredRing[offeredRingNext] = offered
         offeredRingNext = (offeredRingNext + 1) % offeredRing.count
-        let notOurs = rate > 0 && !backlogged && offeredRing.max()! * 2 < rate
+        let peakOffered = offeredRing.max() ?? 0
+        let notOurs: Bool
+        if backlogged {
+            notOurs = false
+        } else if rate > 0 {
+            notOurs = peakOffered * 2 < rate
+        } else if ramping || postDissolveGraceWindowsRemaining > 0 {
+            // Once the path has ramped above 3 Mbps (`ramping`) or within the bounded post-dissolve
+            // grace window (`postDissolveGraceWindowsRemaining`), a standing queue built by a
+            // post-dissolve tile flood while video offered < 25 % of the active ceiling is not
+            // video's queue to drain, while an unproven cold-start connect still caps on a standing tether queue.
+            let activeCap = max(1, startupCap ?? (maxRateBytesPerSecond * 8))
+            notOurs = peakOffered * 8 * 4 < activeCap
+        } else {
+            notOurs = false
+        }
+        if postDissolveGraceWindowsRemaining > 0 {
+            postDissolveGraceWindowsRemaining -= 1
+        }
         let highUS = effectiveQueueHighUS
         let lowUS = effectiveQueueLowUS
         // On a real QUIC transport (`inFlightBytes != nil`), the very first 100 KB+ cold-start
@@ -296,14 +330,38 @@ public struct VideoRateController: Sendable {
         if rate == 0 {
             lastSentRate = sample
             // Startup ramp: a clean path carrying at least a quarter of the cap
-            // (so `GSC4` / `HybridAV1` aiming at 40 % of `cap` ramp cleanly out of
-            // 3 Mbit/s while static/caret screens stay at 3 Mbit/s).
+            // (or >= 16.7 % active partial-screen desktop motion above 150 kbps up to
+            // `partialStartupProbeCeilingBps` = 12 Mbps when outbound backlog is 0 and
+            // queue < 15 ms, so partial-screen motion unlocks `4:4:4` + key boost while
+            // static/caret screens stay at 3 Mbit/s and untested high rates stay bounded).
             // Growth also needs a clean RAW reading: it must stop the window
             // a queue starts to show, before any filter agrees.
             if let cap = startupCap, !backlogged, (networkQueueUS ?? 0) < Self.queueLowUS,
-               queue < Self.queueLowUS, sample * 8 * 4 >= cap {
-                let next = Int(Double(cap) * Self.startupProbeFactor)
-                startupCap = next >= maxRateBytesPerSecond * 8 ? nil : next
+               queue < Self.queueLowUS {
+                let rawQueueUS = networkQueueUS ?? 0
+                let ultraClean = backlogBytes == 0 && rawQueueUS < Self.queueLowUS / 2 && queue < Self.queueLowUS / 2
+                let peakBytes = max(sample, peakOffered)
+                let fullQuarterUsed = sample * 8 * 4 >= cap
+                let usedEnough: Bool
+                if fullQuarterUsed {
+                    usedEnough = true
+                } else if ultraClean,
+                          cap < Self.partialStartupProbeCeilingBps,
+                          sample >= Self.minPartialStartupSendBytesPerSecond {
+                    usedEnough = peakBytes * 8 * 6 >= cap
+                } else {
+                    usedEnough = false
+                }
+                if usedEnough {
+                    let factor = (cap >= 6_000_000 && ultraClean)
+                        ? Self.fastStartupProbeFactor
+                        : Self.startupProbeFactor
+                    var next = Int(Double(cap) * factor)
+                    if !fullQuarterUsed {
+                        next = min(next, Self.partialStartupProbeCeilingBps)
+                    }
+                    startupCap = next >= maxRateBytesPerSecond * 8 ? nil : next
+                }
             }
         }
         // What the viewer has actually received bounds every reading taken
@@ -495,6 +553,37 @@ public struct VideoRateController: Sendable {
         if rate > 0 {
             tokens = max(tokens, effectiveMinQueueBytes)
         }
+    }
+
+    /// Restarts the active 250 ms drain-observation window and clears completed `offeredRing`
+    /// samples from the previous region across a video region dissolve / re-formation without
+    /// inventing token credit or erasing `rate`, `startupCap`, or `pushbackRate`.
+    public mutating func noteRegionBoundary(dissolved: Bool = false) {
+        windowStartUS = 0
+        windowStartBacklog = 0
+        windowHanded = 0
+        windowAlwaysBacklogged = false
+        for i in 0..<offeredRing.count { offeredRing[i] = 0 }
+        offeredRingNext = 0
+        if dissolved {
+            postDissolveGraceWindowsRemaining = Self.postDissolveNotOursWindows
+        }
+    }
+
+    /// Lifts `startupCap` on an unmeasured (`rate == 0`, `backoffs == 0`) path once an initial
+    /// cold-start sync flight is acknowledged cleanly at `provenFloorBps` with zero backlog and
+    /// low network queue, bounded by `12 Mbps` (`keyBoostDisableCapBps` headroom) and any known
+    /// `linkCapacity`.
+    @discardableResult
+    public mutating func noteProvenCleanDeliveryFloor(bitsPerSecond provenFloorBps: Int, linkCapacity: Int = 0) -> Bool {
+        guard rate == 0, backoffs == 0, let current = startupCap else { return false }
+        var target = min(12_000_000, max(current, provenFloorBps))
+        if linkCapacity > 0 {
+            target = min(target, max(minRateBytesPerSecond * 8, Int(Double(linkCapacity * 8) * Self.linkHeadroom)))
+        }
+        guard target > current else { return false }
+        startupCap = target >= maxRateBytesPerSecond * 8 ? nil : target
+        return true
     }
 
     private mutating func startWindow(_ nowUS: UInt64, _ backlog: Int) {

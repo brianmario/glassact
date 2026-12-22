@@ -4,6 +4,28 @@ import GlassActCore
 import GlassActWire
 public import ScreenCaptureKit
 
+/// Fast display-only `SCShareableContent` helper: skips enumerating every offscreen window
+/// across all Spaces (`excludingDesktopWindows: true, onScreenWindowsOnly: true`), falling back
+/// once to the broad query only if CoreGraphics reports `wantedDisplayID` online while the
+/// narrowed snapshot omitted it.
+enum ShareableDisplays {
+    static func fetch(requiring wantedDisplayID: CGDirectDisplayID? = nil) async throws -> [SCDisplay] {
+        let narrow = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
+        if let wanted = wantedDisplayID,
+           wanted != 0,
+           !narrow.displays.contains(where: { $0.displayID == wanted }),
+           CGDisplayIsOnline(wanted) != 0 {
+            let broad = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+            return broad.displays
+        }
+        if narrow.displays.isEmpty {
+            let broad = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+            return broad.displays
+        }
+        return narrow.displays
+    }
+}
+
 /// `CaptureBackend` over ScreenCaptureKit (§4.1).
 public struct ScreenCaptureKitBackend: CaptureBackend {
     /// Every stream's sample handler queue.
@@ -16,15 +38,16 @@ public struct ScreenCaptureKitBackend: CaptureBackend {
     init(audio: SystemAudioCapture?) { self.audio = audio }
 
     public func content(for target: CaptureTarget) async throws -> CaptureContent<SCContentFilter> {
-        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
         switch target {
         case let .window(windowID):
+            let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
             guard let window = content.windows.first(where: { $0.windowID == CGWindowID(windowID) }) else {
                 throw CaptureError.windowClosed
             }
             return CaptureContent(filter: SCContentFilter(desktopIndependentWindow: window), displayID: nil)
         case let .display(wanted):
-            guard let display = CaptureTarget.pick(content.displays, wanted: wanted, id: \.displayID)
+            let displays = try await ShareableDisplays.fetch(requiring: wanted)
+            guard let display = CaptureTarget.pick(displays, wanted: wanted, id: \.displayID)
             else { throw CaptureError.noDisplay }
             return CaptureContent(filter: SCContentFilter(display: display, excludingWindows: []),
                                   displayID: display.displayID)

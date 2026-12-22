@@ -227,6 +227,10 @@ struct SendGovernor {
     /// cleared once a delay-queue cut runs, `autoRate` climbs back to
     /// `initialAutoRate`, or the governor stops deferring.
     private(set) var isRecoveringFromLossOrClamp = false
+    /// Set when `capForPostDissolve` lowers an unmeasured `autoRate` without a congestion cut;
+    /// cleared on any growth step or network congestion cut so self-capped dissolve batches on a
+    /// clean WAN path are not mistaken for link saturation by `LinkEstimate`.
+    private(set) var isPostDissolveSelfCapped = false
     /// True while host CPU / encode duty, rather than the link, is holding or
     /// shrinking `autoRate`: deferrals then reflect CPU headroom, not a full
     /// network path, so they must not mark `HostEngine.hostLimited`.
@@ -282,6 +286,9 @@ struct SendGovernor {
     ) {
         let wasSlowStart = slowStart
         let wasRearmed = lanRearmedSlowStart
+        if isCongestionCut {
+            isPostDissolveSelfCapped = false
+        }
         if wasSlowStart {
             slowStart = false
             lastSlowStartExitUS = nowUS
@@ -610,6 +617,7 @@ struct SendGovernor {
             autoRate = nextRate
             lastGrowthUS = nowUS
             encodeBound = false
+            isPostDissolveSelfCapped = false
             if autoRate >= Self.initialAutoRate {
                 isRecoveringFromLossOrClamp = false
             }
@@ -730,6 +738,7 @@ struct SendGovernor {
             : 0
         let crispBar = rearmTargetBytesPerSecond > 0 ? rearmTargetBytesPerSecond : 6_250_000
         if autoRate > target {
+            let selfCappedOnCleanPath = queueDelayUS < Self.queueHealthyUS && !isInLossHold(nowUS: nowUS)
             autoRate = target
             if slowStart || lanRearmedSlowStart {
                 noteSlowStartExitOrCut(
@@ -739,10 +748,12 @@ struct SendGovernor {
                     nowUS: nowUS
                 )
             }
+            isPostDissolveSelfCapped = selfCappedOnCleanPath
             encodeBound = false
             limitedSinceUS = 0
         } else if floorTarget > 0, autoRate < floorTarget {
             autoRate = floorTarget
+            isPostDissolveSelfCapped = false
             if slowStart {
                 noteSlowStartExitOrCut(
                     ceilingRate: target,

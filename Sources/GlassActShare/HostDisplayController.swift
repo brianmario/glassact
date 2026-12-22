@@ -109,6 +109,7 @@ public final class HostDisplayController: @unchecked Sendable {
         public var suspendCaptureStream: () -> Void
         public var isCaptureWanted: () -> Bool
         public var monotonicSeconds: () -> TimeInterval
+        public var prewarmVideoEncoders: (_ width: Int, _ height: Int) -> Void
 
         public init(
             isRunning: @escaping () -> Bool,
@@ -144,7 +145,8 @@ public final class HostDisplayController: @unchecked Sendable {
             displaySupportsHDR: @escaping (CGDirectDisplayID) -> Bool = HostDisplayController.displaySupportsHDR,
             suspendCaptureStream: @escaping () -> Void = {},
             isCaptureWanted: @escaping () -> Bool = { true },
-            monotonicSeconds: @escaping () -> TimeInterval = { Double(MonotonicClock.nowUS) / 1_000_000 }
+            monotonicSeconds: @escaping () -> TimeInterval = { Double(MonotonicClock.nowUS) / 1_000_000 },
+            prewarmVideoEncoders: @escaping (_ width: Int, _ height: Int) -> Void = { _, _ in }
         ) {
             self.isRunning = isRunning
             self.isLiveSession = isLiveSession
@@ -178,6 +180,7 @@ public final class HostDisplayController: @unchecked Sendable {
             self.suspendCaptureStream = suspendCaptureStream
             self.isCaptureWanted = isCaptureWanted
             self.monotonicSeconds = monotonicSeconds
+            self.prewarmVideoEncoders = prewarmVideoEncoders
         }
     }
 
@@ -275,6 +278,14 @@ public final class HostDisplayController: @unchecked Sendable {
     private var displayReapplyPending = false
     private var displayReconcilePending = false
     private var displayWatchRegistered = false
+    package struct VirtualDisplayWakeSlot {
+        let generation: UInt64
+        let fire: () -> Void
+    }
+
+    /// Main-thread: active `VirtualDisplay` bring-up wakeup closure + query-in-flight guard.
+    private var pendingVirtualDisplayWake: VirtualDisplayWakeSlot?
+    private var virtualDisplayLookupInFlightGen: UInt64 = 0
     /// Main-thread: auto-scale rung state.
     public private(set) var autoScaledDown = false
     private var autoScaleFull: (width: Int, height: Int, pointScale: CGFloat)?
@@ -510,6 +521,7 @@ public final class HostDisplayController: @unchecked Sendable {
     /// Main thread. One display's reconfiguration finished.
     public func displayReconfigured(_ display: CGDirectDisplayID, flags: CGDisplayChangeSummaryFlags) {
         environment.displayMayBeBack()
+        _ = triggerVirtualDisplayWakeIfMatching(display: display, flags: flags)
         if flags.contains(.unMirrorFlag) || flags.contains(.mirrorFlag) {
             // A virtual display's mirroring can be undone by the system.
             reapplyViewerModeIfReverted()
@@ -1022,7 +1034,7 @@ public final class HostDisplayController: @unchecked Sendable {
         }
         displaySwitchInProgress = true
         Task { [weak self, weak targetTransport] in
-            let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+            let displays = try? await ShareableDisplays.fetch(requiring: id == 0 ? nil : CGDirectDisplayID(id))
             await MainActor.run {
                 guard let self else { return }
                 guard let targetTransport, self.environment.isLiveSession(targetTransport) else {
@@ -1042,10 +1054,10 @@ public final class HostDisplayController: @unchecked Sendable {
                     refuse(.notNow, "agents cannot switch displays while the screen is locked or off console")
                     return
                 }
-                let offered = (content?.displays ?? []).map(\.displayID)
+                let offered = (displays ?? []).map(\.displayID)
                 guard self.environment.isRunning(), self.captureScope.singleWindowID == 0,
                       DisplayChoice.displayToShare(requested: id, offered: offered, fallback: 0) == id,
-                      let display = content?.displays.first(where: { $0.displayID == id }) else {
+                      let display = displays?.first(where: { $0.displayID == id }) else {
                     self.displaySwitchInProgress = false
                     refuse(.notOffered, "display \(id) isn't offered (offered: \(offered))")
                     return
@@ -1251,10 +1263,10 @@ public final class HostDisplayController: @unchecked Sendable {
                 DispatchQueue.main.async { [weak self] in self?.snapshotInFlight = false }
             }
             guard let self, let transport else { return }
-            guard let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+            guard let displays = try? await ShareableDisplays.fetch()
             else { return }
             var total = 0, sent = 0, avifSent = 0, webpSent = 0
-            for d in content.displays.prefix(16) where d.displayID != own {
+            for d in displays.prefix(16) where d.displayID != own {
                 guard !self.environment.isScreenLocked(),
                       !self.environment.isSessionOffScreen(),
                       self.captureScope.singleWindowID == 0,
@@ -1323,10 +1335,10 @@ public final class HostDisplayController: @unchecked Sendable {
         }
         Task { [weak self, weak targetTransport] in
             guard let self, let targetTransport else { return }
-            guard let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+            guard let displays = try? await ShareableDisplays.fetch()
             else { return }
             var list: [WireDisplay] = []
-            for d in content.displays.prefix(16) where d.displayID != own {
+            for d in displays.prefix(16) where d.displayID != own {
                 guard !self.environment.isScreenLocked(),
                       !self.environment.isSessionOffScreen(),
                       self.captureScope.singleWindowID == 0,
@@ -1656,8 +1668,11 @@ public final class HostDisplayController: @unchecked Sendable {
             appliedDisplaySize = (w, h)
             vd.mirror(false)
             environment.onStatus("virtual display → \(w)×\(h)")
+            environment.prewarmVideoEncoders(w * s, h * s)
             virtualDisplayRequestGen &+= 1
-            shareVirtualDisplayWhenReady(vd, attempt: 0, generation: virtualDisplayRequestGen, for: targetTransport)
+            shareVirtualDisplayWhenReady(vd, attempt: 0, startedAt: environment.monotonicSeconds(),
+                                         fellBackTo60Hz: false, generation: virtualDisplayRequestGen,
+                                         for: targetTransport)
             return
         }
         let hadVirtual = virtualDisplay != nil
@@ -1682,8 +1697,71 @@ public final class HostDisplayController: @unchecked Sendable {
         appliedDisplaySize = (w, h)
         appliedDisplayMode = nil
         environment.onStatus("virtual display \(w)×\(h) @\(s)x created (id \(vd.displayID))")
+        environment.prewarmVideoEncoders(w * s, h * s)
         virtualDisplayRequestGen &+= 1
-        shareVirtualDisplayWhenReady(vd, attempt: 0, generation: virtualDisplayRequestGen, for: targetTransport)
+        shareVirtualDisplayWhenReady(vd, attempt: 0, startedAt: environment.monotonicSeconds(),
+                                     fellBackTo60Hz: false, generation: virtualDisplayRequestGen,
+                                     for: targetTransport)
+    }
+
+    private static func virtualDisplayRetryDelay(attempt: Int) -> TimeInterval {
+        switch attempt {
+        case ..<2: 0.016
+        case 2: 0.032
+        case 3: 0.064
+        default: 0.100
+        }
+    }
+
+    private func clearPendingVirtualDisplayWake(forGeneration generation: UInt64) {
+        if pendingVirtualDisplayWake?.generation == generation {
+            pendingVirtualDisplayWake = nil
+        }
+    }
+
+    @discardableResult
+    package func armVirtualDisplayRetry(
+        generation: UInt64,
+        delay: TimeInterval,
+        action: @escaping () -> Void
+    ) -> DispatchWorkItem {
+        var fired = false
+        let advance: () -> Void = { [weak self] in
+            guard !fired else { return }
+            fired = true
+            self?.clearPendingVirtualDisplayWake(forGeneration: generation)
+            action()
+        }
+        let work = DispatchWorkItem(block: advance)
+        pendingVirtualDisplayWake = VirtualDisplayWakeSlot(
+            generation: generation,
+            fire: {
+                work.cancel()
+                advance()
+            }
+        )
+        environment.scheduleMainAfter(delay, work)
+        return work
+    }
+
+    @discardableResult
+    package func triggerVirtualDisplayWakeIfMatching(
+        display: CGDirectDisplayID,
+        flags: CGDisplayChangeSummaryFlags,
+        virtualDisplayID: CGDirectDisplayID? = nil,
+        expectedGeneration: UInt64? = nil
+    ) -> Bool {
+        let activeVDID = virtualDisplayID ?? virtualDisplay?.displayID
+        let activeGen = expectedGeneration ?? virtualDisplayRequestGen
+        guard let activeVDID,
+              display == activeVDID || flags.contains(.addFlag) || flags.contains(.setModeFlag),
+              let wake = pendingVirtualDisplayWake,
+              wake.generation == activeGen else {
+            return false
+        }
+        pendingVirtualDisplayWake = nil
+        DispatchQueue.main.async { wake.fire() }
+        return true
     }
 
     /// Main thread: once the virtual display is online, mirror the physical displays
@@ -1691,27 +1769,43 @@ public final class HostDisplayController: @unchecked Sendable {
     private func shareVirtualDisplayWhenReady(
         _ vd: VirtualDisplay,
         attempt: Int,
+        startedAt: TimeInterval? = nil,
+        fellBackTo60Hz: Bool = false,
         generation: UInt64,
         for targetTransport: any HostSessionTransport
     ) {
+        let resolvedStart = startedAt ?? environment.monotonicSeconds()
         guard environment.isRunning(),
               captureScope.singleWindowID == 0,
               virtualDisplay === vd,
-              virtualDisplayRequestGen == generation else { return }
-        guard environment.isLiveSession(targetTransport) else { return }
+              virtualDisplayRequestGen == generation else {
+            clearPendingVirtualDisplayWake(forGeneration: generation)
+            return
+        }
+        guard environment.isLiveSession(targetTransport) else {
+            clearPendingVirtualDisplayWake(forGeneration: generation)
+            return
+        }
         guard agentAccess.admitShare(transportID: ObjectIdentifier(targetTransport)) == nil else {
+            clearPendingVirtualDisplayWake(forGeneration: generation)
             applyResize(mode: Int(GeometryMode.native), widthPoints: vd.widthPoints,
                         heightPoints: vd.heightPoints, scale: vd.scale, for: targetTransport)
             return
         }
-        let retry = { [weak self, weak targetTransport] in
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
+        let elapsed = max(0, environment.monotonicSeconds() - resolvedStart)
+        var didFallbackTo60 = fellBackTo60Hz
+        let scheduleNext = { [weak self, weak targetTransport] (nextFallback: Bool) in
+            guard let self, let targetTransport else { return }
+            let delay = Self.virtualDisplayRetryDelay(attempt: attempt)
+            _ = self.armVirtualDisplayRetry(generation: generation, delay: delay) { [weak self, weak targetTransport] in
                 guard let self, let targetTransport else { return }
-                self.shareVirtualDisplayWhenReady(vd, attempt: attempt + 1, generation: generation,
+                self.shareVirtualDisplayWhenReady(vd, attempt: attempt + 1, startedAt: resolvedStart,
+                                                  fellBackTo60Hz: nextFallback, generation: generation,
                                                   for: targetTransport)
             }
         }
-        guard attempt < 30 else {
+        guard elapsed < 3.0 && attempt < 120 else {
+            clearPendingVirtualDisplayWake(forGeneration: generation)
             environment.onStatus("virtual display never came up — using Client Resolution")
             tearDownVirtualDisplay()
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self, weak targetTransport] in
@@ -1722,18 +1816,26 @@ public final class HostDisplayController: @unchecked Sendable {
             return
         }
         // Settings can be accepted without the mode ever coming online.
-        // Leave half of the existing bring-up deadline for the 60 Hz mode.
-        if attempt == 15, vd.refreshRate == 120, !vd.isOnline || !vd.isInMode,
+        // Leave half of the 3.0 s bring-up deadline (1.5 s) for the 60 Hz mode.
+        if !didFallbackTo60, elapsed >= 1.5, vd.refreshRate == 120, (!vd.isOnline || !vd.isInMode),
            vd.resize(widthPoints: vd.widthPoints, heightPoints: vd.heightPoints, highRefresh: false) {
+            didFallbackTo60 = true
             environment.onStatus("virtual display 120 Hz unavailable — falling back to 60 Hz")
-            retry()
+            scheduleNext(true)
             return
         }
-        guard vd.isOnline, vd.selectMode() else { retry(); return }
+        guard vd.isOnline, vd.selectMode() else { scheduleNext(didFallbackTo60); return }
+        clearPendingVirtualDisplayWake(forGeneration: generation)
         if !vd.isMirrored { vd.mirror(true) }
+        guard virtualDisplayLookupInFlightGen != generation else { return }
+        virtualDisplayLookupInFlightGen = generation
         Task { @MainActor [weak self, weak targetTransport] in
-            let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
-            guard let self, self.environment.isRunning(), self.captureScope.singleWindowID == 0,
+            let displays = try? await ShareableDisplays.fetch(requiring: vd.displayID)
+            guard let self else { return }
+            if self.virtualDisplayLookupInFlightGen == generation {
+                self.virtualDisplayLookupInFlightGen = 0
+            }
+            guard self.environment.isRunning(), self.captureScope.singleWindowID == 0,
                   self.virtualDisplay === vd, self.virtualDisplayRequestGen == generation else { return }
             guard let targetTransport, self.environment.isLiveSession(targetTransport) else { return }
             guard self.agentAccess.admitShare(transportID: ObjectIdentifier(targetTransport)) == nil else {
@@ -1741,10 +1843,8 @@ public final class HostDisplayController: @unchecked Sendable {
                                  heightPoints: vd.heightPoints, scale: vd.scale, for: targetTransport)
                 return
             }
-            guard let display = content?.displays.first(where: { $0.displayID == vd.displayID }) else {
-                try? await Task.sleep(for: .milliseconds(100))
-                self.shareVirtualDisplayWhenReady(vd, attempt: attempt + 1, generation: generation,
-                                                  for: targetTransport)
+            guard let display = displays?.first(where: { $0.displayID == vd.displayID }) else {
+                scheduleNext(didFallbackTo60)
                 return
             }
             self.lastFilter = SCContentFilter(display: display, excludingWindows: [])
@@ -1766,6 +1866,8 @@ public final class HostDisplayController: @unchecked Sendable {
     /// display filter (caller rebuilds capture after WindowServer settles).
     public func tearDownVirtualDisplay() {
         virtualDisplayRequestGen &+= 1
+        pendingVirtualDisplayWake = nil
+        virtualDisplayLookupInFlightGen = 0
         if captureScope.setVirtualDisplayID(0) { environment.onScopeChanged() }
         guard let vd = virtualDisplay else { return }
         cancelPendingNativeCaptureRestart()

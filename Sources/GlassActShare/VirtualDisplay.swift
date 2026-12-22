@@ -132,7 +132,10 @@ public final class VirtualDisplay: @unchecked Sendable {
     }
 
     private func matches(_ mode: CGDisplayMode) -> Bool {
-        mode.width == widthPoints && mode.height == heightPoints && mode.pixelWidth == widthPoints * scale
+        mode.width == widthPoints
+            && mode.height == heightPoints
+            && mode.pixelWidth == widthPoints * scale
+            && mode.pixelHeight == heightPoints * scale
             && (mode.refreshRate == 0 || abs(mode.refreshRate - Double(refreshRate)) < 1)
     }
 
@@ -155,9 +158,14 @@ public final class VirtualDisplay: @unchecked Sendable {
         guard let target = modes.first(where: matches) else { return false }
         var config: CGDisplayConfigRef?
         guard CGBeginDisplayConfiguration(&config) == .success, let config else { return false }
-        CGConfigureDisplayWithDisplayMode(config, displayID, target, nil)
-        _ = CGCompleteDisplayConfiguration(config, .forAppOnly)
-        return false // takes effect asynchronously; the caller polls
+        guard CGConfigureDisplayWithDisplayMode(config, displayID, target, nil) == .success else {
+            CGCancelDisplayConfiguration(config)
+            return false
+        }
+        guard CGCompleteDisplayConfiguration(config, .forAppOnly) == .success else {
+            return false
+        }
+        return isInMode
     }
 
     /// The display is online (it appears a few hundred ms after creation).

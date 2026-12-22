@@ -1,5 +1,10 @@
+import Foundation
 import Testing
-import GlassActCore
+@testable import GlassActCore
+import GlassActSync
+import GlassActTransport
+import GlassActWire
+import GlassActTestSupport
 
 /// VideoRateController: the video send gate is time at the measured drain
 /// rate, not bytes; the network-queue signal backs it off; an idle screen
@@ -442,6 +447,285 @@ import GlassActCore
         }
         #expect((measured.bitrateCap ?? .max) >= 6_000_000,
                 "40 %-aimed encoder in measured mode must probe past 6 Mbps 4:2:0 threshold (got \(String(describing: measured.bitrateCap)))")
+    }
+
+    @Test func startupNotOursRegionBoundaryPartialRampAndProvenDeliveryFloor() {
+        // 1. `notOurs` while `rate == 0` after dissolve / startup ramp: a post-dissolve tile queue
+        //    (`150 ms` standing queue, `backlogBytes == 0`) while video offered `< 25 %` of
+        //    `startupCap` (`400 B/tick` = `192 kbps < 750 kbps`) must NOT clamp `rate` from
+        //    `startupCap / 8` (whereas an unproven pre-dissolve cold-start connect still caps in
+        //    `aQueueAtAQuietStartKeepsAUsableCap` above).
+        var tileQueue = VideoRateController()
+        tileQueue.noteRegionBoundary(dissolved: true)
+        var now: UInt64 = 1_000_000
+        for _ in 0..<120 {
+            now += 16_667
+            tileQueue.noteHanded(400)
+            tileQueue.observe(nowUS: now, backlogBytes: 0, networkQueueUS: 150_000)
+        }
+        #expect(tileQueue.rate == 0 && tileQueue.backoffs == 0,
+                "post-dissolve tile queue with < 25% video offer must hold rate == 0 (got rate=\(tileQueue.rate))")
+        #expect(tileQueue.bitrateCap == VideoRateController.startupCapBps)
+
+        // 2. `noteRegionBoundary()` clears an open partial window across a dissolve gap without
+        //    erasing `startupCap` / `rate` or inventing token credit.
+        var boundary = VideoRateController()
+        boundary.observe(nowUS: 1_000_000, backlogBytes: 12_000, networkQueueUS: 5_000)
+        boundary.noteHanded(45_000)
+        boundary.noteRegionBoundary()
+        // 5 seconds later, a new region forms with `backlogBytes == 0`: the 45 KB from the
+        // dissolved region must not be divided across a 5 s gap or double-counted.
+        boundary.observe(nowUS: 6_000_000, backlogBytes: 0, networkQueueUS: 2_000)
+        #expect(boundary.rate == 0)
+        #expect(boundary.bitrateCap == VideoRateController.startupCapBps)
+
+        // 3. Partial-screen (`~20 %` of `cap`, `>= 150 kbps`) ultra-clean startup ramp:
+        //    climbs out of 3 Mbps past 6 Mbps (`4:4:4`) and 10 Mbps (key boost) using `1.35×`
+        //    above 6 Mbps, and stops strictly at `partialStartupProbeCeilingBps = 12 Mbps`
+        //    without ever clearing `startupCap` to `nil` (`40 Mbps`).
+        var partial = VideoRateController()
+        partial.maxRateBytesPerSecond = VideoRateController.gsc4MaxRate
+        now = 1_000_000
+        var capsSeen: [Int] = []
+        for _ in 0..<(5 * 60) {
+            now += 16_667
+            partial.observe(nowUS: now, backlogBytes: 0, networkQueueUS: 2_000)
+            let cap = partial.bitrateCap ?? (partial.maxRateBytesPerSecond * 8)
+            capsSeen.append(cap)
+            // Offer 20% of cap (`>= 16.7%` and `< 25%` fullQuarterUsed bar).
+            partial.noteHanded(cap * 20 / 100 / 8 / 60)
+        }
+        #expect(partial.rate == 0)
+        #expect(partial.bitrateCap == VideoRateController.partialStartupProbeCeilingBps,
+                "partial-screen startup ramp must stop at 12 Mbps ceiling (got \(String(describing: partial.bitrateCap)))")
+        if let hit6 = capsSeen.firstIndex(where: { $0 >= 6_000_000 }),
+           let hit8 = capsSeen.firstIndex(where: { $0 >= 8_000_000 }) {
+            #expect(hit8 - hit6 <= 20, "1.35x fastStartupProbeFactor above 6 Mbps must clear 8 Mbps in one 250 ms window")
+        } else {
+            Issue.record("partial ramp never reached 6–8 Mbps: \(capsSeen.suffix(10))")
+        }
+
+        // 4. `noteProvenCleanDeliveryFloor`: lifts unmeasured `3 Mbps` startupCap up to `<= 12 Mbps`
+        //    bounded by `0.9 * linkCapacity`, and refuses once `rate > 0` or `backoffs > 0`.
+        var floor = VideoRateController()
+        let belowCurrent = floor.noteProvenCleanDeliveryFloor(bitsPerSecond: 2_500_000)
+        #expect(!belowCurrent)
+        let lifted = floor.noteProvenCleanDeliveryFloor(bitsPerSecond: 9_600_000)
+        #expect(lifted && floor.bitrateCap == 9_600_000)
+        var linkBounded = VideoRateController()
+        let cappedLift = linkBounded.noteProvenCleanDeliveryFloor(bitsPerSecond: 11_000_000, linkCapacity: 1_000_000) // 8 Mbps * 0.9 = 7.2 Mbps
+        #expect(cappedLift && linkBounded.bitrateCap == 7_200_000)
+        linkBounded.clampToMeasuredDrain(bytesPerSecond: 500_000, nowUS: 2_000_000)
+        let afterMeasured = linkBounded.noteProvenCleanDeliveryFloor(bitsPerSecond: 11_000_000)
+        #expect(!afterMeasured)
+
+        // 5. Historical `offeredRing` reset on `noteRegionBoundary()` + bounded post-dissolve grace:
+        var hist = VideoRateController()
+        now = 1_000_000
+        for _ in 0..<20 {
+            now += 16_667
+            hist.noteHanded(8_000) // ~480 KB/s (3.84 Mbps > 25% of 3 Mbps)
+            hist.observe(nowUS: now, backlogBytes: 0, networkQueueUS: 35_000) // >= 30 ms (no ramp) & < 60 ms (no backoff)
+        }
+        #expect(hist.rate == 0 && hist.bitrateCap == VideoRateController.startupCapBps)
+        hist.noteRegionBoundary(dissolved: true)
+        now += 5_000_000
+        for _ in 0..<150 { // ~2.5 s = 10 windows <= 16-window grace
+            now += 16_667
+            hist.noteHanded(400) // 192 kbps < 25% of 3 Mbps; stale 480 KB/s peak must be gone!
+            hist.observe(nowUS: now, backlogBytes: 0, networkQueueUS: 150_000)
+        }
+        #expect(hist.rate == 0 && hist.backoffs == 0,
+                "cleared offeredRing across dissolve must protect < 25% offer during grace window")
+        // Once the 16-window (~4 s) post-dissolve grace expires without ramping, a persistent queue caps:
+        for _ in 0..<150 {
+            now += 16_667
+            hist.noteHanded(400)
+            hist.observe(nowUS: now, backlogBytes: 0, networkQueueUS: 150_000)
+        }
+        #expect(hist.rate > 0 && hist.backoffs > 0,
+                "expired post-dissolve grace must resume standing-queue protection when un-ramped")
+
+        // 6. `SendGovernor.capForPostDissolve` during slow start (< 6.25 MB/s crispBar) on a clean path
+        //    must preserve `isPostDissolveSelfCapped` across `noteSlowStartExitOrCut` until growth/cut:
+        var gov = SendGovernor()
+        gov.capForPostDissolve(linkBytesPerSecond: 1_200_000, floorBytesPerSecond: 0, burstUS: 50_000, nowUS: 500_000)
+        #expect(gov.autoRate == 1_200_000)
+        #expect(gov.isPostDissolveSelfCapped,
+                "clean slow-start post-dissolve cap below crispBar must retain isPostDissolveSelfCapped")
+        gov.clampToMeasuredDrain(bytesPerSecond: 500_000, nowUS: 600_000)
+        #expect(!gov.isPostDissolveSelfCapped, "real congestion/drain cut must clear isPostDissolveSelfCapped")
+    }
+
+    @Test func hostEngineFirstFlightDeliveryFloorTenBitCeilingSubmitCaptureRingAndWanPacing() {
+        // 1. 10-bit/HDR base bitrate & 40 Mbps `VideoRateController` ceiling on >= 2.0 MP regions:
+        #expect(AV1Rate.baseBitrate(width: 3840, height: 2160, tenBit: false) == 20_000_000)
+        #expect(AV1Rate.baseBitrate(width: 3840, height: 2160, tenBit: true) == 36_000_000)
+
+        final class AsyncManualGSCEncoder: VideoRegionEncoder {
+            let codecID: UInt8
+            var maxPendingFrames: Int { 3 }
+            var armedStartupRefineCount = 0
+            var appliedCaps: [Int?] = []
+            private var onFrame: (([UInt8], Bool, [UInt8]?) -> Void)?
+            private var queued: [(sync: Bool, bytes: Int)] = []
+            private var sentCfg = false
+
+            init(codecID: UInt8 = VideoCodec.gsc4) { self.codecID = codecID }
+            func start(width: Int, height: Int, onFrame: @escaping ([UInt8], Bool, [UInt8]?) -> Void) -> Bool {
+                self.onFrame = onFrame
+                sentCfg = false
+                return true
+            }
+            func setBitrateCap(_ bitsPerSecond: Int?) { appliedCaps.append(bitsPerSecond) }
+            func armInitialStartupRefineIfNeeded() -> Bool {
+                armedStartupRefineCount += 1
+                return armedStartupRefineCount == 1
+            }
+            func encode(bgra: UnsafeRawBufferPointer, forceSync: Bool, timeUS: UInt64) {
+                queued.append((sync: !sentCfg || forceSync, bytes: !sentCfg ? 65_536 : 4_096))
+                sentCfg = true
+            }
+            func deliverNext() {
+                guard !queued.isEmpty else { return }
+                let item = queued.removeFirst()
+                let cfg: [UInt8]? = item.sync ? [0x47, 0x53, 0x43, 0x34, 1, 8, 1, 0] : nil
+                onFrame?([UInt8](repeating: 0x42, count: item.bytes), item.sync, cfg)
+            }
+            func stop() { onFrame = nil }
+        }
+
+        final class MockRealQUICWanTransport: GlassActTransport, @unchecked Sendable {
+            var maxDatagramSize: Int { 1200 }
+            var pacesDatagrams: Bool { true }
+            var tracksVideoInFlight: Bool { true }
+            var videoBacklogBytes = 0
+            var videoInFlightBytes = 0
+            var queuedDatagramBytes = 0
+            var transportRTT: (smoothedUS: UInt64, minUS: UInt64)? = (36_000, 34_000)
+            var paceRatesApplied: [Int] = []
+            var sentVideoChunks: [Data] = []
+
+            func setDatagramPaceRate(bytesPerSecond: Int) { paceRatesApplied.append(bytesPerSecond) }
+            func sendControl(_ data: Data) {}
+            func sendDatagram(_ data: Data) {}
+            func sendVideo(_ data: Data) {
+                sentVideoChunks.append(data)
+                videoInFlightBytes += data.count
+            }
+        }
+
+        let hdrTransport = MockRealQUICWanTransport()
+        let hdrHost = HostEngine(
+            width: 1920, height: 1080, transport: hdrTransport,
+            videoEncoderFactory: { codec in AsyncManualGSCEncoder(codecID: codec) },
+            videoCodecPreference: [VideoCodec.av1, VideoCodec.hevc],
+            videoAV1FromGlassAct: true,
+            colorMode: .p3HDR10
+        )
+        hdrHost.start(nowUS: 1_000)
+        hdrHost.handleControl(
+            Data(ControlMessage.helloOK(
+                ver: WireVersion.current,
+                caps: WireCaps.colorP3 | WireCaps.color10Bit | WireCaps.colorHDR | WireCaps.videoAV1 | WireCaps.videoAV1GlassAct,
+                geoMode: GeometryMode.none, geoWidth: 0, geoHeight: 0, geoScale: 1
+            ).encoded()),
+            nowUS: 35_000
+        )
+        #expect(hdrHost.videoRate.maxRateBytesPerSecond == VideoRateController.gsc4MaxRate,
+                ">= 2.0 MP 10-bit/HDR sessions must unlock the 40 Mbps VideoRateController ceiling")
+
+        // 2. Per-submit `submitCaptureUS` ring + first-flight ACK delivery floor + WAN datagram pacing:
+        let wanTransport = MockRealQUICWanTransport()
+        let manualGSC = AsyncManualGSCEncoder(codecID: VideoCodec.gsc4)
+        let nowClock = Atomic<UInt64>(10_000)
+        let wanHost = HostEngine(
+            width: 512, height: 384, transport: wanTransport,
+            videoEncoderFactory: { _ in manualGSC },
+            videoCodecPreference: [VideoCodec.gsc4],
+            clock: { nowClock.load(ordering: .relaxed) }
+        )
+        wanHost.crispLANMotionGating = false
+        wanHost.start(nowUS: 10_000)
+        nowClock.store(44_000, ordering: .relaxed)
+        wanHost.handleControl(
+            Data(ControlMessage.helloOK(
+                ver: WireVersion.current,
+                caps: WireCaps.videoGSC4 | WireCaps.deliveryReports,
+                geoMode: GeometryMode.none, geoWidth: 0, geoHeight: 0, geoScale: 1
+            ).encoded()),
+            nowUS: 44_000
+        )
+        #expect(wanHost.srttUS >= 30_000 && !wanHost.isLowRTTLANPath)
+        let wanPace = wanHost.effectiveDatagramPaceRate(nowUS: 44_000)
+        #expect(wanPace < DatagramPacing.bytesPerSecond && wanPace == Int(Double(wanHost.governor.autoRate) * 1.35),
+                "real-QUIC WAN datagram pacer must track 1.35 * governor + video (got \(wanPace))")
+
+        let pic0 = [UInt8](repeating: 0x21, count: 512 * 384 * 4)
+        let pic1 = [UInt8](repeating: 0x63, count: 512 * 384 * 4)
+        nowClock.store(100_000, ordering: .relaxed)
+        pic0.withUnsafeBytes {
+            wanHost.encodeTick(frame: $0, bytesPerRow: 512 * 4, dirtyRects: nil,
+                               captureTimestampUS: 100_000, nowUS: 100_000)
+        }
+        // Submit a second frame at t = 116_667 BEFORE frame 0 delivers from the async encoder!
+        nowClock.store(116_667, ordering: .relaxed)
+        pic1.withUnsafeBytes {
+            wanHost.encodeTick(frame: $0, bytesPerRow: 512 * 4, dirtyRects: nil,
+                               captureTimestampUS: 116_667, nowUS: 116_667)
+        }
+        // Deliver both async frames while `currentCaptureUS` is already 116_667:
+        manualGSC.deliverNext()
+        manualGSC.deliverNext()
+
+        var deframer = VideoDeframer()
+        for chunk in wanTransport.sentVideoChunks { deframer.append(chunk) }
+        var deliveredCaptureTimestamps: [UInt64] = []
+        while case let .message(msg) = deframer.next() {
+            if case let .frame(_, _, _, _, capUS, _, _) = msg {
+                deliveredCaptureTimestamps.append(capUS)
+            }
+        }
+        #expect(deliveredCaptureTimestamps == [100_000, 116_667],
+                "per-submit submitCaptureUS ring must preserve exact captureTimestampUS across pipelined async deliveries")
+        #expect(wanHost.videoRate.bitrateCap == VideoRateController.startupCapBps)
+
+        // Simulate QUIC acknowledging the initial 64 KB flight cleanly within 40 ms (`~13.9 Mbps >= 8 Mbps`, `< 20 ms` queue):
+        wanTransport.videoInFlightBytes = 0
+        nowClock.store(156_667, ordering: .relaxed)
+        wanHost.tick(nowUS: 156_667)
+        #expect((wanHost.videoRate.bitrateCap ?? 0) >= 9_000_000,
+                "clean >= 8 Mbps initial sync ACK must lift startupCap past 6 Mbps (got \(String(describing: wanHost.videoRate.bitrateCap)))")
+        #expect(manualGSC.armedStartupRefineCount == 1,
+                "initial sync flight proving >= 8 Mbps must arm initial 4:4:4 startup refine")
+        #expect(!wanHost.wantsGSC4Prewarm(width: 512, height: 384),
+                "active GSC4 region must not schedule redundant prewarm on workerQueue")
+        #expect(!hdrHost.wantsGSC4Prewarm(width: 1920, height: 1080),
+                "10-bit HDR session must not prewarm 8-bit GSC4")
+
+        // `continueSession` preserves `lastAppliedTransportPaceRate` so rebuilding onto LAN/50 MB/s pushes the reset:
+        let prevApplied = wanHost.lastAppliedTransportPaceRate
+        #expect(prevApplied < DatagramPacing.bytesPerSecond)
+        let rebuiltWan = HostEngine(
+            width: 512, height: 384, transport: wanTransport,
+            videoEncoderFactory: { _ in manualGSC },
+            videoCodecPreference: [VideoCodec.gsc4],
+            clock: { nowClock.load(ordering: .relaxed) }
+        )
+        rebuiltWan.continueSession(from: wanHost)
+        #expect(rebuiltWan.lastAppliedTransportPaceRate == prevApplied)
+
+        // `effectiveVideoLinkCapacity` must NOT withhold a known WAN LinkEstimate once `videoRate` has
+        // backed off or clamped (`rate > 0`), even when `linkMeasurements == 0`:
+        nowClock.store(6_200_000, ordering: .relaxed)
+        rebuiltWan.tick(nowUS: 6_200_000)
+        rebuiltWan.linkEstimate.noteReceived(bytes: 0, viewerTUS: 200_000, nowUS: 200_000, queued: true)
+        rebuiltWan.linkEstimate.noteReceived(bytes: 1_250_000, viewerTUS: 5_700_000, nowUS: 5_700_000, queued: true)
+        #expect(rebuiltWan.linkCapacityBytesPerSecond > 0)
+        rebuiltWan.videoRate.clampToMeasuredDrain(bytesPerSecond: 200_000, nowUS: 6_000_000)
+        #expect(rebuiltWan.videoRate.linkMeasurements == 0 && rebuiltWan.videoRate.rate > 0)
+        #expect(rebuiltWan.effectiveVideoLinkCapacity(nowUS: 6_200_000) > 0,
+                "WAN effectiveVideoLinkCapacity must retain LinkEstimate after videoRate clamp/backoff")
     }
 }
 

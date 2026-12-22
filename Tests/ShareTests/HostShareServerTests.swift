@@ -1,6 +1,8 @@
 import CoreGraphics
+import CoreMedia
+import CoreVideo
 import Foundation
-import GlassActCore
+@testable import GlassActCore
 import GlassActSession
 import GlassActShare
 import GlassActTestSupport
@@ -581,6 +583,186 @@ struct HostShareServerTests {
 
         await MainActor.run { server.stopAndDrainForUninstall() }
         #expect(server.phase == .stopped)
+    }
+
+    @Test("HostShareServer drains retained frame on HELLO_OK and defers releaseIdleResources across transient reconnects")
+    func immediateRetainedHandshakeDrainAndDelayedEncoderIdleRelease() async {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("glassact-server-idle-enc-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let listener = InProcHostListener()
+        let releaseCount = Box(0)
+        let suite = HostVideoEncoderSuite(
+            preference: [],
+            av1FromGlassAct: false,
+            summary: "test-suite",
+            videoEnabled: false,
+            releaseIdleResources: { releaseCount.value += 1 },
+            make: { _, _ in nil }
+        )
+        let options = HostShareServer.Options(
+            videoEncoders: suite,
+            capabilities: [],
+            dataDirectory: dir,
+            viewerLogsDirectory: dir.appendingPathComponent("logs"),
+            encoderIdleReleaseSeconds: 0.12,
+            startCaptureOnConnect: false,
+            requireScreenRecordingPreflight: false,
+            agentPolicyStore: InMemoryAgentPolicyStore()
+        )
+        let server = HostShareServer(options: options) { listener }
+        await MainActor.run { server.startListening() }
+        _ = await Self.waitUntil(2.0) { server.phase == .listening }
+
+        // Pre-populate a retained frame BEFORE any viewer connects: once Viewer #1 finishes
+        // HELLO_OK, `drainRetainedImmediatelyIfReady` must deliver it immediately with no extra
+        // post-handshake `submitBGRAFrame` call and without waiting 100 ms!
+        let width = 128, height = 64
+        let retained = Self.makeBGRA(width: width, height: height, seed: 47)
+        server.submitBGRAFrame(retained, bytesPerRow: width * 4, width: width, height: height)
+
+        func connectViewer(name: String) -> (link: InProcLink, viewer: ViewerEngine, queue: DispatchQueue) {
+            let link = InProcLink()
+            let q = DispatchQueue(label: "test.idle.\(name)")
+            let viewer = ViewerEngine(transport: link.b, videoDecoders: nil, advertiseCursor: false, advertiseLossyTiles: false)
+            link.b.onControl = { data in q.async { viewer.handleControl(data, nowUS: MonotonicClock.nowUS) } }
+            link.b.onDatagram = { data in q.async { viewer.handleDatagram(data, nowUS: MonotonicClock.nowUS) } }
+            link.b.onVideo = { data in q.async { viewer.handleVideo(data, nowUS: MonotonicClock.nowUS) } }
+            let peer = QUICTransport.PeerCertificate(fingerprint: "aabbccddeeff2233", commonName: name)
+            listener.accept(link: link, peer: peer, remoteAddress: "127.0.0.1", autoEstablishOnStart: true)
+            return (link, viewer, q)
+        }
+
+        let v1 = connectViewer(name: "viewer-1")
+        let v1GotRetained = await Self.waitUntil(2.0) {
+            v1.link.advance(toUS: MonotonicClock.nowUS)
+            return v1.queue.sync {
+                v1.viewer.state == .running && v1.viewer.withCanvas { Array($0) } == retained
+            }
+        }
+        #expect(v1GotRetained, "retained frame must drain immediately on HELLO_OK completion")
+        #expect(releaseCount.value == 0)
+
+        // Disconnect Viewer #1 and reconnect Viewer #2 after 25 ms (< 120 ms idle delay):
+        // pending idle release must be cancelled and NOT fire at 160 ms!
+        await MainActor.run { server.disconnectViewer(status: "transient drop") }
+        _ = await Self.waitUntil(2.0) { server.phase == .listening }
+        #expect(releaseCount.value == 0, "disconnect must defer releaseIdleResources behind grace timer")
+
+        try? await Task.sleep(for: .milliseconds(25))
+        let v2 = connectViewer(name: "viewer-2")
+        let v2Connected = await Self.waitUntil(2.0) { server.phase == .viewerConnected }
+        #expect(v2Connected)
+        try? await Task.sleep(for: .milliseconds(160))
+        #expect(releaseCount.value == 0, "reconnecting within grace must cancel pending releaseIdleResources")
+        _ = v2
+
+        // Now disconnect Viewer #2 and stay idle past the 120 ms grace -> `releaseIdleResources` fires once.
+        await MainActor.run { server.disconnectViewer(status: "idle disconnect") }
+        let releasedOnIdle = await Self.waitUntil(2.0) { releaseCount.value == 1 }
+        #expect(releasedOnIdle)
+
+        // Stopping the server releases idle encoder resources immediately as well.
+        await MainActor.run { server.stopAndDrainForUninstall() }
+        #expect(releaseCount.value == 2)
+    }
+
+    @Test("HostFramePipeline retains warm SCStream CMSampleBuffers while engine is nil across reconnects")
+    func warmCaptureRetainsLatestCMSampleBufferAcrossReconnect() throws {
+        // Warm `CMSampleBuffer` retention while `engine == nil` (disconnect grace):
+        // Desktop changes from Image A -> Image B while no viewer is connected; reconnecting
+        // Viewer B must drain Image B immediately (never stale Image A) with Image B's original PTS!
+        func makeSampleBuffer(bgra: [UInt8], width: Int, height: Int, ptsUS: Int64) throws -> CMSampleBuffer {
+            var pb: CVPixelBuffer?
+            let status = CVPixelBufferCreate(
+                kCFAllocatorDefault, width, height,
+                kCVPixelFormatType_32BGRA, nil, &pb
+            )
+            let pixelBuffer = try #require(status == kCVReturnSuccess ? pb : nil)
+            CVPixelBufferLockBaseAddress(pixelBuffer, [])
+            let dst = try #require(CVPixelBufferGetBaseAddress(pixelBuffer))
+            let dstBPR = CVPixelBufferGetBytesPerRow(pixelBuffer)
+            bgra.withUnsafeBytes { src in
+                for r in 0..<height {
+                    dst.advanced(by: r * dstBPR).copyMemory(from: src.baseAddress!.advanced(by: r * width * 4), byteCount: width * 4)
+                }
+            }
+            CVPixelBufferUnlockBaseAddress(pixelBuffer, [])
+            var formatDesc: CMVideoFormatDescription?
+            try #require(CMVideoFormatDescriptionCreateForImageBuffer(allocator: kCFAllocatorDefault, imageBuffer: pixelBuffer, formatDescriptionOut: &formatDesc) == noErr)
+            var timing = CMSampleTimingInfo(
+                duration: .invalid,
+                presentationTimeStamp: CMTime(value: ptsUS, timescale: 1_000_000),
+                decodeTimeStamp: .invalid
+            )
+            var sb: CMSampleBuffer?
+            try #require(CMSampleBufferCreateReadyWithImageBuffer(
+                allocator: kCFAllocatorDefault,
+                imageBuffer: pixelBuffer,
+                formatDescription: try #require(formatDesc),
+                sampleTiming: &timing,
+                sampleBufferOut: &sb
+            ) == noErr)
+            return try #require(sb)
+        }
+
+        let slot = LatestFrameSlot()
+        let pipeline = HostFramePipeline(
+            slot: slot,
+            tracesDirectory: FileManager.default.temporaryDirectory,
+            onStatus: { _ in }
+        )
+        pipeline.acceptsFrames = true
+        let w = 128, h = 64
+        let imageA = Self.makeBGRA(width: w, height: h, seed: 11)
+        let imageB = Self.makeBGRA(width: w, height: h, seed: 99)
+
+        let linkA = InProcLink()
+        let engineA = HostEngine(width: w, height: h, transport: linkA.a, clock: { linkA.nowUS })
+        engineA.assumeFastLinkForTests()
+        engineA.extraHelloCaps = WireCaps.geometryFinal
+        let viewerA = ViewerEngine(transport: linkA.b, videoDecoders: nil, advertiseCursor: false, advertiseLossyTiles: false)
+        linkA.a.onControl = { engineA.handleControl($0, nowUS: linkA.nowUS) }
+        linkA.b.onControl = { viewerA.handleControl($0, nowUS: linkA.nowUS) }
+        linkA.b.onDatagram = { viewerA.handleDatagram($0, nowUS: linkA.nowUS) }
+        linkA.b.onVideo = { viewerA.handleVideo($0, nowUS: linkA.nowUS) }
+        linkA.establish()
+        engineA.start(nowUS: 10_000)
+        linkA.advance(toUS: 45_000)
+        #expect(engineA.state == .running)
+
+        slot.publish(try makeSampleBuffer(bgra: imageA, width: w, height: h, ptsUS: 50_000))
+        pipeline.drain(nowUS: 55_000) { _, _ in engineA }
+        linkA.advance(toUS: 80_000)
+        #expect(viewerA.withCanvas { Array($0) } == imageA)
+
+        // Viewer A disconnects (`engine == nil`), and ScreenCaptureKit delivers desktop `imageB` at PTS = 95_000:
+        slot.publish(try makeSampleBuffer(bgra: imageB, width: w, height: h, ptsUS: 95_000))
+        pipeline.drain(nowUS: 100_000) { _, _ in nil }
+
+        // Viewer B connects while desktop is static -> immediate handshake drain must publish `imageB` with PTS 95_000!
+        let linkB = InProcLink()
+        let engineB = HostEngine(width: w, height: h, transport: linkB.a, clock: { linkB.nowUS })
+        engineB.assumeFastLinkForTests()
+        engineB.extraHelloCaps = WireCaps.geometryFinal
+        let viewerB = ViewerEngine(transport: linkB.b, videoDecoders: nil, advertiseCursor: false, advertiseLossyTiles: false)
+        linkB.a.onControl = { engineB.handleControl($0, nowUS: linkB.nowUS) }
+        linkB.b.onControl = { viewerB.handleControl($0, nowUS: linkB.nowUS) }
+        linkB.b.onDatagram = { viewerB.handleDatagram($0, nowUS: linkB.nowUS) }
+        linkB.b.onVideo = { viewerB.handleVideo($0, nowUS: linkB.nowUS) }
+        linkB.establish()
+        engineB.start(nowUS: 120_000)
+        linkB.advance(toUS: 155_000)
+        #expect(engineB.state == .running)
+        #expect(pipeline.drainRetainedImmediatelyIfReady(engine: engineB, nowUS: 160_000))
+        linkB.advance(toUS: 185_000)
+        #expect(viewerB.withCanvas { Array($0) } == imageB,
+                "reconnect during warm capture grace must drain latest Image B, never stale Image A")
+        var drainedPTS: [UInt64] = []
+        viewerB.drainAppliedCaptureTimestamps(into: &drainedPTS)
+        #expect(drainedPTS.allSatisfy { $0 == 95_000 },
+                "immediate retained handshake drain must preserve original CMSampleBuffer PTS (got \(drainedPTS.prefix(4)))")
     }
 }
 

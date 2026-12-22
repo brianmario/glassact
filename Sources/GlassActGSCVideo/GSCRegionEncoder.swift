@@ -249,6 +249,15 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
     /// post-motion settle refine passes.
     public static let continuousMotionMinQ = 24
     public static let sharpContinuousMotionMinQ = 22
+    /// Lower perceptual quantizer floors (`21` Balanced, `19` Prefer Sharpness) unlocked on Tier-0
+    /// GPUs once proven link headroom reaches `>= 22 Mbps` (`highHeadroomMotionCapBps`) without
+    /// leaky-bucket pressure, delivering crisp 4K/5K motion while avoiding `minQ = 8` grain bloat.
+    public static let highHeadroomMotionCapBps = 22_000_000
+    public static let highHeadroomContinuousMotionMinQ = 21
+    public static let sharpHighHeadroomContinuousMotionMinQ = 19
+    /// Maximum tolerated wall time (`120 ms`) for an optional post-motion refine pass before
+    /// further refines are suppressed for the remainder of that region stream.
+    public static let postMotionRefineMaxMS = 120.0
     /// `qstep`-aligned high-churn continuous-motion quantizer ceilings (`q = 46`, `qstep = 198`,
     /// matching AV1's `QP 34` `q_px = 48.1`; `q = 48` when bucket-pressured; `q = 38`,
     /// `qstep = 99`, matching AV1's `QP 28` `q_px = 25.6` on Prefer Sharpness high-churn motion).
@@ -256,11 +265,12 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
     public static let pressuredContinuousMotionMaxQ = 48
     public static let sharpContinuousMotionMaxQ = 38
     /// Resolution-scaled base bitrate ceiling during sustained continuous dense motion
-    /// (`6 Mbps + 1 bps/px` up to `20 Mbps` -> `14.0 Mbps` aimed at 5K and `9.5 Mbps` aimed at
-    /// `3528×2142` in Balanced; `1.20×` up to `24 Mbps` -> `16.8 Mbps` at 5K and `11.4 Mbps` at
-    /// `3528×2142` under Prefer Sharpness).
-    public static let continuousMotionMaxBaseBitrate = 20_000_000
-    public static let sharpContinuousMotionMaxBaseBitrate = 24_000_000
+    /// (`6 Mbps + 2.5 bps/px` up to `30 Mbps` -> `21.0 Mbps` aimed at 5K and `17.4 Mbps` aimed at
+    /// `3528×2142` in Balanced; `1.20×` up to `36 Mbps` -> `25.2 Mbps` at 5K and `21.0 Mbps` at
+    /// `3528×2142` under Prefer Sharpness), utilizing `20–35+ Mbps` links cleanly while `AV1Rate.target`
+    /// still clamps cleanly below `bitrateCap` on `<= 21 Mbps` links.
+    public static let continuousMotionMaxBaseBitrate = 30_000_000
+    public static let sharpContinuousMotionMaxBaseBitrate = 36_000_000
 
     public static func baseBitrate(width: Int, height: Int) -> Int {
         min(maxBaseBitrate, max(2_000_000, width * height * 12))
@@ -269,7 +279,7 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
     public static func continuousMotionBaseBitrate(width: Int, height: Int, preferSharpness: Bool = false) -> Int {
         let fullBase = baseBitrate(width: width, height: height)
         let pixels = max(0, width) * max(0, height)
-        let raw = 6_000_000 + pixels
+        let raw = 6_000_000 + Int(Int64(pixels) * 5 / 2)
         if preferSharpness {
             let scaled = Int(Int64(raw) * 24 / 20)
             return min(fullBase, min(sharpContinuousMotionMaxBaseBitrate, max(2_000_000, scaled)))
@@ -311,6 +321,19 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
     /// (called on session disconnect so an idle Host holds zero `GSC4` DPB memory between sessions).
     public static func releaseCachedResources() {
         sessionPool.trimNow()
+    }
+
+    /// Asynchronously pre-allocates and parks a matching `(width, height)` `GGSCMetalEncoder` +
+    /// 3-slot input ring on `sessionPool.workerQueue` (e.g. during `VirtualDisplay` bring-up) so
+    /// the initial `formRegion` checkout hits warm memory without blocking `encodeQueue`.
+    public static func prewarmSession(width: Int, height: Int) {
+        let evenW = width & ~1
+        let evenH = height & ~1
+        guard evenW >= 64, evenH >= 64,
+              isAvailable, !preparationFailed,
+              !(isBaseApple7GPU && evenW * evenH >= 3_000_000),
+              fitsWorkingSet(width: evenW, height: evenH) else { return }
+        sessionPool.prewarm(width: evenW, height: evenH)
     }
 
     /// Package test inspection: number of `start()` calls served by resetting a pooled GPU session.
@@ -377,8 +400,12 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
     private var configSent = false
     private var lastEstimatedCoded64 = 1
     private var unrefinedMotionCoded64 = 0
+    private var unrefinedForChromaOnly = false
     private var lastHighQ = 0
     private var lastHighQTimeUS: UInt64 = 0
+    private var lastKeyWasClamped420 = false
+    private var lastKeyQ = 0
+    private var suppressRefineForStream = false
     private let pendingPostMotionRefine = Atomic<Bool>(false)
     private let cachedMaxPendingFrames = Atomic<Int>(3)
     private let cachedEffortTier = Atomic<Int>(0)
@@ -476,8 +503,12 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
             configSent = false
             lastEstimatedCoded64 = max(1, sbCount / 4)
             unrefinedMotionCoded64 = 0
+            unrefinedForChromaOnly = false
             lastHighQ = 0
             lastHighQTimeUS = 0
+            lastKeyWasClamped420 = false
+            lastKeyQ = 0
+            suppressRefineForStream = false
             syncEffortAtomicsLocked()
         }
         applyRate()
@@ -713,6 +744,9 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
                     }
                     self.lastEstimatedCoded64 = actualCoded64
                 }
+                if isRefinePass && info.total_s * 1000.0 >= Self.postMotionRefineMaxMS {
+                    self.suppressRefineForStream = true
+                }
                 if self.fixedQ == nil {
                     self.rate.wrote(bytes: outLen, actualCoded: hadChangedMap ? nil : actualCoded64)
                     self.updatePostMotionRefineLocked(
@@ -811,7 +845,7 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
         let srcPtr = srcBase.assumingMemoryBound(to: UInt8.self)
         let srcLen = bgra.count
         let outCount = sbCount
-        ctx.encoderLock.lock()
+        guard ctx.encoderLock.try() else { return false }
         defer { ctx.encoderLock.unlock() }
         guard !ctx.cancelled.load(ordering: .relaxed),
               !ctx.streamNeedsKey,
@@ -974,6 +1008,26 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
         }
     }
 
+    public func armInitialStartupRefineIfNeeded() -> Bool {
+        let total = sbCount
+        guard total > 0 else { return false }
+        return rateLock.withLock {
+            guard !suppressRefineForStream,
+                  lastKeyWasClamped420,
+                  unrefinedMotionCoded64 == 0,
+                  GSCAdaptiveEffortPolicy.allowsPostMotionRefine(forTier: activeTierLocked()),
+                  (rate.linkBitsPerSecond ?? Int.max) >= Self.chroma420CapBps else {
+                return false
+            }
+            lastKeyWasClamped420 = false
+            unrefinedMotionCoded64 = total
+            unrefinedForChromaOnly = lastKeyQ < Self.postMotionRefineMinQ
+            lastHighQ = max(lastKeyQ, Self.postMotionRefineMinQ)
+            pendingPostMotionRefine.store(true, ordering: .relaxed)
+            return true
+        }
+    }
+
     private func updatePostMotionRefineLocked(
         isKey: Bool,
         isRefinePass: Bool,
@@ -985,21 +1039,30 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
         settleCap64: Int,
         timeUS: UInt64
     ) {
-        let effortClamped420 = (rateFlags & UInt32(GGSC_RATE_FLAG_EFFORT_FAST)) != 0
+        let wasClamped420 = (rateFlags & UInt32(GGSC_RATE_FLAG_CLAMP_CHROMA_420)) != 0
+        let effortForced420 = wasClamped420 && qChosen < 36
         let linkCapBps = rate.linkBitsPerSecond ?? Int.max
-        let wantsChroma444Refine = effortClamped420 && linkCapBps >= Self.chroma420CapBps
-        if isRefinePass || !GSCAdaptiveEffortPolicy.allowsPostMotionRefine(forTier: postTier) {
+        let wantsChroma444Refine = effortForced420 && linkCapBps >= Self.chroma420CapBps
+        if isKey {
+            lastKeyWasClamped420 = wasClamped420
+            lastKeyQ = qChosen
+        }
+        if isRefinePass || suppressRefineForStream || !GSCAdaptiveEffortPolicy.allowsPostMotionRefine(forTier: postTier) {
             unrefinedMotionCoded64 = 0
+            unrefinedForChromaOnly = false
             lastHighQ = 0
+            if isRefinePass { lastKeyWasClamped420 = false }
             pendingPostMotionRefine.store(false, ordering: .relaxed)
         } else if isKey {
             if wantsChroma444Refine {
                 unrefinedMotionCoded64 = sbTotal64
+                unrefinedForChromaOnly = qChosen < Self.postMotionRefineMinQ
                 lastHighQ = max(qChosen, Self.postMotionRefineMinQ)
                 lastHighQTimeUS = timeUS
                 pendingPostMotionRefine.store(true, ordering: .relaxed)
             } else {
                 unrefinedMotionCoded64 = 0
+                unrefinedForChromaOnly = false
                 lastHighQ = 0
                 pendingPostMotionRefine.store(false, ordering: .relaxed)
             }
@@ -1007,12 +1070,15 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
             let wantsHighQRefine = qChosen >= Self.postMotionRefineMinQ && linkCapBps >= Self.provenThinCapBps
             if wantsHighQRefine || wantsChroma444Refine {
                 unrefinedMotionCoded64 = max(unrefinedMotionCoded64, actualCoded64)
+                unrefinedForChromaOnly = !wantsHighQRefine && wantsChroma444Refine
                 lastHighQ = wantsChroma444Refine ? max(qChosen, Self.postMotionRefineMinQ) : qChosen
                 lastHighQTimeUS = timeUS
                 pendingPostMotionRefine.store(true, ordering: .relaxed)
             } else if actualCoded64 >= max(1, sbTotal64 / 2) {
                 unrefinedMotionCoded64 = 0
+                unrefinedForChromaOnly = false
                 lastHighQ = 0
+                lastKeyWasClamped420 = false
                 pendingPostMotionRefine.store(false, ordering: .relaxed)
             }
         }
@@ -1046,10 +1112,13 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
             coded64 = sbTotal64
             hasMap = true
         } else if let c = codedFromMap {
-            if GSCAdaptiveEffortPolicy.allowsPostMotionRefine(forTier: activeTier),
+            let linkCapNow = rate.linkBitsPerSecond ?? Int.max
+            let minRefineCap = unrefinedForChromaOnly ? Self.chroma420CapBps : Self.provenThinCapBps
+            if !suppressRefineForStream,
+               GSCAdaptiveEffortPolicy.allowsPostMotionRefine(forTier: activeTier),
                c <= settleCap64,
                unrefinedMotionCoded64 > 0,
-               (rate.linkBitsPerSecond ?? Int.max) >= Self.provenThinCapBps,
+               linkCapNow >= minRefineCap,
                timeUS >= lastHighQTimeUS &+ Self.postMotionRefineDelayUS {
                 coded64 = max(c, min(sbTotal64, max(1, (unrefinedMotionCoded64 * 3 + 3) / 4)))
                 hasMap = false
@@ -1099,17 +1168,22 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
             ? motionAimedBitrate
             : steadyAimedBitrate
 
+        let liveCap = rate.linkBitsPerSecond
+        let bucketCapBits = Double(max(1, rate.bitsPerSecond)) * Double(rate.bufferUS) / 1e6
+        let bucketPressured = rate.debtBits * 2 >= bucketCapBits
+        let highHeadroom = activeTier == 0
+            && !bucketPressured
+            && (liveCap == nil || liveCap! >= Self.highHeadroomMotionCapBps)
         if !forceKey && !refine && minQ == nil {
+            let balMinQ = highHeadroom ? Self.highHeadroomContinuousMotionMinQ : Self.continuousMotionMinQ
+            let sharpMinQ = highHeadroom ? Self.sharpHighHeadroomContinuousMotionMinQ : Self.sharpContinuousMotionMinQ
             if fullFrameJump {
-                minQOverride = Self.continuousMotionMinQ
+                minQOverride = sharpLocked ? sharpMinQ : balMinQ
             } else if (inContinuousMotion && changedFrac >= Self.denseMotionMinFraction) || slowTierDenseMotion {
-                minQOverride = sharpLocked
-                    ? Self.sharpContinuousMotionMinQ
-                    : Self.continuousMotionMinQ
+                minQOverride = sharpLocked ? sharpMinQ : balMinQ
             }
         }
 
-        let liveCap = rate.linkBitsPerSecond
         let savedMaxQ = rate.maxQ
         let taperRefresh = refreshingSync && keyLinkUS == nil && keyBudgetUS == nil
         if forceKey {
@@ -1131,8 +1205,6 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
             }
             if let kb = oneShotMaxKeyBits { rate.maxKeyTargetBits = kb }
         } else if !refine && quantizerCeiling == nil && !smoothMotion {
-            let bucketCapBits = Double(max(1, rate.bitsPerSecond)) * Double(rate.bufferUS) / 1e6
-            let bucketPressured = rate.debtBits * 2 >= bucketCapBits
             let highChurn = motionChurnScreens >= Self.highChurnMotionThreshold && changedFrac >= 0.50
             if !sharpLocked {
                 if let cap = liveCap, cap < Self.chroma420CapBps {
@@ -1235,6 +1307,16 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
             rate.keyBudgetUS = keyB ?? GSCRateController.defaultKeyBudgetUS
             rate.minQ = floor ?? 8
             rate.useKeyComplexity = useComp
+            if unrefinedMotionCoded64 > 0 {
+                let liveCapNow = cap ?? Int.max
+                let minCap = unrefinedForChromaOnly ? Self.chroma420CapBps : Self.provenThinCapBps
+                if compactThin || suppressRefineForStream || liveCapNow < minCap {
+                    unrefinedMotionCoded64 = 0
+                    unrefinedForChromaOnly = false
+                    lastHighQ = 0
+                    pendingPostMotionRefine.store(false, ordering: .relaxed)
+                }
+            }
         }
     }
 
@@ -1430,6 +1512,7 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
         private var lastEffort: (policy: GSCAdaptiveEffortPolicy, pixels: Int)?
         private var generation: UInt64 = 0
         private var checkoutEpoch: UInt64 = 0
+        private var prewarmGen: UInt64 = 0
         private var reuses = 0
 
         var reuseCount: Int { lock.withLock { reuses } }
@@ -1526,6 +1609,10 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
             if let evicted {
                 workerQueue.async { Self.destroy(evicted) }
             }
+            scheduleIdleTrim(forGeneration: parkedGen)
+        }
+
+        private func scheduleIdleTrim(forGeneration parkedGen: UInt64) {
             let delay = max(0.05, GSCRegionEncoder.idleTrimAfter)
             workerQueue.asyncAfter(deadline: .now() + delay) { [self] in
                 let stale: PooledResources? = lock.withLock {
@@ -1536,6 +1623,83 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
                 }
                 if let stale {
                     Self.destroy(stale)
+                }
+            }
+        }
+
+        func prewarm(width: Int, height: Int) {
+            let ticket: (gen: UInt64, epoch: UInt64)? = lock.withLock {
+                if let cur = cached, cur.width == width, cur.height == height {
+                    return nil
+                }
+                prewarmGen &+= 1
+                return (prewarmGen, checkoutEpoch)
+            }
+            guard let ticket else { return }
+            workerQueue.async { [self] in
+                let mismatchedOrAbort: (proceed: Bool, evict: PooledResources?) = lock.withLock {
+                    guard prewarmGen == ticket.gen, checkoutEpoch == ticket.epoch else {
+                        return (false, nil)
+                    }
+                    if let cur = cached {
+                        if cur.width == width && cur.height == height {
+                            return (false, nil)
+                        }
+                        generation &+= 1
+                        cached = nil
+                        return (true, cur)
+                    }
+                    return (true, nil)
+                }
+                if let old = mismatchedOrAbort.evict {
+                    Self.destroy(old)
+                }
+                guard mismatchedOrAbort.proceed else { return }
+                let frameBytes = width * height * 4
+                let align = GSCRegionEncoder.pageAlignment
+                let alignedBytes = max(align, (frameBytes + align - 1) & ~(align - 1))
+                var allocated: [StreamContext.RingSlot] = []
+                allocated.reserveCapacity(GSCRegionEncoder.ringSlotCount)
+                for _ in 0..<GSCRegionEncoder.ringSlotCount {
+                    var raw: UnsafeMutableRawPointer?
+                    guard posix_memalign(&raw, align, alignedBytes) == 0, let valid = raw else {
+                        for s in allocated { free(s.ptr) }
+                        return
+                    }
+                    if alignedBytes > frameBytes {
+                        memset(valid.advanced(by: frameBytes), 0, alignedBytes - frameBytes)
+                    }
+                    allocated.append(StreamContext.RingSlot(ptr: valid, heldFrameID: 0, inUse: false))
+                }
+                guard let rawEnc = ggsc_metal_encoder_new(
+                    UInt8(GSCRateController.referenceQ),
+                    1,
+                    UInt32(width),
+                    UInt32(height)
+                ) else {
+                    for s in allocated { free(s.ptr) }
+                    return
+                }
+                let built = PooledResources(
+                    width: width,
+                    height: height,
+                    frameByteCount: frameBytes,
+                    slotByteCount: alignedBytes,
+                    encoder: rawEnc,
+                    slots: allocated
+                )
+                let publishOutcome: (parkedGen: UInt64?, discard: PooledResources?) = lock.withLock {
+                    guard prewarmGen == ticket.gen, checkoutEpoch == ticket.epoch, cached == nil else {
+                        return (nil, built)
+                    }
+                    generation &+= 1
+                    cached = built
+                    return (generation, nil)
+                }
+                if let discard = publishOutcome.discard {
+                    Self.destroy(discard)
+                } else if let parkedGen = publishOutcome.parkedGen {
+                    scheduleIdleTrim(forGeneration: parkedGen)
                 }
             }
         }

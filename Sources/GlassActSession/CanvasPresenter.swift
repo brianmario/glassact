@@ -2,10 +2,57 @@ public import CoreGraphics
 public import Dispatch
 import Foundation
 public import GlassActCore
+import GlassActSync
 import GlassActTransport
 public import GlassActWire
 public import IOSurface
 import QuartzCore
+
+/// Preallocated 8-slot timestamp ring (> `CAMetalLayer`'s 3-drawable swapchain) so asynchronous
+/// `drawable.addPresentedHandler` vsync callbacks never share CoW storage with `MetalCanvasRenderer.captureTimestampsUS`
+/// across overlapping frames (`INV-7`).
+package final class PresentTimestampRing: @unchecked Sendable {
+    public struct Ticket: Sendable, Equatable {
+        public let slot: Int
+        public let tag: UInt64
+    }
+
+    private struct State {
+        var buffers: [[UInt64]] = (0..<8).map { _ in [] }
+        var tags = [UInt64](repeating: 0, count: 8)
+        var nextTag: UInt64 = 0
+    }
+
+    private let state = Mutex(State())
+
+    package init() {}
+
+    package func store(_ source: [UInt64]) -> Ticket? {
+        guard !source.isEmpty else { return nil }
+        return state.withLock { s in
+            s.nextTag &+= 1
+            let tag = s.nextTag
+            let slot = Int(tag & 7)
+            if s.buffers[slot].capacity < source.count {
+                s.buffers[slot].reserveCapacity(max(256, source.count))
+            }
+            s.buffers[slot].removeAll(keepingCapacity: true)
+            s.buffers[slot].append(contentsOf: source)
+            s.tags[slot] = tag
+            return Ticket(slot: slot, tag: tag)
+        }
+    }
+
+    package func consume(_ ticket: Ticket, _ body: (UnsafeBufferPointer<UInt64>) -> Void) {
+        state.withLock { s in
+            guard ticket.slot >= 0, ticket.slot < s.tags.count,
+                  s.tags[ticket.slot] == ticket.tag else { return }
+            s.tags[ticket.slot] = 0
+            s.buffers[ticket.slot].withUnsafeBufferPointer(body)
+            s.buffers[ticket.slot].removeAll(keepingCapacity: true)
+        }
+    }
+}
 
 /// §5 present coordinator. The Mac and iPad display links attach a Metal
 /// target. Standalone presenters, manual headless ticks and devices without
@@ -47,6 +94,8 @@ public final class CanvasPresenter {
     private var metal: MetalCanvasTarget?
     private var renderer: MetalCanvasRenderer?
     private var pendingFirstPicture: SessionMilestones?
+    private var pendingStepAfterBlit = false
+    private let presentTimestamps = PresentTimestampRing()
 
     /// Called by the views when they start a display link. Defer allocating
     /// the IOSurface pair until a caller actually takes the fallback path.
@@ -56,6 +105,7 @@ public final class CanvasPresenter {
             return
         }
         guard let target = MetalCanvasTarget(parent: parent, colorMode: colorMode) else { return }
+        target.setGeneration(generation)
         metal = target
         surfacePresenter = nil
         currentSurface = nil
@@ -116,13 +166,15 @@ public final class CanvasPresenter {
     /// grid and color space in place — fresh renderer/flip surfaces, bumped generation
     /// so any in-flight blit for the old configuration is discarded when it lands.
     public func reconfigure(grid newGrid: TileGrid, colorMode newColorMode: ColorMode, notifyGrid: Bool = true) {
+        generation += 1
+        metal?.setGeneration(generation)
         grid = newGrid
         colorMode = newColorMode
         surfacePresenter = nil
         renderer = nil
         metal?.configure(colorMode: newColorMode)
         metal?.redraw = true
-        generation += 1
+        pendingStepAfterBlit = false
         currentSurface = nil
         if notifyGrid { onGridChanged?(newGrid) }
     }
@@ -132,7 +184,11 @@ public final class CanvasPresenter {
     /// when a blit is already in flight or no grid is available to blit.
     @discardableResult
     public func step() -> Bool {
-        guard !blitInFlight else { return false }
+        guard !blitInFlight else {
+            pendingStepAfterBlit = true
+            return false
+        }
+        pendingStepAfterBlit = false
         guard grid != nil || autoAdoptGrid else { return false }
         if let grid, let metal {
             if renderer == nil { renderer = MetalCanvasRenderer(grid: grid, colorMode: colorMode) }
@@ -181,13 +237,21 @@ public final class CanvasPresenter {
         return true
     }
 
+    private func releaseBlitAndDrainPending() {
+        blitInFlight = false
+        if pendingStepAfterBlit {
+            pendingStepAfterBlit = false
+            _ = step()
+        }
+    }
+
     private func stepMetal(_ target: MetalCanvasTarget, renderer: MetalCanvasRenderer) {
         blitInFlight = true
         let gen = generation
         let redraw = target.redraw
         target.redraw = false
         let shouldCheckGrid = autoAdoptGrid
-        queue.async { [weak self, engine, controller] in
+        queue.async { [weak self, engine, controller, presentTimestamps] in
             let start = SurfacePresenter.uptimeUS()
             switch renderer.prepare(from: engine, redraw: redraw) {
             case .idle:
@@ -199,43 +263,83 @@ public final class CanvasPresenter {
             case .failed:
                 DispatchQueue.main.async {
                     guard let self else { return }
-                    self.blitInFlight = false
+                    self.releaseBlitAndDrainPending()
                     if self.generation == gen { self.fallBack() }
                 }
             case .ready:
                 let done = SurfacePresenter.uptimeUS()
-                let first = controller?.takeFirstPicture()
-                target.draw(renderer) { [weak self] result in
-                    DispatchQueue.main.async {
-                        guard let self else { return }
-                        self.blitInFlight = false
-                        if let first { self.pendingFirstPicture = first }
-                        guard self.generation == gen else { return }
-                        switch result {
-                        case .retry: target.redraw = true
-                        case .failed: self.fallBack()
-                        case let .ready(drawable):
-                            drawable.present()
-                            self.recordPresent(blitUS: done - start, completedUS: done,
-                                               timestamps: renderer.captureTimestampsUS,
-                                               videoCaptureUS: renderer.latestVideoCaptureUS)
+                let blitUS = done >= start ? done - start : 0
+                if let first = controller?.takeFirstPicture() {
+                    DispatchQueue.main.async { [weak self] in
+                        if self?.pendingFirstPicture == nil {
+                            self?.pendingFirstPicture = first
                         }
                     }
                 }
+                let videoCapUS = renderer.latestVideoCaptureUS
+                let tsTicket = controller == nil ? nil : presentTimestamps.store(renderer.captureTimestampsUS)
+                target.draw(renderer, generation: gen, onPresented: { [weak self] presentedUS in
+                    DispatchQueue.main.async {
+                        guard let self, self.generation == gen else {
+                            if let tsTicket { presentTimestamps.consume(tsTicket) { _ in } }
+                            return
+                        }
+                        self.recordPresent(blitUS: blitUS, completedUS: done,
+                                           timestampTicket: tsTicket,
+                                           videoCaptureUS: videoCapUS,
+                                           presentedUSOverride: presentedUS)
+                    }
+                }, completion: { [weak self] result in
+                    DispatchQueue.main.async {
+                        guard let self else { return }
+                        switch result {
+                        case .completed:
+                            self.releaseBlitAndDrainPending()
+                        case .stale:
+                            if let tsTicket { presentTimestamps.consume(tsTicket) { _ in } }
+                            self.releaseBlitAndDrainPending()
+                        case .retry:
+                            if let tsTicket { presentTimestamps.consume(tsTicket) { _ in } }
+                            if self.generation == gen { target.redraw = true }
+                            self.releaseBlitAndDrainPending()
+                        case .failed:
+                            if let tsTicket { presentTimestamps.consume(tsTicket) { _ in } }
+                            let hadPending = self.pendingStepAfterBlit
+                            self.blitInFlight = false
+                            self.pendingStepAfterBlit = false
+                            if self.generation == gen {
+                                self.fallBack()
+                                if hadPending { _ = self.step() }
+                            }
+                        }
+                    }
+                })
             }
         }
     }
 
     private func gridDiscoveryLanded(_ discovered: TileGrid?, colorMode discoveredColor: ColorMode, generation: Int) {
         blitInFlight = false
-        guard generation == self.generation, grid == nil, let discovered else { return }
+        guard generation == self.generation, grid == nil, let discovered else {
+            if pendingStepAfterBlit {
+                pendingStepAfterBlit = false
+                _ = step()
+            }
+            return
+        }
         reconfigure(grid: discovered, colorMode: discoveredColor)
     }
 
     private func blitLanded(_ frame: SurfacePresenter.Frame?, resizedGrid: TileGrid?,
                             changedColor: ColorMode?, generation: Int) {
         blitInFlight = false
-        guard generation == self.generation else { return }
+        guard generation == self.generation else {
+            if pendingStepAfterBlit {
+                pendingStepAfterBlit = false
+                _ = step()
+            }
+            return
+        }
         if let resizedGrid {
             reconfigure(grid: resizedGrid, colorMode: changedColor ?? colorMode)
             return
@@ -244,18 +348,30 @@ public final class CanvasPresenter {
             reconfigure(grid: grid, colorMode: changedColor, notifyGrid: false)
             return
         }
-        guard let frame else { return }
-        currentSurface = frame.surface
-        onFrame?(frame)
-        recordPresent(blitUS: frame.blitUS, completedUS: frame.completedUptimeUS,
-                      timestamps: frame.captureTimestampsUS,
-                      videoCaptureUS: frame.latestVideoCaptureUS)
+        if let frame {
+            currentSurface = frame.surface
+            onFrame?(frame)
+            recordPresent(blitUS: frame.blitUS, completedUS: frame.completedUptimeUS,
+                          timestamps: frame.captureTimestampsUS,
+                          videoCaptureUS: frame.latestVideoCaptureUS)
+        }
+        if pendingStepAfterBlit {
+            pendingStepAfterBlit = false
+            _ = step()
+        }
     }
 
-    private func recordPresent(blitUS: UInt64, completedUS: UInt64, timestamps: [UInt64], videoCaptureUS: UInt64 = 0) {
+    private func recordPresent(
+        blitUS: UInt64,
+        completedUS: UInt64,
+        timestamps: [UInt64] = [],
+        timestampTicket: PresentTimestampRing.Ticket? = nil,
+        videoCaptureUS: UInt64 = 0,
+        presentedUSOverride: UInt64? = nil
+    ) {
         if let controller {
-            let nowUS = MonotonicClock.nowUS
-            let flippedUS = SurfacePresenter.uptimeUS()
+            let nowUS = presentedUSOverride ?? MonotonicClock.nowUS
+            let flippedUS = presentedUSOverride ?? SurfacePresenter.uptimeUS()
             if let first = pendingFirstPicture {
                 pendingFirstPicture = nil
                 controller.logFirstPicture(first, presentedUS: nowUS)
@@ -267,12 +383,21 @@ public final class CanvasPresenter {
             if videoCaptureUS > 0 {
                 controller.recordVideoPresent(captureUS: videoCaptureUS, presentedUS: nowUS)
             }
-            if !timestamps.isEmpty {
+            if let timestampTicket {
+                presentTimestamps.consume(timestampTicket) { buf in
+                    controller.recordGlassToGlass(
+                        captureTimestampsUS: buf,
+                        presentedUS: nowUS
+                    )
+                }
+            } else if !timestamps.isEmpty {
                 controller.recordGlassToGlass(
                     captureTimestampsUS: timestamps,
                     presentedUS: nowUS
                 )
             }
+        } else if let timestampTicket {
+            presentTimestamps.consume(timestampTicket) { _ in }
         }
     }
 }

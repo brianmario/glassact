@@ -1350,6 +1350,20 @@ final class RustQUICConnection: @unchecked Sendable {
         if let raw { gq_discard_audio(raw) }
     }
 
+    func discardDatagrams() {
+        if let raw { gq_discard_datagrams(raw) }
+    }
+
+    var queuedDatagramPayloadBytes: UInt64 {
+        guard let raw else { return 0 }
+        return gq_queued_datagram_bytes(raw)
+    }
+
+    var datagramsDroppedSend: UInt64 {
+        guard let raw else { return 0 }
+        return gq_datagrams_dropped_send(raw)
+    }
+
     func setDatagramMaxWaitUS(_ us: UInt64) {
         guard let raw else { return }
         gq_set_dg_max_wait_us(raw, us)

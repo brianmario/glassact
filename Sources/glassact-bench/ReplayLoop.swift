@@ -1126,6 +1126,7 @@ final class BenchPipelinedEncoder: VideoRegionEncoder {
     /// The submits' real times, and what the target was (`ReplayVideoScore`).
     private var submittedNS: [UInt64] = []
     private var width = 0, height = 0, level = 0
+    private var colorMode: ColorMode = .sRGB8
     private var cap: Int?
 
     init(_ inner: any VideoRegionEncoder, _ pipeline: BenchVTPipeline) {
@@ -1163,7 +1164,7 @@ final class BenchPipelinedEncoder: VideoRegionEncoder {
         pending += 1
         pipeline.outstanding += 1
         pipeline.score?.submitted(source: ObjectIdentifier(self), bgra: bgra, width: width, height: height, timeUS: timeUS,
-                                  target: AV1Rate.target(base: AV1Rate.baseBitrate(width: width, height: height),
+                                  target: AV1Rate.target(base: AV1Rate.baseBitrate(width: width, height: height, tenBit: colorMode.is10Bit),
                                                          level: level, cap: cap))
         let t0 = DispatchTime.now().uptimeNanoseconds
         submittedNS.append(t0)
@@ -1186,7 +1187,11 @@ final class BenchPipelinedEncoder: VideoRegionEncoder {
     func setReducedFrames(_ allowed: Bool) { inner.setReducedFrames(allowed) }
     func setCompactSyncRecovery(_ on: Bool) { inner.setCompactSyncRecovery(on) }
     func noteRefreshSync() { inner.noteRefreshSync() }
-    func setColorMode(_ mode: ColorMode) { inner.setColorMode(mode) }
+    func armInitialStartupRefineIfNeeded() -> Bool { inner.armInitialStartupRefineIfNeeded() }
+    func setColorMode(_ mode: ColorMode) {
+        colorMode = mode
+        inner.setColorMode(mode)
+    }
     func setTargetFrameRate(_ hz: Int) { inner.setTargetFrameRate(hz) }
     func scorePerceptualTiles(bgra: UnsafeRawBufferPointer, bytesPerRow: Int,
                               into scores: UnsafeMutableBufferPointer<UInt16>) -> Bool {

@@ -158,6 +158,8 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
     private var datagramRingCount = 0
     private let pendingDatagramBytesAtomic = Atomic<Int>(0)
     private let queuedDatagramBytesAtomic = Atomic<Int>(0)
+    private let nativeQueuedDatagramBytesAtomic = Atomic<Int>(0)
+    private var dgramProcessedBytes = 0
     private let dgramDrainedBytesAtomic = Atomic<Int>(0)
     private var videoProcessedBytes = 0
     private let videoDrainedBytesAtomic = Atomic<Int>(0)
@@ -165,7 +167,8 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
 
     public var queuedDatagramBytes: Int {
         max(0, pendingDatagramBytesAtomic.load(ordering: .relaxed)
-            + queuedDatagramBytesAtomic.load(ordering: .relaxed))
+            + queuedDatagramBytesAtomic.load(ordering: .relaxed)
+            + nativeQueuedDatagramBytesAtomic.load(ordering: .relaxed))
     }
 
     /// Monotonic count of video bytes accepted and drained onto the wire (or discarded on close/revoke/abort).
@@ -178,17 +181,31 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
     /// Internal hook for `HostNetworkService` (#35): fired on `queue` whenever
     /// outbound backlog or RTT updates after sending/flushing. Zero cost when nil.
     var onStatsActivity: (() -> Void)?
+    /// Bounded `dg_out` congestion-window hold (`30 ms`, well under the Viewer's `250 ms`
+    /// `reasm_expired` deadline) so an already-admitted multi-fragment tile datagram is not
+    /// killed immediately if a concurrent stream frame briefly consumes `cwnd` ahead of `flush()`.
+    static let datagramCwndHoldUS: UInt64 = 30_000
+    /// Rate-proportional instant token-bucket ceiling (`5 ms` of `rate`, clamped to
+    /// `[4.8 KB, 256 KiB]`): preserves the full `250–256 KiB` LAN burst at `50 MB/s` while
+    /// capping `16–32 Mbps` WAN micro-bursts to `~8–16` UDP packets so Tailscale `utun` and
+    /// ISP uplinks never tail-drop multi-datagram VP8L tile fragments.
+    static func effectiveBurstBytes(forRate rate: Int) -> Int {
+        max(4 * 1200, min(DatagramPacing.burstBytes, max(250_000, rate) / 200))
+    }
+
     private var paceTokens = DatagramPacing.burstBytes
     private let paceRateAtomic = Atomic<Int>(DatagramPacing.bytesPerSecond)
     public var pacesDatagrams: Bool { true }
     public func setDatagramPaceRate(bytesPerSecond: Int) {
-        paceRateAtomic.store(max(1_000_000, bytesPerSecond), ordering: .relaxed)
+        paceRateAtomic.store(max(250_000, bytesPerSecond), ordering: .relaxed)
     }
     private var paceRefillNS: UInt64 = 0
     private var paceTimer: (any DispatchSourceTimer)?
     private var paceTimerArmed = false
     /// Datagrams dropped by the pacing queue (overflow). `queue` only.
     public private(set) var pacingDroppedDatagrams = 0
+    /// Datagrams dropped inside the native QUIC connection (`dg_out` / `audio_out` expiry or overflow). `queue` only.
+    package var nativeDatagramsDroppedSend: UInt64 { activeDatagramConn?.datagramsDroppedSend ?? 0 }
 
     private var announcedReady = false
     /// Server pairing: remote host string of the control connection (host role).
@@ -591,19 +608,14 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
             guard !finished else { return }
             mediaRevoked = true
             activeDatagramConn?.discardAudio()
-            var revokedDgramBytes = 0
+            activeDatagramConn?.discardDatagrams()
             for i in 0..<datagramRingCount {
-                if let dropped = datagramRing[(datagramRingHead + i) % Self.maxQueuedDatagrams] {
-                    revokedDgramBytes += dropped.count
-                }
                 datagramRing[(datagramRingHead + i) % Self.maxQueuedDatagrams] = nil
-            }
-            if revokedDgramBytes > 0 {
-                dgramDrainedBytesAtomic.add(revokedDgramBytes, ordering: .relaxed)
             }
             datagramRingHead = 0
             datagramRingCount = 0
             queuedDatagramBytesAtomic.store(0, ordering: .relaxed)
+            syncDatagramDrainState()
             paceTimer?.cancel()
             paceTimer = nil
             if role == .host, let conn = controlConn, let vidID = videoStreamID {
@@ -746,12 +758,27 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
         oneConnection ? controlConn : datagramConn
     }
 
+    /// `queue` only. Reconciles native `dg_out` queued payload bytes with monotonic `dgramDrainedBytesAtomic`.
+    private func syncDatagramDrainState() {
+        let nativeQueued = (finished || mediaRevoked)
+            ? 0
+            : Int(activeDatagramConn?.queuedDatagramPayloadBytes ?? 0)
+        nativeQueuedDatagramBytesAtomic.store(nativeQueued, ordering: .relaxed)
+        let ringQueued = queuedDatagramBytesAtomic.load(ordering: .relaxed)
+        let drained = max(
+            dgramDrainedBytesAtomic.load(ordering: .relaxed),
+            max(0, dgramProcessedBytes - (ringQueued + nativeQueued))
+        )
+        dgramDrainedBytesAtomic.store(drained, ordering: .relaxed)
+    }
+
     /// `queue` only. Returns true if bytes were immediately counted as drained
     /// (dropped on closed/revoked/unready state or ring overflow).
     @discardableResult
     private func enqueueDatagram(_ data: Data) -> Bool {
+        dgramProcessedBytes += data.count
         guard !finished, !mediaRevoked, datagramReady, activeDatagramConn != nil else {
-            dgramDrainedBytesAtomic.add(data.count, ordering: .relaxed)
+            syncDatagramDrainState()
             return true
         }
         var droppedOldest = false
@@ -761,13 +788,13 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
             datagramRingHead = (datagramRingHead + 1) % Self.maxQueuedDatagrams
             datagramRingCount -= 1
             queuedDatagramBytesAtomic.subtract(dropped.count, ordering: .relaxed)
-            dgramDrainedBytesAtomic.add(dropped.count, ordering: .relaxed)
             pacingDroppedDatagrams += 1
             droppedOldest = true
         }
         datagramRing[(datagramRingHead + datagramRingCount) % Self.maxQueuedDatagrams] = data
         datagramRingCount += 1
         queuedDatagramBytesAtomic.add(data.count, ordering: .relaxed)
+        if droppedOldest { syncDatagramDrainState() }
         return droppedOldest
     }
 
@@ -778,10 +805,13 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
     private func pumpDatagrams() -> Bool {
         guard !finished, !mediaRevoked, datagramRingCount > 0, let dgConn = activeDatagramConn else { return false }
         let now = DispatchTime.now().uptimeNanoseconds
+        let rate = paceRateAtomic.load(ordering: .relaxed)
+        let burstCap = Self.effectiveBurstBytes(forRate: rate)
         if paceRefillNS != 0 {
             let elapsed = min(now &- paceRefillNS, 1_000_000_000)
-            let rate = paceRateAtomic.load(ordering: .relaxed)
-            paceTokens = min(paceTokens + Int(elapsed) * rate / 1_000_000_000, DatagramPacing.burstBytes)
+            paceTokens = min(paceTokens + Int(elapsed) * rate / 1_000_000_000, burstCap)
+        } else {
+            paceTokens = min(paceTokens, burstCap)
         }
         paceRefillNS = now
         guard paceTokens > 0 else {
@@ -790,25 +820,27 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
         }
         var sentAny = false
         let nowUS = now / 1_000
-        while paceTokens > 0, datagramRingCount > 0, dgConn.datagramRoom > 0 {
+        while paceTokens > 0, datagramRingCount > 0 {
             let next = datagramRing[datagramRingHead]!
+            let neededRoom = UInt64(next.count + 32)
+            guard dgConn.datagramRoom >= neededRoom else { break }
             datagramRing[datagramRingHead] = nil
             datagramRingHead = (datagramRingHead + 1) % Self.maxQueuedDatagrams
             datagramRingCount -= 1
             queuedDatagramBytesAtomic.subtract(next.count, ordering: .relaxed)
-            dgramDrainedBytesAtomic.add(next.count, ordering: .relaxed)
             paceTokens -= next.count // may dip below zero by one datagram
             _ = dgConn.sendDatagram(next, nowUS: nowUS)
             sentAny = true
         }
         if sentAny {
             dgConn.flush(nowUS: nowUS)
+            syncDatagramDrainState()
             onStatsActivity?()
         }
         if datagramRingCount > 0 && paceTokens <= 0 {
             armPaceTimer()
         }
-        // (If stopped on `datagramRoom == 0`, incoming ACKs / PTO fire `onAfterStep` and re-pump.)
+        // (If stopped on `datagramRoom < neededRoom`, incoming ACKs / PTO fire `onAfterStep` and re-pump.)
         return sentAny
     }
 
@@ -883,6 +915,7 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
         }
 
         if oneConnection {
+            conn.setDatagramMaxWaitUS(Self.datagramCwndHoldUS)
             conn.onDatagram = { [weak self] data in
                 guard let self, !self.finished else { return }
                 self.onDatagram(data)
@@ -910,6 +943,7 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
             return
         }
         conn.enableKeepAlive()
+        conn.setDatagramMaxWaitUS(Self.datagramCwndHoldUS)
         conn.onDatagram = { [weak self] data in
             guard let self, !self.finished else { return }
             self.onDatagram(data)
@@ -920,8 +954,13 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
         }
         conn.onAfterStep = { [weak self] in
             guard let self, !self.finished else { return }
+            self.syncDatagramDrainState()
             if self.datagramRingCount > 0 && !self.paceTimerArmed {
-                self.pumpDatagrams()
+                if !self.pumpDatagrams() {
+                    self.onStatsActivity?()
+                }
+            } else {
+                self.onStatsActivity?()
             }
         }
         let maxDg = conn.maxDatagramPayload
@@ -1118,8 +1157,13 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
         }
         conn.onAfterStep = { [weak self] in
             guard let self, !self.finished else { return }
+            self.syncDatagramDrainState()
             if self.datagramRingCount > 0 && !self.paceTimerArmed {
-                self.pumpDatagrams()
+                if !self.pumpDatagrams() {
+                    self.onStatsActivity?()
+                }
+            } else {
+                self.onStatsActivity?()
             }
         }
 
@@ -1205,6 +1249,7 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
             videoDrainedBytesAtomic.store(drained, ordering: .relaxed)
             videoAckedBytesAtomic.store(acked, ordering: .relaxed)
         }
+        syncDatagramDrainState()
         if oneConnection && datagramRingCount > 0 && !paceTimerArmed {
             pumpDatagrams()
         }
@@ -1292,6 +1337,7 @@ public final class QUICTransport: GlassActTransport, @unchecked Sendable {
         datagramRingHead = 0
         datagramRingCount = 0
         queuedDatagramBytesAtomic.store(0, ordering: .relaxed)
+        syncDatagramDrainState()
         paceTimer?.cancel()
         paceTimer = nil
         onControl = { _ in }
