@@ -71,17 +71,42 @@ extension HostEngine {
     }
 
     /// Updates both `videoRate.minRateBytesPerSecond` and `videoRate.maxRateBytesPerSecond`
-    /// (`40 Mbps` for 2-region spatial tandem or single-region 4:4:4 `GSC4`; `20 Mbps` for
-    /// single-region 4:2:0).
+    /// (`40 Mbps` for 2-region spatial tandem, single-region 4:4:4 `GSC4`, or high-resolution
+    /// `>= 2.0 MP` 10-bit/HDR streams; `20 Mbps` for 8-bit single-region 4:2:0).
     func updateVideoRateBounds() {
         updateVideoRateFloor()
         if regionActiveCount >= 2 {
             videoRate.maxRateBytesPerSecond = 2 * VideoRateController.maxRate
-        } else if regionActiveCount == 1, regionSlots[0].codec == VideoCodec.gsc4 {
+        } else if regionActiveCount == 1,
+                  regionSlots[0].codec == VideoCodec.gsc4
+                    || (colorMode.is10Bit && regionPixelRect.w * regionPixelRect.h >= 2_000_000) {
+            videoRate.maxRateBytesPerSecond = VideoRateController.gsc4MaxRate
+        } else if !regionActive,
+                  colorMode.is10Bit,
+                  (grid.width & ~1) * (grid.height & ~1) >= 2_000_000 {
             videoRate.maxRateBytesPerSecond = VideoRateController.gsc4MaxRate
         } else {
             videoRate.maxRateBytesPerSecond = VideoRateController.maxRate
         }
+    }
+
+    /// True when this Host runs on a base `Apple7` GPU (`7/8`-core M1) at `>= 3.0 MP` Retina/4K+
+    /// resolution with hardware `HEVC` negotiated on a non-thin (`>= 1.5 Mbps` or unmeasured) link,
+    /// where `GSC4` Tier 2 clamps motion to `4:2:0` anyway at 4–10 fps whereas the dedicated Apple
+    /// Media Engine (`VTHEVCRegionEncoder`) delivers 60 fps `< 8 ms/frame` with zero GPU contention.
+    var prefersHardwareHEVCForBaseApple7: Bool {
+        guard hostIsBaseApple7GPU,
+              ((grid.width & ~1) * (grid.height & ~1) >= Self.baseApple7HEVCPreferredPixels
+                || gsc4UnavailableForCurrentGrid),
+              negotiatedVideoCodecs.contains(VideoCodec.hevc),
+              !isUltraThinVideoRegime,
+              videoRecoveryRung == 0 else {
+            return false
+        }
+        let linkCap = linkCapacityBytesPerSecond
+        if linkCap > 0 && linkCap < 187_500 { return false }
+        if videoRate.rate > 0 && videoRate.rate < 187_500 { return false }
+        return true
     }
 
     func updateRung2Suppression(nowUS: UInt64) {
@@ -294,7 +319,7 @@ extension HostEngine {
     /// slot 0 (top half, `floor(rows/2)` rows) on hardware VT HEVC +
     /// slot 1 (bottom half, `ceil(rows/2)` rows) on Glass Act Hybrid AV1 (§4.6).
     func canFormTandem(w: Int, h: Int, r0: Int, r1: Int) -> Bool {
-        guard tandemEnabled, multiRegionNegotiated, highRefreshNegotiated, videoAV1FromGlassAct else {
+        guard tandemEnabled, !hostIsBaseApple7GPU, multiRegionNegotiated, highRefreshNegotiated, videoAV1FromGlassAct else {
             return false
         }
         guard w * h >= tandemMinPixels, r1 - r0 + 1 >= 4 else { return false }
@@ -386,6 +411,7 @@ extension HostEngine {
         updateRung2Suppression(nowUS: nowUS)
         guard videoSuppressedUntilUS == 0 || nowUS >= videoSuppressedUntilUS else { return }
         if gsc4UnavailableForCurrentGrid,
+           !hostIsBaseApple7GPU,
            gsc4StepDownAtUS != 0,
            Self.elapsedUS(nowUS, since: gsc4StepDownAtUS) >= Self.gsc4StepDownCooldownUS {
             gsc4UnavailableForCurrentGrid = false
@@ -489,6 +515,9 @@ extension HostEngine {
         regionFromColdStart = coldStart
         regionColdStartHeavyStreak = 0
         regionInitialSyncDrained = false
+        videoInitialSyncBytes = 0
+        videoInitialSyncSentUS = 0
+        videoRate.noteRegionBoundary()
         resetVideoFlightTracking()
         crispGate.reset()
         regionTileBox = (c0, r0, c1, r1)
@@ -574,8 +603,10 @@ extension HostEngine {
         onVideoCodecChanged?(activeVideoCodec)
         traceDrag("region form tick=\(videoTickCounter) slots=\(regionActiveCount) box=(\(c0),\(r0))-(\(c1),\(r1)) bytesOut=\(stats.bytesOut)")
         extractRegion(frame: frame, bytesPerRow: bytesPerRow, into: regionPixels!)
+        regionPixelsCaptureUS = currentCaptureUS
         for s in 0..<regionActiveCount {
             regionSlots[s].refreshQuietSinceUS = 0
+            regionSlots[s].lastPixelsCaptureUS = currentCaptureUS
         }
         submitInitialFrames()
     }
@@ -613,6 +644,9 @@ extension HostEngine {
         }
         regionSlots[s].emptyDeliveries = 0
         regionSlots[s].syncRequestPending = false // the new generation starts on a sync frame
+        if regionSlots[s].lastPixelsCaptureUS == 0 {
+            regionSlots[s].lastPixelsCaptureUS = regionPixelsCaptureUS
+        }
         resetClaimsInFlight(slotIndex: s)
         let (c0, r0, c1, r1) = regionSlots[s].tileBox
         for row in r0...r1 {
@@ -638,7 +672,7 @@ extension HostEngine {
     /// over the overlay, so the screen keeps showing video and nothing is repainted.
     /// Only upward; judged once a second.
     func upgradeRegionCodec(nowUS: UInt64) {
-        guard upgradesLiveRegions, regionActiveCount == 1, !regionUpgradeFailed,
+        guard upgradesLiveRegions, videoRecoveryRung == 0, regionActiveCount == 1, !regionUpgradeFailed,
               let factory = videoEncoderFactory else { return }
         let r = regionPixelRect
         let box = regionTileBox
@@ -698,6 +732,7 @@ extension HostEngine {
             regionSlots[1].changedOffset = (splitRow - box.r0) * sbCols
             regionSlots[1].changedCount = (sbRows - (splitRow - box.r0)) * sbCols
             regionSlots[1].shownGeneration = nil
+            regionSlots[1].lastPixelsCaptureUS = max(regionSlots[0].lastPixelsCaptureUS, regionPixelsCaptureUS)
 
             if let map = regionChanged {
                 map.baseAddress!.initialize(repeating: 0, count: sbCols * sbRows)
@@ -712,8 +747,11 @@ extension HostEngine {
             return
         }
 
-        guard let best = allowedVideoCodecs.first, best != regionSlots[0].codec,
-              let rank = negotiatedVideoCodecs.firstIndex(of: best),
+        guard let best = allowedVideoCodecs.first, best != regionSlots[0].codec else { return }
+        if (prefersHardwareHEVCForBaseApple7 || hostIsBaseApple7GPU) && regionSlots[0].codec == VideoCodec.hevc {
+            return
+        }
+        guard let rank = negotiatedVideoCodecs.firstIndex(of: best),
               rank < negotiatedVideoCodecs.firstIndex(of: regionSlots[0].codec) ?? Int.max,
               let encoder = factory(best) else { return }
         let generation = regionGeneration &+ 1
@@ -836,7 +874,8 @@ extension HostEngine {
 
         let generation = regionGeneration &+ 1
         var started: (encoder: any VideoRegionEncoder, codec: UInt8)?
-        for codec in allowedVideoCodecs where codec != VideoCodec.gsc4 {
+        let stepDownCandidates = allowedVideoCodecs.filter { $0 != VideoCodec.gsc4 }
+        for codec in stepDownCandidates {
             guard let encoder = factory(codec) else { continue }
             encoder.setColorMode(colorMode)
             encoder.setTargetFrameRate(targetHz)
@@ -969,6 +1008,15 @@ extension HostEngine {
             // `regionSplitRow`.
             (totalChanged, slot0Changed, slot1Changed) = diffAndUpdateRegion(
                 frame: frame, bytesPerRow: bytesPerRow, pixels: current, nowUS: nowUS)
+            if totalChanged > 0 {
+                regionPixelsCaptureUS = currentCaptureUS
+            }
+            if slot0Changed > 0 {
+                regionSlots[0].lastPixelsCaptureUS = currentCaptureUS
+            }
+            if regionActiveCount >= 2 && slot1Changed > 0 {
+                regionSlots[1].lastPixelsCaptureUS = currentCaptureUS
+            }
         }
         let changed = totalChanged > 0
 
@@ -1049,9 +1097,11 @@ extension HostEngine {
         }
 
         if wantSubmit0 || wantSubmit1 {
+            let staticHeal0 = wantSubmit0 && !(slot0Changed > 0 || regionSlots[0].unsubmittedChanges)
+            let staticHeal1 = wantSubmit1 && regionActiveCount >= 2 && !(slot1Changed > 0 || regionSlots[1].unsubmittedChanges)
             let submitted = submitTickFrames(
-                want0: wantSubmit0, sync0: forceSync0, refresh0: refresh0,
-                want1: wantSubmit1, sync1: forceSync1, refresh1: refresh1)
+                want0: wantSubmit0, sync0: forceSync0, refresh0: refresh0, staticHeal0: staticHeal0,
+                want1: wantSubmit1, sync1: forceSync1, refresh1: refresh1, staticHeal1: staticHeal1)
             if submitted.0 && refresh0 { stats.videoRefreshes += 1 }
             if submitted.1 && refresh1 { stats.videoRefreshes += 1 }
         }
@@ -1457,8 +1507,8 @@ extension HostEngine {
     /// `videoRate.observe` and quality pressure run once per capture tick; each
     /// wanting slot then submits independently whenever its own encoder pipeline
     /// and the shared transport backlog/pacing gate allow it.
-    func submitTickFrames(want0: Bool, sync0: Bool, refresh0: Bool = false,
-                          want1: Bool, sync1: Bool, refresh1: Bool = false) -> (Bool, Bool) {
+    func submitTickFrames(want0: Bool, sync0: Bool, refresh0: Bool = false, staticHeal0: Bool = false,
+                          want1: Bool, sync1: Bool, refresh1: Bool = false, staticHeal1: Bool = false) -> (Bool, Bool) {
         guard regionPixels != nil else { return (false, false) }
         let tickNowUS = max(lastEncodeNowUS, latestEngineNowUS)
         let backlog = transport.videoBacklogBytes
@@ -1526,16 +1576,19 @@ extension HostEngine {
         var sent1 = false
         if want0 {
             let slotBacklog = bypassFirstPaint0 ? max(0, backlog - lastLossyFirstPaintBytes) : backlog
-            sent0 = submitSlotFrame(slotIndex: 0, forceSync: sync0, isRefresh: refresh0, backlog: slotBacklog, encoderFull: full0)
+            sent0 = submitSlotFrame(slotIndex: 0, forceSync: sync0, isRefresh: refresh0, isStaticHeal: staticHeal0,
+                                    backlog: slotBacklog, encoderFull: full0)
         }
         if want1 {
             let slotBacklog = bypassFirstPaint1 ? max(0, backlog - lastLossyFirstPaintBytes) : backlog
-            sent1 = submitSlotFrame(slotIndex: 1, forceSync: sync1, isRefresh: refresh1, backlog: slotBacklog, encoderFull: full1)
+            sent1 = submitSlotFrame(slotIndex: 1, forceSync: sync1, isRefresh: refresh1, isStaticHeal: staticHeal1,
+                                    backlog: slotBacklog, encoderFull: full1)
         }
         return (sent0, sent1)
     }
 
-    private func submitSlotFrame(slotIndex s: Int, forceSync: Bool, isRefresh: Bool = false, backlog: Int, encoderFull: Bool) -> Bool {
+    private func submitSlotFrame(slotIndex s: Int, forceSync: Bool, isRefresh: Bool = false,
+                                 isStaticHeal: Bool = false, backlog: Int, encoderFull: Bool) -> Bool {
         guard let encoder = regionSlots[s].encoder, let pixels = regionPixels else { return false }
         let submitNowUS = max(lastEncodeNowUS, latestEngineNowUS)
         if !forceSync, isUltraThinVideoRegime, regionSlots[s].lastSubmitUS != 0,
@@ -1561,6 +1614,12 @@ extension HostEngine {
         }
         let submitSlot = (regionSlots[s].submitHead + regionSlots[s].framesPending) % Self.videoPendingFramesCap
         regionSlots[s].submitUS[submitSlot] = clock?() ?? 0
+        let slotPixelsUS = regionSlots[s].lastPixelsCaptureUS > 0
+            ? regionSlots[s].lastPixelsCaptureUS
+            : regionPixelsCaptureUS
+        regionSlots[s].submitCaptureUS[submitSlot] = isStaticHeal
+            ? submitNowUS
+            : (slotPixelsUS > 0 ? slotPixelsUS : currentCaptureUS)
         regionSlots[s].submitSync[submitSlot] = forceSync
         if forceSync { regionSlots[s].pendingSyncs += 1 }
         if regionSlots[s].framesPending == 0 { regionSlots[s].pendingSinceUS = max(submitNowUS, 1) }
@@ -1760,8 +1819,12 @@ extension HostEngine {
     func videoEncoderDelivered(slotIndex s: Int, generation: UInt32, data: [UInt8], sync: Bool, config: [UInt8]?) {
         guard regionActive, s < regionActiveCount,
               regionSlots[s].active, generation == regionSlots[s].generation else { return }
+        var deliveredCaptureUS = currentCaptureUS
         if regionSlots[s].framesPending > 0 {
             let head = regionSlots[s].submitHead
+            if regionSlots[s].submitCaptureUS[head] > 0 {
+                deliveredCaptureUS = regionSlots[s].submitCaptureUS[head]
+            }
             if regionSlots[s].submitSync[head] && regionSlots[s].pendingSyncs > 0 {
                 regionSlots[s].pendingSyncs -= 1
             }
@@ -1835,7 +1898,7 @@ extension HostEngine {
         if let claimed { recycleClaims(claimed, slotIndex: s) }
         guard sendVideoMessage(.frame(region: regionSlots[s].id, generation: regionSlots[s].generation,
                                       seq: stamp, sync: sync,
-                                      captureUS: currentCaptureUS, claims: claims, data: data)) else {
+                                      captureUS: deliveredCaptureUS, claims: claims, data: data)) else {
             // A frame too big for the wire can't be skipped either: every
             // later frame predicts from it. Fall back to lossless tiles.
             dissolveRegion()
@@ -1856,6 +1919,10 @@ extension HostEngine {
         }
         noteUpdateSent(nowUS: clock?() ?? lastEncodeNowUS)
         if sync { stats.videoSyncBytesSent += data.count }
+        if claimAll && sync && regionActiveCount == 1 && videoInitialSyncBytes == 0 {
+            videoInitialSyncBytes = data.count
+            videoInitialSyncSentUS = max(max(lastEncodeNowUS, latestEngineNowUS), 1)
+        }
         if stats.videoFramesSent == 1, let onFirstVideoFrame {
             let now = clock?() ?? lastEncodeNowUS
             onFirstVideoFrame(data.count, sync, now > firstVideoSubmitUS ? now - firstVideoSubmitUS : 0)
@@ -1898,6 +1965,11 @@ extension HostEngine {
         if av1UnavailableForCurrentGrid {
             let withoutAV1 = pool.filter { $0 != VideoCodec.av1 }
             if !withoutAV1.isEmpty { pool = withoutAV1 }
+        }
+        if prefersHardwareHEVCForBaseApple7, pool.contains(VideoCodec.hevc) {
+            pool.removeAll { $0 == VideoCodec.hevc }
+            pool.insert(VideoCodec.hevc, at: 0)
+            return pool
         }
         guard !videoAV1FromGlassAct && !linkRoom.hasRoom && !policyPreferSmoothness else { return pool }
         let others = pool.filter { !LinkRoomPolicy.governs($0) }
@@ -2118,6 +2190,9 @@ extension HostEngine {
         regionFormedAtUS = 0
         lastLossyFirstPaintBytes = 0
         regionInitialSyncDrained = false
+        videoInitialSyncBytes = 0
+        videoInitialSyncSentUS = 0
+        videoRate.noteRegionBoundary(dissolved: true)
         resetVideoFlightTracking()
         if videoRecoveryRung == 1 { videoRecoveryRung = 0 }
         updateVideoRateBounds()
@@ -2263,6 +2338,31 @@ extension HostEngine {
                 if isUltraThinVideoRegime {
                     regionLastChangeUS = max(regionLastChangeUS, nowUS)
                     regionQuietTicks = 0
+                } else if transport.tracksVideoInFlight,
+                          videoRecoveryRung == 0,
+                          regionActiveCount == 1,
+                          videoInitialSyncBytes >= 49_152,
+                          videoInitialSyncSentUS > 0,
+                          transport.videoBacklogBytes == 0,
+                          (videoNetworkQueueUS ?? 0) < 20_000 {
+                    let drainElapsedUS = Self.elapsedUS(nowUS, since: videoInitialSyncSentUS)
+                    let minRTT = transport.transportRTT?.minUS ?? srttUS
+                    if drainElapsedUS >= max(25_000, minRTT) {
+                        let provenBps = Int(UInt64(videoInitialSyncBytes) &* 8_000_000 / max(1, drainElapsedUS))
+                        if provenBps >= 8_000_000 {
+                            let floorBps = max(Self.gsc4LowRTTStartupFloorBps, provenBps * 3 / 4)
+                            if videoRate.noteProvenCleanDeliveryFloor(
+                                bitsPerSecond: floorBps,
+                                linkCapacity: effectiveVideoLinkCapacity(nowUS: nowUS)
+                            ) {
+                                applyBitrateCaps()
+                            }
+                            if regionSlots[0].encoder?.armInitialStartupRefineIfNeeded() == true,
+                               regionSlots[0].lastLargeMotionUS == 0 {
+                                regionSlots[0].lastLargeMotionUS = max(nowUS, 1)
+                            }
+                        }
+                    }
                 }
             }
             if videoFlightStartUS != 0 {
@@ -2356,8 +2456,17 @@ extension HostEngine {
             regionSlots[idx].encoder?.stop()
             regionSlots[idx].encoder = nil
         }
+        let drainEstimate = max(measuredDrainBps, linkCapacityBytesPerSecond)
+        let previousRung = videoRecoveryRung
+        videoRecoveryRung = 1
         var candidates = allowedVideoCodecs
-        if currentCodec != 0,
+        videoRecoveryRung = previousRung
+        let preferThinCompactOverHEVC = hostIsBaseApple7GPU
+            && currentCodec == VideoCodec.hevc
+            && drainEstimate < 187_500
+            && candidates.contains(where: { $0 == VideoCodec.gsc4 || $0 == VideoCodec.av1 })
+        if !preferThinCompactOverHEVC,
+           currentCodec != 0,
            negotiatedVideoCodecs.contains(currentCodec),
            currentCodec != VideoCodec.gsc4 || !gsc4UnavailableForCurrentGrid,
            currentCodec != VideoCodec.av1 || !av1UnavailableForCurrentGrid {
@@ -2407,7 +2516,6 @@ extension HostEngine {
 
         regionSlots[0].codec = s.codec
         updateVideoRateBounds()
-        let drainEstimate = max(measuredDrainBps, linkCapacityBytesPerSecond)
         videoRate.clampToMeasuredDrain(bytesPerSecond: drainEstimate, nowUS: nowUS)
         governor.clampToMeasuredDrain(bytesPerSecond: drainEstimate, nowUS: nowUS)
 

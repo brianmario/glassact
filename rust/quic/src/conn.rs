@@ -1188,6 +1188,17 @@ impl<C: Controller> Connection<C> {
         }
     }
 
+    pub fn discard_datagrams(&mut self) {
+        while self.dg_out.len > 0 {
+            self.dg_out.pop();
+            self.stats.datagrams_dropped_send += 1;
+        }
+    }
+
+    pub fn queued_datagram_payload_bytes(&self) -> usize {
+        self.dg_out.queued_bytes.saturating_sub(self.dg_out.len * 32)
+    }
+
     pub fn recv_datagram(&mut self, out: &mut [u8]) -> Option<usize> {
         let (d, _) = self.dg_in.front()?;
         let n = d.len().min(out.len());
@@ -2738,6 +2749,46 @@ mod audio_tests {
             host.poll_transmit(AUDIO_MAX_WAIT_US + AUDIO_QUEUE as u64 + 3, &mut wire),
             None
         );
+    }
+
+    #[test]
+    fn cwnd_held_tile_datagrams_drain_within_wait_and_discard_on_revoke() {
+        let (tx, _) = test_keys(b"tile-hold-revoke").unwrap();
+        let mut host = Connection::new(tx, 1232);
+        host.local_tp = TransportParams::glassact(1232);
+        host.peer_tp = Some(TransportParams::glassact(1232));
+        host.dg_max_wait_us = 30_000;
+        let mut wire = [0u8; 1232];
+
+        // Fill cwnd up to reserve: queued tile datagram is held (not self-dropped) within 30 ms.
+        let window = host.rec.cc.window();
+        host.rec.bytes_in_flight = window - reserve(1232, window);
+        let payload = [0xABu8; 600];
+        assert!(host.send_datagram(1_000, &payload));
+        assert_eq!(host.queued_datagram_payload_bytes(), payload.len());
+        assert_eq!(host.poll_transmit(5_000, &mut wire), None);
+        assert_eq!(host.stats.datagrams_dropped_send, 0);
+        assert_eq!(host.queued_datagram_payload_bytes(), payload.len());
+
+        // Once cwnd opens within 30 ms (`t = 20 ms`), the held fragment transmits with 0 drops.
+        host.rec.bytes_in_flight = 0;
+        assert!(host.poll_transmit(20_000, &mut wire).is_some());
+        assert_eq!(host.stats.datagrams_sent, 1);
+        assert_eq!(host.stats.datagrams_dropped_send, 0);
+        assert_eq!(host.queued_datagram_payload_bytes(), 0);
+
+        // Queue another held datagram, then simulate `revokeMedia()` (`discard_datagrams`):
+        // freeing cwnd and flushing a final control message must emit ZERO held tile datagrams.
+        host.rec.bytes_in_flight = window - reserve(1232, window);
+        assert!(host.send_datagram(25_000, &payload));
+        assert_eq!(host.poll_transmit(26_000, &mut wire), None);
+        assert_eq!(host.queued_datagram_payload_bytes(), payload.len());
+        host.discard_datagrams();
+        assert_eq!(host.queued_datagram_payload_bytes(), 0);
+        assert_eq!(host.stats.datagrams_dropped_send, 1);
+        host.rec.bytes_in_flight = 0;
+        assert_eq!(host.poll_transmit(27_000, &mut wire), None);
+        assert_eq!(host.stats.datagrams_sent, 1);
     }
 
     #[test]

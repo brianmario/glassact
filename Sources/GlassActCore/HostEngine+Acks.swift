@@ -196,8 +196,7 @@ extension HostEngine {
         guard batches[i].paceRate > 0,
               pace.observe(sentAtRate: batches[i].paceRate, datagrams: batches[i].dgramCnt,
                            bytes: batches[i].byteSize, lost: lost) else { return }
-        transport.setDatagramPaceRate(bytesPerSecond: pace.rate)
-        stats.datagramPaceRate = pace.rate
+        _ = syncTransportDatagramPaceRate(nowUS: lastControlNowUS)
         stats.paceDecreases = pace.decreases
         stats.paceIncreases = pace.increases
     }

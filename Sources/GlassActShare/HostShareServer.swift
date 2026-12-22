@@ -101,6 +101,10 @@ public final class HostShareServer: @unchecked Sendable {
         public var lockOnDisconnect: Bool
         /// Reconnect grace (seconds) before locking or stopping capture after a drop.
         public var lockGraceSeconds: Int
+        /// Idle delay (seconds) after a viewer disconnects before releasing pooled GPU video
+        /// encoder working sets (`HostVideoEncoderSuite.releaseIdleResources`), keeping `GSC4`
+        /// warm across transient reconnects while freeing memory when idle.
+        public var encoderIdleReleaseSeconds: TimeInterval
         /// How long a new session waits for capture's first frame (microseconds).
         public var firstFrameDeadlineUS: UInt64
         /// Start macOS ScreenCaptureKit capture automatically when a viewer connects.
@@ -130,6 +134,7 @@ public final class HostShareServer: @unchecked Sendable {
             rateLimit: RateLimit = .auto,
             lockOnDisconnect: Bool = true,
             lockGraceSeconds: Int = 30,
+            encoderIdleReleaseSeconds: TimeInterval = 30,
             firstFrameDeadlineUS: UInt64 = 10_000_000,
             startCaptureOnConnect: Bool = true,
             requireScreenRecordingPreflight: Bool = true,
@@ -149,6 +154,7 @@ public final class HostShareServer: @unchecked Sendable {
             self.rateLimit = rateLimit
             self.lockOnDisconnect = lockOnDisconnect
             self.lockGraceSeconds = lockGraceSeconds
+            self.encoderIdleReleaseSeconds = encoderIdleReleaseSeconds
             self.firstFrameDeadlineUS = firstFrameDeadlineUS
             self.startCaptureOnConnect = startCaptureOnConnect
             self.requireScreenRecordingPreflight = requireScreenRecordingPreflight
@@ -160,6 +166,7 @@ public final class HostShareServer: @unchecked Sendable {
     }
 
     public static let defaultLockGraceSeconds = 30
+    public static let defaultEncoderIdleReleaseSeconds: TimeInterval = 30
     public static let defaultFirstFrameDeadlineUS: UInt64 = 10_000_000
 
     // MARK: - Public state & callbacks
@@ -371,6 +378,7 @@ public final class HostShareServer: @unchecked Sendable {
     private var transport: (any HostSessionTransport)?
     private var tickTimer: (any DispatchSourceTimer)?
     private var pendingCaptureStop: DispatchWorkItem?
+    private var pendingEncoderIdleRelease: DispatchWorkItem?
     private var pendingLock: DispatchWorkItem?
     private var unlockRecheckWork: DispatchWorkItem?
     private var defaultDisplayRetries = 0
@@ -656,6 +664,8 @@ public final class HostShareServer: @unchecked Sendable {
         virtualAudio?.stopSync()
         pendingCaptureStop?.cancel()
         pendingCaptureStop = nil
+        pendingEncoderIdleRelease?.cancel()
+        pendingEncoderIdleRelease = nil
         phase = .stopped
         viewerConnectedAt = nil
         pendingLock?.cancel()
@@ -687,6 +697,7 @@ public final class HostShareServer: @unchecked Sendable {
         encodeQueue.async { [weak self] in
             guard let self else { return }
             self.engine = nil
+            self.options.videoEncoders.releaseIdleResources()
             self.sessionTransport = nil
             self.engineAwaitsFrame = nil
             self.engineStartPending = false
@@ -1095,9 +1106,8 @@ public final class HostShareServer: @unchecked Sendable {
         Task { [weak self] in
             guard let self else { return }
             do {
-                let content = try await SCShareableContent.excludingDesktopWindows(
-                    false, onScreenWindowsOnly: false)
-                guard let display = CaptureTarget.pick(content.displays, wanted: CGMainDisplayID(), id: \.displayID) else {
+                let displays = try await ShareableDisplays.fetch(requiring: CGMainDisplayID())
+                guard let display = CaptureTarget.pick(displays, wanted: CGMainDisplayID(), id: \.displayID) else {
                     self.retryDefaultDisplay(after: 2, reason: "no display available to capture")
                     return
                 }
@@ -1244,6 +1254,26 @@ public final class HostShareServer: @unchecked Sendable {
         let work = DispatchWorkItem { [weak self] in self?.stopCaptureIfIdle() }
         pendingCaptureStop = work
         DispatchQueue.main.asyncAfter(deadline: .now() + (clean ? 1 : Double(options.lockGraceSeconds)), execute: work)
+    }
+
+    private func scheduleEncoderIdleRelease() {
+        pendingEncoderIdleRelease?.cancel()
+        let delay = max(0, options.encoderIdleReleaseSeconds)
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.pendingEncoderIdleRelease = nil
+            guard self.transport == nil else { return }
+            self.encodeQueue.async { [weak self] in
+                guard let self, self.sessionTransport == nil else { return }
+                self.options.videoEncoders.releaseIdleResources()
+            }
+        }
+        pendingEncoderIdleRelease = work
+        if delay == 0 {
+            work.perform()
+        } else {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+        }
     }
 
     private func scheduleLockAfterDisconnect(clean: Bool) {
@@ -1696,7 +1726,15 @@ public final class HostShareServer: @unchecked Sendable {
                 activeCaptureColorMode: { [weak self] in self?.captureColorMode ?? .sRGB8 },
                 setCaptureColorMode: { [weak self] mode in self?.captureColorMode = mode },
                 suspendCaptureStream: { [weak self] in self?.suspendCaptureForDisplayTransition() },
-                isCaptureWanted: { [weak self] in self?.captureWanted ?? false }
+                isCaptureWanted: { [weak self] in self?.captureWanted ?? false },
+                prewarmVideoEncoders: { [weak self] w, h in
+                    guard let self, !self.captureColorMode.is10Bit else { return }
+                    self.encodeQueue.async { [weak self] in
+                        guard let self, let engine = self.engine,
+                              engine.wantsGSC4Prewarm(width: w, height: h) else { return }
+                        self.options.videoEncoders.prewarm(width: w, height: h)
+                    }
+                }
             )
         )
     }
@@ -1824,6 +1862,7 @@ public final class HostShareServer: @unchecked Sendable {
             colorMode: activeColor,
             startFrameSeq: startFrameSeq,
             clock: { MonotonicClock.nowUS })
+        engine.hostIsBaseApple7GPU = encoders.isBaseApple7GPU
         if options.startCaptureOnConnect {
             var offered = WireCaps.colorP3 | WireCaps.color10Bit
             if hdrDisplayAvailable {
@@ -2171,6 +2210,8 @@ public final class HostShareServer: @unchecked Sendable {
             transport.cancel()
             return
         }
+        pendingEncoderIdleRelease?.cancel()
+        pendingEncoderIdleRelease = nil
         endSession()
         if options.capabilities.contains(.screenLockObservation) { refreshScreenLockState() }
         let adoptedTID = ObjectIdentifier(transport)
@@ -2317,6 +2358,7 @@ public final class HostShareServer: @unchecked Sendable {
         if let transport, options.capabilities.contains(.displayChoice) {
             displayController.flushPendingDisplaySwitchOnHandshakeComplete(for: transport)
         }
+        _ = pipeline.drainRetainedImmediatelyIfReady(engine: engine, nowUS: MonotonicClock.nowUS)
     }
 
     private func resetSessionFromTimer(_ status: String) {
@@ -2541,10 +2583,12 @@ public final class HostShareServer: @unchecked Sendable {
             self?.releaseHeldInput()
             self?.engine?.revokeMedia()
             self?.engine = nil
-            self?.options.videoEncoders.releaseIdleResources()
             self?.sessionTransport = nil
             self?.engineAwaitsFrame = nil
             self?.engineStartPending = false
+        }
+        if forDisconnect {
+            scheduleEncoderIdleRelease()
         }
     }
 

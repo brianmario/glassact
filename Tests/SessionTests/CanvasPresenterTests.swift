@@ -532,6 +532,120 @@ struct CanvasPresenterTests {
         #expect(presenter.currentSurface == nil)
     }
 
+    @Test("CanvasPresenter coalesces step() during in-flight blit and fires event-driven startup callbacks")
+    @MainActor
+    func presenterPendingStepAfterBlitCoalescesAndStartupCallbacksFire() async {
+        let (hostPipe, viewerPipe) = makePipePair()
+        let hostQueue = DispatchQueue(label: "test.presenter.coalesce.host")
+        let width = 128, height = 64
+        let frame1 = makeBGRA(width: width, height: height, seed: 19)
+        let frame2 = makeBGRA(width: width, height: height, seed: 83)
+        let host = HostEngine(width: width, height: height, transport: hostPipe)
+        hostPipe.onControl = { data in
+            hostQueue.async { host.handleControl(data, nowUS: MonotonicClock.nowUS) }
+        }
+
+        let session = ViewerSession(
+            transport: viewerPipe,
+            deliversOnQueue: false,
+            target: "coalesce-test",
+            options: .init(cursorMetadata: false, video: false, deviceName: "CoalesceTest")
+        )
+        let controller = ViewerController(session: session, cursorMetadata: false)
+        let configuredGrid = Mutex<TileGrid?>(nil)
+        let firstPictureFires = Atomic<Int>(0)
+        controller.onConfigured = { grid in configuredGrid.withLock { $0 = grid } }
+        controller.onFirstPictureAvailable = { firstPictureFires.add(1, ordering: .relaxed) }
+
+        controller.start()
+        hostQueue.async { host.start(nowUS: MonotonicClock.nowUS) }
+
+        let gotConfigured = await waitUntilMain(2.0) { configuredGrid.withLock { $0 != nil } }
+        #expect(gotConfigured)
+        #expect(configuredGrid.withLock { $0?.width } == width)
+        #expect(firstPictureFires.load(ordering: .relaxed) == 0)
+
+        // Deliver frame1 to ViewerEngine and verify onFirstPictureAvailable fires exactly once.
+        hostQueue.async {
+            frame1.withUnsafeBytes { buf in
+                let now = MonotonicClock.nowUS
+                host.encodeTick(frame: buf, bytesPerRow: width * 4, dirtyRects: nil, captureTimestampUS: now, nowUS: now)
+            }
+        }
+        let gotFirstPic = await waitUntilMain(2.0) {
+            firstPictureFires.load(ordering: .relaxed) == 1
+                && session.queue.sync { session.engine.withCanvas { Array($0) } == frame1 }
+        }
+        #expect(gotFirstPic)
+
+        let grid = TileGrid(width: width, height: height)
+        let presenter = CanvasPresenter(controller: controller, grid: grid, autoAdoptGrid: false)
+        var presentedFrames = 0
+        presenter.onFrame = { _ in presentedFrames += 1 }
+
+        // Gate session.queue after frame1's blit starts, then enqueue frame2 onto session.queue
+        // and call presenter.step() twice while blit #1 is still in flight on main:
+        // releasing the gate must drain frame2 automatically via `pendingStepAfterBlit` with NO
+        // additional external `presenter.step()` call!
+        let holdAfterBlit1 = DispatchSemaphore(value: 0)
+        let blit1Queued = Atomic<Bool>(false)
+        session.queue.async {
+            blit1Queued.store(true, ordering: .relaxed)
+            holdAfterBlit1.wait()
+        }
+        let queuedHold = await waitUntilMain(2.0) { blit1Queued.load(ordering: .relaxed) }
+        #expect(queuedHold)
+
+        #expect(presenter.step() == true)
+        #expect(presenter.blitInFlight == true)
+        // Two extra step() requests while in flight return false and coalesce into one follow-up blit.
+        #expect(presenter.step() == false)
+        #expect(presenter.step() == false)
+
+        // Queue frame2 into ViewerEngine behind the hold so when holdAfterBlit1 releases,
+        // blit #1 runs first (or sees frame1), then frame2 applies, or let's apply frame2 right
+        // before blit #1's main-thread callback lands by queueing frame2 on session.queue right now.
+        hostQueue.sync {
+            frame2.withUnsafeBytes { buf in
+                let now = MonotonicClock.nowUS + 20_000
+                host.encodeTick(frame: buf, bytesPerRow: width * 4, dirtyRects: nil, captureTimestampUS: now, nowUS: now)
+            }
+        }
+        // Wait until frame2's datagrams are queued on session.queue behind holdAfterBlit1, then release!
+        try? await Task.sleep(for: .milliseconds(30))
+        holdAfterBlit1.signal()
+
+        // Do NOT call `presenter.step()` here — `pendingStepAfterBlit` must drain automatically!
+        let coalescedToLatest = await waitUntilMain(2.0) {
+            !presenter.blitInFlight
+                && presenter.currentSurface.map { surfacePixels($0, width: width, height: height) == frame2 } == true
+        }
+        #expect(coalescedToLatest)
+        #expect(presentedFrames >= 1 && presentedFrames <= 2)
+        #expect(firstPictureFires.load(ordering: .relaxed) == 1, "onFirstPictureAvailable must fire only once per configuration")
+
+        controller.stop()
+        _ = session.waitUntilClosed(timeout: 2.0)
+
+        // Verify `PresentTimestampRing` decouples timestamp slices from source array mutations (zero CoW aliasing)
+        // and drops superseded tickets past the 8-slot swapchain ring capacity.
+        let ring = PresentTimestampRing()
+        var sourceBuffer: [UInt64] = []
+        sourceBuffer.reserveCapacity(16)
+        sourceBuffer.append(contentsOf: [101, 202, 303])
+        let firstCap = sourceBuffer.capacity
+        let t1 = ring.store(sourceBuffer)
+        #expect(t1 != nil)
+        sourceBuffer.removeAll(keepingCapacity: true)
+        sourceBuffer.append(contentsOf: [909, 808])
+        #expect(sourceBuffer.capacity == firstCap, "PresentTimestampRing.store must not retain CoW ownership of sourceBuffer")
+        var readBack: [UInt64] = []
+        if let t1 {
+            ring.consume(t1) { readBack = Array($0) }
+        }
+        #expect(readBack == [101, 202, 303])
+    }
+
     #if os(macOS)
     @Test("GlassActCanvasView respects isInputEnabled (view-only vs interactive), maps coordinates, and presents frames")
     @MainActor

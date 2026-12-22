@@ -820,6 +820,32 @@ pub unsafe extern "C" fn gq_discard_audio(conn: *mut GqConn) {
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn gq_discard_datagrams(conn: *mut GqConn) {
+    if !conn.is_null() {
+        // SAFETY: `conn` is valid and exclusively borrowed.
+        unsafe { &mut (*conn).0 }.discard_datagrams();
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gq_queued_datagram_bytes(conn: *const GqConn) -> u64 {
+    if conn.is_null() {
+        return 0;
+    }
+    // SAFETY: `conn` is valid.
+    unsafe { &(*conn).0 }.queued_datagram_payload_bytes() as u64
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gq_datagrams_dropped_send(conn: *const GqConn) -> u64 {
+    if conn.is_null() {
+        return 0;
+    }
+    // SAFETY: `conn` is valid.
+    unsafe { &(*conn).0 }.stats.datagrams_dropped_send
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn gq_recv_datagram(conn: *mut GqConn, out: *mut u8, out_cap: usize) -> i32 {
     if conn.is_null() || (out_cap > 0 && out.is_null()) {
         return -1;

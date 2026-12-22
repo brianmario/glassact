@@ -135,6 +135,9 @@ public final class ViewerEngine: @unchecked Sendable {
     /// The handshake is done and the session runs (once, not for in-session re-HELLOs),
     /// with what the host offers.
     public var onRunning: ((_ hostCaps: UInt32) -> Void)?
+    /// Fired once per canvas configuration when `hasCurrentPicture` first transitions
+    /// from `false` to `true` (first applied video frame, tile record, or keyframe).
+    public var onFirstPictureAvailable: (() -> Void)?
 
     /// Playback is opt-in. Headless engines have no device or audio offer.
     package var audioCapabilities: UInt32 = 0
@@ -878,7 +881,7 @@ public final class ViewerEngine: @unchecked Sendable {
                 applyKeyframe(seq: seq, x: Int(x), y: Int(y), w: Int(w), h: Int(h),
                               codec: codec, stripes: stripes)
                 if stats.keyframesApplied + stats.lossyPaintsApplied > painted {
-                    hasCurrentPicture = true
+                    notePictureAvailable()
                     if milestones.firstKeyframeUS == 0 {
                         milestones.firstKeyframeUS = max(nowUS, 1)
                     }
@@ -1031,7 +1034,7 @@ public final class ViewerEngine: @unchecked Sendable {
             return
         }
         if result.blits > 0 {
-            hasCurrentPicture = true
+            notePictureAvailable()
             if milestones.firstVideoAppliedUS == 0 {
                 milestones.firstVideoAppliedUS = max(nowUS, 1)
             }
@@ -1596,8 +1599,16 @@ public final class ViewerEngine: @unchecked Sendable {
             appliedCaptureTS.append(captureTimestampUS)
         }
         stats.recordsApplied += 1
-        hasCurrentPicture = true
+        notePictureAvailable()
         if milestones.firstTileUS == 0 { milestones.firstTileUS = max(rxNowUS, 1) }
+    }
+
+    @inline(__always)
+    private func notePictureAvailable() {
+        if !hasCurrentPicture {
+            hasCurrentPicture = true
+            onFirstPictureAvailable?()
+        }
     }
 
 

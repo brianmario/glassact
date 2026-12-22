@@ -270,6 +270,24 @@ private enum GSCMallocCounter {
         rcOverride.keyLinkUS = 900_000
         let qOverride = rcOverride.decide(key: true, coded: 1872, timeUS: 0, complexity: 2.2)
         #expect(qOverride < qWanTapered)
+
+        // Uncapped (`linkBitsPerSecond == nil`) default keyframes also taper `2.5 s * rate` to
+        // `max(6.0 Mbit, 0.50 * rate)` so app-limited scrolling that clears `startupCap` never
+        // emits a multi-megabyte `q = 8` keyframe burst, while explicit `keyBudgetUS` overrides
+        // preserve their requested budget.
+        var rcUncapped = GSCRateController(bitsPerSecond: 18_000_000)
+        var rcUncappedUntapered = rcUncapped
+        rcUncappedUntapered.highRateKeyLinkUS = rcUncappedUntapered.keyLinkUS
+        let qUncappedTapered = rcUncapped.decide(key: true, coded: 3600, timeUS: 0, complexity: 2.0)
+        let qUncappedFull = rcUncappedUntapered.decide(key: true, coded: 3600, timeUS: 0, complexity: 2.0)
+        #expect(qUncappedTapered > qUncappedFull,
+                "uncapped keyframe must taper 2.5 s budget to 0.50 * rate (tapered q=\(qUncappedTapered), untapered q=\(qUncappedFull))")
+        #expect(rcUncapped.inFlight[0].predictedBits <= 9_000_000 * 1.15)
+
+        var rcBudgetOverride = GSCRateController(bitsPerSecond: 18_000_000)
+        rcBudgetOverride.keyBudgetUS = 2_000_000
+        let qBudgetOverride = rcBudgetOverride.decide(key: true, coded: 3600, timeUS: 0, complexity: 2.0)
+        #expect(qBudgetOverride < qUncappedTapered)
     }
 
     @Test func thinLinkCeilingsRefreshKeyframeTaperAndCompactRecoveryBudget() {
@@ -322,16 +340,65 @@ private enum GSCMallocCounter {
     }
 
     @Test func continuousMotionBaseBitrateMinQOverrideAndCaretHysteresis() {
-        // Resolution-scaled continuous-motion base bitrate (`6 Mbps + 1 bps/px` capped at 20 Mbps
-        // Balanced; `1.20×` capped at 24 Mbps Prefer Sharpness; never above `baseBitrate`).
-        #expect(GSCRegionEncoder.continuousMotionBaseBitrate(width: 1280, height: 720) == 6_921_600)
-        #expect(GSCRegionEncoder.continuousMotionBaseBitrate(width: 1280, height: 720, preferSharpness: true) == 8_305_920)
-        #expect(GSCRegionEncoder.continuousMotionBaseBitrate(width: 3528, height: 2142) == 13_556_976)
-        #expect(GSCRegionEncoder.continuousMotionBaseBitrate(width: 3528, height: 2142, preferSharpness: true) == 16_268_371)
+        // Resolution-scaled continuous-motion base bitrate (`6 Mbps + 2.5 bps/px` capped at 30 Mbps
+        // Balanced; `1.20×` capped at 36 Mbps Prefer Sharpness; never above `baseBitrate`).
+        #expect(GSCRegionEncoder.continuousMotionBaseBitrate(width: 1280, height: 720) == 8_304_000)
+        #expect(GSCRegionEncoder.continuousMotionBaseBitrate(width: 1280, height: 720, preferSharpness: true) == 9_964_800)
+        #expect(GSCRegionEncoder.continuousMotionBaseBitrate(width: 3528, height: 2142) == 24_892_440)
+        #expect(GSCRegionEncoder.continuousMotionBaseBitrate(width: 3528, height: 2142, preferSharpness: true) == 29_870_928)
         #expect(GSCRegionEncoder.continuousMotionBaseBitrate(width: 5120, height: 2880)
                 == GSCRegionEncoder.continuousMotionMaxBaseBitrate)
         #expect(GSCRegionEncoder.continuousMotionBaseBitrate(width: 5120, height: 2880, preferSharpness: true)
                 == GSCRegionEncoder.sharpContinuousMotionMaxBaseBitrate)
+
+        // Tier-0 unpressured `>= 22 Mbps` / uncapped links unlock `minQ = 21` (`19` Prefer Sharpness)
+        // on full-screen jumps, stepping back to `24` (`22`) below `22 Mbps`, and `armInitialStartupRefineIfNeeded`
+        // arms a one-shot `4:4:4` heal once a `< 6 Mbps` `4:2:0` startup keyframe lifts `>= 6 Mbps`.
+        let q = DispatchQueue(label: "test.gsc.motion.headroom")
+        let encHi = GSCRegionEncoder(callbackQueue: q)
+        encHi.fixedEffortTier = 0
+        encHi.targetPercent = 1000
+        encHi.setBitrateCap(nil)
+        _ = encHi.simulateFrameDecisionForTesting(
+            width: 1920, height: 1080, forceKey: true, coded64: 510,
+            timeUS: 10_000, complexity: 0.5, wroteBytes: 40_000
+        )
+        let hiBal = encHi.simulateFrameDecisionForTesting(
+            width: 1920, height: 1080, forceKey: false, coded64: 510,
+            timeUS: 26_667, wroteBytes: 25_000
+        )
+        #expect(hiBal.q == GSCRegionEncoder.highHeadroomContinuousMotionMinQ)
+        encHi.setPreferSharpness(true)
+        encHi.setMaxFrameQP(28)
+        let hiSharp = encHi.simulateFrameDecisionForTesting(
+            width: 1920, height: 1080, forceKey: false, coded64: 510,
+            timeUS: 43_333, wroteBytes: 25_000
+        )
+        #expect(hiSharp.q == GSCRegionEncoder.sharpHighHeadroomContinuousMotionMinQ)
+        encHi.setPreferSharpness(false)
+        encHi.setMaxFrameQP(nil)
+        encHi.setBitrateCap(15_000_000)
+        let sub22Bal = encHi.simulateFrameDecisionForTesting(
+            width: 1920, height: 1080, forceKey: false, coded64: 510,
+            timeUS: 60_000, wroteBytes: 25_000
+        )
+        #expect(sub22Bal.q == GSCRegionEncoder.continuousMotionMinQ)
+
+        let encStartup = GSCRegionEncoder(callbackQueue: q)
+        encStartup.fixedEffortTier = 0
+        encStartup.setBitrateCap(3_000_000)
+        _ = encStartup.simulateFrameDecisionForTesting(
+            width: 1920, height: 1080, forceKey: true, coded64: 510,
+            timeUS: 10_000, complexity: 0.4, wroteBytes: 55_000
+        )
+        #expect(!encStartup.needsPostMotionRefine)
+        #expect(!encStartup.armInitialStartupRefineIfNeeded(), "cannot arm 4:4:4 startup refine while cap < 6 Mbps")
+        encStartup.setBitrateCap(9_000_000)
+        #expect(encStartup.armInitialStartupRefineIfNeeded())
+        #expect(encStartup.needsPostMotionRefine)
+        #expect(!encStartup.armInitialStartupRefineIfNeeded(), "one-shot startup refine must not arm twice")
+        encStartup.setBitrateCap(4_000_000)
+        #expect(!encStartup.needsPostMotionRefine, "dropping cap back < 6 Mbps must clear chroma-only refine")
 
         // At generous uncapped rate (25.2 Mbps), `minQOverride` keeps dense motion at >= 24 while
         // `nil` allows sparse frames down to `minQ = 8`.
@@ -1723,8 +1790,14 @@ struct GSCMetalEncoderAndLoopTests {
             caretQs.append(try #require(statsBox.withLock { $0.last?.qUsed }))
         }
 
-        #expect(denseQs.allSatisfy { $0 >= GSCRegionEncoder.continuousMotionMinQ },
-                "every full-screen motion frame must respect continuousMotionMinQ=24 (got \(denseQs))")
+        let expectedBalMinQ = enc.adaptiveEffortTier == 0
+            ? GSCRegionEncoder.highHeadroomContinuousMotionMinQ
+            : GSCRegionEncoder.continuousMotionMinQ
+        let expectedSharpMinQ = enc.adaptiveEffortTier == 0
+            ? GSCRegionEncoder.sharpHighHeadroomContinuousMotionMinQ
+            : GSCRegionEncoder.sharpContinuousMotionMinQ
+        #expect(denseQs.allSatisfy { $0 >= expectedBalMinQ },
+                "every full-screen motion frame must respect motion minQ=\(expectedBalMinQ) (got \(denseQs))")
         #expect(caretQs.allSatisfy { $0 == 8 },
                 "interleaved 1-SB caret ticks must preserve crisp minQ=8 (got \(caretQs))")
 
@@ -1760,8 +1833,8 @@ struct GSCMetalEncoderAndLoopTests {
         }
         try #require(box.delivered.wait(timeout: .now() + 10) == .success)
         let qSharpMid = try #require(statsBox.withLock { $0.last?.qUsed })
-        #expect(qSharpMid == GSCRegionEncoder.sharpContinuousMotionMinQ,
-                "Prefer Sharpness 33% continuous motion must respect sharpContinuousMotionMinQ=22 (got \(qSharpMid))")
+        #expect(qSharpMid == expectedSharpMinQ,
+                "Prefer Sharpness 33% continuous motion must respect sharp motion minQ=\(expectedSharpMinQ) (got \(qSharpMid))")
 
         simUS += 16_667
         toggleCaret(in: &cur, on: true)
@@ -1794,7 +1867,7 @@ struct GSCMetalEncoderAndLoopTests {
         }
         try #require(box.delivered.wait(timeout: .now() + 10) == .success)
         let qBeforeSettle = try #require(statsBox.withLock { $0.last?.qUsed })
-        #expect(qBeforeSettle >= GSCRegionEncoder.continuousMotionMinQ)
+        #expect(qBeforeSettle >= expectedBalMinQ && qBeforeSettle >= GSCRegionEncoder.postMotionRefineMinQ)
         #expect(enc.needsPostMotionRefine)
 
         simUS += GSCRegionEncoder.postMotionRefineDelayUS + 20_000
@@ -1814,7 +1887,8 @@ struct GSCMetalEncoderAndLoopTests {
         #expect(!enc.needsPostMotionRefine)
 
         // Even with an overflowing bitrate budget (`targetPercent = 1000`), a full-screen inter jump
-        // binds strictly at `continuousMotionMinQ == 24` rather than dropping to `minQ = 8`.
+        // binds strictly at the active headroom motion floor (`21` on Tier-0 uncapped, `24` below
+        // `22 Mbps`) rather than dropping to `minQ = 8`.
         simUS += 1_000_000
         cur = structuredMotionFrame(102)
         let tHighAim = simUS
@@ -1829,8 +1903,24 @@ struct GSCMetalEncoderAndLoopTests {
         }
         try #require(box.delivered.wait(timeout: .now() + 10) == .success)
         let qHighAim = try #require(statsBox.withLock { $0.last?.qUsed })
-        #expect(qHighAim == GSCRegionEncoder.continuousMotionMinQ,
-                "overflowing budget full-screen jump must bind at continuousMotionMinQ=24 (got \(qHighAim))")
+        #expect(qHighAim == expectedBalMinQ,
+                "overflowing budget full-screen jump must bind at motion minQ=\(expectedBalMinQ) (got \(qHighAim))")
+
+        simUS += 16_667
+        cur = structuredMotionFrame(103)
+        let tCappedAim = simUS
+        box.queue.sync {
+            enc.setBitrateCap(15_000_000)
+            cur.withUnsafeBytes { raw in
+                allDirty.withUnsafeBufferPointer { map in
+                    enc.encode(bgra: raw, forceSync: false, timeUS: tCappedAim, changed: map)
+                }
+            }
+        }
+        try #require(box.delivered.wait(timeout: .now() + 10) == .success)
+        let qCappedAim = try #require(statsBox.withLock { $0.last?.qUsed })
+        #expect(qCappedAim == GSCRegionEncoder.continuousMotionMinQ,
+                "sub-22 Mbps overflowing-aim jump must bind at continuousMotionMinQ=24 (got \(qCappedAim))")
         box.queue.sync {
             enc.targetPercent = nil
             enc.setBitrateCap(nil)

@@ -17,8 +17,12 @@ public struct HostVideoEncoderSuite: Sendable {
     public let summary: String
     /// Whether video encoding is enabled (`false` → `HostEngine` gets `videoEncoderFactory: nil`).
     public let videoEnabled: Bool
+    /// True when the Host runs on a base `Apple7` GPU (`7/8`-core M1 with `<= 4` P-cores), where
+    /// `>= 3.0 MP` Retina/4K+ video regions prefer the dedicated Apple Media Engine (`VTHEVCRegionEncoder`).
+    public let isBaseApple7GPU: Bool
     private let make: @Sendable (_ codec: UInt8, _ callbackQueue: DispatchQueue) -> (any VideoRegionEncoder)?
     private let prepareHandler: @Sendable (@escaping @Sendable (_ ready: Bool, _ detail: String?) -> Void) -> Void
+    private let prewarmHandler: @Sendable (_ width: Int, _ height: Int) -> Void
     private let releaseIdleHandler: @Sendable () -> Void
 
     public init(
@@ -26,7 +30,9 @@ public struct HostVideoEncoderSuite: Sendable {
         av1FromGlassAct: Bool,
         summary: String,
         videoEnabled: Bool = true,
+        isBaseApple7GPU: Bool = false,
         prepare: @escaping @Sendable (@escaping @Sendable (_ ready: Bool, _ detail: String?) -> Void) -> Void = { _ in },
+        prewarm: @escaping @Sendable (_ width: Int, _ height: Int) -> Void = { _, _ in },
         releaseIdleResources: @escaping @Sendable () -> Void = {},
         make: @escaping @Sendable (_ codec: UInt8, _ callbackQueue: DispatchQueue) -> (any VideoRegionEncoder)?
     ) {
@@ -34,9 +40,18 @@ public struct HostVideoEncoderSuite: Sendable {
         self.av1FromGlassAct = av1FromGlassAct
         self.summary = summary
         self.videoEnabled = videoEnabled
+        self.isBaseApple7GPU = isBaseApple7GPU
         self.prepareHandler = prepare
+        self.prewarmHandler = prewarm
         self.releaseIdleHandler = releaseIdleResources
         self.make = make
+    }
+
+    /// Asynchronously pre-allocates exact-size GPU video encoder resources when target geometry
+    /// becomes known (e.g. during `VirtualDisplay` bring-up) so first-frame `formRegion` avoids cold allocation.
+    public func prewarm(width: Int, height: Int) {
+        guard videoEnabled else { return }
+        prewarmHandler(width, height)
     }
 
     /// Releases any pooled GPU encoder working-set buffers when a session disconnects.

@@ -864,6 +864,10 @@ public final class ViewerController: @unchecked Sendable {
         session.windowControl(action: action, width: width, height: height)
     }
 
+    /// Main thread: fired immediately when initial handshake configuration settles.
+    public var onConfigured: ((TileGrid) -> Void)?
+    /// Main thread: fired immediately when the configured canvas receives its first picture.
+    public var onFirstPictureAvailable: (() -> Void)?
     /// In-session geometry change (re-HELLO on the live connection): the canvas
     /// was reconfigured to new dims without a reconnect. Fired on the main
     /// thread; the app opens or rebuilds the present surfaces to the new grid.
@@ -987,6 +991,12 @@ public final class ViewerController: @unchecked Sendable {
             if self.displayPicker.sessionStarted(hostLists: caps & WireCaps.displayList != 0) {
                 self.session.selectDisplay(0)
             }
+            if let grid = self.configuredGrid() {
+                self.onConfigured?(grid)
+            }
+        }
+        session.onFirstPictureAvailable = { [weak self] in
+            self?.onFirstPictureAvailable?()
         }
         session.onWindowList = { [weak self] windows in
             self?.agentDriver?.noteWindowList(windows)
@@ -1077,13 +1087,22 @@ public final class ViewerController: @unchecked Sendable {
     /// at the flip. Dropped until the clock offset is known, which this then
     /// fetches at once rather than at the next 2 s refresh.
     public func recordGlassToGlass(captureTimestampsUS: [UInt64], presentedUS: UInt64) {
+        captureTimestampsUS.withUnsafeBufferPointer {
+            recordGlassToGlass(captureTimestampsUS: $0, presentedUS: presentedUS)
+        }
+    }
+
+    package func recordGlassToGlass(captureTimestampsUS: UnsafeBufferPointer<UInt64>, presentedUS: UInt64) {
         guard !captureTimestampsUS.isEmpty else { return }
         guard let offset = hostClockOffsetUS else {
             fetchHostClockOffset()
             return
         }
-        recordGlassToGlass(Self.glassToGlassUS(captureTimestampsUS: captureTimestampsUS, presentedUS: presentedUS,
-                                               hostClockOffsetUS: offset))
+        let now = Int64(bitPattern: presentedUS)
+        for ts in captureTimestampsUS {
+            let g2g = now &- (Int64(bitPattern: ts) &+ offset)
+            telemetryG2G.append(g2g > 0 ? UInt64(g2g) : 0)
+        }
     }
 
     /// Capture → present latency per timestamp: the Viewer's time at the

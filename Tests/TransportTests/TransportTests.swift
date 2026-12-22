@@ -1,6 +1,6 @@
 import Foundation
 import Testing
-import GlassActTransport
+@testable import GlassActTransport
 
 @Suite struct InProcTransportTests {
     private func faultyConfig(seed: UInt64) -> FaultConfig {
@@ -203,5 +203,16 @@ import GlassActTransport
         link.a.sendVideo(Data([1]))
         link.advance(toUS: 1_000)
         #expect(link.a.transportRTT == nil)
+    }
+
+    @Test func quicEffectiveBurstBytesScalesProportionallyWithRate() {
+        // LAN 50 MB/s -> 250 KB (5 ms of rate); >= 52.5 MB/s clamps at 256 KiB.
+        #expect(QUICTransport.effectiveBurstBytes(forRate: DatagramPacing.bytesPerSecond) == 250_000)
+        #expect(QUICTransport.effectiveBurstBytes(forRate: 80_000_000) == DatagramPacing.burstBytes)
+        // 20 Mbps (2.5 MB/s) WAN -> 12,500 B (~10 UDP packets, preventing 256 KiB utun/uplink micro-bursts).
+        #expect(QUICTransport.effectiveBurstBytes(forRate: 2_500_000) == 12_500)
+        // Thin rates floor cleanly at 4 * 1,200 = 4,800 B (>= 3 max-MTU fragments).
+        #expect(QUICTransport.effectiveBurstBytes(forRate: 250_000) == 4_800)
+        #expect(QUICTransport.effectiveBurstBytes(forRate: 10_000) == 4_800)
     }
 }

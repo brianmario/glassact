@@ -185,10 +185,10 @@ public final class VTHEVCRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
         }
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxKeyFrameInterval,
                              value: 3600 as CFNumber) // IDRs are on-demand, not periodic
-        // ~0.2 bpp at 60 fps (12 bits/pixel/s), clamped: broadcast-ish
-        // quality on photographic churn; a half-5K region caps at 20 Mbps —
-        // in family with Apple's high-performance screen-sharing budget.
-        baseBitrate = min(20_000_000, max(2_000_000, width * height * 12))
+        // ~0.2 bpp at 60 fps (12 bits/pixel/s, 14 for 10-bit/HDR), clamped:
+        // broadcast-ish quality on photographic churn; 8-bit caps at 20 Mbps and
+        // 10-bit Main10 / HDR caps at 36 Mbps on high-bandwidth links.
+        baseBitrate = AV1Rate.baseBitrate(width: width, height: height, tenBit: colorMode.is10Bit)
         // Bench-only knob; the key exists from macOS 27.
         if #available(macOS 27, iOS 27, *), let cqf = constantQualityFactor {
             constantQualityAccepted = VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ConstantQualityFactor,

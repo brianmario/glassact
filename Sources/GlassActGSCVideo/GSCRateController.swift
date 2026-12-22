@@ -178,6 +178,9 @@ public struct GSCRateController: Sendable {
                     linkBudget = min(linkBudget, tapered)
                 }
                 budget = min(budget, linkBudget)
+            } else if !refresh && keyBudgetUS == Self.defaultKeyBudgetUS && highRateKeyLinkUS < keyLinkUS {
+                let uncappedTaper = max(Self.highRateKeyFloorBits, rate * 0.50)
+                budget = min(budget, uncappedTaper)
             }
             if let capBits = maxKeyTargetBits { budget = min(budget, capBits) }
             let target = max(min(share, budget), budget - max(0, debtBits - rate * Double(targetDebtUS) / 1e6))

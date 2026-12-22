@@ -34,9 +34,15 @@ public struct GSCAdaptiveEffortPolicy: Sendable, Equatable {
     /// Partial inter updates touching strictly less than `8 %` of `64×64` superblocks stay in full
     /// `4:4:4` transform chroma and Tier-0 search even when the session is in Tier 1 or Tier 2.
     public static let smallPartial444MaxShare = 0.08
-    /// Minimum changed share (`20 %`) for an inter frame to update `interWorkMS`, tier transitions,
-    /// or `overloadStreak` (keeping blinking carets and `< 8 %` `4:4:4` UI ticks neutral).
+    /// Minimum changed share (`20 %`) for an inter frame to update `interWorkMS` or tier transitions
+    /// on `floorTier < 2` GPUs (keeping blinking carets and `< 8 %` `4:4:4` UI ticks neutral).
     public static let substantialMinShare = 0.20
+    /// Minimum changed share (`8 %`, matching where Tier 2 engages) and rolling 3-of-5 frame
+    /// overload threshold (`45 ms`) on base `Apple7` (`floorTier >= 2`) so 10–25 fps `Sub420` `GSC4`
+    /// steps down promptly to 60 fps hardware `HEVC`.
+    public static let baseApple7SubstantialMinShare = 0.08
+    public static let baseApple7OverloadFrameMS = 45.0
+    public static let baseApple7OverloadWindowToLatch = 3
 
     /// Inter-frame encode EWMA / immediate thresholds (milliseconds) for stepping up and recovering.
     /// Calibrated above M4 Pro 5K Tier-0 costs (`photos` 12.8 ms avg with single 55–68 ms discrete
@@ -95,6 +101,7 @@ public struct GSCAdaptiveEffortPolicy: Sendable, Equatable {
     private var slowStreak = 0
     private var fastStreak = 0
     private var overloadStreak = 0
+    private var baseApple7OverloadMask: UInt8 = 0
     private var lastStepUpTime = -Double.infinity
     private var lastObservedTime = -Double.infinity
 
@@ -132,7 +139,14 @@ public struct GSCAdaptiveEffortPolicy: Sendable, Equatable {
         guard tier >= 1 else { return 0 }
         if !isKey {
             if isRefinePass {
-                return 0
+                // Heal `4:2:0` motion blocks back to full `4:4:4` (omitting `CLAMP_CHROMA_420`)
+                // while retaining the tier's fast search/RDOQ effort flags so base `Apple7` /
+                // Tier-2 GPUs never stall for ~1 s on a full-screen Tier-0 8-tap qpel + IBC pass.
+                var refineFlags = UInt32(GGSC_RATE_FLAG_EFFORT_FAST)
+                if tier >= 2 {
+                    refineFlags |= UInt32(GGSC_RATE_FLAG_EFFORT_FASTEST)
+                }
+                return refineFlags
             }
             if hasChangedMap && changedShare < smallPartial444MaxShare {
                 return 0
@@ -183,6 +197,7 @@ public struct GSCAdaptiveEffortPolicy: Sendable, Equatable {
     ) {
         isComputeOverloaded = false
         overloadStreak = 0
+        baseApple7OverloadMask = 0
         immediateStreak = 0
         immediateTier2Streak = 0
         sustainedConfirmStreak = 0
@@ -260,27 +275,44 @@ public struct GSCAdaptiveEffortPolicy: Sendable, Equatable {
         allowRecovery: Bool = true,
         now: Double
     ) {
-        guard workMS > 0, codedShare >= Self.substantialMinShare else { return }
+        let minShare = floorTier >= 2 ? Self.baseApple7SubstantialMinShare : Self.substantialMinShare
+        guard workMS > 0, codedShare >= minShare else { return }
         if now.isFinite {
             lastObservedTime = max(lastObservedTime, now)
         }
         let clampedShare = min(1.0, codedShare)
         let activeEncodedTier = encodedAtTier ?? tier
-        interWorkMS = interWorkMS == 0 ? workMS : interWorkMS * 0.65 + workMS * 0.35
+        if floorTier >= 2 || codedShare >= Self.substantialMinShare {
+            interWorkMS = interWorkMS == 0 ? workMS : interWorkMS * 0.65 + workMS * 0.35
+        }
 
         if activeEncodedTier >= 2 {
-            if workMS >= Self.overloadFrameMS {
-                overloadStreak += 1
-                if overloadStreak >= Self.overloadFramesToLatch && interWorkMS >= Self.overloadFrameMS {
+            if floorTier >= 2 {
+                let slowSample: UInt8 = workMS >= Self.baseApple7OverloadFrameMS ? 1 : 0
+                baseApple7OverloadMask = ((baseApple7OverloadMask << 1) | slowSample) & 0x1F
+                if baseApple7OverloadMask.nonzeroBitCount >= Self.baseApple7OverloadWindowToLatch
+                    && interWorkMS >= Self.baseApple7OverloadFrameMS {
                     isComputeOverloaded = true
                     isSustainedStepUp = true
                 }
-            } else {
-                overloadStreak = 0
+            }
+            if codedShare >= Self.substantialMinShare {
+                if workMS >= Self.overloadFrameMS {
+                    overloadStreak += 1
+                    if overloadStreak >= Self.overloadFramesToLatch && interWorkMS >= Self.overloadFrameMS {
+                        isComputeOverloaded = true
+                        isSustainedStepUp = true
+                    }
+                } else {
+                    overloadStreak = 0
+                }
             }
         } else {
             overloadStreak = 0
+            baseApple7OverloadMask = 0
         }
+
+        guard codedShare >= Self.substantialMinShare else { return }
 
         if tier > floorTier {
             if workMS >= Self.tier1EnterMS {
@@ -379,6 +411,7 @@ public struct GSCAdaptiveEffortPolicy: Sendable, Equatable {
         slowStreak = 0
         fastStreak = 0
         overloadStreak = 0
+        baseApple7OverloadMask = 0
         lastStepUpTime = now
     }
 }

@@ -45,6 +45,7 @@ public final class HostFramePipeline: @unchecked Sendable {
     private var lastFrame: CMSampleBuffer?
     private var lastRawFrame: RetainedRawFrame?
     private var lastCaptureUS: UInt64 = 0
+    private var lastFramePTSUS: UInt64 = 0
     private var lastSyntheticTickUS: UInt64 = 0
     private var lastRectsVerdict = FrameInfo.DirtyRectVerdict.ok
 
@@ -111,7 +112,13 @@ public final class HostFramePipeline: @unchecked Sendable {
         supersededFrames += taken.superseded.count
         let pts = sampleBuffer.presentationTimeStamp
         let captureUS = pts.isValid && pts.seconds > 0 ? UInt64(pts.seconds * 1_000_000) : nowUS
-        if processFrame(
+        if width > 0 && height > 0 {
+            lastFrame = sampleBuffer
+            lastRawFrame = nil
+            lastCaptureUS = nowUS
+            lastFramePTSUS = captureUS
+        }
+        _ = processFrame(
             frame: frame,
             bytesPerRow: bytesPerRow,
             width: width,
@@ -121,11 +128,7 @@ public final class HostFramePipeline: @unchecked Sendable {
             captureUS: captureUS,
             nowUS: nowUS,
             engineProvider: engineProvider
-        ) {
-            lastFrame = sampleBuffer
-            lastRawFrame = nil
-            lastCaptureUS = nowUS
-        }
+        )
     }
 
     /// Ingests a raw BGRA frame directly (for custom/synthetic capture embedders
@@ -161,6 +164,7 @@ public final class HostFramePipeline: @unchecked Sendable {
         }
         lastFrame = nil
         lastCaptureUS = nowUS
+        lastFramePTSUS = captureUS
         _ = processFrame(
             frame: frame,
             bytesPerRow: bytesPerRow,
@@ -215,15 +219,44 @@ public final class HostFramePipeline: @unchecked Sendable {
         return true
     }
 
-    /// Synthetic encode tick (~30 Hz) from the retained frame while captures
-    /// are quiet (> 100 ms) and the engine still has pending work (governor
-    /// backlog, post-dissolve repaint, cold start). Passes `dirtyRects: []` so
-    /// unchanged tiles are never re-hashed or re-diffed.
+    /// Synthetic encode tick (~30 Hz idle, 100 Hz during fast LAN post-dissolve
+    /// repaint drain) from the retained frame while captures are quiet and the
+    /// engine still has pending work (governor backlog, post-dissolve repaint,
+    /// cold start). Passes `dirtyRects: []` so unchanged tiles are never
+    /// re-hashed or re-diffed.
     public func drainPendingWhileStatic(engine: HostEngine, nowUS: UInt64) {
+        let fastLAN = engine.isFastStaticRepaintDrainEligible
+        let minCaptureQuietUS: UInt64 = fastLAN ? 20_000 : 100_000
+        let minSyntheticGapUS: UInt64 = fastLAN ? 9_500 : 33_000
         guard engine.state == .running,
-              nowUS &- lastCaptureUS > 100_000,
-              nowUS &- lastSyntheticTickUS > 33_000,
+              nowUS >= lastCaptureUS,
+              nowUS - lastCaptureUS > minCaptureQuietUS,
+              lastSyntheticTickUS == 0 || (nowUS >= lastSyntheticTickUS && nowUS - lastSyntheticTickUS > minSyntheticGapUS),
               engine.hasPendingWork else { return }
+        _ = encodeRetainedFrame(engine: engine, dirtyRects: [], captureTimestampUS: nowUS, nowUS: nowUS)
+    }
+
+    /// Immediately encodes a matching retained frame once handshake completes
+    /// (`batchesSent == 0 && videoRegionsFormed == 0 && keyframesSent == 0`), avoiding
+    /// a `100 ms` `drainPendingWhileStatic` wait when `SCStream` delivered its
+    /// first frame while `HELLO_OK` was still in flight on a static desktop.
+    @discardableResult
+    public func drainRetainedImmediatelyIfReady(engine: HostEngine, nowUS: UInt64) -> Bool {
+        guard engine.state == .running,
+              engine.stats.batchesSent == 0,
+              engine.stats.videoRegionsFormed == 0,
+              engine.stats.keyframesSent == 0 else { return false }
+        let stampUS = lastFramePTSUS > 0 ? lastFramePTSUS : nowUS
+        return encodeRetainedFrame(engine: engine, dirtyRects: nil, captureTimestampUS: stampUS, nowUS: nowUS)
+    }
+
+    @discardableResult
+    private func encodeRetainedFrame(
+        engine: HostEngine,
+        dirtyRects: [DirtyRect]?,
+        captureTimestampUS stampUS: UInt64,
+        nowUS: UInt64
+    ) -> Bool {
         if let sampleBuffer = lastFrame {
             let expected: OSType = engine.colorMode.is10Bit
                 ? kCVPixelFormatType_ARGB2101010LEPacked
@@ -231,33 +264,37 @@ public final class HostFramePipeline: @unchecked Sendable {
             guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer),
                   CVPixelBufferGetPixelFormatType(pixelBuffer) == expected,
                   CVPixelBufferGetWidth(pixelBuffer) == engine.grid.width,
-                  CVPixelBufferGetHeight(pixelBuffer) == engine.grid.height else { return }
+                  CVPixelBufferGetHeight(pixelBuffer) == engine.grid.height else { return false }
             lastSyntheticTickUS = nowUS
             CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
             defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
-            guard let base = CVPixelBufferGetBaseAddress(pixelBuffer) else { return }
+            guard let base = CVPixelBufferGetBaseAddress(pixelBuffer) else { return false }
             let height = CVPixelBufferGetHeight(pixelBuffer)
             let bytesPerRow = CVPixelBufferGetBytesPerRow(pixelBuffer)
             let frame = UnsafeRawBufferPointer(start: base, count: bytesPerRow * height)
-            engine.encodeTick(frame: frame, bytesPerRow: bytesPerRow, dirtyRects: [],
-                              captureTimestampUS: nowUS, nowUS: nowUS)
+            engine.encodeTick(frame: frame, bytesPerRow: bytesPerRow, dirtyRects: dirtyRects,
+                              captureTimestampUS: stampUS, nowUS: nowUS)
             reportTelemetry(engine, nowUS: nowUS)
+            return true
         } else if let raw = lastRawFrame,
                   raw.width == engine.grid.width,
                   raw.height == engine.grid.height {
             lastSyntheticTickUS = nowUS
             raw.bytes.withUnsafeBytes { frame in
-                engine.encodeTick(frame: frame, bytesPerRow: raw.bytesPerRow, dirtyRects: [],
-                                  captureTimestampUS: nowUS, nowUS: nowUS)
+                engine.encodeTick(frame: frame, bytesPerRow: raw.bytesPerRow, dirtyRects: dirtyRects,
+                                  captureTimestampUS: stampUS, nowUS: nowUS)
             }
             reportTelemetry(engine, nowUS: nowUS)
+            return true
         }
+        return false
     }
 
     /// Clears retained static-drain frames (called when capture restarts at new dims).
     public func clearRetainedFrame() {
         lastFrame = nil
         lastRawFrame = nil
+        lastFramePTSUS = 0
     }
 
     /// Clears retained frames and cached dimensions across a display teardown
@@ -266,6 +303,7 @@ public final class HostFramePipeline: @unchecked Sendable {
     public func clearForDisplayTransition() {
         lastFrame = nil
         lastRawFrame = nil
+        lastFramePTSUS = 0
         frameWidth = 0
         frameHeight = 0
     }
@@ -275,6 +313,9 @@ public final class HostFramePipeline: @unchecked Sendable {
         acceptsFrames = false
         lastFrame = nil
         lastRawFrame = nil
+        lastCaptureUS = 0
+        lastFramePTSUS = 0
+        lastSyntheticTickUS = 0
         frameWidth = 0
         frameHeight = 0
     }

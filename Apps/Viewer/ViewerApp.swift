@@ -1200,6 +1200,19 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
                                             heightPoints: Int(pts.height), scale: scale)
             requestedGeometry = (UInt8(mode), Int(pts.width), Int(pts.height), scale)
         }
+        controller.onConfigured = { [weak self, weak controller] grid in
+            MainActor.assumeIsolated {
+                guard let self, self.controller === controller, self.configurePoll != nil else { return }
+                self.configured(grid: grid)
+            }
+        }
+        controller.onFirstPictureAvailable = { [weak self, weak controller] in
+            MainActor.assumeIsolated {
+                guard let self, self.controller === controller, self.picturePoll != nil else { return }
+                self.picturePollFired(sharedWindow: self.picturePollSharedWindow,
+                                      generation: self.picturePollGeneration)
+            }
+        }
         controller.start()
         // Main-runloop timers fire on the main thread; the bodies are
         // main-actor methods (assumeIsolated also checks that at runtime).
@@ -1259,6 +1272,7 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
                 self?.picturePollFired(sharedWindow: sharedWindow, generation: generation)
             }
         }
+        picturePollFired(sharedWindow: sharedWindow, generation: generation)
     }
 
     private func picturePollFired(sharedWindow: Bool, generation: Int) {
