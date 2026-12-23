@@ -41,7 +41,7 @@ use crate::metal::{
     AutoreleasePool, MTLSize, MetalBuffer, MetalComputeEncoder, MetalContext, MetalLibrary,
     MetalPipeline, assemble_msl,
 };
-use crate::rans::FastRansEncoder;
+use crate::rans::{ActiveSym, FastRansEncoder, RansPayloadScratch};
 use crate::screen::{MAX_GLOBAL_MVS, PATCH_CACHE_SIZE, PatchCache};
 use crate::transform::TX_SCALE;
 
@@ -79,6 +79,7 @@ const SB32_SPLIT16: u8 = 3;
 const SB32_SKIP_GOLDEN: u8 = 4;
 const SB32_INTER: u8 = 5;
 const SB32_INTRA: u8 = 6;
+const SB32_UNDECIDED: u8 = 255;
 
 const MB16_SKIP_ZERO: u8 = 0;
 const MB16_INTER: u8 = 1;
@@ -115,6 +116,7 @@ const EF_COMPACT_SYNC: u32 = 1 << 15;
 const EF_HIGH_CHURN_FAST: u32 = 1 << 16;
 const EF_EFFORT_FAST: u32 = 1 << 17;
 const EF_EFFORT_FASTEST: u32 = 1 << 18;
+const EF_LOSSLESS: u32 = 1 << 19;
 
 /// Dynamic rate-control flags matching `GGSC_RATE_FLAG_*` in `glassact_gsc.h`.
 pub const RATE_FLAG_DISABLE_KEY_BOOST: u32 = 1 << 0;
@@ -137,6 +139,7 @@ const CNT_COEFF_CURSOR: usize = 12;
 const CNT_PAL_CURSOR: usize = 13;
 const CNT_SB_GOLDEN: usize = 15;
 const CNT_EXACT_REF_BASE: usize = 16;
+const CNT_SB_NON_EXACT: usize = 22;
 const NUM_COUNTERS: usize = 24;
 
 // Persistent std-only worker pool for parallel CPU SB64 token emission (avoids per-frame pthread spawn/join).
@@ -545,6 +548,7 @@ pub struct MetalEncodeFastInfo {
     pub q_used: u8,
     pub sb_changed: u32,
     pub sb_total: u32,
+    pub sb_non_exact: u32,
     pub timing: MetalEncodeTiming,
 }
 
@@ -782,6 +786,162 @@ pub fn encoder_pipelines_error() -> Option<&'static str> {
     }
 }
 
+/// Number of double-buffered token/header slots for overlapping GPU+tokenization with CPU rANS.
+pub const NUM_RANS_SLOTS: usize = 2;
+
+/// Self-contained prepared token + probability-table slot (`INV-7`: grow-only reusable buffers)
+/// allowing Frame `N`'s CPU rANS payload pass to run concurrently with Frame `N + 1`'s GPU encode.
+pub struct MetalRansSlot {
+    out_bytes: Vec<u8>,
+    flat_syms: Vec<u16>,
+    row_syms: Vec<Vec<u16>>,
+    coarse_row_syms: Vec<Vec<u16>>,
+    tree_rows_used: usize,
+    coarse_rows_used: usize,
+    static_done: bool,
+    sym_mask: usize,
+    active_syms: [ActiveSym; 512],
+}
+
+impl Default for MetalRansSlot {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MetalRansSlot {
+    pub fn new() -> Self {
+        Self {
+            out_bytes: Vec::with_capacity(65_536),
+            flat_syms: Vec::with_capacity(262_144),
+            row_syms: Vec::with_capacity(64),
+            coarse_row_syms: Vec::with_capacity(64),
+            tree_rows_used: 0,
+            coarse_rows_used: 0,
+            static_done: false,
+            sym_mask: 511,
+            active_syms: [ActiveSym::default(); 512],
+        }
+    }
+
+    pub fn ensure_capacity(&mut self, width: usize, height: usize) {
+        if width == 0 || height == 0 {
+            return;
+        }
+        let bw = width.div_ceil(8);
+        let bh = height.div_ceil(8);
+        let sb_cols = bw.div_ceil(4);
+        let sb_rows = bh.div_ceil(4);
+        let sb64_cols = sb_cols.div_ceil(2);
+        let sb64_rows = sb_rows.div_ceil(2);
+        let c_cols = bw.div_ceil(8);
+        let c_rows = bh.div_ceil(8);
+        let out_cap = (width * height).max(65_536);
+        if self.out_bytes.capacity() < out_cap {
+            self.out_bytes.reserve(out_cap - self.out_bytes.len());
+        }
+        let row_sym_cap = (sb64_cols * 256).max(1024);
+        if self.row_syms.len() < sb64_rows {
+            self.row_syms
+                .resize_with(sb64_rows, || Vec::with_capacity(row_sym_cap));
+        }
+        let crow_sym_cap = (c_cols * 96).max(256);
+        if self.coarse_row_syms.len() < c_rows {
+            self.coarse_row_syms
+                .resize_with(c_rows, || Vec::with_capacity(crow_sym_cap));
+        }
+    }
+
+    #[inline]
+    pub fn bytes(&self) -> &[u8] {
+        &self.out_bytes
+    }
+
+    fn finish_with(
+        &mut self,
+        scratch: &mut RansPayloadScratch,
+        mut dispatch: impl FnMut(usize, *const (), fn(*const (), usize)),
+    ) {
+        if self.static_done {
+            return;
+        }
+        let active_512 = &self.active_syms;
+        let sym_mask = self.sym_mask;
+        if self.tree_rows_used == 0 && self.coarse_rows_used == 0 {
+            scratch.encode_strips_parallel_with_active(
+                active_512,
+                sym_mask,
+                &[&self.flat_syms],
+                &mut self.out_bytes,
+                dispatch,
+            );
+        } else {
+            let mut stack_strips: [&[u16]; 516] = [&[]; 516];
+            let mut heap_strips: Vec<&[u16]> = Vec::new();
+            let n_strips = usize::from(!self.flat_syms.is_empty())
+                + self.coarse_rows_used
+                + self.tree_rows_used;
+            let strips_out: &mut [&[u16]] = if n_strips <= 516 {
+                &mut stack_strips[..n_strips]
+            } else {
+                heap_strips.resize(n_strips, &[]);
+                &mut heap_strips
+            };
+            let mut sp = 0usize;
+            if !self.flat_syms.is_empty() {
+                strips_out[sp] = &self.flat_syms;
+                sp += 1;
+            }
+            for s in &self.coarse_row_syms[..self.coarse_rows_used] {
+                strips_out[sp] = s;
+                sp += 1;
+            }
+            for s in &self.row_syms[..self.tree_rows_used] {
+                strips_out[sp] = s;
+                sp += 1;
+            }
+            debug_assert_eq!(sp, n_strips);
+            scratch.encode_strips_parallel_with_active(
+                active_512,
+                sym_mask,
+                strips_out,
+                &mut self.out_bytes,
+                &mut dispatch,
+            );
+        }
+        self.static_done = true;
+    }
+}
+
+/// Dedicated serial-queue rANS payload worker backend (`INV-7`: zero steady-state allocs) so
+/// `finish_slot` runs concurrently with `MetalEncoderSession`'s GPU & strip-tokenization pool.
+pub struct MetalRansBackend {
+    scratch: RansPayloadScratch,
+    pool: StripWorkerPool,
+}
+
+impl Default for MetalRansBackend {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MetalRansBackend {
+    pub fn new() -> Self {
+        Self {
+            scratch: RansPayloadScratch::new(),
+            pool: StripWorkerPool::new(),
+        }
+    }
+
+    pub fn finish_slot(&mut self, slot: &mut MetalRansSlot) -> f64 {
+        let t0 = Instant::now();
+        let pool = &mut self.pool;
+        slot.finish_with(&mut self.scratch, |n, ctx, f| pool.dispatch(n, ctx, f));
+        t0.elapsed().as_secs_f64()
+    }
+}
+
 /// Stateful Metal GPU `GSC4` encoder session.
 pub struct MetalEncoderSession {
     pub config: EncoderConfig,
@@ -806,6 +966,9 @@ pub struct MetalEncoderSession {
     last_recon_buf_idx: usize,
     last_sb_changed_count: usize,
     arm_refine_pass: bool,
+    lossless_max_wake_sbs: u32,
+    lossless_wake_cursor: usize,
+    last_sb_non_exact: u32,
     frame_index: usize,
 
     // Persistent unified-memory GPU buffers (zero steady-state allocs)
@@ -856,12 +1019,10 @@ pub struct MetalEncoderSession {
     tile_scores_buf: MetalBuffer,
 
     // Reusable CPU scratch (`INV-7`: zero per-frame heap allocations)
-    out_bytes: Vec<u8>,
-    flat_syms: Vec<u16>,
+    sync_slot: MetalRansSlot,
+    sync_rans_scratch: RansPayloadScratch,
     flat_counts: [u64; TOTAL_FLAT_SYMS],
-    row_syms: Vec<Vec<u16>>,
     row_inserts: Vec<Vec<(usize, usize)>>,
-    coarse_row_syms: Vec<Vec<u16>>,
     cache_inserts: Vec<(usize, usize)>,
     coarse_keep_bits: Vec<u64>,
     gmv_per_ref: [Vec<((i16, i16), u32)>; NUM_REFS],
@@ -960,13 +1121,14 @@ impl MetalEncoderSession {
             last_recon_buf_idx: 0,
             last_sb_changed_count: 0,
             arm_refine_pass: false,
+            lossless_max_wake_sbs: 0,
+            lossless_wake_cursor: 0,
+            last_sb_non_exact: 0,
             frame_index: 0,
-            out_bytes: Vec::with_capacity(65_536),
-            flat_syms: Vec::with_capacity(262_144),
+            sync_slot: MetalRansSlot::new(),
+            sync_rans_scratch: RansPayloadScratch::new(),
             flat_counts: [0u64; TOTAL_FLAT_SYMS],
-            row_syms: Vec::with_capacity(64),
             row_inserts: Vec::with_capacity(64),
-            coarse_row_syms: Vec::with_capacity(64),
             cache_inserts: Vec::with_capacity(16_384),
             coarse_keep_bits: Vec::new(),
             gmv_per_ref: std::array::from_fn(|_| Vec::with_capacity(128)),
@@ -1019,6 +1181,9 @@ impl MetalEncoderSession {
         self.last_recon_buf_idx = 0;
         self.last_sb_changed_count = 0;
         self.arm_refine_pass = false;
+        self.lossless_max_wake_sbs = 0;
+        self.lossless_wake_cursor = 0;
+        self.last_sb_non_exact = 0;
         self.frame_index = 0;
     }
 
@@ -1033,6 +1198,13 @@ impl MetalEncoderSession {
     #[inline]
     pub fn set_refine_next_inter(&mut self, enable: bool) {
         self.arm_refine_pass = enable;
+    }
+
+    /// Sets the maximum number of non-exact `32x32` superblocks (`0` = wake all) to wake per
+    /// lossless (`q == 1`) inter frame during progressive in-stream settle (`INV-7`).
+    #[inline]
+    pub fn set_lossless_wake_budget(&mut self, max_wake_sbs: u32) {
+        self.lossless_max_wake_sbs = max_wake_sbs;
     }
 
     /// Updates per-frame constrained-link rate-control flags (`RATE_FLAG_*`) without reallocating (`INV-7`).
@@ -1116,17 +1288,26 @@ impl MetalEncoderSession {
             _pad1: u32,
         }
 
-        let dst_bgra = self.bgra_in.as_mut_slice::<u8>(w * h * 4);
-        if src_row_bytes == row_bytes {
-            dst_bgra.copy_from_slice(&src_bgra[..w * h * 4]);
+        let bgra_wrap = if src_row_bytes == row_bytes {
+            unsafe { self.ctx.wrap_bytes_no_copy(&src_bgra[..w * h * 4]) }
         } else {
-            for r in 0..h {
-                let s_off = r * src_row_bytes;
-                let d_off = r * row_bytes;
-                dst_bgra[d_off..d_off + row_bytes]
-                    .copy_from_slice(&src_bgra[s_off..s_off + row_bytes]);
+            None
+        };
+        if bgra_wrap.is_none() {
+            self.ctx.ensure_buffer(&mut self.bgra_in, w * h * 4)?;
+            let dst_bgra = self.bgra_in.as_mut_slice::<u8>(w * h * 4);
+            if src_row_bytes == row_bytes {
+                dst_bgra.copy_from_slice(&src_bgra[..w * h * 4]);
+            } else {
+                for r in 0..h {
+                    let s_off = r * src_row_bytes;
+                    let d_off = r * row_bytes;
+                    dst_bgra[d_off..d_off + row_bytes]
+                        .copy_from_slice(&src_bgra[s_off..s_off + row_bytes]);
+                }
             }
         }
+        let score_bgra_buf = bgra_wrap.as_ref().unwrap_or(&self.bgra_in);
 
         let u = TileScoreUniforms {
             width: w as u32,
@@ -1144,7 +1325,7 @@ impl MetalEncoderSession {
             let cb = self.ctx.command_buffer(&pool)?;
             let enc = cb.compute_encoder()?;
             enc.set_pipeline(&self.psos.pso_score_tiles_64);
-            enc.set_buffer(0, &self.bgra_in, 0);
+            enc.set_buffer(0, score_bgra_buf, 0);
             enc.set_buffer(1, &self.recon_dpb, 0);
             enc.set_buffer(2, &self.tile_scores_buf, 0);
             enc.set_bytes(3, &u);
@@ -1177,12 +1358,12 @@ impl MetalEncoderSession {
         let c_rows = bh.div_ceil(8);
         let total_ct = c_cols * c_rows;
 
-        // Generous grow-only pools so even q=1 keyframes with multiple R-D probes never overflow
-        let coeff_pool_cap = (plane_stride * 8).max(1_048_576);
-        let pal_pool_cap = (nblocks / 2).max(16_384);
+        // Generous grow-only pools so even q=1 keyframes or 100%-palette UI panels never overflow
+        let coeff_pool_cap = (nblocks * 64 * 8).max(plane_stride * 8).max(1_048_576);
+        let pal_pool_cap = nblocks.max(16_384);
 
-        self.ctx
-            .ensure_buffer(&mut self.bgra_in, width * height * 4)?;
+        // Keep `self.bgra_in` lazy (4 KiB stub unless an unaligned/non-external BGRA slice is
+        // passed), saving 35-59 MB when callers use pre-wired `GGSCExternalBuffer` ring slots!
         self.ctx
             .ensure_buffer(&mut self.recon_dpb, DPB_POOL_FRAMES * frame_stride * 2)?;
         self.ctx
@@ -1256,23 +1437,10 @@ impl MetalEncoderSession {
             &mut self.tile_scores_buf,
             (sb64_cols * sb64_rows).max(16) * size_of::<u16>(),
         )?;
-        let out_cap = (width * height).max(65_536);
-        if self.out_bytes.capacity() < out_cap {
-            self.out_bytes.reserve(out_cap - self.out_bytes.len());
-        }
-        let row_sym_cap = (sb64_cols * 256).max(1024);
-        if self.row_syms.len() < sb64_rows {
-            self.row_syms
-                .resize_with(sb64_rows, || Vec::with_capacity(row_sym_cap));
-        }
+        self.sync_slot.ensure_capacity(width, height);
         if self.row_inserts.len() < sb64_rows {
             self.row_inserts
                 .resize_with(sb64_rows, || Vec::with_capacity(64));
-        }
-        let crow_sym_cap = (c_cols * 96).max(256);
-        if self.coarse_row_syms.len() < c_rows {
-            self.coarse_row_syms
-                .resize_with(c_rows, || Vec::with_capacity(crow_sym_cap));
         }
         let ct_words = total_ct.div_ceil(64);
         if self.coarse_keep_bits.capacity() < ct_words {
@@ -1289,6 +1457,8 @@ impl MetalEncoderSession {
         self.slot_buf_idx = [None; NUM_REFS];
         self.ref_hash_dirty = [true; DPB_POOL_FRAMES];
         self.arm_refine_pass = false;
+        self.lossless_wake_cursor = 0;
+        self.last_sb_non_exact = 0;
         Ok(())
     }
 
@@ -1355,6 +1525,26 @@ impl MetalEncoderSession {
         f
     }
 
+    /// Wrap a caller-owned page-aligned, page-multiple `BGRA8` allocation (such as `GSCRegionEncoder`'s
+    /// 3-slot input ring) in a persistent zero-copy `MetalBuffer` (`newBufferWithBytesNoCopy:`).
+    ///
+    /// # Safety
+    /// The caller must keep `[ptr, ptr + byte_len)` alive, unmoved, and immutable while any GPU
+    /// command buffer referencing the returned `MetalBuffer` is in flight.
+    pub unsafe fn wrap_external_bgra(&self, ptr: *mut u8, byte_len: usize) -> Option<MetalBuffer> {
+        if ptr.is_null() || byte_len == 0 {
+            return None;
+        }
+        let slice = unsafe { std::slice::from_raw_parts(ptr as *const u8, byte_len) };
+        unsafe { self.ctx.wrap_bytes_no_copy(slice) }
+    }
+
+    #[inline]
+    #[cfg(test)]
+    pub(crate) fn bgra_in_len(&self) -> usize {
+        self.bgra_in.len_bytes()
+    }
+
     /// Encode an 8-bit `BGRA8` frame on the Metal GPU into a legal `GSC4` bitstream.
     pub fn encode_bgra(
         &mut self,
@@ -1368,7 +1558,7 @@ impl MetalEncoderSession {
         let (info, breakdown) =
             self.encode_bgra_strided_impl(bgra, row_bytes, width, height, force_key, true)?;
         Ok(MetalEncodeResult {
-            bytes: self.out_bytes.clone(),
+            bytes: self.sync_slot.out_bytes.clone(),
             breakdown,
             timing: info.timing,
         })
@@ -1386,7 +1576,98 @@ impl MetalEncoderSession {
     ) -> Result<(&[u8], MetalEncodeFastInfo), String> {
         let (info, _bd) =
             self.encode_bgra_strided_impl(bgra, src_row_bytes, width, height, force_key, false)?;
-        Ok((&self.out_bytes, info))
+        Ok((&self.sync_slot.out_bytes, info))
+    }
+
+    /// Stage 1 of 2-slot GPU/rANS overlap using a pre-wired persistent `MetalBuffer`: runs GPU
+    /// CB1 (+ CB2) WITHOUT locking `slot_lock`, then locks `slot_lock` only during `< 0.4 ms` CPU
+    /// strip tokenization + probability-table header emission, and updates `PatchCache` + DPB.
+    pub fn prepare_external_buffer_into_slot(
+        &mut self,
+        ext_buf: &MetalBuffer,
+        src_row_bytes: usize,
+        width: usize,
+        height: usize,
+        force_key: bool,
+        slot_lock: &Mutex<MetalRansSlot>,
+    ) -> Result<MetalEncodeFastInfo, String> {
+        if width == 0 || height == 0 || width > 16384 || height > 16384 {
+            return Err("invalid frame dimensions".to_string());
+        }
+        let row_min = width.checked_mul(4).ok_or("bgra row byte width overflow")?;
+        if src_row_bytes < row_min || src_row_bytes > u32::MAX as usize {
+            return Err("invalid src_row_bytes".to_string());
+        }
+        let min_bytes = (height - 1)
+            .checked_mul(src_row_bytes)
+            .and_then(|v| v.checked_add(row_min))
+            .ok_or("bgra buffer size overflow")?;
+        if ext_buf.len_bytes() < min_bytes {
+            return Err("external bgra MetalBuffer too small".to_string());
+        }
+        let t_total = Instant::now();
+        self.ensure_frame_buffers(width, height)?;
+        let (info, _bd) = self.encode_prepared_into(
+            width,
+            height,
+            src_row_bytes,
+            force_key,
+            true,
+            Some(ext_buf),
+            0.0,
+            t_total,
+            false,
+            Some(slot_lock),
+        )?;
+        Ok(info)
+    }
+
+    /// Stage 1 fallback for non-external strided `BGRA8` slices (e.g. overflow frames).
+    pub fn prepare_bgra_strided_into_slot(
+        &mut self,
+        bgra: &[u8],
+        src_row_bytes: usize,
+        width: usize,
+        height: usize,
+        force_key: bool,
+        slot_lock: &Mutex<MetalRansSlot>,
+    ) -> Result<MetalEncodeFastInfo, String> {
+        if width == 0 || height == 0 || width > 16384 || height > 16384 {
+            return Err("invalid frame dimensions".to_string());
+        }
+        let row_min = width.checked_mul(4).ok_or("bgra row byte width overflow")?;
+        if src_row_bytes < row_min || src_row_bytes > u32::MAX as usize {
+            return Err("invalid src_row_bytes".to_string());
+        }
+        let min_bytes = (height - 1)
+            .checked_mul(src_row_bytes)
+            .and_then(|v| v.checked_add(row_min))
+            .ok_or("bgra buffer size overflow")?;
+        if bgra.len() < min_bytes {
+            return Err("bgra input buffer too small".to_string());
+        }
+        let t_total = Instant::now();
+        self.ensure_frame_buffers(width, height)?;
+        let t_up = Instant::now();
+        let bgra_wrap = unsafe { self.ctx.wrap_bytes_no_copy(bgra) };
+        if bgra_wrap.is_none() {
+            self.ctx.ensure_buffer(&mut self.bgra_in, min_bytes)?;
+            self.bgra_in.as_bytes_mut()[..min_bytes].copy_from_slice(&bgra[..min_bytes]);
+        }
+        let upload_s = t_up.elapsed().as_secs_f64();
+        let (info, _bd) = self.encode_prepared_into(
+            width,
+            height,
+            src_row_bytes,
+            force_key,
+            true,
+            bgra_wrap.as_ref(),
+            upload_s,
+            t_total,
+            false,
+            Some(slot_lock),
+        )?;
+        Ok(info)
     }
 
     fn encode_bgra_strided_impl(
@@ -1434,6 +1715,7 @@ impl MetalEncoderSession {
             upload_s,
             t_total,
             compute_breakdown,
+            None,
         )
     }
 
@@ -1462,9 +1744,10 @@ impl MetalEncoderSession {
             upload_s,
             t_total,
             true,
+            None,
         )?;
         Ok(MetalEncodeResult {
-            bytes: self.out_bytes.clone(),
+            bytes: self.sync_slot.out_bytes.clone(),
             breakdown,
             timing: info.timing,
         })
@@ -1482,6 +1765,7 @@ impl MetalEncoderSession {
         upload_s: f64,
         t_total: Instant,
         compute_breakdown: bool,
+        async_slot: Option<&Mutex<MetalRansSlot>>,
     ) -> Result<(MetalEncodeFastInfo, FrameModeBreakdown), String> {
         let is_key = force_key || self.slot_buf_idx[0].is_none();
         if is_key {
@@ -1498,6 +1782,7 @@ impl MetalEncoderSession {
             self.last_stream_slot = 1;
             self.last_sb_changed_count = 0;
             self.arm_refine_pass = false;
+            self.lossless_wake_cursor = 0;
         }
 
         let bw = width.div_ceil(8);
@@ -1511,8 +1796,11 @@ impl MetalEncoderSession {
         let c_cols = bw.div_ceil(8);
         let c_rows = bh.div_ceil(8);
 
+        let lossless = self.config.q <= 1;
         let base_qstep = self.config.qstep();
-        let mut qstep = if is_key && self.config.enable_key_boost && self.config.effort == 0 {
+        let mut qstep = if lossless {
+            4
+        } else if is_key && self.config.enable_key_boost && self.config.effort == 0 {
             if base_qstep <= 30 {
                 ((base_qstep * 4 + 2) / 5).max(4)
             } else if base_qstep <= 60 {
@@ -1523,7 +1811,11 @@ impl MetalEncoderSession {
         } else {
             base_qstep
         };
-        let mut chroma_qstep = EncoderConfig::chroma_qstep_for(qstep);
+        let mut chroma_qstep = if lossless {
+            4
+        } else {
+            EncoderConfig::chroma_qstep_for(qstep)
+        };
         let mut lambda = EncoderConfig::lambda_for(qstep) as f32;
         let mut q_px = qstep as f32 / TX_SCALE as f32;
         let poor_thresh = (total_sbs / 36).clamp(16, 320);
@@ -1549,9 +1841,9 @@ impl MetalEncoderSession {
         let sparse_cap = (total_sbs / 6).max(256);
         let prev0_exclusive = !is_key && !self.slot_buf_idx[1..NUM_REFS].contains(&Some(prev0_idx));
         let skip_unchanged_bgr =
-            prev0_exclusive && from_bgra && self.last_sb_changed_count <= sparse_cap;
+            !lossless && prev0_exclusive && from_bgra && self.last_sb_changed_count <= sparse_cap;
         let bgra_buf = bgra_override.unwrap_or(&self.bgra_in);
-        let golden_opt = if self.config.enable_golden {
+        let golden_opt = if self.config.enable_golden && !lossless {
             self.slot_buf_idx[GOLDEN_REF]
         } else {
             None
@@ -1633,11 +1925,20 @@ impl MetalEncoderSession {
             gmv_hash_step,
             b8_vote_step,
             num_gmvs: 0,
-            enable_flags: self.enable_flags()
-                | self.chroma_clamp_flags(qstep, false)
+            enable_flags: (self.enable_flags()
+                | if lossless {
+                    EF_LOSSLESS | EF_TX_SKIP | if !is_key { EF_REFINE_PASS } else { 0 }
+                } else {
+                    self.chroma_clamp_flags(qstep, false)
+                }
                 | if from_bgra { EF_FROM_BGRA } else { 0 }
                 | if skip_unchanged_bgr {
                     EF_SKIP_UNCHANGED_BGR
+                } else {
+                    0
+                })
+                & !if lossless {
+                    EF_SUB420_ONLY | EF_CHROMA_LF_ONLY | EF_COMPACT_SYNC | EF_HIGH_CHURN_FAST
                 } else {
                     0
                 },
@@ -1680,12 +1981,13 @@ impl MetalEncoderSession {
             // =========================================================================
             // KEY FRAME: ENTIRE ENCODE IN ONE SINGLE MTLCommandBuffer!
             // =========================================================================
-            let skip_key_ibc = self.config.compact_sync || self.config.effort >= 1 || qstep >= 550;
+            let skip_key_ibc =
+                (!lossless && self.config.compact_sync) || self.config.effort >= 1 || qstep >= 550;
             let run_key_ibc = self.config.enable_ibc && !skip_key_ibc;
             if skip_key_ibc {
                 uniforms.enable_flags &= !EF_IBC;
             }
-            if self.config.compact_sync {
+            if self.config.compact_sync && !lossless {
                 uniforms.enable_flags |= EF_COMPACT_SYNC;
             }
             let t_gw = Instant::now();
@@ -1804,20 +2106,21 @@ impl MetalEncoderSession {
             sb_changed_count = cnts[CNT_SB_CHANGED] as usize;
             sb_golden_count = 0;
             has_coarse = cnts[CNT_HAS_COARSE] != 0;
-            assert!(
-                cnts[CNT_COEFF_CURSOR] as usize <= self.coeff_pool_cap,
-                "GPU coeff_pool overflow: {} > {}",
-                cnts[CNT_COEFF_CURSOR],
-                self.coeff_pool_cap
-            );
-            assert!(
-                cnts[CNT_PAL_CURSOR] as usize <= self.pal_pool_cap,
-                "GPU pal_pool overflow: {} > {}",
-                cnts[CNT_PAL_CURSOR],
-                self.pal_pool_cap
-            );
+            if cnts[CNT_COEFF_CURSOR] as usize > self.coeff_pool_cap {
+                return Err(format!(
+                    "GPU coeff_pool overflow: {} > {}",
+                    cnts[CNT_COEFF_CURSOR], self.coeff_pool_cap
+                ));
+            }
+            if cnts[CNT_PAL_CURSOR] as usize > self.pal_pool_cap {
+                return Err(format!(
+                    "GPU pal_pool overflow: {} > {}",
+                    cnts[CNT_PAL_CURSOR], self.pal_pool_cap
+                ));
+            }
             self.last_recon_buf_idx = cur_buf_idx;
             self.arm_refine_pass = false;
+            self.last_sb_non_exact = if lossless { 0 } else { total_sbs as u32 };
         } else {
             // =========================================================================
             // INTER FRAME: CB 1 (Ingest + Diff + RefHash + GMV) -> optional CB 2!
@@ -1948,7 +2251,70 @@ impl MetalEncoderSession {
             // `SB32_SKIP_ZERO` superblocks whose `prev0_recon` carries high-Q motion distortion.
             let do_refine = std::mem::take(&mut self.arm_refine_pass);
             let settle_sb_cap = (total_sbs / 24).max(4);
-            if do_refine && cb1_sb_changed <= settle_sb_cap {
+            if lossless {
+                // Bit-exact progressive in-stream `q = 1` settle wakeup: inspect all `SB32_SKIP_ZERO`
+                // superblocks against `prev0_recon` on the GPU, then deterministically wake up to
+                // `lossless_max_wake_sbs` (`0` = wake all) non-exact superblocks from `lossless_wake_cursor`.
+                let t_gw_ref = Instant::now();
+                {
+                    let pool = AutoreleasePool::new();
+                    let cb = self.ctx.command_buffer(&pool)?;
+                    let enc = cb.compute_encoder()?;
+                    enc.set_pipeline(&self.psos.pso_wake_refine);
+                    enc.set_buffer(0, &self.src_bgr_dpb, 0);
+                    enc.set_buffer(1, &self.cur_ycc, 0);
+                    enc.set_buffer(2, &self.recon_dpb, 0);
+                    enc.set_buffer(3, &self.sb32_dec, 0);
+                    enc.set_buffer(4, &self.wl_sb32_changed, 0);
+                    enc.set_buffer(5, &self.counters_buf, 0);
+                    enc.set_bytes(6, &uniforms);
+                    enc.dispatch_threadgroups(
+                        MTLSize::new(total_sbs, 1, 1),
+                        MTLSize::new(128, 1, 1),
+                    );
+                    enc.end();
+                    gpu_exec_s += cb.commit_and_wait()?;
+                }
+                gpu_wall_s += t_gw_ref.elapsed().as_secs_f64();
+                let non_exact =
+                    self.counters_buf.as_slice::<u32>(NUM_COUNTERS)[CNT_SB_NON_EXACT] as usize;
+                let mut woken = 0usize;
+                if non_exact > 0 && total_sbs > 0 {
+                    let wake_budget = if self.lossless_max_wake_sbs == 0 {
+                        non_exact
+                    } else {
+                        (self.lossless_max_wake_sbs as usize)
+                            .saturating_sub(cb1_sb_changed)
+                            .min(non_exact)
+                    };
+                    let start = self.lossless_wake_cursor % total_sbs;
+                    let decs = self.sb32_dec.as_mut_slice::<GpuSb32Dec>(total_sbs);
+                    let wl = self.wl_sb32_changed.as_mut_slice::<u32>(total_sbs);
+                    let mut last_woken = start;
+                    for step in 0..total_sbs {
+                        let idx = (start + step) % total_sbs;
+                        if decs[idx].flags == 2 {
+                            if woken < wake_budget {
+                                decs[idx].kind = SB32_UNDECIDED;
+                                decs[idx].flags = 1;
+                                decs[idx].solid_sse = 1e30;
+                                wl[sb_changed_count] = idx as u32;
+                                sb_changed_count += 1;
+                                woken += 1;
+                                last_woken = idx;
+                            } else {
+                                decs[idx].flags = 0;
+                            }
+                        }
+                    }
+                    if woken > 0 {
+                        self.lossless_wake_cursor = (last_woken + 1) % total_sbs;
+                        self.counters_buf.as_mut_slice::<u32>(NUM_COUNTERS)[CNT_SB_CHANGED] =
+                            sb_changed_count as u32;
+                    }
+                }
+                self.last_sb_non_exact = (non_exact - woken) as u32;
+            } else if do_refine && cb1_sb_changed <= settle_sb_cap {
                 qstep = qstep.max(8);
                 chroma_qstep = EncoderConfig::chroma_qstep_for(qstep);
                 lambda = EncoderConfig::lambda_for(qstep) as f32;
@@ -1985,6 +2351,12 @@ impl MetalEncoderSession {
                 gpu_wall_s += t_gw_ref.elapsed().as_secs_f64();
                 let cnts_ref = self.counters_buf.as_slice::<u32>(NUM_COUNTERS);
                 sb_changed_count = cnts_ref[CNT_SB_CHANGED] as usize;
+            }
+            if !lossless && sb_changed_count > 0 {
+                self.last_sb_non_exact = self
+                    .last_sb_non_exact
+                    .max(sb_changed_count as u32)
+                    .min(total_sbs as u32);
             }
 
             if sb_changed_count == 0 {
@@ -2219,18 +2591,18 @@ impl MetalEncoderSession {
                 for (r, slot) in exact_ref_hits.iter_mut().enumerate() {
                     *slot = cnts2[CNT_EXACT_REF_BASE + r] as usize;
                 }
-                assert!(
-                    cnts2[CNT_COEFF_CURSOR] as usize <= self.coeff_pool_cap,
-                    "GPU coeff_pool overflow: {} > {}",
-                    cnts2[CNT_COEFF_CURSOR],
-                    self.coeff_pool_cap
-                );
-                assert!(
-                    cnts2[CNT_PAL_CURSOR] as usize <= self.pal_pool_cap,
-                    "GPU pal_pool overflow: {} > {}",
-                    cnts2[CNT_PAL_CURSOR],
-                    self.pal_pool_cap
-                );
+                if cnts2[CNT_COEFF_CURSOR] as usize > self.coeff_pool_cap {
+                    return Err(format!(
+                        "GPU coeff_pool overflow: {} > {}",
+                        cnts2[CNT_COEFF_CURSOR], self.coeff_pool_cap
+                    ));
+                }
+                if cnts2[CNT_PAL_CURSOR] as usize > self.pal_pool_cap {
+                    return Err(format!(
+                        "GPU pal_pool overflow: {} > {}",
+                        cnts2[CNT_PAL_CURSOR], self.pal_pool_cap
+                    ));
+                }
                 self.last_recon_buf_idx = if sparse_in_place {
                     prev0_idx
                 } else {
@@ -2243,24 +2615,61 @@ impl MetalEncoderSession {
         // CPU SERIALIZATION (zero-alloc FastRansEncoder) + PatchCache + DPB refresh
         // =========================================================================
         let t_ser = Instant::now();
-        let refresh_mask =
+        let mut refresh_mask =
             self.compute_refresh_mask(is_key, sb_changed_count, total_sbs, &exact_ref_hits);
+        if !is_key
+            && lossless
+            && self.last_sb_non_exact == 0
+            && sb_changed_count > 0
+            && self.config.enable_golden
+        {
+            refresh_mask |= 1u8 << GOLDEN_REF;
+        }
         let global_mvs = &global_mvs_buf[..global_mvs_len];
 
-        let breakdown = self.serialize_frame_from_gpu_into(
-            width,
-            height,
-            is_key,
-            has_coarse,
-            filter_mode,
-            sb_changed_count,
-            sb_golden_count,
-            refresh_mask,
-            qstep,
-            chroma_qstep,
-            global_mvs,
-            compute_breakdown,
-        );
+        let breakdown = if let Some(slot_lock) = async_slot {
+            let mut slot = slot_lock
+                .lock()
+                .map_err(|_| "poisoned MetalRansSlot mutex".to_string())?;
+            self.tokenize_frame_from_gpu_into_slot(
+                &mut slot,
+                width,
+                height,
+                is_key,
+                has_coarse,
+                filter_mode,
+                sb_changed_count,
+                sb_golden_count,
+                refresh_mask,
+                qstep,
+                chroma_qstep,
+                global_mvs,
+                compute_breakdown,
+            )
+        } else {
+            let mut sync_slot = std::mem::take(&mut self.sync_slot);
+            let bd = self.tokenize_frame_from_gpu_into_slot(
+                &mut sync_slot,
+                width,
+                height,
+                is_key,
+                has_coarse,
+                filter_mode,
+                sb_changed_count,
+                sb_golden_count,
+                refresh_mask,
+                qstep,
+                chroma_qstep,
+                global_mvs,
+                compute_breakdown,
+            );
+            let pool = &mut self.strip_pool;
+            sync_slot.finish_with(&mut self.sync_rans_scratch, |n, ctx, f| {
+                pool.dispatch(n, ctx, f)
+            });
+            self.sync_slot = sync_slot;
+            bd
+        };
         let cpu_serialize_s = t_ser.elapsed().as_secs_f64();
 
         // Deterministic end-of-frame PatchCache update (exact mirror of DecoderSession!)
@@ -2327,6 +2736,7 @@ impl MetalEncoderSession {
             q_used: self.config.q,
             sb_changed: sb_changed_count as u32,
             sb_total: total_sbs as u32,
+            sb_non_exact: self.last_sb_non_exact,
             timing: MetalEncodeTiming {
                 upload_s,
                 gpu_wall_s,
@@ -2963,8 +3373,9 @@ impl MetalEncoderSession {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn serialize_frame_from_gpu_into(
+    fn tokenize_frame_from_gpu_into_slot(
         &mut self,
+        slot: &mut MetalRansSlot,
         width: usize,
         height: usize,
         is_key: bool,
@@ -2992,13 +3403,16 @@ impl MetalEncoderSession {
         let total_ct = c_cols * c_rows;
 
         let cnts_slice = self.counters_buf.as_slice::<u32>(NUM_COUNTERS);
-        let coeff_cursor = cnts_slice[CNT_COEFF_CURSOR] as usize;
+        let coeff_cursor = (cnts_slice[CNT_COEFF_CURSOR] as usize).min(self.coeff_pool_cap);
         let key_ibc_count = cnts_slice[CNT_WL_B8_IBC] as usize;
         let ibc_elig_count = cnts_slice[CNT_WL_B8_IBC_ELIG] as usize;
-        self.flat_syms.clear();
+        slot.flat_syms.clear();
         self.flat_counts.fill(0);
         self.cache_inserts.clear();
-        self.out_bytes.clear();
+        slot.out_bytes.clear();
+        slot.tree_rows_used = 0;
+        slot.coarse_rows_used = 0;
+        slot.static_done = false;
 
         let mut breakdown = FrameModeBreakdown {
             global_mvs: if compute_breakdown {
@@ -3014,25 +3428,26 @@ impl MetalEncoderSession {
         if !is_key && !has_coarse && sb_changed_count == 0 && sb_golden_count == 0 {
             let n_sb64 = sb64_cols * sb64_rows;
             let sym_id = CTX_FLAT_OFF[CTX_SB64_MODE];
-            self.flat_syms.resize(n_sb64, sym_id);
+            slot.flat_syms.resize(n_sb64, sym_id);
             self.flat_counts[sym_id as usize] = n_sb64 as u64;
             breakdown.sb32_skip = total_sbs;
-            self.out_bytes.extend_from_slice(MAGIC);
-            self.out_bytes
+            slot.out_bytes.extend_from_slice(MAGIC);
+            slot.out_bytes
                 .extend_from_slice(&(width as u16).to_le_bytes());
-            self.out_bytes
+            slot.out_bytes
                 .extend_from_slice(&(height as u16).to_le_bytes());
             let flags = (FilterMode::None as u8) << 1;
-            self.out_bytes.push(flags);
-            self.out_bytes.push(refresh_mask);
-            self.out_bytes
+            slot.out_bytes.push(flags);
+            slot.out_bytes.push(refresh_mask);
+            slot.out_bytes
                 .extend_from_slice(&(qstep as u16).to_le_bytes());
-            self.out_bytes
+            slot.out_bytes
                 .extend_from_slice(&(chroma_qstep as u16).to_le_bytes());
-            self.out_bytes.push(0u8); // global_mvs
-            self.out_bytes.push(0u8); // ibc_palette
+            slot.out_bytes.push(0u8); // global_mvs
+            slot.out_bytes.push(0u8); // ibc_palette
             self.rans_enc
-                .encode_flat_into(&self.flat_syms, &self.flat_counts, &mut self.out_bytes);
+                .encode_flat_into(&slot.flat_syms, &self.flat_counts, &mut slot.out_bytes);
+            slot.static_done = true;
             return breakdown;
         }
 
@@ -3110,13 +3525,13 @@ impl MetalEncoderSession {
         let has_globals = !global_mvs.is_empty();
         let par_tree = (has_coarse || coeff_cursor >= 32_768) && sb64_rows >= 4;
         if par_tree {
-            if self.row_syms.len() < sb64_rows {
-                self.row_syms.resize_with(sb64_rows, Vec::new);
+            if slot.row_syms.len() < sb64_rows {
+                slot.row_syms.resize_with(sb64_rows, Vec::new);
             }
             if self.row_inserts.len() < sb64_rows {
                 self.row_inserts.resize_with(sb64_rows, Vec::new);
             }
-            for s in &mut self.row_syms[..sb64_rows] {
+            for s in &mut slot.row_syms[..sb64_rows] {
                 s.clear();
             }
             for ins in &mut self.row_inserts[..sb64_rows] {
@@ -3253,7 +3668,7 @@ impl MetalEncoderSession {
                 coeffs,
                 pals,
                 ibc_palette,
-                row_syms_ptr: self.row_syms.as_mut_ptr(),
+                row_syms_ptr: slot.row_syms.as_mut_ptr(),
                 row_ins_ptr: self.row_inserts.as_mut_ptr(),
                 strip_counts_ptr: strip_counts.as_mut_ptr(),
                 strip_bds_ptr: strip_bds.as_mut_ptr(),
@@ -3293,12 +3708,12 @@ impl MetalEncoderSession {
                 }
             }
         } else if has_coarse {
-            if self.row_syms.is_empty() {
-                self.row_syms.push(Vec::new());
+            if slot.row_syms.is_empty() {
+                slot.row_syms.push(Vec::new());
             }
-            self.row_syms[0].clear();
+            slot.row_syms[0].clear();
             let mut em = FlatEmitter {
-                syms: &mut self.row_syms[0],
+                syms: &mut slot.row_syms[0],
                 counts: &mut self.flat_counts,
             };
             emit_sb64_row_range(
@@ -3326,7 +3741,7 @@ impl MetalEncoderSession {
             );
         } else {
             let mut em = FlatEmitter {
-                syms: &mut self.flat_syms,
+                syms: &mut slot.flat_syms,
                 counts: &mut self.flat_counts,
             };
             emit_sb64_row_range(
@@ -3360,10 +3775,10 @@ impl MetalEncoderSession {
             is_key || (has_coarse && self.coarse_keep_bits.iter().any(|&w| w != 0));
         let par_coarse = eff_has_coarse && c_rows >= 8;
         if par_coarse {
-            if self.coarse_row_syms.len() < c_rows {
-                self.coarse_row_syms.resize_with(c_rows, Vec::new);
+            if slot.coarse_row_syms.len() < c_rows {
+                slot.coarse_row_syms.resize_with(c_rows, Vec::new);
             }
-            for s in &mut self.coarse_row_syms[..c_rows] {
+            for s in &mut slot.coarse_row_syms[..c_rows] {
                 s.clear();
             }
             let n_cthreads = self.strip_pool.max_threads().min(c_rows);
@@ -3437,7 +3852,7 @@ impl MetalEncoderSession {
                 coarse_decs,
                 coarse_keep_bits: &self.coarse_keep_bits,
                 coeffs,
-                coarse_syms_ptr: self.coarse_row_syms.as_mut_ptr(),
+                coarse_syms_ptr: slot.coarse_row_syms.as_mut_ptr(),
                 c_counts_ptr: c_counts.as_mut_ptr(),
             };
             self.strip_pool.dispatch(
@@ -3452,7 +3867,7 @@ impl MetalEncoderSession {
             }
         } else if eff_has_coarse {
             let mut em = FlatEmitter {
-                syms: &mut self.flat_syms,
+                syms: &mut slot.flat_syms,
                 counts: &mut self.flat_counts,
             };
             let mut mag_scratch = [0u8; 81];
@@ -3483,90 +3898,59 @@ impl MetalEncoderSession {
             }
         }
 
-        // 3. Write GSC4 Frame Header + 32-lane rANS payload (zero-copy + parallel 8x4-lane rANS!)
+        // 3. Write GSC4 Frame Header + probability-table header (`rans_enc` state updated now
+        //    so Frame `N + 1` sees exact priors while `MetalRansBackend::finish_slot` encodes
+        //    the 32-lane rANS payload concurrently!).
         let tree_rows_used = if par_tree {
             sb64_rows
         } else {
             usize::from(has_coarse)
         };
         let coarse_rows_used = if par_coarse { c_rows } else { 0 };
-        let total_tok_len = self.flat_syms.len()
-            + self.coarse_row_syms[..coarse_rows_used]
+        let total_tok_len = slot.flat_syms.len()
+            + slot.coarse_row_syms[..coarse_rows_used]
                 .iter()
                 .map(Vec::len)
                 .sum::<usize>()
-            + self.row_syms[..tree_rows_used]
+            + slot.row_syms[..tree_rows_used]
                 .iter()
                 .map(Vec::len)
                 .sum::<usize>();
         let header_bytes = 16 + global_mvs.len() * 5 + ibc_palette.len() * 4;
         let need_cap = header_bytes + total_tok_len / 2 + 256;
-        if self.out_bytes.capacity() < need_cap {
-            self.out_bytes.reserve(need_cap - self.out_bytes.len());
+        if slot.out_bytes.capacity() < need_cap {
+            slot.out_bytes.reserve(need_cap - slot.out_bytes.len());
         }
-        self.out_bytes.extend_from_slice(MAGIC);
-        self.out_bytes
+        slot.out_bytes.extend_from_slice(MAGIC);
+        slot.out_bytes
             .extend_from_slice(&(width as u16).to_le_bytes());
-        self.out_bytes
+        slot.out_bytes
             .extend_from_slice(&(height as u16).to_le_bytes());
         let flags = u8::from(is_key) | ((filter_mode as u8) << 1) | (u8::from(eff_has_coarse) << 3);
-        self.out_bytes.push(flags);
-        self.out_bytes.push(refresh_mask);
-        self.out_bytes
+        slot.out_bytes.push(flags);
+        slot.out_bytes.push(refresh_mask);
+        slot.out_bytes
             .extend_from_slice(&(qstep as u16).to_le_bytes());
-        self.out_bytes
+        slot.out_bytes
             .extend_from_slice(&(chroma_qstep as u16).to_le_bytes());
-        self.out_bytes.push(global_mvs.len() as u8);
+        slot.out_bytes.push(global_mvs.len() as u8);
         for &(ridx, gx, gy) in global_mvs {
-            self.out_bytes.push(ridx);
-            self.out_bytes.extend_from_slice(&gx.to_le_bytes());
-            self.out_bytes.extend_from_slice(&gy.to_le_bytes());
+            slot.out_bytes.push(ridx);
+            slot.out_bytes.extend_from_slice(&gx.to_le_bytes());
+            slot.out_bytes.extend_from_slice(&gy.to_le_bytes());
         }
-        self.out_bytes.push(ibc_palette.len() as u8);
+        slot.out_bytes.push(ibc_palette.len() as u8);
         for &(dx, dy) in ibc_palette {
-            self.out_bytes.extend_from_slice(&dx.to_le_bytes());
-            self.out_bytes.extend_from_slice(&dy.to_le_bytes());
+            slot.out_bytes.extend_from_slice(&dx.to_le_bytes());
+            slot.out_bytes.extend_from_slice(&dy.to_le_bytes());
         }
-        let strip_pool_ref = &mut self.strip_pool;
-        if tree_rows_used == 0 && coarse_rows_used == 0 {
-            self.rans_enc.encode_flat_strips_parallel_into(
-                &[&self.flat_syms],
-                &self.flat_counts,
-                &mut self.out_bytes,
-                |n, ctx, f| strip_pool_ref.dispatch(n, ctx, f),
-            );
-        } else {
-            let mut stack_strips: [&[u16]; 516] = [&[]; 516];
-            let mut heap_strips: Vec<&[u16]> = Vec::new();
-            let n_strips =
-                usize::from(!self.flat_syms.is_empty()) + coarse_rows_used + tree_rows_used;
-            let strips_out: &mut [&[u16]] = if n_strips <= 516 {
-                &mut stack_strips[..n_strips]
-            } else {
-                heap_strips.resize(n_strips, &[]);
-                &mut heap_strips
-            };
-            let mut sp = 0usize;
-            if !self.flat_syms.is_empty() {
-                strips_out[sp] = &self.flat_syms;
-                sp += 1;
-            }
-            for s in &self.coarse_row_syms[..coarse_rows_used] {
-                strips_out[sp] = s;
-                sp += 1;
-            }
-            for s in &self.row_syms[..tree_rows_used] {
-                strips_out[sp] = s;
-                sp += 1;
-            }
-            debug_assert_eq!(sp, n_strips);
-            self.rans_enc.encode_flat_strips_parallel_into(
-                strips_out,
-                &self.flat_counts,
-                &mut self.out_bytes,
-                |n, ctx, f| strip_pool_ref.dispatch(n, ctx, f),
-            );
-        }
+        slot.tree_rows_used = tree_rows_used;
+        slot.coarse_rows_used = coarse_rows_used;
+        slot.sym_mask = self.rans_enc.prepare_tables_and_header(
+            &self.flat_counts,
+            &mut slot.out_bytes,
+            &mut slot.active_syms,
+        );
 
         breakdown
     }
@@ -5501,5 +5885,481 @@ mod tests {
             refined_chroma_sse * 4 < clamped_chroma_sse,
             "4:4:4 Tier-2 refine must beat 4:2:0-clamped refine on 1px chroma (444={refined_chroma_sse}, 420={clamped_chroma_sse})"
         );
+    }
+
+    #[test]
+    fn metal_encoder_full_frame_dense_palette_ui_panel_never_overflows_pal_pool() {
+        if !MetalContext::has_capable_gpu() {
+            return;
+        }
+        // Regression test for M1 `ui_panel.scap`: a high-block-count (`> 16,384` `8x8` blocks)
+        // 2-color dense UI text/glyph panel where > 90% of `8x8` blocks select `B8_PALETTE`
+        // across all effort tiers (`0..=2`) and `q = 1` lossless settle must never overflow
+        // `pal_pool` and must decode bit-exact against both CPU and Metal decoders.
+        let (w, h) = (1600usize, 1024usize); // 200 * 128 = 25,600 8x8 blocks (> 16,384 min cap)
+        let nblocks = w.div_ceil(8) * h.div_ceil(8);
+        let mut bgra = vec![0u8; w * h * 4];
+        for y in 0..h {
+            let by = y / 8;
+            let iy = y % 8;
+            for x in 0..w {
+                let bx = x / 8;
+                let ix = x % 8;
+                // Unique per-block 2-color glyph mask so blocks do not collapse into solid SB32/MB16
+                // or duplicate IBC matches, forcing almost every 8x8 block onto `B8_PALETTE`.
+                let seed = (bx * 131 + by * 977) as u32;
+                let bit = ((ix ^ iy) as u32 + (seed & 7)) & 3 == 0 || (ix == (seed as usize & 7));
+                let fg_r = (40 + (seed & 0x7F)) as u8;
+                let fg_g = (30 + ((seed >> 7) & 0x7F)) as u8;
+                let fg_b = (50 + ((seed >> 14) & 0x7F)) as u8;
+                let (b, g, r) = if bit {
+                    (fg_b, fg_g, fg_r)
+                } else {
+                    (248, 250, 252)
+                };
+                let off = (y * w + x) * 4;
+                bgra[off] = b;
+                bgra[off + 1] = g;
+                bgra[off + 2] = r;
+                bgra[off + 3] = 255;
+            }
+        }
+
+        let mut metal_dec =
+            crate::metal_decoder::MetalDecoderSession::new(true).expect("MetalDecoderSession::new");
+        for (effort, q) in [(0u8, 24u8), (1, 24), (2, 24), (2, 1)] {
+            let mut enc = MetalEncoderSession::new_sized(
+                EncoderConfig {
+                    q,
+                    effort,
+                    ..Default::default()
+                },
+                w,
+                h,
+            )
+            .expect("MetalEncoderSession::new_sized");
+            let res = enc
+                .encode_bgra(&bgra, w, h, true)
+                .expect("dense palette UI panel keyframe encode");
+            assert!(
+                res.breakdown.b8_palette > nblocks / 2,
+                "expected > 50% B8_PALETTE blocks ({} / {nblocks}) at effort={effort} q={q}",
+                res.breakdown.b8_palette
+            );
+            let mut cpu_dec = DecoderSession::new(true);
+            let cpu_ycc = cpu_dec.decode_frame(&res.bytes).expect("cpu decode");
+            assert_eq!(enc.recon_ycc(), cpu_ycc);
+            let (gpu_bgra, _) = metal_dec
+                .decode_frame_bgra(&res.bytes)
+                .expect("metal decode");
+            let cpu_bgra = cpu_ycc.to_bgra();
+            assert_eq!(gpu_bgra, cpu_bgra.as_slice());
+            if q == 1 {
+                assert_eq!(
+                    gpu_bgra,
+                    bgra.as_slice(),
+                    "q=1 reversible YCoCg-R palette panel must reconstruct bit-exact BGRA"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn metal_encoder_q1_lossless_bit_exact_across_efforts_odd_dims_and_rate_flags() {
+        if !MetalContext::has_capable_gpu() {
+            return;
+        }
+        // Odd dimensions + >8-color antialiased UI ramps + 1-px +/-1 Co/Cg chroma perturbations +
+        // high-frequency RGB noise verify all 7 lossless traps remain closed across efforts 0..=2.
+        let (w, h) = (195usize, 131usize);
+        let make_frame = |shift: usize| -> Vec<u8> {
+            let mut bgra = vec![0u8; w * h * 4];
+            let mut rng = 0x243f_6a88_85a3_08d3u64 ^ (shift as u64 * 0x1319_8a2e);
+            for y in 0..h {
+                for x in 0..w {
+                    let off = (y * w + x) * 4;
+                    let (r, g, b) = if y < 32 && x < 64 {
+                        if x == 17 && y == 13 {
+                            (65, 90, 120)
+                        } else {
+                            (64, 90, 120)
+                        }
+                    } else if (32..72).contains(&y) && x < 140 {
+                        let edge = ((x + shift) % 16) as i32;
+                        if edge < 11 {
+                            (246, 248, 251)
+                        } else {
+                            let t = (edge - 10) * 43;
+                            (
+                                (246 - t).clamp(12, 250) as u8,
+                                (248 - t / 2).clamp(18, 250) as u8,
+                                (251 - t / 3).clamp(24, 252) as u8,
+                            )
+                        }
+                    } else {
+                        rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+                        let n0 = ((rng >> 40) & 0x3F) as u8;
+                        let n1 = ((rng >> 48) & 0x3F) as u8;
+                        let n2 = ((rng >> 56) & 0x3F) as u8;
+                        (
+                            (((x * 9 + shift * 11) & 0xFF) as u8).wrapping_add(n0),
+                            (((y * 13 + shift * 7) & 0xFF) as u8).wrapping_add(n1),
+                            ((((x ^ y) * 19 + shift * 3) & 0xFF) as u8).wrapping_add(n2),
+                        )
+                    };
+                    bgra[off] = b;
+                    bgra[off + 1] = g;
+                    bgra[off + 2] = r;
+                    bgra[off + 3] = 255;
+                }
+            }
+            bgra
+        };
+        let f0 = make_frame(0);
+        let f1 = make_frame(5);
+        let mut metal_dec =
+            crate::metal_decoder::MetalDecoderSession::new(true).expect("MetalDecoderSession::new");
+
+        for rate_flags in [
+            0u32,
+            RATE_FLAG_EFFORT_FAST,
+            RATE_FLAG_EFFORT_FASTEST,
+            RATE_FLAG_DISABLE_KEY_BOOST
+                | RATE_FLAG_CLAMP_CHROMA_420
+                | RATE_FLAG_CLAMP_CHROMA_LF
+                | RATE_FLAG_COMPACT_SYNC
+                | RATE_FLAG_HIGH_CHURN_FAST
+                | RATE_FLAG_EFFORT_FASTEST,
+        ] {
+            let mut enc = MetalEncoderSession::new_sized(
+                EncoderConfig {
+                    q: 1,
+                    ..Default::default()
+                },
+                w,
+                h,
+            )
+            .expect("MetalEncoderSession::new_sized");
+            enc.set_rate_flags(rate_flags);
+            let mut cpu_dec = DecoderSession::new_capped(true, w as u32, h as u32).unwrap();
+
+            let (k_bytes, k_info) = enc
+                .encode_bgra_strided_borrow(&f0, w * 4, w, h, true)
+                .expect("q=1 key encode");
+            assert_eq!(k_info.sb_non_exact, 0);
+            let k_vec = k_bytes.to_vec();
+            let cpu_k = cpu_dec
+                .decode_frame(&k_vec)
+                .expect("cpu key decode")
+                .to_bgra();
+            let (gpu_k, _) = metal_dec.decode_frame_bgra(&k_vec).expect("gpu key decode");
+            assert_eq!(
+                cpu_k, f0,
+                "CPU decode of Metal q=1 keyframe must be bit-exact (flags={rate_flags:#x})"
+            );
+            assert_eq!(
+                gpu_k,
+                f0.as_slice(),
+                "Metal decode of Metal q=1 keyframe must be bit-exact"
+            );
+
+            let (i_bytes, i_info) = enc
+                .encode_bgra_strided_borrow(&f1, w * 4, w, h, false)
+                .expect("q=1 inter encode");
+            assert_eq!(i_info.sb_non_exact, 0);
+            let i_vec = i_bytes.to_vec();
+            let cpu_i = cpu_dec
+                .decode_frame(&i_vec)
+                .expect("cpu inter decode")
+                .to_bgra();
+            let (gpu_i, _) = metal_dec
+                .decode_frame_bgra(&i_vec)
+                .expect("gpu inter decode");
+            assert_eq!(
+                cpu_i, f1,
+                "CPU decode of Metal q=1 inter frame must be bit-exact"
+            );
+            assert_eq!(
+                gpu_i,
+                f1.as_slice(),
+                "Metal decode of Metal q=1 inter frame must be bit-exact"
+            );
+        }
+    }
+
+    #[test]
+    fn metal_encoder_progressive_q1_settle_drains_non_exact_sbs_to_bit_exact_zero() {
+        if !MetalContext::has_capable_gpu() {
+            return;
+        }
+        // 4x3 = 12 `32x32` superblocks (`128 x 96`): encode keyframe `f0` + motion frame `f1` at
+        // lossy `q = 44`, then progressively settle static `f1` at `q = 1` with `max_wake_sbs = 3`.
+        let (w, h) = (128usize, 96usize);
+        let make_noisy = |seed_bias: u64| -> Vec<u8> {
+            let mut bgra = vec![0u8; w * h * 4];
+            let mut rng = 0x6a09_e667_f3bc_c908u64 ^ seed_bias;
+            for y in 0..h {
+                for x in 0..w {
+                    rng = rng
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    let off = (y * w + x) * 4;
+                    bgra[off] = ((rng >> 24) & 0xFF) as u8;
+                    bgra[off + 1] = ((rng >> 32) & 0xFF) as u8;
+                    bgra[off + 2] = ((rng >> 40) & 0xFF) as u8;
+                    bgra[off + 3] = 255;
+                }
+            }
+            bgra
+        };
+        let f0 = make_noisy(0x1111);
+        let f1 = make_noisy(0x2222);
+
+        let mut enc = MetalEncoderSession::new_sized(
+            EncoderConfig {
+                q: 44,
+                ..Default::default()
+            },
+            w,
+            h,
+        )
+        .expect("MetalEncoderSession::new_sized");
+        let mut cpu_dec = DecoderSession::new_capped(true, w as u32, h as u32).unwrap();
+        let mut metal_dec =
+            crate::metal_decoder::MetalDecoderSession::new(true).expect("MetalDecoderSession::new");
+
+        let (k_bytes, k_info) = enc
+            .encode_bgra_strided_borrow(&f0, w * 4, w, h, true)
+            .expect("lossy key");
+        assert!(k_info.sb_non_exact > 0);
+        let k_vec = k_bytes.to_vec();
+        let _ = cpu_dec.decode_frame(&k_vec).unwrap();
+        let _ = metal_dec.decode_frame_bgra(&k_vec).unwrap();
+
+        let (m_bytes, m_info) = enc
+            .encode_bgra_strided_borrow(&f1, w * 4, w, h, false)
+            .expect("lossy motion");
+        assert_eq!(m_info.sb_total, 12);
+        assert!(m_info.sb_non_exact > 0);
+        let m_vec = m_bytes.to_vec();
+        let _ = cpu_dec.decode_frame(&m_vec).unwrap();
+        let (lossy_gpu, _) = metal_dec.decode_frame_bgra(&m_vec).unwrap();
+        assert_ne!(lossy_gpu, f1.as_slice());
+
+        // Progressive lossless settle: 12 SBs / 3 SBs per slice = 4 slices -> 0 non-exact SBs.
+        enc.set_q(1);
+        enc.set_lossless_wake_budget(3);
+        let mut prev_rem = u32::MAX;
+        let mut slices = 0usize;
+        loop {
+            let (s_bytes, s_info) = enc
+                .encode_bgra_strided_borrow(&f1, w * 4, w, h, false)
+                .expect("progressive q=1 slice");
+            slices += 1;
+            assert!(
+                s_info.sb_changed <= 3 && s_info.sb_changed > 0,
+                "expected 1..=3 woken SBs on slice {slices}, got {}",
+                s_info.sb_changed
+            );
+            assert!(
+                s_info.sb_non_exact < prev_rem,
+                "sb_non_exact must drain strictly monotonically ({prev_rem} -> {})",
+                s_info.sb_non_exact
+            );
+            prev_rem = s_info.sb_non_exact;
+            let s_vec = s_bytes.to_vec();
+            let cpu_frame = cpu_dec.decode_frame(&s_vec).unwrap();
+            assert_eq!(enc.recon_ycc(), cpu_frame);
+            let (gpu_frame, _) = metal_dec.decode_frame_bgra(&s_vec).unwrap();
+            assert_eq!(gpu_frame, cpu_frame.to_bgra().as_slice());
+            if s_info.sb_non_exact == 0 {
+                assert_eq!(
+                    gpu_frame,
+                    f1.as_slice(),
+                    "settled frame must be 100% bit-exact BGRA8"
+                );
+                break;
+            }
+            assert!(
+                slices < 8,
+                "progressive settle exceeded expected slice count"
+            );
+        }
+        assert_eq!(
+            slices, 4,
+            "12 non-exact SBs at budget 3 must settle in 4 slices"
+        );
+
+        // Subsequent static frame at q = 1 must wake 0 SBs (`INV-10` static fast path).
+        let (_, idle_info) = enc
+            .encode_bgra_strided_borrow(&f1, w * 4, w, h, false)
+            .expect("post-settle static frame");
+        assert_eq!(idle_info.sb_changed, 0);
+        assert_eq!(idle_info.sb_non_exact, 0);
+
+        // Returning back to `f0` after lossless settle must also settle `f0` bit-exact (never
+        // tricked by stale lossy GOLDEN_REF from the initial q=44 keyframe!).
+        enc.set_lossless_wake_budget(0);
+        let (back_bytes, back_info) = enc
+            .encode_bgra_strided_borrow(&f0, w * 4, w, h, false)
+            .expect("return to f0 at q=1");
+        assert_eq!(back_info.sb_non_exact, 0);
+        let back_vec = back_bytes.to_vec();
+        let cpu_back = cpu_dec.decode_frame(&back_vec).unwrap().to_bgra();
+        let (gpu_back, _) = metal_dec.decode_frame_bgra(&back_vec).unwrap();
+        assert_eq!(cpu_back, f0);
+        assert_eq!(gpu_back, f0.as_slice());
+    }
+
+    #[test]
+    fn metal_encoder_effort2_non_coarse_inter_palette_checker_and_settle_bit_exact() {
+        if !MetalContext::has_capable_gpu() {
+            return;
+        }
+        // Regression test for two Effort-2 (`EF_EFFORT_FASTEST`) high-Q (`q = 42..52`) DPB parity bugs:
+        // 1. `!has_coarse` inter frames where an odd `8x8` 2-color block defers out of Pass 2B
+        //    (`cost0 <= 18 * lambda`, `cost0 > intra_proxy * 1.02`, `ready[odd] = 0`) adjacent to
+        //    an even `8x8` diagonal gradient (`IntraChecker` in Pass 3A) + post-filter (`q >= 42`),
+        //    which previously emitted Pass-2 `B8_PALETTE` inside Pass 3B (`k_enc_pass3b_odd8`).
+        // 2. `SB32_INTER` at `q >= 46` where `inter32_qpx2 = min(q_px^2, 196)` lowers `max_resid_sse`
+        //    (`742,464`) below `split_ceiling`, rejecting before writing `pred_y/co/cg` to `recon_dpb`.
+        let (w, h) = (256usize, 192usize); // 8x6 = 48 `32x32` superblocks (`!has_coarse` when <= 8 SBs change)
+        let build_frame = |phase: usize| -> Vec<u8> {
+            let mut bgra = vec![0u8; w * h * 4];
+            for y in 0..h {
+                for x in 0..w {
+                    let sbx = x / 32;
+                    let sby = y / 32;
+                    let bx = x / 8;
+                    let by = y / 8;
+                    let is_odd = ((bx + by) & 1) != 0;
+                    let (b, g, r) = if sby == 1 && (1..=4).contains(&sbx) {
+                        // Sparse changed SBs (`!has_coarse`): mix unchanged even/odd left column
+                        // with 2-color horizontal-step odd blocks (delta = 2..4 px per phase so
+                        // `sse0` lands inside `11..17 * lambda` at `q = 42`) right above/below
+                        // diagonal-gradient even `IntraChecker` blocks.
+                        let local_mx = bx & 1;
+                        if local_mx == 0 && phase > 0 {
+                            // Unchanged left half of MB16 (`SkipZero` in Pass 2B, `ready = 1`)
+                            (40u8, 64u8, 96u8)
+                        } else if local_mx == 0 {
+                            (40u8, 64u8, 96u8)
+                        } else if is_odd {
+                            let shift = (phase as u8).saturating_mul((sbx as u8) + 1);
+                            if (y & 7) < 4 {
+                                (
+                                    30u8.wrapping_add(shift),
+                                    85u8.wrapping_add(shift),
+                                    110u8.wrapping_sub(shift),
+                                )
+                            } else {
+                                (
+                                    220u8.wrapping_sub(shift),
+                                    185u8.wrapping_sub(shift),
+                                    150u8.wrapping_add(shift),
+                                )
+                            }
+                        } else {
+                            // Diagonal smooth + textured gradient -> `B8_DEFERRED` -> Pass 3A `IntraChecker`
+                            let lx = (x & 7) as u8;
+                            let ly = (y & 7) as u8;
+                            let p = (phase as u8).wrapping_mul(29);
+                            let v = lx
+                                .wrapping_mul(19)
+                                .wrapping_add(ly.wrapping_mul(17))
+                                .wrapping_add(p);
+                            (
+                                v,
+                                v.wrapping_add(45 ^ (lx << 2)),
+                                240u8.wrapping_sub(v >> 1),
+                            )
+                        }
+                    } else if sby == 3 && (2..=3).contains(&sbx) && phase > 0 {
+                        // High-SSE (`~7.5e5` luma SSE across 1024 px) SB32 inter change at `q = 46..52`
+                        let v = (((x * 37 + y * 53 + phase * 97) & 0xFF) as u8) ^ 0x5A;
+                        (v, v.wrapping_add(33), v.wrapping_sub(41))
+                    } else {
+                        // Static background across 40/48 SBs so inter frames stay `!has_coarse`
+                        let bg = (((x * 5 + y * 3) & 0x3F) as u8) + 64;
+                        (bg, bg + 12, bg - 8)
+                    };
+                    let off = (y * w + x) * 4;
+                    bgra[off] = b;
+                    bgra[off + 1] = g;
+                    bgra[off + 2] = r;
+                    bgra[off + 3] = 255;
+                }
+            }
+            bgra
+        };
+
+        let f0 = build_frame(0);
+        let f1 = build_frame(1);
+        let f2 = build_frame(2);
+
+        let mut enc = MetalEncoderSession::new_sized(
+            EncoderConfig {
+                q: 42,
+                effort: 2,
+                clamp_chroma_420: true,
+                ..Default::default()
+            },
+            w,
+            h,
+        )
+        .expect("MetalEncoderSession::new_sized");
+        let mut cpu_dec = DecoderSession::new_capped(true, w as u32, h as u32).unwrap();
+        let mut metal_dec =
+            crate::metal_decoder::MetalDecoderSession::new(true).expect("MetalDecoderSession::new");
+
+        for (idx, (frame, q, is_key)) in [(&f0, 42u8, true), (&f1, 42, false), (&f2, 48, false)]
+            .into_iter()
+            .enumerate()
+        {
+            enc.set_q(q);
+            let (bytes, _info) = enc
+                .encode_bgra_strided_borrow(frame, w * 4, w, h, is_key)
+                .expect("effort-2 encode");
+            let bit_vec = bytes.to_vec();
+            let cpu_ycc = cpu_dec.decode_frame(&bit_vec).expect("cpu decode");
+            assert_eq!(
+                enc.recon_ycc(),
+                cpu_ycc,
+                "Effort-2 Metal encoder DPB diverged from CPU decoder at step {idx} (q={q})"
+            );
+            let (gpu_bgra, _) = metal_dec.decode_frame_bgra(&bit_vec).expect("metal decode");
+            assert_eq!(
+                gpu_bgra,
+                cpu_ycc.to_bgra().as_slice(),
+                "Metal decoder diverged from CPU decoder at step {idx} (q={q})"
+            );
+        }
+
+        // Settle `f2` to 100% bit-exact lossless via progressive `q = 1` in-stream wakeup.
+        enc.set_q(1);
+        enc.set_lossless_wake_budget(8);
+        let mut iters = 0usize;
+        loop {
+            let (s_bytes, s_info) = enc
+                .encode_bgra_strided_borrow(&f2, w * 4, w, h, false)
+                .expect("progressive q=1 settle after Effort-2 motion");
+            iters += 1;
+            let s_vec = s_bytes.to_vec();
+            let cpu_ycc = cpu_dec.decode_frame(&s_vec).expect("cpu settle decode");
+            assert_eq!(enc.recon_ycc(), cpu_ycc);
+            let (gpu_bgra, _) = metal_dec
+                .decode_frame_bgra(&s_vec)
+                .expect("metal settle decode");
+            assert_eq!(gpu_bgra, cpu_ycc.to_bgra().as_slice());
+            if s_info.sb_non_exact == 0 {
+                assert_eq!(
+                    gpu_bgra,
+                    f2.as_slice(),
+                    "Effort-2 -> q=1 progressive settle must reach 100% bit-exact BGRA8"
+                );
+                break;
+            }
+            assert!(iters <= 12, "progressive settle did not converge");
+        }
     }
 }

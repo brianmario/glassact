@@ -10,6 +10,7 @@ import GlassActTestSupport
 import GlassActTransport
 import GlassActWire
 import Metal
+import os
 import Testing
 
 // MARK: - Thread-scoped malloc counter for INV-7 assertions in Release (-O)
@@ -2467,5 +2468,896 @@ struct GSCMetalEncoderAndLoopTests {
             Thread.sleep(forTimeInterval: 0.005)
         }
         #expect(!GSCRegionEncoder.hasPooledSession, "releaseCachedResources() must free idle pooled GPU buffers")
+    }
+
+    static func richTexturedFrame(_ step: Int, width: Int, height: Int) -> [UInt8] {
+        var bgra = [UInt8](repeating: 255, count: width * height * 4)
+        for y in 0..<height {
+            for x in 0..<width {
+                let o = (y * width + x) * 4
+                let stripe = ((x + step * 13) % 96) < 18
+                let glyph = ((x * 3 + y * 5 + step * 7) % 19) == 0
+                if stripe {
+                    bgra[o] = UInt8(truncatingIfNeeded: 28 &+ (y & 31))
+                    bgra[o + 1] = UInt8(truncatingIfNeeded: 210 &- (x & 15))
+                    bgra[o + 2] = 245
+                } else if glyph {
+                    bgra[o] = 242
+                    bgra[o + 1] = 26
+                    bgra[o + 2] = 196
+                } else {
+                    let u = (x &* 7 &+ y &* 3 &+ step &* 17) ^ ((x >> 2) &* 13)
+                    let v = (y &* 11 &+ x &* 5 &+ step &* 23) ^ ((y >> 2) &* 7)
+                    bgra[o] = UInt8(truncatingIfNeeded: u)
+                    bgra[o + 1] = UInt8(truncatingIfNeeded: v)
+                    bgra[o + 2] = UInt8(truncatingIfNeeded: (u ^ v) &+ step &* 9)
+                }
+                bgra[o + 3] = 255
+            }
+        }
+        return bgra
+    }
+
+    static func presentedMatches(_ viewer: ViewerEngine, expected: [UInt8]) -> Bool {
+        guard let grid = viewer.grid else { return false }
+        return viewer.withPresentSources { canvas, overlay, showsOverlay in
+            expected.withUnsafeBytes { exp -> Bool in
+                guard canvas.count == exp.count,
+                      let expBase = exp.baseAddress?.assumingMemoryBound(to: UInt8.self),
+                      let canvasBase = canvas.baseAddress?.assumingMemoryBound(to: UInt8.self)
+                else { return false }
+                guard let overlayBase = overlay?.baseAddress?.assumingMemoryBound(to: UInt8.self) else {
+                    return memcmp(canvasBase, expBase, exp.count) == 0
+                }
+                if viewer.overlayVisibleTileCount == grid.count {
+                    return memcmp(overlayBase, expBase, exp.count) == 0
+                }
+                let rowBytes = grid.width * 4
+                for idx in 0..<grid.count {
+                    let (x0, y0, tw, th) = grid.rect(of: idx)
+                    let shownBase = showsOverlay(idx) ? overlayBase : canvasBase
+                    let spanBytes = tw * 4
+                    for r in 0..<th {
+                        let off = (y0 + r) * rowBytes + x0 * 4
+                        if memcmp(shownBase + off, expBase + off, spanBytes) != 0 {
+                            return false
+                        }
+                    }
+                }
+                return true
+            }
+        } == true
+    }
+
+    static func canvasMatches(_ viewer: ViewerEngine, expected: [UInt8]) -> Bool {
+        viewer.withCanvas { canvas in
+            expected.withUnsafeBytes { exp in
+                canvas.count == exp.count
+                    && memcmp(canvas.baseAddress, exp.baseAddress, exp.count) == 0
+            }
+        } == true
+    }
+
+    static func waitForEncoderDrain(_ host: HostEngine, on queue: DispatchQueue, timeoutSeconds: Double = 10) -> Bool {
+        let deadline = Date().addingTimeInterval(timeoutSeconds)
+        while Date() < deadline {
+            let busy = queue.sync {
+                host.regionActive && (0..<host.regionActiveCount).contains { host.regionSlots[$0].framesPending > 0 }
+            }
+            if !busy { return true }
+            Thread.sleep(forTimeInterval: 0.002)
+        }
+        return queue.sync {
+            !host.regionActive || !(0..<host.regionActiveCount).contains { host.regionSlots[$0].framesPending > 0 }
+        }
+    }
+
+    @Test func persistentGSC4OneSliceLANAndMultiSliceWANSettlePreemptionAndZeroIdleAllocs() throws {
+        guard GSCRegionEncoder.isAvailable else { return }
+        GSCRegionEncoder.releaseCachedResources()
+        defer { GSCRegionEncoder.releaseCachedResources() }
+
+        let width = 512, height = 256 // 8×4 = 32 64×64 tiles (== pinnedFormMinTiles), 16×8 = 128 32×32 SBs
+
+        // 1. Fast LAN: 1-slice `q = 1` progressive settle (`sb32NonExact -> 0`), `ackedHash == 0`
+        //    preserved on unwritten canvas tiles while `lastObservedHash` syncs, `INV-10` 0 B/s
+        //    at idle, and `INV-7` 0 steady-state heap allocations.
+        do {
+            let engineQueue = DispatchQueue(label: "test.gsc4.persistent.lan")
+            var faults = FaultConfig()
+            faults.latencyMinUS = 1_000
+            faults.latencyMaxUS = 1_000
+            let link = InProcLink(faults: faults)
+            let writtenStats = Mutex<[GSCRegionEncoder.FrameStats]>([])
+            let encodersBox = Mutex<[GSCRegionEncoder]>([])
+
+            let host = HostEngine(
+                width: width, height: height, transport: link.a,
+                videoEncoderFactory: { codec in
+                    guard codec == VideoCodec.gsc4 else { return nil }
+                    let e = GSCRegionEncoder(callbackQueue: engineQueue)
+                    e.fixedEffortTier = 0
+                    e.onWritten = { stat in writtenStats.withLock { $0.append(stat) } }
+                    encodersBox.withLock { $0.append(e) }
+                    return e
+                },
+                videoCodecPreference: [VideoCodec.gsc4]
+            )
+            host.crispLANMotionGating = false
+            host.assumeFastLinkForTests()
+
+            let viewer = ViewerEngine(
+                transport: link.b,
+                videoDecoders: ViewerVideoDecoders(caps: WireCaps.videoGSC4) { codec in
+                    codec == VideoCodec.gsc4 ? GSCRegionDecoder(backend: .cpu) : nil
+                }
+            )
+            link.a.onControl = { [weak host] data in host?.handleControl(data, nowUS: link.nowUS) }
+            link.b.onControl = { [weak viewer] data in viewer?.handleControl(data, nowUS: link.nowUS) }
+            link.b.onDatagram = { [weak viewer] data in viewer?.handleDatagram(data, nowUS: link.nowUS) }
+            link.b.onVideo = { [weak viewer] data in viewer?.handleVideo(data, nowUS: link.nowUS) }
+
+            func stepLAN(byUS delta: UInt64) throws {
+                var remaining = delta
+                while remaining > 0 {
+                    try #require(Self.waitForEncoderDrain(host, on: engineQueue))
+                    let chunk = min(remaining, 20_000)
+                    engineQueue.sync {
+                        let target = link.nowUS + chunk
+                        while link.nowUS < target {
+                            let next = min(target, link.nowUS + 5_000)
+                            link.advance(toUS: next)
+                            viewer.tick(nowUS: link.nowUS)
+                            host.tick(nowUS: link.nowUS)
+                        }
+                    }
+                    remaining -= chunk
+                }
+                try #require(Self.waitForEncoderDrain(host, on: engineQueue))
+            }
+
+            engineQueue.sync { host.start(nowUS: 0) }
+            try stepLAN(byUS: 50_000)
+            try #require(engineQueue.sync { host.state == .running && viewer.state == .running })
+
+            var curFrame = Self.richTexturedFrame(0, width: width, height: height)
+            for s in 0...2 {
+                curFrame = Self.richTexturedFrame(s, width: width, height: height)
+                engineQueue.sync {
+                    curFrame.withUnsafeBytes { raw in
+                        host.encodeTick(frame: raw, bytesPerRow: width * 4, dirtyRects: nil,
+                                        captureTimestampUS: link.nowUS, nowUS: link.nowUS)
+                    }
+                }
+                try stepLAN(byUS: 20_000)
+            }
+            #expect(engineQueue.sync { host.activeVideoRegionCount == 1 && !host.hasSettledPersistentVideoRegion })
+            let activeEnc = try #require(encodersBox.withLock { $0.last })
+            #expect(activeEnc.needsLosslessSettle && activeEnc.remainingNonExactSuperblocks32 > 0)
+
+            // Hold still across +180 ms perceptual refine and +700 ms `q = 1` lossless settle.
+            try stepLAN(byUS: 1_000_000)
+
+            let q1Slices = writtenStats.withLock { $0.filter { $0.qUsed == 1 } }
+            #expect(q1Slices.count == 1, "uncongested LAN 512×256 must settle in a single q=1 slice (got \(q1Slices))")
+            #expect(q1Slices.first?.sb32NonExact == 0)
+            #expect(!activeEnc.needsLosslessSettle && activeEnc.remainingNonExactSuperblocks32 == 0)
+
+            engineQueue.sync {
+                #expect(host.activeVideoRegionCount == 1)
+                #expect(host.stats.videoRegionsDissolved == 0)
+                #expect(host.stats.gscLosslessSettleFrames == 1)
+                #expect(host.stats.gscLosslessSettlesCompleted == 1)
+                #expect(host.hasSettledPersistentVideoRegion)
+                #expect(Self.presentedMatches(viewer, expected: curFrame), "INV-8: LAN persistent GSC4 overlay must be 100% byte-exact")
+                #expect(!Self.canvasMatches(viewer, expected: curFrame), "VIDEO_FRAME writes overlay, leaving unwritten canvas untouched")
+
+                // INV-3 & TileLedger sync: unwritten canvas tiles keep `ackedHash == 0` while `lastObservedHash` syncs.
+                curFrame.withUnsafeBytes { raw in
+                    for idx in 0..<host.grid.count {
+                        #expect(host.ackedHash(forTile: idx) == 0,
+                                "unwritten canvas tile \(idx) must keep ackedHash == 0 on overlay settle")
+                        let (x, y, tw, th) = host.grid.rect(of: idx)
+                        let expectedHash = XXH64.hashRows(
+                            frame: raw, bytesPerRow: width * 4, x: x, y: y, tw: tw, th: th
+                        )
+                        #expect(host.lastObservedHash[idx] == expectedHash,
+                                "tile \(idx) lastObservedHash must sync to settled overlay pixels")
+                    }
+                }
+            }
+
+            // INV-10: 5 seconds of idle capture + timer ticks emit 0 video frames, 0 datagrams, and 0 bytesOut.
+            let idleBase = engineQueue.sync {
+                (videoFrames: host.stats.videoFramesSent,
+                 videoBytes: host.stats.videoBytesSent,
+                 datagrams: host.stats.datagramsSent,
+                 bytesOut: host.stats.bytesOut,
+                 wireDgrams: link.deliveredDatagrams + link.pendingDatagramCount)
+            }
+            for step in 0..<50 {
+                engineQueue.sync {
+                    curFrame.withUnsafeBytes { raw in
+                        host.encodeTick(
+                            frame: raw,
+                            bytesPerRow: width * 4,
+                            dirtyRects: step % 5 == 0 ? nil : [],
+                            captureTimestampUS: link.nowUS,
+                            nowUS: link.nowUS
+                        )
+                    }
+                }
+                try stepLAN(byUS: 100_000)
+            }
+            engineQueue.sync {
+                #expect(host.activeVideoRegionCount == 1 && host.stats.videoRegionsDissolved == 0)
+                #expect(host.hasSettledPersistentVideoRegion)
+                #expect(host.stats.videoFramesSent == idleBase.videoFrames, "INV-10: 0 idle video frames after q=1 settle")
+                #expect(host.stats.videoBytesSent == idleBase.videoBytes)
+                #expect(host.stats.datagramsSent == idleBase.datagrams)
+                #expect(host.stats.bytesOut == idleBase.bytesOut, "INV-10: 0 B/s media output at idle")
+                #expect(link.deliveredDatagrams + link.pendingDatagramCount == idleBase.wireDgrams)
+            }
+
+            // Timer-only `SYNC_REQUEST` on a static persistent `GSC4` desktop (0 `encodeTick` calls):
+            // `host.tick(nowUS:)` answers with a sync keyframe and re-settles back to `q = 1` exactness!
+            let settlesBeforeSyncReq = engineQueue.sync { host.stats.gscLosslessSettlesCompleted }
+            engineQueue.sync {
+                let gen = host.regionGeneration
+                let req = Data(ControlMessage.syncRequest(region: 0, generation: gen).encoded())
+                host.handleControl(req, nowUS: link.nowUS)
+                #expect(!host.hasSettledPersistentVideoRegion)
+            }
+            try stepLAN(byUS: 300_000)
+            engineQueue.sync {
+                #expect(host.stats.videoSyncRequestSyncs == 1, "timer tick must answer SYNC_REQUEST without encodeTick")
+                #expect(host.stats.gscLosslessSettlesCompleted == settlesBeforeSyncReq + 1,
+                        "persistent GSC4 must re-settle to q=1 after answering SYNC_REQUEST")
+                #expect(host.hasSettledPersistentVideoRegion)
+                #expect(Self.presentedMatches(viewer, expected: curFrame))
+            }
+
+            // INV-7: 0 steady-state heap allocations on settled `serviceRegion` / `noteSlotSettledLosslessly` /
+            // `tick`, 0 extra allocations on `encodeTick` over `OSSignposter.beginInterval`, and 0 extra
+            // allocations on `armProgressiveLosslessSettle` + `GSCRegionEncoder.encode` over the single GCD hop.
+            if GSCMallocCounter.assertsCounts {
+                let emptyRects: [DirtyRect] = []
+                let baseTickUS = engineQueue.sync { () -> UInt64 in
+                    let warmUS = link.nowUS + 1_000_000
+                    host.tick(nowUS: warmUS) // flush any pending 1 Hz PING before counting
+                    return warmUS
+                }
+                switch GSCMallocCounter.install() {
+                case .installed:
+                    defer { GSCMallocCounter.uninstall() }
+                    if GSCMallocCounter.calibratesNonZero() {
+                        var signpostBaseline = 0
+                        for _ in 0..<3 {
+                            signpostBaseline = GSCMallocCounter.count {
+                                let st = Signposts.host.beginInterval("encode", id: Signposts.host.makeSignpostID())
+                                Signposts.host.endInterval("encode", st)
+                            } ?? 0
+                        }
+
+                        let (serviceAndTickAllocs, encodeTickAllocs) = try #require(engineQueue.sync {
+                            curFrame.withUnsafeBytes { raw -> (Int, Int)? in
+                                guard let sAllocs = GSCMallocCounter.count({
+                                    host.serviceRegion(frame: raw, bytesPerRow: width * 4,
+                                                       dirtyRects: emptyRects, nowUS: baseTickUS + 1_000)
+                                    host.noteSlotSettledLosslessly(slotIndex: 0)
+                                    _ = host.hasSettledPersistentVideoRegion
+                                    host.tick(nowUS: baseTickUS + 2_000)
+                                }),
+                                let eAllocs = GSCMallocCounter.count({
+                                    host.encodeTick(frame: raw, bytesPerRow: width * 4, dirtyRects: emptyRects,
+                                                    captureTimestampUS: baseTickUS + 3_000, nowUS: baseTickUS + 3_000)
+                                }) else { return nil }
+                                return (sAllocs, eAllocs)
+                            }
+                        })
+                        #expect(serviceAndTickAllocs == 0,
+                                "INV-7: settled persistent GSC4 serviceRegion/noteSlotSettledLosslessly/tick allocated \(serviceAndTickAllocs) times")
+                        #expect(encodeTickAllocs <= signpostBaseline,
+                                "INV-7: settled persistent GSC4 encodeTick allocated \(encodeTickAllocs), signpost baseline \(signpostBaseline)")
+
+                        let probeQ = DispatchQueue(label: "test.gsc4.settle.gcd.probe")
+                        let probeObj = EngineCallbackBox()
+                        let sink = Atomic<Int>(0)
+                        var gcdBoundary = 0
+                        for i in 0..<3 {
+                            gcdBoundary = GSCMallocCounter.count {
+                                probeQ.async { [weak probeObj] in
+                                    if probeObj != nil { sink.add(i, ordering: .relaxed) }
+                                }
+                            } ?? 0
+                        }
+                        probeQ.sync {}
+                        #expect(sink.load(ordering: .relaxed) >= 0)
+
+                        let zeroChanged = [UInt8](repeating: 0, count: (width / 64) * (height / 64))
+                        let settleSubmitAllocs = try #require(engineQueue.sync {
+                            curFrame.withUnsafeBytes { raw in
+                                zeroChanged.withUnsafeBufferPointer { map in
+                                    GSCMallocCounter.count {
+                                        _ = activeEnc.armProgressiveLosslessSettle(maxWakeSuperblocks32: 32)
+                                        activeEnc.encode(bgra: raw, forceSync: false, timeUS: baseTickUS + 20_000, changed: map)
+                                    }
+                                }
+                            }
+                        })
+                        #expect(settleSubmitAllocs <= gcdBoundary,
+                                "INV-7: progressive q=1 settle submit allocated \(settleSubmitAllocs), allowed GCD boundary \(gcdBoundary)")
+                    }
+                case .busy, .missing:
+                    break
+                }
+                try stepLAN(byUS: 50_000)
+            }
+        }
+
+        // 2. Constrained 1 Mbit/s WAN (`125 KB/s`): multi-slice progressive `q = 1` settle
+        //    (`sb32NonExact` strictly decreasing to 0) + mid-settle motion preemption.
+        do {
+            GSCRegionEncoder.releaseCachedResources()
+            let engineQueue = DispatchQueue(label: "test.gsc4.persistent.wan")
+            var faults = FaultConfig()
+            faults.latencyMinUS = 15_000
+            faults.latencyMaxUS = 15_000
+            let link = InProcLink(faults: faults)
+            link.bottleneck = .init(bytesPerSecond: 125_000, bufferBytes: 250_000)
+            let writtenStats = Mutex<[GSCRegionEncoder.FrameStats]>([])
+
+            let host = HostEngine(
+                width: width, height: height, transport: link.a,
+                videoEncoderFactory: { codec in
+                    guard codec == VideoCodec.gsc4 else { return nil }
+                    let e = GSCRegionEncoder(callbackQueue: engineQueue)
+                    e.fixedEffortTier = 0
+                    e.onWritten = { stat in writtenStats.withLock { $0.append(stat) } }
+                    return e
+                },
+                videoCodecPreference: [VideoCodec.gsc4]
+            )
+            host.rateLimit = .capped(bytesPerSecond: 125_000)
+            host.crispLANMotionGating = false
+
+            let viewer = ViewerEngine(
+                transport: link.b,
+                videoDecoders: ViewerVideoDecoders(caps: WireCaps.videoGSC4) { codec in
+                    codec == VideoCodec.gsc4 ? GSCRegionDecoder(backend: .cpu) : nil
+                }
+            )
+            link.a.onControl = { [weak host] data in host?.handleControl(data, nowUS: link.nowUS) }
+            link.b.onControl = { [weak viewer] data in viewer?.handleControl(data, nowUS: link.nowUS) }
+            link.b.onDatagram = { [weak viewer] data in viewer?.handleDatagram(data, nowUS: link.nowUS) }
+            link.b.onVideo = { [weak viewer] data in viewer?.handleVideo(data, nowUS: link.nowUS) }
+
+            func stepWAN(byUS delta: UInt64) throws {
+                var remaining = delta
+                while remaining > 0 {
+                    try #require(Self.waitForEncoderDrain(host, on: engineQueue))
+                    let chunk = min(remaining, 20_000)
+                    engineQueue.sync {
+                        let target = link.nowUS + chunk
+                        while link.nowUS < target {
+                            let next = min(target, link.nowUS + 5_000)
+                            link.advance(toUS: next)
+                            viewer.tick(nowUS: link.nowUS)
+                            host.tick(nowUS: link.nowUS)
+                        }
+                    }
+                    remaining -= chunk
+                }
+                try #require(Self.waitForEncoderDrain(host, on: engineQueue))
+            }
+
+            engineQueue.sync { host.start(nowUS: 0) }
+            try stepWAN(byUS: 100_000)
+            try #require(engineQueue.sync { host.state == .running && viewer.state == .running })
+
+            var wanFrame = Self.richTexturedFrame(1, width: width, height: height)
+            engineQueue.sync {
+                wanFrame.withUnsafeBytes { raw in
+                    host.encodeTick(frame: raw, bytesPerRow: width * 4, dirtyRects: nil,
+                                    captureTimestampUS: link.nowUS, nowUS: link.nowUS)
+                }
+            }
+            try stepWAN(byUS: 250_000) // drain cold-start keyframe on 1 Mbit/s link
+
+            // Advance until the FIRST progressive `q = 1` slice fires (~700 ms after last change).
+            var sawFirstSlice = false
+            for _ in 0..<80 where !sawFirstSlice {
+                try stepWAN(byUS: 25_000)
+                sawFirstSlice = engineQueue.sync { host.stats.gscLosslessSettleFrames >= 1 }
+            }
+            try #require(sawFirstSlice, "1 Mbit/s WAN must emit first progressive q=1 slice after 700 ms quiet")
+            let firstSliceStat = try #require(writtenStats.withLock { $0.last(where: { $0.qUsed == 1 }) })
+            #expect(firstSliceStat.sb32NonExact > 0 && firstSliceStat.sb32NonExact < 128,
+                    "1 Mbit/s WAN slice 1 must wake a bounded subset of 128 SBs (remaining non-exact: \(firstSliceStat.sb32NonExact))")
+            #expect(engineQueue.sync { !host.hasSettledPersistentVideoRegion })
+
+            // Mid-settle motion preemption: new motion arrives before slice 2 and immediately
+            // resumes lossy inter streaming without dissolving the persistent region!
+            let countBeforePreempt = writtenStats.withLock { $0.count }
+            wanFrame = Self.richTexturedFrame(20, width: width, height: height)
+            engineQueue.sync {
+                wanFrame.withUnsafeBytes { raw in
+                    host.encodeTick(frame: raw, bytesPerRow: width * 4, dirtyRects: nil,
+                                    captureTimestampUS: link.nowUS, nowUS: link.nowUS)
+                }
+            }
+            for _ in 0..<40 {
+                try stepWAN(byUS: 25_000)
+                if writtenStats.withLock({ $0.count > countBeforePreempt }) { break }
+            }
+            let preemptStat = try #require(writtenStats.withLock { $0.count > countBeforePreempt ? $0[countBeforePreempt] : nil })
+            #expect(!preemptStat.isKey && preemptStat.qUsed > 1,
+                    "fresh motion during multi-slice settle must preempt with lossy inter frame (got q=\(preemptStat.qUsed))")
+            #expect(engineQueue.sync {
+                host.activeVideoRegionCount == 1
+                    && host.stats.videoRegionsDissolved == 0
+                    && !host.hasSettledPersistentVideoRegion
+            })
+
+            // Hold still and verify multi-slice progressive `q = 1` settle converges monotonically to 0!
+            let postPreemptStartIdx = writtenStats.withLock { $0.count }
+            var settledWAN = false
+            for _ in 0..<240 where !settledWAN {
+                try stepWAN(byUS: 50_000)
+                settledWAN = engineQueue.sync {
+                    host.hasSettledPersistentVideoRegion
+                        && Self.presentedMatches(viewer, expected: wanFrame)
+                }
+            }
+            #expect(settledWAN, "1 Mbit/s WAN multi-slice progressive q=1 settle must converge 100% byte-exact")
+
+            let postPreemptQ1 = writtenStats.withLock {
+                Array($0.dropFirst(postPreemptStartIdx)).filter { $0.qUsed == 1 }
+            }
+            #expect(postPreemptQ1.count >= 3,
+                    "1 Mbit/s WAN 128-SB frame must settle progressively across >= 3 slices (got \(postPreemptQ1.map(\.sb32NonExact)))")
+            for i in 1..<postPreemptQ1.count {
+                #expect(postPreemptQ1[i].sb32NonExact < postPreemptQ1[i - 1].sb32NonExact,
+                        "sb32NonExact must strictly decrease across progressive q=1 slices (\(postPreemptQ1.map(\.sb32NonExact)))")
+            }
+            #expect(postPreemptQ1.last?.sb32NonExact == 0)
+            engineQueue.sync {
+                #expect(host.activeVideoRegionCount == 1 && host.stats.videoRegionsDissolved == 0)
+                for idx in 0..<host.grid.count {
+                    #expect(host.ackedHash(forTile: idx) == 0)
+                }
+            }
+        }
+    }
+
+    @Test func persistentGSC4OddDimensionGridLossyPendingClearAndLegacyDissolveFallback() throws {
+        guard GSCRegionEncoder.isAvailable else { return }
+        GSCRegionEncoder.releaseCachedResources()
+        defer { GSCRegionEncoder.releaseCachedResources() }
+
+        // 1. Odd-dimension `201×129` grid (`4×3 = 12` tiles): covered even `192×128` rect (`3×2 = 6`
+        //    tiles) settles via persistent `GSC4` `q = 1` overlay while uncovered odd right/bottom
+        //    edge tiles (`6` tiles) settle via lossless `VP8L` canvas datagrams.
+        do {
+            let oddW = 201, oddH = 129
+            let engineQueue = DispatchQueue(label: "test.gsc4.persistent.odd")
+            var faults = FaultConfig()
+            faults.latencyMinUS = 1_000
+            faults.latencyMaxUS = 1_000
+            let link = InProcLink(faults: faults)
+
+            let host = HostEngine(
+                width: oddW, height: oddH, transport: link.a,
+                videoEncoderFactory: { codec in
+                    codec == VideoCodec.gsc4 ? GSCRegionEncoder(callbackQueue: engineQueue) : nil
+                },
+                videoCodecPreference: [VideoCodec.gsc4]
+            )
+            host.crispLANMotionGating = false
+            host.assumeFastLinkForTests()
+
+            let viewer = ViewerEngine(
+                transport: link.b,
+                videoDecoders: ViewerVideoDecoders(caps: WireCaps.videoGSC4) { codec in
+                    codec == VideoCodec.gsc4 ? GSCRegionDecoder(backend: .cpu) : nil
+                }
+            )
+            link.a.onControl = { [weak host] data in host?.handleControl(data, nowUS: link.nowUS) }
+            link.b.onControl = { [weak viewer] data in viewer?.handleControl(data, nowUS: link.nowUS) }
+            link.b.onDatagram = { [weak viewer] data in viewer?.handleDatagram(data, nowUS: link.nowUS) }
+            link.b.onVideo = { [weak viewer] data in viewer?.handleVideo(data, nowUS: link.nowUS) }
+
+            func stepOdd(byUS delta: UInt64) throws {
+                var remaining = delta
+                while remaining > 0 {
+                    try #require(Self.waitForEncoderDrain(host, on: engineQueue))
+                    let chunk = min(remaining, 20_000)
+                    engineQueue.sync {
+                        let target = link.nowUS + chunk
+                        while link.nowUS < target {
+                            let next = min(target, link.nowUS + 5_000)
+                            link.advance(toUS: next)
+                            viewer.tick(nowUS: link.nowUS)
+                            host.tick(nowUS: link.nowUS)
+                        }
+                    }
+                    remaining -= chunk
+                }
+                try #require(Self.waitForEncoderDrain(host, on: engineQueue))
+            }
+
+            engineQueue.sync { host.start(nowUS: 0) }
+            try stepOdd(byUS: 50_000)
+            try #require(engineQueue.sync { host.state == .running && viewer.state == .running })
+
+            // Tick 0 forms cold-start `192×128` GSC4 region; tick 1 (`dirtyRects: nil`) ships uncovered
+            // odd-edge tiles (`col == 3 || row == 2`) via lossless VP8L datagrams into `ViewerEngine.canvas`.
+            var oddFrame = Self.richTexturedFrame(3, width: oddW, height: oddH)
+            for s in 3...4 {
+                oddFrame = Self.richTexturedFrame(s, width: oddW, height: oddH)
+                engineQueue.sync {
+                    oddFrame.withUnsafeBytes { raw in
+                        host.encodeTick(frame: raw, bytesPerRow: oddW * 4, dirtyRects: nil,
+                                        captureTimestampUS: link.nowUS, nowUS: link.nowUS)
+                    }
+                }
+                try stepOdd(byUS: 25_000)
+            }
+            try stepOdd(byUS: 900_000)
+
+            engineQueue.sync {
+                let rect = host.activeVideoRegionRect
+                #expect(rect?.x == 0 && rect?.y == 0 && rect?.width == 192 && rect?.height == 128)
+                #expect(host.activeVideoRegionCount == 1 && host.stats.videoRegionsDissolved == 0)
+                #expect(host.hasSettledPersistentVideoRegion)
+                #expect(host.stats.tilesSent >= 6, "uncovered odd-edge tiles must ship via lossless tile datagrams")
+                #expect(viewer.overlayVisibleTileCount == 6)
+
+                for row in 0..<host.grid.rows {
+                    for col in 0..<host.grid.cols {
+                        let idx = row * host.grid.cols + col
+                        let coveredByEvenRegion = col < 3 && row < 2
+                        if coveredByEvenRegion {
+                            #expect(viewer.tileShowsVideo(idx))
+                            #expect(host.ackedHash(forTile: idx) == 0)
+                        } else {
+                            #expect(!viewer.tileShowsVideo(idx))
+                            #expect(host.ackedHash(forTile: idx) != 0,
+                                    "odd-edge tile (\(col),\(row)) must be ACKed on lossless canvas")
+                        }
+                    }
+                }
+                #expect(Self.presentedMatches(viewer, expected: oddFrame),
+                        "201×129 odd-dimension hybrid GSC4 q=1 overlay + VP8L odd-edge canvas must be 100% byte-exact")
+            }
+        }
+
+        // 2. Pre-formation lossy tiles (`pendingLossyTiles > 0`) clear via `clearLossyPendingForExactOverlay`
+        //    once persistent `GSC4` reaches `sb_non_exact == 0`, while preserving `ackedHash == 0` so both
+        //    `dissolveRegion` and `videoChannelReset()` repaint `ViewerEngine.canvas` 100% byte-exact!
+        for useChannelReset in [false, true] {
+            GSCRegionEncoder.releaseCachedResources()
+            let width = 512, height = 256 // 32 tiles
+            let engineQueue = DispatchQueue(label: "test.gsc4.lossypending.\(useChannelReset)")
+            var faults = FaultConfig()
+            faults.latencyMinUS = 1_000
+            faults.latencyMaxUS = 1_000
+            let link = InProcLink(faults: faults)
+
+            let host = HostEngine(
+                width: width, height: height, transport: link.a,
+                videoEncoderFactory: { codec in
+                    codec == VideoCodec.gsc4 ? GSCRegionEncoder(callbackQueue: engineQueue) : nil
+                },
+                videoCodecPreference: [VideoCodec.gsc4]
+            )
+            host.coldStartKeyframes = false
+            host.crispLANMotionGating = false
+            host.assumeFastLinkForTests()
+
+            let viewer = ViewerEngine(
+                transport: link.b,
+                videoDecoders: ViewerVideoDecoders(caps: WireCaps.videoGSC4) { codec in
+                    codec == VideoCodec.gsc4 ? GSCRegionDecoder(backend: .cpu) : nil
+                }
+            )
+            link.a.onControl = { [weak host] data in host?.handleControl(data, nowUS: link.nowUS) }
+            link.b.onControl = { [weak viewer] data in viewer?.handleControl(data, nowUS: link.nowUS) }
+            link.b.onDatagram = { [weak viewer] data in viewer?.handleDatagram(data, nowUS: link.nowUS) }
+            link.b.onVideo = { [weak viewer] data in viewer?.handleVideo(data, nowUS: link.nowUS) }
+
+            func stepLossy(byUS delta: UInt64) throws {
+                var remaining = delta
+                while remaining > 0 {
+                    try #require(Self.waitForEncoderDrain(host, on: engineQueue))
+                    let chunk = min(remaining, 20_000)
+                    engineQueue.sync {
+                        let target = link.nowUS + chunk
+                        while link.nowUS < target {
+                            let next = min(target, link.nowUS + 5_000)
+                            link.advance(toUS: next)
+                            viewer.tick(nowUS: link.nowUS)
+                            host.tick(nowUS: link.nowUS)
+                        }
+                    }
+                    remaining -= chunk
+                }
+                try #require(Self.waitForEncoderDrain(host, on: engineQueue))
+            }
+
+            engineQueue.sync { host.start(nowUS: 0) }
+            try stepLossy(byUS: 50_000)
+            try #require(engineQueue.sync { host.state == .running && viewer.state == .running })
+
+            // Temporarily hold Rung-2 suppression (`< lossySettleStillUS = 1.0 s`) so 4 churning ticks
+            // emit transient lossy VP8 tiles onto `ViewerEngine.canvas` (`pendingLossyTiles == 32`).
+            engineQueue.sync {
+                host.requestDeliveryReports = false
+                host.videoRecoveryRung = 2
+                host.videoSuppressedUntilUS = link.nowUS + 250_000
+            }
+            var curFrame = Self.richTexturedFrame(1, width: width, height: height)
+            for s in 1...4 {
+                curFrame = Self.richTexturedFrame(s, width: width, height: height)
+                engineQueue.sync {
+                    curFrame.withUnsafeBytes { raw in
+                        host.encodeTick(frame: raw, bytesPerRow: width * 4, dirtyRects: nil,
+                                        captureTimestampUS: link.nowUS, nowUS: link.nowUS)
+                    }
+                }
+                try stepLossy(byUS: 16_000)
+            }
+            engineQueue.sync {
+                #expect(host.activeVideoRegionCount == 0)
+                #expect(host.stats.lossyTilesSent > 0 && viewer.stats.lossyTilesApplied > 0)
+                #expect(host.pendingLossyTiles == host.grid.count)
+            }
+
+            // Advance past the 250 ms suppression window (still well before `lossySettleStillUS = 1.0 s`)
+            // and drive churning motion so persistent `GSC4` forms over the lossy canvas!
+            try stepLossy(byUS: 220_000)
+            for s in 5...6 {
+                curFrame = Self.richTexturedFrame(s, width: width, height: height)
+                engineQueue.sync {
+                    curFrame.withUnsafeBytes { raw in
+                        host.encodeTick(frame: raw, bytesPerRow: width * 4, dirtyRects: nil,
+                                        captureTimestampUS: link.nowUS, nowUS: link.nowUS)
+                    }
+                }
+                try stepLossy(byUS: 20_000)
+            }
+            engineQueue.sync {
+                #expect(host.activeVideoRegionCount == 1)
+                #expect(host.pendingLossyTiles == host.grid.count,
+                        "lossy GSC4 frames (q > 1) must NOT prematurely clear pre-formation pendingLossyTiles")
+                #expect(!host.hasSettledPersistentVideoRegion)
+            }
+
+            // Settle persistent `GSC4` to `q = 1` (`sb_non_exact == 0`): `clearLossyPendingForExactOverlay`
+            // clears `pendingLossyTiles -> 0` while preserving `ackedHash == 0` on all 32 tiles!
+            try stepLossy(byUS: 900_000)
+            engineQueue.sync {
+                #expect(host.activeVideoRegionCount == 1 && host.stats.videoRegionsDissolved == 0)
+                #expect(host.pendingLossyTiles == 0, "exact q=1 overlay must clear pre-formation pendingLossyTiles")
+                #expect(host.hasSettledPersistentVideoRegion)
+                #expect(Self.presentedMatches(viewer, expected: curFrame))
+                #expect(!Self.canvasMatches(viewer, expected: curFrame),
+                        "ViewerEngine.canvas still holds stale pre-formation lossy VP8 pixels")
+                for idx in 0..<host.grid.count {
+                    #expect(host.ackedHash(forTile: idx) == 0,
+                            "ackedHash must remain 0 so later forced dissolve repaints stale lossy canvas")
+                }
+            }
+
+            // Now force region teardown via `dissolveRegion` or `videoChannelReset()` and verify
+            // `ackedHash == 0` schedules and repaints all 32 canvas tiles 100% byte-exact!
+            engineQueue.sync {
+                if useChannelReset {
+                    _ = link.dropVideoInFlight()
+                    viewer.resetVideoStream()
+                    host.videoChannelReset()
+                } else {
+                    host.dissolveRegion(nowUS: link.nowUS)
+                }
+                #expect(host.activeVideoRegionCount == 0)
+                #expect(host.pendingRepaintTiles == host.grid.count)
+            }
+            for step in 0..<40 {
+                try stepLossy(byUS: 25_000)
+                let done = engineQueue.sync { () -> Bool in
+                    curFrame.withUnsafeBytes { raw in
+                        host.encodeTick(frame: raw, bytesPerRow: width * 4,
+                                        dirtyRects: step % 3 == 0 ? nil : [],
+                                        captureTimestampUS: link.nowUS, nowUS: link.nowUS)
+                    }
+                    return host.pendingRepaintTiles == 0
+                        && host.openBatchCount == 0
+                        && link.pendingDatagramCount == 0
+                }
+                if done { break }
+            }
+            try stepLossy(byUS: 50_000)
+            engineQueue.sync {
+                #expect(host.activeVideoRegionCount == 0 && viewer.overlayVisibleTileCount == 0)
+                #expect(Self.canvasMatches(viewer, expected: curFrame),
+                        "forced \(useChannelReset ? "videoChannelReset" : "dissolveRegion") must repaint canvas 100% byte-exact")
+                for idx in 0..<host.grid.count {
+                    #expect(host.ackedHash(forTile: idx) != 0)
+                }
+            }
+        }
+
+        // 3. Legacy dissolve fallback when `persistentGSC4Enabled = false` (`GLASSACT_NO_PERSISTENT_GSC4=1`).
+        do {
+            GSCRegionEncoder.releaseCachedResources()
+            let width = 512, height = 256
+            let engineQueue = DispatchQueue(label: "test.gsc4.legacy.dissolve")
+            var faults = FaultConfig()
+            faults.latencyMinUS = 1_000
+            faults.latencyMaxUS = 1_000
+            let link = InProcLink(faults: faults)
+
+            let host = HostEngine(
+                width: width, height: height, transport: link.a,
+                videoEncoderFactory: { codec in
+                    codec == VideoCodec.gsc4 ? GSCRegionEncoder(callbackQueue: engineQueue) : nil
+                },
+                videoCodecPreference: [VideoCodec.gsc4]
+            )
+            host.persistentGSC4Enabled = false
+            host.crispLANMotionGating = false
+            host.assumeFastLinkForTests()
+
+            let viewer = ViewerEngine(
+                transport: link.b,
+                videoDecoders: ViewerVideoDecoders(caps: WireCaps.videoGSC4) { codec in
+                    codec == VideoCodec.gsc4 ? GSCRegionDecoder(backend: .cpu) : nil
+                }
+            )
+            link.a.onControl = { [weak host] data in host?.handleControl(data, nowUS: link.nowUS) }
+            link.b.onControl = { [weak viewer] data in viewer?.handleControl(data, nowUS: link.nowUS) }
+            link.b.onDatagram = { [weak viewer] data in viewer?.handleDatagram(data, nowUS: link.nowUS) }
+            link.b.onVideo = { [weak viewer] data in viewer?.handleVideo(data, nowUS: link.nowUS) }
+
+            func stepLegacy(byUS delta: UInt64) throws {
+                var remaining = delta
+                while remaining > 0 {
+                    try #require(Self.waitForEncoderDrain(host, on: engineQueue))
+                    let chunk = min(remaining, 20_000)
+                    engineQueue.sync {
+                        let target = link.nowUS + chunk
+                        while link.nowUS < target {
+                            let next = min(target, link.nowUS + 5_000)
+                            link.advance(toUS: next)
+                            viewer.tick(nowUS: link.nowUS)
+                            host.tick(nowUS: link.nowUS)
+                        }
+                    }
+                    remaining -= chunk
+                }
+                try #require(Self.waitForEncoderDrain(host, on: engineQueue))
+            }
+
+            engineQueue.sync { host.start(nowUS: 0) }
+            try stepLegacy(byUS: 50_000)
+            let legacyFrame = Self.richTexturedFrame(7, width: width, height: height)
+            engineQueue.sync {
+                legacyFrame.withUnsafeBytes { raw in
+                    host.encodeTick(frame: raw, bytesPerRow: width * 4, dirtyRects: nil,
+                                    captureTimestampUS: link.nowUS, nowUS: link.nowUS)
+                }
+            }
+            try stepLegacy(byUS: 2_600_000)
+            for step in 0..<30 {
+                try stepLegacy(byUS: 25_000)
+                let done = engineQueue.sync { () -> Bool in
+                    legacyFrame.withUnsafeBytes { raw in
+                        host.encodeTick(frame: raw, bytesPerRow: width * 4,
+                                        dirtyRects: step % 3 == 0 ? nil : [],
+                                        captureTimestampUS: link.nowUS, nowUS: link.nowUS)
+                    }
+                    return host.pendingRepaintTiles == 0 && host.openBatchCount == 0 && link.pendingDatagramCount == 0
+                }
+                if done { break }
+            }
+            try stepLegacy(byUS: 50_000)
+            engineQueue.sync {
+                #expect(host.stats.gscLosslessSettleFrames == 0)
+                #expect(host.stats.gscLosslessSettlesCompleted == 0)
+                #expect(!host.hasSettledPersistentVideoRegion)
+                #expect(host.stats.videoRegionsDissolved == 1 && host.activeVideoRegionCount == 0)
+                #expect(viewer.overlayVisibleTileCount == 0)
+                #expect(Self.canvasMatches(viewer, expected: legacyFrame))
+            }
+        }
+
+        // 4. Thin-link `< 6 Mbit/s` budget guard: when an explicit thin rate cap makes estimated
+        //    full-grid `q = 1` (`TX_IDTX`) settle exceed `15 s` (`512×256` = `128` SB32s × `768 B`
+        //    = `98.3 KB` > `5,500 B/s × 15 s = 82.5 KB`, while staying above the `<= 350 kbps`
+        //    ultra-thin bar at `360 kbps` = `45,000 B/s` on a larger grid or `45,000 B/s` on `1280×768`
+        //    = `960` SB32s × `768 B` = `737 KB` > `675 KB`), quiescence yields to perceptual `VP8L`
+        //    dissolve + byte-exact canvas settle.
+        do {
+            GSCRegionEncoder.releaseCachedResources()
+            let width = 1280, height = 768 // 960 SB32s × 768 B = 737,280 B > 45,000 B/s × 15 s (675,000 B)
+            let engineQueue = DispatchQueue(label: "test.gsc4.thin.budget.dissolve")
+            var faults = FaultConfig()
+            faults.latencyMinUS = 5_000
+            faults.latencyMaxUS = 5_000
+            let link = InProcLink(faults: faults)
+
+            let host = HostEngine(
+                width: width, height: height, transport: link.a,
+                videoEncoderFactory: { codec in
+                    codec == VideoCodec.gsc4 ? GSCRegionEncoder(callbackQueue: engineQueue) : nil
+                },
+                videoCodecPreference: [VideoCodec.gsc4]
+            )
+            host.rateLimit = .capped(bytesPerSecond: 45_000) // 360 kbps (> 350 kbps ultra-thin bar, < 6 Mbit/s)
+            host.crispLANMotionGating = false
+
+            let viewer = ViewerEngine(
+                transport: link.b,
+                videoDecoders: ViewerVideoDecoders(caps: WireCaps.videoGSC4) { codec in
+                    codec == VideoCodec.gsc4 ? GSCRegionDecoder(backend: .cpu) : nil
+                }
+            )
+            link.a.onControl = { [weak host] data in host?.handleControl(data, nowUS: link.nowUS) }
+            link.b.onControl = { [weak viewer] data in viewer?.handleControl(data, nowUS: link.nowUS) }
+            link.b.onDatagram = { [weak viewer] data in viewer?.handleDatagram(data, nowUS: link.nowUS) }
+            link.b.onVideo = { [weak viewer] data in viewer?.handleVideo(data, nowUS: link.nowUS) }
+
+            func stepThin(byUS delta: UInt64) throws {
+                var remaining = delta
+                while remaining > 0 {
+                    try #require(Self.waitForEncoderDrain(host, on: engineQueue))
+                    let chunk = min(remaining, 25_000)
+                    engineQueue.sync {
+                        let target = link.nowUS + chunk
+                        while link.nowUS < target {
+                            let next = min(target, link.nowUS + 5_000)
+                            link.advance(toUS: next)
+                            viewer.tick(nowUS: link.nowUS)
+                            host.tick(nowUS: link.nowUS)
+                        }
+                    }
+                    remaining -= chunk
+                }
+                try #require(Self.waitForEncoderDrain(host, on: engineQueue))
+            }
+
+            engineQueue.sync { host.start(nowUS: 0) }
+            try stepThin(byUS: 50_000)
+            let thinFrame = Self.syntheticFrame(2, width: width, height: height)
+            engineQueue.sync {
+                thinFrame.withUnsafeBytes { raw in
+                    host.encodeTick(frame: raw, bytesPerRow: width * 4, dirtyRects: nil,
+                                    captureTimestampUS: link.nowUS, nowUS: link.nowUS)
+                }
+            }
+            try stepThin(byUS: 2_600_000)
+            for step in 0..<80 {
+                try stepThin(byUS: 50_000)
+                let done = engineQueue.sync { () -> Bool in
+                    thinFrame.withUnsafeBytes { raw in
+                        host.encodeTick(frame: raw, bytesPerRow: width * 4,
+                                        dirtyRects: step % 3 == 0 ? nil : [],
+                                        captureTimestampUS: link.nowUS, nowUS: link.nowUS)
+                    }
+                    return host.activeVideoRegionCount == 0
+                        && host.pendingRepaintTiles == 0
+                        && host.openBatchCount == 0
+                        && link.pendingDatagramCount == 0
+                }
+                if done { break }
+            }
+            try stepThin(byUS: 50_000)
+            engineQueue.sync {
+                #expect(host.stats.gscLosslessSettleFrames == 0)
+                #expect(host.stats.videoRegionsDissolved == 1 && host.activeVideoRegionCount == 0)
+                #expect(viewer.overlayVisibleTileCount == 0)
+                #expect(Self.canvasMatches(viewer, expected: thinFrame))
+            }
+        }
     }
 }

@@ -424,6 +424,7 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
     if opts.has("no-codec-upgrade") { host.upgradesLiveRegions = false }
     if opts.has("no-tandem") { host.tandemEnabled = false }
     if opts.has("no-perceptual-settle") { host.perceptualSettleEnabled = false }
+    if opts.has("no-persistent-gsc4") { host.persistentGSC4Enabled = false }
     // The resolution rung (§4.9): the app would halve the capture here; the
     // loop only reports when it would have.
     nonisolated(unsafe) var autoScaleUS: UInt64?
@@ -645,14 +646,48 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
     var perceptualAfterUS: [UInt64] = []
     var visibleExactAfterUS: [UInt64] = []
     var stillPeriods = 0
-    func viewerExact() -> Bool {
-        guard viewer.overlayVisibleTileCount == 0 else { return false }
-        return viewer.withCanvas { canvas in
-            lastFrame.withUnsafeBytes { expected in
-                canvas.count == expected.count
-                    && memcmp(canvas.baseAddress, expected.baseAddress, expected.count) == 0
+    func viewerPresentedExact() -> Bool {
+        viewer.withPresentSources { canvas, overlay, showsOverlay in
+            lastFrame.withUnsafeBytes { expected -> Bool in
+                guard canvas.count == expected.count,
+                      let expBase = expected.baseAddress?.assumingMemoryBound(to: UInt8.self),
+                      let canvasBase = canvas.baseAddress?.assumingMemoryBound(to: UInt8.self)
+                else { return false }
+                guard let overlayBase = overlay?.baseAddress?.assumingMemoryBound(to: UInt8.self) else {
+                    return memcmp(canvasBase, expBase, expected.count) == 0
+                }
+                if viewer.overlayVisibleTileCount == evalGrid.count {
+                    return memcmp(overlayBase, expBase, expected.count) == 0
+                }
+                let rowBytes = width * 4
+                for idx in 0..<evalGrid.count {
+                    let (x0, y0, tw, th) = evalGrid.rect(of: idx)
+                    let shownBase = showsOverlay(idx) ? overlayBase : canvasBase
+                    let spanBytes = tw * 4
+                    for r in 0..<th {
+                        let off = (y0 + r) * rowBytes + x0 * 4
+                        if memcmp(shownBase + off, expBase + off, spanBytes) != 0 {
+                            return false
+                        }
+                    }
+                }
+                return true
             }
         } ?? false
+    }
+    func viewerExact() -> Bool {
+        if viewer.overlayVisibleTileCount == 0 {
+            return viewer.withCanvas { canvas in
+                lastFrame.withUnsafeBytes { expected in
+                    canvas.count == expected.count
+                        && memcmp(canvas.baseAddress, expected.baseAddress, expected.count) == 0
+                }
+            } ?? false
+        }
+        guard host.hasSettledPersistentVideoRegion, link.pendingVideoCount == 0 else {
+            return false
+        }
+        return viewerPresentedExact()
     }
     func viewerPerceptualStatus(needJND: Bool, needVisibleExact: Bool) -> (jndSettled: Bool, visibleExact: Bool) {
         guard trackPerceptualMilestones, (needJND || needVisibleExact) else {
@@ -825,8 +860,10 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
                             dirtyRects: nil, captureTimestampUS: link.nowUS, nowUS: link.nowUS)
             drainVTOutput()
             sinceEncodeMS = 0
+            let videoSettled = host.activeVideoRegionCount == 0
+                || (host.hasSettledPersistentVideoRegion && link.pendingVideoCount == 0)
             if host.openBatchCount == 0 && host.stats.lastTickQualifiedTiles == 0
-                && host.activeVideoRegionCount == 0 && host.pendingRepaintTiles == 0
+                && videoSettled && host.pendingRepaintTiles == 0
                 && host.pendingLossyTiles == 0
                 && !host.keyframeInFlight
                 && link.pendingDatagramCount == 0 {
@@ -856,12 +893,17 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
         sinceEncodeMS += 1
     }
 
-    let identical = viewer.withCanvas { canvas in
-        lastFrame.withUnsafeBytes { expected in
-            canvas.count == expected.count
-                && memcmp(canvas.baseAddress, expected.baseAddress, expected.count) == 0
-        }
-    } ?? false
+    let identical: Bool
+    if host.hasSettledPersistentVideoRegion {
+        identical = viewerPresentedExact()
+    } else {
+        identical = viewer.withCanvas { canvas in
+            lastFrame.withUnsafeBytes { expected in
+                canvas.count == expected.count
+                    && memcmp(canvas.baseAddress, expected.baseAddress, expected.count) == 0
+            }
+        } ?? false
+    }
 
     if !identical {
         // Divergence forensics: which tiles differ, and what does each side
@@ -870,13 +912,14 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
         var divergent: [Int] = []
         var tileBuf = [UInt8](repeating: 0, count: 64 * 64 * 4)
         var frameTileBuf = [UInt8](repeating: 0, count: 64 * 64 * 4)
-        viewer.withCanvas { canvas in
+        viewer.withPresentSources { canvas, overlay, showsOverlay in
             lastFrame.withUnsafeBytes { expected in
                 for idx in 0..<grid.count {
                     let (x, y, tw, th) = grid.rect(of: idx)
                     let n = tw * th * 4
+                    let shown = (showsOverlay(idx) && overlay != nil) ? overlay! : canvas
                     tileBuf.withUnsafeMutableBytes { d in
-                        _ = TileOps.extract(src: canvas, bytesPerRow: width * 4, x: x, y: y, tw: tw, th: th, into: d)
+                        _ = TileOps.extract(src: shown, bytesPerRow: width * 4, x: x, y: y, tw: tw, th: th, into: d)
                     }
                     frameTileBuf.withUnsafeMutableBytes { d in
                         _ = TileOps.extract(src: expected, bytesPerRow: width * 4, x: x, y: y, tw: tw, th: th, into: d)
@@ -988,6 +1031,11 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
               + "after the last frame \(finalPerceptualUS.map { "\($0 / 1000) ms" } ?? "never")")
         print("  time to visible-exact (RGB): \(vis.count)/\(stillPeriods) still periods  p50 \(visP50)  max \(visMax)  "
               + "after the last frame \(finalVisibleExactUS.map { "\($0 / 1000) ms" } ?? "never")")
+    }
+    if host.stats.gscLosslessSettleFrames > 0 || host.stats.gscLosslessSettlesCompleted > 0 {
+        print("  gsc4 in-stream lossless settle: \(host.stats.gscLosslessSettleFrames) q=1 slice(s) · "
+              + "\(host.stats.gscLosslessSettlesCompleted) exact settle(s) · "
+              + "persistent settled \(host.hasSettledPersistentVideoRegion)")
     }
     if host.stats.perceptualSettlesScored > 0 {
         print("  perceptual settle: \(host.stats.perceptualSettlesScored) dissolves scored · "
@@ -1140,6 +1188,8 @@ final class BenchPipelinedEncoder: VideoRegionEncoder {
     var adaptiveEffortTier: Int { inner.adaptiveEffortTier }
     var isComputeOverloaded: Bool { inner.isComputeOverloaded }
     var needsPostMotionRefine: Bool { inner.needsPostMotionRefine }
+    var supportsInStreamLosslessSettle: Bool { inner.supportsInStreamLosslessSettle }
+    var needsLosslessSettle: Bool { inner.needsLosslessSettle }
 
     func start(width: Int, height: Int,
                onFrame: @escaping ([UInt8], Bool, [UInt8]?) -> Void) -> Bool {
@@ -1187,6 +1237,10 @@ final class BenchPipelinedEncoder: VideoRegionEncoder {
     func setReducedFrames(_ allowed: Bool) { inner.setReducedFrames(allowed) }
     func setCompactSyncRecovery(_ on: Bool) { inner.setCompactSyncRecovery(on) }
     func noteRefreshSync() { inner.noteRefreshSync() }
+    @discardableResult
+    func armProgressiveLosslessSettle(maxWakeSuperblocks32: Int) -> Bool {
+        inner.armProgressiveLosslessSettle(maxWakeSuperblocks32: maxWakeSuperblocks32)
+    }
     func armInitialStartupRefineIfNeeded() -> Bool { inner.armInitialStartupRefineIfNeeded() }
     func setColorMode(_ mode: ColorMode) {
         colorMode = mode

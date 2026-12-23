@@ -20,6 +20,7 @@ typedef struct GGSCEncodeInfo {
     uint16_t _pad;
     uint32_t sb_changed;
     uint32_t sb_total;
+    uint32_t sb_non_exact;
     double gpu_exec_s;
     double total_s;
 } GGSCEncodeInfo;
@@ -64,6 +65,9 @@ void ggsc_metal_encoder_reset(GGSCMetalEncoder *enc, uint8_t initial_q, int enab
 void ggsc_metal_encoder_set_q(GGSCMetalEncoder *enc, uint8_t q);
 void ggsc_metal_encoder_set_refine_pass(GGSCMetalEncoder *enc, int enable);
 void ggsc_metal_encoder_set_rate_flags(GGSCMetalEncoder *enc, uint32_t flags);
+void ggsc_metal_encoder_set_lossless_wake_budget(GGSCMetalEncoder *enc, uint32_t max_wake_sbs);
+typedef void (*GGSCBytesCallback)(const uint8_t *bytes, size_t len, void *ctx);
+
 int ggsc_metal_encoder_encode_bgra(
     GGSCMetalEncoder *enc,
     const uint8_t *bgra,
@@ -75,6 +79,30 @@ int ggsc_metal_encoder_encode_bgra(
     const uint8_t **out_ptr,
     size_t *out_len,
     GGSCEncodeInfo *out_info
+);
+GGSCExternalBuffer *ggsc_metal_encoder_create_external_buffer(
+    const GGSCMetalEncoder *enc,
+    uint8_t *base_ptr,
+    size_t byte_len
+);
+int ggsc_metal_encoder_prepare_frame(
+    GGSCMetalEncoder *enc,
+    uint32_t rans_slot,
+    const GGSCExternalBuffer *src_ext,
+    const uint8_t *fallback_bgra,
+    size_t fallback_bgra_len,
+    size_t src_row_bytes,
+    uint32_t width,
+    uint32_t height,
+    int force_key,
+    GGSCEncodeInfo *out_info
+);
+int ggsc_metal_encoder_finish_rans(
+    const GGSCMetalEncoder *enc,
+    uint32_t rans_slot,
+    GGSCBytesCallback on_bytes,
+    void *cb_ctx,
+    double *out_rans_s
 );
 int ggsc_metal_encoder_score_tiles_64(
     GGSCMetalEncoder *enc,

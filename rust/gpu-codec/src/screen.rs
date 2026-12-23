@@ -1277,6 +1277,10 @@ pub fn fit_palette_8x8(
         return Some((PaletteBlock { colors, indices }, 0.0));
     }
 
+    if qstep <= 4 {
+        return None;
+    }
+
     // Guard lossy 2..4-color k-means against smooth gradients/shadows: require a genuine flat
     // background cluster (`max_cnt >= 10 && top8_cov >= 20`) and a sharp 1-pixel contrast step
     // (`max_step * 2 >= y_range && y_range >= 40`) so smooth ramps stay on DCT + postfilter.

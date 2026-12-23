@@ -401,9 +401,18 @@ public final class HostShareServer: @unchecked Sendable {
     private var warnedNoAccessibility = false
 
     // `encodeQueue`-confined session state
+    private enum PendingInboundControl {
+        case raw(Data, UInt64)
+        case validated(ControlMessage, UInt64)
+    }
+    private static let maxPendingPreEngineControls = 32
+    private static let maxPendingPreEngineControlBytes = 65_536
+
     private var engine: HostEngine?
     private var sessionTransport: (any HostSessionTransport)?
     private var engineAwaitsFrame: (any HostSessionTransport)?
+    private var pendingPreEngineControls: [PendingInboundControl] = []
+    private var pendingPreEngineControlBytes = 0
     private var engineStartPending = false
     private var engineAwaitedSinceUS: UInt64 = 0
     private var viewerConnectedUS: UInt64 = 0
@@ -1313,6 +1322,29 @@ public final class HostShareServer: @unchecked Sendable {
         }
     }
 
+    private func clearPendingPreEngineControls() {
+        pendingPreEngineControls.removeAll(keepingCapacity: false)
+        pendingPreEngineControlBytes = 0
+    }
+
+    private func drainPendingPreEngineControls(onto engine: HostEngine, transport: any HostSessionTransport) {
+        guard !pendingPreEngineControls.isEmpty else { return }
+        let queued = pendingPreEngineControls
+        clearPendingPreEngineControls()
+        for item in queued {
+            let wasRunning = engine.state == .running
+            switch item {
+            case let .raw(data, arrivedUS):
+                engine.handleControl(data, nowUS: arrivedUS)
+            case let .validated(message, arrivedUS):
+                engine.handleControlMessage(message, nowUS: arrivedUS)
+            }
+            if !wasRunning && engine.state == .running {
+                noteHandshakeCompleteOnEncodeQueue(transport: transport)
+            }
+        }
+    }
+
     private func engineForFrameOnEncodeQueue(width: Int, height: Int) -> HostEngine? {
         if let waiting = engineAwaitsFrame, engine == nil {
             engineAwaitsFrame = nil
@@ -1322,6 +1354,7 @@ public final class HostShareServer: @unchecked Sendable {
                 engineStartPending = false
                 made.unlockAvailable = canRemoteUnlock(peer: waiting.peerCertificate)
                 made.start(nowUS: MonotonicClock.nowUS)
+                drainPendingPreEngineControls(onto: made, transport: waiting)
             }
         }
         return engine
@@ -2265,14 +2298,22 @@ public final class HostShareServer: @unchecked Sendable {
             guard let self else { return }
             let arrivedUS = MonotonicClock.nowUS
             self.encodeQueue.async { [weak self, weak transport] in
-                guard let self,
-                      let engine = HostControlDelivery.engine(current: self.engine,
-                                                              sessionTransport: self.sessionTransport,
-                                                              deliveredBy: transport) else { return }
-                let wasRunning = engine.state == .running
-                engine.handleControl(data, nowUS: arrivedUS)
-                if !wasRunning && engine.state == .running {
-                    self.noteHandshakeCompleteOnEncodeQueue(transport: transport)
+                guard let self else { return }
+                if let engine = HostControlDelivery.engine(current: self.engine,
+                                                           sessionTransport: self.sessionTransport,
+                                                           deliveredBy: transport) {
+                    let wasRunning = engine.state == .running
+                    engine.handleControl(data, nowUS: arrivedUS)
+                    if !wasRunning && engine.state == .running {
+                        self.noteHandshakeCompleteOnEncodeQueue(transport: transport)
+                    }
+                } else if let transport,
+                          self.sessionTransport === transport,
+                          self.engineAwaitsFrame === transport,
+                          self.pendingPreEngineControls.count < Self.maxPendingPreEngineControls,
+                          self.pendingPreEngineControlBytes + data.count <= Self.maxPendingPreEngineControlBytes {
+                    self.pendingPreEngineControls.append(.raw(data, arrivedUS))
+                    self.pendingPreEngineControlBytes += data.count
                 }
             }
         }
@@ -2280,14 +2321,20 @@ public final class HostShareServer: @unchecked Sendable {
             guard let self else { return }
             let arrivedUS = MonotonicClock.nowUS
             self.encodeQueue.async { [weak self, weak transport] in
-                guard let self,
-                      let engine = HostControlDelivery.engine(current: self.engine,
-                                                              sessionTransport: self.sessionTransport,
-                                                              deliveredBy: transport) else { return }
-                let wasRunning = engine.state == .running
-                engine.handleControlMessage(message, nowUS: arrivedUS)
-                if !wasRunning && engine.state == .running {
-                    self.noteHandshakeCompleteOnEncodeQueue(transport: transport)
+                guard let self else { return }
+                if let engine = HostControlDelivery.engine(current: self.engine,
+                                                           sessionTransport: self.sessionTransport,
+                                                           deliveredBy: transport) {
+                    let wasRunning = engine.state == .running
+                    engine.handleControlMessage(message, nowUS: arrivedUS)
+                    if !wasRunning && engine.state == .running {
+                        self.noteHandshakeCompleteOnEncodeQueue(transport: transport)
+                    }
+                } else if let transport,
+                          self.sessionTransport === transport,
+                          self.engineAwaitsFrame === transport,
+                          self.pendingPreEngineControls.count < Self.maxPendingPreEngineControls {
+                    self.pendingPreEngineControls.append(.validated(message, arrivedUS))
                 }
             }
         }
@@ -2357,6 +2404,13 @@ public final class HostShareServer: @unchecked Sendable {
         if options.capabilities.contains(.textFocus) { textFocusWatch.refreshGateNow() }
         if let transport, options.capabilities.contains(.displayChoice) {
             displayController.flushPendingDisplaySwitchOnHandshakeComplete(for: transport)
+        }
+        if let transport, options.capabilities.contains(.agentControl) {
+            let tid = ObjectIdentifier(transport)
+            let scope = agentAccess.scope(transportID: tid)
+            if agentAccess.isSessionAgent(for: tid) || agentAccess.isAgentDriving(for: tid) || !scope.control {
+                engine.sendAgentScope(control: scope.control, reason: scope.reason)
+            }
         }
         _ = pipeline.drainRetainedImmediatelyIfReady(engine: engine, nowUS: MonotonicClock.nowUS)
     }
@@ -2435,6 +2489,7 @@ public final class HostShareServer: @unchecked Sendable {
                 guard let self, let activeTransport, self.sessionTransport === activeTransport else { return }
                 self.viewerConnectedUS = connectedUS
                 if shouldAwaitRebuiltCapture {
+                    self.clearPendingPreEngineControls()
                     self.pipeline.clearRetainedFrame()
                     self.pipeline.resetForCaptureStop()
                     self.pipeline.acceptsFrames = true
@@ -2460,6 +2515,7 @@ public final class HostShareServer: @unchecked Sendable {
                         }
                     }
                     engine.start(nowUS: MonotonicClock.nowUS)
+                    self.drainPendingPreEngineControls(onto: engine, transport: activeTransport)
                 } else if self.engineAwaitsFrame === activeTransport {
                     self.engineStartPending = true
                 }
@@ -2585,6 +2641,7 @@ public final class HostShareServer: @unchecked Sendable {
             self?.engine = nil
             self?.sessionTransport = nil
             self?.engineAwaitsFrame = nil
+            self?.clearPendingPreEngineControls()
             self?.engineStartPending = false
         }
         if forDisconnect {

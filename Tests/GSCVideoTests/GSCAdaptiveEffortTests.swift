@@ -43,11 +43,12 @@ import Testing
     }
 
     @Test func baseApple7SeedingClampsFloorTierByResolutionAndBlocksRecoveryBelowFloor() {
-        // >= 1920×1080 on base Apple7 (e.g. 3682×2380 or 1920×1080) starts directly in Tier 2.
+        // >= 1920×1080 on base Apple7 (e.g. 3682×2380 or 1920×1080) starts directly in Tier 2
+        // with `maxPendingFrames == 2` while `interWorkMS < 45 ms` (overlapping GPU+tokenize with rANS).
         var hiRes = GSCAdaptiveEffortPolicy(isBaseApple7: true, pixels: 3682 * 2380)
         #expect(hiRes.floorTier == 2)
         #expect(hiRes.tier == 2)
-        #expect(hiRes.maxPendingFrames == 1)
+        #expect(hiRes.maxPendingFrames == 2)
         #expect(hiRes.allowsPostMotionRefine)
 
         let exactHD = GSCAdaptiveEffortPolicy(isBaseApple7: true, pixels: 1920 * 1080)
@@ -58,7 +59,12 @@ import Testing
             hiRes.observeInter(milliseconds: 5.0, codedShare: 1.0, encodedAtTier: 2, now: 10.0 + Double(i) * 0.05)
         }
         #expect(hiRes.tier == 2)
-        #expect(hiRes.maxPendingFrames == 1)
+        #expect(hiRes.maxPendingFrames == 2)
+
+        // If `interWorkMS >= 45 ms` in Tier 2, `maxPendingFrames` clamps to 1 to avoid queueing slow frames.
+        var slowTier2 = GSCAdaptiveEffortPolicy(isBaseApple7: true, pixels: 3682 * 2380)
+        slowTier2.observeInter(milliseconds: 50.0, codedShare: 0.50, encodedAtTier: 2, now: 1.0)
+        #expect(slowTier2.maxPendingFrames == 1)
 
         // < 1920×1080 on base Apple7 (e.g. 1440×900) starts in Tier 1, can step up to Tier 2,
         // and recovers at most back to floorTier == 1 (never Tier 0).
@@ -70,7 +76,7 @@ import Testing
 
         subHD.observeInter(milliseconds: 125.0, codedShare: 0.90, encodedAtTier: 1, now: 1.0)
         #expect(subHD.tier == 2)
-        #expect(subHD.maxPendingFrames == 1)
+        #expect(subHD.maxPendingFrames == 2, "stepUp resets interWorkMS to 0 (< 45 ms) so 2-slot overlap stays active")
         #expect(subHD.allowsPostMotionRefine)
 
         for i in 0..<16 {
@@ -97,7 +103,7 @@ import Testing
         p.observeInter(milliseconds: 58.0, codedShare: 0.50, encodedAtTier: 1, now: 1.15)
         p.observeInter(milliseconds: 58.0, codedShare: 0.50, encodedAtTier: 1, now: 1.20)
         p.observeInter(milliseconds: 58.0, codedShare: 0.50, encodedAtTier: 1, now: 1.25)
-        #expect(p.tier == 2 && p.maxPendingFrames == 1 && p.allowsPostMotionRefine)
+        #expect(p.tier == 2 && p.maxPendingFrames == 2 && p.allowsPostMotionRefine)
 
         // Quiet < 20% UI ticks and partial 25% windows with projectedFullMS > 22 ms never step down Tier 2.
         for i in 0..<25 {
@@ -890,16 +896,23 @@ import Testing
         }
         #expect(!fastGPU.isComputeOverloaded)
 
-        // 2. HostEngine `hostIsBaseApple7GPU` >= 3.0 MP (`2560×1440` = 3,686,400 px) direct hardware HEVC routing:
+        // 2. HostEngine `hostIsBaseApple7GPU` runs `GSC4` up through 5K (`< 16.0 MP`, e.g. `2560×1440`
+        //    and `3682×2380`), while routing above-5K (`>= 16.0 MP`, e.g. `5120×3200`) or working-set-refused
+        //    grids directly to hardware HEVC:
         final class StubEncoder: VideoRegionEncoder {
             let codecID: UInt8
             var overloaded = false
+            var failStart = false
             var compactSyncEnabled = false
             var isComputeOverloaded: Bool { overloaded }
             private var onFrame: (([UInt8], Bool, [UInt8]?) -> Void)?
             private var sentCfg = false
-            init(codecID: UInt8) { self.codecID = codecID }
+            init(codecID: UInt8, failStart: Bool = false) {
+                self.codecID = codecID
+                self.failStart = failStart
+            }
             func start(width: Int, height: Int, onFrame: @escaping ([UInt8], Bool, [UInt8]?) -> Void) -> Bool {
+                guard !failStart else { return false }
                 self.onFrame = onFrame
                 sentCfg = false
                 return true
@@ -921,9 +934,81 @@ import Testing
             func sendVideo(_ data: Data) {}
         }
 
+        // 2a. `2560×1440` (3.69 MP < 16.0 MP) on base Apple7 now selects GSC4 (no longer pre-empted at 3.0 MP),
+        //     while suppressing 2-region spatial tandem so GPU stays free for GSC4:
+        var retinaM1Codecs: [UInt8] = []
+        let retinaM1 = HostEngine(
+            width: 2560, height: 1440, transport: NullTransport(),
+            videoEncoderFactory: { codec in
+                retinaM1Codecs.append(codec)
+                return StubEncoder(codecID: codec)
+            },
+            videoCodecPreference: [VideoCodec.gsc4, VideoCodec.av1, VideoCodec.hevc],
+            videoAV1FromGlassAct: true
+        )
+        retinaM1.hostIsBaseApple7GPU = true
+        retinaM1.extraHelloCaps |= WireCaps.highRefresh
+        retinaM1.tandemMinPixels = 0
+        retinaM1.crispLANMotionGating = false
+        retinaM1.start(nowUS: 1_000)
+        retinaM1.handleControl(
+            Data(ControlMessage.helloOK(
+                ver: WireVersion.current,
+                caps: WireCaps.highRefresh | WireCaps.videoMultiRegion
+                    | WireCaps.videoGSC4 | WireCaps.videoAV1 | WireCaps.videoAV1GlassAct | WireCaps.videoHEVC,
+                geoMode: GeometryMode.none, geoWidth: 0, geoHeight: 0, geoScale: 1
+            ).encoded()),
+            nowUS: 2_000
+        )
+        #expect(!retinaM1.prefersHardwareHEVCForBaseApple7)
+        #expect(retinaM1.allowedVideoCodecs.first == VideoCodec.gsc4)
+        #expect(!retinaM1.canFormTandem(w: 2560, h: 1440, r0: 0, r1: 21),
+                "base Apple7 must suppress 2-region tandem so GPU stays free")
+        let qhdFrame = [UInt8](repeating: 0x5A, count: 2560 * 1440 * 4)
+        qhdFrame.withUnsafeBytes {
+            retinaM1.encodeTick(frame: $0, bytesPerRow: 2560 * 4, dirtyRects: nil, captureTimestampUS: 10_000, nowUS: 10_000)
+        }
+        #expect(retinaM1.activeVideoCodec == VideoCodec.gsc4 && retinaM1Codecs == [VideoCodec.gsc4])
+
+        // 2b. If GSC4 refuses `start` (`fitsWorkingSet` guard), base Apple7 latches `gsc4UnavailableForCurrentGrid`
+        //     and falls straight to hardware HEVC (skipping AV1 GPU compute):
+        var wsRefusedCodecs: [UInt8] = []
+        let wsRefusedM1 = HostEngine(
+            width: 2560, height: 1440, transport: NullTransport(),
+            videoEncoderFactory: { codec in
+                wsRefusedCodecs.append(codec)
+                return StubEncoder(codecID: codec, failStart: codec == VideoCodec.gsc4)
+            },
+            videoCodecPreference: [VideoCodec.gsc4, VideoCodec.av1, VideoCodec.hevc],
+            videoAV1FromGlassAct: true
+        )
+        wsRefusedM1.hostIsBaseApple7GPU = true
+        wsRefusedM1.crispLANMotionGating = false
+        wsRefusedM1.start(nowUS: 1_000)
+        wsRefusedM1.handleControl(
+            Data(ControlMessage.helloOK(
+                ver: WireVersion.current,
+                caps: WireCaps.videoGSC4 | WireCaps.videoAV1 | WireCaps.videoAV1GlassAct | WireCaps.videoHEVC,
+                geoMode: GeometryMode.none, geoWidth: 0, geoHeight: 0, geoScale: 1
+            ).encoded()),
+            nowUS: 2_000
+        )
+        qhdFrame.withUnsafeBytes {
+            wsRefusedM1.encodeTick(frame: $0, bytesPerRow: 2560 * 4, dirtyRects: nil, captureTimestampUS: 10_000, nowUS: 10_000)
+        }
+        #expect(wsRefusedM1.gsc4UnavailableForCurrentGrid)
+        #expect(wsRefusedM1.prefersHardwareHEVCForBaseApple7)
+        #expect(wsRefusedM1.activeVideoCodec == VideoCodec.hevc)
+        #expect(wsRefusedCodecs == [VideoCodec.gsc4, VideoCodec.hevc],
+                "working-set-refused base Apple7 must skip AV1 GPU compute and instantiate HEVC directly")
+        wsRefusedM1.tick(nowUS: 1_050_000)
+        #expect(wsRefusedM1.activeVideoCodec == VideoCodec.hevc,
+                "working-set-refused base Apple7 must stay on hardware HEVC across 1 Hz upgrade ticks")
+
+        // 2c. Above 5K (`5120×3200` = 16,384,000 px >= `baseApple7HEVCPreferredPixels`) routes directly to HEVC:
         var createdCodecs: [UInt8] = []
         let hiResM1 = HostEngine(
-            width: 2560, height: 1440, transport: NullTransport(),
+            width: 5120, height: 3200, transport: NullTransport(),
             videoEncoderFactory: { codec in
                 createdCodecs.append(codec)
                 return StubEncoder(codecID: codec)
@@ -947,15 +1032,15 @@ import Testing
         )
         #expect(hiResM1.prefersHardwareHEVCForBaseApple7)
         #expect(hiResM1.allowedVideoCodecs.first == VideoCodec.hevc)
-        #expect(!hiResM1.canFormTandem(w: 2560, h: 1440, r0: 0, r1: 21),
+        #expect(!hiResM1.canFormTandem(w: 5120, h: 3200, r0: 0, r1: 49),
                 "base Apple7 must suppress 2-region tandem so GPU stays free")
 
-        let hiFrame = [UInt8](repeating: 0x5A, count: 2560 * 1440 * 4)
+        let hiFrame = [UInt8](repeating: 0x5A, count: 5120 * 3200 * 4)
         hiFrame.withUnsafeBytes {
-            hiResM1.encodeTick(frame: $0, bytesPerRow: 2560 * 4, dirtyRects: nil, captureTimestampUS: 10_000, nowUS: 10_000)
+            hiResM1.encodeTick(frame: $0, bytesPerRow: 5120 * 4, dirtyRects: nil, captureTimestampUS: 10_000, nowUS: 10_000)
         }
         #expect(hiResM1.activeVideoRegionCount == 1 && hiResM1.activeVideoCodec == VideoCodec.hevc)
-        #expect(createdCodecs == [VideoCodec.hevc], "base Apple7 >= 3.0 MP must start directly on HEVC without spinning up GSC4")
+        #expect(createdCodecs == [VideoCodec.hevc], "base Apple7 >= 16.0 MP must start directly on HEVC without spinning up GSC4")
 
         // 1 Hz ticks must NOT upgrade HEVC -> GSC4 while prefersHardwareHEVCForBaseApple7 holds.
         hiResM1.tick(nowUS: 1_050_000)
@@ -966,9 +1051,9 @@ import Testing
         hiResM1.videoRate.clampToMeasuredDrain(bytesPerSecond: 120_000, nowUS: 1_100_000)
         #expect(!hiResM1.prefersHardwareHEVCForBaseApple7)
         #expect(hiResM1.allowedVideoCodecs.first == VideoCodec.gsc4)
-        let hiFrame2 = [UInt8](repeating: 0x6B, count: 2560 * 1440 * 4)
+        let hiFrame2 = [UInt8](repeating: 0x6B, count: 5120 * 3200 * 4)
         hiFrame2.withUnsafeBytes {
-            hiResM1.encodeTick(frame: $0, bytesPerRow: 2560 * 4, dirtyRects: nil, captureTimestampUS: 1_200_000, nowUS: 1_200_000)
+            hiResM1.encodeTick(frame: $0, bytesPerRow: 5120 * 4, dirtyRects: nil, captureTimestampUS: 1_200_000, nowUS: 1_200_000)
         }
         hiResM1.tick(nowUS: 2_150_000)
         #expect(hiResM1.activeVideoCodec == VideoCodec.hevc && createdCodecs == [VideoCodec.hevc],
@@ -1062,7 +1147,9 @@ import Testing
         #expect(sub3MM1.activeVideoCodec == VideoCodec.hevc,
                 "base Apple7 must keep gsc4UnavailableForCurrentGrid latched past 60 s cooldown")
 
-        // 4. Thin (< 1.5 Mbps) base-Apple7 overload step-down selects AV1 directly without HEVC -> AV1 bounce:
+        // 4. Non-ultra-thin (`800 kbps`, `< 1.5 Mbps` but `> 350 kbps`) base-Apple7 overload step-down
+        //    still prefers hardware HEVC over GPU-compute AV1 once `gsc4UnavailableForCurrentGrid` latches,
+        //    while `< 350 kbps` ultra-thin links select AV1 (`80 kbps` compact sync) directly:
         var thinStepDownCodecs: [UInt8] = []
         var thinGSC: StubEncoder?
         let thinM1 = HostEngine(
@@ -1096,10 +1183,47 @@ import Testing
         small1.withUnsafeBytes {
             thinM1.encodeTick(frame: $0, bytesPerRow: 512 * 4, dirtyRects: nil, captureTimestampUS: 26_667, nowUS: 26_667)
         }
-        #expect(thinM1.activeVideoCodec == VideoCodec.av1)
+        #expect(thinM1.activeVideoCodec == VideoCodec.hevc,
+                "base Apple7 with gsc4UnavailableForCurrentGrid outside ultra-thin regime must stay off AV1 GPU compute")
         thinM1.tick(nowUS: 2_000_000)
-        #expect(thinStepDownCodecs == [VideoCodec.gsc4, VideoCodec.av1],
-                "thin-link base-Apple7 overload must step directly to AV1 without bouncing through HEVC")
+        #expect(thinStepDownCodecs == [VideoCodec.gsc4, VideoCodec.hevc])
+
+        var ultraThinCodecs: [UInt8] = []
+        var ultraThinGSC: StubEncoder?
+        let ultraThinM1 = HostEngine(
+            width: 512, height: 320, transport: NullTransport(),
+            videoEncoderFactory: { codec in
+                ultraThinCodecs.append(codec)
+                let e = StubEncoder(codecID: codec)
+                if codec == VideoCodec.gsc4 { ultraThinGSC = e }
+                return e
+            },
+            videoCodecPreference: [VideoCodec.gsc4, VideoCodec.av1, VideoCodec.hevc],
+            videoAV1FromGlassAct: true
+        )
+        ultraThinM1.hostIsBaseApple7GPU = true
+        ultraThinM1.crispLANMotionGating = false
+        ultraThinM1.rateLimit = .capped(bytesPerSecond: 30_000) // 240 kbps <= 350 kbps ultra-thin
+        ultraThinM1.start(nowUS: 1_000)
+        ultraThinM1.handleControl(
+            Data(ControlMessage.helloOK(
+                ver: WireVersion.current,
+                caps: WireCaps.videoGSC4 | WireCaps.videoAV1 | WireCaps.videoAV1GlassAct | WireCaps.videoHEVC,
+                geoMode: GeometryMode.none, geoWidth: 0, geoHeight: 0, geoScale: 1
+            ).encoded()),
+            nowUS: 2_000
+        )
+        small0.withUnsafeBytes {
+            ultraThinM1.encodeTick(frame: $0, bytesPerRow: 512 * 4, dirtyRects: nil, captureTimestampUS: 10_000, nowUS: 10_000)
+        }
+        #expect(ultraThinM1.activeVideoCodec == VideoCodec.gsc4)
+        ultraThinGSC?.overloaded = true
+        small1.withUnsafeBytes {
+            ultraThinM1.encodeTick(frame: $0, bytesPerRow: 512 * 4, dirtyRects: nil, captureTimestampUS: 90_000, nowUS: 90_000)
+        }
+        #expect(ultraThinM1.activeVideoCodec == VideoCodec.av1,
+                "ultra-thin <= 350 kbps base-Apple7 overload falls back to AV1 80 kbps floor")
+        #expect(ultraThinCodecs == [VideoCodec.gsc4, VideoCodec.av1])
     }
 }
 
@@ -1153,7 +1277,7 @@ struct GSCAdaptiveEffortMetalTests {
         encApple7.configureEffortForTesting { policy in
             policy.observeKey(milliseconds: 360.0, superblocks64: 15, now: 1.0)
         }
-        #expect(encApple7.adaptiveEffortTier == 2 && encApple7.maxPendingFrames == 1)
+        #expect(encApple7.adaptiveEffortTier == 2 && encApple7.maxPendingFrames == 2)
 
         queue.sync {
             f2.withUnsafeBytes { raw in
@@ -1195,7 +1319,7 @@ struct GSCAdaptiveEffortMetalTests {
             }
         })
         #expect(encSeeded.adaptiveEffortTier == 2, "new region must inherit Tier 2 from SharedSessionPool")
-        #expect(encSeeded.maxPendingFrames == 1)
+        #expect(encSeeded.maxPendingFrames == 2)
 
         // 3. Stopping an overloaded encoder evicts its pooled DPB instead of holding unified memory!
         encSeeded.configureEffortForTesting { policy in
@@ -1204,6 +1328,7 @@ struct GSCAdaptiveEffortMetalTests {
             }
         }
         #expect(encSeeded.isComputeOverloaded)
+        #expect(encSeeded.maxPendingFrames == 1, "interWorkMS >= 45 ms drops Tier-2 maxPendingFrames to 1")
         queue.sync { encSeeded.stop() }
         let evictDeadline = DispatchTime.now() + .seconds(2)
         while DispatchTime.now() < evictDeadline, GSCRegionEncoder.hasPooledSession {

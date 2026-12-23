@@ -11,7 +11,7 @@ private let loopOnlyFlags = ["drop", "dup", "reorder", "latency", "seed", "video
                              "link-mbit", "link-kbit", "link-buffer-ms", "hybrid-q", "gsc-q", "gsc-effort", "hybrid-colour", "hybrid-key-ms", "hybrid-key-link-ms", "hybrid-min-qindex", "hybrid-fast-cdef", "no-key-complexity", "frames", "score-every", "present-frames",
                              "fault-decode", "fault-reset", "fault-dissolve", "check-pictures",
                              "no-check-pictures", "fault-reset-untold", "decoder", "chroma", "score-rgb-every",
-                             "power-save", "power-save-idle-ms", "pause-at", "pause-s", "repeat", "capture-hz", "no-tandem", "no-perceptual-settle"]
+                             "power-save", "power-save-idle-ms", "pause-at", "pause-s", "repeat", "capture-hz", "no-tandem", "no-perceptual-settle", "no-persistent-gsc4"]
 
 let replayCommand = Command(
     name: "replay",
@@ -71,6 +71,7 @@ let replayCommand = Command(
         .bool("no-codec-upgrade", "loop experiment: a live region keeps its codec until it dissolves (before 26.11.3: no move up to AV1 once the link has room)"),
         .bool("no-tandem", "loop experiment: disable 2-region spatial tandem HEVC + Hybrid AV1 at high refresh"),
         .bool("no-perceptual-settle", "loop experiment: disable two-tier perceptual post-dissolve settle on GSC4"),
+        .bool("no-persistent-gsc4", "loop experiment: dissolve GSC4 on quiescence instead of settling to q=1 in-stream"),
         .bool("timeline", "loop: print engine state once per virtual second (video coverage, handoffs, tiles, repaint debt)"),
         .int("handoff-ms", "<n>", 50...60_000, "loop experiment: how long a region tile must be still before it goes back to exact (default 1000)"),
         .int("limit-mbit", "<n>", 1...100_000, "cap the tile send rate at n Mbit/s (default: auto)"),

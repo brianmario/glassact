@@ -3,10 +3,12 @@
 //! Every `extern "C"` entry point checks pointers/bounds and wraps Rust execution in
 //! `std::panic::catch_unwind` so untrusted wire bytes or FFI errors never unwind across C (`INV-6`).
 
-use core::ffi::{c_char, c_int};
+use core::ffi::{c_char, c_int, c_void};
 use core::ptr;
 use core::slice;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+#[cfg(target_os = "macos")]
+use std::sync::Mutex;
 use std::time::Instant;
 
 #[cfg(target_os = "macos")]
@@ -20,7 +22,8 @@ use crate::metal_decoder::{
 };
 #[cfg(target_os = "macos")]
 use crate::metal_encoder::{
-    MetalEncoderSession, encoder_pipelines_error, encoder_pipelines_ready, warmup_encoder_pipelines,
+    MetalEncoderSession, MetalRansBackend, MetalRansSlot, NUM_RANS_SLOTS, encoder_pipelines_error,
+    encoder_pipelines_ready, warmup_encoder_pipelines,
 };
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -53,9 +56,14 @@ pub struct GGSCEncodeInfo {
     pub _pad: u16,
     pub sb_changed: u32,
     pub sb_total: u32,
+    pub sb_non_exact: u32,
     pub gpu_exec_s: f64,
     pub total_s: f64,
 }
+
+const _: () = {
+    assert!(core::mem::size_of::<GGSCEncodeInfo>() == 32);
+};
 
 /// Per-frame decode metadata mirrored in `glassact_gsc.h`.
 #[repr(C)]
@@ -70,10 +78,18 @@ pub struct GGSCDecodeInfo {
     pub total_s: f64,
 }
 
+/// C callback receiving a finished `GSC4` frame's `(bytes, len, ctx)` while the rANS slot mutex
+/// remains held (`INV-7`: zero intermediate Rust `Vec` clones across FFI).
+pub type GGSCBytesCallback = Option<unsafe extern "C" fn(*const u8, usize, *mut c_void)>;
+
 /// Opaque Metal GPU `GSC4` encoder handle (macOS only).
 pub struct GGSCMetalEncoder {
     #[cfg(target_os = "macos")]
     inner: MetalEncoderSession,
+    #[cfg(target_os = "macos")]
+    rans_slots: [Mutex<MetalRansSlot>; NUM_RANS_SLOTS],
+    #[cfg(target_os = "macos")]
+    rans_backend: Mutex<MetalRansBackend>,
     #[cfg(not(target_os = "macos"))]
     _unused: u8,
 }
@@ -316,7 +332,23 @@ pub extern "C" fn ggsc_metal_encoder_new(
         })) else {
             return ptr::null_mut();
         };
-        Box::into_raw(Box::new(GGSCMetalEncoder { inner }))
+        let Ok(rans_slots) = catch_unwind(|| {
+            std::array::from_fn(|_| {
+                let mut slot = MetalRansSlot::new();
+                slot.ensure_capacity(width as usize, height as usize);
+                Mutex::new(slot)
+            })
+        }) else {
+            return ptr::null_mut();
+        };
+        let Ok(rans_backend) = catch_unwind(|| Mutex::new(MetalRansBackend::new())) else {
+            return ptr::null_mut();
+        };
+        Box::into_raw(Box::new(GGSCMetalEncoder {
+            inner,
+            rans_slots,
+            rans_backend,
+        }))
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -424,6 +456,29 @@ pub unsafe extern "C" fn ggsc_metal_encoder_set_rate_flags(enc: *mut GGSCMetalEn
     }
 }
 
+/// Sets the maximum number of non-exact `32x32` superblocks (`0` = wake all) to wake per
+/// lossless (`q == 1`) inter frame during progressive in-stream settle (`INV-7`).
+///
+/// # Safety
+/// `enc` must be null or valid for exclusive access.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ggsc_metal_encoder_set_lossless_wake_budget(
+    enc: *mut GGSCMetalEncoder,
+    max_wake_sbs: u32,
+) {
+    #[cfg(target_os = "macos")]
+    {
+        if !enc.is_null() {
+            // SAFETY: caller guarantees exclusive access.
+            unsafe { (*enc).inner.set_lossless_wake_budget(max_wake_sbs) };
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (enc, max_wake_sbs);
+    }
+}
+
 /// Encodes an 8-bit strided `BGRA8` frame (`src_row_bytes >= width * 4`) on the Metal GPU.
 /// On success, returns `1` and sets `*out_ptr` / `*out_len` to the session's reusable bitstream
 /// buffer (valid until the next call on `enc`). Returns `0` on error.
@@ -484,6 +539,7 @@ pub unsafe extern "C" fn ggsc_metal_encoder_encode_bgra(
                     _pad: 0,
                     sb_changed: info.sb_changed,
                     sb_total: info.sb_total,
+                    sb_non_exact: info.sb_non_exact,
                     gpu_exec_s: info.timing.gpu_exec_s,
                     total_s: info.timing.total_s,
                 };
@@ -505,6 +561,195 @@ pub unsafe extern "C" fn ggsc_metal_encoder_encode_bgra(
             out_len,
             out_info,
         );
+        0
+    }
+}
+
+/// Wraps a caller-owned page-aligned, page-multiple `BGRA8` allocation (such as `GSCRegionEncoder`'s
+/// 3-slot input ring) in a persistent zero-copy `GGSCExternalBuffer` (`newBufferWithBytesNoCopy:`).
+/// Free with `ggsc_external_buffer_free` before freeing `[base_ptr, base_ptr + byte_len)`.
+///
+/// # Safety
+/// `enc` must be valid for shared access; `[base_ptr, base_ptr + byte_len)` must remain mapped
+/// and unmoved until `ggsc_external_buffer_free` destroys the returned handle and any in-flight
+/// `ggsc_metal_encoder_prepare_frame` call using it has returned.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ggsc_metal_encoder_create_external_buffer(
+    enc: *const GGSCMetalEncoder,
+    base_ptr: *mut u8,
+    byte_len: usize,
+) -> *mut GGSCExternalBuffer {
+    #[cfg(target_os = "macos")]
+    {
+        if enc.is_null() || base_ptr.is_null() || byte_len == 0 {
+            return ptr::null_mut();
+        }
+        let session = unsafe { &(*enc).inner };
+        let res = catch_unwind(AssertUnwindSafe(|| unsafe {
+            session
+                .wrap_external_bgra(base_ptr, byte_len)
+                .map(|inner| GGSCExternalBuffer { inner })
+        }));
+        match res {
+            Ok(Some(ext)) => Box::into_raw(Box::new(ext)),
+            _ => ptr::null_mut(),
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (enc, base_ptr, byte_len);
+        ptr::null_mut()
+    }
+}
+
+/// Stage 1 of 2-slot pipelined `GSC4` encoding: runs GPU CB1 (+ CB2), CPU strip tokenization,
+/// probability-table header emission (into `rans_slot < 2`), `PatchCache`, and DPB updates.
+/// Once this returns `1`, `src_ext` / `fallback_bgra` is no longer referenced and `rans_slot` is
+/// ready for `ggsc_metal_encoder_finish_rans` on a separate serial queue concurrently with the
+/// next frame's `ggsc_metal_encoder_prepare_frame`.
+///
+/// # Safety
+/// `enc` must have exclusive Stage-1 access (`inner` not concurrently mutated); `rans_slot < 2`;
+/// either `src_ext` is a valid `GGSCExternalBuffer` on `enc`'s device or `fallback_bgra` is
+/// readable for `fallback_bgra_len` bytes; `out_info` null or writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ggsc_metal_encoder_prepare_frame(
+    enc: *mut GGSCMetalEncoder,
+    rans_slot: u32,
+    src_ext: *const GGSCExternalBuffer,
+    fallback_bgra: *const u8,
+    fallback_bgra_len: usize,
+    src_row_bytes: usize,
+    width: u32,
+    height: u32,
+    force_key: c_int,
+    out_info: *mut GGSCEncodeInfo,
+) -> c_int {
+    #[cfg(target_os = "macos")]
+    {
+        let slot_idx = rans_slot as usize;
+        if enc.is_null()
+            || slot_idx >= NUM_RANS_SLOTS
+            || width == 0
+            || height == 0
+            || (src_ext.is_null() && (fallback_bgra.is_null() || fallback_bgra_len == 0))
+        {
+            return 0;
+        }
+        let handle = unsafe { &mut *enc };
+        let session = &mut handle.inner;
+        let slot_lock = &handle.rans_slots[slot_idx];
+        let res = catch_unwind(AssertUnwindSafe(|| {
+            if !src_ext.is_null() {
+                let ext = unsafe { &(*src_ext).inner };
+                session.prepare_external_buffer_into_slot(
+                    ext,
+                    src_row_bytes,
+                    width as usize,
+                    height as usize,
+                    force_key != 0,
+                    slot_lock,
+                )
+            } else {
+                let src = unsafe { slice::from_raw_parts(fallback_bgra, fallback_bgra_len) };
+                session.prepare_bgra_strided_into_slot(
+                    src,
+                    src_row_bytes,
+                    width as usize,
+                    height as usize,
+                    force_key != 0,
+                    slot_lock,
+                )
+            }
+        }));
+        let Ok(Ok(info)) = res else {
+            return 0;
+        };
+        if !out_info.is_null() {
+            unsafe {
+                *out_info = GGSCEncodeInfo {
+                    is_key: u8::from(info.is_key),
+                    q_used: info.q_used,
+                    _pad: 0,
+                    sb_changed: info.sb_changed,
+                    sb_total: info.sb_total,
+                    sb_non_exact: info.sb_non_exact,
+                    gpu_exec_s: info.timing.gpu_exec_s,
+                    total_s: info.timing.total_s,
+                };
+            }
+        }
+        1
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (
+            enc,
+            rans_slot,
+            src_ext,
+            fallback_bgra,
+            fallback_bgra_len,
+            src_row_bytes,
+            width,
+            height,
+            force_key,
+            out_info,
+        );
+        0
+    }
+}
+
+/// Stage 2 of 2-slot pipelined `GSC4` encoding: finishes the 32-lane rANS payload for `rans_slot`
+/// (safe to run concurrently with Stage 1 of Frame `N + 1` on the other `rans_slot`) and invokes
+/// `on_bytes(ptr, len, cb_ctx)` while holding `rans_slots[rans_slot]`.
+///
+/// # Safety
+/// `enc` must be a valid `GGSCMetalEncoder` pointer kept alive for the duration of the call;
+/// `rans_slot < 2`; `on_bytes` non-null; `out_rans_s` null or writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ggsc_metal_encoder_finish_rans(
+    enc: *const GGSCMetalEncoder,
+    rans_slot: u32,
+    on_bytes: GGSCBytesCallback,
+    cb_ctx: *mut c_void,
+    out_rans_s: *mut f64,
+) -> c_int {
+    #[cfg(target_os = "macos")]
+    {
+        let slot_idx = rans_slot as usize;
+        let Some(cb) = on_bytes else {
+            return 0;
+        };
+        if enc.is_null() || slot_idx >= NUM_RANS_SLOTS {
+            return 0;
+        }
+        let handle = unsafe { &*enc };
+        let res = catch_unwind(AssertUnwindSafe(|| -> Option<f64> {
+            let mut backend = handle.rans_backend.lock().ok()?;
+            let mut slot = handle.rans_slots[slot_idx].lock().ok()?;
+            let dt = backend.finish_slot(&mut slot);
+            let bytes = slot.bytes();
+            if bytes.is_empty() {
+                return None;
+            }
+            unsafe {
+                cb(bytes.as_ptr(), bytes.len(), cb_ctx);
+            }
+            Some(dt)
+        }));
+        let Ok(Some(dt)) = res else {
+            return 0;
+        };
+        if !out_rans_s.is_null() {
+            unsafe {
+                *out_rans_s = dt;
+            }
+        }
+        1
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (enc, rans_slot, on_bytes, cb_ctx, out_rans_s);
         0
     }
 }
@@ -1443,6 +1688,195 @@ mod tests {
                 assert_eq!(einfo.is_key, 0);
                 assert_eq!(einfo.q_used, 30);
                 assert_eq!(slice::from_raw_parts(ep, el), inter_pkt.as_slice());
+
+                // Verify lazy `bgra_in` (4 KiB stub) + pre-wired `GGSCExternalBuffer` + 2-slot
+                // pipelined `prepare_frame` / `finish_rans` byte-for-byte parity!
+                let menc_pipe = ggsc_metal_encoder_new(24, 1, w as u32, h as u32);
+                assert!(!menc_pipe.is_null());
+                #[cfg(target_os = "macos")]
+                assert_eq!(
+                    (*menc_pipe).inner.bgra_in_len(),
+                    4096,
+                    "bgra_in must remain lazy (4 KiB) when using pre-wired external buffers"
+                );
+                let in_bytes = w * h * 4;
+                let in_alloc = in_bytes.div_ceil(page) * page;
+                let mut ring0_raw = vec![0u8; in_alloc + page];
+                let mut ring1_raw = vec![0u8; in_alloc + page];
+                let ring0_ptr =
+                    ((ring0_raw.as_mut_ptr() as usize).div_ceil(page) * page) as *mut u8;
+                let ring1_ptr =
+                    ((ring1_raw.as_mut_ptr() as usize).div_ceil(page) * page) as *mut u8;
+                slice::from_raw_parts_mut(ring0_ptr, in_bytes).copy_from_slice(&bgra0);
+                slice::from_raw_parts_mut(ring1_ptr, in_bytes).copy_from_slice(&bgra1);
+                let ext0 =
+                    ggsc_metal_encoder_create_external_buffer(menc_pipe, ring0_ptr, in_alloc);
+                let ext1 =
+                    ggsc_metal_encoder_create_external_buffer(menc_pipe, ring1_ptr, in_alloc);
+                assert!(!ext0.is_null() && !ext1.is_null());
+
+                unsafe extern "C" fn copy_vec_cb(ptr: *const u8, len: usize, ctx: *mut c_void) {
+                    let dst = unsafe { &mut *(ctx as *mut Vec<u8>) };
+                    dst.clear();
+                    dst.extend_from_slice(unsafe { slice::from_raw_parts(ptr, len) });
+                }
+
+                // Prepare slot 0 (keyframe) AND slot 1 (inter frame) BACK-TO-BACK before running
+                // `finish_rans` on slot 0, proving true 2-slot overlap & byte-for-byte determinism!
+                let mut pinfo0 = GGSCEncodeInfo::default();
+                let mut pinfo1 = GGSCEncodeInfo::default();
+                assert_eq!(
+                    ggsc_metal_encoder_prepare_frame(
+                        menc_pipe,
+                        0,
+                        ext0,
+                        ptr::null(),
+                        0,
+                        w * 4,
+                        w as u32,
+                        h as u32,
+                        1,
+                        &mut pinfo0,
+                    ),
+                    1
+                );
+                ggsc_metal_encoder_set_q(menc_pipe, 30);
+                assert_eq!(
+                    ggsc_metal_encoder_prepare_frame(
+                        menc_pipe,
+                        1,
+                        ext1,
+                        ptr::null(),
+                        0,
+                        w * 4,
+                        w as u32,
+                        h as u32,
+                        0,
+                        &mut pinfo1,
+                    ),
+                    1
+                );
+                #[cfg(target_os = "macos")]
+                assert_eq!(
+                    (*menc_pipe).inner.bgra_in_len(),
+                    4096,
+                    "pre-wired external buffer encode must never grow lazy bgra_in"
+                );
+                let mut pipe_pkt0 = Vec::new();
+                let mut pipe_pkt1 = Vec::new();
+                let mut rans_s0 = 0.0;
+                let mut rans_s1 = 0.0;
+                assert_eq!(
+                    ggsc_metal_encoder_finish_rans(
+                        menc_pipe,
+                        0,
+                        Some(copy_vec_cb),
+                        (&mut pipe_pkt0 as *mut Vec<u8>).cast(),
+                        &mut rans_s0,
+                    ),
+                    1
+                );
+                assert_eq!(
+                    ggsc_metal_encoder_finish_rans(
+                        menc_pipe,
+                        1,
+                        Some(copy_vec_cb),
+                        (&mut pipe_pkt1 as *mut Vec<u8>).cast(),
+                        &mut rans_s1,
+                    ),
+                    1
+                );
+                assert_eq!(
+                    pipe_pkt0, key_pkt,
+                    "2-slot pipelined keyframe must match byte-exact"
+                );
+                assert_eq!(
+                    pipe_pkt1, inter_pkt,
+                    "2-slot pipelined inter frame must match byte-exact"
+                );
+                assert!(pinfo1.sb_non_exact > 0);
+
+                // Progressive lossless q = 1 settle over C ABI (`max_wake_sbs = 2`) must drain
+                // `sb_non_exact` to 0 and decode bit-exact BGRA8!
+                ggsc_decoder_reset(mdec);
+                for init_pkt in [&pipe_pkt0, &pipe_pkt1] {
+                    let mut dptr: *const u8 = ptr::null();
+                    let mut dlen = 0usize;
+                    let mut drow = 0usize;
+                    let mut dinfo = GGSCDecodeInfo::default();
+                    assert_eq!(
+                        ggsc_decoder_decode_bgra(
+                            mdec,
+                            init_pkt.as_ptr(),
+                            init_pkt.len(),
+                            &mut dptr,
+                            &mut dlen,
+                            &mut drow,
+                            &mut dinfo,
+                        ),
+                        1
+                    );
+                }
+                ggsc_metal_encoder_set_q(menc_pipe, 1);
+                ggsc_metal_encoder_set_lossless_wake_budget(menc_pipe, 2);
+                let mut settle_pkt = Vec::new();
+                let mut settle_info = GGSCEncodeInfo::default();
+                let mut slot_toggle = 0u32;
+                for _ in 0..16 {
+                    assert_eq!(
+                        ggsc_metal_encoder_prepare_frame(
+                            menc_pipe,
+                            slot_toggle,
+                            ext1,
+                            ptr::null(),
+                            0,
+                            w * 4,
+                            w as u32,
+                            h as u32,
+                            0,
+                            &mut settle_info,
+                        ),
+                        1
+                    );
+                    let mut rs = 0.0;
+                    assert_eq!(
+                        ggsc_metal_encoder_finish_rans(
+                            menc_pipe,
+                            slot_toggle,
+                            Some(copy_vec_cb),
+                            (&mut settle_pkt as *mut Vec<u8>).cast(),
+                            &mut rs,
+                        ),
+                        1
+                    );
+                    let mut dptr: *const u8 = ptr::null();
+                    let mut dlen = 0usize;
+                    let mut drow = 0usize;
+                    let mut dinfo = GGSCDecodeInfo::default();
+                    assert_eq!(
+                        ggsc_decoder_decode_bgra(
+                            mdec,
+                            settle_pkt.as_ptr(),
+                            settle_pkt.len(),
+                            &mut dptr,
+                            &mut dlen,
+                            &mut drow,
+                            &mut dinfo,
+                        ),
+                        1
+                    );
+                    slot_toggle ^= 1;
+                    if settle_info.sb_non_exact == 0 {
+                        let decoded = slice::from_raw_parts(dptr, dlen);
+                        assert_eq!(decoded, bgra1.as_slice());
+                        break;
+                    }
+                }
+                assert_eq!(settle_info.sb_non_exact, 0);
+
+                ggsc_external_buffer_free(ext0);
+                ggsc_external_buffer_free(ext1);
+                ggsc_metal_encoder_free(menc_pipe);
 
                 ggsc_decoder_free(mdec);
                 ggsc_metal_encoder_free(menc);

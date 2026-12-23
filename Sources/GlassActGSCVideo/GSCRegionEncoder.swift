@@ -31,17 +31,20 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
         public var qUsed: Int
         public var sb32Changed: Int
         public var sb32Total: Int
+        public var sb32NonExact: Int
         public var bytes: Int
         public var gpuExecSeconds: Double
         public var encodeSeconds: Double
         public var wallSeconds: Double
 
         public init(isKey: Bool, qUsed: Int, sb32Changed: Int, sb32Total: Int, bytes: Int,
-                    gpuExecSeconds: Double, encodeSeconds: Double, wallSeconds: Double) {
+                    gpuExecSeconds: Double, encodeSeconds: Double, wallSeconds: Double,
+                    sb32NonExact: Int = 0) {
             self.isKey = isKey
             self.qUsed = qUsed
             self.sb32Changed = sb32Changed
             self.sb32Total = sb32Total
+            self.sb32NonExact = sb32NonExact
             self.bytes = bytes
             self.gpuExecSeconds = gpuExecSeconds
             self.encodeSeconds = encodeSeconds
@@ -75,12 +78,13 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
         return String(decoding: bytes, as: UTF8.self)
     }
 
-    /// Conservative unified-memory footprint estimate (DPB + pools + hash tables + 3-slot input ring).
+    /// Conservative unified-memory footprint estimate (DPB + pools + hash tables + 3-slot input ring,
+    /// with internal `bgra_in` kept lazy at 4 KiB).
     public static func estimatedWorkingSetBytes(width: Int, height: Int) -> UInt64 {
         guard width > 0, height > 0 else { return 0 }
         let (pixels, ov1) = UInt64(width).multipliedReportingOverflow(by: UInt64(height))
         if ov1 { return UInt64.max }
-        let (perPx, ov2) = pixels.multipliedReportingOverflow(by: 116)
+        let (perPx, ov2) = pixels.multipliedReportingOverflow(by: 112)
         if ov2 { return UInt64.max }
         let (total, ov3) = perPx.addingReportingOverflow(64 << 20)
         return ov3 ? UInt64.max : total
@@ -191,6 +195,12 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
     public var adaptiveEffortTier: Int { cachedEffortTier.load(ordering: .relaxed) }
     public var isComputeOverloaded: Bool { cachedComputeOverloaded.load(ordering: .relaxed) }
     public var needsPostMotionRefine: Bool { pendingPostMotionRefine.load(ordering: .relaxed) }
+    public var supportsInStreamLosslessSettle: Bool {
+        !colorMode.is10Bit && (fixedQ == nil || fixedQ == 1)
+    }
+    public var needsLosslessSettle: Bool { pendingLosslessSettle.load(ordering: .relaxed) }
+    /// Remaining non-exact `32×32` superblocks reported by the most recent encoded frame (`0` once bit-exact).
+    package var remainingNonExactSuperblocks32: Int { cachedNonExactSB32.load(ordering: .relaxed) }
 
     public static let postMotionRefineMinQ = 20
     public static let postMotionRefineStepDownQ = 5
@@ -331,7 +341,7 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
         let evenH = height & ~1
         guard evenW >= 64, evenH >= 64,
               isAvailable, !preparationFailed,
-              !(isBaseApple7GPU && evenW * evenH >= 3_000_000),
+              !(isBaseApple7GPU && evenW * evenH >= HostEngine.baseApple7HEVCPreferredPixels),
               fitsWorkingSet(width: evenW, height: evenH) else { return }
         sessionPool.prewarm(width: evenW, height: evenH)
     }
@@ -356,9 +366,15 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
     private static let maxChangeHistory = 8
     private static let preparation = Preparation()
     private static let sessionPool = SharedSessionPool()
+    private static let copyRansPayloadCallback: GGSCBytesCallback = { bytes, len, rawCtx in
+        guard let bytes, len > 0, let rawCtx else { return }
+        rawCtx.assumingMemoryBound(to: [UInt8].self).pointee =
+            [UInt8](UnsafeBufferPointer(start: bytes, count: len))
+    }
 
     private let callbackQueue: DispatchQueue
     private var workerQueue: DispatchQueue { Self.sessionPool.workerQueue }
+    private var ransQueue: DispatchQueue { Self.sessionPool.ransQueue }
 
     // Confined to `callbackQueue`:
     private var colorMode: ColorMode = .sRGB8
@@ -406,7 +422,11 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
     private var lastKeyWasClamped420 = false
     private var lastKeyQ = 0
     private var suppressRefineForStream = false
+    private var armedLosslessWakeSB32: Int?
+    private var latestSubmittedFrameID: UInt64 = 0
     private let pendingPostMotionRefine = Atomic<Bool>(false)
+    private let pendingLosslessSettle = Atomic<Bool>(false)
+    private let cachedNonExactSB32 = Atomic<Int>(0)
     private let cachedMaxPendingFrames = Atomic<Int>(3)
     private let cachedEffortTier = Atomic<Int>(0)
     private let cachedComputeOverloaded = Atomic<Bool>(false)
@@ -422,7 +442,10 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
             streamContext = nil
             let keepInPool = !cachedComputeOverloaded.load(ordering: .relaxed)
             if !keepInPool || !ctx.tryImmediateReturnToPool() {
-                Self.sessionPool.workerQueue.async { ctx.returnToPoolOrClose(pool: keepInPool) }
+                let rq = Self.sessionPool.ransQueue
+                Self.sessionPool.workerQueue.async {
+                    rq.async { ctx.returnToPoolOrClose(pool: keepInPool) }
+                }
             }
         }
     }
@@ -509,10 +532,14 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
             lastKeyWasClamped420 = false
             lastKeyQ = 0
             suppressRefineForStream = false
+            armedLosslessWakeSB32 = nil
+            latestSubmittedFrameID = 0
             syncEffortAtomicsLocked()
         }
         applyRate()
         pendingPostMotionRefine.store(false, ordering: .relaxed)
+        pendingLosslessSettle.store(false, ordering: .relaxed)
+        cachedNonExactSB32.store(0, ordering: .relaxed)
         return true
     }
 
@@ -587,14 +614,31 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
         let oneShotMaxKeyBits: Double? = recoveringSync
             ? Double(Self.compactRecoveryMaxSyncBytes * 8)
             : nil
+        let canLosslessSettle = supportsInStreamLosslessSettle
+        let fixedQSnapshot = fixedQ
+        let armedLosslessWake: Int? = rateLock.withLock {
+            latestSubmittedFrameID = newID
+            let wake = armedLosslessWakeSB32
+            armedLosslessWakeSB32 = nil
+            if canLosslessSettle, (willForceKey || wake == nil), (fixedQSnapshot ?? 2) > 1 {
+                pendingLosslessSettle.store(true, ordering: .relaxed)
+            }
+            return willForceKey ? nil : wake
+        }
+
+        let ransQueue = self.ransQueue
 
         workerQueue.async { [weak self] in
             ctx.encoderLock.lock()
+            var handedToRans = false
             defer {
-                ctx.finishWorkItem()
+                if !handedToRans {
+                    ctx.finishWorkItem()
+                }
                 ctx.encoderLock.unlock()
             }
-            if ctx.cancelled.load(ordering: .sequentiallyConsistent) || ctx.encoder == nil {
+            guard !ctx.cancelled.load(ordering: .sequentiallyConsistent),
+                  let enc = ctx.peekEncoder() else {
                 ctx.releaseSlot(slotLease, valid: false)
                 return
             }
@@ -604,10 +648,28 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
             let qChosen: Int
             let hadChangedMap: Bool
             let isRefinePass: Bool
+            let isLosslessSettlePass: Bool
+            let losslessWakeBudget: UInt32
+            let bypassedRateControl: Bool
             let rateFlags: UInt32
             let encodedTier: Int
             if let self {
-                if let fixed = self.fixedQ {
+                if !forceKey, let wakeBudget = armedLosslessWake, self.supportsInStreamLosslessSettle {
+                    qChosen = 1
+                    hadChangedMap = false
+                    isRefinePass = false
+                    isLosslessSettlePass = true
+                    losslessWakeBudget = UInt32(clamping: max(0, wakeBudget))
+                    bypassedRateControl = true
+                    encodedTier = self.rateLock.withLock { self.activeTierLocked() }
+                    rateFlags = GSCAdaptiveEffortPolicy.rateFlags(
+                        forTier: encodedTier,
+                        isKey: false,
+                        isRefinePass: true,
+                        hasChangedMap: false,
+                        changedShare: 0
+                    )
+                } else if let fixed = self.fixedQ {
                     qChosen = max(GSCRateController.hardMinQ, min(GSCRateController.hardMaxQ, fixed))
                     let hasMap: Bool
                     let changedFrac: Double
@@ -623,6 +685,9 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
                     }
                     hadChangedMap = hasMap
                     isRefinePass = false
+                    isLosslessSettlePass = false
+                    losslessWakeBudget = 0
+                    bypassedRateControl = true
                     encodedTier = self.rateLock.withLock { self.activeTierLocked() }
                     var flags: UInt32 = 0
                     if (capSnapshot != nil && capSnapshot! < Self.chroma420CapBps) || qChosen >= 36 {
@@ -644,6 +709,9 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
                     let complexity: Double? = (forceKey && self.useKeyComplexity)
                         ? GSCRateController.bgraKeyComplexity(rawBuf, width: ctx.width, height: ctx.height)
                         : nil
+                    isLosslessSettlePass = false
+                    losslessWakeBudget = 0
+                    bypassedRateControl = false
                     (qChosen, hadChangedMap, isRefinePass, rateFlags, encodedTier) = self.rateLock.withLock {
                         self.decideFrameLocked(
                             forceKey: forceKey,
@@ -665,32 +733,45 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
                 return
             }
 
-            ggsc_metal_encoder_set_q(ctx.encoder, UInt8(clamping: qChosen))
-            ggsc_metal_encoder_set_rate_flags(ctx.encoder, rateFlags)
-            ggsc_metal_encoder_set_refine_pass(ctx.encoder, isRefinePass ? 1 : 0)
+            ggsc_metal_encoder_set_q(enc, UInt8(clamping: qChosen))
+            ggsc_metal_encoder_set_rate_flags(enc, rateFlags)
+            ggsc_metal_encoder_set_refine_pass(enc, isRefinePass ? 1 : 0)
+            ggsc_metal_encoder_set_lossless_wake_budget(enc, losslessWakeBudget)
 
-            var outPtr: UnsafePointer<UInt8>?
-            var outLen = 0
-            var info = GGSCEncodeInfo()
-            let rc = ggsc_metal_encoder_encode_bgra(
-                ctx.encoder,
-                slotLease.ptr.assumingMemoryBound(to: UInt8.self),
-                ctx.slotByteCount,
+            let ransSlot = ctx.nextRansSlot
+            ctx.nextRansSlot = (ransSlot + 1) & 1
+
+            var prepInfo = GGSCEncodeInfo()
+            let fallbackPtr: UnsafePointer<UInt8>? = slotLease.externalBuf == nil
+                ? UnsafePointer(slotLease.ptr.assumingMemoryBound(to: UInt8.self))
+                : nil
+            let fallbackLen = slotLease.externalBuf == nil ? ctx.slotByteCount : 0
+            let prepOK = ggsc_metal_encoder_prepare_frame(
+                enc,
+                ransSlot,
+                slotLease.externalBuf,
+                fallbackPtr,
+                fallbackLen,
                 ctx.width * 4,
                 UInt32(ctx.width),
                 UInt32(ctx.height),
                 forceKey ? 1 : 0,
-                &outPtr,
-                &outLen,
-                &info
+                &prepInfo
             )
+            // Input pixel buffer is no longer read by GPU or CPU after Stage 1 completes.
             ctx.releaseSlot(slotLease, valid: true)
 
-            guard rc != 0, let validOut = outPtr, outLen > 0 else {
+            guard prepOK != 0 else {
                 ctx.streamNeedsKey = true
-                if let self {
+                handedToRans = true
+                ransQueue.async { [weak self] in
+                    defer { ctx.finishWorkItem() }
+                    guard let self else { return }
                     self.rateLock.withLock {
-                        if self.fixedQ == nil { self.rate.failed() }
+                        if !bypassedRateControl { self.rate.failed() }
+                        if isLosslessSettlePass && self.supportsInStreamLosslessSettle {
+                            self.pendingLosslessSettle.store(true, ordering: .relaxed)
+                        }
                     }
                     let tok = ctx.token
                     callbackQueue.async { [weak self] in
@@ -701,92 +782,158 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
             }
 
             ctx.streamNeedsKey = false
-            let payload = [UInt8](UnsafeBufferPointer(start: validOut, count: outLen))
-            let isKey = info.is_key != 0
-            let nowNS = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
-            let wallSeconds = nowNS >= submitNS ? Double(nowNS - submitNS) / 1e9 : 0
-
-            guard let self else { return }
-            let actualCoded64 = info.sb_total > 0
-                ? (Int(info.sb_changed) * sbTotal64 + Int(info.sb_total) - 1) / Int(info.sb_total)
+            let isKey = prepInfo.is_key != 0
+            let actualCoded64 = prepInfo.sb_total > 0
+                ? (Int(prepInfo.sb_changed) * sbTotal64 + Int(prepInfo.sb_total) - 1) / Int(prepInfo.sb_total)
                 : sbTotal64
-            let codedShare = info.sb_total > 0
-                ? Double(info.sb_changed) / Double(info.sb_total)
+            let codedShare = prepInfo.sb_total > 0
+                ? Double(prepInfo.sb_changed) / Double(prepInfo.sb_total)
                 : 1.0
-            let nowSeconds = Double(nowNS) / 1e9
-
-            let (config, effortSnapshot): ([UInt8]?, (GSCAdaptiveEffortPolicy, Int)?) = self.rateLock.withLock {
-                var snap: (GSCAdaptiveEffortPolicy, Int)?
-                if self.adaptsEffort && self.fixedEffortTier == nil && !isRefinePass {
-                    if isKey {
-                        self.effortPolicy.observeKey(
-                            milliseconds: info.total_s * 1000.0,
-                            superblocks64: sbTotal64,
-                            now: nowSeconds
-                        )
-                    } else {
-                        self.effortPolicy.observeInter(
-                            milliseconds: info.total_s * 1000.0,
-                            codedShare: codedShare,
-                            encodedAtTier: encodedTier,
-                            now: nowSeconds
-                        )
-                    }
-                    self.syncEffortAtomicsLocked()
-                    snap = (self.effortPolicy, ctx.width * ctx.height)
-                }
-                let postTier = self.activeTierLocked()
-
-                if !isKey {
+            if let self, !isKey, !isLosslessSettlePass {
+                self.rateLock.withLock {
                     if !hadChangedMap && !isRefinePass && sbTotal64 > 0 {
                         let deltaFrac = Double(actualCoded64 - self.lastEstimatedCoded64) / Double(sbTotal64)
                         self.motionChurnScreens = max(0, self.motionChurnScreens + deltaFrac)
                     }
                     self.lastEstimatedCoded64 = actualCoded64
                 }
-                if isRefinePass && info.total_s * 1000.0 >= Self.postMotionRefineMaxMS {
-                    self.suppressRefineForStream = true
+            }
+
+            // Enqueue Stage 2 onto serial `ransQueue` WHILE still holding `ctx.encoderLock` so
+            // frames finish rANS and deliver in strict FIFO bitstream order while Frame N+1's
+            // GPU+tokenize overlaps immediately upon `encoderLock.unlock()`.
+            let prepSnapshot = prepInfo
+            handedToRans = true
+            ransQueue.async { [weak self] in
+                defer { ctx.finishWorkItem() }
+                if ctx.cancelled.load(ordering: .sequentiallyConsistent) {
+                    return
                 }
-                if self.fixedQ == nil {
-                    self.rate.wrote(bytes: outLen, actualCoded: hadChangedMap ? nil : actualCoded64)
-                    self.updatePostMotionRefineLocked(
-                        isKey: isKey,
-                        isRefinePass: isRefinePass,
-                        postTier: postTier,
-                        qChosen: qChosen,
-                        rateFlags: rateFlags,
-                        actualCoded64: actualCoded64,
-                        sbTotal64: sbTotal64,
-                        settleCap64: settleCap64,
-                        timeUS: timeUS
+                guard let encForRans = ctx.peekEncoder() else { return }
+                var payload: [UInt8] = []
+                var ransSeconds = 0.0
+                let ransOK = withUnsafeMutablePointer(to: &payload) { payloadPtr in
+                    ggsc_metal_encoder_finish_rans(
+                        encForRans,
+                        ransSlot,
+                        GSCRegionEncoder.copyRansPayloadCallback,
+                        payloadPtr,
+                        &ransSeconds
                     )
                 }
-                guard !self.configSent, isKey else { return (nil, snap) }
-                let cfg = Self.makeConfig(enablePatchCache: ctx.enablePatchCache)
-                guard !cfg.isEmpty else { return (nil, snap) }
-                self.configSent = true
-                return (cfg, snap)
-            }
-            if let effortSnapshot {
-                Self.sessionPool.rememberEffort(effortSnapshot.0, pixels: effortSnapshot.1)
-            }
+                let finalPayload = payload
+                guard ransOK != 0, !finalPayload.isEmpty else {
+                    if let self {
+                        self.rateLock.withLock {
+                            if !bypassedRateControl { self.rate.failed() }
+                            if isLosslessSettlePass && self.supportsInStreamLosslessSettle {
+                                self.pendingLosslessSettle.store(true, ordering: .relaxed)
+                            }
+                        }
+                        let tok = ctx.token
+                        callbackQueue.async { [weak self] in
+                            self?.deliver([], sync: false, config: nil, token: tok)
+                        }
+                    }
+                    return
+                }
 
-            if let hook = self.onWritten {
-                hook(FrameStats(
-                    isKey: isKey,
-                    qUsed: Int(info.q_used),
-                    sb32Changed: Int(info.sb_changed),
-                    sb32Total: Int(info.sb_total),
-                    bytes: outLen,
-                    gpuExecSeconds: info.gpu_exec_s,
-                    encodeSeconds: info.total_s,
-                    wallSeconds: wallSeconds
-                ))
-            }
+                let outLen = finalPayload.count
+                let totalEncodeSeconds = prepSnapshot.total_s + ransSeconds
+                let nowNS = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+                let wallSeconds = nowNS >= submitNS ? Double(nowNS - submitNS) / 1e9 : 0
 
-            let tok = ctx.token
-            callbackQueue.async { [weak self] in
-                self?.deliver(payload, sync: isKey, config: config, token: tok)
+                guard let self else { return }
+                let nowSeconds = Double(nowNS) / 1e9
+
+                let (config, effortSnapshot): ([UInt8]?, (GSCAdaptiveEffortPolicy, Int)?) = self.rateLock.withLock {
+                    var snap: (GSCAdaptiveEffortPolicy, Int)?
+                    if self.adaptsEffort && self.fixedEffortTier == nil && !isRefinePass && !isLosslessSettlePass {
+                        if isKey {
+                            self.effortPolicy.observeKey(
+                                milliseconds: totalEncodeSeconds * 1000.0,
+                                superblocks64: sbTotal64,
+                                now: nowSeconds
+                            )
+                        } else {
+                            self.effortPolicy.observeInter(
+                                milliseconds: totalEncodeSeconds * 1000.0,
+                                codedShare: codedShare,
+                                encodedAtTier: encodedTier,
+                                now: nowSeconds
+                            )
+                        }
+                        self.syncEffortAtomicsLocked()
+                        snap = (self.effortPolicy, ctx.width * ctx.height)
+                    }
+                    let postTier = self.activeTierLocked()
+
+                    if isRefinePass && totalEncodeSeconds * 1000.0 >= Self.postMotionRefineMaxMS {
+                        self.suppressRefineForStream = true
+                    }
+                    if !bypassedRateControl {
+                        self.rate.wrote(bytes: outLen, actualCoded: hadChangedMap ? nil : actualCoded64)
+                        self.updatePostMotionRefineLocked(
+                            isKey: isKey,
+                            isRefinePass: isRefinePass,
+                            postTier: postTier,
+                            qChosen: qChosen,
+                            rateFlags: rateFlags,
+                            actualCoded64: actualCoded64,
+                            sbTotal64: sbTotal64,
+                            settleCap64: settleCap64,
+                            timeUS: timeUS
+                        )
+                    } else if isLosslessSettlePass && prepSnapshot.sb_non_exact == 0 {
+                        self.unrefinedMotionCoded64 = 0
+                        self.unrefinedForChromaOnly = false
+                        self.lastHighQ = 0
+                        self.lastKeyWasClamped420 = false
+                        self.pendingPostMotionRefine.store(false, ordering: .relaxed)
+                    }
+                    if self.supportsInStreamLosslessSettle {
+                        if prepSnapshot.q_used > 1 {
+                            self.pendingLosslessSettle.store(true, ordering: .relaxed)
+                            self.cachedNonExactSB32.store(max(1, Int(prepSnapshot.sb_non_exact)), ordering: .relaxed)
+                        } else if prepSnapshot.sb_non_exact > 0 {
+                            self.pendingLosslessSettle.store(true, ordering: .relaxed)
+                            self.cachedNonExactSB32.store(Int(prepSnapshot.sb_non_exact), ordering: .relaxed)
+                        } else if newID == self.latestSubmittedFrameID {
+                            self.pendingLosslessSettle.store(false, ordering: .relaxed)
+                            self.cachedNonExactSB32.store(0, ordering: .relaxed)
+                        }
+                    } else {
+                        self.pendingLosslessSettle.store(false, ordering: .relaxed)
+                        self.cachedNonExactSB32.store(0, ordering: .relaxed)
+                    }
+                    guard !self.configSent, isKey else { return (nil, snap) }
+                    let cfg = Self.makeConfig(enablePatchCache: ctx.enablePatchCache)
+                    guard !cfg.isEmpty else { return (nil, snap) }
+                    self.configSent = true
+                    return (cfg, snap)
+                }
+                if let effortSnapshot {
+                    Self.sessionPool.rememberEffort(effortSnapshot.0, pixels: effortSnapshot.1)
+                }
+
+                if let hook = self.onWritten {
+                    hook(FrameStats(
+                        isKey: isKey,
+                        qUsed: Int(prepSnapshot.q_used),
+                        sb32Changed: Int(prepSnapshot.sb_changed),
+                        sb32Total: Int(prepSnapshot.sb_total),
+                        bytes: outLen,
+                        gpuExecSeconds: prepSnapshot.gpu_exec_s,
+                        encodeSeconds: totalEncodeSeconds,
+                        wallSeconds: wallSeconds,
+                        sb32NonExact: Int(prepSnapshot.sb_non_exact)
+                    ))
+                }
+
+                let tok = ctx.token
+                callbackQueue.async { [weak self] in
+                    self?.deliver(finalPayload, sync: isKey, config: config, token: tok)
+                }
             }
         }
     }
@@ -827,6 +974,16 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
         refreshSyncPending = true
     }
 
+    @discardableResult
+    public func armProgressiveLosslessSettle(maxWakeSuperblocks32: Int) -> Bool {
+        guard supportsInStreamLosslessSettle, streamContext != nil else { return false }
+        let budget = max(0, maxWakeSuperblocks32)
+        rateLock.withLock {
+            armedLosslessWakeSB32 = budget
+        }
+        return true
+    }
+
     public func scorePerceptualTiles(bgra: UnsafeRawBufferPointer, bytesPerRow: Int,
                                      into scores: UnsafeMutableBufferPointer<UInt16>) -> Bool {
         guard let ctx = streamContext,
@@ -865,15 +1022,23 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
 
     public func stop() {
         onFrame = nil
+        rateLock.withLock {
+            armedLosslessWakeSB32 = nil
+        }
         pendingPostMotionRefine.store(false, ordering: .relaxed)
+        pendingLosslessSettle.store(false, ordering: .relaxed)
+        cachedNonExactSB32.store(0, ordering: .relaxed)
         freeChangeHistory()
         guard let ctx = streamContext else { return }
         streamContext = nil
         ctx.cancelled.store(true, ordering: .sequentiallyConsistent)
         let keepInPool = !isComputeOverloaded
         if !keepInPool || !ctx.tryImmediateReturnToPool() {
+            let rq = ransQueue
             workerQueue.async {
-                ctx.returnToPoolOrClose(pool: keepInPool)
+                rq.async {
+                    ctx.returnToPoolOrClose(pool: keepInPool)
+                }
             }
         }
     }
@@ -994,9 +1159,10 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
 
     private func syncEffortAtomicsLocked() {
         let tier = activeTierLocked()
+        let workMS = (adaptsEffort && fixedEffortTier == nil) ? effortPolicy.interWorkMS : 0
         cachedEffortTier.store(tier, ordering: .relaxed)
         cachedMaxPendingFrames.store(
-            GSCAdaptiveEffortPolicy.maxPendingFrames(forTier: tier),
+            GSCAdaptiveEffortPolicy.maxPendingFrames(forTier: tier, interWorkMS: workMS),
             ordering: .relaxed
         )
         let overloaded = (adaptsEffort && fixedEffortTier == nil) && effortPolicy.isComputeOverloaded
@@ -1507,6 +1673,7 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
 
     private final class SharedSessionPool: @unchecked Sendable {
         let workerQueue = DispatchQueue(label: "glassact.gsc4.encode", qos: .userInteractive)
+        let ransQueue = DispatchQueue(label: "glassact.gsc4.rans", qos: .userInteractive)
         private let lock = NSLock()
         private var cached: PooledResources?
         private var lastEffort: (policy: GSCAdaptiveEffortPolicy, pixels: Int)?
@@ -1527,7 +1694,12 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
         }
 
         static func destroy(_ res: PooledResources) {
-            for s in res.slots { free(s.ptr) }
+            for s in res.slots {
+                if let ext = s.externalBuf {
+                    ggsc_external_buffer_free(ext)
+                }
+                free(s.ptr)
+            }
             ggsc_metal_encoder_free(res.encoder)
         }
 
@@ -1559,6 +1731,14 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
                 Self.destroy(hit)
             }
 
+            guard let rawEnc = ggsc_metal_encoder_new(
+                initialQ,
+                enablePatchCache ? 1 : 0,
+                UInt32(width),
+                UInt32(height)
+            ) else {
+                return nil
+            }
             let frameBytes = width * height * 4
             let align = GSCRegionEncoder.pageAlignment
             let alignedBytes = max(align, (frameBytes + align - 1) & ~(align - 1))
@@ -1567,22 +1747,24 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
             for _ in 0..<GSCRegionEncoder.ringSlotCount {
                 var raw: UnsafeMutableRawPointer?
                 guard posix_memalign(&raw, align, alignedBytes) == 0, let valid = raw else {
-                    for s in allocated { free(s.ptr) }
+                    for s in allocated {
+                        if let ext = s.externalBuf { ggsc_external_buffer_free(ext) }
+                        free(s.ptr)
+                    }
+                    ggsc_metal_encoder_free(rawEnc)
                     return nil
                 }
                 if alignedBytes > frameBytes {
                     memset(valid.advanced(by: frameBytes), 0, alignedBytes - frameBytes)
                 }
-                allocated.append(StreamContext.RingSlot(ptr: valid, heldFrameID: 0, inUse: false))
-            }
-            guard let rawEnc = ggsc_metal_encoder_new(
-                initialQ,
-                enablePatchCache ? 1 : 0,
-                UInt32(width),
-                UInt32(height)
-            ) else {
-                for s in allocated { free(s.ptr) }
-                return nil
+                let ext = ggsc_metal_encoder_create_external_buffer(
+                    rawEnc,
+                    valid.assumingMemoryBound(to: UInt8.self),
+                    alignedBytes
+                )
+                allocated.append(
+                    StreamContext.RingSlot(ptr: valid, externalBuf: ext, heldFrameID: 0, inUse: false)
+                )
             }
             return PooledResources(
                 width: width,
@@ -1607,7 +1789,8 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
                 return (old, generation)
             }
             if let evicted {
-                workerQueue.async { Self.destroy(evicted) }
+                let rq = ransQueue
+                workerQueue.async { rq.async { Self.destroy(evicted) } }
             }
             scheduleIdleTrim(forGeneration: parkedGen)
         }
@@ -1622,7 +1805,7 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
                     return cur
                 }
                 if let stale {
-                    Self.destroy(stale)
+                    ransQueue.async { Self.destroy(stale) }
                 }
             }
         }
@@ -1655,6 +1838,14 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
                     Self.destroy(old)
                 }
                 guard mismatchedOrAbort.proceed else { return }
+                guard let rawEnc = ggsc_metal_encoder_new(
+                    UInt8(GSCRateController.referenceQ),
+                    1,
+                    UInt32(width),
+                    UInt32(height)
+                ) else {
+                    return
+                }
                 let frameBytes = width * height * 4
                 let align = GSCRegionEncoder.pageAlignment
                 let alignedBytes = max(align, (frameBytes + align - 1) & ~(align - 1))
@@ -1663,22 +1854,24 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
                 for _ in 0..<GSCRegionEncoder.ringSlotCount {
                     var raw: UnsafeMutableRawPointer?
                     guard posix_memalign(&raw, align, alignedBytes) == 0, let valid = raw else {
-                        for s in allocated { free(s.ptr) }
+                        for s in allocated {
+                            if let ext = s.externalBuf { ggsc_external_buffer_free(ext) }
+                            free(s.ptr)
+                        }
+                        ggsc_metal_encoder_free(rawEnc)
                         return
                     }
                     if alignedBytes > frameBytes {
                         memset(valid.advanced(by: frameBytes), 0, alignedBytes - frameBytes)
                     }
-                    allocated.append(StreamContext.RingSlot(ptr: valid, heldFrameID: 0, inUse: false))
-                }
-                guard let rawEnc = ggsc_metal_encoder_new(
-                    UInt8(GSCRateController.referenceQ),
-                    1,
-                    UInt32(width),
-                    UInt32(height)
-                ) else {
-                    for s in allocated { free(s.ptr) }
-                    return
+                    let ext = ggsc_metal_encoder_create_external_buffer(
+                        rawEnc,
+                        valid.assumingMemoryBound(to: UInt8.self),
+                        alignedBytes
+                    )
+                    allocated.append(
+                        StreamContext.RingSlot(ptr: valid, externalBuf: ext, heldFrameID: 0, inUse: false)
+                    )
                 }
                 let built = PooledResources(
                     width: width,
@@ -1713,20 +1906,23 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
                 return (cur, checkoutEpoch)
             }
             if let immediate {
-                workerQueue.async { Self.destroy(immediate) }
+                let rq = ransQueue
+                workerQueue.async { rq.async { Self.destroy(immediate) } }
             }
-            // Also sweep on `workerQueue` after any in-flight cancelled frame finishes its
-            // `returnToPoolOrClose()`, unless a newer region checked out in the meantime.
+            // Also sweep on `workerQueue -> ransQueue` after any in-flight cancelled frame finishes
+            // its `returnToPoolOrClose()`, unless a newer region checked out in the meantime.
             workerQueue.async { [self] in
-                let late: PooledResources? = lock.withLock {
-                    guard checkoutEpoch == epochAtTrim else { return nil }
-                    lastEffort = nil
-                    guard let cur = cached else { return nil }
-                    cached = nil
-                    return cur
-                }
-                if let late {
-                    Self.destroy(late)
+                ransQueue.async { [self] in
+                    let late: PooledResources? = lock.withLock {
+                        guard checkoutEpoch == epochAtTrim else { return nil }
+                        lastEffort = nil
+                        guard let cur = cached else { return nil }
+                        cached = nil
+                        return cur
+                    }
+                    if let late {
+                        Self.destroy(late)
+                    }
                 }
             }
         }
@@ -1735,6 +1931,7 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
     private struct SlotLease: @unchecked Sendable {
         let index: Int
         let ptr: UnsafeMutableRawPointer
+        let externalBuf: OpaquePointer?
         let heldFrameID: UInt64
         let isOverflow: Bool
     }
@@ -1742,6 +1939,7 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
     private final class StreamContext: @unchecked Sendable {
         struct RingSlot {
             let ptr: UnsafeMutableRawPointer
+            let externalBuf: OpaquePointer?
             var heldFrameID: UInt64
             var inUse: Bool
         }
@@ -1758,6 +1956,7 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
         let encoderLock = NSLock()
         private(set) var encoder: OpaquePointer?
         var streamNeedsKey = true
+        var nextRansSlot: UInt32 = 0
 
         private let ringLock = NSLock()
         private var slots: [RingSlot]
@@ -1779,6 +1978,10 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
             returnToPoolOrClose(pool: false)
         }
 
+        func peekEncoder() -> OpaquePointer? {
+            ringLock.withLock { closed ? nil : encoder }
+        }
+
         func acquireSlot() -> SlotLease {
             if let lease: SlotLease = ringLock.withLock({
                 for i in 0..<slots.count where !slots[i].inUse {
@@ -1787,6 +1990,7 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
                     return SlotLease(
                         index: i,
                         ptr: slots[i].ptr,
+                        externalBuf: slots[i].externalBuf,
                         heldFrameID: slots[i].heldFrameID,
                         isOverflow: false
                     )
@@ -1799,7 +2003,7 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
             var raw: UnsafeMutableRawPointer?
             let rc = posix_memalign(&raw, GSCRegionEncoder.pageAlignment, slotByteCount)
             precondition(rc == 0 && raw != nil, "posix_memalign failed for GSC4 overflow frame")
-            return SlotLease(index: -1, ptr: raw!, heldFrameID: 0, isOverflow: true)
+            return SlotLease(index: -1, ptr: raw!, externalBuf: nil, heldFrameID: 0, isOverflow: true)
         }
 
         func noteSlotFilled(_ lease: SlotLease, frameID: UInt64) {
@@ -1866,7 +2070,10 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
                 let s = slots
                 slots.removeAll()
                 guard let e else {
-                    for slot in s { free(slot.ptr) }
+                    for slot in s {
+                        if let ext = slot.externalBuf { ggsc_external_buffer_free(ext) }
+                        free(slot.ptr)
+                    }
                     return nil
                 }
                 return PooledResources(

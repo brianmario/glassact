@@ -1042,7 +1042,7 @@ impl FastRansDecoder<'_> {
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
-struct ActiveSym {
+pub(crate) struct ActiveSym {
     /// Ceiling reciprocal `ceil(2^63 / freq)` for `1 <= freq <= 4096`.
     /// For every `0 <= x < (freq << 20)` (and every `u32` when `freq == 4096`),
     /// `((((x as u64) << 1) as u128 * rcp as u128) >> 64) as u32` equals `x / freq`
@@ -1109,19 +1109,11 @@ enum AlignedSegIdx {
     Boundary(usize),
 }
 
-/// Zero-alloc, flat L1-hot, branchless reciprocal-multiply 32-lane interleaved static-table rANS encoder.
-///
-/// Produces output **100% byte-identical** to `encode_tokens`, while avoiding per-frame
-/// `SymbolTable` / 8 KiB decode-LUT allocations and packing all per-symbol encode tables
-/// into a single contiguous L1-resident array.
-pub struct FastRansEncoder {
-    alphabet_sizes: Vec<usize>,
-    ctx_offsets: Vec<usize>,
-    priors_f: Vec<u16>,
-    default_f: Vec<u16>,
-    counts: Vec<u64>,
-    active_syms: Vec<ActiveSym>,
-    sym_mask: usize,
+/// Reusable payload scratch buffers for 32-lane rANS payload encoding (`INV-7`: zero steady-state allocs).
+/// Separated from `FastRansEncoder`'s adaptive probability tables so Frame `N`'s CPU rANS payload
+/// encoding can overlap concurrently with Frame `N + 1`'s GPU execution + tokenization while keeping
+/// the output bitstream 100% byte-identical.
+pub(crate) struct RansPayloadScratch {
     words: Vec<u16>,
     boundary_chunks: Vec<[u16; LANES]>,
     segs_scratch: Vec<AlignedSegIdx>,
@@ -1129,32 +1121,11 @@ pub struct FastRansEncoder {
     par_chunk_cnts: [Vec<u8>; PAR_RANS_GROUPS],
     par_blk_cnts: [Vec<u32>; PAR_RANS_GROUPS],
     par_blk_out_off: Vec<usize>,
-    rd_lut_dirty: bool,
 }
 
-impl FastRansEncoder {
-    pub fn new(alphabet_sizes: &[usize], default_model: &RansModel) -> Self {
-        assert_eq!(alphabet_sizes.len(), default_model.tables.len());
-        let mut ctx_offsets = Vec::with_capacity(alphabet_sizes.len());
-        let mut total_syms = 0usize;
-        for &n in alphabet_sizes {
-            ctx_offsets.push(total_syms);
-            total_syms += n;
-        }
-        let mut default_f = Vec::with_capacity(total_syms);
-        for (c, &n) in alphabet_sizes.iter().enumerate() {
-            assert_eq!(default_model.tables[c].freqs.len(), n);
-            default_f.extend_from_slice(&default_model.tables[c].freqs);
-        }
-        let padded_syms = total_syms.max(512).next_power_of_two();
+impl RansPayloadScratch {
+    pub(crate) fn new() -> Self {
         Self {
-            alphabet_sizes: alphabet_sizes.to_vec(),
-            ctx_offsets,
-            priors_f: default_f.clone(),
-            default_f,
-            counts: vec![0u64; total_syms],
-            active_syms: vec![ActiveSym::default(); padded_syms],
-            sym_mask: padded_syms - 1,
             words: Vec::with_capacity(65_536),
             boundary_chunks: Vec::with_capacity(128),
             segs_scratch: Vec::with_capacity(256),
@@ -1162,135 +1133,16 @@ impl FastRansEncoder {
             par_chunk_cnts: std::array::from_fn(|_| Vec::new()),
             par_blk_cnts: std::array::from_fn(|_| Vec::new()),
             par_blk_out_off: Vec::new(),
-            rd_lut_dirty: true,
         }
     }
 
-    pub fn reset(&mut self) {
-        self.priors_f.copy_from_slice(&self.default_f);
-        self.rd_lut_dirty = true;
-    }
-
-    /// Compute the Laplace-smoothed R-D model for the upcoming frame and write
-    /// `(ctx_offsets, sym_bits)` directly into caller-provided persistent buffers
-    /// (zero heap alloc, skipped when priors did not change).
-    pub fn fill_rd_cost_lut(&mut self, ctx_offsets: &mut [u16], sym_bits: &mut [f32]) {
-        if !self.rd_lut_dirty {
-            return;
-        }
-        let mut counts = [0u64; 64];
-        let mut freqs = [0u16; 64];
-        for (c, &n) in self.alphabet_sizes.iter().enumerate() {
-            let off = self.ctx_offsets[c];
-            ctx_offsets[c] = off as u16;
-            debug_assert!(n <= 64);
-            let cur_f = &self.priors_f[off..off + n];
-            let fb_f = &self.default_f[off..off + n];
-            let cur_singleton = freqs_is_singleton(cur_f);
-            for i in 0..n {
-                let cf = cur_f[i] as u64;
-                let ff = fb_f[i] as u64;
-                let blended = if cur_singleton {
-                    (cf + ff * 3) / 4
-                } else {
-                    (cf * 4 + ff) / 5
-                };
-                counts[i] = blended.max(8);
-            }
-            normalize_counts_to_freqs(&counts[..n], &mut freqs[..n]);
-            for i in 0..n {
-                let f = freqs[i];
-                sym_bits[off + i] = if f == 0 {
-                    24.0
-                } else {
-                    (PROB_BITS as f64 - (f as f64).log2()) as f32
-                };
-            }
-        }
-        self.rd_lut_dirty = false;
-    }
-
-    fn build_active_tables_and_header(&mut self, out: &mut Vec<u8>) -> bool {
-        let num_ctx = self.alphabet_sizes.len();
-        let mask_bytes = num_ctx.div_ceil(8);
-        let mask_start = out.len();
-        out.resize(mask_start + mask_bytes, 0u8);
-
-        let mut any_singleton = false;
-        let mut custom_f = [0u16; 256];
-        for c in 0..num_ctx {
-            let off = self.ctx_offsets[c];
-            let n = self.alphabet_sizes[c];
-            let hist = &self.counts[off..off + n];
-            let total: u64 = hist.iter().sum();
-            if total == 0 {
-                continue;
-            }
-            normalize_counts_to_freqs(hist, &mut custom_f[..n]);
-            let cf = &custom_f[..n];
-            let custom_bits = freqs_payload_bits(cf, hist) + (freqs_serialized_len(cf) * 8) as f64;
-            let pf = &self.priors_f[off..off + n];
-            let prior_bits = if freqs_covers(pf, hist) {
-                freqs_payload_bits(pf, hist)
-            } else {
-                f64::INFINITY
-            };
-            let use_custom = custom_bits + 0.5 < prior_bits;
-            if use_custom {
-                out[mask_start + (c >> 3)] |= 1 << (c & 7);
-                serialize_freqs(cf, out);
-                if !freqs_is_singleton(cf) {
-                    self.priors_f[off..off + n].copy_from_slice(cf);
-                    self.rd_lut_dirty = true;
-                }
-            }
-            let active_f: &[u16] = if use_custom {
-                cf
-            } else {
-                &self.priors_f[off..off + n]
-            };
-            let mut acc = 0u32;
-            for i in 0..n {
-                let f = active_f[i];
-                let f32 = f as u32;
-                if hist[i] > 0 && f32 == PROB_SCALE {
-                    any_singleton = true;
-                }
-                let rcp = if hist[i] > 0 && f32 > 0 {
-                    (1u128 << 63).div_ceil(f32 as u128) as u64
-                } else {
-                    0
-                };
-                self.active_syms[off + i] = ActiveSym {
-                    rcp,
-                    x_max_hi: f32 << 4,
-                    freq: f,
-                    cum: acc as u16,
-                };
-                acc += f32;
-            }
-        }
-        any_singleton
-    }
-
-    /// Encode pre-flattened symbol indices (`ctx_offsets[ctx] + sym`) with a caller-supplied
-    /// histogram (avoiding a separate histogram pass and halving token bandwidth).
-    pub fn encode_flat_into(&mut self, flat_syms: &[u16], counts: &[u64], out: &mut Vec<u8>) {
-        self.encode_flat_strips_into(&[flat_syms], counts, out);
-    }
-
-    /// Zero-copy encode over logically concatenated pre-flattened symbol strips (`strips[0] || strips[1] || ...`),
-    /// producing output **100% byte-identical** to concatenating all strips and calling `encode_flat_into`.
-    pub fn encode_flat_strips_into(
+    pub(crate) fn encode_strips_with_active(
         &mut self,
+        active_syms: &[ActiveSym],
+        sym_mask: usize,
         strips: &[&[u16]],
-        counts: &[u64],
         out: &mut Vec<u8>,
     ) {
-        debug_assert_eq!(counts.len(), self.counts.len());
-        self.counts.copy_from_slice(counts);
-        let _any_singleton = self.build_active_tables_and_header(out);
-
         let total_len: usize = strips.iter().map(|s| s.len()).sum();
         if total_len == 0 {
             out.push(0);
@@ -1304,8 +1156,6 @@ impl FastRansEncoder {
             self.words.reserve(total_len / 2 + 64);
         }
 
-        let active_syms = &self.active_syms;
-        let sym_mask = self.sym_mask;
         let words = &mut self.words;
         let mut wbuf = [0u16; 1024];
 
@@ -1313,23 +1163,19 @@ impl FastRansEncoder {
             let mut st = RANS_L;
             for &strip in strips.iter().rev() {
                 for &sym_id in strip.iter().rev() {
-                    debug_assert!((sym_id as usize) < self.counts.len());
+                    debug_assert!((sym_id as usize) <= sym_mask);
                     let s = active_syms[(sym_id as usize) & sym_mask];
                     st = rans_step_fast(st, s, words);
                 }
             }
             states[0] = st;
         } else {
-            // Walk strips in reverse maintaining exact global lane index `cur_global & 31`.
-            // 99.9%+ of tokens fall in aligned 32-lane chunks where we run a branchless
-            // 4-lane-unrolled inner loop (singletons are exact no-ops via `x_max_hi = 65536`).
             let mut cur_global = total_len;
             for &strip in strips.iter().rev() {
                 if strip.is_empty() {
                     continue;
                 }
                 let mut slice = strip;
-                // Peel trailing unaligned symbols until `cur_global` is a multiple of 32.
                 let tail_rem = cur_global & (LANES - 1);
                 if tail_rem != 0 {
                     let take = tail_rem.min(slice.len());
@@ -1337,7 +1183,7 @@ impl FastRansEncoder {
                     for &sym_id in slice[split..].iter().rev() {
                         cur_global -= 1;
                         let lane = cur_global & (LANES - 1);
-                        debug_assert!((sym_id as usize) < self.counts.len());
+                        debug_assert!((sym_id as usize) <= sym_mask);
                         let s = active_syms[(sym_id as usize) & sym_mask];
                         states[lane] = rans_step_fast(states[lane], s, words);
                     }
@@ -1347,7 +1193,6 @@ impl FastRansEncoder {
                     continue;
                 }
                 debug_assert_eq!(cur_global & (LANES - 1), 0);
-                // Process aligned 32-lane chunks from the end of `slice`.
                 let head_rem = slice.len() & (LANES - 1);
                 let mut aligned = &slice[head_rem..];
                 cur_global -= aligned.len();
@@ -1403,12 +1248,11 @@ impl FastRansEncoder {
                     }
                     words.extend_from_slice(&wbuf[..wpos]);
                 }
-                // Peel leading unaligned symbols of this strip.
                 if head_rem != 0 {
                     for &sym_id in slice[..head_rem].iter().rev() {
                         cur_global -= 1;
                         let lane = cur_global & (LANES - 1);
-                        debug_assert!((sym_id as usize) < self.counts.len());
+                        debug_assert!((sym_id as usize) <= sym_mask);
                         let s = active_syms[(sym_id as usize) & sym_mask];
                         states[lane] = rans_step_fast(states[lane], s, words);
                     }
@@ -1427,7 +1271,7 @@ impl FastRansEncoder {
             words.clear();
             for &strip in strips.iter().rev() {
                 for &sym_id in strip.iter().rev() {
-                    debug_assert!((sym_id as usize) < self.counts.len());
+                    debug_assert!((sym_id as usize) <= sym_mask);
                     let s = active_syms[(sym_id as usize) & sym_mask];
                     st = rans_step_fast(st, s, words);
                 }
@@ -1449,25 +1293,19 @@ impl FastRansEncoder {
         append_words_rev_le(words, out);
     }
 
-    /// Parallel 8-worker × 4-lane zero-copy rANS encoder over logically concatenated strips,
-    /// producing output **100% byte-identical** to `encode_flat_strips_into`.
-    pub fn encode_flat_strips_parallel_into(
+    pub(crate) fn encode_strips_parallel_with_active(
         &mut self,
+        active_512: &[ActiveSym; 512],
+        sym_mask: usize,
         strips: &[&[u16]],
-        counts: &[u64],
         out: &mut Vec<u8>,
         mut dispatch: impl FnMut(usize, *const (), fn(*const (), usize)),
     ) {
         let total_len: usize = strips.iter().map(|s| s.len()).sum();
-        if total_len < 65_536 || self.sym_mask != 511 {
-            self.encode_flat_strips_into(strips, counts, out);
+        if total_len < 65_536 || sym_mask != 511 {
+            self.encode_strips_with_active(active_512, sym_mask, strips, out);
             return;
         }
-
-        debug_assert_eq!(counts.len(), self.counts.len());
-        self.counts.copy_from_slice(counts);
-        let _any_singleton = self.build_active_tables_and_header(out);
-        let active_512: &[ActiveSym; 512] = self.active_syms[..512].try_into().unwrap();
 
         // 1. Peel `< 32` trailing symbols on the main thread so remaining `aligned_len` is a multiple of 32.
         let mut states = [RANS_L; LANES];
@@ -1822,6 +1660,226 @@ impl FastRansEncoder {
             }
         }
     }
+}
+
+/// Zero-alloc, flat L1-hot, branchless reciprocal-multiply 32-lane interleaved static-table rANS encoder.
+///
+/// Produces output **100% byte-identical** to `encode_tokens`, while avoiding per-frame
+/// `SymbolTable` / 8 KiB decode-LUT allocations and packing all per-symbol encode tables
+/// into a single contiguous L1-resident array.
+pub struct FastRansEncoder {
+    alphabet_sizes: Vec<usize>,
+    ctx_offsets: Vec<usize>,
+    priors_f: Vec<u16>,
+    default_f: Vec<u16>,
+    counts: Vec<u64>,
+    active_syms: Vec<ActiveSym>,
+    sym_mask: usize,
+    scratch: RansPayloadScratch,
+    rd_lut_dirty: bool,
+}
+
+impl FastRansEncoder {
+    pub fn new(alphabet_sizes: &[usize], default_model: &RansModel) -> Self {
+        assert_eq!(alphabet_sizes.len(), default_model.tables.len());
+        let mut ctx_offsets = Vec::with_capacity(alphabet_sizes.len());
+        let mut total_syms = 0usize;
+        for &n in alphabet_sizes {
+            ctx_offsets.push(total_syms);
+            total_syms += n;
+        }
+        let mut default_f = Vec::with_capacity(total_syms);
+        for (c, &n) in alphabet_sizes.iter().enumerate() {
+            assert_eq!(default_model.tables[c].freqs.len(), n);
+            default_f.extend_from_slice(&default_model.tables[c].freqs);
+        }
+        let padded_syms = total_syms.max(512).next_power_of_two();
+        Self {
+            alphabet_sizes: alphabet_sizes.to_vec(),
+            ctx_offsets,
+            priors_f: default_f.clone(),
+            default_f,
+            counts: vec![0u64; total_syms],
+            active_syms: vec![ActiveSym::default(); padded_syms],
+            sym_mask: padded_syms - 1,
+            scratch: RansPayloadScratch::new(),
+            rd_lut_dirty: true,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.priors_f.copy_from_slice(&self.default_f);
+        self.rd_lut_dirty = true;
+    }
+
+    /// Compute the Laplace-smoothed R-D model for the upcoming frame and write
+    /// `(ctx_offsets, sym_bits)` directly into caller-provided persistent buffers
+    /// (zero heap alloc, skipped when priors did not change).
+    pub fn fill_rd_cost_lut(&mut self, ctx_offsets: &mut [u16], sym_bits: &mut [f32]) {
+        if !self.rd_lut_dirty {
+            return;
+        }
+        let mut counts = [0u64; 64];
+        let mut freqs = [0u16; 64];
+        for (c, &n) in self.alphabet_sizes.iter().enumerate() {
+            let off = self.ctx_offsets[c];
+            ctx_offsets[c] = off as u16;
+            debug_assert!(n <= 64);
+            let cur_f = &self.priors_f[off..off + n];
+            let fb_f = &self.default_f[off..off + n];
+            let cur_singleton = freqs_is_singleton(cur_f);
+            for i in 0..n {
+                let cf = cur_f[i] as u64;
+                let ff = fb_f[i] as u64;
+                let blended = if cur_singleton {
+                    (cf + ff * 3) / 4
+                } else {
+                    (cf * 4 + ff) / 5
+                };
+                counts[i] = blended.max(8);
+            }
+            normalize_counts_to_freqs(&counts[..n], &mut freqs[..n]);
+            for i in 0..n {
+                let f = freqs[i];
+                sym_bits[off + i] = if f == 0 {
+                    24.0
+                } else {
+                    (PROB_BITS as f64 - (f as f64).log2()) as f32
+                };
+            }
+        }
+        self.rd_lut_dirty = false;
+    }
+
+    fn build_active_tables_and_header(&mut self, out: &mut Vec<u8>) -> bool {
+        let num_ctx = self.alphabet_sizes.len();
+        let mask_bytes = num_ctx.div_ceil(8);
+        let mask_start = out.len();
+        out.resize(mask_start + mask_bytes, 0u8);
+
+        let mut any_singleton = false;
+        let mut custom_f = [0u16; 256];
+        for c in 0..num_ctx {
+            let off = self.ctx_offsets[c];
+            let n = self.alphabet_sizes[c];
+            let hist = &self.counts[off..off + n];
+            let total: u64 = hist.iter().sum();
+            if total == 0 {
+                continue;
+            }
+            normalize_counts_to_freqs(hist, &mut custom_f[..n]);
+            let cf = &custom_f[..n];
+            let custom_bits = freqs_payload_bits(cf, hist) + (freqs_serialized_len(cf) * 8) as f64;
+            let pf = &self.priors_f[off..off + n];
+            let prior_bits = if freqs_covers(pf, hist) {
+                freqs_payload_bits(pf, hist)
+            } else {
+                f64::INFINITY
+            };
+            let use_custom = custom_bits + 0.5 < prior_bits;
+            if use_custom {
+                out[mask_start + (c >> 3)] |= 1 << (c & 7);
+                serialize_freqs(cf, out);
+                if !freqs_is_singleton(cf) {
+                    self.priors_f[off..off + n].copy_from_slice(cf);
+                    self.rd_lut_dirty = true;
+                }
+            }
+            let active_f: &[u16] = if use_custom {
+                cf
+            } else {
+                &self.priors_f[off..off + n]
+            };
+            let mut acc = 0u32;
+            for i in 0..n {
+                let f = active_f[i];
+                let f32 = f as u32;
+                if hist[i] > 0 && f32 == PROB_SCALE {
+                    any_singleton = true;
+                }
+                let rcp = if hist[i] > 0 && f32 > 0 {
+                    (1u128 << 63).div_ceil(f32 as u128) as u64
+                } else {
+                    0
+                };
+                self.active_syms[off + i] = ActiveSym {
+                    rcp,
+                    x_max_hi: f32 << 4,
+                    freq: f,
+                    cum: acc as u16,
+                };
+                acc += f32;
+            }
+        }
+        any_singleton
+    }
+
+    /// Prepares and writes the per-frame custom probability-table header into `out`, updates
+    /// `self.priors_f` / `self.rd_lut_dirty` for Frame `N + 1`, and snapshots the 512-entry
+    /// `ActiveSym` table so `RansPayloadScratch` can finish the 32-lane rANS payload asynchronously.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn prepare_tables_and_header(
+        &mut self,
+        counts: &[u64],
+        out: &mut Vec<u8>,
+        out_active_512: &mut [ActiveSym; 512],
+    ) -> usize {
+        debug_assert_eq!(counts.len(), self.counts.len());
+        debug_assert_eq!(self.sym_mask, 511);
+        self.counts.copy_from_slice(counts);
+        let _any_singleton = self.build_active_tables_and_header(out);
+        out_active_512.copy_from_slice(&self.active_syms[..512]);
+        self.sym_mask
+    }
+
+    /// Encode pre-flattened symbol indices (`ctx_offsets[ctx] + sym`) with a caller-supplied
+    /// histogram (avoiding a separate histogram pass and halving token bandwidth).
+    pub fn encode_flat_into(&mut self, flat_syms: &[u16], counts: &[u64], out: &mut Vec<u8>) {
+        self.encode_flat_strips_into(&[flat_syms], counts, out);
+    }
+
+    /// Zero-copy encode over logically concatenated pre-flattened symbol strips (`strips[0] || strips[1] || ...`),
+    /// producing output **100% byte-identical** to concatenating all strips and calling `encode_flat_into`.
+    pub fn encode_flat_strips_into(
+        &mut self,
+        strips: &[&[u16]],
+        counts: &[u64],
+        out: &mut Vec<u8>,
+    ) {
+        debug_assert_eq!(counts.len(), self.counts.len());
+        self.counts.copy_from_slice(counts);
+        let _any_singleton = self.build_active_tables_and_header(out);
+        self.scratch
+            .encode_strips_with_active(&self.active_syms, self.sym_mask, strips, out);
+    }
+
+    /// Parallel 8-worker × 4-lane zero-copy rANS encoder over logically concatenated strips,
+    /// producing output **100% byte-identical** to `encode_flat_strips_into`.
+    pub fn encode_flat_strips_parallel_into(
+        &mut self,
+        strips: &[&[u16]],
+        counts: &[u64],
+        out: &mut Vec<u8>,
+        dispatch: impl FnMut(usize, *const (), fn(*const (), usize)),
+    ) {
+        let total_len: usize = strips.iter().map(|s| s.len()).sum();
+        if total_len < 65_536 || self.sym_mask != 511 {
+            self.encode_flat_strips_into(strips, counts, out);
+            return;
+        }
+
+        debug_assert_eq!(counts.len(), self.counts.len());
+        self.counts.copy_from_slice(counts);
+        let _any_singleton = self.build_active_tables_and_header(out);
+        let active_512: &[ActiveSym; 512] = self.active_syms[..512].try_into().unwrap();
+        self.scratch.encode_strips_parallel_with_active(
+            active_512,
+            self.sym_mask,
+            strips,
+            out,
+            dispatch,
+        );
+    }
 
     /// Encode `tokens` into `out` (appending to `out`, leaving prefix intact) and update
     /// internal `priors` identically to `encode_tokens`.
@@ -1845,15 +1903,15 @@ impl FastRansEncoder {
 
         let active_lanes = if tokens.len() < LANES * 8 { 1 } else { LANES };
         let mut states = [RANS_L; LANES];
-        self.words.clear();
-        if self.words.capacity() < tokens.len() / 2 + 64 {
-            self.words.reserve(tokens.len() / 2 + 64);
+        self.scratch.words.clear();
+        if self.scratch.words.capacity() < tokens.len() / 2 + 64 {
+            self.scratch.words.reserve(tokens.len() / 2 + 64);
         }
 
         let ctx_off = &self.ctx_offsets;
         let active_syms = &self.active_syms;
         let sym_mask = self.sym_mask;
-        let words = &mut self.words;
+        let words = &mut self.scratch.words;
         let mut wbuf = [0u16; 1024];
 
         if active_lanes == 1 {

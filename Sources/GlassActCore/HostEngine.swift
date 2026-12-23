@@ -155,6 +155,10 @@ public struct HostStats: Sendable {
     public var perceptualTier2TilesScheduled = 0
     /// Subset of `perceptualTier2TilesScheduled` whose `GSC4` overlay was already RGB bit-exact (`score == 0`).
     public var perceptualOverlayExactTilesScheduled = 0
+    /// Progressive `q = 1` lossless settle inter slices sent on a persistent `GSC4` stream (§4.6).
+    public var gscLosslessSettleFrames = 0
+    /// Times a persistent `GSC4` stream reached `q = 1` with `sb_non_exact == 0` (`INV-8`).
+    public var gscLosslessSettlesCompleted = 0
 }
 
 /// §4 — host engine.
@@ -470,6 +474,7 @@ public final class HostEngine: @unchecked Sendable {
         var submitCaptureUS = [UInt64](repeating: 0, count: HostEngine.videoPendingFramesCap)
         var lastPixelsCaptureUS: UInt64 = 0
         var submitSync = [Bool](repeating: false, count: HostEngine.videoPendingFramesCap)
+        var submitIsLosslessSettle = [Bool](repeating: false, count: HostEngine.videoPendingFramesCap)
         var submitHead = 0
         var frameBytesEWMA = 0.0
         var syncBytesEWMA = 0.0
@@ -486,6 +491,11 @@ public final class HostEngine: @unchecked Sendable {
         var hasAppliedBitrateCap = false
         var lastSubmitUS: UInt64 = 0
         var lastLargeMotionUS: UInt64 = 0
+        var lastAnyChangeUS: UInt64 = 0
+        var lastLosslessSettleSubmitUS: UInt64 = 0
+        var lastLosslessSettleSB32Budget = 0
+        var estimatedLosslessBytesPerSB32 = 640
+        var overlayExact = false
         var unsubmittedChanges = false
         var unsubmittedSinceUS: UInt64 = 0
         var claimPendingTiles = ContiguousArray<Int32>()
@@ -562,10 +572,12 @@ public final class HostEngine: @unchecked Sendable {
     /// Experiment (the bench's `--no-codec-upgrade`): false keeps a live region's codec until it
     /// dissolves, as before 26.11.3.
     public var upgradesLiveRegions = true
-    /// Minimum region pixel count (`3.0 MP`, above `1080p`) at which a base `Apple7` (`7/8`-core M1)
-    /// Host routes video regions directly to the dedicated Apple Media Engine (`VTHEVCRegionEncoder`)
-    /// so Retina/4K+ desktops run at 60 fps instead of 4–10 fps `Sub420` GPU compute.
-    public static let baseApple7HEVCPreferredPixels = 3_000_000
+    /// Minimum region pixel count (`16.0 MP`, above 5K `5120×2880`) at which a base `Apple7`
+    /// (`7/8`-core M1) Host routes video regions directly to the dedicated Apple Media Engine
+    /// (`VTHEVCRegionEncoder`); up through 5K (`GSCRegionEncoder.fitsWorkingSet`-guarded), base
+    /// `Apple7` runs `GSC4` Tier 2 with 2-slot GPU/rANS overlap and steps down to hardware `HEVC`
+    /// only if `GSCRegionEncoder.start` refuses the working set or `isComputeOverloaded` latches.
+    public static let baseApple7HEVCPreferredPixels = 16_000_000
     /// True when this Host runs on a base `Apple7` GPU (`7/8`-core M1 with `<= 4` P-cores).
     public var hostIsBaseApple7GPU = false
 
@@ -677,6 +689,14 @@ public final class HostEngine: @unchecked Sendable {
     /// Minimum pause after large high-`Q` `GSC4` motion before emitting one compact
     /// inter settle-refinement frame (`k_enc_wake_refine_sbs`, §4.6).
     public static let gscSettleRefineUS: UInt64 = 180_000
+    /// Quiet period (`700 ms`, after `+180 ms` perceptual refine) before a persistent `GSC4`
+    /// stream begins progressive `q = 1` bit-exact lossless inter settle slices (§4.6).
+    public static let gscLosslessSettleQuietUS: UInt64 = 700_000
+    /// Minimum spacing (`120 ms`) between progressive `q = 1` lossless settle slices (§4.6).
+    public static let gscLosslessSettleSliceIntervalUS: UInt64 = 120_000
+    /// Target wire serialization window (`160 ms` of effective video rate cap) per progressive
+    /// `q = 1` lossless settle slice so resumed motion preempts within a single short flight.
+    public static let gscLosslessSettleSliceTargetUS: UInt64 = 160_000
     /// See `defaultHandoffStillUS` (a bench knob).
     public var handoffStillUS = HostEngine.defaultHandoffStillUS
     /// Consecutive empty encoder deliveries on slot 0 (read by unit tests).
@@ -734,6 +754,12 @@ public final class HostEngine: @unchecked Sendable {
         ProcessInfo.processInfo.environment["GLASSACT_NO_PERCEPTUAL_SETTLE"] != "1"
     }()
     public var perceptualSettleEnabled = HostEngine.perceptualSettleEnvEnabled
+    /// Keep healthy single-region 8-bit SDR `GSC4` pinned across quiescence and settle to
+    /// bit-exact `q = 1` in-stream (§4.6). Off only via `GLASSACT_NO_PERSISTENT_GSC4=1` for A/B.
+    static let persistentGSC4EnvEnabled: Bool = {
+        ProcessInfo.processInfo.environment["GLASSACT_NO_PERSISTENT_GSC4"] != "1"
+    }()
+    public var persistentGSC4Enabled = HostEngine.persistentGSC4EnvEnabled
     var crispGate = CrispMotionGate()
     /// Wall-time quiet limit at `videoQuietTicksLimit`, scaled with the
     /// adaptive limit (captures may stop entirely on a static screen).
@@ -767,6 +793,10 @@ public final class HostEngine: @unchecked Sendable {
 
     /// Latest engine timestamp observed across `encodeTick`, `handleControl`, and `tick`.
     var latestEngineNowUS: UInt64 = 0
+    /// True after a valid `HELLO_OK` deferred `sessionOpen` to rebuild capture geometry or color mode.
+    var awaitingHandshakeRebuild = false
+    /// `AGENT_STATE` received while a post-`HELLO_OK` color/geometry rebuild is in flight, replayed once `sessionOpen` opens.
+    var pendingPostHelloAgentState: (active: Bool, label: String)?
     /// Latest known pointer tile `(col, row)` for cursor-foveated owed-tile settle (§4.9).
     public internal(set) var cursorTile: (col: Int, row: Int)?
     /// Active video flight delivery time-budget tracking (FIFO stream turnover).
@@ -1549,8 +1579,16 @@ public final class HostEngine: @unchecked Sendable {
         // Input and the changes like it wait for the handshake (§13):
         // the app loads this session's policy (View Only, agent access)
         // as the session comes up, and a viewer sends none of these
-        // before its HELLO_OK.
-        if !sessionOpen && Self.waitsForHandshake(message) { return }
+        // before its HELLO_OK. When a color upgrade (`geoMode == none`)
+        // puts the Viewer into `.running` on the initial `HELLO` while the
+        // Host rebuilds capture before opening `sessionOpen`, preserve any
+        // `AGENT_STATE` sent right after `HELLO_OK` so it fires once open.
+        if !sessionOpen && Self.waitsForHandshake(message) {
+            if awaitingHandshakeRebuild, case let .agentState(active, label) = message {
+                pendingPostHelloAgentState = (active, label)
+            }
+            return
+        }
         switch message {
             case let .helloOK(ver, caps, geoMode, geoWidth, geoHeight, geoScale):
                 guard state == .helloSent else { break }
@@ -1570,6 +1608,7 @@ public final class HostEngine: @unchecked Sendable {
                 // and Viewer canvas allocation) never inflates SRTT to 150–250 ms on a LAN.
                 seedInitialHandshakeRTT(nowUS: nowUS)
                 if geoMode != GeometryMode.none {
+                    awaitingHandshakeRebuild = true
                     // Geometry requested in the handshake: hold ALL pixel
                     // data (never enter .running), surface to the app — it
                     // applies (display switch / capture scale) and resets the
@@ -1585,12 +1624,14 @@ public final class HostEngine: @unchecked Sendable {
                     break
                 }
                 if negotiatedColorMode != colorMode, let onColorModeRequested {
+                    awaitingHandshakeRebuild = true
                     // Viewer requested a color upgrade without a geometry change:
                     // hold pixel data until capture switches and re-offers HELLO.
                     onColorModeRequested(negotiatedColorMode)
                     break
                 }
                 if state == .helloSent {
+                    awaitingHandshakeRebuild = false
                     state = .running
                     sessionOpen = true
                     negotiatedAudioCodecs = WireCaps.commonAudio(extraHelloCaps, caps) & WireCaps.audioCodecs
@@ -1645,6 +1686,10 @@ public final class HostEngine: @unchecked Sendable {
                        (!hostEndpoints.isEmpty || lastSentHostEndpoints != nil) {
                         lastSentHostEndpoints = hostEndpoints
                         sendControl(.hostEndpoints(endpoints: hostEndpoints))
+                    }
+                    if let pendingAgent = pendingPostHelloAgentState {
+                        pendingPostHelloAgentState = nil
+                        onAgentState?(pendingAgent.active, pendingAgent.label)
                     }
                 }
             case let .ack(frameSeq, dgramCnt, bitmap):
@@ -1837,12 +1882,17 @@ public final class HostEngine: @unchecked Sendable {
         tandemEnabled = previous.tandemEnabled
         tandemMinPixels = previous.tandemMinPixels
         perceptualSettleEnabled = previous.perceptualSettleEnabled
+        persistentGSC4Enabled = previous.persistentGSC4Enabled
         hostIsBaseApple7GPU = previous.hostIsBaseApple7GPU
         if let q = previous.clientQuality {
             applyQualityPolicy(scalePct: q.scalePct, floor: q.floor, preferSharpness: q.preferSharpness,
                                preferSmoothness: q.preferSmoothness)
         }
         clientAudioConfig = previous.clientAudioConfig
+        awaitingHandshakeRebuild = previous.awaitingHandshakeRebuild
+        if pendingPostHelloAgentState == nil {
+            pendingPostHelloAgentState = previous.pendingPostHelloAgentState
+        }
     }
 
     /// Messages that act on this Mac, held back until `sessionOpen`.
@@ -1906,15 +1956,25 @@ public final class HostEngine: @unchecked Sendable {
         if regionActive, !contentPaused {
             let init0 = regionActiveCount >= 1 && !regionSlots[0].changesKnown && regionSlots[0].framesPending == 0
             let init1 = regionActiveCount >= 2 && !regionSlots[1].changesKnown && regionSlots[1].framesPending == 0
-            let flush0 = !init0 && canFlushUnsubmittedOnTimer(slotIndex: 0, nowUS: nowUS)
+            let syncReq0 = !init0
+                && keepsPersistentGSC4AcrossQuiescence
+                && !isSlotEncoderFull(0)
+                && syncRequestDue(slotIndex: 0)
+                && videoRate.frameGate(backlogBytes: transport.videoBacklogBytes, pendingBytes: pendingVideoBytes) == .allow
+            let flush0 = !init0 && !syncReq0 && canFlushUnsubmittedOnTimer(slotIndex: 0, nowUS: nowUS)
             let flush1 = !init1 && canFlushUnsubmittedOnTimer(slotIndex: 1, nowUS: nowUS)
-            let refine0 = !init0 && !flush0 && regionActiveCount >= 1 && settleRefineDue(slotIndex: 0, nowUS: nowUS)
-            let refine1 = !init1 && !flush1 && regionActiveCount >= 2 && settleRefineDue(slotIndex: 1, nowUS: nowUS)
-            if init0 || init1 || flush0 || flush1 || refine0 || refine1 {
+            let refine0 = !init0 && !syncReq0 && !flush0 && regionActiveCount >= 1
+                && settleRefineDue(slotIndex: 0, nowUS: nowUS)
+            let refine1 = !init1 && !flush1 && regionActiveCount >= 2
+                && settleRefineDue(slotIndex: 1, nowUS: nowUS)
+            let lossless0 = !init0 && !syncReq0 && !flush0 && !refine0 && regionActiveCount >= 1
+                && progressiveLosslessSettleDue(slotIndex: 0, nowUS: nowUS)
+            if init0 || init1 || syncReq0 || flush0 || flush1 || refine0 || refine1 || lossless0 {
                 _ = submitTickFrames(
-                    want0: init0 || flush0 || refine0,
-                    sync0: init0,
-                    staticHeal0: refine0 && !init0 && !flush0,
+                    want0: init0 || syncReq0 || flush0 || refine0 || lossless0,
+                    sync0: init0 || syncReq0,
+                    staticHeal0: (syncReq0 || refine0 || lossless0) && !init0 && !flush0,
+                    losslessSettle0: lossless0,
                     want1: init1 || flush1 || refine1,
                     sync1: init1,
                     staticHeal1: refine1 && !init1 && !flush1
@@ -3800,7 +3860,7 @@ public final class HostEngine: @unchecked Sendable {
         guard ledger.lossyPendingCount > 0, !contentPaused else { return }
         let still = lossySettleStillUS
         let modeActive = lossyTileModeActive
-        for idx in 0..<grid.count where ledger.lossyPending[idx] {
+        for idx in 0..<grid.count where ledger.lossyPending[idx] && !videoHolds(idx) {
             // Skip tiles that already have an exact lossless settle in flight.
             if ledger[idx].inflightSeq != 0 && !ledger[idx].inflightLossy { continue }
             if !modeActive || Self.elapsedUS(nowUS, since: tileChangedUS[idx]) >= still {

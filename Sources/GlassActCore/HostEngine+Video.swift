@@ -13,6 +13,78 @@ extension HostEngine {
     /// Post-dissolve perceptual JND threshold (`TileLedger.perceptualJNDScore`, §4.6) exposed to `glassact-bench`.
     package static let perceptualJNDScore: UInt16 = TileLedger.perceptualJNDScore
 
+    /// Proven thin-link threshold (`6 Mbit/s` = `750,000 B/s`, matching
+    /// `GSCRegionEncoder.chroma420CapBps`) and maximum estimated in-stream `q = 1`
+    /// (`TX_IDTX`) wire budget (`15 s`) before yielding quiescence on an oversized
+    /// unscaled grid (e.g. 5K `14,400` `SB32`s on a `2 Mbit/s` tether) to GPU-scored
+    /// two-tier JND `VP8L` tile repaint (§4.6).
+    static let gscPersistentSettleThinLinkCapBytesPerSec = 750_000
+    static let gscPersistentSettleMaxThinLinkSeconds = 15
+
+    var keepsPersistentGSC4WithinThinLinkSettleBudget: Bool {
+        var provenBytesPerSec = Int.max
+        if case let .capped(bytes) = rateLimit, bytes > 0 {
+            provenBytesPerSec = min(provenBytesPerSec, bytes)
+        }
+        let linkCap = linkCapacityBytesPerSecond
+        if linkCap > 0 {
+            provenBytesPerSec = min(provenBytesPerSec, linkCap)
+        }
+        if videoRate.rate > 0, (videoRate.linkMeasurements > 0 || videoRate.backoffs > 0) {
+            provenBytesPerSec = min(provenBytesPerSec, videoRate.rate)
+        }
+        guard provenBytesPerSec < Self.gscPersistentSettleThinLinkCapBytesPerSec else {
+            return true
+        }
+        let r = regionSlots[0].pixelRect
+        guard r.w > 0, r.h > 0 else { return true }
+        let totalSB32 = ((r.w + 31) / 32) * ((r.h + 31) / 32)
+        let perSB = max(768, min(2048, regionSlots[0].estimatedLosslessBytesPerSB32))
+        let estSettleBytes = Int64(totalSB32) * Int64(perSB)
+        let budgetBytes = Int64(max(1, provenBytesPerSec)) * Int64(Self.gscPersistentSettleMaxThinLinkSeconds)
+        return estSettleBytes <= budgetBytes
+    }
+
+    /// True when the active single-region 8-bit SDR `GSC4` stream stays pinned across
+    /// quiescence and settles to bit-exact `q = 1` lossless in-stream instead of dissolving
+    /// into `VP8L` tile datagrams (§4.6).
+    var keepsPersistentGSC4AcrossQuiescence: Bool {
+        guard persistentGSC4Enabled,
+              regionActiveCount == 1,
+              regionSlots[0].active,
+              regionSlots[0].codec == VideoCodec.gsc4,
+              regionSlots[0].encoder?.supportsInStreamLosslessSettle == true,
+              !colorMode.is10Bit,
+              !isUltraThinVideoRegime,
+              videoRecoveryRung == 0,
+              !gsc4UnavailableForCurrentGrid,
+              !videoStalled,
+              regionSlots[0].emptyDeliveries == 0,
+              keepsPersistentGSC4WithinThinLinkSettleBudget else {
+            return false
+        }
+        return true
+    }
+
+    /// True once an active persistent `GSC4` region has delivered its final `q = 1`
+    /// (`sb_non_exact == 0`) lossless settle frame with zero pending or unsubmitted changes
+    /// and zero owed/pending-lossy tiles left outside the region (`INV-8`).
+    public var hasSettledPersistentVideoRegion: Bool {
+        guard keepsPersistentGSC4AcrossQuiescence,
+              regionSlots[0].startSent,
+              regionSlots[0].changesKnown,
+              regionSlots[0].overlayExact,
+              regionSlots[0].framesPending == 0,
+              !regionSlots[0].unsubmittedChanges,
+              !regionSlots[0].syncRequestPending,
+              regionSlots[0].encoder?.needsLosslessSettle == false,
+              !ledger.hasOwed,
+              pendingLossyTiles == 0 else {
+            return false
+        }
+        return true
+    }
+
     /// Current link/policy snapshot for `CrispMotionGate`.
     func crispLinkSnapshot(nowUS: UInt64) -> CrispMotionGate.LinkSnapshot {
         let cap: Int?
@@ -90,10 +162,9 @@ extension HostEngine {
         }
     }
 
-    /// True when this Host runs on a base `Apple7` GPU (`7/8`-core M1) at `>= 3.0 MP` Retina/4K+
-    /// resolution with hardware `HEVC` negotiated on a non-thin (`>= 1.5 Mbps` or unmeasured) link,
-    /// where `GSC4` Tier 2 clamps motion to `4:2:0` anyway at 4–10 fps whereas the dedicated Apple
-    /// Media Engine (`VTHEVCRegionEncoder`) delivers 60 fps `< 8 ms/frame` with zero GPU contention.
+    /// True when this Host runs on a base `Apple7` GPU (`7/8`-core M1) above 5K
+    /// (`>= baseApple7HEVCPreferredPixels`) or after `GSC4` refused/stepped down on this grid
+    /// (`gsc4UnavailableForCurrentGrid`), with hardware `HEVC` negotiated outside the ultra-thin regime.
     var prefersHardwareHEVCForBaseApple7: Bool {
         guard hostIsBaseApple7GPU,
               ((grid.width & ~1) * (grid.height & ~1) >= Self.baseApple7HEVCPreferredPixels
@@ -102,6 +173,9 @@ extension HostEngine {
               !isUltraThinVideoRegime,
               videoRecoveryRung == 0 else {
             return false
+        }
+        if gsc4UnavailableForCurrentGrid {
+            return true
         }
         let linkCap = linkCapacityBytesPerSecond
         if linkCap > 0 && linkCap < 187_500 { return false }
@@ -131,6 +205,7 @@ extension HostEngine {
     }
 
     func pruneStaleUnsubmittedChanges(slotIndex s: Int, nowUS: UInt64) {
+        guard !keepsPersistentGSC4AcrossQuiescence else { return }
         if regionSlots[s].unsubmittedChanges && !hasFreshUnsubmittedChanges(slotIndex: s, nowUS: nowUS) {
             regionSlots[s].unsubmittedChanges = false
             regionSlots[s].unsubmittedSinceUS = 0
@@ -139,6 +214,7 @@ extension HostEngine {
 
     func canDissolveForQuiescence(nowUS: UInt64) -> Bool {
         guard regionActive, !contentPaused else { return false }
+        if keepsPersistentGSC4AcrossQuiescence { return false }
         if videoRecoveryRung == 1 || (isUltraThinVideoRegime && !regionInitialSyncDrained) {
             let encodingPending = (0..<regionActiveCount).contains { regionSlots[$0].framesPending > 0 }
             if encodingPending || transport.videoInFlightBytes > 0 {
@@ -484,12 +560,15 @@ extension HostEngine {
         }
 
         if !formedTandem {
-            // Try negotiated codecs in preference order; a codec whose encoder
-            // won't start simply yields to the next (and if `GSC4` refuses this
-            // grid's working set, unlocks tandem before falling back).
+            // Try negotiated codecs in preference order; re-evaluate `allowedVideoCodecs`
+            // dynamically if `GSC4` refuses this grid's working set so base-`Apple7`
+            // falls straight to hardware `HEVC` (skipping `AV1` GPU compute) and faster
+            // Macs unlock 2-region tandem before falling back.
             regionGeneration &+= 1
             let generation = regionGeneration
-            for codec in allowedVideoCodecs {
+            var triedCodecs: UInt32 = 0
+            while let codec = allowedVideoCodecs.first(where: { (triedCodecs & (1 << UInt32($0 & 31))) == 0 }) {
+                triedCodecs |= (1 << UInt32(codec & 31))
                 guard let encoder = factory(codec) else { continue }
                 encoder.setColorMode(colorMode)
                 encoder.setTargetFrameRate(targetHz)
@@ -633,8 +712,16 @@ extension HostEngine {
         regionSlots[s].pendingSyncs = 0
         regionSlots[s].pendingSinceUS = 0
         regionSlots[s].submitHead = 0
+        for i in 0..<Self.videoPendingFramesCap {
+            regionSlots[s].submitIsLosslessSettle[i] = false
+        }
         regionSlots[s].lastSubmitUS = 0
         regionSlots[s].lastLargeMotionUS = 0
+        regionSlots[s].lastAnyChangeUS = max(nowUS, 1)
+        regionSlots[s].lastLosslessSettleSubmitUS = 0
+        regionSlots[s].lastLosslessSettleSB32Budget = 0
+        regionSlots[s].estimatedLosslessBytesPerSB32 = 640
+        regionSlots[s].overlayExact = false
         regionSlots[s].unsubmittedChanges = false
         regionSlots[s].unsubmittedSinceUS = 0
         if codec != regionSlots[s].lastFrameEstimateCodec {
@@ -1057,11 +1144,14 @@ extension HostEngine {
         var wantSubmit0 = false, wantSubmit1 = false
         var forceSync0 = false, forceSync1 = false
         var refresh0 = false, refresh1 = false
+        var lossless0 = false
         for s in 0..<regionActiveCount {
             let slotChanged = s == 0 ? slot0Changed : slot1Changed
             if slotChanged > 0 {
                 regionSlots[s].unsubmittedChanges = true
                 regionSlots[s].unsubmittedSinceUS = max(nowUS, 1)
+                regionSlots[s].lastAnyChangeUS = max(nowUS, 1)
+                regionSlots[s].overlayExact = false
             } else {
                 pruneStaleUnsubmittedChanges(slotIndex: s, nowUS: nowUS)
             }
@@ -1087,10 +1177,12 @@ extension HostEngine {
             let forced = initialSync || refresh || syncRequestDue(slotIndex: s)
             let hasMotion = slotChanged > 0 || regionSlots[s].unsubmittedChanges
             let refine = !hasMotion && !forced && settleRefineDue(slotIndex: s, nowUS: nowUS)
-            let want = hasMotion || forced || refine
-            let syncFlag = (hasMotion || refine) ? forced : true
+            let losslessSettle = (s == 0) && !hasMotion && !forced && !refine
+                && progressiveLosslessSettleDue(slotIndex: 0, nowUS: nowUS)
+            let want = hasMotion || forced || refine || losslessSettle
+            let syncFlag = (hasMotion || refine || losslessSettle) ? forced : true
             if s == 0 {
-                wantSubmit0 = want; forceSync0 = syncFlag; refresh0 = refresh
+                wantSubmit0 = want; forceSync0 = syncFlag; refresh0 = refresh; lossless0 = losslessSettle
             } else {
                 wantSubmit1 = want; forceSync1 = syncFlag; refresh1 = refresh
             }
@@ -1100,7 +1192,8 @@ extension HostEngine {
             let staticHeal0 = wantSubmit0 && !(slot0Changed > 0 || regionSlots[0].unsubmittedChanges)
             let staticHeal1 = wantSubmit1 && regionActiveCount >= 2 && !(slot1Changed > 0 || regionSlots[1].unsubmittedChanges)
             let submitted = submitTickFrames(
-                want0: wantSubmit0, sync0: forceSync0, refresh0: refresh0, staticHeal0: staticHeal0,
+                want0: wantSubmit0, sync0: forceSync0, refresh0: refresh0,
+                staticHeal0: staticHeal0, losslessSettle0: lossless0,
                 want1: wantSubmit1, sync1: forceSync1, refresh1: refresh1, staticHeal1: staticHeal1)
             if submitted.0 && refresh0 { stats.videoRefreshes += 1 }
             if submitted.1 && refresh1 { stats.videoRefreshes += 1 }
@@ -1131,7 +1224,8 @@ extension HostEngine {
             // about to dissolve, and its dissolve repaints the same tiles for
             // about half the bytes (photos' final settle: 9 MB vs 20 MB).
             let quietSince = regionSlots[s].refreshQuietSinceUS
-            let recordsAllowed = quietSince != 0 && nowUS &- quietSince >= Self.handoffRecordQuietUS
+            let recordsAllowed = !keepsPersistentGSC4AcrossQuiescence
+                && quietSince != 0 && nowUS &- quietSince >= Self.handoffRecordQuietUS
                 && nowUS &- regionLastChangeUS < Self.handoffRecordActiveUS
             for row in r0...r1 {
                 for col in c0...c1 {
@@ -1189,6 +1283,7 @@ extension HostEngine {
     /// the one the last keyframe was coded under), and the last keyframe wasn't
     /// recent.
     func refreshDue(slotIndex s: Int, nowUS: UInt64, regionArea: Int) -> Bool {
+        guard !keepsPersistentGSC4AcrossQuiescence else { return false }
         guard regionSlots[s].startSent, regionSlots[s].refreshQuietSinceUS != 0,
               nowUS &- regionSlots[s].refreshQuietSinceUS >= Self.refreshQuietUS,
               nowUS &- regionSlots[s].lastRegionSyncUS >= Self.refreshMinIntervalUS,
@@ -1219,14 +1314,116 @@ extension HostEngine {
               Self.elapsedUS(nowUS, since: regionSlots[s].lastLargeMotionUS) >= Self.gscSettleRefineUS else {
             return false
         }
-        let quietLimitUS = effectiveRegionQuietUSLimit(nowUS: nowUS)
-        let elapsedQuietUS = Self.elapsedUS(nowUS, since: regionLastChangeUS)
-        if elapsedQuietUS &+ 250_000 >= quietLimitUS { return false }
-        if !highRefreshNegotiated {
-            let tickLimit = effectiveRegionQuietTicksLimit(nowUS: nowUS)
-            if regionQuietTicks + 12 >= tickLimit { return false }
+        if !keepsPersistentGSC4AcrossQuiescence {
+            let quietLimitUS = effectiveRegionQuietUSLimit(nowUS: nowUS)
+            let elapsedQuietUS = Self.elapsedUS(nowUS, since: regionLastChangeUS)
+            if elapsedQuietUS &+ 250_000 >= quietLimitUS { return false }
+            if !highRefreshNegotiated {
+                let tickLimit = effectiveRegionQuietTicksLimit(nowUS: nowUS)
+                if regionQuietTicks + 12 >= tickLimit { return false }
+            }
         }
         return true
+    }
+
+    /// True when persistent `GSC4` (`regionSlots[0]`) owes a progressive `q = 1` lossless
+    /// inter settle slice after `gscLosslessSettleQuietUS` (`700 ms`) of complete stillness
+    /// and the video transport + `VideoRateController` have clean headroom (§4.6, `INV-8`).
+    func progressiveLosslessSettleDue(slotIndex s: Int, nowUS: UInt64) -> Bool {
+        guard s == 0,
+              keepsPersistentGSC4AcrossQuiescence,
+              regionSlots[0].startSent,
+              regionSlots[0].changesKnown,
+              regionSlots[0].framesPending == 0,
+              !regionSlots[0].unsubmittedChanges,
+              !regionSlots[0].syncRequestPending,
+              let enc = regionSlots[0].encoder,
+              enc.needsLosslessSettle else {
+            return false
+        }
+        let tickNowUS = max(lastEncodeNowUS, max(latestEngineNowUS, nowUS))
+        let lastChange = regionSlots[0].lastAnyChangeUS > 0 ? regionSlots[0].lastAnyChangeUS : regionFormedAtUS
+        guard Self.elapsedUS(tickNowUS, since: lastChange) >= Self.gscLosslessSettleQuietUS else {
+            return false
+        }
+        if regionSlots[0].lastLosslessSettleSubmitUS != 0,
+           Self.elapsedUS(tickNowUS, since: regionSlots[0].lastLosslessSettleSubmitUS) < Self.gscLosslessSettleSliceIntervalUS {
+            return false
+        }
+        let backlog = transport.videoBacklogBytes
+        guard backlog == 0 else { return false }
+        if let netQ = videoNetworkQueueUS, netQ >= VideoRateController.queueHighUS {
+            return false
+        }
+        let inFlight: Int? = transport.tracksVideoInFlight ? transport.videoInFlightBytes : nil
+        return videoRate.wouldAllowFrame(
+            nowUS: tickNowUS,
+            backlogBytes: backlog,
+            pendingBytes: pendingVideoBytes,
+            networkQueueUS: videoSmoothedQueueUS,
+            freshQueueUS: freshQueueSignal ? videoPingQueueUS : nil,
+            inFlightBytes: inFlight
+        )
+    }
+
+    /// Number of non-exact `32×32` superblocks to wake in the next `q = 1` progressive settle
+    /// slice so each slice targets `~gscLosslessSettleSliceTargetUS` (`160 ms`) of wire flight,
+    /// keeping resumed motion preemption to a single short flight even on constrained WAN links.
+    func progressiveLosslessSettleSliceBudget(slotIndex s: Int) -> Int {
+        let r = regionSlots[s].pixelRect
+        let totalSB32 = max(1, ((r.w + 31) / 32) * ((r.h + 31) / 32))
+        var rateBytesPerSec = videoRate.maxRateBytesPerSecond
+        if let capBps = effectiveBitrateCap(for: s), capBps > 0 {
+            rateBytesPerSec = min(rateBytesPerSec, max(10_000, capBps / 8))
+        }
+        if case let .capped(bytes) = rateLimit, bytes > 0 {
+            rateBytesPerSec = min(rateBytesPerSec, bytes)
+        }
+        let targetSliceBytes = max(
+            20_480,
+            Int(UInt64(rateBytesPerSec) &* Self.gscLosslessSettleSliceTargetUS / 1_000_000)
+        )
+        let estPerSB = max(96, min(2048, regionSlots[s].estimatedLosslessBytesPerSB32))
+        let tier = regionSlots[s].encoder?.adaptiveEffortTier ?? 0
+        let computeCeiling = tier >= 2 ? 768 : (tier == 1 ? 1600 : 3600)
+        let minFloor = min(totalSB32, 32)
+        return max(minFloor, min(totalSB32, min(computeCeiling, targetSliceBytes / estPerSB)))
+    }
+
+    /// Synchronizes per-tile host observations once `GSC4` reaches `sb_non_exact == 0` at `q = 1`:
+    /// clears owed/pending-lossy obligations and records `lastObservedHash[idx]` from `regionPixels`,
+    /// while preserving `TileLedger.ackedHash` honestly (`VIDEO_FRAME` writes the Viewer's overlay,
+    /// never `ViewerEngine.canvas`, so any later forced dissolve still repaints unwritten `ackedHash == 0` tiles).
+    func noteSlotSettledLosslessly(slotIndex s: Int) {
+        guard s < regionActiveCount,
+              regionSlots[s].active,
+              let pixels = regionPixels else { return }
+        let overall = regionPixelRect
+        let (c0, r0, c1, r1) = regionSlots[s].tileBox
+        for row in r0...r1 {
+            for col in c0...c1 {
+                let idx = row * grid.cols + col
+                let (x, y, tw, th) = grid.rect(of: idx)
+                let h = XXH64.hashRows(
+                    frame: UnsafeRawBufferPointer(pixels),
+                    bytesPerRow: overall.w * 4,
+                    x: x - overall.x,
+                    y: y - overall.y,
+                    tw: tw,
+                    th: th
+                )
+                lastObservedHash[idx] = h
+                handoffDue[idx] = false
+                ledger.clearOwed(idx)
+                ledger.clearLossyPendingForExactOverlay(idx)
+            }
+        }
+        regionSlots[s].refreshDamagePixels = 0
+        regionSlots[s].capAtLastSync = effectiveBitrateCap(for: s) ?? Int.max
+        if !regionSlots[s].overlayExact {
+            regionSlots[s].overlayExact = true
+            stats.gscLosslessSettlesCompleted += 1
+        }
     }
 
     /// SYNC_REQUEST (§3.5), viewer → host: the viewer's decoder for
@@ -1244,13 +1441,15 @@ extension HostEngine {
         }
         stats.videoSyncRequests += 1
         regionSlots[s].syncRequestPending = true
+        regionSlots[s].overlayExact = false
     }
 
     /// A SYNC_REQUEST is owed on `regionSlots[s]` and the rate limit allows answering it now.
     func syncRequestDue(slotIndex s: Int) -> Bool {
-        regionSlots[s].syncRequestPending
+        let refNowUS = max(lastEncodeNowUS, latestEngineNowUS)
+        return regionSlots[s].syncRequestPending
             && (regionSlots[s].lastRequestedSyncUS == 0
-                || lastEncodeNowUS &- regionSlots[s].lastRequestedSyncUS >= Self.syncRequestMinIntervalUS)
+                || Self.elapsedUS(refNowUS, since: regionSlots[s].lastRequestedSyncUS) >= Self.syncRequestMinIntervalUS)
     }
 
     /// Answering a SYNC_REQUEST on `regionSlots[s]`: the viewer dropped every
@@ -1508,6 +1707,7 @@ extension HostEngine {
     /// wanting slot then submits independently whenever its own encoder pipeline
     /// and the shared transport backlog/pacing gate allow it.
     func submitTickFrames(want0: Bool, sync0: Bool, refresh0: Bool = false, staticHeal0: Bool = false,
+                          losslessSettle0: Bool = false,
                           want1: Bool, sync1: Bool, refresh1: Bool = false, staticHeal1: Bool = false) -> (Bool, Bool) {
         guard regionPixels != nil else { return (false, false) }
         let tickNowUS = max(lastEncodeNowUS, latestEngineNowUS)
@@ -1556,27 +1756,33 @@ extension HostEngine {
             ? max(0, backlog - lastLossyFirstPaintBytes)
             : backlog
         let initialGate = videoRate.frameGate(backlogBytes: initialBacklog, pendingBytes: pendingVideoBytes)
+        let pureLosslessSettle = losslessSettle0 && !want1
 
         if initialGate == .backlog {
-            if want0 { stats.videoBacklogSkips += 1 }
+            if want0 && !losslessSettle0 { stats.videoBacklogSkips += 1 }
             if want1 { stats.videoBacklogSkips += 1 }
-            noteLimited(nowUS: tickNowUS)
-            notePressure(bandwidth: true, cpu: allWantingFull)
-            evaluateQualityPressure()
+            if !pureLosslessSettle {
+                noteLimited(nowUS: tickNowUS)
+                notePressure(bandwidth: true, cpu: allWantingFull)
+                evaluateQualityPressure()
+            }
             return (false, false)
         }
 
         // Queueing, not distance: a 250 ms path with an empty queue is not
         // pressure. Transports without an RTT view fall back to PING SRTT.
-        let queued = videoNetworkQueueUS.map { $0 > Self.videoQualityQueueUS } ?? (srttUS > Self.videoQualitySrttUS)
-        notePressure(bandwidth: queued, cpu: allWantingFull)
-        evaluateQualityPressure()
+        if !pureLosslessSettle {
+            let queued = videoNetworkQueueUS.map { $0 > Self.videoQualityQueueUS } ?? (srttUS > Self.videoQualitySrttUS)
+            notePressure(bandwidth: queued, cpu: allWantingFull)
+            evaluateQualityPressure()
+        }
 
         var sent0 = false
         var sent1 = false
         if want0 {
             let slotBacklog = bypassFirstPaint0 ? max(0, backlog - lastLossyFirstPaintBytes) : backlog
             sent0 = submitSlotFrame(slotIndex: 0, forceSync: sync0, isRefresh: refresh0, isStaticHeal: staticHeal0,
+                                    isLosslessSettle: losslessSettle0,
                                     backlog: slotBacklog, encoderFull: full0)
         }
         if want1 {
@@ -1588,29 +1794,41 @@ extension HostEngine {
     }
 
     private func submitSlotFrame(slotIndex s: Int, forceSync: Bool, isRefresh: Bool = false,
-                                 isStaticHeal: Bool = false, backlog: Int, encoderFull: Bool) -> Bool {
+                                 isStaticHeal: Bool = false, isLosslessSettle: Bool = false,
+                                 backlog: Int, encoderFull: Bool) -> Bool {
         guard let encoder = regionSlots[s].encoder, let pixels = regionPixels else { return false }
         let submitNowUS = max(lastEncodeNowUS, latestEngineNowUS)
         if !forceSync, isUltraThinVideoRegime, regionSlots[s].lastSubmitUS != 0,
            Self.elapsedUS(submitNowUS, since: regionSlots[s].lastSubmitUS) < Self.ultraThinFrameIntervalUS {
-            stats.videoPacingSkips += 1
+            if !isLosslessSettle { stats.videoPacingSkips += 1 }
             return false
         }
         guard !encoderFull else {
-            stats.videoEncoderFullSkips += 1
+            if !isLosslessSettle { stats.videoEncoderFullSkips += 1 }
             return false
         }
         let gate = videoRate.frameGate(backlogBytes: backlog, pendingBytes: pendingVideoBytes)
         guard gate == .allow else {
-            if gate == .backlog {
-                stats.videoBacklogSkips += 1
-            } else {
-                // Self-imposed pacing (token bucket or estimated in-flight encoder
-                // bytes): the transport itself isn't backlogged, so do not mark
-                // `hostLimited` or charge false bandwidth pressure.
-                stats.videoPacingSkips += 1
+            if !isLosslessSettle {
+                if gate == .backlog {
+                    stats.videoBacklogSkips += 1
+                } else {
+                    // Self-imposed pacing (token bucket or estimated in-flight encoder
+                    // bytes): the transport itself isn't backlogged, so do not mark
+                    // `hostLimited` or charge false bandwidth pressure.
+                    stats.videoPacingSkips += 1
+                }
             }
             return false
+        }
+        var armedLosslessSettle = false
+        var losslessBudget = 0
+        if isLosslessSettle && !forceSync {
+            losslessBudget = progressiveLosslessSettleSliceBudget(slotIndex: s)
+            armedLosslessSettle = encoder.armProgressiveLosslessSettle(maxWakeSuperblocks32: losslessBudget)
+            if !armedLosslessSettle {
+                return false
+            }
         }
         let submitSlot = (regionSlots[s].submitHead + regionSlots[s].framesPending) % Self.videoPendingFramesCap
         regionSlots[s].submitUS[submitSlot] = clock?() ?? 0
@@ -1621,6 +1839,13 @@ extension HostEngine {
             ? submitNowUS
             : (slotPixelsUS > 0 ? slotPixelsUS : currentCaptureUS)
         regionSlots[s].submitSync[submitSlot] = forceSync
+        regionSlots[s].submitIsLosslessSettle[submitSlot] = armedLosslessSettle
+        if armedLosslessSettle {
+            regionSlots[s].lastLosslessSettleSubmitUS = max(submitNowUS, 1)
+            regionSlots[s].lastLosslessSettleSB32Budget = losslessBudget
+        } else {
+            regionSlots[s].overlayExact = false
+        }
         if forceSync { regionSlots[s].pendingSyncs += 1 }
         if regionSlots[s].framesPending == 0 { regionSlots[s].pendingSinceUS = max(submitNowUS, 1) }
         regionSlots[s].framesPending += 1
@@ -1656,14 +1881,14 @@ extension HostEngine {
         if forceSync {
             // A keyframe re-codes everything in this slot at today's budget.
             regionSlots[s].refreshDamagePixels = 0
-            regionSlots[s].lastRegionSyncUS = lastEncodeNowUS
+            regionSlots[s].lastRegionSyncUS = max(submitNowUS, 1)
             regionSlots[s].capAtLastSync = effectiveBitrateCap(for: s) ?? Int.max
         }
         if answersRequest {
             // Any sync frame answers the request (a re-sharpen included);
             // the next answer waits out the minimum interval from this one.
             regionSlots[s].syncRequestPending = false
-            regionSlots[s].lastRequestedSyncUS = max(lastEncodeNowUS, 1)
+            regionSlots[s].lastRequestedSyncUS = max(submitNowUS, 1)
             stats.videoSyncRequestSyncs += 1
         }
         return true
@@ -1820,8 +2045,11 @@ extension HostEngine {
         guard regionActive, s < regionActiveCount,
               regionSlots[s].active, generation == regionSlots[s].generation else { return }
         var deliveredCaptureUS = currentCaptureUS
+        var wasLosslessSettle = false
         if regionSlots[s].framesPending > 0 {
             let head = regionSlots[s].submitHead
+            wasLosslessSettle = regionSlots[s].submitIsLosslessSettle[head]
+            regionSlots[s].submitIsLosslessSettle[head] = false
             if regionSlots[s].submitCaptureUS[head] > 0 {
                 deliveredCaptureUS = regionSlots[s].submitCaptureUS[head]
             }
@@ -1905,11 +2133,28 @@ extension HostEngine {
             return
         }
         stats.videoFramesSent += 1
+        if wasLosslessSettle {
+            stats.gscLosslessSettleFrames += 1
+            let budget = regionSlots[s].lastLosslessSettleSB32Budget
+            if budget > 0, regionSlots[s].encoder?.needsLosslessSettle == true {
+                let sample = max(96, min(2048, data.count / max(1, budget)))
+                regionSlots[s].estimatedLosslessBytesPerSB32 =
+                    (regionSlots[s].estimatedLosslessBytesPerSB32 * 3 + sample) / 4
+            }
+        }
+        if let encoder = regionSlots[s].encoder,
+           encoder.supportsInStreamLosslessSettle,
+           !encoder.needsLosslessSettle,
+           regionSlots[s].framesPending == 0,
+           !regionSlots[s].unsubmittedChanges,
+           !regionSlots[s].syncRequestPending {
+            noteSlotSettledLosslessly(slotIndex: s)
+        }
         let frameSize = Double(data.count)
         if sync {
             regionSlots[s].syncBytesEWMA = regionSlots[s].syncBytesEWMA == 0
                 ? frameSize : regionSlots[s].syncBytesEWMA * 0.75 + frameSize * 0.25
-        } else {
+        } else if !wasLosslessSettle {
             // Fast attack (0.5) catches sudden spikes (e.g. Show Desktop) on
             // the first large frame so a 3-frame pipeline doesn't burst;
             // gentler decay (0.25) avoids oscillating on single small frames.
@@ -2065,29 +2310,43 @@ extension HostEngine {
                 stats.perceptualSettlesScored += 1
             }
 
+            var syncedObservedHashes = false
             if let shown, sendStop {
                 if reveal, let pixels = regionPixels {
                     for row in r0...r1 {
                         for col in c0...c1 {
                             let idx = row * grid.cols + col
                             let t = ledger[idx]
-                            let needRevealCheck = t.ackedHash != 0 && t.inflightSeq == 0
-                            guard needRevealCheck || scoredPerceptual else { continue }
                             let (x, y, tw, th) = grid.rect(of: idx)
                             let h = XXH64.hashRows(frame: UnsafeRawBufferPointer(pixels),
                                                    bytesPerRow: overall.w * 4,
                                                    x: x - overall.x, y: y - overall.y, tw: tw, th: th)
-                            if scoredPerceptual {
-                                lastObservedHash[idx] = h
-                            }
-                            if needRevealCheck && h == t.ackedHash {
+                            lastObservedHash[idx] = h
+                            if t.ackedHash != 0 && t.inflightSeq == 0 && h == t.ackedHash {
                                 revealBits[idx >> 3] |= 1 << UInt8(idx & 7)
                                 totalRevealed += 1
                             }
                         }
                     }
+                    syncedObservedHashes = true
                 }
                 sendVideoMessage(.stop(region: regionSlots[s].id, generation: shown, reveal: revealBits))
+            }
+            if !syncedObservedHashes, let pixels = regionPixels {
+                for row in r0...r1 {
+                    for col in c0...c1 {
+                        let idx = row * grid.cols + col
+                        let (x, y, tw, th) = grid.rect(of: idx)
+                        lastObservedHash[idx] = XXH64.hashRows(
+                            frame: UnsafeRawBufferPointer(pixels),
+                            bytesPerRow: overall.w * 4,
+                            x: x - overall.x,
+                            y: y - overall.y,
+                            tw: tw,
+                            th: th
+                        )
+                    }
+                }
             }
             regionSlots[s].encoder?.stop()
             regionSlots[s].encoder = nil
@@ -2096,6 +2355,9 @@ extension HostEngine {
             regionSlots[s].pendingSyncs = 0
             regionSlots[s].pendingSinceUS = 0
             regionSlots[s].lastSubmitUS = 0
+            regionSlots[s].lastLosslessSettleSubmitUS = 0
+            regionSlots[s].lastLosslessSettleSB32Budget = 0
+            regionSlots[s].overlayExact = false
             regionSlots[s].unsubmittedChanges = false
             regionSlots[s].unsubmittedSinceUS = 0
             regionSlots[s].syncRequestPending = false
@@ -2370,6 +2632,7 @@ extension HostEngine {
                    regionSlots[0].startSent, stats.videoFramesSent > videoRung1FramesSentAtEntry {
                     videoRecoveryRung = 0
                     regionLastChangeUS = max(regionLastChangeUS, nowUS)
+                    regionSlots[0].lastAnyChangeUS = max(regionSlots[0].lastAnyChangeUS, nowUS)
                     regionQuietTicks = 0
                 }
                 if inFlight > 0 {
@@ -2404,16 +2667,19 @@ extension HostEngine {
         let remainingFromInitialFlight = max(0, videoFlightTargetDrain - bytesDrained)
         let measuredDrainBps = Int(UInt64(bytesDrained) &* 1_000_000 / max(1, elapsedUS))
         guard measuredDrainBps < Self.videoDeliveryAbortMaxDrainBytesPerSecond else { return }
-        if transport.videoBacklogBytes == 0 {
-            // Every byte fit inside QUIC's congestion window (`0` unsent stream backlog).
-            // Never abort a `< 16 KB` residual flight on Rung 0 just to replace it with a
-            // `~15–20 KB` compact sync keyframe, and never mistake app-limited sparse
-            // `< 125 KB/s` steady UI streaming (or an uncongested `< 10 ms` LAN) for a
-            // stalled `< 1 Mbit/s` bottleneck.
-            if videoRecoveryRung == 0,
-               remainingFromInitialFlight < Self.videoDeliveryMinRung1RemainingBytes {
-                return
-            }
+        // Never abort a `< 16 KB` residual initial flight on Rung 0 just to replace it with a
+        // `~15–20 KB` compact sync keyframe, even if a subsequent frame is transiently crossing
+        // Mach XPC (`XPCHostTransport.videoBacklogBytes > 0`).
+        if videoRecoveryRung == 0,
+           remainingFromInitialFlight < Self.videoDeliveryMinRung1RemainingBytes {
+            return
+        }
+        // Stream `'V'` is FIFO: `videoBacklogBytes - videoFlightSentAfterStart` bounds the
+        // portion of the tracked initial flight not yet drained into QUIC packets. Allowing
+        // `< 64 KB` of transient Mach XPC transit prevents single-frame XPC latency on sparse
+        // `< 125 KB/s` UI sessions or uncongested `< 10 ms` LANs from false-tripping Rung 1.
+        let unsentInitialBytes = max(0, transport.videoBacklogBytes - videoFlightSentAfterStart)
+        if unsentInitialBytes < 65_536 {
             let offeredBps = Int(UInt64(totalOffered) &* 1_000_000 / max(1, elapsedUS))
             if offeredBps < Self.videoDeliveryAbortMaxDrainBytesPerSecond,
                bytesDrained * 2 >= totalOffered,
