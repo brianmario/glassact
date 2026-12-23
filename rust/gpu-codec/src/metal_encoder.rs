@@ -554,10 +554,10 @@ pub struct MetalEncodeFastInfo {
 
 struct SharedEncoderPipelines {
     proto_ctx: MetalContext,
-    _lib: MetalLibrary,
+    lib: MetalLibrary,
     compile_s: f64,
+    // 26 core BGRA pipelines compiled synchronously before `ENCODER_PIPELINES_READY` is published.
     pso_ingest_bgra: MetalPipeline,
-    pso_ingest_ycc: MetalPipeline,
     pso_clear_ref_hash: MetalPipeline,
     pso_build_ref_hash: MetalPipeline,
     pso_prep_gmv: MetalPipeline,
@@ -567,9 +567,6 @@ struct SharedEncoderPipelines {
     pso_sparse_commit: MetalPipeline,
     pso_sb32_prescreen: MetalPipeline,
     pso_sb32_inter: MetalPipeline,
-    pso_key_ibc_hash: MetalPipeline,
-    pso_key_ibc_query: MetalPipeline,
-    pso_key_ibc_drop: MetalPipeline,
     pso_prep_coarse: MetalPipeline,
     pso_clear_coarse: MetalPipeline,
     pso_mark_coarse: MetalPipeline,
@@ -583,21 +580,27 @@ struct SharedEncoderPipelines {
     pso_p3a_even8: MetalPipeline,
     pso_p3a_mark_ready: MetalPipeline,
     pso_p3b_odd8: MetalPipeline,
-    pso_p4_key_ibc: MetalPipeline,
-    pso_inter_ibc_elig: MetalPipeline,
-    pso_prep_inter_ibc: MetalPipeline,
-    pso_clear_inter_ibc: MetalPipeline,
-    pso_inter_ibc_hash: MetalPipeline,
-    pso_inter_ibc_query: MetalPipeline,
-    pso_inter_ibc_drop: MetalPipeline,
-    pso_inter_ibc_commit: MetalPipeline,
-    pso_wake_refine: MetalPipeline,
     pso_build_allow_filter: MetalPipeline,
     pso_deblock_v: MetalPipeline,
     pso_deblock_h: MetalPipeline,
-    pso_copy_dering_src: MetalPipeline,
-    pso_dering: MetalPipeline,
-    pso_score_tiles_64: MetalPipeline,
+    // 16 optional pipelines (Tier-0 Key/Inter IBC, dering, post-motion settle & scoring, YCoCg API)
+    // prewarmed immediately in the background and resolved lock-free via `OnceLock` (`INV-7`).
+    opt_ingest_ycc: OnceLock<Result<MetalPipeline, String>>,
+    opt_key_ibc_hash: OnceLock<Result<MetalPipeline, String>>,
+    opt_key_ibc_query: OnceLock<Result<MetalPipeline, String>>,
+    opt_key_ibc_drop: OnceLock<Result<MetalPipeline, String>>,
+    opt_p4_key_ibc: OnceLock<Result<MetalPipeline, String>>,
+    opt_inter_ibc_elig: OnceLock<Result<MetalPipeline, String>>,
+    opt_prep_inter_ibc: OnceLock<Result<MetalPipeline, String>>,
+    opt_clear_inter_ibc: OnceLock<Result<MetalPipeline, String>>,
+    opt_inter_ibc_hash: OnceLock<Result<MetalPipeline, String>>,
+    opt_inter_ibc_query: OnceLock<Result<MetalPipeline, String>>,
+    opt_inter_ibc_drop: OnceLock<Result<MetalPipeline, String>>,
+    opt_inter_ibc_commit: OnceLock<Result<MetalPipeline, String>>,
+    opt_wake_refine: OnceLock<Result<MetalPipeline, String>>,
+    opt_copy_dering_src: OnceLock<Result<MetalPipeline, String>>,
+    opt_dering: OnceLock<Result<MetalPipeline, String>>,
+    opt_score_tiles_64: OnceLock<Result<MetalPipeline, String>>,
 }
 
 static ENCODER_PIPELINES_READY: AtomicBool = AtomicBool::new(false);
@@ -605,112 +608,201 @@ static ENCODER_PIPELINES_CACHE: OnceLock<Result<Arc<SharedEncoderPipelines>, Str
     OnceLock::new();
 
 impl SharedEncoderPipelines {
+    #[inline]
+    fn get_optional<'a>(
+        &'a self,
+        slot: &'a OnceLock<Result<MetalPipeline, String>>,
+        name: &'static str,
+    ) -> Result<&'a MetalPipeline, String> {
+        slot.get_or_init(|| self.proto_ctx.make_pipeline(&self.lib, name))
+            .as_ref()
+            .map_err(Clone::clone)
+    }
+
+    #[inline]
+    fn pso_ingest_ycc(&self) -> Result<&MetalPipeline, String> {
+        self.get_optional(&self.opt_ingest_ycc, "k_enc_ingest_ycc_and_diff")
+    }
+    #[inline]
+    fn pso_key_ibc_hash(&self) -> Result<&MetalPipeline, String> {
+        self.get_optional(&self.opt_key_ibc_hash, "k_enc_key_ibc_hash")
+    }
+    #[inline]
+    fn pso_key_ibc_query(&self) -> Result<&MetalPipeline, String> {
+        self.get_optional(&self.opt_key_ibc_query, "k_enc_key_ibc_query_pin")
+    }
+    #[inline]
+    fn pso_key_ibc_drop(&self) -> Result<&MetalPipeline, String> {
+        self.get_optional(&self.opt_key_ibc_drop, "k_enc_key_ibc_drop")
+    }
+    #[inline]
+    fn pso_p4_key_ibc(&self) -> Result<&MetalPipeline, String> {
+        self.get_optional(&self.opt_p4_key_ibc, "k_enc_key_ibc_commit")
+    }
+    #[inline]
+    fn pso_inter_ibc_elig(&self) -> Result<&MetalPipeline, String> {
+        self.get_optional(&self.opt_inter_ibc_elig, "k_enc_inter_ibc_elig")
+    }
+    #[inline]
+    fn pso_prep_inter_ibc(&self) -> Result<&MetalPipeline, String> {
+        self.get_optional(&self.opt_prep_inter_ibc, "k_enc_prep_inter_ibc")
+    }
+    #[inline]
+    fn pso_clear_inter_ibc(&self) -> Result<&MetalPipeline, String> {
+        self.get_optional(&self.opt_clear_inter_ibc, "k_enc_clear_inter_ibc")
+    }
+    #[inline]
+    fn pso_inter_ibc_hash(&self) -> Result<&MetalPipeline, String> {
+        self.get_optional(&self.opt_inter_ibc_hash, "k_enc_inter_ibc_hash")
+    }
+    #[inline]
+    fn pso_inter_ibc_query(&self) -> Result<&MetalPipeline, String> {
+        self.get_optional(&self.opt_inter_ibc_query, "k_enc_inter_ibc_query_pin")
+    }
+    #[inline]
+    fn pso_inter_ibc_drop(&self) -> Result<&MetalPipeline, String> {
+        self.get_optional(&self.opt_inter_ibc_drop, "k_enc_inter_ibc_drop")
+    }
+    #[inline]
+    fn pso_inter_ibc_commit(&self) -> Result<&MetalPipeline, String> {
+        self.get_optional(&self.opt_inter_ibc_commit, "k_enc_inter_ibc_commit")
+    }
+    #[inline]
+    fn pso_wake_refine(&self) -> Result<&MetalPipeline, String> {
+        self.get_optional(&self.opt_wake_refine, "k_enc_wake_refine_sbs")
+    }
+    #[inline]
+    fn pso_copy_dering_src(&self) -> Result<&MetalPipeline, String> {
+        self.get_optional(&self.opt_copy_dering_src, "k_enc_copy_dering_src")
+    }
+    #[inline]
+    fn pso_dering(&self) -> Result<&MetalPipeline, String> {
+        self.get_optional(&self.opt_dering, "k_enc_dering")
+    }
+    #[inline]
+    fn pso_score_tiles_64(&self) -> Result<&MetalPipeline, String> {
+        self.get_optional(&self.opt_score_tiles_64, "k_enc_score_tiles_64")
+    }
+
+    fn prewarm_optional(&self) {
+        type WarmFn = fn(&SharedEncoderPipelines) -> Result<&MetalPipeline, String>;
+        const JOBS: [WarmFn; 16] = [
+            SharedEncoderPipelines::pso_inter_ibc_commit,
+            SharedEncoderPipelines::pso_p4_key_ibc,
+            SharedEncoderPipelines::pso_ingest_ycc,
+            SharedEncoderPipelines::pso_key_ibc_hash,
+            SharedEncoderPipelines::pso_key_ibc_query,
+            SharedEncoderPipelines::pso_inter_ibc_query,
+            SharedEncoderPipelines::pso_inter_ibc_hash,
+            SharedEncoderPipelines::pso_inter_ibc_elig,
+            SharedEncoderPipelines::pso_wake_refine,
+            SharedEncoderPipelines::pso_dering,
+            SharedEncoderPipelines::pso_copy_dering_src,
+            SharedEncoderPipelines::pso_score_tiles_64,
+            SharedEncoderPipelines::pso_prep_inter_ibc,
+            SharedEncoderPipelines::pso_key_ibc_drop,
+            SharedEncoderPipelines::pso_inter_ibc_drop,
+            SharedEncoderPipelines::pso_clear_inter_ibc,
+        ];
+        let workers = std::thread::available_parallelism()
+            .map_or(1, |n| (n.get() / 2).max(2))
+            .min(4);
+        let next = AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            for _ in 1..workers {
+                s.spawn(|| {
+                    loop {
+                        let idx = next.fetch_add(1, Ordering::Relaxed);
+                        if idx >= JOBS.len() {
+                            break;
+                        }
+                        let _ = JOBS[idx](self);
+                    }
+                });
+            }
+            loop {
+                let idx = next.fetch_add(1, Ordering::Relaxed);
+                if idx >= JOBS.len() {
+                    break;
+                }
+                let _ = JOBS[idx](self);
+            }
+        });
+    }
+
     fn compile() -> Result<Arc<Self>, String> {
         let t0 = Instant::now();
         let ctx = MetalContext::new()?;
         let source = assemble_msl(include_str!("../shaders/gsc4_encode.metal"));
         let lib = ctx.compile_library(&source)?;
 
-        // Ordered longest-processing-time first (heavy R-D, residual, qpel & IBC kernels ahead of
-        // compact indirect/clear helpers) so dynamic `std::thread::scope` work-stealing never
-        // leaves a multi-second kernel straggling at the tail of cold first-boot compilation.
+        // Ordered longest-processing-time first across the 26 core BGRA pipelines so dynamic
+        // `std::thread::scope` work-stealing never leaves a multi-second kernel straggling at the
+        // tail of cold first-boot compilation.
         let [
-            pso_b8_pass2b,
             pso_mb16_pass2b,
+            pso_b8_pass2b,
+            pso_p3b_odd8,
             pso_sb32_inter,
             pso_sb32_intra,
+            pso_p3a_mb16,
+            pso_p3a_even8,
             pso_ingest_bgra,
             pso_sb32_prescreen,
             pso_gmv_vote_qpel,
-            pso_p3b_odd8,
-            pso_p3a_mb16,
             pso_encode_coarse,
-            pso_ingest_ycc,
             pso_p3a_mark_ready,
-            pso_key_ibc_hash,
-            pso_key_ibc_query,
-            pso_p4_key_ibc,
-            pso_inter_ibc_query,
-            pso_p3a_even8,
             pso_gmv_vote_int,
             pso_build_ref_hash,
             pso_sparse_prep,
-            pso_inter_ibc_hash,
             pso_route_def,
-            pso_inter_ibc_elig,
-            pso_inter_ibc_commit,
             pso_prep_gmv,
             pso_expand_mb16,
             pso_prep_coarse,
             pso_mark_coarse,
-            pso_prep_inter_ibc,
-            pso_key_ibc_drop,
             pso_sparse_commit,
-            pso_inter_ibc_drop,
-            pso_clear_inter_ibc,
             pso_clear_coarse,
             pso_clear_ref_hash,
-            pso_wake_refine,
-            pso_dering,
             pso_deblock_v,
             pso_deblock_h,
-            pso_copy_dering_src,
             pso_build_allow_filter,
-            pso_score_tiles_64,
         ] = ctx.make_pipelines(
             &lib,
             [
-                "k_enc_b8_pass2b",
                 "k_enc_mb16_pass2b",
+                "k_enc_b8_pass2b",
+                "k_enc_pass3b_odd8",
                 "k_enc_sb32_inter",
                 "k_enc_sb32_intra",
+                "k_enc_pass3a_mb16",
+                "k_enc_pass3a_even8",
                 "k_enc_ingest_bgra_and_diff",
                 "k_enc_sb32_prescreen_and_init",
                 "k_enc_global_mv_vote_qpel",
-                "k_enc_pass3b_odd8",
-                "k_enc_pass3a_mb16",
                 "k_enc_encode_coarse",
-                "k_enc_ingest_ycc_and_diff",
                 "k_enc_pass3a_mark_ready",
-                "k_enc_key_ibc_hash",
-                "k_enc_key_ibc_query_pin",
-                "k_enc_key_ibc_commit",
-                "k_enc_inter_ibc_query_pin",
-                "k_enc_pass3a_even8",
                 "k_enc_global_mv_vote_int",
                 "k_enc_build_ref_hash",
                 "k_enc_sparse_prep_recon",
-                "k_enc_inter_ibc_hash",
                 "k_enc_route_deferred",
-                "k_enc_inter_ibc_elig",
-                "k_enc_inter_ibc_commit",
                 "k_enc_prep_gmv_indirect",
                 "k_enc_expand_sb32_to_mb16",
                 "k_enc_prep_coarse_and_intra32",
                 "k_enc_mark_coarse_tiles",
-                "k_enc_prep_inter_ibc",
-                "k_enc_key_ibc_drop",
                 "k_enc_sparse_commit",
-                "k_enc_inter_ibc_drop",
-                "k_enc_clear_inter_ibc",
                 "k_enc_clear_coarse",
                 "k_enc_clear_ref_hash",
-                "k_enc_wake_refine_sbs",
-                "k_enc_dering",
                 "k_enc_deblock_v",
                 "k_enc_deblock_h",
-                "k_enc_copy_dering_src",
                 "k_enc_build_allow_filter",
-                "k_enc_score_tiles_64",
             ],
         )?;
 
         let arc = Arc::new(Self {
             proto_ctx: ctx,
-            _lib: lib,
+            lib,
             compile_s: t0.elapsed().as_secs_f64(),
             pso_ingest_bgra,
-            pso_ingest_ycc,
             pso_clear_ref_hash,
             pso_build_ref_hash,
             pso_prep_gmv,
@@ -720,9 +812,6 @@ impl SharedEncoderPipelines {
             pso_sparse_commit,
             pso_sb32_prescreen,
             pso_sb32_inter,
-            pso_key_ibc_hash,
-            pso_key_ibc_query,
-            pso_key_ibc_drop,
             pso_prep_coarse,
             pso_clear_coarse,
             pso_mark_coarse,
@@ -736,23 +825,31 @@ impl SharedEncoderPipelines {
             pso_p3a_even8,
             pso_p3a_mark_ready,
             pso_p3b_odd8,
-            pso_p4_key_ibc,
-            pso_inter_ibc_elig,
-            pso_prep_inter_ibc,
-            pso_clear_inter_ibc,
-            pso_inter_ibc_hash,
-            pso_inter_ibc_query,
-            pso_inter_ibc_drop,
-            pso_inter_ibc_commit,
-            pso_wake_refine,
             pso_build_allow_filter,
             pso_deblock_v,
             pso_deblock_h,
-            pso_copy_dering_src,
-            pso_dering,
-            pso_score_tiles_64,
+            opt_ingest_ycc: OnceLock::new(),
+            opt_key_ibc_hash: OnceLock::new(),
+            opt_key_ibc_query: OnceLock::new(),
+            opt_key_ibc_drop: OnceLock::new(),
+            opt_p4_key_ibc: OnceLock::new(),
+            opt_inter_ibc_elig: OnceLock::new(),
+            opt_prep_inter_ibc: OnceLock::new(),
+            opt_clear_inter_ibc: OnceLock::new(),
+            opt_inter_ibc_hash: OnceLock::new(),
+            opt_inter_ibc_query: OnceLock::new(),
+            opt_inter_ibc_drop: OnceLock::new(),
+            opt_inter_ibc_commit: OnceLock::new(),
+            opt_wake_refine: OnceLock::new(),
+            opt_copy_dering_src: OnceLock::new(),
+            opt_dering: OnceLock::new(),
+            opt_score_tiles_64: OnceLock::new(),
         });
         ENCODER_PIPELINES_READY.store(true, Ordering::Release);
+        let bg = Arc::clone(&arc);
+        let _ = std::thread::Builder::new()
+            .name("gsc4-pso-prewarm".to_string())
+            .spawn(move || bg.prewarm_optional());
         Ok(arc)
     }
 }
@@ -951,6 +1048,7 @@ pub struct MetalEncoderSession {
     // Session state
     rans_enc: FastRansEncoder,
     cost_lut: CostLut,
+    cost_lut_gpu_valid: bool,
     cache: PatchCache,
     frame_w: usize,
     frame_h: usize,
@@ -1016,6 +1114,7 @@ pub struct MetalEncoderSession {
     pal_pool: MetalBuffer,
     counters_buf: MetalBuffer,
     indirect_buf: MetalBuffer,
+    cost_lut_buf: MetalBuffer,
     tile_scores_buf: MetalBuffer,
 
     // Reusable CPU scratch (`INV-7`: zero per-frame heap allocations)
@@ -1101,11 +1200,13 @@ impl MetalEncoderSession {
             cache_coarse_ht,
             counters_buf,
             indirect_buf,
+            cost_lut_buf: ctx.alloc_buffer(size_of::<CostLut>().next_multiple_of(4096))?,
             tile_scores_buf: ctx.alloc_buffer(4096)?,
             ctx,
             psos,
             rans_enc,
             cost_lut: CostLut::default(),
+            cost_lut_gpu_valid: false,
             cache: PatchCache::new(),
             frame_w: 0,
             frame_h: 0,
@@ -1173,6 +1274,7 @@ impl MetalEncoderSession {
         self.cache_coarse_ht
             .zero_prefix(CACHE_HT_SIZE * size_of::<u64>());
         self.rans_enc.reset();
+        self.cost_lut_gpu_valid = false;
         self.slot_buf_idx = [None; NUM_REFS];
         self.ref_ids = [0; NUM_REFS];
         self.ref_last_used = [0; NUM_REFS];
@@ -1321,10 +1423,11 @@ impl MetalEncoderSession {
         };
 
         let gpu_s = {
+            let pso_score = self.psos.pso_score_tiles_64()?;
             let pool = AutoreleasePool::new();
             let cb = self.ctx.command_buffer(&pool)?;
             let enc = cb.compute_encoder()?;
-            enc.set_pipeline(&self.psos.pso_score_tiles_64);
+            enc.set_pipeline(pso_score);
             enc.set_buffer(0, score_bgra_buf, 0);
             enc.set_buffer(1, &self.recon_dpb, 0);
             enc.set_buffer(2, &self.tile_scores_buf, 0);
@@ -1775,6 +1878,7 @@ impl MetalEncoderSession {
             self.cache_coarse_ht
                 .zero_prefix(CACHE_HT_SIZE * size_of::<u64>());
             self.rans_enc.reset();
+            self.cost_lut_gpu_valid = false;
             self.slot_buf_idx = [None; NUM_REFS];
             self.ref_ids = [0; NUM_REFS];
             self.ref_last_used = [0; NUM_REFS];
@@ -1830,11 +1934,16 @@ impl MetalEncoderSession {
             }
         };
 
-        // Fill Laplace-smoothed R-D cost LUT (zero heap alloc, ~15 us!)
-        self.rans_enc.fill_rd_cost_lut(
+        // Fill Laplace-smoothed R-D cost LUT (zero heap alloc, ~5 us with precomputed log LUTs!)
+        let lut_updated = self.rans_enc.fill_rd_cost_lut(
             &mut self.cost_lut.ctx_off[..NUM_CTX],
             &mut self.cost_lut.sym_bits,
         );
+        if lut_updated || !self.cost_lut_gpu_valid {
+            self.cost_lut_buf
+                .write_slice(core::slice::from_ref(&self.cost_lut));
+            self.cost_lut_gpu_valid = true;
+        }
 
         let cur_buf_idx = self.pick_free_buf_idx();
         let prev0_idx = self.slot_buf_idx[0].unwrap_or(0);
@@ -2016,7 +2125,7 @@ impl MetalEncoderSession {
                     enc.set_pipeline(&self.psos.pso_ingest_bgra);
                     enc.set_buffer(0, bgra_buf, 0);
                 } else {
-                    enc.set_pipeline(&self.psos.pso_ingest_ycc);
+                    enc.set_pipeline(self.psos.pso_ingest_ycc()?);
                 }
                 enc.set_buffer(1, &self.src_bgr_dpb, 0);
                 enc.set_buffer(2, &self.cur_ycc, 0);
@@ -2045,13 +2154,16 @@ impl MetalEncoderSession {
                 enc.set_buffer(6, &self.coeff_pool, 0);
                 enc.set_buffer(7, &self.counters_buf, 0);
                 enc.set_bytes(8, &uniforms);
-                enc.set_bytes(9, &self.cost_lut);
+                enc.set_buffer(9, &self.cost_lut_buf, 0);
                 enc.set_buffer(10, &self.src_bgr_dpb, 0);
                 enc.set_buffer(11, &self.sb32_dec, 0);
                 enc.dispatch_threadgroups(MTLSize::new(total_ct, 1, 1), MTLSize::new(32, 1, 1));
 
                 if run_key_ibc && width >= 16 && height >= 16 {
-                    enc.set_pipeline(&self.psos.pso_key_ibc_hash);
+                    let pso_k_hash = self.psos.pso_key_ibc_hash()?;
+                    let pso_k_query = self.psos.pso_key_ibc_query()?;
+                    let pso_k_drop = self.psos.pso_key_ibc_drop()?;
+                    enc.set_pipeline(pso_k_hash);
                     enc.set_buffer(0, &self.cur_ycc, 0);
                     enc.set_buffer(1, &self.sb32_dec, 0);
                     enc.set_buffer(2, &self.ibc_exact_ht, 0);
@@ -2062,7 +2174,7 @@ impl MetalEncoderSession {
                     enc.dispatch_threadgroups(MTLSize::new(tg_x, tg_y, 1), MTLSize::new(16, 8, 1));
                     enc.memory_barrier_resources(&[&self.ibc_exact_ht, &self.ibc_coarse_ht]);
 
-                    enc.set_pipeline(&self.psos.pso_key_ibc_query);
+                    enc.set_pipeline(pso_k_query);
                     enc.set_buffer(0, &self.cur_ycc, 0);
                     enc.set_buffer(1, &self.sb32_dec, 0);
                     enc.set_buffer(2, &self.ibc_exact_ht, 0);
@@ -2073,7 +2185,7 @@ impl MetalEncoderSession {
                     enc.dispatch_threads(MTLSize::new(bw, bh, 1), MTLSize::new(16, 8, 1));
                     enc.memory_barrier_resources(&[&self.ibc_cand_mv, &self.ibc_pinned]);
 
-                    enc.set_pipeline(&self.psos.pso_key_ibc_drop);
+                    enc.set_pipeline(pso_k_drop);
                     enc.set_buffer(0, &self.ibc_cand_mv, 0);
                     enc.set_buffer(1, &self.ibc_pinned, 0);
                     enc.set_buffer(2, &self.ibc_mv_freq, 0);
@@ -2087,7 +2199,7 @@ impl MetalEncoderSession {
             {
                 // 3. SB32 Intra + MB16 + B8 + Pass 3B Odd + Pass 4 Key IBC + Pass 5 Postfilter in a serial compute encoder!
                 let enc = cb.compute_encoder()?;
-                self.encode_pass_body_on_encoder(
+                let body_res = self.encode_pass_body_on_encoder(
                     &enc,
                     &uniforms,
                     true,
@@ -2097,6 +2209,7 @@ impl MetalEncoderSession {
                     filter_mode,
                 );
                 enc.end();
+                body_res?;
             }
 
             gpu_exec_s += cb.commit_and_wait()?;
@@ -2142,7 +2255,14 @@ impl MetalEncoderSession {
                         enc.set_pipeline(&self.psos.pso_ingest_bgra);
                         enc.set_buffer(0, bgra_buf, 0);
                     } else {
-                        enc.set_pipeline(&self.psos.pso_ingest_ycc);
+                        let pso_ycc = match self.psos.pso_ingest_ycc() {
+                            Ok(p) => p,
+                            Err(e) => {
+                                enc.end();
+                                return Err(e);
+                            }
+                        };
+                        enc.set_pipeline(pso_ycc);
                     }
                     enc.set_buffer(1, &self.src_bgr_dpb, 0);
                     enc.set_buffer(2, &self.cur_ycc, 0);
@@ -2257,10 +2377,11 @@ impl MetalEncoderSession {
                 // `lossless_max_wake_sbs` (`0` = wake all) non-exact superblocks from `lossless_wake_cursor`.
                 let t_gw_ref = Instant::now();
                 {
+                    let pso_wake = self.psos.pso_wake_refine()?;
                     let pool = AutoreleasePool::new();
                     let cb = self.ctx.command_buffer(&pool)?;
                     let enc = cb.compute_encoder()?;
-                    enc.set_pipeline(&self.psos.pso_wake_refine);
+                    enc.set_pipeline(pso_wake);
                     enc.set_buffer(0, &self.src_bgr_dpb, 0);
                     enc.set_buffer(1, &self.cur_ycc, 0);
                     enc.set_buffer(2, &self.recon_dpb, 0);
@@ -2330,10 +2451,11 @@ impl MetalEncoderSession {
                 uniforms.refine_sse_thresh = (lambda * 12.0).max(96.0);
                 let t_gw_ref = Instant::now();
                 {
+                    let pso_wake = self.psos.pso_wake_refine()?;
                     let pool = AutoreleasePool::new();
                     let cb = self.ctx.command_buffer(&pool)?;
                     let enc = cb.compute_encoder()?;
-                    enc.set_pipeline(&self.psos.pso_wake_refine);
+                    enc.set_pipeline(pso_wake);
                     enc.set_buffer(0, &self.src_bgr_dpb, 0);
                     enc.set_buffer(1, &self.cur_ycc, 0);
                     enc.set_buffer(2, &self.recon_dpb, 0);
@@ -2554,7 +2676,7 @@ impl MetalEncoderSession {
                         enc.set_buffer(6, &self.coeff_pool, 0);
                         enc.set_buffer(7, &self.counters_buf, 0);
                         enc.set_bytes(8, &uniforms);
-                        enc.set_bytes(9, &self.cost_lut);
+                        enc.set_buffer(9, &self.cost_lut_buf, 0);
                         enc.set_buffer(10, &self.indirect_buf, 0);
                         enc.dispatch_threadgroups_indirect(
                             &self.indirect_buf,
@@ -2569,7 +2691,7 @@ impl MetalEncoderSession {
                             None
                         };
                         let inter_pf = select_filter_mode(self.config.enable_postfilter, qstep);
-                        self.encode_pass_body_on_encoder(
+                        let body_res = self.encode_pass_body_on_encoder(
                             &enc,
                             &uniforms,
                             false,
@@ -2579,6 +2701,7 @@ impl MetalEncoderSession {
                             inter_pf,
                         );
                         enc.end();
+                        body_res?;
                     }
 
                     gpu_exec_s += cb.commit_and_wait()?;
@@ -2675,7 +2798,12 @@ impl MetalEncoderSession {
         // Deterministic end-of-frame PatchCache update (exact mirror of DecoderSession!)
         let t_cache = Instant::now();
         if self.config.enable_patch_cache && !self.cache_inserts.is_empty() {
-            self.cache_inserts.sort_by_key(|&(x, y)| (y, x));
+            // `par_tree` pre-sorts each `64`-px `SB64` row band in parallel on P-cores (disjoint
+            // `y` ranges, so concatenation is already globally `(y, x)`-sorted); only single-thread
+            // frames need a zero-alloc `sort_unstable_by_key` (distinct block coordinates).
+            if !self.cache_inserts.is_sorted_by_key(|&(x, y)| (y, x)) {
+                self.cache_inserts.sort_unstable_by_key(|&(x, y)| (y, x));
+            }
             let base = self.last_recon_buf_idx * self.frame_stride;
             let all = self
                 .recon_dpb
@@ -2760,7 +2888,7 @@ impl MetalEncoderSession {
         run_ibc: bool,
         sparse_commit_count: Option<usize>,
         filter_mode: FilterMode,
-    ) {
+    ) -> Result<(), String> {
         if is_key {
             enc.set_pipeline(&self.psos.pso_sb32_intra);
             enc.set_buffer(0, &self.cur_ycc, 0);
@@ -2777,7 +2905,7 @@ impl MetalEncoderSession {
             enc.set_buffer(11, &self.coeff_pool, 0);
             enc.set_buffer(12, &self.counters_buf, 0);
             enc.set_bytes(13, uniforms);
-            enc.set_bytes(14, &self.cost_lut);
+            enc.set_buffer(14, &self.cost_lut_buf, 0);
             enc.set_buffer(15, &self.indirect_buf, 0);
             enc.dispatch_threadgroups_indirect(
                 &self.indirect_buf,
@@ -2835,7 +2963,7 @@ impl MetalEncoderSession {
             enc.set_buffer(6, &self.coeff_pool, 0);
             enc.set_buffer(7, &self.counters_buf, 0);
             enc.set_bytes(8, uniforms);
-            enc.set_bytes(9, &self.cost_lut);
+            enc.set_buffer(9, &self.cost_lut_buf, 0);
             enc.set_buffer(10, &self.src_bgr_dpb, 0);
             enc.set_buffer(11, &self.sb32_dec, 0);
             enc.dispatch_threadgroups_indirect(
@@ -2859,7 +2987,7 @@ impl MetalEncoderSession {
             enc.set_buffer(11, &self.coeff_pool, 0);
             enc.set_buffer(12, &self.counters_buf, 0);
             enc.set_bytes(13, uniforms);
-            enc.set_bytes(14, &self.cost_lut);
+            enc.set_buffer(14, &self.cost_lut_buf, 0);
             enc.set_buffer(15, &self.indirect_buf, 0);
             enc.dispatch_threadgroups_indirect(
                 &self.indirect_buf,
@@ -2896,7 +3024,7 @@ impl MetalEncoderSession {
         enc.set_buffer(11, &self.coeff_pool, 0);
         enc.set_buffer(12, &self.counters_buf, 0);
         enc.set_bytes(13, uniforms);
-        enc.set_bytes(14, &self.cost_lut);
+        enc.set_buffer(14, &self.cost_lut_buf, 0);
         enc.set_buffer(15, &self.indirect_buf, 0);
         enc.dispatch_threadgroups_indirect(
             &self.indirect_buf,
@@ -2926,7 +3054,7 @@ impl MetalEncoderSession {
         enc.set_buffer(17, &self.pal_pool, 0);
         enc.set_buffer(18, &self.counters_buf, 0);
         enc.set_bytes(19, uniforms);
-        enc.set_bytes(20, &self.cost_lut);
+        enc.set_buffer(20, &self.cost_lut_buf, 0);
         enc.set_buffer(21, &self.indirect_buf, 0);
         enc.dispatch_threadgroups_indirect(
             &self.indirect_buf,
@@ -2964,7 +3092,7 @@ impl MetalEncoderSession {
             enc.set_buffer(8, &self.coeff_pool, 0);
             enc.set_buffer(9, &self.counters_buf, 0);
             enc.set_bytes(10, uniforms);
-            enc.set_bytes(11, &self.cost_lut);
+            enc.set_buffer(11, &self.cost_lut_buf, 0);
             enc.set_buffer(12, &self.indirect_buf, 0);
             enc.dispatch_threadgroups_indirect(
                 &self.indirect_buf,
@@ -2981,7 +3109,7 @@ impl MetalEncoderSession {
             enc.set_buffer(5, &self.coeff_pool, 0);
             enc.set_buffer(6, &self.counters_buf, 0);
             enc.set_bytes(7, uniforms);
-            enc.set_bytes(8, &self.cost_lut);
+            enc.set_buffer(8, &self.cost_lut_buf, 0);
             enc.dispatch_threadgroups_indirect(
                 &self.indirect_buf,
                 IND_PASS3A_EVEN8,
@@ -3016,7 +3144,7 @@ impl MetalEncoderSession {
         enc.set_buffer(10, &self.pal_pool, 0);
         enc.set_buffer(11, &self.counters_buf, 0);
         enc.set_bytes(12, uniforms);
-        enc.set_bytes(13, &self.cost_lut);
+        enc.set_buffer(13, &self.cost_lut_buf, 0);
         enc.dispatch_threadgroups_indirect(
             &self.indirect_buf,
             IND_PASS3B_ODD8,
@@ -3040,7 +3168,7 @@ impl MetalEncoderSession {
         // Pass 4: Key IBC commit OR Inter O(1) Pin-Drop IBC
         if self.config.enable_ibc && run_ibc {
             if is_key {
-                enc.set_pipeline(&self.psos.pso_p4_key_ibc);
+                enc.set_pipeline(self.psos.pso_p4_key_ibc()?);
                 enc.set_buffer(0, &self.cur_ycc, 0);
                 enc.set_buffer(1, &self.recon_dpb, 0);
                 enc.set_buffer(2, &self.b8_dec, 0);
@@ -3049,14 +3177,14 @@ impl MetalEncoderSession {
                 enc.set_buffer(5, &self.coeff_pool, 0);
                 enc.set_buffer(6, &self.counters_buf, 0);
                 enc.set_bytes(7, uniforms);
-                enc.set_bytes(8, &self.cost_lut);
+                enc.set_buffer(8, &self.cost_lut_buf, 0);
                 enc.dispatch_threadgroups_indirect(
                     &self.indirect_buf,
                     IND_PASS4_IBC,
                     MTLSize::new(32, 1, 1),
                 );
             } else {
-                enc.set_pipeline(&self.psos.pso_inter_ibc_elig);
+                enc.set_pipeline(self.psos.pso_inter_ibc_elig()?);
                 enc.set_buffer(0, &self.cur_ycc, 0);
                 enc.set_buffer(1, &self.sb32_dec, 0);
                 enc.set_buffer(2, &self.mb16_dec, 0);
@@ -3073,13 +3201,13 @@ impl MetalEncoderSession {
                     MTLSize::new(64, 1, 1),
                 );
 
-                enc.set_pipeline(&self.psos.pso_prep_inter_ibc);
+                enc.set_pipeline(self.psos.pso_prep_inter_ibc()?);
                 enc.set_buffer(0, &self.counters_buf, 0);
                 enc.set_buffer(1, &self.indirect_buf, 0);
                 enc.set_bytes(2, &u_ibc);
                 enc.dispatch_threads(MTLSize::new(1, 1, 1), MTLSize::new(1, 1, 1));
 
-                enc.set_pipeline(&self.psos.pso_clear_inter_ibc);
+                enc.set_pipeline(self.psos.pso_clear_inter_ibc()?);
                 enc.set_buffer(0, &self.ibc_exact_ht, 0);
                 enc.set_buffer(1, &self.ibc_coarse_ht, 0);
                 enc.set_buffer(2, &self.ibc_pinned, 0);
@@ -3091,7 +3219,7 @@ impl MetalEncoderSession {
                     MTLSize::new(256, 1, 1),
                 );
 
-                enc.set_pipeline(&self.psos.pso_inter_ibc_hash);
+                enc.set_pipeline(self.psos.pso_inter_ibc_hash()?);
                 enc.set_buffer(0, &self.recon_dpb, 0);
                 enc.set_buffer(1, &self.ibc_elig, 0);
                 enc.set_buffer(2, &self.row_near, 0);
@@ -3104,7 +3232,7 @@ impl MetalEncoderSession {
                     MTLSize::new(64, 1, 1),
                 );
 
-                enc.set_pipeline(&self.psos.pso_inter_ibc_query);
+                enc.set_pipeline(self.psos.pso_inter_ibc_query()?);
                 enc.set_buffer(0, &self.cur_ycc, 0);
                 enc.set_buffer(1, &self.recon_dpb, 0);
                 enc.set_buffer(2, &self.wl_b8_ibc_elig, 0);
@@ -3121,7 +3249,7 @@ impl MetalEncoderSession {
                     MTLSize::new(64, 1, 1),
                 );
 
-                enc.set_pipeline(&self.psos.pso_inter_ibc_drop);
+                enc.set_pipeline(self.psos.pso_inter_ibc_drop()?);
                 enc.set_buffer(0, &self.wl_b8_ibc_elig, 0);
                 enc.set_buffer(1, &self.ibc_cand_mv, 0);
                 enc.set_buffer(2, &self.ibc_pinned, 0);
@@ -3133,7 +3261,7 @@ impl MetalEncoderSession {
                     MTLSize::new(64, 1, 1),
                 );
 
-                enc.set_pipeline(&self.psos.pso_inter_ibc_commit);
+                enc.set_pipeline(self.psos.pso_inter_ibc_commit()?);
                 enc.set_buffer(0, &self.cur_ycc, 0);
                 enc.set_buffer(1, &self.recon_dpb, 0);
                 enc.set_buffer(2, &self.b8_dec, 0);
@@ -3143,7 +3271,7 @@ impl MetalEncoderSession {
                 enc.set_buffer(6, &self.coeff_pool, 0);
                 enc.set_buffer(7, &self.counters_buf, 0);
                 enc.set_bytes(8, &u_ibc);
-                enc.set_bytes(9, &self.cost_lut);
+                enc.set_buffer(9, &self.cost_lut_buf, 0);
                 enc.dispatch_threadgroups_indirect(
                     &self.indirect_buf,
                     IND_INTER_IBC_COMMIT,
@@ -3193,7 +3321,7 @@ impl MetalEncoderSession {
                 && bw_full > 0
                 && bh_full > 0
             {
-                enc.set_pipeline(&self.psos.pso_copy_dering_src);
+                enc.set_pipeline(self.psos.pso_copy_dering_src()?);
                 enc.set_buffer(0, &self.recon_dpb, 0);
                 enc.set_buffer(1, &self.cur_ycc, 0);
                 enc.set_buffer(2, &self.allow_filter_buf, 0);
@@ -3203,7 +3331,7 @@ impl MetalEncoderSession {
                     MTLSize::new(256, 1, 1),
                 );
 
-                enc.set_pipeline(&self.psos.pso_dering);
+                enc.set_pipeline(self.psos.pso_dering()?);
                 enc.set_buffer(0, &self.cur_ycc, 0);
                 enc.set_buffer(1, &self.recon_dpb, 0);
                 enc.set_buffer(2, &self.allow_filter_buf, 0);
@@ -3214,6 +3342,7 @@ impl MetalEncoderSession {
                 );
             }
         }
+        Ok(())
     }
 
     fn rank_global_mvs_into(
@@ -3523,7 +3652,8 @@ impl MetalEncoderSession {
         //    granularity eliminates middle-of-screen window/photo load imbalance while preserving
         //    100% deterministic row order `0..sb64_rows`.
         let has_globals = !global_mvs.is_empty();
-        let par_tree = (has_coarse || coeff_cursor >= 32_768) && sb64_rows >= 4;
+        let par_tree =
+            (has_coarse || coeff_cursor >= 4_096 || sb_changed_count >= 256) && sb64_rows >= 4;
         if par_tree {
             if slot.row_syms.len() < sb64_rows {
                 slot.row_syms.resize_with(sb64_rows, Vec::new);
@@ -3538,7 +3668,7 @@ impl MetalEncoderSession {
                 ins.clear();
             }
             let max_workers = self.strip_pool.max_threads();
-            let n_threads = if has_coarse || coeff_cursor >= 131_072 {
+            let n_threads = if has_coarse || coeff_cursor >= 32_768 {
                 max_workers
             } else {
                 4.min(max_workers)
@@ -3565,6 +3695,7 @@ impl MetalEncoderSession {
                 bh: usize,
                 has_coarse: bool,
                 has_globals: bool,
+                enable_patch_cache: bool,
                 sb32s: &'a [GpuSb32Dec],
                 mb16s: &'a [GpuMb16Dec],
                 b8s: &'a [GpuB8Dec],
@@ -3581,8 +3712,8 @@ impl MetalEncoderSession {
 
             fn run_tree_worker(raw: *const (), t: usize) {
                 let ctx = unsafe { &*(raw as *const TreeStealCtx<'_>) };
-                let mut local_cnts = [0u64; TOTAL_FLAT_SYMS];
-                let mut local_bd = FrameModeBreakdown::default();
+                let local_cnts = unsafe { &mut *ctx.strip_counts_ptr.add(t) };
+                let local_bd = unsafe { &mut *ctx.strip_bds_ptr.add(t) };
                 let mut local_keep_stack = [0u64; 128];
                 let mut local_keep_heap = Vec::new();
                 if ctx.ct_words > 128 {
@@ -3606,7 +3737,7 @@ impl MetalEncoderSession {
                     };
                     let mut em = FlatEmitter {
                         syms: &mut local_syms,
-                        counts: &mut local_cnts,
+                        counts: local_cnts,
                     };
                     emit_sb64_row_range(
                         r,
@@ -3627,16 +3758,15 @@ impl MetalEncoderSession {
                         ctx.pals,
                         ctx.ibc_palette,
                         &mut em,
-                        &mut local_bd,
+                        local_bd,
                         &mut local_ins,
                         local_keep,
                     );
+                    if ctx.enable_patch_cache && local_ins.len() > 1 {
+                        local_ins.sort_unstable_by_key(|&(x, y)| (y, x));
+                    }
                     *syms_slot = local_syms;
                     *ins_slot = local_ins;
-                }
-                unsafe {
-                    *ctx.strip_counts_ptr.add(t) = local_cnts;
-                    *ctx.strip_bds_ptr.add(t) = local_bd;
                 }
                 if ctx.ct_words > 0 {
                     if ctx.ct_words <= 128 {
@@ -3662,6 +3792,7 @@ impl MetalEncoderSession {
                 bh,
                 has_coarse,
                 has_globals,
+                enable_patch_cache: self.config.enable_patch_cache,
                 sb32s,
                 mb16s,
                 b8s,
@@ -3681,14 +3812,18 @@ impl MetalEncoderSession {
                 run_tree_worker,
             );
 
-            for r in 0..sb64_rows {
-                self.cache_inserts.extend_from_slice(&self.row_inserts[r]);
+            if self.config.enable_patch_cache {
+                for r in 0..sb64_rows {
+                    self.cache_inserts.extend_from_slice(&self.row_inserts[r]);
+                }
             }
             for t in 0..n_threads {
                 for k in 0..TOTAL_FLAT_SYMS {
                     self.flat_counts[k] += strip_counts[t][k];
                 }
-                add_breakdown(&mut breakdown, &strip_bds[t]);
+                if compute_breakdown {
+                    add_breakdown(&mut breakdown, &strip_bds[t]);
+                }
             }
             if has_coarse {
                 if ct_words <= 128 {
@@ -3798,7 +3933,7 @@ impl MetalEncoderSession {
 
             fn run_coarse_worker(raw: *const (), t: usize) {
                 let ctx = unsafe { &*(raw as *const CoarseStealCtx<'_>) };
-                let mut local_cnts = [0u64; TOTAL_FLAT_SYMS];
+                let local_cnts = unsafe { &mut *ctx.c_counts_ptr.add(t) };
                 let mut mag_scratch = [0u8; 81];
                 loop {
                     let cy = ctx.next_crow.fetch_add(1, Ordering::Relaxed);
@@ -3809,7 +3944,7 @@ impl MetalEncoderSession {
                     let mut local_syms = std::mem::take(syms_slot);
                     let mut em = FlatEmitter {
                         syms: &mut local_syms,
-                        counts: &mut local_cnts,
+                        counts: local_cnts,
                     };
                     let row_start = cy * ctx.c_cols;
                     for i in row_start..row_start + ctx.c_cols {
@@ -3839,9 +3974,6 @@ impl MetalEncoderSession {
                         }
                     }
                     *syms_slot = local_syms;
-                }
-                unsafe {
-                    *ctx.c_counts_ptr.add(t) = local_cnts;
                 }
             }
 

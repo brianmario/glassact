@@ -1169,13 +1169,22 @@ first negotiated codec whose encoder starts; START carries its id.
   zero static `_MTL*` symbols into `HostNetworkService.xpc`.
   `GSCRegionEncoder` runs on all `Apple7+` Apple-silicon Macs (M1+) using strictly
   32-bit `atomic_uint` Metal atomics (including 32-bit coordinate-ordered
-  `ref_hash_tables`, `28 MiB` across 7 DPB slots), pairs 41 process-wide cached
-  compute pipelines compiled in parallel across scoped `.userInitiated` worker
-  threads in longest-kernel-first order (`HostVideoEncoders.prepare` /
+  `ref_hash_tables`, `28 MiB` across 7 DPB slots), pairs 26 core BGRA compute
+  pipelines (`SharedEncoderPipelines`, with `k_enc_pass3b_odd8` ordered ahead of
+  `k_enc_sb32_inter` and `#pragma clang loop unroll(disable)` on `16×16`/`32×32`
+  DCT/IDCT outer chunks, split fast-probe `8×8`/`16×16` helpers, unified
+  `16×16`/`32×32` reconstruction, and fused pass loops to shrink AGX shader IR)
+  compiled synchronously in parallel across scoped `.userInitiated` worker
+  threads in longest-kernel-first order plus 16 `OnceLock` optional pipelines
+  (key/inter Pin-Drop IBC, post-motion wake/score, dering, YCoCg ingest; 42 total,
+  prewarmed asynchronously on `gsc4-pso-prewarm` via `HostVideoEncoders.prepare` /
   `GSCRegionEncoder.prepare`, surfacing any Metal compiler diagnostic via
   `GSCRegionEncoder.preparationError` into Host status logs and failing `start` in
-  O(1) via `GSCRegionEncoder.preparationFailed` if compilation ever fails) and
-  `recommendedMaxWorkingSetSize` DPB safety gating with `GSCRateController`
+  O(1) via `GSCRegionEncoder.preparationFailed` if compilation ever fails),
+  pre-resolved Objective-C selectors with `Cell`-deduplicated PSO/buffer bindings,
+  persistent `cost_lut_buf`, parallel `par_tree` / `local_ins` tokenization, and
+  `static RCP_LUT` + `OnceLock<RansMathLuts>` with
+  `recommendedMaxWorkingSetSize` DPB safety gating and `GSCRateController`
   (`q ∈ 1...63`, `referenceQ = 24`, `maxBaseBitrate = 36 Mbit/s` under a
   `40 Mbit/s` single-region `VideoRateController.gsc4MaxRate` ceiling for
   keyframes, UI/text, and discrete transitions, paired with a `350 ms`
@@ -1190,7 +1199,12 @@ first negotiated codec whose encoder starts; START carries its id.
   `vcap ≥ 22 Mbit/s` or uncapped, while
   preserving `minQ = 8` and dense-frame `lastInterQ` hysteresis across sparse
   `coded ≤ 4` UI/caret ticks and `180 ms` settle refinement passes), per-64×64
-  coded-superblock exponential model, `interLinkUS = 85 ms` thin-link burst clamp,
+  coded-superblock exponential model, `interLinkUS = 85 ms` thin-link burst clamp
+  (with low-debt discrete disocclusion and drag burst headroom
+  `lowDebtInterBudgetUS = 150 ms` / `lowDebtInterLinkUS = 125 ms` on `≥ 6 Mbit/s`
+  links when `coded > 4` and `debtBits < burstHorizonBits`, charging `debtBits`
+  immediately on frame 1 so sustained motion paces at the steady leaky-bucket rate
+  while `< 6 Mbit/s` thin links stay strictly at `85 ms`),
   tapered `highRateKeyLinkUS = 350 ms` above `6.0 Mbit` (and `max(6.0 Mbit,
   0.50 × rate)` when `linkBitsPerSecond == nil` so uncapped app-limited regions
   never emit untapered `2.5 s` multi-megabyte keyframes) and voluntary mid-session
@@ -1240,7 +1254,11 @@ first negotiated codec whose encoder starts; START carries its id.
       Tier 1 (`GGSC_RATE_FLAG_EFFORT_FAST`) and Tier 2 (`EFFORT_FAST | EFFORT_FASTEST`)
       skip key/inter Pin-Drop IBC (`28 MiB` hash-table sweeps) and prune
       `16×16 → 4×8×8` splits via the zero-barrier `tg_mb16_split8_ui_proxy_32`
-      screen-edge proxy (with Tier 2 also switching to integer-pel MV search,
+      screen-edge proxy (guarding `effort_fast` early-outs with `multicolor_fast`
+      in `tg_mb16_split8_ui_proxy_32` and `!dense_ui && quad_homog` on
+      `hc_inter_accept` / `fast_intra_accept` without `non_bimodal_coarse` so
+      equal-`qstep` Tier-1 window drags and disocclusions match Tier-0 R-D quality
+      without cliffs, while Tier 2 additionally switches to integer-pel MV search,
       1-candidate fast RDOQ, and `DeblockOnly` postfiltering without deringing).
       Small partial UI updates (`< 8 %` changed 64×64 superblocks) and post-motion
       `isRefinePass` wakeups (across Tiers `0...2`, armed via
@@ -1263,7 +1281,11 @@ first negotiated codec whose encoder starts; START carries its id.
       `motionAimedBitrate` for `inContinuousMotion || changedFrac ≥ 0.30`, so
       low-FPS sub-50%-screen video windows never decay back to `minQ = 8` bursts.
     - **Escalation, recovery, & hitless live codec step-down:** `observeKey` /
-      `observeInter` step up after 3 consecutive `≥ 20 %`-changed frames strictly
+      `observeInter` (fed the 2-slot overlapped stage bound
+      `overlappedInterWorkMilliseconds = max(prepareSeconds, ransSeconds) × 1000`
+      rather than `prepareSeconds + ransSeconds` so concurrent Stage-1 GPU+tokenize
+      and Stage-2 rANS work never falsely steps fast `Apple8+` GPUs out of Tier 0
+      `4:4:4`) step up after 3 consecutive `≥ 20 %`-changed frames strictly
       above `36 / 52 ms` (jumping immediately at `≥ 90 / 120 ms` on `floorTier > 0`,
       or after `2` consecutive `≥ 90 / 120 ms` frames / a single `≥ 180 / 240 ms`
       emergency frame on `floorTier == 0` GPUs so isolated Metal command-queue spikes
@@ -1828,8 +1850,17 @@ clear.
 
 **Per-tile handoff:**
 - Frames carry claims (§3.7). A generation's first frame claims every tile.
-- A claimed tile that has been still for 1 s hands back in one of two ways:
-  - **REVEAL**, which is free when the canvas already holds its hash;
+- Persistent in-stream `GSC4` (`keepsPersistentGSC4AcrossQuiescence`, which settles
+  the entire overlay to bit-exact RGB via progressive `q = 1` inter slices)
+  suppresses `handOffStillTiles` mid-stream `REVEAL`s and record handoffs so still
+  tiles never punch transient holes in the active overlay.
+- For non-persistent regions, a claimed tile that has been still for 1 s hands back
+  in one of two ways:
+  - **REVEAL**, which is free when the canvas already holds its hash, gated on
+    `slotRevealAllowed` (`!syncRequestPending`, `pendingSyncs == 0`,
+    `framesPending == 0`, `!unsubmittedChanges`) and `!claimPending[idx]` /
+    `!claimsInFlight` so `REVEAL` never races ahead of an unsubmitted or in-flight
+    async video frame;
   - or a **lossless record** through the tile path, whose seq beats the claim
     stamp. This one is gated: no large update for 2 s, and a real change
     within the last 1 s.
@@ -2064,8 +2095,14 @@ ACK-bitmap loss:
 - The send gate (`frameGate`) distinguishes real transport backlog
   (`backlogBytes >= rate × 60 ms`) from self-imposed pacing (token bucket
   debt or estimated bytes already in flight inside an async encoder pipeline,
-  tracked via separate inter- and sync-frame EWMAs so keyframes don't inflate
-  normal P-frame estimates and a 3-frame pipeline can't dump multi-frame
+  tracked via separate inter- and sync-frame EWMAs — with `frameBytesEWMA`
+  clamping isolated 1-frame spikes to `1.35×` before fast-attacking at `0.5` on
+  2 consecutive large frames and `pendingVideoBytes` scaling each pending inter
+  submit by `submitChangedFraction / frameChangedFracEWMA` while pricing `q = 1`
+  lossless settle slices from `lastLosslessSettleSB32Budget × estimatedLosslessBytesPerSB32` —
+  so keyframes and single-frame window-close disocclusions don't inflate
+  subsequent partial window-drag P-frame estimates into `vpace` throttling while
+  a 3-frame full-screen pipeline still can't dump multi-frame
   bursts into a small cwnd/bucket). Only real transport backlog marks
   `hostLimited` and charges bandwidth pressure to the quality ladder;
   self-imposed pacing skips newest-wins without feeding the paced rate back

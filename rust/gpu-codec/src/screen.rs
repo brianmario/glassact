@@ -647,9 +647,10 @@ impl PatchCache {
         let mut py = [0i16; 64];
         for r in 0..8 {
             let row = (y0 + r) * w + x0;
-            for c in 0..8 {
-                let yv = y_plane[row + c];
-                py[r * 8 + c] = yv;
+            let src_row = &y_plane[row..row + 8];
+            let dst_row = &mut py[r * 8..r * 8 + 8];
+            dst_row.copy_from_slice(src_row);
+            for &yv in src_row {
                 if yv < min_y {
                     min_y = yv;
                 }

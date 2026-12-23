@@ -456,6 +456,62 @@ private enum GSCMallocCounter {
         #expect(qWithHysteresis >= GSCRegionEncoder.continuousMotionMinQ)
         #expect(abs(qWithHysteresis - qDense1) <= abs(qWithoutHysteresis - qDense1))
     }
+
+    @Test func lowDebtDisocclusionAndDragBurstsStayFull444WithoutLooseningThinLinks() {
+        // Simulates 2900×1578 (46×25 = 1,150 64×64 SBs) on a 14.7 Mbps link (`vcap = 14.7 Mbps`,
+        // `steadyAimedBitrate ≈ 10.29 Mbps`): 60 Hz 2-SB cursor ticks leave `intervalUS ≈ 16.7 ms`
+        // and `debtBits ≈ 0`. When a window closes or drags across 750 SBs, low-debt burst headroom
+        // (`lowDebtInterBudgetUS = 150 ms`, `lowDebtInterLinkUS = 125 ms`) must keep Frame 1 in
+        // full `4:4:4` (`q < 36`, `0` `GGSC_RATE_FLAG_CLAMP_CHROMA_420`) instead of `q = 42 + 4:2:0`,
+        // while immediately charging `debtBits` so sustained frames pace cleanly.
+        let q = DispatchQueue(label: "test.gsc.lowdebt.burst")
+        let enc = GSCRegionEncoder(callbackQueue: q)
+        enc.fixedEffortTier = 0
+        enc.setBitrateCap(14_700_000)
+
+        var tUS: UInt64 = 10_000
+        _ = enc.simulateFrameDecisionForTesting(
+            width: 2900, height: 1578, forceKey: true, coded64: 1150,
+            timeUS: tUS, complexity: 1.0, wroteBytes: 140_000
+        )
+        // 30 frames (500 ms) of 60 Hz 2-SB cursor movement drain keyframe debt completely while
+        // pinning `intervalUS` to ~16.7 ms.
+        for _ in 0..<30 {
+            tUS += 16_667
+            let cursor = enc.simulateFrameDecisionForTesting(
+                width: 2900, height: 1578, forceKey: false, coded64: 2,
+                timeUS: tUS, wroteBytes: 240
+            )
+            #expect(cursor.q == 8)
+        }
+        #expect(enc.rateState.debtBits < 10_000)
+
+        // Sudden 750-SB (~65% screen) window-close disocclusion!
+        tUS += 16_667
+        let disocclusion = enc.simulateFrameDecisionForTesting(
+            width: 2900, height: 1578, forceKey: false, coded64: 750,
+            timeUS: tUS, wroteBytes: 125_000
+        )
+        let clamp420 = UInt32(GGSC_RATE_FLAG_CLAMP_CHROMA_420)
+        #expect(disocclusion.q < 36,
+                "low-debt 750-SB disocclusion at 14.7 Mbps must stay < q=36 (4:4:4), got q=\(disocclusion.q)")
+        #expect((disocclusion.rateFlags & clamp420) == 0,
+                "low-debt disocclusion at 14.7 Mbps must not clamp chroma to 4:2:0")
+        #expect(enc.rateState.debtBits > 800_000,
+                "burst allowance must charge debtBits immediately so sustained motion self-paces")
+
+        // Thin links (`< 6 Mbps`, e.g. 2 Mbps) must NOT receive `lowDebtInterBudgetUS` / `lowDebtInterLinkUS`
+        // inflation: after a 1 s pause (`debtBits == 0`), target bits stay strictly bounded by `85 ms * 2 Mbps`.
+        var rcThin = GSCRateController(bitsPerSecond: 1_200_000)
+        rcThin.linkBitsPerSecond = 2_000_000
+        var rcThinNoBurst = rcThin
+        rcThinNoBurst.lowDebtInterBudgetUS = 0
+        rcThinNoBurst.lowDebtInterLinkUS = rcThinNoBurst.interLinkUS
+        let qThinDefault = rcThin.decide(key: false, coded: 900, timeUS: 1_000_000)
+        let qThinStrict = rcThinNoBurst.decide(key: false, coded: 900, timeUS: 1_000_000)
+        #expect(qThinDefault == qThinStrict,
+                "< 6 Mbps thin link must keep strict 85 ms interLinkUS cap (\(qThinDefault) vs \(qThinStrict))")
+    }
 }
 
 // MARK: - 2. CPU Decoder, Config Validation, INV-6 Hostile Input & INV-7 Tests (always runs)
