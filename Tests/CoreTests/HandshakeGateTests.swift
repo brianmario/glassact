@@ -158,4 +158,38 @@ import GlassActWire
         #expect(viewer.state == .running)
         #expect(viewer.grid?.width == 128 && viewer.grid?.height == 96)
     }
+
+    @Test func agentStateSentDuringColorUpgradeRebuildFiresOnceSessionOpens() {
+        let hostOut = CaptureTransport()
+        let host = HostEngine(width: 128, height: 128, transport: hostOut, colorMode: .sRGB8)
+        host.offeredColorCaps = WireCaps.colorP3
+        var colorReq: ColorMode?
+        host.onColorModeRequested = { colorReq = $0 }
+        let calls = wire(host)
+        host.start(nowUS: 0)
+
+        // Viewer enters `.running` on the initial sRGB HELLO (geoMode == none) and immediately
+        // sends HELLO_OK(colorP3) followed by AGENT_STATE before the Host finishes restarting
+        // ScreenCaptureKit in Display P3.
+        let p3HelloOK = ControlMessage.helloOK(
+            ver: WireVersion.current, caps: WireCaps.colorP3,
+            geoMode: GeometryMode.none, geoWidth: 0, geoHeight: 0, geoScale: 0
+        )
+        host.handleControl(Data(p3HelloOK.encoded()), nowUS: 100)
+        #expect(colorReq == .p3_8)
+        #expect(!host.sessionOpen)
+
+        host.handleControl(Data(ControlMessage.agentState(active: true, label: "claude").encoded()), nowUS: 110)
+        #expect(calls.agentState == 0, "must remain held while !sessionOpen")
+
+        let rebuilt = HostEngine(width: 128, height: 128, transport: CaptureTransport(), colorMode: .p3_8)
+        rebuilt.offeredColorCaps = WireCaps.colorP3
+        var agentStates: [(Bool, String)] = []
+        rebuilt.onAgentState = { active, label in agentStates.append((active, label)) }
+        rebuilt.continueSession(from: host)
+        rebuilt.start(nowUS: 200)
+        rebuilt.handleControl(Data(p3HelloOK.encoded()), nowUS: 300)
+        #expect(rebuilt.sessionOpen)
+        #expect(agentStates.count == 1 && agentStates[0].0 == true && agentStates[0].1 == "claude")
+    }
 }

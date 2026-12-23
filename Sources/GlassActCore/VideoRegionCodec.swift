@@ -94,6 +94,20 @@ public protocol VideoRegionEncoder: AnyObject {
     /// DPB and wants one low-`Q` inter settle frame once motion pauses (`GSCRegionEncoder`, §4.6).
     /// Default false.
     var needsPostMotionRefine: Bool { get }
+    /// True when the encoder can converge its live reference DPB to bit-exact lossless (`q = 1`)
+    /// in-stream across quiescence without dissolving the video region (`GSCRegionEncoder` with
+    /// `fixedQ == nil || fixedQ == 1`, §4.6). Default false.
+    var supportsInStreamLosslessSettle: Bool { get }
+    /// True when the encoder's latest frame left one or more `32×32` superblocks non-exact relative
+    /// to the lossless source (`q_used > 1 || sb_non_exact > 0`) and owes progressive `q = 1`
+    /// inter settle pass(es) once quiet (`GSCRegionEncoder`, §4.6). Default false.
+    var needsLosslessSettle: Bool { get }
+    /// Arms a one-shot `q = 1` (`qstep = 4`, reversible `YCoCg-R` `4:4:4`) progressive lossless
+    /// inter settle slice waking up to `maxWakeSuperblocks32` (`<= 0` = wake all) non-exact
+    /// `32×32` superblocks on the next `encode(..., forceSync: false)` call (`GSCRegionEncoder`, §4.6).
+    /// Returns `true` when armed. Default false.
+    @discardableResult
+    func armProgressiveLosslessSettle(maxWakeSuperblocks32: Int) -> Bool
     /// Arms a one-shot `4:4:4` post-startup refine pass if the region's initial keyframe was
     /// `4:2:0`-clamped under the `3 Mbps` startup cap and the initial flight subsequently proved
     /// `>= 6 Mbps` clean headroom (`GSCRegionEncoder`, §4.6). Returns `true` when armed.
@@ -126,6 +140,10 @@ public extension VideoRegionEncoder {
     var adaptiveEffortTier: Int { 0 }
     var isComputeOverloaded: Bool { false }
     var needsPostMotionRefine: Bool { false }
+    var supportsInStreamLosslessSettle: Bool { false }
+    var needsLosslessSettle: Bool { false }
+    @discardableResult
+    func armProgressiveLosslessSettle(maxWakeSuperblocks32: Int) -> Bool { false }
     func armInitialStartupRefineIfNeeded() -> Bool { false }
     func scorePerceptualTiles(bgra: UnsafeRawBufferPointer, bytesPerRow: Int,
                               into scores: UnsafeMutableBufferPointer<UInt16>) -> Bool {

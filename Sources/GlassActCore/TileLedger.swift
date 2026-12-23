@@ -238,6 +238,19 @@ struct TileLedger {
         }
     }
 
+    /// Clears `lossyPending` once a persistent lossless video overlay (`GSC4` `q = 1`,
+    /// `sb_non_exact == 0`) covers `idx` with a strictly newer LWW stamp than any pre-region
+    /// lossy tile send, keeping `ackedHash == 0` so any later forced dissolve still repaints
+    /// `ViewerEngine.canvas` (`INV-3`, `INV-8`).
+    @inline(__always)
+    mutating func clearLossyPendingForExactOverlay(_ idx: Int) {
+        if tiles[idx].inflightLossy {
+            clearInflight(idx)
+        }
+        tiles[idx].lossyAckedHash = 0
+        clearLossyPending(idx)
+    }
+
     /// The one way to declare "the viewer's copy of this tile is unknown":
     /// zero the ACKed hash (the tile re-qualifies as an absolute record and
     /// is scroll-unsafe until re-ACKed) AND schedule it. Zeroing alone is not

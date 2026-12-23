@@ -19,7 +19,8 @@ import Testing
 /// - Verifies `t = 0` motion forms immediately on single-region 8-bit 4:4:4 `GSC4` (`VideoCodec.gsc4`)
 ///   without waiting for `LinkRoomPolicy.hasRoom`.
 /// - Exercises both native zero-copy 3-buffer `BGRA8` `IOSurface` Metal presentation (`true`) and
-///   CPU fallback decoding (`false`) over real QUIC, plus byte-exact lossless dissolve settle.
+///   CPU fallback decoding (`false`) over real QUIC, persistent in-stream `q = 1` bit-exact settle
+///   (`INV-8`, `0 B/s` `INV-10` at idle), and explicit dissolve canvas repaint.
 @Suite(.serialized, .tags(.quic), .notInFastLane,
        .enabled(if: HostVideoEncoders.gsc4Available && HostVideoEncoders.glassActAvailable,
                 "needs an Apple-silicon Metal 3.1 GPU"))
@@ -60,6 +61,37 @@ struct GSCSessionQUICTests {
             Thread.sleep(forTimeInterval: 0.015)
         }
         return condition()
+    }
+
+    static func presentedMatches(_ engine: ViewerEngine, expected: [UInt8]) -> Bool {
+        guard let grid = engine.grid else { return false }
+        return engine.withPresentSources { canvas, overlay, showsOverlay in
+            expected.withUnsafeBytes { exp -> Bool in
+                guard canvas.count == exp.count,
+                      let expBase = exp.baseAddress?.assumingMemoryBound(to: UInt8.self),
+                      let canvasBase = canvas.baseAddress?.assumingMemoryBound(to: UInt8.self)
+                else { return false }
+                guard let overlayBase = overlay?.baseAddress?.assumingMemoryBound(to: UInt8.self) else {
+                    return memcmp(canvasBase, expBase, exp.count) == 0
+                }
+                if engine.overlayVisibleTileCount == grid.count {
+                    return memcmp(overlayBase, expBase, exp.count) == 0
+                }
+                let rowBytes = grid.width * 4
+                for idx in 0..<grid.count {
+                    let (x0, y0, tw, th) = grid.rect(of: idx)
+                    let shownBase = showsOverlay(idx) ? overlayBase : canvasBase
+                    let spanBytes = tw * 4
+                    for r in 0..<th {
+                        let off = (y0 + r) * rowBytes + x0 * 4
+                        if memcmp(shownBase + off, expBase + off, spanBytes) != 0 {
+                            return false
+                        }
+                    }
+                }
+                return true
+            }
+        } == true
     }
 
     @Test(arguments: [true, false])
@@ -257,22 +289,124 @@ struct GSCSessionQUICTests {
             }
         }
 
-        // 5. Quiescence dissolves the GSC4 region and repaints lossless tiles byte-exact (INV-8).
-        var settledExact = false
+        // 5. Quiescence keeps single-region GSC4 pinned and settles in-stream at `q = 1`
+        //    (`sb_non_exact == 0`, `INV-8`), with 0 B/s on subsequent idle ticks (`INV-10`),
+        //    before an explicit `dissolveRegion` repaints `ViewerEngine.canvas` byte-exact.
+        var settledPersistent = false
         let settleDeadline = Date().addingTimeInterval(20)
-        while Date() < settleDeadline && !settledExact {
+        while Date() < settleDeadline && !settledPersistent {
             stepHost(moving: false)
-            settledExact = serverQueue.sync { host.activeVideoRegionCount == 0 }
-                && session.queue.sync {
-                    session.engine.overlayVisibleTileCount == 0
-                        && session.engine.withCanvas { canvas in
-                            frame.withUnsafeBytes {
-                                canvas.count == $0.count
-                                    && memcmp(canvas.baseAddress, $0.baseAddress, $0.count) == 0
-                            }
-                        } == true
+            let hostState = serverQueue.sync {
+                (active: host.activeVideoRegionCount,
+                 dissolved: host.stats.videoRegionsDissolved,
+                 settled: host.hasSettledPersistentVideoRegion,
+                 settleFrames: host.stats.gscLosslessSettleFrames,
+                 settlesCompleted: host.stats.gscLosslessSettlesCompleted,
+                 sentFrames: host.stats.videoFramesSent)
+            }
+            if hostState.active == 1,
+               hostState.dissolved == 0,
+               hostState.settled,
+               hostState.settleFrames >= 1,
+               hostState.settlesCompleted >= 1 {
+                settledPersistent = session.queue.sync {
+                    session.engine.activeVideoRegionCount == 1
+                        && session.engine.stats.videoFramesApplied == hostState.sentFrames
+                        && session.engine.overlayVisibleTileCount == (session.engine.grid?.count ?? -1)
                 }
+            }
         }
-        #expect(settledExact, "canvas must settle byte-exact once GSC4 motion stops")
+        #expect(settledPersistent, "GSC4 must stay pinned and settle in-stream to q=1 exactness on quiescence")
+        #expect(serverQueue.sync {
+            host.activeVideoRegionCount == 1
+                && host.stats.videoRegionsDissolved == 0
+                && host.hasSettledPersistentVideoRegion
+        })
+
+        if let renderer, let device = MetalCanvasRenderer.device {
+            let outDesc = MTLTextureDescriptor.texture2DDescriptor(
+                pixelFormat: .bgra8Unorm,
+                width: Self.width,
+                height: Self.height,
+                mipmapped: false
+            )
+            outDesc.usage = [.renderTarget, .shaderRead]
+            outDesc.storageMode = .shared
+            let outTex = try #require(device.makeTexture(descriptor: outDesc))
+            let prepared = session.queue.sync { () -> Bool in
+                let stillZeroCopy = session.engine.withMetalSources { _, overlay, n0, n1, _ in
+                    overlay == nil && n0?.isBGRA == true && n1 == nil
+                }
+                #expect(stillZeroCopy == true, "native Metal GSC4 settle must stay zero-copy before CPU readback")
+                return renderer.prepare(from: session.engine, redraw: true) == .ready && renderer.hasNativeVideo
+            }
+            #expect(prepared, "MetalCanvasRenderer must prepare settled q=1 native IOSurface")
+            let cb = try #require(renderer.encode(into: outTex))
+            cb.commit()
+            cb.waitUntilCompleted()
+            #expect(cb.status == .completed)
+            var rendered = [UInt8](repeating: 0, count: frame.count)
+            rendered.withUnsafeMutableBytes { dst in
+                outTex.getBytes(
+                    dst.baseAddress!,
+                    bytesPerRow: Self.width * 4,
+                    from: MTLRegionMake2D(0, 0, Self.width, Self.height),
+                    mipmapLevel: 0
+                )
+            }
+            #expect(rendered == frame, "native IOSurface Metal presentation must be 100% byte-exact at q=1 settle")
+        }
+
+        let presentExact = session.queue.sync {
+            Self.presentedMatches(session.engine, expected: frame)
+        }
+        #expect(presentExact, "withPresentSources must be 100% byte-exact once persistent GSC4 settles at q=1")
+
+        // INV-10: subsequent idle ticks emit 0 video frames, 0 datagrams, and 0 media bytes.
+        let settledSnapshot = serverQueue.sync {
+            (bytesOut: host.stats.bytesOut,
+             videoFrames: host.stats.videoFramesSent,
+             datagrams: host.stats.datagramsSent)
+        }
+        for _ in 0..<20 {
+            stepHost(moving: false)
+        }
+        let postIdleSnapshot = serverQueue.sync {
+            (active: host.activeVideoRegionCount,
+             dissolved: host.stats.videoRegionsDissolved,
+             settled: host.hasSettledPersistentVideoRegion,
+             bytesOut: host.stats.bytesOut,
+             videoFrames: host.stats.videoFramesSent,
+             datagrams: host.stats.datagramsSent)
+        }
+        #expect(postIdleSnapshot.active == 1 && postIdleSnapshot.dissolved == 0 && postIdleSnapshot.settled)
+        #expect(postIdleSnapshot.bytesOut == settledSnapshot.bytesOut, "INV-10: settled persistent GSC4 must emit 0 B/s at idle")
+        #expect(postIdleSnapshot.videoFrames == settledSnapshot.videoFrames)
+        #expect(postIdleSnapshot.datagrams == settledSnapshot.datagrams)
+
+        // 6. Explicit dissolve repaints `ViewerEngine.canvas` 100% byte-exact (INV-8).
+        serverQueue.sync {
+            host.dissolveRegion(nowUS: MonotonicClock.nowUS)
+        }
+        var canvasRepaintedExact = false
+        let dissolveDeadline = Date().addingTimeInterval(20)
+        while Date() < dissolveDeadline && !canvasRepaintedExact {
+            stepHost(moving: false)
+            canvasRepaintedExact = serverQueue.sync {
+                host.activeVideoRegionCount == 0
+                    && host.stats.videoRegionsDissolved == 1
+                    && host.pendingRepaintTiles == 0
+            } && session.queue.sync {
+                session.engine.activeVideoRegionCount == 0
+                    && session.engine.overlayVisibleTileCount == 0
+                    && session.engine.withCanvas { canvas in
+                        frame.withUnsafeBytes {
+                            canvas.count == $0.count
+                                && memcmp(canvas.baseAddress, $0.baseAddress, $0.count) == 0
+                        }
+                    } == true
+            }
+        }
+        #expect(canvasRepaintedExact, "explicit dissolveRegion must repaint ViewerEngine.canvas 100% byte-exact")
     }
 }

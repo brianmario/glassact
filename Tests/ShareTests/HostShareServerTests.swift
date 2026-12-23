@@ -585,6 +585,78 @@ struct HostShareServerTests {
         #expect(server.phase == .stopped)
     }
 
+    @Test("View-only agent session receives initial AGENT_SCOPE on handshake and preserves pre-makeEngine control")
+    func viewOnlyAgentSessionReceivesInitialAgentScopeAndPreservesPreEngineControl() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("glassact-server-agent-scope-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let listener = InProcHostListener(port: 4447, datagramPort: 4448)
+        let options = HostShareServer.Options(
+            videoEncoders: .tileOnly,
+            capabilities: [.input, .agentControl],
+            dataDirectory: dir,
+            viewerLogsDirectory: dir.appendingPathComponent("logs"),
+            startCaptureOnConnect: false,
+            requireScreenRecordingPreflight: false,
+            agentPolicyStore: InMemoryAgentPolicyStore(allowControl: true, timeLimitMinutes: 60)
+        )
+        let server = HostShareServer(options: options) { listener }
+        let deviceNames = Box<[String]>([])
+        server.onViewerDeviceName = { _, name in deviceNames.value.append(name) }
+        server.admitReadyPeer = { _ in
+            HostShareServer.SessionAdmission(
+                viewOnly: true,
+                isAgent: true,
+                allowRemoteUnlock: false,
+                peerSummary: "view-only agent"
+            )
+        }
+        await MainActor.run { server.startListening() }
+        let isListening = await Self.waitUntil(2.0) { server.phase == .listening }
+        #expect(isListening)
+
+        let link = InProcLink()
+        let viewerQueue = DispatchQueue(label: "test.hostserver.agent-scope")
+        let viewer = ViewerEngine(transport: link.b, videoDecoders: nil, advertiseCursor: false, advertiseLossyTiles: false)
+        let scopes = Box<[(Bool, String)]>([])
+        viewerQueue.sync {
+            viewer.onAgentScope = { control, reason in
+                scopes.value.append((control, reason))
+            }
+        }
+        link.b.onControl = { data in
+            viewerQueue.async { viewer.handleControl(data, nowUS: MonotonicClock.nowUS) }
+        }
+        link.b.onDatagram = { data in
+            viewerQueue.async { viewer.handleDatagram(data, nowUS: MonotonicClock.nowUS) }
+        }
+        let peer = QUICTransport.PeerCertificate(fingerprint: "aabbccddeeff0011", commonName: "glassact-agent")
+        listener.accept(link: link, peer: peer, remoteAddress: "127.0.0.1", autoEstablishOnStart: true)
+
+        let connected = await Self.waitUntil(2.0) { server.phase == .viewerConnected }
+        #expect(connected)
+
+        // Send VIEWER_INFO BEFORE the first frame triggers `makeEngine`: it must be buffered
+        // rather than dropped on the floor while `engineAwaitsFrame` holds the transport.
+        link.b.sendControl(Data(ControlMessage.viewerInfo(name: "EarlyAgentPeer").encoded()))
+        link.advance(toUS: MonotonicClock.nowUS)
+
+        let frame = Self.makeBGRA(width: 64, height: 64, seed: 11)
+        server.submitBGRAFrame(frame, bytesPerRow: 64 * 4, width: 64, height: 64)
+
+        let gotInitialScope = await Self.waitUntil(2.0) {
+            link.advance(toUS: MonotonicClock.nowUS)
+            return !scopes.value.isEmpty && deviceNames.value.contains("EarlyAgentPeer")
+        }
+        #expect(gotInitialScope)
+        #expect(scopes.value.first?.0 == false)
+        #expect(scopes.value.first?.1 == "approved to watch only")
+
+        await MainActor.run { server.stopAndDrainForUninstall() }
+        #expect(server.phase == .stopped)
+    }
+
     @Test("HostShareServer drains retained frame on HELLO_OK and defers releaseIdleResources across transient reconnects")
     func immediateRetainedHandshakeDrainAndDelayedEncoderIdleRelease() async {
         let dir = FileManager.default.temporaryDirectory

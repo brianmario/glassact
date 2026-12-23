@@ -1142,11 +1142,13 @@ first negotiated codec whose encoder starts; START carries its id.
 - An Apple-silicon Host (`HostVideoEncoders`) prefers `[GSC4, AV1, HEVC]` in 8-bit
   SDR sessions (`[AV1, HEVC]` when `GLASSACT_NO_GSC4=1`, `[HEVC]` on Intel/VM Hosts;
   on base `Apple7` GPUs — `hostIsBaseApple7GPU`, `7/8`-core M1 with `≤ 4` P-cores —
-  regions `≥ 3.0 MP` on unmeasured or `≥ 1.5 Mbit/s` Rung-0 links route directly to
-  hardware `VTHEVCRegionEncoder` via `prefersHardwareHEVCForBaseApple7`, running at
-  full display cadence on the dedicated Apple Media Engine while suppressing 2-region
-  tandem and the `60 s` `GSC4` retry cooldown and preserving `< 1.5 Mbit/s` `GSC4` /
-  `AV1` thin-link compact recovery).
+  regions `≥ 16.0 MP` (`baseApple7HEVCPreferredPixels = 16_000_000`, above 5K
+  `5120×2880`) on unmeasured or `≥ 1.5 Mbit/s` Rung-0 links route directly to
+  hardware `VTHEVCRegionEncoder` via `prefersHardwareHEVCForBaseApple7`, while
+  resolutions up through 5K that pass `GSCRegionEncoder.fitsWorkingSet` run `GSC4`
+  Tier 2 with 2-slot GPU/rANS overlap and step down hitlessly to hardware `HEVC`
+  only if `start` refuses the working set or the rolling 3-of-5 `≥ 45 ms` overload
+  latch fires, preserving `< 1.5 Mbit/s` `GSC4` / `AV1` thin-link compact recovery).
   A Viewer advertises `videoGSC4` and AV1 independently only when its user opts in
   (**Use GSC4 4:4:4 video** and **Use AV1 video**, both default off), so codec
   selection remains the Viewer's choice; every default session runs HEVC.
@@ -1206,7 +1208,13 @@ first negotiated codec whose encoder starts; START carries its id.
   cutover) on `≥ 6 Mbit/s` links so `k_enc_wake_refine_sbs` re-encodes high-error
   reference superblocks in full `4:4:4` even after `q = 41..48` 5K motion without
   sending a keyframe), runs bit-exact in-loop deblock/dering postfiltering on GPU
-  (`allow_filter`-gated off sharp UI), and pools its `GGSCMetalEncoder`
+  (`allow_filter`-gated off sharp UI), wraps its 3-slot page-aligned input ring
+  directly as external zero-copy `MTLBuffer`s (`GGSCExternalBuffer`,
+  `ggsc_metal_encoder_encode_ext`) with a lazy `4 KiB` internal `bgra_in`
+  placeholder (`112 B/px` working set, saving `59 MB` at 5K) and 2-slot `RansSlot`
+  pipelining that overlaps frame $N$'s CPU `StripWorkerPool` rANS serialization
+  with frame $N+1$'s GPU compute command buffers (plus dynamic `pal_pool_cap`
+  sizing and wrap-safe `bump_alloc_*` pool guards), and pools its `GGSCMetalEncoder`
   (`MetalEncoderSession::reset`, `< 10 µs`, zero allocations per `INV-7`) plus its
   3-slot page-aligned input ring across region dissolves and Rung 1 restarts at
   matching `(width, height)` (`GSCRegionEncoder.SharedSessionPool`, `< 0.2 ms`
@@ -1272,7 +1280,7 @@ first negotiated codec whose encoder starts; START carries its id.
       `releaseCachedResources()` and 60 s idle eviction; `AdaptiveEffortPolicy`
       for Hybrid AV1 mirrors the same `max(0.50, codedShare)` projection, `≥ 20 %`-filtered
       `lastObservedTime`, and 1-tier `15 s / 60 s` cross-dissolve decay rules). If 4 consecutive `≥ 20 %` Tier-2 frames still take `≥ 85 ms`
-      with EWMA `≥ 85 ms` (or, on `< 3.0 MP` base `Apple7` `floorTier ≥ 2` regions,
+      with EWMA `≥ 85 ms` (or, on `< 16.0 MP` base `Apple7` `floorTier ≥ 2` regions,
       a rolling 3-of-5 window of `≥ 8 %`-changed Tier-2 frames takes `≥ 45 ms` with
       EWMA `≥ 45 ms`), `isComputeOverloaded` latches (`VideoRegionEncoder.isComputeOverloaded`),
       `GSCRegionEncoder.stop()` tears down the session immediately instead of
@@ -1486,7 +1494,44 @@ first negotiated codec whose encoder starts; START carries its id.
   a virtual display came up, and the session went black, then stopped
   answering PINGs. Live, 2026-11-17: Glass Act's AV1 didn't deliver its
   first picture in time, and before this the session lost HEVC with it.)
-- A region dissolves:
+- **Persistent `GSC4` across quiescence & progressive `q = 1` in-stream lossless
+  settle (`keepsPersistentGSC4AcrossQuiescence`, `GLASSACT_NO_PERSISTENT_GSC4=1` to
+  opt out):** single-region 8-bit SDR `GSC4` stays pinned across quiescence instead
+  of dissolving after `2.1 s` quiet into `VP8L` tile datagrams (yielding to legacy
+  quiescence dissolve + GPU-scored two-tier JND `VP8L` repaint only in
+  `isUltraThinVideoRegime`, during `videoRecoveryRung != 0`, on encoder empty-delivery
+  streaks, or on proven `< 6 Mbit/s` thin links where estimated full-grid `TX_IDTX`
+  settle exceeds `15 s`, `keepsPersistentGSC4WithinThinLinkSettleBudget`).
+  - After the `+180 ms` perceptual `4:4:4` refine pass and `gscLosslessSettleQuietUS = 700 ms`
+    of complete stillness (`lastAnyChangeUS`, with zero pending frames, zero transport
+    video backlog, and `videoNetworkQueueUS < 60 ms`), `HostEngine` arms progressive
+    `q = 1` (`qstep = 4`, `chroma_qstep = 4`, `FilterMode::None`, full `4:4:4`,
+    unquantized `8×8` `TX_IDTX`, exact `0-SSE` skip/solid/IBC/palette, zero wire
+    change under `GSCC_VERSION = 1`) inter slices via
+    `ggsc_metal_encoder_set_lossless_wake_budget`. Each slice targets `~160 ms` of
+    wire flight (`gscLosslessSettleSliceTargetUS`, spaced `≥ 120 ms` apart and
+    bounded by `3,600 / 1,600 / 768` `32×32` superblocks per slice across Tiers
+    `0 / 1 / 2`) so resumed user motion preempts within a single short flight and
+    immediately resumes lossy inter streaming without tearing down the region.
+  - `q = 1` settle slices bypass `GSCRateController` and `GSCAdaptiveEffortPolicy`
+    observation so lossless `TX_IDTX` bit counts and timings never inflate lossy
+    `logBitsPerSuperblock` or step Tier-0 GPUs up while idle. Each delivery reports
+    remaining non-exact `32×32` superblocks in `GGSCEncodeInfo.sb_non_exact`
+    (`CNT_SB_NON_EXACT`), draining monotonically to `0`
+    (`hasSettledPersistentVideoRegion`, `INV-8` 100 % byte-exact presented pixels,
+    `INV-10` zero datagrams or video frames once settled; uncovered right/bottom
+    odd-dimension edge tiles continue settling via lossless `VP8L` canvas datagrams).
+  - **Honest `TileLedger.ackedHash` & idle `SYNC_REQUEST` flushing:** because
+    `VIDEO_FRAME` writes `ViewerEngine.overlay` rather than `ViewerEngine.canvas`,
+    `noteSlotSettledLosslessly` clears owed and pre-formation lossy-pending tile
+    obligations (`TileLedger.clearLossyPendingForExactOverlay`) and syncs
+    `lastObservedHash` while preserving `ackedHash == 0` on unwritten canvas tiles,
+    guaranteeing any later forced dissolve, Rung-2 fallback, or stream reset repaints
+    `ViewerEngine.canvas` 100 % byte-exact; while a persistent `GSC4` region sits
+    idle without incoming capture frames, `HostEngine.tick(nowUS:)` flushes any
+    pending `SYNC_REQUEST` directly on the timer path.
+- A non-persistent region (`HEVC`, `AV1`, 2-region tandem, 10-bit/HDR, or thin-link /
+  explicitly disabled `GSC4`) dissolves:
   - after 2.1 s of quiet (`200 ms` / `12` ticks in the `< 350 kbit/s` ultra-thin
     video regime once the region's initial sync flight has drained), extended to
     6.3 s for paging. With `highRefresh`,
@@ -1525,7 +1570,8 @@ first negotiated codec whose encoder starts; START carries its id.
   turnover of `transport.videoInFlightBytes` (`pending + stream.unacked()`)
   against `clamp(1.2 s + 2 × baseRTT, 1.5 s, 3.0 s)` (`+1.0 s` residual-queue
   allowance on Rung 1), sparing flights within `650 ms` of finishing at their
-  measured drain rate, `< 16 KB` residual flights on Rung 0, and empty-backlog
+  measured drain rate, `< 16 KB` residual flights on Rung 0 (or initial cold-start
+  sync flights with `< 64 KB` unsent remaining), and empty-backlog
   (`videoBacklogBytes == 0`) app-limited sparse `< 125 KB/s` UI streaming or
   uncongested `< 10 ms` `minRTT` LANs (`srtt < minRTT + 30 ms`):
   - **Rung 1 (compact sync on replacement `'V'` stream):** truncates the queued

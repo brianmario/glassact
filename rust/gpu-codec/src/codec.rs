@@ -436,6 +436,9 @@ impl EncoderConfig {
     /// (`qstep <= 112`) to prevent tint banding on smooth ramps, tapering to `3.50x` at `Q = 40..48`
     /// (`qstep <= 240`) and `4.50x` at `Q >= 49` so `< 1.5 Mbit/s` thin links never overspend on chroma.
     pub fn chroma_qstep_for(qstep: i32) -> i32 {
+        if qstep <= 4 {
+            return 4;
+        }
         let raw = if qstep <= 64 {
             (qstep * 9 + 2) / 4
         } else if qstep <= 112 {
@@ -3783,6 +3786,44 @@ fn encode_residual_rd(
         0.0
     };
 
+    if cfg.q <= 1 && n <= 16 {
+        let nz_y = res_y[..count].iter().any(|&v| v != 0);
+        let nz_co = res_co[..count].iter().any(|&v| v != 0);
+        let nz_cg = res_cg[..count].iter().any(|&v| v != 0);
+        out_y[..count].copy_from_slice(&src_y[..count]);
+        out_co[..count].copy_from_slice(&src_co[..count]);
+        out_cg[..count].copy_from_slice(&src_cg[..count]);
+        let y_bits = split0_bits
+            + model.symbol_bits(tx_ctx, TxType::Idtx as u8)
+            + cost_coeff_block(model, n, &res_y[..count], nz_y, false);
+        let (chroma_mode, co_block, cg_block, c_bits) = if !nz_co && !nz_cg {
+            (
+                ChromaMode::Zero,
+                CoeffBlock::empty(n),
+                CoeffBlock::empty(n),
+                model.symbol_bits(CTX_CHROMA_MODE, ChromaMode::Zero as u8),
+            )
+        } else {
+            let b_co = cost_coeff_block(model, n, &res_co[..count], nz_co, true);
+            let b_cg = cost_coeff_block(model, n, &res_cg[..count], nz_cg, true);
+            (
+                ChromaMode::Full444,
+                CoeffBlock::from_2d(n, &res_co[..count], nz_co),
+                CoeffBlock::from_2d(n, &res_cg[..count], nz_cg),
+                model.symbol_bits(CTX_CHROMA_MODE, ChromaMode::Full444 as u8) + b_co + b_cg,
+            )
+        };
+        let payload = ResidPayload {
+            tx_y: TxType::Idtx,
+            split_4x4: false,
+            y_blocks: vec![CoeffBlock::from_2d(n, &res_y[..count], nz_y)],
+            chroma_mode,
+            co_block,
+            cg_block,
+        };
+        return (payload, 0.0, y_bits + c_bits);
+    }
+
     let mut qbuf = [0i16; 1024];
     let mut dqbuf = [0i32; 1024];
     let mut rbuf = [0i16; 1024];
@@ -4604,13 +4645,20 @@ impl EncoderSession {
         let sb_cols = bw.div_ceil(4);
         let sb_rows = bh.div_ceil(4);
         let total_sbs = sb_cols * sb_rows;
+        let lossless = self.config.q <= 1;
         let base_qstep = self.config.qstep();
-        let qstep = if is_key && self.config.enable_key_boost {
+        let qstep = if lossless {
+            4
+        } else if is_key && self.config.enable_key_boost {
             ((base_qstep * 4 + 2) / 5).max(4)
         } else {
             base_qstep
         };
-        let chroma_qstep = EncoderConfig::chroma_qstep_for(qstep);
+        let chroma_qstep = if lossless {
+            4
+        } else {
+            EncoderConfig::chroma_qstep_for(qstep)
+        };
         let lambda = EncoderConfig::lambda_for(qstep);
         let q_px = qstep as f64 / TX_SCALE as f64;
         // Laplace-smoothed R-D model: never poisons unseen symbols (Inter/Skip/Cache/420) to 24 bits!
@@ -4645,8 +4693,11 @@ impl EncoderSession {
         let sb_coords: Vec<(usize, usize)> = (0..sb_rows)
             .flat_map(|sby| (0..sb_cols).map(move |sbx| (sbx, sby)))
             .collect();
-        let ref_srcs_opt: [Option<&YCoCgFrame>; NUM_REFS] =
-            std::array::from_fn(|r| self.ref_srcs[r].as_ref());
+        let ref_srcs_opt: [Option<&YCoCgFrame>; NUM_REFS] = if lossless {
+            ref_views
+        } else {
+            std::array::from_fn(|r| self.ref_srcs[r].as_ref())
+        };
         let cfg_ref = &self.config;
         let cache_ref = &self.cache;
 
@@ -4687,7 +4738,7 @@ impl EncoderSession {
                         false,
                     );
                 }
-                if !global_mvs.is_empty() && x0 + 32 <= w && y0 + 32 <= h {
+                if !lossless && !global_mvs.is_empty() && x0 + 32 <= w && y0 + 32 <= h {
                     let mut sy32 = [0i16; 1024];
                     let mut sco32 = [0i16; 1024];
                     let mut scg32 = [0i16; 1024];
@@ -4758,7 +4809,12 @@ impl EncoderSession {
             let mut is_solid = false;
             if dec.is_none() {
                 let (col, sse, fast_ok, _) = mean_color_rect_flat(src, x0, y0, 32, 32);
-                if fast_ok && sse <= (lambda * 3.0).min(24.0) {
+                let solid_ok = if lossless {
+                    sse == 0.0
+                } else {
+                    sse <= (lambda * 3.0).min(24.0)
+                };
+                if fast_ok && solid_ok {
                     dec = Some(Sb32Decision::Solid(col));
                     is_solid = true;
                 }
@@ -4803,12 +4859,13 @@ impl EncoderSession {
             .iter()
             .all(|&(r, gx, gy)| r == 0 && gx.abs() <= 2 && gy.abs() <= 2);
         let high_churn_fast = !is_key
+            && !lossless
             && (cfg_ref.high_churn_fast
                 || (total_sbs >= 3600 && sb_changed_count * 2 >= total_sbs && non_trans_gmvs));
-        let compact_sync_key = is_key && cfg_ref.compact_sync;
+        let compact_sync_key = is_key && cfg_ref.compact_sync && !lossless;
         let high_q_key = compact_sync_key || (is_key && qstep >= 550);
         let mut inter32_poor_cnt = 0usize;
-        if !is_key {
+        if !is_key && !lossless {
             struct Inter32Out {
                 sbx: usize,
                 sby: usize,
@@ -5355,7 +5412,7 @@ impl EncoderSession {
         // 4A. Parallel 32x32 Coarse Intra (`Sb32Decision::Intra`) when `has_coarse == true`!
         // Collapses smooth 5K photo/gradient/UI superblocks into 32x32 DCTs (4x fewer headers,
         // cleaner smooth transitions for SSIMULACRA2, zero dependency on neighbors!).
-        if has_coarse {
+        if has_coarse && !lossless {
             struct Intra32Out {
                 sbx: usize,
                 sby: usize,
@@ -5862,10 +5919,12 @@ impl EncoderSession {
                             if !mb_decided {
                                 let (solid_col, solid_sse, solid_fast_ok, solid_rd_ok) =
                                     mean_color_rect_flat(src, x0, y0, 16, 16);
-                                if solid_fast_ok
-                                    && solid_sse <= (lambda * 2.5).min(16.0)
-                                    && !any_ibc_cand
-                                {
+                                let solid_accept = if lossless {
+                                    solid_sse == 0.0
+                                } else {
+                                    solid_sse <= (lambda * 2.5).min(16.0)
+                                };
+                                if solid_fast_ok && solid_accept && !any_ibc_cand {
                                     out.mb_outs.push(Mb16Out {
                                         mi,
                                         bx0,
@@ -5874,7 +5933,7 @@ impl EncoderSession {
                                         write: Mb16Write::Solid(solid_col),
                                     });
                                     mb_decided = true;
-                                } else if full_16 && !any_ibc_cand {
+                                } else if full_16 && !any_ibc_cand && !lossless {
                                     read_block(src, x0, y0, 16, &mut sy16, &mut sco16, &mut scg16);
 
                                     let mut best16: Option<Mb16Cand> = if solid_rd_ok {
@@ -6366,9 +6425,10 @@ impl EncoderSession {
                                             prev0, x0, y0, 8, &mut py8, &mut pco8, &mut pcg8,
                                         );
                                         if rect_exact_match(src, psrc0, x0, y0, 8, 8, 0, 0)
-                                            || block_sse_weighted(
-                                                &sy8, &sco8, &scg8, &py8, &pco8, &pcg8, 64,
-                                            ) <= lambda * 1.8
+                                            || (!lossless
+                                                && block_sse_weighted(
+                                                    &sy8, &sco8, &scg8, &py8, &pco8, &pcg8, 64,
+                                                ) <= lambda * 1.8)
                                         {
                                             out.b8_outs.push(B8Out {
                                                 bi,
@@ -6540,9 +6600,17 @@ impl EncoderSession {
                                         let sse0 = block_sse_weighted(
                                             &sy8, &sco8, &scg8, &py8, &pco8, &pcg8, 64,
                                         );
-                                        let cost0 =
-                                            sse0 + lambda * model.symbol_bits(CTX_B8_MODE, 0);
-                                        best = Some((B8Decision::SkipZero, py8, pco8, pcg8, cost0));
+                                        if !lossless || sse0 == 0.0 {
+                                            let cost0 =
+                                                sse0 + lambda * model.symbol_bits(CTX_B8_MODE, 0);
+                                            best = Some((
+                                                B8Decision::SkipZero,
+                                                py8,
+                                                pco8,
+                                                pcg8,
+                                                cost0,
+                                            ));
+                                        }
 
                                         if cfg_ref.enable_golden
                                             && let Some(g) = ref_views[GOLDEN_REF]
@@ -6555,7 +6623,9 @@ impl EncoderSession {
                                             );
                                             let costg =
                                                 sseg + lambda * model.symbol_bits(CTX_B8_MODE, 6);
-                                            if best.as_ref().is_none_or(|b| costg < b.4) {
+                                            if (!lossless || sseg == 0.0)
+                                                && best.as_ref().is_none_or(|b| costg < b.4)
+                                            {
                                                 best = Some((
                                                     B8Decision::SkipGolden,
                                                     py8,
@@ -6593,7 +6663,9 @@ impl EncoderSession {
                                         let cost_nr = sse_nr
                                             + lambda
                                                 * (mv_bits + model.symbol_bits(CTX_HAS_RESID, 0));
-                                        if best.as_ref().is_none_or(|b| cost_nr < b.4) {
+                                        if (!lossless || sse_nr == 0.0)
+                                            && best.as_ref().is_none_or(|b| cost_nr < b.4)
+                                        {
                                             best = Some((
                                                 B8Decision::Inter {
                                                     mv: mv.clone(),
@@ -6605,7 +6677,11 @@ impl EncoderSession {
                                                 cost_nr,
                                             ));
                                         }
-                                        if sse_nr > lambda * 1.5 {
+                                        if if lossless {
+                                            sse_nr > 0.0
+                                        } else {
+                                            sse_nr > lambda * 1.5
+                                        } {
                                             let (resid, sse, rbits) = encode_residual_rd(
                                                 &sy8,
                                                 &sco8,
@@ -6655,7 +6731,9 @@ impl EncoderSession {
                                         let cost_nr = sse_nr
                                             + lambda
                                                 * (hdr_bits + model.symbol_bits(CTX_HAS_RESID, 0));
-                                        if best.as_ref().is_none_or(|b| cost_nr < b.4) {
+                                        if (!lossless || sse_nr == 0.0)
+                                            && best.as_ref().is_none_or(|b| cost_nr < b.4)
+                                        {
                                             best = Some((
                                                 B8Decision::Cache { slot, resid: None },
                                                 cache_ref.y[s],
@@ -6664,7 +6742,12 @@ impl EncoderSession {
                                                 cost_nr,
                                             ));
                                         }
-                                        if sse_nr > lambda * 1.5 && sse_nr < lambda * 80.0 {
+                                        let run_cache_resid = if lossless {
+                                            sse_nr > 0.0 && sse_nr < 4096.0
+                                        } else {
+                                            sse_nr > lambda * 1.5 && sse_nr < lambda * 80.0
+                                        };
+                                        if run_cache_resid {
                                             let (resid, sse, rbits) = encode_residual_rd(
                                                 &sy8,
                                                 &sco8,
@@ -6893,7 +6976,7 @@ impl EncoderSession {
                             }
 
                             if !has_coarse && deferred_quads > 0 {
-                                if full_16 && deferred_quads == 4 {
+                                if !lossless && full_16 && deferred_quads == 4 {
                                     out.pending_mb16_intra.push((bx0, by0));
                                 } else {
                                     for dy in 0..2 {
@@ -7515,10 +7598,17 @@ impl EncoderSession {
                                 };
                             let sse_nr =
                                 block_sse_weighted(&sy8, &sco8, &scg8, &py8, &pco8, &pcg8, 64);
-                            let mut best_cost =
-                                sse_nr + lambda * (mv_bits + model.symbol_bits(CTX_HAS_RESID, 0));
+                            let mut best_cost = if lossless && sse_nr > 0.0 {
+                                f64::INFINITY
+                            } else {
+                                sse_nr + lambda * (mv_bits + model.symbol_bits(CTX_HAS_RESID, 0))
+                            };
                             let mut best_resid: Option<ResidPayload> = None;
-                            if sse_nr > lambda * 1.5 {
+                            if if lossless {
+                                sse_nr > 0.0
+                            } else {
+                                sse_nr > lambda * 1.5
+                            } {
                                 let mut ry8_t = [0i16; 64];
                                 let mut rco8_t = [0i16; 64];
                                 let mut rcg8_t = [0i16; 64];
@@ -7616,10 +7706,18 @@ impl EncoderSession {
                     };
 
                 let sse_nr = block_sse_weighted(&sy8, &sco8, &scg8, &py8, &pco8, &pcg8, 64);
-                let cost_nr = sse_nr + lambda * (mv_bits + model.symbol_bits(CTX_HAS_RESID, 0));
+                let cost_nr = if lossless && sse_nr > 0.0 {
+                    f64::INFINITY
+                } else {
+                    sse_nr + lambda * (mv_bits + model.symbol_bits(CTX_HAS_RESID, 0))
+                };
 
                 let mut chosen_resid: Option<ResidPayload> = None;
-                if sse_nr > lambda * 1.5 {
+                if if lossless {
+                    sse_nr > 0.0
+                } else {
+                    sse_nr > lambda * 1.5
+                } {
                     let mut ry8_t = [0i16; 64];
                     let mut rco8_t = [0i16; 64];
                     let mut rcg8_t = [0i16; 64];
@@ -9354,5 +9452,105 @@ mod tests {
         );
         dec.reset();
         assert_eq!(dec.decode_frame(&rc.bytes).unwrap(), rc.recon);
+    }
+
+    #[test]
+    fn q1_lossless_key_and_inter_settle_after_lossy_motion_are_bit_exact() {
+        // Odd dimensions + dense >8-color gradients, sharp antialiased UI edges, 1-px chroma dots,
+        // and duplicate glyph patches exercise Solid, Palette, PatchCache, IBC, Skip, Inter, and
+        // 8x8 TX_IDTX 4:4:4 residual paths under frozen GSCC_VERSION = 1.
+        let (w, h) = (195usize, 131usize);
+        let build_frame = |shift: usize| -> Vec<u8> {
+            let mut bgra = vec![0u8; w * h * 4];
+            let mut rng = 0x517c_c1b7_2722_0a95u64 ^ (shift as u64 * 0x9e37_79b9);
+            for y in 0..h {
+                for x in 0..w {
+                    let off = (y * w + x) * 4;
+                    let (r, g, b) = if y < 24 && x < 64 {
+                        // Exact solid region except a single 1-px +/-1 chroma outlier
+                        if x == 19 && y == 11 {
+                            (33, 48, 64)
+                        } else {
+                            (32, 48, 64)
+                        }
+                    } else if (24..56).contains(&y) && x < 128 {
+                        // >8-color antialiased UI edge (would trigger lossy k-means at q > 1)
+                        let edge = ((x + shift) % 16) as i32;
+                        if edge < 11 {
+                            (245, 247, 250)
+                        } else {
+                            let t = (edge - 10) * 42;
+                            (
+                                (245 - t).clamp(15, 250) as u8,
+                                (247 - t / 2).clamp(20, 250) as u8,
+                                (250 - t / 3).clamp(30, 252) as u8,
+                            )
+                        }
+                    } else {
+                        // Full-range noisy RGB gradient exercising worst-case YCoCg-R residuals
+                        rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+                        let n0 = ((rng >> 40) & 0x1F) as u8;
+                        let n1 = ((rng >> 48) & 0x1F) as u8;
+                        let n2 = ((rng >> 56) & 0x1F) as u8;
+                        (
+                            (((x * 7 + shift * 13) & 0xFF) as u8).wrapping_add(n0),
+                            (((y * 11 + shift * 5) & 0xFF) as u8).wrapping_add(n1),
+                            ((((x ^ y) * 17 + shift * 9) & 0xFF) as u8).wrapping_add(n2),
+                        )
+                    };
+                    bgra[off] = b;
+                    bgra[off + 1] = g;
+                    bgra[off + 2] = r;
+                    bgra[off + 3] = 255;
+                }
+            }
+            bgra
+        };
+
+        let f0 = build_frame(0);
+        let f1 = build_frame(7);
+
+        // 1. Keyframe at q = 1 (even with constrained chroma/sync flags set) must decode bit-exact.
+        let mut enc_key = EncoderSession::new(EncoderConfig {
+            q: 1,
+            clamp_chroma_420: true,
+            clamp_chroma_lf: true,
+            compact_sync: true,
+            high_churn_fast: true,
+            threads: 2,
+            ..Default::default()
+        });
+        let mut dec = DecoderSession::new_capped(true, w as u32, h as u32).unwrap();
+        let rk = enc_key.encode_bgra(&f0, w, h, true);
+        let dk_bgra = dec.decode_frame(&rk.bytes).unwrap().to_bgra();
+        assert_eq!(
+            dk_bgra, f0,
+            "CPU q=1 keyframe must reconstruct bit-exact BGRA8"
+        );
+
+        // 2. Lossy motion frames (`q = 44`) followed by an inter `q = 1` settle frame on the same
+        //    unchanged source `f1` must heal all prior lossy DPB artifacts to 100% bit-exact BGRA8.
+        let mut enc = EncoderSession::new(EncoderConfig {
+            q: 44,
+            threads: 2,
+            ..Default::default()
+        });
+        dec.reset();
+        let r_m0 = enc.encode_bgra(&f0, w, h, true);
+        let _ = dec.decode_frame(&r_m0.bytes).unwrap();
+        let r_m1 = enc.encode_bgra(&f1, w, h, false);
+        let lossy_bgra = dec.decode_frame(&r_m1.bytes).unwrap().to_bgra();
+        assert_ne!(
+            lossy_bgra, f1,
+            "q=44 motion frame should be lossy before settle"
+        );
+
+        enc.config.q = 1;
+        let r_settle = enc.encode_bgra(&f1, w, h, false);
+        let settled_bgra = dec.decode_frame(&r_settle.bytes).unwrap().to_bgra();
+        assert_eq!(
+            settled_bgra, f1,
+            "inter q=1 settle after lossy q=44 motion must reconstruct 100% bit-exact BGRA8"
+        );
     }
 }

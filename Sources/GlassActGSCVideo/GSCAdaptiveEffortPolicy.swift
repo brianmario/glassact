@@ -20,7 +20,8 @@ import GlassActGSCC
 ///   post-motion settle refine remains enabled (running in `4:4:4` once motion pauses).
 /// - **Tier 2 (`fastest`):** preserves `< 8 %` partial UI in full `4:4:4` and adds
 ///   `GGSC_RATE_FLAG_EFFORT_FASTEST` on larger updates/keyframes (integer MV, fast 1-candidate
-///   quantization, postfilter dering skip); `maxPendingFrames = 1` (zero stale ring-buffer lag);
+///   quantization, postfilter dering skip); `maxPendingFrames = 2` while `interWorkMS < 45 ms` so
+///   GPU+tokenization overlaps CPU rANS for 60 fps pacing, stepping down to `1` if `interWorkMS >= 45 ms`;
 ///   keeps one-shot `180 ms` post-motion settle refine enabled (running in full `4:4:4` once motion
 ///   pauses and `framesPending == 0`); latches `isComputeOverloaded` after 4 consecutive substantial
 ///   Tier-2 frames `>= 85 ms` with EWMA `>= 85 ms` so `HostEngine` can hitlessly step the live
@@ -116,11 +117,11 @@ public struct GSCAdaptiveEffortPolicy: Sendable, Equatable {
         return pixels >= fullHDPixels ? 2 : 1
     }
 
-    public static func maxPendingFrames(forTier tier: Int) -> Int {
+    public static func maxPendingFrames(forTier tier: Int, interWorkMS: Double = 0) -> Int {
         switch tier {
         case ..<1: 3
         case 1: 2
-        default: 1
+        default: interWorkMS < baseApple7OverloadFrameMS ? 2 : 1
         }
     }
 
@@ -159,9 +160,10 @@ public struct GSCAdaptiveEffortPolicy: Sendable, Equatable {
         return flags
     }
 
-    /// Pipeline depth (`3 → 2 → 1` across Tiers `0 → 1 → 2`).
+    /// Pipeline depth (`3 → 2 → 2/1` across Tiers `0 → 1 → 2`, holding `2` in Tier 2 while
+    /// `interWorkMS < 45 ms` so GPU+tokenize overlaps serial CPU rANS without 30 fps frame-skipping).
     public var maxPendingFrames: Int {
-        Self.maxPendingFrames(forTier: tier)
+        Self.maxPendingFrames(forTier: tier, interWorkMS: interWorkMS)
     }
 
     /// Post-motion non-sync settle refine (`k_enc_wake_refine_sbs`) runs across all tiers once still.

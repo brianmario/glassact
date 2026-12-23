@@ -478,5 +478,30 @@ import GlassActTestSupport
 
         encoder.flushOne()
         #expect(host.stats.videoRung1Recoveries == 0)
+
+        // 3. Transient single-frame Mach XPC `videoBacklogBytes > 0` (`4 KB..48 KB` while 1 frame
+        //    crosses `XPCHostTransport` to `HostNetworkService.xpc`) during sparse `< 125 KB/s`
+        //    UI streaming or on an uncongested `< 10 ms` LAN must NEVER false-trip Rung 1 (`q = 63`)
+        //    or clamp `videoRate` / `SendGovernor`.
+        encoder.deferDelivery = false
+        now += 3_000
+        transport.videoInFlightBytes = 0
+        transport.videoBacklogBytes = 0
+        host.tick(nowUS: now)
+        let rateBeforeXPC = host.videoRate.rate
+        let govBeforeXPC = host.governor.autoRate
+        for step in 0..<50 { // 2.0 s (> 1.6 s delivery budget) with transient 8 KB XPC backlog on every tick
+            now += 40_000
+            Self.paintPhotoRect(&frame, x: 0, y: 0, w: 64, h: 64, phase: step + 200)
+            frame.encode(host: host, dirtyRects: [tile0], nowUS: now)
+            transport.videoInFlightBytes = 8_400
+            transport.videoBacklogBytes = 8_000
+            host.tick(nowUS: now)
+        }
+        #expect(host.stats.videoRung1Recoveries == 0,
+                "transient single-frame Mach XPC videoBacklogBytes on a LAN must not false-trip Rung 1")
+        #expect(transport.aborts == 0)
+        #expect(host.videoRate.rate >= rateBeforeXPC)
+        #expect(host.governor.autoRate >= govBeforeXPC)
     }
 }
