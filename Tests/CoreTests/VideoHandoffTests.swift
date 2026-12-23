@@ -3,6 +3,7 @@ import Testing
 import GlassActCore
 import GlassActTransport
 import GlassActTestSupport
+import GlassActWire
 
 /// Per-tile handoff inside a live region (VideoClaims / REVEAL): while one
 /// area keeps a pinned full-screen region alive, every tile that stops
@@ -162,5 +163,137 @@ import GlassActTestSupport
         animateStrip(h, &rng, seconds: 3)
         #expect(!h.viewer.tileShowsVideo(target), "still again: back to exact")
         expectStillTilesExact(h)
+    }
+
+    /// Persistent GSC4 suppresses mid-stream REVEAL holes (settling the whole
+    /// overlay in-stream via `q = 1`), and non-persistent async encoders never
+    /// emit REVEAL ahead of an in-flight or unsubmitted video frame.
+    @Test func persistentGSC4AndInFlightAsyncVideoDeferRevealUntilPipelineIsClean() {
+        final class PersistentStubEncoder: VideoRegionEncoder {
+            var codecID: UInt8 { VideoCodec.gsc4 }
+            var persistent = false
+            var supportsInStreamLosslessSettle: Bool { persistent }
+            var needsLosslessSettle: Bool { false }
+            private var onFrame: (([UInt8], Bool, [UInt8]?) -> Void)?
+            private var sentCfg = false
+
+            func start(width: Int, height: Int, onFrame: @escaping ([UInt8], Bool, [UInt8]?) -> Void) -> Bool {
+                self.onFrame = onFrame
+                sentCfg = false
+                return true
+            }
+
+            func encode(bgra: UnsafeRawBufferPointer, forceSync: Bool, timeUS: UInt64) {
+                let first = !sentCfg
+                sentCfg = true
+                let cfg: [UInt8]? = first ? [0x47, 0x53, 0x43, 0x34, 1, 8, 1, 0] : nil
+                onFrame?([0x47, 0x53, 0x43, 0x34], first || forceSync, cfg)
+            }
+
+            func stop() { onFrame = nil }
+        }
+
+        final class StubPassDecoder: VideoRegionDecoder {
+            func start(codec: UInt8, config: [UInt8], width: Int, height: Int) -> Bool { true }
+            func decode(_ data: [UInt8], sync: Bool, onPixels: (UnsafeRawBufferPointer, Int) -> Void) -> Bool { true }
+            func stop() {}
+        }
+
+        // 1. Persistent GSC4 keeps every covered tile on the video overlay (`overlayHandoffReveals == 0`).
+        var rng = SplitMix64(seed: 9210)
+        let persistentEnc = PersistentStubEncoder()
+        let hPersist = Harness(
+            width: Self.width, height: Self.height, video: true,
+            hostCodecs: [VideoCodec.gsc4],
+            viewerCodecs: [VideoCodec.gsc4],
+            encoderFactory: { _ in persistentEnc },
+            decoderFactory: { StubPassDecoder() }
+        )
+        hPersist.frame.fillRandom(&rng)
+        hPersist.encodeFrame()
+        #expect(hPersist.settle(maxSimMS: 120_000), "seed exact ackedHash != 0 across all 200 canvas tiles")
+        for _ in 0..<3 { hPersist.encodeFrame(dirtyRects: []); hPersist.run(untilUS: hPersist.now + 16_000) }
+        persistentEnc.persistent = true
+        let basePersistReveals = hPersist.host.stats.overlayHandoffReveals
+        animateStrip(hPersist, &rng, seconds: 2.5)
+        #expect(hPersist.host.activeVideoRegionCount == 1)
+        #expect(hPersist.host.stats.overlayHandoffReveals == basePersistReveals,
+                "persistent GSC4 must not punch mid-stream REVEAL holes in the overlay")
+
+        // 2. Non-persistent async encoder defers REVEAL while `framesPending > 0` and reveals once drained.
+        final class QueuedAsyncEncoder: VideoRegionEncoder {
+            let codecID = MockVideoEncoder.mockCodecID
+            let maxPendingFrames = 2
+            private var onFrame: (([UInt8], Bool, [UInt8]?) -> Void)?
+            private var width = 0, height = 0
+            private var sentFirst = false
+            private var pending: [Bool] = []
+
+            func start(width: Int, height: Int, onFrame: @escaping ([UInt8], Bool, [UInt8]?) -> Void) -> Bool {
+                self.width = width; self.height = height
+                self.onFrame = onFrame
+                self.sentFirst = false
+                self.pending.removeAll()
+                return true
+            }
+
+            func encode(bgra: UnsafeRawBufferPointer, forceSync: Bool, timeUS: UInt64) {
+                let sync = forceSync || !sentFirst
+                sentFirst = true
+                pending.append(sync)
+            }
+
+            func deliverNext() {
+                guard !pending.isEmpty else { return }
+                let sync = pending.removeFirst()
+                let cfg = sync ? MockVideoEncoder.config(codecID: codecID, width: width, height: height) : nil
+                onFrame?([0x55, 0xAA, 0x55, 0xAA], sync, cfg)
+            }
+
+            func stop() {
+                pending.removeAll()
+                onFrame = nil
+            }
+        }
+
+        var rng2 = SplitMix64(seed: 9211)
+        let asyncEnc = QueuedAsyncEncoder()
+        let hAsync = Harness(
+            width: Self.width, height: Self.height, video: true,
+            encoderFactory: { _ in asyncEnc },
+            decoderFactory: { StubPassDecoder() }
+        )
+        hAsync.frame.fillRandom(&rng2)
+        hAsync.encodeFrame()
+        asyncEnc.deliverNext() // cold-start region frame
+        #expect(hAsync.settle(maxSimMS: 120_000))
+        for _ in 0..<3 { hAsync.encodeFrame(dirtyRects: []); hAsync.run(untilUS: hAsync.now + 16_000) }
+
+        // Form region on strip and deliver initial sync frame.
+        for _ in 0..<4 {
+            hAsync.frame.fillRect(x: 0, y: 0, w: Int(Self.strip.width), h: Int(Self.strip.height), &rng2)
+            hAsync.encodeFrame(dirtyRects: [Self.strip])
+            asyncEnc.deliverNext()
+            hAsync.run(untilUS: hAsync.now + 50_000)
+        }
+        #expect(hAsync.host.activeVideoRegionCount == 1)
+        let revealsBefore = hAsync.host.stats.overlayHandoffReveals
+
+        // Advance > 1.0 s (`handoffStillUS`) and submit a strip frame WITHOUT delivering it yet (`framesPending == 1`).
+        hAsync.run(untilUS: hAsync.now + 1_200_000)
+        hAsync.frame.fillRect(x: 0, y: 0, w: Int(Self.strip.width), h: Int(Self.strip.height), &rng2)
+        hAsync.encodeFrame(dirtyRects: [Self.strip])
+        #expect(hAsync.host.stats.overlayHandoffReveals == revealsBefore,
+                "must not emit REVEAL while an async video frame is still pending in the encoder")
+
+        // Once the in-flight frame delivers (`framesPending == 0`), a clean tick reveals the 160 still tiles.
+        asyncEnc.deliverNext()
+        hAsync.run(untilUS: hAsync.now + 16_000)
+        for _ in 0..<8 {
+            hAsync.encodeFrame(dirtyRects: [])
+            hAsync.run(untilUS: hAsync.now + 16_000)
+        }
+        #expect(hAsync.host.stats.overlayHandoffReveals - revealsBefore == 160,
+                "all 160 still tiles reveal cleanly once framesPending drains to 0")
     }
 }

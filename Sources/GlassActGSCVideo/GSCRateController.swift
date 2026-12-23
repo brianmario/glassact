@@ -108,7 +108,20 @@ public struct GSCRateController: Sendable {
     /// Optional hard cap on a key frame's target bit budget (e.g. Rung 1 compact sync recovery).
     public var maxKeyTargetBits: Double?
     public var maxInterIntervalUS: UInt64 = 100_000
-    public var interLinkUS: UInt64 = 85_000
+    public static let defaultInterLinkUS: UInt64 = 85_000
+    /// Minimum link cap (`6.0 Mbps`, matching `GSCRegionEncoder.chroma420CapBps`) at or above which
+    /// low-debt discrete disocclusion and drag bursts may draw `lowDebtInterBudgetUS` /
+    /// `lowDebtInterLinkUS` headroom before falling into `q >= 36` (`4:2:0` chroma clamp), while
+    /// keeping `< 6 Mbps` thin-link pause-drain caps strict.
+    public static let lowDebtBurstMinLinkBps = 6_000_000
+    public var interLinkUS: UInt64 = GSCRateController.defaultInterLinkUS
+    /// Aimed-rate burst horizon (`150 ms` of `bitsPerSecond`) available when `debtBits` is empty
+    /// after quiet or sparse-cursor ticks; spends immediately into `debtBits` on frame 1 so
+    /// sustained continuous motion paces at the steady leaky-bucket rate.
+    public var lowDebtInterBudgetUS: UInt64 = 150_000
+    /// Peak inter-frame link cap (`125 ms` of `vcap` vs steady `85 ms` `interLinkUS`) at zero
+    /// bucket debt on `>= 6 Mbps` links, tapering linearly back to `interLinkUS` as `debtBits` fills.
+    public var lowDebtInterLinkUS: UInt64 = 125_000
     public var useKeyComplexity = true
 
     public private(set) var inter: Model
@@ -199,8 +212,25 @@ public struct GSCRateController: Sendable {
         } else {
             let correction = (rate * Double(targetDebtUS) / 1e6 - debtBits) * min(1, sampleIntervalUS / Double(recoveryUS))
             var target = max(share * 0.05, share + correction)
+            let allowsLowDebtBurst = coded > 4
+                && lowDebtInterBudgetUS > 0
+                && (linkBitsPerSecond.map { $0 >= Self.lowDebtBurstMinLinkBps } ?? true)
+            let burstHorizonBits = rate * Double(lowDebtInterBudgetUS) / 1e6
+            let lowDebtFrac: Double
+            if allowsLowDebtBurst, burstHorizonBits > 0, debtBits < burstHorizonBits {
+                lowDebtFrac = (burstHorizonBits - debtBits) / burstHorizonBits
+                target = max(target, burstHorizonBits - debtBits)
+            } else {
+                lowDebtFrac = 0
+            }
             if let link = linkBitsPerSecond {
-                let linkCap = Double(link) * Double(interLinkUS) / 1e6
+                var effectiveInterLinkUS = Double(interLinkUS)
+                if lowDebtFrac > 0,
+                   interLinkUS == Self.defaultInterLinkUS,
+                   lowDebtInterLinkUS > interLinkUS {
+                    effectiveInterLinkUS += lowDebtFrac * Double(lowDebtInterLinkUS - interLinkUS)
+                }
+                let linkCap = Double(link) * effectiveInterLinkUS / 1e6
                 target = min(target, max(share * 0.05, linkCap))
             }
             let rawQ = coded == 0 ? Double(lastInterQ ?? Self.referenceQ) : inter.q(forBits: target, coded: coded)

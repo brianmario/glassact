@@ -840,6 +840,10 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
 
                 let outLen = finalPayload.count
                 let totalEncodeSeconds = prepSnapshot.total_s + ransSeconds
+                let overlappedInterWorkMS = Self.overlappedInterWorkMilliseconds(
+                    prepareSeconds: prepSnapshot.total_s,
+                    ransSeconds: ransSeconds
+                )
                 let nowNS = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
                 let wallSeconds = nowNS >= submitNS ? Double(nowNS - submitNS) / 1e9 : 0
 
@@ -857,7 +861,7 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
                             )
                         } else {
                             self.effortPolicy.observeInter(
-                                milliseconds: totalEncodeSeconds * 1000.0,
+                                milliseconds: overlappedInterWorkMS,
                                 codedShare: codedShare,
                                 encodedAtTier: encodedTier,
                                 now: nowSeconds
@@ -1086,6 +1090,13 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
 
     public var effortState: GSCAdaptiveEffortPolicy {
         rateLock.withLock { effortPolicy }
+    }
+
+    /// Effective per-frame inter stage cost (`ms`) under 2-slot GPU+tokenize / serial-rANS overlap:
+    /// Stage 1 (`prepareSeconds` on `workerQueue`) and Stage 2 (`ransSeconds` on `ransQueue`) run
+    /// concurrently across consecutive frames, so steady-state pacing is bounded by `max`, not `+`.
+    package static func overlappedInterWorkMilliseconds(prepareSeconds: Double, ransSeconds: Double) -> Double {
+        max(prepareSeconds, ransSeconds) * 1000.0
     }
 
     /// Package test hook: mutate `effortPolicy` atomically under `rateLock` and synchronize atomics.

@@ -714,6 +714,7 @@ extension HostEngine {
         regionSlots[s].submitHead = 0
         for i in 0..<Self.videoPendingFramesCap {
             regionSlots[s].submitIsLosslessSettle[i] = false
+            regionSlots[s].submitChangedFraction[i] = 1.0
         }
         regionSlots[s].lastSubmitUS = 0
         regionSlots[s].lastLargeMotionUS = 0
@@ -726,6 +727,8 @@ extension HostEngine {
         regionSlots[s].unsubmittedSinceUS = 0
         if codec != regionSlots[s].lastFrameEstimateCodec {
             regionSlots[s].frameBytesEWMA = 0
+            regionSlots[s].lastInterFrameBytes = 0
+            regionSlots[s].frameChangedFracEWMA = 1.0
             regionSlots[s].syncBytesEWMA = 0
             regionSlots[s].lastFrameEstimateCodec = codec
         }
@@ -1208,7 +1211,7 @@ extension HostEngine {
     /// path (`handoffDue`), which wins at the viewer by being newer than
     /// the claim.
     func handOffStillTiles(nowUS: UInt64) {
-        guard handoffActive, let pixels = regionPixels else { return }
+        guard handoffActive, !keepsPersistentGSC4AcrossQuiescence, let pixels = regionPixels else { return }
         let overall = regionPixelRect
         // Hashing is the cost here (16 KB a tile): only tiles that could be
         // revealed are hashed, and at most `handoffHashesPerTick` a tick across
@@ -1216,9 +1219,10 @@ extension HostEngine {
         var hashBudget = Self.handoffHashesPerTick
         for s in 0..<regionActiveCount {
             guard regionSlots[s].startSent else { continue }
-            let (c0, r0, c1, r1) = regionSlots[s].tileBox
-            var reveal: [UInt8] = []
-            var revealed = 0
+            let slotRevealAllowed = !regionSlots[s].syncRequestPending
+                && regionSlots[s].pendingSyncs == 0
+                && regionSlots[s].framesPending == 0
+                && !regionSlots[s].unsubmittedChanges
             // Records only while something keeps the region alive (a real
             // change within the last second): a region whose motion stopped is
             // about to dissolve, and its dissolve repaints the same tiles for
@@ -1227,12 +1231,20 @@ extension HostEngine {
             let recordsAllowed = !keepsPersistentGSC4AcrossQuiescence
                 && quietSince != 0 && nowUS &- quietSince >= Self.handoffRecordQuietUS
                 && nowUS &- regionLastChangeUS < Self.handoffRecordActiveUS
+            guard slotRevealAllowed || recordsAllowed else { continue }
+            let (c0, r0, c1, r1) = regionSlots[s].tileBox
+            var reveal: [UInt8] = []
+            var revealed = 0
             for row in r0...r1 {
                 for col in c0...c1 {
                     let idx = row * grid.cols + col
-                    guard videoShown[idx], nowUS &- regionTileChangedUS[idx] >= handoffStillUS else { continue }
+                    guard videoShown[idx],
+                          !claimPending[idx],
+                          nowUS &- regionTileChangedUS[idx] >= handoffStillUS else { continue }
                     let t = ledger[idx]
                     guard t.inflightSeq == 0 else { continue } // its confirmation decides
+                    let hasClaimInFlight = regionSlots[s].claimsInFlight.contains { $0.contains(Int32(idx)) }
+                    guard !hasClaimInFlight else { continue }
                     if t.ackedHash != 0 && stillHash[idx] == 0 {
                         guard hashBudget > 0 else { continue }
                         hashBudget -= 1
@@ -1242,13 +1254,15 @@ extension HostEngine {
                                                         x: x - overall.x, y: y - overall.y, tw: tw, th: th)
                     }
                     if t.ackedHash != 0 && t.ackedHash == stillHash[idx] {
-                        // Free: the canvas already holds it — no backoff.
-                        if reveal.isEmpty { reveal = [UInt8](repeating: 0, count: (grid.count + 7) / 8) }
-                        reveal[idx >> 3] |= 1 << UInt8(idx & 7)
-                        videoShown[idx] = false
-                        handoffDue[idx] = false
-                        ledger.clearOwed(idx)
-                        revealed += 1
+                        if slotRevealAllowed {
+                            // Free: the canvas already holds it — no backoff.
+                            if reveal.isEmpty { reveal = [UInt8](repeating: 0, count: (grid.count + 7) / 8) }
+                            reveal[idx >> 3] |= 1 << UInt8(idx & 7)
+                            videoShown[idx] = false
+                            handoffDue[idx] = false
+                            ledger.clearOwed(idx)
+                            revealed += 1
+                        }
                     } else if recordsAllowed && !handoffDue[idx],
                               nowUS &- regionTileChangedUS[idx] >= max(handoffStillUS, handoffBackoffUS[idx]) {
                         handoffDue[idx] = true
@@ -1869,6 +1883,15 @@ extension HostEngine {
         let changed: UnsafeBufferPointer<UInt8>? = regionSlots[s].changesKnown
             ? regionChanged.map { UnsafeBufferPointer(start: $0.baseAddress!.advanced(by: changedOff), count: changedCount) }
             : nil
+        if forceSync || armedLosslessSettle || !regionSlots[s].changesKnown {
+            regionSlots[s].submitChangedFraction[submitSlot] = 1.0
+        } else if let changed, changedCount > 0 {
+            var codedSB = 0
+            for i in 0..<changedCount where changed[i] != 0 { codedSB &+= 1 }
+            regionSlots[s].submitChangedFraction[submitSlot] = Double(codedSB) / Double(changedCount)
+        } else {
+            regionSlots[s].submitChangedFraction[submitSlot] = 1.0
+        }
         if forceSync && isRefresh && !answersRequest {
             encoder.noteRefreshSync()
         }
@@ -2046,10 +2069,13 @@ extension HostEngine {
               regionSlots[s].active, generation == regionSlots[s].generation else { return }
         var deliveredCaptureUS = currentCaptureUS
         var wasLosslessSettle = false
+        var deliveredChangedFrac = 1.0
         if regionSlots[s].framesPending > 0 {
             let head = regionSlots[s].submitHead
             wasLosslessSettle = regionSlots[s].submitIsLosslessSettle[head]
             regionSlots[s].submitIsLosslessSettle[head] = false
+            deliveredChangedFrac = regionSlots[s].submitChangedFraction[head]
+            regionSlots[s].submitChangedFraction[head] = 1.0
             if regionSlots[s].submitCaptureUS[head] > 0 {
                 deliveredCaptureUS = regionSlots[s].submitCaptureUS[head]
             }
@@ -2155,12 +2181,34 @@ extension HostEngine {
             regionSlots[s].syncBytesEWMA = regionSlots[s].syncBytesEWMA == 0
                 ? frameSize : regionSlots[s].syncBytesEWMA * 0.75 + frameSize * 0.25
         } else if !wasLosslessSettle {
-            // Fast attack (0.5) catches sudden spikes (e.g. Show Desktop) on
-            // the first large frame so a 3-frame pipeline doesn't burst;
-            // gentler decay (0.25) avoids oscillating on single small frames.
-            let alpha = frameSize > regionSlots[s].frameBytesEWMA ? 0.5 : 0.25
-            regionSlots[s].frameBytesEWMA = regionSlots[s].frameBytesEWMA == 0
-                ? frameSize : regionSlots[s].frameBytesEWMA * (1 - alpha) + frameSize * alpha
+            // Require two consecutive large inter frames before fast-attacking upward (`0.5`),
+            // clamping isolated 1-frame disocclusion spikes to `1.35×` and tracking changed area
+            // so a single window open/close does not inflate `pendingVideoBytes` and throttle
+            // subsequent window-drag or partial-UI frames via `vpace`.
+            let prevEWMA = regionSlots[s].frameBytesEWMA
+            let prevSample = regionSlots[s].lastInterFrameBytes
+            regionSlots[s].lastInterFrameBytes = frameSize
+            if prevEWMA == 0 {
+                if let capBps = effectiveBitrateCap(for: s), capBps > 0 {
+                    let twoFrameShares = Double(capBps) / (8.0 * 15.0)
+                    regionSlots[s].frameBytesEWMA = min(frameSize, max(twoFrameShares, frameSize * 0.35))
+                } else {
+                    regionSlots[s].frameBytesEWMA = frameSize
+                }
+                regionSlots[s].frameChangedFracEWMA = max(0.05, deliveredChangedFrac)
+            } else {
+                let sustainedSpike = frameSize > prevEWMA && prevSample > prevEWMA * 1.35
+                let dampedSample = (frameSize > prevEWMA && !sustainedSpike)
+                    ? min(frameSize, prevEWMA * 1.35)
+                    : frameSize
+                let alpha = dampedSample > prevEWMA ? (sustainedSpike ? 0.5 : 0.25) : 0.35
+                regionSlots[s].frameBytesEWMA = prevEWMA * (1 - alpha) + dampedSample * alpha
+                let fracAlpha = deliveredChangedFrac >= regionSlots[s].frameChangedFracEWMA ? 0.25 : 0.35
+                regionSlots[s].frameChangedFracEWMA = max(
+                    0.05,
+                    regionSlots[s].frameChangedFracEWMA * (1 - fracAlpha) + deliveredChangedFrac * fracAlpha
+                )
+            }
         }
         noteUpdateSent(nowUS: clock?() ?? lastEncodeNowUS)
         if sync { stats.videoSyncBytesSent += data.count }

@@ -8,11 +8,13 @@
 //! Automatically skips GPU execution on Intel Macs, Simulator without Apple7+, and CI hosted-runner
 //! paravirtual GPUs (`has_capable_gpu()` checks `MTLGPUFamilyApple7` and excludes paravirtual devices).
 
+use core::cell::Cell;
 use core::ffi::{CStr, c_char, c_void};
 use core::marker::PhantomData;
 use core::mem;
 use core::ptr;
 use std::ffi::CString;
+use std::sync::OnceLock;
 
 pub type Id = *mut c_void;
 pub type Sel = *const c_void;
@@ -82,7 +84,6 @@ unsafe extern "C" {
 type CreateDefaultDeviceFn = unsafe extern "C" fn() -> Id;
 
 fn resolve_create_default_device() -> Option<CreateDefaultDeviceFn> {
-    use std::sync::OnceLock;
     static FN: OnceLock<Option<CreateDefaultDeviceFn>> = OnceLock::new();
     *FN.get_or_init(|| unsafe {
         let sym_name = c"MTLCreateSystemDefaultDevice".as_ptr();
@@ -146,6 +147,78 @@ macro_rules! cached_sel {
             s
         }
     }};
+}
+
+macro_rules! cached_cls {
+    ($cstr:literal) => {{
+        use std::sync::atomic::{AtomicPtr, Ordering};
+        static CACHE: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+        let p = CACHE.load(Ordering::Relaxed);
+        if !p.is_null() {
+            p
+        } else {
+            let c: Id = cls($cstr);
+            CACHE.store(c, Ordering::Relaxed);
+            c
+        }
+    }};
+}
+
+/// Pre-resolved Objective-C selectors for per-frame command-buffer and encoder dispatch (`INV-7`).
+struct HotMetalSels {
+    release: Sel,
+    cmd_buf_unretained: Sel,
+    compute_enc: Sel,
+    compute_enc_type: Sel,
+    blit_enc: Sel,
+    commit: Sel,
+    wait_completed: Sel,
+    error: Sel,
+    gpu_start_time: Sel,
+    gpu_end_time: Sel,
+    set_pso: Sel,
+    set_buffer: Sel,
+    set_bytes: Sel,
+    dispatch_tgs: Sel,
+    dispatch_tgs_indirect: Sel,
+    dispatch_threads: Sel,
+    mem_barrier_resources: Sel,
+    fill_buffer: Sel,
+    copy_buffer: Sel,
+    end_encoding: Sel,
+}
+
+// SAFETY: Objective-C `SEL` pointers are process-global immutable interned C-string atoms.
+unsafe impl Send for HotMetalSels {}
+unsafe impl Sync for HotMetalSels {}
+
+#[inline]
+fn hot_sels() -> &'static HotMetalSels {
+    static SELS: OnceLock<HotMetalSels> = OnceLock::new();
+    SELS.get_or_init(|| HotMetalSels {
+        release: sel(c"release"),
+        cmd_buf_unretained: sel(c"commandBufferWithUnretainedReferences"),
+        compute_enc: sel(c"computeCommandEncoder"),
+        compute_enc_type: sel(c"computeCommandEncoderWithDispatchType:"),
+        blit_enc: sel(c"blitCommandEncoder"),
+        commit: sel(c"commit"),
+        wait_completed: sel(c"waitUntilCompleted"),
+        error: sel(c"error"),
+        gpu_start_time: sel(c"GPUStartTime"),
+        gpu_end_time: sel(c"GPUEndTime"),
+        set_pso: sel(c"setComputePipelineState:"),
+        set_buffer: sel(c"setBuffer:offset:atIndex:"),
+        set_bytes: sel(c"setBytes:length:atIndex:"),
+        dispatch_tgs: sel(c"dispatchThreadgroups:threadsPerThreadgroup:"),
+        dispatch_tgs_indirect: sel(
+            c"dispatchThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerThreadgroup:",
+        ),
+        dispatch_threads: sel(c"dispatchThreads:threadsPerThreadgroup:"),
+        mem_barrier_resources: sel(c"memoryBarrierWithResources:count:"),
+        fill_buffer: sel(c"fillBuffer:range:value:"),
+        copy_buffer: sel(c"copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:"),
+        end_encoding: sel(c"endEncoding"),
+    })
 }
 
 #[inline]
@@ -284,8 +357,8 @@ unsafe fn ns_string(s: &str) -> Id {
     let cstr = CString::new(s).expect("string contains NUL");
     unsafe {
         msg1_cstr_id(
-            cls(c"NSString"),
-            sel(c"stringWithUTF8String:"),
+            cached_cls!(c"NSString"),
+            cached_sel!(c"stringWithUTF8String:"),
             cstr.as_ptr(),
         )
     }
@@ -298,7 +371,7 @@ unsafe fn ns_string_to_rust(ns: Id) -> String {
     }
     let f: unsafe extern "C" fn(Id, Sel) -> *const c_char =
         unsafe { mem::transmute(objc_msgSend as *const ()) };
-    let cptr = unsafe { f(ns, sel(c"UTF8String")) };
+    let cptr = unsafe { f(ns, cached_sel!(c"UTF8String")) };
     if cptr.is_null() {
         String::new()
     } else {
@@ -309,7 +382,7 @@ unsafe fn ns_string_to_rust(ns: Id) -> String {
 #[inline]
 unsafe fn objc_release(obj: Id) {
     if !obj.is_null() {
-        unsafe { msg0_void(obj, sel(c"release")) };
+        unsafe { msg0_void(obj, hot_sels().release) };
     }
 }
 
@@ -318,7 +391,7 @@ unsafe fn error_message(err: Id) -> String {
     if err.is_null() {
         return "unknown Metal error".to_string();
     }
-    let desc = unsafe { msg0_id(err, sel(c"localizedDescription")) };
+    let desc = unsafe { msg0_id(err, cached_sel!(c"localizedDescription")) };
     unsafe { ns_string_to_rust(desc) }
 }
 
@@ -541,7 +614,7 @@ impl MetalContext {
     pub fn make_pipeline(&self, lib: &MetalLibrary, name: &str) -> Result<MetalPipeline, String> {
         let _pool = AutoreleasePool::new();
         let fn_ns = unsafe { ns_string(name) };
-        let func = unsafe { msg1_id_id(lib.raw, sel(c"newFunctionWithName:"), fn_ns) };
+        let func = unsafe { msg1_id_id(lib.raw, cached_sel!(c"newFunctionWithName:"), fn_ns) };
         if func.is_null() {
             return Err(format!("missing Metal kernel function '{name}'"));
         }
@@ -549,7 +622,7 @@ impl MetalContext {
         let pso = unsafe {
             msg2_id_err_id(
                 self.device,
-                sel(c"newComputePipelineStateWithFunction:error:"),
+                cached_sel!(c"newComputePipelineStateWithFunction:error:"),
                 func,
                 &mut err,
             )
@@ -560,8 +633,8 @@ impl MetalContext {
                 error_message(err)
             }));
         }
-        let max_threads = unsafe { msg0_usize(pso, sel(c"maxTotalThreadsPerThreadgroup")) };
-        let simd_width = unsafe { msg0_usize(pso, sel(c"threadExecutionWidth")) };
+        let max_threads = unsafe { msg0_usize(pso, cached_sel!(c"maxTotalThreadsPerThreadgroup")) };
+        let simd_width = unsafe { msg0_usize(pso, cached_sel!(c"threadExecutionWidth")) };
         Ok(MetalPipeline {
             raw: pso,
             max_threads,
@@ -666,7 +739,7 @@ impl MetalContext {
         let raw = unsafe {
             msg2_usize_usize_id(
                 self.device,
-                sel(c"newBufferWithLength:options:"),
+                cached_sel!(c"newBufferWithLength:options:"),
                 actual,
                 MTL_RESOURCE_STORAGE_MODE_SHARED,
             )
@@ -674,7 +747,7 @@ impl MetalContext {
         if raw.is_null() {
             return Err(format!("failed to allocate MetalBuffer ({actual} bytes)"));
         }
-        let ptr = unsafe { msg0_ptr(raw, sel(c"contents")) } as *mut u8;
+        let ptr = unsafe { msg0_ptr(raw, cached_sel!(c"contents")) } as *mut u8;
         if ptr.is_null() {
             unsafe { objc_release(raw) };
             return Err("MetalBuffer.contents returned null".to_string());
@@ -709,7 +782,7 @@ impl MetalContext {
         let raw = unsafe {
             f(
                 self.device,
-                sel(c"newBufferWithBytesNoCopy:length:options:deallocator:"),
+                cached_sel!(c"newBufferWithBytesNoCopy:length:options:deallocator:"),
                 bytes.as_ptr() as *mut c_void,
                 bytes.len(),
                 MTL_RESOURCE_STORAGE_MODE_SHARED,
@@ -745,12 +818,8 @@ impl MetalContext {
         &self,
         _pool: &'a AutoreleasePool,
     ) -> Result<MetalCommandBuffer<'a>, String> {
-        let raw = unsafe {
-            msg0_id(
-                self.queue,
-                cached_sel!(c"commandBufferWithUnretainedReferences"),
-            )
-        };
+        let sels = hot_sels();
+        let raw = unsafe { msg0_id(self.queue, sels.cmd_buf_unretained) };
         if raw.is_null() {
             return Err(
                 "MTLCommandQueue.commandBufferWithUnretainedReferences returned null".to_string(),
@@ -758,6 +827,7 @@ impl MetalContext {
         }
         Ok(MetalCommandBuffer {
             raw,
+            sels,
             _pool: PhantomData,
         })
     }
@@ -877,29 +947,29 @@ impl Drop for MetalBuffer {
     }
 }
 
+const MAX_TRACKED_BUFFER_SLOTS: usize = 24;
+
 /// Autoreleased `MTLCommandBuffer` scoped to an `AutoreleasePool`.
 pub struct MetalCommandBuffer<'a> {
     raw: Id,
+    sels: &'static HotMetalSels,
     _pool: PhantomData<&'a AutoreleasePool>,
 }
 
 impl<'a> MetalCommandBuffer<'a> {
     pub fn compute_encoder(&self) -> Result<MetalComputeEncoder<'a>, String> {
-        let raw = unsafe { msg0_id(self.raw, cached_sel!(c"computeCommandEncoder")) };
+        let raw = unsafe { msg0_id(self.raw, self.sels.compute_enc) };
         if raw.is_null() {
             return Err("commandBuffer.computeCommandEncoder returned null".to_string());
         }
-        Ok(MetalComputeEncoder {
-            raw,
-            _pool: PhantomData,
-        })
+        Ok(MetalComputeEncoder::new(raw, self.sels))
     }
 
     pub fn compute_encoder_concurrent(&self) -> Result<MetalComputeEncoder<'a>, String> {
         let raw = unsafe {
             msg1_usize_id(
                 self.raw,
-                cached_sel!(c"computeCommandEncoderWithDispatchType:"),
+                self.sels.compute_enc_type,
                 MTL_DISPATCH_TYPE_CONCURRENT,
             )
         };
@@ -908,19 +978,17 @@ impl<'a> MetalCommandBuffer<'a> {
                 "commandBuffer.computeCommandEncoderWithDispatchType: returned null".to_string(),
             );
         }
-        Ok(MetalComputeEncoder {
-            raw,
-            _pool: PhantomData,
-        })
+        Ok(MetalComputeEncoder::new(raw, self.sels))
     }
 
     pub fn blit_encoder(&self) -> Result<MetalBlitEncoder<'a>, String> {
-        let raw = unsafe { msg0_id(self.raw, cached_sel!(c"blitCommandEncoder")) };
+        let raw = unsafe { msg0_id(self.raw, self.sels.blit_enc) };
         if raw.is_null() {
             return Err("commandBuffer.blitCommandEncoder returned null".to_string());
         }
         Ok(MetalBlitEncoder {
             raw,
+            sels: self.sels,
             _pool: PhantomData,
         })
     }
@@ -928,14 +996,14 @@ impl<'a> MetalCommandBuffer<'a> {
     /// Commit and synchronously wait for completion, returning hardware GPU execution time in seconds.
     pub fn commit_and_wait(&self) -> Result<f64, String> {
         unsafe {
-            msg0_void(self.raw, cached_sel!(c"commit"));
-            msg0_void(self.raw, cached_sel!(c"waitUntilCompleted"));
-            let err = msg0_id(self.raw, cached_sel!(c"error"));
+            msg0_void(self.raw, self.sels.commit);
+            msg0_void(self.raw, self.sels.wait_completed);
+            let err = msg0_id(self.raw, self.sels.error);
             if !err.is_null() {
                 return Err(error_message(err));
             }
-            let t0 = msg0_f64(self.raw, cached_sel!(c"GPUStartTime"));
-            let t1 = msg0_f64(self.raw, cached_sel!(c"GPUEndTime"));
+            let t0 = msg0_f64(self.raw, self.sels.gpu_start_time);
+            let t1 = msg0_f64(self.raw, self.sels.gpu_end_time);
             Ok((t1 - t0).max(0.0))
         }
     }
@@ -943,38 +1011,58 @@ impl<'a> MetalCommandBuffer<'a> {
 
 pub struct MetalComputeEncoder<'a> {
     raw: Id,
+    sels: &'static HotMetalSels,
+    bound_pso: Cell<Id>,
+    bound_bufs: [Cell<(Id, usize)>; MAX_TRACKED_BUFFER_SLOTS],
     _pool: PhantomData<&'a AutoreleasePool>,
 }
 
 impl<'a> MetalComputeEncoder<'a> {
     #[inline]
+    fn new(raw: Id, sels: &'static HotMetalSels) -> Self {
+        Self {
+            raw,
+            sels,
+            bound_pso: Cell::new(ptr::null_mut()),
+            bound_bufs: [const { Cell::new((ptr::null_mut(), 0)) }; MAX_TRACKED_BUFFER_SLOTS],
+            _pool: PhantomData,
+        }
+    }
+
+    #[inline]
     pub fn set_pipeline(&self, pso: &MetalPipeline) {
-        unsafe { msg1_id_void(self.raw, cached_sel!(c"setComputePipelineState:"), pso.raw) };
+        if self.bound_pso.get() == pso.raw {
+            return;
+        }
+        self.bound_pso.set(pso.raw);
+        unsafe { msg1_id_void(self.raw, self.sels.set_pso, pso.raw) };
     }
 
     #[inline]
     pub fn set_buffer(&self, index: usize, buf: &MetalBuffer, offset: usize) {
+        if index < MAX_TRACKED_BUFFER_SLOTS {
+            let entry = (buf.raw, offset);
+            if self.bound_bufs[index].get() == entry {
+                return;
+            }
+            self.bound_bufs[index].set(entry);
+        }
         let f: unsafe extern "C" fn(Id, Sel, Id, usize, usize) =
             unsafe { mem::transmute(objc_msgSend as *const ()) };
-        unsafe {
-            f(
-                self.raw,
-                cached_sel!(c"setBuffer:offset:atIndex:"),
-                buf.raw,
-                offset,
-                index,
-            )
-        };
+        unsafe { f(self.raw, self.sels.set_buffer, buf.raw, offset, index) };
     }
 
     #[inline]
     pub fn set_bytes<T: Copy>(&self, index: usize, value: &T) {
+        if index < MAX_TRACKED_BUFFER_SLOTS {
+            self.bound_bufs[index].set((ptr::null_mut(), 0));
+        }
         let f: unsafe extern "C" fn(Id, Sel, *const c_void, usize, usize) =
             unsafe { mem::transmute(objc_msgSend as *const ()) };
         unsafe {
             f(
                 self.raw,
-                cached_sel!(c"setBytes:length:atIndex:"),
+                self.sels.set_bytes,
                 (value as *const T).cast::<c_void>(),
                 mem::size_of::<T>(),
                 index,
@@ -986,14 +1074,7 @@ impl<'a> MetalComputeEncoder<'a> {
     pub fn dispatch_threadgroups(&self, grid: MTLSize, tpg: MTLSize) {
         let f: unsafe extern "C" fn(Id, Sel, MTLSize, MTLSize) =
             unsafe { mem::transmute(objc_msgSend as *const ()) };
-        unsafe {
-            f(
-                self.raw,
-                cached_sel!(c"dispatchThreadgroups:threadsPerThreadgroup:"),
-                grid,
-                tpg,
-            )
-        };
+        unsafe { f(self.raw, self.sels.dispatch_tgs, grid, tpg) };
     }
 
     #[inline]
@@ -1008,9 +1089,7 @@ impl<'a> MetalComputeEncoder<'a> {
         unsafe {
             f(
                 self.raw,
-                cached_sel!(
-                    c"dispatchThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerThreadgroup:"
-                ),
+                self.sels.dispatch_tgs_indirect,
                 indirect_buf.raw,
                 indirect_offset,
                 tpg,
@@ -1022,14 +1101,7 @@ impl<'a> MetalComputeEncoder<'a> {
     pub fn dispatch_threads(&self, grid: MTLSize, tpg: MTLSize) {
         let f: unsafe extern "C" fn(Id, Sel, MTLSize, MTLSize) =
             unsafe { mem::transmute(objc_msgSend as *const ()) };
-        unsafe {
-            f(
-                self.raw,
-                cached_sel!(c"dispatchThreads:threadsPerThreadgroup:"),
-                grid,
-                tpg,
-            )
-        };
+        unsafe { f(self.raw, self.sels.dispatch_threads, grid, tpg) };
     }
 
     #[inline]
@@ -1047,7 +1119,7 @@ impl<'a> MetalComputeEncoder<'a> {
         unsafe {
             f(
                 self.raw,
-                cached_sel!(c"memoryBarrierWithResources:count:"),
+                self.sels.mem_barrier_resources,
                 ids.as_ptr(),
                 buffers.len(),
             )
@@ -1056,12 +1128,13 @@ impl<'a> MetalComputeEncoder<'a> {
 
     #[inline]
     pub fn end(self) {
-        unsafe { msg0_void(self.raw, cached_sel!(c"endEncoding")) };
+        unsafe { msg0_void(self.raw, self.sels.end_encoding) };
     }
 }
 
 pub struct MetalBlitEncoder<'a> {
     raw: Id,
+    sels: &'static HotMetalSels,
     _pool: PhantomData<&'a AutoreleasePool>,
 }
 
@@ -1076,7 +1149,7 @@ impl<'a> MetalBlitEncoder<'a> {
         unsafe {
             f(
                 self.raw,
-                sel(c"fillBuffer:range:value:"),
+                self.sels.fill_buffer,
                 buf.raw,
                 NSRange { location, length },
                 value,
@@ -1101,7 +1174,7 @@ impl<'a> MetalBlitEncoder<'a> {
         unsafe {
             f(
                 self.raw,
-                sel(c"copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:"),
+                self.sels.copy_buffer,
                 src.raw,
                 src_offset,
                 dst.raw,
@@ -1113,7 +1186,7 @@ impl<'a> MetalBlitEncoder<'a> {
 
     #[inline]
     pub fn end(self) {
-        unsafe { msg0_void(self.raw, sel(c"endEncoding")) };
+        unsafe { msg0_void(self.raw, self.sels.end_encoding) };
     }
 }
 

@@ -19,6 +19,59 @@ pub const PROB_SCALE: u32 = 1 << PROB_BITS; // 4096
 pub(crate) const PROB_MASK: u32 = PROB_SCALE - 1;
 pub(crate) const RANS_L: u32 = 1 << 16;
 
+const PROB_LUT_LEN: usize = (PROB_SCALE as usize) + 1;
+
+/// Compile-time ceiling reciprocals `ceil(2^63 / f)` for `1 <= f <= PROB_SCALE`, eliminating all
+/// runtime 128-bit software divisions (`__udivti3`) during per-frame rANS table setup.
+static RCP_LUT: [u64; PROB_LUT_LEN] = {
+    let mut lut = [0u64; PROB_LUT_LEN];
+    let num: u128 = 1u128 << 63;
+    let mut f = 1usize;
+    while f <= PROB_SCALE as usize {
+        lut[f] = num.div_ceil(f as u128) as u64;
+        f += 1;
+    }
+    lut
+};
+
+/// Process-wide IEEE-754 bit-exact logarithm tables for `1 <= f <= PROB_SCALE`, computed once
+/// using the exact same runtime `f64::log2` / `f64::ln` calls so per-frame frequency normalization,
+/// table cost evaluation, and R-D LUT construction avoid thousands of `libm` calls (`INV-7`).
+struct RansMathLuts {
+    bits_f64: [f64; PROB_LUT_LEN],
+    bits_f32: [f32; PROB_LUT_LEN],
+    ln_inc: [f64; PROB_LUT_LEN],
+    ln_dec: [f64; PROB_LUT_LEN],
+}
+
+#[inline]
+fn math_luts() -> &'static RansMathLuts {
+    use std::sync::OnceLock;
+    static LUTS: OnceLock<RansMathLuts> = OnceLock::new();
+    LUTS.get_or_init(|| {
+        let mut bits_f64 = [24.0_f64; PROB_LUT_LEN];
+        let mut bits_f32 = [24.0_f32; PROB_LUT_LEN];
+        let mut ln_inc = [0.0_f64; PROB_LUT_LEN];
+        let mut ln_dec = [0.0_f64; PROB_LUT_LEN];
+        for f_idx in 1..PROB_LUT_LEN {
+            let f = f_idx as f64;
+            let b = PROB_BITS as f64 - f.log2();
+            bits_f64[f_idx] = b;
+            bits_f32[f_idx] = b as f32;
+            ln_inc[f_idx] = ((f + 1.0) / f).ln();
+            if f_idx > 1 {
+                ln_dec[f_idx] = (f / (f - 1.0)).ln();
+            }
+        }
+        RansMathLuts {
+            bits_f64,
+            bits_f32,
+            ln_inc,
+            ln_dec,
+        }
+    })
+}
+
 /// A normalized static frequency table for one context (`sum(freqs) == 4096`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SymbolTable {
@@ -74,13 +127,14 @@ fn normalize_counts_to_freqs(counts: &[u64], freqs: &mut [u16]) {
     }
 
     // Adjust sum to exactly PROB_SCALE greedily by largest relative gain/smallest relative loss.
+    let luts = math_luts();
     while sum < PROB_SCALE {
         let mut best = nz[0];
         let mut best_score = -1.0_f64;
         for &i in nz {
-            let f = freqs[i] as f64;
+            let fi = freqs[i] as usize;
             // Gain of increasing f -> f+1 is counts[i] * log((f+1)/f).
-            let score = counts[i] as f64 * ((f + 1.0) / f).ln();
+            let score = counts[i] as f64 * luts.ln_inc[fi];
             if score > best_score {
                 best_score = score;
                 best = i;
@@ -93,11 +147,11 @@ fn normalize_counts_to_freqs(counts: &[u64], freqs: &mut [u16]) {
         let mut best = nz[0];
         let mut best_loss = f64::INFINITY;
         for &i in nz {
-            if freqs[i] <= 1 {
+            let fi = freqs[i] as usize;
+            if fi <= 1 {
                 continue;
             }
-            let f = freqs[i] as f64;
-            let loss = counts[i] as f64 * (f / (f - 1.0)).ln();
+            let loss = counts[i] as f64 * luts.ln_dec[fi];
             if loss < best_loss {
                 best_loss = loss;
                 best = i;
@@ -123,14 +177,15 @@ fn freqs_covers(freqs: &[u16], counts: &[u64]) -> bool {
 
 #[inline]
 fn freqs_payload_bits(freqs: &[u16], counts: &[u64]) -> f64 {
+    let bits_lut = &math_luts().bits_f64;
     let mut bits = 0.0;
     for (i, &c) in counts.iter().enumerate() {
         if c > 0 {
-            let f = freqs[i];
+            let f = freqs[i] as usize;
             if f == 0 {
                 return f64::INFINITY;
             }
-            bits += c as f64 * (PROB_BITS as f64 - (f as f64).log2());
+            bits += c as f64 * bits_lut[f];
         }
     }
     bits
@@ -1714,11 +1769,12 @@ impl FastRansEncoder {
 
     /// Compute the Laplace-smoothed R-D model for the upcoming frame and write
     /// `(ctx_offsets, sym_bits)` directly into caller-provided persistent buffers
-    /// (zero heap alloc, skipped when priors did not change).
-    pub fn fill_rd_cost_lut(&mut self, ctx_offsets: &mut [u16], sym_bits: &mut [f32]) {
+    /// (zero heap alloc, skipped when priors did not change). Returns `true` when updated.
+    pub fn fill_rd_cost_lut(&mut self, ctx_offsets: &mut [u16], sym_bits: &mut [f32]) -> bool {
         if !self.rd_lut_dirty {
-            return;
+            return false;
         }
+        let bits_lut = &math_luts().bits_f32;
         let mut counts = [0u64; 64];
         let mut freqs = [0u16; 64];
         for (c, &n) in self.alphabet_sizes.iter().enumerate() {
@@ -1740,15 +1796,12 @@ impl FastRansEncoder {
             }
             normalize_counts_to_freqs(&counts[..n], &mut freqs[..n]);
             for i in 0..n {
-                let f = freqs[i];
-                sym_bits[off + i] = if f == 0 {
-                    24.0
-                } else {
-                    (PROB_BITS as f64 - (f as f64).log2()) as f32
-                };
+                let f = freqs[i] as usize;
+                sym_bits[off + i] = bits_lut[f];
             }
         }
         self.rd_lut_dirty = false;
+        true
     }
 
     fn build_active_tables_and_header(&mut self, out: &mut Vec<u8>) -> bool {
@@ -1798,7 +1851,7 @@ impl FastRansEncoder {
                     any_singleton = true;
                 }
                 let rcp = if hist[i] > 0 && f32 > 0 {
-                    (1u128 << 63).div_ceil(f32 as u128) as u64
+                    RCP_LUT[f32 as usize]
                 } else {
                     0
                 };

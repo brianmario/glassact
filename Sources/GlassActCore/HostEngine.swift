@@ -475,8 +475,11 @@ public final class HostEngine: @unchecked Sendable {
         var lastPixelsCaptureUS: UInt64 = 0
         var submitSync = [Bool](repeating: false, count: HostEngine.videoPendingFramesCap)
         var submitIsLosslessSettle = [Bool](repeating: false, count: HostEngine.videoPendingFramesCap)
+        var submitChangedFraction = [Double](repeating: 1.0, count: HostEngine.videoPendingFramesCap)
         var submitHead = 0
         var frameBytesEWMA = 0.0
+        var lastInterFrameBytes = 0.0
+        var frameChangedFracEWMA = 1.0
         var syncBytesEWMA = 0.0
         var lastFrameEstimateCodec: UInt8 = 0
         var emptyDeliveries = 0
@@ -511,10 +514,23 @@ public final class HostEngine: @unchecked Sendable {
 
         var pendingVideoBytes: Int {
             guard framesPending > 0 else { return 0 }
-            let syncs = min(pendingSyncs, framesPending)
-            let inters = framesPending - syncs
             let syncEst = syncBytesEWMA > 0 ? syncBytesEWMA : frameBytesEWMA
-            return Int(Double(syncs) * syncEst + Double(inters) * frameBytesEWMA)
+            let refFrac = max(0.05, frameChangedFracEWMA)
+            var total = 0.0
+            let count = min(framesPending, HostEngine.videoPendingFramesCap)
+            for i in 0..<count {
+                let idx = (submitHead + i) % HostEngine.videoPendingFramesCap
+                if submitSync[idx] {
+                    total += syncEst
+                } else if submitIsLosslessSettle[idx] {
+                    let budget = max(1, lastLosslessSettleSB32Budget)
+                    total += Double(budget * max(96, estimatedLosslessBytesPerSB32))
+                } else {
+                    let scale = min(1.0, max(0.20, submitChangedFraction[idx] / refFrac))
+                    total += frameBytesEWMA * scale
+                }
+            }
+            return Int(total)
         }
     }
 

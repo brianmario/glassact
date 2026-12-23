@@ -555,6 +555,7 @@ inline void tg_forward_tx_t(
                 s[i] = lo + hi;
                 d[i] = lo - hi;
             }
+            #pragma clang loop unroll(disable)
             for (uint k = kh; k < kh + K_CHUNK; k += 2u) {
                 int ae = 0, ao = 0;
                 for (uint i = 0u; i < 8u; ++i) {
@@ -577,6 +578,7 @@ inline void tg_forward_tx_t(
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
             if (mx < 16000) {
+                #pragma clang loop unroll(disable)
                 for (uint k = kh; k < kh + K_CHUNK; k += 2u) {
                     int ae = 0, ao = 0;
                     for (uint i = 0u; i < 8u; ++i) {
@@ -587,6 +589,7 @@ inline void tg_forward_tx_t(
                     coeffs[(k + 1u) * 16u + c] = round_shift_i32(ao, GSC_FIX_BITS);
                 }
             } else {
+                #pragma clang loop unroll(disable)
                 for (uint k = kh; k < kh + K_CHUNK; k += 2u) {
                     long ae = 0L, ao = 0L;
                     for (uint i = 0u; i < 8u; ++i) {
@@ -615,6 +618,7 @@ inline void tg_forward_tx_t(
                 s[i] = lo + hi;
                 d[i] = lo - hi;
             }
+            #pragma clang loop unroll(disable)
             for (uint k = kh; k < kh + K_CHUNK; k += 2u) {
                 int ae = 0, ao = 0;
                 for (uint i = 0u; i < 16u; ++i) {
@@ -636,6 +640,7 @@ inline void tg_forward_tx_t(
             }
             if (TG > 32u) threadgroup_barrier(mem_flags::mem_threadgroup);
             if (mx < 15500) {
+                #pragma clang loop unroll(disable)
                 for (uint k = kh; k < kh + K_CHUNK; k += 2u) {
                     int ae = 0, ao = 0;
                     for (uint i = 0u; i < 16u; ++i) {
@@ -646,6 +651,7 @@ inline void tg_forward_tx_t(
                     coeffs[(k + 1u) * 32u + c] = round_shift_i32(ao, GSC_FIX_BITS);
                 }
             } else {
+                #pragma clang loop unroll(disable)
                 for (uint k = kh; k < kh + K_CHUNK; k += 2u) {
                     long ae = 0L, ao = 0L;
                     for (uint i = 0u; i < 16u; ++i) {
@@ -705,6 +711,7 @@ inline void tg_forward_tx_t(
                 s[i] = lo + hi;
                 d[i] = lo - hi;
             }
+            #pragma clang loop unroll(disable)
             for (uint k = kh; k < kh + K_CHUNK; k += 2u) {
                 int ae = 0, ao = 0;
                 for (uint i = 0u; i < 8u; ++i) {
@@ -728,6 +735,7 @@ inline void tg_forward_tx_t(
                 s[i] = lo + hi;
                 d[i] = lo - hi;
             }
+            #pragma clang loop unroll(disable)
             for (uint k = kh; k < kh + K_CHUNK; k += 2u) {
                 int ae = 0, ao = 0;
                 for (uint i = 0u; i < 16u; ++i) {
@@ -746,6 +754,7 @@ inline void tg_forward_tx_t(
                 s[i] = lo + hi;
                 d[i] = lo - hi;
             }
+            #pragma clang loop unroll(disable)
             for (uint k = 0u; k < N; k += 2u) {
                 int ae = 0, ao = 0;
                 for (uint i = 0u; i < HALF_N; ++i) {
@@ -801,6 +810,7 @@ inline void tg_forward_tx_t(
             s[i] = lo + hi;
             d[i] = lo - hi;
         }
+        #pragma clang loop unroll(disable)
         for (uint k = kh; k < kh + K_CHUNK; k += 2u) {
             int ae = 0, ao = 0;
             for (uint i = 0u; i < 8u; ++i) {
@@ -823,6 +833,7 @@ inline void tg_forward_tx_t(
             s[i] = lo + hi;
             d[i] = lo - hi;
         }
+        #pragma clang loop unroll(disable)
         for (uint k = kh; k < kh + K_CHUNK; k += 2u) {
             int ae = 0, ao = 0;
             for (uint i = 0u; i < 16u; ++i) {
@@ -840,6 +851,7 @@ inline void tg_forward_tx_t(
             s[i] = lo + hi;
             d[i] = lo - hi;
         }
+        #pragma clang loop unroll(disable)
         for (uint k = 0u; k < N; k += 2u) {
             int ae = 0, ao = 0;
             for (uint i = 0u; i < HALF_N; ++i) {
@@ -1034,6 +1046,7 @@ inline void tg_inverse_tx_mt(
             } else {
                 uint k_lim = (uint(max_k) + 2u) & ~1u;
                 if (fit32) {
+                    #pragma clang loop unroll(disable)
                     for (uint i = ih; i < ih + I_CHUNK; ++i) {
                         int even = 0, odd = 0;
                         for (uint k = 0u; k < k_lim; k += 2u) {
@@ -1044,6 +1057,7 @@ inline void tg_inverse_tx_mt(
                         tmp[(15u - i) * 16u + c] = round_shift_i32(even - odd, GSC_FIX_BITS);
                     }
                 } else {
+                    #pragma clang loop unroll(disable)
                     for (uint i = ih; i < ih + I_CHUNK; ++i) {
                         long even = 0L, odd = 0L;
                         for (uint k = 0u; k < k_lim; k += 2u) {
@@ -1067,6 +1081,7 @@ inline void tg_inverse_tx_mt(
                 if (v <= -30000 || v >= 30000) rfit32 = false;
             }
             if (rfit32) {
+                #pragma clang loop unroll(disable)
                 for (uint i = ih; i < ih + I_CHUNK; ++i) {
                     int even = 0, odd = 0;
                     for (uint k = 0u; k < col_lim; k += 2u) {
@@ -1077,6 +1092,7 @@ inline void tg_inverse_tx_mt(
                     residual[row + (15u - i)] = short(clamp(round_shift_i32(even - odd, GSC_FIX_BITS + GSC_TX_SCALE_SHIFT), -512, 512));
                 }
             } else {
+                #pragma clang loop unroll(disable)
                 for (uint i = ih; i < ih + I_CHUNK; ++i) {
                     long even = 0L, odd = 0L;
                     for (uint k = 0u; k < col_lim; k += 2u) {
@@ -1117,6 +1133,7 @@ inline void tg_inverse_tx_mt(
             } else {
                 uint k_lim = (uint(max_k) + 2u) & ~1u;
                 if (fit32) {
+                    #pragma clang loop unroll(disable)
                     for (uint i = ih; i < ih + I_CHUNK; ++i) {
                         int even = 0, odd = 0;
                         for (uint k = 0u; k < k_lim; k += 2u) {
@@ -1127,6 +1144,7 @@ inline void tg_inverse_tx_mt(
                         tmp[(31u - i) * 32u + c] = round_shift_i32(even - odd, GSC_FIX_BITS);
                     }
                 } else {
+                    #pragma clang loop unroll(disable)
                     for (uint i = ih; i < ih + I_CHUNK; ++i) {
                         long even = 0L, odd = 0L;
                         for (uint k = 0u; k < k_lim; k += 2u) {
@@ -1149,6 +1167,7 @@ inline void tg_inverse_tx_mt(
                 if (v <= -30000 || v >= 30000) rfit32 = false;
             }
             if (rfit32) {
+                #pragma clang loop unroll(disable)
                 for (uint i = ih; i < ih + I_CHUNK; ++i) {
                     int even = 0, odd = 0;
                     for (uint k = 0u; k < col_lim; k += 2u) {
@@ -1159,6 +1178,7 @@ inline void tg_inverse_tx_mt(
                     residual[row + (31u - i)] = short(clamp(round_shift_i32(even - odd, GSC_FIX_BITS + GSC_TX_SCALE_SHIFT), -512, 512));
                 }
             } else {
+                #pragma clang loop unroll(disable)
                 for (uint i = ih; i < ih + I_CHUNK; ++i) {
                     long even = 0L, odd = 0L;
                     for (uint k = 0u; k < col_lim; k += 2u) {
@@ -1223,6 +1243,7 @@ inline void tg_inverse_tx_mt(
             } else {
                 uint k_lim = (uint(max_k) + 2u) & ~1u;
                 if (fit32) {
+                    #pragma clang loop unroll(disable)
                     for (uint i = ih; i < ih + I_CHUNK; ++i) {
                         int even = 0, odd = 0;
                         for (uint k = 0u; k < k_lim; k += 2u) {
@@ -1233,6 +1254,7 @@ inline void tg_inverse_tx_mt(
                         residual[row + (15u - i)] = short(clamp(round_shift_i32(even - odd, GSC_FIX_BITS + GSC_TX_SCALE_SHIFT), -512, 512));
                     }
                 } else {
+                    #pragma clang loop unroll(disable)
                     for (uint i = ih; i < ih + I_CHUNK; ++i) {
                         long even = 0L, odd = 0L;
                         for (uint k = 0u; k < k_lim; k += 2u) {
@@ -1270,6 +1292,7 @@ inline void tg_inverse_tx_mt(
             } else {
                 uint k_lim = (uint(max_k) + 2u) & ~1u;
                 if (fit32) {
+                    #pragma clang loop unroll(disable)
                     for (uint i = ih; i < ih + I_CHUNK; ++i) {
                         int even = 0, odd = 0;
                         for (uint k = 0u; k < k_lim; k += 2u) {
@@ -1280,6 +1303,7 @@ inline void tg_inverse_tx_mt(
                         residual[row + (31u - i)] = short(clamp(round_shift_i32(even - odd, GSC_FIX_BITS + GSC_TX_SCALE_SHIFT), -512, 512));
                     }
                 } else {
+                    #pragma clang loop unroll(disable)
                     for (uint i = ih; i < ih + I_CHUNK; ++i) {
                         long even = 0L, odd = 0L;
                         for (uint k = 0u; k < k_lim; k += 2u) {
@@ -1309,6 +1333,7 @@ inline void tg_inverse_tx_mt(
             } else {
                 uint k_lim = (uint(max_k) + 2u) & ~1u;
                 if (fit32) {
+                    #pragma clang loop unroll(disable)
                     for (uint i = 0u; i < HALF_N; ++i) {
                         int even = 0, odd = 0;
                         for (uint k = 0u; k < k_lim; k += 2u) {
@@ -1319,6 +1344,7 @@ inline void tg_inverse_tx_mt(
                         residual[row + (N - 1u - i)] = short(clamp(round_shift_i32(even - odd, GSC_FIX_BITS + GSC_TX_SCALE_SHIFT), -512, 512));
                     }
                 } else {
+                    #pragma clang loop unroll(disable)
                     for (uint i = 0u; i < HALF_N; ++i) {
                         long even = 0L, odd = 0L;
                         for (uint k = 0u; k < k_lim; k += 2u) {
@@ -1382,6 +1408,7 @@ inline void tg_inverse_tx_mt(
         } else {
             uint k_lim = (uint(max_k) + 2u) & ~1u;
             if (fit32) {
+                #pragma clang loop unroll(disable)
                 for (uint i = ih; i < ih + I_CHUNK; ++i) {
                     int even = 0, odd = 0;
                     for (uint k = 0u; k < k_lim; k += 2u) {
@@ -1392,6 +1419,7 @@ inline void tg_inverse_tx_mt(
                     residual[(15u - i) * 16u + c] = short(clamp(round_shift_i32(even - odd, GSC_FIX_BITS + GSC_TX_SCALE_SHIFT), -512, 512));
                 }
             } else {
+                #pragma clang loop unroll(disable)
                 for (uint i = ih; i < ih + I_CHUNK; ++i) {
                     long even = 0L, odd = 0L;
                     for (uint k = 0u; k < k_lim; k += 2u) {
@@ -1428,6 +1456,7 @@ inline void tg_inverse_tx_mt(
         } else {
             uint k_lim = (uint(max_k) + 2u) & ~1u;
             if (fit32) {
+                #pragma clang loop unroll(disable)
                 for (uint i = ih; i < ih + I_CHUNK; ++i) {
                     int even = 0, odd = 0;
                     for (uint k = 0u; k < k_lim; k += 2u) {
@@ -1438,6 +1467,7 @@ inline void tg_inverse_tx_mt(
                     residual[(31u - i) * 32u + c] = short(clamp(round_shift_i32(even - odd, GSC_FIX_BITS + GSC_TX_SCALE_SHIFT), -512, 512));
                 }
             } else {
+                #pragma clang loop unroll(disable)
                 for (uint i = ih; i < ih + I_CHUNK; ++i) {
                     long even = 0L, odd = 0L;
                     for (uint k = 0u; k < k_lim; k += 2u) {
@@ -1466,6 +1496,7 @@ inline void tg_inverse_tx_mt(
         } else {
             uint k_lim = (uint(max_k) + 2u) & ~1u;
             if (fit32) {
+                #pragma clang loop unroll(disable)
                 for (uint i = 0u; i < HALF_N; ++i) {
                     int even = 0, odd = 0;
                     for (uint k = 0u; k < k_lim; k += 2u) {
@@ -1476,6 +1507,7 @@ inline void tg_inverse_tx_mt(
                     residual[(N - 1u - i) * N + tid] = short(clamp(round_shift_i32(even - odd, GSC_FIX_BITS + GSC_TX_SCALE_SHIFT), -512, 512));
                 }
             } else {
+                #pragma clang loop unroll(disable)
                 for (uint i = 0u; i < HALF_N; ++i) {
                     long even = 0L, odd = 0L;
                     for (uint k = 0u; k < k_lim; k += 2u) {

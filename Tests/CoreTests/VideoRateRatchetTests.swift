@@ -1002,4 +1002,111 @@ import GlassActTestSupport
         #expect(!vetoHost.governor.slowStart,
                 "60 s LinkEstimate capacity < 6.25 MB/s must veto LAN slow-start re-arm after 25 s pause")
     }
+
+    /// A single 260 KB disocclusion spike (e.g. closing or uncovering a window at 2900×1578 over a
+    /// 15 Mbps link) followed by normal 20 KB partial window-drag frames must not inflate
+    /// `frameBytesEWMA` / `pendingVideoBytes` and throttle pipeline throughput via `vpace` skips.
+    @Test func singleDisocclusionSpikeDoesNotThrottleSubsequentDragViaPendingVideoBytes() {
+        final class SpikeThenDragAsyncEncoder: VideoRegionEncoder {
+            let codecID = MockVideoEncoder.mockCodecID
+            let maxPendingFrames = 3
+            let delayUS: UInt64 = 24_000
+            var nextInterBytes = 20_000
+            let syncBytes = 110_000
+            private var onFrame: (([UInt8], Bool, [UInt8]?) -> Void)?
+            private var queue: [(dueUS: UInt64, sync: Bool, bytes: Int)] = []
+            private var width = 0, height = 0
+            private var sentFirst = false
+            var interDeliveries = 0
+
+            func start(width: Int, height: Int, onFrame: @escaping ([UInt8], Bool, [UInt8]?) -> Void) -> Bool {
+                self.width = width; self.height = height
+                self.onFrame = onFrame
+                self.queue.removeAll()
+                self.sentFirst = false
+                return true
+            }
+
+            func encode(bgra: UnsafeRawBufferPointer, forceSync: Bool, timeUS: UInt64) {
+                let sync = forceSync || !sentFirst
+                sentFirst = true
+                let size = sync ? syncBytes : nextInterBytes
+                queue.append((dueUS: timeUS + delayUS, sync: sync, bytes: size))
+            }
+
+            func flush(upTo nowUS: UInt64) {
+                while let first = queue.first, first.dueUS <= nowUS {
+                    queue.removeFirst()
+                    if !first.sync { interDeliveries += 1 }
+                    let cfg = first.sync ? MockVideoEncoder.config(codecID: codecID, width: width, height: height) : nil
+                    onFrame?([UInt8](repeating: 0x42, count: first.bytes), first.sync, cfg)
+                }
+            }
+
+            func stop() {
+                queue.removeAll()
+                onFrame = nil
+            }
+        }
+
+        final class NullDecoder: VideoRegionDecoder {
+            func start(codec: UInt8, config: [UInt8], width: Int, height: Int) -> Bool { true }
+            func decode(_ data: [UInt8], sync: Bool, onPixels: (UnsafeRawBufferPointer, Int) -> Void) -> Bool { true }
+            func stop() {}
+        }
+
+        let encoder = SpikeThenDragAsyncEncoder()
+        var faults = FaultConfig()
+        faults.latencyMinUS = 8_000
+        faults.latencyMaxUS = 10_000
+        faults.seed = 9190
+        // 1024×640 (160 tiles) on a 15 Mbps link (`queueLimitBytes` ≈ 112.5 KB at 15 Mbps).
+        let h = Harness(width: 1024, height: 640, faults: faults, video: true,
+                        encoderFactory: { _ in encoder },
+                        decoderFactory: { NullDecoder() })
+        h.link.bottleneck = .init(bytesPerSecond: 15_000_000 / 8, bufferBytes: 300_000)
+
+        var rng = SplitMix64(seed: 9191)
+        let dragRect = DirtyRect(x: 0, y: 0, width: 384, height: 320) // 30 / 160 tiles (~19%)
+        let fullRect = DirtyRect(x: 0, y: 0, width: 1024, height: 640)
+
+        func stepFrame(rect: DirtyRect, interBytes: Int) {
+            encoder.nextInterBytes = interBytes
+            h.frame.fillRect(x: Int(rect.x), y: Int(rect.y), w: Int(rect.width), h: Int(rect.height), &rng)
+            h.encodeFrame(dirtyRects: [rect])
+            let target = h.now + 16_667
+            while h.now < target {
+                let next = min(h.now + 2_000, target)
+                h.run(untilUS: next)
+                encoder.flush(upTo: h.now)
+            }
+        }
+
+        // Establish measured link rate (> 250 ms backlogged window) + steady 20 KB drag EWMA.
+        for i in 0..<60 {
+            stepFrame(rect: i < 24 ? fullRect : dragRect, interBytes: i < 24 ? 55_000 : 20_000)
+        }
+        #expect(h.host.videoRate.rate > 0, "15 Mbps bottleneck must establish a measured video rate")
+
+        // Emit ONE 260 KB full-screen disocclusion spike, then 60 frames (1.0 s) of 20 KB 60 Hz window drag.
+        stepFrame(rect: fullRect, interBytes: 260_000)
+        // Drain the single 260 KB wire burst for 150 ms (~140 ms wire serialization at 15 Mbps), then drag for 1.0 s.
+        let drainTarget = h.now + 150_000
+        while h.now < drainTarget {
+            let next = min(h.now + 2_000, drainTarget)
+            h.run(untilUS: next)
+            encoder.flush(upTo: h.now)
+        }
+        let deliveriesBeforeDrag = encoder.interDeliveries
+        let paceSkipsBeforeDrag = h.host.stats.videoPacingSkips
+        for _ in 0..<60 {
+            stepFrame(rect: dragRect, interBytes: 20_000)
+        }
+        let dragFPS = Double(encoder.interDeliveries - deliveriesBeforeDrag)
+        let dragPaceSkips = h.host.stats.videoPacingSkips - paceSkipsBeforeDrag
+        #expect(dragFPS >= 50.0,
+                "post-disocclusion 20 KB drag on 15 Mbps link must sustain >= 50 fps (got \(dragFPS) fps, vpace=\(dragPaceSkips))")
+        #expect(dragPaceSkips <= 6,
+                "single 260 KB disocclusion spike must not cause sustained vpace skips (got \(dragPaceSkips))")
+    }
 }

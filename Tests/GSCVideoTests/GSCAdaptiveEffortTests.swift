@@ -1353,4 +1353,28 @@ struct GSCAdaptiveEffortMetalTests {
         #expect(encFresh.maxPendingFrames == 3)
         queue.sync { encFresh.stop() }
     }
+
+    @Test func overlappedGPUAndRansInterTimingKeepsFastGPUInTierZero444() {
+        // Under 2-slot GPU/rANS pipeline overlap, Stage 1 (`prepareSeconds = 24 ms` on `workerQueue`)
+        // and Stage 2 (`ransSeconds = 16 ms` on `ransQueue`) overlap to `24 ms/frame` (< 36 ms
+        // `tier1EnterMS`), whereas summing `24 + 16 = 40 ms` would falsely step M4 Pro up to Tier 1 `4:2:0`.
+        let overlappedMS = GSCRegionEncoder.overlappedInterWorkMilliseconds(
+            prepareSeconds: 0.024,
+            ransSeconds: 0.016
+        )
+        #expect(abs(overlappedMS - 24.0) < 1e-6)
+
+        var policy = GSCAdaptiveEffortPolicy(isBaseApple7: false, pixels: 5120 * 2880)
+        for step in 1...12 {
+            policy.observeInter(
+                milliseconds: overlappedMS,
+                codedShare: 0.85,
+                encodedAtTier: 0,
+                now: Double(step) * 0.025
+            )
+        }
+        #expect(policy.tier == 0, "24 ms GPU + 16 ms overlapped rANS must remain in Tier 0 full 4:4:4")
+        #expect(policy.maxPendingFrames == 3)
+        #expect(policy.rateFlags(isKey: false, hasChangedMap: true, changedShare: 0.85) == 0)
+    }
 }
