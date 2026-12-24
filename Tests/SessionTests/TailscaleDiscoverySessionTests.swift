@@ -4,6 +4,49 @@ import GlassActTransport
 import GlassActWire
 import Testing
 
+/// A clock the test advances by hand. Timers and fake probe replies run in order, on the thread
+/// that advances it, so a busy machine can't reorder them.
+private final class ManualClock: @unchecked Sendable {
+    private let lock = NSLock()
+    private var nowMS = 0
+    private var pending: [(dueMS: Int, order: Int, work: DispatchWorkItem)] = []
+    private var order = 0
+
+    var timer: HostDialPlan.TimerFn {
+        { seconds, work in self.add(ms: Int((seconds * 1000).rounded()), work) }
+    }
+
+    func after(ms: Int, _ body: @escaping @Sendable () -> Void) {
+        add(ms: ms, DispatchWorkItem(block: body))
+    }
+
+    private func add(ms: Int, _ work: DispatchWorkItem) {
+        lock.withLock {
+            pending.append((nowMS + ms, order, work))
+            order += 1
+        }
+    }
+
+    /// Runs everything due in the next `ms` milliseconds, then lets the main queue deliver any
+    /// completion that caused. A cancelled work item does nothing when performed.
+    @MainActor func advance(ms: Int) async {
+        let end = lock.withLock { nowMS + ms }
+        while let work = nextDue(by: end) { work.perform() }
+        lock.withLock { nowMS = end }
+        await withCheckedContinuation { done in DispatchQueue.main.async { done.resume() } }
+    }
+
+    private func nextDue(by end: Int) -> DispatchWorkItem? {
+        lock.withLock {
+            guard let i = pending.indices.min(by: {
+                (pending[$0].dueMS, pending[$0].order) < (pending[$1].dueMS, pending[$1].order)
+            }), pending[i].dueMS <= end else { return nil }
+            nowMS = pending[i].dueMS
+            return pending.remove(at: i).work
+        }
+    }
+}
+
 @Suite("Tailscale discovery, dial failover race & automatic Tailnet->LAN cutover")
 struct TailscaleDiscoverySessionTests {
     private static let fpStudio = String(repeating: "a", count: 64)
@@ -414,6 +457,7 @@ struct TailscaleDiscoverySessionTests {
             var cancelled: [String] = []
         }
         let log = RaceLog()
+        let clock = ManualClock()
         var outcome: HostDialPlan.SelectOutcome?
 
         HostDialPlan.selectBestCandidate(
@@ -424,7 +468,7 @@ struct TailscaleDiscoverySessionTests {
             cancellableProbe: { ep, pin, _, _, done in
                 log.lock.withLock { log.launched.append(ep.host) }
                 if ep.host == "192.168.1.9" {
-                    DispatchQueue.global().asyncAfter(deadline: .now() + 0.004) {
+                    clock.after(ms: 4) {
                         done(.init(
                             response: SignInResponse(.approved),
                             hostFingerprint: pin,
@@ -438,17 +482,16 @@ struct TailscaleDiscoverySessionTests {
                     log.lock.withLock { log.cancelled.append(ep.host) }
                 }
             },
+            schedule: clock.timer,
             completion: { outcome = $0 }
         )
 
-        for _ in 0..<40 where outcome == nil {
-            try? await Task.sleep(for: .milliseconds(5))
-        }
+        await clock.advance(ms: 4)
         #expect(outcome == .selected(cands[0]))
 
-        // Sleep past the 150 ms LAN head-start and stagger intervals to ensure cancelled timers
+        // Go past the 150 ms LAN head-start and stagger intervals to ensure cancelled timers
         // never launch secondary `.local`, secondary VLAN, or Tailscale probes after the win.
-        try? await Task.sleep(for: .milliseconds(180))
+        await clock.advance(ms: 1_000)
         let launched = log.lock.withLock { log.launched }
         #expect(launched == ["192.168.1.9"],
                 "fast primary LAN winner must launch only 1 probe instead of blasting all candidates (launched \(launched))")
@@ -471,6 +514,7 @@ struct TailscaleDiscoverySessionTests {
             var cancelled: [String] = []
         }
         let t1 = Tracker()
+        let clock1 = ManualClock()
         var outcome1: HostDialPlan.SelectOutcome?
 
         HostDialPlan.selectBestCandidate(
@@ -482,14 +526,14 @@ struct TailscaleDiscoverySessionTests {
                 t1.lock.withLock { t1.launched.append(ep.host) }
                 switch ep.host {
                 case "192.168.1.9":
-                    DispatchQueue.global().asyncAfter(deadline: .now() + 0.002) {
+                    clock1.after(ms: 2) {
                         done(.init(response: nil, hostFingerprint: nil, hostKeyMismatch: false, error: "unreachable"))
                     }
                 case "studio.local":
                     // Hang in flight (e.g. slow mDNS) until cancelled by winner.
                     break
                 case "192.168.1.44":
-                    DispatchQueue.global().asyncAfter(deadline: .now() + 0.005) {
+                    clock1.after(ms: 5) {
                         done(.init(
                             response: SignInResponse(.approved),
                             hostFingerprint: pin,
@@ -505,23 +549,29 @@ struct TailscaleDiscoverySessionTests {
                     t1.lock.withLock { t1.cancelled.append(ep.host) }
                 }
             },
+            schedule: clock1.timer,
             completion: { outcome1 = $0 }
         )
 
-        for _ in 0..<50 where outcome1 == nil {
-            try? await Task.sleep(for: .milliseconds(10))
-        }
+        await clock1.advance(ms: 2)
+        #expect(t1.lock.withLock { t1.launched } == ["192.168.1.9", "studio.local"],
+                "a failed LAN probe must start the next one at once")
+        // The next stagger is 35 ms after that, and its probe answers 5 ms later.
+        await clock1.advance(ms: 34)
+        #expect(t1.lock.withLock { t1.launched.count } == 2)
+        await clock1.advance(ms: 6)
         #expect(outcome1 == .selected(cands[2]))
+        await clock1.advance(ms: 1_000)
         let cancelled1 = t1.lock.withLock { t1.cancelled }
         let launched1 = t1.lock.withLock { t1.launched }
         #expect(cancelled1 == ["studio.local"],
                 "in-flight losing mDNS probe must be cancelled immediately on win (cancelled \(cancelled1))")
-        #expect(!launched1.contains("100.88.1.9"),
+        #expect(launched1 == ["192.168.1.9", "studio.local", "192.168.1.44"],
                 "Tailscale timer must be cancelled once LAN wins (launched \(launched1))")
 
         // Case 2: All LAN candidates fail immediately -> Tailscale advances right away without
         // waiting out a long `lanHeadStartSeconds` (0.60 s).
-        let started2 = ContinuousClock.now
+        let clock2 = ManualClock()
         var outcome2: HostDialPlan.SelectOutcome?
         HostDialPlan.selectBestCandidate(
             candidates: [cands[0], cands[2], cands[3]],
@@ -530,11 +580,11 @@ struct TailscaleDiscoverySessionTests {
             probeTimeoutSeconds: 1.0,
             cancellableProbe: { ep, pin, _, _, done in
                 if !ep.isTailscale {
-                    DispatchQueue.global().asyncAfter(deadline: .now() + 0.002) {
+                    clock2.after(ms: 2) {
                         done(.init(response: nil, hostFingerprint: nil, hostKeyMismatch: false, error: "enetunreach"))
                     }
                 } else {
-                    DispatchQueue.global().asyncAfter(deadline: .now() + 0.004) {
+                    clock2.after(ms: 4) {
                         done(.init(
                             response: SignInResponse(.approved),
                             hostFingerprint: pin,
@@ -546,19 +596,18 @@ struct TailscaleDiscoverySessionTests {
                 }
                 return {}
             },
+            schedule: clock2.timer,
             completion: { outcome2 = $0 }
         )
-        for _ in 0..<50 where outcome2 == nil {
-            try? await Task.sleep(for: .milliseconds(5))
-        }
-        let elapsed2 = ContinuousClock.now - started2
-        #expect(outcome2 == .selected(cands[3]))
-        #expect(elapsed2 < .milliseconds(350),
-                "Tailscale probe must launch immediately once all LAN probes fail (took \(elapsed2))")
+        // Two LAN failures 2 ms apart, then Tailscale's 4 ms reply.
+        await clock2.advance(ms: 8)
+        #expect(outcome2 == .selected(cands[3]),
+                "Tailscale probe must launch immediately once all LAN probes fail")
 
         // Case 3: Caller invokes returned cancellation closure (e.g. user Disconnect / new dial ticket)
         // -> cancels active in-flight probes, stops stagger/Tailscale timers, and never fires completion.
         let t3 = Tracker()
+        let clock3 = ManualClock()
         var outcome3: HostDialPlan.SelectOutcome?
         let cancelRace = HostDialPlan.selectBestCandidate(
             candidates: cands,
@@ -571,12 +620,13 @@ struct TailscaleDiscoverySessionTests {
                     t3.lock.withLock { t3.cancelled.append(ep.host) }
                 }
             },
+            schedule: clock3.timer,
             completion: { outcome3 = $0 }
         )
-        try? await Task.sleep(for: .milliseconds(5))
+        await clock3.advance(ms: 5)
         cancelRace()
         cancelRace() // idempotent second call
-        try? await Task.sleep(for: .milliseconds(120))
+        await clock3.advance(ms: 1_000)
         let launched3 = t3.lock.withLock { t3.launched }
         let cancelled3 = t3.lock.withLock { t3.cancelled }
         #expect(outcome3 == nil, "cancelled preflight must not deliver a stale outcome")
